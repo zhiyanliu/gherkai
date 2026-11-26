@@ -3,12 +3,14 @@
 对拍的是**后端无关的行为契约**（create/load round-trip、实时写生命周期、Map 单元素刷、未 create 报错、
 omit-null 时间戳）——即 test_stores.py 里 LocalRunStore 那批。物理落点断言（文件存在/JSON 是 list）是
 Local 专属、不在此。复用 test_stores 的 _sample_run/_initial_state 造数据。DDB 一侧才有的：云端提交记录的头加 jobs 对象（ADR 0030
-决定六「云端提交记录」条：形态、读整份定义、取不到时的类别、装配缺失、建 run 的三次条件写与各步留下的），jobs Map 条目里点名标识的
-键，以及终态写被写入序号挡下、重读再算时点名的仍是同一个标识。
+决定六「云端提交记录」条：形态、读整份定义、取不到时的类别、装配缺失、建 run 的三次条件写与各步留下的，三次写各自被这一次先前写成的
+结果挡下时按建成处理，用 SDK 的事件钩子让一次已成功的写再重发一次来模拟），jobs Map 条目里点名标识的键，以及终态写被写入序号挡下、
+重读再算时点名的仍是同一个标识。
 """
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 
 import pytest
 
@@ -721,7 +723,9 @@ def test_create_run_writes_the_jobs_object_then_head_then_state_without_reading_
         return real_get(**kwargs)
 
     def put_item(**kwargs):
-        order.append(f"put {kwargs['Item']['item_type']} if {kwargs.get('ConditionExpression')}")
+        returned = kwargs.get("ReturnValuesOnConditionCheckFailure")
+        order.append(f"put {kwargs['Item']['item_type']} if {kwargs.get('ConditionExpression')}"
+                     + (f" returning {returned}" if returned else ""))
         return real_put(**kwargs)
 
     def put_object(**kwargs):
@@ -732,8 +736,9 @@ def test_create_run_writes_the_jobs_object_then_head_then_state_without_reading_
     monkeypatch.setattr(table, "put_item", put_item)
     monkeypatch.setattr(aws["s3"], "put_object", put_object)
     ddb_run_store.create_run(*_doc_meta("ord", "正文"))
+    # 头的写在条件不成立时带回已有的头（认出是不是这一次先前写成的，不另读）
     assert order == ["s3 put if-none-match=* tagged=False",
-                     "put META if attribute_not_exists(run_id)",
+                     "put META if attribute_not_exists(run_id) returning ALL_OLD",
                      "put STATE if attribute_not_exists(run_id)"]
     [key] = _jobs_object_keys(aws, "ord")
     assert aws["s3"].get_object_tagging(Bucket=aws["bucket"], Key=key)["TagSet"] == []
@@ -758,8 +763,10 @@ def test_create_run_on_existing_run_leaves_records_and_adds_only_an_unreferenced
     assert ddb_run_store.try_claim_job("dup", "s") is True
     before = _snapshot(aws, "dup")
 
-    with pytest.raises(RunAlreadyExists):
+    with pytest.raises(RunAlreadyExists) as ei:
         ddb_run_store.create_run(*_doc_meta("dup", "第二版正文", extra_scope=True))
+    # 挡下它的是先建的头：条件不成立时带回了那份头，它指向先建的 jobs 对象，不是这一次写下的
+    assert ei.value.__cause__.response["Item"]["jobs_ref"] == {"S": before[0]["jobs_ref"]}
     after = _snapshot(aws, "dup")
     assert after[:2] == before[:2]
     assert {k: after[2][k] for k in before[2]} == before[2]
@@ -769,8 +776,9 @@ def test_create_run_on_existing_run_leaves_records_and_adds_only_an_unreferenced
 
 
 def test_create_run_with_the_same_jobs_object_key_is_stopped_by_the_conditional_put(aws, ddb_run_store, monkeypatch):
-    """让第二次建 run 取到与第一次相同的 jobs 对象键（替换随机段的来源）：jobs 对象的写得到 412，抛 RunAlreadyExists，不再写头与
-    运行态；先前的 jobs 对象、头与运行态都不变，也不多出对象。"""
+    """让第二次建 run 每次都取到与第一次相同的 jobs 对象键（随机段的来源固定住）：jobs 对象的写得到 412，换键再写仍是同一个键，
+    试满三个键（ADR 0030 决定六「建 run 是条件写」条定的上限）之后抛 RunAlreadyExists，不再写头与运行态；先前的 jobs 对象、头与
+    运行态都不变，也不多出对象。"""
     from botocore.exceptions import ClientError
 
     from gherkai_core.adapters.run_store import jobs_object
@@ -781,13 +789,16 @@ def test_create_run_with_the_same_jobs_object_key_is_stopped_by_the_conditional_
     assert ddb_run_store.try_claim_job("same", "s") is True
     before = _snapshot(aws, "same")
     puts: list[str] = []
-    real_put = ddb_run_store._table.put_item
+    s3_puts: list[str] = []
+    real_put, real_s3_put = ddb_run_store._table.put_item, aws["s3"].put_object
     monkeypatch.setattr(ddb_run_store._table, "put_item", lambda **kw: puts.append(kw["Item"]["item_type"]) or real_put(**kw))
+    monkeypatch.setattr(aws["s3"], "put_object", lambda **kw: s3_puts.append(kw["Key"]) or real_s3_put(**kw))
 
     with pytest.raises(RunAlreadyExists) as ei:
         ddb_run_store.create_run(*_doc_meta("same", "第二版正文", extra_scope=True))
     assert isinstance(ei.value.__cause__, ClientError)
     assert ei.value.__cause__.response["Error"]["Code"] == "PreconditionFailed"
+    assert s3_puts == [f"definitions/same/{'0' * 32}.json"] * 3
     assert puts == []
     assert _snapshot(aws, "same") == before
 
@@ -844,9 +855,10 @@ def test_create_run_stopped_at_the_head_when_only_the_head_exists(aws, ddb_run_s
 
 
 def test_create_run_state_put_is_conditional_on_its_own(aws, ddb_run_store, monkeypatch):
-    """STATE 那一次写自己带「条目不存在」的条件：头不在（被绕过端口删去）而运行态在时，再建写成新的 jobs 对象与头，到运行态被已有的
-    STATE 挡下，抛 RunAlreadyExists，STATE 仍是原来的内容（含已有的认领）。建 run 之前不读，所以走得到这一次写。写成的头与 jobs 对象
-    留在原处、不补偿：头指向这次新写的 jobs 对象，桶里只多出这一个对象。"""
+    """STATE 那一次写自己带「条目不存在」的条件，已有的 STATE 不被覆盖。头不在（被绕过端口删去）而运行态在时，再建写成新的 jobs 对象
+    与头，到运行态被已有的 STATE 挡下：头是这一次写成的，按「别的调用要先写成头才写得到 STATE」，挡下它的 STATE 被当作这一次先前写成
+    的、按建成返回（这一推断以记录只经端口写入为前提，这里的前提已被绕过端口的删除打破）；STATE 仍是原来的内容（含已有的认领）。建
+    run 之前不读，所以走得到这一次写。写成的头与 jobs 对象留在原处、不补偿：头指向这次新写的 jobs 对象，桶里只多出这一个对象。"""
     ddb_run_store.create_run(*_doc_meta("race2", "先到的正文"))
     assert ddb_run_store.try_claim_job("race2", "s") is True
     table = aws["ddb"].Table(aws["table_name"])
@@ -858,8 +870,7 @@ def test_create_run_state_put_is_conditional_on_its_own(aws, ddb_run_store, monk
     real_put = ddb_run_store._table.put_item
     with monkeypatch.context() as mp:
         mp.setattr(ddb_run_store._table, "put_item", lambda **kw: puts.append(kw["Item"]["item_type"]) or real_put(**kw))
-        with pytest.raises(RunAlreadyExists):
-            ddb_run_store.create_run(*_doc_meta("race2", "后到的正文", extra_scope=True))
+        ddb_run_store.create_run(*_doc_meta("race2", "后到的正文", extra_scope=True))
     assert puts == ["META", "STATE"]
     head, state, objects = _snapshot(aws, "race2")
     assert state == state_before
@@ -869,14 +880,20 @@ def test_create_run_state_put_is_conditional_on_its_own(aws, ddb_run_store, monk
     assert _first_content(objects[new_key]) == "后到的正文"
 
 
+@pytest.mark.parametrize("kind", ["client_error", "timeout"])
 @pytest.mark.parametrize("step", ["jobs_object", "META", "STATE"])
-def test_create_run_failure_at_a_step_propagates_and_leaves_earlier_writes(aws, ddb_run_store, monkeypatch, step):
-    """某一步以条件之外的错误失败（拒绝访问、限流一类）：原样抛出那个错误、不报成 run 已存在；前面各步写下的原样留下、不补偿
-    （ADR 0030 决定六「建 run 的次序与失败时留下的」）。jobs 对象那一步失败，什么都没写下；头那一步失败，只留下一个没有记录指向的
-    jobs 对象；运行态那一步失败，头与它指向的 jobs 对象都在，没有运行态。"""
-    from botocore.exceptions import ClientError
+def test_create_run_failure_at_a_step_propagates_and_leaves_earlier_writes(aws, ddb_run_store, monkeypatch, step, kind):
+    """某一步以条件之外的读写错误失败（拒绝访问、限流一类，或读超时）：不报成 run 已存在；前面各步写下的原样留下、不补偿（ADR 0030
+    决定六「建 run 的次序与失败时留下的」）。jobs 对象与头这两步原样抛出那个错误（运行态还没有写，run 确定没有建成）：jobs 对象那一步
+    失败，什么都没写下；头那一步失败，只留下一个没有记录指向的 jobs 对象。运行态那一步不论哪种错误都包成 RunCreationUncertain、原错误
+    在 __cause__（SDK 重发之后最后得到的错误不说明此前的请求没有生效）：头与它指向的 jobs 对象都在，没有运行态。"""
+    from botocore.exceptions import ClientError, ReadTimeoutError
 
-    if step == "jobs_object":
+    from gherkai_core.errors import RunCreationUncertain
+
+    if kind == "timeout":
+        boom = ReadTimeoutError(endpoint_url="https://example.invalid/")
+    elif step == "jobs_object":
         boom = ClientError({"Error": {"Code": "AccessDenied", "Message": "denied"}}, "PutObject")
     else:
         boom = ClientError({"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "slow down"}}, "PutItem")
@@ -895,9 +912,12 @@ def test_create_run_failure_at_a_step_propagates_and_leaves_earlier_writes(aws, 
     with monkeypatch.context() as mp:
         mp.setattr(aws["s3"], "put_object", put_object)
         mp.setattr(ddb_run_store._table, "put_item", put_item)
-        with pytest.raises(ClientError) as ei:
+        with pytest.raises(Exception) as ei:
             ddb_run_store.create_run(*_doc_meta("fail", "正文"))
-    assert ei.value is boom
+    if step == "STATE":
+        assert type(ei.value) is RunCreationUncertain and ei.value.run_id == "fail" and ei.value.__cause__ is boom
+    else:
+        assert ei.value is boom
 
     head, state, _ = _snapshot(aws, "fail")
     keys = _jobs_object_keys(aws, "fail")
@@ -908,6 +928,171 @@ def test_create_run_failure_at_a_step_propagates_and_leaves_earlier_writes(aws, 
         assert head is None and len(keys) == 1
     else:
         assert len(keys) == 1 and head is not None and head["jobs_ref"] == f"s3://{aws['bucket']}/{keys[0]}"
+
+
+# ---- 被这一次自己先前已写成的结果挡下（ADR 0030 决定六「建 run 是条件写」条）：第一次请求已生效、响应丢失，SDK 重发 ----
+def _resend_once_after_success(client, operation: str, *, matches=lambda request_dict: True, times: int = 1,
+                               before_resend=None) -> list:
+    """让 client 上 matches 为真的 operation 请求前 times 次得到 2xx 时，各被 SDK 立即再发一次（在 needs-retry 事件上要求重发，与第一次
+    请求已在服务端生效而响应没有回来时 SDK 的重试相同）；before_resend 给出时，在要求重发之前调用它，把另一方的写固定在第一次写成与
+    重发之间。返回 matches 为真的每一次尝试的记录：(尝试序号, HTTP 状态, 错误码)。"""
+    log: list = []
+    resent: list = []
+
+    def on_attempt(response=None, attempts=None, caught_exception=None, request_dict=None, **kw):
+        if response is None or not matches(request_dict):
+            return None
+        http, parsed = response
+        log.append((attempts, http.status_code, parsed.get("Error", {}).get("Code")))
+        if len(resent) < times and 200 <= http.status_code < 300:
+            resent.append(attempts)
+            if before_resend is not None:
+                before_resend()
+            return 0  # 这一次已写成：不等待，立即重发
+        return None
+
+    service = client.meta.service_model.service_id.hyphenize()
+    client.meta.events.register_first(f"needs-retry.{service}.{operation}", on_attempt)
+    return log
+
+
+def _item_type_of(request_dict) -> str | None:
+    """PutItem 请求正文里条目的 item_type（META 或 STATE）。"""
+    return json.loads(request_dict["body"]).get("Item", {}).get("item_type", {}).get("S")
+
+
+@contextmanager
+def _record_operations(aws, ddb_run_store):
+    """记下块内表与桶的 client 上发起的每一次调用的操作名（before-call 事件，按调用计、不按重发计）。挂在 client 一层，resource 的
+    方法、client 的方法与分页器都经过它，用来断言建 run 只发 PutObject 与 PutItem、一次读也没有。"""
+    names: list[str] = []
+
+    def on_call(model=None, **kw):
+        names.append(model.name)
+
+    clients = (ddb_run_store._table.meta.client, aws["s3"])
+    for client in clients:
+        client.meta.events.register("before-call", on_call)
+    try:
+        yield names
+    finally:
+        for client in clients:
+            client.meta.events.unregister("before-call", on_call)
+
+
+def _assert_created(aws, ddb_run_store, run_id: str, meta, state, *, objects: int) -> None:
+    """建成的 run 完整：读回的运行定义与运行态与写入的相同，头指向桶里的一个 jobs 对象、取得回，桶里共有 objects 个 jobs 对象。"""
+    head, raw_state, _ = _snapshot(aws, run_id)
+    keys = _jobs_object_keys(aws, run_id)
+    assert len(keys) == objects
+    assert head["jobs_ref"] in {f"s3://{aws['bucket']}/{k}" for k in keys}
+    assert raw_state["write_seq"] == 0 and raw_state["claim_count"] == 0
+    assert ddb_run_store.load_run_meta(run_id) == meta
+    assert ddb_run_store.load_run_state(run_id) == state
+
+
+def test_create_run_rekeys_when_the_resent_jobs_object_put_is_stopped_by_its_own_first_write(aws, ddb_run_store):
+    """jobs 对象的写第一次已写成、SDK 重发被它挡下（412）：不读对象、换一个新键再写，建 run 成功。头指向新键上的对象；先前那个对象
+    正文相同、没有记录指向它，留在桶里。"""
+    from gherkai_core.serialize import run_meta_to_dict
+
+    log = _resend_once_after_success(aws["s3"], "PutObject")
+    meta, state = _doc_meta("own-obj", "正文")
+    with _record_operations(aws, ddb_run_store) as calls:
+        ddb_run_store.create_run(meta, state)
+
+    assert log == [(1, 200, None), (2, 412, "PreconditionFailed"), (1, 200, None)]
+    assert calls == ["PutObject", "PutObject", "PutItem", "PutItem"]
+    _assert_created(aws, ddb_run_store, "own-obj", meta, state, objects=2)
+    head, _, objects = _snapshot(aws, "own-obj")
+    [unreferenced] = [k for k in _jobs_object_keys(aws, "own-obj") if head["jobs_ref"] != f"s3://{aws['bucket']}/{k}"]
+    assert json.loads(objects[unreferenced]) == run_meta_to_dict(meta)["jobs"]
+
+
+def test_create_run_tries_three_jobs_object_keys_before_giving_up(aws, ddb_run_store, monkeypatch):
+    """前两个键上的写都是第一次已写成、重发被它挡下：至多试三个键（ADR 0030 决定六「建 run 是条件写」条），第三个键写成，建 run
+    成功，头指向第三个键上的对象，桶里有这三个对象。上限少于三个时这里抛 RunAlreadyExists。"""
+    from gherkai_core.adapters.run_store import jobs_object
+
+    segments = iter(["a" * 32, "b" * 32, "c" * 32])
+    monkeypatch.setattr(jobs_object, "_new_segment", lambda: next(segments))
+    log = _resend_once_after_success(aws["s3"], "PutObject", times=2)
+    meta, state = _doc_meta("three", "正文")
+    ddb_run_store.create_run(meta, state)
+
+    assert [status for _, status, _ in log] == [200, 412, 200, 412, 200]
+    assert _jobs_object_keys(aws, "three") == [f"definitions/three/{c * 32}.json" for c in "abc"]
+    _assert_created(aws, ddb_run_store, "three", meta, state, objects=3)
+    head, _, _ = _snapshot(aws, "three")
+    assert head["jobs_ref"] == f"s3://{aws['bucket']}/definitions/three/{'c' * 32}.json"
+
+
+def test_create_run_takes_a_head_that_points_to_its_own_jobs_object_as_its_own(aws, ddb_run_store):
+    """头的写第一次已写成、SDK 重发被它挡下：条件不成立时带回的头指向这一次写下的 jobs 对象，认定是这一次的头，接着写运行态，建 run
+    成功；不另读。"""
+    log = _resend_once_after_success(ddb_run_store._table.meta.client, "PutItem",
+                                     matches=lambda rd: _item_type_of(rd) == "META")
+    meta, state = _doc_meta("own-head", "正文")
+    with _record_operations(aws, ddb_run_store) as calls:
+        ddb_run_store.create_run(meta, state)
+
+    assert log == [(1, 200, None), (2, 400, "ConditionalCheckFailedException")]
+    assert calls == ["PutObject", "PutItem", "PutItem"]
+    _assert_created(aws, ddb_run_store, "own-head", meta, state, objects=1)
+
+
+def test_create_run_returns_when_the_resent_state_put_is_stopped_by_its_own_first_write(aws, ddb_run_store):
+    """运行态的写第一次已写成、SDK 重发被它挡下：头是这一次写成的，挡下它的运行态只可能出自这一次先前的那次写，按建成返回；不读、
+    不抛。"""
+    log = _resend_once_after_success(ddb_run_store._table.meta.client, "PutItem",
+                                     matches=lambda rd: _item_type_of(rd) == "STATE")
+    meta, state = _doc_meta("own-state", "正文")
+    with _record_operations(aws, ddb_run_store) as calls:
+        ddb_run_store.create_run(meta, state)
+
+    assert log == [(1, 200, None), (2, 400, "ConditionalCheckFailedException")]
+    assert calls == ["PutObject", "PutItem", "PutItem"]
+    _assert_created(aws, ddb_run_store, "own-state", meta, state, objects=1)
+
+
+def test_create_run_returns_when_the_state_was_claimed_between_its_first_write_and_the_resend(aws, ddb_run_store):
+    """产品里的先后：运行态第一次已写成，流随即触发 kicker 认领了一个 job，之后 SDK 的重发才到、被这个运行态挡下。建 run 按建成
+    返回、不覆盖：运行态是认领之后的内容（这个 job 为 running、认领计数 1、写入序号 1），头与 jobs 对象完整。"""
+    meta, state = _doc_meta("claimed", "正文")
+    claimed: list[bool] = []
+    log = _resend_once_after_success(ddb_run_store._table.meta.client, "PutItem",
+                                     matches=lambda rd: _item_type_of(rd) == "STATE",
+                                     before_resend=lambda: claimed.append(ddb_run_store.try_claim_job("claimed", "s")))
+    ddb_run_store.create_run(meta, state)
+
+    assert claimed == [True]
+    assert log == [(1, 200, None), (2, 400, "ConditionalCheckFailedException")]
+    _, raw_state, _ = _snapshot(aws, "claimed")
+    assert raw_state["write_seq"] == 1 and raw_state["claim_count"] == 1
+    assert ddb_run_store.load_run_state("claimed").jobs["s"].status is Status.RUNNING
+    assert ddb_run_store.load_run_meta("claimed") == meta
+
+
+def test_create_run_reports_an_existing_run_when_the_stopped_head_put_brings_no_item_back(aws, ddb_run_store, monkeypatch):
+    """头的条件写被挡下而错误里没有带回条目：认不出是不是这一次的头，按 run 已存在报出（抛 RunAlreadyExists），不再写运行态。"""
+    table = ddb_run_store._table
+    ccf = table.meta.client.exceptions.ConditionalCheckFailedException
+    puts: list[str] = []
+    real_put = table.put_item
+
+    def put_item(**kw):
+        puts.append(kw["Item"]["item_type"])
+        if kw["Item"]["item_type"] == "META":
+            raise ccf({"Error": {"Code": "ConditionalCheckFailedException", "Message": "The conditional request failed"}},
+                      "PutItem")
+        return real_put(**kw)
+
+    monkeypatch.setattr(table, "put_item", put_item)
+    with pytest.raises(RunAlreadyExists) as ei:
+        ddb_run_store.create_run(*_doc_meta("no-item", "正文"))
+    monkeypatch.undo()
+    assert isinstance(ei.value.__cause__, ccf) and puts == ["META"]
+    assert _snapshot(aws, "no-item")[:2] == (None, None)
 
 
 def test_create_run_writes_claim_count_zero_on_the_state_item(aws, ddb_run_store):

@@ -45,7 +45,7 @@ from datetime import datetime
 
 from gherkai_core.adapters._boto import require_boto3
 from gherkai_core.adapters.run_store.jobs_object import S3JobsObjects
-from gherkai_core.errors import DefinitionContractError, RunAlreadyExists, UnsupportedDefinitionSchema
+from gherkai_core.errors import DefinitionContractError, RunAlreadyExists, RunCreationUncertain, UnsupportedDefinitionSchema
 from gherkai_core.model import TERMINAL_STATUSES, JobState, RunListing, RunMeta, RunState, Status
 from gherkai_core.run_status import CommitOutcome, RunEnding, check_new_run, check_running_write, commit_applied, ending_applied
 from gherkai_core.serialize import (
@@ -289,8 +289,9 @@ def _run_state_from_item(item: dict) -> RunState:
 
 
 def _item_at_failed_condition(error) -> dict | None:
-    """条件不成立的 update_item（带 `ReturnValuesOnConditionCheckFailure="ALL_OLD"`）带回的条目：条件判断那一刻的整个 item，转成与
-    resource 层读回相同的形态；条目不存在时为 None。boto3 的 resource 层只转换成功的响应，出错响应里的条目仍是带类型标注的原始形态。"""
+    """条件不成立的 update_item 或 put_item（带 `ReturnValuesOnConditionCheckFailure="ALL_OLD"`）带回的条目：条件判断那一刻的整个
+    item，转成与 resource 层读回相同的形态；条目不存在、或错误里没有带回条目时为 None。boto3 的 resource 层只转换成功的响应，出错
+    响应里的条目仍是带类型标注的原始形态。"""
     raw = error.response.get("Item")
     if raw is None:
         return None
@@ -401,14 +402,28 @@ class DynamoDBRunStore:
         **次序是契约**：jobs 对象先于头，读者照头里的地址去取时它已在；头先于 STATE，kicker 由 STATE 的 INSERT 触发（ADR 0034 端到端
         cloud 1b 的写序不变量），触发时头必已在。
 
-        **是否已存在只由这几次条件写裁定**，建 run 之前不先读：jobs 对象「键不存在才写」，META 与 STATE「条目不存在」，被挡下的都抛
-        `RunAlreadyExists`，不改任何已有的记录。不覆盖已有的 jobs 对象由它的条件写保证、不靠随机段不相撞：没有这个条件时，两次建 run
-        恰好得到同一个键，后到的一方会在它的头被拒之前就换掉先到一方的 jobs，写之前先读一次也挡不住读与写之间的另一方。各步失败时留下的
-        原样留下、不补偿：jobs 对象的写失败或被挡下，什么都没写下；头的
-        写失败或被挡下，留下一个没有记录指向的 jobs 对象；STATE 的写失败，头与 jobs 对象留在原处，这个 run 没有运行态、不被推进。
-        别的错误原样抛出，调用方按写记录失败报出。
+        **是否已存在只由这几次条件写裁定**，建 run 之前不先读：jobs 对象「键不存在才写」，META 与 STATE「条目不存在」。不覆盖已有的
+        jobs 对象由它的条件写保证、不靠随机段不相撞：没有这个条件时，两次建 run 恰好得到同一个键，后到的一方会在它的头被拒之前就换掉
+        先到一方的 jobs，写之前先读一次也挡不住读与写之间的另一方。
+
+        **被这一次调用自己先前已写成的结果挡下时认出来、按建成处理**（ADR 0030 决定六「建 run 是条件写」条）：带条件的写第一次请求
+        已在服务端生效、响应没有回来时，SDK 自动重发，重发被第一次写下的内容挡下。三步各自这样处理：
+        - jobs 对象得到 412：换一个新键再写（`S3JobsObjects.put`），先前那个对象没有记录指向、留下。
+        - 头被条件挡下：这次写带 `ReturnValuesOnConditionCheckFailure="ALL_OLD"`，条件不成立时错误里带回已有的头、不另读。带回的
+          `jobs_ref` 等于这一次写下的地址，头即是这一次写成的，接着写 STATE；不等或没有带回条目，抛 `RunAlreadyExists`，不再写
+          STATE。地址里的随机段是这一次调用生成的，别的调用写不出同一个地址。
+        - STATE 被条件挡下：头已确认是这一次的，别的调用要先写成头才写得到 STATE，所以这个 STATE 只可能出自这一次先前的那次写，
+          按建成返回、不读。前提是记录只经端口写入：绕过端口删去头而留下 STATE 时，它也按建成返回，已有的 STATE 不被覆盖。
+
+        各步失败时留下的原样留下、不补偿：jobs 对象的写失败或被挡下，没有记录指向这一次写出的对象（可能一个也没有写成）；头的写失败
+        或被别的 run 挡下，留下一个没有记录指向的 jobs 对象；STATE 的写失败，头与 jobs 对象留在原处。jobs 对象与头这两步的读写错误
+        原样抛出，那时 STATE 还没有写，这个 run 确定没有建成（没有运行态、不被推进）；STATE 这一步的读写错误包成
+        `RunCreationUncertain`（原错误在 `__cause__`）：SDK 的重发使最后得到的错误不说明此前的请求没有生效，这个 run 有没有建成
+        不确定。调用方按写记录失败报出，后一种说明不确定。
 
         没有注入 jobs 对象的存取即抛（装配缺失），先于没有 job 的运行定义的检查与任何读写。"""
+        from botocore.exceptions import BotoCoreError, ClientError
+
         jobs_objects = self._require_jobs_objects()
         check_new_run(meta)  # 没有 job 的运行定义不建（先于任何写）
         run_id = meta.run_id
@@ -426,11 +441,19 @@ class DynamoDBRunStore:
                 "deadline_at": meta_dict["deadline_at"],
                 "jobs_ref": jobs_ref,
                 "meta_json": json.dumps(meta_dict, ensure_ascii=False),
-            }, ConditionExpression="attribute_not_exists(run_id)")
-            self._table.put_item(Item=self._state_item(meta, initial_state),
-                                 ConditionExpression="attribute_not_exists(run_id)")
+            }, ConditionExpression="attribute_not_exists(run_id)", ReturnValuesOnConditionCheckFailure="ALL_OLD")
         except ccf as e:
-            raise RunAlreadyExists(run_id) from e
+            seen = _item_at_failed_condition(e)
+            if seen is None or seen.get("jobs_ref") != jobs_ref:
+                raise RunAlreadyExists(run_id) from e
+            # 挡下它的头指向这一次写下的 jobs 对象：是这一次先前写成的头，接着写 STATE
+        state_item = self._state_item(meta, initial_state)
+        try:
+            self._table.put_item(Item=state_item, ConditionExpression="attribute_not_exists(run_id)")
+        except ccf:
+            return  # 头是这一次的，挡下它的 STATE 只可能出自这一次先前的那次写
+        except (BotoCoreError, ClientError) as e:
+            raise RunCreationUncertain(run_id) from e
 
     def _state_item(self, meta: RunMeta, initial_state: RunState) -> dict:
         """create_run 的 STATE item：初始运行态原样写入，另带只在建 run 时写下的顶层标记与写入序号的初值 0。"""

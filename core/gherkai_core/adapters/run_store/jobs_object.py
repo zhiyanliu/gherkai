@@ -6,9 +6,10 @@
 
 - **键**：`<定义前缀><run_id>/<随机段>.json`。定义前缀由组合根注入（命名真源 `gherkai_runtime.names.DEFINITIONS_PREFIX`，core 不 import
   runtime），在产物桶根下、不随报告前缀变化；随机段每次建 run 新生成，同一个 run 标识的两次建 run 通常写出两个不同的对象。
-- **写**：带「键不存在才写」的条件（`IfNoneMatch="*"`），已有的对象不被覆盖；条件挡下（412 `PreconditionFailed`）即抛
-  `RunAlreadyExists`，什么都没写下。不覆盖已有对象由这个条件保证，不靠随机段不相撞（ADR 0030 决定六「建 run 是条件写」条）。不带对象
-  tag：桶上两条按 tag 过期的规则不作用于它（ADR 0033「资源清单」3.）。
+- **写**：带「键不存在才写」的条件（`IfNoneMatch="*"`），已有的对象不被覆盖；不覆盖已有对象由这个条件保证，不靠随机段不相撞
+  （ADR 0030 决定六「建 run 是条件写」条）。条件挡下（412 `PreconditionFailed`）时不读那个对象、换一个新的随机段再写，至多试
+  `_KEY_ATTEMPTS` 个键，都被挡下才抛 `RunAlreadyExists`。被挡下的那个键上可能是这一次自己先前写成的对象（第一次请求已生效、响应
+  没有回来，SDK 重发被它挡下），它没有记录指向、留在桶里。不带对象 tag：桶上两条按 tag 过期的规则不作用于它（ADR 0033「资源清单」3.）。
 - **读**：按头里的地址取回。S3 的错误包成 `JobsObjectUnreadable`，带上得到的是键不存在、拒绝访问还是别的错误（`JobsObjectFailure`），
   调用方据它分支、不解析文字（ADR 0030 决定六「jobs 对象取不到时」：后端确认缺键才结束 run，用户一侧不按错误码分支）。地址或内容
   不合约定的形态是定义违约（`DefinitionContractError`）。
@@ -25,6 +26,11 @@ from gherkai_core.adapters._boto import require_boto3
 from gherkai_core.errors import DefinitionContractError, RunAlreadyExists
 
 _REF_SCHEME = "s3://"
+
+# 一次建 run 写 jobs 对象时至多试几个键（含第一个）。随机段有 128 位，新键与已有的对象相撞实际上不会发生，所以新键上的 412 只出自
+# 这一次自己先前写成而响应丢失的那一次写；换键之后的写又一次丢了响应才会再被挡下。三个键容得下连续两次这样的丢失；仍被挡下说明不是
+# 偶发的丢失（例如随机段的来源被固定住），按 run 已存在报出，不无休止地换下去。
+_KEY_ATTEMPTS = 3
 
 
 def _new_segment() -> str:
@@ -97,23 +103,28 @@ class S3JobsObjects:
         self._prefix = definitions_prefix
 
     def put(self, run_id: str, jobs: list) -> str:
-        """把 jobs 数组写成一个新对象，返回它的 `s3://` 地址。键已存在（条件写得到 412）抛 `RunAlreadyExists`、什么都没写下；别的
-        S3 错误原样抛出，调用方按写记录失败报出。"""
+        """把 jobs 数组写成一个新对象，返回它的 `s3://` 地址（每次调用的随机段都是新生成的，别的调用写不出同一个地址）。
+
+        键已存在（条件写得到 412）时不读那个对象、换一个新的随机段再写（ADR 0030 决定六「建 run 是条件写」条）：412 可能出自这一次
+        自己先前写成的对象（响应丢失、SDK 重发被它挡下），也可能出自别的对象，不读分不出；换键对两者都对，既不覆盖已有的对象，被挡下
+        的那个也没有记录指向它。`_KEY_ATTEMPTS` 个键都被挡下抛 `RunAlreadyExists`（原因是最后一次的 412），不再写头与运行态；别的
+        S3 错误原样抛出，调用方按写记录失败报出。两种失败都可能留下这一次先前写成、没有记录指向的对象。"""
         from botocore.exceptions import ClientError
 
-        key = f"{self._prefix}{run_id}/{_new_segment()}.json"
-        try:
-            self._s3.put_object(
-                Bucket=self._bucket, Key=key,
-                Body=json.dumps(jobs, ensure_ascii=False).encode("utf-8"),
-                ContentType="application/json",
-                IfNoneMatch="*",
-            )
-        except ClientError as e:
-            if e.response.get("Error", {}).get("Code") == "PreconditionFailed":
-                raise RunAlreadyExists(run_id) from e
-            raise
-        return f"{_REF_SCHEME}{self._bucket}/{key}"
+        body = json.dumps(jobs, ensure_ascii=False).encode("utf-8")
+        blocked: ClientError | None = None
+        for _ in range(_KEY_ATTEMPTS):
+            key = f"{self._prefix}{run_id}/{_new_segment()}.json"
+            try:
+                self._s3.put_object(Bucket=self._bucket, Key=key, Body=body,
+                                    ContentType="application/json", IfNoneMatch="*")
+            except ClientError as e:
+                if e.response.get("Error", {}).get("Code") != "PreconditionFailed":
+                    raise
+                blocked = e
+                continue
+            return f"{_REF_SCHEME}{self._bucket}/{key}"
+        raise RunAlreadyExists(run_id) from blocked
 
     def get(self, run_id: str, ref) -> list:
         """按头里的地址取回 jobs 数组（一次 GetObject，不列举）。地址按它自己写明的桶与键取，不按本实例的配置重算。

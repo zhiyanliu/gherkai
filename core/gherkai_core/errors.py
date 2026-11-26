@@ -61,8 +61,9 @@ class DefinitionContractError(ValueError):
 
 class RunAlreadyExists(FileExistsError):
     """建 run 时这个 run 已经存在（`RunStore.create_run`，ADR 0054 决策五）：本机是把暂存目录改名成 run 标识时目标已是非空目录
-    （ADR 0030 决定四），云端是 jobs 对象的键、META 或 STATE 条目三者之一已在（ADR 0030 决定六「建 run 是条件写」条）；已有的记录都
-    没有改，云端在头的写被挡下时留下本次写出、没有记录指向的 jobs 对象。
+    （ADR 0030 决定四），云端是头的条件写被挡下而认不出是这一次写成的、或 jobs 对象换了几次新键都被「键不存在才写」的条件挡下
+    （逐步的判据见 `DynamoDBRunStore.create_run`，ADR 0030 决定六「建 run 是条件写」条）。被这一次调用自己先前已写成的结果挡下时
+    云端认得出、按建成处理，不抛本类型。已有的记录都没有改；云端可能留下这一次写出、没有记录指向的 jobs 对象。
 
     是 FileExistsError 的子类，但调用方判断「run 已存在」只认本类型：本机与 run 同名的位置被文件、符号链接或挂载点占着时，改名以
     别的 OSError 失败（如 NotADirectoryError），报告目录的路径上有悬空的符号链接时建目录抛普通的 FileExistsError，那些是写记录
@@ -71,6 +72,23 @@ class RunAlreadyExists(FileExistsError):
 
     def __init__(self, run_id: str) -> None:
         super().__init__(f"run {run_id} 已存在，不重新建立")
+        self.run_id = run_id
+
+
+class RunCreationUncertain(RuntimeError):
+    """云端建 run 的最后一步（写运行态）以读写错误失败，这个 run 有没有建成不确定（`DynamoDBRunStore.create_run`，ADR 0030 决定六
+    「建 run 的次序与失败时留下的」一项）。
+
+    SDK 会自动重发出错的请求，最后得到的是错误也不说明此前的哪一次没有在服务端生效，所以不按错误的种类再分：运行态那一步的读写错误
+    一律是本类型。运行态写成了，后端已开始执行这个 run；没有写成，这个 run 没有运行态、不被推进，按标识查不到它。此前各步（jobs
+    对象、提交记录的头）的读写错误不包成本类型、原样抛出：那时运行态还没有写，这个 run 确定没有建成。
+
+    `run_id` 供调用方写进说明，原错误在 `__cause__` 里。它不是 botocore 的异常：按 `gherkai_runtime.compose.is_botocore_error` 认
+    云端读写失败的入口接不住它，建 run 的调用方须先于那一支显式接住它。本机建 run 是一次原子的改名，没有这种情形，不抛本类型。
+    """
+
+    def __init__(self, run_id: str) -> None:
+        super().__init__(f"写入 run {run_id} 的运行状态时出错，不确定这个 run 有没有建成")
         self.run_id = run_id
 
 

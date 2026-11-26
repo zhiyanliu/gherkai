@@ -75,6 +75,7 @@ status [--wait]:只读运行态查进度;--wait 只等待,每轮做一次处置(
 
 图注：本图画「链如何贯通」，各入口先过的那道闸与 run 结束之后的清扫见 §7 那张图。图上画了三个 Lambda 各自的主入口，**未画两处**：**kicker 的另几个入口**（使 run 成为终态的那次写触发的清扫、job 超时定时器到点、run 的两次定时触发到点，见下条与 §6、§7），以及退出观察那条路由背后是部署时即建好的常驻订阅、不由任何一方启动；并发安全的保证见下面几条。
 
+- **建 run（`submit`）**：`DynamoDBRunStore.create_run` 依次以条件写写下产物桶 `definitions/` 下的 jobs 对象（键不存在才写）、runs 表里的头与 STATE（条目不存在才写），STATE 的新建就是 kicker 收到的那条流记录。第一次请求已在服务端生效、响应丢失（例如连接中断）时 SDK 自动重发，重发被自己第一次写下的内容挡下，`create_run` 认得出、按建成处理：jobs 对象得到 412 时换一个新键再写（先前那个留在桶里、没有记录指向），头被挡下时比对条件不成立时带回的头里的 `jobs_ref` 是不是这一次写下的地址，STATE 被挡下时头已确认是这一次的、直接返回。STATE 只写成一次，kicker 只收到一次新建。读写错误出在 STATE 这一步时抛 `RunCreationUncertain`，`submit` 说明不确定 run 有没有建成、给出查看它的 `status` 命令，查不到再重新提交；出在此前各步时 run 确定没有建成（[ADR 0030](../adr/0030-realtime-persistence-seam.md) 决定六「建 run 是条件写」条与「建 run 的次序与失败时留下的」一项）。
 - **kicker**：冷启动器，但不是「只负责启动首批的精简实现」——它与 reconciler 同 code、同权限，执行完整的 `tick`。runs 表 Stream 上有两条过滤：STATE 条目的新建（过闸之后先建这个 run 的两次 run 级定时触发，再做首轮推进、启动首批 task，§7），与使 run 成为终态的那次写（过闸之后只清扫，§7）；它按流记录的种类分辨两者，不按读到的状态。另有两类定时器调起：job timeout 到点（§6），与 run 的期限那一次、期限加 300 秒那一次（§7）。只认这几种载荷，别的（如只带 run 标识的载荷）记一行日志、正常返回、不推进。
 - **reconciler**：主推进器。worker 每写入一批事件，Stream 即触发它执行一次 `tick`——事件既是数据也是「心跳」，推进由事件级联驱动，无常驻轮询。
 - **exit-observer**：把 ECS STOPPED 事件翻译成 events 表里的 `task_exited` 记录（即 cloud 后端中观察到 worker 终止的一方）。它的触发面是 IaC 部署时建好的 EventBridge rule（按本 cluster 过滤 ECS task 状态变更 → STOPPED）——**常驻订阅、不由任何一方启动**；三个 Lambda **之间**没有互相启动/调用关系，各自订阅自己的事件源，链条由事件串接；仅有的主动 invoke 都来自 Lambda 之外（job 超时定时器与 run 的两次定时触发调起 kicker，见上条与 §6、§7）。

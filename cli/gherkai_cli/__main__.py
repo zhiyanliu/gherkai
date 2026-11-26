@@ -37,7 +37,13 @@ from gherkai_core.model import (
 from gherkai_core.parse import FeatureParseError
 from gherkai_core.persist import RunPersistence, initial_run_state, result_without_record
 from gherkai_core.scope import PlanConfig, FeatureContractError, plan
-from gherkai_core.errors import DefinitionContractError, NamedDetailMissing, RunAlreadyEnded, RunAlreadyExists
+from gherkai_core.errors import (
+    DefinitionContractError,
+    NamedDetailMissing,
+    RunAlreadyEnded,
+    RunAlreadyExists,
+    RunCreationUncertain,
+)
 from gherkai_core.named_details import load_named_details
 from gherkai_core.serialize import DEFINITION_SCHEMA_VERSION, UNREADABLE_RECORD_ERRORS
 from gherkai_core.schedule import ScheduleOpts, schedule
@@ -2254,6 +2260,19 @@ def _cloud_submit_interrupted(stage: str, run_id: "str | None", *, prefix: str, 
     return f"run {run_id} 已经提交，提交命令随后被中断。{tail}查进度：{_status_cmd(run_id, prefix=prefix)}"
 
 
+def _cloud_create_uncertain(run_id: str, cause: "BaseException | None", *, prefix: str, tunneled: bool) -> str:
+    """云端 submit 建 run 时写运行态那一步出错（`errors.RunCreationUncertain`）的一句：不确定 run 有没有建成，先按给出的标识查看，
+    查不到再重新提交（ADR 0030 决定六「建 run 的次序与失败时留下的」一项）。没有建成的 run 没有运行状态记录，`status` 按标识查不到它。
+
+    查看的命令与提交成功时给的同一条（`_status_cmd`），与云端别的照抄命令一样只带前缀；「查不到」要能说明没有建成，查看就得落在这次
+    提交写入的后端上，所以命令之后提醒：这次提交另给了 `--region` 或 `--profile` 的，查看时同样带上（只说参数名，不把 profile 名打到
+    终端）。`tunneled`：带隧道，守护进程已随失败关闭，run 如果已经建成，其中要访问被测应用的 job 会失败。"""
+    tail = "隧道已不再可用，这个 run 如果已经建成，其中要访问被测应用的 job 会失败。" if tunneled else ""
+    return (f"submit --backend cloud 写入 run {run_id} 的运行状态记录时出错（{cause}），不确定这个 run 有没有建成。"
+            f"请先用 {_status_cmd(run_id, prefix=prefix)} 查看，这次提交另给了 --region 或 --profile 的，查看时同样带上；"
+            f"查不到这个 run 再重新提交。{tail}")
+
+
 def _start_tunnel_watch(args, target, times: "deadline.RunTimes") -> "handoff.WatchChannel | int":
     """云端 submit 启动隧道守护进程并等它回报（ADR 0035 决策 3「云端 `submit`」）：以新会话启动 `_tunnel_watch`，经它的标准输入
     交出到点时刻（运行期限加 300 秒）、origin、隧道服务、runs 表、region 与 profile，读一行回报。
@@ -2420,12 +2439,21 @@ def _submit_cloud(args, prepped: Prepared) -> int:
                 _release_after_the_daemon_exits(channel)
             _progress(f"run {run_id} 已经存在，没有重新建立。请重新执行这条命令。")
             return 2
+        except RunCreationUncertain as e:
+            # 写运行态那一步出错：run 可能已经建成、后端可能已开始执行，照「没有建成」请使用者重新提交会多出一个 run（ADR 0030 决定六
+            # 「建 run 的次序与失败时留下的」一项）。守护进程照其它失败一样关闭（ADR 0035 决策 3「云端 `submit`」）：以失败结束的命令
+            # 不留下开着的公网隧道；交给它而 run 其实没有建成时，它读不到这个 run，会把隧道一直开到到点时刻
+            if channel is not None:
+                _release_after_the_daemon_exits(channel)
+            _progress(_cloud_create_uncertain(run_id, e.__cause__, prefix=target.prefix, tunneled=channel is not None))
+            return 2
         except Exception as e:
             if not compose.is_botocore_error(e):
                 raise
             if channel is not None:
                 _release_after_the_daemon_exits(channel)
-            _progress(f"submit --backend cloud 云端不可达（表/桶/凭证/region）：{e}")
+            # 出在运行态之前的各步：运行态还没有写，这个 run 确定没有建成
+            _progress(f"submit --backend cloud 云端不可达（表/桶/凭证/region）：{e}。没有建立 run，处理好原因之后请重新提交。")
             return 2
         stage = "created"
 

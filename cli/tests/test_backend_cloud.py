@@ -50,10 +50,13 @@ class _FakeTable:
     要验「某字段真进了 definition」就从这里取（经 serialize，比断言构造入参更贴真实落库）。
     """
     def __init__(self, record):
+        from botocore.exceptions import ClientError
+
         self._record = record
         self.puts: list[dict] = []
+        # 与 botocore 生成的异常类一样是 ClientError 的子类：adapter 从它的 response 里取条件不成立时带回的条目
         self.meta = type("Meta", (), {"client": type("C", (), {"exceptions": type("E", (), {
-            "ConditionalCheckFailedException": type("CCFE", (Exception,), {})})()})()})()
+            "ConditionalCheckFailedException": type("CCFE", (ClientError,), {})})()})()})()
 
     def load(self): self._record.append(("ddb", "load"))
     def put_item(self, **kw):
@@ -506,16 +509,21 @@ def test_cloud_submit_create_run_aws_error_exits_2(tmp_path, monkeypatch, capsys
                  "--ddb-table", "T", "--s3-bucket", "B", "--region", "us-east-1"])
     assert rc == 2
     err = capsys.readouterr().err
-    assert "云端不可达" in err and "Traceback" not in err
+    # 出错的是头的写（运行态之前）：这个 run 确定没有建成，不说「不确定」
+    assert "云端不可达" in err and "没有建立 run，处理好原因之后请重新提交。" in err
+    assert "不确定" not in err and "Traceback" not in err
+
+
+_NOT_CREATED = "没有建立 run，处理好原因之后请重新提交。"
 
 
 @pytest.mark.parametrize("code, sentence", [
     ("PreconditionFailed", "已经存在，没有重新建立。请重新执行这条命令。"),
-    ("ConditionalRequestConflict", "云端不可达"),
-    ("AccessDenied", "云端不可达"),
+    ("ConditionalRequestConflict", _NOT_CREATED),
+    ("AccessDenied", _NOT_CREATED),
 ])
 def test_cloud_submit_jobs_object_write_failure_exits_2_before_any_table_write(tmp_path, monkeypatch, capsys, code, sentence):
-    """写 jobs 对象（建 run 的第一步）失败：键已存在（412）按 run 已存在报出，别的 S3 错误按写记录失败报出，都以退出码 2 结束、不打
+    """写 jobs 对象（建 run 的第一步）失败：换了键仍得到 412（键已存在）按 run 已存在报出，别的 S3 错误按写记录失败报出，都以退出码 2 结束、不打
     回溯；runs 表一次都没有写（ADR 0030 决定六「建 run 的次序与失败时留下的」）。"""
     from botocore.exceptions import ClientError
 
@@ -531,8 +539,84 @@ def test_cloud_submit_jobs_object_write_failure_exits_2_before_any_table_write(t
                  "--ddb-table", "T", "--s3-bucket", "B", "--region", "us-east-1"])
     cap = capsys.readouterr()
     assert rc == 2 and cap.out == ""
-    assert sentence in cap.err and "Traceback" not in cap.err
+    assert sentence in cap.err and "不确定" not in cap.err and "Traceback" not in cap.err
     assert ("ddb", "put_item") not in record and made["ddb_tables"][0].puts == []
+
+
+def _state_put_failing_with(make, error):
+    """包住假 table 的构造：运行态（STATE）的 put_item 抛 error，头照常写下。"""
+    def make_failing(table, *, region, profile):
+        t = make(table, region=region, profile=profile)
+        real_put = t.put_item
+
+        def put_item(**kw):
+            if kw["Item"]["item_type"] == "STATE":
+                raise error
+            return real_put(**kw)
+
+        t.put_item = put_item
+        return t
+
+    return make_failing
+
+
+@pytest.mark.parametrize("error", ["throttled", "read_timeout"])
+def test_cloud_submit_state_write_error_says_the_run_may_exist_and_how_to_check(tmp_path, monkeypatch, capsys, error):
+    """建 run 写运行态那一步出错（限流在 SDK 重试用尽之后、读超时）：run 有没有建成不确定（ADR 0030 决定六「建 run 的次序与失败时
+    留下的」一项）。submit 以退出码 2 结束、stdout 为空，那一句说不确定、给出与提交成功时同一条可照抄的 `status` 命令，查不到再重新
+    提交；不说「没有建立 run」，也不说「已经存在」。头已写下（运行态之前的各步都成功了）。
+
+    这次提交带了 `--region`：照抄的命令与云端别的提示一样只带前缀，命令之后那一句提醒另给了 `--region` 或 `--profile` 的查看时同样
+    带上，「查不到」才说明这个 run 没有建成。"""
+    from botocore.exceptions import ClientError, ReadTimeoutError
+
+    boom = (ClientError({"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "slow down"}}, "PutItem")
+            if error == "throttled" else ReadTimeoutError(endpoint_url="https://dynamodb.us-east-1.amazonaws.com/"))
+    _clear_resource_env(monkeypatch)
+    _, made, _ = _patch_cloud_handles(monkeypatch, [])
+    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
+    monkeypatch.setattr(m.compose, "_make_ddb_table", _state_put_failing_with(m.compose._make_ddb_table, boom))
+    argv = _cloud_submit_argv(tmp_path)
+    assert argv[argv.index("--region") + 1] == "us-east-1"
+    rc = m.main(argv)
+    cap = capsys.readouterr()
+    assert rc == 2 and cap.out == ""
+    [line] = [ln for ln in cap.err.splitlines() if "不确定" in ln]
+    assert line == (f"submit --backend cloud 写入 run {_FIXED_RUN_ID} 的运行状态记录时出错（{boom}），不确定这个 run 有没有建成。"
+                    f"请先用 gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- 查看，"
+                    "这次提交另给了 --region 或 --profile 的，查看时同样带上；查不到这个 run 再重新提交。")
+    assert _NOT_CREATED not in cap.err and "已经存在" not in cap.err and "已提交" not in cap.err and "Traceback" not in cap.err
+    assert [it["item_type"] for it in made["ddb_tables"][0].puts] == ["META"]
+
+
+def test_cloud_submit_state_write_error_with_a_tunnel_releases_the_daemon_and_says_the_tunnel_is_gone(
+        tmp_path, monkeypatch, capsys, inline_children):
+    """带隧道时运行态那一步出错：守护进程没有收到 run 的标识，submit 先关闭它的标准输入、等它关闭会话退出，再打出「不确定」那一句，
+    句末说明隧道已不再可用、run 如果已经建成其中要访问被测应用的 job 会失败。"""
+    from botocore.exceptions import ClientError
+
+    boom = ClientError({"Error": {"Code": "InternalServerError", "Message": "internal"}}, "PutItem")
+    _patch_cloud_handles(monkeypatch, [])
+    service = _install_fake_tunnel(monkeypatch)
+    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
+    monkeypatch.setattr(m.compose, "_make_ddb_table", _state_put_failing_with(m.compose._make_ddb_table, boom))
+    daemon_when_reported: list[tuple] = []
+    real_progress = m._progress
+
+    def progress(*a, **k):
+        if a and "不确定这个 run 有没有建成" in str(a[0]):
+            daemon_when_reported.append((service.closed, inline_children.only().returncode))
+        real_progress(*a, **k)
+
+    monkeypatch.setattr(m, "_progress", progress)
+    rc = m.main(_cloud_submit_argv(tmp_path, "--expose-local", ORIGIN))
+    inline_children.settle()
+    cap = capsys.readouterr()
+    assert rc == 2 and cap.out == ""
+    [line] = [ln for ln in cap.err.splitlines() if "不确定" in ln]
+    assert line.endswith("查不到这个 run 再重新提交。隧道已不再可用，这个 run 如果已经建成，其中要访问被测应用的 job 会失败。")
+    assert daemon_when_reported == [(True, 0)]   # 会话已关闭，主体已经返回
+    assert inline_children.only().notes == []    # 守护进程没有收到 run 的标识
 
 
 # ---- 本机 run 只走 build_engines（SubprocessEngine），不注入 S3 落点 ----
@@ -810,8 +894,12 @@ def test_submit_cloud_run_already_exists_exits_2_after_releasing_the_daemon(expo
     def make_occupied(table, *, region, profile):
         t = real_make(table, region=region, profile=profile)
 
-        def put_item(**kw):  # 这个 run 的头已在：「条目不存在」的条件挡下，什么都没写
-            raise t.meta.client.exceptions.ConditionalCheckFailedException()
+        def put_item(**kw):  # 这个 run 的头已由别的建 run 写下：「条目不存在」的条件挡下，带回的头指向别的 jobs 对象，什么都没写
+            raise t.meta.client.exceptions.ConditionalCheckFailedException({
+                "Error": {"Code": "ConditionalCheckFailedException", "Message": "The conditional request failed"},
+                "Item": {"run_id": {"S": _FIXED_RUN_ID}, "item_type": {"S": "META"},
+                         "jobs_ref": {"S": f"s3://B/definitions/{_FIXED_RUN_ID}/{'f' * 32}.json"}},
+            }, "PutItem")
 
         t.put_item = put_item
         return t

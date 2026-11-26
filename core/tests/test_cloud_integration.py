@@ -9,7 +9,8 @@
 时对抗验证过的疑点）：DDB 空串 SET / 保留字 / 空 Map / `SET jobs.#sid` 单元素刷；按规模上限取最宽形态的运行态上，结束写整体替换
 jobs 在单条记录的大小上限之内写成；S3 按标识存取判定明细（含中文与
 斜杠的 scope_id，同一个 job 的两份互不覆盖）；云端提交记录（约 550KB 的定义经头与 jobs 对象往返、同一个 run 标识再建时 jobs 对象的
-条件写、缺键得到的错误）。单测（moto）已覆盖行为契约，这里只补「真后端语义」这一层。
+条件写、缺键得到的错误、建 run 的各步已写成而响应丢失时 SDK 的重发被自己挡下）。单测（moto）已覆盖行为契约，这里只补「真后端语义」
+这一层。
 """
 from __future__ import annotations
 
@@ -430,8 +431,8 @@ def _snapshot_real(real_aws, rid: str):
 
 def test_recreating_a_run_changes_no_record_real(real_aws, monkeypatch):
     """实测项 2：同一个 run 标识再建一次。键不同时以 run 已存在失败，头、运行态与先前的 jobs 对象都不改，只多出一个没有记录指向的
-    jobs 对象；让再建取到相同的键（替换随机段的来源）时，jobs 对象的条件写得到 412（PreconditionFailed），以 run 已存在失败，什么都
-    不改、也不多出对象。受限角色下的 412 要部署之后另核。"""
+    jobs 对象，头的条件写被挡下时错误里带回的是先建的那份头；让再建每次都取到相同的键（随机段的来源固定住）时，jobs 对象的条件写得到
+    412（PreconditionFailed），换键仍是同一个键，以 run 已存在失败，什么都不改、也不多出对象。受限角色下的 412 要部署之后另核。"""
     from botocore.exceptions import ClientError
 
     from gherkai_core.adapters.run_store import jobs_object
@@ -457,8 +458,119 @@ def test_recreating_a_run_changes_no_record_real(real_aws, monkeypatch):
             assert after[2] == before[2]
         else:
             assert {k: after[2][k] for k in before[2]} == before[2] and len(after[2]) == len(before[2]) + 1
+            # 头的条件写被挡下时错误里带回已有的头（ReturnValuesOnConditionCheckFailure），它指向先建的 jobs 对象
+            assert exc.value.__cause__.response["Item"]["jobs_ref"] == {"S": before[0]["jobs_ref"]}
         assert store.load_run_meta(rid) == meta
         monkeypatch.undo()
+
+
+# ---- 建 run 的条件写在真实的表与桶上被自己先前已写成的结果挡下（ADR 0030 决定六「建 run 是条件写」条）----
+def _store_with_retry_mode(real_aws, mode: str):
+    """用指定重试模式（legacy 或 standard，其余取 SDK 缺省）的 client 装配 DynamoDBRunStore，返回 (store, DDB client, S3 client)。"""
+    import boto3
+    from botocore.config import Config
+
+    from gherkai_core.adapters.run_store.ddb import DynamoDBRunStore
+    from gherkai_core.adapters.run_store.jobs_object import S3JobsObjects
+    from tests.conftest import DEFINITIONS_PREFIX
+
+    region = real_aws["s3"].meta.region_name
+    cfg = Config(retries={"mode": mode})
+    table = boto3.resource("dynamodb", region_name=region, config=cfg).Table(real_aws["table_name"])
+    s3 = boto3.client("s3", region_name=region, config=cfg)
+    store = DynamoDBRunStore(table, jobs_objects=S3JobsObjects(s3, real_aws["bucket"], DEFINITIONS_PREFIX))
+    return store, table.meta.client, s3
+
+
+def _lose_the_first_response(client, operation: str, *, target) -> tuple[list, list]:
+    """client 上第一次 target 不为 None 的 operation 请求照常发给 AWS、等它完成，然后把收到的响应丢掉，向 SDK 报成读超时：服务端已经
+    执行了这次请求，客户端没有拿到响应。SDK 按可重试的错误重发，重发照常发给 AWS，被第一次写下的内容挡下。target(请求正文或
+    request_dict) 给出这次请求写的是哪一项（DDB 为 item_type，S3 为 URL），不关心的请求返回 None。
+
+    丢响应这一步由用例注入，不靠很短的读超时去碰：那样做时客户端在请求到达之前就关掉了连接，服务端未必执行它（同一台机器上 50 毫秒的
+    读超时，一次执行里 UpdateItem 写成了，另一次执行里 PutItem 没有写成），要测的情形时有时无。要核的是真实的服务对重发怎样答复，
+    这一半照常经过 AWS。
+
+    返回 (记录, 被丢掉的响应的状态码)：记录逐次尝试 (目标, 尝试序号, 结果, 是否收到响应)；收到响应时结果是错误码（没有错误码时为 HTTP
+    状态码），没有收到时是异常类名。"""
+    from botocore.exceptions import ReadTimeoutError
+
+    dropped: list = []
+    log: list = []
+
+    def before_send(request=None, **kw):
+        which = target(request)
+        if dropped or which is None:
+            return None
+        response = client._endpoint.http_session.send(request)  # 照常发出、等到响应：服务端已执行这次请求
+        dropped.append(response.status_code)
+        raise ReadTimeoutError(endpoint_url=request.url)  # 丢掉响应，按读超时报给 SDK，SDK 照常按可重试的错误处理
+
+    def on_attempt(response=None, attempts=None, caught_exception=None, request_dict=None, **kw):
+        which = target(request_dict)
+        if which is None:
+            return None
+        if response is None:
+            outcome = type(caught_exception).__name__
+        else:
+            outcome = response[1].get("Error", {}).get("Code") or str(response[0].status_code)
+        log.append((which, attempts, outcome, response is not None))
+        return None  # 重不重发交给 SDK 自己的重试逻辑
+
+    service = client.meta.service_model.service_id.hyphenize()
+    client.meta.events.register_first(f"before-send.{service}.{operation}", before_send)
+    client.meta.events.register(f"needs-retry.{service}.{operation}", on_attempt)
+    return log, dropped
+
+
+def _ddb_item_type(request) -> str | None:
+    """PutItem 请求写的条目的 item_type；request 是发出之前的请求（before-send）或 request_dict（needs-retry）。"""
+    body = request.body if hasattr(request, "body") else request.get("body")
+    return json.loads(body or b"{}").get("Item", {}).get("item_type", {}).get("S")
+
+
+def _s3_url(request) -> str | None:
+    """PutObject 请求的 URL（含对象键），同上两种形态。"""
+    return request.url if hasattr(request, "url") else request.get("url")
+
+
+@pytest.mark.parametrize("step", ["jobs_object", "META", "STATE"])
+@pytest.mark.parametrize("mode", ["legacy", "standard"])
+def test_create_run_takes_its_own_lost_write_as_written_real(real_aws, mode, step):
+    """建 run 的一步「已写成而响应丢失」（第一次请求照常写成，响应被用例丢掉、报成读超时）：SDK 重发，重发被第一次写下的内容挡下
+    （DDB 条件不成立、S3 得到 412），建 run 按建成返回，记录完整：读回的运行定义与运行态与写入的相同，头指向的 jobs 对象取得回。
+    jobs 对象那一步换了键，先前那个对象没有记录指向、留在桶里。逐次尝试都记下来核对：第一次确实写成了、SDK 只重发一次、重发得到的
+    正是被自己挡下的那种答复。"""
+    store, ddb_client, s3 = _store_with_retry_mode(real_aws, mode)
+    if step == "jobs_object":
+        log, dropped = _lose_the_first_response(s3, "PutObject", target=_s3_url)
+        blocked_by_itself = "PreconditionFailed"
+    else:
+        log, dropped = _lose_the_first_response(
+            ddb_client, "PutItem", target=lambda r: step if _ddb_item_type(r) == step else None)
+        blocked_by_itself = "ConditionalCheckFailedException"
+    rid = _uniq(f"lost-{step.lower()}-{mode}")
+    real_aws["cleanup_run_id"](rid)
+    meta = _sample_run(rid).run_meta
+    state = RunState(run_id=rid, status=Status.PENDING, started_at="t",
+                     jobs={j.scope_id: JobState(j.scope_id, Status.PENDING) for j in meta.jobs})
+
+    store.create_run(meta, state)
+
+    assert dropped == [200], f"第一次请求没有写成（状态码 {dropped}），没有测到要测的情形"
+    first_target, _, first_outcome, first_responded = log[0]
+    assert (first_outcome, first_responded) == ("ReadTimeoutError", False)
+    resends = [outcome for which, attempt, outcome, _ in log if which == first_target and attempt > 1]
+    assert resends == [blocked_by_itself]  # SDK 只重发一次，真实的服务答复的是被第一次写下的内容挡下
+
+    assert store.load_run_meta(rid) == meta
+    assert store.load_run_state(rid) == state
+    head, raw_state, objects = _snapshot_real(real_aws, rid)
+    assert raw_state["write_seq"] == 0 and raw_state["claim_count"] == 0
+    keys = _jobs_keys_real(real_aws, rid)
+    referenced = [k for k in keys if head["jobs_ref"] == f"s3://{real_aws['bucket']}/{k}"]
+    assert len(referenced) == 1
+    assert len(keys) == (2 if step == "jobs_object" else 1)
 
 
 def test_missing_jobs_object_reads_as_missing_key_with_list_permission_real(real_aws):

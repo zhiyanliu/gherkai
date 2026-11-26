@@ -127,6 +127,8 @@ gherkai doctor --json             # 机读 {ok, checks[]}
 | 提交以退出码 2 结束，`引擎 X 的 worker variant '…' 解析失败` | 当前 CLI 版本下，该引擎没有这个 variant 的镜像 | 临时改用 `--worker-variant base` 提交（部署方运行过本版本的 `gherkai deploy` 即有）；请部署方补推该 variant 的步骤见[云端后端](./cloud-backend.md)的「worker 镜像 variant」。报错说的是本机 CLI 旧于后端时，先升级 CLI，不要照旧版本推镜像 |
 | 提交以退出码 2 结束，提示后端没有默认 worker 镜像 variant 指针 | 这个 prefix 下的后端还没完成过本版本的初始化，或默认指针被清掉 | 请部署方运行一次 `gherkai deploy` 完成初始化；急用时提交者用 `--worker-variant base` 显式指定 |
 | `submit --backend cloud` 以退出码 2 结束，`--backend cloud 资源缺失：<资源>（用 --prefix=… 拼出）不存在`；或自检的 `backend.resources` 标 `✗` | `--prefix` 与部署用的不一致，或该 prefix 下还没部署过 | 用部署方给的 prefix，并确认 region 与账户也是部署时那一套；`--report-dir` 同样要与提交时一致 |
+| `submit --backend cloud 写入 run … 的运行状态记录时出错（…），不确定这个 run 有没有建成。请先用 gherkai status … 查看，这次提交另给了 --region 或 --profile 的，查看时同样带上；查不到这个 run 再重新提交。` | 建立 run 的最后一步出错，多为网络中断或限流：云端可能已经建成这个 run、开始执行，也可能没有 | 照抄说明里的 `gherkai status` 命令查看，提交时另给了 `--region` 或 `--profile` 的，在命令后面同样带上（命令只带 `--prefix`，不带时查的是别处的后端）：查得到就照常等它的结果（加 `--wait`），不要重新提交，否则会多出一个 run；查不到（`未找到 run`）再重新提交。带 `--expose-local` 提交时隧道已随之关闭，句末会说明这一点，这个 run 如果已经建成，其中要访问被测应用的 job 会失败，需要时重新提交 |
+| `submit --backend cloud 云端不可达（表/桶/凭证/region）：…。没有建立 run，处理好原因之后请重新提交。` | 写提交记录的前几步出错：凭证、权限、region 或网络；这时 run 确定没有建立 | 按冒号之后的原错误处理，再重新提交 |
 | 自检的 `backend.version` 标 `✗`，`读不到后端版本戳（prefix 配错或后端未部署？）` | 读这个参数本身失败：凭证、权限或网络不通 | 先按上一行核对 prefix 与 region，再确认当前凭证有读 SSM 参数的权限 |
 | 云端 job 判 `error`，报告里看不出原因 | 失败发生在容器里 | 用 `gherkai explain <run_id> --backend cloud` 看 job 的 `message` 与证据；worker 容器日志在 CloudWatch 日志组 `/<prefix>worker/<引擎>`，默认前缀下即 `/gherkai-worker/novaact` 与 `/gherkai-worker/midscene` |
 | `submit --backend cloud` 以退出码 2 结束，`后端没有版本戳 … 带设备目标或使用 --expose-local 的 run 不能提交到它` | 这个后端在 1.4.0 之前部署（那时的部署不写版本戳），之后没有升级过；它会丢掉这类 run 的设备目标或会话预热设置，结果可能被误判为通过 | 请部署方运行 `gherkai deploy` 升级后端；没有使用 `--expose-local` 的桌面 run 不受影响 |
@@ -191,7 +193,7 @@ gherkai doctor --json             # 机读 {ok, checks[]}
 
 | 症状 | 原因 | 处置 |
 |---|---|---|
-| `未找到 run：<run_id>（--report-dir 是否与产生这个 run 的 run 或 submit 一致？）`，云端后端为 `（--prefix/--ddb-table 是否与产生这个 run 的 run 或 submit 一致？）` | 定位参数与产生这个 run 的那条命令不一致 | 照那条命令逐字对齐 `--backend`、`--report-dir`、`--prefix`，给过 `--ddb-table` 的也要一致；不知道 run_id 或想确认它在不在这个后端里，用同一组定位参数执行 `gherkai list-runs` |
+| `未找到 run：<run_id>（--report-dir 是否与产生这个 run 的 run 或 submit 一致？）`，云端后端为 `（--prefix 与 --region 是否与提交这个 run 的 submit 一致？）` | 定位参数与产生这个 run 的那条命令不一致 | 照那条命令逐字对齐 `--backend`、`--report-dir`、`--prefix`，给过 `--ddb-table` 的也要一致；不知道 run_id 或想确认它在不在这个后端里，用同一组定位参数执行 `gherkai list-runs` |
 | `无法读取本机后端的报告目录 …（请检查目录权限，或 --report-dir 是否正确）：…` | 本机后端的 `list-runs` 无法读取报告目录或其中的运行状态文件 | 核对 `--report-dir` 与目录权限 |
 | `没有 scenario 匹配 …`，随后列出这个 run 的全部候选 | `--scope` / `--tags` / `--scenario` 把范围筛成了空集 | 从列出的候选里挑正确的值 |
 | `没有可执行的 scenario：<文件> 里一个 scenario 都没有（常见原因：只有 Feature 头，或 Scenario Outline 的 Examples 没有数据行）` | 没有加筛选，给定的 `.feature` 里也没有任何可执行的 scenario：文件为空、只有 Feature 头、只有 Background 或不含 scenario 的 Rule，或 Scenario Outline 的 Examples 没有数据行 | 补写 scenario，或给 Examples 补上数据行；同时核对传入的路径是否是要测的那批文件 |

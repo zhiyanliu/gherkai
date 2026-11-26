@@ -155,11 +155,17 @@ class RunStore(Protocol):
     # —— 生命周期写入口 ——
     def create_run(self, meta: RunMeta, initial_state: RunState) -> None:
         """写 definition 与初始运行态，只在这个 run 还不存在时成立（ADR 0054 决策五）：run 已存在则抛
-        `errors.RunAlreadyExists`（FileExistsError 的子类）、不改任何已有的记录（本机的判据是以 run 标识命名的位置已是非空目录，云端是
-        jobs 对象的键、META 或 STATE 条目三者之一已在，各步留下什么见 `DynamoDBRunStore.create_run`）。调用方判断「run 已存在」只认这个类型：别的写失败照常抛出，其中也可能有普通的 OSError（本机与
+        `errors.RunAlreadyExists`（FileExistsError 的子类）、不改任何已有的记录（本机的判据是以 run 标识命名的位置已是非空目录；云端的
+        判据与各步留下什么见 `DynamoDBRunStore.create_run`）。调用方判断「run 已存在」只认这个类型：别的写失败照常抛出，其中也可能有普通的 OSError（本机与
         run 同名的位置被文件、符号链接或挂载点占着），那是写记录失败。初始运行态原样写入（通常由 `persist.initial_run_state` 给出），
         新建的运行态各 job 为 pending、认领计数为 0。运行定义里没有 job 即抛 ValueError、不写（`run_status.check_new_run`）：run 的终态
         只由 job 的终态写与结束写带出，没有 job 的 run 没有任何一次写能使它结束（ADR 0031 决定三「取法」）。
+
+        云端实现分三次写（jobs 对象、提交记录的头、运行态），每次都带条件（ADR 0030 决定六「建 run 是条件写」条）。条件写第一次已在
+        服务端生效、响应没有回来而被 SDK 的重发挡下时，云端认出这是这一次自己写成的、按建成处理，不报成 run 已存在。云端的读写错误按
+        出在哪一步分两种：运行态这一步抛 `errors.RunCreationUncertain`（原错误在 `__cause__`），这个 run 有没有建成不确定，调用方
+        要说明不确定、请使用者先按标识查看；此前各步的读写错误原样抛出，运行态还没有写，这个 run 确定没有建成。本机建 run 是一次
+        原子的改名，改名失败即没有建成，没有不确定的情形。
 
         本机实现另有三类失败（ADR 0054 决策三、四；类型在 `adapters/run_store/run_dir`）：报告目录所在的文件系统不合要求
         （`RunDirRejected`）、取生命期锁出错（`LifetimeLockUnavailable`）、建 run 用的暂存目录连续被别的进程占用
