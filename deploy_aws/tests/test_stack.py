@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 
 import aws_cdk as cdk
 from aws_cdk.assertions import Template, Match
@@ -17,6 +18,7 @@ import pytest
 
 from gherkai_deploy_aws import names
 from gherkai_deploy_aws.stack import BackendStack
+from advancer_grants import ENGINES, RESERVED_PREFIXES, advancer_denials, advancer_grants, condition_text
 from synth_fixture import ACCOUNT, REGION, STAMP_VERSION, make_stack as _make_stack, make_template as _template
 
 # Device Farm 夹具（ADR 0051 决策 10、ADR 0033 task role 权限表）：期望值一律写字面量、不经 names 推导——推导函数本身也在被测之列。
@@ -396,24 +398,6 @@ def test_advancer_roles_hold_no_ssm_read():
     assert not offending, f"推进器角色不该再读 SSM 参数：{offending}"
 
 
-def _is_artifacts_bucket_arn(res) -> bool:
-    """资源是产物桶本身的 ARN（`Fn::GetAtt [ArtifactsBucket…, Arn]`），不是桶里对象的 ARN（`<桶 ARN>/*` 的拼接）。"""
-    return (isinstance(res, dict) and "Fn::GetAtt" in res
-            and res["Fn::GetAtt"][0].startswith("ArtifactsBucket") and res["Fn::GetAtt"][1] == "Arn")
-
-
-@pytest.mark.parametrize("role_hint", ["Reconciler", "Kicker"])
-def test_advancer_roles_can_list_the_artifacts_bucket(role_hint):
-    """两个推进器的角色在产物桶上有列举权限（ADR 0030 决定六「jobs 对象取不到时」的后端一项）：有它，取一个不存在的 jobs 对象
-    得到「键不存在」，推进器据此把 run 按运行定义不可用结束；把桶授权收窄到只给对象级读写时，同一情形得到的是拒绝访问，按别的
-    错误原样抛出，这个 run 一直收不了尾。moto 不校验 IAM，行为级测试照不出这一点，只能在合成模板的授权面上断。"""
-    stmts = _role_statements(_template(), role_hint)
-    listing = [st for st in stmts if st.get("Effect") == "Allow"
-               and {"s3:ListBucket", "s3:List*"} & set(_as_list(st.get("Action")))
-               and any(_is_artifacts_bucket_arn(r) for r in _as_list(st.get("Resource")))]
-    assert listing, f"{role_hint} 在产物桶 ARN 上没有 s3:ListBucket（或 s3:List*）：缺键会被读成拒绝访问"
-
-
 def _joined_refs(value) -> list[str]:
     """从模板值（Fn::Join）取出被拼接的资源 Ref 序列：Lambda env 里的逗号分隔串由分隔符夹在片段之间拼成，比 Ref 序列、
     不比 JSON。字面串（如空列表拼出的 ""）→ []。"""
@@ -574,12 +558,20 @@ def test_task_roles_deny_reading_and_writing_the_definitions_prefix(role_hint, c
     assert whole_bucket and {"s3:GetObject", "s3:PutObject"} <= set(_as_list(whole_bucket[0]["Action"]))
 
 
-def test_only_the_task_roles_carry_an_explicit_deny():
-    """显式拒绝只在两个 task role 上：推进器要读定义前缀下的 jobs 对象（读整份运行定义），别的角色上出现拒绝会挡住它。"""
+def test_explicit_denies_are_only_on_the_task_roles_and_the_advancers_and_never_block_reading():
+    """显式拒绝只在两个 task role 与两个推进器的角色上（ADR 0033 task role 权限表与「两个推进 Lambda 的执行角色」表的「显式拒绝」行）；
+    推进器上的拒绝不含读：推进器要读定义前缀下的 jobs 对象（读整份运行定义），拒绝挡住读时每个 run 都读不出定义。退出观察者与 Scheduler
+    执行角色上没有拒绝。"""
     t = _template(context=DF_CONTEXT)
-    with_deny = {json.dumps(p["Properties"]["Roles"]) for p in t.find_resources("AWS::IAM::Policy").values()
-                 if any(st["Effect"] == "Deny" for st in p["Properties"]["PolicyDocument"]["Statement"])}
-    assert len(with_deny) == 2 and all("TaskRole" in r for r in with_deny), with_deny
+    denies: dict[str, list[dict]] = {}  # 角色的逻辑 id（去掉哈希后缀）→ 它上面的拒绝
+    for p in t.find_resources("AWS::IAM::Policy").values():
+        found = [st for st in p["Properties"]["PolicyDocument"]["Statement"] if st["Effect"] == "Deny"]
+        for role in p["Properties"]["Roles"] if found else ():
+            denies.setdefault(_logical_base(role["Ref"]), []).extend(found)
+    assert sorted(denies) == ["KickerFnServiceRole", "ReconcilerFnServiceRole", "TaskRoleMidscene", "TaskRoleNovaact"], sorted(denies)
+    advancer_denied = {a for role in ("KickerFnServiceRole", "ReconcilerFnServiceRole")
+                       for st in denies[role] for a in _as_list(st["Action"])}
+    assert advancer_denied == {"s3:PutObject", "s3:PutObjectTagging"}, sorted(advancer_denied)
 
 
 # ---- Device Farm 授权（ADR 0033 task role 权限表 devicefarm / 应用前缀各行、ADR 0051 决策 9 与 10）----
@@ -1177,14 +1169,6 @@ def test_exit_observer_env_is_only_the_events_table_and_region():
     assert fn["Properties"]["Environment"]["Variables"] == {"EVENTS_TABLE": "gherkai-events", "REGION": REGION}
 
 
-# DynamoDB 只读动作白名单（`grant_read_data` 授的那一组）：下面按角色断言 events 表动作集时，用它把「读」与「写」分开——
-# 读面随 CDK 版本可能增项（加一个只读动作不构成权限风险），写面必须逐字锁死。
-_DDB_READ_ACTIONS = frozenset({
-    "dynamodb:BatchGetItem", "dynamodb:ConditionCheckItem", "dynamodb:DescribeTable", "dynamodb:GetItem",
-    "dynamodb:GetRecords", "dynamodb:GetShardIterator", "dynamodb:Query", "dynamodb:Scan",
-})
-
-
 def _events_table_actions(t: Template, role_hint: str) -> set[str]:
     """某角色对 events **表**（不含其 Stream）的全部授权动作。Stream 语句另算：那是事件源订阅，不是表数据面。"""
     out: set[str] = set()
@@ -1214,21 +1198,6 @@ def test_exit_observer_can_only_putitem_on_events_table():
     assert acts == {"dynamodb:PutItem"}, f"events 表授权面应恰是 PutItem，实际 {sorted(acts)}"
 
 
-@pytest.mark.parametrize("role_hint", ["Reconciler", "Kicker"])
-def test_advancer_events_table_face_is_read_plus_putitem(role_hint):
-    """两个推进器对 events 表只有 **读 + PutItem**，不得有 Update/Delete/BatchWrite。
-
-    读：重放该 run 的全部事件算现态。PutItem：两条路径要自己追加退出记录——launch 失败补偿与 job timeout 处置
-    （ADR 0034 机制二推论 +「job timeout」节）；缺它这两条路径在真实 IAM 下 AccessDenied，而 moto 不校验 IAM、
-    行为级测试照不出这类缺权限，故只能在合成模板的授权面上断。写面逐字锁死是本护栏的要点：`grant_write_data`
-    会连带 BatchWriteItem/UpdateItem/DeleteItem，破 events 的 append-only 写模型（ADR 0033「动作维度全最小」）。
-    """
-    acts = _events_table_actions(_template(), role_hint)
-    assert {"dynamodb:GetItem", "dynamodb:Query"} <= acts, f"{role_hint} 缺 events 表读权限（重放会 AccessDenied）：{sorted(acts)}"
-    assert acts - _DDB_READ_ACTIONS == {"dynamodb:PutItem"}, \
-        f"{role_hint} 对 events 表的写面应恰是 PutItem，实际 {sorted(acts - _DDB_READ_ACTIONS)}"
-
-
 def _advancer_stmts(t: Template, role_hint: str) -> set[str]:
     """某推进器执行角色上的全部 policy 语句（规范化成可比字符串）。剔掉 event source mapping 自动加的 Stream 读语句——
     两个推进器订阅的表不同（runs vs events），这是它们**唯一**的合法权限差异（触发源，见 stack._advancer_function docstring）。"""
@@ -1253,7 +1222,7 @@ def test_reconciler_and_kicker_have_the_same_permission_face():
     assert rec and rec == kick, f"仅 reconciler：{rec - kick}\n仅 kicker：{kick - rec}"
 
 
-# ---- 推进器执行角色的授权全集（ADR 0033 资源清单 10.、「IAM 最小权限」节「无状态批量运行链的 3 个 Lambda 执行角色」）----
+# ---- 推进器执行角色的授权全集（ADR 0033「IAM 最小权限」节「两个推进 Lambda 的执行角色」表；资源清单 10.）----
 def _logical_base(logical_id: str) -> str:
     """逻辑 id 去掉构造库加的 8 位哈希后缀（`RunsTable9D121A51` 记作 `RunsTable`），授权全集按它记资源、不随哈希变化。"""
     return re.sub(r"[0-9A-F]{8}$", "", logical_id)
@@ -1261,7 +1230,7 @@ def _logical_base(logical_id: str) -> str:
 
 def _resource_label(res) -> str:
     """把策略里的资源写成可读的标签：字面量 ARN 原样；`Fn::GetAtt [X, Arn]` 记作 `X`，取别的属性记作 `X.属性`；
-    无分隔符的 `Fn::Join` 逐段拼接（`RunsTable/index/*`）。别的写法直接失败，不让认不出的资源混进比较。"""
+    无分隔符的 `Fn::Join` 逐段拼接（`ArtifactsBucket/*`）。别的写法直接失败，不让认不出的资源混进比较。"""
     if isinstance(res, str):
         return res
     if "Fn::GetAtt" in res:
@@ -1272,91 +1241,172 @@ def _resource_label(res) -> str:
     raise AssertionError(f"认不出的资源写法：{res}")
 
 
-def _grants(t: Template, role_hint: str) -> set[tuple[str, str, str]]:
-    """某角色全部策略语句展开成 (动作, 资源标签, 条件) 的集合；条件按 JSON 写出，没有条件记空串。只收 Allow。"""
-    out: set[tuple[str, str, str]] = set()
+def _grants(t: Template, role_hint: str) -> dict[str, set[tuple[str, str, str]]]:
+    """某角色全部策略语句按效果（`Allow`、`Deny`）展开成 (动作, 资源标签, 条件) 的集合；条件按 JSON 写出，没有条件记空串。两种效果
+    恒有键（没有拒绝时为空集）；别的效果或写法（`NotAction`、`NotResource`）直接失败。"""
+    out: dict[str, set[tuple[str, str, str]]] = {"Allow": set(), "Deny": set()}
     for st in _role_statements(t, role_hint):
-        assert st["Effect"] == "Allow", f"{role_hint} 上出现了非 Allow 的语句：{st}"
-        cond = json.dumps(st["Condition"], sort_keys=True) if "Condition" in st else ""
+        assert st["Effect"] in out and {"Action", "Resource"} <= set(st), f"{role_hint} 上出现了认不出的语句：{st}"
+        cond = condition_text(st.get("Condition"))
         for action in _as_list(st["Action"]):
             for res in _as_list(st["Resource"]):
-                out.add((action, _resource_label(res), cond))
+                out[st["Effect"]].add((action, _resource_label(res), cond))
     return out
-
-
-_PASS_TO_SCHEDULER = json.dumps({"StringEquals": {"iam:PassedToService": "scheduler.amazonaws.com"}}, sort_keys=True)
-# 构造库 grant_read_write_data（runs 表）与 grant_read_data（events 表）、grant_read_write（产物桶）授出的动作形态
-_CDK_DDB_READ = ("dynamodb:BatchGetItem", "dynamodb:ConditionCheckItem", "dynamodb:DescribeTable", "dynamodb:GetItem",
-                 "dynamodb:GetRecords", "dynamodb:GetShardIterator", "dynamodb:Query", "dynamodb:Scan")
-_CDK_DDB_WRITE = ("dynamodb:BatchWriteItem", "dynamodb:DeleteItem", "dynamodb:PutItem", "dynamodb:UpdateItem")
-_CDK_S3_READ_WRITE = ("s3:Abort*", "s3:DeleteObject*", "s3:GetBucket*", "s3:GetObject*", "s3:List*", "s3:PutObject",
-                      "s3:PutObjectLegalHold", "s3:PutObjectRetention", "s3:PutObjectTagging", "s3:PutObjectVersionTagging")
-
-
-def _advancer_expected_grants(prefix: str) -> set[tuple[str, str, str]]:
-    """推进器执行角色在触发源之外的授权全集。runs 表与产物桶取构造库「读写」授权的形态：ADR 只写到「读写」、没有逐个列出动作；
-    其中 BatchWriteItem、DeleteItem、Scan、s3:DeleteObject*、PutObjectLegalHold、PutObjectRetention、PutObjectVersionTagging 没有
-    code 路径使用，收窄要先在 ADR 里列出动作、再在真实 IAM 下逐项核对。锁全集：多授与少授都在这里失败。"""
-    sched = f"arn:aws:scheduler:{REGION}:{ACCOUNT}:schedule/{prefix}schedules/*"
-    task_defs = [f"arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{prefix}{e}-worker:*" for e in ("midscene", "novaact")]
-    return (
-        {(a, r, "") for a in _CDK_DDB_READ + _CDK_DDB_WRITE for r in ("RunsTable", "RunsTable/index/*")}
-        | {(a, "EventsTable", "") for a in _CDK_DDB_READ + ("dynamodb:PutItem",)}
-        | {(a, r, "") for a in _CDK_S3_READ_WRITE for r in ("ArtifactsBucket", "ArtifactsBucket/*")}
-        | {("ecs:RunTask", r, "") for r in task_defs}
-        | {(a, "*", "") for a in ("ecs:DescribeTasks", "ecs:ListTasks", "ecs:StopTask")}
-        | {(a, sched, "") for a in ("scheduler:CreateSchedule", "scheduler:DeleteSchedule")}
-        | {("iam:PassRole", "TimeoutSchedulerRole", _PASS_TO_SCHEDULER)}
-        | {("iam:PassRole", r, "") for r in ("TaskExecutionRole", "TaskRoleMidscene", "TaskRoleNovaact")}
-    )
-
-
-def _advancer_required_grants(prefix: str) -> dict[tuple[str, str], str]:
-    """ADR 0033 资源清单 10. 逐项点名的授权，键是 (动作, 资源标签)、值是用途。授权全集收窄时，这些项要留下。"""
-    sched = f"arn:aws:scheduler:{REGION}:{ACCOUNT}:schedule/{prefix}schedules/*"
-    required = {
-        ("dynamodb:GetItem", "RunsTable"): "runs 表读",
-        ("dynamodb:PutItem", "RunsTable"): "runs 表写",
-        ("dynamodb:UpdateItem", "RunsTable"): "runs 表条件写（运行态）",
-        ("dynamodb:GetItem", "EventsTable"): "events 表读",
-        ("dynamodb:Query", "EventsTable"): "events 表读（重放）",
-        ("dynamodb:PutItem", "EventsTable"): "launch 失败补偿与 job 到点停止直写退出记录",
-        ("s3:GetObject", "ArtifactsBucket/*"): "桶读（jobs 对象、判定明细）",
-        ("s3:PutObject", "ArtifactsBucket/*"): "桶写（判定明细、报告、job 输入）",
-        ("s3:PutObjectTagging", "ArtifactsBucket/*"): "job 输入带过期用的对象 tag",
-        ("s3:ListBucket", "ArtifactsBucket"): "取不存在的 jobs 对象得到键不存在",
-        ("ecs:DescribeTasks", "*"): "退出码兜底、job 到点停止的定位",
-        ("ecs:StopTask", "*"): "job 到点停止、run 结束之后的清扫",
-        ("ecs:ListTasks", "*"): "按 run id 定位与清扫 task",
-        ("scheduler:CreateSchedule", sched): "建一次性定时触发",
-        ("scheduler:DeleteSchedule", sched): "触发之后自动删除的前置",
-        ("iam:PassRole", "TimeoutSchedulerRole"): "把执行 role 交给定时触发",
-        ("iam:PassRole", "TaskExecutionRole"): "起 task",
-    }
-    for e in ("midscene", "novaact"):
-        required[("ecs:RunTask", f"arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{prefix}{e}-worker:*")] = "起 task"
-        required[("iam:PassRole", f"TaskRole{e.capitalize()}")] = "起 task"
-    return required
 
 
 @pytest.mark.parametrize("prefix", ["gherkai-", "prod-"])
 @pytest.mark.parametrize("role_hint, trigger_table", [("Reconciler", "EventsTable"), ("Kicker", "RunsTable")])
 def test_advancer_role_grants_are_exactly_the_listed_set(role_hint, trigger_table, prefix):
-    """推进器执行角色的「动作 × 资源」逐条与 ADR 0033 资源清单 10. 的清单比对：触发源（事件源映射自动加的 Stream 读与
-    ListStreams）单独核对、只订阅各自那张表；其余比全集，并逐项核对清单点名的每一项都被覆盖（按 IAM 的通配语义匹配动作）。
-    moto 不校验 IAM，行为级测试照不出缺权限：runs 表只剩读时条件写全被拒、后端推进不了任何 run；桶只剩读时判定明细与报告写不进；
-    缺 ListTasks 或 StopTask 时 job 到点停止找不到或停不了 task。这些只能在合成模板的授权面上断。"""
-    from fnmatch import fnmatchcase
-
+    """推进器执行角色的「动作 × 资源 × 条件」逐条与清单（`advancer_grants` 与 `advancer_denials`，即 ADR 0033「IAM 最小权限」节「两个推进
+    Lambda 的执行角色」表）比全集，允许与显式拒绝各比一次：多授、少授与少拒都在这里失败。触发源（事件源映射自动加的 Stream 读与
+    ListStreams）单独核对、只订阅各自那张表；角色上只挂写日志的托管策略一项。用构造库的读写授权集时，没有 code 路径用到的动作（含删除）
+    在「多授」里列出；ECS 的动作不限定 cluster 时同样。moto 不校验 IAM，行为级测试照不出缺权限：runs 表没有条件写时后端推进不了任何
+    run；桶上没有列举权限时缺键被读成拒绝访问；缺 ListTasks 或 StopTask 时 job 到点停止与清扫找不到或停不了 task。这些只能在合成模板的
+    授权面上断；有用例经两个 handler 走到的路径上发出的调用都在清单里，由 `test_lambda_handlers.py` 的调用记录核对。"""
     t = _template(prefix=prefix)
-    grants = _grants(t, role_hint)
+    by_effect = _grants(t, role_hint)
+    assert by_effect["Deny"] == set(advancer_denials()), \
+        f"多拒：{sorted(by_effect['Deny'] - set(advancer_denials()))}\n少拒：{sorted(set(advancer_denials()) - by_effect['Deny'])}"
+    grants = by_effect["Allow"]
     trigger = {g for g in grants if g[1].endswith(".StreamArn") or g[0] == "dynamodb:ListStreams"}
     assert trigger == {(a, f"{trigger_table}.StreamArn", "") for a in
                        ("dynamodb:DescribeStream", "dynamodb:GetRecords", "dynamodb:GetShardIterator")} \
         | {("dynamodb:ListStreams", "*", "")}, sorted(trigger)
     rest = grants - trigger
-    expected = _advancer_expected_grants(prefix)
-    assert rest == expected, f"多授：{sorted(rest - expected)}\n少授：{sorted(expected - rest)}"
-    for (action, res), purpose in _advancer_required_grants(prefix).items():
-        assert any(fnmatchcase(action, a) and r == res for a, r, _c in rest), f"{role_hint} 缺 {action} on {res}（{purpose}）"
+    listed = advancer_grants(region=REGION, account=ACCOUNT, prefix=prefix)
+    missing = {g: listed[g] for g in set(listed) - rest}
+    assert rest == set(listed), f"多授：{sorted(rest - set(listed))}\n少授：{sorted(missing.items())}"
     _assert_lambda_role_has_only_basic_execution_managed_policy(t, f"{role_hint}FnServiceRole")
+
+
+def _sorted_statements(stmts: list[dict]) -> list[dict]:
+    """语句按 JSON 排序，各语句里成列表的资源也排序：比的是授了什么，不是构造库排列资源的次序。"""
+    normalized = [{**st, "Resource": sorted(st["Resource"])} if isinstance(st.get("Resource"), list) else st for st in stmts]
+    return sorted(normalized, key=lambda st: json.dumps(st, sort_keys=True))
+
+
+@pytest.mark.parametrize("prefix", ["gherkai-", "prod-"])
+@pytest.mark.parametrize("role_hint", ["Reconciler", "Kicker"])
+def test_advancer_ecs_grants_are_limited_to_this_cluster(role_hint, prefix):
+    """推进器的 ECS 授权恰为三条语句（ADR 0033「IAM 最小权限」节「两个推进 Lambda 的执行角色」表）：RunTask 的资源是两个 task-def family 的
+    全部 revision、带条件 `ArnEquals` `ecs:cluster` 为本 cluster 的 ARN；DescribeTasks 与 StopTask 的资源是本 cluster 的 task
+    （`task/{prefix}cluster/*`，不带条件）；ListTasks 的资源是 `*`、带与 RunTask 同一个条件。不带限定时，RunTask 能把 worker 起在别的
+    cluster 里（那里的 task 本 cluster 的退出观察链看不到，推进器也列不出、停不了），StopTask 能停账户里任何 cluster 的 task。换一个前缀
+    再合成，资源与条件随之变：写死缺省前缀的 cluster 名在这里照得出。期望值写字面量。"""
+    stmts = [st for st in _role_statements(_template(prefix=prefix), role_hint)
+             if any(a.startswith("ecs:") for a in _as_list(st["Action"]))]
+    in_cluster = {"ArnEquals": {"ecs:cluster": f"arn:aws:ecs:{REGION}:{ACCOUNT}:cluster/{prefix}cluster"}}
+    assert _sorted_statements(stmts) == _sorted_statements([
+        {"Action": "ecs:RunTask", "Effect": "Allow", "Condition": in_cluster,
+         "Resource": [f"arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{prefix}{e}-worker:*" for e in ("novaact", "midscene")]},
+        {"Action": ["ecs:DescribeTasks", "ecs:StopTask"], "Effect": "Allow",
+         "Resource": f"arn:aws:ecs:{REGION}:{ACCOUNT}:task/{prefix}cluster/*"},
+        {"Action": "ecs:ListTasks", "Effect": "Allow", "Resource": "*", "Condition": in_cluster},
+    ]), stmts
+
+
+@pytest.mark.parametrize("prefix", ["gherkai-", "prod-"])
+@pytest.mark.parametrize("role_hint", ["Reconciler", "Kicker"])
+def test_advancer_roles_deny_writing_the_definitions_and_app_prefixes(role_hint, prefix):
+    """推进器的角色恰有一条显式拒绝（ADR 0033「两个推进 Lambda 的执行角色」表「显式拒绝」行）：定义前缀与应用前缀下的全部对象上的
+    `s3:PutObject` 与 `s3:PutObjectTagging`。整桶对象的读写照旧，拒绝是写的唯一例外；读不在拒绝之内（读定义前缀下的 jobs 对象是推进的
+    前提）。两个前缀取命名真源的常量，与写这两处的一方同源；对两个前缀逐个核对拒绝的资源。期望值写字面量。"""
+    assert (names.DEFINITIONS_PREFIX, names.APP_OBJECT_PREFIX) == ("definitions/", "apps/") == tuple(RESERVED_PREFIXES)
+    stmts = _role_statements(_template(prefix=prefix), role_hint)
+    [deny] = [st for st in stmts if st["Effect"] == "Deny"]
+    assert sorted(_as_list(deny["Action"])) == ["s3:PutObject", "s3:PutObjectTagging"], deny
+    assert "Condition" not in deny, deny
+    labels = [_resource_label(r) for r in _as_list(deny["Resource"])]
+    for reserved in ("definitions/", "apps/"):
+        assert f"ArtifactsBucket/{reserved}*" in labels, (reserved, labels)
+    assert len(labels) == 2, labels
+    [whole_bucket] = [st for st in stmts if st["Effect"] == "Allow"
+                      and [_resource_label(r) for r in _as_list(st["Resource"])] == ["ArtifactsBucket/*"]]
+    assert sorted(_as_list(whole_bucket["Action"])) == ["s3:GetObject", "s3:PutObject", "s3:PutObjectTagging"], whole_bucket
+
+
+# ---- 授权清单与 ADR 的表逐行一致（ADR 0033「IAM 最小权限」节「护栏」一条①）----
+_ADR_0033 = Path(__file__).resolve().parents[2] / "docs" / "adr" / "0033-iac-aws-backend-and-composition-wiring.md"
+_ADVANCER_TABLE_HEADING = "**两个推进 Lambda 的执行角色**"
+
+
+def _adr_advancer_rows() -> list[tuple[str, str]]:
+    """ADR 0033「两个推进 Lambda 的执行角色」表的各数据行：（动作列, 目标资源列）。找不到表时直接失败。"""
+    lines = _ADR_0033.read_text(encoding="utf-8").splitlines()
+    start = next((i for i, line in enumerate(lines) if line.startswith(_ADVANCER_TABLE_HEADING)), None)
+    assert start is not None, f"ADR 0033 里找不到以 {_ADVANCER_TABLE_HEADING} 开头的段落"
+    rows: list[tuple[str, str]] = []
+    for line in lines[start + 1:]:
+        if not line.startswith("|"):
+            if rows:
+                break
+            continue
+        if line.startswith(("| 动作", "|---")):
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        rows.append((cells[0], cells[1]))
+    assert rows, "ADR 0033 的推进器授权表是空的"
+    return rows
+
+
+def _adr_advancer_grants(*, region: str, account: str, prefix: str) -> dict[str, set[tuple[str, str, str]]]:
+    """把 ADR 的表换成清单的形态：效果（`Allow`、`Deny`）→（动作, 资源标签, 条件）的集合。
+
+    动作列以「显式拒绝」开头的行是 `Deny`，其余是 `Allow`；动作取动作列里写成 `服务:动作` 的代码片段。资源取资源列里条件之前（「条件」
+    二字之前）的全部代码片段，占位（`{prefix}`、`{region}`、`{account}`）换成取值，`{engine}` 按两个引擎展开；表与执行角色按 `named` 认成
+    清单的资源标签，产物桶与桶里的对象记 `ArtifactsBucket` 与 `ArtifactsBucket/<键的写法>`，其余 ARN 与 `*` 原样；「同上」沿用上一行，两个
+    task role 与 execution role 那一行按文字认。条件从两列的文字里认：资源列的「`ecs:cluster` 为本 cluster 的 ARN（`…`）」与动作列的
+    `iam:PassedToService=…`。认不出的写法直接失败：表的写法改了，这里随之改。"""
+    def fill(text: str) -> str:
+        return text.replace("{prefix}", prefix).replace("{region}", region).replace("{account}", account)
+
+    named = {f"{prefix}runs": ["RunsTable"], f"{prefix}events": ["EventsTable"],
+             f"{prefix}timeout-scheduler": ["TimeoutSchedulerRole"]}
+    bucket = f"arn:aws:s3:::{prefix}artifacts"
+    task_roles = "task execution role 与两个引擎的 task role"
+    out: dict[str, set[tuple[str, str, str]]] = {"Allow": set(), "Deny": set()}
+    previous: list[str] | None = None
+    for action_cell, resource_cell in _adr_advancer_rows():
+        effect = "Deny" if action_cell.startswith("显式拒绝") else "Allow"
+        actions = re.findall(r"`([a-z0-9-]+:[A-Za-z]+)`", action_cell)
+        assert actions, f"认不出动作：{action_cell}"
+        if resource_cell.startswith("同上"):
+            assert previous is not None, f"第一行不能写同上：{resource_cell}"
+            resources = previous
+        elif resource_cell.startswith(task_roles):
+            resources = ["TaskExecutionRole"] + [f"TaskRole{e.capitalize()}" for e in ENGINES]
+        else:
+            tokens = [fill(t) for t in re.findall(r"`([^`]+)`", resource_cell.split("条件", 1)[0])]
+            assert tokens, f"认不出资源：{resource_cell}"
+            resources = []
+            for token in tokens:
+                if token in named:
+                    resources += named[token]
+                elif token == bucket or token.startswith(f"{bucket}/"):
+                    resources.append("ArtifactsBucket" + token[len(bucket):])
+                elif "{engine}" in token:
+                    resources += [token.replace("{engine}", e) for e in ENGINES]
+                elif token.startswith("arn:") or token == "*":
+                    resources.append(token)
+                else:
+                    pytest.fail(f"认不出资源的写法：{token}（{resource_cell}）")
+        condition: dict = {}
+        if in_cluster := re.search(r"`ecs:cluster` 为本 cluster 的 ARN（`([^`]+)`）", resource_cell):
+            condition = {"ArnEquals": {"ecs:cluster": fill(in_cluster.group(1))}}
+        elif passed := re.search(r"`iam:PassedToService=([^`]+)`", action_cell):
+            condition = {"StringEquals": {"iam:PassedToService": passed.group(1)}}
+        out[effect] |= {(a, r, condition_text(condition)) for a in actions for r in resources}
+        previous = resources
+    return out
+
+
+def test_the_advancer_grant_list_follows_the_adr_table():
+    """授权清单（`advancer_grants` 与 `advancer_denials`，测试一侧唯一的一份）恰是 ADR 0033「两个推进 Lambda 的执行角色」表列的允许与显式
+    拒绝，按差集逐项核对：清单与合成模板由 `test_advancer_role_grants_are_exactly_the_listed_set` 比全集，这里补上清单与 ADR 之间的一段，
+    三者之一单独改了即失败（例如 code 新用到一种调用，stack 与清单同改了、ADR 的表没有跟上）。"""
+    adr = _adr_advancer_grants(region=REGION, account=ACCOUNT, prefix="gherkai-")
+    for effect, listed in (("Allow", set(advancer_grants(region=REGION, account=ACCOUNT, prefix="gherkai-"))),
+                           ("Deny", set(advancer_denials()))):
+        assert listed, effect
+        assert adr[effect] == listed, \
+            f"{effect} 只在 ADR 的表里：{sorted(adr[effect] - listed)}\n只在清单里：{sorted(listed - adr[effect])}"

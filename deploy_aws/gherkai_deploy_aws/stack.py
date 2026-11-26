@@ -15,8 +15,9 @@
   （都带 filter：events 表那条排除 TTL 过期删除（anything-but REMOVE），kicker 那条有两条过滤，只收 STATE 条目的新建与
   使 run 成为终态的那次写）+ 一次性定时触发的专用 schedule group {prefix}schedules（触发本身由推进器运行期建，不归 stack）
 - IAM：每引擎一个 task role（最小权限，对定义前缀 definitions/ 下的对象显式拒绝读写；拿到 Device Farm 项目 ARN 时 Midscene 的
-  另加设备与应用前缀权限，见 _grant_midscene_devices）+ 共享 execution role + 3 个 Lambda 执行角色 + 一次性定时触发的
-  Scheduler 执行角色 {prefix}timeout-scheduler
+  另加设备与应用前缀权限，见 _grant_midscene_devices）+ 共享 execution role + 3 个 Lambda 执行角色（两个推进器的授权按动作 × 资源
+  逐项写出，起、描述、停止与列举 task 限定在本 cluster，对定义前缀与应用前缀下的对象显式拒绝写，见 _advancer_function）+ 一次性定时
+  触发的 Scheduler 执行角色 {prefix}timeout-scheduler
 - VPC + worker 安全组 WorkerSg：子网与安全组 ID 经环境变量注给两个推进器 Lambda（起 worker task 的只有它们），不写进 SSM
 - SSM 部署戳（**stack 资源、非命令事后 put_parameter**——与部署事务同生死、回滚不留错值，ADR 0037 决策 6）：
   /{prefix}backend/version（版本真源，供 preflight skew 比对，ADR 0037 决策 7）、
@@ -609,6 +610,8 @@ class BackendStack(Stack):
         events 表名与 region（ADR 0033 资源清单 10.）。
         """
         cluster_name = names.default_name(self.prefix, names.BASE_CLUSTER)
+        # 本 cluster 的 ARN：EventBridge 规则按它过滤 STOPPED 事件，两个推进器起 task 与列 task 的授权以它为条件
+        cluster_arn = f"arn:aws:ecs:{self.region}:{self.account}:cluster/{cluster_name}"
         code = lambda_.Code.from_asset(self._build_lambda_asset())
         events_table_name = names.default_name(self.prefix, names.BASE_EVENTS_TABLE)
         # 两个推进器共用的基础 env（下面 advancer_env 在它之上加起 task 的几项）。exit-observer 的 env 另写在 ① 处，只有 events
@@ -657,7 +660,7 @@ class BackendStack(Stack):
                 detail_type=["ECS Task State Change"],
                 detail={
                     "lastStatus": ["STOPPED"],
-                    "clusterArn": [f"arn:aws:ecs:{self.region}:{self.account}:cluster/{cluster_name}"],
+                    "clusterArn": [cluster_arn],
                 },
             ),
             targets=[targets.LambdaFunction(exit_observer)],
@@ -700,8 +703,12 @@ class BackendStack(Stack):
             f"arn:aws:ecs:{self.region}:{self.account}:task-definition/{names.task_def_name(self.prefix, e)}:*"
             for e in names.ENGINES
         ]
+        # 描述与停 task 的资源域：本 cluster 的 task。这个写法要求 task ARN 是带 cluster 名的长格式（取决于部署账户的设置，是部署之后核的
+        # 前提，ADR 0033「IAM 最小权限」节「部署之后核的前提」②）；cluster 名之后的斜杠使名字以本 cluster 名开头的别的 cluster 的 task
+        # 不匹配（同一节「两个推进 Lambda 的执行角色」表）
+        cluster_tasks_arn = f"arn:aws:ecs:{self.region}:{self.account}:task/{cluster_name}/*"
         # ② reconciler Lambda（重；读全量重放、起 task、写终态与生成报告）与 ③ kicker（踢启器）Lambda 是**同一套装配**
-        #    （env + 表/桶 grant + 起 task/停 task/超时 schedule 全套策略），只差入口 handler 与触发源——分工：kicker「让 run
+        #    （env + 执行角色的逐项授权：表与桶、起 task/停 task、一次性定时触发），只差入口 handler 与触发源——分工：kicker「让 run
         #    动起来」（runs 表 Stream 上 STATE 的新建冷启动、终态写之后清扫，加一次性定时触发）/ reconciler「推着走」（events 表 Stream）。
         #    两侧 env 与权限面**必须同**（kicker 起首批、reconciler 续起，权限/并发不一致就会「首批能起、续起失败」），
         #    故装配抽成 _advancer_function 一份、别复写两遍。
@@ -721,8 +728,8 @@ class BackendStack(Stack):
             "ReconcilerFn",
             function_name=names.default_name(self.prefix, names.BASE_RECONCILER_LAMBDA),  # 真同源（gherkai_runtime.names）——cli preflight 据 --prefix 拼同名探活（ADR 0033）
             handler="reconciler.handler", code=code, environment=advancer_env,
-            task_def_arns=task_def_arns, schedule_arns=schedule_arns, schedule_group=schedule_group,
-            scheduler_role=scheduler_role,
+            task_def_arns=task_def_arns, cluster_arn=cluster_arn, cluster_tasks_arn=cluster_tasks_arn,
+            schedule_arns=schedule_arns, schedule_group=schedule_group, scheduler_role=scheduler_role,
         )
         # events 表 Stream → reconciler（NEW_IMAGE；worker PutItem / task_exited 触发推进）。
         # filter **排除 REMOVE**：events 表开 TTL（见 `_storage` 的 time_to_live_attribute），过期删除同样进
@@ -744,8 +751,8 @@ class BackendStack(Stack):
             function_name=kicker_name,  # 真同源（gherkai_runtime.names）——cli preflight 据 --prefix 拼同名探活；Scheduler 执行角色与 KICKER_ARN 按它拼出确定性 ARN
             handler="reconciler.kicker_handler",  # 同一 reconciler.py、不同入口
             code=code, environment=advancer_env,
-            task_def_arns=task_def_arns, schedule_arns=schedule_arns, schedule_group=schedule_group,
-            scheduler_role=scheduler_role,
+            task_def_arns=task_def_arns, cluster_arn=cluster_arn, cluster_tasks_arn=cluster_tasks_arn,
+            schedule_arns=schedule_arns, schedule_group=schedule_group, scheduler_role=scheduler_role,
         )
         # runs 表 Stream → kicker，两条 filter、命中任一即触发（ADR 0033 资源清单 13.）：
         # ① STATE 条目的新建（eventName 为 INSERT、新映像的 item_type 为 STATE）：起首批 job。只收 STATE、不收 META 的新建：建 run 先写
@@ -780,11 +787,19 @@ class BackendStack(Stack):
         CfnOutput(self, "KickerFnName", value=kicker.function_name)
 
     def _advancer_function(self, construct_id: str, *, function_name: str, handler: str, code, environment: dict,
-                           task_def_arns: list, schedule_arns: list, schedule_group, scheduler_role):
-        """推进器 Lambda（reconciler / kicker）的同一套装配：Function + 表/桶 grant + 起 task/停 task/一次性定时触发全套策略。
+                           task_def_arns: list, cluster_arn: str, cluster_tasks_arn: str, schedule_arns: list,
+                           schedule_group, scheduler_role):
+        """推进器 Lambda（reconciler / kicker）的同一套装配：Function + 执行角色的授权（表与桶、起 task/停 task、一次性定时触发）。
 
         两个推进器分工不同、权限面与 env 相同（ADR 0034）——曾整段复写两遍，单侧改漏即权限分叉（首批能起、续起失败）。
         触发源（events/runs 表 Stream）不在此挂：那是两者唯一的差别，留在调用点。
+
+        授权逐项对应 ADR 0033「IAM 最小权限」节「两个推进 Lambda 的执行角色」表：每条语句按动作 × 目标资源写出，不用构造库的读写授权集
+        （那些集合带出没有 code 路径用到的动作，其中有删除，内容还随构造库版本变化）。事件源映射加的流读取与写日志的托管策略由构造库
+        随资源加，不在这里。改这里的授权时同改 ADR 的表与 tests/advancer_grants.py 的清单：清单与合成模板、清单与 ADR 的表各由
+        tests/test_stack.py 比全集；有用例经两个 handler 走到的路径上，经 boto3 发出的每一种调用都在清单里，由
+        tests/test_lambda_handlers.py 核对（两道护栏各核什么、照不出什么，见 ADR 同一节「护栏」一条）。对象的读写与列举授在整个桶上、
+        不按报告前缀收窄，定义前缀与应用前缀下的写显式拒绝，理由见同一节「资源维的取法」一条。
         """
         fn = lambda_.Function(
             self, construct_id,
@@ -804,26 +819,50 @@ class BackendStack(Stack):
         # 函数与 schedule group 之间没有引用，CloudFormation 不保证两者的先后；显式依赖让 group 先于函数建成或更新，新代码生效时
         # 往 group 里建触发不会撞上 group 还不存在。
         fn.node.add_dependency(schedule_group)
-        # 权限：runs 表读写（RunState 条件写）+ events 表读（重放）+ PutItem + 桶读写（ResultStore/ReportStore/job-in、读提交记录的
-        # jobs 对象）。桶读写带出的列举权限（s3:List*）不可省：有它，取一个不存在的 jobs 对象才得到「键不存在」，推进器据此把 run 按运行
-        # 定义不可用结束；没有它得到的是拒绝访问，按别的错误原样抛出，这个 run 收不了尾（ADR 0030 决定六「jobs 对象取不到时」）。
-        self._runs_table.grant_read_write_data(fn)
-        self._events_table.grant_read_data(fn)
-        # events 表**加一个 PutItem**：推进器有两条路径要自己追加退出记录——launch 失败补偿（起 task 失败即就地
-        # 写平台失败的退出事件，否则该 scope 永停 RUNNING、整批 wedge）与 job timeout 处置（超时后直写退出记录）。
-        # 两者都是 ADR 0034 的 Accepted 机制（机制二推论 +「job timeout」节）。窄语句形态与资源写法同
-        # `ExitObserverFn` 那处（为何只 PutItem 不用 `grant_write_data`、为何用 `table_arn`，理由见那段注释）。
+        # runs 表：强一致读运行态与提交记录的头（GetItem）；推进器对运行态的各种写（认领、投影写、带结果的终态写、结束写与它的 error
+        # 变体）都是带条件的 UpdateItem。不给 PutItem：建 run 只在提交一侧。推进器不列举 run，表上的状态分组索引不授。资源用 `table_arn`
+        # （同 stack 内、表在 `_storage` 里先建）而非按名拼 ARN，理由同 `ExitObserverFn` 那处的注释。
         fn.add_to_role_policy(iam.PolicyStatement(
-            actions=["dynamodb:PutItem"], resources=[self._events_table.table_arn]))
-        self._bucket.grant_read_write(fn)
-        # 起 worker task：RunTask（family 全部 revision）+ DescribeTasks/StopTask/ListTasks（超时处置定位/停 task、兜底读退出码）
-        fn.add_to_role_policy(iam.PolicyStatement(actions=["ecs:RunTask"], resources=task_def_arns))
+            actions=["dynamodb:GetItem", "dynamodb:UpdateItem"], resources=[self._runs_table.table_arn]))
+        # events 表：逐 scope 全量重放（Query，按主键、不用索引）与点查一个 scope 的退出记录（GetItem）；**PutItem** 供两条路径自己
+        # 追加退出记录——launch 失败补偿（起 task 失败即就地写平台失败的退出事件，否则该 scope 永停 RUNNING、整批 wedge）与 job 到点
+        # 停止的兜底（task 已停而退出事件丢投时按 task 对象写下，找不到 task 时补写一条只在还没有退出记录时成立的条件写，仍是 PutItem）。
+        # 两者都是 ADR 0034 的 Accepted 机制（机制二推论 +「job timeout」节）。不给 UpdateItem、DeleteItem 与批量写：events 表只追加。
         fn.add_to_role_policy(iam.PolicyStatement(
-            # ListTasks：job timeout 处置按 startedBy=run_id 定位 task（ADR 0034「job timeout」节）
-            actions=["ecs:DescribeTasks", "ecs:StopTask", "ecs:ListTasks"],
-            # task ARN 运行期生成、无法预知，资源只能写 *；按本 cluster 收窄要用条件键 ecs:cluster，ADR 没有定这一条、也没有在
-            # 真实 IAM 下核过三个动作都认它，现在不加条件（code 只读与停本 cluster 里按 run id 找到的 task）
-            resources=["*"],
+            actions=["dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem"], resources=[self._events_table.table_arn]))
+        # 产物桶的对象：取 jobs 对象与被点名的判定明细（GetObject）；存判定明细、写报告与 job 输入（PutObject）。job 输入带过期用的
+        # 对象 tag `gherkai=job-in` 写入，PutObject 带 tag 另需 PutObjectTagging（见 `_storage` 的生命周期规则）。不给删除。
+        fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["s3:GetObject", "s3:PutObject", "s3:PutObjectTagging"],
+            resources=[self._bucket.arn_for_objects("*")]))
+        # 整桶对象的写之内的例外：定义前缀与应用前缀下的对象上**显式拒绝**写。推进器从不写这两处（jobs 对象由提交一侧写，安装包由
+        # 提交者上传；报告前缀不得落在这两个前缀之下，ADR 0033「资源清单」3.），读定义前缀下的 jobs 对象照常。前缀取命名真源的常量，
+        # 与写这两处的一方用的是同一个值。
+        fn.add_to_role_policy(iam.PolicyStatement(
+            effect=iam.Effect.DENY,
+            actions=["s3:PutObject", "s3:PutObjectTagging"],
+            resources=[self._bucket.arn_for_objects(f"{reserved}*")
+                       for reserved in (names.DEFINITIONS_PREFIX, names.APP_OBJECT_PREFIX)]))
+        # 桶上的列举权限不可省：有它，取一个不存在的键才得到「键不存在」而不是拒绝访问。jobs 对象已不在时推进器据此把 run 按运行定义
+        # 不可用结束（ADR 0030 决定六「jobs 对象取不到时」），被点名的判定明细不在时报告记为明细缺失；没有它得到的是拒绝访问，按别的
+        # 错误原样抛出，这个 run 收不了尾。推进器不列举对象。
+        fn.add_to_role_policy(iam.PolicyStatement(actions=["s3:ListBucket"], resources=[self._bucket.bucket_arn]))
+        # 起 worker task：RunTask（family 全部 revision），只许起在本 cluster 里（条件键 ecs:cluster，与下面列 task 的条件同一写法）：
+        # 推进器起的 task 都要能被它列出、停止，也要被只看本 cluster 的退出观察链看到。起 task 的真实请求带不带这个条件键
+        # 要部署之后核（ADR 0033「IAM 最小权限」节「部署之后核的前提」⑤），列 task 的已在真实的权限评估下核过。
+        fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["ecs:RunTask"], resources=task_def_arns,
+            conditions={"ArnEquals": {"ecs:cluster": cluster_arn}},
+        ))
+        # 按批描述 task（退出码兜底，job 到点停止与期限那一次的定位）与停 task（job 到点停止、期限那一次、run 结束之后的清扫）：资源
+        # 限定为本 cluster 的 task。
+        fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["ecs:DescribeTasks", "ecs:StopTask"], resources=[cluster_tasks_arn]))
+        # 按启动标识（run id）列 task：ListTasks 的资源不是 task，限定到本 cluster 靠条件键 ecs:cluster。推进器以名字给 cluster；真实的
+        # 权限评估下已核过，这时请求带上的这个键是 cluster 的 ARN（ADR 同一节「部署之后核的前提」①）。
+        fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["ecs:ListTasks"], resources=["*"],
+            conditions={"ArnEquals": {"ecs:cluster": cluster_arn}},
         ))
         # 一次性定时触发：CreateSchedule（+ActionAfterCompletion=DELETE 前置的 DeleteSchedule），资源域是专用 group（一条语句覆盖
         # job 到点停止与 run 级两族）+ 把 Scheduler 执行 role 传给触发（PassRole，只许传给 Scheduler 服务，与下面 RunTask 用的那条分开写）

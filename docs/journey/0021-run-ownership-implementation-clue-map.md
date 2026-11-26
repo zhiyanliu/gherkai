@@ -312,7 +312,7 @@
 - 验证：单测（假 ECS）证明调用次序，以及清扫排在「已结束的 run 跳过」之前。真实行为要在重新部署后核：0054 实测项 21 的后半（settle-runs 结束的 run、结束之后才启动的 task 都被清扫）；ListTasks 最终一致性下刚起的 task 列不到的情形；被停的 task 引出的 STOPPED 事件不形成回路（清扫不写 runs 表）。
 - 备注：现状：`_build` 读到终态返回 None，handler 什么都不做。`_handle_timeout` 里已有按 startedBy 翻页列 task 的代码，可以抽出来复用。
   
-  权限：推进 Lambda 已有 ecs:ListTasks、StopTask、DescribeTasks（资源为 *），不用新增；建定时触发的资源域随云端-4 一起改。stack.py 第 782、785 行注释里的「超时处置」是要退役的词，随之改。
+  权限：推进 Lambda 的 ecs:ListTasks、StopTask、DescribeTasks 已有、并已限定到本 cluster（0033「两个推进 Lambda 的执行角色」表），不用新增；建定时触发的资源域随云端-4 一起改。stack.py 第 782、785 行注释里的「超时处置」是要退役的词，随之改。
   
   清扫的 StopTask reason 如果带 `gherkai-job-timeout`，观察者会把退出记成超时；run 已结束时这条记录不被采用，但为免误读，宜用另一句。cluster 名取 env CLUSTER，与 `_handle_timeout` 同源。
 

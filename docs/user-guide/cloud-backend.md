@@ -31,7 +31,7 @@ uv tool install 'gherkai[deploy-aws]'      # 部署包随 CLI 的 extra 一起�
 - **S3**：`<prefix>artifacts`（判定结果、报告、引擎产物，云端提交记录里的 job 列表，以及设备目标的安装包；派给 worker 的输入对象 7 天自动过期，`apps/` 下的安装包 14 天自动过期，复用与保留规则见 [`configuration.md`](./configuration.md)；`definitions/` 下每个 run 一个 job 列表对象，与运行记录表里的记录保留一样久、不自动过期）。
 - **ECS 与 ECR**：`<prefix>cluster`、每个引擎一个 Fargate 任务定义（1 vCPU / 2 GB）与一个镜像仓库 `<prefix><engine>-worker`。
 - **Lambda 三个 + EventBridge 规则 + 定时触发用的 schedule group**：让 `gherkai submit` 提交完即返回的 run 在云端自行推进与收敛，提交者的机器不必在线。后端在 run 执行期间建的一次性定时触发都放在 EventBridge Scheduler 的 schedule group `<prefix>schedules` 里，到点执行之后自动删除：每个 job 一次，到它的时间上限时停下它；每个 run 两次，到它允许运行的时间时停下仍在执行的 worker，过了允许运行的时间再过 5 分钟仍没有结束时把这个 run 记为已结束（记成什么见[运行测试与查看结果](./running-and-results.md)「允许运行的时间」）。
-- **网络与 IAM**：按 `--vpc` 取值给 worker 的子网与安全组（优先用公有子网加公网 IP 出网，不建 NAT 网关），每个引擎一个最小权限角色，后端的三个 Lambda 各有自己的角色，另有定时触发调用后端用的角色 `<prefix>timeout-scheduler`。
+- **网络与 IAM**：按 `--vpc` 取值给 worker 的子网与安全组（优先用公有子网加公网 IP 出网，不建 NAT 网关），每个引擎一个最小权限角色，后端的三个 Lambda 各有自己的最小权限角色（推进 run 的两个只能在本集群里按本后端的 worker 任务定义启动任务，只能列出、查看与停止本集群里的任务，对运行记录表、事件表与产物桶只有用到的读写，没有删除，也不能改写 `definitions/` 下的 job 列表与 `apps/` 下的安装包），另有定时触发调用后端用的角色 `<prefix>timeout-scheduler`。
 - **SSM 参数**（`/<prefix>backend/*`）：后端版本戳、生效的 VPC 取值、每个引擎的 worker 任务定义模板、worker 镜像映射与默认指针，以及 Device Farm 项目 ARN（启用设备支持时才有），供 `submit` 读取。
 
 stack 之外，`gherkai deploy` 还会在部署 stack 之前找到已有的或新建一个 Device Farm 项目 `<prefix>devices`，供带设备目标的云端 run 在其中建立远程访问会话。项目固定在 us-west-2（Device Farm 只在这个区域提供），不属于 stack，destroy 时保留，见[拆除与清理](#拆除与清理)。

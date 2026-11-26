@@ -1286,8 +1286,10 @@ _RUNS_TABLE = "gherkai-runs"
 _EVENTS_TABLE = "gherkai-events"
 _BUCKET = "gherkai-artifacts"
 _SCHEDULE_GROUP = "gherkai-schedules"
-_KICKER_ARN = "arn:aws:lambda:us-east-1:000000000000:function:gherkai-kicker"
-_SCHEDULER_ROLE_ARN = "arn:aws:iam::000000000000:role/gherkai-timeout-scheduler"
+# 替身环境里部署所在的账户：IaC 注入的 ARN 与下面授权清单的核对都用它
+_ACCOUNT = "000000000000"
+_KICKER_ARN = f"arn:aws:lambda:us-east-1:{_ACCOUNT}:function:gherkai-kicker"
+_SCHEDULER_ROLE_ARN = f"arn:aws:iam::{_ACCOUNT}:role/gherkai-timeout-scheduler"
 
 
 def _jobs_objects():
@@ -1360,7 +1362,7 @@ def _build(run_id: str):
 # 提交侧 preflight 解析出的 novaact worker revision ARN（ADR 0038）——**显式 revision、非 family 名**。
 # 绝大多数用例只关心「推进器认不认 definition 里的这一份」，故 _seed_run 默认带上它（即打通后的正常形态）；
 # 缺该字段的情形（定义违约：标 error、不解析默认指针）由下面专门那组用例显式置 None 来验。
-_WORKER_REV = "arn:aws:ecs:us-east-1:000000000000:task-definition/gherkai-novaact-worker:7"
+_WORKER_REV = f"arn:aws:ecs:us-east-1:{_ACCOUNT}:task-definition/gherkai-novaact-worker:7"
 _SENTINEL = object()
 
 
@@ -1386,6 +1388,590 @@ def _seed_run(runs_table, *, detached: bool = True, max_concurrency: int | None 
         RunState(run_id=run_id, status=Status.PENDING, jobs={sid: JobState(sid, Status.PENDING) for sid in scopes},
                  started_at="t0"))
     return store
+
+
+# ---------- 两个推进 handler 经 boto3 发出的调用都在授权清单里（ADR 0033「IAM 最小权限」节「两个推进 Lambda 的执行角色」表）----------
+# 本文件的每个用例都记下两个推进 handler（`reconciler.handler`、`reconciler.kicker_handler`）执行期间发出的每一次 AWS 调用：经 botocore
+# 的（moto 替身上的读写）与经 `_FakeEcs` 的（替身上的 ECS）。用例收尾时把每一次按 AWS 的授权规则换算成要求的「动作 × 资源」
+# （`_needs_of`），核对每一项都由 `advancer_grants` 的清单允许、且不落在 `advancer_denials` 的显式拒绝之内（路径上出现对定义前缀或
+# 应用前缀的写即报出）；清单与合成模板由 test_stack.py 比全集。
+# 只记 handler 自己的调用，判法见 `_handler_call_site`：种子数据、断言、钩子自己发出的调用，以及夹在 Lambda code 与 handler 入口之间的
+# 钩子与探针里的调用都不记；替身客户端与把调用直接转交给记录包装的故障注入照常记。不经 handler 的调用（直接调内部函数的用例）都不记。
+# 这道核对的范围：有用例经两个 handler 走到的路径上，发出的每一种调用都在清单里。没有这样的用例的路径（只在直接调内部函数的用例里执行
+# 的分支、没有用例执行的分支）上新加的调用它照不出；同一个调用点只在某一支里换了参数（例如只在一支里带上对象 tag），而那一支没有经
+# handler 的用例时同样照不出。新分支补上经 handler 的用例才进入核对，照不出的由部署之后的核对与复核接住。换算表写的是对 AWS 授权规则的
+# 理解，换算本身对不对（例如起 task 的请求带不带 cluster 的条件键）只有真实的权限评估能核：只读的几项已核过，写一侧要部署之后核，见
+# ADR 0033 同一节「部署之后核的前提」一条。
+
+import functools  # noqa: E402
+import json  # noqa: E402
+from typing import NamedTuple  # noqa: E402
+
+import gherkai_core  # noqa: E402
+import gherkai_runtime  # noqa: E402
+
+from advancer_grants import ENGINES as _GRANT_ENGINES, advancer_denials, advancer_grants  # noqa: E402
+
+
+@functools.lru_cache(maxsize=None)
+def _real_path(filename: str) -> str:
+    """调用栈上一帧的源文件取解析符号链接之后的路径，与 `_TESTS_DIR`、`_LAMBDA_CODE_DIRS` 同一种形态比较：仓库检出在带符号链接的路径
+    下时，模块的 `co_filename` 与解析后的目录前缀不同，只解析一边会把本目录的帧认成库的帧。不是绝对路径的（`<string>` 之类生成的
+    code）原样返回，不按当前目录解析。"""
+    return os.path.realpath(filename) if os.path.isabs(filename) else filename
+
+
+_TESTS_DIR = os.path.realpath(os.path.dirname(__file__)) + os.sep
+# Lambda asset 里的 gherkai code：core 与 runtime 两个包，加 handler 源目录（stack.BackendStack.LAMBDA_ASSET_PACKAGES 里其余的包不发
+# AWS 调用）。调用栈上第一个落在这里的帧即发出调用的位置
+_LAMBDA_CODE_DIRS = tuple(os.path.realpath(os.path.dirname(p)) + os.sep
+                          for p in (gherkai_core.__file__, gherkai_runtime.__file__, reconciler.__file__))
+# 替身客户端的类名：handler 的调用经它们的方法转交，调用栈上出现这些方法时照常记
+_CLIENT_STAND_INS = frozenset({"_FakeEcs", "_RecordingScheduler"})
+# 包住两个 handler 的函数的名字（由 `_advancer_calls` 装上）：沿调用栈找到它，即这次调用出自 handler 执行期间
+_HANDLER_ENTRY = "_advancer_handler_entry"
+# 记录调用的那几个包装（由 `_advancer_calls` 装上）的 code 对象：按身份认出它们，直接调用它们的本目录帧即转交帧
+_RECORDER_CODES: set = set()
+# 换算资源要用的、部署注入推进器的几项 env（记在每次调用上：用例收尾时 env 可能已复原）
+_DEPLOYED_ENV = ("REGION", "PREFIX", "RUNS_TABLE", "EVENTS_TABLE", "ARTIFACTS_BUCKET", "SCHEDULER_ROLE_ARN")
+
+
+class _AwsCall(NamedTuple):
+    """handler 执行期间的一次 AWS 调用：服务、操作、参数、客户端所在的区域、调用那一刻部署注入的 env，与发出它的 Lambda code 位置
+    （解析符号链接之后的源文件路径与行号，报错时指出调用出自哪里；换算表的单元用例里没有位置）。"""
+
+    service: str
+    operation: str
+    params: dict
+    region: str | None
+    env: dict
+    site: tuple[str, int] | None = None
+
+
+class _Need(NamedTuple):
+    """一次调用要求的一项授权：动作、资源（与清单同一种标签写法）、请求带上的条件键（键与值的序对）。"""
+
+    action: str
+    resource: str
+    context: tuple = ()
+
+
+class _Unmapped(Exception):
+    """换算表里没有这一种调用。"""
+
+
+def _handler_call_site(recorder_frame) -> tuple[str, int] | None:
+    """这次调用出自 handler 执行期间的 Lambda code 时，返回发出它的位置（解析符号链接之后的源文件路径与行号），否则为 None。
+
+    从记录包装那一帧沿调用栈向外：库（botocore、boto3、moto）的帧跳过；遇到的第一个 Lambda code（`_LAMBDA_CODE_DIRS`）帧是发出调用的
+    位置；再向外遇到 handler 的入口才算 handler 执行期间。本目录里的帧只在转交时跳过：替身客户端（`_CLIENT_STAND_INS`）的方法，或直接
+    调用记录包装（或另一个转交帧）的帧，即替换 `_make_api_call`、替换替身实例上的方法的故障注入把 handler 的调用转交给记录包装。按身份与
+    相邻关系认，不按函数名：钩子自己再发一次调用时，钩子那一帧之内紧邻的是 boto3 的帧、不是记录包装，这次调用按钩子发出的处理。别的
+    本目录帧（种子数据、断言、钩子自己发出的调用，以及夹在 Lambda code 与 handler 入口之间的钩子与探针）出现即不记。帧的源文件与两类
+    目录都取解析符号链接之后的路径比较（`_real_path`）。"""
+    site = None
+    passing = True  # 内侧紧邻的一帧是记录包装或转交帧
+    frame = recorder_frame.f_back
+    while frame is not None:
+        code = frame.f_code
+        path = _real_path(code.co_filename)
+        if code in _RECORDER_CODES:
+            passing = True
+        elif path.startswith(_TESTS_DIR):
+            if code.co_name == _HANDLER_ENTRY:
+                return site
+            if not (passing or code.co_qualname.split(".", 1)[0] in _CLIENT_STAND_INS):
+                return None
+            passing = True
+        else:
+            if site is None and path.startswith(_LAMBDA_CODE_DIRS):
+                site = (path, frame.f_lineno)
+            passing = False
+        frame = frame.f_back
+    return None
+
+
+@pytest.fixture(autouse=True)
+def _advancer_calls(monkeypatch):
+    """记下这个用例里两个推进 handler 执行期间的每一次 AWS 调用（见本节开头），收尾时核对都在授权清单里，返回记下的调用。
+    用同一个 monkeypatch：用例里替换的 `_make_api_call` 包在这一层外面，复原时按相反的次序一并撤回。"""
+    import botocore.client
+
+    calls: list[_AwsCall] = []
+
+    def record(service: str, operation: str, params: dict, region: str | None) -> None:
+        site = _handler_call_site(sys._getframe(1))  # 0 是本函数，1 是下面的记录包装
+        if site is not None:
+            calls.append(_AwsCall(service, operation, dict(params), region or os.environ.get("REGION"),
+                                  {k: os.environ.get(k) for k in _DEPLOYED_ENV}, site))
+
+    real_api_call = botocore.client.BaseClient._make_api_call
+
+    def _make_api_call(client, operation_name, api_params):
+        record(client.meta.service_model.service_name, operation_name, api_params, client.meta.region_name)
+        return real_api_call(client, operation_name, api_params)
+
+    _RECORDER_CODES.add(_make_api_call.__code__)
+    monkeypatch.setattr(botocore.client.BaseClient, "_make_api_call", _make_api_call)
+    for method in ("list_tasks", "describe_tasks", "stop_task", "run_task"):
+        operation = "".join(part.capitalize() for part in method.split("_"))
+
+        def fake_ecs_call(self, _real=getattr(_FakeEcs, method), _operation=operation, **kw):
+            record("ecs", _operation, kw, None)
+            return _real(self, **kw)
+
+        _RECORDER_CODES.add(fake_ecs_call.__code__)
+        monkeypatch.setattr(_FakeEcs, method, fake_ecs_call)
+    for name in ("handler", "kicker_handler"):
+        real_handler = getattr(reconciler, name)
+
+        @functools.wraps(real_handler)
+        def _advancer_handler_entry(event, context, _real=real_handler):
+            return _real(event, context)
+
+        monkeypatch.setattr(reconciler, name, _advancer_handler_entry)
+    yield calls
+    problems = _uncovered(calls)
+    if problems:
+        pytest.fail("两个推进 handler 执行期间发出了授权清单没有允许或显式拒绝的调用。没有授予的，先按 AWS 的授权规则核对，再把它一并补进"
+                    " ADR 0033「IAM 最小权限」节「两个推进 Lambda 的执行角色」表、tests/advancer_grants.py 与 stack._advancer_function；"
+                    "显式拒绝的是推进器不该有的写（定义前缀与应用前缀），改发出它的 code：\n" + "\n".join(problems),
+                    pytrace=False)
+
+
+def _cluster_arn(cluster: str | None, region: str) -> str:
+    """请求里的 cluster（名字或 ARN；不给时是缺省 cluster）→ 条件键 `ecs:cluster` 的值，按 cluster 的 ARN 计。
+
+    推进器给的是名字（部署注入的 `CLUSTER` 为 `{prefix}cluster`），这里把名字换成 ARN，是照「请求以名字给 cluster 时条件键的值是它的
+    ARN」换算。替身证明不了这一点；列 task 的请求已在真实的权限评估下核过，起 task 的要部署之后核（ADR 0033「IAM 最小权限」节「部署
+    之后核的前提」①⑤）。换算与真实的不符时这道核对照样通过，缺的权限要到部署之后才以 AccessDenied 暴露。"""
+    if cluster and cluster.startswith("arn:"):
+        return cluster
+    return f"arn:aws:ecs:{region}:{_ACCOUNT}:cluster/{cluster or 'default'}"
+
+
+def _task_arn(task: str, cluster_arn: str) -> str:
+    """请求里的 task → 授权求值用的 task ARN（带 cluster 名的长格式）。真实形态原样；替身的 task ARN 不是真实形态，按请求的 cluster 与 ARN
+    的末段拼出。"""
+    if task.startswith("arn:aws:ecs:") and ":task/" in task:
+        return task
+    region = cluster_arn.split(":")[3]
+    return f"arn:aws:ecs:{region}:{_ACCOUNT}:task/{cluster_arn.rsplit('/', 1)[-1]}/{task.rsplit('/', 1)[-1]}"
+
+
+def _needs_of(call: _AwsCall) -> list[_Need]:
+    """一次调用 → 它要求的授权（换算表）。换算按 AWS 的授权规则（服务授权参考与各服务的权限说明），不是 API 名到动作名的一对一：
+
+    - DynamoDB：数据面的 API 与 IAM 动作同名，资源是表 ARN；对索引的 Query、Scan 的资源是索引 ARN（`表/index/索引名`）；带条件的写
+      （`ConditionExpression`、`ReturnValuesOnConditionCheckFailure`）仍按 PutItem、UpdateItem 授权，强一致读仍是 GetItem、Query。
+    - S3：GetObject 与 HeadObject 都按 `s3:GetObject` 授权；取不存在的键时，请求者有桶上的 `s3:ListBucket` 才得到 404（NoSuchKey），否则是
+      403，推进器取 jobs 对象与判定明细都按「键不存在」分支（ADR 0030 决定六「jobs 对象取不到时」），所以每一次取对象另要求桶上的列举；
+      PutObject 带 `Tagging` 另需 `s3:PutObjectTagging`，带 ACL 或对象锁定的参数另需对应的动作；列举对象与 HeadBucket 是桶上的
+      `s3:ListBucket`。
+    - ECS：RunTask 的资源是任务定义（带 revision 的 ARN），另需对任务定义里两个角色（task execution role 与这个引擎的 task role）的
+      `iam:PassRole`（传给 `ecs-tasks.amazonaws.com`），带 tag 时另需 `ecs:TagResource`；DescribeTasks、StopTask 的资源是 task ARN；
+      ListTasks 按条件键 `ecs:cluster` 求值；请求不给 cluster 时是缺省 cluster。
+    - Scheduler：CreateSchedule 的资源是 `schedule/<group>/<名字>`（不给 group 时是 default）；`ActionAfterCompletion=DELETE` 另需同一资源上的
+      `scheduler:DeleteSchedule`（ADR 0033 资源清单 15.）；Target 里的执行角色要 `iam:PassRole`，`iam:PassedToService` 为
+      `scheduler.amazonaws.com`。
+
+    换算表里没有的调用抛 `_Unmapped`：新用到一种调用时先在这里按 AWS 的规则补上换算，再核对清单。替身环境只有一个账户（`_ACCOUNT`），
+    换算出的 ARN 与清单都用它；区域取客户端所在的区域。"""
+    env, p, op = call.env, call.params, call.operation
+    region = call.region or env["REGION"]
+    if call.service == "dynamodb":
+        def table(name: str) -> str:
+            return {env["RUNS_TABLE"]: "RunsTable", env["EVENTS_TABLE"]: "EventsTable"}.get(name, f"表 {name}")
+
+        if op in ("GetItem", "PutItem", "UpdateItem", "DeleteItem", "Query", "Scan", "DescribeTable"):
+            resource = table(p["TableName"])
+            if op in ("Query", "Scan") and p.get("IndexName"):
+                resource = f"{resource}/index/{p['IndexName']}"
+            return [_Need(f"dynamodb:{op}", resource)]
+        if op in ("BatchGetItem", "BatchWriteItem"):
+            return [_Need(f"dynamodb:{op}", table(name)) for name in p["RequestItems"]]
+    elif call.service == "s3":
+        bucket = "ArtifactsBucket" if p.get("Bucket") == env["ARTIFACTS_BUCKET"] else f"桶 {p.get('Bucket')}"
+        obj = f"{bucket}/{p.get('Key')}"
+        if op in ("GetObject", "HeadObject"):
+            return [_Need("s3:GetObject", obj), _Need("s3:ListBucket", bucket)]
+        if op in ("PutObject", "CreateMultipartUpload"):
+            needs = [_Need("s3:PutObject", obj)]
+            if p.get("Tagging"):
+                needs.append(_Need("s3:PutObjectTagging", obj))
+            if any(k in p for k in ("ACL", "GrantFullControl", "GrantRead", "GrantReadACP", "GrantWriteACP")):
+                needs.append(_Need("s3:PutObjectAcl", obj))
+            if "ObjectLockMode" in p or "ObjectLockRetainUntilDate" in p:
+                needs.append(_Need("s3:PutObjectRetention", obj))
+            if "ObjectLockLegalHoldStatus" in p:
+                needs.append(_Need("s3:PutObjectLegalHold", obj))
+            return needs
+        if op in ("UploadPart", "CompleteMultipartUpload"):
+            return [_Need("s3:PutObject", obj)]
+        if op == "AbortMultipartUpload":
+            return [_Need("s3:AbortMultipartUpload", obj)]
+        if op == "DeleteObject":
+            return [_Need("s3:DeleteObject", obj)]
+        if op in ("ListObjectsV2", "ListObjects", "HeadBucket"):
+            return [_Need("s3:ListBucket", bucket)]
+    elif call.service == "ecs":
+        cluster = _cluster_arn(p.get("cluster"), region)
+        if op == "ListTasks":
+            return [_Need("ecs:ListTasks", "*", (("ecs:cluster", cluster),))]
+        if op == "DescribeTasks":
+            return [_Need("ecs:DescribeTasks", _task_arn(t, cluster), (("ecs:cluster", cluster),)) for t in p["tasks"]]
+        if op == "StopTask":
+            return [_Need("ecs:StopTask", _task_arn(p["task"], cluster), (("ecs:cluster", cluster),))]
+        if op == "RunTask":
+            task_def = p["taskDefinition"]
+            if not task_def.startswith("arn:"):
+                task_def = f"arn:aws:ecs:{region}:{_ACCOUNT}:task-definition/{task_def}"
+            family = task_def.split(":task-definition/", 1)[1].split(":", 1)[0]
+            task_role = next((f"TaskRole{e.capitalize()}" for e in _GRANT_ENGINES if family == f"{env['PREFIX']}{e}-worker"),
+                             f"任务定义 {family} 的 task role")
+            to_ecs = (("iam:PassedToService", "ecs-tasks.amazonaws.com"),)
+            needs = [_Need("ecs:RunTask", task_def, (("ecs:cluster", cluster),)),
+                     _Need("iam:PassRole", "TaskExecutionRole", to_ecs), _Need("iam:PassRole", task_role, to_ecs)]
+            if p.get("tags") or p.get("propagateTags") not in (None, "NONE"):
+                needs.append(_Need("ecs:TagResource", _task_arn("新起的 task", cluster)))
+            return needs
+    elif call.service == "scheduler":
+        schedule = f"arn:aws:scheduler:{region}:{_ACCOUNT}:schedule/{p.get('GroupName') or 'default'}/{p['Name']}"
+        if op == "CreateSchedule":
+            needs = [_Need("scheduler:CreateSchedule", schedule)]
+            if p.get("ActionAfterCompletion") == "DELETE":
+                needs.append(_Need("scheduler:DeleteSchedule", schedule))
+            role = p["Target"]["RoleArn"]
+            needs.append(_Need("iam:PassRole", "TimeoutSchedulerRole" if role == env["SCHEDULER_ROLE_ARN"] else f"角色 {role}",
+                               (("iam:PassedToService", "scheduler.amazonaws.com"),)))
+            return needs
+        if op in ("DeleteSchedule", "GetSchedule"):
+            return [_Need(f"scheduler:{op}", schedule)]
+    raise _Unmapped(f"{call.service} {op}")
+
+
+def _iam_match(value: str, pattern: str) -> bool:
+    """IAM 的通配匹配：`*` 匹配任意个字符（含 `/`），`?` 匹配一个字符，其余逐字比较。"""
+    regex = "".join(".*" if ch == "*" else "." if ch == "?" else re.escape(ch) for ch in pattern)
+    return re.fullmatch(regex, value, flags=re.S) is not None
+
+
+def _condition_holds(condition: str, context: dict) -> bool:
+    """清单里一项授权的条件对这次请求成立否（只认清单用到的两种运算符，别的直接失败）。请求没有带上条件键时条件不成立。"""
+    if not condition:
+        return True
+    for operator, pairs in json.loads(condition).items():
+        assert operator in ("ArnEquals", "StringEquals"), f"换算表不认识的条件运算符：{operator}"
+        for key, wanted in pairs.items():
+            if context.get(key) not in (wanted if isinstance(wanted, list) else [wanted]):
+                return False
+    return True
+
+
+def _granting(need: _Need, grants) -> list[tuple[str, str, str]]:
+    """清单里匹配这一项的那些条目（动作、资源与条件都成立）；对允许的部分即授予它的，对显式拒绝的部分即拒绝它的。"""
+    return [g for g in grants
+            if _iam_match(need.action, g[0]) and _iam_match(need.resource, g[1]) and _condition_holds(g[2], dict(need.context))]
+
+
+def _listed_for(call: _AwsCall) -> dict:
+    return advancer_grants(region=call.env["REGION"], account=_ACCOUNT, prefix=call.env["PREFIX"])
+
+
+def _call_kind(call: _AwsCall) -> str:
+    """调用的种类：服务与操作，连同会改变所需动作的参数。"""
+    p = call.params
+    if call.operation == "PutObject":
+        return f"s3 PutObject（{'带' if p.get('Tagging') else '不带'}对象 tag）"
+    if call.operation in ("Query", "Scan"):
+        whole = "按主键" if call.operation == "Query" else "整表"
+        return f"dynamodb {call.operation}（{'索引 ' + p['IndexName'] if p.get('IndexName') else whole}）"
+    return f"{call.service} {call.operation}"
+
+
+def _shown(need: _Need) -> str:
+    return f"{need.action} 于 {need.resource}" + (f"（条件键 {dict(need.context)}）" if need.context else "")
+
+
+def _uncovered(calls: list[_AwsCall]) -> list[str]:
+    """每一种调用里清单没有允许、或落在显式拒绝之内的部分，一种（连同发出它的位置）一行；都允许且都不被拒绝时为空表。"""
+    lines: list[str] = []
+    for call in calls:
+        kind = _call_kind(call) + (f"（出自 {call.site[0]}:{call.site[1]}）" if call.site else "")
+        try:
+            needs = _needs_of(call)
+        except _Unmapped as exc:
+            line = f"{kind}：换算表里没有这一种调用（{exc}），先在 `_needs_of` 按 AWS 的授权规则补上换算"
+        else:
+            # IAM 的求值里显式拒绝优先于允许：整桶对象的允许覆盖得到的写，落在拒绝之内照样不成立，两者分开判、分开报
+            grants, denials = _listed_for(call), advancer_denials()
+            missing = [_shown(n) for n in needs if not _granting(n, grants)]
+            denied = [_shown(n) for n in needs if _granting(n, denials)]
+            if not (missing or denied):
+                continue
+            line = f"{kind}：" + "；".join(([f"清单没有授予 {'；'.join(missing)}"] if missing else [])
+                                         + ([f"清单显式拒绝 {'；'.join(denied)}"] if denied else []))
+        if line not in lines:
+            lines.append(line)
+    return lines
+
+
+def _call(service: str, operation: str, **params) -> _AwsCall:
+    """换算表的单元用例用的一次调用：env 与 cloud_env 注入推进器的相同，没有发出它的位置。"""
+    env = {"REGION": "us-east-1", "PREFIX": "gherkai-", "RUNS_TABLE": _RUNS_TABLE, "EVENTS_TABLE": _EVENTS_TABLE,
+           "ARTIFACTS_BUCKET": _BUCKET, "SCHEDULER_ROLE_ARN": _SCHEDULER_ROLE_ARN}
+    return _AwsCall(service, operation, params, "us-east-1", env)
+
+
+@pytest.mark.parametrize("call, needs", [
+    pytest.param(_call("s3", "PutObject", Bucket=_BUCKET, Key="reports/run-1/jobs-in/a.json", Tagging="gherkai=job-in"),
+                 [_Need("s3:PutObject", "ArtifactsBucket/reports/run-1/jobs-in/a.json"),
+                  _Need("s3:PutObjectTagging", "ArtifactsBucket/reports/run-1/jobs-in/a.json")], id="put-with-tag"),
+    pytest.param(_call("s3", "HeadObject", Bucket=_BUCKET, Key="definitions/run-1/x.json"),
+                 [_Need("s3:GetObject", "ArtifactsBucket/definitions/run-1/x.json"), _Need("s3:ListBucket", "ArtifactsBucket")],
+                 id="head-object-is-get-object"),
+    pytest.param(_call("dynamodb", "Query", TableName=_RUNS_TABLE, IndexName="status_group-run_id-index"),
+                 [_Need("dynamodb:Query", "RunsTable/index/status_group-run_id-index")], id="query-on-an-index"),
+    pytest.param(_call("ecs", "ListTasks", startedBy="run-1"),
+                 [_Need("ecs:ListTasks", "*", (("ecs:cluster", f"arn:aws:ecs:us-east-1:{_ACCOUNT}:cluster/default"),))],
+                 id="list-without-cluster-is-the-default-cluster"),
+    pytest.param(_call("scheduler", "CreateSchedule", Name="run-timer-x", GroupName=_SCHEDULE_GROUP, ActionAfterCompletion="DELETE",
+                       Target={"Arn": _KICKER_ARN, "RoleArn": _SCHEDULER_ROLE_ARN}),
+                 [_Need("scheduler:CreateSchedule", f"arn:aws:scheduler:us-east-1:{_ACCOUNT}:schedule/gherkai-schedules/run-timer-x"),
+                  _Need("scheduler:DeleteSchedule", f"arn:aws:scheduler:us-east-1:{_ACCOUNT}:schedule/gherkai-schedules/run-timer-x"),
+                  _Need("iam:PassRole", "TimeoutSchedulerRole", (("iam:PassedToService", "scheduler.amazonaws.com"),))],
+                 id="schedule-deleted-after-completion"),
+])
+def test_the_call_guard_converts_calls_by_the_aws_authorization_rules(call, needs):
+    """换算不是 API 名到动作名的一对一（`_needs_of` 的依据）：带对象 tag 的 PutObject 另需 PutObjectTagging，HeadObject 按 GetObject 授权、
+    取对象另需桶上的列举，对索引的 Query 的资源是索引，不给 cluster 的 ListTasks 按缺省 cluster 求值，完成之后删除的定时触发另需
+    DeleteSchedule 并把执行角色传给 Scheduler。"""
+    assert _needs_of(call) == needs
+
+
+@pytest.mark.parametrize("call", [
+    pytest.param(_call("dynamodb", "PutItem", TableName=_RUNS_TABLE), id="runs-table-put"),
+    pytest.param(_call("dynamodb", "Scan", TableName=_EVENTS_TABLE), id="events-table-scan"),
+    pytest.param(_call("dynamodb", "Query", TableName=_RUNS_TABLE, IndexName="status_group-run_id-index"), id="index-query"),
+    pytest.param(_call("s3", "DeleteObject", Bucket=_BUCKET, Key="reports/run-1/index.html"), id="delete-object"),
+    pytest.param(_call("s3", "GetObject", Bucket="another-bucket", Key="x"), id="another-bucket"),
+    pytest.param(_call("ecs", "ListTasks", startedBy="run-1"), id="list-without-cluster"),
+    pytest.param(_call("ecs", "StopTask", cluster="gherkai-cluster2", task="arn:task/1"), id="stop-in-a-cluster-named-alike"),
+    pytest.param(_call("ecs", "DescribeTasks", cluster="other", tasks=["arn:task/1"]), id="describe-in-another-cluster"),
+    pytest.param(_call("ecs", "RunTask", cluster="gherkai-cluster", taskDefinition="gherkai-novaact-worker"), id="run-by-family"),
+    pytest.param(_call("ecs", "RunTask", cluster="other", taskDefinition=_WORKER_REV), id="run-in-another-cluster"),
+    pytest.param(_call("ecs", "RunTask", taskDefinition=_WORKER_REV), id="run-without-cluster"),
+    pytest.param(_call("s3", "PutObject", Bucket=_BUCKET, Key="definitions/run-1/x.json"), id="write-under-the-definitions-prefix"),
+    pytest.param(_call("s3", "PutObject", Bucket=_BUCKET, Key="apps/0123/app.apk", Tagging="gherkai=app"),
+                 id="tagged-write-under-the-app-prefix"),
+    pytest.param(_call("scheduler", "CreateSchedule", Name="x", ActionAfterCompletion="DELETE",
+                       Target={"Arn": _KICKER_ARN, "RoleArn": _SCHEDULER_ROLE_ARN}), id="schedule-in-the-default-group"),
+    pytest.param(_call("lambda", "Invoke", FunctionName="gherkai-kicker"), id="unmapped-service"),
+    pytest.param(_call("dynamodb", "TransactWriteItems", TransactItems=[]), id="unmapped-operation"),
+])
+def test_the_call_guard_reports_a_call_the_list_does_not_cover(call):
+    """清单没有授予的、清单显式拒绝的、或换算表里没有的调用都报出来（本节夹具收尾时据此让用例失败）：runs 表的 PutItem、events 表的
+    Scan、对索引的 Query、删对象、别的桶、不带 cluster 或在别的 cluster（含名字以本 cluster 名开头的）里列、描述与停 task、按 family
+    名起 task、在别的 cluster 里或不给 cluster 起 task、写定义前缀与应用前缀下的对象（带不带对象 tag）、建在 default group 里的定时触发
+    都要报；不认识的服务与操作同样报。"""
+    assert len(_uncovered([call])) == 1, _uncovered([call])
+
+
+def test_the_call_guard_lets_the_listed_calls_through():
+    """对偶：清单里有的照常放过，防止核对恒报。"""
+    calls = [
+        _call("dynamodb", "GetItem", TableName=_RUNS_TABLE, ConsistentRead=True),
+        _call("dynamodb", "UpdateItem", TableName=_RUNS_TABLE, ConditionExpression="#st IN (:pending, :running)"),
+        _call("dynamodb", "PutItem", TableName=_EVENTS_TABLE, ConditionExpression="attribute_not_exists(#pk)"),
+        _call("s3", "PutObject", Bucket=_BUCKET, Key="reports/run-1/jobs-in/a.json", Tagging="gherkai=job-in"),
+        _call("ecs", "StopTask", cluster="gherkai-cluster", task=f"arn:aws:ecs:us-east-1:{_ACCOUNT}:task/gherkai-cluster/abc"),
+        _call("ecs", "RunTask", cluster="gherkai-cluster", taskDefinition=_WORKER_REV),
+        _call("s3", "GetObject", Bucket=_BUCKET, Key="definitions/run-1/x.json"),  # 读定义前缀下的 jobs 对象不在拒绝之内
+        _call("s3", "PutObject", Bucket=_BUCKET, Key="reports/run-1/index.html"),
+    ]
+    assert _uncovered(calls) == []
+
+
+@pytest.mark.parametrize("reserved", ["definitions/", "apps/"])
+@pytest.mark.parametrize("tagging", [None, "gherkai=job-in"], ids=["untagged", "tagged"])
+def test_the_call_guard_reports_a_write_into_a_reserved_prefix_as_denied(reserved, tagging):
+    """定义前缀与应用前缀下的写落在清单的显式拒绝之内（`advancer_denials`）：整桶对象的允许覆盖它，报的是拒绝，不是没有授予。不按显式拒绝
+    判时这两种写都被放过。"""
+    params = {"Bucket": _BUCKET, "Key": f"{reserved}run-1/jobs-in/a.json"} | ({"Tagging": tagging} if tagging else {})
+    [line] = _uncovered([_call("s3", "PutObject", **params)])
+    assert "清单显式拒绝 s3:PutObject" in line and "没有授予" not in line, line
+    assert ("s3:PutObjectTagging" in line) == bool(tagging), line
+
+
+@pytest.mark.parametrize("reserved", ["definitions", "apps"])
+def test_the_call_guard_reports_a_handler_write_into_a_reserved_prefix(cloud_env, monkeypatch, _advancer_calls, reserved):
+    """经 handler 的路径上出现对定义前缀或应用前缀的写，这道记录即报出：把推进器的报告前缀换成两个前缀之一（按 ADR 0033「资源清单」3.，
+    云端命令要在入口拒绝这样的报告前缀；这里只为让 handler 的写落到那里），起 task 时写下的 job 输入落在其下，记下的这次带对象 tag 的写报为
+    清单显式拒绝。核对之后清空记录：这条用例要的就是这次报错，收尾时不再报。"""
+    monkeypatch.setenv("REPORT_DIR", reserved)
+    store = _seed_run(cloud_env["runs"])
+    reconciler.handler({"Records": [_stream_record("run-1#a")]}, None)
+    assert store.load_run_state("run-1").jobs["a"].status == Status.RUNNING, "没有起 task，job 输入没有写下，断言会空转"
+
+    problems = _uncovered(_advancer_calls)
+    _advancer_calls.clear()
+    assert len(problems) == 1, problems
+    assert "带对象 tag" in problems[0] and f"清单显式拒绝 s3:PutObject 于 ArtifactsBucket/{reserved}/run-1/jobs-in/" in problems[0], \
+        problems
+
+
+def test_the_call_guard_records_only_what_the_handlers_send(cloud_env, monkeypatch, _advancer_calls):
+    """只记 handler 自己的调用（本节开头）：种子数据与断言在 handler 之外，不记；handler 执行期间经本目录里的钩子插入的另一方写入也不记；
+    handler 自己的读照常记。种子与钩子用的都是 runs 表的 PutItem，它不在清单里：记下来，这个用例收尾时就会报错。"""
+    store = _seed_run(cloud_env["runs"])
+    real_read_head = DynamoDBRunStore.read_head
+
+    def read_head_then_another_writer_writes(self, run_id):
+        head = real_read_head(self, run_id)
+        cloud_env["runs"].put_item(Item={"run_id": "run-other", "item_type": "META"})
+        return head
+
+    monkeypatch.setattr(DynamoDBRunStore, "read_head", read_head_then_another_writer_writes)
+    reconciler.handler({"Records": [_stream_record("run-1#a")]}, None)
+    assert store.load_run_state("run-1").jobs["a"].status == Status.RUNNING
+    seen = {(c.service, c.operation, c.params.get("TableName")) for c in _advancer_calls}
+    assert ("dynamodb", "GetItem", _RUNS_TABLE) in seen  # 闸读运行态：handler 自己的
+    assert ("dynamodb", "PutItem", _RUNS_TABLE) not in seen  # 种子与钩子里的写
+
+
+def test_the_call_guard_tells_a_forwarded_call_from_the_hooks_own_call(cloud_env, monkeypatch, _advancer_calls):
+    """转交按身份与相邻关系认、不按函数名（`_handler_call_site`）：替换 `_make_api_call` 的钩子把 handler 的读转交给记录包装，照常记；同一个
+    钩子在转交之前自己写另一方的条目，这次写不记。按函数名认时，钩子自己的那次写被记成 handler 发出的 runs 表 PutItem，这个用例收尾时
+    按清单之外的调用失败。"""
+    import botocore.client
+
+    store = _seed_run(cloud_env["runs"])
+    real_call = botocore.client.BaseClient._make_api_call
+    wrote: list[None] = []
+
+    def _make_api_call(self, operation_name, api_params):
+        if operation_name == "GetItem" and not wrote:
+            wrote.append(None)
+            cloud_env["runs"].put_item(Item={"run_id": "run-other", "item_type": "META"})
+        return real_call(self, operation_name, api_params)
+
+    monkeypatch.setattr(botocore.client.BaseClient, "_make_api_call", _make_api_call)
+    reconciler.handler({"Records": [_stream_record("run-1#a")]}, None)
+
+    assert wrote, "钩子没有写另一方的条目，断言会空转"
+    assert store.load_run_state("run-1").jobs["a"].status == Status.RUNNING
+    seen = {(c.service, c.operation, c.params.get("TableName")) for c in _advancer_calls}
+    assert ("dynamodb", "GetItem", _RUNS_TABLE) in seen  # 经钩子转交的 handler 自己的读
+    assert ("dynamodb", "PutItem", _RUNS_TABLE) not in seen  # 钩子自己的写
+
+
+def test_the_call_guard_recognizes_this_directory_through_a_symlinked_path(cloud_env, monkeypatch, tmp_path, _advancer_calls):
+    """仓库检出在带符号链接的路径下时，帧的源文件与两类目录取同一种形态比较（`_real_path`）：钩子的 code 以经符号链接的路径编译（源文件
+    记成链接之下的本目录），它在 handler 执行期间自己写另一方的条目，照样按本目录的帧认出、不记。只解析目录一边时，这一帧被认成库的帧
+    跳过，这次写被记成 handler 发出的 runs 表 PutItem，这个用例收尾时按清单之外的调用失败。"""
+    link = tmp_path / "checkout"
+    link.symlink_to(_TESTS_DIR.rstrip(os.sep), target_is_directory=True)
+    source = ("def read_head_then_another_writer_writes(self, run_id):\n"
+              "    head = real_read_head(self, run_id)\n"
+              "    runs.put_item(Item={'run_id': 'run-other', 'item_type': 'META'})\n"
+              "    return head\n")
+    namespace = {"real_read_head": DynamoDBRunStore.read_head, "runs": cloud_env["runs"]}
+    exec(compile(source, str(link / "hook_under_a_link.py"), "exec"), namespace)
+    hook = namespace["read_head_then_another_writer_writes"]
+    assert not hook.__code__.co_filename.startswith(_TESTS_DIR), "钩子的源文件没有落在符号链接之下，断言会空转"
+    store = _seed_run(cloud_env["runs"])
+
+    monkeypatch.setattr(DynamoDBRunStore, "read_head", hook)
+    reconciler.handler({"Records": [_stream_record("run-1#a")]}, None)
+
+    assert cloud_env["runs"].get_item(Key={"run_id": "run-other", "item_type": "META"}).get("Item"), "钩子没有写另一方的条目"
+    assert store.load_run_state("run-1").jobs["a"].status == Status.RUNNING
+    seen = {(c.service, c.operation, c.params.get("TableName")) for c in _advancer_calls}
+    assert ("dynamodb", "GetItem", _RUNS_TABLE) in seen  # 闸读运行态：handler 自己的
+    assert ("dynamodb", "PutItem", _RUNS_TABLE) not in seen  # 钩子自己的写
+
+
+def test_a_job_timeout_through_the_handler_writes_the_exit_of_a_task_already_stopped(cloud_env, fake_ecs, _advancer_calls):
+    """经 kicker 入口的 job 到点停止遇到已停止、没有退出记录的 task（STOPPED 事件丢投）：不停 task，按 DescribeTasks 的结果写下真实的退出
+    记录（`_stop_job` 里已停止的一支，ADR 0034「job timeout」节），之后照常推进。这一支只在经 handler 的用例里执行时，它发出的调用才经记录
+    在授权清单里核对（本节开头）。"""
+    from gherkai_core.adapters.event_log import DdbEventLog
+
+    _seed_claimed_run(cloud_env, ["a"], deadline_at="2999-01-01T00:00:00+00:00")
+    fake_ecs.add("arn:task/a", scope_id="a", desired="STOPPED", last="STOPPED", exitCode=0)
+
+    assert reconciler.kicker_handler({"run_id": "run-1", "timeout_scope": "a"}, None) == {"ok": True, "runs": ["run-1"]}
+
+    assert fake_ecs.stopped == []
+    [exit_rec] = [r.exited for r in DdbEventLog(cloud_env["events"], "run-1", ["a"]).records() if r.kind == "exit"]
+    assert (exit_rec.exit_code, exit_rec.timed_out) == (0, False)
+    writes = [c for c in _advancer_calls if (c.operation, c.params.get("TableName")) == ("PutItem", _EVENTS_TABLE)]
+    # 记下的只有 handler 经 DdbEventLog 的那一次写（种子数据不记）
+    assert [c.site[0] for c in writes] == [os.path.realpath(sys.modules[DdbEventLog.__module__].__file__)]
+
+
+def test_the_deadline_timer_through_the_handler_stops_the_running_jobs_then_advances(cloud_env, fake_ecs, _advancer_calls):
+    """经 kicker 入口的期限那一次（不换替身的方法、不包推进步骤）：对执行中、没有退出记录的 job 逐个停止，运行中的发带超时哨兵的
+    StopTask，找不到 task 的补写一条判为超时的未知退出，然后强制推进一次（ADR 0054 决策九第 1 条「期限那一次」）。停止与推进里发出的
+    调用都经记录在授权清单里核对（本节开头）。"""
+    from gherkai_core.adapters.event_log import DdbEventLog
+
+    store = _seed_claimed_run(cloud_env, ["a", "gone"], deadline_at=_iso_ago(30))
+    fake_ecs.add("arn:task/a", scope_id="a")
+
+    assert reconciler.kicker_handler(_DEADLINE, None) == {"ok": True, "runs": ["run-1"]}
+
+    [stop] = fake_ecs.stopped
+    assert stop["task"] == "arn:task/a" and reconciler.TIMEOUT_STOP_SENTINEL in stop["reason"]
+    exits = [r for r in DdbEventLog(cloud_env["events"], "run-1", ["a", "gone"]).records() if r.kind == "exit"]
+    assert [(r.scope_id, r.exited.exit_code, r.exited.timed_out) for r in exits] == [("gone", None, True)]
+    assert store.load_run_state("run-1").jobs["gone"].status != Status.RUNNING  # 强制推进记下了它的终态
+    kinds = {(c.service, c.operation) for c in _advancer_calls}
+    assert {("ecs", "ListTasks"), ("ecs", "DescribeTasks"), ("ecs", "StopTask"),
+            ("dynamodb", "PutItem"), ("dynamodb", "UpdateItem")} <= kinds
+
+
+def test_the_handler_paths_use_every_listed_grant(cloud_env, fake_ecs, monkeypatch, _advancer_calls):
+    """反面（记录不空转、清单不多授）：经两个 handler 走一遍几条典型路径，记下的调用换算出的授权覆盖清单的每一项。
+    - kicker 收到 STATE 条目的新建（两个引擎各一个 job）：过闸（读运行态与头、取 jobs 对象），建 run 的两次定时触发，首轮推进里认领两个
+      job，各写一个带对象 tag 的 job 输入、建 job 到点停止的触发、起两个 family 的 task；
+    - job 到点停止（时钟已过两个 job 的截止时刻）：点查退出记录、在本 cluster 里列出与描述 task、停 task；之后推进里的防御扫对找不到
+      task 的另一个 job 补写退出记录；
+    - reconciler 收到退出记录：终态写、存判定明细，使 run 成为终态之后取回明细生成报告、清扫。
+    清单里有一项没有任何路径用到时这里失败：要么从清单与 IaC 里删掉它，要么补上用到它的路径。"""
+    from gherkai_core.adapters.event_log import DdbEventLog
+    from gherkai_core.model import TERMINAL_STATUSES
+    from gherkai_runtime import compose
+
+    store = DynamoDBRunStore(cloud_env["runs"], jobs_objects=_jobs_objects(), detached=True)
+    jobs = tuple(Job(scope_id=sid, scope_name=sid, engine=engine,
+                     scenarios=(Scenario(id=f"{sid}:1", name="s", steps=(Step(0, "Given", "x"),)),), timeout_s=300.0)
+                 for sid, engine in (("a", "novaact"), ("b", "midscene")))
+    store.create_run(
+        RunMeta(run_id="run-1", created_at="t0", jobs=jobs, max_concurrency=2, worker_variant="base",
+                worker_task_defs={"novaact": _WORKER_REV,
+                                  "midscene": f"arn:aws:ecs:us-east-1:{_ACCOUNT}:task-definition/gherkai-midscene-worker:3"},
+                deadline_at="2999-01-01T00:00:00+00:00"),
+        RunState(run_id="run-1", status=Status.PENDING, jobs={sid: JobState(sid, Status.PENDING) for sid in ("a", "b")},
+                 started_at="t0"))
+
+    reconciler.kicker_handler({"Records": [_runs_stream_record("run-1")]}, None)
+    assert [store.load_run_state("run-1").jobs[sid].status for sid in ("a", "b")] == [Status.RUNNING, Status.RUNNING]
+    assert len(fake_ecs.run_tasks) == 2
+
+    later = compose.now() + _dt.timedelta(days=1)  # 过了两个 job 的截止时刻，远在运行期限之前
+    monkeypatch.setattr(compose, "now", lambda: later)
+    reconciler.kicker_handler({"run_id": "run-1", "timeout_scope": "a"}, None)
+    assert fake_ecs.stopped, "job 到点停止没有停 task，断言会空转"
+
+    DdbEventLog(cloud_env["events"], "run-1", ["a", "b"]).record_exit("a", 0, exited_at=later)
+    reconciler.handler({"Records": [_stream_record("run-1#a")]}, None)
+    assert store.load_run_state("run-1").status in TERMINAL_STATUSES
+
+    assert _uncovered(_advancer_calls) == []
+    listed = advancer_grants(region="us-east-1", account=_ACCOUNT, prefix="gherkai-")
+    used = {g for call in _advancer_calls for need in _needs_of(call) for g in _granting(need, listed)}
+    assert set(listed) - used == set(), f"没有路径用到：{sorted(set(listed) - used)}"
 
 
 def test_reconciler_advances_a_run_without_the_background_flag(cloud_env):
@@ -3115,9 +3701,11 @@ def test_a_deadline_timer_arriving_twice_stops_each_job_once(cloud_env, fake_ecs
     assert [(r.scope_id, r.exited.exit_code, r.exited.timed_out) for r in exits] == [("gone", None, True)]
 
 
-def test_a_job_the_deadline_timer_cannot_stop_does_not_hold_up_the_others_or_the_advance(cloud_env, fake_ecs, monkeypatch):
+def test_a_job_the_deadline_timer_cannot_stop_does_not_hold_up_the_others_or_the_advance(cloud_env, fake_ecs, monkeypatch,
+                                                                                        _advancer_calls):
     """期限那一次对执行中的 job 的停止里的失败让这次调用失败、由 AWS 的重试再调用（ADR 0054 决策九第 2 条「失败与批的隔离」末句）；一个停不
-    下的 job 不让别的 job 留到重试，强制推进照常做。"""
+    下的 job 不让别的 job 留到重试，强制推进照常做。替身实例上换掉的 `stop_task` 把停 b 的那次调用直接转交给记录包装，照常记下
+    （`_handler_call_site` 的转交帧）。"""
     import gherkai_core.reconcile as _cr
 
     _seed_claimed_run(cloud_env, ["a", "b"], deadline_at=_iso_ago(30))
@@ -3141,6 +3729,7 @@ def test_a_job_the_deadline_timer_cannot_stop_does_not_hold_up_the_others_or_the
     assert exc.value.failed == ["run-1"]
     assert [c["task"] for c in fake_ecs.stopped] == ["arn:task/b"]
     assert ticks == [1]
+    assert [c.params["task"] for c in _advancer_calls if c.operation == "StopTask"] == ["arn:task/b"]
 
 
 # ---- 期限加 300 秒那一次：后端到期结束 ----
