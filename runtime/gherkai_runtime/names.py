@@ -15,8 +15,8 @@ BASE_RUNS_TABLE = "runs"
 BASE_EVENTS_TABLE = "events"
 BASE_BUCKET = "artifacts"
 BASE_CLUSTER = "cluster"
-# 无状态批量运行 kicker（踢启器）Lambda 基名：CDK 建 `{prefix}kicker`（stack.py 用同名），cli status
-# --wait 据 --prefix 推理出它、检测到推进停住时 invoke 它触发继续推进（Lambda 名单一真源、cli↔IaC 同源）。
+# 两个推进 Lambda 与退出观察者的基名：CDK 建 `{prefix}kicker` 等（stack.py 用同名），命令行一侧按 --prefix 推出同名，`submit` 的
+# 提交前检查探它们，云端的两个处置入口读两个推进 Lambda 的报告前缀与本命令的比对（Lambda 名单一真源、cli↔IaC 同源）。
 BASE_KICKER_LAMBDA = "kicker"
 BASE_RECONCILER_LAMBDA = "reconciler"
 BASE_EXIT_OBSERVER_LAMBDA = "exit-observer"

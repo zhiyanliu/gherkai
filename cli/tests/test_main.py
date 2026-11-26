@@ -5278,6 +5278,27 @@ def test_list_runs_cloud_read_failures_exit_2_without_a_partial_list(tmp_path, m
     assert cap.out == "" and "没有读回" in cap.err and "Traceback" not in cap.err
 
 
+@pytest.mark.parametrize("code", ["ResourceNotFoundException", "AccessDeniedException"])
+def test_list_runs_cloud_index_check_failure_tells_a_missing_table_from_an_unreadable_one(code, tmp_path, monkeypatch, capsys):
+    """核对索引的 DescribeTable 得到 AWS 错误：表不存在时只说用 --prefix 拼出的运行状态表不存在；别的错误（拒绝访问）带上原错误、
+    说读不到它，不说成不存在（与不给 run 标识的云端 settle-runs 同一句）。不列举。"""
+    from botocore.exceptions import ClientError
+
+    calls = _cloud_list_runs_env(monkeypatch, tmp_path)
+
+    def describe_fails(table):
+        raise ClientError({"Error": {"Code": code, "Message": "x"}}, "DescribeTable")
+
+    monkeypatch.setattr(compose, "check_run_list_index", describe_fails)
+    assert m.main(["list-runs", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1"]) == 2
+    err = capsys.readouterr().err
+    if code == "ResourceNotFoundException":
+        assert err.splitlines() == ["--backend cloud 的后端缺少一项资源：用 --prefix='vfy-' 拼出的运行状态表 vfy-runs 不存在。"]
+    else:
+        assert "读不到运行状态表 vfy-runs" in err and code in err and "不存在" not in err
+    assert not [c for c in calls if c[0] == "list"]
+
+
 @pytest.mark.parametrize("as_json", [False, True])
 @pytest.mark.parametrize("error_kind", ["denied", "incomplete"])
 def test_list_runs_cloud_failure_in_the_finished_part_gives_no_partial_list(error_kind, as_json, tmp_path, monkeypatch, capsys):

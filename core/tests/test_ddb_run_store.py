@@ -205,12 +205,6 @@ def test_detached_flag_on_state_item(aws, jobs_objects):
     item = table.get_item(Key={"run_id": "sync-1", "item_type": "STATE"}, ConsistentRead=True)["Item"]
     assert "detached" not in item
 
-    # 只读访问器:读同一个标记,未知 run 判 False
-    reader = DynamoDBRunStore(table)
-    assert reader.is_detached("det-1") is True
-    assert reader.is_detached("sync-1") is False
-    assert reader.is_detached("没这个 run") is False
-
 
 def test_worker_task_def_arns_on_state_item(aws, jobs_objects):
     """create_run 把 definition 的 worker revision ARN 摊平成 STATE 顶层属性（ADR 0038 清理 pass 的运行中 run 引用检查）。
@@ -628,8 +622,8 @@ def test_tunnel_headers_and_warmup_url_stay_in_the_head(aws, ddb_run_store):
 
 
 def test_header_only_reads_never_fetch_the_jobs_object(aws, jobs_objects, monkeypatch):
-    """只读头的各处不取 jobs 对象（ADR 0030 决定六「读整份定义」一项），注入了 jobs 对象存取的 store 也一样：读头、读运行态、判断
-    是否 detached 与列举都不发 GetObject。最后读一次整份定义（一次 GetObject），说明记录调用的替身接上了。"""
+    """只读头的各处不取 jobs 对象（ADR 0030 决定六「读整份定义」一项），注入了 jobs 对象存取的 store 也一样：读头、读运行态与列举都
+    不发 GetObject。最后读一次整份定义（一次 GetObject），说明记录调用的替身接上了。"""
     from gherkai_core.adapters.run_store.ddb import DynamoDBRunStore
     from tests.conftest import STATUS_GROUP_INDEX
 
@@ -641,7 +635,6 @@ def test_header_only_reads_never_fetch_the_jobs_object(aws, jobs_objects, monkey
 
     assert store.peek_definition_header("hdr-only") == (2, None)
     assert store.load_run_state("hdr-only").status == Status.PENDING
-    assert store.is_detached("hdr-only") is False
     [row] = store.list_runs([Status.PENDING], limit=None)
     assert row.run_id == "hdr-only"
     assert fetched == []
@@ -680,7 +673,6 @@ def test_store_without_jobs_objects_refuses_create_and_full_read_for_every_run(a
     monkeypatch.undo()
     assert bare.peek_definition_header("plain") == (2, None)
     assert bare.load_run_state("plain").status == Status.PENDING
-    assert bare.is_detached("plain") is False
     assert table.get_item(Key={"run_id": "other", "item_type": "META"}).get("Item") is None
     assert _jobs_object_keys(aws, "other") == [] and _jobs_object_keys(aws, "empty") == []
 

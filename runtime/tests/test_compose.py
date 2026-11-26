@@ -1249,9 +1249,29 @@ def test_build_cloud_stores_uses_injected_handles_without_building_clients(monke
     for name in ("result_store", "report_store"):
         assert seen[name][0] == (s3, "prod-artifacts", "reports/")
     assert seen["jobs_objects"][0] == (s3, "prod-artifacts", names.DEFINITIONS_PREFIX)
-    # RunStore 带 jobs 对象的存取：本函数的调用方都要建 run 或读整份运行定义。不注入列举用的索引名：
-    # 列举只经带索引就绪检查的 build_cloud_run_list_store（ADR 0041 决策七「索引就绪判据」）
-    assert seen["run_store"][1] == {"jobs_objects": "<jobs_objects>", "detached": False}
+    # RunStore 带 jobs 对象的存取：本函数的调用方都要建 run 或读整份运行定义。不带 listing 时不注入列举用的索引名、不做索引就绪检查：
+    # 列举只经先过检查的装配路径（ADR 0041 决策七「索引就绪判据」）
+    assert seen["run_store"][1] == {"jobs_objects": "<jobs_objects>", "detached": False, "list_index_name": None}
+
+
+def test_build_cloud_stores_with_listing_checks_the_index_before_injecting_its_name(monkeypatch):
+    """listing=True（不给 run 标识的云端 settle-runs）：先过与 list-runs 相同的索引就绪检查，再注入列举索引名；检查不过即抛、不装配。"""
+    seen = _fake_store_ctors(monkeypatch)
+    checked: list = []
+    monkeypatch.setattr(compose, "check_run_list_index", lambda table: checked.append(table))
+    ddb_table = object()
+    compose.build_cloud_stores(table="prod-runs", bucket="prod-artifacts", ddb_table=ddb_table, s3=object(), listing=True)
+    assert checked == [ddb_table]
+    assert seen["run_store"][1]["list_index_name"] == names.RUNS_STATUS_GROUP_GSI
+
+    def not_ready(table):
+        raise compose.RunListIndexUnavailable("还在建立")
+
+    monkeypatch.setattr(compose, "check_run_list_index", not_ready)
+    seen.clear()
+    with pytest.raises(compose.RunListIndexUnavailable):
+        compose.build_cloud_stores(table="prod-runs", bucket="prod-artifacts", ddb_table=ddb_table, s3=object(), listing=True)
+    assert "run_store" not in seen
 
 
 def test_definitions_prefix_is_the_fixed_name_at_the_bucket_root():
@@ -1713,6 +1733,85 @@ def test_preflight_report_dir_ignores_exit_observer_env():
 def test_preflight_report_dir_not_checked_when_not_passed():
     # 不传 report_dir（doctor 没给 --report-dir 时）→ 一致性探针整体不生效，只探存在性
     assert _preflight_report_dir(None, env_by_fn={"g-reconciler": {"REPORT_DIR": "whatever"}}) is None
+
+
+def test_preflight_report_dir_mismatch_gives_only_the_report_dir_fix():
+    # 给使用者的修法只有改 --report-dir（ADR 0033「产物前缀一致性」条）：不建议部署方改后端的 REPORT_DIR
+    err = _preflight_report_dir("mine")
+    assert "--report-dir='reports'" in err and "部署" not in err and "REPORT_DIR 改成" not in err
+
+
+def test_preflight_lambda_that_cannot_be_read_is_not_said_to_be_missing():
+    # GetFunction 得到不存在之外的错误（拒绝访问）：带上原错误、说读不到它，不说成不存在（ADR 0033 preflight 节「探测得到别的错误」）
+    class _DeniedLambda(_FakeLambdaClient):
+        def get_function(self, FunctionName):
+            from botocore.exceptions import ClientError
+            raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "nope"}}, "GetFunction")
+
+    err = compose.preflight_cloud_resources(
+        prefix="g-", runs_table="g-runs", events_table="g-events", bucket="g-artifacts", cluster="g-cluster",
+        lambda_fns=_CHAIN, ddb=_FakeDdbClient({"g-runs", "g-events"}), s3=_FakeS3Client({"g-artifacts"}),
+        ecs=_FakeEcsClient({"g-cluster"}), lam=_DeniedLambda(_CHAIN))
+    assert "读不到" in err and "AccessDeniedException" in err and "g-kicker" in err and "不存在" not in err
+
+
+# ---- 云端处置方的报告前缀比对（ADR 0054 决策八「云端处置方的报告前缀」，与 submit 共用 report_prefix_mismatch）----
+
+class _CountingLambda(_FakeLambdaClient):
+    def __init__(self, existing, env_by_fn=None, error=None):
+        super().__init__(existing, env_by_fn=env_by_fn)
+        self.calls: list[str] = []
+        self.error = error
+
+    def get_function(self, FunctionName):
+        self.calls.append(FunctionName)
+        if self.error is not None:
+            raise self.error
+        return super().get_function(FunctionName)
+
+
+def test_settler_report_prefix_check_reads_both_advancers_and_passes_when_they_match():
+    lam = _CountingLambda({"g-kicker", "g-reconciler"}, env_by_fn={"g-kicker": {"REPORT_DIR": "mine/"}})
+    assert compose.check_advancer_report_prefix(prefix="g-", report_dir="mine", lam=_CountingLambda(
+        {"g-kicker", "g-reconciler"}, env_by_fn={fn: {"REPORT_DIR": "mine/"} for fn in ("g-kicker", "g-reconciler")})) is None
+    # reconciler 缺 REPORT_DIR 即 Lambda 内的缺省 reports：与 mine 不一致，点名它与两侧的值，修法只有改 --report-dir
+    err = compose.check_advancer_report_prefix(prefix="g-", report_dir="mine", lam=lam)
+    assert lam.calls == ["g-kicker", "g-reconciler"]
+    assert "'mine'" in err and "'reports'" in err and "g-reconciler" in err and "--report-dir='reports'" in err
+    assert "部署" not in err
+    # 与 submit 的提交前检查是同一句
+    assert err == compose.report_prefix_mismatch(report_dir="mine", function="g-reconciler", configuration={})
+
+
+def test_settler_report_prefix_check_says_a_missing_function_is_missing_and_another_error_is_unreadable():
+    from botocore.exceptions import ClientError, EndpointConnectionError
+
+    missing = compose.check_advancer_report_prefix(prefix="g-", report_dir="reports", lam=_CountingLambda({"g-kicker"}))
+    assert "g-reconciler" in missing and "不存在" in missing and "--prefix='g-'" in missing
+    for error in (ClientError({"Error": {"Code": "AccessDeniedException", "Message": "nope"}}, "GetFunction"),
+                  ClientError({"Error": {"Code": "TooManyRequestsException", "Message": "slow"}}, "GetFunction"),
+                  EndpointConnectionError(endpoint_url="https://lambda")):
+        lam = _CountingLambda({"g-kicker", "g-reconciler"}, error=error)
+        err = compose.check_advancer_report_prefix(prefix="g-", report_dir="reports", lam=lam)
+        assert lam.calls == ["g-kicker"]  # 读不到第一个即结束，不再读第二个
+        assert "读不到" in err and "不存在" not in err and str(error) in err
+
+
+def test_settler_report_prefix_check_lets_non_aws_errors_through():
+    with pytest.raises(TypeError):
+        compose.check_advancer_report_prefix(prefix="g-", report_dir="reports",
+                                             lam=_CountingLambda({"g-kicker"}, error=TypeError("句柄不对")))
+
+
+def test_runs_table_probe_failure_tells_missing_from_unreadable_and_names_the_prefix_only_when_it_built_the_name():
+    from botocore.exceptions import ClientError
+
+    gone = ClientError({"Error": {"Code": "ResourceNotFoundException", "Message": "x"}}, "DescribeTable")
+    denied = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "x"}}, "DescribeTable")
+    assert compose.runs_table_probe_failure("p-runs", "p-", gone).endswith("用 --prefix='p-' 拼出的运行状态表 p-runs 不存在。")
+    assert "--prefix" not in compose.runs_table_probe_failure("my-table", "p-", gone)
+    err = compose.runs_table_probe_failure("p-runs", "p-", denied)
+    assert "读不到运行状态表 p-runs" in err and "AccessDeniedException" in err and "不存在" not in err
 
 
 # ---- preflight 的「声明超部署侧 cap」提示（ADR 0034 机制四）：警但不失败 ----

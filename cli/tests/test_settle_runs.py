@@ -394,17 +394,6 @@ def test_a_report_that_cannot_be_written_is_said_once_without_a_traceback(entry,
 
 # ---- settle-runs：以 2 结束的几种、报告目录不存在 ----
 
-def test_settle_runs_cloud_backend_is_refused_before_any_cloud_access(tmp_path, capsys, monkeypatch):
-    def no_cloud(*a, **k):
-        raise AssertionError("不该访问云端")
-
-    monkeypatch.setattr(compose, "resolve_cloud_target", no_cloud)
-    monkeypatch.setattr(compose, "check_backend_skew", no_cloud)
-    rc, out, err = _settle(capsys, "--backend", "cloud", "--prefix", "p-", "--json")
-    assert (rc, out) == (2, "")
-    assert err.splitlines() == ["这个版本的 gherkai settle-runs 只处理本机后端（--backend local）的 run，还不能处理云端后端的 run。"]
-
-
 @pytest.mark.parametrize("name", ["20300101T000000Z-nonexist", ".gherkai-creating-0123456789abcdef", "", "a/b"],
                          ids=["missing", "staging-name", "empty", "with-slash"])
 def test_settle_runs_given_a_run_that_does_not_exist_exits_2(name, tmp_path, capsys, holders):
@@ -435,7 +424,7 @@ def test_settle_runs_on_an_empty_report_dir_says_there_is_no_unfinished_run(tmp_
     root = tmp_path / "reports"
     _create(root, "20300101T000000Z-aaaaaa", holders, statuses=(Status.PASSED,)).release()
     rc, out, err = _settle(capsys, "--report-dir", str(root))
-    assert (rc, out, err) == (0, f"报告目录 {root} 里没有未结束的 run。\n", "")
+    assert (rc, out, err) == (0, "没有列出未结束的 run。\n", "")
 
 
 def test_settle_runs_refuses_a_report_dir_outside_the_supported_filesystems(tmp_path, capsys, holders, monkeypatch):
@@ -472,9 +461,36 @@ def test_settle_runs_stops_at_a_record_it_cannot_read_and_keeps_what_it_did(tmp_
     assert json.loads(out)["runs"] == [{"run_id": done, "outcome": "settled", "reason": "advancer_exited", "report_written": True}]
     assert json.loads(out)["staging_dirs"] == []
     assert err.splitlines() == [
-        f"读写报告目录 {root} 里的记录失败：[Errno {errno.EACCES}] {os.strerror(errno.EACCES)}: '{root / stuck}'。"
-        "上面列出的已处理完，出错的那个与其余的没有改动；请检查这个目录的读写权限与所在磁盘，再执行一次同一条命令。"]
+        f"读写 run {stuck} 的记录失败：[Errno {errno.EACCES}] {os.strerror(errno.EACCES)}: '{root / stuck}'。"
+        f"上面列出的已处理完，出错的那个与其余的没有改动；请检查报告目录 {root} 的读写权限后重新执行。"]
     assert {rid: _bytes(root, rid) for rid in before} == before and leftover.is_dir()
+
+
+def test_settle_runs_local_record_failure_other_than_permissions_points_at_the_disk(tmp_path, capsys, holders, monkeypatch):
+    """本机读写记录得到权限之外的系统错误（结束写建原子写的临时文件时 EIO）：类别是其余，说检查报告目录所在的磁盘，不说读写权限；失败出在
+    结束写这一步，与云端同一判据，说不确定本命令有没有把它记为已结束、重新执行即可看到；退出码 2。等待中的 status --wait 同一句。"""
+    import tempfile
+
+    root = tmp_path / "reports"
+    run_id = "20300101T000000Z-aaaaaa"
+    _create(root, run_id, holders).release()
+    before = _bytes(root, run_id)
+
+    def mkstemp(*args, **kwargs):
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(tempfile, "mkstemp", mkstemp)
+    rc, out, err = _settle(capsys, run_id, "--report-dir", str(root))
+    assert (rc, out) == (2, "")
+    uncertain = "不确定本命令有没有把它记为已结束，重新执行同一条命令即可看到"
+    assert err.splitlines() == [f"读写 run {run_id} 的记录失败：[Errno {errno.EIO}] {os.strerror(errno.EIO)}。"
+                                f"{uncertain}；请检查报告目录 {root} 所在的磁盘后重新执行。"]
+    rc, out, err = _status(capsys, run_id, "--report-dir", str(root), "--wait")
+    assert (rc, out) == (2, "")
+    assert err.splitlines() == [f"读写 run {run_id} 的记录失败：[Errno {errno.EIO}] {os.strerror(errno.EIO)}。"
+                                f"{uncertain}；请检查报告目录 {root.resolve()} 所在的磁盘后重新执行。"]
+    after = _bytes(root, run_id)
+    assert {k: after[k] for k in ("run_meta.json", "run_state.json")} == before  # 另多出的只有结束写取过的短锁文件
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root 不受文件权限限制")
@@ -490,8 +506,8 @@ def test_settle_runs_that_cannot_list_does_not_say_there_is_nothing(tmp_path, ca
         state_file.chmod(0o644)
     assert (rc, out) == (2, "")
     assert err.splitlines() == [
-        f"读写报告目录 {root} 里的记录失败：[Errno {errno.EACCES}] {os.strerror(errno.EACCES)}: '{state_file}'。"
-        "没有改动任何记录；请检查这个目录的读写权限与所在磁盘，再执行一次同一条命令。"]
+        f"读写记录失败：[Errno {errno.EACCES}] {os.strerror(errno.EACCES)}: '{state_file}'。"
+        f"没有改动任何记录；请检查报告目录 {root} 的读写权限后重新执行。"]
     assert _state(root, "20300101T000000Z-aaaaaa").status is Status.RUNNING
 
 
@@ -514,8 +530,8 @@ def test_settle_runs_that_stops_before_settling_any_listed_run_does_not_say_ther
         (root / newest).chmod(0o755)
     assert (rc, out) == (2, "")
     assert err.splitlines() == [
-        f"读写报告目录 {root} 里的记录失败：[Errno {errno.EACCES}] {os.strerror(errno.EACCES)}: '{root / newest}'。"
-        "没有改动任何记录；请检查这个目录的读写权限与所在磁盘，再执行一次同一条命令。"]
+        f"读写 run {newest} 的记录失败：[Errno {errno.EACCES}] {os.strerror(errno.EACCES)}: '{root / newest}'。"
+        f"没有改动任何记录；请检查报告目录 {root} 的读写权限后重新执行。"]
     assert {rid: _bytes(root, rid) for rid in before} == before
 
 
@@ -770,8 +786,7 @@ def test_a_record_failure_that_comes_with_an_interrupt_ends_as_the_failure(tmp_p
     monkeypatch.setattr(LocalRunStore, "list_runs", list_runs)
     rc, out, err = _settle(capsys, "--report-dir", str(root))
     assert (rc, out) == (2, "")
-    assert err.splitlines() == [f"读写报告目录 {root} 里的记录失败：{denied}。没有改动任何记录；请检查这个目录的读写权限与所在磁盘，"
-                                "再执行一次同一条命令。"]
+    assert err.splitlines() == [f"读写记录失败：{denied}。没有改动任何记录；请检查报告目录 {root} 的读写权限后重新执行。"]
 
 
 # ---- 等待中的 status --wait（本机） ----
@@ -1047,8 +1062,8 @@ def test_status_wait_ctrl_c_during_the_settle_is_handled_after_it(signum, rc, tm
 
 @pytest.mark.parametrize("case", ["local-wait", "local-no-wait", "cloud"])
 def test_status_interrupted_before_any_wait_says_what_this_command_knows(case, tmp_path, capsys, holders, monkeypatch):
-    """`status` 在开始等待之前被 Ctrl-C 打断：本机（带 --wait 的在解析报告目录时，不带的在显示时）说明本命令没有改动这个 run 的记录，
-    不说它仍在执行（本命令这时不知道，它可能早已没有推进器）；云端说这个 run 仍在原处继续执行。都以 130 结束，标准输出为空。"""
+    """`status` 在只记标志的处理器没有装着时被 Ctrl-C 打断（带 --wait 的在装上处理器之前，不带的在显示时）：两个后端都说明本命令没有
+    改动这个 run 的记录，不说它仍在执行（本命令这时不知道，它可能早已没有推进器）。都以 130 结束，标准输出为空。"""
     root = tmp_path / "reports"
     run_id = "20300101T000000Z-aaaaaa"
     _create(root, run_id, holders).release()
@@ -1056,15 +1071,15 @@ def test_status_interrupted_before_any_wait_says_what_this_command_knows(case, t
     def interrupt(*args, **kwargs):
         raise KeyboardInterrupt
 
-    target = {"local-wait": "_local_report_root", "local-no-wait": "_show_local_status", "cloud": "_status_cloud"}[case]
-    monkeypatch.setattr(m, target, interrupt)
+    if case == "local-wait":
+        monkeypatch.setattr(m._InterruptState, "install", interrupt)
+    else:
+        monkeypatch.setattr(m, {"local-no-wait": "_show_status", "cloud": "_status_cloud"}[case], interrupt)
     argv = {"local-wait": [run_id, "--report-dir", str(root), "--wait"], "local-no-wait": [run_id, "--report-dir", str(root)],
             "cloud": [run_id, "--backend", "cloud"]}[case]
     rc, out, err = _status(capsys, *argv)
     assert (rc, out) == (130, "")
-    expected = ("已停止等待。这个 run 仍在原处继续执行，稍后可再查。" if case == "cloud"
-                else f"已停止，本命令没有改动 run {run_id} 的记录。")
-    assert err.splitlines() == [expected]
+    assert err.splitlines() == [f"已停止，本命令没有改动 run {run_id} 的记录。"]
 
 
 @pytest.mark.parametrize("machine", [False, True], ids=["text", "json"])

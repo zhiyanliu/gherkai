@@ -1095,19 +1095,3 @@ class DynamoDBRunStore:
                     raise RunListingIncomplete(table_name, len(unread), _BATCH_GET_MAX_RETRIES)
                 time.sleep(_BATCH_GET_BACKOFF_S * 2 ** attempt)
         return got
-
-    def is_detached(self, run_id: str) -> bool:
-        """STATE item 上有没有 `detached` 标记（ADR 0034）：True 表示无状态批量运行的 submit 建的 run。
-
-        **adapter-only 只读访问器、不在 RunStore port 上**——detached 是执行环境属性、不进 core 模型。标记只作描述
-        （ADR 0034 端到端 cloud 1b「触发过滤不看后台执行标记」）：云端后端的触发过滤与各入口都不读它，调用方只有命令行一侧的云端
-        `status`；列举的 `detached` 键直接读条目，不经它。
-        STATE 缺失 → False。ProjectionExpression 只取标记（不拖回可能很大的 jobs Map）；`#d` 走 names 以防 DDB 保留字。
-        """
-        resp = self._table.get_item(
-            Key={"run_id": run_id, _ITEM_TYPE_ATTR: _STATE},
-            ConsistentRead=True,
-            ProjectionExpression="#d",
-            ExpressionAttributeNames={"#d": "detached"},
-        )
-        return bool((resp.get("Item") or {}).get("detached"))

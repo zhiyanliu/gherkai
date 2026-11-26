@@ -37,7 +37,7 @@
     `build_cloud_stores` / `local_result_store`（本机推进器用的判定存储：本地文件存储外面套 core 的 `RetryingResultStore`，保存失败按 1、2、4 秒退避重试；`build_local_stores` 与 `detached.assemble_local_run` 都经它装配，云端的组合根不套，ADR 0030 决定三「保存明细失败」条）/ `resolve_cloud_target`（返回 `CloudTarget`：云资源的完整名称 +
     region/profile 一处解析）/ `resolve_aws_identity`（profile 与 region 解析链的唯一实现，`resolve_cloud_target` 与本机后台宿主共用）/
     `resolve_region` / `read_device_farm_project`（读 SSM 记录的云端 Device Farm 项目 ARN，参数不存在时返回
-    None）/ `preflight_cloud_resources`（提交前的资源存在性检查）/ `probe_aws_identity`（供 doctor 使用）/ `is_botocore_error`（入口据此把云端故障归到
+    None）/ `preflight_cloud_resources`（提交前的资源存在性检查）/ `report_prefix_mismatch`·`check_advancer_report_prefix`（命令行一侧的报告前缀与两个推进 Lambda 的 `REPORT_DIR` 比对：前者是比法与说明，`submit` 的提交前检查与云端两个处置入口三处共用；后者是处置入口读两个推进 Lambda 的配置再比，ADR 0054 决策八「云端处置方的报告前缀」）/ `lambda_probe_failure`·`runs_table_probe_failure`（读后端 Lambda 函数、核对 runs 表索引得到 AWS 错误时的一句：不存在与读不到分开说，ADR 0033 preflight 节）/ `probe_aws_identity`（供 doctor 使用）/ `is_botocore_error`（入口据此把云端故障归到
     自己的退出码层）/ `read_resource`（`file://` 与 `s3://` 同一读入口）/ `local_artifact_locations`·`cloud_artifact_locations`（产物落点清单）/
     `events_db_path`·`build_local_event_log`·`build_cloud_event_log`（一个 run 的事件流落点与两个后端的读取入口）/
     `report_dir_too_long`（本机后端报告目录的路径长度检查，通过为 None，不打印、什么都不建：总长超出 `REPORT_DIR_MAX_BYTES` 为
@@ -45,9 +45,9 @@
     core 的 `sqlite.DB_PATH_MAX_BYTES`、`RUN_ID_BYTES` 与 `EVENTS_DB_NAME` 推出，推导在常量旁的注释里，ADR 0030 决定四「报告目录的路径长度」条）/
     `build_cloud_run_list_store`（`list-runs` 用的只读云端 RunStore：先经 `check_run_list_index` 按 DescribeTable 的 `IndexStatus` 判列举所读的状态分组索引
     是否就绪，缺失、`CREATING`、`DELETING` 与不认识的状态抛 `RunListIndexUnavailable`（消息是给使用方的整句），`ACTIVE` 与 `UPDATING` 放行；
-    就绪检查只在这条装配路径上，不并入 `preflight_cloud_resources`，ADR 0041 决策七）/ `local_run_list_location`·`cloud_run_list_location`
-    （`list-runs` 所查落点的单点，`--json` 顶层与空清单提示都从这里取值，与 `cloud_artifact_locations` 同一做法）。只有
-    `build_cloud_run_list_store` 把列举索引名（`names.RUNS_STATUS_GROUP_GSI`）注入 `DynamoDBRunStore`（core 不认 runtime 的命名真源）；`build_cloud_stores` 得到的 store 不能列举，列举只经过做了就绪检查的那一条装配路径。
+    就绪检查只在这条装配路径上，不并入 `preflight_cloud_resources`，ADR 0041 决策七）/ `local_run_list_location`·`cloud_run_list_location`·`cloud_settle_location`
+    （`list-runs` 与 `settle-runs` 所查落点的单点，`--json` 顶层与空清单提示都从这里取值，与 `cloud_artifact_locations` 同一做法）。只有
+    `build_cloud_run_list_store` 与带 `listing=True` 的 `build_cloud_stores`（不给 run 标识的云端 `settle-runs`）把列举索引名（`names.RUNS_STATUS_GROUP_GSI`）注入 `DynamoDBRunStore`（core 不认 runtime 的命名真源），两条都先过就绪检查；不带它的 `build_cloud_stores` 得到的 store 不能列举。
   - **版本与 variant**：`check_version_skew`·`check_backend_skew`（四个状态常量 `SKEW_OK` / `SKEW_WARN` / `SKEW_BLOCK` /
     `SKEW_SKIP`；六种比对结果（其中「后端没有版本戳」一种另有例外：带设备目标或给了 `--expose-local` 的 run（由 `run_requires_backend_stamp(jobs, tunneled=…)` 在生成运行定义之前判定）判为
     `SKEW_BLOCK`，ADR 0051 决策 13）如何映射到这四态、逐态措辞见 [`cli/DEVELOPMENT.md`](../cli/DEVELOPMENT.md) 的版本 skew 一节；ADR 0037 决策 7）/ `read_backend_version`
@@ -71,10 +71,10 @@
   `LocalRunStore.probe_run_dir` 打开 run 目录、做边界检查、不阻塞地试拿；`decide` 由锁与期限取 reason，墙钟读一次、结束时刻共用这个读数；
   结束写；写成之后经 core 的 `reconcile.generate_report_from_record` 按被处置的 run 标识生成报告；锁持有到报告生成之后），结果是
   `SettleResult`（`outcome`、`reason` 与判定用到的结构化字段，报告是否生成与没有生成的原因 `ReportNotWritten` 的类别与说明分开）。这个名字下
-  已没有 run 抛 `RunGone`，别的读写失败（OSError）原样抛出，生成报告的失败隔离在处置之内、不记日志。处置目标（`SettleTarget`）按后端装配：
+  已没有 run 抛 `RunGone`，读写本身的失败包成 `RecordAccessFailed`（带结构化的类别、「jobs 对象取不到」与「写成与否不确定」两项事实，后者只看失败是不是出在结束写这一步、不分类别与后端，归类只在 `record_access_failure` 一处，入口按类别选说明；读提交记录本身失败时照常读运行态，已结束即 `already_finished`），结束写写不成时重读一次分出已结束与已不在（`_end`；响应丢失、SDK 重发被条件挡下的同样按已结束给出、不生成报告，与推进器一侧同一口径），生成报告的失败隔离在处置之内、不记日志。处置目标（`SettleTarget`）按后端装配：
   `local_target` 是本机的（`run_dirs` 为本机 run 目录的专属入口），`cloud_target` 是云端的（经 `compose.build_cloud_stores`，RunStore 带 jobs
-  对象的存取，判定与报告存储在产物桶的报告前缀下，`run_dirs` 为 None），推进 Lambda 的后端到期结束与命令行一侧的云端处置共用它。不给 run 标识时要处置哪些 run 由 `unfinished_run_ids`
-  给出（未结束与运行态读不出的 run，按 run 标识降序）；逐个处置与逐个清理暂存目录的循环在 cli 的 `settle-runs` 里，不在本模块（ADR 0016
+  对象的存取，判定与报告存储在产物桶的报告前缀下，`run_dirs` 为 None），推进 Lambda 的后端到期结束与命令行一侧的云端处置共用它；`listing=True` 时装配先过索引就绪检查、能列举。不给 run 标识时要处置哪些 run 由 `unfinished_run_ids`
+  给出（读回未结束与运行态读不出的 run，按 run 标识降序；云端索引滞后时列出、读回已结束的不列）；逐个处置与逐个清理暂存目录的循环在 cli 的 `settle-runs` 里，不在本模块（ADR 0016
   「run 处置」一句与紧邻的被拒方案）
 - `deadline.py` —— 运行期限的算式（ADR 0054 决策二）：`compute_deadline_at` 在建 run 时由创建时刻、各 job 的墙钟预算与每 job 尾段算出
   `deadline_at`，写进运行定义；每 job 尾段在本机后端取 `local_per_job_tail_s`（`2 × G + 10` 秒，G 为停止宽限），在云端后端取

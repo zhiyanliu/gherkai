@@ -877,8 +877,8 @@ def cloud_artifact_locations(*, bucket: str, report_prefix: str, table: str, run
     """云端后端一个 run 的产物落点：jobs_dir / report_index 为 s3://（对拍 S3ResultStore / S3ReportStore 的 key 布局
     `<report_prefix>/<run_id>/…`），run_meta / run_state 为 ddb:// 诊断指针（纯展示、不被解析）。单点理由同 local。
     report_prefix：该 run 的产物前缀，**由调用方给、本函数只拼不校验**：`status --backend cloud` 原样取提交者给的
-    `--report-dir`（该 flag 的 help 已写明须与 submit 一致）。与推进侧 Lambda `REPORT_DIR` env 的一致性比对是**提交侧探针**（`submit` /
-    `doctor` 经 `preflight_cloud_resources` 比，ADR 0033「产物前缀一致性」条），查询侧不重做——故这里给的 s3://
+    `--report-dir`（该 flag 的 help 已写明须与 submit 一致）。与推进侧 Lambda `REPORT_DIR` env 的一致性比对（`report_prefix_mismatch`，
+    ADR 0033「产物前缀一致性」条）由 `submit`、`doctor` 与云端的两个处置入口对未结束的 run 做，只读的查询不做——故这里给的 s3://
     与本机后端一样是**约定落点**，不代表 key 已写成。"""
     pfx = _normalize_prefix(report_prefix)
     return {
@@ -904,6 +904,14 @@ def local_run_list_location(report_dir: str | Path) -> dict:
 def cloud_run_list_location(*, prefix: str, region: str | None, table: str) -> dict:
     """云端后端的清单落点：`backend` 加部署前缀、解析后的 region 与 runs 表名（表名不区分来自选项、环境变量还是配置文件）。"""
     return {"backend": "cloud", "prefix": prefix, "region": region, "ddb_table": table}
+
+
+def cloud_settle_location(*, prefix: str, region: str | None, table: str, bucket: str, report_prefix: str) -> dict:
+    """云端 `settle-runs --json` 的落点（ADR 0054 决策八「机读输出」）：`list-runs` 的四键之外另带 `report_dir`，值是这条命令写报告所用的
+    报告前缀，写成完整的 `s3://<产物桶>/<规范化之后的报告前缀>`（与本机给解析之后的绝对路径同一取法）：处置会生成报告，机读读者要知道
+    报告写到了哪里。"""
+    return {**cloud_run_list_location(prefix=prefix, region=region, table=table),
+            "report_dir": f"s3://{bucket}/{_normalize_prefix(report_prefix)}"}
 
 
 # ============================================================================
@@ -1175,6 +1183,8 @@ def resolve_cloud_target(
     """
     region, profile = resolve_aws_identity(region, profile, config_region=config_region, config_profile=config_profile)
     prefix = prefix or os.environ.get("AWS_RESOURCE_PREFIX") or config_prefix or _names.DEFAULT_PREFIX
+    # 两个推进 Lambda 的名字与处置方比对报告前缀所读的是同一份（`advancer_lambdas`），名字只由一处推出
+    kicker_lambda, reconciler_lambda = advancer_lambdas(prefix)
     return CloudTarget(
         prefix=prefix,
         region=region,
@@ -1185,8 +1195,8 @@ def resolve_cloud_target(
         bucket=(bucket or os.environ.get("AWS_S3_BUCKET") or config_bucket
                 or _names.default_name(prefix, _names.BASE_BUCKET)),
         cluster=_names.default_name(prefix, _names.BASE_CLUSTER),
-        kicker_lambda=_names.default_name(prefix, _names.BASE_KICKER_LAMBDA),
-        reconciler_lambda=_names.default_name(prefix, _names.BASE_RECONCILER_LAMBDA),
+        kicker_lambda=kicker_lambda,
+        reconciler_lambda=reconciler_lambda,
         exit_observer_lambda=_names.default_name(prefix, _names.BASE_EXIT_OBSERVER_LAMBDA),
     )
 
@@ -1209,12 +1219,12 @@ def _make_s3_client(*, region, profile):
 
 def build_cloud_stores(*, table: str, bucket: str, prefix: str = "",
                        region: str | None = None, profile: str | None = None,
-                       detached: bool = False, ddb_table=None, s3=None):
+                       detached: bool = False, ddb_table=None, s3=None, listing: bool = False):
     """云端三层 store：RunStore→DDB（提交记录的 jobs 部分在产物桶里）、Result/ReportStore→S3，返回 (run_store, result_store, report_store)。
 
     DDB 吃 `resource.Table`、三个 S3 件套（jobs 对象存取、ResultStore、ReportStore）**共享一个 client**（喂错句柄
     类型运行时才 AttributeError，ADR 0016）。返回的 RunStore 带 jobs 对象的存取（ADR 0030 决定六「云端提交记录」条的「装配」
-    一项）：本函数的调用方（`submit`、`explain`、两个推进 Lambda）都要建 run 或读整份运行定义；它用同一个产物桶、键在定义前缀
+    一项）：本函数的调用方（`submit`、`explain`、两个推进 Lambda、命令行一侧的云端处置）都要建 run 或读整份运行定义；它用同一个产物桶、键在定义前缀
     `names.DEFINITIONS_PREFIX` 之下，不用报告前缀。只读头的命令（不带 `--wait` 的 `status`、`list-runs`）不经本函数，自己装配不带
     这项存取的 `DynamoDBRunStore`。
     `import boto3` 惰性在 _make_* 钩子里（**纯 local 路径绝不触发 import**；「cli 主依赖不含 boto3，走
@@ -1226,8 +1236,9 @@ def build_cloud_stores(*, table: str, bucket: str, prefix: str = "",
     分给 engine、同一个 ddb resource 分给 events 表，注入让它复用这批句柄而不必手工重造本函数的装配——重造的那份里
     报告前缀的规范化与 jobs 对象存取的装配会各自漂。
 
-    返回的 RunStore 不能列举 run（没有注入列举索引名，调 `list_runs` 即报装配缺失）：列举须经 `build_cloud_run_list_store`，
-    索引就绪检查只挂在那一条装配路径上（ADR 0041 决策七「索引就绪判据」）。
+    `listing` 为假（默认）时返回的 RunStore 不能列举 run（没有注入列举索引名，调 `list_runs` 即报装配缺失）；为真时（不给 run 标识的
+    云端 `settle-runs`）先过索引就绪检查（`check_run_list_index`，与 `list-runs` 相同，ADR 0041 决策七「索引就绪判据」），再注入列举
+    索引名。列举只经这两条装配路径（本函数带 `listing`、`build_cloud_run_list_store`），两条都先过检查，不会绕过它直接 Query。
 
     判定存储是裸的 `S3ResultStore`，不套本机推进器的保存重试（`local_result_store`）：云端保存失败让这次调用失败，由流的重试或
     之后的触发再做，进程内不等待（ADR 0030 决定三「保存明细失败」条）。
@@ -1245,9 +1256,11 @@ def build_cloud_stores(*, table: str, bucket: str, prefix: str = "",
 
     jobs_objects = S3JobsObjects(s3, bucket, _names.DEFINITIONS_PREFIX)
     # detached：无状态批量运行 submit 传 True → create_run 的 STATE 带 detached 标记（只作描述，`list-runs --json` 的 `detached` 键；
-    # kicker 由 STATE 的新建触发，不看这个标记）；其余调用方（查询命令、推进器 Lambda）只读已存在的 run、不传。不注入列举用的索引名：列举只经 build_cloud_run_list_store，
-    # 那条路径先过索引就绪检查；这里返回的 store 调 list_runs 即按装配缺失报错，不会绕过检查直接 Query。
-    run_store: RunStore = DynamoDBRunStore(ddb_table, jobs_objects=jobs_objects, detached=detached)
+    # kicker 由 STATE 的新建触发，不看这个标记）；其余调用方（查询命令、推进器 Lambda、处置方）只读已存在的 run、不传
+    if listing:
+        check_run_list_index(ddb_table)
+    run_store: RunStore = DynamoDBRunStore(ddb_table, jobs_objects=jobs_objects, detached=detached,
+                                           list_index_name=_names.RUNS_STATUS_GROUP_GSI if listing else None)
     result_store: ResultStore = S3ResultStore(s3, bucket, pfx)
     report_store: ReportStore = S3ReportStore(s3, bucket, pfx)
     return run_store, result_store, report_store
@@ -1277,7 +1290,8 @@ def check_run_list_index(ddb_table) -> None:
     检查对象是列举所读的状态分组索引（`names.RUNS_STATUS_GROUP_GSI`），表上其它索引的状态不影响判定。
     缺失、`CREATING`（索引建立中）、`DELETING` 与其它未知状态抛 `RunListIndexUnavailable`；`ACTIVE` 与
     `UPDATING` 放行。worker revision 清理对同一索引另做检查、只放行 `ACTIVE`，比这里严（理由见 ADR 0038「不变量」清理
-    pass 条），不是两处不一致。只由 `build_cloud_run_list_store` 调用，不并入 run / submit 共用的 `preflight_cloud_resources`：
+    pass 条），不是两处不一致。只由列举的两条装配路径调用（`build_cloud_run_list_store` 与带 `listing` 的 `build_cloud_stores`），
+    不并入 run / submit 共用的 `preflight_cloud_resources`：
     那些命令不用这个索引，不能因它缺失或尚未建立完成而被拦。DescribeTable 的 AWS 异常（表不存在、无权限、凭证）原样抛出，
     由调用方按读不到这个后端归到退出码 2。`ddb_table` 是 boto3 的 `dynamodb.Table` 资源，经它的 client 发请求、与读数据同一份会话。
     """
@@ -1289,6 +1303,21 @@ def check_run_list_index(ddb_table) -> None:
         return
     template = _RUN_LIST_INDEX_NOT_READY.get(status, _RUN_LIST_INDEX_OTHER)
     raise RunListIndexUnavailable(template.format(table=ddb_table.name, index=index, status=status))
+
+
+def named_from_prefix(name: str, prefix: str, base: str) -> str:
+    """说明里「名字怎样拼出」的那半句（ADR 0033 preflight 节「不存在」条）：名字就是 prefix 加基名时给「用 --prefix='…' 拼出的」，
+    由单资源的选项或环境变量另给时为空串（那时名字不是由前缀拼出的）。"""
+    return f"用 --prefix={prefix!r} 拼出的" if name == _names.default_name(prefix, base) else ""
+
+
+def runs_table_probe_failure(table: str, prefix: str, error: BaseException) -> str:
+    """列举之前核对 runs 表上的状态分组索引（`check_run_list_index` 的 DescribeTable）得到 AWS 错误时给使用方的一句（ADR 0033 preflight
+    节「不存在」与「探测得到别的错误」两条，`list-runs` 与不给 run 标识的 `settle-runs` 同一句）：表不存在时只陈述缺的是哪一项、名字
+    怎样拼出；别的错误（拒绝访问、限流、网络）带上原错误、说明读不到它，不说成不存在。"""
+    if _aws_error_code(error) == "ResourceNotFoundException":
+        return f"--backend cloud 的后端缺少一项资源：{named_from_prefix(table, prefix, _names.BASE_RUNS_TABLE)}运行状态表 {table} 不存在。"
+    return f"--backend cloud 读不到运行状态表 {table}：{error}。请检查凭证、权限与 region 后重新执行。"
 
 
 def build_cloud_run_list_store(*, table: str, region: str | None = None, profile: str | None = None,
@@ -1370,7 +1399,7 @@ def probe_aws_identity(*, region, profile) -> dict:
 
 
 def _make_lambda_client(*, region, profile):
-    """boto3 lambda client（云端 `status --wait` 检测到推进停住时 invoke kicker Lambda 触发继续推进）。"""
+    """boto3 lambda client（云端的两个处置入口读两个推进 Lambda 的配置、比对报告前缀，`check_advancer_report_prefix`；只读）。"""
     import boto3
     return boto3.session.Session(profile_name=profile, region_name=region).client("lambda")
 
@@ -1940,7 +1969,8 @@ def preflight_cloud_resources(
     事件驱动链三 Lambda（kicker/reconciler/exit-observer），任一缺则提交成功而 run 不按正常的链推进，挡在提交前。
     调用方是 `submit` 与 `doctor`，两者都传 `lambda_fns`。句柄可注入（测试）；未注入惰性建。探法全只读：DDB DescribeTable、
     S3 HeadBucket、ECS DescribeClusters/DescribeTaskDefinition、Lambda GetFunction。
-    任一 botocore 异常都翻成「资源 X 不存在——是 --prefix 配错、还是后端未部署（`gherkai deploy`）？」。
+    表、桶、cluster 与 task-def 的任一 botocore 异常都翻成「资源 X 不存在——是 --prefix 配错、还是后端未部署（`gherkai deploy`）？」；
+    Lambda 按 `lambda_probe_failure` 分出不存在与读不到（与云端处置方读同一批函数时同一句）。
 
     **`report_dir` 非 None 时另比对「推进器的产物前缀」一致性**（存在性之外的唯一语义探针，ADR 0033 preflight 条）：
     detached 云端后端的产物前缀有**两个独立来源**——提交侧 `--report-dir`（提交一侧不在它之下写对象，使用者与查询命令按它找这个
@@ -1948,8 +1978,8 @@ def preflight_cloud_resources(
     Lambda 的 `REPORT_DIR` env（判定真值 jobs/ 与 RunReport 落它，IaC 有意不注入、由 Lambda 内缺省 `reports` 供给）。
     不一致时提交照样成功、run 照样运行完成，但结果落在提交者没指定的前缀下（提交者在自己给的前缀里找不到报告），
     是典型「静默分裂」，故挡在提交前。只比 `lambda_fns` 里的**两个推进器**
-    （kicker/reconciler——名按 prefix 从 `names` 真源推出；exit-observer 不读 REPORT_DIR、不比），
-    env 缺该键视作 Lambda 侧缺省 `reports`，两侧都过 `_normalize_prefix` 再比（`reports` 与 `reports/` 不算冲突）。
+    （kicker/reconciler——名按 prefix 从 `names` 真源推出；exit-observer 不读 REPORT_DIR、不比），比法与说明在
+    `report_prefix_mismatch`（与云端处置方同一个函数），这里复用存在性探测的返回体、不另发调用。
 
     **`declared_max_concurrency` + `on_warn` 非 None 时另提示「声明超部署侧 cap」**（ADR 0034 机制四）：读同一批
     推进器的 `MAX_CONCURRENCY` env（缺键视作推进器侧缺省 1），声明 > cap 则经 `on_warn` 警一条（最多一条）、
@@ -1996,17 +2026,17 @@ def preflight_cloud_resources(
         lam = lam or sess.client("lambda")
         # 读 REPORT_DIR / MAX_CONCURRENCY 的只有两个推进器（前者拼 Result/Report/artifact/job-in 前缀，
         # 后者是部署侧 per-run 并发 cap）——exit-observer 两个都不读，不参与比对/提示。
-        advancers = {_names.default_name(prefix, _names.BASE_KICKER_LAMBDA),
-                     _names.default_name(prefix, _names.BASE_RECONCILER_LAMBDA)}
+        advancers = set(advancer_lambdas(prefix))
         warned_cap = False
         for fn in lambda_fns:
             try:
                 resp = lam.get_function(FunctionName=fn)  # 返回体已含 Configuration.Environment，无需二次调用
-            except (ClientError, BotoCoreError):
-                return _hint(f"Lambda 函数 {fn}（submit 提交到云端的后台运行依赖它）")
+            except (ClientError, BotoCoreError) as e:
+                return lambda_probe_failure(fn, prefix, e)
             if fn not in advancers:
                 continue
-            env = (resp.get("Configuration", {}).get("Environment") or {}).get("Variables") or {}
+            configuration = resp.get("Configuration", {})
+            env = (configuration.get("Environment") or {}).get("Variables") or {}
             if declared_max_concurrency is not None and on_warn is not None and not warned_cap:
                 # 声明超 cap → 钳制（推进器取 min）。只提示不失败（判据见 docstring：钳制对产物是 no-op）。
                 # 两推进器须同值，故只警一条（都警是重复噪声）；env 值畸形时无从比对，静默跳过——
@@ -2022,12 +2052,69 @@ def preflight_cloud_resources(
                     warned_cap = True
             if report_dir is None:
                 continue
-            remote = env.get("REPORT_DIR", "reports")  # 缺键表示 Lambda 侧走自己的缺省
-            if _normalize_prefix(remote) != _normalize_prefix(report_dir):
-                return (f"--backend cloud 产物前缀不一致：submit 侧 --report-dir={report_dir!r}，"
-                        f"后端 {fn} 的 REPORT_DIR={remote!r}。云端运行产出的结果/报告按后端自己的 REPORT_DIR 落，"
-                        f"你会在 --report-dir 下找不到结果。改用 --report-dir={remote!r}，"
-                        f"或由部署方把后端 stack（gherkai-deploy-aws）的 REPORT_DIR 改成 {report_dir!r} 后重新部署。")
+            problem = report_prefix_mismatch(report_dir=report_dir, function=fn, configuration=configuration)
+            if problem is not None:
+                return problem
+    return None
+
+
+# 两个推进 Lambda 的 REPORT_DIR 缺键时 Lambda 内的缺省（reconciler 模块读环境变量时的同一个值）：IaC 有意不注入，后端的报告前缀没有
+# 部署入参（ADR 0033「资源清单」12.）
+ADVANCER_DEFAULT_REPORT_DIR = "reports"
+
+
+def advancer_lambdas(prefix: str) -> list[str]:
+    """读 `REPORT_DIR` 的两个推进 Lambda（kicker、reconciler）的名字，按 prefix 从命名真源推出；退出观察者不读它、不在其内。"""
+    return [_names.default_name(prefix, _names.BASE_KICKER_LAMBDA),
+            _names.default_name(prefix, _names.BASE_RECONCILER_LAMBDA)]
+
+
+def lambda_probe_failure(function: str, prefix: str, error: BaseException) -> str:
+    """读一个后端 Lambda 函数（`lambda:GetFunction`）失败时给使用方的一句（ADR 0033 preflight 节「不存在」与「探测得到别的错误」两条）：
+    函数不存在时只陈述缺的是哪一项、名字怎样由前缀拼出，不断定原因；得到别的错误（拒绝访问、限流、网络）时带上原错误、说明读不到它，
+    不说成不存在。`submit` 的提交前检查与云端两个处置入口的报告前缀比对共用这一句。"""
+    if _aws_error_code(error) == "ResourceNotFoundException":
+        return (f"--backend cloud 的后端缺少一项资源：用 --prefix={prefix!r} 拼出的 Lambda 函数 {function}"
+                "（云端后台运行依赖它）不存在。")
+    return (f"--backend cloud 读不到 Lambda 函数 {function}（用 --prefix={prefix!r} 拼出，云端后台运行依赖它）：{error}。"
+            "请检查凭证、权限与 region 后重新执行。")
+
+
+def report_prefix_mismatch(*, report_dir: str, function: str, configuration: Mapping) -> str | None:
+    """命令行一侧的报告前缀与一个推进 Lambda 所用的是否一致（ADR 0033 preflight 节「产物前缀一致性」条）：一致返回 None，不一致返回给
+    使用方的一句。`configuration` 是这个函数 GetFunction 返回体里的 `Configuration`；环境变量缺 `REPORT_DIR` 即 Lambda 内的缺省，两侧
+    过同一分隔符规范化再比（`reports` 与 `reports/` 不算冲突）。
+
+    `submit`（经 `preflight_cloud_resources`，复用存在性探测的返回体）与云端两个处置入口（经 `check_advancer_report_prefix`）三处调这
+    一个函数、给同一句说明。说明点名两侧的值，给使用者的修法只有改 `--report-dir`：后端的报告前缀没有部署入参，改 IaC 属部署方自行改动
+    后端，不作为产品给出的修法（同一条）。"""
+    env = (configuration.get("Environment") or {}).get("Variables") or {}
+    remote = env.get("REPORT_DIR", ADVANCER_DEFAULT_REPORT_DIR)
+    if _normalize_prefix(remote) == _normalize_prefix(report_dir):
+        return None
+    return (f"--report-dir 与云端后端所用的报告前缀不一致：--report-dir 是 {report_dir!r}，后端 {function} 的 REPORT_DIR 是 "
+            f"{remote!r}。云端的判定明细与报告都放在后端的 REPORT_DIR 之下，用这个 --report-dir 找不到它们。"
+            f"请改用 --report-dir={remote!r} 后重新执行。")
+
+
+def check_advancer_report_prefix(*, prefix: str, report_dir: str, region=None, profile=None, lam=None) -> str | None:
+    """云端处置方（等待中的 `status --wait`、`settle-runs`）在写下处置或开始等待之前比对报告前缀（ADR 0054 决策八「云端处置方的报告
+    前缀」）：对两个推进 Lambda 各发一次 `lambda:GetFunction`、读它们的 `REPORT_DIR`，与 `report_dir` 比。都一致返回 None；不一致、
+    函数不存在或读它时得到别的 AWS 错误，返回给使用方的一句（`report_prefix_mismatch`、`lambda_probe_failure`），调用方以退出码 2
+    结束、不处置。比对的时机与「一条命令至多一次」由调用方守。句柄可注入（测试），未给经 `_make_lambda_client` 钩子，与其它云端客户端
+    同一个会话（profile、region）。AWS 之外的异常原样抛出。"""
+    lam = lam or _make_lambda_client(region=region, profile=profile)
+    for function in advancer_lambdas(prefix):
+        try:
+            resp = lam.get_function(FunctionName=function)
+        except Exception as e:
+            if not is_botocore_error(e):
+                raise
+            return lambda_probe_failure(function, prefix, e)
+        problem = report_prefix_mismatch(report_dir=report_dir, function=function,
+                                         configuration=resp.get("Configuration") or {})
+        if problem is not None:
+            return problem
     return None
 
 

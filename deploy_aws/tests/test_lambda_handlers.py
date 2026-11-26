@@ -3519,9 +3519,11 @@ def test_a_report_the_overdue_timer_cannot_write_is_logged_with_its_category(clo
     _assert_swept_once(fake_ecs, stopped=["arn:task/a"])
 
 
-def test_a_record_read_failure_while_settling_fails_the_overdue_invocation_without_a_sweep(cloud_env, fake_ecs, monkeypatch):
-    """处置时读写记录失败原样抛出，记为这次调用的失败、由 AWS 的重试再调用（ADR 0054 决策九第 2 条「失败与批的隔离」）：没有改写记录，
-    也不清扫（没有确认 run 怎样了）。故障放在 AWS 调用这一层：闸读头的那一次正常，处置读头的那一次被限流。"""
+def test_a_record_read_failure_while_settling_fails_the_overdue_invocation_without_a_sweep(cloud_env, fake_ecs, monkeypatch,
+                                                                                         capsys):
+    """处置时读写记录失败：日志带上读写记录失败的类别（ADR 0054 决策八「读写记录失败的类别」），之后照旧让这次调用失败、由 AWS 的重试
+    再调用（ADR 0054 决策九第 2 条「失败与批的隔离」）：没有改写记录，也不清扫（没有确认 run 怎样了）。故障放在 AWS 调用这一层：闸读头的
+    那一次正常，处置读头的那一次被限流。"""
     import botocore.client
     from botocore.exceptions import ClientError
 
@@ -3545,6 +3547,33 @@ def test_a_record_read_failure_while_settling_fails_the_overdue_invocation_witho
     assert len(head_reads) == 2, "故障没有落在处置读头的那一次上，断言会空转"
     assert _runs_items(cloud_env) == before
     assert fake_ecs.listed == [] and fake_ecs.stopped == []
+    assert "overdue: run run-1 处置时读写记录失败（throttled），稍后重试：" in capsys.readouterr().out
+
+
+def test_an_end_write_failure_while_settling_is_logged_as_uncertain(cloud_env, fake_ecs, monkeypatch, capsys):
+    """处置的结束写这一步失败（条件写被限流）：日志带上类别，并说失败出在把它记为已结束的那一次写入、不确定有没有记成（ADR 0054 决策八「读写
+    记录失败的类别」），之后照旧让这次调用失败、不清扫。"""
+    import botocore.client
+    from botocore.exceptions import ClientError
+
+    _seed_claimed_run(cloud_env, ["a"], deadline_at=_iso_ago(400))
+    fake_ecs.add("arn:task/a")
+    real_call = botocore.client.BaseClient._make_api_call
+    end_writes: list[str] = []
+
+    def _make_api_call(self, operation_name, api_params):
+        if operation_name == "UpdateItem" and api_params.get("Key") == {"run_id": "run-1", "item_type": "STATE"}:
+            end_writes.append(operation_name)
+            raise ClientError({"Error": {"Code": "ThrottlingException", "Message": "slow down"}}, operation_name)
+        return real_call(self, operation_name, api_params)
+
+    monkeypatch.setattr(botocore.client.BaseClient, "_make_api_call", _make_api_call)
+    with pytest.raises(reconciler._RunsNotDone):
+        reconciler.kicker_handler(_OVERDUE, None)
+    assert end_writes == ["UpdateItem"], "故障没有落在处置的结束写上，断言会空转"
+    assert fake_ecs.listed == [] and fake_ecs.stopped == []
+    assert ("overdue: run run-1 处置时读写记录失败（throttled，失败出在把它记为已结束的那一次写入，不确定有没有记成），稍后重试："
+            in capsys.readouterr().out)
 
 
 @pytest.mark.parametrize("unreadable, head, swept", [

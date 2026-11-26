@@ -653,138 +653,6 @@ def test_submit_cloud_preflight_failure_exits_2(tmp_path, monkeypatch, capsys):
     assert not [r for r in record if r[0] == "ddb"]  # 没碰 runs 表（挡在 create_run 前）
 
 
-def test_status_wait_cloud_kicker_missing_fails_fast(monkeypatch, capsys):
-    """--wait 接力 invoke 的 kicker 不存在（ResourceNotFound）→ 点名 prefix 并以退出码 2 结束，不再吞掉死等
-    （接力对象缺失时轮询永不终止；其他 AWS 瞬时错仍吞掉、下一个卡住窗口再 invoke）。"""
-    from botocore.exceptions import ClientError
-
-    class _PendingTable:
-        def get_item(self, **kw):
-            if kw["Key"]["item_type"] == "META":
-                return _META_HEADER
-            return {"Item": {"run_id": "r1", "item_type": "STATE", "status": "pending", "jobs": {}, "detached": True}}
-
-    class _NoKickerLambda:
-        def invoke(self, **kw):
-            raise ClientError({"Error": {"Code": "ResourceNotFoundException", "Message": "Function not found"}},
-                              "Invoke")
-
-    _patch_skew(monkeypatch)  # 版本 skew 闸先于云端读（ADR 0037 决策 7），此处不是它的靶子
-    monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _PendingTable())
-    monkeypatch.setattr(m.compose, "_make_lambda_client", lambda *, region, profile: _NoKickerLambda())
-    import time as _t
-    monkeypatch.setattr(_t, "sleep", lambda s: None)  # 卡住判定要连续 3 轮，免真等
-    rc = m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1", "--wait"])
-    assert rc == 2
-    err = capsys.readouterr().err
-    assert "gherkai-kicker" in err and "--prefix" in err
-
-
-def test_status_wait_cloud_only_waits_for_a_run_that_is_not_detached(monkeypatch, capsys):
-    """同步 `run --backend cloud` 的 run（STATE 没有 detached 标记）上执行 status --wait：只轮询等待、一次都不 invoke kicker
-    （kicker 对它本就整体 no-op，invoke 只是空转；接力只对 submit 的 run），提示一句，等到终态按判定给退出码。"""
-    reads = {"n": 0}
-
-    class _Table:
-        def get_item(self, **kw):
-            if kw["Key"]["item_type"] == "META":
-                return _META_HEADER
-            reads["n"] += 1
-            status = "passed" if reads["n"] >= 6 else "running"  # 前几轮进行中（卡住判定本会在第 3 轮 invoke），之后到终态
-            return {"Item": {"run_id": "r1", "item_type": "STATE", "status": status, "jobs": {}}}
-
-    invoked = []
-
-    class _Lambda:
-        def invoke(self, **kw):
-            invoked.append(kw)
-
-    _patch_skew(monkeypatch)
-    monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _Table())
-    monkeypatch.setattr(m.compose, "_make_lambda_client", lambda *, region, profile: _Lambda())
-    import time as _t
-    monkeypatch.setattr(_t, "sleep", lambda s: None)
-    rc = m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1", "--wait"])
-    assert rc == 0 and invoked == []
-    assert "只等待它结束、不接力推进" in capsys.readouterr().err
-
-
-def test_status_cloud_pending_hint_offers_relay_only_for_detached_runs_and_stays_quiet_when_the_marker_is_unreadable(monkeypatch, capsys):
-    """云端 status（不带 --wait）全 job pending 时的「可接力推进」提示只对 submit 的 run 打；读标记遇到 AWS 错误时不提示、也不另报
-    「云端不可达」（提示只是附加诊断，主查询已成功）。"""
-    from botocore.exceptions import ClientError
-
-    class _Table:
-        def __init__(self, detached, marker_error=False):
-            self.detached, self.marker_error = detached, marker_error
-
-        def get_item(self, **kw):
-            if kw["Key"]["item_type"] == "META":
-                return _META_HEADER
-            if "ProjectionExpression" in kw:  # is_detached 的点查
-                if self.marker_error:
-                    raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "slow down"}}, "GetItem")
-                return {"Item": {"run_id": "r1", "item_type": "STATE", **({"detached": True} if self.detached else {})}}
-            return {"Item": {"run_id": "r1", "item_type": "STATE", "status": "pending", "jobs": {},
-                             **({"detached": True} if self.detached else {})}}
-
-    _patch_skew(monkeypatch)
-    for table, expect_hint in ((_Table(False), False), (_Table(True), True), (_Table(True, marker_error=True), False)):
-        monkeypatch.setattr(m.compose, "_make_ddb_table", lambda t, *, region, profile, _tb=table: _tb)
-        rc = m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1"])
-        err = capsys.readouterr().err
-        assert rc == 0 and ("可接力推进" in err) is expect_hint and "云端不可达" not in err
-
-
-def test_status_cloud_pending_run_with_a_claimed_job_does_not_hint(monkeypatch, capsys):
-    """云端 run 级仍 pending 但已有 job 为 running 时，推进已开始，不提示「可能未启动」。现行写者写不出这个组合（认领的同一次写即把
-    run 级置为 running，ADR 0034 机制三「run 级状态只进不退」条）；这条用例守的是提示判据的后半条，它为不采用该规则的写者留下的记录而
-    保留。同一个 submit 的 run 在全部 job 仍 pending 时有提示（对照），所以没有提示出自 job 的状态、不出自别的条件。"""
-
-    class _Table:
-        def __init__(self, jobs):
-            self.jobs = jobs
-
-        def get_item(self, **kw):
-            if kw["Key"]["item_type"] == "META":
-                return _META_HEADER
-            return {"Item": {"run_id": "r1", "item_type": "STATE", "status": "pending", "detached": True, "jobs": self.jobs}}
-
-    _patch_skew(monkeypatch)
-    claimed = {"a": {"scope_id": "a", "status": "running"}, "b": {"scope_id": "b", "status": "pending"}}
-    waiting = {"a": {"scope_id": "a", "status": "pending"}, "b": {"scope_id": "b", "status": "pending"}}
-    for jobs, expect_hint in ((claimed, False), (waiting, True)):
-        monkeypatch.setattr(m.compose, "_make_ddb_table", lambda t, *, region, profile, _tb=_Table(jobs): _tb)
-        rc = m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1"])
-        assert rc == 0 and ("可接力推进" in capsys.readouterr().err) is expect_hint
-
-
-def test_status_wait_cloud_exits_2_when_the_detached_marker_cannot_be_read(monkeypatch, capsys):
-    """--wait 要先知道能不能接力：读标记遇到 AWS 错误时以退出码 2 结束并报云端不可达，不能当成不可接力静默等下去（那会让本该接力的
-    submit run 看起来像挂住）；一次都不 invoke kicker。"""
-    from botocore.exceptions import ClientError
-
-    class _Table:
-        def get_item(self, **kw):
-            if kw["Key"]["item_type"] == "META":
-                return _META_HEADER
-            if "ProjectionExpression" in kw:
-                raise ClientError({"Error": {"Code": "InternalServerError", "Message": "boom"}}, "GetItem")
-            return {"Item": {"run_id": "r1", "item_type": "STATE", "status": "pending", "jobs": {}, "detached": True}}
-
-    invoked = []
-
-    class _Lambda:
-        def invoke(self, **kw):
-            invoked.append(kw)
-
-    _patch_skew(monkeypatch)
-    monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _Table())
-    monkeypatch.setattr(m.compose, "_make_lambda_client", lambda *, region, profile: _Lambda())
-    rc = m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1", "--wait"])
-    assert rc == 2 and invoked == [] and "云端不可达" in capsys.readouterr().err
-
-
 def test_status_cloud_exits_2_when_the_definition_header_read_hits_an_aws_error(monkeypatch, capsys):
     """读 definition 头（status 的第一个云端读）遇到 AWS 错误：报云端不可达并以退出码 2 结束，不再读运行态。"""
     from botocore.exceptions import ClientError
@@ -805,83 +673,37 @@ def test_status_cloud_exits_2_when_the_definition_header_read_hits_an_aws_error(
 
 
 def test_status_cloud_exits_2_when_the_first_state_read_hits_an_aws_error(monkeypatch, capsys):
-    """首次读运行态遇到 AWS 错误：带不带 --wait 都报云端不可达并以退出码 2 结束；--wait 时不读接力标记、不 invoke kicker。"""
+    """不带 --wait 的云端 status 首次读运行态遇到 AWS 错误：报云端不可达并以退出码 2 结束（等待中的 --wait 按读写记录失败的类别说明，
+    见 test_settle_cloud）。"""
     from botocore.exceptions import ClientError
 
     class _Table:
-        def __init__(self):
-            self.marker_reads = 0
-
         def get_item(self, **kw):
             if kw["Key"]["item_type"] == "META":
                 return _META_HEADER
-            if "ProjectionExpression" in kw:
-                self.marker_reads += 1
-                return {"Item": {"run_id": "r1", "item_type": "STATE", "detached": True}}
             raise ClientError({"Error": {"Code": "ResourceNotFoundException", "Message": "no table"}}, "GetItem")
 
-    invoked = []
-
-    class _Lambda:
-        def invoke(self, **kw):
-            invoked.append(kw)
-
     _patch_skew(monkeypatch)
-    monkeypatch.setattr(m.compose, "_make_lambda_client", lambda *, region, profile: _Lambda())
-    for extra in ([], ["--wait"]):
-        table = _Table()
-        monkeypatch.setattr(m.compose, "_make_ddb_table", lambda t, *, region, profile, _tb=table: _tb)
-        rc = m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1", *extra])
-        assert rc == 2 and table.marker_reads == 0 and invoked == []
-        assert "云端不可达" in capsys.readouterr().err
+    monkeypatch.setattr(m.compose, "_make_ddb_table", lambda t, *, region, profile: _Table())
+    rc = m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1"])
+    assert rc == 2 and "云端不可达" in capsys.readouterr().err
 
 
-def test_status_wait_cloud_exits_2_when_a_poll_read_hits_an_aws_error_midway(monkeypatch, capsys):
-    """--wait 轮询中途重读运行态遇到 AWS 错误：报云端不可达并以退出码 2 结束，不向用户终端输出回溯。"""
-    from botocore.exceptions import ClientError
-
-    state_reads = {"n": 0}
-    sleeps = []
-
+def test_status_cloud_pending_run_gives_no_hint(monkeypatch, capsys):
+    """不带 --wait 的云端 status 对全部 job 还是 pending 的 run 不给提示：status --wait 不唤醒推进（ADR 0054 决策八「等待中的 status
+    --wait」），提示它能接着推进与实际行为不符。"""
     class _Table:
         def get_item(self, **kw):
             if kw["Key"]["item_type"] == "META":
                 return _META_HEADER
-            if "ProjectionExpression" in kw:
-                return {"Item": {"run_id": "r1", "item_type": "STATE", "detached": True}}
-            state_reads["n"] += 1
-            if state_reads["n"] >= 3:  # 首次读与第一轮重读正常，第二轮重读出错
-                raise ClientError({"Error": {"Code": "InternalServerError", "Message": "boom"}}, "GetItem")
-            return {"Item": {"run_id": "r1", "item_type": "STATE", "status": "running", "jobs": {}, "detached": True}}
+            return {"Item": {"run_id": "r1", "item_type": "STATE", "status": "pending", "detached": True,
+                             "jobs": {"a": {"scope_id": "a", "status": "pending"}}}}
 
     _patch_skew(monkeypatch)
-    monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _Table())
-    import time as _t
-    monkeypatch.setattr(_t, "sleep", lambda s: sleeps.append(s))
-    rc = m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1", "--wait"])
-    assert rc == 2 and len(sleeps) == 2 and state_reads["n"] == 3
-    assert "云端不可达" in capsys.readouterr().err
-
-
-def test_status_wait_cloud_interrupted_by_ctrl_c_exits_130_with_a_notice(monkeypatch, capsys):
-    """云端 --wait 的轮询被 Ctrl-C 打断：一句说明、退出码 130，没有回溯。"""
-    class _Table:
-        def get_item(self, **kw):
-            if kw["Key"]["item_type"] == "META":
-                return _META_HEADER
-            return {"Item": {"run_id": "r1", "item_type": "STATE", "status": "running", "jobs": {}, "detached": True}}
-
-    _patch_skew(monkeypatch)
-    monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _Table())
-    import time as _t
-
-    def interrupt(s):
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(_t, "sleep", interrupt)
-    rc = m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1", "--wait"])
-    err = capsys.readouterr().err
-    assert rc == 130 and "已停止等待" in err and "Traceback" not in err
+    monkeypatch.setattr(m.compose, "_make_ddb_table", lambda t, *, region, profile: _Table())
+    rc = m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1"])
+    cap = capsys.readouterr()
+    assert rc == 0 and cap.err == "" and cap.out.startswith("run r1: pending")
 
 
 # ---- 云端 submit 带 --expose-local：其余以退出码 2 结束的出口（ADR 0035 决策 3「云端 `submit`」）----

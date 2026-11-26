@@ -576,17 +576,39 @@ def _settle_sentences() -> list[str]:
         *[settle.SettleResult("r", O.SKIPPED, R.UNDETERMINED, **d) for d in unreadable_defs],
         settle.SettleResult("r", O.SKIPPED, R.WITHIN_DEADLINE, **readable),
     ]
+    local = m._Backend(report_root=Path("/r/reports"))
+    cloud_target = compose.resolve_cloud_target(prefix="p-", region="us-east-1")
+    cloud = m._Backend(cloud=cloud_target, report_dir="reports")
     out: list[str] = []
     for r in results:
-        out += [render.settle_reason_text(r), render.settle_outcome_text(r)]
+        out += [render.settle_reason_text(r, cloud=c) for c in (False, True)] + [render.settle_outcome_text(r)]
         if m._wait_notice_key(r) is not None:
             out.append(m._wait_notice("r", r))
         if r.reason is R.UNDETERMINED and r.lock is run_dir.LockState.UNAVAILABLE and r.deadline is None:
             out.append(m._wait_undecidable_message("r", r, Path("/r/reports")))
+        if r.reason is R.UNDETERMINED and r.lock is None:
+            out.append(cloud.undecidable("r", r))
         if r.outcome is O.SETTLED:
-            out += [s for s in (m._settled_notice(r, machine=False), m._settled_notice(r, machine=True))
-                    if s is not None]
+            out += [s for c in (False, True) for s in (m._settled_notice(r, machine=False, cloud=c),
+                                                       m._settled_notice(r, machine=True, cloud=c)) if s is not None]
             out.append(m._settled_but_not_shown(r, m._run_not_found("r")))
+    for backend in (local, cloud):
+        out += [backend.unreadable_state("r", ValueError("坏了")), backend.not_found("r")]
+        out += [m._wait_interrupted_notice("r", backend, settled=s) for s in (False, True)]
+        for kind in settle.RecordFailure:
+            for flags in ({}, {"jobs_object_unavailable": True}, {"write_uncertain": True}):
+                failure = settle.RecordAccessFailed(kind, OSError("坏了"), run_id="r", **flags)
+                out += [m._wait_record_failure_message("r", failure, backend),
+                        m._settle_access_failure(backend, failure, processed=True, single=False),
+                        m._settle_access_failure(backend, failure, processed=False, single=True),
+                        m._settle_access_failure(backend, settle.RecordAccessFailed(kind, OSError("坏了"), **flags),
+                                                 processed=False, single=False)]
+    out += [m._status_interrupted_notice("r"), m._SETTLE_NONE_LISTED,
+            compose.report_prefix_mismatch(report_dir="mine", function="p-kicker", configuration={}),
+            compose.lambda_probe_failure("p-kicker", "p-", _client_error("ResourceNotFoundException")),
+            compose.lambda_probe_failure("p-kicker", "p-", _client_error("AccessDeniedException")),
+            compose.runs_table_probe_failure("p-runs", "p-", _client_error("ResourceNotFoundException")),
+            compose.runs_table_probe_failure("p-runs", "p-", _client_error("AccessDeniedException"))]
     out.append(m._unreadable_state_message("r", ValueError("坏了"), Path("/r/reports")))
     sweeps = [run_dir.StagingSweep("n", run_dir.StagingOutcome.SKIPPED, skip, boundary=checks[0], error=unavailable)
               for skip in run_dir.StagingSkip]
@@ -599,8 +621,13 @@ def _settle_sentences() -> list[str]:
         out += [m._filesystem_rejected_message(c, subject=m._RUN_DIR, outcome=m._WAIT_REJECTED_OUTCOME),
                 m._filesystem_rejected_message(c, outcome=m._SETTLE_REJECTED_OUTCOME)]
     out += [m._unended_run_remedy("r", report_dir="/r/reports", again=again) for again in (m._AGAIN_RUN, m._AGAIN_SUBMIT)]
-    out += [m._local_wait_interrupted_notice("r", settled=s, report_dir="/r/reports") for s in (False, True)]
     return out
+
+
+def _client_error(code: str):
+    from botocore.exceptions import ClientError
+
+    return ClientError({"Error": {"Code": code, "Message": code}}, "GetFunction")
 
 
 def test_settle_sentences_carry_no_internal_pointers_or_emphasis():

@@ -18,7 +18,7 @@ import sqlite3
 import sys
 import threading
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -449,16 +449,15 @@ def _build_parser(*, provider: object | None = None, provider_error: str | None 
     st.add_argument("--backend", choices=["local", "cloud"], default=None, help="须与产生这个 run 的 run 或 submit 一致")
     st.add_argument("--report-dir", default=None, metavar="DIR",
                     help="run 落点（local）/ 后端报告前缀（cloud）——须与产生这个 run 的 run 或 submit 一致；终态时据此打印报告与判定明细位置")
-    # 两个后端在等待期间做的事不同（ADR 0054 决策八「等待中的 status --wait」）：本机每次轮询做一次 run 处置，条件成立即把 run
-    # 记为已结束，不认领、不推进；云端检测到推进停住时调用 kicker（云端的处置随云端后端的改动另做）。help 里只讲使用者看得见的差别，
-    # 可以记为已结束的时刻与 settle-runs 的 help 同一种说法、同一个常量（render.overdue_phrase）。
+    # 两个后端在等待期间做同一件事（ADR 0054 决策八「等待中的 status --wait」）：每次轮询做一次 run 处置，条件成立即把 run 记为
+    # 已结束，不认领、不推进，云端也不调用 kicker。help 里只讲使用者看得见的差别（云端没有锁，只按时间），可以记为已结束的时刻与
+    # settle-runs 的 help 同一种说法、同一个常量（render.overdue_phrase）。
     st.add_argument("--wait", action="store_true",
-                    help="轮询到 run 结束再返回，并按判定给退出码。本机后端的 run：执行它的 gherkai 进程已不在，或到了"
-                         f"{render.overdue_phrase()}仍未结束时，本命令把它记为已结束；"
-                         "云端后端的 run：检测到推进停住时触发云端继续推进")
+                    help="轮询到 run 结束再返回，并按判定给退出码。run 还没结束而执行它的 gherkai 进程已不在（本机后端），或到了"
+                         f"{render.overdue_phrase()}仍未结束时，本命令把它记为已结束；它不推进 run")
     st.add_argument("--json", action="store_true", help="输出机器可读 JSON（这个 run 的运行态 + 产物落点）")
     st.add_argument("--prefix", default=None, metavar="P",
-                    help="[cloud] 资源名前缀（据此定位这个 run 所在的云端后端；--wait 的接力也照它找）")
+                    help="[cloud] 资源名前缀（据此定位这个 run 所在的云端后端）")
     st.add_argument("--ddb-table", default=None, metavar="NAME", help="[cloud] 运行状态表（DynamoDB）名")
     st.add_argument("--region", default=None, metavar="R")
     st.add_argument("--profile", default=None, metavar="P")
@@ -509,18 +508,18 @@ def _build_parser(*, provider: object | None = None, provider_error: str | None 
     lr.add_argument("--region", default=None, metavar="R")
     lr.add_argument("--profile", default=None, metavar="P")
 
-    # settle-runs：run 处置（ADR 0054 决策八「settle-runs」一条）。定位参数与 status 同名同义、同样读配置文件（ADR 0041 决策六）；
-    # 云端的四个定位参数已挂在这里，配置文件与命令行的解析面是目标形态，云端后端的处置随云端后端的改动另做。
+    # settle-runs：run 处置（ADR 0054 决策八「settle-runs」一条），两个后端都接。定位参数与 status 同名同义、同样读配置文件（ADR 0041
+    # 决策六）。
     se = sub.add_parser(
         "settle-runs",
-        help=f"把执行它的 gherkai 进程已不在、或到了{render.overdue_phrase()}仍未结束的 run 记为已结束；"
-             "不给 run_id 时处理这个报告目录里全部未结束的 run，并清理建立 run 时中断留下的暂存目录（--dry-run 只判断、不改动）")
+        help=f"把执行它的 gherkai 进程已不在（本机后端）、或到了{render.overdue_phrase()}仍未结束的 run 记为已结束；"
+             "不给 run_id 时处理这个后端里全部未结束的 run，本机后端另清理建立 run 时中断留下的暂存目录（--dry-run 只判断、不改动）")
     se.add_argument("run_id", nargs="?", default=None, help="只处理这一个 run（run 或 submit 打印的 run_id）；不给时处理全部未结束的 run")
     _add_config_flag(se)
     se.add_argument("--backend", choices=["local", "cloud"], default=None,
                     help="处理哪个后端里的 run；须与产生这些 run 的 run 或 submit 一致")
     se.add_argument("--report-dir", default=None, metavar="DIR",
-                    help="[local] run 落点，须与产生这些 run 的 run 或 submit 一致")
+                    help="run 落点（local）/ 后端报告前缀（cloud，记为已结束之后的报告写在这里）——须与产生这些 run 的 run 或 submit 一致")
     se.add_argument("--dry-run", action="store_true",
                     help="只判断、不改动：列出会记为已结束的 run 与会删除的暂存目录，不写任何记录、不删任何目录")
     se.add_argument("--json", action="store_true", help="输出机器可读 JSON（所查的落点 + 每个 run 与暂存目录的处理结果）")
@@ -2043,7 +2042,7 @@ def _definition_header_gate(run_store, run_id: str, *, say=None) -> int | None:
     """读 definition 的头（结构版本与写端版本）并过版本闸（ADR 0037 决策 7）。头本身读不出来（同版本下的形态违约，如版本字段不是整数）
     也以退出码 2 结束并说明——不让它变成裸异常；本机与云端的 status / explain 四个读端都经这里（云端的 botocore 异常由调用方接）；
     list-runs 不过这道闸、不经这里（ADR 0041 决策七「写出版本的标记」）。`say` 是打出那一句的函数，缺省为 `_progress`：处置之后显示
-    不了时，`status --wait --json` 经它把已记为已结束这件事并进这一句（`_show_local_status`）。"""
+    不了时，`status --wait --json` 经它把已记为已结束这件事并进这一句（`_show_status`）。"""
     try:
         header = run_store.peek_definition_header(run_id)
     except DefinitionContractError as e:
@@ -2130,8 +2129,8 @@ def _cloud_skew_gate(target, *, requires_stamp: bool = False) -> "tuple[int | No
 
     **戳一并返回、全程只读一次**：worker variant 解析（ADR 0038「运行时与 preflight」）要拿同一个戳给出
     skew 感知的提示语（与后端同版本 → 指向 `push-worker`；CLI 偏旧 → 指向升级 CLI，不引导去推一个旧版本
-    tag 的镜像）。读戳 + 判定住产品本体（`compose.check_backend_skew`，第三元即戳；本 CLI 的四个 cloud 入口（submit / status /
-    explain / list-runs）与 doctor、`gherkai-deploy-aws` 的 `push_worker` / `list_workers` 都调用它，判据与措辞单点；推进器不读 SSM），
+    tag 的镜像）。读戳 + 判定住产品本体（`compose.check_backend_skew`，第三元即戳；本 CLI 的五个 cloud 入口（submit / status /
+    explain / list-runs / settle-runs）与 doctor、`gherkai-deploy-aws` 的 `push_worker` / `list_workers` 都调用它，判据与措辞单点；推进器不读 SSM），
     本函数只把 verdict 翻成退出码。
     比的是**本 CLI 自己的**版本（`_installed_version()`，而非产品本体包的）——`gherkai deploy` 往 SSM 写的戳就是它，
     它也是写任务定义的那一方；两者靠 `==` pin 恒同版本，显式传免得读者去猜哪个；未装成包 → None → 跳过。
@@ -2224,7 +2223,7 @@ def _sigint_deferred():
     中断关闭。块结束时恢复原处置，期间到达过 SIGINT 即再发一次给本进程：块里抛出的异常这时会被随之抛出的 KeyboardInterrupt 取代，要
     保留的结果在块内记下。不在主线程（不能改信号处置）时照常执行、不推迟。块里只放不会久等的一步：推迟期间 Ctrl-C 不起作用。
 
-    本机后端的命令不用它：前台 `run`、`settle-runs` 与本机等待中的 `status --wait` 整个命令期间只用只记标志的处理器
+    这几个命令不用它：前台 `run`、`settle-runs` 与等待中的 `status --wait`（后两个在两个后端都是）整个命令期间只用只记标志的处理器
     （`_InterruptState`），在各步之间看标志（ADR 0054 决策三「建 run 不被中断打断」、决策八「中断」）。接住 KeyboardInterrupt 的一方分不清
     它来自块结束时再发的那一次、还是进入块之前就到的那一次，块的入口与出口各有几条字节码不在推迟之内（ADR 0054「被拒方案」）。"""
     pending: list[int] = []
@@ -2343,7 +2342,7 @@ def _submit_cloud(args, prepped: Prepared) -> int:
 
     # preflight（events 表/cluster/桶/runs 表 + 本 run 用到引擎的 task-def + 事件驱动链三 Lambda + 推进器
     # REPORT_DIR 与 --report-dir 一致性）——配置错在提交前暴露、以退出码 2 结束。链上任一 Lambda 缺就会提交成功但 run 永不
-    # 推进/收敛（kicker 缺则卡 pending、reconciler 缺则无人接力、exit-observer 缺则退出信号断链）；前缀不一致则
+    # 推进/收敛（kicker 缺则卡 pending、reconciler 缺则起首批之后没有由事件驱动的推进、exit-observer 缺则退出信号断链）；前缀不一致则
     # 运行结束但结果落在提交者没指定的前缀下（ADR 0033 preflight 条）。都必须挡在提交前。探针全只读，权限收窄不破。
     try:
         err = compose.preflight_cloud_resources(
@@ -2490,21 +2489,19 @@ def _render_status(state, args, *, locations: dict, hint: "str | None" = None, r
 
 
 def _cmd_status(args) -> int:
-    """[后台运行] 查 run 进度/结果。
+    """[后台运行] 查 run 进度/结果（退出码见 ADR 0031 决定五「status」条与「status --wait」条）。
 
-    - local：读文件 RunState；--wait 则每次轮询做一次 run 处置（`settle.settle_run`），条件成立即把 run 记为已结束，到终态再按不带
-      --wait 的规则渲染（ADR 0054 决策八「等待中的 status --wait」）；不认领、不推进、不起 worker、不解析 AWS 身份。
-    - cloud：读 DDB RunState；--wait 则检测卡住时 invoke kicker Lambda（kickoff 一次即可，之后由云端链自行接管）。
-    渲染+提示+退出码经 _render_status 共享（两路一致，ADR 0034）。
+    - 不带 --wait：只读、不碰锁，显示一次（`_show_status`，两个后端共用）：本机读报告目录里的记录；云端只读提交记录的头与运行态，不取
+      jobs 对象（`_status_cloud`）。
+    - 带 --wait：两个后端同一条路径（`_status_wait`）：每次轮询做一次 run 处置（`settle.settle_run`），条件成立即把 run 记为已结束，到
+      终态再按不带 --wait 的规则显示（ADR 0054 决策八「等待中的 status --wait」）；不认领、不推进、不起 worker，云端也不调用 kicker。
+    渲染、提示与退出码经 `_render_status` 共享（两路一致，ADR 0034）。
 
-    被 Ctrl-C 打断：打一句说明、以退出码 130 结束（同前台 run 的中断口径），不让回溯到用户终端（ADR 0039）。云端与不带 --wait 的本机
-    `status` 靠 KeyboardInterrupt，说明取 interrupted["notice"] 里记下的那一句：云端是这个 run 仍在原处继续执行的那一句，本机是本命令
-    没有改动记录的那一句（本机的 `status` 不知道这个 run 是否还在执行，不说）。本机等待中的 --wait 在进入等待之前装上只记标志的处理器
-    （`_wait_and_settle_locally`），之后的中断由它在检查点处理，说明按这次处置的结果给出（ADR 0054 决策八「中断」）；装上之前收到的
-    中断照这里的说明，那时本命令还没有处置，是「没有改动」的那一句；恢复处理器之后才抛出的同样照这里的说明，本命令写成处置之后它已换成
-    「已记为已结束」那一句。
+    被 Ctrl-C 打断而只记标志的处理器没有装着时（不带 --wait 的整个命令，带 --wait 的装上之前与恢复之后）：KeyboardInterrupt 在这里接住，
+    打 interrupted["notice"] 里的那一句、以退出码 130 结束，不让回溯到用户终端（ADR 0039）。缺省是本命令没有改动记录的那一句，两个后端
+    相同（本命令这时只读过记录，也不知道这个 run 是否还在执行，不说）；带 --wait 的写成处置之后它已换成「已记为已结束」那一句。
     """
-    interrupted = {"notice": _INTERRUPTED_WAIT_NOTICE if args.backend == "cloud" else _local_status_interrupted_notice(args.run_id)}
+    interrupted = {"notice": _status_interrupted_notice(args.run_id)}
     try:
         return _cmd_status_body(args, interrupted)
     except KeyboardInterrupt:
@@ -2512,51 +2509,186 @@ def _cmd_status(args) -> int:
         return 128 + signal.SIGINT
 
 
-# 云端的 `status`（带与不带 --wait）被 Ctrl-C 打断时的说明（产品语言）；本机的见 _local_status_interrupted_notice 与
-# _local_wait_interrupted_notice
-_INTERRUPTED_WAIT_NOTICE = "已停止等待。这个 run 仍在原处继续执行，稍后可再查。"
-# 本机 `status --wait` 的轮询间隔：每次轮询做一次处置，管它的进程退出之后，这个 run 至多晚这么久被记为已结束
+# 等待中的 `status --wait` 的轮询间隔：每次轮询做一次处置，条件成立之后这个 run 至多晚这么久被记为已结束。云端每次轮询都是计费的读，
+# 间隔放长；这是方式固有的差别、不影响判定（ADR 0054 决策八「等待中的 status --wait」）
 _LOCAL_WAIT_POLL_S = 1.0
-# 本机 `status --wait` 把一个轮询间隔分成不超过这么长的小段，每段之前看一次中断的标志：按下 Ctrl-C 之后至多这么久即停止等待
-_LOCAL_WAIT_SLICE_S = 0.2
+_CLOUD_WAIT_POLL_S = 3.0
+# 把一个轮询间隔分成不超过这么长的小段，每段之前看一次中断的标志：按下 Ctrl-C 之后至多这么久即停止等待
+_WAIT_SLICE_S = 0.2
 
 
 def _cmd_status_body(args, interrupted: dict) -> int:
+    if args.wait:
+        return _status_wait(args, interrupted)
     if args.backend == "cloud":
-        return _status_cloud(args, interrupted)
+        return _status_cloud(args)
     report_root = _local_report_root(args)
     if isinstance(report_root, int):
         return report_root
-    if not args.wait:
-        return _show_local_status(args, compose.build_local_stores(report_dir=report_root)[0], report_root)
-    interrupted["notice"] = _local_wait_interrupted_notice(args.run_id, settled=False, report_dir=report_root)
-    return _wait_and_settle_locally(args, report_root, interrupted)
+    return _show_status(args, compose.build_local_stores(report_dir=report_root)[0], _Backend(report_root=report_root))
 
 
-def _wait_and_settle_locally(args, report_root: Path, interrupted: dict) -> int:
-    """本机等待中的 `status --wait`：进入等待之前装上只记标志的中断处理器，到命令结束时先写完标准输出、再恢复（`_InterruptState.finish`，
-    ADR 0054 决策八「中断」）；等待与处置见 `_wait_and_settle`，等到之后照不带 --wait 的规则显示（`_show_local_status`）。显示期间收到的
-    中断只记下，不改变显示与退出码。设置处置之前还没有抛出的中断在设置时抛出，由 `_cmd_status` 接住，那时本命令还没有处置；恢复处理器
-    之后才抛出的同样由它接住，说明取 `interrupted["notice"]`，本命令写成处置时 `_wait_and_settle` 已把它换成「已记为已结束」那一句。"""
+@dataclass(frozen=True)
+class _Backend:
+    """`status` 与两个处置入口按后端选的说明、查看命令、落点与轮询间隔（ADR 0054 决策八：两个后端用同一个判定与同一个等待函数，差别只在
+    说明与方式固有的轮询间隔）。判断只看处置的结果与结构化字段，不看这里拼出的文字。本机给 `report_root`（入口解析之后的绝对路径）；
+    云端给 `cloud`（已解析的云端目标）与这条命令的报告前缀 `report_dir`。"""
+
+    report_root: "Path | None" = None
+    cloud: "compose.CloudTarget | None" = None
+    report_dir: "str | None" = None
+
+    @property
+    def is_cloud(self) -> bool:
+        return self.cloud is not None
+
+    @property
+    def poll_s(self) -> float:
+        return _CLOUD_WAIT_POLL_S if self.is_cloud else _LOCAL_WAIT_POLL_S
+
+    def status_cmd(self, run_id: str) -> str:
+        """只查看这个 run 的 `status` 整条命令（本机带 --report-dir，云端带 --backend cloud --prefix）。"""
+        if self.is_cloud:
+            return _status_cmd(run_id, prefix=self.cloud.prefix)
+        return _status_cmd(run_id, report_dir=self.report_root)
+
+    def not_found(self, run_id: str) -> str:
+        """按标识找不到 run 的一句：status、explain、settle-runs 同一句（ADR 0041 决策六；云端见 ADR 0054 决策八「给与不给 run_id」）。"""
+        return _cloud_run_not_found(run_id) if self.is_cloud else _run_not_found(run_id)
+
+    def unreadable_state(self, run_id: str, error: BaseException) -> str:
+        """运行态读不出时以退出码 2 结束的一句：不带 --wait 的 status、等待中的 --wait 与 explain 同一句。"""
+        if self.is_cloud:
+            return (f"run {run_id} 的运行状态记录读不出（{error}），本命令不能显示它："
+                    f"{render.cloud_unreadable_state_remedy(self.cloud.runs_table)}。")
+        return _unreadable_state_message(run_id, error, self.report_root)
+
+    def read_failure(self, run_id: str, error: BaseException) -> "str | None":
+        """显示时读这个 run 的记录本身失败的一句；不是这个后端的读失败返回 None，调用方接着判断。"""
+        if self.is_cloud:
+            return f"status --backend cloud 云端不可达（表/凭证/region）：{error}" if compose.is_botocore_error(error) else None
+        return _status_read_failure(run_id, self.report_root, error) if isinstance(error, OSError) else None
+
+    def artifact_locations(self, run_id: str) -> dict:
+        if self.is_cloud:
+            return compose.cloud_artifact_locations(bucket=self.cloud.bucket, report_prefix=self.report_dir,
+                                                    table=self.cloud.runs_table, run_id=run_id)
+        return compose.local_artifact_locations(str(self.report_root), run_id)
+
+    def settle_location(self) -> dict:
+        """`settle-runs --json` 的落点字段（ADR 0054 决策八「机读输出」）。"""
+        if self.is_cloud:
+            return compose.cloud_settle_location(prefix=self.cloud.prefix, region=self.cloud.region, table=self.cloud.runs_table,
+                                                 bucket=self.cloud.bucket, report_prefix=self.report_dir)
+        return compose.local_run_list_location(self.report_root)
+
+    def report_prefix_problem(self) -> "str | None":
+        """云端比对报告前缀（ADR 0054 决策八「云端处置方的报告前缀」），不通过时给出以退出码 2 结束的那一句；本机不比对，记录与报告在同一个
+        run 目录里。调用方守「一条命令至多一次」与时机。"""
+        if not self.is_cloud:
+            return None
+        return compose.check_advancer_report_prefix(prefix=self.cloud.prefix, report_dir=self.report_dir,
+                                                    region=self.cloud.region, profile=self.cloud.profile)
+
+    def undecidable(self, run_id: str, r) -> str:
+        """等待中的 `status --wait` 既没有锁可凭、也没有期限可等时以退出码 2 结束的一句（ADR 0054 决策八「以退出码 2 结束的」）：本机是
+        锁不可用而提交记录也读不出，云端是期限读不出（提交记录不存在而运行态在、提交记录内容不合法）。"""
+        if not self.is_cloud:
+            return _wait_undecidable_message(run_id, r, self.report_root)
+        return (f"run {run_id} 的提交记录{render.definition_problem(r)}，读不到它允许运行到什么时候。云端后端的 run 只能按这个时刻"
+                "记为已结束，所以本命令不等待，也没有改动它的记录；"
+                f"只查看它现在的状态可用 {self.status_cmd(run_id)}。")
+
+    def record_failure_remedy(self, failure) -> str:
+        """读写记录失败的「怎么办」：按类别与后端选句（ADR 0054 决策八「读写记录失败的类别」），判断只看类别与结构化字段。"""
+        from gherkai_runtime import settle
+
+        kind = settle.RecordFailure
+        if failure.category is kind.CREDENTIALS:
+            if not self.is_cloud:
+                return f"请检查报告目录 {self.report_root} 的读写权限后重新执行"
+            text = "请检查凭证、权限与 region 后重新执行"
+            if failure.jobs_object_unavailable:
+                text += "；权限无误时，可能是这个 run 的提交记录已不完整"
+            return text
+        if failure.category is kind.CONTENDED:
+            return "这个 run 同时有别的写入，请稍后重新执行同一条命令"
+        if failure.category is kind.THROTTLED:
+            return "读写被限流，请稍后重新执行同一条命令"
+        if failure.category is kind.LISTING_INCOMPLETE:
+            return "还有 run 没有读到，请稍后重新执行同一条命令"
+        if failure.category is kind.RESOURCE_MISSING and self.is_cloud:
+            table = self.cloud.runs_table
+            return f"{compose.named_from_prefix(table, self.cloud.prefix, _names.BASE_RUNS_TABLE)}运行状态表 {table} 不存在"
+        if self.is_cloud:
+            return "请检查网络与 region 之后重新执行"
+        return f"请检查报告目录 {self.report_root} 所在的磁盘后重新执行"
+
+
+def _status_wait(args, interrupted: dict) -> int:
+    """等待中的 `status --wait`，两个后端同一条路径（ADR 0054 决策八「等待中的 status --wait」与「中断」）：开始时、先于任何云端读装上
+    只记标志的中断处理器，到命令结束时先写完标准输出、再恢复（`_InterruptState.finish`）；再取处置目标（`_settle_target`，云端在其中先
+    比云端后端接口版本），等待与处置见 `_wait_and_settle`，等到之后照不带 --wait 的规则显示（`_show_status`）。显示期间收到的中断只记下，
+    不改变显示与退出码。装上之前收到的中断与恢复处理器之后才抛出的中断由 `_cmd_status` 接住，说明取 `interrupted["notice"]`。"""
     from gherkai_runtime import settle
 
-    target = settle.local_target(report_root)
     interrupt = _InterruptState()
     previous = interrupt.install()
     try:
-        done = _wait_and_settle(args, target, report_root, interrupt, interrupted)
+        resolved = _settle_target(args, listing=False)
+        if isinstance(resolved, int):
+            return resolved
+        target, backend = resolved
+        done = _wait_and_settle(args, target, backend, interrupt, interrupted)
         if isinstance(done, int):
             return done
-        return _show_local_status(args, target.run_store, report_root,
-                                  settled=done if done.outcome is settle.Outcome.SETTLED else None)
+        return _show_status(args, target.run_store, backend,
+                            settled=done if done.outcome is settle.Outcome.SETTLED else None)
     finally:
         interrupt.finish(previous)
 
 
-def _show_local_status(args, run_store, report_root: Path, *, settled=None) -> int:
-    """本机 `status` 的显示，不带 --wait 与等待结束之后共用（ADR 0031 决定五「status」条）：版本闸 → 读运行态 → 渲染。不碰锁、不做
-    边界检查（ADR 0054 决策四「其余命令不碰锁，也不查」）。提交记录由别的版本写出或内容不合法、运行态解析不了、读记录失败、run 不存在，
-    都以一句说明、退出码 2 结束，不显示这个 run。
+def _settle_target(args, *, listing: bool):
+    """两个处置入口的处置目标与后端（ADR 0054 决策八）：返回 (处置目标, `_Backend`)，或以一句说明结束时的退出码 2。
+
+    本机：报告目录经路径长度的入口检查（`_local_report_root`），装配 `settle.local_target`。云端：解析云端目标（不连 AWS），比云端后端
+    接口版本（先于任何别的云端读，ADR 0037 决策 7；比对的逻辑与说明在 `_cloud_skew_gate`），装配 `settle.cloud_target`（带 jobs 对象的
+    存取，报告写在 `--report-dir` 这个报告前缀之下）；`listing` 为真时（不给 run 标识的 `settle-runs`）装配时先过与 `list-runs` 相同的
+    索引就绪检查，不就绪与 DescribeTable 得到的 AWS 错误各按 ADR 0033 preflight 节「不存在」「探测得到别的错误」两条说明。"""
+    from gherkai_runtime import settle
+
+    if args.backend != "cloud":
+        report_root = _local_report_root(args)
+        if isinstance(report_root, int):
+            return report_root
+        return settle.local_target(report_root), _Backend(report_root=report_root)
+    cloud = _cloud_target(args, runs_table=args.ddb_table, **_config_layers(args))
+    if isinstance(cloud, int):
+        return cloud
+    skew_rc, _backend_version = _cloud_skew_gate(cloud)
+    if skew_rc is not None:
+        return skew_rc
+    try:
+        target = settle.cloud_target(table=cloud.runs_table, bucket=cloud.bucket, report_dir=args.report_dir,
+                                     region=cloud.region, profile=cloud.profile, listing=listing)
+    except compose.RunListIndexUnavailable as e:
+        _progress(str(e))
+        return 2
+    except ImportError as e:
+        _progress(f"--backend cloud 需要 boto3：{e}")
+        return 2
+    except Exception as e:
+        if not compose.is_botocore_error(e):
+            raise
+        _progress(compose.runs_table_probe_failure(cloud.runs_table, cloud.prefix, e))  # 只有索引核对的 DescribeTable 发请求
+        return 2
+    return target, _Backend(cloud=cloud, report_dir=args.report_dir)
+
+
+def _show_status(args, run_store, backend: _Backend, *, settled=None) -> int:
+    """`status` 的显示，两个后端共用，不带 --wait 与等待结束之后都经这里（ADR 0031 决定五「status」条）：版本闸 → 读运行态 → 渲染。不碰锁、
+    不做边界检查（ADR 0054 决策四「其余命令不碰锁，也不查」）。提交记录由别的版本写出或头不合法、运行态解析不了、读记录失败、run 不存在，
+    都以一句说明、退出码 2 结束，不显示这个 run；说明按后端取（`_Backend`）。
 
     `settled` 是本命令（等待中的 `status --wait`）刚写成的那次处置的结果，没有处置时为 None（ADR 0054 决策八「等待中的 status
     --wait」）。人读方式下先说一句本命令已把它记为已结束及原因（`_settled_notice`）。`--json` 下这件事由 JSON 文档里的状态体现，不另说；
@@ -2564,116 +2696,137 @@ def _show_local_status(args, run_store, report_root: Path, *, settled=None) -> i
     同样写到标准错误。报告没有生成时人读方式不给报告那一行（`_render_status` 的 `report_written`）。"""
     machine_settled = settled is not None and args.json
     if settled is not None and not args.json:
-        _progress(_settled_notice(settled, machine=False))
+        _progress(_settled_notice(settled, machine=False, cloud=backend.is_cloud))
 
     def say(message: str) -> None:
         _progress(_settled_but_not_shown(settled, message) if machine_settled else message)
 
     try:
         bad = _definition_header_gate(run_store, args.run_id, say=say)
-    except OSError as e:
-        say(_status_read_failure(args.run_id, report_root, e))
+    except Exception as e:
+        failure = backend.read_failure(args.run_id, e)
+        if failure is None:
+            raise
+        say(failure)
         return 2
     if bad is not None:
         return bad
     try:
         state = run_store.load_run_state(args.run_id)
-    except OSError as e:
-        say(_status_read_failure(args.run_id, report_root, e))
-        return 2
-    except UNREADABLE_RECORD_ERRORS as e:
-        say(_unreadable_state_message(args.run_id, e, report_root))
+    except Exception as e:
+        failure = backend.read_failure(args.run_id, e)  # 先于「内容解析不了」：botocore 里有继承 ValueError 的异常
+        if failure is not None:
+            say(failure)
+            return 2
+        if not isinstance(e, UNREADABLE_RECORD_ERRORS):
+            raise
+        say(backend.unreadable_state(args.run_id, e))
         return 2
     if state is None:
-        say(_run_not_found(args.run_id))
+        say(backend.not_found(args.run_id))
         return 2
-    if machine_settled and (notice := _settled_notice(settled, machine=True)) is not None:
+    if machine_settled and (notice := _settled_notice(settled, machine=True, cloud=backend.is_cloud)) is not None:
         _progress(notice)
-    return _render_status(state, args, locations=compose.local_artifact_locations(str(report_root), args.run_id),
+    return _render_status(state, args, locations=backend.artifact_locations(args.run_id),
                           report_written=settled is None or bool(settled.report_written))
 
 
-def _wait_and_settle(args, target, report_root: Path, interrupt: "_InterruptState", interrupted: dict):
-    """本机等待中的 `status --wait`（ADR 0054 决策八「等待中的 status --wait」）：每次轮询做一次处置（`settle.settle_run`，判定与动作
-    只在那里，`settle-runs` 调同一个），条件成立即处置；返回结束等待的那一次结果（本命令写成的 settled，或已结束），或结束时的退出码。
-    本命令写成处置时即把 `interrupted["notice"]` 换成「已记为已结束」那一句（`_cmd_status` 接住恢复处理器之后才抛出的中断时用它）。
+def _wait_and_settle(args, target, backend: _Backend, interrupt: "_InterruptState", interrupted: dict):
+    """等待中的 `status --wait`，两个后端同一个等待函数（ADR 0054 决策八「等待中的 status --wait」）：每次轮询做一次处置
+    （`settle.settle_run`，判定与动作只在那里，`settle-runs` 与后端到期结束调同一个），条件成立即处置；返回结束等待的那一次结果（本命令
+    写成的 settled，或已结束），或结束时的退出码。本命令写成处置时即把 `interrupted["notice"]` 换成「已记为已结束」那一句（`_cmd_status`
+    接住恢复处理器之后才抛出的中断时用它）。它只盯到终态、条件成立时处置，不推进；云端不调用 kicker（唤醒推进的只有流与定时触发，ADR 0034
+    「推进器与触发源」）。轮询间隔按后端取（`_Backend.poll_s`）。
+
+    云端比对一次报告前缀（ADR 0054 决策八「云端处置方的报告前缀」）：第一次处置只判定、不写，得出继续等待或要处置时比对，不通过即以那一句
+    与退出码 2 结束、不处置也不开始等待；通过之后要处置的随即再处置一次（这一次写），继续等待的开始等待。已结束、运行态读不出、期限读不出与
+    记录格式版本不合的 run 各按自己的出口结束、不比对。本机不比对。
 
     中断由调用方装上的只记标志的处理器记下（`interrupt`），不打断正在做的处置（ADR 0054 决策八「中断」）。每次处置返回之后先看标志：已
     收到即不再做下一步，按这次处置的结果说明（本命令写成了就是「已记为已结束」那一句，否则是「没有改动」那一句），按信号取退出码；处置
-    本身以 run 不存在或读写记录失败结束时按那两种出口以 2 结束、不另按中断说明，与 `settle-runs` 读写记录失败时一样（读写记录失败的
-    那一句写明本命令没有把它记为已结束）。等待的间隔分成小段，每段之前看一次（`_wait_interval_interrupted`），看到即以「没有改动」那一句
-    结束。只在等得到头的两种情形下等待：锁被持有（有进程在管这个 run），或期限读得出（至多等到期限加 300 秒）。其余各出口：
+    本身以 run 不存在或读写记录失败结束时按那两种出口以 2 结束、不另按中断说明，与 `settle-runs` 读写记录失败时一样。等待的间隔分成小段，
+    每段之前看一次（`_wait_interval_interrupted`），看到即以「没有改动」那一句结束。只在等得到头的两种情形下等待：锁被持有（有进程在管
+    这个 run，只在本机），或期限读得出（至多等到期限加 300 秒）。其余各出口：
     - 别的版本写出的 run：版本不合的那一句、2（第一次处置读提交记录即给出这个结果，没有改动任何东西，所以它就是开始等待之前的那道闸；
       提交记录不存在或内容不合法不在其内，按期限读不出处理）；
-    - run 不存在（含等待期间被删去）：未找到 run、2；run 目录不过边界检查：说明、2，不处置也不只读地等下去；
-    - 运行态读不出：与不带 --wait 的 status 同一句（`_unreadable_state_message`）、2，不等待：本机的写是整份原子替换，读不出是持续的
-      状态，等不出结果；
-    - 锁不可用而期限也读不出：说明发生了什么、为什么不等与怎么办（`_wait_undecidable_message`）、2，不等待；
-    - 读写记录失败：说明本命令没有把它记为已结束、2；
-    - 其余跳过（锁被持有；锁不可用而期限读得出）继续等待，按结构化的原因与错误码每种说明一次（`_wait_notice_key`），`--json` 下不说明。
+    - run 不存在（含等待期间被删去）：未找到 run、2；run 目录不过边界检查（本机）：说明、2，不处置也不只读地等下去；
+    - 运行态读不出：与不带 --wait 的 status 同一句（`_Backend.unreadable_state`）、2，不等待：两个后端的每次写都整条原子落下，读不出是
+      持续的状态，等不出结果；
+    - 既没有锁可凭、也没有期限可等（本机锁不可用而期限也读不出，云端期限读不出）：`_Backend.undecidable`、2，不等待；
+    - 读写记录失败：按类别说明（`_wait_record_failure_message`）、2；
+    - 其余跳过（锁被持有；锁不可用而期限读得出；云端期限之内）继续等待，按结构化的原因与错误码每种说明一次（`_wait_notice_key`），
+      `--json` 下不说明。
     """
     from gherkai_runtime import settle
 
     noticed: set = set()
+    compared = not backend.is_cloud
     while True:
         try:
-            r = settle.settle_run(target, args.run_id, clock=compose.now, dry_run=False)
+            r = settle.settle_run(target, args.run_id, clock=compose.now, dry_run=not compared)
         except settle.RunGone:
-            _progress(_run_not_found(args.run_id))
+            _progress(backend.not_found(args.run_id))
             return 2
-        except OSError as e:
-            _progress(f"读写 run {args.run_id} 的记录失败：{e}。本命令没有把它记为已结束；"
-                      f"请检查报告目录 {report_root} 的读写权限后重新执行。")
+        except settle.RecordAccessFailed as failure:
+            _progress(_wait_record_failure_message(args.run_id, failure, backend))
             return 2
         settled = r.outcome is settle.Outcome.SETTLED
         if settled:
-            interrupted["notice"] = _local_wait_interrupted_notice(args.run_id, settled=True, report_dir=report_root, result=r)
+            interrupted["notice"] = _wait_interrupted_notice(args.run_id, backend, settled=True, result=r)
         if interrupt.received():
-            _progress(_local_wait_interrupted_notice(args.run_id, settled=settled, report_dir=report_root, result=r))
+            _progress(_wait_interrupted_notice(args.run_id, backend, settled=settled, result=r))
             return interrupt.by_signal()
         if r.reason is settle.Reason.OTHER_VERSION:
             e = r.definition_error  # UnsupportedDefinitionSchema：写端的结构版本与 CLI 版本
             _progress(_schema_mismatch_message(e.found, e.cli_version, args.run_id))
             return 2
         if r.reason is settle.Reason.UNREADABLE:
-            _progress(_unreadable_state_message(args.run_id, r.state_error, report_root))
+            _progress(backend.unreadable_state(args.run_id, r.state_error))
             return 2
         if r.reason is settle.Reason.UNSUPPORTED_FILESYSTEM:
             _progress(_filesystem_rejected_message(r.boundary, subject=_RUN_DIR, outcome=_WAIT_REJECTED_OUTCOME))
             return 2
-        if r.outcome is settle.Outcome.SETTLED or r.reason is settle.Reason.ALREADY_FINISHED:
+        if settled or r.reason is settle.Reason.ALREADY_FINISHED:
             return r
         if r.reason is settle.Reason.UNDETERMINED and r.deadline is None:
-            _progress(_wait_undecidable_message(args.run_id, r, report_root))
+            _progress(backend.undecidable(args.run_id, r))
             return 2
+        if not compared:
+            problem = backend.report_prefix_problem()
+            if problem is not None:
+                _progress(problem)
+                return 2
+            compared = True
+            if r.outcome is settle.Outcome.WOULD_SETTLE:
+                continue  # 比对通过：要处置的这一次真处置，不先等待
         key = _wait_notice_key(r)
         if key is not None and key not in noticed:
             noticed.add(key)
             if not args.json:  # 等待中的说明是人读提示，--json 下不给（ADR 0041 决策三）
                 _progress(_wait_notice(args.run_id, r))
-        if _wait_interval_interrupted(interrupt):
-            _progress(_local_wait_interrupted_notice(args.run_id, settled=False, report_dir=report_root))
+        if _wait_interval_interrupted(interrupt, backend.poll_s):
+            _progress(_wait_interrupted_notice(args.run_id, backend, settled=False))
             return interrupt.by_signal()
 
 
-def _wait_interval_interrupted(interrupt: "_InterruptState") -> bool:
-    """等一个轮询间隔（`_LOCAL_WAIT_POLL_S`），分成不超过 `_LOCAL_WAIT_SLICE_S` 的小段，每段之前与最后一段之后各看一次中断的标志；
-    看到即返回 True、不再等余下的部分。睡眠被信号打断之后会睡满这一段，所以按下 Ctrl-C 之后至多一段的时间即有反应。"""
+def _wait_interval_interrupted(interrupt: "_InterruptState", poll_s: float) -> bool:
+    """等一个轮询间隔（poll_s 秒），分成不超过 `_WAIT_SLICE_S` 的小段，每段之前与最后一段之后各看一次中断的标志；看到即返回 True、
+    不再等余下的部分。睡眠被信号打断之后会睡满这一段，所以按下 Ctrl-C 之后至多一段的时间即有反应。"""
     import math as _math
     import time as _time
 
-    slices = _math.ceil(round(_LOCAL_WAIT_POLL_S / _LOCAL_WAIT_SLICE_S, 6))
+    slices = _math.ceil(round(poll_s / _WAIT_SLICE_S, 6))
     for _ in range(slices):
         if interrupt.received():
             return True
-        _time.sleep(_LOCAL_WAIT_POLL_S / slices)
+        _time.sleep(poll_s / slices)
     return interrupt.received()
 
 
 def _wait_notice_key(r) -> "tuple | None":
     """等待中的说明是否已给过，按结构化的事实判断、不按文字（ADR 0054 决策八「等待中的 status --wait」）：原因，加上决定选哪一句的
     结构字段（锁被持有时提交记录读得怎样，锁不可用时加锁失败的错误码）。要说明的只有继续等待的两种：锁被持有而期限读不出，锁不可用而
-    期限读得出；锁被持有而期限读得到是正常的等待，不说明，别的结果不继续等待，都返回 None。"""
+    期限读得出；锁被持有而期限读得到是正常的等待，云端期限读得出而未过期限加 300 秒同样，都不说明；别的结果不继续等待，都返回 None。"""
     from gherkai_runtime import settle
 
     if r.reason is settle.Reason.LOCK_HELD and r.deadline is None:
@@ -2696,13 +2849,31 @@ def _wait_notice(run_id: str, r) -> str:
 
 
 def _wait_undecidable_message(run_id: str, r, report_root: Path) -> str:
-    """等待中的 `status --wait` 遇到锁不可用、提交记录也读不出时以退出码 2 结束的一句（ADR 0054 决策八「以退出码 2 结束的」）：发生了
+    """本机等待中的 `status --wait` 遇到锁不可用、提交记录也读不出时以退出码 2 结束的一句（ADR 0054 决策八「以退出码 2 结束的」）：发生了
     什么（加锁失败的原因、读不到允许运行到什么时候）、为什么不等（既不能凭锁判断，也没有可以等到的时刻）与怎么办。"""
     return (f"无法确认执行 run {run_id} 的 gherkai 进程是否还在（在 run 目录上加锁失败：{render.error_text(r.lock_error)}），"
             f"它的提交记录也{render.definition_problem(r)}，不知道它允许运行到什么时候。本命令既不能凭锁判断执行它的进程是否已退出，"
             "也不知道该等到什么时刻，所以不等待，也没有改动它的记录。"
             f"请检查 run 目录 {report_root / run_id} 所在的文件系统与访问权限后重新执行；只查看它现在的状态可用 "
             f"{_status_cmd(run_id, report_dir=report_root)}。")
+
+
+def _wait_record_failure_message(run_id: str, failure, backend: _Backend) -> str:
+    """等待中的 `status --wait` 处置时读写记录失败、以退出码 2 结束的一句（ADR 0054 决策八「读写记录失败的类别」）：原错误、本命令有没有
+    把它记为已结束（失败出在结束写这一步时写的是不确定、重新执行即可看到，判断只看 `write_uncertain`），再按类别与后端给怎么办。"""
+    if failure.write_uncertain:
+        outcome = "不确定本命令有没有把它记为已结束，重新执行同一条命令即可看到"
+    else:
+        outcome = "本命令没有把它记为已结束"
+    return f"读写 run {run_id} 的记录失败：{_record_failure_error_text(failure)}。{outcome}；{backend.record_failure_remedy(failure)}。"
+
+
+def _record_failure_error_text(failure) -> str:
+    """读写记录失败那一句里的原错误。取不到 jobs 对象（拒绝访问或「键不存在」）时不带错误的种类，只说取不到哪一个：两者给出同一句说明，
+    不随部署方授没授桶的列举权限而变（ADR 0054 决策八「读写记录失败的类别」）；其余带上原错误。"""
+    if failure.jobs_object_unavailable:
+        return f"取不到这个 run 的提交记录里的 job 列表（{getattr(failure.error, 'ref', '')}）"
+    return str(failure.error)
 
 
 def _unreadable_state_message(run_id: str, error: BaseException, report_root: Path) -> str:
@@ -2712,17 +2883,18 @@ def _unreadable_state_message(run_id: str, error: BaseException, report_root: Pa
             f"{render.unreadable_state_remedy(report_root / run_id)}。")
 
 
-def _settled_notice(r, *, machine: bool) -> "str | None":
+def _settled_notice(r, *, machine: bool, cloud: bool) -> "str | None":
     """本命令处置写成之后的一句：本命令已把它记为已结束及原因（人读提示，--json 下不给）；报告没有生成时一并说明原因，这一半是诊断、
     --json 下也给（ADR 0054 决策八「等待中的 status --wait」，决策七「报告」）。两者都不需要时返回 None。`status --wait` 两种方式都用它
     （--json 下显示不了、以 2 结束时不用它，改由 `_settled_but_not_shown` 并进那一句诊断）；`settle-runs` 的人读输出在表格里说明，只在
-    --json 下用它的机读那一种。"""
+    --json 下用它的机读那一种。`cloud` 是这个 run 所在的后端，照原样交给 `render.settle_reason_text`：那里只有运行态读不出的原因按后端
+    选句，写成的处置不会是它（原因只会是进程已退出或已过期限加 300 秒），所以这里两个后端得到的句子相同，传它只为不替那个函数假定后端。"""
     written = bool(r.report_written)
     if machine and written:
         return None
     text = f"本命令已把 run {r.run_id} 记为已结束"
     if not machine:
-        text += f"：{render.settle_reason_text(r)}"
+        text += f"：{render.settle_reason_text(r, cloud=cloud)}"
     if not written:
         text += f"{'，' if machine else '；'}报告没有生成：{r.report_missing.detail}"
     return text + "。"
@@ -2735,18 +2907,19 @@ def _settled_but_not_shown(r, message: str) -> str:
     return f"本命令已把 run {r.run_id} 记为已结束{report}，但显示不了它：{message}"
 
 
-def _local_status_interrupted_notice(run_id: str) -> str:
-    """本机 `status` 在开始等待之前被 Ctrl-C 打断时的说明（不带 --wait 的，与带 --wait 而还在解析报告目录的）：这时本命令只读过记录。
-    不说这个 run 是否还在执行：本命令这时不知道。"""
+def _status_interrupted_notice(run_id: str) -> str:
+    """`status` 在只记标志的处理器没有装着时被 Ctrl-C 打断的说明（不带 --wait 的，与带 --wait 而处理器还没有装上的）：这时本命令只读过
+    记录。两个后端同一句；不说这个 run 是否还在执行：本命令这时不知道。"""
     return f"已停止，本命令没有改动 run {run_id} 的记录。"
 
 
-def _local_wait_interrupted_notice(run_id: str, *, settled: bool, report_dir, result=None) -> str:
-    """本机 `status --wait` 被 Ctrl-C 打断时的说明：本命令处置之前与之后各一句（ADR 0054 决策八「中断」）。处置之后的那一句在报告
-    没有生成时带上原因（`result` 是那一次处置的结果）：这一半是诊断，两种输出方式都给，被打断时也不省（ADR 0054 决策七「报告」）。"""
+def _wait_interrupted_notice(run_id: str, backend: _Backend, *, settled: bool, result=None) -> str:
+    """等待中的 `status --wait` 被 Ctrl-C 打断时的说明：本命令处置之前与之后各一句（ADR 0054 决策八「中断」），两个后端相同，查看它的
+    命令按后端带定位参数。处置之后的那一句在报告没有生成时带上原因（`result` 是那一次处置的结果）：这一半是诊断，两种输出方式都给，被打断
+    时也不省（ADR 0054 决策七「报告」）。"""
     if settled:
         report = "" if result is None or result.report_written else f"报告没有生成：{result.report_missing.detail}；"
-        return f"已停止：本命令已把 run {run_id} 记为已结束，{report}可用 {_status_cmd(run_id, report_dir=report_dir)} 查看。"
+        return f"已停止：本命令已把 run {run_id} 记为已结束，{report}可用 {backend.status_cmd(run_id)} 查看。"
     return f"已停止等待，本命令没有改动 run {run_id} 的记录；可以再执行同一条命令接着等待。"
 
 
@@ -2760,118 +2933,27 @@ def _run_not_found(run_id: str) -> str:
     return f"未找到 run：{run_id}（--report-dir 是否与产生这个 run 的 run 或 submit 一致？）"
 
 
-# 云端 `status --wait` 对没有后台执行标记的 run 的提示（产品语言）：云端后端的 --wait 仍按标记分流，随云端后端的改动另做
-_WAIT_WITHOUT_RELAY_NOTICE = ("这个 run 没有后台执行的标记（通常是由前台 run 执行的）：本命令只等待它结束、不接力推进。"
-                              "执行它的进程若已不在，它不会再到终态，可按 Ctrl-C 停止等待。")
+def _cloud_run_not_found(run_id: str) -> str:
+    """云端按标识找不到 run（运行态不存在）时的一句：status、explain、settle-runs 同一句（ADR 0054 决策八「给与不给 run_id」）。"""
+    return f"未找到 run：{run_id}（--prefix 与 --region 是否与提交这个 run 的 submit 一致？）"
 
 
-def _status_cloud(args, interrupted: dict | None = None) -> int:
-    """cloud status：读 DDB RunState 渲染。--wait 则无感接力兜底——**检测卡住才** invoke kicker Lambda 做 kickoff
-    + 重读，直到终态。
-
-    **接力 invoke kicker（非本机 tick）保 status 机器零 ECS 权限**：起 task 走 Lambda 的角色（有 RunTask/PassRole），
-    status 机器只需 `lambda:InvokeFunction`。kicker 名 `{prefix}kicker` 从 --prefix 确定性推理（compose 单一命名
-    真源、cli↔IaC 同源）——提交者无感。检测卡住（状态连续 K 轮无变化才 kickoff，不是每轮都 invoke）：正常推进时不 kickoff、
-    避免无效 invoke；卡住（冷启动丢投卡 pending / 中途丢投卡 running）时 kickoff 救回。kickoff 幂等（CAS/HWM 兜底）。
-    """
-    import time as _time
-
-    target = _cloud_target(args, runs_table=args.ddb_table, **_config_layers(args))
-    if isinstance(target, int):
-        return target
-    kicker_fn = target.kicker_lambda  # {prefix}kicker，从 prefix 推理出、无需提交者配
-
-    # 版本 skew 先于任何云端读（ADR 0037 决策 7 的次序）。**status 不解析 variant**（ADR 0038）：它只读运行态、
-    # 不起 task，definition 里的 revision 是提交时定死的，重解析既无用又会把「镜像已退休」误报成查询失败。
-    skew_rc, _backend_version = _cloud_skew_gate(target)
+def _status_cloud(args) -> int:
+    """不带 --wait 的云端 status：解析云端目标（纯字符串推导与本机 profile 配置读取、不连 AWS）→ 比云端后端接口版本（先于任何云端读，
+    ADR 0037 决策 7）→ 显示（`_show_status`）。只读提交记录的头与运行态：不取 jobs 对象、不起 S3 client（ADR 0030 决定六「读整份定义」
+    一项），所以装配的 RunStore 不带 jobs 对象的存取。不解析 worker variant（ADR 0038）：它只读运行态、不起 task，definition 里的
+    revision 是提交时定死的。"""
+    cloud = _cloud_target(args, runs_table=args.ddb_table, **_config_layers(args))
+    if isinstance(cloud, int):
+        return cloud
+    skew_rc, _backend_version = _cloud_skew_gate(cloud)
     if skew_rc is not None:
         return skew_rc
 
     from gherkai_core.adapters.run_store.ddb import DynamoDBRunStore
-    run_store = DynamoDBRunStore(compose._make_ddb_table(
-        target.runs_table, region=target.region, profile=target.profile))
 
-    def _relay_available():  # 只给 pending 提示用：读不到标记就当不可接力、不提示，不另打「云端不可达」
-        try:
-            return run_store.is_detached(args.run_id)
-        except Exception as e:
-            if compose.is_botocore_error(e):
-                return False
-            raise
-
-    # 渲染前的云端读（definition 头、运行态、接力标记、--wait 的每轮重读）遇到 AWS 错误，都在这一处报「云端不可达」并以
-    # 退出码 2 结束，非 AWS 错误原样抛出。范围包住整个轮询：轮询中途读失败同样以退出码 2 结束、不打印回溯。不经这里的两处：
-    # 接力 invoke 的 AWS 错误在调用处就地处理（kicker 不存在以退出码 2 结束，其余不致命、吞掉）；_relay_available 只服务
-    # 渲染阶段的 pending 提示，读不到标记时安静返回 False。
-    try:
-        # definition 的结构版本先于任何运行态读（ADR 0037 决策 7）：只取 META 顶层两个属性，不读 meta_json、不取 jobs 对象
-        bad = _definition_header_gate(run_store, args.run_id)
-        if bad is not None:
-            return bad
-
-        state = run_store.load_run_state(args.run_id)
-        relay = False
-        if args.wait and state is not None and state.status not in TERMINAL_STATUSES:
-            # 只对 detached run 接力：同步 `run --backend cloud` 由进程内 schedule 推进，kicker
-            # 对它本就整体 no-op，invoke 只是空转；--wait 对它退化为只等待
-            relay = run_store.is_detached(args.run_id)
-            if not relay:
-                _progress(_WAIT_WITHOUT_RELAY_NOTICE)
-            if interrupted is not None:
-                interrupted["notice"] = _INTERRUPTED_WAIT_NOTICE  # 云端两种 run 都在原处继续：detached 由云端链、同步 run 由它的前台进程
-        if args.wait:
-            # 接力循环：轮询到终态；**只在检测到「卡住」时才 invoke kicker 做 kickoff**（不是每轮都 invoke：正常推进时云端链
-            # 自行运行，kickoff 只会 no-op、多出一次无效调用，与 cloud 侧的零空转一致）。「卡住」指状态连续
-            # _STALL_KICK 轮无变化（记 (status, hwm) 快照比对）。检测纯本地内存比较、零额外 AWS 调用/权限。
-            _STALL_KICK = 3  # 连续 3 轮（约 9s）状态不变即判为卡住、invoke 一次（覆盖冷启动丢投卡 pending / 中途丢投卡 running）
-            lam = None
-            last_snap = (state.status, state.high_water_mark) if state is not None else None
-            stall = 0
-            while state is not None and state.status not in TERMINAL_STATUSES:
-                snap = (state.status, state.high_water_mark)
-                stall = stall + 1 if snap == last_snap else 0  # 有变化即重置（推进中不 invoke）
-                last_snap = snap
-                if relay and stall >= _STALL_KICK:
-                    if lam is None:
-                        lam = compose._make_lambda_client(region=target.region, profile=target.profile)
-                    try:
-                        # payload {"run_id": ...}：kicker _run_ids_from_runs_stream 认此「直接 kickoff」格式（区别于
-                        # Stream records），对该 run tick 起首批。异步 invoke（Event、不等返回）。
-                        lam.invoke(FunctionName=kicker_fn, InvocationType="Event",
-                                   Payload=json.dumps({"run_id": args.run_id}).encode())
-                    except Exception as e:
-                        if not compose.is_botocore_error(e):
-                            raise  # 非 AWS 错才抛
-                        # kicker 不存在 → 接力对象缺失，轮询死等无意义：点名 prefix fail-fast。
-                        # 其他 AWS 错误（限流/瞬时/无权限）仍吞掉：不致命，下一个卡住窗口再 invoke，或由云端链自行推进。
-                        if getattr(e, "response", {}).get("Error", {}).get("Code") == "ResourceNotFoundException":
-                            _progress(f"status --wait 接力失败：接力 Lambda {kicker_fn}（用 --prefix={target.prefix!r} 拼出）"
-                                      f"不存在——是 --prefix 配错、还是后端未部署（`gherkai deploy`）？")
-                            return 2
-                    stall = 0  # kickoff 后重置，给云端链时间响应（下一个 _STALL_KICK 窗口再判是否仍卡）
-                _time.sleep(3.0)
-                state = run_store.load_run_state(args.run_id)
-    except Exception as e:
-        if not compose.is_botocore_error(e):
-            raise
-        _progress(f"status --backend cloud 云端不可达（表/凭证/region）：{e}")
-        return 2
-
-    if state is None:
-        _progress(f"未找到 run：{args.run_id}（--prefix/--ddb-table 是否与产生这个 run 的 run 或 submit 一致？）")
-        return 2
-    # 疑似卡住的提示（只提示、不自动 kickoff——「查看」保持只读）：不带 --wait、不是 --json、run 级 pending 且所有 job 仍 pending，
-    # 且是 submit 提交的 run 时才给。认领在同一次写里把 job 与 run 级都置为 running，所以后半条只防旧版写者留下的「run 级 pending 而
-    # job 已 running」记录（推进早已开始，提示会是误报）。读标记是一次点查，只在前面的条件都成立时才做。
-    hint = None
-    if (not args.wait and not args.json and state.status == Status.PENDING
-            and all(js.status == Status.PENDING for js in state.jobs.values()) and _relay_available()):
-        hint = (f"提示：run 仍 pending。若已提交较久，推进可能未启动——"
-                f"`{_status_cmd(args.run_id, prefix=target.prefix, wait=True)}` 可接力推进。")
-    return _render_status(state, args, hint=hint,
-                          locations=compose.cloud_artifact_locations(
-                              bucket=target.bucket, report_prefix=args.report_dir, table=target.runs_table,
-                              run_id=args.run_id))
+    run_store = DynamoDBRunStore(compose._make_ddb_table(cloud.runs_table, region=cloud.region, profile=cloud.profile))
+    return _show_status(args, run_store, _Backend(cloud=cloud, report_dir=args.report_dir))
 
 
 # ============================================================================
@@ -2983,16 +3065,26 @@ def _list_runs_cloud(args, wanted: frozenset) -> int:
     from gherkai_core.adapters.run_store.ddb import RunListingIncomplete
 
     location = compose.cloud_run_list_location(prefix=target.prefix, region=target.region, table=target.runs_table)
-    # 装配、就绪检查与两次读都在这一处报错，一律以退出码 2 结束、不给出缺行的清单：索引缺失或未就绪与批量读回重试耗尽转述
-    # 各自的整句，AWS 错误（表不存在、无权限、凭证、region）打一句诊断，非 AWS 错误原样抛出
+    # 装配、就绪检查与两次读都以退出码 2 结束、不给出缺行的清单：索引缺失或未就绪与批量读回重试耗尽转述各自的整句；就绪检查的
+    # DescribeTable 得到 AWS 错误时按资源检查的口径说明（表不存在与读不到分开说，与不给 run 标识的云端 settle-runs 同一句），
+    # 两次读的 AWS 错误打一句诊断；非 AWS 错误原样抛出
     try:
         run_store = compose.build_cloud_run_list_store(table=target.runs_table, region=target.region, profile=target.profile)
-        items = _merge_run_listings(run_store, wanted, limit=args.limit)
-    except (compose.RunListIndexUnavailable, RunListingIncomplete) as e:
+    except compose.RunListIndexUnavailable as e:
         _progress(str(e))
         return 2
     except ImportError as e:
         _progress(f"--backend cloud 需要 boto3：{e}")
+        return 2
+    except Exception as e:
+        if not compose.is_botocore_error(e):
+            raise
+        _progress(compose.runs_table_probe_failure(target.runs_table, target.prefix, e))
+        return 2
+    try:
+        items = _merge_run_listings(run_store, wanted, limit=args.limit)
+    except RunListingIncomplete as e:
+        _progress(str(e))
         return 2
     except Exception as e:
         if not compose.is_botocore_error(e):
@@ -3005,20 +3097,23 @@ def _list_runs_cloud(args, wanted: frozenset) -> int:
 
 
 # ============================================================================
-# settle-runs（ADR 0054 决策八「settle-runs」一条）：run 处置与清理暂存目录。判定与动作在 runtime 的 settle 模块（等待中的
-# `status --wait` 调同一个），这里只有调用序、各项之间看中断的标志、输出与退出码。只接本机后端，云端后端的处置随云端后端的改动另做。
+# settle-runs（ADR 0054 决策八「settle-runs」一条）：run 处置与清理暂存目录，两个后端都接。判定与动作在 runtime 的 settle 模块（等待中的
+# `status --wait` 与云端的后端到期结束调同一个），这里只有调用序、各项之间看中断的标志、云端报告前缀比对的时机、输出与退出码。
 # ============================================================================
 
-_SETTLE_CLOUD_NOT_YET = "这个版本的 gherkai settle-runs 只处理本机后端（--backend local）的 run，还不能处理云端后端的 run。"
 # settle-runs 被 Ctrl-C 打断时的两句：已处理过一项，与一项都还没有处理
 _SETTLE_STOPPED_AFTER_SOME = "已停止：上面列出的已处理完，其余的没有处理；可以再执行同一条命令。"
 _SETTLE_STOPPED_BEFORE_ANY = "已停止，没有改动任何记录；可以再执行同一条命令。"
+# 不给 run 标识、列举完成而列出的 run 为零时的一句：两个后端同一句，只陈述读到的结果，不断言没有未结束的 run（云端的清单来自最终一致的
+# 索引，刚提交的 run 可能还没列出）
+_SETTLE_NONE_LISTED = "没有列出未结束的 run。"
 
 
 class _SettleBatch:
-    """一次 settle-runs 已经做到哪里：已处理的 run（`runs`，次序同处理的次序）与暂存目录（`staging`；只给 run 标识时不清理暂存目录，
-    为 None）、列举出的 run 标识（`listed`：不给 run 标识、列举完成时才有，其余为 None；只有它为空时才能说这里没有未结束的 run）、报告
-    目录是否不存在、读写记录失败时的原错误。中途被打断或失败时，输出与说明都按这里记下的事实给出。"""
+    """一次 settle-runs 已经做到哪里：已处理的 run（`runs`，次序同处理的次序）与暂存目录（`staging`；只给 run 标识时与云端后端不清理暂存
+    目录，为 None）、列举出的 run 标识（`listed`：不给 run 标识、列举完成时才有，其余为 None；只有它为空时才说没有列出未结束的 run）、
+    报告目录是否不存在（本机）、读写记录失败（`failure`，`settle.RecordAccessFailed`）、报告前缀比对不通过时的那一句（`prefix_problem`，
+    云端）。中途被打断或失败时，输出与说明都按这里记下的事实给出。"""
 
     def __init__(self, location: dict, *, clean_staging: bool) -> None:
         self.location = location
@@ -3026,7 +3121,8 @@ class _SettleBatch:
         self.staging: "list | None" = [] if clean_staging else None
         self.listed: "list | None" = None
         self.missing = False
-        self.failure: OSError | None = None
+        self.failure = None
+        self.prefix_problem: "str | None" = None
 
     def processed(self) -> bool:
         return bool(self.runs) or bool(self.staging)
@@ -3034,50 +3130,53 @@ class _SettleBatch:
 
 def _cmd_settle_runs(args) -> int:
     """[处置] 把管它的进程已不在、或已过期限加 300 秒的未结束 run 记为已结束（ADR 0054 决策八「settle-runs」一条，退出码见 ADR 0031
-    决定五「settle-runs」条）。
+    决定五「settle-runs」条）。两个后端同一条路径。
 
-    云端后端在任何云端访问之前以一句说明、退出码 2 结束（这个版本只处理本机后端）。本机：报告目录先过路径长度的入口检查
-    （`_local_report_root`），之后、列举之前装上只记标志的中断处理器，到命令结束时先写完标准输出、再恢复（`_InterruptState.finish`，
-    ADR 0054 决策八「中断」）：Ctrl-C 与 SIGTERM 只记下、不打断正在做的一项，`_settle_runs_body` 在每一项之前看标志，输出只做一次。
-    装上之前收到的中断在这里接住，那时什么都还没有处理：一句「没有改动」的说明，以 130 结束（设置处置之前还没有抛出的中断在设置时抛出，
-    同样落在这里）。"""
+    开始时、先于任何云端读装上只记标志的中断处理器，到命令结束时先写完标准输出、再恢复（`_InterruptState.finish`，ADR 0054 决策八「中断」）：
+    Ctrl-C 与 SIGTERM 只记下、不打断正在做的一项，`_settle_runs_body` 在每一项之前看标志，输出只做一次。装上之前收到的中断在这里接住，
+    那时什么都还没有处理：一句「没有改动」的说明，以 130 结束。之后取处置目标（`_settle_target`：本机过路径长度的入口检查；云端先比云端
+    后端接口版本，不给 run 标识时再过索引就绪检查），这一步以 2 结束时不输出。"""
     interrupt = _InterruptState()
     try:
-        if args.backend == "cloud":
-            _progress(_SETTLE_CLOUD_NOT_YET)
-            return 2
-        report_root = _local_report_root(args)
-        if isinstance(report_root, int):
-            return report_root
         previous = interrupt.install()
     except KeyboardInterrupt:
         _progress(_SETTLE_STOPPED_BEFORE_ANY)
         return 128 + signal.SIGINT
     try:
-        batch = _SettleBatch(compose.local_run_list_location(report_root), clean_staging=args.run_id is None)
-        return _settle_runs_main(args, report_root, batch, interrupt)
+        resolved = _settle_target(args, listing=args.run_id is None)
+        if isinstance(resolved, int):
+            return resolved
+        target, backend = resolved
+        batch = _SettleBatch(backend.settle_location(), clean_staging=not backend.is_cloud and args.run_id is None)
+        return _settle_runs_main(args, target, backend, batch, interrupt)
     finally:
         interrupt.finish(previous)
 
 
-def _settle_runs_main(args, report_root: Path, batch: _SettleBatch, interrupt: _InterruptState) -> int:
+def _settle_runs_main(args, target, backend: _Backend, batch: _SettleBatch, interrupt: _InterruptState) -> int:
     """处理、输出、给退出码。输出只做一次，先输出已处理的部分，再给说明：
 
-    - 读写记录失败（OSError）就此停止，说明之后以 2 结束；出错的那个 run 没有改动（结束写之前的各步只读，结束写本身是原子写，之后生成
-      报告的失败隔离在处置里）。它是停下的原因，同时收到过中断时也按它结束。
+    - 读写记录失败（`settle.RecordAccessFailed`）就此停止，按类别说明之后以 2 结束；失败出在结束写之前的各步时出错的那个 run 没有改动
+      （这些步只读），出在结束写这一步时写成与否不确定（`write_uncertain`），说明照实写出。它是停下的原因，同时收到过中断时也按它结束。
+    - 云端报告前缀比对不通过（含读不到推进 Lambda 的配置）：那一句、2，与读写记录失败同样先输出此前判为跳过的各项。
     - 处理因中断停下、还有没处理的项（`interrupt.acted`，由 `_settle_runs_body` 的检查点记下）：说明其余没有处理、可以再执行同一条
       命令，按信号取退出码。最后一项期间或输出期间才收到的中断没有让命令少做事，不改变说明与退出码（ADR 0054 决策八「中断」）。
     - 其余为 0。"""
+    from gherkai_runtime import settle
+
     try:
-        early = _settle_runs_body(args, report_root, batch, interrupt)
-    except OSError as e:
-        batch.failure = e
+        early = _settle_runs_body(args, target, backend, batch, interrupt)
+    except settle.RecordAccessFailed as failure:
+        batch.failure = failure
     else:
         if early is not None:
             return early
-    _emit_settle_runs(args, report_root, batch)
+    _emit_settle_runs(args, backend, batch)
     if batch.failure is not None:
-        _progress(_settle_access_failure(report_root, batch.failure, processed=batch.processed()))
+        _progress(_settle_access_failure(backend, batch.failure, processed=batch.processed(), single=args.run_id is not None))
+        return 2
+    if batch.prefix_problem is not None:
+        _progress(batch.prefix_problem)
         return 2
     if interrupt.acted:
         _progress(_SETTLE_STOPPED_AFTER_SOME if batch.processed() else _SETTLE_STOPPED_BEFORE_ANY)
@@ -3085,38 +3184,40 @@ def _settle_runs_main(args, report_root: Path, batch: _SettleBatch, interrupt: _
     return 0
 
 
-def _settle_runs_body(args, report_root: Path, batch: _SettleBatch, interrupt: _InterruptState) -> "int | None":
+def _settle_runs_body(args, target, backend: _Backend, batch: _SettleBatch, interrupt: _InterruptState) -> "int | None":
     """settle-runs 的处理，结果逐项记进 batch。返回 None 表示照常输出；返回 2 表示以一句说明结束、不输出（给出的 run 不存在、报告目录
-    不过边界检查）。读写记录失败原样抛出 OSError。
+    不过边界检查）。读写记录失败抛 `settle.RecordAccessFailed`。
 
-    报告目录先只读地做一次边界检查（`run_dir.check_existing_dir`：只把「不存在」当作不存在，别的打开失败是读写记录失败）：不存在时
+    本机先只读地对报告目录做一次边界检查（`run_dir.check_existing_dir`：只把「不存在」当作不存在，别的打开失败是读写记录失败）：不存在时
     没有可处理的 run，不给标识的照常结束，给了标识的按 run 不存在以 2 结束；不过即以 2 结束、不处理其中的 run（ADR 0054 决策四）。之后
     给了 run 标识只处置那一个（这个名字下已没有 run、含不合名字规则的标识与暂存目录的名字，按 run 不存在以 2 结束）；不给时先列出全部
-    未结束与运行态读不出的 run（`settle.unfinished_run_ids`），逐个处置（列举之后已不在的略过），再逐个清理暂存目录（已不是暂存目录的
-    不记）。中断只记下、不打断正在做的一项（ADR 0054 决策八「中断」）：每一项之前看一次标志（`interrupt.stop_requested`；不给标识时于是
-    列举之后与每一项之后都看过，给了标识时在那一次处置之前看），已收到即不再做下一项、照常返回，并记下命令因中断停下；最后一项之后才
-    收到的不改变结果。读写记录失败的 OSError 不在循环里接，冒到 `_settle_runs_main`，这时 batch 里已有的就是已处理的部分。"""
+    未结束与运行态读不出的 run（`settle.unfinished_run_ids`），逐个处置（列举之后已不在的略过），本机再逐个清理暂存目录（已不是暂存目录的
+    不记），云端没有暂存目录。云端比对一次报告前缀（`_settle_one`）。中断只记下、不打断正在做的一项（ADR 0054 决策八「中断」）：每一项之前
+    看一次标志（`interrupt.stop_requested`；不给标识时于是列举之后与每一项之后都看过，给了标识时在那一次处置之前看），已收到即不再做
+    下一项、照常返回，并记下命令因中断停下；最后一项之后才收到的不改变结果。读写记录失败不在循环里接，冒到 `_settle_runs_main`，这时
+    batch 里已有的就是已处理的部分。"""
     from gherkai_core.adapters.run_store import run_dir
     from gherkai_runtime import settle
 
-    check = run_dir.check_existing_dir(report_root)
-    if check is None:
-        if args.run_id is not None:
-            _progress(_run_not_found(args.run_id))
+    if not backend.is_cloud:
+        check = _record_read(lambda: run_dir.check_existing_dir(backend.report_root))
+        if check is None:
+            if args.run_id is not None:
+                _progress(backend.not_found(args.run_id))
+                return 2
+            batch.missing = True
+            return None
+        if check.verdict is not run_dir.Boundary.INSIDE:
+            _progress(_filesystem_rejected_message(check, outcome=_SETTLE_REJECTED_OUTCOME))
             return 2
-        batch.missing = True
-        return None
-    if check.verdict is not run_dir.Boundary.INSIDE:
-        _progress(_filesystem_rejected_message(check, outcome=_SETTLE_REJECTED_OUTCOME))
-        return 2
-    target = settle.local_target(report_root)
+    compared = {"done": not backend.is_cloud}
     if args.run_id is not None:
         if interrupt.stop_requested():
             return None
         try:
-            batch.runs.append(settle.settle_run(target, args.run_id, clock=compose.now, dry_run=args.dry_run))
+            _settle_one(args, target, backend, batch, args.run_id, compared)
         except settle.RunGone:
-            _progress(_run_not_found(args.run_id))
+            _progress(backend.not_found(args.run_id))
             return 2
         return None
     batch.listed = settle.unfinished_run_ids(target)
@@ -3124,50 +3225,100 @@ def _settle_runs_body(args, report_root: Path, batch: _SettleBatch, interrupt: _
         if interrupt.stop_requested():
             return None
         try:
-            batch.runs.append(settle.settle_run(target, run_id, clock=compose.now, dry_run=args.dry_run))
+            if not _settle_one(args, target, backend, batch, run_id, compared):
+                return None
         except settle.RunGone:
             pass  # 列举之后已不在：它已不是这个后端里的 run，略过、不中止其余的处理
-    for name in target.run_dirs.staging_names():
+    if batch.staging is None:
+        return None
+    for name in _record_read(target.run_dirs.staging_names):
         if interrupt.stop_requested():
             return None
-        swept = target.run_dirs.sweep_staging_dir(name, dry_run=args.dry_run)
+        swept = _record_read(lambda: target.run_dirs.sweep_staging_dir(name, dry_run=args.dry_run))
         if swept is not None:
             batch.staging.append(swept)
     return None
 
 
-def _emit_settle_runs(args, report_root: Path, batch: _SettleBatch) -> None:
+def _settle_one(args, target, backend: _Backend, batch: _SettleBatch, run_id: str, compared: dict) -> bool:
+    """处置一个 run，结果记进 batch；返回 False 表示云端报告前缀比对不通过、就此停止（那一句记进 `batch.prefix_problem`）。这个名字下已
+    没有 run 抛 `settle.RunGone`，读写记录失败抛 `settle.RecordAccessFailed`。
+
+    云端比对一次报告前缀（ADR 0054 决策八「云端处置方的报告前缀」）：比对之前的各次处置只判定、不写，在第一个要处置的 run 处比对
+    （`--dry-run` 同样比对：真处置时会失败的配置在预览时就报出），通过之后再处置它（`--dry-run` 下沿用这一次判定的结果）。`compared`
+    在这次命令的各个 run 之间共用，比对过即置为真。本机不比对。"""
+    from gherkai_runtime import settle
+
+    r = settle.settle_run(target, run_id, clock=compose.now, dry_run=args.dry_run or not compared["done"])
+    if not compared["done"] and r.outcome is settle.Outcome.WOULD_SETTLE:
+        problem = backend.report_prefix_problem()
+        if problem is not None:
+            batch.prefix_problem = problem
+            return False
+        compared["done"] = True
+        if not args.dry_run:
+            r = settle.settle_run(target, run_id, clock=compose.now, dry_run=False)
+    batch.runs.append(r)
+    return True
+
+
+def _record_read(read):
+    """执行一次对本机报告目录本身的读（边界检查、列出与清理暂存目录）：OSError 按读写记录失败归类、抛 `settle.RecordAccessFailed`
+    （与处置里的读写同一处归类，`settle.record_access_failure`）。"""
+    from gherkai_runtime import settle
+
+    try:
+        return read()
+    except OSError as e:
+        raise settle.record_access_failure(e) from e
+
+
+def _emit_settle_runs(args, backend: _Backend, batch: _SettleBatch) -> None:
     """输出已处理的部分（只调用一次）。`--json` 下 stdout 是一个对象（ADR 0054 决策八「settle-runs」一条的机读输出）；人读输出是表格，
-    只有不给 run 标识、列举完成而列出的 run 为零时才说这里没有未结束的 run：给了 run 标识时、列举没有完成时（读写记录失败）、列出的
+    只有不给 run 标识、列举完成而列出的 run 为零时才说没有列出未结束的 run：给了 run 标识时、列举没有完成时（读写记录失败）、列出的
     run 一个都没有处理完就停下时都不说。报告目录不存在时是另一句。标准输出在这里写完（`_flush_stdout`），之后才是标准错误上的诊断与
     说明：两者重定向到同一处时，次序与「先输出已处理的部分，再给说明」一致。"""
     from gherkai_runtime import settle
 
     if batch.missing:
-        empty = f"报告目录 {report_root} 不存在，这里还没有 run。"
+        empty = f"报告目录 {backend.report_root} 不存在，这里还没有 run。"
     elif batch.listed is not None and not batch.listed:
-        empty = f"报告目录 {report_root} 里没有未结束的 run。"
+        empty = _SETTLE_NONE_LISTED
     else:
         empty = None
     if args.json:
         print(json.dumps(render.settle_runs_to_dict(batch.location, dry_run=args.dry_run, runs=batch.runs, staging=batch.staging),
                          ensure_ascii=False, indent=2))
     else:
-        text = render.render_settle_runs(batch.runs, batch.staging, empty_line=empty)
+        text = render.render_settle_runs(batch.runs, batch.staging, empty_line=empty, cloud=backend.is_cloud)
         if text:
             print(text)
     _flush_stdout()
     if args.json:
         # 报告没有生成及其原因是诊断：--json 下写到标准错误（JSON 里只有 report_written 这一个布尔）
-        for notice in (_settled_notice(r, machine=True) for r in batch.runs if r.outcome is settle.Outcome.SETTLED):
-            if notice is not None:
-                _progress(notice)
+        for r in batch.runs:
+            if r.outcome is settle.Outcome.SETTLED:
+                notice = _settled_notice(r, machine=True, cloud=backend.is_cloud)
+                if notice is not None:
+                    _progress(notice)
 
 
-def _settle_access_failure(report_root: Path, e: OSError, *, processed: bool) -> str:
-    """settle-runs 读写记录失败、就此停止时的一句。"""
-    done = "上面列出的已处理完，出错的那个与其余的没有改动" if processed else "没有改动任何记录"
-    return (f"读写报告目录 {report_root} 里的记录失败：{e}。{done}；请检查这个目录的读写权限与所在磁盘，再执行一次同一条命令。")
+def _settle_access_failure(backend: _Backend, failure, *, processed: bool, single: bool) -> str:
+    """settle-runs 读写记录失败、就此停止时的一句（ADR 0054 决策八「读写记录失败的类别」与「给与不给 run_id」）：原错误、改动了什么（失败
+    出在结束写这一步时出错的那个写成与否不确定，给了 run 标识时重新执行同一条命令即可看到，没给时给出查看它的命令，判断只看 `write_uncertain`），再按类别与后端给怎么办。`single` 为真
+    表示给了 run 标识、只处理那一个，这时没有「其余的」可说。"""
+    if failure.write_uncertain and single:
+        done = "不确定本命令有没有把它记为已结束，重新执行同一条命令即可看到"
+    elif failure.write_uncertain:
+        # 不给 run 标识时重新执行同一条命令看不到它：那次写其实已生效的话，它已结束、不再列出，所以给出查看它的命令
+        done = (("上面列出的已处理完，" if processed else "")
+                + f"不确定出错的那个有没有被记为已结束（可用 {backend.status_cmd(failure.run_id)} 查看），其余的没有改动")
+    elif processed:
+        done = "上面列出的已处理完，出错的那个与其余的没有改动"
+    else:
+        done = "没有改动任何记录"
+    head = "读写记录失败" if failure.run_id is None else f"读写 run {failure.run_id} 的记录失败"
+    return f"{head}：{_record_failure_error_text(failure)}。{done}；{backend.record_failure_remedy(failure)}。"
 
 
 # ============================================================================
@@ -3442,8 +3593,9 @@ def _explain_cloud(args) -> int:
 
     次序同 `_status_cloud`：`_cloud_target`（纯字符串推导与本机 profile 配置读取、不连 AWS）→ 版本 skew 闸门（先于任何云端读，
     ADR 0037 决策 7）→ 装 store。权限面与 status 不同（ADR 0042 决策四「数据来源」段）：同样要版本戳读 + runs 表 GetItem，
-    另需该桶的读对象权限（判定明细与证据）；明细按运行态点名的标识逐份取、不列举前缀，不需要列举对象的权限；不需要 status --wait 的
-    Lambda 调用权限。没有列举权限时取一个不存在的键得到的是拒绝访问而不是键不存在，按缺读对象的权限报出，说法仍然属实。
+    另需该桶的读对象权限（判定明细与证据）；明细按运行态点名的标识逐份取、不列举前缀，不需要列举对象的权限，也不需要 Lambda 上的
+    任何权限。没有列举权限时取一个不存在的键得到的是拒绝访问而不是键不存在，按缺读对象的权限报出，说法仍然属实。运行态读不出时与云端
+    status 同一句、以退出码 2 结束（`_Backend.unreadable_state`）。
     """
     target = _cloud_target(args, runs_table=args.ddb_table, **_config_layers(args))
     if isinstance(target, int):
@@ -3472,12 +3624,16 @@ def _explain_cloud(args) -> int:
         _progress(f"--backend cloud 需要 boto3：{e}")
         return 2
     except Exception as e:
-        if not compose.is_botocore_error(e):
+        if compose.is_botocore_error(e):  # 先于「内容解析不了」：botocore 里有继承 ValueError 的异常
+            _progress(f"explain --backend cloud 云端不可达（表/凭证/region）：{e}")
+            return 2
+        if not isinstance(e, UNREADABLE_RECORD_ERRORS):
             raise
-        _progress(f"explain --backend cloud 云端不可达（表/凭证/region）：{e}")
+        # 运行态解析不了：与云端 status 同一句（ADR 0054 决策八「以退出码 2 结束的」）
+        _progress(_Backend(cloud=target, report_dir=args.report_dir).unreadable_state(args.run_id, e))
         return 2
     if state is None:
-        _progress(f"未找到 run：{args.run_id}（--prefix/--ddb-table 是否与产生这个 run 的 run 或 submit 一致？）")
+        _progress(_cloud_run_not_found(args.run_id))
         return 2
     def recover(scope_ids):
         # 云端的事件流在 events 表：按 run 与需要补取的 scope 点查（dynamodb:Query）。表名按 --prefix 推导、与部署侧同一命名真源
@@ -4127,7 +4283,7 @@ class _InterruptState:
     """只记标志的中断处理器（ADR 0024 终止契约「使用方中断」条）：SIGINT / SIGTERM 的处理器只记次数与首个信号号、零 I/O，装上之后
     解释器里不再有中断引起的异常，正在做的一步不被打断，各命令在自己的检查点看 `received()`（ADR 0054 决策三「建 run 不被中断打断」、
     决策八「中断」）。进入命令时已被设为忽略的信号不装、保持忽略（非交互 shell 的后台作业即是如此）。三处装它：前台 `run` 从起好隧道
-    之后到命令结束，`settle-runs` 从列举之前到命令结束，本机等待中的 `status --wait` 从进入等待之前到命令结束；都在命令的每个出口经
+    之后到命令结束，`settle-runs` 与等待中的 `status --wait` 从命令开始（先于任何云端读）到命令结束，两个后端相同；都在命令的每个出口经
     `finish` 先写完标准输出、再恢复原处理器。前台 `run` 执行期间由 schedule 经 level() 轮询（0 无 / 1 协作停止 / 2 强制），提示语由
     schedule 在主线程回调 on_interrupt 时打出。"""
 

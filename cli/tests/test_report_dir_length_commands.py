@@ -111,13 +111,19 @@ def test_a_report_dir_exactly_at_the_limit_works_end_to_end(tmp_path, monkeypatc
 
 
 def test_cloud_backend_and_no_report_are_not_checked(tmp_path, monkeypatch, capsys):
-    """云端后端（报告落点是键前缀）与 run --no-report 不查：同一个超长的值下，前者照常走到云端那一侧（这里是 settle-runs 对云端后端的
-    那一句），后者照常执行完。"""
+    """云端后端（报告落点是键前缀）与 run --no-report 不查：同一个超长的值下，前者照常走到云端那一侧（这里是 settle-runs 在云端开头比
+    云端后端接口版本的那一步，替身让它以 2 结束、不连 AWS），后者照常执行完。"""
     monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
     long = _path_of(tmp_path / "long", LIMIT + 1)
     assert m.main(["run", str(_write_feature(tmp_path)), "--report-dir", str(long), "--no-report"]) == 0
     assert "路径太长" not in capsys.readouterr().err
-    assert m.main(["settle-runs", "--backend", "cloud", "--report-dir", str(long)]) == 2
-    assert capsys.readouterr().err.splitlines() == [
-        "这个版本的 gherkai settle-runs 只处理本机后端（--backend local）的 run，还不能处理云端后端的 run。"]
+    reached: list = []
+
+    def skew_gate(target, **kw):
+        reached.append(target.prefix)
+        return 2, None
+
+    monkeypatch.setattr(m, "_cloud_skew_gate", skew_gate)
+    assert m.main(["settle-runs", "--backend", "cloud", "--region", "us-east-1", "--report-dir", str(long)]) == 2
+    assert reached == ["gherkai-"] and "路径太长" not in capsys.readouterr().err
     assert not (tmp_path / "long").exists()

@@ -1076,8 +1076,8 @@ def _on_overdue(run_id: str, backend: _Backend, *, budget_fn=None, now_fn=None, 
 
     得到结果之后清扫（第 2 条）：写成（生成报告之后）或读到已结束按③当场清扫；这个名字下的运行态已不在按①；其余结果（闸之后运行态
     变得读不出、提交记录被改动，等待之后时钟回拨）确认已过期限加 300 秒之后按②清扫：等待已确认过的不再确认；处置读到的提交记录不给
-    期限时（由别的格式写出的不解读，已不在或读不出期限的无从读起）无从确认，只记日志、不清扫。处置时读写记录失败原样抛出，记为这次调用的
-    失败、由 AWS 的重试再调用。报告没有生成时把原因的类别记进日志。
+    期限时（由别的格式写出的不解读，已不在或读不出期限的无从读起）无从确认，只记日志、不清扫。处置时读写记录失败（`settle.RecordAccessFailed`）
+    先把类别记进日志，再抛出，记为这次调用的失败、由 AWS 的重试再调用。报告没有生成时把原因的类别记进日志。
 
     与期限那一次是彼此独立的调用：这一次先结束 run 时，期限那一次随后到达读到已结束、只清扫；两次期限加 300 秒的调用重复到达时，处置由
     写入序号裁定、只有一方写成，另一方读到已结束。"""
@@ -1105,6 +1105,12 @@ def _on_overdue(run_id: str, backend: _Backend, *, budget_fn=None, now_fn=None, 
             return settle.settle_run(backend.settle_target, run_id, clock=now_fn, dry_run=False)
         except settle.RunGone:
             return None  # 这个名字下已没有 run（读运行态时不存在，或结束写时已不在）
+        except settle.RecordAccessFailed as failure:
+            # 读写记录失败：日志带上类别与写成与否是否确定（ADR 0054 决策八「读写记录失败的类别」，判断只看结构化的那一项），之后照旧
+            # 让这次调用失败、由 AWS 的重试再调用
+            uncertain = "，失败出在把它记为已结束的那一次写入，不确定有没有记成" if failure.write_uncertain else ""
+            print(f"overdue: run {run_id} 处置时读写记录失败（{failure.category.value}{uncertain}），稍后重试：{failure.error}")
+            raise
 
     settled = settle_once()
     confirmed = False

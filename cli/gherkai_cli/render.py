@@ -360,8 +360,18 @@ def unreadable_state_remedy(run_dir: Path | None) -> str:
     return f"settle-runs 与 status --wait 不改动这个 run 的记录，确认不需要之后可以手工移走{where}"
 
 
-def settle_reason_text(r: settle.SettleResult) -> str:
-    """一次处置结果的原因（人读）：`settle-runs` 的原因列与 `status --wait` 处置之后那一句都取它。"""
+def cloud_unreadable_state_remedy(table: str | None = None) -> str:
+    """云端运行态读不出的 run 的「怎么办」（ADR 0054 决策八「settle-runs」一条，`unreadable`）：处置命令不改动它，请部署方核对这条记录。
+    不建议删去记录，也不说用写出它的版本查看：记录格式版本不合的已排在前面给出 `other_version`，同一记录格式版本下读不出出自记录被改动或
+    环境损坏。settle-runs 的原因、等待中的 status --wait、不带 --wait 的 status 与 explain 都用这一句；给出表名时点名它，表格里一行一个
+    run 时不给。"""
+    where = "运行状态表" if table is None else f"运行状态表 {table} "
+    return f"settle-runs 与 status --wait 不改动这条记录，请部署方核对{where}里这个 run 的记录"
+
+
+def settle_reason_text(r: settle.SettleResult, *, cloud: bool) -> str:
+    """一次处置结果的原因（人读）：`settle-runs` 的原因列与 `status --wait` 处置之后那一句都取它。`cloud` 是这个 run 所在的后端：运行态
+    读不出时「怎么办」按它选句（本机是这个 run 目录，云端是运行状态表里的这条记录）。"""
     R = settle.Reason
     if r.reason is R.OTHER_VERSION:
         e = r.definition_error
@@ -369,7 +379,8 @@ def settle_reason_text(r: settle.SettleResult) -> str:
         return (f"提交记录由 {by} 写出（记录是第 {e.found} 版，本版本只认第 {e.supported} 版）：本版本不处理它，"
                 "请用写出它的版本处理")
     if r.reason is R.UNREADABLE:
-        return f"运行状态记录读不出（{r.state_error}）：{unreadable_state_remedy(None)}"
+        remedy = cloud_unreadable_state_remedy() if cloud else unreadable_state_remedy(None)
+        return f"运行状态记录读不出（{r.state_error}）：{remedy}"
     if r.reason is R.ALREADY_FINISHED:
         return "已结束"
     if r.reason is R.UNSUPPORTED_FILESYSTEM:
@@ -446,21 +457,21 @@ def staging_sweep_to_dict(s: run_dir.StagingSweep) -> dict:
 
 def settle_runs_to_dict(location: dict, *, dry_run: bool, runs: list, staging: list | None) -> dict:
     """`settle-runs --json` 整个文档：顶层是所查的落点（与 `list-runs` 同源）与 `dry_run`，加 `runs`（次序同处理的次序，即 run_id 降序）；
-    清理暂存目录时（本机、不给 run 标识）另有 `staging_dirs`（名字升序），否则不带这个键。"""
+    清理暂存目录时（本机、不给 run 标识）另有 `staging_dirs`（名字升序），否则不带这个键（云端没有暂存目录，恒不带）。"""
     doc = {**location, "dry_run": dry_run, "runs": [settle_result_to_dict(r) for r in runs]}
     if staging is not None:
         doc["staging_dirs"] = [staging_sweep_to_dict(s) for s in staging]
     return doc
 
 
-def render_settle_runs(runs: list, staging: list | None, *, empty_line: str | None) -> str:
-    """`settle-runs` 的人读输出（ADR 0047）：run 一张表；清理暂存目录且有项时另有一张。没有处理任何 run 时给 `empty_line`（调用方选句：
-    报告目录不存在是一句，不给 run 标识、列举完成而列出的 run 为零是另一句，其余为 None，不说没有）。两张表的 run_id 与名字是标识列、
-    不折断，处置与原因可折行。"""
+def render_settle_runs(runs: list, staging: list | None, *, empty_line: str | None, cloud: bool) -> str:
+    """`settle-runs` 的人读输出（ADR 0047）：run 一张表；清理暂存目录且有项时另有一张（只在本机）。没有处理任何 run 时给 `empty_line`
+    （调用方选句：报告目录不存在是一句，不给 run 标识、列举完成而列出的 run 为零是另一句，其余为 None，不说没有）。两张表的 run_id 与
+    名字是标识列、不折断，处置与原因可折行。`cloud` 是所处理的后端，原因的句子按它选（`settle_reason_text`）。"""
     parts: list[str] = []
     if runs:
         parts.append(render_table(["run_id", "处置", "原因"],
-                                  [[r.run_id, settle_outcome_text(r), settle_reason_text(r)] for r in runs], wrap=[1, 2]))
+                                  [[r.run_id, settle_outcome_text(r), settle_reason_text(r, cloud=cloud)] for r in runs], wrap=[1, 2]))
     elif empty_line is not None:
         parts.append(empty_line)
     if staging:

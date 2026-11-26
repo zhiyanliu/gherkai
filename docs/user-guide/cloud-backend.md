@@ -38,7 +38,7 @@ stack 之外，`gherkai deploy` 还会在部署 stack 之前找到已有的或�
 
 前缀原样接在每个资源名前面，分隔符要写进前缀里：`--prefix prod-` 得到 `prod-runs`，`--prefix prod` 得到 `prodruns`。前缀至多 47 个字符，更长的前缀在生成部署模板时即被拒绝，原因见下文「deploy 与 destroy 的选项」。
 
-团队成员查结果时同样按前缀找到这套后端：`status`、`list-runs` 与 `explain` 的 `--backend`、`--report-dir`、`--prefix` 必须与提交这个 run 的 `submit` 一致，`--region` 也要指向同一个 region，否则查不到这个 run。云端后端的 `list-runs` 不读报告，不看 `--report-dir`。查询命令的用法见 [`running-and-results.md`](./running-and-results.md)。
+团队成员查结果时同样按前缀找到这套后端：`status`、`list-runs`、`explain` 与 `settle-runs` 的 `--backend`、`--report-dir`、`--prefix` 必须与提交这个 run 的 `submit` 一致，`--region` 也要指向同一个 region，否则查不到这个 run。云端后端的 `list-runs` 不读报告，不看 `--report-dir`。查询命令的用法见 [`running-and-results.md`](./running-and-results.md)。
 
 云端后端只有后台运行一种执行方式：用 `submit --backend cloud` 提交，worker 任务由后端拉起，提交者的机器不必在线（用 `--expose-local` 时除外）。`run` 只在本机后端执行，给出 `--backend cloud` 时以退出码 2 结束。下面的并发上限与[团队成员的最小权限](#团队成员需要的最小云端权限)两处都由「任务由后端拉起」这一点决定。
 
@@ -144,7 +144,7 @@ CDK 成功完成资源部署之后，命令继续执行 worker 镜像的三步�
 
 ![升级三步（部署方先升级本机、再部署后端、最后重推自定义 variant，其他成员在三步完成后升级）之间的两段降级窗口，以及每段里谁被拒、谁照常](../diagrams/cloud-backend-upgrade-windows.svg)
 
-图注：窗口一里被拦下的只有刚升级的那台部署机——它的提交、查结果、列出 run（`list-runs`）与读证据（`explain`）、推送镜像与列出镜像都会被拒绝；其他成员的 CLI 仍与后端同版本，提交前检查直接放行、不受影响。`deploy` 本身不做这项版本比对，所以第 2 步照常执行。窗口二里被拦下的是已升到新版本的提交者——自定义 variant 在新版本下还没有镜像，止于第 3 步重推完成；这段里还没升级的成员，CLI 旧于后端只被打一行提示、不拦（提交记录格式不变的升级里如此；格式变化的升级里，旧版本 CLI 提交的 run 会被后端置为 `error`，要先升级 CLI 再重新提交，见下段），而镜像标签由**提交者本机的 CLI 版本**拼出（对应上面「variant 按版本隔离」），他解析到的仍是自己那一版的镜像。窗口二只出现在默认指针指的是自定义 variant（或提交时显式选了自定义 variant）的情形——指针是 `base` 且不显式指定时，第 2 步已经把新版本的基础镜像备好了。图上只画这两段窗口的起止。
+图注：窗口一里被拦下的只有刚升级的那台部署机——它的提交、查结果、列出 run（`list-runs`）、读证据（`explain`）与把停住的 run 记为已结束（`settle-runs`）、推送镜像与列出镜像都会被拒绝；其他成员的 CLI 仍与后端同版本，提交前检查直接放行、不受影响。`deploy` 本身不做这项版本比对，所以第 2 步照常执行。窗口二里被拦下的是已升到新版本的提交者——自定义 variant 在新版本下还没有镜像，止于第 3 步重推完成；这段里还没升级的成员，CLI 旧于后端只被打一行提示、不拦（提交记录格式不变的升级里如此；格式变化的升级里，旧版本 CLI 提交的 run 会被后端置为 `error`，要先升级 CLI 再重新提交，见下段），而镜像标签由**提交者本机的 CLI 版本**拼出（对应上面「variant 按版本隔离」），他解析到的仍是自己那一版的镜像。窗口二只出现在默认指针指的是自定义 variant（或提交时显式选了自定义 variant）的情形——指针是 `base` 且不显式指定时，第 2 步已经把新版本的基础镜像备好了。图上只画这两段窗口的起止。
 
 升级 CLI 之后，本机读到格式与本机 CLI 不一致的提交记录时怎么处理，见 [`running-and-results.md`](./running-and-results.md)「命令」一节末尾的提交记录格式版本说明。云端后台自己读到不能执行的提交记录（格式与后端不一致、记录不完整）时不执行，把这个 run 与其中还没结束的 job 都记为 `error`，原因显示在 `status` 的 `message` 行里，这样的 run 没有报告；按原因升级后端或重新提交。
 
@@ -152,9 +152,11 @@ CDK 成功完成资源部署之后，命令继续执行 worker 镜像的三步�
 
 ## 团队成员需要的最小云端权限
 
-云端后端只有后台运行一种执行方式，团队成员用它提交与查看 run 需要的权限只有一级，下面先列这一级，再列 `explain`、`list-runs` 与 `doctor` 各自另需的几项。执行方式与执行后端三种组合的对照见 [`running-and-results.md`](./running-and-results.md)。
+云端后端只有后台运行一种执行方式，团队成员用它提交与查看 run 需要的权限只有一级，下面先列这一级，再列 `status --wait` 与 `settle-runs`、`explain`、`list-runs` 与 `doctor` 各自另需的几项。执行方式与执行后端三种组合的对照见 [`running-and-results.md`](./running-and-results.md)。
 
-- **`submit` + `status`**：运行记录表读写、提交前对表、桶、集群、任务定义与后端 Lambda 的只读检查、调用 `<prefix>kicker` Lambda、读 `/<prefix>backend/*` 参数、产物桶 `definitions/` 前缀上的 `s3:PutObject`（资源 `arn:aws:s3:::<prefix>artifacts/definitions/*`，每次提交都写这个 run 的 job 列表），以及 variant 解析要的只读 `ecr:DescribeImages`、`ecs:DescribeTaskDefinition` 与 `ecs:ListTaskDefinitions`；后两项只能授在全部资源（`"Resource": "*"`）上，可用 `aws:RequestedRegion` 条件限定到后端所在的区域。`ecs:ListTaskDefinitions` 只在读取任务定义 revision 返回 `ClientException`、需要核对它是否仍可用时用到。**不需要任何 ECS 写权限**，worker 任务由后端的 Lambda 拉起。
+- **`submit` + `status`**：运行记录表读写、提交前对表、桶、集群、任务定义与后端 Lambda 的只读检查、读 `/<prefix>backend/*` 参数、产物桶 `definitions/` 前缀上的 `s3:PutObject`（资源 `arn:aws:s3:::<prefix>artifacts/definitions/*`，每次提交都写这个 run 的 job 列表），以及 variant 解析要的只读 `ecr:DescribeImages`、`ecs:DescribeTaskDefinition` 与 `ecs:ListTaskDefinitions`；后两项只能授在全部资源（`"Resource": "*"`）上，可用 `aws:RequestedRegion` 条件限定到后端所在的区域。`ecs:ListTaskDefinitions` 只在读取任务定义 revision 返回 `ClientException`、需要核对它是否仍可用时用到。**不需要任何 ECS 写权限**，worker 任务由后端的 Lambda 拉起。
+
+用 `gherkai status --wait` 等待云端的 run、或用 `gherkai settle-runs --backend cloud` 时，这两条命令会把已过允许运行的时间之后再过 5 分钟仍没有结束的 run 记为已结束，另需：产物桶 `definitions/` 前缀上的 `s3:GetObject`（资源 `arn:aws:s3:::<prefix>artifacts/definitions/*`：读这个 run 的 job 列表，每次判断都要，缺它时对还没结束的 run 以退出码 2 结束、不改动它，已结束的 run 照常显示或跳过）；两个推进 Lambda（`<prefix>kicker`、`<prefix>reconciler`）上的 `lambda:GetFunction`（读它们的报告前缀、与 `--report-dir` 比对）；运行记录表上的条件写已含在上面的读写里。生成报告另需报告前缀（默认 `reports/`）下对象的 `s3:GetObject` 与 `s3:PutObject`，缺这两项时 run 照样被记为已结束，只是没有报告，说明写出原因。不给 run_id 的 `settle-runs` 另需下面 `list-runs` 的两项。这两条命令都不需要 `lambda:InvokeFunction`（它们不推进 run），也不需要桶的列举权限 `s3:ListBucket`：没有列举权限时，取一个不存在的对象得到的是拒绝访问，说明里照实写出。
 
 提交带设备目标或 `@app` 的 scope 时，另需读 `/<prefix>backend/device-farm-project` 参数（已含在上面的参数读权限里），以及产物桶 `apps/` 前缀的读、写、分段上传中止与打标签，和该前缀的列举。
 

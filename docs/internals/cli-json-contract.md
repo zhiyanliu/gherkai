@@ -119,11 +119,11 @@
 | `started_at` / `ended_at` | ISO 8601 \| 省略 | `ended_at` 只在终态出现 |
 | `high_water_mark` | int \| 省略 | 已投影的事件水位（诊断用）；仅经推进器投影写入的 run 有（`submit` 的本机后台推进与云端推进链），同步 `run` 写出的 run_state 无此键 |
 | `claim_count` | int | 这个 run 上 job 已被成功认领的次数（诊断用）；恒有，建 run 时为 0，每成功认领一个 job 加一 |
-| `message` | string \| 省略 | run 级说明：这个 run 在还有 job 没有结果时为什么结束，没有时省略。取值有三类：余下的 job 不再启动的原因，与 `run --json` 顶层的 `message` 同一组句子（「已超过允许运行的时间」由前台 `run` 写下，也由 `submit` 提交的 run 在后台推进到期时写下；fail-fast 与中断的两句只来自前台 `run`）；本机后端的 run 由 `settle-runs` 或 `status --wait` 记为已结束时写下的原因，「执行这个 run 的 gherkai 进程已退出（已记为已结束）」或「已超过允许运行的时间（已记为已结束）」，这时执行中的 job 记 `aborted`、没有启动的记 `skipped`，`jobs[].message` 是对应的那一句；`submit` 提交的 run 在后台读到不能执行的提交记录（结构版本不是后端认的、提交记录不完整、缺 worker 镜像版本）时写下的原因，这时 run 级为 `error`，还没有结束的 job 都记 `error`，`jobs[].message` 是同一句。job 级原因看 `jobs[].message` 与 `explain --json` |
+| `message` | string \| 省略 | run 级说明：这个 run 在还有 job 没有结果时为什么结束，没有时省略。取值有三类：余下的 job 不再启动的原因，与 `run --json` 顶层的 `message` 同一组句子（「已超过允许运行的时间」由前台 `run` 写下，也由 `submit` 提交的 run 在后台推进到期时写下；fail-fast 与中断的两句只来自前台 `run`）；run 由 `settle-runs` 或 `status --wait` 记为已结束时写下的原因，「执行这个 run 的 gherkai 进程已退出（已记为已结束）」（只在本机后端）或「已超过允许运行的时间（已记为已结束）」（两个后端；云端后端在允许运行的时间之后再过 5 分钟仍没有结束时自己记下的也是这一句），这时执行中的 job 记 `aborted`、没有启动的记 `skipped`，`jobs[].message` 是对应的那一句；`submit` 提交的 run 在后台读到不能执行的提交记录（结构版本不是后端认的、提交记录不完整、缺 worker 镜像版本）时写下的原因，这时 run 级为 `error`，还没有结束的 job 都记 `error`，`jobs[].message` 是同一句。job 级原因看 `jobs[].message` 与 `explain --json` |
 | `jobs[]` | array | `scope_id`、`status`（含 `pending` / `running` 前置态）、`session_id`（未建立会话时为 null，键恒在）、`claimed_at`（被认领的时刻：前台 `run` 在起 worker 之前认领，`submit` 提交的 run 在后台推进时认领；job 墙钟预算的起算点；未认领时**省略**）、`message`（没有判定明细的 job 在 run 结束时写下的说明，如「这个 run 已超过允许运行的时间，job 没有启动」；没有时**省略**，其余 job 的原因看 `explain --json`）、`result_id`（这个 job 的判定明细的标识：job 由执行结果结束时，写下它的终态的同一次写记下所用的那一份判定明细；没有判定明细的 job 与还没有结束的 job **省略**。读明细用 `explain --json`，不按它拼文件路径） |
 | `artifacts` | object | 与 `run` 同键（`run_meta` / `run_state` / `jobs_dir` / `report_index`）；是**约定落点**，不论 run 是否结束都给出，不表示落点上已有内容：报告在 run 结束之后才生成，结束之后也可能一直没有（例如报告写入失败，或 run 已记为结束、报告还没生成时中断）；判定明细在每个 job 得出结果时写入，前台 `run` 与 `submit` 提交的 run 相同，run 还没结束时已结束的 job 即已有；没有启动的 job，以及这个 run 被结束时还没有结果的 job，没有判定明细 |
 
-以退出码 2 结束时 stdout 没有输出，原因在 stderr。本机后端的 `status --wait --json` 把这个 run 记为已结束时（见 `message`），文档照常给出，stderr 不另说明（报告没有生成时 stderr 有一句原因）；记为已结束之后显示不了、以退出码 2 结束而没有文档时，stderr 那一句说明里写明本命令已把它记为已结束。
+以退出码 2 结束时 stdout 没有输出，原因在 stderr。`status --wait --json` 把这个 run 记为已结束时（见 `message`，两个后端相同），文档照常给出，stderr 不另说明（报告没有生成时 stderr 有一句原因）；记为已结束之后显示不了、以退出码 2 结束而没有文档时，stderr 那一句说明里写明本命令已把它记为已结束。
 
 ## `gherkai list-runs --json`
 
@@ -154,15 +154,18 @@
 
 ## `gherkai settle-runs [<run_id>] --json`
 
-一个对象：把执行它的 gherkai 进程已不在、或已过允许运行的时间之后再过 5 分钟仍没有结束的 run 记为已结束，逐个给出处置结果；不给 run_id 时另给出清理暂存目录的结果。`--dry-run` 只判断、不改动。**不表判定**，退出码：`0`（执行完成，含一个都没有处理与各种跳过）、`2`（给出的 run 不存在、报告目录的路径太长或路径里有一层名字太长、报告目录所在的文件系统不受支持、给出了云端后端、读写记录失败）、`130`（被 Ctrl-C 打断、还有没处理的项；收到 SIGTERM 时为 `143`；处理最后一项期间或输出期间才收到的中断不改变退出码）。读写记录失败（`2`）与被打断（`130` 或 `143`）时 stdout 同样有这一个对象，只含已处理的部分；其余以 `2` 结束的情形 stdout 为空。这个版本只处理本机后端。
+一个对象：把执行它的 gherkai 进程已不在（本机后端）、或已过允许运行的时间之后再过 5 分钟仍没有结束的 run 记为已结束，逐个给出处置结果；本机后端不给 run_id 时另给出清理暂存目录的结果。`--dry-run` 只判断、不改动。两个后端都接，各键见下表。**不表判定**，退出码：`0`（执行完成，含一个都没有处理与各种跳过）、`2`（给出的 run 不存在、报告目录的路径太长或路径里有一层名字太长、报告目录所在的文件系统不受支持、云端后端读不到数据版本或接口版本不同、云端的 run 清单索引不可用、云端的报告前缀与后端所用的不一致或读不到两个推进 Lambda 的配置、读写记录失败）、`130`（被 Ctrl-C 打断、还有没处理的项；收到 SIGTERM 时为 `143`；处理最后一项期间或输出期间才收到的中断不改变退出码）。读写记录失败、云端报告前缀比对不通过（`2`）与被打断（`130` 或 `143`）时 stdout 同样有这一个对象，只含已处理的部分；其余以 `2` 结束的情形 stdout 为空。
 
 | 键 | 类型 | 含义 |
 |---|---|---|
-| `backend` | `local` | 所查的后端，恒有；取值来源与 `list-runs` 相同 |
-| `report_dir` | string | 所查的报告目录（各层取值解析后的绝对路径；目录不存在时同样给出），与 `list-runs --json` 的 `report_dir` 同一取法 |
+| `backend` | `local` / `cloud` | 所查的后端，恒有；取值来源与 `list-runs` 相同 |
+| `report_dir` | string | 本机后端：所查的报告目录（各层取值解析后的绝对路径；目录不存在时同样给出），与 `list-runs --json` 的 `report_dir` 同一取法。云端后端：这条命令写报告所用的报告前缀，写成 `s3://<产物桶>/<报告前缀>/`；两个后端里它都是记为已结束之后报告写到的位置 |
+| `prefix` | string | 只在云端后端出现：部署前缀，与 `list-runs --json` 同一取法 |
+| `region` | string \| null | 只在云端后端出现：解析后的 region，与 `list-runs --json` 同一取法 |
+| `ddb_table` | string | 只在云端后端出现：运行状态表名，与 `list-runs --json` 同一取法 |
 | `dry_run` | bool | 恒有：这次是否只判断、不改动 |
 | `runs[]` | array | 处理过的 run，按 run_id 降序，每个 run 一项，见下；处理期间被删去的 run 不出现 |
-| `staging_dirs[]` | array \| 省略 | 只在不给 run_id 时出现：清理暂存目录的结果，按名字升序，见下；报告目录不存在时为空数组 |
+| `staging_dirs[]` | array \| 省略 | 只在本机后端、不给 run_id 时出现：清理暂存目录的结果，按名字升序，见下；报告目录不存在时为空数组。云端后端没有暂存目录，恒不带这一项 |
 
 `runs[]` 每项：
 
@@ -170,7 +173,7 @@
 |---|---|---|
 | `run_id` | string | 恒有 |
 | `outcome` | `settled` / `would_settle` / `skipped` | `settled`：已记为已结束；`would_settle`：`--dry-run` 下会记为已结束、没有改动；`skipped`：没有改动 |
-| `reason` | 见下 | 取第一条成立的：`other_version`（提交记录由别的版本的 gherkai 写出）、`unreadable`（运行状态记录读不出）、`already_finished`（已结束，含处理期间被别处先记为已结束）、`unsupported_filesystem`（run 目录所在的文件系统不受支持）、`advancer_exited`（执行它的 gherkai 进程已退出）、`past_deadline`（已过允许运行的时间之后再过 5 分钟）、`lock_held`（执行它的 gherkai 进程还在，或另一个 gherkai 命令正在处理它）、`undetermined`（无法确认执行它的进程是否还在，也还不能按时间记为已结束）。`advancer_exited` 与 `past_deadline` 的 `outcome` 是 `settled`（`--dry-run` 下 `would_settle`），其余都是 `skipped` |
+| `reason` | 见下 | 取第一条成立的：`other_version`（提交记录由别的版本的 gherkai 写出）、`unreadable`（运行状态记录读不出）、`already_finished`（已结束，含处理期间被别处先记为已结束）、`unsupported_filesystem`（run 目录所在的文件系统不受支持）、`advancer_exited`（执行它的 gherkai 进程已退出）、`past_deadline`（已过允许运行的时间之后再过 5 分钟）、`lock_held`（执行它的 gherkai 进程还在，或另一个 gherkai 命令正在处理它）、`undetermined`（本机：无法确认执行它的进程是否还在，也还不能按时间记为已结束；云端：提交记录读不出，不知道它允许运行到什么时候）、`within_deadline`（云端：还没有到允许运行的时间之后再过 5 分钟）。云端后端没有 `advancer_exited`、`lock_held` 与 `unsupported_filesystem`，`within_deadline` 只在云端出现。`advancer_exited` 与 `past_deadline` 的 `outcome` 是 `settled`（`--dry-run` 下 `would_settle`），其余都是 `skipped` |
 | `report_written` | bool \| 省略 | 只在 `outcome` 为 `settled` 时出现：报告是否生成。为 `false` 时原因写在标准错误（例如提交记录读不出，报告无从按它列出 job） |
 
 `staging_dirs[]` 每项（建立 run 时中断留下的暂存目录，名字以 `.gherkai-creating-` 开头）：

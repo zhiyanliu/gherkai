@@ -508,3 +508,22 @@ def test_settle_runs_json_keys_are_documented(tmp_path, capsys):
     for value in sorted(reasons | {"settled", "would_settle", "skipped", "removed", "would_remove", "held", "lock_unavailable",
                                    "unopenable", "remove_failed"}):
         assert f"`{value}`" in section, f"契约页 settle-runs 一节没有写出取值 {value}"
+
+
+def test_cloud_settle_runs_json_keys_are_documented():
+    """云端 settle-runs 的样例取真实的渲染器与落点函数：落点是 list-runs 的四键加 `s3://` 形态的 `report_dir`，没有 `staging_dirs`；
+    云端才出现的 `within_deadline` 同样要在契约页写出。"""
+    from datetime import datetime, timezone
+
+    from gherkai_runtime import compose, settle
+
+    location = compose.cloud_settle_location(prefix="p-", region="us-east-1", table="p-runs", bucket="p-artifacts",
+                                             report_prefix="reports")
+    readable = {"definition": settle.DefinitionRead.READABLE, "deadline": datetime(2030, 1, 1, tzinfo=timezone.utc)}
+    runs = [settle.SettleResult("r2", settle.Outcome.SETTLED, settle.Reason.PAST_DEADLINE, report_written=True, **readable),
+            settle.SettleResult("r1", settle.Outcome.SKIPPED, settle.Reason.WITHIN_DEADLINE, **readable)]
+    doc = render.settle_runs_to_dict(location, dry_run=False, runs=runs, staging=None)
+    assert set(doc) == {"backend", "prefix", "region", "ddb_table", "report_dir", "dry_run", "runs"}
+    assert doc["report_dir"] == "s3://p-artifacts/reports/"
+    _assert_documented(doc, section="settle-runs")
+    assert "`within_deadline`" in _sections()["settle-runs"]

@@ -1,7 +1,7 @@
 """run 处置（`gherkai_runtime.settle`，ADR 0054 决策六到八）。
 
-判定只在 `settle_run` 一处，两个入口共用；它依赖的锁、改名与条件写都是 mock 之外的真实行为（绿≠对），所以断言都落在真实文件与真实
-内核上：
+判定只在 `settle_run` 一处，命令行一侧的两个入口与云端的后端到期结束共用；本机依赖的锁、改名与条件写都是 mock 之外的真实行为（绿≠对），
+所以本机的断言都落在真实文件与真实内核上（云端形态的用例用 moto 的表与桶，见「云端的处置目标」一组的说明）：
 
 - **真实进程**：推进器是一个用生产代码建 run、持锁到进程退出的子进程（`_CHILD` 的 advancer），存活、被暂停、被强杀各一种；两个处置方
   同时处置、处置与推进器最后一次终态写交错，都由真实子进程在同一个文件出现时同时开始。这类用例带 `real_filesystem` 标记（子进程里没有
@@ -35,7 +35,7 @@ from gherkai_core.persist import initial_run_state
 from gherkai_core.run_status import RUN_ENDINGS
 from gherkai_core.serialize import instant_to_iso
 from gherkai_runtime import compose, settle
-from gherkai_runtime.settle import DefinitionRead, Outcome, Reason, ReportMissing
+from gherkai_runtime.settle import DefinitionRead, Outcome, Reason, RecordFailure, ReportMissing
 
 _TIMEOUT_S = 30
 _NOW = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)
@@ -354,6 +354,494 @@ def test_the_cloud_target_settles_on_the_cloud_stores(monkeypatch):
         assert any(o["Key"].endswith("index.html") for o in listed.get("Contents", []))
 
 
+# ---------- 云端的处置目标：读写记录失败的类别、jobs 对象、结束写这一步的失败与 SDK 的重发、列举（ADR 0054 决策六到八，ADR 0030 决定六）----------
+# moto 内存表与桶，先盖假凭证、再 mock，绝不连真 AWS。替身只换 boto3 句柄上的一个调用（让它抛出指定的 AWS 错误，或在两次读写之间插进
+# 另一方的写），或在 botocore 的事件上让 SDK 重发一次已生效的请求、由替身代替服务端回限流；错误码到类别的归类、处置的次序、SDK 的重试与
+# 条件写的裁定都是生产代码与真实的 botocore。真实 AWS 上没有列举权限时取不存在的键得到什么，替身照不出，列在部署之后要核的项里。
+
+_CLOUD_RID = "20261121T120002Z-000002"
+
+
+@pytest.fixture
+def cloud(monkeypatch):
+    """moto 上的 runs 表（带状态分组索引）与产物桶，加一个写入方与 `settle.cloud_target`；`run(run_id, deadline)` 用生产的建 run 入口
+    建一个两个 job 的 run，a 认领成 running。"""
+    import boto3
+    from moto import mock_aws
+
+    from gherkai_core.adapters.run_store.ddb import DynamoDBRunStore
+    from gherkai_core.adapters.run_store.jobs_object import S3JobsObjects
+    from gherkai_runtime import names
+
+    for k, v in {"AWS_ACCESS_KEY_ID": "testing", "AWS_SECRET_ACCESS_KEY": "testing", "AWS_SESSION_TOKEN": "testing",
+                 "AWS_DEFAULT_REGION": "us-east-1"}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
+    with mock_aws():
+        ddb = boto3.resource("dynamodb", region_name="us-east-1")
+        table = ddb.create_table(
+            TableName="gherkai-runs",
+            KeySchema=[{"AttributeName": "run_id", "KeyType": "HASH"}, {"AttributeName": "item_type", "KeyType": "RANGE"}],
+            AttributeDefinitions=[{"AttributeName": "run_id", "AttributeType": "S"},
+                                  {"AttributeName": "item_type", "AttributeType": "S"},
+                                  {"AttributeName": "status_group", "AttributeType": "S"}],
+            GlobalSecondaryIndexes=[{"IndexName": names.RUNS_STATUS_GROUP_GSI,
+                                     "KeySchema": [{"AttributeName": "status_group", "KeyType": "HASH"},
+                                                   {"AttributeName": "run_id", "KeyType": "RANGE"}],
+                                     "Projection": {"ProjectionType": "KEYS_ONLY"}}],
+            BillingMode="PAY_PER_REQUEST")
+        s3 = boto3.client("s3", region_name="us-east-1")
+        s3.create_bucket(Bucket="gherkai-artifacts")
+        writer = DynamoDBRunStore(table, jobs_objects=S3JobsObjects(s3, "gherkai-artifacts", names.DEFINITIONS_PREFIX))
+
+        def run(run_id: str = _CLOUD_RID, deadline: datetime = _PAST) -> None:
+            meta = RunMeta(run_id=run_id, created_at="t0", jobs=(_job("a"), _job("b")), deadline_at=instant_to_iso(deadline))
+            writer.create_run(meta, initial_run_state(meta, started_at="t0"))
+            assert writer.try_claim_job(run_id, "a", claimed_at=instant_to_iso(_NOW)) is True
+
+        def target(**kw):
+            return settle.cloud_target(table="gherkai-runs", bucket="gherkai-artifacts", report_dir="reports",
+                                       ddb_table=table, s3=s3, **kw)
+
+        def state_item(run_id: str = _CLOUD_RID) -> dict:
+            return table.get_item(Key={"run_id": run_id, "item_type": "STATE"}, ConsistentRead=True)["Item"]
+
+        def jobs_key(run_id: str = _CLOUD_RID) -> str:
+            head = table.get_item(Key={"run_id": run_id, "item_type": "META"}, ConsistentRead=True)["Item"]
+            return head["jobs_ref"].split("/", 3)[3]
+
+        yield type("Cloud", (), {"table": table, "s3": s3, "writer": writer, "run": staticmethod(run),
+                                 "target": staticmethod(target), "state_item": staticmethod(state_item),
+                                 "jobs_key": staticmethod(jobs_key)})
+
+
+def _client_error(code: str, op: str = "GetItem"):
+    from botocore.exceptions import ClientError
+
+    return ClientError({"Error": {"Code": code, "Message": code}}, op)
+
+
+def _raising_once(real, error, *, when=lambda kw: True, nth: int = 1):
+    """包住 boto3 句柄上的一个调用：第 nth 次满足 when 的调用抛 error，其余照常交给真实的调用。"""
+    seen: list = []
+
+    def call(**kw):
+        if when(kw):
+            seen.append(kw)
+            if len(seen) == nth:
+                raise error
+        return real(**kw)
+
+    return call
+
+
+def _is_state(kw) -> bool:
+    return kw["Key"]["item_type"] == "STATE"
+
+
+class _Raw:
+    """AWSResponse 的 raw：只给出整段响应体。"""
+
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+
+    def stream(self, **kw):
+        yield self._body
+
+
+def _resend_applied_update(client, *, then_throttle: bool = False) -> list:
+    """让第一次已得到 200 的 UpdateItem 被 SDK 立即再发一次（在 needs-retry 事件上要求重发，等于读超时之后的重试）。then_throttle 为真时，
+    之后的每一次尝试都由替身代替服务端回限流（before-send 上给出 400 的 ThrottlingException），重试与退避交给 SDK 自己，直到重试用尽。
+    返回记下的事件：("resent", 次数) 与每次替身回的 ("throttled", 次数)。"""
+    from botocore.awsrequest import AWSResponse
+
+    events = client.meta.events
+    seen: list = []
+
+    def resend_once(response=None, attempts=None, caught_exception=None, **kw):
+        if not seen and caught_exception is None and response is not None and response[0].status_code == 200:
+            seen.append(("resent", attempts))
+            return 0  # 不等待，立即重发
+        return None
+
+    def throttle(request=None, **kw):
+        if not seen:
+            return None
+        seen.append(("throttled", len(seen)))
+        body = json.dumps({"__type": "com.amazonaws.dynamodb.v20120810#ThrottlingException",
+                           "message": "Rate of requests exceeds the allowed throughput."}).encode()
+        return AWSResponse(request.url, 400, {"x-amzn-RequestId": "throttled", "Content-Type": "application/x-amz-json-1.0"},
+                           _Raw(body))
+
+    events.register_first("needs-retry.dynamodb.UpdateItem", resend_once)
+    if then_throttle:
+        events.register_first("before-send.dynamodb.UpdateItem", throttle)
+    return seen
+
+
+def test_a_corrupted_jobs_object_makes_the_deadline_unreadable_and_nothing_is_written(cloud):
+    """jobs 对象的内容损坏是定义违约：期限读不出，云端即 undetermined、不写（ADR 0054 决策六），不当作读写记录失败。"""
+    cloud.run()
+    cloud.s3.put_object(Bucket="gherkai-artifacts", Key=cloud.jobs_key(), Body=b"{not json")
+    before = cloud.state_item()
+    r = settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
+    assert (r.outcome, r.reason, r.definition, r.deadline) == (_SKIPPED, Reason.UNDETERMINED, DefinitionRead.MALFORMED, None)
+    assert cloud.state_item() == before
+
+
+@pytest.mark.parametrize("how", ["deleted", "access-denied"])
+def test_a_jobs_object_that_cannot_be_fetched_is_a_credentials_failure_that_may_mean_an_incomplete_record(cloud, how):
+    """用户一侧取不到 jobs 对象（键已被删去，或得到拒绝访问）：读写记录失败、类别是凭证与权限、带「jobs 对象取不到」这一项；不当作这个
+    名字下已没有 run、不当作期限读不出，记录不变（ADR 0030 决定六「jobs 对象取不到时」、ADR 0054 决策八「读写记录失败的类别」）。"""
+    cloud.run()
+    if how == "deleted":
+        cloud.s3.delete_object(Bucket="gherkai-artifacts", Key=cloud.jobs_key())
+    else:
+        cloud.s3.get_object = _raising_once(cloud.s3.get_object, _client_error("AccessDenied", "GetObject"))
+    before = cloud.state_item()
+    with pytest.raises(settle.RecordAccessFailed) as raised:
+        settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
+    failure = raised.value
+    assert failure.category is RecordFailure.CREDENTIALS and failure.jobs_object_unavailable is True
+    assert (failure.run_id, failure.write_uncertain) == (_CLOUD_RID, False)
+    assert cloud.state_item() == before
+
+
+def test_a_throttled_jobs_object_fetch_is_classified_by_its_own_error_without_the_incomplete_record_hint(cloud):
+    """取 jobs 对象时得到拒绝访问与「键不存在」之外的错误（S3 的限流）：按原错误归类为限流，不带「jobs 对象取不到」那一项。"""
+    cloud.run()
+    cloud.s3.get_object = _raising_once(cloud.s3.get_object, _client_error("SlowDown", "GetObject"))
+    with pytest.raises(settle.RecordAccessFailed) as raised:
+        settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
+    assert raised.value.category is RecordFailure.THROTTLED and raised.value.jobs_object_unavailable is False
+
+
+@pytest.mark.parametrize("how", ["deleted", "access-denied"])
+def test_a_finished_run_whose_jobs_object_cannot_be_fetched_is_already_finished(cloud, how):
+    """已结束的 run 取不到 jobs 对象（后端发现 jobs 对象缺失、以 error 变体结束它之后；或用户一侧没有列举权限、缺键得到拒绝访问）：读提交
+    记录本身的失败只在要处置时作数，照常读运行态，已结束即 already_finished（definition 为 ACCESS_FAILED、期限读不出、原失败在
+    definition_error 里），不抛读写记录失败、不写。"""
+    from gherkai_core.run_status import DEFINITION_CONTRACT_REASON
+
+    cloud.run()
+    cloud.s3.delete_object(Bucket="gherkai-artifacts", Key=cloud.jobs_key())
+    assert cloud.writer.end_run_as_error(_CLOUD_RID, DEFINITION_CONTRACT_REASON, ended_at="t") is True
+    if how == "access-denied":
+        cloud.s3.get_object = _raising_once(cloud.s3.get_object, _client_error("AccessDenied", "GetObject"))
+    before = cloud.state_item()
+    r = settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(), dry_run=False)
+    assert (r.outcome, r.reason, r.definition, r.deadline) == (_SKIPPED, Reason.ALREADY_FINISHED, DefinitionRead.ACCESS_FAILED,
+                                                                None)
+    assert isinstance(r.definition_error, settle.RecordAccessFailed) and r.definition_error.jobs_object_unavailable is True
+    assert cloud.state_item() == before
+
+
+def test_a_definition_failure_is_still_raised_when_the_state_cannot_be_read_either(cloud):
+    """读提交记录失败（jobs 对象已被删去）之后读运行态同样失败（被限流）：分不出 run 是否已结束，抛的是读提交记录的那个失败；运行态
+    不存在时按这个名字下已没有 run 处理。"""
+    cloud.run()
+    cloud.s3.delete_object(Bucket="gherkai-artifacts", Key=cloud.jobs_key())
+    cloud.table.get_item = _raising_once(cloud.table.get_item, _client_error("ThrottlingException"),
+                                         when=lambda kw: kw["Key"]["item_type"] == "STATE")
+    with pytest.raises(settle.RecordAccessFailed) as raised:
+        settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(), dry_run=False)
+    assert (raised.value.category, raised.value.jobs_object_unavailable) == (RecordFailure.CREDENTIALS, True)
+    cloud.table.delete_item(Key={"run_id": _CLOUD_RID, "item_type": "STATE"})
+    with pytest.raises(settle.RunGone):
+        settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(), dry_run=False)
+
+
+def test_an_end_write_resent_by_the_sdk_after_it_took_effect_is_already_finished_without_a_report(cloud):
+    """结束写第一次其实已经写成、客户端没有拿到响应，SDK 自动重发同一个条件写：重发被写入序号的条件挡下，adapter 重读到终态、返回未写成，
+    处置按 run 已被别处结束给出 already_finished，这一方不生成报告。这是已接受的代价（ADR 0034 机制三「run 级状态只进不退」条④的
+    「代价」），与推进器一侧同一口径：不凭重读到的结束时刻另认这次写是本方的。记录里是本次写下的内容，说明这次写确已生效。"""
+    cloud.run()
+    seen = _resend_applied_update(cloud.table.meta.client)
+    r = settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
+    assert seen == [("resent", 1)], "第一次结束写没有被重发，断言会空转"
+    assert (r.outcome, r.reason, r.report_written) == (_SKIPPED, Reason.ALREADY_FINISHED, None)
+    state = cloud.writer.load_run_state(_CLOUD_RID)
+    assert (state.status, state.ended_at, state.message) == (Status.ABORTED, instant_to_iso(_NOW), _OVERDUE["run"])
+    listed = cloud.s3.list_objects_v2(Bucket="gherkai-artifacts", Prefix=f"reports/{_CLOUD_RID}/")
+    assert not any(o["Key"].endswith("index.html") for o in listed.get("Contents", []))
+
+
+def test_an_end_write_that_took_effect_then_was_throttled_on_every_resend_is_uncertain(cloud, monkeypatch):
+    """结束写第一次已经生效，SDK 重发之后每一次都被限流，直到重试用尽：最后抛出的是带响应的限流错误，而写其实已经写成。读写记录失败的
+    类别是限流，写成与否不确定（失败出在结束写这一步），不能凭最后一次尝试的结果说没有写成（ADR 0054 决策八「读写记录失败的类别」）。"""
+    import time
+
+    cloud.run()
+    monkeypatch.setattr(time, "sleep", lambda s: None)  # SDK 重试之间的退避
+    seen = _resend_applied_update(cloud.table.meta.client, then_throttle=True)
+    with pytest.raises(settle.RecordAccessFailed) as raised:
+        settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
+    assert seen[0] == ("resent", 1) and len(seen) > 2, "没有出现「生效、重发、限流到重试用尽」这一先后，断言会空转"
+    assert (raised.value.category, raised.value.write_uncertain) == (RecordFailure.THROTTLED, True)
+    state = cloud.writer.load_run_state(_CLOUD_RID)
+    assert (state.status, state.ended_at) == (Status.ABORTED, instant_to_iso(_NOW))
+
+
+def test_a_botocore_error_that_is_a_value_error_is_a_record_failure_not_a_malformed_definition(cloud):
+    """读提交记录时得到继承 ValueError 的 botocore 异常（这里是 UnknownEndpointError）：是读取本身的失败，不归为定义违约、不当作期限
+    读不出（ADR 0054 决策六）。"""
+    from botocore.exceptions import UnknownEndpointError
+
+    cloud.run()
+    assert issubclass(UnknownEndpointError, ValueError)
+    cloud.table.get_item = _raising_once(cloud.table.get_item, UnknownEndpointError(service_name="dynamodb", region_name="x"),
+                                         when=lambda kw: kw["Key"]["item_type"] == "META")
+    with pytest.raises(settle.RecordAccessFailed) as raised:
+        settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
+    assert raised.value.category is RecordFailure.OTHER
+
+
+def _aws_error(name: str, op: str = "UpdateItem"):
+    from botocore import exceptions as bx
+
+    return {"read-timeout": lambda: bx.ReadTimeoutError(endpoint_url="https://dynamodb"),
+            "connection-closed": lambda: bx.ConnectionClosedError(endpoint_url="https://dynamodb"),
+            "cannot-connect": lambda: bx.EndpointConnectionError(endpoint_url="https://dynamodb"),
+            "credential-refresh": lambda: bx.CredentialRetrievalError(provider="sso", error_msg="expired"),
+            "throttled": lambda: _client_error("ProvisionedThroughputExceededException", op),
+            "denied": lambda: _client_error("AccessDeniedException", op),
+            "no-credentials": lambda: bx.NoCredentialsError(),
+            "invalid-parameter": lambda: bx.ParamValidationError(report="bad"),
+            "missing-table": lambda: _client_error("ResourceNotFoundException", op),
+            "internal": lambda: _client_error("InternalServerError", op)}[name]()
+
+
+_CATEGORY = {"read-timeout": RecordFailure.OTHER, "connection-closed": RecordFailure.OTHER, "cannot-connect": RecordFailure.OTHER,
+             "credential-refresh": RecordFailure.CREDENTIALS, "throttled": RecordFailure.THROTTLED,
+             "denied": RecordFailure.CREDENTIALS, "no-credentials": RecordFailure.CREDENTIALS,
+             "invalid-parameter": RecordFailure.OTHER, "missing-table": RecordFailure.RESOURCE_MISSING,
+             "internal": RecordFailure.OTHER}
+
+
+@pytest.mark.parametrize("error", list(_CATEGORY))
+def test_any_failure_of_the_end_write_itself_is_uncertain(cloud, error):
+    """结束写的条件写失败，不论类别、不论有没有收到响应、是不是在发出请求之前就失败：写成与否不确定（ADR 0054 决策八「读写记录失败的
+    类别」：SDK 会自动重发，最后抛出的异常不代表此前每一次尝试的结果，判据只看失败是不是出在结束写这一步）。记录没有被改动（替身在发出之前
+    就抛出），类别照原错误归类。"""
+    cloud.run()
+    before = cloud.state_item()
+    cloud.table.update_item = _raising_once(cloud.table.update_item, _aws_error(error))
+    with pytest.raises(settle.RecordAccessFailed) as raised:
+        settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
+    assert (raised.value.category, raised.value.write_uncertain) == (_CATEGORY[error], True)
+    assert cloud.state_item() == before
+
+
+def test_an_end_write_contended_until_its_retries_run_out_is_uncertain(cloud, monkeypatch):
+    """结束写的条件写每一次都被读与写之间落下的别的写挡下（每次 UpdateItem 之前插进一次使写入序号加一的写），重读再算的次数用尽：类别是
+    写入竞争，写成与否同样不确定。"""
+    import time
+
+    from gherkai_core.adapters.run_store import ddb
+
+    cloud.run()
+    real_update = cloud.table.update_item
+
+    def update_item(**kw):
+        real_update(Key={"run_id": _CLOUD_RID, "item_type": "STATE"}, UpdateExpression="ADD #ws :one",
+                    ExpressionAttributeNames={"#ws": ddb._WRITE_SEQ_ATTR}, ExpressionAttributeValues={":one": 1})
+        return real_update(**kw)
+
+    cloud.table.update_item = update_item
+    monkeypatch.setattr(time, "sleep", lambda s: None)  # adapter 重读之前的退避
+    with pytest.raises(settle.RecordAccessFailed) as raised:
+        settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
+    assert (raised.value.category, raised.value.write_uncertain) == (RecordFailure.CONTENDED, True)
+    assert cloud.writer.load_run_state(_CLOUD_RID).status is Status.RUNNING
+
+
+@pytest.mark.parametrize("where", ["read-inside-the-end-write", "reread-after-it-was-not-written"])
+def test_a_read_failure_within_the_end_write_step_is_uncertain(cloud, monkeypatch, where):
+    """结束写这一步里的读同样算在这一步之内，不按它是读还是写细分：adapter 在条件写之前读运行态的那一次（第 2 次读 STATE，第 1 次是
+    处置读运行态那一步），与结束写写不成之后分辨原因的那一次重读（另一方先在条件写之前结束了它；第 4 次读 STATE：处置、adapter 写之前、
+    adapter 被条件挡下之后、处置分辨原因）。两者被限流都是写成与否不确定。"""
+    import time
+
+    import boto3
+
+    from gherkai_core.adapters.run_store.ddb import DynamoDBRunStore
+
+    cloud.run()
+    if where == "reread-after-it-was-not-written":
+        # 另一方用自己的句柄写，它的读不计入下面对 STATE 的计数
+        rival = DynamoDBRunStore(boto3.resource("dynamodb", region_name="us-east-1").Table("gherkai-runs"))
+        real_update = cloud.table.update_item
+
+        def update_item(**kw):
+            cloud.table.update_item = real_update
+            assert rival.end_run(_CLOUD_RID, RUN_ENDINGS["settle-advancer-exited"], ended_at="elsewhere") is True
+            return real_update(**kw)
+
+        cloud.table.update_item = update_item
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    nth = 2 if where == "read-inside-the-end-write" else 4
+    cloud.table.get_item = _raising_once(cloud.table.get_item, _aws_error("throttled", "GetItem"), when=_is_state, nth=nth)
+    with pytest.raises(settle.RecordAccessFailed) as raised:
+        settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
+    assert (raised.value.category, raised.value.write_uncertain) == (RecordFailure.THROTTLED, True)
+
+
+@pytest.mark.parametrize("step, error", [
+    ("head", "denied"), ("head", "throttled"), ("head", "read-timeout"),
+    ("jobs-object", "denied"), ("jobs-object", "internal"),
+    ("state", "throttled"), ("state", "read-timeout"), ("state", "missing-table"),
+])
+def test_a_failure_before_the_end_write_leaves_the_record_unchanged_and_certain(cloud, step, error):
+    """失败出在结束写之前的各步（读提交记录的头、取 jobs 对象、读运行态，都只读）：写成与否没有不确定，这个 run 没有被本次处置改动。"""
+    cloud.run()
+    before = cloud.state_item()
+    if step == "jobs-object":
+        cloud.s3.get_object = _raising_once(cloud.s3.get_object, _aws_error(error, "GetObject"))
+    else:
+        when = (lambda kw: kw["Key"]["item_type"] == "META") if step == "head" else _is_state
+        cloud.table.get_item = _raising_once(cloud.table.get_item, _aws_error(error, "GetItem"), when=when)
+    with pytest.raises(settle.RecordAccessFailed) as raised:
+        settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(), dry_run=False)
+    assert raised.value.write_uncertain is False
+    assert cloud.state_item() == before
+
+
+def test_a_run_ended_elsewhere_between_the_read_and_the_cloud_end_write_is_already_finished(cloud):
+    """读运行态之后、结束写的条件写之前，另一方先结束了它（在条件写发出之前插进另一方的结束写）：条件写被写入序号挡下，重读到已结束即
+    already_finished，记录是先写成的那一方的，这一方不生成报告。"""
+    cloud.run()
+    real_update = cloud.table.update_item
+    interposed: list = []
+
+    def update_item(**kw):
+        if not interposed:
+            interposed.append(True)
+            assert cloud.writer.end_run(_CLOUD_RID, RUN_ENDINGS["settle-advancer-exited"], ended_at="elsewhere") is True
+        return real_update(**kw)
+
+    cloud.table.update_item = update_item
+    r = settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
+    assert (r.outcome, r.reason, r.report_written) == (_SKIPPED, Reason.ALREADY_FINISHED, None)
+    state = cloud.writer.load_run_state(_CLOUD_RID)
+    assert (state.ended_at, state.message) == ("elsewhere", RUN_ENDINGS["settle-advancer-exited"].run_message)
+    listed = cloud.s3.list_objects_v2(Bucket="gherkai-artifacts", Prefix=f"reports/{_CLOUD_RID}/")
+    assert not any(o["Key"].endswith("index.html") for o in listed.get("Contents", []))
+
+
+def test_a_report_that_cannot_be_read_or_written_on_the_cloud_is_an_access_failure(cloud):
+    """云端处置写成之后写报告得到拒绝访问：处置照样写成，报告没有生成、类别是读写失败并带上原错误（与 explain 对同一情形的说法一样指向
+    产物桶里对象的读写权限），不是「别的异常」（ADR 0054 决策七「报告」）。"""
+    cloud.run()
+    cloud.s3.put_object = _raising_once(cloud.s3.put_object, _client_error("AccessDenied", "PutObject"),
+                                        when=lambda kw: kw["Key"].startswith("reports/"))
+    r = settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW, _NOW), dry_run=False)
+    assert (r.outcome, r.reason, r.report_written) == (_SETTLED, Reason.PAST_DEADLINE, False)
+    assert r.report_missing.kind is ReportMissing.ACCESS_FAILED and "AccessDenied" in r.report_missing.detail
+    assert "产物桶" in r.report_missing.detail
+    assert cloud.writer.load_run_state(_CLOUD_RID).status is Status.ABORTED
+
+
+def test_the_cloud_target_lists_only_when_asked_and_checks_the_index_first(cloud):
+    """`cloud_target(listing=True)` 装配时先过索引就绪检查、之后能列举；不带它的目标调列举即报装配缺失（ADR 0054 决策八「settle-runs」
+    一条）。索引缺失时装配即抛 `RunListIndexUnavailable`、不列举。"""
+    cloud.run("20261121T120001Z-000001", deadline=_FAR)
+    cloud.run("20261121T120002Z-000002")
+    assert settle.unfinished_run_ids(cloud.target(listing=True)) == ["20261121T120002Z-000002", "20261121T120001Z-000001"]
+    with pytest.raises(RuntimeError, match="list_index_name"):
+        cloud.target().run_store.list_runs([Status.PENDING], limit=None)
+
+    real_describe = cloud.table.meta.client.describe_table
+
+    def without_index(**kw):
+        desc = real_describe(**kw)
+        desc["Table"].pop("GlobalSecondaryIndexes", None)
+        return desc
+
+    cloud.table.meta.client.describe_table = without_index
+    with pytest.raises(compose.RunListIndexUnavailable):
+        cloud.target(listing=True)
+
+
+class _ListedStore:
+    """列举时给出指定行的 RunStore 替身（只有 list_runs）：云端的状态分组索引是最终一致的，读回的状态可能已是终态。"""
+
+    def __init__(self, rows=None, error=None) -> None:
+        self.rows, self.error = rows or [], error
+
+    def list_runs(self, statuses, *, limit):
+        if self.error is not None:
+            raise self.error
+        return self.rows
+
+
+def test_the_runs_to_settle_leave_out_listed_runs_that_read_back_finished():
+    """经未结束的分组列出、读回已结束的行（索引滞后）不在要处置的 run 里；读回未结束的与运行态读不出的照常在其中，次序照列举的次序。"""
+    from gherkai_core.model import RunListing, RunState
+
+    def row(run_id, status):
+        state = None if status is None else RunState(run_id=run_id, status=status, jobs={})
+        return RunListing(run_id=run_id, state=state, detached=True, header=None)
+
+    rows = [row("r4", Status.RUNNING), row("r3", Status.PASSED), row("r2", None), row("r1", Status.PENDING),
+            row("r0", Status.ABORTED)]
+    target = settle.SettleTarget(run_store=_ListedStore(rows), result_store=None, report_store=None, run_dirs=None)
+    assert settle.unfinished_run_ids(target) == ["r4", "r2", "r1"]
+
+
+def test_a_listing_that_cannot_be_read_in_full_is_a_record_failure():
+    """列举时批量读回重试耗尽（`RunListingIncomplete`）与表不存在（ResourceNotFoundException）：包成读写记录失败，各是列举没有读完与
+    表或索引不存在，不带 run 标识。"""
+    from gherkai_core.adapters.run_store.ddb import RunListingIncomplete
+
+    for error, category in ((RunListingIncomplete("gherkai-runs", 3, 5), RecordFailure.LISTING_INCOMPLETE),
+                            (_client_error("ResourceNotFoundException", "Query"), RecordFailure.RESOURCE_MISSING)):
+        target = settle.SettleTarget(run_store=_ListedStore(error=error), result_store=None, report_store=None, run_dirs=None)
+        with pytest.raises(settle.RecordAccessFailed) as raised:
+            settle.unfinished_run_ids(target)
+        assert (raised.value.category, raised.value.run_id, raised.value.error) == (category, None, error)
+
+
+def _record_errors():
+    """读写记录本身的各种错误与期望的类别（ADR 0054 决策八「读写记录失败的类别」，期望照 ADR 手写）。"""
+    from botocore import exceptions as bx
+
+    from gherkai_core.adapters.run_store.ddb import RunListingIncomplete, RunStateWriteContended
+
+    return [
+        (PermissionError(errno.EACCES, "denied"), RecordFailure.CREDENTIALS),
+        (OSError(errno.EIO, "io"), RecordFailure.OTHER),
+        (_client_error("AccessDeniedException"), RecordFailure.CREDENTIALS),
+        (_client_error("AccessDenied", "GetObject"), RecordFailure.CREDENTIALS),
+        (_client_error("UnrecognizedClientException"), RecordFailure.CREDENTIALS),
+        (_client_error("ExpiredTokenException"), RecordFailure.CREDENTIALS),
+        (_client_error("ExpiredToken", "GetObject"), RecordFailure.CREDENTIALS),
+        (bx.NoCredentialsError(), RecordFailure.CREDENTIALS),
+        (RunStateWriteContended("gherkai-runs", "r", 11), RecordFailure.CONTENDED),
+        (_client_error("ThrottlingException"), RecordFailure.THROTTLED),
+        (_client_error("ProvisionedThroughputExceededException"), RecordFailure.THROTTLED),
+        (_client_error("RequestLimitExceeded"), RecordFailure.THROTTLED),
+        (RunListingIncomplete("gherkai-runs", 1, 5), RecordFailure.LISTING_INCOMPLETE),
+        (_client_error("ResourceNotFoundException"), RecordFailure.RESOURCE_MISSING),
+        (bx.EndpointConnectionError(endpoint_url="https://x"), RecordFailure.OTHER),
+        (bx.ReadTimeoutError(endpoint_url="https://x"), RecordFailure.OTHER),
+        (_client_error("InternalServerError"), RecordFailure.OTHER),
+    ]
+
+
+@pytest.mark.parametrize("error, category", _record_errors(), ids=lambda v: type(v).__name__ if isinstance(v, Exception) else v.value)
+def test_each_record_error_maps_to_its_category(error, category):
+    failure = settle.record_access_failure(error, run_id="r")
+    assert (failure.category, failure.error, failure.run_id, failure.jobs_object_unavailable) == (category, error, "r", False)
+    assert failure.write_uncertain is False  # 不是结束写这一步
+    ending = settle.record_access_failure(error, run_id="r", ending=True)
+    assert (ending.category, ending.write_uncertain) == (category, True)  # 结束写这一步：不随类别变
+
+
+@pytest.mark.parametrize("error", [ValueError("内容坏了"), KeyError("jobs"), RuntimeError("装配缺失")])
+def test_errors_that_are_not_record_access_are_left_to_the_caller(error):
+    assert settle.record_access_failure(error) is None
+
+
 # ---------- 这个名字下已没有 run：读运行态之后任一步遇到「不存在」（ADR 0054 决策八「处置的次序」）----------
 
 
@@ -499,18 +987,75 @@ def test_finished_and_unreadable_runs_are_decided_without_opening_the_run_dir(tm
 
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root 不受目录权限限制")
 def test_a_run_dir_that_cannot_be_opened_is_a_record_access_failure(tmp_path, lock_holder):
-    """run 目录打开得到「不存在」之外的失败（这里是没有读权限，运行态照样读得出）：原样抛出 OSError，不当作锁不可用、不按期限写，
-    记录逐字节不变（ADR 0054 决策三「结果的判读」）。"""
+    """run 目录打开得到「不存在」之外的失败（这里是没有读权限，运行态照样读得出）：读写记录失败（`RecordAccessFailed`），类别是凭证与
+    权限、原异常是那个 PermissionError、写成与否没有不确定；不当作锁不可用、不按期限写，记录逐字节不变（ADR 0054 决策三「结果的判读」、
+    决策八「读写记录失败的类别」）。"""
     root = tmp_path / "reports"
     _make_run(root, lock_holder, deadline=_PAST)
     lock_holder.close_all()
     before = _state_bytes(root)
     os.chmod(root / _RID, 0o300)
     try:
-        with pytest.raises(PermissionError):
+        with pytest.raises(settle.RecordAccessFailed) as raised:
             settle.settle_run(settle.local_target(root), _RID, clock=_fixed_clock(_NOW), dry_run=False)
     finally:
         os.chmod(root / _RID, 0o700)
+    failure = raised.value
+    assert failure.category is RecordFailure.CREDENTIALS and isinstance(failure.error, PermissionError)
+    assert failure.__cause__ is failure.error and failure.run_id == _RID
+    assert (failure.write_uncertain, failure.jobs_object_unavailable) == (False, False)
+    assert _state_bytes(root) == before
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root 不受文件权限限制")
+@pytest.mark.parametrize("finished", [True, False], ids=["finished", "unfinished"])
+def test_a_definition_that_cannot_be_read_only_counts_when_the_run_is_unfinished(tmp_path, lock_holder, finished):
+    """提交记录读不了（`run_meta.json` 没有读权限）：已结束的 run 照常给出 already_finished（definition 为 ACCESS_FAILED），不打开 run
+    目录；未结束的抛读写记录失败（凭证与权限），记录逐字节不变。"""
+    root = tmp_path / "reports"
+    store = _make_run(root, lock_holder, deadline=_PAST, claim=())
+    lock_holder.close_all()
+    if finished:
+        assert store.end_run(_RID, RUN_ENDINGS["interrupt"], ended_at="t") is True
+    before = _state_bytes(root)
+    target = settle.local_target(root)
+    dirs = _InterposedDirs(target.run_dirs)
+    target = replace(target, run_dirs=dirs)
+    meta_file = root / _RID / "run_meta.json"
+    meta_file.chmod(0o000)
+    try:
+        if finished:
+            r = settle.settle_run(target, _RID, clock=_fixed_clock(), dry_run=False)
+            assert (r.outcome, r.reason, r.definition) == (_SKIPPED, Reason.ALREADY_FINISHED, DefinitionRead.ACCESS_FAILED)
+            assert isinstance(r.definition_error.error, PermissionError)
+        else:
+            with pytest.raises(settle.RecordAccessFailed) as raised:
+                settle.settle_run(target, _RID, clock=_fixed_clock(), dry_run=False)
+            assert raised.value.category is RecordFailure.CREDENTIALS
+    finally:
+        meta_file.chmod(0o644)
+    assert dirs.probed == 0 and _state_bytes(root) == before
+
+
+@pytest.mark.parametrize("error, category", [(errno.EIO, RecordFailure.OTHER), (errno.EACCES, RecordFailure.CREDENTIALS)],
+                         ids=["eio", "eacces"])
+def test_a_local_end_write_that_fails_is_uncertain(tmp_path, monkeypatch, lock_holder, error, category):
+    """本机结束写得到「不存在」之外的系统错误（建原子写的临时文件时 EIO 或 EACCES）：读写记录失败，类别照原错误归类；失败出在结束写这一步，
+    与云端同一判据，写成与否不确定（ADR 0054 决策八「读写记录失败的类别」）。记录没有被改动（替身在建临时文件时就抛出）。"""
+    import tempfile
+
+    root = tmp_path / "reports"
+    _make_run(root, lock_holder)
+    lock_holder.close_all()
+    before = _state_bytes(root)
+
+    def mkstemp(*args, **kwargs):
+        raise (PermissionError if error == errno.EACCES else OSError)(error, os.strerror(error))
+
+    monkeypatch.setattr(tempfile, "mkstemp", mkstemp)
+    with pytest.raises(settle.RecordAccessFailed) as raised:
+        settle.settle_run(settle.local_target(root), _RID, clock=_fixed_clock(_NOW), dry_run=False)
+    assert (raised.value.category, raised.value.write_uncertain) == (category, True)
     assert _state_bytes(root) == before
 
 

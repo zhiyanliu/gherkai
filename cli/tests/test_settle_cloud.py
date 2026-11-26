@@ -1,0 +1,938 @@
+"""云端后端上的两个处置入口在命令行一侧的测试：`settle-runs --backend cloud` 与等待中的 `status --wait --backend cloud`（ADR 0054
+决策六到八，退出码见 ADR 0031 决定五）。判定与动作在 runtime 的 settle 模块，归类与各种读写失败在 runtime/tests；这里核的是两个入口
+怎样调用它（云端第一次处置只判定、报告前缀比对的时机与次数）、输出、各句说明与退出码。
+
+证据边界：runs 表与产物桶是 moto 的内存实现（先盖假凭证、再 mock，绝不连真 AWS），建 run 走生产的 `DynamoDBRunStore.create_run`，处置、
+列举、索引就绪检查与报告都经生产代码读写它们。替身只有三处：两个推进 Lambda 的 GetFunction（`_FakeLambda`：返回配置好的环境变量，
+或抛指定的错误，并记下调用；用到 GetFunction 之外的任何操作即令用例失败，这个失败吞不掉，所以处置方调用 kicker 不会被照不出）、云端
+后端接口版本的比对（读戳与判定放行，它自己的判据在 runtime 的 compose 测试里），以及墙钟（`compose.now`）。真实 AWS 上受限角色得到的
+错误码、读量与时延不在这里，列在部署之后要核的项里。
+"""
+from __future__ import annotations
+
+import json
+import signal
+import time
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+import gherkai_cli.__main__ as m
+from gherkai_core.model import Job, RunMeta, Scenario, Status, Step
+from gherkai_core.persist import initial_run_state
+from gherkai_core.run_status import RUN_ENDINGS
+from gherkai_core.serialize import instant_to_iso
+from gherkai_runtime import compose, names, settle
+
+NOW = datetime(2030, 1, 1, 12, 0, tzinfo=timezone.utc)
+PAST = NOW - timedelta(seconds=301)      # 已过期限加 300 秒
+WITHIN = NOW - timedelta(seconds=100)    # 已过期限、还没过期限加 300 秒
+FUTURE = NOW + timedelta(days=1)
+TABLE, BUCKET, PREFIX = "gherkai-runs", "gherkai-artifacts", "gherkai-"
+KICKER, RECONCILER = "gherkai-kicker", "gherkai-reconciler"
+CLOUD = ["--backend", "cloud", "--region", "us-east-1"]
+
+
+class _FakeLambda:
+    """两个推进 Lambda 的 GetFunction 替身：`env` 是各函数的环境变量（不在其中的函数不存在）；`error` 给出时每次调用都抛它。取
+    GetFunction 之外的任何操作（如 invoke）即 `pytest.fail`：它的异常不是 Exception 的子类，被调用方的 `except Exception` 吞不掉。"""
+
+    def __init__(self, env=None, error=None) -> None:
+        self.env = {KICKER: {}, RECONCILER: {}} if env is None else env
+        self.error = error
+        self.calls: list[str] = []
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        pytest.fail(f"处置方只读推进 Lambda 的配置，不应用到 Lambda 的 {name}")
+
+    def get_function(self, FunctionName):
+        from botocore.exceptions import ClientError
+
+        self.calls.append(FunctionName)
+        if self.error is not None:
+            raise self.error
+        if FunctionName not in self.env:
+            raise ClientError({"Error": {"Code": "ResourceNotFoundException", "Message": "Function not found"}}, "GetFunction")
+        return {"Configuration": {"FunctionName": FunctionName, "Environment": {"Variables": dict(self.env[FunctionName])}}}
+
+
+def _job(sid: str) -> Job:
+    return Job(scope_id=sid, scope_name=sid, engine="midscene", timeout_s=300.0,
+               scenarios=(Scenario(id=f"{sid}:1", name="sc", steps=(Step(0, "Given", "x"),)),))
+
+
+@pytest.fixture
+def cloud(monkeypatch):
+    """moto 上的 runs 表（带状态分组索引）与产物桶、两个推进 Lambda 的替身、放行的版本比对与可调的墙钟。"""
+    import boto3
+    from moto import mock_aws
+
+    from gherkai_core.adapters.run_store.ddb import DynamoDBRunStore
+    from gherkai_core.adapters.run_store.jobs_object import S3JobsObjects
+
+    for k, v in {"AWS_ACCESS_KEY_ID": "testing", "AWS_SECRET_ACCESS_KEY": "testing", "AWS_SESSION_TOKEN": "testing",
+                 "AWS_DEFAULT_REGION": "us-east-1"}.items():
+        monkeypatch.setenv(k, v)
+    for k in ("AWS_ENDPOINT_URL", "AWS_DDB_TABLE", "AWS_S3_BUCKET", "AWS_RESOURCE_PREFIX", "AWS_PROFILE"):
+        monkeypatch.delenv(k, raising=False)
+    with mock_aws():
+        ddb = boto3.resource("dynamodb", region_name="us-east-1")
+        table = ddb.create_table(
+            TableName=TABLE,
+            KeySchema=[{"AttributeName": "run_id", "KeyType": "HASH"}, {"AttributeName": "item_type", "KeyType": "RANGE"}],
+            AttributeDefinitions=[{"AttributeName": "run_id", "AttributeType": "S"},
+                                  {"AttributeName": "item_type", "AttributeType": "S"},
+                                  {"AttributeName": "status_group", "AttributeType": "S"}],
+            GlobalSecondaryIndexes=[{"IndexName": names.RUNS_STATUS_GROUP_GSI,
+                                     "KeySchema": [{"AttributeName": "status_group", "KeyType": "HASH"},
+                                                   {"AttributeName": "run_id", "KeyType": "RANGE"}],
+                                     "Projection": {"ProjectionType": "KEYS_ONLY"}}],
+            BillingMode="PAY_PER_REQUEST")
+        s3 = boto3.client("s3", region_name="us-east-1")
+        s3.create_bucket(Bucket=BUCKET)
+        writer = DynamoDBRunStore(table, jobs_objects=S3JobsObjects(s3, BUCKET, names.DEFINITIONS_PREFIX))
+        clock = {"now": NOW}
+        lam = _FakeLambda()
+        monkeypatch.setattr(compose, "_make_lambda_client", lambda *, region, profile: lam)
+        monkeypatch.setattr(compose, "read_backend_version", lambda **kw: "<stub 版本戳>")
+        monkeypatch.setattr(compose, "check_version_skew", lambda *a, **kw: ("ok", ""))
+        monkeypatch.setattr(compose, "now", lambda: clock["now"])
+
+        class Cloud:
+            pass
+
+        c = Cloud()
+        c.table, c.s3, c.writer, c.clock, c.lam = table, s3, writer, clock, lam
+
+        def run(run_id: str, deadline: datetime = PAST, *, claim=("a",)) -> None:
+            meta = RunMeta(run_id=run_id, created_at="t0", jobs=(_job("a"), _job("b")), deadline_at=instant_to_iso(deadline))
+            writer.create_run(meta, initial_run_state(meta, started_at="t0"))
+            for sid in claim:
+                assert writer.try_claim_job(run_id, sid, claimed_at=instant_to_iso(NOW)) is True
+
+        def item(run_id: str, kind: str = "STATE"):
+            return table.get_item(Key={"run_id": run_id, "item_type": kind}, ConsistentRead=True).get("Item")
+
+        def jobs_key(run_id: str) -> str:
+            return item(run_id, "META")["jobs_ref"].split("/", 3)[3]
+
+        def reports(run_id: str) -> list[str]:
+            listed = s3.list_objects_v2(Bucket=BUCKET, Prefix=f"reports/{run_id}/")
+            return [o["Key"] for o in listed.get("Contents", [])]
+
+        c.run, c.item, c.jobs_key, c.reports = run, item, jobs_key, reports
+        yield c
+
+
+def _main(capsys, *argv) -> tuple[int, str, str]:
+    rc = m.main(list(argv))
+    cap = capsys.readouterr()
+    return rc, cap.out, cap.err
+
+
+def _spy_settles(monkeypatch) -> list:
+    """记下每次处置的 (run_id, dry_run)，真实的 `settle.settle_run` 照常执行。"""
+    real = settle.settle_run
+    calls: list = []
+
+    def settle_run(target, run_id, *, clock, dry_run):
+        calls.append((run_id, dry_run))
+        return real(target, run_id, clock=clock, dry_run=dry_run)
+
+    monkeypatch.setattr(settle, "settle_run", settle_run)
+    return calls
+
+
+def _no_sleep(monkeypatch, on_poll=None) -> list:
+    """等待间隔里的 sleep 不真等：每一小段都不超过 0.2 秒，凑满一个云端轮询间隔记一次，第 n 个间隔凑满时执行 on_poll(n)。"""
+    polls: list = []
+    slices: list = []
+
+    def sleep(s):
+        assert 0 < s <= 0.2, s
+        slices.append(s)
+        if round(sum(slices), 6) >= m._CLOUD_WAIT_POLL_S:
+            polls.append(round(sum(slices), 6))
+            slices.clear()
+            if on_poll is not None:
+                on_poll(len(polls))
+
+    monkeypatch.setattr(time, "sleep", sleep)
+    return polls
+
+
+# ---- settle-runs --backend cloud ----
+
+R1, R2, R3, R4, R5 = (f"20300101T00000{i}Z-aaaaaa" for i in range(1, 6))
+
+
+def test_cloud_settle_runs_settles_past_the_overdue_time_and_skips_the_rest(cloud, capsys, monkeypatch):
+    """一个云端后端里：已过期限加 300 秒的（处置，执行中的 job 记 aborted、没有启动的记 skipped，报告写在报告前缀下）、期限之内的
+    （within_deadline）、运行态读不出的（unreadable，说明请部署方核对这条记录）、提交记录读不出的（undetermined）与已结束的（不列出）。
+    --json 的落点在 list-runs 的四键之外带 `s3://` 形态的 report_dir、没有 staging_dirs；报告前缀只比对一次（两个推进 Lambda 各一次
+    GetFunction），比对之前的处置只判定、不写；退出码 0。"""
+    cloud.run(R5, PAST)
+    cloud.run(R4, FUTURE)
+    cloud.run(R3, PAST)
+    cloud.table.update_item(Key={"run_id": R3, "item_type": "STATE"}, UpdateExpression="SET #j = :v",
+                            ExpressionAttributeNames={"#j": "jobs"}, ExpressionAttributeValues={":v": "坏了"})
+    cloud.run(R2, PAST)
+    cloud.table.update_item(Key={"run_id": R2, "item_type": "META"}, UpdateExpression="SET meta_json = :v",
+                            ExpressionAttributeValues={":v": "{"})
+    cloud.run(R1, PAST, claim=())
+    assert cloud.writer.end_run(R1, RUN_ENDINGS["interrupt"], ended_at="t") is True
+    skipped_before = {rid: cloud.item(rid) for rid in (R4, R3, R2)}
+    settles = _spy_settles(monkeypatch)
+
+    rc, out, err = _main(capsys, "settle-runs", *CLOUD, "--json")
+    doc = json.loads(out)
+    assert (rc, err) == (0, "")
+    assert doc == {"backend": "cloud", "prefix": PREFIX, "region": "us-east-1", "ddb_table": TABLE,
+                   "report_dir": f"s3://{BUCKET}/reports/", "dry_run": False, "runs": [
+                       {"run_id": R5, "outcome": "settled", "reason": "past_deadline", "report_written": True},
+                       {"run_id": R4, "outcome": "skipped", "reason": "within_deadline"},
+                       {"run_id": R3, "outcome": "skipped", "reason": "unreadable"},
+                       {"run_id": R2, "outcome": "skipped", "reason": "undetermined"}]}
+    assert settles == [(R5, True), (R5, False), (R4, False), (R3, False), (R2, False)]
+    assert cloud.lam.calls == [KICKER, RECONCILER]
+    state = cloud.writer.load_run_state(R5)
+    assert (state.status, state.jobs["a"].status, state.jobs["b"].status) == (Status.ABORTED, Status.ABORTED, Status.SKIPPED)
+    assert state.message == RUN_ENDINGS["settle-past-deadline"].run_message
+    assert f"reports/{R5}/index.html" in cloud.reports(R5)
+    assert {rid: cloud.item(rid) for rid in skipped_before} == skipped_before
+
+
+def test_cloud_settle_runs_human_output_says_what_to_do_with_an_unreadable_record(cloud, capsys):
+    """人读输出：运行态读不出的 run 的原因说处置命令不改动它、请部署方核对运行状态表里的这条记录，不说手工移走 run 目录，也不建议删去。"""
+    cloud.run(R3, FUTURE)
+    cloud.table.update_item(Key={"run_id": R3, "item_type": "STATE"}, UpdateExpression="SET #j = :v",
+                            ExpressionAttributeNames={"#j": "jobs"}, ExpressionAttributeValues={":v": "坏了"})
+    rc, out, err = _main(capsys, "settle-runs", *CLOUD)
+    line = next(ln for ln in out.splitlines() if R3 in ln)
+    assert (rc, err) == (0, "")
+    assert "请部署方核对运行状态表里这个 run 的记录" in line and "run 目录" not in line and "删" not in line
+    assert cloud.lam.calls == []  # 没有要处置的 run：不比对报告前缀
+
+
+def test_cloud_settle_runs_dry_run_compares_the_report_prefix_and_writes_nothing(cloud, capsys, monkeypatch):
+    """--dry-run 同样比对报告前缀（真处置时会失败的配置在预览时就报出）；不写任何记录、不生成报告，处置只判定一次。"""
+    cloud.run(R5, PAST)
+    before = cloud.item(R5)
+    settles = _spy_settles(monkeypatch)
+    rc, out, err = _main(capsys, "settle-runs", *CLOUD, "--dry-run", "--json")
+    assert (rc, err) == (0, "")
+    assert json.loads(out)["runs"] == [{"run_id": R5, "outcome": "would_settle", "reason": "past_deadline"}]
+    assert settles == [(R5, True)] and cloud.lam.calls == [KICKER, RECONCILER]
+    assert cloud.item(R5) == before and cloud.reports(R5) == []
+
+
+@pytest.mark.parametrize("machine", [False, True], ids=["text", "json"])
+def test_cloud_settle_runs_stops_at_a_report_prefix_mismatch_after_printing_what_it_skipped(machine, cloud, capsys):
+    """--report-dir 与推进 Lambda 的 REPORT_DIR 不一致：在第一个要处置的 run 处比对，不处置它，先输出此前判为跳过的各项，再以 submit 的同一句
+    说明、退出码 2 结束；修法只有改 --report-dir。人读与 --json 都先输出。"""
+    cloud.run(R5, FUTURE)
+    cloud.run(R4, PAST)
+    cloud.run(R3, PAST)
+    before = {rid: cloud.item(rid) for rid in (R5, R4, R3)}
+    rc, out, err = _main(capsys, "settle-runs", *CLOUD, "--report-dir", "mine", *(["--json"] if machine else []))
+    expected = compose.report_prefix_mismatch(report_dir="mine", function=KICKER, configuration={})
+    assert rc == 2 and err.splitlines() == [expected] and "--report-dir='reports'" in expected
+    if machine:
+        doc = json.loads(out)
+        assert doc["report_dir"] == f"s3://{BUCKET}/mine/"
+        assert doc["runs"] == [{"run_id": R5, "outcome": "skipped", "reason": "within_deadline"}]
+    else:
+        assert R5 in out and R4 not in out and R3 not in out
+    assert cloud.lam.calls == [KICKER]
+    assert {rid: cloud.item(rid) for rid in before} == before
+
+
+def test_cloud_settle_runs_with_a_missing_advancer_says_it_is_missing_and_settles_nothing(cloud, capsys):
+    """比对时推进 Lambda 不存在：说明缺的是哪个函数、名字由前缀拼出，以退出码 2 结束、不处置。"""
+    cloud.lam.env = {KICKER: {}}
+    cloud.run(R5, PAST)
+    rc, out, err = _main(capsys, "settle-runs", R5, *CLOUD)
+    assert rc == 2
+    assert err.splitlines() == [compose.lambda_probe_failure(RECONCILER, PREFIX, _client_not_found())]
+    assert "不存在" in err and cloud.writer.load_run_state(R5).status is Status.RUNNING
+
+
+def _client_not_found():
+    from botocore.exceptions import ClientError
+
+    return ClientError({"Error": {"Code": "ResourceNotFoundException", "Message": "Function not found"}}, "GetFunction")
+
+
+def test_cloud_settle_runs_with_an_unreadable_advancer_is_not_told_the_function_is_missing(cloud, capsys):
+    """读推进 Lambda 的配置得到拒绝访问：带上原错误、说读不到它，不说成不存在；以 2 结束、不处置。"""
+    from botocore.exceptions import ClientError
+
+    cloud.lam.error = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no GetFunction"}}, "GetFunction")
+    cloud.run(R5, PAST)
+    rc, out, err = _main(capsys, "settle-runs", R5, *CLOUD, "--json")
+    assert rc == 2 and json.loads(out)["runs"] == []
+    assert "读不到 Lambda 函数 gherkai-kicker" in err and "AccessDeniedException" in err and "不存在" not in err
+    assert cloud.writer.load_run_state(R5).status is Status.RUNNING
+
+
+def test_cloud_settle_runs_given_a_run_that_does_not_exist_names_the_prefix_and_region(cloud, capsys):
+    rc, out, err = _main(capsys, "settle-runs", R5, *CLOUD, "--json")
+    assert (rc, out) == (2, "")
+    assert err.splitlines() == [f"未找到 run：{R5}（--prefix 与 --region 是否与提交这个 run 的 submit 一致？）"]
+
+
+def test_cloud_settle_runs_with_nothing_listed_says_so_without_claiming_there_is_none(cloud, capsys):
+    """不给 run 标识、列出的 run 为零：与本机同一句，只陈述没有列出；不比对报告前缀。"""
+    rc, out, err = _main(capsys, "settle-runs", *CLOUD)
+    assert (rc, out, err) == (0, "没有列出未结束的 run。\n", "")
+    assert cloud.lam.calls == []
+
+
+def test_cloud_settle_runs_checks_the_index_before_listing(cloud, capsys, monkeypatch):
+    """不给 run 标识时列举之前核对索引：索引缺失以那一句、2 结束；DescribeTable 得到拒绝访问时说读不到运行状态表、带原错误、不说成
+    不存在；给了 run 标识时不核对索引。都不输出 JSON。"""
+    from botocore.exceptions import ClientError
+
+    cloud.run(R5, FUTURE)
+
+    def not_ready(table):
+        raise compose.RunListIndexUnavailable("云端后端的 run 清单索引还在建立")
+
+    monkeypatch.setattr(compose, "check_run_list_index", not_ready)
+    rc, out, err = _main(capsys, "settle-runs", *CLOUD, "--json")
+    assert (rc, out, err) == (2, "", "云端后端的 run 清单索引还在建立\n")
+
+    def denied(t):
+        raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no DescribeTable"}}, "DescribeTable")
+
+    monkeypatch.setattr(compose, "check_run_list_index", denied)
+    rc, out, err = _main(capsys, "settle-runs", *CLOUD, "--json")
+    assert (rc, out) == (2, "") and f"读不到运行状态表 {TABLE}" in err and "不存在" not in err
+    rc, out, _ = _main(capsys, "settle-runs", R5, *CLOUD, "--json")
+    assert rc == 0 and json.loads(out)["runs"][0]["reason"] == "within_deadline"
+
+
+def test_cloud_settle_runs_stops_when_the_jobs_object_cannot_be_fetched(cloud, capsys):
+    """取 jobs 对象失败（这里是被删去）：读写记录失败，就此停止，先输出已处理的部分，再按凭证与权限说明并补半句（提交记录可能已不完整），
+    退出码 2；出错的那个与其余的没有改动。"""
+    cloud.run(R5, FUTURE)
+    cloud.run(R4, PAST)
+    cloud.run(R3, PAST)
+    cloud.s3.delete_object(Bucket=BUCKET, Key=cloud.jobs_key(R4))
+    before = {rid: cloud.item(rid) for rid in (R4, R3)}
+    rc, out, err = _main(capsys, "settle-runs", *CLOUD, "--json")
+    assert rc == 2
+    assert json.loads(out)["runs"] == [{"run_id": R5, "outcome": "skipped", "reason": "within_deadline"}]
+    [line] = err.splitlines()
+    assert line.startswith(f"读写 run {R4} 的记录失败：取不到这个 run 的提交记录里的 job 列表（s3://{BUCKET}/definitions/{R4}/")
+    assert line.endswith("上面列出的已处理完，出错的那个与其余的没有改动；请检查凭证、权限与 region 后重新执行；"
+                         "权限无误时，可能是这个 run 的提交记录已不完整。")
+    assert {rid: cloud.item(rid) for rid in before} == before
+
+
+def _one_line(err: str) -> str:
+    [line] = err.splitlines()
+    assert "Traceback" not in err
+    return line
+
+
+def _entry(entry: str, *argv) -> list[str]:
+    """两个处置入口对给出的 run 的命令行：settle-runs 与等待中的 status --wait。"""
+    return ["settle-runs", R5, *CLOUD, *argv] if entry == "settle-runs" else ["status", R5, *CLOUD, "--wait", *argv]
+
+
+_UNCERTAIN = "不确定本命令有没有把它记为已结束，重新执行同一条命令即可看到"
+
+
+def _end_write_error(kind: str):
+    from botocore.exceptions import ClientError, NoCredentialsError, ReadTimeoutError
+
+    return {"read-timeout": lambda: ReadTimeoutError(endpoint_url="https://dynamodb.us-east-1.amazonaws.com"),
+            "throttled": lambda: ClientError({"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "slow"}},
+                                             "UpdateItem"),
+            "denied": lambda: ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "UpdateItem"),
+            "no-credentials": lambda: NoCredentialsError()}[kind]()
+
+
+_END_WRITE_REMEDY = {"read-timeout": "请检查网络与 region 之后重新执行", "throttled": "读写被限流，请稍后重新执行同一条命令",
+                     "denied": "请检查凭证、权限与 region 后重新执行", "no-credentials": "请检查凭证、权限与 region 后重新执行"}
+
+
+def _table_failing_the_end_write(error, *, run_id: str = R5):
+    """组合根造的 runs 表句柄：对 run_id 的结束写（条件写 UpdateItem）抛 error，其余照常。"""
+    real_table = compose._make_ddb_table
+
+    def make(name, *, region, profile):
+        table = real_table(name, region=region, profile=profile)
+        real_update = table.update_item
+
+        def update_item(**kw):
+            if kw["Key"]["run_id"] == run_id:
+                raise error
+            return real_update(**kw)
+
+        table.update_item = update_item
+        return table
+
+    return make
+
+
+@pytest.mark.parametrize("entry", ["settle-runs", "status-wait"])
+@pytest.mark.parametrize("kind", list(_END_WRITE_REMEDY))
+def test_cloud_end_write_failure_of_any_category_says_it_is_uncertain(entry, kind, cloud, capsys, monkeypatch):
+    """结束写这一步失败，不论类别（读超时、限流、拒绝访问、找不到凭证）：两个入口都说不确定本命令有没有把它记为已结束、重新执行即可看到，
+    之后照类别给怎么办，退出码 2（ADR 0054 决策八「读写记录失败的类别」）。不说「没有把它记为已结束」。"""
+    cloud.run(R5, PAST)
+    error = _end_write_error(kind)
+    monkeypatch.setattr(compose, "_make_ddb_table", _table_failing_the_end_write(error))
+    rc, out, err = _main(capsys, *_entry(entry))
+    assert (rc, out) == (2, "")
+    assert _one_line(err) == f"读写 run {R5} 的记录失败：{error}。{_UNCERTAIN}；{_END_WRITE_REMEDY[kind]}。"
+
+
+def test_cloud_settle_runs_listing_end_write_failure_says_the_failed_one_is_uncertain(cloud, capsys, monkeypatch):
+    """不给 run 标识时结束写这一步失败：先输出已处理的部分，再说不确定出错的那个有没有被记为已结束、其余的没有改动。给出查看它的
+    命令，不说「重新执行同一条命令即可看到」：那次写其实已生效的话，它已结束，重新执行不带 run 标识的命令时不再列出它。"""
+    cloud.run(R5, FUTURE)
+    cloud.run(R4, PAST)
+    cloud.run(R3, PAST)
+    before = cloud.item(R3)
+    error = _end_write_error("throttled")
+    monkeypatch.setattr(compose, "_make_ddb_table", _table_failing_the_end_write(error, run_id=R4))
+    rc, out, err = _main(capsys, "settle-runs", *CLOUD, "--json")
+    assert rc == 2
+    assert json.loads(out)["runs"] == [{"run_id": R5, "outcome": "skipped", "reason": "within_deadline"}]
+    assert _one_line(err) == (f"读写 run {R4} 的记录失败：{error}。上面列出的已处理完，不确定出错的那个有没有被记为已结束"
+                              f"（可用 gherkai status {R4} --backend cloud --prefix gherkai- 查看），其余的没有改动；读写被限流，请稍后重新执行同一条命令。")
+    assert cloud.item(R3) == before
+
+
+@pytest.mark.parametrize("entry", ["settle-runs", "status-wait"])
+def test_cloud_end_write_contended_says_it_is_uncertain_and_to_retry_later(entry, cloud, capsys, monkeypatch):
+    """结束写的条件写每一次都被读与写之间落下的别的写挡下（在每次 UpdateItem 之前插进另一方的写，使写入序号加一），重读再算的次数用尽：
+    类别是写入竞争，说这个 run 同时有别的写入、稍后重新执行同一条命令；失败出在结束写这一步，同样说不确定。"""
+    from gherkai_core.adapters.run_store import ddb
+
+    cloud.run(R5, PAST)
+    real_table = compose._make_ddb_table
+
+    def table_with_a_rival_writer(name, *, region, profile):
+        table = real_table(name, region=region, profile=profile)
+        real_update = table.update_item
+
+        def update_item(**kw):
+            real_update(Key={"run_id": R5, "item_type": "STATE"}, UpdateExpression="ADD #ws :one",
+                        ExpressionAttributeNames={"#ws": ddb._WRITE_SEQ_ATTR}, ExpressionAttributeValues={":one": 1})
+            return real_update(**kw)
+
+        table.update_item = update_item
+        return table
+
+    monkeypatch.setattr(compose, "_make_ddb_table", table_with_a_rival_writer)
+    monkeypatch.setattr(time, "sleep", lambda s: None)  # adapter 重读之前的退避
+    rc, out, err = _main(capsys, *_entry(entry))
+    assert (rc, out) == (2, "")
+    line = _one_line(err)
+    assert line.startswith(f"读写 run {R5} 的记录失败：")
+    assert line.endswith(f"{_UNCERTAIN}；这个 run 同时有别的写入，请稍后重新执行同一条命令。")
+    assert cloud.writer.load_run_state(R5).status is Status.RUNNING
+
+
+@pytest.mark.parametrize("entry", ["settle-runs", "status-wait"])
+@pytest.mark.parametrize("step", ["head", "jobs-object", "state"])
+def test_cloud_failure_before_the_end_write_says_nothing_was_recorded(entry, step, cloud, capsys, monkeypatch):
+    """失败出在结束写之前的各步（读提交记录的头、取 jobs 对象、读运行态，都只读；这里都被限流）：settle-runs 说没有改动任何记录，等待中的
+    status --wait 说本命令没有把它记为已结束，不说不确定；记录不变，退出码 2。"""
+    from botocore.exceptions import ClientError
+
+    cloud.run(R5, PAST)
+    before = cloud.item(R5)
+    throttled = {"Error": {"Code": "SlowDown" if step == "jobs-object" else "ThrottlingException", "Message": "slow"}}
+    if step == "jobs-object":
+        real_client = compose._make_s3_client
+
+        def client_throttling_reads(*, region, profile):
+            client = real_client(region=region, profile=profile)
+
+            def get_object(**kw):
+                raise ClientError(throttled, "GetObject")
+
+            client.get_object = get_object
+            return client
+
+        monkeypatch.setattr(compose, "_make_s3_client", client_throttling_reads)
+    else:
+        real_table = compose._make_ddb_table
+        kind = "META" if step == "head" else "STATE"
+
+        def table_throttling_reads(name, *, region, profile):
+            table = real_table(name, region=region, profile=profile)
+            real_get = table.get_item
+
+            def get_item(**kw):
+                if kw["Key"]["item_type"] == kind:
+                    raise ClientError(throttled, "GetItem")
+                return real_get(**kw)
+
+            table.get_item = get_item
+            return table
+
+        monkeypatch.setattr(compose, "_make_ddb_table", table_throttling_reads)
+    rc, out, err = _main(capsys, *_entry(entry))
+    assert (rc, out) == (2, "")
+    said = "没有改动任何记录" if entry == "settle-runs" else "本命令没有把它记为已结束"
+    assert _one_line(err).endswith(f"{said}；读写被限流，请稍后重新执行同一条命令。")
+    assert cloud.item(R5) == before
+
+
+class _Raw:
+    """AWSResponse 的 raw：只给出整段响应体。"""
+
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+
+    def stream(self, **kw):
+        yield self._body
+
+
+def _resend_applied_end_write(monkeypatch, *, then_throttle: bool = False) -> list:
+    """组合根造的 runs 表句柄上，第一次已得到 200 的 UpdateItem 被 SDK 立即再发一次（needs-retry 事件上要求重发，等于读超时之后的
+    重试）；then_throttle 为真时，之后的每一次尝试都由替身代替服务端回限流（before-send 上给出 400 的 ThrottlingException），重试与
+    退避交给 SDK 自己，直到重试用尽。返回记下的事件。"""
+    from botocore.awsrequest import AWSResponse
+
+    real_table = compose._make_ddb_table
+    seen: list = []
+
+    def resend_once(response=None, attempts=None, caught_exception=None, **kw):
+        if not seen and caught_exception is None and response is not None and response[0].status_code == 200:
+            seen.append(("resent", attempts))
+            return 0
+        return None
+
+    def throttle(request=None, **kw):
+        if not seen:
+            return None
+        seen.append(("throttled", len(seen)))
+        body = json.dumps({"__type": "com.amazonaws.dynamodb.v20120810#ThrottlingException",
+                           "message": "Rate of requests exceeds the allowed throughput."}).encode()
+        return AWSResponse(request.url, 400, {"x-amzn-RequestId": "throttled", "Content-Type": "application/x-amz-json-1.0"},
+                           _Raw(body))
+
+    def make(name, *, region, profile):
+        table = real_table(name, region=region, profile=profile)
+        events = table.meta.client.meta.events
+        events.register_first("needs-retry.dynamodb.UpdateItem", resend_once)
+        if then_throttle:
+            events.register_first("before-send.dynamodb.UpdateItem", throttle)
+        return table
+
+    monkeypatch.setattr(compose, "_make_ddb_table", make)
+    return seen
+
+
+@pytest.mark.parametrize("entry", ["settle-runs", "status-wait"])
+def test_cloud_end_write_resent_after_it_took_effect_is_already_finished_without_a_notice(entry, cloud, capsys, monkeypatch):
+    """结束写第一次已经生效、SDK 重发被写入序号的条件挡下：处置得到 already_finished，不生成报告，两个入口都不说本命令已把它记为已结束
+    （已接受的代价，ADR 0034 机制三「run 级状态只进不退」条④的「代价」）。settle-runs 退出码 0；status --wait 照不带 --wait 的规则显示，
+    run 记 aborted、退出码 1。记录里是本次写下的说明，说明这次写确已生效。"""
+    cloud.run(R5, PAST)
+    seen = _resend_applied_end_write(monkeypatch)
+    rc, out, err = _main(capsys, *_entry(entry))
+    assert seen == [("resent", 1)], "第一次结束写没有被重发，断言会空转"
+    assert "本命令已把" not in out + err
+    if entry == "settle-runs":
+        assert (rc, err) == (0, "") and "跳过" in out and "已记为已结束" not in out
+    else:
+        assert rc == 1 and "aborted" in out
+    state = cloud.writer.load_run_state(R5)
+    assert (state.status, state.message) == (Status.ABORTED, RUN_ENDINGS["settle-past-deadline"].run_message)
+    assert not any(k.endswith("index.html") for k in cloud.reports(R5))
+
+
+@pytest.mark.parametrize("entry", ["settle-runs", "status-wait"])
+def test_cloud_end_write_that_took_effect_then_was_throttled_until_retries_ran_out_is_uncertain(entry, cloud, capsys,
+                                                                                               monkeypatch):
+    """结束写第一次已经生效，SDK 重发之后每一次都被限流到重试用尽：最后抛出的是带响应的限流错误，两个入口都说不确定本命令有没有把它记为
+    已结束（不凭最后一次尝试的结果说没有），之后给限流的怎么办，退出码 2；照说明重新执行同一条命令即看到它已结束。"""
+    cloud.run(R5, PAST)
+    real_table = compose._make_ddb_table
+    monkeypatch.setattr(time, "sleep", lambda s: None)  # SDK 重试之间的退避
+    seen = _resend_applied_end_write(monkeypatch, then_throttle=True)
+    rc, out, err = _main(capsys, *_entry(entry))
+    assert seen[0] == ("resent", 1) and len(seen) > 2, "没有出现「生效、重发、限流到重试用尽」这一先后，断言会空转"
+    assert (rc, out) == (2, "")
+    line = _one_line(err)
+    assert line.startswith(f"读写 run {R5} 的记录失败：") and "ThrottlingException" in line
+    assert line.endswith(f"{_UNCERTAIN}；读写被限流，请稍后重新执行同一条命令。")
+    assert cloud.writer.load_run_state(R5).status is Status.ABORTED
+    monkeypatch.setattr(compose, "_make_ddb_table", real_table)
+    rc, out, err = _main(capsys, "settle-runs", R5, *CLOUD, "--json")
+    assert (rc, err) == (0, "")
+    assert json.loads(out)["runs"] == [{"run_id": R5, "outcome": "skipped", "reason": "already_finished"}]
+
+
+def test_cloud_settle_runs_listing_not_read_in_full_says_runs_were_not_read(cloud, capsys, monkeypatch):
+    """不给 run 标识、列举时批量读回的未处理键在重试之后仍有（像读取被限流那样整批返回成未处理）：类别是列举没有读完，说还有 run 没有读到、
+    稍后重新执行同一条命令；--json 照样先输出（没有处理任何 run），退出码 2。"""
+    cloud.run(R5, PAST)
+    real_table = compose._make_ddb_table
+
+    def table_that_reads_nothing_back(name, *, region, profile):
+        table = real_table(name, region=region, profile=profile)
+
+        def batch_get_item(RequestItems):
+            [(table_name, request)] = RequestItems.items()
+            return {"Responses": {table_name: []}, "UnprocessedKeys": {table_name: {"Keys": request["Keys"]}}}
+
+        table.meta.client.batch_get_item = batch_get_item
+        return table
+
+    monkeypatch.setattr(compose, "_make_ddb_table", table_that_reads_nothing_back)
+    monkeypatch.setattr(time, "sleep", lambda s: None)  # 读回重试之间的退避
+    rc, out, err = _main(capsys, "settle-runs", *CLOUD, "--json")
+    assert rc == 2 and json.loads(out)["runs"] == []
+    line = _one_line(err)
+    assert line.startswith("读写记录失败：")
+    assert line.endswith("没有改动任何记录；还有 run 没有读到，请稍后重新执行同一条命令。")
+    assert cloud.writer.load_run_state(R5).status is Status.RUNNING
+
+
+@pytest.mark.parametrize("named_by", ["prefix", "ddb-table"])
+def test_cloud_record_failure_on_a_missing_table_names_it_and_how_its_name_was_made(named_by, cloud, capsys):
+    """运行状态表不存在（GetItem 得到 ResourceNotFoundException）：类别是表或索引不存在，说出缺的表；名字由 --prefix 拼出时说怎样拼出，
+    由 --ddb-table 给出时不说由前缀拼出。不断定原因，也不说检查凭证或网络。settle-runs 与等待中的 status --wait 同一句怎么办。"""
+    args = ["--prefix", "other-"] if named_by == "prefix" else ["--ddb-table", "other-runs"]
+    where = "用 --prefix='other-' 拼出的运行状态表 other-runs 不存在" if named_by == "prefix" else "运行状态表 other-runs 不存在"
+    rc, out, err = _main(capsys, "settle-runs", R5, *CLOUD, *args)
+    assert (rc, out) == (2, "")
+    assert _one_line(err).endswith(f"没有改动任何记录；{where}。")
+    rc, out, err = _main(capsys, "status", R5, *CLOUD, "--wait", *args)
+    assert (rc, out) == (2, "")
+    assert _one_line(err).endswith(f"本命令没有把它记为已结束；{where}。")
+
+
+@pytest.mark.parametrize("finished_by", ["error-variant", "settled"])
+def test_cloud_finished_run_whose_jobs_object_cannot_be_fetched_is_shown_and_skipped(finished_by, cloud, capsys, monkeypatch):
+    """已结束的 run 的 jobs 对象已不在（后端发现它缺失、以 error 变体结束这个 run 之后，或处置之后被删去）：读不到用不到的运行定义不改变
+    结果。等待中的 status --wait 照不带 --wait 的规则显示、退出码 1，不比对报告前缀；给了 run 标识的 settle-runs 给 already_finished、
+    退出码 0。两条命令都不说读写记录失败。"""
+    from gherkai_core.run_status import DEFINITION_CONTRACT_REASON
+
+    cloud.run(R5, PAST)
+    if finished_by == "error-variant":
+        cloud.s3.delete_object(Bucket=BUCKET, Key=cloud.jobs_key(R5))
+        assert cloud.writer.end_run_as_error(R5, DEFINITION_CONTRACT_REASON, ended_at="t") is True
+    else:
+        assert cloud.writer.end_run(R5, RUN_ENDINGS["settle-past-deadline"], ended_at="t") is True
+        cloud.s3.delete_object(Bucket=BUCKET, Key=cloud.jobs_key(R5))
+    status = "error" if finished_by == "error-variant" else "aborted"
+    monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("已结束的 run 不等待"))
+    rc, out, err = _main(capsys, "status", R5, *CLOUD, "--wait")
+    assert rc == 1 and out.splitlines()[0] == f"run {R5}: {status}" and "读写" not in err
+    rc, out, err = _main(capsys, "settle-runs", R5, *CLOUD, "--json")
+    assert (rc, err) == (0, "")
+    assert json.loads(out)["runs"] == [{"run_id": R5, "outcome": "skipped", "reason": "already_finished"}]
+    assert cloud.lam.calls == []
+
+
+def test_cloud_settle_runs_interrupted_after_a_settle_prints_it_and_exits_130(cloud, capsys, monkeypatch):
+    """开始时装上的只记标志的处理器同样作用于云端：处置期间收到的 Ctrl-C 不打断这次处置，之后不再处理下一个，先输出已处理的部分，再说明
+    其余没有处理，退出码 130。"""
+    cloud.run(R5, PAST)
+    cloud.run(R4, PAST)
+    real = settle.settle_run
+
+    def settle_run(target, run_id, *, clock, dry_run):
+        if run_id == R5 and not dry_run:
+            signal.raise_signal(signal.SIGINT)
+        return real(target, run_id, clock=clock, dry_run=dry_run)
+
+    monkeypatch.setattr(settle, "settle_run", settle_run)
+    rc, out, err = _main(capsys, "settle-runs", *CLOUD, "--json")
+    assert rc == 130
+    assert json.loads(out)["runs"] == [{"run_id": R5, "outcome": "settled", "reason": "past_deadline", "report_written": True}]
+    assert err.splitlines() == [m._SETTLE_STOPPED_AFTER_SOME]
+    assert cloud.writer.load_run_state(R4).status is Status.RUNNING
+
+
+# ---- 等待中的 status --wait --backend cloud ----
+
+def test_cloud_status_wait_settles_past_the_overdue_time_without_invoking_any_lambda(cloud, capsys, monkeypatch):
+    """期限加 300 秒已过：第一次处置只判定，比对报告前缀（各推进 Lambda 一次 GetFunction），通过之后处置；标准错误说一句已记为已结束，
+    照不带 --wait 的规则显示终态与报告位置，退出码 1。替身对 GetFunction 之外的操作即令用例失败：调用 kicker 照得出。"""
+    cloud.run(R5, PAST)
+    settles = _spy_settles(monkeypatch)
+    monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("条件成立时不等待"))
+    rc, out, err = _main(capsys, "status", R5, *CLOUD, "--wait")
+    assert rc == 1
+    assert err.splitlines()[0] == f"本命令已把 run {R5} 记为已结束：已超过允许运行的时间。"
+    assert out.splitlines()[0] == f"run {R5}: aborted"
+    assert f"s3://{BUCKET}/reports/{R5}/index.html" in err
+    assert settles == [(R5, True), (R5, False)] and cloud.lam.calls == [KICKER, RECONCILER]
+
+
+def test_cloud_status_wait_compares_once_and_settles_when_the_overdue_time_passes(cloud, capsys, monkeypatch):
+    """期限加 300 秒之内：比对一次之后开始等待，不说明；轮询间隔 3 秒、切成不超过 0.2 秒的小段，每次轮询一次处置；墙钟过了期限加 300 秒
+    的那一轮按期限处置，整条命令只比对一次。"""
+    deadline = NOW - timedelta(seconds=10)
+    cloud.run(R5, deadline)
+    polls = _no_sleep(monkeypatch, lambda n: cloud.clock.update(now=deadline + timedelta(seconds=301)) if n == 3 else None)
+    rc, out, err = _main(capsys, "status", R5, *CLOUD, "--wait", "--json")
+    assert rc == 1 and err == "" and json.loads(out)["status"] == "aborted"
+    assert polls == [3.0, 3.0, 3.0] and cloud.lam.calls == [KICKER, RECONCILER]
+
+
+@pytest.mark.parametrize("machine", [False, True], ids=["text", "json"])
+def test_cloud_status_wait_with_a_report_prefix_mismatch_neither_waits_nor_settles(machine, cloud, capsys, monkeypatch):
+    """--report-dir 与推进 Lambda 的不一致：第一次处置只判定，比对不通过即以 submit 的同一句、退出码 2 结束，不处置、不开始等待（期限之内的
+    run 同样在开始等待之前比对）。"""
+    cloud.run(R5, PAST)
+    cloud.run(R4, FUTURE)
+    before = {rid: cloud.item(rid) for rid in (R5, R4)}
+    monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("比对不通过时不等待"))
+    for rid in (R5, R4):
+        cloud.lam.calls.clear()
+        rc, out, err = _main(capsys, "status", rid, *CLOUD, "--wait", "--report-dir", "mine", *(["--json"] if machine else []))
+        assert (rc, out) == (2, "")
+        assert err.splitlines() == [compose.report_prefix_mismatch(report_dir="mine", function=KICKER, configuration={})]
+        assert cloud.lam.calls == [KICKER]
+    assert {rid: cloud.item(rid) for rid in before} == before
+
+
+def test_cloud_status_wait_on_a_finished_run_shows_it_without_comparing(cloud, capsys):
+    """已结束的 run 直接显示、不比对报告前缀：--report-dir 与后端不一致也照样显示，退出码按 run 的状态。"""
+    cloud.run(R5, PAST, claim=())
+    assert cloud.writer.end_run(R5, RUN_ENDINGS["interrupt"], ended_at="t") is True
+    rc, out, err = _main(capsys, "status", R5, *CLOUD, "--wait", "--report-dir", "mine")
+    assert rc == 1 and out.splitlines()[0] == f"run {R5}: aborted" and cloud.lam.calls == []
+
+
+@pytest.mark.parametrize("damage", ["missing", "malformed"])
+def test_cloud_status_wait_with_an_unreadable_deadline_does_not_wait(damage, cloud, capsys, monkeypatch):
+    """期限读不出（提交记录不存在而运行态在、提交记录内容不合法）：云端只能按期限处置，所以不等待、不改动记录、不比对，以退出码 2 结束，
+    说明读不到允许运行到什么时候，并给出只查看它的 status 命令（带 --backend cloud --prefix）。"""
+    cloud.run(R5, PAST)
+    if damage == "missing":
+        cloud.table.delete_item(Key={"run_id": R5, "item_type": "META"})
+    else:
+        cloud.table.update_item(Key={"run_id": R5, "item_type": "META"}, UpdateExpression="SET meta_json = :v",
+                                ExpressionAttributeValues={":v": "{"})
+    before = cloud.item(R5)
+    monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("期限读不出时不等待"))
+    rc, out, err = _main(capsys, "status", R5, *CLOUD, "--wait", "--json")
+    problem = {"missing": "不存在", "malformed": "不完整或形态不对"}[damage]
+    assert (rc, out) == (2, "")
+    assert err.splitlines() == [
+        f"run {R5} 的提交记录{problem}，读不到它允许运行到什么时候。云端后端的 run 只能按这个时刻记为已结束，所以本命令不等待，"
+        f"也没有改动它的记录；只查看它现在的状态可用 gherkai status {R5} --backend cloud --prefix {PREFIX}。"]
+    assert cloud.item(R5) == before and cloud.lam.calls == []
+
+
+def test_cloud_status_with_and_without_wait_and_explain_say_the_same_thing_about_an_unreadable_state(cloud, capsys):
+    """运行态读不出：不带 --wait 的 status、等待中的 --wait 与 explain 都以退出码 2 结束、同一句说明（请部署方核对运行状态表里的这条记录），
+    不打回溯；--wait 不比对、不等待、不改动记录。"""
+    cloud.run(R5, PAST)
+    cloud.table.update_item(Key={"run_id": R5, "item_type": "STATE"}, UpdateExpression="SET #j = :v",
+                            ExpressionAttributeNames={"#j": "jobs"}, ExpressionAttributeValues={":v": "坏了"})
+    before = cloud.item(R5)
+    said = set()
+    for argv in (["status", R5], ["status", R5, "--wait"], ["explain", R5]):
+        rc, out, err = _main(capsys, *argv, *CLOUD)
+        assert (rc, out) == (2, "") and "Traceback" not in err
+        [line] = err.splitlines()
+        said.add(line)
+    [line] = said
+    assert line.startswith(f"run {R5} 的运行状态记录读不出（") and line.endswith(
+        f"本命令不能显示它：settle-runs 与 status --wait 不改动这条记录，请部署方核对运行状态表 {TABLE} 里这个 run 的记录。")
+    assert cloud.item(R5) == before and cloud.lam.calls == []
+
+
+def test_cloud_status_wait_jobs_object_that_cannot_be_fetched_is_a_record_failure(cloud, capsys, monkeypatch):
+    """处置时取不到 jobs 对象：按读写记录失败以 2 结束，说明本命令没有把它记为已结束，凭证与权限那一句之后补半句；不改动记录。键已被删去
+    （有列举权限时得到「键不存在」）与得到拒绝访问（没有列举权限时缺键得到的就是它）给出同一句，不随部署方授没授列举权限而变。"""
+    from botocore.exceptions import ClientError
+
+    cloud.run(R5, PAST)
+    key = cloud.jobs_key(R5)
+    ref = f"s3://{BUCKET}/{key}"
+    expected = (f"读写 run {R5} 的记录失败：取不到这个 run 的提交记录里的 job 列表（{ref}）。本命令没有把它记为已结束；"
+                "请检查凭证、权限与 region 后重新执行；权限无误时，可能是这个 run 的提交记录已不完整。")
+    before = cloud.item(R5)
+    real_client = compose._make_s3_client
+
+    def denied_client(*, region, profile):
+        client = real_client(region=region, profile=profile)
+
+        def get_object(**kw):
+            raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Access Denied"}}, "GetObject")
+
+        client.get_object = get_object
+        return client
+
+    monkeypatch.setattr(compose, "_make_s3_client", denied_client)
+    rc, out, err = _main(capsys, "status", R5, *CLOUD, "--wait")
+    assert (rc, out, err.splitlines()) == (2, "", [expected])
+    monkeypatch.setattr(compose, "_make_s3_client", real_client)
+    cloud.s3.delete_object(Bucket=BUCKET, Key=key)
+    rc, out, err = _main(capsys, "status", R5, *CLOUD, "--wait")
+    assert (rc, out, err.splitlines()) == (2, "", [expected])
+    assert cloud.item(R5) == before
+
+
+@pytest.mark.parametrize("deleted", ["the-whole-run", "only-the-jobs-object"])
+def test_cloud_status_wait_on_a_run_deleted_while_waiting(deleted, cloud, capsys, monkeypatch):
+    """等待期间（第 2 次轮询之后）删去这个 run：头、运行态与 jobs 对象一起删去时是未找到 run；只删去 jobs 对象时是取不到 job 列表的读写
+    记录失败（凭证与权限那一句加半句）。两者都以退出码 2 结束。"""
+    cloud.run(R5, FUTURE)
+    key = cloud.jobs_key(R5)
+
+    def delete(n):
+        if n != 2:
+            return
+        if deleted == "the-whole-run":
+            for kind in ("META", "STATE"):
+                cloud.table.delete_item(Key={"run_id": R5, "item_type": kind})
+        cloud.s3.delete_object(Bucket=BUCKET, Key=key)
+
+    polls = _no_sleep(monkeypatch, delete)
+    rc, out, err = _main(capsys, "status", R5, *CLOUD, "--wait")
+    assert (rc, out, len(polls)) == (2, "", 2)
+    if deleted == "the-whole-run":
+        assert _one_line(err) == f"未找到 run：{R5}（--prefix 与 --region 是否与提交这个 run 的 submit 一致？）"
+    else:
+        assert _one_line(err) == (
+            f"读写 run {R5} 的记录失败：取不到这个 run 的提交记录里的 job 列表（s3://{BUCKET}/{key}）。本命令没有把它记为已结束；"
+            "请检查凭证、权限与 region 后重新执行；权限无误时，可能是这个 run 的提交记录已不完整。")
+
+
+def _interrupt_during(monkeypatch, name: str) -> list:
+    """把 compose 上的一次云端读（name）换成：记下这时 SIGINT 的处理器，向本进程发一次真实的 SIGINT，再照常执行原来的读。"""
+    real = getattr(compose, name)
+    handlers: list = []
+
+    def read(*a, **kw):
+        handlers.append(signal.getsignal(signal.SIGINT))
+        signal.raise_signal(signal.SIGINT)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(compose, name, read)
+    return handlers
+
+
+def _installed(handler) -> bool:
+    return isinstance(getattr(handler, "__self__", None), m._InterruptState)
+
+
+def test_cloud_status_wait_installs_the_interrupt_handler_before_any_cloud_read(cloud, capsys, monkeypatch):
+    """开始时、先于任何云端读（第一件是比云端后端接口版本）装上只记标志的处理器：那时收到的 Ctrl-C 只被记下，第一次处置（只判定）之后
+    看到，说明没有改动、可以再执行同一条命令接着等待，退出码 130，不打回溯。"""
+    cloud.run(R5, FUTURE)
+    before = cloud.item(R5)
+    handlers = _interrupt_during(monkeypatch, "read_backend_version")
+    monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("看到中断之后不再等待"))
+    rc, out, err = _main(capsys, "status", R5, *CLOUD, "--wait")
+    assert len(handlers) == 1 and _installed(handlers[0])
+    assert (rc, out) == (130, "")
+    assert _one_line(err) == f"已停止等待，本命令没有改动 run {R5} 的记录；可以再执行同一条命令接着等待。"
+    assert cloud.item(R5) == before
+
+
+@pytest.mark.parametrize("read", ["read_backend_version", "check_run_list_index"])
+def test_cloud_settle_runs_installs_the_interrupt_handler_before_any_cloud_read(read, cloud, capsys, monkeypatch):
+    """不给 run 标识的 settle-runs：比云端后端接口版本或核对索引期间收到的 Ctrl-C 只被记下（处理器先于这两步装上），列举之后看到，
+    不处置列出的 run，先输出（没有处理任何 run），再说明没有改动任何记录，退出码 130，不打回溯。"""
+    cloud.run(R5, PAST)
+    before = cloud.item(R5)
+    handlers = _interrupt_during(monkeypatch, read)
+    rc, out, err = _main(capsys, "settle-runs", *CLOUD, "--json")
+    assert len(handlers) == 1 and _installed(handlers[0])
+    assert rc == 130 and json.loads(out)["runs"] == []
+    assert _one_line(err) == m._SETTLE_STOPPED_BEFORE_ANY
+    assert cloud.item(R5) == before and cloud.lam.calls == []
+
+
+def test_cloud_status_wait_on_a_run_that_does_not_exist(cloud, capsys):
+    rc, out, err = _main(capsys, "status", R5, *CLOUD, "--wait")
+    assert (rc, out) == (2, "")
+    assert err.splitlines() == [f"未找到 run：{R5}（--prefix 与 --region 是否与提交这个 run 的 submit 一致？）"]
+
+
+@pytest.mark.parametrize(("signum", "rc"), [(signal.SIGINT, 130), (signal.SIGTERM, 143)], ids=["SIGINT", "SIGTERM"])
+def test_cloud_status_wait_interrupted_while_waiting_changes_nothing(signum, rc, cloud, capsys, monkeypatch):
+    """等待的间隔里收到中断（真实的信号）：不再处置，说明没有改动、可以再执行同一条命令接着等待，退出码按信号取。"""
+    cloud.run(R5, FUTURE)
+    before = cloud.item(R5)
+    _no_sleep(monkeypatch, lambda n: signal.raise_signal(signum))
+    got, out, err = _main(capsys, "status", R5, *CLOUD, "--wait")
+    assert (got, out) == (rc, "") and "Traceback" not in err
+    assert err.splitlines() == [f"已停止等待，本命令没有改动 run {R5} 的记录；可以再执行同一条命令接着等待。"]
+    assert cloud.item(R5) == before
+
+
+def test_cloud_status_wait_interrupted_during_its_settle_says_it_settled_with_a_cloud_command(cloud, capsys, monkeypatch):
+    """处置中途收到 Ctrl-C：这次处置照样写成，之后不再显示，说明已记为已结束并给出带 --backend cloud --prefix 的查看命令，130。"""
+    cloud.run(R5, PAST)
+    real = settle.settle_run
+
+    def settle_run(target, run_id, *, clock, dry_run):
+        if not dry_run:
+            signal.raise_signal(signal.SIGINT)
+        return real(target, run_id, clock=clock, dry_run=dry_run)
+
+    monkeypatch.setattr(settle, "settle_run", settle_run)
+    rc, out, err = _main(capsys, "status", R5, *CLOUD, "--wait")
+    assert (rc, out) == (130, "")
+    assert err.splitlines() == [f"已停止：本命令已把 run {R5} 记为已结束，可用 gherkai status {R5} --backend cloud --prefix {PREFIX} 查看。"]
+    assert cloud.writer.load_run_state(R5).status is Status.ABORTED
+
+
+def test_cloud_status_without_wait_interrupted_says_what_the_local_one_says(cloud, capsys, monkeypatch):
+    """不带 --wait 的云端 status 被 Ctrl-C 打断：与本机同一句（本命令没有改动这个 run 的记录），130。"""
+    cloud.run(R5, FUTURE)
+
+    def interrupt(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(m, "_show_status", interrupt)
+    rc, out, err = _main(capsys, "status", R5, *CLOUD)
+    assert (rc, out) == (130, "") and err.splitlines() == [f"已停止，本命令没有改动 run {R5} 的记录。"]
+
+
+@pytest.mark.parametrize("code, remedy", [
+    ("InternalServerError", "请检查网络与 region 之后重新执行"),
+    ("ThrottlingException", "读写被限流，请稍后重新执行同一条命令"),
+    ("AccessDeniedException", "请检查凭证、权限与 region 后重新执行"),
+], ids=["other", "throttled", "denied"])
+def test_cloud_status_wait_read_failure_midway_is_said_by_its_category(code, remedy, cloud, capsys, monkeypatch):
+    """等待中途某次轮询读运行态得到 AWS 错误：按读写记录失败的类别说明怎么办（不是一句笼统的检查凭证），本命令没有把它记为已结束，
+    退出码 2，不打回溯。"""
+    from botocore.exceptions import ClientError
+
+    cloud.run(R5, FUTURE)
+    real_table = compose._make_ddb_table
+    reads = {"state": 0}
+
+    def table_failing_on_the_third_state_read(name, *, region, profile):
+        table = real_table(name, region=region, profile=profile)
+        real_get = table.get_item
+
+        def get_item(**kw):
+            if kw["Key"]["item_type"] == "STATE" and "ProjectionExpression" not in kw:
+                reads["state"] += 1
+                if reads["state"] == 3:
+                    raise ClientError({"Error": {"Code": code, "Message": code}}, "GetItem")
+            return real_get(**kw)
+
+        table.get_item = get_item
+        return table
+
+    monkeypatch.setattr(compose, "_make_ddb_table", table_failing_on_the_third_state_read)
+    polls = _no_sleep(monkeypatch)
+    rc, out, err = _main(capsys, "status", R5, *CLOUD, "--wait")
+    assert (rc, out) == (2, "") and len(polls) == 2 and "Traceback" not in err
+    [line] = err.splitlines()
+    assert line.startswith(f"读写 run {R5} 的记录失败：") and code in line
+    assert line.endswith(f"本命令没有把它记为已结束；{remedy}。")
