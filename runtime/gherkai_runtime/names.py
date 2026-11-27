@@ -1,4 +1,4 @@
-"""资源命名真源（`gherkai-runtime` 产品本体，ADR 0033「两层命名」）：cli / IaC / Lambda 共用的纯字符串推导。
+"""资源命名真源（`gherkai-runtime` 产品本体，ADR 0033「命名：资源名由一个前缀推出」一节）：cli / IaC / Lambda 共用的纯字符串推导。
 
 **零依赖**（不 import core/boto3）——`gherkai-deploy-aws`（`gherkai_deploy_aws.names`）直接 import 本模块拿命名，依赖面最小
 （曾因「CDK 独立工程、不能 import 当时的 `cli` 包（今 `gherkai_cli`）」在 iac 侧复刻一份、靠对拍测试防漂移，抽入本模块后复刻消除、真同源）。
@@ -59,6 +59,10 @@ APP_OBJECT_PREFIX = "apps/"
 APP_OBJECT_TAG = "gherkai=app"       # S3 Tagging 的查询串写法（k=v）
 APP_OBJECT_EXPIRE_DAYS = 14
 APP_OBJECT_RETAIN_DAYS = 7
+
+# 产物桶根下不随报告前缀变化的两个保留前缀（ADR 0033「资源清单」3.）：各有专门的权限与规则，云端的报告前缀不得等于它们、也不得落在
+# 它们之下。入口的检查（`compose.reserved_prefix_of`）按这一组判断，前缀名只取上面两个常量。
+RESERVED_BUCKET_PREFIXES = (DEFINITIONS_PREFIX, APP_OBJECT_PREFIX)
 
 # 云端 Device Farm 项目（ADR 0051 决策 10、ADR 0033 资源清单第 11 条）：deploy 按项目名找回或建立，stack 校验 context 里的 ARN 并
 # 按它给 Midscene task role 授权，提交侧与 doctor 读 DEVICE_FARM_PROJECT_KEY。几处都引这里的常量与函数，调用点不写裸字面量。

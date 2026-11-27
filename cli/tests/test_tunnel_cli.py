@@ -169,8 +169,7 @@ def _local_submit_argv(tmp_path: Path, *extra: str) -> list[str]:
 
 
 def _cloud_submit_argv(tmp_path: Path, *extra: str) -> list[str]:
-    return ["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--ddb-table", "T", "--s3-bucket", "B",
-            "--region", "us-east-1", *extra]
+    return ["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1", *extra]
 
 
 def _fake_schedule(box: dict):
@@ -1665,7 +1664,7 @@ def test_cloud_submit_releases_the_daemon_before_reporting_a_failed_create(tmp_p
     real_progress = m._progress
 
     def progress(*a, **k):
-        if a and "云端不可达" in str(a[0]):
+        if a and "写提交记录失败" in str(a[0]):
             daemon_at_report.append((tunnel_service.closed, inline_children.only().returncode))
         real_progress(*a, **k)
 
@@ -1718,7 +1717,7 @@ def test_cloud_submit_stops_waiting_for_the_daemon_after_the_close_limit(tmp_pat
     real_progress = m._progress
 
     def progress(*a, **k):
-        if a and "云端不可达" in str(a[0]):
+        if a and "写提交记录失败" in str(a[0]):
             seen["reported"] = (time.monotonic(), tunnel_service.closed)
         real_progress(*a, **k)
 

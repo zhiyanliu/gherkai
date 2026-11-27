@@ -7,7 +7,7 @@
 - ReportStore   —— 归集报告产物为派生只读导航视图（RunReport：manifest + index，ADR 0027）
 
 另有调度循环用的回调与能力类型（EngineResolver / Sink / JobSink / RunRecord），同样由组合根注入；RunRecord 的实现是 core 自己的落库服务
-`persist.RunPersistence`，不是 adapter。
+`persist.RunPersistence`，不是 adapter。本机 store 的探活另是一个小接口 `Preflight`，不在三个 store 端口上（见本模块末段）。
 
 禁止：port 内部 env-sniff 自选实现（Midscene GlobalConfigManager 反模式）。adapter 一律组合根注入。
 接口先定（逼清边界）；三个 store port 的 local + 云端 adapter 均已实装（RunStore: local/ddb、Result/ReportStore:
@@ -30,6 +30,7 @@ from datetime import datetime
 from typing import Iterator, Protocol, Sequence
 
 from gherkai_core.model import (
+    DefinitionHeader,
     Event,
     Job,
     JobResult,
@@ -240,14 +241,16 @@ class RunStore(Protocol):
 
     def load_run_meta(self, run_id: str) -> RunMeta | None: ...
     def load_run_state(self, run_id: str) -> RunState | None: ...
-    # —— definition 的结构版本与写端版本（ADR 0037 决策 7）：status / explain 在读任何别的东西之前先核它，只取这两个值、
-    #    不读整份 definition（云端整读另要取产物桶里的 jobs 对象，多一次 S3 请求与一份权限）。run 不存在返回 None；
-    #    缺结构版本号读作 0（早于结构版本号的写端）。——
-    def peek_definition_header(self, run_id: str) -> tuple[int, str | None] | None: ...
+    # —— 提交记录的头（ADR 0037 决策 7）：run 记录格式版本、写出版本与运行期限，一次读出（`DefinitionHeader`）。status / explain 在读
+    #    任何别的东西之前先核记录格式版本，不带 --wait 的 status 再用期限给期限提示（ADR 0041 决策七「人读形态」）。不读整份 definition
+    #    （云端整读另要取产物桶里的 jobs 对象，多一次 S3 请求与一份权限）。run 不存在返回 None；缺结构版本号读作 0（早于结构版本号的
+    #    写端）；结构版本不是整数抛 DefinitionContractError；期限的取法见 `DefinitionHeader`。读取本身的失败照常抛出。——
+    def peek_definition_header(self, run_id: str) -> DefinitionHeader | None: ...
 
     # —— 列举（ADR 0041 决策七「core 端口」）：`list-runs` 用，只读 ——
     def list_runs(self, statuses: Sequence[Status], *, limit: int | None) -> list[RunListing]:
-        """列出经这些状态找到的 run，每项带读回的**当前**运行态、detached 标记与提交记录头部，按 run_id 降序、run_id 不重复。
+        """列出经这些状态找到的 run，每项带读回的**当前**运行态、detached 标记、提交记录头部与运行期限，按 run_id 降序、run_id 不重复。
+        运行期限与头部同在提交记录里、同一次读出，只对记录格式与本机相同的 run 读（`serialize.listing_deadline`）。
 
         - **找**：云端按状态分组查索引：所请求的非终态共用一个分组、只查一次，所请求的终态各查同名的分组；本机没有索引，逐个 run
           目录读回后按读回的状态归入。`limit` 为正整数时每个状态取按 run_id 降序的前 `limit` 条可读的 run（云端在分组里补读到
@@ -267,10 +270,6 @@ class RunStore(Protocol):
         端口不认后端、不承载默认清单的口径（列哪些状态、终态取几条、两次调用怎么合并都在调用方）。
         """
         ...
-
-    # —— 探活（ADR 0030 决定七）：begin 前探底层可达（云端探表/桶），配置错一律 begin 暴露 → 以退出码 2 结束；
-    #    local adapter no-op（本地无「表不存在」问题）。RunPersistence.begin 在 create_run 前调。——
-    def preflight(self) -> None: ...
 
     # —— 认领与投影（认领由前台执行者与后台推进共用，后台推进跨进程/跨实例并发调用）——
     # 返回是否写成，调用方（前台的落库服务、后台的 reconciler）据此决定要不要起 worker。
@@ -328,8 +327,6 @@ class ResultStore(Protocol):
         """按标识取那一份；这个标识下没有明细时返回 None。别的读取失败（权限、网络）照常抛出。"""
         ...
 
-    def preflight(self) -> None: ...  # 探活（ADR 0030 决定七）：云端探桶、local no-op
-
 
 class ReportStore(Protocol):
     """归集报告产物为一份**派生只读导航视图**（RunReport，ADR 0027）：manifest.json + index.html。
@@ -356,4 +353,35 @@ class ReportStore(Protocol):
         """
         ...
 
-    def preflight(self) -> None: ...  # 探活（ADR 0030 决定七）：云端探桶、local no-op
+
+# ============================================================================
+# 探活（ADR 0030 决定七）：本机 store 的一个小接口，不在三个 store 端口上
+# ============================================================================
+
+
+class Preflight(Protocol):
+    """探活：建 run 之前探一次 store 的后端是否可用（ADR 0030 决定七）。
+
+    唯一的调用方是 `persist.RunPersistence.begin`（create_run 之前），它只由本机组合根装配（前台 `run`）。实现它的是本机三个 adapter
+    （no-op：本地文件后端没有「表或桶不存在」的问题，目录随写随建）与本机判定存储外面的退避重试（`RetryingResultStore`，原样转交给
+    被包住的那一个）。云端 adapter 只实现三个端口本身、不实现它：云端后端只有 `submit`，它在建 run 之前另做资源检查，不经 Store
+    （`gherkai_runtime.compose.preflight_cloud_resources`，ADR 0033 preflight 节）。探活放在端口上时，云端 adapter 有一个明知不满足的
+    方法，接口就不诚实。
+    """
+
+    def preflight(self) -> None: ...
+
+
+# `RunPersistence` 要的三种 store：端口加探活。Python 的类型标注没有交集的写法，以继承两者的协议写出；它们不增加任何方法。
+
+
+class RunStoreWithPreflight(RunStore, Preflight, Protocol):
+    """`RunStore` 端口加 `Preflight`：本机的 `LocalRunStore`（`RunPersistence` 的 run_store）。"""
+
+
+class ResultStoreWithPreflight(ResultStore, Preflight, Protocol):
+    """`ResultStore` 端口加 `Preflight`：本机判定存储（`RunPersistence` 的 result_store，本机组合根给的是套了退避重试的那一个）。"""
+
+
+class ReportStoreWithPreflight(ReportStore, Preflight, Protocol):
+    """`ReportStore` 端口加 `Preflight`：本机的 `LocalReportStore`（`RunPersistence` 的 report_store）。"""

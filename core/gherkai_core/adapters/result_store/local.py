@@ -58,4 +58,4 @@ class LocalResultStore:
         return job_result_from_dict(json.loads(text))
 
     def preflight(self) -> None:
-        """探活 no-op（ADR 0030 决定七）：本地文件后端无「桶不存在」问题，目录随写随建。"""
+        """探活 no-op（`ports.Preflight`，不在端口上，ADR 0030 决定七）：本地文件后端无「桶不存在」问题，目录随写随建。"""

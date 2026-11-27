@@ -108,7 +108,7 @@ class LocalReportStore:
         return ResourceUri(index_path.resolve().as_uri())
 
     def preflight(self) -> None:
-        """探活 no-op（ADR 0030 决定七）：本地文件后端无「桶不存在」问题，目录随写随建。"""
+        """探活 no-op（`ports.Preflight`，不在端口上，ADR 0030 决定七）：本地文件后端无「桶不存在」问题，目录随写随建。"""
 
     def _collect(self, result: RunResult, run_dir: Path) -> list[dict]:
         """遍历 result 树投影 report_index（复用共享 collect_report_index）。

@@ -17,6 +17,7 @@ import pytest
 from gherkai_core.errors import RunAlreadyExists
 from gherkai_core.model import JobState, Status
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
+from gherkai_core.serialize import instant_from_iso
 from tests.test_stores import _initial_state, _sample_run
 
 
@@ -260,7 +261,7 @@ def test_meta_item_carries_schema_header_top_level_and_peek_reads_only_it(ddb_ru
     from gherkai_core.errors import UnsupportedDefinitionSchema
     r = _sample_run("hdr")
     ddb_run_store.create_run(dataclasses.replace(r.run_meta, cli_version="1.5.0"), r.state)
-    assert ddb_run_store.peek_definition_header("hdr") == (2, "1.5.0")
+    assert ddb_run_store.peek_definition_header("hdr") == (2, "1.5.0", instant_from_iso(r.run_meta.deadline_at))
     assert ddb_run_store.peek_definition_header("nope") is None
     raw = ddb_run_store._table.get_item(Key={"run_id": "hdr", "item_type": "META"})["Item"]
     assert int(raw["schema_version"]) == 2 and raw["cli_version"] == "1.5.0"   # 顶层属性与 meta_json 同值
@@ -270,7 +271,7 @@ def test_meta_item_carries_schema_header_top_level_and_peek_reads_only_it(ddb_ru
     # 没有顶层属性的 META（早于结构版本号的写端）：读头得 (0, None)，整读按版本不符拒绝
     ddb_run_store._table.put_item(Item={"run_id": "old", "item_type": "META",
                                         "meta_json": '{"run_id": "old", "created_at": "", "jobs": []}'})
-    assert ddb_run_store.peek_definition_header("old") == (0, None)
+    assert ddb_run_store.peek_definition_header("old") == (0, None, None)
     with pytest.raises(UnsupportedDefinitionSchema):
         ddb_run_store.load_run_meta("old")
 
@@ -293,7 +294,7 @@ def test_peek_rejects_fractional_and_accepts_integral_decimal(ddb_run_store):
     with pytest.raises(DefinitionContractError):
         ddb_run_store.peek_definition_header("frac")
     ddb_run_store._table.put_item(Item={"run_id": "whole", "item_type": "META", "schema_version": Decimal("1"), "cli_version": "1.5.0", "meta_json": "{}"})
-    assert ddb_run_store.peek_definition_header("whole") == (1, "1.5.0")
+    assert ddb_run_store.peek_definition_header("whole") == (1, "1.5.0", None)
 
 
 # ---- 云端后端各入口共用的闸用到的两种读（ADR 0054 决策九「落实时，后端各入口先过同一道闸」）----
@@ -405,8 +406,8 @@ def test_read_head_reads_the_head_once_without_the_jobs_object(aws, ddb_run_stor
 
 def test_the_head_carries_the_deadline_without_the_jobs_object(aws, ddb_run_store, monkeypatch):
     """头顶层的运行期限（ADR 0054 决策二「落点是运行定义」一段）随读头带回：运行态读不出时后端到期结束只读头里的记录格式版本与期限，
-    不取 jobs 对象、不拼回运行定义（ADR 0054 决策九「落实时」一段第一步）。与运行定义里的期限是同一个时刻；缺失、不是字符串、不带时区或
-    读不出的都是定义违约。"""
+    不取 jobs 对象、不拼回运行定义（ADR 0054 决策九「落实时」一段第一步）。与运行定义里的期限是同一个时刻；缺失、不是字符串、不带时区、
+    读不出，或由它推出的时刻越出可表示范围的，都是定义违约（与读整份运行定义同一取法，`run_deadline.deadline_from_iso`）。"""
     from decimal import Decimal
 
     from gherkai_core.errors import DefinitionContractError
@@ -419,7 +420,7 @@ def test_the_head_carries_the_deadline_without_the_jobs_object(aws, ddb_run_stor
     assert fetched == []
 
     raw = _head(aws, "d")
-    for value in (None, Decimal(7), "2026-11-08T10:00:00", "不是时刻"):
+    for value in (None, Decimal(7), "2026-11-08T10:00:00", "不是时刻", "9999-12-31T23:59:00+00:00"):
         item = {k: v for k, v in raw.items() if k != "deadline_at"}
         if value is not None:
             item["deadline_at"] = value
@@ -635,7 +636,7 @@ def test_header_only_reads_never_fetch_the_jobs_object(aws, jobs_objects, monkey
     store.create_run(meta, state)
     fetched = _recording_get_object(aws, monkeypatch)
 
-    assert store.peek_definition_header("hdr-only") == (2, None)
+    assert store.peek_definition_header("hdr-only")[:2] == (2, None)
     assert store.load_run_state("hdr-only").status == Status.PENDING
     [row] = store.list_runs([Status.PENDING], limit=None)
     assert row.run_id == "hdr-only"
@@ -673,7 +674,7 @@ def test_store_without_jobs_objects_refuses_create_and_full_read_for_every_run(a
     assert calls == []
 
     monkeypatch.undo()
-    assert bare.peek_definition_header("plain") == (2, None)
+    assert bare.peek_definition_header("plain")[:2] == (2, None)
     assert bare.load_run_state("plain").status == Status.PENDING
     assert table.get_item(Key={"run_id": "other", "item_type": "META"}).get("Item") is None
     assert _jobs_object_keys(aws, "other") == [] and _jobs_object_keys(aws, "empty") == []

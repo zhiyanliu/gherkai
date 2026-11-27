@@ -9,12 +9,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from gherkai_core.adapters.run_store import run_dir
-from gherkai_core.model import Event, Job, JobResult, JobState, RunListing, RunResult, RunState, SessionRecord, Status
+from gherkai_core.model import (TERMINAL_STATUSES, Event, Job, JobResult, RunListing, RunResult, RunState, SessionRecord,
+                                Status)
 from gherkai_core.redact import redact_deep
-from gherkai_core.run_deadline import OVERDUE_MARGIN_S, overdue_at
+from gherkai_core.run_deadline import OVERDUE_MARGIN_S, overdue_at, past_overdue
 from gherkai_runtime import settle
 from gherkai_runtime.textui import DIM, Text, TreeNode, render_table, render_tree, status_text, styled  # rich 只经 textui 进来（ADR 0047 渲染面单点）
-from gherkai_core.serialize import to_dict  # 单一真理源（ADR 0027）：cli --json 与 manifest 共用
+from gherkai_core.serialize import instant_to_iso, run_state_to_dict, to_dict  # 单一真理源（ADR 0027）：cli --json 与 manifest 共用
 # ReportRef → dict 与 jobs/*.json、run --json 同一份（单一序列化真源，ADR 0027）；explain 的 report_refs 原样搬。
 from gherkai_core.serialize import ref_to_dict
 from gherkai_core.device_session import console_url, device_label, representative_device
@@ -226,9 +227,35 @@ def render_run_state(state: RunState) -> str:
     return "\n".join(lines)
 
 
+def status_to_dict(state: RunState, *, artifacts: dict, deadline_at: datetime | None) -> dict:
+    """`status --json` 的整个文档（ADR 0041 决策三）：RunState 的键形状不变（与 manifest 同一份序列化），另附两个键。
+
+    - `deadline_at`：提交记录里的运行期限（UTC 的 ISO 时刻，与提交记录同一写法），取自过记录格式版本的闸时读到的那份头，不为它另读；
+      读不到（头里没有这一项或不是合法的期限，`serialize.listing_deadline`）时省键。不另给由它推出的键（如是否已过期限加 300 秒）：
+      读者拿它与当前时刻比较。
+    - `artifacts`：这个 run 的约定落点（compose 单点拼），不论是否终态都给出；落点上有没有内容不由它表达。"""
+    doc = run_state_to_dict(state)
+    if deadline_at is not None:
+        doc["deadline_at"] = instant_to_iso(deadline_at)
+    doc["artifacts"] = artifacts
+    return doc
+
+
 # ---- run 清单（list-runs，ADR 0041 决策七「写出版本的标记」）----
 
 UNREADABLE_RUN_STATUS = "无法读取（可能由其它版本写出），用 status 查看"
+
+# 期限提示（ADR 0041 决策七「人读形态」）：list-runs 的提示列与不带 --wait 的 status 给同一句，本机与云端相同。只看记录与期限、不碰锁
+OVERDUE_HINT = "已超过允许运行的时间（可用 settle-runs 或 status --wait 记为已结束）"
+
+
+def overdue_hint(state: RunState | None, deadline: datetime | None, now: datetime) -> str | None:
+    """期限提示的判断（list-runs 与不带 --wait 的 status 共用这一处）：run 未结束、期限读得到、当前时刻已过期限加 300 秒
+    （`run_deadline.past_overdue`，与处置条件同一个判断）时给 `OVERDUE_HINT`，其余不给期限提示。运行态读不出（`state` 为 None）
+    的不给：它没有可用的状态。只给人读输出，`--json` 不带它（读者拿 `deadline_at` 与当前时刻比较）。"""
+    if state is None or deadline is None or state.status in TERMINAL_STATUSES:
+        return None
+    return OVERDUE_HINT if past_overdue(now, deadline) else None
 
 
 def writer_version_mark(item: RunListing, cli_version: str | None) -> tuple[bool, str | None]:
@@ -246,8 +273,10 @@ def run_job_counts(state: RunState) -> dict[str, int]:
 
 def run_listing_to_dict(item: RunListing, *, cli_version: str | None) -> dict:
     """`list-runs --json` 的一项：`run_id`、`status` 必有，`started_at` / `ended_at` / `message` 无值省略，`job_counts` 与 `detached`
-    恒有；运行态解析失败的项只含 `run_id`、`unreadable` 与 `cli_version`。`cli_version` 是写出这个 run 的版本，恒有、读不到为 null；
-    是不是当前版本写出的，由读者拿它与文档顶层的 `cli_version` 比较。"""
+    恒有，`deadline_at` 是提交记录里的运行期限（UTC 的 ISO 时刻，与提交记录同一写法），读不到时省略（ADR 0041 决策七「机读形态」）；
+    运行态解析失败的项只含 `run_id`、`unreadable` 与 `cli_version`。`cli_version` 是写出这个 run 的版本，恒有、读不到为 null；
+    是不是当前版本写出的，由读者拿它与文档顶层的 `cli_version` 比较。不另给由期限推出的键（如是否已过期限加 300 秒）：读者拿
+    `deadline_at` 与当前时刻比较。"""
     _current, writer = writer_version_mark(item, cli_version)
     st = item.state
     if st is None:
@@ -258,6 +287,8 @@ def run_listing_to_dict(item: RunListing, *, cli_version: str | None) -> dict:
             if getattr(st, key) is not None:
                 d[key] = getattr(st, key)
         d["job_counts"] = run_job_counts(st)
+        if item.deadline_at is not None:
+            d["deadline_at"] = instant_to_iso(item.deadline_at)
         d["detached"] = item.detached
     d["cli_version"] = writer
     return d
@@ -269,30 +300,75 @@ def run_list_to_dict(location: dict, items: list[RunListing], *, cli_version: st
     return {**location, "cli_version": cli_version, "runs": [run_listing_to_dict(i, cli_version=cli_version) for i in items]}
 
 
-def _local_time_label(ts: str | None) -> str | None:
-    """ISO 8601 时刻 → 本机时区的 `YYYY-MM-DD HH:MM:SS`（不带时区的按 UTC 读）；解析不了时原样给出，None 仍为 None（表格显示 -）。
-    只用于人读表格：机读输出保留原始的 ISO 时刻；run_id 开头的时间戳是 UTC，与这两列差一个时区偏移。"""
+def _instant(ts: str | None) -> datetime | None:
+    """运行态里的 ISO 8601 时刻 → 带时区的 datetime（不带时区的按 UTC 读）；None 或解析不了为 None。只供人读表格换算与计时用。"""
     if ts is None:
         return None
     try:
         dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
     except ValueError:
-        return ts
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _local_label(dt: datetime) -> str | None:
+    """带时区的时刻 → 本机时区的 `YYYY-MM-DD HH:MM:SS`；换算后越出可表示范围（年份在边界上）为 None。"""
     try:
         return dt.astimezone().strftime("%Y-%m-%d %H:%M:%S")
-    except (OverflowError, ValueError, OSError):  # 年份在边界上、换算后越出可表示范围：原样给出，不让一行坏值中断整张表
-        return ts
+    except (OverflowError, ValueError, OSError):
+        return None
 
 
-def render_run_list(items: list[RunListing], *, cli_version: str | None) -> str:
-    """`list-runs` 的人读表格（ADR 0047）：一行一个 run，顺序同输入。run_id 是标识列、不折断，状态与提示列可折行。
+def _local_time_label(ts: str | None) -> str | None:
+    """ISO 8601 时刻 → 本机时区的 `YYYY-MM-DD HH:MM:SS`（不带时区的按 UTC 读）；解析或换算不了时原样给出，None 仍为 None（表格显示 -），
+    不让一行坏值中断整张表。只用于人读表格：机读输出保留原始的 ISO 时刻；run_id 开头的时间戳是 UTC，与这两列差一个时区偏移。"""
+    if ts is None:
+        return None
+    dt = _instant(ts)
+    return (_local_label(dt) if dt is not None else None) or ts
 
-    job 列是 job 总数；各 job 的状态与 run 的状态不全相同时，括注各状态的个数（全相同时状态列已经说明，不重复）。
-    版本列恒给出写出这个 run 的版本（读不到为「未知」），当前版本写出的在版本串后加 ` *`，表格上方一行图例点明当前版本
-    （同 `deploy list-workers` 标默认 variant 的写法）。提示列放 run 级 `message`，没有任何一行有提示时整列不出现；后台执行标记
-    （`detached`）只作描述、不进提示；job 级的原因不在运行态里，清单不列，用 `explain` 看。
+
+def _span_text(seconds: float) -> str:
+    """一段时长的人读写法（list-runs 的「已运行」列）：不足一分钟写秒，不足一小时写分与秒，不足一天写时与分，再长写天与时；不足一秒
+    的部分舍去，负值（运行态里的时刻来自别的机器的时钟，可能比本机快）按 0 写。"""
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total}s"
+    minutes, sec = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes}m{sec:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours}h{minutes:02d}m"
+    days, hours = divmod(hours, 24)
+    return f"{days}d{hours:02d}h"
+
+
+def _elapsed_text(state: RunState, deadline: datetime | None, now: datetime) -> str | None:
+    """「已运行」一格（ADR 0041 决策七「人读形态」）：已结束的 run 是开始到结束的总时长；未结束的是开始到现在（`now`），读得到期限时
+    括注离期限还剩多久或已超过多久。开始时刻读不出、已结束而结束时刻读不出时为 None（表格显示 -）。"""
+    started = _instant(state.started_at)
+    if started is None:
+        return None
+    if state.status in TERMINAL_STATUSES:
+        ended = _instant(state.ended_at)
+        return None if ended is None else _span_text((ended - started).total_seconds())
+    text = _span_text((now - started).total_seconds())
+    if deadline is None:
+        return text
+    left = (deadline - now).total_seconds()
+    return f"{text}（还剩 {_span_text(left)}）" if left >= 0 else f"{text}（超过期限 {_span_text(-left)}）"
+
+
+def render_run_list(items: list[RunListing], *, cli_version: str | None, now: datetime) -> str:
+    """`list-runs` 的人读表格（ADR 0047）：一行一个 run，顺序同输入。run_id 是标识列、不折断，状态与提示列可折行。列序依 ADR 0041
+    决策七「人读形态」：run_id、状态、开始、结束、已运行、允许运行至、job、版本、提示。`now` 是这次清单读的墙钟时刻，各行共用这一个
+    读数：「已运行」（`_elapsed_text`）与期限提示（`overdue_hint`）都拿它比。
+
+    「允许运行至」是运行期限换算到本机时区，读不到期限时为 -。job 列是 job 总数；各 job 的状态与 run 的状态不全相同时，括注各状态的
+    个数（全相同时状态列已经说明，不重复）。版本列恒给出写出这个 run 的版本（读不到为「未知」），当前版本写出的在版本串后加 ` *`，
+    表格上方一行图例点明当前版本（同 `deploy list-workers` 标默认 variant 的写法）。提示列放期限提示与 run 级 `message`，没有任何一行
+    有提示时整列不出现；后台执行标记（`detached`）只作描述、不进提示；job 级的原因不在运行态里，清单不列，用 `explain` 看。
     运行态解析失败的行只有 run_id 与版本列有值。空清单由调用方打一行落点提示，不经这里。"""
     rows = []
     for item in items:
@@ -300,21 +376,24 @@ def render_run_list(items: list[RunListing], *, cli_version: str | None) -> str:
         version = f"{writer} *" if current else (writer or "未知")
         st = item.state
         if st is None:
-            rows.append([item.run_id, UNREADABLE_RUN_STATUS, None, None, None, version, ""])
+            rows.append([item.run_id, UNREADABLE_RUN_STATUS, None, None, None, None, None, version, ""])
             continue
-        notes = [_one_line(st.message)] if st.message else []
+        hint = overdue_hint(st, item.deadline_at, now)
+        notes = ([hint] if hint else []) + ([_one_line(st.message)] if st.message else [])
         counts = run_job_counts(st)
         jobs = str(sum(counts.values()))
         if set(counts) - {st.status.value}:  # 有 job 的状态与 run 的状态不同才展开，否则只是把状态列再说一遍
             jobs += "（" + " · ".join(f"{k} {n}" for k, n in counts.items()) + "）"
+        until = _local_label(item.deadline_at) if item.deadline_at is not None else None
         rows.append([item.run_id, status_text(st.status.value), _local_time_label(st.started_at), _local_time_label(st.ended_at),
-                     jobs, version, "；".join(notes)])
-    headers = ["run_id", "状态", "开始（本地）", "结束（本地）", "job", "版本", "提示"]
+                     _elapsed_text(st, item.deadline_at, now), until, jobs, version, "；".join(notes)])
+    headers = ["run_id", "状态", "开始（本地）", "结束（本地）", "已运行", "允许运行至（本地）", "job", "版本", "提示"]
     legend = f"当前 gherkai 版本 {cli_version}（版本列以 * 标出）\n" if cli_version else ""
-    if not any(r[6] for r in rows):  # 没有任何提示时不留一列空白
-        headers, rows = headers[:6], [r[:6] for r in rows]
+    hint_col = len(headers) - 1
+    if not any(r[hint_col] for r in rows):  # 没有任何提示时不留一列空白
+        headers, rows = headers[:hint_col], [r[:hint_col] for r in rows]
         return legend + render_table(headers, rows, wrap=[1])
-    return legend + render_table(headers, rows, wrap=[1, 6])
+    return legend + render_table(headers, rows, wrap=[1, hint_col])
 
 
 # ---- run 处置（settle-runs 与等待中的 status --wait，ADR 0054 决策八）----
@@ -626,17 +705,18 @@ def plan_to_dict(jobs: list[Job], default_engine: str, dispatch: dict | None = N
 
 
 # ---- explain：step 级证据视图（ADR 0042 决策四）——判定树骨架 + evidence 合成 ----
-# 文本与 JSON **同源**：`explain_to_dict` 产一份文档，`--json` 直接 dump，文本模式喂 `render_explain_text`。
-# 两路分头组装必漂移（run/status 的教训），故这里只有一个组装器。IO（读 evidence）不在本模块：
-# 由调用方注入 `evidence_reader`（前端的 IO 归 __main__，渲染层保持无副作用、可测）。
+# 文档只有一个组装器 `explain_to_dict`：`--json` 直接输出它产的文档，文本形态由 `render_explain_text` 从同一个组装器产的文档渲染。
+# 两路分头组装必漂移（run/status 的教训）。两路的差别都在组装器之外给出，不为文本形态往文档里加键：
+# - 组装时文本形态只读要展开的 step 的证据（`wants_evidence`，省掉云端不展开的那些 step 的读取），`--json` 全读；
+# - 文本形态另收不进文档的输入：展开与预算的选项（`expand_passed` 来自 --all 与 --step，`full` 来自 --full），与运行态里没有认领时刻
+#   的 job（`unclaimed`，决定打不打「诊断细节见 worker 日志」）。JSON 的读者从 `status --json` 的 `jobs[].claimed_at` 得到同一事实。
+# IO（读 evidence）不在本模块：由调用方注入 `evidence_reader`（前端的 IO 归 __main__，渲染层保持无副作用、可测）。
 
 _NO_RECORD = "无记录（未执行或未上报）"          # 骨架有、判定记录没有的 step / scenario
 _THOUGHT_BUDGET = 800                            # 单段推理文本的字符预算（ADR 0042 决策四「文本预算」）
 # 中止 job 的提示语：只在需要从事件流补取却补不到时打，后接原因（ADR 0042 决策七）
 _ABORTED_PARTIAL_HINT = "本 job 被中止，无法从事件流补取已执行 step 的记录与证据"  # 后接原因（ADR 0042 决策七）
 _FROM_EVENTS = "（记录取自事件流）"
-# 已结束而没有判定明细的 job（由结束写结束）的 scope 节点下的一句：没有 step 记录与证据可看，状态与说明出自运行记录
-_NO_DETAIL = "没有判定明细，状态与说明取自运行记录"
 _UNFINISHED = "未完成"
 _EVIDENCE_MISSING_TEXT = {
     "no_ref": "无 AI 证据",
@@ -768,20 +848,6 @@ def explain_to_dict(*, run_id: str, status: str | None, results: list[JobResult]
             scope_doc["console_url"] = url
         scopes.append(scope_doc)
     return redact_deep({"run_id": run_id, "status": status, "scopes": scopes})  # 预热地址的令牌与证据里的签名类参数可能出现：整份脱敏（ADR 0035 决策 5）
-
-
-def explain_without_detail_to_dict(*, run_id: str, status: str | None, job_state: JobState) -> dict:
-    """参数给出的 job 已结束而运行态里没有点名判定明细时的 explain 文档（由结束写结束的 job，ADR 0031 决定三「结束写」小节）：
-    `scopes[]` 只有这一项，只带 `scope_id`、`status` 与 `message` 三个键，状态与说明取运行态（没有说明时 `message` 为 null）；没有
-    scenario、step 与证据，与 `run --json` 的 `jobs[]` 里没有明细的项形状相同。"""
-    scope = {"scope_id": job_state.scope_id, "status": job_state.status.value, "message": job_state.message}
-    return redact_deep({"run_id": run_id, "status": status, "scopes": [scope]})
-
-
-def _has_detail(scope: dict) -> bool:
-    """explain 文档里的一个 scope 是否出自判定明细：出自明细的带 scenario 骨架，没有明细的只有运行态里的三个键
-    （见 `explain_without_detail_to_dict`）。"""
-    return "scenarios" in scope
 
 
 def _device_keys_for_explain(jr: JobResult) -> dict:
@@ -951,24 +1017,22 @@ def _explain_session_lines(sc: dict) -> list[str]:
     return lines
 
 
-def render_explain_text(doc: dict, *, expand_passed: bool = False, full: bool = False) -> str:
+def render_explain_text(doc: dict, *, expand_passed: bool = False, full: bool = False,
+                        unclaimed: "frozenset[str]" = frozenset()) -> str:
     """explain 的人与 agent 可读文本（`explain_to_dict` 的文档渲染为树形摘要，节点文字依 ADR 0042 决策四「文本形态」，树形渲染见 ADR 0047）。
 
     文本是「一次读进上下文的摘要」而非 evidence 全文转写，故默认带预算（见 `_add_act`）；`--full` 关掉预算。
+    `unclaimed` 是运行态里没有认领时刻的 job（没有启动过 worker），它们不打「诊断细节见 worker 日志」（ADR 0042 决策四「记录缺口的两种
+    情形」条）：认领时刻在运行态里、不进 explain 的文档，由调用方给出。
     """
-    return render_tree(explain_tree(doc, expand_passed=expand_passed, full=full))
+    return render_tree(explain_tree(doc, expand_passed=expand_passed, full=full, unclaimed=unclaimed))
 
 
-def explain_tree(doc: dict, *, expand_passed: bool = False, full: bool = False) -> TreeNode:
+def explain_tree(doc: dict, *, expand_passed: bool = False, full: bool = False,
+                 unclaimed: "frozenset[str]" = frozenset()) -> TreeNode:
     """explain 文本形态的树（`render_explain_text` 的结构）。"""
     root = TreeNode(Text.assemble(f"run {doc['run_id']}  status=", status_text(doc["status"])))
     for sc in doc["scopes"]:
-        if not _has_detail(sc):  # 已结束而没有判定明细的 job：只有运行态里的状态与说明
-            scn = root.add(Text.assemble(f"scope {sc['scope_id']}  status=", status_text(sc["status"])))
-            if sc["message"]:
-                scn.add(f"message: {_one_line(sc['message'])}")
-            scn.add(styled(_NO_DETAIL, DIM))
-            continue
         sess = f"  session={sc['session_id']}" if sc["session_id"] else ""
         scn = root.add(Text.assemble(f"scope {sc['scope_id']}  engine={sc['engine']}  status=", status_text(sc["status"]), sess))
         for rr in sc["report_refs"]:
@@ -990,8 +1054,9 @@ def explain_tree(doc: dict, *, expand_passed: bool = False, full: bool = False) 
             elif sc["message"]:
                 why = f"  ({sc['message']})"
             scn.add(f"判定：{sc['status']}{why}")
-        if not sc["has_step_records"] and not sc.get("recovered_steps"):
-            scn.add("诊断细节见 worker 日志")  # 判定明细与事件流都没给出任何 step 时才指去看日志
+        if not sc["has_step_records"] and not sc.get("recovered_steps") and sc["scope_id"] not in unclaimed:
+            # 判定明细与事件流都没给出任何 step 时才指去看日志；没有认领时刻的 job 没有启动过 worker，只给状态与说明（上面的判定行）
+            scn.add("诊断细节见 worker 日志")
         if sc["aborted_hint"]:
             scn.add(sc["aborted_hint"])
         for scen in sc["scenarios"]:
@@ -1005,4 +1070,4 @@ def explain_tree(doc: dict, *, expand_passed: bool = False, full: bool = False) 
 
 # to_dict 已移入 gherkai_core.serialize（单一真理源，cli 与 manifest 共用），从那里 re-export。
 __all__ = ["format_event", "render_text", "render_run_state", "render_plan_text", "plan_to_dict", "to_dict",
-           "explain_to_dict", "explain_without_detail_to_dict", "render_explain_text", "explain_step_expands"]
+           "explain_to_dict", "render_explain_text", "explain_step_expands"]

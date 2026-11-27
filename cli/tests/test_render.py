@@ -341,22 +341,18 @@ def test_explain_lists_job_report_refs_under_scope_line_even_with_step_records()
         assert "scenario d:0" in lines[at + 2] and not any("判定：" in line for line in lines), lines
 
 
-def test_explain_without_detail_shows_the_recorded_status_and_message():
-    """点名的 job 已结束而没有判定明细（由结束写结束）：文档的 scopes[] 只有 scope_id、status、message 三个键，都取运行态；文本给出
-    状态、说明与「没有判定明细」一句，没有 scenario 与证据。没有说明时 message 为 null，文本不打说明那一行。"""
+def test_explain_text_points_at_worker_logs_only_for_a_job_that_started_a_worker():
+    """一条 step 记录都没有、事件流也没补到的 job，文本形态给判定行并指去看 worker 日志；调用方给出的没有启动过 worker 的 job
+    （`unclaimed`，运行态里没有认领时刻）只给判定行里的状态与说明（ADR 0042 决策四「记录缺口的两种情形」条）。JSON 文档两者相同。"""
     fail_fast = RUN_ENDINGS["fail-fast"]
-    doc = render.explain_without_detail_to_dict(run_id="r", status="error",
-                                                 job_state=JobState("b", Status.SKIPPED, message=fail_fast.skipped_message))
-    assert doc == {"run_id": "r", "status": "error",
-                   "scopes": [{"scope_id": "b", "status": "skipped", "message": fail_fast.skipped_message}]}
-    txt = render.render_explain_text(doc)
-    assert "run r  status=error" in txt and "scope b  status=skipped" in txt
-    assert f"message: {fail_fast.skipped_message}" in txt and render._NO_DETAIL in txt
-    assert "scenario" not in txt and "engine=" not in txt
-    bare_doc = render.explain_without_detail_to_dict(run_id="r", status="aborted", job_state=JobState("b", Status.ABORTED))
-    assert bare_doc["scopes"][0]["message"] is None
-    bare = render.render_explain_text(bare_doc)
-    assert "message:" not in bare and render._NO_DETAIL in bare
+    job = Job(scope_id="b", scope_name="b", engine="novaact", scenarios=(), timeout_s=300.0)
+    doc = render.explain_to_dict(run_id="r", status="error", evidence_reader=lambda refs: (None, None),
+                                 results=[JobResult(job=job, status=Status.SKIPPED, message=fail_fast.skipped_message)])
+    verdict = f"判定：skipped  ({fail_fast.skipped_message})"
+    started = render.render_explain_text(doc)
+    assert verdict in started and "诊断细节见 worker 日志" in started
+    never = render.render_explain_text(doc, unclaimed=frozenset({"b"}))
+    assert verdict in never and "诊断细节见 worker 日志" not in never
 
 
 def test_device_header_lines_show_device_and_console_link():

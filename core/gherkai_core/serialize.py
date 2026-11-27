@@ -479,14 +479,20 @@ def instant_to_iso(t: datetime) -> str:
 
 
 def _deadline_at_from_dict(d: dict) -> str:
-    """读运行期限（ADR 0054 决策二）：键必须在，值必须是带时区的 ISO 时刻。每个 run 都有期限，没有「不适用写 null」的情形，
-    null 与读不出时刻的值都是定义违约，与空预算同一处理；在读 definition 这一处拒绝，执行方拿到的期限恒可比较。"""
+    """读运行期限（ADR 0054 决策二）：键必须在，值必须是带时区的 ISO 时刻，由它推出的时刻在可表示的范围之内（取法在
+    `run_deadline.deadline_from_iso`）。每个 run 都有期限，没有「不适用写 null」的情形，null 与读不出时刻的值都是定义违约，与空预算同一
+    处理；在读 definition 这一处拒绝，执行方拿到的期限恒可比较、拿来推算也不会越界。
+
+    `run_deadline` 在模块顶部导入本模块，这里在函数里导入它。"""
+    from gherkai_core.run_deadline import deadline_from_iso
+
     v = _require(d, "deadline_at", "run_meta")
     try:
-        instant_from_iso(v)
+        deadline_from_iso(v)
     except ValueError:
         from gherkai_core.errors import DefinitionContractError
-        raise DefinitionContractError(f"definition 里 run_meta 的 deadline_at 须为带时区的 ISO 时刻（现为 {v!r}）") from None
+        raise DefinitionContractError(
+            f"definition 里 run_meta 的 deadline_at 须为带时区的 ISO 时刻，且在可表示的时刻范围之内（现为 {v!r}）") from None
     return v
 
 
@@ -621,3 +627,19 @@ def require_listing_header(header: tuple[int, str | None]) -> tuple[int, str | N
     if cli_version is not None and not isinstance(cli_version, str):
         raise DefinitionContractError(f"提交记录头部的 cli_version 须为字符串，现为 {type(cli_version).__name__}")
     return header
+
+
+def listing_deadline(header: tuple[int, str | None] | None, raw) -> datetime | None:
+    """只读头的两处读运行期限（列举 run 与 `status` 的期限提示和 `deadline_at` 键，ADR 0041 决策三、决策七「人读形态」「写出版本的
+    标记」）：`header` 是同一份提交记录的头部（结构版本、写端版本），`raw` 是记录里 `deadline_at` 的原值。头读得到、记录格式与本机相同
+    （`DEFINITION_SCHEMA_VERSION`）时按 `run_deadline.deadline_from_iso` 解析，与读整份运行定义时的校验同一取法；头读不到、记录格式
+    不同（期限只对同一格式的 run 读）、值缺失、不是带时区的合法时刻，或由它推出的时刻越出可表示的范围时为 None。期限在这两处只用于
+    提示与展示，读不到不是错误，两个 adapter 共用这一处取法。"""
+    from gherkai_core.run_deadline import deadline_from_iso  # 理由同 `_deadline_at_from_dict`
+
+    if header is None or header[0] != DEFINITION_SCHEMA_VERSION:
+        return None
+    try:
+        return deadline_from_iso(raw)
+    except ValueError:
+        return None

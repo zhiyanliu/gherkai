@@ -1167,23 +1167,21 @@ def test_status_wait_record_failure_that_comes_with_an_interrupt_ends_as_the_fai
 def test_status_wait_ctrl_c_while_showing_the_run_does_not_change_the_result(machine, tmp_path, capsys, holders, monkeypatch):
     """处置之后、显示期间才收到的 Ctrl-C（这里在生成显示内容的那一步发出真实的 SIGINT）没有让命令少做事：照常显示，按 run 的状态给退出码
     （aborted 为 1），没有停止等待的说明。"""
-    from gherkai_core import serialize
-
     root = tmp_path / "reports"
     run_id = "20300101T000000Z-aaaaaa"
     _create(root, run_id, holders).release()
-    real_text, real_doc = m.render.render_run_state, serialize.run_state_to_dict
+    real_text, real_doc = m.render.render_run_state, m.render.status_to_dict
 
     def text(state):
         signal.raise_signal(signal.SIGINT)
         return real_text(state)
 
-    def doc(state):
+    def doc(state, **kwargs):
         signal.raise_signal(signal.SIGINT)
-        return real_doc(state)
+        return real_doc(state, **kwargs)
 
     monkeypatch.setattr(m.render, "render_run_state", text)
-    monkeypatch.setattr(serialize, "run_state_to_dict", doc)
+    monkeypatch.setattr(m.render, "status_to_dict", doc)
     rc, out, err = _status(capsys, run_id, "--report-dir", str(root), "--wait", *(["--json"] if machine else []))
     assert rc == 1 and "已停止" not in err and "Traceback" not in err
     if machine:

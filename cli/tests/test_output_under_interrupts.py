@@ -155,7 +155,7 @@ def test_status_wait_writes_its_whole_display_while_the_handler_is_installed(mac
     _create(root, run_id, holders).release()
     rc, out, err = _signal_while_writing_the_output(
         tmp_path, ["status", run_id, "--report-dir", str(root), "--wait", *(["--json"] if machine else [])],
-        mark_at="gherkai_core.serialize:run_state_to_dict,gherkai_cli.render:render_run_state")
+        mark_at="gherkai_cli.render:status_to_dict,gherkai_cli.render:render_run_state")
     assert rc == 1, err
     assert "已停止" not in err
     if machine:

@@ -77,6 +77,8 @@ uv run pytest                           # 仍只运行单测（集成默认 dese
 
 **没设 `AWS_DDB_TABLE`/`AWS_S3_BUCKET` 时**，集成测试**自动 skip**（不误连、不报错）——所以 `-m integration` 在没配环境的机器上是安全的空操作。
 
+这两个环境变量只是集成测试自己的输入，由 `real_aws` fixture 读取；gherkai 的命令不读它们，云端后端的表名与桶名只由 `--prefix` 推出。
+
 ### 自清理
 
 每个集成用例结束后，`real_aws` fixture 删掉本用例写进真表/真桶的数据（按 run_id 删 DDB 的 META/STATE item、按 key 前缀清 S3 对象），不留垃圾。清理尽力而为（逐个吞异常）——极端情况下如需手动清，按 `it-*` 前缀的 run_id / S3 key 找。

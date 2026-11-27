@@ -578,6 +578,26 @@ def test_begin_writes_all_pending_initial_state():
     assert initial.started_at == "t0" and initial.ended_at is None
 
 
+@pytest.mark.parametrize("failing", ["run", "result", "report"])
+def test_begin_probes_every_store_before_creating_the_run(failing):
+    """begin 先探活三个 store（`ports.Preflight`，ADR 0030 决定七），再建 run；任一个探活失败即原样抛出、不建 run。"""
+    calls, run, result, report = _recording()
+    RunPersistence("r", run, result, report).begin(_meta("r", ["a"]), started_at="t0")
+    assert [(s, m) for (s, m, _) in calls] == [("run", "preflight"), ("result", "preflight"), ("report", "preflight"),
+                                               ("run", "create_run")]
+
+    calls, run, result, report = _recording()
+
+    def down():
+        calls.append((failing, "preflight", None))
+        raise OSError("探活失败")
+
+    {"run": run, "result": result, "report": report}[failing].preflight = down
+    with pytest.raises(OSError, match="探活失败"):
+        RunPersistence("r", run, result, report).begin(_meta("r", ["a"]), started_at="t0")
+    assert "create_run" not in _methods(calls) and calls[-1] == (failing, "preflight", None)
+
+
 def test_begin_on_an_existing_run_raises_run_already_exists_and_changes_nothing(tmp_path, lock_holder):
     """对已有的 run 再 begin（真本机 store）：create_run 抛 `RunAlreadyExists`（调用方据此判断「run 已存在」），definition 与运行态
     不变。"""

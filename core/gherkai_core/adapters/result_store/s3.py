@@ -53,7 +53,3 @@ class S3ResultStore:
         except self._s3.exceptions.NoSuchKey:
             return None
         return job_result_from_dict(json.loads(resp["Body"].read()))
-
-    def preflight(self) -> None:
-        """探活（ADR 0030 决定七）：begin 前探桶可达，桶不存在/无权限即抛（cli 接住→以退出码 2 结束）。"""
-        self._s3.head_bucket(Bucket=self._bucket)

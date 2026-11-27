@@ -354,7 +354,50 @@ def test_explicit_null_schema_version_is_contract_violation_but_missing_key_read
     assert rows["run-02"].header == (0, "1.5.0")
     with pytest.raises(DefinitionContractError, match="schema_version 须为整数"):
         store.peek_definition_header("run-01")
-    assert store.peek_definition_header("run-02") == (0, "1.5.0")
+    assert store.peek_definition_header("run-02") == (0, "1.5.0", None)
+
+
+@pytest.mark.parametrize("backend", ["local", "ddb"])
+def test_listing_and_header_read_the_deadline_only_for_this_record_format(request, tmp_path: Path, backend, lock_holder):
+    """列举项的运行期限与 `peek_definition_header` 返回的期限（ADR 0041 决策七「core 端口」「写出版本的标记」）：与头部同一次读出，
+    记录格式与本机相同才读，别的格式写出的、期限缺失、不是带时区的合法时刻，或本身解析得出而换算到 UTC、加 300 秒时越出可表示的范围
+    的，都为 None；提交记录不存在时列举项的期限为 None、`peek_definition_header` 返回 None。两端同一口径。"""
+    from datetime import datetime, timezone
+
+    from gherkai_core.serialize import DEFINITION_SCHEMA_VERSION
+
+    def meta_text(**over):
+        return json.dumps({"schema_version": DEFINITION_SCHEMA_VERSION, "cli_version": "1.5.0",
+                           "deadline_at": "2026-01-01T01:00:00+00:00", **over})
+
+    overrides = {"run-02": {"schema_version": DEFINITION_SCHEMA_VERSION + 1}, "run-03": {"deadline_at": "2026-01-01T01:00:00"},
+                 "run-04": {"deadline_at": None}, "run-06": {"deadline_at": "9999-12-31T23:59:00+00:00"},
+                 "run-07": {"deadline_at": "0001-01-01T00:00:00+05:00"}}
+    run_ids = ("run-01", "run-02", "run-03", "run-04", "run-05", "run-06", "run-07")
+    if backend == "local":
+        store = LocalRunStore(tmp_path, lock_holder=lock_holder)
+        for run_id in run_ids:
+            _make(store, run_id, Status.RUNNING)
+        for run_id, over in overrides.items():
+            (tmp_path / run_id / "run_meta.json").write_text(meta_text(**over), encoding="utf-8")
+        (tmp_path / "run-05" / "run_meta.json").unlink()
+    else:
+        table = request.getfixturevalue("listing_table")
+        store = DynamoDBRunStore(table, jobs_objects=request.getfixturevalue("jobs_objects"), list_index_name=_LIST_INDEX)
+        for run_id in run_ids:
+            _make(store, run_id, Status.RUNNING)
+        for run_id, over in overrides.items():
+            item = {"run_id": run_id, "item_type": "META", "meta_json": "{}", **json.loads(meta_text(**over))}
+            table.put_item(Item={k: v for k, v in item.items() if v is not None})
+        table.delete_item(Key={"run_id": "run-05", "item_type": "META"})
+    expected = {"run-01": datetime(2026, 1, 1, 1, tzinfo=timezone.utc), "run-02": None, "run-03": None, "run-04": None,
+                "run-05": None, "run-06": None, "run-07": None}
+    rows = {r.run_id: r for r in store.list_runs([Status.RUNNING], limit=None)}
+    assert {run_id: r.deadline_at for run_id, r in rows.items()} == expected
+    heads = {run_id: store.peek_definition_header(run_id) for run_id in expected}
+    assert heads["run-05"] is None and store.peek_definition_header("run-99") is None
+    assert {run_id: (h.deadline_at if h is not None else None) for run_id, h in heads.items()} == expected
+    assert heads["run-02"][:2] == (DEFINITION_SCHEMA_VERSION + 1, "1.5.0")  # 别的格式：头照读，期限不读
 
 
 def _two_ended_store(request, tmp_path: Path, monkeypatch, backend: str):

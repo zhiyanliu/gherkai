@@ -265,15 +265,22 @@ def test_plan_json_keys_are_documented():
 
 
 def test_status_json_keys_are_documented():
+    """样例取 `status --json` 的真渲染器（`render.status_to_dict`）：RunState 的键、取自提交记录的 `deadline_at` 与 `artifacts`。"""
+    from datetime import datetime, timezone
+
     st = M.RunState(run_id="r", status=M.Status.PASSED,
                     jobs={"a": M.JobState("a", M.Status.PASSED, session_id="s", claimed_at="t",
                                           result_id="0123456789abcdef")},
                     started_at="t0", ended_at="t9", high_water_mark=3, claim_count=1)
-    doc = run_state_to_dict(st)
+    artifacts = compose.cloud_artifact_locations(bucket="b", report_prefix="reports", table="t", run_id="r")
+    doc = render.status_to_dict(st, artifacts=artifacts, deadline_at=datetime(2026, 1, 1, 1, tzinfo=timezone.utc))
     assert doc["claim_count"] == 1  # 诊断用的认领计数随运行态输出
     # 正向断言：由执行结果结束的 job 带点名的标识，键进差集（ADR 0041 决策三）；没有点名的 job 省键（见下两例）
     assert doc["jobs"][0]["result_id"] == "0123456789abcdef"
-    doc["artifacts"] = compose.cloud_artifact_locations(bucket="b", report_prefix="reports", table="t", run_id="r")
+    # 正向断言：运行期限取自提交记录，UTC 的 ISO 时刻（与提交记录同一写法）；读不到时省键（ADR 0041 决策三）
+    assert doc["deadline_at"] == "2026-01-01T01:00:00+00:00"
+    assert "deadline_at" not in render.status_to_dict(st, artifacts=artifacts, deadline_at=None)
+    assert {k: v for k, v in doc.items() if k not in ("deadline_at", "artifacts")} == run_state_to_dict(st)  # RunState 部分形状不变
     _assert_documented(doc, section="status")
     # 推进器读不到可用的运行定义、以结束写的 error 变体结束 run 时的形态：run 级 `message`，未结束的 job 记 error、带同一句 job 级
     # 说明 `jobs[].message`
@@ -300,7 +307,7 @@ def _assert_list_runs_value_types(doc: dict) -> None:
             assert r["unreadable"] is True and set(r) == {"run_id", "unreadable", "cli_version"}
         else:
             assert isinstance(r["status"], str) and isinstance(r["detached"], bool)
-            assert all(isinstance(r[k], str) for k in ("started_at", "ended_at", "message") if k in r)
+            assert all(isinstance(r[k], str) for k in ("started_at", "ended_at", "message", "deadline_at") if k in r)
             assert isinstance(r["job_counts"], dict)
             assert all(isinstance(k, str) and type(n) is int for k, n in r["job_counts"].items())
         assert "cli_version" in r and (r["cli_version"] is None or isinstance(r["cli_version"], str))
@@ -322,7 +329,8 @@ def test_list_runs_json_keys_are_documented(tmp_path, monkeypatch, capsys):
     doc = json.loads(capsys.readouterr().out)
     by = {r["run_id"]: r for r in doc["runs"]}
     # 正向断言：条件出现的键确实出现了（少一个 run，差集在缺键上直接变绿）
-    assert {"started_at", "ended_at", "message", "cli_version", "job_counts", "detached"} <= set(by["20261110T080000Z-a00001"])
+    assert {"started_at", "ended_at", "message", "cli_version", "job_counts", "deadline_at", "detached"} <= set(
+        by["20261110T080000Z-a00001"])
     assert doc["cli_version"] == "1.5.0" and by["20261110T090000Z-b00001"]["cli_version"] == doc["cli_version"]
     assert by["20261110T080000Z-a00001"]["cli_version"] == "1.4.0"
     assert by["20261110T100000Z-c00001"]["unreadable"] is True
@@ -460,12 +468,20 @@ def test_explain_json_keys_are_documented():
 
 
 def test_explain_json_for_a_job_without_detail_is_documented():
-    """点名一个已结束而没有判定明细的 job（由结束写结束）时，`scopes[]` 只有这一项、三个键取自运行态；契约页 explain 一节写明这一形态。"""
-    js = _sample_run_result().state.jobs["s.feature:3"]
-    doc = render.explain_without_detail_to_dict(run_id="r", status="error", job_state=js)
-    assert doc["scopes"] == [{"scope_id": "s.feature:3", "status": "skipped", "message": _FAIL_FAST.skipped_message}]
+    """已结束而没有判定明细的 job（由结束写结束）以 job 定义为骨架、状态与说明取自运行态，与有明细的 job 同一形状；契约页 explain 一节
+    写明这一形态。"""
+    from gherkai_cli.__main__ import _explain_skeleton
+
+    result = _sample_run_result()
+    js = result.state.jobs["s.feature:3"]
+    job = next(o.job for o in result.jobs if o.scope_id == "s.feature:3")
+    doc = render.explain_to_dict(run_id="r", status="error", results=[_explain_skeleton(job, js)],
+                                 evidence_reader=lambda refs: (None, None))
+    [scope] = doc["scopes"]
+    assert (scope["scope_id"], scope["status"], scope["message"], scope["has_step_records"]) == (
+        "s.feature:3", "skipped", _FAIL_FAST.skipped_message, False)
     _assert_documented(doc, section="explain")
-    assert "只带 `scope_id`、`status` 与 `message` 三个键" in _sections()["explain"]
+    assert "已结束而没有判定明细的 job" in _sections()["explain"] and "取自运行状态记录" in _sections()["explain"]
 
 
 def test_settle_runs_json_keys_are_documented(tmp_path, capsys):

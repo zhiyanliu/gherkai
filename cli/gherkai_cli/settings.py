@@ -22,12 +22,13 @@ CONFIG_COMMANDS = ("run", "plan", "submit", "status", "explain", "doctor", "list
 # 核对：九个命令的全部长选项恰好由本名单、CLOUD_OPTIONS、DEVICE_OPTIONS 与 [common] 同词键四者拼成，新增选项漏归类即失败。
 PER_CALL_OPTIONS = frozenset({"scope", "tags", "scenario", "step", "json", "quiet", "wait", "all", "full",
                                "fail_fast", "no_report", "engine", "status", "limit", "config", "dry_run"})
-# 只在 --backend cloud 下起作用的选项 → [cloud] 节；本机后端下 [cloud] 整节静默不生效（ADR 0053 决策 3）
-CLOUD_OPTIONS = frozenset({"prefix", "ddb_table", "s3_bucket", "worker_variant"})
+# 只在 --backend cloud 下起作用的选项 → [cloud] 节；本机后端下 [cloud] 整节静默不生效（ADR 0053 决策 3）。云端的各资源名只由 prefix
+# 推出，没有给单个资源另起名字的键（ADR 0033「命名：资源名由一个前缀推出」一节）
+CLOUD_OPTIONS = frozenset({"prefix", "worker_variant"})
 # 有环境变量层的选项：配置值**不写进 args**（否则配置越过环境变量，正是决策 2 要避免的），而是经各解析链的 config_* 形参
-# 插在环境变量之后（prefix / ddb-table / s3-bucket 在 compose.resolve_cloud_target，region / profile 在 resolve_aws_identity，
-# steps-dir 在 _steps_dir_or_error）
-ENV_LAYER_OPTIONS = frozenset({"prefix", "ddb_table", "s3_bucket", "region", "profile", "steps_dir"})
+# 插在环境变量之后（prefix 在 compose.resolve_cloud_target，region / profile 在 resolve_aws_identity，steps-dir 在 _steps_dir_or_error）。
+# 用到这几条解析链的命令都有对应的选项，所以配置值只经各命令自己的选项定义转换
+ENV_LAYER_OPTIONS = frozenset({"prefix", "region", "profile", "steps_dir"})
 # 设备专用选项 → [devices] 的键（ADR 0053 决策 6 映射表）：命令行平铺带平台前缀、配置文件有节层级；它们有环境变量层
 # （GHERKAI_*），解析在设备请求解析那一步、不经本节的同词规则
 DEVICE_OPTIONS = {"android_device_arn": ("devices.android", "arn"), "ios_device_arn": ("devices.ios", "arn"),
@@ -118,6 +119,15 @@ def convert_config_value(action, raw, *, section: str, key: str, path):
     return out if repeat else out[0]
 
 
+def uses_cloud_backend(args) -> bool:
+    """这条命令是否按云端后端处理：给出了云端后端（命令行或 [common] backend 合成之后的 `args.backend`），或 `doctor` 给了 `--prefix`
+    （它给了 `--backend cloud` 或 `--prefix` 才查云端，ADR 0041 决策四）。按这一个判据的有：[cloud] 节是否生效、report-dir 是否按
+    云端的键前缀原样保留（不相对配置文件绝对化）、云端报告前缀的保留前缀检查，与 doctor 是否查云端各项。几处分开判断，任一处改了
+    而别处没改，同一个 report-dir 就会先被绝对化、再被当成键前缀检查。"""
+    return getattr(args, "backend", None) == "cloud" or (
+        getattr(args, "command", None) == "doctor" and getattr(args, "prefix", None) is not None)
+
+
 def apply_project_config(args, parser: argparse.ArgumentParser) -> int | None:
     """parse_args 之后、分派之前：读项目配置文件并合成取值顺序（ADR 0053 决策 2、3）。返回 2（配置文件不可用）或 None。
 
@@ -150,8 +160,8 @@ def apply_project_config(args, parser: argparse.ArgumentParser) -> int | None:
             args.config_filled.add("backend")
         if "backend" in actions and args.backend is None:
             args.backend = BUILTIN_DEFAULTS["backend"]
-        # doctor 只给 --prefix 也做云端检查（_cmd_doctor 的判据），[cloud] 节与「report-dir 是键前缀、不绝对化」同样按云端处理
-        use_cloud = getattr(args, "backend", None) == "cloud" or (args.command == "doctor" and getattr(args, "prefix", None) is not None)
+        # doctor 只给 --prefix 也做云端检查，[cloud] 节与「report-dir 是键前缀、不绝对化」同样按云端处理（判据单点在 uses_cloud_backend）
+        use_cloud = uses_cloud_backend(args)
         for dest, action in actions.items():
             if dest == "backend" or dest in PER_CALL_OPTIONS or dest in DEVICE_OPTIONS:
                 continue
@@ -172,23 +182,6 @@ def apply_project_config(args, parser: argparse.ArgumentParser) -> int | None:
                 value = cfg.resolve_path(value)
             setattr(args, dest, value)
             args.config_filled.add(dest)
-        # 有环境变量层的资源名与身份（prefix / ddb-table / s3-bucket / region / profile）被解析链用到的命令，不一定都有对应选项
-        # （explain 没有 --s3-bucket、doctor 连 --ddb-table 也没有，却照样读 AWS_S3_BUCKET / AWS_DDB_TABLE 并用到桶与表）：
-        # 配置层对它们同样要生效，否则同一份文件让 submit 写进一个桶、explain 去另一个桶读。按节取值、经任一命令的同名选项转换。
-        for dest in sorted(ENV_LAYER_OPTIONS):
-            if dest in args.config_values or dest == "steps_dir":
-                continue
-            section = "cloud" if dest in CLOUD_OPTIONS else "common"
-            if section == "cloud" and not use_cloud:
-                continue
-            key = dest.replace("_", "-")
-            source = cfg.cloud if section == "cloud" else cfg.common
-            if key not in source:
-                continue
-            action = find_option_action(parser, dest)
-            if action is None:
-                continue
-            args.config_values[dest] = convert_config_value(action, source[key], section=section, key=key, path=cfg.path)
     except _config.ConfigError as e:
         progress(str(e))
         return 2
@@ -201,15 +194,6 @@ def apply_project_config(args, parser: argparse.ArgumentParser) -> int | None:
     for dest, default in BUILTIN_DEFAULTS.items():
         if dest in actions and getattr(args, dest) is None:
             setattr(args, dest, default)
-    return None
-
-
-def find_option_action(parser: argparse.ArgumentParser, dest: str):
-    """在九个读配置的命令里找某个 dest 的选项定义（任一命令的那份即可：同名选项各命令类型一致），供配置值转换。"""
-    for name in CONFIG_COMMANDS:
-        for action in option_actions(parser, name):
-            if action.dest == dest:
-                return action
     return None
 
 
@@ -229,7 +213,6 @@ def identity_layers(args) -> dict:
 
 
 def config_layers(args) -> dict:
-    """`compose.resolve_cloud_target` 的配置文件层：身份两项加 prefix / ddb-table / s3-bucket（都有环境变量层，排在它之后）。"""
+    """`compose.resolve_cloud_target` 的配置文件层：身份两项加 prefix（都有环境变量层，排在它之后）。"""
     vals = getattr(args, "config_values", {})
-    return {**identity_layers(args), "config_prefix": vals.get("prefix"),
-            "config_runs_table": vals.get("ddb_table"), "config_bucket": vals.get("s3_bucket")}
+    return {**identity_layers(args), "config_prefix": vals.get("prefix")}

@@ -6,7 +6,8 @@
 - `run` 只有本机后端：给出 cloud 即以退出码 2 结束并指向 submit，此前不做任何检查、不发任何云端调用（ADR 0016 决策 A）；
 - 云端 submit / status / explain 构造了正确的 store adapter：DDB 拿 table 句柄、三个 S3 件套共享同一个 client；submit 的提交记录
   是定义前缀下的一个 jobs 对象加 runs 表里的头与运行态（ADR 0016「cli `--backend {local,cloud}`」节，ADR 0030 决定六「云端提交记录」条）；
-- **prefix 两层命名（ADR 0033）**：--prefix 批量推导默认名（{prefix}runs/artifacts/events/cluster）、单资源 --xxx 覆盖、环境变量兜底；
+- **命名（ADR 0033「命名：资源名由一个前缀推出」一节）**：各资源名只由 --prefix 推出（{prefix}runs/artifacts/events/cluster），
+  没有单资源的选项、环境变量或配置键；
 - **preflight fail-fast**：资源不存在即以退出码 2 结束 + 错误点名 prefix（ADR 0033「preflight fail-fast」节）；缺 boto3、
   建 run 撞 AWS 错同样以退出码 2 结束（ADR 0030 决定七「失败退出码分层」）；
 - CLI 一侧不装配 FargateEngine：起 worker task 的是推进器 Lambda（ADR 0016 决策 C），云端 submit 只写提交记录；
@@ -44,7 +45,7 @@ _META_HEADER = {"Item": {"run_id": "r1", "item_type": "META", "schema_version": 
 
 
 class _FakeTable:
-    """假 DDB table 句柄：DynamoDBRunStore 吃它（put_item/update_item/get_item/load/meta.client.exceptions）。
+    """假 DDB table 句柄：DynamoDBRunStore 吃它（put_item/update_item/get_item/meta.client.exceptions）。
 
     `puts` 留下每次 put_item 的 Item 原样——definition 真值只在云端后端的 DDB 写里（不落本地文件），
     要验「某字段真进了 definition」就从这里取（经 serialize，比断言构造入参更贴真实落库）。
@@ -58,7 +59,6 @@ class _FakeTable:
         self.meta = type("Meta", (), {"client": type("C", (), {"exceptions": type("E", (), {
             "ConditionalCheckFailedException": type("CCFE", (ClientError,), {})})()})()})()
 
-    def load(self): self._record.append(("ddb", "load"))
     def put_item(self, **kw):
         self._record.append(("ddb", "put_item"))
         self.puts.append(kw.get("Item", {}))
@@ -69,13 +69,13 @@ class _FakeTable:
 
 
 class _FakeS3:
-    """假 S3 client：三个件套共享一个；记录 head_bucket / put_object，`puts` 留下每次 put_object 的参数原样（含正文）。"""
+    """假 S3 client：三个件套共享一个；记录 put_object，`puts` 留下每次 put_object 的参数原样（含正文）。没有 head_bucket：用户一侧
+    不探测产物桶（ADR 0033 preflight 节「preflight 探哪些资源」条），哪条路径调了它即失败。"""
     def __init__(self, record):
         self._record = record
         self.id = id(self)  # 用于断言「三个件套拿的是同一个 client」
         self.puts: list[dict] = []
 
-    def head_bucket(self, **kw): self._record.append(("s3", "head_bucket"))
     def put_object(self, **kw):
         self._record.append(("s3", "put_object", kw.get("Key")))
         self.puts.append(kw)
@@ -177,8 +177,7 @@ def _definition(table, s3=None) -> dict:
 
 
 def _clear_resource_env(monkeypatch) -> None:
-    for var in ("AWS_DDB_TABLE", "AWS_S3_BUCKET", "AWS_RESOURCE_PREFIX"):
-        monkeypatch.delenv(var, raising=False)
+    monkeypatch.delenv("AWS_RESOURCE_PREFIX", raising=False)
 
 
 # ---- run 只有本机后端：给出 cloud 即以退出码 2 结束并指向 submit（ADR 0016 决策 A）----
@@ -334,13 +333,13 @@ def test_cloud_submit_wires_stores_with_correct_handles(tmp_path, monkeypatch, c
     fake_s3, made, _ = _patch_cloud_handles(monkeypatch, record)
 
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--ddb-table", "T", "--s3-bucket", "B", "--region", "us-east-1"])
+                 "--prefix", "t-", "--region", "us-east-1"])
     assert rc == 0
 
-    # 钩子按参数被调：ddb 用表名 T、s3 只造一次（三件套共享）
+    # 钩子按参数被调：ddb 用由前缀推出的表名、s3 只造一次（三件套共享）
     ddb_makes = [r for r in record if r[:2] == ("make", "ddb_table")]
     s3_makes = [r for r in record if r[:2] == ("make", "s3_client")]
-    assert ddb_makes == [("make", "ddb_table", "T", "us-east-1", None)]
+    assert ddb_makes == [("make", "ddb_table", "t-runs", "us-east-1", None)]
     assert len(s3_makes) == 1, "S3 client 只该造一次（三个件套共享）"
     assert len(made["s3_clients"]) == 1 and made["s3_clients"][0] is fake_s3
     # 提交记录真写进 DDB——证 store adapter 真拿到可用句柄
@@ -359,26 +358,26 @@ def test_cloud_submit_writes_one_jobs_object_under_the_definitions_prefix(tmp_pa
     feat = tmp_path / "d.feature"
     feat.write_text('Feature: F\n  Scenario: s\n    When "做" \n      """\n      多行正文\n      """\n', encoding="utf-8")
 
-    rc = m.main(["submit", str(feat), "--backend", "cloud", "--ddb-table", "T", "--s3-bucket", "B",
+    rc = m.main(["submit", str(feat), "--backend", "cloud", "--prefix", "t-",
                  "--region", "us-east-1", "--report-dir", "team/reports"])
     assert rc == 0
     run_id = capsys.readouterr().out.strip()
     [put] = fake_s3.puts
-    assert put["Bucket"] == "B" and put["IfNoneMatch"] == "*" and "Tagging" not in put
+    assert put["Bucket"] == "t-artifacts" and put["IfNoneMatch"] == "*" and "Tagging" not in put
     assert re.fullmatch(rf"definitions/{re.escape(run_id)}/[0-9a-f]{{32}}\.json", put["Key"]), put["Key"]
     writes = [r for r in record if r[:2] in (("s3", "put_object"), ("ddb", "put_item"))]
     assert [r[:2] for r in writes] == [("s3", "put_object"), ("ddb", "put_item"), ("ddb", "put_item")]
     head = made["ddb_tables"][0].puts[0]
-    assert head["item_type"] == "META" and head["jobs_ref"] == f"s3://B/{put['Key']}"
+    assert head["item_type"] == "META" and head["jobs_ref"] == f"s3://t-artifacts/{put['Key']}"
     assert "jobs" not in json.loads(head["meta_json"])
     jobs = json.loads(put["Body"])
     assert jobs[0]["scenarios"][0]["steps"][0]["argument"]["content"] == "多行正文"
 
 
-# ---- 两层命名（ADR 0033）：prefix 批量推导默认名 + 单资源覆盖 + 环境变量兜底 ----
+# ---- 命名（ADR 0033「命名：资源名由一个前缀推出」一节）：各资源名只由 prefix 推出，没有单资源覆盖 ----
 
 def test_cloud_submit_prefix_derives_default_names(tmp_path, monkeypatch, capsys):
-    # 不给 --ddb-table/--s3-bucket：全走 prefix 推导（默认 gherkai-）。
+    # 全走 prefix 推导（默认 gherkai-）。提交前检查不探测产物桶（ADR 0033 preflight 节「preflight 探哪些资源」条），不传桶名
     record: list = []
     _, _, preflight_calls = _patch_cloud_handles(monkeypatch, record)
     _clear_resource_env(monkeypatch)
@@ -392,14 +391,14 @@ def test_cloud_submit_prefix_derives_default_names(tmp_path, monkeypatch, capsys
     assert pf["prefix"] == "gherkai-"
     assert pf["runs_table"] == "gherkai-runs"
     assert pf["events_table"] == "gherkai-events"
-    assert pf["bucket"] == "gherkai-artifacts"
     assert pf["cluster"] == "gherkai-cluster"
+    assert "bucket" not in pf and "s3" not in pf
 
 
 def test_cloud_submit_prefix_custom_switches_whole_set(tmp_path, monkeypatch, capsys):
-    # --prefix prod- 一键切整套默认名（多环境）。
+    # --prefix prod- 一键切整套默认名（多环境），jobs 对象写进 prod-artifacts
     record: list = []
-    _, _, preflight_calls = _patch_cloud_handles(monkeypatch, record)
+    fake_s3, _, preflight_calls = _patch_cloud_handles(monkeypatch, record)
     _clear_resource_env(monkeypatch)
 
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--prefix", "prod-",
@@ -407,37 +406,34 @@ def test_cloud_submit_prefix_custom_switches_whole_set(tmp_path, monkeypatch, ca
     assert rc == 0
     pf = preflight_calls[0]
     assert pf["prefix"] == "prod-"
-    assert pf["runs_table"] == "prod-runs" and pf["events_table"] == "prod-events"
-    assert pf["bucket"] == "prod-artifacts" and pf["cluster"] == "prod-cluster"
+    assert pf["runs_table"] == "prod-runs" and pf["events_table"] == "prod-events" and pf["cluster"] == "prod-cluster"
     assert ("make", "ddb_table", "prod-runs", "us-east-1", None) in record
+    assert [put["Bucket"] for put in fake_s3.puts] == ["prod-artifacts"]
 
 
-def test_cloud_submit_single_resource_override_beats_prefix(tmp_path, monkeypatch, capsys):
-    # 单资源 --xxx 覆盖：给完整终值，prefix 自然不参与（覆盖不走「拼默认名」路径，无特判）。
+@pytest.mark.parametrize("argv_head", [["submit", "F"], ["status", "r1"], ["explain", "r1"], ["list-runs"], ["settle-runs"],
+                                       ["doctor"]], ids=lambda h: h[0])
+@pytest.mark.parametrize("flag", ["--ddb-table", "--s3-bucket"])
+def test_no_command_accepts_a_per_resource_name_flag(tmp_path, argv_head, flag):
+    """没有给单个资源另起名字的选项（ADR 0033「命名」一节，被拒方案「给表与桶单独起名的覆盖层」）：各命令上都按不认识的参数以
+    退出码 2 结束。"""
+    argv = [str(_write_feature(tmp_path)) if a == "F" else a for a in argv_head]
+    with pytest.raises(SystemExit) as ei:
+        m._build_parser().parse_args([*argv, "--backend", "cloud", flag, "x"])
+    assert ei.value.code == 2
+
+
+def test_cloud_commands_ignore_the_retired_per_resource_env_vars(tmp_path, monkeypatch, capsys):
+    # AWS_DDB_TABLE / AWS_S3_BUCKET 不再是产品的入口：设了也按 prefix 推出表名与桶名
     record: list = []
-    _, _, preflight_calls = _patch_cloud_handles(monkeypatch, record)
+    fake_s3, _, _ = _patch_cloud_handles(monkeypatch, record)
     _clear_resource_env(monkeypatch)
-
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--prefix", "prod-",
-                 "--ddb-table", "custom-runs", "--s3-bucket", "custom-artifacts", "--region", "us-east-1"])
-    assert rc == 0
-    pf = preflight_calls[0]
-    assert pf["runs_table"] == "custom-runs"       # 覆盖，非 prod-runs
-    assert pf["bucket"] == "custom-artifacts"      # 覆盖
-    assert pf["events_table"] == "prod-events"     # 没有覆盖参数 → 仍走 prefix
-    assert pf["cluster"] == "prod-cluster"
-
-
-def test_cloud_submit_table_bucket_from_env(tmp_path, monkeypatch, capsys):
-    # 环境变量兜底：AWS_DDB_TABLE/AWS_S3_BUCKET 供值时无需 flag（优先级：flag > env > prefix 推导）
-    record: list = []
-    _, _, preflight_calls = _patch_cloud_handles(monkeypatch, record)
     monkeypatch.setenv("AWS_DDB_TABLE", "ET")
     monkeypatch.setenv("AWS_S3_BUCKET", "EB")
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"])
     assert rc == 0
-    assert ("make", "ddb_table", "ET", "us-east-1", None) in record
-    assert preflight_calls[0]["bucket"] == "EB"
+    assert [r for r in record if r[:2] == ("make", "ddb_table")] == [("make", "ddb_table", "gherkai-runs", "us-east-1", None)]
+    assert [put["Bucket"] for put in fake_s3.puts] == ["gherkai-artifacts"]
 
 
 def test_cloud_submit_missing_boto3_exits_2(tmp_path, monkeypatch, capsys):
@@ -450,7 +446,7 @@ def test_cloud_submit_missing_boto3_exits_2(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(m.compose, "preflight_cloud_resources", boom_import)
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--ddb-table", "T", "--s3-bucket", "B", "--region", "us-east-1"])
+                 "--region", "us-east-1"])
     assert rc == 2
     assert "boto3" in capsys.readouterr().err
 
@@ -458,14 +454,14 @@ def test_cloud_submit_missing_boto3_exits_2(tmp_path, monkeypatch, capsys):
 # ---- preflight fail-fast：资源不存在 → 退出码 2 + 错误点名 prefix ----
 
 def test_cloud_submit_preflight_missing_resource_exits_2_names_prefix(tmp_path, monkeypatch, capsys):
-    # preflight 返回非 None（某资源不存在）→ 以退出码 2 结束，错误串含 prefix（引导「prefix 配错/CDK 没部署」）。
+    # preflight 返回非 None（某资源不存在）→ 以退出码 2 结束，原样转述它的说明（点名缺的那一项与前缀）。
     record: list = []
     _patch_cloud_handles(monkeypatch, record,
-                         preflight_err="--backend cloud 资源缺失：DynamoDB 表 gherkai-events（用 --prefix='gherkai-' 拼出）不存在——是 --prefix 配错、还是后端未部署（gherkai deploy）？")
+                         preflight_err="--backend cloud 的后端缺少一项资源：用 --prefix='gherkai-' 拼出的 events 表 gherkai-events 不存在。")
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"])
     assert rc == 2
     err = capsys.readouterr().err
-    assert "资源缺失" in err and "--prefix" in err and "gherkai deploy" in err
+    assert "缺少一项资源" in err and "--prefix='gherkai-'" in err
 
 
 # ---- 一个 run 的规模上限（ADR 0025「一个 run 的规模上限」）：云端 submit 与 plan 同一句说明、退出码 2，没有连云端 ----
@@ -506,11 +502,12 @@ def test_cloud_submit_create_run_aws_error_exits_2(tmp_path, monkeypatch, capsys
 
     monkeypatch.setattr(m.compose, "_make_ddb_table", make_failing)
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--ddb-table", "T", "--s3-bucket", "B", "--region", "us-east-1"])
+                 "--region", "us-east-1"])
     assert rc == 2
     err = capsys.readouterr().err
-    # 出错的是头的写（运行态之前）：这个 run 确定没有建成，不说「不确定」
-    assert "云端不可达" in err and "没有建立 run，处理好原因之后请重新提交。" in err
+    # 出错的是头的写（运行态之前）：这个 run 确定没有建成，不说「不确定」；点名出错的那一项（运行状态表）与前缀
+    assert "写提交记录失败（运行状态表 gherkai-runs，用 --prefix='gherkai-' 拼出）" in err
+    assert "没有建立 run，处理好原因之后请重新提交。" in err and "产物桶" not in err
     assert "不确定" not in err and "Traceback" not in err
 
 
@@ -536,11 +533,31 @@ def test_cloud_submit_jobs_object_write_failure_exits_2_before_any_table_write(t
 
     fake_s3.put_object = failing_put
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--ddb-table", "T", "--s3-bucket", "B", "--region", "us-east-1"])
+                 "--region", "us-east-1"])
     cap = capsys.readouterr()
     assert rc == 2 and cap.out == ""
     assert sentence in cap.err and "不确定" not in cap.err and "Traceback" not in cap.err
     assert ("ddb", "put_item") not in record and made["ddb_tables"][0].puts == []
+    if sentence == _NOT_CREATED:
+        # 资源检查不探测产物桶，桶这一侧的问题由写 jobs 对象这一步报出、点名桶（ADR 0033 preflight 节「preflight 探哪些资源」条）
+        assert "写提交记录失败（产物桶 gherkai-artifacts，用 --prefix='gherkai-' 拼出）" in cap.err
+
+
+def test_cloud_submit_create_run_network_error_names_both_table_and_bucket(tmp_path, monkeypatch, capsys):
+    # 没有收到响应的错误（网络）分不出出在哪一步：两项都点名
+    from botocore.exceptions import EndpointConnectionError
+
+    record: list = []
+    fake_s3, _, _ = _patch_cloud_handles(monkeypatch, record)
+
+    def failing_put(**kw):
+        raise EndpointConnectionError(endpoint_url="https://s3.us-east-1.amazonaws.com")
+
+    fake_s3.put_object = failing_put
+    assert m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"]) == 2
+    err = capsys.readouterr().err
+    assert "写提交记录失败（运行状态表 gherkai-runs 或产物桶 gherkai-artifacts，用 --prefix='gherkai-' 拼出）" in err
+    assert _NOT_CREATED in err
 
 
 def _state_put_failing_with(make, error):
@@ -649,8 +666,8 @@ def test_local_does_not_inject_artifact_s3(tmp_path, monkeypatch):
 
 # ---- artifacts cloud 下是 s3://+ddb:// 形态 ----
 
-def test_status_cloud_artifacts_follow_the_given_table_bucket_and_report_dir(monkeypatch, capsys):
-    """status --json 的 artifacts 按给出的表名、桶名（环境变量）与 --report-dir 前缀拼：s3:// 报告与判定明细、ddb:// 元信息。"""
+def test_status_cloud_artifacts_follow_the_prefix_and_report_dir(monkeypatch, capsys):
+    """status --json 的 artifacts 按由前缀推出的表名、桶名与 --report-dir 前缀拼：s3:// 报告与判定明细、ddb:// 元信息。"""
     class _PassedTable:
         def get_item(self, **kw):
             if kw["Key"]["item_type"] == "META":
@@ -658,19 +675,18 @@ def test_status_cloud_artifacts_follow_the_given_table_bucket_and_report_dir(mon
             return {"Item": {"run_id": "r1", "item_type": "STATE", "status": "passed", "jobs": {}}}
 
     _patch_skew(monkeypatch)
-    monkeypatch.setenv("AWS_S3_BUCKET", "B")
     monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _PassedTable())
-    assert m.main(["status", "r1", "--backend", "cloud", "--ddb-table", "T", "--report-dir", "runs",
+    assert m.main(["status", "r1", "--backend", "cloud", "--prefix", "t-", "--report-dir", "runs",
                    "--region", "us-east-1", "--json"]) == 0
     art = json.loads(capsys.readouterr().out)["artifacts"]
-    assert art["jobs_dir"] == "s3://B/runs/r1/jobs/"
-    assert art["run_meta"] == "ddb://T/r1#META" and art["run_state"] == "ddb://T/r1#STATE"
-    assert art["report_index"] == "s3://B/runs/r1/index.html"
+    assert art["jobs_dir"] == "s3://t-artifacts/runs/r1/jobs/"
+    assert art["run_meta"] == "ddb://t-runs/r1#META" and art["run_state"] == "ddb://t-runs/r1#STATE"
+    assert art["report_index"] == "s3://t-artifacts/runs/r1/index.html"
 
 
 def test_status_cloud_reads_only_the_head_and_never_builds_an_s3_client(monkeypatch, capsys):
     """不带 `--wait` 的云端 status 只读提交记录的头与运行态（ADR 0030 决定六「读整份定义」一项末句）：不取 jobs 对象、不起 S3 client，
-    读 META 时只投影头部的两个属性。"""
+    读 META 时只投影头部的三个属性（记录格式版本、写出版本与期限）。"""
     gets: list[dict] = []
 
     class _PassedTable:
@@ -683,10 +699,10 @@ def test_status_cloud_reads_only_the_head_and_never_builds_an_s3_client(monkeypa
     _patch_skew(monkeypatch)
     monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _PassedTable())
     monkeypatch.setattr(m.compose, "_make_s3_client", lambda **kw: pytest.fail("不带 --wait 的 status 不该起 S3 client"))
-    assert m.main(["status", "r1", "--backend", "cloud", "--ddb-table", "T", "--region", "us-east-1", "--json"]) == 0
+    assert m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1", "--json"]) == 0
     capsys.readouterr()
     [head_read] = [kw for kw in gets if kw["Key"]["item_type"] == "META"]
-    assert set(head_read["ExpressionAttributeNames"].values()) == {"schema_version", "cli_version"}
+    assert set(head_read["ExpressionAttributeNames"].values()) == {"schema_version", "cli_version", "deadline_at"}
 
 
 # ---- submit/status cloud 的 preflight/fail-fast 接线 ----
@@ -831,7 +847,7 @@ def _install_fake_tunnel(monkeypatch) -> _FakeTunnelService:
 
 
 def _cloud_submit_argv(tmp_path: Path, *extra: str) -> list[str]:
-    return ["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--ddb-table", "T", "--region", "us-east-1",
+    return ["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1",
             *extra]
 
 
@@ -960,7 +976,7 @@ def test_cloud_submit_does_not_consult_local_worker(tmp_path, monkeypatch, capsy
     monkeypatch.setattr(m.compose, "engine_min_grace", lambda engine: (_ for _ in ()).throw(
         AssertionError("云端后端不该向本机 worker 问停止宽限下限")))
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--ddb-table", "T", "--region", "us-east-1"])
+                 "--region", "us-east-1"])
     assert rc == 0
 
 
@@ -973,7 +989,7 @@ def test_cloud_submit_omits_steps_dir_and_warns_when_given(tmp_path, monkeypatch
     steps.mkdir()
     box = _spy_run_meta(monkeypatch)
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--steps-dir", str(steps),
-                 "--ddb-table", "T", "--region", "us-east-1"])
+                 "--region", "us-east-1"])
     assert rc == 0                     # 警告不拦
     assert box["steps_dir"] is None    # definition 不带该字段（serialize 侧 omit-when-None）
     assert "--steps-dir 不生效" in capsys.readouterr().err
@@ -989,7 +1005,7 @@ def test_cloud_submit_ignores_default_steps_dir_silently(tmp_path, monkeypatch, 
     monkeypatch.chdir(tmp_path)
     box = _spy_run_meta(monkeypatch)
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--ddb-table", "T", "--region", "us-east-1"])
+                 "--region", "us-east-1"])
     assert rc == 0 and box["steps_dir"] is None
     assert "--steps-dir" not in capsys.readouterr().err
 
@@ -1031,7 +1047,7 @@ def test_skew_warn_and_skip_pass_through_with_one_line(tmp_path, monkeypatch, ca
         _, _, preflight_calls = _patch_cloud_handles(
             monkeypatch, record, skew=(verdict, f"提示：{verdict} 判定一行"))
         rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                     "--ddb-table", "T", "--region", "us-east-1"])
+                     "--region", "us-east-1"])
         assert rc == 0, verdict
         assert len(preflight_calls) == 1, verdict          # 闸放行 → 资源 preflight 照常执行
         assert f"提示：{verdict} 判定一行" in capsys.readouterr().err
@@ -1042,7 +1058,7 @@ def test_skew_ok_is_silent(tmp_path, monkeypatch, capsys):
     record: list = []
     _patch_cloud_handles(monkeypatch, record, skew=("ok", ""))
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--ddb-table", "T", "--region", "us-east-1"])
+                 "--region", "us-east-1"])
     assert rc == 0 and "版本" not in capsys.readouterr().err
 
 
@@ -1051,7 +1067,7 @@ def test_skew_reads_stamp_with_resolved_prefix(tmp_path, monkeypatch):
     record: list = []
     _patch_cloud_handles(monkeypatch, record)
     m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--prefix", "stage-",
-            "--ddb-table", "T", "--region", "us-east-1"])
+            "--region", "us-east-1"])
     assert ("ssm", "read_backend_version", "stage-") in record
 
 
@@ -1117,7 +1133,7 @@ def test_submit_cloud_resolves_default_variant_into_definition(tmp_path, monkeyp
     record: list = []
     _, made, _ = _patch_cloud_handles(monkeypatch, record)
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--ddb-table", "T", "--region", "us-east-1"])
+                 "--region", "us-east-1"])
     assert rc == 0
     assert made["variant"][0]["variant"] is None   # 没给 flag：交给解析取默认指针
     meta = _definition(made["ddb_tables"][0])
@@ -1130,7 +1146,7 @@ def test_submit_cloud_resolves_variant_into_definition(tmp_path, monkeypatch, ca
     record: list = []
     _, made, _ = _patch_cloud_handles(monkeypatch, record)
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--ddb-table", "T", "--region", "us-east-1", "--worker-variant", "login"])
+                 "--region", "us-east-1", "--worker-variant", "login"])
     assert rc == 0
     assert made["variant"][0]["variant"] == "login"
     meta = _definition(made["ddb_tables"][0])
@@ -1144,14 +1160,14 @@ def test_variant_gate_only_probes_engines_the_run_uses(tmp_path, monkeypatch, ca
     record: list = []
     _, made, _ = _patch_cloud_handles(monkeypatch, record)
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--ddb-table", "T", "--region", "us-east-1"])
+                 "--region", "us-east-1"])
     assert rc == 0
     assert made["variant"][0]["engines"] == ["novaact"]
 
     record2: list = []
     _, made2, _ = _patch_cloud_handles(monkeypatch, record2)
     rc = m.main(["submit", str(_two_engine_feature(tmp_path)), "--backend", "cloud",
-                 "--ddb-table", "T", "--region", "us-east-1"])
+                 "--region", "us-east-1"])
     assert rc == 0
     assert made2["variant"][0]["engines"] == ["midscene", "novaact"]
     meta = _definition(made2["ddb_tables"][0])
@@ -1166,7 +1182,7 @@ def test_variant_gate_reuses_the_one_stamp_read(tmp_path, monkeypatch, capsys):
     _, made, _ = _patch_cloud_handles(monkeypatch, record)
     monkeypatch.setattr(m, "_installed_version", lambda: "1.4.0")
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--prefix", "stage-",
-                 "--ddb-table", "T", "--region", "us-east-1"])
+                 "--region", "us-east-1"])
     assert rc == 0
     reads = [r for r in record if r[:2] == ("ssm", "read_backend_version")]
     assert len(reads) == 1, "戳该只读一次（skew 闸读、variant 解析复用）"
@@ -1185,7 +1201,7 @@ def test_variant_missing_exits_2_with_the_errors_message(tmp_path, monkeypatch, 
     record: list = []
     _patch_cloud_handles(monkeypatch, record, variant_err=err)
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--worker-variant", "login",
-                 "--ddb-table", "T", "--region", "us-east-1"])
+                 "--region", "us-east-1"])
     assert rc == 2
     assert "push-worker" in capsys.readouterr().err
     assert not [r for r in record if r[0] == "ddb"], "拦下时不该碰 runs 表（挡在 create_run 前）"
@@ -1213,7 +1229,7 @@ def test_skew_block_prevents_both_resource_preflight_and_variant(tmp_path, monke
     _, made, preflight_calls = _patch_cloud_handles(
         monkeypatch, record, skew=("block", "版本 skew：本机 CLI 新于后端"))
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--ddb-table", "T", "--region", "us-east-1"])
+                 "--region", "us-east-1"])
     assert rc == 2
     assert preflight_calls == [] and made["variant"] == []
 
@@ -1224,7 +1240,7 @@ def test_resource_preflight_failure_prevents_variant_resolution(tmp_path, monkey
     record: list = []
     _, made, _ = _patch_cloud_handles(monkeypatch, record, preflight_err="资源缺失：ECS cluster …")
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--ddb-table", "T", "--region", "us-east-1"])
+                 "--region", "us-east-1"])
     assert rc == 2
     assert made["variant"] == []
 
@@ -1254,7 +1270,7 @@ def test_variant_resolution_prints_one_line_per_engine(tmp_path, monkeypatch, ca
     record: list = []
     _patch_cloud_handles(monkeypatch, record)
     rc = m.main(["submit", str(_two_engine_feature(tmp_path)), "--backend", "cloud",
-                 "--ddb-table", "T", "--region", "us-east-1", "--worker-variant", "login"])
+                 "--region", "us-east-1", "--worker-variant", "login"])
     assert rc == 0
     err = capsys.readouterr().err
     for engine in ("novaact", "midscene"):
@@ -1283,7 +1299,7 @@ def test_worker_variant_valid_names_pass_entry_validation(tmp_path, monkeypatch,
     _, made, _ = _patch_cloud_handles(monkeypatch, record)
     for good in ("base", "login", "checkout-v2", "v1.2_x"):
         rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                     "--ddb-table", "T", "--region", "us-east-1", "--worker-variant", good])
+                     "--region", "us-east-1", "--worker-variant", good])
         assert rc == 0, good
     assert [c["variant"] for c in made["variant"]] == ["base", "login", "checkout-v2", "v1.2_x"]
 
@@ -1372,6 +1388,27 @@ def test_status_cloud_json_includes_artifact_locations(monkeypatch, capsys):
     assert doc["artifacts"]["report_index"] == "s3://gherkai-artifacts/reports/r1/index.html"
     assert doc["artifacts"]["jobs_dir"] == "s3://gherkai-artifacts/reports/r1/jobs/"
     assert doc["artifacts"]["run_meta"] == "ddb://gherkai-runs/r1#META"
+    assert "deadline_at" not in doc  # 头里没有期限：省键（ADR 0041 决策三）
+
+
+def test_status_cloud_json_carries_the_deadline_from_the_head(monkeypatch, capsys):
+    """云端 `status --json` 顶层的 `deadline_at` 取自过记录格式版本的闸时读到的那份头（META 顶层的期限），不为它另读、不取 jobs 对象。"""
+    gets: list[dict] = []
+
+    class _Table:
+        def get_item(self, **kw):
+            gets.append(kw)
+            if kw["Key"]["item_type"] == "META":
+                return {"Item": {**_META_HEADER["Item"], "deadline_at": "2026-01-01T01:00:00+00:00"}}
+            return {"Item": {"run_id": "r1", "item_type": "STATE", "status": "running", "jobs": {}}}
+
+    _patch_skew(monkeypatch)
+    monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _Table())
+    monkeypatch.setattr(m.compose, "_make_s3_client", lambda **kw: pytest.fail("不带 --wait 的 status 不该起 S3 client"))
+    assert m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1", "--json"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["deadline_at"] == "2026-01-01T01:00:00+00:00" and doc["status"] == "running"
+    assert [kw["Key"]["item_type"] for kw in gets] == ["META", "STATE"]
 
 
 # ---- 运行期限进 definition（ADR 0054 决策二）：云端后端的每 job 尾段固定 210 秒，不看停止宽限 ----
@@ -1385,7 +1422,7 @@ def test_cloud_submit_writes_deadline_with_the_cloud_per_job_tail(tmp_path, monk
     record: list = []
     _, made, _ = _patch_cloud_handles(monkeypatch, record)
     rc = m.main(["submit", str(_two_engine_feature(tmp_path)), "--backend", "cloud", "--default-job-timeout", "600",
-                 "--ddb-table", "T", "--region", "us-east-1"])
+                 "--region", "us-east-1"])
     assert rc == 0
     meta = _definition(made["ddb_tables"][0])
     assert _deadline_offset_s(meta) == 900 + 2 * (600 + 210)
@@ -1395,6 +1432,114 @@ def test_cloud_submit_writes_deadline_with_the_cloud_per_job_tail(tmp_path, monk
     record2: list = []
     _, made2, _ = _patch_cloud_handles(monkeypatch, record2)
     rc = m.main(["submit", str(_two_engine_feature(tmp_path)), "--backend", "cloud",
-                 "--ddb-table", "T", "--region", "us-east-1"])
+                 "--region", "us-east-1"])
     assert rc == 0
     assert _deadline_offset_s(_definition(made2["ddb_tables"][0])) == 900 + 2 * (300 + 210)  # 桌面缺省预算 300
+
+
+# ---- 报告前缀与产物桶的保留前缀重叠（ADR 0033「资源清单」3.）：入参校验，先于任何云端读 ----
+
+def _forbid_cloud_reads(monkeypatch) -> None:
+    """入口检查之后的每一步云端读一调即失败：解析云端目标与身份（会读 profile 的配置）、版本闸、各类句柄、boto3 会话本身。"""
+    def forbidden(*a, **k):
+        raise AssertionError("保留前缀检查不过时不该走到任何云端读")
+
+    for name in ("resolve_cloud_target", "resolve_aws_identity", "check_backend_skew", "read_backend_version",
+                 "_make_ddb_table", "_make_s3_client", "preflight_cloud_resources", "probe_aws_identity"):
+        monkeypatch.setattr(m.compose, name, forbidden)
+    monkeypatch.setattr(m, "_cloud_skew_gate", forbidden)
+    monkeypatch.setattr(m._InterruptState, "install", forbidden)   # status --wait 与 settle-runs：在装中断处理器之前就结束
+    import boto3
+    monkeypatch.setattr(boto3.session, "Session", forbidden)
+
+
+_REPORT_PREFIX_ARGV = {
+    "submit": lambda tmp_path: ["submit", str(_write_feature(tmp_path)), "--backend", "cloud"],
+    "status": lambda tmp_path: ["status", "r1", "--backend", "cloud"],
+    "status --wait": lambda tmp_path: ["status", "r1", "--backend", "cloud", "--wait"],
+    "explain": lambda tmp_path: ["explain", "r1", "--backend", "cloud"],
+    "settle-runs": lambda tmp_path: ["settle-runs", "--backend", "cloud"],
+    "settle-runs run_id": lambda tmp_path: ["settle-runs", "r1", "--backend", "cloud"],
+    "doctor": lambda tmp_path: ["doctor", "--backend", "cloud"],
+    "doctor --prefix": lambda tmp_path: ["doctor", "--prefix", "p-"],
+}
+
+
+@pytest.mark.parametrize("command", list(_REPORT_PREFIX_ARGV))
+@pytest.mark.parametrize("report_dir, reserved", [("definitions", "definitions"), ("definitions/", "definitions"),
+                                                  ("definitions/x", "definitions"), ("apps", "apps"), ("apps/y", "apps")])
+def test_cloud_report_prefix_in_a_reserved_prefix_exits_2_before_any_cloud_read(tmp_path, monkeypatch, capsys, command,
+                                                                                 report_dir, reserved):
+    """用到报告前缀的云端命令都在入口以退出码 2 结束，说明陈述这个报告前缀与它落进的那个前缀；不读 AWS（含云端后端接口版本的比对），
+    没有凭证、profile 读不出时也是这一句。doctor 不出检查项。"""
+    _forbid_cloud_reads(monkeypatch)
+    monkeypatch.setenv("AWS_PROFILE", "no-such-profile-anywhere")
+    rc = m.main([*_REPORT_PREFIX_ARGV[command](tmp_path), "--report-dir", report_dir, "--json"]
+                if command.startswith("doctor") else [*_REPORT_PREFIX_ARGV[command](tmp_path), "--report-dir", report_dir])
+    cap = capsys.readouterr()
+    assert rc == 2 and cap.out == ""
+    assert cap.err.splitlines() == [
+        f"--report-dir 给出的报告前缀 {report_dir!r} 与产物桶的保留前缀 {reserved}/ 重叠（等于它或在它之下）。"
+        "产物桶里的 definitions/ 与 apps/ 分别存放提交记录与安装包，云端的报告前缀不能等于它们，也不能落在它们之下。"
+        "请换一个报告前缀（默认 reports）后重新执行。"]
+
+
+def test_cloud_report_prefix_from_the_config_file_is_checked_the_same_way(tmp_path, monkeypatch, capsys):
+    # 各层取值来源合并之后再判：配置文件 [common] report-dir 给出的保留前缀同样被拒，说明点名文件、节与键
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "gherkai.toml").write_text("[common]\nbackend = 'cloud'\nreport-dir = 'apps'\n", encoding="utf-8")
+    _forbid_cloud_reads(monkeypatch)
+    assert m.main(["status", "r1"]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith(f"配置文件 {(tmp_path / 'gherkai.toml').resolve()} 的 [common] report-dir 给出的报告前缀 'apps' 与"
+                          "产物桶的保留前缀 apps/ 重叠")
+
+
+@pytest.mark.parametrize("argv", [
+    ["status", "r1", "--backend", "cloud", "--report-dir", "definitionsX"],
+    ["status", "r1", "--backend", "cloud", "--report-dir", "reports"],
+    ["status", "r1", "--backend", "cloud", "--report-dir", "team/apps"],
+    ["list-runs", "--backend", "cloud", "--report-dir", "definitions"],   # 云端 list-runs 不用报告前缀，照旧忽略它
+], ids=["prefix-lookalike", "default", "nested-lookalike", "list-runs"])
+def test_report_prefix_outside_the_reserved_prefixes_and_cloud_list_runs_go_on(argv, monkeypatch, capsys):
+    reached: list = []
+    monkeypatch.setattr(m, "_cloud_skew_gate", lambda target, **kw: (reached.append(target.prefix), (2, None))[1])
+    monkeypatch.setattr(m.compose, "resolve_region", lambda r, p, **kw: "us-east-1")
+    assert m.main(argv) == 2
+    assert reached == ["gherkai-"] and "保留前缀" not in capsys.readouterr().err
+
+
+def test_local_report_dir_named_like_a_reserved_prefix_is_a_path_and_not_checked(tmp_path, monkeypatch, capsys):
+    # 本机后端的报告目录是路径，不在这条规则内：名为 definitions 的目录照常是报告目录
+    monkeypatch.chdir(tmp_path)
+    assert m.main(["status", "r1", "--report-dir", "definitions"]) == 2
+    err = capsys.readouterr().err
+    assert "保留前缀" not in err and "未找到 run" in err
+
+
+# ---- 不带 --wait 的云端 status 的期限提示（ADR 0041 决策七「人读形态」）：与本机同一句、同一个判断 ----
+
+@pytest.mark.parametrize("status, after, hinted", [("running", 301, True), ("running", 299, False), ("passed", 3600, False)])
+def test_status_cloud_gives_the_overdue_hint_from_the_head_only(monkeypatch, capsys, status, after, hinted):
+    """云端只读提交记录的头与运行态：期限取自过记录格式版本的闸时读到的那份头（META 顶层，一次 GetItem，投影只取记录格式版本、写出
+    版本与期限，不取 meta_json 与 jobs 对象），不为提示另读；未结束而已过期限加 300 秒才给那一句，已结束的不给。"""
+    from datetime import datetime, timezone
+
+    gets: list[dict] = []
+
+    class _Table:
+        def get_item(self, **kw):
+            gets.append(kw)
+            if kw["Key"]["item_type"] == "META":
+                return {"Item": {**_META_HEADER["Item"], "deadline_at": "2026-01-01T01:00:00+00:00"}}
+            return {"Item": {"run_id": "r1", "item_type": "STATE", "status": status, "jobs": {}}}
+
+    _patch_skew(monkeypatch)
+    monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _Table())
+    monkeypatch.setattr(m.compose, "_make_s3_client", lambda **kw: pytest.fail("不带 --wait 的 status 不该起 S3 client"))
+    monkeypatch.setattr(m.compose, "now", lambda: datetime.fromtimestamp(1767229200 + after, tz=timezone.utc))
+    rc = m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1"])
+    assert rc == (0 if status != "failed" else 1)
+    assert (m.render.OVERDUE_HINT in capsys.readouterr().err.splitlines()) is hinted
+    [read] = [kw for kw in gets if kw["Key"]["item_type"] == "META"]
+    assert set(read["ExpressionAttributeNames"].values()) == {"schema_version", "cli_version", "deadline_at"}

@@ -28,6 +28,7 @@ import ast
 import functools
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -608,7 +609,13 @@ def _settle_sentences() -> list[str]:
             compose.lambda_probe_failure("p-kicker", "p-", _client_error("ResourceNotFoundException")),
             compose.lambda_probe_failure("p-kicker", "p-", _client_error("AccessDeniedException")),
             compose.runs_table_probe_failure("p-runs", "p-", _client_error("ResourceNotFoundException")),
-            compose.runs_table_probe_failure("p-runs", "p-", _client_error("AccessDeniedException"))]
+            compose.runs_table_probe_failure("p-runs", "p-", _client_error("AccessDeniedException")),
+            compose.missing_resource("ECS cluster", "p-cluster", "p-"),
+            compose.unreadable_resource("ECS task definition", "p-novaact-worker", "p-", _client_error("ThrottlingException")),
+            compose.table_probe_failure(compose.EVENTS_TABLE_KIND, "p-events", "p-", _client_error("ResourceNotFoundException")),
+            render.OVERDUE_HINT,
+            m._cloud_create_failed(cloud_target, _client_error("AccessDenied")),
+            m._reserved_report_prefix_message(SimpleNamespace(report_dir="definitions/x"), "definitions")]
     out.append(m._unreadable_state_message("r", ValueError("坏了"), Path("/r/reports")))
     sweeps = [run_dir.StagingSweep("n", run_dir.StagingOutcome.SKIPPED, skip, boundary=checks[0], error=unavailable)
               for skip in run_dir.StagingSkip]

@@ -2,7 +2,8 @@
 
 为什么是 core 应用服务、不是每个组合根各写一遍：实时写的编排（逐 job 的提交点 / RUNNING 中间态 / 按 scope_id 增量刷 / 收尾的
 结束写与从记录组装结果）对 cli / WebUI / 未来 cron **完全一致，只有注入的 store adapter 不同**。让每个前端各写一遍必漂移。故收成依赖
-Store **ports**（不含具体 adapter、不含执行 reducer）的服务，组合根只注入 adapter。
+Store **ports**（不含具体 adapter、不含执行 reducer）的服务，组合根只注入 adapter。三个 store 另要实现探活（`ports.Preflight`，建 run
+之前调一次）：本服务只由本机组合根装配，探活是本机 store 的接口、不在端口上（ADR 0030 决定七）。
 
 架构对位：schedule 编排**执行**（Engine port），RunPersistence 编排**存储**（Store ports），两者平级、
 都在 core、由组合根组合。schedule 一行不碰 store——它经 on_event / on_job_complete 两个回调把事件/JobResult
@@ -47,7 +48,7 @@ from gherkai_core.model import (
     Status,
 )
 from gherkai_core.named_details import load_named_details, new_result_id
-from gherkai_core.ports import ReportStore, ResultStore, RunStore
+from gherkai_core.ports import ReportStoreWithPreflight, ResultStoreWithPreflight, RunStoreWithPreflight
 from gherkai_core.project import assemble_run_result, representative_session
 from gherkai_core.run_deadline import system_wall_clock
 from gherkai_core.run_status import CommitOutcome, StopSource, ending_of_stop, state_without_record
@@ -102,9 +103,9 @@ class RunPersistence:
     def __init__(
         self,
         run_id: str,
-        run_store: RunStore,
-        result_store: ResultStore,
-        report_store: ReportStore | None = None,
+        run_store: RunStoreWithPreflight,
+        result_store: ResultStoreWithPreflight,
+        report_store: ReportStoreWithPreflight | None = None,
         *,
         clock: Callable[[], datetime] = system_wall_clock,
     ) -> None:
@@ -128,12 +129,13 @@ class RunPersistence:
 
         满足 ADR 0027「提交即返回 runId」——definition 必先于批量运行存在。
 
-        **create_run 前先 preflight**：探底层可达（云端探表/桶，local no-op）。桶/表名错
-        一律在此暴露，组合根 gated except 归到退出码 2。探活在 create_run（真写）之前、早于起 worker，不产生引擎费用。
+        **create_run 前先探活**（ADR 0030 决定七）：三个 store 各探自己的后端（`ports.Preflight`，探活不在 store 端口上，所以构造参数
+        要的是端口加探活的 store）。本服务只由本机的组合根装配（前台 run），本机 adapter 的探活是 no-op；云端后端只有 submit，它在建
+        run 之前另做资源检查，不经这里。探活在 create_run（真写）之前、早于起 worker，任一个失败即不建 run，组合根归到退出码 2。
         """
         initial = initial_run_state(run_meta, started_at=started_at)
         with self._lock:
-            # 探活先于任何写：三个 store 各探自己的后端（云端探表/桶失败即抛，local no-op）
+            # 探活先于任何写：三个 store 各探自己的后端
             self._run_store.preflight()
             self._result_store.preflight()
             if self._report_store is not None:

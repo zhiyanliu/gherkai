@@ -2700,7 +2700,8 @@ def test_doctor_no_engine_at_all_fails_locally_but_not_for_cloud(monkeypatch, ca
     # 云端后端不需要本机 worker：engines.any 降为可选，其余云端项被 fake 成 ok
     monkeypatch.setattr(m.compose, "probe_aws_identity", lambda *, region, profile: {"account": "x", "arn": "arn:aws:sts::x:assumed-role/r", "region": region})
     monkeypatch.setattr(m.compose, "check_backend_skew", lambda **kw: (compose.SKEW_OK, "", "1.4.1"))
-    monkeypatch.setattr(m.compose, "preflight_cloud_resources", lambda **kw: None)
+    preflights: list[dict] = []
+    monkeypatch.setattr(m.compose, "preflight_cloud_resources", lambda **kw: preflights.append(kw))
     monkeypatch.setattr(m.compose, "read_worker_default", lambda **kw: "base")
     monkeypatch.setattr(m.compose, "resolve_worker_variant", lambda **kw: {
         e: compose.WorkerResolution(engine=e, variant=kw["variant"], revision_arn=f"arn:{e}:7", digest="sha256:0") for e in kw["engines"]})
@@ -2708,6 +2709,9 @@ def test_doctor_no_engine_at_all_fails_locally_but_not_for_cloud(monkeypatch, ca
     assert m.main(["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"]) == 0
     doc = json.loads(capsys.readouterr().out)
     by = {(c["section"], c["name"]): c for c in doc["checks"]}
+    # 资源行不探测产物桶（ADR 0041 决策四、ADR 0033 preflight 节「preflight 探哪些资源」条）：不传桶、说明里也不说桶
+    [pf] = preflights
+    assert "bucket" not in pf and pf["runs_table"] == "vfy-runs" and "桶" not in by[("backend", "resources")]["detail"]
     assert by[("engines", "any")]["required"] is False
     assert by[("aws", "region")]["ok"] and by[("aws", "region")]["detail"] == "us-east-1"
     assert by[("aws", "identity")]["ok"] and "assumed-role" in by[("aws", "identity")]["detail"]
@@ -3725,9 +3729,11 @@ def test_an_identifier_too_long_for_a_directory_name_is_an_unknown_run(command, 
     assert f"未找到 run：{long_id}" in capsys.readouterr().err
 
 
-def test_explain_named_scope_ended_without_detail_shows_the_recorded_status(tmp_path, capsys):
-    """点名的 job 已结束而没有判定明细（a 出错之后 b 没有启动，由 fail-fast 那一行的结束写记 skipped）：按运行态给出状态与说明，
-    退出码 0，不报「未找到 scope」；`--json` 的 scopes[] 只有这一项的三个键。点名的 scope 不在这个 run 里时照旧以退出码 2 结束。"""
+def test_explain_lists_a_job_the_ending_write_ended_on_its_definition_skeleton(tmp_path, capsys):
+    """由结束写结束的 job（a 出错之后 b 没有启动，由 fail-fast 那一行的结束写记 skipped）没有判定明细：以运行定义里的 job 定义为骨架
+    列出它的 scenario 与 step，状态与说明取运行态（ADR 0042 决策四「数据来源」段），不给与给出 scope_id 都列出它、退出码 0。它没有
+    认领时刻、没有启动过 worker：只给状态与说明（判定行），不指去看 worker 日志、不补取；有明细而零 step 记录的 a 照旧指去看日志。
+    点名的 scope 不在这个 run 里时照旧以退出码 2 结束。"""
     from gherkai_core.model import RunMeta, RunState
 
     root = tmp_path / "reports"
@@ -3742,16 +3748,130 @@ def test_explain_named_scope_ended_without_detail_shows_the_recorded_status(tmp_
     fail_fast = RUN_ENDINGS["fail-fast"]
     assert run_store.end_run(run_id, fail_fast, ended_at="t9") is True
 
-    rc, out, err = _explain(capsys, root, run_id, "b")
-    assert rc == 0 and "未找到 scope" not in err
-    assert f"run {run_id}  status=error" in out and "scope b  status=skipped" in out
-    assert f"message: {fail_fast.skipped_message}" in out and m.render._NO_DETAIL in out
+    rc, out, err = _explain(capsys, root, run_id)
+    assert rc == 0 and err == ""
+    part_a, part_b = out.split("scope b  engine=novaact  status=skipped")
+    assert "scope a  engine=novaact  status=error" in part_a and "诊断细节见 worker 日志" in part_a
+    assert f"判定：skipped  ({fail_fast.skipped_message})" in part_b and "诊断细节见 worker 日志" not in part_b
+    assert part_b.count("无记录（未执行或未上报）") == 2 + 6  # job 定义里的两条 scenario 与它们的全部 step
     rc, out, err = _explain(capsys, root, run_id, "b", "--json")
     assert rc == 0 and err == ""
-    assert json.loads(out) == {"run_id": run_id, "status": "error",
-                               "scopes": [{"scope_id": "b", "status": "skipped", "message": fail_fast.skipped_message}]}
+    doc = json.loads(out)
+    assert (doc["run_id"], doc["status"], [sc["scope_id"] for sc in doc["scopes"]]) == (run_id, "error", ["b"])
+    sc = doc["scopes"][0]
+    assert {k: sc[k] for k in ("status", "message", "engine", "error_type", "session_id", "report_refs", "aborted_hint",
+                               "has_step_records", "recovered_steps")} == {
+        "status": "skipped", "message": fail_fast.skipped_message, "engine": "novaact", "error_type": None, "session_id": None,
+        "report_refs": [], "aborted_hint": None, "has_step_records": False, "recovered_steps": 0}
+    assert [(scen["scenario_id"], scen["status"], [st["record_missing"] for st in scen["steps"]]) for scen in sc["scenarios"]] == [
+        ("features/login.feature:12", None, [True] * 4), ("features/login.feature:20", None, [True] * 2)]
+    rc, out, _err = _explain(capsys, root, run_id, "--json")
+    assert rc == 0 and [sc["scope_id"] for sc in json.loads(out)["scopes"]] == ["a", "b"]
     rc, _out, err = _explain(capsys, root, run_id, "c")
     assert rc == 2 and "未找到 scope：c" in err
+
+
+def test_explain_exits_2_when_the_definition_is_missing_or_lacks_a_job_of_the_state(tmp_path, capsys):
+    """explain 读整份运行定义（ADR 0042 决策四「数据来源」段）：提交记录不存在而运行态在、提交记录里缺运行态里某个 job 的定义，都以
+    退出码 2 结束、stdout 为空，不显示半份结果。"""
+    root, run_id = _explain_run(tmp_path)
+    meta_path = root / run_id / "run_meta.json"
+    d = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta_path.write_text(json.dumps({**d, "jobs": []}), encoding="utf-8")
+    rc, out, err = _explain(capsys, root, run_id)
+    assert (rc, out) == (2, "") and "提交记录里没有 job features/login.feature:6 的定义" in err
+    meta_path.unlink()
+    rc, out, err = _explain(capsys, root, run_id, "--json")
+    assert (rc, out) == (2, "") and f"run {run_id} 的提交记录不存在，读不到它的 job 定义" in err
+    assert f"gherkai status {run_id} --report-dir {root}" in err
+
+
+def test_explain_skeleton_of_a_device_job_has_zero_metering_and_no_sessions():
+    """没有明细的设备 job（由结束写结束）在 explain 里照样按目标带两个计量键（ADR 0042 决策四「JSON 形态」）：会话记录只在明细里，
+    两键为 0、`sessions` 为空数组，与 run 级合计对没有明细的设备 job 的计法相同；桌面 job 的骨架不带这两个键。"""
+    import dataclasses
+
+    from gherkai_core.model import Target
+    from gherkai_core.project import run_totals
+
+    device = dataclasses.replace(_explain_job(scope_id="d"), engine="midscene", target=Target(device="android", ui_kind="web"))
+    desktop = _explain_job(scope_id="w")
+    states = {"d": JobState("d", Status.ABORTED, claimed_at="t1", message="m"), "w": JobState("w", Status.SKIPPED, message="m")}
+    doc = m.render.explain_to_dict(run_id="r", status="aborted", evidence_reader=lambda refs: (None, None),
+                                   results=[m._explain_skeleton(job, states[job.scope_id]) for job in (device, desktop)])
+    by = {sc["scope_id"]: sc for sc in doc["scopes"]}
+    assert (by["d"]["device_observed_s"], by["d"]["device_observed_missing"], by["d"]["sessions"]) == (0, 0, [])
+    totals = run_totals([], jobs=(device, desktop))
+    assert (totals["device_observed_s"], totals["device_observed_missing"]) == (0, 0)  # 与 run 级合计同一计法
+    assert not {"device_observed_s", "device_observed_missing", "sessions"} & set(by["w"])
+
+
+_SESSION_ARN = "arn:aws:devicefarm:us-west-2:123456789012:session:proj-1/sess-1"
+_SESSION_CONSOLE = ("https://us-west-2.console.aws.amazon.com/devicefarm/home?region=us-west-2"
+                    "#/mobile/projects/proj-1/sessions/sess-1")
+
+
+def test_explain_skeleton_takes_the_session_id_from_the_run_state(tmp_path, capsys):
+    """由结束写记 aborted 的 job 在执行中记下过会话标识：explain 的骨架取运行态里的会话标识（ADR 0042 决策四「数据来源」段），`--json`
+    的 session_id 与文本 scope 行的 `session=` 都是它；设备 job 的会话标识是 Device Farm 会话 ARN，骨架随之带控制台链接，桌面 job 不带。"""
+    import dataclasses
+
+    from gherkai_core.model import DeviceFarmRequest, RunMeta, RunState, Target
+
+    root = tmp_path / "reports"
+    run_id = "20260910T080630Z-9fa26b"
+    device = dataclasses.replace(
+        _explain_job(scope_id="d"), engine="midscene", target=Target(device="android", ui_kind="web"),
+        device_request=DeviceFarmRequest(project_arn="arn:aws:devicefarm:us-west-2:123456789012:project:proj-1",
+                                         os_version="15", billing_method="METERED"))
+    desktop = _explain_job(scope_id="w")
+    sessions = {"d": _SESSION_ARN, "w": "01a0deadbeef"}
+    run_store, _result_store, _rp, _mk = compose.build_local_stores(report_dir=str(root), lock_holder=compose.process_lock_holder())
+    run_store.create_run(RunMeta(run_id=run_id, created_at="2026-09-10T08:06:30Z", jobs=(device, desktop),
+                                 deadline_at="2026-09-10T09:06:30+00:00"),
+                         RunState(run_id=run_id, status=Status.PENDING, started_at="t0",
+                                  jobs={sid: JobState(sid, Status.PENDING) for sid in sessions}))
+    claimed = "2026-09-10T08:06:31+00:00"
+    for sid, session in sessions.items():
+        assert run_store.try_claim_job(run_id, sid, claimed_at=claimed) is True
+        assert run_store.update_job_state(run_id, JobState(sid, Status.RUNNING, session_id=session, claimed_at=claimed)) is True
+    assert run_store.end_run(run_id, RUN_ENDINGS["settle-advancer-exited"], ended_at="t9") is True
+
+    rc, out, _err = _explain(capsys, root, run_id, "--json")
+    by = {sc["scope_id"]: sc for sc in json.loads(out)["scopes"]}
+    assert rc == 0 and {sid: (by[sid]["status"], by[sid]["session_id"]) for sid in by} == {
+        "d": ("aborted", _SESSION_ARN), "w": ("aborted", "01a0deadbeef")}
+    assert by["d"]["console_url"] == _SESSION_CONSOLE and "console_url" not in by["w"]
+    rc, out, _err = _explain(capsys, root, run_id)
+    part_d, part_w = out.split("scope w ")
+    assert rc == 0 and f"scope d  engine=midscene  status=aborted  session={_SESSION_ARN}" in part_d
+    assert f"console_url: {_SESSION_CONSOLE}" in part_d
+    assert "engine=novaact  status=aborted  session=01a0deadbeef" in part_w and "console_url" not in part_w
+
+
+def test_explain_scenario_candidates_include_jobs_listed_on_their_definition_skeleton(tmp_path, capsys):
+    """`--scenario` 的匹配与一条都没匹配上时列出的候选，范围都是本命令列出的已结束 job，含没有判定明细、按 job 定义列出的 job（由结束写
+    结束的 b）：它的 scenario 照样可以选中，候选里也列出它。"""
+    from gherkai_core.model import Job, RunMeta, RunState, Scenario, Step
+
+    root = tmp_path / "reports"
+    run_id = "20260910T080630Z-9fa263"
+    a = _explain_job(scope_id="a")
+    b = Job(scope_id="b", scope_name="b", engine="novaact", timeout_s=300.0,
+            scenarios=(Scenario(id="features/b.feature:3", name="只在 b 里", steps=(Step(0, "Given", "x"),)),))
+    run_store, result_store, _rp, _mk = compose.build_local_stores(report_dir=str(root), lock_holder=compose.process_lock_holder())
+    run_store.create_run(RunMeta(run_id=run_id, created_at="2026-09-10T08:06:30Z", jobs=(a, b), deadline_at="2026-01-01T01:00:00+00:00"),
+                         RunState(run_id=run_id, status=Status.PENDING, started_at="t0",
+                                  jobs={"a": JobState("a", Status.PENDING), "b": JobState("b", Status.PENDING)}))
+    rid = _save_detail(result_store, run_id, JobResult(job=a, status=Status.ERROR, error_type="engine_error", message="m"))
+    assert run_store.commit_job_states(run_id, [JobState("a", Status.ERROR, result_id=rid)], ended_at="t9") == CommitOutcome.OPEN
+    assert run_store.end_run(run_id, RUN_ENDINGS["fail-fast"], ended_at="t9") is True
+
+    rc, out, _err = _explain(capsys, root, run_id, "--scenario", "只在 b")
+    assert rc == 0 and "scope b  engine=novaact  status=skipped" in out and "scope a" not in out
+    rc, out, err = _explain(capsys, root, run_id, "--scenario", "不存在的标题")
+    assert (rc, out) == (2, "") and "可以匹配的是已结束的 job 里的这些 scenario（id  标题  步数）" in err
+    assert "features/b.feature:3  只在 b 里  1 step" in err and "features/login.feature:20  锁定账户提示  2 step" in err
 
 
 def test_explain_named_scope_still_running_while_the_run_is_running_says_not_landed(tmp_path, capsys):
@@ -3774,7 +3894,7 @@ def test_explain_named_scope_still_running_while_the_run_is_running_says_not_lan
     assert state.status == Status.RUNNING and state.jobs["a"].status == Status.RUNNING  # 构造的前提
 
     rc, out, err = _explain(capsys, root, run_id, "a")
-    assert rc == 0 and out == "" and "判定明细尚未落地" in err and m.render._NO_DETAIL not in err
+    assert rc == 0 and out == "" and "判定明细尚未落地" in err and "scope a" not in err
     rc, out, err = _explain(capsys, root, run_id, "a", "--json")
     assert rc == 0 and err == ""
     doc = json.loads(out)
@@ -3875,7 +3995,8 @@ def test_explain_does_not_show_a_detail_saved_before_its_terminal_write(tmp_path
 
 def test_explain_does_not_show_a_detail_left_by_a_job_the_ending_write_ended(tmp_path, capsys):
     """a 的明细已存下、终态还没有写下时，run 被处置的结束写结束：a 在运行态里记 aborted、不点名，b 先前点名的那一份原样保留。存储里
-    a 那份没被点名的明细在两种调用下都不出现：不点名 scope 时只给出 b；点名 a 时只给运行态里的状态与说明，`--json` 只有三个键。"""
+    a 那份没被点名的明细在两种调用下都不出现：a 以 job 定义为骨架、状态与说明取运行态；它认领过（执行过 worker），从事件流补取，这个
+    run 没有事件库时 aborted_hint 写明原因，文本指去看 worker 日志。"""
     from gherkai_core.run_status import RUN_ENDINGS
 
     ending = RUN_ENDINGS["settle-advancer-exited"]
@@ -3891,14 +4012,17 @@ def test_explain_does_not_show_a_detail_left_by_a_job_the_ending_write_ended(tmp
         Status.ABORTED, None, rid)
 
     rc, out, _err = _explain(capsys, root, run_id)
-    assert rc == 0 and "scope b" in out and "scope a" not in out and "没被采用的结果" not in out
+    assert rc == 0 and "scope a  engine=novaact  status=aborted" in out and "scope b" in out and "没被采用的结果" not in out
+    assert f"判定：aborted  ({ending.aborted_message})" in out and "诊断细节见 worker 日志" in out
     rc, out, _err = _explain(capsys, root, run_id, "--json")
-    assert rc == 0 and [sc["scope_id"] for sc in json.loads(out)["scopes"]] == ["b"]
+    assert rc == 0 and [sc["scope_id"] for sc in json.loads(out)["scopes"]] == ["a", "b"]
     rc, out, err = _explain(capsys, root, run_id, "a", "--json")
-    assert rc == 0 and err == "" and json.loads(out) == {"run_id": run_id, "status": "aborted", "scopes": [
-        {"scope_id": "a", "status": "aborted", "message": ending.aborted_message}]}
-    rc, out, _err = _explain(capsys, root, run_id, "a")
-    assert rc == 0 and "scope a  status=aborted" in out and m.render._NO_DETAIL in out and "没被采用的结果" not in out
+    assert rc == 0 and err == ""
+    [sc] = json.loads(out)["scopes"]
+    assert (sc["scope_id"], sc["status"], sc["message"], sc["error_type"], sc["has_step_records"]) == (
+        "a", "aborted", ending.aborted_message, None, False)
+    assert sc["aborted_hint"].endswith("本机没有这个 run 的事件流记录（由不落事件流的旧版本执行，或库文件已被删除）")
+    assert "没被采用的结果" not in out
 
 
 def test_explain_reads_the_named_detail_when_a_job_has_several(tmp_path, capsys):
@@ -3962,6 +4086,104 @@ def test_explain_exits_2_when_the_named_detail_cannot_be_read(tmp_path, capsys):
     assert rc == 2 and out == "" and "属于 job b" in err
 
 
+def _unreadable_file(request, path: Path) -> None:
+    """把这个文件的权限改成谁都读不了，用例结束时改回。root 不受文件权限限制，那时跳过。"""
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("root 不受文件权限限制")
+    path.chmod(0)
+    request.addfinalizer(lambda: path.chmod(0o644))
+
+
+def _local_read_failure(run_id: str, root: Path, path: Path) -> str:
+    """本机读这个 run 的记录本身失败时的那一句（与本机 status 同一句），原错误是对 `path` 的拒绝访问。"""
+    import errno
+    import os
+
+    return (f"读取 run {run_id} 的记录失败：[Errno {errno.EACCES}] {os.strerror(errno.EACCES)}: '{path}'。"
+            f"请检查报告目录 {root.resolve()} 的读权限后重新执行。")
+
+
+def test_explain_exits_2_with_one_sentence_when_reading_the_named_detail_itself_fails(tmp_path, capsys, request):
+    """被点名的那一份明细读取本身失败（文件没有读权限）：与读这个 run 的别的记录失败同一句、以退出码 2 结束，stdout 为空、不打回溯，
+    人读与 `--json`、点名与不点名 scope 都一样（ADR 0042 决策四「数据来源」段）；不读那一份的命令照常。"""
+    run_id = "20260910T080630Z-9fa26a"
+    root, run_store, result_store, jobs = _explain_two_job_run(tmp_path, run_id)
+    ra, rb = (_save_detail(result_store, run_id, JobResult(job=jobs[sid], status=Status.PASSED)) for sid in ("a", "b"))
+    assert run_store.commit_job_states(run_id, [JobState("a", Status.PASSED, result_id=ra),
+                                                JobState("b", Status.PASSED, result_id=rb)], ended_at="t9") == CommitOutcome.ENDED_RUN
+    detail = root.resolve() / run_id / "jobs" / f"{ra}.json"
+    _unreadable_file(request, detail)
+    for flags in ((), ("a",), ("--json",), ("a", "--json")):
+        rc, out, err = _explain(capsys, root, run_id, *flags)
+        assert (rc, out, err.splitlines()) == (2, "", [_local_read_failure(run_id, root, detail)]), flags
+    assert _explain(capsys, root, run_id, "b")[0] == 0
+
+
+def test_explain_exits_2_with_one_sentence_when_reading_the_submission_record_itself_fails(tmp_path, capsys, request,
+                                                                                          monkeypatch):
+    """提交记录读取本身失败：读头时就读不了（run_meta.json 没有读权限），与读头之后、读整份运行定义时才读不了（在两次读之间改掉权限），
+    都与本机 status 的读取失败同一句、以退出码 2 结束，stdout 为空、不打回溯（ADR 0042 决策四「退出码」）。"""
+    from gherkai_core.adapters.run_store.local import LocalRunStore
+
+    root, run_id = _explain_run(tmp_path)
+    meta_path = root.resolve() / run_id / "run_meta.json"
+    expected = [_local_read_failure(run_id, root, meta_path)]
+    _unreadable_file(request, meta_path)
+    for flags in ((), ("--json",)):
+        rc, out, err = _explain(capsys, root, run_id, *flags)
+        assert (rc, out, err.splitlines()) == (2, "", expected), flags
+    assert m.main(["status", run_id, "--report-dir", str(root)]) == 2
+    assert capsys.readouterr().err.splitlines() == expected  # 与 status 同一句
+
+    meta_path.chmod(0o644)
+    real_peek = LocalRunStore.peek_definition_header
+
+    def peek_then_lock(self, rid):
+        header = real_peek(self, rid)
+        meta_path.chmod(0)  # 读完头之后、读整份运行定义之前
+        return header
+
+    monkeypatch.setattr(LocalRunStore, "peek_definition_header", peek_then_lock)
+    rc, out, err = _explain(capsys, root, run_id, "--json")
+    assert (rc, out, err.splitlines()) == (2, "", expected)
+
+
+def test_explain_exits_2_when_the_submission_record_has_a_readable_header_but_malformed_jobs(tmp_path, capsys):
+    """提交记录的头读得出、记录格式与本机相同，而 job 定义的形态不对（scenarios 为 null）：以退出码 2 结束、stdout 为空，说明是提交记录
+    不完整或形态不对，不说成提交记录不存在（ADR 0042 决策四「数据来源」段）。"""
+    root, run_id = _explain_run(tmp_path)
+    meta_path = root / run_id / "run_meta.json"
+    d = json.loads(meta_path.read_text(encoding="utf-8"))
+    d["jobs"][0]["scenarios"] = None
+    meta_path.write_text(json.dumps(d), encoding="utf-8")
+    for flags in ((), ("--json",)):
+        rc, out, err = _explain(capsys, root, run_id, *flags)
+        assert (rc, out) == (2, ""), flags
+        [line] = err.splitlines()
+        assert line.startswith("这个 run 的提交记录不完整或形态不对，本机不能读取它：") and "Traceback" not in err, flags
+        assert "不存在" not in line, flags
+
+
+def test_explain_takes_the_status_of_a_job_with_a_detail_from_the_run_state(tmp_path, capsys):
+    """有判定明细的 job，explain 里的状态取运行态，scenario、step、归因与说明仍取明细（ADR 0042 决策四「数据来源」段；状态的权威是运行态，
+    ADR 0030 决定三）。这里绕过写入口让明细里的状态与运行态不同，看两种形态各取哪一个。"""
+    root, run_id = _explain_run(tmp_path)
+    jobs_dir = root / run_id / "jobs"
+    [detail_path] = jobs_dir.iterdir()
+    detail = json.loads(detail_path.read_text(encoding="utf-8"))
+    assert detail["status"] == "failed"
+    detail["status"] = "passed"
+    detail_path.write_text(json.dumps(detail, ensure_ascii=False), encoding="utf-8")
+    rc, out, _err = _explain(capsys, root, run_id, "--json")
+    sc = json.loads(out)["scopes"][0]
+    assert rc == 0 and sc["status"] == "failed"  # 运行态里的
+    assert sc["scenarios"][0]["steps"][2]["message"] == "AI 断言未过多数票（0/1）：页面显示「登录成功」"  # 明细里的
+    rc, out, _err = _explain(capsys, root, run_id)
+    assert rc == 0 and "scope features/login.feature:6  engine=novaact  status=failed  session=01a0deadbeef" in out
+
+
 def test_explain_job_without_step_records_gets_a_job_block(tmp_path, capsys):
     """零 step 记录的 job（worker 没起来/起来就被掐）：单独一段 job 判定块（判定 + 归因 + 产物 + 去看 worker 日志），
     骨架仍逐 step 打「无记录」。"""
@@ -3982,16 +4204,31 @@ def test_explain_job_without_step_records_gets_a_job_block(tmp_path, capsys):
 _CLOUD_RESULT_ID = "0123456789abcdef"  # 假云端运行态里点名的标识
 
 
-def _explain_cloud_stores(jr, state):
+def _explain_cloud_stores(jr, state, *, meta_error: Exception | None = None):
     """假的云端两 store（explain 只读 RunStore/ResultStore）：验接线与读路径，不连真 AWS。判定存储与真端口一样只有按标识取的读法、
-    没有列举入口；jr 存在运行态里这个 job 点名的标识下，别的标识下没有明细。"""
+    没有列举入口；jr 存在运行态里这个 job 点名的标识下，别的标识下没有明细。运行定义按运行态里的 job 搭（jr 的那个用它自己的 job 定义，
+    其余用 `_explain_job`）；`meta_error` 给出时读整份运行定义即抛它（如取 jobs 对象失败）。各次读记在 `reads` 里。"""
+    from gherkai_core.model import DefinitionHeader, RunMeta
+
     named = state.jobs[jr.scope_id].result_id if jr is not None else None
+    jobs = tuple(jr.job if jr is not None and sid == jr.scope_id else _explain_job(scope_id=sid) for sid in state.jobs)
+    meta = RunMeta(run_id=state.run_id, created_at="2026-09-10T08:06:30Z", jobs=jobs, deadline_at="2026-01-01T01:00:00+00:00")
 
     class _RunStore:
+        reads: list[str] = []
+
         def peek_definition_header(self, run_id):
-            return (DEFINITION_SCHEMA_VERSION, None)  # 结构版本闸先于运行态读（ADR 0037 决策 7）：本版本、放行
+            self.reads.append("header")
+            return DefinitionHeader(DEFINITION_SCHEMA_VERSION, None, None)  # 结构版本闸先于运行态读（ADR 0037 决策 7）：本版本、放行
+
+        def load_run_meta(self, run_id):
+            self.reads.append("definition")
+            if meta_error is not None:
+                raise meta_error
+            return meta
 
         def load_run_state(self, run_id):
+            self.reads.append("state")
             return state
 
     class _ResultStore:
@@ -4464,6 +4701,88 @@ def test_explain_cloud_detail_read_failure_asks_only_for_object_read_permission(
     assert reads == [_CLOUD_RESULT_ID]
 
 
+def test_explain_cloud_reads_the_whole_definition_and_lists_a_job_the_ending_write_ended(monkeypatch, capsys):
+    """云端 explain 过了记录格式版本的闸之后读整份运行定义（取 jobs 对象），再读运行态（ADR 0042 决策四「数据来源」段）：由结束写结束的
+    b（运行态里 aborted、没有点名明细、认领过）以 job 定义为骨架与有明细的 a 一起列出，按 scope_id 排序。"""
+    from gherkai_core.model import JobResult, JobState, RunState
+
+    a = _explain_job(scope_id="a")
+    jr = JobResult(job=a, status=Status.PASSED)
+    state = RunState(run_id="r", status=Status.ABORTED, ended_at="t9", jobs={
+        "b": JobState("b", Status.ABORTED, claimed_at="2026-09-10T08:06:31+00:00", message="执行它的进程已退出"),
+        "a": JobState("a", Status.PASSED, result_id=_CLOUD_RESULT_ID)})
+    stores = _explain_cloud_stores(jr, state)
+    stores[0].reads.clear()
+    monkeypatch.setattr(m.compose, "check_backend_skew", lambda **kw: (compose.SKEW_OK, "", "1.4.1"))
+    monkeypatch.setattr(m.compose, "build_cloud_stores", lambda **kw: stores)
+    monkeypatch.setattr(m.compose, "build_cloud_event_log", lambda **kw: type("L", (), {"records": lambda self: []})())
+    rc = m.main(["explain", "r", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
+    doc = json.loads(capsys.readouterr().out)
+    assert rc == 0 and stores[0].reads == ["header", "definition", "state"]
+    assert [sc["scope_id"] for sc in doc["scopes"]] == ["a", "b"]
+    b = doc["scopes"][1]
+    assert (b["status"], b["message"], b["engine"], b["has_step_records"]) == ("aborted", "执行它的进程已退出", "novaact", False)
+    assert all(st["record_missing"] for scen in b["scenarios"] for st in scen["steps"]) and len(b["scenarios"]) == 2
+
+
+def test_explain_does_not_recover_or_point_at_worker_logs_for_a_job_that_never_started(monkeypatch, capsys):
+    """运行态里没有认领时刻的 job 没有启动过 worker（ADR 0042 决策四「记录缺口的两种情形」条）：运行定义不可用时由 pending 记 error 的 b
+    不从事件流补取、没有补取失败的提示，文本只给状态与说明、不指去看 worker 日志；认领过、被结束写记 aborted 的 c 照常补取，事件流里
+    没有它的记录时写明原因并指去看 worker 日志。"""
+    from gherkai_core.model import JobState, RunState
+
+    state = RunState(run_id="r", status=Status.ERROR, ended_at="t9", jobs={
+        "b": JobState("b", Status.ERROR, message="提交记录不完整"),
+        "c": JobState("c", Status.ABORTED, claimed_at="2026-09-10T08:06:31+00:00", message="已超过允许运行的时间")})
+    asked: list = []
+
+    def build_log(**kw):
+        asked.append(kw["scope_ids"])
+        return type("L", (), {"records": lambda self: []})()
+
+    monkeypatch.setattr(m.compose, "check_backend_skew", lambda **kw: (compose.SKEW_OK, "", "1.4.1"))
+    monkeypatch.setattr(m.compose, "build_cloud_stores", lambda **kw: _explain_cloud_stores(None, state))
+    monkeypatch.setattr(m.compose, "build_cloud_event_log", build_log)
+    rc = m.main(["explain", "r", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
+    b, c = json.loads(capsys.readouterr().out)["scopes"]
+    assert rc == 0 and asked == [["c"]]
+    assert (b["scope_id"], b["aborted_hint"], c["scope_id"]) == ("b", None, "c") and "事件流里没有这个 job 的记录" in c["aborted_hint"]
+    rc = m.main(["explain", "r", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1"])
+    part_b, part_c = capsys.readouterr().out.split("scope c ")
+    assert rc == 0 and "判定：error  (提交记录不完整)" in part_b and "诊断细节见 worker 日志" not in part_b
+    assert "诊断细节见 worker 日志" in part_c
+
+
+@pytest.mark.parametrize("failure", ["access_denied", "missing"])
+def test_explain_cloud_exits_2_without_a_partial_result_when_the_jobs_object_cannot_be_read(monkeypatch, capsys, failure):
+    """取不到 jobs 对象时（最小权限下缺读对象的权限或缺键都是拒绝访问；部署方另授了列举权限时缺键得到「键不存在」）不论错误码都以
+    退出码 2 结束、stdout 为空，不显示半份结果；说明与处置方取不到它时同一句（ADR 0042 决策四「数据来源」段，ADR 0030 决定六「jobs
+    对象取不到时」一项）。读运行态与判定明细都不再发生。"""
+    from gherkai_core.adapters.run_store.jobs_object import JobsObjectFailure, JobsObjectUnreadable
+    from gherkai_core.model import JobResult, JobState, RunState
+
+    job = _explain_job()
+    state = RunState(run_id="r", status=Status.FAILED, ended_at="t9",
+                     jobs={job.scope_id: JobState(job.scope_id, Status.FAILED, result_id=_CLOUD_RESULT_ID)})
+    ref = "s3://vfy-artifacts/definitions/r/jobs-0123.json"
+    error = JobsObjectUnreadable("r", ref, JobsObjectFailure(failure), "AccessDenied" if failure == "access_denied" else "NoSuchKey",
+                                 "x")
+    stores = _explain_cloud_stores(JobResult(job=job, status=Status.FAILED), state, meta_error=error)
+    stores[0].reads.clear()
+
+    class _Untouched:
+        def load_job_result(self, run_id, result_id):
+            raise AssertionError("取不到 jobs 对象时不读判定明细")
+
+    monkeypatch.setattr(m.compose, "check_backend_skew", lambda **kw: (compose.SKEW_OK, "", "1.4.1"))
+    monkeypatch.setattr(m.compose, "build_cloud_stores", lambda **kw: (stores[0], _Untouched(), object()))
+    rc = m.main(["explain", "r", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
+    cap = capsys.readouterr()
+    assert (rc, cap.out) == (2, "") and stores[0].reads == ["header", "definition"]
+    assert cap.err.strip() == (f"读取 run r 的记录失败：取不到这个 run 的提交记录里的 job 列表（{ref}）。本命令不能显示它；"
+                               "请检查凭证、权限与 region 后重新执行；权限无误时，可能是这个 run 的提交记录已不完整。")
+
+
 def test_explain_filter_to_unrecorded_step_does_not_fake_job_verdict_block(tmp_path, capsys):
     """--scenario/--step 筛到一个无记录的 step 时，「零 step 记录的 job 判定块」不能凭筛后视图误打：
     has_step_records 是 job 级事实、按未筛判定树算（ADR 0042 决策四）。"""
@@ -4930,8 +5249,8 @@ def test_list_runs_local_json_shape_and_writer_version_marking(tmp_path, monkeyp
     by = {r["run_id"]: r for r in doc["runs"]}
     assert by["20261110T080000Z-a00001"] == {
         "run_id": "20261110T080000Z-a00001", "status": "passed", "started_at": "2026-11-10T08:00:00+00:00",
-        "ended_at": "2026-11-10T08:05:00+00:00", "job_counts": {"passed": 2}, "detached": False,
-        "cli_version": _LR_CLI}  # 当前版本写出：与顶层的 cli_version 相同
+        "ended_at": "2026-11-10T08:05:00+00:00", "job_counts": {"passed": 2}, "deadline_at": "2026-01-01T01:00:00+00:00",
+        "detached": False, "cli_version": _LR_CLI}  # 当前版本写出：与顶层的 cli_version 相同；期限取自提交记录
     assert by["20261110T090000Z-a00002"]["cli_version"] == "1.4.0"
     assert by["20261110T090000Z-a00002"]["job_counts"] == {"passed": 1, "failed": 1}
     assert by["20261110T100000Z-a00003"]["cli_version"] is None and by["20261110T100000Z-a00003"]["message"] == "提交记录不完整"
@@ -4968,10 +5287,10 @@ def test_list_runs_local_wrongly_typed_fields_are_unreadable_rows_and_unknown_ve
     assert m.main(["list-runs", "--report-dir", str(root)]) == 0
     out = capsys.readouterr().out
     for run_id in bad_states:
-        assert _table_row(out, run_id)[1:] == [m.render.UNREADABLE_RUN_STATUS, "-", "-", "-", "未知"]  # 没有任何提示：提示列不出现
+        assert _table_row(out, run_id)[1:] == [m.render.UNREADABLE_RUN_STATUS, "-", "-", "-", "-", "-", "未知"]  # 没有任何提示：提示列不出现
     # 当前版本已知、没有任何一行由它写出、也没有提示列：图例照样是第一行（它说明比对的基准，不承诺有带星的行）
     assert out.splitlines()[0] == f"当前 gherkai 版本 {_LR_CLI}（版本列以 * 标出）" and " *" not in out.split("\n", 1)[1]
-    assert _table_row(out, numeric_writer)[5] == "未知"
+    assert _table_row(out, numeric_writer)[7] == "未知"
     assert "提示" not in _table_row(out, "run_id")
 
 
@@ -4984,27 +5303,201 @@ def test_list_runs_local_text_table_marks_version_and_unreadable(tmp_path, monke
     request.addfinalizer(lambda: (monkeypatch.undo(), _time.tzset()))
     root = tmp_path / "reports"
     _seed_listing_fixture(root)
+    # 夹具的期限是 2026-01-01T01:00:00Z：钉住墙钟在它加 300 秒之后，未结束的 run 都给期限提示
+    from datetime import datetime, timezone
+    monkeypatch.setattr(m.compose, "now", lambda: datetime(2026, 11, 10, 12, tzinfo=timezone.utc))
     assert m.main(["list-runs", "--report-dir", str(root)]) == 0
     out = capsys.readouterr().out
     # 表格上方一行图例点明当前版本；版本列恒有值，当前版本写出的在版本串后带 *
     assert out.splitlines()[0] == f"当前 gherkai 版本 {_LR_CLI}（版本列以 * 标出）"
     header = _table_row(out, "run_id")
-    assert header == ["run_id", "状态", "开始（本地）", "结束（本地）", "job", "版本", "提示"]
+    assert header == ["run_id", "状态", "开始（本地）", "结束（本地）", "已运行", "允许运行至（本地）", "job", "版本", "提示"]
     same = _table_row(out, "20261110T080000Z-a00001")
-    # job 的状态都与 run 的状态相同：只给总数，不把状态列再说一遍
-    assert same == ["20261110T080000Z-a00001", "passed", "2026-11-10 16:00:00", "2026-11-10 16:05:00", "2",
-                    f"{_LR_CLI} *", ""]  # UTC 08:00 → 本机 16:00
+    # 已结束的 run：「已运行」是总时长；job 的状态都与 run 的状态相同：只给总数，不把状态列再说一遍
+    assert same == ["20261110T080000Z-a00001", "passed", "2026-11-10 16:00:00", "2026-11-10 16:05:00", "5m00s",
+                    "2026-01-01 09:00:00", "2", f"{_LR_CLI} *", ""]  # UTC 08:00 → 本机 16:00
     # 有 job 的状态与 run 的状态不同：总数后括注各状态的个数；其它版本写出的只给版本串、不带 *
-    assert _table_row(out, "20261110T090000Z-a00002")[4:6] == ["2（passed 1 · failed 1）", "1.4.0"]
+    assert _table_row(out, "20261110T090000Z-a00002")[6:8] == ["2（passed 1 · failed 1）", "1.4.0"]
     errored = _table_row(out, "20261110T100000Z-a00003")
-    assert errored[5] == "未知" and errored[6] == "提交记录不完整"
-    assert errored[4] == "1（pending 1）"  # 只有一种 job 状态、但与 run 的状态不同：同样括注
-    # 后台执行标记只作描述：未结束的前台 run 与 submit 的 run 都没有提示
-    assert _table_row(out, "20261110T060000Z-b00002")[6] == ""
-    assert _table_row(out, "20261110T070000Z-b00001")[6] == ""
+    assert errored[7] == "未知" and errored[8] == "提交记录不完整"
+    assert errored[6] == "1（pending 1）"  # 只有一种 job 状态、但与 run 的状态不同：同样括注
+    # 未结束的 run：「已运行」到现在，括注已超过期限多久（开始于 UTC 08:00，现在 UTC 12:00，期限是 2026-01-01T01:00Z）
+    assert _table_row(out, "20261110T060000Z-b00002")[4] == "4h00m（超过期限 313d11h）"
+    # 后台执行标记只作描述：未结束而已过期限加 300 秒的前台 run 与 submit 的 run 给同一句期限提示，已结束的不给
+    assert _table_row(out, "20261110T060000Z-b00002")[8] == m.render.OVERDUE_HINT
+    assert _table_row(out, "20261110T070000Z-b00001")[8] == m.render.OVERDUE_HINT
     broken = _table_row(out, "20261110T050000Z-c00001")
-    assert broken == ["20261110T050000Z-c00001", m.render.UNREADABLE_RUN_STATUS, "-", "-", "-", "未知", ""]
+    assert broken == ["20261110T050000Z-c00001", m.render.UNREADABLE_RUN_STATUS, "-", "-", "-", "-", "-", "未知", ""]
     assert "20261110T030000Z-d00001" not in out
+
+
+# ---- 期限提示（ADR 0041 决策七「人读形态」）：list-runs 的提示列与不带 --wait 的 status 同一句、同一个判断，只给人读输出 ----
+
+_SEED_DEADLINE_S = 1767229200  # _seed_run 写下的期限 2026-01-01T01:00:00Z
+
+
+def _pin_now(monkeypatch, seconds_after_deadline: float) -> None:
+    from datetime import datetime, timezone
+    monkeypatch.setattr(m.compose, "now", lambda: datetime.fromtimestamp(_SEED_DEADLINE_S + seconds_after_deadline, tz=timezone.utc))
+
+
+@pytest.mark.parametrize("after, hinted", [(299, False), (300, False), (301, True)])
+def test_overdue_hint_only_after_deadline_plus_300_seconds_in_list_runs_and_status(tmp_path, monkeypatch, capsys, after,
+                                                                                    hinted):
+    """未结束而当前时刻已过期限加 300 秒（严格晚于）的 run 给「已超过允许运行的时间（可用 settle-runs 或 status --wait 记为已结束）」，
+    list-runs 的提示列与不带 --wait 的 status 同一句；没到不给。已结束的 run 不给。"""
+    monkeypatch.setattr(m, "_installed_version", lambda: _LR_CLI)
+    root = tmp_path / "reports"
+    _seed_run(root, "20261110T060000Z-b00002", Status.RUNNING, [Status.RUNNING])
+    _seed_run(root, "20261110T080000Z-a00001", Status.PASSED, [Status.PASSED], ended_at="2026-11-10T08:05:00+00:00")
+    _pin_now(monkeypatch, after)
+    assert m.main(["list-runs", "--report-dir", str(root)]) == 0
+    out = capsys.readouterr().out
+    # 提示的原句是 ADR 0041 决策七与用户指南写定的那一句，不只与常量自身比对
+    assert m.render.OVERDUE_HINT == "已超过允许运行的时间（可用 settle-runs 或 status --wait 记为已结束）"
+    if hinted:
+        assert _table_row(out, "20261110T060000Z-b00002")[-1] == m.render.OVERDUE_HINT
+        assert _table_row(out, "20261110T080000Z-a00001")[-1] == ""
+    else:
+        assert m.render.OVERDUE_HINT not in out and "提示" not in _table_row(out, "run_id")
+    assert m.main(["status", "20261110T060000Z-b00002", "--report-dir", str(root)]) == 0
+    err = capsys.readouterr().err
+    assert (m.render.OVERDUE_HINT in err.splitlines()) is hinted
+    assert m.main(["status", "20261110T080000Z-a00001", "--report-dir", str(root)]) == 0
+    assert m.render.OVERDUE_HINT not in capsys.readouterr().err
+
+
+def test_list_runs_elapsed_and_allowed_until_columns(tmp_path, monkeypatch, capsys, request):
+    """「已运行」与「允许运行至」两列（ADR 0041 决策七「人读形态」）：未结束的 run 是开始到现在的时长，读得到期限时括注还剩多久或已超过
+    多久；已结束的 run 是总时长；「允许运行至」是期限换算到本机时区，读不到期限时为 -，「已运行」随之不带括注。各行共用这次清单读的
+    一个墙钟读数；--json 每项带 deadline_at，读不到时省略。"""
+    import time as _time
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setattr(m, "_installed_version", lambda: _LR_CLI)
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
+    _time.tzset()
+    request.addfinalizer(lambda: (monkeypatch.undo(), _time.tzset()))
+    root = tmp_path / "reports"
+    deadline = datetime.fromtimestamp(_SEED_DEADLINE_S, tz=timezone.utc)
+    started = (deadline - timedelta(hours=1)).isoformat()
+    running, ended, unknown = "20261110T060000Z-b00002", "20261110T050000Z-b00001", "20261110T040000Z-b00000"
+    fresh = "20261110T070000Z-b00003"
+    _seed_run(root, running, Status.RUNNING, [Status.RUNNING], started_at=started)
+    _seed_run(root, fresh, Status.RUNNING, [Status.RUNNING], started_at=(deadline - timedelta(seconds=642)).isoformat())
+    _seed_run(root, ended, Status.PASSED, [Status.PASSED], started_at=started,
+              ended_at=(deadline - timedelta(minutes=58, seconds=30)).isoformat())
+    _seed_run(root, unknown, Status.RUNNING, [Status.RUNNING], started_at=started)
+    meta = json.loads((root / unknown / "run_meta.json").read_text(encoding="utf-8"))
+    (root / unknown / "run_meta.json").write_text(json.dumps({**meta, "deadline_at": "不是时刻"}), encoding="utf-8")
+    reads = []
+
+    def now():
+        reads.append(1)
+        return clock["now"]
+
+    clock = {"now": deadline - timedelta(seconds=600)}
+    monkeypatch.setattr(m.compose, "now", now)
+    assert m.main(["list-runs", "--report-dir", str(root)]) == 0
+    out = capsys.readouterr().out
+    assert len(reads) == 1  # 每次清单只读一次墙钟
+    assert _table_row(out, running)[4:6] == ["50m00s（还剩 10m00s）", "2026-01-01 09:00:00"]
+    assert _table_row(out, fresh)[4] == "42s（还剩 10m00s）"  # 不足一分钟只写秒
+    assert _table_row(out, ended)[4:6] == ["1m30s", "2026-01-01 09:00:00"]
+    assert _table_row(out, unknown)[4:6] == ["50m00s", "-"]
+    clock["now"] = deadline  # 恰在期限上：还剩 0 秒，不算超过
+    assert m.main(["list-runs", "--report-dir", str(root)]) == 0
+    assert _table_row(capsys.readouterr().out, running)[4] == "1h00m（还剩 0s）"
+    clock["now"] = deadline + timedelta(seconds=125)
+    assert m.main(["list-runs", "--report-dir", str(root)]) == 0
+    assert _table_row(capsys.readouterr().out, running)[4] == "1h02m（超过期限 2m05s）"
+    by = {r["run_id"]: r for r in _list_runs_json(capsys, "--report-dir", str(root))["runs"]}
+    assert by[running]["deadline_at"] == by[ended]["deadline_at"] == "2026-01-01T01:00:00+00:00"
+    assert "deadline_at" not in by[unknown]
+
+
+def test_overdue_hint_is_not_given_in_json_output(tmp_path, monkeypatch, capsys):
+    # --json 下不给人读提示（ADR 0041 决策三）：list-runs 与 status 的标准错误都没有它，JSON 文档里也没有这一句
+    monkeypatch.setattr(m, "_installed_version", lambda: _LR_CLI)
+    root = tmp_path / "reports"
+    _seed_run(root, "20261110T060000Z-b00002", Status.RUNNING, [Status.RUNNING])
+    _pin_now(monkeypatch, 3600)
+    assert m.main(["list-runs", "--report-dir", str(root), "--json"]) == 0
+    cap = capsys.readouterr()
+    assert m.render.OVERDUE_HINT not in cap.out + cap.err
+    assert m.main(["status", "20261110T060000Z-b00002", "--report-dir", str(root), "--json"]) == 0
+    cap = capsys.readouterr()
+    assert m.render.OVERDUE_HINT not in cap.out + cap.err
+
+
+def test_status_json_carries_the_deadline_from_the_submission_record(tmp_path, monkeypatch, capsys):
+    """`status --json` 顶层带取自提交记录的运行期限 `deadline_at`（ADR 0041 决策三），与 `list-runs --json` 那一项同一值；期限读不出
+    （不是带时区的时刻）时省键，status 照常显示、以 0 结束。不另给由期限推出的键。"""
+    monkeypatch.setattr(m, "_installed_version", lambda: _LR_CLI)
+    root = tmp_path / "reports"
+    run_id = "20261110T060000Z-b00002"
+    _seed_run(root, run_id, Status.RUNNING, [Status.RUNNING])
+    _pin_now(monkeypatch, 3600)
+    assert m.main(["status", run_id, "--report-dir", str(root), "--json"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["deadline_at"] == "2026-01-01T01:00:00+00:00"
+    [listed] = _list_runs_json(capsys, "--report-dir", str(root))["runs"]
+    assert listed["deadline_at"] == doc["deadline_at"]
+    from gherkai_core.serialize import run_state_to_dict
+    state = compose.build_local_stores(report_dir=root)[0].load_run_state(run_id)
+    assert set(doc) - set(run_state_to_dict(state)) == {"deadline_at", "artifacts"}  # 不另给由期限推出的键
+    meta = json.loads((root / run_id / "run_meta.json").read_text(encoding="utf-8"))
+    (root / run_id / "run_meta.json").write_text(json.dumps({**meta, "deadline_at": "2026-01-01T01:00:00"}), encoding="utf-8")
+    assert m.main(["status", run_id, "--report-dir", str(root), "--json"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert "deadline_at" not in doc and doc["status"] == "running"
+
+
+@pytest.mark.parametrize("raw", ["9999-12-31T23:59:00+00:00", "9999-12-31T20:00:00-10:00", "0001-01-01T00:00:00+05:00"])
+def test_a_deadline_whose_derived_times_are_out_of_range_reads_as_no_deadline(raw, tmp_path, monkeypatch, capsys, request):
+    """提交记录里的期限本身解析得出，换算到 UTC 或加 300 秒时越出可表示的范围（损坏或被改动的记录）：list-runs 与不带 --wait 的
+    status 两种形态都按读不到期限处理、以 0 结束、不打回溯，期限那一列为 -、`--json` 省 `deadline_at`，清单里别的 run 照常列出
+    （ADR 0041 决策七「写出版本的标记」：整条命令不因个别 run 失效）。本机时区取 UTC+8，人读的本地时刻换算同样会越界。"""
+    import time as _time
+
+    monkeypatch.setattr(m, "_installed_version", lambda: _LR_CLI)
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
+    _time.tzset()
+    request.addfinalizer(lambda: (monkeypatch.undo(), _time.tzset()))
+    root = tmp_path / "reports"
+    bad, good = "20261110T060000Z-b00002", "20261110T050000Z-b00001"
+    _seed_run(root, bad, Status.RUNNING, [Status.RUNNING])
+    _seed_run(root, good, Status.RUNNING, [Status.RUNNING])
+    meta = json.loads((root / bad / "run_meta.json").read_text(encoding="utf-8"))
+    (root / bad / "run_meta.json").write_text(json.dumps({**meta, "deadline_at": raw}), encoding="utf-8")
+    _pin_now(monkeypatch, 3600)
+
+    rc, cap = m.main(["list-runs", "--report-dir", str(root)]), capsys.readouterr()
+    assert rc == 0 and "Traceback" not in cap.err
+    assert _table_row(cap.out, bad)[5] == "-" and _table_row(cap.out, good)[5] == "2026-01-01 09:00:00"
+    by = {r["run_id"]: r for r in _list_runs_json(capsys, "--report-dir", str(root))["runs"]}
+    assert "deadline_at" not in by[bad] and by[good]["deadline_at"] == "2026-01-01T01:00:00+00:00"
+    rc, cap = m.main(["status", bad, "--report-dir", str(root)]), capsys.readouterr()
+    assert rc == 0 and cap.out.startswith(f"run {bad}: running") and "Traceback" not in cap.err
+    assert m.render.OVERDUE_HINT not in cap.err
+    rc, cap = m.main(["status", bad, "--report-dir", str(root), "--json"]), capsys.readouterr()
+    assert rc == 0 and "deadline_at" not in json.loads(cap.out)
+
+
+def test_overdue_hint_needs_a_readable_deadline(tmp_path, monkeypatch, capsys):
+    # 期限读不出（不是带时区的时刻）时不给期限提示，status 照常显示、不因此失败
+    monkeypatch.setattr(m, "_installed_version", lambda: _LR_CLI)
+    root = tmp_path / "reports"
+    run_id = "20261110T060000Z-b00002"
+    _seed_run(root, run_id, Status.RUNNING, [Status.RUNNING])
+    meta = json.loads((root / run_id / "run_meta.json").read_text(encoding="utf-8"))
+    meta["deadline_at"] = "2026-01-01T01:00:00"
+    (root / run_id / "run_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    _pin_now(monkeypatch, 3600)
+    assert m.main(["list-runs", "--report-dir", str(root)]) == 0
+    assert m.render.OVERDUE_HINT not in capsys.readouterr().out
+    assert m.main(["status", run_id, "--report-dir", str(root)]) == 0
+    assert m.render.OVERDUE_HINT not in capsys.readouterr().err
 
 
 def test_list_runs_local_text_table_without_a_known_current_version_has_no_legend_and_no_star(tmp_path, monkeypatch, capsys):
@@ -5016,9 +5509,9 @@ def test_list_runs_local_text_table_without_a_known_current_version_has_no_legen
     out = capsys.readouterr().out
     assert "当前 gherkai 版本" not in out and "*" not in out
     assert out.lstrip().startswith("╭")  # 表格直接开头，上方没有图例行
-    assert _table_row(out, "20261110T080000Z-a00001")[5] == _LR_CLI
-    assert _table_row(out, "20261110T090000Z-a00002")[5] == "1.4.0"
-    assert _table_row(out, "20261110T100000Z-a00003")[5] == "未知"
+    assert _table_row(out, "20261110T080000Z-a00001")[7] == _LR_CLI
+    assert _table_row(out, "20261110T090000Z-a00002")[7] == "1.4.0"
+    assert _table_row(out, "20261110T100000Z-a00003")[7] == "未知"
 
 
 def test_list_runs_local_unreadable_rows_still_carry_the_writer_version(tmp_path, monkeypatch, capsys):
@@ -5035,8 +5528,8 @@ def test_list_runs_local_unreadable_rows_still_carry_the_writer_version(tmp_path
     assert by[older] == {"run_id": older, "unreadable": True, "cli_version": "1.4.0"}
     assert m.main(["list-runs", "--report-dir", str(root)]) == 0
     out = capsys.readouterr().out
-    assert _table_row(out, mine)[1:] == [m.render.UNREADABLE_RUN_STATUS, "-", "-", "-", f"{_LR_CLI} *"]
-    assert _table_row(out, older)[1:] == [m.render.UNREADABLE_RUN_STATUS, "-", "-", "-", "1.4.0"]
+    assert _table_row(out, mine)[1:] == [m.render.UNREADABLE_RUN_STATUS, "-", "-", "-", "-", "-", f"{_LR_CLI} *"]
+    assert _table_row(out, older)[1:] == [m.render.UNREADABLE_RUN_STATUS, "-", "-", "-", "-", "-", "1.4.0"]
 
 
 def test_list_runs_local_text_table_gives_an_out_of_range_time_as_is(tmp_path, monkeypatch, capsys, request):
@@ -5114,12 +5607,12 @@ def test_list_runs_reads_report_dir_from_the_project_config_file(tmp_path, monke
 
 # 云端：skew 闸记一笔、runs 表句柄与 DescribeTable 是替身、DynamoDBRunStore 换成按调用参数返回预置清单的替身
 
-def _listing(run_id: str, status, *, detached: bool = True, header=(1, _LR_CLI), jobs=()):
+def _listing(run_id: str, status, *, detached: bool = True, header=(1, _LR_CLI), jobs=(), deadline_at=None):
     from gherkai_core.model import JobState, RunListing, RunState
     state = None if status is None else RunState(run_id=run_id, status=status,
                                                  jobs={f"s{i}": JobState(f"s{i}", s) for i, s in enumerate(jobs)},
                                                  started_at="2026-11-10T08:00:00+00:00")
-    return RunListing(run_id=run_id, state=state, detached=detached, header=header)
+    return RunListing(run_id=run_id, state=state, detached=detached, header=header, deadline_at=deadline_at)
 
 
 def _cloud_list_runs_env(monkeypatch, tmp_path, *, index_status="ACTIVE", index_list=True, parts=None, list_error=None,
@@ -5132,7 +5625,7 @@ def _cloud_list_runs_env(monkeypatch, tmp_path, *, index_status="ACTIVE", index_
     from gherkai_core.adapters.run_store import ddb as _ddb
     from gherkai_runtime import names as _nm
 
-    for k in ("AWS_DDB_TABLE", "AWS_RESOURCE_PREFIX", "AWS_PROFILE", "GHERKAI_CONFIG"):
+    for k in ("AWS_RESOURCE_PREFIX", "AWS_PROFILE", "GHERKAI_CONFIG"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(m, "_installed_version", lambda: _LR_CLI)
@@ -5319,11 +5812,29 @@ def test_list_runs_cloud_failure_in_the_finished_part_gives_no_partial_list(erro
     assert [c for c in calls if c[0] == "list"] == [("list", ["pending", "running"], None), ("list", _TERMINAL_VALUES, 20)]
 
 
+def test_list_runs_cloud_gives_the_same_overdue_hint_as_local(tmp_path, monkeypatch, capsys):
+    """云端清单的期限提示与本机同一句、同一个判断（列举项带的运行期限，ADR 0041 决策七「人读形态」）：未结束而已过期限加 300 秒的
+    给提示，期限之内的与读不到期限的不给。"""
+    from datetime import datetime, timezone
+
+    deadline = datetime.fromtimestamp(_SEED_DEADLINE_S, tz=timezone.utc)
+    _cloud_list_runs_env(monkeypatch, tmp_path, parts={("pending", "running"): [
+        _listing("20261110T120000Z-a", Status.RUNNING, deadline_at=deadline),
+        _listing("20261110T110000Z-b", Status.RUNNING, deadline_at=datetime.fromtimestamp(_SEED_DEADLINE_S + 3600, tz=timezone.utc)),
+        _listing("20261110T100000Z-c", Status.PENDING)]})
+    _pin_now(monkeypatch, 301)
+    assert m.main(["list-runs", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1"]) == 0
+    out = capsys.readouterr().out
+    assert _table_row(out, "20261110T120000Z-a")[-1] == m.render.OVERDUE_HINT
+    assert _table_row(out, "20261110T110000Z-b")[-1] == "" and _table_row(out, "20261110T100000Z-c")[-1] == ""
+
+
 def test_list_runs_cloud_empty_hint_names_prefix_region_and_table(tmp_path, monkeypatch, capsys):
     _cloud_list_runs_env(monkeypatch, tmp_path)
-    assert m.main(["list-runs", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--ddb-table", "my-runs"]) == 0
+    assert m.main(["list-runs", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1"]) == 0
     out = capsys.readouterr().out.strip()
-    assert out.count("\n") == 0 and "vfy-" in out and "us-east-1" in out and "my-runs" in out and "--prefix" in out
+    assert out == ("云端后端里没有任何 run（前缀 vfy-，region us-east-1，运行状态表 vfy-runs）。"
+                   "请核对 --prefix、--region 与 --profile 是否与执行 submit 时所用的一致。")
 
 
 def test_list_runs_cloud_missing_profile_exits_2_before_reading_the_cloud(tmp_path, monkeypatch, capsys):

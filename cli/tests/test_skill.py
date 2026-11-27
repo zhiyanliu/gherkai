@@ -313,6 +313,8 @@ NON_KEY_TOKENS = frozenset({
     # 子命令名 / 目录名 / 文件名片段
     "run", "plan", "submit", "status", "explain", "doctor", "install", "skill", "jobs", "reports", "references",
     "deploy", "destroy",
+    # 产物桶根下的两个保留前缀名（云端的 --report-dir 不能取它们）
+    "definitions", "apps",
     # JSON 字面量
     "null", "true", "false",
 })

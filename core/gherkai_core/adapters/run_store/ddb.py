@@ -46,13 +46,14 @@ from datetime import datetime
 from gherkai_core.adapters._boto import require_boto3
 from gherkai_core.adapters.run_store.jobs_object import S3JobsObjects
 from gherkai_core.errors import DefinitionContractError, RunAlreadyExists, RunCreationUncertain, UnsupportedDefinitionSchema
-from gherkai_core.model import TERMINAL_STATUSES, JobState, RunListing, RunMeta, RunState, Status
+from gherkai_core.model import TERMINAL_STATUSES, DefinitionHeader, JobState, RunListing, RunMeta, RunState, Status
+from gherkai_core.run_deadline import deadline_from_iso
 from gherkai_core.run_status import CommitOutcome, RunEnding, check_new_run, check_running_write, commit_applied, ending_applied
 from gherkai_core.serialize import (
     JOB_STATE_KEYS,
     UNREADABLE_RECORD_ERRORS,
     definition_from_json,
-    instant_from_iso,
+    listing_deadline,
     require_definition_schema,
     require_listing_header,
     require_listing_state,
@@ -176,10 +177,10 @@ class RunStateUnreadable(ValueError):
 _BATCH_GET_MAX_KEYS = 100
 _BATCH_GET_MAX_RETRIES = 5
 _BATCH_GET_BACKOFF_S = 0.05
-# 读回只取运行态、detached 标记与头部要用的属性：META 的 meta_json 带额外请求头与会话预热地址，清单用不到，不随清单传回；
+# 读回只取运行态、detached 标记、头部与运行期限要用的属性：META 的 meta_json 带额外请求头与会话预热地址，清单用不到，不随清单传回；
 # worker_task_def_arns 只服务清理的引用检查。投影只减少传回的数据，读量仍按整个 item 计。
 _LISTING_ATTRS = ("run_id", _ITEM_TYPE_ATTR, "status", "started_at", "ended_at", "high_water_mark", "message", "claim_count",
-                  "jobs", "detached", "schema_version", "cli_version")
+                  "jobs", "detached", "schema_version", "cli_version", "deadline_at")
 
 
 class RunListingIncomplete(RuntimeError):
@@ -350,16 +351,17 @@ class SubmissionHead:
 
     def deadline(self) -> datetime:
         """头顶层的运行期限 `deadline_at`（meta_json 里同名键的副本，ADR 0054 决策二「落点是运行定义」一段），解析成带时区的 datetime；
-        缺这个属性、不是字符串或不是带时区的合法时刻抛 DefinitionContractError。
+        缺这个属性、不是字符串、不是带时区的合法时刻或由它推出的时刻越出可表示的范围，抛 DefinitionContractError。
 
         只给运行态读不出、不读整份运行定义的那一支用：后端到期结束遇到它时只取头里的记录格式版本与期限确认时刻（ADR 0054 决策九「落实时」
         一段第一步）。调用方先核记录格式版本是本格式的，再读它：别的格式的头不按本格式解读。解析与读整份运行定义时共用
-        `serialize.instant_from_iso`。"""
+        `run_deadline.deadline_from_iso`。"""
         value = self.item.get("deadline_at")
         try:
-            return instant_from_iso(value)
+            return deadline_from_iso(value)
         except ValueError:
-            raise DefinitionContractError(f"提交记录的头里的 deadline_at 须为带时区的 ISO 时刻（现为 {value!r}）") from None
+            raise DefinitionContractError(
+                f"提交记录的头里的 deadline_at 须为带时区的 ISO 时刻，且在可表示的时刻范围之内（现为 {value!r}）") from None
 
 
 class DynamoDBRunStore:
@@ -526,14 +528,6 @@ class DynamoDBRunStore:
         if seen_item is None:
             raise FileNotFoundError(f"update_job_state：STATE 不存在（须先 create_run）：{run_id}")
         return _run_state_from_item(seen_item).status not in TERMINAL_STATUSES
-
-    def preflight(self) -> None:
-        """探活（ADR 0030 决定七）：begin 前探表可达，表不存在/无权限即抛（cli 接住→以退出码 2 结束）。
-
-        用 `table.load()`（即 DescribeTable）——轻量、只读、不写数据；表不存在抛 ResourceNotFoundException、
-        无权限抛 AccessDenied，都原样冒泡由组合根 gated except 归到退出码 2。
-        """
-        self._table.load()
 
     # ---- 条件写（ADR 0034 机制三/四、ADR 0054 决策五）----
     # DDB 原生 ConditionExpression 做原子 CAS——对位 local 的 fcntl 文件锁（DDB 单 item 写天然原子、
@@ -868,7 +862,7 @@ class DynamoDBRunStore:
         云端后端各入口共用的闸的第二步用它（ADR 0054 决策九「落实时，后端各入口先过同一道闸」）：先看头里的记录格式版本
         （`SubmissionHead.schema_version`），不是本格式的不取 jobs 对象；是本格式的再经 `meta_from_head` 拼回整份运行定义，头只读这一次。
         运行态读不出时，后端到期结束只读头里的记录格式版本与期限（`SubmissionHead.deadline`），不拼回运行定义。
-        只要结构版本与写端版本的各处用 `peek_definition_header`（投影只取两个属性）。"""
+        只要结构版本、写端版本与期限的各处用 `peek_definition_header`（投影只取这三个属性）。"""
         item = self._table.get_item(Key={"run_id": run_id, _ITEM_TYPE_ATTR: _META}, ConsistentRead=True).get("Item")
         return None if item is None else SubmissionHead(run_id=run_id, item=item)
 
@@ -901,19 +895,21 @@ class DynamoDBRunStore:
             # 诊断只带异常的类型与原文，不附内容：运行定义里有隧道请求头与预热地址
             raise DefinitionContractError(f"提交记录里的运行定义形态不对（{type(exc).__name__}：{exc}）") from exc
 
-    def peek_definition_header(self, run_id: str) -> tuple[int, str | None] | None:
-        """只取 META item 顶层的结构版本与写端 CLI 版本（ADR 0037 决策 7）；item 不存在返回 None，没有该属性读作 0。
-        ProjectionExpression 只取两个属性：不拖回 meta_json、不取 jobs 对象，不要 jobs 对象的注入与产物桶的读权限。"""
+    def peek_definition_header(self, run_id: str) -> DefinitionHeader | None:
+        """META item 顶层的结构版本、写端 CLI 版本与运行期限（语义见 RunStore port，ADR 0037 决策 7）；item 不存在返回 None，没有结构
+        版本读作 0，结构版本不是整数抛 DefinitionContractError。一次强一致的 GetItem，ProjectionExpression 只取这三个属性：不拖回
+        meta_json、不取 jobs 对象，不要 jobs 对象的注入与产物桶的读权限。"""
         resp = self._table.get_item(
             Key={"run_id": run_id, _ITEM_TYPE_ATTR: _META},
             ConsistentRead=True,
-            ProjectionExpression="#sv, #cv",
-            ExpressionAttributeNames={"#sv": "schema_version", "#cv": "cli_version"},
+            ProjectionExpression="#sv, #cv, #dl",
+            ExpressionAttributeNames={"#sv": "schema_version", "#cv": "cli_version", "#dl": "deadline_at"},
         )
         item = resp.get("Item")
         if item is None:
             return None
-        return _header_from_item(item)
+        header = _header_from_item(item)
+        return DefinitionHeader(*header, listing_deadline(header, item.get("deadline_at")))
 
     def load_run_state(self, run_id: str) -> RunState | None:
         """读回运行态（从 STATE item，jobs 原生 Map → dict[scope_id, JobState]）；不存在返回 None。
@@ -1069,7 +1065,10 @@ class DynamoDBRunStore:
                 header = require_listing_header(_header_from_item(meta_item)) if meta_item is not None else None
             except ValueError:  # 结构版本不是整数、写端版本不是字符串（DefinitionContractError）：头部解析不了，与本机同读作 None
                 header = None
-            rows.append(RunListing(run_id=run_id, state=state, detached=bool(state_item.get("detached")), header=header))
+            # 运行期限与头部同在 META 里、同一批读回，只对记录格式与本机相同的 run 读（`listing_deadline`）
+            deadline = listing_deadline(header, meta_item.get("deadline_at")) if meta_item is not None else None
+            rows.append(RunListing(run_id=run_id, state=state, detached=bool(state_item.get("detached")), header=header,
+                                   deadline_at=deadline))
         return rows
 
     def _query_index_page(self, group: str, limit: int | None, start: dict | None) -> tuple[list[str], dict | None]:

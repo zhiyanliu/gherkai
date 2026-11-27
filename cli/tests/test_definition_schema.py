@@ -82,13 +82,16 @@ def test_newer_schema_exits_2_naming_writer_and_upgrade(tmp_path, monkeypatch, c
     assert f"第 {DEFINITION_SCHEMA_VERSION + 1} 版" in err and f"第 {DEFINITION_SCHEMA_VERSION} 版" in err
 
 
+@pytest.mark.parametrize("cmd", ["status", "explain"])
 @pytest.mark.parametrize("version", [None, 0], ids=["missing-key", "zero"])
-def test_older_schema_exits_2_pointing_at_the_writer_version(tmp_path, monkeypatch, capsys, version):
+def test_older_schema_exits_2_pointing_at_the_writer_version(tmp_path, monkeypatch, capsys, version, cmd):
+    # 「用写出它的那个版本查看」给的是遇到它的那条命令：explain 给 explain，不给 status
     reports, run_id = _seed_local_run(tmp_path, monkeypatch)
     _rewrite_schema(reports, run_id, version, cli_version="1.4.9")
-    assert m.main(["status", run_id, "--report-dir", str(reports)]) == 2
+    assert m.main([cmd, run_id, "--report-dir", str(reports)]) == 2
     err = capsys.readouterr().err
-    assert "更早版本" in err and "gherkai==1.4.9" in err and "重新提交" in err
+    assert "更早版本" in err and "重新提交" in err
+    assert f"uvx --from 'gherkai==1.4.9' gherkai {cmd} {run_id} …" in err
 
 
 @pytest.mark.parametrize("damage", ["newer-schema", "not-json", "deleted"])
@@ -123,7 +126,7 @@ def test_background_advancer_advances_the_definition_it_generated_without_readin
 
 
 def test_cloud_status_and_explain_peek_meta_header_before_state(monkeypatch, capsys):
-    """云端只读 META 顶层两个属性（投影），不等于本版本即退出码 2；之后不再读 STATE。"""
+    """云端只读 META 顶层三个属性（投影：结构版本、写出版本与期限），结构版本不等于本版本即退出码 2；之后不再读 STATE。"""
     reads: list = []
 
     class _Table:
@@ -138,10 +141,10 @@ def test_cloud_status_and_explain_peek_meta_header_before_state(monkeypatch, cap
     monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _Table())
     assert m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1"]) == 2
     assert "gherkai 9.9.0" in capsys.readouterr().err
-    assert reads == [("META", "#sv, #cv")]
+    assert reads == [("META", "#sv, #cv, #dl")]
     reads.clear()
     assert m.main(["explain", "r1", "--backend", "cloud", "--region", "us-east-1"]) == 2
-    assert "gherkai 9.9.0" in capsys.readouterr().err and reads == [("META", "#sv, #cv")]
+    assert "gherkai 9.9.0" in capsys.readouterr().err and reads == [("META", "#sv, #cv, #dl")]
 
 
 def test_missing_stamp_blocks_runs_that_require_it_before_resource_preflight(tmp_path, monkeypatch, capsys):

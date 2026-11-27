@@ -53,12 +53,13 @@ import stat
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import IO
 
 from gherkai_core.adapters._atomic import atomic_write_json, hit_vanished_dir
 from gherkai_core.adapters.run_store import run_dir
-from gherkai_core.model import TERMINAL_STATUSES, JobState, RunListing, RunMeta, RunState, Status
+from gherkai_core.model import TERMINAL_STATUSES, DefinitionHeader, JobState, RunListing, RunMeta, RunState, Status
 from gherkai_core.run_status import (
     CommitOutcome,
     RunEnding,
@@ -74,6 +75,7 @@ from gherkai_core.serialize import (
     UNREADABLE_RECORD_ERRORS,
     definition_from_json,
     definition_schema_version,
+    listing_deadline,
     require_listing_header,
     require_listing_state,
     run_meta_from_dict,
@@ -299,14 +301,16 @@ class LocalRunStore:
         text = self._read_text(self._meta_path(run_id))
         return None if text is None else run_meta_from_dict(definition_from_json(text))
 
-    def peek_definition_header(self, run_id: str) -> tuple[int, str | None] | None:
-        """只读 definition 的结构版本与写端 CLI 版本（ADR 0037 决策 7）；run_meta.json 不存在（含标识不合名字规则、打开时 run 目录
-        已不在）返回 None。"""
+    def peek_definition_header(self, run_id: str) -> DefinitionHeader | None:
+        """提交记录的头：结构版本、写端 CLI 版本与运行期限，读一次 run_meta.json（语义见 RunStore port，ADR 0037 决策 7）；
+        run_meta.json 不存在（含标识不合名字规则、打开时 run 目录已不在）返回 None。内容不是 JSON 对象、结构版本不是整数照常抛出
+        （`UNREADABLE_RECORD_ERRORS` 里的一类）。"""
         text = self._read_text(self._meta_path(run_id))
         if text is None:
             return None
         d = definition_from_json(text)
-        return definition_schema_version(d), d.get("cli_version")
+        version, writer = definition_schema_version(d), d.get("cli_version")
+        return DefinitionHeader(version, writer, listing_deadline((version, writer), d.get("deadline_at")))
 
     def load_run_state(self, run_id: str) -> RunState | None:
         """读回运行态（RunState）；不存在（含标识不合名字规则）返回 None。"""
@@ -324,7 +328,8 @@ class LocalRunStore:
         目录不存在时返回空列表（落点在第一次落盘时才建立，区分「目录不存在」与「目录下没有 run」是调用方的事）；目录、条目或文件不可读
         一类 OSError 原样抛出，只有列出之后被删掉的条目跳过（读它的任一步得到「不存在」）。不建索引文件：运行态的真值只在各 run 目录
         里，清单与 `status` 读到的永远一致。detached 是 run_state.json 的顶层标记，取自同一次读回、只作描述；提交记录头部只对入选的
-        run 读，读法同 `peek_definition_header`，文件不存在或内容解析不了（含写端版本不是字符串）为 None。
+        run 读，读法同 `peek_definition_header`，文件不存在或内容解析不了（含写端版本不是字符串）为 None；运行期限在同一次读取里
+        （`_listing_head`）。
         """
         wanted = list(dict.fromkeys(statuses))
         if limit is not None and limit < 1:
@@ -361,28 +366,33 @@ class LocalRunStore:
                 unreadable.append((entry.name, detached))
             elif state.status in by_status:
                 by_status[state.status].append((entry.name, state, detached))
-        rows = [RunListing(run_id=run_id, state=None, detached=detached, header=self._listing_header(run_id))
-                for run_id, detached in unreadable]
+        rows = [self._listing(run_id, None, detached) for run_id, detached in unreadable]
         for bucket in by_status.values():
             bucket.sort(key=lambda row: row[0], reverse=True)
             for run_id, state, detached in bucket if limit is None else bucket[:limit]:
-                rows.append(RunListing(run_id=run_id, state=state, detached=detached,
-                                       header=self._listing_header(run_id)))
+                rows.append(self._listing(run_id, state, detached))
         rows.sort(key=lambda row: row.run_id, reverse=True)
         return rows
 
-    def _listing_header(self, run_id: str) -> tuple[int, str | None] | None:
-        """列举用的头部读取：与 `peek_definition_header` 同一读法，再经 `require_listing_header` 核类型；文件不在（含列出之后 run
-        目录被删去）与内容解析不了（JSON 损坏、不是对象、结构版本不是整数、写端版本不是字符串）读作 None，访问失败（OSError）照常
-        抛出——权限一类问题不吞成「版本未知」（ADR 0041 决策七「写出版本的标记」）。"""
+    def _listing(self, run_id: str, state: RunState | None, detached: bool) -> RunListing:
+        header, deadline = self._listing_head(run_id)
+        return RunListing(run_id=run_id, state=state, detached=detached, header=header, deadline_at=deadline)
+
+    def _listing_head(self, run_id: str) -> tuple[tuple[int, str | None] | None, datetime | None]:
+        """列举用的头部读取：经 `peek_definition_header` 读一次 run_meta.json，头部的两项再经 `require_listing_header` 核类型，运行期限
+        取同一次读出的那一项。文件不在（含列出之后 run 目录被删去）与内容解析不了（JSON 损坏、不是对象、结构版本不是整数、写端版本
+        不是字符串）两项都读作 None，访问失败（OSError）照常抛出——权限一类问题不吞成「版本未知」（ADR 0041 决策七「写出版本的标记」）。"""
         try:
-            header = self.peek_definition_header(run_id)
-            return None if header is None else require_listing_header(header)
+            head = self.peek_definition_header(run_id)
+            if head is None:
+                return None, None
+            header = require_listing_header((head.schema_version, head.cli_version))
         except UNREADABLE_RECORD_ERRORS:
-            return None
+            return None, None
+        return header, head.deadline_at
 
     def preflight(self) -> None:
-        """探活 no-op（ADR 0030 决定七）：本地文件后端无「表不存在」问题，目录随写随建。"""
+        """探活 no-op（`ports.Preflight`，不在端口上，ADR 0030 决定七）：本地文件后端无「表不存在」问题，目录随写随建。"""
 
     # ---- 条件写（ADR 0034 机制三/四、ADR 0054 决策五）：同样走 _locked_rmw，cloud DDB 用条件表达式复刻同一语义 ----
 

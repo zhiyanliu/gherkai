@@ -116,15 +116,47 @@ def test_deadline_of_reads_the_definition_into_an_aware_datetime():
     assert got == DEADLINE and got.tzinfo is not None
 
 
-@pytest.mark.parametrize("bad", ["2026-11-15T10:00:00", "不是时刻", ""])
+# 本身解析得出、而离 datetime 可表示范围的两端不到两天的期限：加 300 秒越界、换算到 UTC 越界（上下两端）、减去停止启动的提前量
+# 越界，以及只在换算到本机时区来显示时才越界的两个（上端换算到 UTC 以东、下端换算到 UTC 以西）
+_OUT_OF_RANGE_DEADLINES = ["9999-12-31T23:59:00+00:00", "9999-12-31T20:00:00-10:00", "0001-01-01T00:00:00+05:00",
+                           "0001-01-01T00:00:30+00:00", "9999-12-31T23:50:00+00:00", "0001-01-01T06:00:00+00:00"]
+
+
+@pytest.mark.parametrize("bad", ["2026-11-15T10:00:00", "不是时刻", "", *_OUT_OF_RANGE_DEADLINES])
 def test_deadline_of_and_the_definition_reader_reject_the_same_values(bad):
-    """执行方取期限与读 definition 时的校验共用一处解析：读端拒绝的值，deadline_of 同样拒绝。"""
+    """执行方取期限与读 definition 时的校验共用一处解析（`deadline_from_iso`）：读端拒绝的值，deadline_of 同样拒绝，含由它推出的时刻
+    越出可表示范围的值。"""
     with pytest.raises(ValueError):
         rd.deadline_of(_meta(bad))
     d = run_meta_to_dict(_meta("2026-11-15T10:00:00+00:00"))
     d["deadline_at"] = bad
     with pytest.raises(DefinitionContractError, match="deadline_at 须为带时区的 ISO 时刻"):
         run_meta_from_dict(d)
+
+
+@pytest.mark.parametrize("bad", _OUT_OF_RANGE_DEADLINES)
+def test_deadline_from_iso_rejects_a_deadline_whose_derived_times_are_out_of_range(bad):
+    """期限本身是带时区的合法时刻、`instant_from_iso` 读得出，而换算到 UTC 或本机时区、减去停止启动的提前量或加 300 秒时会抛
+    OverflowError：`deadline_from_iso` 以 ValueError 拒绝它，用到期限的各处按「不是合法时刻」处理，不在推算或显示时抛出。"""
+    instant_from_iso(bad)  # 单看时刻本身读得出
+    with pytest.raises(ValueError, match="越出可表示的范围"):
+        rd.deadline_from_iso(bad)
+
+
+def test_deadline_from_iso_keeps_two_days_from_both_ends_of_the_representable_range():
+    """合法的期限离可表示范围的两端各留两天：恰在界上的照常读出，越过一微秒的被拒。留出的这段盖住时区偏移（至多一天）与由期限推出的
+    几个时刻，所以界上的期限推算、换算到 UTC 以东与以西各 14 小时的时区都不越界。"""
+    last, first = "9999-12-29T23:59:59.999999+00:00", "0001-01-03T00:00:00+00:00"
+    for edge in (last, first):
+        deadline = rd.deadline_from_iso(edge)
+        assert deadline == instant_from_iso(edge)
+        rd.overdue_at(deadline), rd.stop_start_at(deadline)
+        for hours in (14, -14):
+            rd.overdue_at(deadline).astimezone(timezone(timedelta(hours=hours)))
+            rd.stop_start_at(deadline).astimezone(timezone(timedelta(hours=hours)))
+    for beyond in ("9999-12-30T00:00:00+00:00", "0001-01-02T23:59:59.999999+00:00"):
+        with pytest.raises(ValueError, match="越出可表示的范围"):
+            rd.deadline_from_iso(beyond)
 
 
 def test_instant_parse_and_write_round_trip_in_utc():

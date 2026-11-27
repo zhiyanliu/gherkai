@@ -81,7 +81,7 @@ def main(backend: str, work: Path, hold_fd: int) -> int:
         argv = ["submit", feature, "--report-dir", str(work / "reports"), "--region", "us-east-1"]
     else:
         _patch_cloud_handles(mp, [])
-        argv = ["submit", feature, "--backend", "cloud", "--ddb-table", "T", "--s3-bucket", "B", "--region", "us-east-1"]
+        argv = ["submit", feature, "--backend", "cloud", "--region", "us-east-1"]
     children = InlineChildren(mp)
     sys.stdout = _HoldAfterFirstLine(hold_fd)
     try:

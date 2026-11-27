@@ -17,7 +17,7 @@ WebUI 将来是另一个前端，**直接调 core、复用产品本体 `gherkai_
 cli/gherkai_cli/
 ├── __main__.py   ← argparse 前端：run/submit/status/explain/list-runs/settle-runs/plan/list-engines/doctor/list-deterministic/deploy/destroy/skill（嵌套 `skill install`），外加两个内部隐藏子命令（靠不传 `help` + 收窄 subparsers 的 `metavar` 隐去，**不应改用 `argparse.SUPPRESS`**——它会以「==SUPPRESS==」出现在 `--help` 里，理由见 `__main__.py` 该处注释；由 submit 以新会话、`python -P -m gherkai_cli` 启动，经标准输入交出输入、经 `--report-fd` 给的回报管道收结果，交接协议在 `gherkai_runtime.handoff`，不供用户直接调用）：`_reconcile`（本机后台推进进程的入口，步骤 `_advance_submitted` 是建 run 的调用序：起隧道、生成运行定义、建 run（含报告目录的边界检查与取生命期锁，ADR 0054 决策三、四）、装配、回报、推进，ADR 0035 决策 3「本机 `submit`」）/ `_tunnel_watch`（云端 submit 的隧道守护进程的入口，主体是 `gherkai_runtime.tunnel_host.hold_tunnel_for_cloud_run`，ADR 0035 决策 3「云端 `submit`」）——解析 → 调 gherkai_runtime.compose/gherkai_core → 注入 RunPersistence 实时落库 → 调 render；定义退出码
 ├── config.py     ← 项目配置文件 gherkai.toml 的定位、读取与形态校验（ADR 0053）；不知道命令与 argparse
-├── settings.py   ← 配置文件合成进命令行选项（选项 > 环境变量 > 配置文件 > 内建默认，ADR 0053 决策 2、3、6）；argparse 的私有访问集中于此
+├── settings.py   ← 配置文件合成进命令行选项（选项 > 环境变量 > 配置文件 > 内建默认，ADR 0053 决策 2、3、6）；argparse 的私有访问集中于此；「这条命令按云端后端处理」的判据也只在这里（`uses_cloud_backend`：[cloud] 节是否生效、report-dir 是否绝对化、保留前缀检查与 doctor 的云端项共用）
 ├── submission.py ← 提交准备（`Prepared`）与 definition 填完的两个入口（本机 / 云端），次序在此成契约：本机为账号比对 → 设备请求 → 安装包上传 → 写前校验，云端为读 SSM 取项目并填设备请求 → 安装包进产物桶 → 写前校验（ADR 0048 决策 3、0051 决策 9、0053）
 ├── console.py    ← 进度与诊断输出到 stderr（`__main__` 与编排模块共用）
 ├── device_selection.py ← 设备选择与设备请求的解析，以及本机后端项目 ARN 与应用桶的取值（选项 > 环境变量 > 配置文件，三处来源的顺序只写在这里；ARN 只核服务与资源类型段；ADR 0053 决策 2、3、4、0048 决策 3），纯函数、不连 AWS
@@ -60,17 +60,20 @@ uv run gherkai status "$RUN_ID" --backend cloud --prefix dev- --wait
 的自动夹具把 `gherkai_runtime.tunnel._import_sdk` 换成一被调用即让用例失败的函数；后台进程的用例经 `tests/_inline_children.py` 替换
 `subprocess.Popen`：认出 `_reconcile` / `_tunnel_watch` 的启动命令，在同一进程的线程里执行真实的主体，两端之间是真实的管道。要让提交
 进程本身是真实进程的用例（如对它发真实的 SIGINT）经 `tests/_submit_driver.py` 在子进程里执行一次建成的 `submit`，其中的后台进程仍是这个线程替身。
+单测同样不带着本机的 AWS 凭证发请求：`tests/conftest.py` 的另一个自动夹具把 AWS 的配置文件与凭证文件指向空文件，去掉 profile 名、密钥与
+别的凭证来源的环境变量，关掉实例元数据端点，绕开替身自己建句柄的 code 在发请求之前即以没有凭证失败；moto 用例在自己的夹具里盖上假凭证，
+带 `integration` 标记的用例不受它影响。
 本机建 run 另有两个自动夹具：`lock_holder` 把 `compose.process_lock_holder` 换成测试用的持有者，进程内的 `run`、线程替身里的后台推进进程
 主体与用例自己建 run 的 store 都把生命期锁交给它，用例结束时关闭收下的描述符；另一个把边界检查取文件系统类型的一步换成本平台清单的第一项。
 带 `real_filesystem` 标记的用例不替换类型（起真实子进程建 run 的用例都带它，子进程在脚本里自己构造持有者）。
 
 云端后端只经 `submit` 执行，`run` 给出 `--backend cloud` 即以退出码 `2` 结束（ADR 0016 决策 A）。
 `--backend cloud` 的表 / 桶 / cluster / task-def / 三个 Lambda 与 worker 镜像 variant 指针**全由 `gherkai deploy` 供给**，
-手工建一张表和一个桶不足以支撑运行：`submit --backend cloud` 建 run 之前依次通过版本 skew 闸、资源 preflight（runs 表 + events 表 + cluster + 桶 +
-本 run 每个引擎的 task-def + 三个 Lambda，另比对推进器的报告前缀）、variant 解析、填完 definition（读 SSM 的 Device Farm 项目填设备请求、安装包放进产物桶、写前校验，见 `submission.complete_cloud_definition`），任一项失败即以退出码 `2` 结束。资源名一律由 `--prefix` 拼接，
-因此 `--prefix` 须与部署时一致；单独覆盖某个资源名时才用 `submit` 的两个单项覆盖 flag（`--ddb-table`/`--s3-bucket`）。
-events 表、cluster、Fargate 网络与三个 Lambda 都没有 flag：推进器取部署时注入它的环境变量，提交前检查恒按 prefix 推导。逐项默认值见
-[`docs/user-guide/configuration.md`](../docs/user-guide/configuration.md) 的「云端资源名的单项覆盖」表。
+手工建一张表和一个桶不足以支撑运行：`submit --backend cloud` 建 run 之前依次通过版本 skew 闸、资源 preflight（runs 表 + events 表 + cluster +
+本 run 每个引擎的 task-def + 三个 Lambda，另比对推进器的报告前缀；不探测产物桶，桶的问题由建 run 时写 jobs 对象那一步报出、点名桶）、variant 解析、填完 definition（读 SSM 的 Device Farm 项目填设备请求、安装包放进产物桶、写前校验，见 `submission.complete_cloud_definition`），任一项失败即以退出码 `2` 结束。云端的 `--report-dir` 在这些之前、合并完各层取值之后先过保留前缀检查（`main` 里的 `_reserved_report_prefix_gate`，不读 AWS）。资源名一律由 `--prefix` 拼接，
+因此 `--prefix` 须与部署时一致；没有给单个资源另起名字的选项、环境变量或配置键（ADR 0033「命名：资源名由一个前缀推出」一节）。
+推进器取部署时注入它的环境变量，提交前检查恒按 prefix 推导。各资源名怎样拼出见
+[`docs/user-guide/configuration.md`](../docs/user-guide/configuration.md) 的「云端资源名由前缀推出」一节。
 部署方的部署与排错步骤见 [`docs/user-guide/cloud-backend.md`](../docs/user-guide/cloud-backend.md)。
 
 > `core/tests/README.md` 的「一次性：建真表 + 真桶」只服务 core 集成测试（同一套表/桶 schema，但不足以支撑

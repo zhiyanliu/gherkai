@@ -335,6 +335,8 @@
 
 原查看-1（run --json 的 jobs[] 与文本汇总从记录组装）与查看-2（run 的退出码读记录）已随第二批第二笔落地。余下合计 L，大头是查看-7（explain 改按运行态与点名取明细），要改明细的读取方式，并重写大量 cli 测试。另有一组只读查看面的小改动：查看-3、4、5 的期限读取与提示，查看-6 的 doctor 一行，查看-8 的日志指引。
 
+进度（2026-11-27）：查看-3 余下的 `deadline_at` 一半（头部读取扩成三项、`status --json` 顶层带它）、查看-4 的期限提示、查看-5 的两列与 `--json` 每项的 `deadline_at`，以及查看-7 余下的骨架改造（`explain` 读整份运行定义、以 job 定义为骨架）已随云端一批第五段之二落地，这一批不再做；余下查看-6、查看-8，以及 `list-runs` 版本列的记录格式标注（归数据版本一段）。
+
 内部次序：
 1. 先做查看-3 与查看-5 的头部读取扩展（peek_definition_header 与 RunListing 带 deadline_at）。它们只读 META 和 run_meta.json 里已有的属性，不依赖新的写入设计，可以先落；两列与 deadline_at 键可以同批。
 2. 查看-4 的期限提示与删云端的 pending 接力提示（FOREGROUND_RUN_NOTE 与本机的 pending 提示已随 run 处置一批删去，settle-runs、本机 status --wait 的处置与 300 秒的判断已在）；删云端的那一句要与云端 kickoff 的删除同批或排在它之后。

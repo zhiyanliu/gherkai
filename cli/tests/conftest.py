@@ -105,6 +105,37 @@ def _no_real_tunnel_sdk(monkeypatch):
         pytest.fail(f"用例导入了真实的隧道 SDK（{len(calls)} 次）：请登记假的隧道服务，或经 NgrokTunnel(load_sdk=...) 注入假 SDK")
 
 
+_AWS_CREDENTIAL_SOURCES = (
+    "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME", "AWS_ENDPOINT_URL")
+
+
+@pytest.fixture(scope="session")
+def _empty_aws_file(tmp_path_factory) -> Path:
+    path = tmp_path_factory.mktemp("aws") / "empty"
+    path.write_text("", encoding="utf-8")
+    return path
+
+
+@pytest.fixture(autouse=True)
+def _no_real_aws_credentials(request, monkeypatch, _empty_aws_file):
+    """**测试从不带着运行测试那台机器的 AWS 凭证发请求**：用例只替换组合根里建句柄的那一步（如 `compose.build_cloud_stores`），生产 code
+    一旦绕开它自己建句柄，凭证链就会取到本机的配置文件、环境变量里的密钥或实例元数据端点，请求发到真实 AWS。这里把这些来源都去掉：
+    配置文件与凭证文件指向空文件，去掉 profile 名、密钥、容器与 web identity 凭证的环境变量和端点覆盖，关掉实例元数据端点。绕开替换的
+    code 因此在发请求之前就以「没有凭证」失败，不会连到 AWS。
+
+    要凭证的用例自己设（moto 的用例在它的夹具里盖上假凭证，晚于这里执行、覆盖这里的设置）；带 `integration` 标记、连真实 AWS 的用例
+    不替换。"""
+    if request.node.get_closest_marker("integration") is not None:
+        return
+    for name in _AWS_CREDENTIAL_SOURCES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(_empty_aws_file))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(_empty_aws_file))
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+
 @pytest.fixture(autouse=True)
 def _signal_dispositions_are_restored():
     """入口改动的信号处置在每个用例之后恢复：submit 开始写出 run 标识时把 SIGINT 设为忽略、一直保持到进程退出，两种后台进程的入口

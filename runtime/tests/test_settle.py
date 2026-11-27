@@ -780,7 +780,7 @@ def test_the_runs_to_settle_leave_out_listed_runs_that_read_back_finished():
 
     def row(run_id, status):
         state = None if status is None else RunState(run_id=run_id, status=status, jobs={})
-        return RunListing(run_id=run_id, state=state, detached=True, header=None)
+        return RunListing(run_id=run_id, state=state, detached=True, header=None, deadline_at=None)
 
     rows = [row("r4", Status.RUNNING), row("r3", Status.PASSED), row("r2", None), row("r1", Status.PENDING),
             row("r0", Status.ABORTED)]

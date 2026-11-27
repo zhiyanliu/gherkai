@@ -7,7 +7,7 @@ import pytest
 
 from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.adapters.result_store.local import LocalResultStore
-from gherkai_core.serialize import job_result_from_dict, job_result_to_dict, run_meta_from_dict, to_dict
+from gherkai_core.serialize import instant_from_iso, job_result_from_dict, job_result_to_dict, run_meta_from_dict, to_dict
 from gherkai_core.model import (
     Job,
     JobResult,
@@ -840,13 +840,13 @@ def test_local_run_store_peeks_definition_header_without_full_read(tmp_path: Pat
     r = _sample_run("pk")
     store = LocalRunStore(tmp_path, lock_holder=lock_holder)
     store.create_run(dataclasses.replace(r.run_meta, cli_version="1.5.0"), r.state)
-    assert store.peek_definition_header("pk") == (2, "1.5.0")
+    assert store.peek_definition_header("pk") == (2, "1.5.0", instant_from_iso(r.run_meta.deadline_at))
     assert store.peek_definition_header("nope") is None
     path = tmp_path / "pk" / "run_meta.json"
     d = json.loads(path.read_text(encoding="utf-8"))
     d["schema_version"] = 3
     path.write_text(json.dumps(d), encoding="utf-8")
-    assert store.peek_definition_header("pk") == (3, "1.5.0")  # 只读头、不按本版本解释正文
+    assert store.peek_definition_header("pk") == (3, "1.5.0", None)  # 只读头、不按本版本解释正文；别的格式不读期限
     with pytest.raises(UnsupportedDefinitionSchema):
         store.load_run_meta("pk")
 

@@ -123,15 +123,42 @@ def test_an_id_that_is_not_a_plain_name_stays_one_segment(side):
 
 # ---------- 不提供列举 ----------
 
+def _public(cls) -> set[str]:
+    return {name for name, _ in inspect.getmembers(cls, inspect.isfunction) if not name.startswith("_")}
+
+
 def test_the_port_and_both_adapters_offer_no_listing():
-    """ResultStore 端口只有按标识存、按标识取与探活三个方法；两个 adapter 的公开方法与端口一致，没有列举全部明细的读法。"""
+    """ResultStore 端口只有按标识存与按标识取两个方法；两个 adapter 都没有列举全部明细的读法。本机 adapter 另有探活，它属于本机 store
+    的另一个接口（`ports.Preflight`），不在端口上（见下一个用例）。"""
     from gherkai_core.adapters.result_store.s3 import S3ResultStore
 
-    def public(cls) -> set[str]:
-        return {name for name, _ in inspect.getmembers(cls, inspect.isfunction) if not name.startswith("_")}
+    assert _public(ResultStore) == {"save_job_result", "load_job_result"}
+    assert _public(LocalResultStore) == _public(ResultStore) | {"preflight"}
+    assert _public(S3ResultStore) == _public(ResultStore)
 
-    assert public(ResultStore) == {"save_job_result", "load_job_result", "preflight"}
-    assert public(LocalResultStore) == public(S3ResultStore) == public(ResultStore)
+
+def test_preflight_is_a_local_interface_off_the_three_store_ports():
+    """探活是本机 store 的一个小接口（`ports.Preflight`），不在三个 store 端口上（ADR 0030 决定七）：云端三个 adapter 实现端口上的全部
+    方法、不实现探活（云端的资源检查是 submit 在建 run 之前另做的，不经 Store）；本机三个 adapter 与本机判定存储的退避重试实现它；
+    落库服务要的三种 store 是端口加探活，不多出别的方法。"""
+    from gherkai_core.adapters.report_store.local import LocalReportStore
+    from gherkai_core.adapters.report_store.s3 import S3ReportStore
+    from gherkai_core.adapters.result_store.retrying import RetryingResultStore
+    from gherkai_core.adapters.result_store.s3 import S3ResultStore
+    from gherkai_core.adapters.run_store.ddb import DynamoDBRunStore
+    from gherkai_core.adapters.run_store.local import LocalRunStore
+    from gherkai_core.ports import (Preflight, ReportStore, ReportStoreWithPreflight, ResultStoreWithPreflight, RunStore,
+                                    RunStoreWithPreflight)
+
+    assert _public(Preflight) == {"preflight"}
+    for port, combined, local, cloud in ((RunStore, RunStoreWithPreflight, LocalRunStore, DynamoDBRunStore),
+                                         (ResultStore, ResultStoreWithPreflight, LocalResultStore, S3ResultStore),
+                                         (ReportStore, ReportStoreWithPreflight, LocalReportStore, S3ReportStore)):
+        assert "preflight" not in _public(port)
+        assert _public(port) <= _public(cloud) and "preflight" not in _public(cloud)
+        assert _public(combined) == _public(port) | {"preflight"}
+        assert _public(combined) <= _public(local)
+    assert _public(ResultStoreWithPreflight) == _public(RetryingResultStore)
 
 
 class _RecordingClient:

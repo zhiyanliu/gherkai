@@ -1063,7 +1063,7 @@ def test_engine_min_grace_miss_raises_worker_not_found(monkeypatch, fresh_caps_c
         compose.engine_min_grace("midscene")
 
 
-# ---- 两层命名（ADR 0033）：prefix + 基名推导 / task-def / container / SSM 路径 ----
+# ---- 命名（ADR 0033「命名：资源名由一个前缀推出」一节）：prefix + 基名推导 / task-def / container / SSM 路径 ----
 def test_default_name_prefix_original_concat():
     # prefix 按原样拼接基名（分隔符由部署方负责，不带分隔符即与基名粘连；与 S3 key 前缀由 _normalize_prefix 补 / 的做法相反）
     assert names.default_name("gherkai-", "runs") == "gherkai-runs"
@@ -1080,15 +1080,14 @@ def test_task_def_and_container_name():
 
 
 def test_ssm_path_contains_prefix():
-    # SSM 路径含 prefix：提交侧已知 prefix 直接拼路径读版本戳、worker variant 映射等，无循环依赖（ADR 0033「两层命名」节）
+    # SSM 路径含 prefix：提交侧已知 prefix 直接拼路径读版本戳、worker variant 映射等，无循环依赖（ADR 0033「命名：资源名由一个前缀推出」一节）
     assert names.ssm_path("prod-", names.BACKEND_VERSION_KEY) == "/prod-backend/version"
     assert names.ssm_path("gherkai-", names.WORKER_DEFAULT_KEY) == "/gherkai-backend/worker-default"
 
 
-# ---- resolve_cloud_target：入口前端的 flag/env → 各资源终名 + region/profile（ADR 0033 / 0016 决策 C）----
+# ---- resolve_cloud_target：入口前端的 flag/env → 由前缀推出的各资源名 + region/profile（ADR 0033「命名」一节 / 0016 决策 C）----
 def _clear_aws_env(monkeypatch):
-    for k in ("AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE", "AWS_RESOURCE_PREFIX",
-              "AWS_DDB_TABLE", "AWS_S3_BUCKET"):
+    for k in ("AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE", "AWS_RESOURCE_PREFIX"):
         monkeypatch.delenv(k, raising=False)
 
 
@@ -1102,7 +1101,9 @@ def test_resolve_cloud_target_derives_all_names_from_prefix(monkeypatch):
     assert t.detached_chain_lambdas == ["prod-kicker", "prod-reconciler", "prod-exit-observer"]
 
 
-def test_resolve_cloud_target_env_fallbacks_are_deliberately_uneven(monkeypatch):
+def test_resolve_cloud_target_ignores_the_retired_per_resource_env_vars(monkeypatch):
+    """各资源名只由 prefix 推出（ADR 0033「命名：资源名由一个前缀推出」一节）：AWS_DDB_TABLE / AWS_S3_BUCKET 设了也不起作用，
+    prefix 与身份照常取自环境变量。"""
     _clear_aws_env(monkeypatch)
     monkeypatch.setenv("AWS_RESOURCE_PREFIX", "stage-")
     monkeypatch.setenv("AWS_DDB_TABLE", "env-runs")
@@ -1111,31 +1112,28 @@ def test_resolve_cloud_target_env_fallbacks_are_deliberately_uneven(monkeypatch)
     monkeypatch.setenv("AWS_REGION", "eu-west-1")
     t = compose.resolve_cloud_target()
     assert (t.prefix, t.profile, t.region) == ("stage-", "env-prof", "eu-west-1")
-    assert (t.runs_table, t.bucket) == ("env-runs", "env-bucket")  # 这两个有历史 env 面
-    # events 表/cluster **无** env 兜底（保既有 CLI 行为，别为对称乱加）——仍走 prefix 默认名
-    assert (t.events_table, t.cluster) == ("stage-events", "stage-cluster")
+    assert (t.runs_table, t.events_table, t.bucket, t.cluster) == (
+        "stage-runs", "stage-events", "stage-artifacts", "stage-cluster")
 
 
 def test_resolve_cloud_target_flags_win_over_env(monkeypatch):
     _clear_aws_env(monkeypatch)
     monkeypatch.setenv("AWS_RESOURCE_PREFIX", "stage-")
-    monkeypatch.setenv("AWS_DDB_TABLE", "env-runs")
     monkeypatch.setenv("AWS_PROFILE", "env-prof")
     monkeypatch.setenv("AWS_REGION", "eu-west-1")
-    t = compose.resolve_cloud_target(prefix="prod-", runs_table="flag-runs", bucket="flag-bucket",
-                                     profile="flag-prof", region="ap-south-1")
+    t = compose.resolve_cloud_target(prefix="prod-", profile="flag-prof", region="ap-south-1")
     assert (t.prefix, t.profile, t.region) == ("prod-", "flag-prof", "ap-south-1")
-    assert (t.runs_table, t.bucket) == ("flag-runs", "flag-bucket")
-    # 单资源覆盖不影响别的资源仍按 prefix 推导；events 表与 cluster 没有覆盖形参（推进器用的值由 IaC 注入，ADR 0016 决策 C）
-    assert (t.events_table, t.cluster, t.kicker_lambda) == ("prod-events", "prod-cluster", "prod-kicker")
+    assert (t.runs_table, t.bucket, t.events_table, t.cluster, t.kicker_lambda) == (
+        "prod-runs", "prod-artifacts", "prod-events", "prod-cluster", "prod-kicker")
 
 
-def test_resolve_cloud_target_takes_no_events_table_or_cluster_override():
-    # 命令行不带 events 表与 cluster 的单项覆盖（ADR 0016 决策 C）：形参不存在，传了即 TypeError、不被静默忽略
+@pytest.mark.parametrize("override", ["runs_table", "bucket", "events_table", "cluster",
+                                      "config_runs_table", "config_bucket"])
+def test_resolve_cloud_target_takes_no_per_resource_override(override):
+    # 没有给单个资源另起名字的入口（ADR 0033「命名」一节，被拒方案「给表与桶单独起名的覆盖层」）：形参不存在，传了即 TypeError、
+    # 不被静默忽略
     with pytest.raises(TypeError):
-        compose.resolve_cloud_target(prefix="prod-", region="us-west-2", events_table="x")
-    with pytest.raises(TypeError):
-        compose.resolve_cloud_target(prefix="prod-", region="us-west-2", cluster="x")
+        compose.resolve_cloud_target(prefix="prod-", region="us-west-2", **{override: "x"})
 
 
 def test_resolve_cloud_target_default_prefix_when_nothing_given(monkeypatch):
@@ -1554,6 +1552,21 @@ def test_check_run_list_index_reports_missing_index_even_when_another_index_is_a
     assert names.RUNS_STATUS_GROUP_GSI in str(exc.value)
 
 
+@pytest.mark.parametrize("report_dir, reserved", [
+    ("definitions", "definitions"), ("definitions/", "definitions"), ("definitions/x", "definitions"),
+    ("definitions//x/", "definitions"), ("apps", "apps"), ("apps/y", "apps"),
+    ("reports", None), ("definitionsX", None), ("appsy", None), ("/definitions", None), ("reports/definitions", None),
+    ("reports/../definitions", None), ("", None),
+])
+def test_reserved_prefix_of_matches_after_separator_normalization(report_dir, reserved):
+    """报告前缀规范化之后等于保留前缀或落在其下才算重叠（ADR 0033「资源清单」3.）；S3 的键不做路径解析，只按字符串前缀判。"""
+    assert compose.reserved_prefix_of(report_dir) == reserved
+
+
+def test_reserved_prefixes_are_the_two_named_constants():
+    assert names.RESERVED_BUCKET_PREFIXES == (names.DEFINITIONS_PREFIX, names.APP_OBJECT_PREFIX) == ("definitions/", "apps/")
+
+
 def test_run_list_locations_are_the_single_source_of_the_list_runs_top_level_keys(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     assert compose.local_run_list_location("reports") == {"backend": "local", "report_dir": str((tmp_path / "reports").resolve())}
@@ -1572,27 +1585,33 @@ class _FakeDdbClient:
         return {"Table": {"TableName": TableName}}
 
 
-class _FakeS3Client:
-    def __init__(self, existing):
-        self._existing = existing
-    def head_bucket(self, Bucket):
-        if Bucket not in self._existing:
-            from botocore.exceptions import ClientError
-            raise ClientError({"Error": {"Code": "404", "Message": "x"}}, "HeadBucket")
-
-
 class _FakeEcsClient:
-    def __init__(self, active, task_defs=()):
-        self._active = active
+    """ECS 替身：不存在的 cluster 与真实服务一样不抛错，放进 failures、clusters 为空；描述不存在的 task definition family 得到
+    ClientException（真实 ECS 的错误码），列举 ACTIVE revision 时只列出 `task_defs` 里的 family。"""
+
+    def __init__(self, active, task_defs=(), *, inactive=()):
+        self._active = set(active)
+        self._inactive = set(inactive)
         self._task_defs = set(task_defs)
+        self.listed: list[str] = []
+
     def describe_clusters(self, clusters):
-        return {"clusters": [{"status": "ACTIVE" if c in self._active else "INACTIVE"} for c in clusters]}
+        found = [{"clusterName": c, "status": "ACTIVE" if c in self._active else "INACTIVE"}
+                 for c in clusters if c in self._active | self._inactive]
+        return {"clusters": found,
+                "failures": [{"arn": c, "reason": "MISSING"} for c in clusters if c not in self._active | self._inactive]}
+
     def describe_task_definition(self, taskDefinition):
         if taskDefinition not in self._task_defs:
             from botocore.exceptions import ClientError
             raise ClientError({"Error": {"Code": "ClientException", "Message": "Unable to describe task definition"}},
                               "DescribeTaskDefinition")
         return {"taskDefinition": {"family": taskDefinition}}
+
+    def list_task_definitions(self, familyPrefix, status, nextToken=None):
+        self.listed.append(familyPrefix)
+        return {"taskDefinitionArns": [f"arn:aws:ecs:us-east-1:123456789012:task-definition/{f}:1"
+                                       for f in sorted(self._task_defs) if f.startswith(familyPrefix)]}
 
 
 class _FakeLambdaClient:
@@ -1613,9 +1632,8 @@ class _FakeLambdaClient:
 def test_preflight_all_present_returns_none():
     err = compose.preflight_cloud_resources(
         prefix="gherkai-", runs_table="gherkai-runs", events_table="gherkai-events",
-        bucket="gherkai-artifacts", cluster="gherkai-cluster",
+        cluster="gherkai-cluster",
         ddb=_FakeDdbClient({"gherkai-runs", "gherkai-events"}),
-        s3=_FakeS3Client({"gherkai-artifacts"}),
         ecs=_FakeEcsClient({"gherkai-cluster"}),
     )
     assert err is None
@@ -1624,27 +1642,25 @@ def test_preflight_all_present_returns_none():
 def test_preflight_missing_events_table_names_prefix():
     err = compose.preflight_cloud_resources(
         prefix="prod-", runs_table="prod-runs", events_table="prod-events",
-        bucket="prod-artifacts", cluster="prod-cluster",
+        cluster="prod-cluster",
         ddb=_FakeDdbClient({"prod-runs"}),  # events 表缺
-        s3=_FakeS3Client({"prod-artifacts"}),
         ecs=_FakeEcsClient({"prod-cluster"}),
     )
-    assert err is not None
-    assert "prod-events" in err and "--prefix='prod-'" in err and "gherkai deploy" in err  # 点名 prefix + 引导
+    # 只陈述缺的是哪一项、名字怎样拼出，不断定原因（ADR 0033 preflight 节「不存在」条）
+    assert err == "--backend cloud 的后端缺少一项资源：用 --prefix='prod-' 拼出的 events 表 prod-events 不存在。"
 
 
 def test_preflight_runs_table_is_required_and_always_probed():
     # 云端后端只有 submit，它建 run，runs 表恒探（ADR 0033「preflight fail-fast」节）：形参必给，缺表即点名
     with pytest.raises(TypeError):
         compose.preflight_cloud_resources(
-            prefix="prod-", events_table="prod-events", bucket="prod-artifacts", cluster="prod-cluster",
-            ddb=_FakeDdbClient({"prod-events"}), s3=_FakeS3Client({"prod-artifacts"}),
+            prefix="prod-", events_table="prod-events", cluster="prod-cluster",
+            ddb=_FakeDdbClient({"prod-events"}),
             ecs=_FakeEcsClient({"prod-cluster"}))
     err = compose.preflight_cloud_resources(
         prefix="prod-", runs_table="prod-runs", events_table="prod-events",
-        bucket="prod-artifacts", cluster="prod-cluster",
+        cluster="prod-cluster",
         ddb=_FakeDdbClient({"prod-events"}),  # runs 表缺
-        s3=_FakeS3Client({"prod-artifacts"}),
         ecs=_FakeEcsClient({"prod-cluster"}),
     )
     assert err is not None and "prod-runs" in err and "--prefix='prod-'" in err
@@ -1653,9 +1669,9 @@ def test_preflight_runs_table_is_required_and_always_probed():
 def test_preflight_missing_task_def_names_prefix():
     # task-def 维度的 prefix 配错（原先漏到 RunTask 才失败、退出码 1 且不点名）→ 现 preflight 点名 fail-fast（ADR 0033）
     err = compose.preflight_cloud_resources(
-        prefix="prod-", runs_table="prod-runs", events_table="prod-events", bucket="prod-artifacts",
+        prefix="prod-", runs_table="prod-runs", events_table="prod-events", 
         cluster="prod-cluster", task_defs=["prod-novaact-worker"],
-        ddb=_FakeDdbClient({"prod-runs", "prod-events"}), s3=_FakeS3Client({"prod-artifacts"}),
+        ddb=_FakeDdbClient({"prod-runs", "prod-events"}),
         ecs=_FakeEcsClient({"prod-cluster"}),  # task-def 集为空 → 缺
     )
     assert err is not None
@@ -1665,9 +1681,9 @@ def test_preflight_missing_task_def_names_prefix():
 def test_preflight_missing_chain_lambda_names_prefix():
     # detached 链三 Lambda 任一缺即提交成功而 run 不按正常的链推进 → 挡在提交前（ADR 0033）
     err = compose.preflight_cloud_resources(
-        prefix="g-", runs_table="g-runs", events_table="g-events", bucket="g-artifacts", cluster="g-cluster",
+        prefix="g-", runs_table="g-runs", events_table="g-events", cluster="g-cluster",
         lambda_fns=["g-kicker", "g-reconciler", "g-exit-observer"],
-        ddb=_FakeDdbClient({"g-runs", "g-events"}), s3=_FakeS3Client({"g-artifacts"}),
+        ddb=_FakeDdbClient({"g-runs", "g-events"}),
         ecs=_FakeEcsClient({"g-cluster"}),
         lam=_FakeLambdaClient({"g-kicker", "g-exit-observer"}),  # reconciler 缺
     )
@@ -1677,10 +1693,10 @@ def test_preflight_missing_chain_lambda_names_prefix():
 
 def test_preflight_task_defs_and_lambdas_all_present():
     err = compose.preflight_cloud_resources(
-        prefix="g-", runs_table="g-runs", events_table="g-events", bucket="g-artifacts", cluster="g-cluster",
+        prefix="g-", runs_table="g-runs", events_table="g-events", cluster="g-cluster",
         task_defs=["g-novaact-worker", "g-midscene-worker"],
         lambda_fns=["g-kicker", "g-reconciler", "g-exit-observer"],
-        ddb=_FakeDdbClient({"g-runs", "g-events"}), s3=_FakeS3Client({"g-artifacts"}),
+        ddb=_FakeDdbClient({"g-runs", "g-events"}),
         ecs=_FakeEcsClient({"g-cluster"}, task_defs={"g-novaact-worker", "g-midscene-worker"}),
         lam=_FakeLambdaClient({"g-kicker", "g-reconciler", "g-exit-observer"}),
     )
@@ -1693,9 +1709,9 @@ _CHAIN = ["g-kicker", "g-reconciler", "g-exit-observer"]
 
 def _preflight_report_dir(report_dir, env_by_fn=None):
     return compose.preflight_cloud_resources(
-        prefix="g-", runs_table="g-runs", events_table="g-events", bucket="g-artifacts",
+        prefix="g-", runs_table="g-runs", events_table="g-events", 
         cluster="g-cluster", lambda_fns=_CHAIN, report_dir=report_dir,
-        ddb=_FakeDdbClient({"g-runs", "g-events"}), s3=_FakeS3Client({"g-artifacts"}),
+        ddb=_FakeDdbClient({"g-runs", "g-events"}),
         ecs=_FakeEcsClient({"g-cluster"}),
         lam=_FakeLambdaClient(_CHAIN, env_by_fn=env_by_fn),
     )
@@ -1749,8 +1765,8 @@ def test_preflight_lambda_that_cannot_be_read_is_not_said_to_be_missing():
             raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "nope"}}, "GetFunction")
 
     err = compose.preflight_cloud_resources(
-        prefix="g-", runs_table="g-runs", events_table="g-events", bucket="g-artifacts", cluster="g-cluster",
-        lambda_fns=_CHAIN, ddb=_FakeDdbClient({"g-runs", "g-events"}), s3=_FakeS3Client({"g-artifacts"}),
+        prefix="g-", runs_table="g-runs", events_table="g-events", cluster="g-cluster",
+        lambda_fns=_CHAIN, ddb=_FakeDdbClient({"g-runs", "g-events"}),
         ecs=_FakeEcsClient({"g-cluster"}), lam=_DeniedLambda(_CHAIN))
     assert "读不到" in err and "AccessDeniedException" in err and "g-kicker" in err and "不存在" not in err
 
@@ -1803,15 +1819,126 @@ def test_settler_report_prefix_check_lets_non_aws_errors_through():
                                              lam=_CountingLambda({"g-kicker"}, error=TypeError("句柄不对")))
 
 
-def test_runs_table_probe_failure_tells_missing_from_unreadable_and_names_the_prefix_only_when_it_built_the_name():
+def test_runs_table_probe_failure_tells_missing_from_unreadable_and_always_names_the_prefix():
+    # 资源名只由前缀推出（ADR 0033「命名」一节）：两种说法都点名前缀
     from botocore.exceptions import ClientError
 
     gone = ClientError({"Error": {"Code": "ResourceNotFoundException", "Message": "x"}}, "DescribeTable")
     denied = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "x"}}, "DescribeTable")
-    assert compose.runs_table_probe_failure("p-runs", "p-", gone).endswith("用 --prefix='p-' 拼出的运行状态表 p-runs 不存在。")
-    assert "--prefix" not in compose.runs_table_probe_failure("my-table", "p-", gone)
+    assert compose.runs_table_probe_failure("p-runs", "p-", gone) == (
+        "--backend cloud 的后端缺少一项资源：用 --prefix='p-' 拼出的运行状态表 p-runs 不存在。")
     err = compose.runs_table_probe_failure("p-runs", "p-", denied)
-    assert "读不到运行状态表 p-runs" in err and "AccessDeniedException" in err and "不存在" not in err
+    assert err.startswith("--backend cloud 读不到运行状态表 p-runs（用 --prefix='p-' 拼出）：")
+    assert "AccessDeniedException" in err and "不存在" not in err
+
+
+def _aws_client_error(code: str, op: str):
+    from botocore.exceptions import ClientError
+    return ClientError({"Error": {"Code": code, "Message": "nope"}}, op)
+
+
+class _ErrDdb(_FakeDdbClient):
+    def __init__(self, existing, failing: dict):
+        super().__init__(existing)
+        self._failing = failing  # 表名 → 要抛的异常
+
+    def describe_table(self, TableName):
+        if TableName in self._failing:
+            raise self._failing[TableName]
+        return super().describe_table(TableName)
+
+
+@pytest.mark.parametrize("table", ["g-runs", "g-events"])
+@pytest.mark.parametrize("error", [_aws_client_error("AccessDeniedException", "DescribeTable"),
+                                   _aws_client_error("ThrottlingException", "DescribeTable")], ids=["denied", "throttled"])
+def test_preflight_table_that_cannot_be_read_is_not_said_to_be_missing(table, error):
+    # 两张表的探测：不存在之外的错误带上原错误、说读不到，不说成不存在（ADR 0033 preflight 节「探测得到别的错误」）
+    err = compose.preflight_cloud_resources(
+        prefix="g-", runs_table="g-runs", events_table="g-events", cluster="g-cluster",
+        ddb=_ErrDdb({"g-runs", "g-events"}, {table: error}), ecs=_FakeEcsClient({"g-cluster"}))
+    assert err.startswith(f"--backend cloud 读不到") and table in err and "--prefix='g-'" in err
+    assert str(error) in err and "不存在" not in err
+
+
+def test_preflight_cluster_missing_inactive_and_unreadable_are_told_apart():
+    common = dict(prefix="g-", runs_table="g-runs", events_table="g-events", cluster="g-cluster",
+                  ddb=_FakeDdbClient({"g-runs", "g-events"}))
+    missing = "--backend cloud 的后端缺少一项资源：用 --prefix='g-' 拼出的 ECS cluster g-cluster 不存在。"
+    assert compose.preflight_cloud_resources(**common, ecs=_FakeEcsClient(set())) == missing          # MISSING：clusters 为空
+    assert compose.preflight_cloud_resources(**common, ecs=_FakeEcsClient(set(), inactive={"g-cluster"})) == missing  # 已删除
+
+    class _Denied(_FakeEcsClient):
+        def describe_clusters(self, clusters):
+            raise _aws_client_error("AccessDeniedException", "DescribeClusters")
+
+    err = compose.preflight_cloud_resources(**common, ecs=_Denied({"g-cluster"}))
+    assert "读不到 ECS cluster g-cluster" in err and "AccessDeniedException" in err and "不存在" not in err
+
+
+def test_preflight_task_def_client_exception_is_missing_only_when_no_active_revision_is_listed():
+    # 描述报 ClientException 分不出「不在」与其它客户端错误：列举这个 family 的 ACTIVE revision，一个都没有才说不存在
+    # （与 ADR 0038「缺失的判定口径」同一判据）；列得出时按原错误说读不到
+    common = dict(prefix="g-", runs_table="g-runs", events_table="g-events", cluster="g-cluster",
+                  task_defs=["g-novaact-worker"], ddb=_FakeDdbClient({"g-runs", "g-events"}))
+    ecs = _FakeEcsClient({"g-cluster"}, task_defs={"g-novaact-worker-extra"})  # 只有同前缀的另一个 family
+    assert compose.preflight_cloud_resources(**common, ecs=ecs) == (
+        "--backend cloud 的后端缺少一项资源：用 --prefix='g-' 拼出的 ECS task definition g-novaact-worker 不存在。")
+    assert ecs.listed == ["g-novaact-worker"]
+
+    class _ListedButUndescribable(_FakeEcsClient):
+        def describe_task_definition(self, taskDefinition):
+            raise _aws_client_error("ClientException", "DescribeTaskDefinition")
+
+    err = compose.preflight_cloud_resources(**common, ecs=_ListedButUndescribable({"g-cluster"}, task_defs={"g-novaact-worker"}))
+    assert "读不到 ECS task definition g-novaact-worker" in err and "ClientException" in err and "不存在" not in err
+
+
+def test_preflight_task_def_other_errors_are_unreadable_without_listing():
+    class _Denied(_FakeEcsClient):
+        def describe_task_definition(self, taskDefinition):
+            raise _aws_client_error("AccessDeniedException", "DescribeTaskDefinition")
+
+        def list_task_definitions(self, **kw):
+            raise AssertionError("含义明确的错误不发列举")
+
+    err = compose.preflight_cloud_resources(
+        prefix="g-", runs_table="g-runs", events_table="g-events", cluster="g-cluster", task_defs=["g-novaact-worker"],
+        ddb=_FakeDdbClient({"g-runs", "g-events"}), ecs=_Denied({"g-cluster"}))
+    assert "读不到 ECS task definition g-novaact-worker" in err and "AccessDeniedException" in err and "不存在" not in err
+
+
+def test_preflight_task_def_listing_failure_is_unreadable_with_the_listing_error():
+    class _ListDenied(_FakeEcsClient):
+        def list_task_definitions(self, **kw):
+            raise _aws_client_error("AccessDeniedException", "ListTaskDefinitions")
+
+    err = compose.preflight_cloud_resources(
+        prefix="g-", runs_table="g-runs", events_table="g-events", cluster="g-cluster", task_defs=["g-novaact-worker"],
+        ddb=_FakeDdbClient({"g-runs", "g-events"}), ecs=_ListDenied({"g-cluster"}))
+    assert "读不到 ECS task definition g-novaact-worker" in err and "ListTaskDefinitions" in err and "不存在" not in err
+
+
+def test_preflight_does_not_probe_the_bucket(monkeypatch):
+    # 用户一侧的资源检查不探测产物桶（ADR 0033 preflight 节「preflight 探哪些资源」条）：没有桶的形参，也不建 S3 客户端
+    import boto3
+
+    with pytest.raises(TypeError):
+        compose.preflight_cloud_resources(prefix="g-", runs_table="g-runs", events_table="g-events", cluster="g-cluster",
+                                          bucket="g-artifacts", ddb=_FakeDdbClient({"g-runs", "g-events"}),
+                                          ecs=_FakeEcsClient({"g-cluster"}))
+    clients: list[str] = []
+    real = boto3.session.Session.client
+
+    def spy(self, name, *a, **kw):
+        clients.append(name)
+        return real(self, name, *a, **kw)
+
+    monkeypatch.setattr(boto3.session.Session, "client", spy)
+    assert compose.preflight_cloud_resources(
+        prefix="g-", runs_table="g-runs", events_table="g-events", cluster="g-cluster", lambda_fns=_CHAIN,
+        region="us-east-1", ddb=_FakeDdbClient({"g-runs", "g-events"}), ecs=_FakeEcsClient({"g-cluster"}),
+        lam=_FakeLambdaClient(_CHAIN)) is None
+    assert "s3" not in clients
 
 
 # ---- preflight 的「声明超部署侧 cap」提示（ADR 0034 机制四）：警但不失败 ----
@@ -1819,10 +1946,10 @@ def test_runs_table_probe_failure_tells_missing_from_unreadable_and_names_the_pr
 def _preflight_cap(declared, cap_env, warns):
     """运行一次带 cap 提示的 preflight：推进器 env 给 MAX_CONCURRENCY=cap_env；警告收进 warns。"""
     return compose.preflight_cloud_resources(
-        prefix="g-", runs_table="g-runs", events_table="g-events", bucket="g-artifacts",
+        prefix="g-", runs_table="g-runs", events_table="g-events", 
         cluster="g-cluster", lambda_fns=_CHAIN,
         declared_max_concurrency=declared, on_warn=warns.append,
-        ddb=_FakeDdbClient({"g-runs", "g-events"}), s3=_FakeS3Client({"g-artifacts"}),
+        ddb=_FakeDdbClient({"g-runs", "g-events"}),
         ecs=_FakeEcsClient({"g-cluster"}),
         lam=_FakeLambdaClient(_CHAIN, env_by_fn={fn: {"MAX_CONCURRENCY": cap_env} for fn in _CHAIN}),
     )
@@ -1845,14 +1972,15 @@ def test_preflight_no_cap_warn_when_declared_within_cap():
     assert warns == []
 
 
-def test_preflight_missing_cluster_detected():
+def test_preflight_cluster_in_another_non_active_state_says_its_status():
+    class _Provisioning(_FakeEcsClient):
+        def describe_clusters(self, clusters):
+            return {"clusters": [{"clusterName": c, "status": "PROVISIONING"} for c in clusters], "failures": []}
+
     err = compose.preflight_cloud_resources(
-        prefix="g-", runs_table="g-runs", events_table="g-events", bucket="g-artifacts", cluster="g-cluster",
-        ddb=_FakeDdbClient({"g-runs", "g-events"}),
-        s3=_FakeS3Client({"g-artifacts"}),
-        ecs=_FakeEcsClient(set()),  # cluster 非 ACTIVE
-    )
-    assert err is not None and "g-cluster" in err
+        prefix="g-", runs_table="g-runs", events_table="g-events", cluster="g-cluster",
+        ddb=_FakeDdbClient({"g-runs", "g-events"}), ecs=_Provisioning(set()))
+    assert "ECS cluster g-cluster 的状态是 PROVISIONING" in err and "不存在" not in err
 
 
 # ---- 自述入口（ADR 0036）：spawn worker 收 JSON、fake subprocess ----
@@ -2129,16 +2257,13 @@ def test_resolve_aws_identity_config_profile_after_env(monkeypatch):
 def test_resolve_cloud_target_config_layer_after_env_before_default(monkeypatch):
     _clear_aws_env(monkeypatch)
     monkeypatch.setattr(compose, "resolve_region", lambda r, p, **kw: None)
-    t = compose.resolve_cloud_target(config_prefix="cfg-", config_runs_table="cfg-runs", config_bucket="cfg-bucket")
-    assert (t.prefix, t.runs_table, t.bucket, t.events_table) == ("cfg-", "cfg-runs", "cfg-bucket", "cfg-events")
+    t = compose.resolve_cloud_target(config_prefix="cfg-")
+    assert (t.prefix, t.runs_table, t.bucket, t.events_table) == ("cfg-", "cfg-runs", "cfg-artifacts", "cfg-events")
     monkeypatch.setenv("AWS_RESOURCE_PREFIX", "env-")
-    monkeypatch.setenv("AWS_DDB_TABLE", "env-runs")
-    monkeypatch.setenv("AWS_S3_BUCKET", "env-bucket")
-    t = compose.resolve_cloud_target(config_prefix="cfg-", config_runs_table="cfg-runs", config_bucket="cfg-bucket")
-    assert (t.prefix, t.runs_table, t.bucket) == ("env-", "env-runs", "env-bucket")   # 配置文件不越过环境变量
-    t = compose.resolve_cloud_target(prefix="flag-", runs_table="flag-runs", bucket="flag-bucket",
-                                     config_prefix="cfg-", config_runs_table="cfg-runs", config_bucket="cfg-bucket")
-    assert (t.prefix, t.runs_table, t.bucket) == ("flag-", "flag-runs", "flag-bucket")
+    t = compose.resolve_cloud_target(config_prefix="cfg-")
+    assert (t.prefix, t.runs_table, t.bucket) == ("env-", "env-runs", "env-artifacts")   # 配置文件不越过环境变量
+    t = compose.resolve_cloud_target(prefix="flag-", config_prefix="cfg-")
+    assert (t.prefix, t.runs_table, t.bucket) == ("flag-", "flag-runs", "flag-artifacts")
 
 
 # ---- 缺戳例外（ADR 0037 决策 7）：带设备目标或给了 --expose-local 的 run 遇无戳后端即 block ----

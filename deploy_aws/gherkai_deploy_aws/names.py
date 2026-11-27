@@ -1,4 +1,4 @@
-"""资源命名（ADR 0033 两层命名）——共享部分**直接 import 产品本体 `gherkai_runtime.names`（真同源）**。
+"""资源命名（ADR 0033「命名：资源名由一个前缀推出」一节）——共享部分**直接 import 产品本体 `gherkai_runtime.names`（真同源）**。
 
 曾因「CDK 独立工程、不能 import 当时的 `cli` 包（今 `gherkai_cli`）」在此复刻命名函数（双写、靠对拍测试防漂移）；组合根共享层
 抽为平级包（今 `runtime/gherkai_runtime`）后（ADR 0016「演进」节），命名纯函数移入零依赖的

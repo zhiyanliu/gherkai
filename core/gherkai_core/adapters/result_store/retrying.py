@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from gherkai_core.model import JobResult
-    from gherkai_core.ports import ResultStore
+    from gherkai_core.ports import ResultStoreWithPreflight
 
 logger = logging.getLogger(__name__)
 
@@ -25,14 +25,14 @@ SAVE_RETRY_DELAYS_S: tuple[float, ...] = (1.0, 2.0, 4.0)
 
 
 class RetryingResultStore:
-    """保存失败时按 1、2、4 秒退避再保存，每次都用调用方给出的同一个标识；读与探活原样转交给被包住的判定存储。
+    """保存失败时按 1、2、4 秒退避再保存，每次都用调用方给出的同一个标识；读与探活（`ports.Preflight`）原样转交给被包住的判定存储。
 
     只对 OSError 重试：本机文件存储的写入失败（磁盘满、没有写权限、目录被删除）都表现为 OSError，别的异常是 code 的缺陷，原样抛出、
     不重试。首次加三次重试仍失败即抛出最后那个异常。每次重试之前在日志里留一句警告（前台没有配置 logging 时经 `logging.lastResort` 出现在
     stderr 上，后台推进进程的 stderr 进它的日志）。同一个标识再存一次即覆盖，前一次尝试若已写成，后一次写下的内容相同。
     """
 
-    def __init__(self, inner: ResultStore, *, delays_s: Sequence[float] = SAVE_RETRY_DELAYS_S,
+    def __init__(self, inner: ResultStoreWithPreflight, *, delays_s: Sequence[float] = SAVE_RETRY_DELAYS_S,
                  sleep: Callable[[float], None] = time.sleep) -> None:
         self._inner = inner
         self._delays_s = tuple(delays_s)

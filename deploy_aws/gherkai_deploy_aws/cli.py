@@ -1073,7 +1073,7 @@ class Provider:
     @staticmethod
     def _resolve_target(args):
         """prefix / region / profile 在选项、环境变量、默认值三层走与产品本体**同一条解析链**
-        （`compose.resolve_cloud_target`，ADR 0016 决策 C / 0033 两层命名），这三层上部署侧与 submit 等云端命令一侧的
+        （`compose.resolve_cloud_target`，ADR 0016 决策 C / 0033「命名：资源名由一个前缀推出」一节），这三层上部署侧与 submit 等云端命令一侧的
         解析结果相同。配置文件层只在运行侧生效、部署命令不读（ADR 0053 决策 1）：项目在配置文件里定了 prefix（或
         region / profile）时，两侧一致要靠部署方用对应选项或环境变量（如 `--prefix` / `AWS_RESOURCE_PREFIX`）
         显式给出同一值。惰性 import：`--help` 不该为此拉起 core。"""

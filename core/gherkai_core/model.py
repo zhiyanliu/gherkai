@@ -7,8 +7,9 @@ RunResult 从记录（运行态加判定明细）组装。
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import Enum
-from typing import Literal, NewType
+from typing import Literal, NamedTuple, NewType
 
 # 资源 URI：带 scheme 的统一资源指针（本地 file://、未来云端 s3://、https://）。
 # 把一个本就存在的约定（见 ReportRef.ref / ReportStore.write）提升成命名类型——比裸 str
@@ -674,6 +675,20 @@ class RunState:
     claim_count: int = 0
 
 
+class DefinitionHeader(NamedTuple):
+    """提交记录的头（`RunStore.peek_definition_header` 的返回）：run 记录格式版本、写出版本与运行期限，三项同一次读出（ADR 0030 决定四
+    对端口的列举，ADR 0037 决策 7）。`status` 与 `explain` 先拿前两项过记录格式版本的闸，不带 `--wait` 的 `status` 再用期限给期限提示
+    （ADR 0041 决策七「人读形态」）。
+
+    `schema_version` 缺键读作 0（早于记录格式版本号的写端）；`cli_version` 是头里原样的写出版本，没有时为 None。`deadline_at` 带时区，
+    只对记录格式与本机相同的 run 读（`serialize.listing_deadline`），记录格式不同、没有这一项或不是合法的期限（取法见
+    `run_deadline.deadline_from_iso`）时为 None：期限在只读头的各处只用于提示与展示，读不到不是错误。"""
+
+    schema_version: int
+    cli_version: str | None
+    deadline_at: datetime | None
+
+
 @dataclass(frozen=True)
 class RunListing:
     """列举 run 时的一项（`RunStore.list_runs` 的返回元素，ADR 0041 决策七「core 端口」）。
@@ -682,11 +697,15 @@ class RunListing:
     `state` 是读回的当前运行态；读回了但解析不了（形态违约、状态值本版本不认识、清单要输出的字段类型不对——起止时刻或 run 级
     message 不是字符串）时为 None，即这一行无法读取。
     `detached` 是 run 的后台执行标记（ADR 0034），与运行态存在同一处、读回即有；它是执行环境属性，所以不进 RunState、
-    只作为列举项的字段出现。`header` 与 `RunStore.peek_definition_header` 同一对值（结构版本、写端 CLI 版本），
+    只作为列举项的字段出现。`header` 是 `RunStore.peek_definition_header` 前两项那一对值（结构版本、写端 CLI 版本），
     提交记录不存在、内容解析不了或写端版本不是字符串时为 None。
+    `deadline_at` 是提交记录里的运行期限（ADR 0054 决策二），带时区；与头部同一次读出，只对记录格式与本机相同的 run 读
+    （`serialize.listing_deadline`），读不到（头读不到、记录格式不同、没有这一项或不是合法的期限）为 None。清单的期限提示
+    用它（ADR 0041 决策七「人读形态」）。
     """
 
     run_id: str
     state: RunState | None
     detached: bool
     header: tuple[int, str | None] | None
+    deadline_at: datetime | None

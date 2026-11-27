@@ -36,7 +36,7 @@ uv tool install 'gherkai[deploy-aws]'      # 部署包随 CLI 的 extra 一起�
 
 stack 之外，`gherkai deploy` 还会在部署 stack 之前找到已有的或新建一个 Device Farm 项目 `<prefix>devices`，供带设备目标的云端 run 在其中建立远程访问会话。项目固定在 us-west-2（Device Farm 只在这个区域提供），不属于 stack，destroy 时保留，见[拆除与清理](#拆除与清理)。
 
-前缀原样接在每个资源名前面，分隔符要写进前缀里：`--prefix prod-` 得到 `prod-runs`，`--prefix prod` 得到 `prodruns`。前缀至多 47 个字符，更长的前缀在生成部署模板时即被拒绝，原因见下文「deploy 与 destroy 的选项」。
+前缀原样接在每个资源名前面，分隔符要写进前缀里：`--prefix prod-` 得到 `prod-runs`，`--prefix prod` 得到 `prodruns`。前缀至多 47 个字符，更长的前缀在生成部署模板时即被拒绝，原因见下文「deploy 与 destroy 的选项」。团队成员的命令同样只按前缀找这些资源，没有单独给运行状态表或产物桶起名字的选项、配置键或环境变量。
 
 团队成员查结果时同样按前缀找到这套后端：`status`、`list-runs`、`explain` 与 `settle-runs` 的 `--backend`、`--report-dir`、`--prefix` 必须与提交这个 run 的 `submit` 一致，`--region` 也要指向同一个 region，否则查不到这个 run。云端后端的 `list-runs` 不读报告，不看 `--report-dir`。查询命令的用法见 [`running-and-results.md`](./running-and-results.md)。
 
@@ -154,13 +154,15 @@ CDK 成功完成资源部署之后，命令继续执行 worker 镜像的三步�
 
 云端后端只有后台运行一种执行方式，团队成员用它提交与查看 run 需要的权限只有一级，下面先列这一级，再列 `status --wait` 与 `settle-runs`、`explain`、`list-runs` 与 `doctor` 各自另需的几项。执行方式与执行后端三种组合的对照见 [`running-and-results.md`](./running-and-results.md)。
 
-- **`submit` + `status`**：运行记录表读写、提交前对表、桶、集群、任务定义与后端 Lambda 的只读检查、读 `/<prefix>backend/*` 参数、产物桶 `definitions/` 前缀上的 `s3:PutObject`（资源 `arn:aws:s3:::<prefix>artifacts/definitions/*`，每次提交都写这个 run 的 job 列表），以及 variant 解析要的只读 `ecr:DescribeImages`、`ecs:DescribeTaskDefinition` 与 `ecs:ListTaskDefinitions`；后两项只能授在全部资源（`"Resource": "*"`）上，可用 `aws:RequestedRegion` 条件限定到后端所在的区域。`ecs:ListTaskDefinitions` 只在读取任务定义 revision 返回 `ClientException`、需要核对它是否仍可用时用到。**不需要任何 ECS 写权限**，worker 任务由后端的 Lambda 拉起。
+- **`submit` + `status`**：运行记录表读写、提交前对两张表、集群、任务定义与后端 Lambda 的只读检查、读 `/<prefix>backend/*` 参数、产物桶 `definitions/` 前缀上的 `s3:PutObject`（资源 `arn:aws:s3:::<prefix>artifacts/definitions/*`，每次提交都写这个 run 的 job 列表，缺它时提交以退出码 2 结束、说明点名产物桶），以及 variant 解析要的只读 `ecr:DescribeImages`、`ecs:DescribeTaskDefinition` 与 `ecs:ListTaskDefinitions`；后两项只能授在全部资源（`"Resource": "*"`）上，可用 `aws:RequestedRegion` 条件限定到后端所在的区域。`ecs:ListTaskDefinitions` 只在读取任务定义返回 `ClientException`、需要核对它是否仍可用时用到。提交前的检查不包括产物桶：桶名与表名由同一个前缀推出，而检查桶是否存在要用桶的列举权限 `s3:ListBucket`，团队成员因此不需要这一项。**不需要任何 ECS 写权限**，worker 任务由后端的 Lambda 拉起。
+
+云端命令开头先读这个前缀下的后端参数（`/<prefix>backend/*`），读不到时先核对 `--prefix` 与 region 是否与部署这套后端时一致，再核对这项读权限。云端的 `--report-dir` 是产物桶内的键前缀，不能等于 `definitions` 或 `apps`、也不能落在它们之下（这两个前缀存放提交记录与安装包，各有专门的权限），否则 `submit`、`status`、`explain`、`settle-runs` 与 `doctor` 在读任何云端资源之前即以退出码 2 结束。
 
 用 `gherkai status --wait` 等待云端的 run、或用 `gherkai settle-runs --backend cloud` 时，这两条命令会把已过允许运行的时间之后再过 5 分钟仍没有结束的 run 记为已结束，另需：产物桶 `definitions/` 前缀上的 `s3:GetObject`（资源 `arn:aws:s3:::<prefix>artifacts/definitions/*`：读这个 run 的 job 列表，每次判断都要，缺它时对还没结束的 run 以退出码 2 结束、不改动它，已结束的 run 照常显示或跳过）；两个推进 Lambda（`<prefix>kicker`、`<prefix>reconciler`）上的 `lambda:GetFunction`（读它们的报告前缀、与 `--report-dir` 比对）；运行记录表上的条件写已含在上面的读写里。生成报告另需报告前缀（默认 `reports/`）下对象的 `s3:GetObject` 与 `s3:PutObject`，缺这两项时 run 照样被记为已结束，只是没有报告，说明写出原因。不给 run_id 的 `settle-runs` 另需下面 `list-runs` 的两项。这两条命令都不需要 `lambda:InvokeFunction`（它们不推进 run），也不需要桶的列举权限 `s3:ListBucket`：没有列举权限时，取一个不存在的对象得到的是拒绝访问，说明里照实写出。
 
 提交带设备目标或 `@app` 的 scope 时，另需读 `/<prefix>backend/device-farm-project` 参数（已含在上面的参数读权限里），以及产物桶 `apps/` 前缀的读、写、分段上传中止与打标签，和该前缀的列举。
 
-用 `explain` 读证据时，除判定明细与证据对象的读权限外，对被中止的 job 补取已执行 step 的记录时需要 events 表（`<prefix>events`）的 `dynamodb:Query`（上面这一级不含，要另加）；缺它时 `explain` 照常输出，只在那个 job 下说明没能补取的原因。events 表的记录只保留 7 天，过期后同样补不到、同样说明原因；判定明细与证据不受这个期限影响。
+用 `explain` 读证据时另需：产物桶 `definitions/` 前缀上的 `s3:GetObject`（资源 `arn:aws:s3:::<prefix>artifacts/definitions/*`：读这个 run 的 job 列表，`explain` 以它列出每个 job 的用例与步，每次都要；缺它时以退出码 2 结束、不显示半份结果）；报告前缀（默认 `reports/`）下对象的 `s3:GetObject`（读判定明细与证据）；对被中止的 job 补取已执行 step 的记录时需要 events 表（`<prefix>events`）的 `dynamodb:Query`（上面这一级不含，要另加），缺它时 `explain` 照常输出，只在那个 job 下说明没能补取的原因。events 表的记录只保留 7 天，过期后同样补不到、同样说明原因；判定明细与证据不受这个期限影响。这几项都按对象的键读取，不需要桶的列举权限 `s3:ListBucket`。它开头读后端参数（`/<prefix>backend/*`）与读运行记录表所用的权限已含在上面这一级里。
 
 用 `gherkai list-runs --backend cloud` 列出 run 时，另需运行记录表索引上的 `dynamodb:Query`，资源要写成索引 ARN `arn:aws:dynamodb:<区域>:<账号>:table/<prefix>runs/index/status_group-run_id-index`（表 ARN 上的 `Query` 授权覆盖不到索引），以及表 ARN 上的 `dynamodb:BatchGetItem`（按 run_id 读回运行状态）；它读表结构用的 `dynamodb:DescribeTable` 与读版本戳用的参数读权限已含在上面这一级里。`list-runs` 只读、不需要任何写权限，不用这个命令的成员可以不给这两项。
 

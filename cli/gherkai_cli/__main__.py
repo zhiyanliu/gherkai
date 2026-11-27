@@ -30,7 +30,11 @@ from gherkai_core.model import (
     MAX_JOB_TIMEOUT_S,
     MIN_DEVICE_JOB_TIMEOUT_EXTRA_S,
     TERMINAL_STATUSES,
+    DefinitionHeader,
     Event,
+    Job,
+    JobResult,
+    JobState,
     RunMeta,
     Status,
 )
@@ -65,6 +69,7 @@ from gherkai_cli.settings import (
     config_layers as _config_layers,
     identity_layers as _identity_layers,
     option_origin as _option_origin,
+    uses_cloud_backend as _uses_cloud_backend,
 )
 from gherkai_cli.submission import (
     Prepared,
@@ -431,9 +436,6 @@ def _build_parser(*, provider: object | None = None, provider_error: str | None 
                     help="local 由本机后台进程推进（默认）；cloud 由已部署的云端后端推进，提交后即使本机关机也会执行到结束")
     sm.add_argument("--prefix", default=None, metavar="P",
                     help=f"[cloud] 资源名前缀（默认 {_names.DEFAULT_PREFIX!r}；须与 `gherkai deploy --prefix` 一致）")
-    sm.add_argument("--ddb-table", default=None, metavar="NAME", help="[cloud] 运行状态表（DynamoDB）名")
-    # --s3-bucket 对 submit 有真实作用（提交记录的 jobs 对象写进这个桶），故保留。
-    sm.add_argument("--s3-bucket", default=None, metavar="NAME", help="[cloud] S3 桶名")
     sm.add_argument(
         "--worker-variant", default=None, metavar="NAME",
         help="[cloud] 云端 worker 镜像 variant（即一套具名的确定性 step 集构建成的定制镜像）："
@@ -442,12 +444,10 @@ def _build_parser(*, provider: object | None = None, provider_error: str | None 
              "某引擎缺该 variant 即以退出码 2 结束、不回落默认。variant 用 `gherkai deploy push-worker` 推（要装 deploy extra 并有 ECR 写权限，不改 IAM）。"
              "local 后端忽略（那边的确定性 step 直接从 --steps-dir 读、不经镜像）",
     )
-    # 注：submit 不收 --events-table / --cluster / --subnet / --security-group，CLI 的其它子命令也都不收。云端后端只经 submit 执行，
+    # 注：云端的各资源名只由 --prefix 推出，CLI 的子命令都不收给单个资源另起名字的选项（表、桶、事件表、cluster），也不收网络参数
+    # （ADR 0033「命名：资源名由一个前缀推出」一节）。后端由 deploy 按一个前缀建全套，另指一张表或一个桶，指到的不是这个前缀对应的后端。
     # 起 worker task 的是推进器 Lambda，事件表、cluster 与网络取自 IaC 注给它的环境变量（ADR 0016 决策 C；ADR 0033「组合根接线（非 IaC）」节
-    # 「Fargate 配置参数」条），与提交记录无关；cloud submit 不起任何 task、不读网络参数（完整权限面见 _submit_cloud 里 create_run 前的注释）。
-    # 在 submit 侧这几个名字唯一可能的作用是改「提交前检查」探哪个资源，给错值会把「探针指错」伪装成「后端未部署」
-    # （那句诊断恒说「按 --prefix 拼出的名字不存在」，而显式给的名字并非 prefix 拼出）。
-    # cloud submit 的探针一律按 --prefix 推——与部署侧同一套命名真源（ADR 0033 两层命名）。
+    # 「Fargate 配置参数」条）；cloud submit 不起任何 task、不读网络参数（完整权限面见 _submit_cloud 里 create_run 前的注释）。
 
     st = sub.add_parser("status", help="[后台运行] 查一个 run 的进度/结果（--wait 轮询到完成）")
     st.add_argument("run_id", help="run 或 submit 打印的 run_id")
@@ -461,10 +461,9 @@ def _build_parser(*, provider: object | None = None, provider_error: str | None 
     st.add_argument("--wait", action="store_true",
                     help="轮询到 run 结束再返回，并按判定给退出码。run 还没结束而执行它的 gherkai 进程已不在（本机后端），或到了"
                          f"{render.overdue_phrase()}仍未结束时，本命令把它记为已结束；它不推进 run")
-    st.add_argument("--json", action="store_true", help="输出机器可读 JSON（这个 run 的运行态 + 产物落点）")
+    st.add_argument("--json", action="store_true", help="输出机器可读 JSON（这个 run 的运行态、允许运行到的时刻与产物落点）")
     st.add_argument("--prefix", default=None, metavar="P",
                     help="[cloud] 资源名前缀（据此定位这个 run 所在的云端后端）")
-    st.add_argument("--ddb-table", default=None, metavar="NAME", help="[cloud] 运行状态表（DynamoDB）名")
     st.add_argument("--region", default=None, metavar="R")
     st.add_argument("--profile", default=None, metavar="P")
 
@@ -477,7 +476,7 @@ def _build_parser(*, provider: object | None = None, provider_error: str | None 
     ex.add_argument("scope_id", nargs="?", default=None,
                     help="只看这一个 scope（缺省为该 run 的全部 job）；值为报告/JSON 里的 scope_id")
     ex.add_argument("--scenario", action="append", default=None, metavar="SEL",
-                    help="只看这些 scenario（可重复，任一命中）：SEL 为判定明细里的 scenario id、行号（纯数字或 :行号，只当行号、不按标题匹配），"
+                    help="只看这些 scenario（可重复，任一命中）：SEL 为 scenario id（与 explain 输出里的写法相同）、行号（纯数字或 :行号，只当行号、不按标题匹配），"
                          "或标题的一段文字（区分大小写）")
     ex.add_argument("--step", type=int, default=None, metavar="N",
                     help="只看第 N 步（scenario 内 0 起的书写序号，与文本里的 step 号、JSON 的 index 同一口径），"
@@ -491,7 +490,6 @@ def _build_parser(*, provider: object | None = None, provider_error: str | None 
     ex.add_argument("--report-dir", default=None, metavar="DIR",
                     help="run 落点（local）/ 后端报告与判定明细前缀（cloud）——须与产生这个 run 的 run 或 submit 一致")
     ex.add_argument("--prefix", default=None, metavar="P", help="[cloud] 资源名前缀（须与部署一致）")
-    ex.add_argument("--ddb-table", default=None, metavar="NAME", help="[cloud] 运行状态表（DynamoDB）名")
     ex.add_argument("--region", default=None, metavar="R")
     ex.add_argument("--profile", default=None, metavar="P")
 
@@ -510,7 +508,6 @@ def _build_parser(*, provider: object | None = None, provider_error: str | None 
                     help=f"已结束的 run 最多列几条，取最近创建的（默认 {_LIST_RUNS_DEFAULT_LIMIT}）；未结束的 run 不受限、全部列出")
     lr.add_argument("--json", action="store_true", help="输出机器可读 JSON（所查的落点 + 每个 run 的状态摘要）")
     lr.add_argument("--prefix", default=None, metavar="P", help="[cloud] 资源名前缀（据此定位要列的云端后端）")
-    lr.add_argument("--ddb-table", default=None, metavar="NAME", help="[cloud] 运行状态表（DynamoDB）名")
     lr.add_argument("--region", default=None, metavar="R")
     lr.add_argument("--profile", default=None, metavar="P")
 
@@ -530,7 +527,6 @@ def _build_parser(*, provider: object | None = None, provider_error: str | None 
                     help="只判断、不改动：列出会记为已结束的 run 与会删除的暂存目录，不写任何记录、不删任何目录")
     se.add_argument("--json", action="store_true", help="输出机器可读 JSON（所查的落点 + 每个 run 与暂存目录的处理结果）")
     se.add_argument("--prefix", default=None, metavar="P", help="[cloud] 资源名前缀（据此定位要处理的云端后端）")
-    se.add_argument("--ddb-table", default=None, metavar="NAME", help="[cloud] 运行状态表（DynamoDB）名")
     se.add_argument("--region", default=None, metavar="R")
     se.add_argument("--profile", default=None, metavar="P")
 
@@ -877,8 +873,7 @@ def _cmd_doctor(args) -> int:
             add("steps", f"load.{engine}", False, f"worker 自述失败：{err}",
                 required=steps_dir is not None)
 
-    want_cloud = args.backend == "cloud" or args.prefix is not None
-    if not want_cloud:
+    if not _uses_cloud_backend(args):
         add("aws", "identity", True, "未查（给 --backend cloud 或 --prefix 才查云端）", skipped=True)
         add("backend", "reachability", True, "未查（同上）", skipped=True)
     else:
@@ -948,14 +943,15 @@ def _doctor_cloud(args, target, add, cred_fail: str) -> None:
     except Exception as e:
         add("backend", "version", False, f"读不到后端版本戳（prefix 配错或后端未部署？）：{e}")
     try:
+        # 与 submit 的提交前检查同一个函数；不探测产物桶（ADR 0033 preflight 节「preflight 探哪些资源」条，ADR 0041 决策四）
         err = compose.preflight_cloud_resources(
-            prefix=target.prefix, events_table=target.events_table, bucket=target.bucket,
+            prefix=target.prefix, events_table=target.events_table,
             cluster=target.cluster, runs_table=target.runs_table,
             task_defs=[_names.task_def_name(target.prefix, e) for e in sorted(_names.ENGINES)],
             lambda_fns=target.detached_chain_lambdas, report_dir=args.report_dir,
             region=target.region, profile=target.profile)
         add("backend", "resources", err is None,
-            err or "runs/events 表、桶、cluster、两引擎 task-def、三个 Lambda 都在；报告前缀与 --report-dir 一致")
+            err or "运行状态表、events 表、cluster、两引擎 task-def、三个 Lambda 都在；报告前缀与 --report-dir 一致")
     except Exception as e:
         add("backend", "resources", False, f"探资源失败：{e}")
     _doctor_worker_variants(target, add, backend_version)
@@ -2033,41 +2029,36 @@ def _submit_local(args, prepped: Prepared, jobs, *, identity: "tuple[str | None,
         _close_owned(owned)
 
 
-def _schema_mismatch_message(found: int, writer: str | None, run_id: str) -> str:
-    """definition 结构版本不等于本 CLI 支持的那一个时给使用方的整句（ADR 0037 决策 7）：说清谁写的、两边各第几版、怎么办。"""
+def _schema_mismatch_message(found: int, writer: str | None, run_id: str, *, command: str) -> str:
+    """definition 结构版本不等于本 CLI 支持的那一个时给使用方的整句（ADR 0037 决策 7）：说清谁写的、两边各第几版、怎么办。
+    `command` 是遇到它的命令（`status` 或 `explain`）：「用写出它的那个版本查看」给的就是这条命令。"""
     by = f"gherkai {writer}" if writer else "gherkai（版本未知）"
     if found > DEFINITION_SCHEMA_VERSION:
         return (f"这个 run 的提交记录由更新版本的 {by} 写出，本机的 gherkai 读不懂它的记录格式"
                 f"（记录是第 {found} 版，本机支持第 {DEFINITION_SCHEMA_VERSION} 版）。请升级本机的 gherkai：uv tool upgrade gherkai")
-    how = (f"：uvx --from 'gherkai=={writer}' gherkai status {run_id} …" if writer else "")
+    how = (f"：uvx --from 'gherkai=={writer}' gherkai {command} {run_id} …" if writer else "")
     return (f"这个 run 的提交记录由更早版本的 {by} 写出，本机的 gherkai 不再读取这种记录格式"
             f"（记录是第 {found} 版，本机只认第 {DEFINITION_SCHEMA_VERSION} 版）。用写出它的那个版本查看{how}，或用当前版本重新提交。")
 
 
-def _definition_header_gate(run_store, run_id: str, *, say=None) -> int | None:
-    """读 definition 的头（结构版本与写端版本）并过版本闸（ADR 0037 决策 7）。头本身读不出来（同版本下的形态违约，如版本字段不是整数）
-    也以退出码 2 结束并说明——不让它变成裸异常；本机与云端的 status / explain 四个读端都经这里（云端的 botocore 异常由调用方接）；
-    list-runs 不过这道闸、不经这里（ADR 0041 决策七「写出版本的标记」）。`say` 是打出那一句的函数，缺省为 `_progress`：处置之后显示
-    不了时，`status --wait --json` 经它把已记为已结束这件事并进这一句（`_show_status`）。"""
+def _definition_header_gate(run_store, run_id: str, *, command: str, say=None) -> "tuple[int | None, DefinitionHeader | None]":
+    """读提交记录的头（结构版本、写端版本与期限，一次读出）并过版本闸（ADR 0037 决策 7），返回（退出码或 None，读到的头）：退出码不为
+    None 时调用方即以它结束；头为 None 表示 run 不存在，放过、由调用方既有的「未找到 run」路径处理。头本身读不出来（同版本下的形态违约，
+    如版本字段不是整数）也以退出码 2 结束并说明——不让它变成裸异常；本机与云端的 status / explain 四个读端都经这里（云端的 botocore
+    异常由调用方接）；list-runs 不过这道闸、不经这里（ADR 0041 决策七「写出版本的标记」）。不带 `--wait` 的 `status` 用返回的头里的
+    期限给期限提示，不为它再读一次。`say` 是打出那一句的函数，缺省为 `_progress`：处置之后显示不了时，`status --wait --json` 经它把
+    已记为已结束这件事并进这一句（`_show_status`）。`command` 是调用的命令（`status` 或 `explain`），版本不合时给出的查看命令用它。
+
+    读端只认当前一个结构版本：高于它本机该升级，低于它用写出它的版本读或重新提交，两边都不留按版本的兼容分支。"""
     try:
         header = run_store.peek_definition_header(run_id)
     except DefinitionContractError as e:
         (say or _progress)(_definition_contract_message(e))
-        return 2
-    return _definition_schema_gate(header, run_id, say=say)
-
-
-def _definition_schema_gate(header: "tuple[int, str | None] | None", run_id: str, *, say=None) -> int | None:
-    """status / explain 读任何别的东西之前先核 definition 的结构版本（ADR 0037 决策 7）。`header` 是 RunStore.peek_definition_header
-    的返回：None 表示 run 不存在，放过、由调用方既有的「未找到 run」路径处理；不等于本 CLI 支持的版本即打印整句（经 `say`，缺省为
-    `_progress`）并以退出码 2 结束。读端只认当前一个版本：高于它本机该升级，低于它用写出它的版本读或重新提交，两边都不留按版本的兼容分支。"""
-    if header is None:
-        return None
-    found, writer = header
-    if found == DEFINITION_SCHEMA_VERSION:
-        return None
-    (say or _progress)(_schema_mismatch_message(found, writer, run_id))
-    return 2
+        return 2, None
+    if header is None or header.schema_version == DEFINITION_SCHEMA_VERSION:
+        return None, header
+    (say or _progress)(_schema_mismatch_message(header.schema_version, header.cli_version, run_id, command=command))
+    return 2, header
 
 
 # AWS 身份解析的入口守卫（ADR 0030 决定七：凭证与 region 不可用以退出码 2 结束、一句诊断、不冒 traceback）。region 没有从
@@ -2088,16 +2079,48 @@ def _aws_identity(args) -> "tuple[str | None, str | None] | int":
         return 2
 
 
-def _cloud_target(args, **kw) -> "compose.CloudTarget | int":
-    """`compose.resolve_cloud_target` 的入口守卫：prefix / region / profile 取自 args，资源名与配置文件层经 kw 传入；
-    失败的处置同 `_aws_identity`。"""
+def _cloud_target(args) -> "compose.CloudTarget | int":
+    """`compose.resolve_cloud_target` 的入口守卫：prefix / region / profile 取自 args，配置文件层取自 `_config_layers`；各资源名只由
+    prefix 推出。失败的处置同 `_aws_identity`。"""
     try:
-        return compose.resolve_cloud_target(prefix=args.prefix, region=args.region, profile=args.profile, **kw)
+        return compose.resolve_cloud_target(prefix=args.prefix, region=args.region, profile=args.profile,
+                                            **_config_layers(args))
     except Exception as e:
         if not compose.is_botocore_error(e):
             raise
         _progress(_AWS_IDENTITY_UNAVAILABLE.format(e=e))
         return 2
+
+
+# 用到报告前缀的云端命令（ADR 0033「资源清单」3.「报告前缀不与这两个保留前缀重叠」）：云端的 list-runs 不用报告前缀、照旧忽略这个
+# 参数（ADR 0041 决策七「命令形态」），不在其内
+_REPORT_PREFIX_COMMANDS = ("submit", "status", "explain", "settle-runs", "doctor")
+
+
+def _reserved_report_prefix_gate(args) -> int | None:
+    """云端的报告前缀与产物桶根下的保留前缀重叠时在入口以退出码 2 结束（ADR 0033「资源清单」3.「报告前缀不与这两个保留前缀重叠」）：
+    `--report-dir` 解析之后（各层取值来源已由 `apply_project_config` 合并，云端不绝对化）经 `compose.reserved_prefix_of` 规范化再判。
+    这是入参校验的一部分，只看字符串、不读 AWS，排在任何云端读之前（含云端后端接口版本的比对）：`main` 在合并配置之后、分派之前调用，
+    `status --wait` 与 `settle-runs` 因此在装中断处理器之前就结束。
+
+    适用于用到报告前缀的云端命令：`submit`、`status`、`explain`、`settle-runs` 给出云端后端时，`doctor` 按它自己的云端判据（给了
+    `--backend cloud` 或 `--prefix`）；判据与配置合成、`_cmd_doctor` 共用 `settings.uses_cloud_backend`。`doctor` 同样不出检查项、与
+    别的入参错误同一处理（ADR 0041 决策四）。本机后端的报告目录是路径，不在此列。通过返回 None。"""
+    if args.command not in _REPORT_PREFIX_COMMANDS or not _uses_cloud_backend(args):
+        return None
+    reserved = compose.reserved_prefix_of(args.report_dir)
+    if reserved is None:
+        return None
+    _progress(_reserved_report_prefix_message(args, reserved))
+    return 2
+
+
+def _reserved_report_prefix_message(args, reserved: str) -> str:
+    """保留前缀检查不过时的一句：陈述这个报告前缀（与它的来源）和它落进的那个前缀，再说怎么办。"""
+    return (f"{_option_origin(args, 'report_dir')} 给出的报告前缀 {args.report_dir!r} 与产物桶的保留前缀 {reserved}/ 重叠"
+            f"（等于它或在它之下）。"
+            f"产物桶里的 {_names.DEFINITIONS_PREFIX} 与 {_names.APP_OBJECT_PREFIX} 分别存放提交记录与安装包，云端的报告前缀不能等于"
+            f"它们，也不能落在它们之下。请换一个报告前缀（默认 {BUILTIN_DEFAULTS['report_dir']}）后重新执行。")
 
 
 def _status_cmd(run_id: str, *, report_dir=None, prefix: str | None = None, wait: bool = False) -> str:
@@ -2273,6 +2296,20 @@ def _cloud_create_uncertain(run_id: str, cause: "BaseException | None", *, prefi
             f"查不到这个 run 再重新提交。{tail}")
 
 
+def _cloud_create_failed(target, error: BaseException) -> str:
+    """云端 submit 建 run 时在写运行态之前的两步（jobs 对象、提交记录的头）以读写错误失败的一句：这个 run 确定没有建成（ADR 0030
+    决定六「建 run 的次序与失败时留下的」一项）。说明点名出错的那项资源：资源检查不探测产物桶，桶这一侧的问题（桶在部署之后被改动、
+    提交者没有被授予定义前缀上的写）由写 jobs 对象这一步报出，说明里点名桶（ADR 0033 preflight 节「preflight 探哪些资源」条）。
+    哪一项按 AWS 错误所属的请求判断（S3 的 PutObject 是 jobs 对象，DynamoDB 的 PutItem 是头）；没有收到响应的错误（网络、凭证）分不出
+    是哪一步，两项都点名。"""
+    operation = getattr(error, "operation_name", None)
+    bucket = f"产物桶 {target.bucket}"
+    table = f"{compose.RUNS_TABLE_KIND} {target.runs_table}"
+    where = bucket if operation == "PutObject" else table if operation == "PutItem" else f"{table} 或{bucket}"
+    return (f"submit --backend cloud 写提交记录失败（{where}，用 --prefix={target.prefix!r} 拼出）：{error}。"
+            "没有建立 run，处理好原因之后请重新提交。")
+
+
 def _start_tunnel_watch(args, target, times: "deadline.RunTimes") -> "handoff.WatchChannel | int":
     """云端 submit 启动隧道守护进程并等它回报（ADR 0035 决策 3「云端 `submit`」）：以新会话启动 `_tunnel_watch`，经它的标准输入
     交出到点时刻（运行期限加 300 秒）、origin、隧道服务、runs 表、region 与 profile，读一行回报。
@@ -2345,9 +2382,8 @@ def _submit_cloud(args, prepped: Prepared) -> int:
     """
     from gherkai_runtime import deadline, tunnel_host
 
-    # events 表/cluster 名不收 flag、一律按 prefix 推（判据见 _build_parser 里 submit 的 flag 面注释）：
-    # 它们在这条路上只被下面的 preflight 探针消费，与写进提交记录的内容无关。
-    target = _cloud_target(args, runs_table=args.ddb_table, bucket=args.s3_bucket, **_config_layers(args))
+    # 各资源名一律按 prefix 推（判据见 _build_parser 里 submit 的 flag 面注释）
+    target = _cloud_target(args)
     if isinstance(target, int):
         return target
     engines = sorted({j.engine for j in prepped.jobs})
@@ -2359,13 +2395,14 @@ def _submit_cloud(args, prepped: Prepared) -> int:
     if skew_rc is not None:
         return skew_rc
 
-    # preflight（events 表/cluster/桶/runs 表 + 本 run 用到引擎的 task-def + 事件驱动链三 Lambda + 推进器
+    # preflight（runs 表/events 表/cluster + 本 run 用到引擎的 task-def + 事件驱动链三 Lambda + 推进器
     # REPORT_DIR 与 --report-dir 一致性）——配置错在提交前暴露、以退出码 2 结束。链上任一 Lambda 缺就会提交成功但 run 永不
     # 推进/收敛（kicker 缺则卡 pending、reconciler 缺则起首批之后没有由事件驱动的推进、exit-observer 缺则退出信号断链）；前缀不一致则
-    # 运行结束但结果落在提交者没指定的前缀下（ADR 0033 preflight 条）。都必须挡在提交前。探针全只读，权限收窄不破。
+    # 运行结束但结果落在提交者没指定的前缀下（ADR 0033 preflight 节）。都必须挡在提交前。探针全只读，权限收窄不破。不探测产物桶：桶这一侧
+    # 的问题由下面建 run 时写 jobs 对象（带设备目标时是在它之前上传安装包）那一步报出、点名桶（同一节「preflight 探哪些资源」条）。
     try:
         err = compose.preflight_cloud_resources(
-            prefix=target.prefix, events_table=target.events_table, bucket=target.bucket,
+            prefix=target.prefix, events_table=target.events_table,
             cluster=target.cluster, runs_table=target.runs_table,
             task_defs=[_names.task_def_name(target.prefix, e) for e in engines],
             lambda_fns=target.detached_chain_lambdas, report_dir=args.report_dir,
@@ -2417,7 +2454,7 @@ def _submit_cloud(args, prepped: Prepared) -> int:
 
         # **只 create_run 写提交记录**（产物桶定义前缀下的 jobs 对象，runs 表里的头与运行态）——不起任何 task、不读网络参数、不碰 ECS
         # （ADR 0034）：冷启动由 kicker Lambda 做（runs 表 Stream 的 INSERT 触发它 tick 起首批）。submit 机器权限面因此收窄到
-        # 「runs 表写 + 定义前缀上的写对象 + preflight（探表/桶/cluster 可达）+ 版本戳与 variant 映射的 SSM 读」，带设备 scope 时另加 Device Farm 项目参数的
+        # 「runs 表写 + 定义前缀上的写对象 + preflight（探表、cluster、task-def 与三个 Lambda，不探桶）+ 版本戳与 variant 映射的 SSM 读」，带设备 scope 时另加 Device Farm 项目参数的
         # SSM 读、带应用 scope 时另加产物桶 apps/ 前缀的读写与打标签（ADR 0051 决策 10，权限表登记在 ADR 0033）——无需 RunTask/PassRole，
         # 契合「提交完就走、只需提交那一下的最小权限」（受限 CI runner / 临时凭证场景）。之后全程云端 Lambda 链推进、不依赖 submit 机器。
         run_store, _rs, _rp = compose.build_cloud_stores(
@@ -2453,7 +2490,7 @@ def _submit_cloud(args, prepped: Prepared) -> int:
             if channel is not None:
                 _release_after_the_daemon_exits(channel)
             # 出在运行态之前的各步：运行态还没有写，这个 run 确定没有建成
-            _progress(f"submit --backend cloud 云端不可达（表/桶/凭证/region）：{e}。没有建立 run，处理好原因之后请重新提交。")
+            _progress(_cloud_create_failed(target, e))
             return 2
         stage = "created"
 
@@ -2486,22 +2523,22 @@ def _submit_cloud(args, prepped: Prepared) -> int:
             channel.release()
 
 
-def _render_status(state, args, *, locations: dict, hint: "str | None" = None, report_written: bool = True) -> int:
+def _render_status(state, args, *, locations: dict, deadline_at: "datetime | None" = None, hint: "str | None" = None,
+                   report_written: bool = True) -> int:
     """渲染 RunState + 调用方给出的提示 + 终态产物位置 + 退出码——**local/cloud 共享一份**（保两路一致，ADR 0034）。
 
     state 已确认非 None（调用方先查）。locations 是该 run 的产物落点（compose 单点拼，与 `run` 结束时打的同一份）：人读方式下只在终态
     输出那几行——报告在 run 结束之后才生成，未终态时输出的报告位置指向还不存在的文件；`report_written` 为假（本命令处置了这个 run、
     报告没有生成，ADR 0054 决策七「报告」）时人读方式不给报告那一行。
-    --json 机读：RunState 键形状不变，另**附加** `artifacts`（约定落点、无论终态都给，ADR 0041 决策三）；落点上有没有内容不由它表达，
-    各键何时有内容以 CLI `--json` 契约页的字段表为准（出处登记见 ADR 0034 机制三「run 级状态只进不退」条④「收尾各步的先后与
-    之后会不会变」）。
+    --json 机读：文档由 `render.status_to_dict` 组装——RunState 键形状不变，另**附加**取自提交记录的 `deadline_at`（读不到时省键）与
+    `artifacts`（约定落点、无论终态都给，ADR 0041 决策三）；落点上有没有内容不由它表达，各键何时有内容以 CLI `--json` 契约页的
+    字段表为准（出处登记见 ADR 0034 机制三「run 级状态只进不退」条④「收尾各步的先后与之后会不会变」）。
+    `deadline_at` 是调用方过记录格式版本的闸时读到的那份头里的期限（`DefinitionHeader.deadline_at`），本函数不读存储。
     `hint` 是调用方按它自己的条件算好的一句提示，只在不带 --wait、不是 --json 时打到 stderr，不改变输出里的状态值与退出码。
     退出码：PASSED→0 / pending·running（未达终态、非 --wait）→0（查询本身成功）/ 其余终态→1。
     """
     if args.json:
-        from gherkai_core.serialize import run_state_to_dict
-        doc = run_state_to_dict(state)
-        doc["artifacts"] = locations  # 附加键（ADR 0041 决策三）：RunState 部分形状不变；位置是约定落点，有没有内容见本函数 docstring
+        doc = render.status_to_dict(state, artifacts=locations, deadline_at=deadline_at)
         print(json.dumps(doc, ensure_ascii=False, indent=2))
     else:
         print(render.render_run_state(state))
@@ -2597,6 +2634,17 @@ class _Backend:
             return f"status --backend cloud 云端不可达（表/凭证/region）：{error}" if compose.is_botocore_error(error) else None
         return _status_read_failure(run_id, self.report_root, error) if isinstance(error, OSError) else None
 
+    def detail_read_failure(self, run_id: str, error: BaseException) -> "str | None":
+        """explain 读被点名的判定明细时，读取本身失败的一句（ADR 0042 决策四「数据来源」段：以退出码 2 结束）；不是这个后端的读失败
+        返回 None，调用方照常抛出。本机与读这个 run 的别的记录失败同一句，原错误里带着明细文件的路径；云端点名读对象的权限：没有列举
+        权限时，取一个不存在的键得到的也是拒绝访问。"""
+        if self.is_cloud:
+            if not compose.is_botocore_error(error):
+                return None
+            return (f"explain --backend cloud 读判定明细失败：需要读桶 {self.cloud.bucket} 里对象的权限；"
+                    f"--prefix/--report-dir/凭证/region 也一并核对。{error}")
+        return _status_read_failure(run_id, self.report_root, error) if isinstance(error, OSError) else None
+
     def artifact_locations(self, run_id: str) -> dict:
         if self.is_cloud:
             return compose.cloud_artifact_locations(bucket=self.cloud.bucket, report_prefix=self.report_dir,
@@ -2646,8 +2694,8 @@ class _Backend:
         if failure.category is kind.LISTING_INCOMPLETE:
             return "还有 run 没有读到，请稍后重新执行同一条命令"
         if failure.category is kind.RESOURCE_MISSING and self.is_cloud:
-            table = self.cloud.runs_table
-            return f"{compose.named_from_prefix(table, self.cloud.prefix, _names.BASE_RUNS_TABLE)}运行状态表 {table} 不存在"
+            return (f"{compose.resource_named_from_prefix(compose.RUNS_TABLE_KIND, self.cloud.runs_table, self.cloud.prefix)}"
+                    " 不存在")
         if self.is_cloud:
             return "请检查网络与 region 之后重新执行"
         return f"请检查报告目录 {self.report_root} 所在的磁盘后重新执行"
@@ -2690,7 +2738,7 @@ def _settle_target(args, *, listing: bool):
         if isinstance(report_root, int):
             return report_root
         return settle.local_target(report_root), _Backend(report_root=report_root)
-    cloud = _cloud_target(args, runs_table=args.ddb_table, **_config_layers(args))
+    cloud = _cloud_target(args)
     if isinstance(cloud, int):
         return cloud
     skew_rc, _backend_version = _cloud_skew_gate(cloud)
@@ -2730,7 +2778,7 @@ def _show_status(args, run_store, backend: _Backend, *, settled=None) -> int:
         _progress(_settled_but_not_shown(settled, message) if machine_settled else message)
 
     try:
-        bad = _definition_header_gate(run_store, args.run_id, say=say)
+        bad, header = _definition_header_gate(run_store, args.run_id, command="status", say=say)
     except Exception as e:
         failure = backend.read_failure(args.run_id, e)
         if failure is None:
@@ -2755,7 +2803,13 @@ def _show_status(args, run_store, backend: _Backend, *, settled=None) -> int:
         return 2
     if machine_settled and (notice := _settled_notice(settled, machine=True, cloud=backend.is_cloud)) is not None:
         _progress(notice)
-    return _render_status(state, args, locations=backend.artifact_locations(args.run_id),
+    # 期限取自过版本闸时读到的那份头，不另读：--json 的 `deadline_at`（ADR 0041 决策三）与期限提示（ADR 0041 决策七「人读形态」，与
+    # list-runs 的提示列同一句、同一个判断）都用它。提示只给不带 --wait 的人读输出，只看记录与期限、不碰锁
+    deadline = header.deadline_at if header is not None else None
+    hint = None
+    if not args.json and not args.wait:
+        hint = render.overdue_hint(state, deadline, compose.now())
+    return _render_status(state, args, locations=backend.artifact_locations(args.run_id), deadline_at=deadline, hint=hint,
                           report_written=settled is None or bool(settled.report_written))
 
 
@@ -2806,7 +2860,7 @@ def _wait_and_settle(args, target, backend: _Backend, interrupt: "_InterruptStat
             return interrupt.by_signal()
         if r.reason is settle.Reason.OTHER_VERSION:
             e = r.definition_error  # UnsupportedDefinitionSchema：写端的结构版本与 CLI 版本
-            _progress(_schema_mismatch_message(e.found, e.cli_version, args.run_id))
+            _progress(_schema_mismatch_message(e.found, e.cli_version, args.run_id, command="status"))
             return 2
         if r.reason is settle.Reason.UNREADABLE:
             _progress(backend.unreadable_state(args.run_id, r.state_error))
@@ -2971,7 +3025,7 @@ def _status_cloud(args) -> int:
     ADR 0037 决策 7）→ 显示（`_show_status`）。只读提交记录的头与运行态：不取 jobs 对象、不起 S3 client（ADR 0030 决定六「读整份定义」
     一项），所以装配的 RunStore 不带 jobs 对象的存取。不解析 worker variant（ADR 0038）：它只读运行态、不起 task，definition 里的
     revision 是提交时定死的。"""
-    cloud = _cloud_target(args, runs_table=args.ddb_table, **_config_layers(args))
+    cloud = _cloud_target(args)
     if isinstance(cloud, int):
         return cloud
     skew_rc, _backend_version = _cloud_skew_gate(cloud)
@@ -3047,7 +3101,7 @@ def _emit_run_list(args, location: dict, items: list, *, empty_hint: str) -> int
     elif not items:
         print(empty_hint)
     else:
-        print(render.render_run_list(items, cli_version=mine))
+        print(render.render_run_list(items, cli_version=mine, now=compose.now()))  # 期限提示与这次读的墙钟比
     return 0
 
 
@@ -3083,7 +3137,7 @@ def _cmd_list_runs(args) -> int:
 def _list_runs_cloud(args, wanted: frozenset) -> int:
     """云端 list-runs：版本 skew 闸 → 装配（索引就绪检查在 compose 的装配路径上）→ 两次端口调用。机器只需读权限
     （skew 闸的 SSM 读、DescribeTable、索引上的 Query 与表上的 BatchGetItem，权限清单在 ADR 0033「编排进程角色」段）。"""
-    target = _cloud_target(args, runs_table=args.ddb_table, **_config_layers(args))
+    target = _cloud_target(args)
     if isinstance(target, int):
         return target
     # 版本 skew 先于任何云端读（ADR 0037 决策 7 的次序）；清单不解析 worker variant、不起 task
@@ -3121,7 +3175,7 @@ def _list_runs_cloud(args, wanted: frozenset) -> int:
         return 2
     return _emit_run_list(args, location, items, empty_hint=(
         f"云端后端里没有{_run_noun(wanted)}（前缀 {location['prefix']}，region {location['region']}，运行状态表 {location['ddb_table']}）。"
-        f"请核对 --prefix、--region、--profile 与 --ddb-table 是否与执行 run 或 submit 时所用的一致。"))
+        f"请核对 --prefix、--region 与 --profile 是否与执行 submit 时所用的一致。"))
 
 
 # ============================================================================
@@ -3352,7 +3406,7 @@ def _settle_access_failure(backend: _Backend, failure, *, processed: bool, singl
 # ============================================================================
 # explain（ADR 0042 决策四）：判定明细 + step 级机读证据 → 「哪步、问什么、看见什么、为什么」
 # 只读、**退出码只 0/2**：它是证据渲染器、不重复表判定（判定码看 run / status --wait），故 run 判 failed 时
-# explain 仍以退出码 0 结束；2 只用于参数错 / run 或 scope 不存在 / 云端后端不可用。
+# explain 仍以退出码 0 结束；2 用于参数错、run 或 scope 不存在、记录读不到或两份记录对不上、云端后端不可用（ADR 0042 决策四「退出码」）。
 # ============================================================================
 
 
@@ -3421,15 +3475,53 @@ def _explain_empty(args, state, *, hint: str) -> int:
     return 0
 
 
-def _explain_without_detail(args, state, job_state) -> int:
-    """参数给出的 job 已结束而运行态里没有点名判定明细时（由结束写结束）的输出：只有运行态里的状态与说明，人读与 `--json` 出自同一份
-    文档。恒以退出码 0 结束（查询本身成功了，与 `_explain_empty` 同一取向）。"""
-    doc = render.explain_without_detail_to_dict(run_id=state.run_id, status=state.status.value, job_state=job_state)
-    if args.json:
-        print(json.dumps(doc, ensure_ascii=False, indent=2))
-    else:
-        print(render.render_explain_text(doc))
-    return 0
+def _explain_skeleton(job: Job, js: JobState) -> JobResult:
+    """由结束写结束的 job 在 explain 里的那一项（ADR 0042 决策四「数据来源」段）：它没有判定明细，以运行定义里的 job 定义为骨架，状态、
+    说明与会话标识取运行态（ADR 0031 决定三「结束写」小节），没有 scenario 记录，已执行的 step 由事件流补取（决策七）。设备 job 的两个
+    计量键按目标给出（ADR 0042 决策四「JSON 形态」：只按目标是否为设备），没有明细就没有会话记录，按 0 计（`project.apply_device_metering`），
+    与 run 级合计对没有明细的设备 job 的计法相同（`project.run_totals`）。"""
+    from gherkai_core.project import apply_device_metering
+
+    jr = JobResult(job=job, status=js.status, session_id=js.session_id, message=js.message)
+    apply_device_metering(jr)
+    return jr
+
+
+def _explain_definition(run_store, run_id: str, backend: "_Backend") -> "RunMeta | None | int":
+    """explain 读整份运行定义（ADR 0042 决策四「数据来源」段：job 定义是由结束写结束的 job 唯一的骨架来源，云端要取 jobs 对象）：返回
+    运行定义，提交记录不存在返回 None，读不到时打一句说明、返回退出码 2，不显示半份结果。
+
+    取 jobs 对象失败（`JobsObjectUnreadable`）按读写记录失败说明，不论得到的是拒绝访问还是「键不存在」：原错误与怎么办与处置方取不到
+    它时同一句（`_record_failure_error_text`、`_Backend.record_failure_remedy`；ADR 0030 决定六「jobs 对象取不到时」一项）。读提交记录的
+    头那一次的失败与 explain 别的读同一句：云端的 AWS 错误原样抛给调用方，与读头、读运行态的失败一并由 `_explain_cloud` 接住；本机的
+    与读运行态失败同一句（`_status_read_failure`）。读取本身的失败先于「内容不合法」判断：botocore 里有继承 ValueError 的异常。内容
+    不合法（定义违约）与读头时形态违约同一句（`_definition_contract_message`）。"""
+    from gherkai_core.adapters.run_store.jobs_object import JobsObjectUnreadable
+    from gherkai_runtime import settle
+
+    try:
+        return run_store.load_run_meta(run_id)
+    except JobsObjectUnreadable as e:
+        failure = settle.record_access_failure(e, run_id=run_id)
+        _progress(f"读取 run {run_id} 的记录失败：{_record_failure_error_text(failure)}。本命令不能显示它；"
+                  f"{backend.record_failure_remedy(failure)}。")
+        return 2
+    except Exception as e:
+        if backend.is_cloud and compose.is_botocore_error(e):
+            raise
+        if not backend.is_cloud and isinstance(e, OSError):
+            _progress(_status_read_failure(run_id, backend.report_root, e))
+            return 2
+        if not isinstance(e, UNREADABLE_RECORD_ERRORS):
+            raise
+        _progress(_definition_contract_message(e))
+        return 2
+
+
+def _definition_missing_message(run_id: str, backend: "_Backend") -> str:
+    """运行态在而提交记录不存在时 explain 以退出码 2 结束的一句：读不到 job 定义，不显示半份结果（ADR 0042 决策四「数据来源」段）。"""
+    return (f"run {run_id} 的提交记录不存在，读不到它的 job 定义，本命令不能显示它；"
+            f"只查看它现在的状态可用 {backend.status_cmd(run_id)}。")
 
 
 def _needs_recovery(jr) -> bool:
@@ -3443,8 +3535,10 @@ def _needs_recovery(jr) -> bool:
 _NO_EVENTS_FOR_SCOPE = "事件流里没有这个 job 的记录（云端 events 表只保留 7 天；或 worker 在发出任何事件之前就被中止）"
 
 
-def _explain_recover(results, recover):
+def _explain_recover(results, recover, *, unclaimed: "frozenset[str]" = frozenset()):
     """对需要补取的 job 读事件流（一次读齐全部需要的 scope），归约出判定真值里没有的 scenario 的 step 记录（ADR 0042 决策七）。
+    运行态里没有认领时刻的 job（`unclaimed`：由结束写记 skipped 的，与运行定义不可用时由 pending 记 error 的）没有启动过 worker，
+    不补取（ADR 0042 决策四「记录缺口的两种情形」条），也就没有补取失败的提示。
 
     recover(scope_ids) → (records | None, 原因)：读不到时给出产品语言的原因；读到了则每个 job 各自经 project.recover_from_events
     投影（判据是判定真值里没有的 scenario）。事件流里一条该 job 的记录都没有时同样算补取失败（云端 events 表的记录 7 天过期，
@@ -3452,7 +3546,7 @@ def _explain_recover(results, recover):
     由 explain_to_dict 落到该 scope 的 aborted_hint。
     """
     from gherkai_core.project import recover_from_events
-    needing = [jr for jr in results if _needs_recovery(jr)]
+    needing = [jr for jr in results if jr.scope_id not in unclaimed and _needs_recovery(jr)]
     if not needing:
         return {}, {}
     records, error = recover([jr.scope_id for jr in needing])
@@ -3473,16 +3567,22 @@ def _explain_recover(results, recover):
     return recovered, errors
 
 
-def _explain_emit(args, state, result_store, *, read_bytes, wait_hint: str, recover=None) -> int:
-    """local/cloud 共用的后半段：取判定明细 → 筛 scenario/step → 合成文档 → 打文本或 JSON。参数给出的 job 已结束而运行态里没有
-    点名判定明细时（由结束写结束），按运行态给出它的状态与说明（`_explain_without_detail`）。
+def _explain_emit(args, state, meta: RunMeta, result_store, *, backend: "_Backend", read_bytes, wait_hint: str,
+                  recover=None) -> int:
+    """local/cloud 共用的后半段：取判定明细 → 筛 scenario/step → 合成文档 → 打文本或 JSON。
+
+    列出哪些 job、各从哪里取（ADR 0042 决策四「数据来源」段）：不给 `scope_id` 时是运行态里已结束的全部 job，按 scope_id 排序（两个后端
+    同一种次序）；给了时是那一个。运行态点名了判定明细的（由执行结果结束）取那一份明细，状态换成运行态里的（状态的权威是运行态，ADR
+    0030 决定三），scenario、step、归因与说明仍取明细；没有点名的（由结束写结束）以 `meta` 里的 job 定义为骨架、状态与说明取运行态
+    （`_explain_skeleton`），所以调用方要先读整份运行定义（`_explain_definition`）。
 
     `recover(scope_ids)` 读这些 scope 的事件流记录（ADR 0042 决策七），只在有被中止、带无记录 step 的 job 时才调；
-    None 表示本路径不提供补取（测试用）。
+    None 表示本路径不提供补取（测试用）。运行态里没有认领时刻的 job 没有启动过 worker：不补取，文本形态也不指去看 worker 日志。
 
     明细只按运行态里各 job 点名的标识取，读法与前台收尾、后台报告共用一处（`named_details.load_named_details`）：云端每份一次
     GetObject、不列举前缀，所以只要读对象的权限（ADR 0042 决策四「数据来源」段；ADR 0030 决定三「点名」条）。存储里没被点名的明细
-    （存下之后终态没有写成、由结束写结束的 job 先前存下的）不读、不展示。被点名的那一份读不到时打一句说明、以退出码 2 结束。
+    （存下之后终态没有写成、由结束写结束的 job 先前存下的）不读、不展示。被点名的那一份读不到时打一句说明、以退出码 2 结束：不在存放
+    处或属于别的 job 是记录残缺，读取本身失败的说明按后端给出（`_Backend.detail_read_failure`），两个后端在这一处同样处理。
 
     `wait_hint` 是各自的 `status --wait` 整条命令（local 用 --report-dir、cloud 用 --backend cloud
     --prefix），取法同 `_render_status`：本函数两路共用，定位信息只有调用方手里有（cloud 的 prefix 已解析、
@@ -3501,34 +3601,44 @@ def _explain_emit(args, state, result_store, *, read_bytes, wait_hint: str, reco
         if js.status not in TERMINAL_STATUSES:
             # 这个 job 还没有结束：按「尚未落地」提示、退出码 0，不论别的 job 是否已有明细（ADR 0042 决策四「未终态的 run」段）
             return _explain_empty(args, state, hint=not_landed)
-        if js.result_id is None:
-            # 已结束而没有点名明细：由结束写结束的 job（没有启动，或 run 被结束时没有结果；存储里即使留有它先前存下的一份也不读）。
-            # 它的状态与说明只在运行态里（ADR 0031 决定三「结束写」小节），按运行态给出
-            return _explain_without_detail(args, state, js)
-        named = [js]
+        ended = [js]
     else:
-        # 只列运行态里点名了明细的 job，按 scope_id 排序（两个后端同一种次序）。由结束写结束的 job 不在其中，只有给出它的 scope_id
-        # 时才按运行态给出状态与说明；ADR 0042 决策四「数据来源」段要求以 job 定义为骨架一并列出它们，这里还没有做到
-        named = [state.jobs[sid] for sid in sorted(state.jobs) if state.jobs[sid].result_id is not None]
+        ended = [state.jobs[sid] for sid in sorted(state.jobs) if state.jobs[sid].status in TERMINAL_STATUSES]
+    definitions = {job.scope_id: job for job in meta.jobs}
+    absent = [js.scope_id for js in ended if js.scope_id not in definitions]
+    if absent:
+        # 运行态里有、运行定义里没有的 job：两份记录对不上，按提交记录形态不对说明，不显示半份结果
+        _progress(_definition_contract_message(DefinitionContractError(f"提交记录里没有 job {'、'.join(absent)} 的定义")))
+        return 2
     try:
-        details = load_named_details(run_id, named, result_store)
+        details = load_named_details(run_id, [js for js in ended if js.result_id is not None], result_store)
     except NamedDetailMissing as e:
         # 记录残缺（被点名的那一份不在存放处，或属于别的 job）：说明读不到哪一份、还能怎样看，退出码 2，不当作没有明细
         _progress(f"{e}。这个 job 的状态仍可用 status 查看；要看它的判定明细，需要重新执行。")
         return 2
-    results = [details[js.scope_id] for js in named]
-    if not results:
-        # 运行态里没有点名明细的 job：run 未结束时即还没有 job 得出结果；终态时是每个 job 都由结束写结束（例子见 ADR 0034 机制三
-        # 的「不经推进步骤的收尾」），同样只是「没得渲染」
-        return _explain_empty(args, state, hint=(not_landed if state.status not in TERMINAL_STATUSES
-                                                else "本 run 没有任何 job 的判定明细"))
+    except Exception as e:
+        # 读取本身失败（本机没有读权限、云端拒绝访问一类）：退出码 2，不显示半份结果，也不让回溯到用户终端
+        failure = backend.detail_read_failure(run_id, e)
+        if failure is None:
+            raise
+        _progress(failure)
+        return 2
+    results = [replace(details[js.scope_id], status=js.status) if js.result_id is not None
+               else _explain_skeleton(definitions[js.scope_id], js)
+               for js in ended]
+    if not results and state.status not in TERMINAL_STATUSES:
+        # run 未结束而还没有 job 结束：「没得渲染」不是错（已结束的 run 里每个 job 都已结束，不会走到这里）
+        return _explain_empty(args, state, hint=not_landed)
+    # 没有启动过 worker 的 job：由结束写结束、运行态里没有认领时刻的（起 worker 之前先认领）。有判定明细的 job 一定由 worker 执行过
+    unclaimed = frozenset(js.scope_id for js in ended if js.result_id is None and js.claimed_at is None)
 
     scenario_ids = None
     sels = list(args.scenario or [])
     if sels:
         matched = [sc for jr in results for sc in jr.job.scenarios if _explain_scenario_matches(sc, sels)]
         if not matched:
-            _progress(f"没有 scenario 匹配 --scenario {' '.join(sels)}。本 run 已落地的（id  标题  步数）：")
+            # 候选取自本命令列出的那些 job 的定义（给了 scope_id 时只有那一个），与匹配的范围相同，含没有判定明细、按 job 定义列出的 job
+            _progress(f"没有 scenario 匹配 --scenario {' '.join(sels)}。可以匹配的是已结束的 job 里的这些 scenario（id  标题  步数）：")
             for jr in results:
                 for sc in jr.job.scenarios:
                     _progress(f"  {sc.id}  {sc.name}  {len(sc.steps)} step")
@@ -3545,7 +3655,8 @@ def _explain_emit(args, state, result_store, *, read_bytes, wait_hint: str, reco
         scenario_ids = {sc.id for sc in matched}
 
     # 被中止 job 的 step 记录从事件流补取（ADR 0042 决策七）；读不到只影响 aborted_hint，不改退出码
-    recovered, recovery_errors = _explain_recover(results, recover) if recover is not None else ({}, {})
+    recovered, recovery_errors = (_explain_recover(results, recover, unclaimed=unclaimed) if recover is not None
+                                  else ({}, {}))
     # 显式点名一步（--step）即展开它的证据——点名就是想看，不必再给 --all（ADR 0042 决策四）
     expand_passed = bool(args.all) or args.step is not None
     doc = render.explain_to_dict(
@@ -3563,7 +3674,7 @@ def _explain_emit(args, state, result_store, *, read_bytes, wait_hint: str, reco
         # run 未结束也能读到已完成的 job：前台与后台都在每个 job 得出结果时存下它的判定明细、写下终态并点名——说清「这只是已完成
         # 部分」，免得读者以为剩下的没执行
         _progress("run 仍在运行，以下为已完成部分")
-    print(render.render_explain_text(doc, expand_passed=expand_passed, full=args.full))
+    print(render.render_explain_text(doc, expand_passed=expand_passed, full=args.full, unclaimed=unclaimed))
     return 0
 
 
@@ -3577,7 +3688,7 @@ def _cmd_explain(args) -> int:
         return 2
     for raw in (args.scenario or []):
         if not raw.strip():  # 空串会子串匹配上每条标题（静默命中全部），拒掉
-            _progress("--scenario 的值不能为空：给判定明细里的 scenario id、行号，或标题的一段文字")
+            _progress("--scenario 的值不能为空：给 scenario id、行号，或标题的一段文字")
             return 2
     if args.backend == "cloud":
         return _explain_cloud(args)
@@ -3586,9 +3697,17 @@ def _cmd_explain(args) -> int:
     if isinstance(report_root, int):
         return report_root
     run_store, result_store, _rp, _mk = compose.build_local_stores(report_dir=str(report_root))
-    bad = _definition_header_gate(run_store, args.run_id)  # 先于读运行态（ADR 0037 决策 7）
+    backend = _Backend(report_root=report_root)
+    try:
+        bad, _header = _definition_header_gate(run_store, args.run_id, command="explain")  # 先于读运行态（ADR 0037 决策 7）
+    except OSError as e:  # 读取本身失败（没有权限一类）：与本机 status 同一句，不打回溯
+        _progress(_status_read_failure(args.run_id, report_root, e))
+        return 2
     if bad is not None:
         return bad
+    meta = _explain_definition(run_store, args.run_id, backend)  # 整份运行定义：job 定义是骨架（ADR 0042 决策四「数据来源」段）
+    if isinstance(meta, int):
+        return meta
     try:
         state = run_store.load_run_state(args.run_id)
     except OSError as e:  # 读取本身失败（没有权限一类）：与本机 status 同一句，不打回溯
@@ -3600,6 +3719,9 @@ def _cmd_explain(args) -> int:
     if state is None:
         _progress(_run_not_found(args.run_id))
         return 2
+    if meta is None:
+        _progress(_definition_missing_message(args.run_id, backend))
+        return 2
     def recover(scope_ids):
         try:
             log = compose.build_local_event_log(report_root, args.run_id)  # 打开即连库、建 schema：库文件损坏在这里就会抛
@@ -3610,22 +3732,24 @@ def _cmd_explain(args) -> int:
             return None, f"事件流记录读取失败：{e}"
 
     return _explain_emit(
-        args, state, result_store, read_bytes=compose.read_resource, recover=recover,
+        args, state, meta, result_store, backend=backend, read_bytes=compose.read_resource, recover=recover,
         # --report-dir 无条件带（即便是默认值）、取入口解析之后的绝对路径，与 submit 的查进度提示同惯例
         wait_hint=_status_cmd(args.run_id, report_dir=report_root, wait=True),
     )
 
 
 def _explain_cloud(args) -> int:
-    """cloud explain：DDB 读 run 运行态、S3 读判定明细与证据。
+    """cloud explain：DDB 读提交记录的头与运行态，S3 读 jobs 对象、判定明细与证据。
 
     次序同 `_status_cloud`：`_cloud_target`（纯字符串推导与本机 profile 配置读取、不连 AWS）→ 版本 skew 闸门（先于任何云端读，
-    ADR 0037 决策 7）→ 装 store。权限面与 status 不同（ADR 0042 决策四「数据来源」段）：同样要版本戳读 + runs 表 GetItem，
-    另需该桶的读对象权限（判定明细与证据）；明细按运行态点名的标识逐份取、不列举前缀，不需要列举对象的权限，也不需要 Lambda 上的
-    任何权限。没有列举权限时取一个不存在的键得到的是拒绝访问而不是键不存在，按缺读对象的权限报出，说法仍然属实。运行态读不出时与云端
-    status 同一句、以退出码 2 结束（`_Backend.unreadable_state`）。
+    ADR 0037 决策 7）→ 装 store（带 jobs 对象的存取，`compose.build_cloud_stores`）→ 记录格式版本的闸 → 读整份运行定义
+    （`_explain_definition`，取不到 jobs 对象即以退出码 2 结束）→ 读运行态。权限面与 status 不同（ADR 0042 决策四「数据来源」段）：
+    同样要版本戳读 + runs 表 GetItem，另需产物桶两处的读对象权限：定义前缀上的（jobs 对象）与报告前缀上的（判定明细与证据）；都按键
+    取、不列举前缀，不需要列举对象的权限，也不需要 Lambda 上的任何权限。没有列举权限时取一个不存在的明细键得到的是拒绝访问而不是键
+    不存在，按缺读对象的权限报出，说法仍然属实。运行态读不出时与云端 status 同一句、以退出码 2 结束（`_Backend.unreadable_state`）。
+    runs 表上的几次读（头、整份运行定义里的头、运行态）得到 AWS 错误时是同一句，取 jobs 对象失败时是处置方的那一句（`_explain_definition`）。
     """
-    target = _cloud_target(args, runs_table=args.ddb_table, **_config_layers(args))
+    target = _cloud_target(args)
     if isinstance(target, int):
         return target
     skew_rc, _backend_version = _cloud_skew_gate(target)
@@ -3640,13 +3764,17 @@ def _explain_cloud(args) -> int:
             handle["s3"] = compose._make_s3_client(region=target.region, profile=target.profile)
         return compose.read_resource(uri, s3=handle["s3"])
 
+    backend = _Backend(cloud=target, report_dir=args.report_dir)
     try:
         run_store, result_store, _rp = compose.build_cloud_stores(
             table=target.runs_table, bucket=target.bucket, prefix=args.report_dir,
             region=target.region, profile=target.profile)
-        bad = _definition_header_gate(run_store, args.run_id)  # 先于运行态读（ADR 0037 决策 7）
+        bad, _header = _definition_header_gate(run_store, args.run_id, command="explain")  # 先于运行态读（ADR 0037 决策 7）
         if bad is not None:
             return bad
+        meta = _explain_definition(run_store, args.run_id, backend)  # 整份运行定义，取 jobs 对象（ADR 0042 决策四「数据来源」段）
+        if isinstance(meta, int):
+            return meta
         state = run_store.load_run_state(args.run_id)
     except ImportError as e:
         _progress(f"--backend cloud 需要 boto3：{e}")
@@ -3658,14 +3786,17 @@ def _explain_cloud(args) -> int:
         if not isinstance(e, UNREADABLE_RECORD_ERRORS):
             raise
         # 运行态解析不了：与云端 status 同一句（ADR 0054 决策八「以退出码 2 结束的」）
-        _progress(_Backend(cloud=target, report_dir=args.report_dir).unreadable_state(args.run_id, e))
+        _progress(backend.unreadable_state(args.run_id, e))
         return 2
     if state is None:
         _progress(_cloud_run_not_found(args.run_id))
         return 2
+    if meta is None:
+        _progress(_definition_missing_message(args.run_id, backend))
+        return 2
     def recover(scope_ids):
         # 云端的事件流在 events 表：按 run 与需要补取的 scope 点查（dynamodb:Query）。表名按 --prefix 推导、与部署侧同一命名真源
-        # （ADR 0033 两层命名），explain 不另收 --events-table（同 submit，见解析器处的注）。补取是附加视图：缺权限、表不可达、
+        # （ADR 0033「命名：资源名由一个前缀推出」一节），explain 不另收 --events-table（同 submit，见解析器处的注）。补取是附加视图：缺权限、表不可达、
         # 记录解析失败（worker 违约行）一律只归到 aborted_hint 的原因，与本机分支同一口径，不让 explain 因此失败
         try:
             log = compose.build_cloud_event_log(events_table=target.events_table, run_id=args.run_id, scope_ids=scope_ids,
@@ -3675,21 +3806,13 @@ def _explain_cloud(args) -> int:
             why = "不可达或缺读权限" if compose.is_botocore_error(e) else "记录读取或解析失败"
             return None, f"云端事件流记录读取失败（events 表 {target.events_table} {why}）：{e}"
 
-    try:
-        return _explain_emit(
-            args, state, result_store, read_bytes=read_bytes, recover=recover,
-            # 用已解析的 target.prefix（args.prefix 可能是 None，靠 env/默认兜底才成 prefix）；
-            # 刻意不带 --region/--profile，与 status 的 cloud 提示一致（也别把 profile 名打到终端）
-            wait_hint=_status_cmd(args.run_id, prefix=target.prefix, wait=True),
-        )
-    except Exception as e:
-        if not compose.is_botocore_error(e):
-            raise
-        # 证据读失败已在 _explain_read_evidence 内部吞成 evidence_missing，能到这里的是读判定明细本身失败（被点名的键不存在而没有
-        # 列举权限时也到这里，见文档串）
-        _progress(f"explain --backend cloud 读判定明细失败：需要读桶 {target.bucket} 里对象的权限；"
-                  f"--prefix/--report-dir/凭证/region 也一并核对。{e}")
-        return 2
+    # 读判定明细本身失败的说明在共用的后半段（`_Backend.detail_read_failure`）；证据读失败在 `_explain_read_evidence` 里归为 evidence_missing
+    return _explain_emit(
+        args, state, meta, result_store, backend=backend, read_bytes=read_bytes, recover=recover,
+        # 用已解析的 target.prefix（args.prefix 可能是 None，靠 env/默认兜底才成 prefix）；
+        # 刻意不带 --region/--profile，与 status 的 cloud 提示一致（也别把 profile 名打到终端）
+        wait_hint=_status_cmd(args.run_id, prefix=target.prefix, wait=True),
+    )
 
 
 def _definition_contract_message(e: DefinitionContractError) -> str:
@@ -4475,6 +4598,10 @@ def main(argv: list[str] | None = None) -> int:
     # run 缺少 features：配置文件给出云端后端时留给 _cmd_run 入口先指向 submit，其余情形在这里照参数解析的惯例报出、以退出码 2 结束。
     if args.command == "run" and not args.features and args.backend != "cloud":
         parser.run_parser.error("the following arguments are required: features")
+    # 云端的报告前缀与产物桶的保留前缀重叠：入参校验，先于任何云端读（ADR 0033「资源清单」3.）
+    bad = _reserved_report_prefix_gate(args)
+    if bad is not None:
+        return bad
 
     if args.command == "list-deterministic":
         return _cmd_list_deterministic(args)

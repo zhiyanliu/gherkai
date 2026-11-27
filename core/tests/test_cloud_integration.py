@@ -606,7 +606,7 @@ def test_store_without_jobs_objects_reports_missing_wiring_real(real_aws):
         bare.create_run(_sample_run(other).run_meta, RunState(run_id=other, status=Status.PENDING, jobs={}))
     with pytest.raises(RuntimeError, match="jobs_objects"):
         bare.load_run_meta(rid)
-    assert bare.peek_definition_header(rid) == (2, None)
+    assert bare.peek_definition_header(rid)[:2] == (2, None)
     assert bare.load_run_state(rid) is not None
     assert _snapshot_real(real_aws, other) == (None, None, {})
 

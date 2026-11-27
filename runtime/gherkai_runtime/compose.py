@@ -28,7 +28,8 @@ from pathlib import Path
 from gherkai_core.adapters.event_log.sqlite import DB_PATH_MAX_BYTES
 from gherkai_core.adapters.subprocess_engine import SubprocessEngine
 from gherkai_core.model import Job
-from gherkai_core.ports import Engine, ReportStore, ResultStore, RunStore
+from gherkai_core.ports import (Engine, ReportStore, ReportStoreWithPreflight, ResultStore, ResultStoreWithPreflight, RunStore,
+                                RunStoreWithPreflight)
 from gherkai_core.scope import FeatureSource
 from gherkai_core.serialize import instant_to_iso
 
@@ -76,10 +77,10 @@ def nova_act_timeout_s() -> int:
 
 
 # ============================================================================
-# 两层命名（ADR 0033）：`--prefix`（默认 gherkai-）批量决定所有名字类资源的默认名；单资源 override 给完整终值。
-# **单一事实源**：CDK 部署吃同一 prefix → CDK 建的名与 cli 推导的默认名一致，不漂移。覆盖时 prefix 自然不参与
-# （覆盖即直接给完整名，不走「拼默认名」路径，无特判）。prefix 自带分隔符、按原样拼接（分隔符由使用方负责，不带分隔符的
-# prefix 会与基名粘连）；这与 S3 key 前缀的做法相反——那里由组合根 `_normalize_prefix` 补 `/`（ADR 0016「单 S3 桶」条）。
+# 命名（ADR 0033「命名：资源名由一个前缀推出」一节）：`--prefix`（默认 gherkai-）决定所有名字类资源的名字，云端后端没有给单个资源
+# 另起名字的入口。**单一事实源**：CDK 部署吃同一 prefix，CDK 建的名与命令行一侧推出的名一致，不漂移。prefix 自带分隔符、按原样拼接
+# （分隔符由使用方负责，不带分隔符的 prefix 会与基名粘连）；这与 S3 key 前缀的做法相反——那里由组合根 `_normalize_prefix` 补 `/`
+# （ADR 0016「单 S3 桶」条）。
 # ============================================================================
 # 资源命名真源在 gherkai_runtime.names（零依赖，iac 与 Lambda 直接 import）；本模块一律经 _names 访问、**不设
 # re-export**：同一命名真源不该有两条 import 路径，包外消费者一律直接 import names。
@@ -902,7 +903,7 @@ def local_run_list_location(report_dir: str | Path) -> dict:
 
 
 def cloud_run_list_location(*, prefix: str, region: str | None, table: str) -> dict:
-    """云端后端的清单落点：`backend` 加部署前缀、解析后的 region 与 runs 表名（表名不区分来自选项、环境变量还是配置文件）。"""
+    """云端后端的清单落点：`backend` 加部署前缀、解析后的 region 与由前缀推出的 runs 表名。"""
     return {"backend": "cloud", "prefix": prefix, "region": region, "ddb_table": table}
 
 
@@ -930,6 +931,18 @@ def cloud_settle_location(*, prefix: str, region: str | None, table: str, bucket
 def _normalize_prefix(prefix: str) -> str:
     """S3 key 前缀分隔符规范化：非空且不以 / 结尾则补 /（否则 S3*Store 拼 f'{prefix}{run_id}' 生成粘连 key）。"""
     return prefix + "/" if prefix and not prefix.endswith("/") else prefix
+
+
+def reserved_prefix_of(report_prefix: str) -> str | None:
+    """云端的报告前缀落进的保留前缀（ADR 0033「资源清单」3.「报告前缀不与这两个保留前缀重叠」）：规范化之后（与报告前缀一致性比对、
+    S3 键拼接同一处 `_normalize_prefix`）等于某个保留前缀或落在它之下，返回那个保留前缀（不带末尾的 `/`，如 `definitions`）；不重叠
+    返回 None。只看字符串、不读 AWS：S3 的键不做路径解析，`definitionsX`、`/definitions`、`reports/../definitions` 都不在其内。
+    保留前缀取命名真源 `names.RESERVED_BUCKET_PREFIXES`。"""
+    normalized = _normalize_prefix(report_prefix)
+    for reserved in _names.RESERVED_BUCKET_PREFIXES:
+        if normalized.startswith(reserved):
+            return reserved.rstrip("/")
+    return None
 
 
 def events_db_path(report_dir: str | Path, run_id: str) -> Path:
@@ -1042,11 +1055,12 @@ def build_cloud_event_log(*, events_table: str, run_id: str, scope_ids: list[str
     return DdbEventLog(table, run_id, list(scope_ids))
 
 
-def local_result_store(root: str | Path) -> ResultStore:
+def local_result_store(root: str | Path) -> ResultStoreWithPreflight:
     """本机推进器用的判定存储：本机文件存储外面套保存失败的退避重试（ADR 0030 决定三「保存明细失败」条）。
 
     本机的装配入口只有这一个：前台 run、本机查询命令与处置方经 `build_local_stores`，后台推进进程经
-    `detached.assemble_local_run`，都调这里，推进器用的判定存储因此都带同一种重试。查询命令只读，读与探活原样转交给本机文件存储。
+    `detached.assemble_local_run`，都调这里，推进器用的判定存储因此都带同一种重试。查询命令只读，读与探活原样转交给本机文件存储；
+    探活不在端口上（`ports.Preflight`），返回值标的是端口加探活，前台 run 的落库服务要的就是它。
     云端的组合根（`build_cloud_stores`）不套：云端保存失败让这次调用失败，由流的重试或之后的触发再做。"""
     from gherkai_core.adapters.result_store.local import LocalResultStore
     from gherkai_core.adapters.result_store.retrying import RetryingResultStore
@@ -1071,7 +1085,8 @@ def build_local_stores(*, report_dir: str | Path, detached: bool = False,
     """本地文件三层 store + local artifacts descriptor（file:// 完整路径）。
 
     落 <report_dir>/<run_id>/：RunStore(run_meta+run_state) + ResultStore(jobs/，每次保存一个以标识命名的文件，用哪一份由运行态
-    点名) + ReportStore(index/manifest)。判定存储经 `local_result_store` 装配，带保存失败的退避重试。
+    点名) + ReportStore(index/manifest)。判定存储经 `local_result_store` 装配，带保存失败的退避重试。三个都另实现探活
+    （`ports.Preflight`，no-op），前台 run 交给 `RunPersistence`，它在建 run 之前调一次；云端的三个 adapter 不实现它（`build_cloud_stores`）。
 
     lock_holder 原样交给 `LocalRunStore`（ADR 0030 决定四「持锁的描述符交给注入的持有者」条）：建 run 之后持生命期锁的描述符交给
     它。推进这个 run 的进程传 `process_lock_holder()`；查询命令不传，它们拿到的 RunStore 调 `create_run` 即 RuntimeError，不能建 run。
@@ -1081,9 +1096,9 @@ def build_local_stores(*, report_dir: str | Path, detached: bool = False,
 
     root = Path(report_dir)
     # detached：submit 的组合根传 True，run_state.json 带标记（ADR 0034）
-    run_store: RunStore = LocalRunStore(root, detached=detached, lock_holder=lock_holder)
-    result_store: ResultStore = local_result_store(root)
-    report_store: ReportStore = LocalReportStore(root)
+    run_store: RunStoreWithPreflight = LocalRunStore(root, detached=detached, lock_holder=lock_holder)
+    result_store: ResultStoreWithPreflight = local_result_store(root)
+    report_store: ReportStoreWithPreflight = LocalReportStore(root)
 
     def make_artifacts(run_id: str, report_index) -> dict:
         # 落点走 local_artifact_locations 单点（status 终态打印同一份）；report_index 以 finalize 返回值为准：
@@ -1141,11 +1156,12 @@ def resolve_aws_identity(region: str | None, profile: str | None, *, config_regi
 
 @dataclass(frozen=True)
 class CloudTarget:
-    """一次 cloud 调用打到哪儿：prefix + 各资源终名 + region/profile（ADR 0033 两层命名 / 0016 决策 C）。
+    """一次 cloud 调用打到哪儿：prefix + 由它推出的各资源名 + region/profile（ADR 0033「命名：资源名由一个前缀推出」一节 /
+    0016 决策 C）。
 
     产品本体知识（`gherkai` 知道云资源，ADR 0016「演进」节）：入口前端只把已解析的 flag 值交进来，
-    「prefix 怎么推导默认名、哪个资源有 env 兜底、region 怎么落实成字符串」全在 `resolve_cloud_target`。
-    名字类字段一律是**终名**（已叠 prefix / 已被单资源 override 取代），消费者直接用、不再拼。
+    「prefix 怎样推出各资源名、region 怎么落实成字符串」全在 `resolve_cloud_target`。
+    名字类字段一律是完整的名字（已叠 prefix），消费者直接用、不再拼。
     """
 
     prefix: str
@@ -1167,18 +1183,15 @@ class CloudTarget:
 
 def resolve_cloud_target(
     *, prefix: str | None = None, region: str | None = None, profile: str | None = None,
-    runs_table: str | None = None, bucket: str | None = None,
-    config_prefix: str | None = None, config_runs_table: str | None = None, config_bucket: str | None = None,
-    config_region: str | None = None, config_profile: str | None = None,
+    config_prefix: str | None = None, config_region: str | None = None, config_profile: str | None = None,
 ) -> CloudTarget:
     """把入口前端已解析的 flag 值解析成 `CloudTarget`（纯字符串推导 + region 落实，不连 AWS）。
 
-    解析链逐资源不同、**有意非齐整**（保既有 CLI 行为，别为对称乱加 env 兜底）；配置文件层（ADR 0053 决策 2）一律排在
-    环境变量之后、默认名之前，由入口前端经 config_* 形参传入：
+    配置文件层（ADR 0053 决策 2）排在环境变量之后、默认值之前，由入口前端经 config_* 形参传入：
     - prefix：flag > `AWS_RESOURCE_PREFIX` > 配置文件 > `DEFAULT_PREFIX`；
-    - runs_table / bucket：flag > `AWS_DDB_TABLE` / `AWS_S3_BUCKET` > 配置文件 > prefix 默认名（历史 env 面）；
-    - events_table / cluster / 三 Lambda：只取 prefix 默认名，没有单资源覆盖、也没有 env 兜底（命令行不带这批参数，
-      推进器用的值由 IaC 注入它的环境变量，ADR 0016 决策 C）；
+    - 各资源名（runs 表、events 表、产物桶、cluster、三个 Lambda）：只由 prefix 推出。没有给单个资源另起名字的参数、环境变量或配置键
+      （ADR 0033「命名」一节；被拒方案是同一节末的「给表与桶单独起名的覆盖层」）：后端由 `deploy` 按一个前缀建全套，另指一张表或一个桶，
+      指到的不是这个前缀对应的后端。推进器用的值由 IaC 注入它的环境变量（ADR 0016 决策 C）；
     - profile / region：经 `resolve_aws_identity`（取值顺序见其 docstring；region 落实成具体字符串）。
     """
     region, profile = resolve_aws_identity(region, profile, config_region=config_region, config_profile=config_profile)
@@ -1189,11 +1202,9 @@ def resolve_cloud_target(
         prefix=prefix,
         region=region,
         profile=profile,
-        runs_table=(runs_table or os.environ.get("AWS_DDB_TABLE") or config_runs_table
-                    or _names.default_name(prefix, _names.BASE_RUNS_TABLE)),
+        runs_table=_names.default_name(prefix, _names.BASE_RUNS_TABLE),
         events_table=_names.default_name(prefix, _names.BASE_EVENTS_TABLE),
-        bucket=(bucket or os.environ.get("AWS_S3_BUCKET") or config_bucket
-                or _names.default_name(prefix, _names.BASE_BUCKET)),
+        bucket=_names.default_name(prefix, _names.BASE_BUCKET),
         cluster=_names.default_name(prefix, _names.BASE_CLUSTER),
         kicker_lambda=kicker_lambda,
         reconciler_lambda=reconciler_lambda,
@@ -1259,6 +1270,8 @@ def build_cloud_stores(*, table: str, bucket: str, prefix: str = "",
     # kicker 由 STATE 的新建触发，不看这个标记）；其余调用方（查询命令、推进器 Lambda、处置方）只读已存在的 run、不传
     if listing:
         check_run_list_index(ddb_table)
+    # 三个云端 adapter 只实现端口本身、不实现探活（`ports.Preflight`）：云端的资源检查是 submit 在建 run 之前另做的那一次
+    # （`preflight_cloud_resources`），不经 Store（ADR 0030 决定七、ADR 0033 preflight 节）
     run_store: RunStore = DynamoDBRunStore(ddb_table, jobs_objects=jobs_objects, detached=detached,
                                            list_index_name=_names.RUNS_STATUS_GROUP_GSI if listing else None)
     result_store: ResultStore = S3ResultStore(s3, bucket, pfx)
@@ -1305,19 +1318,49 @@ def check_run_list_index(ddb_table) -> None:
     raise RunListIndexUnavailable(template.format(table=ddb_table.name, index=index, status=status))
 
 
-def named_from_prefix(name: str, prefix: str, base: str) -> str:
-    """说明里「名字怎样拼出」的那半句（ADR 0033 preflight 节「不存在」条）：名字就是 prefix 加基名时给「用 --prefix='…' 拼出的」，
-    由单资源的选项或环境变量另给时为空串（那时名字不是由前缀拼出的）。"""
-    return f"用 --prefix={prefix!r} 拼出的" if name == _names.default_name(prefix, base) else ""
+# ---- 探测一项后端资源失败时给使用方的说法（ADR 0033 preflight 节「探测得到别的错误」与「不存在」两条）：资源不存在与读不到（拒绝
+# 访问、限流、网络）分开说。提交前检查的各项（两张表、cluster、task definition、三个 Lambda）、云端处置方读两个推进 Lambda、列举之前
+# 核对 runs 表上的索引，都经下面两个函数出句，说法只有这一套。资源名只由前缀推出（ADR 0033「命名」一节），所以每一句都点名前缀。----
+
+
+def resource_named_from_prefix(kind: str, name: str, prefix: str) -> str:
+    """「用 --prefix='…' 拼出的<资源种类> <名字>」：说明里点名一项资源与它的名字怎样拼出的那半句。资源种类以拉丁字母开头时与前面的
+    汉字隔一个空格。"""
+    sep = " " if kind[:1].isascii() else ""
+    return f"用 --prefix={prefix!r} 拼出的{sep}{kind} {name}"
+
+
+def missing_resource(kind: str, name: str, prefix: str, *, note: str | None = None) -> str:
+    """资源不存在时的一句：只陈述缺的是哪一项、名字怎样拼出，不断定原因（这个前缀下有没有部署后端，由云端命令开头的后端版本比对
+    报出，ADR 0033 preflight 节「先于本节的探测」条）。`note` 是这项资源的用途，括注在名字之后。"""
+    noted = f"（{note}）" if note else " "
+    return f"--backend cloud 的后端缺少一项资源：{resource_named_from_prefix(kind, name, prefix)}{noted}不存在。"
+
+
+def unreadable_resource(kind: str, name: str, prefix: str, error: BaseException, *, note: str | None = None) -> str:
+    """探测得到不存在之外的错误（拒绝访问、限流、网络）时的一句：带上原错误、说明读不到这项资源，不说成不存在。"""
+    sep = " " if kind[:1].isascii() else ""
+    noted = f"，{note}" if note else ""
+    return (f"--backend cloud 读不到{sep}{kind} {name}（用 --prefix={prefix!r} 拼出{noted}）：{error}。"
+            "请检查凭证、权限与 region 后重新执行。")
+
+
+def table_probe_failure(kind: str, table: str, prefix: str, error: BaseException) -> str:
+    """DescribeTable 得到 AWS 错误时的一句：`ResourceNotFoundException` 即表不存在，其余错误说读不到。"""
+    if _aws_error_code(error) == "ResourceNotFoundException":
+        return missing_resource(kind, table, prefix)
+    return unreadable_resource(kind, table, prefix, error)
+
+
+# 两张表在说明里的称呼
+RUNS_TABLE_KIND = "运行状态表"
+EVENTS_TABLE_KIND = "events 表"
 
 
 def runs_table_probe_failure(table: str, prefix: str, error: BaseException) -> str:
-    """列举之前核对 runs 表上的状态分组索引（`check_run_list_index` 的 DescribeTable）得到 AWS 错误时给使用方的一句（ADR 0033 preflight
-    节「不存在」与「探测得到别的错误」两条，`list-runs` 与不给 run 标识的 `settle-runs` 同一句）：表不存在时只陈述缺的是哪一项、名字
-    怎样拼出；别的错误（拒绝访问、限流、网络）带上原错误、说明读不到它，不说成不存在。"""
-    if _aws_error_code(error) == "ResourceNotFoundException":
-        return f"--backend cloud 的后端缺少一项资源：{named_from_prefix(table, prefix, _names.BASE_RUNS_TABLE)}运行状态表 {table} 不存在。"
-    return f"--backend cloud 读不到运行状态表 {table}：{error}。请检查凭证、权限与 region 后重新执行。"
+    """列举之前核对 runs 表上的状态分组索引（`check_run_list_index` 的 DescribeTable）得到 AWS 错误时给使用方的一句（`list-runs` 与
+    不给 run 标识的 `settle-runs` 同一句），与提交前检查探这张表时同一句。"""
+    return table_probe_failure(RUNS_TABLE_KIND, table, prefix, error)
 
 
 def build_cloud_run_list_store(*, table: str, region: str | None = None, profile: str | None = None,
@@ -1747,17 +1790,22 @@ def _listed_as_active(ecs, family: str, revision_arn: str) -> bool:
 
     `familyPrefix` 是前缀匹配，按完整 ARN 逐字比较即可排除同前缀的其它 family。列举失败原样抛出。
     """
+    return revision_arn in _active_revision_arns(ecs, family)
+
+
+def _active_revision_arns(ecs, family: str):
+    """`ListTaskDefinitions(familyPrefix=family, status=ACTIVE)` 逐页给出的 revision ARN（`familyPrefix` 是前缀匹配，同前缀的其它
+    family 的 revision 也在其中，由调用方按 ARN 排除）。按需翻页：调用方找到要的那一个即停止迭代，后面的页不再请求。列举失败原样抛出。"""
     token = None
     while True:
         kwargs = {"familyPrefix": family, "status": "ACTIVE"}
         if token:
             kwargs["nextToken"] = token
         resp = ecs.list_task_definitions(**kwargs)
-        if revision_arn in (resp.get("taskDefinitionArns") or []):
-            return True
+        yield from resp.get("taskDefinitionArns") or []
         token = resp.get("nextToken")
         if not token:
-            return False
+            return
 
 
 def _ssm_get(ssm, path: str) -> str | None:
@@ -1955,22 +2003,24 @@ FARGATE_STOP_TIMEOUT_MAX_S = 120
 
 
 def preflight_cloud_resources(
-    *, prefix: str, runs_table: str, events_table: str, bucket: str, cluster: str,
+    *, prefix: str, runs_table: str, events_table: str, cluster: str,
     task_defs: list[str] | None = None, lambda_fns: list[str] | None = None,
     report_dir: str | None = None, declared_max_concurrency: int | None = None, on_warn=None,
-    region=None, profile=None, ecs=None, s3=None, ddb=None, lam=None,
+    region=None, profile=None, ecs=None, ddb=None, lam=None,
 ) -> str | None:
-    """fail-fast 探 cloud 资源存在性（ADR 0033 preflight 条）——用已解析 prefix 拼出的名去探，不存在返回一句
-    **点名 prefix** 的错误串（调用方据此以退出码 2 结束），全在返回 None。别运行到一半才因资源缺失而失败；错误要能指向「prefix 配错 /
-    CDK 没部署」。
+    """fail-fast 探 cloud 资源存在性（ADR 0033 preflight 节）——用已解析 prefix 拼出的名去探，探测不过返回一句**点名 prefix** 的说明
+    （调用方据此以退出码 2 结束），全在返回 None。别运行到一半才因资源缺失而失败。调用方先比云端后端接口版本（`check_backend_skew`）：
+    这个前缀下没有部署后端在那一步报出，这里不再断定原因。
 
-    云端后端只有 `submit`，它建 run、交后端推进，故 runs 表 + events 表 + cluster + 桶 + `task_defs`（本 run 用到引擎的
-    task-def）恒探，`runs_table` 必给（ADR 0033「preflight fail-fast」节「preflight 探哪些资源」条）；`lambda_fns` 是
-    事件驱动链三 Lambda（kicker/reconciler/exit-observer），任一缺则提交成功而 run 不按正常的链推进，挡在提交前。
-    调用方是 `submit` 与 `doctor`，两者都传 `lambda_fns`。句柄可注入（测试）；未注入惰性建。探法全只读：DDB DescribeTable、
-    S3 HeadBucket、ECS DescribeClusters/DescribeTaskDefinition、Lambda GetFunction。
-    表、桶、cluster 与 task-def 的任一 botocore 异常都翻成「资源 X 不存在——是 --prefix 配错、还是后端未部署（`gherkai deploy`）？」；
-    Lambda 按 `lambda_probe_failure` 分出不存在与读不到（与云端处置方读同一批函数时同一句）。
+    云端后端只有 `submit`，它建 run、交后端推进，故 runs 表 + events 表 + cluster + `task_defs`（本 run 用到引擎的 task-def）恒探，
+    `runs_table` 必给（ADR 0033「preflight fail-fast」节「preflight 探哪些资源」条）；`lambda_fns` 是事件驱动链三 Lambda
+    （kicker/reconciler/exit-observer），任一缺则提交成功而 run 不按正常的链推进，挡在提交前。调用方是 `submit` 与 `doctor`，两者都传
+    `lambda_fns`。句柄可注入（测试）；未注入惰性建。探法全只读：DDB DescribeTable、ECS DescribeClusters/DescribeTaskDefinition（描述
+    报 `ClientException` 时另有一次 ListTaskDefinitions，见 `_task_def_probe_failure`）、Lambda GetFunction。
+    **不探测产物桶**（同一条）：普通桶的 HeadBucket 要的授权动作是 `s3:ListBucket`，按最小权限授予的提交者不带这一项，会在探测这一步被
+    拒；表与桶的名字由同一个前缀推出，前缀对时桶名就是这个后端的桶，桶这一侧的问题由第一次读写对象的那一步报出、点名桶。
+    每一项都把「不存在」与「读不到」（拒绝访问、限流、网络）分开说（`missing_resource`、`unreadable_resource`，与云端处置方读两个推进
+    Lambda、列举之前核对索引同一套说法）。
 
     **`report_dir` 非 None 时另比对「推进器的产物前缀」一致性**（存在性之外的唯一语义探针，ADR 0033 preflight 条）：
     detached 云端后端的产物前缀有**两个独立来源**——提交侧 `--report-dir`（提交一侧不在它之下写对象，使用者与查询命令按它找这个
@@ -1992,36 +2042,31 @@ def preflight_cloud_resources(
 
     sess = boto3.session.Session(profile_name=profile, region_name=region)
     ddb = ddb or sess.client("dynamodb")
-    s3 = s3 or sess.client("s3")
     ecs = ecs or sess.client("ecs")
 
-    def _hint(resource_desc: str) -> str:
-        return (f"--backend cloud 资源缺失：{resource_desc}（用 --prefix={prefix!r} 拼出）不存在——"
-                f"是 --prefix 配错、还是后端未部署（gherkai deploy）到本 region/账户？")
-
-    try:
-        ddb.describe_table(TableName=runs_table)
-    except (ClientError, BotoCoreError):
-        return _hint(f"DynamoDB 表 {runs_table}")
-    try:
-        ddb.describe_table(TableName=events_table)
-    except (ClientError, BotoCoreError):
-        return _hint(f"DynamoDB 表 {events_table}")
-    try:
-        s3.head_bucket(Bucket=bucket)
-    except (ClientError, BotoCoreError):
-        return _hint(f"S3 桶 {bucket}")
+    for kind, table in ((RUNS_TABLE_KIND, runs_table), (EVENTS_TABLE_KIND, events_table)):
+        try:
+            ddb.describe_table(TableName=table)
+        except (ClientError, BotoCoreError) as e:
+            return table_probe_failure(kind, table, prefix, e)
     try:
         resp = ecs.describe_clusters(clusters=[cluster])
-        if not resp.get("clusters") or resp["clusters"][0].get("status") != "ACTIVE":
-            return _hint(f"ECS cluster {cluster}")
-    except (ClientError, BotoCoreError):
-        return _hint(f"ECS cluster {cluster}")
+    except (ClientError, BotoCoreError) as e:
+        return unreadable_resource(_CLUSTER_KIND, cluster, prefix, e)
+    found = resp.get("clusters") or []
+    # 不存在的 cluster 不抛错：DescribeClusters 把它放进 failures（原因 MISSING）、clusters 为空；已删除的 cluster 仍描述得出、状态为
+    # INACTIVE，同样按不存在说
+    status = found[0].get("status") if found else None
+    if status in (None, "INACTIVE"):
+        return missing_resource(_CLUSTER_KIND, cluster, prefix)
+    if status != "ACTIVE":
+        return (f"--backend cloud 的后端有一项资源不能使用：{resource_named_from_prefix(_CLUSTER_KIND, cluster, prefix)}"
+                f" 的状态是 {status}，不是 ACTIVE。请部署方核对这个 cluster。")
     for td in task_defs or []:  # 按本 run 实际用到的引擎探（不探全注册表——没用到的引擎缺 task-def 不该拦）
         try:
             ecs.describe_task_definition(taskDefinition=td)
-        except (ClientError, BotoCoreError):
-            return _hint(f"ECS task definition {td}")
+        except (ClientError, BotoCoreError) as e:
+            return _task_def_probe_failure(ecs, td, prefix, e)
     if lambda_fns:
         lam = lam or sess.client("lambda")
         # 读 REPORT_DIR / MAX_CONCURRENCY 的只有两个推进器（前者拼 Result/Report/artifact/job-in 前缀，
@@ -2069,15 +2114,42 @@ def advancer_lambdas(prefix: str) -> list[str]:
             _names.default_name(prefix, _names.BASE_RECONCILER_LAMBDA)]
 
 
+_CLUSTER_KIND = "ECS cluster"
+_TASK_DEF_KIND = "ECS task definition"
+_LAMBDA_KIND = "Lambda 函数"
+_LAMBDA_NOTE = "云端后台运行依赖它"
+
+
+def _task_def_probe_failure(ecs, family: str, prefix: str, error: BaseException) -> str:
+    """按 family 描述 task definition 失败时的一句。`ClientException` 泛指请求本身有问题（ECS 的说明里也包括调用方对动作或资源没有
+    权限），单凭错误码分不出 family 没有 ACTIVE revision 与其它客户端错误，所以与 ADR 0038「运行时与 preflight」节「缺失的判定口径」
+    同一判据：这时列举这个 family 的 ACTIVE revision，列举成功而一个都没有即按不存在说；列举得到 revision 时按原错误说读不到；列举本身
+    失败时带上列举的错误说读不到。其余错误（访问被拒、限流、网络）含义明确，不发列举、说读不到。"""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    if _aws_error_code(error) != "ClientException":
+        return unreadable_resource(_TASK_DEF_KIND, family, prefix, error)
+    try:
+        listed = _family_listed_as_active(ecs, family)
+    except (ClientError, BotoCoreError) as e:
+        return unreadable_resource(_TASK_DEF_KIND, family, prefix, e)
+    if listed:
+        return unreadable_resource(_TASK_DEF_KIND, family, prefix, error)
+    return missing_resource(_TASK_DEF_KIND, family, prefix)
+
+
+def _family_listed_as_active(ecs, family: str) -> bool:
+    """这个 family 有没有列得出的 ACTIVE revision：按 ARN 里的 family 逐字比较，排除前缀匹配带进来的同前缀的其它 family。列举失败
+    原样抛出。"""
+    return any(_task_def_family_of(arn) == family for arn in _active_revision_arns(ecs, family))
+
+
 def lambda_probe_failure(function: str, prefix: str, error: BaseException) -> str:
-    """读一个后端 Lambda 函数（`lambda:GetFunction`）失败时给使用方的一句（ADR 0033 preflight 节「不存在」与「探测得到别的错误」两条）：
-    函数不存在时只陈述缺的是哪一项、名字怎样由前缀拼出，不断定原因；得到别的错误（拒绝访问、限流、网络）时带上原错误、说明读不到它，
-    不说成不存在。`submit` 的提交前检查与云端两个处置入口的报告前缀比对共用这一句。"""
+    """读一个后端 Lambda 函数（`lambda:GetFunction`）失败时给使用方的一句：`ResourceNotFoundException` 即函数不存在，其余错误说读不到。
+    `submit` 的提交前检查与云端两个处置入口的报告前缀比对共用这一句。"""
     if _aws_error_code(error) == "ResourceNotFoundException":
-        return (f"--backend cloud 的后端缺少一项资源：用 --prefix={prefix!r} 拼出的 Lambda 函数 {function}"
-                "（云端后台运行依赖它）不存在。")
-    return (f"--backend cloud 读不到 Lambda 函数 {function}（用 --prefix={prefix!r} 拼出，云端后台运行依赖它）：{error}。"
-            "请检查凭证、权限与 region 后重新执行。")
+        return missing_resource(_LAMBDA_KIND, function, prefix, note=_LAMBDA_NOTE)
+    return unreadable_resource(_LAMBDA_KIND, function, prefix, error, note=_LAMBDA_NOTE)
 
 
 def report_prefix_mismatch(*, report_dir: str, function: str, configuration: Mapping) -> str | None:

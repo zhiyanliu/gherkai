@@ -110,7 +110,7 @@
 
 ## `gherkai status <run_id> --json`
 
-顶层由两部分组成：RunState（控制面运行态）与附加的 `artifacts`：
+顶层由三部分组成：RunState（控制面运行态）、附加的 `deadline_at`（取自提交记录）与附加的 `artifacts`：
 
 | 键 | 类型 | 含义 |
 |---|---|---|
@@ -121,6 +121,7 @@
 | `claim_count` | int | 这个 run 上 job 已被成功认领的次数（诊断用）；恒有，建 run 时为 0，每成功认领一个 job 加一 |
 | `message` | string \| 省略 | run 级说明：这个 run 在还有 job 没有结果时为什么结束，没有时省略。取值有三类：余下的 job 不再启动的原因，与 `run --json` 顶层的 `message` 同一组句子（「已超过允许运行的时间」由前台 `run` 写下，也由 `submit` 提交的 run 在后台推进到期时写下；fail-fast 与中断的两句只来自前台 `run`）；run 由 `settle-runs` 或 `status --wait` 记为已结束时写下的原因，「执行这个 run 的 gherkai 进程已退出（已记为已结束）」（只在本机后端）或「已超过允许运行的时间（已记为已结束）」（两个后端；云端后端在允许运行的时间之后再过 5 分钟仍没有结束时自己记下的也是这一句），这时执行中的 job 记 `aborted`、没有启动的记 `skipped`，`jobs[].message` 是对应的那一句；`submit` 提交的 run 在后台读到不能执行的提交记录（结构版本不是后端认的、提交记录不完整、缺 worker 镜像版本）时写下的原因，这时 run 级为 `error`，还没有结束的 job 都记 `error`，`jobs[].message` 是同一句。job 级原因看 `jobs[].message` 与 `explain --json` |
 | `jobs[]` | array | `scope_id`、`status`（含 `pending` / `running` 前置态）、`session_id`（未建立会话时为 null，键恒在）、`claimed_at`（被认领的时刻：前台 `run` 在起 worker 之前认领，`submit` 提交的 run 在后台推进时认领；job 墙钟预算的起算点；未认领时**省略**）、`message`（没有判定明细的 job 在 run 结束时写下的说明，如「这个 run 已超过允许运行的时间，job 没有启动」；没有时**省略**，其余 job 的原因看 `explain --json`）、`result_id`（这个 job 的判定明细的标识：job 由执行结果结束时，写下它的终态的同一次写记下所用的那一份判定明细；没有判定明细的 job 与还没有结束的 job **省略**。读明细用 `explain --json`，不按它拼文件路径） |
+| `deadline_at` | ISO 8601 \| 省略 | 这个 run 允许运行到的时刻（UTC），取自提交记录，与 `run --json` 的 `run_meta.deadline_at`、`list-runs --json` 每项的 `deadline_at` 同一值；提交记录读不到或其中没有这一项时省略。不另给是否已超过的键：拿它与当前时刻比较，晚于它再过 5 分钟仍没有结束的 run 可以用 `settle-runs` 或 `status --wait` 记为已结束 |
 | `artifacts` | object | 与 `run` 同键（`run_meta` / `run_state` / `jobs_dir` / `report_index`）；是**约定落点**，不论 run 是否结束都给出，不表示落点上已有内容：报告在 run 结束之后才生成，结束之后也可能一直没有（例如报告写入失败，或 run 已记为结束、报告还没生成时中断）；判定明细在每个 job 得出结果时写入，前台 `run` 与 `submit` 提交的 run 相同，run 还没结束时已结束的 job 即已有；没有启动的 job，以及这个 run 被结束时还没有结果的 job，没有判定明细 |
 
 以退出码 2 结束时 stdout 没有输出，原因在 stderr。`status --wait --json` 把这个 run 记为已结束时（见 `message`，两个后端相同），文档照常给出，stderr 不另说明（报告没有生成时 stderr 有一句原因）；记为已结束之后显示不了、以退出码 2 结束而没有文档时，stderr 那一句说明里写明本命令已把它记为已结束。
@@ -133,7 +134,7 @@
 |---|---|---|
 | `backend` | `local` / `cloud` | 所查的后端，恒有 |
 | `report_dir` | string | 仅本机后端：所查的报告落点目录（各层取值解析后的绝对路径；目录不存在时同样给出） |
-| `prefix` / `region` / `ddb_table` | string | 仅云端后端：所查部署的资源名前缀、region 与运行状态表名（都是解析后的值，不区分来自选项、环境变量还是配置文件）。不带 profile（它只决定用哪份凭证），不带云端的报告前缀（清单不读报告） |
+| `prefix` / `region` / `ddb_table` | string | 仅云端后端：所查部署的资源名前缀、region 与运行状态表名（前缀与 region 是各层取值解析后的值，不区分来自选项、环境变量还是配置文件；表名由前缀推出）。不带 profile（它只决定用哪份凭证），不带云端的报告前缀（清单不读报告） |
 | `cli_version` | string \| null | 恒有：执行这次清单的 gherkai 版本，取不到时为 null。与 `runs[]` 各项的 `cli_version` 比较，可知哪些 run 由当前版本写出；为 null 时无从比较，没有哪一项算当前版本写出 |
 | `runs[]` | array | 每个 run 一项，见下 |
 
@@ -146,6 +147,7 @@
 | `started_at` / `ended_at` | ISO 8601 \| 省略 | 无值时省略 |
 | `message` | string \| 省略 | 含义同 `status --json` 的 `message`，无值时省略 |
 | `job_counts` | object | 按 job 状态计数，形如 `{"passed": 2, "failed": 1}`：键取 job 级状态值 `pending` / `running` / `passed` / `failed` / `error` / `skipped` / `aborted`，只含出现的状态，缺的状态按 0 读。逐个 job 的状态用 `status --json` 的 `jobs[]` 取（形状不同，所以键名不复用） |
+| `deadline_at` | ISO 8601 \| 省略 | 这个 run 允许运行到的时刻（UTC），取自提交记录，与 `run --json` 的 `run_meta.deadline_at` 同一值；提交记录读不到、由别的记录格式写出或其中没有这一项时省略。不另给是否已超过的键：拿它与当前时刻比较，晚于它再过 5 分钟仍没有结束的 run 可以用 `settle-runs` 或 `status --wait` 记为已结束 |
 | `detached` | bool | 运行态读得出的项恒有：true 表示这个 run 由 `submit` 提交，false 表示由前台 `run` 执行。只作描述，不参与任何判断：执行它的进程已不在的未结束 run，不论这一项取什么，都由 `settle-runs` 或 `status --wait` 以同一种方式记为已结束 |
 | `cli_version` | string \| null | 恒有：写出这个 run 的 gherkai 版本，读不到（提交记录不存在、其中没有版本或内容无法解析）时为 null。不为 null 且与顶层 `cli_version` 相同，即由当前版本写出 |
 | `unreadable` | `true` \| 省略 | 只在这个 run 的运行态无法解析时出现（可能由其它版本写出）。这样的项只含 `run_id`、`unreadable` 与 `cli_version`，其余键省略；它没有可用的状态，不参与 `--status` 过滤与 `--limit` 截取，找到即列出。用 `gherkai status <run_id>` 查看 |
@@ -162,7 +164,7 @@
 | `report_dir` | string | 本机后端：所查的报告目录（各层取值解析后的绝对路径；目录不存在时同样给出），与 `list-runs --json` 的 `report_dir` 同一取法。云端后端：这条命令写报告所用的报告前缀，写成 `s3://<产物桶>/<报告前缀>/`；两个后端里它都是记为已结束之后报告写到的位置 |
 | `prefix` | string | 只在云端后端出现：部署前缀，与 `list-runs --json` 同一取法 |
 | `region` | string \| null | 只在云端后端出现：解析后的 region，与 `list-runs --json` 同一取法 |
-| `ddb_table` | string | 只在云端后端出现：运行状态表名，与 `list-runs --json` 同一取法 |
+| `ddb_table` | string | 只在云端后端出现：运行状态表名（由前缀推出），与 `list-runs --json` 同一取法 |
 | `dry_run` | bool | 恒有：这次是否只判断、不改动 |
 | `runs[]` | array | 处理过的 run，按 run_id 降序，每个 run 一项，见下；处理期间被删去的 run 不出现 |
 | `staging_dirs[]` | array \| 省略 | 只在本机后端、不给 run_id 时出现：清理暂存目录的结果，按名字升序，见下；报告目录不存在时为空数组。云端后端没有暂存目录，恒不带这一项 |
@@ -189,16 +191,16 @@
 ## `gherkai explain <run_id> [<scope_id>] --json`
 
 step 级证据视图：判定树（**骨架是提交时的 job 定义**）与每个 AI step 的机读证据（设备目标上另含判为 failed / error 的确定性与导航 step，其 `acts` 为空数组）。**不表判定**：退出码只有 `0`
-（渲染成功，即使全部 step 没有证据、判定明细尚未落地）与 `2`（参数错 / run 或 scope 不存在 / 运行状态记录点名的那一份判定明细读不到 / 云端不可用）；
+（渲染成功，即使全部 step 没有证据、判定明细尚未落地）与 `2`（参数错 / run 或 scope 不存在 / 运行状态记录读不出 / 运行状态记录点名的那一份判定明细读不到 / 提交记录不存在、读不到其中的 job 列表或形态不对（含运行状态记录里已结束的 job 在其中找不到）/ 云端不可用）；
 表判定的退出码由 `run` 或 `status --wait` 给出。`--json` 下 stdout 只有这一个文档，「run 仍在运行」这类提示一律不输出（机读侧从顶层 `status` 读运行态）。
 
 | 键 | 类型 | 含义 |
 |---|---|---|
 | `run_id` | string | |
-| `status` | 同 `status` 一节：`pending` / `running` / `passed` / `failed` / `error` / `aborted` | run 级运行态；未到终态时文档只含已落地的 job |
-| `scopes[]` | array | 不给 `scope_id` 时每个有判定明细的 job 一项（由执行结果结束、运行状态记录点名了判定明细的 job），见下；没有判定明细的 job 不列出，它的状态与说明给出它的 `scope_id` 来看（见下），或看 `status --json` 的 `jobs[]`。指定 `--scenario` / `--step` 时**无一命中的 scope 整条不出现**（不产生空条目），此时条数可更少 |
+| `status` | 同 `status` 一节：`pending` / `running` / `passed` / `failed` / `error` / `aborted` | run 级运行态；未到终态时文档只含已结束的 job（有没有判定明细都在） |
+| `scopes[]` | array | 不给 `scope_id` 时每个已结束的 job 一项，按 `scope_id` 排序，见下；给了时只有那一个。指定 `--scenario` / `--step` 时**无一命中的 scope 整条不出现**（不产生空条目），此时条数可更少 |
 
-给了 `scope_id`、这个 run 已结束、而这个 job 已结束却没有判定明细（没有启动，或这个 run 被结束时它还没有结果）时，`scopes[]` 只有这一项，只带 `scope_id`、`status` 与 `message` 三个键，状态与说明取自运行状态记录（没有说明时 `message` 为 null），退出码为 0；形状与 `run --json` 的 `jobs[]` 里没有判定明细的项相同。run 未结束时，点名的 job 已结束即照常给出它的判定明细（判定明细在每个 job 得出结果时写入）；还没有结束的 job 没有判定明细，按判定明细尚未落地处理（`scopes[]` 为空，退出码为 0）。
+各 job 的 `status` 都取自运行状态记录，与 `status --json` 的 `jobs[].status` 一致；有判定明细的 job，scenario、step、归因与说明取自判定明细。已结束而没有判定明细的 job（没有启动，或这个 run 被结束时它还没有结果）与有判定明细的 job 形状相同：`scenarios[]` 按提交时的 job 定义列出，没有补取到的 step 都是 `record_missing: true`；`status`、`message` 与 `session_id` 取自运行状态记录（没有说明时 `message` 为 null），`engine` 取自 job 定义，`error_type` 为 null，`report_refs[]` 为空数组，`has_step_records` 为 false；被中止的（`aborted`）从事件流补取已执行 step 的记录（见下 `recovered_steps`）；设备目标的两个计量键为 0，`sessions[]` 为空数组。没有启动过的 job 不补取，`aborted_hint` 为 null。run 未结束时，点名的 job 已结束即照常给出它的判定明细（判定明细在每个 job 得出结果时写入）；还没有结束的 job 没有判定明细，按判定明细尚未落地处理（`scopes[]` 为空，退出码为 0）。读这个 run 的提交记录失败（云端后端下读不到其中的 job 列表，例如凭证缺 `definitions/` 前缀上的读对象权限）时以退出码 `2` 结束，stdout 为空，不输出只含部分 job 的文档。
 
 `scopes[]` 每项包含 `scope_id`、`engine`、`status`、`error_type`、`message`、`session_id`、`sessions[]`（出现条件与形状同 `run --json`）与 `device_observed_s` / `device_observed_missing`（仅设备目标，形状同 `run --json`）、`console_url`（仅当 `session_id` 是 Device Farm 远程访问会话的 ARN 时出现：控制台里该会话页面的链接，录像与日志在那里看）、`report_refs[]`（形状同 `run --json`，
 原样取自判定明细中的指针，不做解析；设备目标另有 `kind=device_session`，指向这个 scope 的设备诊断文件 `device-session.json`（能力探测结论、所用会话与设备、换台记录与各阶段时刻），只给链接、不解析）、`scenarios[]`，另加：
@@ -206,7 +208,7 @@ step 级证据视图：判定树（**骨架是提交时的 job 定义**）与每
 | 键 | 类型 | 含义 |
 |---|---|---|
 | `aborted_hint` | string \| null | 非 null 表示该 job 终态是 `aborted` 或 `error`、骨架里有无记录的 step，而本工具**没能**从事件流补取它们的记录（后半句写明原因：这个 run 没有事件流记录、事件流里没有这个 job 的记录（云端 events 表只保留 7 天，或 worker 在发出任何事件前就被中止）、本机事件库读取失败、云端 events 表读不到或缺权限、记录解析失败）。补取成功时为 null，补到的 step 见 `steps[].record_source`。不应据此判断终态，终态见同层 `status` |
-| `recovered_steps` | int | 这个 job 从事件流补取到的 step 数（按整个 job 统计，不随 `--scenario` / `--step` 筛选变化；筛后文档里 `record_source` 为 `events` 的 step 可能少于它）；为 0 且 `has_step_records` 为 false 时文本形态才指去看 worker 日志 |
+| `recovered_steps` | int | 这个 job 从事件流补取到的 step 数（按整个 job 统计，不随 `--scenario` / `--step` 筛选变化；筛后文档里 `record_source` 为 `events` 的 step 可能少于它）；为 0 且 `has_step_records` 为 false 时文本形态才指去看 worker 日志（只对启动过 worker 的 job，即 `status --json` 里带 `claimed_at` 的） |
 | `has_step_records` | bool | 该 job 在判定明细里是否有任何 step 记录（按整个 job 统计，不随 `--scenario` / `--step` 筛选变化；含本工具在 scope 级 error 后补记的 skipped 记录）；false 表示判定只有 job 级一层 |
 
 `scenarios[]` 每项包含 `scenario_id`、`name`、`status`（**null 表示这条 scenario 没有判定记录**：worker 被外部中止时，未执行完的 scenario 不进入判定明细）、`unfinished`（bool：true 表示这条 scenario 没有判定记录也没有 `scenario_done`，但事件流里有它已执行 step 的记录、已补进 `steps[]`（给了 `--step` 筛选时只出现被筛到的那一步）；判定明细缺这条 scenario 而事件流里有 `scenario_done` 时，`status` 取事件流里的判定、`unfinished` 为 false，其 step 的 `record_source` 仍为 `events`）、`steps[]`：

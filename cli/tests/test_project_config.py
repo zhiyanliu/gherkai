@@ -27,7 +27,7 @@ PER_CALL = {"--scope", "--tags", "--scenario", "--step", "--json", "--quiet", "-
             "--fail-fast", "--no-report", "--engine", "--status", "--limit", "--config", "--dry-run"}
 COMMON = {"--default-engine", "--assertion-votes", "--max-concurrency", "--default-job-timeout", "--grace", "--expose-local",
           "--tunnel", "--report-dir", "--steps-dir", "--backend", "--region", "--profile"}
-CLOUD = {"--prefix", "--ddb-table", "--s3-bucket", "--worker-variant"}
+CLOUD = {"--prefix", "--worker-variant"}
 DEVICE = {"--android-device-arn": ("devices.android", "arn"), "--ios-device-arn": ("devices.ios", "arn"),
           "--device-farm-project-arn": ("devices", "project-arn"), "--app-bucket": ("devices", "app-bucket")}
 
@@ -68,7 +68,7 @@ def test_every_long_option_is_classified_and_the_derived_key_sets_match():
                                         "settle-runs")
     # settle-runs 的定位参数与 status 同名、同样读配置文件（ADR 0054 决策八）：--dry-run 是按次选择型、不进配置文件
     flags = {s for a in settings.subparser(parser, "settle-runs")._actions for s in a.option_strings if s.startswith("--")}
-    assert flags - {"--help"} == {"--config", "--backend", "--report-dir", "--dry-run", "--json", "--prefix", "--ddb-table",
+    assert flags - {"--help"} == {"--config", "--backend", "--report-dir", "--dry-run", "--json", "--prefix",
                                   "--region", "--profile"}
     assert "--max-concurrency" not in {s for a in settings.subparser(parser, "status")._actions for s in a.option_strings}
     for name in settings.CONFIG_COMMANDS:
@@ -78,6 +78,14 @@ def test_every_long_option_is_classified_and_the_derived_key_sets_match():
     keys = settings.configurable_keys(parser)
     assert keys["common"] == {f[2:] for f in COMMON}
     assert keys["cloud"] == {f[2:] for f in CLOUD}
+    # 反方向（ADR 0053 决策 6「恰好等于」）：名单里没有对应选项的残留条目同样照出——按次选择型与设备映射表的每一项都至少在一个读配置的
+    # 命令上存在，settings 里的排除名单与测试里的逐项相同，有环境变量层的项都在推出的接受集里
+    everywhere = {s for name in settings.CONFIG_COMMANDS for a in settings.subparser(parser, name)._actions
+                  for s in a.option_strings if s.startswith("--")}
+    assert not (PER_CALL | set(DEVICE)) - everywhere, sorted((PER_CALL | set(DEVICE)) - everywhere)
+    assert {"--" + d.replace("_", "-") for d in settings.PER_CALL_OPTIONS} == PER_CALL
+    assert settings.CLOUD_OPTIONS == {f[2:].replace("-", "_") for f in CLOUD}
+    assert {d.replace("_", "-") for d in settings.ENV_LAYER_OPTIONS} <= keys["common"] | keys["cloud"]
     assert {f[2:].replace("-", "_") for f in DEVICE} == set(settings.DEVICE_OPTIONS)
     assert {"--" + d.replace("_", "-"): v for d, v in settings.DEVICE_OPTIONS.items()} == DEVICE
     # [devices] 的键表直接对照 ADR 0053 决策 3（没有对应选项的键由此守）
@@ -194,7 +202,8 @@ def test_config_numbers_keep_native_types_and_reasons_are_product_language():
     p = m._build_parser()
 
     def conv(dest, raw):
-        return settings.convert_config_value(settings.find_option_action(p, dest), raw, section="common", key=dest.replace("_", "-"), path="x.toml")
+        action = next(a for name in settings.CONFIG_COMMANDS for a in settings.option_actions(p, name) if a.dest == dest)
+        return settings.convert_config_value(action, raw, section="common", key=dest.replace("_", "-"), path="x.toml")
 
     assert conv("grace", 30) == 30.0 and conv("default_job_timeout", 600) == 600.0 and conv("max_concurrency", 3) == 3
     received = []
@@ -324,7 +333,7 @@ def test_config_backend_cloud_makes_run_exit_2_and_leaves_cloud_submit_unblocked
     from test_backend_cloud import _patch_cloud_handles
 
     monkeypatch.chdir(tmp_path)
-    for var in ("AWS_DDB_TABLE", "AWS_S3_BUCKET", "AWS_RESOURCE_PREFIX"):
+    for var in ("AWS_RESOURCE_PREFIX",):
         monkeypatch.delenv(var, raising=False)
     cfg = _toml(tmp_path, "[common]\nbackend = 'cloud'\ngrace = 300\n")
     record: list = []
@@ -678,15 +687,12 @@ APP_FEATURE_TWO_SCOPES = ("Feature: F\n  @scope:a @device:android @app:wiki\n  S
 
 
 class _UploadS3:
-    """假 S3 client：对象不存在（404）→ 记录 upload_file 入参；可让首次上传失败。也顶替云端三件套的 client（head_bucket / put_object 空操作）。"""
+    """假 S3 client：对象不存在（404）→ 记录 upload_file 入参；可让首次上传失败。也顶替云端三件套的 client（put_object 空操作）。"""
 
     def __init__(self, *, upload_error: Exception | None = None):
         self.uploads: list = []
         self.puts: list[dict] = []
         self._upload_error = upload_error
-
-    def head_bucket(self, **kw):
-        return {}
 
     def put_object(self, **kw):  # 提交记录的 jobs 对象（定义前缀下）
         self.puts.append(kw)
@@ -839,12 +845,12 @@ def test_cloud_submit_puts_installer_in_artifacts_bucket_with_tag(tmp_path, monk
 
 # ---- 复核处置：配置层对没有对应选项的命令同样生效、doctor 只给 --prefix、消息按来源指路、次序 ----
 
-def test_cloud_resource_names_from_config_reach_commands_without_the_flag(tmp_path, monkeypatch):
-    """[cloud] ddb-table / s3-bucket 与 [common] region / profile 对没有对应选项的命令同样生效（explain 没有 --s3-bucket、doctor 两个
-    资源名选项都没有）：同一份文件不能让 submit 写一个桶、explain 去另一个桶读。"""
+def test_cloud_config_reaches_every_cloud_command_and_resource_names_follow_the_prefix(tmp_path, monkeypatch):
+    """[cloud] prefix 与 [common] region / profile 对各云端命令同样生效，表名与桶名只由 prefix 推出（ADR 0033「命名」一节）：同一份
+    文件让 submit 与 status、explain、doctor 落到同一个后端。"""
     monkeypatch.chdir(tmp_path)
-    _toml(tmp_path, "[common]\nbackend = 'cloud'\nregion = 'eu-west-1'\nprofile = 'team'\n[cloud]\nprefix = 'p-'\nddb-table = 'team-runs'\ns3-bucket = 'team-artifacts'\n")
-    for v in ("AWS_RESOURCE_PREFIX", "AWS_DDB_TABLE", "AWS_S3_BUCKET", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE"):
+    _toml(tmp_path, "[common]\nbackend = 'cloud'\nregion = 'eu-west-1'\nprofile = 'team'\n[cloud]\nprefix = 'p-'\n")
+    for v in ("AWS_RESOURCE_PREFIX", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE"):
         monkeypatch.delenv(v, raising=False)
     monkeypatch.setattr(compose, "resolve_region", lambda r, p, **kw: r or kw.get("config_region"))  # 不摸 profile config
     seen: list = []
@@ -856,7 +862,7 @@ def test_cloud_resource_names_from_config_reach_commands_without_the_flag(tmp_pa
     monkeypatch.setattr(m, "_cloud_skew_gate", gate)
     assert m.main(["status", "r"]) == 2
     assert m.main(["explain", "r"]) == 2
-    assert seen == [("p-", "team-runs", "team-artifacts", "eu-west-1", "team")] * 2
+    assert seen == [("p-", "p-runs", "p-artifacts", "eu-west-1", "team")] * 2
     captured: dict = {}
 
     def spy(**kw):
@@ -867,8 +873,19 @@ def test_cloud_resource_names_from_config_reach_commands_without_the_flag(tmp_pa
     _fake_locator(monkeypatch)
     _no_provider(monkeypatch)
     assert m.main(["doctor", "--json", "--prefix", "stage-"]) == 2
-    assert (captured["config_runs_table"], captured["config_bucket"], captured["config_region"], captured["config_profile"]) == \
-        ("team-runs", "team-artifacts", "eu-west-1", "team")
+    assert captured == {"prefix": "stage-", "region": None, "profile": None, "config_prefix": "p-",
+                        "config_region": "eu-west-1", "config_profile": "team"}
+
+
+@pytest.mark.parametrize("key", ["ddb-table", "s3-bucket"])
+def test_retired_per_resource_keys_are_unknown_in_the_cloud_section(tmp_path, monkeypatch, capsys, key):
+    """[cloud] 没有给单个资源另起名字的键（ADR 0033「命名」一节）：写了即按未知键以退出码 2 结束、点名文件、节与键（ADR 0053 决策 3），
+    不静默忽略。"""
+    monkeypatch.chdir(tmp_path)
+    _toml(tmp_path, f"[common]\nbackend = 'cloud'\n[cloud]\n{key} = 'x'\n")
+    assert m.main(["status", "r"]) == 2
+    err = capsys.readouterr().err
+    assert key in err and "[cloud]" in err and "gherkai.toml" in err
 
 
 def test_doctor_with_prefix_only_treats_report_dir_as_key_prefix_and_applies_cloud_section(tmp_path, monkeypatch):
@@ -1027,18 +1044,18 @@ def test_local_background_advancer_uses_the_handed_over_device_and_app_values(tm
 
 def test_cloud_tunnel_daemon_reads_the_run_with_the_values_submit_resolved(tmp_path, monkeypatch, capsys,
                                                                            inline_children):
-    """云端的隧道守护进程同样不读配置文件（ADR 0053 决策 1）：配置文件给的 runs 表、region 与 profile 由 submit 解析后经标准输入交来；
+    """云端的隧道守护进程同样不读配置文件（ADR 0053 决策 1）：配置文件给的 prefix（由它推出 runs 表）、region 与 profile 由 submit 解析后经标准输入交来；
     守护进程在另一个工作目录（那里的 gherkai.toml 写着别的值）里照这三个值打开 runs 表、读这个 run 的状态，读到终态即关闭会话。"""
     import threading
 
     from test_backend_cloud import ORIGIN, _install_fake_tunnel, _patch_cloud_handles
 
     monkeypatch.chdir(tmp_path)
-    _toml(tmp_path, "[common]\nregion = 'eu-west-1'\nprofile = 'team'\n[cloud]\nddb-table = 'team-runs'\n")
+    _toml(tmp_path, "[common]\nregion = 'eu-west-1'\nprofile = 'team'\n[cloud]\nprefix = 'team-'\n")
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    _toml(elsewhere, "[common]\nregion = 'sa-east-1'\nprofile = 'other'\n[cloud]\nddb-table = 'other-runs'\n")
-    for v in ("AWS_RESOURCE_PREFIX", "AWS_DDB_TABLE", "AWS_S3_BUCKET", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE"):
+    _toml(elsewhere, "[common]\nregion = 'sa-east-1'\nprofile = 'other'\n[cloud]\nprefix = 'other-'\n")
+    for v in ("AWS_RESOURCE_PREFIX", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE"):
         monkeypatch.delenv(v, raising=False)
     _patch_cloud_handles(monkeypatch, [])
     service = _install_fake_tunnel(monkeypatch)

@@ -705,7 +705,7 @@ def _named(t: Template, resource_type: str, name_key: str) -> set[str]:
 
 
 def test_prefix_switches_whole_set():
-    # 两层命名核心：-c prefix=prod- 切整套名，container 名仍不带 prefix。
+    # 命名的核心（ADR 0033「命名：资源名由一个前缀推出」一节）：-c prefix=prod- 切整套名，container 名仍不带 prefix。
     t = _template(prefix="prod-")
     t.has_resource_properties("AWS::DynamoDB::Table", {"TableName": "prod-runs"})
     t.has_resource_properties("AWS::DynamoDB::Table", {"TableName": "prod-events"})

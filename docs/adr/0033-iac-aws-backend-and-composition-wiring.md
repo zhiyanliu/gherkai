@@ -94,7 +94,7 @@ Fargate awsvpc 模式要 VPC 的 subnet/sg。**VPC 从哪来是部署决策、�
 
 **目标**：别跑到一半才因「表/cluster/task-def/Lambda 不存在」炸；启动即探、报错点名缺的资源与所用的 prefix（这个前缀下没有部署后端由开头的数据版本比对报出，见下「先于本节的探测」条；桶不探测，桶有错时在哪一步报出，见下「preflight 探哪些资源」条）。
 
-**决策：云端 `submit` 在建 run 之前另做一次资源 preflight**（`compose.preflight_cloud_resources`，探测不过以退出码 2 结束；它与本机 `RunPersistence.begin` 里（`create_run` 之前）的 Store 探活是两回事，云端 Store adapter 的 `preflight()` 不参与，见 [0030](./0030-realtime-persistence-seam.md) 决定七），**不引入 SSM 存 prefix**。
+**决策：云端 `submit` 在建 run 之前另做一次资源 preflight**（`compose.preflight_cloud_resources`，探测不过以退出码 2 结束；它与本机 `RunPersistence.begin` 里（`create_run` 之前）的 Store 探活是两回事，云端 Store adapter 不实现探活（`ports.Preflight` 只由本机 store 实现），见 [0030](./0030-realtime-persistence-seam.md) 决定七），**不引入 SSM 存 prefix**。
 
 - **先于本节的探测**：云端命令开头第一件事是比云端后端接口版本（读这个前缀下的数据版本参数，[0037](./0037-distribution-and-packaging.md) 决策 7）；不读 AWS 的入参校验在它之前（「资源清单」3. 里报告前缀与保留前缀的检查）。这个前缀与区域下没有部署后端时在那一步以读不到数据版本结束，说明里点名参数的路径（含前缀）与区域，不先报资源不存在；接口版本不同时也在那一步结束，不探本节的资源。
 - cli 用**已解析的 prefix** 拼出 cloud 资源名，启动时探存在性（`DescribeTable`/`DescribeClusters`/`DescribeTaskDefinition`，`submit` 另有 `GetFunction`）。

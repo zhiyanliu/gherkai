@@ -75,7 +75,7 @@ def cloud(monkeypatch):
     for k, v in {"AWS_ACCESS_KEY_ID": "testing", "AWS_SECRET_ACCESS_KEY": "testing", "AWS_SESSION_TOKEN": "testing",
                  "AWS_DEFAULT_REGION": "us-east-1"}.items():
         monkeypatch.setenv(k, v)
-    for k in ("AWS_ENDPOINT_URL", "AWS_DDB_TABLE", "AWS_S3_BUCKET", "AWS_RESOURCE_PREFIX", "AWS_PROFILE"):
+    for k in ("AWS_ENDPOINT_URL", "AWS_RESOURCE_PREFIX", "AWS_PROFILE"):
         monkeypatch.delenv(k, raising=False)
     with mock_aws():
         ddb = boto3.resource("dynamodb", region_name="us-east-1")
@@ -600,12 +600,11 @@ def test_cloud_settle_runs_listing_not_read_in_full_says_runs_were_not_read(clou
     assert cloud.writer.load_run_state(R5).status is Status.RUNNING
 
 
-@pytest.mark.parametrize("named_by", ["prefix", "ddb-table"])
-def test_cloud_record_failure_on_a_missing_table_names_it_and_how_its_name_was_made(named_by, cloud, capsys):
-    """运行状态表不存在（GetItem 得到 ResourceNotFoundException）：类别是表或索引不存在，说出缺的表；名字由 --prefix 拼出时说怎样拼出，
-    由 --ddb-table 给出时不说由前缀拼出。不断定原因，也不说检查凭证或网络。settle-runs 与等待中的 status --wait 同一句怎么办。"""
-    args = ["--prefix", "other-"] if named_by == "prefix" else ["--ddb-table", "other-runs"]
-    where = "用 --prefix='other-' 拼出的运行状态表 other-runs 不存在" if named_by == "prefix" else "运行状态表 other-runs 不存在"
+def test_cloud_record_failure_on_a_missing_table_names_it_and_how_its_name_was_made(cloud, capsys):
+    """运行状态表不存在（GetItem 得到 ResourceNotFoundException）：类别是表或索引不存在，说出缺的表与它的名字怎样由 --prefix 拼出（名字
+    只由前缀推出，ADR 0033「命名」一节）。不断定原因，也不说检查凭证或网络。settle-runs 与等待中的 status --wait 同一句怎么办。"""
+    args = ["--prefix", "other-"]
+    where = "用 --prefix='other-' 拼出的运行状态表 other-runs 不存在"
     rc, out, err = _main(capsys, "settle-runs", R5, *CLOUD, *args)
     assert (rc, out) == (2, "")
     assert _one_line(err).endswith(f"没有改动任何记录；{where}。")
@@ -780,6 +779,112 @@ def test_cloud_status_wait_jobs_object_that_cannot_be_fetched_is_a_record_failur
     rc, out, err = _main(capsys, "status", R5, *CLOUD, "--wait")
     assert (rc, out, err.splitlines()) == (2, "", [expected])
     assert cloud.item(R5) == before
+
+
+def test_cloud_explain_reads_the_jobs_object_and_lists_the_jobs_a_settle_ended(cloud, capsys, monkeypatch):
+    """`explain --backend cloud` 经生产的 DynamoDBRunStore 读整份运行定义，按头里的地址对 `definitions/` 下的 jobs 对象发一次 GetObject
+    （ADR 0042 决策四「数据来源」段）：settle-runs 结束的 run 里 a（执行中、记 aborted）与 b（没有启动、记 skipped）都没有判定明细，
+    以 job 定义为骨架列出，状态与说明取运行态。b 没有认领时刻：不补取，文本不指去看 worker 日志。"""
+    from gherkai_core.model import JobState
+
+    cloud.run(R5, PAST)
+    # a 在执行中记下过会话标识：被处置记为 aborted 之后，骨架里的会话标识取运行态
+    assert cloud.writer.update_job_state(R5, JobState("a", Status.RUNNING, session_id="sess-a",
+                                                      claimed_at=instant_to_iso(NOW))) is True
+    assert _main(capsys, "settle-runs", R5, *CLOUD)[0] == 0
+    key = cloud.jobs_key(R5)
+    gets: list[str] = []
+    real_client = compose._make_s3_client
+
+    def recording_client(*, region, profile):
+        client = real_client(region=region, profile=profile)
+        real_get = client.get_object
+
+        def get_object(**kw):
+            gets.append(kw["Key"])
+            return real_get(**kw)
+
+        client.get_object = get_object
+        return client
+
+    monkeypatch.setattr(compose, "_make_s3_client", recording_client)
+    rc, out, err = _main(capsys, "explain", R5, *CLOUD, "--json")
+    assert rc == 0 and err == "" and gets == [key] and key.startswith(names.DEFINITIONS_PREFIX)
+    a, b = json.loads(out)["scopes"]
+    ending = RUN_ENDINGS["settle-past-deadline"]
+    assert (a["scope_id"], a["status"], a["message"], a["engine"]) == ("a", "aborted", ending.aborted_message, "midscene")
+    assert (b["scope_id"], b["status"], b["message"], b["aborted_hint"]) == ("b", "skipped", ending.skipped_message, None)
+    assert (a["session_id"], b["session_id"]) == ("sess-a", None)
+    assert [st["record_missing"] for sc in (a, b) for scen in sc["scenarios"] for st in scen["steps"]] == [True, True]
+    assert a["aborted_hint"] is not None  # 认领过的 a 要补取；这个后端没有 events 表，原因写进这一项
+    rc, out, err = _main(capsys, "explain", R5, *CLOUD)
+    part_a, part_b = out.split("scope b ")
+    assert rc == 0 and "诊断细节见 worker 日志" in part_a and "诊断细节见 worker 日志" not in part_b
+    assert "scope a  engine=midscene  status=aborted  session=sess-a" in part_a and "session=" not in part_b
+
+
+def test_cloud_explain_exits_2_when_the_run_state_is_there_and_the_submission_record_is_not(cloud, capsys):
+    """运行态在而提交记录（META 条目）已不在：读不到任何 job 定义，explain 以退出码 2 结束、stdout 为空，不显示半份结果；说明给出只查看
+    这个 run 的 status 整条命令，带云端的定位参数（ADR 0042 决策四「数据来源」段）。"""
+    cloud.run(R5, PAST)
+    assert _main(capsys, "settle-runs", R5, *CLOUD)[0] == 0
+    cloud.table.delete_item(Key={"run_id": R5, "item_type": "META"})
+    assert cloud.item(R5) is not None  # 运行态仍在
+    for flags in ((), ("--json",)):
+        rc, out, err = _main(capsys, "explain", R5, *CLOUD, *flags)
+        assert (rc, out) == (2, ""), flags
+        assert err.splitlines() == [f"run {R5} 的提交记录不存在，读不到它的 job 定义，本命令不能显示它；"
+                                    f"只查看它现在的状态可用 gherkai status {R5} --backend cloud --prefix {PREFIX}。"], flags
+
+
+@pytest.mark.parametrize("read", ["peek_definition_header", "read_head", "load_run_state"])
+def test_cloud_explain_says_the_same_thing_about_an_aws_error_on_any_read_of_the_runs_table(read, cloud, capsys, monkeypatch):
+    """explain 在 runs 表上的几次读（只取头、读整份运行定义时读头、读运行态）得到同一种 AWS 错误：都以退出码 2 结束、同一句说明，不随
+    出错的是哪一次读而变；取 jobs 对象失败另是处置方的那一句（见上一条）。"""
+    from botocore.exceptions import ClientError
+
+    from gherkai_core.adapters.run_store.ddb import DynamoDBRunStore
+
+    cloud.run(R5, PAST)
+
+    def denied(self, run_id):
+        raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "denied"}}, "GetItem")
+
+    monkeypatch.setattr(DynamoDBRunStore, read, denied)
+    rc, out, err = _main(capsys, "explain", R5, *CLOUD, "--json")
+    assert (rc, out) == (2, "") and err.splitlines() == [
+        "explain --backend cloud 云端不可达（表/凭证/region）：An error occurred (AccessDeniedException) when calling the GetItem "
+        "operation: denied"]
+
+
+@pytest.mark.parametrize("how", ["denied", "deleted"])
+def test_cloud_explain_exits_2_without_the_jobs_object(how, cloud, capsys, monkeypatch):
+    """取不到 jobs 对象（得到拒绝访问，或键已被删去而得到「键不存在」）：explain 以退出码 2 结束、stdout 为空，不显示半份结果；说明与
+    处置方取不到它时同一句的原错误与怎么办，不随部署方授没授列举权限而变（ADR 0030 决定六「jobs 对象取不到时」一项）。"""
+    from botocore.exceptions import ClientError
+
+    cloud.run(R5, PAST)
+    assert _main(capsys, "settle-runs", R5, *CLOUD)[0] == 0
+    key = cloud.jobs_key(R5)
+    if how == "deleted":
+        cloud.s3.delete_object(Bucket=BUCKET, Key=key)
+    else:
+        real_client = compose._make_s3_client
+
+        def denied_client(*, region, profile):
+            client = real_client(region=region, profile=profile)
+
+            def get_object(**kw):
+                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Access Denied"}}, "GetObject")
+
+            client.get_object = get_object
+            return client
+
+        monkeypatch.setattr(compose, "_make_s3_client", denied_client)
+    rc, out, err = _main(capsys, "explain", R5, *CLOUD, "--json")
+    assert (rc, out) == (2, "") and err.splitlines() == [
+        f"读取 run {R5} 的记录失败：取不到这个 run 的提交记录里的 job 列表（s3://{BUCKET}/{key}）。本命令不能显示它；"
+        "请检查凭证、权限与 region 后重新执行；权限无误时，可能是这个 run 的提交记录已不完整。"]
 
 
 @pytest.mark.parametrize("deleted", ["the-whole-run", "only-the-jobs-object"])

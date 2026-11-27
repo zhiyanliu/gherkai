@@ -8,17 +8,17 @@ gherkai 的项目配置文件、环境变量与跨命令选项清单如下：每
 
 | 位置 | 谁读它 | 怎么设 |
 |---|---|---|
-| 本机 CLI 进程 | `gherkai run` / `plan` / `submit` / `status` / `list-runs` / `explain` / `doctor` / `list-engines` / `list-deterministic` 本身 | 在运行命令的 shell 里 export |
+| 本机 CLI 进程 | `gherkai run` / `plan` / `submit` / `status` / `list-runs` / `settle-runs` / `explain` / `doctor` / `list-engines` / `list-deterministic` 本身 | 在运行命令的 shell 里 export |
 | 本机 worker 进程 | 本机后端（`--backend local`）下由 CLI 起的引擎 worker。`plan`、`list-deterministic`、`doctor` 也各起一次本机 worker 读它的确定性 step 信息（`doctor` 还读它自报的模型与测试目标），与 `--backend` 无关 | 同上 |
 | 云端 worker 容器 | 云端后端（`--backend cloud`）下在 Fargate 上运行的 worker | 把变量写进 worker 镜像 variant 的 `ENV`，再用 `gherkai deploy push-worker` 推送并注册（见 [`cloud-backend.md`](./cloud-backend.md)） |
-| 部署机 | `gherkai deploy` / `destroy` / `push-worker` / `list-workers` | 在运行部署命令的 shell 里 export |
-| 项目配置文件 `gherkai.toml` | `gherkai run` / `plan` / `submit` / `status` / `list-runs` / `explain` / `doctor` / `list-deterministic` 本身；worker、云端后端与部署命令都不读 | 放在运行命令的当前目录，或用 `--config` / `GHERKAI_CONFIG` 指定；见下文「项目配置文件」 |
+| 部署机 | `gherkai deploy` / `destroy` / `push-worker` / `list-workers` / `delete-worker` | 在运行部署命令的 shell 里 export |
+| 项目配置文件 `gherkai.toml` | `gherkai run` / `plan` / `submit` / `status` / `list-runs` / `settle-runs` / `explain` / `doctor` / `list-deterministic` 本身；worker、云端后端与部署命令都不读 | 放在运行命令的当前目录，或用 `--config` / `GHERKAI_CONFIG` 指定；见下文「项目配置文件」 |
 
 值怎么从你设的地方到真正读它的进程：
 
 ![环境变量从你设的地方流到本机 CLI 进程、它起的子进程与云端 worker 容器，四类边分别是继承、由 gherkai 注入、被选项覆盖、不传](../diagrams/configuration-env-inheritance.svg)
 
-图注：你在 shell 里 export 的值由本机 CLI 进程继承，再传给它起的子进程；图里的「CLI 起的子进程」既指本机 worker 进程，也指部署时起的 cdk 子进程——两者都从 CLI 原样继承环境，也都会被 gherkai 注入的变量和解析后的选项值改写。云端 worker 容器不继承你的 shell，它的环境是 worker 镜像 `ENV` 里的值加上起这个任务的那一方注入的值。**继承**指原样拿到上一级的值；**被覆盖**指起子进程时用解析后的选项值改写同名变量；**不传**指值到不了对面，要生效就设在对面；**由 gherkai 注入**指由启动这个进程的一方写入，优先于继承来的值（含镜像 `ENV` 里的同名项），清单见下文「由 gherkai 注入的环境变量」。部署命令（`deploy` / `destroy` / `push-worker` / `list-workers`）本身也是本机 CLI 进程，只是通常在另一台机器上运行，上表把那台机器单列为「部署机」。云端任务由后端起：云端后端只有 `submit --backend cloud` 一种执行方式，提交之后由后端拉起 worker 任务并注入它的环境。哪个变量设在哪里生效，见下面各表的「在哪里设」栏。项目配置文件不是环境变量：它只被本机 CLI 进程读取、解析成具体值后随提交记录走，不出现在这张图上。
+图注：你在 shell 里 export 的值由本机 CLI 进程继承，再传给它起的子进程；图里的「CLI 起的子进程」既指本机 worker 进程，也指部署时起的 cdk 子进程——两者都从 CLI 原样继承环境，也都会被 gherkai 注入的变量和解析后的选项值改写。云端 worker 容器不继承你的 shell，它的环境是 worker 镜像 `ENV` 里的值加上起这个任务的那一方注入的值。**继承**指原样拿到上一级的值；**被覆盖**指起子进程时用解析后的选项值改写同名变量；**不传**指值到不了对面，要生效就设在对面；**由 gherkai 注入**指由启动这个进程的一方写入，优先于继承来的值（含镜像 `ENV` 里的同名项），清单见下文「由 gherkai 注入的环境变量」。部署命令（`deploy` / `destroy` / `push-worker` / `list-workers` / `delete-worker`）本身也是本机 CLI 进程，只是通常在另一台机器上运行，上表把那台机器单列为「部署机」。云端任务由后端起：云端后端只有 `submit --backend cloud` 一种执行方式，提交之后由后端拉起 worker 任务并注入它的环境。哪个变量设在哪里生效，见下面各表的「在哪里设」栏。项目配置文件不是环境变量：它只被本机 CLI 进程读取、解析成具体值后随提交记录走，不出现在这张图上。
 
 ## 项目配置文件
 
@@ -66,8 +66,8 @@ ios     = { file = "build/Wikipedia.ipa", bundle-id = "org.wikimedia.wikipedia" 
 | `[common]` | `region`、`profile` | `run`、`submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor` |
 | `[common]` | `expose-local` | `run`、`plan`、`submit` |
 | `[common]` | `tunnel`、`grace` | `tunnel`：`run`、`submit`；`grace`：`run` |
-| `[cloud]` | `prefix`、`ddb-table` | `submit`、`status`、`list-runs`、`settle-runs`、`explain`（`prefix` 也在 `doctor`） |
-| `[cloud]` | `s3-bucket`、`worker-variant` | `submit` |
+| `[cloud]` | `prefix` | `submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor` |
+| `[cloud]` | `worker-variant` | `submit` |
 
 **只影响本次调用的选项不进配置文件**：`--scope`、`--tags`、`--scenario`、`--step`、`--json`、`--quiet`、`--wait`、`--all`、`--full`、`--fail-fast`、`--no-report`、`--dry-run`、`list-deterministic` 的 `--engine`、`list-runs` 的 `--status` 与 `--limit`、`--config` 本身与位置参数。写进文件会让某次调用的范围、输出或中止方式在不显眼处改变。不认识的节或键以退出码 2 结束并点名文件、节与键，不静默忽略。
 
@@ -122,8 +122,6 @@ gherkai doctor
 | `AWS_DEFAULT_REGION` | 备用的 region 变量，`AWS_REGION` 没设时用它 | 无 | 同上 |
 | `AWS_PROFILE` | 用哪个 AWS profile，`--profile` 没给时用它 | 无（走 AWS 默认凭证链） | 同上 |
 | `AWS_RESOURCE_PREFIX` | 云端资源名前缀，`--prefix` 没给时用它 | `gherkai-` | 同上 |
-| `AWS_DDB_TABLE` | 运行状态表名，`--ddb-table` 没给时用它 | `<prefix>runs` | 本机 CLI 进程 |
-| `AWS_S3_BUCKET` | 产物 S3 桶名，`--s3-bucket` 没给时用它 | `<prefix>artifacts` | 本机 CLI 进程 |
 
 region 依次取 `--region`、`AWS_REGION`、`AWS_DEFAULT_REGION`、配置文件 `[common]` 的 `region`、profile 配置里的 region，排在前面的优先。五处都没有时 gherkai 不补一个默认 region，缺 region 的后果与处置见 [`getting-started.md`](./getting-started.md)。云端 worker 的 region 由起任务的那一方以 `AWS_REGION` 注入，不用写进 variant 镜像。
 
@@ -191,8 +189,8 @@ region 依次取 `--region`、`AWS_REGION`、`AWS_DEFAULT_REGION`、配置文件
 | 选项 | 出现在 | 跨命令差异 |
 |---|---|---|
 | `--backend {local,cloud}` | `run`、`submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor` | 默认 `local`。`run` 只在本机后端执行：给出 `cloud`（命令行上或配置文件里）时以退出码 2 结束，云端后端用 `submit --backend cloud`。查一个 run 的 `status` / `explain`、列 run 的 `list-runs`、处理 run 的 `settle-runs` 要给与产生 run 的 `run` 或 `submit` 相同的值 |
-| `--prefix P` | `submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor`、`deploy`、`destroy`、`deploy push-worker`、`deploy list-workers` | 在 `submit` / `status` / `list-runs` / `settle-runs` / `explain` / `doctor` 上只对云端后端起作用，部署命令用它给资源命名；两侧的值须一致。部署侧的前缀至多 47 个字符，见 [`cloud-backend.md`](./cloud-backend.md)「deploy 与 destroy 的选项」。多环境切换（`prod-` / `stage-`）用它 |
-| `--report-dir DIR` | `run`、`submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor` | `status` / `explain` / `settle-runs` 要给与 `submit` 相同的值才找得到这个 run，本机后端的 `list-runs` 同样据它定位；云端后端的 `list-runs` 不用它，给了也忽略。本机后端下解析之后的路径不超过 470 字节、每一层名字在所在文件系统允许的长度之内，否则这些命令以退出码 2 结束（见 [`running-and-results.md`](./running-and-results.md)「本机后端的报告目录」）；输出里的报告目录与提示里给出的整条命令带的 `--report-dir` 都是解析之后的绝对路径，换了工作目录照抄仍指向同一处。`submit --backend cloud` 下这个值还须与后端所用的报告前缀一致，不一致在提交前即被拒；云端的 `status --wait` 与 `settle-runs` 在把未结束的 run 记为已结束或开始等待之前同样比对，不一致即以退出码 2 结束 |
+| `--prefix P` | `submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor`、`deploy`、`destroy`、`deploy push-worker`、`deploy list-workers`、`deploy delete-worker` | 在 `submit` / `status` / `list-runs` / `settle-runs` / `explain` / `doctor` 上只对云端后端起作用，部署命令用它给资源命名；两侧的值须一致。部署侧的前缀至多 47 个字符，见 [`cloud-backend.md`](./cloud-backend.md)「deploy 与 destroy 的选项」。多环境切换（`prod-` / `stage-`）用它 |
+| `--report-dir DIR` | `run`、`submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor` | `status` / `explain` / `settle-runs` 要给与 `submit` 相同的值才找得到这个 run，本机后端的 `list-runs` 同样据它定位；云端后端的 `list-runs` 不用它，给了也忽略。本机后端下解析之后的路径不超过 470 字节、每一层名字在所在文件系统允许的长度之内，否则这些命令以退出码 2 结束（见 [`running-and-results.md`](./running-and-results.md)「本机后端的报告目录」）；输出里的报告目录与提示里给出的整条命令带的 `--report-dir` 都是解析之后的绝对路径，换了工作目录照抄仍指向同一处。`submit --backend cloud` 下这个值还须与后端所用的报告前缀一致，不一致在提交前即被拒；云端的 `status --wait` 与 `settle-runs` 在把未结束的 run 记为已结束或开始等待之前同样比对，不一致即以退出码 2 结束。云端后端下它是产物桶内的键前缀，不能等于 `definitions` 或 `apps`、也不能落在它们之下（这两个前缀存放提交记录与安装包）：`submit`、`status`、`explain`、`settle-runs`、`doctor` 在开始时、读任何云端资源之前即以退出码 2 结束，云端的 `list-runs` 不用它 |
 | `--steps-dir DIR` | `run`、`plan`、`submit`、`doctor`、`list-deterministic` | 五个命令上同义；云端后端不生效（云端 worker 的 step 构建在镜像里） |
 | `--default-engine {midscene,novaact}` | `run`、`plan`、`submit` | 三个命令上同义 |
 | `--scope ID`、`--tags TAG[,TAG...]`、`--scenario SEL` | `run`、`plan`、`submit`；`--scenario` 也在 `explain` 上 | 前三个命令上同义，都是选这个 run 里哪些 scenario 要运行；`explain --scenario` 选的是看哪些 scenario 的证据，选择器写法与它们同一套 |
@@ -205,20 +203,15 @@ region 依次取 `--region`、`AWS_REGION`、`AWS_DEFAULT_REGION`、配置文件
 | `--grace S` | `run` | `run` 只在本机后端执行，用它给本机 worker 留收尾时间。云端的停止宽限在部署时由 `gherkai deploy --stop-timeout` 定，写在 gherkai.toml 里的 `grace` 在 `submit --backend cloud` 下只提示一句、不生效 |
 | `--json` | `run`、`plan`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor`、`list-engines`、`list-deterministic`、`deploy list-workers` | 每个命令输出各自的 JSON 文档；`submit` 没有这个选项，它的输出本来就只有一个 `run_id` |
 | `--quiet` | `run` | 只影响进度输出与本机 worker 日志的落点 |
-| `--region R`、`--profile P` | `run`、`submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor`、`deploy`、`destroy`、`deploy push-worker`、`deploy list-workers` | 优先于同义的环境变量（解析链见上）。云端 worker 只收 region，凭证用它自己的任务角色 |
+| `--region R`、`--profile P` | `run`、`submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor`、`deploy`、`destroy`、`deploy push-worker`、`deploy list-workers`、`deploy delete-worker` | 优先于同义的环境变量（解析链见上）。云端 worker 只收 region，凭证用它自己的任务角色 |
 | `--config FILE` | `run`、`plan`、`submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor`、`list-deterministic` | 九个命令上同义：项目配置文件的路径，见上文「项目配置文件」 |
 | `--android-device-arn ARN`、`--ios-device-arn ARN` | `run`、`plan`、`submit` | 三个命令上同义：该平台的设备 scope 用哪台设备。`plan` 上只用于标注，不连任何 AWS 服务 |
 | `--device-farm-project-arn ARN`、`--app-bucket NAME` | `run`、`submit` | 只对本机后端起作用：远程访问会话所属的 Device Farm 项目，与放安装包的 S3 桶；云端后端用部署时建立的项目与产物桶，给了只提示一句 |
 
 `--json` 输出里有哪些字段、字段怎么用，入口在 [`running-and-results.md`](./running-and-results.md)。
 
-## 云端资源名的单项覆盖
+## 云端资源名由前缀推出
 
-下面这些选项只在 `--backend cloud` 下起作用，用来单独覆盖某一个资源名。一般只用 `--prefix`；这些单项覆盖用于资源名不按前缀约定的部署。
+云端后端的每一个资源名都由 `--prefix`（不给时 `gherkai-`）加上固定的后缀拼出：运行状态表 `<prefix>runs`、events 表 `<prefix>events`、产物桶 `<prefix>artifacts`、集群 `<prefix>cluster` 等。没有给单个资源另起名字的选项、环境变量或配置键：后端由 `gherkai deploy` 按一个前缀建出全套资源，一个前缀、一个 region 与凭证所属的账户就确定了一个后端，命令读写与检查的资源都属于它。要切换到另一套后端（如 `prod-` 与 `stage-`），换 `--prefix`。
 
-| 选项 | 出现在 | 不给时用什么 | 环境变量 |
-|---|---|---|---|
-| `--ddb-table NAME` | `submit`、`status`、`list-runs`、`settle-runs`、`explain` | `<prefix>runs` | `AWS_DDB_TABLE` |
-| `--s3-bucket NAME` | `submit` | `<prefix>artifacts` | `AWS_S3_BUCKET` |
-
-云端后端的 run 由后端拉起 worker，集群、events 表与网络用的是部署时写进后端的值，没有对应的单项覆盖。选云端 worker 镜像 variant 的 `--worker-variant` 见 [`cloud-backend.md`](./cloud-backend.md)。
+云端后端的 run 由后端拉起 worker，集群、events 表与网络用的是部署时写进后端的值。选云端 worker 镜像 variant 的 `--worker-variant` 见 [`cloud-backend.md`](./cloud-backend.md)。
