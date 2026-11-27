@@ -40,9 +40,9 @@ gherkai status "$RUN_ID" --backend cloud --prefix gherkai- --wait   # 退出码�
 gherkai explain "$RUN_ID" --backend cloud --prefix gherkai-         # 失败证据；截图是 S3 地址
 ```
 
-`status` / `explain` 的 `--backend` / `--report-dir` / `--prefix` 与 `submit` 逐字一致，否则以退出码 2 结束、说找不到 run（`--report-dir` 在 cloud 后端下是云端的报告前缀，默认 `reports`）。`--region` / `--profile` 与本机命令同名同义。云端的表名与桶名都由 `--prefix` 推出，没有单独给表或桶起名的选项。云端的 `--report-dir` 不能取 `definitions`、`apps` 或它们下面的前缀（产物桶里存放提交记录与安装包的位置）：`submit` / `status` / `explain` / `settle-runs` / `doctor` 遇到这样的值在读任何云端资源之前以退出码 2 结束，换回 `reports` 或与后端一致的别的前缀即可。`explain` 读这个 run 的整份提交记录，以其中的 job 定义列出每个 job（没有判定明细的 job 也列出，状态与说明取自运行记录），所以要产物桶 `definitions/` 前缀上的 `s3:GetObject`；缺它时以退出码 2 结束、说读不到这个 run 的 job 列表，缺了交人补。
+`status` / `explain` 的 `--backend` / `--report-dir` / `--prefix` 与 `submit` 逐字一致，否则以退出码 2 结束、说找不到 run（`--report-dir` 在 cloud 后端下是云端的报告前缀，默认 `reports`）。`--region` / `--profile` 与本机命令同名同义。`submit` 等在提示里给出的整条 cloud 命令带着解析出的 `--region`，命令行或 `gherkai.toml` 里给过的 `--profile` 也在其中，`status` 命令另带这条命令的 `--report-dir`，照抄即可；命令里没有 `--profile` 时（取自环境变量 `AWS_PROFILE`，或都没有给），用哪份凭证随终端里的 AWS 环境变量而变，要在这些环境变量与提交时相同的终端里执行。云端的表名与桶名都由 `--prefix` 推出，没有单独给表或桶起名的选项。云端的 `--report-dir` 不能取 `definitions`、`apps` 或它们下面的前缀（产物桶里存放提交记录与安装包的位置）：`submit` / `status` / `explain` / `settle-runs` / `doctor` 遇到这样的值在读任何云端资源之前以退出码 2 结束，换回 `reports` 或与后端一致的别的前缀即可。`explain` 读这个 run 的整份提交记录，以其中的 job 定义列出每个 job（没有判定明细的 job 也列出，状态与说明取自运行记录），所以要产物桶 `definitions/` 前缀上的 `s3:GetObject`；缺它时以退出码 2 结束、说读不到这个 run 的 job 列表，缺了交人补。
 
-没记下 run_id 时，`gherkai list-runs --backend cloud --prefix gherkai-` 列出这个后端里的 run（不读报告，不看 `--report-dir`）：只读，机器只需读权限，另要运行记录表索引上的 `dynamodb:Query` 与表上的 `dynamodb:BatchGetItem`，缺了交人补。清单为空多半是 `--prefix` / `--region` 与提交时不一致，提示行点名了它查的前缀、region 与表名。
+没记下 run_id 时，`gherkai list-runs --backend cloud --prefix gherkai-` 列出这个后端里的 run（不读报告，不看 `--report-dir`）：只读，机器只需读权限，另要运行记录表索引上的 `dynamodb:Query` 与表上的 `dynamodb:BatchGetItem`，缺了交人补。清单为空多半是 `--prefix` / `--region` 或所用的 profile 与提交时不一致（命令里没有 `--profile` 时，终端里的 AWS 环境变量也要与提交时相同），提示行点名了它查的前缀、region 与表名。
 
 ## 4 variant 与 `push-worker`：本机 steps 怎么进云端
 

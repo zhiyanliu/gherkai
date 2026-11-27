@@ -20,6 +20,7 @@ import shutil
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import Enum
 from typing import TYPE_CHECKING, Final, Iterable, Mapping
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _dist_version
@@ -1140,18 +1141,53 @@ def resolve_region(explicit_region: str | None, profile: str | None, *, config_r
     return boto3.session.Session(profile_name=profile).region_name
 
 
-def resolve_aws_identity(region: str | None, profile: str | None, *, config_region: str | None = None,
-                         config_profile: str | None = None) -> tuple[str | None, str | None]:
-    """AWS 身份解析链的唯一实现：profile 取 flag，缺则取 `AWS_PROFILE`，再缺取配置文件的 profile（ADR 0053 决策 2）；
+class ProfileSource(Enum):
+    """AWS profile 取自解析链的哪一层（`resolve_aws_identity_with_source` 在解析时记下，层次与顺序见 ADR 0053 决策 2）。给使用者照抄的
+    云端命令据它决定带不带 `--profile`（ADR 0041 决策六「照抄的云端命令」一条）：判断按这个结构化的事实，不比较取值的字符串。"""
+
+    OPTION = "option"            # 命令行选项 --profile
+    ENVIRONMENT = "environment"  # 环境变量 AWS_PROFILE
+    CONFIG_FILE = "config_file"  # 项目配置文件的 [common] profile
+    NONE = "none"                # 三层都没有给：交给 SDK 自己的缺省
+
+
+@dataclass(frozen=True)
+class AwsIdentity:
+    """一次 AWS 身份解析的结果：region（已落实成具体字符串，解析不出为 None）、profile（没有给为 None）与 profile 取自哪一层。"""
+
+    region: str | None
+    profile: str | None
+    profile_source: ProfileSource
+
+
+def resolve_aws_identity_with_source(region: str | None, profile: str | None, *, config_region: str | None = None,
+                                     config_profile: str | None = None) -> AwsIdentity:
+    """AWS 身份解析链的唯一实现：profile 取 flag，缺则取 `AWS_PROFILE`，再缺取配置文件的 profile（ADR 0053 决策 2），并记下取自哪一层；
     region 经 `resolve_region` 落实成具体字符串（配置文件层同样排在环境变量之后）。
 
-    `resolve_cloud_target` 与 `detached.assemble_local_run` 都经此、不各写一份——两份就会漂移，
-    而漂移的后果是同一个 run 在提交进程与后台宿主下拿到不同的 region/profile。
-    解析顺序有依赖：profile 先定，region 的末级回落（profile config）要用它。
+    `resolve_cloud_target` 与 `detached.assemble_local_run` 都经此（后者经 `resolve_aws_identity`）、不各写一份——两份就会漂移，
+    而漂移的后果是同一个 run 在提交进程与后台宿主下拿到不同的 region/profile。来源与取值在同一处按同一个顺序判断：另写一份判断来源，
+    它与取值的顺序就可能对不上。解析顺序有依赖：profile 先定，region 的末级回落（profile config）要用它。
     region 可为 None（全 miss 即真无 region，按 `resolve_region` 的 fail-loud 口径原样透出、不在此兜）。
+    空字符串与没有给同样处理（各层都按「有值才算给了」取）。
     """
-    profile = profile or os.environ.get("AWS_PROFILE") or config_profile
-    return resolve_region(region, profile, config_region=config_region), profile
+    if profile:
+        source = ProfileSource.OPTION
+    elif os.environ.get("AWS_PROFILE"):
+        profile, source = os.environ["AWS_PROFILE"], ProfileSource.ENVIRONMENT
+    elif config_profile:
+        profile, source = config_profile, ProfileSource.CONFIG_FILE
+    else:
+        profile, source = None, ProfileSource.NONE
+    return AwsIdentity(region=resolve_region(region, profile, config_region=config_region), profile=profile,
+                       profile_source=source)
+
+
+def resolve_aws_identity(region: str | None, profile: str | None, *, config_region: str | None = None,
+                         config_profile: str | None = None) -> tuple[str | None, str | None]:
+    """`resolve_aws_identity_with_source` 的 (region, profile) 两项：只要用这两个值建会话、不关心 profile 来源的调用方用它。"""
+    ident = resolve_aws_identity_with_source(region, profile, config_region=config_region, config_profile=config_profile)
+    return ident.region, ident.profile
 
 
 @dataclass(frozen=True)
@@ -1161,12 +1197,14 @@ class CloudTarget:
 
     产品本体知识（`gherkai` 知道云资源，ADR 0016「演进」节）：入口前端只把已解析的 flag 值交进来，
     「prefix 怎样推出各资源名、region 怎么落实成字符串」全在 `resolve_cloud_target`。
-    名字类字段一律是完整的名字（已叠 prefix），消费者直接用、不再拼。
+    名字类字段一律是完整的名字（已叠 prefix），消费者直接用、不再拼。`profile_source` 是 profile 取自解析链的哪一层，给使用者照抄的
+    命令据它决定带不带 `--profile`（ADR 0041 决策六「照抄的云端命令」一条）。
     """
 
     prefix: str
     region: str | None
     profile: str | None
+    profile_source: ProfileSource
     runs_table: str
     events_table: str
     bucket: str
@@ -1192,16 +1230,17 @@ def resolve_cloud_target(
     - 各资源名（runs 表、events 表、产物桶、cluster、三个 Lambda）：只由 prefix 推出。没有给单个资源另起名字的参数、环境变量或配置键
       （ADR 0033「命名」一节；被拒方案是同一节末的「给表与桶单独起名的覆盖层」）：后端由 `deploy` 按一个前缀建全套，另指一张表或一个桶，
       指到的不是这个前缀对应的后端。推进器用的值由 IaC 注入它的环境变量（ADR 0016 决策 C）；
-    - profile / region：经 `resolve_aws_identity`（取值顺序见其 docstring；region 落实成具体字符串）。
+    - profile / region：经 `resolve_aws_identity_with_source`（取值顺序见其 docstring；region 落实成具体字符串），profile 的来源一并记下。
     """
-    region, profile = resolve_aws_identity(region, profile, config_region=config_region, config_profile=config_profile)
+    ident = resolve_aws_identity_with_source(region, profile, config_region=config_region, config_profile=config_profile)
     prefix = prefix or os.environ.get("AWS_RESOURCE_PREFIX") or config_prefix or _names.DEFAULT_PREFIX
     # 两个推进 Lambda 的名字与处置方比对报告前缀所读的是同一份（`advancer_lambdas`），名字只由一处推出
     kicker_lambda, reconciler_lambda = advancer_lambdas(prefix)
     return CloudTarget(
         prefix=prefix,
-        region=region,
-        profile=profile,
+        region=ident.region,
+        profile=ident.profile,
+        profile_source=ident.profile_source,
         runs_table=_names.default_name(prefix, _names.BASE_RUNS_TABLE),
         events_table=_names.default_name(prefix, _names.BASE_EVENTS_TABLE),
         bucket=_names.default_name(prefix, _names.BASE_BUCKET),

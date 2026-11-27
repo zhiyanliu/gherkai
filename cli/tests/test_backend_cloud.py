@@ -577,14 +577,19 @@ def _state_put_failing_with(make, error):
     return make_failing
 
 
+# 照抄的云端命令里没有 profile 时（取自环境变量 AWS_PROFILE，或三层都没有给），建 run 结果不确定那一句在命令之后的提醒（逐字）
+_TERMINAL_REMINDER = ("（命令里没有带 profile，所用的凭证随终端里的 AWS 环境变量（如 AWS_PROFILE）而变，"
+                      "请在这些环境变量与这次提交时相同的终端里执行）")
+
+
 @pytest.mark.parametrize("error", ["throttled", "read_timeout"])
 def test_cloud_submit_state_write_error_says_the_run_may_exist_and_how_to_check(tmp_path, monkeypatch, capsys, error):
     """建 run 写运行态那一步出错（限流在 SDK 重试用尽之后、读超时）：run 有没有建成不确定（ADR 0030 决定六「建 run 的次序与失败时
     留下的」一项）。submit 以退出码 2 结束、stdout 为空，那一句说不确定、给出与提交成功时同一条可照抄的 `status` 命令，查不到再重新
     提交；不说「没有建立 run」，也不说「已经存在」。头已写下（运行态之前的各步都成功了）。
 
-    这次提交带了 `--region`：照抄的命令与云端别的提示一样只带前缀，命令之后那一句提醒另给了 `--region` 或 `--profile` 的查看时同样
-    带上，「查不到」才说明这个 run 没有建成。"""
+    这次提交带了 `--region`、没有给 profile：照抄的命令带着 region 与报告前缀（ADR 0041 决策六「照抄的云端命令」一条），命令里没有
+    `--profile`，所以命令之后提醒在 AWS 环境变量相同的终端里执行（profile 的几种来源见下面的用例）。"""
     from botocore.exceptions import ClientError, ReadTimeoutError
 
     boom = (ClientError({"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "slow down"}}, "PutItem")
@@ -600,10 +605,247 @@ def test_cloud_submit_state_write_error_says_the_run_may_exist_and_how_to_check(
     assert rc == 2 and cap.out == ""
     [line] = [ln for ln in cap.err.splitlines() if "不确定" in ln]
     assert line == (f"submit --backend cloud 写入 run {_FIXED_RUN_ID} 的运行状态记录时出错（{boom}），不确定这个 run 有没有建成。"
-                    f"请先用 gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- 查看，"
-                    "这次提交另给了 --region 或 --profile 的，查看时同样带上；查不到这个 run 再重新提交。")
+                    f"请先用 gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- --region us-east-1 --report-dir reports "
+                    f"查看{_TERMINAL_REMINDER}；查不到这个 run 再重新提交。")
     assert _NOT_CREATED not in cap.err and "已经存在" not in cap.err and "已提交" not in cap.err and "Traceback" not in cap.err
     assert [it["item_type"] for it in made["ddb_tables"][0].puts] == ["META"]
+
+
+# 照抄的云端命令里的 profile（ADR 0041 决策六「照抄的云端命令」一条）：命令行选项与项目配置文件给的随命令给出，只在环境变量
+# AWS_PROFILE 里的不出现在输出里；值带空格时加引号。每项是（命令行另给的选项、环境变量、配置文件 [common] 里的 profile、命令里
+# region 之后应出现的那一段）。那一段为空的几项，命令里没有 profile
+_PROFILE_CASES = {
+    "option": (["--profile", "team dev"], {}, None, " --profile 'team dev'"),
+    "config-file": ([], {}, "team dev", " --profile 'team dev'"),
+    "environment": ([], {"AWS_PROFILE": "env prof"}, None, ""),
+    "none": ([], {}, None, ""),
+    "environment-over-config-file": ([], {"AWS_PROFILE": "env prof"}, "team dev", ""),
+    "option-over-environment": (["--profile", "team dev"], {"AWS_PROFILE": "env prof"}, None, " --profile 'team dev'"),
+}
+
+
+def _isolate_project_config(tmp_path: Path, monkeypatch) -> None:
+    """项目配置文件只取用例自己写的：去掉执行测试的机器上的 GHERKAI_CONFIG，并切到临时目录（当前目录里的 gherkai.toml 也会被读到）；
+    前缀取默认值（去掉 AWS_RESOURCE_PREFIX）。"""
+    _clear_resource_env(monkeypatch)
+    monkeypatch.delenv("GHERKAI_CONFIG", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+
+def _arrange_profile_case(tmp_path: Path, monkeypatch, case: str) -> "tuple[list[str], str]":
+    """按 `_PROFILE_CASES` 的一项摆好环境变量与项目配置文件，返回（命令行另给的选项，命令里 region 之后应出现的那一段）。"""
+    options, env, config_profile, shown = _PROFILE_CASES[case]
+    _isolate_project_config(tmp_path, monkeypatch)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    if config_profile is not None:
+        config = tmp_path / "gherkai.toml"
+        config.write_text(f'[common]\nprofile = "{config_profile}"\n', encoding="utf-8")
+        options = [*options, "--config", str(config)]
+    return list(options), shown
+
+
+def _profile_case_argv(tmp_path: Path, monkeypatch, case: str) -> "tuple[list[str], str]":
+    """`_arrange_profile_case` 之后的云端 submit 整条参数（region 由命令行给出，宿主上的 AWS_REGION 不影响结果）与那一段。"""
+    options, shown = _arrange_profile_case(tmp_path, monkeypatch, case)
+    return _cloud_submit_argv(tmp_path, *options), shown
+
+
+@pytest.mark.parametrize("case", list(_PROFILE_CASES))
+def test_cloud_submit_progress_command_carries_the_region_and_only_a_profile_the_user_gave(tmp_path, monkeypatch, capsys, case):
+    """提交成功时给的查进度命令：`--backend cloud --prefix` 之后带这次解析出的 `--region`，profile 取自命令行选项或项目配置文件时再带
+    `--profile`（值带空格时加引号），最后是这次提交的报告前缀；profile 取自环境变量 AWS_PROFILE 或都没有给时不带，环境变量里的 profile
+    名不出现在输出里。配置文件的 profile 排在环境变量之后，两者都有时取环境变量的，不带。"""
+    _patch_cloud_handles(monkeypatch, [])
+    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
+    argv, shown = _profile_case_argv(tmp_path, monkeypatch, case)
+    rc = m.main(argv)
+    cap = capsys.readouterr()
+    assert rc == 0 and cap.out == f"{_FIXED_RUN_ID}\n"
+    assert cap.err.splitlines()[-1] == ("已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度："
+                                        f"gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- --region us-east-1{shown}"
+                                        " --report-dir reports")
+    assert "env prof" not in cap.err
+
+
+@pytest.mark.parametrize("case", list(_PROFILE_CASES))
+def test_cloud_submit_state_write_error_reminds_to_use_the_same_terminal_when_the_command_has_no_profile(
+        tmp_path, monkeypatch, capsys, case):
+    """建 run 结果不确定时那一句：命令与提交成功时给的同一条；命令里没有 profile 时（取自环境变量 AWS_PROFILE，或都没有给、交给 SDK 的
+    缺省），用哪份凭证随终端里的环境变量而变，命令之后提醒在这些环境变量相同的终端里执行，只说变量名、不说取值；命令里带着 profile 时
+    没有这句提醒（ADR 0030 决定六「建 run 的次序与失败时留下的」一项）。"""
+    from botocore.exceptions import ClientError
+
+    boom = ClientError({"Error": {"Code": "InternalServerError", "Message": "internal"}}, "PutItem")
+    _patch_cloud_handles(monkeypatch, [])
+    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
+    monkeypatch.setattr(m.compose, "_make_ddb_table", _state_put_failing_with(m.compose._make_ddb_table, boom))
+    argv, shown = _profile_case_argv(tmp_path, monkeypatch, case)
+    rc = m.main(argv)
+    cap = capsys.readouterr()
+    assert rc == 2 and cap.out == ""
+    reminder = _TERMINAL_REMINDER if shown == "" else ""
+    [line] = [ln for ln in cap.err.splitlines() if "不确定" in ln]
+    assert line == (f"submit --backend cloud 写入 run {_FIXED_RUN_ID} 的运行状态记录时出错（{boom}），不确定这个 run 有没有建成。"
+                    f"请先用 gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- --region us-east-1{shown} "
+                    f"--report-dir reports 查看{reminder}；查不到这个 run 再重新提交。")
+    assert "env prof" not in cap.err
+
+
+# 照抄的云端命令里的 region 是这条命令解析出来、交给 SDK 的那一个（ADR 0041 决策六「照抄的云端命令」一条），命令行没有给 --region 时
+# 取自环境变量、项目配置文件或 profile 的配置（取值顺序见 ADR 0053 决策 2）。每项是（命令行另给的选项、环境变量、项目配置文件 [common]
+# 的内容、AWS 配置文件的内容、应解析出的 region、命令里 region 之后应出现的那一段）
+_REGION_CASES = {
+    "option": (["--region", "eu-west-1"], {}, "", "", "eu-west-1", ""),
+    "AWS_REGION": ([], {"AWS_REGION": "eu-west-2"}, "", "", "eu-west-2", ""),
+    "AWS_DEFAULT_REGION": ([], {"AWS_DEFAULT_REGION": "eu-west-3"}, "", "", "eu-west-3", ""),
+    "config-file": ([], {}, 'region = "ap-south-1"\n', "", "ap-south-1", ""),
+    "profile-config": (["--profile", "team"], {}, "", "[profile team]\nregion = ap-northeast-1\n", "ap-northeast-1",
+                       " --profile team"),
+    "default-profile-config": ([], {}, "", "[default]\nregion = sa-east-1\n", "sa-east-1", ""),
+    "AWS_DEFAULT_PROFILE-config": ([], {"AWS_DEFAULT_PROFILE": "team"}, "", "[profile team]\nregion = ca-central-1\n",
+                                   "ca-central-1", ""),
+}
+
+
+@pytest.mark.parametrize("case", list(_REGION_CASES))
+def test_cloud_submit_progress_command_carries_the_region_the_command_resolved(tmp_path, monkeypatch, capsys, case):
+    """命令行没有给 --region 时，查进度命令里的 `--region` 是这次解析出来的那一个（环境变量、项目配置文件、profile 的配置），与这次建
+    读写句柄所用的 region 相同；照抄到别的终端或目录里执行，查的仍是这次写入的那个 region。"""
+    options, env, common, aws_config, region, shown = _REGION_CASES[case]
+    _isolate_project_config(tmp_path, monkeypatch)
+    for name in ("AWS_REGION", "AWS_DEFAULT_REGION"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    if common:
+        config = tmp_path / "gherkai.toml"
+        config.write_text("[common]\n" + common, encoding="utf-8")
+        options = [*options, "--config", str(config)]
+    if aws_config:
+        aws_config_file = tmp_path / "aws-config"
+        aws_config_file.write_text(aws_config, encoding="utf-8")
+        monkeypatch.setenv("AWS_CONFIG_FILE", str(aws_config_file))
+    record: list = []
+    _patch_cloud_handles(monkeypatch, record)
+    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
+    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", *options])
+    cap = capsys.readouterr()
+    assert rc == 0 and cap.out == f"{_FIXED_RUN_ID}\n", cap.err
+    assert cap.err.splitlines()[-1] == ("已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度："
+                                        f"gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- --region {region}{shown}"
+                                        " --report-dir reports")
+    handle_regions = {entry[3] if entry[1] == "ddb_table" else entry[2] for entry in record if entry[0] == "make"}
+    assert handle_regions == {region}
+
+
+@pytest.mark.parametrize("given, shown", [
+    ([], "reports"),
+    (["--report-dir", "team reports"], "'team reports'"),
+    ("config-file", "'cfg reports'"),
+], ids=["builtin", "option", "config-file"])
+def test_cloud_submit_progress_command_carries_the_report_prefix(tmp_path, monkeypatch, capsys, given, shown):
+    """查进度的 `status` 命令带这次提交解析出的报告前缀，内建缺省也带（ADR 0041 决策六「照抄的云端命令」一条）：照抄到另一个目录里执行，
+    那里的项目配置文件另给的报告前缀不会顶替它。值带空格时加引号。"""
+    _isolate_project_config(tmp_path, monkeypatch)
+    options = list(given) if given != "config-file" else []
+    if given == "config-file":
+        config = tmp_path / "gherkai.toml"
+        config.write_text('[common]\nreport-dir = "cfg reports"\n', encoding="utf-8")
+        options = ["--config", str(config)]
+    _patch_cloud_handles(monkeypatch, [])
+    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
+    rc = m.main(_cloud_submit_argv(tmp_path, *options))
+    cap = capsys.readouterr()
+    assert rc == 0 and cap.out == f"{_FIXED_RUN_ID}\n", cap.err
+    assert cap.err.splitlines()[-1] == ("已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度："
+                                        f"gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- --region us-east-1"
+                                        f" --report-dir {shown}")
+
+
+def test_cloud_copyable_commands_quote_every_value_with_spaces():
+    """照抄的云端命令里每个值都经 shell 转义：前缀、region、profile 与报告前缀带空格时各自加引号，命令粘贴进 shell 之后各值仍是一个
+    参数。`status` 带报告前缀，`list-runs` 不带（云端的 `list-runs` 不用它）。"""
+    import shlex
+
+    target = m.compose.resolve_cloud_target(prefix="team a-", region="us east 1", profile="team dev")
+    status = m._status_cmd("r1", cloud=target, report_dir="my reports", wait=True)
+    assert status == ("gherkai status r1 --backend cloud --prefix 'team a-' --region 'us east 1' --profile 'team dev' "
+                      "--report-dir 'my reports' --wait")
+    assert shlex.split(status)[3:] == ["--backend", "cloud", "--prefix", "team a-", "--region", "us east 1", "--profile", "team dev",
+                                       "--report-dir", "my reports", "--wait"]
+    assert m._list_runs_cmd(cloud=target) == ("gherkai list-runs --backend cloud --prefix 'team a-' --region 'us east 1' "
+                                              "--profile 'team dev'")
+
+
+def test_cloud_submit_interrupted_commands_carry_the_locator_and_only_status_carries_the_report_prefix():
+    """submit 被打断时的两种说法：建 run 中途给 `list-runs`（定位后端的一段，没有报告前缀），建 run 已返回给 `status`（另带报告前缀）。"""
+    target = m.compose.resolve_cloud_target(prefix="p-", region="eu-west-1", profile="team dev")
+    assert m._cloud_submit_interrupted("creating", "r1", target=target, report_dir="my reports", tunnel_lost=False) == (
+        "提交被中断。run r1 可能已经写入云端，可以用 gherkai list-runs --backend cloud --prefix p- --region eu-west-1 "
+        "--profile 'team dev' 确认。")
+    assert m._cloud_submit_interrupted("created", "r1", target=target, report_dir="my reports", tunnel_lost=False) == (
+        "run r1 已经提交，提交命令随后被中断。查进度：gherkai status r1 --backend cloud --prefix p- --region eu-west-1 "
+        "--profile 'team dev' --report-dir 'my reports'")
+
+
+def test_local_copyable_commands_carry_only_the_report_dir(monkeypatch):
+    """本机后端的照抄命令不变：只带解析之后的报告目录，不带 region 与 profile，环境里设了它们也一样。"""
+    monkeypatch.setenv("AWS_REGION", "eu-west-1")
+    monkeypatch.setenv("AWS_PROFILE", "env prof")
+    root = Path("/r/my reports")
+    backend = m._Backend(report_root=root)
+    assert backend.status_cmd("r1") == "gherkai status r1 --report-dir '/r/my reports'"
+    assert backend.status_cmd("r1", wait=True) == "gherkai status r1 --report-dir '/r/my reports' --wait"
+    assert m._list_runs_cmd(report_dir=root) == "gherkai list-runs --report-dir '/r/my reports'"
+
+
+def _command_literals_by_function() -> "set[tuple[str, str]]":
+    """`__main__` 源码里拼照抄命令的字面量，按所在的函数记成（函数名，哪一种）：字符串（docstring 除外）里出现的命令开头
+    `gherkai status` / `gherkai list-runs` / `gherkai settle-runs` 与 `--backend cloud --prefix` 记为 "text"；列表或元组里相邻的
+    "gherkai" 与子命令记为子命令名，相邻的 "--backend" 与 "cloud" 记为 "locator"。"""
+    import ast
+    import re
+
+    tree = ast.parse(Path(m.__file__).read_text(encoding="utf-8"))
+    docstrings = {id(node.body[0].value) for node in ast.walk(tree)
+                  if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                  and node.body and isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant)}
+    command_text = re.compile(r"gherkai (status|list-runs|settle-runs)\b|--backend cloud --prefix")
+    found: set = set()
+
+    def visit(node, function: str) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            function = node.name
+        if (isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings
+                and command_text.search(node.value)):
+            found.add((function, "text"))
+        if isinstance(node, (ast.List, ast.Tuple)):
+            values = [e.value if isinstance(e, ast.Constant) else None for e in node.elts]
+            for first, second in zip(values, values[1:]):
+                if first == "gherkai" and second in ("status", "list-runs", "settle-runs"):
+                    found.add((function, second))
+                if (first, second) == ("--backend", "cloud"):
+                    found.add((function, "locator"))
+        for child in ast.iter_child_nodes(node):
+            visit(child, function)
+
+    visit(tree, "<module>")
+    return found
+
+
+def test_copyable_commands_are_assembled_only_by_the_shared_helpers():
+    """照抄的 gherkai 命令只由 `_status_cmd`、`_list_runs_cmd` 与 `_settle_runs_cmd` 拼出，定位云端后端的一段只由 `_cloud_locator` 拼出
+    （ADR 0041 决策六「照抄的云端命令」一条：判断只有一处，各条说明共用）。别处另写一份拼法，就可能与共用的这一处对不上：漏带 region、
+    profile 或报告前缀，值没有转义，而那条提示的用例用的值恰好照不出来。唯一的例外是 run 给出云端后端时那一句，它给的是带占位的写法
+    （`<run_id>`），不是照抄即可执行的命令。"""
+    assert _command_literals_by_function() == {
+        ("_status_cmd", "status"), ("_list_runs_cmd", "list-runs"), ("_settle_runs_cmd", "settle-runs"),
+        ("_cloud_locator", "locator"), ("_run_cloud_backend_message", "text"),
+    }
+    import types
+
+    assert "<run_id>" in m._run_cloud_backend_message(types.SimpleNamespace())
 
 
 def test_cloud_submit_state_write_error_with_a_tunnel_releases_the_daemon_and_says_the_tunnel_is_gone(
@@ -634,6 +876,80 @@ def test_cloud_submit_state_write_error_with_a_tunnel_releases_the_daemon_and_sa
     assert line.endswith("查不到这个 run 再重新提交。隧道已不再可用，这个 run 如果已经建成，其中要访问被测应用的 job 会失败。")
     assert daemon_when_reported == [(True, 0)]   # 会话已关闭，主体已经返回
     assert inline_children.only().notes == []    # 守护进程没有收到 run 的标识
+
+
+# ---- 后端的报告前缀不是缺省值：照抄的 status 命令带着这次提交的 --report-dir（ADR 0041 决策六「照抄的云端命令」一条）----
+
+_REAL_PREFLIGHT = m.compose.preflight_cloud_resources  # 导入时取到的真实实现：`_patch_cloud_handles` 会把它换成替身
+
+
+class _BackendProbes:
+    """提交前检查所探的后端资源的替身（DynamoDB、ECS 与 Lambda 三个句柄合一）：两张表、cluster、task definition 与三个 Lambda 都在，
+    两个推进 Lambda 的环境变量 `REPORT_DIR` 是 `report_dir`，即这个后端所用的报告前缀。"""
+
+    def __init__(self, report_dir: str) -> None:
+        self.report_dir = report_dir
+
+    def describe_table(self, *, TableName):
+        return {"Table": {"TableName": TableName, "TableStatus": "ACTIVE"}}
+
+    def describe_clusters(self, *, clusters):
+        return {"clusters": [{"clusterName": name, "status": "ACTIVE"} for name in clusters]}
+
+    def describe_task_definition(self, *, taskDefinition):
+        return {"taskDefinition": {"family": taskDefinition}}
+
+    def get_function(self, *, FunctionName):
+        return {"Configuration": {"FunctionName": FunctionName, "Environment": {"Variables": {"REPORT_DIR": self.report_dir}}}}
+
+
+def _backend_with_report_prefix(monkeypatch, report_dir: str) -> None:
+    """提交前检查换回真实实现、探的是 `_BackendProbes`：`--report-dir` 与后端的 `report_dir` 不一致时提交前即以退出码 2 结束，
+    所以提交得过去的 `--report-dir` 只有后端所用的那一个。在 `_patch_cloud_handles` 之后调用。"""
+    probes = _BackendProbes(report_dir)
+    monkeypatch.setattr(m.compose, "preflight_cloud_resources",
+                        lambda **kw: _REAL_PREFLIGHT(**kw, ddb=probes, ecs=probes, lam=probes))
+
+
+def test_backend_with_a_custom_report_prefix_rejects_a_submission_without_it(tmp_path, monkeypatch, capsys):
+    """用 `_backend_with_report_prefix` 的用例的前提：后端的报告前缀是 `custom` 时，不给 `--report-dir` 的提交（取内建缺省）在提交前
+    以退出码 2 结束、不写记录，照抄的命令里少了这次的 `--report-dir` 就与后端对不上。"""
+    record: list = []
+    _isolate_project_config(tmp_path, monkeypatch)
+    _patch_cloud_handles(monkeypatch, record)
+    _backend_with_report_prefix(monkeypatch, "custom")
+    rc = m.main(_cloud_submit_argv(tmp_path))
+    cap = capsys.readouterr()
+    assert rc == 2 and cap.out == ""
+    assert "--report-dir 与云端后端所用的报告前缀不一致" in cap.err
+    assert not [r for r in record if r[0] == "ddb"]
+
+
+@pytest.mark.parametrize("expose", [False, True], ids=["plain", "tunneled"])
+def test_cloud_submit_state_write_error_gives_a_status_command_with_the_custom_report_prefix(
+        expose, tmp_path, monkeypatch, capsys, inline_children):
+    """后端的报告前缀是 `custom`、提交时给了 `--report-dir custom`，建 run 写运行态那一步出错（结果不确定）：说明里给出的 status 命令带
+    `--report-dir custom`，照抄执行时与后端的报告前缀一致（ADR 0041 决策六「照抄的云端命令」一条）。带不带隧道同一条命令。"""
+    from botocore.exceptions import ClientError
+
+    boom = ClientError({"Error": {"Code": "InternalServerError", "Message": "internal"}}, "PutItem")
+    _isolate_project_config(tmp_path, monkeypatch)
+    _patch_cloud_handles(monkeypatch, [])
+    _backend_with_report_prefix(monkeypatch, "custom")
+    if expose:
+        _install_fake_tunnel(monkeypatch)
+    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
+    monkeypatch.setattr(m.compose, "_make_ddb_table", _state_put_failing_with(m.compose._make_ddb_table, boom))
+    extra = ["--expose-local", ORIGIN] if expose else []
+    rc = m.main(_cloud_submit_argv(tmp_path, "--report-dir", "custom", *extra))
+    inline_children.settle()
+    cap = capsys.readouterr()
+    assert rc == 2 and cap.out == ""
+    tail = "隧道已不再可用，这个 run 如果已经建成，其中要访问被测应用的 job 会失败。" if expose else ""
+    [line] = [ln for ln in cap.err.splitlines() if "不确定" in ln]
+    assert line == (f"submit --backend cloud 写入 run {_FIXED_RUN_ID} 的运行状态记录时出错（{boom}），不确定这个 run 有没有建成。"
+                    f"请先用 gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- --region us-east-1 --report-dir custom "
+                    f"查看{_TERMINAL_REMINDER}；查不到这个 run 再重新提交。{tail}")
 
 
 # ---- 本机 run 只走 build_engines（SubprocessEngine），不注入 S3 落点 ----

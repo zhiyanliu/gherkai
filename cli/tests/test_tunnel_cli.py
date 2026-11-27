@@ -41,7 +41,10 @@ from gherkai_runtime import compose, detached, handoff
 from gherkai_runtime import tunnel as gtunnel
 
 from _inline_children import inline_children  # noqa: F401 —— 夹具：后台进程在线程里执行
-from test_backend_cloud import _definition, _patch_cloud_handles
+from test_backend_cloud import (
+    _PROFILE_CASES, _TERMINAL_REMINDER, _arrange_profile_case, _backend_with_report_prefix, _definition, _isolate_project_config,
+    _patch_cloud_handles,
+)
 
 ORIGIN = "http://localhost:3000"
 PUBLIC = "https://t.ngrok-free.app"
@@ -1575,6 +1578,7 @@ def test_cloud_submit_with_tunnel_maps_the_definition_and_hands_the_run_id_to_th
     与预热地址；交出 run 标识之后守护进程照它轮询，读到终态即关闭会话。stdout 只有 run 标识，stderr 有公网地址那一行、守护进程那一句
     （带日志位置）与查进度的命令。预热地址（带令牌）与请求头只在提交记录的头里，产物桶里的 jobs 对象不带它们（ADR 0030 决定六
     「令牌与额外请求头留在头里」）。"""
+    monkeypatch.delenv("AWS_RESOURCE_PREFIX", raising=False)  # 前缀取默认值，照抄的命令逐字可比
     record: list = []
     fake_s3, made, _ = _patch_cloud_handles(monkeypatch, record)
     spawned: dict = {}
@@ -1600,12 +1604,35 @@ def test_cloud_submit_with_tunnel_maps_the_definition_and_hands_the_run_id_to_th
     assert ESTABLISHED in cap.err.splitlines()
     assert (f"隧道由本机的后台进程持有（日志 {watch_log}），它在 run 结束时关闭隧道。注意：本机需保持开机联网直到 run 终态——"
             "关机或断网会断开隧道，之后要访问被测应用的 job 将以导航失败告终。") in cap.err
-    assert "已提交到云端（提交记录已落库，云端已接管推进）。查进度：gherkai status " in cap.err and "可关机" not in cap.err
+    assert "可关机" not in cap.err
+    assert [ln for ln in cap.err.splitlines() if ln.startswith("已提交到云端")] == [
+        f"已提交到云端（提交记录已落库，云端已接管推进）。查进度：gherkai status {run_id} --backend cloud --prefix gherkai- "
+        "--region us-east-1 --report-dir reports"]
     child = inline_children.only()
     assert child.returncode == 0 and tunnel_service.closed
     assert child.notes[0].startswith(f"隧道已建立，等待 run {run_id} 结束（最晚到 ")
     assert child.notes[-1] == f"run {run_id} 已结束（passed），隧道已关闭"
     assert f"tunnel-watch: 隧道已建立，等待 run {run_id} 结束" in watch_log.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("case", list(_PROFILE_CASES))
+def test_cloud_submit_with_tunnel_progress_command_carries_the_region_and_only_a_profile_the_user_gave(
+        case, tmp_path, monkeypatch, capsys, inline_children, tunnel_service):
+    """带隧道建成时给的查进度命令与不带隧道时同一种拼法（ADR 0041 决策六「照抄的云端命令」一条）：带这次解析出的 region 与报告前缀，
+    profile 取自命令行选项或项目配置文件时带上、值带空格时加引号，取自环境变量 AWS_PROFILE 或都没有给时不带，环境变量里的 profile 名
+    不出现在输出里。"""
+    _patch_cloud_handles(monkeypatch, [])
+    options, shown = _arrange_profile_case(tmp_path, monkeypatch, case)
+    rc = m.main(_cloud_submit_argv(tmp_path, "--expose-local", ORIGIN, *options))
+    inline_children.settle()
+    cap = capsys.readouterr()
+    run_id = cap.out.strip()
+    assert rc == 0 and run_id, cap.err
+    assert [ln for ln in cap.err.splitlines() if ln.startswith("已提交到云端")] == [
+        f"已提交到云端（提交记录已落库，云端已接管推进）。查进度：gherkai status {run_id} --backend cloud --prefix gherkai- "
+        f"--region us-east-1{shown} --report-dir reports"]
+    assert "env prof" not in cap.err
+    assert inline_children.only().returncode == 0 and tunnel_service.closed
 
 
 def test_cloud_submit_without_tunnel_starts_no_daemon(tmp_path, monkeypatch, capsys, inline_children, tunnel_service):
@@ -1820,6 +1847,7 @@ def test_ctrl_c_inside_create_run_says_the_run_may_exist(expose, tmp_path, monke
                                                          tunnel_service):
     """中断落在建 run 里面（给不给 --expose-local 都接）：说明 run 可能已经写入云端、给出确认用的命令，130，stdout 不输出；带隧道时
     另说明隧道已不再可用，守护进程读到标准输入关闭即关闭会话。"""
+    monkeypatch.delenv("AWS_RESOURCE_PREFIX", raising=False)  # 前缀取默认值，照抄的命令逐字可比
     _patch_cloud_handles(monkeypatch, [])
     _fix_run_id(monkeypatch)
     monkeypatch.setattr(m.compose, "build_cloud_stores", lambda **kw: (_InterruptedCreate(), object(), object()))
@@ -1828,18 +1856,74 @@ def test_ctrl_c_inside_create_run_says_the_run_may_exist(expose, tmp_path, monke
     inline_children.settle()
     cap = capsys.readouterr()
     assert rc == 130 and cap.out == ""
-    assert (f"提交被中断。run {FIXED_RUN_ID} 可能已经写入云端，可以用 gherkai list-runs --backend cloud --prefix "
-            in cap.err)
+    assert (f"提交被中断。run {FIXED_RUN_ID} 可能已经写入云端，可以用 gherkai list-runs --backend cloud --prefix gherkai- "
+            f"--region us-east-1 确认{_TERMINAL_REMINDER}。") in cap.err
     tunnel_clause = "隧道已不再可用，这个 run 如果已经写入，其中要访问被测应用的 job 会失败。"
     assert (tunnel_clause in cap.err) is expose
     if expose:
         assert inline_children.only().returncode == 0 and tunnel_service.closed
 
 
+@pytest.mark.parametrize("case", list(_PROFILE_CASES))
+def test_ctrl_c_inside_create_run_reminds_to_use_the_same_terminal_when_the_command_has_no_profile(
+        case, tmp_path, monkeypatch, capsys, inline_children):
+    """中断落在建 run 里面与建 run 结果不确定是同一种不确定：确认用的 list-runs 命令带这次解析出的 region，profile 取自命令行选项或
+    项目配置文件时带上；命令里没有 profile 时（取自环境变量 AWS_PROFILE，或都没有给），命令之后给出与结果不确定那一句同一句提醒，
+    带着 profile 时没有（ADR 0041 决策六「照抄的云端命令」一条）。环境变量里的 profile 名不出现在输出里。"""
+    _patch_cloud_handles(monkeypatch, [])
+    _fix_run_id(monkeypatch)
+    monkeypatch.setattr(m.compose, "build_cloud_stores", lambda **kw: (_InterruptedCreate(), object(), object()))
+    options, shown = _arrange_profile_case(tmp_path, monkeypatch, case)
+    rc = _main(_cloud_submit_argv(tmp_path, *options))
+    cap = capsys.readouterr()
+    assert rc == 130 and cap.out == ""
+    reminder = _TERMINAL_REMINDER if shown == "" else ""
+    assert [ln for ln in cap.err.splitlines() if ln.startswith("提交被中断")] == [
+        f"提交被中断。run {FIXED_RUN_ID} 可能已经写入云端，可以用 gherkai list-runs --backend cloud --prefix gherkai- "
+        f"--region us-east-1{shown} 确认{reminder}。"]
+    assert "env prof" not in cap.err
+
+
+@pytest.mark.parametrize("expose", [False, True], ids=["plain", "tunneled"])
+def test_ctrl_c_after_create_run_gives_a_status_command_with_the_custom_report_prefix(
+        expose, tmp_path, monkeypatch, capsys, inline_children, tunnel_service):
+    """后端的报告前缀是 `custom`、提交时给了 `--report-dir custom`，建 run 返回之后被中断：说明里给出的查进度命令带
+    `--report-dir custom`，照抄执行时与后端的报告前缀一致（ADR 0041 决策六「照抄的云端命令」一条）。带隧道时中断落在交出 run 标识
+    之前，不带隧道时落在打出提交结果的那一行。"""
+    _isolate_project_config(tmp_path, monkeypatch)
+    _fake_s3, made, _ = _patch_cloud_handles(monkeypatch, [])
+    _backend_with_report_prefix(monkeypatch, "custom")
+    if expose:
+        def interrupted_hand_over(self, run_id):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(handoff.WatchChannel, "hand_over", interrupted_hand_over)
+    else:
+        real_progress = m._progress
+
+        def progress(*a, **k):
+            if a and str(a[0]).startswith("已提交到云端"):
+                raise KeyboardInterrupt
+            real_progress(*a, **k)
+
+        monkeypatch.setattr(m, "_progress", progress)
+    extra = ["--expose-local", ORIGIN] if expose else []
+    rc = _main(_cloud_submit_argv(tmp_path, "--report-dir", "custom", *extra))
+    inline_children.settle()
+    cap = capsys.readouterr()
+    run_id = _definition(made["ddb_tables"][0])["run_id"]
+    assert rc == 130 and cap.out == ""
+    tunnel_clause = "隧道已不再可用，这个 run 里要访问被测应用的 job 会失败。" if expose else ""
+    assert [ln for ln in cap.err.splitlines() if ln.startswith(f"run {run_id} 已经提交")] == [
+        f"run {run_id} 已经提交，提交命令随后被中断。{tunnel_clause}查进度：gherkai status {run_id} --backend cloud "
+        "--prefix gherkai- --region us-east-1 --report-dir custom"]
+
+
 def test_ctrl_c_after_create_run_before_handing_over_says_the_tunnel_is_unusable(tmp_path, monkeypatch, capsys,
                                                                                   inline_children, tunnel_service):
     """建 run 已经返回、交出 run 标识之前 Ctrl-C：说明 run 已经提交、隧道已不再可用，给出查进度的命令，130、stdout 不输出；
     守护进程没有收到标识，读到标准输入关闭即关闭会话。"""
+    monkeypatch.delenv("AWS_RESOURCE_PREFIX", raising=False)  # 前缀取默认值，照抄的命令逐字可比
     _fake_s3, made, _ = _patch_cloud_handles(monkeypatch, [])
 
     def interrupted_hand_over(self, run_id):
@@ -1852,7 +1936,7 @@ def test_ctrl_c_after_create_run_before_handing_over_says_the_tunnel_is_unusable
     run_id = _definition(made["ddb_tables"][0])["run_id"]
     assert rc == 130 and cap.out == ""
     assert (f"run {run_id} 已经提交，提交命令随后被中断。隧道已不再可用，这个 run 里要访问被测应用的 job 会失败。"
-            f"查进度：gherkai status {run_id} --backend cloud --prefix ") in cap.err
+            f"查进度：gherkai status {run_id} --backend cloud --prefix gherkai- --region us-east-1 --report-dir reports\n") in cap.err
     child = inline_children.only()
     assert child.returncode == 0 and child.notes == [] and tunnel_service.closed
 
@@ -1862,6 +1946,7 @@ def test_ctrl_c_between_handing_over_and_noting_it_does_not_claim_the_tunnel_is_
                                                                                           tunnel_service):
     """SIGINT 恰在 run 标识写进守护进程之后、submit 记下「交成了」之前到达：推迟到记下之后才按中断处理，所以说明里没有「隧道已不再
     可用」——守护进程确实收到了标识，照常持有隧道到 run 结束。"""
+    monkeypatch.delenv("AWS_RESOURCE_PREFIX", raising=False)  # 前缀取默认值，照抄的命令逐字可比
     _fake_s3, made, _ = _patch_cloud_handles(monkeypatch, [])
     real_hand_over = handoff.WatchChannel.hand_over
 
@@ -1876,7 +1961,8 @@ def test_ctrl_c_between_handing_over_and_noting_it_does_not_claim_the_tunnel_is_
     cap = capsys.readouterr()
     run_id = _definition(made["ddb_tables"][0])["run_id"]
     assert rc == 130 and cap.out == ""
-    assert f"run {run_id} 已经提交，提交命令随后被中断。查进度：gherkai status {run_id} --backend cloud --prefix " in cap.err
+    assert (f"run {run_id} 已经提交，提交命令随后被中断。查进度：gherkai status {run_id} --backend cloud --prefix gherkai- "
+            "--region us-east-1 --report-dir reports\n") in cap.err
     assert "隧道已不再可用" not in cap.err
     child = inline_children.only()
     assert child.notes[0].startswith(f"隧道已建立，等待 run {run_id} 结束")
@@ -1886,6 +1972,7 @@ def test_ctrl_c_between_handing_over_and_noting_it_does_not_claim_the_tunnel_is_
 
 def test_ctrl_c_while_printing_the_result_of_a_plain_cloud_submit(tmp_path, monkeypatch, capsys, inline_children):
     """不带隧道、建 run 之后输出结果时 Ctrl-C：说明 run 已经提交、给出查进度的命令，不提隧道，130。"""
+    monkeypatch.delenv("AWS_RESOURCE_PREFIX", raising=False)  # 前缀取默认值，照抄的命令逐字可比
     _fake_s3, made, _ = _patch_cloud_handles(monkeypatch, [])
     real_progress = m._progress
 
@@ -1899,7 +1986,8 @@ def test_ctrl_c_while_printing_the_result_of_a_plain_cloud_submit(tmp_path, monk
     cap = capsys.readouterr()
     run_id = _definition(made["ddb_tables"][0])["run_id"]
     assert rc == 130 and cap.out == ""
-    assert f"run {run_id} 已经提交，提交命令随后被中断。查进度：gherkai status {run_id} --backend cloud --prefix " in cap.err
+    assert (f"run {run_id} 已经提交，提交命令随后被中断。查进度：gherkai status {run_id} --backend cloud --prefix gherkai- "
+            "--region us-east-1 --report-dir reports\n") in cap.err
     assert "隧道" not in cap.err
 
 

@@ -280,7 +280,7 @@ def test_cloud_settle_runs_with_an_unreadable_advancer_is_not_told_the_function_
 def test_cloud_settle_runs_given_a_run_that_does_not_exist_names_the_prefix_and_region(cloud, capsys):
     rc, out, err = _main(capsys, "settle-runs", R5, *CLOUD, "--json")
     assert (rc, out) == (2, "")
-    assert err.splitlines() == [f"未找到 run：{R5}（--prefix 与 --region 是否与提交这个 run 的 submit 一致？）"]
+    assert err.splitlines() == [f"未找到 run：{R5}（--prefix、--region 与所用的 profile 是否与提交这个 run 的 submit 一致？）"]
 
 
 def test_cloud_settle_runs_with_nothing_listed_says_so_without_claiming_there_is_none(cloud, capsys):
@@ -405,7 +405,8 @@ def test_cloud_settle_runs_listing_end_write_failure_says_the_failed_one_is_unce
     assert rc == 2
     assert json.loads(out)["runs"] == [{"run_id": R5, "outcome": "skipped", "reason": "within_deadline"}]
     assert _one_line(err) == (f"读写 run {R4} 的记录失败：{error}。上面列出的已处理完，不确定出错的那个有没有被记为已结束"
-                              f"（可用 gherkai status {R4} --backend cloud --prefix gherkai- 查看），其余的没有改动；读写被限流，请稍后重新执行同一条命令。")
+                              f"（可用 gherkai status {R4} --backend cloud --prefix gherkai- --region us-east-1 --report-dir reports "
+                              "查看），其余的没有改动；读写被限流，请稍后重新执行同一条命令。")
     assert cloud.item(R3) == before
 
 
@@ -712,7 +713,7 @@ def test_cloud_status_wait_on_a_finished_run_shows_it_without_comparing(cloud, c
 @pytest.mark.parametrize("damage", ["missing", "malformed"])
 def test_cloud_status_wait_with_an_unreadable_deadline_does_not_wait(damage, cloud, capsys, monkeypatch):
     """期限读不出（提交记录不存在而运行态在、提交记录内容不合法）：云端只能按期限处置，所以不等待、不改动记录、不比对，以退出码 2 结束，
-    说明读不到允许运行到什么时候，并给出只查看它的 status 命令（带 --backend cloud --prefix）。"""
+    说明读不到允许运行到什么时候，并给出只查看它的 status 命令（带 --backend cloud --prefix、解析出的 --region 与报告前缀）。"""
     cloud.run(R5, PAST)
     if damage == "missing":
         cloud.table.delete_item(Key={"run_id": R5, "item_type": "META"})
@@ -726,8 +727,85 @@ def test_cloud_status_wait_with_an_unreadable_deadline_does_not_wait(damage, clo
     assert (rc, out) == (2, "")
     assert err.splitlines() == [
         f"run {R5} 的提交记录{problem}，读不到它允许运行到什么时候。云端后端的 run 只能按这个时刻记为已结束，所以本命令不等待，"
-        f"也没有改动它的记录；只查看它现在的状态可用 gherkai status {R5} --backend cloud --prefix {PREFIX}。"]
+        f"也没有改动它的记录；只查看它现在的状态可用 gherkai status {R5} --backend cloud --prefix {PREFIX} --region us-east-1 "
+        "--report-dir reports。"]
     assert cloud.item(R5) == before and cloud.lam.calls == []
+
+
+# 处置方说明里给的查看命令里的 profile：每项是（命令行另给的选项、环境变量 AWS_PROFILE、项目配置文件 [common] 的 profile、命令里
+# region 之后应出现的那一段）
+_SETTLE_PROFILE_CASES = {
+    "option": (["--profile", "team dev"], None, None, " --profile 'team dev'"),
+    "config-file": ([], None, "team dev", " --profile 'team dev'"),
+    "environment": ([], "team dev", None, ""),
+    "none": ([], None, None, ""),
+}
+
+
+@pytest.mark.parametrize("sentence", ["status-wait-undecidable", "settle-runs-listing-failure"])
+@pytest.mark.parametrize("given", list(_SETTLE_PROFILE_CASES))
+def test_cloud_settle_notice_commands_carry_only_a_profile_the_user_gave(given, sentence, cloud, capsys, monkeypatch, tmp_path):
+    """处置方说明里给的查看命令与提交时给的经同一处拼出（ADR 0041 决策六「照抄的云端命令」一条）：命令行选项或项目配置文件给的 profile
+    随命令给出，值带空格时加引号；只在环境变量 AWS_PROFILE 里的不带，它的名字不出现在输出里；都没有给时也不带。两句：等待中的
+    status --wait 读不出期限（不等待，给出只查看它的命令），与不给 run 标识的 settle-runs 在结束写失败时给出的查看命令。这个 profile 写在
+    临时的凭证文件里，请求照常由 moto 接住；项目配置文件只取用例自己写的。"""
+    options, env_profile, config_profile, shown = _SETTLE_PROFILE_CASES[given]
+    credentials = tmp_path / "credentials"
+    credentials.write_text("[team dev]\naws_access_key_id = testing\naws_secret_access_key = testing\n", encoding="utf-8")
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(credentials))
+    monkeypatch.delenv("GHERKAI_CONFIG", raising=False)
+    monkeypatch.chdir(tmp_path)
+    if env_profile is not None:
+        monkeypatch.setenv("AWS_PROFILE", env_profile)
+    if config_profile is not None:
+        config = tmp_path / "gherkai.toml"
+        config.write_text(f'[common]\nprofile = "{config_profile}"\n', encoding="utf-8")
+        options = [*options, "--config", str(config)]
+    if sentence == "status-wait-undecidable":
+        cloud.run(R5, PAST)
+        cloud.table.delete_item(Key={"run_id": R5, "item_type": "META"})  # 期限读不出：不等待，给出只查看它的命令
+        rc, out, err = _main(capsys, "status", R5, *CLOUD, *options, "--wait")
+        assert (rc, out) == (2, "")
+        assert err.splitlines()[-1].endswith(
+            f"只查看它现在的状态可用 gherkai status {R5} --backend cloud --prefix {PREFIX} --region us-east-1{shown} "
+            "--report-dir reports。")
+    else:
+        cloud.run(R5, FUTURE)
+        cloud.run(R4, PAST)
+        error = _end_write_error("throttled")
+        monkeypatch.setattr(compose, "_make_ddb_table", _table_failing_the_end_write(error, run_id=R4))
+        rc, out, err = _main(capsys, "settle-runs", *CLOUD, *options, "--json")
+        assert rc == 2
+        assert _one_line(err) == (f"读写 run {R4} 的记录失败：{error}。上面列出的已处理完，不确定出错的那个有没有被记为已结束"
+                                  f"（可用 gherkai status {R4} --backend cloud --prefix {PREFIX} --region us-east-1{shown} "
+                                  "--report-dir reports 查看），其余的没有改动；读写被限流，请稍后重新执行同一条命令。")
+    assert ("team dev" in err) is bool(shown)
+
+
+def test_cloud_explain_wait_command_runs_as_given_with_a_non_default_report_prefix(cloud, capsys, monkeypatch, tmp_path):
+    """后端用了缺省之外的报告前缀时，explain 给出的 `status --wait` 命令带着这条命令的 `--report-dir`，照抄即可执行（ADR 0042 决策四；
+    ADR 0041 决策六「照抄的云端命令」一条）：等待中的 status --wait 与后端比对报告前缀一致，照常把已过期限的 run 记为已结束、按判定给
+    退出码。命令里不带它时，照抄的命令取内建缺省、与后端不一致，以退出码 2 结束。项目配置文件只取用例自己写的（这里没有）：去掉
+    GHERKAI_CONFIG、切到临时目录，执行测试的机器上的配置文件不会另给报告前缀。"""
+    import shlex
+
+    monkeypatch.delenv("GHERKAI_CONFIG", raising=False)
+    monkeypatch.chdir(tmp_path)
+    cloud.lam.env = {KICKER: {"REPORT_DIR": "custom"}, RECONCILER: {"REPORT_DIR": "custom"}}
+    cloud.run(R5, PAST)
+    rc, out, err = _main(capsys, "explain", R5, *CLOUD, "--report-dir", "custom")
+    assert (rc, out) == (0, "")
+    expected = (f"gherkai status {R5} --backend cloud --prefix {PREFIX} --region us-east-1 --report-dir custom --wait")
+    assert err.splitlines() == [f"判定明细尚未落地，可先用 {expected} 等到终态"]
+    program, *argv = shlex.split(expected)
+    assert program == "gherkai"
+    at = argv.index("--report-dir")
+    rc, out, err = _main(capsys, *argv[:at], *argv[at + 2:])  # 去掉报告前缀：取内建缺省，与后端不一致
+    assert (rc, out) == (2, "") and cloud.writer.load_run_state(R5).status is Status.RUNNING
+    rc, out, err = _main(capsys, *argv)
+    assert rc == 1 and cloud.writer.load_run_state(R5).status is Status.ABORTED, err
+    written = cloud.s3.list_objects_v2(Bucket=BUCKET, Prefix=f"custom/{R5}/").get("Contents", [])
+    assert written and cloud.reports(R5) == []  # 报告写在后端所用的前缀之下
 
 
 def test_cloud_status_with_and_without_wait_and_explain_say_the_same_thing_about_an_unreadable_state(cloud, capsys):
@@ -834,7 +912,8 @@ def test_cloud_explain_exits_2_when_the_run_state_is_there_and_the_submission_re
         rc, out, err = _main(capsys, "explain", R5, *CLOUD, *flags)
         assert (rc, out) == (2, ""), flags
         assert err.splitlines() == [f"run {R5} 的提交记录不存在，读不到它的 job 定义，本命令不能显示它；"
-                                    f"只查看它现在的状态可用 gherkai status {R5} --backend cloud --prefix {PREFIX}。"], flags
+                                    f"只查看它现在的状态可用 gherkai status {R5} --backend cloud --prefix {PREFIX} --region us-east-1 "
+                                    "--report-dir reports。"], flags
 
 
 @pytest.mark.parametrize("read", ["peek_definition_header", "read_head", "load_run_state"])
@@ -906,7 +985,7 @@ def test_cloud_status_wait_on_a_run_deleted_while_waiting(deleted, cloud, capsys
     rc, out, err = _main(capsys, "status", R5, *CLOUD, "--wait")
     assert (rc, out, len(polls)) == (2, "", 2)
     if deleted == "the-whole-run":
-        assert _one_line(err) == f"未找到 run：{R5}（--prefix 与 --region 是否与提交这个 run 的 submit 一致？）"
+        assert _one_line(err) == f"未找到 run：{R5}（--prefix、--region 与所用的 profile 是否与提交这个 run 的 submit 一致？）"
     else:
         assert _one_line(err) == (
             f"读写 run {R5} 的记录失败：取不到这个 run 的提交记录里的 job 列表（s3://{BUCKET}/{key}）。本命令没有把它记为已结束；"
@@ -962,7 +1041,7 @@ def test_cloud_settle_runs_installs_the_interrupt_handler_before_any_cloud_read(
 def test_cloud_status_wait_on_a_run_that_does_not_exist(cloud, capsys):
     rc, out, err = _main(capsys, "status", R5, *CLOUD, "--wait")
     assert (rc, out) == (2, "")
-    assert err.splitlines() == [f"未找到 run：{R5}（--prefix 与 --region 是否与提交这个 run 的 submit 一致？）"]
+    assert err.splitlines() == [f"未找到 run：{R5}（--prefix、--region 与所用的 profile 是否与提交这个 run 的 submit 一致？）"]
 
 
 @pytest.mark.parametrize(("signum", "rc"), [(signal.SIGINT, 130), (signal.SIGTERM, 143)], ids=["SIGINT", "SIGTERM"])
@@ -978,7 +1057,7 @@ def test_cloud_status_wait_interrupted_while_waiting_changes_nothing(signum, rc,
 
 
 def test_cloud_status_wait_interrupted_during_its_settle_says_it_settled_with_a_cloud_command(cloud, capsys, monkeypatch):
-    """处置中途收到 Ctrl-C：这次处置照样写成，之后不再显示，说明已记为已结束并给出带 --backend cloud --prefix 的查看命令，130。"""
+    """处置中途收到 Ctrl-C：这次处置照样写成，之后不再显示，说明已记为已结束并给出带 --backend cloud --prefix、--region 与报告前缀的查看命令，130。"""
     cloud.run(R5, PAST)
     real = settle.settle_run
 
@@ -990,7 +1069,8 @@ def test_cloud_status_wait_interrupted_during_its_settle_says_it_settled_with_a_
     monkeypatch.setattr(settle, "settle_run", settle_run)
     rc, out, err = _main(capsys, "status", R5, *CLOUD, "--wait")
     assert (rc, out) == (130, "")
-    assert err.splitlines() == [f"已停止：本命令已把 run {R5} 记为已结束，可用 gherkai status {R5} --backend cloud --prefix {PREFIX} 查看。"]
+    assert err.splitlines() == [f"已停止：本命令已把 run {R5} 记为已结束，可用 gherkai status {R5} --backend cloud --prefix {PREFIX} "
+                                "--region us-east-1 --report-dir reports 查看。"]
     assert cloud.writer.load_run_state(R5).status is Status.ABORTED
 
 

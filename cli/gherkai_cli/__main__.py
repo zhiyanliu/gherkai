@@ -1048,7 +1048,9 @@ def _doctor_devices(target, add) -> None:
         items.append(f"{s.arn}（{'，'.join(facts)}）"
                      + (f"，控制台 {url}" if url else "")
                      + f"，停止命令 aws devicefarm stop-remote-access-session --region {_names.DEVICE_FARM_REGION} --arn {s.arn}"
-                     + (f" --profile {shlex.quote(target.profile)}" if target.profile else ""))
+                     # profile 与云端 gherkai 命令同一判断（`_echoes_profile`）：取自环境变量的不回显。aws 命令在同一个终端里读到同一个
+                     # AWS_PROFILE，但只把它当缺省：终端里另设了访问密钥的环境变量时它用那份密钥；doctor 显式按这个 profile 建会话，不受影响
+                     + (f" --profile {shlex.quote(target.profile)}" if _echoes_profile(target) else ""))
     add("backend", "devices.sessions", False,
         f"{len(sessions)} 个远程访问会话未结束（排队中的也计在内）。正在执行的 run 也有会话，停止前请确认没有 run 在使用它；没有 run 使用的会话"
         "会继续计费并占用设备，最长到 Device Farm 的 150 分钟上限。可在控制台查看，或用各条的停止命令停止（需要 "
@@ -2123,28 +2125,51 @@ def _reserved_report_prefix_message(args, reserved: str) -> str:
             f"它们，也不能落在它们之下。请换一个报告前缀（默认 {BUILTIN_DEFAULTS['report_dir']}）后重新执行。")
 
 
-def _status_cmd(run_id: str, *, report_dir=None, prefix: str | None = None, wait: bool = False) -> str:
-    """打给使用方照抄执行的 `gherkai status` 整条命令（ADR 0042 决策四：提示里的命令要能原样执行）。本机给 report_dir，取入口
-    （`_local_report_root`）解析之后的绝对路径，不取使用者原样给的写法：换了工作目录、原来的符号链接改了指向，照抄的命令仍找到这个 run
-    （ADR 0041 决策六「输出里的本机路径」）；云端给 prefix。每个值都经 shlex.quote：路径带空格时不加引号就粘贴不了。"""
+def _echoes_profile(target: "compose.CloudTarget") -> bool:
+    """给使用者照抄的命令里带不带 profile 名（ADR 0041 决策六「照抄的云端命令」一条）：只回显使用者自己在命令行或项目配置文件里给过的，
+    取自环境变量或交给 SDK 缺省的不带，环境里的 profile 名不打到终端。按解析时记下的来源判断，不比较字符串；云端的 gherkai 命令与 doctor
+    给的 aws 命令都经这里。"""
+    return target.profile_source in (compose.ProfileSource.OPTION, compose.ProfileSource.CONFIG_FILE)
+
+
+def _cloud_locator(target: "compose.CloudTarget") -> list[str]:
+    """照抄的云端 gherkai 命令里定位后端的一段（ADR 0041 决策六「照抄的云端命令」一条）：`--backend cloud --prefix P --region R`，
+    profile 由使用者给过时再带 `--profile NAME`（`_echoes_profile`）。P 与 R 都是这条命令解析之后的值，R 就是这条命令交给 SDK 的那一个，
+    照抄的命令因此落在同一个后端上；region 解析不出时没有可带的值，不带。每个值都经 shlex.quote。各条提示里的云端命令都由
+    `_status_cmd` 与 `_list_runs_cmd` 经这里拼出，判断只在这一处；`status` 另带的报告前缀由 `_status_cmd` 加上，不属于定位后端的这一段
+    （云端的 `list-runs` 不用报告前缀）。"""
+    parts = ["--backend", "cloud", "--prefix", shlex.quote(target.prefix)]
+    if target.region is not None:
+        parts += ["--region", shlex.quote(target.region)]
+    if _echoes_profile(target):
+        parts += ["--profile", shlex.quote(target.profile)]
+    return parts
+
+
+def _status_cmd(run_id: str, *, report_dir, cloud: "compose.CloudTarget | None" = None, wait: bool = False) -> str:
+    """打给使用方照抄执行的 `gherkai status` 整条命令（ADR 0042 决策四：提示里的命令要能原样执行）。两个后端都带 `--report-dir`，
+    所以它是必给的参数。本机给入口（`_local_report_root`）解析之后的绝对路径，不取使用者原样给的写法：换了工作目录、原来的符号链接改了
+    指向，照抄的命令仍找到这个 run（ADR 0041 决策六「输出里的本机路径」）。云端另给这条命令解析出的云端目标，定位的一段由
+    `_cloud_locator` 拼出，report_dir 是这条命令的报告前缀：status 据它给出报告的位置，等待中的 status --wait 另据它读判定明细、写报告，
+    并与后端所用的前缀比对；不带时照抄的命令取的是执行它的地方的缺省或项目配置文件里的值（ADR 0041 决策六「照抄的云端命令」一条）。每个值都经
+    shlex.quote：路径带空格时不加引号就粘贴不了。"""
     parts = ["gherkai", "status", shlex.quote(run_id)]
-    if report_dir is not None:
-        parts += ["--report-dir", shlex.quote(str(report_dir))]
-    if prefix is not None:
-        parts += ["--backend", "cloud", "--prefix", shlex.quote(prefix)]
+    if cloud is not None:
+        parts += _cloud_locator(cloud)
+    parts += ["--report-dir", shlex.quote(str(report_dir))]
     if wait:
         parts.append("--wait")
     return " ".join(parts)
 
 
-def _list_runs_cmd(*, report_dir=None, prefix: str | None = None) -> str:
-    """打给使用方照抄执行的 `gherkai list-runs` 整条命令：本机给 report_dir，云端给 prefix；拼法与 `_status_cmd` 相同（每个值都经
+def _list_runs_cmd(*, report_dir=None, cloud: "compose.CloudTarget | None" = None) -> str:
+    """打给使用方照抄执行的 `gherkai list-runs` 整条命令：本机给 report_dir，云端给云端目标；拼法与 `_status_cmd` 相同（每个值都经
     shlex.quote）。用在提交结果不确定的说明里：run 可能已经建立而提交命令没有拿到它的标识，用它找回。"""
     parts = ["gherkai", "list-runs"]
     if report_dir is not None:
         parts += ["--report-dir", shlex.quote(str(report_dir))]
-    if prefix is not None:
-        parts += ["--backend", "cloud", "--prefix", shlex.quote(prefix)]
+    if cloud is not None:
+        parts += _cloud_locator(cloud)
     return " ".join(parts)
 
 
@@ -2269,30 +2294,52 @@ def _sigint_deferred():
             signal.raise_signal(signal.SIGINT)
 
 
-def _cloud_submit_interrupted(stage: str, run_id: "str | None", *, prefix: str, tunnel_lost: bool) -> str:
+def _cloud_submit_interrupted(stage: str, run_id: "str | None", *, target: "compose.CloudTarget", report_dir: str,
+                              tunnel_lost: bool) -> str:
     """云端 submit 在交接期间被 Ctrl-C 打断时的一句（ADR 0035 决策 3「云端 `submit`」），按建 run 进行到哪一步分三种说法：
     `before`（还没有开始建 run）、`creating`（中断落在建 run 里面：建 run 是数次网络往返，记录可能已经写下、也可能没有）、
     `created`（建 run 已经返回）。`tunnel_lost`：带隧道、且守护进程没有确认收到 run 的标识——它的标准输入随中断关闭，它随之关闭会话。
-    隧道那半句只说隧道已不再可用，不说原因与时刻：守护进程可能在中断之前已经退出，它关闭会话也可能在 submit 退出之后才完成。"""
+    隧道那半句只说隧道已不再可用，不说原因与时刻：守护进程可能在中断之前已经退出，它关闭会话也可能在 submit 退出之后才完成。
+    给出的命令按这次提交解析出的云端目标定位（`_cloud_locator`），`status` 另带这次提交的报告前缀 `report_dir`。`creating` 与建 run
+    结果不确定（`_cloud_create_uncertain`）是同一种不确定，要靠照抄的命令查不到才能说明没有写入，命令之后的提醒同出自
+    `_reminder_without_profile`。"""
     if stage == "before":
         return "已停止提交，没有建立 run。"
     if stage == "creating":
         tail = "隧道已不再可用，这个 run 如果已经写入，其中要访问被测应用的 job 会失败。" if tunnel_lost else ""
-        return f"提交被中断。run {run_id} 可能已经写入云端，可以用 {_list_runs_cmd(prefix=prefix)} 确认。{tail}"
+        return (f"提交被中断。run {run_id} 可能已经写入云端，可以用 {_list_runs_cmd(cloud=target)} "
+                f"确认{_reminder_without_profile(target)}。{tail}")
     tail = "隧道已不再可用，这个 run 里要访问被测应用的 job 会失败。" if tunnel_lost else ""
-    return f"run {run_id} 已经提交，提交命令随后被中断。{tail}查进度：{_status_cmd(run_id, prefix=prefix)}"
+    return f"run {run_id} 已经提交，提交命令随后被中断。{tail}查进度：{_status_cmd(run_id, cloud=target, report_dir=report_dir)}"
 
 
-def _cloud_create_uncertain(run_id: str, cause: "BaseException | None", *, prefix: str, tunneled: bool) -> str:
+# 照抄的云端命令里没有 profile 时（取自环境变量或交给 SDK 的缺省），run 可能已经写入的两句（建 run 结果不确定、中断落在建 run 中间）
+# 在命令之后另作的提醒：用哪份凭证随执行命令的终端里的环境变量而变（ADR 0041 决策六「照抄的云端命令」一条，ADR 0030 决定六「建 run 的
+# 次序与失败时留下的」一项）
+_PROFILE_FROM_TERMINAL_REMINDER = ("（命令里没有带 profile，所用的凭证随终端里的 AWS 环境变量（如 AWS_PROFILE）而变，"
+                                   "请在这些环境变量与这次提交时相同的终端里执行）")
+
+
+def _reminder_without_profile(target: "compose.CloudTarget") -> str:
+    """run 可能已经写入、要靠照抄的命令查不到才能说明没有写入的两句（`_cloud_create_uncertain` 与 `_cloud_submit_interrupted` 的
+    `creating`）在命令之后的提醒：命令里没有 profile 时（`_echoes_profile` 为假）给出 `_PROFILE_FROM_TERMINAL_REMINDER`，带着 profile
+    时为空。两句经这里取，带不带提醒与命令里带不带 profile 是同一个判断。"""
+    return "" if _echoes_profile(target) else _PROFILE_FROM_TERMINAL_REMINDER
+
+
+def _cloud_create_uncertain(run_id: str, cause: "BaseException | None", *, target: "compose.CloudTarget", report_dir: str,
+                            tunneled: bool) -> str:
     """云端 submit 建 run 时写运行态那一步出错（`errors.RunCreationUncertain`）的一句：不确定 run 有没有建成，先按给出的标识查看，
     查不到再重新提交（ADR 0030 决定六「建 run 的次序与失败时留下的」一项）。没有建成的 run 没有运行状态记录，`status` 按标识查不到它。
 
-    查看的命令与提交成功时给的同一条（`_status_cmd`），与云端别的照抄命令一样只带前缀；「查不到」要能说明没有建成，查看就得落在这次
-    提交写入的后端上，所以命令之后提醒：这次提交另给了 `--region` 或 `--profile` 的，查看时同样带上（只说参数名，不把 profile 名打到
-    终端）。`tunneled`：带隧道，守护进程已随失败关闭，run 如果已经建成，其中要访问被测应用的 job 会失败。"""
+    查看的命令与提交成功时给的同一条（`_status_cmd`），带这次提交的前缀、region 与报告前缀，profile 由使用者给过时也在命令里（ADR 0041
+    决策六「照抄的云端命令」一条）。「查不到」要能说明没有建成，查看就得落在这次提交写入的后端上：命令里没有 profile 时（`_echoes_profile`
+    为假：取自环境变量，或交给 SDK 的缺省），用哪份凭证随执行它的终端里的环境变量而变（profile 名、访问密钥），所以命令之后提醒在这些
+    环境变量与这次提交时相同的终端里执行（`_reminder_without_profile`，与中断落在建 run 中间时那一句共用），只说变量名，不说取值。
+    `tunneled`：带隧道，守护进程已随失败关闭，run 如果已经建成，其中要访问被测应用的 job 会失败。"""
     tail = "隧道已不再可用，这个 run 如果已经建成，其中要访问被测应用的 job 会失败。" if tunneled else ""
     return (f"submit --backend cloud 写入 run {run_id} 的运行状态记录时出错（{cause}），不确定这个 run 有没有建成。"
-            f"请先用 {_status_cmd(run_id, prefix=prefix)} 查看，这次提交另给了 --region 或 --profile 的，查看时同样带上；"
+            f"请先用 {_status_cmd(run_id, cloud=target, report_dir=report_dir)} 查看{_reminder_without_profile(target)}；"
             f"查不到这个 run 再重新提交。{tail}")
 
 
@@ -2349,7 +2396,7 @@ def _start_tunnel_watch(args, target, times: "deadline.RunTimes") -> "handoff.Wa
         return channel
     except KeyboardInterrupt:
         _close_owned(owned)
-        _progress(_cloud_submit_interrupted("before", None, prefix=target.prefix, tunnel_lost=False))
+        _progress(_cloud_submit_interrupted("before", None, target=target, report_dir=args.report_dir, tunnel_lost=False))
         return 128 + signal.SIGINT
     finally:
         _close_owned(owned)
@@ -2482,7 +2529,8 @@ def _submit_cloud(args, prepped: Prepared) -> int:
             # 不留下开着的公网隧道；交给它而 run 其实没有建成时，它读不到这个 run，会把隧道一直开到到点时刻
             if channel is not None:
                 _release_after_the_daemon_exits(channel)
-            _progress(_cloud_create_uncertain(run_id, e.__cause__, prefix=target.prefix, tunneled=channel is not None))
+            _progress(_cloud_create_uncertain(run_id, e.__cause__, target=target, report_dir=args.report_dir,
+                                              tunneled=channel is not None))
             return 2
         except Exception as e:
             if not compose.is_botocore_error(e):
@@ -2494,8 +2542,9 @@ def _submit_cloud(args, prepped: Prepared) -> int:
             return 2
         stage = "created"
 
+        status_cmd = _status_cmd(run_id, cloud=target, report_dir=args.report_dir)
         if channel is None:
-            _progress(f"已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度：{_status_cmd(run_id, prefix=target.prefix)}")
+            _progress(f"已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度：{status_cmd}")
         else:
             # 写进守护进程与记下交没交成之间不被中断隔开：中断的说明据 handed 判断隧道还在不在
             with _sigint_deferred():
@@ -2508,14 +2557,14 @@ def _submit_cloud(args, prepped: Prepared) -> int:
                 # 查过之后守护进程才没了：run 已经建成、由云端推进，与守护进程在 submit 退出之后才没了是同一种情形
                 _progress(f"run {run_id} 已经提交，但持有隧道的本机后台进程已经退出（它退出之前如果有输出，原因在上面），"
                           "隧道已不再可用：这个 run 里要访问被测应用的 job 会失败。处理好原因之后请重新提交。")
-            _progress(f"已提交到云端（提交记录已落库，云端已接管推进）。查进度：{_status_cmd(run_id, prefix=target.prefix)}")
+            _progress(f"已提交到云端（提交记录已落库，云端已接管推进）。查进度：{status_cmd}")
         _ignore_interrupts_from_here()  # 之后到返回之间没有非零的出口
         print(run_id)
         return 0
     except KeyboardInterrupt:
         if channel is not None:
             channel.release()  # 先关守护进程的标准输入，再说明；不等它退出：使用者按 Ctrl-C 是要立刻停下
-        _progress(_cloud_submit_interrupted(stage, run_id, prefix=target.prefix,
+        _progress(_cloud_submit_interrupted(stage, run_id, target=target, report_dir=args.report_dir,
                                             tunnel_lost=channel is not None and handed is not True))
         return 128 + signal.SIGINT
     finally:
@@ -2611,11 +2660,12 @@ class _Backend:
     def poll_s(self) -> float:
         return _CLOUD_WAIT_POLL_S if self.is_cloud else _LOCAL_WAIT_POLL_S
 
-    def status_cmd(self, run_id: str) -> str:
-        """只查看这个 run 的 `status` 整条命令（本机带 --report-dir，云端带 --backend cloud --prefix）。"""
+    def status_cmd(self, run_id: str, *, wait: bool = False) -> str:
+        """这个 run 的 `status` 整条命令（本机带 --report-dir，云端带 `_cloud_locator` 拼出的定位参数与这条命令的报告前缀）；`wait` 为真时
+        带 --wait。"""
         if self.is_cloud:
-            return _status_cmd(run_id, prefix=self.cloud.prefix)
-        return _status_cmd(run_id, report_dir=self.report_root)
+            return _status_cmd(run_id, cloud=self.cloud, report_dir=self.report_dir, wait=wait)
+        return _status_cmd(run_id, report_dir=self.report_root, wait=wait)
 
     def not_found(self, run_id: str) -> str:
         """按标识找不到 run 的一句：status、explain、settle-runs 同一句（ADR 0041 决策六；云端见 ADR 0054 决策八「给与不给 run_id」）。"""
@@ -3017,7 +3067,7 @@ def _run_not_found(run_id: str) -> str:
 
 def _cloud_run_not_found(run_id: str) -> str:
     """云端按标识找不到 run（运行态不存在）时的一句：status、explain、settle-runs 同一句（ADR 0054 决策八「给与不给 run_id」）。"""
-    return f"未找到 run：{run_id}（--prefix 与 --region 是否与提交这个 run 的 submit 一致？）"
+    return f"未找到 run：{run_id}（--prefix、--region 与所用的 profile 是否与提交这个 run 的 submit 一致？）"
 
 
 def _status_cloud(args) -> int:
@@ -3584,9 +3634,9 @@ def _explain_emit(args, state, meta: RunMeta, result_store, *, backend: "_Backen
     （存下之后终态没有写成、由结束写结束的 job 先前存下的）不读、不展示。被点名的那一份读不到时打一句说明、以退出码 2 结束：不在存放
     处或属于别的 job 是记录残缺，读取本身失败的说明按后端给出（`_Backend.detail_read_failure`），两个后端在这一处同样处理。
 
-    `wait_hint` 是各自的 `status --wait` 整条命令（local 用 --report-dir、cloud 用 --backend cloud
-    --prefix），取法同 `_render_status`：本函数两路共用，定位信息只有调用方手里有（cloud 的 prefix 已解析、
-    不在 args 上），故必传、不在此自算——「怎么办」给出的命令要能原样运行成功。
+    `wait_hint` 是各自的 `status --wait` 整条命令（local 用 --report-dir，cloud 用 `_cloud_locator` 拼出的定位参数与报告前缀），取法同
+    `_render_status`：本函数两路共用，定位信息只有调用方手里有（cloud 的前缀、region 与 profile 的来源已解析、不在 args 上），故必传、
+    不在此自算——「怎么办」给出的命令要能原样运行成功。
     """
     run_id = args.run_id
     not_landed = f"判定明细尚未落地，可先用 {wait_hint} 等到终态"
@@ -3809,9 +3859,8 @@ def _explain_cloud(args) -> int:
     # 读判定明细本身失败的说明在共用的后半段（`_Backend.detail_read_failure`）；证据读失败在 `_explain_read_evidence` 里归为 evidence_missing
     return _explain_emit(
         args, state, meta, result_store, backend=backend, read_bytes=read_bytes, recover=recover,
-        # 用已解析的 target.prefix（args.prefix 可能是 None，靠 env/默认兜底才成 prefix）；
-        # 刻意不带 --region/--profile，与 status 的 cloud 提示一致（也别把 profile 名打到终端）
-        wait_hint=_status_cmd(args.run_id, prefix=target.prefix, wait=True),
+        # 定位参数取已解析的云端目标（args.prefix 可能是 None，靠环境变量或默认值才定下前缀），与云端别的照抄命令同一处拼出
+        wait_hint=backend.status_cmd(args.run_id, wait=True),
     )
 
 

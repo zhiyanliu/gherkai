@@ -3177,9 +3177,13 @@ def test_doctor_cloud_devices_not_enabled_is_one_optional_row(monkeypatch, capsy
     assert re.search(r"-\s*│\s*backend\.devices\.project", out) and "自检通过" in out
 
 
-def test_doctor_cloud_devices_lists_open_sessions_with_console_link_and_stop_command(monkeypatch, capsys):
+@pytest.mark.parametrize("source, shown", [("OPTION", " --profile 'team dev'"), ("CONFIG_FILE", " --profile 'team dev'"),
+                                            ("ENVIRONMENT", ""), ("NONE", "")])
+def test_doctor_cloud_devices_lists_open_sessions_with_console_link_and_stop_command(monkeypatch, capsys, source, shown):
     """有未到 COMPLETED 的会话（含排队中）→ `backend.devices.sessions` 逐条给会话 ARN、状态、控制台链接与 us-west-2 的停止命令；
-    有残留只标 `-`（正在执行的 run 也有会话，doctor 判断不了是否仍在使用），退出码不变。控制台链接与 explain 同一份拼法。"""
+    有残留只标 `-`（正在执行的 run 也有会话，doctor 判断不了是否仍在使用），退出码不变。控制台链接与 explain 同一份拼法。
+    停止命令里的 profile 与云端 gherkai 命令同一条判断（ADR 0041 决策六「照抄的云端命令」一条）：取自命令行选项或项目配置文件的带上、
+    值带空格时加引号，放在每条停止命令的末尾；取自环境变量 AWS_PROFILE 的不带；doctor 自己的读与列举照常用这个 profile。"""
     from datetime import datetime, timezone
 
     from gherkai_core.device_session import console_url
@@ -3190,7 +3194,8 @@ def test_doctor_cloud_devices_lists_open_sessions_with_console_link_and_stop_com
                 OpenSession(arn=_DF_SESSION_RUNNING, name=None, status="RUNNING", created=None)]
     from dataclasses import replace
     real_resolve = m.compose.resolve_cloud_target
-    monkeypatch.setattr(m.compose, "resolve_cloud_target", lambda **kw: replace(real_resolve(**kw), profile="team"))
+    monkeypatch.setattr(m.compose, "resolve_cloud_target", lambda **kw: replace(
+        real_resolve(**kw), profile="team dev", profile_source=compose.ProfileSource[source]))
     by, calls = _doctor_devices_cloud(monkeypatch, capsys, arn=_DF_PROJECT, sessions=sessions)
     project = by[("backend", "devices.project")]
     assert project["ok"] is True and project["required"] is False and _DF_PROJECT in project["detail"]
@@ -3198,14 +3203,17 @@ def test_doctor_cloud_devices_lists_open_sessions_with_console_link_and_stop_com
     assert row["ok"] is False and row["required"] is False
     detail = row["detail"]
     assert "2 个" in detail and "PENDING" in detail and "RUNNING" in detail and "gherkai-r1-s1" in detail
-    for arn in (_DF_SESSION_QUEUED, _DF_SESSION_RUNNING):
-        # 停止命令带上 doctor 用的 profile：照抄执行时不落到另一套默认凭证
-        assert f"aws devicefarm stop-remote-access-session --region us-west-2 --arn {arn} --profile team" in detail
+    # 各条会话以「；」隔开，每条以它的停止命令结束：使用者给过的 profile 在命令末尾，照抄执行时不落到另一套默认凭证；取自环境变量的不回显
+    items = detail.split("权限）：", 1)[1].split("；")
+    assert len(items) == 2
+    for item, arn in zip(items, (_DF_SESSION_QUEUED, _DF_SESSION_RUNNING)):
+        assert item.endswith(f"，停止命令 aws devicefarm stop-remote-access-session --region us-west-2 --arn {arn}{shown}"), item
         url = console_url(arn)
-        assert url is not None and url in detail
+        assert url is not None and url in item
+    assert ("--profile" in detail) is bool(shown)
     assert "https://us-west-2.console.aws.amazon.com/devicefarm/" in detail
-    assert calls["list"] == [(_DF_PROJECT, "team")]  # 列举用 SSM 读到的项目 ARN，凭证沿用 doctor 的 profile
-    assert [kw["profile"] for kw in calls["read"]] == ["team"]  # 读 SSM 记录同样沿用 doctor 的 profile
+    assert calls["list"] == [(_DF_PROJECT, "team dev")]  # 列举用 SSM 读到的项目 ARN，凭证沿用 doctor 的 profile
+    assert [kw["profile"] for kw in calls["read"]] == ["team dev"]  # 读 SSM 记录同样沿用 doctor 的 profile
 
 
 def test_doctor_cloud_devices_without_open_sessions_passes(monkeypatch, capsys):
@@ -4648,9 +4656,14 @@ def test_explain_cloud_reads_evidence_from_s3(monkeypatch, capsys):
     assert step["evidence"]["acts"][0]["vote"] is False and step["evidence_missing"] is None
 
 
-def test_explain_cloud_not_landed_hint_carries_cloud_locator_flags(monkeypatch, capsys):
-    """云端后端「判定明细尚未落地」给的 status 命令必带 --backend cloud --prefix：照抄要能运行成功，
-    否则落回本机后端、报「未找到 run」还把人引去查 --report-dir（方向指错）。prefix 取已解析的那个。"""
+@pytest.mark.parametrize("options, shown", [
+    ([], " --report-dir reports"),
+    (["--profile", "team dev", "--report-dir", "my reports"], " --profile 'team dev' --report-dir 'my reports'"),
+], ids=["defaults", "profile-and-report-prefix-given"])
+def test_explain_cloud_not_landed_hint_carries_cloud_locator_flags(monkeypatch, capsys, tmp_path, options, shown):
+    """云端后端「判定明细尚未落地」给的 status 命令必带 --backend cloud --prefix 与 --region：照抄要能运行成功，
+    否则落回本机后端、报「未找到 run」还把人引去查 --report-dir（方向指错）。prefix 与 region 取已解析的那个；命令行给的 profile 与
+    报告前缀照样带上、值带空格时加引号，报告前缀是内建缺省时也带（ADR 0041 决策六「照抄的云端命令」一条）。"""
     from gherkai_core.model import JobState, RunState
     job = _explain_job()
     state = RunState(run_id="r", status=Status.PENDING,
@@ -4664,10 +4677,13 @@ def test_explain_cloud_not_landed_hint_carries_cloud_locator_flags(monkeypatch, 
     monkeypatch.setattr(m.compose, "check_backend_skew", lambda **kw: (compose.SKEW_OK, "", "1.4.1"))
     monkeypatch.setattr(m.compose, "build_cloud_stores",
                         lambda **kw: (run_store, _NothingLanded(), object()))
-    rc = m.main(["explain", "r", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1"])
+    monkeypatch.delenv("GHERKAI_CONFIG", raising=False)  # 项目配置文件不另给报告前缀
+    monkeypatch.chdir(tmp_path)
+    rc = m.main(["explain", "r", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", *options])
     err = capsys.readouterr().err
-    assert rc == 0 and "判定明细尚未落地" in err
-    assert "gherkai status r --backend cloud --prefix vfy- --wait" in err
+    assert rc == 0
+    assert err.splitlines() == [f"判定明细尚未落地，可先用 gherkai status r --backend cloud --prefix vfy- --region us-east-1{shown} "
+                                "--wait 等到终态"]
 
 
 @pytest.mark.parametrize("scope", [None, "features/login.feature:6"], ids=["all-scopes", "one-scope"])

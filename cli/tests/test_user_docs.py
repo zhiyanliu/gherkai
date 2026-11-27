@@ -403,3 +403,27 @@ def test_supported_filesystem_list_in_user_docs_matches_the_code():
     unreleased = changelog_unreleased((REPO / "CHANGELOG.md").read_text(encoding="utf-8"))
     assert phrase in page, f"running-and-results.md 里支持的文件系统清单应是：{phrase}"
     assert phrase in unreleased, f"CHANGELOG.md 未发布段里支持的文件系统清单应是：{phrase}"
+
+
+def test_troubleshooting_quotes_the_cloud_copyable_command_sentences_as_the_cli_prints_them():
+    """排障篇逐字引用的两句说明，真值在命令行入口：`submit --backend cloud` 建 run 结果不确定的那一句（`_cloud_create_uncertain`）连同
+    命令里没有 profile 时命令之后的提醒，与云端找不到 run 时括号里的那一句（`_cloud_run_not_found`）。用占位值渲染，把 run 标识、
+    原错误与 `gherkai status` 之后的命令换成「…」，与表格里的引文比对；句子改了而排障篇没有跟上即红。引文取命令里带着 profile 的形态，
+    没有 profile 的形态另渲染一次，核它与引文只差「查看」之后的那句提醒（排障篇在引文之后注明了这一点）。"""
+    from gherkai_cli import __main__ as m
+    from gherkai_runtime import compose
+
+    page = (USER_GUIDE / "troubleshooting.md").read_text(encoding="utf-8")
+    given = compose.resolve_cloud_target(prefix="p-", region="r-1", profile="x")  # 命令行给的 profile：命令里带着它，没有提醒
+    line = m._cloud_create_uncertain("RUN", "CAUSE", target=given, report_dir="d", tunneled=False)
+    quoted = (line.replace(m._status_cmd("RUN", cloud=given, report_dir="d"), "gherkai status …")
+              .replace("RUN", "…").replace("（CAUSE）", "（…）"))
+    assert f"| `{quoted}`（命令里没有 profile 时，「查看」之后另有一句括号里的提醒，见处置一列） |" in page
+    assert f"「{m._PROFILE_FROM_TERMINAL_REMINDER}」" in page
+    bare = compose.resolve_cloud_target(prefix="p-", region="r-1", profile=None)  # 没有给 profile：与引文只差「查看」之后的提醒
+    bare_line = m._cloud_create_uncertain("RUN", "CAUSE", target=bare, report_dir="d", tunneled=False)
+    assert f"查看{m._PROFILE_FROM_TERMINAL_REMINDER}；" in bare_line
+    assert (bare_line.replace(m._PROFILE_FROM_TERMINAL_REMINDER, "")
+            .replace(m._status_cmd("RUN", cloud=bare, report_dir="d"), "gherkai status …")
+            .replace("RUN", "…").replace("（CAUSE）", "（…）")) == quoted
+    assert f"`{m._cloud_run_not_found('RUN').split('RUN', 1)[1]}`" in page

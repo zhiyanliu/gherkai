@@ -521,11 +521,41 @@ def test_resolve_aws_identity_flag_wins_over_env(monkeypatch):
 
 
 def test_resolve_cloud_target_goes_through_resolve_aws_identity(monkeypatch):
-    """cloud 目标解析不自写一份身份解析链——换掉唯一实现即整条链改变（单一事实源锁定）。"""
+    """cloud 目标解析不自写一份身份解析链——换掉唯一实现即整条链改变（单一事实源锁定），profile 的来源也取自它。"""
     monkeypatch.delenv("AWS_PROFILE", raising=False)
-    monkeypatch.setattr(compose, "resolve_aws_identity", lambda r, p, **kw: ("region-x", "profile-x"))
+    monkeypatch.setattr(compose, "resolve_aws_identity_with_source", lambda r, p, **kw: compose.AwsIdentity(
+        "region-x", "profile-x", compose.ProfileSource.CONFIG_FILE))
     t = compose.resolve_cloud_target(prefix="p-")
-    assert (t.region, t.profile) == ("region-x", "profile-x")
+    assert (t.region, t.profile, t.profile_source) == ("region-x", "profile-x", compose.ProfileSource.CONFIG_FILE)
+
+
+def test_resolve_aws_identity_keeps_its_pair_from_the_same_resolution(monkeypatch):
+    """只要 (region, profile) 的调用方经同一个实现：两个函数对同一组输入给出同样的取值。"""
+    monkeypatch.setenv("AWS_PROFILE", "env-prof")
+    monkeypatch.setattr(compose, "resolve_region", lambda r, p, **kw: f"region-of-{p}")
+    ident = compose.resolve_aws_identity_with_source(None, None, config_profile="cfg-p")
+    assert compose.resolve_aws_identity(None, None, config_profile="cfg-p") == (ident.region, ident.profile)
+
+
+@pytest.mark.parametrize("flag, env, config, expected", [
+    ("flag-p", "env-p", "cfg-p", ("flag-p", "OPTION")),
+    (None, "env-p", "cfg-p", ("env-p", "ENVIRONMENT")),
+    (None, None, "cfg-p", ("cfg-p", "CONFIG_FILE")),
+    (None, None, None, (None, "NONE")),
+    ("", "", "cfg-p", ("cfg-p", "CONFIG_FILE")),  # 空字符串与没有给同样处理
+], ids=["option", "environment", "config-file", "none", "empty-counts-as-not-given"])
+def test_resolve_aws_identity_records_which_layer_gave_the_profile(monkeypatch, flag, env, config, expected):
+    """profile 取自哪一层与取值在同一处按同一个顺序判断（ADR 0053 决策 2：选项、环境变量、配置文件）；照抄的云端命令据这个来源决定
+    带不带 `--profile`（ADR 0041 决策六「照抄的云端命令」一条），所以来源要与取到的值对得上。"""
+    if env is None:
+        monkeypatch.delenv("AWS_PROFILE", raising=False)
+    else:
+        monkeypatch.setenv("AWS_PROFILE", env)
+    monkeypatch.setattr(compose, "resolve_region", lambda r, p, **kw: "us-east-1")
+    ident = compose.resolve_aws_identity_with_source(None, flag, config_profile=config)
+    assert (ident.profile, ident.profile_source.name) == expected
+    t = compose.resolve_cloud_target(prefix="p-", profile=flag, config_profile=config)
+    assert (t.profile, t.profile_source.name) == expected
 
 
 # ---- query_capabilities：整份自述对象 + 契约校验 + 按（引擎, steps 目录）缓存（ADR 0036「5.」）----

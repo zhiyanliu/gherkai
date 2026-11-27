@@ -137,6 +137,13 @@ def _no_real_aws_credentials(request, monkeypatch, _empty_aws_file):
 
 
 @pytest.fixture(autouse=True)
+def _no_project_config_from_the_environment(monkeypatch):
+    """用例不读执行测试的机器上经环境变量 `GHERKAI_CONFIG` 指定的项目配置文件：它会另给报告目录、前缀这些值，逐字断言输出的用例
+    结果随之变化。要项目配置文件的用例自己设这个环境变量或给 `--config`；当前目录里的 gherkai.toml 由用例按需切到临时目录来避开。"""
+    monkeypatch.delenv("GHERKAI_CONFIG", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _signal_dispositions_are_restored():
     """入口改动的信号处置在每个用例之后恢复：submit 开始写出 run 标识时把 SIGINT 设为忽略、一直保持到进程退出，两种后台进程的入口
     把 SIGTERM、SIGHUP 与 SIGINT 设为缺省处置。在测试进程里这些入口执行完并不退出，不恢复的话后面的用例收不到 Ctrl-C 的
