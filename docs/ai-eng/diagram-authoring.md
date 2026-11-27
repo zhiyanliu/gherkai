@@ -52,6 +52,7 @@
 - **相对的两个节点之间走直线（workflow v2）**：`straight` 要求两节点之间的净空 ≥ max(28, 标签遮罩宽 + 8)——标签是横在两点之间的，`labelDx` / `labelDy` 挪不掉这条判定；净空不够时缩短标签文字（如「派发一个 job」→「派发 job」）或拉开两节点（`yOffset` 会与别的边的显式 via 起 explicit-pin-conflict，先看哪条边钉了绝对坐标）。`validate --layout-json` 在早期或不完整的失败时只给 diagnostics；完整布局在后期的布局、画布或文字检查被拒时也带几何（`ok: false`）。
 - **回传边（workflow v2）**：优先用预设 `route: "return-left"`；把目标节点对齐到同一列后预设会因端口被占而失效，此时改为 `fromSide` / `toSide` + `channelX` 钉一条走廊（走廊离任何节点边缘 ≥ 28 单位，否则报 route-preset-conflict）并用 `labelSegment` / `labelDx` 把标签放到竖段旁；`layout/constraint` 的 message 里带具体的 labelDy / labelAt 建议值，直接照抄。**别把回传边留给全自动路由**：它会为躲开走廊绕整张画布的外沿。
 - **改标签文字也会动布局（workflow v2）**：列间距是全图统一值、取自最宽的跨列边标签——缩短那条标签会让列距变窄，连带把别的直线边压到 28 单位下限而报错；改字时保持跨列边标签的宽度不变（等宽替换），或改后重新校验全图。lane 标题带是障碍：从最左列节点底边竖直下落会撞下一 lane 的标题文字（explicit-pin-conflict：lane/phase/group label clearance），自动路由的「先右再下」正是为此绕行。
+- **增减 lane 或节点之后，带显式偏移的边标签要重新调**：`labelDy` / `labelDx` 的可行取值由标签周围的节点框、lane 的边框与标题带的位置决定，结构一改这些位置都变，原先调好的偏移不再成立：标签压住节点时校验会报，贴上或跨过 lane 的边框时校验不报（上「校验器的盲区」）。所以结构改动之后把每个带显式偏移的标签当作没有调过，重新校验并导出 PNG 逐个看；取值时标签框的两侧都要看，离上方 lane 的边框与下方 lane 的虚线框各留间距。实测两例：去掉一条 lane 之后，两条边原来的 `labelDy: 100` 把标签压在节点上，改为 28 才落在空白处；从判定框底边竖直下落的分支线上，28 压上方 lane 的边框、56 贴下方 lane 的虚线框、62 两侧都空。
 - **校验常见告警与含义**：`short-interior-segment`（< 16 单位的中间段，多由端口错位造成，调 row / yOffset 对齐）；`label-route-clearance`（标签离线 < 4 单位）；`composition/ambiguous-corridor`（无关边共线重叠 ≥ 8 单位，showcase 下报 error）；`routesOverSuggestedBends`（拐点 > 2）；`desktop-readability`（画布太宽导致最小文字投影 < 6px）。
 
 ## 五、返回与记录
