@@ -694,19 +694,20 @@ def test_recover_from_events_returns_scenarios_absent_from_the_verdict_with_thei
         _ev("a", 10, StepStarted(scenario_id="a:B", step_index=2), 31.0),  # 被中止时正在执行：没有 step_done
         _exit("a", -15),
     ]
-    out = recover_from_events(job, recs, recorded={"a:A"})
+    out = recover_from_events(job, recs, recorded={"a:A"}).scenarios
     assert [(u.scenario_id, u.status) for u in out] == [("a:B", None)]
     b = out[0].steps
     assert [(st.index, st.status) for st in b] == [(0, Status.PASSED), (1, Status.FAILED)]
     assert b[0].duration_ms == 3500.0 and b[1].report_refs == (ref,) and b[1].votes == Votes(yes=0, total=1)
     assert b[1].error_type == "assertion_failed" and b[1].message == "没过"
     # 乱序到达的记录按 seq 归约（与 _reduce_scope 同一排序）
-    assert [u.scenario_id for u in recover_from_events(job, list(reversed(recs)), recorded={"a:A"})] == ["a:B"]
+    assert [u.scenario_id for u in recover_from_events(job, list(reversed(recs)), recorded={"a:A"}).scenarios] == ["a:B"]
     # 判定真值里连 A 都没有：A 带事件流里的判定补取（status 来自 scenario_done），B 仍是未完成
-    out2 = recover_from_events(job, recs, recorded=set())
+    out2 = recover_from_events(job, recs, recorded=set()).scenarios
     assert [(u.scenario_id, u.status, [st.index for st in u.steps]) for u in out2] == [("a:A", Status.PASSED, [0]), ("a:B", None, [0, 1])]
     # 没有任何事件：空；判定真值已有的 scenario 不补
-    assert recover_from_events(job, [], recorded=set()) == [] and recover_from_events(job, recs[:4], recorded={"a:A"}) == []
+    assert recover_from_events(job, [], recorded=set()).scenarios == []
+    assert recover_from_events(job, recs[:4], recorded={"a:A"}).scenarios == []
 
 
 def test_recover_from_events_ignores_scenarios_synthesized_after_scope_error():
@@ -723,9 +724,86 @@ def test_recover_from_events_ignores_scenarios_synthesized_after_scope_error():
         _ev("a", 5, ScopeDone(scope_id="a", status=Status.ERROR, error_type="session_lost", message="丢了")),
     ]
     # 合成的 SKIPPED（C）会进判定真值，故在 recorded 里；B 在途、不在判定真值里 → 补取
-    out = recover_from_events(job, recs, recorded={"a:C"})
+    out = recover_from_events(job, recs, recorded={"a:C"}).scenarios
     assert [(u.scenario_id, u.status, [st.index for st in u.steps]) for u in out] == [("a:B", None, [0])]
     # scope_done(error) 已在事件流、判定真值却一条 scenario 都没有：零事件的 C 仍不能被当成「从事件流补取」（它只是合成的 SKIPPED），
     # 只补事件流里真出现过的 B
-    out2 = recover_from_events(job, recs, recorded=set())
+    out2 = recover_from_events(job, recs, recorded=set()).scenarios
     assert [(u.scenario_id, u.status) for u in out2] == [("a:B", None)]
+
+
+def test_recover_from_events_hands_over_the_sessions_of_the_same_reduction():
+    """补取一并交出同一次归约得出的会话记录（ADR 0042 决策七）：收到 session_closed 的会话带释放结果与占用秒数；只有 session_opened 的
+    会话 release 与 observed_s 为 None，按同一个计量函数计为缺计量、属未确认集；事件流里没有会话事件时为空列表。会话事件之外没有任何
+    step 事件时（获取设备期间被结束），会话照样交出、scenario 为空。"""
+    from gherkai_core.model import SessionClosed, SessionOpened, StepDone, ScenarioStarted
+    from gherkai_core.project import device_metering, unconfirmed_sessions
+
+    steps = (Step(index=0, keyword="When", text="x"),)
+    job = replace(_device_job("d"), scenarios=(Scenario(id="d:A", name="A", steps=steps),))
+    opened = _ev("d", 1, SessionOpened(scope_id="d", name="n-1", origin="created", session_id="arn:1"), 1.0)
+    started = [_ev("d", 2, ScopeStarted(scope_id="d", session_id="arn:1"), 2.0),
+               _ev("d", 3, ScenarioStarted(scenario_id="d:A"), 3.0),
+               _ev("d", 4, StepDone(scenario_id="d:A", step_index=0, status=Status.PASSED), 4.0)]
+    closed = _ev("d", 5, SessionClosed(scope_id="d", name="n-1", release="confirmed", session_id="arn:1", observed_s=612.4), 5.0)
+
+    with_close = recover_from_events(job, [opened, *started, closed], recorded=set())
+    [s] = with_close.sessions
+    assert (s.session_id, s.origin, s.release, s.observed_s) == ("arn:1", "created", "confirmed", 612.4)
+    assert device_metering(with_close.sessions) == (612.4, 0) and unconfirmed_sessions(with_close.sessions) == []
+    assert [u.scenario_id for u in with_close.scenarios] == ["d:A"]
+
+    open_only = recover_from_events(job, [opened, *started], recorded=set())
+    [s] = open_only.sessions
+    assert (s.release, s.observed_s) == (None, None)
+    assert device_metering(open_only.sessions) == (0.0, 1) and unconfirmed_sessions(open_only.sessions) == [s]
+
+    assert recover_from_events(job, started, recorded=set()).sessions == []  # 没有会话事件
+    acquiring = recover_from_events(job, [opened], recorded=set())  # 获取设备期间被结束：只有会话事件
+    assert acquiring.scenarios == [] and [x.name for x in acquiring.sessions] == ["n-1"]
+
+    # 多个会话一并交出，按开启的先后：结果未知的创建尝试、获取期换台之后被替换的（已关闭）与在用的（只有开启事件）。计量与未确认集
+    # 按同一个计量函数算：尝试两者都不计，缺计量只计在用的那一个
+    swap = [_ev("d", 1, SessionOpened(scope_id="d", name="n-0", origin="attempted"), 1.0),
+            _ev("d", 2, SessionOpened(scope_id="d", name="n-1", origin="created", session_id="arn:1"), 2.0),
+            _ev("d", 3, SessionClosed(scope_id="d", name="n-1", release="confirmed", session_id="arn:1", observed_s=40.0), 3.0),
+            _ev("d", 4, SessionOpened(scope_id="d", name="n-2", origin="created", session_id="arn:2"), 4.0),
+            *[replace(r, seq=r.seq + 3) for r in started]]
+    many = recover_from_events(job, swap, recorded=set())
+    assert [(x.name, x.origin, x.release, x.observed_s) for x in many.sessions] == [
+        ("n-0", "attempted", None, None), ("n-1", "created", "confirmed", 40.0), ("n-2", "created", None, None)]
+    assert device_metering(many.sessions) == (40.0, 1)
+    assert [x.name for x in unconfirmed_sessions(many.sessions)] == ["n-0", "n-2"]
+
+
+def test_device_metering_of_an_empty_list_is_a_float_zero_like_the_run_totals():
+    """计量函数对空清单得到浮点 0.0，与 run 级合计的起始值同一类型（ADR 0051 决策 7）：同一个量在 job 级与 run 级的机读输出里写法一致。"""
+    from gherkai_core.project import device_metering
+
+    total, missing = device_metering([])
+    assert (total, missing) == (0.0, 0) and isinstance(total, float) and isinstance(missing, int)
+    assert isinstance(run_totals([], jobs=(_device_job("d"),))["device_observed_s"], float)
+
+
+def test_claimed_without_detail_is_a_started_job_that_has_no_named_detail():
+    """起过 worker 却没有判定明细：带认领时刻、没有点名的明细。没有认领时刻的（没有启动过）与有明细的都不是。"""
+    from gherkai_core.project import claimed_without_detail
+
+    assert claimed_without_detail(JobState("a", Status.ABORTED, claimed_at="2030-01-01T00:00:00+00:00")) is True
+    assert claimed_without_detail(JobState("a", Status.ERROR, claimed_at="2030-01-01T00:00:00+00:00")) is True
+    assert claimed_without_detail(JobState("a", Status.SKIPPED)) is False
+    assert claimed_without_detail(JobState("a", Status.PASSED, claimed_at="2030-01-01T00:00:00+00:00", result_id="0123456789abcdef")) is False
+
+
+def test_append_release_hint_is_the_terminal_functions_rule():
+    """释放提示的追加规则只有一份（ADR 0034 机制二）：未确认集非空时在说明后追加按目标给的提示并列出会话名，说明为空时只有提示；
+    未确认集为空时原样返回。终结函数给出的说明与它逐字相同。"""
+    from gherkai_core.model import SessionRecord
+    from gherkai_core.project import DEVICE_RELEASE_FAILED_HINT, DESKTOP_RELEASE_FAILED_HINT, append_release_hint
+
+    left = [SessionRecord(session_id="arn:1", name="n-1", origin="created")]
+    done = [SessionRecord(session_id="arn:1", name="n-1", origin="created", release="confirmed", observed_s=1.0)]
+    device, web = _device_job("d"), _job("w")
+    assert append_release_hint("m", left, job=device) == f"m；{DEVICE_RELEASE_FAILED_HINT}；未确认停止的会话：n-1"
+    assert append_release_hint(None, left, job=web) == f"{DESKTOP_RELEASE_FAILED_HINT}；未确认停止的会话：n-1"
+    assert append_release_hint("m", done, job=device) == "m" and append_release_hint(None, [], job=device) is None

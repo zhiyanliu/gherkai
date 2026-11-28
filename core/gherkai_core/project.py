@@ -404,13 +404,27 @@ class RecoveredScenario:
     steps: list[StepResult]
 
 
-def recover_from_events(job: Job, records: list[EventRecord], *, recorded: "set[str] | frozenset[str]") -> list[RecoveredScenario]:
-    """从一个 scope 的事件记录里补取判定真值没有的 scenario（ADR 0042 决策七）。
+@dataclass
+class RecoveredScope:
+    """一个 scope 从事件流补取的视图（ADR 0042 决策七）：判定真值里没有的 scenario（`RecoveredScenario`），与这个 scope 的会话记录。
 
-    复用 reduce_event 归约全部事件（与判定路径同一份归约，step 的字段不会另写一遍），然后把「事件流里有 step 记录、却不在
+    sessions 与判定明细里的 `JobResult.sessions` 出自同一份归约（`reduce_event`），形状相同：收到 `session_closed` 的会话带释放结果与
+    占用秒数，只有 `session_opened` 的会话 release 与 observed_s 为 None（计为缺计量、属未确认集）。事件流里没有会话事件时为空列表。
+    只读视图：不写任何记录、不进 RunResult。
+    """
+
+    scenarios: list[RecoveredScenario]
+    sessions: list[SessionRecord]
+
+
+def recover_from_events(job: Job, records: list[EventRecord], *, recorded: "set[str] | frozenset[str]") -> RecoveredScope:
+    """从一个 scope 的事件记录里补取判定真值没有的 scenario 与这个 scope 的会话记录（ADR 0042 决策七）。
+
+    复用 reduce_event 归约全部事件（与判定路径同一份归约，step 的字段与会话记录都不会另写一遍），然后把「事件流里有 step 记录、却不在
     `recorded`（判定真值里已有的 scenario_id）里」的 scenario 按 definition 顺序给出：既含没有 scenario_done 的未完成 scenario，
     也含事件流里有 scenario_done、判定真值却没写进去的 scenario（同步 run 在归约前退出，如进度输出遇到管道断开、收尾排空超时）——
-    判据只能是判定真值有没有，不能是事件流里有没有 scenario_done。不写任何 store、不调终结函数、不改判定。
+    判据只能是判定真值有没有，不能是事件流里有没有 scenario_done。同一次归约得出的会话记录一并交出，调用方只对没有判定明细的 job
+    采用它（有明细的 job 的会话记录在明细里）。不写任何 store、不调终结函数、不改判定。
     """
     result = JobResult(job=job, status=Status.PENDING)
     scenario_status: dict[str, Status] = {}
@@ -430,7 +444,7 @@ def recover_from_events(job: Job, records: list[EventRecord], *, recorded: "set[
         if not steps:
             continue
         out.append(RecoveredScenario(scenario_id=sc.id, status=scenario_status.get(sc.id), steps=steps))
-    return out
+    return RecoveredScope(scenarios=out, sessions=result.sessions)
 
 
 def _reduce_scope(job: Job, recs: list[EventRecord], *, timeout_cause: TimeoutCause,
@@ -528,11 +542,24 @@ def _release_failed_message(unconfirmed: list[SessionRecord], *, device: bool) -
     return "；".join(parts)
 
 
+def append_release_hint(message: str | None, sessions: list[SessionRecord], *, job: Job) -> str | None:
+    """未确认集 U 非空时，在 job 的说明之后追加释放提示并列出会话名（ADR 0034 机制二「U 非空时无论判定为何」条）；U 为空时原样返回。
+
+    唯一一份：终结函数给判定明细里的说明用它，explain 给没有判定明细、会话记录取自事件流的 job 的说明也用它（ADR 0042 决策四
+    「数据来源」段），两处同一种会话事实得到同一句提示。提示那一句按 job 目标给（`is_device_job`）。"""
+    unconfirmed = unconfirmed_sessions(sessions)
+    if not unconfirmed:
+        return message
+    hint = _release_failed_message(unconfirmed, device=is_device_job(job))
+    return f"{message}；{hint}" if message else hint
+
+
 def device_metering(sessions: list[SessionRecord]) -> tuple[float, int]:
     """设备计量合计（ADR 0051 决策 7）：origin 为 created / discovered 且 observed_s 非 None 的各项之和，与同类 origin 里
-    observed_s 为 None 的项数（含没收到 session_closed 的会话）；attempted 两者都不计。observed_s 为 0.0 计入合计、不计缺失。"""
+    observed_s 为 None 的项数（含没收到 session_closed 的会话）；attempted 两者都不计。observed_s 为 0.0 计入合计、不计缺失。
+    合计恒为浮点数，空清单得到 0.0，与 run 级合计（`run_totals`）的起始值同一类型。"""
     real = [s for s in sessions if s.origin != "attempted"]
-    return (sum(s.observed_s for s in real if s.observed_s is not None),
+    return (sum((s.observed_s for s in real if s.observed_s is not None), 0.0),
             sum(1 for s in real if s.observed_s is None))
 
 
@@ -549,6 +576,13 @@ def apply_device_metering(result: JobResult) -> None:
     缺计量 0）；桌面 job 两键保持 None（序列化省键）。"""
     if is_device_job(result.job):
         result.device_observed_s, result.device_observed_missing = device_metering(result.sessions)
+
+
+def claimed_without_detail(state: JobState) -> bool:
+    """这个 job 起过 worker 却没有判定明细：运行态里带认领时刻（起 worker 之前先认领）、没有点名的明细，即执行中被结束写结束
+    （ADR 0031 决定三「结束写」小节）。它开过的会话只记在事件流里：explain 从事件流取它的会话与设备计量（ADR 0042 决策七），报告在它
+    那一行写明设备占用时长没有记录（ADR 0051 决策 7）。没有认领时刻、没有明细的 job 没有启动过，没有会话。"""
+    return state.result_id is None and state.claimed_at is not None
 
 
 # 中止的来源（推进器作出 abort 决定时首先成立的那一个）：fail-fast（某 job 已 error）、interrupt（使用方中断，ADR 0024 终止契约）、
@@ -655,10 +689,7 @@ def finalize_job(
         error_type, message = None, None
         if unconfirmed:  # worker 违约：判定完整却有会话未确认停止 → 改判 ERROR、release_failed
             status, error_type = Status.ERROR, "release_failed"
-    if unconfirmed:
-        hint = _release_failed_message(unconfirmed, device=is_device_job(job))
-        message = f"{message}；{hint}" if message else hint
-    return Termination(status=status, error_type=error_type, message=message)
+    return Termination(status=status, error_type=error_type, message=append_release_hint(message, sessions, job=job))
 
 
 class NonTerminalSnapshot(RuntimeError):
@@ -763,7 +794,8 @@ def run_totals(job_results: list[JobResult], *, jobs: Sequence[Job]) -> dict:
     只改这里。两组键的缺失语义不同，各自保留、不套同一条求和规则：
     - total_tokens 与 total_time_worked_s 各自跨 job 求和，只合计报了这个量的 job：没有任何 job 报时为 None（不假装 0），
       报了 0 照记 0（ADR 0024）。
-    - device_observed_s 与 device_observed_missing 是设备计量（ADR 0051 决策 7），对有明细的设备 job 成对合计，某一键缺失按 0 计入。
+    - device_observed_s 与 device_observed_missing 是设备计量（ADR 0051 决策 7），只对有明细的设备 job 成对合计，某一键缺失按 0 计入。
+      执行中被结束写结束的设备 job 没有明细、不计入：它的占用时长在 run 结束之后才随会话关闭事件出现，只经 explain 给出（同一决策）。
       两键出现与否按运行定义里有没有设备目标的 job 判断，不按明细清单（ADR 0054 决策二）：明细清单可能不全（由结束写结束的 job
       没有明细），设备 job 全部没有启动时两键都是 0、不省键；运行定义里没有设备 job 时两键都是 None（序列化省键）。每个 job 都有明细
       时，有明细的设备 job 恰是运行定义里的设备 job，两种判法结果相同。

@@ -49,6 +49,12 @@ def _result(jobs, details=(), *, ended=None, run_message=None, duration_ms=None,
     return assemble_run_result(meta, state, list(details), duration_ms=duration_ms)
 
 
+def _explain_doc(results, **kw) -> dict:
+    """explain 文档，results 里都是有判定明细的 job：会话与计量取自明细，来源按 `verdict` 逐个给出（`explain_to_dict` 要求每个 scope
+    都有来源）。"""
+    return render.explain_to_dict(results=results, session_sources={jr.scope_id: "verdict" for jr in results}, **kw)
+
+
 def _sample_run() -> RunResult:
     job = Job(scope_id="features/demo.feature:6", scope_name="demo", engine="midscene", scenarios=(), timeout_s=300.0)
     return _result(
@@ -283,7 +289,7 @@ def test_explain_carries_sessions_and_metering_and_skips_evidence_note_for_synth
                    scenarios=[ScenarioResult(scenario_id="d:0", status=Status.SKIPPED, steps=[
                        StepResult(index=0, status=Status.SKIPPED, shortcircuited=False),
                        StepResult(index=1, status=Status.SKIPPED, shortcircuited=False)])])
-    doc = render.explain_to_dict(run_id="r", status="error", results=[jr], evidence_reader=lambda refs: (None, "no_ref"))
+    doc = _explain_doc([jr], run_id="r", status="error", evidence_reader=lambda refs: (None, "no_ref"))
     scope = doc["scopes"][0]
     assert scope["sessions"][0]["origin"] == "attempted" and scope["device_observed_s"] == 0.0 and scope["device_observed_missing"] == 0
     assert scope["has_step_records"] is True  # 合成记录也是记录：判定块不按「零记录」渲染
@@ -305,8 +311,8 @@ def test_explain_prints_verdict_line_for_error_with_error_type_regardless_of_rec
     recorded = [ScenarioResult(scenario_id="d:0", status=Status.PASSED, steps=[StepResult(index=0, status=Status.PASSED)])]
 
     def text(jr):
-        return render.render_explain_text(render.explain_to_dict(run_id="r", status=jr.status.value, results=[jr],
-                                                                 evidence_reader=lambda refs: (None, "no_ref")), expand_passed=True)
+        return render.render_explain_text(_explain_doc([jr], run_id="r", status=jr.status.value,
+                                                        evidence_reader=lambda refs: (None, "no_ref")), expand_passed=True)
 
     with_records = text(JobResult(job=job, status=Status.ERROR, error_type="release_failed", message="m", scenarios=recorded))
     assert "判定：error  (release_failed: m)" in with_records and "诊断细节见 worker 日志" not in with_records
@@ -316,7 +322,7 @@ def test_explain_prints_verdict_line_for_error_with_error_type_regardless_of_rec
         bare = text(JobResult(job=job, status=Status.ERROR, error_type="engine_error", message=empty, scenarios=recorded))
         assert "判定：error  (engine_error)" in bare and "engine_error:" not in bare
     assert "判定：" not in text(JobResult(job=job, status=Status.PASSED, scenarios=recorded))
-    desktop = render.explain_to_dict(run_id="r", status="passed", results=_sample_run().details, evidence_reader=lambda refs: (None, "no_ref"))
+    desktop = _explain_doc(_sample_run().details, run_id="r", status="passed", evidence_reader=lambda refs: (None, "no_ref"))
     assert "sessions" not in desktop["scopes"][0]  # 没有会话记录的桌面 job 省键
 
 
@@ -331,7 +337,7 @@ def test_explain_lists_job_report_refs_under_scope_line_even_with_step_records()
     for status in (Status.FAILED, Status.PASSED):
         jr = JobResult(job=job, status=status, report_refs=(ref,),
                        scenarios=[ScenarioResult(scenario_id="d:0", status=status, steps=[StepResult(index=0, status=status)])])
-        doc = render.explain_to_dict(run_id="r", status=status.value, results=[jr], evidence_reader=lambda refs: (None, "no_ref"))
+        doc = _explain_doc([jr], run_id="r", status=status.value, evidence_reader=lambda refs: (None, "no_ref"))
         scope = doc["scopes"][0]
         assert scope["has_step_records"] is True
         assert scope["report_refs"] == [{"kind": "report", "ref": "file:///x/report.html", "label": "Midscene report"}]
@@ -346,13 +352,28 @@ def test_explain_text_points_at_worker_logs_only_for_a_job_that_started_a_worker
     （`unclaimed`，运行态里没有认领时刻）只给判定行里的状态与说明（ADR 0042 决策四「记录缺口的两种情形」条）。JSON 文档两者相同。"""
     fail_fast = RUN_ENDINGS["fail-fast"]
     job = Job(scope_id="b", scope_name="b", engine="novaact", scenarios=(), timeout_s=300.0)
-    doc = render.explain_to_dict(run_id="r", status="error", evidence_reader=lambda refs: (None, None),
+    doc = render.explain_to_dict(run_id="r", status="error", evidence_reader=lambda refs: (None, None), session_sources={"b": None},
                                  results=[JobResult(job=job, status=Status.SKIPPED, message=fail_fast.skipped_message)])
     verdict = f"判定：skipped  ({fail_fast.skipped_message})"
     started = render.render_explain_text(doc)
     assert verdict in started and "诊断细节见 worker 日志" in started
     never = render.render_explain_text(doc, unclaimed=frozenset({"b"}))
     assert verdict in never and "诊断细节见 worker 日志" not in never
+
+
+def test_explain_to_dict_takes_the_session_source_of_every_scope_from_the_caller():
+    """会话与计量的来源只有调用方知道（这个 job 有没有判定明细、补取到了没有），渲染器不设缺省：漏给某个 scope 的来源即抛出，不把它
+    标成取自判定明细。给了就原样进 `sessions_source`，补取提示的前半句也按它选（取自明细的不说补不到会话记录）。"""
+    import pytest
+
+    job = Job(scope_id="d", scope_name="d", engine="midscene", scenarios=(), timeout_s=300.0, target=Target(device="android", ui_kind="web"))
+    jr = JobResult(job=job, status=Status.ABORTED, message="m")
+    with pytest.raises(KeyError):
+        render.explain_to_dict(run_id="r", status="aborted", results=[jr], session_sources={}, evidence_reader=lambda refs: (None, None))
+    for source, prefix in ((None, render._ABORTED_NO_SESSIONS_HINT), ("verdict", render._ABORTED_PARTIAL_HINT)):
+        [scope] = render.explain_to_dict(run_id="r", status="aborted", results=[jr], session_sources={"d": source},
+                                         recovery_errors={"d": "原因"}, evidence_reader=lambda refs: (None, None))["scopes"]
+        assert scope["sessions_source"] == source and scope["aborted_hint"] == f"{prefix}：原因"
 
 
 def test_device_header_lines_show_device_and_console_link():
@@ -374,7 +395,7 @@ def test_device_header_lines_show_device_and_console_link():
     url = "https://us-west-2.console.aws.amazon.com/devicefarm/home?region=us-west-2#/mobile/projects/proj-1/sessions/sess-1"
     txt = render.render_text(run)
     assert "设备: ios iPhone 15 17.5 （u-1）" in txt and f"设备控制台: {url}" in txt  # 取代表会话（session_id）那条的 device，不取首条
-    doc = render.explain_to_dict(run_id="r", status="passed", results=[jr], evidence_reader=lambda refs: (None, "no_ref"))
+    doc = _explain_doc([jr], run_id="r", status="passed", evidence_reader=lambda refs: (None, "no_ref"))
     etxt = render.render_explain_text(doc)
     # explain 的文本 key 用 JSON 字段名（ADR 0042 决策四）；控制台链接同时进 explain JSON 的 scopes[].console_url
     assert "device: platform=ios  model=iPhone 15  osVersion=17.5  unit=u-1" in etxt and f"console_url: {url}" in etxt
@@ -390,7 +411,7 @@ def test_device_header_lines_show_device_and_console_link():
                      sessions=[sessions[0], SessionRecord(session_id=arn, name="n1", origin="created", release="confirmed", observed_s=2.0)])
     bare_run = _result([job], [bare])
     assert "设备:" not in render.render_text(bare_run) and f"设备控制台: {url}" in render.render_text(bare_run)
-    bare_doc = render.explain_to_dict(run_id="r", status="passed", results=[bare], evidence_reader=lambda refs: (None, "no_ref"))
+    bare_doc = _explain_doc([bare], run_id="r", status="passed", evidence_reader=lambda refs: (None, "no_ref"))
     assert "device:" not in render.render_explain_text(bare_doc) and "console_url" in bare_doc["scopes"][0]
 
 
@@ -427,7 +448,7 @@ def test_explain_renders_device_evidence_fields_and_extraction_failure():
     def reader(refs):
         return table.get(refs[0].ref, (None, "no_ref")) if refs else (None, "no_ref")
 
-    doc = render.explain_to_dict(run_id="r", status="failed", results=[jr], evidence_reader=reader)
+    doc = _explain_doc([jr], run_id="r", status="failed", evidence_reader=reader)
     txt = render.render_explain_text(doc)
     assert "step_kind: navigation" in txt and "url: null  (url_missing: no_web_context)" in txt
     assert "controls: items=26  total=40  truncated=true" in txt and "type=Button  id=login  text=登录  a11y_id=btn-login" in txt
@@ -436,7 +457,7 @@ def test_explain_renders_device_evidence_fields_and_extraction_failure():
     assert render._DEVICE_EVIDENCE_LOST in txt and "无 AI 证据" not in txt
     full = render.render_explain_text(doc, full=True)
     assert "其余 6 项已省略" not in full and "text=t24" in full
-    desktop_doc = render.explain_to_dict(run_id="r", status="failed", results=_sample_run().details, evidence_reader=lambda refs: (None, "no_ref"))
+    desktop_doc = _explain_doc(_sample_run().details, run_id="r", status="failed", evidence_reader=lambda refs: (None, "no_ref"))
     desktop = render.render_explain_text(desktop_doc)
     assert "step_kind" not in desktop and render._DEVICE_EVIDENCE_LOST not in desktop
 
@@ -462,7 +483,7 @@ def test_desktop_job_with_sessions_lists_sessions_without_device_hints():
     txt = render.render_text(run)
     assert "未确认停止的会话: bs-left" in txt and f"{render._ATTEMPTED_LABEL}: gherkai:r:ab12:2:w" in txt
     assert "设备占用时长" not in txt and "设备:" not in txt and "设备控制台" not in txt
-    doc = render.explain_to_dict(run_id="r", status="error", results=[jr], evidence_reader=lambda refs: (None, "no_ref"))
+    doc = _explain_doc([jr], run_id="r", status="error", evidence_reader=lambda refs: (None, "no_ref"))
     scope = doc["scopes"][0]
     assert [s["name"] for s in scope["sessions"]] == ["bs-ok", "bs-left", "gherkai:r:ab12:2:w"]
     assert not {"device_observed_s", "device_observed_missing", "console_url"} & set(scope)

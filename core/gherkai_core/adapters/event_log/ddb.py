@@ -40,8 +40,9 @@ _EXITED_AT_ATTR = "exited_at"
 
 # events 表 TTL（[0033] 决定：events 是进度脚手架、只留 7 天）——写端（worker 的 EventSink）给每条 event item
 # 写 `expires_at = emit 时刻 + 本值`，故读端反解 emit 墙钟为 `expires_at - 本值`（见 _emit_ts）。
-# **与写端同一个数**：写端改 TTL 必须同步这里，否则反解出的墙钟整体偏移。
-_EVENTS_TTL_S = 7 * 24 * 60 * 60
+# **与写端同一个数**：写端改 TTL 必须同步这里，否则反解出的墙钟整体偏移。explain 也按它判断一个 job 的事件是否可能已有过期的
+# （ADR 0042 决策七「explain 的用法」：认领时刻加本值不晚于现在的 job 不从事件流补取）。
+EVENTS_TTL_S = 7 * 24 * 60 * 60
 
 
 class DdbEventLog:
@@ -101,13 +102,13 @@ class DdbEventLog:
     def _emit_ts(item) -> float:
         """从 events item 还原 worker emit 墙钟（reduce_event 的 now，供算时长）。
 
-        写端（worker EventSink）写 `expires_at = emit 时刻 + TTL`（[0033]/[0024]），故减 `_EVENTS_TTL_S` 即 emit
+        写端（worker EventSink）写 `expires_at = emit 时刻 + TTL`（[0033]/[0024]），故减 `EVENTS_TTL_S` 即 emit
         epoch 秒。缺 expires_at（不该发生）→ 0.0（时长算不准、但不影响判定，判定不依赖墙钟）。
         """
         exp = item.get("expires_at")
         if exp is None:
             return 0.0
-        return float(exp) - _EVENTS_TTL_S
+        return float(exp) - EVENTS_TTL_S
 
     def has_exit(self, scope_id: str) -> bool:
         """单个 scope 有没有退出记录（**只读**，退出记录键位确定 → 单 item 点查、不走 records() 重放整 run）。

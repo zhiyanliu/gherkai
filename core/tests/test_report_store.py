@@ -436,6 +436,30 @@ def test_index_lists_jobs_ended_without_detail_after_the_detailed_ones_without_a
     assert "执行这个 run 的 gherkai 进程已退出（已记为已结束）" in txt  # run 级说明在摘要里
 
 
+def test_index_notes_the_unrecorded_device_metering_only_for_a_device_job_ended_while_running(tmp_path):
+    """执行中被结束写结束的设备 job（带认领时刻、没有判定明细）在它那一行写明设备占用时长没有记录、可以用 explain 查看（ADR 0051 决策 7）；
+    没有启动过的设备 job 与执行中被结束的桌面 job 不写这一句。run 级合计不动：只合计有判定明细的 job，这里为 0.0 与 0。报告不读事件。"""
+    from gherkai_core.adapters.report_store.local import DEVICE_METERING_NOT_RECORDED
+    from gherkai_core.model import Target
+
+    claimed = "2026-09-10T08:06:31+00:00"
+    device = Target(device="android", ui_kind="web")
+    jobs = (Job(scope_id="d", scope_name="d", engine="midscene", scenarios=(), timeout_s=300.0, target=device),
+            Job(scope_id="p", scope_name="p", engine="midscene", scenarios=(), timeout_s=300.0, target=device),
+            Job(scope_id="w", scope_name="w", engine="novaact", scenarios=(), timeout_s=300.0))
+    meta = RunMeta(run_id="metering", created_at="", jobs=jobs, deadline_at="2026-01-01T01:00:00+00:00")
+    states = {"d": JobState("d", Status.ABORTED, session_id="arn:d", claimed_at=claimed, message="没有结果"),
+              "p": JobState("p", Status.SKIPPED, message="没有启动"),
+              "w": JobState("w", Status.ABORTED, session_id="bs-1", claimed_at=claimed, message="没有结果")}
+    run = assemble_run_result(meta, RunState(run_id="metering", status=Status.ABORTED, jobs=states), [], duration_ms=None)
+    assert (run.device_observed_s, run.device_observed_missing) == (0.0, 0)
+    txt = _uri_to_path(LocalReportStore(tmp_path).write(run.run_id, run)).read_text(encoding="utf-8")
+    rows = {sid: txt[txt.index(f"<code>{sid}</code>"):] for sid in ("d", "p", "w")}
+    assert DEVICE_METERING_NOT_RECORDED in rows["d"].split("<code>p</code>")[0]
+    assert txt.count(DEVICE_METERING_NOT_RECORDED) == 1  # p（没有启动过）与 w（桌面）都没有
+    assert "gherkai explain" in DEVICE_METERING_NOT_RECORDED and "ADR" not in DEVICE_METERING_NOT_RECORDED
+
+
 def test_index_html_step_reason_follows_job_style_and_has_no_orphan_css_class(tmp_path):
     """step 原因（ADR 0042 决策三）沿用 job 行两分支：有 error_type → 同一个 err 红 span「error_type: message」；
     无分类 → note 灰。并固化「页面用到的每个 class 都在 <style> 里有定义」，防再出现孤儿类。"""

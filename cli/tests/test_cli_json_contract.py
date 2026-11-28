@@ -459,10 +459,13 @@ def _sample_evidence() -> dict:
 def test_explain_json_keys_are_documented():
     """explain 的样例由**真渲染器**从手搭 JobResult + evidence 夹具生成（否则 evidence 那批键根本不进比对）；桌面与设备 job 各一个，
     设备 job 的 sessions[] 与两个计量键也进差集。"""
-    doc = render.explain_to_dict(run_id="r", status="failed", results=_sample_run_result().details,
+    details = _sample_run_result().details
+    results, sources = m._explain_session_views(details, without_detail=frozenset(), claimed_without=frozenset(), recovered={})
+    doc = render.explain_to_dict(run_id="r", status="failed", results=results, session_sources=sources,
                                  evidence_reader=lambda refs: (_sample_evidence(), None))
     dev = next(s for s in doc["scopes"] if s["scope_id"] == "d.feature:3")
     assert {"sessions", "device_observed_s", "device_observed_missing", "console_url"} <= set(dev) and len(dev["sessions"]) == 3  # 正向断言，防空集变绿
+    assert dev["sessions_source"] == "verdict"  # 有判定明细的 job 的会话与计量取自明细
     assert "sessions" not in next(s for s in doc["scopes"] if s["scope_id"] == "f.feature:3")
     _assert_documented(doc, section="explain", opaque={"args", "result", "provider_minutes", "device"})
 
@@ -475,13 +478,53 @@ def test_explain_json_for_a_job_without_detail_is_documented():
     result = _sample_run_result()
     js = result.state.jobs["s.feature:3"]
     job = next(o.job for o in result.jobs if o.scope_id == "s.feature:3")
-    doc = render.explain_to_dict(run_id="r", status="error", results=[_explain_skeleton(job, js)],
+    results, sources = m._explain_session_views([_explain_skeleton(job, js)], without_detail=frozenset({"s.feature:3"}),
+                                                claimed_without=frozenset(), recovered={})
+    doc = render.explain_to_dict(run_id="r", status="error", results=results, session_sources=sources,
                                  evidence_reader=lambda refs: (None, None))
     [scope] = doc["scopes"]
     assert (scope["scope_id"], scope["status"], scope["message"], scope["has_step_records"]) == (
         "s.feature:3", "skipped", _FAIL_FAST.skipped_message, False)
     _assert_documented(doc, section="explain")
     assert "已结束而没有判定明细的 job" in _sections()["explain"] and "取自运行状态记录" in _sections()["explain"]
+
+
+def test_explain_json_for_jobs_ended_while_running_is_documented():
+    """执行中被结束、没有判定明细的设备 job：会话与计量取自事件流补取的一个（来源 `events`、计量是数、带补到的 step），与事件流里没有
+    它的记录、补取不到的一个（来源 null、两键为 null、带补取提示）。样例经 explain 的同一条装配（骨架、补取、会话视图）生成，事件流由
+    读事件的那个参数给出，只在补取一路出现的键与取值因此也进差集。"""
+    from gherkai_core.model import ScenarioStarted, SessionClosed, SessionOpened, StepDone
+    from gherkai_core.project import EventRecord
+
+    result = _sample_run_result()
+    dev = next(o.job for o in result.jobs if o.scope_id == "d.feature:3")
+    seen, lost = (dataclasses.replace(dev, scope_id=sid) for sid in ("d1.feature:3", "d2.feature:3"))
+    claimed = "2026-01-01T00:00:01+00:00"
+    states = {j.scope_id: M.JobState(j.scope_id, M.Status.ABORTED, session_id=_DF_ARN, claimed_at=claimed, message="m")
+              for j in (seen, lost)}
+    skeletons = [m._explain_skeleton(j, states[j.scope_id]) for j in (seen, lost)]
+    first = seen.scenarios[0]
+    lines = [SessionOpened(scope_id="d1.feature:3", name="n-a", origin="created", session_id=_DF_ARN,
+                           device={"platform": "android", "model": "Pixel 8"}),
+             ScenarioStarted(scenario_id=first.id),
+             StepDone(scenario_id=first.id, step_index=first.steps[0].index, status=M.Status.PASSED),
+             SessionClosed(scope_id="d1.feature:3", name="n-a", release="confirmed", session_id=_DF_ARN, observed_s=42.0)]
+    events = [EventRecord(scope_id="d1.feature:3", kind="event", seq=i, emit_ts=float(i), event=e) for i, e in enumerate(lines, 1)]
+    recovered, errors = m._explain_recover(skeletons, lambda scope_ids: (events, None), states=states, unclaimed=frozenset(),
+                                           claimed_without=frozenset(states), events_retention_s=None)
+    results, sources = m._explain_session_views(skeletons, without_detail=frozenset(states), claimed_without=frozenset(states),
+                                                recovered=recovered)
+    doc = render.explain_to_dict(run_id="r", status="aborted", results=results, session_sources=sources, recovered=recovered,
+                                 recovery_errors=errors, evidence_reader=lambda refs: (None, None))
+    by = {s["scope_id"]: s for s in doc["scopes"]}
+    one, two = by["d1.feature:3"], by["d2.feature:3"]
+    assert (one["sessions_source"], one["device_observed_s"], one["device_observed_missing"], len(one["sessions"])) == (
+        "events", 42.0, 0, 1)  # 正向断言，防空集变绿
+    assert one["recovered_steps"] == 1 and one["scenarios"][0]["steps"][0]["record_source"] == "events"
+    assert one["scenarios"][0]["unfinished"] is True
+    assert (two["sessions_source"], two["device_observed_s"], two["device_observed_missing"], two["sessions"]) == (None, None, None, [])
+    assert two["aborted_hint"] is not None and one["aborted_hint"] is None
+    _assert_documented(doc, section="explain", opaque={"provider_minutes", "device"})
 
 
 def test_settle_runs_json_keys_are_documented(tmp_path, capsys):

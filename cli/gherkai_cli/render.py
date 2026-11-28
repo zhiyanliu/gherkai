@@ -714,8 +714,10 @@ def plan_to_dict(jobs: list[Job], default_engine: str, dispatch: dict | None = N
 
 _NO_RECORD = "无记录（未执行或未上报）"          # 骨架有、判定记录没有的 step / scenario
 _THOUGHT_BUDGET = 800                            # 单段推理文本的字符预算（ADR 0042 决策四「文本预算」）
-# 中止 job 的提示语：只在需要从事件流补取却补不到时打，后接原因（ADR 0042 决策七）
+# 中止 job 的提示语：只在需要从事件流补取却补不到或不补取时打，后接原因（ADR 0042 决策七）。没有判定明细的 job 的会话记录也取自
+# 事件流，补不到时连同会话一并说明（设备 job 的两个计量键随之为 null）；有判定明细的 job 会话取自明细，用前一句
 _ABORTED_PARTIAL_HINT = "本 job 被中止，无法从事件流补取已执行 step 的记录与证据"  # 后接原因（ADR 0042 决策七）
+_ABORTED_NO_SESSIONS_HINT = "本 job 被中止，无法从事件流补取已执行 step 的记录、证据与会话记录"  # 后接原因
 _FROM_EVENTS = "（记录取自事件流）"
 _UNFINISHED = "未完成"
 _EVIDENCE_MISSING_TEXT = {
@@ -747,7 +749,8 @@ def explain_step_expands(step: dict, *, expand_passed: bool) -> bool:
 def explain_to_dict(*, run_id: str, status: str | None, results: list[JobResult],
                     evidence_reader, wants_evidence=None,
                     scenario_ids: "set[str] | None" = None, step_index: int | None = None,
-                    recovered: "dict | None" = None, recovery_errors: "dict | None" = None) -> dict:
+                    recovered: "dict | None" = None, recovery_errors: "dict | None" = None,
+                    session_sources: "dict[str, str | None]") -> dict:
     """把 JobResult 列表 + evidence 合成 explain 的机读文档（形状即 ADR 0042 决策四的 JSON 形态）。
 
     **骨架是 job 定义**（`JobResult.job`）而非判定记录：worker 被外部中止时未完成的 scenario 不进 `jobs/*.json`，
@@ -758,21 +761,27 @@ def explain_to_dict(*, run_id: str, status: str | None, results: list[JobResult]
     wants_evidence(step_dict) → bool：None 表示每个有记录的 step 都读（`--json` 契约要求全给）；文本模式传
     `explain_step_expands` 的绑定版，跳过不渲染的 step（见其 docstring）。
     scenario_ids / step_index：`--scenario` / `--step` 的筛选结果（None 表示不筛）；匹配器在前端（它还要出候选清单）。
-    recovered：scope_id → 从事件流补取的 scenario（project.RecoveredScenario 列表，ADR 0042 决策七）；补到的 step 以
-    record_source="events" 进文档，scenario 的 status 取事件流里的 scenario_done（没有即 null 并标 unfinished）。
-    recovery_errors：scope_id → 需要补取却补不到时的原因（事件流读不到、或事件流里没有这个 job 的记录），落到该 scope 的 aborted_hint。
+    recovered：scope_id → 从事件流补取的视图（`project.RecoveredScope`，ADR 0042 决策七），这里只用其中的 scenario：补到的 step 以
+    record_source="events" 进文档，scenario 的 status 取事件流里的 scenario_done（没有即 null 并标 unfinished）。会话记录由调用方
+    先放进 results 里那一项（`_explain_session_views`），这里与有明细的 job 同样渲染。
+    recovery_errors：scope_id → 需要补取却补不到或不补取时的原因（事件流读不到、事件流里没有这个 job 的记录、云端过了事件保留期），
+    落到该 scope 的 aborted_hint。
+    session_sources：scope_id → 会话记录与设备计量的来源（`verdict` / `events` / None），随 sessions 进文档为 `sessions_source`。
+    必传、results 里每个 scope 都要有一项：来源只有调用方知道（这个 job 有没有判定明细、补取到了没有），这里不设缺省，免得漏传时把
+    没有明细的 job 标成取自明细（`_explain_session_views` 给出它）。来源不是判定明细的 scope 补不到时，aborted_hint 连同会话一并说明。
     """
     scopes = []
     recovered = recovered or {}
     recovery_errors = recovery_errors or {}
     for jr in results:
         recovery_error = recovery_errors.get(jr.scope_id)
+        sessions_source = session_sources[jr.scope_id]
         by_scenario = {sr.scenario_id: sr for sr in jr.scenarios}
-        from_events = {u.scenario_id: u for u in recovered.get(jr.scope_id, [])}
-        # 记录缺口按**整个 job 定义**算、不受 --scenario/--step 影响：aborted_hint 说的是这个 job 的事实，
+        rec_scope = recovered.get(jr.scope_id)
+        from_events = {u.scenario_id: u for u in (rec_scope.scenarios if rec_scope is not None else [])}
+        # 记录缺口按**整个 job 定义**算、不受 --scenario/--step 影响：has_step_records 与 aborted_hint 说的是这个 job 的事实，
         # 不该随筛选闪烁。
         recorded = {(sr.scenario_id, st.index) for sr in jr.scenarios for st in sr.steps}
-        total_steps = sum(len(sc.steps) for sc in jr.job.scenarios)
         scenarios = []
         for sc in jr.job.scenarios:
             if scenario_ids is not None and sc.id not in scenario_ids:
@@ -829,10 +838,10 @@ def explain_to_dict(*, run_id: str, status: str | None, results: list[JobResult]
             "message": jr.message,
             "session_id": jr.session_id,
             "report_refs": [ref_to_dict(rr) for rr in jr.report_refs],
-            # 被中止 job 的 step 记录正常从事件流补取（ADR 0042 决策七）；只有需要补取却读不到时才打这句并带原因
-            "aborted_hint": (f"{_ABORTED_PARTIAL_HINT}：{recovery_error}"
-                             if recovery_error is not None and jr.status in (Status.ABORTED, Status.ERROR) and len(recorded) < total_steps
-                             else None),
+            # 被中止 job 的 step 记录（没有判定明细的还有会话记录）正常从事件流补取（ADR 0042 决策七）；只有需要补取却读不到时才打
+            # 这句并带原因。调用方只为需要补取的 job 给出原因
+            "aborted_hint": (None if recovery_error is None
+                             else f"{_ABORTED_PARTIAL_HINT if sessions_source == 'verdict' else _ABORTED_NO_SESSIONS_HINT}：{recovery_error}"),
             # 「这个 job 有没有任何 step 记录」是 job 的事实、按未筛的判定树算一次——渲染层据此在 scope 节点下给出 job 级判定；
             # 曾在筛后的 scenarios 上重算，--scenario/--step 筛剩无记录 step 时会把有完整记录的 job 误判为零记录。
             "has_step_records": bool(recorded),
@@ -841,8 +850,12 @@ def explain_to_dict(*, run_id: str, status: str | None, results: list[JobResult]
         # 从事件流补到的 step 数同样是 job 级事实、按未筛的补取结果算（曾按筛后文档数：--scenario/--step 筛剩无记录 step 时会把
         # 补回了记录的 job 当成零记录、重新打出「诊断细节见 worker 日志」）
         scope_doc["recovered_steps"] = sum(len(u.steps) for u in from_events.values())
-        # 会话记录与计量（ADR 0051 决策 4、7），形状同 run --json 的 jobs[]：sessions[] 桌面 job 有会话记录时也有，计量两键仅设备目标
-        scope_doc.update(_device_keys_for_explain(jr))
+        # 会话记录与计量（ADR 0051 决策 4、7），形状同 run --json 的 jobs[]：sessions[] 桌面 job 有会话记录时也有，计量两键仅设备目标；
+        # 带 sessions 的 scope 另标会话与计量的来源（ADR 0042 决策四「JSON 形态」）
+        device_keys = _device_keys_for_explain(jr)
+        scope_doc.update(device_keys)
+        if "sessions" in device_keys:
+            scope_doc["sessions_source"] = sessions_source
         url = console_url(jr.session_id)  # 代表会话是 Device Farm 会话 ARN 时给控制台链接（ADR 0051 决策 8）；桌面省键
         if url:
             scope_doc["console_url"] = url
@@ -851,9 +864,19 @@ def explain_to_dict(*, run_id: str, status: str | None, results: list[JobResult]
 
 
 def _device_keys_for_explain(jr: JobResult) -> dict:
-    from gherkai_core.serialize import job_result_to_dict  # 同一份键形状（sessions[] / 两个计量键），不另写第二份序列化
+    """explain 一个 scope 的会话与计量键：形状取判定明细的序列化（`job_result_to_dict`，不另写第二份），出现条件只按目标——设备目标恒带
+    `sessions` 与两个计量键，计量读不到（没有判定明细、事件流也补不到）时两键为 null、`sessions` 为空数组，不省键也不按 0 计；桌面目标
+    只在有会话记录时带 `sessions`（ADR 0042 决策四「JSON 形态」、ADR 0051 决策 7）。"""
+    from gherkai_core.project import is_device_job
+    from gherkai_core.serialize import job_result_to_dict
+
     d = job_result_to_dict(jr, include_job=False)
-    return {k: d[k] for k in ("sessions", "device_observed_s", "device_observed_missing") if k in d}
+    keys = {k: d[k] for k in ("sessions", "device_observed_s", "device_observed_missing") if k in d}
+    if is_device_job(jr.job):
+        keys.setdefault("sessions", [])
+        keys.setdefault("device_observed_s", None)
+        keys.setdefault("device_observed_missing", None)
+    return keys
 
 
 def _ref_line(rr: dict) -> str:
@@ -1001,7 +1024,8 @@ def _jv(v) -> str:
 def _explain_session_lines(sc: dict) -> list[str]:
     """explain 文档里一个 scope 的设备表头与会话摘要（ADR 0051 决策 7、8）。文本 key 一律用 JSON 字段名（ADR 0042 决策四
     「文本 key = JSON 字段名」，agent 读文本再对 --json 零翻译）：device 取代表会话那条、console_url、两个计量键、sessions 逐项带
-    origin / release / observed_s。run 的人读文本（session_lines / device_header_lines）才用中文整句。"""
+    origin / release / observed_s；会话与计量取自事件流时另起一行 `sessions_source: events`（与 step 行尾「记录取自事件流」同理，只标补取
+    来的）。run 的人读文本（session_lines / device_header_lines）才用中文整句。"""
     lines: list[str] = []
     sessions = sc.get("sessions") or []
     device = representative_device([_SessionView(s) for s in sessions], sc.get("session_id"))
@@ -1014,6 +1038,8 @@ def _explain_session_lines(sc: dict) -> list[str]:
     if sessions:
         lines.append("sessions: " + "、".join(
             f"{s['name']} (origin={s['origin']}, release={_jv(s.get('release'))}, observed_s={_jv(s.get('observed_s'))})" for s in sessions))
+    if sc.get("sessions_source") == "events":
+        lines.append("sessions_source: events")
     return lines
 
 

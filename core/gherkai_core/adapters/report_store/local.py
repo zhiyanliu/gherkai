@@ -27,8 +27,16 @@ from urllib.request import url2pathname
 from gherkai_core.device_session import console_url, device_label, representative_device
 from gherkai_core.adapters._atomic import atomic_write_json, atomic_write_text
 from gherkai_core.model import ReportRef, ResourceUri, RunResult
+from gherkai_core.project import claimed_without_detail, is_device_job
 
 SCHEMA_VERSION = 1
+
+# 执行中被结束写结束的设备 job 在报告里那一行的说明（ADR 0051 决策 7）：报告在 run 结束时生成一次、不重写，也不读事件。那时这个 job 在用的
+# 会话（有的话）还没有确认停止，它的关闭事件要等 worker 被停下、收尾时才写入；获取设备期间被替换的会话在此之前已经关闭，但报告不读事件，
+# 同样没有它们的记录。所以 job 的占用时长只能之后经 explain 从事件流取。两个后端都成立的说法：本机执行进程已退出时，在用会话的关闭事件
+# 不会落进事件库，explain 对这个会话只能给出未确认停止与核对提示，所以这里不承诺 explain 一定给出占用时长，只指向它与设备控制台。
+DEVICE_METERING_NOT_RECORDED = ("这个 job 在执行中被结束，会话是否已停止与设备占用时长都没有记录：可以用 gherkai explain 查看它的会话，"
+                                "未确认停止的会话可能仍在计费，请到设备控制台核对")
 
 
 def collect_report_index(result: RunResult, *, make_href: Callable[[ReportRef], str]) -> list[dict]:
@@ -351,10 +359,16 @@ def render_index_html(manifest: dict, result: RunResult) -> str:
             f'{scen_html}</div>'
         )
     # 由结束写结束的 job：没有执行结果、没有判定明细，排在有明细的之后、按运行定义的次序。每个一行：圆点按运行态的状态上色、写状态词，
-    # 原因是运行态里的 job 级说明（说明按结束写的来路取），没有明细树、也没有产物（ADR 0027「index.html 形态」）。
+    # 原因是运行态里的 job 级说明（说明按结束写的来路取），没有明细树、也没有产物（ADR 0027「index.html 形态」）。执行中被结束的设备
+    # job 另写一句设备占用时长没有记录（ADR 0051 决策 7）；没有启动过的 job 没有会话，不写。报告不读事件。
+    def _metering_note(o) -> str:
+        if not (claimed_without_detail(o.state) and is_device_job(o.job)):
+            return ""
+        return f'<div class="jobmeta">{esc(DEVICE_METERING_NOT_RECORDED)}</div>'
+
     job_blocks.extend(
         f'<div class="job"><div class="jobhd">{_dot(o.state.status.value)}<code>{esc(o.scope_id)}</code> '
-        f'<b>{esc(o.state.status.value)}</b>{_reason_html(None, o.state.message)}</div></div>'
+        f'<b>{esc(o.state.status.value)}</b>{_reason_html(None, o.state.message)}{_metering_note(o)}</div></div>'
         for o in without_detail
     )
     jobs_html = "\n".join(job_blocks) if job_blocks else '<p class="empty">本次 run 无 job。</p>'

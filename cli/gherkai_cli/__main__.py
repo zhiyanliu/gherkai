@@ -17,7 +17,7 @@ import signal
 import sqlite3
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -49,6 +49,7 @@ from gherkai_core.errors import (
     RunCreationUncertain,
 )
 from gherkai_core.named_details import load_named_details
+from gherkai_core.project import claimed_without_detail
 from gherkai_core.serialize import DEFINITION_SCHEMA_VERSION, UNREADABLE_RECORD_ERRORS
 from gherkai_core.schedule import ScheduleOpts, schedule
 
@@ -3517,7 +3518,7 @@ def _explain_empty(args, state, *, hint: str) -> int:
     """
     if args.json:
         # results 为空 → evidence_reader 不会被调到，给个占位即可（形状仍由渲染器单点产出，不在此手拼）
-        doc = render.explain_to_dict(run_id=state.run_id, status=state.status.value, results=[],
+        doc = render.explain_to_dict(run_id=state.run_id, status=state.status.value, results=[], session_sources={},
                                      evidence_reader=lambda refs: (None, None))
         print(json.dumps(doc, ensure_ascii=False, indent=2))
     else:
@@ -3527,13 +3528,16 @@ def _explain_empty(args, state, *, hint: str) -> int:
 
 def _explain_skeleton(job: Job, js: JobState) -> JobResult:
     """由结束写结束的 job 在 explain 里的那一项（ADR 0042 决策四「数据来源」段）：它没有判定明细，以运行定义里的 job 定义为骨架，状态、
-    说明与会话标识取运行态（ADR 0031 决定三「结束写」小节），没有 scenario 记录，已执行的 step 由事件流补取（决策七）。设备 job 的两个
-    计量键按目标给出（ADR 0042 决策四「JSON 形态」：只按目标是否为设备），没有明细就没有会话记录，按 0 计（`project.apply_device_metering`），
-    与 run 级合计对没有明细的设备 job 的计法相同（`project.run_totals`）。"""
+    说明与会话标识取运行态（ADR 0031 决定三「结束写」小节），没有 scenario 记录，已执行的 step 由事件流补取（决策七）。
+
+    会话记录与设备计量按有没有认领时刻分：没有认领时刻的 job 没有启动过 worker、没有会话，设备 job 的两个计量键在这里按目标填成 0
+    （`project.apply_device_metering`）；带认领时刻的 job 执行中被结束，它的会话只在事件流里，这里不填，由 `_explain_session_views`
+    按补取的结果给出（取不到时两键为 null）。"""
     from gherkai_core.project import apply_device_metering
 
     jr = JobResult(job=job, status=js.status, session_id=js.session_id, message=js.message)
-    apply_device_metering(jr)
+    if not claimed_without_detail(js):
+        apply_device_metering(jr)
     return jr
 
 
@@ -3582,30 +3586,71 @@ def _needs_recovery(jr) -> bool:
     return any((sc.id, st.index) not in recorded for sc in jr.job.scenarios for st in sc.steps)
 
 
-_NO_EVENTS_FOR_SCOPE = "事件流里没有这个 job 的记录（云端 events 表只保留 7 天；或 worker 在发出任何事件之前就被中止）"
+# 读到了事件流、其中却没有这个 job 的事件行时的原因。云端过了事件保留期的 job 不读事件（`_events_withheld`），所以这一句只对还在保留期
+# 之内的 job 给出，那时这个 job 的事件一条也没有过期，原因只能是 worker 没有发出任何事件
+_NO_EVENTS_FOR_SCOPE = "事件流里没有这个 job 的记录（worker 在发出任何事件之前就已退出或被中止）"
+_CLAIM_UNREADABLE = "运行状态记录里这个 job 开始执行的时刻（claimed_at）缺失或读不出，无法确认事件流里它的记录是否完整"
 
 
-def _explain_recover(results, recover, *, unclaimed: "frozenset[str]" = frozenset()):
-    """对需要补取的 job 读事件流（一次读齐全部需要的 scope），归约出判定真值里没有的 scenario 的 step 记录（ADR 0042 决策七）。
-    运行态里没有认领时刻的 job（`unclaimed`：由结束写记 skipped 的，与运行定义不可用时由 pending 记 error 的）没有启动过 worker，
-    不补取（ADR 0042 决策四「记录缺口的两种情形」条），也就没有补取失败的提示。
+def _events_withheld(needing: "list[JobState]", events_retention_s: "float | None") -> "dict[str, str]":
+    """要从事件流补取的 job 里不从事件流补取的那些，按 scope_id 给原因（ADR 0042 决策七「explain 的用法」）。在读事件之前判断：这些
+    job 不进读事件的 scope 清单。
 
-    recover(scope_ids) → (records | None, 原因)：读不到时给出产品语言的原因；读到了则每个 job 各自经 project.recover_from_events
-    投影（判据是判定真值里没有的 scenario）。事件流里一条该 job 的记录都没有时同样算补取失败（云端 events 表的记录 7 天过期，
-    或 worker 在发事件前就被中止），不能让它与「本来就没执行」混成同一种无提示。返回 (recovered, errors)，errors 按 scope_id 给原因，
-    由 explain_to_dict 落到该 scope 的 aborted_hint。
+    一个 job 的每条 worker 事件都在认领之后写入，各按写入时刻加保留期逐条过期，最早的一条最早在认领时刻加保留期过期：现在早于这个时刻，
+    它的事件一条也没有过期，读到的是全的；不早于这个时刻，读到的可能只剩一部分，按它补会把被删的 step 显示成没有执行过、把开过的会话
+    说成没有开过。所以补取只在事件还全的时候做：过了保留期的 job 不补取；认领时刻缺失或读不出时无法确认，同样不补取。两类要补取的 job
+    都按这一条：没有判定明细的 job 因此 step、会话与计量都不补，有判定明细的 job 只是不补 step，会话与计量照旧取自明细。
+
+    `needing` 是要补取的各 job 在运行态里的条目（认领时刻取自这里）。`events_retention_s` 是事件保留期，现在的时刻取执行 explain 的这台
+    机器的时钟（`compose.now`）；为 None 表示事件不过期（本机事件库），没有这个判断。"""
+    if events_retention_s is None:
+        return {}
+    from datetime import timedelta
+
+    from gherkai_core.serialize import instant_from_iso
+
+    horizon = compose.now() - timedelta(seconds=events_retention_s)
+    days = round(events_retention_s / 86400)
+    past = f"这个 job 开始执行已超过 {days} 天，云端 events 表的记录只保留 {days} 天、按写入时刻逐条过期，可能已不完整"
+    out: dict[str, str] = {}
+    for js in needing:
+        try:
+            claimed = instant_from_iso(js.claimed_at)
+        except ValueError:  # 缺失（None）与读不出、不带时区都在这里
+            out[js.scope_id] = _CLAIM_UNREADABLE
+            continue
+        if claimed <= horizon:  # 现在不早于认领时刻加保留期
+            out[js.scope_id] = past
+    return out
+
+
+def _explain_recover(results, recover, *, states: "Mapping[str, JobState]", unclaimed: "frozenset[str]",
+                     claimed_without: "frozenset[str]", events_retention_s: "float | None"):
+    """对需要补取的 job 读事件流（一次读齐全部需要的 scope），归约出判定真值里没有的 scenario 的 step 记录与会话记录（ADR 0042 决策七）。
+    要补取的有两类：被中止或出错、骨架里仍有无记录 step 的 job（`_needs_recovery`）；起过 worker 却没有判定明细的 job（`claimed_without`，
+    取它的会话记录，不论还有没有无记录的 step）。运行态里没有认领时刻的 job（`unclaimed`：由结束写记 skipped 的，与运行定义不可用时由
+    pending 记 error 的）没有启动过 worker，不补取（ADR 0042 决策四「记录缺口的两种情形」条），也就没有补取失败的提示。
+
+    读事件之前先按事件保留期筛（`_events_withheld`，`states` 是运行态里各 job 的条目）：筛掉的 job 不进读取的 scope 清单、直接给出
+    原因，余下的一个都没有时不读事件。recover(scope_ids) → (records | None, 原因)：读不到时给出产品语言的原因；读到了则每个 job 各自
+    经 project.recover_from_events 投影（判据是判定真值里没有的 scenario；会话记录出自同一次归约）。事件流里一条该 job 的事件都没有时
+    同样算补取失败，不能让它与「本来就没执行」混成同一种无提示。返回 (recovered, errors)：recovered 按 scope_id 给 `RecoveredScope`，
+    errors 按 scope_id 给原因，由 explain_to_dict 落到该 scope 的 aborted_hint。
     """
     from gherkai_core.project import recover_from_events
-    needing = [jr for jr in results if jr.scope_id not in unclaimed and _needs_recovery(jr)]
-    if not needing:
-        return {}, {}
-    records, error = recover([jr.scope_id for jr in needing])
+    needing = [jr for jr in results if jr.scope_id not in unclaimed
+               and (jr.scope_id in claimed_without or _needs_recovery(jr))]
+    errors = _events_withheld([states[jr.scope_id] for jr in needing], events_retention_s)
+    reading = [jr for jr in needing if jr.scope_id not in errors]
+    if not reading:
+        return {}, errors
+    records, error = recover([jr.scope_id for jr in reading])
     if records is None:
-        return {}, {jr.scope_id: error for jr in needing}
-    recovered, errors = {}, {}
-    for jr in needing:
-        # 只数事件行：退出记录不算「这个 job 的事件」——云端 events 表的事件行 7 天过期、不带 TTL 的退出记录仍在；本机 worker 没发任何事件
-        # 就退出时也只剩它。拿它当有记录会把这两种情形混成「补到零条、也不说明原因」
+        return {}, {**errors, **{jr.scope_id: error for jr in reading}}
+    recovered = {}
+    for jr in reading:
+        # 只数事件行：退出记录不算「这个 job 的事件」——云端 events 表的退出记录不带过期时间；本机 worker 没发任何事件就退出时也只剩它。
+        # 拿它当有记录会把这种情形混成「补到零条、也不说明原因」
         mine = [r for r in records if r.scope_id == jr.scope_id and r.kind == "event"]
         if not mine:
             errors[jr.scope_id] = _NO_EVENTS_FOR_SCOPE
@@ -3617,8 +3662,41 @@ def _explain_recover(results, recover, *, unclaimed: "frozenset[str]" = frozense
     return recovered, errors
 
 
+def _explain_session_views(results, *, without_detail: "frozenset[str]", claimed_without: "frozenset[str]",
+                           recovered) -> "tuple[list, dict]":
+    """给起过 worker 却没有判定明细的 job 填上会话记录与设备计量（ADR 0042 决策四「JSON 形态」、决策七），并给出每个 job 的会话来源。
+
+    这些 job 执行中被结束写结束，开过的会话只记在事件流里（ADR 0051 决策 7）：补取到了（`recovered` 里有它）即取事件流里的会话
+    记录，设备 job 由同一个计量函数算出两个计量键（`project.apply_device_metering`），会话里有未确认停止的，说明之后追加与终结函数
+    同一句的释放提示（`project.append_release_hint`）；补取不到时会话记录为空、两个计量键保持 None（机读输出为 null，原因在
+    aborted_hint），不按 0 计；云端过了事件保留期的同样补取不到（`_events_withheld`）。有判定明细的 job（含为补 step 读过事件流的）
+    与没有启动过的 job 原样不动。本机与云端共用这一处，差别只在读事件的方式与事件会不会过期（`_explain_emit`）。
+
+    `without_detail` 是没有判定明细的 job，`claimed_without` 是其中带认领时刻的。返回 (results, sources)：sources 按 scope_id 给会话与
+    计量的来源，`verdict`（判定明细）、`events`（事件流补取）或 None（没有可取的来源：没有启动过，或补取不到）。"""
+    from gherkai_core.project import append_release_hint, apply_device_metering
+
+    out, sources = [], {}
+    for jr in results:
+        sid = jr.scope_id
+        if sid not in claimed_without:
+            out.append(jr)
+            sources[sid] = None if sid in without_detail else "verdict"
+            continue
+        rec = recovered.get(sid)
+        if rec is None:
+            out.append(jr)
+            sources[sid] = None
+            continue
+        viewed = replace(jr, sessions=list(rec.sessions), message=append_release_hint(jr.message, rec.sessions, job=jr.job))
+        apply_device_metering(viewed)
+        out.append(viewed)
+        sources[sid] = "events"
+    return out, sources
+
+
 def _explain_emit(args, state, meta: RunMeta, result_store, *, backend: "_Backend", read_bytes, wait_hint: str,
-                  recover=None) -> int:
+                  recover, events_retention_s: "float | None") -> int:
     """local/cloud 共用的后半段：取判定明细 → 筛 scenario/step → 合成文档 → 打文本或 JSON。
 
     列出哪些 job、各从哪里取（ADR 0042 决策四「数据来源」段）：不给 `scope_id` 时是运行态里已结束的全部 job，按 scope_id 排序（两个后端
@@ -3626,8 +3704,10 @@ def _explain_emit(args, state, meta: RunMeta, result_store, *, backend: "_Backen
     0030 决定三），scenario、step、归因与说明仍取明细；没有点名的（由结束写结束）以 `meta` 里的 job 定义为骨架、状态与说明取运行态
     （`_explain_skeleton`），所以调用方要先读整份运行定义（`_explain_definition`）。
 
-    `recover(scope_ids)` 读这些 scope 的事件流记录（ADR 0042 决策七），只在有被中止、带无记录 step 的 job 时才调；
-    None 表示本路径不提供补取（测试用）。运行态里没有认领时刻的 job 没有启动过 worker：不补取，文本形态也不指去看 worker 日志。
+    `recover(scope_ids)` 读这些 scope 的事件流记录（ADR 0042 决策七），只在有被中止、带无记录 step 的 job，或起过 worker 却没有判定
+    明细的 job 时才调。运行态里没有认领时刻的 job 没有启动过 worker：不补取，文本形态也不指去看 worker 日志。`events_retention_s` 是
+    这个后端的事件保留期（云端 events 表的 TTL；本机事件库不过期，为 None），据它在读事件之前筛掉过了保留期、事件可能已不全的 job
+    （`_events_withheld`）。两个后端只在这两项上不同：读事件的方式与事件会不会过期，补取与会话、计量的判断都在这里。
 
     明细只按运行态里各 job 点名的标识取，读法与前台收尾、后台报告共用一处（`named_details.load_named_details`）：云端每份一次
     GetObject、不列举前缀，所以只要读对象的权限（ADR 0042 决策四「数据来源」段；ADR 0030 决定三「点名」条）。存储里没被点名的明细
@@ -3679,8 +3759,11 @@ def _explain_emit(args, state, meta: RunMeta, result_store, *, backend: "_Backen
     if not results and state.status not in TERMINAL_STATUSES:
         # run 未结束而还没有 job 结束：「没得渲染」不是错（已结束的 run 里每个 job 都已结束，不会走到这里）
         return _explain_empty(args, state, hint=not_landed)
-    # 没有启动过 worker 的 job：由结束写结束、运行态里没有认领时刻的（起 worker 之前先认领）。有判定明细的 job 一定由 worker 执行过
-    unclaimed = frozenset(js.scope_id for js in ended if js.result_id is None and js.claimed_at is None)
+    # 没有启动过 worker 的 job：由结束写结束、运行态里没有认领时刻的（起 worker 之前先认领）。有判定明细的 job 一定由 worker 执行过。
+    # 起过 worker 却没有判定明细的 job（执行中被结束写结束）：它的会话只在事件流里，与 step 记录同一次补取（ADR 0042 决策七）
+    without_detail = frozenset(js.scope_id for js in ended if js.result_id is None)
+    claimed_without = frozenset(js.scope_id for js in ended if claimed_without_detail(js))
+    unclaimed = without_detail - claimed_without
 
     scenario_ids = None
     sels = list(args.scenario or [])
@@ -3704,14 +3787,17 @@ def _explain_emit(args, state, meta: RunMeta, result_store, *, backend: "_Backen
             matched = with_step
         scenario_ids = {sc.id for sc in matched}
 
-    # 被中止 job 的 step 记录从事件流补取（ADR 0042 决策七）；读不到只影响 aborted_hint，不改退出码
-    recovered, recovery_errors = (_explain_recover(results, recover, unclaimed=unclaimed) if recover is not None
-                                  else ({}, {}))
+    # 被中止 job 的 step 记录与没有判定明细的 job 的会话记录从事件流补取（ADR 0042 决策七）；读不到或过了事件保留期只影响
+    # aborted_hint 与设备计量（为 null），不改退出码
+    recovered, recovery_errors = _explain_recover(results, recover, states={js.scope_id: js for js in ended}, unclaimed=unclaimed,
+                                                  claimed_without=claimed_without, events_retention_s=events_retention_s)
+    results, session_sources = _explain_session_views(results, without_detail=without_detail, claimed_without=claimed_without,
+                                                      recovered=recovered)
     # 显式点名一步（--step）即展开它的证据——点名就是想看，不必再给 --all（ADR 0042 决策四）
     expand_passed = bool(args.all) or args.step is not None
     doc = render.explain_to_dict(
         run_id=state.run_id, status=state.status.value, results=results,
-        recovered=recovered, recovery_errors=recovery_errors,
+        recovered=recovered, recovery_errors=recovery_errors, session_sources=session_sources,
         evidence_reader=lambda refs: _explain_read_evidence(refs, read_bytes),
         # --json 契约要求证据全给；文本模式「不展开就不读」，省掉云端逐 step 一次 GetObject 的白下载
         wants_evidence=(None if args.json
@@ -3783,6 +3869,7 @@ def _cmd_explain(args) -> int:
 
     return _explain_emit(
         args, state, meta, result_store, backend=backend, read_bytes=compose.read_resource, recover=recover,
+        events_retention_s=None,  # 本机事件库只由执行这个 run 的进程写入，不过期
         # --report-dir 无条件带（即便是默认值）、取入口解析之后的绝对路径，与 submit 的查进度提示同惯例
         wait_hint=_status_cmd(args.run_id, report_dir=report_root, wait=True),
     )
@@ -3856,9 +3943,12 @@ def _explain_cloud(args) -> int:
             why = "不可达或缺读权限" if compose.is_botocore_error(e) else "记录读取或解析失败"
             return None, f"云端事件流记录读取失败（events 表 {target.events_table} {why}）：{e}"
 
+    from gherkai_core.adapters.event_log.ddb import EVENTS_TTL_S
+
     # 读判定明细本身失败的说明在共用的后半段（`_Backend.detail_read_failure`）；证据读失败在 `_explain_read_evidence` 里归为 evidence_missing
     return _explain_emit(
         args, state, meta, result_store, backend=backend, read_bytes=read_bytes, recover=recover,
+        events_retention_s=EVENTS_TTL_S,  # events 表的记录逐条按 TTL 过期（ADR 0033「events 表开 TTL」条）
         # 定位参数取已解析的云端目标（args.prefix 可能是 None，靠环境变量或默认值才定下前缀），与云端别的照抄命令同一处拼出
         wait_hint=backend.status_cmd(args.run_id, wait=True),
     )
