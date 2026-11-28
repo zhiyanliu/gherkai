@@ -66,17 +66,24 @@ def _run_ids_from_stream(event) -> set[str]:
     被迟到的观察者以真退出码/归因重写）在 Stream 上是 MODIFY。
     IaC 侧的事件源 filter 同样滤掉 REMOVE（见 `stack.py` events 表的 `DynamoEventSource`）——那道要重新部署
     才生效，本道不依赖部署。已结束的 run 再被带到（迟到重投/手工重放）由 `_gate` 只清扫、不推演。
+
+    `Records` 是列表由调用方核过（`handler`）；外形不对的单条记录（不是字典、没有字符串的 pk、pk 里没有 run 标识）记一行日志、跳过，
+    同一批里别的记录照常（ADR 0034「推进器与触发源」第 2 条 reconciler 的口径）。
     """
     run_ids: set[str] = set()
-    for rec in event.get("Records", []):
-        if rec.get("eventName") == "REMOVE":
+    for rec in event["Records"]:
+        if isinstance(rec, dict) and rec.get("eventName") == "REMOVE":
             continue
-        keys = rec.get("dynamodb", {}).get("Keys", {})
-        pk = keys.get("pk", {}).get("S")
-        if pk and "#" in pk:
-            # pk=run_id#scope_id：run_id 由 compose.new_run_id 生成、格式固定不含 #，scope_id 是 @scope 的用户文本、
-            # 可能含 #——从左切（split 1）在任何输入下都取到正确 run_id；从右切遇含 # 的 scope_id 会切错、整条 Stream 静默 no-op。
-            run_ids.add(pk.split("#", 1)[0])
+        ddb = rec.get("dynamodb") if isinstance(rec, dict) else None
+        pk = _image_s(ddb.get("Keys") if isinstance(ddb, dict) else None, "pk")
+        # pk=run_id#scope_id：run_id 由 compose.new_run_id 生成、格式固定不含 #，scope_id 是 @scope 的用户文本、
+        # 可能含 #——从左切（split 1）在任何输入下都取到正确 run_id；从右切遇含 # 的 scope_id 会切错、整条 Stream 静默 no-op。
+        run_id = pk.split("#", 1)[0] if pk and "#" in pk else None
+        if not run_id:
+            event_name = rec.get("eventName") if isinstance(rec, dict) else None
+            print(f"reconciler: 跳过一条认不出的事件表流记录（eventName={event_name!r}）")
+            continue
+        run_ids.add(run_id)
     return run_ids
 
 
@@ -84,9 +91,10 @@ def _run_ids_from_stream(event) -> set[str]:
 # job timeout（ADR 0034「job timeout」节的云端后端一侧）：到点触发器 + 超时处置 + 防御扫
 # ============================================================================
 
-# StopTask reason 里的超时哨兵串：经 STOPPED 事件 detail.stoppedReason 原样出现（现成通道、零新键空间），
-# exit_observer 见它 → task_exited(timed_out=True) → 归因链收敛 ERROR+timeout。哨兵串的比对封在 `exit_from_task`
-# 里，观察者 Lambda 与超时处置经该函数共用（都不各自 import 本常量）。reason 的其余部分按起作用的截止时刻分别写
+# StopTask reason 开头的超时哨兵串：经 STOPPED 事件 detail.stoppedReason 原样出现（现成通道、零新键空间），
+# exit_observer 见到以它开头的停止原因 → task_exited(timed_out=True) → 归因链收敛 ERROR+timeout。归因只认开头（ADR 0034「job timeout」
+# 节归因链）：本模块写的超时停止原因都以它开头（`_stop_reason`），别人手写的停止原因在句中提到它不算超时停止。哨兵串的比对封在
+# `exit_from_task` 里，观察者 Lambda 与超时处置经该函数共用（都不各自 import 本常量）。reason 的其余部分按起作用的截止时刻分别写
 # （`_stop_reason`），只给看 ECS 控制台的人读；归因不读它，job 的说明由投影按认领时刻、预算与期限重算。
 TIMEOUT_STOP_SENTINEL = "gherkai-job-timeout"
 
@@ -128,7 +136,8 @@ def exit_from_task(task: dict) -> tuple[int, bool, str | None, _dt.datetime | No
     exit_code：containers[] 首个带 exitCode 的（worker 是 essential 单容器）；**缺 → PLATFORM_FAILED_EXIT 哨兵**
     + reason=`stopCode: stoppedReason`（容器没能开始运行，机制二「退出码缺失」条）。哨兵与归因串的拼法都住 core
     （`platform_exit_reason`）。timed_out：stoppedReason
-    含本模块 StopTask 时写入的哨兵串，即发过超时的停止请求（「job timeout」节归因链）。exited_at：task 的执行停止时刻，见
+    以本模块 StopTask 时写入的哨兵串开头，即发过超时的停止请求（「job timeout」节归因链）；哨兵串只出现在句中的不算（例如有人在产品
+    之外停止 task、在说明里提到它）。exited_at：task 的执行停止时刻，见
     `_task_stopped_at`。只记事实：是否已过截止时刻由投影判断，观察者读不到运行态与运行定义，也不需要读（ADR 0054 决策二后台推进条
     「截止时刻与说明」）。
     """
@@ -140,7 +149,7 @@ def exit_from_task(task: dict) -> tuple[int, bool, str | None, _dt.datetime | No
             exit_code = int(c["exitCode"])
             break
     stopped_reason = task.get("stoppedReason") or ""
-    timed_out = TIMEOUT_STOP_SENTINEL in stopped_reason
+    timed_out = stopped_reason.startswith(TIMEOUT_STOP_SENTINEL)
     reason = None
     if exit_code is None:
         exit_code = PLATFORM_FAILED_EXIT
@@ -217,6 +226,9 @@ _OVERDUE_HANDLING_RESERVE_S = 60.0
 
 # 共用等待的返回值之一：额度用完仍没有读到已过要等的时刻，这一次不动手（已记日志）。
 _SKIPPED_EARLY = "skip-early"
+
+# job 到点停止的返回值之一：复查读到运行态不存在或 run 已结束，不动手，由调用方当场清扫（ADR 0054 决策九第 2 条③与①）。
+_RUN_OVER = "noop-run-over"
 
 
 def _at_instant(at: _dt.datetime) -> _dt.datetime:
@@ -390,7 +402,7 @@ def _stop_job(run_id: str, scope_id: str, task: dict | None, *, job, cutoff, eve
     """对一个仍 running、没有退出记录、已到截止时刻的 job 做 job 到点停止的三路停止（ADR 0034「job timeout」节执行方式表 cloud 行），
     task 是按 SCOPE_ID 找到的它的 task（两个列表都找不到时为 None）。job 到点停止与期限那一次共用这一处；返回结果串（日志与测试用）。
 
-    - 运行中 → StopTask(reason 含哨兵，其余部分按起作用的是预算还是期限分别写，`_stop_reason`) → STOPPED 事件 → exit_observer
+    - 运行中 → StopTask(reason 以哨兵开头，其余部分按起作用的是预算还是期限分别写，`_stop_reason`) → STOPPED 事件 → exit_observer
       记 task_exited(timed_out=True)（stop 后让观察链自然收敛，保住单一真源）；
     - **正在停止**（desiredStatus=STOPPED、lastStatus 未到 STOPPED）→ 不动、等观察者。曾只列 RUNNING、把它判成
       「无踪」直写 timed_out，与几秒后到达的真退出记录同键互覆——恰在预算点运行结束的 passed job 可被终判成 timeout；
@@ -428,7 +440,8 @@ def _handle_timeout(run_id: str, scope_id: str, built, ecs_client=None, *, wait_
     """job 到点停止（ADR 0034「job timeout」节的云端后端一侧）：仍 running 且截止时刻已到才动手。
 
     **先复查截止时刻**：Scheduler 只承诺分钟精度，触发可能早于截止时刻。job 已不在 running 或退出记录已在时照常 no-op、
-    不等待（该节「到点不早于 deadline」条②）；仍 running 时由运行态里的认领时刻、Job.timeout_s 与运行期限重算截止时刻
+    不等待（该节「到点不早于 deadline」条②）；复查读到运行态不存在或 run 已结束时（等待期间每次醒来的重读也算）不动手、返回
+    `_RUN_OVER`，由调用方当场清扫（ADR 0054 决策九第 2 条③）；仍 running 时由运行态里的认领时刻、Job.timeout_s 与运行期限重算截止时刻
     （`_job_cutoff`，以期限封顶，ADR 0054 决策二后台推进条「截止时刻与说明」）复查——已到直接停止；未到则经共用的等待（`_wait_past`）
     等到截止时刻，每次醒来重读 job 状态与退出记录、仍需停止才往下；额度用完仍没到时不停止，打一行诊断、返回 skip-early，保护降级为
     防御扫与 run 的两次定时触发（宁可不停止也不提前停止）。发出停止之前因此必须有一次读到已过截止时刻（同一条「截止时刻与说明」）。
@@ -439,7 +452,7 @@ def _handle_timeout(run_id: str, scope_id: str, built, ecs_client=None, *, wait_
     之后：列这个 run 的 task、按 overrides env SCOPE_ID 找到它的那个（`_run_tasks`，找到即停），交给三路停止（`_stop_job`）。返回结果串
     （日志/测试断言用）。"""
     import boto3
-    from gherkai_core.model import Status
+    from gherkai_core.model import TERMINAL_STATUSES, Status
     from gherkai_runtime import compose
 
     meta, event_log, run_store, *_ = built
@@ -449,7 +462,9 @@ def _handle_timeout(run_id: str, scope_id: str, built, ecs_client=None, *, wait_
     def _check() -> tuple[str | None, str | None]:
         """读一次 job 状态：返回 (no-op 结果串, claimed_at)，结果串为 None 表示仍需处置。"""
         state = run_store.load_run_state(run_id)
-        js = state.jobs.get(scope_id) if state is not None else None
+        if state is None or state.status in TERMINAL_STATUSES:
+            return _RUN_OVER, None  # 过闸之后运行态不在了或 run 已被别处结束 → 不动手，调用方当场清扫
+        js = state.jobs.get(scope_id)
         if js is None or js.status != Status.RUNNING:
             return "noop-not-running", None  # 到点时 job 早收敛/未知 → 幂等 no-op（best-effort 边界）
         # 只查本 scope（`DdbEventLog.has_exit` 单点查）——一个 scope 的处置不该逐 scope 重放整 run 的 events。
@@ -477,20 +492,28 @@ def _handle_timeout(run_id: str, scope_id: str, built, ecs_client=None, *, wait_
     return _stop_job(run_id, scope_id, target, job=job, cutoff=cutoff, event_log=event_log, ecs=ecs, cluster=cluster)
 
 
-def _scan_overdue_timeouts(run_id: str, built, *, ecs_client=None) -> None:
+def _scan_overdue_timeouts(run_id: str, built, *, ecs_client=None) -> bool:
     """防御性超时扫（ADR 0034「job timeout」节 claimed_at ②，Scheduler 的双保险）：任何 tick 顺带对 RUNNING 且当前时刻已过
     截止时刻加余量的 job 走同一超时处置——CreateSchedule 失败/schedule 丢失时，后续任何事件触发的 tick 都能补救。截止时刻由运行态里的
     认领时刻、预算与期限重算（`_job_cutoff`，与定时触发同一个算法、以期限封顶）；认领时刻缺失或读不出的 job 不碰（无起算点不臆断）。
-    纯静默 job（无事件→无 tick）的主保障仍是 Scheduler 到点 invoke。ecs_client 原样交给超时处置（None 时它自己建一个）。"""
-    from gherkai_core.model import Status
+    纯静默 job（无事件→无 tick）的主保障仍是 Scheduler 到点 invoke。ecs_client 原样交给超时处置（None 时它自己建一个）。
+
+    返回 True 表示读到运行态不存在或 run 已结束：开头的重读，或某个 job 到点停止的复查（`_RUN_OVER`）。这时不再处置别的 job，此前记下
+    的处置失败也不再抛出，由调用方当场清扫（ADR 0054 决策九第 2 条③）：run 已被别处结束（如用户一侧的处置），这些 job 仍在执行的 task
+    由清扫停掉。
+
+    逐个 job 隔离：某个 job 的处置失败时记下、接着处置其余的，全部处置完之后抛出第一个失败（与期限那一次的停止同一取法：一个停不掉的
+    job 不让同一 run 里别的 job 留到下一次推进）；调用方把它隔离在这次调用之内、只记日志。"""
+    from gherkai_core.model import TERMINAL_STATUSES, Status
     from gherkai_runtime import compose
 
     meta, event_log, run_store, *_ = built
     state = run_store.load_run_state(run_id)
-    if state is None:
-        return
+    if state is None or state.status in TERMINAL_STATUSES:
+        return True
     job_by_scope = {j.scope_id: j for j in meta.jobs}
     now = compose.now()
+    failures: list[tuple[str, Exception]] = []
     for sid, js in state.jobs.items():
         if js.status != Status.RUNNING:
             continue
@@ -501,7 +524,17 @@ def _scan_overdue_timeouts(run_id: str, built, *, ecs_client=None) -> None:
         if overdue > _DEFENSIVE_TIMEOUT_MARGIN_S:
             print(f"defensive-timeout: run={run_id} scope={sid} 已过截止时刻（{_CUTOFF_BY_TEXT[cutoff.by]}）{overdue:.0f} 秒，"
                   f"超过余量 {_DEFENSIVE_TIMEOUT_MARGIN_S:.0f} 秒")
-            _handle_timeout(run_id, sid, built, ecs_client=ecs_client)
+            try:
+                outcome = _handle_timeout(run_id, sid, built, ecs_client=ecs_client)
+            except Exception as exc:  # 记下、接着处置别的 job，全部处置完之后再抛出
+                print(f"defensive-timeout: run={run_id} scope={sid} 没有处置完，接着检查别的 job：{exc}")
+                failures.append((sid, exc))
+                continue
+            if outcome == _RUN_OVER:
+                return True
+    if failures:
+        raise failures[0][1]
+    return False
 
 
 # ============================================================================
@@ -647,8 +680,9 @@ def _assemble(run_id: str, meta, backend: _Backend) -> _Assembled:
 # 结束之后清扫（ADR 0054 决策九第 2 条）
 # ============================================================================
 
-# 清扫时 StopTask 的 reason：一句说明，只给看 ECS 控制台的人读。不含超时哨兵 `TIMEOUT_STOP_SENTINEL`：含了它，退出观察者会把这次退出
-# 记成超时（ADR 0034「job timeout」节归因链）。StopTask 的 reason 至多 1024 个字符（ADR 0054 实测项 27）。
+# 清扫时 StopTask 的 reason：一句说明，只给看 ECS 控制台的人读。整句不带超时哨兵 `TIMEOUT_STOP_SENTINEL`：以它开头的停止原因会被退出
+# 观察者记成超时（ADR 0034「job timeout」节归因链），整句都不带它，看 ECS 控制台的人也不会把清扫读成超时停止。StopTask 的 reason 至多
+# 1024 个字符（ADR 0054 实测项 27）。
 _SWEEP_STOP_REASON = "gherkai: the run has ended; stopping its remaining task"
 
 
@@ -656,8 +690,10 @@ def _sweep(run_id: str, backend: _Backend) -> int:
     """清扫：按启动时带的 run 标识（startedBy）列出这个 run 期望状态为运行中的 task，翻页取全，逐个停掉；返回停掉的个数。
 
     何时清扫见 ADR 0054 决策九第 2 条①②③，调用点都在本模块：闸读到运行态不存在或已结束（`_gate`）、error 变体之后（`_end_as_error`）、
-    推进步骤得知 run 已结束（`_advance`）、期限那一次重读到运行态不存在或已结束（`_on_deadline`）、期限加 300 秒那一次得到处置结果之后
-    （`_on_overdue`）与它遇到运行态读不出、按头里的期限确认时刻之后（`_overdue_with_unreadable_state`）。调用方因此有三种：运行态不存在、
+    推进步骤得知 run 已结束与防御性超时扫描重读到运行态不存在或已结束（`_advance`；扫描开头的重读与其中 job 到点停止的复查都算）、job
+    到点停止的触发复查读到运行态不存在或已结束（`kicker_handler`）、期限那一次重读到运行态不存在或已结束（`_on_deadline`）、期限加
+    300 秒那一次得到处置结果之后（`_on_overdue`）与它遇到运行态读不出、按头里的期限确认时刻之后（`_overdue_with_unreadable_state`）。
+    调用方因此有三种：运行态不存在、
     run 已结束、确认已过期限加 300 秒（这一种 run 可能仍未结束，依据只是时间，第 2 条②）。cluster 是部署注入的 `{prefix}cluster`；
     startedBy 与 cluster 两者属跨版本不变的约定（ADR 0037 决策 7），别的版本起的 task 同样列得出、停得掉。只列期望状态为运行中的：
     按启动标识再带期望状态是已核过的写法（ADR 0054 实测项 27）。列到之后才停下的 task 不另作处理：StopTask 对正在停止与已停止的 task
@@ -845,13 +881,15 @@ def _advance(run_id: str, built: _Assembled, backend: _Backend, label: str, *, d
     - run 已结束而使它成为终态的不是这一方（ENDED）：不写报告、不做超时扫，清扫；
     - 继续推进（CONTINUE）：防御性超时扫，`defensive_scan` 为 False 时不做——只有期限那一次定时触发带来的强制推进这样传：它已对全部
       执行中的 job 做过 job 到点停止，再扫只会按 job 逐个列 task（ADR 0054 决策九第 1 条「期限那一次」，ADR 0034「job timeout」节
-      `JobState.claimed_at` 条②）。
+      `JobState.claimed_at` 条②）。扫描重读到运行态不存在或 run 已结束（推进步骤读运行态之后，别处结束了这个 run）时清扫（ADR 0054
+      决策九第 2 条③）。
 
     判定明细由 tick 在写下这一轮各 job 的终态之前存进判定存储，每份带一个新标识，终态写点名它（ADR 0030 决定三「点名」条）；存明细或
     写运行态的异常原样抛出，记为这条记录的失败，由流的重试或之后的触发重做，重做的那一次另存一份、点名新的标识。报告生成与防御性超时
     扫描的失败隔离在调用之内（ADR 0054 决策九第 2 条「失败与批的隔离」）：报告在终态写之后生成、失败无人重试，记为失败只会让流按批
     重试，重试的调用读到 run 已结束只清扫、补不回报告（ADR 0034 端到端 cloud 第 4 步）；防御扫是 Scheduler 到点触发器的双保险，它
-    失败不该拖累已经推进成功的这一步。清扫的失败记为这条记录的失败。"""
+    失败不该拖累已经推进成功的这一步，这次调用不为它重试，这个 run 之后带防御扫的推进会再扫。清扫的失败记为这条记录的失败，扫描读到
+    run 已结束之后的清扫同样如此：它在扫描的隔离之外。"""
     from gherkai_core.reconcile import TickOutcome, tick, write_report_from_record
     from gherkai_runtime import compose  # 时钟走 compose.now 单一读取点（同 local/前台两宿主，格式不漂移）
 
@@ -872,9 +910,13 @@ def _advance(run_id: str, built: _Assembled, backend: _Backend, label: str, *, d
         if not defensive_scan:
             return
         try:
-            _scan_overdue_timeouts(run_id, built, ecs_client=backend.ecs)
+            run_over = _scan_overdue_timeouts(run_id, built, ecs_client=backend.ecs)
         except Exception as exc:
-            print(f"{label}: run {run_id} 超时兜底检查未完成，稍后重试：{exc}")
+            print(f"{label}: run {run_id} 超时兜底检查未完成，这次不再重试，这个 run 之后再推进时会再检查：{exc}")
+            return
+        if run_over:
+            print(f"{label}: run {run_id} 推进之后读到它已结束或运行状态记录已不在，只停它仍在执行的 task")
+            _sweep(run_id, backend)
 
 
 # ============================================================================
@@ -895,7 +937,7 @@ def _each_run(label: str, work: list[tuple[str, Callable[[], None]]]) -> dict:
     调用失败：流事件由流重试这一批，定时触发的调用（只带一个 run）由 AWS 的重试再调用。重试时已做过的再做一遍，各步幂等、结果不变。
 
     记为失败的是处理里原样抛出的异常（读运行态、读运行定义、结束写含 error 变体、推进步骤里的读写、建 run 级定时触发、job 到点停止与
-    期限那一次对执行中的 job 的停止、清扫、后端到期结束时处置的读写）；报告生成、防御性超时扫描与推进里为 job 建到点触发的失败在各自的
+    期限那一次对执行中的 job 的点查与停止、清扫、后端到期结束时处置的读写）；报告生成、防御性超时扫描与推进里为 job 建到点触发的失败在各自的
     调用点隔离，运行态读不出只记日志，都不到这里。这一层只管次序与汇总，哪些算失败由各调用点决定。"""
     failed: list[str] = []
     done: list[str] = []
@@ -1000,7 +1042,8 @@ def _on_deadline(run_id: str, backend: _Backend, *, budget_fn=None, now_fn=None,
     run 列一次 task。停止引出的退出事件带起之后的推进。
 
     停止这一段的失败（点查退出记录、列 task、停 task、补写退出记录）不挡强制推进，推进之后让这次调用失败、由 AWS 的重试再调用（第 2 条
-    「失败与批的隔离」）：各步幂等，重试时已停的不再停（正在停止的不动），推进照常。"""
+    「失败与批的隔离」）：各步幂等，重试时已停的不再停（正在停止的不动），推进照常。逐个 job 的点查与停止彼此隔离，某个 job 失败时其余的
+    照常点查、照常停；列 task 是整个 run 一次的调用，它失败时这一次一个 job 也不停（`_stop_due_jobs`）。"""
     from gherkai_core.adapters.run_store.ddb import RunStateUnreadable
     from gherkai_core.run_deadline import deadline_of
     from gherkai_runtime import compose
@@ -1038,28 +1081,37 @@ def _stop_due_jobs(run_id: str, state, built: _Assembled, backend: _Backend) -> 
     """期限那一次的停止：对 state（过了期限之后读到的运行态）里执行中、没有退出记录的 job 逐个做 job 到点停止的三路停止（`_stop_job`）。
     整个 run 只列一次 task（`_run_tasks`，运行中与已停止的都取全），按 SCOPE_ID 建索引，不按 job 逐个列；没有要停的 job 时不列。
 
-    某个 job 的停止失败时先把其余的照常处理完，再抛出第一个失败（与清扫同一取法：一个停不掉的 job 不让同一 run 的别的 job 留到重试）。
-    点查退出记录与列 task 的失败原样抛出。点查与停止之间观察者写下的退出记录不被盖掉：补写未知退出是只在没有退出记录时成立的条件写，
-    按 task 对象落的退出记录与观察者同内容同键。"""
+    逐个 job 隔离：某个 job 的退出记录点查或停止失败时记下、其余的照常点查、照常停，全部处理完之后抛出第一个失败（与清扫同一取法：
+    一个停不掉的 job 不让同一 run 的别的 job 留到重试）。列 task 是整个 run 一次的调用，它的失败原样抛出。点查与停止之间观察者写下的
+    退出记录不被盖掉：补写未知退出是只在没有退出记录时成立的条件写，按 task 对象落的退出记录与观察者同内容同键。"""
     from gherkai_core.model import Status
 
     meta, event_log = built.meta, built.event_log
-    due = [sid for sid, js in state.jobs.items() if js.status == Status.RUNNING and not event_log.has_exit(sid)]
-    if not due:
+    failures: list[tuple[str, Exception]] = []
+    due: list[str] = []
+    for sid, js in state.jobs.items():
+        if js.status != Status.RUNNING:
+            continue
+        try:
+            if not event_log.has_exit(sid):
+                due.append(sid)
+        except Exception as exc:  # 记下、接着点查别的，全部处理完之后再抛出
+            failures.append((sid, exc))
+    if not due and not failures:
         print(f"deadline: run {run_id} 没有需要停下的执行中的 job")
         return
-    tasks: dict = {}
-    for task in _run_tasks(run_id, backend.ecs, backend.cluster):
-        tasks.setdefault(_task_scope_id(task), task)  # 同一个 scope 有几个 task 时取先列出的（运行中的在前），与 job 到点停止相同
-    job_by_scope = {j.scope_id: j for j in meta.jobs}
-    failures: list[tuple[str, Exception]] = []
-    for sid in due:
-        job = job_by_scope.get(sid)
-        try:
-            _stop_job(run_id, sid, tasks.get(sid), job=job, cutoff=_job_cutoff(meta, job, state.jobs[sid].claimed_at),
-                      event_log=event_log, ecs=backend.ecs, cluster=backend.cluster)
-        except Exception as exc:  # 记下、接着停别的，全部试过之后再抛出
-            failures.append((sid, exc))
+    if due:
+        tasks: dict = {}
+        for task in _run_tasks(run_id, backend.ecs, backend.cluster):
+            tasks.setdefault(_task_scope_id(task), task)  # 同一个 scope 有几个 task 时取先列出的（运行中的在前），与 job 到点停止相同
+        job_by_scope = {j.scope_id: j for j in meta.jobs}
+        for sid in due:
+            job = job_by_scope.get(sid)
+            try:
+                _stop_job(run_id, sid, tasks.get(sid), job=job, cutoff=_job_cutoff(meta, job, state.jobs[sid].claimed_at),
+                          event_log=event_log, ecs=backend.ecs, cluster=backend.cluster)
+            except Exception as exc:  # 记下、接着停别的，全部试过之后再抛出
+                failures.append((sid, exc))
     if failures:
         print(f"deadline: run {run_id} 有 {len(failures)} 个执行中的 job 没有停下、稍后重试：{'、'.join(sid for sid, _ in failures)}")
         raise failures[0][1]
@@ -1197,7 +1249,10 @@ def _overdue_with_unreadable_state(run_id: str, backend: _Backend, confirm_past_
 
 def handler(event, context):
     """events 表 Stream 入口（reconciler 主推进）：worker PutItem / task_exited 触发 → 对涉及的每个 run 过闸、推进一步。同一批里按
-    run 去重（`_run_ids_from_stream`），各 run 各自处理（`_each_run`）。"""
+    run 去重（`_run_ids_from_stream`），各 run 各自处理（`_each_run`）。载荷不是字典、或其中的 `Records` 不是列表时按认不出的载荷处理
+    （`_unrecognised_payload`：记一行日志、正常返回）。"""
+    if not (isinstance(event, dict) and isinstance(event.get("Records"), list)):
+        return _unrecognised_payload("reconciler", event)
     run_ids = sorted(_run_ids_from_stream(event))
     if not run_ids:
         return {"ok": True, "runs": []}
@@ -1218,7 +1273,7 @@ _RUN_ENDED = "run-ended"  # 使 run 成为终态的那次写（新映像的状�
 
 
 def _image_s(image, name: str):
-    """流记录新映像里一个字符串属性的值；映像或属性不在、不是字符串类型时为 None。"""
+    """流记录里一个映像（新映像，或记录的键）中一个字符串属性的值；映像或属性不在、不是字符串类型时为 None。"""
     attr = image.get(name) if isinstance(image, dict) else None
     value = attr.get("S") if isinstance(attr, dict) else None
     return value if isinstance(value, str) else None
@@ -1247,9 +1302,10 @@ def _runs_record_kind(rec) -> tuple[str | None, str | None]:
 
 def _runs_from_runs_stream(event) -> dict[str, str]:
     """runs 表流的一批记录 → {run 标识: 种类}，同一批里按 run 去重。同一个 run 在同一批里既有 STATE 的新建又有使它成为终态的写时按
-    新建处理：新建一支同样先过闸，读到已结束即只清扫，与终态写那一支结果相同。认不出的记录记一行日志、跳过，不推进、不算失败。"""
+    新建处理：新建一支同样先过闸，读到已结束即只清扫，与终态写那一支结果相同。认不出的记录记一行日志、跳过，不推进、不算失败。
+    `Records` 是列表由调用方核过（不是列表的载荷按认不出的载荷处理）。"""
     kinds: dict[str, str] = {}
-    for rec in event.get("Records") or []:
+    for rec in event["Records"]:
         kind, run_id = _runs_record_kind(rec)
         if kind is None:
             event_name = rec.get("eventName") if isinstance(rec, dict) else None
@@ -1287,18 +1343,18 @@ def _run_timer_payload(event) -> tuple[str, str] | None:
 def kicker_handler(event, context):
     """kicker 入口：只认几种载荷，按载荷的形态分派（ADR 0034「推进器与触发源」第 2 条）。
 
-    - **runs 表流记录**（`Records`）：按记录的种类分辨、不按读到的状态（`_runs_from_runs_stream`）。STATE 条目的新建：过闸之后先各自
+    - **runs 表流记录**（`Records` 为列表）：按记录的种类分辨、不按读到的状态（`_runs_from_runs_stream`）。STATE 条目的新建：过闸之后先各自
       尝试建这个 run 的两次 run 级定时触发（`_arm_run_timers`），再做首轮推进（冷启动：submit 建 run → kicker 起首批 task）；建不成不挡
       首轮推进，推进之后把这条记录记为失败、由流重试（ADR 0054 决策九第 1 条「次序与失败」）。使 run 成为终态的那次写：过闸，读到已结束
       即清扫，不推进。各 run 各自处理。
     - **job 到点停止**（`{"run_id","timeout_scope"}`，EventBridge Scheduler 的到点 invoke，ADR 0034「job timeout」节）：先过闸（先看
       run、再看 job），再做 job 到点停止（仍 running 且截止时刻已到才 StopTask/收敛，触发早于截止时刻时先等到那时），然后照常推进一步
-      （到点 invoke 本身即一次强制推进）。
+      （到点 invoke 本身即一次强制推进）；到点停止的复查读到运行态不存在或 run 已结束时当场清扫、不推进（ADR 0054 决策九第 2 条③）。
     - **run 级定时触发**（`{"run_id","run_timer"}`，ADR 0054 决策九第 1 条）：`run_timer` 为期限那一次的走 `_on_deadline`（过闸、等过
       期限、停下执行中的 job、强制推进一次、不做防御扫），为期限加 300 秒那一次的走 `_on_overdue`（后端到期结束：过闸、处置、清扫，不推进）。
       两次是彼此独立的调用，可能晚到、重复到达、先后颠倒；处置由写入序号裁定，三路停止由条件写裁定，推进幂等。
-    - 其余载荷（含只带 run 标识的、`run_timer` 取值认不出的）记一行日志、正常返回，不推进、不抛出：抛出会让异步调用重试一个没有意义的
-      载荷。
+    - 其余载荷（含只带 run 标识的、`run_timer` 取值认不出的、`Records` 不是列表的）记一行日志、正常返回，不推进、不抛出：抛出会让
+      异步调用重试一个没有意义的载荷（`_unrecognised_payload`）。
 
     三种定时触发到点之后的等待共用 `_wait_past`，可等的上界在临睡前按本次调用的剩余时间减去各自之后要做的事的预留算（`_wait_budget_s`）。
     定时触发的调用只带一个 run：记为失败的各项与这次触发本身要做的停止里的失败让这次调用失败，由 AWS 的重试再调用。
@@ -1308,7 +1364,7 @@ def kicker_handler(event, context):
     """
     from gherkai_runtime import compose, names
 
-    if isinstance(event, dict) and "Records" in event:
+    if isinstance(event, dict) and isinstance(event.get("Records"), list):
         kinds = _runs_from_runs_stream(event)
         if not kinds:
             return {"ok": True, "runs": []}
@@ -1340,8 +1396,13 @@ def kicker_handler(event, context):
             if result.gate is not _Gate.ADMITTED:
                 return  # run 不存在或已结束时闸已清扫，不做 job 到点停止（到点时 job 已终态的常态）
             built = _assemble(run_id, result.meta, backend)
-            _handle_timeout(run_id, scope_id, built, ecs_client=backend.ecs,
-                            wait_budget_fn=lambda: _wait_budget_s(context, _TIMEOUT_HANDLING_RESERVE_S))
+            outcome = _handle_timeout(run_id, scope_id, built, ecs_client=backend.ecs,
+                                      wait_budget_fn=lambda: _wait_budget_s(context, _TIMEOUT_HANDLING_RESERVE_S))
+            if outcome == _RUN_OVER:
+                # 过闸之后别处结束了这个 run 或运行态已不在：当场清扫，不再推进（推进也只会读到同一情形）
+                print(f"kicker: run {run_id} 已结束或运行状态记录已不在，只停它仍在执行的 task")
+                _sweep(run_id, backend)
+                return
             _advance(run_id, built, backend, "kicker")
 
         return _each_run("kicker", [(run_id, on_timeout)])
@@ -1357,8 +1418,14 @@ def kicker_handler(event, context):
         return _each_run("kicker", [(run_id, lambda: on_timer(
             run_id, backend, budget_fn=lambda: _wait_budget_s(context, reserve_s)))])
 
-    keys = sorted(event) if isinstance(event, dict) else type(event).__name__
-    print(f"kicker: 认不出的调用载荷，不处理（键：{keys}）")
+    return _unrecognised_payload("kicker", event)
+
+
+def _unrecognised_payload(label: str, event) -> dict:
+    """两个入口认不出的调用载荷（ADR 0034「推进器与触发源」第 2 条）：记一行日志、正常返回，不装配、不推进、不抛出——抛出会让异步调用
+    重试一个没有意义的载荷。日志只带载荷的键（不是字典时带它的类型），不带取值。"""
+    keys = sorted(map(str, event)) if isinstance(event, dict) else type(event).__name__
+    print(f"{label}: 认不出的调用载荷，不处理（键：{keys}）")
     return {"ok": True, "runs": []}
 
 

@@ -4,8 +4,9 @@
 omit-null 时间戳）——即 test_stores.py 里 LocalRunStore 那批。物理落点断言（文件存在/JSON 是 list）是
 Local 专属、不在此。复用 test_stores 的 _sample_run/_initial_state 造数据。DDB 一侧才有的：云端提交记录的头加 jobs 对象（ADR 0030
 决定六「云端提交记录」条：形态、读整份定义、取不到时的类别、装配缺失、建 run 的三次条件写与各步留下的，三次写各自被这一次先前写成的
-结果挡下时按建成处理，用 SDK 的事件钩子让一次已成功的写再重发一次来模拟），jobs Map 条目里点名标识的键，以及终态写被写入序号挡下、
-重读再算时点名的仍是同一个标识。
+结果挡下时按建成处理，用 SDK 的事件钩子让一次已成功的写再重发一次来模拟），认领被这一次先前已生效的写挡下时按认领成功返回的
+两项判据（SDK 报告重发过、带回的认领时刻与这次的相同），jobs Map 条目里点名标识的键，以及终态写被写入序号挡下、重读再算时点名
+的仍是同一个标识。
 """
 from __future__ import annotations
 
@@ -885,9 +886,12 @@ def test_create_run_state_put_is_conditional_on_its_own(aws, ddb_run_store, monk
 @pytest.mark.parametrize("step", ["jobs_object", "META", "STATE"])
 def test_create_run_failure_at_a_step_propagates_and_leaves_earlier_writes(aws, ddb_run_store, monkeypatch, step, kind):
     """某一步以条件之外的读写错误失败（拒绝访问、限流一类，或读超时）：不报成 run 已存在；前面各步写下的原样留下、不补偿（ADR 0030
-    决定六「建 run 的次序与失败时留下的」）。jobs 对象与头这两步原样抛出那个错误（运行态还没有写，run 确定没有建成）：jobs 对象那一步
-    失败，什么都没写下；头那一步失败，只留下一个没有记录指向的 jobs 对象。运行态那一步不论哪种错误都包成 RunCreationUncertain、原错误
-    在 __cause__（SDK 重发之后最后得到的错误不说明此前的请求没有生效）：头与它指向的 jobs 对象都在，没有运行态。"""
+    决定六「建 run 的次序与失败时留下的」）。这里注入的是没有在服务端生效的失败（请求在发出之前就抛出），所以出错的那一步什么都没有
+    写下；已生效而响应丢失、重发全部失败的那一支，头那一步可能已写下头、运行态那一步可能已写下运行态，那时的分类同样成立（头即使已
+    写下也不使 run 被推进或被查到，运行态那一步本来就按不确定报出）。jobs 对象与头这两步原样抛出那个错误（运行态还没有写，run 确定
+    没有建成）：jobs 对象那一步失败，什么都没写下；头那一步失败，只留下一个没有记录指向的 jobs 对象。运行态那一步不论哪种错误都包成
+    RunCreationUncertain、原错误在 __cause__（SDK 重发之后最后得到的错误不说明此前的请求没有生效）：头与它指向的 jobs 对象都在，
+    没有运行态。"""
     from botocore.exceptions import ClientError, ReadTimeoutError
 
     from gherkai_core.errors import RunCreationUncertain
@@ -1102,6 +1106,164 @@ def test_create_run_writes_claim_count_zero_on_the_state_item(aws, ddb_run_store
     ddb_run_store.create_run(meta, state)
     item = aws["ddb"].Table(aws["table_name"]).get_item(Key={"run_id": "cc", "item_type": "STATE"}, ConsistentRead=True)["Item"]
     assert item["claim_count"] == 0
+
+
+# ---- 认领被这一次自己先前已生效的那次写挡下（ADR 0034 机制三「run 级状态只进不退」条④的「代价」一项）----
+# 两项都成立才认作被自己挡下：SDK 报告这次请求重发过，随错误带回的条目里这个 job 是 running、认领时刻等于这次写下的值。
+_MINE = "2026-07-01T00:01:00.123456+00:00"
+_THEIRS = "2026-07-01T00:01:00.654321+00:00"
+_CCF = "ConditionalCheckFailedException"
+
+
+def _is_claim(request_dict) -> bool:
+    """UpdateItem 请求是不是认领（认领的更新表达式里有认领计数的占位名）。"""
+    return json.loads(request_dict["body"]).get("ExpressionAttributeNames", {}).get("#cc") == "claim_count"
+
+
+def _other_claimant(aws):
+    """另一个写入方：另起一个 client 的 DynamoDBRunStore，挂在被测 store 的 client 上的钩子不经过它。"""
+    import boto3
+    from gherkai_core.adapters.run_store.ddb import DynamoDBRunStore
+
+    return DynamoDBRunStore(boto3.resource("dynamodb", region_name="us-east-1").Table(aws["table_name"]))
+
+
+def _record_claim_answers(client) -> list:
+    """记下 client 上每次认领最后交给调用方的答复：(错误码, 响应元数据里的 RetryAttempts)。after-call 事件在 SDK 的重发结束之后、
+    抛出错误之前触发，这里看到的就是 adapter 收到的那一份。"""
+    answers: list = []
+
+    def after_call(parsed=None, model=None, **kw):
+        answers.append((parsed.get("Error", {}).get("Code"), parsed.get("ResponseMetadata", {}).get("RetryAttempts")))
+
+    client.meta.events.register("after-call.dynamodb.UpdateItem", after_call)
+    return answers
+
+
+def _lose_before_reaching_the_table(client, *, before_loss) -> None:
+    """client 上第一次认领的请求没有发到表就报成读超时（请求没有生效），报之前调用 before_loss，把另一方的写固定在这次请求与 SDK 的
+    重发之间。SDK 按可重试的错误重发。"""
+    lost: list = []
+
+    def before_send(request=None, **kw):
+        from botocore.exceptions import ReadTimeoutError
+
+        if lost or not _is_claim({"body": request.body}):
+            return None
+        lost.append(True)
+        before_loss()
+        raise ReadTimeoutError(endpoint_url=request.url)
+
+    client.meta.events.register_first("before-send.dynamodb.UpdateItem", before_send)
+
+
+def _two_pending_jobs_run(ddb_run_store, run_id: str) -> None:
+    """建一个两 job（s、t）都 pending 的 run。"""
+    ddb_run_store.create_run(*_doc_meta(run_id, "正文", extra_scope=True))
+
+
+@pytest.mark.parametrize("claimed_at", [_MINE, None], ids=["with-claim-time", "without-claim-time"])
+def test_a_claim_stopped_by_its_own_first_write_is_taken_only_with_its_claim_time(aws, ddb_run_store, claimed_at):
+    """认领的条件写第一次已写成、SDK 重发被它挡下：带回的条目里这个 job 是 running、认领时刻等于这次写下的值，认作认领成功、返回
+    True；认领计数与写入序号只由第一次写加一。这次没有给认领时刻的不认，返回 False（第一次写照样留在库里）。"""
+    client = ddb_run_store._table.meta.client
+    _two_pending_jobs_run(ddb_run_store, "own-claim")
+    log = _resend_once_after_success(client, "UpdateItem", matches=_is_claim)
+    answers = _record_claim_answers(client)
+
+    assert ddb_run_store.try_claim_job("own-claim", "s", claimed_at=claimed_at) is (claimed_at is not None)
+
+    assert log == [(1, 200, None), (2, 400, _CCF)]
+    assert answers == [(_CCF, 1)]
+    _, raw, _ = _snapshot(aws, "own-claim")
+    assert (raw["claim_count"], raw["write_seq"], raw["status"]) == (1, 1, "running")
+    assert ddb_run_store.load_run_state("own-claim").jobs["s"] == JobState("s", Status.RUNNING, claimed_at=claimed_at)
+
+
+@pytest.mark.parametrize("theirs", [_THEIRS, _MINE], ids=["other-time", "same-time"])
+def test_a_claim_stopped_by_another_claimant_without_a_resend_is_not_taken(aws, ddb_run_store, theirs):
+    """别的认领方抢先、这次请求没有重发：返回 False，认领时刻恰好与这次的相同也一样（没有重发过的请求不可能被自己挡下）。"""
+    _two_pending_jobs_run(ddb_run_store, "other-first")
+    assert _other_claimant(aws).try_claim_job("other-first", "s", claimed_at=theirs) is True
+    answers = _record_claim_answers(ddb_run_store._table.meta.client)
+
+    assert ddb_run_store.try_claim_job("other-first", "s", claimed_at=_MINE) is False
+
+    assert answers == [(_CCF, 0)]
+    _, raw, _ = _snapshot(aws, "other-first")
+    assert (raw["claim_count"], raw["write_seq"]) == (1, 1)
+    assert ddb_run_store.load_run_state("other-first").jobs["s"].claimed_at == theirs
+
+
+def test_a_resent_claim_stopped_by_another_claimant_with_another_claim_time_is_not_taken(aws, ddb_run_store):
+    """这次的第一次请求没有发到表、报成读超时，其间别的认领方认领了这个 job，SDK 的重发被它挡下：重发过，而带回的认领时刻是对方的，
+    返回 False。"""
+    client = ddb_run_store._table.meta.client
+    _two_pending_jobs_run(ddb_run_store, "resent-lost")
+    other = _other_claimant(aws)
+    claimed: list[bool] = []
+    _lose_before_reaching_the_table(
+        client, before_loss=lambda: claimed.append(other.try_claim_job("resent-lost", "s", claimed_at=_THEIRS)))
+    answers = _record_claim_answers(client)
+
+    assert ddb_run_store.try_claim_job("resent-lost", "s", claimed_at=_MINE) is False
+
+    assert claimed == [True]
+    assert answers == [(_CCF, 1)]
+    _, raw, _ = _snapshot(aws, "resent-lost")
+    assert raw["claim_count"] == 1
+    assert ddb_run_store.load_run_state("resent-lost").jobs["s"].claimed_at == _THEIRS
+
+
+@pytest.mark.parametrize("change", ["job-ended", "run-ended"])
+def test_a_resent_claim_whose_job_or_run_ended_in_between_is_not_taken(aws, ddb_run_store, change):
+    """这次认领第一次已写成，SDK 重发之前这个 job 被记下终态，或 run 被处置结束：重发被挡下、重发过，而带回的条目里这个 job 已不是
+    running，返回 False，不起 task。"""
+    client = ddb_run_store._table.meta.client
+    _two_pending_jobs_run(ddb_run_store, "ended-between")
+    other = _other_claimant(aws)
+
+    def end_it():
+        if change == "job-ended":
+            assert other.commit_job_states("ended-between", [JobState("s", Status.PASSED)], ended_at="never") is CommitOutcome.OPEN
+        else:
+            assert other.end_run("ended-between", RUN_ENDINGS["settle-advancer-exited"], ended_at="2026-07-01T00:02:00Z")
+
+    log = _resend_once_after_success(client, "UpdateItem", matches=_is_claim, before_resend=end_it)
+    answers = _record_claim_answers(client)
+
+    assert ddb_run_store.try_claim_job("ended-between", "s", claimed_at=_MINE) is False
+
+    assert log == [(1, 200, None), (2, 400, _CCF)] and answers == [(_CCF, 1)]
+    got = ddb_run_store.load_run_state("ended-between").jobs["s"]
+    assert (got.status, got.claimed_at) == (Status.PASSED if change == "job-ended" else Status.ABORTED, _MINE)
+
+
+@pytest.mark.parametrize("metadata", [None, {}, {"RetryAttempts": "1"}, {"RetryAttempts": True}],
+                         ids=["no-metadata", "no-retry-attempts", "string", "bool"])
+def test_a_claim_stopped_without_a_readable_resend_count_is_not_taken(aws, ddb_run_store, monkeypatch, metadata):
+    """条件不成立的错误里取不到重发次数、或它不是整数：按没有重发过，返回 False，即使带回的条目里这个 job 是 running、认领时刻与这次
+    的相同。先照常写成这次认领，再抛出带回写成之后条目的错误，只缺一项重发次数。"""
+    from boto3.dynamodb.types import TypeSerializer
+
+    _two_pending_jobs_run(ddb_run_store, "no-count")
+    table = ddb_run_store._table
+    ccf = table.meta.client.exceptions.ConditionalCheckFailedException
+    real_update = table.update_item
+
+    def update_item(**kw):
+        real_update(**kw)
+        item = table.get_item(Key={"run_id": "no-count", "item_type": "STATE"}, ConsistentRead=True)["Item"]
+        response = {"Error": {"Code": _CCF, "Message": "The conditional request failed"},
+                    "Item": TypeSerializer().serialize(item)["M"]}
+        if metadata is not None:
+            response["ResponseMetadata"] = metadata
+        raise ccf(response, "UpdateItem")
+
+    monkeypatch.setattr(table, "update_item", update_item)
+    assert ddb_run_store.try_claim_job("no-count", "s", claimed_at=_MINE) is False
+    monkeypatch.undo()
+    assert ddb_run_store.load_run_state("no-count").jobs["s"] == JobState("s", Status.RUNNING, claimed_at=_MINE)
 
 
 # ---- 点名的标识（ADR 0030 决定三「点名」条）：jobs Map 条目里的键，与重读再算时的沿用 ----

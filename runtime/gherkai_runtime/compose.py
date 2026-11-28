@@ -1151,6 +1151,15 @@ class ProfileSource(Enum):
     NONE = "none"                # 三层都没有给：交给 SDK 自己的缺省
 
 
+def copyable_option(name: str, value: object) -> str:
+    """给使用者照抄执行的命令里的一个「选项加值」（ADR 0041 决策六「照抄的云端命令」一条）：值经 shell 转义；值以连字符开头时写成
+    `选项=值`，否则命令行解析器（gherkai 的与 aws 的同样）把它当作下一个选项、报这个选项缺少值，其余的值写成「选项 值」。照抄的
+    gherkai 命令里定位后端的三项与报告目录（报告前缀），以及 doctor 与部署命令给出的 aws 命令里的 `--profile`，都经这里拼出。"""
+    text = str(value)
+    quoted = shlex.quote(text)
+    return f"{name}={quoted}" if text.startswith("-") else f"{name} {quoted}"
+
+
 @dataclass(frozen=True)
 class AwsIdentity:
     """一次 AWS 身份解析的结果：region（已落实成具体字符串，解析不出为 None）、profile（没有给为 None）与 profile 取自哪一层。"""
@@ -1212,6 +1221,13 @@ class CloudTarget:
     kicker_lambda: str
     reconciler_lambda: str
     exit_observer_lambda: str
+
+    @property
+    def echoed_profile(self) -> str | None:
+        """照抄的命令里带的 profile 名（ADR 0041 决策六「照抄的云端命令」一条）：只回显使用者在命令行或项目配置文件里给过的，取自环境
+        变量或交给 SDK 缺省时为 None，照抄的命令里不带取自环境的 profile 名。按解析时记下的来源判断，不比较字符串；照抄的 gherkai 命令、
+        doctor 与部署命令给出的 aws 命令都经这里。"""
+        return self.profile if self.profile_source in (ProfileSource.OPTION, ProfileSource.CONFIG_FILE) else None
 
     @property
     def detached_chain_lambdas(self) -> list[str]:

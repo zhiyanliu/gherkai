@@ -714,10 +714,11 @@ def plan_to_dict(jobs: list[Job], default_engine: str, dispatch: dict | None = N
 
 _NO_RECORD = "无记录（未执行或未上报）"          # 骨架有、判定记录没有的 step / scenario
 _THOUGHT_BUDGET = 800                            # 单段推理文本的字符预算（ADR 0042 决策四「文本预算」）
-# 中止 job 的提示语：只在需要从事件流补取却补不到或不补取时打，后接原因（ADR 0042 决策七）。没有判定明细的 job 的会话记录也取自
-# 事件流，补不到时连同会话一并说明（设备 job 的两个计量键随之为 null）；有判定明细的 job 会话取自明细，用前一句
-_ABORTED_PARTIAL_HINT = "本 job 被中止，无法从事件流补取已执行 step 的记录与证据"  # 后接原因（ADR 0042 决策七）
-_ABORTED_NO_SESSIONS_HINT = "本 job 被中止，无法从事件流补取已执行 step 的记录、证据与会话记录"  # 后接原因
+# 补取提示的前半句：只在需要从事件流补取却补不到或不补取时打，后接原因（ADR 0042 决策七）。要补取的 job 状态是 aborted 或 error，
+# 状态已在 scope 行与判定行给出，这里不再说状态。没有判定明细的 job 的会话记录也取自事件流，补不到时连同会话一并说明（设备 job 的两个
+# 计量键随之为 null）；有判定明细的 job 会话取自明细，用前一句。机读输出的键名 aborted_hint 不随之改动
+_ABORTED_PARTIAL_HINT = "无法从事件流补取本 job 已执行 step 的记录与证据"  # 后接原因（ADR 0042 决策七）
+_ABORTED_NO_SESSIONS_HINT = "无法从事件流补取本 job 已执行 step 的记录、证据与会话记录"  # 后接原因
 _FROM_EVENTS = "（记录取自事件流）"
 _UNFINISHED = "未完成"
 _EVIDENCE_MISSING_TEXT = {
@@ -838,8 +839,8 @@ def explain_to_dict(*, run_id: str, status: str | None, results: list[JobResult]
             "message": jr.message,
             "session_id": jr.session_id,
             "report_refs": [ref_to_dict(rr) for rr in jr.report_refs],
-            # 被中止 job 的 step 记录（没有判定明细的还有会话记录）正常从事件流补取（ADR 0042 决策七）；只有需要补取却读不到时才打
-            # 这句并带原因。调用方只为需要补取的 job 给出原因
+            # 被中止或出错的 job 的 step 记录（没有判定明细的还有会话记录）正常从事件流补取（ADR 0042 决策七）；只有需要补取却读不到
+            # 时才打这句并带原因。调用方只为需要补取的 job 给出原因
             "aborted_hint": (None if recovery_error is None
                              else f"{_ABORTED_PARTIAL_HINT if sessions_source == 'verdict' else _ABORTED_NO_SESSIONS_HINT}：{recovery_error}"),
             # 「这个 job 有没有任何 step 记录」是 job 的事实、按未筛的判定树算一次——渲染层据此在 scope 节点下给出 job 级判定；

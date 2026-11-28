@@ -776,6 +776,33 @@ def test_recover_from_events_hands_over_the_sessions_of_the_same_reduction():
     assert [x.name for x in unconfirmed_sessions(many.sessions)] == ["n-0", "n-2"]
 
 
+def test_recover_from_events_reduces_each_event_record_exactly_once(monkeypatch):
+    """step 记录与会话记录出自同一份归约（ADR 0042 决策七第 2 条：会话不另写一份归约）：每条事件记录恰好进 `reduce_event` 一次，一条
+    不漏、不重，退出记录不进归约。归约是确定性的，忠实的第二遍得出的值完全相同，按值比较照不出，所以数进入归约的事件。"""
+    import gherkai_core.project as project
+    from gherkai_core.model import SessionClosed, SessionOpened, StepDone, ScenarioStarted
+
+    steps = (Step(index=0, keyword="When", text="x"),)
+    job = replace(_device_job("d"), scenarios=(Scenario(id="d:A", name="A", steps=steps),))
+    recs = [_ev("d", 1, SessionOpened(scope_id="d", name="n-1", origin="created", session_id="arn:1"), 1.0),
+            _ev("d", 2, ScopeStarted(scope_id="d", session_id="arn:1"), 2.0),
+            _ev("d", 3, ScenarioStarted(scenario_id="d:A"), 3.0),
+            _ev("d", 4, StepDone(scenario_id="d:A", step_index=0, status=Status.PASSED), 4.0),
+            _ev("d", 5, SessionClosed(scope_id="d", name="n-1", release="confirmed", session_id="arn:1", observed_s=9.0), 5.0),
+            _exit("d", -15)]
+    seen: list = []
+    real = project.reduce_event
+
+    def probe(event, *args, **kwargs):
+        seen.append(event)
+        return real(event, *args, **kwargs)
+
+    monkeypatch.setattr(project, "reduce_event", probe)
+    out = recover_from_events(job, recs, recorded=set())
+    assert out.sessions and out.scenarios  # step 与会话都出自这一次归约
+    assert sorted(map(id, seen)) == sorted(id(r.event) for r in recs if r.kind == "event")
+
+
 def test_device_metering_of_an_empty_list_is_a_float_zero_like_the_run_totals():
     """计量函数对空清单得到浮点 0.0，与 run 级合计的起始值同一类型（ADR 0051 决策 7）：同一个量在 job 级与 run 级的机读输出里写法一致。"""
     from gherkai_core.project import device_metering
@@ -785,8 +812,9 @@ def test_device_metering_of_an_empty_list_is_a_float_zero_like_the_run_totals():
     assert isinstance(run_totals([], jobs=(_device_job("d"),))["device_observed_s"], float)
 
 
-def test_claimed_without_detail_is_a_started_job_that_has_no_named_detail():
-    """起过 worker 却没有判定明细：带认领时刻、没有点名的明细。没有认领时刻的（没有启动过）与有明细的都不是。"""
+def test_claimed_without_detail_is_a_claimed_job_that_has_no_named_detail():
+    """认领过却没有判定明细：带认领时刻、没有点名的明细（认领在起 worker 之前，认领之后、起 worker 之前执行它的一方就已退出的也算）。
+    没有认领时刻的（没有启动过 worker）与有明细的都不是。"""
     from gherkai_core.project import claimed_without_detail
 
     assert claimed_without_detail(JobState("a", Status.ABORTED, claimed_at="2030-01-01T00:00:00+00:00")) is True

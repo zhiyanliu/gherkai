@@ -300,6 +300,27 @@ def _item_at_failed_condition(error) -> dict | None:
     return TypeDeserializer().deserialize({"M": raw})
 
 
+def _was_resent(error) -> bool:
+    """SDK 是否报告这次请求重发过：错误的响应元数据里 `RetryAttempts` 是大于 0 的整数。取不到或不是整数按没有重发过。"""
+    metadata = error.response.get("ResponseMetadata")
+    retries = metadata.get("RetryAttempts") if isinstance(metadata, dict) else None
+    return isinstance(retries, int) and not isinstance(retries, bool) and retries > 0
+
+
+def _stopped_by_its_own_claim(error, scope_id: str, claimed_at: str | None) -> bool:
+    """条件不成立的认领是否被这一次自己先前已生效的那次写挡下（ADR 0034 机制三「run 级状态只进不退」条④的「代价」一项）。两项
+    都成立才是：SDK 报告这次请求重发过（`_was_resent`）；随错误带回的条目里这个 job 是 running、认领时刻等于这次写下的值。这次没有
+    给认领时刻的不认。
+
+    没有重发过的请求不可能被自己挡下；别的认领方抢先时带回的认领时刻是它自己的那一次时钟读数，只凭时刻相等排除不了巧合，误认即同一个
+    job 起两个 task。两项都要之后，误认要一次少见的重发与一次时刻巧合同时发生。"""
+    if claimed_at is None or not _was_resent(error):
+        return False
+    jobs = (_item_at_failed_condition(error) or {}).get("jobs")
+    entry = jobs.get(scope_id) if isinstance(jobs, dict) else None
+    return isinstance(entry, dict) and entry.get("status") == Status.RUNNING.value and entry.get("claimed_at") == claimed_at
+
+
 def _header_from_item(item: dict) -> tuple[int, str | None]:
     """META item 顶层的（结构版本, 写端 CLI 版本）：`peek_definition_header` 与列举共用。"""
     return _schema_version_attr(item), item.get("cli_version")
@@ -417,11 +438,14 @@ class DynamoDBRunStore:
         - STATE 被条件挡下：头已确认是这一次的，别的调用要先写成头才写得到 STATE，所以这个 STATE 只可能出自这一次先前的那次写，
           按建成返回、不读。前提是记录只经端口写入：绕过端口删去头而留下 STATE 时，它也按建成返回，已有的 STATE 不被覆盖。
 
-        各步失败时留下的原样留下、不补偿：jobs 对象的写失败或被挡下，没有记录指向这一次写出的对象（可能一个也没有写成）；头的写失败
-        或被别的 run 挡下，留下一个没有记录指向的 jobs 对象；STATE 的写失败，头与 jobs 对象留在原处。jobs 对象与头这两步的读写错误
-        原样抛出，那时 STATE 还没有写，这个 run 确定没有建成（没有运行态、不被推进）；STATE 这一步的读写错误包成
-        `RunCreationUncertain`（原错误在 `__cause__`）：SDK 的重发使最后得到的错误不说明此前的请求没有生效，这个 run 有没有建成
-        不确定。调用方按写记录失败报出，后一种说明不确定。
+        各步失败时留下的原样留下、不补偿：jobs 对象的写失败或被挡下，头与 STATE 都没有写，桶里可能留下这一次写成、没有记录指向的
+        对象（也可能一个也没有写成）；头被别的 run 挡下，留下这一次写出、没有记录指向的 jobs 对象；头的写以读写错误失败，留下这次
+        写出的 jobs 对象，其中一次请求可能已写下指向它的头；STATE 的写以读写错误失败，头与 jobs 对象留在原处，其中一次请求可能已写下
+        STATE。STATE 写没写成即这个 run 建没建成：没有 STATE 的 run 不被推进，按 run 标识读 STATE 读不到，经状态分组索引也找不到它
+        （分组只在 STATE 上）。所以 jobs 对象与头这两步的读写错误原样抛出：那时 STATE 还没有写，头即使已写下也不使这个 run 被推进或
+        被查到，这个 run 确定没有建成；STATE 这一步的读写错误包成 `RunCreationUncertain`（原错误在 `__cause__`）：SDK 的重发使最后
+        得到的错误不说明此前的请求没有生效，这个 run 有没有建成不确定。调用方按写记录失败报出，后一种说明不确定（ADR 0030 决定六
+        「建 run 的次序与失败时留下的」一项）。
 
         没有注入 jobs 对象的存取即抛（装配缺失），先于没有 job 的运行定义的检查与任何读写。"""
         from botocore.exceptions import BotoCoreError, ClientError
@@ -536,15 +560,21 @@ class DynamoDBRunStore:
     # CCF=ConditionalCheckFailedException。
 
     def try_claim_job(self, run_id: str, scope_id: str, *, claimed_at: str | None = None) -> bool:
-        """CAS：仅当 jobs[scope_id].status == 'pending' 且 run 未收尾才置 'running'（机制四）。CCF → False。
+        """CAS：仅当 jobs[scope_id].status == 'pending' 且 run 未收尾才置 'running'（机制四）。CCF → False，被这一次自己先前已
+        生效的那次写挡下时除外（见下）。
 
         同一条条件写把 run 级置 'running'（ADR 0034 机制三「run 级状态只进不退」条①）：顶层 `#st` 与 `jobs.#sid.#st`
-        路径不重叠、可在同一更新表达式里写。条件不成立的三种原因（已被认领、job 不在 Map 里、run 已收尾）不区分，
+        路径不重叠、可在同一更新表达式里写。条件不成立的三种原因（已被别的认领方认领、job 不在 Map 里、run 已收尾）不区分，
         都不该由这次认领起 task；run 已收尾后不再接受新认领，此前已成功的认领不由此撤销。HWM 不变。
         随写 claimed_at（timeout 起算点，ADR 0034「job timeout」节）——与 status 同一条原子条件写。run 级连同状态分组一起写
         （见 `status_group`）：条件保证写之前 run 级非终态，库中分组本来就是 live，这次是同值写。
         认领计数在同一条写里加一（ADR 0034 机制三「run 级状态只进不退」条①）：缺属性按 0 起算（`if_not_exists`，与读端缺键读作 0、local 的读改写对拍）。
         写入序号同样在这条写里加一（见 `_write_seq_increment`）。
+
+        **被这一次自己先前已生效的那次写挡下时认出来、返回 True**（ADR 0034 机制三「run 级状态只进不退」条④的「代价」一项）：
+        第一次请求已在服务端写成、响应没有回来时 SDK 自动重发，重发被第一次写下的 `running` 挡下。这次写带
+        `ReturnValuesOnConditionCheckFailure="ALL_OLD"`，条件不成立时错误里带回条件判断那一刻的 STATE、不另读；判据见
+        `_stopped_by_its_own_claim`。认出来时调用方照常起 task；认领计数与写入序号只由第一次写加过一次，被挡下的那次没有写。
         """
         run_set, run_names, run_values = _run_status_assignment(Status.RUNNING)
         seq_set, seq_names, seq_values = _write_seq_increment()
@@ -562,10 +592,11 @@ class DynamoDBRunStore:
                 ExpressionAttributeValues=values,
                 # 仅当该 job 当前是 pending、run 级未收尾才认领
                 ConditionExpression="jobs.#sid.#st = :pending AND #st IN (:pending, :running)",
+                ReturnValuesOnConditionCheckFailure="ALL_OLD",
             )
             return True
-        except self._table.meta.client.exceptions.ConditionalCheckFailedException:
-            return False
+        except self._table.meta.client.exceptions.ConditionalCheckFailedException as e:
+            return _stopped_by_its_own_claim(e, scope_id, claimed_at)
 
     def project_state(self, run_id: str, state: RunState) -> bool:
         """投影写（语义见 RunStore port）：put_item 表达不了逐 job 的条件，拆成两步，先标量、后逐 job，每一步各自带条件。

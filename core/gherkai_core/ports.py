@@ -282,6 +282,9 @@ class RunStore(Protocol):
         同一条条件写把 run 级置 RUNNING（ADR 0034 机制三「run 级状态只进不退」条①）：认领成功后 run 级即为 RUNNING；
         run 已收尾后不再接受新认领，此前已成功的认领不由此撤销。HWM 不变。
         认领成功时同一次写把认领计数加一（ADR 0034 机制三「run 级状态只进不退」条①）；认领失败不改它。
+        云端实现在带认领时刻的条件写第一次已在服务端生效、响应没有回来而被 SDK 的重发挡下时，认出这是这一次自己写成的、返回 True，调用方照常
+        起 task（判据见 `DynamoDBRunStore.try_claim_job`，ADR 0034 机制三「run 级状态只进不退」条④的「代价」一项）。本机在文件锁内
+        一次读改写，没有这一情形。
 
         claimed_at（ISO 串，调用方注入时钟）：CAS 成功时随写 JobState.claimed_at——job timeout 的起算点
         （本机后台推进进程的截止时刻检查 / cloud tick 防御性超时扫 / status 显示时长）。

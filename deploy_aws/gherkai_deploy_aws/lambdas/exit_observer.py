@@ -34,8 +34,8 @@ def _extract(detail: dict) -> tuple[str | None, str | None, int | None, bool, st
     exit_code：`exit_from_task` 从 detail.containers[] 取**首个带 exitCode 的**（worker 是 essential 单容器，无需按名匹配）；
     **缺 → `PLATFORM_FAILED_EXIT` 哨兵**（容器没能开始运行，见模块头），此时 reason 是 `stopCode: stoppedReason`
     （用户可见归因）；带码时 reason=None（worker 自己的日志才是归因源）。
-    timed_out：detail.stoppedReason 含超时哨兵（reconciler 的超时处置 StopTask(reason) 原样出现在此，
-    ADR 0034「job timeout」节归因链）→ task_exited 带 timed_out=True。
+    timed_out：detail.stoppedReason 以超时哨兵开头（reconciler 的超时处置 StopTask(reason) 原样出现在此，
+    ADR 0034「job timeout」节归因链）→ task_exited 带 timed_out=True；哨兵只出现在句中的不算。
     exited_at：detail 里的执行停止时刻（`executionStoppedAt`，缺则 `stoppedAt`）。观察者只看 task 对象、只记事实，task 在截止时刻
     之后自己退出时是否按超时处理由投影按这个时刻判断。
     """

@@ -9,7 +9,7 @@
 时对抗验证过的疑点）：DDB 空串 SET / 保留字 / 空 Map / `SET jobs.#sid` 单元素刷；按规模上限取最宽形态的运行态上，结束写整体替换
 jobs 在单条记录的大小上限之内写成；S3 按标识存取判定明细（含中文与
 斜杠的 scope_id，同一个 job 的两份互不覆盖）；云端提交记录（约 550KB 的定义经头与 jobs 对象往返、同一个 run 标识再建时 jobs 对象的
-条件写、缺键得到的错误、建 run 的各步已写成而响应丢失时 SDK 的重发被自己挡下）。单测（moto）已覆盖行为契约，这里只补「真后端语义」
+条件写、缺键得到的错误、建 run 的各步已写成而响应丢失时 SDK 的重发被自己挡下）；认领已写成而响应丢失时同样被自己挡下、按认领成功返回。单测（moto）已覆盖行为契约，这里只补「真后端语义」
 这一层。
 """
 from __future__ import annotations
@@ -305,10 +305,29 @@ def test_ddb_error_ending_copies_entries_and_ends_the_run_real(real_aws):
 _RUNNING_AT_MOST = 20
 
 
-def _widest_run(store, real_aws, tag: str) -> tuple[str, int]:
+# DynamoDB 数值类型能存下的最大整数：38 位有效数字、至多 9.99…E+125，读回是 126 位的整数。云端读头时记录格式版本数只受这一点约束
+# （`DynamoDBRunStore` 读 META 顶层的 schema_version 接受任意整数值），它就是原因句里这个数的上界。
+_LARGEST_DDB_INTEGER = int("9" * 38) * 10 ** 88
+
+
+def _widest_reason() -> str:
+    """运行定义不可用时结束写的 error 变体可能带的原因里最长的一句（ADR 0034 机制三②「条目大小」）：在记录格式版本不合的那一句（版本数
+    取上界，正负两种都试；写出版本取满它的截断长度，用四字节字符）与另外两句之间按 UTF-8 字节数取最长。"""
+    from gherkai_core.run_status import DEFINITION_CONTRACT_REASON, NO_WORKER_IMAGES_REASON, schema_mismatch_reason
+    from gherkai_core.serialize import DEFINITION_SCHEMA_VERSION
+
+    writer = "\U0001d7d7" * 100  # 截断之后剩 40 个字符，每个 4 字节
+    candidates = [DEFINITION_CONTRACT_REASON, NO_WORKER_IMAGES_REASON,
+                  *(schema_mismatch_reason(found, DEFINITION_SCHEMA_VERSION, writer)
+                    for found in (_LARGEST_DDB_INTEGER, -_LARGEST_DDB_INTEGER))]
+    return max(candidates, key=lambda reason: len(reason.encode()))
+
+
+def _widest_run(store, real_aws, tag: str, *, others_finished: bool) -> tuple[str, dict[str, JobState]]:
     """在真表上建一个按规模上限取最宽形态的 run（ADR 0034 机制三②「实测项」）：`MAX_JOBS_PER_RUN` 个 job，scope 标识与会话标识都取
-    上限字节数；`_RUNNING_AT_MOST` 个执行中，带会话与认领时刻；其余都由执行结果结束，带会话、认领时刻与点名明细的标识。建 run 原样写下
-    给出的初始运行态，记录由这一次写建出，不经逐个 job 的认领与终态写。返回 (run_id, 执行中的 job 数)。"""
+    上限字节数；`_RUNNING_AT_MOST` 个执行中，带会话与认领时刻。其余的形态由 others_finished 定：为 True 时都由执行结果结束，带会话、
+    认领时刻与点名明细的标识，状态取各终态值里最长的 aborted；为 False 时都没有启动（只有状态）。建 run 原样写下给出的初始运行态，记录由
+    这一次写建出，不经逐个 job 的认领与终态写。返回 (run_id, 写下的各 job 条目)。"""
     from gherkai_core.model import MAX_ID_BYTES, MAX_JOBS_PER_RUN
     from gherkai_core.wire import MAX_SESSION_ID_BYTES
 
@@ -321,36 +340,54 @@ def _widest_run(store, real_aws, tag: str) -> tuple[str, int]:
         session = f"sess-{i:03d}-".ljust(MAX_SESSION_ID_BYTES, "v")
         if i < _RUNNING_AT_MOST:
             jobs[sid] = JobState(sid, Status.RUNNING, session_id=session, claimed_at=claimed)
+        elif others_finished:
+            jobs[sid] = JobState(sid, Status.ABORTED, session_id=session, claimed_at=claimed, result_id=f"{i:016x}")
         else:
-            jobs[sid] = JobState(sid, Status.FAILED, session_id=session, claimed_at=claimed, result_id=f"{i:016x}")
+            jobs[sid] = JobState(sid, Status.PENDING)
     assert all(len(s.encode()) == MAX_ID_BYTES for s in scope_ids), "前提：scope 标识取满上限"
+    assert all(len(js.session_id.encode()) == MAX_SESSION_ID_BYTES for js in jobs.values() if js.session_id), "前提：会话标识取满上限"
     store.create_run(_meta_of(rid, scope_ids), RunState(
         run_id=rid, status=Status.RUNNING, started_at="2026-07-01T00:00:00Z", high_water_mark=10**9,
-        claim_count=MAX_JOBS_PER_RUN, jobs=jobs))
-    return rid, _RUNNING_AT_MOST
+        claim_count=MAX_JOBS_PER_RUN if others_finished else _RUNNING_AT_MOST, jobs=jobs))
+    return rid, jobs
+
+
+def _entry(js: JobState, **changed) -> dict:
+    """一个 job 在真表 jobs Map 里的条目（与 adapter 写下的形态相同：没有值的键不写），changed 是结束写改掉的那几项。"""
+    entry = {"status": js.status.value, "session_id": js.session_id, "claimed_at": js.claimed_at, "result_id": js.result_id}
+    return {k: v for k, v in {**entry, **changed}.items() if v is not None}
 
 
 def test_ddb_endings_of_the_widest_run_land_real(real_aws):
     """真 DDB 上一条记录装得下按规模上限取最宽形态的 run 的结束写（ADR 0034 机制三②「条目大小」与「实测项」：结束写给由它结束的 job
-    各添一句说明，落在结束这类 run 必须写成的那一次写上）。处置的结束写与 error 变体的结束写各对一个这样的 run 写一次，都整条写成：
-    执行中的 job 各记 aborted 或 error、带那一句，其余条目不变。error 变体的原因取记录格式版本不合的那一句，拼进的写出版本取满截断的
-    上界、用四字节字符。超出单条记录的大小上限时这两次写以 ValidationException 失败（不是条件不成立），这条用例随之失败。"""
-    from gherkai_core.run_status import schema_mismatch_reason
-
+    各添一句说明，落在结束这类 run 必须写成的那一次写上）。两种结束写各取自己最宽的组合，各对一个这样的 run 写一次，都整条写成、读回
+    的每个条目与预期逐项相同：
+    - 处置的结束写：其余由执行结果结束（处置的句子不到 90 字节，给没有启动的 job 添一句也窄于由执行结果结束的条目），说明取处置两行里
+      较长的一行；执行中的记 aborted、带那一句，其余不变。
+    - 运行定义不可用时的 error 变体：其余都没有启动（它给没有启动的 job 各添一句原因，原因长于约 330 字节时这一格比由执行结果结束的
+      更宽），原因取它可能带的最长的一句（`_widest_reason`）；执行中与没有启动的都记 error、带那一句，其余属性不变。
+    超出单条记录的大小上限时这两次写以 ValidationException 失败（不是条件不成立），这条用例随之失败。"""
     store = _ddb_store(real_aws)
-    ending = RUN_ENDINGS["settle-past-deadline"]
-    rid, running = _widest_run(store, real_aws, "ddb-widest-settle")
-    assert store.end_run(rid, ending, ended_at="2026-07-01T03:00:00.000000+00:00") is True
-    entries = _raw_state(real_aws, rid)["jobs"].values()
-    assert sum(e["status"] == "aborted" and e["message"] == ending.aborted_message for e in entries) == running
-    assert sum(e["status"] == "failed" and "message" not in e for e in entries) == len(entries) - running
+    ended_at = "2026-07-01T03:00:00.000000+00:00"
 
-    reason = schema_mismatch_reason(10**38 - 1, 1, "\U0001d7d7" * 100)
-    rid, running = _widest_run(store, real_aws, "ddb-widest-error")
-    assert store.end_run_as_error(rid, reason, ended_at="2026-07-01T03:00:00.000000+00:00") is True
+    settle_rows = [ending for ending in RUN_ENDINGS.values() if ending.ends_running_jobs]
+    ending = max(settle_rows, key=lambda e: _RUNNING_AT_MOST * len(e.aborted_message.encode()) + len(e.run_message.encode()))
+    rid, jobs = _widest_run(store, real_aws, "ddb-widest-settle", others_finished=True)
+    assert store.end_run(rid, ending, ended_at=ended_at) is True
     raw = _raw_state(real_aws, rid)
-    assert (raw["status"], raw["status_group"], raw["message"]) == ("error", "error", reason)
-    assert sum(e["status"] == "error" and e["message"] == reason for e in raw["jobs"].values()) == running
+    assert (raw["status"], raw["status_group"], raw["message"], raw["ended_at"]) == (
+        "aborted", "aborted", ending.run_message, ended_at)
+    assert raw["jobs"] == {sid: (_entry(js, status="aborted", message=ending.aborted_message)
+                                 if js.status == Status.RUNNING else _entry(js))
+                           for sid, js in jobs.items()}
+
+    reason = _widest_reason()
+    assert len(reason.encode()) > 330, "前提：原因长到让没有启动的那一格更宽"
+    rid, jobs = _widest_run(store, real_aws, "ddb-widest-error", others_finished=False)
+    assert store.end_run_as_error(rid, reason, ended_at=ended_at) is True
+    raw = _raw_state(real_aws, rid)
+    assert (raw["status"], raw["status_group"], raw["message"], raw["ended_at"]) == ("error", "error", reason, ended_at)
+    assert raw["jobs"] == {sid: _entry(js, status="error", message=reason) for sid, js in jobs.items()}
 
 
 # ---- S3ResultStore：真 S3 上按标识存取 ----
@@ -464,7 +501,8 @@ def test_recreating_a_run_changes_no_record_real(real_aws, monkeypatch):
         monkeypatch.undo()
 
 
-# ---- 建 run 的条件写在真实的表与桶上被自己先前已写成的结果挡下（ADR 0030 决定六「建 run 是条件写」条）----
+# ---- 建 run 与认领的条件写在真实的表与桶上被自己先前已写成的结果挡下（ADR 0030 决定六「建 run 是条件写」条；认领见 ADR 0034
+# 机制三「run 级状态只进不退」条④的「代价」一项）----
 def _store_with_retry_mode(real_aws, mode: str):
     """用指定重试模式（legacy 或 standard，其余取 SDK 缺省）的 client 装配 DynamoDBRunStore，返回 (store, DDB client, S3 client)。"""
     import boto3
@@ -571,6 +609,46 @@ def test_create_run_takes_its_own_lost_write_as_written_real(real_aws, mode, ste
     referenced = [k for k in keys if head["jobs_ref"] == f"s3://{real_aws['bucket']}/{k}"]
     assert len(referenced) == 1
     assert len(keys) == (2 if step == "jobs_object" else 1)
+
+
+def _ddb_claim(request) -> str | None:
+    """UpdateItem 请求是不是认领（认领的更新表达式里有认领计数的占位名）：是则为 "claim"，否则为 None；同上两种形态。"""
+    body = request.body if hasattr(request, "body") else request.get("body")
+    names = json.loads(body or b"{}").get("ExpressionAttributeNames", {})
+    return "claim" if names.get("#cc") == "claim_count" else None
+
+
+@pytest.mark.parametrize("mode", ["legacy", "standard"])
+def test_a_claim_takes_its_own_lost_write_as_claimed_real(real_aws, mode):
+    """认领的条件写「已写成而响应丢失」（第一次请求照常写成，响应被用例丢掉、报成读超时）：SDK 重发，重发被第一次写下的 running 挡下，
+    认领按成功返回（ADR 0034 机制三「run 级状态只进不退」条④的「代价」一项）。记录里这个 job 是 running、认领时刻是这次写下的值，
+    认领计数为 1；逐次尝试记下两次，第二次得到条件不成立；随错误带回的重发次数不小于 1，认出自己的写所依的这一项在真实的服务上取得到。"""
+    store, ddb_client, _ = _store_with_retry_mode(real_aws, mode)
+    rid = _uniq(f"lost-claim-{mode}")
+    real_aws["cleanup_run_id"](rid)
+    meta = _sample_run(rid).run_meta
+    sid = meta.jobs[0].scope_id
+    store.create_run(meta, RunState(run_id=rid, status=Status.PENDING, started_at="t",
+                                    jobs={j.scope_id: JobState(j.scope_id, Status.PENDING) for j in meta.jobs}))
+    log, dropped = _lose_the_first_response(ddb_client, "UpdateItem", target=_ddb_claim)
+    answers: list = []
+
+    def after_call(parsed=None, **kw):
+        answers.append((parsed.get("Error", {}).get("Code"), parsed.get("ResponseMetadata", {}).get("RetryAttempts")))
+
+    ddb_client.meta.events.register("after-call.dynamodb.UpdateItem", after_call)
+    claimed_at = "2026-07-01T00:01:00.123456+00:00"
+
+    assert store.try_claim_job(rid, sid, claimed_at=claimed_at) is True
+
+    assert dropped == [200], f"第一次请求没有写成（状态码 {dropped}），没有测到要测的情形"
+    assert [(attempt, outcome, responded) for _, attempt, outcome, responded in log] == [
+        (1, "ReadTimeoutError", False), (2, "ConditionalCheckFailedException", True)]
+    [(code, retries)] = answers
+    assert code == "ConditionalCheckFailedException" and isinstance(retries, int) and retries >= 1
+    assert store.load_run_state(rid).jobs[sid] == JobState(sid, Status.RUNNING, claimed_at=claimed_at)
+    _, raw_state, _ = _snapshot_real(real_aws, rid)
+    assert (raw_state["claim_count"], raw_state["write_seq"]) == (1, 1)
 
 
 def test_missing_jobs_object_reads_as_missing_key_with_list_permission_real(real_aws):

@@ -80,7 +80,7 @@ gherkai plan my_app.feature --expose-local http://localhost:3000
 
 因此：**用了 `--expose-local`，本机要保持开机联网直到 run 达终态**。隧道拓扑图上从边缘回到被测应用那一段全在你的机器这一侧，关机、断网或持有隧道的进程退出，隧道都随之断开，剩下的 scenario 会以导航失败告终。云端后端通常可以在提交后关机，用了 `--expose-local` 时不行，这是唯一的例外。本机提交的后台推进进程（或前台 `run` 的进程）中途退出时，隧道随之关闭，这个 run 不再往下执行：用 `settle-runs` 或 `status --wait` 把它记为已结束（见[运行测试与查看结果](./running-and-results.md)「结束停住的 run」），再重新提交或执行。
 
-提交后用 `gherkai status <run_id> --wait` 等到 run 达终态：这条命令会一直等到 run 结束再返回。本机后端用过非默认 `--report-dir` 时要带上同一个值，否则查不到这个 run；云端后端还要带 `--backend cloud --prefix <前缀>` 与同一个 `--region`。两个后端的定位参数都与 `submit` 时一致，照抄 `submit` 打出的那行提示即可：云端的那条已带上解析出来的 `--region` 与 `--report-dir`，你在命令行或 `gherkai.toml` 里给过的 `--profile` 也在其中；命令里没有 `--profile` 时（profile 取自环境变量 `AWS_PROFILE`，或都没有给），在 AWS 环境变量与提交时相同的终端里执行即可。
+提交后用 `gherkai status <run_id> --wait` 等到 run 达终态：这条命令会一直等到 run 结束再返回。本机后端用过非默认 `--report-dir` 时要带上同一个值，否则查不到这个 run；云端后端还要带 `--backend cloud --prefix <前缀>` 与同一个 `--region`。两个后端的定位参数都与 `submit` 时一致，照抄 `submit` 打出的那行提示即可：云端的那条已带上解析出来的 `--region` 与 `--report-dir`，你在命令行或 `gherkai.toml` 里给过的 `--profile` 也在其中；命令里没有 `--profile` 时（profile 取自环境变量 `AWS_PROFILE`，或都没有给），在环境变量与提交时相同的终端里、同一个项目目录下执行（提交时给过 `--config` 的照样带上）。
 
 ## 带 `--expose-local` 的 `submit` 怎样提交
 
@@ -92,7 +92,7 @@ gherkai plan my_app.feature --expose-local http://localhost:3000
 等待期间按 Ctrl-C，`submit` 以退出码 130 结束，标准输出为空：
 
 - 本机后端：说明已停止等待提交结果，这次提交可能仍会建立 run 并执行。后台推进进程在建立 run 之前查一次 `submit` 是否还在：查到 `submit` 已经退出时不建立 run、自行退出，隧道随之关闭；查过之后才被打断的，照常建立 run 并执行、照常持有隧道。请先用说明里给出的 `gherkai list-runs` 命令确认，再决定是否重新提交。`submit` 已经收到建成的结果、还没有输出时被打断的，说明这个 run 已经提交，给出 `run_id` 与查进度的命令。
-- 云端后端：还没有开始建立 run 时，说明没有建立 run，守护进程随之关闭隧道、退出。中断落在建立 run 的过程中时，说明这个 run 可能已经写入云端、给出确认用的 `gherkai list-runs` 命令（命令里没有 profile 时，提醒你在 AWS 环境变量与这次提交时相同的终端里执行）；已经建立时，给出 `run_id` 与查进度的命令。守护进程这时还没有收到 `run_id` 的随之关闭隧道、退出，说明里写明隧道已不再可用、这个 run 里要访问被测应用的 job 会失败。
+- 云端后端：还没有开始建立 run 时，说明没有建立 run，守护进程随之关闭隧道、退出。中断落在建立 run 的过程中时，说明这个 run 可能已经写入云端、给出查看它的 `gherkai status` 命令，查不到这个 run 再重新提交（命令里没有 profile 时，另提醒所用的凭证还取决于终端里的 AWS 环境变量与项目配置文件，请在环境变量与这次提交时相同的终端里、同一个项目目录下执行）；已经建立时，给出 `run_id` 与查进度的命令。守护进程这时还没有收到 `run_id` 的随之关闭隧道、退出，说明里写明隧道已不再可用、这个 run 里要访问被测应用的 job 会失败。
 
 ## 安全
 

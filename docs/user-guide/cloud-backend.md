@@ -38,7 +38,7 @@ stack 之外，`gherkai deploy` 还会在部署 stack 之前找到已有的或�
 
 前缀原样接在每个资源名前面，分隔符要写进前缀里：`--prefix prod-` 得到 `prod-runs`，`--prefix prod` 得到 `prodruns`。前缀至多 47 个字符，更长的前缀在生成部署模板时即被拒绝，原因见下文「deploy 与 destroy 的选项」。团队成员的命令同样只按前缀找这些资源，没有单独给运行状态表或产物桶起名字的选项、配置键或环境变量。
 
-团队成员查结果时同样按前缀找到这套后端：`status`、`list-runs`、`explain` 与 `settle-runs` 的 `--backend`、`--report-dir`、`--prefix` 必须与提交这个 run 的 `submit` 一致，`--region` 也要指向同一个 region、所用的 profile（或凭证）也要是同一份，否则查不到这个 run。`submit` 与这几条命令在提示里给出的整条命令已带上解析出来的 `--region`，你在命令行或 `gherkai.toml` 里给过的 `--profile` 也一并带上，其中的 `status` 另带这条命令的 `--report-dir`；profile 取自环境变量 `AWS_PROFILE` 时命令里不带它。命令里没有 `--profile` 时，用哪份凭证随终端里的 AWS 环境变量而变，在这些环境变量与原来那条命令相同的终端里照抄执行即可。云端后端的 `list-runs` 不读报告，不看 `--report-dir`。查询命令的用法见 [`running-and-results.md`](./running-and-results.md)。
+团队成员查结果时同样按前缀找到这套后端：`status`、`list-runs`、`explain` 与 `settle-runs` 的 `--backend`、`--report-dir`、`--prefix` 必须与提交这个 run 的 `submit` 一致，`--region` 也要指向同一个 region、所用的 profile（或凭证）也要是同一份，否则查不到这个 run。`submit` 与这几条命令在提示里给出的整条命令已带上解析出来的 `--region`，你在命令行或 `gherkai.toml` 里给过的 `--profile` 也一并带上，其中的 `status` 另带这条命令的 `--report-dir`；profile 取自环境变量 `AWS_PROFILE` 时命令里不带它。命令里没有 `--profile` 时，用哪份凭证取决于终端里的 AWS 环境变量与执行时读到的项目配置文件，在环境变量与原来那条命令相同的终端里、同一个项目目录下照抄执行（原来那条命令给过 `--config` 的照样带上）。云端后端的 `list-runs` 不读报告，不看 `--report-dir`。查询命令的用法见 [`running-and-results.md`](./running-and-results.md)。
 
 云端后端只有后台运行一种执行方式：用 `submit --backend cloud` 提交，worker 任务由后端拉起，提交者的机器不必在线（用 `--expose-local` 时除外）。`run` 只在本机后端执行，给出 `--backend cloud` 时以退出码 2 结束。下面的并发上限与[团队成员的最小权限](#团队成员需要的最小云端权限)两处都由「任务由后端拉起」这一点决定。
 

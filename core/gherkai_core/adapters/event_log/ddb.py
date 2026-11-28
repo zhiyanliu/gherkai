@@ -128,9 +128,9 @@ class DdbEventLog:
         """退出观察者 Lambda 调：写 task_exited 到保留高位 SK（独立键空间，机制一）。INSERT 幂等（覆盖同键）。
 
         exit_code：观察者缺 exitCode 时应落 `PLATFORM_FAILED_EXIT` 哨兵而非 None（机制二「退出码缺失」条）；None 只在
-        tick 的 launch 失败补偿与补写的未知退出（`record_timed_out_if_absent`）时出现。timed_out：STOPPED 事件 stoppedReason 含
-        超时哨兵（ADR 0034「job timeout」节归因链），即发过超时的停止请求；reason：平台侧归因串（`stopCode: stoppedReason`），随
-        哨兵一起带。云端 tick 的 launch 失败补偿也经这里写 reason（「起 worker 失败：异常文本」，退出码未知，与前台起 worker 失败同一组
+        tick 的 launch 失败补偿与补写的未知退出（`record_timed_out_if_absent`）时出现。timed_out：STOPPED 事件 stoppedReason 以
+        超时哨兵开头（ADR 0034「job timeout」节归因链），即发过超时的停止请求；reason：平台侧归因串（`stopCode: stoppedReason`），随
+        退出码哨兵一起带。云端 tick 的 launch 失败补偿也经这里写 reason（「起 worker 失败：异常文本」，退出码未知，与前台起 worker 失败同一组
         输入）。exited_at：退出时刻（带时区）。观察者与超时处置写 task 对象里的执行停止时刻（同一个 task 两处取到同一个值，同键先后
         写入内容不变），launch 失败补偿写失败的那一刻。写入方只记事实，是否已过截止时刻由投影判断。可选的三项都 omit-when-empty。"""
         item = {

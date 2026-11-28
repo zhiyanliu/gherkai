@@ -1620,7 +1620,7 @@ def test_cloud_submit_with_tunnel_progress_command_carries_the_region_and_only_a
         case, tmp_path, monkeypatch, capsys, inline_children, tunnel_service):
     """带隧道建成时给的查进度命令与不带隧道时同一种拼法（ADR 0041 决策六「照抄的云端命令」一条）：带这次解析出的 region 与报告前缀，
     profile 取自命令行选项或项目配置文件时带上、值带空格时加引号，取自环境变量 AWS_PROFILE 或都没有给时不带，环境变量里的 profile 名
-    不出现在输出里。"""
+    不出现在给出的命令里。"""
     _patch_cloud_handles(monkeypatch, [])
     options, shown = _arrange_profile_case(tmp_path, monkeypatch, case)
     rc = m.main(_cloud_submit_argv(tmp_path, "--expose-local", ORIGIN, *options))
@@ -1845,8 +1845,8 @@ class _InterruptedCreate:
 @pytest.mark.parametrize("expose", [True, False], ids=["tunneled", "plain"])
 def test_ctrl_c_inside_create_run_says_the_run_may_exist(expose, tmp_path, monkeypatch, capsys, inline_children,
                                                          tunnel_service):
-    """中断落在建 run 里面（给不给 --expose-local 都接）：说明 run 可能已经写入云端、给出确认用的命令，130，stdout 不输出；带隧道时
-    另说明隧道已不再可用，守护进程读到标准输入关闭即关闭会话。"""
+    """中断落在建 run 里面（给不给 --expose-local 都接）：说明 run 可能已经写入云端、给出按这个 run 标识查看的 status 命令，查不到再
+    重新提交，130，stdout 不输出；带隧道时另说明隧道已不再可用，守护进程读到标准输入关闭即关闭会话。"""
     monkeypatch.delenv("AWS_RESOURCE_PREFIX", raising=False)  # 前缀取默认值，照抄的命令逐字可比
     _patch_cloud_handles(monkeypatch, [])
     _fix_run_id(monkeypatch)
@@ -1856,8 +1856,9 @@ def test_ctrl_c_inside_create_run_says_the_run_may_exist(expose, tmp_path, monke
     inline_children.settle()
     cap = capsys.readouterr()
     assert rc == 130 and cap.out == ""
-    assert (f"提交被中断。run {FIXED_RUN_ID} 可能已经写入云端，可以用 gherkai list-runs --backend cloud --prefix gherkai- "
-            f"--region us-east-1 确认{_TERMINAL_REMINDER}。") in cap.err
+    assert (f"提交被中断。run {FIXED_RUN_ID} 可能已经写入云端，请先用 gherkai status {FIXED_RUN_ID} --backend cloud "
+            f"--prefix gherkai- --region us-east-1 --report-dir reports 查看{_TERMINAL_REMINDER}；查不到这个 run 再重新提交。") in cap.err
+    assert "list-runs" not in cap.err
     tunnel_clause = "隧道已不再可用，这个 run 如果已经写入，其中要访问被测应用的 job 会失败。"
     assert (tunnel_clause in cap.err) is expose
     if expose:
@@ -1867,9 +1868,10 @@ def test_ctrl_c_inside_create_run_says_the_run_may_exist(expose, tmp_path, monke
 @pytest.mark.parametrize("case", list(_PROFILE_CASES))
 def test_ctrl_c_inside_create_run_reminds_to_use_the_same_terminal_when_the_command_has_no_profile(
         case, tmp_path, monkeypatch, capsys, inline_children):
-    """中断落在建 run 里面与建 run 结果不确定是同一种不确定：确认用的 list-runs 命令带这次解析出的 region，profile 取自命令行选项或
-    项目配置文件时带上；命令里没有 profile 时（取自环境变量 AWS_PROFILE，或都没有给），命令之后给出与结果不确定那一句同一句提醒，
-    带着 profile 时没有（ADR 0041 决策六「照抄的云端命令」一条）。环境变量里的 profile 名不出现在输出里。"""
+    """中断落在建 run 里面与建 run 结果不确定是同一种不确定，同一条命令、同一种结构：按这个 run 标识查看的 status 命令带这次解析出的
+    region 与报告前缀，profile 取自命令行选项或项目配置文件时带上；命令里没有 profile 时（取自环境变量 AWS_PROFILE，或都没有给），命令
+    之后给出与结果不确定那一句同一句提醒，带着 profile 时没有（ADR 0041 决策六「照抄的云端命令」一条）。照抄的命令里不带取自环境变量的
+    profile 名。"""
     _patch_cloud_handles(monkeypatch, [])
     _fix_run_id(monkeypatch)
     monkeypatch.setattr(m.compose, "build_cloud_stores", lambda **kw: (_InterruptedCreate(), object(), object()))
@@ -1879,8 +1881,8 @@ def test_ctrl_c_inside_create_run_reminds_to_use_the_same_terminal_when_the_comm
     assert rc == 130 and cap.out == ""
     reminder = _TERMINAL_REMINDER if shown == "" else ""
     assert [ln for ln in cap.err.splitlines() if ln.startswith("提交被中断")] == [
-        f"提交被中断。run {FIXED_RUN_ID} 可能已经写入云端，可以用 gherkai list-runs --backend cloud --prefix gherkai- "
-        f"--region us-east-1{shown} 确认{reminder}。"]
+        f"提交被中断。run {FIXED_RUN_ID} 可能已经写入云端，请先用 gherkai status {FIXED_RUN_ID} --backend cloud --prefix gherkai- "
+        f"--region us-east-1{shown} --report-dir reports 查看{reminder}；查不到这个 run 再重新提交。"]
     assert "env prof" not in cap.err
 
 

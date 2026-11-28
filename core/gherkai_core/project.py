@@ -579,8 +579,9 @@ def apply_device_metering(result: JobResult) -> None:
 
 
 def claimed_without_detail(state: JobState) -> bool:
-    """这个 job 起过 worker 却没有判定明细：运行态里带认领时刻（起 worker 之前先认领）、没有点名的明细，即执行中被结束写结束
-    （ADR 0031 决定三「结束写」小节）。它开过的会话只记在事件流里：explain 从事件流取它的会话与设备计量（ADR 0042 决策七），报告在它
+    """这个 job 认领过却没有判定明细：运行态里带认领时刻（起 worker 之前先认领）、没有点名的明细，即执行中被结束写结束
+    （ADR 0031 决定三「结束写」小节）。认领在起 worker 之前，worker 可能还没有启动（认领之后、起 worker 之前就被结束，或起 worker
+    失败），这时事件流里没有它的记录。它开过的会话只记在事件流里：explain 从事件流取它的会话与设备计量（ADR 0042 决策七），报告在它
     那一行写明设备占用时长没有记录（ADR 0051 决策 7）。没有认领时刻、没有明细的 job 没有启动过，没有会话。"""
     return state.result_id is None and state.claimed_at is not None
 

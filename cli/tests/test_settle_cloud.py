@@ -746,7 +746,7 @@ _SETTLE_PROFILE_CASES = {
 @pytest.mark.parametrize("given", list(_SETTLE_PROFILE_CASES))
 def test_cloud_settle_notice_commands_carry_only_a_profile_the_user_gave(given, sentence, cloud, capsys, monkeypatch, tmp_path):
     """处置方说明里给的查看命令与提交时给的经同一处拼出（ADR 0041 决策六「照抄的云端命令」一条）：命令行选项或项目配置文件给的 profile
-    随命令给出，值带空格时加引号；只在环境变量 AWS_PROFILE 里的不带，它的名字不出现在输出里；都没有给时也不带。两句：等待中的
+    随命令给出，值带空格时加引号；只在环境变量 AWS_PROFILE 里的不带，给出的命令里没有它的名字；都没有给时也不带。两句：等待中的
     status --wait 读不出期限（不等待，给出只查看它的命令），与不给 run 标识的 settle-runs 在结束写失败时给出的查看命令。这个 profile 写在
     临时的凭证文件里，请求照常由 moto 接住；项目配置文件只取用例自己写的。"""
     options, env_profile, config_profile, shown = _SETTLE_PROFILE_CASES[given]

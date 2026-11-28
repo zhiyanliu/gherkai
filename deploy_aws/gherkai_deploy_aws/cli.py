@@ -1053,15 +1053,18 @@ class Provider:
 
         这种值只会因手工改动出现（stack 只写校验过的值）。不当作「没有记录」继续：那会在无权限降级时撤掉已部署的授权；也不建议
         删除参数：它归 stack 管理，删掉后只要找回的 ARN 与上次相同，CloudFormation 不会重建它；不给写回参数的命令：参数归 stack
-        管理，给了等于默许手工写回。stack 合成期的形态校验保留，作接线错误的兜底（ADR 0037 决策 6）。查项目的命令带上本次用的
-        profile（与 doctor 的停止命令同一做法），照抄不会落到另一套凭证。
+        管理，给了等于默许手工写回。stack 合成期的形态校验保留，作接线错误的兜底（ADR 0037 决策 6）。查项目的命令里的 `--profile`
+        与 doctor 的停止会话命令同一个判断（`CloudTarget.echoed_profile`，ADR 0041 决策六「照抄的云端命令」一条）：本次的 profile 取自
+        命令行选项时带上，照抄不会落到另一套凭证；取自环境变量 AWS_PROFILE 或交给 SDK 缺省时不带，在同一个终端里照抄时 aws 读到的是同一个
+        环境变量。部署命令不读项目配置文件，没有那一种来源。选项与值经 `compose.copyable_option` 拼出。
         """
-        from gherkai_runtime import devicefarm
+        from gherkai_runtime import compose, devicefarm
 
         try:
             names.validate_device_farm_project_arn(stored)
         except ValueError as exc:
-            profile_flag = f" --profile {shlex.quote(target.profile)}" if target.profile else ""
+            profile = target.echoed_profile
+            profile_flag = f" {compose.copyable_option('--profile', profile)}" if profile is not None else ""
             print(f"后端记录的 Device Farm 项目 ARN 不合法（SSM 参数 {path}）：{exc}\n"
                   f"这个参数由 `gherkai deploy` 写入，通常是被手工改过。请查到名为 {devicefarm.project_name(target.prefix)} 的项目 ARN：\n"
                   f"  aws devicefarm list-projects --region {names.DEVICE_FARM_REGION}{profile_flag}\n"

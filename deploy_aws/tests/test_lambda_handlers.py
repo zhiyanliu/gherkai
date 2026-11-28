@@ -84,15 +84,35 @@ def test_extract_missing_env_returns_none():
 
 
 def test_extract_timed_out_from_stopped_reason_sentinel():
-    """stoppedReason 含超时哨兵（超时处置的 StopTask reason 原样出现于此）→ timed_out=True
+    """stoppedReason 以超时哨兵开头（超时处置的 StopTask reason 原样出现于此）→ timed_out=True
     （ADR 0034「job timeout」节归因链：exit_observer 据此写 task_exited(timed_out=True)）。"""
     detail = _stopped_detail("run-1", "a", 143)
     detail["stoppedReason"] = f"{reconciler.TIMEOUT_STOP_SENTINEL}: scope exceeded 300s budget"
     _r, _s, exit_code, timed_out, _reason, _at = exit_observer._extract(detail)
     assert exit_code == 143 and timed_out is True
-    # reason 不含哨兵的 StopTask（如人工停止）→ False
+    # reason 不以哨兵开头的 StopTask（如人工停止）→ False
     detail["stoppedReason"] = "core requested stop"
     assert exit_observer._extract(detail)[3] is False
+
+
+def test_only_a_stop_reason_that_starts_with_the_sentinel_counts_as_a_timeout_stop():
+    """归因只认停止原因开头的超时哨兵（ADR 0034「job timeout」节「`timed_out`」条）：本模块写的三种超时停止原因都以它开头，观察者与
+    超时处置都判为超时停止；哨兵只出现在句中（有人在产品之外停止 task、在说明里提到它）、前面多一个空格，以及清扫的停止原因与 ECS
+    自己写的停止原因都不算。两处经同一个函数判断，结论相同。按「句中含哨兵」判断时，句中那一句会被记成超时停止。"""
+    import types
+
+    sentinel = reconciler.TIMEOUT_STOP_SENTINEL
+    job = types.SimpleNamespace(timeout_s=300.0)
+    at = _dt.datetime(2026, 11, 8, 10, 2, tzinfo=_dt.timezone.utc)
+    own = [reconciler._stop_reason(None, None),
+           reconciler._stop_reason(job, types.SimpleNamespace(by="budget", at=at)),
+           reconciler._stop_reason(job, types.SimpleNamespace(by="deadline", at=at))]
+    others = [f"manual stop by a maintainer; this is not a {sentinel}", f" {sentinel}: scope exceeded 300s budget",
+              reconciler._SWEEP_STOP_REASON, "Essential container in task exited", ""]
+    for reason, expected in [(r, True) for r in own] + [(r, False) for r in others]:
+        detail = dict(_stopped_detail("run-1", "a", 137), stoppedReason=reason)
+        assert reconciler.exit_from_task(detail)[1] is expected, reason
+        assert exit_observer._extract(detail)[3] is expected, reason
 
 
 def test_handler_skips_when_no_run_id():
@@ -212,14 +232,53 @@ def test_kicker_skips_and_logs_a_stream_record_it_does_not_recognise(record, cap
     pytest.param({"run_id": "run-x", "run_timer": ["deadline"]}, id="run-timer-not-a-string"),
     pytest.param({"run_id": "", "run_timer": "deadline"}, id="run-timer-without-run-id"),
     pytest.param(["run-x"], id="not-a-dict"),
+    pytest.param({"Records": 7}, id="records-not-a-list"),
+    pytest.param({"Records": None}, id="records-null"),
+    pytest.param({"Records": "abc"}, id="records-a-string"),
+    pytest.param({"Records": {"a": 1}}, id="records-a-dict"),
 ])
 def test_kicker_logs_and_ignores_a_payload_it_does_not_recognise(payload, monkeypatch, capsys):
-    """kicker 只认流记录、job 到点的 `{run_id, timeout_scope}` 与 run 级定时触发的 `{run_id, run_timer}`（`run_timer` 为 deadline 或
-    overdue，ADR 0034「推进器与触发源」第 2 条）：其余载荷（含只带 run 标识的、run_timer 取值认不出的）记一行日志、正常返回，不推进、
-    不抛出——抛出会让异步调用重试一个没有意义的载荷。连组合根都不装配。"""
+    """kicker 只认流记录（`Records` 为列表）、job 到点的 `{run_id, timeout_scope}` 与 run 级定时触发的 `{run_id, run_timer}`（`run_timer`
+    为 deadline 或 overdue，ADR 0034「推进器与触发源」第 2 条）：其余载荷（含只带 run 标识的、run_timer 取值认不出的、`Records` 不是
+    列表的）记一行日志、正常返回，不推进、不抛出——抛出会让异步调用重试一个没有意义的载荷。连组合根都不装配。`Records` 不是列表的
+    载荷不当作一批流记录逐个元素去认（那样会记成几条认不出的流记录，或在遍历时抛出）。"""
     monkeypatch.setattr(reconciler, "_backend", lambda: pytest.fail("认不出的载荷不该装配任何东西"))
     assert reconciler.kicker_handler(payload, None) == {"ok": True, "runs": []}
-    assert "认不出的调用载荷" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert out.count("kicker: 认不出的调用载荷") == 1 and "认不出的运行状态表流记录" not in out, out
+
+
+@pytest.mark.parametrize("payload", [
+    pytest.param(["run-1#a"], id="not-a-dict"),
+    pytest.param({}, id="no-records"),
+    pytest.param({"run_id": "run-1"}, id="run-id-only"),
+    pytest.param({"Records": None}, id="records-null"),
+    pytest.param({"Records": 7}, id="records-not-a-list"),
+    pytest.param({"Records": "run-1#a"}, id="records-a-string"),
+    pytest.param({"Records": {"dynamodb": {}}}, id="records-a-dict"),
+])
+def test_reconciler_logs_and_ignores_a_payload_it_does_not_recognise(payload, monkeypatch, capsys):
+    """reconciler 与 kicker 同一口径（ADR 0034「推进器与触发源」第 2 条）：载荷不是字典、或其中的 `Records` 不是列表时记一行日志、正常
+    返回，不推进、不抛出。连组合根都不装配。"""
+    monkeypatch.setattr(reconciler, "_backend", lambda: pytest.fail("认不出的载荷不该装配任何东西"))
+    assert reconciler.handler(payload, None) == {"ok": True, "runs": []}
+    assert capsys.readouterr().out.count("reconciler: 认不出的调用载荷") == 1
+
+
+@pytest.mark.parametrize("record", [
+    pytest.param("run-1#a", id="not-a-dict"),
+    pytest.param({"dynamodb": None}, id="no-dynamodb"),
+    pytest.param({"dynamodb": {"Keys": None}}, id="keys-not-a-map"),
+    pytest.param({"dynamodb": {"Keys": {"pk": None}}}, id="pk-not-a-map"),
+    pytest.param({"dynamodb": {"Keys": {"pk": {"S": 5}}}}, id="pk-not-a-string"),
+    pytest.param(_stream_record("run-1"), id="pk-without-a-scope"),
+    pytest.param(_stream_record("#a"), id="pk-without-a-run-id"),
+])
+def test_reconciler_skips_and_logs_a_stream_record_it_does_not_recognise(record, capsys):
+    """一批里外形不对的单条记录逐条跳过、记一行日志，同一批里认得出的照常（ADR 0034「推进器与触发源」第 2 条 reconciler 的口径）：
+    不抛出（抛出会让流重试整批），也不静默丢掉（日志里看得出这条记录为什么没有带起推进）。"""
+    assert reconciler._run_ids_from_stream({"Records": [record, _stream_record("run-2#a")]}) == {"run-2"}
+    assert capsys.readouterr().out.count("reconciler: 跳过一条认不出的事件表流记录") == 1
 
 
 # ---------- job timeout（ADR 0034「job timeout」节的云端后端一侧）----------
@@ -499,13 +558,13 @@ def _stopped_filler(n, *, exit_code=0):
 
 
 def test_handle_timeout_stops_matching_task(timeout_built, tmp_path, monkeypatch):
-    """仍 running + task 运行中 → StopTask(reason 含哨兵) → 让 STOPPED→exit_observer 既有链收敛（单一真源）。"""
+    """仍 running + task 运行中 → StopTask(reason 以哨兵开头) → 让 STOPPED→exit_observer 既有链收敛（单一真源）。"""
     monkeypatch.setenv("CLUSTER", "test-cluster")
     ecs = _FakeEcs(task_arns=["arn:task/1"])
     r = reconciler._handle_timeout("run-1", "a", timeout_built(tmp_path), ecs_client=ecs)
     assert r == "stopped"
     assert len(ecs.stopped) == 1
-    assert reconciler.TIMEOUT_STOP_SENTINEL in ecs.stopped[0]["reason"]
+    assert ecs.stopped[0]["reason"].startswith(reconciler.TIMEOUT_STOP_SENTINEL)
     assert ecs.stopped[0]["task"] == "arn:task/1"
 
 
@@ -738,6 +797,52 @@ def test_handle_timeout_noop_when_job_finishes_during_wait(timeout_built, tmp_pa
     assert exits["a"].exit_code == 0 and exits["a"].timed_out is False
 
 
+def _end_the_run_or_drop_its_state(built, change: str) -> None:
+    """让 `timeout_built` 构造的 run 结束（处置以结束写结束它，执行中的 job 记 aborted），或让它的运行态读不到（读运行态返回 None，
+    即 STATE 条目被人删去）。"""
+    from gherkai_core.run_status import RUN_ENDINGS
+
+    store = built[2]
+    if change == "run-ended":
+        assert store.end_run("run-1", RUN_ENDINGS["settle-past-deadline"], ended_at="2026-11-08T10:07:00+00:00") is True
+    else:
+        store.load_run_state = lambda run_id: None
+
+
+@pytest.mark.parametrize("change", ["run-ended", "state-gone"])
+def test_handle_timeout_reports_the_run_as_over_when_the_recheck_reads_it_ended_or_gone(timeout_built, tmp_path,
+                                                                                         monkeypatch, change):
+    """复查读到 run 已结束或运行态不存在时不动手，返回 `_RUN_OVER` 交调用方当场清扫（ADR 0054 决策九第 2 条③与①）：不列 task、不发
+    超时停止。按「job 不在执行中」处理时，到点触发的调用会照常推进，不在这一处清扫。"""
+    monkeypatch.setenv("CLUSTER", "test-cluster")
+    ecs = _FakeEcs(task_arns=["arn:task/1"])
+    built = timeout_built(tmp_path)
+    _end_the_run_or_drop_its_state(built, change)
+    r = reconciler._handle_timeout("run-1", "a", built, ecs_client=ecs)
+    assert r == reconciler._RUN_OVER
+    assert ecs.listed == [] and ecs.stopped == []
+
+
+@pytest.mark.parametrize("change", ["run-ended", "state-gone"])
+def test_handle_timeout_reports_the_run_as_over_when_it_ends_during_the_wait(timeout_built, tmp_path, monkeypatch, change):
+    """等待期间 run 被别处结束（例如用户一侧的处置）或运行态不在了：醒来的那次重读同样返回 `_RUN_OVER`，不停 task。醒来之后只看
+    job 的状态而照常等完时，等过截止时刻会对一个已结束的 run 的 task 发出带超时哨兵的停止。"""
+    monkeypatch.setenv("CLUSTER", "test-cluster")
+    ecs = _FakeEcs(task_arns=["arn:task/1"])
+    built = timeout_built(tmp_path, claimed_at=_CLAIMED)
+    changed: list[None] = []
+
+    def change_once():
+        if not changed:
+            changed.append(None)
+            _end_the_run_or_drop_its_state(built, change)
+
+    clock = _Clock("2026-11-08T10:04:30+00:00", during_sleep=change_once)
+    r = reconciler._handle_timeout("run-1", "a", built, ecs_client=ecs, now_fn=clock.now, sleep_fn=clock.sleep)
+    assert r == reconciler._RUN_OVER
+    assert ecs.listed == [] and ecs.stopped == [] and clock.slept == [30.0]
+
+
 def test_handle_timeout_waits_again_when_the_clock_is_turned_back_during_the_wait(timeout_built, tmp_path, monkeypatch):
     """等待期间系统时钟被回拨：10:04:15 触发、等 45 秒，醒来读到的是 10:04:50，还没到截止时刻 10:05:00；在这次调用的等待额度
     （60 秒）之内接着等 10 秒，醒来恰好读到截止时刻本身，仍不算已到，再等一个固定的短时长，读到晚于截止时刻才停 task。发出停止之前
@@ -853,6 +958,17 @@ def test_scan_overdue_timeouts_uses_the_cutoff_capped_by_the_run_deadline(timeou
                                deadline_at=instant_to_iso(now - _dt.timedelta(seconds=past_s)))
         reconciler._scan_overdue_timeouts("run-1", built)
         assert calls == expected, sub
+
+
+@pytest.mark.parametrize("change", ["run-ended", "state-gone"])
+def test_scan_overdue_timeouts_reports_the_run_as_over_when_its_first_read_finds_it_ended_or_gone(timeout_built, tmp_path,
+                                                                                                    monkeypatch, change):
+    """扫描开头的重读读到 run 已结束或运行态不存在：不处置任何 job，返回 True 交调用方当场清扫（ADR 0054 决策九第 2 条③与①）。读到
+    不存在时若当作没有要扫的 job、返回 False，这次调用就不清扫。"""
+    monkeypatch.setattr(reconciler, "_handle_timeout", lambda *a, **kw: pytest.fail("run 已结束或运行态不在，不该处置 job"))
+    built = timeout_built(tmp_path, claimed_at="2026-08-13T00:00:00+00:00")  # 截止时刻早已过去，run 未结束时会进处置
+    _end_the_run_or_drop_its_state(built, change)
+    assert reconciler._scan_overdue_timeouts("run-1", built) is True
 
 
 class _StubBackend:
@@ -1201,17 +1317,39 @@ def test_advance_writes_the_report_from_the_record_when_its_tick_commits(monkeyp
 
 
 def test_advance_isolates_a_defensive_scan_failure(monkeypatch, capsys):
-    """防御性超时扫的失败隔离在调用之内（ADR 0054 决策九第 2 条「失败与批的隔离」）：`_advance` 照常返回，不算这条记录的失败。"""
+    """防御性超时扫的失败隔离在调用之内（ADR 0054 决策九第 2 条「失败与批的隔离」）：`_advance` 照常返回，不算这条记录的失败，也不清扫。
+    这次调用照常成功、没有为它安排的重试，日志照实说这一次不再重试、之后再推进时会再检查，不说「稍后重试」。"""
     import gherkai_core.reconcile as _cr
 
-    _stub_advance_host(monkeypatch, _cr.TickOutcome.CONTINUE)
+    calls = _stub_advance_host(monkeypatch, _cr.TickOutcome.CONTINUE)
 
     def _boom(run_id, built, **kw):
         raise RuntimeError("DescribeTable 超时")
 
     monkeypatch.setattr(reconciler, "_scan_overdue_timeouts", _boom)
     reconciler._advance("run-1", _STUB_BUILT, _StubBackend(), "reconciler")
-    assert "超时兜底检查未完成" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "超时兜底检查未完成，这次不再重试，这个 run 之后再推进时会再检查：DescribeTable 超时" in out
+    assert "稍后重试" not in out and calls == []
+
+
+def test_advance_sweeps_when_the_defensive_scan_reads_the_run_as_over(monkeypatch):
+    """防御性超时扫描交回「run 已结束或运行态不存在」（返回 True）时 `_advance` 当场清扫（ADR 0054 决策九第 2 条③）；这里扫描换成桩，
+    扫描怎样认出这两种情形由 `test_scan_overdue_timeouts_reports_the_run_as_over_when_its_first_read_finds_it_ended_or_gone` 与经入口的
+    用例核。这次清扫在扫描的隔离之外：它的失败原样抛出，记为这条记录的失败。"""
+    import gherkai_core.reconcile as _cr
+
+    calls = _stub_advance_host(monkeypatch, _cr.TickOutcome.CONTINUE)
+    monkeypatch.setattr(reconciler, "_scan_overdue_timeouts", lambda rid, built, **kw: calls.append("scan") or True)
+    reconciler._advance("run-1", _STUB_BUILT, _StubBackend(), "reconciler")
+    assert calls == ["scan", "sweep"]
+
+    def _boom(run_id, backend):
+        raise RuntimeError("StopTask 被拒")
+
+    monkeypatch.setattr(reconciler, "_sweep", _boom)
+    with pytest.raises(RuntimeError, match="StopTask 被拒"):
+        reconciler._advance("run-1", _STUB_BUILT, _StubBackend(), "reconciler")
 
 
 @pytest.mark.parametrize("outcome", ["COMMITTED", "ENDED"])
@@ -1575,13 +1713,27 @@ def _needs_of(call: _AwsCall) -> list[_Need]:
       `scheduler:DeleteSchedule`（ADR 0033 资源清单 15.）；Target 里的执行角色要 `iam:PassRole`，`iam:PassedToService` 为
       `scheduler.amazonaws.com`。
 
-    换算表里没有的调用抛 `_Unmapped`：新用到一种调用时先在这里按 AWS 的规则补上换算，再核对清单。替身环境只有一个账户（`_ACCOUNT`），
-    换算出的 ARN 与清单都用它；区域取客户端所在的区域。"""
+    换算表里没有的调用抛 `_Unmapped`：新用到一种调用时先在这里按 AWS 的规则补上换算，再核对清单。
+
+    资源按 AWS 的资源标识比，各服务比的维度不同：
+    - DynamoDB 的表 ARN 带区域与账户：请求给表名时按客户端所在的区域与替身账户拼成 ARN，给 ARN 时原样用；与部署所在区域、替身账户里
+      本表的 ARN 相等才记作清单里的标签（`RunsTable`、`EventsTable` 代表合成模板里 `Fn::GetAtt` 出的表 ARN），发到别的区域的同名表、
+      别的账户的表都记作另一张表。
+    - S3 的对象与桶 ARN 不带区域与账户（桶名全局唯一）：按桶名与键比，与客户端所在的区域无关。
+    - ECS 的 cluster、task 与任务定义按 ARN 比：请求给名字时按客户端所在的区域与替身账户拼成 ARN，给 ARN 时原样用，其中的区域与账户
+      一并比到。经 `_FakeEcs` 的调用拿不到客户端的区域，按部署注入的 REGION 记；生产里 ECS 客户端的区域由
+      `test_build_hands_the_deployed_fargate_config_to_the_worker_task` 核。
+    - Scheduler 的 schedule ARN 按客户端所在的区域与替身账户拼成；执行角色按完整的 ARN 比。
+    替身环境只有一个账户（`_ACCOUNT`），清单也按它展开。"""
     env, p, op = call.env, call.params, call.operation
     region = call.region or env["REGION"]
     if call.service == "dynamodb":
+        own_tables = {f"arn:aws:dynamodb:{env['REGION']}:{_ACCOUNT}:table/{env[key]}": label
+                      for key, label in (("RUNS_TABLE", "RunsTable"), ("EVENTS_TABLE", "EventsTable"))}
+
         def table(name: str) -> str:
-            return {env["RUNS_TABLE"]: "RunsTable", env["EVENTS_TABLE"]: "EventsTable"}.get(name, f"表 {name}")
+            arn = name if name.startswith("arn:") else f"arn:aws:dynamodb:{region}:{_ACCOUNT}:table/{name}"
+            return own_tables.get(arn, f"表 {arn}")
 
         if op in ("GetItem", "PutItem", "UpdateItem", "DeleteItem", "Query", "Scan", "DescribeTable"):
             resource = table(p["TableName"])
@@ -1732,6 +1884,11 @@ def _call(service: str, operation: str, **params) -> _AwsCall:
                  id="head-object-is-get-object"),
     pytest.param(_call("dynamodb", "Query", TableName=_RUNS_TABLE, IndexName="status_group-run_id-index"),
                  [_Need("dynamodb:Query", "RunsTable/index/status_group-run_id-index")], id="query-on-an-index"),
+    pytest.param(_call("dynamodb", "GetItem", TableName=_RUNS_TABLE)._replace(region="eu-west-1"),
+                 [_Need("dynamodb:GetItem", f"表 arn:aws:dynamodb:eu-west-1:{_ACCOUNT}:table/{_RUNS_TABLE}")],
+                 id="a-table-name-in-another-region-is-another-table"),
+    pytest.param(_call("dynamodb", "GetItem", TableName=f"arn:aws:dynamodb:us-east-1:{_ACCOUNT}:table/{_RUNS_TABLE}"),
+                 [_Need("dynamodb:GetItem", "RunsTable")], id="the-table-arn-is-the-same-table-as-its-name"),
     pytest.param(_call("ecs", "ListTasks", startedBy="run-1"),
                  [_Need("ecs:ListTasks", "*", (("ecs:cluster", f"arn:aws:ecs:us-east-1:{_ACCOUNT}:cluster/default"),))],
                  id="list-without-cluster-is-the-default-cluster"),
@@ -1744,8 +1901,9 @@ def _call(service: str, operation: str, **params) -> _AwsCall:
 ])
 def test_the_call_guard_converts_calls_by_the_aws_authorization_rules(call, needs):
     """换算不是 API 名到动作名的一对一（`_needs_of` 的依据）：带对象 tag 的 PutObject 另需 PutObjectTagging，HeadObject 按 GetObject 授权、
-    取对象另需桶上的列举，对索引的 Query 的资源是索引，不给 cluster 的 ListTasks 按缺省 cluster 求值，完成之后删除的定时触发另需
-    DeleteSchedule 并把执行角色传给 Scheduler。"""
+    取对象另需桶上的列举，对索引的 Query 的资源是索引，DynamoDB 的资源是表 ARN（表名按客户端所在的区域与账户补全，发到别的区域的同名表
+    是另一张表，给出部署所在区域的本表 ARN 与给表名是同一张），不给 cluster 的 ListTasks 按缺省 cluster 求值，完成之后删除的定时触发
+    另需 DeleteSchedule 并把执行角色传给 Scheduler。"""
     assert _needs_of(call) == needs
 
 
@@ -1768,12 +1926,24 @@ def test_the_call_guard_converts_calls_by_the_aws_authorization_rules(call, need
                        Target={"Arn": _KICKER_ARN, "RoleArn": _SCHEDULER_ROLE_ARN}), id="schedule-in-the-default-group"),
     pytest.param(_call("lambda", "Invoke", FunctionName="gherkai-kicker"), id="unmapped-service"),
     pytest.param(_call("dynamodb", "TransactWriteItems", TransactItems=[]), id="unmapped-operation"),
+    pytest.param(_call("dynamodb", "GetItem", TableName=_RUNS_TABLE)._replace(region="eu-west-1"),
+                 id="runs-table-named-alike-in-another-region"),
+    pytest.param(_call("dynamodb", "Query", TableName=_EVENTS_TABLE)._replace(region="eu-west-1"),
+                 id="events-table-named-alike-in-another-region"),
+    pytest.param(_call("dynamodb", "GetItem", TableName=f"arn:aws:dynamodb:us-east-1:111111111111:table/{_RUNS_TABLE}"),
+                 id="runs-table-named-alike-in-another-account"),
+    pytest.param(_call("ecs", "ListTasks", cluster="gherkai-cluster", startedBy="run-1")._replace(region="eu-west-1"),
+                 id="list-in-a-cluster-named-alike-in-another-region"),
+    pytest.param(_call("scheduler", "CreateSchedule", Name="x", GroupName=_SCHEDULE_GROUP, ActionAfterCompletion="DELETE",
+                       Target={"Arn": _KICKER_ARN, "RoleArn": _SCHEDULER_ROLE_ARN})._replace(region="eu-west-1"),
+                 id="schedule-in-a-group-named-alike-in-another-region"),
 ])
 def test_the_call_guard_reports_a_call_the_list_does_not_cover(call):
     """清单没有授予的、清单显式拒绝的、或换算表里没有的调用都报出来（本节夹具收尾时据此让用例失败）：runs 表的 PutItem、events 表的
     Scan、对索引的 Query、删对象、别的桶、不带 cluster 或在别的 cluster（含名字以本 cluster 名开头的）里列、描述与停 task、按 family
     名起 task、在别的 cluster 里或不给 cluster 起 task、写定义前缀与应用前缀下的对象（带不带对象 tag）、建在 default group 里的定时触发
-    都要报；不认识的服务与操作同样报。"""
+    都要报；不认识的服务与操作同样报。资源带区域与账户的服务按完整的资源标识比：发到别的区域的同名表、cluster 与 group，别的账户的
+    同名表，都不是清单里的那一个。"""
     assert len(_uncovered([call])) == 1, _uncovered([call])
 
 
@@ -1788,6 +1958,9 @@ def test_the_call_guard_lets_the_listed_calls_through():
         _call("ecs", "RunTask", cluster="gherkai-cluster", taskDefinition=_WORKER_REV),
         _call("s3", "GetObject", Bucket=_BUCKET, Key="definitions/run-1/x.json"),  # 读定义前缀下的 jobs 对象不在拒绝之内
         _call("s3", "PutObject", Bucket=_BUCKET, Key="reports/run-1/index.html"),
+        _call("dynamodb", "GetItem", TableName=f"arn:aws:dynamodb:us-east-1:{_ACCOUNT}:table/{_RUNS_TABLE}"),  # 以本表 ARN 给出
+        # S3 的资源标识不带区域与账户（桶名全局唯一），客户端在哪个区域都是同一个桶
+        _call("s3", "GetObject", Bucket=_BUCKET, Key="reports/run-1/jobs/x.json")._replace(region="eu-west-1"),
     ]
     assert _uncovered(calls) == []
 
@@ -2587,16 +2760,20 @@ def test_a_batch_with_both_records_of_a_finished_run_passes_the_gate_once(cloud_
 @pytest.mark.parametrize("entry", sorted(set(_ENTRIES) - {"ending-write"}))
 def test_a_run_ended_between_the_gate_and_the_advance_is_only_swept(cloud_env, fake_ecs, monkeypatch, entry, hook):
     """闸是先读后判、不是原子的（`reconciler._gate`）：闸第一步读到未结束之后，别的写方结束了这个 run——落在读头之后（第二步仍按第一步
-    读到的条目解读、放行），或落在放行与装配之后、推进步骤读运行态之前。推进步骤读到终态即停止推演（ADR 0034 机制三「run 级状态只进
-    不退」条④），宿主只清扫（ADR 0054 决策九第 2 条③「推进步骤返回 run 已结束」）：不起 task、不生成报告，job 到点停止读到 job 已结束
-    即不动手，记录保持另一方的结果。交错用钩子固定：在真实的读头或装配之后，处置方以结束写结束这个 run。终态写那一个入口过闸之后不推进，
-    不在此列。"""
+    读到的条目解读、放行），或落在放行与装配之后、推进步骤读运行态之前。两个流记录的入口由推进步骤读到终态：它停止推演（ADR 0034 机制三
+    「run 级状态只进不退」条④），宿主只清扫（ADR 0054 决策九第 2 条③「推进步骤返回 run 已结束」）。job 到点停止的入口由到点停止的复查
+    读到 run 已结束：当场清扫，不推进（同一条③「job 到点停止的复查」）。各入口都不起 task、不生成报告，记录保持另一方的结果。交错用钩子
+    固定：在真实的读头或装配之后，处置方以结束写结束这个 run。终态写那一个入口过闸之后不推进，不在此列。"""
     import boto3
+    import gherkai_core.reconcile as _cr
     from gherkai_core.run_status import RUN_ENDINGS
 
     store = _seed_run(cloud_env["runs"])
     fake_ecs.add("arn:task/1")
     after_the_other_writer: list[list[dict]] = []
+    ticks: list[int] = []
+    real_tick = _cr.tick
+    monkeypatch.setattr(_cr, "tick", lambda *a, **kw: ticks.append(1) or real_tick(*a, **kw))
 
     def another_writer_ends_the_run(run_id):
         assert store.end_run(run_id, RUN_ENDINGS["settle-past-deadline"], ended_at="2026-11-26T00:00:00+00:00") is True
@@ -2625,11 +2802,162 @@ def test_a_run_ended_between_the_gate_and_the_advance_is_only_swept(cloud_env, f
 
     assert len(after_the_other_writer) == 1, "钩子没有走到，断言会空转"
     _assert_swept_once(fake_ecs, stopped=["arn:task/1"])
+    assert ticks == ([] if entry == "job-timeout" else [1])
     assert fake_ecs.run_tasks == []
     assert _runs_items(cloud_env) == after_the_other_writer[0]  # 记录保持处置方写下的结果
     assert store.load_run_state("run-1").status == Status.ABORTED
     listed = boto3.client("s3", region_name="us-east-1").list_objects_v2(Bucket=_BUCKET, Prefix="reports/")
     assert listed.get("Contents", []) == []
+
+
+@pytest.mark.parametrize("entry", sorted(set(_ENTRIES) - {"ending-write"}))
+def test_a_run_whose_state_is_gone_after_the_gate_is_swept_by_the_call_that_rereads_it(cloud_env, fake_ecs, monkeypatch,
+                                                                                        entry):
+    """过闸之后的重读读到运行态不存在，同样当场清扫（ADR 0054 决策九第 2 条③与①）。交错用钩子固定：放行与装配之后，STATE 条目被人
+    删去。两个流记录的入口：推进步骤读不到运行态、返回继续推进，防御性超时扫描开头的重读读到不存在，清扫。job 到点停止的入口（它的
+    job 正在执行、截止时刻早已过去）：复查读到不存在，当场清扫、不推进。各入口恰好清扫一次（不带超时哨兵），不起 task，不写 runs 表。
+    把不存在当作「没有要处置的 job」时，流记录的入口不清扫，job 到点停止的入口改由推进之后的扫描清扫。"""
+    import gherkai_core.reconcile as _cr
+
+    _seed_claimed_run(cloud_env, ["a"], deadline_at="2999-01-01T00:00:00+00:00")
+    fake_ecs.add("arn:task/1", scope_id="a")
+    after_the_delete: list[list[dict]] = []
+    real_assemble = reconciler._assemble
+
+    def assemble_then_the_state_is_deleted(run_id, meta, backend):
+        built = real_assemble(run_id, meta, backend)
+        cloud_env["runs"].delete_item(Key={"run_id": run_id, "item_type": "STATE"})
+        after_the_delete.append(_runs_items(cloud_env))
+        return built
+
+    monkeypatch.setattr(reconciler, "_assemble", assemble_then_the_state_is_deleted)
+    ticks: list[int] = []
+    real_tick = _cr.tick
+    monkeypatch.setattr(_cr, "tick", lambda *a, **kw: ticks.append(1) or real_tick(*a, **kw))
+
+    assert _ENTRIES[entry]()["ok"] is True
+
+    assert len(after_the_delete) == 1, "钩子没有走到，断言会空转"
+    _assert_swept_once(fake_ecs, stopped=["arn:task/1"])
+    assert ticks == ([] if entry == "job-timeout" else [1])
+    assert fake_ecs.run_tasks == []
+    assert _runs_items(cloud_env) == after_the_delete[0]
+
+
+# 推进之后做防御性超时扫描的三个入口：events 表流的记录、STATE 条目的新建、job 到点停止的触发（这里它的 job 还没有启动，到点停止
+# 不动手、之后照常推进）。期限那一次带来的强制推进不做扫描，不在其中。
+_SCANNING_ENTRIES = {
+    "events-stream": _ENTRIES["events-stream"],
+    "state-insert": _ENTRIES["state-insert"],
+    "job-timeout": lambda: reconciler.kicker_handler({"run_id": "run-1", "timeout_scope": "b"}, None),
+}
+
+
+@pytest.mark.parametrize("hook", ["after-the-advance-step", "before-a-job-timeout-recheck"])
+@pytest.mark.parametrize("entry", sorted(_SCANNING_ENTRIES))
+def test_a_run_the_user_side_settles_after_the_gate_is_swept_by_the_call_that_rereads_it(cloud_env, fake_ecs, monkeypatch,
+                                                                                         entry, hook):
+    """过闸之后这次调用里重读运行态读到 run 已结束，这次调用当场清扫（ADR 0054 决策九第 2 条③）：防御性超时扫描开头的重读、job 到点
+    停止的复查都算。交错用钩子固定，由用户一侧的处置（`settle.settle_run`，期限加 300 秒早已过）把 run 写成终态：落在推进步骤返回
+    「继续推进」之后、扫描开头的重读之前；或落在对已过截止时刻的 job 做到点停止的复查之前（扫描里的那一次，job 到点停止的触发里是它
+    自己的那一次）。这次调用列举并停掉那个执行中的 task（StopTask 的说明是清扫那一句、不带超时哨兵），不做超时停止，记录保持处置写下的
+    结果。只靠处置那次写经流带来的一次清扫时，那条流记录被丢弃就没有调用再停这个 task。"""
+    import gherkai_core.reconcile as _cr
+    from gherkai_runtime import compose, settle
+
+    store = _seed_claimed_run(cloud_env, ["a"], pending=["b"], deadline_at=_iso_ago(400))
+    fake_ecs.add("arn:task/1", scope_id="a")
+    settled: list = []
+
+    def the_user_side_settles():
+        if not settled:
+            settled.append(settle.settle_run(reconciler._backend().settle_target, "run-1", clock=compose.now, dry_run=False))
+
+    if hook == "after-the-advance-step":
+        real_tick = _cr.tick
+
+        def tick_then_the_user_side_settles(*a, **kw):
+            outcome = real_tick(*a, **kw)
+            assert outcome is _cr.TickOutcome.CONTINUE, "前提：推进步骤返回继续推进"
+            the_user_side_settles()
+            return outcome
+
+        monkeypatch.setattr(_cr, "tick", tick_then_the_user_side_settles)
+    else:
+        real_handle_timeout = reconciler._handle_timeout
+
+        def the_user_side_settles_before_the_recheck(*a, **kw):
+            the_user_side_settles()
+            return real_handle_timeout(*a, **kw)
+
+        monkeypatch.setattr(reconciler, "_handle_timeout", the_user_side_settles_before_the_recheck)
+    runs_after: list = []
+    real_sweep = reconciler._sweep
+    monkeypatch.setattr(reconciler, "_sweep", lambda rid, backend: runs_after.append(_runs_items(cloud_env)) or real_sweep(
+        rid, backend))
+
+    assert _SCANNING_ENTRIES[entry]()["ok"] is True
+
+    [result] = settled
+    assert (result.outcome, result.reason) == (settle.Outcome.SETTLED, settle.Reason.PAST_DEADLINE)
+    _assert_swept_once(fake_ecs, stopped=["arn:task/1"])
+    assert _runs_items(cloud_env) == runs_after[0]  # 清扫不写 runs 表，记录保持处置写下的结果
+    assert store.load_run_state("run-1").status == Status.ABORTED
+
+
+def test_a_job_the_defensive_scan_cannot_handle_does_not_hold_up_the_others(cloud_env, fake_ecs, monkeypatch, capsys,
+                                                                            _advancer_calls):
+    """防御性超时扫描逐个 job 隔离（ADR 0034「job timeout」节 `JobState.claimed_at` 条②）：三个已过截止时刻加余量的 job 里，一个的退出
+    记录点查被限流时，排在它后面的照常处置、停下。扫描的失败隔离在这次调用之内（ADR 0054 决策九第 2 条「失败与批的隔离」）：调用照常
+    成功返回，没有为它安排的重试，日志照实说这一次不再重试、这个 run 之后再推进时会再检查。"""
+    _seed_claimed_run(cloud_env, ["a", "b", "c"], deadline_at="2999-01-01T00:00:00+00:00")  # 认领加预算早已过去
+    for sid in ("a", "b", "c"):
+        fake_ecs.add(f"arn:task/{sid}", scope_id=sid)
+    checked = _exit_check_throttled_for(monkeypatch, "b")
+
+    assert reconciler.handler({"Records": [_stream_record("run-1#a")]}, None) == {"ok": True, "runs": ["run-1"]}
+
+    assert sorted(checked) == ["a", "b", "c"]
+    assert checked.index("b") < len(checked) - 1, "前提：被限流的 job 之后还有要处置的 job，断言才照得出逐个 job 的隔离"
+    assert sorted(c["task"] for c in fake_ecs.stopped) == ["arn:task/a", "arn:task/c"]
+    assert all(reconciler.TIMEOUT_STOP_SENTINEL in c["reason"] for c in fake_ecs.stopped)
+    out = capsys.readouterr().out
+    assert "超时兜底检查未完成，这次不再重试，这个 run 之后再推进时会再检查" in out and "稍后重试" not in out
+
+
+def test_a_scan_that_reads_the_run_ended_after_a_failed_job_still_sweeps_at_once(cloud_env, fake_ecs, monkeypatch, capsys,
+                                                                               _advancer_calls):
+    """防御性超时扫描里两条规则叠加的那一支（ADR 0034「job timeout」节 `JobState.claimed_at` 条②、ADR 0054 决策九第 2 条③）：两个已过
+    截止时刻加余量的 job，a 的处置失败（退出记录点查被限流）、记下之后接着处置 b；b 的到点停止复查之前用户一侧的处置把 run 写成终态，
+    复查读到 run 已结束。这次调用经 handler 入口当场清扫、停掉两个仍在执行的 task（清扫那一句、不带超时哨兵），调用成功返回；记下的
+    a 的失败不再抛出。先抛出记下的失败时，失败被隔离在调用之内、只记日志，这次调用不清扫。"""
+    from gherkai_runtime import compose, settle
+
+    store = _seed_claimed_run(cloud_env, ["a", "b"], deadline_at=_iso_ago(400))
+    fake_ecs.add("arn:task/a", scope_id="a")
+    fake_ecs.add("arn:task/b", scope_id="b")
+    checked = _exit_check_throttled_for(monkeypatch, "a")
+    handled: list[str] = []
+    settled: list = []
+    real_handle_timeout = reconciler._handle_timeout
+
+    def the_user_side_settles_before_the_recheck_of_b(run_id, scope_id, *a, **kw):
+        handled.append(scope_id)
+        if scope_id == "b":
+            settled.append(settle.settle_run(reconciler._backend().settle_target, "run-1", clock=compose.now, dry_run=False))
+        return real_handle_timeout(run_id, scope_id, *a, **kw)
+
+    monkeypatch.setattr(reconciler, "_handle_timeout", the_user_side_settles_before_the_recheck_of_b)
+
+    assert reconciler.handler({"Records": [_stream_record("run-1#a")]}, None) == {"ok": True, "runs": ["run-1"]}
+
+    assert handled == ["a", "b"], "前提：先处置 a（失败）、再处置 b，断言才照得出两条规则的叠加"
+    assert checked == ["a"]
+    [result] = settled
+    assert result.outcome is settle.Outcome.SETTLED
+    _assert_swept_once(fake_ecs, stopped=["arn:task/a", "arn:task/b"])
+    assert store.load_run_state("run-1").status == Status.ABORTED
+    assert "超时兜底检查未完成" not in capsys.readouterr().out
 
 
 def test_the_state_insert_starts_the_first_jobs_and_the_ending_write_only_sweeps(cloud_env, fake_ecs, monkeypatch):
@@ -3221,18 +3549,23 @@ _JUDGED_TIMEOUT = ("error", "timeout", "job 超时（预算 300s，已中止）"
 _JUDGED_ENGINE_ERROR = ("error", "engine_error", "worker 非正常退出（退出码 3；事件流里没有失败原因——详见 worker 日志）")
 
 
-@pytest.mark.parametrize("execution_stopped, stopped, expected", [
-    ("2026-11-08T10:05:01.000Z", _iso_z(_ECS_STOPPED), _JUDGED_TIMEOUT),
-    ("2026-11-08T10:04:59.000Z", _iso_z(_ECS_STOPPED), _JUDGED_ENGINE_ERROR),
+@pytest.mark.parametrize("execution_stopped, stopped, stopped_reason, expected", [
+    ("2026-11-08T10:05:01.000Z", _iso_z(_ECS_STOPPED), None, _JUDGED_TIMEOUT),
+    ("2026-11-08T10:04:59.000Z", _iso_z(_ECS_STOPPED), None, _JUDGED_ENGINE_ERROR),
     # 执行停止时刻是不带时区的串：当作没有值，取 ECS 记下停止的时刻 10:05:01，晚于截止时刻，判为超时；把它补成 UTC 的
     # 10:04:59 会早于截止时刻、按退出码判成 engine_error
-    ("2026-11-08T10:04:59", "2026-11-08T10:05:01Z", _JUDGED_TIMEOUT),
-], ids=["after-the-cutoff", "before-the-cutoff", "naive-execution-time-falls-back-to-stopped-at"])
+    ("2026-11-08T10:04:59", "2026-11-08T10:05:01Z", None, _JUDGED_TIMEOUT),
+    # 有人在截止时刻之前从产品之外停止 task，停止原因的句中提到超时哨兵：不算超时停止，按退出码归因
+    ("2026-11-08T10:04:59.000Z", _iso_z(_ECS_STOPPED), f"manual stop by a maintainer; this is not a {reconciler.TIMEOUT_STOP_SENTINEL}",
+     _JUDGED_ENGINE_ERROR),
+], ids=["after-the-cutoff", "before-the-cutoff", "naive-execution-time-falls-back-to-stopped-at",
+        "sentinel-in-the-middle-of-a-manual-stop-reason"])
 def test_task_exiting_on_its_own_is_judged_by_its_exit_time_through_the_real_tick(cloud_env, execution_stopped, stopped,
-                                                                                  expected):
+                                                                                  stopped_reason, expected):
     """实测项 11 的本地一半（moto，真实的观察者与推进 Lambda）：task 在截止时刻之后、停止请求发出之前自己以 3 退出，STOPPED 事件里
     没有超时哨兵，观察者只记退出码与执行停止时刻；投影按退出时刻晚于截止时刻判为超时，说明是预算那一句，与前台同一情形相同。
-    在截止时刻之前这样退出时按退出码归因。执行停止时刻读不出（不带时区）时按 ECS 记下停止的时刻判断。"""
+    在截止时刻之前这样退出时按退出码归因。执行停止时刻读不出（不带时区）时按 ECS 记下停止的时刻判断。停止原因只在句中提到超时哨兵时
+    不是超时停止（归因只认开头，ADR 0034「job timeout」节「`timed_out`」条），截止时刻之前的退出照样按退出码归因。"""
     import json
     import time
 
@@ -3244,6 +3577,8 @@ def test_task_exiting_on_its_own_is_judged_by_its_exit_time_through_the_real_tic
                                        "body": '{"type":"scope_started","scopeId":"a","sessionId":"s"}',
                                        "expires_at": int(time.time()) + 7 * 24 * 3600})
     detail = dict(_stopped_detail("run-1", "a", 3), executionStoppedAt=execution_stopped, stoppedAt=stopped)
+    if stopped_reason is not None:
+        detail["stoppedReason"] = stopped_reason
     observed = exit_observer.handler({"detail": detail}, None)
     assert (observed["exit_code"], observed["timed_out"]) == (3, False)  # 观察者不判超时
     reconciler.handler({"Records": [_stream_record("run-1#a")]}, None)
@@ -3383,6 +3718,45 @@ def test_the_state_insert_arms_both_run_timers_then_starts_the_first_jobs(cloud_
         cloud_env["scheduler"].get_schedule(GroupName=_SCHEDULE_GROUP, Name=c["Name"])  # 真建在 group 里，不在即抛
     assert store.load_run_state("run-1").jobs["a"].status == Status.RUNNING
     assert len(fake_ecs.run_tasks) == 1
+
+
+def test_a_claim_stopped_by_its_own_first_write_still_starts_the_task_and_arms_its_timer(cloud_env, fake_ecs,
+                                                                                       recorded_schedules, monkeypatch):
+    """kicker 收到 STATE 条目的新建，首轮推进认领 a：认领的条件写第一次已写成，SDK 重发（与响应没有回来时的重试相同）被它挡下。认领按
+    成功处理（ADR 0034 机制三「run 级状态只进不退」条④的「代价」一项）：照常起了 task、建了这个 job 的到点触发，认领计数为 1。"""
+    import json
+
+    from gherkai_runtime import names
+
+    store = _seed_run(cloud_env["runs"])
+    attempts: list = []
+    real = reconciler._backend
+
+    def backend():
+        built = real()
+        client = built.run_store._table.meta.client
+
+        def resend_once(response=None, attempts_so_far=None, request_dict=None, **kw):
+            body = json.loads(request_dict["body"])
+            if response is None or body.get("ExpressionAttributeNames", {}).get("#cc") != "claim_count":
+                return None
+            http, parsed = response
+            attempts.append((http.status_code, parsed.get("Error", {}).get("Code")))
+            return 0 if len(attempts) == 1 and http.status_code == 200 else None  # 第一次已写成：立即重发
+
+        client.meta.events.register_first("needs-retry.dynamodb.UpdateItem", resend_once)
+        return built
+
+    monkeypatch.setattr(reconciler, "_backend", backend)
+
+    assert reconciler.kicker_handler({"Records": [_runs_stream_record("run-1")]}, None) == {"ok": True, "runs": ["run-1"]}
+
+    assert attempts == [(200, None), (400, "ConditionalCheckFailedException")]
+    assert len(fake_ecs.run_tasks) == 1
+    [armed] = [c for c in recorded_schedules.calls if "timeout_scope" in json.loads(c["Target"]["Input"])]
+    assert armed["Name"] == names.job_timeout_schedule_name("run-1", "a")
+    state = store.load_run_state("run-1")
+    assert (state.jobs["a"].status, state.claim_count) == (Status.RUNNING, 1)
 
 
 def test_the_run_timers_are_armed_before_assembling_so_a_broken_launch_config_still_gets_the_run_ended(
@@ -3730,6 +4104,78 @@ def test_a_job_the_deadline_timer_cannot_stop_does_not_hold_up_the_others_or_the
     assert [c["task"] for c in fake_ecs.stopped] == ["arn:task/b"]
     assert ticks == [1]
     assert [c.params["task"] for c in _advancer_calls if c.operation == "StopTask"] == ["arn:task/b"]
+
+
+def _exit_check_throttled_for(monkeypatch, scope_id: str) -> list[str]:
+    """让 run-1 里 scope_id 那个 job 的退出记录点查（events 表上退出记录键的 GetItem，`DdbEventLog.has_exit`）在 AWS 调用这一层被限流；
+    返回每一次点查的 scope，按先后。故障经替换 `_make_api_call` 注入，经过 adapter 里的真实读法，handler 的调用照常经记录在授权清单里
+    核对（转交帧）。"""
+    import botocore.client
+    from botocore.exceptions import ClientError
+
+    real_call = botocore.client.BaseClient._make_api_call
+    checked: list[str] = []
+
+    def _make_api_call(self, operation_name, api_params):
+        if operation_name == "GetItem" and api_params.get("TableName") == _EVENTS_TABLE:
+            run_id, sid = api_params["Key"]["pk"].split("#", 1)
+            if run_id == "run-1":
+                checked.append(sid)
+                if sid == scope_id:
+                    raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "slow down"},
+                                       "ResponseMetadata": {"HTTPStatusCode": 400}}, operation_name)
+        return real_call(self, operation_name, api_params)
+
+    monkeypatch.setattr(botocore.client.BaseClient, "_make_api_call", _make_api_call)
+    return checked
+
+
+def test_a_job_whose_exit_record_cannot_be_read_at_the_deadline_does_not_hold_up_the_others(cloud_env, fake_ecs,
+                                                                                            monkeypatch, _advancer_calls):
+    """期限那一次对执行中的 job 的退出记录点查与停止一样逐个隔离（ADR 0054 决策九第 1 条「期限那一次」、第 2 条「失败与批的隔离」）：
+    一个 job 的点查被限流时，别的 job（不论排在它之前已点查过的，还是排在它之后的）照常点查、照常停下，整个 run 只列一次 task，强制
+    推进照常做，之后这次调用失败、由 AWS 的重试再调用。点查放在隔离之外时，一个 job 的点查失败让这一次一个 job 也不停。"""
+    import gherkai_core.reconcile as _cr
+
+    _seed_claimed_run(cloud_env, ["a", "b", "c"], deadline_at=_iso_ago(30))
+    for sid in ("a", "b", "c"):
+        fake_ecs.add(f"arn:task/{sid}", scope_id=sid)
+    checked = _exit_check_throttled_for(monkeypatch, "b")
+    ticks: list[int] = []
+    real_tick = _cr.tick
+    monkeypatch.setattr(_cr, "tick", lambda *a, **kw: ticks.append(1) or real_tick(*a, **kw))
+
+    with pytest.raises(reconciler._RunsNotDone) as exc:
+        reconciler.kicker_handler(_DEADLINE, None)
+
+    assert exc.value.failed == ["run-1"]
+    assert sorted(checked) == ["a", "b", "c"]
+    assert sorted(c["task"] for c in fake_ecs.stopped) == ["arn:task/a", "arn:task/c"]
+    assert [c["desiredStatus"] for c in fake_ecs.listed] == ["RUNNING", "STOPPED"]
+    assert ticks == [1]
+    assert sorted(c.params["task"] for c in _advancer_calls if c.operation == "StopTask") == ["arn:task/a", "arn:task/c"]
+
+
+def test_a_lone_running_job_whose_exit_record_cannot_be_read_at_the_deadline_fails_the_call(cloud_env, fake_ecs, monkeypatch):
+    """期限那一次唯一一个执行中的 job 的退出记录点查被限流：没有确认要停的 job，不列 task、不停 task，强制推进照常做一次，之后这次
+    调用失败、由 AWS 的重试再调用（ADR 0054 决策九第 1 条「期限那一次」、第 2 条「失败与批的隔离」）。把这种情形当作「没有需要停下的
+    job」时，这次调用照常成功，那个 job 这一次没有停下、也没有重试。"""
+    import gherkai_core.reconcile as _cr
+
+    _seed_claimed_run(cloud_env, ["a"], deadline_at=_iso_ago(30))
+    fake_ecs.add("arn:task/a", scope_id="a")
+    checked = _exit_check_throttled_for(monkeypatch, "a")
+    ticks: list[int] = []
+    real_tick = _cr.tick
+    monkeypatch.setattr(_cr, "tick", lambda *a, **kw: ticks.append(1) or real_tick(*a, **kw))
+
+    with pytest.raises(reconciler._RunsNotDone) as exc:
+        reconciler.kicker_handler(_DEADLINE, None)
+
+    assert exc.value.failed == ["run-1"]
+    assert checked == ["a"]
+    assert fake_ecs.listed == [] and fake_ecs.stopped == []
+    assert ticks == [1]
 
 
 # ---- 期限加 300 秒那一次：后端到期结束 ----

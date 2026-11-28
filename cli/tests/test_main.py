@@ -3178,13 +3178,15 @@ def test_doctor_cloud_devices_not_enabled_is_one_optional_row(monkeypatch, capsy
     assert re.search(r"-\s*│\s*backend\.devices\.project", out) and "自检通过" in out
 
 
-@pytest.mark.parametrize("source, shown", [("OPTION", " --profile 'team dev'"), ("CONFIG_FILE", " --profile 'team dev'"),
-                                            ("ENVIRONMENT", ""), ("NONE", "")])
-def test_doctor_cloud_devices_lists_open_sessions_with_console_link_and_stop_command(monkeypatch, capsys, source, shown):
+@pytest.mark.parametrize("source, profile, shown", [
+    ("OPTION", "team dev", " --profile 'team dev'"), ("CONFIG_FILE", "team dev", " --profile 'team dev'"),
+    ("OPTION", "-qa", " --profile=-qa"), ("ENVIRONMENT", "team dev", ""), ("NONE", "team dev", "")])
+def test_doctor_cloud_devices_lists_open_sessions_with_console_link_and_stop_command(monkeypatch, capsys, source, profile, shown):
     """有未到 COMPLETED 的会话（含排队中）→ `backend.devices.sessions` 逐条给会话 ARN、状态、控制台链接与 us-west-2 的停止命令；
     有残留只标 `-`（正在执行的 run 也有会话，doctor 判断不了是否仍在使用），退出码不变。控制台链接与 explain 同一份拼法。
     停止命令里的 profile 与云端 gherkai 命令同一条判断（ADR 0041 决策六「照抄的云端命令」一条）：取自命令行选项或项目配置文件的带上、
-    值带空格时加引号，放在每条停止命令的末尾；取自环境变量 AWS_PROFILE 的不带；doctor 自己的读与列举照常用这个 profile。"""
+    值带空格时加引号、以连字符开头时写成 `--profile=值`（aws 才把它当作这个选项的值），放在每条停止命令的末尾；取自环境变量
+    AWS_PROFILE 的不带；doctor 自己的读与列举照常用这个 profile。"""
     from datetime import datetime, timezone
 
     from gherkai_core.device_session import console_url
@@ -3196,7 +3198,7 @@ def test_doctor_cloud_devices_lists_open_sessions_with_console_link_and_stop_com
     from dataclasses import replace
     real_resolve = m.compose.resolve_cloud_target
     monkeypatch.setattr(m.compose, "resolve_cloud_target", lambda **kw: replace(
-        real_resolve(**kw), profile="team dev", profile_source=compose.ProfileSource[source]))
+        real_resolve(**kw), profile=profile, profile_source=compose.ProfileSource[source]))
     by, calls = _doctor_devices_cloud(monkeypatch, capsys, arn=_DF_PROJECT, sessions=sessions)
     project = by[("backend", "devices.project")]
     assert project["ok"] is True and project["required"] is False and _DF_PROJECT in project["detail"]
@@ -3213,8 +3215,8 @@ def test_doctor_cloud_devices_lists_open_sessions_with_console_link_and_stop_com
         assert url is not None and url in item
     assert ("--profile" in detail) is bool(shown)
     assert "https://us-west-2.console.aws.amazon.com/devicefarm/" in detail
-    assert calls["list"] == [(_DF_PROJECT, "team dev")]  # 列举用 SSM 读到的项目 ARN，凭证沿用 doctor 的 profile
-    assert [kw["profile"] for kw in calls["read"]] == ["team dev"]  # 读 SSM 记录同样沿用 doctor 的 profile
+    assert calls["list"] == [(_DF_PROJECT, profile)]  # 列举用 SSM 读到的项目 ARN，凭证沿用 doctor 的 profile
+    assert [kw["profile"] for kw in calls["read"]] == [profile]  # 读 SSM 记录同样沿用 doctor 的 profile
 
 
 def test_doctor_cloud_devices_without_open_sessions_passes(monkeypatch, capsys):
@@ -4107,7 +4109,7 @@ def test_explain_gives_zero_metering_when_the_job_has_records_but_no_session_eve
     ("no-db", "本机没有这个 run 的事件流记录"),
 ], ids=["no-record-for-the-job", "unreadable-db", "no-db"])
 def test_explain_gives_null_metering_and_the_reason_when_the_sessions_cannot_be_read(tmp_path, capsys, events, reason):
-    """会话取不到时如实给未知：事件流里没有这个 job 的记录（worker 没有发出任何事件）、事件库读取失败、这个 run 没有事件库，设备目标的两个计量键
+    """会话取不到时如实给未知：事件流里没有这个 job 的记录（worker 没有启动或没有发出任何事件）、事件库读取失败、这个 run 没有事件库，设备目标的两个计量键
     为 null、会话清单为空、来源为 null，原因经补取提示给出（连同会话一并说明）；explain 仍以退出码 0 结束，文本形态写 null。"""
     root, run_id = _run_ended_while_running(tmp_path, [_device_explain_job("d"), _explain_job(scope_id="w")],
                                             claimed={"d": _SESSION_ARN, "w": "bs-1"})
@@ -4125,16 +4127,39 @@ def test_explain_gives_null_metering_and_the_reason_when_the_sessions_cannot_be_
     assert rc == 0 and "device_observed_s: null  device_observed_missing: null" in out and reason in out
 
 
-def test_explain_gives_a_desktop_job_ended_while_running_only_its_session_list(tmp_path, capsys):
+def _count_local_reads(monkeypatch) -> list:
+    """包住本机事件库的装配：每次读取（`records()`）记一笔，返回记录的清单。读的仍是真实的事件库。"""
+    reads: list = []
+    real_build = m.compose.build_local_event_log
+
+    def build(*args, **kwargs):
+        log = real_build(*args, **kwargs)
+        if log is not None:
+            real_records = log.records
+
+            def records():
+                reads.append(1)
+                return real_records()
+
+            log.records = records
+        return log
+
+    monkeypatch.setattr(m.compose, "build_local_event_log", build)
+    return reads
+
+
+def test_explain_gives_a_desktop_job_ended_while_running_only_its_session_list(tmp_path, capsys, monkeypatch):
     """桌面 job 执行中被结束：会话清单同样取自事件流、来源标为 events，不带两个计量键（与有判定明细的桌面 job 相同）；事件流里没有会话
-    事件的桌面 job 不带 sessions，也就不带来源键。"""
+    事件的桌面 job 不带 sessions，也就不带来源键。两个 job 的 step 与会话出自同一次读取：本机事件库只读一次（ADR 0042 决策七）。"""
     root, run_id = _run_ended_while_running(tmp_path, [_explain_job(scope_id="w"), _explain_job(scope_id="x")],
                                             claimed={"w": "bs-1", "x": "bs-2"})
     _write_events(root, run_id, "w", [{"type": "session_opened", "name": "bs-1", "origin": "created", "sessionId": "bs-1"},
                                       *_ONE_STEP_DONE,
                                       {"type": "session_closed", "name": "bs-1", "release": "confirmed", "sessionId": "bs-1"}])
     _write_events(root, run_id, "x", _ONE_STEP_DONE)
+    reads = _count_local_reads(monkeypatch)
     by = {sc["scope_id"]: sc for sc in json.loads(_explain(capsys, root, run_id, "--json")[1])["scopes"]}
+    assert reads == [1]
     w, x = by["w"], by["x"]
     assert [(s["name"], s["release"]) for s in w["sessions"]] == [("bs-1", "confirmed")] and w["sessions_source"] == "events"
     assert not {"device_observed_s", "device_observed_missing"} & set(w)
@@ -4153,11 +4178,13 @@ def _fix_now(monkeypatch, now: datetime = _CLOUD_NOW) -> None:
 
 
 class _CloudEvents:
-    """云端 events 表的替身：按 scope 给出事件行（列表的先后即书写序），像 events 表的 Query 那样只交出所查 scope 的记录。各次读取
-    所查的 scope 清单记在 `asked` 里，用例据它核对哪些 job 进了读取的清单、有没有读事件。"""
+    """云端 events 表的替身：按 scope 给出事件行（列表的先后即书写序），像 events 表的 Query 那样只交出所查 scope 的记录。每次建读取
+    对象时所查的 scope 清单记在 `asked` 里，每次读取（`records()`）所查的 scope 清单记在 `reads` 里：用例据前者核对哪些 job 进了读取的
+    清单，据后者核对一次查看只读一次事件（ADR 0042 决策七：step 与会话出自同一次读取），建一次而读两次同样照得出。"""
 
     def __init__(self, monkeypatch, lines_by_scope: dict):
         self.asked: list = []
+        self.reads: list = []
         self.lines = lines_by_scope
         monkeypatch.setattr(m.compose, "build_cloud_event_log", self._build)
 
@@ -4165,11 +4192,19 @@ class _CloudEvents:
         from gherkai_core.project import EventRecord
         from gherkai_core.wire import event_from_line
 
-        self.asked.append(list(kw["scope_ids"]))
+        scopes = list(kw["scope_ids"])
+        self.asked.append(scopes)
         recs = [EventRecord(scope_id=sid, kind="event", seq=i, emit_ts=float(i),
                             event=event_from_line(json.dumps({"scopeId": sid, **ln})))
-                for sid in kw["scope_ids"] for i, ln in enumerate(self.lines.get(sid, []), start=1)]
-        return type("L", (), {"records": lambda _self: recs})()
+                for sid in scopes for i, ln in enumerate(self.lines.get(sid, []), start=1)]
+        reads = self.reads
+
+        class _Log:
+            def records(self):
+                reads.append(scopes)
+                return list(recs)
+
+        return _Log()
 
 
 def _cloud_ended_device_job(monkeypatch, *, now=_CLOUD_NOW):
@@ -4206,7 +4241,7 @@ def test_explain_cloud_takes_the_sessions_of_a_job_ended_while_running_from_the_
 
     events = _CloudEvents(monkeypatch, {"d": [_device_opened(), *_ONE_STEP_DONE, _device_closed(300.5)]})
     d = _explain_cloud_scopes(capsys)["d"]
-    assert events.asked == [["d"]]
+    assert events.asked == events.reads == [["d"]]  # 建一次、读一次：step 与会话出自同一次读取
     assert (d["device_observed_s"], d["device_observed_missing"], d["sessions_source"], d["message"]) == (300.5, 0, "events", message)
     assert d["recovered_steps"] == 1 and d["aborted_hint"] is None
     _CloudEvents(monkeypatch, {"d": [_device_opened(), *_ONE_STEP_DONE]})
@@ -4226,6 +4261,24 @@ def test_explain_cloud_takes_the_sessions_of_a_job_ended_while_running_from_the_
         None, None, [], None)
     assert d["aborted_hint"].startswith(m.render._ABORTED_NO_SESSIONS_HINT + "：") and "vfy-events" in d["aborted_hint"]
     assert stores[0].writes == [] and state == pristine
+
+
+def test_explain_cloud_takes_the_sessions_of_a_job_the_backend_recorded_as_error_while_running(monkeypatch, capsys):
+    """云端后端读到不能执行的提交记录而把 run 记为 error 时，执行中的 job 记 error、保留认领时刻、没有判定明细：它同样是执行中被
+    结束的 job，会话与计量取自事件流（判据是没有明细且带认领时刻，与状态是 aborted 还是 error 无关，ADR 0042 决策七）。"""
+    from gherkai_core.model import RunState
+
+    device = _device_explain_job("d")
+    state = RunState(run_id="r", status=Status.ERROR, ended_at="t9", jobs={
+        "d": JobState("d", Status.ERROR, session_id=_SESSION_ARN, claimed_at=_CLOUD_CLAIMED, message="提交记录不能执行")})
+    monkeypatch.setattr(m.compose, "check_backend_skew", lambda **kw: (compose.SKEW_OK, "", "1.4.1"))
+    monkeypatch.setattr(m.compose, "build_cloud_stores", lambda **kw: _explain_cloud_stores(None, state, definitions=(device,)))
+    _fix_now(monkeypatch)
+    events = _CloudEvents(monkeypatch, {"d": [_device_opened(), *_ONE_STEP_DONE, _device_closed(300.5)]})
+    d = _explain_cloud_scopes(capsys)["d"]
+    assert events.reads == [["d"]]
+    assert (d["status"], d["sessions_source"], d["device_observed_s"], d["device_observed_missing"]) == ("error", "events", 300.5, 0)
+    assert d["recovered_steps"] == 1 and d["aborted_hint"] is None
 
 
 def _cloud_run_with_two_aborted_device_jobs(monkeypatch, *, claimed: dict):
@@ -4264,7 +4317,7 @@ def test_explain_cloud_recovers_both_kinds_of_job_within_the_event_retention(mon
     _fix_now(monkeypatch, _CLOUD_RETENTION_END - timedelta(seconds=1))
     by = _explain_cloud_scopes(capsys)
     d, v = by["d"], by["v"]
-    assert events.asked == [["d", "v"]]
+    assert events.asked == events.reads == [["d", "v"]]  # 两个 job 在同一次读取里
     assert (d["recovered_steps"], d["sessions_source"], d["device_observed_s"], d["aborted_hint"]) == (1, "events", 300.5, None)
     assert (v["recovered_steps"], v["sessions_source"], v["device_observed_s"], v["aborted_hint"]) == (1, "verdict", 120.0, None)
     assert [(s["name"], s["observed_s"]) for s in v["sessions"]] == [("n-v", 120.0)]
@@ -4284,7 +4337,7 @@ def test_explain_cloud_does_not_recover_a_job_past_the_event_retention(monkeypat
     _fix_now(monkeypatch, _CLOUD_RETENTION_END)
     by = _explain_cloud_scopes(capsys)
     d, v = by["d"], by["v"]
-    assert events.asked == []  # 要补取的 job 全都过了保留期：不读事件
+    assert events.asked == events.reads == []  # 要补取的 job 全都过了保留期：不读事件
     reason = "这个 job 开始执行已超过 7 天，云端 events 表的记录只保留 7 天、按写入时刻逐条过期，可能已不完整"
     assert d["aborted_hint"] == f"{m.render._ABORTED_NO_SESSIONS_HINT}：{reason}"
     assert v["aborted_hint"] == f"{m.render._ABORTED_PARTIAL_HINT}：{reason}"
@@ -4305,7 +4358,7 @@ def test_explain_cloud_does_not_recover_a_job_past_the_event_retention(monkeypat
         monkeypatch, claimed={"d": _CLOUD_CLAIMED, "v": (now - timedelta(hours=1)).isoformat()})
     _fix_now(monkeypatch, now)
     by = _explain_cloud_scopes(capsys)
-    assert events.asked == [["v"]]
+    assert events.asked == events.reads == [["v"]]
     assert by["d"]["aborted_hint"] == f"{m.render._ABORTED_NO_SESSIONS_HINT}：{reason}" and by["d"]["sessions_source"] is None
     assert (by["v"]["recovered_steps"], by["v"]["aborted_hint"], by["v"]["sessions_source"]) == (1, None, "verdict")
 
@@ -4321,12 +4374,73 @@ def test_explain_cloud_treats_an_unreadable_claim_time_as_unknown(monkeypatch, c
     _fix_now(monkeypatch)
     by = _explain_cloud_scopes(capsys)
     d, v = by["d"], by["v"]
-    assert events.asked == []
+    assert events.asked == events.reads == []
     reason = m._CLAIM_UNREADABLE
     assert d["aborted_hint"] == f"{m.render._ABORTED_NO_SESSIONS_HINT}：{reason}" and "claimed_at" in reason
     assert v["aborted_hint"] == f"{m.render._ABORTED_PARTIAL_HINT}：{reason}"
     assert (d["device_observed_s"], d["device_observed_missing"], d["sessions_source"]) == (None, None, None)
     assert (v["device_observed_s"], v["sessions_source"], v["recovered_steps"]) == (120.0, "verdict", 0)
+
+
+class _EventsTable:
+    """云端 events 表的替身，经 `compose._make_ddb_table` 交给真实的 `DdbEventLog`：`query` 按 KeyConditionExpression 里的分区键
+    （`run_id#scope_id`）分流，只交出所查 scope 的事件行（列表的先后即书写序；字符串原样作为一行，字典补上 scopeId 之后写成一行）；
+    `failing` 里的 scope 被查到时抛出给定的异常。所查的分区键依次记在 `queried` 里。"""
+
+    def __init__(self, monkeypatch, lines_by_scope: dict, *, failing: "dict | None" = None):
+        self.lines = lines_by_scope
+        self.failing = failing or {}
+        self.queried: list = []
+        monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, **kw: self)
+
+    def query(self, **kwargs):
+        from gherkai_core.adapters.event_log.ddb import EVENTS_TTL_S
+
+        pk = kwargs["KeyConditionExpression"].get_expression()["values"][1]
+        self.queried.append(pk)
+        scope_id = pk.split("#", 1)[1]
+        if scope_id in self.failing:
+            raise self.failing[scope_id]
+        lines = [ln if isinstance(ln, str) else json.dumps({"scopeId": scope_id, **ln}) for ln in self.lines.get(scope_id, [])]
+        return {"Items": [{"pk": pk, "seq": i, "body": ln, "expires_at": EVENTS_TTL_S + i} for i, ln in enumerate(lines, start=1)]}
+
+
+_UNKNOWN_EVENT_LINE = json.dumps({"type": "brand_new_event", "scopeId": "v"})  # worker 违约行：协议里没有这个事件类型
+
+
+@pytest.mark.parametrize("failure", ["unreachable", "unparsable"])
+def test_explain_cloud_read_failure_gives_every_job_of_the_read_the_same_reason(monkeypatch, capsys, failure):
+    """读事件是这次查看里的一次读取（ADR 0042 决策七「explain 的用法」）：events 表逐个 scope 查询，先查的 d 读全了，后查的 v 失败
+    （连接断开，或 v 的分区里有一条解析不出的记录），这次要补取的各 job 都按补取失败给同一句原因，d 读全的那部分不保留；前半句仍按会话
+    的来源给。读不到表时原因句带上重新执行 explain；记录解析不出时不带（重新执行仍是同一结果）。经真实的 `DdbEventLog`：查询中途失败即
+    整次读取失败是它的行为，读取对象的替身照不出它。"""
+    from botocore.exceptions import EndpointConnectionError
+
+    real_build = compose.build_cloud_event_log
+    both = {"d": _CLOUD_CLAIMED, "v": _CLOUD_CLAIMED}
+    _state, _v, _stores, _events = _cloud_run_with_two_aborted_device_jobs(monkeypatch, claimed=both)
+    monkeypatch.setattr(m.compose, "build_cloud_event_log", real_build)  # 换回真实的装配，表由 `_EventsTable` 替身
+    _fix_now(monkeypatch)
+    d_lines = [_device_opened(), *_ONE_STEP_DONE, _device_closed(300.5)]
+    if failure == "unreachable":
+        table = _EventsTable(monkeypatch, {"d": d_lines},
+                             failing={"v": EndpointConnectionError(endpoint_url="https://dynamodb.us-east-1.amazonaws.com")})
+    else:
+        table = _EventsTable(monkeypatch, {"d": d_lines, "v": [*_ONE_STEP_DONE, _UNKNOWN_EVENT_LINE]})
+    by = _explain_cloud_scopes(capsys)
+    d, v = by["d"], by["v"]
+    assert table.queried == ["r#d", "r#v"]  # d 的分区先读全，失败出在 v
+    reason = d["aborted_hint"].split("：", 1)[1]
+    assert d["aborted_hint"] == f"{m.render._ABORTED_NO_SESSIONS_HINT}：{reason}"
+    assert v["aborted_hint"] == f"{m.render._ABORTED_PARTIAL_HINT}：{reason}"
+    assert "vfy-events" in reason
+    if failure == "unreachable":
+        assert "不可达或缺读权限" in reason and reason.endswith("重新执行 explain")
+    else:
+        assert "事件流记录解析失败" in reason and "brand_new_event" in reason and "重新执行" not in reason
+    assert (d["sessions_source"], d["device_observed_s"], d["device_observed_missing"], d["recovered_steps"]) == (
+        None, None, None, 0)
+    assert (v["sessions_source"], v["device_observed_s"], v["recovered_steps"]) == ("verdict", 120.0, 0)
 
 
 def test_explain_scenario_candidates_include_jobs_listed_on_their_definition_skeleton(tmp_path, capsys):
@@ -4774,7 +4888,8 @@ def test_explain_recovers_unfinished_steps_from_the_event_stream(tmp_path, capsy
     rc, out, _ = _explain(capsys, root, run_id)
     assert "scenario features/login.feature:12  密码错误时不放行  未完成" in out
     assert "step 1  When 输入用户名「alice」与密码「wrong」  failed  votes 0/1" in out and "（记录取自事件流）" in out
-    assert out.count("（记录取自事件流）") == 2 and "本 job 被中止" not in out
+    assert out.count("（记录取自事件流）") == 2
+    assert m.render._ABORTED_PARTIAL_HINT not in out and m.render._ABORTED_NO_SESSIONS_HINT not in out
     assert "scenario features/login.feature:20  锁定账户提示  无记录（未执行或未上报）" in out
 
 
@@ -4809,8 +4924,29 @@ def test_explain_unreadable_event_db_degrades_to_the_hint(tmp_path, capsys):
     assert rc == 0
     sc = json.loads(out)["scopes"][0]
     assert sc["aborted_hint"].startswith(m.render._ABORTED_PARTIAL_HINT + "：") and "读取失败" in sc["aborted_hint"]
+    assert sc["aborted_hint"].endswith("重新执行 explain")
     assert "会话记录" not in sc["aborted_hint"]  # 有判定明细的 job：会话取自明细
     assert all(st["record_missing"] for scen in sc["scenarios"] for st in scen["steps"])
+
+
+def test_explain_local_unparsable_event_line_gives_every_job_the_parse_reason_without_rerun(tmp_path, capsys):
+    """本机事件库里有一条解析不出的记录（worker 违约行，这里是协议里没有的事件类型）：读整个事件库这一步失败，这次要补取的各 job 都给
+    同一句原因，与云端读到违约行时同一类的一句（事件流记录解析失败），不带重新执行 explain（重新执行仍是同一结果）；读不到库的原因才带
+    （test_explain_unreadable_event_db_degrades_to_the_hint）。两个后端同一种分法（ADR 0042 决策七「explain 的用法」）。"""
+    from gherkai_core.adapters.event_log import SqliteEventLog
+
+    root, run_id = _run_ended_while_running(tmp_path, [_device_explain_job("d"), _explain_job(scope_id="w")],
+                                            claimed={"d": _SESSION_ARN, "w": "bs-1"})
+    _write_events(root, run_id, "d", [_device_opened(), *_ONE_STEP_DONE, _device_closed(95.0)])
+    _write_events(root, run_id, "w", _ONE_STEP_DONE)
+    SqliteEventLog(compose.events_db_path(root, run_id)).append_event(
+        "w", len(_ONE_STEP_DONE) + 1, json.dumps({"type": "brand_new_event", "scopeId": "w"}), 2000.0)
+    rc, out, _err = _explain(capsys, root, run_id, "--json")
+    by = {sc["scope_id"]: sc for sc in json.loads(out)["scopes"]}
+    reason = by["d"]["aborted_hint"].split("：", 1)[1]
+    assert rc == 0 and by["w"]["aborted_hint"].split("：", 1)[1] == reason
+    assert reason.startswith("事件流记录解析失败：") and "brand_new_event" in reason and "重新执行" not in reason
+    assert (by["d"]["sessions_source"], by["d"]["device_observed_s"], by["d"]["recovered_steps"]) == (None, None, 0)
 
 
 def test_explain_recovery_is_only_attempted_for_aborted_or_error_jobs_with_gaps(tmp_path, capsys, monkeypatch):
@@ -4828,7 +4964,7 @@ def test_explain_recovery_is_only_attempted_for_aborted_or_error_jobs_with_gaps(
 
 
 def test_explain_reports_when_the_event_stream_has_no_record_for_the_job(tmp_path, capsys):
-    """事件库在、却没有这个 job 的任何记录（worker 没发过事件；云端过了事件保留期的 job 不读事件，不会走到这一步）：算补取失败，
+    """事件库在、却没有这个 job 的任何记录（worker 没有启动或没发过事件；云端过了事件保留期的 job 不读事件，不会走到这一步）：算补取失败，
     aborted_hint 写明原因。"""
     from gherkai_core.adapters.event_log import SqliteEventLog
     root, run_id = _explain_run(tmp_path, job_only=True)
@@ -4851,27 +4987,56 @@ def test_explain_treats_an_exit_only_event_stream_as_no_record_for_the_job(tmp_p
     assert "没有这个 job 的记录" in sc["aborted_hint"] and sc["recovered_steps"] == 0
 
 
-def test_explain_degrades_when_event_reduction_fails(tmp_path, capsys):
-    """事件行能过解析、归约时却因 worker 违约的字段值抛出（这里计量给成字串，求和时 TypeError）：与读取失败同一口径，只落 aborted_hint
-    的原因，explain 不抛、退出码不变。"""
+def test_explain_says_a_worker_may_not_have_started_and_gives_no_status_word_in_the_hint(tmp_path, capsys):
+    """认领之后起 worker 失败的 job（判 error、归因 engine_error，事件库里只有补写的、退出码未知的退出记录）：事件流里没有它的事件，
+    原因只说读到的事实并覆盖 worker 没有启动的情形；补取提示的前半句不说状态（这个 job 是 error，状态在 scope 行与判定行），不说它被
+    中止（ADR 0042 决策七「explain 的用法」）。"""
     from gherkai_core.adapters.event_log import SqliteEventLog
-    root, run_id = _explain_run(tmp_path, job_only=True)
-    log = SqliteEventLog(compose.events_db_path(root, run_id))
-    scope_id = "features/login.feature:6"
-    lines = [
-        {"type": "scope_started", "scopeId": scope_id, "sessionId": "01a0deadbeef"},
+    from gherkai_core.model import RunMeta, RunState
+
+    job = _explain_job()
+    root = tmp_path / "reports"
+    run_id = "20260910T080630Z-9fa2d4"
+    run_store, result_store, _rp, _mk = compose.build_local_stores(report_dir=str(root), lock_holder=compose.process_lock_holder())
+    run_store.create_run(RunMeta(run_id=run_id, created_at="2026-09-10T08:06:30Z", jobs=(job,), deadline_at="2026-09-10T09:06:30+00:00"),
+                         RunState(run_id=run_id, status=Status.PENDING, started_at="t0",
+                                  jobs={job.scope_id: JobState(job.scope_id, Status.PENDING)}))
+    assert run_store.try_claim_job(run_id, job.scope_id, claimed_at="2026-09-10T08:06:31+00:00") is True
+    message = "起 worker 失败：[Errno 2] No such file or directory: 'node'"
+    rid = _save_detail(result_store, run_id, JobResult(job=job, status=Status.ERROR, error_type="engine_error", message=message))
+    assert run_store.commit_job_states(run_id, [JobState(job.scope_id, Status.ERROR, result_id=rid)],
+                                       ended_at="t9") == CommitOutcome.ENDED_RUN
+    SqliteEventLog(compose.events_db_path(root, run_id)).record_exit(job.scope_id, None)
+    [sc] = json.loads(_explain(capsys, root, run_id, "--json")[1])["scopes"]
+    assert sc["status"] == "error" and sc["aborted_hint"] == f"{m.render._ABORTED_PARTIAL_HINT}：{m._NO_EVENTS_FOR_SCOPE}"
+    assert "没有启动" in sc["aborted_hint"] and "被中止" not in sc["aborted_hint"]
+    rc, out, _ = _explain(capsys, root, run_id)
+    assert rc == 0 and f"判定：error  (engine_error: {message})" in out and "被中止" not in out
+
+
+def test_explain_degrades_when_event_reduction_fails(tmp_path, capsys):
+    """两个要补取的 job（执行中被处置的结束写结束，没有判定明细）：bad 的事件行能过解析、归约时却因 worker 违约的字段值抛出（计量给成
+    字串，求和时 TypeError），good 的事件正常。归约出错只记在 bad：它的 aborted_hint 给出解析失败的原因、句末不带重新执行（记录本身
+    不合协议，重新执行仍是同一结果）；good 照常补取、没有补取提示。explain 不抛、退出码不变。"""
+    root, run_id = _run_ended_while_running(tmp_path, [_explain_job(scope_id="bad"), _explain_job(scope_id="good")],
+                                            claimed={"bad": "01a0deadbeef", "good": "01a0feedbeef"})
+    _write_events(root, run_id, "bad", [
+        {"type": "scope_started", "sessionId": "01a0deadbeef"},
         {"type": "scenario_started", "scenarioId": "features/login.feature:12"},
         {"type": "step_started", "scenarioId": "features/login.feature:12", "stepIndex": 0},
         {"type": "step_done", "scenarioId": "features/login.feature:12", "stepIndex": 0, "status": "passed", "cost": {"tokens": "1"}},
         {"type": "step_started", "scenarioId": "features/login.feature:12", "stepIndex": 1},
         {"type": "step_done", "scenarioId": "features/login.feature:12", "stepIndex": 1, "status": "passed", "cost": {"tokens": "1"}},
-    ]
-    for i, d in enumerate(lines, start=1):
-        log.append_event(scope_id, i, json.dumps(d), 1000.0 + i)
+    ])
+    _write_events(root, run_id, "good", _ONE_STEP_DONE)
     rc, out, _ = _explain(capsys, root, run_id, "--json")
-    sc = json.loads(out)["scopes"][0]
-    assert rc == 0 and "事件流记录解析失败" in sc["aborted_hint"] and "unsupported operand" in sc["aborted_hint"]
-    assert sc["recovered_steps"] == 0 and all(st["record_missing"] for scen in sc["scenarios"] for st in scen["steps"])
+    by = {sc["scope_id"]: sc for sc in json.loads(out)["scopes"]}
+    bad, good = by["bad"], by["good"]
+    assert rc == 0
+    assert "事件流记录解析失败" in bad["aborted_hint"] and "unsupported operand" in bad["aborted_hint"]
+    assert "重新执行" not in bad["aborted_hint"]
+    assert bad["recovered_steps"] == 0 and all(st["record_missing"] for scen in bad["scenarios"] for st in scen["steps"])
+    assert (good["aborted_hint"], good["recovered_steps"]) == (None, 1)
 
 
 def test_explain_recovered_steps_is_a_job_level_count_so_filtering_does_not_bring_back_the_log_hint(tmp_path, capsys):
@@ -5079,7 +5244,7 @@ def test_explain_cloud_recovers_from_events_table_and_reports_missing_permission
     sc = json.loads(capsys.readouterr().out)["scopes"][0]
     assert rc == 0 and sc["aborted_hint"].startswith(m.render._ABORTED_PARTIAL_HINT + "：") and "vfy-events" in sc["aborted_hint"]
     assert "会话记录" not in sc["aborted_hint"]  # 有判定明细的 job：会话取自明细
-    assert "不可达或缺读权限" in sc["aborted_hint"]
+    assert "不可达或缺读权限" in sc["aborted_hint"] and sc["aborted_hint"].endswith("重新执行 explain")  # 读取失败：重新执行即可
     assert all(st["record_missing"] for scen in sc["scenarios"] for st in scen["steps"])
 
     # 记录解析失败（worker 违约行，不是 botocore 异常）同样降级：explain 不抛、原因写明
@@ -5090,7 +5255,9 @@ def test_explain_cloud_recovers_from_events_table_and_reports_missing_permission
     monkeypatch.setattr(m.compose, "build_cloud_event_log", lambda **kw: _BadLog())
     rc = m.main(["explain", "r", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
     sc = json.loads(capsys.readouterr().out)["scopes"][0]
-    assert rc == 0 and "记录读取或解析失败" in sc["aborted_hint"] and "brand_new_event" in sc["aborted_hint"]
+    assert rc == 0 and "brand_new_event" in sc["aborted_hint"]
+    assert "云端 events 表 vfy-events 里的事件流记录解析失败：" in sc["aborted_hint"]
+    assert "重新执行" not in sc["aborted_hint"]  # 违约行重新执行仍是同一结果，原因句不这样说
 
 
 def test_sync_run_writes_the_event_stream_db_unless_no_report(tmp_path, monkeypatch, capsys):
@@ -5226,7 +5393,7 @@ def test_explain_cloud_reads_the_whole_definition_and_lists_a_job_the_ending_wri
     events = _CloudEvents(monkeypatch, {})
     rc = m.main(["explain", "r", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
     doc = json.loads(capsys.readouterr().out)
-    assert rc == 0 and stores[0].reads == ["header", "definition", "state"] and events.asked == [["b"]]
+    assert rc == 0 and stores[0].reads == ["header", "definition", "state"] and events.asked == events.reads == [["b"]]
     assert [sc["scope_id"] for sc in doc["scopes"]] == ["a", "b"]
     b = doc["scopes"][1]
     assert (b["status"], b["message"], b["engine"], b["has_step_records"]) == ("aborted", "执行它的进程已退出", "novaact", False)

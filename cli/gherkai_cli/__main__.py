@@ -1049,9 +1049,11 @@ def _doctor_devices(target, add) -> None:
         items.append(f"{s.arn}（{'，'.join(facts)}）"
                      + (f"，控制台 {url}" if url else "")
                      + f"，停止命令 aws devicefarm stop-remote-access-session --region {_names.DEVICE_FARM_REGION} --arn {s.arn}"
-                     # profile 与云端 gherkai 命令同一判断（`_echoes_profile`）：取自环境变量的不回显。aws 命令在同一个终端里读到同一个
-                     # AWS_PROFILE，但只把它当缺省：终端里另设了访问密钥的环境变量时它用那份密钥；doctor 显式按这个 profile 建会话，不受影响
-                     + (f" --profile {shlex.quote(target.profile)}" if _echoes_profile(target) else ""))
+                     # profile 与云端 gherkai 命令同一判断（`CloudTarget.echoed_profile`）：取自环境变量的不回显。aws 命令在同一个终端里读到
+                     # 同一个 AWS_PROFILE，但只把它当缺省：终端里另设了访问密钥的环境变量时它用那份密钥；doctor 显式按这个 profile 建会话，
+                     # 不受影响。选项与值经 `compose.copyable_option` 拼出，值以连字符开头时 aws 同样要 `--profile=值` 的写法
+                     + (f" {compose.copyable_option('--profile', target.echoed_profile)}"
+                        if target.echoed_profile is not None else ""))
     add("backend", "devices.sessions", False,
         f"{len(sessions)} 个远程访问会话未结束（排队中的也计在内）。正在执行的 run 也有会话，停止前请确认没有 run 在使用它；没有 run 使用的会话"
         "会继续计费并占用设备，最长到 Device Farm 的 150 分钟上限。可在控制台查看，或用各条的停止命令停止（需要 "
@@ -1684,11 +1686,11 @@ def _record_not_written_message(e: BaseException, *, report_dir) -> str:
 
 def _settle_runs_cmd(run_id: "str | None" = None, *, report_dir) -> str:
     """打给使用方照抄执行的 `gherkai settle-runs` 整条命令：给出 run 标识时只处理那一个，不给时处理全部未结束的 run 并清理暂存目录；
-    拼法与 `_status_cmd` 相同（每个值都经 shlex.quote）。"""
+    拼法与 `_status_cmd` 相同（每个值都经 shell 转义，选项与值经 `compose.copyable_option` 拼出）。"""
     parts = ["gherkai", "settle-runs"]
     if run_id is not None:
         parts.append(shlex.quote(run_id))
-    parts += ["--report-dir", shlex.quote(str(report_dir))]
+    parts.append(compose.copyable_option("--report-dir", report_dir))
     return " ".join(parts)
 
 
@@ -2126,24 +2128,17 @@ def _reserved_report_prefix_message(args, reserved: str) -> str:
             f"它们，也不能落在它们之下。请换一个报告前缀（默认 {BUILTIN_DEFAULTS['report_dir']}）后重新执行。")
 
 
-def _echoes_profile(target: "compose.CloudTarget") -> bool:
-    """给使用者照抄的命令里带不带 profile 名（ADR 0041 决策六「照抄的云端命令」一条）：只回显使用者自己在命令行或项目配置文件里给过的，
-    取自环境变量或交给 SDK 缺省的不带，环境里的 profile 名不打到终端。按解析时记下的来源判断，不比较字符串；云端的 gherkai 命令与 doctor
-    给的 aws 命令都经这里。"""
-    return target.profile_source in (compose.ProfileSource.OPTION, compose.ProfileSource.CONFIG_FILE)
-
-
 def _cloud_locator(target: "compose.CloudTarget") -> list[str]:
     """照抄的云端 gherkai 命令里定位后端的一段（ADR 0041 决策六「照抄的云端命令」一条）：`--backend cloud --prefix P --region R`，
-    profile 由使用者给过时再带 `--profile NAME`（`_echoes_profile`）。P 与 R 都是这条命令解析之后的值，R 就是这条命令交给 SDK 的那一个，
-    照抄的命令因此落在同一个后端上；region 解析不出时没有可带的值，不带。每个值都经 shlex.quote。各条提示里的云端命令都由
-    `_status_cmd` 与 `_list_runs_cmd` 经这里拼出，判断只在这一处；`status` 另带的报告前缀由 `_status_cmd` 加上，不属于定位后端的这一段
-    （云端的 `list-runs` 不用报告前缀）。"""
-    parts = ["--backend", "cloud", "--prefix", shlex.quote(target.prefix)]
+    profile 由使用者给过时再带 `--profile NAME`（`CloudTarget.echoed_profile`）。P 与 R 都是这条命令解析之后的值，R 就是这条命令交给
+    SDK 的那一个，照抄的命令因此落在同一个后端上；region 解析不出时没有可带的值，不带。每一项经 `compose.copyable_option` 拼出：值经
+    shell 转义，以连字符开头的值写成 `--选项=值`。各条提示里的云端命令都由 `_status_cmd` 经这里拼出，判断只在这一处；`status` 另带的
+    报告前缀由 `_status_cmd` 加上，不属于定位后端的这一段。"""
+    parts = ["--backend", "cloud", compose.copyable_option("--prefix", target.prefix)]
     if target.region is not None:
-        parts += ["--region", shlex.quote(target.region)]
-    if _echoes_profile(target):
-        parts += ["--profile", shlex.quote(target.profile)]
+        parts.append(compose.copyable_option("--region", target.region))
+    if target.echoed_profile is not None:
+        parts.append(compose.copyable_option("--profile", target.echoed_profile))
     return parts
 
 
@@ -2153,25 +2148,22 @@ def _status_cmd(run_id: str, *, report_dir, cloud: "compose.CloudTarget | None" 
     指向，照抄的命令仍找到这个 run（ADR 0041 决策六「输出里的本机路径」）。云端另给这条命令解析出的云端目标，定位的一段由
     `_cloud_locator` 拼出，report_dir 是这条命令的报告前缀：status 据它给出报告的位置，等待中的 status --wait 另据它读判定明细、写报告，
     并与后端所用的前缀比对；不带时照抄的命令取的是执行它的地方的缺省或项目配置文件里的值（ADR 0041 决策六「照抄的云端命令」一条）。每个值都经
-    shlex.quote：路径带空格时不加引号就粘贴不了。"""
+    shell 转义（路径带空格时不加引号就粘贴不了），选项与值经 `compose.copyable_option` 拼出：云端的报告前缀是原样的值，以连字符开头时
+    写成 `--report-dir=值`，照抄的命令才解析得出它。"""
     parts = ["gherkai", "status", shlex.quote(run_id)]
     if cloud is not None:
         parts += _cloud_locator(cloud)
-    parts += ["--report-dir", shlex.quote(str(report_dir))]
+    parts.append(compose.copyable_option("--report-dir", report_dir))
     if wait:
         parts.append("--wait")
     return " ".join(parts)
 
 
-def _list_runs_cmd(*, report_dir=None, cloud: "compose.CloudTarget | None" = None) -> str:
-    """打给使用方照抄执行的 `gherkai list-runs` 整条命令：本机给 report_dir，云端给云端目标；拼法与 `_status_cmd` 相同（每个值都经
-    shlex.quote）。用在提交结果不确定的说明里：run 可能已经建立而提交命令没有拿到它的标识，用它找回。"""
-    parts = ["gherkai", "list-runs"]
-    if report_dir is not None:
-        parts += ["--report-dir", shlex.quote(str(report_dir))]
-    if cloud is not None:
-        parts += _cloud_locator(cloud)
-    return " ".join(parts)
+def _list_runs_cmd(*, report_dir) -> str:
+    """打给使用方照抄执行的本机 `gherkai list-runs` 整条命令，带入口解析之后的报告目录；拼法与 `_status_cmd` 相同。用在本机 submit
+    等回报时被打断的说明里：run 可能已经建立而提交命令没有拿到它的标识，用它找回。云端 submit 被打断时已经有 run 标识，给的是按标识
+    查看的 `status`（`_cloud_submit_interrupted`）。"""
+    return " ".join(["gherkai", "list-runs", compose.copyable_option("--report-dir", report_dir)])
 
 
 def _cloud_skew_gate(target, *, requires_stamp: bool = False) -> "tuple[int | None, str | None]":
@@ -2301,31 +2293,34 @@ def _cloud_submit_interrupted(stage: str, run_id: "str | None", *, target: "comp
     `before`（还没有开始建 run）、`creating`（中断落在建 run 里面：建 run 是数次网络往返，记录可能已经写下、也可能没有）、
     `created`（建 run 已经返回）。`tunnel_lost`：带隧道、且守护进程没有确认收到 run 的标识——它的标准输入随中断关闭，它随之关闭会话。
     隧道那半句只说隧道已不再可用，不说原因与时刻：守护进程可能在中断之前已经退出，它关闭会话也可能在 submit 退出之后才完成。
-    给出的命令按这次提交解析出的云端目标定位（`_cloud_locator`），`status` 另带这次提交的报告前缀 `report_dir`。`creating` 与建 run
-    结果不确定（`_cloud_create_uncertain`）是同一种不确定，要靠照抄的命令查不到才能说明没有写入，命令之后的提醒同出自
-    `_reminder_without_profile`。"""
+    给出的命令是按 run 标识查看的 `status`（`_status_cmd`），按这次提交解析出的云端目标定位，另带这次提交的报告前缀 `report_dir`。
+    `creating` 与建 run 结果不确定（`_cloud_create_uncertain`）是同一种不确定，同一条命令、同一种结构：先查看，查不到这个 run 再重新
+    提交，命令之后的提醒同出自 `_reminder_without_profile`。这时 run 标识已知，`status` 按标识强一致地读运行态，查不到才说明没有写入；
+    `list-runs` 的清单来自最终一致的索引，又只列最近的若干条，清单里没有它不能说明没有写入（ADR 0035 决策 3「云端 `submit`」）。"""
     if stage == "before":
         return "已停止提交，没有建立 run。"
     if stage == "creating":
         tail = "隧道已不再可用，这个 run 如果已经写入，其中要访问被测应用的 job 会失败。" if tunnel_lost else ""
-        return (f"提交被中断。run {run_id} 可能已经写入云端，可以用 {_list_runs_cmd(cloud=target)} "
-                f"确认{_reminder_without_profile(target)}。{tail}")
+        return (f"提交被中断。run {run_id} 可能已经写入云端，请先用 {_status_cmd(run_id, cloud=target, report_dir=report_dir)} "
+                f"查看{_reminder_without_profile(target)}；查不到这个 run 再重新提交。{tail}")
     tail = "隧道已不再可用，这个 run 里要访问被测应用的 job 会失败。" if tunnel_lost else ""
     return f"run {run_id} 已经提交，提交命令随后被中断。{tail}查进度：{_status_cmd(run_id, cloud=target, report_dir=report_dir)}"
 
 
 # 照抄的云端命令里没有 profile 时（取自环境变量或交给 SDK 的缺省），run 可能已经写入的两句（建 run 结果不确定、中断落在建 run 中间）
-# 在命令之后另作的提醒：用哪份凭证随执行命令的终端里的环境变量而变（ADR 0041 决策六「照抄的云端命令」一条，ADR 0030 决定六「建 run 的
-# 次序与失败时留下的」一项）
-_PROFILE_FROM_TERMINAL_REMINDER = ("（命令里没有带 profile，所用的凭证随终端里的 AWS 环境变量（如 AWS_PROFILE）而变，"
-                                   "请在这些环境变量与这次提交时相同的终端里执行）")
+# 在命令之后另作的提醒。这时照抄的命令用哪份凭证取决于两处：执行它的终端里的 AWS 环境变量，与执行时读到的项目配置文件（它的 profile
+# 排在 SDK 缺省之前，文件按当前目录、`--config` 与 GHERKAI_CONFIG 选定），提醒点名这两处（ADR 0041 决策六「照抄的云端命令」一条，
+# ADR 0030 决定六「建 run 的次序与失败时留下的」一项）
+_PROFILE_FROM_TERMINAL_REMINDER = ("（命令里没有带 profile，所用的凭证取决于终端里的 AWS 环境变量（如 AWS_PROFILE）与执行时读到的"
+                                   "项目配置文件，请在环境变量与这次提交时相同的终端里、同一个项目目录下执行，提交时给过 --config 的"
+                                   "照样带上）")
 
 
 def _reminder_without_profile(target: "compose.CloudTarget") -> str:
     """run 可能已经写入、要靠照抄的命令查不到才能说明没有写入的两句（`_cloud_create_uncertain` 与 `_cloud_submit_interrupted` 的
-    `creating`）在命令之后的提醒：命令里没有 profile 时（`_echoes_profile` 为假）给出 `_PROFILE_FROM_TERMINAL_REMINDER`，带着 profile
-    时为空。两句经这里取，带不带提醒与命令里带不带 profile 是同一个判断。"""
-    return "" if _echoes_profile(target) else _PROFILE_FROM_TERMINAL_REMINDER
+    `creating`）在命令之后的提醒：命令里没有 profile 时（`CloudTarget.echoed_profile` 为 None）给出 `_PROFILE_FROM_TERMINAL_REMINDER`，
+    带着 profile 时为空。两句经这里取，带不带提醒与命令里带不带 profile 是同一个判断。"""
+    return "" if target.echoed_profile is not None else _PROFILE_FROM_TERMINAL_REMINDER
 
 
 def _cloud_create_uncertain(run_id: str, cause: "BaseException | None", *, target: "compose.CloudTarget", report_dir: str,
@@ -2334,9 +2329,10 @@ def _cloud_create_uncertain(run_id: str, cause: "BaseException | None", *, targe
     查不到再重新提交（ADR 0030 决定六「建 run 的次序与失败时留下的」一项）。没有建成的 run 没有运行状态记录，`status` 按标识查不到它。
 
     查看的命令与提交成功时给的同一条（`_status_cmd`），带这次提交的前缀、region 与报告前缀，profile 由使用者给过时也在命令里（ADR 0041
-    决策六「照抄的云端命令」一条）。「查不到」要能说明没有建成，查看就得落在这次提交写入的后端上：命令里没有 profile 时（`_echoes_profile`
-    为假：取自环境变量，或交给 SDK 的缺省），用哪份凭证随执行它的终端里的环境变量而变（profile 名、访问密钥），所以命令之后提醒在这些
-    环境变量与这次提交时相同的终端里执行（`_reminder_without_profile`，与中断落在建 run 中间时那一句共用），只说变量名，不说取值。
+    决策六「照抄的云端命令」一条）。「查不到」要能说明没有建成，查看就得落在这次提交写入的后端上：命令里没有 profile 时
+    （`CloudTarget.echoed_profile` 为 None：取自环境变量，或交给 SDK 的缺省），用哪份凭证取决于执行它的终端里的 AWS 环境变量（profile
+    名、访问密钥）与执行时读到的项目配置文件，所以命令之后提醒点名这两处（`_reminder_without_profile`，与中断落在建 run 中间时那一句
+    共用），只说变量名，不说取值。
     `tunneled`：带隧道，守护进程已随失败关闭，run 如果已经建成，其中要访问被测应用的 job 会失败。"""
     tail = "隧道已不再可用，这个 run 如果已经建成，其中要访问被测应用的 job 会失败。" if tunneled else ""
     return (f"submit --backend cloud 写入 run {run_id} 的运行状态记录时出错（{cause}），不确定这个 run 有没有建成。"
@@ -3586,10 +3582,18 @@ def _needs_recovery(jr) -> bool:
     return any((sc.id, st.index) not in recorded for sc in jr.job.scenarios for st in sc.steps)
 
 
-# 读到了事件流、其中却没有这个 job 的事件行时的原因。云端过了事件保留期的 job 不读事件（`_events_withheld`），所以这一句只对还在保留期
-# 之内的 job 给出，那时这个 job 的事件一条也没有过期，原因只能是 worker 没有发出任何事件
-_NO_EVENTS_FOR_SCOPE = "事件流里没有这个 job 的记录（worker 在发出任何事件之前就已退出或被中止）"
+# 读到了事件流、其中却没有这个 job 的事件行时的原因，只说读到的事实。云端过了事件保留期的 job 不读事件（`_events_withheld`），所以这一句
+# 只对还在保留期之内的 job 给出，那时这个 job 的事件一条也没有过期（前提见 `_events_withheld`）。认领在起 worker 之前，带认领时刻而没有
+# 事件的来路有两种：worker 没有启动（起 worker 失败，或认领之后、起 worker 之前执行它的一方就已退出），或启动之后没有发出任何事件
+_NO_EVENTS_FOR_SCOPE = "事件流里没有这个 job 的记录（worker 没有启动，或启动之后没有发出任何事件）"
 _CLAIM_UNREADABLE = "运行状态记录里这个 job 开始执行的时刻（claimed_at）缺失或读不出，无法确认事件流里它的记录是否完整"
+
+
+def _events_unparsable(e: Exception) -> str:
+    """事件流里的记录解析不出（worker 违约行）时的原因句。读取时解析不出与归约时的字段形态错误同属一类、都用这一句：本机读取时与两个
+    后端归约时就是这一句，云端读取时另在句首点名 events 表。不带重新执行 explain：记录本身不合协议，重新执行仍是同一结果（ADR 0042
+    决策七「explain 的用法」）。"""
+    return f"事件流记录解析失败：{e}"
 
 
 def _events_withheld(needing: "list[JobState]", events_retention_s: "float | None") -> "dict[str, str]":
@@ -3600,6 +3604,10 @@ def _events_withheld(needing: "list[JobState]", events_retention_s: "float | Non
     它的事件一条也没有过期，读到的是全的；不早于这个时刻，读到的可能只剩一部分，按它补会把被删的 step 显示成没有执行过、把开过的会话
     说成没有开过。所以补取只在事件还全的时候做：过了保留期的 job 不补取；认领时刻缺失或读不出时无法确认，同样不补取。两类要补取的 job
     都按这一条：没有判定明细的 job 因此 step、会话与计量都不补，有判定明细的 job 只是不补 step，会话与计量照旧取自明细。
+
+    判断只取读事件之前的这一次时钟读数，读完不再判断。前提：认领之后要发出启动请求、task 启动之后 worker 才写第一条事件，而一次读取
+    只有几秒，所以执行 explain 的机器与云端的时钟一致时，恰好在读取期间跨过「认领时刻加保留期」的那一次查看读到的仍是全的；两边的时钟
+    相差超过这段间隔时不在此列。
 
     `needing` 是要补取的各 job 在运行态里的条目（认领时刻取自这里）。`events_retention_s` 是事件保留期，现在的时刻取执行 explain 的这台
     机器的时钟（`compose.now`）；为 None 表示事件不过期（本机事件库），没有这个判断。"""
@@ -3627,15 +3635,18 @@ def _events_withheld(needing: "list[JobState]", events_retention_s: "float | Non
 def _explain_recover(results, recover, *, states: "Mapping[str, JobState]", unclaimed: "frozenset[str]",
                      claimed_without: "frozenset[str]", events_retention_s: "float | None"):
     """对需要补取的 job 读事件流（一次读齐全部需要的 scope），归约出判定真值里没有的 scenario 的 step 记录与会话记录（ADR 0042 决策七）。
-    要补取的有两类：被中止或出错、骨架里仍有无记录 step 的 job（`_needs_recovery`）；起过 worker 却没有判定明细的 job（`claimed_without`，
+    要补取的有两类：被中止或出错、骨架里仍有无记录 step 的 job（`_needs_recovery`）；认领过却没有判定明细的 job（`claimed_without`，
     取它的会话记录，不论还有没有无记录的 step）。运行态里没有认领时刻的 job（`unclaimed`：由结束写记 skipped 的，与运行定义不可用时由
     pending 记 error 的）没有启动过 worker，不补取（ADR 0042 决策四「记录缺口的两种情形」条），也就没有补取失败的提示。
 
     读事件之前先按事件保留期筛（`_events_withheld`，`states` 是运行态里各 job 的条目）：筛掉的 job 不进读取的 scope 清单、直接给出
     原因，余下的一个都没有时不读事件。recover(scope_ids) → (records | None, 原因)：读不到时给出产品语言的原因；读到了则每个 job 各自
-    经 project.recover_from_events 投影（判据是判定真值里没有的 scenario；会话记录出自同一次归约）。事件流里一条该 job 的事件都没有时
-    同样算补取失败，不能让它与「本来就没执行」混成同一种无提示。返回 (recovered, errors)：recovered 按 scope_id 给 `RecoveredScope`，
-    errors 按 scope_id 给原因，由 explain_to_dict 落到该 scope 的 aborted_hint。
+    经 project.recover_from_events 投影（判据是判定真值里没有的 scenario；会话记录出自同一次归约）。读事件是这次查看里的一次读取：
+    读取这一步失败（查询中途失败，或读取时某条记录解析不出）时，这次要补取的各 job 都按补取失败给同一句原因，不保留先读全的那几个
+    job（补到哪些取决于查询的次序，而读不到是整张表或整个库层面的事，ADR 0042 决策七「explain 的用法」）；归约时的字段形态错误只记在
+    那个 job，其余 job 照常补取。事件流里一条该 job 的事件都没有时同样算补取失败，不能让它与「本来就没执行」混成同一种无提示。返回
+    (recovered, errors)：recovered 按 scope_id 给 `RecoveredScope`，errors 按 scope_id 给原因，由 explain_to_dict 落到该 scope 的
+    aborted_hint。
     """
     from gherkai_core.project import recover_from_events
     needing = [jr for jr in results if jr.scope_id not in unclaimed
@@ -3657,14 +3668,14 @@ def _explain_recover(results, recover, *, states: "Mapping[str, JobState]", uncl
             continue
         try:
             recovered[jr.scope_id] = recover_from_events(jr.job, mine, recorded={sr.scenario_id for sr in jr.scenarios})
-        except Exception as e:  # 归约时的形态错误（worker 违约的字段值，如计量不是数字）：与读取失败同一口径，只落原因
-            errors[jr.scope_id] = f"事件流记录解析失败：{e}"
+        except Exception as e:  # 归约时的形态错误（worker 违约的字段值，如计量不是数字）：只落这个 job 的原因，与读取时解析不出同一类的一句
+            errors[jr.scope_id] = _events_unparsable(e)
     return recovered, errors
 
 
 def _explain_session_views(results, *, without_detail: "frozenset[str]", claimed_without: "frozenset[str]",
                            recovered) -> "tuple[list, dict]":
-    """给起过 worker 却没有判定明细的 job 填上会话记录与设备计量（ADR 0042 决策四「JSON 形态」、决策七），并给出每个 job 的会话来源。
+    """给认领过却没有判定明细的 job 填上会话记录与设备计量（ADR 0042 决策四「JSON 形态」、决策七），并给出每个 job 的会话来源。
 
     这些 job 执行中被结束写结束，开过的会话只记在事件流里（ADR 0051 决策 7）：补取到了（`recovered` 里有它）即取事件流里的会话
     记录，设备 job 由同一个计量函数算出两个计量键（`project.apply_device_metering`），会话里有未确认停止的，说明之后追加与终结函数
@@ -3704,8 +3715,8 @@ def _explain_emit(args, state, meta: RunMeta, result_store, *, backend: "_Backen
     0030 决定三），scenario、step、归因与说明仍取明细；没有点名的（由结束写结束）以 `meta` 里的 job 定义为骨架、状态与说明取运行态
     （`_explain_skeleton`），所以调用方要先读整份运行定义（`_explain_definition`）。
 
-    `recover(scope_ids)` 读这些 scope 的事件流记录（ADR 0042 决策七），只在有被中止、带无记录 step 的 job，或起过 worker 却没有判定
-    明细的 job 时才调。运行态里没有认领时刻的 job 没有启动过 worker：不补取，文本形态也不指去看 worker 日志。`events_retention_s` 是
+    `recover(scope_ids)` 读这些 scope 的事件流记录（ADR 0042 决策七），只在有被中止、带无记录 step 的 job，或认领过却没有判定明细的
+    job 时才调。运行态里没有认领时刻的 job 没有启动过 worker：不补取，文本形态也不指去看 worker 日志。`events_retention_s` 是
     这个后端的事件保留期（云端 events 表的 TTL；本机事件库不过期，为 None），据它在读事件之前筛掉过了保留期、事件可能已不全的 job
     （`_events_withheld`）。两个后端只在这两项上不同：读事件的方式与事件会不会过期，补取与会话、计量的判断都在这里。
 
@@ -3759,8 +3770,9 @@ def _explain_emit(args, state, meta: RunMeta, result_store, *, backend: "_Backen
     if not results and state.status not in TERMINAL_STATUSES:
         # run 未结束而还没有 job 结束：「没得渲染」不是错（已结束的 run 里每个 job 都已结束，不会走到这里）
         return _explain_empty(args, state, hint=not_landed)
-    # 没有启动过 worker 的 job：由结束写结束、运行态里没有认领时刻的（起 worker 之前先认领）。有判定明细的 job 一定由 worker 执行过。
-    # 起过 worker 却没有判定明细的 job（执行中被结束写结束）：它的会话只在事件流里，与 step 记录同一次补取（ADR 0042 决策七）
+    # 没有启动过 worker 的 job：由结束写结束、运行态里没有认领时刻的（起 worker 之前先认领）。有判定明细的 job 认领过。
+    # 认领过却没有判定明细的 job（执行中被结束写结束；认领之后、起 worker 之前执行它的一方就已退出的也在其中）：它开过的会话只在
+    # 事件流里，与 step 记录同一次补取（ADR 0042 决策七）
     without_detail = frozenset(js.scope_id for js in ended if js.result_id is None)
     claimed_without = frozenset(js.scope_id for js in ended if claimed_without_detail(js))
     unclaimed = without_detail - claimed_without
@@ -3859,13 +3871,18 @@ def _cmd_explain(args) -> int:
         _progress(_definition_missing_message(args.run_id, backend))
         return 2
     def recover(scope_ids):
+        # 补取是附加视图，读不到只落到 aborted_hint 的原因，不让 explain 失败。原因的分法与云端一支相同：读不到库（库文件损坏、
+        # 打不开、没有读权限，sqlite3 与文件系统的错误）时句末带上重新执行 explain；记录解析不出（worker 违约行，其余异常）时不带，
+        # 重新执行仍是同一结果（ADR 0042 决策七「explain 的用法」）
         try:
             log = compose.build_local_event_log(report_root, args.run_id)  # 打开即连库、建 schema：库文件损坏在这里就会抛
             if log is None:
                 return None, "本机没有这个 run 的事件流记录（由不落事件流的旧版本执行，或库文件已被删除）"
             return log.records(), None
-        except Exception as e:  # 库文件损坏、打不开、行解析失败：说清原因，不让 explain 失败
-            return None, f"事件流记录读取失败：{e}"
+        except (sqlite3.Error, OSError) as e:
+            return None, f"事件流记录读取失败：{e}。处理好原因之后重新执行 explain"
+        except Exception as e:
+            return None, _events_unparsable(e)
 
     return _explain_emit(
         args, state, meta, result_store, backend=backend, read_bytes=compose.read_resource, recover=recover,
@@ -3934,14 +3951,18 @@ def _explain_cloud(args) -> int:
     def recover(scope_ids):
         # 云端的事件流在 events 表：按 run 与需要补取的 scope 点查（dynamodb:Query）。表名按 --prefix 推导、与部署侧同一命名真源
         # （ADR 0033「命名：资源名由一个前缀推出」一节），explain 不另收 --events-table（同 submit，见解析器处的注）。补取是附加视图：缺权限、表不可达、
-        # 记录解析失败（worker 违约行）一律只归到 aborted_hint 的原因，与本机分支同一口径，不让 explain 因此失败
+        # 记录解析失败（worker 违约行）一律只归到 aborted_hint 的原因，与本机分支同一口径，不让 explain 因此失败。逐个 scope 的查询
+        # 中途失败时整次读取作废（`_explain_recover`）。原因的分法与本机一支相同：不可达或缺权限（botocore 的错误）时句末带上重新执行
+        # explain；记录解析不出（其余异常）时不带，重新执行仍得到同一结果
         try:
             log = compose.build_cloud_event_log(events_table=target.events_table, run_id=args.run_id, scope_ids=scope_ids,
                                                 region=target.region, profile=target.profile)
             return log.records(), None
         except Exception as e:
-            why = "不可达或缺读权限" if compose.is_botocore_error(e) else "记录读取或解析失败"
-            return None, f"云端事件流记录读取失败（events 表 {target.events_table} {why}）：{e}"
+            if compose.is_botocore_error(e):
+                return None, (f"云端事件流记录读取失败（events 表 {target.events_table} 不可达或缺读权限）：{e}。"
+                              "排除网络、凭证与权限问题之后重新执行 explain")
+            return None, f"云端 events 表 {target.events_table} 里的{_events_unparsable(e)}"
 
     from gherkai_core.adapters.event_log.ddb import EVENTS_TTL_S
 

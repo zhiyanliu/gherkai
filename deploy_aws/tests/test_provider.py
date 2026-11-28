@@ -1105,13 +1105,23 @@ def test_malformed_project_record_exits_2_and_names_the_parameter(cdk, df, verb,
     assert cdk.calls == [] and df.resolves == [] and df.verifies == []
 
 
-def test_malformed_project_record_command_carries_the_profile(cdk, df, monkeypatch, capsys):
-    """用了 --profile 时，查项目 ARN 的命令带同一个 --profile（与 doctor 的停止命令同一做法），照抄不会落到另一套凭证。"""
+@pytest.mark.parametrize(("options", "env", "shown"), [
+    (["--profile", "acme"], {}, " --profile acme"),
+    (["--profile=-qa"], {}, " --profile=-qa"),
+    ([], {"AWS_PROFILE": "env-prof"}, ""),
+], ids=["option", "option-leading-dash", "environment"])
+def test_malformed_project_record_command_carries_only_a_profile_the_user_gave(cdk, df, monkeypatch, capsys, options, env, shown):
+    """查项目 ARN 的命令里的 --profile 与 doctor 的停止会话命令同一个判断（ADR 0041 决策六「照抄的云端命令」一条）：用了 --profile
+    时带同一个，照抄不会落到另一套凭证；值以连字符开头时写成 `--profile=值`，aws 才把它当作这个选项的值；取自环境变量 AWS_PROFILE 时
+    不带，照抄的命令里没有取自环境的 profile 名。"""
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
     _stub_backend(monkeypatch, stack_exists=True, stored="default")
     df.stored = "not-an-arn"
-    assert Provider().diff(_parse("--vpc", "new", "--region", "us-east-1", "--prefix", "vfy-", "--profile", "acme")) == EXIT_PRECONDITION
+    assert Provider().diff(_parse("--vpc", "new", "--region", "us-east-1", "--prefix", "vfy-", *options)) == EXIT_PRECONDITION
     err = capsys.readouterr().err
-    assert f"aws devicefarm list-projects --region {names.DEVICE_FARM_REGION} --profile acme" in err
+    assert f"  aws devicefarm list-projects --region {names.DEVICE_FARM_REGION}{shown}\n" in err
+    assert "env-prof" not in err
     assert cdk.calls == []
 
 
