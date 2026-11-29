@@ -7,10 +7,11 @@
 // engine_error）、交给探测与预热的会话状态查询、交给界面实现的输入上下文、句柄上下文恰为七个字段、界面快照的读取条件与采集结果、
 // 释放的两种模式与正常释放进行中升级为中断（含诊断文件上传在途时升级）、device-session.json 的内容、按 scope 分目录的产物落点与
 // reportRefs，以及会话事件的线上形状。部件的真实行为（Device Farm、WebdriverIO、Midscene）不在这里证明，由各块自己的测试与真机
-// 验收负责；例外有三处：「等到 RUNNING 期间会话已结束」的释放用例把会话块与终结块换成真实实现（Device Farm 仍是假的 API），核对
+// 验收负责；例外有四处：「等到 RUNNING 期间会话已结束」的释放用例把会话块与终结块换成真实实现（Device Farm 仍是假的 API），核对
 // 接缝透传执行前失败之后，释放阶段以会话块在等待时记下的确认收尾、不再查询这个会话；「预签名挂住」的用例同样换上真实的会话块与
 // 终结块，核对预签名阶段到期之后已建立的会话经释放停止并确认；安装包准备挂住的用例各有一份安装包存储换成真实实现，用凭据提供者
-// 永不返回的真实 S3 客户端构造（SDK 在等凭据时不响应中止信号）。文件末尾另验缺省装配（device/parts.mts）接上的是各块的真实实现，
+// 永不返回的真实 S3 客户端构造（SDK 在等凭据时不响应中止信号）；「会话事件没能写出」的主流程用例经 runScope 的四个出口执行，
+// 会话块与终结块是真实实现，核对事件写失败时照常释放、退出码为 1、device-session.json 的 release_failed 只记释放本身。文件末尾另验缺省装配（device/parts.mts）接上的是各块的真实实现，
 // 以及接缝模块的静态加载闭包带到三项设备依赖。
 import { afterEach, test } from "node:test";
 import assert from "node:assert";
@@ -47,6 +48,7 @@ import {
   attachClassification, readClassification, type ScopeTermination, type SurfaceDeps, type TargetSurface,
 } from "../worker/surface.mjs";
 import { scenarioKey } from "../worker/evidence.mjs";
+import { runScope } from "../worker/run-scope.mjs";
 import { DeterministicAssertion, match, selectHandler, type SelectedHandler, type WebdriverCtx } from "../worker/deterministic.mjs";
 import "../worker/deterministic.steps.mjs";
 import type { Job } from "../lib/job-source.mjs";
@@ -135,7 +137,7 @@ function harness(opts: HarnessOptions = {}) {
   const appStates = [...(opts.appStates ?? [])];
   const processListeners = new Map<string, (r: unknown) => void>();
   const finalizations: { mode: string; hooks: FinalizeHooks }[] = [];
-  let finalizeResult = { releaseFailed: false };
+  let finalizeResult = { releaseFailed: false, sessionEventLost: false };
   let guardOutcome: WindowOutcome | null = null;
   const guardDriver = { guarded: true } as unknown as Browser;
   const execDriver = {
@@ -353,7 +355,7 @@ function harness(opts: HarnessOptions = {}) {
     get finalizationRequests() { return finalizationRequests; },
     setStatus(s: string | null) { status = s; },
     setGuardOutcome(o: WindowOutcome | null) { guardOutcome = o; },
-    setFinalizeResult(r: { releaseFailed: boolean }) { finalizeResult = r; },
+    setFinalizeResult(r: { releaseFailed: boolean; sessionEventLost: boolean }) { finalizeResult = r; },
   };
 }
 
@@ -1562,13 +1564,162 @@ test("执行前失败在 Appium 会话建成之前：正常释放不给 deleteSe
   const h = harness({ connectOutcomes: [{ kind: "terminated", termination: { errorType: "precheck_failed", message: "x" } }] });
   const r = await h.surface.acquire();
   assert.equal(r.ready, false);
-  h.setFinalizeResult({ releaseFailed: true });
+  h.setFinalizeResult({ releaseFailed: true, sessionEventLost: false });
   const out = await h.surface.release("normal");
   assert.equal(out.releaseFailed, true);
   assert.equal(h.finalizations[0].hooks.deleteAppiumSession, null);
   const doc = JSON.parse(fs.readFileSync(path.join(h.deviceDir!, DEVICE_SESSION_FILE), "utf-8"));
   assert.deepEqual(doc.acquire_failure, { error_type: "precheck_failed", message: "x" });
   assert.equal(doc.release_failed, true);
+});
+
+test("有会话事件没能写出：release 给出 releaseFailed（退出码 1），device-session.json 的 release_failed 只记释放本身", async () => {
+  const cases: [{ releaseFailed: boolean; sessionEventLost: boolean }, boolean][] = [
+    [{ releaseFailed: false, sessionEventLost: true }, true],
+    [{ releaseFailed: true, sessionEventLost: true }, true],
+    [{ releaseFailed: false, sessionEventLost: false }, false],
+  ];
+  for (const [result, exitFailed] of cases) {
+    const what = JSON.stringify(result);
+    for (const mode of ["normal", "interrupt"] as const) {
+      const h = harness();
+      await ready(h);
+      h.setFinalizeResult(result);
+      const out = await h.surface.release(mode);
+      assert.equal(out.releaseFailed, exitFailed, `${what} ${mode}`);
+      const doc = JSON.parse(fs.readFileSync(path.join(h.deviceDir!, DEVICE_SESSION_FILE), "utf-8"));
+      assert.equal(doc.release_failed, result.releaseFailed, `${what} ${mode}`);
+    }
+  }
+});
+
+// ---- 主流程：会话事件没能写出（runScope 的四个出口，真实的会话块与终结块）----
+
+type ScopeExit = "normal" | "termination" | "warmup" | "signal";
+
+/** 经 runScope 与设备接缝执行一个 scope：会话块与终结块是真实实现（Device Farm 是假的 API），其余部件是假的。failTypes 里的事件类型
+ *  写出时抛出（模拟事件库写入失败），其余事件照常写出。exit 选 runScope 的出口：正常收尾、scope 终止（Appium 建连给出执行前
+ *  失败）、会话预热失败、停止信号（第一个 AI 动作执行时到达）。 */
+async function runScopeWithRealSessions(failTypes: readonly string[], exit: ScopeExit) {
+  const stored: Record<string, unknown>[] = [];
+  const failed: string[] = [];
+  const logs: string[] = [];
+  const farm: string[] = [];
+  let stopped = false;
+  const api: DeviceFarmApi = {
+    async listDevices() {
+      return { devices: [{
+        arn: "arn:aws:devicefarm:us-west-2::device:PIXEL", os: "14.0", platform: "ANDROID", formFactor: "PHONE",
+        remoteAccessEnabled: true, fleetType: "PUBLIC", availability: "HIGHLY_AVAILABLE", model: "Pixel 8",
+      }] };
+    },
+    async createRemoteAccessSession(input) { farm.push("create"); return { arn: ARN1, name: input.name, status: "PENDING" }; },
+    async getRemoteAccessSession(arn) {
+      farm.push("get");
+      return { arn, status: stopped ? "STOPPING" : "RUNNING", endpoints: { remoteDriverEndpoint: ENDPOINT } };
+    },
+    async stopRemoteAccessSession(arn) { farm.push("stop"); stopped = true; return { arn, status: "STOPPING" }; },
+    async listRemoteAccessSessions() { farm.push("listSessions"); return { remoteAccessSessions: [] }; },
+  };
+  let onSignal: (() => void) | undefined;
+  const appiumSession = {
+    exec: { activateApp: async () => {}, terminateApp: async () => {}, queryAppState: async () => APP_STATE.FOREGROUND },
+    automationName: "UiAutomator2", platformVersion: "14", context: "NATIVE_APP",
+    async currentContext() { return this.context; },
+    async switchToNative() { this.context = "NATIVE_APP"; },
+    async probeScreenshot() {},
+    async pageSource() { return "<hierarchy/>"; },
+    async readWebAddress() { return { url: "https://shop.example/" }; },
+    async withWebContext<T>(_d: Browser, fn: () => Promise<T> | T) { return fn(); },
+    async openUrl() {},
+    async deleteSession() {},
+  };
+  const parts = (e: DevicePartsEnv): DeviceParts => {
+    const sessions = createDeviceFarmSessions(e, { api, runId: "run-1" });
+    return {
+      sessions,
+      finalizer: createDeviceFinalizer(sessions),
+      appium: {
+        async connect() {
+          return exit === "termination"
+            ? { kind: "terminated", termination: { errorType: "precheck_failed", message: "应用启动即退出" } }
+            : { kind: "connected", session: appiumSession as unknown as AppiumSession };
+        },
+      },
+      probe: {
+        async run() {
+          return { ok: true, value: {
+            webContext: "available", webContextCandidates: 1, inputContext: null, scale: 1, scaleSource: "fixed", appiumVersion: "2.11.5",
+          } };
+        },
+      },
+      adapters: { select() { return { async deepLink() {}, extractControls() { return { items: [], total: 0, truncated: false }; } }; } },
+      guards: { create() { return { driver: { guarded: true } as unknown as Browser, openWindow() {}, closeWindow() { return null; }, shutdown() {} }; } },
+      agents: {
+        create() {
+          return {
+            aiAct: async () => { if (exit === "signal") onSignal!(); },
+            aiBoolean: async () => true,
+            destroy: async () => {},
+          } as never;
+        },
+      },
+      warmup: { async run() { return exit === "warmup" ? { errorType: "precheck_failed", message: "预热地址打不开" } : null; } },
+      appStore: {
+        async head() { return { presence: "present", region: "us-west-2", redirected: false }; },
+        async presign() { return "https://s3.example/x"; },
+      },
+    };
+  };
+  const artifactRoot = fs.mkdtempSync(path.join(os.tmpdir(), "device-scope-"));
+  let exitCode: number | undefined;
+  const rc = await runScope({
+    ...makeJob({ device: "android", uiKind: "web" }, 600),
+    scenarios: [{ id: `${SCOPE_ID}:1`, name: "s", steps: [{ index: 0, keyword: "When", text: "点击登录" }] }],
+  } as never, {
+    emit: async (ev) => {
+      if (failTypes.includes(String(ev.type))) {
+        failed.push(String(ev.type));
+        throw Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+      }
+      stored.push(ev);
+    },
+    uploader: {
+      snapshotReport: async () => {}, drain: async () => true, pendingNoun: () => "证据截图", flushAndCleanup: async () => {},
+      toReportRef: async (p: string) => `s3://bucket/${path.basename(p)}`, refFor: (p: string) => `s3://bucket/${path.basename(p)}`,
+      enqueue: () => {}, snapshotLogs: async () => {},
+    } as never,
+    warmupUrl: exit === "warmup" ? "https://tunnel.example/.well-known/gherkai-tunnel-auth" : null,
+    createSurface: async (deps) => createDeviceSurface(
+      { ...deps, artifactRoot, log: (line: string) => { logs.push(line); }, agentOpts: { generateReport: false, persistExecutionDump: false } as never },
+      { parts, env: {}, processEvents: { on() {}, off() {} }, appTiming: { sleep: async () => {} } },
+    ),
+    installSignalHandler: (h) => { onSignal = h; },
+    exit: (code) => { exitCode = code; },
+  });
+  const docFile = path.join(artifactRoot, "device", scenarioKey(SCOPE_ID), DEVICE_SESSION_FILE);
+  const doc = JSON.parse(fs.readFileSync(docFile, "utf-8"));
+  return { rc, exitCode, stored, failed, logs, stops: farm.filter((f) => f === "stop").length, doc };
+}
+
+test("主流程：会话事件没能写出时四个出口都照常释放（Stop 恰一次）并以 1 退出，device-session.json 的 release_failed 只记释放本身；事件都写出时以 0 退出", async () => {
+  const cases: [string, string[]][] = [
+    ["none", []], ["opened", ["session_opened"]], ["closed", ["session_closed"]], ["both", ["session_opened", "session_closed"]],
+  ];
+  for (const exit of ["normal", "termination", "warmup", "signal"] as const) {
+    for (const [what, failTypes] of cases) {
+      const label = `${exit}/${what}`;
+      const r = await runScopeWithRealSessions(failTypes, exit);
+      assert.equal(r.stops, 1, label);
+      assert.deepEqual(r.failed, failTypes, label);
+      assert.equal(r.rc, failTypes.length > 0 ? 1 : 0, `${label}: ${r.logs.join("\n")}`);
+      if (exit === "signal") assert.equal(r.exitCode, r.rc, label);   // 停止信号的收尾序列以同一个退出码结束进程
+      assert.equal(r.doc.release_failed, false, label);
+      // 停止信号路径进入终结之后不发 scope_done（ADR 0051 决策 5 阶段 1），其余出口照发
+      assert.equal(r.stored.some((e) => e.type === "scope_done"), exit !== "signal", label);
+      assert.equal(r.logs.filter((l) => l.includes("未能发出")).length, failTypes.length, label);
+    }
+  }
 });
 
 test("进程级兜底只在 acquire 开始后注册，触发时请求进入终结，释放后摘除", async () => {

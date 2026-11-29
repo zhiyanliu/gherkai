@@ -1160,14 +1160,22 @@ def copyable_option(name: str, value: object) -> str:
     return f"{name}={quoted}" if text.startswith("-") else f"{name} {quoted}"
 
 
+def local_locator(report_dir) -> list[str]:
+    """照抄的本机 gherkai 命令里定位后端的一段：`--backend local --report-dir DIR`，DIR 是调用方传的解析之后的绝对路径（ADR 0041
+    决策六「照抄的本机命令」一条）。命令里不带后端时，后端由执行照抄命令时读到的
+    项目配置文件决定，它把后端设为 cloud 时照抄的命令就落到云端；带上之后照样落在本机。与命令行入口拼云端那一段的 `_cloud_locator`
+    对称；本机的 `status`、`list-runs`、`settle-runs` 都经这里拼出这一段，拼法只有一处。"""
+    return ["--backend", "local", copyable_option("--report-dir", report_dir)]
+
+
 def settle_runs_command(run_id: "str | None" = None, *, report_dir) -> str:
     """打给使用者照抄执行的本机 `gherkai settle-runs` 整条命令：给出 run 标识时只处理那一个，不给时处理全部未结束的 run 并清理暂存
-    目录。run 标识经 shell 转义，报告目录经 `copyable_option` 拼出（调用方传解析之后的绝对路径，ADR 0041 决策六）。命令行一侧的各条
-    说明与本机后台推进进程的日志都经这里拼出，拼法只有一处。"""
+    目录。run 标识经 shell 转义，后端与报告目录经 `local_locator` 拼出（调用方传解析之后的绝对路径，ADR 0041 决策六）。命令行一侧的
+    各条说明与本机后台推进进程的日志都经这里拼出，拼法只有一处。"""
     parts = ["gherkai", "settle-runs"]
     if run_id is not None:
         parts.append(shlex.quote(run_id))
-    parts.append(copyable_option("--report-dir", report_dir))
+    parts += local_locator(report_dir)
     return " ".join(parts)
 
 

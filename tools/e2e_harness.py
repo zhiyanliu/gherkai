@@ -204,12 +204,12 @@ def run(engine: str, feature: str, votes: int, interrupt: str, run_id: str, grac
     step_started = step_done = scen_done = 0
     events_fd = os.fdopen(events_r, "r", encoding="utf-8")
     for line in events_fd:
-        line = line.strip()
-        if not line:
-            continue
+        line = line.removesuffix("\n")
         try:
             ev = json.loads(line)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as e:
+            # 产品在这样的一行处截断事件流、停掉这个 job（空行与只有空白的行同样）；这里只把它报出来、照常往下读
+            print(f"[harness] 事件行解析不出（产品会停掉这个 job、记为 error）：{e}: {line[:120]!r}", flush=True)
             continue
         events.append((time.monotonic() - t0, ev))
         et = ev.get("type")

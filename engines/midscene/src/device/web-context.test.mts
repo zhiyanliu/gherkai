@@ -242,7 +242,7 @@ function surfaceWith(webContext: ProbeConclusion["webContext"], execScript: Driv
       async status() { return "RUNNING"; },
       async retire() {},
     },
-    finalizer: { async finalize() { return { releaseFailed: false }; } },
+    finalizer: { async finalize() { return { releaseFailed: false, sessionEventLost: false }; } },
     appium: { async connect() { return { kind: "connected", session: appium }; } },
     probe: { async run() { return { ok: true, value: conclusion }; } },
     adapters: {

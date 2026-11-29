@@ -23,7 +23,7 @@
 失败或超时时把整批重投、重试用尽即丢弃，同一个 run 的记录落在同一分片、按序投递（`_each_run` 靠抛出换来的重试建立在这上面，
 ADR 0033 资源清单 13.）；两条过滤在真实的流上放过哪些写（ADR 0054 实测项 21）；按期望状态列 task 时刚启动与刚停止的 task 列不列
 得出、StopTask 对正在停止与已停止的 task 的返回（ADR 0054 实测项 27）；送达的事件的键集恰为载荷分类认的那几个：流映射送达的事件
-顶层只有 `Records`，Scheduler 把 Input 原样作为事件送达、不另加键（前提与不成立时的后果见 ADR 0034「推进器与触发源」第 2 条）；
+顶层只有 `Records`，Scheduler 把 Input 文本解析成的 JSON 作为事件送达、不另加键，投递时替换文本里的四个上下文关键字（写入时 `<` 转义，见 `_input_text`；前提与不成立时的后果见 ADR 0034「推进器与触发源」第 2 条）；
 执行角色没有桶的列举权限时，取不存在的 jobs 对象得到的是拒绝访问而不是「键不存在」（ADR 0033 资源清单 10.）；定时触发的调用失败之后由谁重试、重试几次，失败之后触发是否仍按完成之后删除（ADR 0054 实测项
 26）；Scheduler 对贴近当下的时刻的处理（建触发之前先比墙钟，已过的不建，见 `_arm_run_timers`；比过之后到 CreateSchedule 之间那一刻
 仍可能被拒，按建不成处理）；两次 run 级触发实际到达的时刻与先后（到达早于计划时刻时由共用的等待补足，`_wait_past`）；500 个 job 的
@@ -248,6 +248,19 @@ def _next_whole_minute(at: _dt.datetime) -> _dt.datetime:
     return at.astimezone(_dt.timezone.utc).replace(second=0, microsecond=0) + _dt.timedelta(minutes=1)
 
 
+def _input_text(payload: dict) -> str:
+    """一次性定时触发的 Input 文本：载荷的 JSON，其中的 `<` 一律写成转义 `\\u003c`。
+
+    EventBridge Scheduler 投递时把 Input 文本里的 `<aws.scheduler.schedule-arn>`、`<aws.scheduler.scheduled-time>`、
+    `<aws.scheduler.execution-id>`、`<aws.scheduler.attempt-number>` 换成这次投递的值，字符串值之内的同样替换。job 到点停止的载荷带着
+    使用方的 scope 标识，它含这类文本时，送达的值不再是写入的值，kicker 按送达的值找不到这个 job、这一次不停它。JSON 文本里 `<` 只出现
+    在字符串之内，写成转义之后 Input 文本里没有 `<`，替换无从命中；Lambda 解析 JSON 得回原值，送达的载荷与写入的逐项相同（ADR 0034
+    「推进器与触发源」第 2 条）。"""
+    import json
+
+    return json.dumps(payload).replace("<", "\\u003c")
+
+
 class OneTimeSchedules:
     """两族一次性定时触发共用的建立（ADR 0033 资源清单 15.「表达式与目标」：建 schedule 的代码两类共用一处，差别只在调用方怎样处理
     建不成）。job 到点停止经 `EventBridgeTimeoutWatch`，run 的两次定时触发经 `_arm_run_timers`。
@@ -256,7 +269,7 @@ class OneTimeSchedules:
     `schedule/<group 名>/*` 同源推导，两侧硬契约），名字由调用方经命名真源给出、不带 prefix。表达式 `at(yyyy-mm-ddThh:mm:ss)`（UTC，
     带秒、截去小数秒，`_at_instant`）、FlexibleTimeWindow OFF、触发之后自动删除（ActionAfterCompletion=DELETE，IAM 需随附
     scheduler:DeleteSchedule），目标是 kicker 加执行角色（Scheduler 服务代入它调用 kicker，IaC 建），载荷由调用方给出、以键 run_id 带出
-    run 标识。RetryPolicy 不传、取 Scheduler 的缺省（至少投递一次，各处理幂等）。"""
+    run 标识，写进 Input 的文本由 `_input_text` 给出。RetryPolicy 不传、取 Scheduler 的缺省（至少投递一次，各处理幂等）。"""
 
     def __init__(self, scheduler_client, *, kicker_arn: str, role_arn: str, group_name: str) -> None:
         self._client = scheduler_client
@@ -267,8 +280,6 @@ class OneTimeSchedules:
     def create(self, name: str, at: _dt.datetime, payload: dict) -> bool:
         """建一次性触发：这一次建成返回 True；同名已存在（`ConflictException`）返回 False，视为已建——名字确定，重试与重复建都得到它。
         其余错误原样抛出，由调用方决定怎样处理建不成。"""
-        import json
-
         try:
             self._client.create_schedule(
                 Name=name,
@@ -276,7 +287,7 @@ class OneTimeSchedules:
                 ScheduleExpression=f"at({_at_instant(at).strftime('%Y-%m-%dT%H:%M:%S')})",
                 FlexibleTimeWindow={"Mode": "OFF"},
                 ActionAfterCompletion="DELETE",
-                Target={"Arn": self._kicker_arn, "RoleArn": self._role_arn, "Input": json.dumps(payload)},
+                Target={"Arn": self._kicker_arn, "RoleArn": self._role_arn, "Input": _input_text(payload)},
             )
         except self._client.exceptions.ConflictException:
             return False

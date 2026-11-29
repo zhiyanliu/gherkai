@@ -80,7 +80,7 @@ gherkai plan my_app.feature --expose-local http://localhost:3000
 
 因此：**用了 `--expose-local`，本机要保持开机联网直到 run 达终态**。隧道拓扑图上从边缘回到被测应用那一段全在你的机器这一侧，关机、断网或持有隧道的进程退出，隧道都随之断开，剩下的 scenario 会以导航失败告终。云端后端通常可以在提交后关机，用了 `--expose-local` 时不行，这是唯一的例外。本机提交的后台推进进程（或前台 `run` 的进程）中途退出时，隧道随之关闭，这个 run 不再往下执行：用 `settle-runs` 或 `status --wait` 把它记为已结束（见[运行测试与查看结果](./running-and-results.md)「结束停住的 run」），再重新提交或执行。
 
-提交后用 `gherkai status <run_id> --wait` 等到 run 达终态：这条命令会一直等到 run 结束再返回。本机后端用过非默认 `--report-dir` 时要带上同一个值，否则查不到这个 run；云端后端还要带 `--backend cloud --prefix <前缀>` 与同一个 `--region`。两个后端的定位参数都与 `submit` 时一致，照抄 `submit` 打出的那行提示即可：云端的那条已带上解析出来的 `--region` 与 `--report-dir`，你在命令行或 `gherkai.toml` 里给过的 `--profile` 也在其中；命令里没有 `--profile` 时（profile 取自环境变量 `AWS_PROFILE`，或都没有给），在环境变量与提交时相同的终端里、同一个项目目录下执行（提交时给过 `--config` 的照样带上）。
+提交后用 `gherkai status <run_id> --wait` 等到 run 达终态：这条命令会一直等到 run 结束再返回。本机后端用过非默认 `--report-dir` 时要带上同一个值，`gherkai.toml` 把后端设为 `cloud` 的项目里另带 `--backend local`，否则查不到这个 run；云端后端还要带 `--backend cloud --prefix <前缀>` 与同一个 `--region`。两个后端的定位参数都与 `submit` 时一致，照抄 `submit` 打出的那行提示即可：本机的那条带着 `--backend local` 与解析之后的 `--report-dir`，在 `gherkai.toml` 把后端设为 `cloud` 的项目目录里照抄也查本机；云端的那条已带上解析出来的 `--region` 与 `--report-dir`，你在命令行或 `gherkai.toml` 里给过的 `--profile` 也在其中；命令里没有 `--profile` 时（profile 取自环境变量 `AWS_PROFILE`，或都没有给），在环境变量与提交时相同的终端里、同一个项目目录下执行（提交时给过 `--config` 的照样带上）。
 
 ## 带 `--expose-local` 的 `submit` 怎样提交
 

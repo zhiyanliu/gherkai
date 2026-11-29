@@ -1460,7 +1460,8 @@ def _local_report_root(args) -> "Path | int":
     凡用本机报告目录的命令都经这一处取它，在第一次访问报告目录之前：`run`（生成记录时）与本机 `submit` 在前置检查里、判断报告目录
     所在的文件系统之前（`_check_report_dir_boundary`）；本机的 `status`（含 `--wait`）、`explain`、`list-runs`、`settle-runs` 在云端
     分支之后。云端后端（报告落点是键前缀）与 `run --no-report` 不经这里。解析只在这里做一次：各命令输出里的报告目录、run 目录与文件
-    位置，以及给使用者照抄的整条命令带的 `--report-dir`，都用这里的结果，不回显使用者原样给的写法（ADR 0041 决策六「输出里的本机路径」）。"""
+    位置，以及给使用者照抄的整条命令带的 `--report-dir`（与 `--backend local` 一起经 `compose.local_locator` 拼出），都用这里的结果，
+    不回显使用者原样给的写法（ADR 0041 决策六「输出里的本机路径」）。"""
     report_root = Path(args.report_dir).resolve()
     too_long = compose.report_dir_too_long(report_root)
     if too_long is not None:
@@ -2135,27 +2136,30 @@ def _cloud_locator(target: "compose.CloudTarget") -> list[str]:
 
 
 def _status_cmd(run_id: str, *, report_dir, cloud: "compose.CloudTarget | None" = None, wait: bool = False) -> str:
-    """打给使用方照抄执行的 `gherkai status` 整条命令（ADR 0042 决策四：提示里的命令要能原样执行）。两个后端都带 `--report-dir`，
-    所以它是必给的参数。本机给入口（`_local_report_root`）解析之后的绝对路径，不取使用者原样给的写法：换了工作目录、原来的符号链接改了
-    指向，照抄的命令仍找到这个 run（ADR 0041 决策六「输出里的本机路径」）。云端另给这条命令解析出的云端目标，定位的一段由
-    `_cloud_locator` 拼出，report_dir 是这条命令的报告前缀：status 据它给出报告的位置，等待中的 status --wait 另据它读判定明细、写报告，
-    并与后端所用的前缀比对；不带时照抄的命令取的是执行它的地方的缺省或项目配置文件里的值（ADR 0041 决策六「照抄的云端命令」一条）。每个值都经
-    shell 转义（路径带空格时不加引号就粘贴不了），选项与值经 `compose.copyable_option` 拼出：云端的报告前缀是原样的值，以连字符开头时
-    写成 `--report-dir=值`，照抄的命令才解析得出它。"""
+    """打给使用方照抄执行的 `gherkai status` 整条命令（ADR 0042 决策四：提示里的命令要能原样执行）。两个后端都带 `--backend` 与
+    `--report-dir`，所以 report_dir 是必给的参数。本机的定位一段由 `compose.local_locator` 拼出：`--backend local` 加上入口
+    （`_local_report_root`）解析之后的绝对路径，不取使用者原样给的写法：换了工作目录、原来的符号链接改了指向，照抄的命令仍找到这个
+    run（ADR 0041 决策六「输出里的本机路径」）；执行照抄命令的目录里的项目配置文件把后端设为 cloud，照抄的命令也照样落在本机。云端
+    另给这条命令解析出的云端目标，定位的一段由 `_cloud_locator` 拼出，report_dir 是这条命令的报告前缀：status 据它给出报告的位置，
+    等待中的 status --wait 另据它读判定明细、写报告，并与后端所用的前缀比对；不带时照抄的命令取的是执行它的地方的缺省或项目配置文件里
+    的值（ADR 0041 决策六「照抄的云端命令」一条）。每个值都经 shell 转义（路径带空格时不加引号就粘贴不了），选项与值经
+    `compose.copyable_option` 拼出：云端的报告前缀是原样的值，以连字符开头时写成 `--report-dir=值`，照抄的命令才解析得出它。"""
     parts = ["gherkai", "status", shlex.quote(run_id)]
     if cloud is not None:
         parts += _cloud_locator(cloud)
-    parts.append(compose.copyable_option("--report-dir", report_dir))
+        parts.append(compose.copyable_option("--report-dir", report_dir))
+    else:
+        parts += compose.local_locator(report_dir)
     if wait:
         parts.append("--wait")
     return " ".join(parts)
 
 
 def _list_runs_cmd(*, report_dir) -> str:
-    """打给使用方照抄执行的本机 `gherkai list-runs` 整条命令，带入口解析之后的报告目录；拼法与 `_status_cmd` 相同。用在本机 submit
-    等回报时被打断的说明里：run 可能已经建立而提交命令没有拿到它的标识，用它找回。云端 submit 被打断时已经有 run 标识，给的是按标识
-    查看的 `status`（`_cloud_submit_interrupted`）。"""
-    return " ".join(["gherkai", "list-runs", compose.copyable_option("--report-dir", report_dir)])
+    """打给使用方照抄执行的本机 `gherkai list-runs` 整条命令，带 `--backend local` 与入口解析之后的报告目录，这一段与本机的
+    `_status_cmd` 同经 `compose.local_locator` 拼出。用在本机 submit 等回报时被打断的说明里：run 可能已经建立而提交命令没有拿到它的
+    标识，用它找回。云端 submit 被打断时已经有 run 标识，给的是按标识查看的 `status`（`_cloud_submit_interrupted`）。"""
+    return " ".join(["gherkai", "list-runs", *compose.local_locator(report_dir)])
 
 
 def _cloud_skew_gate(target, *, requires_stamp: bool = False) -> "tuple[int | None, str | None]":
@@ -2307,13 +2311,13 @@ def _cloud_submit_interrupted(stage: str, run_id: "str | None", *, target: "comp
 _PROFILE_FROM_TERMINAL_REMINDER = ("（命令里没有带 profile，所用的凭证取决于终端里的 AWS 环境变量（如 AWS_PROFILE）与执行时读到的"
                                    "项目配置文件，请在环境变量与这次提交时相同的终端里、同一个项目目录下执行，提交时给过 --config 的"
                                    "照样带上）")
-# 同两句在提醒之后的「怎么办」：最后一次写的请求可能还在路上、稍后才在服务端生效，刚出错或刚中断时立刻查一次查不到，说明不了没有写入，
+# 同两句在提醒之后的「怎么办」：最后一次写的请求可能还在路上、稍后才在服务端生效，刚出错或刚中断时立刻查一次查不到还不足以重新提交，
 # 所以请使用者过几秒仍查不到再重新提交（ADR 0030 决定六「建 run 的次序与失败时留下的」一项）
 _RESUBMIT_IF_STILL_ABSENT = "过几秒仍查不到这个 run 再重新提交。"
 
 
 def _reminder_without_profile(target: "compose.CloudTarget") -> str:
-    """run 可能已经写入、要靠照抄的命令查不到才能说明没有写入的两句（`_cloud_create_uncertain` 与 `_cloud_submit_interrupted` 的
+    """run 可能已经写入、请使用者照抄命令查看、过几秒仍查不到再重新提交的两句（`_cloud_create_uncertain` 与 `_cloud_submit_interrupted` 的
     `creating`）在命令之后的提醒：命令里没有 profile 时（`CloudTarget.echoed_profile` 为 None）给出 `_PROFILE_FROM_TERMINAL_REMINDER`，
     带着 profile 时为空。两句经这里取，带不带提醒与命令里带不带 profile 是同一个判断。"""
     return "" if target.echoed_profile is not None else _PROFILE_FROM_TERMINAL_REMINDER
@@ -2323,10 +2327,10 @@ def _cloud_create_uncertain(run_id: str, cause: "BaseException | None", *, targe
                             tunneled: bool) -> str:
     """云端 submit 建 run 时写运行态那一步出错（`errors.RunCreationUncertain`）的一句：不确定 run 有没有建成，先按给出的标识查看，
     过几秒仍查不到再重新提交（`_RESUBMIT_IF_STILL_ABSENT`，ADR 0030 决定六「建 run 的次序与失败时留下的」一项）。没有建成的 run 没有
-    运行状态记录，`status` 按标识查不到它；最后一次写的请求可能稍后才生效，刚出错时立刻查一次查不到还说明不了没有建成。
+    运行状态记录，`status` 按标识查不到它；最后一次写的请求可能稍后才生效，刚出错时立刻查一次查不到还不足以重新提交。
 
     查看的命令与提交成功时给的同一条（`_status_cmd`），带这次提交的前缀、region 与报告前缀，profile 由使用者给过时也在命令里（ADR 0041
-    决策六「照抄的云端命令」一条）。「查不到」要能说明没有建成，查看就得落在这次提交写入的后端上：命令里没有 profile 时
+    决策六「照抄的云端命令」一条）。「过几秒仍查不到再重新提交」要成立，查看就得落在这次提交写入的后端上：命令里没有 profile 时
     （`CloudTarget.echoed_profile` 为 None：取自环境变量，或交给 SDK 的缺省），用哪份凭证取决于执行它的终端里的 AWS 环境变量（profile
     名、访问密钥）与执行时读到的项目配置文件，所以命令之后提醒点名这两处（`_reminder_without_profile`，与中断落在建 run 中间时那一句
     共用），只说变量名，不说取值。
@@ -2655,8 +2659,8 @@ class _Backend:
         return _CLOUD_WAIT_POLL_S if self.is_cloud else _LOCAL_WAIT_POLL_S
 
     def status_cmd(self, run_id: str, *, wait: bool = False) -> str:
-        """这个 run 的 `status` 整条命令（本机带 --report-dir，云端带 `_cloud_locator` 拼出的定位参数与这条命令的报告前缀）；`wait` 为真时
-        带 --wait。"""
+        """这个 run 的 `status` 整条命令（本机带 `compose.local_locator` 拼出的 --backend local 与报告目录，云端带 `_cloud_locator` 拼出的
+        定位参数与这条命令的报告前缀）；`wait` 为真时带 --wait。"""
         if self.is_cloud:
             return _status_cmd(run_id, cloud=self.cloud, report_dir=self.report_dir, wait=wait)
         return _status_cmd(run_id, report_dir=self.report_root, wait=wait)
@@ -3752,9 +3756,9 @@ def _explain_emit(args, state, meta: RunMeta, result_store, *, backend: "_Backen
     （存下之后终态没有写成、由结束写结束的 job 先前存下的）不读、不展示。被点名的那一份读不到时打一句说明、以退出码 2 结束：不在存放
     处或属于别的 job 是记录残缺，读取本身失败的说明按后端给出（`_Backend.detail_read_failure`），两个后端在这一处同样处理。
 
-    `wait_hint` 是各自的 `status --wait` 整条命令（local 用 --report-dir，cloud 用 `_cloud_locator` 拼出的定位参数与报告前缀），取法同
-    `_render_status`：本函数两路共用，定位信息只有调用方手里有（cloud 的前缀、region 与 profile 的来源已解析、不在 args 上），故必传、
-    不在此自算——「怎么办」给出的命令要能原样运行成功。
+    `wait_hint` 是各自的 `status --wait` 整条命令（local 用 `compose.local_locator` 拼出的定位参数，cloud 用 `_cloud_locator` 拼出的
+    定位参数与报告前缀），取法同 `_render_status`：本函数两路共用，定位信息只有调用方手里有（cloud 的前缀、region 与 profile 的来源
+    已解析、不在 args 上），故必传、不在此自算——「怎么办」给出的命令要能原样运行成功。
     """
     run_id = args.run_id
     not_landed = f"判定明细尚未落地，可先用 {wait_hint} 等到终态"

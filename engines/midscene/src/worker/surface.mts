@@ -168,8 +168,9 @@ export interface ReportRef {
   label?: string;
 }
 
-/** release 的结果。releaseFailed 为真表示有会话没能确认停止、或发过 attempted 事件（结果未知的建会话请求），即退出码 1 的依据
- *  （ADR 0051 决策 5）；reportRefs 是要并进 scope_done 的 scope 级产物链接（设备的 device-session.json，kind 为 device_session，
+/** release 的结果。releaseFailed 为真表示有会话没能确认停止、发过 attempted 事件（结果未知的建会话请求），或有会话事件没能写出
+ *  （core 由会话事件推出释放结果，事件缺了一侧它就看不到实际的处置），即退出码 1 的依据（ADR 0051 决策 5）；
+ *  reportRefs 是要并进 scope_done 的 scope 级产物链接（设备的 device-session.json，kind 为 device_session，
  *  ADR 0051 决策 8），桌面为空。 */
 export interface ReleaseOutcome {
   releaseFailed: boolean;

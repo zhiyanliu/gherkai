@@ -26,6 +26,11 @@
                        在坏行处停下：坏行与之后的行都不落库、不交给判定，活着的 worker 被停下
   WORKER_MODE=bad_bytes → 吐 scope_started 后，同一次写入里先一条合法的 scenario_started、再一行非 UTF-8 的字节，然后等 SIGTERM——
                        测读端逐行解码：同一块里排在坏字节之前的那一行照常交出
+  WORKER_MODE=blank_line / whitespace_line / nbsp_line → 吐 scope_started 后，同一次写入里先一行特别的东西（依次是空行、只有空格与
+                       制表符的行、JSON 之前带一个 U+00A0 的行），再一条合法的 scenario_started，然后等 SIGTERM——测读端把每一行都交给
+                       协议解析：这三种都解析不出，事件流在这一行截断
+  WORKER_MODE=padded_line → 吐 scope_started 后，同一次写入里先一条行首带两个空格、行尾是回车加换行的 scenario_started，再一条普通的，
+                       然后以 0 退出——测 JSON 允许的两侧空白被接受、落库的是发出的原文
   mode 也可以由 job 的 scope.name 以 "mode:<名>" 指定：同一个 engine 实例下的各个 job 由此使用不同的行为（需要多个 job 同时运行的 fail-fast 测试会用到）。
   WORKER_PID_FILE=<路径> → 启动时把自己的 pid 写进去（测试据此确认进程确已被回收）。
   WORKER_LOCK_DIR=<目录> → 启动时在 <目录>/<scope id>.lock 上持有一把 flock 直到进程结束（先在临时名上加锁再改名，文件一出现即已上锁）：
@@ -191,6 +196,18 @@ def main():
         valid = json.dumps({"type": "scenario_started", "scenarioId": job["scenarios"][0]["id"]}) + "\n"
         _events_out.buffer.write(valid.encode("utf-8") + b"\xff\xfe not utf-8\n")
         _events_out.flush()
+        _wait_for_stop()
+        return
+
+    if mode in ("blank_line", "whitespace_line", "nbsp_line", "padded_line"):
+        # 一次写入（绕过文本层直接写字节，行尾的回车才不被改写）：一行特别的东西，后面紧跟一条合法的 scenario_started
+        valid = json.dumps({"type": "scenario_started", "scenarioId": job["scenarios"][0]["id"]})
+        odd = {"blank_line": "\n", "whitespace_line": "   \t\n", "nbsp_line": "\u00a0" + valid + "\n",
+               "padded_line": "  " + valid + "\r\n"}[mode]
+        _events_out.buffer.write((odd + valid + "\n").encode("utf-8"))
+        _events_out.flush()
+        if mode == "padded_line":
+            return  # 这一种两行都解析得出：发完即以 0 退出，读端读到文件结束
         _wait_for_stop()
         return
 

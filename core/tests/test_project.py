@@ -776,6 +776,39 @@ def test_recover_from_events_hands_over_the_sessions_of_the_same_reduction():
     assert [x.name for x in unconfirmed_sessions(many.sessions)] == ["n-0", "n-2"]
 
 
+def test_a_close_without_its_open_takes_its_origin_from_the_close_record_itself():
+    """只读到关闭、没有读到开启的会话，来源由关闭记录自身推出（ADR 0051 决策 4、7；云端开启那一条没有写成时就是这种输入）：不带会话
+    标识的关闭只可能来自结果未知的创建尝试，按 attempted 登记，不计入缺计量、列在「结果未知的创建尝试」里，与读到了那一对的结果相同；
+    带标识的是确实存在的会话，按 created 登记，关闭带的占用时长照计，在不在未确认集里只看释放结果；不带标识的按 attempted 登记，
+    恒在未确认集里（三个 worker 都不发不带标识而已确认停止的关闭，真遇到时按保守的一边处理）。"""
+    from gherkai_core.model import SessionClosed, SessionOpened
+    from gherkai_core.project import append_release_hint, device_metering, unconfirmed_sessions
+
+    job = _device_job("d")
+    attempt_open = _ev("d", 1, SessionOpened(scope_id="d", name="n-1", origin="attempted"), 1.0)
+    attempt_close = _ev("d", 2, SessionClosed(scope_id="d", name="n-1", release="unconfirmed"), 2.0)
+
+    def view(recs):
+        sessions = recover_from_events(job, recs, recorded=set()).sessions
+        return ([(x.session_id, x.name, x.origin, x.release) for x in sessions], device_metering(sessions),
+                [x.name for x in unconfirmed_sessions(sessions)], append_release_hint(None, sessions, job=job))
+
+    only_close = view([attempt_close])
+    assert only_close[0] == [(None, "n-1", "attempted", "unconfirmed")]
+    assert only_close[1] == (0.0, 0) and only_close[2] == ["n-1"]
+    assert "结果未知的创建尝试：n-1" in only_close[3] and "未确认停止的会话" not in only_close[3]
+    assert only_close == view([attempt_open, attempt_close])  # 与那一对都读到时逐项相同
+
+    existed = _ev("d", 1, SessionClosed(scope_id="d", name="n-2", release="confirmed", session_id="arn:2", observed_s=42.0), 1.0)
+    assert view([existed]) == ([("arn:2", "n-2", "created", "confirmed")], (42.0, 0), [], None)
+    left_open = _ev("d", 1, SessionClosed(scope_id="d", name="n-3", release="unconfirmed", session_id="arn:3"), 1.0)
+    got = view([left_open])
+    assert got[0] == [("arn:3", "n-3", "created", "unconfirmed")] and got[1] == (0.0, 1)
+    assert "未确认停止的会话：n-3" in got[3]
+    odd = _ev("d", 1, SessionClosed(scope_id="d", name="n-4", release="confirmed"), 1.0)  # 不带标识却已确认停止
+    assert view([odd])[:3] == ([(None, "n-4", "attempted", "confirmed")], (0.0, 0), ["n-4"])
+
+
 def test_recover_from_events_reduces_each_event_record_exactly_once(monkeypatch):
     """step 记录与会话记录出自同一份归约（ADR 0042 决策七第 2 条：会话不另写一份归约）：每条事件记录恰好进 `reduce_event` 一次，一条
     不漏、不重，退出记录不进归约。归约是确定性的，忠实的第二遍得出的值完全相同，按值比较照不出，所以数进入归约的事件。"""

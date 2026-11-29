@@ -821,15 +821,20 @@ def test_cloud_submit_progress_command_with_a_leading_dash_profile_from_the_conf
     assert (ns.run_id, ns.prefix, ns.region, ns.profile, ns.report_dir) == (_FIXED_RUN_ID, "gherkai-", "us-east-1", "-qa", "reports")
 
 
-def test_local_copyable_commands_parse_back_to_the_same_report_dir():
-    """本机的照抄命令（status、list-runs、settle-runs）经同一处拼出选项与值，交回命令行解析器还原出同一个报告目录。"""
+def _local_copyable_commands(root) -> "list[str]":
+    """产品给出的每一种本机照抄命令：`status`（带与不带 `--wait`）、`list-runs`、`settle-runs`（带与不带 run 标识）。"""
+    return [m._status_cmd("r1", report_dir=root), m._status_cmd("r1", report_dir=root, wait=True),
+            m._list_runs_cmd(report_dir=root),
+            m.compose.settle_runs_command("r1", report_dir=root), m.compose.settle_runs_command(report_dir=root)]
+
+
+def test_local_copyable_commands_parse_back_to_the_local_backend_and_the_same_report_dir():
+    """本机的照抄命令（status、list-runs、settle-runs）经同一处拼出定位的一段，交回命令行解析器还原出本机后端与同一个报告目录。"""
     root = Path("/r/my reports")
-    for command, expected in ((m._status_cmd("r1", report_dir=root), "status"),
-                              (m._list_runs_cmd(report_dir=root), "list-runs"),
-                              (m.compose.settle_runs_command("r1", report_dir=root), "settle-runs"),
-                              (m.compose.settle_runs_command(report_dir=root), "settle-runs")):
+    for command, expected in zip(_local_copyable_commands(root),
+                                 ("status", "status", "list-runs", "settle-runs", "settle-runs")):
         ns = _parse_copied(command)
-        assert (ns.command, ns.report_dir) == (expected, str(root)), command
+        assert (ns.command, ns.backend, ns.report_dir) == (expected, "local", str(root)), command
 
 
 def test_copyable_options_are_assembled_only_by_the_shared_helper():
@@ -871,26 +876,56 @@ def test_cloud_submit_interrupted_commands_carry_the_locator_and_the_report_pref
         f"run r1 已经提交，提交命令随后被中断。查进度：{status}")
 
 
-def test_local_copyable_commands_carry_only_the_report_dir(monkeypatch):
-    """本机后端的照抄命令不变：只带解析之后的报告目录，不带 region 与 profile，环境里设了它们也一样。"""
+def test_local_copyable_commands_carry_the_local_backend_and_the_report_dir(monkeypatch):
+    """本机后端的照抄命令带 `--backend local` 与解析之后的报告目录（ADR 0041 决策六「照抄的本机命令」一条），不带
+    region 与 profile，环境里设了它们也一样。"""
     monkeypatch.setenv("AWS_REGION", "eu-west-1")
     monkeypatch.setenv("AWS_PROFILE", "env prof")
     root = Path("/r/my reports")
     backend = m._Backend(report_root=root)
-    assert backend.status_cmd("r1") == "gherkai status r1 --report-dir '/r/my reports'"
-    assert backend.status_cmd("r1", wait=True) == "gherkai status r1 --report-dir '/r/my reports' --wait"
-    assert m._list_runs_cmd(report_dir=root) == "gherkai list-runs --report-dir '/r/my reports'"
+    assert backend.status_cmd("r1") == "gherkai status r1 --backend local --report-dir '/r/my reports'"
+    assert backend.status_cmd("r1", wait=True) == "gherkai status r1 --backend local --report-dir '/r/my reports' --wait"
+    assert m._list_runs_cmd(report_dir=root) == "gherkai list-runs --backend local --report-dir '/r/my reports'"
+    assert m.compose.settle_runs_command("r1", report_dir=root) == (
+        "gherkai settle-runs r1 --backend local --report-dir '/r/my reports'")
+    assert m.compose.settle_runs_command(report_dir=root) == "gherkai settle-runs --backend local --report-dir '/r/my reports'"
+
+
+def test_local_copyable_commands_stay_local_where_the_project_config_selects_the_cloud_backend(tmp_path, monkeypatch):
+    """执行照抄命令的目录里有把后端设为 cloud 的项目配置文件：产品给出的每一种本机照抄命令原样交回 `main`，走的都是本机分支，报告目录
+    是命令里的那一个（命令行选项优先于配置文件）。命令里不带 `--backend local` 时，后端取自这份配置文件，`status` 与 `settle-runs`
+    在云端报未找到 run，不带 run 标识的 `settle-runs` 在云端没有未结束的 run 时以 0 结束而本机的 run 仍停在执行中。各命令在选定后端
+    之后的第一步截住：云端一支是解析云端目标，本机一支是报告目录的入口检查。"""
+    import shlex
+
+    _isolate_project_config(tmp_path, monkeypatch)
+    (tmp_path / "gherkai.toml").write_text(
+        '[common]\nbackend = "cloud"\nreport-dir = "cloud-reports"\n[cloud]\nprefix = "stage-"\n', encoding="utf-8")
+    reports = (tmp_path / "my reports").resolve()
+    monkeypatch.setattr(m, "_cloud_target", lambda args: pytest.fail("照抄的本机命令落到了云端后端"))
+    reached: list = []
+
+    def local_report_root(args):
+        reached.append((args.backend, args.report_dir))
+        return 2
+
+    monkeypatch.setattr(m, "_local_report_root", local_report_root)
+    for command in _local_copyable_commands(reports):
+        reached.clear()
+        assert m.main(shlex.split(command)[1:]) == 2, command
+        assert reached == [("local", str(reports))], command
 
 
 def _command_literals_by_function() -> "set[tuple[str, str]]":
     """`__main__` 与 runtime 包各模块的源码里拼照抄命令的字面量，按所在的函数记成（函数名，哪一种）：字符串（docstring 除外）里出现的
-    命令开头 `gherkai status` / `gherkai list-runs` / `gherkai settle-runs` 与 `--backend cloud --prefix` 记为 "text"；列表或元组里
-    相邻的 "gherkai" 与子命令记为子命令名，相邻的 "--backend" 与 "cloud" 记为 "locator"。"""
+    命令开头 `gherkai status` / `gherkai list-runs` / `gherkai settle-runs`、`--backend cloud --prefix` 与 `--backend local`（后面不论接什么）
+    记为 "text"；列表或元组里相邻的 "gherkai" 与子命令记为子命令名，相邻的 "--backend" 与 "cloud" 记为 "cloud locator"，相邻的
+    "--backend" 与 "local" 记为 "local locator"。"""
     import ast
     import re
 
     sources = [Path(m.__file__), *sorted(Path(m.compose.__file__).parent.glob("*.py"))]
-    command_text = re.compile(r"gherkai (status|list-runs|settle-runs)\b|--backend cloud --prefix")
+    command_text = re.compile(r"gherkai (status|list-runs|settle-runs)\b|--backend cloud --prefix|--backend local\b")
     found: set = set()
 
     def visit(node, function: str) -> None:
@@ -905,7 +940,9 @@ def _command_literals_by_function() -> "set[tuple[str, str]]":
                 if first == "gherkai" and second in ("status", "list-runs", "settle-runs"):
                     found.add((function, second))
                 if (first, second) == ("--backend", "cloud"):
-                    found.add((function, "locator"))
+                    found.add((function, "cloud locator"))
+                if (first, second) == ("--backend", "local"):
+                    found.add((function, "local locator"))
         for child in ast.iter_child_nodes(node):
             visit(child, function)
 
@@ -920,13 +957,13 @@ def _command_literals_by_function() -> "set[tuple[str, str]]":
 
 def test_copyable_commands_are_assembled_only_by_the_shared_helpers():
     """照抄的 gherkai 命令只由 `_status_cmd`、`_list_runs_cmd` 与 `compose.settle_runs_command` 拼出，定位云端后端的一段只由
-    `_cloud_locator` 拼出（ADR 0041 决策六「照抄的云端命令」一条：判断只有一处，各条说明共用）。别处另写一份拼法，就可能与共用的这一处
-    对不上：漏带 region、profile 或报告前缀，值没有转义，而那条提示的用例用的值恰好照不出来。命令行入口之外，本机后台推进进程的日志
-    也给照抄的 settle-runs 命令，所以 runtime 包的源码一并查。唯一的例外是 run 给出云端后端时那一句，它给的是带占位的写法
-    （`<run_id>`），不是照抄即可执行的命令。"""
+    `_cloud_locator` 拼出，定位本机后端的一段（`--backend local` 与报告目录）只由 `compose.local_locator` 拼出（ADR 0041 决策六「照抄的
+    云端命令」一条：判断只有一处，各条说明共用）。别处另写一份拼法，就可能与共用的这一处对不上：漏带后端、region、profile 或报告前缀，
+    值没有转义，而那条提示的用例用的值恰好照不出来。命令行入口之外，本机后台推进进程的日志也给照抄的 settle-runs 命令，所以 runtime
+    包的源码一并查。唯一的例外是 run 给出云端后端时那一句，它给的是带占位的写法（`<run_id>`），不是照抄即可执行的命令。"""
     assert _command_literals_by_function() == {
         ("_status_cmd", "status"), ("_list_runs_cmd", "list-runs"), ("settle_runs_command", "settle-runs"),
-        ("_cloud_locator", "locator"), ("_run_cloud_backend_message", "text"),
+        ("_cloud_locator", "cloud locator"), ("local_locator", "local locator"), ("_run_cloud_backend_message", "text"),
     }
     import types
 

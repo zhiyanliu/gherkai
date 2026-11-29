@@ -5,7 +5,7 @@
 // 列举收到 5xx 照旧退避重发）与按名列举消除（扫到分页结束、同名的每个 ARN 都登记），获取期按名找回的会话在 session_opened 写出
 // 后随即按 Stop 规则停止（逐会话，不等同页其余会话的事件写完；与剩余分页并行，下一次 Create 等它处理完；本页事件写出期间预算中止
 // 即不再列举下一页），等到 RUNNING（就绪之前已结束即按会话丢失终止，并在登记里记下确认），查状态，换台时按同一 Stop 规则处理被
-// 替换的会话。另有一组用真的 DeviceFarmClient（网络层换成本地处理器）核对区域、单次尝试、每次调用都带中止信号，以及 Create 的
+// 替换的会话，session_opened 写失败时获取照常进行、登记记下有会话事件没能写出。另有一组用真的 DeviceFarmClient（网络层换成本地处理器）核对区域、单次尝试、每次调用都带中止信号，以及 Create 的
 // 响应体没读完、服务端返回 500 与网关返回 502 的失败归结果未知。会话年龄的后备由接缝按 createRequestedAt 计算
 // （device/surface.mts），这里只核对这个起点是发出 Create 的时刻。
 import { test } from "node:test";
@@ -174,10 +174,11 @@ function makeJob(request: { osVersion?: string; deviceArn?: string }, device: "a
   };
 }
 
-/** emitDelayMs 给出每条会话事件写出所需的虚拟时间（模拟写入变慢的事件出口），缺省为即时；at 记的是写完的时刻。 */
+/** emitDelayMs 给出每条会话事件写出所需的虚拟时间（模拟写入变慢的事件出口），缺省为即时；at 记的是写完的时刻。
+ *  emitFails 对其返回真的事件在写出时抛出（模拟事件库写入失败），不进 emitted。 */
 function setup(
   request: { osVersion?: string; deviceArn?: string } = { osVersion: "18" }, device: "android" | "ios" = "ios",
-  opts: { emitDelayMs?: (e: Record<string, unknown>) => number } = {},
+  opts: { emitDelayMs?: (e: Record<string, unknown>) => number; emitFails?: (e: Record<string, unknown>) => boolean } = {},
 ) {
   const clock = new FakeClock();
   const farm = new FakeFarm(clock);
@@ -189,6 +190,7 @@ function setup(
     events: sessionEventSink(SCOPE_ID, async (e) => {
       const delay = opts.emitDelayMs?.(e) ?? 0;
       if (delay > 0) await clock.timers.sleep(delay);
+      if (opts.emitFails?.(e)) throw connectionReset();
       emitted.push({ ...e, at: clock.t });
     }),
     processEnv: {},
@@ -646,6 +648,24 @@ test("获取期找回的孤儿会话：session_opened(discovered) 写出之后�
   // Get 与 Stop 接获取预算的信号：预算中止即随之中止
   h.budget.abort();
   for (const op of ["get", "stop"]) assert.equal(h.farm.ops(op)[0].signal.aborted, true, op);
+});
+
+test("session_opened 写出失败不中断获取：Create 照常返回会话、找回的会话照常按 Stop 规则停止；登记记下有会话事件没能写出，日志写明退出码将为 1 与核对用的会话名", async () => {
+  for (const origin of ["created", "discovered"] as const) {
+    const h = orphanSetup({ emitFails: (e) => e.origin === origin });
+    assert.equal(h.block.registry.sessionEventLost, false, origin);
+    const got = await h.clock.run(h.block.create(CHOICE, h.budget));
+    assert.equal(got.ok && got.value.arn, "arn:session:2", origin);
+    assert.deepEqual(h.farm.ops("stop").map((c) => c.arg), ["arn:orphan"], origin);
+    assert.deepEqual(h.emitted.map((e) => e.origin), [origin === "created" ? "discovered" : "created"], origin);
+    assert.equal(h.block.registry.sessionEventLost, true, origin);
+    const name = origin === "created" ? encode(RUN_ID, SCOPE_ID, 2) : h.name1;
+    const lines = h.logs.filter((l) => l.includes("未能发出"));
+    assert.equal(lines.length, 1, `${origin}: ${h.logs.join("\n")}`);
+    for (const part of ["session_opened", "退出码将为 1", "设备控制台", name, "socket hang up"]) {
+      assert.ok(lines[0].includes(part), `${origin}: ${part} / ${lines[0]}`);
+    }
+  }
 });
 
 test("获取期找回的孤儿会话：session_opened 写出后即开始按 Stop 规则处理，与剩余分页并行——下一页延迟返回时，对首页会话的 Get / Stop 在它返回之前已发出，下一次 Create 等分页扫完才发出", async () => {

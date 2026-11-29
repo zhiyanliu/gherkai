@@ -1557,7 +1557,7 @@ def test_run_storage_failure_mid_run_gives_one_sentence_and_exits_nonzero(tmp_pa
     [run_dir] = [d for d in reports.iterdir() if d.is_dir()]
     run_id = run_dir.name
     assert f"run {run_id} 读写本机的运行记录失败，执行已停止，没有输出汇总：" in cap.err and "No space left on device" in cap.err
-    assert f"记录在 {run_dir.resolve()}" in cap.err and f"gherkai status {run_id} --report-dir {reports}" in cap.err
+    assert f"记录在 {run_dir.resolve()}" in cap.err and f"gherkai status {run_id} --backend local --report-dir {reports}" in cap.err
     assert "磁盘的剩余空间与读写权限" in cap.err and "然后重新执行" in cap.err and "不必重新执行" not in cap.err
     state = LocalRunStore(reports).load_run_state(run_id)
     assert state.status == Status.RUNNING and [(js.status, js.result_id) for js in state.jobs.values()] == [(Status.RUNNING, None)]
@@ -1684,7 +1684,7 @@ def test_run_read_back_failure_after_the_run_ended_takes_the_storage_failure_exi
     run_id = run_dir.name
     assert f"run {run_id} 已结束，结果已写进本机的运行记录，但读回运行记录失败，没有输出汇总，也没有生成报告：" in cap.err
     assert "No space left on device" in cap.err and f"记录在 {run_dir.resolve()}，已是这个 run 的最终状态" in cap.err
-    assert f"gherkai status {run_id} --report-dir {reports}" in cap.err and "不必重新执行" in cap.err
+    assert f"gherkai status {run_id} --backend local --report-dir {reports}" in cap.err and "不必重新执行" in cap.err
     assert "仍为 running" not in cap.err and "然后重新执行" not in cap.err
     assert real_read(LocalRunStore(reports), run_id).status == Status.PASSED
     assert not (run_dir / "index.html").exists()
@@ -3794,7 +3794,7 @@ def test_explain_exits_2_when_the_definition_is_missing_or_lacks_a_job_of_the_st
     meta_path.unlink()
     rc, out, err = _explain(capsys, root, run_id, "--json")
     assert (rc, out) == (2, "") and f"run {run_id} 的提交记录不存在，读不到它的 job 定义" in err
-    assert f"gherkai status {run_id} --report-dir {root}" in err
+    assert f"gherkai status {run_id} --backend local --report-dir {root}" in err
 
 
 def test_explain_skeleton_of_a_device_job_is_zero_only_when_it_never_started():
@@ -4808,7 +4808,7 @@ def test_explain_detached_run_without_job_files_exits_0_with_one_hint(tmp_path, 
     rc, out, err = _explain(capsys, root, run_id)
     # 建议命令要能原样运行成功：本机后端必带 --report-dir（默认 reports/ 与本用例的 tmp 根不同，不带即查不到）
     assert rc == 0 and out == "" and "判定明细尚未落地" in err
-    assert f"gherkai status {run_id} --report-dir {root} --wait" in err
+    assert f"gherkai status {run_id} --backend local --report-dir {root} --wait" in err
     rc, out, err = _explain(capsys, root, run_id, "--json")
     assert rc == 0 and err == ""
     doc = json.loads(out)
@@ -5403,7 +5403,7 @@ def test_background_advancer_exits_1_with_one_sentence_when_saving_the_detail_ke
     assert f"run {run_id} 读写本机的运行记录失败，后台推进已停止：" in log and "No space left on device" in log
     assert f"记录在 {(reports / run_id).resolve()}，出错时执行中的 job 在记录里仍为 running" in log
     assert ("请检查这个目录所在磁盘的剩余空间与读写权限，再用 "
-            f"gherkai settle-runs {run_id} --report-dir {reports} 把这个 run 记为已结束，然后重新提交。") in log
+            f"gherkai settle-runs {run_id} --backend local --report-dir {reports} 把这个 run 记为已结束，然后重新提交。") in log
     assert "读写本机的运行记录失败" not in cap.err  # 说明只进日志：提交进程的终端此时早已收到回报、退出
     _assert_left_running(reports, run_id)
 
@@ -5433,7 +5433,7 @@ def test_background_advancer_exits_1_with_one_sentence_when_the_record_breaks_wh
     assert returncode == 1 and "Traceback" not in log
     if damage == "events-db":
         assert f"run {run_id} 读写本机的运行记录失败，后台推进已停止：file is not a database。" in log
-        assert (f"再用 gherkai settle-runs {run_id} --report-dir {reports} 把这个 run 记为已结束，然后重新提交。") in log
+        assert (f"再用 gherkai settle-runs {run_id} --backend local --report-dir {reports} 把这个 run 记为已结束，然后重新提交。") in log
         from gherkai_core.adapters.run_store.local import LocalRunStore
 
         assert LocalRunStore(reports).load_run_state(run_id).status not in m.TERMINAL_STATUSES

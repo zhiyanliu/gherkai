@@ -220,19 +220,19 @@ def _read_events(
     随异常关闭，worker 之后写事件会碰上已断开的管道。
 
     按字节读、逐行解码：一行里的非 UTF-8 字节只让这一行解析不出，之前已到达的行照常处理（按文本读时解码以缓冲块为单位，同一块里
-    排在坏字节之前的行会随之丢失）。行以换行符分隔（ADR 0024 一行一个 JSON）。
+    排在坏字节之前的行会随之丢失）。行以换行符分隔（ADR 0024 一行一个 JSON）：只去掉行尾的那个换行符，其余文本原样交给协议解析、
+    原样落库，哪些空白可以出现在 JSON 两侧由解析一处决定，云端对 events 表里的事件体同样直接解析；空行与只有空白的行解析不出，
+    与别的坏行同一种处理。
     """
     reader_failed = False
     try:
         with os.fdopen(events_r, "rb") as events:
             for raw in events:
                 try:
-                    line = raw.decode("utf-8").strip()
-                    event = event_from_line(line) if line else None
-                except Exception as e:  # 解码失败、不是 JSON、字段不符合协议（ValueError、KeyError、TypeError 等）
+                    line = raw.decode("utf-8").removesuffix("\n")
+                    event = event_from_line(line)
+                except Exception as e:  # 解码失败、不是 JSON（空行与只有空白的行同属此类）、字段不符合协议（ValueError、KeyError、TypeError 等）
                     raise EventLineUnparseable(scope_id, e) from e
-                if event is None:
-                    continue  # 空行
                 if raw_sink is not None:
                     try:
                         raw_sink(line)  # 旁路落原始行（detached 的 launcher 与同步 run 的记录器），解析得出之后

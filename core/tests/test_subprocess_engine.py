@@ -9,6 +9,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 from gherkai_core.adapters.subprocess_engine import SubprocessEngine
 from gherkai_core.model import Job, RunMeta, RunResult, Scenario, ScopeDone, ScopeStarted, Status, Step, StepArgument
 from gherkai_core.persist import result_without_record
@@ -160,6 +162,31 @@ def test_a_line_that_is_not_utf8_fails_alone_and_the_line_before_it_is_still_del
     assert len(sunk) == 2
     assert isinstance(err, EventLineUnparseable) and isinstance(err.cause, UnicodeDecodeError)
     assert alive
+
+
+@pytest.mark.parametrize("mode", ["blank_line", "whitespace_line", "nbsp_line"])
+def test_a_line_of_nothing_but_whitespace_or_padded_with_non_json_whitespace_ends_the_event_stream(mode):
+    """空行、只有空白的行、JSON 之前带着不属于 JSON 空白的字符（U+00A0）的行，都原样交给协议解析、解析不出（ADR 0042 决策七第 1
+    条）：事件流在这一行截断，它与同一次写入里紧跟的合法事件都不落库、不交出，活着的 worker 由调用方停下。读端在解析之前自行去掉
+    两端空白时，前两种被跳过、第三种去掉空白之后落库，三种都不截断。"""
+    import json
+
+    from gherkai_core.errors import EventLineUnparseable
+
+    delivered, sunk, err, alive = _read_until_failure(mode)
+    assert delivered == ["scope_started"]
+    assert [json.loads(line)["type"] for line in sunk] == ["scope_started"]
+    assert isinstance(err, EventLineUnparseable) and isinstance(err.cause, json.JSONDecodeError)
+    assert alive
+
+
+def test_whitespace_that_json_allows_around_an_event_is_accepted_and_recorded_as_sent():
+    """JSON 允许出现在值两侧的空白（行首的空格、行尾的回车）由协议解析接受，读端不另作判断；落库的是 worker 发出的原文，只去掉
+    行尾的那个换行符（ADR 0042 决策七第 1 条「落的仍是原始文本」）。"""
+    delivered, sunk, err, _alive = _read_until_failure("padded_line")
+    assert err is None and delivered == ["scope_started", "scenario_started", "scenario_started"]
+    assert sunk[1].startswith("  {") and sunk[1].endswith("}\r")
+    assert sunk[2].startswith("{") and sunk[2].endswith("}")
 
 
 def test_a_job_whose_event_cannot_be_recorded_is_stopped_and_recorded_as_error(tmp_path):

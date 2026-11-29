@@ -962,7 +962,7 @@ def test_status_wait_with_an_unavailable_lock_and_no_deadline_exits_2_without_wa
         f"无法确认执行 run {run_id} 的 gherkai 进程是否还在（在 run 目录上加锁失败：{os.strerror(errno.ENOLCK)}），它的提交记录也不存在，"
         "不知道它允许运行到什么时候。本命令既不能凭锁判断执行它的进程是否已退出，也不知道该等到什么时刻，所以不等待，也没有改动它的记录。"
         f"请检查 run 目录 {root.resolve() / run_id} 所在的文件系统与访问权限后重新执行；只查看它现在的状态可用 "
-        f"gherkai status {run_id} --report-dir {root.resolve()}。"]
+        f"gherkai status {run_id} --backend local --report-dir {root.resolve()}。"]
     assert _bytes(root, run_id) == before
 
 
@@ -1056,7 +1056,7 @@ def test_status_wait_ctrl_c_during_the_settle_is_handled_after_it(signum, rc, tm
     _signal_inside_end_run(monkeypatch, signum=signum)
     got, out, err = _status(capsys, run_id, "--report-dir", str(root), "--wait")
     assert (got, out) == (rc, "")
-    assert err.splitlines() == [f"已停止：本命令已把 run {run_id} 记为已结束，可用 gherkai status {run_id} --report-dir {root} 查看。"]
+    assert err.splitlines() == [f"已停止：本命令已把 run {run_id} 记为已结束，可用 gherkai status {run_id} --backend local --report-dir {root} 查看。"]
     assert _state(root, run_id).status is Status.ABORTED and (root / run_id / "index.html").is_file()
 
 
@@ -1098,7 +1098,7 @@ def test_status_wait_interrupted_during_a_settle_whose_report_cannot_be_written_
     assert (got, out) == (rc, "") and "Traceback" not in err
     [line] = err.splitlines()
     assert line.startswith(f"已停止：本命令已把 run {run_id} 记为已结束，报告没有生成：读写这个 run 的记录或报告失败：")
-    assert "manifest.json" in line and line.endswith(f"；可用 gherkai status {run_id} --report-dir {root} 查看。")
+    assert "manifest.json" in line and line.endswith(f"；可用 gherkai status {run_id} --backend local --report-dir {root} 查看。")
     assert _state(root, run_id).status is Status.ABORTED and not (root / run_id / "index.html").exists()
 
 
@@ -1289,7 +1289,7 @@ def test_status_wait_interrupted_right_after_restoring_says_what_it_did(tmp_path
     assert injected == [before[0]]
     assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == before
     assert rc == 130 and out.splitlines()[0] == f"run {run_id}: aborted"
-    assert err.splitlines()[-1] == f"已停止：本命令已把 run {run_id} 记为已结束，可用 gherkai status {run_id} --report-dir {root} 查看。"
+    assert err.splitlines()[-1] == f"已停止：本命令已把 run {run_id} 记为已结束，可用 gherkai status {run_id} --backend local --report-dir {root} 查看。"
     assert "没有改动" not in err and _state(root, run_id).status is Status.ABORTED
 
 

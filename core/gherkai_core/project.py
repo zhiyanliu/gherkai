@@ -141,9 +141,11 @@ def reduce_event(
     elif isinstance(event, SessionClosed):
         rec = _find_session(result.sessions, event.session_id, event.name)
         if rec is None:
-            # 协议要求先 opened 再 closed；没见过 opened 的 closed 仍登记（会话确实存在过，计量与确认集都要算它），
-            # origin 按 created 记——这是 worker 违约下的保守补全，不丢任何会话事实。
-            rec = SessionRecord(session_id=event.session_id, name=event.name, origin="created")
+            # 没有读到开启的关闭仍登记，来源由这条关闭记录自身推出：带会话标识的是确实存在的会话（created 与 discovered 的会话都带
+            # 标识，ADR 0051 决策 4），按 created 记，计量与未确认集都算它；不带标识的只可能来自结果未知的创建尝试，按 attempted 记，
+            # 不当作缺计量的会话（ADR 0051 决策 7）。开启记录缺席，是云端那一条没有写成，或 worker 没有按先开启后关闭的次序发出。
+            rec = SessionRecord(session_id=event.session_id, name=event.name,
+                                origin="created" if event.session_id is not None else "attempted")
             result.sessions.append(rec)
         if rec.session_id is None and event.session_id is not None:
             rec.session_id = event.session_id  # 按名配上的记录此前没有 ARN：补上，origin 不改

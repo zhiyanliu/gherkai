@@ -338,6 +338,9 @@ export class SessionRegistry {
   /** 终结核对结束之后为真：晚到的 Create 结果只记日志、晚到的列举页丢弃，都不再登记、不再发事件（仍待核的尝试已按结果未知
    *  上报，释放阶段的会话清单也已取定）。 */
   attemptedFrozen = false;
+  /** 有会话事件没能写出之后为真（会话块与终结块的写出失败都置它，见 DeviceFarmSessionBlock.emitSessionEvent）：core 由会话事件
+   *  推出释放结果，事件缺了一侧，它看到的就不是这个会话的实际处置，所以退出码为 1（ADR 0051 决策 5）。不影响释放本身。 */
+  sessionEventLost = false;
   private attempts = 0;
 
   nextAttempt(): number {
@@ -734,11 +737,18 @@ export class DeviceFarmSessionBlock implements DeviceFarmSessions {
     };
   }
 
-  private async emitOpened(fact: SessionOpenedFact): Promise<void> {
+  private emitOpened(fact: SessionOpenedFact): Promise<void> {
+    return this.emitSessionEvent("session_opened", fact.name, () => this.events.opened(fact));
+  }
+
+  /** 发一条会话事件（会话块与终结块都经这里发）：写出失败不抛，之后照常处理与释放会话；失败记进登记的 sessionEventLost，
+   *  使退出码为 1（ADR 0051 决策 5；桌面实现收尾时的会话事件同一条规则，它的开启事件在建连重试域之内、另见 ADR 0028），并记一行日志给出核对用的会话名。 */
+  async emitSessionEvent(type: "session_opened" | "session_closed", name: string, send: () => Promise<void>): Promise<void> {
     try {
-      await this.events.opened(fact);
+      await send();
     } catch (e) {
-      this.log(`worker: 会话事件没能写出：${errorText(e)}`);
+      this.registry.sessionEventLost = true;
+      this.log(`worker: 会话事件 ${type} 未能发出（退出码将为 1），需要时请在设备控制台按会话名 ${name} 核对：${errorText(e)}`);
     }
   }
 

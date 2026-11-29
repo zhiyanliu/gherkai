@@ -375,12 +375,20 @@ export interface FinalizeHooks {
   deleteAppiumSession: (() => Promise<void>) | null;
 }
 
+/** 终结的结果（ADR 0051 决策 5）：releaseFailed 只记释放本身，为真表示有会话未能确认停止或有 attempted 尝试；sessionEventLost 为真
+ *  表示有会话事件没能写出（会话块与终结块的写出都算）。两者任一为真，接缝的 release 都给出 releaseFailed、使退出码为 1；
+ *  device-session.json 的 release_failed 只记前者。 */
+export interface FinalizeResult {
+  releaseFailed: boolean;
+  sessionEventLost: boolean;
+}
+
 /** 终结块：normal 为正常收尾、执行前失败与 scope 级终止的出口（deleteSession、终结核对、释放），interrupt 为停止信号与进程级
- *  异常（等在途 Create、终结核对、释放）。为每个会话经会话事件出口发恰一条 session_closed，待核尝试发一对 attempted；
- *  releaseFailed 为真表示有会话未能确认停止或有 attempted 尝试（ADR 0051 决策 5）。只进入一次：正常模式进行中收到中断时不重新进入，
+ *  异常（等在途 Create、终结核对、释放）。为每个会话经会话事件出口发恰一条 session_closed，待核尝试发一对 attempted；事件写出
+ *  失败不打断终结，记进结果的 sessionEventLost（见 FinalizeResult）。只进入一次：正常模式进行中收到中断时不重新进入，
  *  由钩子跳过尚未开始的 deleteSession（见 FinalizeHooks）。 */
 export interface DeviceFinalizer {
-  finalize(mode: ReleaseMode, hooks: FinalizeHooks): Promise<{ releaseFailed: boolean }>;
+  finalize(mode: ReleaseMode, hooks: FinalizeHooks): Promise<FinalizeResult>;
 }
 
 /** 一次装配得到的全部部件。sessions 与 finalizer 共享同一份会话登记（待清理集与待核尝试）。A 是适配器清单给出的适配器类型，
@@ -1078,19 +1086,23 @@ class DeviceSurface<A extends DriverAdapter> implements TargetSurface {
       ? async (): Promise<void> => { if (!this.interruptRequested) await appium.deleteSession(); }
       : null;
     const hooks: FinalizeHooks = { deleteAppiumSession };
-    let releaseFailed: boolean;
+    let result: FinalizeResult;
     try {
-      ({ releaseFailed } = await this.parts.finalizer.finalize(mode, hooks));
+      result = await this.parts.finalizer.finalize(mode, hooks);
     } catch (e) {
       this.deps.log(`worker: 释放远程访问会话时出错：${errorText(e)}`);
-      releaseFailed = true;
+      result = { releaseFailed: true, sessionEventLost: false };
     }
     this.undoNavigate?.();
     this.undoNavigate = null;
     this.unhookProcessFaults();
     this.record.timings.released_at = this.isoNow();
-    this.record.release_failed = releaseFailed;
-    return { releaseFailed, reportRefs: await this.deviceSessionRefs(this.interruptRequested ? "interrupt" : mode) };
+    // 诊断文件只记释放本身；退出码另计入没能写出的会话事件：core 由会话事件推出释放结果，事件缺了一侧它就看不到实际的处置
+    this.record.release_failed = result.releaseFailed;
+    return {
+      releaseFailed: result.releaseFailed || result.sessionEventLost,
+      reportRefs: await this.deviceSessionRefs(this.interruptRequested ? "interrupt" : mode),
+    };
   }
 
   /** 写 device-session.json；正常模式下经上传器得到链接挂到 scope_done（ADR 0051 决策 8）。best-effort：写盘或上传失败记一行

@@ -492,8 +492,8 @@ export interface ScopeIo {
 }
 
 /** 一个 scope 的执行：构造界面接缝、建立被测对象、预热、逐个 scenario 执行、收尾。返回退出码（ADR 0051 决策 5：0 表示内容完整且
- *  全部会话已确认停止；1 表示有会话没能确认停止或发过 attempted 事件；网络专用退出码只出现在桌面建连重试耗尽且会话已全部
- *  确认停止时）。主流程不写按设备的条件分支：差异都在接缝实现里（ADR 0052 决策 2）。
+ *  全部会话已确认停止；1 表示有会话没能确认停止、发过 attempted 事件或有会话事件没能写出；网络专用退出码只出现在桌面建连重试
+ *  耗尽且会话已全部确认停止时）。主流程不写按设备的条件分支：差异都在接缝实现里（ADR 0052 决策 2）。
  *
  *  四条出口，各自的次序：
  *  - 正常收尾：最后一个 scenario_done → agent.destroy 与 scope 级报告上传 → 释放（每会话 session_closed）→ scope_done →
@@ -701,7 +701,7 @@ export async function runScope(job: Job, io: ScopeIo): Promise<number> {
     if (finalizing) return await awaitShutdown();
     // 已在途的 flush 在每个文件之前读终结标志，进入终结即不再发起下一个文件、不删目录
     if (flushRoot) await uploader.flushAndCleanup(flushRoot, stopRequested);
-    // 会话释放失败（含发过 attempted 事件）→ 非 0 退出，让 schedule 记 error、泄漏可观测
+    // 会话释放失败（含发过 attempted 事件、有会话事件没能写出）→ 非 0 退出，让 schedule 记 error、泄漏可观测
     // （ADR 0024「会话释放失败可观测」，对照 Nova；ADR 0051 决策 5 的退出码）
     return released.releaseFailed ? 1 : 0;
   };

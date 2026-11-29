@@ -28,10 +28,12 @@
 //
 // 只进入一次：重复调用（信号重复、超时与信号交叠、两种模式先后到达）返回同一个结果，四阶段不重新进入。每个真实会话按 ARN 只发
 // 一条 session_closed，不先发 unconfirmed 再补 confirmed（会话事件出口另按配对键去重，见 device/device-session.mts）。
-// releaseFailed 为真表示有会话未能确认停止或发过 attempted，是退出码 1 的依据。
+// 结果分两项（ADR 0051 决策 5 的退出码）：releaseFailed 只记释放本身——有会话未能确认停止或发过 attempted；sessionEventLost 记
+// 有会话事件没能写出（会话块与终结块的写出都算）。事件写出失败不打断终结，之后的释放与事件照常进行。两项任一为真，设备侧接缝都让
+// 退出码为 1；诊断文件只记前一项。
 import { errorText } from "../lib/error-text.mjs";
 import type { ReleaseMode } from "../worker/surface.mjs";
-import type { DeviceFinalizer, FinalizeHooks } from "./surface.mjs";
+import type { DeviceFinalizer, FinalizeHooks, FinalizeResult } from "./surface.mjs";
 import type { SessionClosedFact } from "./device-session.mjs";
 import { isStopped, minutesOf, type DeviceFarmSessionBlock, type TrackedSession } from "./session.mjs";
 import {
@@ -53,7 +55,7 @@ export function observedSeconds(t: Pick<TrackedSession, "observedFrom" | "stopSe
 
 /** 终结块的构造（部件工厂调用）：传入同一个会话块，两者共享会话登记。 */
 export function createDeviceFinalizer(sessions: DeviceFarmSessionBlock): DeviceFinalizer {
-  let entered: Promise<{ releaseFailed: boolean }> | null = null;
+  let entered: Promise<FinalizeResult> | null = null;
   return {
     finalize(mode: ReleaseMode, hooks: FinalizeHooks) {
       entered ??= finalizeOnce(sessions, mode, hooks);
@@ -62,7 +64,7 @@ export function createDeviceFinalizer(sessions: DeviceFarmSessionBlock): DeviceF
   };
 }
 
-async function finalizeOnce(s: DeviceFarmSessionBlock, mode: ReleaseMode, hooks: FinalizeHooks): Promise<{ releaseFailed: boolean }> {
+async function finalizeOnce(s: DeviceFarmSessionBlock, mode: ReleaseMode, hooks: FinalizeHooks): Promise<FinalizeResult> {
   const reg = s.registry;
   reg.closed = true;  // 同步置位：此后获取侧不再发新的 Create，也不再对不再使用的会话发新的 Get / Stop
 
@@ -109,9 +111,13 @@ async function finalizeOnce(s: DeviceFarmSessionBlock, mode: ReleaseMode, hooks:
       s.log(`worker: 远程访问会话 ${fact.name}（${fact.sessionId}）未能确认停止，可能仍在计费，请在设备控制台核对并手动停止`);
     }
     await targets[i].opened;
-    await emit(s, () => s.events.closed(fact));
+    await s.emitSessionEvent("session_closed", fact.name, () => s.events.closed(fact));
   }
-  return { releaseFailed: attempted.length > 0 || facts.some((f) => f.release === "unconfirmed") };
+  // 此时全部会话事件都已落定：每个已登记会话的 session_opened 都在上面等过，attempted 一对已写完，终结核对之后不再登记新会话
+  return {
+    releaseFailed: attempted.length > 0 || facts.some((f) => f.release === "unconfirmed"),
+    sessionEventLost: reg.sessionEventLost,
+  };
 }
 
 /** 正常模式的 deleteSession：执行所用的远程访问会话已是 STOPPING / COMPLETED 时不调（会话已结束，再调只会报连接已关、并把端点
@@ -175,16 +181,8 @@ async function releaseOne(s: DeviceFarmSessionBlock, t: TrackedSession, deadline
 /** 一对 attempted 事件：结果未知、终结时仍未排除的创建尝试（ADR 0051 决策 4）。 */
 async function emitAttempted(s: DeviceFarmSessionBlock, name: string): Promise<void> {
   s.log(`worker: 建会话请求（会话名 ${name}）的结果没能核实，可能留下了仍在计费的远程访问会话，请在设备控制台按这个会话名核对并手动停止`);
-  await emit(s, () => s.events.opened({ sessionId: null, name, origin: "attempted" }));
-  await emit(s, () => s.events.closed({ sessionId: null, name, release: "unconfirmed", observedS: null }));
-}
-
-async function emit(s: DeviceFarmSessionBlock, send: () => Promise<void>): Promise<void> {
-  try {
-    await send();
-  } catch (e) {
-    s.log(`worker: 会话事件没能写出：${errorText(e)}`);
-  }
+  await s.emitSessionEvent("session_opened", name, () => s.events.opened({ sessionId: null, name, origin: "attempted" }));
+  await s.emitSessionEvent("session_closed", name, () => s.events.closed({ sessionId: null, name, release: "unconfirmed", observedS: null }));
 }
 
 /** 等 work 落定，但不越过 deadline；返回是否在截止线之前落定。到线即不再等它：Device Farm 的每次调用另带不越过截止线的中止信号，

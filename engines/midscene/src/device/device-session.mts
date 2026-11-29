@@ -149,7 +149,8 @@ export interface DeviceSessionRecord {
   };
   /** 执行前失败的归因与消息；就绪的 scope 为 null。 */
   acquire_failure: { error_type: string; message: string } | null;
-  /** 释放是否有会话未能确认停止或有结果未知的创建尝试；未释放时为 null。 */
+  /** 释放是否有会话未能确认停止或有结果未知的创建尝试；未释放时为 null。只记释放本身：会话事件没能写出不计入（它只让退出码
+   *  为 1，worker 日志另有一行）。 */
   release_failed: boolean | null;
 }
 

@@ -412,6 +412,46 @@ def test_the_inputs_written_into_the_timers_classify_back_to_what_was_written(cl
     assert parsed([c["Target"]["Input"] for c in client.calls]) == [P(K.JOB_TIMEOUT, run_id="run-2", scope_id=scope)]
 
 
+# EventBridge Scheduler 投递时换掉的四个关键字与各自换成的值的样子（真实的 Scheduler 上实测，ADR 0034「推进器与触发源」第 2 条）
+_SCHEDULER_KEYWORDS = {
+    "<aws.scheduler.schedule-arn>": "arn:aws:scheduler:us-east-1:123456789012:schedule/g/n",
+    "<aws.scheduler.scheduled-time>": "2999-01-01T00:00:00Z",
+    "<aws.scheduler.execution-id>": "416b0c48-cd5a-45e0-93e2-70fb6e25ff41",
+    "<aws.scheduler.attempt-number>": "1",
+}
+
+
+def _as_scheduler_delivers(input_text: str):
+    """Scheduler 对 Input 文本做的事：四个关键字逐字换成这次投递的值（字符串值之内的同样替换），其余文本不动；Lambda 收到的是这段
+    文本解析成的 JSON。"""
+    import json
+
+    for keyword, value in _SCHEDULER_KEYWORDS.items():
+        input_text = input_text.replace(keyword, value)
+    return json.loads(input_text)
+
+
+@pytest.mark.parametrize("scope", [
+    "<aws.scheduler.attempt-number>",
+    "<aws.scheduler.schedule-arn>",
+    "login<aws.scheduler.execution-id>",
+    "features/<aws.scheduler.scheduled-time>.feature:2",
+    "a\\<aws.scheduler.attempt-number>",
+    "结账<b>c",
+])
+def test_a_scope_that_reads_like_a_scheduler_keyword_is_delivered_as_written(scope):
+    """scope 标识里有 Scheduler 投递时会换掉的关键字时，送达的载荷仍是写入的那一份（ADR 0034「推进器与触发源」第 2 条）：写进 Input
+    的文本里没有 `<`，替换无从命中，解析之后得回原值，分类认出的 scope 就是这个 job 的。不转义时送达的 scope 是换过的值，kicker 按它
+    找不到这个 job、这一次不停它。"""
+    client = _FakeSchedulerClient()
+    reconciler.EventBridgeTimeoutWatch(_schedules(client)).arm("run-2", scope, _dt.datetime(2999, 1, 1, tzinfo=_dt.timezone.utc))
+    [call] = client.calls
+    text = call["Target"]["Input"]
+    assert "<" not in text
+    assert reconciler._classify_payload(_as_scheduler_delivers(text)) == reconciler._Payload(
+        reconciler._PayloadKind.JOB_TIMEOUT, run_id="run-2", scope_id=scope)
+
+
 @pytest.mark.parametrize("record", [
     pytest.param("run-1#a", id="not-a-dict"),
     pytest.param({"dynamodb": None}, id="no-dynamodb"),

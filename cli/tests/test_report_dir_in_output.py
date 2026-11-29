@@ -172,7 +172,7 @@ def test_status_wait_interrupted_after_settling_gives_the_resolved_report_dir(gi
     _signal_inside_end_run(monkeypatch)
     assert m.main(["status", run_id, "--report-dir", written, "--wait"]) == 130
     err = capsys.readouterr().err
-    assert err.splitlines() == [f"已停止：本命令已把 run {run_id} 记为已结束，可用 gherkai status {run_id} --report-dir {resolved} 查看。"]
+    assert err.splitlines() == [f"已停止：本命令已把 run {run_id} 记为已结束，可用 gherkai status {run_id} --backend local --report-dir {resolved} 查看。"]
     command = re.search(r"可用 (gherkai status .*?) 查看", err).group(1)
     rc, out, _err = _run_here(monkeypatch, another_dir, command, capsys)
     assert rc == 1 and out.splitlines()[0] == f"run {run_id}: aborted"
@@ -245,7 +245,7 @@ def test_run_interrupted_before_starting_gives_the_resolved_report_dir(given, an
     assert _main(["run", str(_write_feature(tmp_path)), "--report-dir", written]) == 130
     err = capsys.readouterr().err
     assert err.splitlines()[-1] == (f"已停止：run {FIXED_RUN_ID} 已因中断记为已结束，没有 job 开始执行；"
-                                    f"可用 gherkai status {FIXED_RUN_ID} --report-dir {resolved} 查看。")
+                                    f"可用 gherkai status {FIXED_RUN_ID} --backend local --report-dir {resolved} 查看。")
     rc, out, _err = _run_here(monkeypatch, another_dir, re.search(r"可用 (gherkai status .*?) 查看", err).group(1), capsys)
     assert rc == 1 and out.splitlines()[0] == f"run {FIXED_RUN_ID}: aborted"
 

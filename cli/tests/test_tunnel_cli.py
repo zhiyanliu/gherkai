@@ -339,7 +339,7 @@ def test_run_event_store_failure_after_the_record_exits_2_and_leaves_the_run_pen
     assert err.splitlines()[-1] == (
         f"run {run_dir.name} 的记录已经写下，但在报告目录 {reports} 里准备执行用的文件失败：unable to open database file。"
         "还没有开始执行，这个 run 在记录里停在 pending。请检查这个目录所在磁盘的剩余空间与读写权限，再用 "
-        f"gherkai settle-runs {run_dir.name} --report-dir {reports} 把这个 run 记为已结束，然后重新执行。")
+        f"gherkai settle-runs {run_dir.name} --backend local --report-dir {reports} 把这个 run 记为已结束，然后重新执行。")
     assert "Traceback" not in err
     assert LocalRunStore(reports).load_run_state(run_dir.name).status == Status.PENDING
 
@@ -415,7 +415,7 @@ def _assert_ended_by_the_interrupt(reports: Path) -> None:
 
 def _ended_by_the_interrupt_line(reports) -> str:
     return (f"已停止：run {FIXED_RUN_ID} 已因中断记为已结束，没有 job 开始执行；"
-            f"可用 gherkai status {FIXED_RUN_ID} --report-dir {reports} 查看。")
+            f"可用 gherkai status {FIXED_RUN_ID} --backend local --report-dir {reports} 查看。")
 
 
 @pytest.mark.parametrize("when", ["before-the-call", "before-rename", "after-rename", "after-the-call", "assembling-engines"])
@@ -592,8 +592,8 @@ def test_end_write_failure_after_an_interrupt_before_execution_is_reported_witho
     assert cap.err.splitlines()[-1] == (
         f"已停止：run {FIXED_RUN_ID} 没有 job 开始执行，但把它记为已结束时读写本机的运行记录失败：[Errno {errno.ENOSPC}] "
         f"{os.strerror(errno.ENOSPC)}。记录在 {reports / FIXED_RUN_ID}，这个 run 在记录里停在未结束（全部 job 仍为 pending），"
-        f"可用 gherkai status {FIXED_RUN_ID} --report-dir {reports} 查看。请检查这个目录所在磁盘的剩余空间与读写权限，再用 "
-        f"gherkai settle-runs {FIXED_RUN_ID} --report-dir {reports} 把这个 run 记为已结束，然后重新执行。")
+        f"可用 gherkai status {FIXED_RUN_ID} --backend local --report-dir {reports} 查看。请检查这个目录所在磁盘的剩余空间与读写权限，再用 "
+        f"gherkai settle-runs {FIXED_RUN_ID} --backend local --report-dir {reports} 把这个 run 记为已结束，然后重新执行。")
     assert "running" not in cap.err and "已因中断记为已结束" not in cap.err and "开始运行" not in cap.err
     assert LocalRunStore(reports).load_run_state(FIXED_RUN_ID).status == Status.PENDING
 
@@ -764,7 +764,7 @@ def test_local_submit_hands_over_to_the_advancer_which_builds_and_advances_the_r
     run_id = run_dir.name
     assert cap.out == f"{run_id}\n"
     assert ESTABLISHED in cap.err.splitlines()
-    assert f"已提交（本机后台推进中）。查进度：gherkai status {run_id} --report-dir {reports}" in cap.err
+    assert f"已提交（本机后台推进中）。查进度：gherkai status {run_id} --backend local --report-dir {reports}" in cap.err
     # 启动方式
     argv, kw = spawned["argv"], spawned["kw"]
     assert argv[:7] == [sys.executable, "-P", "-m", "gherkai_cli", "_reconcile", "--report-fd", argv[6]]
@@ -838,7 +838,7 @@ def test_local_submit_reports_when_the_advancer_exits_before_reporting(tmp_path,
     assert rc == 2 and cap.out == ""
     assert cap.err.splitlines()[-1] == (
         "后台推进进程在给出提交结果之前退出了，提交没有完成；它退出之前如果有输出，原因在上面。它退出之前可能已经建立了这个 run："
-        f"可以用 gherkai settle-runs --report-dir {reports} 把执行它的进程已不在的 run 记为已结束，同时清理建立 run 时中断留下的暂存目录。"
+        f"可以用 gherkai settle-runs --backend local --report-dir {reports} 把执行它的进程已不在的 run 记为已结束，同时清理建立 run 时中断留下的暂存目录。"
         "处理好原因之后请重新提交。")
     inline_children.only().expect_error(RuntimeError)
     assert tunnel_service.closed and _run_dirs(reports) == [] and advanced == []
@@ -848,7 +848,7 @@ def _stopped_waiting(reports: Path) -> str:
     """本机 submit 等回报时被 Ctrl-C 打断的那一句：后台推进进程只在建 run 之前查一次提交命令是否还在，查过之后才被打断的照常建成，
     所以这一句只说可能建立、请先确认，不说不再建立。"""
     return ("已停止等待提交结果。这次提交可能仍会建立 run 并执行：后台推进进程在建立 run 之前查到提交命令已经退出时不建立、自行退出，"
-            f"查过之后照常建立并执行。请先用 gherkai list-runs --report-dir {reports} 确认，再决定是否重新提交。")
+            f"查过之后照常建立并执行。请先用 gherkai list-runs --backend local --report-dir {reports} 确认，再决定是否重新提交。")
 
 
 def test_ctrl_c_while_waiting_lets_the_advancer_see_submit_gone_before_building_the_run(tmp_path, capsys,
@@ -887,7 +887,7 @@ def test_ctrl_c_after_the_built_report_says_the_run_was_submitted(tmp_path, monk
     (run_dir,) = _run_dirs(reports)
     run_id = run_dir.name
     assert rc == 130 and cap.out == ""
-    assert (f"run {run_id} 已经提交，提交命令随后被中断。查进度：gherkai status {run_id} --report-dir {reports}"
+    assert (f"run {run_id} 已经提交，提交命令随后被中断。查进度：gherkai status {run_id} --backend local --report-dir {reports}"
             in cap.err.splitlines())
     assert "已停止等待提交结果" not in cap.err
     assert inline_children.only().returncode == 0 and len(advanced) == 1 and tunnel_service.closed
@@ -961,7 +961,7 @@ def _break_reconcile_log(reports: Path, monkeypatch) -> None:
     (_occupy_with_a_file, "里写这个 run 的记录失败："),
     (_break_assembly, f"run {FIXED_RUN_ID} 的记录已经写下，但在报告目录 {{reports}} 里准备执行用的文件失败：unable to open database file。"
                       "还没有开始执行，这个 run 在记录里停在 pending。请检查这个目录所在磁盘的剩余空间与读写权限，再用 "
-                      f"gherkai settle-runs {FIXED_RUN_ID} --report-dir {{reports}} 把这个 run 记为已结束，然后重新提交。"),
+                      f"gherkai settle-runs {FIXED_RUN_ID} --backend local --report-dir {{reports}} 把这个 run 记为已结束，然后重新提交。"),
     (_break_reconcile_log, f"run {FIXED_RUN_ID} 的记录已经写下，但在报告目录 {{reports}} 里准备执行用的文件失败："),
 ], ids=["run-exists", "record-not-written", "assembly-fails", "log-fails"])
 def test_local_submit_record_failures_are_reported_with_the_session_closed_first(arrange, expected, tmp_path,

@@ -10,8 +10,8 @@
 // 获取期按名找回的会话已由获取侧按 Stop 规则处理过（确认的不再查、没确认的再按规则处理）、获取期按名核对的 session_opened 写出
 // 期间进入终结即不再列举下一页、等到 RUNNING 期间读到 STOPPING / COMPLETED 时获取侧即记确认（释放阶段零次 Get 与 Stop；终结接手
 // 之后才返回的那次查询不记）、换台或获取侧的 Get 在途时进入终结（获取侧不再发 Stop、由释放阶段发唯一一条）、换台侧的 Stop 在途时
-// 进入终结（已发出的不撤回，释放阶段照常先 Get 再决定：读到 STOPPING 不再发 Stop，仍为 RUNNING 再发一次）、observedS 的起止点与
-// 缺失记 null、只进入一次。
+// 进入终结（已发出的不撤回，释放阶段照常先 Get 再决定：读到 STOPPING 不再发 Stop，仍为 RUNNING 再发一次）、会话事件写失败时照常
+// 释放并在结果里另给出 sessionEventLost（releaseFailed 只记释放本身）、observedS 的起止点与缺失记 null、只进入一次。
 // 进入终结时撤销执行令牌与中止当前 act 由设备侧接缝负责（device/surface.test.mts 覆盖），这里不重复。
 import { test } from "node:test";
 import assert from "node:assert";
@@ -175,11 +175,16 @@ function makeJob(): Omit<Job, "scenarios"> {
 
 type Emitted = Record<string, unknown> & { at: number };
 
-/** emitDelayMs 给出每条会话事件写出所需的虚拟时间（模拟写入变慢的事件出口），缺省为即时；at 记的是写完的时刻。 */
-function setup(opts: { emitDelayMs?: (e: Record<string, unknown>) => number } = {}) {
+/** emitDelayMs 给出每条会话事件写出所需的虚拟时间（模拟写入变慢的事件出口），缺省为即时；at 记的是写完的时刻。
+ *  emitFails 对其返回真的事件在写出时抛出（模拟事件库写入失败）：不进 emitted，记进 failed。 */
+function setup(opts: {
+  emitDelayMs?: (e: Record<string, unknown>) => number;
+  emitFails?: (e: Record<string, unknown>) => boolean;
+} = {}) {
   const clock = new FakeClock();
   const farm = new FakeFarm(clock);
   const emitted: Emitted[] = [];
+  const failed: Record<string, unknown>[] = [];
   const logs: string[] = [];
   let onEmit: ((e: Emitted) => void) | null = null;
   const env: DevicePartsEnv = {
@@ -188,6 +193,10 @@ function setup(opts: { emitDelayMs?: (e: Record<string, unknown>) => number } = 
     events: sessionEventSink(SCOPE_ID, async (e) => {
       const delay = opts.emitDelayMs?.(e) ?? 0;
       if (delay > 0) await clock.timers.sleep(delay);
+      if (opts.emitFails?.(e)) {
+        failed.push(e);
+        throw connectionReset();
+      }
       const rec = { ...e, at: clock.t };
       emitted.push(rec);
       onEmit?.(rec);
@@ -202,7 +211,7 @@ function setup(opts: { emitDelayMs?: (e: Record<string, unknown>) => number } = 
     return { signal: c.signal, remainingMs: () => 600_000, abort: () => c.abort(new Error("finalizing")) };
   };
   return {
-    clock, farm, emitted, logs, sessions, finalizer, budget,
+    clock, farm, emitted, failed, logs, sessions, finalizer, budget,
     watch(fn: (e: Emitted) => void) { onEmit = fn; },
     /** 经会话块建一个会话（Create 成功），返回它的 ARN 与会话名。 */
     async open(): Promise<{ arn: string; name: string }> {
@@ -1073,6 +1082,64 @@ test("只进入一次：信号重复到达、超时与信号交叠时返回同�
   assert.equal(closedOf(h).length, 2);                                // 一个真实会话加一个 attempted 尝试
   assert.equal(h.emitted.filter((e) => e.origin === "attempted").length, 1);
   assert.deepEqual(await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS)), await a);
+});
+
+// ---- 会话事件没能写出（ADR 0051 决策 5 的退出码）----
+
+test("会话事件没能写出：session_opened(created)、session_closed 或两者写失败时照常释放（Stop 恰一次、失败之后的事件照发）；releaseFailed 只记释放本身，sessionEventLost 记下有事件没能写出", async () => {
+  const cases: [string, (e: Record<string, unknown>) => boolean][] = [
+    ["none", () => false],
+    ["opened", (e) => e.type === "session_opened"],
+    ["closed", (e) => e.type === "session_closed"],
+    ["both", () => true],
+  ];
+  for (const [what, emitFails] of cases) {
+    const h = setup({ emitFails });
+    const s = await h.open();
+    const out = await h.clock.run(h.finalizer.finalize("normal", NO_HOOKS));
+    assert.deepEqual(h.farm.ops("stop").map((c) => c.arg), [s.arn], what);
+    // 写失败的事件同样只尝试一次：这个会话恰有一条 session_opened 与一条 session_closed 被写出或尝试写出
+    assert.deepEqual([...h.failed, ...h.emitted].map((e) => e.type).sort(), ["session_closed", "session_opened"], what);
+    assert.equal(closedOf({ emitted: [...h.failed, ...h.emitted] as Emitted[] })[0].release, "confirmed", what);
+    assert.deepEqual(out, { releaseFailed: false, sessionEventLost: what !== "none" }, what);
+    const lines = h.logs.filter((l) => l.includes("未能发出"));
+    assert.equal(lines.length, h.failed.length, `${what}: ${h.logs.join("\n")}`);
+    for (const [i, line] of lines.entries()) {
+      for (const part of [String(h.failed[i].type), "退出码将为 1", "设备控制台", s.name]) {
+        assert.ok(line.includes(part), `${what}: ${part} / ${line}`);
+      }
+    }
+  }
+});
+
+test("会话事件没能写出：获取期按名找回的会话 session_opened(discovered) 写失败，获取侧照常停止它，终结给出 sessionEventLost、releaseFailed 仍为假", async () => {
+  const h = setup({ emitFails: (e) => e.origin === "discovered" });
+  const current = await acquireWithOrphan(h);
+  assert.deepEqual(h.farm.ops("stop").map((c) => c.arg), ["arn:orphan"]);
+  const out = await h.clock.run(h.finalizer.finalize("normal", NO_HOOKS));
+  assert.deepEqual(out, { releaseFailed: false, sessionEventLost: true });
+  assert.deepEqual(h.emitted.map((e) => [e.type, e.sessionId, e.origin ?? e.release]), [
+    ["session_opened", current, "created"], ["session_closed", "arn:orphan", "confirmed"], ["session_closed", current, "confirmed"],
+  ]);
+});
+
+test("会话事件没能写出：终结核对找回的会话 session_opened(discovered) 写失败只给出 sessionEventLost；attempted 一对写失败时 releaseFailed 与 sessionEventLost 都为真", async () => {
+  {
+    const h = setup({ emitFails: (e) => e.origin === "discovered" });
+    const name = await h.pendingAttempt();
+    h.farm.listSessionsImpl = async () => ({ remoteAccessSessions: [{ arn: "arn:orphan", name, status: "RUNNING" }] });
+    const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
+    assert.deepEqual(h.farm.ops("stop").map((c) => c.arg), ["arn:orphan"]);
+    assert.deepEqual(h.emitted.map((e) => [e.type, e.sessionId, e.release]), [["session_closed", "arn:orphan", "confirmed"]]);
+    assert.deepEqual(out, { releaseFailed: false, sessionEventLost: true });
+  }
+  {
+    const h = setup({ emitFails: (e) => e.sessionId === null });
+    await h.pendingAttempt();
+    const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
+    assert.deepEqual(h.failed.map((e) => [e.type, e.origin ?? e.release]), [["session_opened", "attempted"], ["session_closed", "unconfirmed"]]);
+    assert.deepEqual(out, { releaseFailed: true, sessionEventLost: true });
+  }
 });
 
 // ---- 计量（ADR 0051 决策 7）----

@@ -1111,7 +1111,7 @@ def test_the_pump_returns_after_stopping_the_worker_when_the_exit_record_cannot_
                                                                                                     caplog):
     """事件与退出记录都写不进（磁盘仍然写不进）：启动器照样停下 worker，推进线程正常返回、不抛出；记一行日志，点名 job、带原错误，
     说明 worker 已结束而记录里这个 job 仍在执行，以及检查磁盘与之后用 settle-runs 结束这个 run：可以记为已结束的时刻由期限之后的余量
-    换算（把余量换成 600 秒，日志里随之是 10 分钟），命令是带这个 run 的标识与报告目录绝对路径的整条命令，交回命令行解析器还原出同一个
+    换算（把余量换成 600 秒，日志里随之是 10 分钟），命令是带这个 run 的标识、`--backend local` 与报告目录绝对路径的整条命令，交回命令行解析器还原出同一个
     run 与报告目录。库里没有退出记录，这个 job 留给已有的途径结束。推进线程有时限：不停 worker 的实现在回收进程时一直等，用例在时限到
     时失败，并强杀留下的进程。"""
     import logging
@@ -1153,7 +1153,7 @@ def test_the_pump_returns_after_stopping_the_worker_when_the_exit_record_cannot_
     head, command = text.split("可以用 ", 1)
     assert head.endswith("到了这个 run 的允许运行的时间之后再过 10 分钟，")
     command = command.removesuffix(" 把它记为已结束")
-    assert shlex.split(command) == ["gherkai", "settle-runs", "run-1", "--report-dir", str(reports)]
+    assert shlex.split(command) == ["gherkai", "settle-runs", "run-1", "--backend", "local", "--report-dir", str(reports)]
 
 
 # ---------- 事件行解析不出（ADR 0042 决策七第 1 条）----------

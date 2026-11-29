@@ -70,7 +70,7 @@
   不读项目配置文件（ADR 0053 决策 1，结构断言在 `tests/test_detached_launcher.py`）。`_pump` 写退出记录时只记事实：超时标志只由检查线程置，退出时刻是拿到退出码之后读一次注入的墙钟；
   worker 在截止时刻之后自己退出时是否按超时处理由 core 的投影判断。事件流出异常（`EventStreamFailed`：事件写不进事件库，或事件行解析不出、那一行不进库）时
   `_pump` 先落定这一刻、再按停止宽限停掉 worker，退出记录写退出码未知、原因取异常那一句，投影与前台同一判定（ADR 0042 决策七第 1 条）；退出记录写不进时只记一行日志、
-  照常返回，这个 job 停在 running、由处置结束（日志给出带这个 run 的标识与报告目录的 `settle-runs` 整条命令：启动器构造时收下这两项，命令经
+  照常返回，这个 job 停在 running、由处置结束（日志给出带这个 run 的标识、`--backend local` 与报告目录的 `settle-runs` 整条命令：启动器构造时收下 run 标识与报告目录，命令经
   `compose.settle_runs_command` 拼出，可以记为已结束的时刻经 `settle.overdue_phrase`）
 - `settle.py` —— run 处置的判定与动作（ADR 0054 决策六到八），等待中的 `status --wait`、`settle-runs` 与云端的后端到期结束（推进 Lambda 在期限加 300 秒那一次定时触发里做的处置）三方都调它：`settle_run`
   按决策八「处置的次序」做一次处置（读一次提交记录，别的版本写出的即 `other_version`；读运行态，读不出、已结束即给出结果；本机经
