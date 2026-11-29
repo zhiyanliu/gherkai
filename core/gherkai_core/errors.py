@@ -38,23 +38,46 @@ class WorkerNetworkError(WorkerExitError):
         super().__init__(exit_code, message)
 
 
-class EventRecordWriteFailed(RuntimeError):
-    """本机后端执行期间，worker 的一条事件写不进报告目录里这个 run 的事件库（ADR 0042 决策七第 1 条）。
+class EventStreamFailed(RuntimeError):
+    """本机后端执行期间，一个 job 的事件流出了异常而 worker 还活着（ADR 0042 决策七第 1 条）：一条事件写不进事件库
+    （`EventRecordWriteFailed`），或 worker 发出的一行解析不出（`EventLineUnparseable`）。
 
-    子进程 adapter 在旁路落库的回调抛错时抛出本类型，事件流到此为止：写不进的那一条不交给调用方，之后的行不再读。前台与后台都据
-    本类型停掉这个 worker、把这个 job 记为 error：后台推进进程的判定由事件库投影得出，写不进的事件在判定里缺席，所以前台同样不采用
-    那一条与之后的事件，同一种情形两种执行方式得到同一个判定。调用方据类型分辨，不解析消息。
+    子进程 adapter 读事件通道时抛出这两个子类之一，事件流到此为止：出异常的那一行不交给调用方、不进事件库，之后的行不再读。前台的
+    调度循环与后台推进进程的启动器都据本类型按停止宽限停掉这个 worker、把这个 job 记为 error：后台推进进程的判定由事件库投影得出，
+    没有进库的那一行与之后的事件在判定里缺席，所以前台同样不采用它们，同一种情形两种执行方式得到同一个判定。
 
-    `scope_id` 是这个 job 的标识，`cause` 是落库时的原错误（同时在 `__cause__` 里）。消息是给使用方看的整句，`str()` 即得：两种执行
-    方式都把它原样作为这个 job 的说明，前台交给终结函数的退出原因，后台写进退出记录的原因。事件流被截断之后 worker 停下之前
-    开的会话不在记录里，明细里的会话清单与设备计量只含记到的那些（ADR 0051 决策 7），所以这一句提醒到控制台核对。
+    消息是给使用方看的整句，`str()` 即得：两种执行方式都把它原样作为这个 job 的说明，前台交给终结函数的退出原因，后台写进退出记录
+    的原因。调用方据类型分辨，不解析消息；worker 自己以非零退出码结束是 `WorkerExitError`，不是本类型。`scope_id` 是这个 job 的标识，
+    `cause` 是原错误（同时在 `__cause__` 里）。
+    """
+
+    def __init__(self, message: str, scope_id: str, cause: BaseException) -> None:
+        super().__init__(message)
+        self.scope_id = scope_id
+        self.cause = cause
+
+
+class EventRecordWriteFailed(EventStreamFailed):
+    """worker 的一条事件写不进报告目录里这个 run 的事件库：子进程 adapter 在旁路落库的回调抛错时抛出（ADR 0042 决策七第 1 条）。
+
+    `cause` 是落库时的原错误。事件流被截断之后 worker 停下之前开的会话不在记录里，明细里的会话清单与设备计量只含记到的那些（ADR
+    0051 决策 7），所以这一句提醒到控制台核对。
     """
 
     def __init__(self, scope_id: str, cause: BaseException) -> None:
         super().__init__(f"这个 job 的事件记录写不进报告目录（{cause}），已停止这个 job；停止之前开过的远程会话可能没有记全，"
-                         "需要时请到控制台核对；请检查报告目录所在磁盘的空间与读写权限之后重新执行")
-        self.scope_id = scope_id
-        self.cause = cause
+                         "需要时请到控制台核对；请检查报告目录所在磁盘的空间与读写权限之后重新执行", scope_id, cause)
+
+
+class EventLineUnparseable(EventStreamFailed):
+    """worker 在事件通道上发出的一行解析不出：不是 UTF-8 文本、不是 JSON，或不符合 worker 与 core 之间的事件协议（ADR 0042 决策七
+    第 1 条）。子进程 adapter 先解析、解析得出才落库，所以这一行不进事件库：进了库的坏行会让后台推进进程每一轮的投影读到它即出错。
+
+    `cause` 是解析时的原错误。说明是「worker 异常：」加原错误，前台与后台逐字相同。
+    """
+
+    def __init__(self, scope_id: str, cause: BaseException) -> None:
+        super().__init__(f"worker 异常：{cause}", scope_id, cause)
 
 
 class UnsupportedDefinitionSchema(ValueError):

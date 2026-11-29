@@ -380,9 +380,10 @@ def test_an_overdue_timer_payload_with_a_null_records_ends_nothing(cloud_env, fa
 
 
 def test_the_inputs_written_into_the_timers_classify_back_to_what_was_written(cloud_env, fake_ecs, recorded_schedules):
-    """定时触发写进 Input 的载荷与 kicker 认的外形出自同一处定义（ADR 0034「推进器与触发源」第 2 条）：kicker 收到 STATE 条目的新建，
-    建两次 run 级定时触发、首轮推进认领 a 时建它的到点触发；三次实际写出的 Input 逐个交给分类，都认得出，解析出的值与写入的相同。
-    scope 是带 `#`、中文与路径的用户文本时同样认得出、原样解析回来。"""
+    """定时触发写进 Input 的载荷与 kicker 认的外形一致（ADR 0034「推进器与触发源」第 2 条）：键名常量只有一组，生成载荷的两个函数与
+    载荷分类各自写出键集，由这条往返用例绑在一起。kicker 收到 STATE 条目的新建，建两次 run 级定时触发、首轮推进认领 a 时建它的到点
+    触发；三次实际写出的 Input 逐个交给分类，都认得出，解析出的值与写入的相同。scope 是带 `#`、中文与路径的用户文本时同样认得出、
+    原样解析回来。"""
     import json
 
     P, K = reconciler._Payload, reconciler._PayloadKind

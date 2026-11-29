@@ -264,14 +264,14 @@ class TaskExited:
 
     exit_code 为 None 表示退出码未知（有退出记录、却没取到码）。**不是宽限态**（ADR 0034 机制二「退出码缺失」条）：
     观察者只有一次机会看到 STOPPED，缺码时它应落 `PLATFORM_FAILED_EXIT` 哨兵 + reason。None 还来自 tick 的 launch 失败补偿
-    （worker 没有启动，带 reason 与失败的时刻）、本机后台因事件写不进事件库而停掉 worker（带 reason 与决定停止的时刻，ADR 0042
-    决策七第 1 条）、补写的未知退出（带 timed_out，终结函数按超时判 ERROR）、per-run 进程的
+    （worker 没有启动，带 reason 与失败的时刻）、本机后台因事件流出异常（事件写不进事件库、事件行解析不出）而停掉 worker（带 reason
+    与决定停止的时刻，ADR 0042 决策七第 1 条）、补写的未知退出（带 timed_out，终结函数按超时判 ERROR）、per-run 进程的
     `proc.wait()` 抛异常、同步 run 记录器停止后未取到码，以及老版本观察者或未知写者；终结函数 `finalize_job` 对不按超时处理的
     None 判 ERROR，绝不判 RUNNING（否则 run 永久 wedge）。
     reason：退出的归因，投影进 job message 给使用方看。三种来源：观察者缺退出码、落 `PLATFORM_FAILED_EXIT` 哨兵时带平台侧归因
     （云端后端下是 `stopCode: stoppedReason`，云端 tick 按同一提取函数补写时也带）；tick 的 launch 失败补偿带「起 worker 失败：
-    异常文本」，与同步路径起 worker 失败交给终结函数的原因逐字相同；本机后台因事件写不进而停掉 worker 时带
-    `errors.EventRecordWriteFailed` 的那一句，与前台交给终结函数的是同一句。
+    异常文本」，与同步路径起 worker 失败交给终结函数的原因逐字相同；本机后台因事件流出异常而停掉 worker 时带
+    `errors.EventStreamFailed` 的那一句（两个子类各自的说明），与前台交给终结函数的是同一句。
     """
 
     scope_id: str
@@ -623,9 +623,10 @@ def finalize_job(
 ) -> Termination:
     """终结函数（ADR 0034 机制二「终结函数与真值表」）：按行序取第一个命中的行给出 (status, error_type, message)。
 
-    输入：stop_reason 取 none、timeout、abort 之一（推进器首次仲裁落定的主动处置）；退出信息（exited 为 False 即未退出；exited
-    且 exit_code 为 None 即退出码未知）；是否见到 scope_done 及其 status / errorType / message；scenario 判定集；会话记录
-    （未确认集 U 由此算出）。exit_reason 是平台侧归因或异常文本，只进消息。saw_session_opened 只计 origin 不是 attempted 的
+    输入：stop_reason 取 none、timeout、abort、fault 之一（推进器首次仲裁落定的主动处置；fault 是同步路径上事件流出异常而停掉
+    worker、原因不是超时也不是中止，与 none 一样按退出信息走后面各行，前台与后台因此得到同一个判定）；退出信息（exited 为 False
+    即未退出；exited 且 exit_code 为 None 即退出码未知）；是否见到 scope_done 及其 status / errorType / message；scenario 判定集；
+    会话记录（未确认集 U 由此算出）。exit_reason 是平台侧归因或异常文本，只进消息。saw_session_opened 只计 origin 不是 attempted 的
     session_opened：只有结果未知的创建尝试时未退出行判 PENDING（ADR 0051 决策 4）。abort_cause 是作出 abort 决定的来源（取值见
     `AbortCause`，只进消息），timeout_cause 是超时时起作用的那个截止时刻——budget（job 自己的墙钟预算）或 deadline（run 的期限，
     ADR 0054 决策二第 2 条；由 `run_deadline.job_cutoff` 算出）。它决定内容不完整的超时 job 的判定：被预算截断的是 error、类型为
@@ -667,9 +668,9 @@ def finalize_job(
             error_type, message = "engine_error", f"worker 未能启动或未正常结束（退出码 255；平台侧未取到退出码时也记为 255）{why}"
         elif exit_code is None:
             error_type = "engine_error"
-            # exit_reason 由调用方带上下文写好（同步路径：「worker 异常：…」/「起 worker 失败：…」/事件写不进时
-            # `errors.EventRecordWriteFailed` 的那一句；无状态路径：tick 的 launch 失败补偿写的「起 worker 失败：…」与启动器因事件
-            # 写不进而停掉 worker 时写的那一句，各与同步路径同一句）
+            # exit_reason 由调用方带上下文写好（同步路径：「worker 异常：…」/「起 worker 失败：…」/事件流出异常时
+            # `errors.EventStreamFailed` 的那一句；无状态路径：tick 的 launch 失败补偿写的「起 worker 失败：…」与启动器因事件流
+            # 出异常而停掉 worker 时写的那一句，各与同步路径同一句）
             message = exit_reason if exit_reason else "worker 已终止但退出码未知——无法判定为通过，按错误处理"
         elif said:
             error_type, message = "engine_error", f"worker 随后非正常退出（退出码 {exit_code}）"

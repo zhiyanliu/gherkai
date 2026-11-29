@@ -12,7 +12,7 @@ from gherkai_core.adapters.run_store import run_dir
 from gherkai_core.model import (TERMINAL_STATUSES, Event, Job, JobResult, RunListing, RunResult, RunState, SessionRecord,
                                 Status)
 from gherkai_core.redact import redact_deep
-from gherkai_core.run_deadline import OVERDUE_MARGIN_S, overdue_at, past_overdue
+from gherkai_core.run_deadline import overdue_at, past_overdue
 from gherkai_runtime import settle
 from gherkai_runtime.textui import DIM, Text, TreeNode, render_table, render_tree, status_text, styled  # rich 只经 textui 进来（ADR 0047 渲染面单点）
 from gherkai_core.serialize import instant_to_iso, run_state_to_dict, to_dict  # 单一真理源（ADR 0027）：cli --json 与 manifest 共用
@@ -401,20 +401,14 @@ def render_run_list(items: list[RunListing], *, cli_version: str | None, now: da
 # 说明文字不参与任何判断。
 
 
-def overdue_phrase() -> str:
-    """可以按期限把 run 记为已结束的时刻的说法：「允许运行的时间之后再过 N 分钟」，N 由 `run_deadline.OVERDUE_MARGIN_S` 换算。原因的
-    说明与 `settle-runs`、`status --wait` 两个命令的帮助都用这一种说法（ADR 0054 决策八「settle-runs」一条）：期限之后、期限加这段时长
-    之前的 run 已超过允许运行的时间，还不能按期限处置，所以不说成允许运行的时间本身。"""
-    return f"允许运行的时间之后再过 {OVERDUE_MARGIN_S / 60:g} 分钟"
-
-
 def overdue_label(deadline: datetime) -> str:
     """期限加 300 秒的时刻（`run_deadline.overdue_at`），换算到本机时区，供等待中的说明点名：到这个时刻仍没有结束就按期限处置。"""
     return overdue_at(deadline).astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _not_yet_overdue() -> str:
-    return f"还没有到可以记为已结束的时刻（{overdue_phrase()}）"
+    # 可以按期限记为已结束的时刻只有 `settle.overdue_phrase` 一种说法，两个命令的帮助与本机后台推进进程的日志也用它
+    return f"还没有到可以记为已结束的时刻（{settle.overdue_phrase()}）"
 
 
 # 提交记录读不出的两种情形（期限因此读不出）在说明里的说法；结构版本不认（别的版本写出）另有一句，见 settle_reason_text

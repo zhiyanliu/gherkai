@@ -279,6 +279,8 @@ def _build_parser(*, provider: object | None = None, provider_error: str | None 
     带 CDK 的包（jsii，import 即起 node 子进程）——不能让 `gherkai run` 也付这个代价，故只在实际运行 deploy/destroy
     时解析（见 `_peek_deploy_provider`）。两者都不给时 deploy/destroy 只有前端自己的命令面 flag。
     """
+    from gherkai_runtime import settle  # status --wait 与 settle-runs 的帮助取可以按期限记为已结束的时刻的说法
+
     p = argparse.ArgumentParser(
         prog="gherkai",
         description="解析 .feature → 分组 scope → 调度两个 AI 引擎 → 汇总运行结果（会产生真实 AWS 费用）。",
@@ -458,10 +460,10 @@ def _build_parser(*, provider: object | None = None, provider_error: str | None 
                     help="run 落点（local）/ 后端报告前缀（cloud）——须与产生这个 run 的 run 或 submit 一致；终态时据此打印报告与判定明细位置")
     # 两个后端在等待期间做同一件事（ADR 0054 决策八「等待中的 status --wait」）：每次轮询做一次 run 处置，条件成立即把 run 记为
     # 已结束，不认领、不推进，云端也不调用 kicker。help 里只讲使用者看得见的差别（云端没有锁，只按时间），可以记为已结束的时刻与
-    # settle-runs 的 help 同一种说法、同一个常量（render.overdue_phrase）。
+    # settle-runs 的 help 同一种说法、出自同一处（settle.overdue_phrase）。
     st.add_argument("--wait", action="store_true",
                     help="轮询到 run 结束再返回，并按判定给退出码。run 还没结束而执行它的 gherkai 进程已不在（本机后端），或到了"
-                         f"{render.overdue_phrase()}仍未结束时，本命令把它记为已结束；它不推进 run")
+                         f"{settle.overdue_phrase()}仍未结束时，本命令把它记为已结束；它不推进 run")
     st.add_argument("--json", action="store_true", help="输出机器可读 JSON（这个 run 的运行态、允许运行到的时刻与产物落点）")
     st.add_argument("--prefix", default=None, metavar="P",
                     help="[cloud] 资源名前缀（据此定位这个 run 所在的云端后端）")
@@ -516,7 +518,7 @@ def _build_parser(*, provider: object | None = None, provider_error: str | None 
     # 决策六）。
     se = sub.add_parser(
         "settle-runs",
-        help=f"把执行它的 gherkai 进程已不在（本机后端）、或到了{render.overdue_phrase()}仍未结束的 run 记为已结束；"
+        help=f"把执行它的 gherkai 进程已不在（本机后端）、或到了{settle.overdue_phrase()}仍未结束的 run 记为已结束；"
              "不给 run_id 时处理这个后端里全部未结束的 run，本机后端另清理建立 run 时中断留下的暂存目录（--dry-run 只判断、不改动）")
     se.add_argument("run_id", nargs="?", default=None, help="只处理这一个 run（run 或 submit 打印的 run_id）；不给时处理全部未结束的 run")
     _add_config_flag(se)
@@ -1684,21 +1686,11 @@ def _record_not_written_message(e: BaseException, *, report_dir) -> str:
             "请检查这个目录的读写权限与所在磁盘的剩余空间后重新执行。")
 
 
-def _settle_runs_cmd(run_id: "str | None" = None, *, report_dir) -> str:
-    """打给使用方照抄执行的 `gherkai settle-runs` 整条命令：给出 run 标识时只处理那一个，不给时处理全部未结束的 run 并清理暂存目录；
-    拼法与 `_status_cmd` 相同（每个值都经 shell 转义，选项与值经 `compose.copyable_option` 拼出）。"""
-    parts = ["gherkai", "settle-runs"]
-    if run_id is not None:
-        parts.append(shlex.quote(run_id))
-    parts.append(compose.copyable_option("--report-dir", report_dir))
-    return " ".join(parts)
-
-
 def _unended_run_remedy(run_id: str, *, report_dir, again: str) -> str:
     """管它的进程退出而 run 未结束的各出口共用的尾句（ADR 0054 决策八「管它的进程退出而 run 未结束的出口」）：给出把这个 run 记为已
     结束的 `settle-runs` 整条命令，前台与后台同一说法；`again` 是「执行」或「提交」，按这个 run 出自 `run` 还是 `submit` 取，这是
     方式固有的差别。"""
-    return (f"请检查这个目录所在磁盘的剩余空间与读写权限，再用 {_settle_runs_cmd(run_id, report_dir=report_dir)} "
+    return (f"请检查这个目录所在磁盘的剩余空间与读写权限，再用 {compose.settle_runs_command(run_id, report_dir=report_dir)} "
             f"把这个 run 记为已结束，然后重新{again}。")
 
 
@@ -2006,7 +1998,7 @@ def _submit_local(args, prepped: Prepared, jobs, *, identity: "tuple[str | None,
             # 这时 run 可能已经建成而没有推进器、提交命令不知道它的标识：给不带 run 标识的 settle-runs 整条命令，它同时清理建 run 中途
             # 留下的暂存目录（ADR 0054 决策八「管它的进程退出而 run 未结束的出口」）
             _progress("后台推进进程在给出提交结果之前退出了，提交没有完成；它退出之前如果有输出，原因在上面。它退出之前可能已经"
-                      f"建立了这个 run：可以用 {_settle_runs_cmd(report_dir=prepped.report_root)} 把执行它的进程已不在的 run "
+                      f"建立了这个 run：可以用 {compose.settle_runs_command(report_dir=prepped.report_root)} 把执行它的进程已不在的 run "
                       "记为已结束，同时清理建立 run 时中断留下的暂存目录。处理好原因之后请重新提交。")
             return 2
         report = handoff.decode_advancer_report(line)

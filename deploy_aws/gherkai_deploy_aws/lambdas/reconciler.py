@@ -23,9 +23,8 @@
 失败或超时时把整批重投、重试用尽即丢弃，同一个 run 的记录落在同一分片、按序投递（`_each_run` 靠抛出换来的重试建立在这上面，
 ADR 0033 资源清单 13.）；两条过滤在真实的流上放过哪些写（ADR 0054 实测项 21）；按期望状态列 task 时刚启动与刚停止的 task 列不列
 得出、StopTask 对正在停止与已停止的 task 的返回（ADR 0054 实测项 27）；送达的事件的键集恰为载荷分类认的那几个：流映射送达的事件
-顶层只有 `Records`，Scheduler 把 Input 原样作为事件送达、不另加键（ADR 0034「推进器与触发源」第 2 条的前提，不成立时那一种载荷
-承载的推进与结束都不再发生）；执行角色没有桶的列举权限时，取不存在的 jobs 对象得到的是拒绝访问而不是
-「键不存在」（ADR 0033 资源清单 10.）；定时触发的调用失败之后由谁重试、重试几次，失败之后触发是否仍按完成之后删除（ADR 0054 实测项
+顶层只有 `Records`，Scheduler 把 Input 原样作为事件送达、不另加键（前提与不成立时的后果见 ADR 0034「推进器与触发源」第 2 条）；
+执行角色没有桶的列举权限时，取不存在的 jobs 对象得到的是拒绝访问而不是「键不存在」（ADR 0033 资源清单 10.）；定时触发的调用失败之后由谁重试、重试几次，失败之后触发是否仍按完成之后删除（ADR 0054 实测项
 26）；Scheduler 对贴近当下的时刻的处理（建触发之前先比墙钟，已过的不建，见 `_arm_run_timers`；比过之后到 CreateSchedule 之间那一刻
 仍可能被拒，按建不成处理）；两次 run 级触发实际到达的时刻与先后（到达早于计划时刻时由共用的等待补足，`_wait_past`）；500 个 job 的
 run 做一次后端到期结束（结束写加报告）的时长与内存（ADR 0033 资源清单 12.）；大 run 的期限那一次（运行中与已停止的 task 各翻几页、
@@ -287,8 +286,9 @@ class OneTimeSchedules:
 class EventBridgeTimeoutWatch:
     """job 截止时刻的云端到点触发器（ADR 0034「job timeout」节；`cloud_launcher.TimeoutWatch` 的实现）：CloudLauncher 起 task 前 arm 一个
     one-time schedule（at 取 core 传来的截止时刻，即认领时刻加预算、以运行期限封顶，带秒）→ 到点 invoke kicker（载荷
-    `{run_id, timeout_scope}`，由 `_job_timeout_input` 生成，与 kicker 认的外形同一处定义）走 job 到点停止。Scheduler 只承诺分钟精度、
-    可能早于截止时刻触发，「不早于截止时刻」由处置侧复查保证（`_handle_timeout`），不靠 at 的秒数。
+    `{run_id, timeout_scope}`，由 `_job_timeout_input` 生成；它与载荷分类引用同一组键名常量、各自写出键集，两者一致由把写进 Input
+    的载荷交回分类的往返用例核对）走 job 到点停止。Scheduler 只承诺分钟精度、可能早于截止时刻触发，「不早于截止时刻」由处置侧复查
+    保证（`_handle_timeout`），不靠 at 的秒数。
 
     名字 `names.job_timeout_schedule_name(run_id, scope_id)`：确定性（重复 arm 幂等，同名已在视作已武装）、合法字符集（scope_id 可含
     中文/路径，不能直接入名）、长度固定。建立经两族共用的 `OneTimeSchedules`。best-effort：调用方（CloudLauncher）兜异常，建不成时这个
@@ -1016,8 +1016,8 @@ def _arm_run_timers(run_id: str, meta, backend: _Backend, *, now: _dt.datetime) 
     now 是建立之前读的那一次墙钟：时刻（写进 at() 的那个值）不晚于它的那一次不建——期限已过时，同一次调用里的推进已过停止认领的时刻、
     不认领，没有执行中的 job 时做到期的结束写，那一次触发没有可做的事；期限加 300 秒已过时同理。这样不依赖 Scheduler 对过去时刻的表现；
     贴近当下的时刻被拒时这条记录失败，重试时那个时刻已经过去、不再建。名字经命名真源（`names.run_timer_schedule_name`），载荷
-    `{run_id, run_timer}`（`_run_timer_input`，与 kicker 认的外形同一处定义），建立经两族共用的 `OneTimeSchedules`，同名已存在
-    视为已建。建不成（含部署没有注入建触发所需的配置）不挡首轮推进，只记一行日志、记进返回值。"""
+    `{run_id, run_timer}`（`_run_timer_input`；与载荷分类引用同一组键名常量、各自写出键集，两者一致由往返用例核对），建立经两族
+    共用的 `OneTimeSchedules`，同名已存在视为已建。建不成（含部署没有注入建触发所需的配置）不挡首轮推进，只记一行日志、记进返回值。"""
     from gherkai_runtime import names
 
     unarmed: list[str] = []

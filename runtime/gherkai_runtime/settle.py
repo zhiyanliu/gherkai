@@ -40,10 +40,19 @@ from gherkai_core.errors import NamedDetailMissing, UnsupportedDefinitionSchema
 from gherkai_core.model import TERMINAL_STATUSES, RunMeta, Status
 from gherkai_core.ports import ReportStore, ResultStore, RunStore
 from gherkai_core.reconcile import generate_report_from_record
+from gherkai_core import run_deadline
 from gherkai_core.run_deadline import deadline_of, past_overdue
 from gherkai_core.run_status import RUN_ENDINGS
 from gherkai_core.serialize import UNREADABLE_RECORD_ERRORS, instant_to_iso
 from gherkai_runtime import compose
+
+
+def overdue_phrase() -> str:
+    """可以按期限把 run 记为已结束的时刻的说法：「允许运行的时间之后再过 N 分钟」，N 由 `run_deadline.OVERDUE_MARGIN_S` 换算。处置原因的
+    说明、`settle-runs` 与 `status --wait` 两个命令的帮助，以及本机后台推进进程写不进结束状态时的日志都用这一种说法（ADR 0054 决策八
+    「settle-runs」一条）：期限之后、期限加这段时长之前的 run 已超过允许运行的时间，还不能按期限处置，所以不说成允许运行的时间本身。
+    余量在调用时从 core 的那一处读，不在导入时取一份副本。"""
+    return f"允许运行的时间之后再过 {run_deadline.OVERDUE_MARGIN_S / 60:g} 分钟"
 
 
 class Reason(str, Enum):

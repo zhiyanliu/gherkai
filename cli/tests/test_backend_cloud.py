@@ -826,8 +826,8 @@ def test_local_copyable_commands_parse_back_to_the_same_report_dir():
     root = Path("/r/my reports")
     for command, expected in ((m._status_cmd("r1", report_dir=root), "status"),
                               (m._list_runs_cmd(report_dir=root), "list-runs"),
-                              (m._settle_runs_cmd("r1", report_dir=root), "settle-runs"),
-                              (m._settle_runs_cmd(report_dir=root), "settle-runs")):
+                              (m.compose.settle_runs_command("r1", report_dir=root), "settle-runs"),
+                              (m.compose.settle_runs_command(report_dir=root), "settle-runs")):
         ns = _parse_copied(command)
         assert (ns.command, ns.report_dir) == (expected, str(root)), command
 
@@ -883,16 +883,13 @@ def test_local_copyable_commands_carry_only_the_report_dir(monkeypatch):
 
 
 def _command_literals_by_function() -> "set[tuple[str, str]]":
-    """`__main__` 源码里拼照抄命令的字面量，按所在的函数记成（函数名，哪一种）：字符串（docstring 除外）里出现的命令开头
-    `gherkai status` / `gherkai list-runs` / `gherkai settle-runs` 与 `--backend cloud --prefix` 记为 "text"；列表或元组里相邻的
-    "gherkai" 与子命令记为子命令名，相邻的 "--backend" 与 "cloud" 记为 "locator"。"""
+    """`__main__` 与 runtime 包各模块的源码里拼照抄命令的字面量，按所在的函数记成（函数名，哪一种）：字符串（docstring 除外）里出现的
+    命令开头 `gherkai status` / `gherkai list-runs` / `gherkai settle-runs` 与 `--backend cloud --prefix` 记为 "text"；列表或元组里
+    相邻的 "gherkai" 与子命令记为子命令名，相邻的 "--backend" 与 "cloud" 记为 "locator"。"""
     import ast
     import re
 
-    tree = ast.parse(Path(m.__file__).read_text(encoding="utf-8"))
-    docstrings = {id(node.body[0].value) for node in ast.walk(tree)
-                  if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-                  and node.body and isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant)}
+    sources = [Path(m.__file__), *sorted(Path(m.compose.__file__).parent.glob("*.py"))]
     command_text = re.compile(r"gherkai (status|list-runs|settle-runs)\b|--backend cloud --prefix")
     found: set = set()
 
@@ -912,17 +909,23 @@ def _command_literals_by_function() -> "set[tuple[str, str]]":
         for child in ast.iter_child_nodes(node):
             visit(child, function)
 
-    visit(tree, "<module>")
+    for source in sources:
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        docstrings = {id(node.body[0].value) for node in ast.walk(tree)
+                      if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                      and node.body and isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant)}
+        visit(tree, "<module>")
     return found
 
 
 def test_copyable_commands_are_assembled_only_by_the_shared_helpers():
-    """照抄的 gherkai 命令只由 `_status_cmd`、`_list_runs_cmd` 与 `_settle_runs_cmd` 拼出，定位云端后端的一段只由 `_cloud_locator` 拼出
-    （ADR 0041 决策六「照抄的云端命令」一条：判断只有一处，各条说明共用）。别处另写一份拼法，就可能与共用的这一处对不上：漏带 region、
-    profile 或报告前缀，值没有转义，而那条提示的用例用的值恰好照不出来。唯一的例外是 run 给出云端后端时那一句，它给的是带占位的写法
+    """照抄的 gherkai 命令只由 `_status_cmd`、`_list_runs_cmd` 与 `compose.settle_runs_command` 拼出，定位云端后端的一段只由
+    `_cloud_locator` 拼出（ADR 0041 决策六「照抄的云端命令」一条：判断只有一处，各条说明共用）。别处另写一份拼法，就可能与共用的这一处
+    对不上：漏带 region、profile 或报告前缀，值没有转义，而那条提示的用例用的值恰好照不出来。命令行入口之外，本机后台推进进程的日志
+    也给照抄的 settle-runs 命令，所以 runtime 包的源码一并查。唯一的例外是 run 给出云端后端时那一句，它给的是带占位的写法
     （`<run_id>`），不是照抄即可执行的命令。"""
     assert _command_literals_by_function() == {
-        ("_status_cmd", "status"), ("_list_runs_cmd", "list-runs"), ("_settle_runs_cmd", "settle-runs"),
+        ("_status_cmd", "status"), ("_list_runs_cmd", "list-runs"), ("settle_runs_command", "settle-runs"),
         ("_cloud_locator", "locator"), ("_run_cloud_backend_message", "text"),
     }
     import types

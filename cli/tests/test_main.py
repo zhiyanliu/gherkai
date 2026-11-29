@@ -4270,6 +4270,80 @@ def test_run_stops_a_job_whose_event_cannot_reach_the_local_event_store_and_reco
     assert (scope["status"], scope["error_type"], scope["message"]) == ("error", "engine_error", expected)
 
 
+@pytest.mark.timeout(60)
+def test_run_keeps_the_write_failure_of_a_slowly_stopping_job_when_fail_fast_stops_the_run(tmp_path, monkeypatch, capsys):
+    """经命令行入口（ADR 0034 机制二首次仲裁、ADR 0042 决策七第 1 条）：前台 `run` 照组合根的装配执行，worker 是真实子进程，给了
+    --fail-fast。a 写 scenario_started 那一条事件时事件库报写满，它的停止较慢；a 的停止请求到了之后 b 才崩溃，引起全体停止。决定停掉 a
+    的那一刻已经落定，a 在记录与 --json 里都是 error、engine_error 与写不进的那一句，不是「fail-fast：其他 job 失败」；b 是 error，c
+    被中止。先后由文件固定、每个文件至多等 10 秒：b 等到两个文件都出现才崩溃，一个是 a 收到停止请求时建的，一个是 c 装好 SIGTERM
+    处理函数、发出第一条事件之后建的（c 还没有装好处理函数时，全体停止发给它的 SIGTERM 按缺省动作直接结束它，放行 a 的文件就建不出
+    来）；c 收到全体停止的停止请求时建的文件放行 a 的退出。收尾时强杀仍存活的 worker。"""
+    import os
+    import shlex
+    import sqlite3
+    import sys
+
+    from gherkai_core.adapters.event_log import SqliteEventLog
+    from gherkai_core.adapters.run_store.local import LocalRunStore
+    from gherkai_core.errors import EventRecordWriteFailed
+
+    feat = tmp_path / "slow.feature"
+    feat.write_text("Feature: F\n"
+                    "  Scenario: mode:slow_stop\n    When \"x\"\n"     # a：第 2 行
+                    "  Scenario: mode:crash\n    When \"y\"\n"         # b：第 4 行
+                    "  Scenario: mode:hang_release\n    When \"z\"\n",  # c：第 6 行
+                    encoding="utf-8")
+    real_append = SqliteEventLog.append_event
+
+    def append_event(self, scope_id, seq, line, emit_ts):
+        if scope_id.endswith(":2") and '"scenario_started"' in line:
+            raise sqlite3.OperationalError("database or disk is full")
+        real_append(self, scope_id, seq, line, emit_ts)
+
+    monkeypatch.setattr(SqliteEventLog, "append_event", append_event)
+    pid_file, stopping, released = tmp_path / "pids", tmp_path / "a-stopping", tmp_path / "a-released"
+    ready_dir = tmp_path / "ready"
+    ready_dir.mkdir()
+    c_ready = ready_dir / "hang_release.ready"
+    monkeypatch.setenv("GHERKAI_WORKER_NOVAACT_CMD", shlex.join([sys.executable, str(_ECHO_WORKER)]))
+    monkeypatch.setenv("WORKER_PID_FILE", str(pid_file))
+    monkeypatch.setenv("WORKER_READY_DIR", str(ready_dir))
+    monkeypatch.setenv("WORKER_STOPPING_FILE", str(stopping))
+    monkeypatch.setenv("WORKER_CRASH_AFTER_FILE", os.pathsep.join([str(stopping), str(c_ready)]))
+    monkeypatch.setenv("WORKER_STOP_AFTER_FILE", str(released))
+    reports = tmp_path / "reports"
+    try:
+        rc = m.main(["run", str(feat), "--report-dir", str(reports), "--max-concurrency", "3", "--fail-fast",
+                     "--default-job-timeout", "30", "--json"])
+    finally:
+        pids = [int(p) for p in pid_file.read_text().split()] if pid_file.exists() else []
+        alive = []
+        for pid in pids:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            alive.append(pid)
+            os.killpg(pid, 9)
+    cap = capsys.readouterr()
+    assert len(pids) == 3 and not alive, (pids, alive)
+    # 先后确如所设：a 收到过停止请求，c 在 b 崩溃之前已能处理停止请求，c 收到过全体停止的停止请求
+    assert stopping.exists() and c_ready.exists() and released.exists()
+    expected = str(EventRecordWriteFailed("x", sqlite3.OperationalError("database or disk is full")))
+    doc = json.loads(cap.out)
+    assert rc == 1 and doc["status"] == "error", cap.err
+    by = {j["scope_id"].rsplit(":", 1)[1]: j for j in doc["jobs"]}
+    assert (by["2"]["status"], by["2"]["error_type"], by["2"]["message"]) == ("error", "engine_error", expected)
+    assert by["4"]["status"] == "error"
+    assert (by["6"]["status"], by["6"]["message"]) == ("aborted", "fail-fast：其他 job 失败，本 job 被中止")
+    [run_dir] = [d for d in reports.iterdir() if d.is_dir()]
+    a_id = next(j["scope_id"] for j in doc["jobs"] if j["scope_id"].endswith(":2"))
+    state = LocalRunStore(reports).load_run_state(run_dir.name).jobs[a_id]
+    assert state.status == Status.ERROR and state.result_id is not None  # 由执行结果结束、点名了判定明细
+    scopes = {sc["scope_id"]: sc for sc in json.loads(_explain(capsys, reports, run_dir.name, "--json")[1])["scopes"]}
+    assert (scopes[a_id]["status"], scopes[a_id]["error_type"], scopes[a_id]["message"]) == ("error", "engine_error", expected)
+
+
 @pytest.mark.parametrize("events, reason", [
     ("other-job-only", "事件流里没有读到这个 job 的事件"),
     ("unreadable", "事件流记录读取失败"),

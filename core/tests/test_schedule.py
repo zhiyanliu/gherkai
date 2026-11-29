@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from gherkai_core.errors import EventLineUnparseable, EventRecordWriteFailed, WorkerExitError
 from gherkai_core.model import (
     RunMeta,
     Cost,
@@ -1144,6 +1145,237 @@ def test_generic_exception_arbitrates_before_blocking_stop():
         sch._Worker.__init__ = orig
     jr = res.results[0]
     assert (jr.status, jr.error_type) == (Status.ABORTED, None) and engine.handles["x"].stopped
+
+
+# ---- 事件流出异常而决定停止的那一刻即首次停止决定（ADR 0034 机制二、ADR 0042 决策七第 1 条）----
+# 停止较慢的 worker：决定停止之后、worker 退出之前到来的全体停止与跨过的截止时刻，都不改写那一刻落定的停止原因。先后由句柄与生成函数里
+# 的事件固定，不靠睡眠：a 的事件流出异常，停止请求阻塞住；这之后才有 b 出错、使用方中断或停手信号；全体停止发给哨兵 c 的停止请求放行
+# a。c 收到停止请求时，全体停止对每个 worker 的落定都已做完（先全部落定、再发停止请求，见 test_stop_all_decides_for_every_worker_before
+# _any_blocking_stop）。心跳关闭：c 的事件循环只会被全体停止叫醒，不会自己看到中止标志、提前放行 a。
+
+def _stream_failure(kind: str) -> Exception:
+    """a 的事件流抛出的异常，与子进程 adapter 抛出的类型相同：事件写不进事件库，或事件行解析不出。"""
+    if kind == "write-failed":
+        return EventRecordWriteFailed("a", OSError(28, "No space left on device"))
+    return EventLineUnparseable("a", ValueError("事件行不是 JSON"))
+
+
+# 两种异常各自给出的说明：都是异常自带的整句（事件写不进时是那一句提醒，解析不出时是「worker 异常：」加原错误）
+_STREAM_FAILURE_MESSAGE = {
+    "write-failed": str(EventRecordWriteFailed("a", OSError(28, "No space left on device"))),
+    "bad-line": "worker 异常：事件行不是 JSON",
+}
+_STREAM_FAILURE_KINDS = pytest.mark.parametrize("failure", list(_STREAM_FAILURE_MESSAGE))
+
+
+class _SlowStopHandle:
+    """停止较慢的 worker 的句柄。带宽限的停止请求先调钩子 on_stop、再置位 stopping，然后阻塞到 released 被置位（至多 10 秒）；零宽限的
+    停止请求（使用方再次中断时的强制结束）当场置位 released。released=True 的句柄不阻塞。graces 记下每次停止请求的宽限。"""
+
+    def __init__(self, on_stop=None, *, released: bool = False) -> None:
+        self.stopping = threading.Event()
+        self.released = threading.Event()
+        if released:
+            self.released.set()
+        self.graces: list[float] = []
+        self._on_stop = on_stop
+
+    def stop(self, grace_period_s: float) -> None:
+        self.graces.append(grace_period_s)
+        if grace_period_s == 0.0:
+            self.released.set()
+        if not self.stopping.is_set():
+            if self._on_stop is not None:
+                self._on_stop()
+            self.stopping.set()
+        self.released.wait(10.0)
+
+
+class _HandleEngine:
+    """每个 scope 一个句柄与一个事件生成函数；生成函数可以等别的 job 的句柄上的事件。"""
+
+    def __init__(self, scripts: dict) -> None:
+        self.scripts = scripts
+
+    def run_scope(self, job):
+        handle, gen = self.scripts[job.scope_id]
+        return handle, gen(job)
+
+
+def _failing_a(failure: str, *, on_stop=None, device: bool = False, after: threading.Event | None = None,
+               after_done: bool = False):
+    """a：交出 scope 开始（设备 job 写不进的恰是第一条会话开启事件，一条也不交出）之后事件流抛出 failure，停止请求阻塞住；给了 after
+    时先等它置位（至多 10 秒）再抛出。after_done 时先交出一个通过的 scenario 与 scope_done（内容已完整），出异常的是 scope_done 之后
+    的下一条。返回 (句柄, 生成函数)。"""
+    handle = _SlowStopHandle(on_stop)
+
+    def gen(_job):
+        if after is not None:
+            after.wait(10.0)
+        if not device:
+            yield ScopeStarted(scope_id="a")
+        if after_done:
+            yield from _passing_events("a", "a:0")
+        raise _stream_failure(failure)
+
+    return handle, gen
+
+
+def _sentinel_c(a: _SlowStopHandle, *, started: threading.Event | None = None):
+    """哨兵 c：一直执行到收到停止请求，它的停止请求放行 a，之后干净退出。返回 (句柄, 生成函数, c 已在执行的事件)。"""
+    handle = _SlowStopHandle(a.released.set, released=True)
+    started = started if started is not None else threading.Event()
+
+    def gen(_job):
+        started.set()  # 生成函数开始执行时 c 的句柄已经返回：全体停止看得到它
+        yield ScopeStarted(scope_id="c")
+        handle.stopping.wait(10.0)
+
+    return handle, gen, started
+
+
+def _fail_fast_after_a_stops(failure: str, *, on_a_stop=None, device: bool = False, after_done: bool = False):
+    """a 的事件流出异常、停止请求阻塞住；b 等 a 的停止请求到了、c 也已在执行时以退出码 3 结束（给了 fail-fast 时引起全体停止）；c 的
+    停止请求放行 a。after_done 见 `_failing_a`。返回 (引擎, a 的句柄)。"""
+    a, a_gen = _failing_a(failure, on_stop=on_a_stop, device=device, after_done=after_done)
+    c, c_gen, c_started = _sentinel_c(a)
+
+    def b_gen(_job):
+        yield ScopeStarted(scope_id="b")
+        a.stopping.wait(10.0)
+        c_started.wait(10.0)
+        raise WorkerExitError(3, "worker 退出码 3")
+
+    return _HandleEngine({"a": (a, a_gen), "b": (_SlowStopHandle(released=True), b_gen), "c": (c, c_gen)}), a
+
+
+@pytest.mark.timeout(30)
+@_STREAM_FAILURE_KINDS
+def test_fail_fast_after_a_stream_failure_keeps_the_failure_verdict(failure):
+    """a 的事件流出异常，停止请求还没有完成时 b 以非零退出码结束，给了 fail-fast：a 仍是 error、engine_error 与那一句说明，不被改判为
+    「fail-fast：其他 job 失败」；b 照常是 error，仍在执行的 c 照常被中止。"""
+    engine, a = _fail_fast_after_a_stops(failure)
+    res = schedule(_rm([_job("a"), _job("b"), _job("c")]), lambda _name: engine, CollectSink(),
+                   opts=ScheduleOpts(max_concurrency=3, fail_fast=True, heartbeat_interval_s=0, grace_period_s=1.0))
+    by = {jr.scope_id: jr for jr in res.results}
+    assert (by["a"].status, by["a"].error_type, by["a"].message) == (Status.ERROR, "engine_error", _STREAM_FAILURE_MESSAGE[failure])
+    assert (by["b"].status, by["b"].error_type) == (Status.ERROR, "engine_error")
+    assert (by["c"].status, by["c"].message) == (Status.ABORTED, "fail-fast：其他 job 失败，本 job 被中止")
+    assert a.graces == [1.0]  # a 只收到它自己那一次停止请求，全体停止没有再停它一次
+
+
+@pytest.mark.timeout(30)
+@_STREAM_FAILURE_KINDS
+def test_a_stream_failure_after_scope_done_keeps_the_failure_verdict_under_fail_fast(failure):
+    """a 交出 scope_done 之后事件流出异常（scope_done 之后的下一条写不进，或下一行解析失败），停止请求还没有完成时 b 以非零退出码
+    结束、给了 fail-fast：退出信息未知，不算内容完整（ADR 0034 机制二「进程终止优先于内容完整」），决定停止的那一刻照样落定，a 仍是
+    error、engine_error 与那一句说明，不被改判为「fail-fast：其他 job 失败」。事件写不进时，后台同一先后的退出记录是退出码未知、
+    原因是同一句，投影经终结函数给出的也是这一个判定（ADR 0042 决策七第 1 条）。"""
+    engine, a = _fail_fast_after_a_stops(failure, after_done=True)
+    res = schedule(_rm([_job("a"), _job("b"), _job("c")]), lambda _name: engine, CollectSink(),
+                   opts=ScheduleOpts(max_concurrency=3, fail_fast=True, heartbeat_interval_s=0, grace_period_s=1.0))
+    by = {jr.scope_id: jr for jr in res.results}
+    assert (by["a"].status, by["a"].error_type, by["a"].message) == (Status.ERROR, "engine_error", _STREAM_FAILURE_MESSAGE[failure])
+    assert (by["b"].status, by["b"].error_type) == (Status.ERROR, "engine_error")
+    assert (by["c"].status, by["c"].message) == (Status.ABORTED, "fail-fast：其他 job 失败，本 job 被中止")
+    assert a.graces == [1.0]  # a 只收到它自己那一次停止请求，全体停止没有再停它一次
+
+
+@pytest.mark.timeout(30)
+@_STREAM_FAILURE_KINDS
+def test_a_cutoff_crossed_while_stopping_does_not_turn_a_stream_failure_into_a_timeout(failure):
+    """a 的预算 2 秒、事件流在截止时刻之前出异常；停止期间截止时刻过去，随后 b 以非零退出码结束、给了 fail-fast：全体停止再看 a 时截止
+    时刻已过，a 仍是 error、engine_error 与那一句说明，不是超时。"""
+    ft = _FakeTime()
+    engine, _a = _fail_fast_after_a_stops(failure, on_a_stop=lambda: ft.jump(1000.0))
+    res = schedule(_rm([_job("a", timeout_s=2.0), _job("b"), _job("c")]), lambda _name: engine, CollectSink(),
+                   opts=ft.opts(max_concurrency=3, fail_fast=True, heartbeat_interval_s=0, grace_period_s=1.0))
+    a = next(jr for jr in res.results if jr.scope_id == "a")
+    assert (a.status, a.error_type, a.message) == (Status.ERROR, "engine_error", _STREAM_FAILURE_MESSAGE[failure])
+
+
+@pytest.mark.timeout(30)
+@_STREAM_FAILURE_KINDS
+def test_a_stream_failure_after_the_cutoff_is_a_timeout(failure):
+    """决定停止的那一刻已过截止时刻的照现有规则按超时：a 的预算 2 秒，截止时刻过去之后事件流才出异常，a 是 error 加 timeout。"""
+    ft = _FakeTime()
+    handle = _SlowStopHandle(released=True)
+
+    def gen(_job):
+        yield ScopeStarted(scope_id="a")
+        ft.jump(1000.0)
+        raise _stream_failure(failure)
+
+    res = schedule(_rm([_job("a", timeout_s=2.0)]), lambda _name: _HandleEngine({"a": (handle, gen)}), CollectSink(),
+                   opts=ft.opts(max_concurrency=1, heartbeat_interval_s=0, grace_period_s=1.0))
+    assert (res.results[0].status, res.results[0].error_type) == (Status.ERROR, "timeout")
+
+
+@pytest.mark.timeout(30)
+@_STREAM_FAILURE_KINDS
+def test_an_interrupt_while_stopping_does_not_turn_a_stream_failure_into_an_abort(failure):
+    """只有一个 job：事件流出异常、停止请求还没有完成时使用方按了一次 Ctrl-C。a 仍是 error、engine_error 与那一句说明，不是「收到中断
+    信号」；中断照常被处置（on_interrupt 收到 1）。中断处置完之后才放行 a 的停止。"""
+    a, gen = _failing_a(failure)
+    levels: list[int] = []
+
+    def on_interrupt(level: int) -> None:
+        levels.append(level)
+        a.released.set()
+
+    res = schedule(_rm([_job("a")]), lambda _name: _HandleEngine({"a": (a, gen)}), CollectSink(),
+                   opts=ScheduleOpts(max_concurrency=1, heartbeat_interval_s=0, grace_period_s=1.0, interrupt_poll_s=0.02,
+                                     interrupt=lambda: 1 if a.stopping.is_set() else 0, on_interrupt=on_interrupt))
+    jr = res.results[0]
+    assert (jr.status, jr.error_type, jr.message) == (Status.ERROR, "engine_error", _STREAM_FAILURE_MESSAGE[failure])
+    assert levels == [1] and a.graces == [1.0]
+
+
+@pytest.mark.timeout(30)
+@_STREAM_FAILURE_KINDS
+def test_a_second_interrupt_still_forces_the_stop_and_keeps_the_stream_failure_verdict(failure):
+    """停止请求还没有完成时使用方连按两次 Ctrl-C：强制结束照常生效（a 收到零宽限的停止请求，阻塞的停止由它放行），强制结束之后 a 仍是
+    error、engine_error 与那一句说明。"""
+    a, gen = _failing_a(failure)
+    levels: list[int] = []
+    res = schedule(_rm([_job("a")]), lambda _name: _HandleEngine({"a": (a, gen)}), CollectSink(),
+                   opts=ScheduleOpts(max_concurrency=1, heartbeat_interval_s=0, grace_period_s=1.0, interrupt_poll_s=0.02,
+                                     interrupt=lambda: 2 if a.stopping.is_set() else 0, on_interrupt=levels.append))
+    jr = res.results[0]
+    assert levels == [1, 2] and a.graces[0] == 1.0 and 0.0 in a.graces
+    assert (jr.status, jr.error_type, jr.message) == (Status.ERROR, "engine_error", _STREAM_FAILURE_MESSAGE[failure])
+
+
+@pytest.mark.timeout(30)
+@_STREAM_FAILURE_KINDS
+def test_finding_the_run_ended_elsewhere_while_stopping_does_not_turn_a_stream_failure_into_an_abort(failure):
+    """事件流出异常、停止请求还没有完成时发现 run 已在别处结束（停手信号在 a 的停止请求到达时发出）：全体停止中止了 c，a 仍是 error、
+    engine_error 与那一句说明。"""
+    record = _FakeRecord()
+    c_started = threading.Event()
+    a, a_gen = _failing_a(failure, on_stop=record.ended.set, after=c_started)  # c 已在执行之后 a 才出异常：c 不会因停手信号而没有启动
+    c, c_gen, c_started = _sentinel_c(a, started=c_started)
+    engine = _HandleEngine({"a": (a, a_gen), "c": (c, c_gen)})
+    res = schedule(_rm([_job("a"), _job("c")]), lambda _name: engine, CollectSink(),
+                   opts=ScheduleOpts(max_concurrency=2, heartbeat_interval_s=0, grace_period_s=1.0, interrupt_poll_s=0.02,
+                                     record=record))
+    by = {jr.scope_id: jr for jr in res.results}
+    assert (by["a"].status, by["a"].error_type, by["a"].message) == (Status.ERROR, "engine_error", _STREAM_FAILURE_MESSAGE[failure])
+    assert (by["c"].status, by["c"].message) == (Status.ABORTED, ENDED_ELSEWHERE_ABORT_MESSAGE)
+    assert res.stopped_by == "ended-elsewhere"
+
+
+@pytest.mark.timeout(30)
+def test_a_device_job_whose_session_opened_event_cannot_be_recorded_keeps_the_console_reminder_under_fail_fast():
+    """设备 job 写不进的恰是会话开启事件（这个会话不在记录里），停止期间另一个 job 出错、给了 fail-fast：它仍是 error 与写不进的那一句，
+    说明里到控制台核对会话的提醒还在；会话清单为空，两个计量键是 0 与 0（只含记到的会话）。"""
+    engine, _a = _fail_fast_after_a_stops("write-failed", device=True)
+    res = schedule(_rm([_job("a", device="android"), _job("b"), _job("c")]), lambda _name: engine, CollectSink(),
+                   opts=ScheduleOpts(max_concurrency=3, fail_fast=True, heartbeat_interval_s=0, grace_period_s=1.0))
+    a = next(jr for jr in res.results if jr.scope_id == "a")
+    assert (a.status, a.error_type, a.message) == (Status.ERROR, "engine_error", _STREAM_FAILURE_MESSAGE["write-failed"])
+    assert "需要时请到控制台核对" in a.message
+    assert (a.sessions, a.device_observed_s, a.device_observed_missing) == ([], 0.0, 0)
 
 
 def test_hang_after_hurry_exit_is_timeout_like_stateless_path():

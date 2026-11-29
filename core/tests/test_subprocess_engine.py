@@ -105,6 +105,63 @@ def test_raw_sink_failure_ends_the_event_stream_with_a_typed_error_and_leaves_th
     assert len(attempts) == 2  # 之后的行不再读，也就不再落库
 
 
+def _read_until_failure(mode: str):
+    """按 mode 起 echo_worker，带记下每次落库调用的 raw_sink 读事件流，直到它抛出。返回 (交出的事件类型, 落库的行, 抛出的异常,
+    异常抛出时 worker 是否还活着)。读端没有在坏行处停下时一直等不到文件结束：10 秒后强杀 worker，让用例以失败结束、不挂住；收尾时
+    停下并回收 worker。"""
+    import threading
+
+    sunk: list[str] = []
+    handle, events = _engine(mode).run_scope(_job("s"), raw_sink=sunk.append)
+    watchdog = threading.Timer(10.0, handle.stop, (0.0,))
+    watchdog.start()
+    delivered: list[str] = []
+    raised: BaseException | None = None
+    try:
+        try:
+            for e in events:
+                delivered.append(e.type)
+        except BaseException as e:  # noqa: BLE001  原样交给用例断言
+            raised = e
+        alive = handle.returncode() is None
+    finally:
+        watchdog.cancel()
+        handle.stop(5.0)
+    assert handle.returncode() is not None  # 停止之后进程已被回收
+    return delivered, sunk, raised, alive
+
+
+def test_an_unparseable_line_ends_the_event_stream_without_being_recorded():
+    """事件行解析不出（ADR 0042 决策七第 1 条）：worker 在 scope_started 与一条会话开启事件之后发出一行不是 JSON 的东西，同一次写入
+    里紧跟这个会话的关闭事件。adapter 先解析、解析得出才落库：坏行之前的两条照常落库并交给调用方，坏行与之后的关闭事件都不落库、不
+    交出。抛出的是带这个 job 标识与原错误的 `EventLineUnparseable`（事件流出异常的共同基类之下，不是 worker 退出的异常），消息是
+    「worker 异常：」加原错误。worker 此时还活着，由调用方停下。先落库后解析的实现会把坏行交给 raw_sink。"""
+    import json
+
+    from gherkai_core.errors import EventLineUnparseable, EventStreamFailed, WorkerExitError
+
+    delivered, sunk, err, alive = _read_until_failure("bad_line_after_session")
+    assert delivered == ["scope_started", "session_opened"]
+    assert [json.loads(line)["type"] for line in sunk] == ["scope_started", "session_opened"]  # 落库的都解析得出
+    assert isinstance(err, EventLineUnparseable) and isinstance(err, EventStreamFailed)
+    assert not isinstance(err, WorkerExitError)
+    assert (err.scope_id, err.__cause__) == ("s", err.cause) and isinstance(err.cause, json.JSONDecodeError)
+    assert str(err) == f"worker 异常：{err.cause}"
+    assert alive  # worker 还活着：停止由调用方负责
+
+
+def test_a_line_that_is_not_utf8_fails_alone_and_the_line_before_it_is_still_delivered():
+    """一行非 UTF-8 的字节与排在它前面的一条合法事件在同一次写入里到达：adapter 按字节读、逐行解码，那条合法事件照常落库并交出，
+    非 UTF-8 的那一行按解析不出处理（原错误是解码错误）。按文本读时解码以缓冲块为单位，那条合法事件会随坏字节一起丢失。"""
+    from gherkai_core.errors import EventLineUnparseable
+
+    delivered, sunk, err, alive = _read_until_failure("bad_bytes")
+    assert delivered == ["scope_started", "scenario_started"]
+    assert len(sunk) == 2
+    assert isinstance(err, EventLineUnparseable) and isinstance(err.cause, UnicodeDecodeError)
+    assert alive
+
+
 def test_a_job_whose_event_cannot_be_recorded_is_stopped_and_recorded_as_error(tmp_path):
     """前台经真实组件（ADR 0042 决策七第 1 条）：真实的子进程 worker、事件记录器与 SQLite 事件库，写 scenario_started 那一条时库报
     写满。hang 形态的 worker 只在收到停止请求时退出，所以 schedule 返回即说明它被停下了；进程已不存在、没有留下孤儿。这个 job 记为

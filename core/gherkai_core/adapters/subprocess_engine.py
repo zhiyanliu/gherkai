@@ -22,7 +22,7 @@ import threading
 import time
 from typing import Callable, Iterator
 
-from gherkai_core.errors import EventRecordWriteFailed
+from gherkai_core.errors import EventLineUnparseable, EventRecordWriteFailed
 from gherkai_core.model import Event, Job
 from gherkai_core.termcolor import use_color
 from gherkai_core.redact import redact_secrets
@@ -208,27 +208,37 @@ def _read_events(
     schedule 层的 `_heartbeat_wrap`（后台线程 + queue 超时）兜底唤醒并查超时（ADR 0026/0028）。
     心跳是「schedule 对任何慢/静默流的通用兜底」，不渗进端口契约，也不要每个 adapter 各写一遍。
 
-    raw_sink（可选，ADR 0034 无状态批量运行；ADR 0042 决策七起同步 run 也用）：非 None 时，每读到一行**原始 JSON 文本**（event_from_line 解析
-    **之前**）旁路调它一次——无状态运行的 SubprocessLauncher 与同步 run 的 EventRecordingEngine 都经它把原始行落 SqliteEventLog
-    （存原样、读回复用 event_from_line，零新序列化、不破 wire 单向契约）。不传（None，如 --no-report）→ 零行为变化。
-    sink 抛错即抛 `EventRecordWriteFailed`（带 `scope_id` 与原错误），事件流到此为止：写不进的那一行不交给调用方，之后的行不再读。
-    两个调用方都据这个类型停掉 worker、把这个 job 记为 error（ADR 0042 决策七第 1 条）：后台推进进程的判定由事件库投影得出，写不进的
-    那一条在判定里缺席，前台因此同样不采用它与之后的事件，两种执行方式对同一种情形给出同一个判定。worker 此时还活着，停止与回收由调用方
-    负责；与解析失败一样，读端随异常关闭，worker 之后写事件会碰上已断开的管道。
+    每一行按「解析、落库、交出」的次序处理（ADR 0042 决策七第 1 条）：先按 UTF-8 严格解码并经 event_from_line 解析，解析不出即抛
+    `EventLineUnparseable`；解析得出之后，raw_sink（可选，ADR 0034 无状态批量运行；ADR 0042 决策七起同步 run 也用）非 None 时旁路
+    调它一次、传这一行的**原始 JSON 文本**——无状态运行的 SubprocessLauncher 与同步 run 的 EventRecordingEngine 都经它把原始行落
+    SqliteEventLog（存原样、读回复用 event_from_line，零新序列化、不破 wire 单向契约），它抛错即抛 `EventRecordWriteFailed`；落库之后
+    才把这一条交给调用方。不传 raw_sink（None，如 --no-report）时只是不落库。先解析后落库，事件库里经这条路写入的就都是解析得出的
+    行：坏行进了库，后台推进进程每一轮的投影读到它即出错，推进随之停在它上面。
+    两种异常（共同的基类 `EventStreamFailed`，带 `scope_id` 与原错误）都让事件流到此为止：出异常的那一行不进库、不交给调用方，之后的
+    行不再读。两个调用方都据这个类型停掉 worker、把这个 job 记为 error：后台推进进程的判定由事件库投影得出，没有进库的那一行与之后的
+    事件在判定里缺席，前台因此同样不采用它们，两种执行方式对同一种情形给出同一个判定。worker 此时还活着，停止与回收由调用方负责；读端
+    随异常关闭，worker 之后写事件会碰上已断开的管道。
+
+    按字节读、逐行解码：一行里的非 UTF-8 字节只让这一行解析不出，之前已到达的行照常处理（按文本读时解码以缓冲块为单位，同一块里
+    排在坏字节之前的行会随之丢失）。行以换行符分隔（ADR 0024 一行一个 JSON）。
     """
     reader_failed = False
     try:
-        with os.fdopen(events_r, "r", encoding="utf-8") as events:
-            for line in events:
-                line = line.strip()
-                if not line:
-                    continue
+        with os.fdopen(events_r, "rb") as events:
+            for raw in events:
+                try:
+                    line = raw.decode("utf-8").strip()
+                    event = event_from_line(line) if line else None
+                except Exception as e:  # 解码失败、不是 JSON、字段不符合协议（ValueError、KeyError、TypeError 等）
+                    raise EventLineUnparseable(scope_id, e) from e
+                if event is None:
+                    continue  # 空行
                 if raw_sink is not None:
                     try:
-                        raw_sink(line)  # 旁路落原始行（detached 的 launcher 与同步 run 的记录器），解析前
+                        raw_sink(line)  # 旁路落原始行（detached 的 launcher 与同步 run 的记录器），解析得出之后
                     except Exception as e:
                         raise EventRecordWriteFailed(scope_id, e) from e
-                yield event_from_line(line)  # 解析失败 → 抛 ValueError，schedule 捕获记 error
+                yield event
     except GeneratorExit:
         raise
     except BaseException:

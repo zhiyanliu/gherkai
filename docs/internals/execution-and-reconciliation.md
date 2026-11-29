@@ -142,11 +142,11 @@ advancer_exited / past_deadline 才往下:结束写(end_run,短锁 .runstate.loc
 
 | 组合         | worker 写入何处                      | 读取方与读取方式                                                                     |
 |--------------|--------------------------------------|--------------------------------------------------------------------------------------|
-| local run    | 专用 fd（`EVENTS_FD`）               | CLI 进程 schedule 逐行阻塞读；同时经 `raw_sink` 旁路原样落 SQLite，并在事件流结束或 worker 被停止后写一条退出记录，库的形态与 local submit 相同（`explain` 补取被中止 job 用；`--no-report` 不写） |
-| local submit | 同上 fd                              | per-run 进程读取的同时经 `raw_sink` **旁路原样落 SQLite**；`tick` 从 SQLite 全量重放 |
+| local run    | 专用 fd（`EVENTS_FD`）               | CLI 进程 schedule 逐行阻塞读；每行解析得出之后经 `raw_sink` 旁路原样落 SQLite，并在事件流结束或 worker 被停止后写一条退出记录，库的形态与 local submit 相同（`explain` 补取被中止 job 用；`--no-report` 不写） |
+| local submit | 同上 fd                              | per-run 进程读取、每行解析得出之后经 `raw_sink` **旁路原样落 SQLite**；`tick` 从 SQLite 全量重放 |
 | cloud submit | worker 直接 PutItem 进 DDB events 表 | events 表 **Stream 触发 reconciler** Lambda；`tick` 从表里全量重放                   |
 
-两个 local 组合的旁路落库遇到一条事件写不进 SQLite 时，读事件通道的一方抛出 `EventRecordWriteFailed`，事件流到此为止：前台的 schedule 与 local submit 的 launcher 都按停止宽限停掉 worker，这个 job 记为 error，说明是同一句；launcher 在停止之前落定这一刻，退出记录写退出码未知并带这句原因，`tick` 投影出的状态、归因与说明与前台相同。退出记录也写不进时 launcher 只在 `reconcile.log` 留一行，这个 job 停在 running，由处置结束；前台的退出记录写不进时同样只留一行，判定不读它。规则、依据与被拒方案在 [ADR 0042](../adr/0042-step-evidence-and-explain.md) 决策七第 1 条；SQLite 因此仍可能缺条（写不进的那一条与之后的事件），`explain` 补取时只报告读到的、不从缺席推出「没有执行」或「没有开过会话」（同篇决策四「数据来源」段）。
+两个 local 组合的读端遇到事件流出异常时，读事件通道的一方抛出 `EventStreamFailed` 的一个子类，事件流到此为止：一条事件写不进 SQLite 是 `EventRecordWriteFailed`；worker 发出的一行解析不出是 `EventLineUnparseable`，读端先解析、解析得出才落库，所以这一行不进 SQLite。两种情形前台的 schedule 与 local submit 的 launcher 都按停止宽限停掉 worker，这个 job 记为 error，说明是异常自带的同一句（解析不出时是「worker 异常：」加原错误）；worker 自己以非零退出码退出不在此列，照常按退出码判；前台的 schedule 在决定停止的那一刻按首次仲裁落定停止原因，停止期间到来的全体停止（fail-fast、使用方中断、发现 run 已被别处结束）与跨过的截止时刻都不改写它；launcher 在停止之前落定这一刻，退出记录写退出码未知并带这句原因，`tick` 投影出的状态、归因与说明与前台相同。退出记录也写不进时 launcher 只在 `reconcile.log` 留一行（末尾给出把这个 run 记为已结束的 `settle-runs` 整条命令），这个 job 停在 running，由处置结束；前台的退出记录写不进时同样只留一行，判定不读它。规则、依据与被拒方案在 [ADR 0042](../adr/0042-step-evidence-and-explain.md) 决策七第 1 条；SQLite 因此仍可能缺条（写不进或解析不出的那一行与之后的事件），`explain` 补取时只报告读到的、不从缺席推出「没有执行」或「没有开过会话」（同篇决策四「数据来源」段）。
 
 events 表里有**两个键空间**，在同一个 PK 下靠 SK 排序区分（`seq` 是 NUMBER 型 SK，Query 升序读）：
 

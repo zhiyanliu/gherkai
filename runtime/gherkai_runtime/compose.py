@@ -1160,6 +1160,17 @@ def copyable_option(name: str, value: object) -> str:
     return f"{name}={quoted}" if text.startswith("-") else f"{name} {quoted}"
 
 
+def settle_runs_command(run_id: "str | None" = None, *, report_dir) -> str:
+    """打给使用者照抄执行的本机 `gherkai settle-runs` 整条命令：给出 run 标识时只处理那一个，不给时处理全部未结束的 run 并清理暂存
+    目录。run 标识经 shell 转义，报告目录经 `copyable_option` 拼出（调用方传解析之后的绝对路径，ADR 0041 决策六）。命令行一侧的各条
+    说明与本机后台推进进程的日志都经这里拼出，拼法只有一处。"""
+    parts = ["gherkai", "settle-runs"]
+    if run_id is not None:
+        parts.append(shlex.quote(run_id))
+    parts.append(copyable_option("--report-dir", report_dir))
+    return " ".join(parts)
+
+
 @dataclass(frozen=True)
 class AwsIdentity:
     """一次 AWS 身份解析的结果：region（已落实成具体字符串，解析不出为 None）、profile（没有给为 None）与 profile 取自哪一层。"""

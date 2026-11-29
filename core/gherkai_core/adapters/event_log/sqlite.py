@@ -9,10 +9,10 @@ worker 事件（原始 ADR 0024 JSON 行 + worker 段单调 seq）+ 平台侧退
 **表结构镜像 DDB events 表**（[0024]/[0034]）：
 - events 表：(scope_id, seq) 复合主键，line 存原始 JSON 行，emit_ts 存 worker emit 墙钟（reduce_event 的 now）。
   worker 段单调数值 seq——per-run 进程读 fd3 时按到达顺序 1,2,3… 赋（worker 一个 scope 串行 emit）。
-- exits 表：(scope_id) 主键，exit_code（NULL 表示退出码未知：tick 的 launch 失败补偿、启动器因事件写不进而停掉 worker、wait 取不到退出码时出现；
+- exits 表：(scope_id) 主键，exit_code（NULL 表示退出码未知：tick 的 launch 失败补偿、启动器因事件流出异常而停掉 worker、wait 取不到退出码时出现；
   投影判 ERROR、非宽限）+ timed_out（超时标志：发过超时的停止请求，来源见 record_exit 与 [0034]「job timeout」节）+
-  reason（退出原因的归因串：本机由 tick 的 launch 失败补偿写「起 worker 失败：异常文本」，由启动器在事件写不进而停掉 worker 时写
-  `errors.EventRecordWriteFailed` 的那一句；观察到真实退出码的记录不带）+ exited_at（退出时刻，UTC 的 ISO 串，经 `serialize.instant_to_iso` 写、`instant_from_iso` 读；NULL 表示没有可观察的
+  reason（退出原因的归因串：本机由 tick 的 launch 失败补偿写「起 worker 失败：异常文本」，由启动器在事件流出异常（事件写不进、事件行解析不出）而停掉
+  worker 时写 `errors.EventStreamFailed` 的那一句；观察到真实退出码的记录不带）+ exited_at（退出时刻，UTC 的 ISO 串，经 `serialize.instant_to_iso` 写、`instant_from_iso` 读；NULL 表示没有可观察的
   退出时刻）。独立表即独立键空间（机制一：退出记录不占 worker 数值 seq 段，续号用的 `max_seq` 只看 events 表）。
 
 并发：detached 下后台推进进程写、reconciler 读（同进程内两职责）；本机一个 run 任何时刻至多一个推进器（[0034]「推进器与触发源」），
@@ -102,9 +102,9 @@ class SqliteEventLog:
 
         timed_out：发过超时的停止请求（本机启动器的检查线程到点停过 worker，ADR 0034「job timeout」节归因链）。
         reason：退出原因的归因串（port 对称 DDB）。本机宿主拿得到真实退出码，观察到的退出不带它；带它的只有两处，退出码都记为
-        未知：tick 的 launch 失败补偿（worker 没能启动、无退出码可观察）带「起 worker 失败：异常文本」；启动器因事件写不进本库而停掉
-        worker 时带 `EventRecordWriteFailed` 的那一句（ADR 0042 决策七第 1 条）。
-        exited_at：退出时刻（带时区）。启动器写它看到 worker 退出的那一刻（因事件写不进而停掉的，写决定停止的那一刻），launch 失败
+        未知：tick 的 launch 失败补偿（worker 没能启动、无退出码可观察）带「起 worker 失败：异常文本」；启动器因事件流出异常（事件写不进本库、
+        事件行解析不出）而停掉 worker 时带 `EventStreamFailed` 的那一句（ADR 0042 决策七第 1 条）。
+        exited_at：退出时刻（带时区）。启动器写它看到 worker 退出的那一刻（因事件流出异常而停掉的，写决定停止的那一刻），launch 失败
         补偿写失败的那一刻；None 即不记。
         写入方只记这些事实，是否已过截止时刻由投影判断。"""
         with self._connect() as conn:

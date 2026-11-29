@@ -8,6 +8,7 @@ launcher 读真 fd3 落 SQLite、真 handle.wait() 拿退出码写 task_exited�
 """
 from __future__ import annotations
 
+import json
 import os
 import signal
 import sqlite3
@@ -71,19 +72,21 @@ def _wait_until(predicate, timeout_s: float = 10.0) -> None:
 
 
 def _setup(tmp_path, holder, mode, *sids, timeout_s: float = 600.0, clock=_now, deadline_at: str = _FAR,
-           log: SqliteEventLog | None = None, resolver=None):
+           log: SqliteEventLog | None = None, resolver=None, jobs: tuple[Job, ...] | None = None):
     """建一个 run 与它的启动器。holder 收下建 run 时持生命期锁的描述符（用例传 `lock_holder` 夹具，用例结束时关闭）。clock 是
     启动器的截止时刻检查读的墙钟，用例须把同一个时钟交给推进循环（组合根两处注入的也是同一个读取点）：截止时刻由推进循环取的认领
-    时刻算出，两处时钟不同就比较不出意义。log 与 resolver 不给时用 run 目录旁的真实事件库与按 mode 起 echo_worker 的引擎。"""
-    meta = RunMeta(run_id="run-1", created_at="t0",
-                   jobs=tuple(_job(s, timeout_s=timeout_s) for s in sids), deadline_at=deadline_at)
+    时刻算出，两处时钟不同就比较不出意义。log 与 resolver 不给时用 run 目录旁的真实事件库与按 mode 起 echo_worker 的引擎。jobs
+    给出时运行定义用这几个 job（sids 不再用），否则按 sids 与 timeout_s 构造。"""
+    jobs = jobs if jobs is not None else tuple(_job(s, timeout_s=timeout_s) for s in sids)
+    meta = RunMeta(run_id="run-1", created_at="t0", jobs=jobs, deadline_at=deadline_at)
     log = log if log is not None else SqliteEventLog(tmp_path / "events.db")
     store = LocalRunStore(tmp_path, lock_holder=holder)
     store.create_run(meta, RunState(run_id="run-1", status=Status.PENDING,
-                                    jobs={s: JobState(s, Status.PENDING) for s in sids},
+                                    jobs={j.scope_id: JobState(j.scope_id, Status.PENDING) for j in jobs},
                                     started_at="t0", high_water_mark=0))
     # 测试显式给短 grace（echo_worker 收 SIGTERM 即协作退）；生产由组合根注 compose.engine_min_grace，参数无缺省
-    launcher = SubprocessLauncher(resolver or _echo_resolver(mode), log, min_grace_fn=lambda _engine: 1.0, clock=clock)
+    launcher = SubprocessLauncher(resolver or _echo_resolver(mode), log, min_grace_fn=lambda _engine: 1.0, clock=clock,
+                                  run_id="run-1", report_dir=tmp_path)
     return meta, log, store, launcher
 
 
@@ -152,7 +155,8 @@ def test_grace_query_failure_never_spawns_a_worker(tmp_path, lock_holder):
     def _old_worker(_engine: str) -> float:
         raise RuntimeError("引擎 novaact 的能力自述超时")  # 旧 worker 不认 --capabilities 的真实形态之一
 
-    launcher = SubprocessLauncher(lambda _name: _Spy(), log, min_grace_fn=_old_worker, clock=_now)
+    launcher = SubprocessLauncher(lambda _name: _Spy(), log, min_grace_fn=_old_worker, clock=_now,
+                                  run_id="run-1", report_dir=tmp_path)
     run_reconcile_loop("run-1", meta, log, store, launcher, max_concurrency=1,
                        poll_interval_s=0.05, clock=_now, result_store=LocalResultStore(tmp_path))
     assert spawned == []  # 下限取不到 → 一个 worker 都没起（无孤儿）
@@ -190,7 +194,8 @@ def test_report_is_generated_from_the_record_after_the_commit(tmp_path, lock_hol
     store.create_run(meta, RunState(run_id="run-1", status=Status.PENDING,
                                     jobs={s: JobState(s, Status.PENDING) for s in ("a", "b")},
                                     started_at=compose.now_iso(), high_water_mark=0))
-    launcher = SubprocessLauncher(_echo_resolver("pass"), log, min_grace_fn=lambda _engine: 1.0, clock=compose.now)
+    launcher = SubprocessLauncher(_echo_resolver("pass"), log, min_grace_fn=lambda _engine: 1.0, clock=compose.now,
+                                  run_id="run-1", report_dir=tmp_path)
     reports = _CapturingReports()
     run_reconcile_loop("run-1", meta, log, store, launcher, max_concurrency=2, poll_interval_s=0.05, clock=compose.now,
                        result_store=LocalResultStore(tmp_path), report_store=reports)
@@ -284,7 +289,8 @@ def test_loop_ends_on_a_run_ended_by_a_settling_ending_without_report(tmp_path, 
     before = inner.load_run_state("run-1")
     assert before.status == Status.ABORTED and {js.status for js in before.jobs.values()} == {Status.SKIPPED}  # 构造的前提
     spawned: list[str] = []
-    launcher = SubprocessLauncher(lambda _name: spawned.append(_name), log, min_grace_fn=lambda _engine: 1.0, clock=_now)
+    launcher = SubprocessLauncher(lambda _name: spawned.append(_name), log, min_grace_fn=lambda _engine: 1.0, clock=_now,
+                                  run_id="run-1", report_dir=tmp_path)
     store, reports = _BoundedReads(inner, limit=20), _RecordingReports()
 
     run_reconcile_loop("run-1", meta, log, store, launcher, max_concurrency=2,
@@ -461,7 +467,8 @@ def test_run_state_timestamps_share_one_format(tmp_path, lock_holder):
     store.create_run(meta, RunState(run_id="run-1", status=Status.PENDING,
                                     jobs={"a": JobState("a", Status.PENDING)},
                                     started_at=compose.now_iso(), high_water_mark=0))
-    launcher = SubprocessLauncher(_echo_resolver("pass"), log, min_grace_fn=lambda _engine: 1.0, clock=compose.now)
+    launcher = SubprocessLauncher(_echo_resolver("pass"), log, min_grace_fn=lambda _engine: 1.0, clock=compose.now,
+                                  run_id="run-1", report_dir=tmp_path)
     run_reconcile_loop("run-1", meta, log, store, launcher, max_concurrency=1,
                        poll_interval_s=0.05, clock=compose.now, result_store=LocalResultStore(tmp_path))
     state = store.load_run_state("run-1")
@@ -639,7 +646,8 @@ def test_the_loop_claims_and_commits_alike_with_or_without_the_high_water_mark(t
         raw = json.loads((root / "run-1" / "run_state.json").read_text(encoding="utf-8"))
         assert ("high_water_mark" in raw) is (hwm is not None)
         log = SqliteEventLog(root / "events.db")
-        launcher = SubprocessLauncher(_echo_resolver("pass"), log, min_grace_fn=lambda _engine: 1.0, clock=_now)
+        launcher = SubprocessLauncher(_echo_resolver("pass"), log, min_grace_fn=lambda _engine: 1.0, clock=_now,
+                                      run_id="run-1", report_dir=root)
         run_reconcile_loop("run-1", meta, log, store, launcher, max_concurrency=1,
                            poll_interval_s=0.05, clock=_now, result_store=LocalResultStore(root))
         state = store.load_run_state("run-1")
@@ -931,7 +939,8 @@ def test_a_cutoff_decided_before_the_exit_marks_the_exit_as_timed_out(tmp_path, 
     gate = tmp_path / "crash-now"
     monkeypatch.setenv("WORKER_CRASH_AFTER_FILE", str(gate))
     meta, log, store, _ = _setup(tmp_path, lock_holder, "crash", "a", timeout_s=60.0, clock=clock)
-    launcher = SubprocessLauncher(lambda _name: _Engine(), log, min_grace_fn=lambda _engine: 1.0, clock=clock)
+    launcher = SubprocessLauncher(lambda _name: _Engine(), log, min_grace_fn=lambda _engine: 1.0, clock=clock,
+                                  run_id="run-1", report_dir=tmp_path)
     reports = _CapturingReports()
     loop = _run_in_thread(meta, log, store, launcher, clock, reports, tmp_path)
     try:
@@ -993,6 +1002,12 @@ def _assert_dead_or_kill(pid_file: Path) -> None:
             os.killpg(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except PermissionError:
+            # 进程组正在退出时 killpg 可能报没有权限（macOS 上见过）：改为只强杀这个进程，不让清理的报错盖住下面的断言
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
     assert not alive, f"worker 进程 {alive} 仍存活"
 
 
@@ -1095,9 +1110,16 @@ def test_the_cutoff_is_compared_with_the_moment_the_stop_was_decided(tmp_path, m
 def test_the_pump_returns_after_stopping_the_worker_when_the_exit_record_cannot_be_written_either(tmp_path, monkeypatch,
                                                                                                     caplog):
     """事件与退出记录都写不进（磁盘仍然写不进）：启动器照样停下 worker，推进线程正常返回、不抛出；记一行日志，点名 job、带原错误，
-    说明 worker 已结束而记录里这个 job 仍在执行，以及检查磁盘与之后用 settle-runs 结束这个 run。库里没有退出记录，这个 job 留给已有的
-    途径结束。推进线程有时限：不停 worker 的实现在回收进程时一直等，用例在时限到时失败，并强杀留下的进程。"""
+    说明 worker 已结束而记录里这个 job 仍在执行，以及检查磁盘与之后用 settle-runs 结束这个 run：可以记为已结束的时刻由期限之后的余量
+    换算（把余量换成 600 秒，日志里随之是 10 分钟），命令是带这个 run 的标识与报告目录绝对路径的整条命令，交回命令行解析器还原出同一个
+    run 与报告目录。库里没有退出记录，这个 job 留给已有的途径结束。推进线程有时限：不停 worker 的实现在回收进程时一直等，用例在时限到
+    时失败，并强杀留下的进程。"""
     import logging
+    import shlex
+
+    from gherkai_core import run_deadline
+
+    monkeypatch.setattr(run_deadline, "OVERDUE_MARGIN_S", 600.0)
 
     done, raised = threading.Event(), []
 
@@ -1115,7 +1137,9 @@ def test_the_pump_returns_after_stopping_the_worker_when_the_exit_record_cannot_
     monkeypatch.setenv("WORKER_PID_FILE", str(pid_file))
     caplog.set_level(logging.WARNING, logger="gherkai_runtime.detached")
     log = _FullEventLog(tmp_path / "events.db", full_on="scenario_started", exits_full=True)
-    launcher = _Watched(_echo_resolver("hang"), log, min_grace_fn=lambda _engine: 1.0, clock=_now)
+    reports = tmp_path / "my reports"  # 带空格：命令里的报告目录要经转义才能照抄
+    launcher = _Watched(_echo_resolver("hang"), log, min_grace_fn=lambda _engine: 1.0, clock=_now,
+                        run_id="run-1", report_dir=reports)
     launcher.launch(_job("a"), cutoff_at=_one_hour_later())
     try:
         assert done.wait(20), "推进线程没有返回"
@@ -1126,7 +1150,105 @@ def test_the_pump_returns_after_stopping_the_worker_when_the_exit_record_cannot_
     [line] = [r for r in caplog.records if r.name == "gherkai_runtime.detached"]
     text = line.getMessage()
     assert text.startswith("job a 的结束状态写不进报告目录（database or disk is full）；它的 worker 已结束")
-    assert "gherkai settle-runs" in text
+    head, command = text.split("可以用 ", 1)
+    assert head.endswith("到了这个 run 的允许运行的时间之后再过 10 分钟，")
+    command = command.removesuffix(" 把它记为已结束")
+    assert shlex.split(command) == ["gherkai", "settle-runs", "run-1", "--report-dir", str(reports)]
+
+
+# ---------- 事件行解析不出（ADR 0042 决策七第 1 条）----------
+
+# echo_worker 的坏行形态 → 事件库里留下的事件类型（坏行之前的那几条）与这个 job 的归因。各形态的坏行之后都紧跟一条合法事件，它同样
+# 不该进库：开过会话的那一种紧跟的是这个会话的关闭事件，读到它时归因会变成 engine_error；scope_done 之后的那一种紧跟另一个会话的
+# 开启事件，读到它时归因会变成 release_failed
+_BAD_LINE_CASES = {
+    "bad_line_first": ([], "engine_error"),
+    "bad_line_after_session": (["scope_started", "session_opened"], "release_failed"),
+    "bad_line_after_done": (["scope_started", "scenario_started", "step_done", "step_done", "step_done", "scenario_done",
+                             "scope_done"], "engine_error"),
+}
+
+
+def _unparseable_reason(scope_id: str) -> str:
+    """echo_worker 的坏行解析不出时这个 job 的说明，取 adapter 抛出的那个异常类型自带的整句。"""
+    from gherkai_core.errors import EventLineUnparseable
+    from gherkai_core.wire import event_from_line
+
+    try:
+        event_from_line("this is not json")
+    except ValueError as e:
+        return str(EventLineUnparseable(scope_id, e))
+    raise AssertionError("坏行解析得出")
+
+
+def _mode_job(sid: str, mode: str) -> Job:
+    """scope 名为 mode:<形态> 的 job：同一个引擎下的各个 job 由此使用不同的 echo_worker 形态。"""
+    job = _job(sid)
+    return Job(scope_id=job.scope_id, scope_name=f"mode:{mode}", engine=job.engine, timeout_s=job.timeout_s,
+               scenarios=job.scenarios)
+
+
+def _stored_types(db: Path, scope_id: str) -> list[str]:
+    """事件库里这个 scope 的各行原始文本各自的事件类型，按 seq 排。直接读表、逐行按 JSON 读：坏行进了库时在这里报错。"""
+    with sqlite3.connect(db) as conn:
+        rows = conn.execute("SELECT line FROM events WHERE scope_id = ? ORDER BY seq", (scope_id,)).fetchall()
+    return [json.loads(line)["type"] for (line,) in rows]
+
+
+@pytest.mark.parametrize("mode", list(_BAD_LINE_CASES))
+def test_a_job_whose_worker_sends_an_unparseable_line_is_stopped_with_the_foreground_verdict(tmp_path, monkeypatch,
+                                                                                               lock_holder, mode):
+    """后台推进经真实组件（ADR 0042 决策七第 1 条）：真实的子进程 worker、启动器、推进循环与 SQLite 事件库。a 的 worker 发出一行不是
+    JSON 的东西（事件通道上的第一行、会话开启事件之后、scope_done 之后各一种），之后挂着只等停止请求；b 正常通过。推进结束即说明
+    启动器停下了 a 的 worker，进程都已不存在；推进循环照常继续，启动并完成了 b。a 的退出记录是退出码未知、不带超时标志、原因是解析
+    不出的那一句；事件库里只有坏行之前的那几条，坏行与紧跟其后的合法事件都不在库里。a 投影为 error（会话开启之后出坏行的那一种归因
+    release_failed、说明之后接释放提示，其余 engine_error），run 随之为 error。同一情形交给前台（同一个 worker、同一种事件记录器），
+    按同一套取法得到的结果逐项相同，前台的事件库里同样只有坏行之前的那几条。
+
+    两边都在自己的线程里执行、有时限，收尾时强杀留下的进程：后台不停 worker 时推进不结束，用例在时限到时失败；先落库后解析时投影
+    读到坏行即出错、推进循环随之结束而 run 停在执行中，用例在断言处失败。"""
+    from gherkai_core.adapters.event_log import EventRecordingEngine
+    from gherkai_core.schedule import ScheduleOpts, schedule
+
+    stored, error_type = _BAD_LINE_CASES[mode]
+    reason = _unparseable_reason("a")
+    assert reason.startswith("worker 异常：")
+    pid_file = tmp_path / "pids"
+    monkeypatch.setenv("WORKER_PID_FILE", str(pid_file))
+    meta, log, store, launcher = _setup(tmp_path, lock_holder, "pass", jobs=(_mode_job("a", mode), _mode_job("b", "pass")))
+    reports = _CapturingReports()
+    loop = _run_in_thread(meta, log, store, launcher, _now, reports, tmp_path)
+    loop.join(20)
+    try:
+        assert not loop.is_alive(), "worker 发出解析不出的一行之后后台推进没有结束"
+    finally:
+        _assert_dead_or_kill(pid_file)
+    assert len(_pids(pid_file)) == 2  # a 与 b 都启动过
+    state = store.load_run_state("run-1")
+    assert (state.status, state.jobs["a"].status, state.jobs["b"].status) == (Status.ERROR, Status.ERROR, Status.PASSED)
+    exits = {r.scope_id: r.exited for r in log.records() if r.kind == "exit"}
+    assert (exits["a"].exit_code, exits["a"].timed_out, exits["a"].reason) == (None, False, reason)
+    assert _stored_types(tmp_path / "events.db", "a") == stored
+    [background] = reports.results
+    run_status, _run_message, [(_, a_status, _, a_detail), (_, b_status, _, _)] = _verdict(background)
+    assert (run_status, a_status, a_detail[0], b_status) == (Status.ERROR, Status.ERROR, error_type, Status.PASSED)
+    assert a_detail[1].startswith(reason)
+
+    fg_pids = tmp_path / "fg-pids"
+    monkeypatch.setenv("WORKER_PID_FILE", str(fg_pids))
+    fg_log = SqliteEventLog(tmp_path / "fg-events.db")
+    engine = EventRecordingEngine(_echo_resolver("pass")("novaact"), fg_log)
+    out: dict = {}
+    foreground = _in_thread(lambda: out.setdefault("ex", schedule(
+        meta, lambda _name: engine, lambda _event: None,
+        opts=ScheduleOpts(max_concurrency=1, grace_period_s=1.0, wall_clock=_now, heartbeat_interval_s=0.05))))
+    foreground.join(20)
+    try:
+        assert not foreground.is_alive(), "worker 发出解析不出的一行之后前台没有停下它"
+    finally:
+        _assert_dead_or_kill(fg_pids)
+    assert _verdict(_foreground_result(out["ex"])) == _verdict(background)
+    assert _stored_types(tmp_path / "fg-events.db", "a") == stored
 
 
 # ---------- 判定存储的装配与保存明细失败（ADR 0030 决定三「保存明细失败」条）----------
