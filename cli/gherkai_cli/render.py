@@ -715,10 +715,12 @@ def plan_to_dict(jobs: list[Job], default_engine: str, dispatch: dict | None = N
 _NO_RECORD = "无记录（未执行或未上报）"          # 骨架有、判定记录没有的 step / scenario
 _THOUGHT_BUDGET = 800                            # 单段推理文本的字符预算（ADR 0042 决策四「文本预算」）
 # 补取提示的前半句：只在需要从事件流补取却补不到或不补取时打，后接原因（ADR 0042 决策七）。要补取的 job 状态是 aborted 或 error，
-# 状态已在 scope 行与判定行给出，这里不再说状态。没有判定明细的 job 的会话记录也取自事件流，补不到时连同会话一并说明（设备 job 的两个
-# 计量键随之为 null）；有判定明细的 job 会话取自明细，用前一句。机读输出的键名 aborted_hint 不随之改动
+# 状态已在 scope 行与判定行给出，这里不再说状态。前半句只说没有取到的那几项：有判定明细的 job 会话取自明细，只说 step（第一句）；
+# 没有判定明细的 job 的会话记录也取自事件流，读不到事件时连同会话一并说明（第二句），读到了事件、补上了 step 而没有会话记录时只说
+# 会话记录（第三句）；后两种情形设备 job 的两个计量键为 null。机读输出的键名 aborted_hint 不随之改动
 _ABORTED_PARTIAL_HINT = "无法从事件流补取本 job 已执行 step 的记录与证据"  # 后接原因（ADR 0042 决策七）
 _ABORTED_NO_SESSIONS_HINT = "无法从事件流补取本 job 已执行 step 的记录、证据与会话记录"  # 后接原因
+_ABORTED_SESSIONS_HINT = "无法从事件流补取本 job 的会话记录"  # 后接原因
 _FROM_EVENTS = "（记录取自事件流）"
 _UNFINISHED = "未完成"
 _EVIDENCE_MISSING_TEXT = {
@@ -765,11 +767,11 @@ def explain_to_dict(*, run_id: str, status: str | None, results: list[JobResult]
     recovered：scope_id → 从事件流补取的视图（`project.RecoveredScope`，ADR 0042 决策七），这里只用其中的 scenario：补到的 step 以
     record_source="events" 进文档，scenario 的 status 取事件流里的 scenario_done（没有即 null 并标 unfinished）。会话记录由调用方
     先放进 results 里那一项（`_explain_session_views`），这里与有明细的 job 同样渲染。
-    recovery_errors：scope_id → 需要补取却补不到或不补取时的原因（事件流读不到、事件流里没有这个 job 的记录、云端过了事件保留期），
-    落到该 scope 的 aborted_hint。
+    recovery_errors：scope_id → 需要补取却补不到或不补取时的原因（事件流读不到、事件流里没有读到这个 job 的事件、读到的事件里没有
+    会话记录、云端过了事件保留期），落到该 scope 的 aborted_hint。
     session_sources：scope_id → 会话记录与设备计量的来源（`verdict` / `events` / None），随 sessions 进文档为 `sessions_source`。
-    必传、results 里每个 scope 都要有一项：来源只有调用方知道（这个 job 有没有判定明细、补取到了没有），这里不设缺省，免得漏传时把
-    没有明细的 job 标成取自明细（`_explain_session_views` 给出它）。来源不是判定明细的 scope 补不到时，aborted_hint 连同会话一并说明。
+    必传、results 里每个 scope 都要有一项：来源只有调用方知道（这个 job 有没有判定明细、读到了会话记录没有），这里不设缺省，免得漏传时
+    把没有明细的 job 标成取自明细（`_explain_session_views` 给出它）。aborted_hint 的前半句按来源与补取结果给（`_recovery_hint_prefix`）。
     """
     scopes = []
     recovered = recovered or {}
@@ -839,10 +841,10 @@ def explain_to_dict(*, run_id: str, status: str | None, results: list[JobResult]
             "message": jr.message,
             "session_id": jr.session_id,
             "report_refs": [ref_to_dict(rr) for rr in jr.report_refs],
-            # 被中止或出错的 job 的 step 记录（没有判定明细的还有会话记录）正常从事件流补取（ADR 0042 决策七）；只有需要补取却读不到
+            # 被中止或出错的 job 的 step 记录（没有判定明细的还有会话记录）正常从事件流补取（ADR 0042 决策七）；只有需要补取却没有取到
             # 时才打这句并带原因。调用方只为需要补取的 job 给出原因
             "aborted_hint": (None if recovery_error is None
-                             else f"{_ABORTED_PARTIAL_HINT if sessions_source == 'verdict' else _ABORTED_NO_SESSIONS_HINT}：{recovery_error}"),
+                             else f"{_recovery_hint_prefix(sessions_source, rec_scope)}：{recovery_error}"),
             # 「这个 job 有没有任何 step 记录」是 job 的事实、按未筛的判定树算一次——渲染层据此在 scope 节点下给出 job 级判定；
             # 曾在筛后的 scenarios 上重算，--scenario/--step 筛剩无记录 step 时会把有完整记录的 job 误判为零记录。
             "has_step_records": bool(recorded),
@@ -864,9 +866,18 @@ def explain_to_dict(*, run_id: str, status: str | None, results: list[JobResult]
     return redact_deep({"run_id": run_id, "status": status, "scopes": scopes})  # 预热地址的令牌与证据里的签名类参数可能出现：整份脱敏（ADR 0035 决策 5）
 
 
+def _recovery_hint_prefix(sessions_source: "str | None", recovered_scope) -> str:
+    """aborted_hint 的前半句（ADR 0042 决策七「explain 的用法」）：会话取自判定明细的只说 step；会话也要从事件流取的，这次补取有结果
+    （`recovered_scope` 不为 None：读到了这个 job 的事件、step 已照常补上，只是没有会话记录）只说会话记录，没有结果的连同 step 与会话
+    一并说明。只看来源与补取结果这两项结构化的事实，不看原因句。"""
+    if sessions_source == "verdict":
+        return _ABORTED_PARTIAL_HINT
+    return _ABORTED_SESSIONS_HINT if recovered_scope is not None else _ABORTED_NO_SESSIONS_HINT
+
+
 def _device_keys_for_explain(jr: JobResult) -> dict:
     """explain 一个 scope 的会话与计量键：形状取判定明细的序列化（`job_result_to_dict`，不另写第二份），出现条件只按目标——设备目标恒带
-    `sessions` 与两个计量键，计量读不到（没有判定明细、事件流也补不到）时两键为 null、`sessions` 为空数组，不省键也不按 0 计；桌面目标
+    `sessions` 与两个计量键，计量读不到（没有判定明细、事件流里也没有读到会话记录）时两键为 null、`sessions` 为空数组，不省键也不按 0 计；桌面目标
     只在有会话记录时带 `sessions`（ADR 0042 决策四「JSON 形态」、ADR 0051 决策 7）。"""
     from gherkai_core.project import is_device_job
     from gherkai_core.serialize import job_result_to_dict

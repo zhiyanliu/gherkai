@@ -1857,7 +1857,7 @@ def test_ctrl_c_inside_create_run_says_the_run_may_exist(expose, tmp_path, monke
     cap = capsys.readouterr()
     assert rc == 130 and cap.out == ""
     assert (f"提交被中断。run {FIXED_RUN_ID} 可能已经写入云端，请先用 gherkai status {FIXED_RUN_ID} --backend cloud "
-            f"--prefix gherkai- --region us-east-1 --report-dir reports 查看{_TERMINAL_REMINDER}；查不到这个 run 再重新提交。") in cap.err
+            f"--prefix gherkai- --region us-east-1 --report-dir reports 查看{_TERMINAL_REMINDER}；过几秒仍查不到这个 run 再重新提交。") in cap.err
     assert "list-runs" not in cap.err
     tunnel_clause = "隧道已不再可用，这个 run 如果已经写入，其中要访问被测应用的 job 会失败。"
     assert (tunnel_clause in cap.err) is expose
@@ -1882,7 +1882,7 @@ def test_ctrl_c_inside_create_run_reminds_to_use_the_same_terminal_when_the_comm
     reminder = _TERMINAL_REMINDER if shown == "" else ""
     assert [ln for ln in cap.err.splitlines() if ln.startswith("提交被中断")] == [
         f"提交被中断。run {FIXED_RUN_ID} 可能已经写入云端，请先用 gherkai status {FIXED_RUN_ID} --backend cloud --prefix gherkai- "
-        f"--region us-east-1{shown} --report-dir reports 查看{reminder}；查不到这个 run 再重新提交。"]
+        f"--region us-east-1{shown} --report-dir reports 查看{reminder}；过几秒仍查不到这个 run 再重新提交。"]
     assert "env prof" not in cap.err
 
 

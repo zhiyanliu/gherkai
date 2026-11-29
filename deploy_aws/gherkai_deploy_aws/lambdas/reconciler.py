@@ -7,7 +7,11 @@
   结束写）。
 - `kicker_handler`（kicker）：runs 表 Stream 上 STATE 条目的新建（建这个 run 的两次 run 级定时触发、冷启动起首批）与使 run 成为终态的
   那次写（清扫），以及两族一次性定时触发：job 到点停止的一族，run 级一族里的期限那一次（停下执行中的 job、强制推进一次）与期限加
-  300 秒那一次（后端到期结束：经 runtime 的 `settle.settle_run` 处置，不推进）。只认这几种载荷，其余记一行日志、正常返回。
+  300 秒那一次（后端到期结束：经 runtime 的 `settle.settle_run` 处置，不推进）。
+
+**载荷分类**（`_classify_payload`，ADR 0034「推进器与触发源」第 2 条）：两个入口共用一处，按完整的外形认（键集恰为哪几个、各值的
+类型与取值），reconciler 只认流记录，kicker 认流记录与两族定时触发；其余记一行日志、正常返回。定时触发写进 Input 的载荷与这里认的
+外形出自同一组键名（`_job_timeout_input`、`_run_timer_input`）。
 
 **闸**（ADR 0054 决策九「落实时，后端各入口先过同一道闸」）：各入口先强一致读运行态、只看公共部分，不存在或已结束即清扫，读不出只记
 日志；未结束再读提交记录的头，别的格式写出或运行定义不可用即以结束写的 error 变体结束并清扫；其余装配之后推进。**清扫**
@@ -17,8 +21,10 @@
 
 **本地替身照不出、要在部署之后核的真实行为**：读运行态与读头的强一致（替身不模拟最终一致，测试只在调用参数上守）；流映射在调用
 失败或超时时把整批重投、重试用尽即丢弃，同一个 run 的记录落在同一分片、按序投递（`_each_run` 靠抛出换来的重试建立在这上面，
-ADR 0033 资源清单 13.）；两条过滤在真实的流上放过哪些写（ADR 0054 实测项 21）；按期望状态列 task 时刚启动与刚停止的 task 列不列得出、
-StopTask 对正在停止与已停止的 task 的返回（同一篇实测项 27）；执行角色没有桶的列举权限时，取不存在的 jobs 对象得到的是拒绝访问而不是
+ADR 0033 资源清单 13.）；两条过滤在真实的流上放过哪些写（ADR 0054 实测项 21）；按期望状态列 task 时刚启动与刚停止的 task 列不列
+得出、StopTask 对正在停止与已停止的 task 的返回（ADR 0054 实测项 27）；送达的事件的键集恰为载荷分类认的那几个：流映射送达的事件
+顶层只有 `Records`，Scheduler 把 Input 原样作为事件送达、不另加键（ADR 0034「推进器与触发源」第 2 条的前提，不成立时那一种载荷
+承载的推进与结束都不再发生）；执行角色没有桶的列举权限时，取不存在的 jobs 对象得到的是拒绝访问而不是
 「键不存在」（ADR 0033 资源清单 10.）；定时触发的调用失败之后由谁重试、重试几次，失败之后触发是否仍按完成之后删除（ADR 0054 实测项
 26）；Scheduler 对贴近当下的时刻的处理（建触发之前先比墙钟，已过的不建，见 `_arm_run_timers`；比过之后到 CreateSchedule 之间那一刻
 仍可能被拒，按建不成处理）；两次 run 级触发实际到达的时刻与先后（到达早于计划时刻时由共用的等待补足，`_wait_past`）；500 个 job 的
@@ -57,7 +63,7 @@ from enum import Enum
 from typing import NamedTuple
 
 
-def _run_ids_from_stream(event) -> set[str]:
+def _run_ids_from_stream(records: list) -> set[str]:
     """从 DDB Stream records 提取涉及的 run_id 集（PK=run_id#scope_id，取 # 前段）。去重——一个 batch 可能多条同 run。
 
     **REMOVE 记录跳过**：events 表开 TTL（`expires_at`，两引擎的 event sink 写 emit+7d），TTL 过期删除同样进
@@ -67,11 +73,11 @@ def _run_ids_from_stream(event) -> set[str]:
     IaC 侧的事件源 filter 同样滤掉 REMOVE（见 `stack.py` events 表的 `DynamoEventSource`）——那道要重新部署
     才生效，本道不依赖部署。已结束的 run 再被带到（迟到重投/手工重放）由 `_gate` 只清扫、不推演。
 
-    `Records` 是列表由调用方核过（`handler`）；外形不对的单条记录（不是字典、没有字符串的 pk、pk 里没有 run 标识）记一行日志、跳过，
-    同一批里别的记录照常（ADR 0034「推进器与触发源」第 2 条 reconciler 的口径）。
+    records 是载荷分类（`_classify_payload`）认出的流记录载荷里 `Records` 的值；外形不对的单条记录（不是字典、没有字符串的 pk、pk 里
+    没有 run 标识）记一行日志、跳过，同一批里别的记录照常（ADR 0034「推进器与触发源」第 2 条 reconciler 的口径）。
     """
     run_ids: set[str] = set()
-    for rec in event["Records"]:
+    for rec in records:
         if isinstance(rec, dict) and rec.get("eventName") == "REMOVE":
             continue
         ddb = rec.get("dynamodb") if isinstance(rec, dict) else None
@@ -280,9 +286,9 @@ class OneTimeSchedules:
 
 class EventBridgeTimeoutWatch:
     """job 截止时刻的云端到点触发器（ADR 0034「job timeout」节；`cloud_launcher.TimeoutWatch` 的实现）：CloudLauncher 起 task 前 arm 一个
-    one-time schedule（at 取 core 传来的截止时刻，即认领时刻加预算、以运行期限封顶，带秒）→ 到点 invoke kicker（payload
-    {"run_id","timeout_scope"}）走 job 到点停止。Scheduler 只承诺分钟精度、可能早于截止时刻触发，「不早于截止时刻」由处置侧复查保证
-    （`_handle_timeout`），不靠 at 的秒数。
+    one-time schedule（at 取 core 传来的截止时刻，即认领时刻加预算、以运行期限封顶，带秒）→ 到点 invoke kicker（载荷
+    `{run_id, timeout_scope}`，由 `_job_timeout_input` 生成，与 kicker 认的外形同一处定义）走 job 到点停止。Scheduler 只承诺分钟精度、
+    可能早于截止时刻触发，「不早于截止时刻」由处置侧复查保证（`_handle_timeout`），不靠 at 的秒数。
 
     名字 `names.job_timeout_schedule_name(run_id, scope_id)`：确定性（重复 arm 幂等，同名已在视作已武装）、合法字符集（scope_id 可含
     中文/路径，不能直接入名）、长度固定。建立经两族共用的 `OneTimeSchedules`。best-effort：调用方（CloudLauncher）兜异常，建不成时这个
@@ -297,8 +303,7 @@ class EventBridgeTimeoutWatch:
         # 到点时刻就是截止时刻本身（tick 认领时算好，与到点复查、防御扫同一算法），arm 晚于认领的间隔不推后到点。带秒而不取整到分钟：
         # 触发早于截止时刻的部分由处置侧复查补足，取整只会把取整与调度精度引入的推迟分量翻倍，异步投递与处置耗时另计（ADR 0034
         # 「job timeout」节被拒方案）。
-        self._schedules.create(names.job_timeout_schedule_name(run_id, scope_id), at,
-                               {"run_id": run_id, "timeout_scope": scope_id})
+        self._schedules.create(names.job_timeout_schedule_name(run_id, scope_id), at, _job_timeout_input(run_id, scope_id))
 
 
 @dataclass(frozen=True)
@@ -1011,8 +1016,8 @@ def _arm_run_timers(run_id: str, meta, backend: _Backend, *, now: _dt.datetime) 
     now 是建立之前读的那一次墙钟：时刻（写进 at() 的那个值）不晚于它的那一次不建——期限已过时，同一次调用里的推进已过停止认领的时刻、
     不认领，没有执行中的 job 时做到期的结束写，那一次触发没有可做的事；期限加 300 秒已过时同理。这样不依赖 Scheduler 对过去时刻的表现；
     贴近当下的时刻被拒时这条记录失败，重试时那个时刻已经过去、不再建。名字经命名真源（`names.run_timer_schedule_name`），载荷
-    `{run_id, run_timer}`，建立经两族共用的 `OneTimeSchedules`，同名已存在视为已建。建不成（含部署没有注入建触发所需的配置）不挡首轮
-    推进，只记一行日志、记进返回值。"""
+    `{run_id, run_timer}`（`_run_timer_input`，与 kicker 认的外形同一处定义），建立经两族共用的 `OneTimeSchedules`，同名已存在
+    视为已建。建不成（含部署没有注入建触发所需的配置）不挡首轮推进，只记一行日志、记进返回值。"""
     from gherkai_runtime import names
 
     unarmed: list[str] = []
@@ -1024,8 +1029,7 @@ def _arm_run_timers(run_id: str, meta, backend: _Backend, *, now: _dt.datetime) 
         try:
             if backend.schedules is None:
                 raise _SchedulesNotConfigured()
-            created = backend.schedules.create(names.run_timer_schedule_name(run_id, kind), at,
-                                               {"run_id": run_id, "run_timer": kind})
+            created = backend.schedules.create(names.run_timer_schedule_name(run_id, kind), at, _run_timer_input(run_id, kind))
         except Exception as exc:
             unarmed.append(kind)
             print(f"kicker: run {run_id} {text}的定时触发没有建成，首轮推进照常做，这条记录最后会失败、稍后重试：{exc}")
@@ -1244,16 +1248,92 @@ def _overdue_with_unreadable_state(run_id: str, backend: _Backend, confirm_past_
 
 
 # ============================================================================
+# 两个入口认的调用载荷（ADR 0034「推进器与触发源」第 2 条）
+# ============================================================================
+# 载荷由本产品自己建的流映射与定时触发送达，外形是确定的：每种按完整的外形认（键集恰为哪几个、各值的类型与取值），分类只在
+# `_classify_payload` 一处，两个入口共用、按它返回的种类分派。定时触发写进 Input 的载荷由紧挨着的两个生成函数给出，与分类认的
+# 外形引同一组键名。键 `run_id` 带出 run 标识，属跨版本不变的约定（ADR 0033 资源清单 15.）。
+
+_RECORDS_KEY = "Records"              # 流映射送达的一批记录
+_RUN_ID_KEY = "run_id"                # 两族定时触发带出的 run 标识
+_TIMEOUT_SCOPE_KEY = "timeout_scope"  # job 到点停止：到点的 job 的 scope
+_RUN_TIMER_KEY = "run_timer"          # run 级定时触发：种类（`names.RUN_TIMER_KINDS`）
+
+
+class _PayloadKind(Enum):
+    STREAM = "stream"              # 流记录：`{Records}`，值是列表
+    JOB_TIMEOUT = "job-timeout"    # job 到点停止：`{run_id, timeout_scope}`，两个值都是非空字符串
+    RUN_TIMER = "run-timer"        # run 级定时触发：`{run_id, run_timer}`，run_id 是非空字符串，run_timer 是两种之一
+    UNRECOGNISED = "unrecognised"  # 其余一切
+
+
+class _Payload(NamedTuple):
+    """载荷分类的结果：种类与按种类解析出的值，与种类无关的字段为 None。"""
+
+    kind: _PayloadKind
+    records: list | None = None  # 流记录：`Records` 的值
+    run_id: str | None = None    # 两种定时触发：run 标识
+    scope_id: str | None = None  # job 到点停止：scope
+    timer: str | None = None     # run 级定时触发：种类
+
+
+# 改这两种载荷的外形时，`_classify_payload` 要继续认改之前的外形，直到此前建下的触发都已执行：上一次部署建好、还没到点的触发会投递给
+# 新部署的 kicker（ADR 0037 决策 7），不认就是静默忽略。
+def _job_timeout_input(run_id: str, scope_id: str) -> dict:
+    """job 到点停止的触发写进 Input 的载荷（`EventBridgeTimeoutWatch.arm`）。"""
+    return {_RUN_ID_KEY: run_id, _TIMEOUT_SCOPE_KEY: scope_id}
+
+
+def _run_timer_input(run_id: str, kind: str) -> dict:
+    """run 级定时触发写进 Input 的载荷（`_arm_run_timers`）；kind 是 `names.RUN_TIMER_KINDS` 之一。"""
+    return {_RUN_ID_KEY: run_id, _RUN_TIMER_KEY: kind}
+
+
+def _is_text(value) -> bool:
+    return isinstance(value, str) and value != ""
+
+
+def _classify_payload(event) -> _Payload:
+    """一次调用的载荷 → 种类与解析出的值。认得出的只有三种，各按完整的外形：载荷是字典，键集恰为那一种的键，各值的类型与取值都对
+    （见 `_PayloadKind`）。别的一律认不出：不是字典的、带多余键的、几种外形混在一起的、缺键的、值的类型或取值不对的。不按「有没有
+    某个键」逐个去试：几种外形混在一起的载荷会落到后一种被处理（ADR 0034 被拒方案「按有没有某个键分辨载荷」）。流记录里单条记录的
+    外形不在这里看，由各入口逐条认。"""
+    from gherkai_runtime import names
+
+    if not isinstance(event, dict):
+        return _Payload(_PayloadKind.UNRECOGNISED)
+    keys = set(event)
+    if keys == {_RECORDS_KEY} and isinstance(event[_RECORDS_KEY], list):
+        return _Payload(_PayloadKind.STREAM, records=event[_RECORDS_KEY])
+    run_id = event.get(_RUN_ID_KEY)
+    if keys == {_RUN_ID_KEY, _TIMEOUT_SCOPE_KEY} and _is_text(run_id) and _is_text(event[_TIMEOUT_SCOPE_KEY]):
+        return _Payload(_PayloadKind.JOB_TIMEOUT, run_id=run_id, scope_id=event[_TIMEOUT_SCOPE_KEY])
+    timer = event.get(_RUN_TIMER_KEY)
+    if keys == {_RUN_ID_KEY, _RUN_TIMER_KEY} and _is_text(run_id) and isinstance(timer, str) and timer in names.RUN_TIMER_KINDS:
+        return _Payload(_PayloadKind.RUN_TIMER, run_id=run_id, timer=timer)
+    return _Payload(_PayloadKind.UNRECOGNISED)
+
+
+def _unrecognised_payload(label: str, event) -> dict:
+    """两个入口认不出的调用载荷（ADR 0034「推进器与触发源」第 2 条）：记一行日志、正常返回，不装配、不读表、不推进、不抛出——抛出会让
+    异步调用重试一个没有意义的载荷。日志只带载荷的键（不是字典时带它的类型），不带取值。"""
+    keys = sorted(map(str, event)) if isinstance(event, dict) else type(event).__name__
+    print(f"{label}: 认不出的调用载荷，不处理（键：{keys}）")
+    return {"ok": True, "runs": []}
+
+
+# ============================================================================
 # 两个入口
 # ============================================================================
 
 def handler(event, context):
     """events 表 Stream 入口（reconciler 主推进）：worker PutItem / task_exited 触发 → 对涉及的每个 run 过闸、推进一步。同一批里按
-    run 去重（`_run_ids_from_stream`），各 run 各自处理（`_each_run`）。载荷不是字典、或其中的 `Records` 不是列表时按认不出的载荷处理
-    （`_unrecognised_payload`：记一行日志、正常返回）。"""
-    if not (isinstance(event, dict) and isinstance(event.get("Records"), list)):
+    run 去重（`_run_ids_from_stream`），各 run 各自处理（`_each_run`）。只认流记录这一种载荷（`_classify_payload`），别的（含两种定时
+    触发的载荷）按认不出的载荷处理（`_unrecognised_payload`：记一行日志、正常返回）。"""
+    payload = _classify_payload(event)
+    if payload.kind is not _PayloadKind.STREAM:
         return _unrecognised_payload("reconciler", event)
-    run_ids = sorted(_run_ids_from_stream(event))
+    run_ids = sorted(_run_ids_from_stream(payload.records))
     if not run_ids:
         return {"ok": True, "runs": []}
     backend = _backend()
@@ -1300,12 +1380,12 @@ def _runs_record_kind(rec) -> tuple[str | None, str | None]:
     return None, run_id
 
 
-def _runs_from_runs_stream(event) -> dict[str, str]:
+def _runs_from_runs_stream(records: list) -> dict[str, str]:
     """runs 表流的一批记录 → {run 标识: 种类}，同一批里按 run 去重。同一个 run 在同一批里既有 STATE 的新建又有使它成为终态的写时按
     新建处理：新建一支同样先过闸，读到已结束即只清扫，与终态写那一支结果相同。认不出的记录记一行日志、跳过，不推进、不算失败。
-    `Records` 是列表由调用方核过（不是列表的载荷按认不出的载荷处理）。"""
+    records 是载荷分类（`_classify_payload`）认出的流记录载荷里 `Records` 的值。"""
     kinds: dict[str, str] = {}
-    for rec in event["Records"]:
+    for rec in records:
         kind, run_id = _runs_record_kind(rec)
         if kind is None:
             event_name = rec.get("eventName") if isinstance(rec, dict) else None
@@ -1316,45 +1396,22 @@ def _runs_from_runs_stream(event) -> dict[str, str]:
     return kinds
 
 
-def _job_timeout_payload(event) -> tuple[str, str] | None:
-    """job 到点停止的触发载荷 `{"run_id", "timeout_scope"}`（`EventBridgeTimeoutWatch.arm` 建的触发投递的）→（run 标识, scope），
-    形态不对时为 None。"""
-    if not isinstance(event, dict):
-        return None
-    run_id, scope_id = event.get("run_id"), event.get("timeout_scope")
-    if isinstance(run_id, str) and run_id and isinstance(scope_id, str) and scope_id:
-        return run_id, scope_id
-    return None
-
-
-def _run_timer_payload(event) -> tuple[str, str] | None:
-    """run 级定时触发的载荷 `{"run_id", "run_timer"}`（`_arm_run_timers` 建的触发投递的）→（run 标识, 种类）；种类不是期限那一次或期限
-    加 300 秒那一次（`names.RUN_TIMER_KINDS`）、或形态不对时为 None，按认不出的载荷处理。"""
-    from gherkai_runtime import names
-
-    if not isinstance(event, dict):
-        return None
-    run_id, kind = event.get("run_id"), event.get("run_timer")
-    if isinstance(run_id, str) and run_id and isinstance(kind, str) and kind in names.RUN_TIMER_KINDS:
-        return run_id, kind
-    return None
-
-
 def kicker_handler(event, context):
-    """kicker 入口：只认几种载荷，按载荷的形态分派（ADR 0034「推进器与触发源」第 2 条）。
+    """kicker 入口：只认三种载荷，载荷分类一次（`_classify_payload`，按完整的外形），按分出的种类分派（ADR 0034「推进器与触发源」
+    第 2 条）。
 
-    - **runs 表流记录**（`Records` 为列表）：按记录的种类分辨、不按读到的状态（`_runs_from_runs_stream`）。STATE 条目的新建：过闸之后先各自
-      尝试建这个 run 的两次 run 级定时触发（`_arm_run_timers`），再做首轮推进（冷启动：submit 建 run → kicker 起首批 task）；建不成不挡
-      首轮推进，推进之后把这条记录记为失败、由流重试（ADR 0054 决策九第 1 条「次序与失败」）。使 run 成为终态的那次写：过闸，读到已结束
-      即清扫，不推进。各 run 各自处理。
-    - **job 到点停止**（`{"run_id","timeout_scope"}`，EventBridge Scheduler 的到点 invoke，ADR 0034「job timeout」节）：先过闸（先看
+    - **runs 表流记录**（`{Records}`，值是列表）：按记录的种类分辨、不按读到的状态（`_runs_from_runs_stream`）。STATE 条目的新建：过闸
+      之后先各自尝试建这个 run 的两次 run 级定时触发（`_arm_run_timers`），再做首轮推进（冷启动：submit 建 run → kicker 起首批 task）；
+      建不成不挡首轮推进，推进之后把这条记录记为失败、由流重试（ADR 0054 决策九第 1 条「次序与失败」）。使 run 成为终态的那次写：过闸，
+      读到已结束即清扫，不推进。各 run 各自处理。
+    - **job 到点停止**（`{run_id, timeout_scope}`，EventBridge Scheduler 的到点 invoke，ADR 0034「job timeout」节）：先过闸（先看
       run、再看 job），再做 job 到点停止（仍 running 且截止时刻已到才 StopTask/收敛，触发早于截止时刻时先等到那时），然后照常推进一步
       （到点 invoke 本身即一次强制推进）；到点停止的复查读到运行态不存在或 run 已结束时当场清扫、不推进（ADR 0054 决策九第 2 条③）。
-    - **run 级定时触发**（`{"run_id","run_timer"}`，ADR 0054 决策九第 1 条）：`run_timer` 为期限那一次的走 `_on_deadline`（过闸、等过
+    - **run 级定时触发**（`{run_id, run_timer}`，ADR 0054 决策九第 1 条）：`run_timer` 为期限那一次的走 `_on_deadline`（过闸、等过
       期限、停下执行中的 job、强制推进一次、不做防御扫），为期限加 300 秒那一次的走 `_on_overdue`（后端到期结束：过闸、处置、清扫，不推进）。
       两次是彼此独立的调用，可能晚到、重复到达、先后颠倒；处置由写入序号裁定，三路停止由条件写裁定，推进幂等。
-    - 其余载荷（含只带 run 标识的、`run_timer` 取值认不出的、`Records` 不是列表的）记一行日志、正常返回，不推进、不抛出：抛出会让
-      异步调用重试一个没有意义的载荷（`_unrecognised_payload`）。
+    - 其余载荷（含只带 run 标识的、带多余键的、几种外形混在一起的、值的类型或取值不对的）记一行日志、正常返回，不装配、不读表、不推进、
+      不抛出：抛出会让异步调用重试一个没有意义的载荷（`_unrecognised_payload`）。
 
     三种定时触发到点之后的等待共用 `_wait_past`，可等的上界在临睡前按本次调用的剩余时间减去各自之后要做的事的预留算（`_wait_budget_s`）。
     定时触发的调用只带一个 run：记为失败的各项与这次触发本身要做的停止里的失败让这次调用失败，由 AWS 的重试再调用。
@@ -1364,8 +1421,9 @@ def kicker_handler(event, context):
     """
     from gherkai_runtime import compose, names
 
-    if isinstance(event, dict) and isinstance(event.get("Records"), list):
-        kinds = _runs_from_runs_stream(event)
+    payload = _classify_payload(event)
+    if payload.kind is _PayloadKind.STREAM:
+        kinds = _runs_from_runs_stream(payload.records)
         if not kinds:
             return {"ok": True, "runs": []}
         backend = _backend()
@@ -1386,9 +1444,8 @@ def kicker_handler(event, context):
 
         return _each_run("kicker", [(rid, lambda rid=rid, kind=kind: on_record(rid, kind)) for rid, kind in kinds.items()])
 
-    timeout = _job_timeout_payload(event)
-    if timeout is not None:
-        run_id, scope_id = timeout
+    if payload.kind is _PayloadKind.JOB_TIMEOUT:
+        run_id, scope_id = payload.run_id, payload.scope_id
         backend = _backend()
 
         def on_timeout() -> None:
@@ -1407,11 +1464,10 @@ def kicker_handler(event, context):
 
         return _each_run("kicker", [(run_id, on_timeout)])
 
-    timer = _run_timer_payload(event)
-    if timer is not None:
-        run_id, kind = timer
+    if payload.kind is _PayloadKind.RUN_TIMER:
+        run_id = payload.run_id
         backend = _backend()
-        if kind == names.RUN_TIMER_DEADLINE:
+        if payload.timer == names.RUN_TIMER_DEADLINE:
             on_timer, reserve_s = _on_deadline, _DEADLINE_HANDLING_RESERVE_S
         else:
             on_timer, reserve_s = _on_overdue, _OVERDUE_HANDLING_RESERVE_S
@@ -1419,14 +1475,6 @@ def kicker_handler(event, context):
             run_id, backend, budget_fn=lambda: _wait_budget_s(context, reserve_s)))])
 
     return _unrecognised_payload("kicker", event)
-
-
-def _unrecognised_payload(label: str, event) -> dict:
-    """两个入口认不出的调用载荷（ADR 0034「推进器与触发源」第 2 条）：记一行日志、正常返回，不装配、不推进、不抛出——抛出会让异步调用
-    重试一个没有意义的载荷。日志只带载荷的键（不是字典时带它的类型），不带取值。"""
-    keys = sorted(map(str, event)) if isinstance(event, dict) else type(event).__name__
-    print(f"{label}: 认不出的调用载荷，不处理（键：{keys}）")
-    return {"ok": True, "runs": []}
 
 
 def _wait_budget_s(context, reserve_s: float) -> float | None:

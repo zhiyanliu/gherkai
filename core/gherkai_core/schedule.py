@@ -56,7 +56,7 @@ from gherkai_core.model import (
     Status,
     StepDone,
 )
-from gherkai_core.errors import WorkerExitError
+from gherkai_core.errors import EventRecordWriteFailed, WorkerExitError
 from gherkai_core.ports import EngineResolver, JobSink, RunRecord, Sink
 from gherkai_core.project import (
     AbortCause,
@@ -586,7 +586,10 @@ class _Worker:
             # 只取有类型的退出码；异常消息不进 exit_reason，消息由终结函数按码给出。
             exited, exit_code = True, e.exit_code
         except Exception as e:  # 迭代中其它异常（事件行解析失败、sink 抛错等）：退出信息未知，worker 可能还活着 → 下面停它（别留孤儿进程）
-            exited, exit_code, exit_reason = True, None, f"worker 异常：{e}"
+            # 事件写不进事件库（ADR 0042 决策七第 1 条）同走这一支，只是说明不同：不是 worker 的问题，说明取异常自带的整句，与后台推进
+            # 进程写进退出记录的原因是同一句，两种执行方式经终结函数得到同一个判定
+            reason = str(e) if isinstance(e, EventRecordWriteFailed) else f"worker 异常：{e}"
+            exited, exit_code, exit_reason = True, None, reason
             stop_needed = True
         if observer_error is not None:
             # 运行期落库失败（ADR 0030 决定七）：不产生判定，以免把归因错误的 engine_error 写进结果；停掉本 worker 后重抛原异常

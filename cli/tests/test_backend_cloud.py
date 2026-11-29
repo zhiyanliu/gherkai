@@ -606,7 +606,7 @@ def test_cloud_submit_state_write_error_says_the_run_may_exist_and_how_to_check(
     [line] = [ln for ln in cap.err.splitlines() if "不确定" in ln]
     assert line == (f"submit --backend cloud 写入 run {_FIXED_RUN_ID} 的运行状态记录时出错（{boom}），不确定这个 run 有没有建成。"
                     f"请先用 gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- --region us-east-1 --report-dir reports "
-                    f"查看{_TERMINAL_REMINDER}；查不到这个 run 再重新提交。")
+                    f"查看{_TERMINAL_REMINDER}；过几秒仍查不到这个 run 再重新提交。")
     assert _NOT_CREATED not in cap.err and "已经存在" not in cap.err and "已提交" not in cap.err and "Traceback" not in cap.err
     assert [it["item_type"] for it in made["ddb_tables"][0].puts] == ["META"]
 
@@ -688,7 +688,7 @@ def test_cloud_submit_state_write_error_reminds_to_use_the_same_terminal_when_th
     [line] = [ln for ln in cap.err.splitlines() if "不确定" in ln]
     assert line == (f"submit --backend cloud 写入 run {_FIXED_RUN_ID} 的运行状态记录时出错（{boom}），不确定这个 run 有没有建成。"
                     f"请先用 gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- --region us-east-1{shown} "
-                    f"--report-dir reports 查看{reminder}；查不到这个 run 再重新提交。")
+                    f"--report-dir reports 查看{reminder}；过几秒仍查不到这个 run 再重新提交。")
     assert "env prof" not in cap.err
 
 
@@ -859,14 +859,14 @@ def test_copyable_options_are_assembled_only_by_the_shared_helper():
 
 def test_cloud_submit_interrupted_commands_carry_the_locator_and_the_report_prefix():
     """submit 被打断时的两种说法都给按 run 标识查看的 `status`，带定位后端的一段与报告前缀：建 run 中途的那一句与建 run 结果不确定的
-    那一句同一条命令、同一种结构（先查看，查不到这个 run 再重新提交）；建 run 已返回的给查进度的命令。"""
+    那一句同一条命令、同一种结构（先查看，过几秒仍查不到这个 run 再重新提交）；建 run 已返回的给查进度的命令。"""
     target = m.compose.resolve_cloud_target(prefix="p-", region="eu-west-1", profile="team dev")
     status = m._status_cmd("r1", cloud=target, report_dir="my reports")
     assert status == "gherkai status r1 --backend cloud --prefix p- --region eu-west-1 --profile 'team dev' --report-dir 'my reports'"
     assert m._cloud_submit_interrupted("creating", "r1", target=target, report_dir="my reports", tunnel_lost=False) == (
-        f"提交被中断。run r1 可能已经写入云端，请先用 {status} 查看；查不到这个 run 再重新提交。")
+        f"提交被中断。run r1 可能已经写入云端，请先用 {status} 查看；过几秒仍查不到这个 run 再重新提交。")
     uncertain = m._cloud_create_uncertain("r1", "CAUSE", target=target, report_dir="my reports", tunneled=False)
-    assert uncertain.endswith(f"请先用 {status} 查看；查不到这个 run 再重新提交。")
+    assert uncertain.endswith(f"请先用 {status} 查看；过几秒仍查不到这个 run 再重新提交。")
     assert m._cloud_submit_interrupted("created", "r1", target=target, report_dir="my reports", tunnel_lost=False) == (
         f"run r1 已经提交，提交命令随后被中断。查进度：{status}")
 
@@ -955,7 +955,7 @@ def test_cloud_submit_state_write_error_with_a_tunnel_releases_the_daemon_and_sa
     cap = capsys.readouterr()
     assert rc == 2 and cap.out == ""
     [line] = [ln for ln in cap.err.splitlines() if "不确定" in ln]
-    assert line.endswith("查不到这个 run 再重新提交。隧道已不再可用，这个 run 如果已经建成，其中要访问被测应用的 job 会失败。")
+    assert line.endswith("过几秒仍查不到这个 run 再重新提交。隧道已不再可用，这个 run 如果已经建成，其中要访问被测应用的 job 会失败。")
     assert daemon_when_reported == [(True, 0)]   # 会话已关闭，主体已经返回
     assert inline_children.only().notes == []    # 守护进程没有收到 run 的标识
 
@@ -1031,7 +1031,7 @@ def test_cloud_submit_state_write_error_gives_a_status_command_with_the_custom_r
     [line] = [ln for ln in cap.err.splitlines() if "不确定" in ln]
     assert line == (f"submit --backend cloud 写入 run {_FIXED_RUN_ID} 的运行状态记录时出错（{boom}），不确定这个 run 有没有建成。"
                     f"请先用 gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- --region us-east-1 --report-dir custom "
-                    f"查看{_TERMINAL_REMINDER}；查不到这个 run 再重新提交。{tail}")
+                    f"查看{_TERMINAL_REMINDER}；过几秒仍查不到这个 run 再重新提交。{tail}")
 
 
 # ---- 本机 run 只走 build_engines（SubprocessEngine），不注入 S3 落点 ----

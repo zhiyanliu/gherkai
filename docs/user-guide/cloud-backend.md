@@ -162,7 +162,7 @@ CDK 成功完成资源部署之后，命令继续执行 worker 镜像的三步�
 
 提交带设备目标或 `@app` 的 scope 时，另需读 `/<prefix>backend/device-farm-project` 参数（已含在上面的参数读权限里），以及产物桶 `apps/` 前缀的读、写、分段上传中止与打标签，和该前缀的列举。
 
-用 `explain` 读证据时另需：产物桶 `definitions/` 前缀上的 `s3:GetObject`（资源 `arn:aws:s3:::<prefix>artifacts/definitions/*`：读这个 run 的 job 列表，`explain` 以它列出每个 job 的用例与步，每次都要；缺它时以退出码 2 结束、不显示半份结果）；报告前缀（默认 `reports/`）下对象的 `s3:GetObject`（读判定明细与证据）；对被中止的 job 补取已执行 step 的记录、对执行中被结束的 job 取会话与设备占用时长时需要 events 表（`<prefix>events`）的 `dynamodb:Query`（上面这一级不含，要另加），缺它时 `explain` 照常输出，只在那个 job 下说明没能补取的原因，设备占用时长显示为未知（null）。events 表的记录只保留 7 天、按写入时刻逐条过期：job 开始执行超过 7 天之后，`explain` 不再为它查询 events 表、不从中补取，同样在那个 job 下说明原因；判定明细与证据不受这个期限影响。这几项都按对象的键读取，不需要桶的列举权限 `s3:ListBucket`。它开头读后端参数（`/<prefix>backend/*`）与读运行记录表所用的权限已含在上面这一级里。
+用 `explain` 读证据时另需：产物桶 `definitions/` 前缀上的 `s3:GetObject`（资源 `arn:aws:s3:::<prefix>artifacts/definitions/*`：读这个 run 的 job 列表，`explain` 以它列出每个 job 的用例与步，每次都要；缺它时以退出码 2 结束、不显示半份结果）；报告前缀（默认 `reports/`）下对象的 `s3:GetObject`（读判定明细与证据）；对被中止的 job 补取已执行 step 的记录、对执行中被结束的 job 取会话与设备占用时长时需要 events 表（`<prefix>events`）的 `dynamodb:Query`（上面这一级不含，要另加），缺它时 `explain` 照常输出，这次查看里要补取的每个 job 下都说明没能补取的原因，其中要取会话的设备 job 的设备占用时长显示为未知（null）。events 表的记录只保留 7 天、按写入时刻逐条过期：job 开始执行超过 7 天之后，`explain` 不再为它查询 events 表、不从中补取，同样在那个 job 下说明原因；判定明细与证据不受这个期限影响。这几项都按对象的键读取，不需要桶的列举权限 `s3:ListBucket`。它开头读后端参数（`/<prefix>backend/*`）与读运行记录表所用的权限已含在上面这一级里。
 
 用 `gherkai list-runs --backend cloud` 列出 run 时，另需运行记录表索引上的 `dynamodb:Query`，资源要写成索引 ARN `arn:aws:dynamodb:<区域>:<账号>:table/<prefix>runs/index/status_group-run_id-index`（表 ARN 上的 `Query` 授权覆盖不到索引），以及表 ARN 上的 `dynamodb:BatchGetItem`（按 run_id 读回运行状态）；它读表结构用的 `dynamodb:DescribeTable` 与读版本戳用的参数读权限已含在上面这一级里。`list-runs` 只读、不需要任何写权限，不用这个命令的成员可以不给这两项。
 

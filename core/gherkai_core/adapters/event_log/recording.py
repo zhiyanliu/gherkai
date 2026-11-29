@@ -5,11 +5,16 @@
 零新序列化；seq 按到达序在该 scope 内单调递增，从库里已有的 max_seq 续号（同一 scope 重试或继续运行时幂等）；emit_ts 取到达时刻。
 
 同步 run 的记录器也写**退出记录**：事件流自然结束或 worker 以非零退出码结束时按退出码写一条，被 schedule
-主动停止（stop）时在停止完成后写——这样同步 run 的 events.db 与 detached 的形态相同（事件加退出记录），`explain` 的补取读到的是
-完整的事件流，不会把一个已结束的 job 当成仍在运行。
+主动停止（stop）时在停止完成后写——这样同步 run 的 events.db 与 detached 的形态相同（事件加退出记录），`explain` 的补取读到的事件流
+带着退出记录，不会把一个已结束的 job 当成仍在运行。
+
+两种落库失败的处理不同。一条事件写不进时，`raw_sink` 的异常经 `subprocess_engine._read_events` 成为 `EventRecordWriteFailed`，
+事件流到此为止，调度循环停掉 worker、把这个 job 记为 error（ADR 0042 决策七第 1 条）。退出记录写不进时不打断执行，只记一行日志：
+前台的判定不读它（见 `_ExitRecorder.record`）。
 """
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -19,6 +24,8 @@ from gherkai_core.adapters.subprocess_engine import SubprocessEngine, Subprocess
 from gherkai_core.errors import WorkerExitError
 from gherkai_core.model import Event, Job
 from gherkai_core.ports import WorkerHandle
+
+logger = logging.getLogger("gherkai_core.adapters.event_log.recording")
 
 
 def make_raw_sink(event_log: SqliteEventLog, scope_id: str) -> Callable[[str], None]:
@@ -47,6 +54,7 @@ class _ExitRecorder:
         self._handle = handle
         self._done = False
         self._recorded: int | None = None
+        self._warned = False  # 退出记录写不进的那一行日志只记一次（用真码覆盖未知码时可能写第二次）
         self._lock = threading.Lock()
 
     def record(self, exit_code: int | None) -> None:
@@ -57,8 +65,12 @@ class _ExitRecorder:
             self._recorded = exit_code
             try:
                 self._event_log.record_exit(self._scope_id, exit_code)
-            except Exception:
-                pass  # 落库失败不拖垮执行（与 raw_sink 同一口径）；判定真值走 RunPersistence，不依赖这条记录
+            except Exception as e:
+                # 前台的判定由调度循环从它读到的事件流得出、经 RunPersistence 落库，不读这条记录，所以写不进时不打断执行，只记一行日志。
+                # 这与事件写不进时停掉 job 不同：那时后台推进进程的判定缺了输入（ADR 0042 决策七第 1 条）
+                if not self._warned:
+                    self._warned = True
+                    logger.warning("job %s 的结束状态写不进报告目录（%s）；这次执行的判定不受影响", self._scope_id, e)
 
 
 class _RecordingHandle:
@@ -90,6 +102,8 @@ class _RecordingHandle:
 
 
 def _recording_events(events: Iterator[Event], recorder: _ExitRecorder, handle: SubprocessWorkerHandle) -> Iterator[Event]:
+    """原样转交事件，在事件流结束时写退出记录。其余异常（事件写不进事件库、事件行解析失败）原样抛出、这里不写：worker 还活着，
+    schedule 随后停它，退出记录在停止完成后写。"""
     try:
         yield from events
     except WorkerExitError as e:  # 非零退出码（含被信号强杀的负码）：按异常上的码记，再原样抛给 schedule

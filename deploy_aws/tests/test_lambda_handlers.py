@@ -1,5 +1,5 @@
-"""Lambda handler 测试（ADR 0034；后端各入口共用的闸与清扫见 ADR 0054 决策九）：退出观察者 _extract、两条流的记录解析与 kicker 的
-载荷分派、job 到点停止、闸、清扫与一批记录里各 run 的失败隔离。
+"""Lambda handler 测试（ADR 0034；后端各入口共用的闸与清扫见 ADR 0054 决策九）：退出观察者 _extract、两条流的记录解析、两个入口
+共用的载荷分类、job 到点停止、闸、清扫与一批记录里各 run 的失败隔离。
 
 事件格式解析用实际运行抓到的 ECS STOPPED event / DDB Stream event 形状；闸与清扫另有一组走 moto 内存表运行真 handler（各入口在
 运行态不存在、已结束、读不出、提交记录不可用时的处理是行为契约，解析测不出来），ECS 用记录调用的替身。
@@ -128,31 +128,27 @@ def _stream_record(pk):
 
 
 def test_run_ids_single():
-    event = {"Records": [_stream_record("run-1#features/x.feature:7")]}
-    assert reconciler._run_ids_from_stream(event) == {"run-1"}
+    assert reconciler._run_ids_from_stream([_stream_record("run-1#features/x.feature:7")]) == {"run-1"}
 
 
 def test_run_ids_dedup_multi_scope_same_run():
     """同 run 多 scope 的多条 stream record → 去重成一个 run_id（handler 每 run tick 一次）。"""
-    event = {"Records": [
-        _stream_record("run-1#a"), _stream_record("run-1#b"), _stream_record("run-1#a"),
-    ]}
-    assert reconciler._run_ids_from_stream(event) == {"run-1"}
+    records = [_stream_record("run-1#a"), _stream_record("run-1#b"), _stream_record("run-1#a")]
+    assert reconciler._run_ids_from_stream(records) == {"run-1"}
 
 
 def test_run_ids_multi_run():
-    event = {"Records": [_stream_record("run-1#a"), _stream_record("run-2#b")]}
-    assert reconciler._run_ids_from_stream(event) == {"run-1", "run-2"}
+    assert reconciler._run_ids_from_stream([_stream_record("run-1#a"), _stream_record("run-2#b")]) == {"run-1", "run-2"}
 
 
 def test_run_ids_skips_ttl_remove_records():
     """events 表 TTL 过期删除同样进 Stream（带 Keys 的 REMOVE 记录）→ 必须不算 run：它不携带新信息，不为它推进一次
     （推进方本次读到终态即返回）。"""
     removed = dict(_stream_record("run-1#a"), eventName="REMOVE")
-    assert reconciler._run_ids_from_stream({"Records": [removed]}) == set()
+    assert reconciler._run_ids_from_stream([removed]) == set()
     # 混批：同批里的正常写入照常推进（别退化成「整批丢弃」）
     kept = dict(_stream_record("run-2#a"), eventName="INSERT")
-    assert reconciler._run_ids_from_stream({"Records": [removed, kept]}) == {"run-2"}
+    assert reconciler._run_ids_from_stream([removed, kept]) == {"run-2"}
 
 
 def test_run_ids_keeps_modify_and_records_without_event_name():
@@ -160,14 +156,14 @@ def test_run_ids_keeps_modify_and_records_without_event_name():
     观察者以真退出码/归因重写）在 Stream 上是 MODIFY，白名单会把这类携带新归因的写入静默滤掉；缺 eventName
     的记录形状同样照收。"""
     modified = dict(_stream_record("run-1#a"), eventName="MODIFY")
-    assert reconciler._run_ids_from_stream({"Records": [modified]}) == {"run-1"}
-    assert reconciler._run_ids_from_stream({"Records": [_stream_record("run-1#a")]}) == {"run-1"}
+    assert reconciler._run_ids_from_stream([modified]) == {"run-1"}
+    assert reconciler._run_ids_from_stream([_stream_record("run-1#a")]) == {"run-1"}
 
 
 def test_run_ids_scope_with_colon_not_hash():
     """scope_id 含 : （feature:行号）但不含 #——rsplit('#',1) 正确只切 run_id#scope 的分隔。"""
-    event = {"Records": [_stream_record("20260719T04Z-abc#features/deterministic_step.feature:7")]}
-    assert reconciler._run_ids_from_stream(event) == {"20260719T04Z-abc"}
+    records = [_stream_record("20260719T04Z-abc#features/deterministic_step.feature:7")]
+    assert reconciler._run_ids_from_stream(records) == {"20260719T04Z-abc"}
 
 
 # ---------- kicker 对 runs 表流记录的分辨（ADR 0054 决策九第 1 条：按记录的种类，不按读到的状态）----------
@@ -189,8 +185,8 @@ def _terminal_modify(run_id, status_group="passed"):
 def test_kicker_tells_the_state_insert_from_the_ending_write_by_the_record_kind():
     """kicker 按流记录的种类分辨两种写（ADR 0054 决策九第 1 条，ADR 0033 资源清单 13.）：STATE 条目的新建是新 run，STATE 条目的修改
     且新映像的状态分组不是 live 是使 run 成为终态的那次写；每种终态的分组值都算。"""
-    event = {"Records": [_runs_stream_record("run-1"), _terminal_modify("run-2"), _terminal_modify("run-3", "error")]}
-    assert reconciler._runs_from_runs_stream(event) == {
+    records = [_runs_stream_record("run-1"), _terminal_modify("run-2"), _terminal_modify("run-3", "error")]
+    assert reconciler._runs_from_runs_stream(records) == {
         "run-1": reconciler._NEW_RUN, "run-2": reconciler._RUN_ENDED, "run-3": reconciler._RUN_ENDED}
 
 
@@ -201,7 +197,7 @@ def test_kicker_takes_each_run_once_per_batch_and_the_new_run_kind_wins(order):
     records = [_runs_stream_record("run-1"), _terminal_modify("run-1")]
     if order == "modify-first":
         records.reverse()
-    assert reconciler._runs_from_runs_stream({"Records": records}) == {"run-1": reconciler._NEW_RUN}
+    assert reconciler._runs_from_runs_stream(records) == {"run-1": reconciler._NEW_RUN}
 
 
 @pytest.mark.parametrize("record", [
@@ -218,51 +214,201 @@ def test_kicker_takes_each_run_once_per_batch_and_the_new_run_kind_wins(order):
 def test_kicker_skips_and_logs_a_stream_record_it_does_not_recognise(record, capsys):
     """认不出的流记录（两条过滤本不放过的：META 的新建与修改、状态分组仍是 live 的修改、REMOVE、形态不对的）记一行日志、跳过，同一批里
     认得出的照常；不推进、不算失败。"""
-    event = {"Records": [record, _runs_stream_record("run-2")]}
-    assert reconciler._runs_from_runs_stream(event) == {"run-2": reconciler._NEW_RUN}
+    assert reconciler._runs_from_runs_stream([record, _runs_stream_record("run-2")]) == {"run-2": reconciler._NEW_RUN}
     assert "跳过一条认不出的运行状态表流记录" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("payload", [
-    pytest.param({"run_id": "run-x"}, id="run-id-only"),
-    pytest.param({"test": "kick"}, id="unknown-keys"),
-    pytest.param({"run_id": "run-x", "timeout_scope": ""}, id="empty-scope"),
-    pytest.param({"run_id": 7, "timeout_scope": "a"}, id="run-id-not-a-string"),
-    pytest.param({"run_id": "run-x", "run_timer": "expiry"}, id="unknown-run-timer"),
-    pytest.param({"run_id": "run-x", "run_timer": ["deadline"]}, id="run-timer-not-a-string"),
-    pytest.param({"run_id": "", "run_timer": "deadline"}, id="run-timer-without-run-id"),
-    pytest.param(["run-x"], id="not-a-dict"),
-    pytest.param({"Records": 7}, id="records-not-a-list"),
-    pytest.param({"Records": None}, id="records-null"),
-    pytest.param({"Records": "abc"}, id="records-a-string"),
-    pytest.param({"Records": {"a": 1}}, id="records-a-dict"),
-])
-def test_kicker_logs_and_ignores_a_payload_it_does_not_recognise(payload, monkeypatch, capsys):
-    """kicker 只认流记录（`Records` 为列表）、job 到点的 `{run_id, timeout_scope}` 与 run 级定时触发的 `{run_id, run_timer}`（`run_timer`
-    为 deadline 或 overdue，ADR 0034「推进器与触发源」第 2 条）：其余载荷（含只带 run 标识的、run_timer 取值认不出的、`Records` 不是
-    列表的）记一行日志、正常返回，不推进、不抛出——抛出会让异步调用重试一个没有意义的载荷。连组合根都不装配。`Records` 不是列表的
-    载荷不当作一批流记录逐个元素去认（那样会记成几条认不出的流记录，或在遍历时抛出）。"""
-    monkeypatch.setattr(reconciler, "_backend", lambda: pytest.fail("认不出的载荷不该装配任何东西"))
+# ---------- 两个入口的载荷分类（ADR 0034「推进器与触发源」第 2 条：按完整的外形认，分类只有一处、两个入口共用）----------
+
+def _legal_payloads(stream_record) -> dict[str, dict]:
+    """三种认得出的载荷各一份：流记录（带给定的一条记录）、job 到点停止、run 级定时触发（期限加 300 秒那一次）。"""
+    return {"stream": {"Records": [stream_record]},
+            "job-timeout": {"run_id": "run-1", "timeout_scope": "a"},
+            "run-timer": {"run_id": "run-1", "run_timer": "overdue"}}
+
+
+def _wrong_values(key: str) -> dict[str, object]:
+    """换掉 key 的值时取的错值：错的类型、空串、null。Records 的对的类型是列表，另三个键是非空字符串；run_timer 另取一个认不出的种类。"""
+    values = {"int": 7, "bool": True, "dict": {"S": "run-1"}, "empty": "", "null": None}
+    values.update({"str": "run-1#a"} if key == "Records" else {"list": ["run-1"]})
+    if key == "run_timer":
+        values["unknown"] = "expiry"
+    return values
+
+
+def _with_keys(payload: dict, source: dict, keys: list[str]) -> dict[str, dict]:
+    """把 source 里的 keys 并进 payload（payload 已有的键不变），id 后缀 → 载荷；并进 Records 时它分别取列表与非列表的值。"""
+    merged = {**{k: source[k] for k in keys}, **payload}
+    if "Records" not in keys:
+        return {"": merged}
+    return {f"(Records={i})": {**merged, "Records": v} for i, v in (("list", source["Records"]), ("int", 7), ("null", None))}
+
+
+def _malformed_payloads(stream_record) -> list:
+    """由三种认得出的载荷逐一变形生成的认不出的载荷（pytest.param，id 写明怎样变的）：加一个多余的键；把另两种载荷的键逐个并进来，
+    再整份并进来，三种并在一起（Records 取列表与非列表）；把每个值换成错的类型、空串、null；去掉一个键。另加几种与三种都不沾边的：
+    不是字典的、空字典、只有无关键的。同一个载荷只留一份。"""
+    legal = _legal_payloads(stream_record)
+    found: dict[str, object] = {}
+
+    def add(variant_id: str, payload) -> None:
+        if not any(payload == seen and type(payload) is type(seen) for seen in found.values()):
+            found[variant_id] = payload
+
+    for name, payload in legal.items():
+        add(f"{name}+extra-key", {**payload, "source": "aws.scheduler"})
+        for other_name, other in legal.items():
+            new_keys = [k for k in other if k not in payload]
+            if other_name == name or not new_keys:
+                continue
+            for key in new_keys:
+                for suffix, merged in _with_keys(payload, other, [key]).items():
+                    add(f"{name}+{other_name}.{key}{suffix}", merged)
+            for suffix, merged in _with_keys(payload, other, new_keys).items():
+                add(f"{name}+{other_name}{suffix}", merged)
+        for key in payload:
+            add(f"{name}-without-{key}", {k: v for k, v in payload.items() if k != key})
+            for value_id, value in _wrong_values(key).items():
+                add(f"{name}.{key}={value_id}", {**payload, key: value})
+    everything = {k: v for p in legal.values() for k, v in p.items()}
+    for suffix, merged in _with_keys({}, everything, list(everything)).items():
+        add(f"all-three{suffix}", merged)
+    for variant_id, payload in (("not-a-dict-list", ["run-1"]), ("not-a-dict-str", "run-1"), ("not-a-dict-null", None),
+                                ("not-a-dict-int", 7), ("empty-dict", {}), ("unrelated-keys", {"test": "kick"})):
+        add(variant_id, payload)
+    return [pytest.param(p, id=i) for i, p in found.items()]
+
+
+def test_the_three_recognised_payloads_classify_into_their_kind_and_values():
+    """三种载荷按完整的外形认出，解析出的值取自载荷；与种类无关的字段为空。"""
+    P, K = reconciler._Payload, reconciler._PayloadKind
+    record = _runs_stream_record("run-1")
+    legal = _legal_payloads(record)
+    assert reconciler._classify_payload(legal["stream"]) == P(K.STREAM, records=[record])
+    assert reconciler._classify_payload({"Records": []}) == P(K.STREAM, records=[])
+    assert reconciler._classify_payload(legal["job-timeout"]) == P(K.JOB_TIMEOUT, run_id="run-1", scope_id="a")
+    assert reconciler._classify_payload(legal["run-timer"]) == P(K.RUN_TIMER, run_id="run-1", timer="overdue")
+    assert reconciler._classify_payload({"run_id": "run-1", "run_timer": "deadline"}) == P(K.RUN_TIMER, run_id="run-1",
+                                                                                           timer="deadline")
+
+
+def _assert_left_alone(label: str, out: str, assembled: list, advancer_calls: list, cloud_env, runs_before, fake_ecs,
+                       recorded_schedules) -> None:
+    """认不出的载荷：恰好记一行认不出的日志，没有装配后端、没有任何 AWS 调用（不读表、不起停 task、不建触发），runs 表一个属性没变。"""
+    lines = out.splitlines()
+    assert len(lines) == 1 and lines[0].startswith(f"{label}: 认不出的调用载荷"), lines
+    assert assembled == [] and advancer_calls == [], (assembled, advancer_calls)
+    assert _runs_items(cloud_env) == runs_before
+    assert (fake_ecs.listed, fake_ecs.described, fake_ecs.stopped, fake_ecs.run_tasks) == ([], [], [], [])
+    assert recorded_schedules.calls == []
+
+
+def _seed_a_run_every_recognised_payload_would_change(cloud_env, fake_ecs, monkeypatch) -> tuple[list, list]:
+    """建一个过了期限 401 秒的 run（a 在执行、它的 task 在列、b 还没有启动）：三种认得出的载荷交给入口都会读表、改动 runs 表的条目并
+    停掉 a 的 task，期限加 300 秒那一次另把 run 结束。返回 runs 表此刻的全部条目与记下装配后端的列表。"""
+    _seed_claimed_run(cloud_env, ["a"], pending=["b"], deadline_at=_iso_ago(401))
+    fake_ecs.add("arn:task/a")
+    assembled: list = []
+    real = reconciler._backend
+    monkeypatch.setattr(reconciler, "_backend", lambda: assembled.append(True) or real())
+    return _runs_items(cloud_env), assembled
+
+
+@pytest.mark.parametrize("payload", _malformed_payloads(_runs_stream_record("run-1")))
+def test_kicker_logs_and_ignores_any_payload_not_exactly_of_a_recognised_shape(payload, cloud_env, fake_ecs,
+                                                                               recorded_schedules, monkeypatch, capsys,
+                                                                               _advancer_calls):
+    """kicker 只认三种载荷，各按完整的外形（ADR 0034「推进器与触发源」第 2 条）：流记录 `{Records}`、job 到点停止
+    `{run_id, timeout_scope}`、run 级定时触发 `{run_id, run_timer}`。由三种逐一变形得到的载荷（多一个键、几种外形混在一起、值的类型
+    或取值不对、少一个键）与不是字典的载荷都认不出：记一行日志、正常返回，不装配后端、不读表、不推进、不抛出。run 是三种认得出的载荷
+    都会改动的那一种（`_seed_a_run_every_recognised_payload_would_change`），按「有没有某个键」去认时这里的混合载荷会推进或结束它。"""
+    runs_before, assembled = _seed_a_run_every_recognised_payload_would_change(cloud_env, fake_ecs, monkeypatch)
+    capsys.readouterr()
+
     assert reconciler.kicker_handler(payload, None) == {"ok": True, "runs": []}
-    out = capsys.readouterr().out
-    assert out.count("kicker: 认不出的调用载荷") == 1 and "认不出的运行状态表流记录" not in out, out
+
+    _assert_left_alone("kicker", capsys.readouterr().out, assembled, _advancer_calls, cloud_env, runs_before, fake_ecs,
+                       recorded_schedules)
 
 
 @pytest.mark.parametrize("payload", [
-    pytest.param(["run-1#a"], id="not-a-dict"),
-    pytest.param({}, id="no-records"),
-    pytest.param({"run_id": "run-1"}, id="run-id-only"),
-    pytest.param({"Records": None}, id="records-null"),
-    pytest.param({"Records": 7}, id="records-not-a-list"),
-    pytest.param({"Records": "run-1#a"}, id="records-a-string"),
-    pytest.param({"Records": {"dynamodb": {}}}, id="records-a-dict"),
-])
-def test_reconciler_logs_and_ignores_a_payload_it_does_not_recognise(payload, monkeypatch, capsys):
-    """reconciler 与 kicker 同一口径（ADR 0034「推进器与触发源」第 2 条）：载荷不是字典、或其中的 `Records` 不是列表时记一行日志、正常
-    返回，不推进、不抛出。连组合根都不装配。"""
-    monkeypatch.setattr(reconciler, "_backend", lambda: pytest.fail("认不出的载荷不该装配任何东西"))
+    pytest.param({"run_id": "run-1", "timeout_scope": "a"}, id="job-timeout"),
+    pytest.param({"run_id": "run-1", "run_timer": "deadline"}, id="deadline-timer"),
+    pytest.param({"run_id": "run-1", "run_timer": "overdue"}, id="overdue-timer"),
+] + _malformed_payloads(_stream_record("run-1#a")))
+def test_reconciler_logs_and_ignores_every_payload_but_a_stream_batch(payload, cloud_env, fake_ecs, recorded_schedules,
+                                                                       monkeypatch, capsys, _advancer_calls):
+    """reconciler 只认流记录这一种（ADR 0034「推进器与触发源」第 2 条），与 kicker 共用同一处分类：两种定时触发的载荷与由三种逐一变形
+    得到的载荷都记一行日志、正常返回，不装配后端、不读表、不推进。"""
+    runs_before, assembled = _seed_a_run_every_recognised_payload_would_change(cloud_env, fake_ecs, monkeypatch)
+    capsys.readouterr()
+
     assert reconciler.handler(payload, None) == {"ok": True, "runs": []}
-    assert capsys.readouterr().out.count("reconciler: 认不出的调用载荷") == 1
+
+    _assert_left_alone("reconciler", capsys.readouterr().out, assembled, _advancer_calls, cloud_env, runs_before, fake_ecs,
+                       recorded_schedules)
+
+
+def test_a_job_timeout_payload_with_a_non_list_records_starts_nothing(cloud_env, fake_ecs):
+    """几种外形混在一起的载荷不按其中一种处理：期限之前的 run 收到 `{"Records": 7, "run_id", "timeout_scope"}`，没有认领、没有
+    RunTask。同一个 run 随后收到这份载荷去掉 Records 之后的 job 到点停止，照常推进、认领并起 task（这里的 run 确实会被推进）。"""
+    store = _seed_run(cloud_env["runs"])
+
+    assert reconciler.kicker_handler({"Records": 7, "run_id": "run-1", "timeout_scope": "a"}, None) == {"ok": True, "runs": []}
+    assert store.load_run_state("run-1").jobs["a"].status == Status.PENDING
+    assert fake_ecs.run_tasks == []
+
+    reconciler.kicker_handler({"run_id": "run-1", "timeout_scope": "a"}, None)
+    assert store.load_run_state("run-1").jobs["a"].status == Status.RUNNING and len(fake_ecs.run_tasks) == 1
+
+
+def test_an_overdue_timer_payload_with_a_null_records_ends_nothing(cloud_env, fake_ecs):
+    """过了期限 401 秒的 run 收到 `{"Records": null, "run_id", "run_timer": "overdue"}`：run 没有被结束、task 没有被停。同一个 run 随后
+    收到去掉 Records 之后的期限加 300 秒那一次，照常结束它、停掉 task（这里的 run 确实会被结束）。"""
+    store = _seed_claimed_run(cloud_env, ["a"], deadline_at=_iso_ago(401))
+    fake_ecs.add("arn:task/a")
+
+    assert reconciler.kicker_handler({"Records": None, "run_id": "run-1", "run_timer": "overdue"}, None) == {
+        "ok": True, "runs": []}
+    state = store.load_run_state("run-1")
+    assert (state.status, state.jobs["a"].status) == (Status.RUNNING, Status.RUNNING)
+    assert fake_ecs.stopped == []
+
+    reconciler.kicker_handler({"run_id": "run-1", "run_timer": "overdue"}, None)
+    assert store.load_run_state("run-1").status == Status.ABORTED
+    assert [c["task"] for c in fake_ecs.stopped] == ["arn:task/a"]
+
+
+def test_the_inputs_written_into_the_timers_classify_back_to_what_was_written(cloud_env, fake_ecs, recorded_schedules):
+    """定时触发写进 Input 的载荷与 kicker 认的外形出自同一处定义（ADR 0034「推进器与触发源」第 2 条）：kicker 收到 STATE 条目的新建，
+    建两次 run 级定时触发、首轮推进认领 a 时建它的到点触发；三次实际写出的 Input 逐个交给分类，都认得出，解析出的值与写入的相同。
+    scope 是带 `#`、中文与路径的用户文本时同样认得出、原样解析回来。"""
+    import json
+
+    P, K = reconciler._Payload, reconciler._PayloadKind
+
+    def parsed(inputs: list[str]) -> list:
+        out = []
+        for text in inputs:
+            payload = json.loads(text)
+            got = reconciler._classify_payload(payload)
+            if got.kind is K.JOB_TIMEOUT:
+                assert payload == {"run_id": got.run_id, "timeout_scope": got.scope_id}, payload
+            else:
+                assert got.kind is K.RUN_TIMER and payload == {"run_id": got.run_id, "run_timer": got.timer}, payload
+            out.append(got)
+        return sorted(out, key=repr)
+
+    _seed_run(cloud_env["runs"])
+    reconciler.kicker_handler({"Records": [_runs_stream_record("run-1")]}, None)
+    assert parsed([c["Target"]["Input"] for c in recorded_schedules.calls]) == sorted([
+        P(K.RUN_TIMER, run_id="run-1", timer="deadline"), P(K.RUN_TIMER, run_id="run-1", timer="overdue"),
+        P(K.JOB_TIMEOUT, run_id="run-1", scope_id="a")], key=repr)
+
+    client = _FakeSchedulerClient()
+    scope = "features/结账#流程/x.feature:7"
+    reconciler.EventBridgeTimeoutWatch(_schedules(client)).arm("run-2", scope, _dt.datetime(2999, 1, 1, tzinfo=_dt.timezone.utc))
+    assert parsed([c["Target"]["Input"] for c in client.calls]) == [P(K.JOB_TIMEOUT, run_id="run-2", scope_id=scope)]
 
 
 @pytest.mark.parametrize("record", [
@@ -277,7 +423,7 @@ def test_reconciler_logs_and_ignores_a_payload_it_does_not_recognise(payload, mo
 def test_reconciler_skips_and_logs_a_stream_record_it_does_not_recognise(record, capsys):
     """一批里外形不对的单条记录逐条跳过、记一行日志，同一批里认得出的照常（ADR 0034「推进器与触发源」第 2 条 reconciler 的口径）：
     不抛出（抛出会让流重试整批），也不静默丢掉（日志里看得出这条记录为什么没有带起推进）。"""
-    assert reconciler._run_ids_from_stream({"Records": [record, _stream_record("run-2#a")]}) == {"run-2"}
+    assert reconciler._run_ids_from_stream([record, _stream_record("run-2#a")]) == {"run-2"}
     assert capsys.readouterr().out.count("reconciler: 跳过一条认不出的事件表流记录") == 1
 
 
@@ -1706,9 +1852,12 @@ def _needs_of(call: _AwsCall) -> list[_Need]:
       403，推进器取 jobs 对象与判定明细都按「键不存在」分支（ADR 0030 决定六「jobs 对象取不到时」），所以每一次取对象另要求桶上的列举；
       PutObject 带 `Tagging` 另需 `s3:PutObjectTagging`，带 ACL 或对象锁定的参数另需对应的动作；列举对象与 HeadBucket 是桶上的
       `s3:ListBucket`。
-    - ECS：RunTask 的资源是任务定义（带 revision 的 ARN），另需对任务定义里两个角色（task execution role 与这个引擎的 task role）的
-      `iam:PassRole`（传给 `ecs-tasks.amazonaws.com`），带 tag 时另需 `ecs:TagResource`；DescribeTasks、StopTask 的资源是 task ARN；
-      ListTasks 按条件键 `ecs:cluster` 求值；请求不给 cluster 时是缺省 cluster。
+    - ECS：RunTask 的资源是任务定义（带 revision 的 ARN），另需对这个 task 实际用的两个角色（task execution role 与 task role）的
+      `iam:PassRole`（传给 `ecs-tasks.amazonaws.com`），带 tag 时另需 `ecs:TagResource`。两个角色按请求实际指定的换算：请求的
+      `overrides` 里给了 `executionRoleArn` 或 `taskRoleArn` 时是给出的那个，按它的 ARN 记作另一个角色；没有给时是任务定义里的
+      execution role 与这个引擎的 task role。清单以逻辑 id 记这两个角色，推进器的环境里也没有它们的 ARN，所以请求里显式给出的角色这里
+      认不出是清单里的哪一个，一律报出；部署以后若把角色的 ARN 注入推进器、请求按它给出，换算要改成按注入的 ARN 认。DescribeTasks、
+      StopTask 的资源是 task ARN；ListTasks 按条件键 `ecs:cluster` 求值；请求不给 cluster 时是缺省 cluster。
     - Scheduler：CreateSchedule 的资源是 `schedule/<group>/<名字>`（不给 group 时是 default）；`ActionAfterCompletion=DELETE` 另需同一资源上的
       `scheduler:DeleteSchedule`（ADR 0033 资源清单 15.）；Target 里的执行角色要 `iam:PassRole`，`iam:PassedToService` 为
       `scheduler.amazonaws.com`。
@@ -1779,11 +1928,16 @@ def _needs_of(call: _AwsCall) -> list[_Need]:
             if not task_def.startswith("arn:"):
                 task_def = f"arn:aws:ecs:{region}:{_ACCOUNT}:task-definition/{task_def}"
             family = task_def.split(":task-definition/", 1)[1].split(":", 1)[0]
-            task_role = next((f"TaskRole{e.capitalize()}" for e in _GRANT_ENGINES if family == f"{env['PREFIX']}{e}-worker"),
-                             f"任务定义 {family} 的 task role")
+            overrides = p.get("overrides") or {}
+            # 请求在 overrides 里指定了角色时传的是指定的那个，没有指定时才是任务定义里的
+            execution_role = (f"角色 {overrides['executionRoleArn']}" if overrides.get("executionRoleArn")
+                              else "TaskExecutionRole")
+            task_role = (f"角色 {overrides['taskRoleArn']}" if overrides.get("taskRoleArn")
+                         else next((f"TaskRole{e.capitalize()}" for e in _GRANT_ENGINES
+                                    if family == f"{env['PREFIX']}{e}-worker"), f"任务定义 {family} 的 task role"))
             to_ecs = (("iam:PassedToService", "ecs-tasks.amazonaws.com"),)
             needs = [_Need("ecs:RunTask", task_def, (("ecs:cluster", cluster),)),
-                     _Need("iam:PassRole", "TaskExecutionRole", to_ecs), _Need("iam:PassRole", task_role, to_ecs)]
+                     _Need("iam:PassRole", execution_role, to_ecs), _Need("iam:PassRole", task_role, to_ecs)]
             if p.get("tags") or p.get("propagateTags") not in (None, "NONE"):
                 needs.append(_Need("ecs:TagResource", _task_arn("新起的 task", cluster)))
             return needs
@@ -1892,6 +2046,19 @@ def _call(service: str, operation: str, **params) -> _AwsCall:
     pytest.param(_call("ecs", "ListTasks", startedBy="run-1"),
                  [_Need("ecs:ListTasks", "*", (("ecs:cluster", f"arn:aws:ecs:us-east-1:{_ACCOUNT}:cluster/default"),))],
                  id="list-without-cluster-is-the-default-cluster"),
+    pytest.param(_call("ecs", "RunTask", cluster="gherkai-cluster", taskDefinition=_WORKER_REV,
+                       overrides={"containerOverrides": []}),
+                 [_Need("ecs:RunTask", _WORKER_REV, (("ecs:cluster", f"arn:aws:ecs:us-east-1:{_ACCOUNT}:cluster/gherkai-cluster"),)),
+                  _Need("iam:PassRole", "TaskExecutionRole", (("iam:PassedToService", "ecs-tasks.amazonaws.com"),)),
+                  _Need("iam:PassRole", "TaskRoleNovaact", (("iam:PassedToService", "ecs-tasks.amazonaws.com"),))],
+                 id="run-task-passes-the-roles-of-its-task-definition"),
+    pytest.param(_call("ecs", "RunTask", cluster="gherkai-cluster", taskDefinition=_WORKER_REV,
+                       overrides={"taskRoleArn": f"arn:aws:iam::{_ACCOUNT}:role/r1",
+                                  "executionRoleArn": f"arn:aws:iam::{_ACCOUNT}:role/r2"}),
+                 [_Need("ecs:RunTask", _WORKER_REV, (("ecs:cluster", f"arn:aws:ecs:us-east-1:{_ACCOUNT}:cluster/gherkai-cluster"),)),
+                  _Need("iam:PassRole", f"角色 arn:aws:iam::{_ACCOUNT}:role/r2", (("iam:PassedToService", "ecs-tasks.amazonaws.com"),)),
+                  _Need("iam:PassRole", f"角色 arn:aws:iam::{_ACCOUNT}:role/r1", (("iam:PassedToService", "ecs-tasks.amazonaws.com"),))],
+                 id="run-task-passes-the-roles-its-request-names"),
     pytest.param(_call("scheduler", "CreateSchedule", Name="run-timer-x", GroupName=_SCHEDULE_GROUP, ActionAfterCompletion="DELETE",
                        Target={"Arn": _KICKER_ARN, "RoleArn": _SCHEDULER_ROLE_ARN}),
                  [_Need("scheduler:CreateSchedule", f"arn:aws:scheduler:us-east-1:{_ACCOUNT}:schedule/gherkai-schedules/run-timer-x"),
@@ -1902,8 +2069,9 @@ def _call(service: str, operation: str, **params) -> _AwsCall:
 def test_the_call_guard_converts_calls_by_the_aws_authorization_rules(call, needs):
     """换算不是 API 名到动作名的一对一（`_needs_of` 的依据）：带对象 tag 的 PutObject 另需 PutObjectTagging，HeadObject 按 GetObject 授权、
     取对象另需桶上的列举，对索引的 Query 的资源是索引，DynamoDB 的资源是表 ARN（表名按客户端所在的区域与账户补全，发到别的区域的同名表
-    是另一张表，给出部署所在区域的本表 ARN 与给表名是同一张），不给 cluster 的 ListTasks 按缺省 cluster 求值，完成之后删除的定时触发
-    另需 DeleteSchedule 并把执行角色传给 Scheduler。"""
+    是另一张表，给出部署所在区域的本表 ARN 与给表名是同一张），不给 cluster 的 ListTasks 按缺省 cluster 求值，RunTask 传的角色按请求
+    实际指定的换算（只覆盖容器的 env 时是任务定义里的两个，overrides 里给出角色时是给出的那个），完成之后删除的定时触发另需
+    DeleteSchedule 并把执行角色传给 Scheduler。"""
     assert _needs_of(call) == needs
 
 
@@ -1919,6 +2087,11 @@ def test_the_call_guard_converts_calls_by_the_aws_authorization_rules(call, need
     pytest.param(_call("ecs", "RunTask", cluster="gherkai-cluster", taskDefinition="gherkai-novaact-worker"), id="run-by-family"),
     pytest.param(_call("ecs", "RunTask", cluster="other", taskDefinition=_WORKER_REV), id="run-in-another-cluster"),
     pytest.param(_call("ecs", "RunTask", taskDefinition=_WORKER_REV), id="run-without-cluster"),
+    pytest.param(_call("ecs", "RunTask", cluster="gherkai-cluster", taskDefinition=_WORKER_REV,
+                       overrides={"taskRoleArn": f"arn:aws:iam::{_ACCOUNT}:role/another"}), id="run-with-another-task-role"),
+    pytest.param(_call("ecs", "RunTask", cluster="gherkai-cluster", taskDefinition=_WORKER_REV,
+                       overrides={"executionRoleArn": f"arn:aws:iam::{_ACCOUNT}:role/another"}),
+                 id="run-with-another-execution-role"),
     pytest.param(_call("s3", "PutObject", Bucket=_BUCKET, Key="definitions/run-1/x.json"), id="write-under-the-definitions-prefix"),
     pytest.param(_call("s3", "PutObject", Bucket=_BUCKET, Key="apps/0123/app.apk", Tagging="gherkai=app"),
                  id="tagged-write-under-the-app-prefix"),
@@ -1941,7 +2114,8 @@ def test_the_call_guard_converts_calls_by_the_aws_authorization_rules(call, need
 def test_the_call_guard_reports_a_call_the_list_does_not_cover(call):
     """清单没有授予的、清单显式拒绝的、或换算表里没有的调用都报出来（本节夹具收尾时据此让用例失败）：runs 表的 PutItem、events 表的
     Scan、对索引的 Query、删对象、别的桶、不带 cluster 或在别的 cluster（含名字以本 cluster 名开头的）里列、描述与停 task、按 family
-    名起 task、在别的 cluster 里或不给 cluster 起 task、写定义前缀与应用前缀下的对象（带不带对象 tag）、建在 default group 里的定时触发
+    名起 task、在别的 cluster 里或不给 cluster 起 task、起 task 时显式传清单之外的 task role 或 execution role、写定义前缀与应用前缀下的
+    对象（带不带对象 tag）、建在 default group 里的定时触发
     都要报；不认识的服务与操作同样报。资源带区域与账户的服务按完整的资源标识比：发到别的区域的同名表、cluster 与 group，别的账户的
     同名表，都不是清单里的那一个。"""
     assert len(_uncovered([call])) == 1, _uncovered([call])
@@ -1991,6 +2165,29 @@ def test_the_call_guard_reports_a_handler_write_into_a_reserved_prefix(cloud_env
     assert len(problems) == 1, problems
     assert "带对象 tag" in problems[0] and f"清单显式拒绝 s3:PutObject 于 ArtifactsBucket/{reserved}/run-1/jobs-in/" in problems[0], \
         problems
+
+
+@pytest.mark.parametrize("role_key", ["taskRoleArn", "executionRoleArn"])
+def test_the_call_guard_reports_a_handler_run_task_that_passes_a_role_outside_the_list(cloud_env, fake_ecs, _advancer_calls,
+                                                                                    role_key):
+    """推进器起 task 的请求在 overrides 里显式带上清单之外的角色时，这道记录按请求实际指定的角色换算 `iam:PassRole`、报出它：kicker 收到
+    STATE 条目的新建、首轮推进起 task，发往 ECS 的请求在转交给记录之前被带上这个角色（模拟以后在这条路径上改了传的角色）。按任务定义的
+    两个角色换算时这次调用被放过。核对之后清空记录：这条用例要的就是这次报错，收尾时不再报。"""
+    role = f"arn:aws:iam::{_ACCOUNT}:role/not-in-the-list"
+    forward = fake_ecs.run_task
+
+    def run_task(**kw):
+        return forward(**{**kw, "overrides": {**kw["overrides"], role_key: role}})
+
+    fake_ecs.run_task = run_task
+    _seed_run(cloud_env["runs"])
+    reconciler.kicker_handler({"Records": [_runs_stream_record("run-1")]}, None)
+    assert [t["overrides"].get(role_key) for t in fake_ecs.run_tasks] == [role], "没有起 task，断言会空转"
+
+    problems = _uncovered(_advancer_calls)
+    _advancer_calls.clear()
+    assert len(problems) == 1, problems
+    assert problems[0].startswith("ecs RunTask") and f"清单没有授予 iam:PassRole 于 角色 {role}" in problems[0], problems
 
 
 def test_the_call_guard_records_only_what_the_handlers_send(cloud_env, monkeypatch, _advancer_calls):
@@ -3387,8 +3584,8 @@ def test_kicker_uses_definition_worker_task_defs(cloud_env):
 def test_run_ids_scope_id_containing_hash_is_split_from_the_left():
     """scope_id 是 @scope 的用户文本、可含 #；run_id 由 compose 生成不含 # → 必须从左切，否则该 run 的整条
     events Stream 会被抽成错的 run_id、reconciler 静默 no-op（主推进链断）。"""
-    event = {"Records": [_stream_record("20260909T000000Z-a3f9c1#checkout#step-2")]}
-    assert reconciler._run_ids_from_stream(event) == {"20260909T000000Z-a3f9c1"}
+    records = [_stream_record("20260909T000000Z-a3f9c1#checkout#step-2")]
+    assert reconciler._run_ids_from_stream(records) == {"20260909T000000Z-a3f9c1"}
 
 
 def test_handle_timeout_leaves_a_stopping_task_to_the_observer(timeout_built, tmp_path, monkeypatch):

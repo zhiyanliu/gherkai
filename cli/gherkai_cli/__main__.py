@@ -2294,15 +2294,16 @@ def _cloud_submit_interrupted(stage: str, run_id: "str | None", *, target: "comp
     `created`（建 run 已经返回）。`tunnel_lost`：带隧道、且守护进程没有确认收到 run 的标识——它的标准输入随中断关闭，它随之关闭会话。
     隧道那半句只说隧道已不再可用，不说原因与时刻：守护进程可能在中断之前已经退出，它关闭会话也可能在 submit 退出之后才完成。
     给出的命令是按 run 标识查看的 `status`（`_status_cmd`），按这次提交解析出的云端目标定位，另带这次提交的报告前缀 `report_dir`。
-    `creating` 与建 run 结果不确定（`_cloud_create_uncertain`）是同一种不确定，同一条命令、同一种结构：先查看，查不到这个 run 再重新
-    提交，命令之后的提醒同出自 `_reminder_without_profile`。这时 run 标识已知，`status` 按标识强一致地读运行态，查不到才说明没有写入；
-    `list-runs` 的清单来自最终一致的索引，又只列最近的若干条，清单里没有它不能说明没有写入（ADR 0035 决策 3「云端 `submit`」）。"""
+    `creating` 与建 run 结果不确定（`_cloud_create_uncertain`）是同一种不确定，同一条命令、同一种结构：先查看，过几秒仍查不到这个 run
+    再重新提交（`_RESUBMIT_IF_STILL_ABSENT`），命令之后的提醒同出自 `_reminder_without_profile`。这时 run 标识已知，`status` 按标识
+    强一致地读运行态；`list-runs` 的清单来自最终一致的索引，又只列最近的若干条，清单里没有它不能说明没有写入（ADR 0035 决策 3「云端
+    `submit`」）。"""
     if stage == "before":
         return "已停止提交，没有建立 run。"
     if stage == "creating":
         tail = "隧道已不再可用，这个 run 如果已经写入，其中要访问被测应用的 job 会失败。" if tunnel_lost else ""
         return (f"提交被中断。run {run_id} 可能已经写入云端，请先用 {_status_cmd(run_id, cloud=target, report_dir=report_dir)} "
-                f"查看{_reminder_without_profile(target)}；查不到这个 run 再重新提交。{tail}")
+                f"查看{_reminder_without_profile(target)}；{_RESUBMIT_IF_STILL_ABSENT}{tail}")
     tail = "隧道已不再可用，这个 run 里要访问被测应用的 job 会失败。" if tunnel_lost else ""
     return f"run {run_id} 已经提交，提交命令随后被中断。{tail}查进度：{_status_cmd(run_id, cloud=target, report_dir=report_dir)}"
 
@@ -2314,6 +2315,9 @@ def _cloud_submit_interrupted(stage: str, run_id: "str | None", *, target: "comp
 _PROFILE_FROM_TERMINAL_REMINDER = ("（命令里没有带 profile，所用的凭证取决于终端里的 AWS 环境变量（如 AWS_PROFILE）与执行时读到的"
                                    "项目配置文件，请在环境变量与这次提交时相同的终端里、同一个项目目录下执行，提交时给过 --config 的"
                                    "照样带上）")
+# 同两句在提醒之后的「怎么办」：最后一次写的请求可能还在路上、稍后才在服务端生效，刚出错或刚中断时立刻查一次查不到，说明不了没有写入，
+# 所以请使用者过几秒仍查不到再重新提交（ADR 0030 决定六「建 run 的次序与失败时留下的」一项）
+_RESUBMIT_IF_STILL_ABSENT = "过几秒仍查不到这个 run 再重新提交。"
 
 
 def _reminder_without_profile(target: "compose.CloudTarget") -> str:
@@ -2326,7 +2330,8 @@ def _reminder_without_profile(target: "compose.CloudTarget") -> str:
 def _cloud_create_uncertain(run_id: str, cause: "BaseException | None", *, target: "compose.CloudTarget", report_dir: str,
                             tunneled: bool) -> str:
     """云端 submit 建 run 时写运行态那一步出错（`errors.RunCreationUncertain`）的一句：不确定 run 有没有建成，先按给出的标识查看，
-    查不到再重新提交（ADR 0030 决定六「建 run 的次序与失败时留下的」一项）。没有建成的 run 没有运行状态记录，`status` 按标识查不到它。
+    过几秒仍查不到再重新提交（`_RESUBMIT_IF_STILL_ABSENT`，ADR 0030 决定六「建 run 的次序与失败时留下的」一项）。没有建成的 run 没有
+    运行状态记录，`status` 按标识查不到它；最后一次写的请求可能稍后才生效，刚出错时立刻查一次查不到还说明不了没有建成。
 
     查看的命令与提交成功时给的同一条（`_status_cmd`），带这次提交的前缀、region 与报告前缀，profile 由使用者给过时也在命令里（ADR 0041
     决策六「照抄的云端命令」一条）。「查不到」要能说明没有建成，查看就得落在这次提交写入的后端上：命令里没有 profile 时
@@ -2337,7 +2342,7 @@ def _cloud_create_uncertain(run_id: str, cause: "BaseException | None", *, targe
     tail = "隧道已不再可用，这个 run 如果已经建成，其中要访问被测应用的 job 会失败。" if tunneled else ""
     return (f"submit --backend cloud 写入 run {run_id} 的运行状态记录时出错（{cause}），不确定这个 run 有没有建成。"
             f"请先用 {_status_cmd(run_id, cloud=target, report_dir=report_dir)} 查看{_reminder_without_profile(target)}；"
-            f"查不到这个 run 再重新提交。{tail}")
+            f"{_RESUBMIT_IF_STILL_ABSENT}{tail}")
 
 
 def _cloud_create_failed(target, error: BaseException) -> str:
@@ -3526,9 +3531,9 @@ def _explain_skeleton(job: Job, js: JobState) -> JobResult:
     """由结束写结束的 job 在 explain 里的那一项（ADR 0042 决策四「数据来源」段）：它没有判定明细，以运行定义里的 job 定义为骨架，状态、
     说明与会话标识取运行态（ADR 0031 决定三「结束写」小节），没有 scenario 记录，已执行的 step 由事件流补取（决策七）。
 
-    会话记录与设备计量按有没有认领时刻分：没有认领时刻的 job 没有启动过 worker、没有会话，设备 job 的两个计量键在这里按目标填成 0
-    （`project.apply_device_metering`）；带认领时刻的 job 执行中被结束，它的会话只在事件流里，这里不填，由 `_explain_session_views`
-    按补取的结果给出（取不到时两键为 null）。"""
+    会话记录与设备计量按有没有认领时刻分：没有认领时刻的 job 没有启动过 worker、没有会话（这由运行态的记录确定，不靠事件），设备 job
+    的两个计量键在这里按目标填成 0（`project.apply_device_metering`）；带认领时刻的 job 执行中被结束，它的会话只在事件流里，这里不填，
+    由 `_explain_session_views` 按补取的结果给出（没有读到会话记录时两键为 null）。"""
     from gherkai_core.project import apply_device_metering
 
     jr = JobResult(job=job, status=js.status, session_id=js.session_id, message=js.message)
@@ -3582,11 +3587,16 @@ def _needs_recovery(jr) -> bool:
     return any((sc.id, st.index) not in recorded for sc in jr.job.scenarios for st in sc.steps)
 
 
-# 读到了事件流、其中却没有这个 job 的事件行时的原因，只说读到的事实。云端过了事件保留期的 job 不读事件（`_events_withheld`），所以这一句
-# 只对还在保留期之内的 job 给出，那时这个 job 的事件一条也没有过期（前提见 `_events_withheld`）。认领在起 worker 之前，带认领时刻而没有
-# 事件的来路有两种：worker 没有启动（起 worker 失败，或认领之后、起 worker 之前执行它的一方就已退出），或启动之后没有发出任何事件
-_NO_EVENTS_FOR_SCOPE = "事件流里没有这个 job 的记录（worker 没有启动，或启动之后没有发出任何事件）"
-_CLAIM_UNREADABLE = "运行状态记录里这个 job 开始执行的时刻（claimed_at）缺失或读不出，无法确认事件流里它的记录是否完整"
+# 事件流里没有读到某个 job 的会话记录时的两句原因（ADR 0042 决策七「explain 的用法」）：只陈述读到了什么，不断言为什么。前一句是一条
+# 这个 job 的事件行都没有读到，后一句是读到了它的事件、其中没有会话事件。explain 要读事件流的时候正是执行方非正常结束的时候，事件流的
+# 完整性这时没有哪一方保证（本机一条事件写不进时 job 被停下，写不进的那一条与停下之前 worker 发出的后续事件不在库里；推进进程被强杀时
+# 管道里还没读走的事件；云端 task 在会话建成与写开启事件之间被结束；事件逐条过期），所以「没有读到」既说明不了 worker 没有启动，也说明
+# 不了没有开过会话，两句都不带推断。
+_NO_EVENTS_FOR_SCOPE = "事件流里没有读到这个 job 的事件"
+_NO_SESSION_EVENTS = "读到的这个 job 的事件里没有会话记录"
+# 执行中被结束的设备 job 没有读到会话记录时，接在上面两句之后的「怎么办」：会话是否开启过、是否已经停止，这份记录无法确认
+_DEVICE_SESSIONS_UNCONFIRMED = "无法据事件流确认这个 job 是否开启过远程访问会话、会话是否已经停止，需要时请在设备控制台核对"
+_CLAIM_UNREADABLE = "运行状态记录里这个 job 开始执行的时刻（claimed_at）缺失或读不出，无法确认事件流里它的记录是否已开始过期"
 
 
 def _events_unparsable(e: Exception) -> str:
@@ -3600,14 +3610,13 @@ def _events_withheld(needing: "list[JobState]", events_retention_s: "float | Non
     """要从事件流补取的 job 里不从事件流补取的那些，按 scope_id 给原因（ADR 0042 决策七「explain 的用法」）。在读事件之前判断：这些
     job 不进读事件的 scope 清单。
 
-    一个 job 的每条 worker 事件都在认领之后写入，各按写入时刻加保留期逐条过期，最早的一条最早在认领时刻加保留期过期：现在早于这个时刻，
-    它的事件一条也没有过期，读到的是全的；不早于这个时刻，读到的可能只剩一部分，按它补会把被删的 step 显示成没有执行过、把开过的会话
-    说成没有开过。所以补取只在事件还全的时候做：过了保留期的 job 不补取；认领时刻缺失或读不出时无法确认，同样不补取。两类要补取的 job
-    都按这一条：没有判定明细的 job 因此 step、会话与计量都不补，有判定明细的 job 只是不补 step，会话与计量照旧取自明细。
-
-    判断只取读事件之前的这一次时钟读数，读完不再判断。前提：认领之后要发出启动请求、task 启动之后 worker 才写第一条事件，而一次读取
-    只有几秒，所以执行 explain 的机器与云端的时钟一致时，恰好在读取期间跨过「认领时刻加保留期」的那一次查看读到的仍是全的；两边的时钟
-    相差超过这段间隔时不在此列。
+    一个 job 的每条 worker 事件都在认领之后写入，各按写入时刻加保留期逐条过期，最早的一条最早在认领时刻加保留期过期。这个时刻前后的
+    区别决定了两边分别处理：过了它，删除是常态，这个 job 的事件都会被删、只是时机与先后不定，读到的缺了任意一部分都在预期之内，按它补会
+    把被删的 step 显示成没有执行过、把剩下的会话当成全部，所以不读；保留期之内，缺条只出自执行方非正常结束的几种少见来路
+    （`_NO_EVENTS_FOR_SCOPE` 处列出的），所以读到什么报告什么、不声称完整，没有读到会话记录的 job 两个计量键为 null。
+    认领时刻缺失或读不出时无法确认事件是否已开始过期，同样不读。两类要补取的 job 都按这一条：没有判定明细
+    的 job 因此 step、会话与计量都不补，有判定明细的 job 只是不补 step，会话与计量照旧取自明细。判断只取读事件之前的这一次时钟读数，
+    读完不再判断。
 
     `needing` 是要补取的各 job 在运行态里的条目（认领时刻取自这里）。`events_retention_s` 是事件保留期，现在的时刻取执行 explain 的这台
     机器的时钟（`compose.now`）；为 None 表示事件不过期（本机事件库），没有这个判断。"""
@@ -3644,9 +3653,12 @@ def _explain_recover(results, recover, *, states: "Mapping[str, JobState]", uncl
     经 project.recover_from_events 投影（判据是判定真值里没有的 scenario；会话记录出自同一次归约）。读事件是这次查看里的一次读取：
     读取这一步失败（查询中途失败，或读取时某条记录解析不出）时，这次要补取的各 job 都按补取失败给同一句原因，不保留先读全的那几个
     job（补到哪些取决于查询的次序，而读不到是整张表或整个库层面的事，ADR 0042 决策七「explain 的用法」）；归约时的字段形态错误只记在
-    那个 job，其余 job 照常补取。事件流里一条该 job 的事件都没有时同样算补取失败，不能让它与「本来就没执行」混成同一种无提示。返回
-    (recovered, errors)：recovered 按 scope_id 给 `RecoveredScope`，errors 按 scope_id 给原因，由 explain_to_dict 落到该 scope 的
-    aborted_hint。
+    那个 job，其余 job 照常补取。事件流里一条该 job 的事件都没有读到时同样算补取失败，不能让它与「本来就没执行」混成同一种无提示。
+
+    认领过却没有判定明细的 job 只报告读到的：读到了会话记录才给出会话与计量；读到了它的事件、其中没有会话事件时，step 照常补上，另给
+    一句没有读到会话记录的原因。没有读到不作证据（`_NO_EVENTS_FOR_SCOPE` 处的说明），所以这时不按「没有开过会话」给 0。这两句原因之后，
+    设备 job 另接到设备控制台核对的一句（`_unread_sessions_reason`）。返回 (recovered, errors)：recovered 按 scope_id 给 `RecoveredScope`，
+    errors 按 scope_id 给原因，由 explain_to_dict 落到该 scope 的 aborted_hint；补到了 step 而没有读到会话记录的 job 两边都有。
     """
     from gherkai_core.project import recover_from_events
     needing = [jr for jr in results if jr.scope_id not in unclaimed
@@ -3664,27 +3676,50 @@ def _explain_recover(results, recover, *, states: "Mapping[str, JobState]", uncl
         # 拿它当有记录会把这种情形混成「补到零条、也不说明原因」
         mine = [r for r in records if r.scope_id == jr.scope_id and r.kind == "event"]
         if not mine:
-            errors[jr.scope_id] = _NO_EVENTS_FOR_SCOPE
+            errors[jr.scope_id] = _unread_sessions_reason(_NO_EVENTS_FOR_SCOPE, jr, claimed_without=claimed_without)
             continue
         try:
-            recovered[jr.scope_id] = recover_from_events(jr.job, mine, recorded={sr.scenario_id for sr in jr.scenarios})
+            rec = recover_from_events(jr.job, mine, recorded={sr.scenario_id for sr in jr.scenarios})
         except Exception as e:  # 归约时的形态错误（worker 违约的字段值，如计量不是数字）：只落这个 job 的原因，与读取时解析不出同一类的一句
             errors[jr.scope_id] = _events_unparsable(e)
+            continue
+        recovered[jr.scope_id] = rec
+        if jr.scope_id in claimed_without and not _sessions_read(rec):
+            errors[jr.scope_id] = _unread_sessions_reason(_NO_SESSION_EVENTS, jr, claimed_without=claimed_without)
     return recovered, errors
+
+
+def _sessions_read(rec) -> bool:
+    """这次查看从事件流读到了这个 job 的会话记录：补取有结果（`RecoveredScope`），其中的会话不为空（会话开启或关闭事件，含结果未知的
+    创建尝试）。认领过却没有判定明细的 job 取不取会话与计量只看它：`_explain_recover` 据它给没有读到会话记录的原因，
+    `_explain_session_views` 据它决定会话、计量与来源，两处同一个判断。"""
+    return rec is not None and bool(rec.sessions)
+
+
+def _unread_sessions_reason(reason: str, jr, *, claimed_without: "frozenset[str]") -> str:
+    """没有读到会话记录的两句原因（`_NO_EVENTS_FOR_SCOPE`、`_NO_SESSION_EVENTS`）按 job 补全：认领过却没有判定明细的设备 job 之后接
+    `_DEVICE_SESSIONS_UNCONFIRMED`，它的会话只能从事件流取，取不到时只能到设备控制台核对；有判定明细的 job 会话取自明细，桌面 job
+    的浏览器会话不在设备控制台，都原样返回。"""
+    from gherkai_core.project import is_device_job
+
+    if jr.scope_id in claimed_without and is_device_job(jr.job):
+        return f"{reason}；{_DEVICE_SESSIONS_UNCONFIRMED}"
+    return reason
 
 
 def _explain_session_views(results, *, without_detail: "frozenset[str]", claimed_without: "frozenset[str]",
                            recovered) -> "tuple[list, dict]":
     """给认领过却没有判定明细的 job 填上会话记录与设备计量（ADR 0042 决策四「JSON 形态」、决策七），并给出每个 job 的会话来源。
 
-    这些 job 执行中被结束写结束，开过的会话只记在事件流里（ADR 0051 决策 7）：补取到了（`recovered` 里有它）即取事件流里的会话
-    记录，设备 job 由同一个计量函数算出两个计量键（`project.apply_device_metering`），会话里有未确认停止的，说明之后追加与终结函数
-    同一句的释放提示（`project.append_release_hint`）；补取不到时会话记录为空、两个计量键保持 None（机读输出为 null，原因在
-    aborted_hint），不按 0 计；云端过了事件保留期的同样补取不到（`_events_withheld`）。有判定明细的 job（含为补 step 读过事件流的）
-    与没有启动过的 job 原样不动。本机与云端共用这一处，差别只在读事件的方式与事件会不会过期（`_explain_emit`）。
+    这些 job 执行中被结束写结束，开过的会话只记在事件流里（ADR 0051 决策 7）。只报告读到的：从事件流读到了会话记录（`recovered` 里有
+    它、其中的会话不为空）即取这些会话记录，设备 job 由同一个计量函数算出两个计量键（`project.apply_device_metering`），会话里有未确认
+    停止的，说明之后追加与终结函数同一句的释放提示（`project.append_release_hint`）。没有读到会话记录的（读到了这个 job 的别的事件而
+    其中没有会话事件、一条事件都没有读到、读不到、过了事件保留期不读）会话记录为空、两个计量键保持 None（机读输出为 null，原因在
+    aborted_hint，由 `_explain_recover` 给出），不按 0 计：事件流不完整时没有读到证明不了没有开过会话。有判定明细的 job（含为补 step
+    读过事件流的）与没有启动过的 job 原样不动。本机与云端共用这一处，差别只在读事件的方式与事件会不会过期（`_explain_emit`）。
 
     `without_detail` 是没有判定明细的 job，`claimed_without` 是其中带认领时刻的。返回 (results, sources)：sources 按 scope_id 给会话与
-    计量的来源，`verdict`（判定明细）、`events`（事件流补取）或 None（没有可取的来源：没有启动过，或补取不到）。"""
+    计量的来源，`verdict`（判定明细）、`events`（事件流补取）或 None（没有可取的来源：没有启动过，或没有读到会话记录）。"""
     from gherkai_core.project import append_release_hint, apply_device_metering
 
     out, sources = [], {}
@@ -3695,7 +3730,7 @@ def _explain_session_views(results, *, without_detail: "frozenset[str]", claimed
             sources[sid] = None if sid in without_detail else "verdict"
             continue
         rec = recovered.get(sid)
-        if rec is None:
+        if not _sessions_read(rec):
             out.append(jr)
             sources[sid] = None
             continue

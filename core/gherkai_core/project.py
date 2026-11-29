@@ -264,12 +264,14 @@ class TaskExited:
 
     exit_code 为 None 表示退出码未知（有退出记录、却没取到码）。**不是宽限态**（ADR 0034 机制二「退出码缺失」条）：
     观察者只有一次机会看到 STOPPED，缺码时它应落 `PLATFORM_FAILED_EXIT` 哨兵 + reason。None 还来自 tick 的 launch 失败补偿
-    （worker 没有启动，带 reason 与失败的时刻）、补写的未知退出（带 timed_out，终结函数按超时判 ERROR）、per-run 进程的
+    （worker 没有启动，带 reason 与失败的时刻）、本机后台因事件写不进事件库而停掉 worker（带 reason 与决定停止的时刻，ADR 0042
+    决策七第 1 条）、补写的未知退出（带 timed_out，终结函数按超时判 ERROR）、per-run 进程的
     `proc.wait()` 抛异常、同步 run 记录器停止后未取到码，以及老版本观察者或未知写者；终结函数 `finalize_job` 对不按超时处理的
     None 判 ERROR，绝不判 RUNNING（否则 run 永久 wedge）。
-    reason：退出的归因，投影进 job message 给使用方看。两种来源：观察者缺退出码、落 `PLATFORM_FAILED_EXIT` 哨兵时带平台侧归因
+    reason：退出的归因，投影进 job message 给使用方看。三种来源：观察者缺退出码、落 `PLATFORM_FAILED_EXIT` 哨兵时带平台侧归因
     （云端后端下是 `stopCode: stoppedReason`，云端 tick 按同一提取函数补写时也带）；tick 的 launch 失败补偿带「起 worker 失败：
-    异常文本」，与同步路径起 worker 失败交给终结函数的原因逐字相同。
+    异常文本」，与同步路径起 worker 失败交给终结函数的原因逐字相同；本机后台因事件写不进而停掉 worker 时带
+    `errors.EventRecordWriteFailed` 的那一句，与前台交给终结函数的是同一句。
     """
 
     scope_id: str
@@ -278,9 +280,10 @@ class TaskExited:
     # 带上；云端由 StopTask 的 reason 经 STOPPED 事件 detail.stoppedReason 的哨兵串还原；云端超时处置补写的未知退出带上。
     # 「退出时已过截止时刻」不由它表示，见 exited_at。
     timed_out: bool = False
-    reason: str | None = None  # 退出归因（观察者落哨兵、tick 的 launch 失败补偿时带），见类 docstring
+    reason: str | None = None  # 退出归因（观察者落哨兵、tick 的 launch 失败补偿、事件写不进而停掉 worker 时带），见类 docstring
     # 退出时刻（带时区；记录里写成 ISO 串）：本机是推进进程看到 worker 退出的那一刻（经注入的墙钟读取），云端是 task 对象里的执行
-    # 停止时刻（观察者与超时处置从同一个 task 取到同一个值），launch 失败补偿是失败时取的那一刻。补写的未知退出没有可观察的退出时刻、
+    # 停止时刻（观察者与超时处置从同一个 task 取到同一个值），launch 失败补偿是失败时取的那一刻，本机后台因事件写不进而停掉 worker
+    # 时是决定停止的那一刻。补写的未知退出没有可观察的退出时刻、
     # 同步 run 的记录器不记，这两种为 None。投影时它严格晚于这个 job 的截止时刻的，与带超时标志的同样按超时交给终结函数。
     exited_at: datetime | None = None
 
@@ -664,8 +667,9 @@ def finalize_job(
             error_type, message = "engine_error", f"worker 未能启动或未正常结束（退出码 255；平台侧未取到退出码时也记为 255）{why}"
         elif exit_code is None:
             error_type = "engine_error"
-            # exit_reason 由调用方带上下文写好（同步路径：「worker 异常：…」/「起 worker 失败：…」；无状态路径：tick 的 launch 失败补偿
-            # 写的「起 worker 失败：…」，与同步路径同一句）
+            # exit_reason 由调用方带上下文写好（同步路径：「worker 异常：…」/「起 worker 失败：…」/事件写不进时
+            # `errors.EventRecordWriteFailed` 的那一句；无状态路径：tick 的 launch 失败补偿写的「起 worker 失败：…」与启动器因事件
+            # 写不进而停掉 worker 时写的那一句，各与同步路径同一句）
             message = exit_reason if exit_reason else "worker 已终止但退出码未知——无法判定为通过，按错误处理"
         elif said:
             error_type, message = "engine_error", f"worker 随后非正常退出（退出码 {exit_code}）"

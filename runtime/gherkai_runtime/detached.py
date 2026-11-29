@@ -4,6 +4,7 @@
 - **SubprocessLauncher**：机制四认领成功后被 reconciler 调，起一个 worker（复用 SubprocessEngine）、
   在独立线程里读它的 fd3 事件流旁路落 SqliteEventLog（赋 worker 段单调 seq）、worker 退出后 `handle.wait()`
   拿 exitcode 写 task_exited（扮演平台侧退出观察者，机制二 local 对位）；另按墙钟检查这个 job 的截止时刻，到点停 worker。
+  事件写不进 SQLite 时停掉 worker，退出记录带上原因，这个 job 投影为 error（ADR 0042 决策七第 1 条）。
   worker 不改、对 SQLite 无知（0034）。
 - **本机后台推进进程**：`submit` 以新会话启动的进程（入口与建 run 的调用序在命令行工具里）。它用自己生成的那份运行定义经
   `assemble_local_run` 装配推进所需的各部分（在回报 `submit` 之前；装配不启动子进程），再经 `advance_local_run` 循环 tick 直到 run
@@ -17,6 +18,7 @@ ADR 0016「演进」节）、可 import SubprocessEngine/SqliteEventLog，core �
 """
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from datetime import datetime
@@ -26,12 +28,15 @@ from typing import Callable, NamedTuple
 from gherkai_core.adapters.event_log import SqliteEventLog, make_raw_sink
 from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.adapters.subprocess_engine import SubprocessEngine
+from gherkai_core.errors import EventRecordWriteFailed
 from gherkai_core.model import Job, RunMeta
 from gherkai_core.ports import ReportStore, ResultStore
 from gherkai_core.reconcile import TickOutcome, tick, write_report_from_record
 from gherkai_core.serialize import instant_to_iso
 from gherkai_runtime import compose
 from gherkai_runtime import names  # 叶子模块（零依赖，见其模块头）
+
+logger = logging.getLogger("gherkai_runtime.detached")
 
 # 推进进程检查执行中 job 截止时刻的间隔（秒）：每个执行中的 job 一个检查线程，按这个间隔读一次墙钟。它只决定到点之后最多晚多少
 # 发出停止请求，不进任何记录；超时的归因与说明由认领时刻、预算与期限重算，与检查的早晚无关。
@@ -59,7 +64,8 @@ class _ExitOrCutoff:
         self._timed_out = False
 
     def see_exit(self) -> tuple[datetime, bool]:
-        """推进线程看到 worker 退出：读退出时刻、标记已退出、读超时标志，返回 (退出时刻, 超时标志)。"""
+        """推进线程看到 worker 退出：读退出时刻、标记已退出、读超时标志，返回 (退出时刻, 超时标志)。事件写不进事件库时推进线程在停止
+        worker 之前调用它，读到的是决定停止的那一刻（见 `SubprocessLauncher._pump`）。"""
         with self._lock:
             exited_at = self._clock()
             self._exited.set()
@@ -138,7 +144,7 @@ class SubprocessLauncher:
             name=f"cutoff-{scope_id}",
         ).start()
         threading.Thread(
-            target=self._pump, args=(scope_id, handle, events, watch), daemon=True,
+            target=self._pump, args=(scope_id, handle, events, watch, grace), daemon=True,
             name=f"launcher-{scope_id}",
         ).start()
 
@@ -153,34 +159,63 @@ class SubprocessLauncher:
         except Exception:
             pass  # stop 失败（如进程恰已退）→ 交给 _pump 的 wait 收敛
 
-    def _pump(self, scope_id: str, handle, events, watch: _ExitOrCutoff) -> None:
+    def _pump(self, scope_id: str, handle, events, watch: _ExitOrCutoff, grace: float) -> None:
         """驱动一个 worker 的 fd3 事件流直到结束（落库在 raw_sink 里做）；结束后 handle.wait() 拿 exitcode 写 task_exited。
 
         迭代 events 只为驱动 fd3 读（每行触发 raw_sink 落库）——迭代产出的 Event 本身丢弃（我们要的是原始行、
         已落库）。异常（含 _read_events 对非零退出码抛的 WorkerExitError：自行异常退出的正码与被信号强杀的负码
         都抛，网络故障码抛其子类 WorkerNetworkError；也含事件行解析失败的 ValueError）吞掉：下面 handle.wait()
-        拿真实 exitcode 写 task_exited，让 project 据「两件都要」判终态（机制二）。无论如何都写退出记录——
+        拿真实 exitcode 写 task_exited，让 project 据「两件都要」判终态（机制二）。无论如何都尝试写退出记录——
         否则该 job 永远 RUNNING、reconciler 卡住不收尾。worker 退出之后才结束截止时刻检查（见类 docstring）。
 
         退出记录带两项事实：超时标志（检查线程已经到点决定停止），与退出时刻（拿到退出码之后读一次注入的墙钟，即推进进程看到 worker
         退出的那一刻；wait 拿不到退出码时同样记这一刻）。两项与标记已退出在 `_ExitOrCutoff.see_exit` 里一次读完，与检查线程的到点决定
         互斥。不在这里比较截止时刻：worker 在截止时刻之后、检查线程下一次到点决定之前自己退出（如异常退出）时，由投影按退出时刻判为
         超时（类 docstring）。
+
+        事件写不进事件库（`EventRecordWriteFailed`，ADR 0042 决策七第 1 条）时 worker 还活着：先经 `see_exit` 落定这一刻与超时标志、
+        结束截止时刻检查，再按停止宽限停掉 worker、回收它，退出记录写退出码未知、原因取异常自带的那一句。前台同一情形交给终结函数的是
+        同一组输入：退出码未知、同一句原因，截止时刻在发停止请求之前比较；所以这里比较用的时刻是决定停止的那一刻，不是停止完成的那一刻，
+        停止的宽限跨过截止时刻也不改成超时。投影因此给出与前台相同的状态、归因与说明。
+
+        退出记录也写不进（磁盘仍然写不进）时照常返回，只记一行日志：worker 已经结束，这个 job 在记录里停在执行中，由已有的途径结束
+        （处置，ADR 0054 决策六到八）。每个 job 只写一次退出记录，这一行因此至多一行。
         """
+        write_failed: EventRecordWriteFailed | None = None
         try:
             for _event in events:
                 pass  # 落库已在 raw_sink 完成；此处只驱动 fd3 读到 EOF
+        except EventRecordWriteFailed as e:
+            write_failed = e  # worker 还活着：下面停它
         except Exception:
             pass  # worker 异常退出——exitcode 由下面 wait() 拿，经 task_exited 让 project 判 error
         finally:
+            reason = None
+            if write_failed is not None:
+                exited_at, timed_out = watch.see_exit()  # 落定决定停止的这一刻，检查线程此后不再决定
+                try:
+                    handle.stop(grace)  # 与截止时刻到点同一种停法：先协作停止，宽限到点再强制结束
+                except Exception:
+                    pass  # 停止失败（如进程恰已退出）时由下面的 wait 收敛
+                try:
+                    handle.wait()  # 回收进程；退出码不进记录：这个 job 是被停下的，记录写退出码未知
+                except Exception:
+                    pass
+                exit_code, reason = None, str(write_failed)
+            else:
+                try:
+                    exit_code = handle.wait()
+                except Exception:
+                    # 拿不到退出码 → None（有退出记录却无码 → 投影判 ERROR，**不是**宽限态；ADR 0034 机制二「退出码缺失」条）
+                    exit_code = None
+                # 看到退出：结束截止时刻检查（检查已经决定的停止照常记为超时），落库在互斥之外
+                exited_at, timed_out = watch.see_exit()
             try:
-                exit_code = handle.wait()
-            except Exception:
-                # 拿不到退出码 → None（有退出记录却无码 → 投影判 ERROR，**不是**宽限态；ADR 0034 机制二「退出码缺失」条）
-                exit_code = None
-            # 看到退出：结束截止时刻检查（检查已经决定的停止照常记为超时），落库在互斥之外
-            exited_at, timed_out = watch.see_exit()
-            self._event_log.record_exit(scope_id, exit_code, timed_out=timed_out, exited_at=exited_at)
+                self._event_log.record_exit(scope_id, exit_code, timed_out=timed_out, reason=reason, exited_at=exited_at)
+            except Exception as e:
+                logger.warning("job %s 的结束状态写不进报告目录（%s）；它的 worker 已结束，但记录里这个 job 仍在执行，这个 run 不会"
+                               "自行结束。请检查报告目录所在磁盘的空间与读写权限；过了这个 run 允许运行的时间 5 分钟之后，可以用"
+                               " gherkai settle-runs 把它记为已结束", scope_id, e)
 
 
 def run_reconcile_loop(

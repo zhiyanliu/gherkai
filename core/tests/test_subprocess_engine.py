@@ -64,6 +64,102 @@ def test_adapter_roundtrip_pass():
     assert scope_done.session_id == "echo-sess"
 
 
+def test_raw_sink_failure_ends_the_event_stream_with_a_typed_error_and_leaves_the_worker_to_the_caller(tmp_path):
+    """原始事件行落库失败（ADR 0042 决策七第 1 条）：落第二行时报磁盘写满，事件流到此为止——第一行照常交给调用方，写不进的那一行不交，
+    之后的行不再读、不再落库；抛出的是带这个 job 标识与原错误的 `EventRecordWriteFailed`，消息是给使用方看的整句。worker 此时还活着
+    （hang 形态只在收到停止请求时退出），由调用方停下并回收。实现退回吞掉异常继续读时读端一直等不到文件结束，10 秒后强杀 worker 让
+    用例以失败结束、不挂住。"""
+    import threading
+
+    import pytest
+
+    from gherkai_core.errors import EventRecordWriteFailed
+
+    attempts: list[str] = []
+    disk_full = OSError(28, "No space left on device")
+
+    def sink(line: str) -> None:
+        attempts.append(line)
+        if len(attempts) == 2:
+            raise disk_full
+
+    handle, events = _engine("hang").run_scope(_job("s"), raw_sink=sink)
+    watchdog = threading.Timer(10.0, handle.stop, (0.0,))
+    watchdog.start()
+    delivered: list[str] = []
+    try:
+        with pytest.raises(EventRecordWriteFailed) as caught:
+            for e in events:
+                delivered.append(e.type)
+        assert delivered == ["scope_started"]
+        assert len(attempts) == 2 and '"scenario_started"' in attempts[1]  # 写不进的是第二行
+        err = caught.value
+        assert (err.scope_id, err.cause, err.__cause__) == ("s", disk_full, disk_full)
+        assert str(err) == (f"这个 job 的事件记录写不进报告目录（{disk_full}），已停止这个 job；停止之前开过的远程会话可能没有记全，"
+                            "需要时请到控制台核对；请检查报告目录所在磁盘的空间与读写权限之后重新执行")
+        assert handle.returncode() is None  # worker 还活着：停止由调用方负责
+    finally:
+        watchdog.cancel()
+        handle.stop(5.0)
+    assert handle.returncode() is not None  # 停止之后进程已被回收
+    assert len(attempts) == 2  # 之后的行不再读，也就不再落库
+
+
+def test_a_job_whose_event_cannot_be_recorded_is_stopped_and_recorded_as_error(tmp_path):
+    """前台经真实组件（ADR 0042 决策七第 1 条）：真实的子进程 worker、事件记录器与 SQLite 事件库，写 scenario_started 那一条时库报
+    写满。hang 形态的 worker 只在收到停止请求时退出，所以 schedule 返回即说明它被停下了；进程已不存在、没有留下孤儿。这个 job 记为
+    error，归因 engine_error，说明是异常自带的那一句、带原错误；库里只有写不进的那一条之前的事件，之后另有停止完成后写的退出记录。
+    schedule 在自己的线程里执行、有时限：实现退回吞掉异常继续时 worker 一直不退出，用例在时限到时失败，并在收尾时强杀留下的进程。"""
+    import os
+    import signal
+    import sqlite3
+    import threading
+
+    from gherkai_core.adapters.event_log import EventRecordingEngine, SqliteEventLog
+    from gherkai_core.errors import EventRecordWriteFailed
+
+    class _FullOnScenarioStarted(SqliteEventLog):
+        def append_event(self, scope_id, seq, line, emit_ts):
+            if '"scenario_started"' in line:
+                raise sqlite3.OperationalError("database or disk is full")
+            super().append_event(scope_id, seq, line, emit_ts)
+
+    pid_file = tmp_path / "pid"
+    log = _FullOnScenarioStarted(tmp_path / "events.db")
+    engine = EventRecordingEngine(SubprocessEngine(cmd=[sys.executable, _WORKER],
+                                                   env={**os.environ, "WORKER_MODE": "hang", "WORKER_PID_FILE": str(pid_file)}),
+                                  log)
+    out: dict = {}
+    runner = threading.Thread(target=lambda: out.setdefault("ex", schedule(
+        _rm([_job("s")]), lambda name: engine, CollectSink(), opts=ScheduleOpts(grace_period_s=5.0, heartbeat_interval_s=0.1))),
+        daemon=True)
+    runner.start()
+    runner.join(20)
+    pid = int(pid_file.read_text().split()[0]) if pid_file.exists() else None
+    try:
+        assert not runner.is_alive(), "事件写不进之后 worker 没有被停下"
+        assert pid is not None
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            pass
+        else:
+            raise AssertionError(f"worker 进程 {pid} 在 schedule 返回之后仍存活")
+    finally:
+        if pid is not None:  # 不论调度线程是否已返回，仍存活的 worker 一律强杀，免得断言失败时留下孤儿进程
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    [jr] = out["ex"].results
+    expected = str(EventRecordWriteFailed("s", sqlite3.OperationalError("database or disk is full")))
+    assert (jr.status, jr.error_type, jr.message) == (Status.ERROR, "engine_error", expected)
+    assert "database or disk is full" in jr.message
+    records = log.records()
+    assert [r.event.type for r in records if r.kind == "event"] == ["scope_started"]
+    assert [r.scope_id for r in records if r.kind == "exit"] == ["s"]
+
+
 # ---- adapter + schedule 端到端（跨进程，假 worker）----
 def test_adapter_with_schedule_pass():
     engine = _engine("pass")

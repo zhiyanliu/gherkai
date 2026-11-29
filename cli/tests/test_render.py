@@ -362,16 +362,21 @@ def test_explain_text_points_at_worker_logs_only_for_a_job_that_started_a_worker
 
 
 def test_explain_to_dict_takes_the_session_source_of_every_scope_from_the_caller():
-    """会话与计量的来源只有调用方知道（这个 job 有没有判定明细、补取到了没有），渲染器不设缺省：漏给某个 scope 的来源即抛出，不把它
-    标成取自判定明细。给了就原样进 `sessions_source`，补取提示的前半句也按它选（取自明细的不说补不到会话记录）。"""
+    """会话与计量的来源只有调用方知道（这个 job 有没有判定明细、读到了会话记录没有），渲染器不设缺省：漏给某个 scope 的来源即抛出，不把它
+    标成取自判定明细。给了就原样进 `sessions_source`，补取提示的前半句按它与补取结果选：取自明细的只说 step；来源为 null 而这次补取有
+    结果（读到了事件、step 已补上）的只说会话记录；来源为 null 而没有补取结果的连同 step 与会话一并说明。"""
     import pytest
+
+    from gherkai_core.project import RecoveredScope
 
     job = Job(scope_id="d", scope_name="d", engine="midscene", scenarios=(), timeout_s=300.0, target=Target(device="android", ui_kind="web"))
     jr = JobResult(job=job, status=Status.ABORTED, message="m")
     with pytest.raises(KeyError):
         render.explain_to_dict(run_id="r", status="aborted", results=[jr], session_sources={}, evidence_reader=lambda refs: (None, None))
-    for source, prefix in ((None, render._ABORTED_NO_SESSIONS_HINT), ("verdict", render._ABORTED_PARTIAL_HINT)):
-        [scope] = render.explain_to_dict(run_id="r", status="aborted", results=[jr], session_sources={"d": source},
+    read = {"d": RecoveredScope(scenarios=[], sessions=[])}
+    for source, recovered, prefix in ((None, {}, render._ABORTED_NO_SESSIONS_HINT), ("verdict", {}, render._ABORTED_PARTIAL_HINT),
+                                      (None, read, render._ABORTED_SESSIONS_HINT)):
+        [scope] = render.explain_to_dict(run_id="r", status="aborted", results=[jr], session_sources={"d": source}, recovered=recovered,
                                          recovery_errors={"d": "原因"}, evidence_reader=lambda refs: (None, None))["scopes"]
         assert scope["sessions_source"] == source and scope["aborted_hint"] == f"{prefix}：原因"
 

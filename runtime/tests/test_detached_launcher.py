@@ -9,6 +9,8 @@ launcher 读真 fd3 落 SQLite、真 handle.wait() 拿退出码写 task_exited�
 from __future__ import annotations
 
 import os
+import signal
+import sqlite3
 import sys
 import threading
 import time
@@ -18,6 +20,7 @@ from pathlib import Path
 import pytest
 
 from gherkai_core.adapters.event_log import SqliteEventLog
+from gherkai_core.errors import EventRecordWriteFailed
 from gherkai_core.adapters.result_store.local import LocalResultStore
 from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.adapters.subprocess_engine import SubprocessEngine
@@ -67,19 +70,20 @@ def _wait_until(predicate, timeout_s: float = 10.0) -> None:
         time.sleep(0.01)
 
 
-def _setup(tmp_path, holder, mode, *sids, timeout_s: float = 600.0, clock=_now, deadline_at: str = _FAR):
+def _setup(tmp_path, holder, mode, *sids, timeout_s: float = 600.0, clock=_now, deadline_at: str = _FAR,
+           log: SqliteEventLog | None = None, resolver=None):
     """建一个 run 与它的启动器。holder 收下建 run 时持生命期锁的描述符（用例传 `lock_holder` 夹具，用例结束时关闭）。clock 是
     启动器的截止时刻检查读的墙钟，用例须把同一个时钟交给推进循环（组合根两处注入的也是同一个读取点）：截止时刻由推进循环取的认领
-    时刻算出，两处时钟不同就比较不出意义。"""
+    时刻算出，两处时钟不同就比较不出意义。log 与 resolver 不给时用 run 目录旁的真实事件库与按 mode 起 echo_worker 的引擎。"""
     meta = RunMeta(run_id="run-1", created_at="t0",
                    jobs=tuple(_job(s, timeout_s=timeout_s) for s in sids), deadline_at=deadline_at)
-    log = SqliteEventLog(tmp_path / "events.db")
+    log = log if log is not None else SqliteEventLog(tmp_path / "events.db")
     store = LocalRunStore(tmp_path, lock_holder=holder)
     store.create_run(meta, RunState(run_id="run-1", status=Status.PENDING,
                                     jobs={s: JobState(s, Status.PENDING) for s in sids},
                                     started_at="t0", high_water_mark=0))
     # 测试显式给短 grace（echo_worker 收 SIGTERM 即协作退）；生产由组合根注 compose.engine_min_grace，参数无缺省
-    launcher = SubprocessLauncher(_echo_resolver(mode), log, min_grace_fn=lambda _engine: 1.0, clock=clock)
+    launcher = SubprocessLauncher(resolver or _echo_resolver(mode), log, min_grace_fn=lambda _engine: 1.0, clock=clock)
     return meta, log, store, launcher
 
 
@@ -943,6 +947,186 @@ def test_a_cutoff_decided_before_the_exit_marks_the_exit_as_timed_out(tmp_path, 
     [background] = reports.results
     assert _verdict(background) == (Status.ERROR, None,
                                     [("a", Status.ERROR, None, ("timeout", "job 超时（预算 60s，已中止）"))])
+
+
+# ---------- 事件写不进事件库（ADR 0042 决策七第 1 条）----------
+
+
+class _FullEventLog(SqliteEventLog):
+    """真实的 SQLite 事件库，写到类型为 full_on 的那一条事件时报磁盘写满；exits_full 时退出记录也写不进。"""
+
+    def __init__(self, path, *, full_on: str, exits_full: bool = False) -> None:
+        super().__init__(path)
+        self._full_on, self._exits_full = f'"type": "{full_on}"', exits_full
+
+    def append_event(self, scope_id, seq, line, emit_ts):
+        if self._full_on in line:
+            raise sqlite3.OperationalError("database or disk is full")
+        super().append_event(scope_id, seq, line, emit_ts)
+
+    def record_exit(self, scope_id, exit_code, **kw):
+        if self._exits_full:
+            raise sqlite3.OperationalError("database or disk is full")
+        super().record_exit(scope_id, exit_code, **kw)
+
+
+_WRITE_FAILED = str(EventRecordWriteFailed("a", sqlite3.OperationalError("database or disk is full")))
+
+
+def _pids(pid_file: Path) -> list[int]:
+    return [int(p) for p in pid_file.read_text().split()] if pid_file.exists() else []
+
+
+def _assert_dead_or_kill(pid_file: Path) -> None:
+    """pid 文件里的每个 worker 都已不存在；还活着的先强杀整个进程组（不留给后面的用例），再让用例失败。pid 文件里一个都没有时同样
+    失败：那时无从确认，也无从强杀。"""
+    pids = _pids(pid_file)
+    assert pids, "worker 没有写下自己的 pid"
+    alive = []
+    for pid in pids:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            continue
+        alive.append(pid)
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    assert not alive, f"worker 进程 {alive} 仍存活"
+
+
+def _in_thread(target, *args, **kwargs) -> threading.Thread:
+    t = threading.Thread(target=target, args=args, kwargs=kwargs, daemon=True)
+    t.start()
+    return t
+
+
+def test_a_job_whose_event_cannot_be_recorded_is_stopped_with_the_foreground_verdict(tmp_path, monkeypatch, lock_holder):
+    """后台推进经真实组件（ADR 0042 决策七第 1 条）：真实的子进程 worker、启动器与 SQLite 事件库，写 scenario_started 那一条时库报
+    写满。hang 形态的 worker 只在收到停止请求时退出，推进结束即说明启动器停下了它；进程已不存在。退出记录是退出码未知、不带超时标志、
+    原因是异常自带的那一句；这个 job 投影为 error、归因 engine_error、说明带原错误，run 随之为 error。同一情形交给前台（同一个 worker、
+    同一种事件记录器与写不进的事件库），按同一套取法得到的结果逐项相同。两边都在自己的线程里执行、有时限：实现退回吞掉异常继续，
+    或后台不停 worker 时推进不结束，用例在时限到时失败，并强杀留下的进程。"""
+    from gherkai_core.adapters.event_log import EventRecordingEngine
+    from gherkai_core.schedule import ScheduleOpts, schedule
+
+    pid_file = tmp_path / "pids"
+    monkeypatch.setenv("WORKER_PID_FILE", str(pid_file))
+    log = _FullEventLog(tmp_path / "events.db", full_on="scenario_started")
+    meta, log, store, launcher = _setup(tmp_path, lock_holder, "hang", "a", log=log)
+    reports = _CapturingReports()
+    loop = _run_in_thread(meta, log, store, launcher, _now, reports, tmp_path)
+    loop.join(20)
+    try:
+        assert not loop.is_alive(), "事件写不进之后后台推进没有停下 worker"
+    finally:
+        _assert_dead_or_kill(pid_file)
+    [exit_rec] = [r.exited for r in log.records() if r.kind == "exit"]
+    assert (exit_rec.exit_code, exit_rec.timed_out, exit_rec.reason) == (None, False, _WRITE_FAILED)
+    assert [r.event.type for r in log.records() if r.kind == "event"] == ["scope_started"]
+    [background] = reports.results
+    assert _verdict(background) == (Status.ERROR, None, [("a", Status.ERROR, None, ("engine_error", _WRITE_FAILED))])
+    assert "database or disk is full" in _WRITE_FAILED
+
+    fg_pids = tmp_path / "fg-pids"
+    monkeypatch.setenv("WORKER_PID_FILE", str(fg_pids))
+    fg_log = _FullEventLog(tmp_path / "fg-events.db", full_on="scenario_started")
+    engine = EventRecordingEngine(_echo_resolver("hang")("novaact"), fg_log)
+    out: dict = {}
+    foreground = _in_thread(lambda: out.setdefault("ex", schedule(
+        meta, lambda _name: engine, lambda _event: None,
+        opts=ScheduleOpts(max_concurrency=1, grace_period_s=1.0, wall_clock=_now, heartbeat_interval_s=0.05))))
+    foreground.join(20)
+    try:
+        assert not foreground.is_alive(), "事件写不进之后前台没有停下 worker"
+    finally:
+        _assert_dead_or_kill(fg_pids)
+    assert _verdict(_foreground_result(out["ex"])) == _verdict(background)
+
+
+def test_the_cutoff_is_compared_with_the_moment_the_stop_was_decided(tmp_path, monkeypatch, lock_holder):
+    """事件写不进时启动器先落定这一刻、再停 worker（ADR 0042 决策七第 1 条）：决定停止时墙钟在截止时刻之前，停止请求发出之后推进
+    线程读到的已在截止时刻之后（预算 60 秒，认领时刻即 start）。退出记录的退出时刻是决定停止的那一刻、不带超时标志，判定是事件写不进
+    的那一个，不是超时：前台在发停止请求之前比较截止时刻，同一情形给的也是它。停止之后才读时刻的实现会把它判成超时。"""
+    start = datetime(2026, 7, 19, tzinfo=timezone.utc)
+    decided, after_stop = start + timedelta(seconds=30), start + timedelta(seconds=61)
+    stop_sent = threading.Event()
+    clock = _by_thread(check=lambda: decided, pump=lambda: after_stop if stop_sent.is_set() else decided, other=start)
+    pid_file = tmp_path / "pids"
+    monkeypatch.setenv("WORKER_PID_FILE", str(pid_file))
+    real_engine = _echo_resolver("hang")("novaact")
+
+    class _FlaggedStop:
+        """worker 句柄的代理：停止请求发出时先置 stop_sent，再原样交给 worker 句柄。"""
+
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def wait(self, *args):
+            return self._inner.wait(*args)
+
+        def stop(self, grace_period_s):
+            stop_sent.set()
+            return self._inner.stop(grace_period_s)
+
+    class _Engine:
+        def run_scope(self, job, **kw):
+            handle, events = real_engine.run_scope(job, **kw)
+            return _FlaggedStop(handle), events
+
+    log = _FullEventLog(tmp_path / "events.db", full_on="scenario_started")
+    meta, log, store, launcher = _setup(tmp_path, lock_holder, "hang", "a", timeout_s=60.0, clock=clock, log=log,
+                                        resolver=lambda _name: _Engine())
+    reports = _CapturingReports()
+    loop = _run_in_thread(meta, log, store, launcher, clock, reports, tmp_path)
+    loop.join(20)
+    try:
+        assert not loop.is_alive(), "推进没有结束"
+    finally:
+        _assert_dead_or_kill(pid_file)
+    assert stop_sent.is_set()
+    [exit_rec] = [r.exited for r in log.records() if r.kind == "exit"]
+    assert (exit_rec.exit_code, exit_rec.timed_out, exit_rec.exited_at) == (None, False, decided)
+    [background] = reports.results
+    assert _verdict(background) == (Status.ERROR, None, [("a", Status.ERROR, None, ("engine_error", _WRITE_FAILED))])
+
+
+def test_the_pump_returns_after_stopping_the_worker_when_the_exit_record_cannot_be_written_either(tmp_path, monkeypatch,
+                                                                                                    caplog):
+    """事件与退出记录都写不进（磁盘仍然写不进）：启动器照样停下 worker，推进线程正常返回、不抛出；记一行日志，点名 job、带原错误，
+    说明 worker 已结束而记录里这个 job 仍在执行，以及检查磁盘与之后用 settle-runs 结束这个 run。库里没有退出记录，这个 job 留给已有的
+    途径结束。推进线程有时限：不停 worker 的实现在回收进程时一直等，用例在时限到时失败，并强杀留下的进程。"""
+    import logging
+
+    done, raised = threading.Event(), []
+
+    class _Watched(SubprocessLauncher):
+        def _pump(self, *args):
+            try:
+                super()._pump(*args)
+            except BaseException as e:  # noqa: BLE001  记下再抛，用例据此断言推进线程没有抛出
+                raised.append(e)
+                raise
+            finally:
+                done.set()
+
+    pid_file = tmp_path / "pids"
+    monkeypatch.setenv("WORKER_PID_FILE", str(pid_file))
+    caplog.set_level(logging.WARNING, logger="gherkai_runtime.detached")
+    log = _FullEventLog(tmp_path / "events.db", full_on="scenario_started", exits_full=True)
+    launcher = _Watched(_echo_resolver("hang"), log, min_grace_fn=lambda _engine: 1.0, clock=_now)
+    launcher.launch(_job("a"), cutoff_at=_one_hour_later())
+    try:
+        assert done.wait(20), "推进线程没有返回"
+    finally:
+        _assert_dead_or_kill(pid_file)
+    assert raised == []
+    assert [r.kind for r in log.records()] == ["event"]  # 只有写不进的那一条之前的 scope_started，没有退出记录
+    [line] = [r for r in caplog.records if r.name == "gherkai_runtime.detached"]
+    text = line.getMessage()
+    assert text.startswith("job a 的结束状态写不进报告目录（database or disk is full）；它的 worker 已结束")
+    assert "gherkai settle-runs" in text
 
 
 # ---------- 判定存储的装配与保存明细失败（ADR 0030 决定三「保存明细失败」条）----------

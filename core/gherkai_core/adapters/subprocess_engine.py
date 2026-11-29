@@ -22,6 +22,7 @@ import threading
 import time
 from typing import Callable, Iterator
 
+from gherkai_core.errors import EventRecordWriteFailed
 from gherkai_core.model import Event, Job
 from gherkai_core.termcolor import use_color
 from gherkai_core.redact import redact_secrets
@@ -188,7 +189,7 @@ class SubprocessEngine:
             raise
 
         handle = SubprocessWorkerHandle(proc, pumps=pumps)
-        return handle, _read_events(proc, events_r, raw_sink, pumps=pumps)
+        return handle, _read_events(proc, events_r, raw_sink, pumps=pumps, scope_id=job.scope_id)
 
 
 def _join_pumps(pumps, timeout_s: float) -> None:
@@ -198,7 +199,8 @@ def _join_pumps(pumps, timeout_s: float) -> None:
 
 
 def _read_events(
-    proc: subprocess.Popen, events_r: int, raw_sink: "Callable[[str], None] | None" = None, pumps: tuple = ()
+    proc: subprocess.Popen, events_r: int, raw_sink: "Callable[[str], None] | None" = None, pumps: tuple = (), *,
+    scope_id: str,
 ) -> Iterator[Event]:
     """逐行读 fd3（纯 ADR 0024 事件）→ Event。worker 以非零退出码（含被信号强杀的负码）结束时抛错（终结函数按退出码判）。
 
@@ -208,10 +210,13 @@ def _read_events(
 
     raw_sink（可选，ADR 0034 无状态批量运行；ADR 0042 决策七起同步 run 也用）：非 None 时，每读到一行**原始 JSON 文本**（event_from_line 解析
     **之前**）旁路调它一次——无状态运行的 SubprocessLauncher 与同步 run 的 EventRecordingEngine 都经它把原始行落 SqliteEventLog
-    （存原样、读回复用 event_from_line，零新序列化、不破 wire 单向契约）。不传（None，如 --no-report）→ 零行为变化。sink 异常不打断事件流（吞掉，
-    落库失败不该拖垮执行；reconciler 靠事件持久性推进、丢一条下轮 worker 不会重发，但那是 cloud 事件日志（DDB）
-    路径的边界，ADR 0034）。
+    （存原样、读回复用 event_from_line，零新序列化、不破 wire 单向契约）。不传（None，如 --no-report）→ 零行为变化。
+    sink 抛错即抛 `EventRecordWriteFailed`（带 `scope_id` 与原错误），事件流到此为止：写不进的那一行不交给调用方，之后的行不再读。
+    两个调用方都据这个类型停掉 worker、把这个 job 记为 error（ADR 0042 决策七第 1 条）：后台推进进程的判定由事件库投影得出，写不进的
+    那一条在判定里缺席，前台因此同样不采用它与之后的事件，两种执行方式对同一种情形给出同一个判定。worker 此时还活着，停止与回收由调用方
+    负责；与解析失败一样，读端随异常关闭，worker 之后写事件会碰上已断开的管道。
     """
+    reader_failed = False
     try:
         with os.fdopen(events_r, "r", encoding="utf-8") as events:
             for line in events:
@@ -221,14 +226,21 @@ def _read_events(
                 if raw_sink is not None:
                     try:
                         raw_sink(line)  # 旁路落原始行（detached 的 launcher 与同步 run 的记录器），解析前
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        raise EventRecordWriteFailed(scope_id, e) from e
                 yield event_from_line(line)  # 解析失败 → 抛 ValueError，schedule 捕获记 error
+    except GeneratorExit:
+        raise
+    except BaseException:
+        reader_failed = True
+        raise
     finally:
         # 自然 EOF 与被放弃（GeneratorExit，schedule 主动停后不再 next）两条路都有界等 pump 落完日志尾部，
         # 再轮到调用方关 sink 句柄（ADR 0041 决策二）；stop() 路径另有一次 join。两处都在，无论哪条路径先到，
-        # sink 句柄都在有界等待 pump 之后才关。
-        _join_pumps(pumps, 2.0)
+        # sink 句柄都在有界等待 pump 之后才关。读端自己出错（事件写不进、事件行解析失败）时不等：worker 还活着，pump 要等它退出
+        # 才读到文件结束，在这里等只会把停止推迟到等待到点；调用方随后停它，stop() 里那次有界等待照常落完日志尾部。
+        if not reader_failed:
+            _join_pumps(pumps, 2.0)
     # fd3 耗尽表示 worker 关了事件通道。等它真正退出，拿 returncode。
     proc.wait()
     rc = proc.returncode

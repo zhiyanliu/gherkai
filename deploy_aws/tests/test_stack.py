@@ -1099,6 +1099,15 @@ def test_no_stream_filter_looks_at_the_background_flag():
             assert "detached" not in f["Pattern"], (lid, f["Pattern"])
 
 
+def test_no_stream_mapping_configures_a_tumbling_window():
+    """两条流的事件源映射都不配置翻滚窗口：配了之后送达的事件顶层会在 `Records` 之外多出窗口与状态几个键，两个推进 Lambda 按完整
+    外形认载荷（ADR 0034「推进器与触发源」第 2 条的前提），每一批都会被记为认不出、正常返回，记录随之丢失。"""
+    mappings = _template().find_resources("AWS::Lambda::EventSourceMapping")
+    assert len(mappings) == 2
+    for lid, m in mappings.items():
+        assert "TumblingWindowInSeconds" not in m["Properties"], lid
+
+
 def test_advancer_timeout_and_memory_satisfy_their_two_constraints():
     """两个推进 Lambda 的超时 2 分钟、内存 256MB（ADR 0033 资源清单 12.），超时守住两条约束，调超时时这里是核对点：
     ① 小于停止认领的提前量加 300 秒：run 结束之后才启动的 task 由期限加 300 秒那一次清扫停掉，启动请求必须在那之前发出；

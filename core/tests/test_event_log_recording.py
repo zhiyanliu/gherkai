@@ -150,6 +150,30 @@ def test_recording_engine_overwrites_an_unknown_exit_code_with_the_real_one_from
     assert exits() == [("k", -9)]
 
 
+def test_an_exit_record_that_cannot_be_written_leaves_one_log_line_and_does_not_interrupt(caplog):
+    """退出记录写不进（磁盘写满）：前台的判定不读它，所以不打断执行、不抛出；记一行日志，点名 job、带原错误、说明判定不受影响。
+    先按未知码写、再用真码覆盖时两次都写不进，日志仍只有一行。"""
+    import logging
+
+    from gherkai_core.adapters.event_log.recording import _ExitRecorder
+
+    attempts: list[int | None] = []
+
+    class _FullLog:
+        def record_exit(self, scope_id, exit_code, **kw):
+            attempts.append(exit_code)
+            raise OSError(28, "No space left on device")
+
+    caplog.set_level(logging.WARNING, logger="gherkai_core.adapters.event_log.recording")
+    rec = _ExitRecorder(_FullLog(), "s", _StubHandle())
+    rec.record(None)
+    rec.record(-9)
+    assert attempts == [None, -9]  # 用真码覆盖未知码的那一次照常尝试
+    [line] = [r for r in caplog.records if r.name == "gherkai_core.adapters.event_log.recording"]
+    assert line.levelno == logging.WARNING
+    assert line.getMessage() == "job s 的结束状态写不进报告目录（[Errno 28] No space left on device）；这次执行的判定不受影响"
+
+
 def test_exit_recorder_serializes_the_stop_thread_and_the_event_thread(tmp_path):
     """停止线程按未知码写、落库中途被挂起，事件线程同时拿到真码：两次写入串行、真码后写——终值是真码，不会被恢复的停止线程覆盖成未知码。"""
     import threading
