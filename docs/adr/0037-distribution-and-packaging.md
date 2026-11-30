@@ -200,7 +200,7 @@ worker 内容 = 工具自身的脚手架 + 使用方确定性 step，属业界�
 - **worker 协议版本**：一头是 worker（本机 worker 进程，或云端镜像里的 worker）：
   - job 行，云端 `jobs-in/` 对象；
   - 起 worker 时注入的环境变量的名字与含义：`RUN_ID`、`SCOPE_ID`、`JOB_S3_URI`、`EVENTS_DDB_TABLE`、`ARTIFACT_S3_BUCKET`、`ARTIFACT_S3_PREFIX`、`NOVA_LOGS_DIR`、`MIDSCENE_RUN_DIR`、`GHERKAI_STEPS_DIR`、`GHERKAI_NO_ARTIFACTS`、`GHERKAI_EXTRA_HTTP_HEADERS`、`GHERKAI_SESSION_WARMUP_URL`、`NOVA_ACT_TIMEOUT_S`、`AWS_REGION`、本机的 `EVENTS_FD`；镜像的启动约定（推进器不覆盖启动命令，只覆写环境变量）；
-  - worker 事件的类型、键与封闭取值；云端 worker 直写的 events 条目（`pk` 里第一个 `#` 之后的部分、`seq`、`body`、`emit_ms`、`expires_at`）；
+  - worker 事件的类型、键与封闭取值；云端 worker 直写的 events 条目（`pk` 里第一个 `#` 之后的部分、`seq`、`body`、`expires_at`）；
   - 能力自述与匹配查询的输入输出，能力标注 `gherkai.worker-capabilities` 的键（[0038](./0038-worker-image-delivery.md)「镜像标注」段）；引擎产物在 run 树下的子目录名；
   - 后端给 worker 的运行权限（task role 的权限集合）；worker 退出码的取值与含义。
 

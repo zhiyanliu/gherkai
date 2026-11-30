@@ -42,7 +42,7 @@ class Status(str, Enum):
 >
 > - `stop_reason = abort`（fail-fast、使用方中断，以及发现 run 已被别处结束、结果不写进记录的那一种）且内容不完整：`aborted`。
 > - `stop_reason = timeout` 按起作用的截止时刻分开：用完自己预算的 job 是 `error` + `errorType=timeout`（[0026](./0026-schedule-module.md)/[0028](./0028-transient-network-ssl-resilience.md)）；被 run 的期限截断的 job 记 `aborted`，说明是「这个 run 已超过允许运行的时间，job 被中止」，没有归因——run 的时间用完不是这个 job 自己出错（理由同本篇背景）。判定只看起作用的截止时刻是预算还是期限，截止时刻由记录算出（算法见 [0054](./0054-run-deadline-lifetime-lock-and-settling.md) 决策二第 2 条），不看说明（见下「状态是一切计算的唯一依据」条）；终结函数里两种到点各占一行（[0034](./0034-detached-batch-reconciler.md) 机制二「终结函数与真值表」）。
-> - 内容完整的 job 不改判（[0034](./0034-detached-batch-reconciler.md) 机制二「内容完整后不再仲裁」）。
+> - 内容完整的 job 不改判（[0034](./0034-detached-batch-reconciler.md) 机制二「内容完整后停止原因不改判」）。
 >
 > **network 重试耗尽的 job 也不是 skipped**：[0028](./0028-transient-network-ssl-resilience.md) 的 core 层 network 重试门槛是
 > 「network_error 且 `saw_step=False`」，耗尽后该 job 记 `error`。它同样 `saw_step=False`，但**已经开过会话/建连尝试（已计费）**——
