@@ -41,12 +41,13 @@ class JobSink(Protocol):
 # core/gherkai_core/schedule.py —— 两个旁路注入点，都默认 None
 def schedule(run_meta, engines, sink, opts=None,
              on_job_complete: JobSink | None = None,   # job 完成 fire 已归约 JobResult（主线程串行）
-             on_event: Sink | None = None) -> Execution: ...  # 每事件 fire（sink_lock 之外，实时刷 RUNNING 用）；返回执行事实（ADR 0026「接口」）
+             on_event: Sink | None = None) -> Execution: ...  # 每事件连同它所属的 job fire（sink_lock 之外，实时刷 RUNNING 用）；返回执行事实（ADR 0026「接口」）
 ```
 
 - **`default=None` 的语义是「逃生舱」**：正常路径（产品 / 组合根）**永远接** persistence；只有「单测 / `--no-report` 显式弃权 / 纯内存实验」才不接。None 让纯 reducer 不被一个正交关注点绑死——`test_schedule.py` 用例、`--no-report` 路径都不必造 no-op 传进去。
 - **不是 keyword-only**（普通参数 + 默认 None），但**调用点用关键字写** `on_job_complete=...`/`on_event=...` 保自说明。
 - on_job_complete fire 在主线程等待 job 完成的循环（`wait(FIRST_COMPLETED)`）里串行；on_event 在 worker 线程、`sink_lock` **之外** fire（与 sink 分离，见决定三并发不变量）——两者写 store 都经 `RunPersistence` 的单一锁串行。得知 run 已被别处结束的那次存储操作（认领、重试之前的读、两种 job 状态写）与停手信号的发布在这把锁内完成，on_job_complete 在同一把锁内先看信号、再存明细：信号发布之后才取到锁的回调不再存明细（[0054](./0054-run-deadline-lifetime-lock-and-settling.md) 决策五）。没有启动的 job 不回调 on_job_complete，它们由结束写结束（[0031](./0031-job-lifecycle-states-and-severity.md) 决定三「结束写」小节）。
+- **事件回调连同 job 一起收到事件**：调度把每条事件连同它持有的 job（读到这条事件的那个 worker 所属的 job）一起交给 on_event，进度输出的 sink 同样；落库按这个 job 定位运行态里的条目，不读事件体里的 `scopeId`。一条事件属于哪个 job 由通道决定，依据与被拒方案见 [0024](./0024-worker-core-protocol.md)「字段语义」节「标识字段」的 `scopeId` 条。
 
 ### 服从记录的三项能力：`ScheduleOpts.record`，不是给 schedule 注入 store
 
@@ -77,7 +78,7 @@ class RunPersistence:
     def claim(self, scope_id, claimed_at): ...            # RunRecord：try_claim_job 带认领时刻，记住它；被拒即发停手信号
     def still_open(self): ...                             # RunRecord：重试之前读一次 run 级状态；终态即发停手信号
     def ended_elsewhere(self): ...                        # RunRecord：停手信号
-    def on_event(self, event): ...                        # 注入 schedule.on_event：收 ScopeStarted / SessionOpened→刷 RUNNING+血缘+认领时刻（sink_lock 外）
+    def on_event(self, job, event): ...                   # 注入 schedule.on_event：收 ScopeStarted / SessionOpened→按 job 刷 RUNNING+血缘+认领时刻（sink_lock 外）
     def on_job_complete(self, jr): ...                    # 每 job：生成标识、先 save_job_result 存下这一份，再 commit_job_states 写该 job 终态并点名它（带认领时刻）
     def finalize(self, execution): ...                    # 有未结束的 job 时按 execution 交来的来路做结束写；本进程的写使 run 成为终态时，读一次运行态、
                                                           # 按其中点名的标识从判定存储读回各 job 的明细、组装 RunResult，从记录生成报告（ReportStore.write）；
@@ -123,7 +124,7 @@ run 开始（schedule 之前）:
   重试重新起 worker 之前（RunRecord.still_open）: RunStore.load_run_state → 读到终态同样发停手信号
 
 job 进行中（on_event 收 ScopeStarted，或 origin 不是 attempted 的 SessionOpened（[0051](./0051-device-session-lifecycle-and-app-distribution.md) 决策 4 的加法扩展）；worker 线程、**sink_lock 之外**）:
-  RunStore.update_job_state(run_id, JobState(scope_id, RUNNING, session_id, claimed_at))  ← RUNNING 中间态 + 血缘随首事件即落（session_id 按代表会话规则：scope_started 的值一经取到即锁定，此前取最近一条非 attempted 的 session_opened；任何写入都不以 None 覆盖已有值，终态写也守此规则）
+  RunStore.update_job_state(run_id, JobState(job.scope_id, RUNNING, session_id, claimed_at))  ← 按调度交来的 job 定位；RUNNING 中间态 + 血缘随首事件即落（session_id 按代表会话规则：scope_started 的值一经取到即锁定，此前取最近一条非 attempted 的 session_opened；任何写入都不以 None 覆盖已有值，终态写也守此规则）
 
 每个由执行结果结束的 job（on_job_complete 串行 fire 已归约的 jr；jr 不是终态即抛，[0031](./0031-job-lifecycle-states-and-severity.md) 决定一·补的强制点）:
   （停手信号已成立 → 下面两步都不做：不存明细、不写终态，[0054](./0054-run-deadline-lifetime-lock-and-settling.md) 决策五）
