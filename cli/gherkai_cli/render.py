@@ -134,6 +134,18 @@ def session_lines(jr: JobResult) -> list[str]:
     return lines
 
 
+def run_json_doc(result: RunResult, *, artifacts: dict[str, str]) -> dict:
+    """`run --json` 的整个文档：RunResult 的序列化（`serialize.to_dict`，单一序列化真源，ADR 0027）整份脱敏，有产物落点时并入
+    `artifacts` 键。
+
+    定义里的预热地址带令牌、证据里的地址可能带签名类参数，所以展示层对整份文档做脱敏遍历，落盘的运行定义不动（ADR 0035 决策 5）。
+    产物落点由组合根给出，不经脱敏。序列化成文本由调用方做。"""
+    doc = redact_deep(to_dict(result))
+    if artifacts:
+        doc["artifacts"] = artifacts
+    return doc
+
+
 def render_text(result: RunResult) -> str:
     """从记录组装的 RunResult → 人看的汇总树（job → scenario → step，带时长、成本与报告指针；ADR 0047）。run 与 job 的状态取运行态
     （ADR 0030 决定三），有 run 级说明时紧跟总状态给出；有判定明细的 job 按运行定义的次序列出明细树，由结束写结束的 job（没有判定明细）

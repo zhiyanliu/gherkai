@@ -1,0 +1,1040 @@
+"""字段变异护栏（`test_event_field_mutations.py`）的用例生成与三种执行方式的驱动（ADR 0024「事件的读法」条「字段变异用例是实施
+护栏」一句及其判据）。
+
+放在名字唯一的模块里（与 `_fake_worker.py` 同理）：`cli/tests` 没有 `__init__.py`，`conftest.py` 以顶层模块名载入。护栏放在 cli 的测试
+里，因为被接受的用例要走到命令行的机读输出（`run --json`、`status --json`、`explain --json`），core 的测试不能 import cli。
+
+- 字段从 `wire.EVENT_SPECS` 枚举（唯一的枚举源）：每种事件认识的键、对象与数组的子键、不透明对象，都由字段表给出，新增字段自动进用例；
+  哪些键可以缺省、哪些键之间有关系，同样只读字段表（`FieldSpec.required` 与各事件的 `relations`），这里不另立分类表。
+- 基准是两个 job 的 run（`BASES`）：设备 job A 走完整的事件序列，桌面 job B 在执行前被拒；各条基准事件是变异的落点（`TARGETS`）。
+- 取值（`VALUES`）是一组通用值，另加上下文取值（另一个 job 的标识、定义之外的 scenario 与 step）；基准里取值在 model 的封闭集合之内的
+  路径，再并入全部 Literal 与枚举值。`Raw` 把 JSON 解析器才认得的数字写法与三个非 JSON 字面量原样拼进事件行。
+- 三种执行方式各有一个驱动（`run_foreground`、`run_local_detached`、`run_cloud`），都调生产代码：前台经调度循环、落库服务与真实的
+  事件记录器，引擎替身 `LineEngine` 逐行调子进程读端的同一个处理函数（`subprocess_engine.line_to_event`）；本机后台与云端把原始行
+  写进各自的事件存储，由推进步骤（`reconcile.tick`）投影与终结。
+"""
+from __future__ import annotations
+
+import contextlib
+import copy
+import io
+import itertools
+import json
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import get_args, get_type_hints
+
+from gherkai_core import reconcile, wire
+from gherkai_core.adapters.event_log.recording import EventRecordingEngine
+from gherkai_core.adapters.event_log.sqlite import SqliteEventLog
+from gherkai_core.adapters.subprocess_engine import line_to_event
+from gherkai_core.errors import EventProtocolViolation
+from gherkai_core.model import (DeviceFarmRequest, Event, Job, JobResult, JobState, RunMeta, RunState, Scenario,
+                                SessionClosed, SessionOpened, Status, Step, Target)
+from gherkai_core.named_details import load_named_details
+from gherkai_core.persist import RunPersistence, initial_run_state
+from gherkai_core.project import EventRecord, project, recover_from_events
+from gherkai_core.schedule import ScheduleOpts, schedule
+from gherkai_core.serialize import instant_to_iso, job_result_to_dict
+from gherkai_runtime import compose
+
+from gherkai_cli import render
+
+# ============================================================================
+# 基准 run
+# ============================================================================
+
+A, B = "A", "B"
+SC_A, SC_B = "features/a.feature:3", "features/b.feature:5"
+ARN = "arn:aws:devicefarm:us-west-2:123456789012:session:6f1c2a/9d8e7f/00000"
+ARN_FOUND = "arn:aws:devicefarm:us-west-2:123456789012:session:6f1c2a/9d8e7f/00001"
+# 基准里的产物引用都指向任何 run 目录之外的这个目录：三种执行方式的事件行因此逐字相同，报告链接也相同（树外一律给 file:// 绝对地址）。
+# 引用落在 run 目录之内的情形另有一组用例，按执行方式各自生成事件行
+OUTSIDE = "/gherkai-field-guard-elsewhere/项目 报告/build#4?x=%41"
+# 带隧道令牌的地址：违约说明里不得出现令牌的原文。整串不超过回显上限（40 个字符），只截断、不脱敏时令牌会原样出现在说明里
+TOKEN_MARK = "Tk5ecretMark"
+TOKEN_URL = f"h://x/?gherkai_tunnel_token={TOKEN_MARK}"
+
+T0 = datetime(2030, 1, 1, tzinfo=timezone.utc)
+
+
+def _clock() -> datetime:
+    return T0
+
+
+JOB_A = Job(scope_id=A, scope_name="checkout", engine="midscene", timeout_s=600.0,
+            scenarios=(Scenario(id=SC_A, name="下单", steps=(Step(0, "Given", "打开购物车"), Step(1, "Then", "看到总价"),
+                                                             Step(2, "Then", "看到运费"))),),
+            target=Target(device="android", ui_kind="web"),
+            device_request=DeviceFarmRequest(project_arn="arn:aws:devicefarm:us-west-2:123456789012:project:p", os_version="15",
+                                             billing_method="METERED"))
+JOB_B = Job(scope_id=B, scope_name="login", engine="novaact", timeout_s=600.0,
+            scenarios=(Scenario(id=SC_B, name="登录", steps=(Step(0, "Given", "打开首页"),)),))
+JOBS = (JOB_A, JOB_B)
+
+
+def _ref(kind: str, name: str, *, label: bool = True) -> dict:
+    ref = {"kind": kind, "ref": f"file://{OUTSIDE}/{name}"}
+    return {**ref, "label": kind} if label else ref
+
+
+_DEVICE = {"platform": "android", "model": "Pixel 8", "osVersion": "15", "unit": "u-1"}
+_CREATED = {"type": "session_opened", "scopeId": A, "sessionId": ARN, "name": "gherkai-A-1", "origin": "created", "device": _DEVICE}
+_CREATED_CLOSED = {"type": "session_closed", "scopeId": A, "sessionId": ARN, "name": "gherkai-A-1", "release": "confirmed",
+                   "observedS": 12.5, "providerMinutes": {"total": 1, "metered": 1, "unmetered": 0}}
+_PRECHECK = {"type": "scope_done", "scopeId": "unknown", "status": "error", "errorType": "precheck_failed",
+             "message": "job 行的协议版本为 3，本 worker 只认 2"}
+
+
+@dataclass(frozen=True)
+class Base:
+    """一个基准 run：每个 job 的事件序列（事件对象，按发出的次序），与其中作为变异落点的各条事件（`targets`：名字 → (job, 下标)）。"""
+
+    name: str
+    events: Mapping[str, tuple[dict, ...]]
+    targets: Mapping[str, tuple[str, int]]
+
+
+# 主基准：A 是设备 job 的完整序列（已创建的会话带设备描述并确认关闭，两个 step_done 都带成本、其中一个带票数与归因，一个被短路的 step，
+# 带产物引用的 scenario 与 scope 判定）；B 在执行前被拒，只有一条 scopeId 为 "unknown" 的 scope_done（Nova worker 的 precheck_job
+# 不通过时这样写）
+_MAIN_A = (
+    _CREATED,
+    {"type": "scope_started", "scopeId": A, "sessionId": ARN},
+    {"type": "scenario_started", "scenarioId": SC_A},
+    {"type": "step_started", "scenarioId": SC_A, "stepIndex": 0},
+    {"type": "step_done", "scenarioId": SC_A, "stepIndex": 0, "status": "passed", "cost": {"tokens": 100, "time_worked_s": 1.5},
+     "reportRefs": [_ref("evidence", "step-0/evidence.json", label=False)]},
+    {"type": "step_started", "scenarioId": SC_A, "stepIndex": 1},
+    {"type": "step_done", "scenarioId": SC_A, "stepIndex": 1, "status": "failed", "votes": {"yes": 1, "total": 3},
+     "cost": {"tokens": 7, "time_worked_s": 0.5}, "errorType": "assertion_failed", "message": "AI 断言未过多数票（1/3）：看到总价",
+     "reportRefs": [_ref("evidence", "step-1/evidence.json")]},
+    {"type": "step_skipped", "scenarioId": SC_A, "stepIndex": 2},
+    {"type": "scenario_done", "scenarioId": SC_A, "status": "failed", "reportRefs": [_ref("report", "a.html")]},
+    _CREATED_CLOSED,
+    {"type": "scope_done", "scopeId": A, "sessionId": ARN, "reportRefs": [_ref("summary", "summary.json")]},
+)
+# 执行前失败的变体：A 先有一次结果未知的创建尝试（开启与关闭都不带 sessionId），再有已创建与按名找回的两个真实会话，最后以 scope 级
+# error 结束；B 同主基准。两个真实会话都带占用时长，「同一路径在全部出现处同值」时设备计量跨会话合计
+_ERROR_A = (
+    {"type": "session_opened", "scopeId": A, "name": "gherkai-A-0", "origin": "attempted"},
+    {"type": "session_closed", "scopeId": A, "name": "gherkai-A-0", "release": "unconfirmed"},
+    _CREATED,
+    _CREATED_CLOSED,
+    {"type": "session_opened", "scopeId": A, "sessionId": ARN_FOUND, "name": "gherkai-A-2", "origin": "discovered"},
+    {"type": "session_closed", "scopeId": A, "sessionId": ARN_FOUND, "name": "gherkai-A-2", "release": "confirmed", "observedS": 3.0},
+    {"type": "scope_done", "scopeId": A, "sessionId": ARN, "status": "error", "errorType": "acquire_timeout",
+     "message": "在 600 秒内没有拿到可用设备"},
+)
+
+BASES: dict[str, Base] = {
+    "main": Base("main", {A: _MAIN_A, B: (_PRECHECK,)}, {
+        "A.session_opened.created": (A, 0), "A.scope_started": (A, 1), "A.scenario_started": (A, 2), "A.step_started": (A, 3),
+        "A.step_done.voted": (A, 6), "A.step_skipped": (A, 7), "A.scenario_done": (A, 8), "A.session_closed.created": (A, 9),
+        "A.scope_done": (A, 10), "B.scope_done.precheck": (B, 0),
+    }),
+    "error": Base("error", {A: _ERROR_A, B: (_PRECHECK,)}, {
+        "A.session_opened.attempted": (A, 0), "A.session_closed.attempted": (A, 1), "A.scope_done.error": (A, 6),
+    }),
+}
+# 变异的落点：(基准名, 落点名)
+TARGETS: tuple[tuple[str, str], ...] = tuple((b.name, t) for b in BASES.values() for t in b.targets)
+
+
+def run_meta(run_id: str, jobs: Sequence[Job] = JOBS) -> RunMeta:
+    return RunMeta(run_id=run_id, created_at=instant_to_iso(T0), jobs=tuple(jobs), deadline_at=instant_to_iso(T0 + timedelta(days=1)))
+
+
+# ============================================================================
+# 字段路径（从字段表枚举）
+# ============================================================================
+# 路径是键与下标的元组：("cost", "tokens")、("reportRefs", 0, "kind")；数组只取第 0 项。("type",) 是分派的键，不在字段表的各项里。
+
+
+def field_paths(etype: str) -> tuple[tuple, ...]:
+    """字段表里这种事件认识的全部路径：type、各字段、对象与数组的子字段。不透明对象只到它自己（内部另用探针）。"""
+    out: list[tuple] = [("type",)]
+    for spec in wire.EVENT_SPECS[etype].fields:
+        out.append((spec.key,))
+        if spec.shape == "object":
+            out += [(spec.key, sub.key) for sub in spec.fields]
+        elif spec.shape == "array":
+            out += [(spec.key, 0, sub.key) for sub in spec.fields]
+    return tuple(out)
+
+
+def field_spec(etype: str, path: tuple) -> wire.FieldSpec | None:
+    """路径在字段表里的那一项；("type",) 为 None。"""
+    if path == ("type",):
+        return None
+    spec = next(s for s in wire.EVENT_SPECS[etype].fields if s.key == path[0])
+    return spec if len(path) == 1 else next(s for s in spec.fields if s.key == path[-1])
+
+
+def optional_path(etype: str, path: tuple) -> bool:
+    """这条路径在字段表里可以缺省：它自己可缺；子字段的父字段在事件里给出，可缺只看子字段这一项。"""
+    spec = field_spec(etype, path)
+    return spec is not None and not spec.required
+
+
+def relations_hold(event: dict) -> bool:
+    """事件满足字段表里这种事件的全部字段关系（各 relation 的 `check` 只看给出了哪几个键与取值，这里交给它们自己判断）。"""
+    etype = event.get("type")
+    spec = wire.EVENT_SPECS.get(etype) if isinstance(etype, str) else None
+    if spec is None:
+        return True
+    values = {f.key: event.get(f.key) for f in spec.fields}
+    try:
+        for relation in spec.relations:
+            relation.check(values, etype)
+    except EventProtocolViolation:
+        return False
+    return True
+
+
+def object_positions(event: dict) -> tuple[tuple, ...]:
+    """事件里认识的对象所在的位置：顶层、对象字段、数组字段的第 0 项、不透明对象。不认识的键里的对象不算（它们只受整行的文本预检约束）。"""
+    out: list[tuple] = [()]
+    for spec in wire.EVENT_SPECS[event["type"]].fields:
+        value = event.get(spec.key)
+        if spec.shape in ("object", "opaque") and isinstance(value, dict):
+            out.append((spec.key,))
+        elif spec.shape == "array" and isinstance(value, list) and value and isinstance(value[0], dict):
+            out.append((spec.key, 0))
+    return tuple(out)
+
+
+def get_at(obj, path: tuple):
+    for step in path:
+        obj = obj[step]
+    return obj
+
+
+def has_parent(event: dict, path: tuple) -> bool:
+    try:
+        holder = get_at(event, path[:-1])
+    except (KeyError, IndexError, TypeError):
+        return False
+    return isinstance(holder, dict)
+
+
+# ============================================================================
+# 取值与事件行的写法
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class Raw:
+    """原样拼进事件行的一段 JSON 文本：解析器才认得的数字写法（1e400、9007199254740993.0、-1e-400、1.0、1e2、超长的数字字面量）与
+    三个非 JSON 字面量（NaN、Infinity、-Infinity）。"""
+
+    text: str
+
+
+@dataclass(frozen=True)
+class Pairs:
+    """按次序写出的键值对，允许重复的键（JSON 对象里重复的键由解析器取后一个）。"""
+
+    items: tuple[tuple[str, object], ...]
+
+
+ABSENT = object()  # 删掉这个键
+
+
+def nested(levels: int) -> object:
+    """嵌套 levels 层数组的取值（levels 为 0 时是一个数）。"""
+    value: object = 1
+    for _ in range(levels):
+        value = [value]
+    return value
+
+
+# 一段 HTML 标记：取值里带它时，报告入口页里不得出现它的原样（入口页按 HTML 转义回显取值）
+MARKUP = "<b>x</b>"
+
+
+def _strings() -> list[object]:
+    return ["s", "", "x" * 100_000, "中文", "\U0001FAE9", "\ud800", TOKEN_URL, MARKUP]
+
+
+def _numbers() -> list[object]:
+    return [0, 1, -1, 2 ** 53, 2 ** 53 + 1, -(2 ** 53), 10 ** 30, Raw("1" * 64), Raw("1" * 65),
+            2.5, -0.0, Raw("9007199254740993.0"), Raw("-1e-400"), Raw("1e400"), Raw("1.0"), Raw("1e2"),
+            Raw("NaN"), Raw("Infinity"), Raw("-Infinity")]
+
+
+# 通用取值（每条路径都用）。嵌套的数组另按路径的深度给出（`depth_values`），使整行恰为 32 层与 33 层
+VALUES: tuple[object, ...] = (ABSENT, None, *_strings(), *_numbers(), True, False, [], [1], {}, {"k": 1})
+
+# model 里的封闭集合（事件类型、Status 的全部取值、会话的 origin 与 release）：基准取值落在其中某一个里的路径，另用那个集合的全部取值
+# （`values_for`）。errorType 的类别集保持开放（ADR 0024「字段语义」节 errorType 条），它的取值对核对与归约都只是一个字符串，不在其列
+EVENT_TYPES: tuple[str, ...] = tuple(t.__dataclass_fields__["type"].default for t in get_args(Event))
+CLOSED_SETS: tuple[tuple[str, ...], ...] = (
+    EVENT_TYPES, tuple(s.value for s in Status), get_args(get_type_hints(SessionOpened)["origin"]),
+    get_args(get_type_hints(SessionClosed)["release"]))
+# 产物引用的 ref 另用的取值：按 URI 解析时抛错的括号，不带桶名或对象键的 s3 引用，别的 scheme，以及取不回绝对路径的 file 引用
+REF_VALUES: tuple[str, ...] = ("file://[", "s3://", "s3://bkt", "http://x", "file://host/x", "file://rel")
+
+
+def depth_values(path: tuple) -> tuple[object, ...]:
+    """使整行恰为 32 层与 33 层的嵌套数组：路径上的值外面套着 len(path) 层容器（事件对象，加上路径经过的每个对象与数组）。"""
+    return tuple(nested(total - len(path)) for total in (wire.MAX_EVENT_NESTING, wire.MAX_EVENT_NESTING + 1))
+
+
+def context_values(target_scope: str) -> tuple[object, ...]:
+    """上下文取值：另一个 job 的标识、本 job 自己的标识、定义之外的 scenario 与越界的 stepIndex。"""
+    return (B if target_scope == A else A, target_scope, "features/nope.feature:1", 99)
+
+
+def values_for(event: dict, target_scope: str, path: tuple) -> tuple[object, ...]:
+    """一条路径要试的全部取值（次序固定、不重复）。"""
+    out = [*VALUES, *depth_values(path), *context_values(target_scope)]
+    current = get_at(event, path) if _present(event, path) else None
+    for closed in CLOSED_SETS:
+        if current in closed:
+            out += closed
+    if path[-1] == "ref":
+        out += REF_VALUES
+    unique: dict[tuple[str, str], object] = {}
+    for v in out:
+        unique.setdefault((type(v).__name__, show(v) if isinstance(v, str) and len(v) > 60 else repr(v)), v)
+    return tuple(unique.values())
+
+
+def _present(event: dict, path: tuple) -> bool:
+    try:
+        get_at(event, path)
+    except (KeyError, IndexError, TypeError):
+        return False
+    return True
+
+
+def encode(value: object, *, ascii: bool) -> str:
+    """事件（或其中的一个值）写成 JSON 文本：dict 与 Pairs 写成对象，Raw 原样拼入，其余按 json.dumps 的写法。ascii 为真时非 ASCII
+    字符写成 \\u 转义。"""
+    if isinstance(value, Raw):
+        return value.text
+    if isinstance(value, (dict, Pairs)):
+        items = value.items if isinstance(value, Pairs) else value.items()
+        return "{" + ", ".join(f"{json.dumps(k, ensure_ascii=ascii)}: {encode(v, ascii=ascii)}" for k, v in items) + "}"
+    if isinstance(value, list):
+        return "[" + ", ".join(encode(v, ascii=ascii) for v in value) + "]"
+    return json.dumps(value, ensure_ascii=ascii)
+
+
+def encode_line(event: object) -> tuple[str, ...]:
+    """一条事件的事件行写法：非 ASCII 字符给原样与 \\u 转义两种；孤立的代理码元不能按 UTF-8 写出，只给转义写法。"""
+    escaped = encode(event, ascii=True)
+    plain = encode(event, ascii=False)
+    if plain == escaped or not _utf8(plain):
+        return (escaped,)
+    return (plain, escaped)
+
+
+def _utf8(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def show(value: object) -> str:
+    """失败汇总里的取值说明：长串只给开头与长度。"""
+    if value is ABSENT:
+        return "<删键>"
+    text = value.text if isinstance(value, Raw) else repr(value)
+    return text if len(text) <= 60 else f"{text[:40]}…（共 {len(text)} 个字符）"
+
+
+# ============================================================================
+# 用例
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class Case:
+    """一个变异用例：一个 run 里各 job 的事件行，改过的那几条的位置，以及它是不是应当接受的一方（被拒即失败）。"""
+
+    label: str
+    lines: Mapping[str, tuple[str, ...]]
+    changed: tuple[tuple[str, int], ...]
+    expect_accept: bool = False
+
+
+def base_lines(base: Base) -> dict[str, list[str]]:
+    """基准的事件行：按 Nova worker 的写法（json.dumps 的缺省分隔、非 ASCII 原样）。"""
+    return {sid: [encode(ev, ascii=False) for ev in evs] for sid, evs in base.events.items()}
+
+
+def with_value(event: dict, path: tuple, value: object) -> dict:
+    """事件的一份拷贝，路径上的值换成 value（ABSENT 即删掉这个键）。"""
+    out = copy.deepcopy(event)
+    holder = get_at(out, path[:-1])
+    if value is ABSENT:
+        holder.pop(path[-1], None)
+    else:
+        holder[path[-1]] = value
+    return out
+
+
+def mutated_lines(base: Base, mutated: Mapping[tuple[str, int], object]) -> dict[str, tuple[str, ...]]:
+    """基准的事件行里换掉改过的那几条（位置 → 改过的事件），每条取第一种写法（`encode_line`）。"""
+    lines = base_lines(base)
+    return {sid: tuple(encode_line(mutated[(sid, k)])[0] if (sid, k) in mutated else line for k, line in enumerate(ls))
+            for sid, ls in lines.items()}
+
+
+def _cases_from_events(base: Base, label: str, mutated: Mapping[tuple[str, int], object], *, expect_accept: bool) -> list[Case]:
+    """把改过的几条事件写成事件行，组成用例；每条改过的事件有几种写法，就各出一个用例（其余各条按基准的写法）。"""
+    lines = base_lines(base)
+    variants: list[dict[tuple[str, int], str]] = [{}]
+    for pos, ev in mutated.items():
+        variants = [{**v, pos: text} for v in variants for text in encode_line(ev)]
+    out = []
+    for i, v in enumerate(variants):
+        case_lines = {sid: tuple(v.get((sid, k), line) for k, line in enumerate(ls)) for sid, ls in lines.items()}
+        suffix = "" if len(variants) == 1 else ("（原样）" if i == 0 else "（转义）")
+        out.append(Case(label + suffix, case_lines, tuple(mutated), expect_accept))
+    return out
+
+
+def generate_cases(base_name: str, target: str, path: tuple) -> list[Case]:
+    """一个落点上一条路径的全部用例：逐值替换；可缺的键删掉与写成 null 是应当接受的一方（字段关系照样成立时）；数组字段整项替换；
+    对象位置上加不认识的键、重复的键两种先后；不透明对象内部的探针；以及「同一路径在全部出现处同值」（跨 step 与跨会话的合计）。"""
+    base = BASES[base_name]
+    scope, idx = base.targets[target]
+    event = base.events[scope][idx]
+    etype = event["type"]
+    cases: list[Case] = []
+    if not has_parent(event, path):
+        return cases
+    for value in values_for(event, scope, path):
+        mutated = with_value(event, path, value)
+        expect = (value is ABSENT or value is None) and optional_path(etype, path) and relations_hold(mutated)
+        cases += _cases_from_events(base, f"{target} {_path_text(path)} = {show(value)}", {(scope, idx): mutated},
+                                    expect_accept=expect)
+    spec = field_spec(etype, path)
+    if spec is not None and len(path) == 1:
+        cases += _structural_cases(base, target, event, spec)
+        cases += _relation_cases(base, target, event, path[0])
+    cases += _everywhere_cases(base, target, etype, path)
+    return cases
+
+
+def _relation_cases(base: Base, target: str, event: dict, key: str) -> list[Case]:
+    """字段表里的字段关系照样成立的几种改法，都是应当接受的一方，借关系里第一个键（同进同出的一组）或决定另一个键的那个键的用例出：
+    - 同进同出的一组整组删掉、整组写 null、两种写法混用；
+    - 一个键给不给出由另一个键的取值决定时，换成另一种取值并随之给出或删掉那个键（例：已创建的会话改成结果未知的尝试、去掉 sessionId）。"""
+    scope, idx = base.targets[target]
+    out: list[Case] = []
+    for relation in wire.EVENT_SPECS[event["type"]].relations:
+        if isinstance(relation, wire.Together) and key == relation.keys[0]:
+            for mix in itertools.product((ABSENT, None), repeat=len(relation.keys)):
+                mutated = copy.deepcopy(event)
+                for k, v in zip(relation.keys, mix):
+                    mutated = with_value(mutated, (k,), v)
+                label = "、".join(f"{k} = {show(v)}" for k, v in zip(relation.keys, mix))
+                out += _cases_from_events(base, f"{target} {label}", {(scope, idx): mutated}, expect_accept=True)
+        elif isinstance(relation, wire.GivenWhen) and key == relation.by:
+            for choice in (*relation.given_for, *relation.absent_for):
+                given = event.get(relation.key) if event.get(relation.key) is not None else "arn:guard:given"
+                mutated = with_value(with_value(event, (relation.by,), choice), (relation.key,),
+                                     given if choice in relation.given_for else ABSENT)
+                out += _cases_from_events(base, f"{target} {relation.by} = {choice!r} 且 {relation.key} 随之给出或删掉",
+                                          {(scope, idx): mutated}, expect_accept=True)
+    return out
+
+
+def _path_text(path: tuple) -> str:
+    return "".join(f"[{p}]" if isinstance(p, int) else (p if i == 0 else f".{p}") for i, p in enumerate(path))
+
+
+# 不认识的键里放的取值：解析之后不生效，只受整行的文本预检与三个非 JSON 字面量约束
+_UNKNOWN_VALUES: tuple[object, ...] = (Raw("1e400"), Raw("NaN"), "\ud800", Raw("1" * 65), 2 ** 53 + 1, {"deep": nested(3)})
+# 重复的键里被盖掉的取值，与生效的取值（取自基准）一起写两种先后
+_OVERRIDDEN_VALUES: tuple[object, ...] = (Raw("1e400"), None, "\ud800")
+# 不透明对象内部的探针
+_OPAQUE_PROBES: tuple[object, ...] = (Raw("1e400"), 2 ** 53 + 1, -(2 ** 53), "\ud800", Raw("1" * 64), Raw("1" * 65), Raw("-1e-400"),
+                                      Raw("9007199254740993.0"), [Raw("1e400")], {"k": "\ud800"})
+
+
+def _structural_cases(base: Base, target: str, event: dict, spec: wire.FieldSpec) -> list[Case]:
+    """以一个顶层字段为单位的结构性用例：它的位置上加不认识的键，重复这个键，不透明对象的内部探针，数组整项替换。"""
+    scope, idx = base.targets[target]
+    out: list[Case] = []
+    key = spec.key
+    pos = (scope, idx)
+    if key in event:
+        good = event[key]
+        for bad in _OVERRIDDEN_VALUES:
+            for order, pairs in (("先坏后好", ((key, bad), (key, good))), ("先好后坏", ((key, good), (key, bad)))):
+                rest = tuple((k, v) for k, v in event.items() if k != key)
+                out += _cases_from_events(base, f"{target} 重复的键 {key}（{order}，{show(bad)}）", {pos: Pairs(rest + pairs)},
+                                          expect_accept=False)
+    # 这个字段的位置上加不认识的键：顶层（借第一个字段的用例出），对象字段与数组第 0 项的内部
+    positions = [p for p in object_positions(event) if (p == () and key == wire.EVENT_SPECS[event["type"]].fields[0].key)
+                 or (p and p[0] == key and spec.shape != "opaque")]
+    for p in positions:
+        for value in _UNKNOWN_VALUES:
+            mutated = copy.deepcopy(event)
+            get_at(mutated, p)["zz_unknown"] = value
+            out += _cases_from_events(base, f"{target} {_path_text(p) or '顶层'} 加不认识的键 = {show(value)}", {pos: mutated},
+                                      expect_accept=False)
+    if spec.shape == "opaque" and isinstance(event.get(key), dict):
+        for probe in _OPAQUE_PROBES:
+            for where, mutated in (("值", with_value(event, (key, "probe"), probe)), ("键名", with_value(event, (key, "\ud800"), 1))):
+                if where == "键名" and probe is not _OPAQUE_PROBES[0]:
+                    continue
+                out += _cases_from_events(base, f"{target} {key} 内部的{where}探针 = {show(probe)}", {pos: mutated},
+                                          expect_accept=False)
+        for levels in range(wire.MAX_EVENT_NESTING - 3, wire.MAX_EVENT_NESTING):
+            mutated = with_value(event, (key, "deep"), nested(levels))
+            out += _cases_from_events(base, f"{target} {key} 内部嵌套 {levels} 层数组", {pos: mutated}, expect_accept=False)
+    if spec.shape == "array" and isinstance(event.get(key), list) and event[key]:
+        for value in (None, "s", 1, [], {}, {"kind": "k"}, {"ref": "r"}, {"kind": "", "ref": ""}, {"kind": "k", "ref": "r"}):
+            mutated = with_value(event, (key, 0), value)
+            out += _cases_from_events(base, f"{target} {key}[0] 整项 = {show(value)}", {pos: mutated}, expect_accept=False)
+    return out
+
+
+def _everywhere_cases(base: Base, target: str, etype: str, path: tuple) -> list[Case]:
+    """同一路径在这个基准里全部出现处同值：只在这个落点是这种事件的第一个落点、且基准里这种事件不止一条带这条路径时生成，跨 step 的
+    成本合计与跨会话的设备计量由此覆盖。"""
+    first = next(t for t, (s, i) in base.targets.items() if base.events[s][i]["type"] == etype)
+    if first != target:
+        return []
+    where = [(sid, i) for sid, evs in base.events.items() for i, ev in enumerate(evs) if ev["type"] == etype and has_parent(ev, path)]
+    if len(where) < 2:
+        return []
+    out: list[Case] = []
+    for value in (0, 1, 2 ** 53, Raw("9007199254740993.0"), Raw("-1e-400"), 2.5, "s", "中文", None, ABSENT):
+        mutated = {pos: with_value(base.events[pos[0]][pos[1]], path, value) for pos in where}
+        out += _cases_from_events(base, f"{etype} {_path_text(path)} 全部出现处 = {show(value)}", mutated, expect_accept=False)
+    return out
+
+
+def whole_line_cases() -> list[Case]:
+    """整行用例：把主基准里 A 的 scope_started 换成各种整行。JSON 允许的两侧空白（空格、制表符、行尾的回车）与不认识的键里只受整行
+    约束的内容（使整行恰为 32 层的嵌套、转义写出的孤立代理码元）是应当接受的一方；其余（不是对象、不认识的 type、不是 JSON、超过 32 层、
+    超过 64 个字符的数字、三个非 JSON 字面量、JSON 不允许的 U+00A0）只看被拒时的违约。"""
+    base = BASES["main"]
+    scope, idx = base.targets["A.scope_started"]
+    good = encode(base.events[scope][idx], ascii=False)
+
+    def unknown(value: object) -> str:
+        return encode(Pairs((("type", "scope_started"), ("scopeId", A), ("zz", value))), ascii=True)
+
+    accepted = [" " + good, "  " + good + "\r", "\t" + good + " ", unknown(nested(wire.MAX_EVENT_NESTING - 1)), unknown("\ud800")]
+    other = [
+        "", "   ", "\t", "null", "[]", '"s"', "1", "true", "{}", '{"type": null}', '{"type": 1}', '{"type": "nope"}',
+        '{"type": "scope_done"', "not json", good + " trailing", "\u00a0" + good, "[" * 33 + "]" * 33,
+        unknown(nested(wire.MAX_EVENT_NESTING)), unknown(Raw("1" * 65)), unknown(Raw("NaN")), unknown(Raw("-Infinity")),
+    ]
+    lines = base_lines(base)
+    out = []
+    for texts, expect in ((accepted, True), (other, False)):
+        for text in texts:
+            case_lines = {sid: tuple(text if (sid, k) == (scope, idx) else line for k, line in enumerate(ls)) for sid, ls in lines.items()}
+            out.append(Case(f"A.scope_started 整行 = {show(text)}", case_lines, ((scope, idx),), expect))
+    return out
+
+
+# ============================================================================
+# 应当接受的样例
+# ============================================================================
+
+
+def accept_samples() -> list[Case]:
+    """ADR 0024「事件的读法」条第 1 项的验收样例与几项边界：都应当接受，被拒即失败。每项一个用例，在主基准上改一条事件。"""
+    base = BASES["main"]
+    targets = base.targets
+    ev = {name: base.events[s][i] for name, (s, i) in targets.items()}
+    sid_255 = "a" * 252 + "é" + "a"  # 252 个单字节、一个两字节字符与一个单字节：恰为 255 字节
+    samples: list[tuple[str, str, object]] = [
+        ("数字段上的 9007199254740993.0（解码之后等于 2 的 53 次方）", "A.step_done.voted",
+         with_value(ev["A.step_done.voted"], ("cost", "time_worked_s"), Raw("9007199254740993.0"))),
+        ("数字段上的 -1e-400（解码之后是负零，按零算）", "A.session_closed.created",
+         with_value(ev["A.session_closed.created"], ("observedS",), Raw("-1e-400"))),
+        ("整数字段上的 2 的 53 次方", "A.step_done.voted", with_value(ev["A.step_done.voted"], ("cost", "tokens"), 2 ** 53)),
+        ("票数总数为 2 的 53 次方", "A.step_done.voted", with_value(ev["A.step_done.voted"], ("votes", "total"), 2 ** 53)),
+        ("先写 1e400、被后一个合法的同名键盖掉", "A.step_done.voted",
+         _replace_key(ev["A.step_done.voted"], "cost", Pairs((("tokens", Raw("1e400")), ("tokens", 5))))),
+        ("恰为 255 字节的 sessionId（四处）", "A.scope_started", with_value(ev["A.scope_started"], ("sessionId",), sid_255)),
+        ("顶层不认识的键的值是 1e400", "A.scope_done", with_value(ev["A.scope_done"], ("zz_unknown",), Raw("1e400"))),
+        ("device 里嵌 30 层数组，连事件与 device 两层对象恰为 32 层", "A.session_opened.created",
+         with_value(ev["A.session_opened.created"], ("device", "layers"), nested(30))),
+        ("cost 里不认识的子键写 1e400", "A.step_done.voted", with_value(ev["A.step_done.voted"], ("cost", "zz"), Raw("1e400"))),
+        ("产物引用的路径里有空格、?、#、%41 与中文", "A.scenario_done",
+         with_value(ev["A.scenario_done"], ("reportRefs", 0, "ref"), f"file://{OUTSIDE}/报 告?q=1#frag%41.html")),
+        ("s3 引用的键里有 # 与 ?", "A.scope_done",
+         with_value(ev["A.scope_done"], ("reportRefs", 0, "ref"), "s3://gherkai-artifacts/runs/build#4?x/summary.json")),
+    ]
+    out: list[Case] = []
+    for label, target, mutated in samples:
+        pos = targets[target]
+        muts = {pos: mutated}
+        if target == "A.scope_started":  # 255 字节的 sessionId 在 session_opened、session_closed、scope_done 上同样核
+            muts = {p: with_value(base.events[p[0]][p[1]], ("sessionId",), sid_255)
+                    for p in [(A, i) for i, e in enumerate(base.events[A]) if "sessionId" in e]}
+        out += _cases_from_events(base, label, muts, expect_accept=True)
+    return out
+
+
+def _replace_key(event: dict, key: str, value: object) -> Pairs:
+    return Pairs(tuple((k, value if k == key else v) for k, v in event.items()))
+
+
+# 官方 worker 的样本夹具（core/tests/fixtures/official_worker_events.json，每条是原始行文本加出处 emit 点）
+_FIXTURE_PATH = Path(__file__).resolve().parents[2] / "core" / "tests" / "fixtures" / "official_worker_events.json"
+
+
+def official_sequences() -> list[tuple[str, Job, tuple[str, ...]]]:
+    """夹具里的每个 sequence：(名字, 由夹具的 job 描述组装的 Job, 原始行文本)。设备目标的 job 带一份设备请求、应用目标带应用条目，
+    使它过得了运行定义的校验；scenario 的 step 数照夹具。"""
+    doc = json.loads(_FIXTURE_PATH.read_text(encoding="utf-8"))
+    out = []
+    for seq in doc["sequences"]:
+        spec = seq["job"]
+        target_spec = spec["target"]
+        app = None
+        if target_spec["uiKind"] == "app":
+            from gherkai_core.model import AppRef
+            app = AppRef(alias="shop", app_id="com.example.shop", bucket="gherkai-apps", key="shop.apk", sha256="0" * 64)
+        target = Target(device=target_spec["device"], ui_kind=target_spec["uiKind"], app=app)
+        request = None if target.is_desktop else DeviceFarmRequest(
+            project_arn="arn:aws:devicefarm:us-west-2:123456789012:project:p", os_version="15", billing_method="METERED")
+        scenarios = tuple(Scenario(id=sc["id"], name=sc["id"], steps=tuple(Step(i, "Given" if i == 0 else "Then", f"step {i}")
+                                                                           for i in range(sc["steps"])))
+                          for sc in spec["scenarios"])
+        job = Job(scope_id=spec["scope_id"], scope_name=spec["scope_id"], engine=spec["engine"], scenarios=scenarios, timeout_s=600.0,
+                  target=target, device_request=request)
+        out.append((seq["name"], job, tuple(entry["line"] for entry in seq["lines"])))
+    return out
+
+
+# ============================================================================
+# 解析
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class Parsed:
+    """一个用例里改过的那几条事件行的解析结果：都接受时是各条的事件，任一条被拒时是那一条的违约。"""
+
+    events: tuple[Event, ...] | None
+    rejection: Exception | None
+
+    @property
+    def key(self) -> str:
+        """去重用：解析结果相同的被接受用例，走流水线的结果也相同。"""
+        return repr(self.events)
+
+
+def parse_changed(case: Case) -> Parsed:
+    events = []
+    for sid, i in case.changed:
+        try:
+            events.append(wire.event_from_line(case.lines[sid][i]))
+        except Exception as e:  # 被拒的类型由用例核：这里把任何异常都交出
+            return Parsed(None, e)
+    return Parsed(tuple(events), None)
+
+
+# 违约说明的长度上界：固定的部分（事件类型、字段位置、规则）不超过 200 个字符，至多回显两个取值，每个至多 40 个字符、每个字符至多
+# 写成 6 个字符的转义，加两侧引号与「（共 N 个字符）」
+MESSAGE_MAX_CHARS = 200 + 2 * (6 * wire.ECHO_MAX_CHARS + 2 + 20)
+
+
+def rejection_problems(exc: Exception) -> list[str]:
+    """被拒的用例只核三样：是违约类型；说明能按 UTF-8 编码、长度有上界；说明里不出现令牌原文。不核措辞（解析的单测核）。"""
+    if not isinstance(exc, EventProtocolViolation):
+        return [f"被拒的类型是 {type(exc).__name__}（{str(exc)[:120]}），不是协议违约"]
+    text = str(exc)
+    problems = []
+    if not _utf8(text):
+        problems.append("违约说明不能按 UTF-8 编码")
+    if len(text) > MESSAGE_MAX_CHARS:
+        problems.append(f"违约说明有 {len(text)} 个字符，超过上界 {MESSAGE_MAX_CHARS}")
+    if TOKEN_MARK in text:
+        problems.append("违约说明里出现了令牌原文")
+    return problems
+
+
+# ============================================================================
+# 机读输出
+# ============================================================================
+
+
+def _no_constant(name: str):
+    raise ValueError(f"机读输出里有非标准的字面量 {name}")
+
+
+def strict_json(data: str | bytes) -> object:
+    """机读输出按 UTF-8 编码（字节按 UTF-8 严格解码），再严格解析：NaN、Infinity 一类非标准的字面量即抛错。"""
+    text = data.decode("utf-8") if isinstance(data, bytes) else data
+    text.encode("utf-8")
+    return json.loads(text, parse_constant=_no_constant)
+
+
+# 比较时去掉的项：各执行方式的测量口径、时刻与标识、只有一种执行方式才有的项
+VOLATILE_KEYS = frozenset({"duration_ms", "claimed_at", "started_at", "ended_at", "created_at", "result_id", "run_id",
+                           "high_water_mark", "artifacts", "deadline_at"})
+
+
+def comparable(doc: object) -> object:
+    """去掉 VOLATILE_KEYS 之后的文档（递归）。"""
+    if isinstance(doc, dict):
+        return {k: comparable(v) for k, v in doc.items() if k not in VOLATILE_KEYS}
+    if isinstance(doc, list):
+        return [comparable(v) for v in doc]
+    return doc
+
+
+def terminal_view(state: RunState) -> dict:
+    """三种执行方式比的终态：每个 job 的 (status, session_id) 与 run 级的 (status, message)。"""
+    return {"run": (state.status.value, state.message),
+            "jobs": {sid: (js.status.value, js.session_id) for sid, js in sorted(state.jobs.items())}}
+
+
+# ============================================================================
+# 引擎替身：逐行走前台读端的同一个处理函数
+# ============================================================================
+
+
+class _LineHandle:
+    """LineEngine 的句柄：事件行读完即以 0 退出；被停下时同样按以 0 退出记（被接受的用例里调度循环不会停它）。"""
+
+    def __init__(self) -> None:
+        self.exited: int | None = None
+
+    def stop(self, grace_period_s: float) -> None:
+        if self.exited is None:
+            self.exited = 0
+
+    def returncode(self) -> int | None:
+        return self.exited
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0 if self.exited is None else self.exited
+
+
+class LineEngine:
+    """按 job 给出预设事件行的引擎替身：run_scope(job, raw_sink=None) 与 SubprocessEngine 的形状相同，能被真实的 EventRecordingEngine
+    包起来。每一行按「解析、落库、交出」的次序处理，经的是子进程读端的同一个函数（`subprocess_engine.line_to_event`），行尾补上传输
+    的换行符再按 UTF-8 编码成字节交给它。"""
+
+    def __init__(self, lines: Mapping[str, Sequence[str]]) -> None:
+        self._lines = {sid: tuple(ls) for sid, ls in lines.items()}
+
+    def run_scope(self, job: Job, raw_sink=None) -> tuple[_LineHandle, Iterator[Event]]:
+        handle = _LineHandle()
+        return handle, self._events(job, raw_sink, handle)
+
+    def _events(self, job: Job, raw_sink, handle: _LineHandle) -> Iterator[Event]:
+        for line in self._lines.get(job.scope_id, ()):
+            yield line_to_event((line + "\n").encode("utf-8"), raw_sink, scope_id=job.scope_id)
+        handle.exited = 0
+
+
+# ============================================================================
+# 三种执行方式
+# ============================================================================
+
+
+@dataclass
+class Outcome:
+    """一种执行方式执行完一个用例之后要比较与核对的各项。"""
+
+    state: RunState
+    details: dict[str, dict]  # scope_id → 从判定存储读回、去掉各级时长的明细
+    stored: list[bytes]  # 存下的判定明细与 manifest 的原始字节
+    records: list[EventRecord]  # 这种执行方式的事件存储读回的全部记录
+    docs: dict[str, object] = field(default_factory=dict)  # 机读输出：名字 → 严格解析之后的文档
+    report_index: object = None
+    in_flight: list[tuple[str, int, RunState, dict]] = field(default_factory=list)  # 前台执行中的写（见 run_foreground）
+    html: list[str] = field(default_factory=list)
+
+
+def _details(run_id: str, state: RunState, result_store) -> dict[str, dict]:
+    details = load_named_details(run_id, state.jobs.values(), result_store)
+    return {sid: comparable(job_result_to_dict(jr)) for sid, jr in details.items()}
+
+
+def _main(argv: list[str]) -> tuple[int, str]:
+    """进程内调 CLI 的 main，取 stdout。stderr 的提示行不核。"""
+    import gherkai_cli.__main__ as cli_main
+
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        rc = cli_main.main(argv)
+    return rc, out.getvalue()
+
+
+def _cli_docs(root: Path, run_id: str, outcome: Outcome) -> None:
+    """本机的两种执行方式都调 CLI 的 status --json 与 explain --json（status 的退出码按 run 的状态给，通过为 0、其余终态为 1；explain
+    为 0），再把 explain 的文档按 `explain --all --full` 渲染成文本（与 CLI 文本形态同一个渲染函数）。"""
+    status_rc = 0 if outcome.state.status is Status.PASSED else 1
+    for name, argv, want in (("status --json", ["status", run_id, "--json"], status_rc),
+                             ("explain --json", ["explain", run_id, "--json"], 0)):
+        rc, text = _main([*argv, "--report-dir", str(root)])
+        if rc != want:
+            raise AssertionError(f"{name} 以退出码 {rc} 结束（应为 {want}）")
+        outcome.docs[name] = strict_json(text)
+    render.render_explain_text(outcome.docs["explain --json"], expand_passed=True, full=True).encode("utf-8")
+
+
+def _local_outputs(root: Path, run_id: str, outcome: Outcome) -> None:
+    run_dir = root / run_id
+    outcome.stored += [p.read_bytes() for p in sorted((run_dir / "jobs").glob("*.json"))]
+    manifest = (run_dir / "manifest.json").read_bytes()
+    outcome.stored.append(manifest)
+    outcome.report_index = comparable(strict_json(manifest)["report_index"])
+    outcome.html.append((run_dir / "index.html").read_text(encoding="utf-8"))
+
+
+def _explain_recovered(meta: RunMeta, records: list[EventRecord], state: RunState) -> None:
+    """在同一份记录上补调事件流补取与 explain 的渲染：被接受的 run 里每个 job 都有明细，CLI 的 explain 走不到补取这一支。每个 job
+    当作没有判定明细、会话记录取自事件流。"""
+    results, recovered = [], {}
+    for job in meta.jobs:
+        mine = [r for r in records if r.scope_id == job.scope_id and r.kind == "event"]
+        rec = recover_from_events(job, mine, recorded=set())
+        recovered[job.scope_id] = rec
+        results.append(JobResult(job=job, status=state.jobs[job.scope_id].status, sessions=list(rec.sessions)))
+    doc = render.explain_to_dict(run_id=meta.run_id, status=state.status.value, results=results, recovered=recovered,
+                                 session_sources={job.scope_id: "events" for job in meta.jobs},
+                                 evidence_reader=lambda refs: (None, "unreadable"))
+    strict_json(json.dumps(doc, ensure_ascii=False))
+    render.render_explain_text(doc, expand_passed=True, full=True).encode("utf-8")
+
+
+class _CountingRunStore:
+    """记下执行中的写（`update_job_state`）的次数，其余原样转发：前台每次执行中的写之后给运行态拍一张快照。"""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self.writes = 0
+
+    def update_job_state(self, run_id: str, job_state: JobState) -> bool:
+        self.writes += 1
+        return self._inner.update_job_state(run_id, job_state)
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
+def run_foreground(root: Path, run_id: str, lines: Mapping[str, Sequence[str]], *, jobs: Sequence[Job] = JOBS,
+                   lock_holder) -> Outcome:
+    """前台：组合根的本机三层存储加落库服务，引擎是包了真实事件记录器的 LineEngine，调度循环取并发 1、不起读线程（执行中的写与
+    事件的位置一一对应）。收尾之后核报告已生成，再走文本汇总、`run --json` 与 CLI 的 status、explain。
+
+    执行中的写：包一层落库服务的 on_event，调过真实的之后，若这条事件引起了执行中的写，记下 (job, 这条事件在 job 里的下标, 写之前
+    的运行态, 写之后各 job 的 (status, session_id))。"""
+    meta = run_meta(run_id, jobs)
+    run_store, result_store, report_store, make_artifacts = compose.build_local_stores(report_dir=root, lock_holder=lock_holder)
+    counting = _CountingRunStore(run_store)
+    persistence = RunPersistence(run_id, counting, result_store, report_store, clock=_clock)
+    persistence.begin(meta, started_at=instant_to_iso(T0))
+    event_log = SqliteEventLog(compose.events_db_path(root, run_id))
+    engine = EventRecordingEngine(LineEngine(lines), event_log)
+    outcome_in_flight: list[tuple[str, int, RunState, dict]] = []
+    positions: dict[str, int] = {}
+    progress: list[str] = []
+
+    def on_event(job: Job, event: Event) -> None:
+        index = positions.get(job.scope_id, -1) + 1
+        positions[job.scope_id] = index
+        before_writes = counting.writes
+        before = run_store.load_run_state(run_id)
+        persistence.on_event(job, event)
+        if counting.writes > before_writes:
+            after = run_store.load_run_state(run_id)
+            outcome_in_flight.append((job.scope_id, index, before, terminal_view(after)["jobs"]))
+
+    execution = schedule(meta, lambda _name: engine, lambda job, ev: progress.append(render.progress_line(job, ev)),
+                         ScheduleOpts(max_concurrency=1, heartbeat_interval_s=0.0, wall_clock=_clock, record=persistence),
+                         on_job_complete=persistence.on_job_complete, on_event=on_event)
+    finalized = persistence.finalize(execution)
+    if finalized.report_index is None:
+        raise AssertionError("前台收尾时报告没有生成（报告生成的异常被隔离了）")
+    for line in progress:
+        line.encode("utf-8")
+    render.render_text(finalized.result).encode("utf-8")
+    run_json = json.dumps(render.run_json_doc(finalized.result, artifacts=make_artifacts(run_id, finalized.report_index)),
+                          ensure_ascii=False, indent=2)
+    state = run_store.load_run_state(run_id)
+    outcome = Outcome(state=state, details=_details(run_id, state, result_store), stored=[], records=event_log.records(),
+                      in_flight=outcome_in_flight)
+    outcome.docs["run --json"] = strict_json(run_json)
+    _local_outputs(root, run_id, outcome)
+    _cli_docs(root, run_id, outcome)
+    _explain_recovered(meta, outcome.records, state)
+    return outcome
+
+
+class _NoLauncher:
+    """后台推进的启动器替身：认领之后不起 worker，事件由测试写进事件存储。"""
+
+    def launch(self, job: Job, *, cutoff_at: datetime) -> None:
+        pass
+
+
+def _tick(run_id: str, meta: RunMeta, event_log, run_store, result_store, *, want: reconcile.TickOutcome) -> None:
+    """推进一轮，并发上限取 job 数：第一轮认领全部 job（CONTINUE），事件与退出记录写进之后的第二轮终结全部 job（COMMITTED）。"""
+    out = reconcile.tick(run_id, meta, event_log, run_store, _NoLauncher(), len(meta.jobs), clock=_clock, result_store=result_store)
+    if out is not want:
+        raise AssertionError(f"推进的结果是 {out}，应为 {want}")
+
+
+def run_local_detached(root: Path, run_id: str, lines: Mapping[str, Sequence[str]], *, jobs: Sequence[Job] = JOBS,
+                       lock_holder) -> Outcome:
+    """本机后台：建 run 之后推进一轮（认领），把原始行写进事件库并写退出码 0 的退出记录，再推进到 run 结束；报告用会抛出异常的那一个
+    入口生成（推进器宿主用的入口隔离报告的异常）。之后走 CLI 的 status、explain。"""
+    meta = run_meta(run_id, jobs)
+    run_store, result_store, report_store, _make_artifacts = compose.build_local_stores(report_dir=root, detached=True,
+                                                                                       lock_holder=lock_holder)
+    run_store.create_run(meta, initial_run_state(meta, started_at=instant_to_iso(T0)))
+    event_log = SqliteEventLog(compose.events_db_path(root, run_id))
+    _tick(run_id, meta, event_log, run_store, result_store, want=reconcile.TickOutcome.CONTINUE)
+    for job in meta.jobs:
+        for seq, line in enumerate(lines.get(job.scope_id, ()), start=1):
+            event_log.append_event(job.scope_id, seq, line, 1000.0 + seq)
+        event_log.record_exit(job.scope_id, 0)
+    _tick(run_id, meta, event_log, run_store, result_store, want=reconcile.TickOutcome.COMMITTED)
+    reconcile.generate_report_from_record(run_id, meta, run_store, result_store, report_store, created_at=instant_to_iso(T0))
+    state = run_store.load_run_state(run_id)
+    outcome = Outcome(state=state, details=_details(run_id, state, result_store), stored=[], records=event_log.records())
+    _local_outputs(root, run_id, outcome)
+    _cli_docs(root, run_id, outcome)
+    _explain_recovered(meta, outcome.records, state)
+    return outcome
+
+
+@dataclass
+class Cloud:
+    """moto 上的 runs 表与 events 表（`test_event_field_mutations.py` 的模块级夹具建一次）与 S3 句柄。产物桶每个 run 另建一个：桶里只有
+    这个 run 的对象，按前缀列出判定明细时不随用例数变慢。"""
+
+    runs_table: object
+    events_table: object
+    s3: object
+
+
+def run_cloud(cloud: Cloud, run_id: str, lines: Mapping[str, Sequence[str]], *, jobs: Sequence[Job] = JOBS) -> Outcome:
+    """云端：DynamoDB 运行存储加 S3 判定存储，事件按 worker 的写法（pk、seq、body、expires_at 四项）写进 events 表，退出记录经
+    DdbEventLog 写；推进两轮到 run 结束，再从记录生成 S3 报告、渲染 status 的文档。"""
+    from gherkai_core.adapters.event_log.ddb import EVENTS_TTL_S, DdbEventLog
+    from gherkai_core.adapters.fargate_engine import BODY_ATTR, PK_ATTR, SK_ATTR, events_pk
+    from gherkai_core.adapters.report_store.s3 import S3ReportStore
+    from gherkai_core.adapters.result_store.s3 import S3ResultStore
+    from gherkai_core.adapters.run_store.ddb import DynamoDBRunStore
+    from gherkai_core.adapters.run_store.jobs_object import S3JobsObjects
+
+    meta = run_meta(run_id, jobs)
+    bucket = f"gherkai-{run_id}"
+    cloud.s3.create_bucket(Bucket=bucket)
+    run_store = DynamoDBRunStore(cloud.runs_table, jobs_objects=S3JobsObjects(cloud.s3, bucket, "definitions/"), detached=True)
+    result_store = S3ResultStore(cloud.s3, bucket)
+    run_store.create_run(meta, initial_run_state(meta, started_at=instant_to_iso(T0)))
+    event_log = DdbEventLog(cloud.events_table, run_id, [j.scope_id for j in meta.jobs])
+    _tick(run_id, meta, event_log, run_store, result_store, want=reconcile.TickOutcome.CONTINUE)
+    with cloud.events_table.batch_writer() as batch:  # 一次批量写入代替逐条写入：条目的形态与 worker 逐条写的相同
+        for job in meta.jobs:
+            for seq, line in enumerate(lines.get(job.scope_id, ()), start=1):
+                batch.put_item(Item={PK_ATTR: events_pk(run_id, job.scope_id), SK_ATTR: seq, BODY_ATTR: line,
+                                     "expires_at": int(1000 + seq + EVENTS_TTL_S)})
+    for job in meta.jobs:
+        event_log.record_exit(job.scope_id, 0)
+    _tick(run_id, meta, event_log, run_store, result_store, want=reconcile.TickOutcome.COMMITTED)
+    reconcile.generate_report_from_record(run_id, meta, run_store, result_store, S3ReportStore(cloud.s3, bucket, "reports/"),
+                                          created_at=instant_to_iso(T0))
+    state = run_store.load_run_state(run_id)
+    outcome = Outcome(state=state, details=_details(run_id, state, result_store), stored=[], records=event_log.records())
+    for key in (f"{run_id}/jobs/", f"reports/{run_id}/manifest.json"):
+        for obj in cloud.s3.list_objects_v2(Bucket=bucket, Prefix=key).get("Contents", []):
+            outcome.stored.append(cloud.s3.get_object(Bucket=bucket, Key=obj["Key"])["Body"].read())
+    outcome.html.append(cloud.s3.get_object(Bucket=bucket, Key=f"reports/{run_id}/index.html")["Body"].read().decode("utf-8"))
+    outcome.docs["status (cloud)"] = strict_json(json.dumps(render.status_to_dict(state, artifacts={}, deadline_at=None),
+                                                            ensure_ascii=False))
+    _explain_recovered(meta, outcome.records, state)
+    return outcome
+
+
+def project_at(meta: RunMeta, records: list[EventRecord], scope_id: str, index: int, baseline: RunState) -> dict:
+    """读端记录截到前台那一次执行中的写所在的位置（定义次序在它之前的 job 全部记录，它自己到这条事件为止，之后的 job 没有记录），
+    以前台写之前的运行态为基线投影，给出各 job 的 (status, session_id)。"""
+    order = [j.scope_id for j in meta.jobs]
+    earlier = set(order[:order.index(scope_id)])
+    kept = [r for r in records if r.scope_id in earlier
+            or (r.scope_id == scope_id and r.kind == "event" and r.seq is not None and r.seq <= index + 1)]
+    return terminal_view(project(meta, kept, baseline))["jobs"]
+
+
+# ============================================================================
+# 三种执行方式走同一个用例，比较结果
+# ============================================================================
+
+
+@dataclass
+class Runner:
+    """在三种执行方式上走用例：本机的两种各用一个根目录，云端共用模块级的 moto 资源；run 标识按序号生成，互不重复。lock_holder 收下
+    建 run 时的生命期锁，每个用例走完即放开（run 已结束）。"""
+
+    root: Path
+    cloud: Cloud
+    lock_holder: object
+    serial: Iterator[int]
+
+    def run(self, lines: Mapping[str, Sequence[str]], jobs: Sequence[Job] = JOBS) -> tuple[dict[str, Outcome], list[str]]:
+        """三种执行方式各走一遍；返回各自的结果与出错的步骤（「执行方式：异常」，每种执行方式至多一条）。"""
+        run_id = f"guard-{next(self.serial):06d}"
+        steps = (("前台", lambda: run_foreground(self.root / "foreground", run_id, lines, jobs=jobs, lock_holder=self.lock_holder)),
+                 ("本机后台", lambda: run_local_detached(self.root / "detached", run_id, lines, jobs=jobs, lock_holder=self.lock_holder)),
+                 ("云端", lambda: run_cloud(self.cloud, run_id, lines, jobs=jobs)))
+        outcomes: dict[str, Outcome] = {}
+        errors: list[str] = []
+        for name, step in steps:
+            try:
+                outcomes[name] = step()
+            except Exception as e:  # 被接受的用例之后任何一步抛错都是要报的结果，这里记下、不中断别的执行方式
+                errors.append(f"{name}：{type(e).__name__}: {str(e)[:300]}")
+        self.lock_holder.close_all()
+        return outcomes, errors
+
+
+def disagreements(outcomes: Mapping[str, Outcome], jobs: Sequence[Job] = JOBS) -> list[str]:
+    """三种执行方式的结果要相同的几项（ADR 0024「事件的读法」条的判据），不同的各给一句：
+    - 终态：每个 job 的 (status, session_id) 与 run 级的 (status, message)；从各自的判定存储读回的明细（去掉各级时长）；
+    - 前台与本机后台另比 status --json、explain --json（去掉时刻、run 标识与产物落点）与报告的 report_index；
+    - 执行中的写：前台每次执行中的写之后各 job 的 (status, session_id)，与本机后台、云端的读端记录截到同一位置、以同一基线投影的结果；
+    - 存下的判定明细与 manifest 都是标准 JSON，报告入口页不原样回显取值里的标记。"""
+    out: list[str] = []
+    f, l, c = outcomes["前台"], outcomes["本机后台"], outcomes["云端"]
+    views = {name: terminal_view(o.state) for name, o in outcomes.items()}
+    if not views["前台"] == views["本机后台"] == views["云端"]:
+        out.append(f"终态不同：{views}")
+    if not f.details == l.details == c.details:
+        out.append("判定明细不同：" + "；".join(f"{name} {json.dumps(o.details, ensure_ascii=False)[:600]}" for name, o in outcomes.items()))
+    for doc in ("status --json", "explain --json"):
+        if comparable(f.docs[doc]) != comparable(l.docs[doc]):
+            out.append(f"{doc} 在前台与本机后台不同")
+    if f.report_index != l.report_index:
+        out.append(f"report_index 在前台与本机后台不同：{f.report_index} 与 {l.report_index}")
+    meta = run_meta("in-flight", jobs)
+    for scope_id, index, before, after in f.in_flight:
+        for name in ("本机后台", "云端"):
+            projected = project_at(meta, outcomes[name].records, scope_id, index, before)
+            if projected != after:
+                out.append(f"执行中的写不同（{scope_id} 的第 {index} 条事件之后）：前台 {after}，{name} {projected}")
+    for name, o in outcomes.items():
+        for data in o.stored:
+            try:
+                strict_json(data)
+            except ValueError as e:
+                out.append(f"{name} 存下的文档不是标准 JSON：{e}")
+        if any(MARKUP in page for page in o.html):
+            out.append(f"{name} 的报告入口页原样回显了取值里的标记")
+    return out

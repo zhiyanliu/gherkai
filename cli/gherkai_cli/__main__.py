@@ -22,7 +22,6 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
-from gherkai_core.redact import redact_deep
 from gherkai_runtime.textui import DIM, render_table, styled
 from gherkai_core.model import (
     DEFAULT_DESKTOP_JOB_TIMEOUT_S,
@@ -4547,10 +4546,7 @@ def _run_after_tunnel(args, tunneled, *, steps_dir, report_root, times, grace: f
     # 7) 核心产出 → stdout（--json：单一 JSON 文档，把产物落点折进同一对象保可解析；否则人看文本汇总）。
     #    产物落点提示属诊断 → stderr（不论模式），不污染被重定向的 stdout 主输出。
     if use_json:
-        out = redact_deep(render.to_dict(result))  # 定义里的预热地址带令牌、证据里的地址可能带签名类参数：展示层脱敏、落盘的 run_meta 不动（ADR 0035 决策 5）
-        if artifacts:
-            out["artifacts"] = artifacts
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        print(json.dumps(render.run_json_doc(result, artifacts=artifacts), ensure_ascii=False, indent=2))
     else:
         print(render.render_text(result))
     if "run_meta" in artifacts:  # 落过库才有这三行（--quiet --no-report 时 artifacts 只有 worker_log）

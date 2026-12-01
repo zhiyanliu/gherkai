@@ -48,9 +48,9 @@
     "semantic_hash": ""
   },
   "core/tests/fixtures/echo_worker.py": {
-    "mtime": 1795972747.8231823,
-    "seen": 1795975285.5467079,
-    "ast_hash": "2720d7bd1b1426221d3cb525a9402e09",
+    "mtime": 1796104701.2965817,
+    "seen": 1796105150.14336,
+    "ast_hash": "48ebefd0040a14207c6f453787444d04",
     "semantic_hash": ""
   },
   "core/tests/test_cloud_infra.py": {
@@ -534,15 +534,15 @@
     "semantic_hash": ""
   },
   "cli/gherkai_cli/__main__.py": {
-    "mtime": 1796099440.0520914,
-    "seen": 1796099834.109483,
-    "ast_hash": "82df0bcbc8a73feee869290dd64bfa99",
+    "mtime": 1796104701.2955265,
+    "seen": 1796105150.1433039,
+    "ast_hash": "64ffcdd07d3e8dbcde541adc6a7ae1d8",
     "semantic_hash": ""
   },
   "cli/gherkai_cli/render.py": {
-    "mtime": 1796099054.7018201,
-    "seen": 1796099421.293389,
-    "ast_hash": "f606a778e6d5fbeedf459b693835c722",
+    "mtime": 1796104701.2961123,
+    "seen": 1796105150.143308,
+    "ast_hash": "728b439c90e501b2511bf7ed79a4486a",
     "semantic_hash": ""
   },
   "core/gherkai_core/__init__.py": {
@@ -2994,9 +2994,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796100319.6175497,
-    "seen": 1796100326.0668201,
-    "ast_hash": "187f45f27c458bbf2b0caff569145189",
+    "mtime": 1796105144.0854242,
+    "seen": 1796105150.143556,
+    "ast_hash": "6f7b9780f66f7c3e5d46c34de6fe035d",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {
@@ -3249,6 +3249,18 @@
     "mtime": 1796099846.938359,
     "seen": 1796100254.1417038,
     "ast_hash": "8c70f76e0ccd4fc5f51c9f38a28d7411",
+    "semantic_hash": ""
+  },
+  "cli/tests/_event_mutations.py": {
+    "mtime": 1796104701.2962985,
+    "seen": 1796105150.143313,
+    "ast_hash": "e43b882895d38dc7cf54da4f16ae1bd3",
+    "semantic_hash": ""
+  },
+  "cli/tests/test_event_field_mutations.py": {
+    "mtime": 1796104701.2964709,
+    "seen": 1796105150.143324,
+    "ast_hash": "bb19fbf616a0707d867f2bb8cdfe232c",
     "semantic_hash": ""
   },
   "engines/midscene/package-lock.json": {
