@@ -10,6 +10,8 @@ observedS 与 providerMinutes。停止信号到达时 Start 仍在途、等待�
 事件形状以 core/gherkai_core/wire.py 的校验为准：worker 包零 core 依赖，这里逐条重述那几条校验（下面的 _check_wire_shape），
 不 import core。下面的假 SDK 只覆盖 worker 自己的次序与配对逻辑；Start 与 Stop 在真实 AgentCore 上的返回时机不在 mock 之内，
 桌面真实执行核对见 tools/e2e_harness.py。
+
+文件末尾一例借同一套 main 级替身，核 job 的 assertionVotes 经 main 与真实的 step 派发交到 AI 断言这一步。
 """
 from __future__ import annotations
 
@@ -105,21 +107,47 @@ def test_fixed_segments_that_do_not_fit_and_invalid_arguments_are_rejected():
 
 # ---- main 级：假 SDK 驱动 ----
 
+_SESSION_ID_MAX_BYTES = 255  # ADR 0024「字段语义」节 sessionId 条的长度上限
+
+
 def _check_wire_shape(ev: dict) -> None:
-    """core/gherkai_core/wire.py 对会话事件的校验逐条重述，外加桌面专属的两条（不带 device，不带 observedS 与 providerMinutes）。"""
+    """core/gherkai_core/wire.py 对会话标识与会话事件的核对逐条重述（ADR 0024「事件的读法」条第 2、11、12、14 项），外加桌面专属的
+    两条（不带 device，不带 observedS 与 providerMinutes）。
+
+    这四种事件的 scopeId 是非空字符串；sessionId 在四处同一个取值范围：缺省，或非空、按 UTF-8 至多 255 字节的字符串。
+    session_opened 的 origin 与 sessionId 联合核：attempted 不带标识，created 必带标识。"""
     t = ev["type"]
+    if t not in ("session_opened", "session_closed", "scope_started", "scope_done"):
+        return
+    assert isinstance(ev["scopeId"], str) and ev["scopeId"], ev
+    sid = ev.get("sessionId")
+    assert sid is None or (isinstance(sid, str) and sid and len(sid.encode("utf-8")) <= _SESSION_ID_MAX_BYTES), ev
     if t not in ("session_opened", "session_closed"):
         return
-    assert isinstance(ev["scopeId"], str) and ev["scopeId"]
     assert isinstance(ev["name"], str) and ev["name"], ev  # name 是配对键的回退，必须非空
-    assert ev["sessionId"] is None or (isinstance(ev["sessionId"], str) and ev["sessionId"]), ev
     if t == "session_opened":
         assert ev["origin"] in ("created", "discovered", "attempted"), ev
         assert ev["origin"] != "discovered", ev  # 桌面没有按名列举
+        assert (ev["sessionId"] is None) == (ev["origin"] == "attempted"), ev  # 结果未知的尝试不带标识，已创建的必带
         assert set(ev) == {"type", "scopeId", "sessionId", "name", "origin"}, ev
     else:
         assert ev["release"] in ("confirmed", "unconfirmed"), ev
         assert set(ev) == {"type", "scopeId", "sessionId", "name", "release"}, ev
+
+
+@pytest.mark.parametrize("ev", [
+    {"type": "session_opened", "scopeId": SCOPE_ID, "sessionId": None, "name": "n", "origin": "created"},
+    {"type": "session_opened", "scopeId": SCOPE_ID, "sessionId": "sess-1", "name": "n", "origin": "attempted"},
+    {"type": "session_closed", "scopeId": SCOPE_ID, "sessionId": "s" * 256, "name": "n", "release": "confirmed"},
+    {"type": "session_closed", "scopeId": SCOPE_ID, "sessionId": "会" * 86, "name": "n", "release": "confirmed"},
+    {"type": "session_closed", "scopeId": SCOPE_ID, "sessionId": "", "name": "n", "release": "confirmed"},
+    {"type": "scope_started", "scopeId": SCOPE_ID, "sessionId": "s" * 256},
+], ids=["created-without-id", "attempted-with-id", "closed-256-bytes", "closed-258-utf8-bytes", "closed-empty-id",
+        "scope-started-256-bytes"])
+def test_wire_shape_check_rejects_what_the_reader_rejects(ev):
+    """上面的重述确实拦得住：每一条都是 core 的核对会拒绝的写法（86 个汉字按 UTF-8 是 258 字节，按字符数只有 86）。"""
+    with pytest.raises(AssertionError):
+        _check_wire_shape(ev)
 
 
 def _assert_paired(events: list[dict]) -> None:
@@ -250,6 +278,9 @@ class _Page:
 
     def title(self):
         return self._titles.pop(0) if len(self._titles) > 1 else (self._titles[0] if self._titles else "")
+
+
+_REAL_RUN_SCENARIO = rs._run_scenario  # 夹具把它换成只记调用的替身；要走真实 step 派发的用例换回它
 
 
 def _job(scope_id: str = SCOPE_ID, n_scenarios: int = 1, target: dict | None = None) -> str:
@@ -594,3 +625,47 @@ def test_precheck_rejection_does_not_need_run_id(world, monkeypatch):
     world.job = _job(target={"device": "android", "uiKind": "web"})
     assert rs.main() == 0
     assert _types(world) == ["scope_done"] and world.sink.events[0]["errorType"] == "precheck_failed"
+
+
+# ---- main 级：job 的 assertionVotes 传到 AI 断言这一步 ----
+
+class _Answer:
+    """act / act_get 的替身返回值：只带判定所需的两项，不带 metadata（不计成本、不收轨迹）。"""
+
+    def __init__(self, value: bool):
+        self.matches_schema = True
+        self.parsed_response = value
+        self.metadata = None
+
+
+def test_job_assertion_votes_reach_the_ai_assertion_through_main(world, monkeypatch):
+    """job 的 assertionVotes 为 3：main 读出它、经真实的 scenario 与 step 派发交给 AI 断言，Then 投满三票，step_done 的票数总数为 3；
+    同一 scenario 里的动作步不带票数（core 不核这几项，ADR 0024「事件的读法」条「不核」一段，由 worker 的测试守）。"""
+    calls: list[str] = []
+    ballots = iter([True, False, True])
+
+    class _VotingNova(_Nova):
+        def act(self, instr, timeout=None):
+            calls.append("act")
+            return _Answer(True)
+
+        def act_get(self, instr, schema, timeout=None):
+            calls.append("act_get")
+            return _Answer(next(ballots))
+
+    monkeypatch.setattr(rs, "NovaAct", lambda **k: _VotingNova(world))
+    monkeypatch.setattr(rs, "_run_scenario", _REAL_RUN_SCENARIO)
+    monkeypatch.setenv("GHERKAI_NO_ARTIFACTS", "1")  # 不产轨迹与证据：本例只看判定与票数
+    job = json.loads(_job())
+    job["assertionVotes"] = 3
+    job["scenarios"][0]["steps"] = [{"index": 0, "keyword": "When", "text": "打开设置"},
+                                    {"index": 1, "keyword": "Then", "text": "设置页已打开"}]
+    world.job = json.dumps(job)
+    assert rs.main() == 0
+    assert calls == ["act", "act_get", "act_get", "act_get"]
+    sc_id = f"{SCOPE_ID}:0"
+    assert [e for e in world.sink.events if e["type"] == "step_done"] == [
+        {"type": "step_done", "scenarioId": sc_id, "stepIndex": 0, "status": "passed"},
+        {"type": "step_done", "scenarioId": sc_id, "stepIndex": 1, "status": "passed", "votes": {"yes": 2, "total": 3}},
+    ]
+    assert {"type": "scenario_done", "scenarioId": sc_id, "status": "passed"} in world.sink.events

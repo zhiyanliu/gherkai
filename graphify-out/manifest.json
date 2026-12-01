@@ -900,9 +900,9 @@
     "semantic_hash": ""
   },
   "engines/midscene/src/worker/run-scope.test.mts": {
-    "mtime": 1795600492.931257,
-    "seen": 1795602523.931951,
-    "ast_hash": "0e15a7591eac032bc3f3eb86485bc2c7",
+    "mtime": 1796100270.062257,
+    "seen": 1796100326.0667148,
+    "ast_hash": "59eb476446664e460639498f85b58ae0",
     "semantic_hash": ""
   },
   "engines/midscene/src/worker/user-steps.mts": {
@@ -1044,9 +1044,9 @@
     "semantic_hash": "5f9698f1d63459a3150de51aa520aa0a"
   },
   "engines/novaact/tests/test_run_step.py": {
-    "mtime": 1793863401.9935093,
-    "seen": 1794647585.074674,
-    "ast_hash": "cdc938e4f3817c2502910615a5826ebd",
+    "mtime": 1796100270.062605,
+    "seen": 1796100326.066738,
+    "ast_hash": "1f4f71513bd1fdd55b6e89ae85af25d5",
     "semantic_hash": ""
   },
   "engines/novaact/tests/test_transient_network.py": {
@@ -2634,9 +2634,9 @@
     "semantic_hash": ""
   },
   "engines/midscene/src/device/surface.test.mts": {
-    "mtime": 1795972747.8249452,
-    "seen": 1795975285.546772,
-    "ast_hash": "4160af609547c9a025f3905720f5f18a",
+    "mtime": 1796100270.0620325,
+    "seen": 1796100326.0666938,
+    "ast_hash": "dd2490a36d786dfb365782239dd6eeb1",
     "semantic_hash": ""
   },
   "engines/midscene/src/device/warmup.mts": {
@@ -2700,9 +2700,9 @@
     "semantic_hash": ""
   },
   "engines/novaact/tests/test_session_events.py": {
-    "mtime": 1795597487.1961567,
-    "seen": 1795602523.931975,
-    "ast_hash": "0f7e5fe745c6aff5e26e595123eeb3ab",
+    "mtime": 1796100270.062732,
+    "seen": 1796100326.0667388,
+    "ast_hash": "171da702c222135582eb9a33ee609ad3",
     "semantic_hash": ""
   },
   "features/steps/restart_app.mts": {
@@ -2994,9 +2994,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796100247.9465933,
-    "seen": 1796100254.1418939,
-    "ast_hash": "c458c23e5b91bba18483e327df10682e",
+    "mtime": 1796100319.6175497,
+    "seen": 1796100326.0668201,
+    "ast_hash": "187f45f27c458bbf2b0caff569145189",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {

@@ -1791,16 +1791,21 @@ test("构造期：不注入部件时用缺省装配，只组装、不发事件�
 
 // ---- 会话事件的线上形状（与 core 的协议解码逐条对照） ----
 
-test("session_opened：三种来源的形状；attempted 只带会话名，空名与 attempted 带 sessionId 都拒绝", () => {
+test("session_opened：三种来源的形状；attempted 只带会话名，空名与 attempted 带 sessionId 或 device 都拒绝", () => {
   const device = { platform: "ios" as const, model: "iPhone 15", osVersion: "18.6", unit: null };
   assert.deepEqual(sessionOpenedEvent("s", { sessionId: ARN1, name: "n", origin: "created", device }),
     { type: "session_opened", scopeId: "s", sessionId: ARN1, name: "n", origin: "created", device });
   assert.deepEqual(sessionOpenedEvent("s", { sessionId: ARN1, name: "n", origin: "discovered" }),
     { type: "session_opened", scopeId: "s", sessionId: ARN1, name: "n", origin: "discovered" });
-  assert.deepEqual(sessionOpenedEvent("s", { sessionId: null, name: "n", origin: "attempted" }),
-    { type: "session_opened", scopeId: "s", sessionId: null, name: "n", origin: "attempted" });
-  assert.throws(() => sessionOpenedEvent("s", { sessionId: null, name: "", origin: "attempted" }));
-  assert.throws(() => sessionOpenedEvent("s", { sessionId: ARN1, name: "n", origin: "attempted" }));
+  // 结果未知的尝试不带设备信息：core 不核这一项（ADR 0024「事件的读法」条「不核」一段），由 sessionOpenedEvent 拒绝、本例核这一分支。
+  // 省掉 device 与写成 null 同样接受，写出的事件都不带 device 键
+  for (const fact of [{ sessionId: null, name: "n", origin: "attempted" as const },
+                      { sessionId: null, name: "n", origin: "attempted" as const, device: null }]) {
+    assert.deepEqual(sessionOpenedEvent("s", fact), { type: "session_opened", scopeId: "s", sessionId: null, name: "n", origin: "attempted" });
+  }
+  assert.throws(() => sessionOpenedEvent("s", { sessionId: null, name: "", origin: "attempted" }), /缺会话名/);
+  assert.throws(() => sessionOpenedEvent("s", { sessionId: ARN1, name: "n", origin: "attempted" }), /attempted 只带会话名/);
+  assert.throws(() => sessionOpenedEvent("s", { sessionId: null, name: "n", origin: "attempted", device }), /attempted 只带会话名/);
 });
 
 test("session_closed：observedS 为数值或 null（null 不改成 0），providerMinutes 可缺；同一会话只发一条", async () => {

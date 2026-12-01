@@ -208,32 +208,52 @@ def test_async_deterministic_handler_is_error_not_silent_pass(captured):
 
 
 # ---- 投票多数票数学（ADR 0014 边界）----
-def test_then_votes1_single_yes_passed(captured):
-    nova = _FakeNova(bool_seq=[True])
-    r = rs._run_step(nova, "sc:0", _step("Then", '"对吗"'), 1, captured)
-    assert r == "passed"
-    assert _done(captured)["votes"] == {"yes": 1, "total": 1}
-
-
-def test_then_votes3_majority_2of3_passed(captured):
-    nova = _FakeNova(bool_seq=[True, False, True])
-    r = rs._run_step(nova, "sc:0", _step("Then", '"对吗"'), 3, captured)
-    assert r == "passed"  # yes=2 > 3/2=1.5
-    assert _done(captured)["votes"] == {"yes": 2, "total": 3}
-
-
-def test_then_votes3_only_1of3_failed(captured):
-    nova = _FakeNova(bool_seq=[True, False, False])
-    r = rs._run_step(nova, "sc:0", _step("Then", '"对吗"'), 3, captured)
-    assert r == "failed"  # yes=1 不 > 1.5
+# 票数与判定相容、票数投满 assertionVotes、只有 AI 断言步带票数：core 不核这几项、照 worker 报的记（ADR 0024「事件的读法」条
+# 「不核」一段），由 worker 自己的测试守。下表每一行同时核返回值、事件的判定、事件里的票数与实际投票的次数；失败的行另核说明。
+@pytest.mark.parametrize(("ballots", "votes_n", "status", "yes"), [
+    ([True], 1, "passed", 1),
+    ([False], 1, "failed", 0),
+    ([True, True], 2, "passed", 2),
+    ([True, False], 2, "failed", 1),  # 平票算失败：1 不大于 2/2（多数票阈值 yes > N/2，ADR 0014；对称 Midscene）
+    ([True, False, True], 3, "passed", 2),  # 2 大于 3/2
+    ([True, False, False], 3, "failed", 1),
+], ids=["1of1", "0of1", "2of2", "tie-1of2", "2of3", "1of3"])
+def test_then_step_done_status_agrees_with_its_votes(captured, ballots, votes_n, status, yes):
+    nova = _FakeNova(bool_seq=ballots)
+    assert rs._run_step(nova, "sc:0", _step("Then", '"对吗"'), votes_n, captured) == status
+    assert [c[0] for c in nova.calls] == ["act_get"] * votes_n  # 投满 votes_n 票，不多不少
     ev = _done(captured)
-    assert ev["status"] == "failed" and ev["errorType"] == "assertion_failed"
+    assert ev["status"] == status
+    assert ev["votes"] == {"yes": yes, "total": votes_n}
+    if status == "failed":
+        assert ev["errorType"] == "assertion_failed"
+        assert ev["message"] == f'AI 断言未过多数票（{yes}/{votes_n}）："对吗"'
+    else:
+        assert "errorType" not in ev and "message" not in ev
 
 
-def test_then_votes2_tie_failed(captured):
-    nova = _FakeNova(bool_seq=[True, False])
-    r = rs._run_step(nova, "sc:0", _step("Then", '"对吗"'), 2, captured)
-    assert r == "failed"  # yes=1 不 > 2/2=1，平票算失败（对称 Midscene，ADR 0028 有意设计）
+@pytest.mark.parametrize("outcome", ["passed", "failed"])
+def test_deterministic_then_carries_no_votes(captured, outcome):
+    """使用方的确定性 Then 判 passed 或 failed 都不带票数：它不调 AI、不投票，即使 job 要求每个 AI 断言投三票。"""
+    saved = list(_d._REGISTRY)
+    try:
+        @_d.deterministic(r"^页面标题是 (?P<title>\S+)$", description="测试：确定性断言", example="Then 页面标题是 首页",
+                          keywords=("Then",))
+        def _title_is(ctx, title):
+            if title != "首页":  # 显式抛出：测试模块里的 assert 语句会被 pytest 改写，说明随之多出比较的细节
+                raise AssertionError(f"标题不是首页：{title}")
+
+        nova = _FakeNova(bool_seq=[True, True, True])
+        text = "页面标题是 首页" if outcome == "passed" else "页面标题是 设置"
+        r = rs._run_step(nova, "sc:0", _step("Then", text), 3, captured)
+    finally:
+        _d._REGISTRY[:] = saved
+
+    assert r == outcome and nova.calls == []  # 没有调 AI
+    expected = {"type": "step_done", "scenarioId": "sc:0", "stepIndex": 0, "status": outcome}
+    if outcome == "failed":
+        expected |= {"errorType": "assertion_failed", "message": "标题不是首页：设置"}
+    assert _done(captured) == expected  # 整条比对：没有 votes 键，也没有别的多余字段
 
 
 # ---- act 中途网络瞬时失败 → error/network_error（ADR 0028 act 中途分类，对称 Midscene）----

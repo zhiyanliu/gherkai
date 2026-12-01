@@ -322,44 +322,57 @@ test("runStep: When 自然语言 → 走 aiAct、passed、无 votes", async () =
   assert.deepEqual(calls, ["aiAct"]);
   const ev = events().find((e) => e.type === "step_done");
   assert.equal(ev.status, "passed");
-  assert.equal(ev.votes, undefined);  // 动作步无 votes（core 据此知非 AI 断言）
+  assert.equal(ev.votes, undefined);  // 只有 AI 断言步带 votes，这是 worker 的义务
 });
 
 // ---- 投票多数票数学（ADR 0014 抖动治理的判定边界）----
-test("runStep: Then votesN=1 单票 yes → passed，带 votes{1,1}", async () => {
-  const { runStep } = await importMod();
-  const { agent, calls } = fakeAgent([true]);
-  const r = await runStep(await desktopSeam(agent), "sc:0", step("Then", '"对吗"'), 1, testSink);
-  assert.equal(r, "passed");
-  assert.equal(calls.length, 1);
-  const ev = events().find((e) => e.type === "step_done");
-  assert.deepEqual(ev.votes, { yes: 1, total: 1 });
-});
+// 票数与判定相容、票数投满 assertionVotes、只有 AI 断言步带票数：core 不核这几项、照 worker 报的记（ADR 0024「事件的读法」条
+// 「不核」一段），由 worker 自己的测试守。下表每一行同时核返回值、事件的判定、事件里的票数与实际投票的次数；失败的行另核说明。
+for (const [ballots, votesN, status, yes, note] of [
+  [[true], 1, "passed", 1, "单票 yes"],
+  [[false], 1, "failed", 0, "单票 no"],
+  [[true, true], 2, "passed", 2, "两票都 yes"],
+  [[true, false], 2, "failed", 1, "平票算失败"],  // 1 不大于 2/2（多数票阈值 yes > N/2，ADR 0014；对称 Nova）
+  [[true, false, true], 3, "passed", 2, "多数通过"],  // 2 大于 3/2
+  [[true, false, false], 3, "failed", 1, "仅 1/3"],
+] as const) {
+  test(`runStep: Then votesN=${votesN}、${yes} 票 yes → ${status}，step_done 带 votes{${yes},${votesN}}（${note}）`, async () => {
+    const { runStep } = await importMod();
+    const { agent, calls } = fakeAgent([...ballots]);
+    assert.equal(await runStep(await desktopSeam(agent), "sc:0", step("Then", '"对吗"'), votesN, testSink), status);
+    assert.deepEqual(calls, Array(votesN).fill("aiBoolean"));  // 投满 votesN 票，不多不少
+    const ev = events().find((e) => e.type === "step_done");
+    assert.equal(ev.status, status);
+    assert.deepEqual(ev.votes, { yes, total: votesN });
+    if (status === "failed") {
+      assert.equal(ev.errorType, "assertion_failed");
+      assert.equal(ev.message, `AI 断言未过多数票（${yes}/${votesN}）："对吗"`);
+    } else {
+      assert.ok(!("errorType" in ev) && !("message" in ev), JSON.stringify(ev));
+    }
+  });
+}
 
-test("runStep: Then votesN=3 取 2/3 多数 → passed", async () => {
-  const { runStep } = await importMod();
-  const { agent } = fakeAgent([true, false, true]);
-  const r = await runStep(await desktopSeam(agent), "sc:0", step("Then", '"对吗"'), 3, testSink);
-  assert.equal(r, "passed");  // yes=2 > 3/2=1.5
-  assert.deepEqual(events().find((e) => e.type === "step_done").votes, { yes: 2, total: 3 });
-});
-
-test("runStep: Then votesN=3 仅 1/3 → failed/assertion_failed", async () => {
-  const { runStep } = await importMod();
-  const { agent } = fakeAgent([true, false, false]);
-  const r = await runStep(await desktopSeam(agent), "sc:0", step("Then", '"对吗"'), 3, testSink);
-  assert.equal(r, "failed");  // yes=1 不 > 1.5
-  const ev = events().find((e) => e.type === "step_done");
-  assert.equal(ev.status, "failed");
-  assert.equal(ev.errorType, "assertion_failed");
-});
-
-test("runStep: Then votesN=2 平票 1/2 → failed（yes>1 不成立，平票算失败）", async () => {
-  const { runStep } = await importMod();
-  const { agent } = fakeAgent([true, false]);
-  const r = await runStep(await desktopSeam(agent), "sc:0", step("Then", '"对吗"'), 2, testSink);
-  assert.equal(r, "failed");  // yes=1 不 > 2/2=1 —— 偶数平票算失败（ADR 0028 已记的有意设计）
-});
+for (const outcome of ["passed", "failed"] as const) {
+  test(`runStep: 使用方的确定性 Then 判 ${outcome} → 不调 AI、step_done 不带 votes（job 要求三票也一样）`, async () => {
+    const { runStep } = await importMod();
+    const { deterministic, _snapshot, _restore } = await import("./deterministic.mjs");
+    const saved = _snapshot();
+    try {
+      deterministic(String.raw`^页面标题是 (?<title>\S+)$`, (_ctx, { title }) => { assert.equal(title, "首页", `标题不是首页：${title}`); },
+        { description: "测试：确定性断言", example: "Then 页面标题是 首页", keywords: ["Then"] });
+      const { agent, calls } = fakeAgent([true, true, true]);
+      const text = outcome === "passed" ? "页面标题是 首页" : "页面标题是 设置";
+      assert.equal(await runStep(await desktopSeam(agent), "sc:0", step("Then", text), 3, testSink), outcome);
+      assert.deepEqual(calls, []);  // 没有调 AI
+    } finally {
+      _restore(saved);
+    }
+    const expected: Record<string, unknown> = { type: "step_done", scenarioId: "sc:0", stepIndex: 0, status: outcome };
+    if (outcome === "failed") Object.assign(expected, { errorType: "assertion_failed", message: "标题不是首页：设置" });
+    assert.deepEqual(events().find((e) => e.type === "step_done"), expected);  // 整条比对：没有 votes 键，也没有别的多余字段
+  });
+}
 
 // ---- act 中途网络瞬时失败 → error + network_error（ADR 0028 act 中途分类，对称 Nova）----
 test("runStep: aiAct 抛网络瞬时异常 → error/network_error（仅分类、不重试）", async () => {
@@ -1889,6 +1902,28 @@ test("桌面建连重试：丢弃的 attempt 确认停止即发 confirmed，下�
   assert.deepEqual(events.at(-2), closed("sess-2"));
   assert.equal(events.at(-1).sessionId, "sess-2");
   assert.deepEqual(core.names.map((n) => n.split(":")[3]), ["1", "2"]);
+});
+
+test("job 的 assertionVotes 为 3：runScope 把它交给 AI 断言，Then 投满三票、step_done 的票数总数为 3；同一 scenario 的动作步不带票数", async () => {
+  // core 不核这几项、照 worker 报的记（ADR 0024「事件的读法」条「不核」一段），由 worker 的测试守：本例覆盖从 job 行读出投票次数这一步
+  const { runScope } = await importMod();
+  const ballots = [true, false, true];
+  const calls: string[] = [];
+  const agent = {
+    ...scopeAgent(),
+    aiAct: async () => { calls.push("aiAct"); },
+    aiBoolean: async () => { calls.push("aiBoolean"); return ballots.shift() ?? false; },
+  };
+  const { createSurface } = desktopFactory(agent);
+  const { io, events } = scopeIo(createSurface);
+  const job = { ...aJob([{ id: "f:1", steps: [step("When", '"打开设置"', 0), step("Then", '"设置页已打开"', 1)] }]), assertionVotes: 3 };
+  assert.equal(await runScope(job, io), 0);
+  assert.deepEqual(calls, ["aiAct", "aiBoolean", "aiBoolean", "aiBoolean"]);
+  assert.deepEqual(events.filter((e) => e.type === "step_done"), [
+    { type: "step_done", scenarioId: "f:1", stepIndex: 0, status: "passed" },
+    { type: "step_done", scenarioId: "f:1", stepIndex: 1, status: "passed", votes: { yes: 2, total: 3 } },
+  ]);
+  assert.deepEqual(events.find((e) => e.type === "scenario_done"), { type: "scenario_done", scenarioId: "f:1", status: "passed" });
 });
 
 test("桌面建连重试：丢弃那次的 Stop 没成功 → 先不发，留到最后一次清理按最终处置发（每个会话恰一条）", async () => {
