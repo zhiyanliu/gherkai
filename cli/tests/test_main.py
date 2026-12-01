@@ -3859,7 +3859,7 @@ def test_explain_skeleton_of_a_device_job_is_zero_only_when_it_never_started():
               "w": JobState("w", Status.SKIPPED, message="m")}
     skeletons = [m._explain_skeleton(job, states[job.scope_id]) for job in (never, ended, desktop)]
     results, sources = m._explain_session_views(skeletons, without_detail=frozenset(states), claimed_without=frozenset({"d"}),
-                                                recovered={})
+                                                recovered={}, truncations={})
     doc = m.render.explain_to_dict(run_id="r", status="aborted", evidence_reader=lambda refs: (None, None),
                                    results=results, session_sources=sources)
     by = {sc["scope_id"]: sc for sc in doc["scopes"]}
@@ -4752,7 +4752,7 @@ def test_explain_cloud_read_failure_gives_every_job_of_the_read_the_same_reason(
     if failure == "unreachable":
         assert "不可达或缺读权限" in reason and reason.endswith("重新执行 explain")
     else:
-        assert "事件流记录解析失败" in reason and "brand_new_event" in reason and "重新执行" not in reason
+        assert "事件流记录在补取时意外出错" in reason and "brand_new_event" in reason and "重新执行" not in reason
     assert (d["sessions_source"], d["device_observed_s"], d["device_observed_missing"], d["recovered_steps"]) == (
         None, None, None, 0)
     assert (v["sessions_source"], v["device_observed_s"], v["recovered_steps"]) == ("verdict", 120.0, 0)
@@ -5247,24 +5247,171 @@ def test_explain_unreadable_event_db_degrades_to_the_hint(tmp_path, capsys):
 def test_explain_local_event_line_that_breaks_the_protocol_truncates_only_that_job(tmp_path, capsys):
     """本机事件库里有一条按当前的协议核对读不回的记录（这里是协议里没有的事件类型；库被改动过，或写库与读库的发行版本对核对的收紧
     不同时才会出现）：读端在这个 scope 的那一条处截断（ADR 0034 机制二「事件流截断」小节「读端怎样截断」条），读整个事件库不再失败。
-    别的 job 照常从事件流取会话与计量；被截断的 job 只补取那一条之前的记录，不按补取失败给原因。改期望的原因：读端原先遇到这一条即
-    整库读取失败，各 job 都给「事件流记录解析失败」那一句，推进时同一份库每一轮也随之失败。"""
+    别的 job 照常从事件流取会话与计量；被截断的 job 只补取那一条之前的记录，不按补取失败给原因，说明之后追加截断的事实与核对提示
+    （ADR 0042 决策四「数据来源」段）。改期望的原因：读端原先遇到这一条即整库读取失败，各 job 都给同一句解析失败的原因，推进时同一份库
+    每一轮也随之失败。"""
     from gherkai_core.adapters.event_log import SqliteEventLog
+    from gherkai_core.project import TRUNCATION_CHECK_HINT
 
     root, run_id = _run_ended_while_running(tmp_path, [_device_explain_job("d"), _explain_job(scope_id="w")],
                                             claimed={"d": _SESSION_ARN, "w": "bs-1"})
     _write_events(root, run_id, "d", [_device_opened(), *_ONE_STEP_DONE, _device_closed(95.0)])
     _write_events(root, run_id, "w", _ONE_STEP_DONE)
-    SqliteEventLog(compose.events_db_path(root, run_id)).append_event(
-        "w", len(_ONE_STEP_DONE) + 1, json.dumps({"type": "brand_new_event", "scopeId": "w"}), 2000.0)
+    log = SqliteEventLog(compose.events_db_path(root, run_id))
+    log.append_event("w", len(_ONE_STEP_DONE) + 1, json.dumps({"type": "brand_new_event", "scopeId": "w"}), 2000.0)
+    [reason] = [r.reason for r in log.records() if r.kind == "truncated"]
+    assert reason.startswith("worker 异常：") and "brand_new_event" in reason
     rc, out, _err = _explain(capsys, root, run_id, "--json")
     by = {sc["scope_id"]: sc for sc in json.loads(out)["scopes"]}
     assert rc == 0
     d, w = by["d"], by["w"]
     assert (d["sessions_source"], d["device_observed_s"], d["recovered_steps"], d["aborted_hint"]) == ("events", 95.0, 1, None)
+    assert d["message"] == _ENDED_NO_RESULT  # 截断不连带别的 job
     # w 读到违约那一条之前的四条事件：补到那一个 step；没有会话事件，原因只说读到了什么，不是补取失败
     assert w["recovered_steps"] == 1
-    assert w["aborted_hint"].endswith(m._NO_SESSION_EVENTS) and "事件流记录解析失败" not in w["aborted_hint"]
+    assert w["aborted_hint"] == f"{m.render._ABORTED_SESSIONS_HINT}：{m._NO_SESSION_EVENTS}"
+    assert (w["status"], w["error_type"]) == ("aborted", None)  # 不改判、不改归因
+    assert w["message"] == f"{_ENDED_NO_RESULT}；事件流被截断：{reason}；{TRUNCATION_CHECK_HINT}"
+
+
+def test_explain_appends_the_truncation_even_when_no_event_of_the_job_was_read(tmp_path, capsys):
+    """事件流第一条就截断、普通事件与会话事件都是零条（ADR 0042 决策四「数据来源」段要守的样例）：截断这一事实不随「没有读到这个
+    job 的事件」那一出口丢掉，说明之后照样追加截断的事实与核对提示；aborted_hint 仍按没有读到事件给原因（前半句连同 step 与会话记录
+    一并说明），状态与归因不改。两种来源各一个 job：d 是前台记录器的形态（坏行不进库，退出记录带「事件流截断」一项），w 是库里留着
+    一条按当前的核对读不回的行（读端交出截断记录）。默认的文本入口经判定行显示同一句说明。"""
+    from gherkai_core.adapters.event_log import SqliteEventLog
+    from gherkai_core.errors import EventLineUnparseable, EventProtocolViolation
+    from gherkai_core.project import TRUNCATION_CHECK_HINT
+
+    root, run_id = _run_ended_while_running(tmp_path, [_device_explain_job("d"), _explain_job(scope_id="w")],
+                                            claimed={"d": _SESSION_ARN, "w": "bs-1"})
+    log = SqliteEventLog(compose.events_db_path(root, run_id))
+    d_reason = str(EventLineUnparseable("d", EventProtocolViolation("事件行不是 JSON")))
+    log.record_exit("d", 0)
+    log.record_truncation("d", d_reason)
+    log.append_event("w", 1, "{not json", 1001.0)
+    [w_reason] = [r.reason for r in log.records() if r.kind == "truncated"]
+    assert w_reason.startswith("worker 异常：")
+    rc, out, _err = _explain(capsys, root, run_id, "--json")
+    by = {sc["scope_id"]: sc for sc in json.loads(out)["scopes"]}
+    assert rc == 0
+    d, w = by["d"], by["w"]
+    d_message = f"{_ENDED_NO_RESULT}；事件流被截断：{d_reason}；{TRUNCATION_CHECK_HINT}"
+    w_message = f"{_ENDED_NO_RESULT}；事件流被截断：{w_reason}；{TRUNCATION_CHECK_HINT}"
+    assert (d["status"], d["error_type"], d["message"]) == ("aborted", None, d_message)
+    assert (w["status"], w["error_type"], w["message"]) == ("aborted", None, w_message)
+    assert d["aborted_hint"] == (f"{m.render._ABORTED_NO_SESSIONS_HINT}：{m._NO_EVENTS_FOR_SCOPE}；"
+                                 f"{m._DEVICE_SESSIONS_UNCONFIRMED}")
+    assert w["aborted_hint"] == f"{m.render._ABORTED_NO_SESSIONS_HINT}：{m._NO_EVENTS_FOR_SCOPE}"
+    assert (d["sessions_source"], d["device_observed_s"], d["device_observed_missing"], d["recovered_steps"]) == (
+        None, None, None, 0)
+    rc, out, _err = _explain(capsys, root, run_id)
+    part_d, part_w = out.split("scope w ")
+    assert rc == 0 and f"判定：aborted  ({d_message})" in part_d and f"判定：aborted  ({w_message})" in part_w
+
+
+@pytest.mark.timeout(60)
+def test_explain_appends_the_truncation_recorded_by_the_foreground_recorder_of_a_real_worker(tmp_path, capsys):
+    """经真实组件：认领之后，前台的事件记录器包着真实的子进程 worker（第一行就不是 JSON、之后紧跟一条合法事件，然后等停止请求），
+    读到坏行时截断的异常经记录器交出，写下「事件流截断」一项；停下 worker 之后写下退出信息。随后 run 像处置那样被结束，这个 job 没有
+    判定明细。explain 从真实的事件库读到零条普通事件与这一项，说明之后追加截断的原因与核对提示，原因句只说没有读到它的事件。"""
+    import os
+    import sys
+
+    from gherkai_core.adapters.event_log import SqliteEventLog
+    from gherkai_core.adapters.event_log.recording import EventRecordingEngine
+    from gherkai_core.adapters.subprocess_engine import SubprocessEngine
+    from gherkai_core.errors import EventLineUnparseable
+    from gherkai_core.project import TRUNCATION_CHECK_HINT
+
+    job = _explain_job(scope_id="w")
+    caught: list = []
+
+    def run_the_worker(root, run_id):
+        engine = EventRecordingEngine(
+            SubprocessEngine(cmd=[sys.executable, str(_ECHO_WORKER)], env={**os.environ, "WORKER_MODE": "bad_line_first"}),
+            SqliteEventLog(compose.events_db_path(root, run_id)))
+        handle, events = engine.run_scope(job)
+        try:
+            with pytest.raises(EventLineUnparseable) as exc:
+                for _ in events:
+                    pass
+            caught.append(str(exc.value))
+        finally:
+            handle.stop(5.0)
+
+    root, run_id = _run_ended_while_running(tmp_path, [job], claimed={"w": "bs-1"}, while_running=run_the_worker)
+    [reason] = caught
+    [exited] = [r.exited for r in SqliteEventLog(compose.events_db_path(root, run_id)).records() if r.kind == "exit"]
+    assert exited.truncation == reason and exited.exit_code is not None  # 两组都已写下
+    [sc] = json.loads(_explain(capsys, root, run_id, "--json")[1])["scopes"]
+    message = f"{_ENDED_NO_RESULT}；事件流被截断：{reason}；{TRUNCATION_CHECK_HINT}"
+    assert (sc["status"], sc["error_type"], sc["message"]) == ("aborted", None, message)
+    assert sc["aborted_hint"] == f"{m.render._ABORTED_NO_SESSIONS_HINT}：{m._NO_EVENTS_FOR_SCOPE}"
+    rc, out, _err = _explain(capsys, root, run_id)
+    assert rc == 0 and f"判定：aborted  ({message})" in out
+
+
+def test_explain_puts_the_truncation_before_the_release_hint(tmp_path, capsys):
+    """事件流截断过、读到了未确认停止的会话的设备 job：说明之后先接截断的事实与核对提示，再接释放提示，与终结函数的次序相同（ADR 0034
+    机制二「事件流被截断过时无论判定为何」条与「U 非空时无论判定为何」条）。会话与计量照常取自事件流。"""
+    from gherkai_core.adapters.event_log import SqliteEventLog
+    from gherkai_core.errors import EventLineUnparseable, EventProtocolViolation
+    from gherkai_core.project import DEVICE_RELEASE_FAILED_HINT, TRUNCATION_CHECK_HINT
+
+    root, run_id = _run_ended_while_running(tmp_path, [_device_explain_job("d")], claimed={"d": _SESSION_ARN})
+    _write_events(root, run_id, "d", [_device_opened(), *_ONE_STEP_DONE])
+    log = SqliteEventLog(compose.events_db_path(root, run_id))
+    reason = str(EventLineUnparseable("d", EventProtocolViolation("step_done 的 status 须为已定义的取值")))
+    log.record_truncation("d", reason)  # 前台记录器的两组写入先后不定：这里截断先到、退出信息后到
+    log.record_exit("d", 0)
+    rc, out, _err = _explain(capsys, root, run_id, "--json")
+    [d] = json.loads(out)["scopes"]
+    release = f"{DEVICE_RELEASE_FAILED_HINT}；未确认停止的会话：{_DEVICE_SESSION_NAME}"
+    message = f"{_ENDED_NO_RESULT}；事件流被截断：{reason}；{TRUNCATION_CHECK_HINT}；{release}"
+    assert rc == 0 and (d["status"], d["error_type"], d["message"]) == ("aborted", None, message)
+    assert (d["sessions_source"], d["device_observed_s"], d["device_observed_missing"], d["recovered_steps"]) == (
+        "events", 0.0, 1, 1)
+    assert d["aborted_hint"] is None
+    rc, out, _err = _explain(capsys, root, run_id)
+    assert rc == 0 and f"判定：aborted  ({message})" in out
+
+
+def test_explain_does_not_append_the_truncation_to_a_job_with_detail(tmp_path, capsys):
+    """有判定明细的 job 为补 step 读了事件流、其中带截断：说明原样取自明细（终结函数已在其中带上截断的两段），不再追加一次；step
+    照常补取。"""
+    from gherkai_core.adapters.event_log import SqliteEventLog
+
+    root, run_id = _explain_run(tmp_path, job_only=True)
+    scope = "features/login.feature:6"
+    _events_db_with_unfinished_scenario(root, run_id, scope, "file:///tmp/none.json")
+    log = SqliteEventLog(compose.events_db_path(root, run_id))
+    log.record_exit(scope, None, timed_out=True)
+    log.record_truncation(scope, "worker 异常：事件行不是 JSON")
+    sc = json.loads(_explain(capsys, root, run_id, "--json")[1])["scopes"][0]
+    assert (sc["message"], sc["aborted_hint"], sc["recovered_steps"]) == ("job 墙钟预算用尽被停", None, 2)
+
+
+def test_explain_gives_every_job_the_same_reason_when_reading_the_local_events_fails_unexpectedly(
+        tmp_path, capsys, monkeypatch):
+    """读本机事件库时意外出错（产品自身的缺陷；worker 违约的行由读端截断，不走到这里）：这次要补取的各 job 都给同一句原因，不归咎
+    worker、句末不带重新执行 explain（ADR 0042 决策七「explain 的用法」）。"""
+    from gherkai_core.adapters.event_log import SqliteEventLog
+
+    root, run_id = _run_ended_while_running(tmp_path, [_explain_job(scope_id="a"), _explain_job(scope_id="b")],
+                                            claimed={"a": "bs-a", "b": "bs-b"})
+    _write_events(root, run_id, "a", _ONE_STEP_DONE)
+
+    def records_with_a_defect(self):
+        raise RuntimeError("读端的缺陷")
+
+    monkeypatch.setattr(SqliteEventLog, "records", records_with_a_defect)
+    rc, out, _err = _explain(capsys, root, run_id, "--json")
+    by = {sc["scope_id"]: sc for sc in json.loads(out)["scopes"]}
+    assert rc == 0
+    for sid in ("a", "b"):
+        assert by[sid]["aborted_hint"] == f"{m.render._ABORTED_NO_SESSIONS_HINT}：事件流记录在补取时意外出错：读端的缺陷"
+        assert by[sid]["recovered_steps"] == 0 and by[sid]["message"] == _ENDED_NO_RESULT
 
 
 def test_explain_recovery_is_only_attempted_for_aborted_or_error_jobs_with_gaps(tmp_path, capsys, monkeypatch):
@@ -5355,8 +5502,8 @@ def test_explain_degrades_when_event_reduction_fails(tmp_path, capsys, monkeypat
     by = {sc["scope_id"]: sc for sc in json.loads(out)["scopes"]}
     bad, good = by["bad"], by["good"]
     assert rc == 0
-    assert bad["aborted_hint"].endswith("事件流记录解析失败：归约里的缺陷")
-    assert "重新执行" not in bad["aborted_hint"]
+    assert bad["aborted_hint"] == f"{m.render._ABORTED_NO_SESSIONS_HINT}：事件流记录在补取时意外出错：归约里的缺陷"
+    assert "重新执行" not in bad["aborted_hint"] and "worker" not in bad["aborted_hint"]  # 产品缺陷，不归咎 worker
     assert bad["recovered_steps"] == 0 and all(st["record_missing"] for scen in bad["scenarios"] for st in scen["steps"])
     assert (good["aborted_hint"], good["recovered_steps"]) == (f"{m.render._ABORTED_SESSIONS_HINT}：{m._NO_SESSION_EVENTS}", 1)
 
@@ -5569,7 +5716,7 @@ def test_explain_cloud_recovers_from_events_table_and_reports_missing_permission
     assert "不可达或缺读权限" in sc["aborted_hint"] and sc["aborted_hint"].endswith("重新执行 explain")  # 读取失败：重新执行即可
     assert all(st["record_missing"] for scen in sc["scenarios"] for st in scen["steps"])
 
-    # 记录解析失败（worker 违约行，不是 botocore 异常）同样降级：explain 不抛、原因写明
+    # 读取时意外出错（不是 botocore 异常）同样降级：explain 不抛、原因写明
     class _BadLog:
         def records(self):
             raise ValueError("未知事件 type: 'brand_new_event'（不符合 worker↔core 协议）")
@@ -5578,8 +5725,8 @@ def test_explain_cloud_recovers_from_events_table_and_reports_missing_permission
     rc = m.main(["explain", "r", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
     sc = json.loads(capsys.readouterr().out)["scopes"][0]
     assert rc == 0 and "brand_new_event" in sc["aborted_hint"]
-    assert "云端 events 表 vfy-events 里的事件流记录解析失败：" in sc["aborted_hint"]
-    assert "重新执行" not in sc["aborted_hint"]  # 违约行重新执行仍是同一结果，原因句不这样说
+    assert "云端 events 表 vfy-events 里的事件流记录在补取时意外出错：" in sc["aborted_hint"]
+    assert "重新执行" not in sc["aborted_hint"]  # 意外出错重新执行仍是同一结果，原因句不这样说
 
 
 def test_sync_run_writes_the_event_stream_db_unless_no_report(tmp_path, monkeypatch, capsys):

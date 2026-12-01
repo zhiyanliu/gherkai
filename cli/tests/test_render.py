@@ -301,27 +301,41 @@ def test_explain_carries_sessions_and_metering_and_skips_evidence_note_for_synth
     assert "判定：error  (precheck_failed: 设备不支持)" in txt and "诊断细节见 worker 日志" not in txt  # 全是合成记录也打判定行
 
 
-def test_explain_prints_verdict_line_for_error_with_error_type_regardless_of_records():
-    """ADR 0042 决策四：job 判 error 且带 error_type 时总打判定行，与有无 step 记录无关；「诊断细节见 worker 日志」只在零记录时打；
+def test_explain_prints_verdict_line_for_every_error_and_aborted_job_regardless_of_records():
+    """ADR 0042 决策四：job 判 error 或 aborted 时总打判定行，与有无 step 记录、有无 error_type 无关（这两种 job 的说明里带着读者要
+    处理的原因与提示，如事件流截断的原因与核对提示，有 step 记录时不打判定行就看不到）；「诊断细节见 worker 日志」只在零记录时打；
     passed / failed 有记录时不打判定行；message 为空时括号里只有 error_type，不留吊着的冒号。"""
     from gherkai_core.model import Scenario, Step
+    from gherkai_core.project import TRUNCATION_CHECK_HINT
 
     sc = Scenario(id="d:0", name="n", steps=(Step(0, "Given", "a"),))
     job = Job(scope_id="d", scope_name="d", engine="midscene", scenarios=(sc,), timeout_s=300.0)
-    recorded = [ScenarioResult(scenario_id="d:0", status=Status.PASSED, steps=[StepResult(index=0, status=Status.PASSED)])]
+
+    def recorded(status):
+        return [ScenarioResult(scenario_id="d:0", status=status, steps=[StepResult(index=0, status=status)])]
 
     def text(jr):
         return render.render_explain_text(_explain_doc([jr], run_id="r", status=jr.status.value,
                                                         evidence_reader=lambda refs: (None, "no_ref")), expand_passed=True)
 
-    with_records = text(JobResult(job=job, status=Status.ERROR, error_type="release_failed", message="m", scenarios=recorded))
+    with_records = text(JobResult(job=job, status=Status.ERROR, error_type="release_failed", message="m",
+                                  scenarios=recorded(Status.PASSED)))
     assert "判定：error  (release_failed: m)" in with_records and "诊断细节见 worker 日志" not in with_records
     zero = text(JobResult(job=job, status=Status.ERROR, error_type="timeout", message="job 超时"))
     assert "判定：error  (timeout: job 超时)" in zero and "诊断细节见 worker 日志" in zero
     for empty in (None, ""):  # worker 的 scope_done 可以只给 errorType、message 为 null（与 run 汇总树同一判法）
-        bare = text(JobResult(job=job, status=Status.ERROR, error_type="engine_error", message=empty, scenarios=recorded))
+        bare = text(JobResult(job=job, status=Status.ERROR, error_type="engine_error", message=empty,
+                              scenarios=recorded(Status.PASSED)))
         assert "判定：error  (engine_error)" in bare and "engine_error:" not in bare
-    assert "判定：" not in text(JobResult(job=job, status=Status.PASSED, scenarios=recorded))
+    # 有 step 记录的 aborted（error_type 恒为空）：说明里的截断原因与核对提示经判定行显示
+    cut = f"收到中断信号：本 job 被中止；事件流被截断：worker 异常：事件行不是 JSON；{TRUNCATION_CHECK_HINT}"
+    aborted = text(JobResult(job=job, status=Status.ABORTED, message=cut, scenarios=recorded(Status.PASSED)))
+    assert f"判定：aborted  ({cut})" in aborted and "诊断细节见 worker 日志" not in aborted
+    # 有 step 记录、没有 error_type 的 error（由结束写记下、带说明）同样打
+    no_type = text(JobResult(job=job, status=Status.ERROR, message="提交记录不完整", scenarios=recorded(Status.PASSED)))
+    assert "判定：error  (提交记录不完整)" in no_type
+    for status in (Status.PASSED, Status.FAILED):
+        assert "判定：" not in text(JobResult(job=job, status=status, message="m", scenarios=recorded(status)))
     desktop = _explain_doc(_sample_run().details, run_id="r", status="passed", evidence_reader=lambda refs: (None, "no_ref"))
     assert "sessions" not in desktop["scopes"][0]  # 没有会话记录的桌面 job 省键
 

@@ -1093,12 +1093,13 @@ def explain_tree(doc: dict, *, expand_passed: bool = False, full: bool = False,
         device = "device_observed_s" in sc or "device_observed_missing" in sc
         for line in _explain_session_lines(sc):  # 设备表头与会话摘要（ADR 0051 决策 7、8），文本 key 用 JSON 字段名
             scn.add(line)
-        # 判定行（ADR 0042 决策四）：job 判 error 且带 error_type 时总打一行「判定：status (error_type: message)」，与有无
-        # step 记录无关——全部 scenario 都是合成记录的设备 job（如 precheck_failed）靠它显示原因，合成 step 上「原因见 job 判定」
-        # 才落到实处；一个 step 记录都没有的 job（worker 没起来 / 起来就被掐）另加诊断指引，免得读者在一片「无记录」里找不到原因。
-        # has_step_records 是 job 级事实（explain_to_dict 按未筛判定树算），不在筛后的 steps 上重算。
-        # aborted 的 error_type 恒为空（ADR 0034 机制二「终结函数与真值表」），它的判定行只在一条 step 记录都没有时由后半条件打出。
-        if (sc["status"] == "error" and sc["error_type"]) or not sc["has_step_records"]:
+        # 判定行（ADR 0042 决策四）：job 判 error 或 aborted 时总打一行「判定：status (error_type: message)」，与有无 step 记录、
+        # 有无 error_type 无关。这两种 job 的说明里带着读者要自己处理的原因与提示（事件流截断的原因与核对提示、未确认停止的会话的
+        # 释放提示），有 step 记录时不打判定行就看不到；全部 scenario 都是合成记录的设备 job（如 precheck_failed）也靠它显示原因，
+        # 合成 step 上「原因见 job 判定」才落到实处。其余状态的 job 只在一条 step 记录都没有时打（worker 没起来、起来就被终止，或
+        # 没有启动过），免得读者在一片「无记录」里找不到原因。has_step_records 是 job 级事实（explain_to_dict 按未筛判定树算），
+        # 不在筛后的 steps 上重算。
+        if sc["status"] in ("error", "aborted") or not sc["has_step_records"]:
             why = ""
             if sc["error_type"]:
                 # 空 message 不留吊着的冒号（与 run_tree 和报告页判法一致）

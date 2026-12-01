@@ -12,15 +12,15 @@
     "semantic_hash": ""
   },
   "cli/tests/test_main.py": {
-    "mtime": 1796105177.7698295,
-    "seen": 1796105631.017301,
-    "ast_hash": "e05f1631cb5cdb648116fe16eddbea2a",
+    "mtime": 1796108302.5775695,
+    "seen": 1796108765.246134,
+    "ast_hash": "a5c2037bc5a8e1f09ac6da79e9bd4701",
     "semantic_hash": ""
   },
   "cli/tests/test_render.py": {
-    "mtime": 1796105177.7705235,
-    "seen": 1796105631.0173042,
-    "ast_hash": "326819aa630bc8f0b1a6a7d5e03c5664",
+    "mtime": 1796108302.5782926,
+    "seen": 1796108765.2461371,
+    "ast_hash": "6cb9fb4171125610eb71002bec1058b5",
     "semantic_hash": ""
   },
   "core/pyproject.toml": {
@@ -534,15 +534,15 @@
     "semantic_hash": ""
   },
   "cli/gherkai_cli/__main__.py": {
-    "mtime": 1796104701.2955265,
-    "seen": 1796105150.1433039,
-    "ast_hash": "64ffcdd07d3e8dbcde541adc6a7ae1d8",
+    "mtime": 1796108302.57649,
+    "seen": 1796108765.246113,
+    "ast_hash": "46851b826c0783307bd2e57d7c91a7cf",
     "semantic_hash": ""
   },
   "cli/gherkai_cli/render.py": {
-    "mtime": 1796104701.2961123,
-    "seen": 1796105150.143308,
-    "ast_hash": "728b439c90e501b2511bf7ed79a4486a",
+    "mtime": 1796108302.577055,
+    "seen": 1796108765.246117,
+    "ast_hash": "f19425570f1550a99b641d3279eb4f48",
     "semantic_hash": ""
   },
   "core/gherkai_core/__init__.py": {
@@ -1332,9 +1332,9 @@
     "semantic_hash": ""
   },
   "cli/tests/test_cli_json_contract.py": {
-    "mtime": 1795838199.6729321,
-    "seen": 1795841472.8138828,
-    "ast_hash": "9edac9ecdf593cbfe0d79cc404e89595",
+    "mtime": 1796108302.5774214,
+    "seen": 1796108765.2461271,
+    "ast_hash": "3c5e81bba4f78d9e637ebe2bdb450927",
     "semantic_hash": ""
   },
   "docs/adr/0042-step-evidence-and-explain.md": {
@@ -1440,9 +1440,9 @@
     "semantic_hash": ""
   },
   "cli/gherkai_cli/skills/gherkai/references/cli-json-contract.md": {
-    "mtime": 1795938761.1350627,
-    "seen": 1795965285.854066,
-    "ast_hash": "bd876fbbca92ce0128fe21a23dc25134",
+    "mtime": 1796108314.4695163,
+    "seen": 1796108765.2463171,
+    "ast_hash": "4eeff9a5a9ee2906760b246e2b7e4406",
     "semantic_hash": ""
   },
   "cli/gherkai_cli/skills/gherkai/references/cloud-backend.md": {
@@ -1638,15 +1638,15 @@
     "semantic_hash": ""
   },
   "docs/internals/artifacts-and-evidence.md": {
-    "mtime": 1796099440.0601323,
-    "seen": 1796099834.109737,
-    "ast_hash": "e34631387f533e8c521517d4875848cf",
+    "mtime": 1796108302.5784714,
+    "seen": 1796108765.2463539,
+    "ast_hash": "18e88c36af464894ca04088fa57b0d4b",
     "semantic_hash": ""
   },
   "docs/internals/cli-json-contract.md": {
-    "mtime": 1795938761.0443938,
-    "seen": 1795965285.854104,
-    "ast_hash": "feab6553d6f589b9071a4e6b15fda024",
+    "mtime": 1796108314.4322286,
+    "seen": 1796108765.2463539,
+    "ast_hash": "3d3e557e83e05d00c6f84fa71de72757",
     "semantic_hash": ""
   },
   "docs/internals/cloud-backend-carriers.md": {
@@ -2994,9 +2994,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796106820.1171982,
-    "seen": 1796106900.858293,
-    "ast_hash": "7015464dffcfd8e6c6c8724c3292197a",
+    "mtime": 1796108758.5125427,
+    "seen": 1796108765.246358,
+    "ast_hash": "0f8dfab06176f36a93268c6a6d077108",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {

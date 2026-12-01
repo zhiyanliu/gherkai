@@ -460,7 +460,7 @@ def test_explain_json_keys_are_documented():
     """explain 的样例由**真渲染器**从手搭 JobResult + evidence 夹具生成（否则 evidence 那批键根本不进比对）；桌面与设备 job 各一个，
     设备 job 的 sessions[] 与两个计量键也进差集。"""
     details = _sample_run_result().details
-    results, sources = m._explain_session_views(details, without_detail=frozenset(), claimed_without=frozenset(), recovered={})
+    results, sources = m._explain_session_views(details, without_detail=frozenset(), claimed_without=frozenset(), recovered={}, truncations={})
     doc = render.explain_to_dict(run_id="r", status="failed", results=results, session_sources=sources,
                                  evidence_reader=lambda refs: (_sample_evidence(), None))
     dev = next(s for s in doc["scopes"] if s["scope_id"] == "d.feature:3")
@@ -479,7 +479,7 @@ def test_explain_json_for_a_job_without_detail_is_documented():
     js = result.state.jobs["s.feature:3"]
     job = next(o.job for o in result.jobs if o.scope_id == "s.feature:3")
     results, sources = m._explain_session_views([_explain_skeleton(job, js)], without_detail=frozenset({"s.feature:3"}),
-                                                claimed_without=frozenset(), recovered={})
+                                                claimed_without=frozenset(), recovered={}, truncations={})
     doc = render.explain_to_dict(run_id="r", status="error", results=results, session_sources=sources,
                                  evidence_reader=lambda refs: (None, None))
     [scope] = doc["scopes"]
@@ -510,10 +510,10 @@ def test_explain_json_for_jobs_ended_while_running_is_documented():
              StepDone(scenario_id=first.id, step_index=first.steps[0].index, status=M.Status.PASSED),
              SessionClosed(scope_id="d1.feature:3", name="n-a", release="confirmed", session_id=_DF_ARN, observed_s=42.0)]
     events = [EventRecord(scope_id="d1.feature:3", kind="event", seq=i, emit_ts=float(i), event=e) for i, e in enumerate(lines, 1)]
-    recovered, errors = m._explain_recover(skeletons, lambda scope_ids: (events, None), states=states, unclaimed=frozenset(),
-                                           claimed_without=frozenset(states), events_retention_s=None)
+    recovered, truncations, errors = m._explain_recover(skeletons, lambda scope_ids: (events, None), states=states,
+                                                        unclaimed=frozenset(), claimed_without=frozenset(states), events_retention_s=None)
     results, sources = m._explain_session_views(skeletons, without_detail=frozenset(states), claimed_without=frozenset(states),
-                                                recovered=recovered)
+                                                recovered=recovered, truncations=truncations)
     doc = render.explain_to_dict(run_id="r", status="aborted", results=results, session_sources=sources, recovered=recovered,
                                  recovery_errors=errors, evidence_reader=lambda refs: (None, None))
     by = {s["scope_id"]: s for s in doc["scopes"]}
