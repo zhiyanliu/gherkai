@@ -253,7 +253,9 @@ ErrorType = Literal[
 
 @dataclass(frozen=True)
 class Votes:
-    """AI 断言的投票 tally（ADR 0024）。存在与否即 core 区分「AI 断言 vs 其余」的依据。"""
+    """AI 断言的投票 tally（ADR 0024「字段语义」节 votes 条）：yes 是投「是」的票数，total 是投票次数。只在 AI 断言的 step 上带是
+    worker 的义务；core 只存、只显示，不据它做判断（不据它区分 AI 断言与其余 step，也不与判定或 assertionVotes 比较）。协议核对只核
+    这个值自身的取值范围：两项都是非负整数，total 至少为 1，yes 不超过 total（ADR 0024「事件的读法」条第 5 项）。"""
 
     yes: int
     total: int
@@ -314,7 +316,7 @@ class StepDone:
     scenario_id: str
     step_index: int
     status: Status
-    votes: Votes | None = None  # AI 断言才有
+    votes: Votes | None = None  # worker 只在 AI 断言的 step 上报；core 照报的存、不据它判断
     cost: Cost | None = None
     error_type: str | None = None  # ErrorType；failed/error 两态均可带
     message: str | None = None
@@ -381,7 +383,8 @@ class SessionOpened:
 class SessionClosed:
     """会话处置结束（ADR 0051 决策 4、7）：每个会话恰一条；release 是否确认停止；observed_s 是 worker 观察到的占用秒数
     （缺则 None，None 不等于 0）；provider_minutes 是服务商回报的 {total, metered, unmetered} 快照，不透明、可缺。
-    桌面会话不带 observed_s 与 provider_minutes。"""
+    桌面会话不带 observed_s 与 provider_minutes。session_id 只作配对键、不进运行态，取值范围与另外三处（session_opened、
+    scope_started、scope_done）相同：缺省，或非空字符串、至多 255 字节（ADR 0024「事件的读法」条第 14 项）。"""
 
     scope_id: str
     name: str

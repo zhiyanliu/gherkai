@@ -38,6 +38,16 @@ class WorkerNetworkError(WorkerExitError):
         super().__init__(exit_code, message)
 
 
+class EventProtocolViolation(ValueError):
+    """worker 发出的一条事件不合协议：不是 UTF-8 文本、不是 JSON，或过不了协议核对（ADR 0024「事件的读法」条）。
+
+    事件行的解析一处（`wire.decode_event_line` 与 `wire.event_from_line`）的全部核对都只抛本类型。只带说明：`str()` 即违约的那一句，
+    写明哪一种事件、哪一个字段、不合哪一条，回显的取值已脱敏、截断并只含 ASCII；不带供逻辑用的结构化字段，调用方据类型分辨、不解析
+    说明。解析器自身的原错误（解码错误、JSON 语法错误）挂在 `__cause__` 上，不进说明。是 ValueError 的子类，接 ValueError 的调用方
+    照常接得住。
+    """
+
+
 class EventStreamFailed(RuntimeError):
     """本机后端执行期间，一个 job 的事件流出了异常而 worker 还活着（ADR 0042 决策七第 1 条）：一条事件写不进事件库
     （`EventRecordWriteFailed`），或 worker 发出的一行解析不出（`EventLineUnparseable`）。
@@ -70,10 +80,12 @@ class EventRecordWriteFailed(EventStreamFailed):
 
 
 class EventLineUnparseable(EventStreamFailed):
-    """worker 在事件通道上发出的一行解析不出：不是 UTF-8 文本、不是 JSON，或不符合 worker 与 core 之间的事件协议（ADR 0042 决策七
-    第 1 条）。子进程 adapter 先解析、解析得出才落库，所以这一行不进事件库：进了库的坏行会让后台推进进程每一轮的投影读到它即出错。
+    """worker 在事件通道上发出的一行解析不出（ADR 0042 决策七第 1 条）：不是 UTF-8 文本、不是 JSON，或过不了协议核对（ADR 0024
+    「事件的读法」条）。子进程 adapter 先解析、解析得出才落库，所以这一行不进事件库：进了库的坏行会让后台推进进程每一轮的投影读到它
+    即出错。
 
-    `cause` 是解析时的原错误。说明是「worker 异常：」加原错误，前台与后台逐字相同。
+    worker 违约时 `cause` 恒为 `EventProtocolViolation`，解码错误或 JSON 语法错误一类的原错误挂在它的 `__cause__` 上；解析代码
+    自身出错时 `cause` 是那个异常，同样按这一行解析不出处理。说明是「worker 异常：」加 `cause` 的那一句，前台与后台逐字相同。
     """
 
     def __init__(self, scope_id: str, cause: BaseException) -> None:

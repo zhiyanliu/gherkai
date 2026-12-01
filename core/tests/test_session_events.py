@@ -10,7 +10,7 @@ from typing import get_args
 
 import pytest
 
-from gherkai_core.errors import WorkerExitError, WorkerNetworkError
+from gherkai_core.errors import EventProtocolViolation, WorkerExitError, WorkerNetworkError
 from gherkai_core.model import (
     ErrorType,
     Job,
@@ -28,10 +28,22 @@ from gherkai_core.model import (
 from gherkai_core.project import assemble_run_result
 from gherkai_core.run_status import state_without_record
 from gherkai_core.serialize import job_result_from_dict, job_result_to_dict, to_dict
-from gherkai_core.wire import event_from_json, event_from_line, raise_for_worker_exit
+from gherkai_core.wire import event_from_line, raise_for_worker_exit
 
 
 # ---- wire：按 ADR 0024 的 camelCase 示例形状解析 ----
+
+def _ev(d: dict):
+    """把一条事件写成一行 JSON 文本，经唯一的解析入口 event_from_line 解析。"""
+    return event_from_line(json.dumps(d))
+
+
+def _rejected(d: dict) -> str:
+    """一条应被拒绝的事件：只许抛违约类型，返回违约的那一句。"""
+    with pytest.raises(EventProtocolViolation) as caught:
+        _ev(d)
+    return str(caught.value)
+
 
 def test_session_opened_parses_all_origins_and_opaque_device():
     line = ('{"type":"session_opened","scopeId":"login","sessionId":"arn:aws:devicefarm:…","name":"gherkai:r1:ab12:1:login",'
@@ -40,66 +52,84 @@ def test_session_opened_parses_all_origins_and_opaque_device():
     assert isinstance(ev, SessionOpened)
     assert (ev.scope_id, ev.session_id, ev.name, ev.origin) == ("login", "arn:aws:devicefarm:…", "gherkai:r1:ab12:1:login", "created")
     assert ev.device == {"platform": "android", "model": "Redmi Note 13", "osVersion": "15", "unit": "u1"}  # 不透明原样搬运
-    found = event_from_json({"type": "session_opened", "scopeId": "login", "name": "n", "origin": "discovered"})
-    assert isinstance(found, SessionOpened) and found.session_id is None and found.device is None  # 孤儿会话：device 可缺
-    tried = event_from_json({"type": "session_opened", "scopeId": "login", "sessionId": None, "name": "n", "origin": "attempted"})
+    found = _ev({"type": "session_opened", "scopeId": "login", "sessionId": "arn:orphan", "name": "n", "origin": "discovered"})
+    assert isinstance(found, SessionOpened) and found.session_id == "arn:orphan" and found.device is None  # 孤儿会话：device 可缺
+    # 找回的孤儿会话是确实存在的会话，必带 sessionId（ADR 0024「事件的读法」条第 12 项）：不带时它失去配对键
+    assert _rejected({"type": "session_opened", "scopeId": "login", "name": "n", "origin": "discovered"}) == (
+        'session_opened 的 origin 为 "discovered" 时缺少 sessionId')
+    tried = _ev({"type": "session_opened", "scopeId": "login", "sessionId": None, "name": "n", "origin": "attempted"})
     assert isinstance(tried, SessionOpened) and tried.session_id is None and tried.origin == "attempted"  # 结果未知的尝试只带名
 
 
 def test_session_closed_keeps_null_observed_distinct_from_zero_and_carries_provider_minutes():
     base = {"type": "session_closed", "scopeId": "login", "sessionId": "arn:x", "name": "n", "release": "confirmed"}
-    confirmed = event_from_json({**base, "observedS": 612.4, "providerMinutes": {"total": 11, "metered": 11, "unmetered": 0}})
+    confirmed = _ev({**base, "observedS": 612.4, "providerMinutes": {"total": 11, "metered": 11, "unmetered": 0}})
     assert isinstance(confirmed, SessionClosed)
     assert confirmed.observed_s == 612.4 and confirmed.provider_minutes == {"total": 11, "metered": 11, "unmetered": 0}
-    assert event_from_json({**base, "observedS": None}).observed_s is None  # null 保持 None、不改成 0（ADR 0051 决策 7）
-    assert event_from_json({**base, "observedS": 0.0}).observed_s == 0.0
-    assert event_from_json({**base}).observed_s is None and event_from_json({**base}).provider_minutes is None  # 两键可缺
-    unconfirmed = event_from_json({**base, "sessionId": None, "release": "unconfirmed"})
+    assert _ev({**base, "observedS": None}).observed_s is None  # null 保持 None、不改成 0（ADR 0051 决策 7）
+    assert _ev({**base, "observedS": 0.0}).observed_s == 0.0
+    assert _ev({**base}).observed_s is None and _ev({**base}).provider_minutes is None  # 两键可缺
+    unconfirmed = _ev({**base, "sessionId": None, "release": "unconfirmed"})
     assert unconfirmed.session_id is None and unconfirmed.release == "unconfirmed"  # attempted 的尝试：只有名、未确认
 
 
-@pytest.mark.parametrize("bad", [
-    {"type": "session_opened", "scopeId": "s", "name": "n", "origin": "pending"},   # origin 不在枚举
-    {"type": "session_opened", "scopeId": "s", "origin": "created"},                # 缺 name（sessionId 为 null 时它是配对键）
-    {"type": "session_opened", "scopeId": "s", "name": "", "origin": "created"},    # name 空串
-    {"type": "session_closed", "scopeId": "s", "name": "n", "release": "stopped"},  # release 不在枚举
-    {"type": "session_closed", "scopeId": "s", "release": "confirmed"},             # 缺 name
-])
-def test_session_events_reject_unknown_enums_and_missing_pairing_key(bad):
-    """core 会按 origin / release 分支、按 name 回退配对，故不认的取值与缺键按协议层 fail-loud（与未知事件类型同一口径）。"""
-    with pytest.raises(ValueError):
-        event_from_json(bad)
+@pytest.mark.parametrize(("bad", "sentence"), [
+    ({"type": "session_opened", "scopeId": "s", "name": "n", "origin": "pending"},
+     'session_opened 的 origin 须为 "created"、"discovered" 或 "attempted"，收到 "pending"'),
+    ({"type": "session_opened", "scopeId": "s", "origin": "created"}, "session_opened 缺少 name"),
+    ({"type": "session_opened", "scopeId": "s", "name": "", "origin": "created"}, 'session_opened 的 name 须为非空字符串，收到 ""'),
+    ({"type": "session_closed", "scopeId": "s", "name": "n", "release": "stopped"},
+     'session_closed 的 release 须为 "confirmed" 或 "unconfirmed"，收到 "stopped"'),
+    ({"type": "session_closed", "scopeId": "s", "release": "confirmed"}, "session_closed 缺少 name"),
+], ids=["origin", "no-name", "empty-name", "release", "closed-no-name"])
+def test_session_events_reject_unknown_enums_and_missing_pairing_key(bad, sentence):
+    """core 会按 origin / release 分支、按 name 回退配对，故不认的取值与缺键按协议核对拒绝（与未知事件类型同一口径）。"""
+    assert _rejected(bad) == sentence
 
 
 def test_scope_done_optional_fields_come_and_go_together():
-    plain = event_from_json({"type": "scope_done", "scopeId": "s", "sessionId": "x"})
+    plain = _ev({"type": "scope_done", "scopeId": "s", "sessionId": "x"})
     assert isinstance(plain, ScopeDone) and (plain.status, plain.error_type, plain.message) == (None, None, None)  # 正常路径形态不变
-    failed = event_from_json({"type": "scope_done", "scopeId": "s", "status": "error", "errorType": "acquire_timeout",
-                              "message": "在等待时间内没有拿到可用设备 https://u:p@h.example/x"})
+    # 「缺省」是键不在或值为 null：三项都写 null 与都不写是同一个普通的 scope_done
+    assert _ev({"type": "scope_done", "scopeId": "s", "sessionId": "x", "status": None, "errorType": None, "message": None}) == plain
+    failed = _ev({"type": "scope_done", "scopeId": "s", "status": "error", "errorType": "acquire_timeout",
+                  "message": "在等待时间内没有拿到可用设备 https://u:p@h.example/x"})
     assert failed.status == Status.ERROR and failed.error_type == "acquire_timeout"
     assert failed.message == "在等待时间内没有拿到可用设备 https://***@h.example/x"  # 与 step_done 同样脱敏（ADR 0035 决策 5）
-    for partial in ({"status": "error"}, {"errorType": "precheck_failed"}, {"message": "m"},
-                    {"status": "error", "errorType": "precheck_failed"}, {"status": "error", "message": "m"},
-                    {"errorType": "precheck_failed", "message": "m"}):
-        with pytest.raises(ValueError, match="同时出现或同时缺省"):
-            event_from_json({"type": "scope_done", "scopeId": "s", **partial})
-    with pytest.raises(ValueError, match="只允许"):
-        event_from_json({"type": "scope_done", "scopeId": "s", "status": "passed", "errorType": "x", "message": "m"})
-    for bad in (None, "", 7):  # 键在而值为 null / 空串 / 非字符串：scope 级 error 没有归因，与缺键同罪
-        with pytest.raises(ValueError, match="errorType 须为非空字符串"):
-            event_from_json({"type": "scope_done", "scopeId": "s", "status": "error", "errorType": bad, "message": "m"})
-    nullmsg = event_from_json({"type": "scope_done", "scopeId": "s", "status": "error", "errorType": "precheck_failed", "message": None})
-    assert (nullmsg.status, nullmsg.error_type, nullmsg.message) == (Status.ERROR, "precheck_failed", None)  # message 可为 null
+    together = "scope_done 的 status、errorType、message 须同时给出或同时缺省，只给出了 "
+    for partial, given in (({"status": "error"}, "status"), ({"errorType": "precheck_failed"}, "errorType"),
+                           ({"message": "m"}, "message"), ({"status": "error", "errorType": "precheck_failed"}, "status、errorType"),
+                           ({"status": "error", "message": "m"}, "status、message"),
+                           ({"errorType": "precheck_failed", "message": "m"}, "errorType、message"),
+                           # message 为 null 即缺省：status 与 errorType 给出、message 为 null 是只给出了两项
+                           ({"status": "error", "errorType": "precheck_failed", "message": None}, "status、errorType"),
+                           # errorType 为 null 同理，按只给出了 status 与 message 拒绝
+                           ({"status": "error", "errorType": None, "message": "m"}, "status、message")):
+        assert _rejected({"type": "scope_done", "scopeId": "s", **partial}) == together + given
+    assert _rejected({"type": "scope_done", "scopeId": "s", "status": "passed", "errorType": "x", "message": "m"}) == (
+        'scope_done 的 status 须为 "error"，收到 "passed"')
+    for bad, echoed in (("", ' ""'), (7, " 7")):  # 给出了的 errorType 须为非空字符串：scope 级 error 没有归因，使用方无从处置
+        assert _rejected({"type": "scope_done", "scopeId": "s", "status": "error", "errorType": bad, "message": "m"}) == (
+            f"scope_done 的 errorType 须为非空字符串，收到{echoed}")
+    assert _rejected({"type": "scope_done", "scopeId": "s", "status": "error", "errorType": "x", "message": 5}) == (
+        "scope_done 的 message 须为字符串，收到 5")
 
 
-def test_session_closed_observed_s_must_be_numeric_or_null():
+def test_session_closed_observed_s_must_be_a_finite_nonnegative_number_or_absent():
     base = {"type": "session_closed", "scopeId": "s", "name": "n", "release": "confirmed"}
-    assert event_from_json({**base, "observedS": None}).observed_s is None
-    assert event_from_json({**base, "observedS": 12}).observed_s == 12
-    assert event_from_json({**base, "observedS": 0.5}).observed_s == 0.5
-    for bad in ("12", True, [1], {"s": 1}):
-        with pytest.raises(ValueError, match="observedS 须为数值或 null"):
-            event_from_json({**base, "observedS": bad})
+    assert _ev({**base, "observedS": None}).observed_s is None
+    assert _ev({**base, "observedS": 12}).observed_s == 12
+    assert _ev({**base, "observedS": 0.5}).observed_s == 0.5
+    assert _ev({**base, "observedS": 0}).observed_s == 0
+    rule = "session_closed 的 observedS 须为不超过 2 的 53 次方的非负有限数，收到"
+    for bad, echoed in (("12", ' "12"'), (True, " true"), ([1], "数组"), ({"s": 1}, "对象"), (-1, " -1"), (1e308, " 1e+308")):
+        assert _rejected({**base, "observedS": bad}) == rule + echoed
+    # 解码溢出的 1e400 是非有限数、不回显取值；NaN 不属 JSON，按「不是 JSON」那一句拒绝
+    closed = '{"type": "session_closed", "scopeId": "s", "name": "n", "release": "confirmed", "observedS": %s}'
+    with pytest.raises(EventProtocolViolation, match=r"^session_closed 的 observedS 须为不超过 2 的 53 次方的非负有限数，收到非有限数$"):
+        event_from_line(closed % "1e400")
+    with pytest.raises(EventProtocolViolation, match=r"^事件行不是 JSON$"):
+        event_from_line(closed % "NaN")
 
 
 def test_error_type_category_set_is_exactly_the_eleven_of_adr_0024():

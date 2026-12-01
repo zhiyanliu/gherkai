@@ -136,31 +136,36 @@ def _read_until_failure(mode: str):
 def test_an_unparseable_line_ends_the_event_stream_without_being_recorded():
     """事件行解析不出（ADR 0042 决策七第 1 条）：worker 在 scope_started 与一条会话开启事件之后发出一行不是 JSON 的东西，同一次写入
     里紧跟这个会话的关闭事件。adapter 先解析、解析得出才落库：坏行之前的两条照常落库并交给调用方，坏行与之后的关闭事件都不落库、不
-    交出。抛出的是带这个 job 标识与原错误的 `EventLineUnparseable`（事件流出异常的共同基类之下，不是 worker 退出的异常），消息是
-    「worker 异常：」加原错误。worker 此时还活着，由调用方停下。先落库后解析的实现会把坏行交给 raw_sink。"""
+    交出。抛出的是带这个 job 标识与原错误的 `EventLineUnparseable`（事件流出异常的共同基类之下，不是 worker 退出的异常）：原错误是
+    违约类型，说明是「worker 异常：」加「不是 JSON」那一句固定句，JSON 解析器的报错文字（随解释器版本变）只挂在违约的 `__cause__`
+    上。worker 此时还活着，由调用方停下。先落库后解析的实现会把坏行交给 raw_sink。"""
     import json
 
-    from gherkai_core.errors import EventLineUnparseable, EventStreamFailed, WorkerExitError
+    from gherkai_core.errors import EventLineUnparseable, EventProtocolViolation, EventStreamFailed, WorkerExitError
 
     delivered, sunk, err, alive = _read_until_failure("bad_line_after_session")
     assert delivered == ["scope_started", "session_opened"]
     assert [json.loads(line)["type"] for line in sunk] == ["scope_started", "session_opened"]  # 落库的都解析得出
     assert isinstance(err, EventLineUnparseable) and isinstance(err, EventStreamFailed)
     assert not isinstance(err, WorkerExitError)
-    assert (err.scope_id, err.__cause__) == ("s", err.cause) and isinstance(err.cause, json.JSONDecodeError)
-    assert str(err) == f"worker 异常：{err.cause}"
+    assert (err.scope_id, err.__cause__) == ("s", err.cause) and type(err.cause) is EventProtocolViolation
+    assert isinstance(err.cause.__cause__, json.JSONDecodeError)
+    assert str(err) == "worker 异常：事件行不是 JSON"
     assert alive  # worker 还活着：停止由调用方负责
 
 
 def test_a_line_that_is_not_utf8_fails_alone_and_the_line_before_it_is_still_delivered():
     """一行非 UTF-8 的字节与排在它前面的一条合法事件在同一次写入里到达：adapter 按字节读、逐行解码，那条合法事件照常落库并交出，
-    非 UTF-8 的那一行按解析不出处理（原错误是解码错误）。按文本读时解码以缓冲块为单位，那条合法事件会随坏字节一起丢失。"""
-    from gherkai_core.errors import EventLineUnparseable
+    非 UTF-8 的那一行按解析不出处理（说明是「不是 UTF-8 文本」那一句固定句，解码器的原错误挂在违约的 `__cause__` 上）。按文本读时
+    解码以缓冲块为单位，那条合法事件会随坏字节一起丢失。"""
+    from gherkai_core.errors import EventLineUnparseable, EventProtocolViolation
 
     delivered, sunk, err, alive = _read_until_failure("bad_bytes")
     assert delivered == ["scope_started", "scenario_started"]
     assert len(sunk) == 2
-    assert isinstance(err, EventLineUnparseable) and isinstance(err.cause, UnicodeDecodeError)
+    assert isinstance(err, EventLineUnparseable) and type(err.cause) is EventProtocolViolation
+    assert isinstance(err.cause.__cause__, UnicodeDecodeError)
+    assert str(err) == "worker 异常：事件行不是 UTF-8 文本"
     assert alive
 
 
@@ -171,12 +176,13 @@ def test_a_line_of_nothing_but_whitespace_or_padded_with_non_json_whitespace_end
     两端空白时，前两种被跳过、第三种去掉空白之后落库，三种都不截断。"""
     import json
 
-    from gherkai_core.errors import EventLineUnparseable
+    from gherkai_core.errors import EventLineUnparseable, EventProtocolViolation
 
     delivered, sunk, err, alive = _read_until_failure(mode)
     assert delivered == ["scope_started"]
     assert [json.loads(line)["type"] for line in sunk] == ["scope_started"]
-    assert isinstance(err, EventLineUnparseable) and isinstance(err.cause, json.JSONDecodeError)
+    assert isinstance(err, EventLineUnparseable) and type(err.cause) is EventProtocolViolation
+    assert isinstance(err.cause.__cause__, json.JSONDecodeError) and str(err) == "worker 异常：事件行不是 JSON"
     assert alive
 
 
@@ -187,6 +193,63 @@ def test_whitespace_that_json_allows_around_an_event_is_accepted_and_recorded_as
     assert err is None and delivered == ["scope_started", "scenario_started", "scenario_started"]
     assert sunk[1].startswith("  {") and sunk[1].endswith("}\r")
     assert sunk[2].startswith("{") and sunk[2].endswith("}")
+
+
+def test_line_to_event_parses_then_records_the_raw_text_without_the_newline():
+    """逐行的处理（ADR 0042 决策七第 1 条）：解析得出之后才以原始文本调 raw_sink，只去掉行尾的那个换行符；不传 raw_sink 时只解析。"""
+    from gherkai_core.adapters.subprocess_engine import line_to_event
+
+    sunk: list[str] = []
+    raw = b' {"type": "scope_started", "scopeId": "s", "sessionId": "\xe4\xbc\x9a"}\r\n'
+    ev = line_to_event(raw, sunk.append, scope_id="s")
+    assert isinstance(ev, ScopeStarted) and ev.session_id == "会"
+    assert sunk == [' {"type": "scope_started", "scopeId": "s", "sessionId": "会"}\r']
+    assert line_to_event(raw, None, scope_id="s") == ev
+
+
+def test_line_to_event_wraps_a_protocol_violation_and_does_not_record_the_line():
+    """不合协议的一行不落库：原错误是违约类型，说明是「worker 异常：」加违约的那一句。"""
+    from gherkai_core.adapters.subprocess_engine import line_to_event
+    from gherkai_core.errors import EventLineUnparseable, EventProtocolViolation
+
+    sunk: list[str] = []
+    with pytest.raises(EventLineUnparseable) as caught:
+        line_to_event(b'{"type": "step_started", "scenarioId": "s:0", "stepIndex": -1}\n', sunk.append, scope_id="job-a")
+    err = caught.value
+    assert type(err.cause) is EventProtocolViolation and err.__cause__ is err.cause and err.scope_id == "job-a"
+    assert str(err) == "worker 异常：step_started 的 stepIndex 须为不超过 2 的 53 次方的非负整数，收到 -1"
+    assert sunk == []
+
+
+def test_line_to_event_treats_a_defect_in_the_parsing_code_as_an_unparseable_line(monkeypatch):
+    """解析代码自身出错（不是违约类型）同样按这一行解析不出处理：前台的调度循环与后台推进进程的启动器只认事件流出异常的基类才停
+    worker，收窄到违约类型会让后台去等一个还活着的 worker。"""
+    import gherkai_core.adapters.subprocess_engine as se
+    from gherkai_core.errors import EventLineUnparseable
+
+    defect = TypeError("解析代码的缺陷")
+
+    def broken(_line: str):
+        raise defect
+
+    monkeypatch.setattr(se, "event_from_line", broken)
+    with pytest.raises(EventLineUnparseable) as caught:
+        se.line_to_event(b'{"type": "scope_started", "scopeId": "s"}\n', None, scope_id="s")
+    assert caught.value.cause is defect and str(caught.value) == "worker 异常：解析代码的缺陷"
+
+
+def test_line_to_event_wraps_a_record_failure_after_parsing():
+    from gherkai_core.adapters.subprocess_engine import line_to_event
+    from gherkai_core.errors import EventRecordWriteFailed
+
+    disk_full = OSError(28, "No space left on device")
+
+    def sink(_line: str) -> None:
+        raise disk_full
+
+    with pytest.raises(EventRecordWriteFailed) as caught:
+        line_to_event(b'{"type": "scope_started", "scopeId": "s"}\n', sink, scope_id="s")
+    assert (caught.value.scope_id, caught.value.cause) == ("s", disk_full)
 
 
 def test_a_job_whose_event_cannot_be_recorded_is_stopped_and_recorded_as_error(tmp_path):

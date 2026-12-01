@@ -1,23 +1,33 @@
-"""wire 协议测试（ADR 0024）：Job 序列化 + 事件反序列化的形状契约。"""
+"""wire 协议测试（ADR 0024）：Job 序列化，与事件行的解析和协议核对（「事件的读法」条）的形状契约。"""
 from __future__ import annotations
 
+import copy
 import json
+from pathlib import Path
 
 import pytest
 
+from gherkai_core.errors import EventProtocolViolation
 from gherkai_core.model import (
+    Cost,
+    Event,
     Job,
+    ReportRef,
     Scenario,
     ScenarioDone,
     ScenarioStarted,
     ScopeDone,
+    ScopeStarted,
+    SessionClosed,
+    SessionOpened,
     Status,
     Step,
     StepArgument,
     StepDone,
     StepSkipped,
+    Votes,
 )
-from gherkai_core.wire import event_from_json, event_from_line, job_to_json
+from gherkai_core.wire import EVENT_SPECS, _event_from_value, decode_event_line, event_from_line, job_to_json
 
 
 # ---- Job 序列化：形状符合 ADR 0024 输入示例 ----
@@ -131,16 +141,33 @@ def test_job_argument_serialization():
     assert steps[1]["argument"] == {"kind": "docString", "content": "行1\n行2"}
 
 
-# ---- 事件反序列化：四种事件按 type 分派 ----
+# ---- 事件行的解析：按 type 分派、按字段表取值（ADR 0024「事件的读法」条）----
+# 测试经唯一的解析入口 event_from_line：_ev 把一个 dict 写成一行 JSON 文本再解析；要原样写进文本的取值（NaN、1e400、超长的数字
+# 字面量、重复的键）直接写成行文本。
+
+
+def _ev(d: dict) -> Event:
+    """把一条事件写成一行 JSON 文本，经 event_from_line 解析。"""
+    return event_from_line(json.dumps(d))
+
+
+def _rejected(d_or_line: dict | str) -> str:
+    """一条应被拒绝的事件：只许抛违约类型（别的异常类型原样冒出、用例即失败），返回违约的那一句。"""
+    line = d_or_line if isinstance(d_or_line, str) else json.dumps(d_or_line)
+    with pytest.raises(EventProtocolViolation) as caught:
+        event_from_line(line)
+    return str(caught.value)
+
+
 def test_event_scenario_started():
-    ev = event_from_json({"type": "scenario_started", "scenarioId": "s:0"})
+    ev = _ev({"type": "scenario_started", "scenarioId": "s:0"})
     assert isinstance(ev, ScenarioStarted)
     assert ev.scenario_id == "s:0"
 
 
 def test_event_step_done_with_votes_and_cost():
     # cost 是平铺 optional 原生量（ADR 0024）：Nova 报 time_worked_s
-    ev = event_from_json({
+    ev = _ev({
         "type": "step_done",
         "scenarioId": "s:0",
         "stepIndex": 2,
@@ -157,7 +184,7 @@ def test_event_step_done_with_votes_and_cost():
 
 def test_event_step_done_cost_tokens():
     # Midscene 报 tokens
-    ev = event_from_json({
+    ev = _ev({
         "type": "step_done", "scenarioId": "s:0", "stepIndex": 1, "status": "passed",
         "cost": {"tokens": 1915},
     })
@@ -166,7 +193,7 @@ def test_event_step_done_cost_tokens():
 
 
 def test_event_step_done_failed():
-    ev = event_from_json({
+    ev = _ev({
         "type": "step_done", "scenarioId": "s:0", "stepIndex": 1,
         "status": "failed", "votes": {"yes": 1, "total": 3},
         "errorType": "assertion_failed", "message": "没过多数票",
@@ -177,7 +204,7 @@ def test_event_step_done_failed():
 
 def test_event_step_done_with_report_refs():
     # step 级 trajectory 下沉（ADR 0027）：wire 读 step_done 的 reportRefs（kind=trajectory）
-    ev = event_from_json({
+    ev = _ev({
         "type": "step_done", "scenarioId": "s:0", "stepIndex": 1, "status": "passed",
         "reportRefs": [
             {"kind": "trajectory", "ref": "file:///tmp/act_0.html", "label": "trajectory 1"},
@@ -191,15 +218,15 @@ def test_event_step_done_with_report_refs():
 
 
 def test_event_step_done_no_report_refs_defaults_empty():
-    # 无 reportRefs 的 step_done（确定性/导航步）→ 空 tuple（向后兼容）
-    ev = event_from_json({"type": "step_done", "scenarioId": "s:0", "stepIndex": 0, "status": "passed"})
+    # 无 reportRefs 的 step_done（确定性/导航步）→ 空 tuple
+    ev = _ev({"type": "step_done", "scenarioId": "s:0", "stepIndex": 0, "status": "passed"})
     assert ev.report_refs == ()
 
 
 def test_event_step_skipped():
     # scope 内短路（ADR 0031 决定六）：step_skipped 独立事件、无 status/votes/cost——
     # 加法解析，不碰 step_done 三态。core 据此本地赋 StepResult(SKIPPED, shortcircuited=True)。
-    ev = event_from_json({"type": "step_skipped", "scenarioId": "s:0", "stepIndex": 2})
+    ev = _ev({"type": "step_skipped", "scenarioId": "s:0", "stepIndex": 2})
     assert isinstance(ev, StepSkipped)
     assert ev.scenario_id == "s:0"
     assert ev.step_index == 2
@@ -209,8 +236,7 @@ def test_event_step_skipped():
 
 def test_event_step_done_parse_unaffected_by_step_skipped():
     # 回归护栏：step_skipped 分支是加法——step_done 的三态解析不受影响。
-    ev = event_from_json({"type": "step_done", "scenarioId": "s:0", "stepIndex": 0, "status": "error",
-                          "errorType": "network_error"})
+    ev = _ev({"type": "step_done", "scenarioId": "s:0", "stepIndex": 0, "status": "error", "errorType": "network_error"})
     assert isinstance(ev, StepDone)
     assert ev.status == Status.ERROR
 
@@ -218,31 +244,28 @@ def test_event_step_done_parse_unaffected_by_step_skipped():
 def test_step_and_scenario_done_decode_each_wire_status():
     """step_done 与 scenario_done 的三态照常解码（ADR 0024「status 三态」、0031 决定四）。"""
     for raw, expected in (("passed", Status.PASSED), ("failed", Status.FAILED), ("error", Status.ERROR)):
-        step = event_from_json({"type": "step_done", "scenarioId": "s:0", "stepIndex": 0, "status": raw})
+        step = _ev({"type": "step_done", "scenarioId": "s:0", "stepIndex": 0, "status": raw})
         assert isinstance(step, StepDone) and step.status is expected
-        sc = event_from_json({"type": "scenario_done", "scenarioId": "s:0", "status": raw})
+        sc = _ev({"type": "scenario_done", "scenarioId": "s:0", "status": raw})
         assert isinstance(sc, ScenarioDone) and sc.status is expected
 
 
 def test_step_and_scenario_done_reject_status_outside_wire_states():
-    """三态之外的取值按 worker 违约拒收：core 内态（skipped / aborted / pending / running）不经 wire，未知值与缺键同样拒收；
-    消息点明事件类型与收到的值。"""
-    import pytest
-
-    for bad in ("skipped", "aborted", "pending", "running", "bogus", "PASSED", None):
+    """三态之外的取值按 worker 违约拒收：core 内态（skipped / aborted / pending / running）不经 wire，未知值同样拒收，句子点明事件
+    类型与收到的值；缺键与 null 都是「缺少」（第 11 项）。"""
+    for bad in ("skipped", "aborted", "pending", "running", "bogus", "PASSED"):
         for ev in ({"type": "step_done", "scenarioId": "s:0", "stepIndex": 0, "status": bad},
                    {"type": "scenario_done", "scenarioId": "s:0", "status": bad}):
-            with pytest.raises(ValueError, match=rf"{ev['type']} 的 status 只允许.*收到 {bad!r}"):
-                event_from_json(ev)
+            assert _rejected(ev) == f'{ev["type"]} 的 status 须为 "passed"、"failed" 或 "error"，收到 "{bad}"'
     for missing in ({"type": "step_done", "scenarioId": "s:0", "stepIndex": 0},
                     {"type": "scenario_done", "scenarioId": "s:0"}):
-        with pytest.raises(ValueError, match=r"收到 None"):
-            event_from_json(missing)
+        assert _rejected(missing) == f"{missing['type']} 缺少 status"
+        assert _rejected({**missing, "status": None}) == f"{missing['type']} 缺少 status"
 
 
 def test_event_scope_done():
     # scope 级 report_ref：Midscene report / Nova session summary（kind=summary，scope 级新语义）
-    ev = event_from_json({
+    ev = _ev({
         "type": "scope_done", "scopeId": "login", "sessionId": "sess-123",
         "reportRefs": [{"kind": "summary", "ref": "file:///tmp/session_summary.json", "label": "Nova session summary"}],
     })
@@ -252,14 +275,6 @@ def test_event_scope_done():
     assert ev.report_refs[0].kind == "summary"
     assert ev.report_refs[0].ref == "file:///tmp/session_summary.json"
     assert ev.report_refs[0].label == "Nova session summary"
-
-
-# ---- 从行解析（worker stdout 一行）----
-def test_event_from_line():
-    line = json.dumps({"type": "scenario_done", "scenarioId": "s:0", "status": "passed"})
-    ev = event_from_line(line)
-    assert isinstance(ev, ScenarioDone)
-    assert ev.status == Status.PASSED
 
 
 def test_step_done_message_masks_tunnel_credentials():
@@ -273,15 +288,668 @@ def test_step_done_message_masks_tunnel_credentials():
 
 
 def test_step_done_without_message_stays_none():
-    ev = event_from_json({"type": "step_done", "scenarioId": "s:0", "stepIndex": 0, "status": "passed"})
+    ev = _ev({"type": "step_done", "scenarioId": "s:0", "stepIndex": 0, "status": "passed"})
     assert isinstance(ev, StepDone) and ev.message is None
 
 
-# ---- 未知 type 报错（不静默吞）----
-def test_unknown_event_type_raises():
-    import pytest
-    with pytest.raises(ValueError, match="未知事件 type"):
-        event_from_json({"type": "bogus"})
+def test_unknown_or_missing_event_type_is_a_protocol_violation():
+    """未知 type 报错、不静默吞（「不合时」一段）；缺 type 与 type 为 null 同样不合；不是字符串的 type 按未知取值报。"""
+    assert _rejected({"type": "bogus"}) == '事件的 type 取值未知，收到 "bogus"'
+    assert _rejected({"type": 5}) == "事件的 type 取值未知，收到 5"
+    assert _rejected({"type": ["step_done"]}) == "事件的 type 取值未知，收到数组"
+    assert _rejected({"scopeId": "s"}) == "事件缺少 type"
+    assert _rejected({"type": None, "scopeId": "s"}) == "事件缺少 type"
+
+
+# ---- 解析入口的四句固定句与文本预检（第 1 项）----
+
+
+def _line(etype: str = "scope_started", **extra: str) -> str:
+    """一行合法的事件文本，末尾追加按原样写进文本的键值对（extra 的值是 JSON 片段，不经序列化）。"""
+    base = json.dumps({"type": etype, "scopeId": "s"})[:-1]
+    return base + "".join(f', "{k}": {v}' for k, v in extra.items()) + "}"
+
+
+def _nested(levels: int) -> str:
+    """levels 层嵌套的数组文本。"""
+    return "[" * levels + "]" * levels
+
+
+def test_the_four_fixed_sentences_are_verbatim_and_hide_the_parser_text():
+    """四句固定句逐字（第 1 项）：不写事件类型与字段、不回显取值、不带解析器的报错文字；解码器与 JSON 解析器的原错误挂在
+    `__cause__` 上。"""
+    with pytest.raises(EventProtocolViolation) as not_utf8:
+        decode_event_line(b'{"type": "scope_started", "scopeId": "\xff"}\n')
+    assert str(not_utf8.value) == "事件行不是 UTF-8 文本" and isinstance(not_utf8.value.__cause__, UnicodeDecodeError)
+    with pytest.raises(EventProtocolViolation) as not_json:
+        event_from_line('{"type": "scope_started", "scopeId": "s"')
+    assert str(not_json.value) == "事件行不是 JSON" and isinstance(not_json.value.__cause__, json.JSONDecodeError)
+    assert _rejected(_line(x=_nested(32))) == "事件行的嵌套超过 32 层"
+    assert _rejected(_line(x="1" * 65)) == "事件行里有超过 64 个字符的数字"
+
+
+@pytest.mark.parametrize("line", [
+    "", " ", "\t\r", '{"type": "scope_started", "scopeId": "s"} x', '{"type": "scope_started", "scopeId": "s"}{}',
+    "\ufeff" + '{"type": "scope_started", "scopeId": "s"}', "\u00a0" + '{"type": "scope_started", "scopeId": "s"}',
+    "{'type': 'scope_started'}", '{"type": "scope_started", "scopeId": "s",}',
+], ids=["empty", "space", "tab-cr", "trailing-text", "two-values", "bom", "nbsp", "single-quotes", "trailing-comma"])
+def test_text_that_is_not_json_gets_the_fixed_sentence(line: str):
+    assert _rejected(line) == "事件行不是 JSON"
+
+
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity"])
+def test_non_json_literals_are_rejected_anywhere_on_the_line(literal: str):
+    """NaN、Infinity、-Infinity 不属 JSON：出现在认识的字段、不认识的键、被后一个重复键盖掉的值里，都是「不是 JSON」（看整行）。"""
+    known = '{"type": "session_closed", "scopeId": "s", "name": "n", "release": "confirmed", "observedS": %s}' % literal
+    assert _rejected(known) == "事件行不是 JSON"
+    assert _rejected(_line(extra=literal)) == "事件行不是 JSON"
+    overwritten = '{"type": "session_closed", "scopeId": "s", "name": "n", "release": "confirmed", "observedS": %s, "observedS": 1}'
+    assert _rejected(overwritten % literal) == "事件行不是 JSON"
+    assert _rejected(_line(extra="[1, {\"k\": %s}]" % literal)) == "事件行不是 JSON"
+
+
+def test_nesting_limit_counts_the_top_level_object_and_scans_the_whole_line():
+    """嵌套至多 32 层、顶层对象是第 1 层（第 1 项）：不认识的键与被盖掉的值同样计入；字符串里的括号不计，未闭合的字符串一直算到
+    行尾。两万层未闭合的括号同样以这一句拒绝，碰不到解析器的递归上限。"""
+    assert isinstance(event_from_line(_line(x=_nested(31))), ScopeStarted)  # 恰为 32 层
+    assert _rejected(_line(x=_nested(32))) == "事件行的嵌套超过 32 层"
+    overwritten = '{"type": "scope_started", "scopeId": %s, "scopeId": "s"}' % _nested(32)
+    assert _rejected(overwritten) == "事件行的嵌套超过 32 层"
+    assert _rejected("[" * 20000) == "事件行的嵌套超过 32 层"
+    assert isinstance(event_from_line(_line(x=json.dumps("[" * 100 + '\\"{' * 50))), ScopeStarted)  # 括号在字符串里
+    assert _rejected('{"type": "scope_started", "scopeId": "' + "[" * 100) == "事件行不是 JSON"  # 未闭合的字符串
+
+
+def test_device_nested_up_to_the_limit_is_accepted_whole():
+    """不透明对象里的嵌套同样计层：device 里嵌 30 层数组，连事件与 device 两层对象恰为 32 层，原样交出；再多一层即被拒。"""
+    opened = '{"type": "session_opened", "scopeId": "s", "sessionId": "arn:x", "name": "n", "origin": "created", "device": {"x": %s}}'
+    ev = event_from_line(opened % _nested(30))
+    assert isinstance(ev, SessionOpened) and ev.device == {"x": json.loads(_nested(30))}
+    assert _rejected(opened % _nested(31)) == "事件行的嵌套超过 32 层"
+
+
+def test_number_literal_limit_counts_the_minus_sign_and_scans_the_whole_line():
+    """数字字面量至多 64 个字符，负号计在内（第 1 项）：不认识的键里的同样计入。"""
+    assert isinstance(event_from_line(_line(x="-" + "1" * 63)), ScopeStarted)
+    assert _rejected(_line(x="-" + "1" * 64)) == "事件行里有超过 64 个字符的数字"
+    assert isinstance(event_from_line(_line(x="1." + "5" * 62)), ScopeStarted)
+    assert _rejected(_line(x="1." + "5" * 63)) == "事件行里有超过 64 个字符的数字"
+    assert isinstance(event_from_line(_line(x='"' + "9" * 500 + '"')), ScopeStarted)  # 字符串里的数字不计
+
+
+def test_precheck_reports_whichever_limit_comes_first_on_the_line():
+    """同一行里既有超深嵌套又有超长数字时，报排在前面的那一种；预检排在 JSON 解析之前，所以行里同时有 NaN 时也报预检的那一句。"""
+    deep, long_number = _nested(40), "1" * 70
+    assert _rejected(_line(a=deep, b=long_number)) == "事件行的嵌套超过 32 层"
+    assert _rejected(_line(a=long_number, b=deep)) == "事件行里有超过 64 个字符的数字"
+    assert _rejected(_line(a="NaN", b=long_number)) == "事件行里有超过 64 个字符的数字"
+
+
+def test_top_level_must_be_an_object():
+    for value, kind in (([], "数组"), ("x", "字符串"), (1, "数"), (1.5, "数"), (True, "布尔值"), (None, "null")):
+        assert _rejected(json.dumps(value)) == f"事件行的顶层须为对象，收到的是{kind}"
+
+
+# ---- 数值的有限性与范围（第 1 项）：按解码之后的值核，只看生效的值 ----
+
+_CLOSED = '{"type": "session_closed", "scopeId": "s", "name": "n", "release": "confirmed", "observedS": %s}'
+
+
+@pytest.mark.parametrize(("literal", "decoded"), [
+    ("9007199254740993.0", 2.0 ** 53),  # 解码之后等于 2 的 53 次方
+    ("-1e-400", 0.0),  # 解码之后是负零，按零算
+    ("9007199254740992", 2 ** 53),
+    ("0", 0),
+], ids=["rounds-to-2^53", "negative-zero", "2^53", "zero"])
+def test_numbers_are_checked_by_their_decoded_value(literal: str, decoded):
+    ev = event_from_line(_CLOSED % literal)
+    assert isinstance(ev, SessionClosed) and ev.observed_s == decoded
+
+
+def test_numbers_beyond_the_range_are_ordinary_violations_that_do_not_echo_infinity():
+    assert _rejected(_CLOSED % "1e400") == "session_closed 的 observedS 须为不超过 2 的 53 次方的非负有限数，收到非有限数"
+    assert _rejected(_CLOSED % "9007199254740994") == (
+        "session_closed 的 observedS 须为不超过 2 的 53 次方的非负有限数，收到 9007199254740994")
+    assert _rejected(_CLOSED % "1e308") == "session_closed 的 observedS 须为不超过 2 的 53 次方的非负有限数，收到 1e+308"
+
+
+def test_values_that_do_not_take_effect_are_not_range_checked():
+    """被后一个重复键盖掉的 1e400 与孤立代理码元、不认识的键里的 1e400 与孤立代理码元都不生效，只受看整行的那几项约束。"""
+    overwritten = '{"type": "session_closed", "scopeId": "s", "name": "n", "release": "confirmed", "observedS": 1e400, "observedS": 3}'
+    assert event_from_line(overwritten).observed_s == 3
+    assert event_from_line('{"type": "scope_started", "scopeId": "\\ud800", "scopeId": "s"}').scope_id == "s"
+    assert isinstance(event_from_line(_line(x="1e400", y='"\\ud800"', z='{"\\udc00": 1e400}')), ScopeStarted)
+    step = '{"type": "step_done", "scenarioId": "s:0", "stepIndex": 0, "status": "passed", "cost": {"zz": 1e400, "tokens": 1}}'
+    assert event_from_line(step).cost.tokens == 1  # 认识的对象里不认识的子键同样忽略
+
+
+# ---- 各项的两个方向（第 2 到 14 项）----
+
+_SCOPE_EVENTS = {
+    "scope_started": {"type": "scope_started"},
+    "scope_done": {"type": "scope_done"},
+    "session_opened": {"type": "session_opened", "name": "n", "origin": "attempted"},
+    "session_closed": {"type": "session_closed", "name": "n", "release": "confirmed"},
+}
+_SCENARIO_EVENTS = {
+    "scenario_started": {"type": "scenario_started"},
+    "step_started": {"type": "step_started", "stepIndex": 0},
+    "step_done": {"type": "step_done", "stepIndex": 0, "status": "passed"},
+    "step_skipped": {"type": "step_skipped", "stepIndex": 0},
+    "scenario_done": {"type": "scenario_done", "status": "passed"},
+}
+_STEP_EVENTS = {
+    "step_started": {"type": "step_started", "scenarioId": "s:0"},
+    "step_done": {"type": "step_done", "scenarioId": "s:0", "status": "passed"},
+    "step_skipped": {"type": "step_skipped", "scenarioId": "s:0"},
+}
+_NOT_NONEMPTY_TEXT = [("", '""'), (5, "5"), (["x"], "数组"), ({"x": 1}, "对象"), (True, "true")]
+
+
+@pytest.mark.parametrize("etype", sorted(_SCOPE_EVENTS))
+def test_scope_id_is_a_required_nonempty_string_that_is_only_checked(etype: str):
+    """第 2 项：四种事件的 scopeId 是必有的非空字符串；只核不用，取值原样交出。"""
+    base = _SCOPE_EVENTS[etype]
+    assert _ev({**base, "scopeId": "login"}).scope_id == "login"
+    assert _rejected(base) == f"{etype} 缺少 scopeId"
+    assert _rejected({**base, "scopeId": None}) == f"{etype} 缺少 scopeId"
+    for bad, echoed in _NOT_NONEMPTY_TEXT:
+        assert _rejected({**base, "scopeId": bad}) == f"{etype} 的 scopeId 须为非空字符串，{_received(echoed)}"
+
+
+def _received(echoed: str) -> str:
+    return f"收到 {echoed}" if echoed[0].isascii() else f"收到{echoed}"
+
+
+@pytest.mark.parametrize("etype", sorted(_SCENARIO_EVENTS))
+def test_scope_id_on_scenario_and_step_events_is_an_unknown_key(etype: str):
+    """第 2 项：scenario 与 step 事件不认识 scopeId，取什么值都按不认识的键忽略。"""
+    base = {**_SCENARIO_EVENTS[etype], "scenarioId": "s:0"}
+    assert _ev({**base, "scopeId": ["x"]}) == _ev(base)
+
+
+@pytest.mark.parametrize("etype", sorted(_SCENARIO_EVENTS))
+def test_scenario_id_is_a_required_nonempty_string(etype: str):
+    """第 3 项。"""
+    base = _SCENARIO_EVENTS[etype]
+    assert _ev({**base, "scenarioId": "features/a.feature:3"}).scenario_id == "features/a.feature:3"
+    assert _rejected(base) == f"{etype} 缺少 scenarioId"
+    assert _rejected({**base, "scenarioId": None}) == f"{etype} 缺少 scenarioId"
+    for bad, echoed in _NOT_NONEMPTY_TEXT:
+        assert _rejected({**base, "scenarioId": bad}) == f"{etype} 的 scenarioId 须为非空字符串，{_received(echoed)}"
+
+
+@pytest.mark.parametrize("etype", sorted(_STEP_EVENTS))
+def test_step_index_is_a_required_nonnegative_integer(etype: str):
+    """第 4 项：「整数」不含布尔，1.0 与 1e2 解出的是浮点数，不是整数；上限 2 的 53 次方。"""
+    base = _STEP_EVENTS[etype]
+    assert _ev({**base, "stepIndex": 0}).step_index == 0
+    assert _ev({**base, "stepIndex": 2 ** 53}).step_index == 2 ** 53
+    assert _rejected(base) == f"{etype} 缺少 stepIndex"
+    rule = f"{etype} 的 stepIndex 须为不超过 2 的 53 次方的非负整数"
+    for literal, echoed in (("-1", "-1"), ("true", "true"), ("1.0", "1.0"), ("1e2", "100.0"), ('"0"', '"0"'),
+                            (str(2 ** 53 + 1), str(2 ** 53 + 1))):
+        line = json.dumps(base)[:-1] + f', "stepIndex": {literal}}}'
+        assert _rejected(line) == f"{rule}，收到 {echoed}"
+
+
+_STEP = {"type": "step_done", "scenarioId": "s:0", "stepIndex": 0, "status": "passed"}
+
+
+def test_votes_range_of_its_own():
+    """第 5 项：votes 缺省或是对象；yes 与 total 是必有的非负整数，total 至少为 1，yes 不超过 total。不与 status 比较。"""
+    assert _ev(_STEP).votes is None and _ev({**_STEP, "votes": None}).votes is None
+    assert _ev({**_STEP, "votes": {"yes": 0, "total": 1}}).votes == Votes(yes=0, total=1)
+    assert _ev({**_STEP, "status": "failed", "votes": {"yes": 3, "total": 3}}).votes == Votes(yes=3, total=3)  # 不与判定比较
+    assert _rejected({**_STEP, "votes": "3/3"}) == 'step_done 的 votes 须为对象，收到 "3/3"'
+    assert _rejected({**_STEP, "votes": [3, 3]}) == "step_done 的 votes 须为对象，收到数组"
+    assert _rejected({**_STEP, "votes": {"yes": 1}}) == "step_done 缺少 votes.total"
+    assert _rejected({**_STEP, "votes": {"total": 1, "yes": None}}) == "step_done 缺少 votes.yes"
+    rule = "须为不超过 2 的 53 次方的非负整数"
+    assert _rejected({**_STEP, "votes": {"yes": -1, "total": 1}}) == f"step_done 的 votes.yes {rule}，收到 -1"
+    assert _rejected({**_STEP, "votes": {"yes": True, "total": 1}}) == f"step_done 的 votes.yes {rule}，收到 true"
+    assert _rejected({**_STEP, "votes": {"yes": 1.0, "total": 1}}) == f"step_done 的 votes.yes {rule}，收到 1.0"
+    assert _rejected({**_STEP, "votes": {"yes": 0, "total": 0}}) == "step_done 的 votes.total 须至少为 1，收到 0"
+    assert _rejected({**_STEP, "votes": {"yes": 4, "total": 3}}) == "step_done 的 votes.yes 须不超过 votes.total（3），收到 4"
+
+
+def test_cost_native_quantities():
+    """第 6 项：cost 缺省或是对象；tokens 缺省或是非负整数；time_worked_s 缺省或是非负有限数。"""
+    assert _ev(_STEP).cost is None
+    assert _ev({**_STEP, "cost": {}}).cost == Cost()
+    assert _ev({**_STEP, "cost": {"tokens": 0, "time_worked_s": 0}}).cost == Cost(tokens=0, time_worked_s=0)
+    assert _ev({**_STEP, "cost": {"tokens": 2 ** 53, "time_worked_s": 2.5}}).cost == Cost(tokens=2 ** 53, time_worked_s=2.5)
+    assert _rejected({**_STEP, "cost": "9.3"}) == 'step_done 的 cost 须为对象，收到 "9.3"'
+    int_rule = "step_done 的 cost.tokens 须为不超过 2 的 53 次方的非负整数"
+    for literal in ("-1", "1.5", "2.0", "true", '"1"', str(2 ** 53 + 1)):
+        line = json.dumps(_STEP)[:-1] + f', "cost": {{"tokens": {literal}}}}}'
+        assert _rejected(line) == f"{int_rule}，收到 {literal}"
+    num_rule = "step_done 的 cost.time_worked_s 须为不超过 2 的 53 次方的非负有限数"
+    for literal, echoed in (("-0.5", " -0.5"), ('"1"', ' "1"'), ("true", " true"), ("1e400", "非有限数")):
+        line = json.dumps(_STEP)[:-1] + f', "cost": {{"time_worked_s": {literal}}}}}'
+        assert _rejected(line) == f"{num_rule}，收到{echoed}"
+
+
+def test_error_type_and_message_are_strings_checked_before_redaction():
+    """第 7 项：errorType 与 message 各自缺省或是字符串（类别集保持开放）；message 先核、再脱敏。"""
+    assert _ev({**_STEP, "status": "error", "errorType": "brand_new_category"}).error_type == "brand_new_category"
+    assert _rejected({**_STEP, "errorType": 5}) == "step_done 的 errorType 须为字符串，收到 5"
+    assert _rejected({**_STEP, "message": 5}) == "step_done 的 message 须为字符串，收到 5"
+    assert _rejected({**_STEP, "message": ["m"]}) == "step_done 的 message 须为字符串，收到数组"
+
+
+@pytest.mark.parametrize("etype", ["step_done", "scenario_done", "scope_done"])
+def test_report_refs_shape(etype: str):
+    """第 8 项：reportRefs 缺省或是数组；每项是对象，kind 是非空字符串，ref 是字符串（不按 URI 拆），label 缺省或是字符串。位置带
+    下标。三级事件共用一张子表。"""
+    base = {"step_done": _STEP, "scenario_done": {"type": "scenario_done", "scenarioId": "s:0", "status": "passed"},
+            "scope_done": {"type": "scope_done", "scopeId": "s"}}[etype]
+    ok = [{"kind": "k", "ref": ""}, {"kind": "k", "ref": "file://[", "label": None}, {"kind": "k", "ref": "s3://b/a#b?c", "label": "L"}]
+    assert _ev({**base, "reportRefs": ok}).report_refs == (
+        ReportRef(kind="k", ref=""), ReportRef(kind="k", ref="file://["), ReportRef(kind="k", ref="s3://b/a#b?c", label="L"))
+    assert _ev({**base, "reportRefs": []}).report_refs == () == _ev({**base, "reportRefs": None}).report_refs
+    for bad, echoed in ((0, " 0"), ("", ' ""'), ({}, "对象"), (False, " false"), ("x", ' "x"')):
+        assert _rejected({**base, "reportRefs": bad}) == f"{etype} 的 reportRefs 须为数组，收到{echoed}"
+    assert _rejected({**base, "reportRefs": [ok[0], "x"]}) == f'{etype} 的 reportRefs[1] 须为对象，收到 "x"'
+    assert _rejected({**base, "reportRefs": [{}]}) == f"{etype} 缺少 reportRefs[0].kind"
+    assert _rejected({**base, "reportRefs": [{"kind": "k"}]}) == f"{etype} 缺少 reportRefs[0].ref"
+    assert _rejected({**base, "reportRefs": [ok[0], ok[1], {"kind": "", "ref": "r"}]}) == (
+        f'{etype} 的 reportRefs[2].kind 须为非空字符串，收到 ""')
+    assert _rejected({**base, "reportRefs": [{"kind": "k", "ref": 5}]}) == f"{etype} 的 reportRefs[0].ref 须为字符串，收到 5"
+    assert _rejected({**base, "reportRefs": [{"kind": "k", "ref": "r", "label": 5}]}) == (
+        f"{etype} 的 reportRefs[0].label 须为字符串，收到 5")
+
+
+_OPENED = {"type": "session_opened", "scopeId": "s", "sessionId": "arn:x", "name": "n", "origin": "created"}
+
+
+def test_device_is_an_opaque_object_whose_numbers_strings_and_key_names_are_checked():
+    """第 9 项：device 缺省或是对象，键与类型不核；其中的数值按第 1 项、字符串与键名按第 13 项核。位置只给到出问题的那一个键或下标。"""
+    nested = {"platform": "android", "extra": [1, {"deep": [2 ** 53, -(2 ** 53), "s", None, True, {"z": 0.5}]}]}
+    assert _ev({**_OPENED, "device": nested}).device == nested
+    assert _ev({**_OPENED, "device": {}}).device == {}
+    for bad, echoed in (("pixel", ' "pixel"'), ([1], "数组"), (0, " 0"), ("", ' ""')):
+        assert _rejected({**_OPENED, "device": bad}) == f"session_opened 的 device 须为对象，收到{echoed}"
+    rule = "须为绝对值不超过 2 的 53 次方的有限数"
+    line = json.dumps(_OPENED)[:-1] + ', "device": {"a": [1, {"b": 1e400}]}}'
+    assert _rejected(line) == f'session_opened 的 device 里 "b" 的值{rule}，收到非有限数'
+    assert _rejected({**_OPENED, "device": {"a": [0, 2 ** 53 + 1]}}) == f"session_opened 的 device 里下标 1 的值{rule}，收到 9007199254740993"
+    assert _rejected({**_OPENED, "device": {"model": "\ud800"}}) == (
+        'session_opened 的 device 里 "model" 的值须能按 UTF-8 编码，收到 "\\ud800"')
+    assert _rejected({**_OPENED, "device": {"ok": {"\udc00": 1}}}) == 'session_opened 的 device 里的键名须能按 UTF-8 编码，收到 "\\udc00"'
+
+
+_CLOSED_BASE = {"type": "session_closed", "scopeId": "s", "sessionId": "arn:x", "name": "n", "release": "confirmed"}
+
+
+def test_session_closed_observed_s_and_provider_minutes():
+    """第 10 项：observedS 缺省或是有限的非负数（null 保持 None、不改成 0）；providerMinutes 缺省或是不透明对象。"""
+    assert _ev(_CLOSED_BASE).observed_s is None and _ev({**_CLOSED_BASE, "observedS": None}).observed_s is None
+    assert _ev({**_CLOSED_BASE, "observedS": 0}).observed_s == 0
+    assert _ev({**_CLOSED_BASE, "observedS": 612.4}).observed_s == 612.4
+    rule = "session_closed 的 observedS 须为不超过 2 的 53 次方的非负有限数"
+    for bad, echoed in ((-1, " -1"), (1e308, " 1e+308"), ("12", ' "12"'), (True, " true"), ([1], "数组")):
+        assert _rejected({**_CLOSED_BASE, "observedS": bad}) == f"{rule}，收到{echoed}"
+    minutes = {"total": 11, "metered": 11, "unmetered": 0}
+    assert _ev({**_CLOSED_BASE, "providerMinutes": minutes}).provider_minutes == minutes
+    for bad, echoed in (("5", ' "5"'), ([1], "数组")):
+        assert _rejected({**_CLOSED_BASE, "providerMinutes": bad}) == f"session_closed 的 providerMinutes 须为对象，收到{echoed}"
+    line = json.dumps(_CLOSED_BASE)[:-1] + ', "providerMinutes": {"total": 1e400}}'
+    assert _rejected(line) == 'session_closed 的 providerMinutes 里 "total" 的值须为绝对值不超过 2 的 53 次方的有限数，收到非有限数'
+
+
+def test_closed_sets_and_session_names():
+    """第 11 项里的封闭集合与会话名：origin、release 的新值拒绝；name 是必有的非空字符串。"""
+    assert _rejected({**_OPENED, "origin": "pending"}) == (
+        'session_opened 的 origin 须为 "created"、"discovered" 或 "attempted"，收到 "pending"')
+    assert _rejected({**_CLOSED_BASE, "release": "stopped"}) == 'session_closed 的 release 须为 "confirmed" 或 "unconfirmed"，收到 "stopped"'
+    for base, etype in ((_OPENED, "session_opened"), (_CLOSED_BASE, "session_closed")):
+        without = {k: v for k, v in base.items() if k != "name"}
+        assert _rejected(without) == f"{etype} 缺少 name"
+        assert _rejected({**base, "name": ""}) == f'{etype} 的 name 须为非空字符串，收到 ""'
+
+
+_SCOPE_DONE = {"type": "scope_done", "scopeId": "s", "sessionId": "x"}
+_SCOPE_ERROR = {"status": "error", "errorType": "precheck_failed", "message": "m"}
+
+
+def test_scope_done_error_fields_come_and_go_together_by_the_absent_rule():
+    """第 11 项：三项要么都缺省、要么都给出；「缺省」是键不在或值为 null，所以三项都写 null、只写一个 status: null，以及两种写法
+    混用，都等于普通的 scope_done。只给出一部分即违约；status 只取 error，errorType 是非空字符串，message 是字符串。"""
+    plain = _ev(_SCOPE_DONE)
+    assert isinstance(plain, ScopeDone) and (plain.status, plain.error_type, plain.message) == (None, None, None)
+    assert _ev({**_SCOPE_DONE, "status": None, "errorType": None, "message": None}) == plain
+    assert _ev({**_SCOPE_DONE, "status": None}) == plain
+    assert _ev({**_SCOPE_DONE, "errorType": None}) == plain
+    failed = _ev({**_SCOPE_DONE, **_SCOPE_ERROR})
+    assert (failed.status, failed.error_type, failed.message) == (Status.ERROR, "precheck_failed", "m")
+    sentence = "scope_done 的 status、errorType、message 须同时给出或同时缺省，只给出了 "
+    for partial, given in (({"status": "error"}, "status"), ({"message": "m"}, "message"),
+                           ({"status": "error", "errorType": "x"}, "status、errorType"),
+                           ({"status": "error", "errorType": "x", "message": None}, "status、errorType"),
+                           ({"errorType": "x", "message": "m", "status": None}, "errorType、message")):
+        assert _rejected({**_SCOPE_DONE, **partial}) == sentence + given
+    assert _rejected({**_SCOPE_DONE, **_SCOPE_ERROR, "status": "passed"}) == 'scope_done 的 status 须为 "error"，收到 "passed"'
+    assert _rejected({**_SCOPE_DONE, **_SCOPE_ERROR, "errorType": ""}) == 'scope_done 的 errorType 须为非空字符串，收到 ""'
+    assert _rejected({**_SCOPE_DONE, **_SCOPE_ERROR, "errorType": 7}) == "scope_done 的 errorType 须为非空字符串，收到 7"
+    assert _rejected({**_SCOPE_DONE, **_SCOPE_ERROR, "message": 5}) == "scope_done 的 message 须为字符串，收到 5"
+
+
+def test_session_opened_origin_and_session_id_are_checked_together():
+    """第 12 项：attempted 的 sessionId 须缺省；created 与 discovered 须带 sessionId（非空字符串）。"""
+    attempted = {"type": "session_opened", "scopeId": "s", "name": "n", "origin": "attempted"}
+    assert _ev(attempted).session_id is None and _ev({**attempted, "sessionId": None}) == _ev(attempted)
+    assert _rejected({**attempted, "sessionId": "arn:x"}) == 'session_opened 的 origin 为 "attempted" 时 sessionId 须缺省，收到 "arn:x"'
+    for origin in ("created", "discovered"):
+        assert _ev({**attempted, "origin": origin, "sessionId": "arn:x"}).session_id == "arn:x"
+        assert _rejected({**attempted, "origin": origin}) == f'session_opened 的 origin 为 "{origin}" 时缺少 sessionId'
+        assert _rejected({**attempted, "origin": origin, "sessionId": None}) == f'session_opened 的 origin 为 "{origin}" 时缺少 sessionId'
+
+
+@pytest.mark.parametrize(("event", "where"), [
+    ({"type": "scope_started", "scopeId": "\ud800"}, "scopeId"),
+    ({"type": "scenario_started", "scenarioId": "a\udfffb"}, "scenarioId"),
+    ({**_STEP, "message": "x\ud800"}, "message"),
+    ({**_STEP, "errorType": "\udc00"}, "errorType"),
+    ({**_STEP, "reportRefs": [{"kind": "\ud800", "ref": "r"}]}, "reportRefs[0].kind"),
+    ({**_STEP, "reportRefs": [{"kind": "k", "ref": "file:///\ud800"}]}, "reportRefs[0].ref"),
+    ({**_STEP, "reportRefs": [{"kind": "k", "ref": "r", "label": "\ud800"}]}, "reportRefs[0].label"),
+    ({**_CLOSED_BASE, "name": "\ud800"}, "name"),
+    ({**_CLOSED_BASE, "sessionId": "\ud800"}, "sessionId"),
+], ids=lambda v: v if isinstance(v, str) else None)
+def test_strings_in_known_fields_must_be_encodable(event: dict, where: str):
+    """第 13 项：认识的键里的字符串都要能按 UTF-8 编码，不含孤立的代理码元；回显时写成 \\uXXXX。"""
+    sentence = _rejected(event)
+    assert sentence.startswith(f"{event['type']} 的 {where} 须能按 UTF-8 编码，收到 ")
+    assert sentence.isascii() or sentence.split("收到 ", 1)[1].isascii()
+
+
+# ---- sessionId 四处同一个取值范围（第 14 项；ADR 0024「字段语义」节 sessionId 条的「长度上限」）----
+# session_opened 取 created：它必带 sessionId；null 与缺键的那一例改用 attempted（第 12 项）
+_SESSION_ID_EVENTS = {
+    "session_opened": {"type": "session_opened", "scopeId": "s", "name": "n", "origin": "created"},
+    "session_closed": {"type": "session_closed", "scopeId": "s", "name": "n", "release": "confirmed"},
+    "scope_started": {"type": "scope_started", "scopeId": "s"},
+    "scope_done": {"type": "scope_done", "scopeId": "s"},
+}
+
+
+def _sid(total: int, unit: str = "a") -> str:
+    """恰为 total 字节（按 UTF-8 计）的会话标识；unit 为多字节字符时用 ASCII 补足余数。"""
+    width = len(unit.encode("utf-8"))
+    sid = unit * (total // width) + "a" * (total % width)
+    assert len(sid.encode("utf-8")) == total
+    return sid
+
+
+@pytest.mark.parametrize("event_type", sorted(_SESSION_ID_EVENTS))
+@pytest.mark.parametrize("unit", ["a", "会"], ids=["ascii", "cjk"])
+def test_session_id_of_255_bytes_passes_on_all_four_events(event_type: str, unit: str):
+    sid = _sid(255, unit)
+    ev = _ev({**_SESSION_ID_EVENTS[event_type], "sessionId": sid})
+    assert ev.session_id == sid  # 原样，不截断
+
+
+@pytest.mark.parametrize("event_type", sorted(_SESSION_ID_EVENTS))
+@pytest.mark.parametrize("unit", ["a", "会"], ids=["ascii", "cjk"])
+def test_session_id_over_255_bytes_is_a_protocol_violation(event_type: str, unit: str):
+    """按 UTF-8 字节数判：256 字节即被拒（汉字的那一例只有 86 个字符），session_closed 同样核（同一个字段各处同一条）。"""
+    assert _rejected({**_SESSION_ID_EVENTS[event_type], "sessionId": _sid(256, unit)}) == (
+        f"{event_type} 的 sessionId 须至多 255 字节（按 UTF-8 计），收到 256 字节")
+
+
+@pytest.mark.parametrize("event_type", sorted(_SESSION_ID_EVENTS))
+@pytest.mark.parametrize(("bad", "echoed"), [("", ' ""'), (7, " 7"), (1.5, " 1.5"), (True, " true"), (["x"], "数组"),
+                                             ({"id": "x"}, "对象")],
+                         ids=["empty", "int", "float", "bool", "list", "dict"])
+def test_session_id_of_another_type_or_empty_is_a_protocol_violation(event_type: str, bad, echoed: str):
+    """空串在四处都不合（第 14 项）：空串在 scope_started 上曾让前台把会话标识写成空串、后台写成 null。"""
+    assert _rejected({**_SESSION_ID_EVENTS[event_type], "sessionId": bad}) == (
+        f"{event_type} 的 sessionId 须为非空字符串，收到{echoed}")
+
+
+@pytest.mark.parametrize("event_type", sorted(_SESSION_ID_EVENTS))
+def test_session_id_null_or_absent_passes(event_type: str):
+    base = {**_SESSION_ID_EVENTS[event_type], **({"origin": "attempted"} if event_type == "session_opened" else {})}
+    assert _ev({**base, "sessionId": None}).session_id is None
+    assert _ev(base).session_id is None
+
+
+# ---- 违约句里的回显（「不合时」一段）：先脱敏、再截断、再转写成只含 ASCII 的 JSON 字面量；逐字的预期供跨解释器版本比对 ----
+
+_SCENARIO_DONE = {"type": "scenario_done", "scenarioId": "s:0"}
+_STATUS_RULE = 'scenario_done 的 status 须为 "passed"、"failed" 或 "error"，收到 '
+
+
+def test_echo_of_a_long_value_is_bounded_and_reports_the_length():
+    sentence = _rejected({**_SCENARIO_DONE, "status": "字" * 100_000})
+    assert sentence == _STATUS_RULE + '"' + "\\u5b57" * 40 + '"（共 100000 个字符）'
+
+
+@pytest.mark.parametrize(("value", "echoed"), [
+    ("https://h/x?gherkai_tunnel_token=T0KEN", '"https://h/x?gherkai_tunnel_token=***"'),
+    ("https://user:pa55@h.example/", '"https://***@h.example/"'),
+    ("wss://h/remote-endpoint/S3CRET/wd", '"wss://h/remote-endpoint/***/wd"'),
+    # 令牌跨过第 40 个字符：先截断就会截在凭据中间、脱敏规则认不出它；报出的长度是脱敏之后的（原文 68 个字符）
+    ("x" * 30 + "?gherkai_tunnel_token=0123456789ABCDEF", '"' + "x" * 30 + '?gherkai_t"（共 55 个字符）'),
+], ids=["query-token", "userinfo", "endpoint-token", "token-across-the-cut"])
+def test_echo_redacts_before_truncating(value: str, echoed: str):
+    sentence = _rejected({**_SCENARIO_DONE, "status": value})
+    assert sentence == _STATUS_RULE + echoed
+    assert "T0KEN" not in sentence and "pa55" not in sentence and "S3CRET" not in sentence and "0123" not in sentence
+
+
+def test_echo_of_scalars_containers_and_non_ascii_is_ascii_and_version_independent():
+    assert _rejected({**_SCENARIO_DONE, "status": {"passed": True}}) == _STATUS_RULE[:-1] + "对象"
+    assert _rejected({**_SCENARIO_DONE, "status": ["passed"]}) == _STATUS_RULE[:-1] + "数组"
+    assert _rejected({**_SCENARIO_DONE, "status": False}) == _STATUS_RULE + "false"
+    assert _rejected({**_SCENARIO_DONE, "status": 2.5}) == _STATUS_RULE + "2.5"
+    assert _rejected({**_SCENARIO_DONE, "status": "\U0001fae9"}) == _STATUS_RULE + '"\\ud83e\\udee9"'  # 3.13 与 3.14 的表示法不同
+    assert _rejected({**_SCENARIO_DONE, "status": "\ud800"}) == _STATUS_RULE + '"\\ud800"'
+    line = json.dumps(_SCENARIO_DONE)[:-1] + ', "status": ' + "1" * 64 + "}"
+    assert _rejected(line) == _STATUS_RULE + "1" * 40 + "（共 64 个字符）"
+
+
+# ---- 「缺省」的两种写法（ADR 0024「事件的读法」条）：按字段表生成，键不在与值为 null 结论相同 ----
+
+# 每种事件只带必有键的最小合法写法（session_opened 取 attempted：它的 sessionId 须缺省）
+_MINIMAL = {
+    "scope_started": {"type": "scope_started", "scopeId": "s"},
+    "scenario_started": {"type": "scenario_started", "scenarioId": "s:0"},
+    "step_started": {"type": "step_started", "scenarioId": "s:0", "stepIndex": 0},
+    "step_done": _STEP,
+    "step_skipped": {"type": "step_skipped", "scenarioId": "s:0", "stepIndex": 0},
+    "scenario_done": {"type": "scenario_done", "scenarioId": "s:0", "status": "passed"},
+    "scope_done": {"type": "scope_done", "scopeId": "s"},
+    "session_opened": {"type": "session_opened", "scopeId": "s", "name": "n", "origin": "attempted"},
+    "session_closed": {"type": "session_closed", "scopeId": "s", "name": "n", "release": "unconfirmed"},
+}
+# 每种事件把可缺的键都给出的写法；与官方样本合起来覆盖字段表里的每一条路径
+_REF = {"kind": "evidence", "ref": "file:///tmp/e.json", "label": "evidence"}
+_MAXIMAL = {
+    **_MINIMAL,
+    "scope_started": {"type": "scope_started", "scopeId": "s", "sessionId": "sid"},
+    "step_done": {**_STEP, "status": "failed", "votes": {"yes": 1, "total": 3}, "cost": {"tokens": 5, "time_worked_s": 1.5},
+                  "errorType": "assertion_failed", "message": "m", "reportRefs": [_REF]},
+    "scenario_done": {"type": "scenario_done", "scenarioId": "s:0", "status": "failed", "reportRefs": [_REF]},
+    "scope_done": {"type": "scope_done", "scopeId": "s", "sessionId": "sid", "reportRefs": [_REF], **_SCOPE_ERROR},
+    "session_opened": {**_OPENED, "device": {"platform": "android", "model": "m", "osVersion": "15", "unit": None}},
+    "session_closed": {**_CLOSED_BASE, "observedS": 1.5, "providerMinutes": {"total": 1}},
+}
+
+_FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "official_worker_events.json").read_text(encoding="utf-8"))
+_OFFICIAL_LINES = [(f"{seq['name']}#{i}", entry["line"])
+                   for seq in _FIXTURE["sequences"] for i, entry in enumerate(seq["lines"])]
+
+
+def test_the_sample_tables_cover_every_event_type_in_the_field_table():
+    assert set(_MINIMAL) == set(_MAXIMAL) == set(EVENT_SPECS)
+    assert {json.loads(line)["type"] for _name, line in _OFFICIAL_LINES} == set(EVENT_SPECS)
+
+
+def _optional_paths(etype: str, event: dict) -> list[tuple]:
+    """按字段表找出 event 里给出了值的可缺字段的位置：键的路径，数组的一项以下标表示。"""
+    out: list[tuple] = []
+
+    def walk(fields, obj: dict, path: tuple) -> None:
+        for spec in fields:
+            value = obj.get(spec.key)
+            if value is None:
+                continue
+            if not spec.required:
+                out.append(path + (spec.key,))
+            if spec.shape == "object" and isinstance(value, dict):
+                walk(spec.fields, value, path + (spec.key,))
+            elif spec.shape == "array" and isinstance(value, list):
+                for i, item in enumerate(value):
+                    if isinstance(item, dict):
+                        walk(spec.fields, item, path + (spec.key, i))
+
+    walk(EVENT_SPECS[etype].fields, event, ())
+    return out
+
+
+def _variant(event: dict, path: tuple, *, drop: bool) -> dict:
+    out = copy.deepcopy(event)
+    holder = out
+    for step in path[:-1]:
+        holder = holder[step]
+    if drop:
+        del holder[path[-1]]
+    else:
+        holder[path[-1]] = None
+    return out
+
+
+def _outcome(event: dict):
+    try:
+        return "accepted", _ev(event)
+    except EventProtocolViolation as e:
+        return "rejected", str(e)
+
+
+_BASES = [(f"maximal-{t}", json.dumps(e)) for t, e in sorted(_MAXIMAL.items())] + _OFFICIAL_LINES
+
+
+@pytest.mark.parametrize("line", [line for _name, line in _BASES], ids=[name for name, _line in _BASES])
+def test_absent_and_null_agree_for_every_optional_field(line: str):
+    """每个给出了值的可缺字段，删掉这个键与写成 null 结论相同：都接受时解析结果相等，都拒绝时是同一句（同进同出的一组里只删一项、
+    created 的开启事件删掉 sessionId 一类，两种写法同样被拒）。"""
+    event = json.loads(line)
+    paths = _optional_paths(event["type"], event)
+    for path in paths:
+        assert _outcome(_variant(event, path, drop=True)) == _outcome(_variant(event, path, drop=False)), path
+
+
+@pytest.mark.parametrize("etype", sorted(_MINIMAL))
+def test_every_optional_field_may_be_omitted_or_null(etype: str):
+    """应当接受的一方：在最小写法上，字段表里每个可缺的键写成 null，与不写这个键得到相等的事件；带子表的对象与数组，子表里每个
+    可缺的子键同样如此。"""
+    base = _MINIMAL[etype]
+    plain = _ev(base)
+    for spec in EVENT_SPECS[etype].fields:
+        if spec.required:
+            continue
+        assert _ev({**base, spec.key: None}) == plain, spec.key
+        if spec.shape in ("object", "array"):
+            required = {sub.key: _MAXIMAL_SUB[(spec.key, sub.key)] for sub in spec.fields if sub.required}
+            whole = required if spec.shape == "object" else [required]
+            for sub in spec.fields:
+                if sub.required:
+                    continue
+                with_null = {**required, sub.key: None}
+                assert _ev({**base, spec.key: with_null if spec.shape == "object" else [with_null]}) == (
+                    _ev({**base, spec.key: whole})), f"{spec.key}.{sub.key}"
+
+
+# 子表里必有子键的一个合法取值（上一个用例组装带子表的对象时用）
+_MAXIMAL_SUB = {("votes", "yes"): 1, ("votes", "total"): 1, ("reportRefs", "kind"): "k", ("reportRefs", "ref"): "r"}
+
+
+def test_scope_done_error_group_omitted_or_null_in_any_mix_is_plain():
+    """同进同出的一组整组省掉、整组写 null、两种写法混用，都等于普通的 scope_done。"""
+    plain = _ev(_SCOPE_DONE)
+    for mix in ({"status": None, "errorType": None, "message": None}, {"status": None}, {"errorType": None, "message": None},
+                {"message": None}):
+        assert _ev({**_SCOPE_DONE, **mix}) == plain
+
+
+# ---- 官方 worker 写出的事件（应当接受的一方）----
+
+
+@pytest.mark.parametrize("line", [line for _name, line in _OFFICIAL_LINES], ids=[name for name, _line in _OFFICIAL_LINES])
+def test_every_official_worker_sample_is_accepted(line: str):
+    """两个官方 worker 各个分支写出的事件行（core/tests/fixtures/official_worker_events.json，每条注明出自哪个 emit 点）全部过得了
+    协议核对：任一条被拒即是核对收得过紧，或 worker 的写法变了而样本没有跟上。"""
+    event_from_line(line)
+
+
+def test_official_samples_cover_the_session_origins_and_releases():
+    events = [event_from_line(line) for _name, line in _OFFICIAL_LINES]
+    assert {e.origin for e in events if isinstance(e, SessionOpened)} == {"created", "discovered", "attempted"}
+    assert {e.release for e in events if isinstance(e, SessionClosed)} == {"confirmed", "unconfirmed"}
+    assert any(isinstance(e, ScopeDone) and e.scope_id == "unknown" and e.error_type == "precheck_failed" for e in events)
+
+
+# ---- 解析只取字段表里的键 ----
+
+
+class _ReadRecorder(dict):
+    """记下解析经 get、[] 与 in 读过哪些键（路径以「.」连接，数组的项写成 []）；迭代不算读。嵌套的对象与数组里的对象一并包住。"""
+
+    def __init__(self, data: dict, prefix: str, reads: set[str]) -> None:
+        super().__init__({k: _record(v, f"{prefix}{k}", reads) for k, v in data.items()})
+        self._prefix, self._reads = prefix, reads
+
+    def get(self, key, default=None):
+        self._reads.add(self._prefix + key)
+        return super().get(key, default)
+
+    def __getitem__(self, key):
+        self._reads.add(self._prefix + key)
+        return super().__getitem__(key)
+
+    def __contains__(self, key):
+        self._reads.add(self._prefix + key)
+        return super().__contains__(key)
+
+
+def _record(value, path: str, reads: set[str]):
+    """把 value（位于 path）包成记读的对象；顶层的 path 是空串。"""
+    if isinstance(value, dict):
+        return _ReadRecorder(value, f"{path}." if path else "", reads)
+    if isinstance(value, list):
+        return [_record(v, f"{path}[]", reads) for v in value]
+    return value
+
+
+def _table_paths() -> dict[str, set[str]]:
+    """字段表里每种事件认识的键的路径；不透明对象只到它自己的键。"""
+    out: dict[str, set[str]] = {}
+    for etype, spec in EVENT_SPECS.items():
+        paths = {"type"}
+        for f in spec.fields:
+            paths.add(f.key)
+            prefix = f"{f.key}." if f.shape == "object" else f"{f.key}[]."
+            paths.update(prefix + sub.key for sub in f.fields)
+        out[etype] = paths
+    return out
+
+
+def test_parsing_reads_only_the_keys_in_the_field_table():
+    """解析只取各事件类型认识的键（ADR 0024「事件的读法」条）：用记下读键的对象包住解码之后的值，解析读过的路径都在字段表里；
+    样本合起来读遍字段表的每一条路径，表里没有用不到的条目。不透明对象的内部只遍历、不按键取。"""
+    table = _table_paths()
+    union: dict[str, set[str]] = {t: set() for t in table}
+    for _name, line in _BASES:
+        reads: set[str] = set()
+        value = json.loads(line)
+        value["zz_unknown"] = {"deep": 1}
+        _event_from_value(_record(value, "", reads))
+        etype = value["type"]
+        assert reads <= table[etype], reads - table[etype]
+        union[etype] |= reads
+    assert union == table
 
 
 # ---- 退出码约定（out-of-band 协议通道，ADR 0024「退出码约定」/ 0028）----
@@ -324,57 +992,3 @@ def test_raise_for_worker_exit_label_names_the_transport_field():
     assert not isinstance(sub.value, WorkerNetworkError)  # 非 80 不进 network_error 分类
     with pytest.raises(RuntimeError, match=r"exitCode=137\b"):
         raise_for_worker_exit(137, code_label="exitCode")
-
-
-# ---- sessionId 的类型与长度（ADR 0024「字段语义」节 sessionId 条的「长度上限」）----
-# 进运行态的三处：session_opened、scope_started、scope_done；session_closed 的 sessionId 只作配对键，不核
-_SESSION_ID_EVENTS = {
-    "session_opened": {"type": "session_opened", "scopeId": "s", "name": "n", "origin": "created"},
-    "scope_started": {"type": "scope_started", "scopeId": "s"},
-    "scope_done": {"type": "scope_done", "scopeId": "s"},
-}
-
-
-def _sid(total: int, unit: str = "a") -> str:
-    """恰为 total 字节（按 UTF-8 计）的会话标识；unit 为多字节字符时用 ASCII 补足余数。"""
-    width = len(unit.encode("utf-8"))
-    sid = unit * (total // width) + "a" * (total % width)
-    assert len(sid.encode("utf-8")) == total
-    return sid
-
-
-@pytest.mark.parametrize("event_type", sorted(_SESSION_ID_EVENTS))
-@pytest.mark.parametrize("unit", ["a", "会"], ids=["ascii", "cjk"])
-def test_session_id_of_255_bytes_passes_on_the_three_state_bearing_events(event_type: str, unit: str):
-    sid = _sid(255, unit)
-    ev = event_from_json({**_SESSION_ID_EVENTS[event_type], "sessionId": sid})
-    assert ev.session_id == sid  # 原样，不截断
-
-
-@pytest.mark.parametrize("event_type", sorted(_SESSION_ID_EVENTS))
-@pytest.mark.parametrize("unit", ["a", "会"], ids=["ascii", "cjk"])
-def test_session_id_over_255_bytes_is_a_protocol_violation(event_type: str, unit: str):
-    """按 UTF-8 字节数判：256 字节即被拒（汉字的那一例只有 86 个字符），与别的字段违约同一出口。"""
-    sid = _sid(256, unit)
-    with pytest.raises(ValueError, match=rf"{event_type} 的 sessionId 有 256 字节.*不符合 worker↔core 协议"):
-        event_from_json({**_SESSION_ID_EVENTS[event_type], "sessionId": sid})
-
-
-@pytest.mark.parametrize("event_type", sorted(_SESSION_ID_EVENTS))
-@pytest.mark.parametrize("bad", [7, 1.5, True, ["x"], {"id": "x"}], ids=["int", "float", "bool", "list", "dict"])
-def test_session_id_of_another_type_is_a_protocol_violation(event_type: str, bad):
-    with pytest.raises(ValueError, match=rf"{event_type} 的 sessionId 须为字符串或 null.*不符合 worker↔core 协议"):
-        event_from_json({**_SESSION_ID_EVENTS[event_type], "sessionId": bad})
-
-
-@pytest.mark.parametrize("event_type", sorted(_SESSION_ID_EVENTS))
-def test_session_id_null_or_absent_passes(event_type: str):
-    assert event_from_json({**_SESSION_ID_EVENTS[event_type], "sessionId": None}).session_id is None
-    assert event_from_json(dict(_SESSION_ID_EVENTS[event_type])).session_id is None
-
-
-def test_session_closed_session_id_is_not_checked():
-    """session_closed 的 sessionId 只作配对键、不进运行态：超过 255 字节照常解析。"""
-    base = {"type": "session_closed", "scopeId": "s", "name": "n", "release": "confirmed"}
-    long_sid = _sid(300)
-    assert event_from_json({**base, "sessionId": long_sid}).session_id == long_sid

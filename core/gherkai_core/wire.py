@@ -4,20 +4,30 @@ core 把 Job 序列化成 JSON 喂 worker stdin；worker 逐行吐 ADR 0024 事�
 EVENTS_FD 传给 worker；非 stdout——stdout 留给引擎 SDK 噪声，ADR 0024 三通道分离），
 core 读行反序列化成 model.Event。这是两端（core 子进程 adapter + 语言无关的 worker）共用的形状约定。
 
+事件行的解析与协议核对只在这里一处（`decode_event_line` 与 `event_from_line`，ADR 0024「事件的读法」条）：三种执行方式共用，
+输入只有一行事件文本、不带 job 定义，违约只抛 `errors.EventProtocolViolation`；各事件类型认识的字段是一张声明式的表
+（`EVENT_SPECS`），分派、核对次序与字段变异护栏都读它。
+
 事件行之外，协议还有一条 **out-of-band 通道：worker 退出码**（桌面 worker 建连失败发生在 scope_started 之前、
 不发 scope_done，事件通道上至多有会话事件、没有能承载失败原因的判定事件，ADR 0024「退出码约定」/ 0028）——
 故 `EX_WORKER_NETWORK` 与「退出码 → 异常」的翻译也归这里，各 Engine adapter 只负责把自己传输里的码取出来交给它
 （见文件末段）。
 
-设计：dataclass ↔ plain dict ↔ JSON。事件按 "type" 字段分派回正确的 Event 子类。
+设计：Job 经手写映射写成 JSON；事件按 "type" 字段分派、按字段表取值回正确的 Event 子类。
 保持手写映射（不靠 dataclasses.asdict 自动），因为 wire 形状是跨语言契约——
 worker 可能是 Python 或 Node，两端都按这里的 JSON 形状实现，必须显式、稳定。
 """
 from __future__ import annotations
 
 import json
+import math
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Literal
 
-from gherkai_core.errors import WorkerExitError, WorkerNetworkError
+from gherkai_core.errors import EventProtocolViolation, WorkerExitError, WorkerNetworkError
 from gherkai_core.redact import redact_secrets
 from gherkai_core.model import (
     Cost,
@@ -126,159 +136,494 @@ def job_to_line(job: Job) -> str:
 
 
 # ============================================================================
-# worker → core：Event 反序列化
+# worker → core：事件行的解析与协议核对（ADR 0024「事件的读法」条）
 # ============================================================================
+#
+# 解析只有一处：本机前台的子进程读端先经 decode_event_line 把读到的字节解码，再与本机后台、云端两个读端一样调 event_from_line。
+# 输入只有一行事件文本，不带 job 定义。核对的次序固定，同一行在三种执行方式里因此得出同一句违约说明：
+#   1. 解码（只有读字节的子进程读端有这一步）：不是 UTF-8 文本即不合；
+#   2. 文本预检（_precheck_text）：看整行，含不认识的键与被后一个重复键盖掉的值，嵌套层数与数字字面量的长度先遇到哪一种就报哪一种；
+#   3. JSON 解析：NaN、Infinity、-Infinity 三个字面量出现在任何位置都按「不是 JSON」拒绝；
+#   4. 顶层是对象，type 取值已知；
+#   5. 按 EVENT_SPECS 里这种事件的字段表逐个核认识的键：每个字段先核类型，再核能否按 UTF-8 编码与数值范围，再核取值范围；
+#      不认识的键（含 votes、cost、reportRefs 各项里不认识的子键）忽略、不遍历，只受第 2、3 步约束；
+#   6. 字段关系（各事件类型的 relations，现有两处：scope_done 的三项同进同出，session_opened 的 origin 与 sessionId）。
+# 「缺省」指键不在或值为 null，对所有可缺的字段成立，两种写法结论相同。全部违约只抛 errors.EventProtocolViolation。
 
+# 嵌套层数与数字字面量长度的上限（第 1 项）：远低于受支持的解释器里 JSON 解析器自身的上限（递归深度、整数的位数），解析器自身的
+# 上限因此碰不到，同一行在不同版本的解释器上得出同一个结论。层数从顶层对象算起，顶层对象是第 1 层。
+MAX_EVENT_NESTING = 32
+MAX_NUMBER_LITERAL_CHARS = 64
+# 数值的绝对值上限（第 1 项）：双精度浮点数能逐个精确表示的整数到此为止；按解码之后的值核，只看生效的值
+_MAX_MAGNITUDE = 2 ** 53
+# 违约句里回显一个取值或键名时至多给出的字符数（「不合时」一段），超出的部分不回显、只报原长度
+ECHO_MAX_CHARS = 40
 
-def _cost_from_json(d: dict | None) -> Cost | None:
-    if d is None:
-        return None
-    # 只认 engine 报的原生量（平铺、各 optional，ADR 0024）：tokens / time_worked_s，无折算美元
-    return Cost(
-        tokens=d.get("tokens"),
-        time_worked_s=d.get("time_worked_s"),
-    )
-
-
-def _votes_from_json(d: dict | None) -> Votes | None:
-    if d is None:
-        return None
-    return Votes(yes=d["yes"], total=d["total"])
-
-
-def _report_refs_from_json(items: list | None) -> tuple[ReportRef, ...]:
-    if not items:
-        return ()
-    # 不透明搬运（ADR 0027）：原样读 kind/ref/label，不校验 kind 值、不解释 ref。
-    # ref 包成 ResourceUri 仅为命名意图（worker 报的 file://…/s3://… 指针），运行时仍是该字符串。
-    return tuple(
-        ReportRef(kind=r["kind"], ref=ResourceUri(r["ref"]), label=r.get("label"))
-        for r in items
-    )
-
-
-# step_done / scenario_done 的判定只许三态（ADR 0024「status 三态」、0031 决定四）：skipped / aborted / pending / running 是
-# core 内态，由 core 本地赋、不经 wire（scope 内短路另走独立的 step_skipped 事件）。
-_WIRE_STATUSES = ("passed", "failed", "error")
-
-
-# 会话标识的长度上限（ADR 0024「字段语义」节 sessionId 条的「长度上限」）：session_opened、scope_started、scope_done 三处的
-# sessionId 至多这么多字节（按 UTF-8 计）。代表会话取自这三处、写进运行态里这个 job 的条目，云端运行态是一条有大小上限的记录，
-# 一个 run 的 job 数上限要靠进条目的每个字段都有上界才成立（ADR 0025「一个 run 的规模上限」）；会话标识是其中唯一来自 worker 的
-# 字段。session_closed 的 sessionId 只作配对键、不进运行态，不在此列。
+# 会话标识的长度上限（ADR 0024「字段语义」节 sessionId 条的「长度上限」）：session_opened、session_closed、scope_started、scope_done
+# 四处的 sessionId 同一个取值范围（第 14 项），至多这么多字节（按 UTF-8 计）。代表会话取自 session_opened、scope_started、
+# scope_done 三处、写进运行态里这个 job 的条目，云端运行态是一条有大小上限的记录，一个 run 的 job 数上限要靠进条目的每个字段都有
+# 上界才成立（ADR 0025「一个 run 的规模上限」）；session_closed 的 sessionId 只作配对键，同一个字段各处同一条。
 MAX_SESSION_ID_BYTES = 255
 
+# 解析入口的四句固定句（第 1 项）：只写不合哪一条，不写事件类型与字段、不回显取值，也不带解析器的报错文字（它随解释器版本变）
+_NOT_UTF8 = "事件行不是 UTF-8 文本"
+_NOT_JSON = "事件行不是 JSON"
+_TOO_DEEP = f"事件行的嵌套超过 {MAX_EVENT_NESTING} 层"
+_NUMBER_TOO_LONG = f"事件行里有超过 {MAX_NUMBER_LITERAL_CHARS} 个字符的数字"
 
-def _session_id_from_json(d: dict, event_type: str) -> str | None:
-    """进运行态的三处 sessionId：字符串或 null；别的类型或超过 MAX_SESSION_ID_BYTES 字节，与别的字段违约同样按不符合协议报错。
-    只核类型与长度、不解析内容，它对 core 仍不透明。"""
-    sid = d.get("sessionId")
-    if sid is None:
-        return None
-    if not isinstance(sid, str):
-        raise ValueError(f"{event_type} 的 sessionId 须为字符串或 null，收到 {sid!r}（不符合 worker↔core 协议）")
-    size = len(sid.encode("utf-8"))
-    if size > MAX_SESSION_ID_BYTES:
-        raise ValueError(
-            f"{event_type} 的 sessionId 有 {size} 字节（按 UTF-8 计），超过了上限 {MAX_SESSION_ID_BYTES} 字节（不符合 worker↔core 协议）"
-        )
-    return sid
+# 文本预检的分词：字符串记号（未闭合的一直算到行尾，其中的括号与数字不计）、括号、从负号或数字开始的数字记号。别的字符不在意，
+# 它们只可能让 JSON 解析失败，由下一步给出「不是 JSON」。
+_TEXT_TOKEN = re.compile(r'"[^"\\]*(?:\\[\s\S][^"\\]*)*(?:"|\\?\Z)|[\[{]|[\]}]|-?[0-9][0-9.eE+-]*')
+# Python 的 str 按 UTF-8 编码失败只有一种来路：含孤立的代理码元（第 13 项），查这一段码点即可
+_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
-def _wire_status_from_json(d: dict, event_type: str) -> Status:
-    status = d.get("status")
-    if status not in _WIRE_STATUSES:
-        # 与 scope_done 的 status 校验同一口径，按 worker 违约报错：三态之外的值会破坏 scenario 内归约只见 worker 三态的前提
-        raise ValueError(f"{event_type} 的 status 只允许 \"passed\" / \"failed\" / \"error\"，收到 {status!r}（不符合 worker↔core 协议）")
-    return Status(status)
-
-
-def event_from_json(d: dict) -> Event:
-    """JSON dict（worker 事件通道一行）→ model.Event，按 "type" 分派（ADR 0024）。
-
-    事件通道随形态而异：子进程态下是专用 fd（号经 EVENTS_FD 传给 worker）；Fargate 态下是 DDB events 表
-    记录的 body（ADR 0024 三通道分离）。两态的行内容同一形状，故都归这里反序列化。
-    """
-    t = d.get("type")
-    if t == "scope_started":
-        return ScopeStarted(scope_id=d["scopeId"], session_id=_session_id_from_json(d, "scope_started"))
-    if t == "scenario_started":
-        return ScenarioStarted(scenario_id=d["scenarioId"])
-    if t == "step_started":
-        return StepStarted(scenario_id=d["scenarioId"], step_index=d["stepIndex"])
-    if t == "step_done":
-        return StepDone(
-            scenario_id=d["scenarioId"],
-            step_index=d["stepIndex"],
-            status=_wire_status_from_json(d, "step_done"),
-            votes=_votes_from_json(d.get("votes")),
-            cost=_cost_from_json(d.get("cost")),
-            error_type=d.get("errorType"),
-            message=redact_secrets(d.get("message")),  # 隧道凭据不进判定记录（ADR 0035 决策 5）：盖住解码后的视图（含第三方 worker），原始事件行不改
-            report_refs=_report_refs_from_json(d.get("reportRefs")),  # step 级产物：两引擎的 kind=evidence + Nova 的 kind=trajectory（ADR 0042 决策一 / 0027 下沉）
-        )
-    if t == "step_skipped":
-        # scope 内短路（ADR 0031 决定六 / 0024）：独立事件、无 status/votes/cost——加法解析，
-        # 不碰上面 step_done 的三态校验。core 据此本地赋 StepResult(SKIPPED, shortcircuited=True)。
-        return StepSkipped(scenario_id=d["scenarioId"], step_index=d["stepIndex"])
-    if t == "scenario_done":
-        return ScenarioDone(
-            scenario_id=d["scenarioId"],
-            status=_wire_status_from_json(d, "scenario_done"),
-            report_refs=_report_refs_from_json(d.get("reportRefs")),
-        )
-    if t == "scope_done":
-        # scope 级 error 的可选三字段（ADR 0051 决策 4 / 0024）：同进同出、status 只许 "error"。部分出现或 status 取别的值
-        # 都是 worker 违约，按协议层 fail-loud（与未知事件类型同一口径）——core 要按 status 分支，猜不得。
-        present = [k for k in ("status", "errorType", "message") if k in d]
-        if present and len(present) != 3:
-            raise ValueError(f"scope_done 的 status / errorType / message 须同时出现或同时缺省，现只有 {present}（不符合 worker↔core 协议）")
-        if present and d["status"] != "error":
-            raise ValueError(f"scope_done 的 status 只允许 \"error\"，收到 {d['status']!r}（不符合 worker↔core 协议）")
-        if present and (not isinstance(d["errorType"], str) or not d["errorType"]):
-            # 键在而值为 null / 空串与缺键同罪：scope 级 error 没有归因，使用方无从处置
-            raise ValueError(f"scope_done 的 errorType 须为非空字符串，收到 {d['errorType']!r}（不符合 worker↔core 协议）")
-        return ScopeDone(
-            scope_id=d["scopeId"],
-            session_id=_session_id_from_json(d, "scope_done"),
-            report_refs=_report_refs_from_json(d.get("reportRefs")),
-            status=Status.ERROR if present else None,
-            error_type=d.get("errorType") if present else None,
-            message=redact_secrets(d.get("message")) if present else None,  # 预热失败的消息可能带地址（ADR 0035 决策 5）
-        )
-    if t == "session_opened":
-        # 会话打开（ADR 0051 决策 4；设备与桌面 worker 都发）：origin 封闭集合（core 按它分支：attempted 不写代表会话、
-        # 永远在未确认集里）；sessionId 为 null 时 name 必须有值（配对键回退）。device 不透明原样搬运。
-        origin = d.get("origin")
-        if origin not in ("created", "discovered", "attempted"):
-            raise ValueError(f"session_opened 的 origin 取值未知：{origin!r}（不符合 worker↔core 协议）")
-        name = d.get("name")
-        if not isinstance(name, str) or not name:
-            raise ValueError("session_opened 缺 name（sessionId 可为 null，name 是配对键的回退，必须有值）")
-        return SessionOpened(scope_id=d["scopeId"], name=name, origin=origin,
-                             session_id=_session_id_from_json(d, "session_opened"), device=d.get("device"))
-    if t == "session_closed":
-        # sessionId 只作配对键、不进运行态，不核类型与长度（ADR 0024 sessionId 条的「长度上限」）
-        release = d.get("release")
-        if release not in ("confirmed", "unconfirmed"):
-            raise ValueError(f"session_closed 的 release 取值未知：{release!r}（不符合 worker↔core 协议）")
-        name = d.get("name")
-        if not isinstance(name, str) or not name:
-            raise ValueError("session_closed 缺 name（sessionId 可为 null，name 是配对键的回退，必须有值）")
-        observed = d.get("observedS")
-        if observed is not None and (isinstance(observed, bool) or not isinstance(observed, (int, float))):
-            # core 要把它合计成设备占用时长：非数值在协议层按 worker 违约报，不留到求和时才抛
-            raise ValueError(f"session_closed 的 observedS 须为数值或 null，收到 {observed!r}（不符合 worker↔core 协议）")
-        return SessionClosed(scope_id=d["scopeId"], name=name, release=release,
-                             session_id=d.get("sessionId"),
-                             observed_s=observed,  # null 保持 None、不改成 0（null 不等于 0，ADR 0051 决策 7）
-                             provider_minutes=d.get("providerMinutes"))
-    raise ValueError(f"未知事件 type: {t!r}（不符合 worker↔core 协议）")
+def decode_event_line(raw: bytes) -> str:
+    """事件通道上读到的一行字节按 UTF-8 严格解码。不是 UTF-8 文本时以第 1 项四句固定句里的那一句抛 EventProtocolViolation，
+    解码器的原错误挂在 `__cause__` 上。只有读字节的子进程读端调它：本机事件库与云端 events 表存的都是已解码的文本。行尾的换行符
+    是传输的分行，由调用方去掉。"""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise EventProtocolViolation(_NOT_UTF8) from e
 
 
 def event_from_line(line: str) -> Event:
-    """worker 事件通道一行（子进程态下取 EVENTS_FD 的 fd，Fargate 态下取 DDB events 表 body）→ model.Event。"""
-    return event_from_json(json.loads(line))
+    """worker 发出的一行事件文本 → model.Event（ADR 0024「事件的读法」条）。三种执行方式共用这一处：子进程读端读到的行（先经
+    decode_event_line 解码），本机事件库与云端 events 表里存的事件文本。
+
+    先做文本预检，再交给 JSON 解析（三个非 JSON 字面量在任何位置都拒绝），之后按 type 分派、按字段表逐项核对；次序见上方的分段说明。
+    不合协议时只抛 EventProtocolViolation，句子写明哪一种事件、哪一个字段、不合哪一条；JSON 解析器的原错误挂在 `__cause__` 上。
+    """
+    _precheck_text(line)
+    try:
+        value = json.loads(line, parse_constant=_reject_constant)
+    except json.JSONDecodeError as e:
+        raise EventProtocolViolation(_NOT_JSON) from e
+    return _event_from_value(value)
+
+
+def _precheck_text(line: str) -> None:
+    """文本预检（第 1 项）：在字符串之外数括号的层数、量数字记号的长度，从前往后先遇到哪一种超限就以那一句固定句拒绝。看的是整行
+    的文本，含不认识的键与被后一个重复键盖掉的值。"""
+    depth = 0
+    for m in _TEXT_TOKEN.finditer(line):
+        head = line[m.start()]
+        if head == '"':
+            continue
+        if head in "[{":
+            depth += 1
+            if depth > MAX_EVENT_NESTING:
+                raise EventProtocolViolation(_TOO_DEEP)
+        elif head in "]}":
+            depth -= 1
+        elif m.end() - m.start() > MAX_NUMBER_LITERAL_CHARS:
+            raise EventProtocolViolation(_NUMBER_TOO_LONG)
+
+
+def _reject_constant(_name: str) -> object:
+    """JSON 解析器遇到 NaN、Infinity、-Infinity 时的钩子：这三个字面量不属 JSON（第 1 项），被盖掉的值与不认识的键里的同样触发。"""
+    raise EventProtocolViolation(_NOT_JSON)
+
+
+# ---- 违约句 ----
+
+
+def _echo(value: object) -> str:
+    """违约句里回显一个取值或键名（「不合时」一段）：对象与数组只报类型；字符串先经 redact_secrets 脱敏，再取前 ECHO_MAX_CHARS 个
+    码点，超出的部分不回显、只报脱敏之后的长度，最后写成只含 ASCII 的 JSON 字符串字面量（非 ASCII 字符与孤立的代理码元写成
+    `\\uXXXX`）；数、布尔与 null 按 JSON 的写法写出，同样截到 ECHO_MAX_CHARS 个字符；非有限数（解码溢出得到的无穷）不回显取值。
+    先截断会截在凭据中间，脱敏规则就认不出它，所以先脱敏。写法不随解释器版本变。"""
+    if isinstance(value, dict):
+        return "对象"
+    if isinstance(value, list):
+        return "数组"
+    if isinstance(value, float) and not math.isfinite(value):
+        return "非有限数"
+    if isinstance(value, str):
+        text = redact_secrets(value)
+        shown = json.dumps(text[:ECHO_MAX_CHARS], ensure_ascii=True)
+        return shown if len(text) <= ECHO_MAX_CHARS else f"{shown}（共 {len(text)} 个字符）"
+    text = json.dumps(value)
+    return text if len(text) <= ECHO_MAX_CHARS else f"{text[:ECHO_MAX_CHARS]}（共 {len(text)} 个字符）"
+
+
+def _kind_word(value: object) -> str:
+    """顶层不是对象时，说出收到的是哪一种 JSON 值。"""
+    if isinstance(value, list):
+        return "数组"
+    if isinstance(value, str):
+        return "字符串"
+    if isinstance(value, bool):
+        return "布尔值"
+    if value is None:
+        return "null"
+    return "数"
+
+
+def _bad(etype: str, where: str, rule: str, value: object) -> EventProtocolViolation:
+    """普通违约句：「<事件类型> 的 <字段位置> 须<规则>，收到 <回显>」。"""
+    return EventProtocolViolation(f"{etype} 的 {_spaced(where, '须' + rule)}，{_received(value)}")
+
+
+def _received(value: object) -> str:
+    return _spaced("收到", _echo(value))
+
+
+def _spaced(left: str, right: str) -> str:
+    """接上两段文字：交界处有一侧是 ASCII（字段名、JSON 字面量）时隔一个空格，两侧都是中文时直接相接。"""
+    return f"{left} {right}" if left[-1].isascii() or right[0].isascii() else left + right
+
+
+def _or_list(choices: tuple[str, ...]) -> str:
+    quoted = [json.dumps(c) for c in choices]
+    return quoted[0] if len(quoted) == 1 else f"{'、'.join(quoted[:-1])} 或 {quoted[-1]}"
+
+
+# ---- 取值函数：(值, 事件类型, 字段位置) → 取得的值；值已排除缺省 ----
+# 「整数」是解码得到 int 的 JSON 数字（不含布尔，1.0 与 1e2 解出的是浮点数，不是整数）；「数」是整数或浮点数，不含布尔。
+
+_INT_RULE = "为不超过 2 的 53 次方的非负整数"
+_NUMBER_RULE = "为不超过 2 的 53 次方的非负有限数"
+_OPAQUE_NUMBER_RULE = "为绝对值不超过 2 的 53 次方的有限数"
+
+
+def _within_magnitude(number: int | float) -> bool:
+    if isinstance(number, float) and not math.isfinite(number):
+        return False
+    return abs(number) <= _MAX_MAGNITUDE
+
+
+def _check_encodable(text: str, etype: str, where: str) -> None:
+    if _SURROGATE.search(text):
+        raise _bad(etype, where, "能按 UTF-8 编码", text)
+
+
+def _text(value: object, etype: str, where: str) -> str:
+    if not isinstance(value, str):
+        raise _bad(etype, where, "为字符串", value)
+    _check_encodable(value, etype, where)
+    return value
+
+
+def _nonempty_text(value: object, etype: str, where: str) -> str:
+    if not isinstance(value, str):
+        raise _bad(etype, where, "为非空字符串", value)
+    _check_encodable(value, etype, where)
+    if not value:
+        raise _bad(etype, where, "为非空字符串", value)
+    return value
+
+
+def _message(value: object, etype: str, where: str) -> str:
+    # 先核、再脱敏：隧道凭据不进判定记录（ADR 0035 决策 5），盖住的是解码后的视图（含第三方 worker），原始事件行不改
+    return redact_secrets(_text(value, etype, where))
+
+
+def _session_id(value: object, etype: str, where: str) -> str:
+    """四处 sessionId 同一个取值范围（第 14 项）：非空字符串、能按 UTF-8 编码、至多 MAX_SESSION_ID_BYTES 字节。只核类型与长度、
+    不解析内容，它对 core 仍不透明。先核能否编码再计字节数。"""
+    sid = _nonempty_text(value, etype, where)
+    size = len(sid.encode("utf-8"))
+    if size > MAX_SESSION_ID_BYTES:
+        raise EventProtocolViolation(f"{etype} 的 {where} 须至多 {MAX_SESSION_ID_BYTES} 字节（按 UTF-8 计），收到 {size} 字节")
+    return sid
+
+
+def _nonneg_int(value: object, etype: str, where: str) -> int:
+    if type(value) is not int or value < 0 or value > _MAX_MAGNITUDE:
+        raise _bad(etype, where, _INT_RULE, value)
+    return value
+
+
+def _vote_total(value: object, etype: str, where: str) -> int:
+    total = _nonneg_int(value, etype, where)
+    if total < 1:
+        raise _bad(etype, where, "至少为 1", total)
+    return total
+
+
+def _nonneg_number(value: object, etype: str, where: str) -> int | float:
+    # 负零按零通过：两个官方 worker 都写不出它（Python 的 max(0, -0.0) 与 JS 的 Math.max(0, -0) 都得 0），不另做规整
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not _within_magnitude(value) or value < 0:
+        raise _bad(etype, where, _NUMBER_RULE, value)
+    return value
+
+
+def _one_of(*choices: str) -> Callable[[object, str, str], str]:
+    """封闭集合里的取值（status、origin、release）：集合之外的新值拒绝、不静默忽略（「不合时」一段）。"""
+    rule = f"为 {_or_list(choices)}"
+
+    def read(value: object, etype: str, where: str) -> str:
+        if not isinstance(value, str) or value not in choices:
+            raise _bad(etype, where, rule, value)
+        return value
+
+    return read
+
+
+_wire_status_choice = _one_of("passed", "failed", "error")
+
+
+def _wire_status(value: object, etype: str, where: str) -> Status:
+    # step_done 与 scenario_done 的判定只许三态（ADR 0024「status 三态」、0031 决定四）：skipped、aborted、pending、running 是
+    # core 内态，由 core 本地赋、不经 wire（scope 内短路另走独立的 step_skipped 事件）
+    return Status(_wire_status_choice(value, etype, where))
+
+
+def _opaque_object(value: object, etype: str, where: str) -> dict:
+    """不透明对象（device、providerMinutes）：须为对象，键与类型不核，内部的数值与字符串、以及键名照第 1、13 项核。按文档顺序遍历，
+    先遇到的不合先报；位置只给出认识的字段名与出问题的那一个键或下标，不逐层列出路径，句子的长度因此有固定的上界。原样交出。"""
+    if not isinstance(value, dict):
+        raise _bad(etype, where, "为对象", value)
+    _check_opaque_contents(value, etype, where)
+    return value
+
+
+def _check_opaque_contents(node: dict | list, etype: str, field: str) -> None:
+    pairs = node.items() if isinstance(node, dict) else enumerate(node)
+    for key, item in pairs:
+        if isinstance(key, str) and _SURROGATE.search(key):
+            raise _bad(etype, f"{field} 里的键名", "能按 UTF-8 编码", key)
+        if isinstance(item, (dict, list)):
+            _check_opaque_contents(item, etype, field)
+        elif isinstance(item, str):
+            if _SURROGATE.search(item):
+                raise _bad(etype, _opaque_where(field, node, key), "能按 UTF-8 编码", item)
+        elif isinstance(item, (int, float)) and not isinstance(item, bool) and not _within_magnitude(item):
+            raise _bad(etype, _opaque_where(field, node, key), _OPAQUE_NUMBER_RULE, item)
+
+
+def _opaque_where(field: str, node: dict | list, key: object) -> str:
+    return f"{field} 里 {_echo(key)} 的值" if isinstance(node, dict) else f"{field} 里下标 {key} 的值"
+
+
+# ---- 字段表 ----
+
+
+@dataclass(frozen=True)
+class FieldSpec:
+    """一种事件认识的一个键（ADR 0024「事件的读法」条的清单）。`required` 为假的键可以缺省（键不在或值为 null）。
+
+    `shape` 决定怎样取值：`value` 由 `read`（取值函数）核对并取出；`object` 须为对象、按子表 `fields` 逐项取值之后经 `build` 组装成
+    model 的值（votes、cost）；`array` 须为数组、每一项是对象、按子表逐项取值之后各经 `build` 组装（reportRefs）；`opaque` 是不透明
+    对象，内部只核数值、字符串与键名（device、providerMinutes）。子表里不认识的键同样忽略。
+    """
+
+    key: str
+    required: bool
+    shape: Literal["value", "object", "array", "opaque"] = "value"
+    read: Callable[[object, str, str], object] | None = None
+    fields: tuple["FieldSpec", ...] = ()
+    build: Callable[[dict[str, object], str, str], object] | None = None
+
+
+@dataclass(frozen=True)
+class Together:
+    """几个可缺的键同进同出：要么都缺省，要么都给出（scope_done 的 status、errorType、message，第 11 项）。各键自身的取值范围由
+    字段表核，这里只核给出了哪几个。"""
+
+    keys: tuple[str, ...]
+
+    def check(self, values: dict[str, object], etype: str) -> None:
+        given = [k for k in self.keys if values[k] is not None]
+        if given and len(given) != len(self.keys):
+            raise EventProtocolViolation(
+                f"{etype} 的 {'、'.join(self.keys)} 须同时给出或同时缺省，只给出了 {'、'.join(given)}")
+
+
+@dataclass(frozen=True)
+class GivenWhen:
+    """一个可缺的键给不给出由另一个键的取值决定（session_opened 的 origin 与 sessionId，第 12 项）：`by` 取 `given_for` 之一时
+    `key` 须给出，取 `absent_for` 之一时 `key` 须缺省。"""
+
+    key: str
+    by: str
+    given_for: tuple[str, ...]
+    absent_for: tuple[str, ...]
+
+    def check(self, values: dict[str, object], etype: str) -> None:
+        by_value, value = values[self.by], values[self.key]
+        if by_value in self.absent_for and value is not None:
+            raise EventProtocolViolation(f"{etype} 的 {self.by} 为 {_echo(by_value)} 时 {self.key} 须缺省，{_received(value)}")
+        if by_value in self.given_for and value is None:
+            raise EventProtocolViolation(f"{etype} 的 {self.by} 为 {_echo(by_value)} 时缺少 {self.key}")
+
+
+@dataclass(frozen=True)
+class EventSpec:
+    """一种事件的字段表：认识的键按 `fields` 的次序核对（核对的次序因此固定），再核 `relations` 里的字段关系，之后经 `build`
+    由取得的值（按键名，缺省的为 None）组装成 model 的事件。"""
+
+    fields: tuple[FieldSpec, ...]
+    build: Callable[[dict[str, object]], Event]
+    relations: tuple[Together | GivenWhen, ...] = ()
+
+
+def _votes(v: dict[str, object], etype: str, where: str) -> Votes:
+    # votes 这个值自身的取值范围（第 5 项）：不与 assertionVotes 比、也不与 status 比，那是 worker 的陈述，core 照它报的记
+    if v["yes"] > v["total"]:
+        raise EventProtocolViolation(f"{etype} 的 {where}.yes 须不超过 {where}.total（{v['total']}），收到 {v['yes']}")
+    return Votes(yes=v["yes"], total=v["total"])
+
+
+def _cost(v: dict[str, object], _etype: str, _where: str) -> Cost:
+    # 只认 engine 报的原生量（平铺、各自可缺，ADR 0024「成本信封」）：tokens 与 time_worked_s，没有折算的美元
+    return Cost(tokens=v["tokens"], time_worked_s=v["time_worked_s"])
+
+
+def _report_ref(v: dict[str, object], _etype: str, _where: str) -> ReportRef:
+    # 不透明搬运（ADR 0027）：原样读 kind、ref、label，不按 kind 分支、不按 URI 拆 ref；ResourceUri 只为命名意图，运行时仍是该字符串
+    return ReportRef(kind=v["kind"], ref=ResourceUri(v["ref"]), label=v["label"])
+
+
+_SCOPE_ID = FieldSpec("scopeId", True, read=_nonempty_text)  # 只核不用：事件的归属由通道决定（ADR 0024「字段语义」节 scopeId 条）
+_SESSION_ID = FieldSpec("sessionId", False, read=_session_id)
+_SCENARIO_ID = FieldSpec("scenarioId", True, read=_nonempty_text)
+_STEP_INDEX = FieldSpec("stepIndex", True, read=_nonneg_int)
+_NAME = FieldSpec("name", True, read=_nonempty_text)  # 会话名：sessionId 缺省时的配对键
+_REPORT_REFS = FieldSpec("reportRefs", False, shape="array", build=_report_ref, fields=(
+    FieldSpec("kind", True, read=_nonempty_text),
+    FieldSpec("ref", True, read=_text),
+    FieldSpec("label", False, read=_text),
+))
+
+# 各事件类型认识的字段（ADR 0024「事件的读法」条第 2 到 14 项）：分派、核对次序与字段变异护栏都读这一张表，不另列字段清单。
+# type 是分派的键，不在各事件的字段里。
+EVENT_SPECS: Mapping[str, EventSpec] = MappingProxyType({
+    "scope_started": EventSpec(
+        fields=(_SCOPE_ID, _SESSION_ID),
+        build=lambda v: ScopeStarted(scope_id=v["scopeId"], session_id=v["sessionId"]),
+    ),
+    "scenario_started": EventSpec(
+        fields=(_SCENARIO_ID,),
+        build=lambda v: ScenarioStarted(scenario_id=v["scenarioId"]),
+    ),
+    "step_started": EventSpec(
+        fields=(_SCENARIO_ID, _STEP_INDEX),
+        build=lambda v: StepStarted(scenario_id=v["scenarioId"], step_index=v["stepIndex"]),
+    ),
+    "step_done": EventSpec(
+        fields=(
+            _SCENARIO_ID, _STEP_INDEX,
+            FieldSpec("status", True, read=_wire_status),
+            FieldSpec("votes", False, shape="object", build=_votes, fields=(
+                FieldSpec("yes", True, read=_nonneg_int),
+                FieldSpec("total", True, read=_vote_total),
+            )),
+            FieldSpec("cost", False, shape="object", build=_cost, fields=(
+                FieldSpec("tokens", False, read=_nonneg_int),
+                FieldSpec("time_worked_s", False, read=_nonneg_number),
+            )),
+            FieldSpec("errorType", False, read=_text),  # 类别集保持开放（ADR 0024「字段语义」节 errorType 条）
+            FieldSpec("message", False, read=_message),
+            _REPORT_REFS,  # step 级产物：两引擎的 kind=evidence 与 Nova 的 kind=trajectory（ADR 0042 决策一、ADR 0027）
+        ),
+        build=lambda v: StepDone(
+            scenario_id=v["scenarioId"], step_index=v["stepIndex"], status=v["status"], votes=v["votes"], cost=v["cost"],
+            error_type=v["errorType"], message=v["message"], report_refs=v["reportRefs"] or (),
+        ),
+    ),
+    # scope 内短路（ADR 0031 决定六）：独立的事件，没有 status、votes、cost；core 据此本地赋 StepResult(SKIPPED, shortcircuited=True)
+    "step_skipped": EventSpec(
+        fields=(_SCENARIO_ID, _STEP_INDEX),
+        build=lambda v: StepSkipped(scenario_id=v["scenarioId"], step_index=v["stepIndex"]),
+    ),
+    "scenario_done": EventSpec(
+        fields=(_SCENARIO_ID, FieldSpec("status", True, read=_wire_status), _REPORT_REFS),
+        build=lambda v: ScenarioDone(scenario_id=v["scenarioId"], status=v["status"], report_refs=v["reportRefs"] or ()),
+    ),
+    # scope 级 error 的三项（ADR 0051 决策 4）同进同出、status 只取 error：core 要按 status 分支，猜不得
+    "scope_done": EventSpec(
+        fields=(
+            _SCOPE_ID, _SESSION_ID, _REPORT_REFS,
+            FieldSpec("status", False, read=_one_of("error")),
+            FieldSpec("errorType", False, read=_nonempty_text),  # scope 级 error 必有归因，使用方据它处置
+            FieldSpec("message", False, read=_message),  # 预热失败的说明可能带地址（ADR 0035 决策 5）
+        ),
+        relations=(Together(("status", "errorType", "message")),),
+        build=lambda v: ScopeDone(
+            scope_id=v["scopeId"], session_id=v["sessionId"], report_refs=v["reportRefs"] or (),
+            status=Status.ERROR if v["status"] is not None else None, error_type=v["errorType"], message=v["message"],
+        ),
+    ),
+    # 会话打开（ADR 0051 决策 4）：origin 是封闭集合，core 按它分支（attempted 不写代表会话、永远在未确认集里）；device 不透明
+    "session_opened": EventSpec(
+        fields=(
+            _SCOPE_ID, _SESSION_ID, _NAME,
+            FieldSpec("origin", True, read=_one_of("created", "discovered", "attempted")),
+            FieldSpec("device", False, shape="opaque"),
+        ),
+        relations=(GivenWhen("sessionId", by="origin", given_for=("created", "discovered"), absent_for=("attempted",)),),
+        build=lambda v: SessionOpened(scope_id=v["scopeId"], name=v["name"], origin=v["origin"], session_id=v["sessionId"],
+                                      device=v["device"]),
+    ),
+    # 会话处置结束（ADR 0051 决策 4、7）：observedS 缺省时保持 None、不改成 0（null 不等于 0）；providerMinutes 不透明
+    "session_closed": EventSpec(
+        fields=(
+            _SCOPE_ID, _SESSION_ID, _NAME,
+            FieldSpec("release", True, read=_one_of("confirmed", "unconfirmed")),
+            FieldSpec("observedS", False, read=_nonneg_number),
+            FieldSpec("providerMinutes", False, shape="opaque"),
+        ),
+        build=lambda v: SessionClosed(scope_id=v["scopeId"], name=v["name"], release=v["release"], session_id=v["sessionId"],
+                                      observed_s=v["observedS"], provider_minutes=v["providerMinutes"]),
+    ),
+})
+
+
+def _event_from_value(value: object) -> Event:
+    """JSON 解析得出的值 → model.Event：顶层是对象、type 取值已知，再按这种事件的字段表逐项核对、核字段关系、组装。
+
+    只有 event_from_line 调它：文本预检与三个非 JSON 字面量只能在文本上核，另开一个从解码之后的值进来的入口就成了第二种解析。
+    认识的键只经 `get` 从解码得到的对象上取。"""
+    if not isinstance(value, dict):
+        raise EventProtocolViolation(f"事件行的顶层须为对象，收到的是{_kind_word(value)}")
+    etype = value.get("type")
+    if etype is None:
+        raise EventProtocolViolation("事件缺少 type")
+    spec = EVENT_SPECS.get(etype) if isinstance(etype, str) else None
+    if spec is None:
+        raise EventProtocolViolation(f"事件的 type 取值未知，{_received(etype)}")
+    values = _read_fields(spec.fields, value, etype, "")
+    for relation in spec.relations:
+        relation.check(values, etype)
+    return spec.build(values)
+
+
+def _read_fields(fields: tuple[FieldSpec, ...], obj: dict, etype: str, prefix: str) -> dict[str, object]:
+    """按字段表的次序逐个取认识的键：缺省的必有键报「缺少」，缺省的可缺键取 None，其余按 shape 核对并取值。"""
+    out: dict[str, object] = {}
+    for spec in fields:
+        where = prefix + spec.key
+        value = obj.get(spec.key)
+        if value is None:
+            if spec.required:
+                raise EventProtocolViolation(f"{etype} 缺少 {where}")
+            out[spec.key] = None
+        else:
+            out[spec.key] = _read_value(spec, value, etype, where)
+    return out
+
+
+def _read_value(spec: FieldSpec, value: object, etype: str, where: str) -> object:
+    if spec.shape == "value":
+        return spec.read(value, etype, where)
+    if spec.shape == "opaque":
+        return _opaque_object(value, etype, where)
+    if spec.shape == "object":
+        if not isinstance(value, dict):
+            raise _bad(etype, where, "为对象", value)
+        return spec.build(_read_fields(spec.fields, value, etype, f"{where}."), etype, where)
+    if not isinstance(value, list):
+        raise _bad(etype, where, "为数组", value)
+    items = []
+    for i, item in enumerate(value):
+        at = f"{where}[{i}]"
+        if not isinstance(item, dict):
+            raise _bad(etype, at, "为对象", item)
+        items.append(spec.build(_read_fields(spec.fields, item, etype, f"{at}."), etype, at))
+    return tuple(items)
 
 
 # ============================================================================

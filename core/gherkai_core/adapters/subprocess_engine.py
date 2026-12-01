@@ -5,7 +5,7 @@ schedule 只下逻辑指令（run_scope / handle.stop），对信号/进程无�
 
 形态（三通道分离，ADR 0024）：
 - 起 worker：spawn cmd 子进程；把 job JSON 写 stdin、关 stdin；事件走**专用 fd**（自建管道，fd 号经环境变量
-  `EVENTS_FD` 告知 worker）→ 逐行 event_from_line → Event 迭代器。
+  `EVENTS_FD` 告知 worker）→ 逐行经 line_to_event 解码、解析 → Event 迭代器。
 - 停 worker：SIGTERM → 等 grace_period → 未退则 SIGKILL（ADR 0024 终止契约的机制实现）。
 - worker stdout（引擎 SDK 的进度噪声，不解析）+ stderr（worker 自己的诊断）都实时透传为日志。
 
@@ -26,7 +26,7 @@ from gherkai_core.errors import EventLineUnparseable, EventRecordWriteFailed
 from gherkai_core.model import Event, Job
 from gherkai_core.termcolor import use_color
 from gherkai_core.redact import redact_secrets
-from gherkai_core.wire import event_from_line, job_to_line, raise_for_worker_exit
+from gherkai_core.wire import decode_event_line, event_from_line, job_to_line, raise_for_worker_exit
 
 
 class SubprocessWorkerHandle:
@@ -148,7 +148,7 @@ class SubprocessEngine:
                 encoding="utf-8",
                 # stdout / stderr 只转发、不解析，坏字节替换成 U+FFFD 无害；按严格解码时日志里一个非 UTF-8 字节就让转发线程
                 # 抛错退出，这条管道从此没人读，worker 写满管道缓冲后卡在写上、事件流随之停住。
-                # fd3 事件通道另行严格解码（见 _read_events）。
+                # fd3 事件通道另行严格解码（见 line_to_event）。
                 errors="replace",
                 bufsize=1,  # 行缓冲：worker 每吐一行即可读到（流式，ADR 0024）
                 pass_fds=(events_w,),  # 让子进程继承写端
@@ -198,6 +198,29 @@ def _join_pumps(pumps, timeout_s: float) -> None:
         t.join(timeout_s)
 
 
+def line_to_event(raw: bytes, raw_sink: "Callable[[str], None] | None", *, scope_id: str) -> Event:
+    """事件通道上读到的一行（含行尾的换行符）按「解析、落库」的次序处理，返回解析得出的事件（ADR 0042 决策七第 1 条）。
+
+    先经 `wire.decode_event_line` 严格解码，去掉行尾的那个换行符（传输的分行），其余文本原样交给 `wire.event_from_line`；哪些空白
+    可以出现在 JSON 两侧由解析一处决定，空行与只有空白的行解析不出，与别的坏行同一种处理。解析不出即抛 `EventLineUnparseable`：
+    worker 违约时原错误是 `EventProtocolViolation`；解析代码自身出错时原错误是那个异常，同样包成这一类型，前台的调度循环与后台推进
+    进程的启动器只认 `EventStreamFailed` 才停 worker，两种执行方式因此得出同一结果。解析得出之后，raw_sink 非 None 时以这一行的
+    原始文本调它一次，它抛错即抛 `EventRecordWriteFailed`。逐行的处理只有这一份：`_read_events` 对每一行调它，要照前台读端的同一
+    次序处理事件行而不起子进程的调用方（如测试里的引擎替身）同样调它。
+    """
+    try:
+        line = decode_event_line(raw).removesuffix("\n")
+        event = event_from_line(line)
+    except Exception as e:  # worker 违约与解析代码自身的缺陷都按这一行解析不出处理
+        raise EventLineUnparseable(scope_id, e) from e
+    if raw_sink is not None:
+        try:
+            raw_sink(line)  # 旁路落原始行（detached 的 launcher 与同步 run 的记录器），解析得出之后
+        except Exception as e:
+            raise EventRecordWriteFailed(scope_id, e) from e
+    return event
+
+
 def _read_events(
     proc: subprocess.Popen, events_r: int, raw_sink: "Callable[[str], None] | None" = None, pumps: tuple = (), *,
     scope_id: str,
@@ -208,37 +231,25 @@ def _read_events(
     schedule 层的 `_heartbeat_wrap`（后台线程 + queue 超时）兜底唤醒并查超时（ADR 0026/0028）。
     心跳是「schedule 对任何慢/静默流的通用兜底」，不渗进端口契约，也不要每个 adapter 各写一遍。
 
-    每一行按「解析、落库、交出」的次序处理（ADR 0042 决策七第 1 条）：先按 UTF-8 严格解码并经 event_from_line 解析，解析不出即抛
-    `EventLineUnparseable`；解析得出之后，raw_sink（可选，ADR 0034 无状态批量运行；ADR 0042 决策七起同步 run 也用）非 None 时旁路
-    调它一次、传这一行的**原始 JSON 文本**——无状态运行的 SubprocessLauncher 与同步 run 的 EventRecordingEngine 都经它把原始行落
-    SqliteEventLog（存原样、读回复用 event_from_line，零新序列化、不破 wire 单向契约），它抛错即抛 `EventRecordWriteFailed`；落库之后
-    才把这一条交给调用方。不传 raw_sink（None，如 --no-report）时只是不落库。先解析后落库，事件库里经这条路写入的就都是解析得出的
-    行：坏行进了库，后台推进进程每一轮的投影读到它即出错，推进随之停在它上面。
+    每一行按「解析、落库、交出」的次序处理（ADR 0042 决策七第 1 条），逐行的处理见 `line_to_event`：解析不出即抛
+    `EventLineUnparseable`，raw_sink 抛错即抛 `EventRecordWriteFailed`，落库之后才把这一条交给调用方。raw_sink（可选，ADR 0034
+    无状态批量运行；ADR 0042 决策七起同步 run 也用）收到的是这一行的**原始 JSON 文本**——无状态运行的 SubprocessLauncher 与同步
+    run 的 EventRecordingEngine 都经它把原始行落 SqliteEventLog（存原样、读回复用 event_from_line，零新序列化、不破 wire 单向契约）。
+    不传 raw_sink（None，如 --no-report）时只是不落库。先解析后落库，事件库里经这条路写入的就都是解析得出的行：坏行进了库，后台推进
+    进程每一轮的投影读到它即出错，推进随之停在它上面。
     两种异常（共同的基类 `EventStreamFailed`，带 `scope_id` 与原错误）都让事件流到此为止：出异常的那一行不进库、不交给调用方，之后的
     行不再读。两个调用方都据这个类型停掉 worker、把这个 job 记为 error：后台推进进程的判定由事件库投影得出，没有进库的那一行与之后的
     事件在判定里缺席，前台因此同样不采用它们，两种执行方式对同一种情形给出同一个判定。worker 此时还活着，停止与回收由调用方负责；读端
     随异常关闭，worker 之后写事件会碰上已断开的管道。
 
     按字节读、逐行解码：一行里的非 UTF-8 字节只让这一行解析不出，之前已到达的行照常处理（按文本读时解码以缓冲块为单位，同一块里
-    排在坏字节之前的行会随之丢失）。行以换行符分隔（ADR 0024 一行一个 JSON）：只去掉行尾的那个换行符，其余文本原样交给协议解析、
-    原样落库，哪些空白可以出现在 JSON 两侧由解析一处决定，云端对 events 表里的事件体同样直接解析；空行与只有空白的行解析不出，
-    与别的坏行同一种处理。
+    排在坏字节之前的行会随之丢失）。行以换行符分隔（ADR 0024 一行一个 JSON）。
     """
     reader_failed = False
     try:
         with os.fdopen(events_r, "rb") as events:
             for raw in events:
-                try:
-                    line = raw.decode("utf-8").removesuffix("\n")
-                    event = event_from_line(line)
-                except Exception as e:  # 解码失败、不是 JSON（空行与只有空白的行同属此类）、字段不符合协议（ValueError、KeyError、TypeError 等）
-                    raise EventLineUnparseable(scope_id, e) from e
-                if raw_sink is not None:
-                    try:
-                        raw_sink(line)  # 旁路落原始行（detached 的 launcher 与同步 run 的记录器），解析得出之后
-                    except Exception as e:
-                        raise EventRecordWriteFailed(scope_id, e) from e
-                yield event
+                yield line_to_event(raw, raw_sink, scope_id=scope_id)
     except GeneratorExit:
         raise
     except BaseException:

@@ -5326,27 +5326,30 @@ def test_explain_states_only_what_it_read_and_gives_no_status_word_in_the_hint(t
     assert rc == 0 and f"判定：error  (engine_error: {message})" in out and "被中止" not in out
 
 
-def test_explain_degrades_when_event_reduction_fails(tmp_path, capsys):
-    """两个要补取的 job（执行中被处置的结束写结束，没有判定明细）：bad 的事件行能过解析、归约时却因 worker 违约的字段值抛出（计量给成
-    字串，求和时 TypeError），good 的事件正常。归约出错只记在 bad：它的 aborted_hint 给出解析失败的原因、句末不带重新执行（记录本身
-    不合协议，重新执行仍是同一结果）；good 照常补取 step，提示只说它的事件里没有会话记录（与归约出错无关）。explain 不抛、退出码
-    不变。"""
+def test_explain_degrades_when_event_reduction_fails(tmp_path, capsys, monkeypatch):
+    """两个要补取的 job（执行中被处置的结束写结束，没有判定明细），事件都合协议：bad 的归约因产品自身的缺陷抛出（这里注入：归约 bad
+    的事件时抛错；过得了协议核对的事件在归约里不出错，走到这里的只有产品缺陷，ADR 0042 决策七第 1 条），good 正常。归约出错只记在
+    bad：它的 aborted_hint 给出原因与原错误、句末不带重新执行；good 照常补取 step，提示只说它的事件里没有会话记录（与 bad 的归约出错
+    无关）。explain 不抛、退出码不变。"""
+    from gherkai_core import project
+
     root, run_id = _run_ended_while_running(tmp_path, [_explain_job(scope_id="bad"), _explain_job(scope_id="good")],
                                             claimed={"bad": "01a0deadbeef", "good": "01a0feedbeef"})
-    _write_events(root, run_id, "bad", [
-        {"type": "scope_started", "sessionId": "01a0deadbeef"},
-        {"type": "scenario_started", "scenarioId": "features/login.feature:12"},
-        {"type": "step_started", "scenarioId": "features/login.feature:12", "stepIndex": 0},
-        {"type": "step_done", "scenarioId": "features/login.feature:12", "stepIndex": 0, "status": "passed", "cost": {"tokens": "1"}},
-        {"type": "step_started", "scenarioId": "features/login.feature:12", "stepIndex": 1},
-        {"type": "step_done", "scenarioId": "features/login.feature:12", "stepIndex": 1, "status": "passed", "cost": {"tokens": "1"}},
-    ])
+    _write_events(root, run_id, "bad", _ONE_STEP_DONE)
     _write_events(root, run_id, "good", _ONE_STEP_DONE)
+    real_reduce = project.reduce_event
+
+    def reduce_with_a_defect(ev, result, *args, **kwargs):
+        if result.job.scope_id == "bad":
+            raise RuntimeError("归约里的缺陷")
+        return real_reduce(ev, result, *args, **kwargs)
+
+    monkeypatch.setattr(project, "reduce_event", reduce_with_a_defect)
     rc, out, _ = _explain(capsys, root, run_id, "--json")
     by = {sc["scope_id"]: sc for sc in json.loads(out)["scopes"]}
     bad, good = by["bad"], by["good"]
     assert rc == 0
-    assert "事件流记录解析失败" in bad["aborted_hint"] and "unsupported operand" in bad["aborted_hint"]
+    assert bad["aborted_hint"].endswith("事件流记录解析失败：归约里的缺陷")
     assert "重新执行" not in bad["aborted_hint"]
     assert bad["recovered_steps"] == 0 and all(st["record_missing"] for scen in bad["scenarios"] for st in scen["steps"])
     assert (good["aborted_hint"], good["recovered_steps"]) == (f"{m.render._ABORTED_SESSIONS_HINT}：{m._NO_SESSION_EVENTS}", 1)
