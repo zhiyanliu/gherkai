@@ -138,9 +138,9 @@
     "semantic_hash": ""
   },
   "core/tests/test_schedule.py": {
-    "mtime": 1796112718.746817,
-    "seen": 1796113283.989158,
-    "ast_hash": "a12efb98fd632daea322f94eab385a98",
+    "mtime": 1796114308.3455641,
+    "seen": 1796114771.617078,
+    "ast_hash": "9dfe9048930ff522e185901c14df1c22",
     "semantic_hash": ""
   },
   "core/tests/test_sqlite_event_log.py": {
@@ -156,9 +156,9 @@
     "semantic_hash": ""
   },
   "core/tests/test_subprocess_engine.py": {
-    "mtime": 1796112718.7471628,
-    "seen": 1796113283.989161,
-    "ast_hash": "615233953a3a7048e9bb18568b84c909",
+    "mtime": 1796114308.345915,
+    "seen": 1796114771.6170812,
+    "ast_hash": "43352ce91159f434361879edb2d2bb8b",
     "semantic_hash": ""
   },
   "core/tests/test_wire.py": {
@@ -696,9 +696,9 @@
     "semantic_hash": ""
   },
   "core/gherkai_core/schedule.py": {
-    "mtime": 1796112718.7465205,
-    "seen": 1796113283.989134,
-    "ast_hash": "e578bb2cfd0fc874815ea95561851d08",
+    "mtime": 1796114308.3453753,
+    "seen": 1796114771.617056,
+    "ast_hash": "73abd0d6ed1b7de26fdae8b29c9cd277",
     "semantic_hash": ""
   },
   "core/gherkai_core/scope.py": {
@@ -2994,9 +2994,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796113277.73775,
-    "seen": 1796113283.989357,
-    "ast_hash": "767ae927e3c1cff6eb84876e67d0d7b4",
+    "mtime": 1796114765.59343,
+    "seen": 1796114771.617263,
+    "ast_hash": "36dddcc8a58f83dcb598f49de7931a3b",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {

@@ -118,7 +118,7 @@ class _HeartbeatFeed:
         self._direct = None
         self._queue = _queue.Queue()
         # 主侧不再拉取（排空上界到点、或事件流出异常之后）时 reader 线程仍可能阻塞在 next(events) 上，靠 schedule 已调的 handle.stop()
-        # 让 adapter 侧终止事件流解除阻塞（子进程 adapter：SIGTERM→worker 退出→管道 EOF）。daemon 线程不挡进程退出；这里不 join
+        # 让 adapter 侧终止事件流解除阻塞（子进程 adapter：SIGTERM 使 worker 退出，管道随之 EOF）。daemon 线程不挡进程退出；这里不 join
         # （停止尚未生效时不阻塞 schedule）。engine 无关（ADR 0026）。
         threading.Thread(target=self._read, args=(events,), name=name, daemon=True).start()
 

@@ -994,7 +994,7 @@ def test_drain_bound_ends_consumption_when_worker_hangs_after_stop():
 
 
 def test_deadline_after_scope_done_hurries_exit_but_keeps_verdict():
-    """内容完整后停止原因不改判（ADR 0034 机制二）：scope_done 已到、worker 收尾期间 deadline 到点 → 同样落定 timeout 并催停（发停止
+    """内容完整后停止原因不改判（ADR 0034 机制二）：scope_done 已到、worker 收尾期间 deadline 到点时同样落定 timeout 并催停（发停止
     请求），worker 随后干净退出，终结函数不拿超时改判，仍按内容（PASSED）。"""
     scope = "p"
     events = _passing_events(scope, "p:0")  # 末尾带 scope_done
@@ -1736,6 +1736,112 @@ def test_a_truncation_after_scope_done_is_a_worker_fault_even_after_a_batch_abor
 
 
 @pytest.mark.timeout(30)
+@pytest.mark.parametrize("end, expected, graces", [
+    # 干净退出且发了 scope_done：内容完整，落定的中止不改判
+    ("exit-0", (Status.PASSED, None, None), [1.0]),
+    # 以 1 退出：不算内容完整，按落定的中止判
+    ("exit-1", (Status.ABORTED, None, "fail-fast：其他 job 失败，本 job 被中止"), [1.0]),
+    # 发出一行坏行：同样按落定的中止判，说明后接截断的事实与核对提示；取到截断之后、终结之前补发一次停止请求
+    ("bad-line", (Status.ABORTED, None,
+                  f"fail-fast：其他 job 失败，本 job 被中止；事件流被截断：{_BAD_LINE}；{TRUNCATION_CHECK_HINT}"), [1.0, 1.0]),
+], ids=["exit-0", "exit-1", "bad-line"])
+def test_a_batch_abort_reaches_a_job_whose_scope_done_is_queued_but_not_yet_processed(end, expected, graces):
+    """「有没有处理到 scope_done」按调度循环的视图判（ADR 0034 机制二「终结函数与真值表」stop_reason 条）：读线程已把 a 的 scope_done
+    放进队列，调度循环还停在前一条事件（scenario_done）的 on_event 回调里，这时 b 以非零退出码结束、给了 fail-fast。a 按内容不完整算，
+    整批中止落到它上面（a 收到停止请求），之后 a 以不同方式结束，判定见参数。按读线程的视图判的实现会跳过 a，a 收不到停止请求。
+    先后由事件固定：a 的生成函数在 scope_done 之后恢复执行时，scope_done 已在队列里；回调等到这一刻才放行 b，之后等 a 收到停止请求。
+    调度循环停在回调里、不作事件间检查，a 的停止请求只能来自整批中止。阻塞放在 on_event 回调里、不放在进度回调（sink）里：进度回调
+    持有全体 worker 共用的锁，阻塞在那里会挡住 b。"""
+    queued, a_in_callback = threading.Event(), threading.Event()
+    a, b = _SlowStopHandle(released=True), _SlowStopHandle(released=True)
+
+    def a_gen(_job):
+        yield ScopeStarted(scope_id="a")
+        yield from _passing_events("a", "a:0")
+        queued.set()  # 生成函数在 scope_done 之后恢复执行：读线程已把 scope_done 放进队列
+        assert a.stopping.wait(10.0)
+        if end == "exit-1":
+            raise WorkerExitError(1, "worker 退出码 1")
+        if end == "bad-line":
+            raise _bad_line("a")
+
+    def b_gen(_job):
+        yield ScopeStarted(scope_id="b")
+        assert a_in_callback.wait(10.0)
+        raise WorkerExitError(3, "worker 退出码 3")
+
+    def on_event(job, event) -> None:
+        if job.scope_id == "a" and isinstance(event, ScenarioDone):
+            assert queued.wait(10.0)
+            a_in_callback.set()
+            assert a.stopping.wait(10.0), "整批中止没有落到 a 上"
+
+    res = schedule(_rm([_job("a"), _job("b")]), lambda _name: _HandleEngine({"a": (a, a_gen), "b": (b, b_gen)}), CollectSink(),
+                   on_event=on_event,
+                   opts=ScheduleOpts(max_concurrency=2, fail_fast=True, heartbeat_interval_s=0.05, grace_period_s=1.0))
+    jr = next(r for r in res.results if r.scope_id == "a")
+    assert (jr.status, jr.error_type, jr.message) == expected
+    assert a.graces == graces
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("heartbeat_s", [0, 0.05], ids=["no-reader-thread", "reader-thread"])
+@pytest.mark.parametrize("source", ["fail-fast", "interrupt"])
+def test_a_batch_abort_reaches_a_retry_attempt_after_the_previous_attempt_sent_scope_done(source, heartbeat_s):
+    """「调度循环已处理到 scope_done」只算这一次尝试的（ADR 0034 机制二「终结函数与真值表」stop_reason 条）：a 的第一次尝试交出 scope
+    开始与 scope_done（没有 step_done）之后以 80 退出，是会话未起的 network_error，job 级重试；第二次尝试还没有交出 scope_done 时遇到
+    整批中止（b 以非零退出码结束、给了 fail-fast，或使用方第一次中断）。中止落到第二次尝试上：aborted，说明是中止的那一句，第二次尝试
+    的句柄收到一次停止请求，第一次的没有收到。带着上一次尝试的标志时，整批中止会跳过第二次尝试，事件间检查也不把中止落到它上面。
+    起不起读线程结果相同。
+    先后由事件固定：第二次尝试的生成函数交出 scope 开始、恢复执行之后才有整批中止（不起读线程时，调度循环这时已处理完这一条、正在等
+    下一条，只有整批中止能停下它）；第二次尝试收到停止请求之后才结束。"""
+    resumed = threading.Event()
+    first, again = _SlowStopHandle(released=True), _SlowStopHandle(released=True)
+
+    def first_attempt(_job):
+        yield ScopeStarted(scope_id="a")
+        yield ScopeDone(scope_id="a")
+        raise WorkerExitError(80, "worker 退出码 80")
+
+    def second_attempt(_job):
+        yield ScopeStarted(scope_id="a")
+        resumed.set()
+        assert again.stopping.wait(10.0)
+
+    attempts = [(first, first_attempt), (again, second_attempt)]
+
+    class _RetryEngine(_HandleEngine):
+        def run_scope(self, job):  # a 每起一次 worker，取下一次尝试的句柄与生成函数
+            if job.scope_id != "a":
+                return super().run_scope(job)
+            handle, gen = attempts.pop(0)
+            return handle, gen(job)
+
+    scripts: dict = {}
+    jobs = [_job("a")]
+    opts = dict(max_concurrency=2, network_retry=1, retry_sleep=lambda _s: None, heartbeat_interval_s=heartbeat_s,
+                grace_period_s=1.0)
+    if source == "fail-fast":
+        def b_gen(_job):
+            yield ScopeStarted(scope_id="b")
+            assert resumed.wait(10.0)
+            raise WorkerExitError(3, "worker 退出码 3")
+
+        scripts["b"] = (_SlowStopHandle(released=True), b_gen)
+        jobs.append(_job("b"))
+        opts["fail_fast"] = True
+    else:
+        opts.update(interrupt=lambda: 1 if resumed.is_set() else 0, interrupt_poll_s=0.02)
+
+    res = schedule(_rm(jobs), lambda _name: _RetryEngine(scripts), CollectSink(), opts=ScheduleOpts(**opts))
+    jr = next(r for r in res.results if r.scope_id == "a")
+    abort_message = "fail-fast：其他 job 失败，本 job 被中止" if source == "fail-fast" else "收到中断信号：本 job 被中止"
+    assert attempts == []  # 起了两次 worker
+    assert (jr.status, jr.error_type, jr.message) == (Status.ABORTED, None, abort_message)
+    assert (first.graces, again.graces) == ([], [1.0])
+
+
+@pytest.mark.timeout(30)
 def test_a_truncation_after_scope_done_and_the_cutoff_follows_the_timeout_settled_when_hurrying():
     """调度循环处理到 scope_done 之后截止时刻到点：同样落定 timeout 并催收尾（ADR 0034 机制二「内容完整后停止原因不改判」）；worker 收尾
     时发出一行不合协议的事件，退出码未知、不算内容完整，判定跟随已落定的超时：error、timeout，说明在超时那一句之后接截断的事实与核对
@@ -2049,7 +2155,7 @@ def test_exit_code_after_stop_request_is_not_followed_by_another_stop():
 
 @pytest.mark.parametrize("exit_kind", ["sigkill", "network", "exception"])
 @pytest.mark.parametrize("trigger", ["deadline", "abort"])
-def test_non_clean_exit_after_complete_content_is_re_arbitrated(exit_kind, trigger):
+def test_non_clean_exit_after_scope_done_follows_the_timeout_or_the_exit(exit_kind, trigger):
     """调度循环已处理到 scope_done 之后 worker 非干净退出（SIGKILL 负码 / 80 / 普通异常）：不算内容完整。截止时刻已过的按首次仲裁
     记 timeout；中止标志已置而截止时刻未过的照它的退出判（与没有中止时相同），因为整批中止不落到已处理到 scope_done 的 job 上（ADR 0034
     机制二「终结函数与真值表」stop_reason 条）。改期望的原因：中止一组原先记 ABORTED，那正是该条列为被拒的取法——停下它的是它自己的
@@ -2111,7 +2217,7 @@ def test_synthesized_details_survive_sync_path_timeout_and_abort(trigger):
     """合成明细与判定分开（ADR 0034 机制二）：scope 级 error 合成 SKIPPED 之后 worker 非零退出。已过 deadline 的同步路径判 timeout；
     中止标志已置而截止时刻未过的照退出判：worker 先报的那一句保留、接退出的说明，开过而没有确认停止的会话使归因为 release_failed
     （整批中止不落到已处理到 scope_done 的 job 上，ADR 0034 机制二「终结函数与真值表」stop_reason 条；改期望的原因同
-    test_non_clean_exit_after_complete_content_is_re_arbitrated）。两种情形合成的明细都原样保留在 JobResult 里。"""
+    test_non_clean_exit_after_scope_done_follows_the_timeout_or_the_exit）。两种情形合成的明细都原样保留在 JobResult 里。"""
     import gherkai_core.schedule as sch
     from gherkai_core.errors import WorkerExitError
     from gherkai_core.model import SessionOpened

@@ -585,8 +585,8 @@ def test_done_then_deaf_fdholder_hits_drain_bound_and_is_judged_timeout(tmp_path
 
 
 def test_done_then_deaf_worker_is_killed_after_hurry_exit_and_judged_timeout(tmp_path):
-    """内容完整（scope_done 已到）后 worker 挂死且无视 SIGTERM：deadline 到点落定 timeout 并催停 → 宽限耗尽 SIGKILL → 管道 EOF、
-    负退出码 → 非干净退出不算内容完整，判定跟随催停时落定的 timeout（与无状态路径的 timed_out 一致）；不挂死。"""
+    """内容完整（scope_done 已到）后 worker 挂死且无视 SIGTERM：deadline 到点时落定 timeout 并催停，宽限耗尽后 worker 被 SIGKILL，
+    管道随之 EOF、退出码为负；非干净退出不算内容完整，判定跟随催停时落定的 timeout（与无状态路径的 timed_out 一致）；不挂死。"""
     import os
 
     pid_file = tmp_path / "pid"
