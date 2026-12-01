@@ -9,8 +9,9 @@
   摘要与判定明细树取 write 收到的 RunResult（由记录组装：状态取运行态，有判定明细的 job 附上明细）。
 
 不透明搬运（ADR 0027）：对 ReportRef 只「算一个链接」，绝不解析/重写/抽内容、不按 kind 分支。
-href 是 core 自算的导航链接（不受不透明铁律约束，铁律圈的是 ref）：local 把落在 run 树内的
-file:// 产物相对化（目录可整体搬走、链接不断），否则 href==ref；ref 永远原样保留、不改写。
+href 是 core 自算的导航链接（不受不透明铁律约束，铁律圈的是 ref）：local 按 ref 取回的本机路径分三支——落在 run 树内的是相对
+run 目录、按 URL 规则做百分号编码的路径（目录可整体搬走、链接不断），落在树外的是百分号编码之后的 file:// 绝对地址，不是本机文件的
+（s3://、https://…）原样等于 ref（ADR 0027「href 相对化」节）；ref 永远原样保留、不改写。
 （产物拷贝式 materialize 已否决——见 ADR 0027「被拒方案」；自包含由 href 相对化零成本达成。）
 
 无重型依赖：index.html 纯 Python 字符串拼装 + html.escape，单文件、零外链 JS/CSS
@@ -19,10 +20,10 @@ file:// 产物相对化（目录可整体搬走、链接不断），否则 href=
 from __future__ import annotations
 
 import html
+import os
 from pathlib import Path
 from typing import Callable
-from urllib.parse import urlparse
-from urllib.request import url2pathname
+from urllib.parse import quote_from_bytes
 
 from gherkai_core.device_session import console_url, device_label, representative_device
 from gherkai_core.adapters._atomic import atomic_write_json, atomic_write_text
@@ -47,7 +48,8 @@ def collect_report_index(result: RunResult, *, make_href: Callable[[ReportRef], 
     两者都非 None 即 step 级（Nova trajectory、两引擎 evidence；同 scenario 多条靠 step_index 区分）。
     遍历顺序（按运行定义的次序，每 job：scope 级 report_refs → 各 scenario 级 → 各 step 级）两 adapter 必须一致，故抽此共享函数。
 
-    href（导航链接）由 make_href(rr) 回调注入：Local 把 run 树内 file:// 产物相对化，其余情形 href 等于 ref；S3 版 href 恒等于 ref。
+    href（导航链接）由 make_href(rr) 回调注入：Local 按取回的本机路径分三支（树内是编码之后的相对路径，树外是编码之后的 file:// 绝对
+    地址，不是本机文件的等于 ref，见 `_relative_href`）；S3 版 href 恒等于 ref。
     **注意**：投影只产 href（导航用），不产 ref——原始 ref 的权威落盘处是 jobs/*.json（ResultStore 判定真值）
     与内存 RunResult，manifest（派生视图）不留 ref（无人读 + href 相对后 ref 会成绝对泄漏，ADR 0027）。
     """
@@ -92,7 +94,7 @@ class LocalReportStore:
         run_dir.mkdir(parents=True, exist_ok=True)
 
         # 扁平投影 report_index：从 result 树一次遍历（result 已含全部 report_refs，不逐条 append）。
-        # href 把 run 树内的 file:// 产物相对化（目录可整体搬走、链接不断，ADR 0027）；不拷贝产物。
+        # href 把 run 树内的本机产物相对化（目录可整体搬走、链接不断，ADR 0027）；不拷贝产物。
         index_entries = self._collect(result, run_dir)
 
         # manifest 是**纯派生导航视图**（ADR 0027）：不内嵌 result 真值副本——靠 run_id 软引用那次 run。
@@ -121,8 +123,8 @@ class LocalReportStore:
     def _collect(self, result: RunResult, run_dir: Path) -> list[dict]:
         """遍历 result 树投影 report_index（复用共享 collect_report_index）。
 
-        make_href：把落在 run 树内的本地产物相对化（→ index.html 所在 run_dir 的相对路径，目录可整体
-        搬走、链接不断）；远端（s3/http…）或落在树外的产物回落成 ref 本身（绝对，该条不可移植）。ref 全程不改写
+        make_href（`_relative_href`）：落在 run 树内的本地产物给相对 index.html 所在 run_dir 的路径（编码之后，目录可整体搬走、链接
+        不断）；落在树外的给编码之后的 file:// 绝对地址（该条不可移植）；不是本机文件的（s3/https…）给 ref 本身。ref 全程不改写
         （不透明铁律圈的是 ref、不是 href，ADR 0027）。（S3ReportStore 传自己的 make_href：href 恒等于 ref，见 s3.py。）
 
         run_dir.resolve() 循环外算一次（run 期间不变）——避免逐 ref 重复同一系统调用。
@@ -132,42 +134,53 @@ class LocalReportStore:
 
 
 def _relative_href(ref: str, resolved_run_dir: Path) -> str:
-    """把 run 树内的本地产物 ref 转成相对 run_dir 的 href；否则原样返回 ref（ADR 0027 href 相对化）。
+    """一条 ref 的导航链接（ADR 0027「href 相对化」节）。**只按 scheme 分支、绝不按 kind 分支**，三支：
 
-    只对本地文件（file:// 或裸本地路径，见 local_path_from_uri）相对化，远端 scheme（s3/http…）原样——
-    **只按 scheme 分支、绝不按 kind 分支**。产物路径 resolve() 后与已解析的 run_dir 算相对：防 macOS
-    /tmp↔/private/tmp 等 symlink 造假 ValueError → 误回落绝对（resolved_run_dir 已由调用方 resolve）。
-    产物落在 run_dir 树外（worker 没吃到落点环境变量、落了 SDK 临时目录）→ relative_to 抛错 → 回落 ref（绝对，不可移植）。
+    - 不是本机文件（`local_path_from_uri` 返回 None：s3/https… 与取不回绝对路径的）：原样返回 ref。
+    - 取回的路径 resolve() 之后落在 run_dir 树内：返回相对 run_dir（index.html 所在目录）的 POSIX 路径，按文件系统编码取字节、除 `/`
+      之外按 URL 的规则做百分号编码。路径里的 `#`、`?`、`%` 与第一段里的 `:` 因此不改变链接指向的文件（浏览器会把第一段里的 `:`
+      当作 scheme 的结尾）。两侧都 resolve：防 macOS /tmp↔/private/tmp 等 symlink 让 relative_to 误判成树外（resolved_run_dir
+      已由调用方 resolve）。
+    - 落在树外（worker 没吃到落点环境变量、落了 SDK 临时目录），或 resolve() 抛 ValueError、OSError（路径里有 NUL 等）：返回取回的
+      路径的 `Path.as_uri()`，即百分号编码之后的 file:// 绝对地址（该条不可移植）。取回的路径恒为绝对路径，as_uri 不会因相对路径抛错。
+
+    不抛错的范围：能按 UTF-8 编码的字符串都得到一条链接（ADR 0027「解析不出的 `ref` 不抛错」条），manifest 里的 href 因此恒为字符串；
+    进到这里的 ref 都已过协议核对，字符串能按 UTF-8 编码由它保证（ADR 0024「事件的读法」条第 13 项）。解释器解码非 UTF-8 字节时留下的
+    代理码元（U+DC80 到 U+DCFF）在后两支里都按原来的字节编码，同样得到链接。别的代理码元（如 U+D800）在 resolve 与 as_uri 里编码失败、
+    抛 UnicodeEncodeError，这里不另行接住：带着它的 ref 按 UTF-8 写进判定明细与报告时同样失败。
     """
     local = local_path_from_uri(ref)
     if local is None:
-        return ref  # 非本地文件（s3/http…）：无相对概念，原样
+        return ref
     try:
         rel = local.resolve().relative_to(resolved_run_dir)
     except (ValueError, OSError):
-        return ref  # 落在 run 树外 / 解析失败：回落绝对（该条不可移植，已知取舍）
-    return rel.as_posix()  # 相对 run_dir（index.html 所在目录）；POSIX 分隔符，URL/跨平台友好
+        return local.as_uri()
+    return quote_from_bytes(os.fsencode(rel.as_posix()), safe="/")
+
+
+# worker 写本机产物引用的开头，之后原样接本机的绝对路径（ADR 0024「事件的读法」条第 8 项）
+_FILE_PREFIX = "file://"
 
 
 def local_path_from_uri(ref: str) -> Path | None:
-    """若 ref 指向本地文件（file:// 或裸路径），返回 Path；远端（http/s3 等）返回 None。
+    """ref 指向本机文件时返回取回的路径，否则返回 None；只做字符串运算，对任何字符串都不抛错。
 
-    **公开小工具**（本模块 href 相对化之外的第二个消费者：前端解引用自有 schema 的产物 ref，ADR 0042
-    决策四）——`file://` → 路径的解析只此一份，别在别处再写第二份 urlparse+url2pathname。
-    对 ReportRef 的不透明搬运铁律（ADR 0027）不受影响：本函数只算路径、不读内容、不按 kind 分支。
+    **公开小工具**（本模块 href 相对化之外的第二个消费者：`compose.read_resource` 读自有 schema 的产物，ADR 0042 决策四「数据来源」
+    段）——从 ref 取回本机路径的写法只此一份，别处不另写。对 ReportRef 的不透明搬运铁律（ADR 0027）不受影响：本函数只算路径、不读
+    内容、不按 kind 分支。
 
-    用 url2pathname 正确还原 file:// URI：解 percent-encoding（如 %20→空格——Nova trajectory
-    文件名含中文/空格会被编码），并把 netloc(host) 并回路径。带非 localhost host 的（远端/UNC）→ None。
-    裸路径（无 scheme）当本地文件——生产不会出现（ADR 0024 保证 worker 报的 ref 恒带 scheme），是防御性分支。
+    只认 worker 的写法（ADR 0024「事件的读法」条第 8 项）：两个 worker 都把 `file://` 与原样的本机路径直接相接，路径里可以有 `#`、
+    `?`、`%` 一类字符，所以精确小写的 `file://` 开头去掉、余下原样当作路径，不按 URI 拆分与解码；没有这个开头的串原样当作路径。协议
+    只核 ref 是字符串，它不一定是合法的 URI。两种写法取回的路径都须是绝对路径，不以 `/` 开头的返回 None：`file://host/x`、
+    `file://localhost/x`、`file://rel`、相对的裸路径、空串不当作本机文件，不对本进程的当前目录解析——worker 的当前目录与读引用的一方
+    不同，解析出的会是别的文件。别的 scheme（`s3://`、`https://`、`FILE://`…）以字母开头，也由这一条返回 None。
+
+    core 自己产出、给人点开的地址（如 `LocalReportStore.write` 的返回值）用 `Path.as_uri()` 做了百分号编码，不是这种写法，也不经本函数
+    读回。
     """
-    parsed = urlparse(ref)
-    if parsed.scheme == "":  # 裸路径（无 scheme）：当本地文件（防御性，生产 ref 恒带 scheme）
-        return Path(ref)
-    if parsed.scheme == "file":
-        if parsed.netloc not in ("", "localhost"):
-            return None  # file://host/... 远端/UNC，不当本地文件
-        return Path(url2pathname(parsed.path))  # 解 percent-encoding
-    return None  # http/https/s3… 远端
+    path = ref[len(_FILE_PREFIX):] if ref.startswith(_FILE_PREFIX) else ref
+    return Path(path) if path.startswith("/") else None
 
 
 # ---- index.html 渲染（纯字符串，无模板引擎；按 kind 不分支，只回显）----

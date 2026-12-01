@@ -955,7 +955,8 @@ def events_db_path(report_dir: str | Path, run_id: str) -> Path:
 # ============================================================================
 # 本机后端报告目录的路径长度（ADR 0030 决定四「报告目录的路径长度」条）：入口在第一次访问报告目录之前检查两项，任一不过即以一句说明、
 # 退出码 2 结束，什么都不建。①总长：解析之后的绝对路径按文件系统编码不超过 `REPORT_DIR_MAX_BYTES` 字节，只看字符串。②每一层名字
-# 不另定字节数，由文件系统回答（`report_dir_too_long`）。
+# 不另定字节数，由文件系统回答（`report_dir_too_long`）。会起 worker 的入口另查路径能否按 UTF-8 编码（`report_dir_not_utf8`，同一决定
+# 的「报告目录的路径能按 UTF-8 编码」条）。
 # ============================================================================
 
 # 一个 run 的事件库文件名（`events_db_path`）
@@ -1037,6 +1038,28 @@ def _name_too_long(path: Path) -> str | None:
         except OSError as e:
             if e.errno == errno.ENAMETOOLONG:
                 return name
+    return None
+
+
+@dataclass(frozen=True)
+class ReportDirNotUtf8:
+    """报告目录的路径不能按 UTF-8 编码：`path` 是解析之后的绝对路径，其中带着解释器解码非 UTF-8 字节时留下的孤立代理码元。"""
+
+    path: str
+
+
+def report_dir_not_utf8(report_root: str | Path) -> ReportDirNotUtf8 | None:
+    """本机后端报告目录的路径能否按 UTF-8 编码（ADR 0030 决定四「报告目录的路径能按 UTF-8 编码」条），能即返回 None；只看字符串，
+    不碰文件系统、不打印。report_root 是入口解析之后的绝对路径。
+
+    路径里有不是 UTF-8 的字节时，解释器读进来的字符串带孤立的代理码元，按 UTF-8 编码即失败；由这个路径拼成的产物引用会带着它们，
+    过不了协议核对里字符串那一项（ADR 0024「事件的读法」条第 13 项）。只由会起 worker 的入口调用（`run` 与本机 `submit` 的前置检查），
+    查看类命令不调。与 `report_dir_too_long` 互不依赖：那一项按文件系统编码计长度，遇到代理码元不抛错。"""
+    path = str(report_root)
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        return ReportDirNotUtf8(path)
     return None
 
 
@@ -1461,31 +1484,28 @@ def read_resource(uri: str, *, s3=None, region: str | None = None, profile: str 
     解引用，引擎原生产物（report / trajectory / summary）仍只当链接；`model / wire / schedule / ReportStore`
     永不调本函数。
 
-    `file://` 复用 report_store 的 URI→路径解析（唯一一份，不写第三份）；`s3://` 走 boto `get_object`，
-    client 经与 `build_cloud_stores` 同一个 `_make_s3_client` 钩子拿（测试可 monkeypatch）。**`s3` 参数优先**：
-    调用方读多个对象时建一次复用，别逐次建 session。boto3 仍只惰性 import（`file://` 路径零 boto 依赖，
-    对齐「纯 local 路径绝不 import boto3」）。
-    读不到/解不开一律抛（ValueError 或底层 OSError/botocore 异常），best-effort 由调用方裹 try 决定（0042 决策二）。
+    两种引用都按 worker 的写法取回，不按 URI 拆分与解码（ADR 0024「事件的读法」条第 8 项）：按 URI 拆分时路径与对象键里 `#`、`?` 之后
+    的部分被截掉、`%41` 被还原成 `A`，报告前缀为 `build#4` 或 `build?4` 时读的都是 `build` 下的键。`s3://` 去掉这个开头，第一个 `/`
+    之前是桶名、之后原样是对象键（取法同 `jobs_object._parse_ref`），走 boto `get_object`；client 经与 `build_cloud_stores` 同一个
+    `_make_s3_client` 钩子拿（测试可 monkeypatch）。**`s3` 参数优先**：调用方读多个对象时建一次复用，别逐次建 session。其余的交给
+    report_store 的 `local_path_from_uri`（与报告链接的相对化共用一处，不写第三份），它认出本机文件即读那个路径。boto3 仍只惰性
+    import（本机文件零 boto 依赖，对齐「纯 local 路径绝不 import boto3」）。
+    读不到/解不开一律抛（缺桶名或对象键、不是本机文件也不是 s3 引用时 ValueError，否则是底层 OSError/botocore 异常），best-effort
+    由调用方裹 try 决定（0042 决策二）。
     """
-    from urllib.parse import urlparse
-
-    parsed = urlparse(uri)
-    if parsed.scheme in ("", "file"):
-        from gherkai_core.adapters.report_store.local import local_path_from_uri
-
-        path = local_path_from_uri(uri)
-        if path is None:  # file://host/…（远端/UNC）：不是本机文件
-            raise ValueError(f"不是本机可读的文件 URI：{uri}")
-        return path.read_bytes()
-    if parsed.scheme == "s3":
-        # s3://<bucket>/<key>：key 原样（上传器写 ref 时未做 percent-encoding，见 0029 的 key 计算）
-        bucket, key = parsed.netloc, parsed.path.lstrip("/")
+    if uri.startswith("s3://"):
+        bucket, _, key = uri[len("s3://"):].partition("/")
         if not bucket or not key:
-            raise ValueError(f"s3 URI 缺 bucket 或 key：{uri}")
+            raise ValueError(f"s3 引用缺桶名或对象键：{uri}")
         if s3 is None:
             s3 = _make_s3_client(region=region, profile=profile)
         return s3.get_object(Bucket=bucket, Key=key)["Body"].read()
-    raise ValueError(f"不支持的 URI scheme：{uri}")
+    from gherkai_core.adapters.report_store.local import local_path_from_uri
+
+    path = local_path_from_uri(uri)
+    if path is None:
+        raise ValueError(f"既不是本机文件的绝对路径，也不是 s3 引用：{uri}")
+    return path.read_bytes()
 
 
 # ============================================================================

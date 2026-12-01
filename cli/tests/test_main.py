@@ -3516,10 +3516,11 @@ def _explain_job(*, scope_id="features/login.feature:6"):
 
 
 def _explain_run(tmp_path, *, evidence=..., run_status=None, with_results=True, job_only=False,
-                 evidence_text=None, job=None):
+                 evidence_text=None, job=None, evidence_file="evidence/evidence.json"):
     """在 tmp_path/reports 下搭一个 run：run_meta/run_state + 一份 JobResult（+ 真 evidence.json）。
 
     evidence=None → step 2 不挂 evidence ref（no_ref）；evidence_text 给非 JSON 串 → unreadable；
+    evidence_file 是证据文件相对 run 目录的位置，ref 照 worker 的写法是 file:// 接原样的绝对路径（不做百分号编码）；
     with_results=False → 只落 run_meta/run_state（后台 run 还没有 job 得出结果时的零文件形态）；
     job_only=True → JobResult 有 job 级判定但零 step 记录（worker 没起来/起来就被掐）；
     job 给了就替换默认的 `_explain_job()`（scenario id 与 step 数须与之一致，判定记录照默认那份搭）。
@@ -3536,8 +3537,8 @@ def _explain_run(tmp_path, *, evidence=..., run_status=None, with_results=True, 
         payload = json.dumps(_evidence_fixture(), ensure_ascii=False)
     ev_path = None  # 证据文件在建 run 之后写进 run 目录：建 run 要求以 run 标识命名的位置还没有非空目录
     if evidence is not None or evidence_text is not None:
-        ev_path = root / run_id / "evidence" / "evidence.json"
-        refs2.insert(0, ReportRef(kind="evidence", ref=ev_path.resolve().as_uri(), label="evidence"))
+        ev_path = root / run_id / evidence_file
+        refs2.insert(0, ReportRef(kind="evidence", ref=f"file://{ev_path.resolve()}", label="evidence"))
     scenarios = [] if job_only else [
         ScenarioResult(scenario_id="features/login.feature:12", status=S.FAILED, duration_ms=22600.0, steps=[
             StepResult(index=0, status=S.PASSED, duration_ms=1100.0),
@@ -3747,6 +3748,20 @@ def test_explain_unreadable_and_unsupported_evidence(tmp_path, capsys):
     assert rc == 0 and "认不出" in out
     rc, out, _ = _explain(capsys, root, run_id, "--json")
     assert json.loads(out)["scopes"][0]["scenarios"][0]["steps"][2]["evidence_missing"] == "unsupported_schema"
+
+
+@pytest.mark.parametrize("evidence_file", ["evidence/build#4/evidence.json", "evidence/build?4/evidence.json",
+                                           "evidence/a%41 证据/evidence.json"])
+def test_explain_reads_local_evidence_whose_path_has_hash_question_or_percent(tmp_path, capsys, evidence_file):
+    """本机证据的路径里有 `#`、`?`、`%41`（ref 是 worker 的写法：file:// 接原样的路径）：explain 去掉 file:// 开头取回路径、不按 URI
+    拆分与解码（ADR 0024「事件的读法」条第 8 项），读到的是那一份证据；按 URI 解析时 `#`、`?` 之后的部分被截掉、`%41` 被还原成 `A`，
+    这一步会记为 unreadable。"""
+    thought = f"这一份在 {evidence_file}"
+    root, run_id = _explain_run(tmp_path, evidence=_evidence_fixture(thought=thought), evidence_file=evidence_file)
+    rc, out, _ = _explain(capsys, root, run_id, "--json")
+    step = json.loads(out)["scopes"][0]["scenarios"][0]["steps"][2]
+    assert rc == 0 and step["evidence_missing"] is None
+    assert step["evidence"]["acts"][0]["frames"][1]["thought"] == thought
 
 
 def test_explain_unknown_run_and_scope_exit_2(tmp_path, capsys):
@@ -5167,7 +5182,7 @@ def test_explain_recovers_unfinished_steps_from_the_event_stream(tmp_path, capsy
     """被中止 job 的 step 记录从事件流补取（ADR 0042 决策七）：没有 scenario_done 的 scenario 标 unfinished、其已执行完的 step 带
     record_source=events 与证据，被中止时正在执行的第三步与没到的第四步仍无记录；aborted_hint 为 null；文本标「记录取自事件流」。"""
     root, run_id = _explain_run(tmp_path, job_only=True)
-    ev_uri = (root / run_id / "evidence" / "evidence.json").resolve().as_uri()
+    ev_uri = f"file://{(root / run_id / 'evidence' / 'evidence.json').resolve()}"  # worker 的写法：file:// 接原样的路径
     _events_db_with_unfinished_scenario(root, run_id, "features/login.feature:6", ev_uri)
     rc, out, err = _explain(capsys, root, run_id, "--json")
     assert rc == 0 and err == ""
@@ -5582,8 +5597,10 @@ def test_explain_cloud_blocks_on_version_skew_before_any_cloud_read(monkeypatch,
     assert "本机 CLI 新于后端" in capsys.readouterr().err
 
 
-def test_explain_cloud_reads_evidence_from_s3(monkeypatch, capsys):
-    """云端后端：判定明细经 ResultStore 读回，证据经注入的 s3 client `get_object` 读回（s3:// 解引用路径）。"""
+@pytest.mark.parametrize("key", ["reports/r/ev.json", "build#4/r/ev.json", "build?4/r/ev.json"])
+def test_explain_cloud_reads_evidence_from_s3(monkeypatch, capsys, key):
+    """云端后端：判定明细经 ResultStore 读回，证据经注入的 s3 client `get_object` 读回（s3:// 解引用路径）。报告前缀含 `#` 或 `?` 时
+    对象键原样交给 client（ADR 0024「事件的读法」条第 8 项），按 URI 拆分时读的是 `build`。"""
     import io
 
     from gherkai_core.model import JobResult, JobState, ReportRef, RunState, ScenarioResult, StepResult, Votes
@@ -5592,7 +5609,7 @@ def test_explain_cloud_reads_evidence_from_s3(monkeypatch, capsys):
     jr = JobResult(job=job, status=Status.FAILED, session_id="s-1", scenarios=[
         ScenarioResult(scenario_id="features/login.feature:12", status=Status.FAILED, steps=[
             StepResult(index=2, status=Status.FAILED, votes=Votes(yes=0, total=1), message="断言未过",
-                       report_refs=(ReportRef(kind="evidence", ref="s3://bkt/reports/r/ev.json", label="evidence"),))])])
+                       report_refs=(ReportRef(kind="evidence", ref=f"s3://bkt/{key}", label="evidence"),))])])
     state = RunState(run_id="r", status=Status.FAILED, ended_at="t9",
                      jobs={job.scope_id: JobState(job.scope_id, Status.FAILED, claimed_at=_CLOUD_CLAIMED, result_id=_CLOUD_RESULT_ID)})
     monkeypatch.setattr(m.compose, "check_backend_skew", lambda **kw: (compose.SKEW_OK, "", "1.4.1"))
@@ -5607,7 +5624,7 @@ def test_explain_cloud_reads_evidence_from_s3(monkeypatch, capsys):
     monkeypatch.setattr(m.compose, "_make_s3_client", lambda **kw: _S3())
     rc = m.main(["explain", "r", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
     out = capsys.readouterr().out
-    assert rc == 0 and got == [("bkt", "reports/r/ev.json")]
+    assert rc == 0 and got == [("bkt", key)]
     step = json.loads(out)["scopes"][0]["scenarios"][0]["steps"][2]
     assert step["evidence"]["acts"][0]["vote"] is False and step["evidence_missing"] is None
 

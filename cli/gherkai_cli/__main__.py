@@ -1461,7 +1461,8 @@ def _local_report_root(args) -> "Path | int":
     所在的文件系统之前（`_check_report_dir_boundary`）；本机的 `status`（含 `--wait`）、`explain`、`list-runs`、`settle-runs` 在云端
     分支之后。云端后端（报告落点是键前缀）与 `run --no-report` 不经这里。解析只在这里做一次：各命令输出里的报告目录、run 目录与文件
     位置，以及给使用者照抄的整条命令带的 `--report-dir`（与 `--backend local` 一起经 `compose.local_locator` 拼出），都用这里的结果，
-    不回显使用者原样给的写法（ADR 0041 决策六「输出里的本机路径」）。"""
+    不回显使用者原样给的写法（ADR 0041 决策六「输出里的本机路径」）。路径能否按 UTF-8 编码不在这里查：只有会起 worker 的 `run` 与本机
+    `submit` 查（`_check_report_dir_boundary`），这样的报告目录里没有起过 worker 的 run，查看类命令照常读它。"""
     report_root = Path(args.report_dir).resolve()
     too_long = compose.report_dir_too_long(report_root)
     if too_long is not None:
@@ -1471,11 +1472,13 @@ def _local_report_root(args) -> "Path | int":
 
 
 def _check_report_dir_boundary(args) -> "Path | int | None":
-    """本机后端报告目录在前置检查里的两项（ADR 0030 决定四「报告目录的路径长度」条；ADR 0054 决策四「前置检查里的一次」）：先经
-    `_local_report_root` 做路径长度的检查（超长路径的打开会得到「名字太长」，不先查就会被报成写记录失败）；再做边界检查——报告目录所在的
-    文件系统不在本平台的清单里、或判断不了，打印 `_filesystem_rejected_message` 的那一句、返回 2；打开报告目录（或它最近一层已存在的
-    上级）失败（路径上有文件、没有权限、符号链接成环）打印写记录失败的那一句、返回 2。都过了返回解析之后的报告目录，之后建 run 与交给
-    后台推进进程的都是这一个路径。云端后端与 `run --no-report` 不建本机 run，什么都不做、返回 None。
+    """本机后端报告目录在前置检查里的三项（ADR 0030 决定四「报告目录的路径长度」条与「报告目录的路径能按 UTF-8 编码」条；ADR 0054
+    决策四「前置检查里的一次」）：先经 `_local_report_root` 做路径长度的检查（超长路径的打开会得到「名字太长」，不先查就会被报成写记录
+    失败）；再查路径能否按 UTF-8 编码（`compose.report_dir_not_utf8`），不能即打印 `_report_dir_not_utf8_message` 的那一句、返回 2——
+    这一项只在这里查，不放进 `_local_report_root`，查看类命令不查；最后做边界检查——报告目录所在的文件系统不在本平台的清单里、或判断
+    不了，打印 `_filesystem_rejected_message` 的那一句、返回 2；打开报告目录（或它最近一层已存在的上级）失败（路径上有文件、没有权限、
+    符号链接成环）打印写记录失败的那一句、返回 2。都过了返回解析之后的报告目录，之后建 run 与交给后台推进进程的都是这一个路径。云端
+    后端与 `run --no-report` 不建本机 run，什么都不做、返回 None。
 
     `run` 与本机 `submit` 经 `_plan_and_preflight` 共用这一处，排在补全运行定义、上传安装包、起隧道之前；本机 `submit` 由提交进程
     自己做，不过时不启动后台推进进程。这一次只为早拒：判断只读、什么都不建，保证来自建 run 时对暂存目录同一次打开的判断与取锁
@@ -1487,6 +1490,10 @@ def _check_report_dir_boundary(args) -> "Path | int | None":
     report_root = _local_report_root(args)
     if isinstance(report_root, int):
         return report_root
+    not_utf8 = compose.report_dir_not_utf8(report_root)
+    if not_utf8 is not None:
+        _progress(_report_dir_not_utf8_message(not_utf8))
+        return 2
     try:
         check = run_dir.check_report_dir(report_root)
     except OSError as e:
@@ -1678,6 +1685,17 @@ def _report_dir_too_long_message(too_long: "compose.ReportDirPathTooLong | compo
                 f"{too_long.limit_bytes} 字节的报告目录，每个 run 的记录、事件库与产物都放在它下面，路径再长就建不出或打不开。{how}")
     return (f"报告目录 {too_long.path} 的路径里有一层名字太长（{too_long.name}）：所在的文件系统不接受这样长的名字，"
             f"这个报告目录建不出来。{how}")
+
+
+def _report_dir_not_utf8_message(not_utf8: "compose.ReportDirNotUtf8") -> str:
+    """报告目录的路径不能按 UTF-8 编码时的一句（ADR 0030 决定四「报告目录的路径能按 UTF-8 编码」条）：`run` 与本机 `submit` 在前置
+    检查里给它（`_check_report_dir_boundary`），前台与后台同一句。说出了什么问题与怎么办。
+
+    回显的路径先按文件系统编码还原成字节，再把不是 UTF-8 的字节写成 `\\xff` 的形式，与使用者手里的字节一致；直接打印字符串会显示成
+    解释器内部的代理码元（`\\udcff`）。"""
+    shown = os.fsencode(not_utf8.path).decode("utf-8", "backslashreplace")
+    return (f"报告目录 {shown} 的路径里有不能按 UTF-8 编码的字符：执行时引擎 worker 报告的产物位置由这个路径拼成，必须能按 UTF-8 写出。"
+            "请换一个各层名字都按 UTF-8 编码的报告目录（--report-dir 选项，或配置文件里的 report-dir）。")
 
 
 def _record_not_written_message(e: BaseException, *, report_dir) -> str:

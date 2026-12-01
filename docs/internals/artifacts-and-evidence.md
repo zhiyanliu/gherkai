@@ -71,7 +71,7 @@
 这条链由以下四点确定：
 
 1. **产出方**：worker，在 step 结束时产出。此时它才持有引擎的材料（Nova 是刚写盘的 trajectory json，Midscene 是内存里的 `agent.dump.executions`），而非由 CLI 事后解析 SDK 产物。落盘分两处：`evidence.json` 由 worker 直接写进引擎产物目录；指向它的 `kind=evidence` 那条 `ref` 随 `step_done` 事件进入判定链，落在判定明细的 `step.report_refs`。
-2. **只解引用 `kind=="evidence"`**：`explain` 取得 step 的 `report_refs` 后只读 `kind=="evidence"` 那条（`_explain_read_evidence`），其余 `report` / `trajectory` / `summary` 与设备目标的 `device_session`（scope 级诊断文件，见 §2）**作为链接原样输出**。判据是「内容是否为本项目定义的 schema」：引擎原生格式随 SDK 版本漂移，解析它等于把引擎知识引入 CLI。读字节的唯一入口是 `compose.read_resource`（`file://` 复用 report_store 的 URI 到路径的解析，`s3://` 走 `get_object`）。
+2. **只解引用 `kind=="evidence"`**：`explain` 取得 step 的 `report_refs` 后只读 `kind=="evidence"` 那条（`_explain_read_evidence`），其余 `report` / `trajectory` / `summary` 与设备目标的 `device_session`（scope 级诊断文件，见 §2）**作为链接原样输出**。判据是「内容是否为本项目定义的 schema」：引擎原生格式随 SDK 版本漂移，解析它等于把引擎知识引入 CLI。读字节的唯一入口是 `compose.read_resource`（`file://` 复用 report_store 取回路径的那一处，去掉这个开头、余下原样当作路径，取回的须是绝对路径，不是的按读不到处理；`s3://` 去掉这个开头，第一个 `/` 之前是桶名、之后原样是对象键，走 `get_object`；两种都不按 URI 拆分与解码，路径或报告前缀里的 `#`、`?`、`%` 因此不会让它读到别处）。
 3. **截图只给地址、不内嵌图**：`frames[].screenshot` 是 `file://` 或 `s3://` URI，按上传器的同一套 key 规则**确定性计算得出**，因此可以先写进 `evidence.json`；字节则在这一步的 `step_done` 发出**之后**才交后台队列上传（cloud 后端；local 后端不经上传，截图字节在写 `evidence.json` 时已在盘上）。判定因此不受网络阻塞，字节通常在下一个 step 结束前到达。
 4. **文本形态是摘要，不是全文**：`explain` 默认每个 act 只渲染最后一个带 `thought` 的 frame（超长推理截断并指回 `--json` 或那份 `evidence.json`），其余 frame 只给出数量；`--full` 取消预算，`--all` 一并展开 passed step。文本里的 key 与 `--json` 字段名逐字相同，从文本对照 JSON 无需转换。
 

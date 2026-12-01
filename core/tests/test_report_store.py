@@ -282,44 +282,60 @@ def test_href_relativized_for_artifact_in_run_tree(tmp_path: Path):
     assert (run_dir / report_entry["href"]).read_text("utf-8") == "<html>原生报告</html>"
 
 
-def test_href_falls_back_absolute_for_artifact_outside_run_tree(tmp_path: Path):
-    # 产物落在 run 树外（worker 没吃到 NOVA_LOGS_DIR/MIDSCENE_RUN_DIR、落 SDK 临时目录）→ relative_to 抛错
-    # → href 回落绝对 file://（该条不可移植，已知取舍，ADR 0027）。非"所有 local href 都相对"。
+def test_href_for_artifacts_outside_the_run_tree_is_the_encoded_absolute_file_uri(tmp_path: Path):
+    # 产物落在 run 树外（worker 没吃到 NOVA_LOGS_DIR/MIDSCENE_RUN_DIR、落 SDK 临时目录）→ href 是 file:// 接百分号编码之后的绝对路径
+    # （该条不可移植，ADR 0027「href 相对化」节）。非"所有 local href 都相对"。ref 是 worker 的写法（file:// 接原样的路径），文件名里的
+    # `#` 原样留在 ref 里；href 里它被编码，浏览器不会把它之后的部分当作片段，链接解码之后仍是那个文件。
     outside = tmp_path / "elsewhere"; outside.mkdir()
-    html = outside / "x.html"; html.write_text("out", encoding="utf-8")
+    plain = outside / "x.html"; plain.write_text("out", encoding="utf-8")
+    hashed = outside / "build#4 报告.html"; hashed.write_text("hashed", encoding="utf-8")
     run = _rr("outside-run", [
         _jr("s", "midscene", status=Status.PASSED,
-            report_refs=(ReportRef(kind="report", ref=ResourceUri(f"file://{html}")),)),
+            report_refs=(ReportRef(kind="report", ref=ResourceUri(f"file://{plain}")),
+                         ReportRef(kind="report", ref=ResourceUri(f"file://{hashed}")))),
     ], status=Status.PASSED)
     store = LocalReportStore(tmp_path / "reports")
     store.write(run.run_id, run)
     m = json.loads((tmp_path / "reports" / "outside-run" / "manifest.json").read_text("utf-8"))
-    entry = m["report_index"][0]
-    assert entry["href"] == f"file://{html}"  # 回落绝对（树外，不可相对化）
+    assert [e["href"] for e in m["report_index"]] == [plain.as_uri(), hashed.as_uri()]
+    assert "#" not in m["report_index"][1]["href"] and "%234%20" in m["report_index"][1]["href"]
+    assert _uri_to_path(m["report_index"][1]["href"]).read_text("utf-8") == "hashed"
 
 
-def test_href_relativized_percent_encoded_path(tmp_path: Path):
-    # ref 含空格/中文 → file:// URI 会 percent-encode；相对化须能 url2pathname 还原、算出正确相对 href。
-    from urllib.parse import quote
+def test_href_in_the_run_tree_is_the_encoded_relative_path_of_the_raw_file_path(tmp_path: Path):
+    # ref 是 worker 的写法：file:// 接原样的本机路径，不做百分号编码（ADR 0024「事件的读法」条第 8 项）。路径里的空格、汉字、`#`、`?`、
+    # `%41` 都原样取回：按 URI 解析会截掉 `#` 与 `?` 之后的部分、把 `%41` 还原成 `A`，指向别的文件。href 是相对 run 目录、按 URL 规则
+    # 做百分号编码的路径（ADR 0027「href 相对化」节），第一段里的 `:` 同样编码（不然浏览器会把它前面的部分当作 scheme）；把 href 解码
+    # 之后从 run 目录读，得到的就是那个文件。
+    from urllib.parse import unquote
     run_dir = tmp_path / "reports" / "pe"
     sub = run_dir / "nova-trajectories"; sub.mkdir(parents=True)
-    src = sub / "trajectory 词条页.html"
+    src = sub / "trajectory 词条页#b?c%41.html"
     src.write_text("traj", encoding="utf-8")
-    ref = ResourceUri("file://" + quote(str(src)))  # 路径 percent-encode（空格→%20、中文→%XX）
+    decoy = sub / "trajectory 词条页"  # 按 URI 解析截掉 `#` 之后得到的路径：放一个别的文件，指错时读到的是它
+    decoy.write_text("decoy", encoding="utf-8")
+    colon = run_dir / "a:b"; colon.mkdir()
+    (colon / "x.html").write_text("colon", encoding="utf-8")
     run = _rr("pe", [
         _jr("s", "novaact", status=Status.PASSED,
-            report_refs=(ReportRef(kind="trajectory", ref=ref),)),
+            report_refs=(ReportRef(kind="trajectory", ref=ResourceUri(f"file://{src}")),
+                         ReportRef(kind="trajectory", ref=ResourceUri(f"file://{colon / 'x.html'}")))),
     ], status=Status.PASSED)
     store = LocalReportStore(tmp_path / "reports")
     store.write(run.run_id, run)
     m = json.loads((run_dir / "manifest.json").read_text("utf-8"))
-    entry = m["report_index"][0]
-    assert entry["href"] == "nova-trajectories/trajectory 词条页.html"  # 相对、已解码
-    assert (run_dir / entry["href"]).read_text("utf-8") == "traj"
+    first, second = (e["href"] for e in m["report_index"])
+    assert first == "nova-trajectories/trajectory%20%E8%AF%8D%E6%9D%A1%E9%A1%B5%23b%3Fc%2541.html"
+    assert second == "a%3Ab/x.html"
+    assert (run_dir / unquote(first)).read_text("utf-8") == "traj"
+    assert (run_dir / unquote(second)).read_text("utf-8") == "colon"
+    page = (run_dir / "index.html").read_text("utf-8")
+    assert f'<a href="{first}">' in page and f'<a href="{second}">' in page
 
 
 def test_file_uri_with_remote_host_kept_as_ref(tmp_path: Path):
-    # file://server/share/x.html（带非 localhost host，属远端/UNC）→ 不当本地文件、href 原样等于 ref
+    # file://server/share/x.html：去掉 file:// 之后余下的不以 / 开头，取不回绝对路径 → 不当本机文件、href 原样等于 ref（不对当前目录
+    # 解析；file://localhost/x 同样，见 test_local_path_from_uri_takes_the_raw_path_after_file_prefix）
     run = _rr("unc", [
         _jr("s", "e", status=Status.PASSED,
             report_refs=(ReportRef(kind="report", ref=ResourceUri("file://server/share/x.html")),)),
@@ -370,8 +386,8 @@ def test_href_relativized_through_symlinked_run_dir(tmp_path: Path):
 
 
 def test_href_relativized_for_bare_path_ref(tmp_path: Path):
-    # 裸路径 ref（无 scheme）当本地文件相对化（_local_path 的防御性分支，锁定行为）。
-    # 生产 ref 恒带 scheme（ADR 0024），此为防御分支——显式测，避免它悄悄失效或被误删。
+    # 裸路径 ref（无 scheme）原样当作本机路径相对化（ADR 0027「href 相对化」节）。两个 worker 都写 file://，但协议只核 ref 是字符串，
+    # 这一支由取回路径的规则给出——显式测，避免它悄悄失效或被误删。
     run_dir = tmp_path / "reports" / "bare"
     sub = run_dir / "nova-trajectories"; sub.mkdir(parents=True)
     src = sub / "act_0.html"; src.write_text("bare", encoding="utf-8")
@@ -384,6 +400,48 @@ def test_href_relativized_for_bare_path_ref(tmp_path: Path):
     store.write(run.run_id, run)
     m = json.loads((run_dir / "manifest.json").read_text("utf-8"))
     assert m["report_index"][0]["href"] == "nova-trajectories/act_0.html"  # 裸本地路径也相对化
+
+
+def test_refs_that_are_not_valid_uris_still_get_a_report_with_a_link_each(tmp_path: Path):
+    """协议只核 ref 是字符串，它不一定是合法的 URI（ADR 0027「解析不出的 `ref` 不抛错」条）。按 URI 解析时 `file://[` 与 `https://[` 都
+    抛错（Invalid IPv6 URL），本机报告随之写不出来；现在 write() 照常写出 manifest 与 index.html，每条都有 href：取不回绝对路径的
+    （`file://[`、`file://`、空串）与别的 scheme 原样等于 ref，含 NUL（resolve 抛错）的按树外给编码之后的 file:// 地址。解释器解码
+    非 UTF-8 字节时留下的代理码元（U+DC80 到 U+DCFF，两端各取一个）在树内与树外两支都按原来的字节编码。index.html 里的 `<a href>` 经
+    HTML 转义。"""
+    run_dir = tmp_path / "reports" / "odd"
+    outside = tmp_path / "elsewhere"
+    refs = ["file://[", "https://[", "", "file://", "file:///tmp/a\x00b.html", f"file://{run_dir}/x\udcff.html",
+            f"file://{outside}/y\udc80.html", 'https://example.com/"><script>']
+    run = _rr("odd", [
+        _jr("s", "e", status=Status.PASSED,
+            report_refs=tuple(ReportRef(kind="report", ref=ResourceUri(r)) for r in refs)),
+    ], status=Status.PASSED)
+    index = LocalReportStore(tmp_path / "reports").write(run.run_id, run)
+    m = json.loads((run_dir / "manifest.json").read_text("utf-8"))
+    outside_href = f"{outside.as_uri()}/y%80.html"
+    assert [e["href"] for e in m["report_index"]] == [
+        "file://[", "https://[", "", "file://", "file:///tmp/a%00b.html", "x%FF.html", outside_href,
+        'https://example.com/"><script>']
+    page = _uri_to_path(index).read_text("utf-8")
+    assert '<a href="file://[">' in page and '<a href="https://[">' in page and '<a href="">' in page
+    assert '<a href="file:///tmp/a%00b.html">' in page and '<a href="x%FF.html">' in page
+    assert f'<a href="{outside_href}">' in page
+    assert '<a href="https://example.com/&quot;&gt;&lt;script&gt;">' in page and "<script>" not in page
+
+
+def test_local_path_from_uri_takes_the_raw_path_after_file_prefix():
+    """取回本机路径的规则（ADR 0024「事件的读法」条第 8 项）：只认精确小写的 `file://` 开头，去掉它、余下原样当作路径（不解百分号、
+    不截 `#` 与 `?`）；没有这个开头的串原样当作路径；两种都须是绝对路径，否则不是本机文件（不对当前目录解析）。别的 scheme（以字母
+    开头）与 `file://[` 一类取不回绝对路径的串都由这一条返回 None，不抛错；以 `/` 开头的串即使后面带着 scheme 的形态，也是裸的绝对路径。"""
+    from gherkai_core.adapters.report_store.local import local_path_from_uri
+    assert local_path_from_uri("file:///a%41#b?c") == Path("/a%41#b?c")
+    assert local_path_from_uri("file:///a b/汉字.html") == Path("/a b/汉字.html")
+    assert local_path_from_uri("/bare/abs#1.html") == Path("/bare/abs#1.html")
+    assert local_path_from_uri("/x:y") == Path("/x:y")  # 以 / 开头，没有 scheme
+    assert local_path_from_uri("/s3://b/k") == Path("/s3://b/k")
+    for ref in ["file://localhost/x", "file://host/x", "file://rel", "file://", "file://[", "file:/x", "FILE:///x",
+                "s3://b/k", "https://[", "https://example.com/a", "C:/x", "rel/bare.html", ""]:
+        assert local_path_from_uri(ref) is None, ref
 
 
 def test_empty_report_refs_still_valid_index(tmp_path: Path):

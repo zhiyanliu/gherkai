@@ -3,7 +3,10 @@
 它的用例在 runtime/tests；这里核六个命令都经同一处检查、同一句说明，以及恰在上限上的报告目录真的能用（事件库真实建成、报告写成）。
 
 路径都建在真实文件系统上（系统临时目录之下），长度按解析之后的绝对路径、按文件系统编码计。超长那一次用真实进程执行六个命令：说明、
-退出码与「什么都没建、没有回溯」都是进程对外的表现。"""
+退出码与「什么都没建、没有回溯」都是进程对外的表现。
+
+文末一组核同一决定里「报告目录的路径能按 UTF-8 编码」条在命令行一侧的生效范围：只有 run 与本机 submit 在前置检查里查。不是 UTF-8
+的字节经命令行参数进来时由解释器解码，那一步属于真实进程的行为，所以用字节传参的真实进程核。"""
 from __future__ import annotations
 
 import os
@@ -127,3 +130,60 @@ def test_cloud_backend_and_no_report_are_not_checked(tmp_path, monkeypatch, caps
     assert m.main(["settle-runs", "--backend", "cloud", "--region", "us-east-1", "--report-dir", str(long)]) == 2
     assert reached == ["gherkai-"] and "路径太长" not in capsys.readouterr().err
     assert not (tmp_path / "long").exists()
+
+
+# ---- 报告目录的路径能按 UTF-8 编码（ADR 0030 决定四「报告目录的路径能按 UTF-8 编码」条）：只有会起 worker 的 run 与本机 submit 在前置
+# 检查里查，查看类命令、云端后端与 run --no-report 不查 ----
+
+
+def _not_utf8(shown: str) -> str:
+    return (f"报告目录 {shown} 的路径里有不能按 UTF-8 编码的字符：执行时引擎 worker 报告的产物位置由这个路径拼成，必须能按 UTF-8 写出。"
+            "请换一个各层名字都按 UTF-8 编码的报告目录（--report-dir 选项，或配置文件里的 report-dir）。")
+
+
+def test_run_and_submit_refuse_a_report_dir_that_is_not_utf8_given_as_bytes_in_real_processes(tmp_path):
+    """真实进程、以字节传参：报告目录里有一层名字是 b'\\xff'（不是 UTF-8），解释器按 surrogateescape 把它解码成孤立的代理码元，macOS 与
+    Linux 相同。run 与 submit 以退出码 2 结束，标准输出为空，没有回溯，没有「plan:」那一行之后的进度，标准错误的末行是这一句，回显的
+    路径把那个字节写成 `\\xff`；什么都不建。status 与 explain 不查这一项，照常说未找到 run。"""
+    work = tmp_path / "work"
+    work.mkdir()
+    feature = _write_feature(work)
+    report_dir = os.fsencode(str(tmp_path.resolve())) + b"/\xff/reports"
+    shown = f"{tmp_path.resolve()}/\\xff/reports"
+    env = _isolated_child_env(work)
+    before = _everything_under(tmp_path)
+    rid = "20300101T000000Z-aaaaaa"
+    for argv in (["run", str(feature)], ["submit", str(feature)], ["status", rid], ["explain", rid]):
+        proc = subprocess.run([sys.executable, "-P", "-m", "gherkai_cli", *argv, "--report-dir", report_dir], cwd=work, env=env,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        assert (proc.returncode, proc.stdout) == (2, ""), (argv, proc.stderr)
+        assert "Traceback" not in proc.stderr and "plan:" not in proc.stderr, (argv, proc.stderr)
+        last = proc.stderr.splitlines()[-1]
+        if argv[0] in ("run", "submit"):
+            assert last == _not_utf8(shown), argv
+        else:
+            assert last.startswith(f"未找到 run：{rid}") and "UTF-8" not in proc.stderr, (argv, proc.stderr)
+        assert _everything_under(tmp_path) == before, argv
+
+
+def test_viewing_commands_no_report_and_the_cloud_backend_do_not_check_utf8(tmp_path, monkeypatch, capsys):
+    """同一个不能按 UTF-8 编码的值（进程内直接给带代理码元的字符串）：查看类的 status、explain 照常往下走、说未找到 run，不出现这一句；
+    run --no-report 照常执行完；云端 submit 照常走到云端那一侧（比云端后端接口版本的那一步，替身让它以 2 结束、不连 AWS）。"""
+    monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
+    bad = str(tmp_path.resolve() / "\udcff" / "reports")
+    feature = str(_write_feature(tmp_path))
+    rid = "20300101T000000Z-aaaaaa"
+    for argv, rc in ((["status", rid], 2), (["explain", rid], 2), (["run", feature, "--no-report"], 0)):
+        assert m.main([*argv, "--report-dir", bad]) == rc, argv
+        cap = capsys.readouterr()
+        assert "UTF-8" not in cap.err + cap.out, argv
+    reached: list = []
+
+    def skew_gate(target, **kw):
+        reached.append(target.prefix)
+        return 2, None
+
+    monkeypatch.setattr(m, "_cloud_skew_gate", skew_gate)
+    assert m.main(["submit", feature, "--backend", "cloud", "--region", "us-east-1", "--report-dir", bad]) == 2
+    assert reached == ["gherkai-"] and "UTF-8" not in capsys.readouterr().err
+    assert sorted(os.listdir(tmp_path)) == ["demo.feature"]

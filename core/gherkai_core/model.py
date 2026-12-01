@@ -270,7 +270,9 @@ class ReportRef:
            时刻等，只作链接不解析，ADR 0051 决策 8），
            未来可 "video"/"trace"/"har"…（非枚举）。**粒度不由 kind 表达**，而由
            report_ref 挂在 StepResult/ScenarioResult/JobResult 哪一级表达（二者正交，ADR 0027）。
-    ref:   统一指针 URI（ResourceUri）——不假定是本地文件。本地产物用 file:// 前缀；未来可 s3://、https://。
+    ref:   统一指针（ResourceUri）——不假定是本地文件，也不保证是合法的 URI（协议只核它是字符串）。本地产物用 file:// 接原样的
+           本机路径，不做百分号编码；worker 上传到 S3 的用 s3://；以后可以是 https://。读回与生成链接都按这种写法取回、不按 URI
+           拆分与解码（ADR 0024「事件的读法」条第 8 项）。
     label: 可选人类可读锚文本；缺省由消费端（cli/WebUI 前端）回落 kind。
     """
 
