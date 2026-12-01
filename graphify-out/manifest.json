@@ -294,9 +294,9 @@
     "semantic_hash": ""
   },
   "CLAUDE.md": {
-    "mtime": 1796090170.934192,
-    "seen": 1796090260.912522,
-    "ast_hash": "5f3f662d9b16800f1518fd3a71874c42",
+    "mtime": 1796091366.7667966,
+    "seen": 1796091400.999529,
+    "ast_hash": "bdc41f0b81ac6f65c1c2cb430361b222",
     "semantic_hash": ""
   },
   "CONTEXT.md": {
@@ -1602,9 +1602,9 @@
     "semantic_hash": ""
   },
   "docs/ai-eng/README.md": {
-    "mtime": 1794370937.3072445,
-    "seen": 1794647585.074731,
-    "ast_hash": "4eeb299255a766e9d027ed00cdf1a0ee",
+    "mtime": 1796091366.7668574,
+    "seen": 1796091400.999566,
+    "ast_hash": "10e4af41fb92a2aaabed6a75a1db322a",
     "semantic_hash": ""
   },
   "docs/ai-eng/REFERENCES.md": {
@@ -2448,9 +2448,9 @@
     "semantic_hash": ""
   },
   "AGENTS.md": {
-    "mtime": 1796090170.934192,
-    "seen": 1796090260.912521,
-    "ast_hash": "5f3f662d9b16800f1518fd3a71874c42",
+    "mtime": 1796091366.7667966,
+    "seen": 1796091400.999527,
+    "ast_hash": "bdc41f0b81ac6f65c1c2cb430361b222",
     "semantic_hash": ""
   },
   "engines/midscene/src/worker/tunnel-warmup.test.mts": {
@@ -2850,9 +2850,9 @@
     "semantic_hash": ""
   },
   "docs/ai-eng/peer-review.md": {
-    "mtime": 1796090184.242804,
-    "seen": 1796090260.912568,
-    "ast_hash": "726dcfa3cb9d29fd1b6b1ac917cd1884",
+    "mtime": 1796091366.7669077,
+    "seen": 1796091400.999569,
+    "ast_hash": "886dbc13f78d5e6b7e39a9929e8de1f5",
     "semantic_hash": ""
   },
   ".claude/README.md": {
@@ -2994,9 +2994,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796090256.3252532,
-    "seen": 1796090260.912575,
-    "ast_hash": "06cf58f32dd2d8d6bd0738e23b68c040",
+    "mtime": 1796091395.7378743,
+    "seen": 1796091400.999576,
+    "ast_hash": "9f2f2883147333a6a75336a95adb0c43",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {
