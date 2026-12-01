@@ -78,7 +78,7 @@ opts = {                 // 时间单位统一为秒；代码字段名带 _s 后
 - **停止认领不撤销**：任何一次检查观察到已过停止认领的时刻即记下，此后起 worker 之前与重试之前的检查都按已过处理，判断是否做到期的结束写也用这个记下的事实、不重读墙钟。
 - **余下的 job 不再启动的来源只登记一处**：停止认领的时刻在第一次被检查观察到时登记，三种中止来源在中止标志第一次登记来源时登记，只记第一次；它随 `Execution` 交给落库服务，作结束写的来路。停止认领不并进中止标志：中止标志一经置位，执行中的 worker 就被停下，而停止认领只拦认领与重试、不停执行中的 job。
 - **run 级**：run 的状态只由各 job 的终态算出（[0031](./0031-job-lifecycle-states-and-severity.md) 决定三）；schedule 返回之后仍有未结束的 job 时，由落库服务以 `Execution` 交来的来路做结束写（[0030](./0030-realtime-persistence-seam.md) 决定三）。
-- **静默 worker 的超时如何触发**：超时检查在「每收一个事件后」做。worker 完全静默（卡在单次操作内、事件通道零输出）时，事件循环会阻塞在读上、检查永不触发（曾致 300s 超时拖到 ~620s）。故 schedule 用 `_heartbeat_wrap`（后台 reader 线程把 adapter 的纯 `Iterator[Event]` 喂进队列，事件正常流动时只搬事件、不读时钟，发现事件流截断时在这个 job 的停止锁里落定首次仲裁（[0034](./0034-detached-batch-reconciler.md) 机制二「事件流截断」小节「停止原因由在现场作决定的一方当场记下」条）；主侧 `queue.get(timeout=heartbeat_interval_s)` 超时即注入存活心跳）让循环周期性醒来查超时——**心跳在 schedule 层做一次、对所有 adapter 通用，Engine port 保持纯 `Iterator[Event]`**（机制细节见 [0028](./0028-transient-network-ssl-resilience.md)）。
+- **静默 worker 的超时如何触发**：超时检查在「每收一个事件后」做。worker 完全静默（卡在单次操作内、事件通道零输出）时，事件循环会阻塞在读上、检查永不触发（曾致 300s 超时拖到 ~620s）。故 schedule 用 `_heartbeat_wrap`（后台 reader 线程把 adapter 的纯 `Iterator[Event]` 喂进队列，只搬事件、不读时钟，读到事件流截断时把异常排进队列，停止原因由主侧取到它时落定（[0034](./0034-detached-batch-reconciler.md) 机制二「事件流截断」小节「停止原因由在现场作决定的一方当场记下」条）；主侧 `queue.get(timeout=heartbeat_interval_s)` 超时即注入存活心跳）让循环周期性醒来查超时——**心跳在 schedule 层做一次、对所有 adapter 通用，Engine port 保持纯 `Iterator[Event]`**（机制细节见 [0028](./0028-transient-network-ssl-resilience.md)）。
 
 ### 网络瞬时故障的 job 级重试（[0028](./0028-transient-network-ssl-resilience.md)）
 

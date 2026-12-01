@@ -282,9 +282,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0028-transient-network-ssl-resilience.md": {
-    "mtime": 1796037156.55547,
-    "seen": 1796042875.86978,
-    "ast_hash": "7afd5b5f0a90a0bfaefc59aaf7a5541b",
+    "mtime": 1796106209.6796322,
+    "seen": 1796106304.826633,
+    "ast_hash": "443b248a128a8eca1c734a5d318c991b",
     "semantic_hash": ""
   },
   "tools/e2e_harness.md": {
@@ -432,15 +432,15 @@
     "semantic_hash": "01bc939adc6973eaad56c15f4fdbedb6"
   },
   "docs/adr/0024-worker-core-protocol.md": {
-    "mtime": 1796093569.705613,
-    "seen": 1796093672.229538,
-    "ast_hash": "10aa42013c1f0288c24b093073c9fd3d",
+    "mtime": 1796106080.6714208,
+    "seen": 1796106304.8266299,
+    "ast_hash": "ee8c7cbded51821379924be2d347d1bb",
     "semantic_hash": ""
   },
   "docs/adr/0026-schedule-module.md": {
-    "mtime": 1796058404.4503489,
-    "seen": 1796059347.8037279,
-    "ast_hash": "dd0a281e14cfbea75a479dfa6c5e96e8",
+    "mtime": 1796106209.67943,
+    "seen": 1796106304.826632,
+    "ast_hash": "d21f9b98288b6a2f328acf575a658926",
     "semantic_hash": ""
   },
   "docs/adr/0027-runreport-aggregation-index.md": {
@@ -480,9 +480,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0034-detached-batch-reconciler.md": {
-    "mtime": 1796093569.7062602,
-    "seen": 1796093672.229543,
-    "ast_hash": "a1ac8d5d59b0a4c1147f26b19df4f754",
+    "mtime": 1796106080.6704037,
+    "seen": 1796106304.8266351,
+    "ast_hash": "2eed8986e80ee0a789e32add3c51b22e",
     "semantic_hash": ""
   },
   "engines/midscene/README.md": {
@@ -1338,9 +1338,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0042-step-evidence-and-explain.md": {
-    "mtime": 1796089235.7002642,
-    "seen": 1796089347.6504252,
-    "ast_hash": "a59df8c86753168159cb0b5eab0f48e7",
+    "mtime": 1796106080.670812,
+    "seen": 1796106304.8266392,
+    "ast_hash": "209f0dd89f5ec7f1b1673ed21200dcba",
     "semantic_hash": ""
   },
   "engines/midscene/src/worker/evidence.mts": {
@@ -2994,9 +2994,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796105624.0855596,
-    "seen": 1796105631.017525,
-    "ast_hash": "a77b688c7dd941d92e2dedff4a7de4a0",
+    "mtime": 1796106209.8508935,
+    "seen": 1796106304.826655,
+    "ast_hash": "0778cda4f322d8f7e4f4f85b1f86e877",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {
