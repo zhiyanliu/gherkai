@@ -362,11 +362,11 @@ def test_fail_fast_stops_multiple_deaf_victims_in_parallel(tmp_path):
     lock = threading.Lock()
 
     class _Sink(CollectSink):
-        def __call__(self, ev):
-            super().__call__(ev)
-            if isinstance(ev, ScopeStarted) and ev.scope_id in ("v1", "v2", "c"):
+        def __call__(self, job, ev):
+            super().__call__(job, ev)
+            if isinstance(ev, ScopeStarted) and job.scope_id in ("v1", "v2", "c"):
                 with lock:
-                    ready.add(ev.scope_id)
+                    ready.add(job.scope_id)
                     if ready == {"v1", "v2", "c"}:
                         gate.write_text("go")  # 两个 victim 与 crash job 都已就绪：放 crash job 崩（它在 scenario_started 之后等这个文件）
 
@@ -890,8 +890,8 @@ def test_real_worker_is_stopped_at_the_run_deadline_and_the_queued_job_never_sta
         return datetime.now(timezone.utc) + timedelta(seconds=offset["s"])
 
     class _Sink(CollectSink):
-        def __call__(self, ev):
-            super().__call__(ev)
+        def __call__(self, job, ev):
+            super().__call__(job, ev)
             if ev.type == "scenario_started":
                 offset["s"] = 60.0  # worker 已在执行：墙钟拨到离期限约一秒
 
@@ -945,10 +945,10 @@ def test_real_workers_are_stopped_when_the_run_is_found_ended_elsewhere(tmp_path
     settled: list[str] = []
 
     class _Sink(CollectSink):
-        def __call__(self, ev):
-            super().__call__(ev)
+        def __call__(self, job, ev):
+            super().__call__(job, ev)
             if isinstance(ev, ScopeStarted):
-                started.append(ev.scope_id)
+                started.append(job.scope_id)
                 if len(started) == 2:  # 两个 worker 都在执行：另一个进程把 run 记为已结束，随后这条事件的 job 状态写才落下
                     out = subprocess.run([sys.executable, "-c", settle, str(root)], capture_output=True, text=True, timeout=30)
                     settled.append(out.stdout.strip())

@@ -135,13 +135,17 @@ class FakeEngine:
 
 
 class CollectSink:
-    """收集所有事件（按到达序）的 sink，供断言。线程安全由 schedule 的 sink_lock 保证。"""
+    """收集所有事件（按到达序）的 sink，供断言。线程安全由 schedule 的 sink_lock 保证。
+
+    events 只收事件；pairs 另记调度连同事件交来的 job 的 scope_id，供断言事件归属（`ports.Sink`）。"""
 
     def __init__(self) -> None:
         self.events: list[Event] = []
+        self.pairs: list[tuple[str, Event]] = []
 
-    def __call__(self, event: Event) -> None:
+    def __call__(self, job: Job, event: Event) -> None:
         self.events.append(event)
+        self.pairs.append((job.scope_id, event))
 
 
 class FakeResolver:

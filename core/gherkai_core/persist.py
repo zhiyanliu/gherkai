@@ -19,7 +19,8 @@ Store **ports**（不含具体 adapter、不含执行 reducer）的服务，组�
 之前别处已把 run 结束时不覆盖已有的终态、不生成报告，抛 `RunAlreadyEnded`。
 
 并发：写 RunStore 的路径有三条——认领与 RUNNING 中间态刷在 **worker 线程**（认领在起 worker 之前；RUNNING 经 on_event，在 schedule 的
-sink_lock **之外** fire，故落库不堵别的 worker 的进度显示）、job 终态写在 **主线程**（经 on_job_complete，在 schedule 等待 job 完成的
+sink_lock **之外** fire，故落库不堵别的 worker 的进度显示；写哪个 job 的条目按 schedule 连同事件交来的 job 定位，不读事件体里的
+scopeId）、job 终态写在 **主线程**（经 on_job_complete，在 schedule 等待 job 完成的
 循环里串行调用）。RunStore 的每个写入口对并发的别的写入方都是安全的（本机建 run 之后的写入口在文件锁内读改写，云端的每一次写都
 带条件），跨进程的别的写入方由它们挡住；本服务**自持一把锁**另有两个用处：护住进程内记下的代表会话与认领时刻（`_session`、`_claimed_at`，读改写跨线程），并让同一
 进程里的写按调用次序依次落库。保存明细也在这把锁内（连同本机组合根给的判定存储在保存失败时的退避重试，最多约 7 秒）：停手信号的发布
@@ -37,6 +38,7 @@ from gherkai_core.errors import RunAlreadyEnded
 from gherkai_core.model import (
     TERMINAL_STATUSES,
     Event,
+    Job,
     JobResult,
     JobState,
     ResourceUri,
@@ -184,24 +186,28 @@ class RunPersistence:
         if not self._run_store.update_job_state(self._run_id, job_state):
             self._ended.set()
 
-    def on_event(self, event: Event) -> None:
+    def on_event(self, job: Job, event: Event) -> None:
         """事件旁路观察者（注入 schedule 的 on_event，在 sink_lock **之外**调，ADR 0030 决定三）：
         收 SessionOpened（origin 不是 attempted，ADR 0051 决策 4：scope_started 之前的准备期 job 即算 RUNNING）或 ScopeStarted 实时刷该 job 为
         RUNNING，session_id 按代表会话规则（scope_started 的值一经取到锁定；此前取最近一条非 attempted 的 session_opened；
         attempted 不写入），写入永不带 None 覆盖已有值；认领时刻原样带上。
 
+        运行态里的条目、记下的代表会话与认领时刻都按调度交来的 job 定位，不读事件体里的 scopeId：一条事件属于哪个 job 由通道决定
+        （ADR 0030 决定一「回调的形态」小节）。事件体把 scopeId 写成别的 job 的标识时，写的仍是这个 job 的条目，别的 job 不受影响。
+
         在 worker 线程被调、多 worker 并发——故写 store 经本服务的锁串行（跨线程安全）。
         放在 sink_lock 外，故这次磁盘 RMW 不阻塞别的 worker 的进度显示（与 sink 分离的关键）。
         """
         if isinstance(event, (ScopeStarted, SessionOpened)):
+            scope_id = job.scope_id
             with self._lock:
-                current, locked = self._session.get(event.scope_id, (None, False))
+                current, locked = self._session.get(scope_id, (None, False))
                 session_id, locked = representative_session(current, locked, event)
-                self._session[event.scope_id] = (session_id, locked)
+                self._session[scope_id] = (session_id, locked)
                 if isinstance(event, SessionOpened) and event.origin == "attempted" and session_id is None:
                     return  # 结果未知的尝试不产生带 None 的写入（job 态由后续事件或终态写落）
-                self._write_job_state(JobState(scope_id=event.scope_id, status=Status.RUNNING, session_id=session_id,
-                                               claimed_at=self._claimed_at.get(event.scope_id)))
+                self._write_job_state(JobState(scope_id=scope_id, status=Status.RUNNING, session_id=session_id,
+                                               claimed_at=self._claimed_at.get(scope_id)))
 
     def on_job_complete(self, jr: JobResult) -> None:
         """每个由执行结果结束的 job 完成（在主线程等待 job 完成的循环里串行调用）：逐 job 的提交点——判定明细【先】存，再以终态写记下

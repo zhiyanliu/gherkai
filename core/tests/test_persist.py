@@ -2,10 +2,11 @@
 
 四刀审计发现 RunPersistence 此前零直接单测（只经 cli 端到端间接覆盖）。这里把它的核心契约钉到 core 层：
 逐 job 的提交点（明细先存成带标识的一份、终态写后写并点名它，ADR 0030 决定三「点名」条）/ on_event 只对 ScopeStarted 与非 attempted
-的 SessionOpened 刷 RUNNING / finalize 的结束写（ADR 0031 决定三「结束写」小节）、从记录组装结果（明细按运行态里点名的标识读回，不用
-内存里的那一份）、无报告路径与报告失败隔离 / 别处已结束 run 时不覆盖、不写报告 / begin 初始投影 / aborted 血缘保留 / 认领与认领时刻的
-保留、重试之前的读、三处发现汇成的停手信号（ADR 0054 决策五）/ 没有记录的执行在内存里按同一套规则组装结果。
-末尾几条经 schedule 走完整的前台路径，验运行期限的结束写与「发现 run 已被别处结束之后不再写」。
+的 SessionOpened 刷 RUNNING，按调度交来的 job 定位、不读事件体里的 scopeId（ADR 0030 决定一「回调的形态」小节）/ finalize 的结束写
+（ADR 0031 决定三「结束写」小节）、从记录组装结果（明细按运行态里点名的标识读回，不用内存里的那一份）、无报告路径与报告失败隔离 /
+别处已结束 run 时不覆盖、不写报告 / begin 初始投影 / aborted 血缘保留 / 认领与认领时刻的保留、重试之前的读、三处发现汇成的停手信号
+（ADR 0054 决策五）/ 没有记录的执行在内存里按同一套规则组装结果。
+末尾几条经 schedule 走完整的前台路径，验运行期限的结束写、「发现 run 已被别处结束之后不再写」与事件体的 scopeId 写成别的 job 时的归属。
 """
 from __future__ import annotations
 
@@ -185,9 +186,9 @@ def test_on_event_runs_only_on_scope_started():
     calls, run, result, report = _recording()
     p = RunPersistence("r", run, result, report)
 
-    p.on_event(ScopeStarted(scope_id="a", session_id="s1"))            # → 刷 RUNNING
-    p.on_event(StepDone(scenario_id="a:0", step_index=0, status=Status.PASSED, votes=Votes(1, 1)))  # → 不刷
-    p.on_event(ScenarioDone(scenario_id="a:0", status=Status.PASSED))  # → 不刷
+    p.on_event(_job("a"), ScopeStarted(scope_id="a", session_id="s1"))            # → 刷 RUNNING
+    p.on_event(_job("a"), StepDone(scenario_id="a:0", step_index=0, status=Status.PASSED, votes=Votes(1, 1)))  # → 不刷
+    p.on_event(_job("a"), ScenarioDone(scenario_id="a:0", status=Status.PASSED))  # → 不刷
 
     updates = [js for (s, m, js) in calls if m == "update_job_state"]
     assert len(updates) == 1  # 只有 ScopeStarted 触发了一次
@@ -489,7 +490,7 @@ def test_the_stop_signal_is_published_inside_the_store_lock(how):
     elif how == "still_open":
         assert p.still_open() is False
     elif how == "running_write":
-        p.on_event(ScopeStarted(scope_id="a"))
+        p.on_event(_job("a"), ScopeStarted(scope_id="a"))
     else:
         p.on_job_complete(_jr("a"))
     assert held == [True] and p.ended_elsewhere() is True
@@ -620,7 +621,7 @@ def test_aborted_job_preserves_session_id_through_realtime_write(tmp_path, lock_
     # 用真 LocalRunStore（非 fake）验真合并语义：RUNNING 阶段刷了血缘，aborted 终态写不应清掉它。
     p, run_store, _, _ = _local(tmp_path, ("s",), lock_holder=lock_holder)
     # ① ScopeStarted 刷 RUNNING + 血缘（worker 线程经 sink 的路径）
-    p.on_event(ScopeStarted(scope_id="s", session_id="sess-1"))
+    p.on_event(_job("s"), ScopeStarted(scope_id="s", session_id="sess-1"))
     # ② aborted 终态：in-flight 被掐的 jr 带 session_id（schedule 的 result 已从 ScopeStarted 累积，见 _reduce）
     p.on_job_complete(_jr("s", Status.ABORTED, session_id="sess-1"))
     js = run_store.load_run_state("r").jobs["s"]
@@ -647,7 +648,7 @@ def test_running_phase_has_no_data_plane_file_until_complete(tmp_path, lock_hold
     p, run_store, result_store, _ = _local(tmp_path, ("s",), lock_holder=lock_holder)
 
     # —— RUNNING 阶段（job 开始运行、尚未完成）——
-    p.on_event(ScopeStarted(scope_id="s", session_id="sess-1"))
+    p.on_event(_job("s"), ScopeStarted(scope_id="s", session_id="sess-1"))
     # 控制面：run_state 显示 running（进度可见），还没有点名
     js = run_store.load_run_state("r").jobs["s"]
     assert (js.status, js.result_id) == (Status.RUNNING, None)
@@ -673,7 +674,7 @@ def test_run_status_follows_the_terminal_writes_and_the_last_one_ends_the_run(tm
     p.on_job_complete(_jr("a", Status.ERROR))
     state = run_store.load_run_state("r")
     assert (state.status, state.jobs["a"].status, state.jobs["b"].status) == (Status.RUNNING, Status.ERROR, Status.PENDING)
-    p.on_event(ScopeStarted(scope_id="b", session_id="sess-b"))
+    p.on_event(_job("b"), ScopeStarted(scope_id="b", session_id="sess-b"))
     p.on_job_complete(_jr("b", Status.PASSED, session_id="sess-b"))
     state = run_store.load_run_state("r")
     assert (state.status, state.ended_at) == (Status.ERROR, _NOW_ISO)
@@ -687,11 +688,11 @@ def test_on_event_session_opened_sets_running_and_never_writes_none_session_id()
 
     calls, run, result, report = _recording()
     p = RunPersistence("r", run, result, report)
-    p.on_event(SessionOpened(scope_id="a", name="A", origin="created", session_id="arn:A"))
-    p.on_event(SessionOpened(scope_id="a", name="T", origin="attempted"))            # 结果未知的尝试：不写 None
-    p.on_event(SessionOpened(scope_id="a", name="B", origin="created", session_id="arn:B"))  # 换台：后到覆盖
-    p.on_event(ScopeStarted(scope_id="a", session_id="arn:B"))                        # 锁定
-    p.on_event(SessionOpened(scope_id="a", name="C", origin="discovered", session_id="arn:C"))  # 锁定后不改写
+    p.on_event(_job("a"), SessionOpened(scope_id="a", name="A", origin="created", session_id="arn:A"))
+    p.on_event(_job("a"), SessionOpened(scope_id="a", name="T", origin="attempted"))            # 结果未知的尝试：不写 None
+    p.on_event(_job("a"), SessionOpened(scope_id="a", name="B", origin="created", session_id="arn:B"))  # 换台：后到覆盖
+    p.on_event(_job("a"), ScopeStarted(scope_id="a", session_id="arn:B"))                        # 锁定
+    p.on_event(_job("a"), SessionOpened(scope_id="a", name="C", origin="discovered", session_id="arn:C"))  # 锁定后不改写
     p.on_job_complete(_jr("a", Status.ERROR, session_id=None))                        # 终态写退回已记的代表会话
     updates = [js for (s, m, js) in calls if m == "update_job_state"]
     assert [(js.status, js.session_id) for js in updates] == [
@@ -707,8 +708,25 @@ def test_on_event_only_attempted_sessions_write_nothing():
 
     calls, run, result, report = _recording()
     p = RunPersistence("r", run, result, report)
-    p.on_event(SessionOpened(scope_id="a", name="T", origin="attempted"))
+    p.on_event(_job("a"), SessionOpened(scope_id="a", name="T", origin="attempted"))
     assert [m for (_, m, _) in calls if m == "update_job_state"] == []
+
+
+# ---- 事件归属由通道决定（ADR 0030 决定一「回调的形态」小节）：on_event 按调度交来的 job 定位，不读事件体里的 scopeId ----
+def test_on_event_locates_by_the_given_job_not_by_the_event_scope_id():
+    """a 的事件把 scopeId 写成 b：执行中的写写的是 a 的条目、带 a 的会话，不碰 b；之后 b 的终态写不带会话时退回的是 b 自己已记的值
+    （没有），不是从 a 的事件记下的 sess-A。"""
+    from gherkai_core.model import SessionOpened
+
+    calls, run, result, report = _recording(commit=CommitOutcome.OPEN)
+    p = RunPersistence("r", run, result, report, clock=lambda: _NOW)
+    p.on_event(_job("a"), SessionOpened(scope_id="b", name="A", origin="created", session_id="sess-A"))
+    p.on_event(_job("a"), ScopeStarted(scope_id="b", session_id="sess-A"))
+    p.on_job_complete(_jr("b", Status.ERROR))
+    updates = [js for (_, m, js) in calls if m == "update_job_state"]
+    assert [(js.scope_id, js.status, js.session_id) for js in updates] == [("a", Status.RUNNING, "sess-A")] * 2
+    ((final,), _ended_at) = next(arg for (_, m, arg) in calls if m == "commit_job_states")
+    assert (final.scope_id, final.status, final.session_id) == ("b", Status.ERROR, None)
 
 
 # ---- ADR 0054 决策五：落库服务向调度循环提供认领、重试之前的读与停手信号；认领时刻在此后的写里保留 ----
@@ -721,7 +739,7 @@ def test_claim_writes_the_claim_time_and_later_job_writes_keep_it(tmp_path, lock
     state = run_store.load_run_state("r")
     assert (state.status, state.claim_count) == (Status.RUNNING, 1)
     assert (state.jobs["s"].status, state.jobs["s"].claimed_at) == (Status.RUNNING, instant_to_iso(_CLAIMED))
-    p.on_event(ScopeStarted(scope_id="s", session_id="sess-1"))
+    p.on_event(_job("s"), ScopeStarted(scope_id="s", session_id="sess-1"))
     js = run_store.load_run_state("r").jobs["s"]
     assert (js.status, js.session_id, js.claimed_at) == (Status.RUNNING, "sess-1", instant_to_iso(_CLAIMED))
     p.on_job_complete(_jr("s", Status.PASSED))
@@ -750,7 +768,7 @@ def test_job_state_write_that_finds_the_run_ended_raises_the_stop_signal(tmp_pat
     assert run_store.end_run("r", settled, ended_at="t5") is True
     assert p.ended_elsewhere() is False  # 只有写或读的时候才发现
     if write == "on_event":
-        p.on_event(ScopeStarted(scope_id="s", session_id="sess-1"))
+        p.on_event(_job("s"), ScopeStarted(scope_id="s", session_id="sess-1"))
     else:
         p.on_job_complete(_jr("s", Status.PASSED))
     assert p.ended_elsewhere() is True
@@ -810,8 +828,8 @@ def test_deadline_finalize_ends_unstarted_jobs_by_the_end_write(tmp_path, lock_h
                    deadline_at=(base + timedelta(seconds=1000)).isoformat())
 
     class _Sink(CollectSink):  # a 的内容一完整，墙钟就越过停止启动的时刻（期限减 60 秒）
-        def __call__(self, event) -> None:
-            super().__call__(event)
+        def __call__(self, job, event) -> None:
+            super().__call__(job, event)
             if isinstance(event, ScopeDone):
                 t["s"] = 950.0
 
@@ -857,3 +875,97 @@ def test_found_ended_during_execution_stores_nothing_more_and_finalize_raises():
         p.finalize(ex)
     assert exc.value.recorded is recorded
     assert not any(m in ("save_job_result", "commit_job_states", "end_run", "write") for m in _methods(calls))
+
+
+# ---- 前台实时落库的事件归属（ADR 0030 决定一「回调的形态」小节；ADR 0024「字段语义」节 scopeId 条）----
+
+def _foreground_two_jobs(tmp_path, lock_holder, behaviors, *, max_concurrency, after_event=None):
+    """经 schedule 走前台路径（真 LocalRunStore 与 LocalResultStore，报告用记录调用的替身）执行 a、b 两个 job，另记下每一次执行中的写。
+    after_event(job, event) 在落库服务处理完一条事件之后调用，供用例安排两个 worker 的先后。"""
+    from gherkai_core.schedule import ScheduleOpts, schedule
+    from tests.fake_engine import CollectSink, FakeEngine, FakeResolver
+
+    _, _, _, report = _recording()
+    p, run_store, result_store, meta = _local(tmp_path, ("a", "b"), report_store=report, lock_holder=lock_holder)
+    writes: list[JobState] = []
+    real_update = run_store.update_job_state
+
+    def spy(run_id, job_state):
+        writes.append(job_state)
+        return real_update(run_id, job_state)
+
+    run_store.update_job_state = spy
+
+    def on_event(job, event):
+        p.on_event(job, event)
+        if after_event is not None:
+            after_event(job, event)
+
+    ex = schedule(meta, FakeResolver(FakeEngine(behaviors)), CollectSink(),
+                  opts=ScheduleOpts(max_concurrency=max_concurrency, record=p), on_job_complete=p.on_job_complete, on_event=on_event)
+    return p, run_store, result_store, ex, writes
+
+
+def _terminal_and_detail(run_store, result_store, scope_id):
+    """运行态里这个 job 的（状态, 会话）与点名的那份明细的（scope_id, 状态, 归因, 会话）。"""
+    js = run_store.load_run_state("r").jobs[scope_id]
+    detail = result_store.load_job_result("r", js.result_id)
+    return (js.status, js.session_id), (detail.scope_id, detail.status, detail.error_type, detail.session_id)
+
+
+def test_foreground_event_naming_an_unclaimed_job_does_not_touch_it(tmp_path, lock_holder):
+    """并发 1：a 的 session_opened、scope_started 与 session_closed 把 scopeId 写成还没有认领的 b。执行中的写只写 a 的条目，带 a 的会话与
+    认领时刻；b 照常认领与执行，两个 job 都 passed，收尾写成、不抛 RunAlreadyEnded，生成报告。终态与点名的明细里 a 的会话是 sess-A，b
+    没有会话。按事件体定位时，b 在认领之前就被写成执行中、认领被拒，run 以「已被记为已结束」收尾，没有报告。"""
+    from gherkai_core.model import ScenarioDone, ScenarioStarted, ScopeDone, SessionClosed, SessionOpened
+
+    a_events = [SessionOpened(scope_id="b", name="A", origin="created", session_id="sess-A"),
+                ScopeStarted(scope_id="b", session_id="sess-A"), ScenarioStarted(scenario_id="a:0"),
+                ScenarioDone(scenario_id="a:0", status=Status.PASSED),
+                SessionClosed(scope_id="b", name="A", session_id="sess-A", release="confirmed"), ScopeDone(scope_id="a")]
+    b_events = [ScopeStarted(scope_id="b"), ScenarioStarted(scenario_id="b:0"), ScenarioDone(scenario_id="b:0", status=Status.PASSED),
+                ScopeDone(scope_id="b")]
+    p, run_store, result_store, ex, writes = _foreground_two_jobs(tmp_path, lock_holder, {"a": a_events, "b": b_events},
+                                                                 max_concurrency=1)
+    finalized = p.finalize(ex)
+    state = run_store.load_run_state("r")
+    claimed = {sid: state.jobs[sid].claimed_at for sid in ("a", "b")}
+    assert None not in claimed.values() and state.claim_count == 2
+    assert [(js.scope_id, js.status, js.session_id, js.claimed_at) for js in writes] == [
+        ("a", Status.RUNNING, "sess-A", claimed["a"]), ("a", Status.RUNNING, "sess-A", claimed["a"]),
+        ("b", Status.RUNNING, None, claimed["b"])]
+    assert _terminal_and_detail(run_store, result_store, "a") == ((Status.PASSED, "sess-A"), ("a", Status.PASSED, None, "sess-A"))
+    assert _terminal_and_detail(run_store, result_store, "b") == ((Status.PASSED, None), ("b", Status.PASSED, None, None))
+    assert (state.status, finalized.result.status, finalized.report_index) == (Status.PASSED, Status.PASSED, "file:///fake/r/index.html")
+
+
+def test_foreground_event_naming_a_job_rejected_before_execution_leaves_its_session_empty(tmp_path, lock_holder):
+    """并发 2：a 的 scope_started 把 scopeId 写成 b，b 在执行前被拒、没有会话（scope_done 的 scopeId 是兜底写的 unknown）。执行中的写只有
+    a 的那一次；判定照常（a passed，b error 加 precheck_failed），b 的终态与点名的明细都没有会话。按事件体定位时，a 的会话被记在 b 名下，
+    b 的终态写在会话为空时退回它，运行态显示 sess-A，而 b 的明细里会话为空。"""
+    import threading
+
+    from gherkai_core.model import ScenarioDone, ScenarioStarted, ScopeDone, SessionClosed
+
+    a_written = threading.Event()
+
+    def after_event(job, event):
+        if isinstance(event, ScopeStarted):
+            a_written.set()
+
+    def b_gen(job):
+        assert a_written.wait(5.0)  # b 的结果在 a 的那次执行中的写之后才交出
+        yield ScopeDone(scope_id="unknown", status=Status.ERROR, error_type="precheck_failed", message="输入不合要求")
+
+    a_events = [ScopeStarted(scope_id="b", session_id="sess-A"), ScenarioStarted(scenario_id="a:0"),
+                ScenarioDone(scenario_id="a:0", status=Status.PASSED),
+                SessionClosed(scope_id="b", name="A", session_id="sess-A", release="confirmed"), ScopeDone(scope_id="a")]
+    p, run_store, result_store, ex, writes = _foreground_two_jobs(tmp_path, lock_holder, {"a": a_events, "b": b_gen},
+                                                                 max_concurrency=2, after_event=after_event)
+    finalized = p.finalize(ex)
+    state = run_store.load_run_state("r")
+    assert [(js.scope_id, js.status, js.session_id, js.claimed_at) for js in writes] == [
+        ("a", Status.RUNNING, "sess-A", state.jobs["a"].claimed_at)]
+    assert _terminal_and_detail(run_store, result_store, "a") == ((Status.PASSED, "sess-A"), ("a", Status.PASSED, None, "sess-A"))
+    assert _terminal_and_detail(run_store, result_store, "b") == ((Status.ERROR, None), ("b", Status.ERROR, "precheck_failed", None))
+    assert (state.status, finalized.result.status, finalized.report_index) == (Status.ERROR, Status.ERROR, "file:///fake/r/index.html")

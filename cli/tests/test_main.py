@@ -41,9 +41,9 @@ def _fake_schedule_factory():
         results = []
         for j in run_meta.jobs:
             ev = ScopeStarted(scope_id=j.scope_id)
-            sink(ev)                       # 进度 [event] 路由
+            sink(j, ev)                    # 进度 [event] 路由（连同所属的 job 交出，ports.Sink）
             if on_event is not None:
-                on_event(ev)               # 旁路观察者：persistence 刷 RUNNING（sink_lock 外，ADR 0030）
+                on_event(j, ev)            # 旁路观察者：persistence 刷 RUNNING（sink_lock 外，ADR 0030）
             jr = JobResult(job=j, status=Status.PASSED)
             results.append(jr)
             if on_job_complete is not None:
@@ -113,6 +113,36 @@ def test_text_mode_summary_on_stdout_progress_on_stderr(tmp_path, monkeypatch, c
     # `[worker <scope>:err]` 同骨架 `[producer scope:kind]`（并发批量运行期间区分来源、scope 同列可竖扫）。
     assert "plan:" in err and ":event]" in err and "报告:" in err
     assert "plan:" not in out and ":event]" not in out
+
+
+def test_progress_lines_are_prefixed_by_the_job_handed_over_with_the_event(tmp_path, monkeypatch, capsys):
+    """前台进度行的前缀取调度连同事件交来的 job，不读事件体（ADR 0030 决定一「回调的形态」小节）：worker 执行前被拒时 scopeId 兜底写的
+    unknown、scenario 不在计划里的 scenario_started，都显示在所属 job 名下，不出现 `[core unknown` 或 `[core ?`。"""
+    from gherkai_core.model import ScenarioStarted, ScopeDone
+
+    stray = (ScopeDone(scope_id="unknown"), ScenarioStarted(scenario_id="不在计划里"))
+    scopes: list[str] = []
+
+    def fake_schedule(run_meta, engines, sink, opts=None, on_job_complete=None, on_event=None):
+        results = []
+        for j in run_meta.jobs:
+            scopes.append(j.scope_id)
+            for ev in stray:
+                sink(j, ev)
+            jr = JobResult(job=j, status=Status.PASSED)
+            results.append(jr)
+            if on_job_complete is not None:
+                on_job_complete(jr)
+        return _execution(run_meta, results)
+
+    monkeypatch.setattr(m, "schedule", fake_schedule)
+    rc = m.main(["run", str(_write_feature(tmp_path)), "--report-dir", str(tmp_path / "reports")])
+    assert rc == 0
+    err = capsys.readouterr().err
+    [scope_id] = scopes
+    assert [line for line in err.splitlines() if line.startswith("[core ")] == [
+        f"[core {scope_id}:event] scope_done", f"[core {scope_id}:event] scenario_started scenario_id=不在计划里"]
+    assert "[core unknown" not in err and "[core ?" not in err
 
 
 def test_run_writes_three_layer_artifacts(tmp_path, monkeypatch, capsys):
@@ -1714,9 +1744,9 @@ def test_run_state_shows_running_then_final(tmp_path, monkeypatch, capsys):
         results = []
         for j in run_meta.jobs:
             ev = ScopeStarted(scope_id=j.scope_id, session_id="sess-xyz")
-            sink(ev)
+            sink(j, ev)
             if on_event:
-                on_event(ev)  # 旁路观察者：persistence 刷 RUNNING + 血缘
+                on_event(j, ev)  # 旁路观察者：persistence 刷 RUNNING + 血缘
             jr = JobResult(job=j, status=Status.PASSED, session_id="sess-xyz")
             results.append(jr)
             if on_job_complete:

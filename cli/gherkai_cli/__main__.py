@@ -4384,21 +4384,16 @@ def _run_after_tunnel(args, tunneled, *, steps_dir, report_root, times, grace: f
     resolver = compose.make_resolver(engines)
 
     # 4) sink：逐事件进度 → stderr（诊断；--quiet 静音。不再受 --json 影响——走 stderr 不污染 stdout 数据）
-    #    前缀 `[core <scope>:event]` 与 worker 透传行 `[worker <scope>:err]` **同一视觉骨架**
-    #    `[producer scope:kind]` 且都顶格——并发批量运行期间多 scope 的行交错，读者只认一个模式即可分辨来源。
-    #    事件天然带的标识：scope_*=scope_id、scenario_*/step_*=scenario_id；故先从 plan 的 jobs 建
-    #    scenario_id→scope_id 映射，sink 据此把任何事件解析回所属 scope（纯展示，不碰 core/协议）。
-    _scenario_to_scope = {sc.id: j.scope_id for j in jobs for sc in j.scenarios}
-
-    def progress_sink(ev: Event) -> None:
+    #    一行的形态由 render.progress_line 给出：前缀 `[core <scope>:event]` 与 worker 透传行 `[worker <scope>:err]` 同一视觉骨架、
+    #    都顶格，scope 取调度连同事件交来的 job，不读事件体（ADR 0030 决定一「回调的形态」小节）。
+    def progress_sink(job: Job, ev: Event) -> None:
         if args.quiet:
             return
-        scope = getattr(ev, "scope_id", None) or _scenario_to_scope.get(getattr(ev, "scenario_id", None), "?")
-        _progress(f"[core {scope}:event] {render.format_event(ev)}")
+        _progress(render.progress_line(job, ev))
 
     # 实时写（ADR 0030）：sink 始终是纯进度（不再装饰落库）；落库走两个旁路注入——
-    #   on_event（sink_lock 外，收 ScopeStarted 或非 attempted 的 SessionOpened 即把该 job 刷成 RUNNING 并记会话血缘（ADR 0051 决策 4），
-    #   不阻塞别的 worker 的进度显示）
+    #   on_event（sink_lock 外，收 ScopeStarted 或非 attempted 的 SessionOpened 即把调度交来的那个 job 刷成 RUNNING 并记会话血缘
+    #   （ADR 0051 决策 4），按这个 job 定位、不读事件体里的 scopeId，不阻塞别的 worker 的进度显示）
     #   on_job_complete（主线程，每 job 完成落数据面+控制面终态）。--no-report（persistence=None）则零落盘运行、两者皆 None，
     #   ScheduleOpts.record 同为 None（见下 _run_schedule）。
     on_event = persistence.on_event if persistence else None

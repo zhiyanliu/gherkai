@@ -437,7 +437,8 @@ class ScenarioResult:
 @dataclass
 class SessionRecord:
     """一个 job 开过或尝试过的一个会话（设备是远程访问会话，桌面是 AgentCore 浏览器会话；ADR 0051 决策 4、7）：
-    由 session_opened / session_closed 按配对键（session_id，缺则 name）归约。release 为 None 表示没收到 session_closed
+    由 session_opened / session_closed 归约，配对只在同一种键上成立（两侧都带 session_id 的按它配对，两侧都不带的按 name 配对；
+    ADR 0024「配对键」条）。release 为 None 表示没收到 session_closed
     （终结时按未确认处理，落盘写 unconfirmed）。"""
 
     session_id: str | None

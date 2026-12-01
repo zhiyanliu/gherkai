@@ -322,7 +322,8 @@ class _Worker:
         self.stop_start = stop_start  # 停止启动是否已过（全部 worker 共用一份，一经成立不撤销）
         self.run_deadline = run_deadline  # 运行期限（RunMeta.deadline_at 解析成的墙钟时刻）
         # on_event：每个事件的旁路观察者（实时落库用），在 sink_lock **之外**调（故不把磁盘 RMW 串进进度显示临界区，
-        # ADR 0030 决定三并发不变量；落库自身的线程安全由观察者自持锁保证，如 RunPersistence._lock）。
+        # ADR 0030 决定三并发不变量；落库自身的线程安全由观察者自持锁保证，如 RunPersistence._lock）。与 sink 一样连同 self.job
+        # 交出：事件属于读到它的这个 worker 的 job，不看事件体里的 scopeId（ADR 0030 决定一「回调的形态」小节）。
         self.on_event = on_event
         self.handle = None  # 暴露给 _stop_all / _force_all：run 中止时外部可停本 worker
         # stop_reason 首次仲裁（ADR 0034 机制二）：第一次对本 job 作出停止决定的那一刻落定，之后任何分支只读不改。
@@ -587,7 +588,7 @@ class _Worker:
                 self._emit(event)
                 if self.on_event is not None:
                     try:
-                        self.on_event(event)  # 旁路观察者：在 sink_lock 外调（实时落库不阻塞别的 worker 进度显示）
+                        self.on_event(self.job, event)  # 旁路观察者：在 sink_lock 外调（实时落库不阻塞别的 worker 进度显示）
                     except BaseException as e:  # noqa: BLE001  在这里单独捕获，不让下面的通用分支把它当成 worker 异常
                         observer_error = e
                         break
@@ -648,7 +649,7 @@ class _Worker:
 
     def _emit(self, event: Event) -> None:
         with self.sink_lock:  # 多 worker 并发 → 串行化 sink 调用（sink 实现不必线程安全）
-            self.sink(event)
+            self.sink(self.job, event)
 
     def _reduce(
         self, event: Event, result: JobResult, scenario_status: dict[str, Status],
@@ -695,12 +696,14 @@ def schedule(
               deadline_at 读不出带时区的时刻即抛 ValueError（起任何 worker 之前；经读端的 definition 已核过，见 serialize）。
     engines:  按 job.engine 解析 Engine 的 resolver（schedule 对引擎数/引擎名无知）。
     sink:     接收 ADR 0024 原始流式事件的回调（与 Execution 里各 job 的 JobResult 是同一事件流的两个视图）。被 sink_lock 串行化（进度显示）。
+              每条事件连同读到它的那个 worker 所属的 job 一起交出（sink(job, event)），归属由此定，不看事件体里的 scopeId
+              （ADR 0030 决定一「回调的形态」小节）。
     on_job_complete: 每个产出判定的 job 完成时回调它**已归约好的 JobResult**（ADR 0030 实时写接缝）；结果不进执行事实的 job（没有
               启动的、重试之前发现 run 已被别处结束的）不回调。schedule 自己不碰任何 store——落库/写序由组合根注入的回调编排（默认
               None 表示 no-op，即零落盘路径：测试/--no-report/纯内存都不传，保 schedule 纯 reducer 与 fake-clock 可测）。
               **正常路径（产品）总会接 persistence**，None 不是常态。在等待循环所在的主线程中**串行**调用（非 worker 线程）。
-    on_event: 每个事件的**旁路观察者**（实时落库 RUNNING 中间态用，ADR 0030）。与 sink 区别：on_event 在
-              **sink_lock 之外**调——故落库的磁盘 RMW 不阻塞别的 worker 的进度显示（决定三并发不变量）。
+    on_event: 每个事件的**旁路观察者**（实时落库 RUNNING 中间态用，ADR 0030）。与 sink 一样连同所属的 job 交出（on_event(job, event)）；
+              区别在于 on_event 在 **sink_lock 之外**调——故落库的磁盘 RMW 不阻塞别的 worker 的进度显示（决定三并发不变量）。
               它仍在 worker 线程被调、多 worker 并发，故观察者须自持锁（如 RunPersistence._lock）。默认 None。
 
     返回的 Execution 见其文档串：判出结果的 job（按 run_meta.jobs 的次序）、余下的 job 不再启动的来源与整体墙钟时长；run 与 job 的

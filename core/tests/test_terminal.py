@@ -296,22 +296,72 @@ def test_reduce_event_tracks_sessions_and_representative_session():
     assert [s.device for s in back.sessions] == [{"platform": "android"}, {"model": "m"}, None]
 
 
-def test_session_pairing_falls_back_to_name_when_one_side_lacks_session_id():
-    """配对键（ADR 0024）：一侧带 sessionId、另一侧缺省的同名事件配成一条记录（不多登记、不误判未确认）；缺省侧后来带上的 ARN 补进记录；
-    同名而 ARN 不同的两条真实会话不混为一条。"""
+def test_session_pairing_only_on_the_same_kind_of_key():
+    """配对键（ADR 0024「配对键」条）：配对只在同一种键上成立。一侧带 sessionId、另一侧不带的同名事件不配对、各自登记：不带 sessionId
+    的关闭配不上带标识的开启，登记为结果未知的创建尝试，那个真实会话仍未确认停止；带 sessionId 的关闭配不上不带标识的尝试，登记为
+    确实存在的会话，尝试仍是结果未知；同名而 ARN 不同的两条真实会话不混为一条。改期望的原因：原先按名跨键配对，一条不带 sessionId、
+    写着已确认停止的关闭会把同名的真实会话记成已确认停止。"""
     result, ss = _run_events([
         SessionOpened(scope_id="s", name="A", origin="created", session_id="arn:A"),
         SessionClosed(scope_id="s", name="A", release="confirmed", observed_s=4.0),  # 没带 sessionId
         SessionOpened(scope_id="s", name="T", origin="attempted"),
-        SessionClosed(scope_id="s", name="T", release="confirmed", session_id="arn:T", observed_s=1.0),  # 事后才知道 ARN
+        SessionClosed(scope_id="s", name="T", release="confirmed", session_id="arn:T", observed_s=1.0),  # 带 sessionId
         SessionOpened(scope_id="s", name="B", origin="created", session_id="arn:B1"),
         SessionOpened(scope_id="s", name="B", origin="created", session_id="arn:B2"),
     ])
-    by = {(s.name, s.session_id): s for s in result.sessions}
-    assert set(by) == {("A", "arn:A"), ("T", "arn:T"), ("B", "arn:B1"), ("B", "arn:B2")}
-    assert by[("A", "arn:A")].release == "confirmed" and by[("A", "arn:A")].observed_s == 4.0
-    assert by[("T", "arn:T")].origin == "attempted" and not by[("T", "arn:T")].confirmed  # 补了 ARN，origin 不改、仍在 U 里
-    assert unconfirmed_sessions(result.sessions) == [by[("T", "arn:T")], by[("B", "arn:B1")], by[("B", "arn:B2")]]
+    assert [(s.session_id, s.name, s.origin, s.release, s.observed_s) for s in result.sessions] == [
+        ("arn:A", "A", "created", None, None),
+        (None, "A", "attempted", "confirmed", 4.0),
+        (None, "T", "attempted", None, None),
+        ("arn:T", "T", "created", "confirmed", 1.0),
+        ("arn:B1", "B", "created", None, None),
+        ("arn:B2", "B", "created", None, None),
+    ]
+    arn_a, closed_a, tried_t, arn_t, b1, b2 = result.sessions
+    assert unconfirmed_sessions(result.sessions) == [arn_a, closed_a, tried_t, b1, b2]  # arn:T 已确认停止，不在其中
+    assert device_metering(result.sessions) == (1.0, 3)  # 只计 arn:T 的 1 秒；arn:A、B1、B2 缺计量，两条尝试不计
+
+
+@pytest.mark.parametrize("with_close", [True, False], ids=["unidentified-close", "no-close"])
+def test_unidentified_confirmed_close_does_not_confirm_a_real_session(with_close):
+    """真实会话 x 开启之后，一条不带 sessionId、写着已确认停止、7 秒的同名关闭不配上 x（ADR 0024「配对键」条）：x 仍未确认停止，
+    判 release_failed、计量缺一项，与不发这条关闭的对照组判定与计量相同；这条关闭另登记为结果未知的创建尝试，不计量。"""
+    job = _on(_job(), "android")
+    events = [SessionOpened(scope_id="s", name="x", origin="created", session_id="arn:x")]
+    if with_close:
+        events.append(SessionClosed(scope_id="s", name="x", release="confirmed", observed_s=7.0))
+    result, _ = _run_events(events, job)
+    arn_x = result.sessions[0]
+    assert (arn_x.session_id, arn_x.release, arn_x.confirmed) == ("arn:x", None, False)
+    expected = [arn_x, SessionRecord(session_id=None, name="x", origin="attempted", release="confirmed", observed_s=7.0)] if with_close \
+        else [arn_x]
+    assert result.sessions == expected
+    assert unconfirmed_sessions(result.sessions) == expected
+    assert device_metering(result.sessions) == (0.0, 1)
+    term = _fin(job=job, sessions=result.sessions)
+    assert (term.status, term.error_type) == (Status.ERROR, "release_failed")
+    assert term.message.startswith(DEVICE_RELEASE_FAILED_HINT + "；未确认停止的会话：x")
+
+
+@pytest.mark.parametrize("with_open", [True, False], ids=["attempt-then-close", "close-only"])
+def test_identified_close_does_not_pair_with_an_unidentified_attempt(with_open):
+    """结果未知的尝试（不带 sessionId）之后，一条带 sessionId x、已确认停止、7 秒的同名关闭不与尝试并成一条（ADR 0024「配对键」条）：
+    尝试仍是结果未知、不计量，x 按已确认停止计 7 秒；少读到开启那一条时，x 同样按已确认停止、7 秒计，同一对事实不因少读一条换计法。"""
+    job = _on(_job(), "android")
+    close = SessionClosed(scope_id="s", name="x", release="confirmed", session_id="arn:x", observed_s=7.0)
+    events = [SessionOpened(scope_id="s", name="x", origin="attempted"), close] if with_open else [close]
+    result, _ = _run_events(events, job)
+    arn_x = SessionRecord(session_id="arn:x", name="x", origin="created", release="confirmed", observed_s=7.0)
+    attempt = SessionRecord(session_id=None, name="x", origin="attempted")
+    assert result.sessions == ([attempt, arn_x] if with_open else [arn_x])
+    assert result.sessions[-1].confirmed
+    assert device_metering(result.sessions) == (7.0, 0)
+    term = _fin(job=job, sessions=result.sessions)
+    if with_open:  # 尝试本身是一项事实：它仍结果未知，判 release_failed，只列为结果未知的创建尝试
+        assert (term.status, term.error_type) == (Status.ERROR, "release_failed")
+        assert term.message == DEVICE_RELEASE_FAILED_HINT + "；结果未知的创建尝试：x"
+    else:
+        assert (term.status, term.error_type, term.message) == (Status.PASSED, None, None)
 
 
 # ---- 合成 SKIPPED（ADR 0051 决策 4；0031 决定一、六）----
@@ -341,16 +391,6 @@ def test_scope_error_synthesizes_skipped_only_for_zero_event_scenarios():
     assert "s:2" not in ss  # 合成的 SKIPPED 不写 scenario_status（不进 _aggregate）
     back = job_result_from_dict(job_result_to_dict(result))  # 序列化往返保留 shortcircuited=False
     assert [st.shortcircuited for st in back.scenarios[1].steps] == [False, False]
-
-
-def test_session_opened_by_name_fills_arn_and_later_arn_is_a_new_session():
-    """按名命中的记录补 ARN：discovered（无 ARN）→ opened(A) 配成一条并补上 A；再来 opened(B) 是另一条真实会话，不并进去。"""
-    result, _ = _run_events([
-        SessionOpened(scope_id="s", name="n", origin="discovered"),
-        SessionOpened(scope_id="s", name="n", origin="created", session_id="arn:A"),
-        SessionOpened(scope_id="s", name="n", origin="created", session_id="arn:B"),
-    ])
-    assert [(s.session_id, s.origin) for s in result.sessions] == [("arn:A", "discovered"), ("arn:B", "created")]
 
 
 def test_finalize_after_synthesis_keeps_synthesized_details():

@@ -105,6 +105,12 @@ MATRIX = [
         timed_out=True, timeout_s=5.0, crash=True),
     Row("无 ARN 的未知 Create 加取消", [_opened("t", origin="attempted", sid=None), _closed("t", release="unconfirmed", observed_s=None, sid=None),
                                      ScopeDone(scope_id=SCOPE, status=Status.ERROR, error_type="acquire_timeout", message="没拿到设备")], [], 1),
+    # 配对只在同一种键上成立（ADR 0024「配对键」条）：一侧带 sessionId、一侧不带的同名会话事件不配对，两条路径共用同一份配对
+    Row("真实会话的关闭不带 sessionId", [_opened("a"), ScopeStarted(scope_id=SCOPE, session_id="arn:a"), *_passed_scenario(0),
+                                       *_passed_scenario(1), _closed("a", sid=None), ScopeDone(scope_id=SCOPE)], [], 0),
+    Row("结果未知的尝试加同名的带 sessionId 的已确认关闭", [_opened("t", origin="attempted", sid=None), _closed("t"), _opened("a"),
+                                                       ScopeStarted(scope_id=SCOPE, session_id="arn:a"), *_passed_scenario(0),
+                                                       *_passed_scenario(1), _closed("a"), ScopeDone(scope_id=SCOPE)], [], 0),
     # 桌面 job（ADR 0051 决策 4）：会话事件成对、确认即 StopBrowserSession 成功；session_closed 不带 observedS
     Row("桌面会话成对且确认停止", [_opened("s-1", sid="s-1"), ScopeStarted(scope_id=SCOPE, session_id="s-1"), *_passed_scenario(0),
                                 *_passed_scenario(1), _closed("s-1", observed_s=None, sid="s-1"), ScopeDone(scope_id=SCOPE)], [], 0,
@@ -141,8 +147,8 @@ class _Clock:
         clock = self
 
         class _Sink(CollectSink):
-            def __call__(self, event) -> None:
-                super().__call__(event)
+            def __call__(self, job, event) -> None:
+                super().__call__(job, event)
                 clock.seen += 1
                 if clock.jump_after is not None and clock.seen == clock.jump_after:
                     clock.t += 1000.0
@@ -310,7 +316,7 @@ def test_in_flight_job_state_agrees(tmp_path, events, expected, lock_holder):
     persistence = RunPersistence("r", run_store, LocalResultStore(tmp_path))
     persistence.begin(meta, started_at="t0")
     for ev in events:
-        persistence.on_event(ev)
+        persistence.on_event(meta.jobs[0], ev)
     synced_state = run_store.load_run_state("r")
     synced = synced_state.jobs[SCOPE]
     records = [EventRecord(scope_id=SCOPE, kind="event", seq=i + 1, event=ev, emit_ts=float(i)) for i, ev in enumerate(events)]
@@ -399,6 +405,16 @@ def test_matrix_covers_expected_verdicts():
     assert unknown.error_type == "release_failed" and "没拿到设备" in unknown.message and "结果未知的创建尝试：t" in unknown.message
     assert (unknown.device_observed_s, unknown.device_observed_missing) == (0.0, 0) and unknown.session_id is None
     assert DEVICE_RELEASE_FAILED_HINT in unknown.message
+    unnamed_close = by["真实会话的关闭不带 sessionId"]  # 不带标识的关闭配不上 arn:a：a 仍未确认停止
+    assert unnamed_close.error_type == "release_failed" and "未确认停止的会话：a" in unnamed_close.message
+    assert [(s.session_id, s.origin) for s in unnamed_close.sessions] == [("arn:a", "created"), (None, "attempted")]
+    assert (unnamed_close.device_observed_s, unnamed_close.device_observed_missing) == (0.0, 1)
+    named_close = by["结果未知的尝试加同名的带 sessionId 的已确认关闭"]  # 带标识的关闭配不上尝试：尝试仍结果未知，arn:t 照常计量
+    assert named_close.error_type == "release_failed" and named_close.message.endswith("；结果未知的创建尝试：t")
+    assert "未确认停止的会话" not in named_close.message
+    assert [(s.session_id, s.origin, s.confirmed) for s in named_close.sessions] == [
+        (None, "attempted", False), ("arn:t", "created", True), ("arn:a", "created", True)]
+    assert (named_close.device_observed_s, named_close.device_observed_missing) == (10.0, 0)
     # 桌面行：判定与设备同一条，计量两键只按目标给、释放提示不提设备控制台（ADR 0051 决策 4、7）
     desk = by["桌面会话成对且确认停止"]
     assert (desk.status, desk.error_type, desk.message, desk.session_id) == (Status.PASSED, None, None, "s-1")
@@ -458,8 +474,8 @@ def test_sync_path_new_verdicts_come_from_the_shared_finalize(monkeypatch, cause
         inner = sink
 
         class _Sink(CollectSink):
-            def __call__(self, event) -> None:
-                inner(event)
+            def __call__(self, job, event) -> None:
+                inner(job, event)
                 record.ended.set()
 
         sink = _Sink()

@@ -580,11 +580,21 @@ def test_format_event_single_vote_hides_tally():
 
 
 def test_format_event_omits_scope_id():
-    # scope_id 不再进事件行——它归调用方的 `[core <scope>:event]` 前缀（见 __main__.py sink），
+    # scope_id 不再进事件行——它归 progress_line 的 `[core <scope>:event]` 前缀，
     # 行内只留前缀没有的字段，避免 `[core login:event] scope_done scope_id=login` 这种重复。
     s = render.format_event(ScopeDone(scope_id="login", session_id="s1"))
     assert "scope_done" in s
     assert "scope_id=" not in s  # scope 归前缀，行内不再重复
+
+
+def test_progress_line_prefix_is_the_job_handed_over_not_the_event_scope_id():
+    """进度行的前缀取调度连同事件交来的 job（ADR 0030 决定一「回调的形态」小节）：事件体的 scopeId 写成别的 job、执行前被拒时兜底写的
+    unknown，或事件根本不带 scopeId（scenario 与 step 事件，scenario 也可以不在计划里），前缀都是所属 job 的 scope_id。"""
+    from gherkai_core.model import ScenarioStarted
+
+    job = Job(scope_id="features/a.feature:3", scope_name="a", engine="midscene", scenarios=(), timeout_s=60.0)
+    for ev in (ScopeDone(scope_id="features/b.feature:9"), ScopeDone(scope_id="unknown"), ScenarioStarted(scenario_id="不在计划里")):
+        assert render.progress_line(job, ev) == f"[core features/a.feature:3:event] {render.format_event(ev)}"
 
 
 # ---- render_run_state：status 的 RunState 人读渲染（前端的事，从 gherkai 归位到此，ADR 0016「归属清算」条）----

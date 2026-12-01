@@ -725,7 +725,7 @@ def test_advancer_stops_the_running_job_at_the_run_deadline_like_the_foreground(
                                     [("a", Status.ABORTED, None, (None, DEADLINE_TIMEOUT_MESSAGE)),
                                      ("b", Status.SKIPPED, ending.skipped_message, None)])
 
-    execution = schedule(meta, _echo_resolver("silent"), lambda _event: None,
+    execution = schedule(meta, _echo_resolver("silent"), lambda _job, _event: None,
                          opts=ScheduleOpts(max_concurrency=1, grace_period_s=1.0, wall_clock=_FastClock(start, 60.0),
                                            heartbeat_interval_s=0.05))
     assert _verdict(_foreground_result(execution)) == _verdict(background)
@@ -833,7 +833,7 @@ def test_worker_exiting_on_its_own_after_its_cutoff_gets_the_foreground_verdict(
     monkeypatch.setenv("WORKER_CRASH_AFTER_FILE", str(fg_gate))
     fg_clock, started, out = _SettableClock(start), threading.Event(), {}
 
-    def sink(event) -> None:
+    def sink(_job, event) -> None:
         if isinstance(event, ScenarioStarted):
             started.set()
 
@@ -900,7 +900,7 @@ def test_an_exit_seen_before_the_cutoff_decision_keeps_the_verdict_the_foregroun
     [background] = reports.results
     assert [jr.error_type for jr in background.details] == ["engine_error"]
 
-    execution = schedule(meta, _echo_resolver("crash"), lambda _event: None,  # 那个文件已在：worker 报出 scenario_started 即崩
+    execution = schedule(meta, _echo_resolver("crash"), lambda _job, _event: None,  # 那个文件已在：worker 报出 scenario_started 即崩
                          opts=ScheduleOpts(max_concurrency=1, grace_period_s=1.0, wall_clock=lambda: start,
                                            heartbeat_interval_s=0.05))
     assert _verdict(_foreground_result(execution)) == _verdict(background)
@@ -1050,7 +1050,7 @@ def test_a_job_whose_event_cannot_be_recorded_is_stopped_with_the_foreground_ver
     engine = EventRecordingEngine(_echo_resolver("hang")("novaact"), fg_log)
     out: dict = {}
     foreground = _in_thread(lambda: out.setdefault("ex", schedule(
-        meta, lambda _name: engine, lambda _event: None,
+        meta, lambda _name: engine, lambda _job, _event: None,
         opts=ScheduleOpts(max_concurrency=1, grace_period_s=1.0, wall_clock=_now, heartbeat_interval_s=0.05))))
     foreground.join(20)
     try:
@@ -1240,7 +1240,7 @@ def test_a_job_whose_worker_sends_an_unparseable_line_is_stopped_with_the_foregr
     engine = EventRecordingEngine(_echo_resolver("pass")("novaact"), fg_log)
     out: dict = {}
     foreground = _in_thread(lambda: out.setdefault("ex", schedule(
-        meta, lambda _name: engine, lambda _event: None,
+        meta, lambda _name: engine, lambda _job, _event: None,
         opts=ScheduleOpts(max_concurrency=1, grace_period_s=1.0, wall_clock=_now, heartbeat_interval_s=0.05))))
     foreground.join(20)
     try:

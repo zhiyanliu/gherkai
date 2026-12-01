@@ -21,9 +21,17 @@ from gherkai_core.serialize import ref_to_dict
 from gherkai_core.device_session import console_url, device_label, representative_device
 
 
+def progress_line(job: Job, ev: Event) -> str:
+    """前台进度的一行：`[core <scope>:event] <事件>`，scope 取调度连同事件交来的 job（`ports.Sink`），不读事件体里的 scopeId。
+    一条事件属于哪个 job 由通道决定（ADR 0030 决定一「回调的形态」小节），所以 worker 把 scopeId 写成别的标识、或执行前被拒时写
+    成兜底值，进度行仍显示在所属 job 名下；不带 scopeId 的 scenario 与 step 事件同样如此。前缀与 worker 透传行
+    `[worker <scope>:err]` 同一视觉骨架 `[producer scope:kind]`：并发运行期间多个 job 的行交错，读者只认一个模式即可分辨来源。"""
+    return f"[core {job.scope_id}:event] {format_event(ev)}"
+
+
 def format_event(ev: Event) -> str:
-    """单个 ADR 0024 事件 → 一行进度文本（不含 scope_id——scope 归调用方的 `[core <scope>:event]` 前缀，
-    见 cli/gherkai_cli/__main__.py 的 sink；行内只留前缀没有的 scenario_id/step_index/status/error_type/votes/cost，
+    """单个 ADR 0024 事件 → 一行进度文本（不含 scope_id——scope 归 `progress_line` 的 `[core <scope>:event]` 前缀；
+    行内只留前缀没有的 scenario_id/step_index/status/error_type/votes/cost，
     会话事件另显 origin/release/name/observed_s（ADR 0051 决策 4）；step_done 与 scope_done 带归因时也显 error_type）。"""
     parts: list[str] = [ev.type]
     for attr in ("scenario_id", "step_index", "status", "origin", "release", "error_type"):
@@ -1101,5 +1109,5 @@ def explain_tree(doc: dict, *, expand_passed: bool = False, full: bool = False,
 
 
 # to_dict 已移入 gherkai_core.serialize（单一真理源，cli 与 manifest 共用），从那里 re-export。
-__all__ = ["format_event", "render_text", "render_run_state", "render_plan_text", "plan_to_dict", "to_dict",
+__all__ = ["progress_line", "format_event", "render_text", "render_run_state", "render_plan_text", "plan_to_dict", "to_dict",
            "explain_to_dict", "render_explain_text", "explain_step_expands"]

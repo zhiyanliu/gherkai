@@ -92,16 +92,12 @@ def representative_session(current: str | None, locked: bool, event: Event) -> t
 
 
 def _find_session(sessions: list[SessionRecord], session_id: str | None, name: str) -> SessionRecord | None:
-    """按配对键找会话记录（ADR 0024「配对键是 sessionId，缺省时回退为 name」）：事件带 sessionId 时先按它找；找不到或事件不带时
-    按会话名找，但只配对双方至少一侧没有 sessionId 的记录——同名而 ARN 不同的两条真实会话不混为一条。"""
+    """按配对键找会话记录（ADR 0024「配对键」条）：配对只在同一种键上成立。事件带 sessionId 时只找 sessionId 相等的记录；事件不带时
+    只找同样不带 sessionId、且同名的记录。一侧带、一侧不带的不配对，找不到即返回 None，由调用方登记为新的一条：同名而 ARN 不同的两条
+    真实会话不混为一条，不带 sessionId 的关闭事件也不会把同名的真实会话记成已确认停止。"""
     if session_id is not None:
-        for s in sessions:
-            if s.session_id == session_id:
-                return s
-    for s in sessions:
-        if s.name == name and (s.session_id is None or session_id is None):
-            return s
-    return None
+        return next((s for s in sessions if s.session_id == session_id), None)
+    return next((s for s in sessions if s.session_id is None and s.name == name), None)
 
 
 def reduce_event(
@@ -133,22 +129,18 @@ def reduce_event(
         rec = _find_session(result.sessions, event.session_id, event.name)
         if rec is None:
             result.sessions.append(SessionRecord(session_id=event.session_id, name=event.name, origin=event.origin, device=event.device))
-        else:
-            if rec.session_id is None and event.session_id is not None:
-                rec.session_id = event.session_id  # 按名命中的记录此前没有 ARN：补上，之后同名异 ARN 的会话才不会再并进这一条
-            if rec.device is None and event.device is not None:
-                rec.device = event.device
+        elif rec.device is None and event.device is not None:
+            rec.device = event.device
     elif isinstance(event, SessionClosed):
         rec = _find_session(result.sessions, event.session_id, event.name)
         if rec is None:
-            # 没有读到开启的关闭仍登记，来源由这条关闭记录自身推出：带会话标识的是确实存在的会话（created 与 discovered 的会话都带
+            # 没有配上开启记录的关闭仍登记，来源由这条关闭记录自身推出：带会话标识的是确实存在的会话（created 与 discovered 的会话都带
             # 标识，ADR 0051 决策 4），按 created 记，计量与未确认集都算它；不带标识的只可能来自结果未知的创建尝试，按 attempted 记，
-            # 不当作缺计量的会话（ADR 0051 决策 7）。开启记录缺席，是云端那一条没有写成，或 worker 没有按先开启后关闭的次序发出。
+            # 不当作缺计量的会话（ADR 0051 决策 7）。配不上有两种来由：开启记录缺席（云端那一条没有写成，或 worker 没有按先开启后关闭的
+            # 次序发出），或开启与关闭一侧带标识、一侧不带（配对只在同一种键上成立，见 _find_session）。
             rec = SessionRecord(session_id=event.session_id, name=event.name,
                                 origin="created" if event.session_id is not None else "attempted")
             result.sessions.append(rec)
-        if rec.session_id is None and event.session_id is not None:
-            rec.session_id = event.session_id  # 按名配上的记录此前没有 ARN：补上，origin 不改
         rec.release = event.release
         rec.observed_s = event.observed_s
         rec.provider_minutes = event.provider_minutes

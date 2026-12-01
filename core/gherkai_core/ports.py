@@ -92,9 +92,11 @@ class EngineResolver(Protocol):
     def __call__(self, engine_name: str) -> Engine: ...
 
 
-# Sink：接收 ADR 0024 原始流式事件的回调（pass-through，供进度/落地；与 RunResult 是同一事件流的两个视图，ADR 0026）
+# Sink：接收 ADR 0024 原始流式事件的回调（pass-through，供进度/落地；与 RunResult 是同一事件流的两个视图，ADR 0026）。
+# 调度把每条事件连同读到它的那个 worker 所属的 job 一起交出：一条事件属于哪个 job 由通道决定，实现按这个 job 定位，不读事件体里
+# 的 scopeId（ADR 0030 决定一「回调的形态」小节，依据见 ADR 0024「字段语义」节 scopeId 条）。进度 sink 与 on_event 共用本协议。
 class Sink(Protocol):
-    def __call__(self, event: Event) -> None: ...
+    def __call__(self, job: Job, event: Event) -> None: ...
 
 
 # JobSink：每个 job 完成时的回调，收 schedule **已归约好的** JobResult（非原始 Event）——供实时落库（ADR 0030 决定一）。

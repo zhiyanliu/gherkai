@@ -102,8 +102,8 @@ class _JumpSink(CollectSink):
         self.time, self.trigger, self.seconds = time, trigger, seconds
         self.fired = False
 
-    def __call__(self, event) -> None:
-        super().__call__(event)
+    def __call__(self, job, event) -> None:
+        super().__call__(job, event)
         if isinstance(event, self.trigger) and not self.fired:
             self.fired = True
             self.time.jump(self.seconds)
@@ -736,6 +736,37 @@ def test_on_job_complete_exception_stops_inflight_workers_before_raise():
     assert engine.handles["slow"].stopped
 
 
+def test_sink_and_on_event_get_the_job_whose_worker_read_the_event():
+    """事件归属由通道决定（ADR 0030 决定一「回调的形态」小节）：sink 与 on_event 收到的 job 是读到这条事件的那个 worker 所属的 job，
+    不看事件体里的 scopeId。a 的 worker 把 session_opened、scope_started、session_closed、scope_done 的 scopeId 都写成 b；b 在执行前被拒，
+    scope_done 的 scopeId 是 worker 读不出输入时兜底写的 unknown。a 的事件全在 a 名下、b 的全在 b 名下，不带 scopeId 的 scenario 与 step
+    事件同样如此；两个 job 的判定与会话记录不受影响。"""
+    from gherkai_core.model import SessionClosed, SessionOpened
+
+    a_events = [SessionOpened(scope_id="b", name="sess-A", origin="created", session_id="sess-A"),
+                ScopeStarted(scope_id="b", session_id="sess-A"), *_passing_events("b", "a:0")[:-1],
+                SessionClosed(scope_id="b", name="sess-A", session_id="sess-A", release="confirmed"), ScopeDone(scope_id="b")]
+    b_events = [ScopeDone(scope_id="unknown", status=Status.ERROR, error_type="precheck_failed", message="输入不合要求")]
+    observed: list[tuple[str, object]] = []
+    lock = threading.Lock()
+
+    def on_event(job, event):
+        with lock:  # on_event 在 sink_lock 之外、各 worker 线程里调用
+            observed.append((job.scope_id, event))
+
+    sink = CollectSink()
+    ex = schedule(_rm([_job("a"), _job("b")]), FakeResolver(FakeEngine({"a": a_events, "b": b_events})), sink,
+                  opts=ScheduleOpts(max_concurrency=2), on_event=on_event)
+    for pairs in (sink.pairs, observed):
+        assert [ev for sid, ev in pairs if sid == "a"] == a_events
+        assert [ev for sid, ev in pairs if sid == "b"] == b_events
+        assert {sid for sid, _ in pairs} == {"a", "b"}
+    a, b = ex.results
+    assert (a.scope_id, a.status, a.session_id) == ("a", Status.PASSED, "sess-A")
+    assert [(s.session_id, s.release) for s in a.sessions] == [("sess-A", "confirmed")]
+    assert (b.scope_id, b.status, b.error_type, b.session_id, b.sessions) == ("b", Status.ERROR, "precheck_failed", None, [])
+
+
 def test_on_event_exception_propagates_as_is_without_verdict_and_stops_workers():
     """on_event（实时落库）在运行期抛异常时冒泡出 schedule()，类型与对象都不变（组合根据此以非零退出码报运行期落库失败，ADR 0030
     决定七「非零（run 已开始执行，只有本机 run）」条；冒泡的方式另见 ADR 0030 决定三）；它不进「worker 异常」分支，故不给这个 job
@@ -758,7 +789,7 @@ def test_on_event_exception_propagates_as_is_without_verdict_and_stops_workers()
     engine = FakeEngine({"obs": obs_gen, "slow": slow_gen}, tail_after_stop={"obs": [], "slow": []})
     boom = _StoreDown("运行期落库失败")
 
-    def on_event(event):
+    def on_event(_job, event):
         if isinstance(event, StepDone) and event.scenario_id == "obs:0":
             raise boom
 
@@ -1611,8 +1642,8 @@ def test_non_clean_exit_after_complete_content_is_re_arbitrated(exit_kind, trigg
     done = threading.Event()
 
     class _Sink(CollectSink):
-        def __call__(self, ev):
-            super().__call__(ev)
+        def __call__(self, job, ev):
+            super().__call__(job, ev)
             if isinstance(ev, ScopeDone):
                 done.set()  # core 已把 scope_done 记为内容完整
 
@@ -1662,8 +1693,8 @@ def test_synthesized_details_survive_sync_path_timeout_and_abort(trigger):
     done = threading.Event()
 
     class _Sink(CollectSink):
-        def __call__(self, ev):
-            super().__call__(ev)
+        def __call__(self, job, ev):
+            super().__call__(job, ev)
             if isinstance(ev, ScopeDone):
                 done.set()
 
@@ -2330,8 +2361,8 @@ def test_stop_start_once_observed_is_kept_after_a_clock_rollback():
         return now
 
     class _Sink(CollectSink):  # a 的内容一完整，墙钟就越过停止启动的时刻（期限减 60 秒）
-        def __call__(self, event) -> None:
-            super().__call__(event)
+        def __call__(self, job, event) -> None:
+            super().__call__(job, event)
             if isinstance(event, ScopeDone):
                 t["s"] = 950.0
 
@@ -2356,8 +2387,8 @@ def test_job_cutoff_once_observed_is_kept_after_a_clock_rollback():
         return _T0
 
     class _Sink(CollectSink):  # 第一个事件处理完之后，下一次事件间检查读墙钟时越过截止时刻
-        def __call__(self, event) -> None:
-            super().__call__(event)
+        def __call__(self, job, event) -> None:
+            super().__call__(job, event)
             if isinstance(event, ScopeStarted):
                 state["armed"] = True
 
@@ -2508,8 +2539,8 @@ def test_stop_signal_is_polled_with_the_interrupt_cadence_and_stops_running_jobs
     record = _FakeRecord()
 
     class _Sink(CollectSink):
-        def __call__(self, event) -> None:
-            super().__call__(event)
+        def __call__(self, job, event) -> None:
+            super().__call__(job, event)
             if isinstance(event, ScopeStarted):
                 record.ended.set()
 
@@ -2583,8 +2614,8 @@ def test_ended_elsewhere_first_then_interrupt_keeps_the_ended_message():
     record = _FakeRecord()
 
     class _Sink(CollectSink):
-        def __call__(self, event) -> None:
-            super().__call__(event)
+        def __call__(self, job, event) -> None:
+            super().__call__(job, event)
             record.ended.set()  # 写 job 状态时得知 run 级已结束
 
     engine = FakeEngine({"a": _RUNNING_HALF}, tail_after_stop={"a": []}, tail_delay_s=0.3)  # 收尾拖 0.3 秒，期间中断到达
@@ -2622,7 +2653,7 @@ def test_ended_found_in_a_persistence_callback_before_an_interrupt_keeps_the_end
     record = _FakeRecord()
     handled = threading.Event()
 
-    def on_event(event):
+    def on_event(_job, event):
         if isinstance(event, ScopeStarted):
             record.ended.set()  # 写 job 状态时得知 run 级已结束
             handled.wait(5.0)
@@ -2648,7 +2679,7 @@ def test_interrupt_registered_before_ended_is_found_in_a_persistence_callback_ke
     record = _FakeRecord()
     interrupted = threading.Event()  # 中断已登记、停止请求已发出
 
-    def on_event(event):
+    def on_event(_job, event):
         if interrupted.is_set():
             record.ended.set()  # 收尾事件的那次写 job 状态时得知 run 级已结束
 
@@ -2672,8 +2703,8 @@ def test_ended_found_in_on_event_is_registered_before_a_later_fail_fast():
     record = _FakeRecord()
     c_reported, v_moved_on = threading.Event(), threading.Event()
 
-    def on_event(event):
-        if isinstance(event, ScopeStarted) and event.scope_id == "v":
+    def on_event(job, event):
+        if isinstance(event, ScopeStarted) and job.scope_id == "v":
             c_reported.wait(5.0)
             record.ended.set()  # 写 v 的 job 状态时得知 run 级已结束
 
@@ -2807,8 +2838,8 @@ def test_deadline_passed_at_the_moment_of_decision_wins_over_ended_elsewhere():
     record = _FakeRecord()
 
     class _Sink(CollectSink):
-        def __call__(self, event) -> None:
-            super().__call__(event)
+        def __call__(self, job, event) -> None:
+            super().__call__(job, event)
             if isinstance(event, ScenarioStarted):
                 ft.jump(1001.0)
                 record.ended.set()
