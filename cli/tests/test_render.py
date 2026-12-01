@@ -373,7 +373,7 @@ def test_explain_to_dict_takes_the_session_source_of_every_scope_from_the_caller
     jr = JobResult(job=job, status=Status.ABORTED, message="m")
     with pytest.raises(KeyError):
         render.explain_to_dict(run_id="r", status="aborted", results=[jr], session_sources={}, evidence_reader=lambda refs: (None, None))
-    read = {"d": RecoveredScope(scenarios=[], sessions=[])}
+    read = {"d": RecoveredScope(scenarios=[], sessions=[], truncation=None)}
     for source, recovered, prefix in ((None, {}, render._ABORTED_NO_SESSIONS_HINT), ("verdict", {}, render._ABORTED_PARTIAL_HINT),
                                       (None, read, render._ABORTED_SESSIONS_HINT)):
         [scope] = render.explain_to_dict(run_id="r", status="aborted", results=[jr], session_sources={"d": source}, recovered=recovered,

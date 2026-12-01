@@ -35,6 +35,7 @@ from gherkai_core.model import (
 )
 from gherkai_core.model import RunResult
 from gherkai_core.persist import result_without_record
+from gherkai_core.project import TRUNCATION_CHECK_HINT
 from gherkai_core.run_status import RUN_ENDINGS
 from gherkai_core.schedule import Execution, ScheduleOpts, schedule
 from tests.fake_engine import FAR_DEADLINE, CollectSink, FakeEngine, FakeResolver
@@ -1099,12 +1100,14 @@ def test_attempted_session_without_arn_plus_abort_stays_aborted_and_lists_the_at
 
 
 def test_generic_exception_still_stops_worker_and_spawn_failure_goes_through_finalize():
-    """事件流中的普通异常（解析失败 / sink 抛错）后仍向 worker 发停止请求（别留孤儿进程）；起 worker 失败以退出码未知进终结函数：
-    消息保留「起 worker 失败」，已过 deadline 的按首次仲裁记 timeout。"""
+    """事件流中的普通异常（产品自身的缺陷）后仍向 worker 发停止请求（别留孤儿进程），判定上按事件流在这一条截断处理（ADR 0042 决策七
+    第 1 条「前台的调度循环消费一条事件时」一句）：截断的那一句是「worker 异常：」加原错误，之后接核对提示；起 worker 失败以退出码未知
+    进终结函数：消息保留「起 worker 失败」、不带核对提示，已过 deadline 的按首次仲裁记 timeout。"""
     engine = FakeEngine({"x": [ScopeStarted(scope_id="x"), ScenarioStarted(scenario_id="x:0")]}, crash_after={"x": 1})
     res = schedule(_rm([_job("x")]), FakeResolver(engine), CollectSink(), opts=ScheduleOpts(max_concurrency=1))
     jr = res.results[0]
-    assert (jr.status, jr.error_type) == (Status.ERROR, "engine_error") and jr.message.startswith("worker 异常：")
+    assert (jr.status, jr.error_type, jr.message) == (Status.ERROR, "engine_error",
+                                                      f"worker 异常：fake worker x 在第 1 个事件后崩溃；{TRUNCATION_CHECK_HINT}")
     assert engine.handles["x"].stopped
 
     class Boom:
@@ -1123,6 +1126,30 @@ def test_generic_exception_still_stops_worker_and_spawn_failure_goes_through_fin
 
     res = schedule(_rm([_job("z", timeout_s=1.0)]), FakeResolver(SlowBoom()), CollectSink(), opts=ft.opts(max_concurrency=1))
     assert (res.results[0].status, res.results[0].error_type) == (Status.ERROR, "timeout")
+
+
+@pytest.mark.parametrize("heartbeat_s", [0, 0.05], ids=["no-reader-thread", "reader-thread"])
+def test_a_progress_sink_failure_is_a_truncation_with_the_check_hint(heartbeat_s):
+    """调度循环处理一条事件时进度回调（sink）抛错，是产品自身的缺陷：按事件流在这一条截断处理（ADR 0042 决策七第 1 条「前台的调度循环
+    消费一条事件时」一句），之后的事件不再消费、停掉 worker，判定出自截断，说明是「worker 异常：」加原错误，之后接核对提示。起不起读线程
+    结果相同。"""
+
+    class _Sink(CollectSink):
+        def __call__(self, job, event) -> None:
+            if isinstance(event, ScenarioStarted):
+                raise RuntimeError("进度显示出错")
+            super().__call__(job, event)
+
+    engine = FakeEngine({"x": [ScopeStarted(scope_id="x"), ScenarioStarted(scenario_id="x:0"),
+                               StepDone(scenario_id="x:0", step_index=0, status=Status.PASSED)]}, tail_after_stop={"x": []})
+    sink = _Sink()
+    res = schedule(_rm([_job("x")]), FakeResolver(engine), sink,
+                   opts=ScheduleOpts(max_concurrency=1, heartbeat_interval_s=heartbeat_s, grace_period_s=1.0))
+    jr = res.results[0]
+    assert (jr.status, jr.error_type, jr.message) == (Status.ERROR, "engine_error",
+                                                      f"worker 异常：进度显示出错；{TRUNCATION_CHECK_HINT}")
+    assert [e.type for e in sink.events] == ["scope_started"]  # 出错的那一条之后不再消费
+    assert engine.handles["x"].stopped
 
 
 def test_stop_all_decides_for_every_worker_before_any_blocking_stop():
@@ -1152,7 +1179,8 @@ def test_stop_all_decides_for_every_worker_before_any_blocking_stop():
 
 
 def test_generic_exception_arbitrates_before_blocking_stop():
-    """普通异常分支先按首次仲裁落定、再发停止请求：停止前已成立的 abort 不被停止期间越过的 deadline 改成 timeout。"""
+    """普通异常分支先按首次仲裁落定、再发停止请求：停止前已成立的 abort 不被停止期间越过的 deadline 改成 timeout。判定出自中止，说明
+    在中止那一句之后接截断的事实与核对提示（ADR 0034 机制二「事件流被截断过时无论判定为何」条）。"""
     import gherkai_core.schedule as sch
 
     clock = _FakeTime()
@@ -1176,6 +1204,7 @@ def test_generic_exception_arbitrates_before_blocking_stop():
         sch._Worker.__init__ = orig
     jr = res.results[0]
     assert (jr.status, jr.error_type) == (Status.ABORTED, None) and engine.handles["x"].stopped
+    assert jr.message == f"fail-fast：其他 job 失败，本 job 被中止；事件流被截断：worker 异常：解析失败；{TRUNCATION_CHECK_HINT}"
 
 
 # ---- 事件流出异常而决定停止的那一刻即首次停止决定（ADR 0034 机制二、ADR 0042 决策七第 1 条）----
@@ -1191,10 +1220,12 @@ def _stream_failure(kind: str) -> Exception:
     return EventLineUnparseable("a", ValueError("事件行不是 JSON"))
 
 
-# 两种异常各自给出的说明：都是异常自带的整句（事件写不进时是那一句提醒，解析不出时是「worker 异常：」加原错误）
+# 两种异常各自给出的说明：判定出自截断，决定判定的那一句是异常自带的整句（事件写不进时是那一句提醒，解析不出时是「worker 异常：」
+# 加原错误），之后接核对提示（ADR 0034 机制二「事件流被截断过时无论判定为何」条）。改期望的原因：核对提示原先写在事件写不进的那一句
+# 里，不合协议的截断带不上它，现在由「事件流被截断过」这一事实决定、两种截断都带
 _STREAM_FAILURE_MESSAGE = {
-    "write-failed": str(EventRecordWriteFailed("a", OSError(28, "No space left on device"))),
-    "bad-line": "worker 异常：事件行不是 JSON",
+    "write-failed": f"{EventRecordWriteFailed('a', OSError(28, 'No space left on device'))}；{TRUNCATION_CHECK_HINT}",
+    "bad-line": f"worker 异常：事件行不是 JSON；{TRUNCATION_CHECK_HINT}",
 }
 _STREAM_FAILURE_KINDS = pytest.mark.parametrize("failure", list(_STREAM_FAILURE_MESSAGE))
 
@@ -1328,7 +1359,8 @@ def test_a_cutoff_crossed_while_stopping_does_not_turn_a_stream_failure_into_a_t
 @pytest.mark.timeout(30)
 @_STREAM_FAILURE_KINDS
 def test_a_stream_failure_after_the_cutoff_is_a_timeout(failure):
-    """决定停止的那一刻已过截止时刻的照现有规则按超时：a 的预算 2 秒，截止时刻过去之后事件流才出异常，a 是 error 加 timeout。"""
+    """决定停止的那一刻已过截止时刻的照现有规则按超时：a 的预算 2 秒，截止时刻过去之后事件流才出异常，a 是 error 加 timeout；说明是
+    超时那一句，之后接截断的事实（引导语加截断的那一句）与核对提示。"""
     ft = _FakeTime()
     handle = _SlowStopHandle(released=True)
 
@@ -1339,7 +1371,10 @@ def test_a_stream_failure_after_the_cutoff_is_a_timeout(failure):
 
     res = schedule(_rm([_job("a", timeout_s=2.0)]), lambda _name: _HandleEngine({"a": (handle, gen)}), CollectSink(),
                    opts=ft.opts(max_concurrency=1, heartbeat_interval_s=0, grace_period_s=1.0))
-    assert (res.results[0].status, res.results[0].error_type) == (Status.ERROR, "timeout")
+    jr = res.results[0]
+    cut = str(_stream_failure(failure))
+    assert (jr.status, jr.error_type, jr.message) == (Status.ERROR, "timeout",
+                                                      f"job 超时（预算 2s，已中止）；事件流被截断：{cut}；{TRUNCATION_CHECK_HINT}")
 
 
 @pytest.mark.timeout(30)

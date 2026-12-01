@@ -12,15 +12,15 @@
     "semantic_hash": ""
   },
   "cli/tests/test_main.py": {
-    "mtime": 1796099846.9334948,
-    "seen": 1796100254.1416671,
-    "ast_hash": "3754868b7fcb49ea229987b39169902f",
+    "mtime": 1796105177.7698295,
+    "seen": 1796105631.017301,
+    "ast_hash": "e05f1631cb5cdb648116fe16eddbea2a",
     "semantic_hash": ""
   },
   "cli/tests/test_render.py": {
-    "mtime": 1796099054.702676,
-    "seen": 1796099421.293407,
-    "ast_hash": "66e7b620ac7d1d0892bc520e22972e5f",
+    "mtime": 1796105177.7705235,
+    "seen": 1796105631.0173042,
+    "ast_hash": "326819aa630bc8f0b1a6a7d5e03c5664",
     "semantic_hash": ""
   },
   "core/pyproject.toml": {
@@ -108,9 +108,9 @@
     "semantic_hash": ""
   },
   "core/tests/test_project.py": {
-    "mtime": 1795974861.027088,
-    "seen": 1795975285.546718,
-    "ast_hash": "e4f80555c9f3e26759943c7cd3c18958",
+    "mtime": 1796105177.771506,
+    "seen": 1796105631.017347,
+    "ast_hash": "92b88a270bf98e29327771d8bd1b2e17",
     "semantic_hash": ""
   },
   "core/tests/test_reconcile.py": {
@@ -138,15 +138,15 @@
     "semantic_hash": ""
   },
   "core/tests/test_schedule.py": {
-    "mtime": 1796099054.7037523,
-    "seen": 1796099421.293453,
-    "ast_hash": "572d167db086150e04b0b4dae9a0890b",
+    "mtime": 1796105177.7716508,
+    "seen": 1796105631.017353,
+    "ast_hash": "ddf18fe193e7cbc47a80f930e0f73a90",
     "semantic_hash": ""
   },
   "core/tests/test_sqlite_event_log.py": {
-    "mtime": 1795231540.5633638,
-    "seen": 1795239242.155705,
-    "ast_hash": "6988bd0c00091f368fa2c536cc5130cc",
+    "mtime": 1796105177.77196,
+    "seen": 1796105631.017354,
+    "ast_hash": "f2be44e54f008452199d005e2bf7ae50",
     "semantic_hash": ""
   },
   "core/tests/test_stores.py": {
@@ -156,9 +156,9 @@
     "semantic_hash": ""
   },
   "core/tests/test_subprocess_engine.py": {
-    "mtime": 1796099846.9385946,
-    "seen": 1796100254.1417222,
-    "ast_hash": "adad702027e7a14e57f866b87a09f100",
+    "mtime": 1796105177.772062,
+    "seen": 1796105631.017355,
+    "ast_hash": "63b4fb7f70b4df470f18e5b7edc3571d",
     "semantic_hash": ""
   },
   "core/tests/test_wire.py": {
@@ -582,9 +582,9 @@
     "semantic_hash": ""
   },
   "core/gherkai_core/adapters/event_log/sqlite.py": {
-    "mtime": 1795961970.0749857,
-    "seen": 1795965285.8538969,
-    "ast_hash": "8fc883950229c9d75e0070f4b03bd8c9",
+    "mtime": 1796105177.770797,
+    "seen": 1796105631.017317,
+    "ast_hash": "ab93f851e08551d66563efd140b2d157",
     "semantic_hash": ""
   },
   "core/gherkai_core/adapters/fargate_engine.py": {
@@ -648,15 +648,15 @@
     "semantic_hash": ""
   },
   "core/gherkai_core/adapters/subprocess_engine.py": {
-    "mtime": 1796099846.937323,
-    "seen": 1796100254.141691,
-    "ast_hash": "ad677418afdf92364f1f5b450fc7c714",
+    "mtime": 1796105177.7708871,
+    "seen": 1796105631.0173252,
+    "ast_hash": "c6d400529dc378af76502a9bdd905754",
     "semantic_hash": ""
   },
   "core/gherkai_core/errors.py": {
-    "mtime": 1796099846.93743,
-    "seen": 1796100254.141692,
-    "ast_hash": "ee8ed25beef20309c772ed95effe5a67",
+    "mtime": 1796105177.7709782,
+    "seen": 1796105631.017326,
+    "ast_hash": "c517404c4c7609e5620d5de62ceecc4d",
     "semantic_hash": ""
   },
   "core/gherkai_core/model.py": {
@@ -684,9 +684,9 @@
     "semantic_hash": ""
   },
   "core/gherkai_core/project.py": {
-    "mtime": 1796099054.70319,
-    "seen": 1796099421.29343,
-    "ast_hash": "f6f27d8b74d56927e1a79e0f188bcaee",
+    "mtime": 1796105177.7710733,
+    "seen": 1796105631.017328,
+    "ast_hash": "18e9093a0fd7822643386f04de4e83d4",
     "semantic_hash": ""
   },
   "core/gherkai_core/reconcile.py": {
@@ -696,9 +696,9 @@
     "semantic_hash": ""
   },
   "core/gherkai_core/schedule.py": {
-    "mtime": 1796099054.7033343,
-    "seen": 1796099421.2934332,
-    "ast_hash": "d8e00a3774df4a28e59a30959fae71ce",
+    "mtime": 1796105177.7712646,
+    "seen": 1796105631.017331,
+    "ast_hash": "fddf9ed8d0508c7253d577e8b8edb10c",
     "semantic_hash": ""
   },
   "core/gherkai_core/scope.py": {
@@ -738,9 +738,9 @@
     "semantic_hash": ""
   },
   "runtime/gherkai_runtime/detached.py": {
-    "mtime": 1795962347.5301907,
-    "seen": 1795965285.854033,
-    "ast_hash": "54c5fca686ecd38ac0c867496b3e9030",
+    "mtime": 1796105177.7726793,
+    "seen": 1796105631.017452,
+    "ast_hash": "15362bb685ba7fbb0e839550e0cd6af9",
     "semantic_hash": ""
   },
   "runtime/gherkai_runtime/names.py": {
@@ -774,9 +774,9 @@
     "semantic_hash": ""
   },
   "runtime/tests/test_detached_launcher.py": {
-    "mtime": 1796099054.7044818,
-    "seen": 1796099421.293561,
-    "ast_hash": "5aee567a01bed61b80119fa7fd5761ba",
+    "mtime": 1796105177.7727947,
+    "seen": 1796105631.017458,
+    "ast_hash": "e77cb9d5b4b86d94993da180dd60f336",
     "semantic_hash": ""
   },
   "runtime/tests/test_tunnel.py": {
@@ -1710,9 +1710,9 @@
     "semantic_hash": ""
   },
   "docs/user-guide/troubleshooting.md": {
-    "mtime": 1796099440.060426,
-    "seen": 1796099834.109749,
-    "ast_hash": "b4b13c4fe963d785aed629fe91533a98",
+    "mtime": 1796105177.772521,
+    "seen": 1796105631.0175328,
+    "ast_hash": "8c5c551e96ebe271ecc4dc9b75500364",
     "semantic_hash": ""
   },
   "docs/user-guide/writing-deterministic-steps.md": {
@@ -2298,15 +2298,15 @@
     "semantic_hash": ""
   },
   "core/tests/test_terminal.py": {
-    "mtime": 1796099054.7042184,
-    "seen": 1796099421.2934568,
-    "ast_hash": "64e36d85f60714961e1668d3f5797ab4",
+    "mtime": 1796105177.772224,
+    "seen": 1796105631.017357,
+    "ast_hash": "fcc154e449117f72947ec141c94b6c51",
     "semantic_hash": ""
   },
   "core/tests/test_termination_parity.py": {
-    "mtime": 1796099054.7043455,
-    "seen": 1796099421.293458,
-    "ast_hash": "b779525549268c6243f4e8a7d2f8d9a9",
+    "mtime": 1796105177.7723436,
+    "seen": 1796105631.017357,
+    "ast_hash": "6a70f8eaed3ca71fb8dd351685e6b00c",
     "semantic_hash": ""
   },
   "core/gherkai_core/device_session.py": {
@@ -2784,15 +2784,15 @@
     "semantic_hash": ""
   },
   "core/gherkai_core/adapters/event_log/recording.py": {
-    "mtime": 1795933053.0073812,
-    "seen": 1795933708.679619,
-    "ast_hash": "4e9267b3621e856c8d1a9dd77cfdab0a",
+    "mtime": 1796105177.7707195,
+    "seen": 1796105631.017317,
+    "ast_hash": "da15217be694673349a8c1d2c0667587",
     "semantic_hash": ""
   },
   "core/tests/test_event_log_recording.py": {
-    "mtime": 1795933243.2649,
-    "seen": 1795933708.6796448,
-    "ast_hash": "6ac85b18d5b807597fb9b72db2ed8242",
+    "mtime": 1796105177.7714326,
+    "seen": 1796105631.017343,
+    "ast_hash": "e48b4ee37b53fae1e5423f1676453871",
     "semantic_hash": ""
   },
   "tools/image_token_probe.mts": {
@@ -2994,9 +2994,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796105144.0854242,
-    "seen": 1796105150.143556,
-    "ast_hash": "6f7b9780f66f7c3e5d46c34de6fe035d",
+    "mtime": 1796105624.0855596,
+    "seen": 1796105631.017525,
+    "ast_hash": "a77b688c7dd941d92e2dedff4a7de4a0",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {
@@ -3261,6 +3261,12 @@
     "mtime": 1796104701.2964709,
     "seen": 1796105150.143324,
     "ast_hash": "bb19fbf616a0707d867f2bb8cdfe232c",
+    "semantic_hash": ""
+  },
+  "core/gherkai_core/adapters/event_log/_truncate.py": {
+    "mtime": 1796105177.7706475,
+    "seen": 1796105631.0173151,
+    "ast_hash": "b8b8192a6555fa06eded0fc916cdd950",
     "semantic_hash": ""
   },
   "engines/midscene/package-lock.json": {

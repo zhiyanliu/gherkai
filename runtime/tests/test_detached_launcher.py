@@ -27,7 +27,7 @@ from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.adapters.subprocess_engine import SubprocessEngine
 from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Status, Step
 from gherkai_core.persist import result_without_record
-from gherkai_core.project import DEADLINE_TIMEOUT_MESSAGE
+from gherkai_core.project import DEADLINE_TIMEOUT_MESSAGE, TRUNCATION_CHECK_HINT
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
 from gherkai_core.serialize import instant_from_iso, instant_to_iso
 
@@ -961,8 +961,28 @@ def test_a_cutoff_decided_before_the_exit_marks_the_exit_as_timed_out(tmp_path, 
 # ---------- 事件写不进事件库（ADR 0042 决策七第 1 条）----------
 
 
-class _FullEventLog(SqliteEventLog):
-    """真实的 SQLite 事件库，写到类型为 full_on 的那一条事件时报磁盘写满；exits_full 时退出记录也写不进。"""
+class _WriteRecordingEventLog(SqliteEventLog):
+    """真实的 SQLite 事件库，另按调用次序记下退出记录的每一次写入：`record_exit` 记进 exit_writes（scope、退出码、超时标志、原因、
+    退出时刻、「事件流截断」一项），`record_truncation` 记进 truncation_writes（scope、截断的原因）。事后读库分不出「一条语句写全
+    两组」与「分两次写」，两者写完之后的库内容相同，所以写入的次数与参数由这里核对。"""
+
+    def __init__(self, path) -> None:
+        super().__init__(path)
+        self.exit_writes: list[tuple] = []
+        self.truncation_writes: list[tuple[str, str]] = []
+
+    def record_exit(self, scope_id, exit_code, *, timed_out=False, reason=None, exited_at=None, truncation=None):
+        self.exit_writes.append((scope_id, exit_code, timed_out, reason, exited_at, truncation))
+        super().record_exit(scope_id, exit_code, timed_out=timed_out, reason=reason, exited_at=exited_at, truncation=truncation)
+
+    def record_truncation(self, scope_id, reason):
+        self.truncation_writes.append((scope_id, reason))
+        super().record_truncation(scope_id, reason)
+
+
+class _FullEventLog(_WriteRecordingEventLog):
+    """真实的 SQLite 事件库，写到类型为 full_on 的那一条事件时报磁盘写满；exits_full 时退出记录也写不进。写成的退出记录照
+    `_WriteRecordingEventLog` 记下。"""
 
     def __init__(self, path, *, full_on: str, exits_full: bool = False) -> None:
         super().__init__(path)
@@ -979,7 +999,9 @@ class _FullEventLog(SqliteEventLog):
         super().record_exit(scope_id, exit_code, **kw)
 
 
+# 事件写不进时截断的那一句（退出记录的「事件流截断」一项），与这个 job 的说明：判定出自截断，那一句之后接核对提示
 _WRITE_FAILED = str(EventRecordWriteFailed("a", sqlite3.OperationalError("database or disk is full")))
+_WRITE_FAILED_MESSAGE = f"{_WRITE_FAILED}；{TRUNCATION_CHECK_HINT}"
 
 
 def _pids(pid_file: Path) -> list[int]:
@@ -1020,9 +1042,11 @@ def _in_thread(target, *args, **kwargs) -> threading.Thread:
 def test_a_job_whose_event_cannot_be_recorded_is_stopped_with_the_foreground_verdict(tmp_path, monkeypatch, lock_holder):
     """后台推进经真实组件（ADR 0042 决策七第 1 条）：真实的子进程 worker、启动器与 SQLite 事件库，写 scenario_started 那一条时库报
     写满。hang 形态的 worker 只在收到停止请求时退出，推进结束即说明启动器停下了它；进程已不存在。退出记录是退出码未知、不带超时标志、
-    原因是异常自带的那一句；这个 job 投影为 error、归因 engine_error、说明带原错误，run 随之为 error。同一情形交给前台（同一个 worker、
-    同一种事件记录器与写不进的事件库），按同一套取法得到的结果逐项相同。两边都在自己的线程里执行、有时限：实现退回吞掉异常继续，
-    或后台不停 worker 时推进不结束，用例在时限到时失败，并强杀留下的进程。"""
+    原因一列为空，「事件流截断」一项是异常自带的那一句，两组由启动器的一次 `record_exit` 写全、不另调 `record_truncation`；这个 job
+    投影为 error、归因 engine_error、说明是那一句（带原错误）加核对提示，run 随之为 error。同一情形交给前台（同一个 worker、同一种
+    事件记录器与写不进的事件库），按同一套取法得到的结果逐项相同；前台库里的退出记录带 worker 收到停止请求之后的真实退出码与同一句
+    截断。两边都在自己的线程里执行、有时限：实现退回吞掉异常继续，或后台不停 worker 时推进不结束，用例在时限到时失败，并强杀留下的
+    进程。"""
     from gherkai_core.adapters.event_log import EventRecordingEngine
     from gherkai_core.schedule import ScheduleOpts, schedule
 
@@ -1038,10 +1062,12 @@ def test_a_job_whose_event_cannot_be_recorded_is_stopped_with_the_foreground_ver
     finally:
         _assert_dead_or_kill(pid_file)
     [exit_rec] = [r.exited for r in log.records() if r.kind == "exit"]
-    assert (exit_rec.exit_code, exit_rec.timed_out, exit_rec.reason) == (None, False, _WRITE_FAILED)
+    assert (exit_rec.exit_code, exit_rec.timed_out, exit_rec.reason, exit_rec.truncation) == (None, False, None, _WRITE_FAILED)
+    # 两组在一次 record_exit 里写全，不另写截断一组：分两次写时推进循环可能在两次之间投影出错误的终态
+    assert (log.exit_writes, log.truncation_writes) == ([("a", None, False, None, _now(), _WRITE_FAILED)], [])
     assert [r.event.type for r in log.records() if r.kind == "event"] == ["scope_started"]
     [background] = reports.results
-    assert _verdict(background) == (Status.ERROR, None, [("a", Status.ERROR, None, ("engine_error", _WRITE_FAILED))])
+    assert _verdict(background) == (Status.ERROR, None, [("a", Status.ERROR, None, ("engine_error", _WRITE_FAILED_MESSAGE))])
     assert "database or disk is full" in _WRITE_FAILED
 
     fg_pids = tmp_path / "fg-pids"
@@ -1058,12 +1084,14 @@ def test_a_job_whose_event_cannot_be_recorded_is_stopped_with_the_foreground_ver
     finally:
         _assert_dead_or_kill(fg_pids)
     assert _verdict(_foreground_result(out["ex"])) == _verdict(background)
+    [fg_exit] = [r.exited for r in fg_log.records() if r.kind == "exit"]
+    assert (fg_exit.exit_code, fg_exit.timed_out, fg_exit.truncation) == (0, False, _WRITE_FAILED)
 
 
 def test_the_cutoff_is_compared_with_the_moment_the_stop_was_decided(tmp_path, monkeypatch, lock_holder):
     """事件写不进时启动器先落定这一刻、再停 worker（ADR 0042 决策七第 1 条）：决定停止时墙钟在截止时刻之前，停止请求发出之后推进
     线程读到的已在截止时刻之后（预算 60 秒，认领时刻即 start）。退出记录的退出时刻是决定停止的那一刻、不带超时标志，判定是事件写不进
-    的那一个，不是超时：前台在发停止请求之前比较截止时刻，同一情形给的也是它。停止之后才读时刻的实现会把它判成超时。"""
+    的那一个，不是超时：前台在发停止请求之前比较截止时刻，同一情形给的也是它。停止之后才仲裁的实现会把它判成超时。"""
     start = datetime(2026, 7, 19, tzinfo=timezone.utc)
     decided, after_stop = start + timedelta(seconds=30), start + timedelta(seconds=61)
     stop_sent = threading.Event()
@@ -1102,9 +1130,9 @@ def test_the_cutoff_is_compared_with_the_moment_the_stop_was_decided(tmp_path, m
         _assert_dead_or_kill(pid_file)
     assert stop_sent.is_set()
     [exit_rec] = [r.exited for r in log.records() if r.kind == "exit"]
-    assert (exit_rec.exit_code, exit_rec.timed_out, exit_rec.exited_at) == (None, False, decided)
+    assert (exit_rec.exit_code, exit_rec.timed_out, exit_rec.exited_at, exit_rec.truncation) == (None, False, decided, _WRITE_FAILED)
     [background] = reports.results
-    assert _verdict(background) == (Status.ERROR, None, [("a", Status.ERROR, None, ("engine_error", _WRITE_FAILED))])
+    assert _verdict(background) == (Status.ERROR, None, [("a", Status.ERROR, None, ("engine_error", _WRITE_FAILED_MESSAGE))])
 
 
 def test_the_pump_returns_after_stopping_the_worker_when_the_exit_record_cannot_be_written_either(tmp_path, monkeypatch,
@@ -1200,13 +1228,15 @@ def test_a_job_whose_worker_sends_an_unparseable_line_is_stopped_with_the_foregr
                                                                                                lock_holder, mode):
     """后台推进经真实组件（ADR 0042 决策七第 1 条）：真实的子进程 worker、启动器、推进循环与 SQLite 事件库。a 的 worker 发出一行不是
     JSON 的东西（事件通道上的第一行、会话开启事件之后、scope_done 之后各一种），之后挂着只等停止请求；b 正常通过。推进结束即说明
-    启动器停下了 a 的 worker，进程都已不存在；推进循环照常继续，启动并完成了 b。a 的退出记录是退出码未知、不带超时标志、原因是解析
-    不出的那一句；事件库里只有坏行之前的那几条，坏行与紧跟其后的合法事件都不在库里。a 投影为 error（会话开启之后出坏行的那一种归因
-    release_failed、说明之后接释放提示，其余 engine_error），run 随之为 error。同一情形交给前台（同一个 worker、同一种事件记录器），
-    按同一套取法得到的结果逐项相同，前台的事件库里同样只有坏行之前的那几条。
+    启动器停下了 a 的 worker，进程都已不存在；推进循环照常继续，启动并完成了 b。a 的退出记录是退出码未知、不带超时标志、原因一列为空、
+    「事件流截断」一项是解析不出的那一句，两组由启动器的一次 `record_exit` 写全；事件库里只有坏行之前的那几条，坏行与紧跟其后的合法
+    事件都不在库里。a 投影为 error（会话开启之后出坏行的那一种归因 release_failed、说明之后另接释放提示，其余 engine_error），说明
+    以那一句加核对提示开头，run 随之为 error。
+    同一情形交给前台（同一个 worker、同一种事件记录器），按同一套取法得到的结果逐项相同，前台的事件库里同样只有坏行之前的那几条，
+    退出记录带 worker 收到停止请求之后的真实退出码 0 与同一句截断。
 
-    两边都在自己的线程里执行、有时限，收尾时强杀留下的进程：后台不停 worker 时推进不结束，用例在时限到时失败；先落库后解析时投影
-    读到坏行即出错、推进循环随之结束而 run 停在执行中，用例在断言处失败。"""
+    两边都在自己的线程里执行、有时限，收尾时强杀留下的进程：后台不停 worker 时推进不结束，用例在时限到时失败；先落库后解析时坏行进了
+    库，用例在核对库内容处失败。"""
     from gherkai_core.adapters.event_log import EventRecordingEngine
     from gherkai_core.schedule import ScheduleOpts, schedule
 
@@ -1215,7 +1245,8 @@ def test_a_job_whose_worker_sends_an_unparseable_line_is_stopped_with_the_foregr
     assert reason.startswith("worker 异常：")
     pid_file = tmp_path / "pids"
     monkeypatch.setenv("WORKER_PID_FILE", str(pid_file))
-    meta, log, store, launcher = _setup(tmp_path, lock_holder, "pass", jobs=(_mode_job("a", mode), _mode_job("b", "pass")))
+    meta, log, store, launcher = _setup(tmp_path, lock_holder, "pass", jobs=(_mode_job("a", mode), _mode_job("b", "pass")),
+                                        log=_WriteRecordingEventLog(tmp_path / "events.db"))
     reports = _CapturingReports()
     loop = _run_in_thread(meta, log, store, launcher, _now, reports, tmp_path)
     loop.join(20)
@@ -1227,12 +1258,19 @@ def test_a_job_whose_worker_sends_an_unparseable_line_is_stopped_with_the_foregr
     state = store.load_run_state("run-1")
     assert (state.status, state.jobs["a"].status, state.jobs["b"].status) == (Status.ERROR, Status.ERROR, Status.PASSED)
     exits = {r.scope_id: r.exited for r in log.records() if r.kind == "exit"}
-    assert (exits["a"].exit_code, exits["a"].timed_out, exits["a"].reason) == (None, False, reason)
+    assert (exits["a"].exit_code, exits["a"].timed_out, exits["a"].reason, exits["a"].truncation) == (None, False, None, reason)
+    assert exits["b"].truncation is None
+    # 每个 job 一次 record_exit；a 的两组在这一次里写全，不另写截断一组（并发上限 1：a 结束之后 b 才启动）
+    assert (log.exit_writes, log.truncation_writes) == (
+        [("a", None, False, None, _now(), reason), ("b", 0, False, None, _now(), None)], [])
     assert _stored_types(tmp_path / "events.db", "a") == stored
     [background] = reports.results
     run_status, _run_message, [(_, a_status, _, a_detail), (_, b_status, _, _)] = _verdict(background)
     assert (run_status, a_status, a_detail[0], b_status) == (Status.ERROR, Status.ERROR, error_type, Status.PASSED)
-    assert a_detail[1].startswith(reason)
+    if error_type == "release_failed":
+        assert a_detail[1].startswith(f"{reason}；{TRUNCATION_CHECK_HINT}；")
+    else:
+        assert a_detail[1] == f"{reason}；{TRUNCATION_CHECK_HINT}"
 
     fg_pids = tmp_path / "fg-pids"
     monkeypatch.setenv("WORKER_PID_FILE", str(fg_pids))
@@ -1249,6 +1287,149 @@ def test_a_job_whose_worker_sends_an_unparseable_line_is_stopped_with_the_foregr
         _assert_dead_or_kill(fg_pids)
     assert _verdict(_foreground_result(out["ex"])) == _verdict(background)
     assert _stored_types(tmp_path / "fg-events.db", "a") == stored
+    fg_exits = {r.scope_id: r.exited for r in fg_log.records() if r.kind == "exit"}
+    assert (fg_exits["a"].exit_code, fg_exits["a"].timed_out, fg_exits["a"].truncation) == (0, False, reason)
+
+
+# ---------- 事件流截断时启动器的仲裁（ADR 0034 机制二「事件流截断」小节「停止原因由在现场作决定的一方当场记下」条）----------
+# 截断的 job 的投影不比退出时刻、只认退出记录里的超时标志，所以截止时刻与截断谁先由启动器在发现截断的那一刻当场仲裁、记进标志。
+# 先后由事件固定：worker 用 bad_line 形态（scope_started 之后一行不是 JSON，然后只等停止请求），推进线程读事件通道之前先等用例放行。
+
+
+def _gated_engine(mode: str, gate: threading.Event, *, held: threading.Event | None = None, entered: threading.Event | None = None):
+    """按 mode 起 echo_worker 的引擎，推进线程读事件通道之前等 gate 置位（至多 30 秒）。给了 held 时，检查线程（cutoff-a）发出的停止
+    请求先置 entered、再挡到 held 置位；推进线程自己的停止请求照常发出。"""
+    real_engine = _echo_resolver(mode)("novaact")
+
+    class _Handle:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def wait(self, *args):
+            return self._inner.wait(*args)
+
+        def stop(self, grace_period_s):
+            if held is not None and threading.current_thread().name == "cutoff-a":
+                entered.set()
+                held.wait(30)
+            return self._inner.stop(grace_period_s)
+
+    class _Engine:
+        def run_scope(self, job, **kw):
+            handle, events = real_engine.run_scope(job, **kw)
+
+            def gated():
+                assert gate.wait(30), "用例没有放行推进线程"
+                yield from events
+
+            return _Handle(handle), gated()
+
+    return lambda _name: _Engine()
+
+
+_UNPARSEABLE = "worker 异常：事件行不是 JSON"
+
+
+def test_a_cutoff_decided_before_the_truncation_keeps_the_timeout(tmp_path, monkeypatch, lock_holder):
+    """检查线程先到点决定（读到截止后 1 秒），置上超时标志、它的停止请求挡在发出之前；随后推进线程才读到坏行，仲裁时保持超时。推进
+    线程仲裁时读到的墙钟已调回到截止时刻之前 2 秒（系统校时可以让墙钟后退），所以超时只能来自检查线程先前的决定：按仲裁这一刻重新
+    比较截止时刻的实现会判成 worker 异常。退出记录由启动器的一次 `record_exit` 写全：退出码未知、带超时标志、退出时刻是仲裁的那一刻、
+    「事件流截断」一项是解析不出的那一句；判定 error、timeout，说明是超时那一句之后接截断的事实与核对提示。停止原因只取决于记下的
+    标志：投影对截断的 job 不比退出时刻。"""
+    start = datetime(2026, 7, 19, tzinfo=timezone.utc)
+    cutoff = start + timedelta(seconds=60)  # 预算 60 秒，认领时刻即 start
+    decided = cutoff - timedelta(seconds=2)
+    clock = _by_thread(check=lambda: cutoff + timedelta(seconds=1), pump=lambda: decided, other=start)
+    held, entered = threading.Event(), threading.Event()
+    pid_file = tmp_path / "pids"
+    monkeypatch.setenv("WORKER_PID_FILE", str(pid_file))
+    meta, log, store, launcher = _setup(tmp_path, lock_holder, "bad_line", "a", timeout_s=60.0, clock=clock,
+                                        log=_WriteRecordingEventLog(tmp_path / "events.db"),
+                                        resolver=_gated_engine("bad_line", entered, held=held, entered=entered))
+    reports = _CapturingReports()
+    loop = _run_in_thread(meta, log, store, launcher, clock, reports, tmp_path)
+    try:
+        assert entered.wait(10), "检查线程没有决定停止"
+        loop.join(20)
+        assert not loop.is_alive(), "推进没有结束"
+    finally:
+        held.set()
+        _assert_dead_or_kill(pid_file)
+    [exit_rec] = [r.exited for r in log.records() if r.kind == "exit"]
+    assert (exit_rec.exit_code, exit_rec.timed_out, exit_rec.reason, exit_rec.exited_at, exit_rec.truncation) == (
+        None, True, None, decided, _UNPARSEABLE)
+    assert (log.exit_writes, log.truncation_writes) == ([("a", None, True, None, decided, _UNPARSEABLE)], [])
+    [background] = reports.results
+    assert _verdict(background) == (Status.ERROR, None, [("a", Status.ERROR, None, (
+        "timeout", f"job 超时（预算 60s，已中止）；事件流被截断：{_UNPARSEABLE}；{TRUNCATION_CHECK_HINT}"))])
+
+
+@pytest.mark.parametrize("cause", ["budget", "deadline"])
+def test_a_truncation_read_after_the_cutoff_is_a_timeout_decided_by_the_launcher(tmp_path, monkeypatch, lock_holder, cause):
+    """截止之后才读到坏行、检查线程还没有决定（它的第一次决定读到的是截止之前的时刻，之后的停在进入之前）：启动器在发现截断的那一刻
+    仲裁，这一刻已过截止时刻即置上超时标志。起作用的是预算的判 error、timeout，是运行期限的判 aborted；说明都在那一句之后接截断的
+    事实与核对提示。投影不比退出时刻，不置标志的实现会把它判成 worker 异常。前台读线程在截止之前读到同一行时判的是 worker 异常：两个
+    读端各在自己读到坏行的那一刻落定，属 ADR 0034 机制二「方式固有的差别」所列的发现时延，不对拍。"""
+    start = datetime(2026, 7, 19, tzinfo=timezone.utc)
+    timeout_s, deadline_at = (60.0, _FAR) if cause == "budget" else (7200.0, instant_to_iso(start + timedelta(seconds=600)))
+    cutoff = start + timedelta(seconds=60 if cause == "budget" else 600)
+    past = cutoff + timedelta(seconds=1)
+    checks = _ParkedChecks()
+    checks.install(monkeypatch)
+    gate = threading.Event()
+    bg_clock = _SettableClock(start)
+    pid_file = tmp_path / "pids"
+    monkeypatch.setenv("WORKER_PID_FILE", str(pid_file))
+    meta, log, store, launcher = _setup(tmp_path, lock_holder, "bad_line", "a", timeout_s=timeout_s, clock=bg_clock,
+                                        deadline_at=deadline_at, resolver=_gated_engine("bad_line", gate))
+    reports = _CapturingReports()
+    loop = _run_in_thread(meta, log, store, launcher, bg_clock, reports, tmp_path)
+    try:
+        assert checks.first_done.wait(10), "检查线程没有做第一次到点决定"
+        assert checks.decisions == [False]
+        bg_clock.now = past
+        gate.set()
+        loop.join(20)
+        assert not loop.is_alive(), "推进没有结束"
+    finally:
+        checks.go.set()
+        gate.set()
+        _assert_dead_or_kill(pid_file)
+    assert checks.decisions == [False]  # 检查线程在截断之前没有做成第二次决定
+    [exit_rec] = [r.exited for r in log.records() if r.kind == "exit"]
+    assert (exit_rec.exit_code, exit_rec.timed_out, exit_rec.exited_at, exit_rec.truncation) == (None, True, past, _UNPARSEABLE)
+    [background] = reports.results
+    [(_, status, _, (error_type, message))] = _verdict(background)[2]
+    tail = f"；事件流被截断：{_UNPARSEABLE}；{TRUNCATION_CHECK_HINT}"
+    if cause == "budget":
+        assert (status, error_type, message) == (Status.ERROR, "timeout", "job 超时（预算 60s，已中止）" + tail)
+    else:
+        assert (status, error_type, message) == (Status.ABORTED, None, DEADLINE_TIMEOUT_MESSAGE + tail)
+
+
+def test_the_truncation_arbitration_and_the_cutoff_decision_have_one_order():
+    """`_ExitOrCutoff.truncate` 与检查线程的到点决定之间的各种先后，按墙钟逐一核对：检查线程已决定超时停止的，墙钟随后调回到截止
+    时刻之前，仲裁照样保持超时；没有决定过的，仲裁这一刻墙钟严格晚于截止时刻才置上超时标志，恰在截止时刻与截止之前都不置；仲裁之后
+    检查线程不再决定，墙钟过了截止时刻也不置标志，等退出的一方立即返回。"""
+    from gherkai_runtime.detached import _ExitOrCutoff
+
+    cutoff = datetime(2026, 7, 19, 0, 1, tzinfo=timezone.utc)
+    clock = _SettableClock(cutoff + timedelta(seconds=1))
+    kept = _ExitOrCutoff(clock, cutoff)
+    assert kept.stop_due()
+    clock.now = cutoff - timedelta(seconds=2)
+    assert kept.truncate() == (cutoff - timedelta(seconds=2), True)
+
+    for now, timed_out in ((cutoff + timedelta(microseconds=1), True), (cutoff, False), (cutoff - timedelta(seconds=1), False)):
+        clock.now = now
+        assert _ExitOrCutoff(clock, cutoff).truncate() == (now, timed_out)
+
+    clock.now = cutoff - timedelta(seconds=1)
+    first = _ExitOrCutoff(clock, cutoff)
+    assert first.truncate() == (cutoff - timedelta(seconds=1), False)
+    clock.now = cutoff + timedelta(seconds=5)
+    assert (first.stop_due(), first.wait_for_exit(0)) == (False, True)
+    assert first.see_exit() == (cutoff + timedelta(seconds=5), False)  # 读回标志：检查线程没有置上它
 
 
 # ---------- 判定存储的装配与保存明细失败（ADR 0030 决定三「保存明细失败」条）----------

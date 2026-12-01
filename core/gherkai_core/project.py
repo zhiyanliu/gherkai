@@ -258,28 +258,33 @@ class TaskExited:
 
     exit_code 为 None 表示退出码未知（有退出记录、却没取到码）。**不是宽限态**（ADR 0034 机制二「退出码缺失」条）：
     观察者只有一次机会看到 STOPPED，缺码时它应落 `PLATFORM_FAILED_EXIT` 哨兵 + reason。None 还来自 tick 的 launch 失败补偿
-    （worker 没有启动，带 reason 与失败的时刻）、本机后台因事件流出异常（事件写不进事件库、事件行解析不出）而停掉 worker（带 reason
-    与决定停止的时刻，ADR 0042 决策七第 1 条）、补写的未知退出（带 timed_out，终结函数按超时判 ERROR）、per-run 进程的
-    `proc.wait()` 抛异常、同步 run 记录器停止后未取到码，以及老版本观察者或未知写者；终结函数 `finalize_job` 对不按超时处理的
-    None 判 ERROR，绝不判 RUNNING（否则 run 永久 wedge）。
-    reason：退出的归因，投影进 job message 给使用方看。三种来源：观察者缺退出码、落 `PLATFORM_FAILED_EXIT` 哨兵时带平台侧归因
+    （worker 没有启动，带 reason 与失败的时刻）、本机后台因事件流截断（事件写不进事件库、事件行解析不出）而停掉 worker（带
+    truncation、当场落定的超时标志与决定停止的时刻，ADR 0042 决策七第 1 条）、补写的未知退出（带 timed_out，终结函数按超时判
+    ERROR）、per-run 进程的 `proc.wait()` 抛异常、同步 run 记录器停止后未取到码，以及老版本观察者或未知写者；终结函数
+    `finalize_job` 对不按超时处理的 None 判 ERROR，绝不判 RUNNING（否则 run 永久 wedge）。
+    reason：退出的归因，投影进 job message 给使用方看。两种来源：观察者缺退出码、落 `PLATFORM_FAILED_EXIT` 哨兵时带平台侧归因
     （云端后端下是 `stopCode: stoppedReason`，云端 tick 按同一提取函数补写时也带）；tick 的 launch 失败补偿带「起 worker 失败：
-    异常文本」，与同步路径起 worker 失败交给终结函数的原因逐字相同；本机后台因事件流出异常而停掉 worker 时带
-    `errors.EventStreamFailed` 的那一句（两个子类各自的说明），与前台交给终结函数的是同一句。
+    异常文本」，与同步路径起 worker 失败交给终结函数的原因逐字相同。
+    truncation：这次退出之前这个 job 的事件流截断的原因（ADR 0034 机制二「事件流截断」小节「截断的事实源」条），None 表示没有截断。
+    只有本机的退出记录带它：后台推进进程的启动器在截断时随退出信息一次写下 `errors.EventStreamFailed` 的那一句（reason 这时为空），
+    前台的记录器在截断的异常经过它时另行补上。云端恒为 None：退出观察者对退出键做覆盖写，截断写进退出条目会被盖掉；云端的截断来自
+    读端交出的截断记录（`EventRecord` 的 kind='truncated'）。
     """
 
     scope_id: str
     exit_code: int | None = None
     # 超时标志：发过超时的停止请求，或补写时已判为超时（ADR 0034「job timeout」节归因链）。本机启动器在检查线程到点发过停止时
-    # 带上；云端由 StopTask 的 reason 经 STOPPED 事件 detail.stoppedReason 的哨兵串还原；云端超时处置补写的未知退出带上。
-    # 「退出时已过截止时刻」不由它表示，见 exited_at。
+    # 带上，事件流截断时由启动器的仲裁按那一刻是否已过截止时刻落定；云端由 StopTask 的 reason 经 STOPPED 事件 detail.stoppedReason
+    # 的哨兵串还原；云端超时处置补写的未知退出带上。「退出时已过截止时刻」不由它表示，见 exited_at。
     timed_out: bool = False
-    reason: str | None = None  # 退出归因（观察者落哨兵、tick 的 launch 失败补偿、事件写不进而停掉 worker 时带），见类 docstring
+    reason: str | None = None  # 退出归因（观察者落哨兵、tick 的 launch 失败补偿时带），见类 docstring
     # 退出时刻（带时区；记录里写成 ISO 串）：本机是推进进程看到 worker 退出的那一刻（经注入的墙钟读取），云端是 task 对象里的执行
-    # 停止时刻（观察者与超时处置从同一个 task 取到同一个值），launch 失败补偿是失败时取的那一刻，本机后台因事件写不进而停掉 worker
+    # 停止时刻（观察者与超时处置从同一个 task 取到同一个值），launch 失败补偿是失败时取的那一刻，本机后台因事件流截断而停掉 worker
     # 时是决定停止的那一刻。补写的未知退出没有可观察的退出时刻、
-    # 同步 run 的记录器不记，这两种为 None。投影时它严格晚于这个 job 的截止时刻的，与带超时标志的同样按超时交给终结函数。
+    # 同步 run 的记录器不记，这两种为 None。投影时它严格晚于这个 job 的截止时刻的，与带超时标志的同样按超时交给终结函数；事件流截断
+    # 的 job 不比它（`_reduce_scope`）。
     exited_at: datetime | None = None
+    truncation: str | None = None  # 事件流截断的原因，只有本机的退出记录带，见类 docstring
 
 
 @dataclass(frozen=True)
@@ -288,16 +293,20 @@ class EventRecord:
 
     worker 执行事件段：kind='event'，带 event（model.Event）+ seq（worker 段单调数值 SK）+ emit_ts（还原的
     worker emit 墙钟，供 reduce_event 算时长）。退出记录：kind='exit'，带 exited（TaskExited），无数值 seq。
+    截断记录：kind='truncated'，存储的读端在一个 scope 第一条不合协议的记录处交出（ADR 0034 机制二「事件流截断」小节「读端怎样截断」
+    条），带 reason（截断的那一句）与 seq（截断处那一条的序号，序号本身读不出时为 None）；读端不交出那一条与之后的 worker 记录，退出
+    记录照常交出。截断记录不进 HWM，seq 只作诊断，投影不拿它过滤。
     统一成一个输入类型，让 project 一次遍历既归约执行事件、又消费退出记录判「两件都要」：事件流内容完整与进程终止是两件事，判终态要
     等到退出记录，scope_done 本身不是终态（ADR 0024「存活判定迁移 / 事件流结束信号」条；ADR 0034 机制二「终结函数与真值表」）。
     """
 
     scope_id: str
-    kind: str  # 'event' | 'exit'
-    seq: int | None = None          # 仅 kind='event'：worker 段单调数值 SK（机制一：HWM 只算这个段）
+    kind: str  # 'event' | 'exit' | 'truncated'
+    seq: int | None = None          # kind='event'：worker 段单调数值 SK（机制一：HWM 只算这个段）；kind='truncated'：截断处的序号
     event: Event | None = None      # 仅 kind='event'
     emit_ts: float | None = None    # 仅 kind='event'：worker emit 的墙钟（reduce_event 的 now）
     exited: TaskExited | None = None  # 仅 kind='exit'
+    reason: str | None = None       # 仅 kind='truncated'：截断的那一句（`errors.EventLineUnparseable` 的说明）
 
 
 def project(meta: RunMeta, records: list[EventRecord], baseline: RunState | None = None) -> RunState:
@@ -313,7 +322,8 @@ def project(meta: RunMeta, records: list[EventRecord], baseline: RunState | None
     2. 终结判定（机制二「终结函数与真值表」，单一真源是 `finalize_job`，别在两处各写一份）：
        有退出记录时进程终止本身即终态信号（stop_reason 为 timeout / abort 且内容不完整 → 对应终态；退出码非零或未知 → ERROR；
        exit==0 且见 scope_done → scope 级 error 或 scenario 归约终态；exit==0 无 scope_done（含零事件）→ ERROR）；无退出记录时
-       见 scope_started 或非 attempted 的 session_opened → RUNNING、否则 PENDING（只有 attempted 的 session_opened 仍为 PENDING）。
+       见 scope_started、非 attempted 的 session_opened 或事件流截断 → RUNNING、否则 PENDING（只有 attempted 的 session_opened 仍为
+       PENDING）。事件流截断的 job 照记下的停止原因交给终结函数（`_reduce_scope`）。
     3. 聚合成 RunState：各 JobState（scope_id→status/session_id）+ run 总 status（取法 `run_status.run_status_of` 的值：全部 job
        都结束时为终态，否则为前置态）+ high_water_mark（所有 scope 的 worker 段 max seq，机制三条件写用）。
        这里照常给出事件推出的终态，推进步骤据它判断哪些 job 已有结果；投影写不写下它们：RunStore adapter 写的时候把 job 态钳在
@@ -382,9 +392,22 @@ def _cutoff_from_claim(meta: RunMeta, job: Job, claimed_at: str | None) -> JobCu
 
 
 def _sorted_events(recs: list[EventRecord]) -> list[EventRecord]:
-    """一个 scope 的 worker 事件段，按 seq 升序（退出记录不在其中）。"""
+    """一个 scope 的 worker 事件段，按 seq 升序（退出记录与截断记录不在其中）。"""
     return sorted([r for r in recs if r.kind == "event" and r.event is not None],
                   key=lambda r: (r.seq if r.seq is not None else 0))
+
+
+def _scope_truncation(recs: Iterable[EventRecord]) -> str | None:
+    """一个 scope 的事件流截断的原因，没有截断时为 None（ADR 0034 机制二「事件流截断」小节「截断的事实源」条）。
+
+    两种来源：本机退出记录里的「事件流截断」一项（`TaskExited.truncation`，在现场记下的），与存储的读端交出的截断记录（kind=
+    'truncated'：云端的坏条目，或本机库里按当前的核对读不回的一行）。两者同时出现只出自被改动过的本机库，取退出记录里的那一份，
+    不另设分支。投影（`_reduce_scope`）与补取（`recover_from_events`）共用这一处，两边认的是同一个截断。"""
+    recs = list(recs)
+    for r in recs:
+        if r.kind == "exit" and r.exited is not None and r.exited.truncation is not None:
+            return r.exited.truncation
+    return next((r.reason for r in recs if r.kind == "truncated"), None)
 
 
 @dataclass
@@ -403,25 +426,30 @@ class RecoveredScenario:
 
 @dataclass
 class RecoveredScope:
-    """一个 scope 从事件流补取的视图（ADR 0042 决策七）：判定真值里没有的 scenario（`RecoveredScenario`），与这个 scope 的会话记录。
+    """一个 scope 从事件流补取的视图（ADR 0042 决策七）：判定真值里没有的 scenario（`RecoveredScenario`），这个 scope 的会话记录，
+    与它的事件流截断。
 
     sessions 与判定明细里的 `JobResult.sessions` 出自同一份归约（`reduce_event`），形状相同：收到 `session_closed` 的会话带释放结果与
     占用秒数，只有 `session_opened` 的会话 release 与 observed_s 为 None（计为缺计量、属未确认集）。事件流里没有会话事件时为空列表。
-    只读视图：不写任何记录、不进 RunResult。
+    truncation 是同一次读取里这个 scope 的事件流截断的原因（截断记录，或本机退出记录里的「事件流截断」一项），没有截断时为 None；
+    普通事件为零时照样给出。只读视图：不写任何记录、不进 RunResult。
     """
 
     scenarios: list[RecoveredScenario]
     sessions: list[SessionRecord]
+    truncation: str | None
 
 
 def recover_from_events(job: Job, records: list[EventRecord], *, recorded: "set[str] | frozenset[str]") -> RecoveredScope:
-    """从一个 scope 的事件记录里补取判定真值没有的 scenario 与这个 scope 的会话记录（ADR 0042 决策七）。
+    """从一个 scope 的全部记录（事件、退出记录与截断记录）里补取判定真值没有的 scenario、这个 scope 的会话记录与它的事件流截断
+    （ADR 0042 决策七）。
 
     复用 reduce_event 归约全部事件（与判定路径同一份归约，step 的字段与会话记录都不会另写一遍），然后把「事件流里有 step 记录、却不在
     `recorded`（判定真值里已有的 scenario_id）里」的 scenario 按 definition 顺序给出：既含没有 scenario_done 的未完成 scenario，
     也含事件流里有 scenario_done、判定真值却没写进去的 scenario（同步 run 在归约前退出，如进度输出遇到管道断开、收尾排空超时）——
     判据只能是判定真值有没有，不能是事件流里有没有 scenario_done。同一次归约得出的会话记录一并交出，调用方只对没有判定明细的 job
-    采用它（有明细的 job 的会话记录在明细里）。不写任何 store、不调终结函数、不改判定。
+    采用它（有明细的 job 的会话记录在明细里）。事件流截断由投影同一处认出（`_scope_truncation`），退出记录与截断记录不进归约。
+    不写任何 store、不调终结函数、不改判定。
     """
     result = JobResult(job=job, status=Status.PENDING)
     scenario_status: dict[str, Status] = {}
@@ -441,7 +469,7 @@ def recover_from_events(job: Job, records: list[EventRecord], *, recorded: "set[
         if not steps:
             continue
         out.append(RecoveredScenario(scenario_id=sc.id, status=scenario_status.get(sc.id), steps=steps))
-    return RecoveredScope(scenarios=out, sessions=result.sessions)
+    return RecoveredScope(scenarios=out, sessions=result.sessions, truncation=_scope_truncation(records))
 
 
 def _reduce_scope(job: Job, recs: list[EventRecord], *, timeout_cause: TimeoutCause,
@@ -454,6 +482,10 @@ def _reduce_scope(job: Job, recs: list[EventRecord], *, timeout_cause: TimeoutCa
     或它的退出时刻严格晚于 cutoff_at，都按超时交给终结函数（内容完整的不改判由终结函数保证），与前台终结之前对内容不完整的 job 再查
     一次截止时刻是同一个判断；没有退出时刻的退出记录只看超时标志。cutoff_at 为 None 只来自每轮的无状态投影读不出认领时刻的 job，
     那时同样只看超时标志。timeout_cause 决定按超时交来的 job 走终结函数的预算一行还是期限一行（error 加 timeout，或 aborted）。
+    事件流截断的 job（`_scope_truncation`）另走一支（ADR 0034 机制二「事件流截断」小节「投影怎样判」条）：只用截断之前的事件归约（读端
+    不交出截断之后的记录）；还没有退出记录时投影为执行中；有退出记录时它只表示 worker 已结束，交给终结函数的是退出码未知、原因与
+    「事件流被截断过」都取截断的那一句，停止原因照记下的取：带超时标志的取 timeout，不带的取 fault。不比退出时刻，也不用观察到的
+    退出码：它们记的是停止怎样生效，不是事件流在哪里出的异常。
     返回 (完整 JobResult, 派生 status, 该 scope 的 worker 段 max seq)。
     JobResult.status 会被派生 status 覆盖（reduce 期只累积 scenario 明细，最终 job 态由 finalize_job 的真值表定，机制二）。
     """
@@ -480,22 +512,33 @@ def _reduce_scope(job: Job, recs: list[EventRecord], *, timeout_cause: TimeoutCa
         reduce_event(ev, result, scenario_status, timing, r.emit_ts or 0.0)
     exits = [r.exited for r in recs if r.kind == "exit" and r.exited is not None]
     exited = exits[0] if exits else None
-    past_cutoff = (exited is not None and exited.exited_at is not None and cutoff_at is not None
-                   and exited.exited_at > cutoff_at)
+    truncation = _scope_truncation(recs)
+    if exited is None:
+        stop_reason, exit_code, exit_reason = "none", None, None
+    elif truncation is not None:
+        # 停止原因由在现场作停止决定的一方记在超时标志里（本机后台是启动器的仲裁，云端是推进 Lambda 停 task 时给的停止原因），
+        # 投影照记下的取、不再仲裁
+        stop_reason = "timeout" if exited.timed_out else "fault"
+        exit_code, exit_reason = None, truncation
+    else:
+        past_cutoff = exited.exited_at is not None and cutoff_at is not None and exited.exited_at > cutoff_at
+        stop_reason = "timeout" if (exited.timed_out or past_cutoff) else "none"
+        exit_code, exit_reason = exited.exit_code, exited.reason
     # 终结判定只由终结函数写（ADR 0034 机制二）：reduce_event 只累积明细、成本与会话记录。无状态路径没有 fail-fast，
-    # stop_reason 只可能是 none 或 timeout（上面一段的判断），abort_cause 用不到。
+    # stop_reason 只可能是 none、timeout 或 fault（上面的判断），abort_cause 用不到。
     term = finalize_job(
         job=job,
-        stop_reason="timeout" if (exited is not None and (exited.timed_out or past_cutoff)) else "none",
+        stop_reason=stop_reason,
         exited=exited is not None,
-        exit_code=exited.exit_code if exited is not None else None,
-        exit_reason=exited.reason if exited is not None else None,
+        exit_code=exit_code,
+        exit_reason=exit_reason,
         saw_scope_started=saw_scope_started,
         saw_session_opened=saw_session_opened,
         scope_done=scope_done,
         scenario_status=scenario_status,
         sessions=result.sessions,
         timeout_cause=timeout_cause,
+        truncation=truncation,
     )
     result.status, result.error_type, result.message = term.status, term.error_type, term.message
     apply_device_metering(result)  # 设备计量两键（ADR 0051 决策 7）：桌面 job 保持 None
@@ -520,6 +563,13 @@ class Termination:
 # 桌面会话是 worker 自持的 AgentCore 浏览器会话，提示不提设备控制台。
 DEVICE_RELEASE_FAILED_HINT = "远程访问会话未能确认停止，可能仍在计费，请在设备控制台核对并手动停止"
 DESKTOP_RELEASE_FAILED_HINT = "AgentCore 浏览器会话未能确认停止，可能仍在计费，请在 Amazon Bedrock AgentCore 控制台核对并手动停止"
+
+# 事件流被截断过的 job 的说明里，截断的原因之后接的核对提示（ADR 0034 机制二「事件流被截断过时无论判定为何」条）：截断之后 worker
+# 停下之前开的会话不在记录里，明细里的会话清单与设备计量只含记到的那些（ADR 0051 决策 7）。它由「事件流被截断过」这一事实决定，
+# 不由哪一句说明带着，不合协议的截断与判定出自超时或中止时同样给出。
+TRUNCATION_CHECK_HINT = "事件记录在这里中断，之后开过的远程会话可能没有记全，需要时请到控制台核对"
+# 判定不出自截断时（停止原因是超时或中止；explain 为没有判定明细的 job 追加时判定出自结束写），截断的事实以这一句引出截断的原因
+_TRUNCATION_FACT_LEAD = "事件流被截断："
 
 
 def unconfirmed_sessions(sessions: list[SessionRecord]) -> list[SessionRecord]:
@@ -549,6 +599,21 @@ def append_release_hint(message: str | None, sessions: list[SessionRecord], *, j
         return message
     hint = _release_failed_message(unconfirmed, device=is_device_job(job))
     return f"{message}；{hint}" if message else hint
+
+
+def append_truncation_note(message: str | None, truncation: str | None, *, decided_by_truncation: bool) -> str | None:
+    """事件流被截断过时，在 job 的说明之后追加截断的事实与核对提示（ADR 0034 机制二「事件流被截断过时无论判定为何」条）；没有截断
+    （truncation 为 None）时原样返回。
+
+    decided_by_truncation：判定出自截断（停止原因是 fault），这时决定判定的那一句已经是截断的那一句，只接核对提示；否则（停止原因是
+    超时或中止，或 explain 追加时判定出自结束写）先接截断的事实（固定的引导语加截断的原因），再接核对提示。
+
+    唯一一份：终结函数给判定明细里的说明用它，explain 给没有判定明细、截断取自事件流的 job 的说明也用它（ADR 0042 决策四「数据来源」
+    段），三种执行方式与查看时同一种截断得到逐字相同的说明。释放提示接在它之后（`append_release_hint`）。"""
+    if truncation is None:
+        return message
+    note = TRUNCATION_CHECK_HINT if decided_by_truncation else f"{_TRUNCATION_FACT_LEAD}{truncation}；{TRUNCATION_CHECK_HINT}"
+    return f"{message}；{note}" if message else note
 
 
 def device_metering(sessions: list[SessionRecord]) -> tuple[float, int]:
@@ -613,14 +678,19 @@ def finalize_job(
     scenario_status: dict[str, Status],
     sessions: list[SessionRecord],
     timeout_cause: TimeoutCause,
+    truncation: str | None,
     abort_cause: AbortCause = "fail-fast",
 ) -> Termination:
     """终结函数（ADR 0034 机制二「终结函数与真值表」）：按行序取第一个命中的行给出 (status, error_type, message)。
 
-    输入：stop_reason 取 none、timeout、abort、fault 之一（推进器首次仲裁落定的主动处置；fault 是同步路径上事件流出异常而停掉
-    worker、原因不是超时也不是中止，与 none 一样按退出信息走后面各行，前台与后台因此得到同一个判定）；退出信息（exited 为 False
+    输入：stop_reason 取 none、timeout、abort、fault 之一（推进器首次仲裁落定的主动处置；fault 即首次停止决定出自事件流截断，走退出码
+    未知那一行，前台由首次仲裁给出，本机后台与云端由投影照记下的超时标志取）；退出信息（exited 为 False
     即未退出；exited 且 exit_code 为 None 即退出码未知）；是否见到 scope_done 及其 status / errorType / message；scenario 判定集；
-    会话记录（未确认集 U 由此算出）。exit_reason 是平台侧归因或异常文本，只进消息。saw_session_opened 只计 origin 不是 attempted 的
+    会话记录（未确认集 U 由此算出）；truncation 即「事件流被截断过」与截断的原因（None 表示没有截断；结构化事实，不从说明里读，
+    也不由停止原因推出：fault 蕴含被截断过，反之不然，截断可以发生在超时或中止已经落定之后）。它没有缺省值：三种执行方式都要说明
+    事件流有没有被截断过，漏传即报错，不悄悄丢掉核对提示。stop_reason 为 fault 时决定判定的那一句取 truncation（为空即违背契约），
+    先报了 scope 级 error 的接在 worker 报的那一句后面；未退出而被截断的为 RUNNING。
+    exit_reason 是平台侧归因或异常文本，只进消息。saw_session_opened 只计 origin 不是 attempted 的
     session_opened：只有结果未知的创建尝试时未退出行判 PENDING（ADR 0051 决策 4）。abort_cause 是作出 abort 决定的来源（取值见
     `AbortCause`，只进消息），timeout_cause 是超时时起作用的那个截止时刻——budget（job 自己的墙钟预算）或 deadline（run 的期限，
     ADR 0054 决策二第 2 条；由 `run_deadline.job_cutoff` 算出）。它决定内容不完整的超时 job 的判定：被预算截断的是 error、类型为
@@ -633,7 +703,12 @@ def finalize_job(
     非零退出或退出码未知不算内容完整，照常受前两行约束。
     U 非空时不论判定为何，归因改 release_failed 的行保留原因消息，message 都追加产品语言提示并列出会话名；这条规则对桌面与设备
     job 相同，只有提示那一句按目标给（ADR 0051 决策 4）。
+    说明各段的先后（ADR 0034 机制二「事件流被截断过时无论判定为何」条）：worker 自己报的原因；决定判定的那一句；截断的事实（判定不
+    出自截断时）；核对提示（被截断过时）；释放提示（U 非空时）。截断的两段由 `append_truncation_note` 一处生成。
     两条归约路径只负责准备输入，判定逻辑不写第二份。"""
+    if stop_reason == "fault":
+        # fault 只出自事件流截断（ADR 0034 机制二 stop_reason 条），走退出码未知那一行：两条路径都交来截断的原因与未知的退出码
+        assert truncation and exited and exit_code is None, "停止原因是 fault，却没有事件流截断，或退出信息不是未知"
     unconfirmed = unconfirmed_sessions(sessions)
     content_complete = exited and exit_code == 0 and scope_done is not None
     if stop_reason == "timeout" and not content_complete:
@@ -647,7 +722,8 @@ def finalize_job(
     elif stop_reason == "abort" and not content_complete:
         status, error_type, message = Status.ABORTED, None, _ABORT_MESSAGES[abort_cause]
     elif not exited:
-        status = Status.RUNNING if (saw_session_opened or saw_scope_started) else Status.PENDING
+        # 事件流截断、还没有退出记录的 job 占着并发名额，与本机后台在退出记录写下之前相同（ADR 0034 机制二「投影怎样判」条）
+        status = Status.RUNNING if (saw_session_opened or saw_scope_started or truncation is not None) else Status.PENDING
         error_type, message = None, None
     elif exit_code is None or exit_code != 0:
         status = Status.ERROR
@@ -662,10 +738,14 @@ def finalize_job(
             error_type, message = "engine_error", f"worker 未能启动或未正常结束（退出码 255；平台侧未取到退出码时也记为 255）{why}"
         elif exit_code is None:
             error_type = "engine_error"
-            # exit_reason 由调用方带上下文写好（同步路径：「worker 异常：…」/「起 worker 失败：…」/事件流出异常时
-            # `errors.EventStreamFailed` 的那一句；无状态路径：tick 的 launch 失败补偿写的「起 worker 失败：…」与启动器因事件流
-            # 出异常而停掉 worker 时写的那一句，各与同步路径同一句）
-            message = exit_reason if exit_reason else "worker 已终止但退出码未知——无法判定为通过，按错误处理"
+            if stop_reason == "fault":
+                # 决定判定的那一句就是截断的那一句（`errors.EventStreamFailed` 的说明，或前台消费事件时遇到产品缺陷的「worker 异常：…」），
+                # 三种执行方式从同一处交来，逐字相同
+                message = truncation
+            else:
+                # exit_reason 由调用方带上下文写好（同步路径：「起 worker 失败：…」/排空上界到点；无状态路径：tick 的 launch 失败
+                # 补偿写的「起 worker 失败：…」，与同步路径同一句）
+                message = exit_reason if exit_reason else "worker 已终止但退出码未知——无法判定为通过，按错误处理"
         elif said:
             error_type, message = "engine_error", f"worker 随后非正常退出（退出码 {exit_code}）"
         else:
@@ -689,6 +769,7 @@ def finalize_job(
         error_type, message = None, None
         if unconfirmed:  # worker 违约：判定完整却有会话未确认停止 → 改判 ERROR、release_failed
             status, error_type = Status.ERROR, "release_failed"
+    message = append_truncation_note(message, truncation, decided_by_truncation=stop_reason == "fault")
     return Termination(status=status, error_type=error_type, message=append_release_hint(message, sessions, job=job))
 
 

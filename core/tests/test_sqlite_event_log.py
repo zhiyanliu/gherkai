@@ -112,8 +112,7 @@ def test_record_exit_exited_at_roundtrip(tmp_path):
 
 
 def test_record_exit_overwrites_the_same_scope(tmp_path):
-    """退出记录按 scope 覆盖同键（INSERT OR REPLACE）：同一个 scope 后写的一条整条替换先写的一条（含超时标志与退出时刻），别的 scope
-    不受影响。"""
+    """退出信息一组按 scope 覆盖同键：同一个 scope 后写的退出信息整组替换先写的一组（含超时标志与退出时刻），别的 scope 不受影响。"""
     from datetime import datetime, timezone
 
     log = _log(tmp_path)
@@ -127,10 +126,13 @@ def test_record_exit_overwrites_the_same_scope(tmp_path):
 
 
 def test_records_reads_events_and_exits_from_one_snapshot(tmp_path, monkeypatch):
-    """records() 的两表在同一读事务内读取：读 events 期间另一连接提交了末尾事件与退出记录，结果里两者要么都在、要么都不在。
+    """records() 的两表在同一读事务内读取：两条 SELECT 之间另一连接按真实次序先提交末尾事件、再提交退出记录，结果里两者要么都在、
+    要么都不在。
 
-    分两次各取快照时会读到退出记录、却漏掉在它之前提交的 scope_done，投影把「退出码 0、无 scope_done」判成 ERROR。"""
-    from gherkai_core.adapters.event_log import sqlite as sqlite_mod
+    分两次各取快照时会读到退出记录、却漏掉在它之前提交的 scope_done，投影把「退出码 0、无 scope_done」判成 ERROR。插入点由包住
+    reader 连接的一层给出：第二条 SELECT 执行之前提交，与两表谁先读、读出的行何时解析无关。写端的两次提交确实落了库：之后再读，
+    两者都在。"""
+    import contextlib
 
     path = tmp_path / "events.db"
     reader = SqliteEventLog(path)
@@ -138,21 +140,36 @@ def test_records_reads_events_and_exits_from_one_snapshot(tmp_path, monkeypatch)
     reader.append_event("a", 1, '{"type":"scope_started","scopeId":"a"}', 1.0)
     reader.append_event("a", 2, '{"type":"scenario_done","scenarioId":"a:1","status":"passed"}', 2.0)
 
-    real_event_from_line = sqlite_mod.event_from_line
-    calls = {"n": 0}
+    real_connect = reader._connect
+    selects: list[str] = []
 
-    def interleaving_event_from_line(line):
-        calls["n"] += 1
-        if calls["n"] == 1:  # reader 正在逐行解析 events 结果集时，写端按真实次序先提交事件、再提交退出记录
-            writer.append_event("a", 3, '{"type":"scope_done","scopeId":"a"}', 3.0)
-            writer.record_exit("a", 0)
-        return real_event_from_line(line)
+    class _Interleaving:
+        """reader 的连接：第二条 SELECT 执行之前，写端先提交 scope_done、再提交退出记录。"""
 
-    monkeypatch.setattr(sqlite_mod, "event_from_line", interleaving_event_from_line)
+        def __init__(self, conn) -> None:
+            self._conn = conn
+
+        def execute(self, sql, *params):
+            if sql.lstrip().upper().startswith("SELECT"):
+                selects.append(sql)
+                if len(selects) == 2:
+                    writer.append_event("a", 3, '{"type":"scope_done","scopeId":"a"}', 3.0)
+                    writer.record_exit("a", 0)
+            return self._conn.execute(sql, *params)
+
+    @contextlib.contextmanager
+    def interleaving_connect():
+        with real_connect() as conn:
+            yield _Interleaving(conn)
+
+    monkeypatch.setattr(reader, "_connect", interleaving_connect)
     recs = reader.records()
+    assert len(selects) == 2, "records() 没有分两条 SELECT 读两表，插入点不在两次读取之间"
     seqs = {r.seq for r in recs if r.kind == "event"}
     got_exit = any(r.kind == "exit" for r in recs)
     assert (3 in seqs) == got_exit
+    later = writer.records()
+    assert 3 in {r.seq for r in later if r.kind == "event"} and any(r.kind == "exit" for r in later)
 
 
 def test_every_call_closes_its_connection(tmp_path):
@@ -204,3 +221,157 @@ def test_a_database_path_of_exactly_the_limit_opens_with_this_interpreters_sqlit
     assert [r.kind for r in log.records()] == ["event", "exit"]
     with contextlib.closing(sqlite3.connect(str(path))) as conn:
         assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+
+
+# ---------- 退出记录的两组与读端截断（ADR 0034 机制二「事件流截断」小节）----------
+
+_CUT = "worker 异常：事件行不是 JSON"
+
+
+def _exit_of(log: SqliteEventLog, scope_id: str):
+    [exited] = [r.exited for r in log.records() if r.kind == "exit" and r.scope_id == scope_id]
+    return exited
+
+
+def test_a_new_database_has_an_empty_truncation_item(tmp_path):
+    """新建的库里退出记录的「事件流截断」一项为空：只写退出信息的记录读回 truncation 为 None，表里这一列为 NULL。"""
+    import contextlib
+    import sqlite3
+
+    log = _log(tmp_path)
+    log.record_exit("a", 0)
+    assert _exit_of(log, "a").truncation is None
+    with contextlib.closing(sqlite3.connect(tmp_path / "events.db")) as conn:
+        assert conn.execute("SELECT truncation FROM exits WHERE scope_id = 'a'").fetchone() == (None,)
+
+
+def test_the_two_groups_of_an_exit_record_keep_each_other_in_either_order(tmp_path):
+    """退出信息与「事件流截断」一项两组各写一次、可以先后到达，后到的一组补到已有的记录上、不改写另一组（前台的记录器：停止返回时先写
+    退出信息、排空期间才读到截断，或截断在先）。先写未知码、之后补成真码时，截断写在补码之前、之间或之后都保留。只写了截断一项的记录
+    读回退出码未知、不带超时标志。"""
+    log = _log(tmp_path)
+    log.record_exit("exit-first", 0)
+    log.record_truncation("exit-first", _CUT)
+    log.record_truncation("cut-first", _CUT)
+    log.record_exit("cut-first", 0)
+    log.record_exit("cut-between", None)
+    log.record_truncation("cut-between", _CUT)
+    log.record_exit("cut-between", -9)
+    log.record_truncation("cut-before-unknown", _CUT)
+    log.record_exit("cut-before-unknown", None)
+    log.record_exit("cut-before-unknown", -9)
+    log.record_exit("cut-after-real", None)
+    log.record_exit("cut-after-real", -9)
+    log.record_truncation("cut-after-real", _CUT)
+    log.record_truncation("cut-only", _CUT)
+    got = {sid: (e.exit_code, e.timed_out, e.reason, e.exited_at, e.truncation)
+           for sid, e in ((r.scope_id, r.exited) for r in log.records() if r.kind == "exit")}
+    assert got == {
+        "exit-first": (0, False, None, None, _CUT),
+        "cut-first": (0, False, None, None, _CUT),
+        "cut-between": (-9, False, None, None, _CUT),
+        "cut-before-unknown": (-9, False, None, None, _CUT),
+        "cut-after-real": (-9, False, None, None, _CUT),
+        "cut-only": (None, False, None, None, _CUT),
+    }
+
+
+def test_the_background_writes_both_groups_in_one_statement(tmp_path, monkeypatch):
+    """带「事件流截断」一项的 record_exit 一次写全：退出码未知、超时标志、决定停止的那一刻与截断一项在同一条语句里写下，推进循环读不到
+    只有其中一组的记录（分两次写时，两次之间的投影会把「退出码未知、不带截断」的记录写成错误的终态）。之后再写退出信息不清除截断一项。
+    后台的启动器截断时只调这一次、不另调 record_truncation，由 runtime 的启动器用例（test_detached_launcher.py）核对。"""
+    from datetime import datetime, timezone
+
+    from gherkai_core.adapters.event_log import sqlite as sqlite_mod
+
+    statements: list[str] = []
+    real_connect = sqlite_mod.sqlite3.connect
+
+    def traced_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        conn.set_trace_callback(lambda sql: statements.append(sql) if "exits" in sql else None)
+        return conn
+
+    log = _log(tmp_path)
+    at = datetime(2026, 7, 19, tzinfo=timezone.utc)
+    monkeypatch.setattr(sqlite_mod.sqlite3, "connect", traced_connect)
+    log.record_exit("a", None, timed_out=True, exited_at=at, truncation=_CUT)
+    monkeypatch.setattr(sqlite_mod.sqlite3, "connect", real_connect)
+    assert len(statements) == 1 and "truncation" in statements[0]
+    e = _exit_of(log, "a")
+    assert (e.exit_code, e.timed_out, e.reason, e.exited_at, e.truncation) == (None, True, None, at, _CUT)
+    log.record_exit("a", None, timed_out=True, exited_at=at)
+    assert _exit_of(log, "a").truncation == _CUT
+
+
+def test_records_truncate_a_scope_at_a_stored_line_that_does_not_parse(tmp_path):
+    """读端截断（库被改动过，或写库与读库的发行版本对协议核对的收紧不同时）：一个 scope 读不回的第一行处交出一条截断记录（位置是那一行
+    的 seq，原因是「worker 异常：」加违约的那一句），那一行与之后的行不交出；退出记录照常交出；别的 scope 不受影响。投影按截断判：
+    观察到的退出码 0 不用，判 error、engine_error。"""
+    log = _log(tmp_path)
+    log.append_event("a", 1, '{"type":"scope_started","scopeId":"a"}', 1.0)
+    log.append_event("a", 2, "this is not json", 2.0)
+    log.append_event("a", 3, '{"type":"scope_done","scopeId":"a"}', 3.0)
+    log.append_event("b", 1, '{"type":"scope_started","scopeId":"b"}', 1.0)
+    log.record_exit("a", 0)
+    recs = log.records()
+    assert [(r.scope_id, r.kind, r.seq) for r in recs if r.kind != "exit"] == [
+        ("a", "event", 1), ("a", "truncated", 2), ("b", "event", 1)]
+    [cut] = [r for r in recs if r.kind == "truncated"]
+    assert cut.reason == _CUT
+    assert [r.scope_id for r in recs if r.kind == "exit"] == ["a"]
+    meta = RunMeta(run_id="r", created_at="t", deadline_at="2999-01-01T00:00:00+00:00", jobs=tuple(
+        Job(scope_id=s, scope_name=s, engine="novaact", scenarios=(Scenario(id=f"{s}:1", name="s", steps=(Step(0, "Given", "x"),)),),
+            timeout_s=300.0) for s in ("a", "b")))
+    state = project(meta, recs)
+    # 截断记录与它之后没有交出的行都不进 HWM
+    assert (state.jobs["a"].status, state.jobs["b"].status, state.high_water_mark) == (Status.ERROR, Status.RUNNING, 1)
+
+
+def test_records_raise_a_parser_defect_instead_of_truncating(tmp_path, monkeypatch):
+    """解析代码自身的缺陷（不是 worker 违约）不当作截断，原样抛出：投影不为它产出判定（ADR 0042 决策七第 1 条）。"""
+    import pytest
+
+    from gherkai_core.adapters.event_log import sqlite as sqlite_mod
+
+    log = _log(tmp_path)
+    log.append_event("a", 1, '{"type":"scope_started","scopeId":"a"}', 1.0)
+
+    def defect(_line):
+        raise RuntimeError("解析代码的缺陷")
+
+    monkeypatch.setattr(sqlite_mod, "event_from_line", defect)
+    with pytest.raises(RuntimeError, match="解析代码的缺陷"):
+        log.records()
+
+
+def test_truncate_scope_stops_at_the_first_violation():
+    """共用的截断一处：按读端给出的次序逐条解码，第一条抛违约类型的交出截断记录（位置取 position，读不出时为 None），之后的不再解码；
+    截断的那一句经 `errors.EventLineUnparseable` 生成；违约类型之外的异常原样抛出、不当作截断。"""
+    import pytest
+
+    from gherkai_core.adapters.event_log._truncate import truncate_scope
+    from gherkai_core.errors import EventLineUnparseable, EventProtocolViolation
+    from gherkai_core.project import EventRecord
+
+    decoded: list[int] = []
+    violation = EventProtocolViolation("事件行不是 JSON")
+
+    def decode(entry):
+        decoded.append(entry[0])
+        if entry[1] == "bad":
+            raise violation
+        return EventRecord(scope_id="s", kind="event", seq=entry[0])
+
+    out = truncate_scope("s", [(1, "ok"), (2, "bad"), (3, "ok"), (4, "bad")], decode=decode, position=lambda e: e[0])
+    assert [(r.kind, r.seq, r.reason) for r in out] == [("event", 1, None), ("truncated", 2, str(EventLineUnparseable("s", violation)))]
+    assert out[1].reason == _CUT and decoded == [1, 2]
+    unknown = truncate_scope("s", [(None, "bad")], decode=decode, position=lambda e: e[0])
+    assert [(r.kind, r.seq) for r in unknown] == [("truncated", None)]
+    assert truncate_scope("s", [(1, "ok")], decode=decode, position=lambda e: e[0])[0].kind == "event"
+
+    def defect(_entry):
+        raise KeyError("body")
+
+    with pytest.raises(KeyError):
+        truncate_scope("s", [(1, "ok")], decode=defect, position=lambda e: e[0])

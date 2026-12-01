@@ -32,7 +32,9 @@ from gherkai_core.project import (
     DESKTOP_RELEASE_FAILED_HINT,
     DEVICE_RELEASE_FAILED_HINT,
     ENDED_ELSEWHERE_ABORT_MESSAGE,
+    TRUNCATION_CHECK_HINT,
     Timing,
+    append_truncation_note,
     apply_device_metering,
     device_metering,
     finalize_job,
@@ -76,7 +78,7 @@ def _attempted(name: str = "n3") -> SessionRecord:
 def _fin(**kw):
     base = dict(job=_job(), stop_reason="none", exited=True, exit_code=0, exit_reason=None, saw_scope_started=True,
                 saw_session_opened=False, scope_done=ScopeDone(scope_id="s"), scenario_status={"s:0": Status.PASSED},
-                sessions=[], timeout_cause="budget")
+                sessions=[], timeout_cause="budget", truncation=None)
     base.update(kw)
     return finalize_job(**base)
 
@@ -158,7 +160,7 @@ def test_timeout_message_follows_the_cutoff_that_applied():
     assert (budget.status, budget.error_type, budget.message) == (Status.ERROR, "timeout", "job 超时（预算 60s，已中止）")
     with pytest.raises(TypeError, match="timeout_cause"):
         finalize_job(job=_job(), stop_reason="timeout", exited=True, exit_code=0, exit_reason=None, saw_scope_started=True,
-                     saw_session_opened=False, scope_done=None, scenario_status={}, sessions=[])
+                     saw_session_opened=False, scope_done=None, scenario_status={}, sessions=[], truncation=None)
     deadline = _fin(stop_reason="timeout", scope_done=None, timeout_cause="deadline")
     assert (deadline.status, deadline.error_type) == (Status.ABORTED, None)
     assert deadline.message == DEADLINE_TIMEOUT_MESSAGE == "这个 run 已超过允许运行的时间，job 被中止"
@@ -250,6 +252,96 @@ def test_desktop_network_exit_keeps_network_error_when_discarded_sessions_are_co
     assert (bad.status, bad.error_type) == (Status.ERROR, "release_failed")
     assert bad.message.startswith("worker 建连失败（网络/SSL 瞬时故障），退出码 80；" + DESKTOP_RELEASE_FAILED_HINT)
     assert "未确认停止的会话：s-2" in bad.message
+
+
+# ---- 事件流截断（ADR 0034 机制二「终结函数与真值表」：stop_reason 的 fault、「事件流被截断过」与说明的组成）----
+
+_CUT = "worker 异常：事件行不是 JSON"  # 截断的那一句（errors.EventLineUnparseable 的说明）
+_FACT = f"事件流被截断：{_CUT}"
+
+
+def _cut(**kw):
+    """事件流被截断过、退出码未知的 job（两条路径交给终结函数的形态）。"""
+    return _fin(**{"exit_code": None, "exit_reason": _CUT, "truncation": _CUT, **kw})
+
+
+def test_truncation_check_hint_literal():
+    """核对提示逐字锁定：改动须同步用户指南 troubleshooting 与 CHANGELOG。"""
+    assert TRUNCATION_CHECK_HINT == "事件记录在这里中断，之后开过的远程会话可能没有记全，需要时请到控制台核对"
+
+
+@pytest.mark.parametrize("device", ["android", "desktop"])
+def test_fault_takes_the_truncation_as_the_deciding_sentence_and_appends_the_check_hint(device):
+    """停止原因是 fault（首次停止决定出自截断）：走退出码未知那一行，决定判定的那一句就是截断的那一句，之后只接核对提示、不另接截断的
+    事实；先报了 scope 级 error 的，worker 报的那一句排在前面；U 非空时归因改 release_failed，释放提示接在核对提示之后。"""
+    job = _on(_job(), device)
+    hint = DESKTOP_RELEASE_FAILED_HINT if device == "desktop" else DEVICE_RELEASE_FAILED_HINT
+    plain = _cut(job=job, stop_reason="fault")
+    assert (plain.status, plain.error_type, plain.message) == (Status.ERROR, "engine_error", f"{_CUT}；{TRUNCATION_CHECK_HINT}")
+    said = _cut(job=job, stop_reason="fault",
+                scope_done=ScopeDone(scope_id="s", status=Status.ERROR, error_type="acquire_timeout", message="没拿到设备"))
+    assert (said.status, said.error_type, said.message) == (Status.ERROR, "engine_error",
+                                                            f"没拿到设备；{_CUT}；{TRUNCATION_CHECK_HINT}")
+    leaked = _cut(job=job, stop_reason="fault", sessions=[_unconfirmed("a")])
+    assert (leaked.status, leaked.error_type) == (Status.ERROR, "release_failed")
+    assert leaked.message == f"{_CUT}；{TRUNCATION_CHECK_HINT}；{hint}；未确认停止的会话：a"
+    # 决定判定的那一句取 truncation，不取 exit_reason：两条路径都从截断那一处交来同一句
+    assert _cut(job=job, stop_reason="fault", exit_reason="另一句").message == plain.message
+
+
+@pytest.mark.parametrize("kw, status, error_type, head", [
+    (dict(stop_reason="timeout"), Status.ERROR, "timeout", "job 超时（预算 60s，已中止）"),
+    (dict(stop_reason="timeout", timeout_cause="deadline"), Status.ABORTED, None, DEADLINE_TIMEOUT_MESSAGE),
+    (dict(stop_reason="abort"), Status.ABORTED, None, "fail-fast：其他 job 失败，本 job 被中止"),
+    (dict(stop_reason="abort", abort_cause="interrupt"), Status.ABORTED, None, "收到中断信号：本 job 被中止"),
+], ids=["budget", "deadline", "fail-fast", "interrupt"])
+def test_truncation_after_a_timeout_or_abort_keeps_the_verdict_and_appends_the_fact_and_the_hint(kw, status, error_type, head):
+    """截断发生在超时或中止已经落定之后：判定照停止原因给出，说明在决定判定的那一句之后接截断的事实（引导语加截断的原因）与核对提示；
+    内容完整（scope_done 已到）的也一样，退出码未知不算内容完整。"""
+    term = _cut(**kw)
+    assert (term.status, term.error_type, term.message) == (status, error_type, f"{head}；{_FACT}；{TRUNCATION_CHECK_HINT}")
+    assert _cut(**kw, scope_done=None) == term
+
+
+def test_truncation_message_parts_keep_their_order_before_the_release_hint():
+    """说明各段的先后：决定判定的那一句、截断的事实、核对提示、释放提示（ADR 0034 机制二「事件流被截断过时无论判定为何」条）。"""
+    job = _on(_job(), "android")
+    term = _cut(job=job, stop_reason="timeout", sessions=[_unconfirmed("a"), _attempted("t")])
+    assert term.message == (f"job 超时（预算 60s，已中止）；{_FACT}；{TRUNCATION_CHECK_HINT}；{DEVICE_RELEASE_FAILED_HINT}"
+                            "；未确认停止的会话：a；结果未知的创建尝试：t")
+
+
+def test_a_truncated_job_without_an_exit_record_is_running():
+    """事件流截断、还没有退出记录：投影为执行中，占着并发名额——即使事件流里一条普通事件都没有（第一条就是坏条目）。"""
+    term = _fin(exited=False, exit_code=None, scope_done=None, scenario_status={}, saw_scope_started=False, truncation=_CUT)
+    assert term.status == Status.RUNNING
+    assert _fin(exited=False, exit_code=None, scope_done=None, scenario_status={}, saw_scope_started=False).status == Status.PENDING
+
+
+def test_fault_without_a_truncation_or_with_a_known_exit_code_breaks_the_contract():
+    """fault 只出自事件流截断、走退出码未知那一行：没有截断的原因或退出码不是未知时直接报错，不悄悄落到别的行。truncation 没有
+    缺省值，漏传即 TypeError。"""
+    with pytest.raises(AssertionError):
+        _fin(stop_reason="fault", exit_code=None)
+    with pytest.raises(AssertionError):
+        _fin(stop_reason="fault", exit_code=0, truncation=_CUT)
+    with pytest.raises(AssertionError):
+        _fin(stop_reason="fault", exited=False, exit_code=None, truncation=_CUT)
+    with pytest.raises(TypeError, match="truncation"):
+        finalize_job(job=_job(), stop_reason="none", exited=True, exit_code=0, exit_reason=None, saw_scope_started=True,
+                     saw_session_opened=False, scope_done=None, scenario_status={}, sessions=[], timeout_cause="budget")
+
+
+def test_append_truncation_note_is_the_single_rule():
+    """截断的事实与核对提示只由一处生成：判定出自截断时只接核对提示，否则先接截断的事实；说明为空时只有追加的部分；没有截断时原样
+    返回。终结函数给出的说明与它逐字相同。"""
+    assert append_truncation_note("m", _CUT, decided_by_truncation=False) == f"m；{_FACT}；{TRUNCATION_CHECK_HINT}"
+    assert append_truncation_note(_CUT, _CUT, decided_by_truncation=True) == f"{_CUT}；{TRUNCATION_CHECK_HINT}"
+    assert append_truncation_note(None, _CUT, decided_by_truncation=False) == f"{_FACT}；{TRUNCATION_CHECK_HINT}"
+    assert append_truncation_note("m", None, decided_by_truncation=False) == "m"
+    assert append_truncation_note(None, None, decided_by_truncation=True) is None
+    assert _cut(stop_reason="timeout").message == append_truncation_note("job 超时（预算 60s，已中止）", _CUT,
+                                                                         decided_by_truncation=False)
 
 
 # ---- 代表会话（ADR 0051 决策 4 / 0024 sessionId 取值优先级）----

@@ -14,6 +14,7 @@ import pytest
 from gherkai_core.adapters.subprocess_engine import SubprocessEngine
 from gherkai_core.model import Job, RunMeta, RunResult, Scenario, ScopeDone, ScopeStarted, Status, Step, StepArgument
 from gherkai_core.persist import result_without_record
+from gherkai_core.project import TRUNCATION_CHECK_HINT
 from gherkai_core.schedule import Execution, schedule, ScheduleOpts
 from tests.fake_engine import FAR_DEADLINE, CollectSink
 
@@ -97,8 +98,8 @@ def test_raw_sink_failure_ends_the_event_stream_with_a_typed_error_and_leaves_th
         assert len(attempts) == 2 and '"scenario_started"' in attempts[1]  # 写不进的是第二行
         err = caught.value
         assert (err.scope_id, err.cause, err.__cause__) == ("s", disk_full, disk_full)
-        assert str(err) == (f"这个 job 的事件记录写不进报告目录（{disk_full}），已停止这个 job；停止之前开过的远程会话可能没有记全，"
-                            "需要时请到控制台核对；请检查报告目录所在磁盘的空间与读写权限之后重新执行")
+        assert str(err) == (f"这个 job 的事件记录写不进报告目录（{disk_full}），已停止这个 job；请检查报告目录所在磁盘的空间与"
+                            "读写权限之后重新执行")  # 到控制台核对会话的提示由终结函数按「事件流被截断过」另接，不在这一句里
         assert handle.returncode() is None  # worker 还活着：停止由调用方负责
     finally:
         watchdog.cancel()
@@ -255,7 +256,8 @@ def test_line_to_event_wraps_a_record_failure_after_parsing():
 def test_a_job_whose_event_cannot_be_recorded_is_stopped_and_recorded_as_error(tmp_path):
     """前台经真实组件（ADR 0042 决策七第 1 条）：真实的子进程 worker、事件记录器与 SQLite 事件库，写 scenario_started 那一条时库报
     写满。hang 形态的 worker 只在收到停止请求时退出，所以 schedule 返回即说明它被停下了；进程已不存在、没有留下孤儿。这个 job 记为
-    error，归因 engine_error，说明是异常自带的那一句、带原错误；库里只有写不进的那一条之前的事件，之后另有停止完成后写的退出记录。
+    error，归因 engine_error，说明是异常自带的那一句（带原错误）加核对提示；库里只有写不进的那一条之前的事件，之后另有停止完成后写的
+    退出记录，它带真实的退出码与「事件流截断」一项（记录器在截断的异常经过它时写下）。
     schedule 在自己的线程里执行、有时限：实现退回吞掉异常继续时 worker 一直不退出，用例在时限到时失败，并在收尾时强杀留下的进程。"""
     import os
     import signal
@@ -299,12 +301,14 @@ def test_a_job_whose_event_cannot_be_recorded_is_stopped_and_recorded_as_error(t
             except ProcessLookupError:
                 pass
     [jr] = out["ex"].results
-    expected = str(EventRecordWriteFailed("s", sqlite3.OperationalError("database or disk is full")))
-    assert (jr.status, jr.error_type, jr.message) == (Status.ERROR, "engine_error", expected)
+    cut = str(EventRecordWriteFailed("s", sqlite3.OperationalError("database or disk is full")))
+    assert (jr.status, jr.error_type, jr.message) == (Status.ERROR, "engine_error", f"{cut}；{TRUNCATION_CHECK_HINT}")
     assert "database or disk is full" in jr.message
     records = log.records()
     assert [r.event.type for r in records if r.kind == "event"] == ["scope_started"]
-    assert [r.scope_id for r in records if r.kind == "exit"] == ["s"]
+    [exit_rec] = [r.exited for r in records if r.kind == "exit"]
+    # hang 形态收到停止请求即以 0 退出：前台库里的退出记录带真实退出码，截断一项是同一句；前台的退出记录不带超时标志
+    assert (exit_rec.scope_id, exit_rec.exit_code, exit_rec.timed_out, exit_rec.truncation) == ("s", 0, False, cut)
 
 
 # ---- adapter + schedule 端到端（跨进程，假 worker）----
@@ -612,7 +616,8 @@ def test_done_then_slow_worker_keeps_content_verdict_despite_deadline():
 
 
 def test_bad_event_line_stops_the_still_running_worker(tmp_path):
-    """事件行解析失败（worker 违约）后 worker 还活着：schedule 记未知退出、并向它发停止请求，进程被回收、不留孤儿。"""
+    """事件行解析失败（worker 违约）后 worker 还活着：schedule 记未知退出、并向它发停止请求，进程被回收、不留孤儿。判定出自截断，说明是
+    「worker 异常：」加违约的那一句，之后接核对提示。"""
     import os
 
     pid_file = tmp_path / "pid"
@@ -621,7 +626,8 @@ def test_bad_event_line_stops_the_still_running_worker(tmp_path):
     result = schedule(_rm([_job("s")]), lambda name: engine, CollectSink(),
                       opts=ScheduleOpts(grace_period_s=5.0, heartbeat_interval_s=0.2))
     jr = result.results[0]
-    assert (jr.status, jr.error_type) == (Status.ERROR, "engine_error") and jr.message.startswith("worker 异常：")
+    assert (jr.status, jr.error_type, jr.message) == (Status.ERROR, "engine_error",
+                                                      f"worker 异常：事件行不是 JSON；{TRUNCATION_CHECK_HINT}")
     pid = int(pid_file.read_text().split()[0])
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:

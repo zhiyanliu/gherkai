@@ -135,7 +135,7 @@ def test_make_raw_sink_is_the_shared_writer(tmp_path):
 
 def test_recording_engine_overwrites_an_unknown_exit_code_with_the_real_one_from_the_event_stream(tmp_path):
     """stop 的强杀分支返回时码仍未就位、有界 wait 也没等到：先按未知码写；随后 schedule 排空事件流读到带码的 WorkerExitError，
-    用真码覆盖（同键 INSERT OR REPLACE）。反向不成立：已有真码时再来一个未知码不改。"""
+    用真码覆盖（同键合并写入退出信息一组）。反向不成立：已有真码时再来一个未知码不改。"""
     from gherkai_core.errors import WorkerExitError
     log = SqliteEventLog(tmp_path / "events.db")
     eng = _StubEngine([], exit_error=WorkerExitError(-9, "worker 被强制结束"), handle=_StubHandle(rc=None, rc_after_stop=None, rc_after_wait=None))
@@ -203,3 +203,100 @@ def test_exit_recorder_serializes_the_stop_thread_and_the_event_thread(tmp_path)
     assert writes == [None, -9]  # 未知码先落、真码覆盖；再来一个未知码不改
     rec.record(None)
     assert writes == [None, -9]
+
+
+# ---------- 「事件流截断」一项（ADR 0034 机制二「事件流截断」小节「截断的事实源」条）----------
+
+
+def _unparseable(scope_id: str):
+    from gherkai_core.errors import EventLineUnparseable, EventProtocolViolation
+
+    return EventLineUnparseable(scope_id, EventProtocolViolation("事件行不是 JSON"))
+
+
+@pytest.mark.parametrize("stop_first", [True, False], ids=["exit-then-cut", "cut-then-exit"])
+def test_recording_engine_records_the_truncation_whichever_group_arrives_first(tmp_path, stop_first):
+    """截断的异常经记录器交给 schedule 时，记录器先写下「事件流截断」一项连同截断的原因，再原样抛出同一个异常；退出信息在停止完成后
+    写。两组可以先后到达——停止返回即写下退出码 0、之后读线程才读到坏行（前一次实测里库中因此没有截断的记录），或截断在先——库里两项
+    都在，前台的退出记录不带超时标志。"""
+    log = SqliteEventLog(tmp_path / "events.db")
+    failure = _unparseable("a")
+    eng = _StubEngine([], exit_error=failure, handle=_StubHandle(rc=None, rc_after_stop=0))
+    handle, events = EventRecordingEngine(eng, log).run_scope(_job("a"))
+    if stop_first:
+        handle.stop(5.0)
+    with pytest.raises(type(failure)) as caught:
+        list(events)
+    assert caught.value is failure
+    if not stop_first:
+        [only_cut] = [r.exited for r in log.records() if r.kind == "exit"]
+        assert (only_cut.exit_code, only_cut.truncation) == (None, str(failure))  # 退出信息还没到：退出码未知
+        handle.stop(5.0)
+    [exit_rec] = [r.exited for r in log.records() if r.kind == "exit"]
+    assert (exit_rec.exit_code, exit_rec.timed_out, exit_rec.reason, exit_rec.truncation) == (0, False, None, str(failure))
+    assert str(failure) == "worker 异常：事件行不是 JSON"
+
+
+def test_the_truncation_item_is_written_once_and_shares_the_single_log_line(caplog):
+    """「事件流截断」一项只写一次；两组都写不进时日志合计只有一行（与退出信息共用「写不进只记一条日志」）。"""
+    import logging
+
+    from gherkai_core.adapters.event_log.recording import _ExitRecorder
+
+    attempts: list = []
+
+    class _FullLog:
+        def record_exit(self, scope_id, exit_code, **kw):
+            attempts.append(("exit", exit_code))
+            raise OSError(28, "No space left on device")
+
+        def record_truncation(self, scope_id, reason):
+            attempts.append(("cut", reason))
+            raise OSError(28, "No space left on device")
+
+    caplog.set_level(logging.WARNING, logger="gherkai_core.adapters.event_log.recording")
+    rec = _ExitRecorder(_FullLog(), "s", _StubHandle())
+    rec.record_truncation("截断的那一句")
+    rec.record_truncation("另一句")
+    rec.record(None)
+    rec.record(-9)
+    assert attempts == [("cut", "截断的那一句"), ("exit", None), ("exit", -9)]
+    [line] = [r for r in caplog.records if r.name == "gherkai_core.adapters.event_log.recording"]
+    assert line.getMessage() == "job s 的结束状态写不进报告目录（[Errno 28] No space left on device）；这次执行的判定不受影响"
+
+
+def test_exit_recorder_serializes_the_truncation_item_and_the_exit_code(tmp_path):
+    """两组共用一把锁：读线程写截断一项中途被挂起时，停止线程补写退出码在锁上等，两次写入串行；真实 SQLite 里两项都在。"""
+    import threading
+
+    from gherkai_core.adapters.event_log.recording import _ExitRecorder
+
+    writes: list = []
+    entered, release = threading.Event(), threading.Event()
+
+    class _SlowLog(SqliteEventLog):
+        def record_truncation(self, scope_id, reason):
+            entered.set()
+            assert release.wait(5)
+            super().record_truncation(scope_id, reason)
+            writes.append("cut")
+
+        def record_exit(self, scope_id, exit_code, **kw):
+            super().record_exit(scope_id, exit_code, **kw)
+            writes.append(exit_code)
+
+    log = _SlowLog(tmp_path / "events.db")
+    rec = _ExitRecorder(log, "s", _StubHandle())
+    reader = threading.Thread(target=rec.record_truncation, args=("截断的那一句",))
+    reader.start()
+    assert entered.wait(5)
+    stopper = threading.Thread(target=rec.record, args=(-9,))
+    stopper.start()
+    stopper.join(0.3)
+    assert stopper.is_alive() and writes == []  # 停止线程在锁上等
+    release.set()
+    reader.join(5)
+    stopper.join(5)
+    assert writes == ["cut", -9]
+    [exit_rec] = [r.exited for r in log.records() if r.kind == "exit"]
+    assert (exit_rec.exit_code, exit_rec.truncation) == (-9, "截断的那一句")

@@ -6,6 +6,8 @@ run 级的状态与说明对拍没有记录时在内存里算出的运行态与�
 前后自己退出的几种情形，无状态路径的退出记录只带退出时刻、不带超时标志（同一条的「截止时刻与说明」）。含 abort 的行只经同步路径。矩阵以设备 job 为主，另有几行桌面 job：桌面 worker 也成对
 发会话事件，配对与释放判定与设备同一条，计量两键与释放提示按目标给（ADR 0051 决策 4、7）。
 未退出时的 job 态另有一组对拍：同步路径的实时落库（RunPersistence）与无状态路径的 project() 投影逐项比较 status 与 session_id。
+事件流截断远离截止时刻的几种情形另以同一份 worker 输出对拍三条路径：前台、本机后台（退出记录里的「事件流截断」一项）与云端（读端
+交出的截断记录，ADR 0034 机制二「事件流截断」小节）。
 """
 from __future__ import annotations
 
@@ -30,10 +32,10 @@ from gherkai_core.model import (
     StepDone,
     Target,
 )
-from gherkai_core.project import (DEADLINE_TIMEOUT_MESSAGE, DESKTOP_RELEASE_FAILED_HINT, DEVICE_RELEASE_FAILED_HINT, EventRecord,
-                                  TaskExited, assemble_run_result, project, project_full)
+from gherkai_core.project import (DEADLINE_TIMEOUT_MESSAGE, DESKTOP_RELEASE_FAILED_HINT, DEVICE_RELEASE_FAILED_HINT,
+                                  TRUNCATION_CHECK_HINT, EventRecord, TaskExited, assemble_run_result, project, project_full)
 from gherkai_core.run_status import RUN_ENDINGS, state_without_record
-from gherkai_core.schedule import ScheduleOpts, schedule
+from gherkai_core.schedule import DRAIN_MARGIN_S, ScheduleOpts, schedule
 from gherkai_core.serialize import job_result_to_dict
 from tests.fake_engine import FAR_DEADLINE, CollectSink, FakeEngine, FakeResolver
 
@@ -72,7 +74,8 @@ class Row:
     exit_code: int | None   # worker 退出码（同步路径由 FakeEngine 抛 WorkerExitError；无状态路径写进 TaskExited）
     timed_out: bool = False  # 推进器超时处置（同步路径靠 fake clock 过 deadline；无状态路径 TaskExited.timed_out）
     timeout_s: float = 7200.0
-    crash: bool = False     # 事件发完后 worker 以非退出码异常终止（同步路径 FakeEngine 抛 RuntimeError；无状态路径退出码 None）
+    # 停止之后 worker 卡住、在排空上界之内不退出：同步路径按排空上界到点、退出码未知交给终结函数；无状态路径退出码 None
+    hang: bool = False
     device: str = "android"  # job 的目标：desktop 的行是 AgentCore 浏览器会话（name 与 sessionId 都是会话 id，不带计量）
 
 
@@ -102,7 +105,7 @@ MATRIX = [
         [_opened("t", origin="attempted", sid=None), _closed("t", release="unconfirmed", observed_s=None, sid=None), _closed("a")],
         1, timed_out=True, timeout_s=5.0),
     Row("云端超时处置补写 timed_out（退出码未知）", [_opened("a"), ScopeStarted(scope_id=SCOPE, session_id="arn:a")], [], None,
-        timed_out=True, timeout_s=5.0, crash=True),
+        timed_out=True, timeout_s=5.0, hang=True),
     Row("无 ARN 的未知 Create 加取消", [_opened("t", origin="attempted", sid=None), _closed("t", release="unconfirmed", observed_s=None, sid=None),
                                      ScopeDone(scope_id=SCOPE, status=Status.ERROR, error_type="acquire_timeout", message="没拿到设备")], [], 1),
     # 配对只在同一种键上成立（ADR 0024「配对键」条）：一侧带 sessionId、一侧不带的同名会话事件不配对，两条路径共用同一份配对
@@ -165,8 +168,12 @@ def _sync(row: Row, deadline_at: str = FAR_DEADLINE):
     if row.timed_out:
         # 主流事件走完后再追加一条心跳可见的事件，使超时检查有机会发生：用 tail 之前的一条无害事件
         engine.behaviors[SCOPE] = list(row.events) + [ScenarioStarted(scenario_id=f"{SCOPE}:1")]
-    if row.crash:
-        engine.crash_after = {SCOPE: len(engine.behaviors[SCOPE])}  # 全部事件发完后抛 RuntimeError（退出码未知）
+    if row.hang:
+        # 停止之后卡住、不再发事件也不退出；停止请求把假时钟推过排空上界（请求时刻加宽限加余量），下一次心跳即按排空上界到点、
+        # 退出码未知结束。不用「事件发完后抛普通异常」来造退出码未知：那是产品自身的缺陷，按事件流截断处理（ADR 0042 决策七第 1 条），
+        # 说明里多出截断的事实，与云端补写的未知退出不是同一种情形
+        engine.hang_after_stop = {SCOPE}
+        engine.on_stop = lambda _scope: setattr(clock, "t", clock.t + 1.0 + DRAIN_MARGIN_S + 1.0)
     res = schedule(RunMeta(run_id="r", created_at="", jobs=(job,), deadline_at=deadline_at), FakeResolver(engine), clock.sink(),
                    opts=ScheduleOpts(max_concurrency=1, clock=clock, wall_clock=clock.wall, heartbeat_interval_s=0.05,
                                      grace_period_s=1.0))
@@ -259,8 +266,6 @@ def _sync_late_stop(row: Row, grace_s: float = _LateStopClock.GRACE_S):
     main = list(row.events) + [ScenarioStarted(scenario_id=f"{SCOPE}:1")]
     engine = FakeEngine({SCOPE: main}, tail_after_stop={SCOPE: list(row.tail)},  # 发完事件后活着等停，收尾隔一会儿才到
                         exit_code={SCOPE: row.exit_code} if row.exit_code else {}, tail_delay_s=0.2, on_stop=clock.on_stop)
-    if row.crash:
-        engine.crash_after = {SCOPE: len(main)}
     res = schedule(RunMeta(run_id="r", created_at="", jobs=(job,), deadline_at=FAR_DEADLINE), FakeResolver(engine), clock.inner.sink(),
                    opts=ScheduleOpts(max_concurrency=1, clock=clock, wall_clock=clock.wall, heartbeat_interval_s=0.02,
                                      grace_period_s=grace_s))
@@ -268,13 +273,15 @@ def _sync_late_stop(row: Row, grace_s: float = _LateStopClock.GRACE_S):
 
 
 _TIMED_OUT = [r for r in MATRIX if r.timed_out]
+# 收尾晚到的对拍只取停止之后会退出的行：停止之后卡住的 worker 没有晚到的收尾，冻结的假时钟下也到不了排空上界
+_LATE_TAIL = [r for r in _TIMED_OUT if not r.hang]
 # 内容完整（scope_done 已到、干净退出）后 deadline 才到：无状态路径按「内容完整后不再仲裁」判 PASSED
 _COMPLETE_THEN_DEADLINE = Row("内容完整后 deadline 才到", [_opened("a"), ScopeStarted(scope_id=SCOPE, session_id="arn:a"),
                                                        *_passed_scenario(0), *_passed_scenario(1), _closed("a"), ScopeDone(scope_id=SCOPE)],
                               [], 0, timed_out=True, timeout_s=5.0)
 
 
-@pytest.mark.parametrize("row", [*_TIMED_OUT, _COMPLETE_THEN_DEADLINE], ids=[r.name for r in [*_TIMED_OUT, _COMPLETE_THEN_DEADLINE]])
+@pytest.mark.parametrize("row", [*_LATE_TAIL, _COMPLETE_THEN_DEADLINE], ids=[r.name for r in [*_LATE_TAIL, _COMPLETE_THEN_DEADLINE]])
 def test_paths_agree_when_stop_tail_arrives_late_within_grace(row: Row):
     a, b = _comparable(_sync_late_stop(row)), _comparable(_stateless(row))
     assert a == b, f"\n同步：{a}\n无状态：{b}"
@@ -327,14 +334,26 @@ def test_in_flight_job_state_agrees(tmp_path, events, expected, lock_holder):
     assert synced_state.status == expected[0]
 
 
-def test_crash_row_sync_side_really_exits_with_unknown_code():
-    """「云端超时处置补写 timed_out」一行的同步侧输入确实是退出码未知：去掉超时处置后同一事件流按退出码未知归因（会话 a 未确认，
-    归因改为 release_failed）且消息是 worker 异常（若 FakeEngine 没在事件发完后崩溃，同步侧会以退出码 0 结束、消息变成
-    「没有报完这次运行的结果」，对拍只是碰巧相等）。"""
+def test_hang_row_sync_side_really_ends_with_an_unknown_exit_code(monkeypatch):
+    """「云端超时处置补写 timed_out」一行的同步侧输入确实是退出码未知、没有截断：交给终结函数的是超时、已退出而退出码未知（排空上界
+    到点）、事件流没有被截断过（若 worker 在停止之后照常退出，同步侧会拿到退出码 0，对拍只是碰巧相等；若用普通异常造未知退出码，
+    同步侧多出截断，说明多出截断的事实）。"""
+    import gherkai_core.schedule as schedule_mod
+
+    seen: list[dict] = []
+    real = schedule_mod.finalize_job
+
+    def spy(**kw):
+        seen.append(kw)
+        return real(**kw)
+
+    monkeypatch.setattr(schedule_mod, "finalize_job", spy)
     row = next(r for r in MATRIX if r.name == "云端超时处置补写 timed_out（退出码未知）")
-    plain = Row(row.name, row.events, row.tail, row.exit_code, timed_out=False, timeout_s=7200.0, crash=True, device=row.device)
-    jr = _sync(plain)
-    assert (jr.status, jr.error_type) == (Status.ERROR, "release_failed") and "worker 异常：" in jr.message  # a 未确认 → 归因改 release_failed，原因保留
+    jr = _sync(row)
+    kw = seen[-1]
+    assert (kw["stop_reason"], kw["exited"], kw["exit_code"], kw["truncation"]) == ("timeout", True, None, None)
+    assert kw["exit_reason"] == "停止后在排空上界内未等到 worker 退出"
+    assert (jr.status, jr.error_type) == (Status.ERROR, "timeout") and "未确认停止的会话：a" in jr.message
 
 
 def test_stateless_run_level_device_metering():
@@ -508,7 +527,7 @@ _NEAR = (_Clock.T0 + timedelta(seconds=100)).isoformat()  # 运行期限：同�
 def test_paths_agree_when_the_run_deadline_cuts_the_job(row: Row):
     """被运行期限截断的 job（预算远长于期限）：同步路径在认领时算出起作用的是期限，无状态路径由认领时刻、预算与期限重算出同一个结论，
     两边的判定、归因与说明逐项相同；被截断而内容不完整的 job 记 aborted、没有归因，说明是期限那一句；内容完整的不改判。"""
-    long = Row(row.name, row.events, row.tail, row.exit_code, timed_out=True, timeout_s=7200.0, crash=row.crash, device=row.device)
+    long = Row(row.name, row.events, row.tail, row.exit_code, timed_out=True, timeout_s=7200.0, hang=row.hang, device=row.device)
     a, b = _comparable(_sync(long, _NEAR)), _comparable(_stateless(long, _NEAR))
     assert a == b, f"\n同步：{a}\n无状态：{b}"
     assert b["error_type"] != "timeout"  # 期限到点不是超时
@@ -705,3 +724,155 @@ def test_expiry_agrees_between_the_foreground_and_the_advancer(tmp_path, lock_ho
         == [("a", Status.PASSED, None), ("b", Status.SKIPPED, ending.skipped_message)]
     named = load_named_details("r", recorded.jobs.values(), results)
     assert [jr.scope_id for jr in foreground.details] == list(named) == ["a"]
+
+
+# ---------- 事件流截断（ADR 0034 机制二「事件流截断」小节「投影怎样判」条与「三种执行方式对拍是实施护栏」条）----------
+# 坏记录远离截止时刻的几种情形：同一份 worker 输出（原始事件行）交给三条路径。同步路径的假引擎逐行经前台读端同一份逐行处理
+# （`subprocess_engine.line_to_event`）交出事件，读到坏行即抛出它抛的那个异常；本机后台一侧照启动器的写法落进真实的 SQLite 事件库：
+# 坏行之前的行进库，退出记录在一条语句里写下退出码未知、不带超时标志与「事件流截断」一项；云端一侧经两个存储读端共用的截断一处
+# （`_truncate.truncate_scope`）读出截断记录，退出记录照观察者原样带它看到的退出码与晚于截止时刻的执行停止时刻（投影对截断的 job
+# 两者都不用）。三边逐项比较判定、归因、说明与明细，并比较交给终结函数的停止原因、退出码与「事件流被截断过」。
+
+
+def _line(**fields) -> str:
+    import json
+
+    return json.dumps(fields, ensure_ascii=False)
+
+
+_NOT_JSON = "this is not json"
+_BAD_STEP = _line(type="step_started", scenarioId=f"{SCOPE}:0", stepIndex=-1)  # 字段取值不合协议
+_OPEN_A = _line(type="session_opened", scopeId=SCOPE, name="a", origin="created", sessionId="arn:a")
+_CLOSE_A = _line(type="session_closed", scopeId=SCOPE, name="a", release="confirmed", sessionId="arn:a", observedS=5.0)
+_STARTED = _line(type="scope_started", scopeId=SCOPE, sessionId="arn:a")
+_DONE = _line(type="scope_done", scopeId=SCOPE)
+
+
+def _scenario_lines(i: int) -> list[str]:
+    sc = f"{SCOPE}:{i}"
+    return [_line(type="scenario_started", scenarioId=sc), _line(type="step_done", scenarioId=sc, stepIndex=0, status="passed"),
+            _line(type="scenario_done", scenarioId=sc, status="passed")]
+
+
+@dataclass
+class Cut:
+    name: str
+    lines: list            # worker 写出的事件行：第一条读不回的就是坏行，它与之后的行都不参与判定
+    observed_exit: int     # 云端观察者记下的退出码（停止怎样生效，投影对截断的 job 不用）
+    reason: str            # 截断的那一句
+    expected: tuple        # (status, error_type)
+    device: str = "android"
+
+
+CUTS = [
+    Cut("坏行之后 worker 自己以 0 退出", [_OPEN_A, _STARTED, *_scenario_lines(0), _NOT_JSON, *_scenario_lines(1), _CLOSE_A, _DONE],
+        0, "worker 异常：事件行不是 JSON", (Status.ERROR, "release_failed")),
+    Cut("坏行之前开过会话而关闭在之后", [_OPEN_A, _STARTED, _NOT_JSON, _CLOSE_A, _DONE], 143, "worker 异常：事件行不是 JSON",
+        (Status.ERROR, "release_failed")),
+    Cut("同一 job 多条坏记录", [_STARTED, *_scenario_lines(0), _BAD_STEP, _NOT_JSON, _DONE], 137,
+        "worker 异常：step_started 的 stepIndex 须为不超过 2 的 53 次方的非负整数，收到 -1", (Status.ERROR, "engine_error")),
+    Cut("第一行就不是 JSON", [_NOT_JSON, _STARTED, _DONE], 0, "worker 异常：事件行不是 JSON", (Status.ERROR, "engine_error")),
+    Cut("scope_done 之后的坏行（桌面 job）", [_line(type="session_opened", scopeId=SCOPE, name="s-1", origin="created", sessionId="s-1"),
+                                         _STARTED, *_scenario_lines(0), *_scenario_lines(1),
+                                         _line(type="session_closed", scopeId=SCOPE, name="s-1", release="confirmed", sessionId="s-1"),
+                                         _DONE, _NOT_JSON], 0, "worker 异常：事件行不是 JSON", (Status.ERROR, "engine_error"),
+        device="desktop"),
+]
+
+
+def _cut_sync(row: Cut):
+    from gherkai_core.adapters.subprocess_engine import line_to_event
+
+    def gen(job):
+        for text in row.lines:
+            yield line_to_event((text + "\n").encode("utf-8"), None, scope_id=job.scope_id)
+
+    clock = _Clock(jump_after=None)
+    engine = FakeEngine({SCOPE: gen})
+    res = schedule(RunMeta(run_id="r", created_at="", jobs=(_job(device=row.device),), deadline_at=FAR_DEADLINE),
+                   FakeResolver(engine), clock.sink(),
+                   opts=ScheduleOpts(max_concurrency=1, clock=clock, wall_clock=clock.wall, heartbeat_interval_s=0.05,
+                                     grace_period_s=1.0))
+    assert engine.handles[SCOPE].stopped  # 截断之后停掉了 worker
+    return res.results[0]
+
+
+def _accepted(row: Cut) -> tuple[list[str], str]:
+    """照前台读端逐行解析，返回坏行之前的行与截断的那一句（启动器写进退出记录的是异常自带的那一句）。"""
+    from gherkai_core.adapters.subprocess_engine import line_to_event
+    from gherkai_core.errors import EventStreamFailed
+
+    for i, text in enumerate(row.lines):
+        try:
+            line_to_event((text + "\n").encode("utf-8"), None, scope_id=SCOPE)
+        except EventStreamFailed as e:
+            return row.lines[:i], str(e)
+    raise AssertionError("这一行没有坏行")
+
+
+def _cut_local(row: Cut, tmp_path):
+    from gherkai_core.adapters.event_log import SqliteEventLog
+
+    accepted, reason = _accepted(row)
+    log = SqliteEventLog(tmp_path / "events.db")
+    for i, text in enumerate(accepted):
+        log.append_event(SCOPE, i + 1, text, float(i))
+    log.record_exit(SCOPE, None, timed_out=False, exited_at=_Clock.T0 + timedelta(seconds=1), truncation=reason)
+    records = log.records()
+    return project_full(RunMeta(run_id="r", created_at="", jobs=(_job(device=row.device),), deadline_at=FAR_DEADLINE), records,
+                        claimed_at={SCOPE: _Clock.T0})[0], records
+
+
+def _cut_cloud(row: Cut):
+    from gherkai_core.adapters.event_log._truncate import truncate_scope
+    from gherkai_core.wire import event_from_line
+
+    entries = list(enumerate(row.lines, start=1))
+    records = truncate_scope(SCOPE, entries, position=lambda e: e[0],
+                             decode=lambda e: EventRecord(scope_id=SCOPE, kind="event", seq=e[0], event=event_from_line(e[1]),
+                                                          emit_ts=float(e[0])))
+    # 观察者记下的执行停止时刻晚于截止时刻（预算 7200 秒）：停止的宽限跨过截止时刻，被截断的 job 不因此改判为超时
+    records.append(EventRecord(scope_id=SCOPE, kind="exit", exited=TaskExited(
+        scope_id=SCOPE, exit_code=row.observed_exit, exited_at=_Clock.T0 + timedelta(seconds=7200 + 60))))
+    return project_full(RunMeta(run_id="r", created_at="", jobs=(_job(device=row.device),), deadline_at=FAR_DEADLINE), records,
+                        claimed_at={SCOPE: _Clock.T0})[0], records
+
+
+@pytest.mark.parametrize("row", CUTS, ids=[r.name for r in CUTS])
+def test_paths_agree_on_a_truncation_far_from_the_cutoff(monkeypatch, tmp_path, row: Cut):
+    """坏记录远离截止时刻：前台、本机后台与云端的状态、错误类型、说明与明细逐项相同（ADR 0034 机制二「投影怎样判」条的实测所列）；三边
+    交给终结函数的停止原因都是 fault、退出码未知、截断的那一句相同。说明是截断的那一句加核对提示，会话没能确认停止时再接释放提示；
+    多条坏记录时截断在第一条。照原样投影观察者的退出记录时说明会随退出码各成一句、跨过截止时刻的停止会被改判为超时，这里两者都不发生。"""
+    import gherkai_core.project as project_mod
+    import gherkai_core.schedule as schedule_mod
+
+    seen: dict[str, list] = {"sync": [], "stateless": []}
+
+    def spy(path: str, real):
+        def wrapped(**kw):
+            seen[path].append((kw["stop_reason"], kw["exit_code"], kw["truncation"]))
+            return real(**kw)
+        return wrapped
+
+    monkeypatch.setattr(schedule_mod, "finalize_job", spy("sync", schedule_mod.finalize_job))
+    monkeypatch.setattr(project_mod, "finalize_job", spy("stateless", project_mod.finalize_job))
+    sync = _cut_sync(row)
+    local, local_records = _cut_local(row, tmp_path)
+    cloud, cloud_records = _cut_cloud(row)
+    assert _comparable(sync) == _comparable(local) == _comparable(cloud), \
+        f"\n前台：{_comparable(sync)}\n本机后台：{_comparable(local)}\n云端：{_comparable(cloud)}"
+    assert seen["sync"][-1] == seen["stateless"][0] == seen["stateless"][1] == ("fault", None, row.reason)
+    assert (sync.status, sync.error_type) == row.expected
+    assert sync.message.startswith(f"{row.reason}；{TRUNCATION_CHECK_HINT}")
+    if row.expected[1] == "release_failed":
+        assert sync.message.endswith("未确认停止的会话：a")
+    else:
+        assert sync.message == f"{row.reason}；{TRUNCATION_CHECK_HINT}"
+    # 两种截断的来源：本机是退出记录里的「事件流截断」一项（库里只有坏行之前的事件），云端是读端交出的截断记录（位置是坏行的序号）
+    accepted, _reason = _accepted(row)
+    [exit_rec] = [r.exited for r in local_records if r.kind == "exit"]
+    assert (exit_rec.exit_code, exit_rec.timed_out, exit_rec.reason, exit_rec.truncation) == (None, False, None, row.reason)
+    assert len([r for r in local_records if r.kind == "event"]) == len(accepted)
+    [cut] = [r for r in cloud_records if r.kind == "truncated"]
+    assert (cut.seq, cut.reason) == (len(accepted) + 1, row.reason)
+    assert [r.seq for r in cloud_records if r.kind == "event"] == list(range(1, len(accepted) + 1))

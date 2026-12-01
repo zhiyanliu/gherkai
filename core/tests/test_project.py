@@ -465,6 +465,83 @@ def test_per_round_projection_applies_the_exit_time_rule_when_the_claim_time_is_
     assert stop_reason(...) == ("none", Status.ERROR)  # 没有基线
 
 
+# ---------- 事件流截断（ADR 0034 机制二「事件流截断」小节「投影怎样判」条）----------
+
+_CUT = "worker 异常：事件行不是 JSON"
+
+
+def _local_cut(scope_id: str, *, timed_out: bool = False, at: datetime | None = None) -> EventRecord:
+    """本机后台的启动器在截断时写的退出记录：退出码未知、仲裁记下的超时标志、决定停止的那一刻与「事件流截断」一项，原因一列为空。"""
+    return EventRecord(scope_id=scope_id, kind="exit", exited=TaskExited(scope_id=scope_id, exit_code=None, timed_out=timed_out,
+                                                                         exited_at=at, truncation=_CUT))
+
+
+def _cloud_cut(scope_id: str, seq: int, reason: str = _CUT) -> EventRecord:
+    """云端读端交出的截断记录：位置与截断的那一句。"""
+    return EventRecord(scope_id=scope_id, kind="truncated", seq=seq, reason=reason)
+
+
+def test_a_truncation_without_a_timeout_flag_is_a_fault_and_ignores_the_exit_time_and_code():
+    """事件流截断、退出记录不带超时标志：停止原因取 fault，按退出码未知那一行判 engine_error，说明是截断的那一句加核对提示。两种来源
+    同一结论——本机退出记录里的「事件流截断」一项，与云端读端的截断记录加观察者照原样写下的退出记录。退出时刻晚于截止时刻不改判为
+    超时（按截断停下的 worker 在停止宽限里跨过截止时刻），观察到的退出码（0、143、137）也不用。"""
+    from gherkai_core.project import TRUNCATION_CHECK_HINT
+
+    started = [_ev("a", 1, ScopeStarted(scope_id="a", session_id="s"))]
+    late = _CLAIMED + timedelta(seconds=300 + 60)  # 预算 300 秒
+    local = _full(_meta("a"), started + [_local_cut("a", at=late)])[0]
+    expected = (Status.ERROR, "engine_error", f"{_CUT}；{TRUNCATION_CHECK_HINT}")
+    assert (local.status, local.error_type, local.message) == expected
+    for code in (0, 143, 137):
+        cloud = _full(_meta("a"), started + [_cloud_cut("a", 2), _exited_at("a", code, late)])[0]
+        assert (cloud.status, cloud.error_type, cloud.message) == expected
+
+
+@pytest.mark.parametrize("source", ["local", "cloud"])
+def test_a_truncation_with_a_timeout_flag_follows_the_cutoff_that_applied(source):
+    """事件流截断、退出记录带超时标志（本机后台的仲裁或云端按超时停 task 时记下）：停止原因取 timeout，起作用的是预算的判 error 加
+    timeout，是运行期限的判 aborted；说明在超时那一句之后接截断的事实与核对提示。"""
+    from gherkai_core.project import TRUNCATION_CHECK_HINT
+
+    started = [_ev("a", 1, ScopeStarted(scope_id="a", session_id="s"))]
+    cut = [_local_cut("a", timed_out=True)] if source == "local" else [_cloud_cut("a", 2), _timeout_exit("a", 143)]
+    tail = f"；事件流被截断：{_CUT}；{TRUNCATION_CHECK_HINT}"
+    budget = _full(_meta("a"), started + cut)[0]
+    assert (budget.status, budget.error_type, budget.message) == (Status.ERROR, "timeout", "job 超时（预算 300s，已中止）" + tail)
+    near = replace(_meta("a"), deadline_at=(_CLAIMED + timedelta(seconds=100)).isoformat())
+    deadline = _full(near, started + cut)[0]
+    assert (deadline.status, deadline.error_type, deadline.message) == (Status.ABORTED, None, DEADLINE_TIMEOUT_MESSAGE + tail)
+
+
+def test_a_truncated_job_without_an_exit_record_is_running_and_holds_its_slot():
+    """有截断、还没有退出记录（云端的截断记录先于退出记录）：投影为执行中，即使截断记录之前一条普通事件都没有；补上退出记录之后成为
+    终态。只有截断记录的 job 也进求明细的投影：仍为执行中时不落明细（NonTerminalSnapshot）。"""
+    from gherkai_core.project import NonTerminalSnapshot
+
+    assert project(_meta("a"), [_cloud_cut("a", 1)]).jobs["a"].status == Status.RUNNING
+    assert project(_meta("a"), [_cloud_cut("a", 1), _exit("a", 0)]).jobs["a"].status == Status.ERROR
+    with pytest.raises(NonTerminalSnapshot):
+        _full(_meta("a"), [_cloud_cut("a", 1)])
+
+
+def test_the_exit_records_truncation_wins_when_both_sources_appear():
+    """两种来源同时出现（只出自被改动过的本机库：退出记录带截断一项，读端又在库里读不回的一行处交出截断记录）：取退出记录里现场记下
+    的那一份。"""
+    other = "worker 异常：另一句"
+    jr = _full(_meta("a"), [_cloud_cut("a", 1, other), _local_cut("a")])[0]
+    assert jr.message.startswith(_CUT + "；") and other not in jr.message
+
+
+def test_recover_from_events_hands_over_the_truncation_even_without_ordinary_events():
+    """补取交出同一次读取里的事件流截断（ADR 0042 决策七第 2 条）：本机是退出记录里的「事件流截断」一项，云端是截断记录；事件流里第一
+    条就是坏条目、普通事件与会话事件都是零条时同样交出。没有截断时为 None。"""
+    job = _job("a")
+    for recs in ([_local_cut("a")], [_cloud_cut("a", 1)], [_cloud_cut("a", 1), _exit("a", 0)]):
+        rec = recover_from_events(job, recs, recorded=set())
+        assert (rec.scenarios, rec.sessions, rec.truncation) == ([], [], _CUT)
+    assert recover_from_events(job, _passed_events("a") + [_exit("a", 0)], recorded=set()).truncation is None
+
+
 def test_project_full_requires_the_claim_time_of_every_recorded_job():
     """有记录的 job 不带认领时刻时 project_full 报错，不回落到预算那一句说明（ADR 0054 决策二后台推进条「快照」）；没有记录的 job
     不需要认领时刻。"""

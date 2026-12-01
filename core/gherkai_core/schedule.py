@@ -527,6 +527,7 @@ class _Worker:
                 abort_cause=self._abort_cause(), timeout_cause=self._cutoff.by,
                 job=job, stop_reason=self._stop_reason, exited=True, exit_code=None, exit_reason=f"起 worker 失败：{e}",
                 saw_scope_started=False, saw_session_opened=False, scope_done=None, scenario_status={}, sessions=[],
+                truncation=None,
             )
             result.status, result.error_type, result.message = term.status, term.error_type, term.message
             return result, False, saw_step
@@ -546,6 +547,9 @@ class _Worker:
         exited = False
         exit_code: int | None = None
         exit_reason: str | None = None
+        # 事件流截断的原因（「事件流被截断过」，ADR 0034 机制二「终结函数与真值表」）：None 表示没有截断。由调度循环在取出截断的异常
+        # 或消费事件遇到别的异常时记下，交给终结函数
+        truncation: str | None = None
         stop_needed = False  # 普通异常后 worker 可能还活着，收尾时要补发停止请求
         observer_error: BaseException | None = None  # on_event（实时落库）抛出的异常：不是 worker 的问题，下面原样重抛
 
@@ -602,10 +606,12 @@ class _Worker:
             # 只取有类型的退出码；异常消息不进 exit_reason，消息由终结函数按码给出。
             exited, exit_code = True, e.exit_code
         except Exception as e:  # 迭代中其它异常（事件流出异常、sink 抛错等）：退出信息未知，worker 可能还活着 → 下面停它（别留孤儿进程）
-            # 事件流出异常（事件写不进事件库、事件行解析不出，ADR 0042 决策七第 1 条）时说明取异常自带的整句，与后台推进进程写进退出
-            # 记录的原因是同一句，两种执行方式经终结函数得到同一个判定；其余异常的说明是「worker 异常：」加异常文本
+            # 两种都按事件流在这一条截断处理（ADR 0042 决策七第 1 条）。事件流出异常（事件写不进事件库、事件行解析不出）时截断的原因
+            # 取异常自带的整句，与后台推进进程写进退出记录的「事件流截断」一项是同一句，两种执行方式经终结函数得到同一个判定；其余异常
+            # （产品自身的缺陷）的原因是「worker 异常：」加异常文本
             reason = str(e) if isinstance(e, EventStreamFailed) else f"worker 异常：{e}"
             exited, exit_code, exit_reason = True, None, reason
+            truncation = reason
             stop_needed = True
             # 决定停掉 worker 的这一刻就是这个 job 的首次停止决定（ADR 0034 机制二）：当场落定，截止时刻与这一刻比较。下面的停止请求
             # 会阻塞到 worker 退出或宽限到点，这期间到来的全体停止（fail-fast、使用方中断、发现 run 已在别处结束）与跨过的截止时刻
@@ -642,7 +648,7 @@ class _Worker:
             abort_cause=self._abort_cause(), timeout_cause=self._cutoff.by,
             job=job, stop_reason=self._stop_reason, exited=exited, exit_code=exit_code, exit_reason=exit_reason,
             saw_scope_started=saw_scope_started, saw_session_opened=saw_session_opened, scope_done=scope_done,
-            scenario_status=scenario_status, sessions=result.sessions,
+            scenario_status=scenario_status, sessions=result.sessions, truncation=truncation,
         )
         result.status, result.error_type, result.message = term.status, term.error_type, term.message
         return result, term.error_type == "network_error", saw_step

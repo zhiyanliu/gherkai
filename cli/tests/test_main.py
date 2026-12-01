@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from gherkai_core.model import JobResult, JobState, Status
+from gherkai_core.project import TRUNCATION_CHECK_HINT
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
 from gherkai_core.schedule import Execution
 from gherkai_core.serialize import DEFINITION_SCHEMA_VERSION
@@ -4263,7 +4264,7 @@ _ECHO_WORKER = Path(__file__).resolve().parents[2] / "core" / "tests" / "fixture
 def test_run_stops_a_job_whose_event_cannot_reach_the_local_event_store_and_records_it_as_error(tmp_path, monkeypatch, capsys):
     """经真实组件（ADR 0042 决策七第 1 条）：前台 `run` 照组合根的装配执行（真实的调度循环、本机存储、事件记录器与 SQLite 事件库，
     worker 是经定位链第一级指定的真实子进程），写 scenario_started 那一条事件时事件库报写满。hang 形态的 worker 只在收到停止请求时
-    退出，run 结束即说明它被停下了，进程已不存在；这个 job 记为 error、归因 engine_error，说明是那一句、带原错误，退出码 1。事件库
+    退出，run 结束即说明它被停下了，进程已不存在；这个 job 记为 error、归因 engine_error，说明是那一句（带原错误）加核对提示，退出码 1。事件库
     里只有写不进的那一条之前的事件。explain 读判定明细，给出同一个状态、归因与说明。job 预算取 10 秒：实现退回吞掉异常继续时 worker
     一直不退出，到点被停下、判为超时，用例失败而不挂住。"""
     import os
@@ -4302,7 +4303,8 @@ def test_run_stops_a_job_whose_event_cannot_reach_the_local_event_store_and_reco
             os.killpg(pid, 9)
     cap = capsys.readouterr()
     assert pids and not alive, (pids, alive)
-    expected = str(EventRecordWriteFailed("x", sqlite3.OperationalError("database or disk is full")))
+    # 判定出自截断：写不进的那一句之后接核对提示（ADR 0034 机制二「事件流被截断过时无论判定为何」条）
+    expected = f"{EventRecordWriteFailed('x', sqlite3.OperationalError('database or disk is full'))}；{TRUNCATION_CHECK_HINT}"
     assert "database or disk is full" in expected
     doc = json.loads(cap.out)
     assert rc == 1 and doc["status"] == "error", cap.err
@@ -4374,7 +4376,8 @@ def test_run_keeps_the_write_failure_of_a_slowly_stopping_job_when_fail_fast_sto
     assert len(pids) == 3 and not alive, (pids, alive)
     # 先后确如所设：a 收到过停止请求，c 在 b 崩溃之前已能处理停止请求，c 收到过全体停止的停止请求
     assert stopping.exists() and c_ready.exists() and released.exists()
-    expected = str(EventRecordWriteFailed("x", sqlite3.OperationalError("database or disk is full")))
+    # 判定出自截断：写不进的那一句之后接核对提示（ADR 0034 机制二「事件流被截断过时无论判定为何」条）
+    expected = f"{EventRecordWriteFailed('x', sqlite3.OperationalError('database or disk is full'))}；{TRUNCATION_CHECK_HINT}"
     doc = json.loads(cap.out)
     assert rc == 1 and doc["status"] == "error", cap.err
     by = {j["scope_id"].rsplit(":", 1)[1]: j for j in doc["jobs"]}
@@ -5241,10 +5244,11 @@ def test_explain_unreadable_event_db_degrades_to_the_hint(tmp_path, capsys):
     assert all(st["record_missing"] for scen in sc["scenarios"] for st in scen["steps"])
 
 
-def test_explain_local_unparsable_event_line_gives_every_job_the_parse_reason_without_rerun(tmp_path, capsys):
-    """本机事件库里有一条解析不出的记录（worker 违约行，这里是协议里没有的事件类型）：读整个事件库这一步失败，这次要补取的各 job 都给
-    同一句原因，与云端读到违约行时同一类的一句（事件流记录解析失败），不带重新执行 explain（重新执行仍是同一结果）；读不到库的原因才带
-    （test_explain_unreadable_event_db_degrades_to_the_hint）。两个后端同一种分法（ADR 0042 决策七「explain 的用法」）。"""
+def test_explain_local_event_line_that_breaks_the_protocol_truncates_only_that_job(tmp_path, capsys):
+    """本机事件库里有一条按当前的协议核对读不回的记录（这里是协议里没有的事件类型；库被改动过，或写库与读库的发行版本对核对的收紧
+    不同时才会出现）：读端在这个 scope 的那一条处截断（ADR 0034 机制二「事件流截断」小节「读端怎样截断」条），读整个事件库不再失败。
+    别的 job 照常从事件流取会话与计量；被截断的 job 只补取那一条之前的记录，不按补取失败给原因。改期望的原因：读端原先遇到这一条即
+    整库读取失败，各 job 都给「事件流记录解析失败」那一句，推进时同一份库每一轮也随之失败。"""
     from gherkai_core.adapters.event_log import SqliteEventLog
 
     root, run_id = _run_ended_while_running(tmp_path, [_device_explain_job("d"), _explain_job(scope_id="w")],
@@ -5255,10 +5259,12 @@ def test_explain_local_unparsable_event_line_gives_every_job_the_parse_reason_wi
         "w", len(_ONE_STEP_DONE) + 1, json.dumps({"type": "brand_new_event", "scopeId": "w"}), 2000.0)
     rc, out, _err = _explain(capsys, root, run_id, "--json")
     by = {sc["scope_id"]: sc for sc in json.loads(out)["scopes"]}
-    reason = by["d"]["aborted_hint"].split("：", 1)[1]
-    assert rc == 0 and by["w"]["aborted_hint"].split("：", 1)[1] == reason
-    assert reason.startswith("事件流记录解析失败：") and "brand_new_event" in reason and "重新执行" not in reason
-    assert (by["d"]["sessions_source"], by["d"]["device_observed_s"], by["d"]["recovered_steps"]) == (None, None, 0)
+    assert rc == 0
+    d, w = by["d"], by["w"]
+    assert (d["sessions_source"], d["device_observed_s"], d["recovered_steps"], d["aborted_hint"]) == ("events", 95.0, 1, None)
+    # w 读到违约那一条之前的四条事件：补到那一个 step；没有会话事件，原因只说读到了什么，不是补取失败
+    assert w["recovered_steps"] == 1
+    assert w["aborted_hint"].endswith(m._NO_SESSION_EVENTS) and "事件流记录解析失败" not in w["aborted_hint"]
 
 
 def test_explain_recovery_is_only_attempted_for_aborted_or_error_jobs_with_gaps(tmp_path, capsys, monkeypatch):

@@ -4,7 +4,8 @@
 - **SubprocessLauncher**：机制四认领成功后被 reconciler 调，起一个 worker（复用 SubprocessEngine）、
   在独立线程里读它的 fd3 事件流旁路落 SqliteEventLog（赋 worker 段单调 seq）、worker 退出后 `handle.wait()`
   拿 exitcode 写 task_exited（扮演平台侧退出观察者，机制二 local 对位）；另按墙钟检查这个 job 的截止时刻，到点停 worker。
-  事件流出异常（事件写不进 SQLite、事件行解析不出）时停掉 worker，退出记录带上原因，这个 job 投影为 error（ADR 0042 决策七第 1 条）。
+  事件流截断（事件写不进 SQLite、事件行解析不出）时当场落定停止原因并停掉 worker，退出记录带上「事件流截断」一项与仲裁记下的超时
+  标志，判定跟随这个首次停止决定（ADR 0042 决策七第 1 条）。
   worker 不改、对 SQLite 无知（0034）。
 - **本机后台推进进程**：`submit` 以新会话启动的进程（入口与建 run 的调用序在命令行工具里）。它用自己生成的那份运行定义经
   `assemble_local_run` 装配推进所需的各部分（在回报 `submit` 之前；装配不启动子进程），再经 `advance_local_run` 循环 tick 直到 run
@@ -53,6 +54,9 @@ class _ExitOrCutoff:
     标记已退出的间隔里置上标志，记录成了「退出时刻不晚于截止时刻、却带超时标志」，投影判为超时，而前台在截止时刻之前看到同样的退出
     判的是 worker 自己的错误。
 
+    推进线程发现事件流截断时的首次仲裁（`truncate`）与到点决定同在这把锁里，先后同样只有一种：检查线程先决定的保持超时，截断先落定的
+    检查线程之后不再置标志。
+
     锁内只读墙钟与改标志：等进程、发停止请求（会等到停止宽限到点）、写退出记录都在锁外，停止请求发出之后推进线程照常看到退出。
     每个 job 一个实例，不同 job 之间互不阻塞。
     """
@@ -65,12 +69,25 @@ class _ExitOrCutoff:
         self._timed_out = False
 
     def see_exit(self) -> tuple[datetime, bool]:
-        """推进线程看到 worker 退出：读退出时刻、标记已退出、读超时标志，返回 (退出时刻, 超时标志)。事件流出异常时推进线程在停止
-        worker 之前调用它，读到的是决定停止的那一刻（见 `SubprocessLauncher._pump`）。"""
+        """推进线程看到 worker 退出：读退出时刻、标记已退出、读超时标志，返回 (退出时刻, 超时标志)。"""
         with self._lock:
             exited_at = self._clock()
             self._exited.set()
             return exited_at, self._timed_out
+
+    def truncate(self) -> tuple[datetime, bool]:
+        """推进线程发现事件流截断：在与到点决定同一把锁里作这个 job 的首次仲裁（ADR 0034 机制二「事件流截断」小节「停止原因由在现场
+        作决定的一方当场记下」条本机后台一项）。读墙钟；检查线程已决定超时停止的保持超时；否则这一刻墙钟严格晚于截止时刻就置上超时
+        标志，未过的不置；随后标记已退出，检查线程不再决定。返回 (决定停止的那一刻, 超时标志)。
+
+        截断的 job 的投影不比退出时刻（`project._reduce_scope`），截止之后才读到坏行的情形只靠这里置上的标志判为超时；推进线程在停止
+        worker 之前调用它，停止的宽限跨过截止时刻不改成超时。"""
+        with self._lock:
+            decided_at = self._clock()
+            if decided_at > self._cutoff_at:
+                self._timed_out = True
+            self._exited.set()
+            return decided_at, self._timed_out
 
     def stop_due(self) -> bool:
         """检查线程的一次到点决定：还没有看到退出、且墙钟严格晚于截止时刻时置超时标志并返回 True，停止请求由调用方在锁外发出；
@@ -101,7 +118,8 @@ class SubprocessLauncher:
     （ADR 0034「job timeout」节执行方式表的 local 后台推进进程一行，ADR 0054 决策二后台推进条「截止时刻与说明」）。看到退出与
     到点决定经 `_ExitOrCutoff` 互斥，已经看到退出之后检查线程不再置标志。启动器只记这两项事实、不比较截止时刻：worker 在截止时刻之后、下一次检查之前自己退出时，
     退出记录不带标志，由投影按退出时刻晚于截止时刻判为超时，与前台终结之前的那次检查、云端
-    后台的退出记录是同一个判断（内容完整的照旧不改判，由终结函数保证；ADR 0054 决策二后台推进条「截止时刻与说明」）。按墙钟而不按
+    后台的退出记录是同一个判断（内容完整的照旧不改判，由终结函数保证；ADR 0054 决策二后台推进条「截止时刻与说明」）。事件流截断的
+    job 例外：停止原因由启动器在发现截断的那一刻当场仲裁、记进超时标志，投影照记下的取（见 `_pump`）。按墙钟而不按
     单调时钟：截止时刻由认领时刻这个墙钟时刻算出，单调时钟在系统休眠时不走，合盖之后醒来的推进进程按墙钟才知道已经过了截止时刻
     （ADR 0054 决策二「检查用墙钟」一段）。检查一直持续到 worker 进程退出，不止到事件流结束：关了事件通道却不退出的 worker 过了截止
     时刻同样被停下。
@@ -178,11 +196,13 @@ class SubprocessLauncher:
         互斥。不在这里比较截止时刻：worker 在截止时刻之后、检查线程下一次到点决定之前自己退出（如异常退出）时，由投影按退出时刻判为
         超时（类 docstring）。
 
-        事件流出异常（`EventStreamFailed`：事件写不进事件库，或事件行解析不出，ADR 0042 决策七第 1 条）时 worker 还活着，两种走同一条
-        路径：先经 `see_exit` 落定这一刻与超时标志、结束截止时刻检查，再按停止宽限停掉 worker、回收它，退出记录写退出码未知、原因取
-        异常自带的那一句。前台同一情形交给终结函数的是同一组输入：退出码未知、同一句原因，截止时刻在发停止请求之前比较；所以这里比较
-        用的时刻是决定停止的那一刻，不是停止完成的那一刻，停止的宽限跨过截止时刻也不改成超时。投影因此给出与前台相同的状态、归因与
-        说明。解析不出的那一行没有进事件库（见 `subprocess_engine._read_events`），推进循环的投影照常读得出这个 job 的记录。
+        事件流截断（`EventStreamFailed`：事件写不进事件库，或事件行解析不出，ADR 0042 决策七第 1 条）时 worker 还活着，两种走同一条
+        路径：先经 `_ExitOrCutoff.truncate` 作首次仲裁（检查线程已决定的保持超时，否则这一刻已过截止时刻的置上超时标志）、结束截止
+        时刻检查，再按停止宽限停掉 worker、回收它；退出记录在一条语句里写全：退出码未知、仲裁记下的超时标志、决定停止的那一刻，与
+        「事件流截断」一项（异常自带的那一句；原因一列为空）。分两次写时推进循环可能在两次之间读到「退出码未知、不带截断」的记录，
+        写下错误的终态。投影对截断的 job 照记下的超时标志取停止原因、不比退出时刻，停止的宽限跨过截止时刻不改成超时，给出与前台同一
+        种情形相同的状态、归因与说明。解析不出的那一行没有进事件库（见 `subprocess_engine._read_events`），推进循环的投影照常读得出
+        这个 job 的记录。
 
         退出记录也写不进（磁盘仍然写不进）时照常返回，只记一行日志：worker 已经结束，这个 job 在记录里停在执行中，由已有的途径结束
         （处置，ADR 0054 决策六到八）。每个 job 只写一次退出记录，这一行因此至多一行。
@@ -196,9 +216,9 @@ class SubprocessLauncher:
         except Exception:
             pass  # worker 自己异常退出——exitcode 由下面 wait() 拿，经 task_exited 让 project 判 error
         finally:
-            reason = None
+            truncation = None
             if stream_failed is not None:
-                exited_at, timed_out = watch.see_exit()  # 落定决定停止的这一刻，检查线程此后不再决定
+                exited_at, timed_out = watch.truncate()  # 首次仲裁：落定这一刻的停止原因，检查线程此后不再决定
                 try:
                     handle.stop(grace)  # 与截止时刻到点同一种停法：先协作停止，宽限到点再强制结束
                 except Exception:
@@ -207,7 +227,7 @@ class SubprocessLauncher:
                     handle.wait()  # 回收进程；退出码不进记录：这个 job 是被停下的，记录写退出码未知
                 except Exception:
                     pass
-                exit_code, reason = None, str(stream_failed)
+                exit_code, truncation = None, str(stream_failed)
             else:
                 try:
                     exit_code = handle.wait()
@@ -217,7 +237,7 @@ class SubprocessLauncher:
                 # 看到退出：结束截止时刻检查（检查已经决定的停止照常记为超时），落库在互斥之外
                 exited_at, timed_out = watch.see_exit()
             try:
-                self._event_log.record_exit(scope_id, exit_code, timed_out=timed_out, reason=reason, exited_at=exited_at)
+                self._event_log.record_exit(scope_id, exit_code, timed_out=timed_out, exited_at=exited_at, truncation=truncation)
             except Exception as e:
                 # 可以记为已结束的时刻与 settle-runs 的帮助同一种说法（`settle.overdue_phrase`），命令经共用的那一处拼出
                 logger.warning("job %s 的结束状态写不进报告目录（%s）；它的 worker 已结束，但记录里这个 job 仍在执行，这个 run 不会"
