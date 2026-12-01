@@ -1,7 +1,7 @@
 # Graph Report - yaozhou  (2026-12-01)
 
 ## Corpus Check
-- 523 files · ~1,183,324 words
+- 523 files · ~1,183,411 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 31 file(s) not represented in the graph (top: (none) 17, .feature 7, .xml 6)
 
@@ -11,7 +11,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `4e3b0355`
+- Built from commit: `9f45c761`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -540,16 +540,16 @@
 10. `FakeEngine` - 149 edges
 
 ## Surprising Connections (you probably didn't know these)
-- `锁-2（mixed，M）` --references--> `_cmd_doctor()`  [INFERRED]
-  docs/journey/0021-run-ownership-implementation-clue-map.md → cli/gherkai_cli/__main__.py
-- `补-2（code，S）` --references--> `_submit_cloud()`  [INFERRED]
-  docs/journey/0021-run-ownership-implementation-clue-map.md → cli/gherkai_cli/__main__.py
 - `测试` --references--> `test_create_derives_group_from_the_initial_status()`  [INFERRED]
   docs/journey/0018-run-ownership-adr-writeback-plan.md → core/tests/test_status_group.py
 - `查看-6（mixed，S）` --references--> `check_report_dir()`  [INFERRED]
   docs/journey/0021-run-ownership-implementation-clue-map.md → core/gherkai_core/adapters/run_store/run_dir.py
-- `小结` --references--> `load_named_details()`  [INFERRED]
-  docs/journey/0021-run-ownership-implementation-clue-map.md → core/gherkai_core/named_details.py
+- `5. 收尾顺序、终结四阶段与退出码` --references--> `stop_reason()`  [INFERRED]
+  docs/adr/0051-device-session-lifecycle-and-app-distribution.md → core/tests/test_project.py
+- `锁-2（mixed，M）` --references--> `_cmd_doctor()`  [INFERRED]
+  docs/journey/0021-run-ownership-implementation-clue-map.md → cli/gherkai_cli/__main__.py
+- `补-2（code，S）` --references--> `_submit_cloud()`  [INFERRED]
+  docs/journey/0021-run-ownership-implementation-clue-map.md → cli/gherkai_cli/__main__.py
 
 ## Import Cycles
 - None detected.
@@ -2169,7 +2169,7 @@ Nodes (94): cli/DEVELOPMENT.md, cli 包 contributor 文档, gherkai 命令行发
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `Midscene 引擎开发笔记（contributor）` connect `ADR 0044: 引擎模型选择与覆盖` to `bin.mts`, `device_reprobe 使用说明（Midscene 设备模块的真机重新探测）`, `ADR 0024: worker–core 协议`, `User Guide 入口`, `CONTRIBUTING（contributor 入口）`?**
-  _High betweenness centrality (0.183) - this node is a cross-community bridge._
+  _High betweenness centrality (0.184) - this node is a cross-community bridge._
 - **Are the 457 inferred relationships involving `Status` (e.g. with `_cmd_list_runs()` and `TerminalStore`) actually correct?**
   _`Status` has 457 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `DeviceWarmup`, `AdapterRegistry`, `AppiumConnector` to the rest of the system?**
@@ -2177,7 +2177,7 @@ _Questions this graph is uniquely positioned to answer:_
 - **Should `guard.mts` be split into smaller, more focused modules?**
   _Cohesion score 0.0539906103286385 - nodes in this community are weakly interconnected._
 - **Why does `core 包 contributor 文档` connect `ADR 0024: worker–core 协议` to `FeatureContractError`, `core/tests/test_redact.py`, `test_deadline.py`, `test_stores.py`, `model.py`, `User Guide 入口`, `CONTRIBUTING（contributor 入口）`?**
-  _High betweenness centrality (0.063) - this node is a cross-community bridge._
+  _High betweenness centrality (0.074) - this node is a cross-community bridge._
 
 ### Low-confidence Hints
 _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._
