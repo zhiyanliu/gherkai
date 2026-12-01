@@ -33,6 +33,9 @@
                        然后以 0 退出——测 JSON 允许的两侧空白被接受、落库的是发出的原文
   WORKER_MODE=lines  → 不吐 scope_started，把 WORKER_LINES_FILE 指定的文件按字节原样写到事件通道，写完以 0 退出——测试据此让给定的
                        事件行（含两侧的空白、行尾的回车、非 ASCII 字符）经真实的管道与按字节的逐行解码
+  WORKER_MODE=lines_until_stop → 同 lines，写完之后等 SIGTERM；收到 SIGTERM 时把 WORKER_STOP_LINES_FILE 指定的文件按字节原样写出，
+                       再以 0 退出——测停止之后 worker 收尾时发出的事件行（含一行不合协议的东西）：读端在 worker 退出前后读到它们，
+                       前台的事件库可能先写下退出码、后读到截断
   mode 也可以由 job 的 scope.name 以 "mode:<名>" 指定：同一个 engine 实例下的各个 job 由此使用不同的行为（需要多个 job 同时运行的 fail-fast 测试会用到）。
   WORKER_PID_FILE=<路径> → 启动时把自己的 pid 写进去（测试据此确认进程确已被回收）。
   WORKER_LOCK_DIR=<目录> → 启动时在 <目录>/<scope id>.lock 上持有一把 flock 直到进程结束（先在临时名上加锁再改名，文件一出现即已上锁）：
@@ -93,6 +96,14 @@ def _slow_stop_on_sigterm(signum, frame):
 def _release_on_sigterm(signum, frame):
     # hang_release：收到停止请求时放行 slow_stop 形态的 worker，再走正常的收尾退出
     _touch(os.environ.get("WORKER_STOP_AFTER_FILE"))
+    _on_sigterm(signum, frame)
+
+
+def _write_stop_lines_on_sigterm(signum, frame):
+    # lines_until_stop：收到停止请求时先把 WORKER_STOP_LINES_FILE 的字节原样写到事件通道，再走正常的收尾退出（以 0 退出）
+    with open(os.environ["WORKER_STOP_LINES_FILE"], "rb") as fh:
+        _events_out.buffer.write(fh.read())
+    _events_out.flush()
     _on_sigterm(signum, frame)
 
 
@@ -157,18 +168,21 @@ def main():
         # 忽略 SIGTERM（模拟无视优雅停/handler 失效）→ 逼 adapter 走 grace 超时 → SIGKILL 兜底。
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     else:
-        signal.signal(signal.SIGTERM, {"slow_stop": _slow_stop_on_sigterm, "hang_release": _release_on_sigterm}.get(mode, _on_sigterm))
+        signal.signal(signal.SIGTERM, {"slow_stop": _slow_stop_on_sigterm, "hang_release": _release_on_sigterm,
+                                       "lines_until_stop": _write_stop_lines_on_sigterm}.get(mode, _on_sigterm))
 
     if mode == "net":
         # 建连失败先于任何事件 emit（ADR 0028）：直接以网络专用退出码退出，不吐 scope_started。
         sys.stderr.write("echo_worker: simulated connect failure, exiting EX_WORKER_NETWORK\n")
         sys.exit(80)
 
-    if mode == "lines":
-        # 文件的字节原样写出（绕过文本层），一次写完即以 0 退出
+    if mode in ("lines", "lines_until_stop"):
+        # 文件的字节原样写出（绕过文本层），一次写完；lines 随即以 0 退出，lines_until_stop 等停止请求（收尾的行由处理函数写出）
         with open(os.environ["WORKER_LINES_FILE"], "rb") as fh:
             _events_out.buffer.write(fh.read())
         _events_out.flush()
+        if mode == "lines_until_stop":
+            _wait_for_stop()
         return
 
     started = {"type": "scope_started", "scopeId": scope["id"], "sessionId": "echo-sess"}

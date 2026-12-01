@@ -407,7 +407,7 @@ def test_silent_worker_timeout_fires_via_heartbeat():
     assert elapsed < 15.0, f"超时应靠心跳准时触发，实际耗时 {elapsed:.1f}s（疑似退回阻塞死等）"
 
 
-# ---- 停止与收尾的真子进程护栏（ADR 0034 机制二：首次仲裁、内容完整后不再仲裁、停止后有界消费）----
+# ---- 停止与收尾的真子进程护栏（ADR 0034 机制二：首次仲裁、内容完整后停止原因不改判、停止后有界消费）----
 
 
 def _mode_job(scope_id: str, mode: str, timeout_s: float = 7200.0) -> Job:
@@ -585,8 +585,8 @@ def test_done_then_deaf_fdholder_hits_drain_bound_and_is_judged_timeout(tmp_path
 
 
 def test_done_then_deaf_worker_is_killed_after_hurry_exit_and_judged_timeout(tmp_path):
-    """内容完整（scope_done 已到）后 worker 挂死且无视 SIGTERM：deadline 到点催停 → 宽限耗尽 SIGKILL → 管道 EOF、负退出码 →
-    非干净退出不算内容完整，按首次仲裁回判 timeout（与无状态路径的 timed_out 一致）；不挂死。"""
+    """内容完整（scope_done 已到）后 worker 挂死且无视 SIGTERM：deadline 到点落定 timeout 并催停 → 宽限耗尽 SIGKILL → 管道 EOF、
+    负退出码 → 非干净退出不算内容完整，判定跟随催停时落定的 timeout（与无状态路径的 timed_out 一致）；不挂死。"""
     import os
 
     pid_file = tmp_path / "pid"
@@ -604,7 +604,8 @@ def test_done_then_deaf_worker_is_killed_after_hurry_exit_and_judged_timeout(tmp
 
 
 def test_done_then_slow_worker_keeps_content_verdict_despite_deadline():
-    """内容完整后收尾拖过预算、被催停后协作以 0 退出：判定按内容（PASSED），不记超时（ADR 0034 机制二「内容完整后不再仲裁」）。"""
+    """内容完整后收尾拖过预算、被催停后协作以 0 退出：判定按内容（PASSED），不记超时（ADR 0034 机制二「内容完整后停止原因
+    不改判」）。"""
     engine = _engine("done_then_slow")
     t0 = time.monotonic()
     result = schedule(_rm([_job("s", timeout_s=1.0)]), lambda name: engine, CollectSink(),
@@ -638,6 +639,56 @@ def test_bad_event_line_stops_the_still_running_worker(tmp_path):
         time.sleep(0.1)
     else:
         raise AssertionError(f"worker 进程 {pid} 在停止请求后仍存活")
+
+
+@pytest.mark.parametrize("half_line", [False, True], ids=["killed", "killed-mid-line"])
+def test_a_second_interrupt_kills_a_releasing_worker_and_the_verdict_follows_the_abort(tmp_path, half_line):
+    """内容已完整（调度循环已处理到 scope_done）、worker 正在释放时使用方连按两次中断：第一次中断不打断它的释放、不向它发停止请求；
+    再次中断先落定中止，再对 worker 的进程组发 SIGKILL（ADR 0034 机制二「终结函数与真值表」stop_reason 条，ADR 0024 终止契约「使用方
+    中断」条）。事件通道里留着一段没有换行符的半行时，强杀之后读端在 EOF 读到它，与强杀恰好截断正在写的一行是同一种输入：判定仍是中止，
+    说明在中断那一句之后接截断的事实与核对提示；没有半行的 worker 以 -9 退出，说明只是中断那一句。worker 收到的若是 SIGTERM，它不写
+    收尾的行、以 0 退出，判定会是 passed。两种都不留下 worker 进程。"""
+    import json
+    import os
+    import threading
+
+    sent = [
+        {"type": "scope_started", "scopeId": "s", "sessionId": "echo-sess"},
+        {"type": "scenario_started", "scenarioId": "s:0"},
+        *[{"type": "step_done", "scenarioId": "s:0", "stepIndex": i, "status": "passed"} for i in range(3)],
+        {"type": "scenario_done", "scenarioId": "s:0", "status": "passed"},
+        {"type": "scope_done", "scopeId": "s", "sessionId": "echo-sess"},
+    ]
+    lines = b"".join((json.dumps(e) + "\n").encode("utf-8") for e in sent)
+    if half_line:
+        lines += b'{"type": "step_'
+    lines_file, stop_file, pid_file = tmp_path / "lines", tmp_path / "stop-lines", tmp_path / "pid"
+    lines_file.write_bytes(lines)
+    stop_file.write_bytes(b"")
+    env = {**os.environ, "WORKER_MODE": "lines_until_stop", "WORKER_LINES_FILE": str(lines_file),
+           "WORKER_STOP_LINES_FILE": str(stop_file), "WORKER_PID_FILE": str(pid_file)}
+    engine = SubprocessEngine(cmd=[sys.executable, _WORKER], env=env)
+    scope_done = threading.Event()
+    levels: list[int] = []
+
+    class _Sink(CollectSink):
+        def __call__(self, job, event) -> None:
+            super().__call__(job, event)
+            if isinstance(event, ScopeDone):
+                scope_done.set()
+
+    def interrupt() -> int:
+        # 调度循环处理到 scope_done 之后第一次中断；第一次中断处置完之后再次中断
+        return 2 if levels else (1 if scope_done.is_set() else 0)
+
+    result = schedule(_rm([_job("s")]), lambda name: engine, _Sink(),
+                      opts=ScheduleOpts(grace_period_s=5.0, heartbeat_interval_s=0.05, interrupt=interrupt,
+                                        interrupt_poll_s=0.02, on_interrupt=levels.append))
+    jr = result.results[0]
+    assert levels == [1, 2]
+    truncation = f"；事件流被截断：worker 异常：事件行不是 JSON；{TRUNCATION_CHECK_HINT}" if half_line else ""
+    assert (jr.status, jr.error_type, jr.message) == (Status.ABORTED, None, "收到中断信号：本 job 被中止" + truncation)
+    _assert_process_gone(int(pid_file.read_text().split()[0]))
 
 
 # ---- ADR 0028「会话血缘随首事件回传」条：session_id 经 scope_started 提前回传 → 超时/中止 scope_done 缺席时仍记得到血缘 ----

@@ -9,6 +9,7 @@ schedule 返回执行事实（`Execution`：判出结果的 job、余下的 job 
 from __future__ import annotations
 
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -26,6 +27,8 @@ from gherkai_core.model import (
     ScenarioStarted,
     ScopeDone,
     ScopeStarted,
+    SessionClosed,
+    SessionOpened,
     Status,
     Step,
     StepDone,
@@ -991,7 +994,8 @@ def test_drain_bound_ends_consumption_when_worker_hangs_after_stop():
 
 
 def test_deadline_after_scope_done_hurries_exit_but_keeps_verdict():
-    """内容完整后不再仲裁（ADR 0034 机制二）：scope_done 已到、worker 收尾期间 deadline 到点 → 只催停（发停止请求），判定仍按内容（PASSED）。"""
+    """内容完整后停止原因不改判（ADR 0034 机制二）：scope_done 已到、worker 收尾期间 deadline 到点 → 同样落定 timeout 并催停（发停止
+    请求），worker 随后干净退出，终结函数不拿超时改判，仍按内容（PASSED）。"""
     scope = "p"
     events = _passing_events(scope, "p:0")  # 末尾带 scope_done
     ft = _FakeTime()  # 处理完 scope_done 后越过截止时刻：之后的第一次心跳检查看到它
@@ -1444,8 +1448,395 @@ def test_a_device_job_whose_session_opened_event_cannot_be_recorded_keeps_the_co
     assert (a.sessions, a.device_observed_s, a.device_observed_missing) == ([], 0.0, 0)
 
 
+# ---- 前台的截断由调度循环取到它的那一刻落定（ADR 0034 机制二「事件流截断」小节「停止原因由在现场作决定的一方当场记下」条）----
+# reader 线程只搬事件，读到截断时把异常排进队列。先后由事件固定：调度循环停在一条事件的 sink 回调里，回调等 reader 线程结束（它把异常
+# 放进队列之后即返回）或按需越过截止时刻，回调返回之后调度循环才取到队列里的条目。
+
+_BAD_LINE = "worker 异常：事件行不是 JSON"  # 下面各用例的坏行解析不出时截断的那一句
+
+
+def _bad_line(scope_id: str) -> EventLineUnparseable:
+    """子进程 adapter 读到一行不是 JSON 的东西时抛出的异常。"""
+    return EventLineUnparseable(scope_id, ValueError("事件行不是 JSON"))
+
+
+def _wait_reader_done(scope_id: str, timeout_s: float = 10.0) -> None:
+    """等这个 job 的 reader 线程结束（至多 timeout_s 秒）：它把事件流里的异常放进队列之后即返回，结束即说明那条异常已排在队列里。"""
+    name = f"gherkai-events-{scope_id}"
+    deadline = time.monotonic() + timeout_s
+    while any(t.name == name for t in threading.enumerate()):
+        assert time.monotonic() < deadline, "reader 线程没有结束"
+        time.sleep(0.005)
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("order", ["queued-taken-cutoff", "queued-cutoff-taken", "cutoff-queued-taken"])
+def test_a_truncation_is_settled_when_the_scheduler_takes_it_not_when_the_reader_queues_it(order):
+    """读到截断的 reader 线程只把异常排进队列，停止原因由调度循环取到它的那一刻落定（ADR 0034 机制二「事件流截断」小节「停止原因由在
+    现场作决定的一方当场记下」条前台一项）。三种先后由 sink 回调固定：调度循环停在 scenario_started 的回调里，回调等 reader 线程把异常
+    放进队列（截止之前、或先越过截止时刻再等），回调返回之后调度循环取到异常。
+    - 入队、取出、越过截止（截止时刻在停止请求的宽限里才越过）：worker 异常，说明是截断那一句加核对提示；
+    - 入队、越过截止、取出：超时，说明是超时那一句之后接截断的事实与核对提示。后台在读到坏行的那一刻落定、记 worker 异常，这是两边已
+      接受的发现时延（同一小节「方式固有的差别」）；
+    - 越过截止、入队、取出：超时，说明同上。
+    三种都只有一次停止请求，由调度循环在取到异常之后发出；截断之前确认停止的会话照常记为已确认，说明不带释放提示。"""
+    ft = _FakeTime()
+    crossed = threading.Event()
+
+    def cross() -> None:
+        ft.jump(1000.0)
+        crossed.set()
+
+    handle = _SlowStopHandle(cross if order == "queued-taken-cutoff" else None, released=True)
+
+    def gen(_job):
+        yield SessionOpened(scope_id="q", name="n", origin="created", session_id="arn:n")
+        yield ScopeStarted(scope_id="q", session_id="arn:n")
+        yield SessionClosed(scope_id="q", name="n", release="confirmed", session_id="arn:n", observed_s=2.0)
+        yield ScenarioStarted(scenario_id="q:0")
+        if order == "cutoff-queued-taken":
+            assert crossed.wait(10.0)
+        raise _bad_line("q")
+
+    class _Sink(CollectSink):
+        def __call__(self, job, event) -> None:
+            super().__call__(job, event)
+            if not isinstance(event, ScenarioStarted):
+                return
+            if order == "cutoff-queued-taken":
+                cross()
+            _wait_reader_done("q")
+            if order == "queued-cutoff-taken":
+                cross()
+
+    res = schedule(_rm([_job("q", timeout_s=2.0)]), lambda _name: _HandleEngine({"q": (handle, gen)}), _Sink(),
+                   opts=ft.opts(max_concurrency=1, heartbeat_interval_s=0.05, grace_period_s=1.0))
+    jr = res.results[0]
+    if order == "queued-taken-cutoff":
+        assert (jr.status, jr.error_type, jr.message) == (Status.ERROR, "engine_error", f"{_BAD_LINE}；{TRUNCATION_CHECK_HINT}")
+    else:
+        assert (jr.status, jr.error_type, jr.message) == (
+            Status.ERROR, "timeout", f"job 超时（预算 2s，已中止）；事件流被截断：{_BAD_LINE}；{TRUNCATION_CHECK_HINT}")
+    assert crossed.is_set()
+    assert [(s.release, s.observed_s) for s in jr.sessions] == [("confirmed", 2.0)]
+    assert handle.graces == [1.0]
+
+
+@pytest.mark.timeout(30)
+def test_legit_events_queued_ahead_of_a_truncation_are_checked_and_reduced_before_it():
+    """坏行之前排着合法事件（调度循环的积压），截止时刻在调度循环取到它们之前越过：事件间检查在第一条积压的事件上落定超时并发停止
+    请求，积压的事件照常归约（step_done 的用量计进 job 级合计），随后取到的截断不改写停止原因，说明在超时那一句之后接截断的事实与核对提示。后台在读到
+    坏行的那一刻落定、记 worker 异常，属 ADR 0034 机制二「事件流截断」小节「方式固有的差别」所列的发现时延，这里只断言前台一侧。"""
+    ft = _FakeTime()
+    handle = _SlowStopHandle(released=True)
+
+    def gen(_job):
+        yield ScopeStarted(scope_id="k")
+        yield ScenarioStarted(scenario_id="k:0")
+        yield StepDone(scenario_id="k:0", step_index=0, status=Status.PASSED, cost=Cost(tokens=7))
+        raise _bad_line("k")
+
+    class _Sink(CollectSink):
+        def __call__(self, job, event) -> None:
+            super().__call__(job, event)
+            if isinstance(event, ScopeStarted):
+                _wait_reader_done("k")  # 其后的两条事件与异常都已排进队列
+                ft.jump(1000.0)
+
+    sink = _Sink()
+    res = schedule(_rm([_job("k", timeout_s=2.0)]), lambda _name: _HandleEngine({"k": (handle, gen)}), sink,
+                   opts=ft.opts(max_concurrency=1, heartbeat_interval_s=0.05, grace_period_s=1.0))
+    jr = res.results[0]
+    assert (jr.status, jr.error_type, jr.message) == (
+        Status.ERROR, "timeout", f"job 超时（预算 2s，已中止）；事件流被截断：{_BAD_LINE}；{TRUNCATION_CHECK_HINT}")
+    assert [e.type for e in sink.events] == ["scope_started", "scenario_started", "step_done"]
+    assert jr.total_tokens == 7  # 积压的 step_done 归约进了 job 级合计
+    # 到点时发出一次；取到截断之后 worker 可能仍在运行，终结之前再发一次
+    assert handle.graces == [1.0, 1.0]
+
+
+class _CountedStopHandle:
+    """记下每次停止请求的宽限：第一次置 first，之后的（终结之前补发的那一次）置 again。停止请求都来自同一个 worker 线程。"""
+
+    def __init__(self) -> None:
+        self.graces: list[float] = []
+        self.first, self.again = threading.Event(), threading.Event()
+
+    def stop(self, grace_period_s: float) -> None:
+        self.graces.append(grace_period_s)
+        (self.first if len(self.graces) == 1 else self.again).set()
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("case", ["truncation-queued", "closed-queued", "truncation-after-close"])
+def test_closing_the_verdict_input_at_the_drain_bound_processes_what_is_already_queued(case):
+    """排空上界到点时调度循环在停止锁里关闭判定输入，关闭那一刻已在队列里的条目照常处理完再终结，之后才到的不进判定与说明（ADR 0034
+    机制二「停止后继续有界消费完整事件流」条）。超时落定、停止请求发出之后，worker 收尾时先发两条事件、再发一条确认停止的
+    session_closed；调度循环停在第一条的回调里，回调越过排空上界、等所需的条目排进队列，回调返回之后取到第二条时关闭。
+    - 截断异常排在队列里，前面是那条 session_closed：会话记为已确认、没有释放提示，说明在超时那一句之后接截断的事实与核对提示；
+    - 队列里只有那条 session_closed（worker 之后挂着）：会话记为已确认、没有释放提示，说明不带截断；
+    - 关闭之后才到（worker 在终结之前补发的停止请求之后才发出 session_closed 与坏行）：两者都不进判定，会话记为未确认、说明带释放
+      提示、不带截断。
+    三种的停止原因都是超时，终结之前都补发一次停止请求。到点即终结、不处理已排队条目的实现在前两种里丢掉会话的确认与截断。"""
+    from gherkai_core.project import DESKTOP_RELEASE_FAILED_HINT
+
+    ft = _FakeTime()
+    handle = _CountedStopHandle()
+    closed_queued = threading.Event()
+
+    def gen(_job):
+        yield SessionOpened(scope_id="z", name="n", origin="created", session_id="arn:n")
+        yield ScopeStarted(scope_id="z", session_id="arn:n")
+        yield ScenarioStarted(scenario_id="z:0")
+        assert handle.first.wait(10.0)  # 收到停止请求之后收尾
+        yield StepStarted(scenario_id="z:0", step_index=0)
+        yield StepDone(scenario_id="z:0", step_index=0, status=Status.PASSED)
+        if case == "truncation-after-close":
+            assert handle.again.wait(10.0)
+        yield SessionClosed(scope_id="z", name="n", release="confirmed", session_id="arn:n", observed_s=1.0)
+        if case == "closed-queued":
+            closed_queued.set()  # reader 线程已把 session_closed 放进队列、回来取下一条
+            assert handle.again.wait(10.0)
+            return
+        raise _bad_line("z")
+
+    class _Sink(CollectSink):
+        def __call__(self, job, event) -> None:
+            super().__call__(job, event)
+            if isinstance(event, ScenarioStarted):
+                ft.jump(1000.0)  # 越过截止时刻：下一次检查落定超时并发停止请求
+            elif isinstance(event, StepStarted):
+                ft.jump(1000.0)  # 越过排空上界（停止请求时刻加宽限 1 秒、再加余量 5 秒）
+                if case == "truncation-queued":
+                    _wait_reader_done("z")
+                elif case == "closed-queued":
+                    assert closed_queued.wait(10.0)
+
+    sink = _Sink()
+    res = schedule(_rm([_job("z", timeout_s=5.0)]), lambda _name: _HandleEngine({"z": (handle, gen)}), sink,
+                   opts=ft.opts(max_concurrency=1, heartbeat_interval_s=0.05, grace_period_s=1.0))
+    jr = res.results[0]
+    timeout_message = "job 超时（预算 5s，已中止）"
+    assert (jr.status, jr.error_type) == (Status.ERROR, "timeout")
+    if case == "truncation-after-close":
+        assert jr.message == f"{timeout_message}；{DESKTOP_RELEASE_FAILED_HINT}；未确认停止的会话：n"
+        assert [s.confirmed for s in jr.sessions] == [False]
+        assert "session_closed" not in [e.type for e in sink.events]
+    else:
+        truncation = f"；事件流被截断：{_BAD_LINE}；{TRUNCATION_CHECK_HINT}" if case == "truncation-queued" else ""
+        assert jr.message == timeout_message + truncation
+        assert [(s.release, s.observed_s) for s in jr.sessions] == [("confirmed", 1.0)]
+        assert [e.type for e in sink.events][-3:] == ["step_started", "step_done", "session_closed"]
+    assert handle.graces == [1.0, 1.0]
+
+
+@pytest.mark.timeout(30)
+def test_closing_the_verdict_input_fixes_its_entries_while_the_reader_keeps_queueing(monkeypatch):
+    """关闭判定输入之后交出的条目在关闭的那一刻定下（ADR 0034 机制二「停止后继续有界消费完整事件流」条）：读事件的一方比调度循环快、
+    调度循环每取一条它都又放进一条时，关闭之后交出的仍只是关闭时已排着的三条，接着交出关闭的哨兵，此后一直是哨兵；关闭之后 reader
+    线程读到的事件与截断都不交出、不抛出。取到队列为空才停的取法会把取的同时放进来的条目一并收下，取的时间也随放的速度变长。"""
+    import queue
+    import types
+
+    import gherkai_core.schedule as sch
+
+    late_limit = 50
+    late: list[str] = []
+
+    class _ReaderOutrunsTakes(queue.Queue):
+        """每取一条之前队尾先多出一条事件（至多 late_limit 条）：reader 线程在调度循环取条目的同时仍在放。"""
+
+        def get(self, block=True, timeout=None):
+            if len(late) < late_limit:
+                late.append(f"late:{len(late)}")
+                self.put(("ev", ScenarioStarted(scenario_id=late[-1])))
+            return super().get(block, timeout)
+
+    monkeypatch.setattr(sch, "_queue", types.SimpleNamespace(Queue=_ReaderOutrunsTakes, Empty=queue.Empty))
+    resume = threading.Event()
+
+    def events():
+        for i in range(3):
+            yield ScenarioStarted(scenario_id=f"q:{i}")
+        assert resume.wait(10.0)
+        yield ScenarioStarted(scenario_id="after-close")
+        raise _bad_line("feed")
+
+    feed = sch._heartbeat_wrap(events(), 0.05, name="gherkai-events-feed")
+    deadline = time.monotonic() + 10.0
+    while feed._queue.qsize() < 3:
+        assert time.monotonic() < deadline, "reader 线程没有放进三条事件"
+        time.sleep(0.005)
+    feed.close_input()
+    resume.set()
+    _wait_reader_done("feed")  # 关闭之后 reader 线程读到的事件与截断都已排进队列
+    taken = []
+    for _ in range(late_limit + 10):
+        item = next(feed)
+        if item is sch._INPUT_CLOSED:
+            break
+        taken.append(item.scenario_id)
+    assert taken == ["q:0", "q:1", "q:2"]
+    assert [next(feed), next(feed)] == [sch._INPUT_CLOSED, sch._INPUT_CLOSED]
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("heartbeat_s", [0, 0.05], ids=["no-reader-thread", "reader-thread"])
+@pytest.mark.parametrize("source", ["fail-fast", "interrupt"])
+def test_a_truncation_after_scope_done_is_a_worker_fault_even_after_a_batch_abort(source, heartbeat_s):
+    """调度循环已处理到 a 的 scope_done（a 正在释放），之后整批中止（fail-fast，或使用方第一次中断），再之后 a 发出一行不合协议的事件：
+    整批中止不落到已处理到 scope_done 的 job 上（不落定、不打断释放），截断是第一个落到它身上的停止决定、截止时刻未过，取 fault——a 是
+    error、engine_error，说明是截断那一句加核对提示（ADR 0034 机制二「终结函数与真值表」stop_reason 条）。按「中止标志已置即取 abort」
+    的取法 a 会被记为 aborted，而停下它的是截断。仍在执行的 c 照常被中止。起不起读线程结果相同。
+    先后由事件固定：c 已在执行之后 a 才交出 scope_done；调度循环处理过 a 的 scope_done 之后才有整批中止；c 收到停止请求（整批中止对每个
+    worker 的落定都已做完）之后 a 才发出坏行。"""
+    a_done, c_started = threading.Event(), threading.Event()
+    a, c = _SlowStopHandle(released=True), _SlowStopHandle(released=True)
+
+    def a_gen(_job):
+        yield ScopeStarted(scope_id="a")
+        assert c_started.wait(10.0)
+        yield from _passing_events("a", "a:0")
+        assert c.stopping.wait(10.0)
+        raise _bad_line("a")
+
+    def c_gen(_job):
+        c_started.set()  # 生成函数开始执行时 c 的句柄已经返回：整批中止看得到它
+        yield ScopeStarted(scope_id="c")
+        c.stopping.wait(10.0)
+
+    scripts = {"a": (a, a_gen), "c": (c, c_gen)}
+    jobs = [_job("a"), _job("c")]
+    opts = dict(max_concurrency=3, heartbeat_interval_s=heartbeat_s, grace_period_s=1.0)
+    if source == "fail-fast":
+        def b_gen(_job):
+            yield ScopeStarted(scope_id="b")
+            assert a_done.wait(10.0)
+            raise WorkerExitError(3, "worker 退出码 3")
+
+        scripts["b"] = (_SlowStopHandle(released=True), b_gen)
+        jobs.append(_job("b"))
+        opts["fail_fast"] = True
+    else:
+        opts.update(interrupt=lambda: 1 if a_done.is_set() else 0, interrupt_poll_s=0.02)
+
+    class _Sink(CollectSink):
+        def __call__(self, job, event) -> None:
+            super().__call__(job, event)
+            if isinstance(event, ScopeDone) and job.scope_id == "a":
+                a_done.set()
+
+    res = schedule(_rm(jobs), lambda _name: _HandleEngine(scripts), _Sink(), opts=ScheduleOpts(**opts))
+    by = {jr.scope_id: jr for jr in res.results}
+    assert (by["a"].status, by["a"].error_type, by["a"].message) == (
+        Status.ERROR, "engine_error", f"{_BAD_LINE}；{TRUNCATION_CHECK_HINT}")
+    assert a.graces == [1.0]  # 整批中止没有停它：唯一的停止请求在调度循环取到截断之后发出
+    abort_message = "fail-fast：其他 job 失败，本 job 被中止" if source == "fail-fast" else "收到中断信号：本 job 被中止"
+    assert (by["c"].status, by["c"].message) == (Status.ABORTED, abort_message)
+
+
+@pytest.mark.timeout(30)
+def test_a_truncation_after_scope_done_and_the_cutoff_follows_the_timeout_settled_when_hurrying():
+    """调度循环处理到 scope_done 之后截止时刻到点：同样落定 timeout 并催收尾（ADR 0034 机制二「内容完整后停止原因不改判」）；worker 收尾
+    时发出一行不合协议的事件，退出码未知、不算内容完整，判定跟随已落定的超时：error、timeout，说明在超时那一句之后接截断的事实与核对
+    提示。同一情形干净退出时仍为 passed（test_deadline_after_scope_done_hurries_exit_but_keeps_verdict）。"""
+    ft = _FakeTime()
+    handle = _SlowStopHandle(released=True)
+
+    def gen(_job):
+        yield ScopeStarted(scope_id="p")
+        yield from _passing_events("p", "p:0")
+        assert handle.stopping.wait(10.0)
+        raise _bad_line("p")
+
+    res = schedule(_rm([_job("p", timeout_s=5.0)]), lambda _name: _HandleEngine({"p": (handle, gen)}), _JumpSink(ft, ScopeDone),
+                   opts=ft.opts(max_concurrency=1, heartbeat_interval_s=0.05, grace_period_s=1.0))
+    jr = res.results[0]
+    assert (jr.status, jr.error_type, jr.message) == (
+        Status.ERROR, "timeout", f"job 超时（预算 5s，已中止）；事件流被截断：{_BAD_LINE}；{TRUNCATION_CHECK_HINT}")
+    assert handle.graces == [1.0, 1.0]  # 催收尾的那一次；取到截断之后终结之前再发一次
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("kill", ["sigkill", "half-line"])
+def test_a_forced_stop_settles_the_abort_of_a_releasing_job_before_the_zero_grace_stop(monkeypatch, kill):
+    """使用方连按两次中断时 a 已处理到 scope_done、正在释放：第一次中断（整批中止）不落到它上面；再次中断的强制停止先在它的停止锁里
+    落定中止、再发零宽限的停止（ADR 0034 机制二「终结函数与真值表」stop_reason 条）。强杀之后 worker 以 -9 退出，或强杀截出半行（一行
+    不合协议的事件），判定都跟随这次落定：aborted，说明是中断那一句，截出半行的另接截断的事实与核对提示。不先落定的实现在截出半行时
+    按「已处理到 scope_done 的 job 被截断」记成 error，同一次操作两种结果。"""
+    import gherkai_core.schedule as sch
+
+    captured = {}
+    orig = sch._Worker.__init__
+
+    def spy(self, *a, **kw):
+        orig(self, *a, **kw)
+        captured["w"] = self
+
+    monkeypatch.setattr(sch._Worker, "__init__", spy)
+    a_done, forced = threading.Event(), threading.Event()
+    graces: list[float] = []
+    reason_at_force: list[str] = []
+
+    class _Handle:
+        def stop(self, grace_period_s: float) -> None:
+            graces.append(grace_period_s)
+            if grace_period_s == 0.0 and not forced.is_set():
+                reason_at_force.append(captured["w"]._stop_reason)  # 零宽限的停止发出时这个 job 的停止原因
+                forced.set()
+
+    def gen(_job):
+        yield ScopeStarted(scope_id="a")
+        yield from _passing_events("a", "a:0")
+        assert forced.wait(10.0)
+        if kill == "sigkill":
+            raise WorkerExitError(-9, "worker 被强杀")
+        raise _bad_line("a")
+
+    class _Sink(CollectSink):
+        def __call__(self, job, event) -> None:
+            super().__call__(job, event)
+            if isinstance(event, ScopeDone):
+                a_done.set()
+
+    levels: list[int] = []
+    res = schedule(_rm([_job("a")]), lambda _name: _HandleEngine({"a": (_Handle(), gen)}), _Sink(),
+                   opts=ScheduleOpts(max_concurrency=1, heartbeat_interval_s=0.05, grace_period_s=1.0, interrupt_poll_s=0.02,
+                                     interrupt=lambda: 2 if a_done.is_set() else 0, on_interrupt=levels.append))
+    jr = res.results[0]
+    assert levels == [1, 2] and reason_at_force == ["abort"]
+    truncation = "" if kill == "sigkill" else f"；事件流被截断：{_BAD_LINE}；{TRUNCATION_CHECK_HINT}"
+    assert (jr.status, jr.error_type, jr.message) == (Status.ABORTED, None, "收到中断信号：本 job 被中止" + truncation)
+    # 第一次中断没有停它；截出半行时终结之前补发的那一次同样是零宽限
+    assert graces == ([0.0] if kill == "sigkill" else [0.0, 0.0])
+
+
+@pytest.mark.parametrize("heartbeat_s", [0, 0.05], ids=["no-reader-thread", "reader-thread"])
+def test_a_progress_sink_failure_after_the_timeout_keeps_the_timeout_and_adds_the_truncation(heartbeat_s):
+    """调度循环落定超时之后进度回调（sink）抛错：截断发生在超时之后，停止原因仍是超时，说明在超时那一句之后接截断的事实（「worker 异常：」
+    加原错误）与核对提示。截断在先的一种见 test_a_progress_sink_failure_is_a_truncation_with_the_check_hint。起不起读线程结果相同。"""
+    ft = _FakeTime()
+
+    class _Sink(CollectSink):
+        def __call__(self, job, event) -> None:
+            if isinstance(event, ScenarioStarted):
+                raise RuntimeError("进度显示出错")
+            super().__call__(job, event)
+            if isinstance(event, ScopeStarted):
+                ft.jump(1000.0)  # 下一条事件的检查落定超时，之后它的进度回调才抛错
+
+    engine = FakeEngine({"x": [ScopeStarted(scope_id="x"), ScenarioStarted(scenario_id="x:0")]}, tail_after_stop={"x": []})
+    res = schedule(_rm([_job("x", timeout_s=5.0)]), FakeResolver(engine), _Sink(),
+                   opts=ft.opts(max_concurrency=1, heartbeat_interval_s=heartbeat_s, grace_period_s=1.0))
+    jr = res.results[0]
+    assert (jr.status, jr.error_type, jr.message) == (
+        Status.ERROR, "timeout", f"job 超时（预算 5s，已中止）；事件流被截断：worker 异常：进度显示出错；{TRUNCATION_CHECK_HINT}")
+    assert engine.handles["x"].stopped
+
+
 def test_hang_after_hurry_exit_is_timeout_like_stateless_path():
-    """内容完整后催停、worker 却卡死不退出：排空上界到点按「退出码未知」回判——deadline 已过记 timeout，与无状态路径的 timed_out 记录一致。"""
+    """内容完整后催停、worker 却卡死不退出：排空上界到点、退出码未知，不算内容完整，判定跟随催停时落定的 timeout，与无状态路径的
+    timed_out 记录一致。"""
     scope = "p"
     events = _passing_events(scope, "p:0")
     # 处理完 scope_done 后越过截止时刻（下一次心跳检查即催收尾）；停止请求之后单调时钟每读前进 1 秒，排空上界几次心跳内到点
@@ -1561,8 +1952,8 @@ class _StopWindowTime(_FakeTime):
     (30.0, True),  # 排空上界为请求后 35 秒，20 秒处的 EOF 在它之内
 ])
 def test_grace_sets_drain_window_for_eof_after_hurry_exit(grace, eof_in_bound):
-    """内容完整后 deadline 才到（催收尾）、EOF 在停止请求后 20 秒到达：在排空上界之内即干净退出、判 PASSED；在上界之外则退出信息
-    未知、内容完整被回落，按首次仲裁判 ERROR timeout。"""
+    """内容完整后 deadline 才到（落定 timeout 并催收尾）、EOF 在停止请求后 20 秒到达：在排空上界之内即干净退出、判 PASSED；在上界
+    之外则关闭判定输入时 EOF 还不在队列里，退出码未知、不算内容完整，判定跟随催收尾时落定的 ERROR timeout。"""
     scope = "p"
     clock = _StopWindowTime(window=20.0)
     engine = FakeEngine({scope: _passing_events(scope, "p:0")}, tail_after_stop={scope: []}, tail_delay_s=0.2,
@@ -1659,8 +2050,10 @@ def test_exit_code_after_stop_request_is_not_followed_by_another_stop():
 @pytest.mark.parametrize("exit_kind", ["sigkill", "network", "exception"])
 @pytest.mark.parametrize("trigger", ["deadline", "abort"])
 def test_non_clean_exit_after_complete_content_is_re_arbitrated(exit_kind, trigger):
-    """内容完整（scope_done 已到）之后 worker 非干净退出（SIGKILL 负码 / 80 / 普通异常）：不算内容完整，按首次仲裁回判——
-    deadline 已过记 timeout、已被 fail-fast 中止记 ABORTED，而不是 engine_error / network_error。"""
+    """调度循环已处理到 scope_done 之后 worker 非干净退出（SIGKILL 负码 / 80 / 普通异常）：不算内容完整。截止时刻已过的按首次仲裁
+    记 timeout；中止标志已置而截止时刻未过的照它的退出判（与没有中止时相同），因为整批中止不落到已处理到 scope_done 的 job 上（ADR 0034
+    机制二「终结函数与真值表」stop_reason 条）。改期望的原因：中止一组原先记 ABORTED，那正是该条列为被拒的取法——停下它的是它自己的
+    退出，不是中止。"""
     import gherkai_core.schedule as sch
     from gherkai_core.errors import WorkerExitError
 
@@ -1702,14 +2095,23 @@ def test_non_clean_exit_after_complete_content_is_re_arbitrated(exit_kind, trigg
     finally:
         sch._Worker.__init__ = orig
     jr = res.results[0]
-    expected = (Status.ERROR, "timeout") if trigger == "deadline" else (Status.ABORTED, None)
-    assert (jr.status, jr.error_type) == expected, jr.message
+    if trigger == "deadline":
+        assert (jr.status, jr.error_type) == (Status.ERROR, "timeout"), jr.message
+        return
+    expected = {
+        "sigkill": (Status.ERROR, "engine_error", "worker 非正常退出（退出码 -9；事件流里没有失败原因——详见 worker 日志）"),
+        "network": (Status.ERROR, "network_error", "worker 建连失败（网络/SSL 瞬时故障），退出码 80"),
+        "exception": (Status.ERROR, "engine_error", f"worker 异常：崩；{TRUNCATION_CHECK_HINT}"),
+    }[exit_kind]
+    assert (jr.status, jr.error_type, jr.message) == expected
 
 
 @pytest.mark.parametrize("trigger", ["deadline", "abort"])
 def test_synthesized_details_survive_sync_path_timeout_and_abort(trigger):
-    """合成明细与判定分开（ADR 0034 机制二）：scope 级 error 合成 SKIPPED 之后 worker 非零退出且已过 deadline / 已被 fail-fast 中止，
-    同步路径判 timeout / ABORTED，合成的明细原样保留在 JobResult 里。"""
+    """合成明细与判定分开（ADR 0034 机制二）：scope 级 error 合成 SKIPPED 之后 worker 非零退出。已过 deadline 的同步路径判 timeout；
+    中止标志已置而截止时刻未过的照退出判：worker 先报的那一句保留、接退出的说明，开过而没有确认停止的会话使归因为 release_failed
+    （整批中止不落到已处理到 scope_done 的 job 上，ADR 0034 机制二「终结函数与真值表」stop_reason 条；改期望的原因同
+    test_non_clean_exit_after_complete_content_is_re_arbitrated）。两种情形合成的明细都原样保留在 JobResult 里。"""
     import gherkai_core.schedule as sch
     from gherkai_core.errors import WorkerExitError
     from gherkai_core.model import SessionOpened
@@ -1749,8 +2151,11 @@ def test_synthesized_details_survive_sync_path_timeout_and_abort(trigger):
     finally:
         sch._Worker.__init__ = orig
     jr = res.results[0]
-    expected = (Status.ERROR, "timeout") if trigger == "deadline" else (Status.ABORTED, None)
-    assert (jr.status, jr.error_type) == expected, jr.message
+    if trigger == "deadline":
+        assert (jr.status, jr.error_type) == (Status.ERROR, "timeout"), jr.message
+    else:
+        assert (jr.status, jr.error_type) == (Status.ERROR, "release_failed"), jr.message
+        assert jr.message.startswith("没拿到设备；worker 随后非正常退出（退出码 1）；")
     assert [sr.status for sr in jr.scenarios] == [Status.SKIPPED, Status.SKIPPED]
     assert all(st.status == Status.SKIPPED and not st.shortcircuited for sr in jr.scenarios for st in sr.steps)
 

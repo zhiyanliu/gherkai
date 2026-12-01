@@ -32,9 +32,12 @@ job 间并行（maxConcurrency 上限）、失败隔离（默认）/ fail-fast�
 墙钟是否已过本 job 的截止时刻、abort_flag 是否已置位，命中则按首次仲裁落定停止原因并 handle.stop(grace) 让 worker 退出。注入两个时钟使这些
 路径可确定性单测。
 注：worker 完全静默（卡在单次操作内、不吐事件）时，靠 _heartbeat_wrap（后台 reader 线程 + queue 超时，
-ADR 0028）周期性 yield `_HEARTBEAT` 让本循环醒来查超时——否则裸 for-event 阻塞在读上、超时永不触发
+ADR 0028）周期性交出 `_HEARTBEAT` 让本循环醒来查超时——否则裸 for-event 阻塞在读上、超时永不触发
 （曾致 300s 超时拖到 ~620s 才被外层杀）。心跳在 schedule 层做一次、对所有 adapter 通用，端口保持纯
-`Iterator[Event]`（不渗实现细节，ADR 0026）。心跳不归约、跳过即可。
+`Iterator[Event]`（不渗实现细节，ADR 0026）。心跳不归约、跳过即可。reader 线程只搬事件、不作停止决定：读到事件流截断时把异常排进
+队列，停止原因由调度循环取到它的那一刻落定（ADR 0034 机制二「事件流截断」小节「停止原因由在现场作决定的一方当场记下」条）。
+停止请求发出之后，调度循环消费到排空上界为止；到点时关闭这个 job 的判定输入，把那一刻已在队列里的条目处理完再终结（同一机制二
+「停止后继续有界消费完整事件流」条）。
 """
 from __future__ import annotations
 
@@ -81,12 +84,102 @@ class _Heartbeat:
 _HEARTBEAT = _Heartbeat()
 
 
-def _heartbeat_wrap(events, poll_interval_s):
-    """把 adapter 的纯 `Iterator[Event]` 包成「事件 + 静默心跳」流（ADR 0026/0028）。
+class _InputClosed:
+    """判定输入已经关闭、关闭时已在队列里的条目都已交出的哨兵（schedule 私有）：事件循环见到它即停止消费，这个 job 的事件流没有正常
+    结束，退出信息按未知处理（ADR 0034 机制二「停止后继续有界消费完整事件流」条）。与 `_Heartbeat` 一样不是领域事件。"""
 
-    单线程无法在 `next(events)` 阻塞于管道读时被定时器唤醒，故把内层迭代搬到一个**后台 reader 线程**：
-    它 `for ev in events: q.put(ev)`，把事件（及内层抛出的异常）塞进队列；本生成器主侧 `q.get(timeout)`——
-    超时没拿到（worker 静默卡死）就 yield `_HEARTBEAT`，拿到事件就 yield 事件，拿到异常就 raise（透传给
+
+_INPUT_CLOSED = _InputClosed()
+
+# 关闭判定输入时放进队列的标记（见 `_HeartbeatFeed.close_input`）：按对象本身认出，与 reader 线程放进的条目不会混同
+_CLOSE_MARK = object()
+
+
+class _HeartbeatFeed:
+    """`_heartbeat_wrap` 交出的事件源：迭代得到 adapter 的事件、静默心跳 `_HEARTBEAT`，事件流里的异常在取到它时抛出，事件流正常结束
+    时迭代结束。只有这个 job 的调度循环一个消费者。
+
+    关闭判定输入（`close_input`）之后不再等待新的条目：迭代依次交出关闭那一刻已在队列里的条目（事件照常交出、异常照常抛出、正常结束
+    照常结束迭代），交完仍没有结束的交出 `_INPUT_CLOSED`，此后每次迭代都交出它。关闭之后 reader 线程才放进队列的条目不再交出，不进
+    这个 job 的判定与说明。不起 reader 线程时（心跳间隔不大于 0）没有队列，关闭之后直接交出 `_INPUT_CLOSED`。
+
+    关闭的那一刻由放进队列的关闭标记定下：队列先进先出，排在标记前面的是关闭时已在队列里的条目，后面的是关闭之后才放进来的。关闭只是
+    一次入队，所用的时间与持锁的时间不随 reader 线程放条目的速度变长；把排在前面的条目逐条取出时，reader 线程同时放进来的都排在标记
+    后面，不会混进要交出的条目里。"""
+
+    def __init__(self, events, poll_interval_s: float, *, name: str) -> None:
+        self._poll = poll_interval_s
+        self._closed = False  # 判定输入已关闭（关闭标记已放进队列）
+        self._drained = False  # 关闭标记已取到：关闭时已在队列里的条目都已交出
+        if poll_interval_s <= 0:
+            self._direct = iter(events)
+            self._queue: _queue.Queue | None = None
+            return
+        self._direct = None
+        self._queue = _queue.Queue()
+        # 主侧不再拉取（排空上界到点、或事件流出异常之后）时 reader 线程仍可能阻塞在 next(events) 上，靠 schedule 已调的 handle.stop()
+        # 让 adapter 侧终止事件流解除阻塞（子进程 adapter：SIGTERM→worker 退出→管道 EOF）。daemon 线程不挡进程退出；这里不 join
+        # （停止尚未生效时不阻塞 schedule）。engine 无关（ADR 0026）。
+        threading.Thread(target=self._read, args=(events,), name=name, daemon=True).start()
+
+    def _read(self, events) -> None:
+        """reader 线程：只搬运，不读任何一个时钟、不作停止决定（ADR 0028「静默 worker 超时根治」条）。"""
+        assert self._queue is not None
+        try:
+            for ev in events:
+                self._queue.put(("ev", ev))
+        except BaseException as e:  # noqa: BLE001  内层任何异常（含 WorkerNetworkError 与事件流截断）排进队列，由主侧取到时抛出
+            self._queue.put(("exc", e))
+            return
+        self._queue.put(("done", None))
+
+    def __iter__(self) -> "_HeartbeatFeed":
+        return self
+
+    def __next__(self):
+        if self._drained or (self._closed and self._queue is None):
+            return _INPUT_CLOSED
+        if self._queue is None:
+            return next(self._direct)
+        if self._closed:
+            item = self._queue.get_nowait()  # 关闭标记还在队列里，排在它前面的条目都已到达：取出不等待
+        else:
+            try:
+                item = self._queue.get(timeout=self._poll)
+            except _queue.Empty:
+                return _HEARTBEAT  # 静默：让 _run_once 醒来查 deadline/abort（ADR 0028）
+        if item is _CLOSE_MARK:
+            self._drained = True
+            return _INPUT_CLOSED
+        return self._deliver(item)
+
+    @staticmethod
+    def _deliver(item: tuple[str, object]):
+        kind, payload = item
+        if kind == "ev":
+            return payload
+        if kind == "exc":
+            raise payload  # 透传内层异常（schedule 的 except WorkerExitError/Exception 据此分类）
+        # done：内层正常迭代完（adapter 的事件流自然终止，engine 无关，ADR 0026）——子进程 adapter 是管道 EOF 之后无条件 proc.wait()
+        # 读到 returncode 0（ADR 0024「事件流结束信号」条：内容完整与进程终止两件都要）；非零退出码（含被信号强杀的负码）经
+        # wire.raise_for_worker_exit 走上面的 exc 分支、只有 exit==0 落在这里。
+        raise StopIteration
+
+    def close_input(self) -> None:
+        """关闭判定输入：在队列末尾放进关闭标记，此后只交出排在它前面的条目（见类文档串）。条目的数量在放进标记的这一刻定下，交出它们
+        不等 worker。只由调度循环调用，重复调用不再放标记。"""
+        if self._closed:
+            return
+        self._closed = True
+        if self._queue is not None:
+            self._queue.put(_CLOSE_MARK)
+
+
+def _heartbeat_wrap(events, poll_interval_s: float, *, name: str) -> _HeartbeatFeed:
+    """把 adapter 的纯 `Iterator[Event]` 包成「事件 + 静默心跳」的事件源（ADR 0026/0028），name 是 reader 线程的名字。
+
+    单线程无法在 `next(events)` 阻塞于管道读时被定时器唤醒，故把内层迭代搬到一个**后台 reader 线程**：它把事件（及内层抛出的异常）
+    放进队列；主侧 `q.get(timeout)`——超时没拿到（worker 静默卡死）就交出 `_HEARTBEAT`，拿到事件就交出事件，拿到异常就抛出（透传给
     schedule 的 except，保 WorkerExitError（含子类 WorkerNetworkError）/EventStreamFailed 与其余异常的分类不变）。
 
     **为何在 schedule 层做一次、而非每个 worker/adapter**：心跳是「超时消费方（schedule 持有 deadline）对任何
@@ -95,43 +188,9 @@ def _heartbeat_wrap(events, poll_interval_s):
     时钟读取序列不变（reader 线程只搬事件、绝不读任何一个时钟）。
 
     poll_interval_s<=0 时退化为直接转发内层（不起线程）。心跳不只服务超时：fail-fast 的中止与停止后的排空上界
-    （ADR 0034「停止后继续有界消费」）同样要靠心跳醒来检查。
+    （ADR 0034「停止后继续有界消费」）同样要靠心跳醒来检查。排空上界到点时调度循环经 `_HeartbeatFeed.close_input` 关闭判定输入。
     """
-    if poll_interval_s <= 0:
-        yield from events
-        return
-
-    q: _queue.Queue = _queue.Queue()
-
-    def _reader():
-        try:
-            for ev in events:
-                q.put(("ev", ev))
-        except BaseException as e:  # noqa: BLE001  内层任何异常（含 WorkerNetworkError）透传给主侧重抛
-            q.put(("exc", e))
-            return
-        q.put(("done", None))
-
-    t = threading.Thread(target=_reader, daemon=True)
-    t.start()
-    # 主侧不再拉取（schedule 主动 stop/超时后放弃本生成器）：reader 线程仍可能阻塞在 next(events) 上，
-    # 靠 schedule 已调的 handle.stop() 让 adapter 侧终止事件流解除其阻塞（子进程 adapter：SIGTERM→worker 退出→
-    # 管道 EOF）。daemon 线程不挡进程退出；这里不 join（避免在 stop 尚未生效时阻塞 schedule），与既有「放弃 generator」
-    # 语义一致。engine 无关（ADR 0026）。
-    while True:
-        try:
-            kind, payload = q.get(timeout=poll_interval_s)
-        except _queue.Empty:
-            yield _HEARTBEAT  # 静默：让 _run_once 醒来查 deadline/abort（ADR 0028）
-            continue
-        if kind == "ev":
-            yield payload
-        elif kind == "exc":
-            raise payload  # 透传内层异常（schedule 的 except WorkerExitError/Exception 据此分类）
-        else:  # done：内层正常迭代完（adapter 的事件流自然终止，engine 无关，ADR 0026）——
-               # 子进程 adapter 是管道 EOF 之后无条件 proc.wait() 读到 returncode 0（ADR 0024「事件流结束信号」条：内容完整与进程终止
-               # 两件都要）；非零退出码（含被信号强杀的负码）经 wire.raise_for_worker_exit 走上面的 exc 分支、唯 exit==0 落此 done。
-            return
+    return _HeartbeatFeed(events, poll_interval_s, name=name)
 
 
 # 停止后继续消费事件流的排空上界余量（秒）：发出停止请求后最多再等停止宽限 grace_period_s 加这段余量（从请求时刻起算，stop() 自身的
@@ -326,17 +385,18 @@ class _Worker:
         # 交出：事件属于读到它的这个 worker 的 job，不看事件体里的 scopeId（ADR 0030 决定一「回调的形态」小节）。
         self.on_event = on_event
         self.handle = None  # 暴露给 _stop_all / _force_all：run 中止时外部可停本 worker
-        # stop_reason 首次仲裁（ADR 0034 机制二）：第一次对本 job 作出停止决定的那一刻落定，之后任何分支只读不改。
-        # 规则只有一条：那一刻墙钟已过本 job 的截止时刻就取 timeout（即使 abort_flag 也已置位），否则 abort_flag 已置位的取 abort；
-        # 两者都不成立的停止决定只来自事件流出异常（事件写不进事件库、事件行解析不出等），取 fault（见 `decide_stop`）。
-        # 内容完整（scope_done 已到且干净退出）后不再仲裁：判定已成，停止原因不改写它（ADR 0034 机制二「内容完整后不再仲裁」）。
+        # stop_reason 首次仲裁（ADR 0034 机制二「终结函数与真值表」stop_reason 条）：第一次对本 job 作出停止决定的那一刻落定，之后
+        # 任何分支只读不改。取值次序见 `_settle`。内容完整之后停止原因不改判，由终结函数保证，这里照常落定（ADR 0034 机制二「内容完整
+        # 后停止原因不改判」）。
         self._stop_reason = "none"
         self._stop_lock = threading.Lock()
         # 本 job 的截止时刻与起作用的一方（认领时算出，跨重试共享，ADR 0054 决策二第 2 条）；None 只表示本 job 尚未认领
         self._cutoff: JobCutoff | None = None
         self._cutoff_reached = False  # 已有一次检查观察到墙钟过了本 job 的截止时刻：一经记下不撤销（见 _past_cutoff）
         self._finished = False  # 已返回的 worker 不再被 _stop_all 改写
-        self._content_complete = False  # 已收到 scope_done（非零退出时回落为 False）：decide_stop 对它不再落定
+        # 这一次尝试里调度循环已处理到 scope_done（调度循环的视图，读事件的一方读到而调度循环还没有处理到的不算）：这一次尝试里只增
+        # 不减。整批中止不落到这样的 job 上（见 `decide_batch_stop`、`_settle` 的 abort_applies）；它的内容是否完整只由终结函数判断
+        self._scope_done_seen = False
         # 首次向 worker 发停止请求的时刻（单调时钟）；排空上界从这里起算，stop() 自身的阻塞计入其中
         self._stop_requested_at: float | None = None
 
@@ -348,44 +408,56 @@ class _Worker:
             self._cutoff_reached = True
         return self._cutoff_reached
 
-    def decide_stop(self, *, stop: bool = True, stream_failed: bool = False) -> str:
-        """对本 job 落定停止原因并（首次）向 worker 发停止请求；已落定、已返回或内容已完整的直接返回现值。事件循环、异常分支与
-        schedule._stop_all 都只经此一处落定，不各自判断。stop=False 只落定不发请求（_stop_all 先对全部 worker 落定、再并行发停止
-        请求：停止请求会阻塞到 worker 退出或宽限到点，边落定边停会把后一个 worker 的仲裁推到它的截止时刻之后）。
+    def _settle(self, *, abort_applies: bool, stream_failed: bool = False) -> bool:
+        """首次仲裁（ADR 0034 机制二「终结函数与真值表」stop_reason 条），调用方持有 _stop_lock。worker 已返回或此前已落定的不改，
+        返回 False；否则按序落定并返回 True：这一刻已过截止时刻取 timeout（整批中止标志也已置时同样）；中止标志已置、且中止落到这个
+        job 上（abort_applies）取 abort；事件流截断（stream_failed）取 fault。三者都不成立即调用方违背了调用条件。第一次落定时记下停止
+        请求时刻，排空上界从这里起算。
 
-        stream_failed：事件流出异常而决定停掉 worker（事件写不进事件库、事件行解析不出等，ADR 0042 决策七第 1 条）。这一刻同样是首次
-        停止决定（ADR 0034 机制二）：退出信息未知、不算内容完整，scope_done 已到也一样（这两种情形下后台的退出记录同样是退出码
-        未知，投影经终结函数得出同一个判定）；此前已落定的不改，否则按同一条规则落定——已过截止时刻的取 timeout，中止标志已置位的取
-        abort，都不成立的取 fault（已决定停止、原因不是超时也不是中止，终结函数按退出码未知那一行判）。落定之后，全体停止（_stop_all）
-        与宽限期间跨过截止时刻都不改写它。其余调用方只在已过截止时刻或中止标志已置位时调用，到不了 fault。"""
+        abort_applies 是中止是否落到这个 job 上，由调用方按来源给出：中止标志（整批中止、事件间检查、终结之前的检查、截断时的仲裁）只
+        落到调度循环还没有处理到 scope_done 的 job，已处理到的不打断它的释放；再次中断的强制停止落到每个还没有结束的 worker，含内容已
+        完整、正在释放的 job。"""
+        if self._finished or self._stop_reason != "none":
+            return False
+        if self._past_cutoff():
+            self._stop_reason = "timeout"
+        elif abort_applies and self.abort_flag.is_set():
+            self._stop_reason = "abort"
+        else:
+            assert stream_failed, "停止决定既没有越过截止时刻，也没有落到这个 job 的中止"
+            self._stop_reason = "fault"
+        if self._stop_requested_at is None:
+            self._stop_requested_at = self.opts.clock()
+        return True
+
+    def decide_stop(self, *, stop: bool = True, stream_failed: bool = False) -> str:
+        """对本 job 落定停止原因（`_settle`），这一次落定时向 worker 发停止请求；返回落定的值。中止只落到调度循环还没有处理到
+        scope_done 的 job。stop=False 只落定不发请求（调用方另行发出，或 worker 已经退出）。
+
+        stream_failed：事件流截断而决定停掉 worker（事件写不进事件库、worker 发出的事件不合协议、调度循环消费事件时遇到产品自身的缺陷，
+        ADR 0042 决策七第 1 条）。这一刻同样是首次停止决定：此前已落定的不改；否则已过截止时刻的取 timeout，整批中止会落到这个 job 上的
+        取 abort，都不是的取 fault（已处理到 scope_done、截止时刻未过的 job 在整批中止之后被截断，同样取 fault）。落定之后，整批中止与
+        宽限期间跨过截止时刻都不改写它。其余调用方只在已过截止时刻、或中止落到这个 job 上时调用，到不了 fault。"""
         with self._stop_lock:
-            if stream_failed:
-                self._content_complete = False  # 退出信息未知不算内容完整（ADR 0034 机制二「进程终止优先于内容完整」）
-            if self._finished or self._content_complete:
-                return self._stop_reason
-            first = self._stop_reason == "none"
-            if first:
-                if self._past_cutoff():
-                    self._stop_reason = "timeout"
-                elif self.abort_flag.is_set():
-                    self._stop_reason = "abort"
-                else:
-                    assert stream_failed, "停止决定既没有越过截止时刻，也没有中止来源"
-                    self._stop_reason = "fault"
-                self._stop_requested_at = self.opts.clock()
+            first = self._settle(abort_applies=not self._scope_done_seen, stream_failed=stream_failed)
         if first and stop:
             self._stop()
         return self._stop_reason
 
     def hurry_exit(self) -> None:
-        """内容已完整而截止时刻已过：只催 worker 收尾（发停止请求，排空上界从此刻起算），不落定停止原因——判定已成，
-        收尾拖过预算只该让它有界，不该改写判定（ADR 0034 机制二「内容完整后不再仲裁」）。"""
+        """内容已完整（调度循环已处理到 scope_done）而截止时刻已过：同样落定 timeout，并催 worker 收尾（发停止请求，排空上界从这一刻
+        起算）。终结函数对干净退出且有 scope_done 的 job 不拿它改判（判定已成，收尾拖过预算只该让它有界）；worker 之后非零退出、
+        退出码未知或事件流被截断的，判定跟随这次落定（ADR 0034 机制二「内容完整后停止原因不改判」）。"""
+        self.decide_stop()
+
+    def decide_batch_stop(self) -> bool:
+        """整批中止（schedule._stop_all）对本 job 的首次仲裁：句柄还没有返回的不在此列（句柄返回之后的那次检查按中止标志落定），
+        调度循环已处理到 scope_done 的不落定、不打断它的释放（截止时刻已过也一样，到点由事件间检查落定）。返回这一次是否落定，落定的由
+        调用方发停止请求（先全部落定、再并行发出，见 _stop_all）。"""
         with self._stop_lock:
-            first = self._stop_requested_at is None
-            if first:
-                self._stop_requested_at = self.opts.clock()
-        if first:
-            self._stop()
+            if self.handle is None or self._scope_done_seen:
+                return False
+            return self._settle(abort_applies=True)
 
     def _abort_cause(self) -> AbortCause:
         """交给终结函数的中止来源。停止原因只在中止标志已登记来源之后才会落定为 abort（截止时刻已过的落定为 timeout，见
@@ -476,9 +548,11 @@ class _Worker:
         判定与归因只由终结函数给出（ADR 0034 机制二）：本方法只准备输入——stop_reason（首次仲裁落定）、超时时起作用的是哪个截止时刻、
         退出信息（EOF 为 0 / WorkerExitError 取其退出码 / 其它异常为未知）、scope_done 事实、scenario 判定集、会话记录。
         作出停止决定后**不立即返回**：先把触发决定的那条事件照常处理，再继续消费直到 EOF、退出异常或排空上界
-        （停止请求时刻加 grace 再加余量），停止后到达的 session_closed 才能被归约、未确认集才算得对。
+        （停止请求时刻加 grace 再加余量），停止后到达的 session_closed 才能被归约、未确认集才算得对。排空上界到点时在停止锁里关闭判定
+        输入，关闭那一刻已在队列里的条目（含排在其中的截断异常）照常处理完再终结，之后才到的不进判定与说明。
         终结前只在事件流没有正常结束（排空上界到点、或普通异常）时补发停止请求：已到 EOF 或已拿到退出码说明 worker 已经退出。
-        收到 scope_done 之后不再作停止决定（判定已成）：截止时刻到点只催 worker 收尾并设排空上界，fail-fast 不打断它的释放。
+        处理到 scope_done 之后，截止时刻到点照常落定 timeout 并催 worker 收尾（`hurry_exit`），整批中止不打断它的释放；内容完整的干净
+        退出不因此改判，由终结函数保证。
         """
         job = self.job
         result = JobResult(job=job, status=Status.PASSED)
@@ -493,6 +567,7 @@ class _Worker:
         with self._stop_lock:
             self._stop_reason = "none"
             self._stop_requested_at = None
+            self._scope_done_seen = False
             self.handle = None
 
         if previous is not None:
@@ -542,8 +617,9 @@ class _Worker:
         clock = self.opts.clock
         # 包心跳（ADR 0028）：worker 静默卡死时让下面的事件循环能周期性醒来查截止时刻 / abort / 排空上界，
         # 而非永久阻塞在 next(raw_events) 的管道读上。
-        events = _heartbeat_wrap(raw_events, self.opts.heartbeat_interval_s)
+        feed = _heartbeat_wrap(raw_events, self.opts.heartbeat_interval_s, name=f"gherkai-events-{job.scope_id}")
         drain_deadline: float | None = None  # 停止请求后的排空上界（请求时刻加 grace 加余量，见 DRAIN_MARGIN_S）
+        input_closed = False  # 排空上界到点、判定输入已关闭：之后只处理关闭时已在队列里的条目
         exited = False
         exit_code: int | None = None
         exit_reason: str | None = None
@@ -554,10 +630,17 @@ class _Worker:
         observer_error: BaseException | None = None  # on_event（实时落库）抛出的异常：不是 worker 的问题，下面原样重抛
 
         try:
-            for event in events:
-                # 排空上界（只对**之前**发出的停止请求生效）：到点就不再等 worker 的收尾事件，退出信息按未知处理
-                if drain_deadline is not None and clock() > drain_deadline:
-                    break
+            for event in feed:
+                if isinstance(event, _InputClosed):
+                    break  # 关闭时已在队列里的条目都已处理完而事件流没有结束（worker 可能仍在运行）：退出信息按未知处理
+                if not input_closed and drain_deadline is not None and clock() > drain_deadline:
+                    # 排空上界到点（只对**之前**发出的停止请求生效）：不再等 worker 的收尾事件，在这个 job 的停止锁里关闭判定输入。
+                    # 手上这一条与关闭那一刻已在队列里的条目（含排在其中的截断异常）照常处理完再终结，之后才到的不进这个 job 的判定与
+                    # 说明（ADR 0034 机制二「停止后继续有界消费完整事件流」条）。截止的是关闭的那一刻：调度循环正在处理上一条时，关闭
+                    # 晚于到点
+                    with self._stop_lock:
+                        feed.close_input()
+                    input_closed = True
                 if self._stop_requested_at is None:
                     cutoff_passed = self._past_cutoff()
                     if scope_done is None:
@@ -566,8 +649,8 @@ class _Worker:
                         if cutoff_passed or self.abort_flag.is_set():
                             self.decide_stop()
                     elif cutoff_passed:
-                        # 内容已完整：判定已成、不再仲裁停止原因；截止时刻到点只催收尾并设排空上界，免得卡住的收尾拖住整个 run。
-                        # fail-fast 的中止不打断它的释放阶段（ADR 0034 机制二「内容完整后不再仲裁」）。
+                        # 内容已完整：截止时刻到点同样落定 timeout，并催收尾、设排空上界，免得卡住的收尾拖住整个 run；终结函数对干净
+                        # 退出不拿它改判。整批中止不打断它的释放阶段（ADR 0034 机制二「内容完整后停止原因不改判」）。
                         self.hurry_exit()
                 if self._stop_requested_at is not None and drain_deadline is None:
                     drain_deadline = self._stop_requested_at + self.opts.grace_period_s + DRAIN_MARGIN_S
@@ -588,7 +671,7 @@ class _Worker:
                 if isinstance(event, ScopeDone):
                     scope_done = event  # 内容完整信号（ADR 0024/0026）；带 status=error 即 scope 级判定（ADR 0051 决策 4）
                     with self._stop_lock:
-                        self._content_complete = True  # 此后 _stop_all 的 decide_stop 对本 job 不再落定（判定已成）
+                        self._scope_done_seen = True  # 此后整批中止对本 job 不落定、不打断它的释放（见 decide_batch_stop）
                 self._emit(event)
                 if self.on_event is not None:
                     try:
@@ -613,30 +696,30 @@ class _Worker:
             exited, exit_code, exit_reason = True, None, reason
             truncation = reason
             stop_needed = True
-            # 决定停掉 worker 的这一刻就是这个 job 的首次停止决定（ADR 0034 机制二）：当场落定，截止时刻与这一刻比较。下面的停止请求
-            # 会阻塞到 worker 退出或宽限到点，这期间到来的全体停止（fail-fast、使用方中断、发现 run 已在别处结束）与跨过的截止时刻
-            # 都不改写它；不落定时它们会把这个 job 改判为中止或超时，写不进的那一句说明随之丢失
+            # 调度循环取到截断的这一刻就是这个 job 的停止决定（ADR 0034 机制二「事件流截断」小节「停止原因由在现场作决定的一方当场
+            # 记下」条）：此前已落定的不改，否则当场落定，截止时刻与这一刻比较；reader 线程读到它的那一刻不作决定。下面的停止请求会
+            # 阻塞到 worker 退出或宽限到点，这期间到来的全体停止（fail-fast、使用方中断、发现 run 已在别处结束）与跨过的截止时刻都不
+            # 改写它；不落定时它们会把这个 job 改判为中止或超时，写不进的那一句说明随之丢失
             self.decide_stop(stop=False, stream_failed=True)
         if observer_error is not None:
             # 运行期落库失败（ADR 0030 决定七）：不产生判定，以免把归因错误的 engine_error 写进结果；停掉本 worker 后重抛原异常
             # （保留原类型，组合根据此以退出码 1 报运行期落库失败），主线程在冒泡出 schedule() 前停掉其余运行中的 worker
             self._stop()
             raise observer_error
-        # 排空上界到了还没 EOF（事件流没有正常结束，worker 可能仍在运行）：终结前要补发停止请求，见下
+        # 判定输入关闭时事件流还没有结束（排空上界到点，worker 可能仍在运行）：终结前要补发停止请求，见下
         drain_timed_out = not exited
         if drain_timed_out:
             # 退出信息未知。先记下再仲裁——它同样是「内容不完整」（催停后卡死的 worker 该与无状态路径一样记超时）
             exited, exit_code, exit_reason = True, None, "停止后在排空上界内未等到 worker 退出"
-        if exit_code != 0:
-            with self._stop_lock:
-                self._content_complete = False  # 非干净退出不算内容完整（进程终止优先于内容完整，ADR 0034 机制二）
         if self._stop_reason == "none" and (exit_code != 0 or scope_done is None):
             # 内容不完整（非零退出 / 干净退出却没发 scope_done）的 worker 若其实已过截止时刻、或 run 已中止（卡在建连退避里不吐事件、
             # 事件间检查没机会执行；或收到停止请求后干净退出），按首次仲裁落定主动处置——不能让超时预算被建连退避绕过（ADR 0028 竞态
-            # 防护，归入同一仲裁规则）。内容完整（带 scope_done 的干净退出）不再回判：判定已成。
+            # 防护，归入同一仲裁规则）。内容完整（带 scope_done 的干净退出）不再回判：判定已成。中止那一支只对整批中止会落到的 job
+            # 成立：调度循环已处理到 scope_done 的 job 在第一次中断之后自己以非零退出的，照它的退出判，与没有中止时相同；超时那一支
+            # 照旧（ADR 0034 机制二「终结函数与真值表」stop_reason 条）。
             # 仲裁在发停止请求**之前**：停止请求会阻塞到宽限到点，先停再仲裁会把停止前已成立的 abort 改写成 timeout。
             # 事件流已正常结束（EOF 或拿到退出码）时这里只落定、下面不跟停止请求：worker 已经退出。
-            if self._past_cutoff() or self.abort_flag.is_set():
+            if self._past_cutoff() or (self.abort_flag.is_set() and scope_done is None):
                 self.decide_stop(stop=False)
         # 终结处不无条件再阻塞（ADR 0034 机制二「停止调用自身也有界」条）：只在事件流没有正常结束时补发停止请求。事件流已到 EOF 或
         # 已拿到退出码说明 worker 已经退出，再发一次不改变任何事实，只会把 job 的结束再推迟一次停止调用的阻塞。
@@ -674,15 +757,20 @@ class _Worker:
 
     def _force(self) -> None:
         """使用方再次中断：零宽限的停止请求——子进程 adapter 即对 worker 的进程组发 SIGKILL（ADR 0024 终止契约「使用方中断」条）。
-        先记下请求：句柄尚未返回（起 worker 中）的 worker 在句柄返回后的首次停止即用零宽限。这里不落定停止原因、不改判定：还没有
-        落定的 job 由 _stop_all（句柄已返回的）或句柄返回之后的那次检查按同一规则落定，此前已落定的保持原值，内容已完整的不再
-        仲裁。"""
+        先记下请求：句柄尚未返回（起 worker 中）的 worker 在句柄返回后的首次停止即用零宽限，停止原因由句柄返回之后的那次检查按中止
+        标志落定。句柄已返回的，先在停止锁里落定、再发零宽限的停止：此前没有落定的按中止落定（这一刻已过截止时刻的取 timeout），内容
+        已完整、正在释放的 job 也一样；强杀截出的半行到达时停止原因已经落定，强杀有没有截断正在写的一行，判定都跟随这次落定（ADR 0034
+        机制二「终结函数与真值表」stop_reason 条）。中止标志在这之前已由第一次中断登记。"""
         self._force_requested.set()
-        if self.handle is not None:
-            try:
-                self.handle.stop(0.0)
-            except Exception:
-                pass
+        with self._stop_lock:
+            if self.handle is None:
+                return
+            self._settle(abort_applies=True)
+            handle = self.handle
+        try:
+            handle.stop(0.0)
+        except Exception:
+            pass
 
 
 def schedule(
@@ -742,23 +830,18 @@ def schedule(
     def _stop_all(cause: AbortCause = "fail-fast") -> None:
         # run 中止（fail-fast、使用方中断或发现 run 已被别处结束；ADR 0034 机制二首次仲裁）：先登记中止来源（已有来源时不改；排队中的
         # job 起 worker 前看到它即不启动、在运行态里留在 pending），再对每个仍在运行的 worker **当场**落定 stop_reason（截止时刻已过的
-        # 取 timeout）；已返回或内容已完整的 worker 不改。
+        # 取 timeout）；已返回、已落定或调度循环已处理到 scope_done 的 worker 不改（见 `_Worker.decide_batch_stop`）。
         # 先全部落定、再并行发停止请求：停止请求会阻塞到 worker 退出或宽限到点，边落定边停会让前一个 worker 消耗的宽限把后一个的
         # 仲裁推到它的截止时刻之后。停止请求各起一个线程（daemon、不等）；事件流没有正常结束的 worker，其线程收尾时会再补发一次。
         abort_flag.set(cause)
-        decided_now = []
-        for w in workers:
-            if w.handle is None:
-                continue
-            before = w._stop_reason
-            if w.decide_stop(stop=False) != "none" and before == "none":
-                decided_now.append(w)
+        decided_now = [w for w in workers if w.decide_batch_stop()]
         for w in decided_now:
             threading.Thread(target=w._stop, name=f"gherkai-stop-{w.job.scope_id}", daemon=True).start()
 
     def _force_all() -> None:
-        # 使用方再次中断（ADR 0024 终止契约）：对每个未结束的 worker 记下强制请求并发零宽限的停止请求，各起一个线程、不等。
-        # 句柄尚未返回的 worker 也要记（起 worker 中到达的第二次中断不能丢）：它的句柄返回后首次停止即用零宽限。
+        # 使用方再次中断（ADR 0024 终止契约）：对每个未结束的 worker 记下强制请求，句柄已返回的先落定停止原因、再发零宽限的停止请求
+        # （见 `_Worker._force`），各起一个线程、不等。句柄尚未返回的 worker 也要记（起 worker 中到达的第二次中断不能丢）：它的句柄返回后
+        # 首次停止即用零宽限。
         for w in workers:
             if not w._finished:
                 threading.Thread(target=w._force, name=f"gherkai-force-{w.job.scope_id}", daemon=True).start()

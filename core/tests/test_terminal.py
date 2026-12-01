@@ -152,6 +152,15 @@ def test_not_exited_is_running_or_pending():
     assert _fin(exited=False, exit_code=None, scope_done=None, scenario_status={}, saw_scope_started=False).status == Status.PENDING
 
 
+@pytest.mark.parametrize("n_scenarios", [0, 2], ids=["empty-definition", "two-scenarios"])
+def test_a_clean_exit_with_scope_done_and_no_scenario_verdict_is_an_engine_error(n_scenarios):
+    """干净退出、发了 scope_done，却没有任何 scenario 判定：终结函数在 scenario 归约那一行之前就判 error、engine_error，说明是那一句
+    （ADR 0034 机制二「终结函数与真值表」；归约函数对空集合抛错，见 test_lifecycle_states）。运行定义本身没有 scenario 时同样如此：
+    定义的读端能读回空的 scenario 清单。"""
+    term = _fin(job=_job(n_scenarios), scenario_status={})
+    assert (term.status, term.error_type, term.message) == (Status.ERROR, "engine_error", "worker 未报告任何 scenario 判定")
+
+
 def test_timeout_message_follows_the_cutoff_that_applied():
     """超时按起作用的截止时刻分两行：job 自己的预算到点记 error 加 timeout，说明是原有那一句；被 run 的期限截断记 aborted、没有
     归因，说明是期限那一句（run 的时间用完不是这个 job 自己出错；ADR 0031 决定一）。起作用的截止时刻由记录算出（ADR 0054 决策二第 2 条），

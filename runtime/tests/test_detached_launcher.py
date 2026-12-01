@@ -1368,8 +1368,8 @@ def test_a_cutoff_decided_before_the_truncation_keeps_the_timeout(tmp_path, monk
 def test_a_truncation_read_after_the_cutoff_is_a_timeout_decided_by_the_launcher(tmp_path, monkeypatch, lock_holder, cause):
     """截止之后才读到坏行、检查线程还没有决定（它的第一次决定读到的是截止之前的时刻，之后的停在进入之前）：启动器在发现截断的那一刻
     仲裁，这一刻已过截止时刻即置上超时标志。起作用的是预算的判 error、timeout，是运行期限的判 aborted；说明都在那一句之后接截断的
-    事实与核对提示。投影不比退出时刻，不置标志的实现会把它判成 worker 异常。前台读线程在截止之前读到同一行时判的是 worker 异常：两个
-    读端各在自己读到坏行的那一刻落定，属 ADR 0034 机制二「方式固有的差别」所列的发现时延，不对拍。"""
+    事实与核对提示。投影不比退出时刻，不置标志的实现会把它判成 worker 异常。前台在调度循环取到这一行的那一刻落定，不在读到它的那一刻：
+    两边作停止决定的时刻不同，属 ADR 0034 机制二「方式固有的差别」所列的发现时延，不对拍。"""
     start = datetime(2026, 7, 19, tzinfo=timezone.utc)
     timeout_s, deadline_at = (60.0, _FAR) if cause == "budget" else (7200.0, instant_to_iso(start + timedelta(seconds=600)))
     cutoff = start + timedelta(seconds=60 if cause == "budget" else 600)
@@ -1430,6 +1430,179 @@ def test_the_truncation_arbitration_and_the_cutoff_decision_have_one_order():
     clock.now = cutoff + timedelta(seconds=5)
     assert (first.stop_due(), first.wait_for_exit(0)) == (False, True)
     assert first.see_exit() == (cutoff + timedelta(seconds=5), False)  # 读回标志：检查线程没有置上它
+
+
+# ---------- 前台与本机后台对拍停止之后的截断（ADR 0034 机制二「事件流截断」小节「三种执行方式对拍是实施护栏」条）----------
+# 前台与本机后台之间另加的几种先后，同一份 worker 输出交给两边，状态、错误类型与说明逐项相同。worker 用 lines_until_stop 形态：先写
+# 一段事件行，收到停止请求之后写收尾的几行、再以 0 退出；截止时刻由用例拨动墙钟越过，先后由句柄代理与前台的 sink 回调固定。读端发现
+# 坏行之后调度循环在截止之后才处理到它、坏行之前排着截止之后才处理的合法事件这两种，两边作停止决定的时刻不同、停止原因可以不同（同一
+# 小节「方式固有的差别」），前台一侧在 core 的 test_schedule 里断言，这里不对拍。
+
+
+def _event_line(obj: dict) -> bytes:
+    return (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+_NOT_JSON_LINE = b"this is not json\n"
+_SCOPE_STARTED = {"type": "scope_started", "scopeId": "a", "sessionId": "n-id"}
+_SCENARIO_STARTED = {"type": "scenario_started", "scenarioId": "a:0"}
+_SESSION_OPENED = {"type": "session_opened", "scopeId": "a", "name": "n", "origin": "created", "sessionId": "n-id"}
+_SESSION_CLOSED = {"type": "session_closed", "scopeId": "a", "name": "n", "release": "confirmed", "sessionId": "n-id",
+                   "observedS": 1.0}
+_STEP_STARTED = {"type": "step_started", "scenarioId": "a:0", "stepIndex": 0}
+_STEP_DONE = {"type": "step_done", "scenarioId": "a:0", "stepIndex": 0, "status": "passed"}
+_SCENARIO_PASSED = [{"type": "step_done", "scenarioId": "a:0", "stepIndex": i, "status": "passed"} for i in range(3)] + [
+    {"type": "scenario_done", "scenarioId": "a:0", "status": "passed"}, {"type": "scope_done", "scopeId": "a", "sessionId": "n-id"}]
+_TIMED_OUT = "job 超时（预算 60s，已中止）"
+_TRUNCATED_AFTER_TIMEOUT = f"{_TIMED_OUT}；事件流被截断：{_UNPARSEABLE}；{TRUNCATION_CHECK_HINT}"
+
+# 情形 → (先写的事件、收尾的行、截止之后在停止请求发出之前把墙钟拨回截止之前、前台在收尾的第一条上越过排空上界、说明)
+_STOPPED_TRUNCATION_CASES = {
+    # 两边都已落定超时之后墙钟回拨，worker 随后发出坏行
+    "rollback": ([_SCOPE_STARTED, _SCENARIO_STARTED], [_NOT_JSON_LINE], True, False, _TRUNCATED_AFTER_TIMEOUT),
+    # 内容已完整（前台已处理到 scope_done、到点时催收尾），两边都已观察到越过截止时刻之后墙钟回拨，收尾时出坏行
+    "rollback-after-scope-done": ([_SCOPE_STARTED, _SCENARIO_STARTED, *_SCENARIO_PASSED], [_NOT_JSON_LINE], True, False,
+                                  _TRUNCATED_AFTER_TIMEOUT),
+    # 停止请求已发、前台调度循环的积压越过排空上界：关闭时排在队列里的会话关闭事件照常归约
+    "backlog-past-drain-bound": ([_SESSION_OPENED, _SCOPE_STARTED, _SCENARIO_STARTED],
+                                 [_STEP_STARTED, _STEP_DONE, _SESSION_CLOSED], False, True, _TIMED_OUT),
+    # 同上，关闭时队列里还排着截断异常（前面是会话关闭事件）
+    "truncation-queued-at-close": ([_SESSION_OPENED, _SCOPE_STARTED, _SCENARIO_STARTED],
+                                   [_STEP_STARTED, _STEP_DONE, _SESSION_CLOSED, _NOT_JSON_LINE], False, True,
+                                   _TRUNCATED_AFTER_TIMEOUT),
+}
+
+
+class _HoldFirstStop:
+    """worker 引擎的代理：每个句柄的第一次停止请求先置 entered、再挡到 release 置位（至多 30 秒），之后的停止请求照常发出；句柄的
+    其余成员原样转发。两边由此在停止请求发出之前、截止时刻已经越过的那段间隔里拨回墙钟。"""
+
+    def __init__(self, inner, entered: threading.Event, release: threading.Event) -> None:
+        self._inner, self._entered, self._release = inner, entered, release
+
+    def run_scope(self, job, **kw):
+        handle, events = self._inner.run_scope(job, **kw)
+        return _HoldFirstStop._Handle(handle, self._entered, self._release), events
+
+    class _Handle:
+        def __init__(self, inner, entered: threading.Event, release: threading.Event) -> None:
+            self._inner, self._entered, self._release = inner, entered, release
+            self._lock, self._first = threading.Lock(), True
+
+        def stop(self, grace_period_s):
+            with self._lock:
+                first, self._first = self._first, False
+            if first:
+                self._entered.set()
+                assert self._release.wait(30), "用例没有放行停止请求"
+            return self._inner.stop(grace_period_s)
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+
+class _JumpableMonotonic:
+    """单调时钟：真实的单调时钟加上用例拨过的秒数。"""
+
+    def __init__(self) -> None:
+        self.offset = 0.0
+
+    def __call__(self) -> float:
+        return time.monotonic() + self.offset
+
+
+def _wait_reader_done(scope_id: str, timeout_s: float = 10.0) -> None:
+    """等前台这个 job 的 reader 线程（schedule 给它起名 gherkai-events-<scope>）结束：事件流结束或截断的异常放进队列之后它即返回。"""
+    _wait_until(lambda: not any(t.name == f"gherkai-events-{scope_id}" for t in threading.enumerate()), timeout_s)
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("case", list(_STOPPED_TRUNCATION_CASES))
+def test_a_truncation_after_the_timeout_stop_gets_the_same_verdict_on_both_sides(tmp_path, monkeypatch, lock_holder, case):
+    """前台与本机后台对拍停止之后的截断与积压（真实的子进程 worker、启动器、推进循环与 SQLite；前台经同一种事件记录器）。两边都在截止
+    时刻越过之后落定超时、发停止请求（后台是检查线程，前台是调度循环的事件间检查，内容已完整的前台由催收尾落定），worker 收到停止请求
+    之后写收尾的行并以 0 退出。
+    - 拨回墙钟的两种：停止请求发出之前墙钟拨回截止之前，之后读到的坏行不改写已落定的超时；
+    - 积压的两种：前台的调度循环停在收尾的第一条上、越过排空上界，等 reader 线程读完收尾的行（事件流结束或截断的异常已排进队列）
+      之后取到第二条时关闭判定输入，关闭时排队的条目照常处理：会话关闭事件被归约（没有释放提示），排着的截断进说明。后台没有排空上界，
+      读到每一行。
+    两边的状态、错误类型与说明逐项相同。退出记录：后台带超时标志，截断的那一种退出码未知、带截断一项；前台带 worker 的真实退出码 0，
+    截断的那几种另带截断一项——worker 先写坏行、再退出，前台停止调用返回时写下退出码，读线程读到坏行时补写截断，两组先后到达都保留。"""
+    from gherkai_core.adapters.event_log import EventRecordingEngine
+    from gherkai_core.model import ScenarioStarted, ScopeDone, StepStarted
+    from gherkai_core.schedule import ScheduleOpts, schedule
+
+    first, tail, rollback, backlog, message = _STOPPED_TRUNCATION_CASES[case]
+    lines_file, stop_lines_file = tmp_path / "lines", tmp_path / "stop-lines"
+    lines_file.write_bytes(b"".join(_event_line(e) for e in first))
+    stop_lines_file.write_bytes(b"".join(line if isinstance(line, bytes) else _event_line(line) for line in tail))
+    monkeypatch.setenv("WORKER_LINES_FILE", str(lines_file))
+    monkeypatch.setenv("WORKER_STOP_LINES_FILE", str(stop_lines_file))
+    pid_file = tmp_path / "pids"
+    monkeypatch.setenv("WORKER_PID_FILE", str(pid_file))
+    start = datetime(2026, 7, 19, tzinfo=timezone.utc)
+    past, before = start + timedelta(seconds=61), start + timedelta(seconds=30)  # 预算 60 秒，认领时刻即 start
+    truncated = _NOT_JSON_LINE in tail
+    expected = (Status.ERROR, None, [("a", Status.ERROR, None, ("timeout", message))])
+
+    def cross_then_maybe_roll_back(clock: _SettableClock, entered: threading.Event, release: threading.Event) -> None:
+        clock.now = past
+        if rollback:
+            assert entered.wait(10), "越过截止时刻之后没有发出停止请求"
+            clock.now = before
+        release.set()
+
+    # 后台
+    bg_clock, bg_entered, bg_release = _SettableClock(start), threading.Event(), threading.Event()
+    real = _echo_resolver("lines_until_stop")("novaact")
+    meta, log, store, launcher = _setup(tmp_path, lock_holder, "lines_until_stop", "a", timeout_s=60.0, clock=bg_clock,
+                                        resolver=lambda _name: _HoldFirstStop(real, bg_entered, bg_release))
+    reports = _CapturingReports()
+    loop = _run_in_thread(meta, log, store, launcher, bg_clock, reports, tmp_path)
+    try:
+        _wait_until(lambda: len([r for r in log.records() if r.kind == "event"]) == len(first))
+        cross_then_maybe_roll_back(bg_clock, bg_entered, bg_release)
+        loop.join(20)
+        assert not loop.is_alive(), "推进没有结束"
+    finally:
+        bg_release.set()
+        _assert_dead_or_kill(pid_file)
+    [bg_exit] = [r.exited for r in log.records() if r.kind == "exit"]
+    assert (bg_exit.exit_code, bg_exit.timed_out, bg_exit.truncation) == ((None, True, _UNPARSEABLE) if truncated else (0, True, None))
+    [background] = reports.results
+    assert _verdict(background) == expected
+
+    # 前台
+    fg_pids = tmp_path / "fg-pids"
+    monkeypatch.setenv("WORKER_PID_FILE", str(fg_pids))
+    fg_clock, fg_mono, fg_entered, fg_release = _SettableClock(start), _JumpableMonotonic(), threading.Event(), threading.Event()
+    first_done = threading.Event()
+    last_first = ScopeDone if case == "rollback-after-scope-done" else ScenarioStarted
+
+    def sink(_job, event) -> None:
+        if isinstance(event, last_first):
+            first_done.set()  # 先写的事件都已处理完
+        elif backlog and isinstance(event, StepStarted):
+            fg_mono.offset += 1000.0  # 越过排空上界（停止请求时刻加宽限 1 秒、再加余量 5 秒）
+            _wait_reader_done("a")
+
+    fg_log = SqliteEventLog(tmp_path / "fg-events.db")
+    engine = EventRecordingEngine(_HoldFirstStop(_echo_resolver("lines_until_stop")("novaact"), fg_entered, fg_release), fg_log)
+    out: dict = {}
+    foreground = _in_thread(lambda: out.setdefault("ex", schedule(
+        meta, lambda _name: engine, sink,
+        opts=ScheduleOpts(max_concurrency=1, grace_period_s=1.0, wall_clock=fg_clock, clock=fg_mono, heartbeat_interval_s=0.05))))
+    try:
+        assert first_done.wait(10), "前台没有处理完先写的事件"
+        cross_then_maybe_roll_back(fg_clock, fg_entered, fg_release)
+        foreground.join(20)
+        assert not foreground.is_alive(), "前台没有结束"
+    finally:
+        fg_release.set()
+        _assert_dead_or_kill(fg_pids)
+    assert _verdict(_foreground_result(out["ex"])) == expected
+    [fg_exit] = [r.exited for r in fg_log.records() if r.kind == "exit"]
+    assert (fg_exit.exit_code, fg_exit.timed_out, fg_exit.truncation) == (0, False, _UNPARSEABLE if truncated else None)
 
 
 # ---------- 判定存储的装配与保存明细失败（ADR 0030 决定三「保存明细失败」条）----------
