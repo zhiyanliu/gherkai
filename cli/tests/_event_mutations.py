@@ -11,7 +11,8 @@
   路径，再并入全部 Literal 与枚举值。`Raw` 把 JSON 解析器才认得的数字写法与三个非 JSON 字面量原样拼进事件行。
 - 三种执行方式各有一个驱动（`run_foreground`、`run_local_detached`、`run_cloud`），都调生产代码：前台经调度循环、落库服务与真实的
   事件记录器，引擎替身 `LineEngine` 逐行调子进程读端的同一个处理函数（`subprocess_engine.line_to_event`）；本机后台与云端把原始行
-  写进各自的事件存储，由推进步骤（`reconcile.tick`）投影与终结。
+  写进各自的事件存储，由推进步骤（`reconcile.tick`）投影与终结。三者之后都走 CLI 的 status --json 与 explain --json（云端在 moto 上），
+  比较时只按已知的字段路径去掉时刻与标识（`DETAIL_VOLATILE`、`DOC_VOLATILE`）。
 """
 from __future__ import annotations
 
@@ -25,6 +26,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import get_args, get_type_hints
+
+import pytest
 
 from gherkai_core import reconcile, wire
 from gherkai_core.adapters.event_log.recording import EventRecordingEngine
@@ -80,7 +83,8 @@ def _ref(kind: str, name: str, *, label: bool = True) -> dict:
     return {**ref, "label": kind} if label else ref
 
 
-_DEVICE = {"platform": "android", "model": "Pixel 8", "osVersion": "15", "unit": "u-1"}
+# 设备描述是不透明对象，worker 原样上报：里面放一个与比较时去掉的时刻同名的键（created_at），比较只按字段路径去掉时刻，它照样参与比较
+_DEVICE = {"platform": "android", "model": "Pixel 8", "osVersion": "15", "unit": "u-1", "created_at": "2029-12-31T23:00:00Z"}
 _CREATED = {"type": "session_opened", "scopeId": A, "sessionId": ARN, "name": "gherkai-A-1", "origin": "created", "device": _DEVICE}
 _CREATED_CLOSED = {"type": "session_closed", "scopeId": A, "sessionId": ARN, "name": "gherkai-A-1", "release": "confirmed",
                    "observedS": 12.5, "providerMinutes": {"total": 1, "metered": 1, "unmetered": 0}}
@@ -255,8 +259,12 @@ def nested(levels: int) -> object:
 MARKUP = "<b>x</b>"
 
 
+# BMP 之外的一个字符：写成只含 ASCII 的 JSON 字面量时是一对代理码元的转义，占 12 个字符
+WIDE_CHAR = "\U0001FAE9"
+
+
 def _strings() -> list[object]:
-    return ["s", "", "x" * 100_000, "中文", "\U0001FAE9", "\ud800", TOKEN_URL, MARKUP]
+    return ["s", "", "x" * 100_000, "中文", WIDE_CHAR, "\ud800", TOKEN_URL, MARKUP]
 
 
 def _numbers() -> list[object]:
@@ -493,6 +501,11 @@ def _structural_cases(base: Base, target: str, event: dict, spec: wire.FieldSpec
         for levels in range(wire.MAX_EVENT_NESTING - 3, wire.MAX_EVENT_NESTING):
             mutated = with_value(event, (key, "deep"), nested(levels))
             out += _cases_from_events(base, f"{target} {key} 内部嵌套 {levels} 层数组", {pos: mutated}, expect_accept=False)
+        # 违约说明同时回显键名与取值、两者都到回显上限的写法：键是 40 个 BMP 之外的字符，值是同样 40 个字符后接一个孤立的代理码元（值因此
+        # 被拒，键名与截断之后的值都进说明，每个字符写成一对 \uXXXX 转义）
+        wide = WIDE_CHAR * wire.ECHO_MAX_CHARS
+        out += _cases_from_events(base, f"{target} {key} 内部的长键与带孤立代理码元的长值", {pos: with_value(event, (key, wide), wide + "\ud800")},
+                                  expect_accept=False)
     if spec.shape == "array" and isinstance(event.get(key), list) and event[key]:
         for value in (None, "s", 1, [], {}, {"kind": "k"}, {"ref": "r"}, {"kind": "", "ref": ""}, {"kind": "k", "ref": "r"}):
             mutated = with_value(event, (key, 0), value)
@@ -643,9 +656,11 @@ def parse_changed(case: Case) -> Parsed:
     return Parsed(tuple(events), None)
 
 
-# 违约说明的长度上界：固定的部分（事件类型、字段位置、规则）不超过 200 个字符，至多回显两个取值，每个至多 40 个字符、每个字符至多
-# 写成 6 个字符的转义，加两侧引号与「（共 N 个字符）」
-MESSAGE_MAX_CHARS = 200 + 2 * (6 * wire.ECHO_MAX_CHARS + 2 + 20)
+# 违约说明的长度上界：固定的部分（事件类型、字段位置、规则）不超过 200 个字符，至多回显两个取值（字段位置里的键名与收到的值），每个
+# 至多 40 个码点；回显写成只含 ASCII 的 JSON 字符串字面量，一个码点至多占 12 个字符（BMP 之外的字符写成一对代理码元的 \uXXXX 转义，
+# 孤立的代理码元与别的非 ASCII 字符占 6 个），加两侧引号与「（共 N 个字符）」
+ESCAPED_CHARS_PER_CODE_POINT = len(json.dumps(WIDE_CHAR, ensure_ascii=True)) - 2
+MESSAGE_MAX_CHARS = 200 + 2 * (ESCAPED_CHARS_PER_CODE_POINT * wire.ECHO_MAX_CHARS + 2 + 20)
 
 
 def rejection_problems(exc: Exception) -> list[str]:
@@ -679,24 +694,45 @@ def strict_json(data: str | bytes) -> object:
     return json.loads(text, parse_constant=_no_constant)
 
 
-# 比较时去掉的项：各执行方式的测量口径、时刻与标识、只有一种执行方式才有的项
-VOLATILE_KEYS = frozenset({"duration_ms", "claimed_at", "started_at", "ended_at", "created_at", "result_id", "run_id",
-                           "high_water_mark", "artifacts", "deadline_at"})
+# 比较时去掉的项，按字段路径给出（"*" 是数组的每一项），只去这些位置上的键：各执行方式的测量口径（各级时长）、时刻与标识（run 标识、
+# 起止时刻、期限、认领时刻、明细的标识）、只有某些执行方式才有的项（事件水位：本机后台与云端经推进投影才有）与产物落点。
+# 不按键名在任意层去：不透明对象（会话的 device、provider_minutes）由 worker 原样上报，里面的键与取值全部参与比较，同名的键（如
+# device 里的 created_at）也比。文档里出现了不在这里的时刻或标识，比较即报不同，按它的路径补进这里。
+DETAIL_VOLATILE: tuple[tuple[str, ...], ...] = (
+    ("duration_ms",), ("scenarios", "*", "duration_ms"), ("scenarios", "*", "steps", "*", "duration_ms"))
+DOC_VOLATILE: Mapping[str, tuple[tuple[str, ...], ...]] = {
+    "status --json": (("run_id",), ("started_at",), ("ended_at",), ("deadline_at",), ("high_water_mark",), ("artifacts",),
+                      ("jobs", "*", "claimed_at"), ("jobs", "*", "result_id")),
+    "explain --json": (("run_id",), ("scopes", "*", "scenarios", "*", "steps", "*", "duration_ms")),
+}
 
 
-def comparable(doc: object) -> object:
-    """去掉 VOLATILE_KEYS 之后的文档（递归）。"""
-    if isinstance(doc, dict):
-        return {k: comparable(v) for k, v in doc.items() if k not in VOLATILE_KEYS}
-    if isinstance(doc, list):
-        return [comparable(v) for v in doc]
-    return doc
+def without_paths(doc: object, paths: Sequence[tuple[str, ...]]) -> object:
+    """文档的一份拷贝，去掉 paths 上的键（路径不存在时不做什么）。"""
+    out = copy.deepcopy(doc)
+    for path in paths:
+        _drop_path(out, path)
+    return out
+
+
+def _drop_path(node: object, path: tuple[str, ...]) -> None:
+    head, rest = path[0], path[1:]
+    if head == "*":
+        for item in node if isinstance(node, list) else ():
+            _drop_path(item, rest)
+    elif isinstance(node, dict) and head in node:
+        if rest:
+            _drop_path(node[head], rest)
+        else:
+            del node[head]
 
 
 def terminal_view(state: RunState) -> dict:
-    """三种执行方式比的终态：每个 job 的 (status, session_id) 与 run 级的 (status, message)。"""
+    """三种执行方式比的终态：每个 job 的 (status, session_id) 与说明，run 级的 (status, message)。执行中的写只比 jobs 一项。"""
+    jobs = sorted(state.jobs.items())
     return {"run": (state.status.value, state.message),
-            "jobs": {sid: (js.status.value, js.session_id) for sid, js in sorted(state.jobs.items())}}
+            "jobs": {sid: (js.status.value, js.session_id) for sid, js in jobs},
+            "job_messages": {sid: js.message for sid, js in jobs}}
 
 
 # ============================================================================
@@ -749,10 +785,10 @@ class Outcome:
     """一种执行方式执行完一个用例之后要比较与核对的各项。"""
 
     state: RunState
-    details: dict[str, dict]  # scope_id → 从判定存储读回、去掉各级时长的明细
+    details: dict[str, dict]  # scope_id → 从判定存储读回、去掉各级时长的明细（DETAIL_VOLATILE）
     stored: list[bytes]  # 存下的判定明细与 manifest 的原始字节
     records: list[EventRecord]  # 这种执行方式的事件存储读回的全部记录
-    docs: dict[str, object] = field(default_factory=dict)  # 机读输出：名字 → 严格解析之后的文档
+    docs: dict[str, object] = field(default_factory=dict)  # 机读输出：名字 → 严格解析之后的文档（未去掉任何项）
     report_index: object = None
     in_flight: list[tuple[str, int, RunState, dict]] = field(default_factory=list)  # 前台执行中的写（见 run_foreground）
     html: list[str] = field(default_factory=list)
@@ -760,7 +796,7 @@ class Outcome:
 
 def _details(run_id: str, state: RunState, result_store) -> dict[str, dict]:
     details = load_named_details(run_id, state.jobs.values(), result_store)
-    return {sid: comparable(job_result_to_dict(jr)) for sid, jr in details.items()}
+    return {sid: without_paths(job_result_to_dict(jr), DETAIL_VOLATILE) for sid, jr in details.items()}
 
 
 def _main(argv: list[str]) -> tuple[int, str]:
@@ -773,13 +809,13 @@ def _main(argv: list[str]) -> tuple[int, str]:
     return rc, out.getvalue()
 
 
-def _cli_docs(root: Path, run_id: str, outcome: Outcome) -> None:
-    """本机的两种执行方式都调 CLI 的 status --json 与 explain --json（status 的退出码按 run 的状态给，通过为 0、其余终态为 1；explain
-    为 0），再把 explain 的文档按 `explain --all --full` 渲染成文本（与 CLI 文本形态同一个渲染函数）。"""
+def _cli_docs(location: Sequence[str], run_id: str, outcome: Outcome) -> None:
+    """三种执行方式都调 CLI 的 status --json 与 explain --json（location 是定位到这个后端的参数；status 的退出码按 run 的状态给，通过
+    为 0、其余终态为 1；explain 为 0），再把 explain 的文档按 `explain --all --full` 渲染成文本（与 CLI 文本形态同一个渲染函数）。"""
     status_rc = 0 if outcome.state.status is Status.PASSED else 1
     for name, argv, want in (("status --json", ["status", run_id, "--json"], status_rc),
                              ("explain --json", ["explain", run_id, "--json"], 0)):
-        rc, text = _main([*argv, "--report-dir", str(root)])
+        rc, text = _main([*argv, *location])
         if rc != want:
             raise AssertionError(f"{name} 以退出码 {rc} 结束（应为 {want}）")
         outcome.docs[name] = strict_json(text)
@@ -791,7 +827,7 @@ def _local_outputs(root: Path, run_id: str, outcome: Outcome) -> None:
     outcome.stored += [p.read_bytes() for p in sorted((run_dir / "jobs").glob("*.json"))]
     manifest = (run_dir / "manifest.json").read_bytes()
     outcome.stored.append(manifest)
-    outcome.report_index = comparable(strict_json(manifest)["report_index"])
+    outcome.report_index = strict_json(manifest)["report_index"]
     outcome.html.append((run_dir / "index.html").read_text(encoding="utf-8"))
 
 
@@ -871,7 +907,7 @@ def run_foreground(root: Path, run_id: str, lines: Mapping[str, Sequence[str]], 
                       in_flight=outcome_in_flight)
     outcome.docs["run --json"] = strict_json(run_json)
     _local_outputs(root, run_id, outcome)
-    _cli_docs(root, run_id, outcome)
+    _cli_docs(["--report-dir", str(root)], run_id, outcome)
     _explain_recovered(meta, outcome.records, state)
     return outcome
 
@@ -909,7 +945,7 @@ def run_local_detached(root: Path, run_id: str, lines: Mapping[str, Sequence[str
     state = run_store.load_run_state(run_id)
     outcome = Outcome(state=state, details=_details(run_id, state, result_store), stored=[], records=event_log.records())
     _local_outputs(root, run_id, outcome)
-    _cli_docs(root, run_id, outcome)
+    _cli_docs(["--report-dir", str(root)], run_id, outcome)
     _explain_recovered(meta, outcome.records, state)
     return outcome
 
@@ -926,21 +962,27 @@ class Cloud:
     s3: object
 
 
+# 云端的报告前缀（产物桶里判定明细与报告所在的前缀），建 run 与 CLI 的 --report-dir 用同一个；region 同样两处共用
+CLOUD_REPORT_PREFIX = "reports"
+CLOUD_REGION = "us-east-1"
+
+
 def run_cloud(cloud: Cloud, run_id: str, lines: Mapping[str, Sequence[str]], *, jobs: Sequence[Job] = JOBS) -> Outcome:
-    """云端：DynamoDB 运行存储加 S3 判定存储，事件按 worker 的写法（pk、seq、body、expires_at 四项）写进 events 表，退出记录经
-    DdbEventLog 写；推进两轮到 run 结束，再从记录生成 S3 报告、渲染 status 的文档。"""
+    """云端：DynamoDB 运行存储加 S3 判定存储（`compose.build_cloud_stores`，注入模块级的表与 S3 句柄），事件按 worker 的写法（pk、seq、
+    body、expires_at 四项）写进 events 表，退出记录经 DdbEventLog 写；推进两轮到 run 结束，再从记录生成 S3 报告，之后走 CLI 的云端
+    status 与 explain。
+
+    资源名只由前缀推出（`compose.resolve_cloud_target`）：每个 run 用前缀 `<run 标识>-`，产物桶因此每个 run 一个（桶里只有这个 run 的
+    对象，按前缀列出判定明细时不随用例数变慢）；推出的两张表名在 CLI 建句柄的那一步换成模块级的那两张（`_cloud_cli_hooks`）。"""
     from gherkai_core.adapters.event_log.ddb import EVENTS_TTL_S, DdbEventLog
     from gherkai_core.adapters.fargate_engine import BODY_ATTR, EXPIRES_AT_ATTR, PK_ATTR, SK_ATTR, events_pk
-    from gherkai_core.adapters.report_store.s3 import S3ReportStore
-    from gherkai_core.adapters.result_store.s3 import S3ResultStore
-    from gherkai_core.adapters.run_store.ddb import DynamoDBRunStore
-    from gherkai_core.adapters.run_store.jobs_object import S3JobsObjects
 
     meta = run_meta(run_id, jobs)
-    bucket = f"gherkai-{run_id}"
-    cloud.s3.create_bucket(Bucket=bucket)
-    run_store = DynamoDBRunStore(cloud.runs_table, jobs_objects=S3JobsObjects(cloud.s3, bucket, "definitions/"), detached=True)
-    result_store = S3ResultStore(cloud.s3, bucket)
+    target = compose.resolve_cloud_target(prefix=f"{run_id}-", region=CLOUD_REGION)
+    cloud.s3.create_bucket(Bucket=target.bucket)
+    run_store, result_store, report_store = compose.build_cloud_stores(
+        table=target.runs_table, bucket=target.bucket, prefix=CLOUD_REPORT_PREFIX, region=CLOUD_REGION, detached=True,
+        ddb_table=cloud.runs_table, s3=cloud.s3)
     run_store.create_run(meta, initial_run_state(meta, started_at=instant_to_iso(T0)))
     event_log = DdbEventLog(cloud.events_client, cloud.events_table.name, run_id, [j.scope_id for j in meta.jobs])
     _tick(run_id, meta, event_log, run_store, result_store, want=reconcile.TickOutcome.CONTINUE)
@@ -952,18 +994,55 @@ def run_cloud(cloud: Cloud, run_id: str, lines: Mapping[str, Sequence[str]], *, 
     for job in meta.jobs:
         event_log.record_exit(job.scope_id, 0)
     _tick(run_id, meta, event_log, run_store, result_store, want=reconcile.TickOutcome.COMMITTED)
-    reconcile.generate_report_from_record(run_id, meta, run_store, result_store, S3ReportStore(cloud.s3, bucket, "reports/"),
-                                          created_at=instant_to_iso(T0))
+    reconcile.generate_report_from_record(run_id, meta, run_store, result_store, report_store, created_at=instant_to_iso(T0))
     state = run_store.load_run_state(run_id)
     outcome = Outcome(state=state, details=_details(run_id, state, result_store), stored=[], records=event_log.records())
-    for key in (f"{run_id}/jobs/", f"reports/{run_id}/manifest.json"):
-        for obj in cloud.s3.list_objects_v2(Bucket=bucket, Prefix=key).get("Contents", []):
-            outcome.stored.append(cloud.s3.get_object(Bucket=bucket, Key=obj["Key"])["Body"].read())
-    outcome.html.append(cloud.s3.get_object(Bucket=bucket, Key=f"reports/{run_id}/index.html")["Body"].read().decode("utf-8"))
-    outcome.docs["status (cloud)"] = strict_json(json.dumps(render.status_to_dict(state, artifacts={}, deadline_at=None),
-                                                            ensure_ascii=False))
+    base = compose._normalize_prefix(CLOUD_REPORT_PREFIX) + run_id
+    for key in (f"{base}/jobs/", f"{base}/manifest.json"):
+        for obj in cloud.s3.list_objects_v2(Bucket=target.bucket, Prefix=key).get("Contents", []):
+            outcome.stored.append(cloud.s3.get_object(Bucket=target.bucket, Key=obj["Key"])["Body"].read())
+    outcome.html.append(cloud.s3.get_object(Bucket=target.bucket, Key=f"{base}/index.html")["Body"].read().decode("utf-8"))
+    with _cloud_cli_hooks(cloud, target):
+        _cli_docs(["--backend", "cloud", "--region", CLOUD_REGION, "--prefix", target.prefix, "--report-dir", CLOUD_REPORT_PREFIX],
+                  run_id, outcome)
     _explain_recovered(meta, outcome.records, state)
     return outcome
+
+
+class _RenamedTableClient:
+    """低层 DynamoDB client 的转发：调用里的表名按给定的对照换掉，其余原样交给真实的 client（moto 上的）。CLI 的云端命令按前缀推出
+    events 表名，测试里的 events 表是模块级建好的一张，名字不同。"""
+
+    def __init__(self, client, names: Mapping[str, str]):
+        self._client = client
+        self._names = dict(names)
+
+    def __getattr__(self, name):
+        call = getattr(self._client, name)
+
+        def renamed(**kwargs):
+            if "TableName" in kwargs:
+                kwargs["TableName"] = self._names.get(kwargs["TableName"], kwargs["TableName"])
+            return call(**kwargs)
+
+        return renamed
+
+
+@contextlib.contextmanager
+def _cloud_cli_hooks(cloud: Cloud, target) -> Iterator[None]:
+    """CLI 的云端 status 与 explain 在 moto 上执行所需的替换，只在这一段里生效：建 runs 表句柄的那一步按推出的表名给出模块级的那张表，
+    建低层 DynamoDB client 的那一步（读 events 表用）给出模块级的 client、把推出的 events 表名换成模块级那张表的名字，建 S3 client 的
+    那一步给出模块级的句柄（三处都是组合根里建句柄的钩子，之后的读取全是生产代码）；后端版本戳的读取与比对放行（moto 上没有部署
+    写下的版本戳参数，比对的行为不在这里核）。"""
+    tables = {target.runs_table: cloud.runs_table}
+    events = _RenamedTableClient(cloud.events_client, {target.events_table: cloud.events_table.name})
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(compose, "_make_ddb_table", lambda table, *, region, profile: tables[table])
+        mp.setattr(compose, "_make_ddb_client", lambda **_kw: events)
+        mp.setattr(compose, "_make_s3_client", lambda **_kw: cloud.s3)
+        mp.setattr(compose, "read_backend_version", lambda **_kw: "<版本戳>")
+        mp.setattr(compose, "check_version_skew", lambda *_a, **_kw: ("ok", ""))
+        yield
 
 
 def project_at(meta: RunMeta, records: list[EventRecord], scope_id: str, index: int, baseline: RunState) -> dict:
@@ -1010,8 +1089,11 @@ class Runner:
 
 def disagreements(outcomes: Mapping[str, Outcome], jobs: Sequence[Job] = JOBS) -> list[str]:
     """三种执行方式的结果要相同的几项（ADR 0024「事件的读法」条的判据），不同的各给一句：
-    - 终态：每个 job 的 (status, session_id) 与 run 级的 (status, message)；从各自的判定存储读回的明细（去掉各级时长）；
-    - 前台与本机后台另比 status --json、explain --json（去掉时刻、run 标识与产物落点）与报告的 report_index；
+    - 终态：每个 job 的 (status, session_id) 与说明，run 级的 (status, message)；从各自的判定存储读回的明细（去掉各级时长，不透明
+      对象里的内容全部参与比较）；
+    - CLI 的 status --json、explain --json（去掉 DOC_VOLATILE 上的时刻、标识与产物落点）；
+    - 报告的 report_index 只在前台与本机后台之间比：云端的链接按 ADR 0027「href 相对化」节等于引用本身，本机按 run 目录相对化，
+      两者按设计不同；
     - 执行中的写：前台每次执行中的写之后各 job 的 (status, session_id)，与本机后台、云端的读端记录截到同一位置、以同一基线投影的结果；
     - 存下的判定明细与 manifest 都是标准 JSON，报告入口页不原样回显取值里的标记。"""
     out: list[str] = []
@@ -1021,9 +1103,10 @@ def disagreements(outcomes: Mapping[str, Outcome], jobs: Sequence[Job] = JOBS) -
         out.append(f"终态不同：{views}")
     if not f.details == l.details == c.details:
         out.append("判定明细不同：" + "；".join(f"{name} {json.dumps(o.details, ensure_ascii=False)[:600]}" for name, o in outcomes.items()))
-    for doc in ("status --json", "explain --json"):
-        if comparable(f.docs[doc]) != comparable(l.docs[doc]):
-            out.append(f"{doc} 在前台与本机后台不同")
+    for doc, paths in DOC_VOLATILE.items():
+        seen = {name: without_paths(o.docs[doc], paths) for name, o in outcomes.items()}
+        if not seen["前台"] == seen["本机后台"] == seen["云端"]:
+            out.append(f"{doc} 不同：" + "；".join(f"{name} {json.dumps(d, ensure_ascii=False)[:600]}" for name, d in seen.items()))
     if f.report_index != l.report_index:
         out.append(f"report_index 在前台与本机后台不同：{f.report_index} 与 {l.report_index}")
     meta = run_meta("in-flight", jobs)

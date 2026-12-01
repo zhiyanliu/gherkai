@@ -353,8 +353,10 @@ class ReportStore(Protocol):
         created_at: 组合根生成的时间戳字符串（core 不取时钟；进 manifest 信封）。
 
         index.html 的导航链接（href）指向产物原位、不拷贝产物：local adapter 把 run 树内的 file:// 产物
-        相对化（目录可整体搬走、链接不断），其余情形 href 等于 ref；S3 adapter 的 href 恒等于 ref。href 是 core 自算的导航链接、
-        不受不透明铁律约束；ref 永远原样保留（铁律圈的是 ref，ADR 0027）。（产物拷贝式 materialize 已否决。）
+        相对化（目录可整体搬走、链接不断），树外的给 resolve() 之后编码的 file:// 绝对地址，带 scheme 的 href 等于 ref；S3 adapter
+        的 href 等于 ref。以 file:// 开头或不带 scheme、却取不回本机绝对路径的 ref 生成不了链接，两个 adapter 都把 href 写成 null、
+        入口页按文本显示这条引用。href 是 core 自算的导航链接、不受不透明铁律约束；ref 永远原样保留（铁律圈的是 ref，ADR 0027）。（产物拷贝式
+        materialize 已否决。）
         """
         ...
 

@@ -370,7 +370,9 @@ for (const outcome of ["passed", "failed"] as const) {
     }
     const expected: Record<string, unknown> = { type: "step_done", scenarioId: "sc:0", stepIndex: 0, status: outcome };
     if (outcome === "failed") Object.assign(expected, { errorType: "assertion_failed", message: "标题不是首页：设置" });
-    assert.deepEqual(events().find((e) => e.type === "step_done"), expected);  // 整条比对：没有 votes 键，也没有别的多余字段
+    // 这一步恰好发一条 step_done（同一步另发一条，core 会逐条追加、同一步在明细里出现两次），整条比对：没有 votes 键，也没有别的多余字段
+    const done = events().filter((e) => e.type === "step_done" && e.scenarioId === "sc:0" && e.stepIndex === 0);
+    assert.deepEqual(done, [expected]);
   });
 }
 

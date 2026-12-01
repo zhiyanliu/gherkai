@@ -35,7 +35,7 @@
 
 **为何 worker 上传、而非 core 去拉**：① "谁产出、谁知落点、谁上传"——worker 在容器内、最知道文件在哪/何时写完（与"产物落点自报"同源，[0028](./0028-transient-network-ssl-resilience.md) 留口子节）；② 让 core 去容器拉文件再传 S3，会把 ECS 卷/容器生命周期/S3 client 知识泄进核心，违背窄腰（[0016](./0016-execution-architecture-core-lib-run-model.md)）；③ 兑现 [0027](./0027-runreport-aggregation-index.md)「新引擎/新落点零改 core」契约——`s3://` 正是 `ResourceUri` 当初留的形态。
 
-**core 不改的代码级依据**（调查已逐行核实）：`ReportRef.ref`/`ReportStore.write` 为 `ResourceUri`（`core/gherkai_core/model.py` NewType）；`make_href` 对非 `file://` scheme（含 `s3://`）恒 `href==ref` 原样保留（只 `file://` 且落 run 树内才相对化，[0027](./0027-runreport-aggregation-index.md)「href 相对化」）；`index.html` 渲染只 `escape(href)` 拼 `<a>`，不 stat/open。
+**core 不改的代码级依据**（调查已逐行核实）：`ReportRef.ref`/`ReportStore.write` 为 `ResourceUri`（`core/gherkai_core/model.py` NewType）；`make_href` 对非 `file://` scheme（含 `s3://`）恒 `href==ref` 原样保留（只 `file://` 且落 run 树内才相对化，[0027](./0027-runreport-aggregation-index.md)「href 相对化」）；`index.html` 渲染只 `escape(href)` 拼 `<a>`（生成不了链接的引用按文本显示，见 0027 同一节），不 stat/open。
 
 ## 两引擎不对称：统一在 core/协议层，分头在 worker 上传实现层——但**都是"写本地→传→删本地"，无一方直写 S3**
 

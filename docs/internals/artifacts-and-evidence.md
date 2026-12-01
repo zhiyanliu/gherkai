@@ -18,7 +18,7 @@
 
 - **状态读运行态，明细读运行态点名的那一份，都不读 `index.html`**。读者先读运行态，按其中各 job 的 `result_id` 取 `jobs/` 下那一份，不按目录里有哪些文件读；`explain`、报告与 `run` 的收尾都这样读（[ADR 0030](../adr/0030-realtime-persistence-seam.md) 决定三「点名」条）。`index.html` 是从记录组装的 `RunResult`（运行态加被点名的判定明细）渲染的**派生视图**；`manifest.json` 不含判定（只有薄信封 + 扁平产物清单，靠 `run_id` 软引用回记录）。CI 判定读退出码或 `status --json`，scenario 与 step 的明细用 `explain --json`。
 - **`jobs/` 下的文件多于被点名的是正常的**：写序是「明细先、终态后」，读到某个 job 由执行结果写下的终态，它点名的那一份已落盘；由结束写结束的 job（没有启动的）没有判定明细，状态与说明只在运行态里（[ADR 0030](../adr/0030-realtime-persistence-seam.md) 决定三「commit point 的意义」）。`jobs/` 下可能有运行态没有点名的明细，如执行方在存下明细之后、写下终态之前停下，存下明细时 run 已被别处结束，或两个推进方重叠时后到的一方存下的那一份；它们不读、不列、不清理。被点名的那一份不在时（被删除或移动），读者按记录残缺处理，不改用目录里别的文件，见 §5。
-- **原始产物指针（`ref`）的权威落盘处只有被点名的判定明细**。`manifest.json` 每条只留 `href`（导航链接）、不留 `ref`；机读原始指针须取自判定明细（`explain --json`），不取自派生视图。
+- **原始产物指针（`ref`）的权威落盘处只有被点名的判定明细**。`manifest.json` 每条只留 `href`（导航链接）、不留 `ref`；机读原始指针须取自判定明细（`explain --json`），不取自派生视图。生成不了链接的那一条（`ref` 以 `file://` 开头或不带 scheme，却取不回本机的绝对路径，例如 `file://[`、`file://host/x`、相对路径与空串）`href` 为 `null`，本机与云端的报告相同，`index.html` 在这一行按文本显示 `ref` 原文、不给链接（[ADR 0027](../adr/0027-runreport-aggregation-index.md)「href 相对化」节）。
 
 > 权威：[ADR 0016](../adr/0016-execution-architecture-core-lib-run-model.md)（三层 port 切分：RunStore 控制面 / ResultStore 数据面 / ReportStore 派生视图）、[ADR 0027](../adr/0027-runreport-aggregation-index.md)（RunReport 即归集索引、manifest/index.html 形态、`href` 不含 `ref`）、[ADR 0030](../adr/0030-realtime-persistence-seam.md) 决定三（commit point 写序、点名与失败语义）；字段逐个的含义见 [`./cli-json-contract.md`](./cli-json-contract.md)（本文不重复字段表）。
 

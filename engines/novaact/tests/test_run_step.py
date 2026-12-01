@@ -234,7 +234,8 @@ def test_then_step_done_status_agrees_with_its_votes(captured, ballots, votes_n,
 
 @pytest.mark.parametrize("outcome", ["passed", "failed"])
 def test_deterministic_then_carries_no_votes(captured, outcome):
-    """使用方的确定性 Then 判 passed 或 failed 都不带票数：它不调 AI、不投票，即使 job 要求每个 AI 断言投三票。"""
+    """使用方的确定性 Then 判 passed 或 failed 都不带票数：它不调 AI、不投票，即使 job 要求每个 AI 断言投三票。这一步恰好发一条
+    step_done（同一步另发一条，core 会逐条追加、同一步在明细里出现两次），整条比对它的字段。"""
     saved = list(_d._REGISTRY)
     try:
         @_d.deterministic(r"^页面标题是 (?P<title>\S+)$", description="测试：确定性断言", example="Then 页面标题是 首页",
@@ -253,7 +254,8 @@ def test_deterministic_then_carries_no_votes(captured, outcome):
     expected = {"type": "step_done", "scenarioId": "sc:0", "stepIndex": 0, "status": outcome}
     if outcome == "failed":
         expected |= {"errorType": "assertion_failed", "message": "标题不是首页：设置"}
-    assert _done(captured) == expected  # 整条比对：没有 votes 键，也没有别的多余字段
+    done = [e for e in captured if e["type"] == "step_done" and (e["scenarioId"], e["stepIndex"]) == ("sc:0", 0)]
+    assert done == [expected]  # 恰好一条，整条比对：没有 votes 键，也没有别的多余字段
 
 
 # ---- act 中途网络瞬时失败 → error/network_error（ADR 0028 act 中途分类，对称 Midscene）----

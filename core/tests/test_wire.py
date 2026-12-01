@@ -377,6 +377,24 @@ def test_number_literal_limit_counts_the_minus_sign_and_scans_the_whole_line():
     assert isinstance(event_from_line(_line(x='"' + "9" * 500 + '"')), ScopeStarted)  # 字符串里的数字不计
 
 
+@pytest.mark.parametrize("text", ["1" + "+" * 64, "1.5" * 30, "1e" + "+" * 70, "0" * 70, "-" * 70],
+                         ids=["plus-signs", "repeated-points", "exponent-without-digits", "leading-zeros", "minus-signs"])
+def test_characters_outside_the_json_number_grammar_are_not_counted_as_a_number(text: str):
+    """数字记号按 JSON 的数字文法认（第 1 项）：数字之后不合文法的字符（一位数字后接 64 个加号、反复的小数点、没有数字的指数、前导
+    零之后的数字、成串的负号）不计入数字字面量，留给 JSON 解析器，报的是「不是 JSON」，不是一个并不存在的超长数字。"""
+    assert len(text) > 64
+    assert _rejected(_line(x=text)) == "事件行不是 JSON"
+
+
+def test_a_number_of_65_characters_by_the_json_grammar_is_too_long():
+    """合 JSON 数字文法、恰为 65 个字符的数字（负号、整数部分、小数部分与指数部分都有）仍以数字过长那一句拒绝；去掉末位、64 个字符的
+    接受。"""
+    long_number = "-1" + "2" * 40 + "." + "5" * 16 + "e+" + "3" * 4
+    assert len(long_number) == 65
+    assert _rejected(_line(x=long_number)) == "事件行里有超过 64 个字符的数字"
+    assert isinstance(event_from_line(_line(x=long_number[:-1])), ScopeStarted)
+
+
 def test_precheck_reports_whichever_limit_comes_first_on_the_line():
     """同一行里既有超深嵌套又有超长数字时，报排在前面的那一种；预检排在 JSON 解析之前，所以行里同时有 NaN 时也报预检的那一句。"""
     deep, long_number = _nested(40), "1" * 70

@@ -2,7 +2,11 @@
   "description": [
     "两个官方 worker 各个分支写出的事件行样本，每条是原始行文本（去掉行尾换行符之后交给解析的那一段）与它出自哪个 emit 点。",
     "Nova worker 按 json.dumps(ensure_ascii=False) 写（缺值写 null）；Midscene worker 按 JSON.stringify 写（紧凑分隔，丢掉值为",
-    "undefined 的键，null 照写）。每个 sequence 是一个 job 的事件流，job 给出它所属 job 的标识、目标与各 scenario 的 step 数。",
+    "undefined 的键，null 照写）。会话名、产物路径与固定说明取两个 worker 的生成函数与常量的实际结果（会话名规则、evidence 与设备诊断文件",
+    "的落点、执行前失败与会话丢失的说明），run 编号统一为 20261201T0102-ab12；设备会话丢失那一条由真实的 runStep 加设备替身写出。",
+    "引擎 SDK 写下的产物文件名照 SDK 的命名规则：Nova 的 trajectory 名取 act 指令的前 30 个字符（AI 断言经 act_get 发出，指令后接 SDK",
+    "拼上的输出格式说明），Midscene 的报告名以界面类型开头（桌面为 playwright，设备为 appium-webdriver）。",
+    "每个 sequence 是一个 job 的事件流，job 给出它所属 job 的标识、目标与各 scenario 的 step 数。",
     "全部样本都应当被协议核对接受（ADR 0024「事件的读法」条「应当接受」的一方）。改 worker 的事件写法时同步这里。"
   ],
   "sequences": [
@@ -44,7 +48,7 @@
           "line": "{\"type\": \"step_started\", \"scenarioId\": \"features/login.feature:3\", \"stepIndex\": 0}"
         },
         {
-          "source": "engines/novaact/gherkai_worker_novaact/run_scope.py _run_step（确定性注册表命中）",
+          "source": "engines/novaact/gherkai_worker_novaact/run_scope.py _run_step（确定性注册表命中，不产 evidence）",
           "line": "{\"type\": \"step_done\", \"scenarioId\": \"features/login.feature:3\", \"stepIndex\": 0, \"status\": \"passed\"}"
         },
         {
@@ -53,7 +57,7 @@
         },
         {
           "source": "engines/novaact/gherkai_worker_novaact/run_scope.py _run_step（AI 动作）与 _emit_step_done",
-          "line": "{\"type\": \"step_done\", \"scenarioId\": \"features/login.feature:3\", \"stepIndex\": 1, \"status\": \"passed\", \"cost\": {\"time_worked_s\": 9.3}, \"reportRefs\": [{\"kind\": \"trajectory\", \"ref\": \"file:///Users/dev/项目 报告/build#4?x=%41/novaact-logs/0f6e1c2a/act_1_搜索.html\", \"label\": \"trajectory\"}, {\"kind\": \"evidence\", \"ref\": \"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/evidence/login.feature_3/step-1/evidence.json\", \"label\": \"evidence\"}]}"
+          "line": "{\"type\": \"step_done\", \"scenarioId\": \"features/login.feature:3\", \"stepIndex\": 1, \"status\": \"passed\", \"cost\": {\"time_worked_s\": 9.3}, \"reportRefs\": [{\"kind\": \"trajectory\", \"ref\": \"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/nova-trajectories/0f6e1c2a-5b7d-4e2f-9a31-7c4d2b8e6f10/act_6a1d2c3b-0e4f-4a5b-8c7d-1e2f3a4b5c6d_在搜索框输入_首页_并搜索.html\", \"label\": \"trajectory\"}, {\"kind\": \"evidence\", \"ref\": \"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/nova-trajectories/evidence/features-login.feature-3-25f08496/step-1/evidence.json\", \"label\": \"evidence\"}]}"
         },
         {
           "source": "engines/novaact/gherkai_worker_novaact/run_scope.py _run_step",
@@ -61,7 +65,7 @@
         },
         {
           "source": "engines/novaact/gherkai_worker_novaact/run_scope.py _run_step（AI 断言投票）与 _emit_step_done",
-          "line": "{\"type\": \"step_done\", \"scenarioId\": \"features/login.feature:3\", \"stepIndex\": 2, \"status\": \"failed\", \"votes\": {\"yes\": 1, \"total\": 3}, \"cost\": {\"time_worked_s\": 27.0}, \"reportRefs\": [{\"kind\": \"trajectory\", \"ref\": \"file:///Users/dev/项目 报告/build#4?x=%41/novaact-logs/0f6e1c2a/act_2.html\", \"label\": \"trajectory 1\"}, {\"kind\": \"trajectory\", \"ref\": \"file:///Users/dev/项目 报告/build#4?x=%41/novaact-logs/0f6e1c2a/act_3.html\", \"label\": \"trajectory 2\"}, {\"kind\": \"trajectory\", \"ref\": \"file:///Users/dev/项目 报告/build#4?x=%41/novaact-logs/0f6e1c2a/act_4.html\", \"label\": \"trajectory 3\"}, {\"kind\": \"evidence\", \"ref\": \"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/evidence/login.feature_3/step-2/evidence.json\", \"label\": \"evidence\"}], \"errorType\": \"assertion_failed\", \"message\": \"AI 断言未过多数票（1/3）：进入词条页\"}"
+          "line": "{\"type\": \"step_done\", \"scenarioId\": \"features/login.feature:3\", \"stepIndex\": 2, \"status\": \"failed\", \"votes\": {\"yes\": 1, \"total\": 3}, \"cost\": {\"time_worked_s\": 27.0}, \"reportRefs\": [{\"kind\": \"trajectory\", \"ref\": \"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/nova-trajectories/0f6e1c2a-5b7d-4e2f-9a31-7c4d2b8e6f10/act_7b2e3d4c-1f5a-4b6c-9d8e-2f3a4b5c6d70_页面上显示词条标题,_format_output_with_.html\", \"label\": \"trajectory 1\"}, {\"kind\": \"trajectory\", \"ref\": \"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/nova-trajectories/0f6e1c2a-5b7d-4e2f-9a31-7c4d2b8e6f10/act_7b2e3d4c-1f5a-4b6c-9d8e-2f3a4b5c6d71_页面上显示词条标题,_format_output_with_.html\", \"label\": \"trajectory 2\"}, {\"kind\": \"trajectory\", \"ref\": \"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/nova-trajectories/0f6e1c2a-5b7d-4e2f-9a31-7c4d2b8e6f10/act_7b2e3d4c-1f5a-4b6c-9d8e-2f3a4b5c6d72_页面上显示词条标题,_format_output_with_.html\", \"label\": \"trajectory 3\"}, {\"kind\": \"evidence\", \"ref\": \"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/nova-trajectories/evidence/features-login.feature-3-25f08496/step-2/evidence.json\", \"label\": \"evidence\"}], \"errorType\": \"assertion_failed\", \"message\": \"AI 断言未过多数票（1/3）：页面上显示词条标题\"}"
         },
         {
           "source": "engines/novaact/gherkai_worker_novaact/run_scope.py _run_scenario",
@@ -76,8 +80,8 @@
           "line": "{\"type\": \"step_started\", \"scenarioId\": \"features/login.feature:11\", \"stepIndex\": 0}"
         },
         {
-          "source": "engines/novaact/gherkai_worker_novaact/run_scope.py _run_step（异常分支）",
-          "line": "{\"type\": \"step_done\", \"scenarioId\": \"features/login.feature:11\", \"stepIndex\": 0, \"status\": \"error\", \"errorType\": \"timeout\", \"message\": \"ActTimeoutError: act 超过 120 秒未返回（页面 https://app.example/login?gherkai_tunnel_token=***）\", \"cost\": {\"time_worked_s\": 120.5}, \"reportRefs\": [{\"kind\": \"trajectory\", \"ref\": \"file:///Users/dev/项目 报告/build#4?x=%41/novaact-logs/0f6e1c2a/act_5.html\", \"label\": \"trajectory\"}]}"
+          "source": "engines/novaact/gherkai_worker_novaact/run_scope.py _run_step（异常分支，_error_text 写成「类型: 信息」）",
+          "line": "{\"type\": \"step_done\", \"scenarioId\": \"features/login.feature:11\", \"stepIndex\": 0, \"status\": \"error\", \"errorType\": \"timeout\", \"message\": \"ActTimeoutError: act 超过 120 秒未返回（页面 https://app.example/login?gherkai_tunnel_token=***）\", \"cost\": {\"time_worked_s\": 120.5}, \"reportRefs\": [{\"kind\": \"trajectory\", \"ref\": \"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/nova-trajectories/0f6e1c2a-5b7d-4e2f-9a31-7c4d2b8e6f10/act_8c3f4e5d-2a6b-4c7d-8e9f-3a4b5c6d7e8f_打开设置页.html\", \"label\": \"trajectory\"}, {\"kind\": \"evidence\", \"ref\": \"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/nova-trajectories/evidence/features-login.feature-11-af2510e0/step-0/evidence.json\", \"label\": \"evidence\"}]}"
         },
         {
           "source": "engines/novaact/gherkai_worker_novaact/run_scope.py _run_scenario（scope 内短路）",
@@ -93,7 +97,7 @@
         },
         {
           "source": "engines/novaact/gherkai_worker_novaact/run_scope.py main（正常结束）",
-          "line": "{\"type\": \"scope_done\", \"scopeId\": \"login\", \"sessionId\": \"01JD3S5W8K2YQ7ZB0N4T6R9VXM\", \"reportRefs\": [{\"kind\": \"summary\", \"ref\": \"file:///Users/dev/项目 报告/build#4?x=%41/novaact-logs/0f6e1c2a/session_summary.json\", \"label\": \"Nova session summary\"}]}"
+          "line": "{\"type\": \"scope_done\", \"scopeId\": \"login\", \"sessionId\": \"01JD3S5W8K2YQ7ZB0N4T6R9VXM\", \"reportRefs\": [{\"kind\": \"summary\", \"ref\": \"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/nova-trajectories/0f6e1c2a-5b7d-4e2f-9a31-7c4d2b8e6f10/session_summary.json\", \"label\": \"Nova session summary\"}]}"
         }
       ]
     },
@@ -132,19 +136,19 @@
         },
         {
           "source": "engines/novaact/gherkai_worker_novaact/run_scope.py _run_step（AI 动作，产物经上传之后报 s3 引用）",
-          "line": "{\"type\": \"step_done\", \"scenarioId\": \"features/search.feature:5\", \"stepIndex\": 0, \"status\": \"passed\", \"cost\": {\"time_worked_s\": 4.25}, \"reportRefs\": [{\"kind\": \"trajectory\", \"ref\": \"s3://gherkai-artifacts-123456789012/runs/build#4?x/20261201T0102-ab12/search/novaact-logs/act_1.html\", \"label\": \"trajectory\"}, {\"kind\": \"evidence\", \"ref\": \"s3://gherkai-artifacts-123456789012/runs/build#4?x/20261201T0102-ab12/search/evidence/search.feature_5/step-0/evidence.json\", \"label\": \"evidence\"}]}"
+          "line": "{\"type\": \"step_done\", \"scenarioId\": \"features/search.feature:5\", \"stepIndex\": 0, \"status\": \"passed\", \"cost\": {\"time_worked_s\": 4.25}, \"reportRefs\": [{\"kind\": \"trajectory\", \"ref\": \"s3://gherkai-artifacts-123456789012/runs/build#4?x/20261201T0102-ab12/nova-trajectories/1a7f2b3c-6c8e-4f3a-0b42-8d5e3c9f7a21/act_9d4a5f6e-3b7c-4d8e-9f0a-4b5c6d7e8f9a_打开搜索页.html\", \"label\": \"trajectory\"}, {\"kind\": \"evidence\", \"ref\": \"s3://gherkai-artifacts-123456789012/runs/build#4?x/20261201T0102-ab12/nova-trajectories/evidence/features-search.feature-5-0becdfc5/step-0/evidence.json\", \"label\": \"evidence\"}]}"
         },
         {
           "source": "engines/novaact/gherkai_worker_novaact/run_scope.py _run_scenario",
           "line": "{\"type\": \"scenario_done\", \"scenarioId\": \"features/search.feature:5\", \"status\": \"passed\"}"
         },
         {
-          "source": "engines/novaact/gherkai_worker_novaact/run_scope.py _BrowserSession._release（StopBrowserSession 未成功返回）",
+          "source": "engines/novaact/gherkai_worker_novaact/run_scope.py _BrowserSession._release（StopBrowserSession 失败）",
           "line": "{\"type\": \"session_closed\", \"scopeId\": \"search\", \"sessionId\": \"01JD3T0B6Q1X2C3V4B5N6M7K8J\", \"name\": \"01JD3T0B6Q1X2C3V4B5N6M7K8J\", \"release\": \"unconfirmed\"}"
         },
         {
           "source": "engines/novaact/gherkai_worker_novaact/run_scope.py main（正常结束）",
-          "line": "{\"type\": \"scope_done\", \"scopeId\": \"search\", \"sessionId\": \"01JD3T0B6Q1X2C3V4B5N6M7K8J\", \"reportRefs\": [{\"kind\": \"summary\", \"ref\": \"s3://gherkai-artifacts-123456789012/runs/build#4?x/20261201T0102-ab12/search/novaact-logs/session_summary.json\", \"label\": \"Nova session summary\"}]}"
+          "line": "{\"type\": \"scope_done\", \"scopeId\": \"search\", \"sessionId\": \"01JD3T0B6Q1X2C3V4B5N6M7K8J\", \"reportRefs\": [{\"kind\": \"summary\", \"ref\": \"s3://gherkai-artifacts-123456789012/runs/build#4?x/20261201T0102-ab12/nova-trajectories/1a7f2b3c-6c8e-4f3a-0b42-8d5e3c9f7a21/session_summary.json\", \"label\": \"Nova session summary\"}]}"
         }
       ]
     },
@@ -167,7 +171,7 @@
       "lines": [
         {
           "source": "engines/novaact/gherkai_worker_novaact/run_scope.py main（precheck_job 不通过）",
-          "line": "{\"type\": \"scope_done\", \"scopeId\": \"unknown\", \"status\": \"error\", \"errorType\": \"precheck_failed\", \"message\": \"job 行的协议版本为 3，本 worker 只认 2\"}"
+          "line": "{\"type\": \"scope_done\", \"scopeId\": \"unknown\", \"status\": \"error\", \"errorType\": \"precheck_failed\", \"message\": \"这个 job 的格式版本是 3，这个 worker 认的是 2：命令行工具与 worker 的版本不一致，请把两者装成同一版本（云端用与命令行工具同版本的 worker 镜像）。\"}"
         }
       ]
     },
@@ -190,11 +194,11 @@
       "lines": [
         {
           "source": "engines/novaact/gherkai_worker_novaact/run_scope.py _BrowserSession._report_unresolved_start",
-          "line": "{\"type\": \"session_opened\", \"scopeId\": \"profile\", \"sessionId\": null, \"name\": \"gherkai-20261201T0102-ab12-2-profile\", \"origin\": \"attempted\"}"
+          "line": "{\"type\": \"session_opened\", \"scopeId\": \"profile\", \"sessionId\": null, \"name\": \"gherkai:20261201T0102-ab12:1900eab6c028483d:1:profile\", \"origin\": \"attempted\"}"
         },
         {
           "source": "engines/novaact/gherkai_worker_novaact/run_scope.py _BrowserSession._report_unresolved_start",
-          "line": "{\"type\": \"session_closed\", \"scopeId\": \"profile\", \"sessionId\": null, \"name\": \"gherkai-20261201T0102-ab12-2-profile\", \"release\": \"unconfirmed\"}"
+          "line": "{\"type\": \"session_closed\", \"scopeId\": \"profile\", \"sessionId\": null, \"name\": \"gherkai:20261201T0102-ab12:1900eab6c028483d:1:profile\", \"release\": \"unconfirmed\"}"
         }
       ]
     },
@@ -225,7 +229,7 @@
         },
         {
           "source": "engines/novaact/gherkai_worker_novaact/run_scope.py main（会话预热失败）",
-          "line": "{\"type\": \"scope_done\", \"scopeId\": \"tunnel\", \"sessionId\": \"01JD3V9H8G7F6D5S4A3Q2W1E0R\", \"status\": \"error\", \"errorType\": \"precheck_failed\", \"message\": \"会话预热地址 https://abc.ngrok.app/?gherkai_tunnel_token=*** 返回 502\"}"
+          "line": "{\"type\": \"scope_done\", \"scopeId\": \"tunnel\", \"sessionId\": \"01JD3V9H8G7F6D5S4A3Q2W1E0R\", \"status\": \"error\", \"errorType\": \"precheck_failed\", \"message\": \"隧道会话预热被拒绝：边缘节点没有收到有效的隧道会话 cookie——浏览器可能没有保存或没有带上它，或隧道在预热期间重建；请确认隧道仍在、浏览器允许安全 cookie，必要时换浏览器或设备后重新提交\"}"
         }
       ]
     },
@@ -248,7 +252,7 @@
       "lines": [
         {
           "source": "engines/midscene/src/device/device-session.mts sessionOpenedEvent",
-          "line": "{\"type\":\"session_opened\",\"scopeId\":\"checkout\",\"sessionId\":\"arn:aws:devicefarm:us-west-2:123456789012:session:6f1c2a/9d8e7f/00000\",\"name\":\"gherkai:20261201T0102-ab12:ab12:1:checkout\",\"origin\":\"created\",\"device\":{\"platform\":\"android\",\"model\":\"Redmi Note 13\",\"osVersion\":\"15\",\"unit\":null}}"
+          "line": "{\"type\":\"session_opened\",\"scopeId\":\"checkout\",\"sessionId\":\"arn:aws:devicefarm:us-west-2:123456789012:session:6f1c2a/9d8e7f/00000\",\"name\":\"gherkai:20261201T0102-ab12:c7761e58969f7edd:1:checkout\",\"origin\":\"created\",\"device\":{\"platform\":\"android\",\"model\":\"Redmi Note 13\",\"osVersion\":\"15\",\"unit\":null}}"
         },
         {
           "source": "engines/midscene/src/worker/run-scope.mts runScope",
@@ -264,7 +268,7 @@
         },
         {
           "source": "engines/midscene/src/worker/run-scope.mts runStep（AI 动作）",
-          "line": "{\"type\":\"step_done\",\"scenarioId\":\"features/checkout.feature:8\",\"stepIndex\":0,\"status\":\"passed\",\"cost\":{\"tokens\":1915},\"reportRefs\":[{\"kind\":\"evidence\",\"ref\":\"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/evidence/checkout.feature_8/step-0/evidence.json\",\"label\":\"evidence\"}]}"
+          "line": "{\"type\":\"step_done\",\"scenarioId\":\"features/checkout.feature:8\",\"stepIndex\":0,\"status\":\"passed\",\"cost\":{\"tokens\":1915},\"reportRefs\":[{\"kind\":\"evidence\",\"ref\":\"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/midscene-run/evidence/features_checkout.feature_8-090cbc15/step-0/evidence.json\",\"label\":\"evidence\"}]}"
         },
         {
           "source": "engines/midscene/src/worker/run-scope.mts runStep",
@@ -272,7 +276,7 @@
         },
         {
           "source": "engines/midscene/src/worker/run-scope.mts runStep（AI 断言投票）",
-          "line": "{\"type\":\"step_done\",\"scenarioId\":\"features/checkout.feature:8\",\"stepIndex\":1,\"status\":\"passed\",\"votes\":{\"yes\":3,\"total\":3},\"cost\":{\"tokens\":5240},\"reportRefs\":[{\"kind\":\"evidence\",\"ref\":\"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/evidence/checkout.feature_8/step-1/evidence.json\",\"label\":\"evidence\"}]}"
+          "line": "{\"type\":\"step_done\",\"scenarioId\":\"features/checkout.feature:8\",\"stepIndex\":1,\"status\":\"passed\",\"votes\":{\"yes\":3,\"total\":3},\"cost\":{\"tokens\":5240},\"reportRefs\":[{\"kind\":\"evidence\",\"ref\":\"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/midscene-run/evidence/features_checkout.feature_8-090cbc15/step-1/evidence.json\",\"label\":\"evidence\"}]}"
         },
         {
           "source": "engines/midscene/src/worker/run-scope.mts runScope",
@@ -280,11 +284,11 @@
         },
         {
           "source": "engines/midscene/src/device/device-session.mts sessionClosedEvent",
-          "line": "{\"type\":\"session_closed\",\"scopeId\":\"checkout\",\"sessionId\":\"arn:aws:devicefarm:us-west-2:123456789012:session:6f1c2a/9d8e7f/00000\",\"name\":\"gherkai:20261201T0102-ab12:ab12:1:checkout\",\"release\":\"confirmed\",\"observedS\":612.4,\"providerMinutes\":{\"total\":11,\"metered\":11,\"unmetered\":0}}"
+          "line": "{\"type\":\"session_closed\",\"scopeId\":\"checkout\",\"sessionId\":\"arn:aws:devicefarm:us-west-2:123456789012:session:6f1c2a/9d8e7f/00000\",\"name\":\"gherkai:20261201T0102-ab12:c7761e58969f7edd:1:checkout\",\"release\":\"confirmed\",\"observedS\":612.4,\"providerMinutes\":{\"total\":11,\"metered\":11,\"unmetered\":0}}"
         },
         {
-          "source": "engines/midscene/src/worker/run-scope.mts runScope（正常结束；device_session 引用不带 label）",
-          "line": "{\"type\":\"scope_done\",\"scopeId\":\"checkout\",\"sessionId\":\"arn:aws:devicefarm:us-west-2:123456789012:session:6f1c2a/9d8e7f/00000\",\"reportRefs\":[{\"kind\":\"report\",\"ref\":\"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/midscene_run/report/checkout.html\",\"label\":\"Midscene report\"},{\"kind\":\"device_session\",\"ref\":\"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/device-session/checkout.json\"}]}"
+          "source": "engines/midscene/src/worker/run-scope.mts runScope（正常结束；引擎报告在前、设备诊断文件的引用不带 label）",
+          "line": "{\"type\":\"scope_done\",\"scopeId\":\"checkout\",\"sessionId\":\"arn:aws:devicefarm:us-west-2:123456789012:session:6f1c2a/9d8e7f/00000\",\"reportRefs\":[{\"kind\":\"report\",\"ref\":\"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/midscene-run/report/appium-webdriver-2026-12-01_01-05-12-3f9a1c2b.html\",\"label\":\"Midscene report\"},{\"kind\":\"device_session\",\"ref\":\"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/midscene-run/device/checkout-d5491e7e/device-session.json\"}]}"
         }
       ]
     },
@@ -311,7 +315,7 @@
       "lines": [
         {
           "source": "engines/midscene/src/device/device-session.mts sessionOpenedEvent",
-          "line": "{\"type\":\"session_opened\",\"scopeId\":\"ios-app\",\"sessionId\":\"arn:aws:devicefarm:us-west-2:123456789012:session:6f1c2a/9d8e7f/00001\",\"name\":\"gherkai:20261201T0102-ab12:ab12:3:ios-app\",\"origin\":\"created\",\"device\":{\"platform\":\"ios\",\"model\":\"iPhone 15\",\"osVersion\":\"17.4\",\"unit\":\"u-01\"}}"
+          "line": "{\"type\":\"session_opened\",\"scopeId\":\"ios-app\",\"sessionId\":\"arn:aws:devicefarm:us-west-2:123456789012:session:6f1c2a/9d8e7f/00001\",\"name\":\"gherkai:20261201T0102-ab12:852c36dc7ba07f41:1:ios-app\",\"origin\":\"created\",\"device\":{\"platform\":\"ios\",\"model\":\"iPhone 15\",\"osVersion\":\"17.4\",\"unit\":\"u-01\"}}"
         },
         {
           "source": "engines/midscene/src/worker/run-scope.mts runScope",
@@ -326,8 +330,8 @@
           "line": "{\"type\":\"step_started\",\"scenarioId\":\"features/app.feature:6\",\"stepIndex\":0}"
         },
         {
-          "source": "engines/midscene/src/worker/run-scope.mts runStep（异常分支）",
-          "line": "{\"type\":\"step_done\",\"scenarioId\":\"features/app.feature:6\",\"stepIndex\":0,\"status\":\"error\",\"errorType\":\"engine_error\",\"message\":\"命令结果未知：这一步可能已执行也可能未执行\",\"cost\":{\"tokens\":802},\"reportRefs\":[{\"kind\":\"evidence\",\"ref\":\"s3://gherkai-artifacts-123456789012/runs/build#4?x/20261201T0102-ab12/ios-app/evidence/app.feature_6/step-0/evidence.json\",\"label\":\"evidence\"}]}"
+          "source": "engines/midscene/src/worker/run-scope.mts runStep（异常分支：命令守卫判结果未知，按归类标记记 engine_error）",
+          "line": "{\"type\":\"step_done\",\"scenarioId\":\"features/app.feature:6\",\"stepIndex\":0,\"status\":\"error\",\"errorType\":\"engine_error\",\"message\":\"设备在等待时间内没有回应，这一步可能已执行也可能未执行\",\"cost\":{\"tokens\":802},\"reportRefs\":[{\"kind\":\"evidence\",\"ref\":\"s3://gherkai-artifacts-123456789012/runs/build#4?x/20261201T0102-ab12/midscene-run/evidence/features_app.feature_6-36bb022f/step-0/evidence.json\",\"label\":\"evidence\"}]}"
         },
         {
           "source": "engines/midscene/src/worker/run-scope.mts runScenario（scope 内短路）",
@@ -338,12 +342,28 @@
           "line": "{\"type\":\"scenario_done\",\"scenarioId\":\"features/app.feature:6\",\"status\":\"error\"}"
         },
         {
-          "source": "engines/midscene/src/device/device-session.mts sessionClosedEvent",
-          "line": "{\"type\":\"session_closed\",\"scopeId\":\"ios-app\",\"sessionId\":\"arn:aws:devicefarm:us-west-2:123456789012:session:6f1c2a/9d8e7f/00001\",\"name\":\"gherkai:20261201T0102-ab12:ab12:3:ios-app\",\"release\":\"unconfirmed\",\"observedS\":95,\"providerMinutes\":{\"total\":2}}"
+          "source": "engines/midscene/src/worker/run-scope.mts runScope（scenario 前核对的存活探测通过）",
+          "line": "{\"type\":\"scenario_started\",\"scenarioId\":\"features/app.feature:14\"}"
         },
         {
-          "source": "engines/midscene/src/worker/run-scope.mts scopeErrorEvent（执行中途终止）",
-          "line": "{\"type\":\"scope_done\",\"scopeId\":\"ios-app\",\"sessionId\":\"arn:aws:devicefarm:us-west-2:123456789012:session:6f1c2a/9d8e7f/00001\",\"status\":\"error\",\"errorType\":\"session_lost\",\"message\":\"远程访问会话在执行中途已停止（状态 COMPLETED）\",\"reportRefs\":[{\"kind\":\"device_session\",\"ref\":\"s3://gherkai-artifacts-123456789012/runs/build#4?x/20261201T0102-ab12/ios-app/device-session/ios-app.json\"}]}"
+          "source": "engines/midscene/src/worker/run-scope.mts runStep",
+          "line": "{\"type\":\"step_started\",\"scenarioId\":\"features/app.feature:14\",\"stepIndex\":0}"
+        },
+        {
+          "source": "engines/midscene/src/worker/run-scope.mts runStep（AI 断言投完三票、暂定 passed，之后复原发现会话已结束，最终判定改为 error / session_lost，votes 照留）",
+          "line": "{\"type\":\"step_done\",\"scenarioId\":\"features/app.feature:14\",\"stepIndex\":0,\"status\":\"error\",\"votes\":{\"yes\":3,\"total\":3},\"cost\":{\"tokens\":5241},\"errorType\":\"session_lost\",\"message\":\"远程访问会话在执行中途结束，本 scope 余下的 step 未执行；可缩短 scope 或检查是否有人手动停止了会话\",\"reportRefs\":[{\"kind\":\"evidence\",\"ref\":\"s3://gherkai-artifacts-123456789012/runs/build#4?x/20261201T0102-ab12/midscene-run/evidence/features_app.feature_14-773a7d6e/step-0/evidence.json\",\"label\":\"evidence\"}]}"
+        },
+        {
+          "source": "engines/midscene/src/worker/run-scope.mts runScope",
+          "line": "{\"type\":\"scenario_done\",\"scenarioId\":\"features/app.feature:14\",\"status\":\"error\"}"
+        },
+        {
+          "source": "engines/midscene/src/device/device-session.mts sessionClosedEvent",
+          "line": "{\"type\":\"session_closed\",\"scopeId\":\"ios-app\",\"sessionId\":\"arn:aws:devicefarm:us-west-2:123456789012:session:6f1c2a/9d8e7f/00001\",\"name\":\"gherkai:20261201T0102-ab12:852c36dc7ba07f41:1:ios-app\",\"release\":\"unconfirmed\",\"observedS\":95,\"providerMinutes\":{\"total\":2}}"
+        },
+        {
+          "source": "engines/midscene/src/worker/run-scope.mts scopeErrorEvent（执行中途终止：说明取自判定会话丢失的那一步）",
+          "line": "{\"type\":\"scope_done\",\"scopeId\":\"ios-app\",\"sessionId\":\"arn:aws:devicefarm:us-west-2:123456789012:session:6f1c2a/9d8e7f/00001\",\"status\":\"error\",\"errorType\":\"session_lost\",\"message\":\"远程访问会话在执行中途结束，本 scope 余下的 step 未执行；可缩短 scope 或检查是否有人手动停止了会话\",\"reportRefs\":[{\"kind\":\"report\",\"ref\":\"s3://gherkai-artifacts-123456789012/runs/build#4?x/20261201T0102-ab12/midscene-run/report/appium-webdriver-2026-12-01_01-09-40-7c2d9e1f.html\",\"label\":\"Midscene report\"},{\"kind\":\"device_session\",\"ref\":\"s3://gherkai-artifacts-123456789012/runs/build#4?x/20261201T0102-ab12/midscene-run/device/ios-app-90c9cb8d/device-session.json\"}]}"
         }
       ]
     },
@@ -366,23 +386,23 @@
       "lines": [
         {
           "source": "engines/midscene/src/device/device-session.mts sessionOpenedEvent（按会话名找回的孤儿会话，不带 device）",
-          "line": "{\"type\":\"session_opened\",\"scopeId\":\"android-app\",\"sessionId\":\"arn:aws:devicefarm:us-west-2:123456789012:session:6f1c2a/9d8e7f/00002\",\"name\":\"gherkai:20261201T0102-ab12:ab12:4:android-app\",\"origin\":\"discovered\"}"
+          "line": "{\"type\":\"session_opened\",\"scopeId\":\"android-app\",\"sessionId\":\"arn:aws:devicefarm:us-west-2:123456789012:session:6f1c2a/9d8e7f/00002\",\"name\":\"gherkai:20261201T0102-ab12:b68563d20b5bda07:1:android-app\",\"origin\":\"discovered\"}"
         },
         {
           "source": "engines/midscene/src/device/device-session.mts sessionClosedEvent（没有设备分钟时不带 providerMinutes）",
-          "line": "{\"type\":\"session_closed\",\"scopeId\":\"android-app\",\"sessionId\":\"arn:aws:devicefarm:us-west-2:123456789012:session:6f1c2a/9d8e7f/00002\",\"name\":\"gherkai:20261201T0102-ab12:ab12:4:android-app\",\"release\":\"confirmed\",\"observedS\":3.5}"
+          "line": "{\"type\":\"session_closed\",\"scopeId\":\"android-app\",\"sessionId\":\"arn:aws:devicefarm:us-west-2:123456789012:session:6f1c2a/9d8e7f/00002\",\"name\":\"gherkai:20261201T0102-ab12:b68563d20b5bda07:1:android-app\",\"release\":\"confirmed\",\"observedS\":3.5}"
         },
         {
           "source": "engines/midscene/src/device/device-session.mts sessionOpenedEvent（结果未知的创建尝试）",
-          "line": "{\"type\":\"session_opened\",\"scopeId\":\"android-app\",\"sessionId\":null,\"name\":\"gherkai:20261201T0102-ab12:ab12:5:android-app\",\"origin\":\"attempted\"}"
+          "line": "{\"type\":\"session_opened\",\"scopeId\":\"android-app\",\"sessionId\":null,\"name\":\"gherkai:20261201T0102-ab12:b68563d20b5bda07:2:android-app\",\"origin\":\"attempted\"}"
         },
         {
-          "source": "engines/midscene/src/device/device-session.mts sessionClosedEvent（结果未知的创建尝试）",
-          "line": "{\"type\":\"session_closed\",\"scopeId\":\"android-app\",\"sessionId\":null,\"name\":\"gherkai:20261201T0102-ab12:ab12:5:android-app\",\"release\":\"unconfirmed\",\"observedS\":null}"
+          "source": "engines/midscene/src/device/device-session.mts sessionClosedEvent（结果未知的创建尝试，observedS 写 null）",
+          "line": "{\"type\":\"session_closed\",\"scopeId\":\"android-app\",\"sessionId\":null,\"name\":\"gherkai:20261201T0102-ab12:b68563d20b5bda07:2:android-app\",\"release\":\"unconfirmed\",\"observedS\":null}"
         },
         {
-          "source": "engines/midscene/src/worker/run-scope.mts scopeErrorEvent（执行前失败，会话标识为 null）",
-          "line": "{\"type\":\"scope_done\",\"scopeId\":\"android-app\",\"sessionId\":null,\"status\":\"error\",\"errorType\":\"acquire_timeout\",\"message\":\"在 600 秒内没有拿到可用设备\"}"
+          "source": "engines/midscene/src/worker/run-scope.mts scopeErrorEvent（执行前失败，没有在用的会话时 sessionId 为 null，带设备诊断文件的引用）",
+          "line": "{\"type\":\"scope_done\",\"scopeId\":\"android-app\",\"sessionId\":null,\"status\":\"error\",\"errorType\":\"acquire_timeout\",\"message\":\"在等待时间内没有拿到可用设备，请稍后重试或调大获取设备的等待时间\",\"reportRefs\":[{\"kind\":\"device_session\",\"ref\":\"s3://gherkai-artifacts-123456789012/runs/build#4?x/20261201T0102-ab12/midscene-run/device/android-app-48fb0432/device-session.json\"}]}"
         }
       ]
     },
@@ -404,8 +424,8 @@
       },
       "lines": [
         {
-          "source": "engines/midscene/src/worker/run-scope.mts scopeErrorEvent（建会话之前的自检，sessionId 为 undefined 时不写这个键）",
-          "line": "{\"type\":\"scope_done\",\"scopeId\":\"tablet\",\"status\":\"error\",\"errorType\":\"precheck_failed\",\"message\":\"设备池里没有系统版本为 9 的 Android 设备\"}"
+          "source": "engines/midscene/src/worker/run-scope.mts scopeErrorEvent（precheckJob 不通过：job 墙钟预算超过目标的会话上限）",
+          "line": "{\"type\":\"scope_done\",\"scopeId\":\"tablet\",\"status\":\"error\",\"errorType\":\"precheck_failed\",\"message\":\"这个 job 的墙钟预算 99999 秒超过了 Android 网页的会话上限 8880 秒。请调低这个 scope 的 @timeout 或 --default-job-timeout。\"}"
         }
       ]
     },
@@ -444,19 +464,19 @@
         },
         {
           "source": "engines/midscene/src/worker/run-scope.mts runStep（AI 断言投票）",
-          "line": "{\"type\":\"step_done\",\"scenarioId\":\"features/cart.feature:3\",\"stepIndex\":0,\"status\":\"failed\",\"votes\":{\"yes\":0,\"total\":1},\"cost\":{\"tokens\":733},\"errorType\":\"assertion_failed\",\"message\":\"AI 断言未过多数票（0/1）：购物车里有 2 件商品\",\"reportRefs\":[{\"kind\":\"evidence\",\"ref\":\"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/evidence/cart.feature_3/step-0/evidence.json\",\"label\":\"evidence\"}]}"
+          "line": "{\"type\":\"step_done\",\"scenarioId\":\"features/cart.feature:3\",\"stepIndex\":0,\"status\":\"failed\",\"votes\":{\"yes\":0,\"total\":1},\"cost\":{\"tokens\":733},\"errorType\":\"assertion_failed\",\"message\":\"AI 断言未过多数票（0/1）：购物车里有 2 件商品\",\"reportRefs\":[{\"kind\":\"evidence\",\"ref\":\"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/midscene-run/evidence/features_cart.feature_3-3e88e567/step-0/evidence.json\",\"label\":\"evidence\"}]}"
         },
         {
           "source": "engines/midscene/src/worker/run-scope.mts runScope",
           "line": "{\"type\":\"scenario_done\",\"scenarioId\":\"features/cart.feature:3\",\"status\":\"failed\"}"
         },
         {
-          "source": "engines/midscene/src/worker/surface-desktop.mts 会话释放之后",
+          "source": "engines/midscene/src/worker/surface-desktop.mts 会话释放之后（桌面会话不带 observedS）",
           "line": "{\"type\":\"session_closed\",\"scopeId\":\"cart\",\"sessionId\":\"01JD3W2E3R4T5Y6U7I8O9P0A1S\",\"name\":\"01JD3W2E3R4T5Y6U7I8O9P0A1S\",\"release\":\"confirmed\"}"
         },
         {
           "source": "engines/midscene/src/worker/run-scope.mts runScope（正常结束）",
-          "line": "{\"type\":\"scope_done\",\"scopeId\":\"cart\",\"sessionId\":\"01JD3W2E3R4T5Y6U7I8O9P0A1S\",\"reportRefs\":[{\"kind\":\"report\",\"ref\":\"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/midscene_run/report/cart.html\",\"label\":\"Midscene report\"}]}"
+          "line": "{\"type\":\"scope_done\",\"scopeId\":\"cart\",\"sessionId\":\"01JD3W2E3R4T5Y6U7I8O9P0A1S\",\"reportRefs\":[{\"kind\":\"report\",\"ref\":\"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/midscene-run/report/playwright-2026-12-01_01-12-03-a8e4b6d0.html\",\"label\":\"Midscene report\"}]}"
         }
       ]
     },

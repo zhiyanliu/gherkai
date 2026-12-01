@@ -66,7 +66,7 @@ class ReportStore(Protocol):
 
 - **返回 `ResourceUri` 而非 `Path`**：`LocalReportStore` 回 `file://…/index.html`，`S3ReportStore` 回 `s3://…/index.html`（ADR 0030 决定六）——**同一签名容两种落点**，否则 S3 adapter 被迫返回 `Path` 包 `s3://`（`Path` 会把 `s3://b/x` 折成 `s3:/b/x`，错）。`ResourceUri = NewType("ResourceUri", str)`（定义在 `core/gherkai_core/model.py`）：把这个**本就存在于 `ReportRef.ref` 注释里**的约定提升成命名类型，统一「`ReportRef.ref` 与 `write` 返回值都是带 scheme 的资源指针」。比裸 `str` 多一层意图、又零运行时成本/零依赖（运行时即 `str`）。消费端（cli/WebUI）只当 URI 用、不 stat/open——**唯一例外**是 `explain` / `compose.read_resource` 对 `kind == "evidence"` 的自有 schema ref 解引用（见上 `ref` 条）。
   - 实现注意：`LocalReportStore` 内 `index_path.resolve().as_uri()`——`as_uri()` 要求绝对路径，而 cli 默认 `--report-dir` 是相对的（`reports`），不 `resolve()` 会抛 `ValueError`。
-- **`index.html` 链接（`href`）指向产物原位**：不拷贝、不搬运产物。`href` 是 core 自己生成的**导航链接**（`index.html` 的 `<a href>`），local 相对化、cloud 恒等于 `ref`（见下「href 相对化」）。
+- **`index.html` 链接（`href`）指向产物原位**：不拷贝、不搬运产物。`href` 是 core 自己生成的**导航链接**（`index.html` 的 `<a href>`），local 相对化、cloud 等于 `ref`，生成不了链接的引用两边都按文本给出（见下「href 相对化」）。
 
 > **`ref` 由 worker 定，`href` 由 core 算——铁律圈的是 `ref`，不是 `href`（关键边界，别混）**：
 > - `ReportRef.ref` 指向**哪**是 **worker** 决定的——`--backend local`(subprocess) worker 产物落本地、报 `file://`；`--backend cloud`(Fargate) worker（或 subprocess+注入落点的内部预演路径，[0016](./0016-execution-architecture-core-lib-run-model.md) 决策 B）**自己上传 S3**、报 `s3://`（[0029](./0029-engine-artifacts-to-s3.md)，落点由组合根注入的 S3 配置驱动、注入即上传）。**ReportStore 不上传 worker 产物、不碰其持久化**（per-worker by-design，[0016](./0016-execution-architecture-core-lib-run-model.md)「worker 产物持久化 ⊥ store」），只**不透明搬运**这个 `ref`（不 stat/fetch/open/**改写**——包括绝不把 `ref` 从绝对改成相对）。
@@ -90,13 +90,13 @@ class ReportStore(Protocol):
 - **归位的另一收益**：产物不再落相对 worker cwd 的固定 `midscene_run/`（每 run 覆盖、与 run 无关），
   而是 run 专属目录——为云端归集/上传（产物 S3 key 镜像这棵 run 树、与 manifest/index 同 `<prefix>/<run_id>/` 前缀，[0029](./0029-engine-artifacts-to-s3.md)；产物持久化归 worker，见 [0016](./0016-execution-architecture-core-lib-run-model.md)「worker 产物持久化 ⊥ store」）提供按 run 划分的落点，两引擎落点对称、处理一致。
 
-### href 相对化（local 相对 / cloud 恒等 ref）
+### href 相对化（local 相对 / cloud 等于 ref；生成不了链接的按文本给出）
 
 `collect_report_index` 经 `make_href(rr)` 回调算每条 `href`（`ref` 永远原样保留、不改写）：
-- **local**：`ref` 是本地文件（`file://` 开头的去掉这个开头取回路径，不按 URI 拆分与解码，[0024](./0024-worker-core-protocol.md)「事件的读法」条第 8 项；不带 scheme 的裸本地路径原样当作路径）且取回的路径落在 run 目录树内 → `href` = 相对 run 目录的路径（`resolve()` 后再 `relative_to`，防 macOS `/tmp`↔`/private/tmp` symlink 造假 `ValueError`），写进链接时按 URL 的规则做百分号编码，路径里的 `#`、`?`、`%` 不改变它指向的文件；取回的路径落在 run 目录树外（如 worker 没吃到落点环境变量而落 SDK 临时目录）→ `href` 取 `file://` 接百分号编码之后的绝对路径（绝对、该条不可移植——并非所有 local href 都相对），同样不因这几个字符指向别处；`s3://` 引用 → `href` = `ref`，原样不拆（读它时拆出桶名与对象键的取法见 0024「事件的读法」条第 8 项）。
-- **cloud（S3）**：`href` 恒 = `ref`（`s3://` 全局可寻址、无相对必要）。
-- **只按 scheme 分支（`file://` 与裸本地路径由取回的路径算链接、其余 identity），绝不按 `kind` 分支**——后者才是铁律点名禁止的。为算相对 href 而读 `ref` 字符串（去掉 `file://` 开头取回路径）**不越铁律**：铁律「禁止解析」的宾语是产物**内容**（HTML/trajectory 字节），非 `ref` 指针串；「算一个链接」本就要读 `ref`。
-- **解析不出的 `ref` 不抛错**：协议核对只核 `ref` 是字符串（[0024](./0024-worker-core-protocol.md)「事件的读法」条第 8 项），它不一定是合法的 URI；href 相对化与 `index.html` 的链接生成对任何字符串都不抛错，生成不了链接时这一条按文本给出。替身上实测：`file://[` 过得了协议核对，按 URI 解析时生成报告链接即 `urlparse` 抛错。
+- **local**：`ref` 是本地文件（`file://` 开头的去掉这个开头取回路径，不按 URI 拆分与解码，[0024](./0024-worker-core-protocol.md)「事件的读法」条第 8 项；不带 scheme 的裸本地路径原样当作路径）且取回的路径落在 run 目录树内 → `href` = 相对 run 目录的路径（`resolve()` 后再 `relative_to`，防 macOS `/tmp`↔`/private/tmp` symlink 造假 `ValueError`），写进链接时按 URL 的规则做百分号编码，路径里的 `#`、`?`、`%` 不改变它指向的文件；取回的路径落在 run 目录树外（如 worker 没吃到落点环境变量而落 SDK 临时目录）→ `href` 取 `file://` 接 `resolve()` 之后的绝对路径、经百分号编码（绝对、该条不可移植——并非所有 local href 都相对），同样不因这几个字符指向别处。用 `resolve()` 之后的路径是为了让链接打开的与读取的是同一个文件：读取时文件系统先跟随符号链接、再处理 `..`，URL 按字面消去 `..`；替身上实测，树外引用写成「目录符号链接/..」时读到的是链接目标的上一层里的文件，按原样路径生成的链接打开的是另一个文件；`s3://` 引用 → `href` = `ref`，原样不拆（读它时拆出桶名与对象键的取法见 0024「事件的读法」条第 8 项）。
+- **cloud（S3）**：`href` = `ref`（`s3://` 全局可寻址、无相对必要）；生成不了链接的引用与 local 同一条判据（下「解析不出的 `ref` 不抛错」条）。
+- **只按 scheme 分支（`file://` 开头的与不带 scheme 的由取回的路径算链接、带别的 scheme 的 identity），绝不按 `kind` 分支**——后者才是铁律点名禁止的。为算相对 href 而读 `ref` 字符串（去掉 `file://` 开头取回路径）**不越铁律**：铁律「禁止解析」的宾语是产物**内容**（HTML/trajectory 字节），非 `ref` 指针串；「算一个链接」本就要读 `ref`。
+- **解析不出的 `ref` 不抛错**：协议核对只核 `ref` 是字符串（[0024](./0024-worker-core-protocol.md)「事件的读法」条第 8 项），它不一定是合法的 URI；href 相对化与 `index.html` 的链接生成对任何字符串都不抛错，生成不了链接时这一条按文本给出。判据只有一条，local 与 cloud 相同：引用以 `file://` 开头或不带 scheme，而取不回本机的绝对路径（`file://[`、指向别的主机的 `file://`、相对路径、空串）。这样的引用拿来当链接，打开的不是读取时读的那个文件（相对的串按入口页所在目录解析，空串打开入口页自己），或根本解析不了。形态：manifest 的 `report_index` 里这一项照常给出、`href` 为 null（与 `scenario_id`、`step_index` 缺值同一种写法），`index.html` 在这一行显示引用的原文、不生成 `<a>`，空串写明引用为空。替身上实测：`file://[` 过得了协议核对，按 URI 解析时生成报告链接即 `urlparse` 抛错；它与空串曾被渲染成链接。
 
 **职责边界（三 port 正交，[0016](./0016-execution-architecture-core-lib-run-model.md)）**：`RunStore`=控制面（definition `RunMeta` + 运行态 `RunState`：status/血缘；job 与 run 状态的权威）、`ResultStore`=数据面（对 scenario、step 与归因负责；每次保存一份、带标识，用哪一份由 job 的终态点名）、`ReportStore`=**纯派生只读导航视图**（从记录生成、永不作 CI 判定源；脚本读状态用 `status --json`）。状态的权威与点名见 [0030](./0030-realtime-persistence-seam.md) 决定三。
 
@@ -111,13 +111,13 @@ class ReportStore(Protocol):
   "created_at": "...",           // 组合根生成的时间戳（字符串，由调用方传入）
   "report_index": [              // 扁平投影，便于 CI/WebUI 直接遍历
     { "scope_id": "...", "scenario_id": "..."|null, "step_index": N|null, "engine": "...", "kind": "...",
-      "href": "...", "label": "..." }   // 只有 href（导航链接）——原始 ref 不进 manifest，见下
+      "href": "...", "label": "..." }   // 只有 href（导航链接，生成不了链接时为 null）——原始 ref 不进 manifest，见下
   ]
 }
 ```
 
 - `report_index` 从 `write` 收到的 `RunResult` 树（由记录组装，见上「ReportStore 接口：整 run 一次写」）一次投影（含全部 report_refs 三级，**不走逐条 append**）；**粒度由 `scenario_id`/`step_index` 是否为 null 表达**：`scenario_id=null` = scope 级；`scenario_id` 非空且 `step_index=null` = scenario 级；两者都非空 = step 级（同 scenario 多 trajectory 靠 step_index 区分）。
-- **每条只含 `href`（导航链接），不含 `ref`**（曾有 `ref` 字段，随 materialize 一并移除）。理由：① manifest 是**纯派生导航视图**，`href` 承担全部导航语义、无人读 `ref`（index.html 渲染只用 `href`；全仓无生产代码回读 manifest.json）；② 若保留 `ref`，`href` 相对化后 `ref` 因铁律必须留绝对（不能相对化它）→ 变成一条**无人读却泄漏机器路径的绝对 `file://`**。删 `ref` 既消冗余又消泄漏。**原始不透明指针 `ref` 的权威落盘处收敛到判定明细（ResultStore，取被点名的那一份）+ 内存 `RunResult`**——未来 WebUI/CI 要原始指针应取被点名的那一份明细（经 `explain --json`），不向派生 report 视图要，这反而强化了三层分层。（这是 manifest schema 契约变更，本仓无 in-repo 消费者故低风险，仍记为契约变更防漂移。）
+- **每条只含 `href`（导航链接），不含 `ref`**（曾有 `ref` 字段，随 materialize 一并移除）。理由：① manifest 是**纯派生导航视图**，`href` 承担全部导航语义、无人读 `ref`（index.html 渲染用 `href`，`href` 为 null 的那几行另从传入的 `RunResult` 取引用原文按文本显示——这样的引用按判据不是本机的绝对路径，不涉及下面说的泄漏；全仓无生产代码回读 manifest.json）；② 若保留 `ref`，`href` 相对化后 `ref` 因铁律必须留绝对（不能相对化它）→ 变成一条**无人读却泄漏机器路径的绝对 `file://`**。删 `ref` 既消冗余又消泄漏。**原始不透明指针 `ref` 的权威落盘处收敛到判定明细（ResultStore，取被点名的那一份）+ 内存 `RunResult`**——未来 WebUI/CI 要原始指针应取被点名的那一份明细（经 `explain --json`），不向派生 report 视图要，这反而强化了三层分层。（这是 manifest schema 契约变更，本仓无 in-repo 消费者故低风险，仍记为契约变更防漂移。）
 - index.html 的 run 摘要 + 整棵判定明细树（job→scenario→step，各级上色 + step 级 votes/error_type·message/shortcircuited 旁注）**直接用 `write` 收到的 `RunResult`**（由记录组装）渲染，不从 manifest 读（manifest 不含 result）。
 - **manifest 不内嵌 `to_dict(result)`**（曾考虑、否决）：那会让派生视图承载判定真值副本（与 `ResultStore`/`RunStore` 冗余）；改为软引用 run_id 消除冗余。`serialize` 仍是单一序列化真理源（cli `--json` 与各 store 共用），只是不塞进 manifest。
 
@@ -127,7 +127,7 @@ class ReportStore(Protocol):
 
 - 顶部一行 run 摘要（run_id + 总 status + duration + 原生量成本）；`RunResult.message` 有值时紧跟一行 run 级说明（结束的原因，由结束写写下，如「已超过允许运行的时间」，[0031](./0031-job-lifecycle-states-and-severity.md) 决定三「结束写」小节）。
 - **① 判定明细树**：job→scenario→step，逐级上色（含派生态 skipped/aborted、前置态 pending/running 各自配色，非兜底灰，见 [0031](./0031-job-lifecycle-states-and-severity.md)）+ step 级 status/votes tally/error_type 与失败原因原文 message（[0042](./0042-step-evidence-and-explain.md) 决策三）/时长。**被 scope 内短路的 step 显 `skipped` 态 + 读 `shortcircuited` 布尔加「⚠ 因前置 step error 被跳过」旁注**（连锁失败旁注，判据是 shortcircuited 而非「按 status 顺序猜」，见 [0031](./0031-job-lifecycle-states-and-severity.md) 决定六）。scope 级 error 后合成的 skipped（`shortcircuited=False`，[0051](./0051-device-session-lifecycle-and-app-distribution.md) 决策 4）另显「未执行（scope 级错误，原因见 job 判定）」旁注。让纯确定性 run（无原生产物）也一眼看懂结果。**但不拿它当 CI 判定源**（状态以运行态为准，脚本读状态用 `status --json`）。**由结束写结束的 job**（没有执行结果、没有被点名的明细，[0031](./0031-job-lifecycle-states-and-severity.md) 决定三「结束写」小节）排在由执行结果结束的 job 之后、按运行定义的次序，每个按运行态显示状态（配色同各状态）与 job 的说明，没有明细树；执行中被结束的设备 job 另有一句设备占用时长没有记录的说明，见 [0051](./0051-device-session-lifecycle-and-app-distribution.md) 决策 7。它与 step 行的「未执行」旁注（scope 级错误后合成的 skipped）是两回事，措辞分开。
-- **② 报告产物导航清单（引擎原生产物 + gherkai evidence，[0042](./0042-step-evidence-and-explain.md)）**：每条 report_ref 一行——job.status 上色 + scope_id（+ scenario_id/step[N] 表粒度）+ engine + `[kind]` + 指向 `href` 的 `<a>`（`label` 或回落 `kind` 作锚文本）。`href` 由 `make_href` 算（local 相对 / cloud 恒等 ref，见上「href 相对化」）。
+- **② 报告产物导航清单（引擎原生产物 + gherkai evidence，[0042](./0042-step-evidence-and-explain.md)）**：每条 report_ref 一行——job.status 上色 + scope_id（+ scenario_id/step[N] 表粒度）+ engine + `[kind]` + 指向 `href` 的 `<a>`（`label` 或回落 `kind` 作锚文本；`href` 为 null 时这一行按文本显示引用原文、没有 `<a>`）。`href` 由 `make_href` 算（local 相对 / cloud 等于 ref，见上「href 相对化」）。
 - **①②双向锚点关联**：①里挂了产物的节点行尾加 📎（同节点多产物显 📎×N、链到首条）链到②对应条目，②每条加 ↑ 链回所属树节点；关联键 = 产物挂载层级的 `(scope_id, scenario_id, step_index)` 三元组，锚点 id 纯 ASCII（`node-jN-sN-tN` 用 job/scenario 的位置序号 + step 自身 index，`ref-N` 用在 `report_index` 里的序号）——`scope_id` 可含中文/冒号，不能直接进 `#fragment`；落点 `:target` 高亮 + 平滑滚动。平铺清单表达不了「产物属于哪个 job/scenario/step」，借①的树结构补上。仍守本节「无外链 JS/CSS、单文件」：只用同文件内 fragment 链接 + 内联 CSS，零 JS。
 - 上色用内联 `<style>`。
 - **空态**：无任何 report_ref 时②仍生成有效的「空报告」清单（标注本次无报告产物）、①判定明细树照常渲染，不报错。

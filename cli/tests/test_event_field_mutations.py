@@ -2,8 +2,9 @@
 
 - 应当接受的一方写明预期接受，被拒即失败：可缺的键删掉与写成 null（字段关系照样成立时）、第 1 项的验收样例、官方 worker 的样本夹具。
 - 被接受的用例走完三种执行方式（前台、本机后台、云端）的全部流水线，直到命令行的机读输出：每一步都不抛错，机读输出是能按 UTF-8 编码
-  的标准 JSON，三种执行方式的终态、判定明细与执行中的写相同（`_event_mutations.disagreements`）。护栏发现解析接受而之后出错的取值
-  时，补进那个字段的取值范围（ADR 0024 同条），不在这里放宽。
+  的标准 JSON，三种执行方式的终态（含各 job 的说明）、判定明细、CLI 的 status --json 与 explain --json、执行中的写相同
+  （`_event_mutations.disagreements`，只按已知的字段路径去掉时刻与标识）。护栏发现解析接受而之后出错的取值时，补进那个字段的取值
+  范围（ADR 0024 同条），不在这里放宽。
 - 被拒的用例只核三样：是协议违约的类型、说明有界、说明里不出现令牌原文；措辞与核对次序归解析的单测（core/tests/test_wire.py）。
 被拒的事件行在三种执行方式下怎样收尾（事件流截断）不在这里核。
 
@@ -12,6 +13,8 @@
 """
 from __future__ import annotations
 
+import copy
+import dataclasses
 import itertools
 import os
 import sqlite3
@@ -20,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from _event_mutations import (A, ABSENT, ARN, B, BASES, JOBS, TARGETS, TOKEN_URL, Cloud, LineEngine, Runner, accept_samples, base_lines,
+from _event_mutations import (A, ABSENT, ARN, B, BASES, JOBS, TARGETS, TOKEN_URL, Cloud, LineEngine, Outcome, Runner, accept_samples, base_lines,
                               disagreements, encode, field_paths, generate_cases, mutated_lines, nested, official_sequences, parse_changed,
                               rejection_problems, run_foreground, run_local_detached, whole_line_cases, with_value)
 from gherkai_core import wire
@@ -196,6 +199,38 @@ def test_whole_line_cases(runner):
             continue
         failures += _pipeline_failures(runner, case.label, case.lines)
     assert not failures, "\n".join(failures)
+
+
+# ---- 比较本身 ----
+
+
+def test_a_change_in_one_backend_only_is_reported(runner):
+    """比较本身的护栏：主基准在三种执行方式上结果相同；只改云端结果里的一处，比较都报出不同，且只报那一项——运行态里一个 job 的说明
+    （终态比各 job 的说明），判定明细里会话 device 中与时刻同名的键，explain --json 里同一个键（两份文档都只按字段路径去掉时刻与标识，
+    不透明对象里的内容全部参与比较），status --json 里一个 job 的状态。"""
+    outcomes = _outcomes(runner, "main", {})
+    assert outcomes["云端"].details[A]["sessions"][0]["device"]["created_at"] == "2029-12-31T23:00:00Z"
+
+    def job_message(o: Outcome) -> None:
+        o.state = dataclasses.replace(o.state, jobs={**o.state.jobs, B: dataclasses.replace(o.state.jobs[B], message="另一句说明")})
+
+    def detail_device(o: Outcome) -> None:
+        o.details[A]["sessions"][0]["device"]["created_at"] = "2031-01-01T00:00:00Z"
+
+    def explain_device(o: Outcome) -> None:
+        [scope] = [sc for sc in o.docs["explain --json"]["scopes"] if sc["scope_id"] == A]
+        scope["sessions"][0]["device"]["created_at"] = "2031-01-01T00:00:00Z"
+
+    def status_job(o: Outcome) -> None:
+        [job] = [j for j in o.docs["status --json"]["jobs"] if j["scope_id"] == B]
+        job["status"] = "passed"
+
+    for edit, head in ((job_message, "终态不同"), (detail_device, "判定明细不同"), (explain_device, "explain --json 不同"),
+                       (status_job, "status --json 不同")):
+        changed = {name: copy.deepcopy(o) for name, o in outcomes.items()}
+        edit(changed["云端"])
+        found = disagreements(changed)
+        assert [d.split("：")[0] for d in found] == [head], (edit.__name__, found)
 
 
 # ---- 几种归属与配对的情形，断言具体的结果 ----

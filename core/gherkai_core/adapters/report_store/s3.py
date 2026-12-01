@@ -7,8 +7,9 @@
 **注意区分**（[0027]/[0029]）：S3ReportStore 是把 **RunReport 自身**（core 派生的 manifest/index）写 S3，
 与「worker 把**自己的产物**（trajectory/report.html）上传 S3」是两回事（后者是 per-worker by-design、[0029]）。
 
-**href 恒等于 ref（[0027]/[0029]）**：cloud 报告用 `s3://` 绝对链接——`s3://` 全局可寻址、拷/分享不断，
-无相对化必要（不 presign、不做产物拷贝）。故 make_href 恒返 rr.ref。（产物拷贝式 materialize 已否决，
+**href 等于 ref（[0027]/[0029]）**：cloud 报告用 `s3://` 绝对链接——`s3://` 全局可寻址、拷/分享不断，
+无相对化必要（不 presign、不做产物拷贝）。故 make_href 是 `identity_href`：返回 rr.ref，只有生成不了链接的（以 `file://` 开头
+或不带 scheme、却取不回本机绝对路径的 ref，如 `file://[` 与空串）返回 None，判据与 Local 同一份。（产物拷贝式 materialize 已否决，
 见 [0027]「被拒方案」——曾计划 S3 版 copy_object 进 artifacts/，因 s3:// 已可移植而零收益。）
 
 复用 LocalReportStore 的渲染真理源（`render_index_html`/`SCHEMA_VERSION`/`collect_report_index`）——不重写、两 adapter 同一份
@@ -22,7 +23,7 @@ from gherkai_core.adapters._boto import require_boto3
 from gherkai_core.model import ResourceUri, RunResult
 
 # 复用 report 的单一真理源：index.html 渲染 + schema 版本 + report_index 三级投影（S3 与 Local 出一致的 report）
-from gherkai_core.adapters.report_store.local import SCHEMA_VERSION, collect_report_index, render_index_html
+from gherkai_core.adapters.report_store.local import SCHEMA_VERSION, collect_report_index, identity_href, render_index_html
 
 
 class S3ReportStore:
@@ -43,8 +44,8 @@ class S3ReportStore:
         job 没有明细。报告产物只来自判定明细，入口页的渲染与 Local 共用 `render_index_html`。"""
         base = f"{self._prefix}{run_id}"
         # report_index：复用共享三级投影（与 Local 同一真理源，形状/顺序不再靠人肉同步）。
-        # href 恒等于 ref：s3:// 全局可寻址、无相对化必要（见模块 docstring）。
-        index_entries = collect_report_index(result, make_href=lambda rr: rr.ref)
+        # href 等于 ref：s3:// 全局可寻址、无相对化必要；生成不了链接的为 None（见模块 docstring）。
+        index_entries = collect_report_index(result, make_href=lambda rr: identity_href(rr.ref))
 
         # manifest 是纯派生导航视图（同 Local，[0027]）：不内嵌 result 真值，靠 run_id 软引用
         manifest = {

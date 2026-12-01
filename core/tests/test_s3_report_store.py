@@ -3,8 +3,8 @@
 对拍**后端无关的行为契约**（manifest 形态是纯派生视图、不内嵌 result、report_index 扁平投影、index.html 渲染判定明细+链接、
 空态有效页）——即 test_report_store.py 里那批。物理落点断言从「文件系统路径」换成「S3 对象 get」。
 
-**S3 专属差异在于 href 恒等于原始 ref（[0027]/[0029]）**：Local 把 run 树内的 file:// 产物相对化 href；S3 版
-**不相对化**（`s3://` 全局可寻址、无相对必要，只按 scheme 分支且 file:// 也不由 S3 store 相对化）——href 恒等于
+**S3 专属差异在于 href 等于原始 ref（[0027]/[0029]）**：Local 把 run 树内的 file:// 产物相对化 href；S3 版
+**不相对化**（`s3://` 全局可寻址、无相对必要，只按 scheme 分支且 file:// 也不由 S3 store 相对化）——href 等于
 worker 报的原始 ref。不拷贝产物（无 artifacts/ 对象）。这条对照 Local 的相对化，是本文件的 S3 专属重点。
 
 复用 test_report_store 的 _run_with_refs/_rr/_jr 造数据（同一份 fixture 真理源）。
@@ -100,10 +100,10 @@ def test_index_html_taints_shortcircuited_step(s3_report_store, aws):
     assert "被跳过" in txt and "skipped" in txt
 
 
-# ---- S3 专属：href 恒等原始 ref、不相对化（对照 Local 的相对化，[0027]/[0029]）----
+# ---- S3 专属：href 等于原始 ref、不相对化（对照 Local 的相对化，[0027]/[0029]）----
 def test_s3_href_not_relativized_kept_as_ref(s3_report_store, aws, tmp_path):
     # fixture 的产物是 file:// 绝对 ref。Local 会把它相对化成 "midscene-run/report/x.html"；
-    # S3 store **不相对化**——href 恒等原始 ref（此处仍是绝对 file://，证明 S3 未碰 href 相对化）。
+    # S3 store **不相对化**——href 等于原始 ref（此处仍是绝对 file://，证明 S3 未碰 href 相对化）。
     run = _run_with_refs(tmp_path)
     s3_report_store.write(run.run_id, run)
     m = _read_manifest(aws, "20260629-abc123")
@@ -113,6 +113,29 @@ def test_s3_href_not_relativized_kept_as_ref(s3_report_store, aws, tmp_path):
     # 没有产生 artifacts/ 前缀的对象（不拷贝任何产物）
     listed = aws["s3"].list_objects_v2(Bucket=aws["bucket"], Prefix="20260629-abc123/artifacts/")
     assert listed.get("KeyCount", 0) == 0
+
+
+def test_s3_refs_without_a_link_are_shown_as_text(s3_report_store, aws, tmp_path):
+    """生成不了链接的判据与 Local 同一份（ADR 0027「解析不出的 ref 不抛错」条）：以 `file://` 开头或不带 scheme、却取不回本机绝对路径的
+    ref（空串、`file://[`、相对的裸路径）href 为 null、入口页按文本显示，同一组 ref 在本机报告里为 null 的恰是这几条；s3 引用与别的带
+    scheme 的引用（含不是 worker 写法的 `FILE:///x`）等于 ref。"""
+    from gherkai_core.adapters.report_store.local import LocalReportStore
+    from gherkai_core.model import ReportRef, ResourceUri
+
+    refs = ["s3://b/runs/build#4?x/a.html", "", "file://[", "https://[", "file:///abs/x.html", "rel/x.html", "FILE:///x"]
+    run = _rr("odd-s3", [_jr("s", "e", status=Status.PASSED,
+                             report_refs=tuple(ReportRef(kind="report", ref=ResourceUri(r)) for r in refs))],
+              status=Status.PASSED)
+    idx = s3_report_store.write(run.run_id, run)
+    m = _read_manifest(aws, "odd-s3")
+    hrefs = [e["href"] for e in m["report_index"]]
+    assert hrefs == ["s3://b/runs/build#4?x/a.html", None, None, "https://[", "file:///abs/x.html", None, "FILE:///x"]
+    LocalReportStore(tmp_path).write(run.run_id, run)
+    local = json.loads((tmp_path / "odd-s3" / "manifest.json").read_text("utf-8"))
+    assert [e["href"] is None for e in local["report_index"]] == [h is None for h in hrefs]
+    page = _read_s3(aws, idx)
+    assert '<a href="">' not in page and 'href="file://["' not in page and 'href="rel/x.html"' not in page
+    assert "<code>file://[</code>" in page and "<code>rel/x.html</code>" in page and "引用为空，没有生成链接" in page
 
 
 # ---- 空 report_refs 仍出有效页（对拍 test_empty_report_refs_still_valid_index）----

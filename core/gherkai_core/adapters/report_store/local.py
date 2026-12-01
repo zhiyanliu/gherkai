@@ -9,9 +9,11 @@
   摘要与判定明细树取 write 收到的 RunResult（由记录组装：状态取运行态，有判定明细的 job 附上明细）。
 
 不透明搬运（ADR 0027）：对 ReportRef 只「算一个链接」，绝不解析/重写/抽内容、不按 kind 分支。
-href 是 core 自算的导航链接（不受不透明铁律约束，铁律圈的是 ref）：local 按 ref 取回的本机路径分三支——落在 run 树内的是相对
-run 目录、按 URL 规则做百分号编码的路径（目录可整体搬走、链接不断），落在树外的是百分号编码之后的 file:// 绝对地址，不是本机文件的
-（s3://、https://…）原样等于 ref（ADR 0027「href 相对化」节）；ref 永远原样保留、不改写。
+href 是 core 自算的导航链接（不受不透明铁律约束，铁律圈的是 ref）：local 按 ref 取回的本机路径分支——落在 run 树内的是相对
+run 目录、按 URL 规则做百分号编码的路径（目录可整体搬走、链接不断），落在树外的是 resolve() 之后的路径经百分号编码的 file:// 绝对
+地址，带 scheme 的（s3://、https://…）原样等于 ref；以 `file://` 开头或不带 scheme、却取不回本机绝对路径的（`file://[`、
+`file://host/x`、相对的裸路径、空串）生成不了链接，href 为 null，入口页按文本显示这条引用（ADR 0027「href 相对化」节）；ref 永远
+原样保留、不改写。
 （产物拷贝式 materialize 已否决——见 ADR 0027「被拒方案」；自包含由 href 相对化零成本达成。）
 
 无重型依赖：index.html 纯 Python 字符串拼装 + html.escape，单文件、零外链 JS/CSS
@@ -21,6 +23,8 @@ from __future__ import annotations
 
 import html
 import os
+import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Callable
 from urllib.parse import quote_from_bytes
@@ -40,7 +44,21 @@ DEVICE_METERING_NOT_RECORDED = ("这个 job 在执行中被结束，会话是否
                                 "未确认停止的会话可能仍在计费，请到设备控制台核对")
 
 
-def collect_report_index(result: RunResult, *, make_href: Callable[[ReportRef], str]) -> list[dict]:
+def _report_refs_in_index_order(result: RunResult) -> Iterator[tuple[str, str | None, int | None, str, ReportRef]]:
+    """result 里各 job 判定明细树上的全部 ReportRef，按 report_index 的次序给出 (scope_id, scenario_id, step_index, engine, ref)。
+    report_index 的投影与入口页取回引用原文（生成不了链接的那几条按文本显示）共用这一次遍历，两处的序号因此一致。"""
+    for jr in result.details:
+        for rr in jr.report_refs:  # scope 级（Midscene report / Nova session summary / 设备 device_session）
+            yield jr.scope_id, None, None, jr.engine, rr
+        for sr in jr.scenarios:
+            for rr in sr.report_refs:  # scenario 级（当前引擎均不填，留作扩展）
+                yield jr.scope_id, sr.scenario_id, None, jr.engine, rr
+            for st in sr.steps:
+                for rr in st.report_refs:  # step 级（Nova trajectory 与两引擎的 evidence）
+                    yield jr.scope_id, sr.scenario_id, st.index, jr.engine, rr
+
+
+def collect_report_index(result: RunResult, *, make_href: Callable[[ReportRef], str | None]) -> list[dict]:
     """遍历 result 里各 job 的判定明细树，把每个 ReportRef 投影成一条扁平 index 项（三级，ADR 0027）——**local/s3 共享的单一真理源**。
     由结束写结束的 job 没有判定明细，也就没有产物。
 
@@ -48,34 +66,21 @@ def collect_report_index(result: RunResult, *, make_href: Callable[[ReportRef], 
     两者都非 None 即 step 级（Nova trajectory、两引擎 evidence；同 scenario 多条靠 step_index 区分）。
     遍历顺序（按运行定义的次序，每 job：scope 级 report_refs → 各 scenario 级 → 各 step 级）两 adapter 必须一致，故抽此共享函数。
 
-    href（导航链接）由 make_href(rr) 回调注入：Local 按取回的本机路径分三支（树内是编码之后的相对路径，树外是编码之后的 file:// 绝对
-    地址，不是本机文件的等于 ref，见 `_relative_href`）；S3 版 href 恒等于 ref。
+    href（导航链接）由 make_href(rr) 回调注入：Local 按取回的本机路径分支（树内是编码之后的相对路径，树外是 resolve() 之后编码的
+    file:// 绝对地址，带 scheme 的等于 ref，见 `_relative_href`）；S3 版等于 ref（`identity_href`）。两者生成不了链接时都给 None，
+    写进 manifest 是 null，与 scenario_id、step_index 的缺值同一种写法；入口页对这一条按文本显示引用原文。
     **注意**：投影只产 href（导航用），不产 ref——原始 ref 的权威落盘处是 jobs/*.json（ResultStore 判定真值）
     与内存 RunResult，manifest（派生视图）不留 ref（无人读 + href 相对后 ref 会成绝对泄漏，ADR 0027）。
     """
-    entries: list[dict] = []
-
-    def _entry(scope_id: str, scenario_id: str | None, step_index: int | None, engine: str, rr: ReportRef) -> dict:
-        return {
-            "scope_id": scope_id,
-            "scenario_id": scenario_id,
-            "step_index": step_index,  # 为 None 即 scope/scenario 级；非 None 即 step 级（同 scenario 多条 step 级产物靠它区分）
-            "engine": engine,
-            "kind": rr.kind,
-            "href": make_href(rr),    # 导航用链接（Local 相对化；S3 恒等于 ref）；原始 ref 不进 manifest
-            "label": rr.label,
-        }
-
-    for jr in result.details:
-        for rr in jr.report_refs:  # scope 级（Midscene report / Nova session summary / 设备 device_session）
-            entries.append(_entry(jr.scope_id, None, None, jr.engine, rr))
-        for sr in jr.scenarios:
-            for rr in sr.report_refs:  # scenario 级（当前引擎均不填，留作扩展）
-                entries.append(_entry(jr.scope_id, sr.scenario_id, None, jr.engine, rr))
-            for st in sr.steps:
-                for rr in st.report_refs:  # step 级（Nova trajectory 与两引擎的 evidence）
-                    entries.append(_entry(jr.scope_id, sr.scenario_id, st.index, jr.engine, rr))
-    return entries
+    return [{
+        "scope_id": scope_id,
+        "scenario_id": scenario_id,
+        "step_index": step_index,  # 为 None 即 scope/scenario 级；非 None 即 step 级（同 scenario 多条 step 级产物靠它区分）
+        "engine": engine,
+        "kind": rr.kind,
+        "href": make_href(rr),    # 导航用链接（Local 相对化；S3 等于 ref；生成不了链接时为 None）；原始 ref 不进 manifest
+        "label": rr.label,
+    } for scope_id, scenario_id, step_index, engine, rr in _report_refs_in_index_order(result)]
 
 
 class LocalReportStore:
@@ -124,8 +129,9 @@ class LocalReportStore:
         """遍历 result 树投影 report_index（复用共享 collect_report_index）。
 
         make_href（`_relative_href`）：落在 run 树内的本地产物给相对 index.html 所在 run_dir 的路径（编码之后，目录可整体搬走、链接
-        不断）；落在树外的给编码之后的 file:// 绝对地址（该条不可移植）；不是本机文件的（s3/https…）给 ref 本身。ref 全程不改写
-        （不透明铁律圈的是 ref、不是 href，ADR 0027）。（S3ReportStore 传自己的 make_href：href 恒等于 ref，见 s3.py。）
+        不断）；落在树外的给 resolve() 之后编码的 file:// 绝对地址（该条不可移植）；带 scheme 的（s3/https…）给 ref 本身；生成
+        不了链接的给 None。ref 全程不改写（不透明铁律圈的是 ref、不是 href，ADR 0027）。（S3ReportStore 传 `identity_href`：href
+        等于 ref，见 s3.py。）
 
         run_dir.resolve() 循环外算一次（run 期间不变）——避免逐 ref 重复同一系统调用。
         """
@@ -133,30 +139,60 @@ class LocalReportStore:
         return collect_report_index(result, make_href=lambda rr: _relative_href(rr.ref, resolved_run_dir))
 
 
-def _relative_href(ref: str, resolved_run_dir: Path) -> str:
-    """一条 ref 的导航链接（ADR 0027「href 相对化」节）。**只按 scheme 分支、绝不按 kind 分支**，三支：
+def _relative_href(ref: str, resolved_run_dir: Path) -> str | None:
+    """一条 ref 的导航链接（ADR 0027「href 相对化」节）。**只按 scheme 分支、绝不按 kind 分支**：
 
-    - 不是本机文件（`local_path_from_uri` 返回 None：s3/https… 与取不回绝对路径的）：原样返回 ref。
+    - 取不回本机路径（`local_path_from_uri` 返回 None）：带 scheme 的（s3、https、`FILE:` 这类不是 worker 写法的…）原样返回 ref；
+      以 `file://` 开头或不带 scheme 的（`file://[`、`file://host/x`、`file://rel`、相对的裸路径、空串）返回 None，生成不了链接。
+      后一类的链接只能由取回的本机路径生成（ADR 0027「href 相对化」节「只按 scheme 分支」条），取不回时把 ref 原样当作链接，浏览器
+      打开的是另一个位置（相对的串按入口页所在目录解析，`file://host/x` 指向别的主机），或解析不出、点开回到入口页自身。
     - 取回的路径 resolve() 之后落在 run_dir 树内：返回相对 run_dir（index.html 所在目录）的 POSIX 路径，按文件系统编码取字节、除 `/`
       之外按 URL 的规则做百分号编码。路径里的 `#`、`?`、`%` 与第一段里的 `:` 因此不改变链接指向的文件（浏览器会把第一段里的 `:`
       当作 scheme 的结尾）。两侧都 resolve：防 macOS /tmp↔/private/tmp 等 symlink 让 relative_to 误判成树外（resolved_run_dir
       已由调用方 resolve）。
-    - 落在树外（worker 没吃到落点环境变量、落了 SDK 临时目录），或 resolve() 抛 ValueError、OSError（路径里有 NUL 等）：返回取回的
-      路径的 `Path.as_uri()`，即百分号编码之后的 file:// 绝对地址（该条不可移植）。取回的路径恒为绝对路径，as_uri 不会因相对路径抛错。
+    - 落在树外（worker 没有收到落点的环境变量，产物落进了 SDK 的临时目录）：返回 resolve() 之后的路径的 `Path.as_uri()`，即百分号
+      编码之后的 file:// 绝对地址（该条不可移植）。用 resolve() 之后的路径，是因为读取（`compose.read_resource`）由文件系统先跟随
+      符号链接、再处理 `..`，而 URL 先按字面消去 `..`：取回的路径里有「符号链接/..」时，用原样的路径生成的链接指向另一个文件。
+    - resolve() 抛 ValueError、OSError（路径里有 NUL 等）：返回取回的路径的 `Path.as_uri()`。取回的路径恒为绝对路径，as_uri 不会因
+      相对路径抛错。
 
-    不抛错的范围：能按 UTF-8 编码的字符串都得到一条链接（ADR 0027「解析不出的 `ref` 不抛错」条），manifest 里的 href 因此恒为字符串；
-    进到这里的 ref 都已过协议核对，字符串能按 UTF-8 编码由它保证（ADR 0024「事件的读法」条第 13 项）。解释器解码非 UTF-8 字节时留下的
-    代理码元（U+DC80 到 U+DCFF）在后两支里都按原来的字节编码，同样得到链接。别的代理码元（如 U+D800）在 resolve 与 as_uri 里编码失败、
-    抛 UnicodeEncodeError，这里不另行接住：带着它的 ref 按 UTF-8 写进判定明细与报告时同样失败。
+    不抛错的范围：能按 UTF-8 编码的字符串都得到一条链接或 None（ADR 0027「解析不出的 `ref` 不抛错」条）；进到这里的 ref 都已过协议
+    核对，字符串能按 UTF-8 编码由它保证（ADR 0024「事件的读法」条第 13 项）。解释器解码非 UTF-8 字节时留下的代理码元（U+DC80 到
+    U+DCFF）在树内与树外两支里都按原来的字节编码，同样得到链接。别的代理码元（如 U+D800）在 resolve 与 as_uri 里编码失败、抛
+    UnicodeEncodeError，这里不另行接住：带着它的 ref 按 UTF-8 写进判定明细与报告时同样失败。
     """
     local = local_path_from_uri(ref)
     if local is None:
-        return ref
+        return None if _linked_by_local_path(ref) else ref
     try:
-        rel = local.resolve().relative_to(resolved_run_dir)
+        resolved = local.resolve()
     except (ValueError, OSError):
         return local.as_uri()
+    try:
+        rel = resolved.relative_to(resolved_run_dir)
+    except ValueError:
+        return resolved.as_uri()
     return quote_from_bytes(os.fsencode(rel.as_posix()), safe="/")
+
+
+def identity_href(ref: str) -> str | None:
+    """云端报告的导航链接（`S3ReportStore` 用，ADR 0027「href 相对化」节 cloud 一条）：等于 ref；生成不了链接的判据与本机同一条
+    （同一个 ref 在两种后端的报告里同样按文本显示）：以 `file://` 开头或不带 scheme、却取不回本机绝对路径的 ref（`file://[`、相对的
+    裸路径、空串）返回 None。"""
+    if local_path_from_uri(ref) is None and _linked_by_local_path(ref):
+        return None
+    return ref
+
+
+# URI 的 scheme（RFC 3986 第 3.1 节：字母开头，之后是字母、数字、`+`、`-`、`.`，以冒号结束）
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
+
+
+def _linked_by_local_path(ref: str) -> bool:
+    """ref 的链接只能由取回的本机路径生成：以 worker 写本机产物的 `file://` 开头，或不带 scheme（裸路径，ADR 0027「href 相对化」节
+    「只按 scheme 分支」条）。带 scheme 的（`s3:`、`https:`，以及不是这种写法的 `FILE:`、`file:/x`，与 `local_path_from_uri` 的认定
+    一致）不在其内，链接等于 ref。"""
+    return ref.startswith(_FILE_PREFIX) or _SCHEME.match(ref) is None
 
 
 # worker 写本机产物引用的开头，之后原样接本机的绝对路径（ADR 0024「事件的读法」条第 8 项）
@@ -219,6 +255,16 @@ def _reason_html(error_type: str | None, message: str | None) -> str:
     if message:
         return f' <span class="note">{esc(message)}</span>'
     return ""
+
+
+def _ref_html(href: str | None, anchor: str, raw_ref: str) -> str:
+    """产物列表里一条的链接部分：有链接时是指向 href 的 `<a>`；生成不了链接时（href 为 None）按文本显示锚文本与引用原文。"""
+    esc = html.escape
+    if href is not None:
+        return f'<a href="{esc(href)}">{esc(anchor)}</a>'
+    if raw_ref == "":
+        return f'{esc(anchor)} <span class="note">（引用为空，没有生成链接）</span>'
+    return f'{esc(anchor)} <code>{esc(raw_ref)}</code> <span class="note">（不是本机文件的绝对路径，没有生成链接）</span>'
 
 
 def render_index_html(manifest: dict, result: RunResult) -> str:
@@ -394,6 +440,8 @@ def render_index_html(manifest: dict, result: RunResult) -> str:
     # ② 报告产物导航（report_index 扁平投影）——每条带 id=ref-{seq} 锚点 + ↑ 链回判定明细树里所属节点，
     # 与树节点行尾的 📎 构成双向关联：读者一眼知道这个产物属于哪个 job/scenario/step（结构由树表达，见上）。圆点按运行态的状态上色。
     job_status = {o.scope_id: o.state.status.value for o in result.jobs}
+    # 引用原文按 report_index 的次序取（同一次遍历）：生成不了链接的那几条按文本显示它（ADR 0027「解析不出的 ref 不抛错」条）
+    raw_refs = [rr.ref for *_, rr in _report_refs_in_index_order(result)]
     rows = []
     for seq, e in enumerate(manifest["report_index"]):
         anchor = e.get("label") or e["kind"]
@@ -408,7 +456,7 @@ def render_index_html(manifest: dict, result: RunResult) -> str:
             f'<code>{esc(e["scope_id"])}{scen}{step}</code>{backlink} '
             f'<span class="eng">{esc(e.get("engine") or "")}</span> '
             f'<span class="kind">[{esc(e["kind"])}]</span> '
-            f'<a href="{esc(e["href"])}">{esc(anchor)}</a></li>'
+            f'{_ref_html(e["href"], anchor, raw_refs[seq])}</li>'
         )
     if rows:
         refs_body = "<ul class=\"refs\">\n" + "\n".join(rows) + "\n</ul>"

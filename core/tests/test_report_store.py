@@ -333,17 +333,20 @@ def test_href_in_the_run_tree_is_the_encoded_relative_path_of_the_raw_file_path(
     assert f'<a href="{first}">' in page and f'<a href="{second}">' in page
 
 
-def test_file_uri_with_remote_host_kept_as_ref(tmp_path: Path):
-    # file://server/share/x.html：去掉 file:// 之后余下的不以 / 开头，取不回绝对路径 → 不当本机文件、href 原样等于 ref（不对当前目录
-    # 解析；file://localhost/x 同样，见 test_local_path_from_uri_takes_the_raw_path_after_file_prefix）
+def test_file_uri_with_remote_host_gets_no_link_and_is_shown_as_text(tmp_path: Path):
+    """file://server/share/x.html：去掉 file:// 之后余下的不以 / 开头，取不回绝对路径，不当本机文件（不对当前目录解析；file://localhost/x
+    同样，见 test_local_path_from_uri_takes_the_raw_path_after_file_prefix）。它当作链接会指向另一台主机，与读取（取不回、读不到）不是同
+    一个东西，所以生成不了链接（ADR 0027「解析不出的 ref 不抛错」条）：manifest 里 href 为 null，入口页按文本显示这条引用、不给 `<a>`。"""
     run = _rr("unc", [
         _jr("s", "e", status=Status.PASSED,
             report_refs=(ReportRef(kind="report", ref=ResourceUri("file://server/share/x.html")),)),
     ], status=Status.PASSED)
     store = LocalReportStore(tmp_path / "reports")
-    store.write(run.run_id, run)
+    index = store.write(run.run_id, run)
     m = json.loads((tmp_path / "reports" / "unc" / "manifest.json").read_text("utf-8"))
-    assert m["report_index"][0]["href"] == "file://server/share/x.html"  # 原样、不相对化
+    assert m["report_index"][0]["href"] is None
+    page = _uri_to_path(index).read_text("utf-8")
+    assert "<code>file://server/share/x.html</code>" in page and 'href="file://server' not in page
 
 
 def test_remote_ref_kept_as_ref(tmp_path: Path):
@@ -402,31 +405,70 @@ def test_href_relativized_for_bare_path_ref(tmp_path: Path):
     assert m["report_index"][0]["href"] == "nova-trajectories/act_0.html"  # 裸本地路径也相对化
 
 
-def test_refs_that_are_not_valid_uris_still_get_a_report_with_a_link_each(tmp_path: Path):
+def test_refs_that_are_not_valid_uris_still_get_a_report(tmp_path: Path):
     """协议只核 ref 是字符串，它不一定是合法的 URI（ADR 0027「解析不出的 `ref` 不抛错」条）。按 URI 解析时 `file://[` 与 `https://[` 都
-    抛错（Invalid IPv6 URL），本机报告随之写不出来；现在 write() 照常写出 manifest 与 index.html，每条都有 href：取不回绝对路径的
-    （`file://[`、`file://`、空串）与别的 scheme 原样等于 ref，含 NUL（resolve 抛错）的按树外给编码之后的 file:// 地址。解释器解码
-    非 UTF-8 字节时留下的代理码元（U+DC80 到 U+DCFF，两端各取一个）在树内与树外两支都按原来的字节编码。index.html 里的 `<a href>` 经
-    HTML 转义。"""
+    抛错（Invalid IPv6 URL），本机报告随之写不出来；现在 write() 照常写出 manifest 与 index.html。以 `file://` 开头或不带 scheme、却
+    取不回本机绝对路径的（`file://[`、`file://`、相对的裸路径、空串）生成不了链接：manifest 里 href 为 null，入口页按文本显示引用原文
+    （经 HTML 转义），空串写明引用为空，都不给 `<a>`。带 scheme 的原样等于 ref：`https://[` 如此，不是 worker 写法的 `file:/x`、
+    `FILE:///x` 同样如此（它们不经取回的路径生成链接）。含 NUL（resolve 抛错）的按树外给编码之后的 file:// 地址。解释器解码非 UTF-8
+    字节时留下的代理码元（U+DC80 到 U+DCFF，两端各取一个）在树内与树外两支都按原来的字节编码。index.html 里的 `<a href>` 经 HTML
+    转义。"""
     run_dir = tmp_path / "reports" / "odd"
     outside = tmp_path / "elsewhere"
-    refs = ["file://[", "https://[", "", "file://", "file:///tmp/a\x00b.html", f"file://{run_dir}/x\udcff.html",
-            f"file://{outside}/y\udc80.html", 'https://example.com/"><script>']
+    refs = ["file://[", "https://[", "", "file://", "file:/x", "FILE:///x", "rel/<b>.html", "file:///tmp/a\x00b.html",
+            f"file://{run_dir}/x\udcff.html", f"file://{outside}/y\udc80.html", 'https://example.com/"><script>']
     run = _rr("odd", [
         _jr("s", "e", status=Status.PASSED,
             report_refs=tuple(ReportRef(kind="report", ref=ResourceUri(r)) for r in refs)),
     ], status=Status.PASSED)
     index = LocalReportStore(tmp_path / "reports").write(run.run_id, run)
     m = json.loads((run_dir / "manifest.json").read_text("utf-8"))
-    outside_href = f"{outside.as_uri()}/y%80.html"
+    outside_href = f"{outside.resolve().as_uri()}/y%80.html"
     assert [e["href"] for e in m["report_index"]] == [
-        "file://[", "https://[", "", "file://", "file:///tmp/a%00b.html", "x%FF.html", outside_href,
+        None, "https://[", None, None, "file:/x", "FILE:///x", None, "file:///tmp/a%00b.html", "x%FF.html", outside_href,
         'https://example.com/"><script>']
     page = _uri_to_path(index).read_text("utf-8")
-    assert '<a href="file://[">' in page and '<a href="https://[">' in page and '<a href="">' in page
+    rows = page[page.index('<ul class="refs">'):].split("</li>")
+    assert [r.count("<a href=") for r in rows[:11]] == [0, 1, 0, 0, 1, 1, 0, 1, 1, 1, 1]  # 每行里锚点之后的链接（↑ 回链不在这几行）
+    for i, shown in ((0, "<code>file://[</code>"), (3, "<code>file://</code>"), (6, "<code>rel/&lt;b&gt;.html</code>")):
+        assert shown in rows[i] and "不是本机文件的绝对路径，没有生成链接" in rows[i], rows[i]
+    assert "引用为空，没有生成链接" in rows[2] and "<code>" not in rows[2].split("[report]")[-1]
+    assert '<a href="file:/x">' in rows[4] and '<a href="FILE:///x">' in rows[5]
+    assert '<a href="https://[">' in page and '<a href="">' not in page and 'href="file://["' not in page
     assert '<a href="file:///tmp/a%00b.html">' in page and '<a href="x%FF.html">' in page
     assert f'<a href="{outside_href}">' in page
-    assert '<a href="https://example.com/&quot;&gt;&lt;script&gt;">' in page and "<script>" not in page
+    assert '<a href="https://example.com/&quot;&gt;&lt;script&gt;">' in page and "<script>" not in page and "rel/<b>" not in page
+
+
+def test_out_of_tree_href_through_a_symlink_and_dot_dot_opens_the_file_that_is_read(tmp_path: Path):
+    """树外的引用经目录符号链接再接 `..`（ADR 0027「href 相对化」节）：读取（`compose.read_resource` 用的 `local_path_from_uri`）由文件
+    系统先跟随符号链接、再处理 `..`，读到符号链接目标的上一级里的文件；浏览器打开链接时先按字面消去 `..`。href 用 resolve() 之后的
+    路径生成，不含 `..`，按 URL 的规则消去点段、解码之后打开的是同一个文件。按字面消去 `..` 得到的位置放一个别的文件：链接用原样的路径
+    生成时，打开的是它。"""
+    import posixpath
+    from urllib.parse import unquote
+
+    from gherkai_core.adapters.report_store.local import local_path_from_uri
+    real = tmp_path / "real" / "a" / "b"; real.mkdir(parents=True)
+    (tmp_path / "real" / "a" / "目标 #1.txt").write_text("right", encoding="utf-8")
+    (tmp_path / "目标 #1.txt").write_text("decoy", encoding="utf-8")
+    link = tmp_path / "link"; link.symlink_to(real, target_is_directory=True)
+    ref = f"file://{link}/../目标 #1.txt"
+    assert local_path_from_uri(ref).read_text("utf-8") == "right"
+    run = _rr("sym-out", [
+        _jr("s", "e", status=Status.PASSED, report_refs=(ReportRef(kind="report", ref=ResourceUri(ref)),)),
+    ], status=Status.PASSED)
+    LocalReportStore(tmp_path / "reports").write(run.run_id, run)
+    m = json.loads((tmp_path / "reports" / "sym-out" / "manifest.json").read_text("utf-8"))
+    href = m["report_index"][0]["href"]
+    parsed = urlparse(href)
+    assert parsed.scheme == "file" and parsed.fragment == "" and ".." not in href.split("/")
+    def browser_opens(link_href: str) -> Path:  # 浏览器的做法：消去点段、解码
+        return Path(posixpath.normpath(unquote(urlparse(link_href).path)))
+
+    assert browser_opens(href).read_text("utf-8") == "right"
+    assert browser_opens(href) == local_path_from_uri(ref).resolve()
+    assert browser_opens(local_path_from_uri(ref).as_uri()).read_text("utf-8") == "decoy"  # 用原样的路径生成的链接打开的是另一个文件
 
 
 def test_local_path_from_uri_takes_the_raw_path_after_file_prefix():
