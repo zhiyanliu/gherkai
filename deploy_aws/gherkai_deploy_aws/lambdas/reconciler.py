@@ -565,12 +565,14 @@ class _Backend:
     用的部分（第三步）。ECS client 只有这一个：清扫、job 到点停止与起 task 共用。
 
     三层 store 是处置目标里的那三个（`settle_target`，经 `settle.cloud_target` 装配）：后端到期结束交给处置的就是它，闸、推进与清扫用
-    其中的各个存储，两边用的是同一份。`schedules` 是两族一次性定时触发共用的建立，部署没有注入目标函数与执行角色时为 None。"""
+    其中的各个存储，两边用的是同一份。`schedules` 是两族一次性定时触发共用的建立，部署没有注入目标函数与执行角色时为 None。
+    `events_client` 是读写 events 表的低层 DynamoDB client（`DdbEventLog` 取查询返回的原始形态，ADR 0024「条目形态」条），不与
+    runs 表的 Table 资源共用：后者带着资源的类型转换，DynamoDBRunStore 依赖它。"""
 
     region: str | None
     s3: object
     ecs: object
-    events_table: object
+    events_client: object
     events_table_name: str
     settle_target: object  # settle.SettleTarget，云端形态（run_dirs 为 None）
     schedules: OneTimeSchedules | None
@@ -626,7 +628,7 @@ def _backend() -> _Backend:
                                      role_arn=scheduler_role_arn, group_name=names.schedule_group_name(prefix))
     return _Backend(
         region=region, s3=s3, ecs=boto3.client("ecs", region_name=region),
-        events_table=ddb.Table(events_table_name), events_table_name=events_table_name,
+        events_client=boto3.client("dynamodb", region_name=region), events_table_name=events_table_name,
         settle_target=target, schedules=schedules,
         bucket=bucket, report_dir=report_dir, prefix=prefix, cluster=os.environ["CLUSTER"])
 
@@ -659,7 +661,7 @@ def _assemble(run_id: str, meta, backend: _Backend) -> _Assembled:
     from gherkai_core.adapters.event_log import DdbEventLog
     from gherkai_runtime import compose
 
-    event_log = DdbEventLog(backend.events_table, run_id, [j.scope_id for j in meta.jobs])
+    event_log = DdbEventLog(backend.events_client, backend.events_table_name, run_id, [j.scope_id for j in meta.jobs])
     network = {
         "subnets": os.environ["SUBNETS"].split(","),
         "securityGroups": os.environ["SECURITY_GROUPS"].split(","),

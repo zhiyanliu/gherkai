@@ -53,14 +53,13 @@ def _extract(detail: dict) -> tuple[str | None, str | None, int | None, bool, st
 
 
 def _event_log(run_id: str, scope_id: str):
-    """构造 DdbEventLog（Lambda 组合根：读 env 造 boto3 表资源注入 core adapter）。"""
+    """构造 DdbEventLog（Lambda 组合根：读 env 造低层 DynamoDB client，连同表名注入 core adapter；只写，发出的只有 PutItem）。"""
     import boto3
     from gherkai_core.adapters.event_log import DdbEventLog
 
     region = os.environ.get("REGION") or os.environ.get("AWS_REGION")
-    table = boto3.resource("dynamodb", region_name=region).Table(os.environ["EVENTS_TABLE"])
     # scope_ids 只需当前这个（record_exit 只写本 scope 的 task_exited；不读全量，故单元素够）
-    return DdbEventLog(table, run_id, [scope_id])
+    return DdbEventLog(boto3.client("dynamodb", region_name=region), os.environ["EVENTS_TABLE"], run_id, [scope_id])
 
 
 def handler(event, context):

@@ -652,7 +652,7 @@ def timeout_built(monkeypatch):
                 AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"},
                                       {"AttributeName": "seq", "AttributeType": "N"}],
                 BillingMode="PAY_PER_REQUEST")
-            log = DdbEventLog(events, "run-1", ["a"])
+            log = DdbEventLog(boto3.client("dynamodb", region_name="us-east-1"), events.name, "run-1", ["a"])
             if with_exit:
                 log.record_exit("a", 137)
             return meta, log, store, None, 1, None, None
@@ -1663,7 +1663,9 @@ def cloud_env(monkeypatch):
                      "MAX_CONCURRENCY": "4",
                      "KICKER_ARN": _KICKER_ARN, "SCHEDULER_ROLE_ARN": _SCHEDULER_ROLE_ARN}.items():
             monkeypatch.setenv(k, v)
-        yield {"runs": runs, "events": events, "scheduler": scheduler}
+        # events 表两种句柄：Table 资源只写种子数据与核对存下的属性；读写 events 表的生产 code 用低层 client（`reconciler._backend`）
+        yield {"runs": runs, "events": events, "events_client": boto3.client("dynamodb", region_name="us-east-1"),
+               "scheduler": scheduler}
 
 
 @pytest.fixture
@@ -2314,7 +2316,7 @@ def test_a_job_timeout_through_the_handler_writes_the_exit_of_a_task_already_sto
     assert reconciler.kicker_handler({"run_id": "run-1", "timeout_scope": "a"}, None) == {"ok": True, "runs": ["run-1"]}
 
     assert fake_ecs.stopped == []
-    [exit_rec] = [r.exited for r in DdbEventLog(cloud_env["events"], "run-1", ["a"]).records() if r.kind == "exit"]
+    [exit_rec] = [r.exited for r in DdbEventLog(cloud_env["events_client"], _EVENTS_TABLE, "run-1", ["a"]).records() if r.kind == "exit"]
     assert (exit_rec.exit_code, exit_rec.timed_out) == (0, False)
     writes = [c for c in _advancer_calls if (c.operation, c.params.get("TableName")) == ("PutItem", _EVENTS_TABLE)]
     # 记下的只有 handler 经 DdbEventLog 的那一次写（种子数据不记）
@@ -2334,7 +2336,7 @@ def test_the_deadline_timer_through_the_handler_stops_the_running_jobs_then_adva
 
     [stop] = fake_ecs.stopped
     assert stop["task"] == "arn:task/a" and reconciler.TIMEOUT_STOP_SENTINEL in stop["reason"]
-    exits = [r for r in DdbEventLog(cloud_env["events"], "run-1", ["a", "gone"]).records() if r.kind == "exit"]
+    exits = [r for r in DdbEventLog(cloud_env["events_client"], _EVENTS_TABLE, "run-1", ["a", "gone"]).records() if r.kind == "exit"]
     assert [(r.scope_id, r.exited.exit_code, r.exited.timed_out) for r in exits] == [("gone", None, True)]
     assert store.load_run_state("run-1").jobs["gone"].status != Status.RUNNING  # 强制推进记下了它的终态
     kinds = {(c.service, c.operation) for c in _advancer_calls}
@@ -2375,7 +2377,7 @@ def test_the_handler_paths_use_every_listed_grant(cloud_env, fake_ecs, monkeypat
     reconciler.kicker_handler({"run_id": "run-1", "timeout_scope": "a"}, None)
     assert fake_ecs.stopped, "job 到点停止没有停 task，断言会空转"
 
-    DdbEventLog(cloud_env["events"], "run-1", ["a", "b"]).record_exit("a", 0, exited_at=later)
+    DdbEventLog(cloud_env["events_client"], _EVENTS_TABLE, "run-1", ["a", "b"]).record_exit("a", 0, exited_at=later)
     reconciler.handler({"Records": [_stream_record("run-1#a")]}, None)
     assert store.load_run_state("run-1").status in TERMINAL_STATUSES
 
@@ -2433,6 +2435,7 @@ def test_build_reuses_its_own_handles_and_builds_no_new_client(cloud_env, monkey
         raise AssertionError("句柄已注入，装配不该再建 client")
 
     monkeypatch.setattr(compose, "_make_ddb_table", _boom)
+    monkeypatch.setattr(compose, "_make_ddb_client", _boom)
     monkeypatch.setattr(compose, "_make_s3_client", _boom)
     _seed_run(cloud_env["runs"], detached=True)
 
@@ -2505,7 +2508,7 @@ def _seed_finished_run(cloud_env, *, status=Status.PASSED):
         RunState(run_id="run-1", status=status,
                  jobs={"a": JobState("a", status, claimed_at="2026-09-01T00:00:00+00:00", result_id=named)},
                  started_at="2026-09-01T00:00:00+00:00", ended_at="2026-09-01T00:03:00+00:00"))
-    DdbEventLog(cloud_env["events"], "run-1", ["a"]).record_exit("a", 0)  # 不带 expires_at：退出记录永不过期
+    DdbEventLog(cloud_env["events_client"], _EVENTS_TABLE, "run-1", ["a"]).record_exit("a", 0)  # 不带 expires_at：退出记录永不过期
     s3 = boto3.client("s3", region_name="us-east-1")
     s3.put_object(Bucket=_BUCKET, Key=f"reports/run-1/jobs/{_SEEDED_RESULT_ID}.json", Body=b'{"status": "passed"}')
     s3.put_object(Bucket=_BUCKET, Key="reports/run-1/index.html", Body=b"<html>passed</html>")
@@ -3241,7 +3244,7 @@ def test_the_committing_advance_writes_the_report_before_it_sweeps(cloud_env, fa
 
     store = _seed_run(cloud_env["runs"])
     assert store.try_claim_job("run-1", "a", claimed_at="2026-09-01T00:00:00+00:00") is True
-    DdbEventLog(cloud_env["events"], "run-1", ["a"]).record_exit("a", 0)
+    DdbEventLog(cloud_env["events_client"], _EVENTS_TABLE, "run-1", ["a"]).record_exit("a", 0)
     fake_ecs.add("arn:task/1")
     seen_report: list[bool] = []
     real_list = fake_ecs.list_tasks
@@ -3290,7 +3293,7 @@ def test_handler_returns_normally_when_the_record_read_for_the_report_fails(clou
                  jobs={"a": JobState("a", Status.RUNNING, claimed_at="2026-09-01T00:00:00+00:00")},
                  started_at="2026-09-01T00:00:00+00:00"))
     from gherkai_core.adapters.event_log import DdbEventLog
-    DdbEventLog(cloud_env["events"], "run-1", ["a"]).record_exit("a", 0)
+    DdbEventLog(cloud_env["events_client"], _EVENTS_TABLE, "run-1", ["a"]).record_exit("a", 0)
 
     # 只让终态写**之后**的那次读抛（终态写之前的读是 tick 的正常输入，抛了就不是本用例要验的路径）
     real_load, real_commit = DynamoDBRunStore.load_run_state, DynamoDBRunStore.commit_job_states
@@ -3375,14 +3378,29 @@ def test_exit_observer_records_every_exit_without_reading_the_runs_table(cloud_e
     # boto3 的缺省 session 在夹具建 moto 表时已经建立、读过当时的配置文件并缓存下来；不换成新的，上面改的配置文件位置对 handler
     # 不起作用，机器上配置文件里的区域仍会替它补上
     import boto3
+    import botocore.client
+
+    from gherkai_core.adapters.fargate_engine import EXIT_SK
+
     monkeypatch.setattr(boto3, "DEFAULT_SESSION", None)
     assert {k for k in os.environ if k in ("EVENTS_TABLE", "REGION")} == {"EVENTS_TABLE", "REGION"}
+    real_call = botocore.client.BaseClient._make_api_call
+    sent: list[tuple] = []
+
+    def _make_api_call(self, operation_name, api_params):
+        sent.append((self.meta.service_model.service_name, operation_name, api_params.get("TableName")))
+        return real_call(self, operation_name, api_params)
+
+    monkeypatch.setattr(botocore.client.BaseClient, "_make_api_call", _make_api_call)
 
     r = exit_observer.handler({"detail": _stopped_detail("run-1", "a", 0)}, None)
 
+    # 经低层 client 只发一次 events 表的 PutItem（执行角色只有这一项授权）
+    assert sent == [("dynamodb", "PutItem", _EVENTS_TABLE)]
     assert r.get("ok") is True and "skipped" not in r
     items = cloud_env["events"].scan()["Items"]
     assert len(items) == 1 and items[0]["item_type"] == "exit"
+    assert (items[0]["seq"], items[0]["exit_code"]) == (EXIT_SK, 0)  # 存下的属性与经 Table 资源写时相同：N 型的键与退出码
 
 
 def test_reconciler_writes_timestamps_in_compose_clock_format(cloud_env):
@@ -4137,7 +4155,7 @@ def test_the_deadline_timer_lists_the_run_s_tasks_once_and_stops_each_running_jo
 
     scopes = ["run", "stopping", "stopped", "gone", "exited"]
     _seed_claimed_run(cloud_env, scopes, pending=["later"])
-    DdbEventLog(cloud_env["events"], "run-1", ["exited"]).record_exit("exited", 0)
+    DdbEventLog(cloud_env["events_client"], _EVENTS_TABLE, "run-1", ["exited"]).record_exit("exited", 0)
     fake_ecs.add("arn:task/run", scope_id="run")
     fake_ecs.add("arn:task/stopping", scope_id="stopping", desired="STOPPED", last="DEPROVISIONING")
     fake_ecs.add("arn:task/stopped", scope_id="stopped", desired="STOPPED", last="STOPPED", exitCode=7)
@@ -4151,7 +4169,7 @@ def test_the_deadline_timer_lists_the_run_s_tasks_once_and_stops_each_running_jo
     assert [(c["desiredStatus"], c.get("nextToken")) for c in fake_ecs.listed] == [
         ("RUNNING", None), ("STOPPED", None), ("STOPPED", str(_FakeEcs.PAGE))]
     assert [c["task"] for c in fake_ecs.stopped] == ["arn:task/run"]
-    exits = {r.scope_id: r.exited for r in DdbEventLog(cloud_env["events"], "run-1", scopes + ["later"]).records()
+    exits = {r.scope_id: r.exited for r in DdbEventLog(cloud_env["events_client"], _EVENTS_TABLE, "run-1", scopes + ["later"]).records()
              if r.kind == "exit"}
     assert sorted(exits) == ["exited", "gone", "stopped"]
     assert (exits["stopped"].exit_code, exits["stopped"].timed_out) == (7, False)
@@ -4309,7 +4327,7 @@ def test_a_deadline_timer_arriving_twice_stops_each_job_once(cloud_env, fake_ecs
 
     assert second and ticks == [1, 1]
     assert [c["task"] for c in fake_ecs.stopped] == ["arn:task/a"]
-    exits = [r for r in DdbEventLog(cloud_env["events"], "run-1", ["a", "gone"]).records() if r.kind == "exit"]
+    exits = [r for r in DdbEventLog(cloud_env["events_client"], _EVENTS_TABLE, "run-1", ["a", "gone"]).records() if r.kind == "exit"]
     assert [(r.scope_id, r.exited.exit_code, r.exited.timed_out) for r in exits] == [("gone", None, True)]
 
 
@@ -4356,7 +4374,7 @@ def _exit_check_throttled_for(monkeypatch, scope_id: str) -> list[str]:
 
     def _make_api_call(self, operation_name, api_params):
         if operation_name == "GetItem" and api_params.get("TableName") == _EVENTS_TABLE:
-            run_id, sid = api_params["Key"]["pk"].split("#", 1)
+            run_id, sid = api_params["Key"]["pk"]["S"].split("#", 1)  # 低层 client 的原始形态
             if run_id == "run-1":
                 checked.append(sid)
                 if sid == scope_id:
@@ -4662,7 +4680,7 @@ def test_the_overdue_timer_sweeps_at_once_after_the_advancer_ended_the_run_first
     after_the_advancer: list = []
 
     def the_advancer_ends_the_run_first():
-        DdbEventLog(cloud_env["events"], "run-1", ["a"]).record_exit("a", 0)
+        DdbEventLog(cloud_env["events_client"], _EVENTS_TABLE, "run-1", ["a"]).record_exit("a", 0)
         assert reconciler.handler({"Records": [_stream_record("run-1#a")]}, None)["ok"] is True
         after_the_advancer.append((_runs_items(cloud_env), _report_bytes(s3), store.load_run_state("run-1").status))
 

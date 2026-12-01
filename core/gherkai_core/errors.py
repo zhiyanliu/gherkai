@@ -39,12 +39,13 @@ class WorkerNetworkError(WorkerExitError):
 
 
 class EventProtocolViolation(ValueError):
-    """worker 发出的一条事件不合协议：不是 UTF-8 文本、不是 JSON，或过不了协议核对（ADR 0024「事件的读法」条）。
+    """worker 发出的一条事件不合协议：不是 UTF-8 文本、不是 JSON，或过不了协议核对（ADR 0024「事件的读法」条）；云端另有 events 表
+    里的条目形态不合（ADR 0024「DynamoDB 作 events-out 传输」节「条目形态」条）。
 
-    事件行的解析一处（`wire.decode_event_line` 与 `wire.event_from_line`）的全部核对都只抛本类型。只带说明：`str()` 即违约的那一句，
-    写明哪一种事件、哪一个字段、不合哪一条，回显的取值已脱敏、截断并只含 ASCII；不带供逻辑用的结构化字段，调用方据类型分辨、不解析
-    说明。解析器自身的原错误（解码错误、JSON 语法错误）挂在 `__cause__` 上，不进说明。是 ValueError 的子类，接 ValueError 的调用方
-    照常接得住。
+    事件行的解析一处（`wire.decode_event_line` 与 `wire.event_from_line`）的全部核对都只抛本类型；云端读端（`DdbEventLog`）核条目
+    形态时也抛它，说明写明是条目的哪一个属性、不合哪一条与实际的类型标记，不回显取值。只带说明：`str()` 即违约的那一句，写明哪一种
+    事件、哪一个字段、不合哪一条，回显的取值已脱敏、截断并只含 ASCII；不带供逻辑用的结构化字段，调用方据类型分辨、不解析说明。解析器
+    自身的原错误（解码错误、JSON 语法错误）挂在 `__cause__` 上，不进说明。是 ValueError 的子类，接 ValueError 的调用方照常接得住。
     """
 
 

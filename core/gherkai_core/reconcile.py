@@ -63,7 +63,11 @@ class EventLog(Protocol):
     `record_exit`。其余退出记录来自退出观察者（本机 launcher 的 proc.wait、云端 exit-observer Lambda、本机同步 run 的
     `EventRecordingEngine`）与云端的超时处置（对无踪 task 的补写、遇已停止却缺退出记录的 task 时按 DescribeTasks 结果补写，与观察者
     同一提取算法）；云端超时处置直接用 `DdbEventLog` 上的点查与条件补写，不经这个协议。worker 执行事件由 worker（云端）或 launcher
-    旁路（本机）写。各写入方只记事实，是否已过截止时刻由投影判断（`project._reduce_scope`）。"""
+    旁路（本机）写。各写入方只记事实，是否已过截止时刻由投影判断（`project._reduce_scope`）。
+
+    `records()` 交出的除了事件记录与退出记录，还可以有截断记录（kind='truncated'）：存储的读端在一个 scope 第一条不合协议的记录处
+    交出它、不交出那一条与之后的 worker 记录（ADR 0034 机制二「事件流截断」小节「读端怎样截断」条），投影照截断规则消费
+    （`project._reduce_scope`）。读端遇到的别的异常是产品自身的缺陷，原样抛出。"""
 
     def records(self) -> list: ...  # list[EventRecord]（gherkai_core.project）
 

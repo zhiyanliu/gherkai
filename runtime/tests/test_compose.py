@@ -229,11 +229,41 @@ def test_events_db_path_and_local_event_log(tmp_path: Path):
     assert isinstance(compose.build_local_event_log(tmp_path, "r1"), SqliteEventLog)
 
 
-def test_build_cloud_event_log_uses_injected_table(tmp_path: Path):
-    """云端事件流读取按 run 与 scope 列表装配 DdbEventLog；句柄可注入、不碰 boto3。"""
+class _QueryRecorder:
+    """低层 DynamoDB client 的替身：记下每次查询的表名与分区键（原始形态），返回空页。"""
+
+    def __init__(self) -> None:
+        self.queried: list[tuple[str, str]] = []
+
+    def query(self, **kw):
+        self.queried.append((kw["TableName"], kw["ExpressionAttributeValues"][":pk"]["S"]))
+        return {"Items": []}
+
+
+def test_build_cloud_event_log_uses_the_injected_low_level_client(monkeypatch):
+    """云端事件流读取按 run 与 scope 列表装配 DdbEventLog：注入的是低层 DynamoDB client 加表名（读端取查询返回的原始形态），给了
+    句柄就不经建句柄的钩子。"""
     from gherkai_core.adapters.event_log import DdbEventLog
-    log = compose.build_cloud_event_log(events_table="t-events", run_id="r1", scope_ids=["a", "b"], ddb_table=object())
-    assert isinstance(log, DdbEventLog)
+
+    def _boom(**kw):
+        raise AssertionError("句柄已注入，不该再建 client")
+
+    monkeypatch.setattr(compose, "_make_ddb_client", _boom)
+    client = _QueryRecorder()
+    log = compose.build_cloud_event_log(events_table="t-events", run_id="r1", scope_ids=["a", "b"], ddb_client=client)
+    assert isinstance(log, DdbEventLog) and log.records() == []
+    assert client.queried == [("t-events", "r1#a"), ("t-events", "r1#b")]
+
+
+def test_build_cloud_event_log_builds_a_low_level_client_for_the_given_region_and_profile(monkeypatch):
+    """不注入句柄时经 `_make_ddb_client` 钩子按 region 与 profile 建低层 client，不经 runs 表用的 Table 资源钩子。"""
+    client = _QueryRecorder()
+    made: list[dict] = []
+    monkeypatch.setattr(compose, "_make_ddb_client", lambda **kw: made.append(kw) or client)
+    monkeypatch.setattr(compose, "_make_ddb_table", lambda *a, **kw: pytest.fail("events 表不用 Table 资源"))
+    log = compose.build_cloud_event_log(events_table="t-events", run_id="r1", scope_ids=["a"], region="eu-west-1", profile="p")
+    assert log.records() == [] and made == [{"region": "eu-west-1", "profile": "p"}]
+    assert client.queried == [("t-events", "r1#a")]
 
 
 def test_build_engines_injects_extra_http_headers_env(monkeypatch, midscene_env_cmd):

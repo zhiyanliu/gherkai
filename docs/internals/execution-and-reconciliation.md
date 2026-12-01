@@ -157,7 +157,7 @@ PK = run_id#scope_id
   SK = 保留高位        退出观察者写的 exit 记录：不入 seq 段
 ```
 
-两类 item 按 `item_type` 属性区分（事件本体不带此属性），高位常数与属性名的真源在 `fargate_engine` 的 schema 常量。读端是无状态的 `DdbEventLog.records()`：读整个 PK、按 `item_type` 分流后交给重放；云端的 job 到点停止只需判断某个 scope 是否已退出，直接用 `DdbEventLog.has_exit` 做单点查询（它不在 `EventLog` 协议上，协议只有 `records` 与 `record_exit`）。
+两类 item 按键区分：保留高位上的那一条是退出记录（另带 `item_type` 属性），别的序号上的都是事件本体，事件本体不带 `item_type`，带了按条目形态不合处理；高位常数与属性名的真源在 `fargate_engine` 的 schema 常量。读端是无状态的 `DdbEventLog.records()`：经低层 DynamoDB client 读整个 PK、取查询返回的原始形态，退出键上的条目解成退出记录，其余条目逐条核对形态与事件行，在第一条不合协议的条目处截断，再交给重放；云端的 job 到点停止只需判断某个 scope 是否已退出，直接用 `DdbEventLog.has_exit` 对退出键做单点查询（它不在 `EventLog` 协议上，协议只有 `records` 与 `record_exit`）。
 
 **退出观察者三对位**（谁观察到 worker 终止）：前台由 Engine adapter 自行观察（subprocess 的 `proc.wait`）；local `submit` 下是 per-run 进程的 `handle.wait()`；cloud `submit` 下是 exit-observer Lambda。另有一个例外情形：worker 根本未启动（`launch` 抛异常）时不存在平台侧观察者，由 `tick` 自行补一条退出码未知、带「起 worker 失败」原因的退出记录，并记下失败的那一刻作退出时刻（它晚于这个 job 的截止时刻时投影按超时处理，与前台起 worker 失败的处理相同，见 §6），下一轮按「有退出记录、退出码未知 → error」收敛；若不补写，该 job 已被认领为 RUNNING 却永不会有事件与退出记录，整个 run 停滞。
 

@@ -3613,10 +3613,10 @@ _CLAIM_UNREADABLE = "运行状态记录里这个 job 开始执行的时刻（cla
 
 
 def _recovery_defect(e: Exception) -> str:
-    """读取或归约事件时意外出错（产品自身的缺陷）的原因句。worker 发出的不合协议的事件不走到这里：读端在那一条截断、交出截断记录
-    （ADR 0042 决策七第 1 条），补取读到截断处为止，不算补取失败。读取时与归约时同属一类、都用这一句：本机读取时与两个后端归约时就是
-    这一句，云端读取时另在句首点名 events 表。不带重新执行 explain：缺陷不随重新执行消失，重新执行仍是同一结果（决策七「explain 的
-    用法」）。"""
+    """读取或归约事件时意外出错（产品自身的缺陷）的原因句。worker 发出的不合协议的事件（云端还有条目形态不合的 events 表条目）不走到
+    这里：读端在那一条截断、交出截断记录（ADR 0042 决策七第 1 条），补取读到截断处为止，不算补取失败；走到这里的是读端与归约自身的
+    缺陷，云端另有平台写的退出条目解不出。读取时与归约时同属一类、都用这一句：本机读取时与两个后端归约时就是这一句，云端读取时另在
+    句首点名 events 表。不带重新执行 explain：缺陷不随重新执行消失，重新执行仍是同一结果（决策七「explain 的用法」）。"""
     return f"事件流记录在补取时意外出错：{e}"
 
 
@@ -4015,9 +4015,10 @@ def _explain_cloud(args) -> int:
     def recover(scope_ids):
         # 云端的事件流在 events 表：按 run 与需要补取的 scope 点查（dynamodb:Query）。表名按 --prefix 推导、与部署侧同一命名真源
         # （ADR 0033「命名：资源名由一个前缀推出」一节），explain 不另收 --events-table（同 submit，见解析器处的注）。补取是附加视图：缺权限、表不可达、
-        # 记录解析失败（worker 违约行）一律只归到 aborted_hint 的原因，与本机分支同一口径，不让 explain 因此失败。逐个 scope 的查询
-        # 中途失败时整次读取作废（`_explain_recover`）。原因的分法与本机一支相同：不可达或缺权限（botocore 的错误）时句末带上重新执行
-        # explain；记录解析不出（其余异常）时不带，重新执行仍得到同一结果
+        # 读取时意外出错一律只归到 aborted_hint 的原因，与本机分支同一口径，不让 explain 因此失败。逐个 scope 的查询中途失败时整次读取
+        # 作废（`_explain_recover`）。原因的分法与本机一支相同：不可达或缺权限（botocore 的错误）时句末带上重新执行 explain；意外出错
+        # （其余异常，产品自身的缺陷，如平台写的退出条目解不出）时不带，重新执行仍得到同一结果。worker 写的不合协议的条目不抛出：读端
+        # 在那一条截断、交出截断记录
         try:
             log = compose.build_cloud_event_log(events_table=target.events_table, run_id=args.run_id, scope_ids=scope_ids,
                                                 region=target.region, profile=target.profile)

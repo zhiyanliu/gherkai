@@ -797,10 +797,11 @@ def _local_outputs(root: Path, run_id: str, outcome: Outcome) -> None:
 
 def _explain_recovered(meta: RunMeta, records: list[EventRecord], state: RunState) -> None:
     """在同一份记录上补调事件流补取与 explain 的渲染：被接受的 run 里每个 job 都有明细，CLI 的 explain 走不到补取这一支。每个 job
-    当作没有判定明细、会话记录取自事件流。"""
+    当作没有判定明细、会话记录取自事件流。每个 job 交出这个 scope 的全部记录（事件、退出记录与截断记录），与 CLI 的补取
+    （`_explain_recover`）交给 `recover_from_events` 的相同。"""
     results, recovered = [], {}
     for job in meta.jobs:
-        mine = [r for r in records if r.scope_id == job.scope_id and r.kind == "event"]
+        mine = [r for r in records if r.scope_id == job.scope_id]
         rec = recover_from_events(job, mine, recorded=set())
         recovered[job.scope_id] = rec
         results.append(JobResult(job=job, status=state.jobs[job.scope_id].status, sessions=list(rec.sessions)))
@@ -916,10 +917,12 @@ def run_local_detached(root: Path, run_id: str, lines: Mapping[str, Sequence[str
 @dataclass
 class Cloud:
     """moto 上的 runs 表与 events 表（`test_event_field_mutations.py` 的模块级夹具建一次）与 S3 句柄。产物桶每个 run 另建一个：桶里只有
-    这个 run 的对象，按前缀列出判定明细时不随用例数变慢。"""
+    这个 run 的对象，按前缀列出判定明细时不随用例数变慢。events 表有两种句柄：Table 资源只用来写种子数据，读写退出记录的
+    `DdbEventLog` 用低层 client，与生产的装配相同。"""
 
     runs_table: object
     events_table: object
+    events_client: object
     s3: object
 
 
@@ -927,7 +930,7 @@ def run_cloud(cloud: Cloud, run_id: str, lines: Mapping[str, Sequence[str]], *, 
     """云端：DynamoDB 运行存储加 S3 判定存储，事件按 worker 的写法（pk、seq、body、expires_at 四项）写进 events 表，退出记录经
     DdbEventLog 写；推进两轮到 run 结束，再从记录生成 S3 报告、渲染 status 的文档。"""
     from gherkai_core.adapters.event_log.ddb import EVENTS_TTL_S, DdbEventLog
-    from gherkai_core.adapters.fargate_engine import BODY_ATTR, PK_ATTR, SK_ATTR, events_pk
+    from gherkai_core.adapters.fargate_engine import BODY_ATTR, EXPIRES_AT_ATTR, PK_ATTR, SK_ATTR, events_pk
     from gherkai_core.adapters.report_store.s3 import S3ReportStore
     from gherkai_core.adapters.result_store.s3 import S3ResultStore
     from gherkai_core.adapters.run_store.ddb import DynamoDBRunStore
@@ -939,13 +942,13 @@ def run_cloud(cloud: Cloud, run_id: str, lines: Mapping[str, Sequence[str]], *, 
     run_store = DynamoDBRunStore(cloud.runs_table, jobs_objects=S3JobsObjects(cloud.s3, bucket, "definitions/"), detached=True)
     result_store = S3ResultStore(cloud.s3, bucket)
     run_store.create_run(meta, initial_run_state(meta, started_at=instant_to_iso(T0)))
-    event_log = DdbEventLog(cloud.events_table, run_id, [j.scope_id for j in meta.jobs])
+    event_log = DdbEventLog(cloud.events_client, cloud.events_table.name, run_id, [j.scope_id for j in meta.jobs])
     _tick(run_id, meta, event_log, run_store, result_store, want=reconcile.TickOutcome.CONTINUE)
     with cloud.events_table.batch_writer() as batch:  # 一次批量写入代替逐条写入：条目的形态与 worker 逐条写的相同
         for job in meta.jobs:
             for seq, line in enumerate(lines.get(job.scope_id, ()), start=1):
                 batch.put_item(Item={PK_ATTR: events_pk(run_id, job.scope_id), SK_ATTR: seq, BODY_ATTR: line,
-                                     "expires_at": int(1000 + seq + EVENTS_TTL_S)})
+                                     EXPIRES_AT_ATTR: int(1000 + seq + EVENTS_TTL_S)})
     for job in meta.jobs:
         event_log.record_exit(job.scope_id, 0)
     _tick(run_id, meta, event_log, run_store, result_store, want=reconcile.TickOutcome.COMMITTED)

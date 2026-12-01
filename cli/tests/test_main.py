@@ -4697,54 +4697,64 @@ def test_explain_cloud_treats_an_unreadable_claim_time_as_unknown(monkeypatch, c
     assert (v["device_observed_s"], v["sessions_source"], v["recovered_steps"]) == (120.0, "verdict", 0)
 
 
-class _EventsTable:
-    """云端 events 表的替身，经 `compose._make_ddb_table` 交给真实的 `DdbEventLog`：`query` 按 KeyConditionExpression 里的分区键
-    （`run_id#scope_id`）分流，只交出所查 scope 的事件行（列表的先后即书写序；字符串原样作为一行，字典补上 scopeId 之后写成一行）；
-    `failing` 里的 scope 被查到时抛出给定的异常。所查的分区键依次记在 `queried` 里。"""
+class _RawEntry:
+    """`_EventsClient` 里一条按原始形态给出的条目：除分区键与 seq 之外的属性原样交出（造条目形态不合的情形）。"""
+
+    def __init__(self, **attrs) -> None:
+        self.attrs = attrs
+
+
+class _EventsClient:
+    """云端 events 表的低层 DynamoDB client 替身，经 `compose._make_ddb_client` 交给真实的 `DdbEventLog`：`query` 按
+    ExpressionAttributeValues 里的分区键（`run_id#scope_id`，原始形态）分流，只交出所查 scope 的条目，形态与 worker 写的相同（seq、
+    body、expires_at 三项，都带类型标记）。列表的先后即书写序：字符串原样作为 body，字典补上 scopeId 之后写成一行，`_RawEntry` 的属性
+    原样交出。`failing` 里的 scope 被查到时抛出给定的异常。所查的分区键依次记在 `queried` 里。"""
 
     def __init__(self, monkeypatch, lines_by_scope: dict, *, failing: "dict | None" = None):
         self.lines = lines_by_scope
         self.failing = failing or {}
         self.queried: list = []
-        monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, **kw: self)
+        monkeypatch.setattr(m.compose, "_make_ddb_client", lambda **kw: self)
 
     def query(self, **kwargs):
         from gherkai_core.adapters.event_log.ddb import EVENTS_TTL_S
 
-        pk = kwargs["KeyConditionExpression"].get_expression()["values"][1]
+        pk = kwargs["ExpressionAttributeValues"][":pk"]["S"]
         self.queried.append(pk)
         scope_id = pk.split("#", 1)[1]
         if scope_id in self.failing:
             raise self.failing[scope_id]
-        lines = [ln if isinstance(ln, str) else json.dumps({"scopeId": scope_id, **ln}) for ln in self.lines.get(scope_id, [])]
-        return {"Items": [{"pk": pk, "seq": i, "body": ln, "expires_at": EVENTS_TTL_S + i} for i, ln in enumerate(lines, start=1)]}
+        items = []
+        for i, ln in enumerate(self.lines.get(scope_id, []), start=1):
+            key = {"pk": {"S": pk}, "seq": {"N": str(i)}}
+            if isinstance(ln, _RawEntry):
+                items.append({**key, **ln.attrs})
+                continue
+            body = ln if isinstance(ln, str) else json.dumps({"scopeId": scope_id, **ln})
+            items.append({**key, "body": {"S": body}, "expires_at": {"N": str(EVENTS_TTL_S + i)}})
+        return {"Items": items}
 
 
-_UNKNOWN_EVENT_LINE = json.dumps({"type": "brand_new_event", "scopeId": "v"})  # worker 违约行：协议里没有这个事件类型
-
-
-@pytest.mark.parametrize("failure", ["unreachable", "unparsable"])
+@pytest.mark.parametrize("failure", ["unreachable", "defect"])
 def test_explain_cloud_read_failure_gives_every_job_of_the_read_the_same_reason(monkeypatch, capsys, failure):
     """读事件是这次查看里的一次读取（ADR 0042 决策七「explain 的用法」）：events 表逐个 scope 查询，先查的 d 读全了，后查的 v 失败
-    （连接断开，或 v 的分区里有一条解析不出的记录），这次要补取的各 job 都按补取失败给同一句原因，d 读全的那部分不保留；前半句仍按会话
-    的来源给。读不到表时原因句带上重新执行 explain；记录解析不出时不带（重新执行仍是同一结果）。经真实的 `DdbEventLog`：查询中途失败即
-    整次读取失败是它的行为，读取对象的替身照不出它。"""
+    （连接断开，或读取时意外出错——产品自身的缺陷，这里注入一个与协议无关的异常），这次要补取的各 job 都按补取失败给同一句原因，d 读全
+    的那部分不保留；前半句仍按会话的来源给。读不到表时原因句带上重新执行 explain；意外出错时不带（重新执行仍是同一结果）。经真实的
+    `DdbEventLog`：查询中途失败即整次读取失败是它的行为，读取对象的替身照不出它。worker 写的不合协议的条目不在此列，见下一个用例。"""
     from botocore.exceptions import EndpointConnectionError
 
     real_build = compose.build_cloud_event_log
     both = {"d": _CLOUD_CLAIMED, "v": _CLOUD_CLAIMED}
     _state, _v, _stores, _events = _cloud_run_with_two_aborted_device_jobs(monkeypatch, claimed=both)
-    monkeypatch.setattr(m.compose, "build_cloud_event_log", real_build)  # 换回真实的装配，表由 `_EventsTable` 替身
+    monkeypatch.setattr(m.compose, "build_cloud_event_log", real_build)  # 换回真实的装配，低层 client 由 `_EventsClient` 替身
     _fix_now(monkeypatch)
     d_lines = [_device_opened(), *_ONE_STEP_DONE, _device_closed(300.5)]
-    if failure == "unreachable":
-        table = _EventsTable(monkeypatch, {"d": d_lines},
-                             failing={"v": EndpointConnectionError(endpoint_url="https://dynamodb.us-east-1.amazonaws.com")})
-    else:
-        table = _EventsTable(monkeypatch, {"d": d_lines, "v": [*_ONE_STEP_DONE, _UNKNOWN_EVENT_LINE]})
+    error = (EndpointConnectionError(endpoint_url="https://dynamodb.us-east-1.amazonaws.com") if failure == "unreachable"
+             else RuntimeError("读端自身的缺陷"))
+    client = _EventsClient(monkeypatch, {"d": d_lines, "v": _ONE_STEP_DONE}, failing={"v": error})
     by = _explain_cloud_scopes(capsys)
     d, v = by["d"], by["v"]
-    assert table.queried == ["r#d", "r#v"]  # d 的分区先读全，失败出在 v
+    assert client.queried == ["r#d", "r#v"]  # d 的分区先读全，失败出在 v
     reason = d["aborted_hint"].split("：", 1)[1]
     assert d["aborted_hint"] == f"{m.render._ABORTED_NO_SESSIONS_HINT}：{reason}"
     assert v["aborted_hint"] == f"{m.render._ABORTED_PARTIAL_HINT}：{reason}"
@@ -4752,10 +4762,47 @@ def test_explain_cloud_read_failure_gives_every_job_of_the_read_the_same_reason(
     if failure == "unreachable":
         assert "不可达或缺读权限" in reason and reason.endswith("重新执行 explain")
     else:
-        assert "事件流记录在补取时意外出错" in reason and "brand_new_event" in reason and "重新执行" not in reason
+        assert reason == "云端 events 表 vfy-events 里的事件流记录在补取时意外出错：读端自身的缺陷"
     assert (d["sessions_source"], d["device_observed_s"], d["device_observed_missing"], d["recovered_steps"]) == (
         None, None, None, 0)
     assert (v["sessions_source"], v["device_observed_s"], v["recovered_steps"]) == ("verdict", 120.0, 0)
+
+
+@pytest.mark.parametrize("bad", ["event-line", "entry-shape"])
+def test_explain_cloud_entry_that_breaks_the_protocol_truncates_only_that_job(monkeypatch, capsys, bad):
+    """events 表里一条 worker 写的不合协议的条目（事件行是协议里没有的事件类型，或条目形态不合：body 是二进制）：读端在这个 scope 的
+    那一条截断（ADR 0034 机制二「事件流截断」小节「读端怎样截断」条），读取不再失败。没有判定明细的 d 补取那一条之前的 step 与会话，
+    不按补取失败给原因，说明之后追加截断的事实与核对提示（ADR 0042 决策四「数据来源」段），默认的文本入口显示同一句；同一次读取里的 v
+    照常补 step。改期望的原因：读端原先遇到这一条即整次读取失败，各 job 都按补取失败给同一句原因。"""
+    from gherkai_core.errors import EventProtocolViolation
+    from gherkai_core.wire import event_from_line
+
+    real_build = compose.build_cloud_event_log
+    both = {"d": _CLOUD_CLAIMED, "v": _CLOUD_CLAIMED}
+    _cloud_run_with_two_aborted_device_jobs(monkeypatch, claimed=both)
+    monkeypatch.setattr(m.compose, "build_cloud_event_log", real_build)
+    _fix_now(monkeypatch)
+    if bad == "event-line":
+        entry = {"type": "brand_new_event"}
+        with pytest.raises(EventProtocolViolation) as violation:
+            event_from_line(json.dumps({"scopeId": "d", **entry}))
+        reason = f"worker 异常：{violation.value}"
+    else:
+        entry = _RawEntry(body={"B": b"\x00\xff"}, expires_at={"N": "1"})
+        reason = "worker 异常：事件条目的 body 属性须为字符串，实际类型为 B"
+    after = {"type": "step_done", "scenarioId": "features/login.feature:12", "stepIndex": 1, "status": "passed"}
+    client = _EventsClient(monkeypatch, {"d": [_device_opened(), *_ONE_STEP_DONE, _device_closed(300.5), entry, after],
+                                         "v": _ONE_STEP_DONE})
+    by = _explain_cloud_scopes(capsys)
+    d, v = by["d"], by["v"]
+    assert client.queried == ["r#d", "r#v"]
+    assert (d["sessions_source"], d["device_observed_s"], d["recovered_steps"], d["aborted_hint"]) == ("events", 300.5, 1, None)
+    assert d["message"] == f"{_ENDED_NO_RESULT}；事件流被截断：{reason}；{TRUNCATION_CHECK_HINT}"
+    assert (d["status"], d["error_type"]) == ("aborted", None)  # 不改判、不改归因
+    assert (v["sessions_source"], v["recovered_steps"], v["aborted_hint"]) == ("verdict", 1, None)
+    rc = m.main(["explain", "r", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1"])
+    out = capsys.readouterr().out
+    assert rc == 0 and f"事件流被截断：{reason}" in out
 
 
 def test_explain_scenario_candidates_include_jobs_listed_on_their_definition_skeleton(tmp_path, capsys):
@@ -5716,17 +5763,30 @@ def test_explain_cloud_recovers_from_events_table_and_reports_missing_permission
     assert "不可达或缺读权限" in sc["aborted_hint"] and sc["aborted_hint"].endswith("重新执行 explain")  # 读取失败：重新执行即可
     assert all(st["record_missing"] for scen in sc["scenarios"] for st in scen["steps"])
 
-    # 读取时意外出错（不是 botocore 异常）同样降级：explain 不抛、原因写明
+    # 读取时意外出错（不是 botocore 异常；产品自身的缺陷，这里注入一个与协议无关的异常）同样降级：explain 不抛、原因写明
     class _BadLog:
         def records(self):
-            raise ValueError("未知事件 type: 'brand_new_event'（不符合 worker↔core 协议）")
+            raise RuntimeError("读端自身的缺陷")
 
     monkeypatch.setattr(m.compose, "build_cloud_event_log", lambda **kw: _BadLog())
     rc = m.main(["explain", "r", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
     sc = json.loads(capsys.readouterr().out)["scopes"][0]
-    assert rc == 0 and "brand_new_event" in sc["aborted_hint"]
-    assert "云端 events 表 vfy-events 里的事件流记录在补取时意外出错：" in sc["aborted_hint"]
+    assert rc == 0
+    assert sc["aborted_hint"] == f"{m.render._ABORTED_PARTIAL_HINT}：云端 events 表 vfy-events 里的事件流记录在补取时意外出错：读端自身的缺陷"
     assert "重新执行" not in sc["aborted_hint"]  # 意外出错重新执行仍是同一结果，原因句不这样说
+
+    # worker 写的不合协议的条目不是读取失败：读端在那一条截断、交出截断记录，补取读到截断处为止、不给原因。这个 job 有判定明细，截断
+    # 的事实不追加进它的说明（明细里的说明是判定时写下的）
+    class _TruncatedLog(_Log):
+        def records(self):
+            return [*super().records(), EventRecord(scope_id=job.scope_id, kind="truncated", seq=4,
+                                                    reason="worker 异常：事件行不是 JSON")]
+
+    monkeypatch.setattr(m.compose, "build_cloud_event_log", lambda **kw: _TruncatedLog())
+    rc = m.main(["explain", "r", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
+    sc = json.loads(capsys.readouterr().out)["scopes"][0]
+    assert rc == 0 and sc["aborted_hint"] is None and sc["message"] == "预算用尽"
+    assert sc["scenarios"][0]["steps"][0]["record_source"] == "events"
 
 
 def test_sync_run_writes_the_event_stream_db_unless_no_report(tmp_path, monkeypatch, capsys):

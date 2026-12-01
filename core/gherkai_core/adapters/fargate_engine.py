@@ -36,10 +36,13 @@ from gherkai_core.wire import job_to_line
 PK_ATTR = "pk"
 SK_ATTR = "seq"
 BODY_ATTR = "body"  # 0024 事件的 JSON line 原样（DDB 不解析 body）
+# worker 条目的过期时刻（epoch 秒，写入时刻加保留期）：IaC 在它上面开 TTL，读端另拿它还原写入时刻（ADR 0024「TTL 自动过期」条）；
+# 它是读端要核的条目形态属性之一（ADR 0024「条目形态」条）
+EXPIRES_AT_ATTR = "expires_at"
 
 # 平台侧退出观察者写的 `task_exited` 的**独立键空间**（ADR 0034 机制一）：DDB SK 是 NUMBER、字符串前缀结构上
 # 不可行，故用保留高位数值 SK（worker seq 从 1 递增、永不到它）+ `item_type` 属性承载，退出记录不入 worker 段。
-# **该 item 没有 body**：读 worker 事件的一方须按 `item_type` 分流，否则读到它 → KeyError('body')。
+# **该 item 没有 body**：读端按键认退出记录（只认 `EXIT_SK` 上的那一条），别的序号上的条目才按 worker 条目解码。
 # 取值 10^18 是远超任何真实 scope 事件数的大数（DDB Number 精度内；虽超 JSON 安全整数，但 DDB 线上存字符串数值故 OK）。
 EXIT_SK = 10 ** 18
 ITEM_TYPE_ATTR = "item_type"

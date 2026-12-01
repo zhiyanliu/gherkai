@@ -1071,12 +1071,13 @@ def build_local_event_log(report_dir: str | Path, run_id: str):
 
 
 def build_cloud_event_log(*, events_table: str, run_id: str, scope_ids: list[str],
-                          region: str | None = None, profile: str | None = None, ddb_table=None):
+                          region: str | None = None, profile: str | None = None, ddb_client=None):
     """云端后端读一个 run 的事件流：按 run 与 scope 列表点查 events 表（ADR 0042 决策七的 explain 补取用；只需 dynamodb:Query）。
-    boto3 惰性 import 在 `_make_ddb_table` 钩子里，未给 `ddb_table` 时走它；句柄可注入（测试用）。"""
+    读端要的是低层 DynamoDB client（`DdbEventLog` 按原始类型标记逐条解码条目，ADR 0024「条目形态」条）：boto3 惰性 import 在
+    `_make_ddb_client` 钩子里，未给 `ddb_client` 时走它；句柄可注入（测试用）。"""
     from gherkai_core.adapters.event_log import DdbEventLog
-    table = ddb_table if ddb_table is not None else _make_ddb_table(events_table, region=region, profile=profile)
-    return DdbEventLog(table, run_id, list(scope_ids))
+    client = ddb_client if ddb_client is not None else _make_ddb_client(region=region, profile=profile)
+    return DdbEventLog(client, events_table, run_id, list(scope_ids))
 
 
 def local_result_store(root: str | Path) -> ResultStoreWithPreflight:
@@ -1312,10 +1313,18 @@ def resolve_cloud_target(
 # —— 造 boto3 句柄的钩子：compose 内各装配函数与入口侧的直接消费者（status 的 runs 表句柄、explain 的 s3 client、
 # 隧道守护的 runs 表句柄）共用，同时是测试 monkeypatch 的锚点——验接线而不连真 AWS ——
 def _make_ddb_table(table: str, *, region, profile):
-    """boto3 dynamodb.Table 资源（DDB adapter 吃 resource.Table，非 client）。region/profile 走 Session。"""
+    """boto3 dynamodb.Table 资源（runs 表的 DynamoDBRunStore 收的是 Table 资源，依赖它的类型转换）。region/profile 走 Session。"""
     import boto3
     session = boto3.session.Session(profile_name=profile, region_name=region)
     return session.resource("dynamodb").Table(table)
+
+
+def _make_ddb_client(*, region, profile):
+    """boto3 低层 DynamoDB client（events 表的 `DdbEventLog` 收的是它，取查询返回的原始形态；不借 runs 表 Table 资源的 `meta.client`，
+    那一个带着资源的类型转换，ADR 0024「条目形态」条）。region/profile 走 Session。"""
+    import boto3
+    session = boto3.session.Session(profile_name=profile, region_name=region)
+    return session.client("dynamodb")
 
 
 def _make_s3_client(*, region, profile):

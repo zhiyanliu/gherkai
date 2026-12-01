@@ -57,7 +57,7 @@ def cloud():
                 KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "seq", "KeyType": "RANGE"}],
                 AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "seq", "AttributeType": "N"}],
                 BillingMode="PAY_PER_REQUEST")
-            yield Cloud(runs, events, boto3.client("s3", region_name="us-east-1"))
+            yield Cloud(runs, events, boto3.client("dynamodb", region_name="us-east-1"), boto3.client("s3", region_name="us-east-1"))
 
 
 _SERIAL = itertools.count()

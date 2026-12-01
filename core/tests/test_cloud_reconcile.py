@@ -6,12 +6,15 @@ moto 抓不到的真 DDB Stream 触发 / EventBridge / 真 Fargate 是真实运�
 """
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from gherkai_core.adapters.event_log import DdbEventLog
+from gherkai_core.adapters.event_log.ddb import EVENTS_TTL_S
 from gherkai_core.adapters.fargate_engine import EXIT_SK, events_pk
+from gherkai_core.errors import EventProtocolViolation
 from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Status, Step
 from gherkai_core.project import project
 from gherkai_core.serialize import instant_to_iso
@@ -28,20 +31,34 @@ def _meta(*sids: str, deadline_at: str = FAR_DEADLINE) -> RunMeta:
     return RunMeta(run_id="run-1", created_at="t0", jobs=tuple(_job(s) for s in sids), deadline_at=deadline_at)
 
 
+_EVENTS_TABLE = "gherkai-events"
+
+
 @pytest.fixture
 def events_table(aws):
-    """events 表（PK=pk/SK=seq，同 conftest 的 runs 表不同）——云端后端测试单独建，schema 见 ADR 0033/0024。"""
+    """events 表（PK=pk/SK=seq，同 conftest 的 runs 表不同）——云端后端测试单独建，schema 见 ADR 0033/0024。返回 Table 资源，只用来
+    写种子数据与核对存下的属性；读端经 `_log` 用低层 client。"""
     import boto3
     ddb = boto3.resource("dynamodb", region_name="us-east-1")
     ddb.create_table(
-        TableName="gherkai-events",
+        TableName=_EVENTS_TABLE,
         KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"},
                    {"AttributeName": "seq", "KeyType": "RANGE"}],
         AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"},
                               {"AttributeName": "seq", "AttributeType": "N"}],
         BillingMode="PAY_PER_REQUEST",
     )
-    return ddb.Table("gherkai-events")
+    return ddb.Table(_EVENTS_TABLE)
+
+
+def _client():
+    """moto 上的低层 DynamoDB client：生产里读写 events 表注入的就是这一种句柄（`compose._make_ddb_client`）。"""
+    import boto3
+    return boto3.client("dynamodb", region_name="us-east-1")
+
+
+def _log(scope_ids: list[str], run_id: str = "run-1") -> DdbEventLog:
+    return DdbEventLog(_client(), _EVENTS_TABLE, run_id, scope_ids)
 
 
 def _put_worker_event(table, run_id, scope_id, seq, body, emit_ts=100.0):
@@ -60,7 +77,7 @@ def _passed_worker_events(table, scope_id):
 
 def test_ddb_event_log_reads_worker_events(events_table):
     _passed_worker_events(events_table, "a")
-    log = DdbEventLog(events_table, "run-1", ["a"])
+    log = _log(["a"])
     recs = log.records()
     evs = [r for r in recs if r.kind == "event"]
     assert len(evs) == 3
@@ -71,7 +88,7 @@ def test_ddb_event_log_reads_worker_events(events_table):
 def test_ddb_record_exit_independent_keyspace(events_table):
     """task_exited 写保留高位 SK（机制一独立键空间），records() 里 kind='exit'、不占 worker seq 段。"""
     _passed_worker_events(events_table, "a")
-    log = DdbEventLog(events_table, "run-1", ["a"])
+    log = _log(["a"])
     log.record_exit("a", 0)
     recs = log.records()
     exits = [r for r in recs if r.kind == "exit"]
@@ -87,7 +104,7 @@ def test_ddb_has_exit_single_scope(events_table):
     """has_exit 只看本 scope 的退出记录（超时处置的「已在即让路」判据，不重放整 run）：有退出记录才 True，
     只有 worker 事件的 scope / 同 run 别的 scope 都 False。"""
     _passed_worker_events(events_table, "a")
-    log = DdbEventLog(events_table, "run-1", ["a", "b"])
+    log = _log(["a", "b"])
     assert log.has_exit("a") is False  # 有 worker 事件但无退出记录
     log.record_exit("a", 0)
     assert log.has_exit("a") is True
@@ -98,7 +115,7 @@ def test_ddb_record_exit_exited_at_roundtrip_and_omitted_when_absent(events_tabl
     """退出时刻随退出记录落库（UTC 的 ISO 串）、读回为同一时刻；没有值时不写这个属性（与 timed_out、reason 同样省略）。"""
     from gherkai_core.adapters.fargate_engine import EXIT_SK
 
-    log = DdbEventLog(events_table, "run-1", ["a", "b"])
+    log = _log(["a", "b"])
     at = datetime(2026, 11, 8, 18, 5, 1, 473000, tzinfo=timezone(timedelta(hours=8)))
     log.record_exit("a", 3, exited_at=at)
     log.record_exit("b", 0)
@@ -113,7 +130,7 @@ def test_ddb_record_exit_exited_at_roundtrip_and_omitted_when_absent(events_tabl
 def test_ddb_record_timed_out_if_absent_writes_only_when_there_is_no_exit_record(events_table):
     """补写判为超时的未知退出（对位 SqliteEventLog）：还没有退出记录时写成（退出码未知、带超时标志、不带退出时刻），返回 True；已有
     退出记录时条件写不成立、不报错，返回 False，原记录原样保留。之后到达的真实退出照旧经 record_exit 覆盖补写的那一条。"""
-    log = DdbEventLog(events_table, "run-1", ["seen", "lost"])
+    log = _log(["seen", "lost"])
     at = datetime(2026, 11, 8, 10, 5, 1, tzinfo=timezone.utc)
     log.record_exit("seen", 3, exited_at=at)
     assert log.record_timed_out_if_absent("seen") is False
@@ -130,7 +147,7 @@ def test_ddb_record_timed_out_if_absent_writes_only_when_there_is_no_exit_record
 def test_ddb_records_feed_project(events_table):
     """DdbEventLog.records() → project() 推正确终态（两件都要齐 → passed）。"""
     _passed_worker_events(events_table, "a")
-    log = DdbEventLog(events_table, "run-1", ["a"])
+    log = _log(["a"])
     log.record_exit("a", 0)
     state = project(_meta("a"), log.records())
     assert state.jobs["a"].status == Status.PASSED
@@ -141,7 +158,7 @@ def test_ddb_multi_scope_records(events_table):
     """多 scope：逐 scope Query 拼全量（不需 GSI）。"""
     _passed_worker_events(events_table, "a")
     _passed_worker_events(events_table, "b")
-    log = DdbEventLog(events_table, "run-1", ["a", "b"])
+    log = _log(["a", "b"])
     log.record_exit("a", 0)
     log.record_exit("b", 0)
     state = project(_meta("a", "b"), log.records())
@@ -156,57 +173,321 @@ def test_ddb_records_read_only_the_listed_scopes(events_table):
     _put_worker_event(events_table, "run-1", "browse", 2, '{"type":"scope_done","scopeId":"browse"}')
     _put_worker_event(events_table, "run-1", "search", 1, '{"type":"scope_started","scopeId":"search"}')
     _put_worker_event(events_table, "run-1", "search", 2, '{"type":"scope_done","scopeId":"search"}')
-    log = DdbEventLog(events_table, "run-1", ["browse"])
+    log = _log(["browse"])
     recs = log.records()
     assert [(r.scope_id, r.event.scope_id) for r in recs] == [("browse", "browse"), ("browse", "browse")]
     assert log.records() == recs
 
 
 def test_ddb_records_read_midscene_lowlevel_items_in_seq_order(events_table):
-    """跨引擎编组同构 + 升序读（ADR 0024）：Midscene worker 用低层 PutItemCommand 写（seq 显式 {N: 字符串}、body {S}），Nova worker
-    用 resource 层 put_item（原生 int）。低层写的 item 由 records() 读出、条数与类型都对，且按 seq 升序（跨 9/10 边界）。
+    """跨引擎编组同构 + 升序读（ADR 0024）：Midscene worker 用低层 PutItemCommand 写（seq 显式 {N: 字符串}、body {S}、expires_at
+    {N: 整秒}），Nova worker 用 resource 层 put_item（原生 int）。低层写的 item 由 records() 读出、条数与类型都对，且按 seq 升序（跨
+    9/10 边界），写入时刻由 expires_at 还原。
 
     守得住的：两种编组不兼容（如 seq 误写成 {S}）时 moto 拒写或读不出；读端误用降序时顺序断言变红。守不住的：漏写
     ScanIndexForward——moto 默认即按排序键升序返回。moto 对 DDB 数据模型（N 键编组、排序键升序）保真，可用来验证。"""
-    import boto3
-
-    low = boto3.client("dynamodb", region_name="us-east-1")  # 低层 client：resource 的 meta.client 会把 {S:..} 再编组成 M
+    low = _client()
     pk = events_pk("run-1", "browse")
     for i in range(1, 11):
-        low.put_item(TableName="gherkai-events", Item={
-            "pk": {"S": pk}, "seq": {"N": str(i)},
+        low.put_item(TableName=_EVENTS_TABLE, Item={
+            "pk": {"S": pk}, "seq": {"N": str(i)}, "expires_at": {"N": str(1000 + i + EVENTS_TTL_S)},
             "body": {"S": f'{{"type":"step_done","scenarioId":"sc:0","stepIndex":{i - 1},"status":"passed"}}'},
         })
-    low.put_item(TableName="gherkai-events", Item={
-        "pk": {"S": pk}, "seq": {"N": "11"}, "body": {"S": '{"type":"scope_done","scopeId":"browse"}'}})
-    recs = DdbEventLog(events_table, "run-1", ["browse"]).records()
+    low.put_item(TableName=_EVENTS_TABLE, Item={
+        "pk": {"S": pk}, "seq": {"N": "11"}, "expires_at": {"N": str(1011 + EVENTS_TTL_S)},
+        "body": {"S": '{"type":"scope_done","scopeId":"browse"}'}})
+    recs = _log(["browse"]).records()
     assert [r.seq for r in recs] == list(range(1, 12))
     assert [r.event.type for r in recs] == ["step_done"] * 10 + ["scope_done"]
     assert [r.event.step_index for r in recs[:10]] == list(range(10))
+    assert [r.emit_ts for r in recs] == [float(1000 + i) for i in range(1, 12)]
+
+
+def _raw_item(seq: str, body: str, *, expires_at: str = str(100 + EVENTS_TTL_S)) -> dict:
+    """原始形态的一条 worker 条目（不带分区键）：seq、body、expires_at 三项，与 worker 写的同一形态。"""
+    return {"seq": {"N": seq}, "body": {"S": body}, "expires_at": {"N": expires_at}}
+
+
+def _step_body(index: int) -> str:
+    return f'{{"type":"step_done","scenarioId":"sc:0","stepIndex":{index},"status":"passed"}}'
+
+
+class _PagingClient:
+    """按 scope 分页返回原始形态条目的低层 client 替身：`pages` 按分区键给出各页，第 i 页之后还有页时带 LastEvaluatedKey（原始形态，
+    取该页最后一条的 seq）。每次查询的参数记在 `calls` 里。moto 难造 1MB 分页，用它照出翻页。"""
+
+    def __init__(self, pages: dict[str, list[list[dict]]]):
+        self.pages = pages
+        self.calls: list[dict] = []
+
+    def query(self, **kw):
+        self.calls.append(kw)
+        pk = kw["ExpressionAttributeValues"][":pk"]["S"]
+        pages = self.pages.get(pk, [[]])
+        start = kw.get("ExclusiveStartKey")
+        index = 0 if start is None else next(i + 1 for i, page in enumerate(pages) if page and page[-1]["seq"] == start["seq"])
+        resp = {"Items": [{"pk": {"S": pk}, **item} for item in pages[index]]}
+        if index + 1 < len(pages):
+            resp["LastEvaluatedKey"] = {"pk": {"S": pk}, "seq": pages[index][-1]["seq"]}
+        return resp
 
 
 def test_ddb_records_paginate_across_last_evaluated_key():
     """records() 拉全所有页：DDB Query 单页上限 1MB，超出时返回 LastEvaluatedKey，不续 ExclusiveStartKey 就会静默丢掉后面的事件。
-    moto 难造 1MB 分页，这里用按有无 ExclusiveStartKey 返回不同页的假表。"""
+    查询参数是原始形态（表名、分区键 {"S": …}、强一致、升序），LastEvaluatedKey 原样作为下一页的 ExclusiveStartKey。"""
     pk = events_pk("run-1", "browse")
-
-    def _item(seq: int) -> dict:
-        return {"seq": seq, "body": f'{{"type":"step_done","scenarioId":"sc:0","stepIndex":{seq},"status":"passed"}}'}
-
-    class _PagingTable:
-        def __init__(self):
-            self.calls = []
-
-        def query(self, **kw):
-            self.calls.append(kw)
-            if "ExclusiveStartKey" not in kw:
-                return {"Items": [_item(1), _item(2)], "LastEvaluatedKey": {"pk": pk, "seq": 2}}
-            return {"Items": [_item(3), _item(4)]}
-
-    table = _PagingTable()
-    recs = DdbEventLog(table, "run-1", ["browse"]).records()
+    client = _PagingClient({pk: [[_raw_item("1", _step_body(1)), _raw_item("2", _step_body(2))],
+                                 [_raw_item("3", _step_body(3)), _raw_item("4", _step_body(4))]]})
+    recs = DdbEventLog(client, _EVENTS_TABLE, "run-1", ["browse"]).records()
     assert [r.event.step_index for r in recs] == [1, 2, 3, 4]
-    assert len(table.calls) == 2 and table.calls[1]["ExclusiveStartKey"] == {"pk": pk, "seq": 2}
+    first, second = client.calls
+    assert (first["TableName"], first["KeyConditionExpression"], first["ExpressionAttributeNames"],
+            first["ExpressionAttributeValues"]) == (_EVENTS_TABLE, "#pk = :pk", {"#pk": "pk"}, {":pk": {"S": pk}})
+    assert (first["ConsistentRead"], first["ScanIndexForward"]) == (True, True) and "ExclusiveStartKey" not in first
+    assert second["ExclusiveStartKey"] == {"pk": {"S": pk}, "seq": {"N": "2"}}
+
+
+def test_ddb_event_log_queries_with_consistent_read():
+    """records() 是 reconcile 的投影输入：worker 与退出观察者刚写的尾事件必须**立即**可读
+    （ADR 0030 决定六），最终一致读可能漏尾事件、把已完成 job 投成仍在运行——故 Query 必带 ConsistentRead。"""
+    client = _PagingClient({})
+    assert DdbEventLog(client, _EVENTS_TABLE, "run-1", ["a", "b"]).records() == []
+    assert len(client.calls) == 2
+    assert all(kw.get("ConsistentRead") is True for kw in client.calls), client.calls
+
+
+# ---------- 条目形态（ADR 0024「DynamoDB 作 events-out 传输」节「条目形态」条）----------
+
+_SEQ_RULE = "事件条目的 seq 属性须为小于 10 的 18 次方的正整数"
+_BODY_RULE = "事件条目的 body 属性须为字符串"
+_EXPIRES_RULE = "事件条目的 expires_at 属性须为不超过 2 的 53 次方的正整数"
+_TINY = "1.1234567890123456789012345678901234567E-130"  # 服务端接受、转成十进制数时下溢的数值（真实 DynamoDB 上已核）
+
+
+def _put_raw(scope_id: str, item: dict, run_id: str = "run-1") -> None:
+    _client().put_item(TableName=_EVENTS_TABLE, Item={"pk": {"S": events_pk(run_id, scope_id)}, **item})
+
+
+def _seed_around(bad: dict) -> None:
+    """scope a：seq 1 与 3 是正常条目，另写一条给定的条目（通常在 seq 2），a 有退出记录；同一 run 的 scope b 是一组正常的事件加
+    退出记录。"""
+    _put_raw("a", _raw_item("1", '{"type":"scope_started","scopeId":"a"}'))
+    _put_raw("a", bad)
+    _put_raw("a", _raw_item("3", _step_body(3)))
+    for i, body in enumerate(['{"type":"scope_started","scopeId":"b"}', _step_body(0), '{"type":"scope_done","scopeId":"b"}'],
+                             start=1):
+        _put_raw("b", _raw_item(str(i), body))
+    _log(["a", "b"]).record_exit("a", 0)
+    _log(["a", "b"]).record_exit("b", 0)
+
+
+def _with(seq: str = "2", **attrs) -> dict:
+    """在 seq 处的一条正常条目上改几项属性：取值为 None 的属性去掉。"""
+    item = _raw_item(seq, _step_body(2))
+    for name, value in attrs.items():
+        if value is None:
+            item.pop(name)
+        else:
+            item[name] = value
+    return item
+
+
+# (标识, 写进去的条目, 违约句, 截断之前交出的序号, 截断记录的位置, 不应出现在说明里的取值)
+_SHAPE_CASES = [
+    ("seq 为负数", _with("-3"), f"{_SEQ_RULE}，实际类型为 N", [], None, "-3"),
+    ("seq 为零", _with("0"), f"{_SEQ_RULE}，实际类型为 N", [], None, None),
+    ("seq 带小数", _with("1.5"), f"{_SEQ_RULE}，实际类型为 N", [1], None, "1.5"),
+    ("seq 在退出键之后", _with(str(EXIT_SK + 1)), f"{_SEQ_RULE}，实际类型为 N", [1, 3], None, str(EXIT_SK + 1)),
+    ("body 缺席", _with(body=None), "事件条目缺少 body 属性", [1], 2, None),
+    ("body 为数值", _with(body={"N": "777001"}), f"{_BODY_RULE}，实际类型为 N", [1], 2, "777001"),
+    ("body 为二进制", _with(body={"B": b"\x00\xffHIDDEN"}), f"{_BODY_RULE}，实际类型为 B", [1], 2, "HIDDEN"),
+    ("body 为字符串集合", _with(body={"SS": ["HIDDEN-b", "HIDDEN-a"]}), f"{_BODY_RULE}，实际类型为 SS", [1], 2, "HIDDEN"),
+    ("body 为数值集合", _with(body={"NS": ["777001", "777002"]}), f"{_BODY_RULE}，实际类型为 NS", [1], 2, "777001"),
+    ("body 为二进制集合", _with(body={"BS": [b"HIDDEN"]}), f"{_BODY_RULE}，实际类型为 BS", [1], 2, "HIDDEN"),
+    ("body 为 Map", _with(body={"M": {"type": {"S": "HIDDEN"}}}), f"{_BODY_RULE}，实际类型为 M", [1], 2, "HIDDEN"),
+    ("body 为 List", _with(body={"L": [{"S": "HIDDEN"}]}), f"{_BODY_RULE}，实际类型为 L", [1], 2, "HIDDEN"),
+    ("body 为 NULL", _with(body={"NULL": True}), f"{_BODY_RULE}，实际类型为 NULL", [1], 2, None),
+    ("body 为布尔", _with(body={"BOOL": True}), f"{_BODY_RULE}，实际类型为 BOOL", [1], 2, "True"),
+    ("expires_at 缺席", _with(expires_at=None), "事件条目缺少 expires_at 属性", [1], 2, None),
+    ("expires_at 为字符串", _with(expires_at={"S": "NaN"}), f"{_EXPIRES_RULE}，实际类型为 S", [1], 2, "NaN"),
+    ("expires_at 为布尔", _with(expires_at={"BOOL": True}), f"{_EXPIRES_RULE}，实际类型为 BOOL", [1], 2, "True"),
+    ("expires_at 为数值集合", _with(expires_at={"NS": ["777001"]}), f"{_EXPIRES_RULE}，实际类型为 NS", [1], 2, "777001"),
+    ("expires_at 为零", _with(expires_at={"N": "0"}), f"{_EXPIRES_RULE}，实际类型为 N", [1], 2, None),
+    ("expires_at 带小数", _with(expires_at={"N": "1.5"}), f"{_EXPIRES_RULE}，实际类型为 N", [1], 2, "1.5"),
+    ("expires_at 超过 2 的 53 次方", _with(expires_at={"N": str(2 ** 53 + 1)}), f"{_EXPIRES_RULE}，实际类型为 N", [1], 2,
+     str(2 ** 53 + 1)),
+    ("expires_at 下溢", _with(expires_at={"N": _TINY}), f"{_EXPIRES_RULE}，实际类型为 N", [1], 2, "E-130"),
+    ("普通序号上带 item_type", _with(item_type={"S": "exit"}), "事件条目不得带 item_type 属性，实际类型为 S", [1], 2, None),
+    ("item_type 为 NULL", _with(item_type={"NULL": True}), "事件条目不得带 item_type 属性，实际类型为 NULL", [1], 2, None),
+]
+
+
+@pytest.mark.parametrize("item, sentence, before, position, hidden", [c[1:] for c in _SHAPE_CASES],
+                         ids=[c[0] for c in _SHAPE_CASES])
+def test_an_entry_of_the_wrong_shape_truncates_only_its_scope(events_table, item, sentence, before, position, hidden):
+    """条目形态不合（三项之一的类型、取值或缺席，或普通序号上带 item_type）与事件行不合协议同样处理：这个 scope 在那一条截断（ADR 0042
+    决策七第 1 条）。交出那一条之前的事件与一条截断记录（位置与「worker 异常：」加违约句），那一条与之后的 worker 条目不交出，退出记录
+    照常交出；同一 run 的别的 scope 不受影响。违约句写属性、不合哪一条与实际的类型标记或缺少，不回显取值。按条目的原始形态经低层
+    client 写进 moto，seq 带小数、为负数或在退出键之后的条目照序号排在各自的位置上。"""
+    _seed_around(item)
+    recs = _log(["a", "b"]).records()
+    a = [r for r in recs if r.scope_id == "a"]
+    assert [(r.kind, r.seq) for r in a] == [("event", s) for s in before] + [("truncated", position), ("exit", None)]
+    [cut] = [r for r in a if r.kind == "truncated"]
+    assert cut.reason == f"worker 异常：{sentence}"
+    if hidden is not None:
+        assert hidden not in cut.reason
+    assert [(r.kind, r.seq) for r in recs if r.scope_id == "b"] == [("event", 1), ("event", 2), ("event", 3), ("exit", None)]
+
+
+def test_the_first_failing_item_of_the_entry_shape_is_reported_in_the_fixed_order(events_table):
+    """几项同时不合时按「不带 item_type、seq、body、expires_at」的次序报第一项；条目形态先于事件行核对：body 是字符串但不是 JSON、
+    expires_at 又缺席时报 expires_at。"""
+    cases = [
+        (_with(item_type={"S": "exit"}, body={"B": b"x"}, expires_at=None), "事件条目不得带 item_type 属性，实际类型为 S"),
+        (_with("1.5", body={"B": b"x"}, expires_at=None), f"{_SEQ_RULE}，实际类型为 N"),
+        (_with(body={"B": b"x"}, expires_at={"S": "x"}), f"{_BODY_RULE}，实际类型为 B"),
+        (_with(body={"S": "{not json"}, expires_at=None), "事件条目缺少 expires_at 属性"),
+        (_with(body={"S": "{not json"}), "事件行不是 JSON"),
+    ]
+    for i, (item, sentence) in enumerate(cases):
+        scope = f"s{i}"
+        _put_raw(scope, item)
+        [cut] = [r for r in _log([scope]).records() if r.kind == "truncated"]
+        assert cut.reason == f"worker 异常：{sentence}", scope
+
+
+def test_numbers_are_judged_by_value_and_the_upper_bound_of_expires_at_is_accepted(events_table):
+    """数值按值判、不按字面（真实的 DynamoDB 规范化数值，moto 原样存）：seq 写成 1.0、expires_at 写成 2 的 53 次方（上界本身）与带指数
+    的 1E+3，都照整数接受；写入时刻由 expires_at 减保留期还原。"""
+    _put_raw("a", _raw_item("1.0", '{"type":"scope_started","scopeId":"a"}', expires_at=str(2 ** 53)))
+    _put_raw("a", _raw_item("2", _step_body(0), expires_at="1E+3"))
+    recs = _log(["a"]).records()
+    assert [(r.kind, r.seq, r.emit_ts) for r in recs] == [("event", 1, float(2 ** 53 - EVENTS_TTL_S)),
+                                                         ("event", 2, float(1000 - EVENTS_TTL_S))]
+
+
+def test_an_underflowing_number_in_an_extra_attribute_is_not_read(events_table):
+    """额外属性里有服务端接受、转成十进制数时下溢的数值：读端不解码 seq、body、expires_at 与 item_type 之外的属性，这一条与同一分区里
+    别的条目照常读出、不截断；同一个数写在 expires_at 里时在那一条截断。对照：经 Table 资源查询同一个分区整页抛下溢，读端注入低层
+    client 正是为此（ADR 0024「条目形态」条）。"""
+    from decimal import Underflow
+
+    from boto3.dynamodb.conditions import Key
+
+    _put_raw("a", _raw_item("1", '{"type":"scope_started","scopeId":"a"}'))
+    _put_raw("a", {**_raw_item("2", _step_body(0)), "zz": {"N": _TINY}})
+    _put_raw("a", _raw_item("3", '{"type":"scope_done","scopeId":"a"}'))
+    _put_raw("b", _raw_item("1", '{"type":"scope_started","scopeId":"b"}'))
+    _put_raw("b", _raw_item("2", _step_body(0), expires_at=_TINY))
+    recs = _log(["a", "b"]).records()
+    assert [(r.scope_id, r.kind, r.seq) for r in recs] == [
+        ("a", "event", 1), ("a", "event", 2), ("a", "event", 3), ("b", "event", 1), ("b", "truncated", 2)]
+    assert recs[-1].reason == f"worker 异常：{_EXPIRES_RULE}，实际类型为 N"
+    with pytest.raises(Underflow):
+        events_table.query(KeyConditionExpression=Key("pk").eq(events_pk("run-1", "a")))
+
+
+def test_a_truncation_on_the_first_page_keeps_the_exit_record_on_the_next_page():
+    """截断发生在第一页、真正的退出记录在下一页：翻页照常读完，退出记录照常交出；同一 run 的另一个 scope 正常。推进（`project`）与查看
+    （`recover_from_events`）读到各自应得的记录：被截断的 a 有退出记录、不带超时标志，判 error、engine_error，说明是截断的那一句加核对
+    提示，查看拿到同一句截断；b 判 passed、没有截断。"""
+    from gherkai_core.project import TRUNCATION_CHECK_HINT, project_full, recover_from_events
+
+    pk_a, pk_b = events_pk("run-1", "a"), events_pk("run-1", "b")
+    exit_a = {"seq": {"N": str(EXIT_SK)}, "item_type": {"S": "exit"}, "exit_code": {"N": "0"}}
+    client = _PagingClient({
+        pk_a: [[_raw_item("1", '{"type":"scope_started","scopeId":"a"}'), _raw_item("2", "{not json")],
+               [_raw_item("3", '{"type":"scope_done","scopeId":"a"}'), exit_a]],
+        pk_b: [[_raw_item("1", '{"type":"scope_started","scopeId":"b"}'),
+                _raw_item("2", '{"type":"scenario_done","scenarioId":"b:1","status":"passed"}')],
+               [_raw_item("3", '{"type":"scope_done","scopeId":"b"}'), {**exit_a}]],
+    })
+    meta = _meta("a", "b")
+    recs = DdbEventLog(client, _EVENTS_TABLE, "run-1", ["a", "b"]).records()
+    assert [(r.scope_id, r.kind, r.seq) for r in recs] == [
+        ("a", "event", 1), ("a", "truncated", 2), ("a", "exit", None),
+        ("b", "event", 1), ("b", "event", 2), ("b", "event", 3), ("b", "exit", None)]
+    reason = "worker 异常：事件行不是 JSON"
+    claimed = {s: _T0 for s in ("a", "b")}
+    a, b = project_full(meta, recs, claimed_at=claimed)
+    assert (a.status, a.error_type, a.message) == (Status.ERROR, "engine_error", f"{reason}；{TRUNCATION_CHECK_HINT}")
+    assert b.status == Status.PASSED
+    views = {j.scope_id: recover_from_events(j, [r for r in recs if r.scope_id == j.scope_id], recorded=set())
+             for j in meta.jobs}
+    assert (views["a"].truncation, views["b"].truncation) == (reason, None)
+
+
+def test_rereading_the_same_entries_gives_the_same_records(events_table):
+    """截断的事实源是那条坏条目本身（ADR 0034 机制二「事件流截断」小节「截断的事实源」条）：同一份数据重读一遍，records 逐项相同。"""
+    _seed_around(_with(body={"SS": ["x", "y", "z"]}))
+    log = _log(["a", "b"])
+    assert log.records() == log.records()
+
+
+def test_the_sentence_for_a_string_set_does_not_depend_on_the_hash_seed(tmp_path):
+    """字符串集合的成员在 Python 的集合里的先后随解释器的哈希种子变（ADR 0024「条目形态」条的依据）：违约句只写类型标记，几个不同的
+    哈希种子之下逐字相同。替身交出的集合成员取自集合，各个种子下的成员先后确实不同，断言才不空转。"""
+    import os
+    import subprocess
+    import sys
+
+    script = tmp_path / "probe.py"
+    script.write_text(
+        "import json\n"
+        "from gherkai_core.adapters.event_log import DdbEventLog\n"
+        "members = list({'alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot'})\n"
+        "class Client:\n"
+        "    def query(self, **kw):\n"
+        "        return {'Items': [{'pk': {'S': 'r#a'}, 'seq': {'N': '1'}, 'body': {'SS': members}, 'expires_at': {'N': '1'}}]}\n"
+        "[cut] = DdbEventLog(Client(), 't', 'r', ['a']).records()\n"
+        "print(json.dumps([cut.reason, members]))\n", encoding="utf-8")
+    seen = []
+    for seed in ("1", "2", "3", "4", "5", "6"):
+        out = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, check=True,
+                             env={**os.environ, "PYTHONHASHSEED": seed}).stdout
+        seen.append(json.loads(out))
+    assert {reason for reason, _ in seen} == {f"worker 异常：{_BODY_RULE}，实际类型为 SS"}
+    assert len({tuple(members) for _, members in seen}) > 1
+
+
+def test_only_the_reserved_key_holds_the_exit_record(events_table):
+    """退出记录只认平台保留键上的那一条（ADR 0034 机制一「读 events 表的一方按 `item_type` 分流」条）：普通序号上误带 item_type 为 exit
+    的条目是形态不合的 worker 条目，全量读取在那一条截断、不交出退出记录，点查同样答没有；平台随后的条件补写照常写成，全量读取与点查都
+    认到保留键上的那一条。"""
+    _put_raw("a", _raw_item("1", '{"type":"scope_started","scopeId":"a"}'))
+    _put_raw("a", {"seq": {"N": "2"}, "item_type": {"S": "exit"}, "exit_code": {"N": "0"}})
+    log = _log(["a"])
+    assert [(r.kind, r.seq, r.reason) for r in log.records()] == [
+        ("event", 1, None), ("truncated", 2, "worker 异常：事件条目不得带 item_type 属性，实际类型为 S")]
+    assert log.has_exit("a") is False
+    assert log.record_timed_out_if_absent("a") is True
+    [exit_rec] = [r.exited for r in log.records() if r.kind == "exit"]
+    assert (exit_rec.exit_code, exit_rec.timed_out) == (None, True)
+    assert log.has_exit("a") is True
+    assert [r.kind for r in log.records()] == ["event", "truncated", "exit"]
+
+
+def test_the_exit_record_is_decoded_from_its_raw_attributes(events_table):
+    """退出键上的条目按原始形态解码：exit_code 是 N，timed_out 是 BOOL，reason 与 exited_at 是 S；存下的属性与经 Table 资源写时逐字段
+    相同（exit_code 读回为数，timed_out 为布尔）。退出条目由平台写，解不出时原样抛出、不按截断处理（这里 exited_at 不是带时区的
+    ISO 串）。"""
+    at = datetime(2026, 11, 8, 10, 5, 1, tzinfo=timezone.utc)
+    log = _log(["a", "b"])
+    log.record_exit("a", 137, timed_out=True, reason="TaskFailedToStart: x", exited_at=at)
+    [exit_rec] = [r.exited for r in log.records() if r.scope_id == "a"]
+    assert (exit_rec.exit_code, exit_rec.timed_out, exit_rec.reason, exit_rec.exited_at) == (137, True, "TaskFailedToStart: x", at)
+    stored = events_table.get_item(Key={"pk": events_pk("run-1", "a"), "seq": EXIT_SK})["Item"]
+    assert stored == {"pk": events_pk("run-1", "a"), "seq": EXIT_SK, "item_type": "exit", "exit_code": 137, "timed_out": True,
+                      "reason": "TaskFailedToStart: x", "exited_at": "2026-11-08T10:05:01+00:00"}
+    # timed_out 显式写成假时解出假（平台写退出记录时省掉值为假的这一项，这里守住写了的情形）
+    _put_raw("b", {"seq": {"N": str(EXIT_SK)}, "item_type": {"S": "exit"}, "exit_code": {"N": "0"}, "timed_out": {"BOOL": False}})
+    [exit_b] = [r.exited for r in log.records() if r.scope_id == "b"]
+    assert (exit_b.exit_code, exit_b.timed_out) == (0, False) and exit_b.timed_out is False
+    _put_raw("b", {"seq": {"N": str(EXIT_SK)}, "item_type": {"S": "exit"}, "exit_code": {"N": "0"}, "exited_at": {"S": "不是时刻"}})
+    with pytest.raises(ValueError) as exc:
+        log.records()
+    assert not isinstance(exc.value, EventProtocolViolation)  # 违约类型是 ValueError 的子类，这里要的是原样抛出的那一种
 
 
 # ---------- CloudLauncher ----------
@@ -347,7 +628,7 @@ def test_tick_with_ddb_backend(events_table, ddb_run_store):
     ddb_run_store.create_run(meta, RunState(
         run_id="run-1", status=Status.PENDING,
         jobs={"a": JobState("a", Status.PENDING)}, started_at="t0", high_water_mark=0))
-    log = DdbEventLog(events_table, "run-1", ["a"])
+    log = _log(["a"])
 
     class FakeEngine:
         def __init__(self): self.started = []
@@ -382,26 +663,9 @@ def test_tick_with_ddb_backend(events_table, ddb_run_store):
     assert ddb_run_store.load_run_state("run-1").ended_at == instant_to_iso(_T0 + timedelta(seconds=20))
 
 
-def test_ddb_event_log_queries_with_consistent_read():
-    """records() 是 reconcile 的投影输入：worker 与退出观察者刚写的尾事件必须**立即**可读
-    （ADR 0030 决定六），最终一致读可能漏尾事件、把已完成 job 投成仍在运行——故 Query 必带 ConsistentRead。"""
-    class _Rec:
-        def __init__(self):
-            self.calls = []
-
-        def query(self, **kw):
-            self.calls.append(kw)
-            return {"Items": []}
-
-    table = _Rec()
-    assert DdbEventLog(table, "run-1", ["a", "b"]).records() == []
-    assert len(table.calls) == 2
-    assert all(kw.get("ConsistentRead") is True for kw in table.calls), table.calls
-
-
 def test_ddb_record_exit_reason_roundtrip(events_table):
     """DDB 侧 reason 属性 omit-when-empty、records() 读回进 TaskExited.reason（观察者落哨兵时的用户可见归因）。"""
-    log = DdbEventLog(events_table, "run-1", ["a", "b"])
+    log = _log(["a", "b"])
     log.record_exit("a", 255, reason="TaskFailedToStart: CannotPullContainerError")
     log.record_exit("b", 0)
     exits = {r.scope_id: r.exited for r in log.records() if r.kind == "exit"}
@@ -421,7 +685,7 @@ def _expiry_setup(events_table, ddb_run_store):
         run_id="run-1", status=Status.PENDING,
         jobs={s: JobState(s, Status.PENDING) for s in ("a", "b")}, started_at="t0", high_water_mark=0))
     launcher = CloudLauncher(lambda name: _FakeStartEngine(), run_id="run-1")
-    log = DdbEventLog(events_table, "run-1", ["a", "b"])
+    log = _log(["a", "b"])
     tick("run-1", meta, log, ddb_run_store, launcher, 1, clock=lambda: _T0, result_store=_Results())  # 起 a
     _passed_worker_events(events_table, "a")
     log.record_exit("a", 0)
@@ -436,7 +700,7 @@ def test_expiry_commits_on_ddb(events_table, ddb_run_store):
     from gherkai_core.run_status import RUN_ENDINGS
 
     meta, launcher = _expiry_setup(events_table, ddb_run_store)
-    log = DdbEventLog(events_table, "run-1", ["a", "b"])
+    log = _log(["a", "b"])
     results = _Results()
     done = tick("run-1", meta, log, ddb_run_store, launcher, 1, clock=lambda: _T0 + timedelta(seconds=41),
                 result_store=results)
@@ -465,7 +729,7 @@ def test_expiry_loses_to_a_claim_that_landed_after_the_read_on_ddb(events_table,
                 self.landed = ddb_run_store.try_claim_job("run-1", "b", claimed_at=instant_to_iso(_T0 + timedelta(seconds=39)))
             return recs
 
-    log = _ClaimLandsAfterRead(events_table, "run-1", ["a", "b"])
+    log = _ClaimLandsAfterRead(_client(), _EVENTS_TABLE, "run-1", ["a", "b"])
     outcome = tick("run-1", meta, log, ddb_run_store, launcher, 1, clock=lambda: _T0 + timedelta(seconds=41),
                    result_store=_Results())
 
@@ -520,7 +784,7 @@ def test_commit_rejected_by_the_write_seq_names_the_same_id_after_rereading(aws,
     meta = _meta("a", "b")
     store.create_run(meta, RunState(run_id="run-1", status=Status.PENDING, started_at="t0", high_water_mark=0,
                                     jobs={s: JobState(s, Status.PENDING) for s in ("a", "b")}))
-    log = DdbEventLog(events_table, "run-1", ["a", "b"])
+    log = _log(["a", "b"])
     launcher = CloudLauncher(lambda name: _FakeStartEngine(), run_id="run-1")
     saved: list[tuple[str, str]] = []
 
