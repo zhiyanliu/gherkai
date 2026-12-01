@@ -264,7 +264,7 @@ def run_reconcile_loop(
     clock：**必传**的墙钟（组合根传 `compose.now`；测试传 fake 保确定性），返回带时区的 datetime。tick 经它取时刻，这里写进报告的
     时刻经 `serialize.instant_to_iso` 从它写出，同一份 RunState 里只有一种时间戳写法，故不留缺省。launcher 的截止时刻检查读的是它构造
     时注入的墙钟，组合根两处传的是同一个读取点。
-    循环按 tick 的结果分支（batch shape：运行结束即停、不常驻）：
+    循环按 tick 交回的结果（`TickResult.outcome`）分支（batch shape：运行结束即停、不常驻）：
     - `TickOutcome.COMMITTED`（这一方的写使 run 成为终态）：从记录生成 RunReport 后退出；
     - `TickOutcome.ENDED`（run 已结束、使它成为终态的不是这一方，如已被处置）：不写报告、直接退出。循环只按 run 级的结果结束，不依赖
       「每个 job 都会到终态」（ADR 0034 机制三「run 级状态只进不退」条④）；
@@ -278,11 +278,13 @@ def run_reconcile_loop(
     从记录生成（派生、失败隔离）：读运行态，各 job 的明细按运行态里点名的标识从 result_store 读回，由结束写结束的 job 没有明细、不读。
     """
     while True:
-        outcome = tick(run_id, meta, event_log, run_store, launcher, max_concurrency,
-                       clock=clock, result_store=result_store)
-        if outcome is TickOutcome.ENDED:
+        # 结果里事件流截断、仍在执行的 job（`truncated_running`）在本机恒为空，这里不用：读事件通道的是 launcher，它遇到截断即停掉
+        # worker、在 worker 退出之后写下带截断的退出记录（ADR 0034 机制三「run 级状态只进不退」条④）
+        result = tick(run_id, meta, event_log, run_store, launcher, max_concurrency,
+                      clock=clock, result_store=result_store)
+        if result.outcome is TickOutcome.ENDED:
             return
-        if outcome is TickOutcome.COMMITTED:
+        if result.outcome is TickOutcome.COMMITTED:
             # 报告从记录生成，入口是 core 唯一的一份，云端推进器 Lambda 调的是同一个。生成在终态写之后、失败无人重试，抛出去会让本进程
             # 带着未写的报告、按推进失败退出，而 run 已经是终态；所以读运行态、按点名的标识读回明细、组装与写报告整段在入口的失败隔离
             # 之内（ADR 0030 决定三「ReportStore.write 失败隔离」框，ADR 0034 机制三「run 级状态只进不退」条④）。

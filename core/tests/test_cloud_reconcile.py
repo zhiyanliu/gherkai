@@ -652,13 +652,13 @@ def test_tick_with_ddb_backend(events_table, ddb_run_store):
     # tick2：投影把 a 写成 running（不写终态），终态写记下 a 的 passed 并点名存下的那一份，run 随之成为终态
     done = tick("run-1", meta, log, ddb_run_store, launcher, 1, clock=lambda: _T0 + timedelta(seconds=20),
                 result_store=results)
-    assert done is TickOutcome.COMMITTED and [sid for sid, _ in results.ids] == ["a"]
+    assert done.outcome is TickOutcome.COMMITTED and [sid for sid, _ in results.ids] == ["a"]
     state = ddb_run_store.load_run_state("run-1")
     assert (state.status, state.jobs["a"].status, state.jobs["a"].claimed_at, state.jobs["a"].result_id) == (
         Status.PASSED, Status.PASSED, instant_to_iso(_T0), results.ids[0][1])
     # 再 tick：读到既有终态即停，不再推演，也不再存明细
     assert tick("run-1", meta, log, ddb_run_store, launcher, 1, clock=lambda: _T0 + timedelta(seconds=30),
-                result_store=results) is TickOutcome.ENDED
+                result_store=results).outcome is TickOutcome.ENDED
     assert len(results.ids) == 1
     assert ddb_run_store.load_run_state("run-1").ended_at == instant_to_iso(_T0 + timedelta(seconds=20))
 
@@ -704,7 +704,7 @@ def test_expiry_commits_on_ddb(events_table, ddb_run_store):
     results = _Results()
     done = tick("run-1", meta, log, ddb_run_store, launcher, 1, clock=lambda: _T0 + timedelta(seconds=41),
                 result_store=results)
-    assert done is TickOutcome.COMMITTED and [sid for sid, _ in results.ids] == ["a"]
+    assert done.outcome is TickOutcome.COMMITTED and [sid for sid, _ in results.ids] == ["a"]
     ending = RUN_ENDINGS["deadline"]
     state = ddb_run_store.load_run_state("run-1")
     assert (state.status, state.message, state.jobs["a"].status, state.jobs["b"].status, state.jobs["b"].message) == (
@@ -730,11 +730,11 @@ def test_expiry_loses_to_a_claim_that_landed_after_the_read_on_ddb(events_table,
             return recs
 
     log = _ClaimLandsAfterRead(_client(), _EVENTS_TABLE, "run-1", ["a", "b"])
-    outcome = tick("run-1", meta, log, ddb_run_store, launcher, 1, clock=lambda: _T0 + timedelta(seconds=41),
+    ticked = tick("run-1", meta, log, ddb_run_store, launcher, 1, clock=lambda: _T0 + timedelta(seconds=41),
                    result_store=_Results())
 
     assert log.landed is True
-    assert outcome is TickOutcome.CONTINUE
+    assert ticked.outcome is TickOutcome.CONTINUE
     state = ddb_run_store.load_run_state("run-1")
     assert (state.status, state.claim_count, state.jobs["a"].status, state.jobs["b"].status, state.message) == (
         Status.RUNNING, 2, Status.PASSED, Status.RUNNING, None)
@@ -797,10 +797,10 @@ def test_commit_rejected_by_the_write_seq_names_the_same_id_after_rereading(aws,
     _passed_worker_events(events_table, "a")
     log.record_exit("a", 0)
 
-    outcome = tick("run-1", meta, log, store, launcher, 1, clock=lambda: _T0 + timedelta(seconds=20),
+    ticked = tick("run-1", meta, log, store, launcher, 1, clock=lambda: _T0 + timedelta(seconds=20),
                    result_store=_Recording())
 
-    assert outcome is TickOutcome.CONTINUE  # b 已被另一方认领：这一方的认领被挡下
+    assert ticked.outcome is TickOutcome.CONTINUE  # b 已被另一方认领：这一方的认领被挡下
     assert log_of_writes == ["other", "write-rejected", "reread-write"]
     (scope_id, result_id), = saved
     state = store.load_run_state("run-1")
@@ -808,3 +808,107 @@ def test_commit_rejected_by_the_write_seq_names_the_same_id_after_rereading(aws,
     assert (state.jobs["b"].status, state.jobs["b"].result_id) == (Status.RUNNING, None)
     details = load_named_details("run-1", state.jobs.values(), s3_result_store)
     assert list(details) == ["a"] and (details["a"].scope_id, details["a"].status) == ("a", Status.PASSED)
+
+
+# ---------- tick 交回的事件流截断、仍在执行的 job（ADR 0034 机制三「run 级状态只进不退」条④；机制二「事件流截断」小节）----------
+
+def _truncated_entries(scope_id: str) -> None:
+    """worker 在这个 scope 写下一条正常的开始事件，再写一条事件体不是 JSON 的条目（条目形态合规）：读端在 seq 2 交出截断记录。"""
+    _put_raw(scope_id, _raw_item("1", f'{{"type":"scope_started","scopeId":"{scope_id}"}}'))
+    _put_raw(scope_id, _raw_item("2", "not json"))
+
+
+def _cloud_launcher():
+    from gherkai_core.adapters.cloud_launcher import CloudLauncher
+    return CloudLauncher(lambda name: _FakeStartEngine(), run_id="run-1")
+
+
+def test_tick_on_ddb_names_a_truncated_running_job_until_its_exit_record_arrives(events_table, ddb_run_store):
+    """云端后端上：a 已认领、在执行，事件流截断、还没有退出记录；同一轮里只有 b 有结果。推进步骤返回继续推进，交回 a 在这一轮读到的运行态
+    里的那一份（带认领时刻）；这一轮不为 a 存明细、不写它的终态，b 照常写下。a 的退出记录到了之后交回的集合为空，a 写成终态，run 随之
+    成为终态。"""
+    from gherkai_core.reconcile import TickOutcome, tick
+
+    meta = _meta("a", "b")
+    ddb_run_store.create_run(meta, RunState(run_id="run-1", status=Status.PENDING, started_at="t0", high_water_mark=0,
+                                            jobs={s: JobState(s, Status.PENDING) for s in ("a", "b")}))
+    log, launcher, results = _log(["a", "b"]), _cloud_launcher(), _Results()
+    tick("run-1", meta, log, ddb_run_store, launcher, 2, clock=lambda: _T0, result_store=_Results())  # 起 a、b
+    _truncated_entries("a")
+    _passed_worker_events(events_table, "b")
+    log.record_exit("b", 0)
+
+    ticked = tick("run-1", meta, log, ddb_run_store, launcher, 2, clock=lambda: _T0 + timedelta(seconds=20),
+                  result_store=results)
+
+    assert ticked.outcome is TickOutcome.CONTINUE
+    assert [(js.scope_id, js.status, js.claimed_at) for js in ticked.truncated_running] == [
+        ("a", Status.RUNNING, instant_to_iso(_T0))]
+    assert [sid for sid, _ in results.ids] == ["b"]
+    state = ddb_run_store.load_run_state("run-1")
+    assert (state.status, state.jobs["a"].status, state.jobs["a"].result_id) == (Status.RUNNING, Status.RUNNING, None)
+    assert state.jobs["b"].status == Status.PASSED
+
+    log.record_exit("a", 143)
+    ticked = tick("run-1", meta, log, ddb_run_store, launcher, 2, clock=lambda: _T0 + timedelta(seconds=30),
+                  result_store=results)
+
+    assert ticked == (TickOutcome.COMMITTED, ())
+    assert [sid for sid, _ in results.ids] == ["b", "a"]
+    assert ddb_run_store.load_run_state("run-1").jobs["a"].status == Status.ERROR
+
+
+def test_tick_on_ddb_does_not_name_a_job_claimed_between_its_two_reads(events_table, ddb_run_store):
+    """推进步骤先读运行态、后读事件：b 在两次读之间被别的推进方认领、随即写下截断的事件流时，b 在这一轮读到的运行态里是 pending、不带
+    认领时刻，不交出（宿主要据认领时刻重算截止时刻）；下一轮读到它在执行，才交出。"""
+    from gherkai_core.reconcile import TickOutcome, tick
+
+    meta = _meta("a", "b")
+    ddb_run_store.create_run(meta, RunState(run_id="run-1", status=Status.PENDING, started_at="t0", high_water_mark=0,
+                                            jobs={s: JobState(s, Status.PENDING) for s in ("a", "b")}))
+    launcher = _cloud_launcher()
+    tick("run-1", meta, _log(["a", "b"]), ddb_run_store, launcher, 1, clock=lambda: _T0, result_store=_Results())  # 起 a
+    claimed_b = instant_to_iso(_T0 + timedelta(seconds=5))
+
+    class _ClaimLandsBeforeTheEventRead(DdbEventLog):
+        landed = False
+
+        def records(self):
+            if not self.landed:
+                self.landed = ddb_run_store.try_claim_job("run-1", "b", claimed_at=claimed_b)
+                _truncated_entries("b")
+            return super().records()
+
+    log = _ClaimLandsBeforeTheEventRead(_client(), _EVENTS_TABLE, "run-1", ["a", "b"])
+    ticked = tick("run-1", meta, log, ddb_run_store, launcher, 1, clock=lambda: _T0 + timedelta(seconds=10),
+                  result_store=_Results())
+
+    assert log.landed is True
+    assert ticked == (TickOutcome.CONTINUE, ())
+    ticked = tick("run-1", meta, log, ddb_run_store, launcher, 1, clock=lambda: _T0 + timedelta(seconds=20),
+                  result_store=_Results())
+    assert [(js.scope_id, js.claimed_at) for js in ticked.truncated_running] == [("b", claimed_b)]
+
+
+def test_tick_on_ddb_names_nothing_when_the_run_has_ended(events_table, ddb_run_store):
+    """run 已是终态时推进步骤读到即返回，不读事件，交回的集合为空：事件表里仍有 a 截断、没有退出记录的事件流也一样。"""
+    from gherkai_core.named_details import new_result_id
+    from gherkai_core.reconcile import TickOutcome, tick
+
+    meta = _meta("a")
+    ddb_run_store.create_run(meta, RunState(run_id="run-1", status=Status.PENDING, started_at="t0", high_water_mark=0,
+                                            jobs={"a": JobState("a", Status.PENDING)}))
+    launcher = _cloud_launcher()
+    log = _log(["a"])
+    tick("run-1", meta, log, ddb_run_store, launcher, 1, clock=lambda: _T0, result_store=_Results())  # 起 a
+    _truncated_entries("a")
+    # 别的写入方先把 a 写成终态，run 随之结束
+    ddb_run_store.commit_job_states("run-1", [JobState("a", Status.ERROR, claimed_at=instant_to_iso(_T0),
+                                                       result_id=new_result_id())],
+                                    ended_at=instant_to_iso(_T0 + timedelta(seconds=5)))
+
+    ticked = tick("run-1", meta, log, ddb_run_store, launcher, 1, clock=lambda: _T0 + timedelta(seconds=10),
+                  result_store=_Results())
+
+    assert ticked == (TickOutcome.ENDED, ())
+    assert [r.kind for r in log.records()] == ["event", "truncated"]  # 截断仍在表里：集合为空是因为读到终态即返回

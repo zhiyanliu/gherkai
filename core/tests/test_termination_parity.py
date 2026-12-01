@@ -275,7 +275,7 @@ def _sync_late_stop(row: Row, grace_s: float = _LateStopClock.GRACE_S):
 _TIMED_OUT = [r for r in MATRIX if r.timed_out]
 # 收尾晚到的对拍只取停止之后会退出的行：停止之后卡住的 worker 没有晚到的收尾，冻结的假时钟下也到不了排空上界
 _LATE_TAIL = [r for r in _TIMED_OUT if not r.hang]
-# 内容完整（scope_done 已到、干净退出）后 deadline 才到：无状态路径按「内容完整后不再仲裁」判 PASSED
+# 内容完整（scope_done 已到、干净退出）后 deadline 才到：无状态路径按「内容完整后停止原因不改判」判 PASSED
 _COMPLETE_THEN_DEADLINE = Row("内容完整后 deadline 才到", [_opened("a"), ScopeStarted(scope_id=SCOPE, session_id="arn:a"),
                                                        *_passed_scenario(0), *_passed_scenario(1), _closed("a"), ScopeDone(scope_id=SCOPE)],
                               [], 0, timed_out=True, timeout_s=5.0)
@@ -409,7 +409,7 @@ def test_matrix_covers_expected_verdicts():
     assert mid.error_type == "timeout" and mid.sessions[0].release == "confirmed"
     late = by["停止后到达的 session_closed 未确认"]
     assert late.error_type == "timeout" and "未确认停止的会话：a" in late.message  # 超时优先，但 U 非空照样提示
-    pre = by["scope 级 error 后超时"]  # 内容完整后不再仲裁：判定按 worker 报的 scope 级 error，合成明细保留
+    pre = by["scope 级 error 后超时"]  # 内容完整后停止原因不改判：判定按 worker 报的 scope 级 error，合成明细保留
     assert (pre.status, pre.error_type, pre.message) == (Status.ERROR, "acquire_timeout", "没拿到设备")
     assert [sr.status for sr in pre.scenarios] == [Status.SKIPPED, Status.SKIPPED] and pre.sessions[0].release == "confirmed"
     nz = by["scope 级 error 后非零退出且超时"]
@@ -639,8 +639,8 @@ def _boom_stateless(tmp_path, deadline_at: str, timeout_s: float, *, slow: bool,
         return _Clock.T0 + timedelta(seconds=now["t"])
 
     results = LocalResultStore(tmp_path)
-    assert tick("r", meta, log, store, Boom(), 1, clock=clock, result_store=results) is TickOutcome.CONTINUE
-    assert tick("r", meta, log, store, Boom(), 1, clock=clock, result_store=results) is TickOutcome.COMMITTED
+    assert tick("r", meta, log, store, Boom(), 1, clock=clock, result_store=results).outcome is TickOutcome.CONTINUE
+    assert tick("r", meta, log, store, Boom(), 1, clock=clock, result_store=results).outcome is TickOutcome.COMMITTED
     [exit_rec] = [r.exited for r in log.records() if r.kind == "exit"]
     recorded = store.load_run_state("r")
     return list(load_named_details("r", recorded.jobs.values(), results).values()), exit_rec, recorded
@@ -713,7 +713,7 @@ def test_expiry_agrees_between_the_foreground_and_the_advancer(tmp_path, lock_ho
     now["t"] = 1000.0
     done = tick("r", meta, log, store, Launcher(), 1, clock=wall, result_store=results)
 
-    assert done is TickOutcome.COMMITTED
+    assert done.outcome is TickOutcome.COMMITTED
     assert sync.stopped_by == "deadline"
     foreground = result_without_record(sync, ended_at="t1")
     recorded = store.load_run_state("r")

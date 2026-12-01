@@ -178,7 +178,7 @@ Fargate awsvpc 模式要 VPC 的 subnet/sg。**VPC 从哪来是部署决策、�
 | `dynamodb:GetItem` | runs 表 ARN（`{prefix}runs`，表本身、不含索引） | 强一致读运行态（STATE）与提交记录的头（META）：后端各入口共用的闸、推进步骤与结束写每一轮的读（[0054](./0054-run-deadline-lifetime-lock-and-settling.md) 决策九，[0030](./0030-realtime-persistence-seam.md) 决定六「读用 ConsistentRead=True」条） |
 | `dynamodb:UpdateItem` | runs 表 ARN（`{prefix}runs`） | 推进器对运行态的各种写：认领、投影写、带结果的终态写、结束写与它的 error 变体，都是带条件的 UpdateItem（[0034](./0034-detached-batch-reconciler.md) 机制三、[0054](./0054-run-deadline-lifetime-lock-and-settling.md) 决策五）。不给 `PutItem`：建 run 只在提交一侧；不给 `Query`、`BatchGetItem`：推进器不列举 run，状态分组索引的 ARN 不授 |
 | `dynamodb:Query` + `dynamodb:GetItem` | events 表 ARN（`{prefix}events`） | 逐 scope 全量重放（按主键 Query，不用索引）；点查一个 scope 的退出记录 |
-| `dynamodb:PutItem` | events 表 ARN（`{prefix}events`） | launch 失败补偿，与 job 到点停止的兜底两路直写退出记录（找不到 task 时的补写带「还没有退出记录」的条件，仍是 PutItem）。不给 `UpdateItem`、`DeleteItem`、`BatchWriteItem`：events 表只追加 |
+| `dynamodb:PutItem` | events 表 ARN（`{prefix}events`） | launch 失败补偿，与 job 到点停止的兜底两路直写退出记录（找不到 task 时的补写带「还没有退出记录」的条件，仍是 PutItem）；停掉事件流截断的 job 走的是到点停止的同一条停止分支，写法相同。不给 `UpdateItem`、`DeleteItem`、`BatchWriteItem`：events 表只追加 |
 | `s3:GetObject` | 产物桶全部对象（`arn:aws:s3:::{prefix}artifacts/*`） | 取 jobs 对象（定义前缀下）与被点名的判定明细（报告前缀下 `jobs/`），按键一次取一个对象 |
 | `s3:PutObject` + `s3:PutObjectTagging` | 同上 | 存判定明细，写报告（`index.html` 与 `manifest.json`）与 job 输入（`jobs-in/`）；job 输入带对象 tag `gherkai=job-in` 写入，PutObject 带 tag 另需 `PutObjectTagging`（上「preflight fail-fast」节「job-in S3 对象生命周期」条）。不给 `DeleteObject` |
 | `s3:ListBucket` | 产物桶本身（`arn:aws:s3:::{prefix}artifacts`） | 依赖、不可省：取不存在的键时得到「键不存在」而不是拒绝访问。jobs 对象缺键时后端据此结束 run（理由见「资源清单」10.），被点名的判定明细缺键时报告记为明细缺失。推进器不列举对象 |

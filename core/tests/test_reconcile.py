@@ -11,8 +11,9 @@ DynamoDBRunStore：本机一个 run 任何时刻至多一个推进器，ADR 0034
 - 幂等：重复 tick 不重复 launch（CAS 挡）；
 - 已过停止启动的时刻：不认领；没有执行中的 job、仍有未启动的就做到期的结束写，写下时有 running 的 job 即写不成；
 - 同一轮里认领因已过停止启动而没做时重新决策一次；
-- 结果三种（TickOutcome）：继续推进 / 这一方的写使 run 成为终态 / run 已结束而使它成为终态的不是这一方；推进步骤不交回明细，报告由
-  宿主经 `write_report_from_record` 从记录生成：读运行态，按其中点名的标识读回明细（ADR 0030 决定三「点名」条）。
+- 结果（TickResult）里的三种（TickOutcome）：继续推进 / 这一方的写使 run 成为终态 / run 已结束而使它成为终态的不是这一方；推进步骤不交回
+  明细，报告由宿主经 `write_report_from_record` 从记录生成：读运行态，按其中点名的标识读回明细（ADR 0030 决定三「点名」条）；
+- 结果另带事件流截断、仍在执行、没有退出记录的 job：取自这一遍读到的记录与运行态，重做时只取重做那一遍的；本机事件库上恒为空。
 并发与先后类的性质用固定先后构造：在读与写之间经包装的 RunStore 或事件日志插入另一方的动作。
 纯编排逻辑（launch 被 fake、时钟被注入）→ 绿即够；真进程脱离 / SQLite 并发是真实运行边界。
 """
@@ -216,7 +217,7 @@ def test_first_tick_starts_up_to_concurrency(tmp_path, lock_holder):
     meta, log, store = _setup(tmp_path, "a", "b", "c", lock_holder=lock_holder)
     launcher = FakeLauncher()
     done = tick("run-1", meta, log, store, launcher, max_concurrency=2, clock=Clock(), result_store=_RecordingResultStore())
-    assert done is TickOutcome.CONTINUE
+    assert done.outcome is TickOutcome.CONTINUE
     assert len(launcher.launched) == 2  # 起首批 2 个
     # 被 claim 的两个在 RunStore 里是 running
     state = store.load_run_state("run-1")
@@ -272,7 +273,7 @@ def test_tick_commits_when_all_done(tmp_path, lock_holder):
     tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(), result_store=rs)  # 起 a
     _done_events(log, "a")
     done = tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(20), result_store=rs)
-    assert done is TickOutcome.COMMITTED
+    assert done.outcome is TickOutcome.COMMITTED
     assert [(jr.scope_id, jr.status) for jr in rs.saved] == [("a", Status.PASSED)]
     state = store.load_run_state("run-1")
     assert (state.status, state.ended_at, state.message) == (Status.PASSED, _iso(20), None)
@@ -286,7 +287,7 @@ def test_tick_nonzero_exit_commits_error(tmp_path, lock_holder):
     tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(), result_store=rs)
     _done_events(log, "a", exit_code=1)  # 内容 passed 但进程非干净退出
     done = tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(20), result_store=rs)
-    assert done is TickOutcome.COMMITTED
+    assert done.outcome is TickOutcome.COMMITTED
     assert store.load_run_state("run-1").status == Status.ERROR
 
 
@@ -301,7 +302,7 @@ def test_tick_after_commit_reads_existing_terminal(tmp_path, lock_holder):
     _done_events(log, "a")
     d1 = tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(20), result_store=rs)
     d2 = tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(30), result_store=rs)
-    assert d1 is TickOutcome.COMMITTED and d2 is TickOutcome.ENDED
+    assert d1.outcome is TickOutcome.COMMITTED and d2.outcome is TickOutcome.ENDED
     assert store.load_run_state("run-1").ended_at == _iso(20)  # 终态只写一次（首次的时刻，未被第二次覆盖）
     assert len(rs.saved) == 1  # 读到既有终态的那一轮不再存明细
 
@@ -355,9 +356,9 @@ def test_tick_on_an_ended_run_reads_existing_terminal(tmp_path, lock_holder):
     before = store.load_run_state("run-1")
     launcher, rs = FakeLauncher(), _RecordingResultStore()
 
-    outcome = tick("run-1", meta, log, store, launcher, max_concurrency=2, clock=Clock(), result_store=rs)
+    ticked = tick("run-1", meta, log, store, launcher, max_concurrency=2, clock=Clock(), result_store=rs)
 
-    assert outcome is TickOutcome.ENDED
+    assert ticked == (TickOutcome.ENDED, ())  # 没有读事件，也就不交回事件流截断的 job
     assert launcher.launched == [] and rs.saved == []
     assert store.writes == [] and log.record_reads == 0
     assert store.load_run_state("run-1") == before
@@ -385,9 +386,9 @@ def test_commit_lost_to_another_advancer_ends_without_a_result(tmp_path, lock_ho
     _done_events(log, "a")
     rs = _RecordingResultStore()
 
-    outcome = tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(20), result_store=rs)
+    ticked = tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(20), result_store=rs)
 
-    assert outcome is TickOutcome.ENDED
+    assert ticked.outcome is TickOutcome.ENDED
     assert store.results == [CommitOutcome.ALREADY_ENDED]  # 本实例确实写输
     assert [jr.scope_id for jr in rs.saved] == ["a"]
     state = store.load_run_state("run-1")
@@ -407,9 +408,9 @@ def test_commit_finding_the_run_ended_elsewhere_stops_without_claiming(any_store
         "run-1", RUN_ENDINGS["settle-advancer-exited"], ended_at="other")
     launcher, rs = FakeLauncher(), _RecordingResultStore()
 
-    outcome = tick("run-1", meta, log, store, launcher, max_concurrency=1, clock=Clock(10), result_store=rs)
+    ticked = tick("run-1", meta, log, store, launcher, max_concurrency=1, clock=Clock(10), result_store=rs)
 
-    assert outcome is TickOutcome.ENDED
+    assert ticked.outcome is TickOutcome.ENDED
     assert store.writes == ["project_state", "commit_job_states"]  # 没有认领
     assert launcher.launched == [] and [jr.scope_id for jr in rs.saved] == ["a"]
     state = store.load_run_state("run-1")
@@ -437,10 +438,10 @@ def test_ending_inserted_after_baseline_read_continues_then_stops(tmp_path, lock
     store.armed = True
 
     assert tick("run-1", meta, log, store, launcher, max_concurrency=1, clock=Clock(),
-                result_store=rs) is TickOutcome.CONTINUE
+                result_store=rs).outcome is TickOutcome.CONTINUE
     assert launcher.launched == []  # 认领被「run 未结束」条件挡下
     assert tick("run-1", meta, log, store, launcher, max_concurrency=1, clock=Clock(),
-                result_store=rs) is TickOutcome.ENDED
+                result_store=rs).outcome is TickOutcome.ENDED
     state = store.load_run_state("run-1")
     assert (state.status, state.ended_at, state.jobs["a"].status) == (Status.ABORTED, "other", Status.SKIPPED)
 
@@ -472,11 +473,11 @@ def test_launch_failure_does_not_wedge_run(tmp_path, lock_holder):
     boom, rs = BoomLauncher(), _RecordingResultStore()
     # tick1：两个 job 都被 claim、launch 都抛异常——异常不向外抛出、补偿落 task_exited
     assert tick("run-1", meta, log, store, boom, max_concurrency=2, clock=Clock(),
-                result_store=rs) is TickOutcome.CONTINUE
+                result_store=rs).outcome is TickOutcome.CONTINUE
     assert boom.attempts == ["a", "b"]  # 第一个失败不拖垮第二个（失败隔离）
     # tick2：重放看到退出码未知 → 两 job ERROR → 一次终态写记下两者，run 随之成为终态
     assert tick("run-1", meta, log, store, boom, max_concurrency=2, clock=Clock(5),
-                result_store=rs) is TickOutcome.COMMITTED
+                result_store=rs).outcome is TickOutcome.COMMITTED
     state = store.load_run_state("run-1")
     assert state.status == Status.ERROR
     assert all(js.status == Status.ERROR for js in state.jobs.values())
@@ -534,7 +535,7 @@ def test_launch_failure_isolated_other_job_completes(tmp_path, lock_holder):
     assert hb.launched == ["b"]  # b 照常起
     _done_events(log, "b")  # b 运行完成 passed
     assert tick("run-1", meta, log, store, hb, max_concurrency=2, clock=Clock(5),
-                result_store=rs) is TickOutcome.COMMITTED
+                result_store=rs).outcome is TickOutcome.COMMITTED
     state = store.load_run_state("run-1")
     assert state.jobs["a"].status == Status.ERROR
     assert state.jobs["b"].status == Status.PASSED
@@ -565,7 +566,7 @@ def test_verdicts_are_saved_before_the_terminal_write(tmp_path, lock_holder):
     tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(), result_store=rs)
     _done_events(log, "a"); _done_events(log, "b", base=10)
     assert tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(5),
-                result_store=rs) is TickOutcome.COMMITTED
+                result_store=rs).outcome is TickOutcome.COMMITTED
     kinds = [x[0] for x in seq]
     assert kinds == ["verdict", "verdict", "commit"], seq
     assert seq[-1][1] == (("a", Status.PASSED), ("b", Status.PASSED))  # 一次写记下这一轮全部的终态
@@ -586,7 +587,7 @@ def test_a_job_that_ends_first_is_committed_in_its_own_round_and_the_run_stays_o
 
     first = tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(10), result_store=rs)
 
-    assert first is TickOutcome.CONTINUE
+    assert first.outcome is TickOutcome.CONTINUE
     assert store.commits == [(("a", Status.PASSED),)]
     state = store.load_run_state("run-1")
     assert (state.status, state.ended_at, state.jobs["a"].status, state.jobs["b"].status) == (
@@ -597,7 +598,7 @@ def test_a_job_that_ends_first_is_committed_in_its_own_round_and_the_run_stays_o
     _done_events(log, "b", base=10)
     second = tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(20), result_store=rs)
 
-    assert second is TickOutcome.COMMITTED
+    assert second.outcome is TickOutcome.COMMITTED
     assert store.commits[-1] == (("b", Status.PASSED),)
     state = store.load_run_state("run-1")
     assert (state.status, state.ended_at) == (Status.PASSED, _iso(20))
@@ -613,14 +614,14 @@ def test_jobs_already_terminal_in_the_baseline_are_not_handed_to_the_projection(
     tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=3, clock=Clock(0, 1, 2, 3), result_store=rs)
     _done_events(log, "a")
     assert tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=3, clock=Clock(10),
-                result_store=rs) is TickOutcome.CONTINUE  # a 的终态在这一轮写下
+                result_store=rs).outcome is TickOutcome.CONTINUE  # a 的终态在这一轮写下
     a_before = store.load_run_state("run-1").jobs["a"]
     assert a_before.status == Status.PASSED, "前提：a 已是终态"
     _done_events(log, "b", base=10)
     store.clear()
 
     assert tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=3, clock=Clock(20),
-                result_store=rs) is TickOutcome.CONTINUE
+                result_store=rs).outcome is TickOutcome.CONTINUE
 
     [projected] = store.projections
     assert set(projected.jobs) == {"b", "c"}
@@ -640,9 +641,9 @@ def test_a_freed_slot_is_used_in_the_same_round(any_store, tmp_path):
     store.clear()
     launcher = FakeLauncher()
 
-    outcome = tick("run-1", meta, log, store, launcher, max_concurrency=1, clock=Clock(10, 11), result_store=rs)
+    ticked = tick("run-1", meta, log, store, launcher, max_concurrency=1, clock=Clock(10, 11), result_store=rs)
 
-    assert outcome is TickOutcome.CONTINUE
+    assert ticked.outcome is TickOutcome.CONTINUE
     assert store.writes == ["project_state", "commit_job_states", "try_claim_job"]
     assert launcher.launched == ["b"]
     state = store.load_run_state("run-1")
@@ -682,7 +683,7 @@ def test_verdict_write_failure_fails_tick_before_commit_and_retry_heals(tmp_path
     assert (state.status, state.jobs["a"].status, state.jobs["a"].result_id) == (Status.RUNNING, Status.RUNNING, None)
     healthy = _RecordingResultStore(seq)
     assert tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(6),
-                result_store=healthy) is TickOutcome.COMMITTED
+                result_store=healthy).outcome is TickOutcome.COMMITTED
     state = store.load_run_state("run-1")
     assert [jr.scope_id for jr in healthy.saved] == ["a"] and state.status == Status.PASSED
     assert state.jobs["a"].result_id == healthy.id_of("a")
@@ -714,7 +715,7 @@ def test_later_verdict_write_failure_leaves_the_run_uncommitted(tmp_path, lock_h
     assert (state.jobs["a"].result_id, state.jobs["b"].result_id) == (None, None)
     retry = _RecordingResultStore(seq)
     assert tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(6),
-                result_store=retry) is TickOutcome.COMMITTED
+                result_store=retry).outcome is TickOutcome.COMMITTED
     assert [x[0] for x in seq] == ["verdict", "verdict", "verdict", "commit"]
     state = store.load_run_state("run-1")
     assert state.status == Status.PASSED
@@ -743,7 +744,7 @@ def test_a_round_that_cannot_save_a_verdict_starts_no_job(any_store, tmp_path):
     healthy = _RecordingResultStore()
     store.clear()
     assert tick("run-1", meta, log, store, launcher, max_concurrency=2, clock=Clock(6),
-                result_store=healthy) is TickOutcome.CONTINUE
+                result_store=healthy).outcome is TickOutcome.CONTINUE
     assert [jr.scope_id for jr in healthy.saved] == ["a", "b"]
     assert store.commits == [(("a", Status.PASSED), ("b", Status.PASSED))]
     assert store.writes == ["project_state", "commit_job_states", "try_claim_job"] and launcher.launched == ["c"]
@@ -772,9 +773,9 @@ def test_a_job_claimed_after_the_read_is_not_committed_this_round(ddb_run_store,
     store.after["load_run_state"] = _other_advancer_claims_and_b_finishes
     rs, launcher = _RecordingResultStore(), FakeLauncher()
 
-    outcome = tick("run-1", meta, log, store, launcher, max_concurrency=1, clock=Clock(at), result_store=rs)
+    ticked = tick("run-1", meta, log, store, launcher, max_concurrency=1, clock=Clock(at), result_store=rs)
 
-    assert outcome is TickOutcome.CONTINUE
+    assert ticked.outcome is TickOutcome.CONTINUE
     assert [jr.scope_id for jr in rs.saved] == ["a"] and store.commits == [(("a", Status.PASSED),)]
     assert launcher.launched == []
     assert store.writes == ["project_state", "commit_job_states",
@@ -785,7 +786,7 @@ def test_a_job_claimed_after_the_read_is_not_committed_this_round(ddb_run_store,
 
     done = tick("run-1", meta, log, store, launcher, max_concurrency=1, clock=Clock(at + 1), result_store=rs)
 
-    assert done is TickOutcome.COMMITTED
+    assert done.outcome is TickOutcome.COMMITTED
     assert [jr.scope_id for jr in rs.saved] == ["a", "b"]
     state = store.load_run_state("run-1")
     assert (state.status, state.message, state.jobs["b"].claimed_at) == (Status.PASSED, None, _iso(5))
@@ -802,7 +803,7 @@ def test_job_without_a_readable_claim_time_is_not_committed_this_round(tmp_path,
     rs = _RecordingResultStore()
 
     assert tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(5),
-                result_store=rs) is TickOutcome.CONTINUE
+                result_store=rs).outcome is TickOutcome.CONTINUE
     assert rs.saved == [] and "commit_job_states" not in store.writes
     assert store.load_run_state("run-1").status == Status.RUNNING
 
@@ -812,7 +813,7 @@ def test_job_without_a_readable_claim_time_is_not_committed_this_round(tmp_path,
     store.update_job_state("run-1", JobState("a", Status.RUNNING, claimed_at=_iso(0)))
     _done_events(log, "a")
     assert tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(6),
-                result_store=rs) is TickOutcome.COMMITTED
+                result_store=rs).outcome is TickOutcome.COMMITTED
     assert [jr.scope_id for jr in rs.saved] == ["a"]
 
 
@@ -841,18 +842,18 @@ def test_overlapping_advancers_each_commit_a_part_and_exactly_one_commits_the_ru
     def _run(name, log, at):
         def go():
             results[name] = tick("run-1", meta, log, store.inner, FakeLauncher(), max_concurrency=2, clock=Clock(at),
-                                 result_store=rs[name])
+                                 result_store=rs[name]).outcome
         return go
 
     if first == "partial":
         store.before["commit_job_states"] = _run("P", log_p, 10)  # Q 读完运行态、写终态之前，P 走完一轮
         results["Q"] = tick("run-1", meta, log_q, store, FakeLauncher(), max_concurrency=2, clock=Clock(20),
-                            result_store=rs["Q"])
+                            result_store=rs["Q"]).outcome
         expected, a_by, a_status = {"P": TickOutcome.CONTINUE, "Q": TickOutcome.COMMITTED}, "P", Status.PASSED
     else:
         store.before["commit_job_states"] = _run("Q", log_q, 20)  # P 读完运行态、写终态之前，Q 走完一轮
         results["P"] = tick("run-1", meta, log_p, store, FakeLauncher(), max_concurrency=2, clock=Clock(10),
-                            result_store=rs["P"])
+                            result_store=rs["P"]).outcome
         expected, a_by, a_status = {"P": TickOutcome.ENDED, "Q": TickOutcome.COMMITTED}, "Q", Status.ERROR
     later = "Q" if a_by == "P" else "P"
 
@@ -892,7 +893,7 @@ def test_report_comes_from_the_record_and_the_named_details_not_from_a_second_re
     tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(), result_store=rs)
     _done_events(log, "a")
     assert tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(5),
-                result_store=rs) is TickOutcome.COMMITTED
+                result_store=rs).outcome is TickOutcome.COMMITTED
     log.record_exit("a", 1)  # 提交之后退出记录被改写：再读一次事件重算会得出 error
     reports = _Report()
     write_report_from_record(meta, store, rs, reports, created_at="2030-01-01T00:00:06+00:00")
@@ -932,8 +933,8 @@ def test_report_follows_the_committing_round_when_two_advancers_read_different_s
 
     outcome_b = tick("run-1", meta, log_b, store, FakeLauncher(), max_concurrency=1, clock=Clock(30), result_store=rs_b)
 
-    assert log_b.committed is TickOutcome.COMMITTED
-    assert outcome_b is TickOutcome.ENDED  # B 读运行态时 run 未结束：发出了终态写、终态写报告 run 已结束
+    assert log_b.committed.outcome is TickOutcome.COMMITTED
+    assert outcome_b.outcome is TickOutcome.ENDED  # B 读运行态时 run 未结束：发出了终态写、终态写报告 run 已结束
     assert [jr.status for jr in rs_a.saved] == [Status.PASSED] and [jr.status for jr in rs_b.saved] == [Status.ERROR]
     state = store.load_run_state("run-1")
     assert (state.status, state.ended_at, state.message) == (Status.PASSED, _iso(20), None)
@@ -956,10 +957,10 @@ def test_report_reads_only_the_details_named_in_the_run_state(tmp_path, lock_hol
     tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(0, 1, 2), result_store=rs)  # 起 a、b
     _done_events(log, "a")
     assert tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(41),
-                result_store=rs) is TickOutcome.CONTINUE  # 记下 a；b 仍在执行，不做结束写
+                result_store=rs).outcome is TickOutcome.CONTINUE  # 记下 a；b 仍在执行，不做结束写
     _done_events(log, "b", base=10)
     assert tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(42),
-                result_store=rs) is TickOutcome.COMMITTED
+                result_store=rs).outcome is TickOutcome.COMMITTED
     state = store.load_run_state("run-1")
     assert [state.jobs[s].status for s in ("a", "b", "c")] == [Status.PASSED, Status.PASSED, Status.SKIPPED]
     assert state.jobs["c"].result_id is None
@@ -1006,7 +1007,7 @@ def test_report_generation_failures_are_isolated(tmp_path, caplog, lock_holder):
     tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(4), result_store=rs)  # 较早一轮记下 a
     _done_events(log, "b", base=10)
     assert tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(5),
-                result_store=rs) is TickOutcome.COMMITTED
+                result_store=rs).outcome is TickOutcome.COMMITTED
 
     reports = _Report()
     with caplog.at_level(logging.WARNING, logger="gherkai_core.reconcile"):
@@ -1039,7 +1040,7 @@ def _committed_two_job_run(tmp_path, lock_holder):
     tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(4), result_store=rs)
     _done_events(log, "b", base=10)
     assert tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(5),
-                result_store=rs) is TickOutcome.COMMITTED
+                result_store=rs).outcome is TickOutcome.COMMITTED
     return meta, store, rs
 
 
@@ -1114,7 +1115,7 @@ def test_a_supplemented_timeout_is_committed_and_a_later_real_exit_changes_nothi
     log.record_exit("a", None, timed_out=True)
 
     assert tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(400),
-                result_store=rs) is TickOutcome.CONTINUE
+                result_store=rs).outcome is TickOutcome.CONTINUE
     named = store.load_run_state("run-1").jobs["a"]
     saved = rs.load_job_result("run-1", named.result_id)
     assert (saved.status, saved.error_type) == (Status.ERROR, "timeout")
@@ -1123,7 +1124,7 @@ def test_a_supplemented_timeout_is_committed_and_a_later_real_exit_changes_nothi
     _done_events(log, "a")  # 真实的退出（干净退出、内容完整）在补写之后到达，覆盖了退出记录
     store.clear()
     assert tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(401),
-                result_store=rs) is TickOutcome.CONTINUE
+                result_store=rs).outcome is TickOutcome.CONTINUE
     assert store.writes == ["project_state"]  # 没有终态写
     assert store.load_run_state("run-1").jobs["a"] == named
     assert rs.load_job_result("run-1", named.result_id) == saved
@@ -1147,7 +1148,7 @@ def test_past_stop_start_claims_nothing_and_expires_the_run(tmp_path, lock_holde
     done = tick("run-1", meta, log, store, launcher, max_concurrency=1, clock=Clock(41), result_store=rs)
 
     assert launcher.launched == ["a"]  # b 没有被认领、没有启动
-    assert done is TickOutcome.COMMITTED
+    assert done.outcome is TickOutcome.COMMITTED
     assert [jr.scope_id for jr in rs.saved] == ["a"]
     assert store.writes == ["project_state", "commit_job_states", "end_run"]
     state = store.load_run_state("run-1")
@@ -1165,7 +1166,7 @@ def test_all_done_after_the_deadline_ends_by_the_terminal_write(tmp_path, lock_h
     tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(0, 1), result_store=rs)
     _done_events(log, "a")
     done = tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(500), result_store=rs)
-    assert done is TickOutcome.COMMITTED
+    assert done.outcome is TickOutcome.COMMITTED
     assert "commit_job_states" in store.writes and "end_run" not in store.writes
     state = store.load_run_state("run-1")
     assert (state.status, state.message) == (Status.PASSED, None)
@@ -1178,7 +1179,7 @@ def test_past_stop_start_with_a_running_job_continues(tmp_path, lock_holder):
     tick("run-1", meta, log, store, launcher, max_concurrency=1, clock=Clock(0, 1), result_store=rs)  # 起 a，a 仍在执行
     store.writes.clear()
     assert tick("run-1", meta, log, store, launcher, max_concurrency=1, clock=Clock(41),
-                result_store=rs) is TickOutcome.CONTINUE
+                result_store=rs).outcome is TickOutcome.CONTINUE
     assert launcher.launched == ["a"] and store.writes == ["project_state"]
 
 
@@ -1192,7 +1193,7 @@ def test_claim_refused_by_the_deadline_triggers_one_replan_in_the_same_round(tmp
 
     done = tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=clock, result_store=rs)
 
-    assert done is TickOutcome.COMMITTED and rs.saved == []  # 一个 job 都没有启动，也没有存明细
+    assert done.outcome is TickOutcome.COMMITTED and rs.saved == []  # 一个 job 都没有启动，也没有存明细
     state = store.load_run_state("run-1")
     assert (state.status, state.message, state.ended_at, state.jobs["a"].status, state.jobs["a"].result_id) == (
         Status.ABORTED, _DEADLINE_ENDING.run_message, _iso(51), Status.SKIPPED, None)
@@ -1214,7 +1215,7 @@ def test_replan_counts_the_jobs_claimed_earlier_in_the_round(tmp_path, launch_fa
     clock = Clock(0, 1, 50, 51)
     launcher, rs = _Launcher(), _RecordingResultStore()
     done = tick("run-1", meta, log, store, launcher, max_concurrency=2, clock=clock, result_store=rs)
-    assert done is outcome and launcher.launched == ["a"]
+    assert done.outcome is outcome and launcher.launched == ["a"]
     assert clock.reads == 4 + (1 if launch_fails else 0)  # 轮首、两次认领前、重新读取前；启动失败时另取一次
     state = store.load_run_state("run-1")
     assert state.jobs["a"].claimed_at == _iso(1)
@@ -1249,7 +1250,7 @@ def test_replan_keeps_what_the_first_pass_committed(any_store, tmp_path):
 
     done = tick("run-1", meta, log, store, _BFails(), max_concurrency=2, clock=clock, result_store=rs)
 
-    assert done is TickOutcome.COMMITTED
+    assert done.outcome is TickOutcome.COMMITTED
     assert [jr.scope_id for jr in rs.saved] == ["a", "b"]
     assert store.writes == ["project_state", "commit_job_states", "try_claim_job",
                             "project_state", "commit_job_states", "end_run"]
@@ -1302,7 +1303,175 @@ def test_no_writes_and_no_event_reads_in_a_round_that_cannot_read_the_run_state(
     meta = _meta("a", deadline_at=_NEAR)
     store = _SpyRunStore(tmp_path, lock_holder=lock_holder)  # 没有建 run：运行态读不到
     log, launcher, rs = _CountingEventLog(tmp_path / "e.db"), FakeLauncher(), _RecordingResultStore()
-    outcome = tick("run-1", meta, log, store, launcher, max_concurrency=1, clock=Clock(50), result_store=rs)
-    assert outcome is TickOutcome.CONTINUE
+    ticked = tick("run-1", meta, log, store, launcher, max_concurrency=1, clock=Clock(50), result_store=rs)
+    assert ticked == (TickOutcome.CONTINUE, ())  # 没有读事件，也就不交回事件流截断的 job
     assert store.writes == [] and log.record_reads == 0 and launcher.launched == [] and rs.saved == []
 
+
+
+# ---------- 结果里事件流截断、仍在执行的 job（ADR 0034 机制三「run 级状态只进不退」条④；机制二「事件流截断」小节）----------
+# 本机的启动器不把出异常的那一行写进事件库，读端要交出截断记录，只能是事件库被改动过：下面几条直接往库里写一行解不出的文本（`_BAD_LINE`），
+# 照出推进步骤怎样从读到的截断记录算出这个集合。本机的启动器在现场记下截断的情形见最后一条。
+
+_BAD_LINE = "not json"
+
+
+def _truncated_events(log, sid: str) -> None:
+    """给某 scope 落一条正常的开始事件，再落一行解不出的文本：读端在 seq 2 交出截断记录。"""
+    log.append_event(sid, 1, f'{{"type":"scope_started","scopeId":"{sid}","sessionId":"s"}}', 1.0)
+    log.append_event(sid, 2, _BAD_LINE, 2.0)
+
+
+def _named(result) -> list[tuple[str, Status, str | None]]:
+    return [(js.scope_id, js.status, js.claimed_at) for js in result.truncated_running]
+
+
+def test_the_result_names_a_running_job_whose_event_stream_is_truncated(any_store, tmp_path):
+    """推进步骤交回这一遍读到的事件流截断、没有退出记录、运行态里仍在执行的 job，交出运行态里的那一份（带认领时刻，宿主据它重算截止
+    时刻）：这样的 job 投影为执行中、这一轮不存明细、不写终态，结果是继续推进；同一轮里已有结果的别的 job 照常写下终态。补上退出记录
+    之后它不再在其中，这一轮写下它的终态，run 随之成为终态。"""
+    meta, log, store = _setup(tmp_path, "a", "b", store=any_store)
+    tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(0, 1, 2),
+         result_store=_RecordingResultStore())  # 起 a、b
+    _truncated_events(log, "a")
+    _done_events(log, "b")
+    rs = _RecordingResultStore()
+
+    ticked = tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(10), result_store=rs)
+
+    assert ticked.outcome is TickOutcome.CONTINUE
+    assert _named(ticked) == [("a", Status.RUNNING, _iso(1))]
+    assert [jr.scope_id for jr in rs.saved] == ["b"]
+    state = store.load_run_state("run-1")
+    assert (state.jobs["a"].status, state.jobs["a"].result_id, state.jobs["b"].status) == (Status.RUNNING, None, Status.PASSED)
+
+    log.record_exit("a", 143)
+    ticked = tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(20), result_store=rs)
+
+    assert ticked == (TickOutcome.COMMITTED, ())
+    assert [jr.scope_id for jr in rs.saved] == ["b", "a"]
+    assert store.load_run_state("run-1").jobs["a"].status == Status.ERROR
+
+
+@pytest.mark.parametrize("other_commits, outcome", [
+    pytest.param(("a",), TickOutcome.COMMITTED, id="this-side-ends-the-run"),
+    pytest.param(("a", "b"), TickOutcome.ENDED, id="ended-elsewhere"),
+])
+def test_the_truncated_jobs_of_the_pass_come_back_with_every_outcome(any_store, tmp_path, other_commits, outcome):
+    """交回的集合描述这一遍读到的记录，与结果是哪一种无关：a 截断、没有退出记录，b 已有结果。这一方读完事件之后、终态写之前，a 的退出
+    记录到了，另一个推进方读到它、写下 other_commits 里各 job 的终态。只写了 a 时，这一方为 b 发出的终态写使 run 成为终态；a、b 都写了
+    时，run 已由别处结束。两种结果都交回这一遍读到的 a。"""
+    from gherkai_core.named_details import new_result_id
+
+    meta, log, store = _setup(tmp_path, "a", "b", store=any_store)
+    tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(0, 1, 2),
+         result_store=_RecordingResultStore())  # 起 a、b
+    _truncated_events(log, "a")
+    _done_events(log, "b")
+    claimed = store.load_run_state("run-1").jobs
+
+    def another_advancer_commits() -> None:
+        log.record_exit("a", 143)
+        finals = {"a": Status.ERROR, "b": Status.PASSED}
+        store.inner.commit_job_states(
+            "run-1", [JobState(sid, finals[sid], claimed_at=claimed[sid].claimed_at, result_id=new_result_id())
+                      for sid in other_commits], ended_at=_iso(9))
+
+    store.before["commit_job_states"] = another_advancer_commits
+
+    ticked = tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(10),
+                  result_store=_RecordingResultStore())
+
+    assert "commit_job_states" not in store.before, "前提：另一个推进方的写落在这一方的终态写之前"
+    assert ticked.outcome is outcome
+    assert _named(ticked) == [("a", Status.RUNNING, _iso(1))]
+    assert store.load_run_state("run-1").status == Status.ERROR
+
+
+def test_a_truncated_job_that_is_not_running_in_the_state_read_is_not_named(any_store, tmp_path):
+    """只交出这一遍读到的运行态里在执行的：还没有认领的 job（运行态里是 pending）有截断记录时不交出，交出的集合按运行定义的次序排，
+    与截断记录在读端交出的次序无关。"""
+    meta, log, store = _setup(tmp_path, "c", "a", "b", store=any_store)
+    tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(0, 1, 2),
+         result_store=_RecordingResultStore())  # 起 c、a；b 还是 pending
+    for sid in ("b", "a", "c"):
+        _truncated_events(log, sid)
+
+    ticked = tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(10),
+                  result_store=_RecordingResultStore())
+
+    assert ticked.outcome is TickOutcome.CONTINUE
+    assert _named(ticked) == [("c", Status.RUNNING, _iso(1)), ("a", Status.RUNNING, _iso(2))]
+
+
+class _WritesBeforeTheRedoRead(SqliteEventLog):
+    """给了 between 之后，这一次 tick 第二次读事件（同一轮重做的那一遍）之前先执行它一次：固定「第一遍读完、重做那一遍读之前」这一刻
+    发生的写。"""
+
+    def __init__(self, path) -> None:
+        super().__init__(path)
+        self.between: Callable[[], None] | None = None
+        self._reads = 0
+
+    def records(self):
+        if self.between is not None:
+            self._reads += 1
+            if self._reads == 2:
+                action, self.between = self.between, None
+                action()
+        return super().records()
+
+
+@pytest.mark.parametrize("first_pass", ["truncated", "clean"])
+def test_the_truncated_jobs_come_from_the_last_pass_of_the_round(tmp_path, lock_holder, first_pass):
+    """这一轮重做过时（认领因已过停止启动的时刻而没有做），交回的集合取自重做那一遍读到的运行态与事件，第一遍的不计入。固定先后：a 在
+    执行，第一遍读完事件之后、重做那一遍读事件之前，事件库里多了一样东西。
+    - truncated：第一遍读到 a 截断、没有退出记录；之后 a 的退出记录到了。重做那一遍里 a 已有退出记录，不交出，这一遍写下 a 的终态，
+      再做到期的结束写；
+    - clean：第一遍没有截断；之后 a 多了一行解不出的文本。重做那一遍交出 a，结果是继续推进（a 仍在执行，不做结束写）。"""
+    meta = _meta("a", "b", deadline_at=_NEAR)
+    log = _WritesBeforeTheRedoRead(tmp_path / "e.db")
+    store = LocalRunStore(tmp_path, lock_holder=lock_holder)
+    store.create_run(meta, _initial("a", "b"))
+    tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(0, 1),
+         result_store=_RecordingResultStore())  # 起 a；b 还是 pending
+    if first_pass == "truncated":
+        _truncated_events(log, "a")
+        log.between = lambda: log.record_exit("a", 143)
+    else:
+        log.append_event("a", 1, '{"type":"scope_started","scopeId":"a","sessionId":"s"}', 1.0)
+        log.between = lambda: log.append_event("a", 2, _BAD_LINE, 2.0)
+    clock = Clock(30, 50, 51)  # 轮首、认领 b 之前（已过 T0+40）、重做那一遍的轮首
+
+    ticked = tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=clock,
+                  result_store=_RecordingResultStore())
+
+    assert log.between is None and clock.reads == 3, "前提：这一轮重做过，写落在两遍之间"
+    state = store.load_run_state("run-1")
+    if first_pass == "truncated":
+        assert ticked == (TickOutcome.COMMITTED, ())
+        assert (state.jobs["a"].status, state.jobs["b"].status) == (Status.ERROR, Status.SKIPPED)
+    else:
+        assert ticked.outcome is TickOutcome.CONTINUE
+        assert _named(ticked) == [("a", Status.RUNNING, _iso(1))]
+        assert (state.jobs["a"].status, state.jobs["b"].status) == (Status.RUNNING, Status.PENDING)
+
+
+def test_the_truncated_jobs_are_empty_when_the_launcher_records_the_truncation(tmp_path, lock_holder):
+    """本机后台：启动器读到不合协议的那一行即停掉 worker，那一行不进事件库，截断记在 worker 退出之后写下的退出记录里（ADR 0034 机制二
+    「事件流截断」小节「截断的事实源」条）。退出记录写下之前读端读不出截断，这个 job 照常在执行；写下之后它已有退出记录。两个时刻交回的
+    集合都为空，终态在退出记录写下之后的那一轮写下。"""
+    meta, log, store = _setup(tmp_path, "a", lock_holder=lock_holder)
+    tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(0, 1),
+         result_store=_RecordingResultStore())  # 起 a
+    log.append_event("a", 1, '{"type":"scope_started","scopeId":"a","sessionId":"s"}', 1.0)
+    rs = _RecordingResultStore()
+
+    before_exit = tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(10), result_store=rs)
+    log.record_exit("a", None, truncation="worker 异常：事件行不是 JSON")
+    after_exit = tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(20), result_store=rs)
+
+    assert before_exit == (TickOutcome.CONTINUE, ())
+    assert after_exit == (TickOutcome.COMMITTED, ())
+    assert [jr.scope_id for jr in rs.saved] == ["a"]
+    assert store.load_run_state("run-1").jobs["a"].status == Status.ERROR

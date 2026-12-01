@@ -126,7 +126,7 @@ def new_run_id(at: datetime | None = None) -> str:
       最近的 run、不另读时刻字段排序，依赖这一点（ADR 0041 决策七「排序」）：改格式时须保持定宽、按 UTC 由高位到低位排列的
       时间戳前缀。
     - 抗碰撞（随机尾）。
-    - 不含 `#`：events 表的分区键是 `run_id#scope_id`，推进器 Lambda 的 `_run_ids_from_stream` 从左切取 run_id 依赖这一点
+    - 不含 `#`：events 表的分区键是 `run_id#scope_id`，推进器 Lambda 的 `_written_scopes_from_stream` 从左切出 run_id 与 scope_id 依赖这一点
       （scope_id 是用户文本、可能含 `#`）。
     - 不以点开头：本机后端以点开头的名字留给建 run 的暂存目录，`LocalRunStore.create_run` 拒绝这样的标识（ADR 0030 决定四
       「run 标识即 run 目录的名字」条）。

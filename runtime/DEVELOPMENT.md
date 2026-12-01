@@ -62,7 +62,7 @@
     `load_feature`（入口共用的工具函数）。
 - `detached.py` —— local 无状态批量运行宿主（ADR 0034）：`SubprocessLauncher`（起 worker、旁路落事件与退出记录；构造时注入墙钟，
   每个执行中的 job 一个检查线程按墙钟比对 tick 交来的截止时刻、到点按停止宽限停 worker，ADR 0054 决策二）+ `run_reconcile_loop`
-  （本机后台推进进程的推进循环；`clock` 与判定存储必传，组合根传 `compose.now` 与经 `compose.local_result_store` 装配的判定存储；按 `tick` 返回的 `TickOutcome` 分支，只在这一方的写使 run 成为终态时经 core 的 `reconcile.write_report_from_record` 从记录生成报告（读运行态、按点名的标识读回判定明细），读运行态、读明细与写报告的失败都被隔离；run 级墙钟由 core 的 `project.run_duration_ms` 从运行态的起止算出）+
+  （本机后台推进进程的推进循环；`clock` 与判定存储必传，组合根传 `compose.now` 与经 `compose.local_result_store` 装配的判定存储；按 `tick` 交回的 `TickResult.outcome` 分支（结果里事件流截断、仍在执行的 job 在本机恒为空，不用：启动器遇到截断即停掉 worker、在它退出之后写下带截断的退出记录），只在这一方的写使 run 成为终态时经 core 的 `reconcile.write_report_from_record` 从记录生成报告（读运行态、按点名的标识读回判定明细），读运行态、读明细与写报告的失败都被隔离；run 级墙钟由 core 的 `project.run_duration_ms` 从运行态的起止算出）+
   `assemble_local_run`（按传入的运行定义装配推进一个 run 所需的各部分：事件库、RunStore、启动器、判定存储与报告存储，结果是 `LocalAdvancer`；
   不启动子进程，后台推进进程在回报 `submit` 之前调用它；装配出的 RunStore 不带锁的持有者、不能建 run，后台推进进程在调用它之前已经建好 run）+ `advance_local_run`（后台推进进程推进一个 run：用它自己生成的那份运行定义，
   不从记录读回，ADR 0035 决策 3「本机 `submit`」）。后台推进进程是它推进的 run 唯一的推进器，没有别的进程接着推进：它退出之后 run 不续，

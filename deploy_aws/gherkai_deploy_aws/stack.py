@@ -736,7 +736,7 @@ class BackendStack(Stack):
         # Stream、不带新信息，本道不让它们触发推进；推进方本次读到终态即返回。
         # 用 `anything-but REMOVE` 而非 INSERT 白名单：events 虽只 PutItem，同键重写（超时处置直写的退出记录
         # 被迟到的观察者以真退出码/归因重写）在 Stream 上是 MODIFY，白名单会把这类新归因静默滤掉。
-        # Lambda 侧同样跳过 REMOVE（`lambdas/reconciler.py` 的 `_run_ids_from_stream`）——本道要 redeploy 才生效。
+        # Lambda 侧同样跳过 REMOVE（`lambdas/reconciler.py` 的 `_written_scopes_from_stream`）——本道要 redeploy 才生效。
         reconciler.add_event_source(lambda_sources.DynamoEventSource(
             self._events_table,
             starting_position=lambda_.StartingPosition.LATEST,
@@ -826,8 +826,9 @@ class BackendStack(Stack):
             actions=["dynamodb:GetItem", "dynamodb:UpdateItem"], resources=[self._runs_table.table_arn]))
         # events 表：逐 scope 全量重放（Query，按主键、不用索引）与点查一个 scope 的退出记录（GetItem）；**PutItem** 供两条路径自己
         # 追加退出记录——launch 失败补偿（起 task 失败即就地写平台失败的退出事件，否则该 scope 永停 RUNNING、整批 wedge）与 job 到点
-        # 停止的兜底（task 已停而退出事件丢投时按 task 对象写下，找不到 task 时补写一条只在还没有退出记录时成立的条件写，仍是 PutItem）。
-        # 两者都是 ADR 0034 的 Accepted 机制（机制二推论 +「job timeout」节）。不给 UpdateItem、DeleteItem 与批量写：events 表只追加。
+        # 停止的兜底（task 已停而退出事件丢投时按 task 对象写下，找不到 task 时补写一条只在还没有退出记录时成立的条件写，仍是 PutItem）；
+        # 停掉事件流截断的 job 时走同一个停止分支、写同样的两种。都是 ADR 0034 的 Accepted 机制（机制二推论与「事件流截断」小节、
+        # 「job timeout」节）。不给 UpdateItem、DeleteItem 与批量写：events 表只追加。
         fn.add_to_role_policy(iam.PolicyStatement(
             actions=["dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem"], resources=[self._events_table.table_arn]))
         # 产物桶的对象：取 jobs 对象与被点名的判定明细（GetObject）；存判定明细、写报告与 job 输入（PutObject）。job 输入带过期用的
@@ -854,8 +855,8 @@ class BackendStack(Stack):
             actions=["ecs:RunTask"], resources=task_def_arns,
             conditions={"ArnEquals": {"ecs:cluster": cluster_arn}},
         ))
-        # 按批描述 task（退出码兜底，job 到点停止与期限那一次的定位）与停 task（job 到点停止、期限那一次、run 结束之后的清扫）：资源
-        # 限定为本 cluster 的 task。
+        # 按批描述 task（退出码兜底，job 到点停止、期限那一次与停掉事件流截断的 job 时的定位）与停 task（job 到点停止、期限那一次、
+        # 停掉事件流截断的 job、run 结束之后的清扫）：资源限定为本 cluster 的 task。
         fn.add_to_role_policy(iam.PolicyStatement(
             actions=["ecs:DescribeTasks", "ecs:StopTask"], resources=[cluster_tasks_arn]))
         # 按启动标识（run id）列 task：ListTasks 的资源不是 task，限定到本 cluster 靠条件键 ecs:cluster。推进器以名字给 cluster；真实的

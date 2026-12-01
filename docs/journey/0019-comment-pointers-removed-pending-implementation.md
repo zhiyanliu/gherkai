@@ -89,7 +89,7 @@
   - _is_detached 文档串第二段：给同步路径写 task_exited，会让它的 events Query 读端撞上没有 body 属性的 item。跟上之后对应 0034 机制一。
 - `deploy_aws/gherkai_deploy_aws/lambdas/reconciler.py`
   - 模块文档串第一段：Stream 分片并发触发多个 handler 实例、叠加 status --wait 接力，全部安全。跟上之后对应 0034 机制三开头与「推进器与触发源」第 2 条。
-  - _run_ids_from_stream 文档串：推进方读到终态即返回。跟上之后对应 0034 端到端 cloud 第 4 步「已收尾的 run 不再推演」。
+  - _written_scopes_from_stream 文档串：推进方读到终态即返回。跟上之后对应 0034 端到端 cloud 第 4 步「已收尾的 run 不再推演」。
   - _build「已收尾的 run 不再推演」注释：已收尾的 run 被重放推演会按写序无条件覆盖写。跟上之后对应 0034 端到端 cloud 第 4 步「已收尾的 run 不再推演」的理由句。
   - _build「已收尾的 run 不再推演」注释：到点 payload 遇到已收尾的 run 整体跳过，与 StopTask 的关系有两种例外。跟上之后对应 0034 端到端 cloud 第 4 步与 0054 决策九第 2 条。
   - _run_ids_from_runs_stream 文档串 ②：直接 invoke 的 kickoff 是 cloud status --wait 的接力兜底。跟上之后对应 0034「重议闸门」首条（kicker 认的两种 event 源，Scheduler 定时触发走直接调用的载荷）。

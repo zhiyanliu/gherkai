@@ -4,9 +4,10 @@
 project() 推 RunState → 投影写（只前进、不越过 running）→ 为这一轮已有结果的 job 各存一份带标识的判定明细、再以一次终态写记下它们的
 终态并点名各自的那一份，run 的状态随之写下 → plan_next() 在这一轮读到的运行态加上这次终态写的作用上作推进决策：对每个 start 动作重取
 时刻、未过停止启动的时刻才认领，认领成功即算出截止时刻、经注入的 Launcher 起 job；已过停止启动的时刻、没有执行中的 job 而仍有未启动的
-job 时做到期的结束写。结果是 `TickOutcome`，宿主据它决定继续推进、从记录生成报告后结束，还是直接结束（ADR 0034 机制三「run 级状态
-只进不退」条④；ADR 0054 决策二后台推进条「决策」「收尾与报告」两项）。报告经 `write_report_from_record` 从记录生成：读运行态，按其中
-点名的标识读回明细（ADR 0030 决定三「点名」条）；处置方经不记日志、失败原样抛出的 `generate_report_from_record` 生成。
+job 时做到期的结束写。结果是 `TickResult`：`TickOutcome` 让宿主决定继续推进、从记录生成报告后结束，还是直接结束；另带这一遍读到的
+事件流截断、仍在执行、没有退出记录的 job，云端宿主据此停它们的 task（ADR 0034 机制三「run 级状态只进不退」条④；ADR 0054 决策二后台
+推进条「决策」「收尾与报告」两项）。报告经 `write_report_from_record` 从记录生成：读运行态，按其中点名的标识读回明细（ADR 0030
+决定三「点名」条）；处置方经不记日志、失败原样抛出的 `generate_report_from_record` 生成。
 
 **无状态 + 幂等**：所有调度态在 EventLog / RunStore（持久），进程内不留。谁调 tick、何时调、并发调都安全
 （CAS + HWM 条件写兜底）——两个后端的推进器（云端由流与定时触发唤起的 Lambda，可以重叠；本机的后台推进进程，一个 run 至多一个，
@@ -27,9 +28,9 @@ import logging
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
-from typing import Protocol
+from typing import NamedTuple, Protocol
 
-from gherkai_core.model import TERMINAL_STATUSES, Job, JobState, RunMeta, RunState
+from gherkai_core.model import TERMINAL_STATUSES, Job, JobState, RunMeta, RunState, Status
 from gherkai_core.named_details import load_named_details, new_result_id
 from gherkai_core.ports import ReportStore, ResultStore, RunStore
 from gherkai_core.project import assemble_run_result, plan_next, project, project_full, run_duration_ms
@@ -48,7 +49,8 @@ class TickOutcome(enum.Enum):
     """
 
     # 继续推进：这一次 tick 没有使 run 成为终态（其中可能已记下部分 job 的终态）；或读不到运行态；或到期的结束写没写成而重读的运行态
-    # 仍未结束（写下时有执行中的 job：读取之后又有了新的认领）。宿主照常做超时处置并等下一轮。
+    # 仍未结束（写下时有执行中的 job：读取之后又有了新的认领）。宿主照常做超时处置并等下一轮；云端宿主只在这一种结果里停事件流截断的
+    # job 的 task（`TickResult.truncated_running`）。
     CONTINUE = "continue"
     # 这一方的写使 run 成为终态：记下最后一批 job 终态的那次终态写，或到期的结束写，由这一方写成。推进步骤不交回判定明细，宿主从记录
     # 生成报告（`write_report_from_record`：读运行态、按其中点名的标识读回明细）。
@@ -56,6 +58,23 @@ class TickOutcome(enum.Enum):
     # run 已结束而使它成为终态的不是这一方：这一轮读到的运行态已是终态（读到即返回，不再推演、投影、认领，也不存明细），或终态写报告
     # run 在这次写之前已是终态，或到期的结束写没写成、重读到别人已写下的终态。宿主不生成报告：报告只由使 run 成为终态的那一方生成。
     ENDED = "ended"
+
+
+class TickResult(NamedTuple):
+    """一次 `tick` 交给宿主的结果（ADR 0034 机制三「run 级状态只进不退」条④）。不交回判定明细。
+
+    outcome：三种结果之一，含义见 `TickOutcome`。
+
+    truncated_running：这一遍读到的记录里事件流截断、没有退出记录，且在这一遍读到的运行态里仍在执行的 job，交出运行态里的那一份
+    （带认领时刻，宿主据它重算截止时刻，不另读运行态），按运行定义的次序排。取自 tick 最后一遍的运行态与事件：这一轮重做过时，第一遍的
+    读取不计入。读事件之前就返回的（读不到运行态、run 已是终态）为空。云端宿主只在 `CONTINUE` 时用它停 task，并且只停键在带来这次推进
+    的流记录之中的那些（ADR 0034 机制二「事件流截断」小节「云端停掉被截断的 job 的 task」条）。本机这个集合恒为空：读事件通道的启动器
+    遇到截断（事件行不合协议，或写不进事件库）即停掉 worker，在 worker 退出之后写下带截断的退出记录；出异常的那一行不进事件库，读端
+    读不出截断记录，有截断的 job 在退出记录写下之前也就不在这个集合里。
+    """
+
+    outcome: TickOutcome
+    truncated_running: tuple[JobState, ...]
 
 
 class EventLog(Protocol):
@@ -122,7 +141,7 @@ def generate_report_from_record(run_id: str, meta: RunMeta, run_store: RunStore,
 def write_report_from_record(meta: RunMeta, run_store: RunStore, result_store: ResultStore,
                              report_store: ReportStore | None, *, created_at: str) -> None:
     """推进器的写使 run 成为终态之后，从记录生成 RunReport（`generate_report_from_record`，按 meta 里的 run 标识；ADR 0054 决策二
-    后台推进条「收尾与报告」）。宿主只在 tick 返回 `TickOutcome.COMMITTED` 后调。
+    后台推进条「收尾与报告」）。宿主只在 tick 的结果为 `TickOutcome.COMMITTED` 时调。
 
     整段在失败隔离之内：报告是派生只读视图，判定明细与终态在生成之前都已落下，读运行态、读回明细、组装与写报告的任何失败都不击穿已到
     终态的 run，这一步的失败也没有人重试（ADR 0030 决定三「ReportStore.write 失败隔离」注）。运行态读不到、被点名的那一份读不到
@@ -148,8 +167,9 @@ def tick(
     *,
     clock: Callable[[], datetime],
     result_store: ResultStore,
-) -> TickOutcome:
-    """推进一步，返回 `TickOutcome`（三种结果的含义见它的文档串）。
+) -> TickResult:
+    """推进一步，返回 `TickResult`：三种结果之一（含义见 `TickOutcome` 的文档串），加上这一遍读到的事件流截断、仍在执行的 job（见
+    `TickResult.truncated_running`，取法见 `_truncated_running`）。
 
     result_store：判定存储，必传（ADR 0034 机制三「run 级状态只进不退」条④ K3）。由执行结果结束的 job 都在这里存下一份明细、由终态写
     点名，「由执行结果结束」与「由结束写结束」只看终态有没有点名（ADR 0030 决定三「点名」条），所以推进路径上没有不存明细的终态写。
@@ -163,10 +183,12 @@ def tick(
     幂等：可反复调、并发调。一轮的步骤（ADR 0034「端到端流程」cloud 第 4 步与机制三「run 级状态只进不退」条④的步骤；ADR 0054
     决策二后台推进条）：
     1. 读库中运行态作 baseline。读不到即返回 `CONTINUE`，不读事件、不写任何东西：这一轮的认领、投影与结束写都写不成，终态写会抛错。
-       run 已是终态即返回 `ENDED`，不读事件、不投影、不认领、不存明细（ADR 0034 机制三「run 级状态只进不退」条④）。
+       run 已是终态即返回 `ENDED`，不读事件、不投影、不认领、不存明细（ADR 0034 机制三「run 级状态只进不退」条④）。这两处交回的
+       truncated_running 为空。
     2. 读 EventLog 全量 records，project() 纯推演出 RunState（含 HWM），再以 project_state() 投影写：投影只前进、不越过 running，
        不写 job 的终态（adapter 写的时候把事件推出的终态钳在 running）；只交 baseline 里未结束的 job，已是终态的 job 不发写（ADR 0034
-       机制三「逐 job 写：内容不变不写，注定不成立的不发」段）；写不成（stale 被挡、run 已结束）无害，返回值不看。
+       机制三「逐 job 写：内容不变不写，注定不成立的不发」段）；写不成（stale 被挡、run 已结束）无害，返回值不看。同一份 records 与
+       baseline 给出这一遍的 truncated_running（`_truncated_running`），此后这一遍的每个返回点都带上它。
     3. 记下这一轮已有结果的 job 的终态（选哪些 job 见 `_committable`）：project_full 从同一份 records 给出它们的判定明细，每个 job 各
        生成一个标识（`named_details.new_result_id`）、存成带这个标识的一份，再以一次终态写（`RunStore.commit_job_states`）记下它们的
        终态并点名各自的那一份（`JobState.result_id`），会话与认领时刻取这一轮的投影。云端的终态写被写入序号挡下、重读再算时用的仍是
@@ -188,7 +210,7 @@ def tick(
     6. 这一轮有认领因已过停止启动的时刻而没有做时，同一轮里从第 1 项起重做一次（重新取时刻、重新读取运行态与事件），按已过停止启动
        再决策（这一轮里先前认领成功的 job 与已记下的终态都在重新读到的运行态里，不再存、再写）：不拿轮首的快照做结束写，也不就此
        返回——云端没有别的东西会再触发一轮，停在这里的 run 满足到期的结束写却没有人做。重新决策只做一次，已过停止启动之后不会再提议
-       启动。
+       启动。交回的 truncated_running 是重做那一遍读到的，第一遍的不计入。
     其余情形返回 `CONTINUE`。baseline 读到之后才插入的终态不在这一次读取的判停之内：本轮的投影写与认领被条件挡下，终态写返回
     `ALREADY_ENDED`。
 
@@ -208,10 +230,12 @@ def tick(
         # 首 tick 时 STATE 已由 create_run 建。手里的运行态可能比事件旧，写终态之前按 job 检查，见 `_committable`。
         baseline = run_store.load_run_state(run_id)
         if baseline is None:
-            return TickOutcome.CONTINUE
+            return TickResult(TickOutcome.CONTINUE, ())
         if baseline.status in TERMINAL_STATUSES:
-            return TickOutcome.ENDED
+            return TickResult(TickOutcome.ENDED, ())
         records = event_log.records()
+        # 取自这一遍的 records 与 baseline：重做时整个重算，第一遍的不带进来
+        truncated = _truncated_running(meta, records, baseline)
         state = project(meta, records, baseline)
         # 投影写：stale 被挡、run 已结束时返回 False——无害，本 tick 只是没推进落库，下轮（或别的实例）会重推。只交 baseline 里未结束的
         # job（ADR 0034 机制三「逐 job 写：内容不变不写，注定不成立的不发」段）：终态只写一次、之后不变，对已是终态的 job 的逐 job 写注定
@@ -236,9 +260,9 @@ def tick(
             # 一次终态写记下它们，各点名各自的那一份；云端被写入序号挡下时在 adapter 里重读再算，用的仍是这组 JobState（同一组标识）
             outcome = run_store.commit_job_states(run_id, finals, ended_at=at)
             if outcome is CommitOutcome.ENDED_RUN:
-                return TickOutcome.COMMITTED
+                return TickResult(TickOutcome.COMMITTED, truncated)
             if outcome is CommitOutcome.ALREADY_ENDED:
-                return TickOutcome.ENDED
+                return TickResult(TickOutcome.ENDED, truncated)
             applied, _ = commit_applied(baseline, finals, ended_at=at)
             assert applied is not None  # baseline 未结束，终态写的作用总能算出
             view = applied
@@ -249,7 +273,7 @@ def tick(
         refused = False
         for act in plan_next(view, max_concurrency, past_stop_start=stop_start):
             if act.kind == "expire":
-                return _end_expired(run_id, run_store, ended_at=now)
+                return TickResult(_end_expired(run_id, run_store, ended_at=now), truncated)
             # start：先确认 job 存在，再认领：防御跳过时不会留下一个已认领成 running 却无人启动的 job。
             job = job_by_scope.get(act.scope_id) if act.scope_id is not None else None
             if job is None:
@@ -264,7 +288,26 @@ def tick(
         if refused and not replanned:
             replanned = True
             continue
-        return TickOutcome.CONTINUE
+        return TickResult(TickOutcome.CONTINUE, truncated)
+
+
+def _truncated_running(meta: RunMeta, records: list, baseline: RunState) -> tuple[JobState, ...]:
+    """这一遍的 records 里事件流截断（有 kind='truncated' 的记录）、没有退出记录，且在 baseline 里是 running 的 job，交出 baseline 里的
+    那一份，按运行定义的次序（ADR 0034 机制三「run 级状态只进不退」条④）。
+
+    只看 baseline，不看投影与这一轮终态写的作用：这样的 job 投影为执行中、这一轮不写它的终态（ADR 0034 机制二「事件流截断」小节「投影
+    怎样判」条），两者对它给出的都是 baseline 里的状态。读运行态之后才被认领的 job 在 baseline 里是 pending、不带认领时刻，不交出：宿主
+    要据认领时刻重算截止时刻。已有退出记录的 job 不交出：worker 已经结束，终态在这一轮或之后的一轮写下。"""
+    cut = {r.scope_id for r in records if r.kind == "truncated"}
+    if not cut:
+        return ()
+    exited = {r.scope_id for r in records if r.kind == "exit"}
+    out: list[JobState] = []
+    for job in meta.jobs:
+        js = baseline.jobs.get(job.scope_id)
+        if job.scope_id in cut and job.scope_id not in exited and js is not None and js.status == Status.RUNNING:
+            out.append(js)
+    return tuple(out)
 
 
 def _launch(run_id: str, job: Job, launcher: Launcher, event_log: EventLog, clock: Callable[[], datetime],

@@ -922,8 +922,8 @@ class _NoLauncher:
 def _tick(run_id: str, meta: RunMeta, event_log, run_store, result_store, *, want: reconcile.TickOutcome) -> None:
     """推进一轮，并发上限取 job 数：第一轮认领全部 job（CONTINUE），事件与退出记录写进之后的第二轮终结全部 job（COMMITTED）。"""
     out = reconcile.tick(run_id, meta, event_log, run_store, _NoLauncher(), len(meta.jobs), clock=_clock, result_store=result_store)
-    if out is not want:
-        raise AssertionError(f"推进的结果是 {out}，应为 {want}")
+    if out.outcome is not want:
+        raise AssertionError(f"推进的结果是 {out.outcome}，应为 {want}")
 
 
 def run_local_detached(root: Path, run_id: str, lines: Mapping[str, Sequence[str]], *, jobs: Sequence[Job] = JOBS,

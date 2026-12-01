@@ -121,34 +121,37 @@ def test_handler_skips_when_no_run_id():
     assert r.get("skipped") is True
 
 
-# ---------- reconciler _run_ids_from_stream（从 DDB Stream records 提取 run_id 集）----------
+# ---------- reconciler _written_scopes_from_stream（从 DDB Stream records 提取 run 与各 run 写到的 scope）----------
 
 def _stream_record(pk):
     return {"dynamodb": {"Keys": {"pk": {"S": pk}, "seq": {"N": "1"}}}}
 
 
 def test_run_ids_single():
-    assert reconciler._run_ids_from_stream([_stream_record("run-1#features/x.feature:7")]) == {"run-1"}
+    assert reconciler._written_scopes_from_stream([_stream_record("run-1#features/x.feature:7")]) == {
+        "run-1": frozenset({"features/x.feature:7"})}
 
 
 def test_run_ids_dedup_multi_scope_same_run():
-    """同 run 多 scope 的多条 stream record → 去重成一个 run_id（handler 每 run tick 一次）。"""
+    """同 run 多 scope 的多条 stream record → 去重成一个 run（handler 每 run 推进一次），这个 run 写到的 scope 取并集：推进之后只为
+    其中事件流截断的 job 停 task。"""
     records = [_stream_record("run-1#a"), _stream_record("run-1#b"), _stream_record("run-1#a")]
-    assert reconciler._run_ids_from_stream(records) == {"run-1"}
+    assert reconciler._written_scopes_from_stream(records) == {"run-1": frozenset({"a", "b"})}
 
 
 def test_run_ids_multi_run():
-    assert reconciler._run_ids_from_stream([_stream_record("run-1#a"), _stream_record("run-2#b")]) == {"run-1", "run-2"}
+    assert reconciler._written_scopes_from_stream([_stream_record("run-1#a"), _stream_record("run-2#b")]) == {
+        "run-1": frozenset({"a"}), "run-2": frozenset({"b"})}
 
 
 def test_run_ids_skips_ttl_remove_records():
     """events 表 TTL 过期删除同样进 Stream（带 Keys 的 REMOVE 记录）→ 必须不算 run：它不携带新信息，不为它推进一次
     （推进方本次读到终态即返回）。"""
     removed = dict(_stream_record("run-1#a"), eventName="REMOVE")
-    assert reconciler._run_ids_from_stream([removed]) == set()
+    assert reconciler._written_scopes_from_stream([removed]) == {}
     # 混批：同批里的正常写入照常推进（别退化成「整批丢弃」）
     kept = dict(_stream_record("run-2#a"), eventName="INSERT")
-    assert reconciler._run_ids_from_stream([removed, kept]) == {"run-2"}
+    assert reconciler._written_scopes_from_stream([removed, kept]) == {"run-2": frozenset({"a"})}
 
 
 def test_run_ids_keeps_modify_and_records_without_event_name():
@@ -156,14 +159,15 @@ def test_run_ids_keeps_modify_and_records_without_event_name():
     观察者以真退出码/归因重写）在 Stream 上是 MODIFY，白名单会把这类携带新归因的写入静默滤掉；缺 eventName
     的记录形状同样照收。"""
     modified = dict(_stream_record("run-1#a"), eventName="MODIFY")
-    assert reconciler._run_ids_from_stream([modified]) == {"run-1"}
-    assert reconciler._run_ids_from_stream([_stream_record("run-1#a")]) == {"run-1"}
+    assert reconciler._written_scopes_from_stream([modified]) == {"run-1": frozenset({"a"})}
+    assert reconciler._written_scopes_from_stream([_stream_record("run-1#a")]) == {"run-1": frozenset({"a"})}
 
 
 def test_run_ids_scope_with_colon_not_hash():
-    """scope_id 含 : （feature:行号）但不含 #——rsplit('#',1) 正确只切 run_id#scope 的分隔。"""
+    """scope_id 含 : （feature:行号）但不含 #——只切 run_id#scope 的分隔。"""
     records = [_stream_record("20260719T04Z-abc#features/deterministic_step.feature:7")]
-    assert reconciler._run_ids_from_stream(records) == {"20260719T04Z-abc"}
+    assert reconciler._written_scopes_from_stream(records) == {
+        "20260719T04Z-abc": frozenset({"features/deterministic_step.feature:7"})}
 
 
 # ---------- kicker 对 runs 表流记录的分辨（ADR 0054 决策九第 1 条：按记录的种类，不按读到的状态）----------
@@ -464,7 +468,7 @@ def test_a_scope_that_reads_like_a_scheduler_keyword_is_delivered_as_written(sco
 def test_reconciler_skips_and_logs_a_stream_record_it_does_not_recognise(record, capsys):
     """一批里外形不对的单条记录逐条跳过、记一行日志，同一批里认得出的照常（ADR 0034「推进器与触发源」第 2 条 reconciler 的口径）：
     不抛出（抛出会让流重试整批），也不静默丢掉（日志里看得出这条记录为什么没有带起推进）。"""
-    assert reconciler._run_ids_from_stream([record, _stream_record("run-2#a")]) == {"run-2"}
+    assert reconciler._written_scopes_from_stream([record, _stream_record("run-2#a")]) == {"run-2": frozenset({"a"})}
     assert capsys.readouterr().out.count("reconciler: 跳过一条认不出的事件表流记录") == 1
 
 
@@ -1175,7 +1179,7 @@ def _stub_kicker_steps(monkeypatch, gate):
     monkeypatch.setattr(reconciler, "_handle_timeout",
                         lambda rid, sid, built, **kw: calls.append(("timeout", rid, sid, built, kw["ecs_client"])))
     monkeypatch.setattr(reconciler, "_advance",
-                        lambda rid, built, backend, label: calls.append(("advance", rid, built, label)))
+                        lambda rid, built, backend, label, **kw: calls.append(("advance", rid, built, label, kw)))
     return calls
 
 
@@ -1186,7 +1190,7 @@ def test_kicker_job_timeout_passes_the_gate_before_stopping_then_advances(monkey
     out = reconciler.kicker_handler({"run_id": "run-1", "timeout_scope": "a"}, None)
     assert out == {"ok": True, "runs": ["run-1"]}
     assert calls == [("gate", "run-1"), ("assemble", "run-1", "META"), ("timeout", "run-1", "a", "BUILT", "ECS"),
-                     ("advance", "run-1", "BUILT", "kicker")]
+                     ("advance", "run-1", "BUILT", "kicker", {"written_scopes": frozenset()})]
 
 
 @pytest.mark.parametrize("gate", [reconciler._Gate.SWEPT, reconciler._Gate.UNREADABLE])
@@ -1288,10 +1292,10 @@ def test_advance_without_the_defensive_scan_only_for_the_deadline_timer(monkeypa
                                               (_cr.TickOutcome.COMMITTED, ["report", "sweep"], ["report", "sweep"]),
                                               (_cr.TickOutcome.ENDED, ["sweep"], ["sweep"])):
         calls = _stub_advance_host(monkeypatch, outcome)
-        reconciler._advance("run-1", _STUB_BUILT, _StubBackend(), "kicker")
+        reconciler._advance("run-1", _STUB_BUILT, _StubBackend(), "kicker", written_scopes=frozenset())
         assert calls == with_scan, outcome.name
         calls = _stub_advance_host(monkeypatch, outcome)
-        reconciler._advance("run-1", _STUB_BUILT, _StubBackend(), "kicker", defensive_scan=False)
+        reconciler._advance("run-1", _STUB_BUILT, _StubBackend(), "kicker", written_scopes=frozenset(), defensive_scan=False)
         assert calls == without_scan, outcome.name
 
 
@@ -1437,16 +1441,36 @@ def test_scan_overdue_timeouts_only_over_budget(timeout_built, tmp_path, monkeyp
     assert calls == []
 
 
-def _stub_advance_host(monkeypatch, outcome):
-    """把 `_advance` 的外部动作换成记录：tick 返回给定结果，记下报告生成、防御性超时扫与清扫的先后。"""
+class _HostCalls(list):
+    """`_stub_advance_host` 记下的各步先后；truncated 是每次停事件流截断的 job 的 task 时交给它的 job（scope，按交给它的次序）。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.truncated: list[list[str]] = []
+
+
+def _stub_advance_host(monkeypatch, outcome, truncated_running=()):
+    """把 `_advance` 的外部动作换成记录：tick 返回给定结果（事件流截断、仍在执行的 job 缺省为空），记下报告生成、停事件流截断的 job
+    的 task、防御性超时扫与清扫的先后。"""
     import gherkai_core.reconcile as _cr
 
-    calls: list[str] = []
-    monkeypatch.setattr(_cr, "tick", lambda *a, **kw: outcome)
+    calls = _HostCalls()
+    monkeypatch.setattr(_cr, "tick", lambda *a, **kw: _cr.TickResult(outcome, tuple(truncated_running)))
     monkeypatch.setattr(_cr, "write_report_from_record", lambda *a, **kw: calls.append("report"))
+
+    def stop_truncated(run_id, targets, built, backend, **kw):
+        calls.append("stop-truncated")
+        calls.truncated.append([js.scope_id for js in targets])
+
+    monkeypatch.setattr(reconciler, "_stop_truncated", stop_truncated)
     monkeypatch.setattr(reconciler, "_scan_overdue_timeouts", lambda rid, built, **kw: calls.append("scan"))
     monkeypatch.setattr(reconciler, "_sweep", lambda rid, backend: calls.append("sweep"))
     return calls
+
+
+def _running(*sids: str) -> tuple:
+    """推进步骤交回的事件流截断、仍在执行的 job：运行态里在 `_CLAIMED` 被认领的那几份。"""
+    return tuple(JobState(sid, Status.RUNNING, claimed_at=_CLAIMED) for sid in sids)
 
 
 class _StateStub:
@@ -1470,7 +1494,7 @@ def test_advance_branches_on_tick_outcome(monkeypatch):
     assert {outcome for outcome, _ in cases} == set(_cr.TickOutcome)  # 每一种结果都有一条
     for outcome, expected in cases:
         calls = _stub_advance_host(monkeypatch, outcome)
-        reconciler._advance("run-1", _STUB_BUILT, _StubBackend(), "reconciler")
+        reconciler._advance("run-1", _STUB_BUILT, _StubBackend(), "reconciler", written_scopes=frozenset({"a"}))
         assert calls == expected, outcome.name
 
 
@@ -1488,14 +1512,14 @@ def test_advance_writes_the_report_from_the_record_when_its_tick_commits(monkeyp
     meta = RunMeta(run_id="run-1", created_at="t0", jobs=(), deadline_at="2999-01-01T00:00:00+00:00")
     run_store = _StateStub()
     reports: list = []
-    monkeypatch.setattr(_cr, "tick", lambda *a, **kw: _cr.TickOutcome.COMMITTED)
+    monkeypatch.setattr(_cr, "tick", lambda *a, **kw: _cr.TickResult(_cr.TickOutcome.COMMITTED, ()))
     monkeypatch.setattr(_cr, "write_report_from_record",
                         lambda *a, **kw: reports.append(real_signature.bind(*a, **kw).arguments))
     monkeypatch.setattr(reconciler, "_scan_overdue_timeouts",
                         lambda rid, built, **kw: pytest.fail("这一方使 run 成为终态时不做防御性超时扫"))
     monkeypatch.setattr(reconciler, "_sweep", lambda rid, backend: None)
     built = reconciler._Assembled(meta, "LOG", run_store, "LAUNCHER", 1, "RSTORE", "PSTORE")
-    reconciler._advance("run-1", built, _StubBackend(), "reconciler")
+    reconciler._advance("run-1", built, _StubBackend(), "reconciler", written_scopes=frozenset())
     [arguments] = reports
     assert set(arguments) == {"meta", "run_store", "result_store", "report_store", "created_at"}
     assert arguments["meta"] is meta and arguments["run_store"] is run_store
@@ -1514,7 +1538,7 @@ def test_advance_isolates_a_defensive_scan_failure(monkeypatch, capsys):
         raise RuntimeError("DescribeTable 超时")
 
     monkeypatch.setattr(reconciler, "_scan_overdue_timeouts", _boom)
-    reconciler._advance("run-1", _STUB_BUILT, _StubBackend(), "reconciler")
+    reconciler._advance("run-1", _STUB_BUILT, _StubBackend(), "reconciler", written_scopes=frozenset())
     out = capsys.readouterr().out
     assert "超时兜底检查未完成，这次不再重试，这个 run 之后再推进时会再检查：DescribeTable 超时" in out
     assert "稍后重试" not in out and calls == []
@@ -1528,7 +1552,7 @@ def test_advance_sweeps_when_the_defensive_scan_reads_the_run_as_over(monkeypatc
 
     calls = _stub_advance_host(monkeypatch, _cr.TickOutcome.CONTINUE)
     monkeypatch.setattr(reconciler, "_scan_overdue_timeouts", lambda rid, built, **kw: calls.append("scan") or True)
-    reconciler._advance("run-1", _STUB_BUILT, _StubBackend(), "reconciler")
+    reconciler._advance("run-1", _STUB_BUILT, _StubBackend(), "reconciler", written_scopes=frozenset())
     assert calls == ["scan", "sweep"]
 
     def _boom(run_id, backend):
@@ -1536,7 +1560,7 @@ def test_advance_sweeps_when_the_defensive_scan_reads_the_run_as_over(monkeypatc
 
     monkeypatch.setattr(reconciler, "_sweep", _boom)
     with pytest.raises(RuntimeError, match="StopTask 被拒"):
-        reconciler._advance("run-1", _STUB_BUILT, _StubBackend(), "reconciler")
+        reconciler._advance("run-1", _STUB_BUILT, _StubBackend(), "reconciler", written_scopes=frozenset())
 
 
 @pytest.mark.parametrize("outcome", ["COMMITTED", "ENDED"])
@@ -1551,7 +1575,57 @@ def test_advance_raises_a_sweep_failure(monkeypatch, outcome):
 
     monkeypatch.setattr(reconciler, "_sweep", _boom)
     with pytest.raises(RuntimeError, match="StopTask 被拒"):
-        reconciler._advance("run-1", _STUB_BUILT, _StubBackend(), "reconciler")
+        reconciler._advance("run-1", _STUB_BUILT, _StubBackend(), "reconciler", written_scopes=frozenset())
+
+
+def test_advance_stops_the_truncated_jobs_written_in_this_batch_before_the_scan(monkeypatch):
+    """继续推进时先停事件流截断的 job 的 task、再做防御性超时扫（ADR 0034 机制二「事件流截断」小节「云端停掉被截断的 job 的 task」条）：
+    停的是推进步骤这一遍交回的那些里键在这一批流记录之中的，次序随交回的；交回了而这一批没有写到的只投影、不为它列 task。期限那一次
+    （写入的 scope 为空、不做防御扫）什么都不做。"""
+    import gherkai_core.reconcile as _cr
+
+    calls = _stub_advance_host(monkeypatch, _cr.TickOutcome.CONTINUE, _running("a", "b", "c"))
+    reconciler._advance("run-1", _STUB_BUILT, _StubBackend(), "reconciler", written_scopes=frozenset({"c", "a", "x"}))
+    assert calls == ["stop-truncated", "scan"] and calls.truncated == [["a", "c"]]
+
+    for written in (frozenset({"b"}), frozenset()):
+        calls = _stub_advance_host(monkeypatch, _cr.TickOutcome.CONTINUE, _running("a"))
+        reconciler._advance("run-1", _STUB_BUILT, _StubBackend(), "reconciler", written_scopes=written)
+        assert calls == ["scan"], written
+
+    calls = _stub_advance_host(monkeypatch, _cr.TickOutcome.CONTINUE, _running("a"))
+    reconciler._advance("run-1", _STUB_BUILT, _StubBackend(), "kicker", written_scopes=frozenset(), defensive_scan=False)
+    assert calls == []
+
+
+@pytest.mark.parametrize("outcome, expected", [("COMMITTED", ["report", "sweep"]), ("ENDED", ["sweep"])])
+def test_advance_does_not_stop_single_truncated_jobs_once_the_run_is_over(monkeypatch, outcome, expected):
+    """推进步骤返回 run 已结束或这一方使它结束时走各自既有的收尾（报告与清扫，或只清扫），不为单个 job 停 task：哪怕交回了事件流截断的
+    job、这一批也写到了它，余下的 task 由清扫停掉（ADR 0034 机制二「事件流截断」小节「云端停掉被截断的 job 的 task」条）。"""
+    import gherkai_core.reconcile as _cr
+
+    calls = _stub_advance_host(monkeypatch, _cr.TickOutcome[outcome], _running("a"))
+    reconciler._advance("run-1", _STUB_BUILT, _StubBackend(), "reconciler", written_scopes=frozenset({"a"}))
+    assert calls == expected and calls.truncated == []
+
+
+def test_advance_isolates_a_failure_to_stop_the_truncated_jobs(monkeypatch, capsys):
+    """停事件流截断的 job 的 task 失败时隔离在这次调用之内、只记一行日志（ADR 0054 决策九第 2 条「失败与批的隔离」）：`_advance` 照常
+    返回、不让这一批流记录重试，防御扫照常做。日志照实说这一次不再重试、之后怎样再停，不说「稍后重试」。"""
+    import gherkai_core.reconcile as _cr
+
+    calls = _stub_advance_host(monkeypatch, _cr.TickOutcome.CONTINUE, _running("a"))
+
+    def _boom(run_id, targets, built, backend, **kw):
+        calls.append("stop-truncated")
+        raise RuntimeError("ListTasks 被限流")
+
+    monkeypatch.setattr(reconciler, "_stop_truncated", _boom)
+    reconciler._advance("run-1", _STUB_BUILT, _StubBackend(), "reconciler", written_scopes=frozenset({"a"}))
+    assert calls == ["stop-truncated", "scan"]
+    out = capsys.readouterr().out
+    assert out.count("事件流截断的 job 没有全部停下，这次不再重试") == 1 and "ListTasks 被限流" in out
+    assert "稍后重试" not in out
 
 
 def test_sweep_pages_through_every_running_task_of_the_run_and_can_repeat():
@@ -3118,10 +3192,10 @@ def test_a_run_the_user_side_settles_after_the_gate_is_swept_by_the_call_that_re
         real_tick = _cr.tick
 
         def tick_then_the_user_side_settles(*a, **kw):
-            outcome = real_tick(*a, **kw)
-            assert outcome is _cr.TickOutcome.CONTINUE, "前提：推进步骤返回继续推进"
+            result = real_tick(*a, **kw)
+            assert result.outcome is _cr.TickOutcome.CONTINUE, "前提：推进步骤返回继续推进"
             the_user_side_settles()
-            return outcome
+            return result
 
         monkeypatch.setattr(_cr, "tick", tick_then_the_user_side_settles)
     else:
@@ -3642,9 +3716,10 @@ def test_kicker_uses_definition_worker_task_defs(cloud_env):
 
 def test_run_ids_scope_id_containing_hash_is_split_from_the_left():
     """scope_id 是 @scope 的用户文本、可含 #；run_id 由 compose 生成不含 # → 必须从左切，否则该 run 的整条
-    events Stream 会被抽成错的 run_id、reconciler 静默 no-op（主推进链断）。"""
-    records = [_stream_record("20260909T000000Z-a3f9c1#checkout#step-2")]
-    assert reconciler._run_ids_from_stream(records) == {"20260909T000000Z-a3f9c1"}
+    events Stream 会被抽成错的 run_id、reconciler 静默 no-op（主推进链断）。# 之后的整段都是 scope：推进之后按它找事件流截断的 job，
+    切错了就停不到它。"""
+    records = [_stream_record("20260909T000000Z-a3f9c1#checkout#step-2"), _stream_record("20260909T000000Z-a3f9c1#a")]
+    assert reconciler._written_scopes_from_stream(records) == {"20260909T000000Z-a3f9c1": frozenset({"checkout#step-2", "a"})}
 
 
 def test_handle_timeout_leaves_a_stopping_task_to_the_observer(timeout_built, tmp_path, monkeypatch):
@@ -4918,3 +4993,422 @@ def test_the_overdue_timer_of_an_unreadable_run_waits_for_the_time_in_its_head_b
 
     assert clock.slept == [10.0, reconciler._TIE_WAIT_S] and during == [[], []]
     _assert_swept_once(fake_ecs, stopped=["arn:task/1"])
+
+
+# ---------- 停掉事件流截断的 job 的 task（ADR 0034 机制二「事件流截断」小节「云端停掉被截断的 job 的 task」条）----------
+# 直接调 `_stop_truncated` 的几条注入时钟，照出截止时刻的比较与列 task 的方式；其余经 handler 在 moto 上执行真的推进步骤与读端（坏条目
+# 的事件体不是 JSON、条目形态合规），截止之前与之后按真实墙钟定认领时刻。StopTask 的停止原因在 STOPPED 事件里原样带回、几次停止请求
+# 重叠时 ECS 留下哪一个，是替身照不出的真实行为（同一条的实测项）。
+
+_FAR_DEADLINE = "2999-01-01T00:00:00+00:00"
+
+
+def _started(sid: str) -> str:
+    return f'{{"type":"scope_started","scopeId":"{sid}","sessionId":"s"}}'
+
+
+def _write_entries(cloud_env, run_id: str, scope_id: str, *bodies: str) -> None:
+    """worker 按原始形态写下的条目：seq 从 1 起，过期时刻是写入时刻加 7 天，与两个 worker 写的同一形态。"""
+    import time
+
+    from gherkai_core.adapters.fargate_engine import events_pk
+
+    expires_at = str(int(time.time()) + 7 * 24 * 3600)
+    for seq, body in enumerate(bodies, start=1):
+        cloud_env["events_client"].put_item(TableName=_EVENTS_TABLE, Item={
+            "pk": {"S": events_pk(run_id, scope_id)}, "seq": {"N": str(seq)}, "body": {"S": body},
+            "expires_at": {"N": expires_at}})
+
+
+def _seed_truncated_run(cloud_env, *, claimed_at: str, truncated=("a",), running=(), pending=(), run_id="run-1",
+                        deadline_at: str = _FAR_DEADLINE) -> DynamoDBRunStore:
+    """一个 run：truncated 与 running 里的 job 在 claimed_at 被认领，前者各写一条开始事件与一条事件体不是 JSON 的条目（读端在 seq 2
+    截断），后者只写开始事件；pending 里的还没有启动。"""
+    store = _seed_run(cloud_env["runs"], run_id=run_id, deadline_at=deadline_at,
+                      scopes=tuple(truncated) + tuple(running) + tuple(pending))
+    for sid in (*truncated, *running):
+        assert store.try_claim_job(run_id, sid, claimed_at=claimed_at) is True
+    for sid in truncated:
+        _write_entries(cloud_env, run_id, sid, _started(sid), "not json")
+    for sid in running:
+        _write_entries(cloud_env, run_id, sid, _started(sid))
+    return store
+
+
+def _events_log(cloud_env, *scopes: str):
+    from gherkai_core.adapters.event_log import DdbEventLog
+
+    return DdbEventLog(cloud_env["events_client"], _EVENTS_TABLE, "run-1", list(scopes))
+
+
+def _named_detail(state, scope_id: str) -> dict:
+    """运行态里这个 job 点名的那一份判定明细（键只由标识构成）。"""
+    import boto3
+
+    key = f"reports/run-1/jobs/{state.jobs[scope_id].result_id}.json"
+    return json.loads(boto3.client("s3", region_name="us-east-1").get_object(Bucket=_BUCKET, Key=key)["Body"].read())
+
+
+def test_a_truncated_job_is_stopped_as_truncated_up_to_its_cutoff_and_as_timed_out_after_it(timeout_built, tmp_path,
+                                                                                            monkeypatch):
+    """按本 Lambda 的时钟对照截止时刻（认领 10:00:00 加预算 300 秒，10:05:00）：读到的时刻恰好等于截止时刻时还没有过（「已过」是严格晚于，
+    与共用的等待同一个判法），按截断停，停止原因不带超时哨兵；晚 1 微秒即按超时停，停止原因与 job 到点停止相同。认领时刻读不出（不带
+    时区）时截止时刻算不出，按已到处理、按超时停。"""
+    import types
+
+    monkeypatch.setenv("CLUSTER", "test-cluster")
+    built = reconciler._Assembled(*timeout_built(tmp_path))
+    cases = [("2026-11-08T10:05:00+00:00", _CLAIMED, reconciler._TRUNCATED_STOP_REASON),
+             ("2026-11-08T10:05:00.000001+00:00", _CLAIMED, f"{reconciler.TIMEOUT_STOP_SENTINEL}: scope exceeded 300s budget"),
+             ("2026-11-08T10:01:00+00:00", "2026-11-08T10:00:00", f"{reconciler.TIMEOUT_STOP_SENTINEL}: scope reached its time limit")]
+    for now, claimed_at, reason in cases:
+        ecs = _FakeEcs(task_arns=["arn:task/a"])
+        backend = types.SimpleNamespace(ecs=ecs, cluster="test-cluster")
+        reconciler._stop_truncated("run-1", [JobState("a", Status.RUNNING, claimed_at=claimed_at)], built, backend,
+                                   now_fn=lambda now=now: _dt.datetime.fromisoformat(now))
+        assert [(c["task"], c["reason"]) for c in ecs.stopped] == [("arn:task/a", reason)], now
+    assert built.event_log.has_exit("a") is False  # 三次都是在执行的 task：只发 StopTask，不写退出记录
+
+
+def test_a_truncated_job_whose_task_is_not_listed_gets_an_exit_record_only_after_its_cutoff(timeout_built, tmp_path,
+                                                                                            monkeypatch, capsys):
+    """两个列表都找不到 task：截止之前什么也不写（多半是刚启动的 task 还列不出，补写会提前结束 job、空出名额），只记一行日志；截止之后
+    按超时停的那一支补写判为超时的未知退出，与 job 到点停止相同。"""
+    import types
+
+    monkeypatch.setenv("CLUSTER", "test-cluster")
+    target = [JobState("a", Status.RUNNING, claimed_at=_CLAIMED)]
+    before = reconciler._Assembled(*timeout_built(tmp_path / "before"))
+    reconciler._stop_truncated("run-1", target, before, types.SimpleNamespace(ecs=_FakeEcs(), cluster="test-cluster"),
+                               now_fn=lambda: _dt.datetime(2026, 11, 8, 10, 1, tzinfo=_dt.timezone.utc))
+    assert before.event_log.has_exit("a") is False
+    assert "运行中与已停止的 task 里都找不到它；截止时刻未到，这次什么也不写" in capsys.readouterr().out
+
+    after = reconciler._Assembled(*timeout_built(tmp_path / "after"))
+    reconciler._stop_truncated("run-1", target, after, types.SimpleNamespace(ecs=_FakeEcs(), cluster="test-cluster"),
+                               now_fn=lambda: _dt.datetime(2026, 11, 8, 10, 6, tzinfo=_dt.timezone.utc))
+    [exit_rec] = [r.exited for r in after.event_log.records() if r.kind == "exit"]
+    assert (exit_rec.exit_code, exit_rec.timed_out, exit_rec.exited_at) == (None, True, None)
+
+
+def _meta_with_budgets(**budgets: float) -> RunMeta:
+    """一个 run 的运行定义：每个关键字参数是一个 job，参数名是它的 scope 标识，参数值是它的预算（秒），次序与参数的次序相同；运行期限远在
+    任何时刻之后。"""
+    jobs = tuple(Job(scope_id=sid, scope_name=sid, engine="novaact", timeout_s=budget,
+                     scenarios=(Scenario(id=f"{sid}:1", name="s", steps=(Step(0, "Given", "x"),)),))
+                 for sid, budget in budgets.items())
+    return RunMeta(run_id="run-1", created_at="t0", jobs=jobs, deadline_at=_FAR_DEADLINE)
+
+
+class _ExitWrites:
+    """停止分支写退出记录的两个入口的记录器：writes 依次记下每次调用的方法名、scope 与退出码。"""
+
+    def __init__(self) -> None:
+        self.writes: list[tuple] = []
+
+    def record_exit(self, scope_id, exit_code, **kw):
+        self.writes.append(("record_exit", scope_id, exit_code))
+
+    def record_timed_out_if_absent(self, scope_id):
+        self.writes.append(("record_timed_out_if_absent", scope_id))
+        return True
+
+
+def test_stopping_truncated_jobs_lists_the_tasks_once_and_isolates_each_job(monkeypatch, capsys):
+    """几个事件流截断的 job 只列一次 task（运行中与已停止的各翻一遍），按 SCOPE_ID 找各自的那一个，要找的都找到即不再描述其余的批。逐个
+    job 隔离：一个的 StopTask 失败时另一个照常停下，全部试过之后抛出第一个失败（由调用方隔离、只记日志）。"""
+    import types
+
+    built = reconciler._Assembled(_meta_with_budgets(a=300.0, b=300.0), None, None, None, 1, None, None)
+    targets = [JobState(sid, Status.RUNNING, claimed_at=_CLAIMED) for sid in ("a", "b")]
+    early = lambda: _dt.datetime(2026, 11, 8, 10, 1, tzinfo=_dt.timezone.utc)  # noqa: E731
+
+    ecs = _FakeEcs(tasks=[{"arn": "arn:task/a", "scope_id": "a"}, {"arn": "arn:task/b", "scope_id": "b"}]
+                   + _stopped_filler(150))
+    reconciler._stop_truncated("run-1", targets, built, types.SimpleNamespace(ecs=ecs, cluster="c"), now_fn=early)
+    assert [c["desiredStatus"] for c in ecs.listed[:1]] == ["RUNNING"] and {c["desiredStatus"] for c in ecs.listed} == {
+        "RUNNING", "STOPPED"}
+    assert len(ecs.described) == 1  # 两个运行中的 task 在第一批里，不再描述已停止的那一百多个
+    assert [(c["task"], c["reason"]) for c in ecs.stopped] == [("arn:task/a", reconciler._TRUNCATED_STOP_REASON),
+                                                               ("arn:task/b", reconciler._TRUNCATED_STOP_REASON)]
+
+    ecs = _FakeEcs(tasks=[{"arn": "arn:task/a", "scope_id": "a"}, {"arn": "arn:task/b", "scope_id": "b"}])
+    real_stop = ecs.stop_task
+
+    def stop_task(**kw):
+        if kw["task"] == "arn:task/a":
+            raise RuntimeError("StopTask 被限流")
+        return real_stop(**kw)
+
+    ecs.stop_task = stop_task
+    with pytest.raises(RuntimeError, match="StopTask 被限流"):
+        reconciler._stop_truncated("run-1", targets, built, types.SimpleNamespace(ecs=ecs, cluster="c"), now_fn=early)
+    assert [c["task"] for c in ecs.stopped] == ["arn:task/b"]
+    assert "有 1 个事件流截断的 job 没有停下：a" in capsys.readouterr().out
+
+
+def test_each_truncated_job_is_held_against_its_own_cutoff():
+    """截止时刻按每个 job 自己的预算重算：a 的预算 300 秒、b 的 60 秒，都在 10:00:00 认领，Lambda 的时钟在 10:01:40，落在两者的截止时刻
+    之间。a 未过，按截断停，停止原因不带超时哨兵；b 已过，按超时停，停止原因是按 b 自己的预算写的那一句。两个 task 都在执行：只发
+    StopTask，不写退出记录。"""
+    import types
+
+    log = _ExitWrites()
+    built = reconciler._Assembled(_meta_with_budgets(a=300.0, b=60.0), log, None, None, 2, None, None)
+    targets = [JobState(sid, Status.RUNNING, claimed_at=_CLAIMED) for sid in ("a", "b")]
+    ecs = _FakeEcs(tasks=[{"arn": "arn:task/a", "scope_id": "a"}, {"arn": "arn:task/b", "scope_id": "b"}])
+
+    reconciler._stop_truncated("run-1", targets, built, types.SimpleNamespace(ecs=ecs, cluster="c"),
+                               now_fn=lambda: _dt.datetime(2026, 11, 8, 10, 1, 40, tzinfo=_dt.timezone.utc))
+
+    assert [(c["task"], c["reason"]) for c in ecs.stopped] == [
+        ("arn:task/a", reconciler._TRUNCATED_STOP_REASON),
+        ("arn:task/b", f"{reconciler.TIMEOUT_STOP_SENTINEL}: scope exceeded 60s budget")]
+    assert log.writes == []
+
+
+def test_a_truncated_job_with_several_tasks_is_stopped_through_the_one_listed_first():
+    """同一个 scope 有几个 task 时取先列出的（运行中的在前，与 job 到点停止相同）：a 有一个在执行的 task，已停止的列表里还有它的一个已
+    停止、没有退出记录的旧 task；b 的 task 两类都列不出，要找的一直找不全，a 的旧 task 也被描述到。a 按截断停掉在执行的那个，不按旧 task
+    写退出记录；b 截止时刻未到，什么也不写。"""
+    import types
+
+    log = _ExitWrites()
+    built = reconciler._Assembled(_meta_with_budgets(a=300.0, b=300.0), log, None, None, 2, None, None)
+    targets = [JobState(sid, Status.RUNNING, claimed_at=_CLAIMED) for sid in ("a", "b")]
+    ecs = _FakeEcs(tasks=[{"arn": "arn:task/a", "scope_id": "a"},
+                          {"arn": "arn:task/a-old", "scope_id": "a", "lastStatus": "STOPPED", "desiredStatus": "STOPPED",
+                           "exitCode": 1}])
+
+    reconciler._stop_truncated("run-1", targets, built, types.SimpleNamespace(ecs=ecs, cluster="c"),
+                               now_fn=lambda: _dt.datetime(2026, 11, 8, 10, 1, tzinfo=_dt.timezone.utc))
+
+    assert ecs.described == [["arn:task/a", "arn:task/a-old"]], "前提：旧 task 也被描述到"
+    assert [(c["task"], c["reason"]) for c in ecs.stopped] == [("arn:task/a", reconciler._TRUNCATED_STOP_REASON)]
+    assert log.writes == []
+
+
+def test_a_truncated_job_before_its_cutoff_is_stopped_through_the_handler_and_judged_by_the_truncation(cloud_env, fake_ecs,
+                                                                                                      _advancer_calls):
+    """截止之前：坏条目所在 scope 的流记录带起的推进停掉这个 job 的 task，停止原因是不带超时哨兵的那一句（不超过 1024 个字符）；退出记录
+    到达之前它仍在执行、占着并发名额。STOPPED 事件原样带回这一句，观察者不记超时；退出键上的写带起的下一次推进把它写成 error
+    （worker 异常，说明以截断的那一句开头），不再停 task。授权清单覆盖这一路发出的每一次调用（autouse 的核对）。"""
+    store = _seed_truncated_run(cloud_env, claimed_at=_iso_ago(10))
+    fake_ecs.add("arn:task/a", scope_id="a")
+
+    assert reconciler.handler({"Records": [_stream_record("run-1#a")]}, None) == {"ok": True, "runs": ["run-1"]}
+
+    [stop] = fake_ecs.stopped
+    assert (stop["task"], stop["reason"]) == ("arn:task/a", reconciler._TRUNCATED_STOP_REASON)
+    assert reconciler.TIMEOUT_STOP_SENTINEL not in stop["reason"] and len(stop["reason"]) <= 1024
+    assert store.load_run_state("run-1").jobs["a"].status == Status.RUNNING
+    observed = exit_observer.handler({"detail": dict(_stopped_detail("run-1", "a", 143), stoppedReason=stop["reason"])}, None)
+    assert (observed["exit_code"], observed["timed_out"]) == (143, False)
+
+    assert reconciler.handler({"Records": [_stream_record("run-1#a")]}, None) == {"ok": True, "runs": ["run-1"]}
+
+    state = store.load_run_state("run-1")
+    assert (state.status, state.jobs["a"].status) == (Status.ERROR, Status.ERROR)
+    jr = _named_detail(state, "a")
+    assert jr["error_type"] == "engine_error" and jr["message"].startswith("worker 异常：事件行不是 JSON")
+    assert len(fake_ecs.stopped) == 1
+    assert _uncovered(_advancer_calls) == []
+
+
+@pytest.mark.parametrize("claimed_at, reason", [
+    pytest.param(lambda: _iso_ago(310), f"{reconciler.TIMEOUT_STOP_SENTINEL}: scope exceeded 300s budget", id="past-the-cutoff"),
+    pytest.param(lambda: "2026-11-08T10:00:00", f"{reconciler.TIMEOUT_STOP_SENTINEL}: scope reached its time limit",
+                 id="claim-time-unreadable"),
+])
+def test_a_truncated_job_past_its_cutoff_is_stopped_as_a_timeout_through_the_handler(cloud_env, fake_ecs, capsys, claimed_at,
+                                                                                     reason):
+    """截止之后（这里过了 10 秒，不到防御扫的余量），或认领时刻读不出、截止时刻算不出：按超时停，停止原因与 job 到点停止相同、以超时
+    哨兵开头，STOPPED 事件带回之后观察者记超时。截止之后的那个 job 在下一次推进里写成 error、`timeout`，说明里仍带截断的那一句。"""
+    store = _seed_truncated_run(cloud_env, claimed_at=claimed_at())
+    fake_ecs.add("arn:task/a", scope_id="a")
+
+    reconciler.handler({"Records": [_stream_record("run-1#a")]}, None)
+
+    assert [(c["task"], c["reason"]) for c in fake_ecs.stopped] == [("arn:task/a", reason)]
+    assert "按超时停止" in capsys.readouterr().out
+    observed = exit_observer.handler({"detail": dict(_stopped_detail("run-1", "a", 143), stoppedReason=reason)}, None)
+    assert observed["timed_out"] is True
+    reconciler.handler({"Records": [_stream_record("run-1#a")]}, None)
+    state = store.load_run_state("run-1")
+    if reason.endswith("budget"):
+        jr = _named_detail(state, "a")
+        assert (state.jobs["a"].status, jr["error_type"]) == (Status.ERROR, "timeout")
+        assert "worker 异常：事件行不是 JSON" in jr["message"]
+    else:
+        assert state.jobs["a"].status == Status.RUNNING  # 认领时刻读不出的 job 写不了终态，停止原因的取法不决定判定
+
+
+@pytest.mark.parametrize("task, claimed_ago, expected_exit", [
+    pytest.param({"desired": "STOPPED", "last": "DEPROVISIONING"}, 10, None, id="stopping"),
+    pytest.param({"desired": "STOPPED", "last": "STOPPED", "exitCode": 0, "stoppedReason": "Essential container in task exited"},
+                 10, (0, False), id="stopped-without-an-exit-record"),
+    pytest.param(None, 10, None, id="not-listed-before-the-cutoff"),
+    pytest.param(None, 310, (None, True), id="not-listed-past-the-cutoff"),
+])
+def test_a_truncated_job_reuses_the_stop_branch_through_the_handler(cloud_env, fake_ecs, task, claimed_ago, expected_exit):
+    """按截断停复用 job 到点停止的那一条停止分支：正在停止的不动；已停止而没有退出记录的按 task 对象写下退出记录（与观察者同一算法）；
+    两个列表都找不到时截止之前什么也不写，截止之后（按超时停）补写判为超时的未知退出。这几种都不发 StopTask。"""
+    _seed_truncated_run(cloud_env, claimed_at=_iso_ago(claimed_ago))
+    if task is not None:
+        fake_ecs.add("arn:task/a", scope_id="a", **task)
+
+    assert reconciler.handler({"Records": [_stream_record("run-1#a")]}, None) == {"ok": True, "runs": ["run-1"]}
+
+    assert fake_ecs.stopped == []
+    assert [c["desiredStatus"] for c in fake_ecs.listed] == ["RUNNING", "STOPPED"]
+    exits = [(r.exited.exit_code, r.exited.timed_out) for r in _events_log(cloud_env, "a").records() if r.kind == "exit"]
+    assert exits == ([] if expected_exit is None else [expected_exit])
+
+
+def test_only_the_truncated_jobs_written_in_the_batch_have_their_tasks_listed(cloud_env, fake_ecs):
+    """别的 job 的事件带起的推进只投影、不为事件流截断的 job 列 task：只带 b 的一批不调 ECS（b 没有截断、没有过截止时刻）；带 a 的一批才停 a。"""
+    _seed_truncated_run(cloud_env, claimed_at=_iso_ago(10), running=("b",))
+    fake_ecs.add("arn:task/a", scope_id="a")
+    fake_ecs.add("arn:task/b", scope_id="b")
+
+    assert reconciler.handler({"Records": [_stream_record("run-1#b")]}, None) == {"ok": True, "runs": ["run-1"]}
+    assert fake_ecs.listed == [] and fake_ecs.stopped == []
+
+    assert reconciler.handler({"Records": [_stream_record("run-1#b"), _stream_record("run-1#a")]}, None)["ok"] is True
+    assert [(c["task"], c["reason"]) for c in fake_ecs.stopped] == [("arn:task/a", reconciler._TRUNCATED_STOP_REASON)]
+
+
+_KICKER_PATHS = {
+    "state-insert": lambda: reconciler.kicker_handler({"Records": [_runs_stream_record("run-1")]}, None),
+    "job-timeout": lambda: reconciler.kicker_handler({"run_id": "run-1", "timeout_scope": "b"}, None),
+    "deadline": lambda: reconciler.kicker_handler(_DEADLINE, None),
+}
+
+
+@pytest.mark.parametrize("entry", sorted(_KICKER_PATHS))
+def test_advances_the_kicker_brings_do_not_stop_truncated_jobs(cloud_env, fake_ecs, entry):
+    """kicker 带来的推进（STATE 条目的新建之后的首轮推进、job 到点停止的触发、期限那一次）不是 events 表的流记录带来的：只投影，不为事件
+    流截断的 job 列 task。a 截断、在执行，期限 30 秒之前已过（a 的截止时刻随之已过，但不到防御扫的余量）；b 还没有启动，它的到点停止
+    不动手。期限那一次照它自己的做法停下 a（以超时哨兵开头、整个 run 列一次 task），之后的推进不再为截断列 task。"""
+    _seed_truncated_run(cloud_env, claimed_at=_iso_ago(60), pending=("b",), deadline_at=_iso_ago(30))
+    fake_ecs.add("arn:task/a", scope_id="a")
+
+    assert _KICKER_PATHS[entry]()["ok"] is True
+
+    assert all(c["reason"] != reconciler._TRUNCATED_STOP_REASON for c in fake_ecs.stopped)
+    if entry == "deadline":
+        assert [c["desiredStatus"] for c in fake_ecs.listed] == ["RUNNING", "STOPPED"]
+        [stop] = fake_ecs.stopped
+        assert stop["task"] == "arn:task/a" and stop["reason"].startswith(reconciler.TIMEOUT_STOP_SENTINEL)
+    else:
+        assert fake_ecs.listed == [] and fake_ecs.stopped == []
+
+
+def test_a_failure_to_stop_one_truncated_job_does_not_fail_the_batch(cloud_env, fake_ecs, capsys, _advancer_calls):
+    """两个事件流截断的 job 里一个的 StopTask 失败：另一个照常停下，失败隔离在这次调用之内、只记日志，这一批流记录不重试（handler
+    不抛出）。替身实例上换掉的 `stop_task` 把停 b 的那次调用直接转交给记录包装，照常记下。"""
+    _seed_truncated_run(cloud_env, claimed_at=_iso_ago(10), truncated=("a", "b"))
+    fake_ecs.add("arn:task/a", scope_id="a")
+    fake_ecs.add("arn:task/b", scope_id="b")
+    real_stop = fake_ecs.stop_task
+
+    def stop_task(**kw):
+        if kw["task"] == "arn:task/a":
+            raise RuntimeError("StopTask 被限流")
+        return real_stop(**kw)
+
+    fake_ecs.stop_task = stop_task
+
+    assert reconciler.handler({"Records": [_stream_record("run-1#a"), _stream_record("run-1#b")]}, None) == {
+        "ok": True, "runs": ["run-1"]}
+
+    assert [c["task"] for c in fake_ecs.stopped] == ["arn:task/b"]
+    assert [c["desiredStatus"] for c in fake_ecs.listed] == ["RUNNING", "STOPPED"]
+    assert [c.params["task"] for c in _advancer_calls if c.operation == "StopTask"] == ["arn:task/b"]
+    out = capsys.readouterr().out
+    assert "事件流截断的 job 没有全部停下，这次不再重试" in out and "StopTask 被限流" in out
+
+
+def test_a_truncation_adds_only_ecs_calls_and_a_normal_run_lists_no_tasks(cloud_env, fake_ecs, _advancer_calls):
+    """不新增读写（ADR 0034 机制二「事件流截断」小节「云端停掉被截断的 job 的 task」条末）：同样的一批流记录，事件流截断的 run（run-1）与
+    正常的 run（run-2，第二条条目是一条正常的事件）各推进一次，DynamoDB 与 S3 的调用逐项相同，只有截断的那一次多出 ECS 调用；正常的 run
+    不发 ListTasks。两次发出的调用都在授权清单里。"""
+    claimed = _iso_ago(10)
+    _seed_truncated_run(cloud_env, claimed_at=claimed, run_id="run-1")
+    normal = _seed_run(cloud_env["runs"], run_id="run-2", deadline_at=_FAR_DEADLINE)
+    assert normal.try_claim_job("run-2", "a", claimed_at=claimed) is True
+    _write_entries(cloud_env, "run-2", "a", _started("a"), '{"type":"step_done","scenarioId":"a:1","stepIndex":0,"status":"passed"}')
+    fake_ecs.add("arn:task/run-1-a", scope_id="a", started_by="run-1")
+    fake_ecs.add("arn:task/run-2-a", scope_id="a", started_by="run-2")
+
+    calls = {}
+    for run_id in ("run-1", "run-2"):
+        start = len(_advancer_calls)
+        assert reconciler.handler({"Records": [_stream_record(f"{run_id}#a")]}, None) == {"ok": True, "runs": [run_id]}
+        calls[run_id] = _advancer_calls[start:]
+
+    def store_calls(run_calls):
+        return [(c.service, c.operation, c.params.get("TableName") or c.params.get("Bucket")) for c in run_calls
+                if c.service != "ecs"]
+
+    assert store_calls(calls["run-1"]) == store_calls(calls["run-2"])
+    assert [c.operation for c in calls["run-1"] if c.service == "ecs"] == ["ListTasks", "ListTasks", "DescribeTasks", "StopTask"]
+    assert [c.operation for c in calls["run-2"] if c.service == "ecs"] == []
+    assert [c["task"] for c in fake_ecs.stopped] == ["arn:task/run-1-a"]
+    assert _uncovered(_advancer_calls) == []
+
+
+def test_the_exit_observer_sends_only_a_put_item_through_its_low_level_client(cloud_env, monkeypatch):
+    """退出观察者经低层 client 写退出记录，只发 events 表上的 PutItem（它的执行角色只有这一项，ADR 0033「资源清单」10.）。"""
+    import botocore.client
+
+    seen: list[tuple[str, str, str | None]] = []
+    real_call = botocore.client.BaseClient._make_api_call
+
+    def _make_api_call(client, operation_name, api_params):
+        seen.append((client.meta.service_model.service_name, operation_name, api_params.get("TableName")))
+        return real_call(client, operation_name, api_params)
+
+    monkeypatch.setattr(botocore.client.BaseClient, "_make_api_call", _make_api_call)
+    out = exit_observer.handler({"detail": _stopped_detail("run-1", "a", 0)}, None)
+    assert out["ok"] is True
+    assert seen == [("dynamodb", "PutItem", _EVENTS_TABLE)]
+
+
+def test_a_run_ended_elsewhere_during_the_advance_is_only_swept(cloud_env, fake_ecs, monkeypatch):
+    """推进期间另一方先结束了 run（这里是用户一侧的处置，在推进步骤读完事件之后、终态写之前）：推进步骤交回了事件流截断、仍在执行的 a，
+    但结果是 run 已结束（这一方为 b 发出的终态写报告 run 已结束），宿主走既有的收尾，只清扫：列一次运行中的 task、以清扫那一句停掉，
+    不为单个 job 停 task。"""
+    import gherkai_core.reconcile as _cr
+    from gherkai_core.adapters.event_log import DdbEventLog
+    from gherkai_runtime import compose, settle
+
+    store = _seed_truncated_run(cloud_env, claimed_at=_iso_ago(10), running=("b",), deadline_at=_iso_ago(400))
+    _write_entries(cloud_env, "run-1", "b", _started("b"), '{"type":"scenario_done","scenarioId":"b:1","status":"passed"}',
+                   '{"type":"scope_done","scopeId":"b"}')
+    _events_log(cloud_env, "b").record_exit("b", 0)
+    fake_ecs.add("arn:task/a", scope_id="a")
+    settled: list = []
+    real_records = DdbEventLog.records
+
+    def records_then_the_user_side_settles(self):
+        recs = real_records(self)
+        if not settled:
+            settled.append(settle.settle_run(reconciler._backend().settle_target, "run-1", clock=compose.now, dry_run=False))
+        return recs
+
+    monkeypatch.setattr(DdbEventLog, "records", records_then_the_user_side_settles)
+    results: list = []
+    real_tick = _cr.tick
+    monkeypatch.setattr(_cr, "tick", lambda *a, **kw: results.append(real_tick(*a, **kw)) or results[-1])
+
+    assert reconciler.handler({"Records": [_stream_record("run-1#a"), _stream_record("run-1#b")]}, None) == {
+        "ok": True, "runs": ["run-1"]}
+
+    [result] = results
+    assert result.outcome is _cr.TickOutcome.ENDED and [js.scope_id for js in result.truncated_running] == ["a"]
+    [done] = settled
+    assert done.outcome is settle.Outcome.SETTLED
+    _assert_swept_once(fake_ecs, stopped=["arn:task/a"])
+    assert fake_ecs.stopped[0]["reason"] == reconciler._SWEEP_STOP_REASON
+    assert store.load_run_state("run-1").status == Status.ABORTED
