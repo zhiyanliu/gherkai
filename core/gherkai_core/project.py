@@ -397,12 +397,13 @@ def _sorted_events(recs: list[EventRecord]) -> list[EventRecord]:
                   key=lambda r: (r.seq if r.seq is not None else 0))
 
 
-def _scope_truncation(recs: Iterable[EventRecord]) -> str | None:
+def scope_truncation(recs: Iterable[EventRecord]) -> str | None:
     """一个 scope 的事件流截断的原因，没有截断时为 None（ADR 0034 机制二「事件流截断」小节「截断的事实源」条）。
 
     两种来源：本机退出记录里的「事件流截断」一项（`TaskExited.truncation`，在现场记下的），与存储的读端交出的截断记录（kind=
     'truncated'：云端的坏条目，或本机库里按当前的核对读不回的一行）。两者同时出现只出自被改动过的本机库，取退出记录里的那一份，
-    不另设分支。投影（`_reduce_scope`）与补取（`recover_from_events`）共用这一处，两边认的是同一个截断。"""
+    不另设分支。投影（`_reduce_scope`）与补取（`recover_from_events`）共用这一处，两边认的是同一个截断。它只看记录本身、不经归约：
+    explain 在一个 job 的归约意外出错时直接用它从同一份记录取截断，这一事实不随归约失败丢掉（ADR 0042 决策四「数据来源」段）。"""
     recs = list(recs)
     for r in recs:
         if r.kind == "exit" and r.exited is not None and r.exited.truncation is not None:
@@ -448,7 +449,7 @@ def recover_from_events(job: Job, records: list[EventRecord], *, recorded: "set[
     `recorded`（判定真值里已有的 scenario_id）里」的 scenario 按 definition 顺序给出：既含没有 scenario_done 的未完成 scenario，
     也含事件流里有 scenario_done、判定真值却没写进去的 scenario（同步 run 在归约前退出，如进度输出遇到管道断开、收尾排空超时）——
     判据只能是判定真值有没有，不能是事件流里有没有 scenario_done。同一次归约得出的会话记录一并交出，调用方只对没有判定明细的 job
-    采用它（有明细的 job 的会话记录在明细里）。事件流截断由投影同一处认出（`_scope_truncation`），退出记录与截断记录不进归约。
+    采用它（有明细的 job 的会话记录在明细里）。事件流截断由投影同一处认出（`scope_truncation`），退出记录与截断记录不进归约。
     不写任何 store、不调终结函数、不改判定。
     """
     result = JobResult(job=job, status=Status.PENDING)
@@ -469,7 +470,7 @@ def recover_from_events(job: Job, records: list[EventRecord], *, recorded: "set[
         if not steps:
             continue
         out.append(RecoveredScenario(scenario_id=sc.id, status=scenario_status.get(sc.id), steps=steps))
-    return RecoveredScope(scenarios=out, sessions=result.sessions, truncation=_scope_truncation(records))
+    return RecoveredScope(scenarios=out, sessions=result.sessions, truncation=scope_truncation(records))
 
 
 def _reduce_scope(job: Job, recs: list[EventRecord], *, timeout_cause: TimeoutCause,
@@ -482,7 +483,7 @@ def _reduce_scope(job: Job, recs: list[EventRecord], *, timeout_cause: TimeoutCa
     或它的退出时刻严格晚于 cutoff_at，都按超时交给终结函数（内容完整的不改判由终结函数保证），与前台终结之前对内容不完整的 job 再查
     一次截止时刻是同一个判断；没有退出时刻的退出记录只看超时标志。cutoff_at 为 None 只来自每轮的无状态投影读不出认领时刻的 job，
     那时同样只看超时标志。timeout_cause 决定按超时交来的 job 走终结函数的预算一行还是期限一行（error 加 timeout，或 aborted）。
-    事件流截断的 job（`_scope_truncation`）另走一支（ADR 0034 机制二「事件流截断」小节「投影怎样判」条）：只用截断之前的事件归约（读端
+    事件流截断的 job（`scope_truncation`）另走一支（ADR 0034 机制二「事件流截断」小节「投影怎样判」条）：只用截断之前的事件归约（读端
     不交出截断之后的记录）；还没有退出记录时投影为执行中；有退出记录时它只表示 worker 已结束，交给终结函数的是退出码未知、原因与
     「事件流被截断过」都取截断的那一句，停止原因照记下的取：带超时标志的取 timeout，不带的取 fault。不比退出时刻，也不用观察到的
     退出码：它们记的是停止怎样生效，不是事件流在哪里出的异常。
@@ -512,7 +513,7 @@ def _reduce_scope(job: Job, recs: list[EventRecord], *, timeout_cause: TimeoutCa
         reduce_event(ev, result, scenario_status, timing, r.emit_ts or 0.0)
     exits = [r.exited for r in recs if r.kind == "exit" and r.exited is not None]
     exited = exits[0] if exits else None
-    truncation = _scope_truncation(recs)
+    truncation = scope_truncation(recs)
     if exited is None:
         stop_reason, exit_code, exit_reason = "none", None, None
     elif truncation is not None:

@@ -1,13 +1,16 @@
 {
   "description": [
-    "两个官方 worker 各个分支写出的事件行样本，每条是原始行文本（去掉行尾换行符之后交给解析的那一段）与它出自哪个 emit 点。",
+    "两个官方 worker 写出的事件行样本，每条是原始行文本（去掉行尾换行符之后交给解析的那一段）与它出自哪个 emit 点。",
     "Nova worker 按 json.dumps(ensure_ascii=False) 写（缺值写 null）；Midscene worker 按 JSON.stringify 写（紧凑分隔，丢掉值为",
     "undefined 的键，null 照写）。会话名、产物路径与固定说明取两个 worker 的生成函数与常量的实际结果（会话名规则、evidence 与设备诊断文件",
-    "的落点、执行前失败与会话丢失的说明），run 编号统一为 20261201T0102-ab12；设备会话丢失那一条由真实的 runStep 加设备替身写出。",
+    "的落点、执行前失败与会话丢失的说明），run 编号统一为 20261201T0102-ab12；设备会话丢失与复原失败而会话仍在的两条 step_done",
+    "由真实的 runStep 加设备替身写出。",
     "引擎 SDK 写下的产物文件名照 SDK 的命名规则：Nova 的 trajectory 名取 act 指令的前 30 个字符（AI 断言经 act_get 发出，指令后接 SDK",
     "拼上的输出格式说明），Midscene 的报告名以界面类型开头（桌面为 playwright，设备为 appium-webdriver）。",
     "每个 sequence 是一个 job 的事件流，job 给出它所属 job 的标识、目标与各 scenario 的 step 数。",
-    "全部样本都应当被协议核对接受（ADR 0024「事件的读法」条「应当接受」的一方）。改 worker 的事件写法时同步这里。"
+    "全部样本都应当被协议核对接受（ADR 0024「事件的读法」条「应当接受」的一方）。改 worker 的事件写法时同步这里。",
+    "样本只是样本，不承担覆盖 worker 走得到的全部分支：解析没有多核（worker 走得到的各种字段组合都收）由字段变异护栏里按字段表生成的",
+    "合法取值组合守（cli/tests/test_event_field_mutations.py 的 test_every_combination_of_legal_field_values_is_accepted）。"
   ],
   "sequences": [
     {
@@ -246,6 +249,10 @@
           {
             "id": "features/checkout.feature:8",
             "steps": 2
+          },
+          {
+            "id": "features/checkout.feature:15",
+            "steps": 1
           }
         ]
       },
@@ -281,6 +288,22 @@
         {
           "source": "engines/midscene/src/worker/run-scope.mts runScope",
           "line": "{\"type\":\"scenario_done\",\"scenarioId\":\"features/checkout.feature:8\",\"status\":\"passed\"}"
+        },
+        {
+          "source": "engines/midscene/src/worker/run-scope.mts runScope（scenario 前核对的存活探测通过）",
+          "line": "{\"type\":\"scenario_started\",\"scenarioId\":\"features/checkout.feature:15\"}"
+        },
+        {
+          "source": "engines/midscene/src/worker/run-scope.mts runStep",
+          "line": "{\"type\":\"step_started\",\"scenarioId\":\"features/checkout.feature:15\",\"stepIndex\":0}"
+        },
+        {
+          "source": "engines/midscene/src/worker/run-scope.mts runStep（AI 断言投完三票、暂定 passed，之后切回原生界面失败而会话仍在：最终判定改为 error / engine_error，votes 照留）",
+          "line": "{\"type\":\"step_done\",\"scenarioId\":\"features/checkout.feature:15\",\"stepIndex\":0,\"status\":\"error\",\"votes\":{\"yes\":3,\"total\":3},\"cost\":{\"tokens\":5241},\"errorType\":\"engine_error\",\"message\":\"原判定为 passed；之后未能切回原生界面，后续 step 的截图坐标会错位\",\"reportRefs\":[{\"kind\":\"evidence\",\"ref\":\"file:///Users/dev/项目 报告/build#4?x=%41/20261201T0102-ab12/midscene-run/evidence/features_checkout.feature_15-6ae34b6c/step-0/evidence.json\",\"label\":\"evidence\"}]}"
+        },
+        {
+          "source": "engines/midscene/src/worker/run-scope.mts runScope",
+          "line": "{\"type\":\"scenario_done\",\"scenarioId\":\"features/checkout.feature:15\",\"status\":\"error\"}"
         },
         {
           "source": "engines/midscene/src/device/device-session.mts sessionClosedEvent",

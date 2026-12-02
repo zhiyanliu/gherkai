@@ -312,6 +312,21 @@ def test_truncation_after_a_timeout_or_abort_keeps_the_verdict_and_appends_the_f
     assert _cut(**kw, scope_done=None) == term
 
 
+@pytest.mark.parametrize("kw, status, error_type, head", [
+    (dict(stop_reason="timeout"), Status.ERROR, "timeout", "job 超时（预算 60s，已中止）"),
+    (dict(stop_reason="abort", abort_cause="interrupt"), Status.ABORTED, None, "收到中断信号：本 job 被中止"),
+], ids=["timeout", "abort"])
+def test_a_scope_error_reported_before_a_timeout_or_abort_and_a_truncation_is_not_in_the_message(kw, status, error_type, head):
+    """worker 先报了 scope 级 error，之后被超时或中止停下，事件流又被截断：判定照停止原因给出，说明是决定判定的那一句、截断的事实与
+    核对提示，没有 worker 报的那一句。worker 报的那一句只在「退出码非零或未知」一行排在前面（ADR 0034 机制二「事件流被截断过时无论
+    判定为何」条的段序）；超时与中止两行不带它，与没有截断、以非零退出时这两行的说明相同。这条用例断言现状的全文，改这条规则时要
+    一并改它。"""
+    said = ScopeDone(scope_id="s", status=Status.ERROR, error_type="acquire_timeout", message="获取设备失败，已停止等待")
+    term = _cut(**kw, scope_done=said)
+    assert (term.status, term.error_type, term.message) == (status, error_type, f"{head}；{_FACT}；{TRUNCATION_CHECK_HINT}")
+    assert _fin(**kw, scope_done=said, exit_code=1).message == head
+
+
 def test_truncation_message_parts_keep_their_order_before_the_release_hint():
     """说明各段的先后：决定判定的那一句、截断的事实、核对提示、释放提示（ADR 0034 机制二「事件流被截断过时无论判定为何」条）。"""
     job = _on(_job(), "android")

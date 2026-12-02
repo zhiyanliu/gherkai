@@ -1,10 +1,14 @@
-"""字段变异护栏（ADR 0024「事件的读法」条「字段变异用例是实施护栏」一句及其判据）：按字段表自动生成的变异事件行，两个方向。
+"""字段变异护栏（ADR 0024「事件的读法」条「字段变异用例是实施护栏」一句及其判据）：按字段表自动生成的事件行，两个方向。声称守的
+范围是 `_event_mutations.py` 模块头列出的三条，范围之外的不算这里守的。
 
-- 应当接受的一方写明预期接受，被拒即失败：可缺的键删掉与写成 null（字段关系照样成立时）、第 1 项的验收样例、官方 worker 的样本夹具。
-- 被接受的用例走完三种执行方式（前台、本机后台、云端）的全部流水线，直到命令行的机读输出：每一步都不抛错，机读输出是能按 UTF-8 编码
-  的标准 JSON，三种执行方式的终态（含各 job 的说明）、判定明细、CLI 的 status --json 与 explain --json、执行中的写相同
-  （`_event_mutations.disagreements`，只按已知的字段路径去掉时刻与标识）。护栏发现解析接受而之后出错的取值时，补进那个字段的取值
-  范围（ADR 0024 同条），不在这里放宽。
+- 应当接受的一方写明预期接受，被拒即失败：每种事件各字段合法取值的整个笛卡儿积（只有违反 ADR 写明的两处字段关系的组合被拒，只解析）；
+  可缺的键删掉与写成 null（字段关系照样成立时）、第 1 项的验收样例、官方 worker 的样本夹具（只是样本，不承担覆盖 worker 走得到的全部
+  分支），这几样还走完流水线。
+- 被接受的变异用例走完三种执行方式（前台、本机后台、云端）的全部流水线，直到命令行的机读输出：每一步都不抛错，机读输出是能按 UTF-8
+  编码的标准 JSON，三种执行方式的终态（含各 job 的说明）、判定明细、CLI 的 status --json 与 explain --json、执行中的写按 JSON 的值
+  连同类型相同（`_event_mutations.disagreements`，来源各路不同的量只记有没有与类型），每一路的明细归属对得上；报告的 report_index
+  只在前台与本机后台之间比，存下的明细与 manifest 只核是标准 JSON。护栏发现解析接受而之后出错的取值时，补进那个字段的取值范围
+  （ADR 0024 同条），不在这里放宽。
 - 被拒的用例只核三样：是协议违约的类型、说明有界、说明里不出现令牌原文；措辞与核对次序归解析的单测（core/tests/test_wire.py）。
 被拒的事件行在三种执行方式下怎样收尾（事件流截断）不在这里核。
 
@@ -16,6 +20,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import itertools
+import json
 import os
 import sqlite3
 import sys
@@ -23,13 +28,15 @@ from pathlib import Path
 
 import pytest
 
-from _event_mutations import (A, ABSENT, ARN, B, BASES, JOBS, TARGETS, TOKEN_URL, Cloud, LineEngine, Outcome, Runner, accept_samples, base_lines,
-                              disagreements, encode, field_paths, generate_cases, mutated_lines, nested, official_sequences, parse_changed,
-                              rejection_problems, run_foreground, run_local_detached, whole_line_cases, with_value)
+from _event_mutations import (A, ABSENT, ARN, B, BASES, DECLARED_RELATIONS, JOBS, TARGETS, TOKEN_URL, Cloud, LineEngine, Outcome, Runner,
+                              accept_samples, base_lines, disagreements, encode, field_paths, generate_cases, legal_combinations,
+                              mutated_lines, nested, official_sequences, parse_changed, rejection_problems, run_foreground,
+                              run_local_detached, whole_line_cases, with_value)
 from gherkai_core import wire
 from gherkai_core.adapters.event_log.recording import EventRecordingEngine
 from gherkai_core.adapters.event_log.sqlite import SqliteEventLog
 from gherkai_core.adapters.subprocess_engine import SubprocessEngine
+from gherkai_core.errors import EventProtocolViolation
 from gherkai_core.model import Event
 
 _ECHO_WORKER = Path(__file__).resolve().parents[2] / "core" / "tests" / "fixtures" / "echo_worker.py"
@@ -139,11 +146,41 @@ def test_device_nested_to_the_limit_reaches_the_run_json_document(runner):
 @pytest.mark.parametrize("name,job,lines", official_sequences(), ids=[name for name, _job, _lines in official_sequences()])
 def test_official_worker_samples_survive_the_pipeline(runner, name, job, lines):
     """官方 worker 的样本夹具（core/tests/fixtures/official_worker_events.json，每条注明出处 emit 点）里的每个事件流，作为一个 job 的
-    run 走三种执行方式：都不出错、结果相同。样本被拒由 test_wire 的同名用例报，这里先核一遍以免把被拒的行送进流水线。"""
+    run 走三种执行方式：都不出错、结果相同。样本只是样本，不承担覆盖 worker 走得到的全部分支（解析不多核由
+    `test_every_combination_of_legal_field_values_is_accepted` 守）。样本被拒由 test_wire 的同名用例报，这里先核一遍以免把被拒的行
+    送进流水线。"""
     for line in lines:
         wire.event_from_line(line)
     failures = _pipeline_failures(runner, name, {job.scope_id: lines}, (job,))
     assert not failures, "\n".join(failures)
+
+
+def test_the_field_relations_are_the_two_the_adr_lists():
+    """字段表里的字段关系正是 ADR 0024「事件的读法」条列出的两处（scope_done 的 status、errorType、message 同进同出，session_opened
+    的 origin 与 sessionId）：要加一条关系，先写进 ADR，再改 `DECLARED_RELATIONS`。"""
+    assert {etype: spec.relations for etype, spec in wire.EVENT_SPECS.items() if spec.relations} == DECLARED_RELATIONS
+
+
+@pytest.mark.parametrize("etype", sorted(wire.EVENT_SPECS))
+def test_every_combination_of_legal_field_values_is_accepted(etype):
+    """解析不多核（ADR 0024「事件的读法」条「不核」一段），范围同 `_event_mutations.py` 模块头第 2 条：这种事件各字段合法取值的整个
+    笛卡儿积（`legal_combinations`，各字段取缺省的两种写法、各枚举值或一个代表取值，子表同样组合）里，违反 ADR 写明的两处字段关系的
+    组合被拒、句子是那一处关系的句子，其余组合全部接受。积里含任意两个字段在这些取值上的全部配对，所以按这些取值区分的字段关系多出
+    一条（例如 error 不得带票数、discovered 的会话须带设备信息），就有组合的结论与预期不符。票数取过半与不过半两种，读端按多数票重算
+    判定时有组合的结论与预期不符；其余字段同一类里不同取值之间的区别不在其内。只解析、不走流水线。"""
+    combos = legal_combinations(etype)
+    failures = []
+    for combo in combos:
+        line = json.dumps(combo.event, ensure_ascii=False)
+        try:
+            wire.event_from_line(line)
+            got = None
+        except EventProtocolViolation as e:
+            got = str(e)
+        if got != combo.rejection:
+            want = "接受" if combo.rejection is None else f"以「{combo.rejection}」被拒"
+            failures.append(f"{line}：应当{want}，实际{'接受' if got is None else f'以「{got}」被拒'}")
+    assert not failures, f"{len(failures)}/{len(combos)} 个组合与预期不符：\n" + "\n".join(failures[:20])
 
 
 # ---- 被接受的变异走完流水线；被拒的只核违约 ----
@@ -206,8 +243,8 @@ def test_whole_line_cases(runner):
 
 def test_a_change_in_one_backend_only_is_reported(runner):
     """比较本身的护栏：主基准在三种执行方式上结果相同；只改云端结果里的一处，比较都报出不同，且只报那一项——运行态里一个 job 的说明
-    （终态比各 job 的说明），判定明细里会话 device 中与时刻同名的键，explain --json 里同一个键（两份文档都只按字段路径去掉时刻与标识，
-    不透明对象里的内容全部参与比较），status --json 里一个 job 的状态。"""
+    （终态比各 job 的说明），判定明细里会话 device 中与时刻同名的键，explain --json 里同一个键（两份文档都只按字段路径把按设计各路
+    不同的量换成占位，不透明对象里的内容全部参与比较），status --json 里一个 job 的状态。"""
     outcomes = _outcomes(runner, "main", {})
     assert outcomes["云端"].details[A]["sessions"][0]["device"]["created_at"] == "2029-12-31T23:00:00Z"
 
@@ -231,6 +268,135 @@ def test_a_change_in_one_backend_only_is_reported(runner):
         edit(changed["云端"])
         found = disagreements(changed)
         assert [d.split("：")[0] for d in found] == [head], (edit.__name__, found)
+
+
+def _edited_cloud_heads(outcomes: dict, edit) -> list[str]:
+    """只改云端一路的结果（edit 收下云端的 Outcome 拷贝），比较报出的各句的句首。"""
+    changed = {name: copy.deepcopy(o) for name, o in outcomes.items()}
+    edit(changed["云端"])
+    return [d.split("：")[0] for d in disagreements(changed)]
+
+
+def _explain_scope(o: Outcome, scope_id: str) -> dict:
+    [scope] = [sc for sc in o.docs["explain --json"]["scopes"] if sc["scope_id"] == scope_id]
+    return scope
+
+
+@pytest.mark.parametrize("replacement", [True, 1.0], ids=["boolean", "float"])
+def test_a_number_written_as_another_json_type_in_one_backend_is_reported(runner, replacement):
+    """比较按 JSON 的值连同类型（`_event_mutations.canonical`）：只把云端一路会话设备计量里的整数 1 换成 true，或换成等值的浮点 1.0，
+    判定明细与 explain --json 各自恰好报出那一项（按 Python 容器的相等比较时 true 等于 1、1 等于 1.0，这两处差别会被判为相同）。"""
+    outcomes = _outcomes(runner, "main", {})
+    assert outcomes["云端"].details[A]["sessions"][0]["provider_minutes"]["total"] == 1
+
+    def detail_minutes(o: Outcome) -> None:
+        o.details[A]["sessions"][0]["provider_minutes"]["total"] = replacement
+
+    def explain_minutes(o: Outcome) -> None:
+        _explain_scope(o, A)["sessions"][0]["provider_minutes"]["total"] = replacement
+
+    assert _edited_cloud_heads(outcomes, detail_minutes) == ["判定明细不同"]
+    assert _edited_cloud_heads(outcomes, explain_minutes) == ["explain --json 不同"]
+
+
+def test_detail_ownership_and_the_run_id_in_one_backend_are_reported(runner):
+    """来源各路不同的量只换成占位、不删键，run_id 三路相同、不排除；明细归属在每一路各自核。只改云端一路的 status --json：删掉 A 的
+    result_id（键不在了，三路比较与归属都报），把它换成 B 的（类型相同、三路比较不报，归属报出读回的明细属于 B），换成一个没有
+    存下的标识（归属报），把 run_id 换成别的 run（三路比较报）；explain --json 的 run_id 同样。"""
+    outcomes = _outcomes(runner, "main", {})
+
+    def status_job(o: Outcome, scope_id: str) -> dict:
+        [job] = [j for j in o.docs["status --json"]["jobs"] if j["scope_id"] == scope_id]
+        return job
+
+    def drop_result_id(o: Outcome) -> None:
+        del status_job(o, A)["result_id"]
+
+    def result_id_of_b(o: Outcome) -> None:
+        status_job(o, A)["result_id"] = status_job(o, B)["result_id"]
+
+    def unknown_result_id(o: Outcome) -> None:
+        status_job(o, A)["result_id"] = "0123456789abcdef"
+
+    def other_run_in_status(o: Outcome) -> None:
+        o.docs["status --json"]["run_id"] = "guard-other"
+
+    def other_run_in_explain(o: Outcome) -> None:
+        o.docs["explain --json"]["run_id"] = "guard-other"
+
+    assert _edited_cloud_heads(outcomes, drop_result_id) == ["status --json 不同", "明细归属不符"]
+    assert _edited_cloud_heads(outcomes, result_id_of_b) == ["明细归属不符"]
+    assert _edited_cloud_heads(outcomes, unknown_result_id) == ["明细归属不符"]
+    assert _edited_cloud_heads(outcomes, other_run_in_status) == ["status --json 不同"]
+    assert _edited_cloud_heads(outcomes, other_run_in_explain) == ["explain --json 不同"]
+
+
+def test_a_volatile_value_keeps_its_presence_and_json_type(runner):
+    """来源各路不同的量（产物落点、明细标识、时长）只换成记 JSON 类型的占位：只改云端一路，删掉一个产物落点、把一个产物落点换成数、把
+    一个 step 的时长换成字符串，三路比较各自报出；占位分得开布尔与整数，三路的同一个时长都是整数 1 时相同，云端一路换成 true 即报出。
+    只有本机后台与云端才有的事件水位，前台的文档里出现它也报出。认领时刻与期限不在这里改：它们的来源三路相同、按值比，改写它们的
+    用例在 `test_times_from_the_injected_clock_and_the_high_water_mark_are_compared_by_value`。"""
+    outcomes = _outcomes(runner, "main", {})
+
+    def no_artifact(o: Outcome) -> None:
+        del o.docs["status --json"]["artifacts"]["run_meta"]
+
+    def artifact_number(o: Outcome) -> None:
+        o.docs["status --json"]["artifacts"]["run_meta"] = 1
+
+    def duration_text(o: Outcome) -> None:
+        _explain_scope(o, A)["scenarios"][0]["steps"][0]["duration_ms"] = "1000"
+
+    def detail_duration_text(o: Outcome) -> None:
+        o.details[A]["duration_ms"] = "1000"
+
+    for edit, heads in ((no_artifact, ["status --json 不同"]), (artifact_number, ["status --json 不同"]),
+                        (duration_text, ["explain --json 不同"]), (detail_duration_text, ["判定明细不同"])):
+        assert _edited_cloud_heads(outcomes, edit) == heads, edit.__name__
+    integers = {name: copy.deepcopy(o) for name, o in outcomes.items()}
+    for o in integers.values():
+        _explain_scope(o, A)["scenarios"][0]["steps"][0]["duration_ms"] = 1
+    assert disagreements(integers) == []
+    _explain_scope(integers["云端"], A)["scenarios"][0]["steps"][0]["duration_ms"] = True
+    assert [d.split("：")[0] for d in disagreements(integers)] == ["explain --json 不同"]
+    changed = {name: copy.deepcopy(o) for name, o in outcomes.items()}
+    changed["前台"].docs["status --json"]["high_water_mark"] = 11
+    assert [d.split("：")[0] for d in disagreements(changed)] == ["status --json 不合执行方式"]
+
+
+def test_times_from_the_injected_clock_and_the_high_water_mark_are_compared_by_value(runner):
+    """取值来源三路相同的量按值比，不换成占位：run 的起止时刻、期限与认领时刻取自各执行方式的时钟，三个驱动注入同一个固定时钟；事件水位
+    只有本机后台与云端有，两路写进事件存储的序号相同。只改云端一路的 status --json：结束时刻的时区写成 Z、结束时刻更晚、认领时刻等于
+    期限、期限等于开始时刻、水位多一、水位取退出记录的保留序号、水位写成浮点或 true，各自恰好报出 status --json 不同。"""
+    outcomes = _outcomes(runner, "main", {})
+    status = {name: o.docs["status --json"] for name, o in outcomes.items()}
+    assert {(s["started_at"], s["ended_at"], s["deadline_at"], *(j["claimed_at"] for j in s["jobs"])) for s in status.values()} == {
+        ("2030-01-01T00:00:00+00:00", "2030-01-01T00:00:00+00:00", "2030-01-02T00:00:00+00:00",
+         "2030-01-01T00:00:00+00:00", "2030-01-01T00:00:00+00:00")}
+    assert [s.get("high_water_mark") for s in status.values()] == [None, 11, 11]
+
+    def setter(key: str, value_of):
+        def edit(o: Outcome) -> None:
+            doc = o.docs["status --json"]
+            doc[key] = value_of(doc)
+        return edit
+
+    def claimed_at_deadline(o: Outcome) -> None:
+        doc = o.docs["status --json"]
+        doc["jobs"][0]["claimed_at"] = doc["deadline_at"]
+
+    edits = {
+        "结束时刻的时区写成 Z": setter("ended_at", lambda _d: "2030-01-01T00:00:00Z"),
+        "结束时刻更晚": setter("ended_at", lambda _d: "2030-01-01T05:00:00+00:00"),
+        "认领时刻等于期限": claimed_at_deadline,
+        "期限等于开始时刻": setter("deadline_at", lambda d: d["started_at"]),
+        "水位多一": setter("high_water_mark", lambda d: d["high_water_mark"] + 1),
+        "水位取退出记录的保留序号": setter("high_water_mark", lambda _d: 10 ** 18),
+        "水位写成浮点": setter("high_water_mark", lambda d: float(d["high_water_mark"])),
+        "水位写成 true": setter("high_water_mark", lambda _d: True),
+    }
+    for label, edit in edits.items():
+        assert _edited_cloud_heads(outcomes, edit) == ["status --json 不同"], label
 
 
 # ---- 几种归属与配对的情形，断言具体的结果 ----

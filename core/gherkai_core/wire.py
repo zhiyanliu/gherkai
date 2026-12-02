@@ -151,7 +151,8 @@ def job_to_line(job: Job) -> str:
 # 「缺省」指键不在或值为 null，对所有可缺的字段成立，两种写法结论相同。全部违约只抛 errors.EventProtocolViolation。
 
 # 嵌套层数与数字字面量长度的上限（第 1 项）：远低于受支持的解释器里 JSON 解析器自身的上限（递归深度、整数的位数），解析器自身的
-# 上限因此碰不到，同一行在不同版本的解释器上得出同一个结论。层数从顶层对象算起，顶层对象是第 1 层。
+# 上限因此碰不到（解析器读的数字正是预检量过的那一个，见 `_TEXT_TOKEN` 的说明），同一行在不同版本、不同设置的解释器上得出同一个
+# 结论。层数从顶层对象算起，顶层对象是第 1 层。
 MAX_EVENT_NESTING = 32
 MAX_NUMBER_LITERAL_CHARS = 64
 # 数值的绝对值上限（第 1 项）：双精度浮点数能逐个精确表示的整数到此为止；按解码之后的值核，只看生效的值
@@ -171,11 +172,13 @@ _NOT_JSON = "事件行不是 JSON"
 _TOO_DEEP = f"事件行的嵌套超过 {MAX_EVENT_NESTING} 层"
 _NUMBER_TOO_LONG = f"事件行里有超过 {MAX_NUMBER_LITERAL_CHARS} 个字符的数字"
 
-# 文本预检的分词：字符串记号（未闭合的一直算到行尾，其中的括号与数字不计）、括号、数字记号。数字记号按 JSON 的数字文法认：可选的
-# 负号、整数部分（0 或不以 0 开头的数字串）、可选的小数部分与指数部分，与 JSON 解析器认数字的写法相同。别的字符不在意；紧跟在数字
-# 之后而不合文法的字符（`1+++` 里的加号、`1.5.5` 里第二个点起的部分）也不计入这个数字记号：它们只可能让 JSON 解析失败，由下一步
-# 给出「不是 JSON」。
-_TEXT_TOKEN = re.compile(r'"[^"\\]*(?:\\[\s\S][^"\\]*)*(?:"|\\?\Z)|[\[{]|[\]}]|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?')
+# 文本预检的分词：字符串记号（未闭合的一直算到行尾，其中的括号与数字不计）、括号、数字类字符的一整段。字符串之外连续的数字、正负号、
+# 小数点与 e、E 取成一整段，每一段只取开头合 JSON 数字文法的那一部分作数字字面量（可选的负号、整数部分为 0 或不以 0 开头的数字串、
+# 可选的小数部分与指数部分，取得最长，与 JSON 解析器认数字的写法相同），按它的长度核；同一段里其后的字符不计入，也不从中重新起算
+# （`0999`、`1.5.999` 里的 999 不是另一个数字），只可能让 JSON 解析失败、由下一步给出「不是 JSON」。JSON 解析器只在一段的开头起读
+# 数字、读的也是这个最长的部分，所以它读的每一个数字都经过了这里的长度核对。
+_TEXT_TOKEN = re.compile(r'"[^"\\]*(?:\\[\s\S][^"\\]*)*(?:"|\\?\Z)|[\[{]|[\]}]|[-+.0-9eE]+')
+_JSON_NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 # Python 的 str 按 UTF-8 编码失败只有一种来路：含孤立的代理码元（第 13 项），查这一段码点即可
 _SURROGATE = re.compile("[\ud800-\udfff]")
 
@@ -206,8 +209,8 @@ def event_from_line(line: str) -> Event:
 
 
 def _precheck_text(line: str) -> None:
-    """文本预检（第 1 项）：在字符串之外数括号的层数、量数字记号的长度，从前往后先遇到哪一种超限就以那一句固定句拒绝。看的是整行
-    的文本，含不认识的键与被后一个重复键盖掉的值。"""
+    """文本预检（第 1 项）：在字符串之外数括号的层数、量数字字面量的长度，从前往后先遇到哪一种超限就以那一句固定句拒绝。看的是整行
+    的文本，含不认识的键与被后一个重复键盖掉的值。数字类字符的一整段只量开头合数字文法的部分（见 `_TEXT_TOKEN` 的说明）。"""
     depth = 0
     for m in _TEXT_TOKEN.finditer(line):
         head = line[m.start()]
@@ -219,7 +222,7 @@ def _precheck_text(line: str) -> None:
                 raise EventProtocolViolation(_TOO_DEEP)
         elif head in "]}":
             depth -= 1
-        elif m.end() - m.start() > MAX_NUMBER_LITERAL_CHARS:
+        elif (number := _JSON_NUMBER.match(line, m.start(), m.end())) and number.end() - number.start() > MAX_NUMBER_LITERAL_CHARS:
             raise EventProtocolViolation(_NUMBER_TOO_LONG)
 
 
@@ -352,25 +355,22 @@ def _nonneg_number(value: object, etype: str, where: str) -> int | float:
     return value
 
 
-def _one_of(*choices: str) -> Callable[[object, str, str], str]:
-    """封闭集合里的取值（status、origin、release）：集合之外的新值拒绝、不静默忽略（「不合时」一段）。"""
-    rule = f"为 {_or_list(choices)}"
+@dataclass(frozen=True)
+class OneOf:
+    """封闭集合里的取值（status、origin、release）：集合之外的新值拒绝、不静默忽略（「不合时」一段）。集合 `choices` 是字段表里的
+    数据，字段变异护栏从这里取各个取值。取得的是字符串本身，要换成 model 的枚举的由事件的 `build` 换。"""
 
-    def read(value: object, etype: str, where: str) -> str:
-        if not isinstance(value, str) or value not in choices:
-            raise _bad(etype, where, rule, value)
+    choices: tuple[str, ...]
+
+    def __call__(self, value: object, etype: str, where: str) -> str:
+        if not isinstance(value, str) or value not in self.choices:
+            raise _bad(etype, where, f"为 {_or_list(self.choices)}", value)
         return value
 
-    return read
 
-
-_wire_status_choice = _one_of("passed", "failed", "error")
-
-
-def _wire_status(value: object, etype: str, where: str) -> Status:
-    # step_done 与 scenario_done 的判定只许三态（ADR 0024「status 三态」、0031 决定四）：skipped、aborted、pending、running 是
-    # core 内态，由 core 本地赋、不经 wire（scope 内短路另走独立的 step_skipped 事件）
-    return Status(_wire_status_choice(value, etype, where))
+# step_done 与 scenario_done 的判定只许三态（ADR 0024「status 三态」、0031 决定四）：skipped、aborted、pending、running 是 core 内态，
+# 由 core 本地赋、不经 wire（scope 内短路另走独立的 step_skipped 事件）
+_WIRE_STATUS = OneOf(("passed", "failed", "error"))
 
 
 def _opaque_object(value: object, etype: str, where: str) -> dict:
@@ -508,7 +508,7 @@ EVENT_SPECS: Mapping[str, EventSpec] = MappingProxyType({
     "step_done": EventSpec(
         fields=(
             _SCENARIO_ID, _STEP_INDEX,
-            FieldSpec("status", True, read=_wire_status),
+            FieldSpec("status", True, read=_WIRE_STATUS),
             FieldSpec("votes", False, shape="object", build=_votes, fields=(
                 FieldSpec("yes", True, read=_nonneg_int),
                 FieldSpec("total", True, read=_vote_total),
@@ -522,7 +522,7 @@ EVENT_SPECS: Mapping[str, EventSpec] = MappingProxyType({
             _REPORT_REFS,  # step 级产物：两引擎的 kind=evidence 与 Nova 的 kind=trajectory（ADR 0042 决策一、ADR 0027）
         ),
         build=lambda v: StepDone(
-            scenario_id=v["scenarioId"], step_index=v["stepIndex"], status=v["status"], votes=v["votes"], cost=v["cost"],
+            scenario_id=v["scenarioId"], step_index=v["stepIndex"], status=Status(v["status"]), votes=v["votes"], cost=v["cost"],
             error_type=v["errorType"], message=v["message"], report_refs=v["reportRefs"] or (),
         ),
     ),
@@ -532,14 +532,14 @@ EVENT_SPECS: Mapping[str, EventSpec] = MappingProxyType({
         build=lambda v: StepSkipped(scenario_id=v["scenarioId"], step_index=v["stepIndex"]),
     ),
     "scenario_done": EventSpec(
-        fields=(_SCENARIO_ID, FieldSpec("status", True, read=_wire_status), _REPORT_REFS),
-        build=lambda v: ScenarioDone(scenario_id=v["scenarioId"], status=v["status"], report_refs=v["reportRefs"] or ()),
+        fields=(_SCENARIO_ID, FieldSpec("status", True, read=_WIRE_STATUS), _REPORT_REFS),
+        build=lambda v: ScenarioDone(scenario_id=v["scenarioId"], status=Status(v["status"]), report_refs=v["reportRefs"] or ()),
     ),
     # scope 级 error 的三项（ADR 0051 决策 4）同进同出、status 只取 error：core 要按 status 分支，猜不得
     "scope_done": EventSpec(
         fields=(
             _SCOPE_ID, _SESSION_ID, _REPORT_REFS,
-            FieldSpec("status", False, read=_one_of("error")),
+            FieldSpec("status", False, read=OneOf(("error",))),
             FieldSpec("errorType", False, read=_nonempty_text),  # scope 级 error 必有归因，使用方据它处置
             FieldSpec("message", False, read=_message),  # 预热失败的说明可能带地址（ADR 0035 决策 5）
         ),
@@ -553,7 +553,7 @@ EVENT_SPECS: Mapping[str, EventSpec] = MappingProxyType({
     "session_opened": EventSpec(
         fields=(
             _SCOPE_ID, _SESSION_ID, _NAME,
-            FieldSpec("origin", True, read=_one_of("created", "discovered", "attempted")),
+            FieldSpec("origin", True, read=OneOf(("created", "discovered", "attempted"))),
             FieldSpec("device", False, shape="opaque"),
         ),
         relations=(GivenWhen("sessionId", by="origin", given_for=("created", "discovered"), absent_for=("attempted",)),),
@@ -564,7 +564,7 @@ EVENT_SPECS: Mapping[str, EventSpec] = MappingProxyType({
     "session_closed": EventSpec(
         fields=(
             _SCOPE_ID, _SESSION_ID, _NAME,
-            FieldSpec("release", True, read=_one_of("confirmed", "unconfirmed")),
+            FieldSpec("release", True, read=OneOf(("confirmed", "unconfirmed"))),
             FieldSpec("observedS", False, read=_nonneg_number),
             FieldSpec("providerMinutes", False, shape="opaque"),
         ),

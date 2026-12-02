@@ -5555,6 +5555,52 @@ def test_explain_degrades_when_event_reduction_fails(tmp_path, capsys, monkeypat
     assert (good["aborted_hint"], good["recovered_steps"]) == (f"{m.render._ABORTED_SESSIONS_HINT}：{m._NO_SESSION_EVENTS}", 1)
 
 
+@pytest.mark.parametrize("outlet", ["json", "text"])
+def test_explain_keeps_the_truncation_read_for_a_job_whose_event_reduction_fails(tmp_path, capsys, monkeypatch, outlet):
+    """两个执行中被结束、没有判定明细的 job，各有一条合法事件与带「事件流截断」一项的退出记录（前台记录器的形态）；bad 的归约因产品
+    自身的缺陷抛出（注入方式同 test_explain_degrades_when_event_reduction_fails）。截断这一事实取自这次读回的记录、不经归约，所以 bad
+    的说明照样追加截断的事实与核对提示，同时它的 aborted_hint 照旧给归约出错的原因；good 照常补取（ADR 0042 决策四「数据来源」段）。
+    文本与 --json 两个出口给出同一句说明。归约出错即跳过这个 job 的实现在两个出口都丢掉 bad 的截断。"""
+    from gherkai_core import project
+    from gherkai_core.adapters.event_log import SqliteEventLog
+    from gherkai_core.errors import EventLineUnparseable, EventProtocolViolation
+
+    root, run_id = _run_ended_while_running(tmp_path, [_explain_job(scope_id="bad"), _explain_job(scope_id="good")],
+                                            claimed={"bad": "bs-bad", "good": "bs-good"})
+    log = SqliteEventLog(compose.events_db_path(root, run_id))
+    reasons = {}
+    for sid in ("bad", "good"):
+        _write_events(root, run_id, sid, _ONE_STEP_DONE[:1])
+        reasons[sid] = str(EventLineUnparseable(sid, EventProtocolViolation("事件行不是 JSON")))
+        log.record_exit(sid, 0)
+        log.record_truncation(sid, reasons[sid])
+    real_reduce = project.reduce_event
+
+    def reduce_with_a_defect(ev, result, *args, **kwargs):
+        if result.job.scope_id == "bad":
+            raise RuntimeError("归约里的缺陷")
+        return real_reduce(ev, result, *args, **kwargs)
+
+    monkeypatch.setattr(project, "reduce_event", reduce_with_a_defect)
+    message = {sid: f"{_ENDED_NO_RESULT}；事件流被截断：{reasons[sid]}；{TRUNCATION_CHECK_HINT}" for sid in reasons}
+    bad_hint = f"{m.render._ABORTED_NO_SESSIONS_HINT}：事件流记录在补取时意外出错：归约里的缺陷"
+    good_hint = f"{m.render._ABORTED_SESSIONS_HINT}：{m._NO_SESSION_EVENTS}"
+    if outlet == "json":
+        rc, out, _err = _explain(capsys, root, run_id, "--json")
+        by = {sc["scope_id"]: sc for sc in json.loads(out)["scopes"]}
+        assert rc == 0
+        assert (by["bad"]["status"], by["bad"]["error_type"], by["bad"]["message"], by["bad"]["aborted_hint"]) == (
+            "aborted", None, message["bad"], bad_hint)
+        assert (by["good"]["status"], by["good"]["error_type"], by["good"]["message"], by["good"]["aborted_hint"]) == (
+            "aborted", None, message["good"], good_hint)
+    else:
+        rc, out, _err = _explain(capsys, root, run_id)
+        part_bad, part_good = out.split("scope good ")
+        assert rc == 0
+        assert f"判定：aborted  ({message['bad']})" in part_bad and bad_hint in part_bad
+        assert f"判定：aborted  ({message['good']})" in part_good and good_hint in part_good
+
+
 def test_explain_recovered_steps_is_a_job_level_count_so_filtering_does_not_bring_back_the_log_hint(tmp_path, capsys):
     """recovered_steps 按整个 job 统计、不随 --scenario/--step 变化：筛到补回了记录的 job 里一个无记录 step 时，文档仍报补到的步数、
     文本不再打「诊断细节见 worker 日志」（曾按筛后文档数，筛剩无记录 step 就把它当成零记录 job）。"""

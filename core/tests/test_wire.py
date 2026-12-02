@@ -377,30 +377,88 @@ def test_number_literal_limit_counts_the_minus_sign_and_scans_the_whole_line():
     assert isinstance(event_from_line(_line(x='"' + "9" * 500 + '"')), ScopeStarted)  # 字符串里的数字不计
 
 
-@pytest.mark.parametrize("text", ["1" + "+" * 64, "1.5" * 30, "1e" + "+" * 70, "0" * 70, "-" * 70],
-                         ids=["plus-signs", "repeated-points", "exponent-without-digits", "leading-zeros", "minus-signs"])
-def test_characters_outside_the_json_number_grammar_are_not_counted_as_a_number(text: str):
-    """数字记号按 JSON 的数字文法认（第 1 项）：数字之后不合文法的字符（一位数字后接 64 个加号、反复的小数点、没有数字的指数、前导
-    零之后的数字、成串的负号）不计入数字字面量，留给 JSON 解析器，报的是「不是 JSON」，不是一个并不存在的超长数字。"""
+_NOT_A_NUMBER_RUNS = {
+    "plus-signs": "1" + "+" * 64,
+    "repeated-points": "1.5" * 30,
+    "exponent-without-digits": "1e" + "+" * 70,
+    "leading-zeros": "0" * 70,
+    "minus-signs": "-" * 70,
+    "digits-after-a-leading-zero": "0" + "9" * 65,
+    "digits-after-a-negative-leading-zero": "-0" + "9" * 65,
+    "digits-after-a-second-point": "1.5." + "9" * 65,
+    "digits-after-a-second-exponent": "1e5e" + "9" * 65,
+    "digits-after-a-plus-sign": "+" + "9" * 65,
+    "digits-after-a-point": "." + "9" * 65,
+}
+
+
+@pytest.mark.parametrize("text", list(_NOT_A_NUMBER_RUNS.values()), ids=list(_NOT_A_NUMBER_RUNS))
+def test_a_run_of_number_characters_outside_the_grammar_is_not_json(text: str):
+    """字符串之外连续的数字类字符（数字、正负号、小数点、e 与 E）取成一整段（第 1 项），只量开头合 JSON 数字文法的部分：它不超过 64 个
+    字符时，同一段里其后不合文法的字符不计入，也不从中重新起算（那样起算时，前导零或第二个小数点之后的 65 个 9 会被报成超长数字），
+    报的是「不是 JSON」。"""
     assert len(text) > 64
     assert _rejected(_line(x=text)) == "事件行不是 JSON"
 
 
-def test_a_number_of_65_characters_by_the_json_grammar_is_too_long():
-    """合 JSON 数字文法、恰为 65 个字符的数字（负号、整数部分、小数部分与指数部分都有）仍以数字过长那一句拒绝；去掉末位、64 个字符的
+_LONG_PREFIXES = {
+    "long-integer-then-a-sign": "1" * 70 + "+",
+    "long-integer-then-a-point": "1" * 70 + ".",
+    "long-integer-then-an-exponent-sign": "9" * 70 + "e+",
+    "integer-beyond-the-parser-digit-limit-then-a-sign": "1" * 5000 + "+",
+}
+
+
+@pytest.mark.parametrize("text", list(_LONG_PREFIXES.values()), ids=list(_LONG_PREFIXES))
+@pytest.mark.parametrize("digit_limit", ["default", "unlimited"])
+def test_a_long_number_followed_by_characters_outside_the_grammar_is_too_long(text: str, digit_limit: str):
+    """一整段开头合文法的部分超过 64 个字符时报数字过长，其后不合文法的字符不计入（第 1 项）。开头的数字串超过解析器整数位数上限的
+    一段同样在预检报出、解析器读不到它，所以读者取消位数上限与否，结论都是这一句。"""
+    import sys
+
+    saved = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(0 if digit_limit == "unlimited" else saved)
+    try:
+        sentence = _rejected(_line(x=text))
+    finally:
+        sys.set_int_max_str_digits(saved)
+    assert sentence == "事件行里有超过 64 个字符的数字"
+
+
+_LONG_NUMBERS = {
+    "integer": "1" * 65,
+    "negative-integer": "-" + "1" * 64,
+    "fraction": "1." + "5" * 63,
+    "zero-fraction": "0." + "0" * 63,
+    "exponent": "1e" + "9" * 63,
+    "signed-exponent": "1E+" + "9" * 62,
+    "all-parts": "-1" + "2" * 40 + "." + "5" * 16 + "e+" + "3" * 4,
+}
+
+
+@pytest.mark.parametrize("long_number", list(_LONG_NUMBERS.values()), ids=list(_LONG_NUMBERS))
+def test_a_number_of_65_characters_by_the_json_grammar_is_too_long(long_number: str):
+    """合 JSON 数字文法、恰为 65 个字符的数字（整数、负数、小数、指数，以及各部分都有的写法）以数字过长那一句拒绝；去掉末位、64 个字符的
     接受。"""
-    long_number = "-1" + "2" * 40 + "." + "5" * 16 + "e+" + "3" * 4
     assert len(long_number) == 65
     assert _rejected(_line(x=long_number)) == "事件行里有超过 64 个字符的数字"
     assert isinstance(event_from_line(_line(x=long_number[:-1])), ScopeStarted)
 
 
 def test_precheck_reports_whichever_limit_comes_first_on_the_line():
-    """同一行里既有超深嵌套又有超长数字时，报排在前面的那一种；预检排在 JSON 解析之前，所以行里同时有 NaN 时也报预检的那一句。"""
-    deep, long_number = _nested(40), "1" * 70
+    """同一行里既有超深嵌套又有超长数字时，报排在前面的那一种；预检排在 JSON 解析之前，所以行里同时有 NaN 或不合数字文法的一整段时，
+    也报预检的那一句（那一整段不是数字，预检越过它接着往后看）。"""
+    deep, long_number, not_a_number = _nested(40), "1" * 70, "0" + "9" * 70
     assert _rejected(_line(a=deep, b=long_number)) == "事件行的嵌套超过 32 层"
     assert _rejected(_line(a=long_number, b=deep)) == "事件行里有超过 64 个字符的数字"
     assert _rejected(_line(a="NaN", b=long_number)) == "事件行里有超过 64 个字符的数字"
+    assert _rejected(_line(a=not_a_number, b=long_number)) == "事件行里有超过 64 个字符的数字"
+    assert _rejected(_line(a=not_a_number, b=deep)) == "事件行的嵌套超过 32 层"
+
+
+def test_the_e_ending_true_and_false_is_a_run_that_is_not_reported():
+    """true、false 末尾的 e 也是数字类字符的一整段，不合数字文法、预检不报；合法的行照常接受。"""
+    assert isinstance(event_from_line(_line(a="true", b="false", c="[true, false, 1e5, -0.5E-3]")), ScopeStarted)
 
 
 def test_top_level_must_be_an_object():
@@ -897,8 +955,9 @@ def test_scope_done_error_group_omitted_or_null_in_any_mix_is_plain():
 
 @pytest.mark.parametrize("line", [line for _name, line in _OFFICIAL_LINES], ids=[name for name, _line in _OFFICIAL_LINES])
 def test_every_official_worker_sample_is_accepted(line: str):
-    """两个官方 worker 各个分支写出的事件行（core/tests/fixtures/official_worker_events.json，每条注明出自哪个 emit 点）全部过得了
-    协议核对：任一条被拒即是核对收得过紧，或 worker 的写法变了而样本没有跟上。"""
+    """两个官方 worker 写出的事件行样本（core/tests/fixtures/official_worker_events.json，每条注明出自哪个 emit 点）全部过得了协议
+    核对：任一条被拒即是核对收得过紧，或 worker 的写法变了而样本没有跟上。样本只是样本，不承担覆盖 worker 走得到的全部分支；解析不多核
+    由字段变异护栏里按字段表生成的合法取值组合守（cli/tests/test_event_field_mutations.py）。"""
     event_from_line(line)
 
 

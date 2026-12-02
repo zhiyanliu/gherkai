@@ -1156,6 +1156,86 @@ def test_a_progress_sink_failure_is_a_truncation_with_the_check_hint(heartbeat_s
     assert engine.handles["x"].stopped
 
 
+_SINK_FAILURE = f"worker 异常：进度显示出错；{TRUNCATION_CHECK_HINT}"
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("heartbeat_s", [0, 0.05], ids=["no-reader-thread", "reader-thread"])
+@pytest.mark.parametrize("failing, expected", [
+    # 带独有原因的 scope 级 error：那一句不进说明
+    (ScopeDone(scope_id="x", status=Status.ERROR, error_type="acquire_timeout", message="只在出错那一条里的原因"),
+     (Status.ERROR, "engine_error", _SINK_FAILURE, [], None)),
+    # 会话开启：不进会话清单，也就没有未确认的会话、没有释放提示
+    (SessionOpened(scope_id="x", name="n", origin="created", session_id="arn:n"), (Status.ERROR, "engine_error", _SINK_FAILURE, [], None)),
+    # 带用量的 step 记录：用量不进 job 级合计
+    (StepDone(scenario_id="x:0", step_index=0, status=Status.PASSED, cost=Cost(tokens=7)),
+     (Status.ERROR, "engine_error", _SINK_FAILURE, [], None)),
+], ids=["scope-error", "session-opened", "step-done"])
+def test_the_event_whose_processing_fails_takes_no_part_in_the_verdict(failing, expected, heartbeat_s):
+    """进度回调处理某一条事件时抛错（产品自身的缺陷）：按事件流在这一条截断，这一条不参与判定（ADR 0042 决策七第 1 条「前台的调度
+    循环消费一条事件时」一句）——它带的 scope 级 error 原因不进说明，它开的会话不进会话清单，它的用量不进合计。判定出自截断：error、
+    engine_error，说明是「worker 异常：」加原错误与核对提示。先记下这一条的内容、再调进度回调的实现让出错那一条的原因进了说明首句。
+    起不起读线程结果相同。"""
+
+    class _Sink(CollectSink):
+        def __call__(self, job, event) -> None:
+            if event is failing:
+                raise RuntimeError("进度显示出错")
+            super().__call__(job, event)
+
+    engine = FakeEngine({"x": [ScopeStarted(scope_id="x"), ScenarioStarted(scenario_id="x:0"), failing]}, tail_after_stop={"x": []})
+    res = schedule(_rm([_job("x")]), FakeResolver(engine), _Sink(),
+                   opts=ScheduleOpts(max_concurrency=1, heartbeat_interval_s=heartbeat_s, grace_period_s=1.0))
+    jr = res.results[0]
+    assert (jr.status, jr.error_type, jr.message, jr.sessions, jr.total_tokens) == expected
+    assert engine.handles["x"].stopped
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("heartbeat_s", [0, 0.05], ids=["no-reader-thread", "reader-thread"])
+@pytest.mark.parametrize("fails, expected, graces", [
+    # 回调随后抛错：这一条按截断处理、不参与判定，判定跟随已落定的中止，说明接截断的事实与核对提示；终结之前补发一次停止请求
+    (True, (Status.ABORTED, None, f"收到中断信号：本 job 被中止；事件流被截断：worker 异常：进度显示出错；{TRUNCATION_CHECK_HINT}"),
+     [1.0, 1.0]),
+    # 回调照常返回、a 之后干净退出：内容完整，停止原因不改判
+    (False, (Status.PASSED, None, None), [1.0]),
+], ids=["sink-fails", "sink-ok"])
+def test_a_batch_abort_while_a_scope_done_is_processed_reaches_the_job(fails, expected, graces, heartbeat_s):
+    """调度循环取到 a 的 scope_done、正在调它的进度回调时使用方第一次中断（整批中止）：有没有处理到 scope_done 以这一条处理完为准，
+    整批中止与截断时的仲裁看的是同一个视图（ADR 0034 机制二「终结函数与真值表」stop_reason 条；ADR 0042 决策七第 1 条：处理中途出错
+    的那一条不参与判定）。这一条还没有处理完，整批中止落到 a 上，落定中止并发出停止请求，回调等到这次停止请求才往下走。回调随后抛错
+    的，判定跟随这次中止；照常返回的，之后的干净退出内容完整，判 passed。取到 scope_done 即算处理到、截断时的仲裁却按处理完判的实现，
+    整批中止不落定也不发停止请求，截断时再取中止，判定与实际停下 worker 的决定不符；两个决定方都按取到即算的实现取 fault，记成
+    error。起不起读线程结果相同。"""
+    in_sink, first_handled = threading.Event(), threading.Event()
+    handle = _SlowStopHandle(released=True)
+    stop_sent_while_processing: list[bool] = []
+
+    class _Sink(CollectSink):
+        def __call__(self, job, event) -> None:
+            if isinstance(event, ScopeDone):
+                in_sink.set()
+                assert first_handled.wait(10.0)
+                stop_sent_while_processing.append(handle.stopping.wait(2.0))
+                if fails:
+                    raise RuntimeError("进度显示出错")
+            super().__call__(job, event)
+
+    def on_interrupt(level: int) -> None:
+        first_handled.set()
+
+    def gen(_job):
+        yield ScopeStarted(scope_id="a")
+        yield from _passing_events("a", "a:0")
+
+    res = schedule(_rm([_job("a")]), lambda _name: _HandleEngine({"a": (handle, gen)}), _Sink(),
+                   opts=ScheduleOpts(max_concurrency=1, heartbeat_interval_s=heartbeat_s, grace_period_s=1.0, interrupt_poll_s=0.02,
+                                     interrupt=lambda: 1 if in_sink.is_set() else 0, on_interrupt=on_interrupt))
+    jr = res.results[0]
+    assert (jr.status, jr.error_type, jr.message) == expected
+    assert (stop_sent_while_processing, handle.graces) == ([True], graces)
+
+
 def test_stop_all_decides_for_every_worker_before_any_blocking_stop():
     """fail-fast 批量中止：先对全部运行中的 worker 落定停止原因、再发停止请求。真 stop() 会阻塞到宽限到点，边落定边停会让前一个 worker
     消耗的宽限把后一个的仲裁推到它的 deadline 之后、把本该的 ABORTED 记成 timeout。这里让假 stop() 把假时钟推过所有 deadline。"""
@@ -1572,7 +1652,7 @@ class _CountedStopHandle:
 def test_closing_the_verdict_input_at_the_drain_bound_processes_what_is_already_queued(case):
     """排空上界到点时调度循环在停止锁里关闭判定输入，关闭那一刻已在队列里的条目照常处理完再终结，之后才到的不进判定与说明（ADR 0034
     机制二「停止后继续有界消费完整事件流」条）。超时落定、停止请求发出之后，worker 收尾时先发两条事件、再发一条确认停止的
-    session_closed；调度循环停在第一条的回调里，回调越过排空上界、等所需的条目排进队列，回调返回之后取到第二条时关闭。
+    session_closed；调度循环停在第一条的回调里，回调越过排空上界、等所需的条目排进队列，回调返回之后、取第二条之前关闭。
     - 截断异常排在队列里，前面是那条 session_closed：会话记为已确认、没有释放提示，说明在超时那一句之后接截断的事实与核对提示；
     - 队列里只有那条 session_closed（worker 之后挂着）：会话记为已确认、没有释放提示，说明不带截断；
     - 关闭之后才到（worker 在终结之前补发的停止请求之后才发出 session_closed 与坏行）：两者都不进判定，会话记为未确认、说明带释放
@@ -1678,6 +1758,79 @@ def test_closing_the_verdict_input_fixes_its_entries_while_the_reader_keeps_queu
         taken.append(item.scenario_id)
     assert taken == ["q:0", "q:1", "q:2"]
     assert [next(feed), next(feed)] == [sch._INPUT_CLOSED, sch._INPUT_CLOSED]
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("heartbeat_s", [0, 0.05], ids=["no-reader-thread", "reader-thread"])
+@pytest.mark.parametrize("end", ["eof", "bad-line"])
+def test_no_read_is_started_after_the_drain_bound_so_a_late_end_stays_out_of_the_verdict(monkeypatch, end, heartbeat_s):
+    """处理完一条事件时已经过了排空上界、队列又是空的：调度循环在下一次读取之前查上界、关闭判定输入，不再发起可能阻塞的读取，之后
+    才到的 EOF 或坏行不进判定与说明（ADR 0034 机制二「停止后继续有界消费完整事件流」条）。z 处理到 scope_done 之后越过截止时刻，催收尾
+    落定超时、发停止请求；收尾发出的 session_closed 的进度回调越过排空上界。之后 worker 才结束：起读线程时由队列上的钩子固定先后——
+    调度循环在过界之后新发起一次等待时才放行 worker 的结束，不发起就在终结之前补发的停止请求之后放行；不起读线程时 worker 的结束就是
+    事件流的下一条。两种都是超时（预算），说明不带截断，会话已确认；终结之前补发一次停止请求。先取下一条、后查上界的实现在新等到的
+    EOF 上判 passed，在坏行上多出截断的说明。"""
+    import queue
+    import types
+
+    import gherkai_core.schedule as sch
+
+    ft = _FakeTime()
+    armed, release = threading.Event(), threading.Event()
+
+    class _Handle:
+        def __init__(self) -> None:
+            self.graces: list[float] = []
+            self.stopped = threading.Event()
+
+        def stop(self, grace_period_s: float) -> None:
+            self.graces.append(grace_period_s)
+            if self.stopped.is_set():
+                release.set()  # 终结之前补发的停止请求：worker 随后结束
+            self.stopped.set()
+
+    handle = _Handle()
+
+    def gen(_job):
+        yield SessionOpened(scope_id="z", name="n", origin="created", session_id="arn:n")
+        yield ScopeStarted(scope_id="z", session_id="arn:n")
+        yield from _passing_events("z", "z:0")
+        if heartbeat_s:
+            assert handle.stopped.wait(10.0)  # 收到催收尾的停止请求之后收尾
+        yield SessionClosed(scope_id="z", name="n", release="confirmed", session_id="arn:n", observed_s=1.0)
+        if heartbeat_s:
+            assert release.wait(10.0)
+        if end == "bad-line":
+            raise _bad_line("z")
+
+    class _ReleaseOnLateWait(queue.Queue):
+        """过界之后调度循环在队列上新发起一次等待时，放行 worker 的结束，等 reader 线程把它放进队列再交出。"""
+
+        def get(self, block=True, timeout=None):
+            if armed.is_set() and block and not release.is_set():
+                release.set()
+                _wait_reader_done("z")
+            return super().get(block, timeout)
+
+    monkeypatch.setattr(sch, "_queue", types.SimpleNamespace(Queue=_ReleaseOnLateWait, Empty=queue.Empty))
+
+    class _Sink(CollectSink):
+        def __call__(self, job, event) -> None:
+            super().__call__(job, event)
+            if isinstance(event, ScopeDone):
+                ft.jump(1000.0)  # 越过截止时刻：下一次检查催收尾
+            elif isinstance(event, SessionClosed):
+                ft.jump(1000.0)  # 越过排空上界（停止请求时刻加宽限 1 秒、再加余量 5 秒）
+                armed.set()
+
+    sink = _Sink()
+    res = schedule(_rm([_job("z", timeout_s=5.0)]), lambda _name: _HandleEngine({"z": (handle, gen)}), sink,
+                   opts=ft.opts(max_concurrency=1, heartbeat_interval_s=heartbeat_s, grace_period_s=1.0))
+    jr = res.results[0]
+    assert (jr.status, jr.error_type, jr.message) == (Status.ERROR, "timeout", "job 超时（预算 5s，已中止）")
+    assert [(s.release, s.observed_s) for s in jr.sessions] == [("confirmed", 1.0)]
+    assert [e.type for e in sink.events][-2:] == ["scope_done", "session_closed"]
+    assert handle.graces == [1.0, 1.0]
 
 
 @pytest.mark.timeout(30)
@@ -1915,6 +2068,176 @@ def test_a_forced_stop_settles_the_abort_of_a_releasing_job_before_the_zero_grac
     assert (jr.status, jr.error_type, jr.message) == (Status.ABORTED, None, "收到中断信号：本 job 被中止" + truncation)
     # 第一次中断没有停它；截出半行时终结之前补发的那一次同样是零宽限
     assert graces == ([0.0] if kill == "sigkill" else [0.0, 0.0])
+
+
+_EXIT_1_MESSAGE = "worker 非正常退出（退出码 1；事件流里没有失败原因——详见 worker 日志）"
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("heartbeat_s", [0, 0.05], ids=["no-reader-thread", "reader-thread"])
+@pytest.mark.parametrize("case, expected, levels_seen, graces_seen, reason_seen", [
+    # 处理到 scope_done、第一次中断之后 a 自己以 1 退出；调度循环观察到退出之后才到的再次中断不落定，判定照它的退出给，零宽限的停止
+    # 照发（清理进程组）
+    ("force-after-exit", (Status.ERROR, "engine_error", _EXIT_1_MESSAGE), [1, 2], [0.0], "none"),
+    # 没有 scope_done、自己以 1 退出；调度循环观察到退出之后才到的第一次中断（整批中止）不落定、不发停止请求
+    ("batch-abort-after-exit", (Status.ERROR, "engine_error", _EXIT_1_MESSAGE), [1], [], "none"),
+    # 相反的先后：再次中断的强制停止在先、落定中止，退出码 1 在后，判定跟随这次落定
+    ("force-before-exit", (Status.ABORTED, None, "收到中断信号：本 job 被中止"), [1, 2], [0.0], "abort"),
+], ids=["force-after-exit", "batch-abort-after-exit", "force-before-exit"])
+def test_a_stop_after_the_scheduler_saw_the_worker_exit_settles_nothing(monkeypatch, case, expected, levels_seen, graces_seen,
+                                                                         reason_seen, heartbeat_s):
+    """调度循环一旦观察到这一次尝试的 worker 已经退出（拿到退出码），之后到来的强制停止与整批中止不再给它落定停止原因，判定照它的
+    退出给（ADR 0034 机制二「终结函数与真值表」stop_reason 条：强制停止落到还没有结束的 worker 上）。先后由钩子固定：观察到退出之后
+    的两种，钩在终结函数上，在那里触发这次中断、等它处置完（零宽限的停止已发出，或第一次中断已处置）再终结；强制停止在先的一种，
+    worker 等到零宽限的停止之后才以 1 退出。reason_seen 是那一刻这个 job 的停止原因。终结之前的检查与读停止原因不在同一把锁里时，
+    检查之后到来的再次中断把已经自行退出的 worker 记成中止。起不起读线程结果相同。"""
+    import gherkai_core.schedule as sch
+
+    captured = {}
+    orig_init = sch._Worker.__init__
+
+    def spy(self, *a, **kw):
+        orig_init(self, *a, **kw)
+        captured["w"] = self
+
+    monkeypatch.setattr(sch._Worker, "__init__", spy)
+    a_done, first_handled, zero_stop = threading.Event(), threading.Event(), threading.Event()
+    late = threading.Event()  # 钩子要求的那一次中断
+    graces: list[float] = []
+    reason: list[str] = []
+
+    class _Handle:
+        def stop(self, grace_period_s: float) -> None:
+            graces.append(grace_period_s)
+            if grace_period_s == 0.0 and not zero_stop.is_set():
+                reason.append(captured["w"]._stop_reason)
+                zero_stop.set()
+
+    def gen(_job):
+        yield ScopeStarted(scope_id="a")
+        if case == "batch-abort-after-exit":
+            yield ScenarioStarted(scenario_id="a:0")
+        else:
+            yield from _passing_events("a", "a:0")
+            assert (zero_stop if case == "force-before-exit" else first_handled).wait(10.0)
+        raise WorkerExitError(1, "worker 退出码 1")
+
+    real_finalize = sch.finalize_job
+
+    def finalize_after_a_late_interrupt(**kw):
+        if case != "force-before-exit":
+            late.set()
+            if case == "force-after-exit":
+                assert zero_stop.wait(10.0)
+            else:
+                assert first_handled.wait(10.0)
+                reason.append(captured["w"]._stop_reason)
+        return real_finalize(**kw)
+
+    monkeypatch.setattr(sch, "finalize_job", finalize_after_a_late_interrupt)
+
+    class _Sink(CollectSink):
+        def __call__(self, job, event) -> None:
+            super().__call__(job, event)
+            if isinstance(event, ScopeDone):
+                a_done.set()
+
+    def interrupt() -> int:
+        if case == "batch-abort-after-exit":
+            return 1 if late.is_set() else 0
+        if (case == "force-after-exit" and late.is_set()) or (case == "force-before-exit" and first_handled.is_set()):
+            return 2
+        return 1 if a_done.is_set() else 0
+
+    levels: list[int] = []
+
+    def on_interrupt(level: int) -> None:
+        levels.append(level)
+        if level == 1:
+            first_handled.set()
+
+    res = schedule(_rm([_job("a")]), lambda _name: _HandleEngine({"a": (_Handle(), gen)}), _Sink(),
+                   opts=ScheduleOpts(max_concurrency=1, heartbeat_interval_s=heartbeat_s, grace_period_s=1.0, interrupt_poll_s=0.02,
+                                     interrupt=interrupt, on_interrupt=on_interrupt))
+    jr = res.results[0]
+    assert (jr.status, jr.error_type, jr.message) == expected
+    assert (levels, graces, reason) == (levels_seen, graces_seen, [reason_seen])
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("heartbeat_s", [0, 0.05], ids=["no-reader-thread", "reader-thread"])
+def test_a_forced_stop_during_the_check_before_finalizing_waits_until_the_stop_reason_is_fixed(monkeypatch, heartbeat_s):
+    """终结之前的那次检查与停止原因的固定在这个 job 的同一把停止锁里完成（ADR 0034 机制二「终结函数与真值表」stop_reason 条）。a 处理到
+    scope_done，第一次中断之后自己以 1 退出；调度循环作这次检查、读截止时刻的那一刻（钩子挂在这次检查里）再次中断，钩子等到强制停止
+    的请求已经登记，再至多等 0.5 秒零宽限的停止。强制停止要等检查与固定完成才能落定，钩子等不到它；那时停止原因已固定为 none，判定照退出
+    给，零宽限的停止随后照发、发出时停止原因仍是 none。检查放在锁外、固定仍在锁里的实现，强制停止在两者之间落定中止，a 记成
+    aborted。起不起读线程结果相同。"""
+    import gherkai_core.schedule as sch
+
+    captured = {}
+    orig_init = sch._Worker.__init__
+
+    def spy(self, *a, **kw):
+        orig_init(self, *a, **kw)
+        captured["w"] = self
+
+    monkeypatch.setattr(sch._Worker, "__init__", spy)
+    in_check = threading.local()
+    orig_fix, orig_past_cutoff = sch._Worker._fix_verdict_inputs, sch._Worker._past_cutoff
+
+    def fix(self, **kw):
+        in_check.on = True
+        try:
+            return orig_fix(self, **kw)
+        finally:
+            in_check.on = False
+
+    a_done, first_handled, late, zero_stop = (threading.Event() for _ in range(4))
+    zero_stop_seen_in_check: list[bool] = []
+
+    def past_cutoff(self):
+        if getattr(in_check, "on", False) and not late.is_set():
+            late.set()  # 这次检查里再次中断
+            assert self._force_requested.wait(10.0)
+            zero_stop_seen_in_check.append(zero_stop.wait(0.5))
+        return orig_past_cutoff(self)
+
+    monkeypatch.setattr(sch._Worker, "_fix_verdict_inputs", fix)
+    monkeypatch.setattr(sch._Worker, "_past_cutoff", past_cutoff)
+    graces: list[float] = []
+    reason: list[str] = []
+
+    class _Handle:
+        def stop(self, grace_period_s: float) -> None:
+            graces.append(grace_period_s)
+            if grace_period_s == 0.0 and not zero_stop.is_set():
+                reason.append(captured["w"]._stop_reason)
+                zero_stop.set()
+
+    def gen(_job):
+        yield ScopeStarted(scope_id="a")
+        yield from _passing_events("a", "a:0")
+        assert first_handled.wait(10.0)
+        raise WorkerExitError(1, "worker 退出码 1")
+
+    class _Sink(CollectSink):
+        def __call__(self, job, event) -> None:
+            super().__call__(job, event)
+            if isinstance(event, ScopeDone):
+                a_done.set()
+
+    def on_interrupt(level: int) -> None:
+        if level == 1:
+            first_handled.set()
+
+    res = schedule(_rm([_job("a")]), lambda _name: _HandleEngine({"a": (_Handle(), gen)}), _Sink(),
+                   opts=ScheduleOpts(max_concurrency=1, heartbeat_interval_s=heartbeat_s, grace_period_s=1.0, interrupt_poll_s=0.02,
+                                     interrupt=lambda: 2 if late.is_set() else (1 if a_done.is_set() else 0),
+                                     on_interrupt=on_interrupt))
+    assert zero_stop.wait(10.0)  # 零宽限的停止在另起的线程里发出，schedule 返回时不一定已经发出
+    jr = res.results[0]
+    assert (jr.status, jr.error_type, jr.message) == (Status.ERROR, "engine_error", _EXIT_1_MESSAGE)
+    assert (zero_stop_seen_in_check, graces, reason) == ([False], [0.0], ["none"])
 
 
 @pytest.mark.parametrize("heartbeat_s", [0, 0.05], ids=["no-reader-thread", "reader-thread"])

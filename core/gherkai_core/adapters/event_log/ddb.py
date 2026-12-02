@@ -25,11 +25,16 @@ events 表（FargateEngine 已实际运行过），本类只是**读**它们 + �
 **读端截断**（ADR 0034 机制二「事件流截断」小节「读端怎样截断」条）：每个 scope 的 worker 条目按序号经共用的 `_truncate.truncate_scope`
 逐条解码（`_decode_worker_item`：先核条目形态，再把 `body` 交给 `wire.event_from_line`），在第一条不合协议的条目处交出截断记录，
 那一条与之后的 worker 条目不交出；退出记录照常交出，一个 scope 截断不连带别的 scope。退出条目由平台写、归 run 记录格式版本管，解不出时
-原样抛出，不在截断规则之内。
+按产品缺陷抛出（不是 `EventProtocolViolation`），不在截断规则之内。
+
+**逐页解码**：一个 scope 的条目边翻页边解码，不先攒齐全部页；解码之后只留要交出的记录，原始条目（连同读端不用的额外属性）随所在的
+页释放。截断之后照旧翻完余下的页，只为认出退出键上的条目（它排在 worker 执行事件段之后），之后的 worker 条目读到之后不再保留。所以读一个
+scope 占用的内存以交出的记录加一页原始条目为界，与截断之后还有多少条目无关，一个 scope 的坏尾部不会使同一次读取交不出别的 scope
+的结果；发出的查询与这个 scope 没有截断时相同（ADR 0034 机制二「事件流截断」小节「云端停掉被截断的 job 的 task」条：不新增读取）。
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
@@ -92,38 +97,47 @@ class DdbEventLog:
 
         按 `PK=run_id#scope_id` Query 即分流（只返回本 run 本 scope 的事件，不需要 dispatcher）；Query 是非破坏性读，重读无副作用、
         不需要去重表；每次都是强一致的全量读、没有游标（ADR 0024「DynamoDB 作 events-out 传输」节「消费天然定向 + 天然幂等」条与
-        「读一致性」条）。每个 scope 先翻完全部页：退出键上的条目解成退出记录，其余条目按序号经共用的截断一处逐条解码（见模块头
-        「读端截断」段）。每个 scope 交出截断之前的事件记录、截断时另有一条截断记录，再交出退出记录。"""
+        「读一致性」条）。每个 scope 逐页读：退出键上的条目解成退出记录，其余条目在读到的那一页里按序号经共用的截断一处逐条解码；截断
+        之后翻完余下的页，只认退出键上的条目（见模块头「读端截断」「逐页解码」两段）。每个 scope 交出截断之前的事件记录、截断时另有一条
+        截断记录，再交出退出记录。"""
         recs: list[EventRecord] = []
         for scope_id in self._scope_ids:
-            worker_items: list[Mapping] = []
             exits: list[EventRecord] = []
-            # 逐 scope 全量 Query（含翻页；SK 升序保序）。worker 段 + 可能的 task_exited 高位 item 都在同 PK 下。
-            # ConsistentRead：本读面是 reconcile 的投影输入，worker 的尾事件与退出观察者的写入紧接着
-            # 就要被读到——最终一致读可能漏掉刚写的尾事件，让投影把已完成 job 判成仍在运行（ADR 0030 决定六）。
-            kwargs = {
-                "TableName": self._table_name,
-                "KeyConditionExpression": "#pk = :pk",
-                "ExpressionAttributeNames": {"#pk": PK_ATTR},
-                "ExpressionAttributeValues": {":pk": {"S": events_pk(self._run_id, scope_id)}},
-                "ScanIndexForward": True,
-                "ConsistentRead": True,
-            }
-            while True:
-                resp = self._client.query(**kwargs)
-                for item in resp.get("Items", []):
-                    if _number(item.get(SK_ATTR)) == EXIT_SK:
-                        exits.append(_exit_record(scope_id, item))
-                    else:
-                        worker_items.append(item)
-                last_key = resp.get("LastEvaluatedKey")
-                if not last_key:
-                    break
-                kwargs["ExclusiveStartKey"] = last_key  # 原始形态的键，原样透传
+            worker_items = self._worker_items(scope_id, exits)
             recs.extend(truncate_scope(scope_id, worker_items,
                                        decode=lambda item, sid=scope_id: _decode_worker_item(sid, item), position=_position))
+            for _ in worker_items:  # 截断之后翻完余下的页：退出键上的条目照常收进 exits，worker 条目不再解码、不再保留
+                pass
             recs.extend(exits)
         return recs
+
+    def _worker_items(self, scope_id: str, exits: list[EventRecord]) -> Iterator[Mapping]:
+        """逐页查询一个 scope 的原始条目，worker 条目按序号逐条交出，退出键上的条目解成退出记录追加到 exits。取下一页之前释放这一页，
+        同一时刻只持有一页原始条目（见模块头「逐页解码」段）。"""
+        # 逐 scope 全量 Query（含翻页；SK 升序保序）。worker 段 + 可能的 task_exited 高位 item 都在同 PK 下。
+        # ConsistentRead：本读面是 reconcile 的投影输入，worker 的尾事件与退出观察者的写入紧接着
+        # 就要被读到——最终一致读可能漏掉刚写的尾事件，让投影把已完成 job 判成仍在运行（ADR 0030 决定六）。
+        kwargs = {
+            "TableName": self._table_name,
+            "KeyConditionExpression": "#pk = :pk",
+            "ExpressionAttributeNames": {"#pk": PK_ATTR},
+            "ExpressionAttributeValues": {":pk": {"S": events_pk(self._run_id, scope_id)}},
+            "ScanIndexForward": True,
+            "ConsistentRead": True,
+        }
+        while True:
+            resp = self._client.query(**kwargs)
+            items, last_key = resp.get("Items", []), resp.get("LastEvaluatedKey")
+            del resp  # 这一页此后只经 items 引用，下面释放 items 即释放整页
+            for item in items:
+                if _number(item.get(SK_ATTR)) == EXIT_SK:
+                    exits.append(_exit_record(scope_id, item))
+                else:
+                    yield item
+            del items  # 取下一页时，这一页只剩最后处理的条目还被引用（循环变量与取用方各持有至多一条）
+            if not last_key:
+                return
+            kwargs["ExclusiveStartKey"] = last_key  # 原始形态的键，原样透传
 
     @staticmethod
     def _emit_ts(expires_at: int) -> float:
@@ -212,15 +226,20 @@ def _number(value: object) -> Decimal | None:
     return number if number.is_finite() else None
 
 
+def _integral(number: Decimal | None) -> int | None:
+    """有限的十进制数取值是整数时给出这个整数（`1E+2`、`100.0` 都是 100），否则为 None。按精确的十进制值判，通过之后才转成 int。"""
+    if number is None or number != number.to_integral_value():
+        return None
+    return int(number)
+
+
 def _positive_int(value: object, upper: int, *, inclusive: bool) -> int | None:
     """类型为 N、取值是不超过（inclusive 为假时小于）upper 的正整数时给出这个整数，否则为 None。范围与是否整数都按精确的十进制值判，
     全部通过之后才转成 int。"""
     number = _number(value)
     if number is None or number <= 0 or (number > upper if inclusive else number >= upper):
         return None
-    if number != number.to_integral_value():
-        return None
-    return int(number)
+    return _integral(number)
 
 
 def _actual(value: object) -> str:
@@ -263,16 +282,20 @@ def _decode_worker_item(scope_id: str, item: Mapping) -> EventRecord:
 
 
 def _exit_record(scope_id: str, item: Mapping) -> EventRecord:
-    """退出键上的条目按原始形态解成退出记录：exit_code 是 N（缺席为未知），timed_out 是 BOOL（缺席为假），reason 与 exited_at 是 S。
-    退出条目由平台写，解不出时原样抛出（不在截断规则之内，见模块头「读端截断」段）。"""
+    """退出键上的条目按原始形态解成退出记录：exit_code 是 N、按十进制的整数值读（与 seq、expires_at 同一种判法，存储规范化数值的写法
+    不影响取值；缺席为未知），timed_out 是 BOOL（缺席为假），reason 与 exited_at 是 S。退出条目由平台写，解不出时按产品缺陷抛出（退出码
+    不是整数时为 ValueError），都不是 `EventProtocolViolation`，不在截断规则之内（见模块头「读端截断」段）。"""
     ec = item.get(EXIT_CODE_ATTR)
+    exit_code = None if ec is None else _integral(_number(ec))
+    if ec is not None and exit_code is None:
+        raise ValueError(f"退出记录的 {EXIT_CODE_ATTR} 属性须为整数，{_actual(ec)}")
     timed_out = item.get(_TIMED_OUT_ATTR)
     reason = item.get(_REASON_ATTR)
     at = item.get(_EXITED_AT_ATTR)
     return EventRecord(
         scope_id=scope_id, kind="exit",
         exited=TaskExited(scope_id=scope_id,
-                          exit_code=int(ec["N"]) if ec is not None else None,
+                          exit_code=exit_code,
                           timed_out=timed_out["BOOL"] if timed_out is not None else False,
                           reason=reason["S"] if reason is not None else None,
                           exited_at=instant_from_iso(at["S"]) if at is not None else None),

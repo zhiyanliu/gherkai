@@ -266,6 +266,33 @@ def test_build_cloud_event_log_builds_a_low_level_client_for_the_given_region_an
     assert client.queried == [("t-events", "r1#a")]
 
 
+def test_build_cloud_event_log_reads_back_an_event_through_the_default_client(monkeypatch):
+    """不注入句柄、不替换建 client 的钩子：经默认装配从 moto 的 events 表读回 worker 按原始形态写下的一条事件。守的是读端拿到独立的
+    低层 client：换成 Table 资源自带的 client 时，它把原始形态的分区键再编组一层，查回零条，云端 explain 会把已有的事件显示成没有读到
+    （ADR 0024「条目形态」条）。"""
+    import boto3
+    from moto import mock_aws
+
+    from gherkai_core.adapters.event_log.ddb import EVENTS_TTL_S
+    from gherkai_core.adapters.fargate_engine import events_pk
+
+    for k, v in (("AWS_ACCESS_KEY_ID", "testing"), ("AWS_SECRET_ACCESS_KEY", "testing"), ("AWS_DEFAULT_REGION", "us-east-1")):
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    with mock_aws():
+        writer = boto3.client("dynamodb", region_name="us-east-1")
+        writer.create_table(
+            TableName="t-events", BillingMode="PAY_PER_REQUEST",
+            KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "seq", "KeyType": "RANGE"}],
+            AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "seq", "AttributeType": "N"}])
+        writer.put_item(TableName="t-events", Item={
+            "pk": {"S": events_pk("r1", "a")}, "seq": {"N": "1"}, "expires_at": {"N": str(1000 + EVENTS_TTL_S)},
+            "body": {"S": '{"type":"scope_started","scopeId":"a","sessionId":"s"}'}})
+        log = compose.build_cloud_event_log(events_table="t-events", run_id="r1", scope_ids=["a"], region="us-east-1")
+        assert [(r.scope_id, r.kind, r.seq, r.event.type, r.emit_ts) for r in log.records()] == [
+            ("a", "event", 1, "scope_started", 1000.0)]
+
+
 def test_build_engines_injects_extra_http_headers_env(monkeypatch, midscene_env_cmd):
     """extra_http_headers（ADR 0035 决策 4）→ 两 worker env 注 GHERKAI_EXTRA_HTTP_HEADERS（JSON）；
     不传则**不注入、且清掉宿主继承的同名值**（该键由组合根拥有，见 compose._COMPOSE_OWNED_WORKER_ENV）。"""

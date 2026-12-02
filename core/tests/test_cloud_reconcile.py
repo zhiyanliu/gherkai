@@ -7,6 +7,7 @@ moto 抓不到的真 DDB Stream 触发 / EventBridge / 真 Fargate 是真实运�
 from __future__ import annotations
 
 import json
+import weakref
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -102,13 +103,19 @@ def test_ddb_record_exit_independent_keyspace(events_table):
 
 def test_ddb_has_exit_single_scope(events_table):
     """has_exit 只看本 scope 的退出记录（超时处置的「已在即让路」判据，不重放整 run）：有退出记录才 True，
-    只有 worker 事件的 scope / 同 run 别的 scope 都 False。"""
+    只有 worker 事件的 scope / 同 run 别的 scope 都 False。每次点查是 events 表上一次强一致的 GetItem、键是这个 scope 的退出键：判据是
+    刚写下的退出记录在不在，最终一致读会漏看在途的写入、去处置一个本可当场让路的 job。参数在 SDK 组装请求的那一步取得，是实际发出的那一份。"""
     _passed_worker_events(events_table, "a")
-    log = _log(["a", "b"])
+    client = _client()
+    sent: list[dict] = []
+    client.meta.events.register("before-parameter-build.dynamodb.GetItem", lambda params, **_: sent.append(dict(params)))
+    log = DdbEventLog(client, _EVENTS_TABLE, "run-1", ["a", "b"])
     assert log.has_exit("a") is False  # 有 worker 事件但无退出记录
     log.record_exit("a", 0)
     assert log.has_exit("a") is True
     assert log.has_exit("b") is False  # 同 run 别的 scope 不串扰
+    assert sent == [{"TableName": _EVENTS_TABLE, "Key": {"pk": {"S": events_pk("run-1", sid)}, "seq": {"N": str(EXIT_SK)}},
+                     "ConsistentRead": True} for sid in ("a", "a", "b")]
 
 
 def test_ddb_record_exit_exited_at_roundtrip_and_omitted_when_absent(events_table):
@@ -341,9 +348,10 @@ def test_an_entry_of_the_wrong_shape_truncates_only_its_scope(events_table, item
 
 
 def test_the_first_failing_item_of_the_entry_shape_is_reported_in_the_fixed_order(events_table):
-    """几项同时不合时按「不带 item_type、seq、body、expires_at」的次序报第一项；条目形态先于事件行核对：body 是字符串但不是 JSON、
-    expires_at 又缺席时报 expires_at。"""
+    """几项同时不合时按「不带 item_type、seq、body、expires_at」的次序报第一项，相邻的每两项都在同一条条目里同时不合（item_type 与
+    seq 同时不合时报 item_type）；条目形态先于事件行核对：body 是字符串但不是 JSON、expires_at 又缺席时报 expires_at。"""
     cases = [
+        (_with("1.5", item_type={"S": "exit"}, body={"B": b"x"}, expires_at=None), "事件条目不得带 item_type 属性，实际类型为 S"),
         (_with(item_type={"S": "exit"}, body={"B": b"x"}, expires_at=None), "事件条目不得带 item_type 属性，实际类型为 S"),
         (_with("1.5", body={"B": b"x"}, expires_at=None), f"{_SEQ_RULE}，实际类型为 N"),
         (_with(body={"B": b"x"}, expires_at={"S": "x"}), f"{_BODY_RULE}，实际类型为 B"),
@@ -418,6 +426,75 @@ def test_a_truncation_on_the_first_page_keeps_the_exit_record_on_the_next_page()
     assert (views["a"].truncation, views["b"].truncation) == (reason, None)
 
 
+class _Tracked(dict):
+    """可以取弱引用的原始条目与属性取值：测试据此查看读端还引用着哪些。"""
+
+
+class _LazyPagesClient:
+    """按需生成各页的低层 client 替身，自己不留生成过的条目：scope a 有 `pages` 页 worker 条目，每页 `per_page` 条、每条带一项读端不用的
+    大属性（`zz`），`bad_first` 时第一条的 body 是二进制（读端在那一条截断），退出记录在最后一页；scope b 是一组正常的事件加退出记录。
+    每次查询记下参数（`calls`），并记下这一刻之前生成的 a 的原始条目与额外属性还有几个仍被引用（`alive_at_query`）。"""
+
+    def __init__(self, pages: int, *, bad_first: bool, per_page: int = 20, pad: int = 2000):
+        self.pages, self.bad_first, self.per_page, self.pad = pages, bad_first, per_page, pad
+        self.calls: list[dict] = []
+        self.refs: list[weakref.ref] = []
+        self.alive_at_query: list[int] = []
+
+    def alive(self) -> int:
+        return sum(ref() is not None for ref in self.refs)
+
+    def query(self, **kw):
+        self.calls.append(kw)
+        self.alive_at_query.append(self.alive())
+        pk = kw["ExpressionAttributeValues"][":pk"]["S"]
+        exit_item = {"pk": {"S": pk}, "seq": {"N": str(EXIT_SK)}, "item_type": {"S": "exit"}, "exit_code": {"N": "0"}}
+        if pk == events_pk("run-1", "b"):
+            bodies = ['{"type":"scope_started","scopeId":"b"}', _step_body(0), '{"type":"scope_done","scopeId":"b"}']
+            return {"Items": [{"pk": {"S": pk}, **_raw_item(str(i), body)} for i, body in enumerate(bodies, start=1)] + [exit_item]}
+        start = kw.get("ExclusiveStartKey")
+        index = 0 if start is None else int(start["seq"]["N"]) // self.per_page
+        items = []
+        for seq in range(index * self.per_page + 1, (index + 1) * self.per_page + 1):
+            extra = _Tracked(S=f"{seq:0{self.pad}d}")
+            item = _Tracked(pk={"S": pk}, **_raw_item(str(seq), _step_body(seq)), zz=extra)
+            if seq == 1 and self.bad_first:
+                item["body"] = {"B": b"\x00\xff"}
+            self.refs += [weakref.ref(item), weakref.ref(extra)]
+            items.append(item)
+        if index + 1 < self.pages:
+            return {"Items": items, "LastEvaluatedKey": {"pk": {"S": pk}, "seq": {"N": str((index + 1) * self.per_page)}}}
+        return {"Items": items + [exit_item]}
+
+
+def test_a_long_scope_is_decoded_page_by_page_and_its_raw_entries_are_not_kept():
+    """读一个 scope 占用的内存以交出的记录加一页原始条目为界（`DdbEventLog` 模块头「逐页解码」段）：scope a 有 30 页条目、每条带一项
+    读端不用的大属性，取下一页时之前各页的原始条目至多还引用着一条（连同它的额外属性是两个对象），读完之后一条不留。a 在第一条就截断时
+    同样如此，占用与截断之后还有多少页无关，同一次读取照常交出 b；截断之后照旧翻完余下的页、认出最后一页上的退出记录，发出的查询与没有
+    截断时逐项相同（逐页、强一致、续上一页的键）。先攒齐全部页再截断时，取第 30 页时还引用着前 29 页的全部原始条目。"""
+    pages, per_page = 30, 20
+    outcomes = {}
+    for bad_first in (True, False):
+        client = _LazyPagesClient(pages, bad_first=bad_first, per_page=per_page)
+        recs = DdbEventLog(client, _EVENTS_TABLE, "run-1", ["a", "b"]).records()
+        assert max(client.alive_at_query) <= 2, (bad_first, client.alive_at_query)
+        assert client.alive() == 0
+        outcomes[bad_first] = recs, client.calls
+    truncated, truncated_calls = outcomes[True]
+    assert [(r.scope_id, r.kind, r.seq) for r in truncated] == [
+        ("a", "truncated", 1), ("a", "exit", None), ("b", "event", 1), ("b", "event", 2), ("b", "event", 3), ("b", "exit", None)]
+    assert truncated[0].reason == f"worker 异常：{_BODY_RULE}，实际类型为 B"
+    clean, clean_calls = outcomes[False]
+    a = [r for r in clean if r.scope_id == "a"]
+    assert [(r.kind, r.seq) for r in a] == [("event", s) for s in range(1, pages * per_page + 1)] + [("exit", None)]
+    assert truncated_calls == clean_calls
+    pk_a = events_pk("run-1", "a")
+    calls_a = [kw for kw in truncated_calls if kw["ExpressionAttributeValues"][":pk"]["S"] == pk_a]
+    assert [kw.get("ExclusiveStartKey") for kw in calls_a] == [None] + [
+        {"pk": {"S": pk_a}, "seq": {"N": str(i * per_page)}} for i in range(1, pages)]
+    assert all(kw["ConsistentRead"] is True for kw in truncated_calls)
+
+
 def test_rereading_the_same_entries_gives_the_same_records(events_table):
     """截断的事实源是那条坏条目本身（ADR 0034 机制二「事件流截断」小节「截断的事实源」条）：同一份数据重读一遍，records 逐项相同。"""
     _seed_around(_with(body={"SS": ["x", "y", "z"]}))
@@ -470,8 +547,8 @@ def test_only_the_reserved_key_holds_the_exit_record(events_table):
 
 def test_the_exit_record_is_decoded_from_its_raw_attributes(events_table):
     """退出键上的条目按原始形态解码：exit_code 是 N，timed_out 是 BOOL，reason 与 exited_at 是 S；存下的属性与经 Table 资源写时逐字段
-    相同（exit_code 读回为数，timed_out 为布尔）。退出条目由平台写，解不出时原样抛出、不按截断处理（这里 exited_at 不是带时区的
-    ISO 串）。"""
+    相同（exit_code 读回为数，timed_out 为布尔）。退出条目由平台写，解不出时按产品缺陷抛出、不按截断处理（这里 exited_at 不是带时区的
+    ISO 串，解析时刻的错误原样抛出）。"""
     at = datetime(2026, 11, 8, 10, 5, 1, tzinfo=timezone.utc)
     log = _log(["a", "b"])
     log.record_exit("a", 137, timed_out=True, reason="TaskFailedToStart: x", exited_at=at)
@@ -488,6 +565,24 @@ def test_the_exit_record_is_decoded_from_its_raw_attributes(events_table):
     with pytest.raises(ValueError) as exc:
         log.records()
     assert not isinstance(exc.value, EventProtocolViolation)  # 违约类型是 ValueError 的子类，这里要的是原样抛出的那一种
+
+
+def test_the_exit_code_is_read_by_its_integer_value(events_table):
+    """退出码按十进制的整数值读，与 seq、expires_at 同一种判法：同一个 100 写成 1E+2 或 100.0 都读成 100（真实的 DynamoDB 存储时规范化
+    数值，替身原样存）。是否整数与读出的值都按精确的十进制值：2 的 53 次方加 1 逐位读回，小数部分超出浮点精度的取值也不是整数。不是整数的
+    与类型不是 N 的按产品缺陷抛 ValueError：不是违约类型、不按截断处理，那一句写属性与实际的类型标记、不回显取值。"""
+    cases = (("100", 100), ("1E+2", 100), ("100.0", 100), (str(2 ** 53 + 1), 2 ** 53 + 1))
+    for i, (raw, _) in enumerate(cases):
+        _put_raw(f"s{i}", {"seq": {"N": str(EXIT_SK)}, "item_type": {"S": "exit"}, "exit_code": {"N": raw}})
+    assert [(r.kind, r.exited.exit_code) for r in _log([f"s{i}" for i in range(len(cases))]).records()] == [
+        ("exit", code) for _, code in cases]
+    for scope, value, tag in (("fraction", {"N": "1.5"}, "N"), ("beyond_float", {"N": "100.00000000000000000000000000000000001"}, "N"),
+                              ("string", {"S": "100"}, "S")):
+        _put_raw(scope, {"seq": {"N": str(EXIT_SK)}, "item_type": {"S": "exit"}, "exit_code": value})
+        with pytest.raises(ValueError) as exc:
+            _log([scope]).records()
+        assert not isinstance(exc.value, EventProtocolViolation)
+        assert str(exc.value) == f"退出记录的 exit_code 属性须为整数，实际类型为 {tag}"
 
 
 # ---------- CloudLauncher ----------

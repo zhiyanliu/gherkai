@@ -3675,12 +3675,13 @@ def _explain_recover(results, recover, *, states: "Mapping[str, JobState]", uncl
     设备 job 另接到设备控制台核对的一句（`_unread_sessions_reason`）。
 
     返回 (recovered, truncations, errors)：recovered 按 scope_id 给读到了事件的 job 的 `RecoveredScope`；truncations 按 scope_id 给
-    这次读取里事件流截断的原因（`RecoveredScope.truncation`），普通事件为零的 job 也在其中：第一条就是坏条目时截断这一事实不随「没有
-    读到这个 job 的事件」那一出口丢掉（ADR 0042 决策四「数据来源」段）；errors 按 scope_id 给原因，由 explain_to_dict 落到该 scope 的
+    这次读取里事件流截断的原因（`RecoveredScope.truncation`；归约意外出错的 job 由 `project.scope_truncation` 从同一份记录取），
+    普通事件为零的 job 与归约出错的 job 也在其中：截断这一事实不随「没有读到这个 job 的事件」与「归约时意外出错」两个出口丢掉（ADR
+    0042 决策四「数据来源」段）；errors 按 scope_id 给原因，由 explain_to_dict 落到该 scope 的
     aborted_hint，补到了 step 而没有读到会话记录的 job 与 recovered 两边都有。普通事件为零的 job 不进 recovered：渲染层据「recovered
     里有它」认定读到了它的事件、step 已照常补上（`render._recovery_hint_prefix`），没有读到事件时提示要连同 step 与会话记录一并说明。
     """
-    from gherkai_core.project import recover_from_events
+    from gherkai_core.project import recover_from_events, scope_truncation
     needing = [jr for jr in results if jr.scope_id not in unclaimed
                and (jr.scope_id in claimed_without or _needs_recovery(jr))]
     errors = _events_withheld([states[jr.scope_id] for jr in needing], events_retention_s)
@@ -3697,6 +3698,11 @@ def _explain_recover(results, recover, *, states: "Mapping[str, JobState]", uncl
             rec = recover_from_events(jr.job, mine, recorded={sr.scenario_id for sr in jr.scenarios})
         except Exception as e:  # 归约时意外出错（产品自身的缺陷）：只落这个 job 的原因，与读取时意外出错同一类的一句
             errors[jr.scope_id] = _recovery_defect(e)
+            # 截断是读回的记录本身记着的事实、不经归约（补取交出的截断也出自这一处）：归约出错时照样从这份记录取下，不随这个 job 的
+            # 补取失败一起丢掉（ADR 0042 决策四「数据来源」段）
+            truncation = scope_truncation(mine)
+            if truncation is not None:
+                truncations[jr.scope_id] = truncation
             continue
         if rec.truncation is not None:
             truncations[jr.scope_id] = rec.truncation
