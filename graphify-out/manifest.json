@@ -480,9 +480,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0034-detached-batch-reconciler.md": {
-    "mtime": 1796180936.9722018,
-    "seen": 1796182760.286231,
-    "ast_hash": "9a5e633be4ed5f35bb6b197f135f4617",
+    "mtime": 1796185664.1595352,
+    "seen": 1796186144.5406542,
+    "ast_hash": "65ea6f8950eada87c5a09ed2281374f3",
     "semantic_hash": ""
   },
   "engines/midscene/README.md": {
@@ -1134,9 +1134,9 @@
     "semantic_hash": ""
   },
   "deploy_aws/gherkai_deploy_aws/lambdas/reconciler.py": {
-    "mtime": 1796179722.7528682,
-    "seen": 1796180341.643818,
-    "ast_hash": "6c9692f2e566eebf54b8e7ffc5ce0ac9",
+    "mtime": 1796185664.1276565,
+    "seen": 1796186144.5404649,
+    "ast_hash": "1cf0a9f64e1930deec41c7169fe29ad0",
     "semantic_hash": ""
   },
   "deploy_aws/gherkai_deploy_aws/names.py": {
@@ -1194,9 +1194,9 @@
     "semantic_hash": ""
   },
   "deploy_aws/tests/test_lambda_handlers.py": {
-    "mtime": 1796179722.7531354,
-    "seen": 1796180341.6438231,
-    "ast_hash": "fd187999488dd22bf3c1237615bb3500",
+    "mtime": 1796185664.1279216,
+    "seen": 1796186144.5404701,
+    "ast_hash": "b369ccd6b551561f9cdc085f9dc7480b",
     "semantic_hash": ""
   },
   "deploy_aws/gherkai_deploy_aws/container.py": {
@@ -1254,9 +1254,9 @@
     "semantic_hash": ""
   },
   "deploy_aws/DEVELOPMENT.md": {
-    "mtime": 1796179722.7527173,
-    "seen": 1796180341.643956,
-    "ast_hash": "d3ca32cf8045b28d387e834e04a87b42",
+    "mtime": 1796185664.1274984,
+    "seen": 1796186144.5406342,
+    "ast_hash": "fe13306027c17f865513e28db1b44da5",
     "semantic_hash": ""
   },
   "engines/midscene/DEVELOPMENT.md": {
@@ -2994,9 +2994,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796184800.391257,
-    "seen": 1796184807.1851552,
-    "ast_hash": "976c0a9d24ae42967bc5493658a78c27",
+    "mtime": 1796185664.1601863,
+    "seen": 1796186144.540677,
+    "ast_hash": "d0a6d1a8eb9eac913d0612aa2630c1c3",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {

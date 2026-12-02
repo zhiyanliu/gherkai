@@ -131,10 +131,10 @@ def _job_cutoff(meta, job, claimed_at):
 
 
 def _stop_reason(job, cutoff) -> str:
-    """StopTask 的 reason：哨兵串在前（`exit_from_task` 靠它归因），后面说明是哪一个截止时刻到了。重算不出截止时刻时（缺认领时刻）
-    只说到了时间上限。"""
+    """StopTask 的 reason：哨兵串在前（`exit_from_task` 靠它归因），后面说明是哪一个截止时刻到了。重算不出截止时刻时（缺认领时刻或
+    读不出）只说截止时刻算不出、按已到停止，不说预算或期限已到：这时并不知道它们到了没有。"""
     if cutoff is None:
-        return f"{TIMEOUT_STOP_SENTINEL}: scope reached its time limit"
+        return f"{TIMEOUT_STOP_SENTINEL}: scope's time limit could not be recomputed; stopping it as overdue"
     if cutoff.by == "deadline":
         return f"{TIMEOUT_STOP_SENTINEL}: run deadline {cutoff.at.isoformat()} reached"
     return f"{TIMEOUT_STOP_SENTINEL}: scope exceeded {job.timeout_s:g}s budget"
@@ -225,12 +225,12 @@ _TIE_WAIT_S = 1.0
 # 等到要等的时刻之后，本次调用还要完成的工作所留的秒数，按三种触发各自要做的事分开定：kicker 用 Lambda 剩余时间减去它作为本次可等待
 # 的上界（`_wait_budget_s`），免得等完被超时截断。三者都落在推进 Lambda 的超时（`stack.BackendStack.ADVANCER_TIMEOUT_S`，120 秒）之内，
 # 减去冷启动与过闸的读取之后仍能等满 `_EARLY_WAIT_MAX_S` 的只有前两者；超时的两条约束见 ADR 0033 资源清单 12.。
-# - job 到点停止：列这个 run 的 task（翻页）、分批 DescribeTasks（描述到这个 job 找到还没有停止的 task 为止，最多描述全部批；预留按全部
-#   描述估算）、停一个 task 或补写一条退出记录，再推进一次（读写 runs/events 表，可能起下一个 task）。
+# - job 到点停止：列这个 run 的 task（翻页）、分批 DescribeTasks（描述到找到这个 job 的 task 为止，最多描述全部批；预留按全部描述
+#   估算）、停一个 task 或补写一条退出记录，再推进一次（读写 runs/events 表，可能起下一个 task）。
 _TIMEOUT_HANDLING_RESERVE_S = 30.0
-# - 期限那一次：读一次运行态、逐个点查执行中的 job 有没有退出记录、列整个 run 的 task 并分批描述（描述到要停的 job 都找到还没有停止的
-#   task 为止，最多描述全部批，预留按全部描述估算；已停止的 task ECS 保留约 1 小时，大 run 有几页）、逐个停下（并发上限之内的几个到
-#   二十个），再推进一次。比 job 到点停止多出整个 run 的列举与逐个停止。
+# - 期限那一次：读一次运行态、逐个点查执行中的 job 有没有退出记录、列整个 run 的 task 并分批描述（描述到要停的 job 都找到 task 为止，
+#   最多描述全部批，预留按全部描述估算；已停止的 task ECS 保留约 1 小时，大 run 有几页）、逐个停下（并发上限之内的几个到二十个），再推进
+#   一次。比 job 到点停止多出整个 run 的列举与逐个停止。
 _DEADLINE_HANDLING_RESERVE_S = 45.0
 # - 期限加 300 秒那一次（后端到期结束）：处置读一次提交记录（头与 jobs 对象）与运行态、结束写，写成之后生成报告（被点名的明细每个一次
 #   GetObject，500 个 job 估 10 到 33 秒，未实测，ADR 0033 资源清单 12.），再清扫。它的触发时刻取到下一个整分钟，按文档精度到达时不必
@@ -395,43 +395,16 @@ def _wait_past(moment: _Moment, *, now_fn, sleep_fn, budget_fn=None, on_wake: Ca
 
 
 class _Located(NamedTuple):
-    """一遍列举与描述之后，要找的各个 job 的 task 落在哪里（`_locate_tasks`）。一个 job 恰在下面三种之一：在 tasks 里（定位到它当前的
+    """一遍列举与描述之后，要找的各个 job 的 task 落在哪里（`_locate_tasks`）。一个 job 恰在下面三种之一：在 tasks 里（找到了它的
     task）、在 unlocated 里（这一遍定位不了），或两者都不在（运行中与已停止的两个列表里都确认没有它的 task）。"""
 
-    tasks: dict[str, dict]     # 定位到的 job：scope 标识 → 它当前的 task 对象
+    tasks: dict[str, dict]     # 找到 task 的 job：scope 标识 → 它的 task 对象
     unlocated: frozenset[str]  # 这一遍定位不了的 job 的 scope 标识
-    undescribed: int           # 列出了、这一遍却没有取到描述的 task 数
-
-
-# 读不出创建时刻的 task 在「都已停止取最晚创建的」里排在最前，带创建时刻的总比它新
-_NO_CREATED_AT = _dt.datetime.min.replace(tzinfo=_dt.timezone.utc)
-
-
-def _created_at(task: dict) -> _dt.datetime:
-    """task 对象里的创建时刻（boto3 的 DescribeTasks 给出 datetime；不带时区的按 UTC，与 `_task_stopped_at` 同一种归一化），没有或不是
-    datetime 时为 `_NO_CREATED_AT`。"""
-    value = task.get("createdAt")
-    if isinstance(value, _dt.datetime):
-        return value.replace(tzinfo=_dt.timezone.utc) if value.tzinfo is None else value
-    return _NO_CREATED_AT
-
-
-def _is_stopped(task: dict | None) -> bool:
-    return task is not None and task.get("lastStatus") == "STOPPED"
-
-
-def _more_current(task: dict, held: dict | None) -> bool:
-    """同一个 job 的几个 task 里，task 是否比已选中的 held 更像它当前的那一个：还没有停止的优先，几个都还没有停止时先列出的那个不被替换
-    （期望状态为运行中的列在前）；都已停止的取创建时刻最晚的，创建时刻相同或都读不出时先列出的那个不被替换。"""
-    if held is None:
-        return True
-    if not _is_stopped(held):
-        return False
-    return not _is_stopped(task) or _created_at(task) > _created_at(held)
+    undescribed: int           # 列出了、这一遍描述过的批里却没有取到描述的 task 数
 
 
 def _locate_tasks(run_id: str, ecs, cluster: str, scopes) -> _Located:
-    """为 scopes 里的各个 job 找它当前的 task（ADR 0034「job timeout」节执行方式表 cloud 后台一行）：按启动标识列出期望状态为运行中与
+    """为 scopes 里的各个 job 找它的 task（ADR 0034「job timeout」节执行方式表 cloud 后台一行）：按启动标识列出期望状态为运行中与
     已停止的两类（翻页取全、去重，运行中的在前），按批 DescribeTasks，按 overrides env SCOPE_ID 认出各个 task 属于哪个 job。job 到点停止、
     期限那一次与停掉事件流截断的 job 共用这一处；返回 `_Located`。
 
@@ -439,17 +412,16 @@ def _locate_tasks(run_id: str, ecs, cluster: str, scopes) -> _Located:
     ListTasks 单页最多 100 条，必须翻页：大 run 的 STOPPED task 会超过一页，只取首页同样会把仍在运行的目标判成「无踪」。DescribeTasks 一次
     至多 `_DESCRIBE_TASKS_MAX` 个 ARN，分批传。
 
-    **同一个 job 有几个 task 时选当前的那一个**（`_more_current`），即这个 job 最晚的一次启动：还没有停止的优先，都已停止的取创建时刻
-    最晚的。选中已停止的旧 task 会按它的退出补写，仍在执行的 job 随之结案。停止分支按选中的 task 补写退出记录，与退出观察者写下的同键
-    同内容，前提是这个 task 也是这个 job 最后停止的那一个：观察者每收到一个停止事件都覆盖退出记录，旧 task 晚于新 task 停止时，观察者
-    最后写下的是旧 task 的退出，补写把它覆盖成新 task 的退出（覆盖的规则见 ADR 0034「job timeout」节「`timed_out` 归因链」条）。
-    DescribeTasks 响应里的次序不保证与请求的次序相同，所以按列出的 ARN 次序逐个对应描述，选择不随响应的次序变。
+    **一个 job 只有一个 task**：推进步骤认领成功才为这个 job 启动 task，一个 job 只认领一次，没有重新启动同一个 job 的路径。所以每个 job
+    取按列出的 ARN 次序遇到的第一个属于它的 task（运行中的列表在前）；同一个 job 出现几个 task 时同样取列出次序里的第一个，不为这种状态
+    另设规则。DescribeTasks 响应里的次序不保证与请求的次序相同，所以按列出的 ARN 次序逐个对应描述，取到哪一个不随响应的次序变。要找的
+    job 都已找到时不再描述其余的批：要找的 job 都有 task 时，描述几批只取决于它们的 task 列在第几批，不随已停止的别的 task 有多少变；
+    有 job 一直找不到 task 时（它在两个列表里都没有 task，或它的 task 取不到描述），全部批都要描述，次数随列出的 task 总数增加。
 
-    **描述取不到的 task**：响应的 failures 里的 ARN，或响应里没有它的描述的，都计入 `undescribed`；取不到描述就不知道它属于哪个 job。这一遍
-    有这样的 task 时，没有找到还没有停止的 task 的 job 都算定位不了（进 `unlocated`）：两个列表里都没有它的 task 无从确认，只找到已停止的
-    task 也无从确认它是当前的那一个。还没有停止的 task 按停止分支只发 StopTask 或等它的退出事件，不经它写任何记录，照常算定位到。
-
-    要找的 job 都已找到还没有停止的 task 时不再描述其余的批：之后的批里不会有比它更当前的。ListTasks 与 DescribeTasks 抛出的错误原样抛出。"""
+    **描述取不到的 task**：列出的 ARN 在响应里没有它的描述（ECS 把它放进 failures，或响应里没有它）时计入 `undescribed`；取不到描述就
+    不知道它属于哪个 job。已经找到 task 的 job 照常处置，不论它的 task 是运行中还是已停止：它的 task 就是这一个。没有找到 task 的 job，
+    在这一遍有描述取不到的 task 时算定位不了（进 `unlocated`）：两个列表里都没有它的 task 无从确认，补写判为超时的未知退出会把仍在执行的
+    job 结案。提前结束时没有描述的批不计入（那时要找的都已找到，不会有定位不了的 job）。ListTasks 与 DescribeTasks 抛出的错误原样抛出。"""
     arns: list[str] = []
     seen: set[str] = set()
     for desired in ("RUNNING", "STOPPED"):
@@ -467,9 +439,11 @@ def _locate_tasks(run_id: str, ecs, cluster: str, scopes) -> _Located:
             if not token:
                 break
     wanted = frozenset(scopes)
-    chosen: dict[str, dict] = {}
+    found: dict[str, dict] = {}
     undescribed = 0
     for i in range(0, len(arns), _DESCRIBE_TASKS_MAX):
+        if len(found) == len(wanted):  # 要找的都已找到，其余的批不再描述
+            break
         batch = arns[i:i + _DESCRIBE_TASKS_MAX]
         described = {t.get("taskArn"): t for t in ecs.describe_tasks(cluster=cluster, tasks=batch).get("tasks", [])}
         for arn in batch:  # 按列出的次序，不按响应的次序
@@ -478,22 +452,20 @@ def _locate_tasks(run_id: str, ecs, cluster: str, scopes) -> _Located:
                 undescribed += 1
                 continue
             sid = _task_scope_id(task)
-            if sid in wanted and _more_current(task, chosen.get(sid)):
-                chosen[sid] = task
-        if all(sid in chosen and not _is_stopped(chosen[sid]) for sid in wanted):
-            break
-    unlocated = frozenset(sid for sid in wanted if undescribed and (sid not in chosen or _is_stopped(chosen[sid])))
-    return _Located({sid: t for sid, t in chosen.items() if sid not in unlocated}, unlocated, undescribed)
+            if sid in wanted:
+                found.setdefault(sid, task)  # 取列出次序里的第一个
+    unlocated = frozenset(wanted - found.keys()) if undescribed else frozenset()
+    return _Located(found, unlocated, undescribed)
 
 
 def _unlocated_text(run_id: str, scope_id: str, undescribed: int) -> str:
-    """日志与失败说明里对「这一遍定位不了这个 job 当前的 task」（`_Located.unlocated`）的说法：几个 task 的状态取不到、是哪个 job。"""
-    return (f"run={run_id} scope={scope_id} 列出的 task 里有 {undescribed} 个这一遍取不到状态，"
-            "无法确定这个 job 当前的 task")
+    """日志与失败说明里对「这一遍定位不了这个 job 的 task」（`_Located.unlocated`）的说法：几个 task 的状态取不到、是哪个 job。"""
+    return (f"run={run_id} scope={scope_id} 列出的 task 里有 {undescribed} 个这一遍取不到状态，其余的都不是这个 job 的，"
+            "无法确定它有没有 task")
 
 
 class _TaskNotLocated(RuntimeError):
-    """这一遍定位不了这个 job 当前的 task（`_Located.unlocated`），这个 job 没有处置：不停 task、不写退出记录。定时触发的两个入口（job
+    """这一遍定位不了这个 job 的 task（`_Located.unlocated`），这个 job 没有处置：不停 task、不写退出记录。定时触发的两个入口（job
     到点停止与期限那一次）把它记为这次调用的失败，由 AWS 的重试再调用（ADR 0054 决策九第 2 条「失败与批的隔离」）；期限那一次与停 task
     的失败同一取法，其余的 job 照常处置、强制推进照常做，之后才抛出。防御性超时扫描经 job 到点停止得到它时与扫描里别的失败一样隔离在
     调用之内；流带起的停掉事件流截断的 job 不经它，只记日志（`_stop_truncated`）。"""
@@ -504,7 +476,7 @@ class _TaskNotLocated(RuntimeError):
 
 def _stop_job(run_id: str, scope_id: str, task: dict | None, *, job, cutoff, event_log, ecs, cluster: str) -> str:
     """对一个仍 running、没有退出记录、已到截止时刻的 job 做 job 到点停止的三路停止（ADR 0034「job timeout」节执行方式表 cloud 行），
-    task 是 `_locate_tasks` 定位到的它当前的 task，None 表示两个列表里都确认没有它的 task（这一遍定位不了的 job 由调用方记为失败，
+    task 是 `_locate_tasks` 找到的它的 task，None 表示两个列表里都确认没有它的 task（这一遍定位不了的 job 由调用方记为失败，
     `_TaskNotLocated`，不进这里）。job 到点停止与期限那一次共用这一处；返回结果串（日志与测试用）。
 
     - 运行中 → StopTask(reason 以哨兵开头，其余部分按起作用的是预算还是期限分别写，`_stop_reason`) → STOPPED 事件 → exit_observer
@@ -515,7 +487,7 @@ def _stop_job(run_id: str, scope_id: str, task: dict | None, *, job, cutoff, eve
       记录（同内容同键、幂等，含 task 的执行停止时刻），不臆造 timed_out：task 在截止时刻之后自己异常退出的，由投影按退出时刻判为超时。
     两个列表都无踪且无退出记录：预算已尽仍无确认完成 → 补写一条判为超时的未知退出收敛（`record_timed_out_if_absent`）——观察链已断时
     补写是唯一收敛路径。补写只在还没有退出记录时成立：观察者恰在调用方点查之后、补写之前落下真实的退出记录时补写不成立，按退出记录
-    已在返回。cutoff 为 None（缺认领时刻、无从重算）时 StopTask 的说明只说到了时间上限。
+    已在返回。cutoff 为 None（缺认领时刻、无从重算）时 StopTask 的说明只说截止时刻算不出、按已到停止。
 
     找得到 task 的三路在 `_stop_listed_task`，停掉事件流截断的 job 时按截断停的那一支同样经它（`_stop_truncated`）。"""
     if task is not None:
@@ -538,14 +510,13 @@ def _stop_listed_task(run_id: str, scope_id: str, task: dict, *, reason: str, ta
     task」条）。返回结果串（日志与测试用）。
 
     - 已停止（调用方读到它还没有退出记录：STOPPED 事件丢投，或观察者还没写到）：按 task 对象写下退出记录（`exit_from_task`，与观察者同一
-      算法；task 是这个 job 最晚的一次启动，它也是最后停止的那一个时与观察者写下的同键同内容，见 `_locate_tasks`），超时标志随 ECS 留下的
-      停止原因；
+      算法、同键同内容），超时标志随 ECS 留下的停止原因；
     - 正在停止：不动，退出记录由观察者收到 STOPPED 事件时写；
     - 在执行：StopTask，原因是 reason。
 
     reason 是 StopTask 的停止原因（以超时哨兵开头的才会被观察者记成超时）；tag 是日志前缀，why 是写进停止那一行日志的说明。"""
     arn = task["taskArn"]
-    if _is_stopped(task):
+    if task.get("lastStatus") == "STOPPED":
         # 按 task 对象写下退出记录：与观察者同一算法、同键幂等。观察者可能恰在调用方读过之后写下了同一条，日志因此只说按什么写
         exit_code, timed_out, exit_reason, exited_at = exit_from_task(task)
         event_log.record_exit(scope_id, exit_code, timed_out=timed_out, reason=exit_reason, exited_at=exited_at)
@@ -575,7 +546,7 @@ def _handle_timeout(run_id: str, scope_id: str, built, ecs_client=None, *, wait_
     wait_budget_fn：返回本次调用还能用于等待的秒数（kicker 按 Lambda 剩余时间给出），临睡前才调用（见 `_wait_past`），None 表示只受
     固定上界约束；now_fn / sleep_fn：时钟与等待，供测试注入；时钟缺省取组合根唯一的墙钟读取点 `compose.now`。
 
-    之后：列这个 run 的 task、找到这个 job 当前的那个（`_locate_tasks`，找到还没有停止的即不再描述其余的批），交给三路停止
+    之后：列这个 run 的 task、找到这个 job 的那个（`_locate_tasks`，找到即不再描述其余的批），交给三路停止
     （`_stop_job`）；这一遍定位不了时不处置，抛出 `_TaskNotLocated`，与列 task、停 task 的失败一样原样抛出：job 到点停止的触发把它记为
     这次调用的失败、由 AWS 的重试再调用，防御性超时扫描把它隔离在调用之内。返回结果串（日志/测试断言用）。"""
     import boto3
@@ -633,7 +604,7 @@ def _scan_overdue_timeouts(run_id: str, built, *, ecs_client=None) -> bool:
     由清扫停掉。
 
     逐个 job 隔离：某个 job 的处置失败时记下、接着处置其余的，全部处置完之后抛出第一个失败（与期限那一次的停止同一取法：一个停不掉的
-    job 不让同一 run 里别的 job 留到下一次推进）；调用方把它隔离在这次调用之内、只记日志。这一遍定位不了某个 job 当前的 task
+    job 不让同一 run 里别的 job 留到下一次推进）；调用方把它隔离在这次调用之内、只记日志。这一遍定位不了某个 job 的 task
     （`_TaskNotLocated`）同样算这个 job 的处置失败。"""
     from gherkai_core.model import TERMINAL_STATUSES, Status
     from gherkai_runtime import compose
@@ -1024,13 +995,14 @@ def _stop_truncated(run_id: str, targets, built: _Assembled, backend: _Backend, 
     - 未过：按截断停，复用同一个停止分支里找得到 task 的三路（`_stop_listed_task`），停止原因是 `_TRUNCATED_STOP_REASON`；两个列表都
       找不到 task 时什么也不写，只记一行日志：截止之前找不到多半是刚启动的 task 还列不出，补写会提前结束 job、空出名额而 task 仍在执行，
       留给之后的调用与这个 job 自己的到点停止。
-    不另点查退出记录：推进步骤这一遍已读到它没有退出记录；之后观察者才写下的，按 task 对象补写的与它同键同内容（同一个 job 有几个 task
-    时的前提见 `_locate_tasks`），补写超时本身是只在没有退出记录时成立的条件写。
+    不另点查退出记录：推进步骤这一遍已读到它没有退出记录；之后观察者才写下的，按 task 对象补写的与它同键同内容，补写超时本身是只在
+    没有退出记录时成立的条件写。
 
-    整个 run 只列一次 task，为各个 job 找它当前的那一个（`_locate_tasks`，与 job 到点停止同一处、同一个选法），要找的都找到还没有停止的
-    task 即不再描述其余的批。这一遍定位不了的 job（有 task 的描述取不到）不论截止时刻过没过都不停、不写，只记一行日志，不算失败，留给
-    之后的调用与它自己的到点停止（定时触发的两个入口把同一情形记为失败，`_TaskNotLocated`）。列 task 的失败原样抛出。逐个 job 隔离：某个 job 的停止失败时记下、接着停别的，全部试过之后抛出
-    第一个失败；调用方把它隔离在这次调用之内、只记日志（ADR 0054 决策九第 2 条「失败与批的隔离」）。"""
+    整个 run 只列一次 task，为各个 job 找它的那一个（`_locate_tasks`，与 job 到点停止同一处、同一个取法），要找的都找到即不再描述其余的
+    批。这一遍定位不了的 job（没有找到它的 task，又有 task 的描述取不到）不论截止时刻过没过都不停、不写，只记一行日志，不算失败，留给
+    之后的调用与它自己的到点停止（定时触发的两个入口把同一情形记为失败，`_TaskNotLocated`）。列 task 的失败原样抛出。逐个 job 隔离：
+    某个 job 的 StopTask 或退出记录的写入失败时记下、接着处置别的，全部试过之后记一行汇总（逐个列出没有处置完的 job 与各自的原因，
+    `_failed_jobs_text`），抛出第一个失败；调用方把它隔离在这次调用之内、只记日志（ADR 0054 决策九第 2 条「失败与批的隔离」）。"""
     from gherkai_runtime import compose
 
     now_fn = now_fn or compose.now
@@ -1059,11 +1031,22 @@ def _stop_truncated(run_id: str, targets, built: _Assembled, backend: _Backend, 
                 _stop_listed_task(run_id, sid, task, reason=_TRUNCATED_STOP_REASON, tag="truncated",
                                   why="事件流在一条不合协议的事件处截断", event_log=event_log, ecs=backend.ecs,
                                   cluster=backend.cluster)
-        except Exception as exc:  # 记下、接着停别的，全部试过之后再抛出
+        except Exception as exc:  # 记下、接着处置别的，全部试过之后再抛出
             failures.append((sid, exc))
     if failures:
-        print(f"truncated: run {run_id} 有 {len(failures)} 个事件流截断的 job 没有停下：{'、'.join(sid for sid, _ in failures)}")
+        print(f"truncated: run {run_id} 有 {len(failures)} 个事件流截断的 job 这一遍没有处置完：{_failed_jobs_text(failures)}")
         raise failures[0][1]
+
+
+# 停止汇总里异常没有说明时那一项的原因（`_failed_jobs_text`）
+_NO_CAUSE_TEXT = "没有说明的错误"
+
+
+def _failed_jobs_text(failures: list[tuple[str, Exception]]) -> str:
+    """停止汇总里逐个列出没有处置完的 job 与各自的原因（按记下的次序，原因是那次失败的异常说明原文）。停止这一段失败的不只是 StopTask：
+    取不到 task 的状态、点查或写入退出记录的失败同样记在这里，所以汇总只说没有处置完，是哪一种由各自的原因说明，不一律说成 task 没有
+    停下。异常没有说明时写一句通用的说法，不留空，也不写异常的类名。"""
+    return "；".join(f"{sid}：{str(exc) or _NO_CAUSE_TEXT}" for sid, exc in failures)
 
 
 # ============================================================================
@@ -1115,7 +1098,8 @@ def _advance(run_id: str, built: _Assembled, backend: _Backend, label: str, *, w
             try:
                 _stop_truncated(run_id, targets, built, backend)
             except Exception as exc:
-                print(f"{label}: run {run_id} 事件流截断的 job 没有全部停下，这次不再重试；它之后再写入事件时会再停，"
+                # 失败的可能是 StopTask，也可能是列 task 或写退出记录，所以这一行不只说没有停下
+                print(f"{label}: run {run_id} 事件流截断的 job 没有全部停下或写成退出记录，这次不再重试；它之后再写入事件时会再处置，"
                       f"到了截止时刻由它自己的到点停止处理：{exc}")
         if not defensive_scan:
             return
@@ -1250,9 +1234,10 @@ def _on_deadline(run_id: str, backend: _Backend, *, budget_fn=None, now_fn=None,
     不做防御性超时扫描。各 job 的截止时刻以期限封顶，确认已过期限时它们都已过，所以这一次与各 job 自己的定时触发是同一处理，只是对整个
     run 列一次 task。停止引出的退出事件带起之后的推进。
 
-    停止这一段的失败（点查退出记录、列 task、这一遍定位不了 job 当前的 task、停 task、补写退出记录）不挡强制推进，推进之后让这次调用失败、由 AWS 的重试再调用（第 2 条
-    「失败与批的隔离」）：各步幂等，重试时已停的不再停（正在停止的不动），推进照常。逐个 job 的点查与停止彼此隔离，某个 job 失败时其余的
-    照常点查、照常停；列 task 是整个 run 一次的调用，它失败时这一次一个 job 也不停（`_stop_due_jobs`）。"""
+    停止这一段的失败（点查退出记录、列 task、这一遍定位不了 job 的 task、停 task、补写退出记录）不挡强制推进，推进之后让这次调用失败、
+    由 AWS 的重试再调用（第 2 条「失败与批的隔离」）：各步幂等，重试时已停的不再停（正在停止的不动），推进照常。逐个 job 的点查与停止
+    彼此隔离，某个 job 失败时其余的照常点查、照常停；列 task 是整个 run 一次的调用，它失败时这一次一个 job 也不停（`_stop_due_jobs`）。
+    推进之前的那一行日志只说没有全部处置完：失败的未必是 StopTask，这时 task 未必还在执行。"""
     from gherkai_core.adapters.run_store.ddb import RunStateUnreadable
     from gherkai_core.run_deadline import deadline_of
     from gherkai_runtime import compose
@@ -1280,7 +1265,7 @@ def _on_deadline(run_id: str, backend: _Backend, *, budget_fn=None, now_fn=None,
         _stop_due_jobs(run_id, state, built, backend)
     except Exception as exc:
         stop_failure = exc
-        print(f"deadline: run {run_id} 执行中的 job 没有全部停下，先照常推进一次，这次调用最后会失败、稍后重试：{exc}")
+        print(f"deadline: run {run_id} 执行中的 job 没有全部处置完，先照常推进一次，这次调用最后会失败、稍后重试：{exc}")
     # 不是流记录带来的推进：不为事件流截断的 job 停 task
     _advance(run_id, built, backend, "kicker", written_scopes=frozenset(), defensive_scan=False)
     if stop_failure is not None:
@@ -1289,12 +1274,14 @@ def _on_deadline(run_id: str, backend: _Backend, *, budget_fn=None, now_fn=None,
 
 def _stop_due_jobs(run_id: str, state, built: _Assembled, backend: _Backend) -> None:
     """期限那一次的停止：对 state（过了期限之后读到的运行态）里执行中、没有退出记录的 job 逐个做 job 到点停止的三路停止（`_stop_job`）。
-    整个 run 只列一次 task（`_locate_tasks`，运行中与已停止的都取全，与 job 到点停止同一个选法），不按 job 逐个列；没有要停的 job 时不列。
-    这一遍定位不了的 job（有 task 的描述取不到）不停、不写，与停止失败同一取法记为这个 job 的失败（`_TaskNotLocated`）。
+    整个 run 只列一次 task（`_locate_tasks`，与 job 到点停止同一个取法，要停的 job 都找到即不再描述其余的批），不按 job 逐个列；没有要停的
+    job 时不列。这一遍定位不了的 job（没有找到它的 task，又有 task 的描述取不到）不停、不写，与停止失败同一取法记为这个 job 的失败
+    （`_TaskNotLocated`）。
 
-    逐个 job 隔离：某个 job 的退出记录点查、定位或停止失败时记下、其余的照常点查、照常停，全部处理完之后抛出第一个失败（与清扫同一取法：
-    一个停不掉的 job 不让同一 run 的别的 job 留到重试）。列 task 是整个 run 一次的调用，它的失败原样抛出。点查与停止之间观察者写下的
-    退出记录不被盖掉：补写未知退出是只在没有退出记录时成立的条件写，按 task 对象落的退出记录与观察者同内容同键。"""
+    逐个 job 隔离：某个 job 的退出记录点查、定位、停 task 或写退出记录失败时记下、其余的照常点查、照常处置，全部处理完之后记一行汇总
+    （逐个列出没有处置完的 job 与各自的原因，`_failed_jobs_text`），抛出第一个失败（与清扫同一取法：一个处置不了的 job 不让同一 run 的
+    别的 job 留到重试）。列 task 是整个 run 一次的调用，它的失败原样抛出。点查与停止之间观察者写下的退出记录不被盖掉：补写未知退出是只在
+    没有退出记录时成立的条件写，按 task 对象落的退出记录与观察者同内容同键。"""
     from gherkai_core.model import Status
 
     meta, event_log = built.meta, built.event_log
@@ -1323,10 +1310,10 @@ def _stop_due_jobs(run_id: str, state, built: _Assembled, backend: _Backend) -> 
                 _stop_job(run_id, sid, located.tasks.get(sid), job=job,
                           cutoff=_job_cutoff(meta, job, state.jobs[sid].claimed_at), event_log=event_log, ecs=backend.ecs,
                           cluster=backend.cluster)
-            except Exception as exc:  # 记下、接着停别的，全部试过之后再抛出
+            except Exception as exc:  # 记下、接着处置别的，全部试过之后再抛出
                 failures.append((sid, exc))
     if failures:
-        print(f"deadline: run {run_id} 有 {len(failures)} 个执行中的 job 没有停下、稍后重试：{'、'.join(sid for sid, _ in failures)}")
+        print(f"deadline: run {run_id} 有 {len(failures)} 个 job 这一遍没有处置完，稍后重试：{_failed_jobs_text(failures)}")
         raise failures[0][1]
 
 

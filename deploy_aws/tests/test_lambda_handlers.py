@@ -675,10 +675,10 @@ def timeout_built(monkeypatch):
 class _FakeEcs:
     """list_tasks/describe_tasks/stop_task/run_task 记录器。`task_arns` 是运行中的 task；`tasks` 是带状态的 task 描述
     （dict：arn / lastStatus / desiredStatus / exitCode? / stoppedReason? / stopCode? / executionStoppedAt? / stoppedAt? /
-    createdAt? / scope_id? / started_by?——scope_id 缺省用构造时的 `scope_id`，给多 task 场景造出「只有一个匹配目标」；started_by
-    缺省是 run-1）。list_tasks 按 desiredStatus 与 startedBy 过滤（ECS 语义：正在停止/已停止的不在 RUNNING 列表里），每次调用的参数
-    记进 `listed`；describe 返回带 SCOPE_ID env 的 overrides。stop_task 之后这个 task 的期望状态即为已停止，按「运行中」再列不出它
-    （与真实的 ECS 相同，ADR 0054 实测项 27）；对已停止的 task 照常成功返回。run_task 记下请求、返回一个新的 task。
+    scope_id? / started_by?——scope_id 缺省用构造时的 `scope_id`，给多 task 场景造出「只有一个匹配目标」；started_by 缺省是 run-1）。
+    list_tasks 按 desiredStatus 与 startedBy 过滤（ECS 语义：正在停止/已停止的不在 RUNNING 列表里），每次调用的参数记进 `listed`；
+    describe 返回带 SCOPE_ID env 的 overrides。stop_task 之后这个 task 的期望状态即为已停止，按「运行中」再列不出它（与真实的 ECS
+    相同，ADR 0054 实测项 27）；对已停止的 task 照常成功返回。run_task 记下请求、返回一个新的 task。
 
     **两条真 ECS 上限照搬**（单页 100 与 tasks 硬上限 100，实现必须翻页 + 分批才过得去）：list_tasks 一页最多
     `PAGE` 条、给了 `maxResults` 则按它（仍夹在 `PAGE` 以内，同真 API）、还有下页就带 `nextToken`（本替身里
@@ -740,7 +740,7 @@ class _FakeEcs:
             d = {"taskArn": t["arn"], "lastStatus": t.get("lastStatus", "RUNNING"),
                  "desiredStatus": t.get("desiredStatus", "RUNNING"), "containers": [container],
                  "overrides": {"containerOverrides": [{"environment": [{"name": "SCOPE_ID", "value": scope_id}]}]}}
-            for k in ("stoppedReason", "stopCode", "executionStoppedAt", "stoppedAt", "createdAt"):
+            for k in ("stoppedReason", "stopCode", "executionStoppedAt", "stoppedAt"):
                 if t.get(k):
                     d[k] = t[k]
             out.append(d)
@@ -1134,9 +1134,13 @@ def test_handle_timeout_rechecks_against_the_cutoff_capped_by_the_run_deadline(t
     assert reconciler.exit_from_task({"containers": [{"exitCode": 143}], "stoppedReason": reason}) == (143, True, None, None)
 
 
+# 截止时刻算不出（认领时刻缺失或读不出）、按已到停止时给 ECS 的停止原因：只说算不出、按已到停止，不说预算或期限已到
+_NO_CUTOFF_REASON = f"{reconciler.TIMEOUT_STOP_SENTINEL}: scope's time limit could not be recomputed; stopping it as overdue"
+
+
 def test_stop_reason_names_the_cutoff_that_took_effect(timeout_built, tmp_path, monkeypatch):
     """停 task 的 reason 按起作用的截止时刻分别写：job 自己的预算到点仍是原有的写法，期限封顶时说明是 run 的期限；认领时刻缺失、
-    无从重算时只说到了时间上限。三种都以哨兵串开头。"""
+    无从重算时只说截止时刻算不出、按已到停止，不写成预算或期限已到（这时不知道它们到了没有）。三种都以哨兵串开头。"""
     monkeypatch.setenv("CLUSTER", "test-cluster")
     reasons = {}
     for name, claimed, deadline_at in (("budget", _CLAIMED, "2999-01-01T00:00:00+00:00"),
@@ -1151,7 +1155,7 @@ def test_stop_reason_names_the_cutoff_that_took_effect(timeout_built, tmp_path, 
     sentinel = reconciler.TIMEOUT_STOP_SENTINEL
     assert reasons == {"budget": f"{sentinel}: scope exceeded 300s budget",
                        "deadline": f"{sentinel}: run deadline 2026-11-08T10:02:00+00:00 reached",
-                       "unknown": f"{sentinel}: scope reached its time limit"}
+                       "unknown": _NO_CUTOFF_REASON}
 
 
 def test_scan_overdue_timeouts_uses_the_cutoff_capped_by_the_run_deadline(timeout_built, tmp_path, monkeypatch):
@@ -1632,7 +1636,8 @@ def test_advance_does_not_stop_single_truncated_jobs_once_the_run_is_over(monkey
 
 def test_advance_isolates_a_failure_to_stop_the_truncated_jobs(monkeypatch, capsys):
     """停事件流截断的 job 的 task 失败时隔离在这次调用之内、只记一行日志（ADR 0054 决策九第 2 条「失败与批的隔离」）：`_advance` 照常
-    返回、不让这一批流记录重试，防御扫照常做。日志照实说这一次不再重试、之后怎样再停，不说「稍后重试」。"""
+    返回、不让这一批流记录重试，防御扫照常做。日志照实说这一次不再重试、之后怎样再处置，不说「稍后重试」；失败的未必是 StopTask（这里是
+    列 task），日志说没有全部停下或写成退出记录，不只说没有停下。"""
     import gherkai_core.reconcile as _cr
 
     calls = _stub_advance_host(monkeypatch, _cr.TickOutcome.CONTINUE, _running("a"))
@@ -1645,7 +1650,7 @@ def test_advance_isolates_a_failure_to_stop_the_truncated_jobs(monkeypatch, caps
     reconciler._advance("run-1", _STUB_BUILT, _StubBackend(), "reconciler", written_scopes=frozenset({"a"}))
     assert calls == ["stop-truncated", "scan"]
     out = capsys.readouterr().out
-    assert out.count("事件流截断的 job 没有全部停下，这次不再重试") == 1 and "ListTasks 被限流" in out
+    assert out.count("事件流截断的 job 没有全部停下或写成退出记录，这次不再重试") == 1 and "ListTasks 被限流" in out
     assert "稍后重试" not in out
 
 
@@ -4530,6 +4535,63 @@ def test_a_lone_running_job_whose_exit_record_cannot_be_read_at_the_deadline_fai
     assert ticks == [1]
 
 
+def _exit_write_throttled_for(monkeypatch, scope_id: str) -> None:
+    """让 run-1 里 scope_id 那个 job 的退出记录写入（events 表上的 PutItem）在 AWS 调用这一层被限流，注入方式与
+    `_exit_check_throttled_for` 相同。"""
+    import botocore.client
+    from botocore.exceptions import ClientError
+
+    real_call = botocore.client.BaseClient._make_api_call
+
+    def _make_api_call(self, operation_name, api_params):
+        if (operation_name == "PutItem" and api_params.get("TableName") == _EVENTS_TABLE
+                and api_params["Item"]["pk"]["S"] == f"run-1#{scope_id}"):
+            raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "slow down"},
+                               "ResponseMetadata": {"HTTPStatusCode": 400}}, operation_name)
+        return real_call(self, operation_name, api_params)
+
+    monkeypatch.setattr(botocore.client.BaseClient, "_make_api_call", _make_api_call)
+
+
+def test_the_deadline_summary_names_each_job_left_unhandled_with_its_own_cause(cloud_env, fake_ecs, monkeypatch, capsys):
+    """期限那一次有 job 没有处置完时，汇总逐个列出这些 job 与各自的原因，只说这一遍没有处置完；推进之前的那一行也只说没有全部处置完。
+    失败的未必是 StopTask，这时 task 未必还在执行：e 的退出记录点查被限流；a 的 StopTask 失败；b 的 task 取不到描述、取到的都不是它的；
+    c 的 task 已停止，按它写退出记录时被限流；d 照常停下。哪一行都不说没有停下。"""
+    _seed_claimed_run(cloud_env, ["a", "b", "c", "d", "e"], deadline_at=_iso_ago(30))
+    for sid in ("a", "b", "d", "e"):
+        fake_ecs.add(f"arn:task/{sid}", scope_id=sid)
+    fake_ecs.add("arn:task/c", scope_id="c", desired="STOPPED", last="STOPPED", exitCode=0)
+    fake_ecs.undescribable = {"arn:task/b"}
+    real_stop = fake_ecs.stop_task
+
+    def stop_task(**kw):
+        if kw["task"] == "arn:task/a":
+            raise RuntimeError("StopTask 被限流")
+        return real_stop(**kw)
+
+    fake_ecs.stop_task = stop_task
+    _exit_check_throttled_for(monkeypatch, "e")
+    _exit_write_throttled_for(monkeypatch, "c")
+
+    with pytest.raises(reconciler._RunsNotDone):
+        reconciler.kicker_handler(_DEADLINE, None)
+
+    assert [c["task"] for c in fake_ecs.stopped] == ["arn:task/d"]
+    lines = capsys.readouterr().out.splitlines()
+    throttled = "An error occurred (ProvisionedThroughputExceededException) when calling the {} operation: slow down"
+    head = "deadline: run run-1 有 4 个 job 这一遍没有处置完，稍后重试："
+    [summary] = [line for line in lines if line.startswith(head)]
+    assert sorted(summary[len(head):].split("；")) == sorted([
+        "a：StopTask 被限流",
+        "b：run=run-1 scope=b 列出的 task 里有 1 个这一遍取不到状态，其余的都不是这个 job 的，无法确定它有没有 task，这次没有处置它",
+        f"c：{throttled.format('PutItem')}",
+        f"e：{throttled.format('GetItem')}"])
+    assert summary[len(head):].startswith("e："), "点查在定位之前，点查的失败先记下"
+    assert (f"deadline: run run-1 执行中的 job 没有全部处置完，先照常推进一次，这次调用最后会失败、稍后重试："
+            f"{throttled.format('GetItem')}") in lines
+    assert not any("没有停下" in line for line in lines)
+
+
 # ---- 期限加 300 秒那一次：后端到期结束 ----
 
 def _record_settles(monkeypatch) -> list:
@@ -5081,7 +5143,7 @@ def test_a_truncated_job_is_stopped_as_truncated_up_to_its_cutoff_and_as_timed_o
     built = reconciler._Assembled(*timeout_built(tmp_path))
     cases = [("2026-11-08T10:05:00+00:00", _CLAIMED, reconciler._TRUNCATED_STOP_REASON),
              ("2026-11-08T10:05:00.000001+00:00", _CLAIMED, f"{reconciler.TIMEOUT_STOP_SENTINEL}: scope exceeded 300s budget"),
-             ("2026-11-08T10:01:00+00:00", "2026-11-08T10:00:00", f"{reconciler.TIMEOUT_STOP_SENTINEL}: scope reached its time limit")]
+             ("2026-11-08T10:01:00+00:00", "2026-11-08T10:00:00", _NO_CUTOFF_REASON)]
     for now, claimed_at, reason in cases:
         ecs = _FakeEcs(task_arns=["arn:task/a"])
         backend = types.SimpleNamespace(ecs=ecs, cluster="test-cluster")
@@ -5137,7 +5199,7 @@ class _ExitWrites:
 
 def test_stopping_truncated_jobs_lists_the_tasks_once_and_isolates_each_job(monkeypatch, capsys):
     """几个事件流截断的 job 只列一次 task（运行中与已停止的各翻一遍），按 SCOPE_ID 找各自的那一个，要找的都找到即不再描述其余的批。逐个
-    job 隔离：一个的 StopTask 失败时另一个照常停下，全部试过之后抛出第一个失败（由调用方隔离、只记日志）。"""
+    job 隔离：一个的 StopTask 失败时另一个照常停下，全部试过之后记一行汇总、抛出第一个失败（由调用方隔离、只记日志）。"""
     import types
 
     built = reconciler._Assembled(_meta_with_budgets(a=300.0, b=300.0), None, None, None, 1, None, None)
@@ -5165,7 +5227,50 @@ def test_stopping_truncated_jobs_lists_the_tasks_once_and_isolates_each_job(monk
     with pytest.raises(RuntimeError, match="StopTask 被限流"):
         reconciler._stop_truncated("run-1", targets, built, types.SimpleNamespace(ecs=ecs, cluster="c"), now_fn=early)
     assert [c["task"] for c in ecs.stopped] == ["arn:task/b"]
-    assert "有 1 个事件流截断的 job 没有停下：a" in capsys.readouterr().out
+    assert "truncated: run run-1 有 1 个事件流截断的 job 这一遍没有处置完：a：StopTask 被限流" in capsys.readouterr().out.splitlines()
+
+
+class _FailingExitWrites(_ExitWrites):
+    """按 task 对象写退出记录时失败的 `_ExitWrites`：record_exit 先记下这次调用，再抛出。"""
+
+    def record_exit(self, scope_id, exit_code, **kw):
+        super().record_exit(scope_id, exit_code, **kw)
+        raise RuntimeError("退出记录的写入被限流")
+
+
+def test_the_truncation_summary_names_each_job_left_unhandled_with_its_own_cause(capsys):
+    """停掉事件流截断的 job 时有 job 没有处置完：汇总逐个列出这些 job 与各自的原因，只说这一遍没有处置完。a 的 StopTask 失败；b 的 task
+    已停止，按它写退出记录时失败（这时 task 已不在执行，说成没有停下会让人去找仍在执行的 task）；c 照常停下；d 的 StopTask 抛出的异常
+    没有说明，这一项写一句通用的说法、不留空。汇总之后抛出第一个失败。"""
+    import types
+
+    log = _FailingExitWrites()
+    built = reconciler._Assembled(_meta_with_budgets(a=300.0, b=300.0, c=300.0, d=300.0), log, None, None, 4, None, None)
+    targets = [JobState(sid, Status.RUNNING, claimed_at=_CLAIMED) for sid in ("a", "b", "c", "d")]
+    ecs = _FakeEcs(tasks=[{"arn": "arn:task/a", "scope_id": "a"}, {"arn": "arn:task/c", "scope_id": "c"},
+                          {"arn": "arn:task/d", "scope_id": "d"},
+                          {"arn": "arn:task/b", "scope_id": "b", "lastStatus": "STOPPED", "desiredStatus": "STOPPED",
+                           "exitCode": 0}])
+    real_stop = ecs.stop_task
+
+    def stop_task(**kw):
+        if kw["task"] == "arn:task/a":
+            raise RuntimeError("StopTask 被限流")
+        if kw["task"] == "arn:task/d":
+            raise RuntimeError()
+        return real_stop(**kw)
+
+    ecs.stop_task = stop_task
+    with pytest.raises(RuntimeError, match="StopTask 被限流"):
+        reconciler._stop_truncated("run-1", targets, built, types.SimpleNamespace(ecs=ecs, cluster="c"),
+                                   now_fn=lambda: _dt.datetime(2026, 11, 8, 10, 1, tzinfo=_dt.timezone.utc))
+
+    assert [c["task"] for c in ecs.stopped] == ["arn:task/c"]
+    assert log.writes == [("record_exit", "b", 0)]
+    out = capsys.readouterr().out
+    assert ("truncated: run run-1 有 3 个事件流截断的 job 这一遍没有处置完：a：StopTask 被限流；b：退出记录的写入被限流；"
+            "d：没有说明的错误") in out.splitlines()
+    assert "没有停下" not in out
 
 
 def test_each_truncated_job_is_held_against_its_own_cutoff():
@@ -5188,10 +5293,10 @@ def test_each_truncated_job_is_held_against_its_own_cutoff():
     assert log.writes == []
 
 
-def test_a_truncated_job_with_several_tasks_is_stopped_through_the_one_not_yet_stopped():
-    """同一个 scope 有几个 task 时选当前的那一个，还没有停止的优先（与 job 到点停止同一个选法）：a 有一个在执行的 task，已停止的列表里
-    还有它的一个已停止、没有退出记录的旧 task；b 的 task 两类都列不出，要找的一直找不全，a 的旧 task 也被描述到。a 按截断停掉在执行的
-    那个，不按旧 task 写退出记录；b 截止时刻未到，什么也不写。这里描述的次序与列出的次序相同；响应次序相反、都已停止、描述取不到等输入
+def test_a_truncated_job_with_several_tasks_is_stopped_through_the_one_listed_first():
+    """同一个 scope 有几个 task 时取列出次序里的第一个（运行中的列表在前，与 job 到点停止同一个取法）：a 有一个在执行的 task，已停止的
+    列表里还有它的一个已停止、没有退出记录的旧 task；b 的 task 两类都列不出，要找的一直找不全，a 的旧 task 也被描述到。a 按截断停掉
+    在执行的那个，不按旧 task 写退出记录；b 截止时刻未到，什么也不写。这里描述的次序与列出的次序相同；响应次序相反、描述取不到等输入
     经三种停止各自的入口核，见下面以 `test_each_stop_` 与 `test_a_job_whose_task_cannot_be_described` 开头的几条。"""
     import types
 
@@ -5213,8 +5318,6 @@ def test_a_truncated_job_with_several_tasks_is_stopped_through_the_one_not_yet_s
 # 三处停止共用同一处定位（`reconciler._locate_tasks`），下面几组经各自的入口核：截断停止（events 表的流记录带来的推进）、job 到点停止
 # （截止之后 10 秒，不到防御扫的余量）、期限那一次（期限 30 秒之前已过，各 job 的截止时刻以它封顶）。
 _STOP_ENTRIES = ("deadline", "job-timeout", "truncation")
-# 各种停止写的日志行的前缀：期限那一次与 job 到点停止走同一条停止分支、前缀相同
-_LOG_TAG = {"deadline": "timeout", "job-timeout": "timeout", "truncation": "truncated"}
 
 
 def _seed_for_stop(cloud_env, entry: str, scopes: tuple[str, ...], *, truncated_ago: float = 10) -> tuple:
@@ -5238,7 +5341,7 @@ def _seed_for_stop(cloud_env, entry: str, scopes: tuple[str, ...], *, truncated_
 
 def _invoke_stop(entry: str, scopes: tuple[str, ...], *, unlocated: tuple[str, ...] = ()) -> None:
     """经 entry 那一种停止的入口处置 scopes 里的 job：截断停止是带着这几个 scope 的一批流记录，job 到点停止是每个 job 各一次触发，
-    期限那一次是一次触发（处置全部执行中的 job）。unlocated 是这一遍定位不了当前 task 的 job：定时触发的两个入口让处置它的那次调用
+    期限那一次是一次触发（处置全部执行中的 job）。unlocated 是这一遍定位不了它的 task 的 job：定时触发的两个入口让处置它的那次调用
     失败、由 AWS 的重试再调用（ADR 0054 决策九第 2 条「失败与批的隔离」末句；期限那一次是唯一的那次调用，job 到点停止是那个 job 的
     那次触发），流带起的截断停止照常返回。其余的调用都正常返回。"""
     if entry == "truncation":
@@ -5259,7 +5362,8 @@ def _invoke_stop(entry: str, scopes: tuple[str, ...], *, unlocated: tuple[str, .
 def _unlocated_line(entry: str, scope_id: str, undescribed: int = 1) -> str:
     """entry 那一种停止定位不了 scope_id 时日志里的那一行：截断停止只记一行、不算失败；定时触发的两个入口把它记为这次调用的失败，日志里
     是 `_each_run` 打出的回溯的末行，异常的类型是 `_TaskNotLocated`。两种都说有几个 task 的状态取不到、没有处置哪个 job。"""
-    said = f"run=run-1 scope={scope_id} 列出的 task 里有 {undescribed} 个这一遍取不到状态，无法确定这个 job 当前的 task"
+    said = (f"run=run-1 scope={scope_id} 列出的 task 里有 {undescribed} 个这一遍取不到状态，其余的都不是这个 job 的，"
+            "无法确定它有没有 task")
     if entry == "truncation":
         return f"truncated-skip: {said}，这次不处置它，留给之后的调用"
     return f"{reconciler.__name__}._TaskNotLocated: {said}，这次没有处置它"
@@ -5276,117 +5380,78 @@ def _add_tasks(fake_ecs, tasks) -> None:
         fake_ecs.add(task.pop("arn"), desired=task.pop("desiredStatus"), last=task.pop("lastStatus"), **task)
 
 
-# 同一个 job 的新旧两个 task：(加入替身的次序与各自的状态, 响应是否与请求反序, 列出的次序, 响应的次序, 应被停掉的 task)。替身按加入的
-# 次序列出，运行中的列表在前。
-_OLD_STOPPED = {"desired": "STOPPED", "last": "STOPPED", "exitCode": 137,
-                "stoppedReason": f"{reconciler.TIMEOUT_STOP_SENTINEL}: scope exceeded 300s budget"}
+# 同一个 job 的新旧两个 task（产品自己不会造成这种状态，这里只核取法不随响应的次序变）：(加入替身的次序与各自的状态, 列出的次序,
+# 响应的次序)。替身按加入的次序列出，运行中的列表在前；响应与请求反序。两组里先列出的都是在执行的 a-new，应被停掉的都是它。
 _SEVERAL_TASKS = {
-    # 旧 task 已停止、带着超时停止的原因；响应把它排在前面
-    "old-stopped-answered-first": ((("arn:task/a-new", {}), ("arn:task/a-old", _OLD_STOPPED)), True,
-                                   ["arn:task/a-new", "arn:task/a-old"], ["arn:task/a-old", "arn:task/a-new"], ["arn:task/a-new"]),
-    # 旧 task 正在停止（两个都还没有停止）；响应把它排在前面：取先列出的那个，不随响应的次序变
+    # 旧 task 已停止、带着超时停止的原因
+    "old-stopped-answered-first": ((("arn:task/a-new", {}), ("arn:task/a-old", {
+        "desired": "STOPPED", "last": "STOPPED", "exitCode": 137,
+        "stoppedReason": f"{reconciler.TIMEOUT_STOP_SENTINEL}: scope exceeded 300s budget"})),
+                                   ["arn:task/a-new", "arn:task/a-old"], ["arn:task/a-old", "arn:task/a-new"]),
+    # 旧 task 正在停止（两个都还没有停止）
     "old-stopping-answered-first": ((("arn:task/a-new", {}), ("arn:task/a-old", {"desired": "STOPPED", "last": "DEPROVISIONING"})),
-                                    True, ["arn:task/a-new", "arn:task/a-old"], ["arn:task/a-old", "arn:task/a-new"],
-                                    ["arn:task/a-new"]),
-    # 新 task 正在停止、与已停止的旧 task 同在已停止的列表里，旧的先列出：取还没有停止的新 task，不动、等它的退出事件
-    "old-stopped-listed-first": ((("arn:task/a-old", _OLD_STOPPED), ("arn:task/a-new", {"desired": "STOPPED", "last": "RUNNING"})),
-                                 False, ["arn:task/a-old", "arn:task/a-new"], ["arn:task/a-old", "arn:task/a-new"], []),
+                                    ["arn:task/a-new", "arn:task/a-old"], ["arn:task/a-old", "arn:task/a-new"]),
 }
 
 
 @pytest.mark.parametrize("case", sorted(_SEVERAL_TASKS))
 @pytest.mark.parametrize("entry", _STOP_ENTRIES)
-def test_each_stop_acts_on_the_task_not_yet_stopped_whatever_order_the_descriptions_come_back_in(cloud_env, fake_ecs, entry,
-                                                                                                case):
-    """同一个 job 有几个 task 时处置当前的那一个：还没有停止的优先，几个都还没有停止时取先列出的（运行中的列表在前），选择不随
-    DescribeTasks 响应的次序变。三种停止都只停掉在执行的新 task（停止原因是各自的那一句），新 task 正在停止时不动；不按已停止的旧 task
-    写退出记录，job 仍在执行、没有被写成终态。"""
-    tasks, reversed_answer, listed, answered, stopped = _SEVERAL_TASKS[case]
+def test_each_stop_takes_the_first_listed_task_whatever_order_the_descriptions_come_back_in(cloud_env, fake_ecs, entry, case):
+    """同一个 job 出现几个 task 时取列出次序里的第一个（运行中的列表在前），取法不随 DescribeTasks 响应的次序变：响应把旧 task 排在
+    前面时，三种停止仍只停掉先列出的、在执行的新 task（停止原因是各自的那一句），不按已停止的旧 task 写退出记录，job 仍在执行、没有被
+    写成终态。"""
+    tasks, listed, answered = _SEVERAL_TASKS[case]
     store, reasons = _seed_for_stop(cloud_env, entry, ("a",))
     for arn, state in tasks:
         fake_ecs.add(arn, scope_id="a", **state)
-    fake_ecs.describe_reversed = reversed_answer
+    fake_ecs.describe_reversed = True
 
     _invoke_stop(entry, ("a",))
 
     assert (fake_ecs.described, fake_ecs.answered) == ([listed], [answered]), "前提：列出与响应的次序"
-    assert [(c["task"], c["reason"]) for c in fake_ecs.stopped] == [(arn, reasons["a"]) for arn in stopped]
+    assert [(c["task"], c["reason"]) for c in fake_ecs.stopped] == [("arn:task/a-new", reasons["a"])]
     assert _exits_of(cloud_env, "a") == []
     assert store.load_run_state("run-1").jobs["a"].status == Status.RUNNING
 
 
-@pytest.mark.parametrize("entry", _STOP_ENTRIES)
-def test_each_stop_keeps_describing_while_it_has_found_only_a_stopped_task(cloud_env, fake_ecs, entry):
-    """只找到已停止的 task 时接着描述其余的批：已停止的列表里旧 task 在第一批，正在停止的新 task 隔着 100 个别的 job 的 task 落在第二批。
-    三种停止都选中新 task、不动它，不按第一批里的旧 task 写退出记录。"""
-    _seed_for_stop(cloud_env, entry, ("a",))
-    fake_ecs.add("arn:task/a-old", scope_id="a", **_OLD_STOPPED)
-    _add_tasks(fake_ecs, _stopped_filler(100))
-    fake_ecs.add("arn:task/a-new", scope_id="a", desired="STOPPED", last="RUNNING")
+@pytest.mark.parametrize("target_batch, describes", [(1, 1), (2, 2)], ids=["first-batch", "second-batch"])
+@pytest.mark.parametrize("entry", ["job-timeout", "defensive-scan"])
+def test_job_timeout_and_the_defensive_scan_describe_only_up_to_the_batch_holding_the_task(cloud_env, fake_ecs, capsys, entry,
+                                                                                          target_batch, describes):
+    """要找的 job 有 task 时，DescribeTasks 的次数只取决于它的 task 列在第几批（两个列表里都没有它的 task 时全部批都要描述，见
+    `test_a_description_failure_in_any_batch_keeps_a_job_without_tasks_from_being_written_off` 的三批）：没有截断、每个 job 一个 task，
+    a 的 task 已停止、没有退出记录，另有 200 个别的 job 的已停止 task。job 到点停止（定时触发）与流带起的防御性超时扫描（a 已过截止时刻加余量）在 a 的 task 列在第一批时各发 1 次
+    DescribeTasks，列在第二批时各发 2 次：找到即不再描述其余的批，不因找到的 task 已停止而接着描述。两条路径都按这个 task 写下退出
+    记录，日志只说按这一遍取到的 task 状态写下了什么。"""
+    _seed_claimed_run(cloud_env, ["a"], deadline_at=_FAR_DEADLINE)  # 认领于 _CLAIMED、预算 300 秒，截止时刻早已过去
+    filler = _stopped_filler(200)
+    ahead = 100 if target_batch == 2 else 0
+    _add_tasks(fake_ecs, filler[:ahead])
+    fake_ecs.add("arn:task/a", scope_id="a", desired="STOPPED", last="STOPPED", exitCode=0)
+    _add_tasks(fake_ecs, filler[ahead:])
 
-    _invoke_stop(entry, ("a",))
+    if entry == "job-timeout":
+        assert reconciler.kicker_handler({"run_id": "run-1", "timeout_scope": "a"}, None) == {"ok": True, "runs": ["run-1"]}
+    else:
+        assert reconciler.handler({"Records": [_stream_record("run-1#a")]}, None) == {"ok": True, "runs": ["run-1"]}
 
-    assert [len(batch) for batch in fake_ecs.described] == [100, 2], "前提：新 task 在第二批"
+    assert len(fake_ecs.described) == describes
+    assert "arn:task/a" in fake_ecs.described[-1], "前提：a 的 task 在最后描述的那一批"
     assert fake_ecs.stopped == []
-    assert _exits_of(cloud_env, "a") == []
-
-
-_T0900 = _dt.datetime(2026, 11, 8, 9, 0, tzinfo=_dt.timezone.utc)
-_T0930 = _dt.datetime(2026, 11, 8, 9, 30, tzinfo=_dt.timezone.utc)
-# 同一个 job 的几个 task 都已停止：(列出的次序与各自的创建时刻, 响应是否与请求反序, 应按它写退出记录的 task)。应选中的那个退出码 143、
-# 停止原因不带超时哨兵，其余的退出码 137、带超时哨兵；创建时刻为 None 的 task 描述里没有这个字段。
-_ALL_STOPPED = {
-    # 最晚创建的后列出与先列出各一组：只看列出次序的两种选法（先列出的不被替换、后列出的总替换）各在其中一组选错
-    "latest-listed-last": ((("arn:task/a-old", _T0900), ("arn:task/a-new", _T0930)), False, "arn:task/a-new"),
-    "latest-listed-first": ((("arn:task/a-new", _T0930), ("arn:task/a-old", _T0900)), False, "arn:task/a-new"),
-    # 不带时区的创建时刻按 UTC，与带时区的照常比较
-    "naive-created-at-read-as-utc": ((("arn:task/a-new", _T0930.replace(tzinfo=None)), ("arn:task/a-old", _T0900)), False,
-                                     "arn:task/a-new"),
-    # 描述里没有创建时刻的 task 比带创建时刻的旧
-    "created-at-missing-is-oldest": ((("arn:task/a-new", _T0930), ("arn:task/a-old", None)), False, "arn:task/a-new"),
-    # 创建时刻相同：取先列出的，响应反序时也一样
-    "same-created-at": ((("arn:task/a-first", _T0900), ("arn:task/a-second", _T0900)), True, "arn:task/a-first"),
-}
-
-
-@pytest.mark.parametrize("case", sorted(_ALL_STOPPED))
-@pytest.mark.parametrize("entry", _STOP_ENTRIES)
-def test_each_stop_writes_the_exit_of_the_latest_created_task_when_all_of_them_have_stopped(cloud_env, fake_ecs, capsys, entry,
-                                                                                            case):
-    """同一个 job 的几个 task 都已停止、都没有退出记录时，按创建时刻最晚的那个写退出记录（9:30 创建的新 task，退出码 143，不带超时哨兵
-    的原因；9:00 创建的旧 task 退出码 137，带超时哨兵）。三种停止写下的都是选中的那个的 (143, 不超时)，都不发 StopTask。最晚创建的
-    先列出与后列出各有一组，选择不看列出的次序；创建时刻不带时区、缺失、相同的各一组（相同时取先列出的）。日志只说按这一遍取到的
-    task 状态写下了什么，不说没有退出记录。"""
-    tasks, reversed_answer, chosen = _ALL_STOPPED[case]
-    _seed_for_stop(cloud_env, entry, ("a",))
-    for arn, created_at in tasks:
-        exit_code, reason = ((143, reconciler._TRUNCATED_STOP_REASON) if arn == chosen
-                             else (137, f"{reconciler.TIMEOUT_STOP_SENTINEL}: scope exceeded 300s budget"))
-        fake_ecs.add(arn, scope_id="a", desired="STOPPED", last="STOPPED", exitCode=exit_code, stoppedReason=reason,
-                     createdAt=created_at)
-    fake_ecs.describe_reversed = reversed_answer
-
-    _invoke_stop(entry, ("a",))
-
-    listed = [arn for arn, _ in tasks]
-    assert (fake_ecs.described, fake_ecs.answered) == ([listed], [listed[::-1] if reversed_answer else listed]), \
-        "前提：列出与响应的次序"
-    assert fake_ecs.stopped == []
-    assert _exits_of(cloud_env, "a") == [(143, False)]
+    assert _exits_of(cloud_env, "a") == [(0, False)]
     out = capsys.readouterr().out
-    assert (f"{_LOG_TAG[entry]}-converge: run=run-1 scope=a task={chosen} 已停止，按这一遍取到的 task 状态写下退出记录"
-            "（exit=143，超时停止：否）") in out.splitlines()
+    assert ("timeout-converge: run=run-1 scope=a task=arn:task/a 已停止，按这一遍取到的 task 状态写下退出记录"
+            "（exit=0，超时停止：否）") in out.splitlines()
     assert "无退出记录" not in out
 
 
 @pytest.mark.parametrize("b_task", ["stopping", "stopped"])
 @pytest.mark.parametrize("entry", ("deadline", "truncation"))
-def test_each_stop_of_several_jobs_keeps_describing_until_every_one_has_a_task_not_yet_stopped(cloud_env, fake_ecs, entry,
-                                                                                               b_task):
-    """一次处置几个 job 的两种停止（期限那一次与截断停止，a、b 都已过截止时刻）描述到每个 job 都找到还没有停止的 task 为止：a 在执行的
-    task 在第一批，b 的 task 隔着 120 个别的 job 的已停止 task 落在第二批，其后还有 100 个。a 被停；b 的 task 正在停止时不动、不写，
-    描述到第二批即不再描述；已停止而没有退出记录时按它写下退出记录（退出码 0、不超时），第三批也描述。两种情形都不把 b 当作两个列表都
-    找不到、补写判为超时的未知退出。"""
+def test_each_stop_of_several_jobs_describes_until_every_one_is_found(cloud_env, fake_ecs, entry, b_task):
+    """一次处置几个 job 的两种停止（期限那一次与截断停止，a、b 都已过截止时刻）描述到每个 job 都找到 task 为止：a 在执行的 task 在第一批，
+    b 的 task 隔着 120 个别的 job 的已停止 task 落在第二批，其后还有 100 个，第三批不再描述，那里有一个取不到描述的 task 也不影响处置。
+    a 被停；b 的 task 正在停止时不动、不写，已停止而没有退出记录时按它写下退出记录（退出码 0、不超时）。两种情形都不把 b 当作两个列表都
+    找不到、补写判为超时的未知退出，调用照常返回。"""
     store, reasons = _seed_for_stop(cloud_env, entry, ("a", "b"), truncated_ago=310)
     fake_ecs.add("arn:task/A", scope_id="a")
     filler = _stopped_filler(220)
@@ -5396,34 +5461,36 @@ def test_each_stop_of_several_jobs_keeps_describing_until_every_one_has_a_task_n
     else:
         fake_ecs.add("arn:task/B", scope_id="b", desired="STOPPED", last="STOPPED", exitCode=0)
     _add_tasks(fake_ecs, filler[120:])
+    fake_ecs.undescribable = {"arn:task/stopped-210"}  # 列在第三批
 
     _invoke_stop(entry, ("a", "b"))
 
     assert "arn:task/B" in fake_ecs.described[1], "前提：b 的 task 在第二批"
-    assert [len(batch) for batch in fake_ecs.described] == ([100, 100] if b_task == "stopping" else [100, 100, 22])
+    assert [len(batch) for batch in fake_ecs.described] == [100, 100]
     assert [(c["task"], c["reason"]) for c in fake_ecs.stopped] == [("arn:task/A", reasons["a"])]
     assert _exits_of(cloud_env, "b") == ([] if b_task == "stopping" else [(0, False)])
     if b_task == "stopping":
         assert store.load_run_state("run-1").jobs["b"].status == Status.RUNNING
 
 
-@pytest.mark.parametrize("old_task_of_b", [False, True], ids=["b-has-one-task", "b-has-an-old-stopped-task-too"])
+@pytest.mark.parametrize("a_task", ["running", "stopped"])
 @pytest.mark.parametrize("entry", _STOP_ENTRIES)
 def test_a_job_whose_task_cannot_be_described_this_time_is_left_to_a_later_call(cloud_env, fake_ecs, capsys, monkeypatch,
-                                                                                entry, old_task_of_b):
-    """a、b 都到了要处置的时候（截断停止的两个都已过截止时刻）；运行中的列表里有 A、B 两个 task，DescribeTasks 给出 A 的描述、把 B 放进
-    failures。A 照常被停；b 这一遍定位不了：不停、不补写判为超时的未知退出，a、b 都没有写下退出记录。b 另有一个描述取得到的已停止
-    旧 task 时同样定位不了（取不到描述的那个可能是它当前的 task），不按旧 task 写退出记录。失败的归属随入口（ADR 0054 决策九第 2 条
-    「失败与批的隔离」）：job 到点停止与期限那一次让处置 b 的那次调用失败、由 AWS 的重试再调用，说明有几个 task 的状态取不到、没有处置
-    哪个 job；期限那一次在失败之前已停下 A、照常强制推进一次，与停 task 失败时相同。截断停止照常返回、只记一行日志，这一批流记录不重试。
-    描述恢复之后，下一次调用（定时触发的重试，或之后的流记录）照常停下 B。"""
+                                                                                entry, a_task):
+    """a、b 都到了要处置的时候（截断停止的两个都已过截止时刻）；列出的 task 有 A、B 两个，DescribeTasks 给出 A 的描述、把 B 放进
+    failures。a 找到了它的 task，照常处置：A 在执行时被停，已停止时按它写下退出记录（同一批里有描述取不到的 task 也一样，A 就是 a 的
+    task）。b 没有找到 task，这一遍又有描述取不到的，定位不了：不停、不补写判为超时的未知退出，b 仍在执行。失败的归属随入口（ADR 0054
+    决策九第 2 条「失败与批的隔离」）：job 到点停止与期限那一次让处置 b 的那次调用失败、由 AWS 的重试再调用，说明有几个 task 的状态取
+    不到、没有处置哪个 job；期限那一次在失败之前已处置 a、照常强制推进一次，与停 task 失败时相同。截断停止照常返回、只记一行日志，这一批
+    流记录不重试。描述恢复之后，下一次调用（定时触发的重试，或之后的流记录）照常停下 B。"""
     import gherkai_core.reconcile as _cr
 
     store, reasons = _seed_for_stop(cloud_env, entry, ("a", "b"), truncated_ago=310)
-    fake_ecs.add("arn:task/A", scope_id="a")
+    if a_task == "running":
+        fake_ecs.add("arn:task/A", scope_id="a")
+    else:
+        fake_ecs.add("arn:task/A", scope_id="a", desired="STOPPED", last="STOPPED", exitCode=0)
     fake_ecs.add("arn:task/B", scope_id="b")
-    if old_task_of_b:
-        fake_ecs.add("arn:task/b-old", scope_id="b", desired="STOPPED", last="STOPPED", exitCode=0)
     fake_ecs.undescribable = {"arn:task/B"}
     ticks: list[int] = []
     real_tick = _cr.tick
@@ -5431,19 +5498,24 @@ def test_a_job_whose_task_cannot_be_described_this_time_is_left_to_a_later_call(
 
     _invoke_stop(entry, ("a", "b"), unlocated=("b",))
 
-    assert [(c["task"], c["reason"]) for c in fake_ecs.stopped] == [("arn:task/A", reasons["a"])]
-    assert _exits_of(cloud_env, "a") == [] and _exits_of(cloud_env, "b") == []
+    stops_of_a = [("arn:task/A", reasons["a"])] if a_task == "running" else []
+    assert [(c["task"], c["reason"]) for c in fake_ecs.stopped] == stops_of_a
+    assert _exits_of(cloud_env, "a") == ([] if a_task == "running" else [(0, False)])
+    assert _exits_of(cloud_env, "b") == []
     assert store.load_run_state("run-1").jobs["b"].status == Status.RUNNING
     # 推进一次：期限那一次与截断停止是唯一的那次调用；job 到点停止是 a 的那次触发，b 的那次与列 task 失败时一样不推进
     assert ticks == [1]
     out = capsys.readouterr().out
     assert _unlocated_line(entry, "b") in out.splitlines()
     assert ("Traceback" in out) is (entry != "truncation")
+    if a_task == "stopped":
+        assert ("timeout-converge: run=run-1 scope=a task=arn:task/A 已停止，按这一遍取到的 task 状态写下退出记录"
+                "（exit=0，超时停止：否）") in out.splitlines()
 
     fake_ecs.undescribable = set()
     _invoke_stop(entry, ("b",))
 
-    assert [(c["task"], c["reason"]) for c in fake_ecs.stopped] == [("arn:task/A", reasons["a"]), ("arn:task/B", reasons["b"])]
+    assert [(c["task"], c["reason"]) for c in fake_ecs.stopped] == stops_of_a + [("arn:task/B", reasons["b"])]
     assert _exits_of(cloud_env, "b") == []
 
 
@@ -5474,7 +5546,7 @@ def test_a_description_failure_in_any_batch_keeps_a_job_without_tasks_from_being
 
 
 def test_a_job_the_defensive_scan_cannot_locate_is_only_logged(cloud_env, fake_ecs, capsys):
-    """防御性超时扫描经 job 到点停止处置已过截止时刻加余量的 job，这一遍定位不了某个 job 当前的 task 时与扫描里别的处置失败同一取法：
+    """防御性超时扫描经 job 到点停止处置已过截止时刻加余量的 job，这一遍定位不了某个 job 的 task 时与扫描里别的处置失败同一取法：
     扫描的失败隔离在调用之内（ADR 0054 决策九第 2 条「失败与批的隔离」）。a、b、c 的 task 里 b 的那个取不到描述：a、c 照常停下，b 不停、
     a、b、c 都没有写下退出记录；这条流记录照常成功返回、不重试，日志说没有处置 b 与原因、这一次不再重试。"""
     _seed_claimed_run(cloud_env, ["a", "b", "c"], deadline_at="2999-01-01T00:00:00+00:00")  # 认领加预算早已过去
@@ -5487,7 +5559,8 @@ def test_a_job_the_defensive_scan_cannot_locate_is_only_logged(cloud_env, fake_e
     assert sorted(c["task"] for c in fake_ecs.stopped) == ["arn:task/a", "arn:task/c"]
     assert [_exits_of(cloud_env, sid) for sid in ("a", "b", "c")] == [[], [], []]
     lines = capsys.readouterr().out.splitlines()
-    said = "run=run-1 scope=b 列出的 task 里有 1 个这一遍取不到状态，无法确定这个 job 当前的 task，这次没有处置它"
+    said = ("run=run-1 scope=b 列出的 task 里有 1 个这一遍取不到状态，其余的都不是这个 job 的，无法确定它有没有 task，"
+            "这次没有处置它")
     assert f"defensive-timeout: run=run-1 scope=b 没有处置完，接着检查别的 job：{said}" in lines
     assert f"reconciler: run run-1 超时兜底检查未完成，这次不再重试，这个 run 之后再推进时会再检查：{said}" in lines
     assert not any("Traceback" in line or "稍后重试" in line for line in lines)
@@ -5523,7 +5596,7 @@ def test_a_truncated_job_before_its_cutoff_is_stopped_through_the_handler_and_ju
 @pytest.mark.parametrize("claimed_at, reason, said, why", [
     pytest.param(lambda: _iso_ago(310), f"{reconciler.TIMEOUT_STOP_SENTINEL}: scope exceeded 300s budget",
                  "这时已过它的截止时刻（job 的墙钟预算用尽）", "job 的墙钟预算用尽", id="past-the-cutoff"),
-    pytest.param(lambda: "2026-11-08T10:00:00", f"{reconciler.TIMEOUT_STOP_SENTINEL}: scope reached its time limit",
+    pytest.param(lambda: "2026-11-08T10:00:00", _NO_CUTOFF_REASON,
                  "截止时刻算不出，按已到处理", "截止时刻算不出，按已到处理", id="claim-time-unreadable"),
 ])
 def test_a_truncated_job_past_its_cutoff_is_stopped_as_a_timeout_through_the_handler(cloud_env, fake_ecs, capsys, claimed_at,
@@ -5636,7 +5709,7 @@ def test_a_failure_to_stop_one_truncated_job_does_not_fail_the_batch(cloud_env, 
     assert [c["desiredStatus"] for c in fake_ecs.listed] == ["RUNNING", "STOPPED"]
     assert [c.params["task"] for c in _advancer_calls if c.operation == "StopTask"] == ["arn:task/b"]
     out = capsys.readouterr().out
-    assert "事件流截断的 job 没有全部停下，这次不再重试" in out and "StopTask 被限流" in out
+    assert "事件流截断的 job 没有全部停下或写成退出记录，这次不再重试" in out and "StopTask 被限流" in out
 
 
 def test_a_truncation_adds_only_ecs_calls_and_a_normal_run_lists_no_tasks(cloud_env, fake_ecs, _advancer_calls):
