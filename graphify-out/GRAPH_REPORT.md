@@ -1,7 +1,7 @@
 # Graph Report - yaozhou  (2026-12-02)
 
 ## Corpus Check
-- 524 files · ~1,207,694 words
+- 524 files · ~1,207,773 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 31 file(s) not represented in the graph (top: (none) 17, .feature 7, .xml 6)
 
@@ -11,7 +11,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `c81b4e27`
+- Built from commit: `05d39f6b`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
