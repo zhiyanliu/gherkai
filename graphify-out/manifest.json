@@ -6,9 +6,9 @@
     "semantic_hash": ""
   },
   "cli/tests/test_backend_cloud.py": {
-    "mtime": 1795974782.8829074,
-    "seen": 1795975285.546665,
-    "ast_hash": "704b4aef2fe1ca184cbbd5be9f6e5ef1",
+    "mtime": 1796187083.3731198,
+    "seen": 1796187804.04352,
+    "ast_hash": "6ae0bfc70908df457d0087b63b974be2",
     "semantic_hash": ""
   },
   "cli/tests/test_main.py": {
@@ -480,9 +480,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0034-detached-batch-reconciler.md": {
-    "mtime": 1796185664.1595352,
-    "seen": 1796186144.5406542,
-    "ast_hash": "65ea6f8950eada87c5a09ed2281374f3",
+    "mtime": 1796187759.4549627,
+    "seen": 1796187804.043742,
+    "ast_hash": "9c65bdb8d3917f04a40fe49abe4fb716",
     "semantic_hash": ""
   },
   "engines/midscene/README.md": {
@@ -2994,9 +2994,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796185664.1601863,
-    "seen": 1796186144.540677,
-    "ast_hash": "d0a6d1a8eb9eac913d0612aa2630c1c3",
+    "mtime": 1796187798.4121404,
+    "seen": 1796187804.043761,
+    "ast_hash": "1c6dcf541eda397c0a6dccb54b578211",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {
