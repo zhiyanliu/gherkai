@@ -480,9 +480,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0034-detached-batch-reconciler.md": {
-    "mtime": 1796193373.7488983,
-    "seen": 1796193399.5631151,
-    "ast_hash": "f284a4447a35b09f76c63c23fbb30d70",
+    "mtime": 1796193995.459797,
+    "seen": 1796194086.926337,
+    "ast_hash": "d8345364490abfa97e6a99d852acd349",
     "semantic_hash": ""
   },
   "engines/midscene/README.md": {
@@ -2994,9 +2994,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796188490.168014,
-    "seen": 1796188496.066348,
-    "ast_hash": "e17fb189e11bbbda8d17ac9d6d1ba84c",
+    "mtime": 1796194052.0236292,
+    "seen": 1796194086.926358,
+    "ast_hash": "720b6b256b3b5665d3f4019fdac7f858",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {
