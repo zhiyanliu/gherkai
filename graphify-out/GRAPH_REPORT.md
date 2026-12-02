@@ -1,17 +1,17 @@
 # Graph Report - yaozhou  (2026-12-02)
 
 ## Corpus Check
-- 524 files · ~1,207,773 words
+- 524 files · ~1,209,340 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 31 file(s) not represented in the graph (top: (none) 17, .feature 7, .xml 6)
 
 ## Summary
-- 17640 nodes · 42891 edges · 522 communities (385 shown, 137 thin omitted)
-- Extraction: 92% EXTRACTED · 8% INFERRED · 0% AMBIGUOUS · INFERRED: 3628 edges (avg confidence: 0.88)
+- 17640 nodes · 42893 edges · 528 communities (391 shown, 137 thin omitted)
+- Extraction: 92% EXTRACTED · 8% INFERRED · 0% AMBIGUOUS · INFERRED: 3630 edges (avg confidence: 0.88)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `05d39f6b`
+- Built from commit: `26bd4159`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -180,7 +180,7 @@
 - .feature (Gherkin 用例)
 - ddb_capacity.py
 - Graphify Refresh Script
-- ArtifactUploader
+- 03-midscene-grounding.ts
 - _ForkingCreator
 - read-points.test.mts
 - Cooperative Stop Design
@@ -226,7 +226,7 @@
 - env
 - parametrize
 - compose.py
-- error-text.mts
+- uiautomator2.mts
 - app.test.mts
 - echo_worker.py
 - _FakeSdk
@@ -255,7 +255,7 @@
 - NovaAct Worker Package
 - _submit_cloud
 - _arm_run_timers
-- 独立复核与同僚复核 — 工作约定
+- warmup.mts
 - ensure_app_object
 - _ExitWrites
 - parametrize
@@ -350,6 +350,7 @@
 - images
 - test_generating_the_report_raises_each_failure_as_it_is_and_logs_nothing
 - test_boto_floor.py
+- agentcore-sigv4.mts
 - _StubHandle
 - parametrize
 - test_an_end_write_resent_by_the_sdk_after_it_took_effect_is_already_finished_without_a_report
@@ -376,18 +377,23 @@
 - raw_run_store
 - test_plan_target_check_degrades_when_capabilities_unavailable
 - LocalRunStore
+- job-source.mts
 - _StubEcs
 - 决策
 - _state
+- AppiumInterface
 - container_name
 - 0018-run-ownership-adr-writeback-plan.md
 - reconciler.py
 - test_an_existing_report_file_is_removed_before_the_command_runs
+- bin.mts
 - ./deterministic.steps.mjs
 - build_engines
 - _FakeSink
+- detached 标记（后台 run 分界线）
 - _ReadRecorder
 - .probe_run_dir
+- 评分子代理提示词模板
 - JobResult
 - test_current_version_mappings_filters_one_engine_and_version_out_of_a_shared_enumeration
 - _gated_engine
@@ -539,16 +545,16 @@
 10. `JobResult` - 158 edges
 
 ## Surprising Connections (you probably didn't know these)
+- `5. 收尾顺序、终结四阶段与退出码` --references--> `stop_reason()`  [INFERRED]
+  docs/adr/0051-device-session-lifecycle-and-app-distribution.md → core/tests/test_project.py
+- `实测依据` --references--> `console_url()`  [INFERRED]
+  docs/adr/0051-device-session-lifecycle-and-app-distribution.md → core/gherkai_core/device_session.py
 - `词表与退役词` --references--> `test_each_write_entry_keeps_top_level_extras()`  [INFERRED]
   docs/journey/0018-run-ownership-adr-writeback-plan.md → core/tests/test_conditional_writes.py
 - `本机推进器、生命期锁与边界检查` --references--> `_status_cloud()`  [INFERRED]
   docs/journey/0018-run-ownership-adr-writeback-plan.md → cli/gherkai_cli/__main__.py
 - `测试` --references--> `test_create_derives_group_from_the_initial_status()`  [INFERRED]
   docs/journey/0018-run-ownership-adr-writeback-plan.md → core/tests/test_status_group.py
-- `建 run 中途被强杀留下的残留（owner 2026-11-19：要清）` --references--> `_scan_overdue_timeouts()`  [INFERRED]
-  docs/journey/0018-run-ownership-adr-writeback-plan.md → deploy_aws/gherkai_deploy_aws/lambdas/reconciler.py
-- `查看-6（mixed，S）` --references--> `check_report_dir()`  [INFERRED]
-  docs/journey/0021-run-ownership-implementation-clue-map.md → core/gherkai_core/adapters/run_store/run_dir.py
 
 ## Import Cycles
 - None detected.
@@ -599,7 +605,7 @@
 - **云端一次改动的传播：载体 → 镜像真值源 → 证据落点** — docs_internals_cloud_backend_carriers, docs_internals_cloud_backend_carriers_revision_pinning, docs_internals_deterministic_step_lifecycle_registry, docs_internals_artifacts_and_evidence_evidence_deref [INFERRED 0.70]
 - **agent 驾驭面：机读输出 + 证据 + 教材 + 文案纪律** — docs_adr_0041_agent_facing_cli_affordances_json_contract, docs_adr_0042_step_evidence_and_explain_explain, docs_adr_0043_agent_skill_for_driving_gherkai_derived_copy, docs_adr_0039_user_facing_surfaces_no_internal_references_message_guardrail [INFERRED 0.80]
 
-## Communities (522 total, 137 thin omitted)
+## Communities (528 total, 137 thin omitted)
 
 ### Community 0 - "guard.mts"
 Cohesion: 0.05
@@ -715,7 +721,7 @@ Nodes (91): _job_state_to_item(), _run_state_from_item(), _run_status_assignment
 
 ### Community 29 - "CONTRIBUTING（contributor 入口）"
 Cohesion: 0.07
-Nodes (54): CLAUDE.md（项目约定）, Bash, Claude Code 在本仓库的操作要点, hooks, Workflow, 记忆文件, _doc_rules.py（逐行可判规则与扫描面的唯一源）, test_skill.py（skill 产品面与真值护栏） (+46 more)
+Nodes (47): _doc_rules.py（逐行可判规则与扫描面的唯一源）, test_skill.py（skill 产品面与真值护栏）, test_user_docs.py（用户文档与图源护栏）, ADR 0001：范围限定英文 UI, ADR 0037：发行与打包, ADR 0039：使用者面零内部指代, ADR 0041：面向 agent 的 CLI 可操作面, ADR 0043：驱动 gherkai 的 agent skill (+39 more)
 
 ### Community 30 - "device_reprobe.mts"
 Cohesion: 0.05
@@ -758,8 +764,8 @@ Cohesion: 0.03
 Nodes (91): _explain_recover(), _explain_session_views(), _sessions_read(), _unread_sessions_reason(), test_explain_json_for_jobs_ended_while_running_is_documented(), test_format_event_renders_session_events_without_endpoints(), RunStore adapters (local / ddb), ScopeDone (+83 more)
 
 ### Community 42 - "package.json"
-Cohesion: 0.03
-Nodes (100): ADR-0010, ADR-0012, bin, gherkai-worker-midscene, dependencies, @aws-crypto/sha256-js@^5.2.0, @aws-sdk/client-bedrock-agentcore@^3.1074.0, @aws-sdk/client-device-farm@^3.1150.0 (+92 more)
+Cohesion: 0.05
+Nodes (53): bin, gherkai-worker-midscene, dependencies, @aws-crypto/sha256-js@^5.2.0, @aws-sdk/client-device-farm@^3.1150.0, @aws-sdk/client-dynamodb@^3.1081.0, @aws-sdk/client-s3@^3.1074.0, @aws-sdk/credential-providers@^3.1074.0 (+45 more)
 
 ### Community 43 - "test_user_steps.py"
 Cohesion: 0.05
@@ -843,7 +849,7 @@ Nodes (3): _locate_tasks(), _Located, _task_scope_id()
 
 ### Community 63 - "surface-desktop.mts"
 Cohesion: 0.06
-Nodes (30): ADR-0033, ADR-0044, AWS_TRANSIENT_NAMES, AWS_TRANSIENT_STATUS, BROWSER_CLOSE_BUDGET_MS, BROWSER_SESSION_TIMEOUT, browserSessionTimeoutS(), CONNECT_BACKOFF_MS (+22 more)
+Nodes (31): ADR-0033, ADR-0044, desktopSeam(), AWS_TRANSIENT_NAMES, AWS_TRANSIENT_STATUS, BROWSER_CLOSE_BUDGET_MS, BROWSER_SESSION_TIMEOUT, browserSessionTimeoutS() (+23 more)
 
 ### Community 64 - "manifest.json"
 Cohesion: 0.06
@@ -874,8 +880,8 @@ Cohesion: 0.07
 Nodes (34): accept_samples(), Base, base_lines(), Case, _cases_from_events(), context_values(), depth_values(), encode() (+26 more)
 
 ### Community 71 - "device/surface.test.mts"
-Cohesion: 0.06
-Nodes (16): ADR-0051, APP_PREPARE_TIMEOUT, HANGING_VARIANTS, harness(), HarnessOptions, LOST_BEFORE_START, makeJob(), ADR-0024 (+8 more)
+Cohesion: 0.05
+Nodes (20): ADR-0052, defaultDeviceParts(), ADR-0051, ADR-0052, ProbeDeps, APP_PREPARE_TIMEOUT, HANGING_VARIANTS, harness() (+12 more)
 
 ### Community 72 - "Provider"
 Cohesion: 0.05
@@ -890,8 +896,8 @@ Cohesion: 0.03
 Nodes (66): _pump_log(), _reset_scope_colors(), _scope_color(), SubprocessEngine, result_without_record(), _assert_process_gone(), _color_env_independent(), _engine() (+58 more)
 
 ### Community 75 - "app.test.mts"
-Cohesion: 0.04
-Nodes (44): ANDROID_KEYCODES, APP_DID_NOT_HANDLE_ADDRESS_MESSAGE, CHROME_PACKAGE, CLEAR_INPUT_KEY_PRESSES, createUiAutomator2Adapter(), DEFAULT_SCROLL_PERCENT, extractAndroidControls(), FOREGROUND_NOT_APP_MESSAGE (+36 more)
+Cohesion: 0.06
+Nodes (33): crossRegionStore(), FAKE_CREDS, LOC, ADR-0050, ADR-0051, ADR-0052, offlineClient(), regionalClient() (+25 more)
 
 ### Community 76 - "main"
 Cohesion: 0.02
@@ -1050,8 +1056,8 @@ Cohesion: 0.05
 Nodes (32): _argv(), _assert_record_read_hint(), _context_pairs(), _deploy(), _record_target_resolutions(), test_deploy_other_device_farm_errors_exit_1_without_guessing(), test_deploy_passes_require_approval_through(), test_deploy_reports_a_created_project_and_relays_the_resolution_warning() (+24 more)
 
 ### Community 115 - "06-devicefarm-appium.mts"
-Cohesion: 0.07
-Nodes (70): amapSteps(), androidAppTypingProbe(), AppiumInterface, appSteps(), capProbe(), caps(), connect(), deeplinkCase() (+62 more)
+Cohesion: 0.13
+Nodes (57): amapSteps(), androidAppTypingProbe(), appSteps(), capProbe(), caps(), connect(), deeplinkCase(), deeplinkProbe() (+49 more)
 
 ### Community 116 - "RunStore"
 Cohesion: 0.07
@@ -1110,8 +1116,8 @@ Cohesion: 0.07
 Nodes (10): _botocore_like(), _Cfn, _ClientError, _DeviceFarmStub, df(), _Ssm, test_deploy_relays_the_not_found_warning_even_when_resolution_then_fails(), test_stack_not_found_detection_needs_both_code_and_text() (+2 more)
 
 ### Community 130 - "probe.mts"
-Cohesion: 0.05
-Nodes (42): ADR-0052, defaultDeviceParts(), ADR-0051, ADR-0052, applicationLongEdge(), AttemptFailure, ensureNative(), execScreenshot() (+34 more)
+Cohesion: 0.07
+Nodes (37): applicationLongEdge(), AttemptFailure, ensureNative(), execScreenshot(), firstApplication(), log(), lostOutcome(), ADR-0052 (+29 more)
 
 ### Community 131 - "Media Conversion Verification"
 Cohesion: 0.14
@@ -1150,8 +1156,8 @@ Cohesion: 0.17
 Nodes (12): 0053. 项目配置文件 gherkai.toml, 1. 文件定位：只有运行侧 CLI 读它，读出的值解析成具体值随 Job 走, 2. 取值顺序：选项、环境变量、配置文件、内建默认依次优先, 3. 节与键, 4. 设备选择要求显式，筛选的挑选规则确定, 5. 与 ADR 0044 覆盖链的关系：worker 侧覆盖项不进配置文件, 6. 护栏, 决策 (+4 more)
 
 ### Community 140 - "ArtifactUploader"
-Cohesion: 0.12
-Nodes (16): CONTENT_TYPES, contentTypeFor(), DEVICE_SESSION_BASENAME, ADR-0016, ADR-0024, ADR-0028, ADR-0029, ADR-0032 (+8 more)
+Cohesion: 0.08
+Nodes (17): ArtifactUploader, CONTENT_TYPES, contentTypeFor(), DEVICE_SESSION_BASENAME, ADR-0016, ADR-0024, ADR-0028, ADR-0029 (+9 more)
 
 ### Community 141 - "_cmd_reconcile"
 Cohesion: 0.12
@@ -1198,8 +1204,8 @@ Cohesion: 0.02
 Nodes (82): _actual(), _bad_attr(), _decode_worker_item(), _exit_record(), _integral(), _number(), _position(), _positive_int() (+74 more)
 
 ### Community 152 - "build_diagrams.mjs"
-Cohesion: 0.06
-Nodes (30): ADR-0045, fromSource, hookSpec, ADR-0024, ADR-0028, ADR-0037, ADR-0051, ADR-0037 (+22 more)
+Cohesion: 0.10
+Nodes (23): ADR-0045, args, DEFAULT_DIR, deliver(), dirIdx, exportFrom(), htmlOnly, main() (+15 more)
 
 ### Community 153 - "deploy"
 Cohesion: 0.07
@@ -1215,7 +1221,7 @@ Nodes (8): _agents(), _append_pointer(), _ask_pointer(), _converge(), install(),
 
 ### Community 156 - "ref_node_assert"
 Cohesion: 0.03
-Nodes (56): androidTree(), EXEC, FIXTURE, harness(), HarnessOptions, HERE, LOADING, ADR-0051 (+48 more)
+Nodes (52): ADR-0044, ADR-0052, ENDPOINT_PATH, FIXTURE, ADR-0051, PRESIGNED_SECRETS, ADR-0024, fixture (+44 more)
 
 ### Community 157 - "test_status_wait_settles_a_run_whose_advancer_was_killed_on_its_next_poll"
 Cohesion: 0.10
@@ -1244,6 +1250,10 @@ Nodes (25): _capacity_entries(), _cell(), _check_target(), _create_and_write(), 
 ### Community 163 - "Graphify Refresh Script"
 Cohesion: 0.28
 Nodes (8): GRAPHIFY_API_TIMEOUT, GRAPHIFY_BEDROCK_MODEL, GRAPHIFY_LLM_TEMPERATURE, GRAPHIFY_MAX_OUTPUT_TOKENS, PYTHONHASHSEED, graphify_refresh.sh script, step(), usage()
+
+### Community 164 - "03-midscene-grounding.ts"
+Cohesion: 0.06
+Nodes (33): ADR-0010, ADR-0012, @aws-sdk/client-bedrock-agentcore@^3.1074.0, openai@^6.3.0, playwright@1.63.0, BASE_URL, main(), makePng() (+25 more)
 
 ### Community 166 - "read-points.test.mts"
 Cohesion: 0.07
@@ -1287,7 +1297,7 @@ Nodes (19): _as_text(), _console(), output_width(), plain(), render_table(), ren
 
 ### Community 177 - "evidence.test.mts"
 Cohesion: 0.09
-Nodes (23): build(), DESKTOP_SNAP, desktopSeam(), DEVICE_AI_SNAP, dumpAgent(), exec(), fileRef(), FIXTURE (+15 more)
+Nodes (22): build(), DESKTOP_SNAP, DEVICE_AI_SNAP, dumpAgent(), exec(), fileRef(), FIXTURE, fixtureAgent (+14 more)
 
 ### Community 178 - "Graceful Stop Contract"
 Cohesion: 0.33
@@ -1331,7 +1341,7 @@ Nodes (8): RetryingResultStore, _FlakyStore, _jr(), test_errors_other_than_oserr
 
 ### Community 188 - "ADR 0044: 引擎模型选择与覆盖"
 Cohesion: 0.06
-Nodes (52): ADR 0001: 范围限于英文 UI, 概念：非英文应用用 @engine:midscene 路由, 概念：Nova Act 中文词语级文本匹配短板, ADR 0002: Midscene 不由 GPT-5.5 驱动, 概念：只认响应 body、不认 HTTP 状态码, 概念：Midscene 仅走 chat-completions 接口, ADR 0003: VL 模型选型, ADR 0003: Midscene grounding 用 Qwen3-VL on Bedrock (+44 more)
+Nodes (57): ADR 0001: 范围限于英文 UI, 概念：非英文应用用 @engine:midscene 路由, 概念：Nova Act 中文词语级文本匹配短板, ADR 0002: Midscene 不由 GPT-5.5 驱动, 概念：只认响应 body、不认 HTTP 状态码, 概念：Midscene 仅走 chat-completions 接口, ADR 0003: VL 模型选型, ADR 0003: Midscene grounding 用 Qwen3-VL on Bedrock (+49 more)
 
 ### Community 189 - "BackendStack"
 Cohesion: 0.04
@@ -1405,13 +1415,13 @@ Nodes (6): _protocol_sentence_hit(), test_emphasis_in_python_literals(), test_em
 Cohesion: 0.03
 Nodes (62): __init__(), ssm_version_path(), ssm_worker_template_path(), _active_revision_arns(), _aws_error_code(), check_backend_skew(), cloud_artifact_locations(), cloud_run_list_location() (+54 more)
 
-### Community 211 - "error-text.mts"
-Cohesion: 0.29
-Nodes (6): errorText(), ADR-0042, oneLineError(), W_EDGES, W_ONLY, W_RUN
+### Community 211 - "uiautomator2.mts"
+Cohesion: 0.09
+Nodes (20): ANDROID_KEYCODES, APP_DID_NOT_HANDLE_ADDRESS_MESSAGE, CHROME_PACKAGE, CLEAR_INPUT_KEY_PRESSES, createUiAutomator2Adapter(), DEFAULT_SCROLL_PERCENT, extractAndroidControls(), FOREGROUND_NOT_APP_MESSAGE (+12 more)
 
 ### Community 213 - "app.test.mts"
-Cohesion: 0.10
-Nodes (18): DEVICE_SESSION_FILE, DEVICE_SESSION_REPORT_KIND, DeviceSessionRecord, ADR-0051, ADR-0052, ProviderMinutes, requireName(), ScaleSource (+10 more)
+Cohesion: 0.07
+Nodes (25): DEVICE_SESSION_FILE, DEVICE_SESSION_REPORT_KIND, DeviceSessionRecord, ADR-0051, ADR-0052, ProviderMinutes, requireName(), ScaleSource (+17 more)
 
 ### Community 214 - "echo_worker.py"
 Cohesion: 0.30
@@ -1473,9 +1483,9 @@ Nodes (26): _cloud_create_uncertain(), _cloud_locator(), _cloud_submit_interrupt
 Cohesion: 0.13
 Nodes (8): _arm_run_timers(), _at_instant(), _input_text(), _job_timeout_input(), _next_whole_minute(), _run_timer_input(), _run_timer_text(), _run_timer_times()
 
-### Community 242 - "独立复核与同僚复核 — 工作约定"
-Cohesion: 0.33
-Nodes (6): 一、功能约束与触发点, 三、简报怎么写（两档通用）, 二、两档实现与选档, 五、实现示例：Codex CLI, 四、分歧裁决与闭合, 独立复核与同僚复核 — 工作约定
+### Community 242 - "warmup.mts"
+Cohesion: 0.18
+Nodes (16): attempt(), AttemptResult, createDeviceWarmup(), DeviceWarmupDeps, findWarmupMarker(), leaveWarmupPage(), MARKER_ORDER, ADR-0028 (+8 more)
 
 ### Community 243 - "ensure_app_object"
 Cohesion: 0.12
@@ -1602,16 +1612,16 @@ Cohesion: 0.18
 Nodes (10): concurrency, cancel-in-progress, group, env, NODE_VERSION, PYTHON_VERSION, UV_VERSION, name (+2 more)
 
 ### Community 276 - "appium.test.mts"
-Cohesion: 0.05
-Nodes (26): @wdio/logger@10.0.0, ACQUIRE_TIMED_OUT, ANDROID_APP, budgetOf(), connector(), connectWith(), FakeClient, fakeWdio() (+18 more)
+Cohesion: 0.10
+Nodes (13): ACQUIRE_TIMED_OUT, ANDROID_APP, budgetOf(), connector(), connectWith(), FakeClient, fakeWdio(), FakeWdioScript (+5 more)
 
 ### Community 277 - "test_tunnel.py"
 Cohesion: 0.07
 Nodes (25): _close_without_interrupt(), _cookie_in(), _FakeSdk, _start(), test_a_second_close_interrupted_by_ctrl_c_while_waiting_for_the_first_returns_without_raising(), test_a_second_close_waits_until_the_first_one_has_finished(), interrupt(), test_close_disconnects_once_and_later_calls_do_nothing() (+17 more)
 
 ### Community 278 - "event-sink.mts"
-Cohesion: 0.18
-Nodes (7): ADR-0034, EventSink, ADR-0016, ADR-0024, ADR-0032, ADR-0033, resolveEventsFd()
+Cohesion: 0.11
+Nodes (13): ADR-0034, errorText(), ADR-0042, oneLineError(), W_EDGES, W_ONLY, W_RUN, EventSink (+5 more)
 
 ### Community 279 - "image-gate"
 Cohesion: 0.18
@@ -1622,8 +1632,8 @@ Cohesion: 0.25
 Nodes (3): settle_run(), test_cloud_settle_runs_interrupted_after_a_settle_prints_it_and_exits_130(), test_cloud_status_wait_interrupted_during_its_settle_says_it_settled_with_a_cloud_command()
 
 ### Community 281 - "User Guide 入口"
-Cohesion: 0.10
-Nodes (48): gherkai 变更记录 (CHANGELOG), --expose-local 隧道模式, gherkai agent skill 包, gherkai-deploy-aws README (AWS 部署 provider), detached 标记（后台 run 分界线）, 同一条事件流的四条物理通道, events 表的两个键空间（seq 段与退出记录）, exit-observer Lambda（退出观察） (+40 more)
+Cohesion: 0.08
+Nodes (59): gherkai 变更记录 (CHANGELOG), --expose-local 隧道模式, CLAUDE.md（项目约定）, Bash, Claude Code 在本仓库的操作要点, hooks, Workflow, 记忆文件 (+51 more)
 
 ### Community 282 - "test_a_run_ended_elsewhere_between_the_read_and_the_cloud_end_write_is_already_finished"
 Cohesion: 0.33
@@ -1638,7 +1648,7 @@ Cohesion: 0.14
 Nodes (14): 小结, 行为文档-10（doc，M）, 行为文档-16（doc，M）, 行为文档-17（doc，S）, 行为文档-19（doc，S）, 行为文档-2（doc，L）, 行为文档-4（doc，S）, 行为文档-5（doc，M） (+6 more)
 
 ### Community 286 - "overdue_at"
-Cohesion: 0.10
+Cohesion: 0.11
 Nodes (18): past_deadline(), test_comparisons_hold_across_time_zones(), 0054. 运行期限、生命期锁与 run 处置：每个 run 遵守由 job 预算推出的期限；本机 run 由持有生命期锁的进程推进，死活由锁回答；run 结束之后记录不变、不再接受新的认领；管它的进程不在了、或已过期限加 300 秒的 run 可由处置方结束, 一、定位与范围, 七、处置做什么, 三、生命期锁：加在 run 目录上, 九、云端后端：到期结束 run，run 结束之后清扫它的 task, 五、终态不可变，执行方服从记录：run 结束之后不再接受新的认领 (+10 more)
 
 ### Community 287 - "image-gate"
@@ -1698,8 +1708,8 @@ Cohesion: 0.18
 Nodes (8): project_name(), default_name(), prefix_max_len(), timeout_scheduler_role_name(), test_default_name_prefix_original_concat(), test_project_name_follows_prefix(), test_project_name_is_prefix_plus_base(), test_timeout_scheduler_role_name_and_the_prefix_limit_it_sets()
 
 ### Community 303 - "finalize.test.mts"
-Cohesion: 0.08
-Nodes (13): acquireWithOrphan(), Call, CHOICE, connectionReset(), Emitted, FakeClock, FakeFarm, Handler (+5 more)
+Cohesion: 0.07
+Nodes (14): acquireWithOrphan(), Call, CHOICE, connectionReset(), Emitted, FakeClock, FakeFarm, Handler (+6 more)
 
 ### Community 304 - "_stop_truncated"
 Cohesion: 0.11
@@ -1735,7 +1745,7 @@ Nodes (6): codex_args(), _fail(), _is_the_brief(), main(), missing_marks(), with
 
 ### Community 312 - "probe.test.mts"
 Cohesion: 0.05
-Nodes (38): deleteAppiumSession(), emitAttempted(), finalizeOnce(), ADR-0051, ADR-0052, observedSeconds(), RELEASE_RETRY_DELAY_MS, releaseOne() (+30 more)
+Nodes (23): webdriverio@10.0.2, fakeSession(), HERE, ADR-0052, probeWith(), Script, Step, androidTree() (+15 more)
 
 ### Community 313 - "_FakeTable"
 Cohesion: 0.18
@@ -1812,6 +1822,10 @@ Nodes (6): name, needs, permissions, runs-on, images, packages
 ### Community 337 - "test_boto_floor.py"
 Cohesion: 0.16
 Nodes (4): _declared_floors(), _floor(), test_boto_floors_agree_and_cover_conditional_put(), test_installed_botocore_knows_put_object_if_none_match()
+
+### Community 338 - "agentcore-sigv4.mts"
+Cohesion: 0.17
+Nodes (14): main(), bedrockCompatBody(), DEFAULT_MODEL, getBaseUrl(), getRegion(), MODEL, MODEL_FAMILY_PATTERNS, modelSigner_() (+6 more)
 
 ### Community 340 - "parametrize"
 Cohesion: 0.14
@@ -1897,6 +1911,10 @@ Nodes (3): test_plan_shows_device_target_and_session_count_when_engine_supports_
 Cohesion: 0.03
 Nodes (67): _atomic_write_json(), _extras(), _job_extras(), LocalRunStore, write(), mutate(), mutate(), _lifecycle_rank() (+59 more)
 
+### Community 365 - "job-source.mts"
+Cohesion: 0.13
+Nodes (11): Job, JOB_KEYS, JobApp, JobDeviceRequest, JobSource, JobTargetShape, Missing, ADR-0016 (+3 more)
+
 ### Community 366 - "_StubEcs"
 Cohesion: 0.12
 Nodes (6): _mature_stub(), _StubEcs, test_cleanup_deletes_a_mature_candidate_on_the_stub(), test_cleanup_does_not_count_a_per_item_delete_failure_as_reclaimed(), test_cleanup_reports_a_delete_error_after_deregister_as_not_retryable(), test_cleanup_reports_a_deregister_error_as_retryable()
@@ -1921,6 +1939,10 @@ Nodes (7): documenting 清单（ADR 0048 到 0053 第 7 类内容的汇总）, �
 Cohesion: 0.10
 Nodes (14): _backend(), _classify_payload(), _each_run(), _Gate, handler(), _image_s(), _is_text(), OneTimeSchedules (+6 more)
 
+### Community 374 - "bin.mts"
+Cohesion: 0.18
+Nodes (7): fromSource, hookSpec, ADR-0024, ADR-0028, ADR-0037, ADR-0051, ADR-0037
+
 ### Community 375 - "./deterministic.steps.mjs"
 Cohesion: 0.07
 Nodes (21): ADR-0053, ADDRESS_PATTERN, DeviceNavigate, ADR-0020, ADR-0022, ADR-0036, ADR-0037, ADR-0048 (+13 more)
@@ -1929,9 +1951,17 @@ Nodes (21): ADR-0053, ADDRESS_PATTERN, DeviceNavigate, ADR-0020, ADR-0022, ADR-0
 Cohesion: 0.03
 Nodes (46): Engine, build_engines(), _env(), _inject_aws(), build_fargate_engines(), build_local_stores(), make_artifacts(), load_feature() (+38 more)
 
+### Community 378 - "detached 标记（后台 run 分界线）"
+Cohesion: 0.33
+Nodes (7): detached 标记（后台 run 分界线）, 同一条事件流的四条物理通道, events 表的两个键空间（seq 段与退出记录）, exit-observer Lambda（退出观察）, kicker Lambda（冷启动器）, reconciler Lambda（主推进器）, 团队成员需要的最小云端权限
+
 ### Community 380 - ".probe_run_dir"
 Cohesion: 0.11
 Nodes (9): LockAttempt, probe_run_dir(), RunDirProbe, try_lock(), _probe_state(), test_probe_reads_a_name_without_a_directory_as_gone(), test_probe_sees_the_creating_process_hold_the_lock_until_it_is_killed(), test_try_lock_on_real_descriptors() (+1 more)
+
+### Community 381 - "评分子代理提示词模板"
+Cohesion: 0.67
+Nodes (4): gherkai agent skill 包, evals.json（评测集与 fixture 索引）, 评分子代理提示词模板, skills/ 目录说明
 
 ### Community 382 - "JobResult"
 Cohesion: 0.05
@@ -2138,8 +2168,8 @@ Cohesion: 0.04
 Nodes (30): cdk_command(), check_cdk(), check_node(), classify_vpc_state(), _error_code(), _has_aws_credentials(), _is_credential_error(), _make_cfn_client() (+22 more)
 
 ### Community 614 - "ADR 0024: worker–core 协议"
-Cohesion: 0.08
-Nodes (113): cli/DEVELOPMENT.md, cli 包 contributor 文档, gherkai 命令行发行包入口页, agent skill (gherkai skill), 无状态批量运行 (stateless batch execution), core 包 contributor 文档, core 测试说明（单测 + 集成测试）, gherkai-deploy-aws contributor 手册 (+105 more)
+Cohesion: 0.10
+Nodes (99): cli/DEVELOPMENT.md, cli 包 contributor 文档, gherkai 命令行发行包入口页, agent skill (gherkai skill), 无状态批量运行 (stateless batch execution), core 包 contributor 文档, core 测试说明（单测 + 集成测试）, gherkai-deploy-aws contributor 手册 (+91 more)
 
 ## Ambiguous Edges - Review These
 - `终止契约（core 请求 worker 优雅停止）` → `step 顺序 = 书写顺序，keyword 只决定派发`  [AMBIGUOUS]
@@ -2161,14 +2191,14 @@ Nodes (113): cli/DEVELOPMENT.md, cli 包 contributor 文档, gherkai 命令行�
 
 ## Knowledge Gaps
 - **494 isolated node(s):** `DeviceWarmup`, `AdapterRegistry`, `AppiumConnector`, `CapabilityProbe`, `DeviceFinalizer` (+489 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 8025 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 8023 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
 - **137 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `实装` connect `实装` to `test_cloud_integration.py`, `JobState`, `test_reconcile.py`, `run-scope.mts`, `test_project.py`, `model.py`, `test_detached_launcher.py`, `推进权与状态投影：ADR 写回的结果与实装线索`, `overdue_at`, `new_result_id`, `test_report_store.py`, `_handle_timeout`, `DdbEventLog`, `project.py`, `RunResult`, `test_persist.py`, `RetryingResultStore`, `_explain_emit`, `load_named_details`, `test_subprocess_engine.py`, `compose.py`, `Job`, `_QueryRecorder`, `overdue_at`, `_advance`, `ScenarioStarted`, `_submit_cloud`, `build_engines`, `test_fargate_engine.py`?**
-  _High betweenness centrality (0.162) - this node is a cross-community bridge._
+  _High betweenness centrality (0.149) - this node is a cross-community bridge._
 - **Are the 309 inferred relationships involving `Status` (e.g. with `_cmd_list_runs()` and `reconciler_texts()`) actually correct?**
   _`Status` has 309 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `DeviceWarmup`, `AdapterRegistry`, `AppiumConnector` to the rest of the system?**
@@ -2176,7 +2206,7 @@ _Questions this graph is uniquely positioned to answer:_
 - **Should `guard.mts` be split into smaller, more focused modules?**
   _Cohesion score 0.0539906103286385 - nodes in this community are weakly interconnected._
 - **Why does `runStep()` connect `run-scope.mts` to `实装`?**
-  _High betweenness centrality (0.159) - this node is a cross-community bridge._
+  _High betweenness centrality (0.139) - this node is a cross-community bridge._
 
 ### Low-confidence Hints
 _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._

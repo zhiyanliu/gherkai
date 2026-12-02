@@ -456,9 +456,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0030-realtime-persistence-seam.md": {
-    "mtime": 1796192789.4968681,
-    "seen": 1796193399.563113,
-    "ast_hash": "3a87982d95da8768b4b6b058f522f6e0",
+    "mtime": 1796207322.0213075,
+    "seen": 1796207328.257003,
+    "ast_hash": "f7ea73711898ca6617671827d4008ad5",
     "semantic_hash": ""
   },
   "docs/adr/0031-job-lifecycle-states-and-severity.md": {
@@ -474,15 +474,15 @@
     "semantic_hash": ""
   },
   "docs/adr/0033-iac-aws-backend-and-composition-wiring.md": {
-    "mtime": 1796117255.228516,
-    "seen": 1796117261.610872,
-    "ast_hash": "902b6437ae74ce5f8a9e48c4a178af30",
+    "mtime": 1796207322.0209818,
+    "seen": 1796207328.257005,
+    "ast_hash": "85c2e219a2ff8940db910d8f434e63d5",
     "semantic_hash": ""
   },
   "docs/adr/0034-detached-batch-reconciler.md": {
-    "mtime": 1796193995.459797,
-    "seen": 1796194086.926337,
-    "ast_hash": "d8345364490abfa97e6a99d852acd349",
+    "mtime": 1796207276.1988282,
+    "seen": 1796207328.2570062,
+    "ast_hash": "6cfc77fa01b0502e63bfbc4ed650a56e",
     "semantic_hash": ""
   },
   "engines/midscene/README.md": {
@@ -1326,9 +1326,9 @@
     "semantic_hash": "b0a2b5dd030bc0c16720a0326bb04f58"
   },
   "docs/adr/0041-agent-facing-cli-affordances.md": {
-    "mtime": 1795974757.6970332,
-    "seen": 1795975285.546879,
-    "ast_hash": "eff0101dfa1b1e8e2f59332cc23188c2",
+    "mtime": 1796207276.1992495,
+    "seen": 1796207328.2570088,
+    "ast_hash": "1bc227cfddb9631cda801cd8346aacb6",
     "semantic_hash": ""
   },
   "cli/tests/test_cli_json_contract.py": {
@@ -2232,9 +2232,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0051-device-session-lifecycle-and-app-distribution.md": {
-    "mtime": 1796055599.2009904,
-    "seen": 1796059347.8037398,
-    "ast_hash": "e9d7016d091354f11824281884caca6b",
+    "mtime": 1796207276.199481,
+    "seen": 1796207328.257014,
+    "ast_hash": "950d64dfcd4a41bbaf7065efa4622183",
     "semantic_hash": ""
   },
   "docs/adr/0052-appium-interface-adapter-and-platform-differences.md": {
@@ -2994,15 +2994,15 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796204544.2339642,
-    "seen": 1796204548.654721,
-    "ast_hash": "69967769664dd03e572b6c5ad8fd9e65",
+    "mtime": 1796207322.023211,
+    "seen": 1796207328.257026,
+    "ast_hash": "a9a97c630de11c4583ddbbbfbbb573e1",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {
-    "mtime": 1796058498.8994732,
-    "seen": 1796059347.803741,
-    "ast_hash": "31b14fc844266952c165b0448320d7b0",
+    "mtime": 1796207276.1998746,
+    "seen": 1796207328.2570162,
+    "ast_hash": "b10e09f879a5efa5fb202ecfe566d573",
     "semantic_hash": ""
   },
   "docs/journey/0019-comment-pointers-removed-pending-implementation.md": {
