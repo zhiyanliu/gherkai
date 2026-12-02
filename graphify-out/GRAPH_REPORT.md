@@ -1,7 +1,7 @@
 # Graph Report - yaozhou  (2026-12-02)
 
 ## Corpus Check
-- 524 files · ~1,206,940 words
+- 524 files · ~1,206,974 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 31 file(s) not represented in the graph (top: (none) 17, .feature 7, .xml 6)
 
@@ -11,7 +11,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `2ea5d2c3`
+- Built from commit: `50a1f7ab`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -2168,7 +2168,7 @@ Nodes (113): cli/DEVELOPMENT.md, cli 包 contributor 文档, gherkai 命令行�
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `实装` connect `实装` to `test_cloud_integration.py`, `JobState`, `test_reconcile.py`, `run-scope.mts`, `test_project.py`, `model.py`, `test_detached_launcher.py`, `推进权与状态投影：ADR 写回的结果与实装线索`, `new_result_id`, `test_report_store.py`, `DdbEventLog`, `project.py`, `RunResult`, `test_persist.py`, `RetryingResultStore`, `_explain_emit`, `load_named_details`, `test_subprocess_engine.py`, `compose.py`, `Job`, `_QueryRecorder`, `overdue_at`, `_advance`, `ScenarioStarted`, `_submit_cloud`, `build_engines`, `test_fargate_engine.py`?**
-  _High betweenness centrality (0.158) - this node is a cross-community bridge._
+  _High betweenness centrality (0.162) - this node is a cross-community bridge._
 - **Are the 309 inferred relationships involving `Status` (e.g. with `_cmd_list_runs()` and `reconciler_texts()`) actually correct?**
   _`Status` has 309 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `DeviceWarmup`, `AdapterRegistry`, `AppiumConnector` to the rest of the system?**
@@ -2176,7 +2176,7 @@ _Questions this graph is uniquely positioned to answer:_
 - **Should `guard.mts` be split into smaller, more focused modules?**
   _Cohesion score 0.0539906103286385 - nodes in this community are weakly interconnected._
 - **Why does `runStep()` connect `run-scope.mts` to `实装`?**
-  _High betweenness centrality (0.155) - this node is a cross-community bridge._
+  _High betweenness centrality (0.158) - this node is a cross-community bridge._
 
 ### Low-confidence Hints
 _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._
