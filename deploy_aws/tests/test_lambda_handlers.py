@@ -4592,6 +4592,58 @@ def test_the_deadline_summary_names_each_job_left_unhandled_with_its_own_cause(c
     assert not any("没有停下" in line for line in lines)
 
 
+@pytest.mark.parametrize("a_check_fails", [True, False], ids=["after-an-exit-check-failure", "locating-only"])
+@pytest.mark.parametrize("failing", ["ListTasks", "DescribeTasks"])
+def test_the_deadline_summary_is_written_before_a_failure_to_locate_the_tasks_is_raised(cloud_env, fake_ecs, monkeypatch, capsys,
+                                                                                        failing, a_check_fails):
+    """期限那一次先逐个点查退出记录，再对整个 run 列 task、描述。后一步整个抛错（ListTasks 或 DescribeTasks 抛出）时要停的 job 一个也
+    没有处置：汇总在异常抛出之前写下，逐个列出没有处置完的 job 与各自的原因，点查被限流的 a 带着它自己的原因，b、c 带着后一步的错误。
+    异常原样抛出、失败的归属不变：一个 task 也不停、不写退出记录，强制推进照常做一次，之后这次调用失败、由 AWS 的重试再调用；推进
+    之前的那一行与回溯说的是后一步的错误。汇总若随异常略过，日志里只有后一步的错误，a 与它的原因都不出现；另一组 a 的点查照常，
+    汇总列出要停的三个 job。"""
+    import gherkai_core.reconcile as _cr
+
+    _seed_claimed_run(cloud_env, ["a", "b", "c"], deadline_at=_iso_ago(30))
+    for sid in ("a", "b", "c"):
+        fake_ecs.add(f"arn:task/{sid}", scope_id=sid)
+    if a_check_fails:
+        _exit_check_throttled_for(monkeypatch, "a")
+    real_list = fake_ecs.list_tasks
+
+    def list_tasks(**kw):
+        if failing == "ListTasks":
+            raise RuntimeError("ListTasks 被限流")
+        return real_list(**kw)
+
+    def describe_tasks(**kw):
+        raise RuntimeError("DescribeTasks 被限流")
+
+    fake_ecs.list_tasks = list_tasks
+    if failing == "DescribeTasks":
+        fake_ecs.describe_tasks = describe_tasks
+    ticks: list[int] = []
+    real_tick = _cr.tick
+    monkeypatch.setattr(_cr, "tick", lambda *a, **kw: ticks.append(1) or real_tick(*a, **kw))
+
+    with pytest.raises(reconciler._RunsNotDone) as exc:
+        reconciler.kicker_handler(_DEADLINE, None)
+
+    assert exc.value.failed == ["run-1"]
+    assert ticks == [1]
+    assert fake_ecs.stopped == []
+    assert [_exits_of(cloud_env, sid) for sid in ("a", "b", "c")] == [[], [], []]
+    lines = capsys.readouterr().out.splitlines()
+    error = f"{failing} 被限流"
+    throttled = "An error occurred (ProvisionedThroughputExceededException) when calling the GetItem operation: slow down"
+    causes = ([f"a：{throttled}", f"b：{error}", f"c：{error}"] if a_check_fails
+              else [f"a：{error}", f"b：{error}", f"c：{error}"])
+    summary = f"deadline: run run-1 有 3 个 job 这一遍没有处置完，稍后重试：{'；'.join(causes)}"
+    head = f"deadline: run run-1 执行中的 job 没有全部处置完，先照常推进一次，这次调用最后会失败、稍后重试：{error}"
+    assert [line for line in lines if "这一遍没有处置完" in line] == [summary]
+    assert lines.index(summary) < lines.index(head)
+    assert f"RuntimeError: {error}" in lines
+
+
 # ---- 期限加 300 秒那一次：后端到期结束 ----
 
 def _record_settles(monkeypatch) -> list:
@@ -5380,8 +5432,8 @@ def _add_tasks(fake_ecs, tasks) -> None:
         fake_ecs.add(task.pop("arn"), desired=task.pop("desiredStatus"), last=task.pop("lastStatus"), **task)
 
 
-# 同一个 job 的新旧两个 task（产品自己不会造成这种状态，这里只核取法不随响应的次序变）：(加入替身的次序与各自的状态, 列出的次序,
-# 响应的次序)。替身按加入的次序列出，运行中的列表在前；响应与请求反序。两组里先列出的都是在执行的 a-new，应被停掉的都是它。
+# 同一个 job 的新旧两个 task（只出自认领的误认，见 `reconciler._locate_tasks`；这里只核取法不随响应的次序变）：(加入替身的次序与各自的
+# 状态, 列出的次序, 响应的次序)。替身按加入的次序列出，运行中的列表在前；响应与请求反序。两组里先列出的都是在执行的 a-new，应被停掉的都是它。
 _SEVERAL_TASKS = {
     # 旧 task 已停止、带着超时停止的原因
     "old-stopped-answered-first": ((("arn:task/a-new", {}), ("arn:task/a-old", {
@@ -5710,6 +5762,49 @@ def test_a_failure_to_stop_one_truncated_job_does_not_fail_the_batch(cloud_env, 
     assert [c.params["task"] for c in _advancer_calls if c.operation == "StopTask"] == ["arn:task/b"]
     out = capsys.readouterr().out
     assert "事件流截断的 job 没有全部停下或写成退出记录，这次不再重试" in out and "StopTask 被限流" in out
+
+
+@pytest.mark.parametrize("a_write_fails", [True, False], ids=["with-a-write-failure", "only-the-unlocated-job"])
+def test_the_truncation_summary_counts_the_jobs_that_cannot_be_located(cloud_env, fake_ecs, capsys, monkeypatch, a_write_fails):
+    """停掉事件流截断的 job 时，汇总的人数与清单包括这一遍定位不了的 job（原因是它那一句说明），不只数处置失败的。a、b 的 task 已停止、
+    没有退出记录，按 task 对象写退出记录时 a 的写入被限流（另一组不限流）、b 的写成；c 的 task 在执行而取不到描述，定位不了。定位不了
+    不算失败：c 不停、不写、仍在执行，照旧另记一行、留给之后的调用；带来这次调用的流记录不重试（handler 照常返回），推进一次。只数处置
+    失败时汇总说 1 个、只列 a，照汇总追查会漏掉仍在执行的 c。只有 c 没有处置完时同样记这一行汇总（1 个、只列 c），调用照常返回，没有
+    处置失败、不记停不下的那一行。"""
+    import gherkai_core.reconcile as _cr
+
+    store = _seed_truncated_run(cloud_env, claimed_at=_iso_ago(10), truncated=("a", "b", "c"))
+    for sid in ("a", "b"):
+        fake_ecs.add(f"arn:task/{sid}", scope_id=sid, desired="STOPPED", last="STOPPED", exitCode=0)
+    fake_ecs.add("arn:task/c", scope_id="c")
+    fake_ecs.undescribable = {"arn:task/c"}
+    if a_write_fails:
+        _exit_write_throttled_for(monkeypatch, "a")
+    ticks: list[int] = []
+    real_tick = _cr.tick
+    monkeypatch.setattr(_cr, "tick", lambda *a, **kw: ticks.append(1) or real_tick(*a, **kw))
+
+    assert reconciler.handler({"Records": [_stream_record(f"run-1#{sid}") for sid in ("a", "b", "c")]}, None) == {
+        "ok": True, "runs": ["run-1"]}
+
+    assert ticks == [1]
+    assert fake_ecs.stopped == []
+    assert [_exits_of(cloud_env, sid) for sid in ("a", "b", "c")] == [[] if a_write_fails else [(0, False)], [(0, False)], []]
+    assert store.load_run_state("run-1").jobs["c"].status == Status.RUNNING
+    lines = capsys.readouterr().out.splitlines()
+    assert _unlocated_line("truncation", "c") in lines
+    c_cause = ("c：run=run-1 scope=c 列出的 task 里有 1 个这一遍取不到状态，其余的都不是这个 job 的，无法确定它有没有 task，"
+               "这次没有处置它")
+    throttled = "An error occurred (ProvisionedThroughputExceededException) when calling the PutItem operation: slow down"
+    summaries = [line for line in lines if "这一遍没有处置完" in line]
+    unstopped = [line for line in lines if "没有全部停下或写成退出记录" in line]
+    if a_write_fails:
+        assert summaries == [f"truncated: run run-1 有 2 个事件流截断的 job 这一遍没有处置完：a：{throttled}；{c_cause}"]
+        assert unstopped == ["reconciler: run run-1 事件流截断的 job 没有全部停下或写成退出记录，这次不再重试；它之后再写入事件时会再"
+                             f"处置，到了截止时刻由它自己的到点停止处理：{throttled}"]
+    else:
+        assert summaries == [f"truncated: run run-1 有 1 个事件流截断的 job 这一遍没有处置完：{c_cause}"]
+        assert unstopped == []
 
 
 def test_a_truncation_adds_only_ecs_calls_and_a_normal_run_lists_no_tasks(cloud_env, fake_ecs, _advancer_calls):

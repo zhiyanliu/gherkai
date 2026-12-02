@@ -412,11 +412,14 @@ def _locate_tasks(run_id: str, ecs, cluster: str, scopes) -> _Located:
     ListTasks 单页最多 100 条，必须翻页：大 run 的 STOPPED task 会超过一页，只取首页同样会把仍在运行的目标判成「无踪」。DescribeTasks 一次
     至多 `_DESCRIBE_TASKS_MAX` 个 ARN，分批传。
 
-    **一个 job 只有一个 task**：推进步骤认领成功才为这个 job 启动 task，一个 job 只认领一次，没有重新启动同一个 job 的路径。所以每个 job
-    取按列出的 ARN 次序遇到的第一个属于它的 task（运行中的列表在前）；同一个 job 出现几个 task 时同样取列出次序里的第一个，不为这种状态
-    另设规则。DescribeTasks 响应里的次序不保证与请求的次序相同，所以按列出的 ARN 次序逐个对应描述，取到哪一个不随响应的次序变。要找的
-    job 都已找到时不再描述其余的批：要找的 job 都有 task 时，描述几批只取决于它们的 task 列在第几批，不随已停止的别的 task 有多少变；
-    有 job 一直找不到 task 时（它在两个列表里都没有 task，或它的 task 取不到描述），全部批都要描述，次数随列出的 task 总数增加。
+    **一个 job 正常只有一个 task**：推进步骤认领成功才为这个 job 启动 task，一个 job 只认领一次，没有重新启动同一个 job 的路径。同一个
+    job 出现两个 task 只出自认领的误认：一次 SDK 重发与一次认领时刻的巧合同时发生，这一方把别的认领方抢先写下的认领认作自己的，两方
+    各起一个 task（ADR 0034 机制三「run 级状态只进不退」条④的「代价」项，认领认出自己的写的那一段）。每个 job 取按列出的 ARN 次序
+    遇到的第一个属于它的 task（运行中的列表在前），出现两个 task 时同样取列出次序里的第一个；另一个 task 可能在这个 job 记为终态之后
+    仍在执行，由 run 结束之后的清扫停下。DescribeTasks 响应里的次序不保证与请求的次序相同，所以按列出的 ARN 次序逐个对应描述，取到
+    哪一个不随响应的次序变。要找的 job 都已找到时不再描述其余的批：要找的 job 都有 task 时，描述几批只取决于它们的 task 列在第几批，
+    不随已停止的别的 task 有多少变；有 job 一直找不到 task 时（它在两个列表里都没有 task，或它的 task 取不到描述），全部批都要描述，
+    次数随列出的 task 总数增加。
 
     **描述取不到的 task**：列出的 ARN 在响应里没有它的描述（ECS 把它放进 failures，或响应里没有它）时计入 `undescribed`；取不到描述就
     不知道它属于哪个 job。已经找到 task 的 job 照常处置，不论它的 task 是运行中还是已停止：它的 task 就是这一个。没有找到 task 的 job，
@@ -468,7 +471,7 @@ class _TaskNotLocated(RuntimeError):
     """这一遍定位不了这个 job 的 task（`_Located.unlocated`），这个 job 没有处置：不停 task、不写退出记录。定时触发的两个入口（job
     到点停止与期限那一次）把它记为这次调用的失败，由 AWS 的重试再调用（ADR 0054 决策九第 2 条「失败与批的隔离」）；期限那一次与停 task
     的失败同一取法，其余的 job 照常处置、强制推进照常做，之后才抛出。防御性超时扫描经 job 到点停止得到它时与扫描里别的失败一样隔离在
-    调用之内；流带起的停掉事件流截断的 job 不经它，只记日志（`_stop_truncated`）。"""
+    调用之内；流带起的停掉事件流截断的 job 不抛出它、不算失败，只记日志，并用它的说明把这个 job 记进汇总（`_stop_truncated`）。"""
 
     def __init__(self, run_id: str, scope_id: str, undescribed: int) -> None:
         super().__init__(f"{_unlocated_text(run_id, scope_id, undescribed)}，这次没有处置它")
@@ -999,21 +1002,25 @@ def _stop_truncated(run_id: str, targets, built: _Assembled, backend: _Backend, 
     没有退出记录时成立的条件写。
 
     整个 run 只列一次 task，为各个 job 找它的那一个（`_locate_tasks`，与 job 到点停止同一处、同一个取法），要找的都找到即不再描述其余的
-    批。这一遍定位不了的 job（没有找到它的 task，又有 task 的描述取不到）不论截止时刻过没过都不停、不写，只记一行日志，不算失败，留给
+    批。这一遍定位不了的 job（没有找到它的 task，又有 task 的描述取不到）不论截止时刻过没过都不停、不写，记一行日志，不算失败，留给
     之后的调用与它自己的到点停止（定时触发的两个入口把同一情形记为失败，`_TaskNotLocated`）。列 task 的失败原样抛出。逐个 job 隔离：
-    某个 job 的 StopTask 或退出记录的写入失败时记下、接着处置别的，全部试过之后记一行汇总（逐个列出没有处置完的 job 与各自的原因，
-    `_failed_jobs_text`），抛出第一个失败；调用方把它隔离在这次调用之内、只记日志（ADR 0054 决策九第 2 条「失败与批的隔离」）。"""
+    某个 job 的 StopTask 或退出记录的写入失败时记下、接着处置别的。全部试过之后，有 job 没有处置完（处置失败的，或这一遍定位不了的）
+    就记一行汇总，人数与清单包括这两种，逐个列出各自的原因（`_failed_jobs_text`；定位不了的原因是 `_TaskNotLocated` 的那一句说明），
+    再抛出第一个处置失败，只有定位不了的 job 时不抛出；调用方把抛出的失败隔离在这次调用之内、只记日志（ADR 0054 决策九第 2 条「失败与
+    批的隔离」）。汇总只数处置失败的，照它追查的人会漏掉定位不了、可能仍在执行的 job。"""
     from gherkai_runtime import compose
 
     now_fn = now_fn or compose.now
     meta, event_log = built.meta, built.event_log
     located = _locate_tasks(run_id, backend.ecs, backend.cluster, {js.scope_id for js in targets})
     job_by_scope = {j.scope_id: j for j in meta.jobs}
-    failures: list[tuple[str, Exception]] = []
+    failures: list[tuple[str, Exception]] = []   # 处置失败的 job，抛出其中第一个
+    unhandled: list[tuple[str, Exception]] = []  # 没有处置完的 job：处置失败的与这一遍定位不了的，按处置的次序，进汇总
     for js in targets:
         sid = js.scope_id
         if sid in located.unlocated:
             print(f"truncated-skip: {_unlocated_text(run_id, sid, located.undescribed)}，这次不处置它，留给之后的调用")
+            unhandled.append((sid, _TaskNotLocated(run_id, sid, located.undescribed)))  # 只取它的说明进汇总，不抛出
             continue
         job = job_by_scope.get(sid)
         cutoff = _job_cutoff(meta, job, js.claimed_at)
@@ -1033,8 +1040,10 @@ def _stop_truncated(run_id: str, targets, built: _Assembled, backend: _Backend, 
                                   cluster=backend.cluster)
         except Exception as exc:  # 记下、接着处置别的，全部试过之后再抛出
             failures.append((sid, exc))
+            unhandled.append((sid, exc))
+    if unhandled:
+        print(f"truncated: run {run_id} 有 {len(unhandled)} 个事件流截断的 job 这一遍没有处置完：{_failed_jobs_text(unhandled)}")
     if failures:
-        print(f"truncated: run {run_id} 有 {len(failures)} 个事件流截断的 job 这一遍没有处置完：{_failed_jobs_text(failures)}")
         raise failures[0][1]
 
 
@@ -1280,9 +1289,14 @@ def _stop_due_jobs(run_id: str, state, built: _Assembled, backend: _Backend) -> 
 
     逐个 job 隔离：某个 job 的退出记录点查、定位、停 task 或写退出记录失败时记下、其余的照常点查、照常处置，全部处理完之后记一行汇总
     （逐个列出没有处置完的 job 与各自的原因，`_failed_jobs_text`），抛出第一个失败（与清扫同一取法：一个处置不了的 job 不让同一 run 的
-    别的 job 留到重试）。列 task 是整个 run 一次的调用，它的失败原样抛出。点查与停止之间观察者写下的退出记录不被盖掉：补写未知退出是只在
-    没有退出记录时成立的条件写，按 task 对象落的退出记录与观察者同内容同键。"""
+    别的 job 留到重试）。列 task 与描述是整个 run 一次的调用，它们抛错时要停的 job 一个也没有处置：先记汇总，此前点查失败的带着各自的
+    原因，要停的各个 job 带着这个错误，再原样抛出这个错误。汇总若随异常略过，日志里只剩后一步的错误，已经取得的点查失败与它们的 job
+    都不出现。点查与停止之间观察者写下的退出记录不被盖掉：补写未知退出是只在没有退出记录时成立的条件写，按 task 对象落的退出记录与
+    观察者同内容同键。"""
     from gherkai_core.model import Status
+
+    def _summarize(unhandled: list[tuple[str, Exception]]) -> None:
+        print(f"deadline: run {run_id} 有 {len(unhandled)} 个 job 这一遍没有处置完，稍后重试：{_failed_jobs_text(unhandled)}")
 
     meta, event_log = built.meta, built.event_log
     failures: list[tuple[str, Exception]] = []
@@ -1299,7 +1313,11 @@ def _stop_due_jobs(run_id: str, state, built: _Assembled, backend: _Backend) -> 
         print(f"deadline: run {run_id} 没有需要停下的执行中的 job")
         return
     if due:
-        located = _locate_tasks(run_id, backend.ecs, backend.cluster, due)
+        try:
+            located = _locate_tasks(run_id, backend.ecs, backend.cluster, due)
+        except Exception as exc:
+            _summarize(failures + [(sid, exc) for sid in due])
+            raise
         job_by_scope = {j.scope_id: j for j in meta.jobs}
         for sid in due:
             if sid in located.unlocated:
@@ -1313,7 +1331,7 @@ def _stop_due_jobs(run_id: str, state, built: _Assembled, backend: _Backend) -> 
             except Exception as exc:  # 记下、接着处置别的，全部试过之后再抛出
                 failures.append((sid, exc))
     if failures:
-        print(f"deadline: run {run_id} 有 {len(failures)} 个 job 这一遍没有处置完，稍后重试：{_failed_jobs_text(failures)}")
+        _summarize(failures)
         raise failures[0][1]
 
 

@@ -917,14 +917,14 @@ def test_local_copyable_commands_stay_local_where_the_project_config_selects_the
 
 
 def _command_literals_by_function() -> "set[tuple[str, str]]":
-    """`__main__` 与 runtime 包各模块的源码里拼照抄命令的字面量，按所在的函数记成（函数名，哪一种）：字符串（docstring 除外）里出现的
+    """命令行包与 runtime 包各模块的源码里拼照抄命令的字面量，按所在的函数记成（函数名，哪一种）：字符串（docstring 除外）里出现的
     命令开头 `gherkai status` / `gherkai list-runs` / `gherkai settle-runs`、`--backend cloud --prefix` 与 `--backend local`（后面不论接什么）
     记为 "text"；列表或元组里相邻的 "gherkai" 与子命令记为子命令名，相邻的 "--backend" 与 "cloud" 记为 "cloud locator"，相邻的
     "--backend" 与 "local" 记为 "local locator"。"""
     import ast
     import re
 
-    sources = [Path(m.__file__), *sorted(Path(m.compose.__file__).parent.glob("*.py"))]
+    sources = [*sorted(Path(m.__file__).parent.glob("*.py")), *sorted(Path(m.compose.__file__).parent.glob("*.py"))]
     command_text = re.compile(r"gherkai (status|list-runs|settle-runs)\b|--backend cloud --prefix|--backend local\b")
     found: set = set()
 
