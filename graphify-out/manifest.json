@@ -480,9 +480,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0034-detached-batch-reconciler.md": {
-    "mtime": 1796178450.0840957,
-    "seen": 1796178922.55826,
-    "ast_hash": "e637dcdc5435abcfcdfa86acd0f20b10",
+    "mtime": 1796179862.4660563,
+    "seen": 1796180341.6439738,
+    "ast_hash": "55e969269d3c11c01cdfefc827e26a8c",
     "semantic_hash": ""
   },
   "engines/midscene/README.md": {
@@ -1134,9 +1134,9 @@
     "semantic_hash": ""
   },
   "deploy_aws/gherkai_deploy_aws/lambdas/reconciler.py": {
-    "mtime": 1796116782.2840781,
-    "seen": 1796117261.61072,
-    "ast_hash": "26c6e1935fcb2f2c12526692e9ab5299",
+    "mtime": 1796179722.7528682,
+    "seen": 1796180341.643818,
+    "ast_hash": "6c9692f2e566eebf54b8e7ffc5ce0ac9",
     "semantic_hash": ""
   },
   "deploy_aws/gherkai_deploy_aws/names.py": {
@@ -1194,9 +1194,9 @@
     "semantic_hash": ""
   },
   "deploy_aws/tests/test_lambda_handlers.py": {
-    "mtime": 1796116782.2846386,
-    "seen": 1796117261.6107242,
-    "ast_hash": "889b9021c3f1b3c1e7b0988b066f816b",
+    "mtime": 1796179722.7531354,
+    "seen": 1796180341.6438231,
+    "ast_hash": "fd187999488dd22bf3c1237615bb3500",
     "semantic_hash": ""
   },
   "deploy_aws/gherkai_deploy_aws/container.py": {
@@ -1236,9 +1236,9 @@
     "semantic_hash": ""
   },
   "cli/tests/test_user_facing_messages.py": {
-    "mtime": 1796121494.975106,
-    "seen": 1796178114.004828,
-    "ast_hash": "4204b5ad010ebd58e4e04b72cd3ba996",
+    "mtime": 1796179744.138804,
+    "seen": 1796180341.643764,
+    "ast_hash": "2823b01c285dc748f70b245a9d811d4d",
     "semantic_hash": ""
   },
   "cli/tests/test_package_readmes.py": {
@@ -1254,9 +1254,9 @@
     "semantic_hash": ""
   },
   "deploy_aws/DEVELOPMENT.md": {
-    "mtime": 1796116782.2839315,
-    "seen": 1796117261.6108549,
-    "ast_hash": "7b8dad23d34bc14fac90cd30a976dd89",
+    "mtime": 1796179722.7527173,
+    "seen": 1796180341.643956,
+    "ast_hash": "d3ca32cf8045b28d387e834e04a87b42",
     "semantic_hash": ""
   },
   "engines/midscene/DEVELOPMENT.md": {
@@ -2994,9 +2994,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796178914.9229264,
-    "seen": 1796178922.55828,
-    "ast_hash": "e9f860e63f01526bcb2acf0814032974",
+    "mtime": 1796179862.467138,
+    "seen": 1796180341.643998,
+    "ast_hash": "0ecfb579f1dcd213756fa8670fb8da04",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {

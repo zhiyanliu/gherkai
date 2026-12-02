@@ -717,9 +717,13 @@ def _defined_internal_names() -> frozenset[str]:
     return frozenset(n for n in names if len(n) >= 6 and _IDENTIFIER_SHAPED.search(n)) - _protocol_names()
 
 
+# 说明与日志是整句：箭头不当谓语用（ADR 0045 决策六），改成动词连接的句子
+_ARROW = re.compile("→")
+
+
 def _protocol_sentence_hit(text: str) -> str | None:
-    """一句样本命中的第一处：禁词表、强调记号、上面的规则或生产代码里定义的名字；都不命中为 None。"""
-    for rule in (FORBIDDEN, EMPHASIS, PROTOCOL_INTERNAL):
+    """一句样本命中的第一处：禁词表、强调记号、上面的规则、拿来当谓语的箭头或生产代码里定义的名字；都不命中为 None。"""
+    for rule in (FORBIDDEN, EMPHASIS, PROTOCOL_INTERNAL, _ARROW):
         if m := rule.search(text):
             return m.group()
     defined = _defined_internal_names()
