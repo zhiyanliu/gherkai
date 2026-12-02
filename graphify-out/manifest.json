@@ -294,9 +294,9 @@
     "semantic_hash": ""
   },
   "CLAUDE.md": {
-    "mtime": 1796091366.7667966,
-    "seen": 1796091400.999529,
-    "ast_hash": "bdc41f0b81ac6f65c1c2cb430361b222",
+    "mtime": 1796182717.154935,
+    "seen": 1796182760.2862039,
+    "ast_hash": "b40d22f9168f37d90cf6dbdeed292236",
     "semantic_hash": ""
   },
   "CONTEXT.md": {
@@ -480,9 +480,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0034-detached-batch-reconciler.md": {
-    "mtime": 1796179862.4660563,
-    "seen": 1796180341.6439738,
-    "ast_hash": "55e969269d3c11c01cdfefc827e26a8c",
+    "mtime": 1796180936.9722018,
+    "seen": 1796182760.286231,
+    "ast_hash": "9a5e633be4ed5f35bb6b197f135f4617",
     "semantic_hash": ""
   },
   "engines/midscene/README.md": {
@@ -2448,9 +2448,9 @@
     "semantic_hash": ""
   },
   "AGENTS.md": {
-    "mtime": 1796091366.7667966,
-    "seen": 1796091400.999527,
-    "ast_hash": "bdc41f0b81ac6f65c1c2cb430361b222",
+    "mtime": 1796182717.154935,
+    "seen": 1796182760.286203,
+    "ast_hash": "b40d22f9168f37d90cf6dbdeed292236",
     "semantic_hash": ""
   },
   "engines/midscene/src/worker/tunnel-warmup.test.mts": {
@@ -2850,9 +2850,9 @@
     "semantic_hash": ""
   },
   "docs/ai-eng/peer-review.md": {
-    "mtime": 1796111414.695304,
-    "seen": 1796111654.1319292,
-    "ast_hash": "b526a7f0cbd73fff392b9fa227768934",
+    "mtime": 1796182717.1546848,
+    "seen": 1796182760.286245,
+    "ast_hash": "681f1cb07110f32bade3af66168c449f",
     "semantic_hash": ""
   },
   ".claude/README.md": {
@@ -2994,9 +2994,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796179862.467138,
-    "seen": 1796180341.643998,
-    "ast_hash": "0ecfb579f1dcd213756fa8670fb8da04",
+    "mtime": 1796182754.1173403,
+    "seen": 1796182760.286252,
+    "ast_hash": "d8bf138205c68cd082092c8ff607d6bc",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {
@@ -3252,15 +3252,15 @@
     "semantic_hash": ""
   },
   "cli/tests/_event_mutations.py": {
-    "mtime": 1796178417.3620255,
-    "seen": 1796178922.5580428,
-    "ast_hash": "10ea00b351387f59b459bbf74029cd59",
+    "mtime": 1796182156.983119,
+    "seen": 1796182760.285988,
+    "ast_hash": "36c0b6ffff3d267df6df9e991ef74e41",
     "semantic_hash": ""
   },
   "cli/tests/test_event_field_mutations.py": {
-    "mtime": 1796178417.3622346,
-    "seen": 1796178922.558055,
-    "ast_hash": "204aa3ca61c1d77e7ad97519816d0018",
+    "mtime": 1796182156.9833515,
+    "seen": 1796182760.286,
+    "ast_hash": "319771c2b5d52ddf993ab96fb0715283",
     "semantic_hash": ""
   },
   "core/gherkai_core/adapters/event_log/_truncate.py": {
