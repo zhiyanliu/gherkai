@@ -253,9 +253,10 @@ ErrorType = Literal[
 
 @dataclass(frozen=True)
 class Votes:
-    """AI 断言的投票 tally（ADR 0024「字段语义」节 votes 条）：yes 是投「是」的票数，total 是投票次数。只在 AI 断言的 step 上带是
-    worker 的义务；core 只存、只显示，不据它做判断（不据它区分 AI 断言与其余 step，也不与判定或 assertionVotes 比较）。协议核对只核
-    这个值自身的取值范围：两项都是非负整数，total 至少为 1，yes 不超过 total（ADR 0024「事件的读法」条第 5 项）。"""
+    """AI 断言的投票 tally（ADR 0024「字段语义」节 votes 条）：yes 是投「是」的票数，total 是投票次数，两项都由 worker 报出。只在
+    AI 断言的 step 上带是 worker 的义务；core 按 worker 报出的值存下、只显示，不据它做判断（不据它区分 AI 断言与其余 step）。
+    协议核对只核这个值自身的取值范围：两项都是非负整数，total 至少为 1，yes 不超过 total（ADR 0024「事件的读法」条第 5 项）；票数与 step 的判定是否
+    相容、total 是否等于 assertionVotes 都不核，它们是 worker 对自己所做之事的陈述，由官方 worker 的测试守（同条「不核」一段）。"""
 
     yes: int
     total: int
@@ -629,10 +630,10 @@ class JobState:
     scope_id: str
     status: Status
     session_id: str | None = None  # 会话血缘（AgentCore 会话 id 或设备远程访问会话 ARN）
-    # claim（CAS pending→running）时刻 ISO 串：本机后台推进进程的截止时刻
-    # 检查 / cloud tick 防御性超时扫 / status 显示时长。timeout 从此刻起算（含启动开销）；后台推进为这个 job 写终态时由它与预算、
-    # 期限重算超时的说明，所以这一轮读到的运行态里缺它的 job，推进步骤这一轮不为它存明细、不写终态（ADR 0054 决策二第 2 条与后台推进
-    # 条「快照」）。
+    # 认领时刻的 ISO 串（认领是把这个 job 从 pending 条件写成 running 的那一次写）。用途见 ADR 0034「job timeout」节
+    # `JobState.claimed_at` 条：截止时刻的起算点（timeout 从此刻起算，含启动开销）、云端推进的防御性超时扫、status 显示已运行的时长、
+    # explain 判断事件保留期与分辨没有明细的 job 认领过没有。后台推进为这个 job 写终态时由它与预算、期限重算超时的说明，所以这一轮
+    # 读到的运行态里缺它的 job，推进步骤这一轮不为它存明细、不写终态（ADR 0054 决策二第 2 条与后台推进条「快照」）。
     claimed_at: str | None = None
     # 点名：这个 job 的终态点名的那一份判定明细的标识（ADR 0030 决定三「点名」条）。只由带结果的终态写写下，随终态只写一次、此后原样
     # 保留；由结束写结束的 job 与未结束的 job 没有它。读者据它按标识取明细（`named_details.load_named_details`），分辨「由执行结果

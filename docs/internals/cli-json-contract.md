@@ -45,21 +45,21 @@
 | `duration_ms` | number \| null | scope 墙钟：从 `scope_started` 到 `scope_done`，不含建立会话的时间（设备目标也不含获取设备的时间）；未收到 `scope_started` 或 `scope_done` 时为 null（执行前失败、超时、worker 异常退出、被中止） |
 | `total_tokens` / `total_time_worked_s` | number \| null | 本 job 的原生量合计（失败的 act 也计入） |
 | `session_id` | string \| null | 云端浏览器会话 id（血缘；两个引擎都是 AgentCore 浏览器会话 id，可与 worker 日志对应；Nova Act 的轨迹目录按另一种会话 id 命名，worker 日志里有两者的对应行）；设备目标为 Device Farm 远程访问会话的 ARN |
-| `sessions[]` | array \| 省略 | 本 job 开过或尝试过的每个会话一项：设备目标是 Device Farm 远程访问会话，桌面目标是 AgentCore 浏览器会话（两个引擎的桌面 worker 都报出会话的建立与停止）；没有会话记录的桌面 job 省略此键。每项含 `session_id`（结果未知的创建尝试为 null）、`name`（会话名；桌面目标与 `session_id` 相同，结果未知的创建尝试为这次请求携带的会话名）、`origin`（`created` / `discovered` / `attempted`；桌面目标没有 `discovered`）、`release`（`confirmed` / `unconfirmed`）、`observed_s`（worker 观察到的占用秒数，缺则 null；桌面目标恒为 null）、`provider_minutes`（服务商回报的 `{total, metered, unmetered}` 快照，缺则 null；桌面目标恒为 null）、`device`（worker 原样报出的设备描述，形如 `{platform, model, osVersion, unit}`、对本工具不透明，缺则 null；桌面目标恒为 null；文本输出的「设备」一行与报告页的设备描述由代表会话的这一项派生） |
+| `sessions[]` | array \| 省略 | 本 job 开过或尝试过的每个会话一项：设备目标是 Device Farm 远程访问会话，桌面目标是 AgentCore 浏览器会话（两个引擎的桌面 worker 都报出会话的建立与停止）；没有会话记录的桌面 job 省略此键。每项含 `session_id`（结果未知的创建尝试为 null）、`name`（会话名；桌面目标与 `session_id` 相同，结果未知的创建尝试为这次请求携带的会话名）、`origin`（`created` / `discovered` / `attempted`；两个桌面 worker 不报 `discovered`）、`release`（`confirmed` / `unconfirmed`）、`observed_s`（worker 观察到的占用秒数，缺则 null；两个桌面 worker 不报，为 null）、`provider_minutes`（服务商回报的 `{total, metered, unmetered}` 快照，缺则 null；两个桌面 worker 不报，为 null）、`device`（worker 原样报出的设备描述，形如 `{platform, model, osVersion, unit}`、对本工具不透明，缺则 null；两个桌面 worker 不报，为 null；文本输出的「设备」一行与报告页的设备描述由代表会话的这一项派生）。这几项照 worker 报出的记录，本工具不按目标改写或补全 |
 | `device_observed_s` / `device_observed_missing` | number / int \| 省略 | 仅设备目标（桌面 job 带会话记录时同样省略）：本 job 各会话 `observed_s` 之和，与 `origin` 为 `created` / `discovered` 而 `observed_s` 为 null 的会话数（不计入合计；`attempted` 的尝试两键都不计，逐条见 `sessions[]`） |
 | `error_type` | string \| null | job 级归因（如 `timeout`、`precheck_failed`、`acquire_timeout`、`session_lost`、`release_failed`）；skipped/aborted 恒 null、原因在 `message`。`timeout` 表示 job 自己的墙钟预算到点，`message` 为「job 超时（预算 Ns，已中止）」；被这个 run 允许运行的时间截断的 job 记 `aborted`、没有归因，`message` 为「这个 run 已超过允许运行的时间，job 被中止」。`release_failed` 表示有会话未能确认停止（设备目标与桌面目标都可能出现），`message` 列出会话名，并按目标说明到哪里核对 |
-| `message` | string \| null | job 级未达 passed 的原因原文（超时、没有启动、fail-fast、使用方中断或运行时间用尽导致的中止、worker 异常退出等）；passed 时为 null。**`message` 在本契约里恒表原因**：只出现在非 passed 态上，job 级与 step 级同义 |
-| `report_refs[]` | array | job 级原生产物指针：`kind`（`summary` / `report`；设备目标另有 `device_session`，见 `explain` 一节）、`ref`（`file://` 或 `s3://` URI）、`label` |
+| `message` | string \| null | job 级未达 passed 的原因原文（超时、没有启动、fail-fast、使用方中断或运行时间用尽导致的中止、worker 异常退出等）；passed 时为 null。这个 job 的事件流截断过时（worker 发出的一条事件不合要求，或一条事件写不进本机的事件记录），状态是 `error` 或 `aborted`，说明里带截断的原因（以「worker 异常：」开头，或是写不进事件记录的那一句；判定不出自截断时前面另有「事件流被截断：」）与核对提示「事件记录在这里中断，之后开过的远程会话可能没有记全，需要时请到控制台核对」。**`message` 在本契约里恒表原因**：只出现在非 passed 态上，job 级与 step 级同义 |
+| `report_refs[]` | array | job 级原生产物指针：`kind`（`summary` / `report`；设备目标另有 `device_session`，见 `explain` 一节）、`ref`（产物引用，照 worker 报出的原样给出，只保证是字符串）、`label`。两个 worker 写出的 `ref` 有两种：本机产物是 `file://` 直接接本机的绝对路径，路径原样、不做百分号编码（可以含 `#`、`?`、`%`、空格与中文），取回路径时去掉开头的 `file://`，余下的原样就是路径；上传到产物桶的是 `s3://<桶>/<对象键>`，去掉开头的 `s3://` 之后第一个 `/` 之前是桶名、之后原样是对象键。两种都不按 URI 拆分与解码 |
 | `scenarios[]` | array | 见下 |
 
-`scenarios[]` 每项：`scenario_id`（`<uri>:<行>[:<example 行>]`——Scenario Outline 展开的每行 example 各成一条，以 example 行号消歧）、`status`（`passed` / `failed` / `error`，或 `skipped`——worker 报告 scope 级 error（scope 未能就绪，或执行中途无法继续，如会话丢失、设备失去响应）后，该 scenario 从未执行、由本工具补记）、`duration_ms`、`report_refs[]`（形状同上；**当前两引擎都不填 scenario 级产物，恒为空数组**——产物在 step 级与 job 级）、`steps[]`：
+`scenarios[]` 每项：`scenario_id`（`<uri>:<行>[:<example 行>]`——Scenario Outline 展开的每行 example 各成一条，以 example 行号消歧）、`status`（`passed` / `failed` / `error`，或 `skipped`——worker 报告 scope 级 error（scope 未能就绪，或执行中途无法继续，如会话丢失、设备失去响应）后，该 scenario 从未执行、由本工具补记）、`duration_ms`、`report_refs[]`（形状同上；**两个 worker 都不报 scenario 级产物，为空数组**——产物在 step 级与 job 级）、`steps[]`：
 
 | 键 | 类型 | 含义 |
 |---|---|---|
 | `index` | int | scenario 内 0 起的书写序号 |
 | `status` | `passed` / `failed` / `error` / `skipped` | step 判定 |
 | `duration_ms` | number \| null | step 墙钟（性能指标，与成本正交） |
-| `votes` | object \| null | 仅 AI 断言步有：`yes`（赞成票）、`total`（总票数）；确定性步与动作步为 null |
+| `votes` | object \| null | 票数，照 worker 报出的记录：`yes`（赞成票）、`total`（总票数）；两个 worker 只在 AI 断言步上报，确定性步与动作步为 null。本工具只核两项是非负整数、`total` 至少为 1、`yes` 不超过 `total`，不核票数与这一步的 `status` 是否相容（`status` 为 `error` 的步也可能带票数：票已投完，之后这一步出了错） |
 | `error_type` | string \| null | `assertion_failed` / `engine_error` / `network_error` / `timeout` / `session_lost` / `capability_unavailable`（设备目标：这一步需要的能力在该设备上不提供，重试不会变）… |
 | `message` | string \| null | step 级失败原因原文（如「AI 断言未过多数票（0/1）：<断言文>」、act 异常的 `类型: 信息`）；passed 步为 null。旧 run 的落盘记录中无此键 |
 | `report_refs[]` | array | step 级产物指针：两引擎都有 `kind=evidence`（gherkai 自有格式的机读证据，由 `gherkai explain` 读取，见下节）；Nova 另有每次 act 的轨迹页 `kind=trajectory` |
@@ -239,7 +239,7 @@ step 级证据视图：判定树（**骨架是提交时的 job 定义**）与每
 | `step_kind` | `ai` / `deterministic` / `navigation` \| 省略 | 仅设备目标：这一步的执行方式；据它区分「没有 act 是正常的」与「证据抽取失败」 |
 | `url` / `url_missing` | string \| null / string \| null | 仅设备目标：step 结束时的页面地址；取不到时 `url` 为 null 并由 `url_missing` 说明原因（`no_web_context` 设备不提供网页上下文、`not_applicable` 应用目标、`timeout`、`error`） |
 | `controls` / `controls_missing` | object \| null / string \| null | 仅设备目标且仅 failed / error 步：`controls` 是一个对象，含 `items[]`（每项 `type` / `id` / `text` / `a11y_id`，空数组表示采集成功但这一屏没有可识别控件）、`total`（采到的控件总数）与 `truncated`（`items[]` 是否因上限被截断）；采集失败时 `controls` 为 null、`controls_missing` 为 `timeout` 或 `error`；passed 步与桌面目标省略 |
-| `page_source` / `page_source_truncated` | string \| null / bool | 仅设备目标且仅 failed / error 步：原始控件树文件的地址（`file://` 或 `s3://`，只给地址不内嵌；采集或写盘失败时为 null）与它是否因超过大小上限被截断；云端后端若 worker 中途被强制终止，该地址可能取不到对象（同 `frames[].screenshot`，按「读不到」处理） |
+| `page_source` / `page_source_truncated` | string \| null / bool | 仅设备目标且仅 failed / error 步：原始控件树文件的地址（`file://` 或 `s3://`，写法与取回办法同 `run --json` 的 `report_refs[].ref`；只给地址不内嵌；采集或写盘失败时为 null）与它是否因超过大小上限被截断；云端后端若 worker 中途被强制终止，该地址可能取不到对象（同 `frames[].screenshot`，按「读不到」处理） |
 
 `acts[]` 每项：
 
@@ -260,7 +260,7 @@ step 级证据视图：判定树（**骨架是提交时的 job 定义**）与每
 |---|---|---|
 | `url` | string \| null | 该 frame 的页面地址（只有 Nova 有；Midscene 恒 null） |
 | `thought` | string \| null | 模型这一步的推理原文；判定理由通常在最后一段 |
-| `screenshot` | string \| null | 该 frame 的截图（`file://` 或 `s3://`）；只有被截图策略选中的 frame 有，其余 null。**只记录地址、不内嵌图像**；云端后端若 worker 中途被强制终止，该地址可能取不到对象（按「读不到」处理，同 `unreadable`） |
+| `screenshot` | string \| null | 该 frame 的截图（`file://` 或 `s3://`，写法与取回办法同 `run --json` 的 `report_refs[].ref`）；只有被截图策略选中的 frame 有，其余 null。**只记录地址、不内嵌图像**；云端后端若 worker 中途被强制终止，该地址可能取不到对象（按「读不到」处理，同 `unreadable`） |
 | `actions[]` | array | 每项 `name`（动作名）+ `args`（**引擎原样透传的参数对象**：内部键随引擎版本变化、**不属本契约**） |
 
 文本形态（未给 `--json`）是摘要，不是证据全文转写：超长推理会截断，并提示改用 `--json` 或直接读那份证据文件；需要完整证据时使用 `--json`。`--all` / `--full` 的语义见 `docs/user-guide/running-and-results.md` 的 `explain` 一节。

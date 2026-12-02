@@ -162,7 +162,7 @@ region 依次取 `--region`、`AWS_REGION`、`AWS_DEFAULT_REGION`、配置文件
 | 变量 | 作用 | 默认值 | 在哪里设 |
 |---|---|---|---|
 | `NGROK_AUTHTOKEN` | `--expose-local` 起 ngrok 隧道用的 authtoken。gherkai 只从这个环境变量取令牌，不读 ngrok 命令行工具的配置文件；给了 `--expose-local` 而没有设置时，`run` 与 `submit` 在开始执行之前以退出码 2 结束 | 无 | 本机 shell（`submit` 在本机起的后台进程继承它） |
-| `GHERKAI_WORKER_NOVAACT_CMD`、`GHERKAI_WORKER_MIDSCENE_CMD` | 显式指定该引擎 worker 的拉起命令（自建 worker、或从源码目录运行）；值按 shell 词法拆分，引号不配对即报错，不会静默改用别的 worker | 无（按已安装的 worker 自动查找） | 本机 shell |
+| `GHERKAI_WORKER_NOVAACT_CMD`、`GHERKAI_WORKER_MIDSCENE_CMD` | 显式指定该引擎 worker 的拉起命令（gherkai 的 worker 装在 PATH 以外的位置，或从源码目录运行它；版本要与命令行工具相同）；值按 shell 词法拆分，引号不配对即报错，不会静默改用别的 worker | 无（按已安装的 worker 自动查找） | 本机 shell |
 | `GHERKAI_WORKER_NOVAACT_CWD`、`GHERKAI_WORKER_MIDSCENE_CWD` | 上一项命令的工作目录 | 无（继承当前目录） | 本机 shell |
 
 隧道的另一项前置是安装 gherkai 时带上 tunnel 组件（`gherkai[tunnel]`）；前置、隧道何时关闭与限制见 [`local-app-testing.md`](./local-app-testing.md)。

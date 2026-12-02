@@ -10,8 +10,8 @@
 
 覆盖面：五个生产包的 `.py`（AST 扫字面量）+ Midscene worker 的 `.mts` 源（去注释后扫行），外加 `features/steps/` 的
 确定性 step 模板（两种语言都扫：用户文档让使用方把它复制进自己的项目，里面的字面量随之成为使用方看到的文字）。
-测试自身的字面量不在扫描面内（测试不面向使用者）。由几段字面量与清单拼成的整句（本机建 run 的拒绝与失败那几句），另按实际给出的
-整句再判一次。开发者契约型异常（只在内部 code 误用内部 API 时抛，
+测试自身的字面量不在扫描面内（测试不面向使用者）。由几段字面量与清单拼成的整句（本机建 run 的拒绝与失败那几句、run 处置的那几句、
+事件协议违约与事件流截断给出的那几句），另按实际给出的整句再判一次。开发者契约型异常（只在内部 code 误用内部 API 时抛，
 永不因用户输入触发）可留一句点名内部符号的短诊断——但不带 ADR/决策字样，故同样能过本护栏。
 
 **第二条规则管格式**：同一扫描面上，字面量不写 markdown 强调记号（成对的 `**…**`）。终端与日志不渲染 markdown，
@@ -29,8 +29,11 @@ import functools
 import re
 from pathlib import Path
 from types import SimpleNamespace
+from typing import get_args
 
 import pytest
+
+import _event_protocol_sentences as protocol_sentences
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -649,3 +652,164 @@ def test_settle_sentences_carry_no_internal_pointers_or_emphasis():
     assert len(sentences) > 40
     for s in sentences:
         assert not FORBIDDEN.search(s) and not EMPHASIS.search(s) and not internal.search(s), s
+
+
+# ---- 事件协议违约与事件流截断给出的整句 ----
+# 违约句回显取值、终结函数与 explain 把截断的原因接进说明、推进 Lambda 的日志代入 run 与 task 的标识，字面量扫描都看不到整句。样本由
+# `_event_protocol_sentences.py` 从生产代码生成（各组怎样取见那里各函数的说明）；原错误的文字按设计原样带在说明里，样本里已换成标记，
+# 这里只核固定的部分。回显的长度与脱敏由字段变异护栏核，这里不重复。
+
+# 禁词表与强调记号之外另核的内部名，ASCII 词界只看两侧的 ASCII 字母、数字与下划线（紧挨中文的类名照样认得出）：
+# - 五个生产包里定义的名字（类名、函数名、模块级的名字、类里声明的字段名），由 `_defined_internal_names` 从语法树取，不手写名单：
+#   手写的名单只守写下的那几个，名单之外的内部名一律放过；
+# - 源文件名（`project.py` 这类）；
+# - 定义之外的几个：终结函数的入参名、停止原因的取值名（fault 是停止原因的取值，产品面说「事件流截断」）与 Python 的 None；
+# - Python 的异常类名（以 Error、Exception、Warning 结尾的大写开头的词）与回溯；
+# - JSON 解析器与 UTF-8 解码器的报错片段：违约句只写哪一种事件、哪一个字段、不合哪一条，解析器的原错误不进说明。
+_ASCII_START = r"(?<![A-Za-z0-9_])"
+_ASCII_END = r"(?![A-Za-z0-9_])"
+PROTOCOL_INTERNAL = re.compile(
+    rf"{_ASCII_START}(?:stop_reason|timeout_cause|abort_cause|fault|None){_ASCII_END}"
+    rf"|{_ASCII_START}[A-Za-z0-9_]+\.py{_ASCII_END}"
+    rf"|{_ASCII_START}[A-Z][A-Za-z0-9]*(?:Error|Exception|Warning){_ASCII_END}|Traceback|File \""
+    r"|Expecting |line \d+ column \d+|\(char \d+\)|Extra data|Unterminated string|Invalid control character|Invalid \\escape"
+    r"|codec can't|can't (?:de|en)code|invalid (?:start|continuation) byte|surrogates not allowed|maximum recursion depth"
+    r"|Out of range float"
+)
+_IDENTIFIER = re.compile(rf"{_ASCII_START}[A-Za-z_][A-Za-z0-9_]*{_ASCII_END}")
+# 收进内部名的定义只取像标识符的：至少 6 个字符，并且以下划线开头、词中带下划线或小写字母（或数字）后接大写字母。普通的英文词
+# （status、release、deadline）与短名不收：它们在产品句里是正常的词，与同名的定义撞上不说明句子带了内部名
+_IDENTIFIER_SHAPED = re.compile(r"^_|[A-Za-z0-9]_[A-Za-z0-9]|[a-z0-9][A-Z]")
+
+
+def _protocol_names() -> frozenset[str]:
+    """协议里的名字：事件类型名、各事件认识的键（含 votes、cost 这类子表里的）与 events 表条目的属性名。违约句要点名它们，生产代码里
+    同名的定义（如类里声明的字段 `time_worked_s`）不算内部名。"""
+    from gherkai_core import wire
+    from gherkai_core.adapters import fargate_engine as fe
+
+    def keys(fields) -> list[str]:
+        return [k for f in fields for k in (f.key, *keys(f.fields))]
+
+    names = set(wire.EVENT_SPECS)
+    for spec in wire.EVENT_SPECS.values():
+        names.update(keys(spec.fields))
+    names.update((fe.PK_ATTR, fe.SK_ATTR, fe.BODY_ATTR, fe.EXPIRES_AT_ATTR, fe.ITEM_TYPE_ATTR))
+    return frozenset(names)
+
+
+@functools.cache
+def _defined_internal_names() -> frozenset[str]:
+    """五个生产包里定义的名字（`features/steps/` 的模板是使用方复制走的代码，不算）：类名、函数名（含方法与嵌套定义）、模块级赋值的
+    名字与类体里声明的字段名。只收像标识符的（`_IDENTIFIER_SHAPED`），剔除协议里的名字。"""
+    names: set[str] = set()
+    for rel, tree in _python_files():
+        if rel.startswith("features/"):
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(node.name)
+            if isinstance(node, ast.ClassDef):
+                names.update(s.target.id for s in node.body if isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name))
+        for stmt in tree.body:
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target] if isinstance(stmt, ast.AnnAssign) else []
+            names.update(t.id for t in targets if isinstance(t, ast.Name))
+    return frozenset(n for n in names if len(n) >= 6 and _IDENTIFIER_SHAPED.search(n)) - _protocol_names()
+
+
+def _protocol_sentence_hit(text: str) -> str | None:
+    """一句样本命中的第一处：禁词表、强调记号、上面的规则或生产代码里定义的名字；都不命中为 None。"""
+    for rule in (FORBIDDEN, EMPHASIS, PROTOCOL_INTERNAL):
+        if m := rule.search(text):
+            return m.group()
+    defined = _defined_internal_names()
+    return next((name for name in _IDENTIFIER.findall(text) if name in defined), None)
+
+
+_PROTOCOL_GROUPS = {
+    "violation": lambda root, holder: protocol_sentences.violation_sentences(),
+    "fixed": lambda root, holder: protocol_sentences.fixed_sentences(),
+    "entry_shape": lambda root, holder: protocol_sentences.entry_shape_sentences(),
+    "write_failure": lambda root, holder: protocol_sentences.write_failure_sentences(),
+    "termination": lambda root, holder: protocol_sentences.termination_messages(),
+    "explain_local": lambda root, holder: protocol_sentences.explain_local_reasons(root, lock_holder=holder),
+    "explain_cloud": lambda root, holder: protocol_sentences.explain_cloud_reasons(),
+    "report_dir_not_utf8": lambda root, holder: protocol_sentences.report_dir_not_utf8_sentence(root),
+    "report_index_notes": lambda root, holder: protocol_sentences.report_index_notes(root),
+    "reconciler": lambda root, holder: protocol_sentences.reconciler_texts(),
+}
+
+
+@pytest.mark.parametrize("group", list(_PROTOCOL_GROUPS))
+def test_event_protocol_sentences_carry_no_internal_names(group, tmp_path, lock_holder):
+    """事件协议违约与事件流截断给出的每一句：不带内部指代、强调记号、生产代码里定义的名字与源文件名、Python 的异常类名与回溯、解析器的
+    报错片段。"""
+    samples = _PROTOCOL_GROUPS[group](tmp_path, lock_holder)
+    assert samples, f"{group} 一句样本都没有取到"
+    hits = [f"{s.label}：命中「{hit}」：{s.text[:300]}" for s in samples if (hit := _protocol_sentence_hit(s.text))]
+    assert not hits, (
+        "这些说明带了使用者读不懂的内部名或报错片段。改成「发生了什么 / 一句产品语言的为什么 / 怎么办」，内部名留在注释或 docstring：\n  "
+        + "\n  ".join(hits)
+    )
+
+
+def test_event_protocol_samples_reach_what_they_claim():
+    """取样的那一步没有失效：四句固定句都取到了；违约句覆盖字段表里的每一种事件；条目形态四个属性各取每种类型标记、不认识的形态与缺席
+    （item_type 缺席是合规的条目，不出句子）；终结函数的每一种情形都有两类截断原因各三句；推进 Lambda 的每一种日志前缀、停不下时的那一行
+    与按截断停的停止原因都取到了。"""
+    from gherkai_core import project, run_deadline, wire
+    from gherkai_core.adapters.event_log import ddb
+    from gherkai_deploy_aws.lambdas import reconciler
+
+    fixed = {s.text for s in protocol_sentences.fixed_sentences()}
+    assert {wire._NOT_UTF8, wire._NOT_JSON, wire._TOO_DEEP, wire._NUMBER_TOO_LONG} <= fixed, fixed
+    violations = [s.text for s in protocol_sentences.violation_sentences()]
+    assert [t for t in wire.EVENT_SPECS if not any(v.startswith(f"worker 异常：{t} ") for v in violations)] == []
+    assert len(protocol_sentences.entry_shape_sentences()) == 4 * (len(ddb._TYPE_TAGS) + 2) - 1
+    situations = 2 + len(get_args(run_deadline.TimeoutCause)) + len(get_args(project.AbortCause))
+    assert len(protocol_sentences.termination_messages()) == situations * 2 * 3
+    lines = [s.text for s in protocol_sentences.reconciler_texts()]
+    prefixes = ("truncated-stop: ", "truncated-noop: ", "truncated-converge: ", "truncated: ", "timeout-stop: ", "timeout-converge: ",
+                "timeout-noop: ")
+    assert [p for p in prefixes if not any(line.startswith(p) for line in lines)] == []
+    assert any("没有全部停下" in line for line in lines) and reconciler._TRUNCATED_STOP_REASON in lines
+
+
+@pytest.mark.parametrize("text, hit", [
+    ("worker 异常：EventProtocolViolation: 事件行不是 JSON", True),
+    ("worker 异常：Expecting value: line 1 column 1 (char 0)", True),
+    ("worker 异常：'utf-8' codec can't decode byte 0xff in position 0: invalid start byte", True),
+    ("事件流记录在补取时意外出错：JSONDecodeError", True),
+    ("读端出错的ValueError", True),                     # 紧挨中文的类名
+    ("stop_reason 为 fault", True),
+    ("Traceback (most recent call last):", True),
+    ("收到 None", True),
+    ("worker 异常：事件行不是 JSON", False),
+    ("事件条目的 body 属性须为字符串，实际类型为 NULL", False),
+    ("worker 异常：step_done 的 cost.time_worked_s 须为不超过 2 的 53 次方的非负有限数，收到 null", False),
+    ("gherkai: the worker sent an invalid event; stopping its task", False),
+    ("truncated-noop: run=r scope=s 的事件流在一条不合协议的事件处截断", False),
+    ("default 与 engine_error 不是内部名", False),       # fault、Error 只在 ASCII 词界上算
+    ("（JobResult.message 由 project.py 的 reduce_event 拼出）", True),  # 名单之外的类名、函数名与源文件名
+    ("由推进步骤的_stop_truncated停下", True),              # 紧挨中文的私有函数名
+    ("worker 异常：session_closed 的 release 须为 \"confirmed\" 或 \"unconfirmed\"", False),  # 与定义同名的普通词
+])
+def test_protocol_internal_shape(text: str, hit: bool):
+    """事件协议违约那一组另核的内部名：生产代码里定义的名字、源文件名、取值名、Python 的异常类名与解析器的报错片段命中，产品句与协议
+    的字段名不命中。"""
+    assert (_protocol_sentence_hit(text) is not None) is hit, text
+
+
+def test_defined_internal_names_reach_the_definitions():
+    """内部名从定义取的那一步没有失效：异常类、类、函数、方法、模块级常量与私有函数、类里声明的字段都收进来了（含曾经手写进名单的
+    那些）；协议里的名字与普通的英文词没有收进来。"""
+    names = _defined_internal_names()
+    expected = {
+        "EventProtocolViolation", "EventLineUnparseable", "EventRecordWriteFailed", "EventStreamFailed", "DdbEventLog", "SqliteEventLog",
+        "event_from_line", "decode_event_line", "finalize_job", "append_truncation_note", "append_release_hint", "truncate_scope",
+        "recover_from_events", "RecoveredScope", "TickResult", "TickOutcome", "truncated_running", "TRUNCATION_CHECK_HINT",
+        "EVENT_SPECS", "FieldSpec", "ReportDirNotUtf8", "_TRUNCATED_STOP_REASON", "_decode_worker_item", "_recovery_defect",
+        "_explain_recover", "_stop_truncated", "_stop_listed_task", "JobResult", "reduce_event", "record_truncation",
+    }
+    assert sorted(expected - names) == []
+    assert sorted({"scope_done", "session_closed", "scopeId", "time_worked_s", "item_type", "status", "release"} & names) == []

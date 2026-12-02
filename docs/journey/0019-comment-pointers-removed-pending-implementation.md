@@ -56,9 +56,6 @@
   - _state_item 里 detached 一行的行注释：kicker filter 只认带 detached 标记的 INSERT。跟上之后对应 0034 端到端 cloud 1b（过滤写法见 0054 决策九）。
 - `core/gherkai_core/adapters/run_store/local.py`
   - _atomic_write_json 文档串第二段：写入方在文件锁内写 run_state.json 时，`gherkai status` 和接力进程不持锁读同一个文件，所以确实有并发读者。跟上之后对应 0030 决定三「local 三个写面一律原子写」框（无锁读者为 status、list-runs 与处置方）；0034 没有对应的一节，因为本机接力已被拒。
-- `core/gherkai_core/model.py`
-  - RunMeta.steps_dir 字段注释：起 worker 的有三个宿主：同步 run、本机 per-run 进程、status --wait 接力者，三者 CWD 各不相同。跟上之后对应 0037 决策 4（两个宿主从 definition 读回）与 0034「local」一节。
-  - JobState.claimed_at 字段注释：claimed_at 有三个用途：本机接力恢复 deadline、云端 tick 防御性超时扫、status 显示时长。跟上之后对应 0034「job timeout」节「JobState.claimed_at」条。
 - `core/gherkai_core/persist.py`
   - RunPersistence.begin 文档串「create_run 前先 preflight」段：create_run 之前先 preflight；桶或表名错都在这里暴露，由组合根归到退出码 2，免得有无 offload 内容把同一个错分成退出码 2 与 1。跟上之后对应 0030 决定七「Store port 有 preflight()，begin 之前探活」。
 - `core/gherkai_core/ports.py`
@@ -110,9 +107,8 @@
 - `deploy_aws/tests/test_stack.py`
   - test_kicker_mapping_insert_filter 行注释：kicker 的 event source mapping 只有一条 INSERT 过滤。跟上之后对应 0033 资源清单第 13 条，配合 0054 决策九第 1、2 条。
 - `runtime/gherkai_runtime/compose.py`
-  - build_engines 文档串 steps_dir 段：三个宿主（含 status --wait 接力者）CWD 各不相同，重解析必分叉。跟上之后对应 0037 决策 4（与 0034 local 一节）。
-  - build_cloud_stores 内 detached 参数的行注释：detached 标记触发 kicker 冷启动，同步 run 不带标记即不触发，否则双开推进器。跟上之后对应 0034「端到端流程」cloud 1b「触发过滤不看后台执行标记」。
-  - _make_lambda_client 文档串：cloud status --wait 接力 invoke kicker Lambda 做 kickoff。跟上之后对应 目标设计里没有这一用途（0034「推进器与触发源」第 2 条写的是相反做法）；这个 client 若另有用途，按那时的用途指。
+  - build_cloud_stores 内 detached 参数的行注释：detached 标记触发 kicker 冷启动，同步 run 不带标记即不触发，否则双开推进器。跟上之后对应 0034「端到端流程」cloud 1b「触发过滤不看后台执行标记」。（2026-12-01 核：说法已改成现在的行为，只作描述、kicker 不看它；指针还没有加回。）
+  - _make_lambda_client 文档串：cloud status --wait 接力 invoke kicker Lambda 做 kickoff。跟上之后对应 目标设计里没有这一用途（0034「推进器与触发源」第 2 条写的是相反做法）；这个 client 若另有用途，按那时的用途指。（2026-12-01 核：说法已改成现在的用途，云端两个处置入口比对报告前缀，并点名 `check_advancer_report_prefix`；按这个用途要指 0054 决策八「云端处置方的报告前缀」条，还没有加。）
 - `runtime/gherkai_runtime/detached.py`
   - drive_local_reconcile 文档串：这里是本机推进的唯一入口，per-run 进程和 status --wait 接力都调它。跟上之后对应 0034 端到端 cloud 1b「三个宿主一份」与 local 节。
   - build_local_reconcile 中 steps_dir 的行注释：本函数有两个宿主：per-run 进程和 status --wait 接力者，两者的 CWD 都和提交进程不同。跟上之后对应 0034「local（对称，无 ECS/Lambda）」节，配合同处保留的 0037 决策 4。
@@ -136,9 +132,9 @@
 
 写回这一步对注释里的 ADR 指针只保证机械可核的一项：指针里的条名，写回之前的 ADR 里有、现在没有的为 0。指针所括的说法与所指小节的现文是否一致，owner 定为随实装核对（现在落的是设计，code 跟上时把注释改成一致）。在那之前，下面清单里的文件可能仍有注释把现在 code 的行为归给已经改成目标设计的小节；另一家模型三轮各指出 3、3、4 处，都已改，上面的列表含其中去掉指针的各处。
 
-责任范围是 `core/`、`cli/`、`runtime/`、`deploy_aws/`、`tools/`、`engines/` 与 `CONTRIBUTING.md` 里，写回时或现在带有指向这次改过的各篇 ADR 的指针的全部文件，共 277 个（0016、0024、0026、0027、0028、0030、0031、0032、0033、0034、0035、0037、0038、0040、0041、0042、0043、0044、0045、0051、0053、0054，另有隧道一块写回时改的 0011，带指向它的指针的三个文件都已在清单里；指针按「ADR 加篇号」、指向 `docs/adr/` 的链接与接在它们后面的篇号列举来认）。分两组列出：
+责任范围是 `core/`、`cli/`、`runtime/`、`deploy_aws/`、`tools/`、`engines/` 与 `CONTRIBUTING.md` 里，写回时或现在带有指向这次改过的各篇 ADR 的指针的全部文件，写回时共 277 个（0016、0024、0026、0027、0028、0030、0031、0032、0033、0034、0035、0037、0038、0040、0041、0042、0043、0044、0045、0051、0053、0054，另有隧道一块写回时改的 0011，带指向它的指针的三个文件都已在清单里；指针按「ADR 加篇号」、指向 `docs/adr/` 的链接与接在它们后面的篇号列举来认）。分两组列出，核过的已从下面删去，标题里的数是现在剩下的：
 
-- 写回时做过一次全量核对的 151 个（按「另一家模型核落到位」里的规则逐个注释块读过，上面的列表是那次去掉的指针）。
+- 写回时做过一次全量核对的一组（按「另一家模型核落到位」里的规则逐个注释块读过，上面的列表是那次去掉的指针）。
 - 没有核过的 126 个：`engines/` 下的 worker 与它们的测试，以及其余目录里不是 `.py`、`.md` 的文件（配置、镜像定义、脚本）。那次核对的分批没有收它们。
 
 两组适用同一套做法：
@@ -146,7 +142,7 @@
 - 每个实装批核它改到的文件：其中指向这 22 篇的指针逐个对所指小节的现文，核过的文件从清单里删去。
 - 全部实装批之后对清单做一次差集：剩下的文件（实装不需要改的）另作一批核完。清单清空后本节删除。
 
-### 写回时核过一遍的（151）
+### 写回时核过一遍的（150）
 
 （仓库根）（1）：
 
@@ -184,7 +180,7 @@ cli（29）：
 - `cli/tests/test_user_docs.py`
 - `cli/tests/test_user_facing_messages.py`
 
-core（71）：
+core（70）：
 
 - `core/DEVELOPMENT.md`
 - `core/gherkai_core/adapters/__init__.py`
@@ -197,7 +193,6 @@ core（71）：
 - `core/gherkai_core/adapters/event_log/sqlite.py`
 - `core/gherkai_core/adapters/fargate_engine.py`
 - `core/gherkai_core/adapters/report_store/__init__.py`
-- `core/gherkai_core/adapters/report_store/local.py`
 - `core/gherkai_core/adapters/report_store/s3.py`
 - `core/gherkai_core/adapters/result_store/__init__.py`
 - `core/gherkai_core/adapters/result_store/local.py`

@@ -12,7 +12,7 @@ events 表（FargateEngine 已实际运行过），本类只是**读**它们 + �
   （`EXIT_SK`）——worker seq 从 1 递增、远不到它，故退出记录不入 worker 连续 seq 段、不会与 worker 的事件撞号（机制一等价落地）。
   用属性 `item_type='exit'` + `exit_code` 承载，另有可选的 `timed_out`、`reason`、`exited_at`（退出时刻，UTC 的 ISO 串），没有值时
   不写这个属性。退出记录按键认：全量读取、点查（`has_exit`）与条件补写都只认 `EXIT_SK` 上的那一条，别的序号上的条目都是 worker
-  条目，带 `item_type` 的按条目形态不合处理（ADR 0034 机制一「读 events 表的一方按 `item_type` 分流」条）。键字段名/`EXIT_SK` 等
+  条目，带 `item_type` 的按条目形态不合处理（ADR 0034 机制一「读 events 表的一方按键分出退出记录」条）。键字段名/`EXIT_SK` 等
   schema 常量单一事实源在 `fargate_engine`（见下 import）。
 
 **原始形态的读写**（ADR 0024「DynamoDB 作 events-out 传输」节「条目形态」条）：注入的是低层 DynamoDB client 加表名，查询返回的条目

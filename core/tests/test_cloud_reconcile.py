@@ -452,7 +452,7 @@ def test_the_sentence_for_a_string_set_does_not_depend_on_the_hash_seed(tmp_path
 
 
 def test_only_the_reserved_key_holds_the_exit_record(events_table):
-    """退出记录只认平台保留键上的那一条（ADR 0034 机制一「读 events 表的一方按 `item_type` 分流」条）：普通序号上误带 item_type 为 exit
+    """退出记录只认平台保留键上的那一条（ADR 0034 机制一「读 events 表的一方按键分出退出记录」条）：普通序号上误带 item_type 为 exit
     的条目是形态不合的 worker 条目，全量读取在那一条截断、不交出退出记录，点查同样答没有；平台随后的条件补写照常写成，全量读取与点查都
     认到保留键上的那一条。"""
     _put_raw("a", _raw_item("1", '{"type":"scope_started","scopeId":"a"}'))

@@ -66,9 +66,9 @@
     "semantic_hash": ""
   },
   "core/tests/test_cloud_reconcile.py": {
-    "mtime": 1796116782.2833571,
-    "seen": 1796117261.610698,
-    "ast_hash": "25b9b0a4d8b4e7fd5533162894a301d0",
+    "mtime": 1796121494.9755306,
+    "seen": 1796178114.004857,
+    "ast_hash": "439e87c4608b79bd6d2489f20e7e080c",
     "semantic_hash": ""
   },
   "core/tests/test_conditional_writes.py": {
@@ -408,9 +408,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0016-execution-architecture-core-lib-run-model.md": {
-    "mtime": 1795745220.6920466,
-    "seen": 1795747835.804765,
-    "ast_hash": "461555477b12f06c74ea4cfc02544d5c",
+    "mtime": 1796121494.9757125,
+    "seen": 1796178114.0050209,
+    "ast_hash": "13c7c5d072d1ce8ce9bd13b83524b477",
     "semantic_hash": ""
   },
   "docs/adr/0021-local-cucumber-patch-step-keyword-disambiguation.md": {
@@ -432,9 +432,9 @@
     "semantic_hash": "01bc939adc6973eaad56c15f4fdbedb6"
   },
   "docs/adr/0024-worker-core-protocol.md": {
-    "mtime": 1796116190.8635485,
-    "seen": 1796116690.631868,
-    "ast_hash": "c394beab714ae9627aacec9fff5c61a2",
+    "mtime": 1796121494.9759183,
+    "seen": 1796178114.005025,
+    "ast_hash": "ddd353f1e27e88dc49a2817966bffb8e",
     "semantic_hash": ""
   },
   "docs/adr/0026-schedule-module.md": {
@@ -444,9 +444,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0027-runreport-aggregation-index.md": {
-    "mtime": 1796116143.825191,
-    "seen": 1796116690.6318688,
-    "ast_hash": "ecf63ad298bebb1f7796efb72f372c3e",
+    "mtime": 1796121494.9762342,
+    "seen": 1796178114.005026,
+    "ast_hash": "1499f5d795d6a099df0a873cc17b2f50",
     "semantic_hash": ""
   },
   "docs/adr/0029-engine-artifacts-to-s3.md": {
@@ -462,9 +462,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0031-job-lifecycle-states-and-severity.md": {
-    "mtime": 1796058422.9587185,
-    "seen": 1796059347.80373,
-    "ast_hash": "3582e014d985361221d6025a3fdc43da",
+    "mtime": 1796121494.9763854,
+    "seen": 1796178114.005028,
+    "ast_hash": "fc83ca8658e0531cd5b72c2d18360a7d",
     "semantic_hash": ""
   },
   "docs/adr/0032-fargate-execution-environment.md": {
@@ -480,9 +480,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0034-detached-batch-reconciler.md": {
-    "mtime": 1796117255.2278826,
-    "seen": 1796117261.610873,
-    "ast_hash": "07e0431fb5852956083473ed9fdc9e31",
+    "mtime": 1796121494.9765608,
+    "seen": 1796178114.0050292,
+    "ast_hash": "7ec3642628c3a2f8cf578f2257f5b530",
     "semantic_hash": ""
   },
   "engines/midscene/README.md": {
@@ -576,9 +576,9 @@
     "semantic_hash": ""
   },
   "core/gherkai_core/adapters/event_log/ddb.py": {
-    "mtime": 1796111724.3317661,
-    "seen": 1796112204.77386,
-    "ast_hash": "a609b2ead2f848661fcbb53af69a6488",
+    "mtime": 1796121494.9752576,
+    "seen": 1796178114.004833,
+    "ast_hash": "789850cef299d841d976854d5ee73a0d",
     "semantic_hash": ""
   },
   "core/gherkai_core/adapters/event_log/sqlite.py": {
@@ -660,9 +660,9 @@
     "semantic_hash": ""
   },
   "core/gherkai_core/model.py": {
-    "mtime": 1796099846.937505,
-    "seen": 1796100254.1416929,
-    "ast_hash": "074dc2e24346b4927b58622d4f6a4114",
+    "mtime": 1796121494.9753716,
+    "seen": 1796178114.004844,
+    "ast_hash": "a76333d507f9da02aa03b08443483673",
     "semantic_hash": ""
   },
   "core/gherkai_core/parse.py": {
@@ -1236,9 +1236,9 @@
     "semantic_hash": ""
   },
   "cli/tests/test_user_facing_messages.py": {
-    "mtime": 1795705634.9895391,
-    "seen": 1795741851.3353689,
-    "ast_hash": "ba14247fc6675545290b523c02fb0815",
+    "mtime": 1796121494.975106,
+    "seen": 1796178114.004828,
+    "ast_hash": "4204b5ad010ebd58e4e04b72cd3ba996",
     "semantic_hash": ""
   },
   "cli/tests/test_package_readmes.py": {
@@ -1338,9 +1338,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0042-step-evidence-and-explain.md": {
-    "mtime": 1796106785.8267925,
-    "seen": 1796106900.8582752,
-    "ast_hash": "af39f509ca19426f672d8b826e747db2",
+    "mtime": 1796121516.1653557,
+    "seen": 1796178114.005033,
+    "ast_hash": "869e68bc02735e59a8b0ddd6ea50b1c4",
     "semantic_hash": ""
   },
   "engines/midscene/src/worker/evidence.mts": {
@@ -1440,9 +1440,9 @@
     "semantic_hash": ""
   },
   "cli/gherkai_cli/skills/gherkai/references/cli-json-contract.md": {
-    "mtime": 1796108314.4695163,
-    "seen": 1796108765.2463171,
-    "ast_hash": "4eeff9a5a9ee2906760b246e2b7e4406",
+    "mtime": 1796121494.9748275,
+    "seen": 1796178114.005008,
+    "ast_hash": "b74b96998ef655f023e3c0a818c4a9cf",
     "semantic_hash": ""
   },
   "cli/gherkai_cli/skills/gherkai/references/cloud-backend.md": {
@@ -1578,15 +1578,15 @@
     "semantic_hash": ""
   },
   "CHANGELOG.md": {
-    "mtime": 1796099440.0518267,
-    "seen": 1796099834.109691,
-    "ast_hash": "2fc541e990af90eb4a6e024330cc16fa",
+    "mtime": 1796121494.9743826,
+    "seen": 1796178114.005004,
+    "ast_hash": "c34ad89c6c863302ddeecdf874b91d68",
     "semantic_hash": ""
   },
   "CONTRIBUTING.md": {
-    "mtime": 1795624025.4200792,
-    "seen": 1795630259.044349,
-    "ast_hash": "2dada011257d91a8a2cfcadf6feae4d1",
+    "mtime": 1796121494.9746487,
+    "seen": 1796178114.005006,
+    "ast_hash": "f3d69a2364734758258e013df9925ff4",
     "semantic_hash": ""
   },
   "docs/README.md": {
@@ -1644,9 +1644,9 @@
     "semantic_hash": ""
   },
   "docs/internals/cli-json-contract.md": {
-    "mtime": 1796108314.4322286,
-    "seen": 1796108765.2463539,
-    "ast_hash": "3d3e557e83e05d00c6f84fa71de72757",
+    "mtime": 1796121494.9772105,
+    "seen": 1796178114.0050461,
+    "ast_hash": "85099053c3c327f1fc41feab62991ff5",
     "semantic_hash": ""
   },
   "docs/internals/cloud-backend-carriers.md": {
@@ -1680,15 +1680,15 @@
     "semantic_hash": ""
   },
   "docs/user-guide/cloud-backend.md": {
-    "mtime": 1795857138.8337762,
-    "seen": 1795933708.679839,
-    "ast_hash": "a1844be627aa1a950f811743db495d93",
+    "mtime": 1796121494.9775445,
+    "seen": 1796178114.005053,
+    "ast_hash": "2bacd95cff833fe7330ea3c5c0b643e2",
     "semantic_hash": ""
   },
   "docs/user-guide/configuration.md": {
-    "mtime": 1795753464.5441926,
-    "seen": 1795757385.1242309,
-    "ast_hash": "d4929b7bb8c98e7ba6f1dfd42fe6554b",
+    "mtime": 1796121494.9776776,
+    "seen": 1796178114.005054,
+    "ast_hash": "830ea20e917a85fd654f45bc80873301",
     "semantic_hash": ""
   },
   "docs/user-guide/getting-started.md": {
@@ -1704,15 +1704,15 @@
     "semantic_hash": ""
   },
   "docs/user-guide/running-and-results.md": {
-    "mtime": 1796099440.0602608,
-    "seen": 1796099834.109748,
-    "ast_hash": "708aad43bfbf4a9cec81ba3ce166715e",
+    "mtime": 1796121494.9778113,
+    "seen": 1796178114.005056,
+    "ast_hash": "d9cadc721dccd4f74ea28c087d1b8766",
     "semantic_hash": ""
   },
   "docs/user-guide/troubleshooting.md": {
-    "mtime": 1796105177.772521,
-    "seen": 1796105631.0175328,
-    "ast_hash": "8c5c551e96ebe271ecc4dc9b75500364",
+    "mtime": 1796121494.978026,
+    "seen": 1796178114.005057,
+    "ast_hash": "55f4ff25d2d5f0047f367da527fb8cbe",
     "semantic_hash": ""
   },
   "docs/user-guide/writing-deterministic-steps.md": {
@@ -2994,9 +2994,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796117255.2438512,
-    "seen": 1796117261.610893,
-    "ast_hash": "e5c1394d561601952a6a5a74a96d8bf7",
+    "mtime": 1796178108.2785218,
+    "seen": 1796178114.005049,
+    "ast_hash": "7de8fd67fd0f6e39262959ce3de854bf",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {
@@ -3006,9 +3006,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0019-comment-pointers-removed-pending-implementation.md": {
-    "mtime": 1796116794.7018569,
-    "seen": 1796117261.610894,
-    "ast_hash": "48ff2b9a2d71401c595aee0c11ae6a19",
+    "mtime": 1796121494.9774,
+    "seen": 1796178114.005049,
+    "ast_hash": "1f96c5854aabeb2dbb9d3f457815b633",
     "semantic_hash": ""
   },
   "docs/journey/0021-run-ownership-implementation-clue-map.md": {
@@ -3267,6 +3267,12 @@
     "mtime": 1796105177.7706475,
     "seen": 1796105631.0173151,
     "ast_hash": "b8b8192a6555fa06eded0fc916cdd950",
+    "semantic_hash": ""
+  },
+  "cli/tests/_event_protocol_sentences.py": {
+    "mtime": 1796121494.974985,
+    "seen": 1796178114.004807,
+    "ast_hash": "1bd8bb495029c0bdbca8ca4985d68f41",
     "semantic_hash": ""
   },
   "engines/midscene/package-lock.json": {
