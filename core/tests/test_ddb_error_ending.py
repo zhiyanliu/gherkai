@@ -3,7 +3,7 @@
 
 它只在 DDB adapter 上、不在 RunStore 端口上，不参与两端对拍，所以只有 moto 一侧：
 - 写下什么：pending 与 running 的条目 status 记 error、message 记原因（条目里已有的说明被原因替换），条目里其余属性（含本版本不认识
-  的）与已结束的条目原样复制；run 级 status 与状态分组记 error，结束时刻与 run 级说明取调用方给的值，写入序号加一；STATE 的其余属性
+  的与认领标记）与已结束的条目原样复制；run 级 status 与状态分组记 error，结束时刻与 run 级说明取调用方给的值，写入序号加一；STATE 的其余属性
   不变。
 - 不按本格式的模型读：本版本的模型读不了的其余属性（形态不对的认领计数与 HWM）不妨碍它写成。
 - 返回与读不出：STATE 不存在、run 已结束返回 False、不写；公共部分读不出抛 RunStateUnreadable、不写。
@@ -109,10 +109,10 @@ def _record(table, monkeypatch, *, before_write=()):
 # ---------- 写下什么 ----------
 
 def test_unfinished_entries_become_error_and_everything_else_is_copied(table, store, monkeypatch):
-    """a 没有启动（pending）、b 在执行（running，带会话与认领时刻，另带一句别的写方写下的说明）、c 已由终态写结束并点名明细：a 与 b
-    记 error、带原因（b 原有的说明被原因替换），b 的会话与认领时刻、两个条目里本版本不认识的属性都原样在；c 的整个条目原样。run 级记
-    error（状态分组同为 error），结束时刻与说明取给的值，写入序号加一；开始时刻、HWM、认领计数、顶层附加属性不变。没有并发的写时只读
-    一次、写一次。"""
+    """a 没有启动（pending）、b 在执行（running，带会话、认领时刻与认领标记，另带一句别的写方写下的说明）、c 已由终态写结束并点名明细：
+    a 与 b 记 error、带原因（b 原有的说明被原因替换），b 的会话、认领时刻与认领标记、两个条目里本版本不认识的属性都原样在；c 的整个
+    条目原样（终态写已去掉它的认领标记）。run 级记 error（状态分组同为 error），结束时刻与说明取给的值，写入序号加一；开始时刻、HWM、
+    认领计数、顶层附加属性不变。没有并发的写时只读一次、写一次。"""
     _create(store)
     for sid in ("b", "c"):
         assert store.try_claim_job("run-1", sid, claimed_at=_CLAIMED) is True
@@ -124,6 +124,8 @@ def test_unfinished_entries_become_error_and_everything_else_is_copied(table, st
          {":f": {"origin": "future-writer", "n": 3}, ":l": {"pid": 4242}, ":m": "别的写方写下的说明"}, {"#m": "message"})
     assert _raw(table)["jobs"]["b"]["message"] == "别的写方写下的说明", "前提：执行中的 b 带一句说明"
     before = _raw(table)
+    assert len(before["jobs"]["b"]["claim_token"]) == 16 and "claim_token" not in before["jobs"]["c"], \
+        "前提：执行中的 b 带认领写下的认领标记，已结束的 c 不带"
     log = _record(table, monkeypatch)
 
     assert store.end_run_as_error("run-1", _REASON, ended_at=_ENDED) is True
@@ -133,7 +135,7 @@ def test_unfinished_entries_become_error_and_everything_else_is_copied(table, st
     note = {"origin": "future-writer", "n": Decimal(3)}
     assert after["jobs"]["a"] == {"status": "error", "message": _REASON, "future_note": note}
     assert after["jobs"]["b"] == {"status": "error", "message": _REASON, "session_id": "sess-b", "claimed_at": _CLAIMED,
-                                  "future_note": note}
+                                  "claim_token": before["jobs"]["b"]["claim_token"], "future_note": note}
     assert after["jobs"]["c"] == before["jobs"]["c"]
     assert (after["status"], after["status_group"], after["ended_at"], after["message"]) == ("error", "error", _ENDED, _REASON)
     assert after["write_seq"] == before["write_seq"] + 1

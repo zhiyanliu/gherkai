@@ -5432,8 +5432,9 @@ def _add_tasks(fake_ecs, tasks) -> None:
         fake_ecs.add(task.pop("arn"), desired=task.pop("desiredStatus"), last=task.pop("lastStatus"), **task)
 
 
-# 同一个 job 的新旧两个 task（只出自认领的误认，见 `reconciler._locate_tasks`；这里只核取法不随响应的次序变）：(加入替身的次序与各自的
-# 状态, 列出的次序, 响应的次序)。替身按加入的次序列出，运行中的列表在前；响应与请求反序。两组里先列出的都是在执行的 a-new，应被停掉的都是它。
+# 同一个 job 的新旧两个 task（一个 job 至多一个 task，出现几个不在这之内、不为它另设规则，见 `reconciler._locate_tasks`；这里只核
+# 取法不随响应的次序变）：(加入替身的次序与各自的状态, 列出的次序, 响应的次序)。替身按加入的次序列出，运行中的列表在前；响应与请求
+# 反序。两组里先列出的都是在执行的 a-new，应被停掉的都是它。
 _SEVERAL_TASKS = {
     # 旧 task 已停止、带着超时停止的原因
     "old-stopped-answered-first": ((("arn:task/a-new", {}), ("arn:task/a-old", {

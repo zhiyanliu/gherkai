@@ -9,13 +9,15 @@
 时对抗验证过的疑点）：DDB 空串 SET / 保留字 / 空 Map / `SET jobs.#sid` 单元素刷；按规模上限取最宽形态的运行态上，结束写整体替换
 jobs 在单条记录的大小上限之内写成；S3 按标识存取判定明细（含中文与
 斜杠的 scope_id，同一个 job 的两份互不覆盖）；云端提交记录（约 550KB 的定义经头与 jobs 对象往返、同一个 run 标识再建时 jobs 对象的
-条件写、缺键得到的错误、建 run 的各步已写成而响应丢失时 SDK 的重发被自己挡下）；认领已写成而响应丢失时同样被自己挡下、按认领成功返回。单测（moto）已覆盖行为契约，这里只补「真后端语义」
-这一层。
+条件写、缺键得到的错误、建 run 的各步已写成而响应丢失时 SDK 的重发被自己挡下）；认领已写成而响应丢失时同样被自己挡下、按认领成功返回，
+两方用同一个认领时刻认领同一个 job、后写的一方的重发被先写的一方挡下时按没有认领到返回（两者都凭条目里的认领标记分辨）。单测（moto）
+已覆盖行为契约，这里只补「真后端语义」这一层。
 """
 from __future__ import annotations
 
 import itertools
 import json
+import re
 
 import pytest
 
@@ -199,18 +201,20 @@ def _set_entry_attr(real_aws, rid: str, scope_id: str, attr: str, value) -> None
 
 def test_ddb_job_write_sets_and_removes_model_keys_and_leaves_unknown_attributes_real(real_aws):
     """真 DDB 上执行中的写逐属性写条目里的模型键（ADR 0030 决定四「改写运行态时原样保留不认识的部分」条）：同一条更新表达式里 SET
-    这次有值的键、REMOVE 这次没有值的键（含条目里本来不存在的键），不认识的属性原样留下；条件里的 job 路径与 run 级状态同一次判断。
-    嵌套路径上 SET 与 REMOVE 并用、REMOVE 一个不存在的嵌套属性不报错，是真 DDB 的表达式语义。"""
+    这次有值的键、REMOVE 这次没有值的键（含条目里本来不存在的键），不认识的属性与认领写下的认领标记原样留下；条件里的 job 路径与 run
+    级状态同一次判断。嵌套路径上 SET 与 REMOVE 并用、REMOVE 一个不存在的嵌套属性不报错，是真 DDB 的表达式语义。"""
     store = _ddb_store(real_aws)
     rid, _meta, scope_ids, _initial = _real_run(store, real_aws, "ddb-jobattrs")
     sid = scope_ids[0]
     assert store.try_claim_job(rid, sid, claimed_at="2026-07-01T00:00:01Z") is True
+    token = _raw_state(real_aws, rid)["jobs"][sid]["claim_token"]
     _set_entry_attr(real_aws, rid, sid, "future_note", {"origin": "future-writer"})
     assert store.update_job_state(rid, JobState(sid, Status.RUNNING, session_id="sess-1")) is True
-    assert _raw_state(real_aws, rid)["jobs"][sid] == {"status": "running", "session_id": "sess-1",
+    assert _raw_state(real_aws, rid)["jobs"][sid] == {"status": "running", "session_id": "sess-1", "claim_token": token,
                                                       "future_note": {"origin": "future-writer"}}
     assert store.update_job_state(rid, JobState(sid, Status.RUNNING)) is True
-    assert _raw_state(real_aws, rid)["jobs"][sid] == {"status": "running", "future_note": {"origin": "future-writer"}}
+    assert _raw_state(real_aws, rid)["jobs"][sid] == {"status": "running", "claim_token": token,
+                                                      "future_note": {"origin": "future-writer"}}
     # 不在 Map 里的 job：父路径不存在的 SET 与 REMOVE 先被条件挡成条件不成立（不是表达式错误），返回 True、记录不变
     before = _raw_state(real_aws, rid)
     assert store.update_job_state(rid, JobState("ghost", Status.RUNNING, session_id="s")) is True
@@ -239,7 +243,8 @@ def test_ddb_projection_writes_a_job_only_when_its_content_differs_real(real_aws
 
 def test_ddb_whole_jobs_writes_merge_unknown_attributes_real(real_aws):
     """真 DDB 上整体替换 jobs 的两个按模型的写入口经产品代码各写一次（ADR 0034 机制三②「实测项」）：读到的条目带一个不认识的属性，
-    写下之后它原样在，各已知键取这次算出的值，这次算出的条目省去的已知键（终态写没有给出的点名标识）不按读到的旧值写回。"""
+    写下之后它原样在，各已知键取这次算出的值，这次算出的条目省去的已知键（终态写没有给出的点名标识）不按读到的旧值写回；认领写下的
+    认领标记随这个 job 写成终态去掉（ADR 0034 机制三「run 级状态只进不退」条④的「代价」一项）。"""
     store = _ddb_store(real_aws)
     rid, _meta, scope_ids, _initial = _real_run(store, real_aws, "ddb-merge")
     first, second = scope_ids[0], scope_ids[1]
@@ -247,6 +252,7 @@ def test_ddb_whole_jobs_writes_merge_unknown_attributes_real(real_aws):
     for sid in (first, second):
         _set_entry_attr(real_aws, rid, sid, "future_note", "kept")
     _set_entry_attr(real_aws, rid, first, "result_id", "stale-id")
+    assert "claim_token" in _raw_state(real_aws, rid)["jobs"][first], "前提：认领写下了认领标记"
     assert store.commit_job_states(rid, [JobState(first, Status.PASSED)], ended_at="t1") is CommitOutcome.OPEN
     entry = _raw_state(real_aws, rid)["jobs"][first]
     assert entry == {"status": "passed", "claimed_at": "2026-07-01T00:00:01Z", "future_note": "kept"}
@@ -269,8 +275,9 @@ def _meta_of(rid: str, scope_ids) -> RunMeta:
 
 def test_ddb_error_ending_copies_entries_and_ends_the_run_real(real_aws):
     """真 DDB 上结束写的 error 变体（ADR 0030 决定四「error 变体是另一个写入口」条，结果的完整核对是 ADR 0054 实测项 21、23）：执行中与
-    没有启动的条目记 error 带原因、其余属性（含不认识的）原样复制；已由终态写结束、带点名标识与不认识属性的条目逐字段原样；run 级与
-    状态分组记 error，写入序号加一；以读到的写入序号为条件的整体替换在真表上写成，第二次调用读到已结束、返回 False。"""
+    没有启动的条目记 error 带原因、其余属性（含不认识的与认领标记）原样复制；已由终态写结束、带点名标识与不认识属性的条目逐字段原样
+    （终态写已去掉它的认领标记）；run 级与状态分组记 error，写入序号加一；以读到的写入序号为条件的整体替换在真表上写成，第二次调用读到
+    已结束、返回 False。"""
     store = _ddb_store(real_aws)
     rid = _uniq("ddb-errend")
     real_aws["cleanup_run_id"](rid)
@@ -290,7 +297,7 @@ def test_ddb_error_ending_copies_entries_and_ends_the_run_real(real_aws):
     assert store.end_run_as_error(rid, "原因", ended_at="2026-07-01T00:01:00Z") is True
     after = _raw_state(real_aws, rid)
     assert after["jobs"][running] == {"status": "error", "message": "原因", "claimed_at": "2026-07-01T00:00:01Z",
-                                      "future_note": "kept"}
+                                      "claim_token": before["jobs"][running]["claim_token"], "future_note": "kept"}
     assert after["jobs"][pending] == {"status": "error", "message": "原因"}
     assert after["jobs"][ended] == before["jobs"][ended]
     assert (after["status"], after["status_group"], after["ended_at"], after["message"]) == (
@@ -323,11 +330,15 @@ def _widest_reason() -> str:
     return max(candidates, key=lambda reason: len(reason.encode()))
 
 
-def _widest_run(store, real_aws, tag: str, *, others_finished: bool) -> tuple[str, dict[str, JobState]]:
+def _widest_run(store, real_aws, tag: str, *, others_finished: bool) -> tuple[str, dict[str, JobState], dict[str, str]]:
     """在真表上建一个按规模上限取最宽形态的 run（ADR 0034 机制三②「实测项」）：`MAX_JOBS_PER_RUN` 个 job，scope 标识与会话标识都取
-    上限字节数；`_RUNNING_AT_MOST` 个执行中，带会话与认领时刻。其余的形态由 others_finished 定：为 True 时都由执行结果结束，带会话、
-    认领时刻与点名明细的标识，状态取各终态值里最长的 aborted；为 False 时都没有启动（只有状态）。建 run 原样写下给出的初始运行态，记录由
-    这一次写建出，不经逐个 job 的认领与终态写。返回 (run_id, 写下的各 job 条目)。"""
+    上限字节数；`_RUNNING_AT_MOST` 个执行中，带会话、认领时刻与认领标记。其余的形态由 others_finished 定：为 True 时都由执行结果结束，
+    带会话、认领时刻与点名明细的标识，状态取各终态值里最长的 aborted（终态写已去掉它们的认领标记）；为 False 时都没有启动（只有状态）。
+    建 run 原样写下给出的初始运行态，记录由这一次写建出，不经逐个 job 的认领与终态写；认领标记不在 JobState 里，建 run 之后直接写进执行中
+    那几个 job 的原始条目，编码与认领写下的相同。返回 (run_id, 写下的各 job 条目, 执行中各 job 的认领标记)。"""
+    import secrets
+
+    from gherkai_core.adapters.run_store.ddb import _CLAIM_TOKEN_BYTES
     from gherkai_core.model import MAX_ID_BYTES, MAX_JOBS_PER_RUN
     from gherkai_core.wire import MAX_SESSION_ID_BYTES
 
@@ -349,7 +360,10 @@ def _widest_run(store, real_aws, tag: str, *, others_finished: bool) -> tuple[st
     store.create_run(_meta_of(rid, scope_ids), RunState(
         run_id=rid, status=Status.RUNNING, started_at="2026-07-01T00:00:00Z", high_water_mark=10**9,
         claim_count=MAX_JOBS_PER_RUN if others_finished else _RUNNING_AT_MOST, jobs=jobs))
-    return rid, jobs
+    tokens = {sid: secrets.token_hex(_CLAIM_TOKEN_BYTES) for sid, js in jobs.items() if js.status == Status.RUNNING}
+    for sid, token in tokens.items():
+        _set_entry_attr(real_aws, rid, sid, "claim_token", token)
+    return rid, jobs, tokens
 
 
 def _entry(js: JobState, **changed) -> dict:
@@ -363,16 +377,17 @@ def test_ddb_endings_of_the_widest_run_land_real(real_aws):
     各添一句说明，落在结束这类 run 必须写成的那一次写上）。两种结束写各取自己最宽的组合，各对一个这样的 run 写一次，都整条写成、读回
     的每个条目与预期逐项相同：
     - 处置的结束写：其余由执行结果结束（处置的句子不到 90 字节，给没有启动的 job 添一句也窄于由执行结果结束的条目），说明取处置两行里
-      较长的一行；执行中的记 aborted、带那一句，其余不变。
+      较长的一行；执行中的记 aborted、带那一句，认领标记随之去掉，其余不变。
     - 运行定义不可用时的 error 变体：其余都没有启动（它给没有启动的 job 各添一句原因，原因长于约 330 字节时这一格比由执行结果结束的
-      更宽），原因取它可能带的最长的一句（`_widest_reason`）；执行中与没有启动的都记 error、带那一句，其余属性不变。
+      更宽），原因取它可能带的最长的一句（`_widest_reason`）；执行中与没有启动的都记 error、带那一句，其余属性不变，执行中那几个的认领
+      标记留着（ADR 0034 机制三「run 级状态只进不退」条④的「代价」一项：标记占的字节以同时在执行的 job 数为界）。
     超出单条记录的大小上限时这两次写以 ValidationException 失败（不是条件不成立），这条用例随之失败。"""
     store = _ddb_store(real_aws)
     ended_at = "2026-07-01T03:00:00.000000+00:00"
 
     settle_rows = [ending for ending in RUN_ENDINGS.values() if ending.ends_running_jobs]
     ending = max(settle_rows, key=lambda e: _RUNNING_AT_MOST * len(e.aborted_message.encode()) + len(e.run_message.encode()))
-    rid, jobs = _widest_run(store, real_aws, "ddb-widest-settle", others_finished=True)
+    rid, jobs, _tokens = _widest_run(store, real_aws, "ddb-widest-settle", others_finished=True)
     assert store.end_run(rid, ending, ended_at=ended_at) is True
     raw = _raw_state(real_aws, rid)
     assert (raw["status"], raw["status_group"], raw["message"], raw["ended_at"]) == (
@@ -383,11 +398,12 @@ def test_ddb_endings_of_the_widest_run_land_real(real_aws):
 
     reason = _widest_reason()
     assert len(reason.encode()) > 330, "前提：原因长到让没有启动的那一格更宽"
-    rid, jobs = _widest_run(store, real_aws, "ddb-widest-error", others_finished=False)
+    rid, jobs, tokens = _widest_run(store, real_aws, "ddb-widest-error", others_finished=False)
     assert store.end_run_as_error(rid, reason, ended_at=ended_at) is True
     raw = _raw_state(real_aws, rid)
     assert (raw["status"], raw["status_group"], raw["message"], raw["ended_at"]) == ("error", "error", reason, ended_at)
-    assert raw["jobs"] == {sid: _entry(js, status="error", message=reason) for sid, js in jobs.items()}
+    assert raw["jobs"] == {sid: _entry(js, status="error", message=reason, claim_token=tokens.get(sid))
+                           for sid, js in jobs.items()}
 
 
 # ---- S3ResultStore：真 S3 上按标识存取 ----
@@ -502,7 +518,7 @@ def test_recreating_a_run_changes_no_record_real(real_aws, monkeypatch):
 
 
 # ---- 建 run 与认领的条件写在真实的表与桶上被自己先前已写成的结果挡下（ADR 0030 决定六「建 run 是条件写」条；认领见 ADR 0034
-# 机制三「run 级状态只进不退」条④的「代价」一项）----
+# 机制三「run 级状态只进不退」条④的「代价」一项，另有被别的认领方挡下、不认作自己的写的一条）----
 def _store_with_retry_mode(real_aws, mode: str):
     """用指定重试模式（legacy 或 standard，其余取 SDK 缺省）的 client 装配 DynamoDBRunStore，返回 (store, DDB client, S3 client)。"""
     import boto3
@@ -618,11 +634,69 @@ def _ddb_claim(request) -> str | None:
     return "claim" if names.get("#cc") == "claim_count" else None
 
 
+def _claim_tokens_sent(client) -> list:
+    """记下 client 上每次认领调用写下的认领标记（取自请求正文里 `:tk` 的值）。before-call 事件按调用触发、不按 SDK 的重发触发，一次调用
+    记一个。"""
+    sent: list = []
+
+    def before_call(params=None, **kw):
+        body = json.loads(params.get("body") or b"{}")
+        if body.get("ExpressionAttributeNames", {}).get("#cc") == "claim_count":
+            sent.append(body["ExpressionAttributeValues"][":tk"]["S"])
+
+    client.meta.events.register("before-call.dynamodb.UpdateItem", before_call)
+    return sent
+
+
+class _InjectedBody:
+    """用例给出的答复的正文：AWSResponse 经 `raw.stream()` 读出正文。"""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    def stream(self, **kw):
+        yield self._data
+
+
+def _answer_the_first_request_before_sending(client, operation: str, *, target, before_answer) -> list:
+    """client 上第一次 target 不为 None 的 operation 请求不发给 AWS：先调用 before_answer（把另一方的写固定在这次请求与 SDK 的重发之间），
+    再由用例答复一个可重试的错误（HTTP 500，错误码 InternalServerError）。SDK 按可重试的错误重发，重发照常发给 AWS。返回逐次尝试的记录
+    (尝试序号, 结果)：收到答复时结果是错误码（没有错误码时为 HTTP 状态码），没有收到时是异常类名。"""
+    from botocore.awsrequest import AWSResponse
+
+    answered: list = []
+    log: list = []
+
+    def before_send(request=None, **kw):
+        if answered or target(request) is None:
+            return None
+        answered.append(True)
+        before_answer()
+        body = json.dumps({"__type": "com.amazonaws.dynamodb.v20120810#InternalServerError",
+                           "message": "用例在发送之前给出的答复"}).encode()
+        return AWSResponse(request.url, 500, {"Content-Type": "application/x-amz-json-1.0"}, _InjectedBody(body))
+
+    def on_attempt(response=None, attempts=None, caught_exception=None, request_dict=None, **kw):
+        if target(request_dict) is None:
+            return None
+        if response is None:
+            log.append((attempts, type(caught_exception).__name__))
+        else:
+            log.append((attempts, response[1].get("Error", {}).get("Code") or str(response[0].status_code)))
+        return None  # 重不重发交给 SDK 自己的重试逻辑
+
+    service = client.meta.service_model.service_id.hyphenize()
+    client.meta.events.register_first(f"before-send.{service}.{operation}", before_send)
+    client.meta.events.register(f"needs-retry.{service}.{operation}", on_attempt)
+    return log
+
+
 @pytest.mark.parametrize("mode", ["legacy", "standard"])
 def test_a_claim_takes_its_own_lost_write_as_claimed_real(real_aws, mode):
     """认领的条件写「已写成而响应丢失」（第一次请求照常写成，响应被用例丢掉、报成读超时）：SDK 重发，重发被第一次写下的 running 挡下，
-    认领按成功返回（ADR 0034 机制三「run 级状态只进不退」条④的「代价」一项）。记录里这个 job 是 running、认领时刻是这次写下的值，
-    认领计数为 1；逐次尝试记下两次，第二次得到条件不成立；随错误带回的重发次数不小于 1，认出自己的写所依的这一项在真实的服务上取得到。"""
+    认领按成功返回（ADR 0034 机制三「run 级状态只进不退」条④的「代价」一项）。记录里这个 job 是 running、认领时刻是这次写下的值、认领
+    标记是这次请求写下的那一个（16 个十六进制字符），认领计数与写入序号为 1；逐次尝试记下两次，第二次得到条件不成立。认出自己的写凭的是
+    真实的服务在条件不成立时随错误带回的条目里的认领标记。"""
     store, ddb_client, _ = _store_with_retry_mode(real_aws, mode)
     rid = _uniq(f"lost-claim-{mode}")
     real_aws["cleanup_run_id"](rid)
@@ -631,12 +705,7 @@ def test_a_claim_takes_its_own_lost_write_as_claimed_real(real_aws, mode):
     store.create_run(meta, RunState(run_id=rid, status=Status.PENDING, started_at="t",
                                     jobs={j.scope_id: JobState(j.scope_id, Status.PENDING) for j in meta.jobs}))
     log, dropped = _lose_the_first_response(ddb_client, "UpdateItem", target=_ddb_claim)
-    answers: list = []
-
-    def after_call(parsed=None, **kw):
-        answers.append((parsed.get("Error", {}).get("Code"), parsed.get("ResponseMetadata", {}).get("RetryAttempts")))
-
-    ddb_client.meta.events.register("after-call.dynamodb.UpdateItem", after_call)
+    sent = _claim_tokens_sent(ddb_client)
     claimed_at = "2026-07-01T00:01:00.123456+00:00"
 
     assert store.try_claim_job(rid, sid, claimed_at=claimed_at) is True
@@ -644,11 +713,48 @@ def test_a_claim_takes_its_own_lost_write_as_claimed_real(real_aws, mode):
     assert dropped == [200], f"第一次请求没有写成（状态码 {dropped}），没有测到要测的情形"
     assert [(attempt, outcome, responded) for _, attempt, outcome, responded in log] == [
         (1, "ReadTimeoutError", False), (2, "ConditionalCheckFailedException", True)]
-    [(code, retries)] = answers
-    assert code == "ConditionalCheckFailedException" and isinstance(retries, int) and retries >= 1
     assert store.load_run_state(rid).jobs[sid] == JobState(sid, Status.RUNNING, claimed_at=claimed_at)
     _, raw_state, _ = _snapshot_real(real_aws, rid)
     assert (raw_state["claim_count"], raw_state["write_seq"]) == (1, 1)
+    [token] = sent
+    assert re.fullmatch(r"[0-9a-f]{16}", token) and raw_state["jobs"][sid]["claim_token"] == token
+
+
+@pytest.mark.parametrize("mode", ["legacy", "standard"])
+def test_a_resent_claim_stopped_by_another_claimant_at_the_same_instant_is_not_taken_real(real_aws, mode):
+    """两方用同一个认领时刻（同一微秒）认领同一个 job（ADR 0034 机制三「run 级状态只进不退」条④的「代价」一项）：先写的一方照常写成；
+    后写的一方的第一次请求不发给 AWS，由用例在发送之前答复一个可重试的错误（500），SDK 重发的那一次真实送达，被先写的一方的认领挡下、
+    得到条件不成立。带回的认领时刻与后写的一方的相同，认领标记是先写的一方的：只有先写的一方返回 True；认领计数与写入序号各为 1，条目
+    里的认领标记是先写的一方写下的、没有变。"""
+    store, ddb_client, _ = _store_with_retry_mode(real_aws, mode)
+    first = _ddb_store(real_aws)
+    rid = _uniq(f"same-instant-{mode}")
+    real_aws["cleanup_run_id"](rid)
+    meta = _sample_run(rid).run_meta
+    sid = meta.jobs[0].scope_id
+    store.create_run(meta, RunState(run_id=rid, status=Status.PENDING, started_at="t",
+                                    jobs={j.scope_id: JobState(j.scope_id, Status.PENDING) for j in meta.jobs}))
+    claimed_at = "2026-07-01T00:01:00.123456+00:00"
+    first_claim: list = []
+
+    def first_claims():
+        first_claim.append(first.try_claim_job(rid, sid, claimed_at=claimed_at))
+        first_claim.append(_raw_state(real_aws, rid))
+
+    log = _answer_the_first_request_before_sending(ddb_client, "UpdateItem", target=_ddb_claim,
+                                                   before_answer=first_claims)
+    sent = _claim_tokens_sent(ddb_client)
+
+    assert store.try_claim_job(rid, sid, claimed_at=claimed_at) is False
+
+    assert first_claim[0] is True
+    assert log == [(1, "InternalServerError"), (2, "ConditionalCheckFailedException")]
+    after = _raw_state(real_aws, rid)
+    assert (after["claim_count"], after["write_seq"]) == (1, 1)
+    entry = after["jobs"][sid]
+    assert entry == first_claim[1]["jobs"][sid] and (entry["status"], entry["claimed_at"]) == ("running", claimed_at)
+    [later] = sent
+    assert re.fullmatch(r"[0-9a-f]{16}", entry["claim_token"]) and entry["claim_token"] != later
 
 
 def test_missing_jobs_object_reads_as_missing_key_with_list_permission_real(real_aws):

@@ -5,18 +5,19 @@ omit-null 时间戳）——即 test_stores.py 里 LocalRunStore 那批。物理
 Local 专属、不在此。复用 test_stores 的 _sample_run/_initial_state 造数据。DDB 一侧才有的：云端提交记录的头加 jobs 对象（ADR 0030
 决定六「云端提交记录」条：形态、读整份定义、取不到时的类别、装配缺失、建 run 的三次条件写与各步留下的，三次写各自被这一次先前写成的
 结果挡下时按建成处理，用 SDK 的事件钩子让一次已成功的写再重发一次来模拟），认领被这一次先前已生效的写挡下时按认领成功返回的
-两项判据（SDK 报告重发过、带回的认领时刻与这次的相同），jobs Map 条目里点名标识的键，以及终态写被写入序号挡下、重读再算时点名
-的仍是同一个标识。
+判据（带回的条目里这个 job 是 running、认领标记等于这次写下的）与认领标记在各写入口下的去留，jobs Map 条目里点名标识的键，以及
+终态写被写入序号挡下、重读再算时点名的仍是同一个标识。
 """
 from __future__ import annotations
 
 import json
+import re
 from contextlib import contextmanager
 
 import pytest
 
 from gherkai_core.errors import RunAlreadyExists
-from gherkai_core.model import JobState, Status
+from gherkai_core.model import JobState, RunState, Status
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
 from gherkai_core.serialize import instant_from_iso
 from tests.test_stores import _initial_state, _sample_run
@@ -1109,7 +1110,8 @@ def test_create_run_writes_claim_count_zero_on_the_state_item(aws, ddb_run_store
 
 
 # ---- 认领被这一次自己先前已生效的那次写挡下（ADR 0034 机制三「run 级状态只进不退」条④的「代价」一项）----
-# 两项都成立才认作被自己挡下：SDK 报告这次请求重发过，随错误带回的条目里这个 job 是 running、认领时刻等于这次写下的值。
+# 认领的那次写在这个 job 的条目里写下这次随机生成的认领标记；条件不成立时，随错误带回的条目里这个 job 是 running、认领标记等于这次
+# 写下的，才认作被自己挡下。认领时刻与 SDK 报告的重发次数都不参与判断。条目一律读原始 STATE，不经 JobState。
 _MINE = "2026-07-01T00:01:00.123456+00:00"
 _THEIRS = "2026-07-01T00:01:00.654321+00:00"
 _CCF = "ConditionalCheckFailedException"
@@ -1126,6 +1128,17 @@ def _other_claimant(aws):
     from gherkai_core.adapters.run_store.ddb import DynamoDBRunStore
 
     return DynamoDBRunStore(boto3.resource("dynamodb", region_name="us-east-1").Table(aws["table_name"]))
+
+
+def _raw_state(store, run_id: str) -> dict:
+    """经 store 自己的表对象强一致读回原始 STATE。在被测 client 的钩子里读时传另一个写入方，读取不经过被测 client。"""
+    return store._table.get_item(Key={"run_id": run_id, "item_type": "STATE"}, ConsistentRead=True)["Item"]
+
+
+def _set_entry_attr(store, run_id: str, scope_id: str, attr: str, value) -> None:
+    """直接在 jobs Map 的一个条目里写一个属性：别的写方写下、本版本不认识的属性只能这样造。"""
+    store._table.update_item(Key={"run_id": run_id, "item_type": "STATE"}, UpdateExpression="SET jobs.#sid.#a = :v",
+                             ExpressionAttributeNames={"#sid": scope_id, "#a": attr}, ExpressionAttributeValues={":v": value})
 
 
 def _record_claim_answers(client) -> list:
@@ -1162,88 +1175,43 @@ def _two_pending_jobs_run(ddb_run_store, run_id: str) -> None:
     ddb_run_store.create_run(*_doc_meta(run_id, "正文", extra_scope=True))
 
 
+def test_each_claim_writes_its_own_claim_token(ddb_run_store):
+    """认领在这个 job 的条目里写下认领标记：16 个十六进制字符（64 位），每次认领各自随机生成，两个 job 的标记不同；它不是模型键，读回的
+    JobState 里没有它。"""
+    _two_pending_jobs_run(ddb_run_store, "tokens")
+    for sid in ("s", "t"):
+        assert ddb_run_store.try_claim_job("tokens", sid, claimed_at=_MINE) is True
+
+    jobs = _raw_state(ddb_run_store, "tokens")["jobs"]
+    assert all(re.fullmatch(r"[0-9a-f]{16}", jobs[sid]["claim_token"]) for sid in ("s", "t"))
+    assert jobs["s"]["claim_token"] != jobs["t"]["claim_token"]
+    assert ddb_run_store.load_run_state("tokens").jobs["s"] == JobState("s", Status.RUNNING, claimed_at=_MINE)
+
+
 @pytest.mark.parametrize("claimed_at", [_MINE, None], ids=["with-claim-time", "without-claim-time"])
-def test_a_claim_stopped_by_its_own_first_write_is_taken_only_with_its_claim_time(aws, ddb_run_store, claimed_at):
-    """认领的条件写第一次已写成、SDK 重发被它挡下：带回的条目里这个 job 是 running、认领时刻等于这次写下的值，认作认领成功、返回
-    True；认领计数与写入序号只由第一次写加一。这次没有给认领时刻的不认，返回 False（第一次写照样留在库里）。"""
+def test_a_claim_stopped_by_its_own_first_write_is_taken_as_claimed(aws, ddb_run_store, claimed_at):
+    """认领的条件写第一次已写成、SDK 重发被它挡下：带回的条目里这个 job 是 running、认领标记等于这次写下的，认作认领成功、返回 True；
+    不给认领时刻的认领同样认得出。认领计数与写入序号只由第一次写加一，条目里是第一次写下的标记。"""
     client = ddb_run_store._table.meta.client
     _two_pending_jobs_run(ddb_run_store, "own-claim")
-    log = _resend_once_after_success(client, "UpdateItem", matches=_is_claim)
-    answers = _record_claim_answers(client)
+    other = _other_claimant(aws)
+    written: list[str] = []
+    log = _resend_once_after_success(client, "UpdateItem", matches=_is_claim, before_resend=lambda: written.append(
+        _raw_state(other, "own-claim")["jobs"]["s"]["claim_token"]))
 
-    assert ddb_run_store.try_claim_job("own-claim", "s", claimed_at=claimed_at) is (claimed_at is not None)
+    assert ddb_run_store.try_claim_job("own-claim", "s", claimed_at=claimed_at) is True
 
     assert log == [(1, 200, None), (2, 400, _CCF)]
-    assert answers == [(_CCF, 1)]
-    _, raw, _ = _snapshot(aws, "own-claim")
+    raw = _raw_state(ddb_run_store, "own-claim")
     assert (raw["claim_count"], raw["write_seq"], raw["status"]) == (1, 1, "running")
-    assert ddb_run_store.load_run_state("own-claim").jobs["s"] == JobState("s", Status.RUNNING, claimed_at=claimed_at)
+    assert raw["jobs"]["s"] == {"status": "running", "claim_token": written[0],
+                                **({"claimed_at": claimed_at} if claimed_at else {})}
 
 
-@pytest.mark.parametrize("theirs", [_THEIRS, _MINE], ids=["other-time", "same-time"])
-def test_a_claim_stopped_by_another_claimant_without_a_resend_is_not_taken(aws, ddb_run_store, theirs):
-    """别的认领方抢先、这次请求没有重发：返回 False，认领时刻恰好与这次的相同也一样（没有重发过的请求不可能被自己挡下）。"""
-    _two_pending_jobs_run(ddb_run_store, "other-first")
-    assert _other_claimant(aws).try_claim_job("other-first", "s", claimed_at=theirs) is True
-    answers = _record_claim_answers(ddb_run_store._table.meta.client)
-
-    assert ddb_run_store.try_claim_job("other-first", "s", claimed_at=_MINE) is False
-
-    assert answers == [(_CCF, 0)]
-    _, raw, _ = _snapshot(aws, "other-first")
-    assert (raw["claim_count"], raw["write_seq"]) == (1, 1)
-    assert ddb_run_store.load_run_state("other-first").jobs["s"].claimed_at == theirs
-
-
-def test_a_resent_claim_stopped_by_another_claimant_with_another_claim_time_is_not_taken(aws, ddb_run_store):
-    """这次的第一次请求没有发到表、报成读超时，其间别的认领方认领了这个 job，SDK 的重发被它挡下：重发过，而带回的认领时刻是对方的，
-    返回 False。"""
-    client = ddb_run_store._table.meta.client
-    _two_pending_jobs_run(ddb_run_store, "resent-lost")
-    other = _other_claimant(aws)
-    claimed: list[bool] = []
-    _lose_before_reaching_the_table(
-        client, before_loss=lambda: claimed.append(other.try_claim_job("resent-lost", "s", claimed_at=_THEIRS)))
-    answers = _record_claim_answers(client)
-
-    assert ddb_run_store.try_claim_job("resent-lost", "s", claimed_at=_MINE) is False
-
-    assert claimed == [True]
-    assert answers == [(_CCF, 1)]
-    _, raw, _ = _snapshot(aws, "resent-lost")
-    assert raw["claim_count"] == 1
-    assert ddb_run_store.load_run_state("resent-lost").jobs["s"].claimed_at == _THEIRS
-
-
-@pytest.mark.parametrize("change", ["job-ended", "run-ended"])
-def test_a_resent_claim_whose_job_or_run_ended_in_between_is_not_taken(aws, ddb_run_store, change):
-    """这次认领第一次已写成，SDK 重发之前这个 job 被记下终态，或 run 被处置结束：重发被挡下、重发过，而带回的条目里这个 job 已不是
-    running，返回 False，不起 task。"""
-    client = ddb_run_store._table.meta.client
-    _two_pending_jobs_run(ddb_run_store, "ended-between")
-    other = _other_claimant(aws)
-
-    def end_it():
-        if change == "job-ended":
-            assert other.commit_job_states("ended-between", [JobState("s", Status.PASSED)], ended_at="never") is CommitOutcome.OPEN
-        else:
-            assert other.end_run("ended-between", RUN_ENDINGS["settle-advancer-exited"], ended_at="2026-07-01T00:02:00Z")
-
-    log = _resend_once_after_success(client, "UpdateItem", matches=_is_claim, before_resend=end_it)
-    answers = _record_claim_answers(client)
-
-    assert ddb_run_store.try_claim_job("ended-between", "s", claimed_at=_MINE) is False
-
-    assert log == [(1, 200, None), (2, 400, _CCF)] and answers == [(_CCF, 1)]
-    got = ddb_run_store.load_run_state("ended-between").jobs["s"]
-    assert (got.status, got.claimed_at) == (Status.PASSED if change == "job-ended" else Status.ABORTED, _MINE)
-
-
-@pytest.mark.parametrize("metadata", [None, {}, {"RetryAttempts": "1"}, {"RetryAttempts": True}],
-                         ids=["no-metadata", "no-retry-attempts", "string", "bool"])
-def test_a_claim_stopped_without_a_readable_resend_count_is_not_taken(aws, ddb_run_store, monkeypatch, metadata):
-    """条件不成立的错误里取不到重发次数、或它不是整数：按没有重发过，返回 False，即使带回的条目里这个 job 是 running、认领时刻与这次
-    的相同。先照常写成这次认领，再抛出带回写成之后条目的错误，只缺一项重发次数。"""
+@pytest.mark.parametrize("metadata", [None, {}, {"RetryAttempts": 0}], ids=["no-metadata", "no-retry-attempts", "zero"])
+def test_a_claim_stopped_by_its_own_write_is_taken_whatever_the_resend_count(ddb_run_store, monkeypatch, metadata):
+    """条件不成立的错误里没有响应元数据、没有重发次数、或重发次数为 0：带回的条目里这个 job 是 running、认领标记等于这次写下的，照样
+    认作认领成功，判断只看带回的条目。先照常写成这次认领，再抛出带回写成之后条目的错误。认领计数与写入序号只加一。"""
     from boto3.dynamodb.types import TypeSerializer
 
     _two_pending_jobs_run(ddb_run_store, "no-count")
@@ -1261,9 +1229,148 @@ def test_a_claim_stopped_without_a_readable_resend_count_is_not_taken(aws, ddb_r
         raise ccf(response, "UpdateItem")
 
     monkeypatch.setattr(table, "update_item", update_item)
-    assert ddb_run_store.try_claim_job("no-count", "s", claimed_at=_MINE) is False
+    assert ddb_run_store.try_claim_job("no-count", "s", claimed_at=_MINE) is True
     monkeypatch.undo()
+    raw = _raw_state(ddb_run_store, "no-count")
+    assert (raw["claim_count"], raw["write_seq"]) == (1, 1)
     assert ddb_run_store.load_run_state("no-count").jobs["s"] == JobState("s", Status.RUNNING, claimed_at=_MINE)
+
+
+@pytest.mark.parametrize("theirs", [_THEIRS, _MINE], ids=["other-time", "same-time"])
+def test_a_claim_stopped_by_another_claimant_without_a_resend_is_not_taken(aws, ddb_run_store, theirs):
+    """别的认领方抢先、这次请求没有重发：带回的认领标记是对方的，返回 False，认领时刻恰好与这次的相同也一样。"""
+    _two_pending_jobs_run(ddb_run_store, "other-first")
+    assert _other_claimant(aws).try_claim_job("other-first", "s", claimed_at=theirs) is True
+    before = _raw_state(ddb_run_store, "other-first")
+
+    assert ddb_run_store.try_claim_job("other-first", "s", claimed_at=_MINE) is False
+
+    assert _raw_state(ddb_run_store, "other-first") == before
+    assert (before["claim_count"], before["write_seq"], before["jobs"]["s"]["claimed_at"]) == (1, 1, theirs)
+
+
+@pytest.mark.parametrize("theirs", [_MINE, _THEIRS], ids=["same-time", "other-time"])
+def test_a_resent_claim_stopped_by_another_claimant_is_not_taken(aws, ddb_run_store, theirs):
+    """两方认领同一个 job：这一方的第一次请求没有发到表、报成读超时，其间另一方认领写成，SDK 的重发被它挡下。SDK 报告这次重发过，两方
+    用同一个认领时刻（同一微秒）时带回的认领时刻也与这次的相同，而认领标记是对方的：返回 False，两方里只有对方返回 True；认领计数与写入
+    序号各只由对方那一次加一，条目里是对方的标记。"""
+    client = ddb_run_store._table.meta.client
+    _two_pending_jobs_run(ddb_run_store, "resent-lost")
+    other = _other_claimant(aws)
+    theirs_seen: list = []
+
+    def other_claims():
+        theirs_seen.append(other.try_claim_job("resent-lost", "s", claimed_at=theirs))
+        theirs_seen.append(_raw_state(other, "resent-lost")["jobs"]["s"])
+
+    _lose_before_reaching_the_table(client, before_loss=other_claims)
+    answers = _record_claim_answers(client)
+
+    assert ddb_run_store.try_claim_job("resent-lost", "s", claimed_at=_MINE) is False
+
+    assert theirs_seen[0] is True
+    assert answers == [(_CCF, 1)]  # 前提：SDK 报告这次请求重发过
+    raw = _raw_state(ddb_run_store, "resent-lost")
+    assert (raw["claim_count"], raw["write_seq"]) == (1, 1)
+    assert raw["jobs"]["s"] == theirs_seen[1] == {"status": "running", "claimed_at": theirs,
+                                                  "claim_token": theirs_seen[1]["claim_token"]}
+
+
+@pytest.mark.parametrize("change", ["job-ended", "run-ended"])
+def test_a_resent_claim_whose_job_or_run_ended_in_between_is_not_taken(aws, ddb_run_store, change):
+    """这次认领第一次已写成，SDK 重发之前这个 job 被记下终态，或 run 被处置结束：这两种写把这个 job 写成别的状态，同时去掉它的认领标记。
+    重发被挡下，带回的条目里这个 job 已不是 running，返回 False，不起 task。"""
+    client = ddb_run_store._table.meta.client
+    _two_pending_jobs_run(ddb_run_store, "ended-between")
+    other = _other_claimant(aws)
+
+    def end_it():
+        assert "claim_token" in _raw_state(other, "ended-between")["jobs"]["s"], "前提：第一次写已写下认领标记"
+        if change == "job-ended":
+            assert other.commit_job_states("ended-between", [JobState("s", Status.PASSED)], ended_at="never") is CommitOutcome.OPEN
+        else:
+            assert other.end_run("ended-between", RUN_ENDINGS["settle-advancer-exited"], ended_at="2026-07-01T00:02:00Z")
+
+    log = _resend_once_after_success(client, "UpdateItem", matches=_is_claim, before_resend=end_it)
+
+    assert ddb_run_store.try_claim_job("ended-between", "s", claimed_at=_MINE) is False
+
+    assert log == [(1, 200, None), (2, 400, _CCF)]
+    entry = _raw_state(ddb_run_store, "ended-between")["jobs"]["s"]
+    assert (entry["status"], entry["claimed_at"]) == ("passed" if change == "job-ended" else "aborted", _MINE)
+    assert "claim_token" not in entry
+
+
+def test_a_resent_claim_whose_run_was_ended_as_error_in_between_is_not_taken(aws, ddb_run_store):
+    """这次认领第一次已写成，SDK 重发之前 run 由结束写的 error 变体结束：它原样复制读到的条目，这个 job 记 error，条目里还留着这次写下的
+    认领标记与别的写方写下的不认识的属性。重发被挡下，带回的标记等于这次写下的，而这个 job 已不是 running：返回 False，不起 task。只比较
+    标记、不看状态的判断会在这里把它认作认领成功。"""
+    client = ddb_run_store._table.meta.client
+    _two_pending_jobs_run(ddb_run_store, "error-between")
+    other = _other_claimant(aws)
+    written: list[str] = []
+
+    def end_as_error():
+        written.append(_raw_state(other, "error-between")["jobs"]["s"]["claim_token"])
+        _set_entry_attr(other, "error-between", "s", "future_note", "kept")
+        assert other.end_run_as_error("error-between", "原因", ended_at="2026-07-01T00:02:00Z") is True
+
+    log = _resend_once_after_success(client, "UpdateItem", matches=_is_claim, before_resend=end_as_error)
+
+    assert ddb_run_store.try_claim_job("error-between", "s", claimed_at=_MINE) is False
+
+    assert log == [(1, 200, None), (2, 400, _CCF)]
+    assert _raw_state(ddb_run_store, "error-between")["jobs"]["s"] == {
+        "status": "error", "message": "原因", "claimed_at": _MINE, "claim_token": written[0], "future_note": "kept"}
+
+
+def test_the_claim_token_outlives_writes_that_keep_the_job_running(aws, ddb_run_store):
+    """s 与 t 都已认领：这一方认领 s 的第一次已写成，SDK 重发之前另一方依次投影写下 s 的会话、执行中的写再写一次 s、记下 t 的终态。前两种
+    写不提及认领标记，s 的标记原样在；终态写把 t 写成别的状态，去掉 t 的标记，s 仍为 running、标记并回。之后迟到的重发被挡下，带回的条目
+    里 s 是 running、标记是这次写下的，认作认领成功；认领计数为 2。"""
+    client = ddb_run_store._table.meta.client
+    _two_pending_jobs_run(ddb_run_store, "outlive")
+    other = _other_claimant(aws)
+    assert other.try_claim_job("outlive", "t", claimed_at=_THEIRS) is True
+    seen: dict = {}
+
+    def write_in_between():
+        seen["claimed"] = _raw_state(other, "outlive")["jobs"]
+        projected = RunState(run_id="outlive", status=Status.RUNNING, high_water_mark=1, jobs={
+            "s": JobState("s", Status.RUNNING, session_id="sess-1"), "t": JobState("t", Status.RUNNING)})
+        assert other.project_state("outlive", projected) is True
+        seen["project_state"] = _raw_state(other, "outlive")["jobs"]["s"]
+        assert other.update_job_state("outlive", JobState("s", Status.RUNNING, session_id="sess-2", claimed_at=_MINE)) is True
+        seen["update_job_state"] = _raw_state(other, "outlive")["jobs"]["s"]
+        assert other.commit_job_states("outlive", [JobState("t", Status.PASSED)], ended_at="never") is CommitOutcome.OPEN
+        seen["commit_job_states"] = _raw_state(other, "outlive")["jobs"]
+
+    log = _resend_once_after_success(client, "UpdateItem", matches=_is_claim, before_resend=write_in_between)
+
+    assert ddb_run_store.try_claim_job("outlive", "s", claimed_at=_MINE) is True
+
+    assert log == [(1, 200, None), (2, 400, _CCF)]
+    mine, theirs = seen["claimed"]["s"]["claim_token"], seen["claimed"]["t"]["claim_token"]
+    assert seen["project_state"] == {"status": "running", "claimed_at": _MINE, "session_id": "sess-1", "claim_token": mine}
+    assert seen["update_job_state"] == {"status": "running", "claimed_at": _MINE, "session_id": "sess-2", "claim_token": mine}
+    assert seen["commit_job_states"] == {"s": seen["update_job_state"], "t": {"status": "passed", "claimed_at": _THEIRS}}
+    raw = _raw_state(ddb_run_store, "outlive")
+    assert raw["claim_count"] == 2 and raw["jobs"]["s"]["claim_token"] == mine and mine != theirs
+
+
+def test_end_run_drops_the_claim_token_of_the_jobs_it_ends_and_keeps_unknown_attributes(ddb_run_store):
+    """处置的结束写把执行中的 s 记为 aborted、没有启动的 t 记 skipped：s 的认领标记随之去掉，条目里本版本不认识的属性原样在。"""
+    _two_pending_jobs_run(ddb_run_store, "end-drops")
+    assert ddb_run_store.try_claim_job("end-drops", "s", claimed_at=_MINE) is True
+    _set_entry_attr(ddb_run_store, "end-drops", "s", "future_note", "kept")
+    assert "claim_token" in _raw_state(ddb_run_store, "end-drops")["jobs"]["s"], "前提：执行中的 s 带认领标记"
+    ending = RUN_ENDINGS["settle-advancer-exited"]
+
+    assert ddb_run_store.end_run("end-drops", ending, ended_at="2026-07-01T00:02:00Z") is True
+
+    jobs = _raw_state(ddb_run_store, "end-drops")["jobs"]
+    assert jobs["s"] == {"status": "aborted", "message": ending.aborted_message, "claimed_at": _MINE, "future_note": "kept"}
+    assert jobs["t"] == {"status": "skipped", "message": ending.skipped_message}
 
 
 # ---- 点名的标识（ADR 0030 决定三「点名」条）：jobs Map 条目里的键，与重读再算时的沿用 ----

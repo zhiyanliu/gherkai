@@ -8,10 +8,10 @@
   不再把终态写挤去重读（ADR 0034 机制三「逐 job 写：内容不变不写，注定不成立的不发」段的两线程反例）。
 - 读与写之间插入另一方的写：被测的一方读到 STATE 之后、发出写之前，另一个写入方（各持自己的表对象）落下认领、执行中的写、投影、
   终态写或结束写；被测的写被序号的条件挡下，重读之后按新的运行态得出正确结果，对方刚写的内容不被整体替换盖掉。被测方给出的那个
-  job 上，对方写下的认领时刻留下；对方写下的会话在被测方没有给出会话时留下，给出了即取被测方的。先后靠包住被测表对象的
-  update_item 固定下来，不靠线程竞争。
+  job 上，对方写下的认领时刻留下；对方写下的会话在被测方没有给出会话时留下，给出了即取被测方的；对方认领、写后仍在执行的 job
+  带着那次认领的认领标记。先后靠包住被测表对象的 update_item 固定下来，不靠线程竞争。
 - 执行中的写（`update_job_state`）只发一次写，被挡下时由这次写带回的条目分辨原因，不另读；它逐属性写条目里的模型键，这次没有值的
-  删去，不提及不认识的属性。
+  删去，不提及不认识的属性与认领标记。
 - 写入次数：两个写入口没有并发的写时只发一次 update_item，run 已结束或结束写不成立时不发写；重读再算的次数用尽时抛错、不改记录。
 - 整体替换的条件里「run 未结束」一项（ADR 0030 决定六「两个写入口的步骤」）：读与写之间 run 被一次不加写入序号的写结束、或 STATE
   在没有写入序号的记录上被删去，序号的条件仍成立，只有这一项挡下；三个整体替换入口都不写成、不建出 STATE。
@@ -361,9 +361,10 @@ def test_projection_scalar_step_request_carries_no_write_seq(table, store, monke
 
 def test_job_write_sets_model_keys_one_by_one_and_leaves_unknown_attributes(table, store):
     """执行中的写在 DynamoDB 上逐属性写条目里的模型键：这次有值的写下，这次没有值的删去（认领写下的认领时刻、条目里一句本不该在执行中
-    的 job 上出现的说明都不在了，与本机整项替换模型键的结果相同），别的写方写下、本版本不认识的属性原样保留。"""
+    的 job 上出现的说明都不在了，与本机整项替换模型键的结果相同），别的写方写下、本版本不认识的属性与认领写下的认领标记原样保留。"""
     _create(store, ("a",))
     assert store.try_claim_job("run-1", "a", claimed_at=_CLAIMED) is True
+    token = _raw(table)["jobs"]["a"]["claim_token"]
     table.update_item(Key={"run_id": "run-1", "item_type": "STATE"},
                       UpdateExpression="SET jobs.a.future_note = :f, jobs.a.#m = :m",
                       ExpressionAttributeNames={"#m": "message"},
@@ -371,7 +372,8 @@ def test_job_write_sets_model_keys_one_by_one_and_leaves_unknown_attributes(tabl
 
     assert store.update_job_state("run-1", JobState("a", Status.RUNNING, session_id="sess-a")) is True
 
-    assert _raw(table)["jobs"]["a"] == {"status": "running", "session_id": "sess-a", "future_note": {"origin": "future-writer"}}
+    assert _raw(table)["jobs"]["a"] == {"status": "running", "session_id": "sess-a", "claim_token": token,
+                                        "future_note": {"origin": "future-writer"}}
 
 
 # ---------- 读与写之间插入另一方的写：终态写 ----------
@@ -454,6 +456,28 @@ def test_commit_keeps_a_claim_time_of_its_own_job_written_between_its_read_and_w
     got = store.load_run_state("run-1")
     assert got.jobs["a"] == JobState("a", Status.ERROR, claimed_at="2026-11-19T00:02:00Z")
     assert got.claim_count == 1
+
+
+def test_commit_keeps_the_claim_token_of_a_job_claimed_between_its_read_and_write(table, store, other, monkeypatch):
+    """终态写记下 b 的终态，它读到 a 仍 pending 之后另一方认领 a：被测的写被挡下，重读之后整体替换写下的 a 仍为 running，带着那次认领
+    写下的认领标记（ADR 0034 机制三「run 级状态只进不退」条④的「代价」一项：整体替换把读到的标记并回仍为 running 的条目）；b 的认领
+    标记随它的终态去掉。读原始 STATE，不经 load_run_state。"""
+    _create(store, ("a", "b"))
+    assert store.try_claim_job("run-1", "b", claimed_at=_CLAIMED) is True
+    tokens: list[str] = []
+
+    def claim_a():
+        assert other.try_claim_job("run-1", "a", claimed_at="2026-11-19T00:02:00Z") is True
+        tokens.append(_raw(other._table)["jobs"]["a"]["claim_token"])  # 经另一方的表对象读，不进被测方的记录
+
+    log = _record(table, monkeypatch, before_write=[claim_a])
+
+    assert store.commit_job_states("run-1", [_done("b", Status.PASSED)], ended_at=_ENDED) is CommitOutcome.OPEN
+
+    assert log == ["read", "other", "write-rejected", "read", "write-ok"]
+    jobs = _raw(other._table)["jobs"]
+    assert jobs["a"] == {"status": "running", "claimed_at": "2026-11-19T00:02:00Z", "claim_token": tokens[0]}
+    assert jobs["b"] == {"status": "passed", "claimed_at": _CLAIMED}
 
 
 def test_commit_after_a_rejection_takes_its_own_session_and_the_recorded_claim_time(table, store, other, monkeypatch):

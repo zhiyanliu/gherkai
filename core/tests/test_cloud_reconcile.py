@@ -931,6 +931,41 @@ def test_commit_rejected_by_the_write_seq_names_the_same_id_after_rereading(aws,
     assert list(details) == ["a"] and (details["a"].scope_id, details["a"].status) == ("a", Status.PASSED)
 
 
+def test_two_advancers_claiming_a_job_at_the_same_instant_start_it_once(aws, events_table, ddb_run_store):
+    """两个推进入口经推进步骤认领同一个 job，两方的墙钟相同，写下的认领时刻是同一微秒（ADR 0034 机制三「run 级状态只进不退」条④的
+    「代价」一项）：被测一方读到 a 仍 pending、发出认领，第一次请求没有发到表、报成读超时；其间另一个推进入口完整推进一步，认领 a 并
+    启动它。SDK 的重发被对方的认领挡下，SDK 报告重发过、带回的认领时刻与这次的相同，而认领标记是对方的：被测一方按没有认领到处理、不
+    启动，a 只启动一次。数的是启动的次数：误认时认领计数同样是 1，a 却启动了两次。"""
+    import boto3
+
+    from gherkai_core.adapters.cloud_launcher import CloudLauncher
+    from gherkai_core.adapters.run_store.ddb import DynamoDBRunStore
+    from gherkai_core.reconcile import TickOutcome, tick
+    from tests.test_ddb_run_store import _lose_before_reaching_the_table
+
+    meta = _meta("a")
+    ddb_run_store.create_run(meta, RunState(run_id="run-1", status=Status.PENDING, started_at="t0", high_water_mark=0,
+                                            jobs={"a": JobState("a", Status.PENDING)}))
+    engine = _FakeStartEngine()
+
+    def advance(store):
+        return tick("run-1", meta, _log(["a"]), store, CloudLauncher(lambda name: engine, run_id="run-1"), 1,
+                    clock=lambda: _T0, result_store=_Results())
+
+    other = DynamoDBRunStore(boto3.resource("dynamodb", region_name="us-east-1").Table(aws["table_name"]))
+    other_outcomes: list = []
+    _lose_before_reaching_the_table(ddb_run_store._table.meta.client,
+                                    before_loss=lambda: other_outcomes.append(advance(other).outcome))
+
+    assert advance(ddb_run_store).outcome is TickOutcome.CONTINUE
+
+    assert other_outcomes == [TickOutcome.CONTINUE]
+    assert engine.started == ["a"]
+    state = ddb_run_store.load_run_state("run-1")
+    assert (state.jobs["a"].status, state.jobs["a"].claimed_at, state.claim_count) == (
+        Status.RUNNING, instant_to_iso(_T0), 1)
+
+
 # ---------- tick 交回的事件流截断、仍在执行的 job（ADR 0034 机制三「run 级状态只进不退」条④；机制二「事件流截断」小节）----------
 
 def _truncated_entries(scope_id: str) -> None:

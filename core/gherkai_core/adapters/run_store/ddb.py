@@ -24,7 +24,8 @@
   原生 Map 无 Decimal 顾虑。jobs 的写法有两种：认领、投影与 `update_job_state` 按 scope_id 逐属性写单个 job，条目里不认识的属性
   不提及；`commit_job_states`、`end_run` 与结束写的 error 变体 `end_run_as_error` 以写入序号为条件整体替换 jobs（ADR 0034 机制三②）：
   前两者的替换内容由按模型读到的运行态算出，读到的条目里不认识的属性并进去，error 变体只认运行态的公共部分、读到的条目原样复制
-  （ADR 0030 决定四「改写运行态时原样保留不认识的部分」条）。
+  （ADR 0030 决定四「改写运行态时原样保留不认识的部分」条）。条目里另有一个不属于模型的属性：认领写下的认领标记 `claim_token`
+  （见 `_CLAIM_TOKEN_ATTR`），前两者只把它并回写后仍为 running 的条目。
 
 字段仍源于 `serialize`（单一真理源）：`run_meta_to_dict` 的产出拆成两份，jobs 进 jobs 对象、其余进 meta_json；STATE 的标量 + jobs 各 entry
 的字段集取自 `run_state_to_dict`，只是 jobs 的**容器形状**在本 adapter 从 list 特化成 Map（非第二真理源）。
@@ -38,6 +39,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -221,6 +223,15 @@ def _schema_version_attr(item: dict) -> int:
 # 逐属性写模型里的键（ADR 0030 决定四「改写运行态时原样保留不认识的部分」条）。
 _JOB_ITEM_KEYS = JOB_STATE_KEYS - {"scope_id"}
 
+# jobs Map 条目里的认领标记（ADR 0034 机制三「run 级状态只进不退」条④的「代价」一项）：认领的那次条件写写下，每次认领随机生成
+# `_CLAIM_TOKEN_BYTES` 个字节、以十六进制存成字符串；条件不成立时据它认出被这一次自己先前已生效的那次写挡下（`_stopped_by_its_own_claim`）。
+# 它是云端运行存储自己的属性：不进 JobState，也不在 `_JOB_ITEM_KEYS` 之内（放进已知键集，执行中的写会把它当作这次没有值的模型键删去）。
+# 标记只为 running 的 job 留，条目因它增加的字节以同时在执行的 job 数为界：终态写与按模型算出的结束写把这个 job 写成别的状态时去掉
+# 标记，写后仍为 running 的条目并回读到的值（`_carried_job_attrs`）；投影的逐 job 写与执行中的写不提及它；结束写的 error 变体原样
+# 复制条目，它结束的条目里标记留着，认自己的写时状态一项已把这样的条目排除。
+_CLAIM_TOKEN_ATTR = "claim_token"
+_CLAIM_TOKEN_BYTES = 8  # 64 位，十六进制 16 个字符
+
 
 def _job_state_to_item(js: JobState) -> dict:
     """JobState → DDB Map entry（字段集同 serialize；session_id、claimed_at、点名的标识 result_id 与 job 级说明 message 用
@@ -241,9 +252,13 @@ def _job_state_to_item(js: JobState) -> dict:
     return d
 
 
-def _unknown_job_attrs(entry: dict | None) -> dict:
-    """读到的一个 jobs Map 条目里不在已知键集内的属性（别的写方写下、本版本不认识的）；条目不在时为空。"""
-    return {k: v for k, v in (entry or {}).items() if k not in _JOB_ITEM_KEYS}
+def _carried_job_attrs(entry: dict | None, status: Status) -> dict:
+    """整体替换 jobs 时，从读到的一个 jobs Map 条目并回写下的条目的属性：不在已知键集内的属性（别的写方写下、本版本不认识的）原样
+    保留，其中的认领标记只在写后这个 job 的状态 `status` 仍为 running 时保留（见 `_CLAIM_TOKEN_ATTR`）。条目不在时为空。"""
+    carried = {k: v for k, v in (entry or {}).items() if k not in _JOB_ITEM_KEYS}
+    if status != Status.RUNNING:
+        carried.pop(_CLAIM_TOKEN_ATTR, None)
+    return carried
 
 
 def _job_state_from_item(scope_id: str, m: dict) -> JobState:
@@ -300,25 +315,17 @@ def _item_at_failed_condition(error) -> dict | None:
     return TypeDeserializer().deserialize({"M": raw})
 
 
-def _was_resent(error) -> bool:
-    """SDK 是否报告这次请求重发过：错误的响应元数据里 `RetryAttempts` 是大于 0 的整数。取不到或不是整数按没有重发过。"""
-    metadata = error.response.get("ResponseMetadata")
-    retries = metadata.get("RetryAttempts") if isinstance(metadata, dict) else None
-    return isinstance(retries, int) and not isinstance(retries, bool) and retries > 0
+def _stopped_by_its_own_claim(error, scope_id: str, token: str) -> bool:
+    """条件不成立的认领是否被这一次自己先前已生效的那次写挡下（ADR 0034 机制三「run 级状态只进不退」条④的「代价」一项）：随错误带回
+    的条目里这个 job 是 running、认领标记等于这次写下的 `token`。错误里没有带回条目、条目里没有这个 job 时都不是。
 
-
-def _stopped_by_its_own_claim(error, scope_id: str, claimed_at: str | None) -> bool:
-    """条件不成立的认领是否被这一次自己先前已生效的那次写挡下（ADR 0034 机制三「run 级状态只进不退」条④的「代价」一项）。两项
-    都成立才是：SDK 报告这次请求重发过（`_was_resent`）；随错误带回的条目里这个 job 是 running、认领时刻等于这次写下的值。这次没有
-    给认领时刻的不认。
-
-    没有重发过的请求不可能被自己挡下；别的认领方抢先时带回的认领时刻是它自己的那一次时钟读数，只凭时刻相等排除不了巧合，误认即同一个
-    job 起两个 task。两项都要之后，误认要一次少见的重发与一次时刻巧合同时发生。"""
-    if claimed_at is None or not _was_resent(error):
-        return False
+    标记回答的是「这次写是不是这一次认领写的」：别的认领方写下的是它自己随机生成的标记，与这次写下的不等，认领时刻与这一次相同时
+    也是如此；两次认领随机生成的标记恰好相同的情形不在防范之内。状态一项排除标记还在而 job 已不是 running 的条目（结束写的 error
+    变体原样复制条目，它结束的条目里标记留着）。"""
     jobs = (_item_at_failed_condition(error) or {}).get("jobs")
     entry = jobs.get(scope_id) if isinstance(jobs, dict) else None
-    return isinstance(entry, dict) and entry.get("status") == Status.RUNNING.value and entry.get("claimed_at") == claimed_at
+    return (isinstance(entry, dict) and entry.get("status") == Status.RUNNING.value
+            and entry.get(_CLAIM_TOKEN_ATTR) == token)
 
 
 def _header_from_item(item: dict) -> tuple[int, str | None]:
@@ -503,8 +510,8 @@ class DynamoDBRunStore:
         不是 running、带点名的标识或带 job 级说明，即抛 ValueError（`run_status.check_running_write`），不发写。
 
         **逐属性写模型里的键**（ADR 0030 决定四「改写运行态时原样保留不认识的部分」条）：已知键集（`_JOB_ITEM_KEYS`）里这次有值的键
-        SET，这次没有值的键 REMOVE，与本机整项替换模型键的结果相同；条目里不认识的属性不提及、原样保留。不整个替换条目：那样会抹掉
-        别的写方写下、本版本不认识的属性。
+        SET，这次没有值的键 REMOVE，与本机整项替换模型键的结果相同；条目里不认识的属性与认领标记（`_CLAIM_TOKEN_ATTR`）不提及、原样
+        保留。不整个替换条目：那样会抹掉别的写方写下、本版本不认识的属性，也会抹掉认领标记，之后认领的重发认不出自己的写。
 
         #sid 用 ExpressionAttributeNames 承载任意 scope_id（含 / : 中文，绕开保留字/特殊字符）；条目里的各属性名同样经占位名。
 
@@ -569,13 +576,16 @@ class DynamoDBRunStore:
         随写 claimed_at（timeout 起算点，ADR 0034「job timeout」节）——与 status 同一条原子条件写。run 级连同状态分组一起写
         （见 `status_group`）：条件保证写之前 run 级非终态，库中分组本来就是 live，这次是同值写。
         认领计数在同一条写里加一（ADR 0034 机制三「run 级状态只进不退」条①）：缺属性按 0 起算（`if_not_exists`，与读端缺键读作 0、local 的读改写对拍）。
-        写入序号同样在这条写里加一（见 `_write_seq_increment`）。
+        写入序号同样在这条写里加一（见 `_write_seq_increment`）。同一条写还在这个 job 的条目里写下这次调用随机生成的认领标记
+        （`_CLAIM_TOKEN_ATTR`），它不是模型键，读回的 JobState 里没有它。
 
         **被这一次自己先前已生效的那次写挡下时认出来、返回 True**（ADR 0034 机制三「run 级状态只进不退」条④的「代价」一项）：
         第一次请求已在服务端写成、响应没有回来时 SDK 自动重发，重发被第一次写下的 `running` 挡下。这次写带
-        `ReturnValuesOnConditionCheckFailure="ALL_OLD"`，条件不成立时错误里带回条件判断那一刻的 STATE、不另读；判据见
-        `_stopped_by_its_own_claim`。认出来时调用方照常起 task；认领计数与写入序号只由第一次写加过一次，被挡下的那次没有写。
+        `ReturnValuesOnConditionCheckFailure="ALL_OLD"`，条件不成立时错误里带回条件判断那一刻的 STATE、不另读；带回的条目里这个 job
+        是 running、认领标记等于这次写下的，才认作被自己挡下（`_stopped_by_its_own_claim`），不看认领时刻，也不看 SDK 报告的重发次数，
+        不给认领时刻的认领同样认得出。认出来时调用方照常起 task；认领计数与写入序号只由第一次写加过一次，被挡下的那次没有写。
         """
+        token = secrets.token_hex(_CLAIM_TOKEN_BYTES)
         run_set, run_names, run_values = _run_status_assignment(Status.RUNNING)
         seq_set, seq_names, seq_values = _write_seq_increment()
         update = "SET jobs.#sid.#st = :running, " + run_set + ", #cc = if_not_exists(#cc, :zero) + :one, " + seq_set
@@ -584,6 +594,8 @@ class DynamoDBRunStore:
         if claimed_at is not None:
             update += ", jobs.#sid.claimed_at = :ca"
             values[":ca"] = claimed_at
+        update += f", jobs.#sid.{_CLAIM_TOKEN_ATTR} = :tk"
+        values[":tk"] = token
         try:
             self._table.update_item(
                 Key={"run_id": run_id, _ITEM_TYPE_ATTR: _STATE},
@@ -596,7 +608,7 @@ class DynamoDBRunStore:
             )
             return True
         except self._table.meta.client.exceptions.ConditionalCheckFailedException as e:
-            return _stopped_by_its_own_claim(e, scope_id, claimed_at)
+            return _stopped_by_its_own_claim(e, scope_id, token)
 
     def project_state(self, run_id: str, state: RunState) -> bool:
         """投影写（语义见 RunStore port）：put_item 表达不了逐 job 的条件，拆成两步，先标量、后逐 job，每一步各自带条件。
@@ -620,7 +632,8 @@ class DynamoDBRunStore:
         写成显式的 `attribute_not_exists(...) OR ... <> ...`，不依赖缺失属性的比较怎样求值。逐 job 写只在写成时把写入序号加一：内容不变
         的写若照样加一，以序号为条件的终态写与结束写会被它挤去重读，而它并没有可被整体替换盖掉的内容。
         逐属性而非整个条目：update_item 不碰未提及的属性，投影没带的 session_id 与 claimed_at（claimed_at 只由 try_claim_job 写下、
-        事件推演不出）保留库中值，对拍 local 的「投影缺字段回填库中值」，正确性不依赖调用方总传 baseline。两步非原子，但每步各自带
+        事件推演不出）保留库中值，对拍 local 的「投影缺字段回填库中值」，正确性不依赖调用方总传 baseline；认领标记同样不提及、原样
+        保留（`_CLAIM_TOKEN_ATTR`）。两步非原子，但每步各自带
         条件，先标量、后 jobs 的次序保证中间态只会是「标量新、job 旧」，等价于一次携带旧 job 视图的合法投影，下一轮投影即收敛。传入的
         run 级 status、started_at、ended_at、message 都不写，库中值保留（started_at 由 create_run 写下）。
 
@@ -757,8 +770,9 @@ class DynamoDBRunStore:
         1. 强一致读整个 STATE。不存在即返回 False。公共部分读不出即抛 `RunStateUnreadable`、不写（缺状态分组不算读不出，ADR 0030
            决定六「runs 表只有一个 GSI」条）。run 已结束即返回 False、不写：记录保持先使 run 成为终态的那一方的结果。
         2. 一次 update_item：jobs 以读到的各条目整体替换，状态为 pending 或 running 的条目把 status 写成 error、message 写成 reason，条目
-           里其余属性与已结束的条目原样复制；run 级 status 与状态分组写成 error，ended_at、message 写成调用方给的值，写入序号加一；STATE
-           的其余属性不提及。条件与另两个整体替换的入口相同：写入序号等于读到的值且 run 未结束（`_conditional_replace`）。
+           里其余属性（含认领标记，见 `_CLAIM_TOKEN_ATTR`）与已结束的条目原样复制；run 级 status 与状态分组写成 error，ended_at、message
+           写成调用方给的值，写入序号加一；STATE 的其余属性不提及。条件与另两个整体替换的入口相同：写入序号等于读到的值且 run 未结束
+           （`_conditional_replace`）。
         3. 条件不成立即重读、回到第 1 步，次数上限与另两个入口相同，用尽抛 `RunStateWriteContended`。超出单条记录大小上限之类不是条件
            不成立的错误原样抛出、不重读。"""
         for attempt in range(_REPLACE_MAX_RETRIES + 1):
@@ -825,7 +839,8 @@ class DynamoDBRunStore:
         （开始时刻、HWM、认领计数、顶层附加属性）不提及、原样保留，两个纯函数也不改它们。
 
         每个条目是 `seen` 里同一个 scope_id 的条目中不在已知键集内的属性，加上按 `after` 写出的模型键（ADR 0030 决定四「改写运行态时
-        原样保留不认识的部分」条）。已知键不从读到的值并入：并入会把这次应当无值而省去的键按读到的旧值写回。
+        原样保留不认识的部分」条）；其中的认领标记只并回 `after` 里仍为 running 的条目，这次写把 job 写成别的状态时标记随之去掉
+        （见 `_carried_job_attrs`）。已知键不从读到的值并入：并入会把这次应当无值而省去的键按读到的旧值写回。
 
         条件：写入序号等于 `seen` 里读到的值（读到时没有这个属性即要求仍没有；读法见 `_seen_write_seq`），并且 run 未结束。前一项挡住
         读与写之间落下的、改变了 jobs 或 run 状态的写（这样的写都把序号加一）；后一项使「终态不可变」不只依赖每一次写都加了序号（ADR
@@ -835,7 +850,8 @@ class DynamoDBRunStore:
         sets = ["jobs = :jobs", run_set, seq_set]
         names = {**run_names, **seq_names}
         seen_jobs = seen.get("jobs") or {}
-        jobs = {sid: {**_unknown_job_attrs(seen_jobs.get(sid)), **_job_state_to_item(js)} for sid, js in after.jobs.items()}
+        jobs = {sid: {**_carried_job_attrs(seen_jobs.get(sid), js.status), **_job_state_to_item(js)}
+                for sid, js in after.jobs.items()}
         values = {":jobs": jobs,
                   ":pending": Status.PENDING.value, ":running": Status.RUNNING.value, **run_values, **seq_values}
         if after.ended_at is not None and after.ended_at != before.ended_at:
