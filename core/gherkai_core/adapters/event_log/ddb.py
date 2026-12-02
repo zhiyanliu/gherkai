@@ -28,9 +28,11 @@ events 表（FargateEngine 已实际运行过），本类只是**读**它们 + �
 按产品缺陷抛出（不是 `EventProtocolViolation`），不在截断规则之内。
 
 **逐页解码**：一个 scope 的条目边翻页边解码，不先攒齐全部页；解码之后只留要交出的记录，原始条目（连同读端不用的额外属性）随所在的
-页释放。截断之后照旧翻完余下的页，只为认出退出键上的条目（它排在 worker 执行事件段之后），之后的 worker 条目读到之后不再保留。所以读一个
-scope 占用的内存以交出的记录加一页原始条目为界，与截断之后还有多少条目无关，一个 scope 的坏尾部不会使同一次读取交不出别的 scope
-的结果；发出的查询与这个 scope 没有截断时相同（ADR 0034 机制二「事件流截断」小节「云端停掉被截断的 job 的 task」条：不新增读取）。
+页释放。截断之后照旧翻完余下的页，只为认出退出键上的条目（它排在 worker 执行事件段之后），之后的 worker 条目读到之后不再保留。
+逐页查询、逐条交出条目的生成器，逐条解码的截断函数，以及截断之后翻完余下的页的循环，这三处的循环都在取下一条之前释放当前的一条，
+取下一页、读下一个 scope 时读过的原始条目都已不被引用，所以读一个 scope 占用的内存以交出的记录加一页原始条目为界，与截断之后还有
+多少条目无关，一个 scope 的坏尾部不会使同一次读取交不出别的 scope 的结果；发出的查询与这个 scope 没有截断时相同（ADR 0034 机制二
+「事件流截断」小节「云端停掉被截断的 job 的 task」条：不新增读取）。
 """
 from __future__ import annotations
 
@@ -106,8 +108,10 @@ class DdbEventLog:
             worker_items = self._worker_items(scope_id, exits)
             recs.extend(truncate_scope(scope_id, worker_items,
                                        decode=lambda item, sid=scope_id: _decode_worker_item(sid, item), position=_position))
-            for _ in worker_items:  # 截断之后翻完余下的页：退出键上的条目照常收进 exits，worker 条目不再解码、不再保留
-                pass
+            # 截断之后翻完余下的页：退出键上的条目照常收进 exits，worker 条目不再解码。每一条在取下一条之前即释放，循环变量不把
+            # 读过的条目留到下一页、下一个 scope 的查询之后（见模块头「逐页解码」段）
+            for item in worker_items:
+                del item
             recs.extend(exits)
         return recs
 
@@ -134,7 +138,8 @@ class DdbEventLog:
                     exits.append(_exit_record(scope_id, item))
                 else:
                     yield item
-            del items  # 取下一页时，这一页只剩最后处理的条目还被引用（循环变量与取用方各持有至多一条）
+                del item  # 取下一条之前释放这一条，这一页的最后一条不经循环变量留到下一页的查询之后
+            del items  # 取下一页时这一页已不被引用（取用方同样在取下一条之前释放当前的一条）
             if not last_key:
                 return
             kwargs["ExclusiveStartKey"] = last_key  # 原始形态的键，原样透传

@@ -16,7 +16,7 @@ from gherkai_core.model import Job, RunMeta, RunResult, Scenario, ScopeDone, Sco
 from gherkai_core.persist import result_without_record
 from gherkai_core.project import TRUNCATION_CHECK_HINT
 from gherkai_core.schedule import Execution, schedule, ScheduleOpts
-from tests.fake_engine import FAR_DEADLINE, CollectSink
+from tests.fake_engine import FAR_DEADLINE, CollectSink, scope_done_processed
 
 _WORKER = str(Path(__file__).parent / "fixtures" / "echo_worker.py")
 
@@ -642,7 +642,7 @@ def test_bad_event_line_stops_the_still_running_worker(tmp_path):
 
 
 @pytest.mark.parametrize("half_line", [False, True], ids=["killed", "killed-mid-line"])
-def test_a_second_interrupt_kills_a_releasing_worker_and_the_verdict_follows_the_abort(tmp_path, half_line):
+def test_a_second_interrupt_kills_a_releasing_worker_and_the_verdict_follows_the_abort(tmp_path, monkeypatch, half_line):
     """内容已完整（调度循环已处理到 scope_done）、worker 正在释放时使用方连按两次中断：第一次中断不打断它的释放、不向它发停止请求；
     再次中断先落定中止，再对 worker 的进程组发 SIGKILL（ADR 0034 机制二「终结函数与真值表」stop_reason 条，ADR 0024 终止契约「使用方
     中断」条）。事件通道里留着一段没有换行符的半行时，强杀之后读端在 EOF 读到它，与强杀恰好截断正在写的一行是同一种输入：判定仍是中止，
@@ -650,7 +650,6 @@ def test_a_second_interrupt_kills_a_releasing_worker_and_the_verdict_follows_the
     收尾的行、以 0 退出，判定会是 passed。两种都不留下 worker 进程。"""
     import json
     import os
-    import threading
 
     sent = [
         {"type": "scope_started", "scopeId": "s", "sessionId": "echo-sess"},
@@ -668,20 +667,15 @@ def test_a_second_interrupt_kills_a_releasing_worker_and_the_verdict_follows_the
     env = {**os.environ, "WORKER_MODE": "lines_until_stop", "WORKER_LINES_FILE": str(lines_file),
            "WORKER_STOP_LINES_FILE": str(stop_file), "WORKER_PID_FILE": str(pid_file)}
     engine = SubprocessEngine(cmd=[sys.executable, _WORKER], env=env)
-    scope_done = threading.Event()
+    scope_done = scope_done_processed(monkeypatch, "s")
     levels: list[int] = []
 
-    class _Sink(CollectSink):
-        def __call__(self, job, event) -> None:
-            super().__call__(job, event)
-            if isinstance(event, ScopeDone):
-                scope_done.set()
-
     def interrupt() -> int:
-        # 调度循环处理到 scope_done 之后第一次中断；第一次中断处置完之后再次中断
+        # 调度循环处理完 scope_done（「已处理到 scope_done」的标志已置上，见 `scope_done_processed`）之后第一次中断；第一次中断
+        # 处置完之后再次中断
         return 2 if levels else (1 if scope_done.is_set() else 0)
 
-    result = schedule(_rm([_job("s")]), lambda name: engine, _Sink(),
+    result = schedule(_rm([_job("s")]), lambda name: engine, CollectSink(),
                       opts=ScheduleOpts(grace_period_s=5.0, heartbeat_interval_s=0.05, interrupt=interrupt,
                                         interrupt_poll_s=0.02, on_interrupt=levels.append))
     jr = result.results[0]

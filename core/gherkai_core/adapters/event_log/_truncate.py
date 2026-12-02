@@ -25,8 +25,8 @@ def truncate_scope(scope_id: str, entries: Iterable[_Entry], decode: Callable[[_
 
     decode 把一条存储记录解成 kind='event' 的 EventRecord，不合协议时抛 `EventProtocolViolation`；position 给出这条记录在 scope 里的
     位置（序号，读不出时为 None），只用于截断记录的 seq。返回截断之前解出的记录，截断时末尾另有一条截断记录；之后的记录不再解码。
-    entries 可以是边读边交出的迭代器：每次只取一条、解码之后不再引用这一条（云端的读端靠这一点把一个 scope 占用的内存限在交出的记录加
-    一页之内）；截断之后不再从它取，余下的由读端自己取完。
+    entries 可以是边读边交出的迭代器：每次只取一条，解码之后、取下一条之前释放这一条（取下一条时迭代器可能先读下一页，云端的读端靠这一点
+    把一个 scope 占用的内存限在交出的记录加一页之内）；截断之后不再从它取，余下的由读端自己取完。
     """
     out: list[EventRecord] = []
     for entry in entries:
@@ -36,4 +36,5 @@ def truncate_scope(scope_id: str, entries: Iterable[_Entry], decode: Callable[[_
             out.append(EventRecord(scope_id=scope_id, kind="truncated", seq=position(entry),
                                    reason=str(EventLineUnparseable(scope_id, e))))
             break
+        del entry  # 循环变量不把这一条留到下一次取用之后
     return out

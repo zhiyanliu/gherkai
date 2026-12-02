@@ -41,7 +41,7 @@ from gherkai_core.persist import result_without_record
 from gherkai_core.project import TRUNCATION_CHECK_HINT
 from gherkai_core.run_status import RUN_ENDINGS
 from gherkai_core.schedule import Execution, ScheduleOpts, schedule
-from tests.fake_engine import FAR_DEADLINE, CollectSink, FakeEngine, FakeResolver
+from tests.fake_engine import FAR_DEADLINE, CollectSink, FakeEngine, FakeResolver, scope_done_processed
 
 
 class _IncClock:
@@ -1193,33 +1193,76 @@ def test_the_event_whose_processing_fails_takes_no_part_in_the_verdict(failing, 
 
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize("heartbeat_s", [0, 0.05], ids=["no-reader-thread", "reader-thread"])
-@pytest.mark.parametrize("fails, expected, graces", [
-    # 回调随后抛错：这一条按截断处理、不参与判定，判定跟随已落定的中止，说明接截断的事实与核对提示；终结之前补发一次停止请求
-    (True, (Status.ABORTED, None, f"收到中断信号：本 job 被中止；事件流被截断：worker 异常：进度显示出错；{TRUNCATION_CHECK_HINT}"),
-     [1.0, 1.0]),
-    # 回调照常返回、a 之后干净退出：内容完整，停止原因不改判
-    (False, (Status.PASSED, None, None), [1.0]),
-], ids=["sink-fails", "sink-ok"])
-def test_a_batch_abort_while_a_scope_done_is_processed_reaches_the_job(fails, expected, graces, heartbeat_s):
-    """调度循环取到 a 的 scope_done、正在调它的进度回调时使用方第一次中断（整批中止）：有没有处理到 scope_done 以这一条处理完为准，
-    整批中止与截断时的仲裁看的是同一个视图（ADR 0034 机制二「终结函数与真值表」stop_reason 条；ADR 0042 决策七第 1 条：处理中途出错
-    的那一条不参与判定）。这一条还没有处理完，整批中止落到 a 上，落定中止并发出停止请求，回调等到这次停止请求才往下走。回调随后抛错
-    的，判定跟随这次中止；照常返回的，之后的干净退出内容完整，判 passed。取到 scope_done 即算处理到、截断时的仲裁却按处理完判的实现，
-    整批中止不落定也不发停止请求，截断时再取中止，判定与实际停下 worker 的决定不符；两个决定方都按取到即算的实现取 fault，记成
-    error。起不起读线程结果相同。"""
-    in_sink, first_handled = threading.Event(), threading.Event()
+def test_a_scope_done_whose_reduction_fails_takes_no_part_in_the_verdict(monkeypatch, heartbeat_s):
+    """归约（`reduce_event`）处理 scope_done 这一条时、在第一次改写归约结果之前抛错（产品自身的缺陷）：进度回调已照常交出这一条，
+    按事件流在这一条截断，这一条不参与判定（ADR 0042 决策七第 1 条「前台的调度循环消费一条事件时」一句）——它带的 scope 级 error
+    原因不进说明，说明只有截断的原因（「worker 异常：」加原错误）与核对提示。进度回调出错的情形见
+    test_the_event_whose_processing_fails_takes_no_part_in_the_verdict；先记下 scope_done、置上「已处理到 scope_done」的标志再归约的
+    实现，进度回调出错时判定照样正确，归约出错时却让出错那一条的原因进了说明首句。起不起读线程结果相同。"""
+    import gherkai_core.schedule as sch
+
+    real_reduce = sch.reduce_event
+
+    def reduce_event(event, result, scenario_status, timing, now) -> None:
+        if isinstance(event, ScopeDone):
+            raise RuntimeError("归约出错")  # 在第一次改写之前
+        real_reduce(event, result, scenario_status, timing, now)
+
+    monkeypatch.setattr(sch, "reduce_event", reduce_event)
+    failing = ScopeDone(scope_id="x", status=Status.ERROR, error_type="acquire_timeout", message="只在出错那一条里的原因")
+    engine = FakeEngine({"x": [ScopeStarted(scope_id="x"), ScenarioStarted(scenario_id="x:0"), failing]}, tail_after_stop={"x": []})
+    sink = CollectSink()
+    res = schedule(_rm([_job("x")]), FakeResolver(engine), sink,
+                   opts=ScheduleOpts(max_concurrency=1, heartbeat_interval_s=heartbeat_s, grace_period_s=1.0))
+    jr = res.results[0]
+    assert sink.events[-1] is failing  # 进度回调已交出这一条，出错的是之后的归约
+    assert (jr.status, jr.error_type, jr.message) == (Status.ERROR, "engine_error", f"worker 异常：归约出错；{TRUNCATION_CHECK_HINT}")
+    assert engine.handles["x"].stopped
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("heartbeat_s", [0, 0.05], ids=["no-reader-thread", "reader-thread"])
+@pytest.mark.parametrize("stage, error", [("progress-callback", "进度显示出错"), ("reduction", "归约出错")],
+                         ids=["progress-callback", "reduction"])
+@pytest.mark.parametrize("fails", [True, False], ids=["fails", "returns"])
+def test_a_batch_abort_while_a_scope_done_is_processed_reaches_the_job(monkeypatch, fails, stage, error, heartbeat_s):
+    """调度循环取到 a 的 scope_done、正在处理它时使用方第一次中断（整批中止）。处理这一条先调进度回调、再归约（`reduce_event`），
+    中断在哪一段之内到达由 stage 选定。有没有处理到 scope_done 以这一条处理完为准，整批中止与截断时的仲裁看的是同一个视图（ADR 0034 机制二
+    「终结函数与真值表」stop_reason 条；ADR 0042 决策七第 1 条：处理中途出错的那一条不参与判定）。这一条还没有处理完，整批中止落到 a
+    上，落定中止并发出停止请求，那一段等到这次停止请求才往下走。那一段随后抛错的（归约在第一次改写之前），判定跟随这次中止；照常返回
+    的，之后的干净退出内容完整，判 passed。取到 scope_done 即算处理到、截断时的仲裁却按处理完判的实现，整批中止不落定也不发停止请求，
+    截断时再取中止，判定与实际停下 worker 的决定不符；两个决定方都按取到即算的实现取 fault，记成 error。只把置上「已处理到
+    scope_done」的标志提前到归约之前的实现，进度回调之内的中断照常落定，归约之内的中断不落定、不发停止请求，归约随后出错时取
+    fault，记成 error。起不起读线程结果相同。"""
+    import gherkai_core.schedule as sch
+
+    processing, first_handled = threading.Event(), threading.Event()
     handle = _SlowStopHandle(released=True)
     stop_sent_while_processing: list[bool] = []
 
+    def hold() -> None:
+        """处理 a 的 scope_done 的那一段之内：等第一次中断处置完，记下这时停止请求是否已经发出；fails 时随后抛错。"""
+        processing.set()
+        assert first_handled.wait(10.0)
+        stop_sent_while_processing.append(handle.stopping.wait(2.0))
+        if fails:
+            raise RuntimeError(error)
+
     class _Sink(CollectSink):
         def __call__(self, job, event) -> None:
-            if isinstance(event, ScopeDone):
-                in_sink.set()
-                assert first_handled.wait(10.0)
-                stop_sent_while_processing.append(handle.stopping.wait(2.0))
-                if fails:
-                    raise RuntimeError("进度显示出错")
+            if stage == "progress-callback" and isinstance(event, ScopeDone):
+                hold()
             super().__call__(job, event)
+
+    if stage == "reduction":
+        real_reduce = sch.reduce_event
+
+        def reduce_event(event, result, scenario_status, timing, now) -> None:
+            if isinstance(event, ScopeDone):
+                hold()  # 在第一次改写之前
+            real_reduce(event, result, scenario_status, timing, now)
+
+        monkeypatch.setattr(sch, "reduce_event", reduce_event)
 
     def on_interrupt(level: int) -> None:
         first_handled.set()
@@ -1230,8 +1273,15 @@ def test_a_batch_abort_while_a_scope_done_is_processed_reaches_the_job(fails, ex
 
     res = schedule(_rm([_job("a")]), lambda _name: _HandleEngine({"a": (handle, gen)}), _Sink(),
                    opts=ScheduleOpts(max_concurrency=1, heartbeat_interval_s=heartbeat_s, grace_period_s=1.0, interrupt_poll_s=0.02,
-                                     interrupt=lambda: 1 if in_sink.is_set() else 0, on_interrupt=on_interrupt))
+                                     interrupt=lambda: 1 if processing.is_set() else 0, on_interrupt=on_interrupt))
     jr = res.results[0]
+    if fails:
+        # 这一条按截断处理、不参与判定，判定跟随已落定的中止，说明接截断的事实与核对提示；终结之前补发一次停止请求
+        expected = (Status.ABORTED, None, f"收到中断信号：本 job 被中止；事件流被截断：worker 异常：{error}；{TRUNCATION_CHECK_HINT}")
+        graces = [1.0, 1.0]
+    else:
+        # 照常返回、a 之后干净退出：内容完整，停止原因不改判
+        expected, graces = (Status.PASSED, None, None), [1.0]
     assert (jr.status, jr.error_type, jr.message) == expected
     assert (stop_sent_while_processing, handle.graces) == ([True], graces)
 
@@ -1836,14 +1886,14 @@ def test_no_read_is_started_after_the_drain_bound_so_a_late_end_stays_out_of_the
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize("heartbeat_s", [0, 0.05], ids=["no-reader-thread", "reader-thread"])
 @pytest.mark.parametrize("source", ["fail-fast", "interrupt"])
-def test_a_truncation_after_scope_done_is_a_worker_fault_even_after_a_batch_abort(source, heartbeat_s):
+def test_a_truncation_after_scope_done_is_a_worker_fault_even_after_a_batch_abort(monkeypatch, source, heartbeat_s):
     """调度循环已处理到 a 的 scope_done（a 正在释放），之后整批中止（fail-fast，或使用方第一次中断），再之后 a 发出一行不合协议的事件：
     整批中止不落到已处理到 scope_done 的 job 上（不落定、不打断释放），截断是第一个落到它身上的停止决定、截止时刻未过，取 fault——a 是
     error、engine_error，说明是截断那一句加核对提示（ADR 0034 机制二「终结函数与真值表」stop_reason 条）。按「中止标志已置即取 abort」
     的取法 a 会被记为 aborted，而停下它的是截断。仍在执行的 c 照常被中止。起不起读线程结果相同。
-    先后由事件固定：c 已在执行之后 a 才交出 scope_done；调度循环处理过 a 的 scope_done 之后才有整批中止；c 收到停止请求（整批中止对每个
-    worker 的落定都已做完）之后 a 才发出坏行。"""
-    a_done, c_started = threading.Event(), threading.Event()
+    先后由事件固定：c 已在执行之后 a 才交出 scope_done；调度循环处理过 a 的 scope_done（「已处理到 scope_done」的标志已置上，见
+    `scope_done_processed`）之后才有整批中止；c 收到停止请求（整批中止对每个 worker 的落定都已做完）之后 a 才发出坏行。"""
+    a_done, c_started = scope_done_processed(monkeypatch, "a"), threading.Event()
     a, c = _SlowStopHandle(released=True), _SlowStopHandle(released=True)
 
     def a_gen(_job):
@@ -1873,13 +1923,8 @@ def test_a_truncation_after_scope_done_is_a_worker_fault_even_after_a_batch_abor
     else:
         opts.update(interrupt=lambda: 1 if a_done.is_set() else 0, interrupt_poll_s=0.02)
 
-    class _Sink(CollectSink):
-        def __call__(self, job, event) -> None:
-            super().__call__(job, event)
-            if isinstance(event, ScopeDone) and job.scope_id == "a":
-                a_done.set()
-
-    res = schedule(_rm(jobs), lambda _name: _HandleEngine(scripts), _Sink(), opts=ScheduleOpts(**opts))
+    res = schedule(_rm(jobs), lambda _name: _HandleEngine(scripts), CollectSink(), opts=ScheduleOpts(**opts))
+    assert a_done.is_set()  # 标志确实经过测试加的那层属性置上：fail-fast 时 b 不是因为等不到它才出错
     by = {jr.scope_id: jr for jr in res.results}
     assert (by["a"].status, by["a"].error_type, by["a"].message) == (
         Status.ERROR, "engine_error", f"{_BAD_LINE}；{TRUNCATION_CHECK_HINT}")
@@ -2022,7 +2067,8 @@ def test_a_forced_stop_settles_the_abort_of_a_releasing_job_before_the_zero_grac
     """使用方连按两次中断时 a 已处理到 scope_done、正在释放：第一次中断（整批中止）不落到它上面；再次中断的强制停止先在它的停止锁里
     落定中止、再发零宽限的停止（ADR 0034 机制二「终结函数与真值表」stop_reason 条）。强杀之后 worker 以 -9 退出，或强杀截出半行（一行
     不合协议的事件），判定都跟随这次落定：aborted，说明是中断那一句，截出半行的另接截断的事实与核对提示。不先落定的实现在截出半行时
-    按「已处理到 scope_done 的 job 被截断」记成 error，同一次操作两种结果。"""
+    按「已处理到 scope_done 的 job 被截断」记成 error，同一次操作两种结果。两次中断在「已处理到 scope_done」的标志置上之后才到（见
+    `scope_done_processed`）。"""
     import gherkai_core.schedule as sch
 
     captured = {}
@@ -2033,7 +2079,7 @@ def test_a_forced_stop_settles_the_abort_of_a_releasing_job_before_the_zero_grac
         captured["w"] = self
 
     monkeypatch.setattr(sch._Worker, "__init__", spy)
-    a_done, forced = threading.Event(), threading.Event()
+    a_done, forced = scope_done_processed(monkeypatch, "a"), threading.Event()
     graces: list[float] = []
     reason_at_force: list[str] = []
 
@@ -2052,14 +2098,8 @@ def test_a_forced_stop_settles_the_abort_of_a_releasing_job_before_the_zero_grac
             raise WorkerExitError(-9, "worker 被强杀")
         raise _bad_line("a")
 
-    class _Sink(CollectSink):
-        def __call__(self, job, event) -> None:
-            super().__call__(job, event)
-            if isinstance(event, ScopeDone):
-                a_done.set()
-
     levels: list[int] = []
-    res = schedule(_rm([_job("a")]), lambda _name: _HandleEngine({"a": (_Handle(), gen)}), _Sink(),
+    res = schedule(_rm([_job("a")]), lambda _name: _HandleEngine({"a": (_Handle(), gen)}), CollectSink(),
                    opts=ScheduleOpts(max_concurrency=1, heartbeat_interval_s=0.05, grace_period_s=1.0, interrupt_poll_s=0.02,
                                      interrupt=lambda: 2 if a_done.is_set() else 0, on_interrupt=levels.append))
     jr = res.results[0]
@@ -2090,7 +2130,8 @@ def test_a_stop_after_the_scheduler_saw_the_worker_exit_settles_nothing(monkeypa
     退出给（ADR 0034 机制二「终结函数与真值表」stop_reason 条：强制停止落到还没有结束的 worker 上）。先后由钩子固定：观察到退出之后
     的两种，钩在终结函数上，在那里触发这次中断、等它处置完（零宽限的停止已发出，或第一次中断已处置）再终结；强制停止在先的一种，
     worker 等到零宽限的停止之后才以 1 退出。reason_seen 是那一刻这个 job 的停止原因。终结之前的检查与读停止原因不在同一把锁里时，
-    检查之后到来的再次中断把已经自行退出的 worker 记成中止。起不起读线程结果相同。"""
+    检查之后到来的再次中断把已经自行退出的 worker 记成中止。处理到 scope_done 的两种，第一次中断在「已处理到 scope_done」的标志置上
+    之后才到（见 `scope_done_processed`）。起不起读线程结果相同。"""
     import gherkai_core.schedule as sch
 
     captured = {}
@@ -2101,7 +2142,7 @@ def test_a_stop_after_the_scheduler_saw_the_worker_exit_settles_nothing(monkeypa
         captured["w"] = self
 
     monkeypatch.setattr(sch._Worker, "__init__", spy)
-    a_done, first_handled, zero_stop = threading.Event(), threading.Event(), threading.Event()
+    a_done, first_handled, zero_stop = scope_done_processed(monkeypatch, "a"), threading.Event(), threading.Event()
     late = threading.Event()  # 钩子要求的那一次中断
     graces: list[float] = []
     reason: list[str] = []
@@ -2136,12 +2177,6 @@ def test_a_stop_after_the_scheduler_saw_the_worker_exit_settles_nothing(monkeypa
 
     monkeypatch.setattr(sch, "finalize_job", finalize_after_a_late_interrupt)
 
-    class _Sink(CollectSink):
-        def __call__(self, job, event) -> None:
-            super().__call__(job, event)
-            if isinstance(event, ScopeDone):
-                a_done.set()
-
     def interrupt() -> int:
         if case == "batch-abort-after-exit":
             return 1 if late.is_set() else 0
@@ -2156,7 +2191,7 @@ def test_a_stop_after_the_scheduler_saw_the_worker_exit_settles_nothing(monkeypa
         if level == 1:
             first_handled.set()
 
-    res = schedule(_rm([_job("a")]), lambda _name: _HandleEngine({"a": (_Handle(), gen)}), _Sink(),
+    res = schedule(_rm([_job("a")]), lambda _name: _HandleEngine({"a": (_Handle(), gen)}), CollectSink(),
                    opts=ScheduleOpts(max_concurrency=1, heartbeat_interval_s=heartbeat_s, grace_period_s=1.0, interrupt_poll_s=0.02,
                                      interrupt=interrupt, on_interrupt=on_interrupt))
     jr = res.results[0]
@@ -2171,7 +2206,7 @@ def test_a_forced_stop_during_the_check_before_finalizing_waits_until_the_stop_r
     scope_done，第一次中断之后自己以 1 退出；调度循环作这次检查、读截止时刻的那一刻（钩子挂在这次检查里）再次中断，钩子等到强制停止
     的请求已经登记，再至多等 0.5 秒零宽限的停止。强制停止要等检查与固定完成才能落定，钩子等不到它；那时停止原因已固定为 none，判定照退出
     给，零宽限的停止随后照发、发出时停止原因仍是 none。检查放在锁外、固定仍在锁里的实现，强制停止在两者之间落定中止，a 记成
-    aborted。起不起读线程结果相同。"""
+    aborted。第一次中断在「已处理到 scope_done」的标志置上之后才到（见 `scope_done_processed`）。起不起读线程结果相同。"""
     import gherkai_core.schedule as sch
 
     captured = {}
@@ -2192,7 +2227,8 @@ def test_a_forced_stop_during_the_check_before_finalizing_waits_until_the_stop_r
         finally:
             in_check.on = False
 
-    a_done, first_handled, late, zero_stop = (threading.Event() for _ in range(4))
+    a_done = scope_done_processed(monkeypatch, "a")
+    first_handled, late, zero_stop = (threading.Event() for _ in range(3))
     zero_stop_seen_in_check: list[bool] = []
 
     def past_cutoff(self):
@@ -2220,17 +2256,11 @@ def test_a_forced_stop_during_the_check_before_finalizing_waits_until_the_stop_r
         assert first_handled.wait(10.0)
         raise WorkerExitError(1, "worker 退出码 1")
 
-    class _Sink(CollectSink):
-        def __call__(self, job, event) -> None:
-            super().__call__(job, event)
-            if isinstance(event, ScopeDone):
-                a_done.set()
-
     def on_interrupt(level: int) -> None:
         if level == 1:
             first_handled.set()
 
-    res = schedule(_rm([_job("a")]), lambda _name: _HandleEngine({"a": (_Handle(), gen)}), _Sink(),
+    res = schedule(_rm([_job("a")]), lambda _name: _HandleEngine({"a": (_Handle(), gen)}), CollectSink(),
                    opts=ScheduleOpts(max_concurrency=1, heartbeat_interval_s=heartbeat_s, grace_period_s=1.0, interrupt_poll_s=0.02,
                                      interrupt=lambda: 2 if late.is_set() else (1 if a_done.is_set() else 0),
                                      on_interrupt=on_interrupt))

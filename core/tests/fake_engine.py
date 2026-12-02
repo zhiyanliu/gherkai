@@ -2,6 +2,7 @@
 
 直接在进程内吐预设的 ADR 0024 事件流，不 spawn 子进程、不连 AgentCore。
 支持：正常事件流、worker 崩（迭代中抛异常）、慢 worker（配合 fake clock 测超时）、记录 stop。
+另给检验调度循环先后的用例一个同步条件：调度循环已处理完某个 job 的 scope_done（`scope_done_processed`）。
 """
 from __future__ import annotations
 
@@ -156,3 +157,25 @@ class FakeResolver:
 
     def __call__(self, engine_name: str) -> FakeEngine:
         return self.engine
+
+
+def scope_done_processed(monkeypatch, scope_id: str) -> threading.Event:
+    """返回一个事件：调度循环处理完 scope_id 这个 job 的 scope_done、置上「已处理到 scope_done」的标志（`_Worker._scope_done_seen`）
+    时置位。检验「调度循环处理完 scope_done 之后」的行为的用例以它为同步条件，不从进度回调里发信号：进度回调在这一条处理完之前调用，
+    回调返回之后、标志置上之前到来的整批中止按 ADR 0034 机制二「终结函数与真值表」stop_reason 条落到这个 job 上，用例会在正确的行为上
+    失败。测试给这个标志加一层属性，读写的结果与原来相同，置上时另外置位返回的事件：标志先于事件置上，等到事件的一方此后作出的停止
+    决定都看得到它。内存假 Engine 与真子进程的用例都可以用。"""
+    import gherkai_core.schedule as sch
+
+    processed = threading.Event()
+
+    def get(self) -> bool:
+        return self.__dict__["_scope_done_seen_value"]
+
+    def set_(self, value: bool) -> None:
+        self.__dict__["_scope_done_seen_value"] = value
+        if value and self.job.scope_id == scope_id:
+            processed.set()
+
+    monkeypatch.setattr(sch._Worker, "_scope_done_seen", property(get, set_), raising=False)
+    return processed

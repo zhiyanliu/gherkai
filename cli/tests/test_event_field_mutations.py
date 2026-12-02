@@ -6,9 +6,9 @@
   分支），这几样还走完流水线。
 - 被接受的变异用例走完三种执行方式（前台、本机后台、云端）的全部流水线，直到命令行的机读输出：每一步都不抛错，机读输出是能按 UTF-8
   编码的标准 JSON，三种执行方式的终态（含各 job 的说明）、判定明细、CLI 的 status --json 与 explain --json、执行中的写按 JSON 的值
-  连同类型相同（`_event_mutations.disagreements`，来源各路不同的量只记有没有与类型），每一路的明细归属对得上；报告的 report_index
-  只在前台与本机后台之间比，存下的明细与 manifest 只核是标准 JSON。护栏发现解析接受而之后出错的取值时，补进那个字段的取值范围
-  （ADR 0024 同条），不在这里放宽。
+  连同类型相同（`_event_mutations.disagreements`，来源各路不同的量只记有没有与类型），每一路的明细归属对得上（status --json 的明细
+  标识是运行态点名的那一份、属于这个 job）；报告的 report_index 只在前台与本机后台之间比，存下的明细与 manifest 只核是标准 JSON。
+  护栏发现解析接受而之后出错的取值时，补进那个字段的取值范围（ADR 0024 同条），不在这里放宽。
 - 被拒的用例只核三样：是协议违约的类型、说明有界、说明里不出现令牌原文；措辞与核对次序归解析的单测（core/tests/test_wire.py）。
 被拒的事件行在三种执行方式下怎样收尾（事件流截断）不在这里核。
 
@@ -30,8 +30,8 @@ import pytest
 
 from _event_mutations import (A, ABSENT, ARN, B, BASES, DECLARED_RELATIONS, JOBS, TARGETS, TOKEN_URL, Cloud, LineEngine, Outcome, Runner,
                               accept_samples, base_lines, disagreements, encode, field_paths, generate_cases, legal_combinations,
-                              mutated_lines, nested, official_sequences, parse_changed, rejection_problems, run_foreground,
-                              run_local_detached, whole_line_cases, with_value)
+                              mutated_lines, nested, official_sequences, ownership_problems, parse_changed, rejection_problems,
+                              run_foreground, run_local_detached, whole_line_cases, with_value)
 from gherkai_core import wire
 from gherkai_core.adapters.event_log.recording import EventRecordingEngine
 from gherkai_core.adapters.event_log.sqlite import SqliteEventLog
@@ -270,16 +270,26 @@ def test_a_change_in_one_backend_only_is_reported(runner):
         assert [d.split("：")[0] for d in found] == [head], (edit.__name__, found)
 
 
-def _edited_cloud_heads(outcomes: dict, edit) -> list[str]:
-    """只改云端一路的结果（edit 收下云端的 Outcome 拷贝），比较报出的各句的句首。"""
+def _edited_cloud(outcomes: dict, edit) -> dict:
+    """三种执行方式的结果的拷贝，只改云端一路（edit 收下云端的 Outcome 拷贝）。"""
     changed = {name: copy.deepcopy(o) for name, o in outcomes.items()}
     edit(changed["云端"])
-    return [d.split("：")[0] for d in disagreements(changed)]
+    return changed
+
+
+def _edited_cloud_heads(outcomes: dict, edit) -> list[str]:
+    """只改云端一路的结果，比较报出的各句的句首。"""
+    return [d.split("：")[0] for d in disagreements(_edited_cloud(outcomes, edit))]
 
 
 def _explain_scope(o: Outcome, scope_id: str) -> dict:
     [scope] = [sc for sc in o.docs["explain --json"]["scopes"] if sc["scope_id"] == scope_id]
     return scope
+
+
+def _status_job(o: Outcome, scope_id: str) -> dict:
+    [job] = [j for j in o.docs["status --json"]["jobs"] if j["scope_id"] == scope_id]
+    return job
 
 
 @pytest.mark.parametrize("replacement", [True, 1.0], ids=["boolean", "float"])
@@ -305,18 +315,14 @@ def test_detail_ownership_and_the_run_id_in_one_backend_are_reported(runner):
     存下的标识（归属报），把 run_id 换成别的 run（三路比较报）；explain --json 的 run_id 同样。"""
     outcomes = _outcomes(runner, "main", {})
 
-    def status_job(o: Outcome, scope_id: str) -> dict:
-        [job] = [j for j in o.docs["status --json"]["jobs"] if j["scope_id"] == scope_id]
-        return job
-
     def drop_result_id(o: Outcome) -> None:
-        del status_job(o, A)["result_id"]
+        del _status_job(o, A)["result_id"]
 
     def result_id_of_b(o: Outcome) -> None:
-        status_job(o, A)["result_id"] = status_job(o, B)["result_id"]
+        _status_job(o, A)["result_id"] = _status_job(o, B)["result_id"]
 
     def unknown_result_id(o: Outcome) -> None:
-        status_job(o, A)["result_id"] = "0123456789abcdef"
+        _status_job(o, A)["result_id"] = "0123456789abcdef"
 
     def other_run_in_status(o: Outcome) -> None:
         o.docs["status --json"]["run_id"] = "guard-other"
@@ -329,6 +335,67 @@ def test_detail_ownership_and_the_run_id_in_one_backend_are_reported(runner):
     assert _edited_cloud_heads(outcomes, unknown_result_id) == ["明细归属不符"]
     assert _edited_cloud_heads(outcomes, other_run_in_status) == ["status --json 不同"]
     assert _edited_cloud_heads(outcomes, other_run_in_explain) == ["explain --json 不同"]
+
+
+def test_a_status_naming_another_detail_of_the_same_job_is_reported(runner):
+    """同一个 job 可以存下不止一份明细（判定存储按标识存取）：只在云端一路的结果里给 A 多记一份判定不同（passed）的明细，并把
+    status --json 里 A 的 result_id 换成那一份的标识。那一份属于 A、标识同是字符串，三路比较与只核归属都报不出；它不是运行态里 A
+    点名的那一份，归属报出。"""
+    outcomes = _outcomes(runner, "main", {})
+    assert outcomes["云端"].details[A]["status"] == "failed"
+    other_id = "0123456789abcdef"
+
+    def another_detail_of_a(o: Outcome) -> None:
+        o.stored.append(json.dumps({**o.details[A], "status": "passed"}, ensure_ascii=False).encode("utf-8"))
+        o.stored_details[other_id] = A
+        _status_job(o, A)["result_id"] = other_id
+
+    changed = _edited_cloud(outcomes, another_detail_of_a)
+    assert [d.split("：")[0] for d in disagreements(changed)] == ["明细归属不符"]
+    named = changed["云端"].state.jobs[A].result_id
+    assert ownership_problems(changed["云端"]) == [f"A 的 result_id {other_id!r} 不是这一路运行态点名的 {named!r}"]
+
+
+def test_unexpected_json_types_in_one_backend_are_reported_without_raising(runner):
+    """比较遇到意料之外的 JSON 类型时照常返回、报出那一处，不抛错。只改云端一路：status --json 里 A 的 result_id 换成空数组或空对象
+    （三路比较报出占位的类型不同，归属报出它不是字符串），artifacts 换成数组（比较表要它是对象：报出形态不合，原样留下的数组另使三路
+    比较报出不同）；另有几处同类的位置：jobs 换成对象、jobs 的一项换成字符串、判定明细的 scenarios 换成数（比较表里两条路径经过它，
+    只报一句）。"""
+    outcomes = _outcomes(runner, "main", {})
+
+    def result_id_as(value: object):
+        def edit(o: Outcome) -> None:
+            _status_job(o, A)["result_id"] = value
+        return edit
+
+    def artifacts_as_array(o: Outcome) -> None:
+        doc = o.docs["status --json"]
+        doc["artifacts"] = list(doc["artifacts"].values())
+
+    def jobs_as_object(o: Outcome) -> None:
+        doc = o.docs["status --json"]
+        doc["jobs"] = {job["scope_id"]: job for job in doc["jobs"]}
+
+    def job_as_text(o: Outcome) -> None:
+        o.docs["status --json"]["jobs"][0] = "A"
+
+    def detail_scenarios_as_number(o: Outcome) -> None:
+        o.details[A]["scenarios"] = 1
+
+    cases = (
+        (result_id_as([]), ["status --json 不同", "明细归属不符"], ["A 的 result_id 是数组，应为字符串或缺省"]),
+        (result_id_as({}), ["status --json 不同", "明细归属不符"], ["A 的 result_id 是对象，应为字符串或缺省"]),
+        (artifacts_as_array, ["status --json 形态不合：云端的 artifacts 是数组，应为对象", "status --json 不同"], []),
+        (jobs_as_object, ["status --json 不同", "明细归属不符"], ["status --json 的 jobs 是对象，应为数组"]),
+        (job_as_text, ["status --json 形态不合：云端的 jobs[0] 是字符串，应为对象", "status --json 不同", "明细归属不符"],
+         ["status --json 的 jobs[0] 是字符串，应为对象"]),
+        (detail_scenarios_as_number, ["判定明细形态不合：云端的 A 的 scenarios 是整数，应为数组或对象", "判定明细不同"], []),
+    )
+    for edit, want, ownership in cases:
+        changed = _edited_cloud(outcomes, edit)
+        found = disagreements(changed)
+        assert [d if "形态不合" in d else d.split("：")[0] for d in found] == want, (edit, found)
+        assert ownership_problems(changed["云端"]) == ownership, edit
 
 
 def test_a_volatile_value_keeps_its_presence_and_json_type(runner):

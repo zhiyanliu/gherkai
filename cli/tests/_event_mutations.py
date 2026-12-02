@@ -18,15 +18,17 @@
    每项写明它为什么各路不同）之外的差别都报出；表里的项换成只记有没有这个键与 JSON 类型的占位，不删键，只有某几种执行方式才有的
    一项（事件水位）另核只在那几种里出现、那几种之间按值比。run 标识与取自注入时钟的各个时刻按值比。报告的 report_index 只在前台
    与本机后台之间比；存下的判定明细与 manifest 的原始字节只核是标准 JSON、不跨路比，存下的写法各路不同而读回之后相同的报不出。三路
-   一致而共同出错的不在比较之内，明细归属例外：每一路各自核 status --json 里的 result_id 指向这一路为这个 job 存下的那份明细
-   （`ownership_problems`）。
+   一致而共同出错的不在比较之内，明细归属例外：每一路各自核 status --json 里的 result_id 等于这一路运行态里这个 job 点名的标识、
+   指向这一路为这个 job 存下的那份明细（`ownership_problems`）。比较遇到意料之外的 JSON 类型（例如该是对象的位置是数组）时报出
+   那个位置与实际的类型，不抛错。
 
 放在名字唯一的模块里（与 `_fake_worker.py` 同理）：`cli/tests` 没有 `__init__.py`，`conftest.py` 以顶层模块名载入。护栏放在 cli 的测试
 里，因为被接受的用例要走到命令行的机读输出（`run --json`、`status --json`、`explain --json`），core 的测试不能 import cli。
 
 - 字段从 `wire.EVENT_SPECS` 枚举（唯一的枚举源）：每种事件认识的键、对象与数组的子键、不透明对象、封闭集合的取值（`wire.OneOf`），
-  都由字段表给出，新增字段自动进用例；哪些键可以缺省同样只读字段表（`FieldSpec.required`）。字段关系是例外：预期按 ADR 的两处另行声明
-  （`DECLARED_RELATIONS`），字段表里的关系变了，预期不随之变。
+  都由字段表给出，新增字段自动进用例；哪些键可以缺省同样只读字段表（`FieldSpec.required`）。例外有两处，预期另行声明，字段表变了，
+  预期不随之变：字段关系按 ADR 的两处声明（`DECLARED_RELATIONS`）；errorType 的合法取值是已知的各类别与一个未知类别
+  （`ERROR_TYPE_VALUES`）。
 - 基准是两个 job 的 run（`BASES`）：设备 job A 走完整的事件序列，桌面 job B 在执行前被拒；各条基准事件是变异的落点（`TARGETS`）。
 - 取值（`VALUES`）是一组通用值，另加上下文取值（另一个 job 的标识、定义之外的 scenario 与 step）；基准里取值在 model 的封闭集合之内的
   路径，再并入全部 Literal 与枚举值。`Raw` 把 JSON 解析器才认得的数字写法与三个非 JSON 字面量原样拼进事件行。
@@ -686,16 +688,18 @@ REPRESENTATIVE: Mapping[object, object] = {
 }
 # 个别字段在代表取值之外另取的合法取值，按键名给：赞成数另取不过半的 1（总数为 3）
 EXTRA_VALUES: Mapping[str, tuple[object, ...]] = {"yes": (1,)}
-# errorType 的类别集保持开放（ADR 0024「字段语义」节 errorType 条）：已知的各类别（model 的 ErrorType）都取，再加一个未知的类别
+# errorType 的类别集保持开放（ADR 0024「字段语义」节 errorType 条）：已知的各类别（model 的 ErrorType）都取，再加一个未知的类别。
+# 取值在这里声明、按键名用于每种事件的 errorType，不看字段表里它的取值函数：字段表把它收紧成封闭集合时，预期不随之收缩
 UNKNOWN_CATEGORY = "brand_new_category"
+ERROR_TYPE_VALUES: tuple[str, ...] = (*get_args(ErrorType), UNKNOWN_CATEGORY)
 # 不透明对象（device、providerMinutes）的代表取值：键与类型不核，放一个字符串、一个数与一层嵌套
 OPAQUE_REPRESENTATIVE: Mapping[str, object] = {"name": "v", "count": 1, "items": [0.5, {"flag": True, "none": None}]}
 
 
 def legal_values(spec: wire.FieldSpec) -> tuple[object, ...]:
-    """一个字段的合法取值，分这几类：可缺的给出缺省的两种写法（删键 `ABSENT` 与 null）；封闭集合给出每个取值；errorType 给出每个已知
-    类别与一个未知类别；其余给出一个代表取值（`EXTRA_VALUES` 里点名的键另加几个）。对象由子表各子键的取值组合而成，数组给出空数组与只有一项的各种写法（那一项同样由子表
-    组合而成），不透明对象给出一个代表取值。"""
+    """一个字段的合法取值，分这几类：可缺的给出缺省的两种写法（删键 `ABSENT` 与 null）；errorType 给出 `ERROR_TYPE_VALUES`（判断排在
+    封闭集合之前，不看它的取值函数）；封闭集合给出每个取值；其余给出一个代表取值（`EXTRA_VALUES` 里点名的键另加几个）。对象由子表
+    各子键的取值组合而成，数组给出空数组与只有一项的各种写法（那一项同样由子表组合而成），不透明对象给出一个代表取值。"""
     out: list[object] = [] if spec.required else [ABSENT, None]
     if spec.shape == "object":
         out += _combinations(spec.fields)
@@ -703,10 +707,10 @@ def legal_values(spec: wire.FieldSpec) -> tuple[object, ...]:
         out += [[], *([item] for item in _combinations(spec.fields))]
     elif spec.shape == "opaque":
         out.append(copy.deepcopy(dict(OPAQUE_REPRESENTATIVE)))
+    elif spec.key == "errorType":
+        out += ERROR_TYPE_VALUES
     elif isinstance(spec.read, wire.OneOf):
         out += spec.read.choices
-    elif spec.key == "errorType":
-        out += [*get_args(ErrorType), UNKNOWN_CATEGORY]
     elif spec.read in REPRESENTATIVE:
         out += [REPRESENTATIVE[spec.read], *EXTRA_VALUES.get(spec.key, ())]
     else:
@@ -835,7 +839,7 @@ DOC_VOLATILE: Mapping[str, tuple[Volatile, ...]] = {
                                        "的序号相同，水位按值比", only=frozenset({"本机后台", "云端"})),
         Volatile(("artifacts", "*"), "产物落点是各后端自己的存放位置：本机两路的 run 目录在各自的根目录之下，云端是表与桶的地址"),
         Volatile(("jobs", "*", "result_id"), "明细标识在每次保存之前随机生成（`named_details.new_result_id`），"
-                                             "它指向的是不是这个 job 的那份明细另由 `ownership_problems` 在每一路各自核"),
+                                             "它是不是运行态点名的那一份、属不属于这个 job，另由 `ownership_problems` 在每一路各自核"),
     ),
     "explain --json": (Volatile(("scopes", "*", "scenarios", "*", "steps", "*", "duration_ms"), _DURATION_WHY),),
 }
@@ -856,14 +860,15 @@ def json_kind(value: object) -> str:
     raise TypeError(f"不是 JSON 的值：{type(value).__name__}")
 
 
-def masked(doc: object, entries: Sequence[Volatile], mode: str) -> tuple[object, list[str]]:
-    """文档的一份拷贝，entries 各位置上已有的值换成只记 JSON 类型的占位，键不删；另给出按 `only` 核出的问题（不该有这个键的执行方式
-    有它，或该有的没有）。带 `only` 的项有没有随执行方式不同，从拷贝里拿掉，它的取值只在 `only` 的几种执行方式之间按值比（见
-    `_only_values`）。"""
+def masked(doc: object, entries: Sequence[Volatile], mode: str) -> tuple[object, list[str], list[str]]:
+    """文档的一份拷贝，entries 各位置上已有的值换成只记 JSON 类型的占位，键不删；另给出两组问题：按 `only` 核出的（不该有这个键的
+    执行方式有它，或该有的没有），与沿路径往下走时形态不合的位置（`_locations`，那一支不换占位，原样留在拷贝里参与比较）。带 `only`
+    的项有没有随执行方式不同，从拷贝里拿掉，它的取值只在 `only` 的几种执行方式之间按值比（见 `_only_values`）。"""
     out = copy.deepcopy(doc)
     problems: list[str] = []
+    shape: list[str] = []
     for entry in entries:
-        for holder, key in _locations(out, entry.path):
+        for holder, key in _locations(out, entry.path, shape):
             present = key in holder
             if entry.only is not None:
                 if present != (mode in entry.only):
@@ -872,31 +877,42 @@ def masked(doc: object, entries: Sequence[Volatile], mode: str) -> tuple[object,
                 holder.pop(key, None)
             elif present:
                 holder[key] = f"<{json_kind(holder[key])}>"
-    return out, problems
+    return out, problems, list(dict.fromkeys(shape))
 
 
 def _only_values(doc: object, entry: Volatile) -> list[list]:
-    """带 `only` 的一项在文档里各位置上的 [有没有这个键, 取值]（没有这个键的取值记为 null），按次序排成一列，按值比。"""
-    return [[key in holder, holder.get(key)] for holder, key in _locations(doc, entry.path)]
+    """带 `only` 的一项在文档里各位置上的 [有没有这个键, 取值]（没有这个键的取值记为 null），按次序排成一列，按值比。形态不合的位置
+    由 `masked` 报，这里不另报。"""
+    return [[key in holder, holder.get(key)] for holder, key in _locations(doc, entry.path, [])]
 
 
-def _locations(node: object, path: tuple[str, ...]) -> Iterator[tuple[dict, str]]:
+def _locations(node: object, path: tuple[str, ...], shape: list[str], at: tuple = ()) -> Iterator[tuple[dict, str]]:
     """路径的最后一个键所在的各个对象，与那个键（键本身可以不在对象里）；"*" 展开成数组的每一项或对象的每一个值。路径末尾的 "*" 只
-    用于对象（它的每一个键）。"""
+    用于对象（它的每一个键）。沿路径往下走时遇到的值不是这一步要的容器（键要对象，中间的 "*" 要数组或对象，末尾的 "*" 要对象）时，
+    把那个位置（`at` 是从文档顶层走到这里的键与下标）与它实际的 JSON 类型记进 shape，那一支不再往下走、不抛错；键不在对象里不算。"""
     head, rest = path[0], path[1:]
     if head == "*" and not rest:
-        if isinstance(node, list):
-            raise AssertionError(f"比较表里的路径不以数组的项结尾：{path}")
         if isinstance(node, dict):
             yield from ((node, key) for key in list(node))
+        else:
+            shape.append(_shape_problem(at, node, "对象"))
     elif head == "*":
-        for item in node if isinstance(node, list) else list(node.values()) if isinstance(node, dict) else []:
-            yield from _locations(item, rest)
+        if isinstance(node, (list, dict)):
+            for k, item in list(enumerate(node) if isinstance(node, list) else node.items()):
+                yield from _locations(item, rest, shape, (*at, k))
+        else:
+            shape.append(_shape_problem(at, node, "数组或对象"))
     elif isinstance(node, dict):
         if not rest:
             yield node, head
         elif head in node:
-            yield from _locations(node[head], rest)
+            yield from _locations(node[head], rest, shape, (*at, head))
+    else:
+        shape.append(_shape_problem(at, node, "对象"))
+
+
+def _shape_problem(at: tuple, value: object, want: str) -> str:
+    return f"{_path_text(at) or '整份'} 是{json_kind(value)}，应为{want}"
 
 
 def first_difference(a: object, b: object, path: str = "") -> str | None:
@@ -1301,24 +1317,47 @@ class Runner:
 
 
 def ownership_problems(outcome: Outcome) -> list[str]:
-    """明细归属（一路之内核，不跨路比）：这一路 status --json 里一个 job 的 result_id 是这一路为它存下、读回的那份明细的标识。没有
-    点名明细的 job 不带这个键（运行态的序列化在取值为空时不写它，`serialize.run_state_to_dict`），这一路也就没有为它存下明细；带的，这一路
-    存下了以它为标识的明细，读回的那一份属于这个 job。生产的读端按这个键决定这个 job 有没有被点名的明细、取哪一份
-    （`named_details.load_named_details`）。"""
+    """明细归属（一路之内核，不跨路比）：这一路 status --json 里一个 job 的 result_id 是这一路为它存下、读回的那份明细的标识，并且
+    等于这一路运行态里这个 job 点名的标识（`JobState.result_id`；同一个 job 可以存下不止一份明细，只核归属查不出指向没有被点名的那一份）。
+    没有点名明细的 job 不带这个键（运行态的序列化在取值为空时不写它，`serialize.run_state_to_dict`），这一路也就没有为它存下明细；
+    带的，这一路存下了以它为标识的明细，读回的那一份属于这个 job。生产的读端按这个键决定这个 job 有没有被点名的明细、取哪一份
+    （`named_details.load_named_details`）。一个 job 至多报一句，按上面的次序报第一处不符；文档的形态不合（整份不是对象、jobs 不是
+    数组、一项不是对象、scope_id 不是字符串、result_id 既不缺省也不是字符串）同样报一句，写明位置与实际的 JSON 类型，不抛错。"""
+    doc = outcome.docs["status --json"]
+    if not isinstance(doc, dict):
+        return [f"status --json 的整份是{json_kind(doc)}，应为对象"]
+    if not isinstance(doc.get("jobs"), list):
+        return [f"status --json 的 jobs {_found(doc, 'jobs')}，应为数组"]
+    named = {sid: js.result_id for sid, js in outcome.state.jobs.items()}
     stored_for: dict[str | None, list[str]] = {}
     for result_id, scope_id in outcome.stored_details.items():
         stored_for.setdefault(scope_id, []).append(result_id)
     problems: list[str] = []
-    for job in outcome.docs["status --json"]["jobs"]:
+    for i, job in enumerate(doc["jobs"]):
+        if not isinstance(job, dict):
+            problems.append(f"status --json 的 jobs[{i}] 是{json_kind(job)}，应为对象")
+            continue
         scope_id, result_id = job.get("scope_id"), job.get("result_id")
-        if result_id is None:
-            if stored_for.get(scope_id):
-                problems.append(f"{scope_id} 没有 result_id，这一路却为它存下了明细 {sorted(stored_for[scope_id])}")
-        elif result_id not in outcome.stored_details:
+        if not isinstance(scope_id, str):
+            problems.append(f"status --json 的 jobs[{i}].scope_id {_found(job, 'scope_id')}，应为字符串")
+        elif scope_id not in named:
+            problems.append(f"status --json 的 jobs[{i}].scope_id {scope_id!r} 不是这一路运行态里的 job")
+        elif result_id is not None and not isinstance(result_id, str):
+            problems.append(f"{scope_id} 的 result_id 是{json_kind(result_id)}，应为字符串或缺省")
+        elif result_id is None and stored_for.get(scope_id):
+            problems.append(f"{scope_id} 没有 result_id，这一路却为它存下了明细 {sorted(stored_for[scope_id])}")
+        elif result_id is not None and result_id not in outcome.stored_details:
             problems.append(f"{scope_id} 的 result_id {result_id!r} 之下没有存下的明细")
-        elif outcome.stored_details[result_id] != scope_id:
+        elif result_id is not None and outcome.stored_details[result_id] != scope_id:
             problems.append(f"{scope_id} 的 result_id {result_id!r} 读回的明细属于 {outcome.stored_details[result_id]}")
+        elif result_id != named[scope_id]:
+            problems.append(f"{scope_id} 的 result_id {result_id!r} 不是这一路运行态点名的 {named[scope_id]!r}")
     return problems
+
+
+def _found(holder: dict, key: str) -> str:
+    """一个键在对象里的情形：「缺失」，或「是」加它的 JSON 类型。"""
+    return "缺失" if key not in holder else f"是{json_kind(holder[key])}"
 
 
 def disagreements(outcomes: Mapping[str, Outcome], jobs: Sequence[Job] = JOBS) -> list[str]:
@@ -1327,8 +1366,10 @@ def disagreements(outcomes: Mapping[str, Outcome], jobs: Sequence[Job] = JOBS) -
     - 终态：每个 job 的 (status, session_id) 与说明，run 级的 (status, message)；从各自的判定存储读回的明细（DETAIL_VOLATILE 上的
       时长换成占位，不透明对象里的内容全部参与比较）；
     - CLI 的 status --json、explain --json（DOC_VOLATILE 上的产物落点、明细标识与时长换成占位，有没有这个键、取值的 JSON 类型照样比；
-      只有某几种执行方式才有的事件水位另核有没有，有它的几种之间按值比；起止时刻、期限、认领时刻与 run 标识按值比）；
-    - 明细归属：每一路各自核 status --json 里各 job 的 result_id 指向这一路为这个 job 存下的那份明细（`ownership_problems`）；
+      只有某几种执行方式才有的事件水位另核有没有，有它的几种之间按值比；起止时刻、期限、认领时刻与 run 标识按值比）；判定明细与
+      这两份文档沿比较表的路径往下走时遇到形态不合的值（`_locations`），各报一句，写明位置与实际的 JSON 类型；
+    - 明细归属：每一路各自核 status --json 里各 job 的 result_id 等于这一路运行态点名的标识、指向这一路为这个 job 存下的那份明细
+      （`ownership_problems`）；
     - 报告的 report_index 只在前台与本机后台之间比：云端的链接按 ADR 0027「href 相对化」节等于引用本身，本机按 run 目录相对化，
       两者按设计不同；
     - 执行中的写：前台每次执行中的写之后各 job 的 (status, session_id)，与本机后台、云端的读端记录截到同一位置、以同一基线投影的结果；
@@ -1336,13 +1377,20 @@ def disagreements(outcomes: Mapping[str, Outcome], jobs: Sequence[Job] = JOBS) -
     out: list[str] = []
     f, l = outcomes["前台"], outcomes["本机后台"]
     out += _differences("终态不同", {name: terminal_view(o.state) for name, o in outcomes.items()})
-    out += _differences("判定明细不同", {name: {sid: masked(d, DETAIL_VOLATILE, name)[0] for sid, d in o.details.items()}
-                                     for name, o in outcomes.items()})
+    details: dict[str, dict[str, object]] = {}
+    for name, o in outcomes.items():
+        details[name] = {}
+        for sid, d in o.details.items():
+            details[name][sid], problems, shape = masked(d, DETAIL_VOLATILE, name)
+            out += [f"判定明细不合执行方式：{name}的 {sid} 的 {p}" for p in problems]
+            out += [f"判定明细形态不合：{name}的 {sid} 的 {p}" for p in shape]
+    out += _differences("判定明细不同", details)
     for doc, entries in DOC_VOLATILE.items():
         seen: dict[str, object] = {}
         for name, o in outcomes.items():
-            seen[name], problems = masked(o.docs[doc], entries, name)
+            seen[name], problems, shape = masked(o.docs[doc], entries, name)
             out += [f"{doc} 不合执行方式：{name}的 {p}" for p in problems]
+            out += [f"{doc} 形态不合：{name}的 {p}" for p in shape]
         out += _differences(f"{doc} 不同", seen)
         for entry in entries:
             if entry.only is not None:

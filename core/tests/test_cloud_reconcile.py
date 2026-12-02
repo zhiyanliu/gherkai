@@ -431,58 +431,64 @@ class _Tracked(dict):
 
 
 class _LazyPagesClient:
-    """按需生成各页的低层 client 替身，自己不留生成过的条目：scope a 有 `pages` 页 worker 条目，每页 `per_page` 条、每条带一项读端不用的
-    大属性（`zz`），`bad_first` 时第一条的 body 是二进制（读端在那一条截断），退出记录在最后一页；scope b 是一组正常的事件加退出记录。
-    每次查询记下参数（`calls`），并记下这一刻之前生成的 a 的原始条目与额外属性还有几个仍被引用（`alive_at_query`）。"""
+    """按需生成各页的低层 client 替身，自己不留生成过的条目：`scopes` 按 scope 给出页数与第一条是否截断。页数为 0 的 scope 没有任何
+    条目；其余 scope 每页 `per_page` 条 worker 条目、每条带一项读端不用的大属性（`zz`，`pad` 个字符），第一条截断时它的 body 是二进制
+    （读端在那一条截断），退出记录在最后一页。每次查询记下参数（`calls`），并记下这一刻之前生成的原始条目（连同额外属性）有哪些仍被
+    引用（`alive_at_query`，每次查询一个集合，元素是条目所在的 scope 与序号，退出记录的序号为 None）。"""
 
-    def __init__(self, pages: int, *, bad_first: bool, per_page: int = 20, pad: int = 2000):
-        self.pages, self.bad_first, self.per_page, self.pad = pages, bad_first, per_page, pad
+    def __init__(self, scopes: dict[str, tuple[int, bool]], *, per_page: int = 20, pad: int = 2000):
+        self.scopes, self.per_page, self.pad = scopes, per_page, pad
         self.calls: list[dict] = []
-        self.refs: list[weakref.ref] = []
-        self.alive_at_query: list[int] = []
+        self.refs: list[tuple[str, int | None, weakref.ref]] = []
+        self.alive_at_query: list[set[tuple[str, int | None]]] = []
 
-    def alive(self) -> int:
-        return sum(ref() is not None for ref in self.refs)
+    def alive(self) -> set[tuple[str, int | None]]:
+        return {(scope_id, seq) for scope_id, seq, ref in self.refs if ref() is not None}
+
+    def _track(self, scope_id: str, seq: int | None, *objs: _Tracked) -> None:
+        self.refs += [(scope_id, seq, weakref.ref(obj)) for obj in objs]
 
     def query(self, **kw):
         self.calls.append(kw)
         self.alive_at_query.append(self.alive())
         pk = kw["ExpressionAttributeValues"][":pk"]["S"]
-        exit_item = {"pk": {"S": pk}, "seq": {"N": str(EXIT_SK)}, "item_type": {"S": "exit"}, "exit_code": {"N": "0"}}
-        if pk == events_pk("run-1", "b"):
-            bodies = ['{"type":"scope_started","scopeId":"b"}', _step_body(0), '{"type":"scope_done","scopeId":"b"}']
-            return {"Items": [{"pk": {"S": pk}, **_raw_item(str(i), body)} for i, body in enumerate(bodies, start=1)] + [exit_item]}
+        scope_id = next(sid for sid in self.scopes if events_pk("run-1", sid) == pk)
+        pages, bad_first = self.scopes[scope_id]
+        if pages == 0:
+            return {"Items": []}
         start = kw.get("ExclusiveStartKey")
         index = 0 if start is None else int(start["seq"]["N"]) // self.per_page
         items = []
         for seq in range(index * self.per_page + 1, (index + 1) * self.per_page + 1):
             extra = _Tracked(S=f"{seq:0{self.pad}d}")
             item = _Tracked(pk={"S": pk}, **_raw_item(str(seq), _step_body(seq)), zz=extra)
-            if seq == 1 and self.bad_first:
+            if seq == 1 and bad_first:
                 item["body"] = {"B": b"\x00\xff"}
-            self.refs += [weakref.ref(item), weakref.ref(extra)]
+            self._track(scope_id, seq, item, extra)
             items.append(item)
-        if index + 1 < self.pages:
+        if index + 1 < pages:
             return {"Items": items, "LastEvaluatedKey": {"pk": {"S": pk}, "seq": {"N": str((index + 1) * self.per_page)}}}
+        exit_item = _Tracked(pk={"S": pk}, seq={"N": str(EXIT_SK)}, item_type={"S": "exit"}, exit_code={"N": "0"})
+        self._track(scope_id, None, exit_item)
         return {"Items": items + [exit_item]}
 
 
 def test_a_long_scope_is_decoded_page_by_page_and_its_raw_entries_are_not_kept():
     """读一个 scope 占用的内存以交出的记录加一页原始条目为界（`DdbEventLog` 模块头「逐页解码」段）：scope a 有 30 页条目、每条带一项
-    读端不用的大属性，取下一页时之前各页的原始条目至多还引用着一条（连同它的额外属性是两个对象），读完之后一条不留。a 在第一条就截断时
-    同样如此，占用与截断之后还有多少页无关，同一次读取照常交出 b；截断之后照旧翻完余下的页、认出最后一页上的退出记录，发出的查询与没有
-    截断时逐项相同（逐页、强一致、续上一页的键）。先攒齐全部页再截断时，取第 30 页时还引用着前 29 页的全部原始条目。"""
+    读端不用的大属性，每一次查询之前，此前各页的原始条目与额外属性都已不被引用，读完之后一条不留。a 在第一条就截断时同样如此，占用与
+    截断之后还有多少页无关，同一次读取照常交出 b；截断之后照旧翻完余下的页、认出最后一页上的退出记录，发出的查询与没有截断时逐项相同
+    （逐页、强一致、续上一页的键）。先攒齐全部页再截断时，取第 30 页时还引用着前 29 页的全部原始条目。"""
     pages, per_page = 30, 20
     outcomes = {}
     for bad_first in (True, False):
-        client = _LazyPagesClient(pages, bad_first=bad_first, per_page=per_page)
+        client = _LazyPagesClient({"a": (pages, bad_first), "b": (1, False)}, per_page=per_page)
         recs = DdbEventLog(client, _EVENTS_TABLE, "run-1", ["a", "b"]).records()
-        assert max(client.alive_at_query) <= 2, (bad_first, client.alive_at_query)
-        assert client.alive() == 0
+        assert client.alive_at_query == [set()] * len(client.calls), (bad_first, client.alive_at_query)
+        assert client.alive() == set()
         outcomes[bad_first] = recs, client.calls
     truncated, truncated_calls = outcomes[True]
-    assert [(r.scope_id, r.kind, r.seq) for r in truncated] == [
-        ("a", "truncated", 1), ("a", "exit", None), ("b", "event", 1), ("b", "event", 2), ("b", "event", 3), ("b", "exit", None)]
+    assert [(r.scope_id, r.kind, r.seq) for r in truncated] == [("a", "truncated", 1), ("a", "exit", None)] + [
+        ("b", "event", s) for s in range(1, per_page + 1)] + [("b", "exit", None)]
     assert truncated[0].reason == f"worker 异常：{_BODY_RULE}，实际类型为 B"
     clean, clean_calls = outcomes[False]
     a = [r for r in clean if r.scope_id == "a"]
@@ -493,6 +499,26 @@ def test_a_long_scope_is_decoded_page_by_page_and_its_raw_entries_are_not_kept()
     assert [kw.get("ExclusiveStartKey") for kw in calls_a] == [None] + [
         {"pk": {"S": pk_a}, "seq": {"N": str(i * per_page)}} for i in range(1, pages)]
     assert all(kw["ConsistentRead"] is True for kw in truncated_calls)
+
+
+def test_raw_entries_already_read_are_released_before_the_next_page_and_the_next_scope():
+    """一页的上界跨页、跨 scope 同样成立（`DdbEventLog` 模块头「逐页解码」段）：a 在第一条截断、b 正常，两个 scope 各三页、每条带一项
+    320 KiB 的额外属性，c 没有任何条目。取 b 的第二页时，a 的条目与 b 第一页的条目都已不被引用；读到 c 时，前两个 scope 的条目都已不被
+    引用。逐页查询、逐条交出条目的生成器，逐条解码的截断函数，以及截断之后翻完余下的页的循环，这三处的循环任何一处在取下一条之前还
+    引用着上一条，上一页或上一个 scope 的最后一条（连同额外属性）就会留到下一次查询之后。"""
+    per_page = 3
+    client = _LazyPagesClient({"a": (3, True), "b": (3, False), "c": (0, False)}, per_page=per_page, pad=320 * 1024)
+    recs = DdbEventLog(client, _EVENTS_TABLE, "run-1", ["a", "b", "c"]).records()
+    assert [(r.scope_id, r.kind, r.seq) for r in recs] == [("a", "truncated", 1), ("a", "exit", None)] + [
+        ("b", "event", s) for s in range(1, 3 * per_page + 1)] + [("b", "exit", None)]
+    pk_b, pk_c = events_pk("run-1", "b"), events_pk("run-1", "c")
+    queries = [(kw["ExpressionAttributeValues"][":pk"]["S"], kw.get("ExclusiveStartKey")) for kw in client.calls]
+    b_second_page = queries.index((pk_b, {"pk": {"S": pk_b}, "seq": {"N": str(per_page)}}))
+    c_first_page = queries.index((pk_c, None))
+    assert client.alive_at_query[b_second_page] == set()
+    assert client.alive_at_query[c_first_page] == set()
+    assert client.alive_at_query == [set()] * len(client.calls), client.alive_at_query
+    assert client.alive() == set()
 
 
 def test_rereading_the_same_entries_gives_the_same_records(events_table):
