@@ -45,7 +45,7 @@ def _write_feature(tmp_path: Path) -> Path:
 
 
 # ---- fake boto3 句柄：记录关键调用，不连真 AWS ----
-# 云端 status / explain 读运行态之前先读 META 顶层的结构版本（ADR 0037 决策 7）：假 table 对 META 键给本版本的头
+# 云端 status / explain 读运行态之前先读 META 顶层的 run 记录格式版本（ADR 0037 决策 7）：假 table 对 META 键给本格式的头
 _META_HEADER = {"Item": {"run_id": "r1", "item_type": "META", "schema_version": 2, "cli_version": "1.5.0"}}
 
 

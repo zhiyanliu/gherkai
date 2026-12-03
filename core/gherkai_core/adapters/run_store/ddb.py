@@ -54,14 +54,21 @@ from gherkai_core.run_status import CommitOutcome, RunEnding, check_new_run, che
 from gherkai_core.serialize import (
     JOB_STATE_KEYS,
     RUN_RECORD_FORMAT_VERSION,
+    UNFINISHED_STATUS_VALUES,
     UNREADABLE_RECORD_ERRORS,
+    WRITE_SEQ_KEY,
+    CommonPartUnreadable,
+    common_run_status,
     definition_from_json,
     definition_schema_version,
+    listed_status,
     listing_deadline,
-    require_listing_header,
-    require_listing_state,
+    listing_header,
+    listing_row,
     run_meta_from_dict,
     run_meta_to_dict,
+    state_integer,
+    write_seq_of,
 )
 
 # 排序键字段名（区分同一 run 的 definition/运行态 item，见决定六）——用 item_type 不用缩写 sk
@@ -104,8 +111,8 @@ def _run_status_assignment(status: Status) -> tuple[str, dict, dict]:
 
 
 # STATE item 顶层属性：写入序号（ADR 0030 决定六「STATE item 带写入序号」条、ADR 0034 机制三②）。只在 DDB 一侧有，不进 RunState：
-# 本机的写在文件锁内读改写，不需要它。
-_WRITE_SEQ_ATTR = "write_seq"
+# 本机的写在文件锁内读改写，不需要它。属性名 `serialize.WRITE_SEQ_KEY` 与读法 `serialize.write_seq_of` 在 core 的公共部分那一处（它属
+# 云端的公共部分），这里只写它。
 
 
 def _write_seq_increment() -> tuple[str, dict, dict]:
@@ -117,24 +124,7 @@ def _write_seq_increment() -> tuple[str, dict, dict]:
     内容而不加一的写若落在整体替换的读与写之间，就会被那次整体替换盖掉；不改变这些内容的写若也加一，只会把以序号为条件的写挤去重读
     （ADR 0034 机制三②与「逐 job 写：内容不变不写，注定不成立的不发」段）。缺属性按 0 起算（`if_not_exists`，同认领计数）。返回
     （片段, ExpressionAttributeNames, ExpressionAttributeValues），占位名 `#ws`、占位值 `:ws0` / `:ws1` 不与各调用方重名。"""
-    return ("#ws = if_not_exists(#ws, :ws0) + :ws1", {"#ws": _WRITE_SEQ_ATTR}, {":ws0": 0, ":ws1": 1})
-
-
-# 运行态公共部分里状态的取值（ADR 0037 决策 7「运行态的公共部分」：七个取值固定，pending 与 running 表示未结束）。结束写的 error
-# 变体按它们读 STATE，不经 Status 与本格式的模型。
-_STATUS_VALUES = frozenset(s.value for s in Status)
-_OPEN_STATUS_VALUES = frozenset({Status.PENDING.value, Status.RUNNING.value})
-
-
-def _is_integral_number(value) -> bool:
-    """value 是不是整数值的数（DynamoDB 的数值读回为 Decimal；bool 不算）。"""
-    from decimal import Decimal
-
-    if isinstance(value, bool):
-        return False
-    if isinstance(value, int):
-        return True
-    return isinstance(value, Decimal) and value.is_finite() and value == value.to_integral_value()
+    return ("#ws = if_not_exists(#ws, :ws0) + :ws1", {"#ws": WRITE_SEQ_KEY}, {":ws0": 0, ":ws1": 1})
 
 
 # 整体替换 jobs 的三个写入口条件不成立时重读再算（ADR 0034 机制三②）：每次条件不成立都说明读与写之间有别的写落下。至多重试
@@ -159,10 +149,10 @@ class RunStateWriteContended(RuntimeError):
 
 
 class RunStateUnreadable(ValueError):
-    """读到的 STATE 读不出：运行态的公共部分（ADR 0037 决策 7「运行态的公共部分」）不合约定的形态——闸的第一步
-    （`read_state_common`）与结束写的 error 变体（`end_run_as_error`）读到的 run 级状态、jobs 的形态、各条目的状态或写入序号不合，
-    或另两个整体替换 jobs 的写入口读到的写入序号不是整数（见 `_seen_write_seq`）；或闸的第二步按本格式读其余部分读不出
-    （`state_from_common`）。抛出它的写入口这次没有写，运行态不变。
+    """读到的 STATE 读不出：闸的第一步（`read_state_common`）与结束写的 error 变体（`end_run_as_error`）读到的运行态公共部分读不出
+    （`serialize.common_run_status`：run 级状态读不出，或 run 未结束而 jobs 的形态、各条目的状态或写入序号不合），或另两个整体替换
+    jobs 的写入口读到的写入序号不是整数（见 `_seen_write_seq`）；或闸的第二步按本格式读其余部分读不出（`state_from_common`）。抛出
+    它的写入口这次没有写，运行态不变。
 
     云端后端各入口共用的闸按「运行态读不出」处理它（ADR 0054 决策九「落实时，后端各入口先过同一道闸」第一步与第二步末项：只记
     日志、不写、不推进、不清扫），不按读写失败处理。它是 ValueError 的子类，落在 `serialize.UNREADABLE_RECORD_ERRORS` 的「读到了内容而解析不了」
@@ -180,10 +170,11 @@ class RunStateUnreadable(ValueError):
 _BATCH_GET_MAX_KEYS = 100
 _BATCH_GET_MAX_RETRIES = 5
 _BATCH_GET_BACKOFF_S = 0.05
-# 读回只取运行态、detached 标记、头部与运行期限要用的属性：META 的 meta_json 带额外请求头与会话预热地址，清单用不到，不随清单传回；
-# worker_task_def_arns 只服务清理的引用检查。投影只减少传回的数据，读量仍按整个 item 计。
+# 读回只取运行态、detached 标记、头部与运行期限要用的属性（写入序号在内：公共部分的解析对未结束的 run 核它的形态，与闸同一套判据）：
+# META 的 meta_json 带额外请求头与会话预热地址，清单用不到，不随清单传回；worker_task_def_arns 只服务清理的引用检查。投影只减少传回的
+# 数据，读量仍按整个 item 计。
 _LISTING_ATTRS = ("run_id", _ITEM_TYPE_ATTR, "status", "started_at", "ended_at", "high_water_mark", "message", "claim_count",
-                  "jobs", "detached", "schema_version", "cli_version", "deadline_at")
+                  "jobs", "detached", WRITE_SEQ_KEY, "schema_version", "cli_version", "deadline_at")
 
 
 class RunListingIncomplete(RuntimeError):
@@ -292,17 +283,17 @@ def _run_state_from_item(item: dict) -> RunState:
         sid: _job_state_from_item(sid, m)
         for sid, m in item["jobs"].items()
     }
-    hwm = item.get("high_water_mark")
     return RunState(
         run_id=item["run_id"],
         status=Status(item["status"]),
         jobs=jobs,
         started_at=item.get("started_at"),
         ended_at=item.get("ended_at"),
-        # DDB Number → int（boto3 resource 层给 Decimal）；缺键 → None（还没有过投影写）
-        high_water_mark=int(hwm) if hwm is not None else None,
+        # 两个数值属性读回是 Decimal，与本机同一处读法转成 int（`serialize.state_integer`）：高水位缺属性为 None（还没有过投影写），
+        # 认领计数缺属性读作 0
+        high_water_mark=state_integer(item, "high_water_mark", missing=None),
         message=item.get("message"),
-        claim_count=int(item.get("claim_count", 0)),  # Decimal → int；缺属性读作 0（同 serialize 的读端）
+        claim_count=state_integer(item, "claim_count", missing=0),
     )
 
 
@@ -336,9 +327,9 @@ def _header_from_item(item: dict) -> tuple[int, str | None]:
 
 
 def _listed_from_live(row: RunListing, live: Sequence[Status]) -> bool:
-    """经 `live` 分组找到的行是否列出（ADR 0041 决策七「云端实现」）：非终态的 run 属于哪个所请求的状态只由读回的状态判定，
-    读回为未被请求的非终态的不列出；读回已到终态的与无法读取的照常列出、不复筛。"""
-    return row.state is None or row.state.status in TERMINAL_STATUSES or row.state.status in live
+    """经 `live` 分组找到的行是否列出（ADR 0041 决策七「云端实现」「本机与云端的不对称」）：按读回的 run 级状态（`RunListing.status`）
+    判定，显示不了的行同样按它：读回为未被请求的非终态的不列出；读回已到终态的与 run 级状态读不出的照常列出、不复筛。"""
+    return row.status is None or row.status in TERMINAL_STATUSES or row.status in live
 
 
 # ---- 云端后端各入口共用的闸用到的两种读的结果（ADR 0054 决策九「落实时，后端各入口先过同一道闸」）。只在 DDB adapter 上 ----
@@ -348,17 +339,17 @@ class StateCommonPart:
     """强一致读到的 STATE 条目按运行态的公共部分解读的结果（`DynamoDBRunStore.read_state_common`，闸的第一步；公共部分的形态见 ADR
     0037 决策 7「运行态的公共部分」）。
 
-    status 是 run 级状态的取值，已核过是七个状态值之一；item 是读到的整个条目，按本格式读其余部分时用
+    status 是公共部分解析读出的 run 级状态（`serialize.common_run_status`）；item 是读到的整个条目，按本格式读其余部分时用
     （`DynamoDBRunStore.state_from_common`），不再读一次。"""
 
     run_id: str
-    status: str
+    status: Status
     item: dict = field(repr=False, compare=False)
 
     @property
     def ended(self) -> bool:
         """run 是否已结束：只看 run 级状态（ADR 0037 决策 7：读方判断 run 是否结束只看 run 级 `status`，状态分组只供索引查询）。"""
-        return self.status not in _OPEN_STATUS_VALUES
+        return self.status in TERMINAL_STATUSES
 
 
 @dataclass(frozen=True)
@@ -503,7 +494,7 @@ class DynamoDBRunStore:
             **({_WORKER_TASK_DEF_ARNS_ATTR: sorted(set(meta.worker_task_defs.values()))}
                if meta.worker_task_defs else {}),
             **_state_scalars(initial_state),
-            _WRITE_SEQ_ATTR: 0,  # 之后改变了 jobs 或 run 状态的 update_item 加一（见 `_write_seq_increment`）
+            WRITE_SEQ_KEY: 0,  # 之后改变了 jobs 或 run 状态的 update_item 加一（见 `_write_seq_increment`）
             "jobs": {sid: _job_state_to_item(js) for sid, js in initial_state.jobs.items()},
         }
 
@@ -768,9 +759,11 @@ class DynamoDBRunStore:
         成为终态。只由云端推进器调用：运行定义不可用、或 run 由别的格式写出时（原因取 `run_status` 里的那几句之一）。
 
         不按本格式的模型解读运行态，也不经 `run_status.ending_applied`：同格式与别的格式写出的 run 都由它结束，所以只读公共部分（run
-        级 status、jobs 各条目的 status）与写入序号，读到的条目原样复制，只改未结束的条目。每一轮的步骤：
+        级 status、jobs 各条目的 status）与写入序号，判据与闸的第一步同一处（`serialize.common_run_status`）；写的是读到的原始条目，
+        不是解析出的视图：条目原样复制，只改未结束的条目。每一轮的步骤：
         1. 强一致读整个 STATE。不存在即返回 False。公共部分读不出即抛 `RunStateUnreadable`、不写（缺状态分组不算读不出，ADR 0030
-           决定六「runs 表只有一个 GSI」条）。run 已结束即返回 False、不写：记录保持先使 run 成为终态的那一方的结果。
+           决定六「runs 表只有一个 GSI」条）。run 已结束即返回 False、不写：记录保持先使 run 成为终态的那一方的结果；已结束只看 run 级
+           状态，其余部分读得出读不出都一样。
         2. 一次 update_item：jobs 以读到的各条目整体替换，状态为 pending 或 running 的条目把 status 写成 error、message 写成 reason，条目
            里其余属性（含认领标记，见 `_CLAIM_TOKEN_ATTR`）与已结束的条目原样复制；run 级 status 与状态分组写成 error，ended_at、message
            写成调用方给的值，写入序号加一；STATE 的其余属性不提及。条件与另两个整体替换的入口相同：写入序号等于读到的值且 run 未结束
@@ -782,12 +775,13 @@ class DynamoDBRunStore:
             item = self._read_state_item(run_id)
             if item is None:
                 return False
-            run_status, jobs, seen_seq = self._common_part(run_id, item)
-            if run_status not in _OPEN_STATUS_VALUES:
+            if self._common_status(run_id, item) in TERMINAL_STATUSES:
                 return False
+            # 未结束：公共部分的解析已核过 jobs 是 Map、各条目的状态是七个取值之一、写入序号的形态
             replaced = {sid: ({**entry, "status": Status.ERROR.value, "message": reason}
-                              if entry["status"] in _OPEN_STATUS_VALUES else entry)
-                        for sid, entry in jobs.items()}
+                              if entry["status"] in UNFINISHED_STATUS_VALUES else entry)
+                        for sid, entry in item["jobs"].items()}
+            seen_seq = self._seen_write_seq(run_id, item)
             run_set, run_names, run_values = _run_status_assignment(Status.ERROR)
             seq_set, seq_names, seq_values = _write_seq_increment()
             sets = ["jobs = :jobs", run_set, "ended_at = :e", "#msg = :m", seq_set]
@@ -798,33 +792,21 @@ class DynamoDBRunStore:
                 return True
         raise RunStateWriteContended(self._table.name, run_id, _REPLACE_MAX_RETRIES + 1)
 
-    def _common_part(self, run_id: str, item: dict) -> tuple[str, dict, object]:
-        """从读到的 STATE 里只取运行态的公共部分与写入序号（ADR 0037 决策 7「运行态的公共部分」）：返回（run 级 status, jobs Map,
-        写入序号或 None）。读不出（run 级 status 不是七个状态值之一、jobs 不是 Map、某个条目不是 Map 或它的 status 不是七个状态值之一、
-        写入序号在而不是整数值，见 `_seen_write_seq`）即抛 `RunStateUnreadable`。只核这几项：别的属性 error 变体原样复制、不解读。"""
-        status = item.get("status")
-        if not isinstance(status, str) or status not in _STATUS_VALUES:
-            raise RunStateUnreadable(self._table.name, run_id, "run 级状态缺失或不是认得的状态值")
-        jobs = item.get("jobs")
-        if not isinstance(jobs, dict):
-            raise RunStateUnreadable(self._table.name, run_id, "job 清单缺失或形态不对")
-        for entry in jobs.values():
-            entry_status = entry.get("status") if isinstance(entry, dict) else None
-            if not isinstance(entry_status, str) or entry_status not in _STATUS_VALUES:
-                raise RunStateUnreadable(self._table.name, run_id, "某个 job 的状态缺失或不是认得的状态值")
-        return status, jobs, self._seen_write_seq(run_id, item)
+    def _common_status(self, run_id: str, item: dict) -> Status:
+        """读到的 STATE 按运行态的公共部分解析（`serialize.common_run_status`，判据只在那一处），返回 run 级状态；读不出即抛
+        `RunStateUnreadable`。只核公共部分：别的属性 error 变体原样复制、不解读。"""
+        try:
+            return common_run_status(item, cloud=True)
+        except CommonPartUnreadable as exc:
+            raise RunStateUnreadable(self._table.name, run_id, exc.what) from exc
 
-    def _seen_write_seq(self, run_id: str, item: dict):
-        """读到的 STATE 里的写入序号，三个整体替换 jobs 的写入口共用这一种读法：没有这个属性为 None（条件取「仍没有这个属性」）；有
-        则须为整数值，否则抛 `RunStateUnreadable`。属性在而值为 null（DynamoDB 的 NULL 类型，读回同样是 None）按读不出处理、不当作
-        缺属性，与 `_schema_version_attr` 区分缺键与 null 同一口径：对一个在而为 null 的属性，「仍没有这个属性」的条件永不成立，当作
-        缺属性只会重读到次数用尽，把读不出的记录报成写入竞争。"""
-        if _WRITE_SEQ_ATTR not in item:
-            return None
-        seq = item[_WRITE_SEQ_ATTR]
-        if not _is_integral_number(seq):
-            raise RunStateUnreadable(self._table.name, run_id, "写入序号不是整数")
-        return seq
+    def _seen_write_seq(self, run_id: str, item: dict) -> int | None:
+        """读到的 STATE 里的写入序号，三个整体替换 jobs 的写入口共用这一种读法（`serialize.write_seq_of`，与公共部分的解析同一处）：没有
+        这个属性为 None（条件取「仍没有这个属性」）；有则须为整数值，在而为 null 同样不是，否则抛 `RunStateUnreadable`。"""
+        try:
+            return write_seq_of(item)
+        except CommonPartUnreadable as exc:
+            raise RunStateUnreadable(self._table.name, run_id, exc.what) from exc
 
     @staticmethod
     def _back_off(attempt: int) -> None:
@@ -982,14 +964,14 @@ class DynamoDBRunStore:
         """强一致读 STATE，先只按运行态的公共部分解读（云端后端各入口共用的闸的第一步，ADR 0054 决策九「落实时，后端各入口先过同一道
         闸」）。不在 RunStore 端口上。
 
-        结果分四种：不存在返回 None；公共部分读不出抛 `RunStateUnreadable`（判据与结束写的 error 变体是同一处，见 `_common_part`；缺
-        状态分组不算读不出）；读得出时返回 `StateCommonPart`，run 已结束与未结束由它的 `ended` 分开。读取本身的错误原样抛出。条目只读
-        这一次：之后按本格式读其余部分用的是这次读到的条目（`state_from_common`）。"""
+        结果分四种：不存在返回 None；公共部分读不出抛 `RunStateUnreadable`（判据与结束写的 error 变体、两个 run store 的列举是同一处，
+        见 `serialize.common_run_status`；缺状态分组不算读不出）；读得出时返回 `StateCommonPart`，run 已结束与未结束由它的 `ended` 分开：
+        run 级状态已是终态的即已结束，其余部分读得出读不出都一样。读取本身的错误原样抛出。条目只读这一次：之后按本格式读其余部分用的
+        是这次读到的条目（`state_from_common`）。"""
         item = self._read_state_item(run_id)
         if item is None:
             return None
-        status, _jobs, _seen_seq = self._common_part(run_id, item)
-        return StateCommonPart(run_id=run_id, status=status, item=item)
+        return StateCommonPart(run_id=run_id, status=self._common_status(run_id, item), item=item)
 
     def state_from_common(self, common: StateCommonPart) -> RunState:
         """按本格式读运行态的其余部分（闸的第二步，头里的记录格式版本是本格式时）：解析 `read_state_common` 读到的同一个条目，不另读。
@@ -1009,20 +991,22 @@ class DynamoDBRunStore:
         按 `statuses` 的给定顺序。先查 `live` 与 CLI 两次调用的次序同一依据（ADR 0041 决策七「CLI 的合并」）：正常生命周期里
         run 只从 `live` 分组走向终态分组，先查 `live` 才不会漏掉两次查询之间收尾的 run。
 
-        经 `live` 分组找到的行按读回的状态判定是否列出（端口「不按状态复筛」的例外）：读回为所请求的非终态的列出，读回为未被请求的
-        非终态的不列出，读回已到终态的与无法读取的照常列出、不复筛。经所请求的终态分组找到的行不复筛，照常列出。
+        经 `live` 分组找到的行按读回的 run 级状态（`RunListing.status`，显示不了的行同样按它）判定是否列出（端口「不按状态复筛」的
+        例外）：读回为所请求的非终态的列出，读回为未被请求的非终态的不列出，读回已到终态的与 run 级状态读不出的照常列出、不复筛。经所请求
+        的终态分组找到的行不复筛，照常列出。
 
         `limit` 为 None 时每个分组分页读完，全部 run_id 收齐后一次读回。`limit` 给出时逐个分组按页补读：每页按还差的可读 run 条数
         取键、读回、解析，凑满或分组读完即停；其间遇到的无法读取的行照常列出、不占名额，读回时 STATE 已不在的行同样不占名额。
-        `live` 分组按所请求的各非终态分别计名额：读回状态为某个所请求非终态的可读行计入该状态，该状态已凑满之后的同状态行不列出
-        （与本机每个状态只取前 `limit` 条一致），读回已到终态的行列出、不计入任何非终态的名额；每页取的键数是各状态还差的条数之和，
-        各状态都凑满或分组读完即停。终态分组里，前面分组已读回过的 run 不再读回，它在本分组是否占名额按已读回的结果定。
+        `live` 分组按所请求的各非终态分别计名额：读回状态为某个所请求非终态的可读行计入该状态，该状态已凑满之后的同状态行不列出，
+        显示不了的也一样（与本机每个状态只取前 `limit` 条可读的、之后的不读头一致），读回已到终态的行与 run 级状态读不出的行列出、不计入
+        任何非终态的名额；每页取的键数是各状态还差的条数之和，各状态都凑满或分组读完即停。终态分组里，前面分组已读回过的 run 不再读回，
+        它在本分组是否占名额按已读回的结果定。
 
-        行内容以读回的 STATE 为准；索引里有键而 STATE 已不在的行跳过（item 已删，索引尚未跟上）。STATE 解析不了（形态违约、run 级或
-        job 状态值本版本不认识、清单要输出的字段类型不对）以 `state=None` 列出；detached 取 STATE 的顶层标记；
-        头部与 `peek_definition_header` 同一读法，META 不在或头部解析不了（含写端版本不是字符串，如数值属性读回的 Decimal）为 None。
-        Query 与读回的 AWS 错误原样抛出（索引缺失时 Query 以 ValidationException 失败）；读回的未处理键重试耗尽抛
-        `RunListingIncomplete`。
+        行内容以读回的 STATE 为准；索引里有键而 STATE 已不在的行跳过（item 已删，索引尚未跟上）。每一行先按运行态的公共部分读出 run 级
+        状态（与闸同一处判据），再按 META 头里的记录格式解析（`serialize.listing_row`，完整解析与 `load_run_state` 同一处）；头部与
+        `peek_definition_header` 同一读法，META 不在或头部解析不了（记录格式版本不是整数）为 None，写出版本不是字符串（如数值属性读回的
+        Decimal）只让那一项为 None。Query 与读回的 AWS 错误原样抛出（索引缺失时 Query 以 ValidationException 失败）；读回的未处理键
+        重试耗尽抛 `RunListingIncomplete`。
         """
         if self._list_index_name is None:
             raise RuntimeError("本进程的 RunStore 没有配置列举 run 用的索引名，列不出 run"
@@ -1071,10 +1055,10 @@ class DynamoDBRunStore:
                     row = read.get(run_id)
                     if row is None or not _listed_from_live(row, live):
                         continue
-                    if row.state is not None and row.state.status in counted:
-                        if counted[row.state.status] >= limit:
-                            continue  # 该状态已凑满：这一行排在它的前 limit 条之后，不列出
-                        counted[row.state.status] += 1
+                    if row.status in counted:
+                        if counted[row.status] >= limit:
+                            continue  # 该状态已凑满：这一行排在它的前 limit 条可读的之后，显示得了与否都不列出
+                        counted[row.status] += row.state is not None
                     listed[run_id] = row
                 # 没有下一页即停：一页全是无法读取的行时也在这里结束，不因名额未满而反复查
                 if start is None or all(n >= limit for n in counted.values()):
@@ -1112,19 +1096,15 @@ class DynamoDBRunStore:
             state_item = items.get((run_id, _STATE))
             if state_item is None:
                 continue
-            try:
-                state = require_listing_state(_run_state_from_item(state_item))
-            except UNREADABLE_RECORD_ERRORS:  # 形态违约、状态值不认识、字段类型不对
-                state = None
             meta_item = items.get((run_id, _META))
             try:
-                header = require_listing_header(_header_from_item(meta_item)) if meta_item is not None else None
-            except ValueError:  # 记录格式版本不是整数、写出版本不是字符串（DefinitionContractError）：头部解析不了，与本机同读作 None
+                header = listing_header(*_header_from_item(meta_item)) if meta_item is not None else None
+            except ValueError:  # 记录格式版本不是整数（DefinitionContractError）：头部解析不了，与本机同读作 None
                 header = None
             # 运行期限与头部同在 META 里、同一批读回，只对记录格式与本机相同的 run 读（`listing_deadline`）
             deadline = listing_deadline(header, meta_item.get("deadline_at")) if meta_item is not None else None
-            rows.append(RunListing(run_id=run_id, state=state, detached=bool(state_item.get("detached")), header=header,
-                                   deadline_at=deadline))
+            rows.append(listing_row(run_id, state_item, listed_status(state_item, cloud=True), header, deadline,
+                                    cloud=True, parse=_run_state_from_item))
         return rows
 
     def _query_index_page(self, group: str, limit: int | None, start: dict | None) -> tuple[list[str], dict | None]:

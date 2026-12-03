@@ -17,7 +17,7 @@ local/s3），组合根按 `--backend` 注入。Engine 只有子进程实装：�
 **另两个 port 不在本模块**：`EventLog` 与 `Launcher` 定义在 `reconcile.py`、与消费它们的 reconciler 同处——
 两个 port 的推进语义（reconciler 读全量 events 重放、认领成功后起一个 job）只服务无状态推进路径，与本模块那批
 「同步 `run` 也用」的口生命周期不同；`EventLog` 的实装另被同步 `run` 用来落事件流与退出记录（组合根给引擎包一层
-`EventRecordingEngine`，ADR 0042 决策七）、被 `explain` 用来读（本机 `SqliteEventLog`、云端 `DdbEventLog`）
+`EventRecordingEngine`，ADR 0042 决策七）、被 `explain` 用来读（本机经只读的 `SqliteEventReader`，它只有 `records()`、不是本 port 的实装；云端 `DdbEventLog`）
 （ADR 0016「`EventLog` / `Launcher` 两个 port 定义在 `reconcile.py`」条；
 亦见 ADR 0034「Engine port 演进」）。同样组合根注入、各两个实装：
 `EventLog` 的实装是 `adapters/event_log/sqlite.py`（local）与 `adapters/event_log/ddb.py`（cloud）；`Launcher` 的
@@ -252,8 +252,11 @@ class RunStore(Protocol):
 
     # —— 列举（ADR 0041 决策七「core 端口」）：`list-runs` 用，只读 ——
     def list_runs(self, statuses: Sequence[Status], *, limit: int | None) -> list[RunListing]:
-        """列出经这些状态找到的 run，每项带读回的**当前**运行态、detached 标记、提交记录头部与运行期限，按 run_id 降序、run_id 不重复。
-        运行期限与头部同在提交记录里、同一次读出，只对记录格式与本机相同的 run 读（`serialize.listing_deadline`）。
+        """列出经这些状态找到的 run，每项带读回的**当前** run 级状态与运行态、提交记录头部与运行期限，记录格式与本机相同、读得出的行另带
+        detached 标记（`RunListing.detached`），按 run_id 降序、run_id 不重复。运行期限与头部同在提交记录里、同一次读出，只对记录格式与
+        本机相同的 run 读（`serialize.listing_deadline`）。
+        每一行先按运行态的公共部分读出 run 级状态（`RunListing.status`），再按头里的记录格式解析：与本机相同的按本格式完整解析，头读不到
+        或记录格式不同的只经公共部分读（两端共用 `serialize.listing_row`）。下面说的「读回的状态」都指 run 级状态这一项。
 
         - **找**：云端按状态分组查索引：所请求的非终态共用一个分组、只查一次，所请求的终态各查同名的分组；本机没有索引，逐个 run
           目录读回后按读回的状态归入。`limit` 为正整数时每个状态取按 run_id 降序的前 `limit` 条可读的 run（云端在分组里补读到
@@ -262,9 +265,11 @@ class RunStore(Protocol):
           按所请求状态过滤是调用方的事。复筛会让两次调用之间换状态的 run 在两份结果里都被筛掉。**例外适用于经非终态分组找到的行**：读回为
           未被请求的非终态的行不列出（如只请求 pending 时读回为 running 的行）；读回已到终态的行照常列出、不计入非终态的名额。
           同一个 run 也经所请求的终态分组找到时，仍按终态分组不复筛的规则列出。本机本来就按读回的状态归入，两端规则相同。
-        - **无法读取的行**（`RunListing.state` 为 None）没有可用的状态，不参与归入与截取、不占 `limit` 的名额，找到即列出：
-          云端是被查分组里凑满名额之前遇到的、读回解析不了的 run；本机是读回解析不了的全部 run 目录（状态值本版本不认识的 run
-          本机都看得到；云端只看得到非终态的那些，前提是写出它的版本沿用同一分组规则）。
+        - **显示不了的行**（`RunListing.state` 为 None 而 `status` 有值：按本格式解析不了，或清单要显示的字段读不出）按它的 run 级状态
+          归入、成员与可读的行同一条规则，不占 `limit` 的名额；所属状态凑满 `limit` 条可读的 run 之前遇到的才列出。
+        - **run 级状态读不出的行**（`status` 为 None，公共部分读不出）没有状态可归，不参与归入与截取、不占名额，找到即列出。两端找到它
+          的途径不同（方式固有的差别）：本机逐目录读，每次列举都读到；云端经状态分组查，只在它被归入的分组被查到、并且在凑满名额之前
+          读到时才遇到（ADR 0041 决策七「不合约定的记录」④）。
         - **一致性**：云端行内容强一致（读回走强一致读），成员资格最终一致（索引只有最终一致读）：刚收尾的 run 可能短暂仍在
           非终态的分组、刚建的 run 可能短暂不在任何分组；读回时 run 已不在（运行态缺失）的行跳过。
         - **访问失败照常抛出**（本机目录不可读、云端权限 / 网络 / 索引缺失、批量读回重试耗尽），不给出缺行的清单。本机报告落点

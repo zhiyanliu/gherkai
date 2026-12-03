@@ -76,9 +76,10 @@ from gherkai_core.serialize import (
     UNREADABLE_RECORD_ERRORS,
     definition_from_json,
     definition_schema_version,
+    listed_status,
     listing_deadline,
-    require_listing_header,
-    require_listing_state,
+    listing_header,
+    listing_row,
     run_meta_from_dict,
     run_meta_to_dict,
     run_state_from_dict,
@@ -325,16 +326,16 @@ class LocalRunStore:
 
     def list_runs(self, statuses: Sequence[Status], *, limit: int | None) -> list[RunListing]:
         """列举（语义见 RunStore port；本机做法见 ADR 0041 决策七「本机实现」）：列报告落点下的子目录（目录名即 run_id），逐个读
-        run_state.json，按读回的状态归入所请求的状态，每个状态按 run_id 降序取至多 `limit` 条。
+        run_state.json、按运行态的公共部分读出 run 级状态（`serialize.listed_status`），按它归入所请求的状态；每个状态按 run_id 降序
+        逐条读提交记录的头、按头里的记录格式解析这一行（`serialize.listing_row`），`limit` 给出时凑满 `limit` 条可读的 run 即停。
 
         名字不合名字规则的（以点开头，含建 run 用的暂存目录与别的隐藏目录）先于读文件跳过：暂存目录在改名成 run 标识之前里面已有
-        运行态。没有 run_state.json 的目录跳过（不是 run 目录）。读回解析不了的（`serialize.UNREADABLE_RECORD_ERRORS`：JSON 损坏、
-        形态违约、状态值本版本不认识、清单要输出的字段类型不对）以 `state=None` 列出、不参与归入与截取，不论请求了哪些状态。报告落点
-        目录不存在时返回空列表（落点在第一次落盘时才建立，区分「目录不存在」与「目录下没有 run」是调用方的事）；目录、条目或文件不可读
-        一类 OSError 原样抛出，只有列出之后被删掉的条目跳过（读它的任一步得到「不存在」）。不建索引文件：运行态的真值只在各 run 目录
-        里，清单与 `status` 读到的永远一致。detached 是 run_state.json 的顶层标记，取自同一次读回、只作描述；提交记录头部只对入选的
-        run 读，读法同 `peek_definition_header`，文件不存在或内容解析不了（含写端版本不是字符串）为 None；运行期限在同一次读取里
-        （`_listing_head`）。
+        运行态。没有 run_state.json 的目录跳过（不是 run 目录）。公共部分读不出的（JSON 损坏、编码不对、run 级状态读不出，或未结束而
+        jobs 的形态或某个 job 的状态读不出）没有状态可归，不论请求了哪些状态都读头、列出，不占名额。run 级状态读得出而这一行显示不了
+        的照常归入它的状态、不占名额，只有在凑满名额之前读到的才列出；排在第 `limit` 条可读的 run 之后的不读头、不列出（先读头、再定
+        是否可读：一行可不可读取决于头里的格式）。报告落点目录不存在时返回空列表（落点在第一次落盘时才建立，区分「目录不存在」与
+        「目录下没有 run」是调用方的事）；目录、条目或文件不可读一类 OSError 原样抛出，只有列出之后被删掉的条目跳过（读它的任一步得到
+        「不存在」）。不建索引文件：运行态的真值只在各 run 目录里。提交记录的头与运行期限同一次读出（`_listing_head`）。
         """
         wanted = list(dict.fromkeys(statuses))
         if limit is not None and limit < 1:
@@ -343,8 +344,8 @@ class LocalRunStore:
             entries = list(self._root.iterdir())
         except FileNotFoundError:
             return []
-        by_status: dict[Status, list[tuple[str, RunState, bool]]] = {s: [] for s in wanted}
-        unreadable: list[tuple[str, bool]] = []
+        by_status: dict[Status, list[tuple[str, object]]] = {s: [] for s in wanted}
+        stateless: list[tuple[str, object]] = []
         for entry in entries:
             if not run_dir.is_run_name(entry.name):
                 continue
@@ -360,41 +361,44 @@ class LocalRunStore:
                 raw = (entry / _STATE_FILE).read_bytes()
             except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
                 continue  # 不在（含列出之后整个目录被删去、或换成了文件），或同名的不是文件：不是 run 目录
-            d = None
             try:
                 d = json.loads(raw.decode("utf-8"))  # 解码放在这里：编码不对也是内容损坏，不是访问失败
-                state = require_listing_state(run_state_from_dict(d))
-            except UNREADABLE_RECORD_ERRORS:  # JSON 损坏、形态违约、状态值不认识、字段类型不对
-                state = None
-            detached = isinstance(d, dict) and d.get("detached") is True
-            if state is None:
-                unreadable.append((entry.name, detached))
-            elif state.status in by_status:
-                by_status[state.status].append((entry.name, state, detached))
-        rows = [self._listing(run_id, None, detached) for run_id, detached in unreadable]
-        for bucket in by_status.values():
+            except UNREADABLE_RECORD_ERRORS:  # JSON 损坏、编码不对：公共部分同样读不出
+                d = None
+            status = listed_status(d, cloud=False)
+            if status is None:
+                stateless.append((entry.name, d))
+            elif status in by_status:
+                by_status[status].append((entry.name, d))
+        rows = [self._listing(run_id, d, None) for run_id, d in stateless]
+        for status, bucket in by_status.items():
             bucket.sort(key=lambda row: row[0], reverse=True)
-            for run_id, state, detached in bucket if limit is None else bucket[:limit]:
-                rows.append(self._listing(run_id, state, detached))
+            readable = 0
+            for run_id, d in bucket:
+                if limit is not None and readable >= limit:
+                    break  # 已凑满：之后的不读头、不列出
+                row = self._listing(run_id, d, status)
+                rows.append(row)
+                readable += row.state is not None
         rows.sort(key=lambda row: row.run_id, reverse=True)
         return rows
 
-    def _listing(self, run_id: str, state: RunState | None, detached: bool) -> RunListing:
+    def _listing(self, run_id: str, d, status: Status | None) -> RunListing:
+        """读这一行的头，再按头里的记录格式解析它（`serialize.listing_row`；完整解析与 `load_run_state` 同一处）。"""
         header, deadline = self._listing_head(run_id)
-        return RunListing(run_id=run_id, state=state, detached=detached, header=header, deadline_at=deadline)
+        return listing_row(run_id, d, status, header, deadline, cloud=False, parse=run_state_from_dict)
 
     def _listing_head(self, run_id: str) -> tuple[tuple[int, str | None] | None, datetime | None]:
-        """列举用的头部读取：经 `peek_definition_header` 读一次 run_meta.json，头部的两项再经 `require_listing_header` 核类型，运行期限
-        取同一次读出的那一项。文件不在（含列出之后 run 目录被删去）与内容解析不了（编码不对、JSON 损坏、不是对象、记录格式版本不是整数、写出版本
-        不是字符串）两项都读作 None，访问失败（OSError）照常抛出——权限一类问题不吞成「版本未知」（ADR 0041 决策七「写出版本的标记」）。"""
+        """列举用的头部读取：经 `peek_definition_header` 读一次 run_meta.json，头部的两项经 `serialize.listing_header` 取出，运行期限取
+        同一次读出的那一项。文件不在（含列出之后 run 目录被删去）与内容解析不了（编码不对、JSON 损坏、不是对象、记录格式版本不是整数）两项
+        都读作 None，访问失败（OSError）照常抛出——权限一类问题不吞成「版本未知」（ADR 0041 决策七「写出版本的标记」）。"""
         try:
             head = self.peek_definition_header(run_id)
-            if head is None:
-                return None, None
-            header = require_listing_header((head.schema_version, head.cli_version))
         except UNREADABLE_RECORD_ERRORS:
             return None, None
-        return header, head.deadline_at
+        if head is None:
+            return None, None
+        return listing_header(head.schema_version, head.cli_version), head.deadline_at
 
     def preflight(self) -> None:
         """探活 no-op（`ports.Preflight`，不在端口上，ADR 0030 决定七）：本地文件后端无「表不存在」问题，目录随写随建。"""

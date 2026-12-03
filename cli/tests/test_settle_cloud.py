@@ -417,7 +417,7 @@ def test_cloud_settle_runs_listing_end_write_failure_says_the_failed_one_is_unce
 def test_cloud_end_write_contended_says_it_is_uncertain_and_to_retry_later(entry, cloud, capsys, monkeypatch):
     """结束写的条件写每一次都被读与写之间落下的别的写挡下（在每次 UpdateItem 之前插进另一方的写，使写入序号加一），重读再算的次数用尽：
     类别是写入竞争，说这个 run 同时有别的写入、稍后重新执行同一条命令；失败出在结束写这一步，同样说不确定。"""
-    from gherkai_core.adapters.run_store import ddb
+    from gherkai_core.serialize import WRITE_SEQ_KEY
 
     cloud.run(R5, PAST)
     real_table = compose._make_ddb_table
@@ -428,7 +428,7 @@ def test_cloud_end_write_contended_says_it_is_uncertain_and_to_retry_later(entry
 
         def update_item(**kw):
             real_update(Key={"run_id": R5, "item_type": "STATE"}, UpdateExpression="ADD #ws :one",
-                        ExpressionAttributeNames={"#ws": ddb._WRITE_SEQ_ATTR}, ExpressionAttributeValues={":one": 1})
+                        ExpressionAttributeNames={"#ws": WRITE_SEQ_KEY}, ExpressionAttributeValues={":one": 1})
             return real_update(**kw)
 
         table.update_item = update_item

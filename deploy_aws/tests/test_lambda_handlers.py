@@ -2745,6 +2745,24 @@ def test_a_run_whose_common_part_is_unreadable_is_left_alone(cloud_env, fake_ecs
     assert "运行状态记录读不出" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("entry", sorted(_GATE_ENTRIES))
+@pytest.mark.parametrize("broken", [{"jobs": "不是 Map"}, {"jobs": {"a": {"status": "queued"}}}, {"write_seq": "x"}],
+                         ids=["jobs-not-a-map", "job-status-unknown", "write-seq-not-a-number"])
+def test_an_ended_run_whose_remainder_is_unreadable_is_only_swept(cloud_env, fake_ecs, monkeypatch, entry, broken):
+    """run 级状态已是终态、其余部分坏了：公共部分的解析先读 run 级状态，已结束即到此为止（ADR 0054 决策六末条、决策九「落实时」第一步），
+    各入口与已结束的 run 同样只清扫，不读提交记录、不写。"""
+    _seed_finished_run(cloud_env)
+    corrupted = _corrupt_state(cloud_env, **broken)
+    fake_ecs.add("arn:task/started-after-the-end")
+    _forbid_advancing(monkeypatch)
+    monkeypatch.setattr(DynamoDBRunStore, "read_head", lambda self, rid: pytest.fail("已结束的 run 不读提交记录的头"))
+
+    assert _GATE_ENTRIES[entry]()["ok"] is True
+
+    _assert_swept_once(fake_ecs, stopped=["arn:task/started-after-the-end"])
+    assert cloud_env["runs"].get_item(Key={"run_id": "run-1", "item_type": "STATE"}, ConsistentRead=True)["Item"] == corrupted
+
+
 def test_an_unreadable_run_does_not_hold_up_the_rest_of_the_batch(cloud_env, fake_ecs):
     """同批别的 run 照常（同一条）：一个 run 的运行态读不出，同一批里另一个 run 照常推进，调用照常返回。"""
     _seed_run(cloud_env["runs"], run_id="run-1")

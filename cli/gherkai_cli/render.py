@@ -293,9 +293,9 @@ def run_job_counts(state: RunState) -> dict[str, int]:
 
 
 def run_listing_to_dict(item: RunListing, *, cli_version: str | None) -> dict:
-    """`list-runs --json` 的一项：`run_id`、`status` 必有，`started_at` / `ended_at` / `message` 无值省略，`job_counts` 与 `detached`
-    恒有，`deadline_at` 是提交记录里的运行期限（UTC 的 ISO 时刻，与提交记录同一写法），读不到时省略（ADR 0041 决策七「机读形态」）；
-    运行态解析失败的项只含 `run_id`、`unreadable` 与 `cli_version`。`cli_version` 是写出这个 run 的版本，恒有、读不到为 null；
+    """`list-runs --json` 的一项：`run_id`、`status` 必有，`started_at` / `ended_at` / `message` 无值省略，`job_counts` 恒有；`detached`
+    只对记录格式与本机相同的项给出，标出记录格式的项省略（`RunListing.detached`）；`deadline_at` 是提交记录里的运行期限（UTC 的 ISO
+    时刻，与提交记录同一写法），读不到时省略（ADR 0041 决策七「机读形态」）；运行态解析失败的项只含 `run_id`、`unreadable` 与 `cli_version`。`cli_version` 是写出这个 run 的版本，恒有、读不到为 null；
     是不是当前版本写出的，由读者拿它与文档顶层的 `cli_version` 比较。不另给由期限推出的键（如是否已过期限加 300 秒）：读者拿
     `deadline_at` 与当前时刻比较。"""
     _current, writer = writer_version_mark(item, cli_version)
@@ -310,7 +310,8 @@ def run_listing_to_dict(item: RunListing, *, cli_version: str | None) -> dict:
         d["job_counts"] = run_job_counts(st)
         if item.deadline_at is not None:
             d["deadline_at"] = instant_to_iso(item.deadline_at)
-        d["detached"] = item.detached
+        if item.detached is not None:  # 标出记录格式的行没有后台执行标记（`RunListing.detached`）
+            d["detached"] = item.detached
     d["cli_version"] = writer
     return d
 

@@ -173,13 +173,19 @@ def test_a_record_without_status_group_or_write_seq_is_still_ended(table, store)
     assert (after["status"], after["status_group"], after["write_seq"]) == ("error", "error", 1)
 
 
-def test_the_status_values_of_the_common_part_are_the_seven_fixed_ones():
-    """error 变体按运行态公共部分里状态的七个取值读 STATE（ADR 0037 决策 7「运行态的公共部分」：取值集合固定，pending 与 running 表示
-    未结束），不随模型变化。"""
+def test_it_reads_the_common_part_in_the_one_place_shared_with_the_gate_and_the_listings(table, store, monkeypatch):
+    """error 变体按运行态的公共部分读 STATE，判据在 core 的那一处（`serialize.common_run_status`，取值集合的固定与各项判据见
+    test_run_state_common_part.py），与闸的第一步、两个 run store 的列举同一处；写的是读到的原始条目。"""
+    from gherkai_core import serialize
     from gherkai_core.adapters.run_store import ddb
 
-    assert ddb._STATUS_VALUES == {"pending", "running", "passed", "failed", "error", "aborted", "skipped"}
-    assert ddb._OPEN_STATUS_VALUES == {"pending", "running"}
+    _create(store, ("a",))
+    seen = []
+    real = serialize.common_run_status
+    monkeypatch.setattr(ddb, "common_run_status", lambda raw, *, cloud: seen.append((raw, cloud)) or real(raw, cloud=cloud))
+    assert store.end_run_as_error("run-1", _REASON, ended_at=_ENDED) is True
+    [(raw, cloud)] = seen
+    assert cloud is True and raw["run_id"] == "run-1" and raw["jobs"]["a"]["status"] == "pending"
 
 
 # ---------- 返回与读不出 ----------
@@ -203,6 +209,26 @@ def test_an_ended_run_returns_false_and_keeps_its_record(table, store, monkeypat
         assert store.end_run("run-1", RUN_ENDINGS["settle-advancer-exited"], ended_at="t1") is True
     else:
         assert store.end_run_as_error("run-1", "第一句", ended_at="t1") is True
+    before = _raw(table)
+    log = _record(table, monkeypatch)
+
+    assert store.end_run_as_error("run-1", _REASON, ended_at=_ENDED) is False
+
+    assert log == ["read"]
+    assert _raw(table) == before
+
+
+@pytest.mark.parametrize("expression, values", [
+    ("SET jobs = :v", {":v": "not-a-map"}),
+    ("SET jobs.a = :v", {":v": {"status": "queued"}}),
+    ("SET write_seq = :v", {":v": "seven"}),
+], ids=["jobs-not-a-map", "job-status-unknown", "write-seq-not-a-number"])
+def test_an_ended_run_with_an_unreadable_remainder_returns_false_and_keeps_its_record(table, store, monkeypatch,
+                                                                                      expression, values):
+    """run 级状态已是终态、其余部分坏了：run 是否结束只看 run 级状态，已结束即返回 False、不写，不按读不出抛出（ADR 0054 决策六末条）。"""
+    _create(store, ("a",))
+    assert store.end_run_as_error("run-1", "第一句", ended_at="t1") is True
+    table.update_item(Key=_key(), UpdateExpression=expression, ExpressionAttributeValues=values)
     before = _raw(table)
     log = _record(table, monkeypatch)
 

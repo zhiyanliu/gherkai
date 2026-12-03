@@ -1,0 +1,162 @@
+"""运行态的公共部分在 core 一处解析（`serialize.common_run_status`，ADR 0037 决策 7「运行态的公共部分」、ADR 0041 决策七「云端实现」
+条末），以及两端都写的运行态属性的同一处读法（`serialize.state_integer`）。
+
+公共部分的解析两种形态各测一遍：本机 run_state.json（jobs 为带 scope_id 的列表）与云端 STATE 条目（jobs 为以 scope_id 为键的 Map，
+另有写入序号；数值读回是 Decimal）。两个 run store 的列举怎样用它、两端对拍见 test_list_runs.py，闸与结束写的 error 变体怎样用它见
+test_ddb_run_store.py 与 test_ddb_error_ending.py。
+"""
+from __future__ import annotations
+
+import json
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from gherkai_core.model import Status
+from gherkai_core.serialize import (
+    COMMON_STATUS_VALUES,
+    UNFINISHED_STATUS_VALUES,
+    UNREADABLE_RECORD_ERRORS,
+    CommonPartUnreadable,
+    common_run_status,
+    state_integer,
+    write_seq_of,
+)
+
+
+def test_the_status_values_of_the_common_part_are_the_seven_fixed_ones():
+    """公共部分按状态的七个取值读运行态，取值集合固定（ADR 0037 决策 7「运行态的公共部分」：pending 与 running 表示未结束），不随模型
+    变化。"""
+    assert COMMON_STATUS_VALUES == {"pending", "running", "passed", "failed", "error", "aborted", "skipped"}
+    assert UNFINISHED_STATUS_VALUES == {"pending", "running"}
+
+
+def _state(status, jobs, *, cloud: bool, **extra) -> dict:
+    """一份运行态：jobs 给成 {scope_id: 条目}，本机形态换成带 scope_id 的列表；云端形态带写入序号（Decimal，与读回的形态相同）。"""
+    if cloud:
+        return {"run_id": "r", "status": status, "jobs": jobs, "write_seq": Decimal(4), **extra}
+    return {"run_id": "r", "status": status, "jobs": [{"scope_id": sid, **entry} for sid, entry in jobs.items()], **extra}
+
+
+@pytest.mark.parametrize("cloud", [False, True], ids=["local", "cloud"])
+def test_it_returns_the_run_status_and_ignores_attributes_outside_the_common_part(cloud):
+    """读得出时返回 run 级状态。只解析结构与状态：起止时刻与说明的类型不核（由列举另核），条目与顶层里的其余属性（认领标记、别的格式的
+    属性、本格式读不了的认领计数）不理会；云端的状态分组缺席或取值与状态不符都不核。"""
+    jobs = {"a": {"status": "running", "claim_token": "0123456789abcdef", "future": {"n": Decimal(1)}},
+            "b": {"status": "pending", "message": 3}}
+    raw = _state("running", jobs, cloud=cloud, started_at=17, message={"x": 1}, claim_count="many", status_group="passed")
+    assert common_run_status(raw, cloud=cloud) is Status.RUNNING
+    raw.pop("status_group")
+    assert common_run_status(raw, cloud=cloud) is Status.RUNNING
+
+
+@pytest.mark.parametrize("cloud", [False, True], ids=["local", "cloud"])
+@pytest.mark.parametrize("status", sorted(COMMON_STATUS_VALUES - UNFINISHED_STATUS_VALUES))
+def test_an_ended_run_status_is_read_without_checking_jobs_or_the_write_seq(cloud, status):
+    """先读 run 级状态：已是终态的到此为止，jobs 的容器形态、各 job 的状态与写入序号坏了都一样读得出（run 是否结束只看 run 级状态）。"""
+    for broken in ({"jobs": "不是容器"}, {"jobs": None}, {"write_seq": "x"}):
+        raw = {**_state(status, {"a": {"status": "queued"}}, cloud=cloud), **broken}
+        assert common_run_status(raw, cloud=cloud) is Status(status)
+
+
+_UNREADABLE_ANY_FORM = [
+    ({"status": "PENDING"}, "run 级状态"),
+    ({"status": 1}, "run 级状态"),
+    ({"status": None}, "run 级状态"),
+]
+
+
+@pytest.mark.parametrize("cloud", [False, True], ids=["local", "cloud"])
+@pytest.mark.parametrize("change, what", _UNREADABLE_ANY_FORM + [
+    ({"jobs": None}, "job 清单"),
+    ({"jobs": "x"}, "job 清单"),
+], ids=["status-uppercase", "status-number", "status-null", "jobs-null", "jobs-string"])
+def test_an_unreadable_common_part_names_what_cannot_be_read(cloud, change, what):
+    """run 级状态读不出，或 run 未结束而 jobs 读不出：抛 CommonPartUnreadable（落在「读不出」的口径之内），`what` 点名读不出的那一项。"""
+    raw = {**_state("pending", {"a": {"status": "pending"}}, cloud=cloud), **change}
+    with pytest.raises(CommonPartUnreadable) as raised:
+        common_run_status(raw, cloud=cloud)
+    assert isinstance(raised.value, UNREADABLE_RECORD_ERRORS) and what in raised.value.what
+
+
+@pytest.mark.parametrize("cloud", [False, True], ids=["local", "cloud"])
+@pytest.mark.parametrize("entry", [{"status": "queued"}, {"status": None}, {"message": "没有状态"}])
+def test_an_unfinished_run_with_an_unreadable_job_status_is_unreadable(cloud, entry):
+    raw = _state("running", {"a": {"status": "running"}, "b": entry}, cloud=cloud)
+    with pytest.raises(CommonPartUnreadable, match="某个 job 的状态"):
+        common_run_status(raw, cloud=cloud)
+
+
+def test_the_local_jobs_must_be_a_list_of_objects_with_a_scope_id():
+    for jobs in ({"a": {"status": "pending"}}, ["a"], [{"status": "pending"}], [{"scope_id": 3, "status": "pending"}]):
+        with pytest.raises(CommonPartUnreadable, match="job 清单"):
+            common_run_status({"status": "pending", "jobs": jobs}, cloud=False)
+    assert common_run_status({"status": "pending", "jobs": []}, cloud=False) is Status.PENDING
+
+
+def test_the_cloud_jobs_must_be_a_map_of_objects_and_the_write_seq_an_integer():
+    with pytest.raises(CommonPartUnreadable, match="job 清单"):
+        common_run_status({"status": "pending", "jobs": [{"scope_id": "a", "status": "pending"}]}, cloud=True)
+    with pytest.raises(CommonPartUnreadable, match="某个 job 的状态"):
+        common_run_status({"status": "pending", "jobs": {"a": "pending"}}, cloud=True)
+    for seq in ("7", Decimal("1.5"), None, True, Decimal("NaN")):
+        with pytest.raises(CommonPartUnreadable, match="写入序号"):
+            common_run_status({"status": "pending", "jobs": {}, "write_seq": seq}, cloud=True)
+    # 写入序号缺席不算读不出（条件取「仍没有这个属性」）；本机的运行态没有写入序号，不核
+    assert common_run_status({"status": "pending", "jobs": {}}, cloud=True) is Status.PENDING
+    assert common_run_status({"status": "pending", "jobs": [], "write_seq": "x"}, cloud=False) is Status.PENDING
+
+
+def test_a_record_that_is_not_an_object_is_unreadable():
+    for raw in (None, [], "pending", 3):
+        with pytest.raises(CommonPartUnreadable):
+            common_run_status(raw, cloud=False)
+
+
+def test_write_seq_of_reads_integers_and_tells_a_null_from_a_missing_attribute():
+    assert write_seq_of({}) is None
+    assert write_seq_of({"write_seq": Decimal(7)}) == 7 and write_seq_of({"write_seq": 0}) == 0
+    with pytest.raises(CommonPartUnreadable):
+        write_seq_of({"write_seq": None})
+
+
+# ---- 两端都写的计数属性：同一处读法 ----
+
+def test_state_integer_takes_integers_from_either_store_and_rejects_the_rest():
+    assert state_integer({}, "claim_count", missing=0) == 0
+    assert state_integer({}, "high_water_mark", missing=None) is None
+    assert state_integer({"claim_count": 3}, "claim_count", missing=0) == 3
+    assert state_integer({"claim_count": Decimal("3")}, "claim_count", missing=0) == 3
+    for bad in ("3", 3.0, True, None, Decimal("2.5"), [3]):
+        with pytest.raises(ValueError, match="claim_count"):
+            state_integer({"claim_count": bad}, "claim_count", missing=0)
+
+
+@pytest.mark.parametrize("attrs, readable", [
+    ({"claim_count": "3"}, False),
+    ({"claim_count": True}, False),
+    ({"claim_count": None}, False),
+    ({"high_water_mark": "x"}, False),
+    ({"high_water_mark": None}, False),
+    ({"claim_count": 3, "high_water_mark": 5}, True),
+])
+def test_both_run_stores_read_the_counters_alike(tmp_path: Path, ddb_run_store, attrs, readable):
+    """同一条记录在两端读得出与读不出相同（ADR 0041 决策七「云端实现」条末：两端都写的运行态属性合不合约定由 core 的一处判断）。
+    云端的数值读回是 Decimal，读出的仍是 int。"""
+    from gherkai_core.adapters.run_store.local import LocalRunStore
+
+    local_state = {"run_id": "r", "status": "running", "jobs": [{"scope_id": "a", "status": "running"}], **attrs}
+    (tmp_path / "r").mkdir()
+    (tmp_path / "r" / "run_state.json").write_text(json.dumps(local_state), encoding="utf-8")
+    ddb_run_store._table.put_item(Item={"run_id": "r", "item_type": "STATE", "status": "running",
+                                        "jobs": {"a": {"status": "running"}}, "write_seq": 0, **attrs})
+    stores = (LocalRunStore(tmp_path), ddb_run_store)
+    if readable:
+        got = [store.load_run_state("r") for store in stores]
+        assert got[0] == got[1] and (got[0].claim_count, got[0].high_water_mark) == (3, 5)
+        assert type(got[1].claim_count) is int and type(got[1].high_water_mark) is int
+    else:
+        for store in stores:
+            with pytest.raises(UNREADABLE_RECORD_ERRORS):
+                store.load_run_state("r")

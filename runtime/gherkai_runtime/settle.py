@@ -2,7 +2,7 @@
 在期限加 300 秒那一次定时触发里做的处置，ADR 0054 决策九第 1 条）三方都调它，各方不另写判定。处置目标按后端装配：本机是
 `local_target`，云端是 `cloud_target`。
 
-- **一次处置**（`settle_run`）按 ADR 0054 决策八「处置的次序」依次做：读一次提交记录（结构版本不是本版本认的即给出
+- **一次处置**（`settle_run`）按 ADR 0054 决策八「处置的次序」依次做：读一次提交记录（run 记录格式版本与本机不同即给出
   `other_version`；读得出的记下期限，读不出的即期限读不出）；读运行态，不碰锁（读不出、已结束即给出结果）；本机以只读方式打开 run
   目录、对这次打开做边界检查、不阻塞地试拿（`LocalRunDirs.probe_run_dir`）；判定（`decide`），取一次墙钟，结束时刻用同一个读数；结束写；
   写成之后生成报告；最后关闭描述符，锁随之放开，所以锁持有到报告生成之后。云端没有打开、边界检查与试拿三步（`SettleTarget.run_dirs`
@@ -18,8 +18,8 @@
   标识不同，ADR 0054 决策七「报告」）；提交记录读不出的 run 没有报告。生成的失败隔离在这里，结果里带「报告是否生成」与没有生成的原因
   （类别与说明分开），不记日志：命令行一侧的两个入口在使用者的终端上说明、不把回溯打到终端（ADR 0039），后端到期结束把类别记进
   推进 Lambda 的日志。
-- **不给 run 标识时处理哪些 run**：`unfinished_run_ids` 列出要处置的 run 与次序（只保留读回未结束与运行态读不出的；云端的列举
-  要用 `cloud_target(listing=True)` 装配的目标，它先过索引就绪检查）。逐个处置与逐个清理暂存目录（`LocalRunDirs` 的
+- **不给 run 标识时处理哪些 run**：`unfinished_run_ids` 列出要处置的 run 与次序（范围按列举读回的 run 级状态定：未结束的与 run 级
+  状态读不出的在其中，已是终态的不在；云端的列举要用 `cloud_target(listing=True)` 装配的目标，它先过索引就绪检查）。逐个处置与逐个清理暂存目录（`LocalRunDirs` 的
   `staging_names` 与 `sweep_staging_dir`，协议在 core 的 `run_dir.sweep_staging_dir`）的循环在命令行一侧：每一项之前看一次中断的
   标志，已处理的部分与列举出的 run 由命令自己记下（ADR 0016「run 处置」一句与紧邻的被拒方案）。
 
@@ -59,7 +59,7 @@ class Reason(str, Enum):
     """处置结果的原因，取第一条成立的（ADR 0054 决策八「settle-runs」一条），值即 `settle-runs --json` 里 `runs[].reason` 的取值。
     次序即定义的次序。"""
 
-    OTHER_VERSION = "other_version"                     # 提交记录由别的版本写出：本版本不处置它
+    OTHER_VERSION = "other_version"                     # 提交记录由别的格式写出（记录格式版本与本机不同）：本机的 gherkai 不处置它
     UNREADABLE = "unreadable"                           # 运行态读不出（内容解析不了）：无从做条件写
     ALREADY_FINISHED = "already_finished"               # 已结束，含结束写被别处抢先
     UNSUPPORTED_FILESYSTEM = "unsupported_filesystem"   # run 目录不过边界检查：没有试拿
@@ -83,7 +83,7 @@ class DefinitionRead(Enum):
 
     READABLE = "readable"
     MISSING = "missing"               # 提交记录不存在
-    OTHER_VERSION = "other_version"   # 头读得出、结构版本不是本版本认的
+    OTHER_VERSION = "other_version"   # 头读得出、其中的 run 记录格式版本与本机不同
     MALFORMED = "malformed"           # 内容不是 JSON 对象、定义违约（含 deadline_at 缺失或不合法）
     ACCESS_FAILED = "access_failed"   # 读取本身失败：只出现在已结束的 run 的结果里（见 `settle_run`），未结束的抛 RecordAccessFailed
 
@@ -343,7 +343,7 @@ def decide(*, lock: run_dir.LockState | None, deadline: datetime | None, now: da
 
 
 def _read_definition(run_store: RunStore, run_id: str) -> tuple[DefinitionRead, RunMeta | None, Exception | None]:
-    """读一次提交记录：(结果, 读得出时的运行定义, 读端的原异常)。结构版本不认先于别的读不出判断：`UnsupportedDefinitionSchema` 也是
+    """读一次提交记录：(结果, 读得出时的运行定义, 读端的原异常)。记录格式版本与本机不同先于别的读不出判断：`UnsupportedDefinitionSchema` 也是
     「读不出」口径里的一类（ValueError 的子类）。读取本身的失败（含云端取 jobs 对象失败）抛 `RecordAccessFailed`，不算期限读不出
     （ADR 0054 决策六）：先于「内容不合法」判断，botocore 里继承 ValueError 的异常因此不会被当成定义违约。"""
     try:
@@ -506,9 +506,12 @@ def _generate_report(target: SettleTarget, run_id: str, meta: RunMeta | None, de
 
 
 def unfinished_run_ids(target: SettleTarget) -> list[str]:
-    """不给 run 标识时要处置的 run：全部未结束（pending、running）与运行态读不出的 run，按 run 标识降序（ADR 0054 决策八「settle-runs」
-    一条）。经 `RunStore.list_runs` 列举，只保留读回未结束与运行态读不出的行：云端的状态分组索引是最终一致的，滞后时列出、读回已结束的
-    run 不列（本机按读回的状态归类，本来就不列出），两个后端同一口径。读写失败（含列举没有读完）抛 `RecordAccessFailed`。"""
+    """不给 run 标识时要处置的 run，按 run 标识降序（ADR 0054 决策八「settle-runs」一条）：按未结束的状态（pending、running）经
+    `RunStore.list_runs` 列举，范围按列举项读回的 run 级状态（`RunListing.status`，公共部分解析读出）定。未结束的在范围之内，显示不了
+    的也在（处置给出它的结果，如 `other_version` 或 `unreadable`）；已是终态的不在，其余部分解析得了解析不了都一样（已结束的 run 没有
+    可处置的）：云端的状态分组索引是最终一致的，滞后时列出、读回已结束的不列（本机按读回的状态归类，本来就不列出），两个后端同一条规则。
+    run 级状态读不出的行没有状态可归，列举途中读到的同样在范围之内；本机每次列举都读到它们，云端只找得到 `live` 分组里的（方式固有的
+    差别，ADR 0041 决策七「不合约定的记录」④）。读写失败（含列举没有读完）抛 `RecordAccessFailed`。"""
     try:
         rows = target.run_store.list_runs([Status.PENDING, Status.RUNNING], limit=None)
     except Exception as e:
@@ -516,5 +519,5 @@ def unfinished_run_ids(target: SettleTarget) -> list[str]:
         if failure is not None:
             raise failure from e
         raise
-    return [row.run_id for row in rows if row.state is None or row.state.status not in TERMINAL_STATUSES]
+    return [row.run_id for row in rows if row.status is None or row.status not in TERMINAL_STATUSES]
 

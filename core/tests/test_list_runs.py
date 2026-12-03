@@ -2,7 +2,8 @@
 
 本机侧用真目录造 run；云端侧两套：moto 建带状态分组索引的 runs 表（分区键 status_group、排序键 run_id、投影 INCLUDE
 worker_task_def_arns，与部署侧同一形态），测与本机同一批行为与读回形状，无法读取的行不占名额、非终态按读回的状态归入另有两端
-参数化对拍；moto 造不出的情形（Query 一页不足 Limit 却还有下一页、按页补读的逐页续读、索引尚未跟上导致的重复键与 STATE 已不在、
+参数化对拍；同一组原始记录喂两个 run store 的对拍（成员与名额按公共部分读出的 run 级状态、本机读了哪些头、按头里的记录格式选解析，
+以及 run 级状态读不出的记录两端找到的途径不同）；moto 造不出的情形（Query 一页不足 Limit 却还有下一页、按页补读的逐页续读、索引尚未跟上导致的重复键与 STATE 已不在、
 读回的状态已不在所请求的状态、未处理键）用只实现列举所需三样的假表测。
 """
 from __future__ import annotations
@@ -11,6 +12,7 @@ import dataclasses
 import errno
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,6 +27,7 @@ from tests.test_stores import _initial_state
 
 _LIST_INDEX = "status_group-run_id-index"
 _TABLE = "gherkai-runs-listing"
+_DEADLINE = datetime(2026, 1, 1, 1, tzinfo=timezone.utc)  # `_meta` 写下的运行期限
 
 
 def _meta(run_id: str, cli_version: str | None = "1.5.0") -> RunMeta:
@@ -83,7 +86,7 @@ def test_local_list_runs_limit_is_per_status_and_result_is_run_id_descending(loc
     # passed 有 01/02/04 三条，limit=2 取 run_id 最大的两条；failed 只有 03；合起来整体降序
     assert _ids(store.list_runs([Status.PASSED, Status.FAILED], limit=2)) == ["run-04", "run-03", "run-02"]
     assert _ids(store.list_runs([Status.PASSED, Status.FAILED], limit=None)) == ["run-04", "run-03", "run-02", "run-01"]
-    assert store.list_runs([Status.PASSED], limit=None)[-1].header == (2, "1.4.0")  # 写出版本照读、不过结构版本闸
+    assert store.list_runs([Status.PASSED], limit=None)[-1].header == (2, "1.4.0")  # 写出版本照读，只用于说明
     # 重复给出的状态不产生重复行
     assert _ids(store.list_runs([Status.PASSED, Status.PASSED], limit=1)) == ["run-04"]
     assert store.list_runs([], limit=None) == []
@@ -95,59 +98,81 @@ def _write_state_raw(root: Path, run_id: str, content: bytes) -> None:
     (run_dir / "run_state.json").write_bytes(content)
 
 
-def test_local_list_runs_lists_every_unreadable_run_regardless_of_status_and_limit(local_root: Path):
+def test_local_list_runs_lists_every_run_without_a_run_status_regardless_of_status_and_limit(local_root: Path):
+    """公共部分读不出的行没有状态可归，不论请求哪些状态都列出、不占名额；run 级状态读得出而显示不了的行按它的状态归入。"""
     store = LocalRunStore(local_root)
     _write_state_raw(local_root, "run-07", b"{not json")
-    # 状态值本版本不认识（由更新的版本写出）：本机看得到，带 detached 标记
+    # run 级状态值不在七个取值之内：公共部分读不出，头照读
     _write_state_raw(local_root, "run-08", json.dumps(
         {"run_id": "run-08", "status": "paused", "detached": True, "jobs": []}).encode())
     (local_root / "run-08" / "run_meta.json").write_text(
         json.dumps({"schema_version": 2, "cli_version": "9.0.0"}), encoding="utf-8")
-    # run 级状态认识、job 状态值不认识
+    # run 级状态认识、job 状态值不认识：状态是 passed，显示不了
     _write_state_raw(local_root, "run-09", json.dumps(
         {"run_id": "run-09", "status": "passed", "jobs": [{"scope_id": "s", "status": "paused"}]}).encode())
     _write_state_raw(local_root, "run-10", b"\xff\xfe\x00broken")  # 编码不对：同样是内容损坏
     _write_state_raw(local_root, "run-11", b"[1, 2]")  # 形态违约：不是对象
 
     rows = store.list_runs([Status.PASSED], limit=1)
-    # 无法读取的行不参与状态归入与截取：passed 仍取到 run-04 一条，五个无法读取的全部列出
+    # passed 里 run-09 在凑满之前读到、照常列出，不占名额，名额给 run-04；四个没有状态可归的全部列出
     assert _ids(rows) == ["run-11", "run-10", "run-09", "run-08", "run-07", "run-04"]
-    unreadable = {r.run_id: r for r in rows if r.state is None}
-    assert set(unreadable) == {"run-07", "run-08", "run-09", "run-10", "run-11"}
-    assert unreadable["run-08"].detached is True and unreadable["run-08"].header == (2, "9.0.0")
-    assert unreadable["run-07"].detached is False and unreadable["run-07"].header is None  # 没有 run_meta.json
-    # 只请求非终态时它们同样列出（找到即列出）
-    assert {r.run_id for r in store.list_runs([Status.PENDING], limit=None) if r.state is None} == set(unreadable)
+    by_id = {r.run_id: r for r in rows}
+    assert {r.run_id for r in rows if r.status is None} == {"run-07", "run-08", "run-10", "run-11"}
+    assert all(by_id[r].state is None and by_id[r].detached is None for r in ("run-07", "run-08", "run-09", "run-10", "run-11"))
+    assert (by_id["run-09"].status, by_id["run-09"].header) == (Status.PASSED, None)
+    assert by_id["run-08"].header == (2, "9.0.0") and by_id["run-07"].header is None  # run-07 没有 run_meta.json
+    # 只请求非终态时，没有状态可归的同样列出；run-09 的状态是 passed，不列
+    assert _ids(store.list_runs([Status.PENDING], limit=None)) == ["run-11", "run-10", "run-08", "run-07", "run-06"]
 
 
 @pytest.mark.parametrize("bad", [
     {"started_at": 1731225600},                  # 起始时刻是数字
     {"ended_at": ["2026-07-01T00:05:00Z"]},      # 结束时刻是数组
     {"message": {"text": "m"}},                  # run 级 message 是对象
-    {"jobs": [{"scope_id": "s", "status": 3}]},  # job 状态值不合法
+    {"jobs": [{"scope_id": "s", "status": 3}]},  # job 状态值不合法（run 已结束：公共部分不核 jobs，清单显示 job 计数时另核）
+    {"claim_count": "3"},                        # 两端都写的计数属性不是整数
+    {"high_water_mark": 1.5},
+    {"detached": "yes"},                         # 后台执行标记不是布尔
 ])
 def test_local_list_runs_lists_wrongly_typed_state_fields_as_unreadable(tmp_path: Path, bad: dict, lock_holder):
-    # 清单要输出的字段类型不对：列为无法读取，人读表格与 --json 都不会带出非字符串的值；提交记录头部照读
+    # 清单要输出的字段类型不对：显示不了，人读表格与 --json 都不会带出非字符串的值；run 级状态照读、按它归入，提交记录头部照读
     store = LocalRunStore(tmp_path, lock_holder=lock_holder)
     _make(store, "run-01", Status.PASSED)
     state = {"run_id": "run-01", "status": "passed", "started_at": "2026-07-01T00:00:00Z", "jobs": [], **bad}
     (tmp_path / "run-01" / "run_state.json").write_text(json.dumps(state), encoding="utf-8")
     [row] = store.list_runs([Status.PASSED], limit=None)
-    assert row.state is None and row.header == (2, "1.5.0")
-    # 无法读取的行不参与状态归入：只请求非终态时它同样列出
-    assert _ids(store.list_runs([Status.PENDING], limit=None)) == ["run-01"]
+    assert (row.status, row.state, row.detached, row.header) == (Status.PASSED, None, None, (2, "1.5.0"))
+    # 成员按 run 级状态定：只请求非终态时不列出它
+    assert store.list_runs([Status.PENDING], limit=None) == []
 
 
 @pytest.mark.parametrize("content", [b"{broken", b"[]", json.dumps({"schema_version": "x"}).encode(),
-                                     # 写端版本不是字符串：读作版本未知，不把数字转成版本串
-                                     json.dumps({"schema_version": 1, "cli_version": 150}).encode(),
-                                     json.dumps({"schema_version": 1, "cli_version": 1.5}).encode()])
-def test_local_list_runs_reads_unparseable_header_as_none(tmp_path: Path, content: bytes, lock_holder):
-    store = LocalRunStore(tmp_path, lock_holder=lock_holder)
+                                     json.dumps({"schema_version": None}).encode()])
+def test_local_list_runs_reads_unparseable_header_as_none_and_the_row_through_the_common_part(
+        tmp_path: Path, content: bytes, lock_holder):
+    """头读不到（内容解析不了、记录格式版本不是整数）：头部为 None，这一行标出记录格式，只经公共部分读，没有后台执行标记。"""
+    store = LocalRunStore(tmp_path, detached=True, lock_holder=lock_holder)
     _make(store, "run-01", Status.PASSED)
     (tmp_path / "run-01" / "run_meta.json").write_bytes(content)
     [row] = store.list_runs([Status.PASSED], limit=None)
-    assert row.state is not None and row.header is None
+    assert row.header is None and row.detached is None
+    assert row.state == RunState(run_id="run-01", status=Status.PASSED, started_at="2026-07-01T00:00:00Z",
+                                 jobs={"a.feature:3": JobState("a.feature:3", Status.PENDING)})
+
+
+@pytest.mark.parametrize("writer", [150, 1.5, None, ["1.5.0"]])
+def test_local_list_runs_keeps_the_header_when_the_writer_version_is_not_a_string(tmp_path: Path, writer, lock_holder):
+    """写出版本不是字符串（含 null）：头照读，写出版本那一项为 None（版本列显示「未知」），不把数字转成版本串；这一行按头里的记录格式
+    照常读，不因此标成记录格式未知。"""
+    store = LocalRunStore(tmp_path, detached=True, lock_holder=lock_holder)
+    _make(store, "run-01", Status.PASSED)
+    path = tmp_path / "run-01" / "run_meta.json"
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "cli_version": writer}), encoding="utf-8")
+    [row] = store.list_runs([Status.PASSED], limit=None)
+    assert row.header == (2, None)
+    assert row.state == store.load_run_state("run-01") and row.detached is True
+    # 运行期限只按记录格式判断读不读，与写出版本的形态无关
+    assert row.deadline_at == store.peek_definition_header("run-01").deadline_at == _DEADLINE
 
 
 def test_local_list_runs_missing_root_is_empty_and_bad_limit_is_rejected(tmp_path: Path):
@@ -297,7 +322,7 @@ def test_ddb_list_runs_projection_keeps_every_run_state_field(listing_table, job
 
 
 def test_ddb_list_runs_marks_unparseable_state_and_header(cloud_runs, listing_table):
-    # STATE 的 job 状态值本版本不认识；META 的结构版本不是整数
+    # STATE 的 job 状态值不是七个取值之一（头标着别的记录格式）；META 的记录格式版本不是整数；没有 META
     listing_table.put_item(Item=_state_item("run-07", "passed", jobs={"s": {"status": "paused"}}))
     listing_table.put_item(Item={"run_id": "run-07", "item_type": "META", "schema_version": 3, "cli_version": "9.0.0",
                                  "meta_json": "{}"})
@@ -306,17 +331,23 @@ def test_ddb_list_runs_marks_unparseable_state_and_header(cloud_runs, listing_ta
     listing_table.put_item(Item=_state_item("run-09", "passed"))  # 没有 META
 
     rows = {r.run_id: r for r in cloud_runs.list_runs([Status.PASSED], limit=None)}
-    assert rows["run-07"].state is None and rows["run-07"].header == (3, "9.0.0")
+    assert rows["run-07"].state is None and rows["run-07"].header == (3, "9.0.0") and rows["run-07"].status == Status.PASSED
     assert rows["run-08"].state is not None and rows["run-08"].header is None
     assert rows["run-09"].state is not None and rows["run-09"].header is None
     assert rows["run-04"].state is not None
 
 
-def test_ddb_list_runs_lists_wrongly_typed_fields_as_unreadable_and_unknown_version(cloud_runs, listing_table):
-    # 数值属性读回是 Decimal、Map 读回是 dict：都不是字符串，清单不带出它们（Decimal 连 json.dumps 都过不去）
+@pytest.mark.parametrize("record_format", ["this", "other"])
+def test_ddb_list_runs_lists_wrongly_typed_fields_as_unreadable_and_unknown_version(cloud_runs, listing_table, record_format):
+    # 数值属性读回是 Decimal、Map 读回是 dict：都不是字符串，清单不带出它们（Decimal 连 json.dumps 都过不去）。本格式的行按本格式
+    # 完整解析之后核、别的格式的行经公共部分读出之后核，同一处判断
     from decimal import Decimal
 
-    meta = {"item_type": "META", "schema_version": 1, "cli_version": "1.5.0", "meta_json": "{}"}
+    from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
+
+    version = RUN_RECORD_FORMAT_VERSION if record_format == "this" else 1
+    meta = {"item_type": "META", "schema_version": Decimal(version), "cli_version": "1.5.0", "meta_json": "{}",
+            "deadline_at": "2026-01-01T01:00:00+00:00"}
     for run_id, extra in (("run-07", {"started_at": 1731225600}), ("run-08", {"message": {"text": "m"}}),
                           ("run-09", {"jobs": {"s": {"status": 3}}})):
         listing_table.put_item(Item={**_state_item(run_id, "passed"), **extra})
@@ -326,14 +357,16 @@ def test_ddb_list_runs_lists_wrongly_typed_fields_as_unreadable_and_unknown_vers
 
     rows = {r.run_id: r for r in cloud_runs.list_runs([Status.PASSED], limit=None)}
     for run_id in ("run-07", "run-08", "run-09"):
-        assert rows[run_id].state is None and rows[run_id].header == (1, "1.5.0")
-    assert rows["run-10"].state is not None and rows["run-10"].header is None  # 写出版本未知，不把数字转成版本串
+        assert (rows[run_id].status, rows[run_id].state, rows[run_id].header) == (Status.PASSED, None, (version, "1.5.0"))
+    # 写出版本不是字符串：那一项为 None，头照读、不把数字转成版本串，这一行照常读得出；运行期限只按记录格式判断读不读
+    assert rows["run-10"].state is not None and rows["run-10"].header == (version, None)
+    assert rows["run-10"].deadline_at == (_DEADLINE if record_format == "this" else None)
 
 
 @pytest.mark.parametrize("backend", ["local", "ddb"])
 def test_explicit_null_schema_version_is_contract_violation_but_missing_key_reads_zero(request, tmp_path: Path, backend, lock_holder):
-    """头部的结构版本：缺键读作 0（早于结构版本号的写端），显式 null 是定义违约——两端同一口径。清单里违约的头部读作 None，
-    缺键的照读 (0, 写端版本)；`peek_definition_header` 对违约抛 DefinitionContractError。"""
+    """头部的记录格式版本：缺键读作 0（没有这个号的记录），显式 null 是定义违约——两端同一口径。清单里违约的头部读作 None，
+    缺键的照读 (0, 写出版本)；`peek_definition_header` 对违约抛 DefinitionContractError。"""
     from gherkai_core.errors import DefinitionContractError
 
     if backend == "local":
@@ -404,7 +437,7 @@ def test_listing_and_header_read_the_deadline_only_for_this_record_format(reques
 
 def _two_ended_store(request, tmp_path: Path, monkeypatch, backend: str):
     """两端同一组造数手段：返回 (store, 造一个可读的 passed run, 造一个无法读取的 passed run, 云端的调用记录或 None)。
-    无法读取的 run 指 run 级状态认识（仍在 passed 分组里）而 job 状态值本版本不认识；提交记录头部照常写下。云端的调用记录收集每次
+    无法读取的 run 指 run 级状态认识（仍在 passed 分组里）而 job 状态值不是七个取值之一；提交记录头部照常写下。云端的调用记录收集每次
     Query 的 Limit 与每次 BatchGetItem 读回的 run_id。"""
     bad_jobs = [{"scope_id": "s", "status": "paused"}]
     if backend == "local":
@@ -507,9 +540,183 @@ def test_list_runs_non_terminal_statuses_are_told_apart_by_read_back_status_on_b
             assert len(queries) == 1  # 一个分组、一页读完：两个非终态合成一次查询
 
 
-def test_ddb_list_runs_finds_a_non_terminal_status_unknown_to_this_version_in_live(cloud_runs, listing_table):
-    # 更新的版本写出的、本版本不认识的非终态值，沿用同一分组规则写进 live：云端也找得到，列为无法读取；不认识的终态值在自己的
-    # 分组里，不在任何被查分组之内
+# ---- 两端对拍：同一组原始记录喂两个 run store（ADR 0041 决策七「本机与云端的不对称」「不合约定的记录」「云端实现」条末）----
+
+_THIS = "this-format"  # 头：记录格式与本机相同（取 RUN_RECORD_FORMAT_VERSION），写出版本 1.5.0
+_OTHER = (1, "1.4.9")  # 头：别的记录格式写出
+
+
+def _raw_state(run_id: str, status, *, jobs=None, **extra) -> dict:
+    """本机形态的原始运行态（run_state.json 的内容）：jobs 缺省是一个与 run 同状态的 job。"""
+    jobs = [{"scope_id": "a", "status": status}] if jobs is None else jobs
+    return {"run_id": run_id, "status": status, "started_at": "2026-07-01T00:00:00Z", "jobs": jobs, "claim_count": 0, **extra}
+
+
+def _seed_both(request, tmp_path: Path, monkeypatch, records):
+    """把同一组记录写进两端：records 的每项是（运行态, 头, 状态分组）。运行态是本机形态，云端换成以 scope_id 为键的 Map、带写入序号 0；
+    状态分组为 None 时取由 run 级状态派生的值（状态读不出时不带分组）；头是（记录格式版本, 写出版本）、`_THIS` 或 None（没有提交记录）。
+    返回 (本机 store, 云端 store, 本机读过头的 run_id, 云端读回过的 run_id)，后两项是列表、每次列举之前由调用方清空。"""
+    from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
+
+    local_heads: list[str] = []
+    real_peek = LocalRunStore.peek_definition_header
+    monkeypatch.setattr(LocalRunStore, "peek_definition_header", lambda self, rid: local_heads.append(rid) or real_peek(self, rid))
+    table = request.getfixturevalue("listing_table")
+    cloud_reads: list[str] = []
+    client = table.meta.client
+    real_batch = client.batch_get_item
+
+    def batch_get_item(*, RequestItems):
+        cloud_reads.extend(dict.fromkeys(k["run_id"] for k in RequestItems[_TABLE]["Keys"]))
+        return real_batch(RequestItems=RequestItems)
+
+    monkeypatch.setattr(client, "batch_get_item", batch_get_item)
+    for state, header, group in records:
+        run_id = state["run_id"]
+        header = (RUN_RECORD_FORMAT_VERSION, "1.5.0") if header is _THIS else header
+        run_dir = tmp_path / run_id
+        run_dir.mkdir()
+        (run_dir / "run_state.json").write_text(json.dumps(state), encoding="utf-8")
+        item = {**state, "item_type": "STATE", "write_seq": 0}
+        jobs = state.get("jobs")
+        if isinstance(jobs, list) and all(isinstance(e, dict) and "scope_id" in e for e in jobs):
+            item["jobs"] = {e["scope_id"]: {k: v for k, v in e.items() if k != "scope_id"} for e in jobs}
+        if group is None and state.get("status") in {s.value for s in Status}:
+            group = ddb_module.status_group(Status(state["status"]))
+        if group is not None:
+            item["status_group"] = group
+        table.put_item(Item=item)
+        if header is not None:
+            (run_dir / "run_meta.json").write_text(
+                json.dumps({"schema_version": header[0], "cli_version": header[1]}), encoding="utf-8")
+            table.put_item(Item=_meta_item(run_id, header[0], header[1]))
+    return LocalRunStore(tmp_path), DynamoDBRunStore(table, list_index_name=_LIST_INDEX), local_heads, cloud_reads
+
+
+def _rows(rows: list[RunListing]) -> list[tuple]:
+    return [(r.run_id, r.status, r.state, r.detached, r.header) for r in rows]
+
+
+def _list_on_both(local, cloud, local_heads, cloud_reads, statuses, limit):
+    """两端各列一次：返回两端相同的列举结果（不同即失败）与两端各读了哪些 run。"""
+    local_heads.clear()
+    cloud_reads.clear()
+    on_local, on_cloud = local.list_runs(statuses, limit=limit), cloud.list_runs(statuses, limit=limit)
+    assert _rows(on_local) == _rows(on_cloud)
+    return on_local, set(local_heads), set(cloud_reads)
+
+
+_ENDED = {"ended_at": "2026-07-01T00:05:00Z", "message": "后端写下的说明"}  # 标出记录格式的可读行带的结束时刻与 run 级说明
+
+
+def _ended_records() -> list:
+    """passed 分组里自新到旧七条：S 是公共部分读不出的（run 级状态不在七个取值之内，分组仍是 passed），U 是 run 级状态读得出而显示不了的
+    （本格式的起止时刻是数字、本格式的 job 状态不认识、别的格式的说明是对象），R 是可读的（本格式；别的格式与没有提交记录的经公共部分读，
+    条目与顶层另带公共部分之外的、本格式读不了的属性）。三条 R 都带结束时刻与 run 级说明。"""
+    return [
+        (_raw_state("r9", "paused"), _THIS, "passed"),                                                  # S
+        (_raw_state("r8", "passed", started_at=1731225600), _THIS, None),                               # U
+        (_raw_state("r7", "passed", claim_count="many", future={"x": 1}, **_ENDED,
+                    jobs=[{"scope_id": "a", "status": "passed", "note": [1]}]), _OTHER, None),          # R
+        (_raw_state("r6", "passed", jobs=[{"scope_id": "a", "status": "queued"}]), _THIS, None),        # U
+        (_raw_state("r5", "passed", high_water_mark="x", **_ENDED), None, None),                        # R
+        (_raw_state("r4", "passed", message={"text": "m"}), _OTHER, None),                              # U
+        (_raw_state("r3", "passed", detached=True, ended_at="2026-07-01T00:09:00Z", message="本格式的说明"),
+         _THIS, None),                                                                                  # R
+    ]
+
+
+@pytest.mark.parametrize("limit, listed", [
+    (1, ["r9", "r8", "r7"]),                      # r6 排在第 1 条可读的 r7 之后：不读、不列
+    (2, ["r9", "r8", "r7", "r6", "r5"]),          # r4 排在第 2 条可读的 r5 之后：不读、不列
+    (3, ["r9", "r8", "r7", "r6", "r5", "r4", "r3"]),
+    (None, ["r9", "r8", "r7", "r6", "r5", "r4", "r3"]),
+])
+def test_both_run_stores_give_the_same_rows_and_read_heads_only_until_the_limit_is_met(
+        request, tmp_path: Path, monkeypatch, limit, listed):
+    """同一组记录两端列出相同的行：成员与名额按公共部分读出的 run 级状态，显示不了的行不占名额、排在第 limit 条可读的之后的不读头、
+    不列出；公共部分读不出的这一条在凑满之前读到、两端都列出。本机读了头的与云端读回的是同一组 run，正是列出的那些。"""
+    local, cloud, local_heads, cloud_reads = _seed_both(request, tmp_path, monkeypatch, _ended_records())
+    rows, heads, reads = _list_on_both(local, cloud, local_heads, cloud_reads, [Status.PASSED], limit)
+    assert _ids(rows) == listed and heads == reads == set(listed)
+    by_id = {r.run_id: r for r in rows}
+    assert by_id["r9"].status is None and by_id["r9"].state is None
+    for run_id in {"r8", "r6", "r4"} & set(listed):
+        assert (by_id[run_id].status, by_id[run_id].state, by_id[run_id].detached) == (Status.PASSED, None, None)
+    # 标出记录格式的行只经公共部分读：状态、起止时刻、说明与各 job 的状态，没有后台执行标记；本格式的行按本格式完整解析
+    common = RunState(run_id="r7", status=Status.PASSED, started_at="2026-07-01T00:00:00Z",
+                      jobs={"a": JobState("a", Status.PASSED)}, **_ENDED)
+    assert (by_id["r7"].state, by_id["r7"].detached, by_id["r7"].header) == (common, None, _OTHER)
+    if "r5" in by_id:
+        assert (by_id["r5"].state, by_id["r5"].detached, by_id["r5"].header) == (
+            dataclasses.replace(common, run_id="r5"), None, None)
+    if "r3" in by_id:
+        assert by_id["r3"].state == local.load_run_state("r3") == cloud.load_run_state("r3")
+        assert (by_id["r3"].state.ended_at, by_id["r3"].state.message) == ("2026-07-01T00:09:00Z", "本格式的说明")
+        assert by_id["r3"].detached is True
+
+
+def _live_records() -> list:
+    """live 分组里自新到旧六条：p5 公共部分读不出（未结束而 jobs 不是列表），p4 可读的 running，p3 显示不了的 running，p2 显示不了的
+    pending（本格式的认领计数不是整数），p1 可读的 pending（别的格式），p0 显示不了的 pending（没有提交记录，说明是对象）。"""
+    return [
+        (_raw_state("p5", "pending", jobs="不是列表"), _THIS, "live"),
+        (_raw_state("p4", "running"), _THIS, None),
+        (_raw_state("p3", "running", started_at=1731225600), _THIS, None),
+        (_raw_state("p2", "pending", claim_count="x"), _THIS, None),
+        (_raw_state("p1", "pending"), _OTHER, None),
+        (_raw_state("p0", "pending", message={"t": 1}), None, None),
+    ]
+
+
+@pytest.mark.parametrize("statuses, limit, listed", [
+    # 只请求 pending：显示不了的 running（p3）不因显示不了而列出，它的状态是未被请求的非终态
+    ([Status.PENDING], None, ["p5", "p2", "p1", "p0"]),
+    ([Status.PENDING], 1, ["p5", "p2", "p1"]),
+    ([Status.RUNNING], None, ["p5", "p4", "p3"]),
+    # 两个非终态各计名额：running 凑满之后的 p3 不列，pending 凑满之后的 p0 不列
+    ([Status.PENDING, Status.RUNNING], 1, ["p5", "p4", "p2", "p1"]),
+])
+def test_both_run_stores_decide_membership_of_undisplayable_rows_by_the_run_status(
+        request, tmp_path: Path, monkeypatch, statuses, limit, listed):
+    """显示不了的行与可读的行同一条成员规则：按 run 级状态判断属不属于所请求的状态（ADR 0041 决策七「本机与云端的不对称」）。"""
+    local, cloud, local_heads, cloud_reads = _seed_both(request, tmp_path, monkeypatch, _live_records())
+    rows, heads, _reads = _list_on_both(local, cloud, local_heads, cloud_reads, statuses, limit)
+    assert _ids(rows) == listed and heads == set(listed)
+    assert [r.run_id for r in rows if r.status is None] == ["p5"]
+
+
+def test_the_two_run_stores_find_rows_without_a_run_status_by_different_paths(request, tmp_path: Path, monkeypatch):
+    """run 级状态读不出的行，本机每次列举都读到；云端只在它被归入的分组被查到时才遇到，没有分组的经索引找不到（方式固有的差别，ADR 0041
+    决策七「不合约定的记录」④）。"""
+    records = [(_raw_state("q2", "paused"), _THIS, "passed"),   # 分组是 passed
+               (_raw_state("q1", 7), _THIS, None),              # 没有分组
+               (_raw_state("q0", "pending"), _THIS, None)]
+    local, cloud, _heads, _reads = _seed_both(request, tmp_path, monkeypatch, records)
+    assert _ids(local.list_runs([Status.PENDING], limit=None)) == ["q2", "q1", "q0"]
+    assert _ids(cloud.list_runs([Status.PENDING], limit=None)) == ["q0"]
+    assert _ids(local.list_runs([Status.PASSED], limit=None)) == ["q2", "q1"]
+    assert _ids(cloud.list_runs([Status.PASSED], limit=None)) == ["q2"]
+
+
+def test_ddb_list_runs_reads_the_common_part_with_the_same_criteria_as_the_gate(cloud_runs, listing_table):
+    """云端列举与后端的闸同一处判据：未结束而写入序号不是整数的行公共部分读不出、没有状态可归（读回要带上写入序号）；已结束的不核它。
+    同一条记录 `read_state_common` 同样读不出。"""
+    from gherkai_core.adapters.run_store.ddb import RunStateUnreadable
+
+    listing_table.put_item(Item=_state_item("run-07", "running", write_seq="x"))
+    listing_table.put_item(Item=_state_item("run-08", "passed", write_seq="x"))
+    rows = {r.run_id: r for r in cloud_runs.list_runs([Status.RUNNING, Status.PASSED], limit=None)}
+    assert (rows["run-07"].status, rows["run-07"].state) == (None, None)
+    assert rows["run-08"].status == Status.PASSED and rows["run-08"].state is not None
+    with pytest.raises(RunStateUnreadable):
+        cloud_runs.read_state_common("run-07")
+    assert cloud_runs.read_state_common("run-08").ended is True
+
+
+def test_ddb_list_runs_finds_a_run_status_outside_the_seven_values_only_in_a_queried_group(cloud_runs, listing_table):
+    # run 级状态不在七个取值之内（不合约定的记录）：公共部分读不出、没有状态可归。它在 live 分组里，查非终态时找得到、列出；在别的分组
+    # 里的，不在任何被查分组之内
     listing_table.put_item(Item=_state_item("run-07", "paused", status_group="live"))
     listing_table.put_item(Item=_state_item("run-08", "archived", status_group="archived"))
     rows = cloud_runs.list_runs([Status.PENDING], limit=None)
@@ -638,10 +845,18 @@ class _FakeTable:
 
 
 def _state_item(run_id: str, status: str, **extra) -> dict:
-    """直接写入的 STATE item：状态值本版本认识时由写端同一个派生函数带上分组属性（moto 的索引只收带它的 item），不认识时由调用方
+    """直接写入的 STATE item：状态值是七个取值之一时由写端同一个派生函数带上分组属性（moto 的索引只收带它的 item），其余由调用方
     在 extra 里给出。"""
     group = {"status_group": ddb_module.status_group(Status(status))} if status in {s.value for s in Status} else {}
     return {"run_id": run_id, "item_type": "STATE", "status": status, "jobs": {}, **group, **extra}
+
+
+def _meta_item(run_id: str, schema_version=None, cli_version="1.5.0") -> dict:
+    """直接写入的 META item 顶层（只有列举读的几项）：记录格式版本缺省取本机的。"""
+    from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
+
+    version = RUN_RECORD_FORMAT_VERSION if schema_version is None else schema_version
+    return {"run_id": run_id, "item_type": "META", "schema_version": version, "cli_version": cli_version}
 
 
 def test_ddb_list_runs_continues_short_pages_until_limit(monkeypatch):
@@ -781,7 +996,7 @@ def test_ddb_list_runs_dedupes_does_not_refilter_and_skips_vanished_state():
     # 索引传播期间：r2 刚收尾，同时在 live 与 passed 两个分组；r3 在 live 分组，读回已是 passed；r1 的 STATE 已不在
     table = _FakeTable(
         {"live": ["r1", "r2", "r3"], "passed": ["r2"]},
-        {("r2", "STATE"): _state_item("r2", "passed", detached=True),
+        {("r2", "STATE"): _state_item("r2", "passed", detached=True), ("r2", "META"): _meta_item("r2"),
          ("r3", "STATE"): _state_item("r3", "passed"),
          ("r1", "META"): {"run_id": "r1", "item_type": "META", "schema_version": 1, "cli_version": "1.5.0"}})
     rows = DynamoDBRunStore(table, list_index_name=_LIST_INDEX).list_runs([Status.PENDING, Status.PASSED], limit=None)
@@ -850,10 +1065,10 @@ def test_ddb_list_runs_row_found_in_a_requested_ended_group_is_listed_even_if_li
     assert len(table.batches) == 1
 
 
-def test_ddb_list_runs_unknown_run_status_read_back_is_unreadable():
+def test_ddb_list_runs_row_whose_run_status_is_outside_the_seven_values_has_no_status_and_is_unreadable():
     table = _FakeTable({"live": ["r1"]}, {("r1", "STATE"): _state_item("r1", "paused")})
     [row] = DynamoDBRunStore(table, list_index_name=_LIST_INDEX).list_runs([Status.RUNNING], limit=None)
-    assert row.run_id == "r1" and row.state is None and row.header is None
+    assert row.run_id == "r1" and row.status is None and row.state is None and row.header is None
 
 
 def test_ddb_list_runs_gives_up_after_bounded_retries(monkeypatch):

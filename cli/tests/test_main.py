@@ -7183,13 +7183,13 @@ def _seed_run(root: Path, run_id: str, status, job_statuses=(), *, detached: boo
 
 
 def _seed_raw_run_state(root: Path, run_id: str, text: str) -> None:
-    """只写一份原样的 run_state.json（损坏的、或状态值本版本不认识的），不写 run_meta.json。"""
+    """只写一份原样的 run_state.json（损坏的、或 run 级状态不在七个取值之内的），不写 run_meta.json。"""
     (root / run_id).mkdir(parents=True, exist_ok=True)
     (root / run_id / "run_state.json").write_text(text, encoding="utf-8")
 
 
 def _seed_listing_fixture(root: Path) -> None:
-    """三个终态、两个未结束（一个 submit 的、一个前台的）、一个运行态损坏、一个状态值不认识、一个不是 run 的目录。"""
+    """三个终态、两个未结束（一个 submit 的、一个前台的）、一个运行态损坏、一个 run 级状态不在七个取值之内、一个不是 run 的目录。"""
     S = Status
     _seed_run(root, "20261110T080000Z-a00001", S.PASSED, [S.PASSED, S.PASSED], ended_at="2026-11-10T08:05:00+00:00")
     _seed_run(root, "20261110T090000Z-a00002", S.FAILED, [S.PASSED, S.FAILED], ended_at="2026-11-10T09:05:00Z",
@@ -7216,8 +7216,8 @@ def _table_row(out: str, run_id: str) -> list[str]:
 
 
 def test_list_runs_local_default_lists_all_ongoing_and_newest_finished_first(tmp_path, monkeypatch, capsys):
-    """默认清单：全部未结束的 run、最近 N 条已结束的 run（按 run_id 即创建时间，不按结束时间），无法读取的找到即列出、不占 N 的名额，
-    整体按 run_id 降序；没有 run_state.json 的目录不列。"""
+    """默认清单：全部未结束的 run、最近 N 条已结束的 run（按 run_id 即创建时间，不按结束时间），run 级状态读不出的找到即列出、不占 N 的
+    名额，整体按 run_id 降序；没有 run_state.json 的目录不列。"""
     monkeypatch.setattr(m, "_installed_version", lambda: _LR_CLI)
     root = tmp_path / "reports"
     _seed_listing_fixture(root)
@@ -7308,6 +7308,7 @@ def test_list_runs_local_wrongly_typed_fields_are_unreadable_rows_and_unknown_ve
     for run_id in bad_states:
         assert by[run_id] == {"run_id": run_id, "unreadable": True, "cli_version": None}
     assert by[numeric_writer]["status"] == "passed" and by[numeric_writer]["cli_version"] is None
+    assert "detached" not in by[numeric_writer]  # 记录格式版本 1 与本机不同：只经公共部分读，没有后台执行标记
     assert m.main(["list-runs", "--report-dir", str(root)]) == 0
     out = capsys.readouterr().out
     for run_id in bad_states:
@@ -7631,12 +7632,19 @@ def test_list_runs_reads_report_dir_from_the_project_config_file(tmp_path, monke
 
 # 云端：开头读数据版本记一笔、runs 表句柄与 DescribeTable 是替身、DynamoDBRunStore 换成按调用参数返回预置清单的替身
 
-def _listing(run_id: str, status, *, detached: bool = True, header=(1, _LR_CLI), jobs=(), deadline_at=None):
+def _listing(run_id: str, status, *, displayable: bool = True, detached: bool = True,
+             header=(RUN_RECORD_FORMAT_VERSION, _LR_CLI), jobs=(), deadline_at=None):
+    """一个列举项，各字段的取法与 run store 给出的相同（`serialize.listing_row`）：status 是读回的 run 级状态（None 即公共部分读不出）；
+    displayable=False 时这一行状态读得出而显示不了。header 缺省是本机的记录格式与本 CLI 的版本；记录格式与本机不同或头读不到（标出
+    记录格式的行）时没有后台执行标记与运行期限，传入的 detached 与 deadline_at 不用。"""
     from gherkai_core.model import JobState, RunListing, RunState
-    state = None if status is None else RunState(run_id=run_id, status=status,
-                                                 jobs={f"s{i}": JobState(f"s{i}", s) for i, s in enumerate(jobs)},
-                                                 started_at="2026-11-10T08:00:00+00:00")
-    return RunListing(run_id=run_id, state=state, detached=detached, header=header, deadline_at=deadline_at)
+    this_format = header is not None and header[0] == RUN_RECORD_FORMAT_VERSION
+    state = None if status is None or not displayable else RunState(
+        run_id=run_id, status=status, jobs={f"s{i}": JobState(f"s{i}", s) for i, s in enumerate(jobs)},
+        started_at="2026-11-10T08:00:00+00:00")
+    return RunListing(run_id=run_id, status=status, state=state,
+                      detached=detached if state is not None and this_format else None, header=header,
+                      deadline_at=deadline_at if this_format else None)
 
 
 def _cloud_list_runs_env(monkeypatch, tmp_path, *, index_status="ACTIVE", index_list=True, parts=None, list_error=None,
@@ -7707,7 +7715,7 @@ def test_list_runs_cloud_checks_data_versions_then_index_then_lists_ongoing_befo
 
 def test_list_runs_cloud_merge_keeps_the_later_read_filters_by_read_back_status_and_cuts_finished(tmp_path, monkeypatch, capsys):
     """端口不复筛：非终态那次读回已是终态的 run 归入终态部分、同受 --limit 截取；两次都有的 run 保留后一次读回的；
-    无法读取的找到即列出；--status 只含一侧时只做那一次调用，读回状态不在请求里的行被滤掉。"""
+    run 级状态读不出的找到即列出；--status 只含一侧时只做那一次调用，读回状态不在请求里的行被滤掉。"""
     S = Status
     parts = {
         ("pending", "running"): [_listing("20261110T120000Z-a", S.PENDING), _listing("20261110T110000Z-c", S.RUNNING),
@@ -7731,6 +7739,34 @@ def test_list_runs_cloud_merge_keeps_the_later_read_filters_by_read_back_status_
     _list_runs_json(capsys, "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--status", "aborted",
                     "--status", "passed", "--limit", "5")
     assert [c for c in calls if c[0] == "list"] == [("list", ["passed", "aborted"], 5)]  # 状态按固定顺序，不按给出的顺序
+
+
+def test_list_runs_merge_filters_undisplayable_rows_by_their_run_status_and_does_not_count_them(tmp_path, monkeypatch, capsys):
+    """显示不了的行按读回的 run 级状态过滤（与可读的行同一条规则），终态的不占 --limit 的名额、过滤之后全部保留；run 级状态读不出的行
+    不参与过滤与截取（ADR 0041 决策七「CLI 的合并」）。"""
+    S = Status
+    parts = {
+        ("pending", "running"): [_listing("20261110T120000Z-a", S.RUNNING, displayable=False),
+                                 _listing("20261110T110000Z-b", S.PENDING, displayable=False)],
+        tuple(_TERMINAL_VALUES): [_listing("20261110T100000Z-c", S.PASSED, displayable=False),
+                                  _listing("20261110T090000Z-d", S.PASSED), _listing("20261110T080000Z-e", S.FAILED),
+                                  _listing("20261110T070000Z-f", S.FAILED, displayable=False),
+                                  _listing("20261110T060000Z-u", None)],
+    }
+    _cloud_list_runs_env(monkeypatch, tmp_path, parts=parts)
+    doc = _list_runs_json(capsys, "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--limit", "1")
+    # 可读的终态只留最新的 d；显示不了的 c、f 与没有状态可归的 u 都不占名额、全部保留
+    assert [(r["run_id"], r.get("unreadable", False)) for r in doc["runs"]] == [
+        ("20261110T120000Z-a", True), ("20261110T110000Z-b", True), ("20261110T100000Z-c", True),
+        ("20261110T090000Z-d", False), ("20261110T070000Z-f", True), ("20261110T060000Z-u", True)]
+
+    parts = {("running",): [_listing("20261110T120000Z-a", S.RUNNING, displayable=False),
+                            _listing("20261110T110000Z-b", S.PENDING, displayable=False),
+                            _listing("20261110T095000Z-x", S.PASSED, displayable=False),
+                            _listing("20261110T060000Z-u", None)]}
+    _cloud_list_runs_env(monkeypatch, tmp_path, parts=parts)
+    doc = _list_runs_json(capsys, "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--status", "running")
+    assert [r["run_id"] for r in doc["runs"]] == ["20261110T120000Z-a", "20261110T060000Z-u"]
 
 
 def test_list_runs_cloud_limit_does_not_cut_ongoing_runs(tmp_path, monkeypatch, capsys):

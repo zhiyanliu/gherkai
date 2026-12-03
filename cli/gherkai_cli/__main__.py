@@ -3211,10 +3211,11 @@ def _merge_run_listings(run_store, wanted: frozenset, *, limit: int) -> list:
     """两次 `RunStore.list_runs` 合并成一份清单（ADR 0041 决策七「CLI 的合并」）。
 
     先非终态（`limit=None`）、后终态（`limit=limit`），`wanted` 只含一侧的状态时只做那一次调用。端口不按状态复筛，所以这里
-    按 `wanted` 过滤**读回的**状态；按 run_id 去重，两份都有时保留后一次读回的那份（运行态只向终态推进，后读的不会更旧）；
-    读回的状态是终态的部分按 run_id 降序截前 `limit` 条，最后整体按 run_id 降序。先非终态的依据：正常生命周期里 run 只从非终态
-    的分组走向终态分组（收尾的那次写同时改分组），先查非终态才不会漏掉两次调用之间收尾的 run；这一顺序收窄了「两次调用之间换状态、
-    或云端索引尚未跟上，run 在两份结果里都不出现」的窗口。无法读取的行（`state` 为 None）没有可用的状态，不参与过滤与截取、找到即列出。
+    按 `wanted` 过滤**读回的** run 级状态（`RunListing.status`，显示不了的行同样按它）；按 run_id 去重，两份都有时保留后一次读回的那份
+    （运行态只向终态推进，后读的不会更旧）；读回的状态是终态的可读行按 run_id 降序截前 `limit` 条，显示不了的终态行不占名额、过滤之后
+    全部保留，最后整体按 run_id 降序。先非终态的依据：正常生命周期里 run 只从非终态的分组走向终态分组（收尾的那次写同时改分组），先查
+    非终态才不会漏掉两次调用之间收尾的 run；这一顺序收窄了「两次调用之间换状态、或云端索引尚未跟上，run 在两份结果里都不出现」的窗口。
+    run 级状态读不出的行（`status` 为 None）没有状态可归，不参与过滤与截取、找到即列出。
     """
     found: dict = {}
     for part, part_limit in ((_LIST_RUNS_NON_TERMINAL, None), (_LIST_RUNS_TERMINAL, limit)):
@@ -3223,12 +3224,13 @@ def _merge_run_listings(run_store, wanted: frozenset, *, limit: int) -> list:
             continue
         for item in run_store.list_runs(statuses, limit=part_limit):
             found[item.run_id] = item
-    unreadable = [i for i in found.values() if i.state is None]
-    readable = [i for i in found.values() if i.state is not None and i.state.status in wanted]
-    ongoing = [i for i in readable if i.state.status not in TERMINAL_STATUSES]
-    finished = sorted((i for i in readable if i.state.status in TERMINAL_STATUSES),
+    stateless = [i for i in found.values() if i.status is None]
+    kept = [i for i in found.values() if i.status is not None and i.status in wanted]
+    ongoing = [i for i in kept if i.status not in TERMINAL_STATUSES]
+    finished = sorted((i for i in kept if i.status in TERMINAL_STATUSES and i.state is not None),
                       key=lambda i: i.run_id, reverse=True)[:limit]
-    return sorted(unreadable + ongoing + finished, key=lambda i: i.run_id, reverse=True)
+    undisplayable = [i for i in kept if i.status in TERMINAL_STATUSES and i.state is None]
+    return sorted(stateless + ongoing + finished + undisplayable, key=lambda i: i.run_id, reverse=True)
 
 
 def _run_noun(wanted: frozenset) -> str:

@@ -346,6 +346,11 @@ def test_read_state_common_gives_the_four_outcomes_from_one_strongly_consistent_
         ddb_run_store._table.put_item(Item={**item, **broken})
         with pytest.raises(RunStateUnreadable):
             ddb_run_store.read_state_common("open")
+        # 同样的损坏落在 run 级状态已是终态的记录上：先读 run 级状态，已结束即到此为止，不算读不出
+        if "status" not in broken:
+            ddb_run_store._table.put_item(Item={**item, **broken, "status": "failed"})
+            common = ddb_run_store.read_state_common("open")
+            assert (common.status, common.ended) == (Status.FAILED, True)
 
 
 def test_state_from_common_reads_the_rest_from_the_same_item_and_reports_it_unreadable(ddb_run_store, monkeypatch):

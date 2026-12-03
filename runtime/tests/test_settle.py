@@ -103,7 +103,7 @@ class _Holder:
 
 
 def _set_definition(root: Path, kind: str, run_id: str = _RID) -> None:
-    """把这个 run 的提交记录改成 kind：missing 删去、malformed 写坏、bad_deadline 期限不是时刻、other_version 结构版本改成别的版本的。"""
+    """把这个 run 的提交记录改成 kind：missing 删去、malformed 写坏、bad_deadline 期限不是时刻、other_version 记录格式版本改成与本机不同的。"""
     path = root / run_id / "run_meta.json"
     if kind == "missing":
         path.unlink()
@@ -256,7 +256,7 @@ def test_each_combination_gets_its_reason_and_only_the_settled_ones_write(
 
 
 def test_the_result_carries_what_the_decision_used(tmp_path, monkeypatch, lock_holder):
-    """结果里带判定用到的结构化字段：别的版本写出时是读端的原异常（带两边的结构版本与写出它的版本），运行态读不出时是解析的原异常，
+    """结果里带判定用到的结构化字段：别的格式写出时是读端的原异常（带两边的记录格式版本与写出它的版本），运行态读不出时是解析的原异常，
     文件系统不在清单里时是边界检查的结论与类型，锁不可用时是取锁的原错误。"""
     root = tmp_path / "reports"
     _make_run(root, lock_holder, run_id="20261121T120001Z-000001")
@@ -666,14 +666,14 @@ def test_an_end_write_contended_until_its_retries_run_out_is_uncertain(cloud, mo
     写入竞争，写成与否同样不确定。"""
     import time
 
-    from gherkai_core.adapters.run_store import ddb
+    from gherkai_core.serialize import WRITE_SEQ_KEY
 
     cloud.run()
     real_update = cloud.table.update_item
 
     def update_item(**kw):
         real_update(Key={"run_id": _CLOUD_RID, "item_type": "STATE"}, UpdateExpression="ADD #ws :one",
-                    ExpressionAttributeNames={"#ws": ddb._WRITE_SEQ_ATTR}, ExpressionAttributeValues={":one": 1})
+                    ExpressionAttributeNames={"#ws": WRITE_SEQ_KEY}, ExpressionAttributeValues={":one": 1})
         return real_update(**kw)
 
     cloud.table.update_item = update_item
@@ -804,17 +804,52 @@ class _ListedStore:
 
 
 def test_the_runs_to_settle_leave_out_listed_runs_that_read_back_finished():
-    """经未结束的分组列出、读回已结束的行（索引滞后）不在要处置的 run 里；读回未结束的与运行态读不出的照常在其中，次序照列举的次序。"""
+    """范围按列举项读回的 run 级状态定：经未结束的分组列出、读回已结束的行（索引滞后）不在要处置的 run 里，显示不了的也一样；读回未结束
+    的（显示得了与否都一样）与 run 级状态读不出的照常在其中，次序照列举的次序。"""
     from gherkai_core.model import RunListing, RunState
 
-    def row(run_id, status):
-        state = None if status is None else RunState(run_id=run_id, status=status, jobs={})
-        return RunListing(run_id=run_id, state=state, detached=True, header=None, deadline_at=None)
+    def row(run_id, status, *, displayable=True):
+        state = RunState(run_id=run_id, status=status, jobs={}) if status is not None and displayable else None
+        return RunListing(run_id=run_id, status=status, state=state, detached=None, header=None, deadline_at=None)
 
-    rows = [row("r4", Status.RUNNING), row("r3", Status.PASSED), row("r2", None), row("r1", Status.PENDING),
+    rows = [row("r6", Status.RUNNING, displayable=False), row("r5", Status.PASSED, displayable=False),
+            row("r4", Status.RUNNING), row("r3", Status.PASSED), row("r2", None), row("r1", Status.PENDING),
             row("r0", Status.ABORTED)]
     target = settle.SettleTarget(run_store=_ListedStore(rows), result_store=None, report_store=None, run_dirs=None)
-    assert settle.unfinished_run_ids(target) == ["r4", "r2", "r1"]
+    assert settle.unfinished_run_ids(target) == ["r6", "r4", "r2", "r1"]
+
+
+@pytest.mark.parametrize("backend", ["local", "cloud"])
+def test_the_runs_to_settle_are_scoped_by_the_run_status_on_both_backends(request, tmp_path, lock_holder, backend):
+    """同一对不合约定的样本两端同一结果：run 级状态是 passed 而某个 job 的状态坏了的不在范围之内（已结束的 run 没有可处置的）；run 级
+    状态坏了的没有状态可归，在范围之内（云端这一条仍在 live 分组里，找得到）。可读、未结束的照常在其中。"""
+    open_id, ended_id, stateless_id = "20261121T120001Z-000001", "20261121T120002Z-000002", "20261121T120003Z-000003"
+    if backend == "local":
+        root = tmp_path / "reports"
+        for run_id in (open_id, ended_id, stateless_id):
+            _make_run(root, lock_holder, run_id=run_id)
+
+        def corrupt(run_id, **attrs):
+            path = root / run_id / "run_state.json"
+            d = json.loads(path.read_text(encoding="utf-8"))
+            if "job_status" in attrs:
+                d["jobs"][0]["status"] = attrs.pop("job_status")
+            path.write_text(json.dumps({**d, **attrs}), encoding="utf-8")
+        target = settle.local_target(root)
+    else:
+        cloud = request.getfixturevalue("cloud")
+        for run_id in (open_id, ended_id, stateless_id):
+            cloud.run(run_id)
+
+        def corrupt(run_id, **attrs):
+            item = cloud.state_item(run_id)
+            if "job_status" in attrs:
+                item["jobs"]["a"]["status"] = attrs.pop("job_status")
+            cloud.table.put_item(Item={**item, **attrs})  # 状态分组照旧是 live
+        target = cloud.target(listing=True)
+    corrupt(ended_id, status="passed", job_status="queued")
+    corrupt(stateless_id, status="paused")
+    assert settle.unfinished_run_ids(target) == [stateless_id, open_id]
 
 
 def test_a_listing_that_cannot_be_read_in_full_is_a_record_failure():
@@ -996,7 +1031,7 @@ def test_a_run_ended_elsewhere_between_the_read_and_the_end_write_is_already_fin
 
 
 def test_finished_and_unreadable_runs_are_decided_without_opening_the_run_dir(tmp_path, lock_holder):
-    """已结束、运行态读不出、提交记录由别的版本写出的 run 不打开 run 目录、不做边界检查、不试拿（ADR 0054 决策八「处置的次序」）。"""
+    """已结束、运行态读不出、提交记录由别的格式写出的 run 不打开 run 目录、不做边界检查、不试拿（ADR 0054 决策八「处置的次序」）。"""
     root = tmp_path / "reports"
     store = _make_run(root, lock_holder, run_id="20261121T120001Z-000001", claim=())
     assert store.end_run("20261121T120001Z-000001", RUN_ENDINGS["interrupt"], ended_at="t") is True
@@ -1205,7 +1240,7 @@ def test_a_named_detail_that_cannot_be_read_leaves_the_run_settled_without_a_rep
 
 
 def _batch_root(tmp_path, lock_holder) -> Path:
-    """五个 run：持锁的、管它的进程已不在的、已结束的、运行态读不出的、提交记录由别的版本写出的。"""
+    """五个 run：持锁的、管它的进程已不在的、已结束的、运行态读不出的、提交记录由别的格式写出的。"""
     root = tmp_path / "reports"
     _make_run(root, lock_holder, run_id="20261121T120005Z-000005")
     gone = _Holder()
@@ -1221,7 +1256,7 @@ def _batch_root(tmp_path, lock_holder) -> Path:
 
 
 def test_the_runs_to_settle_are_the_unfinished_and_unreadable_ones_in_descending_order(tmp_path, lock_holder):
-    """要处置的是未结束与运行态读不出的 run（已结束的不在其中，提交记录由别的版本写出的也在其中、由处置给出 other_version），按 run
+    """要处置的是未结束与运行态读不出的 run（已结束的不在其中，提交记录由别的格式写出的也在其中、由处置给出 other_version），按 run
     标识降序；只列举、不处置，记录逐字节不变。"""
     root = _batch_root(tmp_path, lock_holder)
     before = {rid: _state_bytes(root, rid) for rid in os.listdir(root)}

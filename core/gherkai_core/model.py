@@ -747,21 +747,26 @@ class DefinitionHeader(NamedTuple):
 
 @dataclass(frozen=True)
 class RunListing:
-    """列举 run 时的一项（`RunStore.list_runs` 的返回元素，ADR 0041 决策七「core 端口」）。
+    """列举 run 时的一项（`RunStore.list_runs` 的返回元素，ADR 0041 决策七「core 端口」）。一行读不读得出与各字段的取法都在
+    `serialize.listing_row` 一处，两个 run store 共用。
 
     `run_id` 恒有：本机取自 run 目录名、云端取自索引返回的主键，不依赖运行态能否解析，供调用方排序与去重。
-    `state` 是读回的当前运行态；读回了但解析不了（形态违约、状态值本版本不认识、清单要输出的字段类型不对——起止时刻或 run 级
-    message 不是字符串）时为 None，即这一行无法读取。
-    `detached` 是 run 的后台执行标记（ADR 0034），与运行态存在同一处、读回即有；它是执行环境属性，所以不进 RunState、
-    只作为列举项的字段出现。`header` 是 `RunStore.peek_definition_header` 前两项那一对值（记录格式版本、写出版本），
-    提交记录不存在、内容解析不了或写端版本不是字符串时为 None。
+    `status` 是运行态公共部分解析的第一步读出的 run 级状态（`serialize.listed_status`）；公共部分读不出时为 None，这一行没有状态可归。
+    清单的成员与不给 run 标识的处置的范围都按它定，所以它单列：`state` 为 None 时它仍可能有值。
+    `state` 是读回的当前运行态，记录格式与本机相同的按本格式完整解析，标出记录格式的（头读不到或记录格式不同）只经公共部分读出；
+    这一行显示不了（公共部分读不出、按本格式解析不了、清单要显示的字段读不出或类型不对）时为 None，即这一行无法读取。
+    `detached` 是 run 的后台执行标记（ADR 0034），与运行态存在同一处、读回即有；它是执行环境属性，所以不进 RunState、只作为列举项的
+    字段出现。只对记录格式与本机相同、读得出的行给出，其余（标出记录格式的行与无法读取的行）为 None。
+    `header` 是提交记录头部那一对值（记录格式版本、写出版本），提交记录不存在或内容解析不了（含记录格式版本不是整数）时为 None；
+    写出版本不是字符串时那一项为 None，头照旧（`serialize.listing_header`）。
     `deadline_at` 是提交记录里的运行期限（ADR 0054 决策二），带时区；与头部同一次读出，只对记录格式与本机相同的 run 读
     （`serialize.listing_deadline`），读不到（头读不到、记录格式不同、没有这一项或不是合法的期限）为 None。清单的期限提示
     用它（ADR 0041 决策七「人读形态」）。
     """
 
     run_id: str
+    status: Status | None
     state: RunState | None
-    detached: bool
+    detached: bool | None
     header: tuple[int, str | None] | None
     deadline_at: datetime | None

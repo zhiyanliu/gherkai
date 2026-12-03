@@ -1278,7 +1278,7 @@ def test_local_run_store_write_entries_refuse_a_corrupted_run_state(tmp_path: Pa
     path.write_text("{not json", encoding="utf-8")
     other = LocalRunStore(tmp_path / "runs")
     [row] = other.list_runs([Status.PENDING, Status.RUNNING], limit=None)
-    assert (row.run_id, row.state, row.detached) == ("run-p", None, False)
+    assert (row.run_id, row.status, row.state, row.detached) == ("run-p", None, None, None)  # 没有状态可归，也不给后台执行标记
     running = RunState(run_id="run-p", status=Status.RUNNING, high_water_mark=1,
                        jobs={sid: JobState(scope_id=sid, status=Status.RUNNING, session_id="s1")})
     for write in (lambda: other.update_job_state("run-p", JobState(scope_id=sid, status=Status.RUNNING)),
