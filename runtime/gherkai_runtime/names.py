@@ -61,6 +61,9 @@ DATA_VERSIONS_FIELDS = (RUN_RECORD_FORMAT_FIELD, WORKER_PROTOCOL_FIELD, BACKEND_
 # 调用点一律引常量、不写裸字面量——推送方/解析方/IaC/Lambda 拼的必须是同一个键。
 BACKEND_VERSION_KEY = "version"        # 后端版本戳（stack 资源随部署事务写；提交侧 skew 比对读）
 DATA_VERSIONS_KEY = "data-versions"  # 数据版本参数（stack 资源随部署事务写，ADR 0037 决策 6；名字属跨版本不变的约定，见上一段）
+# 版本戳的值在部署时取不到发行版本时写下的字面量（ADR 0037 决策 6「版本戳」）：写的一方、stack 对传入值的校验与显示的一方共用这一个，
+# 读到它的地方显示为「未知」
+UNKNOWN_RELEASE_VERSION = "unknown"
 DEVICE_FARM_PROJECT_KEY = "device-farm-project"  # 云端 Device Farm 项目 ARN（deploy 找回或建立后写，ADR 0051 决策 10；提交侧填设备请求时读）
 VPC_KEY = "vpc"                      # 生效的 VPC 取值（部署方三态比对读，ADR 0037 决策 6）
 WORKER_VARIANT_ROOT_KEY = "worker-variant"  # 对应关系记录 `worker-variant/<engine>/<variant>` 的根（按路径列举时用；单条键走 worker_variant_key）

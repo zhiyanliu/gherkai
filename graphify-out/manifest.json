@@ -744,9 +744,9 @@
     "semantic_hash": ""
   },
   "runtime/gherkai_runtime/names.py": {
-    "mtime": 1796277773.84914,
-    "seen": 1796278244.1345549,
-    "ast_hash": "e33a60729f490343c8502d3f202b6845",
+    "mtime": 1796278310.926983,
+    "seen": 1796278370.665525,
+    "ast_hash": "eb04876ca6376ec44e7ef393329d497d",
     "semantic_hash": ""
   },
   "runtime/gherkai_runtime/tunnel.py": {
@@ -1140,9 +1140,9 @@
     "semantic_hash": ""
   },
   "deploy_aws/gherkai_deploy_aws/names.py": {
-    "mtime": 1796277714.9179914,
-    "seen": 1796278244.134464,
-    "ast_hash": "fb1c40762e01afd92ff7365791f5ab85",
+    "mtime": 1796278321.2591069,
+    "seen": 1796278370.665422,
+    "ast_hash": "abc5fb9fafa0ce1d189098e2c0af46e6",
     "semantic_hash": ""
   },
   "deploy_aws/gherkai_deploy_aws/stack.py": {
@@ -2994,9 +2994,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796277714.953945,
-    "seen": 1796278244.134628,
-    "ast_hash": "9f02f5f15853685bc6edbfedbe0c72ad",
+    "mtime": 1796278358.659814,
+    "seen": 1796278370.665604,
+    "ast_hash": "9e02a252ef945bd4b7ad405dea30d146",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {

@@ -1,17 +1,17 @@
 # Graph Report - yaozhou  (2026-12-03)
 
 ## Corpus Check
-- 529 files · ~1,213,195 words
+- 529 files · ~1,213,286 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 31 file(s) not represented in the graph (top: (none) 17, .feature 7, .xml 6)
 
 ## Summary
-- 17715 nodes · 42977 edges · 578 communities (409 shown, 169 thin omitted)
-- Extraction: 91% EXTRACTED · 9% INFERRED · 0% AMBIGUOUS · INFERRED: 3679 edges (avg confidence: 0.88)
+- 17715 nodes · 42978 edges · 578 communities (409 shown, 169 thin omitted)
+- Extraction: 91% EXTRACTED · 9% INFERRED · 0% AMBIGUOUS · INFERRED: 3680 edges (avg confidence: 0.88)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `860235af`
+- Built from commit: `f9b5e9da`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -598,16 +598,16 @@
 10. `JobResult` - 163 edges
 
 ## Surprising Connections (you probably didn't know these)
-- `补-2（code，S）` --references--> `_submit_cloud()`  [INFERRED]
-  docs/journey/0021-run-ownership-implementation-clue-map.md → cli/gherkai_cli/__main__.py
-- `查看-6（mixed，S）` --references--> `check_report_dir()`  [INFERRED]
-  docs/journey/0021-run-ownership-implementation-clue-map.md → core/gherkai_core/adapters/run_store/run_dir.py
-- `实测依据` --references--> `console_url()`  [INFERRED]
-  docs/adr/0051-device-session-lifecycle-and-app-distribution.md → core/gherkai_core/device_session.py
 - `词表与退役词` --references--> `test_each_write_entry_keeps_top_level_extras()`  [INFERRED]
   docs/journey/0018-run-ownership-adr-writeback-plan.md → core/tests/test_conditional_writes.py
-- `5. 收尾顺序、终结四阶段与退出码` --references--> `stop_reason()`  [INFERRED]
-  docs/adr/0051-device-session-lifecycle-and-app-distribution.md → core/tests/test_project.py
+- `查看-6（mixed，S）` --references--> `check_report_dir()`  [INFERRED]
+  docs/journey/0021-run-ownership-implementation-clue-map.md → core/gherkai_core/adapters/run_store/run_dir.py
+- `补-2（code，S）` --references--> `_submit_cloud()`  [INFERRED]
+  docs/journey/0021-run-ownership-implementation-clue-map.md → cli/gherkai_cli/__main__.py
+- `13. 隧道鉴权：令牌换 cookie，worker 预热一次，桌面、Android、iOS 一条路` --references--> `overdue_at()`  [INFERRED]
+  docs/adr/0051-device-session-lifecycle-and-app-distribution.md → core/gherkai_core/run_deadline.py
+- `查看-4（code，M）` --references--> `past_overdue()`  [INFERRED]
+  docs/journey/0021-run-ownership-implementation-clue-map.md → core/gherkai_core/run_deadline.py
 
 ## Import Cycles
 - None detected.
@@ -2315,7 +2315,7 @@ Nodes (94): cli/DEVELOPMENT.md, cli 包 contributor 文档, gherkai 命令行发
   docs/diagrams/run-execution.svg · relation: references
 
 ## Knowledge Gaps
-- **505 isolated node(s):** `Dispatch`, `FailureExitDeps`, `Job`, `Scenario`, `ScopeIo` (+500 more)
+- **505 isolated node(s):** `DeviceWarmup`, `AdapterRegistry`, `AppiumConnector`, `CapabilityProbe`, `DeviceFinalizer` (+500 more)
   These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 8070 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
 - **169 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
@@ -2323,15 +2323,15 @@ Nodes (94): cli/DEVELOPMENT.md, cli 包 contributor 文档, gherkai 命令行发
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `Midscene 引擎开发笔记（contributor）` connect `ADR 0044: 引擎模型选择与覆盖` to `device_reprobe 使用说明（Midscene 设备模块的真机重新探测）`, `ADR 0024: worker–core 协议`, `bin.mts`, `User Guide 入口`, `CONTRIBUTING（contributor 入口）`?**
-  _High betweenness centrality (0.163) - this node is a cross-community bridge._
+  _High betweenness centrality (0.184) - this node is a cross-community bridge._
 - **Are the 370 inferred relationships involving `Status` (e.g. with `_cmd_list_runs()` and `run_job_counts()`) actually correct?**
   _`Status` has 370 INFERRED edges - model-reasoned connections that need verification._
-- **What connects `Dispatch`, `FailureExitDeps`, `Job` to the rest of the system?**
+- **What connects `DeviceWarmup`, `AdapterRegistry`, `AppiumConnector` to the rest of the system?**
   _505 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `guard.mts` be split into smaller, more focused modules?**
   _Cohesion score 0.0539906103286385 - nodes in this community are weakly interconnected._
 - **Why does `tsx` connect `package.json` to `bin.mts`?**
-  _High betweenness centrality (0.082) - this node is a cross-community bridge._
+  _High betweenness centrality (0.084) - this node is a cross-community bridge._
 
 ### Low-confidence Hints
 _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._
