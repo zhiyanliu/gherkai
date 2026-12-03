@@ -73,8 +73,9 @@ def test_a_valid_value_gives_the_three_values_in_the_parameter_key_order():
     json.dumps({"run_record_format": "2", "worker_protocol": 2, "backend_interface": 1}),
     json.dumps({"run_record_format": None, "worker_protocol": 2, "backend_interface": 1}),
     "[" * 100_000,                                                                                # 嵌套过深：读不懂，不抛
+    "\x0c" + json.dumps({"run_record_format": 2, "worker_protocol": 2, "backend_interface": 1}) + "\x0c",  # 原值原样判读，不先去空白
 ], ids=["not-json", "array", "string", "number", "null", "missing-key", "extra-key", "zero", "negative", "bool",
-        "float", "string-value", "null-value", "deep-nesting"])
+        "float", "string-value", "null-value", "deep-nesting", "form-feed-wrapped"])
 def test_contents_that_cannot_be_read(raw):
     assert dv.parse_data_versions(raw) is None
 
