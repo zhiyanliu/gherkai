@@ -2,6 +2,7 @@
 // 字节读起，拒绝说明与它读同一份跨语言夹具 engines/fixtures/worker-refusals.json、逐字相等。运行：node --import tsx --test。
 import { test } from "node:test";
 import assert from "node:assert";
+import { constants as bufferConstants } from "node:buffer";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
@@ -9,7 +10,7 @@ import * as path from "node:path";
 import { spawn } from "node:child_process";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { precheckJob, precheckTarget, Refusal, targetLabel, type TargetEntry } from "../lib/precheck.mjs";
+import { MAX_JOB_NESTING, MAX_NUMBER_LITERAL_CHARS, precheckJob, precheckTarget, Refusal, targetLabel, type TargetEntry } from "../lib/precheck.mjs";
 import { JobSource, WORKER_PROTOCOL_VERSION } from "../lib/job-source.mjs";
 import { WORKER_TARGETS } from "./run-scope.mjs";
 
@@ -19,10 +20,13 @@ const DESKTOP_ONLY_TARGETS = [{ device: "desktop", ui_kinds: ["web"] }];
 const FIXTURES = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../fixtures");
 interface JobCase {
   name: string; base?: string; unset?: string[]; set?: Record<string, unknown>; literal?: Record<string, string>;
-  nested_arrays?: Record<string, number>; line?: string; line_hex?: string; message: string | null; scope_id?: string;
+  nested_arrays?: Record<string, number>; long_integers?: Record<string, number>; escaped_newlines?: Record<string, number>;
+  line?: string; line_hex?: string; message: string | null; scope_id?: string;
 }
 const REFUSALS = JSON.parse(fs.readFileSync(path.join(FIXTURES, "worker-refusals.json"), "utf-8")) as {
   worker_protocol_version: number;
+  max_job_nesting: number;
+  max_number_literal_chars: number;
   targets: TargetEntry[];
   job_cases: JobCase[];
 };
@@ -53,6 +57,8 @@ function caseLine(c: JobCase): Buffer {
   }
   const literals = Object.entries(c.literal ?? {});
   for (const [p, depth] of Object.entries(c.nested_arrays ?? {})) literals.push([p, "[".repeat(depth) + "]".repeat(depth)]);
+  for (const [p, digits] of Object.entries(c.long_integers ?? {})) literals.push([p, "1".repeat(digits)]);
+  for (const [p, count] of Object.entries(c.escaped_newlines ?? {})) literals.push([p, `"${"\\n".repeat(count)}"`]);
   literals.forEach(([p], i) => {
     const [holder, key] = slot(job, p);
     holder[key] = `@@literal${i}@@`;
@@ -62,13 +68,20 @@ function caseLine(c: JobCase): Buffer {
   return Buffer.from(text, "utf-8");
 }
 
+/** 拒绝时 scope_done 应带的 scopeId：夹具写明的 scope_id，省略时即 base 那份 job 的 scope.id（夹具的 _comment）。 */
+function expectedScopeId(c: JobCase): string {
+  if (c.scope_id !== undefined) return c.scope_id;
+  const scope = GOLDEN[c.base!].scope as { id: string };
+  return scope.id;
+}
+
 function caseNamed(name: string): JobCase {
   const c = REFUSALS.job_cases.find((x) => x.name === name);
   assert.ok(c, name);
   return c;
 }
 
-test("同一行 job 交给两个 worker 得到同一个放行或拒绝、拒绝时同一句（跨语言夹具逐条相等）：不是 JSON 对象一句；版本不同只在两边都有值时说，没有记下与不是整数各是一句；先核协议版本、再核形态、最后核目标与预算；整数按原始行里的字面量判断；形态违约点名缺了哪个键或不合哪一条", () => {
+test("同一行 job 交给两个 worker 得到同一个放行或拒绝、拒绝时同一句（跨语言夹具逐条相等）：解析之前的文本预检按文本从前往后报先遇到的嵌套过深或数字过长，各一句；不是 JSON 对象一句；版本不同只在两边都有值时说，没有记下与不是整数各是一句；先核协议版本、再核形态、最后核目标与预算；整数按原始行里的字面量判断；形态违约点名缺了哪个键或不合哪一条", () => {
   assert.ok(REFUSALS.job_cases.length > 0);
   for (const c of REFUSALS.job_cases) {
     const line = caseLine(c);
@@ -79,19 +92,30 @@ test("同一行 job 交给两个 worker 得到同一个放行或拒绝、拒绝�
     } else {
       assert.ok(got instanceof Refusal, c.name);
       assert.equal(got.message, c.message, c.name);
-      if (c.scope_id !== undefined) assert.equal(got.scopeId, c.scope_id, c.name);
+      assert.equal(got.scopeId, expectedScopeId(c), c.name);
       // 事件核对要求能按 UTF-8 编码的非空字符串
       assert.ok(typeof got.scopeId === "string" && got.scopeId.length > 0 && !/\p{Cs}/u.test(got.scopeId), c.name);
     }
   }
 });
 
-test("夹具里要紧的写法确实到了原始字节：literal 的位置保留 2.0、2e0、\\ud800 这类写法（JSON.stringify 之后再替换），不经解析抹平；nested_arrays 写成嵌套的数组", () => {
+test("夹具里要紧的写法确实到了原始字节：literal 的位置保留 2.0、2e0、\\ud800 这类写法（JSON.stringify 之后再替换），不经解析抹平；nested_arrays 写成嵌套的数组，long_integers 写成给定位数的整数，escaped_newlines 写成由 \\n 转义组成的字符串", () => {
+  assert.ok(caseLine(caseNamed("passes_string_of_8000000_escapes")).toString("utf-8").includes(`"futureKey":"${"\\n".repeat(8_000_000)}"`));
   assert.match(caseLine(caseNamed("version_decimal_point")).toString("utf-8"), /"schemaVersion":2\.0[,}]/);
   assert.match(caseLine(caseNamed("version_exponent")).toString("utf-8"), /"schemaVersion":2e0[,}]/);
   assert.match(caseLine(caseNamed("step_index_decimal_point")).toString("utf-8"), /"index":1\.0[,}]/);
   assert.match(caseLine(caseNamed("scope_id_lone_surrogate")).toString("utf-8"), /"id":"a\\ud800"[,}]/);
   assert.match(caseLine(caseNamed("nesting_beyond_both_parsers")).toString("utf-8"), /"x":\[{1000}/);
+  assert.match(caseLine(caseNamed("integer_5000_digits_in_unknown_key")).toString("utf-8"), /"futureKey":1{5000}[,}]/);
+  assert.match(caseLine(caseNamed("nesting_33_levels_mixed")).toString("utf-8"), /"futureKey":\{"k":\[\{"k":\[/);
+});
+
+test("job 行解出的字符数超过运行时的字符串长度上限时读不成文本，与不是 UTF-8 的行同一句、scopeId 记 unknown，不抛出", () => {
+  // 解码器对这样长的行抛出的不是 TypeError：自检只接不是 UTF-8 的那一种时，这一行让 worker 以 1 退出、没有 scope_done
+  const got = precheckJob(Buffer.alloc(bufferConstants.MAX_STRING_LENGTH + 1, 0x20), REFUSALS.targets);
+  assert.ok(got instanceof Refusal);
+  assert.equal(got.message, caseNamed("not_utf8").message);
+  assert.equal(got.scopeId, "unknown");
 });
 
 test("运行时不提供 JSON 解析的源文本时，worker 在任何入口之前以 1 退出并说明需要的 Node.js 版本，不把每个 job 说成协议版本不是整数（真子进程，用 V8 的开关关掉这项功能）", async () => {
@@ -132,8 +156,9 @@ test("core 的官方事件样本里执行前失败那一条取本 worker 的实�
   assert.equal(sampled.message, got.message);
 });
 
-test("本 worker 的协议版本常量与跨语言 golden、拒绝说明的夹具一致", () => {
+test("本 worker 的协议版本常量与跨语言 golden、拒绝说明的夹具一致；文本预检的两个上限与夹具一致", () => {
   assert.equal(REFUSALS.worker_protocol_version, WORKER_PROTOCOL_VERSION);
+  assert.deepEqual([REFUSALS.max_job_nesting, REFUSALS.max_number_literal_chars], [MAX_JOB_NESTING, MAX_NUMBER_LITERAL_CHARS]);
   for (const job of Object.values(GOLDEN)) assert.equal(job.schemaVersion, WORKER_PROTOCOL_VERSION);
 });
 
@@ -220,10 +245,10 @@ test("主入口在建会话之前自检：真子进程喂墙钟预算超过会�
   assert.ok(String(events[0].message).includes("超过了 Android 网页的会话上限 8880 秒"), String(events[0].message));
 });
 
-test("主入口从 stdin 的原始字节读起：字面量 2.0 与 2e0、异版本且缺 scope、scope.id 含孤立的代理码元（异版本与同版本各一）、同版本但设备目标没有设备请求、顶层 null、不是 UTF-8 的字节，都只得到一条 scope_done{precheck_failed}，scopeId 是能按 UTF-8 编码的非空字符串，说明与夹具逐字相同，退出码 0，不建会话（真子进程）", async () => {
+test("主入口从 stdin 的原始字节读起：字面量 2.0 与 2e0、异版本且缺 scope、scope.id 含孤立的代理码元（异版本与同版本各一）、同版本但设备目标没有设备请求、顶层 null、不是 UTF-8 的字节、嵌套 33 层、65 个字符的数字，都只得到一条 scope_done{precheck_failed}，scopeId 是能按 UTF-8 编码的非空字符串，说明与夹具逐字相同，退出码 0，不建会话（真子进程）", async () => {
   for (const name of ["version_decimal_point", "version_exponent", "version_checked_before_missing_scope",
     "version_checked_before_lone_surrogate_scope_id", "scope_id_lone_surrogate",
-    "device_target_without_device_request", "json_null", "not_utf8"]) {
+    "device_target_without_device_request", "json_null", "not_utf8", "nesting_33_levels_of_arrays", "number_65_chars_integer"]) {
     const c = caseNamed(name);
     const result = await runWorker(Buffer.concat([caseLine(c), Buffer.from("\n")]), baseEnv());
     assert.equal(result.code, 0, `${name}：${result.err.slice(-800)}`);
@@ -243,7 +268,7 @@ test("主入口的版本核对先于读 job 行的任何别的键：缺 schemaVe
   assert.equal(events[0].message, `交给这个 worker 的 job 没有记下 worker 协议版本，这个 worker 是 ${WORKER_PROTOCOL_VERSION}，没有执行这个 job。`);
 });
 
-test("云端的两个边缘：job 行从对象存储读（JOB_S3_URI）、事件直写 events 表（EVENTS_DDB_TABLE）；对象里的 schemaVersion 写成 2e0，或异版本且 scope.id 含孤立的代理码元，建会话之前拒绝，events 表里恰有一条 scope_done{precheck_failed}，正文与夹具逐字相同（真子进程，AWS 的两个端点是本机回环上的假端点，不联网）", async () => {
+test("云端的两个边缘：job 行从对象存储读（JOB_S3_URI）、事件直写 events 表（EVENTS_DDB_TABLE）；对象里的 schemaVersion 写成 2e0，或异版本且 scope.id 含孤立的代理码元，或嵌套 33 层、有 65 个字符的数字，建会话之前拒绝，events 表里恰有一条 scope_done{precheck_failed}，正文与夹具逐字相同（真子进程，AWS 的两个端点是本机回环上的假端点，不联网）", async () => {
   const objects = new Map<string, Buffer>();
   const putItems: Array<{ Item: Record<string, { S?: string; N?: string }> }> = [];
   const server = http.createServer((req, res) => {
@@ -272,7 +297,8 @@ test("云端的两个边缘：job 行从对象存储读（JOB_S3_URI）、事件
       AWS_ENDPOINT_URL: `http://127.0.0.1:${port}`,
       JOB_S3_URI: "s3://bkt/run-1/jobs/web.json", EVENTS_DDB_TABLE: "events", RUN_ID: "run-1", SCOPE_ID: "web",
     };
-    for (const name of ["version_exponent", "version_checked_before_lone_surrogate_scope_id"]) {
+    for (const name of ["version_exponent", "version_checked_before_lone_surrogate_scope_id", "nesting_33_levels_of_arrays",
+      "number_65_chars_integer"]) {
       const c = caseNamed(name);
       objects.set("/bkt/run-1/jobs/web.json", Buffer.concat([caseLine(c), Buffer.from("\n")]));
       putItems.length = 0;

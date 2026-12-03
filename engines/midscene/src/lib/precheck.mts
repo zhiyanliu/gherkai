@@ -5,9 +5,14 @@
 // message}、不发 scope_started、零会话费用退出（ADR 0051 决策 4 的执行前失败）。各句与 Nova 的 lib/precheck.py 逐字相同，同一行
 // job 在两个 worker 上得到同一个放行或拒绝，由 engines/fixtures/worker-refusals.json 对拍。纯函数、不读 env、不建会话。
 //
-// 读法与次序（ADR 0024 同一条）：
-// - 原始字节按 UTF-8 严格解码（不丢掉开头的 BOM，交给 JSON 解析拒绝）、按标准 JSON 解析，解不出或解出的不是对象，说明是「不是 JSON
-//   对象」那一句。
+// 读法与次序（ADR 0024 同一条；文本预检与「事件的读法」条核对清单第 1 项同一条规则）：
+// - 原始字节按 UTF-8 严格解码（不丢掉开头的 BOM，交给 JSON 解析拒绝）；不是 UTF-8 文本、或解出的字符数超过运行时的字符串长度上限
+//   （都读不成文本）时，说明是「不是 JSON 对象」那一句。
+// - 文本预检（precheckText）：解码之后、交给 JSON 解析器之前，按文本从前往后核嵌套层数与数字字面量的长度，先遇到哪一种超限就报哪一种，
+//   各是一句；范围是整行，含不认识的键与被后一个重复键盖掉的值。两个上限远低于 JSON 解析器自身的上限（本侧运行时的调用栈深度、Nova
+//   一侧解释器的递归深度与整数位数），解析器自身的上限因此碰不到：它们随版本、设置与调用栈的余量不同，碰得到时两个 worker 对同一行的
+//   结论就可能不同。预检自身也不能有这类上限，所以逐个字符扫（见 precheckText 上方的说明）。
+// - 按标准 JSON 解析，解不出或解出的不是对象，说明是「不是 JSON 对象」那一句。
 // - 先核 schemaVersion，与本 worker 的相同之后才核别的键：别的版本写出的 job 行连别的键的形态都不保证。
 // - 形态按固定的次序逐键核，报第一处不合并点名键的路径。必有键：scope、engine、scenarios、timeoutS、target、deviceRequest；可省键：
 //   assertionVotes 与 step 的 argument，缺省（键不在或为 null）时 assertionVotes 读作 1、argument 即没有多行参数。不认识的键忽略。
@@ -39,6 +44,13 @@ const DEVICE_FARM = "aws-device-farm";  // 设备请求的服务商判别值（A
 const MAX_ASSERTION_VOTES = 5n;  // AI 断言投票次数取 1 到 5（ADR 0024 输入节、ADR 0014）
 const INTEGER_LITERAL = /^-?(?:0|[1-9][0-9]*)$/;  // 不带小数点与指数的 JSON 数字字面量
 const LONE_SURROGATE = /\p{Cs}/u;  // u 模式按码点匹配，成对的代理码元合成一个码点、不命中，命中的只有孤立的
+
+/** 文本预检的两个上限（见模块头）：与 core 读事件行的文本预检同值，与 Nova 一侧的同名常量由 engines/fixtures/worker-refusals.json
+ *  钉住。层数从顶层对象算起，顶层对象是第 1 层。 */
+export const MAX_JOB_NESTING = 32;
+export const MAX_NUMBER_LITERAL_CHARS = 64;
+// 数字类字符的一整段里开头合 JSON 数字文法的那一部分（见 precheckText 上方的说明），与 Nova 一侧的 _JSON_NUMBER 同一写法。
+const JSON_NUMBER = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/;
 
 /** 自检拒绝了这个 job。message 是拒绝说明；scopeId 填进 scope_done 的 scopeId：job 是对象且读得出能按 UTF-8 编码的非空 scope.id
  *  时取它，否则是 unknown——事件核对要求它是能按 UTF-8 编码的非空字符串，事件的归属由通道决定、不读它（ADR 0024「worker 协议版本
@@ -77,11 +89,72 @@ interface Parsed { value: unknown; literals: WeakMap<object, Map<string, string>
 
 const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-/** job 行的原始字节 → JSON 值与数的源文本；不是 UTF-8 文本或不是标准 JSON 时返回 null（reviver 的递归超过调用栈也算解不出）。 */
-function parse(line: Uint8Array): Parsed | null {
+/** 读不出协议版本的那一组句子：「交给这个 worker 的 job <why>，读不出它的 worker 协议版本，…」。 */
+function unreadableMessage(why: string): string {
+  return `交给这个 worker 的 job ${why}，读不出它的 worker 协议版本，这个 worker 是 ${WORKER_PROTOCOL_VERSION}，没有执行这个 job。`;
+}
+
+// 文本预检的读法与 Nova 一侧的 _TEXT_TOKEN、_JSON_NUMBER 相同，记号有三种：字符串（反斜杠连同其后的一个字符算一个转义，到第一个不在
+// 转义里的引号为止，没有闭合时一直算到行尾；其中的括号与数字不计）、括号、数字类字符的一整段。字符串之外连续的数字、正负号、小数点与
+// e、E 取成一整段，每一段只取开头合 JSON 数字文法的那一部分作数字字面量（可选的负号、整数部分为 0 或不以 0 开头的数字串、可选的小数
+// 部分与指数部分，取得最长，与 JSON 解析器认数字的写法相同），按它的长度核；同一段里其后的字符不计入，也不从中重新起算，只可能让 JSON
+// 解析失败、由解析给出「不是 JSON 对象」。JSON 解析器只在一段的开头起读数字、读的也是这个最长的部分，所以它读的每一个数字都经过了这里
+// 的长度核对。别的字符不是记号，跳过。
+// 这里逐个字符扫、不用正则分词：V8 的正则引擎每重复一次分组就留一条回溯记录，记录的总量有上限，一个字符串里的转义多到三百多万个时
+// （Node 22 上的实测）分词的正则抛出 RangeError，Nova 一侧的正则引擎没有这个上限，同一行在那里照常往下核。
+const QUOTE = 0x22;
+const BACKSLASH = 0x5c;
+
+function isNumberChar(c: number): boolean {
+  return (c >= 0x30 && c <= 0x39) || c === 0x2d || c === 0x2b || c === 0x2e || c === 0x65 || c === 0x45;  // 0-9 - + . e E
+}
+
+/** 文本预检（见模块头与上方的说明）：在字符串之外数括号的层数、量数字字面量的长度，从前往后先遇到哪一种超限就返回那一句；null
+ *  表示都在上限之内。 */
+function precheckText(text: string): string | null {
+  let depth = 0;
+  let i = 0;
+  while (i < text.length) {
+    const c = text.charCodeAt(i);
+    if (c === QUOTE) {
+      i = stringEnd(text, i + 1);
+    } else if (c === 0x5b || c === 0x7b) {  // [ {
+      depth += 1;
+      if (depth > MAX_JOB_NESTING) return unreadableMessage(`嵌套超过 ${MAX_JOB_NESTING} 层`);
+      i += 1;
+    } else if (c === 0x5d || c === 0x7d) {  // ] }
+      depth -= 1;
+      i += 1;
+    } else if (isNumberChar(c)) {
+      let end = i + 1;
+      while (end < text.length && isNumberChar(text.charCodeAt(end))) end += 1;
+      if ((JSON_NUMBER.exec(text.slice(i, end))?.[0].length ?? 0) > MAX_NUMBER_LITERAL_CHARS) {
+        return unreadableMessage(`里有超过 ${MAX_NUMBER_LITERAL_CHARS} 个字符的数字`);
+      }
+      i = end;
+    } else {
+      i += 1;
+    }
+  }
+  return null;
+}
+
+/** 字符串记号的结尾（不含）：start 是开头引号之后的位置。 */
+function stringEnd(text: string, start: number): number {
+  for (let i = start; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c === BACKSLASH) i += 1;
+    else if (c === QUOTE) return i + 1;
+  }
+  return text.length;
+}
+
+/** 已过文本预检的 job 行 → JSON 值与数的源文本；不是标准 JSON 时返回 null。只接 SyntaxError：解析与 reviver 的递归超过调用栈
+ *  （RangeError）在文本预检之后碰不到。 */
+function parse(text: string): Parsed | null {
   const literals = new WeakMap<object, Map<string, string>>();
   try {
-    const value: unknown = JSON.parse(UTF8.decode(line), function (this: object, key: string, v: unknown, context?: { source?: string }) {
+    const value: unknown = JSON.parse(text, function (this: object, key: string, v: unknown, context?: { source?: string }) {
       if (typeof v === "number" && context?.source !== undefined) {
         let byKey = literals.get(this);
         if (byKey === undefined) literals.set(this, byKey = new Map());
@@ -90,8 +163,9 @@ function parse(line: Uint8Array): Parsed | null {
       return v;
     });
     return { value, literals };
-  } catch {
-    return null;
+  } catch (e) {
+    if (e instanceof SyntaxError) return null;
+    throw e;
   }
 }
 
@@ -122,14 +196,22 @@ function readableScopeId(value: unknown): string {
 }
 
 /** 建会话前的全部自检：job 行的原始字节（不含换行）→ 通过时返回 job，不通过时返回 Refusal。
- *  次序：读成 JSON 对象 → 协议版本 → 形态 → 目标与预算（precheckTarget）。 */
+ *  次序：解码 → 文本预检 → 读成 JSON 对象 → 协议版本 → 形态 → 目标与预算（precheckTarget）。解析之前的拒绝读不出 scope.id，
+ *  scopeId 记 unknown。 */
 export function precheckJob(line: Uint8Array, targets: ReadonlyArray<TargetEntry>): Job | Refusal {
-  const parsed = parse(line);
-  const scopeId = readableScopeId(parsed?.value);
-  if (parsed === null || !isObject(parsed.value)) {
-    return new Refusal(`交给这个 worker 的 job 不是 JSON 对象，读不出它的 worker 协议版本，这个 worker 是 ${WORKER_PROTOCOL_VERSION}，` +
-      "没有执行这个 job。", scopeId);
+  let text: string;
+  try {
+    text = UTF8.decode(line);
+  } catch (e) {
+    // 读不成文本的两种（见模块头）：不是 UTF-8 的字节（fatal 模式的解码器抛 TypeError），解出的字符数超过字符串长度上限
+    if (!(e instanceof TypeError) && (e as { code?: unknown }).code !== "ERR_STRING_TOO_LONG") throw e;
+    return new Refusal(unreadableMessage("不是 JSON 对象"), "unknown");
   }
+  const tooBig = precheckText(text);
+  if (tooBig !== null) return new Refusal(tooBig, "unknown");
+  const parsed = parse(text);
+  const scopeId = readableScopeId(parsed?.value);
+  if (parsed === null || !isObject(parsed.value)) return new Refusal(unreadableMessage("不是 JSON 对象"), scopeId);
   const job = parsed.value;
   const message = precheckSchema(parsed, job) ?? precheckShape(parsed, job) ?? precheckTarget(job as unknown as Job, targets);
   return message !== null ? new Refusal(message, scopeId) : job as unknown as Job;  // 形态已核过，即 Job 的形状

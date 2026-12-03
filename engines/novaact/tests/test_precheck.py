@@ -1,7 +1,7 @@
-"""建会话前的自检（ADR 0049 决策 7；0048 决策 3、4；0024「worker 协议版本与 job 行的键」）：job 行从原始字节读起，不是 JSON 对象、
-schemaVersion 没有记下、不是整数或与本 worker 的不同、形态不合约定（缺必有键、取值不合、整数按字面量判断）、目标不在 targets 里、
-预算超过会话上限，都拒绝；各句只陈述事实、不带内部指代，与 Midscene worker 逐字相同（engines/fixtures/worker-refusals.json）；
-与能力自述同一份 WORKER_TARGETS。"""
+"""建会话前的自检（ADR 0049 决策 7；0048 决策 3、4；0024「worker 协议版本与 job 行的键」）：job 行从原始字节读起，嵌套过深或数字
+过长（解析之前的文本预检）、不是 JSON 对象、schemaVersion 没有记下、不是整数或与本 worker 的不同、形态不合约定（缺必有键、取值不合、
+整数按字面量判断）、目标不在 targets 里、预算超过会话上限，都拒绝；各句只陈述事实、不带内部指代，与 Midscene worker 逐字相同
+（engines/fixtures/worker-refusals.json）；与能力自述同一份 WORKER_TARGETS。"""
 from __future__ import annotations
 
 import copy
@@ -18,7 +18,8 @@ import pytest
 
 from gherkai_worker_novaact import run_scope as rs
 from gherkai_worker_novaact.lib.job_source import JobSource
-from gherkai_worker_novaact.lib.precheck import WORKER_PROTOCOL_VERSION, Refusal, precheck_job, precheck_target, target_label
+from gherkai_worker_novaact.lib.precheck import (MAX_JOB_NESTING, MAX_NUMBER_LITERAL_CHARS, WORKER_PROTOCOL_VERSION, Refusal,
+                                                 precheck_job, precheck_target, target_label)
 
 DEVICE_TARGETS = [{"device": "desktop", "ui_kinds": ["web"]}, {"device": "android", "ui_kinds": ["web", "app"], "max_session_s": 8000}]
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures"
@@ -50,6 +51,8 @@ def case_line(case: dict) -> bytes:
         holder[key] = value
     literals = list(case.get("literal", {}).items())
     literals += [(path, "[" * depth + "]" * depth) for path, depth in case.get("nested_arrays", {}).items()]
+    literals += [(path, "1" * digits) for path, digits in case.get("long_integers", {}).items()]
+    literals += [(path, '"' + "\\n" * count + '"') for path, count in case.get("escaped_newlines", {}).items()]
     for i, (path, _) in enumerate(literals):
         holder, key = _slot(job, path)
         holder[key] = f"@@literal{i}@@"
@@ -67,36 +70,46 @@ def _case(name: str) -> dict:
     return next(c for c in REFUSALS["job_cases"] if c["name"] == name)
 
 
+def expected_scope_id(case: dict) -> str:
+    """拒绝时 scope_done 应带的 scopeId：夹具写明的 scope_id，省略时即 base 那份 job 的 scope.id（夹具的 _comment）。"""
+    return case["scope_id"] if "scope_id" in case else GOLDEN[case["base"]]["scope"]["id"]
+
+
 @pytest.mark.parametrize("case", REFUSALS["job_cases"], ids=[c["name"] for c in REFUSALS["job_cases"]])
 def test_refusal_messages_match_the_cross_language_fixture(case):
     """同一行 job 交给两个 worker 得到同一个放行或拒绝、拒绝时同一句（ADR 0037 决策 7「说明的要点」表；ADR 0024「worker 协议版本与
-    job 行的键」）：不是 JSON 对象一句；版本不同只在两边都有值时说，没有记下与不是整数各是一句；先核协议版本、再核形态、最后核目标与
-    预算；整数按字面量判断（2.0、2e0、true、"2" 都不是整数）；形态违约点名缺了哪个键或不合哪一条；各句只陈述事实。"""
+    job 行的键」）：解析之前的文本预检按文本从前往后报先遇到的嵌套过深或数字过长，各一句；不是 JSON 对象一句；版本不同只在两边都有值时
+    说，没有记下与不是整数各是一句；先核协议版本、再核形态、最后核目标与预算；整数按字面量判断（2.0、2e0、true、"2" 都不是整数）；
+    形态违约点名缺了哪个键或不合哪一条；各句只陈述事实。"""
     line = case_line(case)
     got = precheck_job(line, REFUSALS["targets"])
     if case["message"] is None:
         assert got == json.loads(line.decode("utf-8"))  # 通过时交回解析出的 job，主流程读的就是它
     else:
         assert isinstance(got, Refusal) and got.message == case["message"]
-        if "scope_id" in case:
-            assert got.scope_id == case["scope_id"]
+        assert got.scope_id == expected_scope_id(case)
 
 
 def test_fixture_literals_reach_the_raw_bytes():
     """夹具里要紧的写法确实到了原始字节：literal 的位置保留 2.0、2e0、\\ud800 这类写法（序列化之后再替换），nested_arrays 写成嵌套的
-    数组；生成器回归成写入字符串时，这几条用例会改走字符串的分支、照样通过，所以单独核原始字节。"""
+    数组，escaped_newlines 写成由 \\n 转义组成的字符串；生成器回归成写入字符串时，这几条用例会改走字符串的分支、照样通过，所以单独核
+    原始字节。"""
+    assert b'"futureKey": "' + b"\\n" * 8_000_000 + b'"' in case_line(_case("passes_string_of_8000000_escapes"))
     assert re.search(rb'"schemaVersion": 2\.0[,}]', case_line(_case("version_decimal_point")))
     assert re.search(rb'"schemaVersion": 2e0[,}]', case_line(_case("version_exponent")))
     assert re.search(rb'"index": 1\.0[,}]', case_line(_case("step_index_decimal_point")))
     assert re.search(rb'"id": "a\\ud800"[,}]', case_line(_case("scope_id_lone_surrogate")))
     assert re.search(rb'"x": \[{1000}', case_line(_case("nesting_beyond_both_parsers")))
+    assert re.search(rb'"futureKey": 1{5000}[,}]', case_line(_case("integer_5000_digits_in_unknown_key")))
+    assert re.search(rb'"futureKey": \{"k":\[\{"k":\[', case_line(_case("nesting_33_levels_mixed")))
 
 
 def test_the_fixture_covers_every_refusal_family():
-    """夹具的覆盖面：通过、不是 JSON 对象、版本的三句、形态违约、目标与预算各有用例，数字字面量的写法与原始字节也有。"""
+    """夹具的覆盖面：通过、文本预检的两句、不是 JSON 对象、版本的三句、形态违约、目标与预算各有用例，数字字面量的写法与原始字节也有。"""
     messages = [c["message"] for c in REFUSALS["job_cases"]]
     assert None in messages
-    for head in ("交给这个 worker 的 job 不是 JSON 对象", "交给这个 worker 的 job 是 worker 协议版本", "交给这个 worker 的 job 没有记下",
+    for head in (f"交给这个 worker 的 job 嵌套超过 {MAX_JOB_NESTING} 层",
+                 f"交给这个 worker 的 job 里有超过 {MAX_NUMBER_LITERAL_CHARS} 个字符的数字", "交给这个 worker 的 job 不是 JSON 对象", "交给这个 worker 的 job 是 worker 协议版本", "交给这个 worker 的 job 没有记下",
                  "交给这个 worker 的 job 记下的 worker 协议版本不是整数", "交给这个 worker 的 job 不合 worker 协议版本", "这个 worker 不支持",
                  "这个 job 的墙钟预算"):
         assert any(m is not None and m.startswith(head) for m in messages), head
@@ -130,8 +143,9 @@ def test_official_event_sample_carries_the_actual_refusal():
 
 
 def test_worker_protocol_version_is_pinned_by_fixtures_and_capabilities():
-    """本 worker 的协议版本常量与跨语言 golden、拒绝说明的夹具一致，能力自述写的是同一个数。"""
+    """本 worker 的协议版本常量与跨语言 golden、拒绝说明的夹具一致，能力自述写的是同一个数；文本预检的两个上限与夹具一致。"""
     assert REFUSALS["worker_protocol_version"] == WORKER_PROTOCOL_VERSION
+    assert (REFUSALS["max_job_nesting"], REFUSALS["max_number_literal_chars"]) == (MAX_JOB_NESTING, MAX_NUMBER_LITERAL_CHARS)
     assert {j["schemaVersion"] for j in GOLDEN.values()} == {WORKER_PROTOCOL_VERSION}
     assert rs._capabilities()["schema_version"] == WORKER_PROTOCOL_VERSION
 
@@ -201,11 +215,12 @@ def test_main_entry_rejects_device_job_before_any_session():
 
 @pytest.mark.parametrize("name", ["version_decimal_point", "version_exponent", "version_checked_before_missing_scope",
                                   "version_checked_before_lone_surrogate_scope_id", "scope_id_lone_surrogate",
-                                  "device_target_without_device_request", "json_null", "not_utf8"])
+                                  "device_target_without_device_request", "json_null", "not_utf8", "nesting_33_levels_of_arrays",
+                                  "number_65_chars_integer"])
 def test_main_entry_refuses_raw_job_lines_before_any_session(name):
     """主入口从 stdin 的原始字节读起：字面量 2.0 与 2e0、异版本且缺 scope、scope.id 含孤立的代理码元（异版本与同版本各一）、同版本但
-    设备目标没有设备请求、顶层 null、不是 UTF-8 的字节，都只得到一条 scope_done{precheck_failed}，scopeId 是能按 UTF-8 编码的非空
-    字符串（读不出这样的值时为 unknown），说明与夹具逐字相同，退出码 0，不建会话。"""
+    设备目标没有设备请求、顶层 null、不是 UTF-8 的字节、嵌套 33 层、65 个字符的数字，都只得到一条 scope_done{precheck_failed}，scopeId
+    是能按 UTF-8 编码的非空字符串（读不出这样的值时为 unknown），说明与夹具逐字相同，退出码 0，不建会话。"""
     case = _case(name)
     code, events, err = _run_worker(case_line(case) + b"\n", _clean_env())
     assert code == 0, err[-800:]
@@ -251,11 +266,12 @@ class _FakeAws(http.server.BaseHTTPRequestHandler):
         pass
 
 
-@pytest.mark.parametrize("name", ["version_exponent", "version_checked_before_lone_surrogate_scope_id"])
+@pytest.mark.parametrize("name", ["version_exponent", "version_checked_before_lone_surrogate_scope_id", "nesting_33_levels_of_arrays",
+                                  "number_65_chars_integer"])
 def test_cloud_entry_refuses_the_object_store_job_line_and_writes_the_event_to_the_events_table(tmp_path, name):
     """云端的两个边缘：job 行从对象存储读（JOB_S3_URI），事件直写 events 表（EVENTS_DDB_TABLE）。对象里的 schemaVersion 写成 2e0，
-    或异版本且 scope.id 含孤立的代理码元，worker 在建会话之前拒绝，events 表里恰有一条 scope_done{precheck_failed}，正文与夹具逐字
-    相同。真子进程，AWS 的两个端点是本机回环上的假端点（AWS_ENDPOINT_URL），不联网。"""
+    或异版本且 scope.id 含孤立的代理码元，或嵌套 33 层、有 65 个字符的数字，worker 在建会话之前拒绝，events 表里恰有一条
+    scope_done{precheck_failed}，正文与夹具逐字相同。真子进程，AWS 的两个端点是本机回环上的假端点（AWS_ENDPOINT_URL），不联网。"""
     case = _case(name)
     _FakeAws.objects = {"/bkt/run-1/jobs/web.json": case_line(case) + b"\n"}
     _FakeAws.put_items = []

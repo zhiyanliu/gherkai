@@ -105,8 +105,8 @@ def engine_min_grace(engine_name: str, *, cli_version: str | None) -> float:
     **下限与使用方 step 无关**（它只是引擎自己的收尾预算）→ 该引擎**任一** steps 目录下的缓存对象都供得出这个
     值；一份都没有时才无 steps 地问一次。故 `run` 的运行前检查带着 steps 目录问过之后，本机 run 每引擎只 spawn 一次。
     cli_version：命令行工具自己的发行版本，只在缓存没命中、要真去问时用到（含义同 `query_capabilities`）。
-    **查不到即抛、绝不回落常量**（异常与契约校验见 `query_capabilities`；不认能力自述入口的 worker 非零退出，同样
-    fail-loud）：静默回落一个猜的下限意味着 grace 默默不够、收尾被 SIGKILL 截断，正是本机制要消除的漂移。
+    **查不到即抛、绝不回落常量**（异常与契约校验见 `query_capabilities`；不认能力自述入口的 worker 同样以异常结束，两种结束方式
+    见 `_ask_worker`）：静默回落一个猜的下限意味着 grace 默默不够、收尾被 SIGKILL 截断，正是本机制要消除的漂移。
     """
     for (engine, _steps_dir), caps in _CAPABILITIES_CACHE.items():
         if engine == engine_name:
@@ -581,11 +581,17 @@ def _ask_worker(engine: str, wc: WorkerCmd, flag: str, *, what: str, steps_dir: 
     if extra_env:
         env.update(extra_env)
     try:
-        # payload 为 None 的入口（`--capabilities`）显式给 DEVNULL、**不继承调用者 stdin**：
-        # 不认该 flag 的 worker（有这个入口之前的版本）会掉进 job 模式读 stdin——继承来的 stdin 是 TTY 时它挂到 timeout_s
-        # 才被判超时（诊断成「自述超时」而非「不认这个入口」）、还会吞掉使用方在终端敲的内容；DEVNULL 让它立刻读到
-        # EOF、非零退出 → WorkerSelfDescribeError，「不认该入口即 fail-loud」才真落地（实测：不认该 flag 的
-        # Nova worker 接常开的 stdin 管子阻塞 >20s 不退）。
+        # payload 为 None 的入口（`--capabilities`）显式给 DEVNULL、**不继承调用者 stdin**：不认该 flag 的 worker 会掉进
+        # job 模式读 stdin——继承来的 stdin 是 TTY 时它挂到 timeout_s 才被判超时（诊断成「自述超时」）、还会吞掉使用方在终端敲的
+        # 内容（实测：不认该 flag 的 Nova worker 接常开的 stdin 管子阻塞 >20s 不退）。DEVNULL 让它立刻读到空行、当场结束，结束方式
+        # 随 worker 而不同，两种都不降级：
+        # - 在 job 模式先自检 job 行的 worker（本仓库的两个 worker）把空行按「不是 JSON 对象」拒绝：stdout 是一条
+        #   scope_done{precheck_failed}、以 0 退出，这里解析成对象交回，query_capabilities 按 schema_version 缺席、读不出协议版本
+        #   抛 WorkerIncompatibleError；
+        # - 读 job 行时不做这一道自检的 worker（如有这个入口之前的版本）解析空行失败、非零退出 → WorkerSelfDescribeError，
+        #   调用点另点到「不认这个入口」这一成因（cli 的 _SELF_DESCRIBE_CAUSES）。
+        # 与旗标无关、在分派入口之前就失败的 worker（使用方 steps 加载失败；Midscene 遇到解析 JSON 时不提供数字原始写法的
+        # Node.js）同样非零退出，归 WorkerSelfDescribeError；命令本身起不来（OSError）与超时归取不到，见下面两支。
         proc = subprocess.run(cmd, cwd=wc.cwd, env=env, capture_output=True, timeout=timeout_s,
                               input=payload, stdin=subprocess.DEVNULL if payload is None else None)
     except OSError as e:

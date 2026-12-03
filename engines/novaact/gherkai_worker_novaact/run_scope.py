@@ -1248,9 +1248,10 @@ def main() -> int:
         log(f"worker: signal {_stop_signum} received before job start, cooperative stop")
         return 0  # 读 job 期间已收到停止信号（对齐 _run_session 顶的检查）：零事件、正常退出，core 判 error 不误归因
     sink = EventSink.from_env(log=log)  # main 级单例（对称 _uploader）；作参数注入 _run_scenario/_run_step。说明被截断时的原文经 log 写出
-    # 建会话前的自检（ADR 0049 决策 7；ADR 0024「worker 协议版本与 job 行的键」）是读 job 行的唯一入口：原始字节先读成 JSON 对象，
-    # 再先核 schemaVersion、后核 job 行的形态（必有键、取值、整数按字面量），最后用与能力自述同一份 WORKER_TARGETS 核对目标与 job
-    # 墙钟预算（worker 不按 timeoutS 计时、不自停；除这里的自检外，它只用来设定浏览器会话的存活上限，见 browser_session_timeout_s）。
+    # 建会话前的自检（ADR 0049 决策 7；ADR 0024「worker 协议版本与 job 行的键」）是读 job 行的唯一入口：原始字节解码之后先过文本预检
+    # （嵌套层数与数字长度的上限），再读成 JSON 对象，先核 schemaVersion、后核 job 行的形态（必有键、取值、整数按字面量），最后用与
+    # 能力自述同一份 WORKER_TARGETS 核对目标与 job 墙钟预算（worker 不按 timeoutS 计时、不自停；除这里的自检外，它只用来设定浏览器
+    # 会话的存活上限，见 browser_session_timeout_s）。
     # 别的版本写出的 job 行连 scope / scenarios 的形状都不保证，所以主流程只读通过了自检的 job。不满足即按执行前失败的统一规则
     # （ADR 0051 决策 4）发 scope_done{status: error, errorType: precheck_failed}、不发 scope_started、不建会话、以 0 退出——零会话费用；
     # core 据此合成 SKIPPED 明细并按 scope 级 error 判定。scopeId 读不出时记 unknown（与 Midscene 侧同一兜底）。

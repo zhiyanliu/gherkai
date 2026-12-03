@@ -124,6 +124,59 @@ def test_job_lines_golden_matches_fixture_shared_with_midscene():
     assert fixture["jobs"] == produced, "golden 与 job_to_json 产出不一致：改了协议形状就同步改 fixture（并让 TS 侧测试跟上）"
 
 
+_ENGINES_FIXTURES = Path(__file__).resolve().parents[2] / "engines" / "fixtures"
+
+
+def _nesting_and_longest_number(value) -> tuple[int, int]:
+    """JSON 值的嵌套层数（对象与数组各算一层）与其中最长的数字写法。core 用 json.dumps 写 job 行，数字的写法即 json.dumps 的产出。"""
+    if isinstance(value, (dict, list)):
+        inner = [_nesting_and_longest_number(v) for v in (value.values() if isinstance(value, dict) else value)]
+        return 1 + max((d for d, _ in inner), default=0), max((n for _, n in inner), default=0)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return 0, len(json.dumps(value))
+    return 0, 0
+
+
+def test_job_lines_core_writes_stay_far_below_the_worker_text_precheck():
+    """worker 在解析 job 行之前做文本预检（ADR 0024「worker 协议版本与 job 行的键」），两个上限记在 engines/fixtures/worker-refusals.json，
+    与 core 读事件行的文本预检同值（job 行与事件行同一条规则）。core 写出的 job 行离这两个上限远着：三份 golden 与带数据表参数的 job
+    （core 写得出的最深形态：job、scenarios、scenario、steps、step、argument、rows、行，共 8 层）的嵌套层数与最长的数字写法都不到上限的
+    一半（双精度浮点最短的往返写法至多 24 个字符）。job 行多包几层或数字的写法变长时这里先失败，不等到 worker 拒绝 core 自己写出的 job。"""
+    from gherkai_core.wire import MAX_EVENT_NESTING, MAX_NUMBER_LITERAL_CHARS, job_to_line
+
+    limits = json.loads((_ENGINES_FIXTURES / "worker-refusals.json").read_text(encoding="utf-8"))
+    max_nesting, max_number = limits["max_job_nesting"], limits["max_number_literal_chars"]
+    assert (max_nesting, max_number) == (MAX_EVENT_NESTING, MAX_NUMBER_LITERAL_CHARS)
+    table = StepArgument(kind="dataTable", rows=(("h1", "h2"), ("a", "b")))
+    deepest = Job(scope_id="t", scope_name="t", engine="midscene", timeout_s=1000 / 3,
+                  scenarios=(Scenario(id="t:1", name="x", steps=(Step(0, "Given", "表", table),)),))
+    measured = {name: _nesting_and_longest_number(json.loads(job_to_line(job)))
+                for name, job in [*_device_jobs().items(), ("data_table", deepest)]}
+    assert measured["data_table"][0] == 8
+    for name, (nesting, longest) in measured.items():
+        assert nesting * 2 <= max_nesting and longest * 2 <= max_number, (name, nesting, longest)
+
+
+def _worker_refusals() -> list:
+    """两个 worker 拒绝 job 时发出的 scope_done 的 scopeId 与说明，取自两个 worker 的测试共读的跨语言夹具：scopeId 是夹具写明的
+    scope_id，省略时即 base 那份 job 的 scope.id（夹具的 _comment，两个 worker 的测试按同一条规则取期望值）。"""
+    fixture = json.loads((_ENGINES_FIXTURES / "worker-refusals.json").read_text(encoding="utf-8"))
+    golden = json.loads((_ENGINES_FIXTURES / "job-lines.json").read_text(encoding="utf-8"))["jobs"]
+    return [pytest.param(c["scope_id"] if "scope_id" in c else golden[c["base"]]["scope"]["id"], c["message"], id=c["name"])
+            for c in fixture["job_cases"] if c["message"] is not None]
+
+
+@pytest.mark.parametrize("scope_id, message", _worker_refusals())
+def test_core_reads_the_refusal_event_both_workers_emit(scope_id, message):
+    """worker 拒绝 job 时只发一条 scope_done{status: error, errorType: precheck_failed, message}（ADR 0051 决策 4 的执行前失败；ADR 0024
+    「worker 协议版本与 job 行的键」）。两个 worker 的测试核它们发出的正是这条事件、说明与夹具逐字相同，但 worker 包不依赖 core；这里核
+    core 读得进夹具里的每一句：读不出 scope.id 时的 unknown 过得了 scopeId 的核对，最长的说明过得了 message 的核对。两种分隔写法
+    （Nova 侧 json.dumps 的缺省写法、Midscene 侧 JSON.stringify 的紧凑写法）各读一次。"""
+    event = {"type": "scope_done", "scopeId": scope_id, "status": "error", "errorType": "precheck_failed", "message": message}
+    for line in (json.dumps(event, ensure_ascii=False), json.dumps(event, ensure_ascii=False, separators=(",", ":"))):
+        assert event_from_line(line) == ScopeDone(scope_id=scope_id, status=Status.ERROR, error_type="precheck_failed", message=message)
+
+
 def test_job_to_json_assertion_votes_passthrough():
     # assertionVotes 原样透传进协议（组合根设的非默认值，worker 据此执行 N 次取多数票）
     job = Job(scope_id="s", scope_name="s", engine="midscene", scenarios=(), assertion_votes=5, timeout_s=300.0)

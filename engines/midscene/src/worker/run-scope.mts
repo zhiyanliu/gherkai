@@ -432,12 +432,13 @@ export async function main(): Promise<number> {
   replanningCycleLimit();
   const eventSink = EventSink.fromEnv(log);  // main 级单例（对称 uploader）；作参数注入 runScenario/runStep。说明被截断时的原文经 log 写出
 
-  // 建会话前的自检（ADR 0049 决策 7；ADR 0024「worker 协议版本与 job 行的键」）是读 job 行的唯一入口：原始字节先读成 JSON 对象，再先核
-  // schemaVersion、后核 job 行的形态（必有键、取值、整数按字面量），最后用与能力自述同一份 WORKER_TARGETS 核对目标与 job 墙钟预算
-  // （worker 不据 timeoutS 计时、不自停；除这里的自检外，它只用于桌面实现设定浏览器会话的服务端存活上限，见 surface-desktop.mts 的
-  // browserSessionTimeoutS，ADR 0024 输入节）。别的版本写出的 job 行连 scope 的形状都不保证，所以主流程只读通过了自检的 job。不满足即按
-  // 执行前失败的统一规则（ADR 0051 决策 4）发 scope_done{status: error, errorType: precheck_failed}、不发 scope_started、不建会话、以 0
-  // 退出——零会话费用；core 据此合成 SKIPPED 明细并按 scope 级 error 判定。scopeId 读不出时记 unknown（与 Nova 侧同一兜底）。
+  // 建会话前的自检（ADR 0049 决策 7；ADR 0024「worker 协议版本与 job 行的键」）是读 job 行的唯一入口：原始字节解码之后先过文本预检
+  // （嵌套层数与数字长度的上限），再读成 JSON 对象，先核 schemaVersion、后核 job 行的形态（必有键、取值、整数按字面量），最后用与
+  // 能力自述同一份 WORKER_TARGETS 核对目标与 job 墙钟预算（worker 不据 timeoutS 计时、不自停；除这里的自检外，它只用于桌面实现设定
+  // 浏览器会话的服务端存活上限，见 surface-desktop.mts 的 browserSessionTimeoutS，ADR 0024 输入节）。别的版本写出的 job 行连 scope
+  // 的形状都不保证，所以主流程只读通过了自检的 job。不满足即按执行前失败的统一规则（ADR 0051 决策 4）发 scope_done{status: error,
+  // errorType: precheck_failed}、不发 scope_started、不建会话、以 0 退出——零会话费用；core 据此合成 SKIPPED 明细并按 scope 级 error
+  // 判定。scopeId 读不出时记 unknown（与 Nova 侧同一兜底）。
   const checked = precheckJob(line, WORKER_TARGETS);
   if (checked instanceof Refusal) {
     log(`worker: precheck failed — ${checked.message}`);

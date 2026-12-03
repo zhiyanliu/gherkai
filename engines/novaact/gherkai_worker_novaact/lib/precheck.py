@@ -5,9 +5,14 @@ job 行的形态、测试目标与 job 墙钟预算。
 message}`、不发 scope_started、零会话费用退出（ADR 0051 决策 4 的执行前失败）。各句与 Midscene worker 的 lib/precheck.mts 逐字相同，
 同一行 job 在两个 worker 上得到同一个放行或拒绝，由 engines/fixtures/worker-refusals.json 对拍。纯函数、不读 env、不建会话。
 
-读法与次序（ADR 0024 同一条）：
-- 原始字节按 UTF-8 严格解码、按标准 JSON 解析（`NaN`、`Infinity`、`-Infinity` 不是 JSON），解不出或解出的不是对象，说明是「不是 JSON
-  对象」那一句。解码在这里做、不交给解释器的文本流：文本流的解码方式随区域设置变，换行的认法也与 Midscene 一侧不同。
+读法与次序（ADR 0024 同一条；文本预检与「事件的读法」条核对清单第 1 项同一条规则）：
+- 原始字节按 UTF-8 严格解码；不是 UTF-8 文本时说明是「不是 JSON 对象」那一句。解码在这里做、不交给解释器的文本流：文本流的解码方式
+  随区域设置变，换行的认法也与 Midscene 一侧不同。
+- 文本预检（`_precheck_text`）：解码之后、交给 JSON 解析器之前，按文本从前往后核嵌套层数与数字字面量的长度，先遇到哪一种超限就报
+  哪一种，各是一句；范围是整行，含不认识的键与被后一个重复键盖掉的值。两个上限远低于 JSON 解析器自身的上限（本侧解释器的递归深度
+  与整数位数、Midscene 一侧运行时的调用栈深度），解析器自身的上限因此碰不到：它们随版本、设置与调用栈的余量不同，碰得到时两个
+  worker 对同一行的结论就可能不同。
+- 按标准 JSON 解析（`NaN`、`Infinity`、`-Infinity` 不是 JSON），解不出或解出的不是对象，说明是「不是 JSON 对象」那一句。
 - 先核 `schemaVersion`，与本 worker 的相同之后才核别的键：别的版本写出的 job 行连别的键的形态都不保证。
 - 形态按固定的次序逐键核，报第一处不合并点名键的路径。必有键：`scope`、`engine`、`scenarios`、`timeoutS`、`target`、`deviceRequest`；
   可省键：`assertionVotes` 与 step 的 `argument`，缺省（键不在或为 null）时 `assertionVotes` 读作 1、`argument` 即没有多行参数。
@@ -23,11 +28,27 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import dataclass
 
 # 本 worker 的 worker 协议版本（ADR 0024「worker 协议版本与 job 行的键」）：一个数、两个方向各带——能力自述写进 schema_version、
 # job 行核 schemaVersion；与 core 的 wire.WORKER_PROTOCOL_VERSION 同值，由 engines/fixtures/job-lines.json 的 golden 钉住。
 WORKER_PROTOCOL_VERSION = 2
+
+# 文本预检的两个上限（见模块头）：与 core 读事件行的文本预检同值，与 Midscene 一侧的同名常量由 engines/fixtures/worker-refusals.json
+# 钉住。层数从顶层对象算起，顶层对象是第 1 层。
+MAX_JOB_NESTING = 32
+MAX_NUMBER_LITERAL_CHARS = 64
+
+# 文本预检的分词，与 core 的 wire._TEXT_TOKEN、_JSON_NUMBER 同一写法：字符串记号（未闭合的一直算到行尾，其中的括号与数字不计）、
+# 括号、数字类字符的一整段。字符串之外连续的数字、正负号、小数点与 e、E 取成一整段，每一段只取开头合 JSON 数字文法的那一部分作数字
+# 字面量（可选的负号、整数部分为 0 或不以 0 开头的数字串、可选的小数部分与指数部分，取得最长，与 JSON 解析器认数字的写法相同），按它的
+# 长度核；同一段里其后的字符不计入，也不从中重新起算，只可能让 JSON 解析失败、由解析给出「不是 JSON 对象」。JSON 解析器只在一段的开头
+# 起读数字、读的也是这个最长的部分，所以它读的每一个数字都经过了这里的长度核对。Midscene 一侧读法相同、逐个字符扫：V8 的正则引擎留下的
+# 回溯记录有总量上限，字符串里的转义多到几百万个时这个正则在那里抛出异常；本侧的正则引擎没有这个上限（夹具里八百万个转义的那一条两侧
+# 都放行）。
+_TEXT_TOKEN = re.compile(r'"[^"\\]*(?:\\[\s\S][^"\\]*)*(?:"|\\?\Z)|[\[{]|[\]}]|[-+.0-9eE]+')
+_JSON_NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 
 _DEVICE_LABEL = {"desktop": "桌面", "android": "Android", "ios": "iOS"}
 _UI_KIND_LABEL = {"web": "网页", "app": "应用"}
@@ -89,13 +110,37 @@ def _reject_constant(name: str):
 _UNREADABLE = object()  # 解不出 JSON 的 job 行：不是任何 JSON 值，按「不是 JSON 对象」拒绝
 
 
-def _parse(line: bytes):
-    """job 行的原始字节 → JSON 值；不是 UTF-8 文本或不是标准 JSON 时返回 _UNREADABLE。
+def _unreadable_message(why: str) -> str:
+    """读不出协议版本的那一组句子：「交给这个 worker 的 job <why>，读不出它的 worker 协议版本，…」。"""
+    return f"交给这个 worker 的 job {why}，读不出它的 worker 协议版本，这个 worker 是 {WORKER_PROTOCOL_VERSION}，没有执行这个 job。"
 
-    ValueError 覆盖解码失败、语法错误、非 JSON 字面量与解释器的整数位数上限；RecursionError 是解释器的嵌套层数上限。"""
+
+def _precheck_text(text: str) -> str | None:
+    """文本预检（见模块头）：在字符串之外数括号的层数、量数字字面量的长度，从前往后先遇到哪一种超限就返回那一句；None 表示都在上限
+    之内。数字类字符的一整段只量开头合数字文法的部分（见 `_TEXT_TOKEN` 上方的说明）。"""
+    depth = 0
+    for m in _TEXT_TOKEN.finditer(text):
+        head = text[m.start()]
+        if head == '"':
+            continue
+        if head in "[{":
+            depth += 1
+            if depth > MAX_JOB_NESTING:
+                return _unreadable_message(f"嵌套超过 {MAX_JOB_NESTING} 层")
+        elif head in "]}":
+            depth -= 1
+        elif (number := _JSON_NUMBER.match(text, m.start(), m.end())) and number.end() - number.start() > MAX_NUMBER_LITERAL_CHARS:
+            return _unreadable_message(f"里有超过 {MAX_NUMBER_LITERAL_CHARS} 个字符的数字")
+    return None
+
+
+def _parse(text: str):
+    """已过文本预检的 job 行 → JSON 值；不是标准 JSON 时返回 _UNREADABLE。
+
+    ValueError 是语法错误与非 JSON 字面量。解释器的嵌套层数上限（RecursionError）与整数位数上限在文本预检之后碰不到，不在这里接。"""
     try:
-        return json.loads(line.decode("utf-8"), parse_constant=_reject_constant)
-    except (ValueError, RecursionError):
+        return json.loads(text, parse_constant=_reject_constant)
+    except ValueError:
         return _UNREADABLE
 
 
@@ -117,12 +162,19 @@ def _readable_scope_id(job) -> str:
 def precheck_job(line: bytes, targets) -> dict | Refusal:
     """建会话前的全部自检：job 行的原始字节（不含换行）→ 通过时返回 job，不通过时返回 Refusal。
 
-    次序：读成 JSON 对象 → 协议版本 → 形态 → 目标与预算（precheck_target）。"""
-    job = _parse(line)
+    次序：解码 → 文本预检 → 读成 JSON 对象 → 协议版本 → 形态 → 目标与预算（precheck_target）。解析之前的拒绝读不出 scope.id，
+    scopeId 记 unknown。"""
+    try:
+        text = line.decode("utf-8")
+    except UnicodeDecodeError:
+        return Refusal(_unreadable_message("不是 JSON 对象"), "unknown")
+    too_big = _precheck_text(text)
+    if too_big is not None:
+        return Refusal(too_big, "unknown")
+    job = _parse(text)
     scope_id = _readable_scope_id(job)
     if not isinstance(job, dict):
-        return Refusal(f"交给这个 worker 的 job 不是 JSON 对象，读不出它的 worker 协议版本，这个 worker 是 {WORKER_PROTOCOL_VERSION}，"
-                       "没有执行这个 job。", scope_id)
+        return Refusal(_unreadable_message("不是 JSON 对象"), scope_id)
     message = _precheck_schema(job) or _precheck_shape(job) or precheck_target(job, targets)
     return Refusal(message, scope_id) if message is not None else job
 
@@ -195,13 +247,11 @@ def _integer(v) -> int | None:
 
 
 def _is_positive_number(v) -> bool:
-    """有限的正数，按双精度浮点取值（见模块头）。超出双精度范围的整数字面量在 JavaScript 一侧解析成无穷，这里同样不算有限。"""
+    """有限的正数，按双精度浮点取值（见模块头）。超出双精度范围的字面量（如 `1e400`）解析成无穷，不算有限，与 JavaScript 一侧相同；
+    整数字面量过了文本预检至多 64 个字符，换成浮点不会溢出。"""
     if type(v) not in (int, float):
         return False
-    try:
-        f = float(v)
-    except OverflowError:
-        return False
+    f = float(v)
     return math.isfinite(f) and f > 0
 
 

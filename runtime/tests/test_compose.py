@@ -755,9 +755,10 @@ def test_query_capabilities_caches_per_engine_and_steps_dir(monkeypatch, novaact
 def test_query_capabilities_worker_failure_fails_loud_verbatim(monkeypatch, novaact_env_cmd, fresh_caps_cache):
     """worker 非零退出 → WorkerSelfDescribeError **原样上抛**（转述 stderr）、不写缓存、不回落任何常量。
 
-    **组合根不替使用方断定成因**：该入口会加载使用方 steps（ADR 0037 决策 4），非零退出既可能是这个 worker 不认能力自述
-    这个入口，也可能是使用方 steps 文件报错（更常见）——在这里只断定一种会误导，两种可能由调用点用中性文案一起点到，
-    也不要求把两边装成同一个发行版本（ADR 0037 决策 7 总则 2）。
+    **组合根不替使用方断定成因**：该入口会加载使用方 steps（ADR 0037 决策 4），非零退出既可能是使用方 steps 文件报错（更常见），
+    也可能是这个 worker 不认能力自述这个入口、读 job 行时又不先做自检（如有这个入口之前的版本；先做自检的 worker 不认它时以 0 退出，
+    见下一条用例）——在这里只断定一种会误导，两种可能由调用点用中性文案一起点到，也不要求把两边装成同一个发行版本（ADR 0037
+    决策 7 总则 2）。
     """
     import subprocess
 
@@ -767,6 +768,27 @@ def test_query_capabilities_worker_failure_fails_loud_verbatim(monkeypatch, nova
         compose.query_capabilities("novaact", cli_version=_CLI, steps_dir="/tmp/steps")
     assert "steps/demo.py：SyntaxError" in str(ei.value)
     assert "同版本安装" not in str(ei.value)
+    assert compose._CAPABILITIES_CACHE == {}
+
+
+def test_query_capabilities_worker_answering_with_a_refusal_event_is_incompatible(monkeypatch, novaact_env_cmd, fresh_caps_cache):
+    """在 job 模式先自检 job 行的 worker 不认能力自述这个入口时：读到 DEVNULL 的空行，按 job 行不是 JSON 对象拒绝，stdout 是一条
+    scope_done{precheck_failed}、以 0 退出（两个 worker 对认不出的旗标的这一行为由各自的真子进程用例守，见 engines/novaact/tests/
+    test_capabilities.py 与 engines/midscene/src/worker/run-scope.test.mts 里 --list-deterministic 那一条）。这不是非零退出，组合根
+    取到的是一个读不出协议版本的对象：报 WorkerIncompatibleError 的 schema_version 缺席那一句、不写缓存，调用点原样输出这一句。"""
+    import subprocess
+
+    refusals = json.loads((Path(__file__).resolve().parents[2] / "engines" / "fixtures" / "worker-refusals.json")
+                          .read_text(encoding="utf-8"))
+    empty_line = next(c for c in refusals["job_cases"] if c["name"] == "empty_line")
+    event = {"type": "scope_done", "scopeId": empty_line["scope_id"], "status": "error", "errorType": "precheck_failed",
+             "message": empty_line["message"]}
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(json.dumps(event, ensure_ascii=False).encode() + b"\n"))
+    with pytest.raises(compose.WorkerIncompatibleError) as ei:
+        compose.query_capabilities("novaact", cli_version=_CLI)
+    assert not isinstance(ei.value, compose.WorkerProtocolMismatchError)
+    assert str(ei.value) == "引擎 novaact 的 worker 的能力自述里的 schema_version 缺席，读不出它的 worker 协议版本。没有用它执行。"
+    assert ei.value.reported_protocol_version is None
     assert compose._CAPABILITIES_CACHE == {}
 
 
@@ -1117,9 +1139,9 @@ def test_query_capabilities_wrong_engine_names_the_misconfiguration(monkeypatch,
 
 
 def test_ask_worker_no_payload_entry_does_not_inherit_stdin(monkeypatch, novaact_env_cmd, fresh_caps_cache):
-    """无 stdin 载荷的入口（`--capabilities`）显式 stdin=DEVNULL、不继承调用者 stdin：不认该 flag 的 worker
-    （有这个入口之前的版本）会掉进 job 模式读 stdin，继承来的 TTY 让它挂到超时才被判「自述超时」（诊断指错方向、还吞使用方
-    键入）；DEVNULL 让它立刻读到 EOF 非零退出 → 「不认该入口即 fail-loud」才真落地。
+    """无 stdin 载荷的入口（`--capabilities`）显式 stdin=DEVNULL、不继承调用者 stdin：不认该 flag 的 worker 会掉进 job 模式
+    读 stdin，继承来的 TTY 让它挂到超时才被判「自述超时」（诊断指错方向、还吞使用方键入）；DEVNULL 让它立刻读到空行、当场结束
+    （非零退出，或以 0 退出并输出一条拒绝事件，两种结束方式见 `compose._ask_worker`），都不降级。
     `--match-steps` 有 stdin 载荷（input=…），subprocess 不许同时给 stdin，故那条不设。"""
     import subprocess
 

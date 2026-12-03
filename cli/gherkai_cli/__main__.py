@@ -659,10 +659,12 @@ def _resolve_steps_dir_for_backend(args) -> str | int | None:
 
 
 # worker 自述（--capabilities）非零退出的两种成因，各消费点（run/submit 运行前检查、list-deterministic、doctor、plan）同一句：
-# 该入口会加载使用方 steps，非零退出既可能是那些文件加载失败，也可能是这个 worker 不认能力自述这个入口（掉进 job 模式读到
-# 空 stdin 即退）；只转述 worker 的 stderr 时，后一种只剩一句与成因无关的 JSON 解析错。成因只陈述事实，不要求使用者对齐两边的
-# 发行版本、不说该升哪一边（ADR 0037 决策 7 总则 2、4）。
-# 只接在 WorkerSelfDescribeError 之后：自述取到了、不兼容（WorkerIncompatibleError）与取不到时，消息本身就是诊断。
+# 该入口会加载使用方 steps，非零退出既可能是那些文件加载失败，也可能是这个 worker 不认能力自述这个入口、读 job 行时又不先做自检
+# （掉进 job 模式读到空 stdin、解析失败即退，如有这个入口之前的版本）；只转述 worker 的 stderr 时，后一种只剩一句与成因无关的 JSON
+# 解析错。成因只陈述事实，不要求使用者对齐两边的发行版本、不说该升哪一边（ADR 0037 决策 7 总则 2、4）。
+# 只接在 WorkerSelfDescribeError 之后：自述取到了、不兼容（WorkerIncompatibleError）与取不到时，消息本身就是诊断。在 job 模式
+# 先自检 job 行的 worker（本仓库的两个 worker）不认这个入口时以 0 退出、stdout 是一条拒绝事件，归不兼容（读不出协议版本那一句，
+# 见 compose._ask_worker），不接这一句。
 _SELF_DESCRIBE_CAUSES = ("（以 worker 自己的报错为准；若它只报了一句解析错误、没说原因，常见成因是 steps/ 目录里的"
                          "文件加载失败，或这个 worker 不认能力自述这个入口）")
 
@@ -1431,8 +1433,9 @@ def _plan_capabilities(jobs, steps_dir: str | None) -> "dict[str, dict | compose
     返回 {引擎: 自述对象，或取不到时的 WorkerUnavailableError}：这一结果在本次 plan 内复用（目标拒绝、标注的目标交集都用它，
     取不到也不再重问），故自述取到时每引擎至多 spawn 两次（自述一次、匹配查询一次）。以下情形打诊断、返回退出码 2，
     都不发匹配查询：worker 非零退出（使用方 steps 加载失败，或这个 worker 不认能力自述这个入口）、自述与命令行工具不兼容
-    （读不出协议版本、协议版本不同、其余部分不合约定，都原样输出 compose 给的那一句）、`NOVA_ACT_TIMEOUT_S` 取值不合法——plan 不比
-    `run` 宽。只有取不到（定位不到 worker、起不来、超时、输出不是合法 JSON）降级：那是环境问题，只让该引擎的目标不核对，匹配查询照发。
+    （读不出协议版本、协议版本不同、其余部分不合约定，都原样输出 compose 给的那一句；在 job 模式先自检的 worker 不认这个入口时
+    归读不出协议版本）、`NOVA_ACT_TIMEOUT_S` 取值不合法——plan 不比 `run` 宽。只有取不到（定位不到 worker、起不来、超时、输出不是
+    合法 JSON）降级：那是环境问题，只让该引擎的目标不核对，匹配查询照发。
     """
     out: dict = {}
     for engine in sorted({j.engine for j in jobs}):
@@ -1882,7 +1885,7 @@ def _local_submit_grace(jobs) -> "float | int":
     for engine in sorted({j.engine for j in jobs}):
         try:
             grace = max(grace, compose.engine_min_grace(engine, cli_version=_installed_version()))
-        except (ValueError, RuntimeError) as e:  # 不认该入口 / 起不来 / 不兼容：写法与运行前检查相同（_self_describe_failure）
+        except (ValueError, RuntimeError) as e:  # 非零退出 / 起不来 / 不兼容：写法与运行前检查相同（_self_describe_failure）
             _progress(_self_describe_failure(engine, e, outcome="拒绝提交"))
             return 2
     return grace
@@ -4398,7 +4401,7 @@ def _cmd_run(args) -> int:
             # 正常路径上运行前检查已带 steps 目录问过一次 → 这里命中进程内缓存（下限与 step 无关，见
             # compose.engine_min_grace）；缓存没命中就是真去问，故 fail-loud 的兜底照留。
             min_grace = max(min_grace, compose.engine_min_grace(_engine, cli_version=_installed_version()))
-        except (ValueError, RuntimeError) as e:  # 不认该入口 / 起不来 / 不兼容：写法与运行前检查相同（_self_describe_failure）
+        except (ValueError, RuntimeError) as e:  # 非零退出 / 起不来 / 不兼容：写法与运行前检查相同（_self_describe_failure）
             _progress(_self_describe_failure(_engine, e, outcome="拒绝运行"))
             return 2
     import math as _math
