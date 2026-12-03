@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { precheckJob, precheckSchema, precheckTarget, targetLabel } from "../lib/precheck.mjs";
-import { PROTOCOL_SCHEMA_VERSION } from "../lib/job-source.mjs";
+import { WORKER_PROTOCOL_VERSION } from "../lib/job-source.mjs";
 import { WORKER_TARGETS } from "./run-scope.mjs";
 
 const DEVICE_TARGETS = [{ device: "desktop", ui_kinds: ["web"] }, { device: "android", ui_kinds: ["web", "app"], max_session_s: 8000 }];
@@ -20,17 +20,17 @@ test("桌面 job 对真实 WORKER_TARGETS 通过；缺 target 不再当桌面、
 });
 
 test("job 行的协议版本先于目标核对（ADR 0024）：不等于本 worker 认的（含缺键）即拒绝；本 worker 认的值与跨语言 golden 一致", () => {
-  assert.equal(precheckSchema({ schemaVersion: PROTOCOL_SCHEMA_VERSION }), null);
+  assert.equal(precheckSchema({ schemaVersion: WORKER_PROTOCOL_VERSION }), null);
   assert.ok(precheckSchema({})!.includes("缺失"));
-  assert.notEqual(precheckSchema({ schemaVersion: PROTOCOL_SCHEMA_VERSION + 0.5 }), null);  // 非整数不算版本号
-  assert.ok(precheckSchema({ schemaVersion: 1 })!.includes("格式版本是 1"));  // 1.4 的命令行工具写出的 job 行（协议版本 1）
+  assert.notEqual(precheckSchema({ schemaVersion: WORKER_PROTOCOL_VERSION + 0.5 }), null);  // 非整数不算版本号
+  assert.ok(precheckSchema({ schemaVersion: 1 })!.includes("格式版本是 1"));  // 1 不是任何发行的 worker 协议版本（1.4 的能力自述把它用作自己的格式号，1.4 的 job 行没有这个键）
   assert.notEqual(precheckTarget({ target: [] as unknown as { device: string; uiKind: string } }, WORKER_TARGETS), null);  // 数组不算对象
-  assert.ok(precheckSchema({ schemaVersion: PROTOCOL_SCHEMA_VERSION + 1 })!.includes(`格式版本是 ${PROTOCOL_SCHEMA_VERSION + 1}`));
-  assert.ok(precheckJob({ schemaVersion: PROTOCOL_SCHEMA_VERSION + 1, target: { device: "ios", uiKind: "app" } }, WORKER_TARGETS)!.includes("格式版本"));
-  assert.equal(precheckJob({ schemaVersion: PROTOCOL_SCHEMA_VERSION, target: { device: "desktop", uiKind: "web" }, timeoutS: null }, WORKER_TARGETS), null);
+  assert.ok(precheckSchema({ schemaVersion: WORKER_PROTOCOL_VERSION + 1 })!.includes(`格式版本是 ${WORKER_PROTOCOL_VERSION + 1}`));
+  assert.ok(precheckJob({ schemaVersion: WORKER_PROTOCOL_VERSION + 1, target: { device: "ios", uiKind: "app" } }, WORKER_TARGETS)!.includes("格式版本"));
+  assert.equal(precheckJob({ schemaVersion: WORKER_PROTOCOL_VERSION, target: { device: "desktop", uiKind: "web" }, timeoutS: null }, WORKER_TARGETS), null);
   const file = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../fixtures/job-lines.json");
   const jobs = JSON.parse(fs.readFileSync(file, "utf-8")).jobs as Record<string, any>;
-  for (const job of Object.values(jobs)) assert.equal(job.schemaVersion, PROTOCOL_SCHEMA_VERSION);
+  for (const job of Object.values(jobs)) assert.equal(job.schemaVersion, WORKER_PROTOCOL_VERSION);
 });
 
 test("设备 job 被只声明桌面网页的 worker 拒绝，消息是产品语言；本 worker 的真实 targets 接受同一个 job", () => {

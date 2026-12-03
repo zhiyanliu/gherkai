@@ -364,13 +364,13 @@ def test_listing_and_header_read_the_deadline_only_for_this_record_format(reques
     的，都为 None；提交记录不存在时列举项的期限为 None、`peek_definition_header` 返回 None。两端同一口径。"""
     from datetime import datetime, timezone
 
-    from gherkai_core.serialize import DEFINITION_SCHEMA_VERSION
+    from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
 
     def meta_text(**over):
-        return json.dumps({"schema_version": DEFINITION_SCHEMA_VERSION, "cli_version": "1.5.0",
+        return json.dumps({"schema_version": RUN_RECORD_FORMAT_VERSION, "cli_version": "1.5.0",
                            "deadline_at": "2026-01-01T01:00:00+00:00", **over})
 
-    overrides = {"run-02": {"schema_version": DEFINITION_SCHEMA_VERSION + 1}, "run-03": {"deadline_at": "2026-01-01T01:00:00"},
+    overrides = {"run-02": {"schema_version": RUN_RECORD_FORMAT_VERSION + 1}, "run-03": {"deadline_at": "2026-01-01T01:00:00"},
                  "run-04": {"deadline_at": None}, "run-06": {"deadline_at": "9999-12-31T23:59:00+00:00"},
                  "run-07": {"deadline_at": "0001-01-01T00:00:00+05:00"}}
     run_ids = ("run-01", "run-02", "run-03", "run-04", "run-05", "run-06", "run-07")
@@ -397,7 +397,7 @@ def test_listing_and_header_read_the_deadline_only_for_this_record_format(reques
     heads = {run_id: store.peek_definition_header(run_id) for run_id in expected}
     assert heads["run-05"] is None and store.peek_definition_header("run-99") is None
     assert {run_id: (h.deadline_at if h is not None else None) for run_id, h in heads.items()} == expected
-    assert heads["run-02"][:2] == (DEFINITION_SCHEMA_VERSION + 1, "1.5.0")  # 别的格式：头照读，期限不读
+    assert heads["run-02"][:2] == (RUN_RECORD_FORMAT_VERSION + 1, "1.5.0")  # 别的格式：头照读，期限不读
 
 
 def _two_ended_store(request, tmp_path: Path, monkeypatch, backend: str):

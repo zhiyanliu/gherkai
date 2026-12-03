@@ -92,7 +92,7 @@ from gherkai_runtime import names as _names  # noqa: E402
 # 键含 steps 目录是因为清单键随它变（下限不随，见 engine_min_grace）。**不设失效**：一个进程内 worker 二进制、
 # 注入的 NOVA_ACT_TIMEOUT_S 与那个目录的内容都不会变，而调用点按 job / 按引擎逐个问（run 里 N 个 job 同一引擎）。
 _CAPABILITIES_CACHE: dict[tuple[str, str | None], dict] = {}
-from gherkai_core.wire import PROTOCOL_SCHEMA_VERSION  # 协议版本一个数、两个方向各带（ADR 0024）：能力自述的 schema_version 核它
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION  # worker 协议版本一个数、两个方向各带（ADR 0024）：能力自述的 schema_version 核它
 
 
 def engine_min_grace(engine_name: str) -> float:
@@ -634,12 +634,12 @@ def query_capabilities(engine: str, *, steps_dir: str | Path | None = None,
             "——这个引擎的 worker 路径指错了？（检查 GHERKAI_WORKER_*_CMD）"
         )
     found = caps.get("schema_version")
-    if isinstance(found, bool) or not isinstance(found, int) or found != PROTOCOL_SCHEMA_VERSION:  # 布尔值不算整数版本号（与 worker 核 job 行的口径对称）
+    if isinstance(found, bool) or not isinstance(found, int) or found != WORKER_PROTOCOL_VERSION:  # 布尔值不算整数版本号（与 worker 核 job 行的口径对称）
         # 写法与 worker 拒绝不合版本的 job 行一致：先点明两个版本号，再接版本不一致那一句（ADR 0036 决策 4）
         shown = "缺失" if "schema_version" not in caps else json.dumps(found, ensure_ascii=False)
         raise WorkerIncompatibleError(
             engine,
-            f"引擎 {engine} 的能力自述格式版本是 {shown}，这个命令行工具认的是 {PROTOCOL_SCHEMA_VERSION}："
+            f"引擎 {engine} 的能力自述格式版本是 {shown}，这个命令行工具认的是 {WORKER_PROTOCOL_VERSION}："
             f"{VERSION_MISMATCH_ADVICE}"
         )
     raw = caps.get("min_grace_s")

@@ -905,13 +905,13 @@ def _gate_definition(run_id: str, common, backend: _Backend) -> _GateResult:
     形状描述，是给 contributor 的。error 变体之后不生成报告：报告按运行定义逐个列出 job，读不到运行定义就组装不出（ADR 0034 机制三
     「不经推进步骤的收尾」）。不为旧 definition 留兼容路径：worker_task_defs 缺失不再按后端默认指针回落（ADR 0038 不变量）。
 
-    记录格式版本按后端的那一个比（`serialize.DEFINITION_SCHEMA_VERSION`）。头的顶层是后端的格式、meta_json 里的副本却不是时，两处
+    记录格式版本按后端的那一个比（`serialize.RUN_RECORD_FORMAT_VERSION`）。头的顶层是后端的格式、meta_json 里的副本却不是时，两处
     本该恒同而不同，按形态不对处理。"""
     from gherkai_core.adapters.run_store.ddb import RunStateUnreadable
     from gherkai_core.adapters.run_store.jobs_object import JobsObjectFailure, JobsObjectUnreadable
     from gherkai_core.errors import DefinitionContractError, UnsupportedDefinitionSchema
     from gherkai_core.run_status import DEFINITION_CONTRACT_REASON, NO_WORKER_IMAGES_REASON, schema_mismatch_reason
-    from gherkai_core.serialize import DEFINITION_SCHEMA_VERSION
+    from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
 
     run_store = backend.run_store
     head = run_store.read_head(run_id)
@@ -922,8 +922,8 @@ def _gate_definition(run_id: str, common, backend: _Backend) -> _GateResult:
         version = head.schema_version()
     except DefinitionContractError as exc:
         return _end_as_error(run_id, DEFINITION_CONTRACT_REASON, str(exc), backend)
-    if version != DEFINITION_SCHEMA_VERSION:
-        return _end_as_error(run_id, schema_mismatch_reason(version, DEFINITION_SCHEMA_VERSION, head.cli_version), None,
+    if version != RUN_RECORD_FORMAT_VERSION:
+        return _end_as_error(run_id, schema_mismatch_reason(version, RUN_RECORD_FORMAT_VERSION, head.cli_version), None,
                              backend)
     try:
         run_store.state_from_common(common)
@@ -1437,7 +1437,7 @@ def _overdue_with_unreadable_state(run_id: str, backend: _Backend, confirm_past_
     「到点的处理」确认已过期限加 300 秒（confirm_past_overdue，共用的等待），确认之后清扫（第 2 条②，依据只是时间）；头不在、期限读不出，
     或记录格式版本不是后端的，只记日志，不解读别的格式的记录。读取本身的错误原样抛出，记为这次调用的失败。"""
     from gherkai_core.errors import DefinitionContractError
-    from gherkai_core.serialize import DEFINITION_SCHEMA_VERSION
+    from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
 
     head = backend.run_store.read_head(run_id)
     if head is None:
@@ -1445,8 +1445,8 @@ def _overdue_with_unreadable_state(run_id: str, backend: _Backend, confirm_past_
         return
     try:
         version = head.schema_version()
-        if version != DEFINITION_SCHEMA_VERSION:
-            print(f"overdue: run {run_id} 的运行状态记录读不出；它的记录格式版本是 {version}，后端是 {DEFINITION_SCHEMA_VERSION}，"
+        if version != RUN_RECORD_FORMAT_VERSION:
+            print(f"overdue: run {run_id} 的运行状态记录读不出；它的记录格式版本是 {version}，后端是 {RUN_RECORD_FORMAT_VERSION}，"
                   "不按后端的格式解读，不停它的 task")
             return
         deadline = head.deadline()

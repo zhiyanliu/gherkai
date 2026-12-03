@@ -85,23 +85,25 @@ def _scenario_to_json(sc: Scenario) -> dict:
     }
 
 
-# worker↔core 协议的版本（ADR 0024「协议版本与 job 行的固定键集」）：**一个数、两个方向各带**——能力自述的 `schema_version`（worker 到 core，
-# 由 compose 核）与 job 行的 `schemaVersion`（core 到 worker，由 worker 建会话前核）写的都是它，任一方向出现不兼容变化就一起加 1；
-# 读端不等于自己认的即按版本不一致处置、不留分支。它与 run 记录格式版本（`serialize.DEFINITION_SCHEMA_VERSION`）是两个数，各自编号、
-# 各自递增，取值相同只是巧合；本数由 1 升为 2 是因为 match 查询条目从裸字符串改为 {keyword, text} 对象（递增理由见 ADR 0024 同条）。
-PROTOCOL_SCHEMA_VERSION = 2
+# worker 协议版本（ADR 0024「worker 协议版本与 job 行的键」、ADR 0037 决策 7）：worker 与它的执行方之间交换的内容只有这一个号，
+# **两个方向各带**——能力自述的 `schema_version`（worker 到 core，由 compose 核）与 job 行的 `schemaVersion`（core 到 worker，由 worker
+# 建会话前核）写的都是它。两边只比是否相等：读到的整数与自己的不等即按版本不同处置，不留读法分支；缺席或不是整数不读作 0
+# （怎样处置见 ADR 0037 决策 7 总则 1）。一次改动要不要加号按 ADR 0037 决策 7「加号的纪律」判。两个 worker 各持一个同值常量，经 engines/fixtures/job-lines.json
+# 的 golden 与它钉成相等。它与 run 记录格式版本（`serialize.RUN_RECORD_FORMAT_VERSION`）是两个号，各自编号，取值相同只是巧合。
+# 值不取 1：1.4 的能力自述把 1 用作它自己的格式号，含义不同。
+WORKER_PROTOCOL_VERSION = 2
 
 
 def job_to_json(job: Job) -> dict:
     """Job → JSON dict（喂 worker stdin，ADR 0024 输入形状）。
 
-    键集固定（ADR 0024「协议版本与 job 行的固定键集」、0048 决策 3）：`schemaVersion` 恒写；`timeoutS` 供 worker 建会话前与
-    max_session_s 比较作自检、桌面 worker 另据它设定浏览器会话的服务端存活上限；协议仍允许它为 null（不为去掉这个取值升协议版本），
-    core 产出的 job 恒有预算（ADR 0054 决策十）；`target` 桌面也写 desktop/web；`deviceRequest` 非设备 job 写 null。
+    必有键恒写、不适用的值写 null（ADR 0024「worker 协议版本与 job 行的键」、0048 决策 3）：`schemaVersion` 恒写；`timeoutS` 供
+    worker 建会话前与 max_session_s 比较作自检、桌面 worker 另据它设定浏览器会话的服务端存活上限；协议仍允许它为 null（不为去掉这个
+    取值升协议版本），core 产出的 job 恒有预算（ADR 0054 决策十）；`target` 桌面也写 desktop/web；`deviceRequest` 非设备 job 写 null。
     字段集合由 Python 到 TS 的往返测试守（engines/fixtures/job-lines.json）。
     """
     return {
-        "schemaVersion": PROTOCOL_SCHEMA_VERSION,
+        "schemaVersion": WORKER_PROTOCOL_VERSION,
         "scope": {"id": job.scope_id, "name": job.scope_name},
         "engine": job.engine,
         "scenarios": [_scenario_to_json(sc) for sc in job.scenarios],

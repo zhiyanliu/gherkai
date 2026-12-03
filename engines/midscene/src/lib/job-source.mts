@@ -12,19 +12,19 @@
 // **无「回落调试」分支**：stdin 本就是手动直接运行的入口，subprocess 态即调试态。
 import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
 
-// core 发来的 job 行（ADR 0024 输入形状与「协议版本与 job 行的固定键集」；0048 决策 3 的目标与设备请求）。键集固定、无值为 null。
+// core 发来的 job 行（ADR 0024 输入形状与「worker 协议版本与 job 行的键」；0048 决策 3 的目标与设备请求）。必有键恒在、无值为 null。
 // 字段清单 JOB_KEYS 由 job-source.test.mts 与 engines/fixtures/job-lines.json（Python 侧 job_to_json 的 golden）对照：任一侧加字段而
 // 另一侧没跟，测试就会变红。
-/** 本 worker 认的 worker↔core 协议版本（ADR 0024）：一个数、两个方向各带——能力自述写进 schema_version、job 行核 schemaVersion；与 core 的
- *  wire.PROTOCOL_SCHEMA_VERSION 同值，由 golden 钉住。 */
-export const PROTOCOL_SCHEMA_VERSION = 2;
+/** 本 worker 的 worker 协议版本（ADR 0024「worker 协议版本与 job 行的键」）：一个数、两个方向各带——能力自述写进 schema_version、
+ *  job 行核 schemaVersion；与 core 的 wire.WORKER_PROTOCOL_VERSION 同值，由 golden 钉住。 */
+export const WORKER_PROTOCOL_VERSION = 2;
 export interface JobApp { alias: string; bucket: string | null; key: string | null; sha256: string | null; appId: string }
 export interface JobTargetShape { device: string; uiKind: string; app?: JobApp }
 export interface JobDeviceRequest {
   provider: string; deviceArn?: string; osVersion?: string; billingMethod: string; projectArn: string; acquireTimeoutS: number;
 }
 export interface Job {
-  schemaVersion: number;        // 建会话前先核它（precheck.mts），不等于 PROTOCOL_SCHEMA_VERSION 即版本不一致
+  schemaVersion: number;        // 建会话前先核它（precheck.mts），不等于 WORKER_PROTOCOL_VERSION 即版本不同
   scope: { id: string; name: string };
   engine: string;
   scenarios: unknown[];

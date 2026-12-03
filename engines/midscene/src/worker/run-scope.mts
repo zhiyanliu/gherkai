@@ -33,7 +33,7 @@ import { ArtifactUploader, QUEUE_GENERIC_NOUN, UPLOAD_TIMEOUT_MS } from "../lib/
 import { EventSink } from "../lib/event-sink.mjs";  // 事件出口（ADR 0024「I/O 边缘可注入接口」，两态见该模块头）
 import { boundEvent } from "../lib/event-bounds.mjs";  // 单条事件的大小（ADR 0024「字段语义」节）：step_done 在产 evidence 之前先截断
 import { startParentWatchdog } from "../lib/parent-watchdog.mjs";  // 所属进程消失视同 SIGTERM（ADR 0024 终止契约）
-import { JobSource, PROTOCOL_SCHEMA_VERSION, type Job as WireJob } from "../lib/job-source.mjs";  // job 入口（同上）；Job 类型是 core 发来的 job 行形状
+import { JobSource, WORKER_PROTOCOL_VERSION, type Job as WireJob } from "../lib/job-source.mjs";  // job 入口（同上）；Job 类型是 core 发来的 job 行形状
 import { precheckJob } from "../lib/precheck.mjs";  // 建会话前的协议版本、目标与预算自检（ADR 0049 决策 7、0024）
 // 设备目标的会话上限与设备收尾之和（ADR 0049 决策 4、5），以及重规划上限覆盖键的启动期校验（ADR 0044 决策 2）：限值常量模块
 // 不 import 任何 SDK，是桌面路径允许静态加载的两个设备模块之一（另一个是桌面实现用的 device/session-name.mts，由
@@ -246,7 +246,7 @@ async function shutdownSequence(deps: ShutdownDeps): Promise<number> {
 
 interface Step { index: number; keyword: string; text: string; argument?: unknown }
 interface Scenario { id: string; name: string; steps: Step[] }
-// 与 lib/job-source.mts 导出的 Job 同一形状（键集固定：schemaVersion / timeoutS / target / deviceRequest，ADR 0024 / 0048 决策 3），只把 scenarios 收窄成本文件的 Scenario
+// 与 lib/job-source.mts 导出的 Job 同一形状（必有键恒在：schemaVersion / timeoutS / target / deviceRequest 等，ADR 0024 / 0048 决策 3），只把 scenarios 收窄成本文件的 Scenario
 interface Job extends Omit<WireJob, "scenarios"> { scenarios: Scenario[] }
 
 
@@ -399,7 +399,7 @@ export async function main(): Promise<number> {
   // 就同时拿到「steps 加载成功 / 清单 / grace 下限 / 目标 / 模型」；targets 见 WORKER_TARGETS（ADR 0049 决策 1）。
   if (process.argv.includes("--capabilities")) {
     await writeStdoutFlushed(JSON.stringify({
-      schema_version: PROTOCOL_SCHEMA_VERSION,  // 协议版本一个数、两个方向各带（ADR 0024）
+      schema_version: WORKER_PROTOCOL_VERSION,  // worker 协议版本一个数、两个方向各带（ADR 0024）
       engine: ENGINE,  // 与 evidence 报的引擎名同源，不另写字面量
       min_grace_s: minGraceSeconds(),
       targets: WORKER_TARGETS.map((t) => ({ ...t, ui_kinds: [...t.ui_kinds] })),  // ADR 0049 决策 1

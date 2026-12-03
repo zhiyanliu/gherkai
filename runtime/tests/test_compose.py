@@ -748,7 +748,7 @@ _OK_TAIL = _OK_STEPS + _OK_MODEL  # 两个合法的尾键：拿它填「缺陷�
     b'[{' + _OK_HEAD + b', "min_grace_s": 150' + _OK_TAIL + b'}]',       # 不是 JSON 对象
     b'{"schema_version": 2, "engine": "midscene", "min_grace_s": 31' + _OK_TAIL + b'}',  # 自称另一引擎
     b'{"schema_version": 1, "engine": "novaact", "min_grace_s": 150' + _OK_TAIL + b'}',   # 版本不认识（1.4 的 worker 报 1）
-    b'{"schema_version": 3, "engine": "novaact", "min_grace_s": 150' + _OK_TAIL + b'}',   # 版本不认识（比命令行工具新）
+    b'{"schema_version": 3, "engine": "novaact", "targets": [{"device": "desktop", "ui_kinds": ["web"]}], "min_grace_s": 150' + _OK_TAIL + b'}',  # 版本不认识（比命令行工具新；其余各键合法）
     b'{"engine": "novaact", "min_grace_s": 150' + _OK_TAIL + b'}',                        # 缺格式版本
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "keywords": []}]' + _OK_MODEL + b'}',          # keywords 空
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "keywords": ["And"]}]' + _OK_MODEL + b'}',     # keywords 未知取值
@@ -816,21 +816,35 @@ def test_query_capabilities_rejects_off_contract_answer(monkeypatch, novaact_env
     assert compose._CAPABILITIES_CACHE == {}
 
 
-@pytest.mark.parametrize("version_part, shown", [(b'"schema_version": 1, ', "1"), (b"", "缺失"), (b'"schema_version": "2", ', '"2"')])
+@pytest.mark.parametrize("version_part, shown", [(b'"schema_version": 1, ', "1"), (b'"schema_version": 3, ', "3"), (b"", "缺失"),
+                                                  (b'"schema_version": "2", ', '"2"')])
 def test_query_capabilities_version_mismatch_uses_the_worker_sentence(monkeypatch, novaact_env_cmd, fresh_caps_cache,
                                                                      version_part, shown):
-    """协议版本不等（含缺键）→ 诊断先点明两个版本号、再接版本不一致那一句，与 worker 拒绝不合版本的 job 行和 match 查询输入时同一句
-    （ADR 0036 决策 4）；run / submit / list-deterministic / plan 转述的都是这一句。格式版本先于其余载荷键核对：1.4 的自述不带
-    targets，诊断仍是版本不一致、不是「缺 targets」。"""
+    """协议版本不等（含缺键；只比是否相等，比命令行工具旧的与新的同样不等）→ 诊断先点明两个版本号、再接版本不一致那一句，与 worker
+    拒绝不合版本的 job 行和 match 查询输入时同一句（ADR 0036 决策 4）；run / submit / list-deterministic / plan 转述的都是这一句。
+    格式版本先于其余载荷键核对：载荷不带 targets（1.4 的自述就不带），诊断仍是版本不一致、不是「缺 targets」。"""
     import subprocess
 
     payload = b'{' + version_part + b'"engine": "novaact", "min_grace_s": 150' + _OK_TAIL + b'}'
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(payload))
     with pytest.raises(compose.WorkerIncompatibleError) as ei:
         compose.query_capabilities("novaact")
-    assert str(ei.value) == (f"引擎 novaact 的能力自述格式版本是 {shown}，这个命令行工具认的是 {compose.PROTOCOL_SCHEMA_VERSION}："
+    assert str(ei.value) == (f"引擎 novaact 的能力自述格式版本是 {shown}，这个命令行工具认的是 {compose.WORKER_PROTOCOL_VERSION}："
                              "命令行工具与 worker 的版本不一致，请把两者装成同一版本。")
     assert compose.VERSION_MISMATCH_ADVICE == "命令行工具与 worker 的版本不一致，请把两者装成同一版本。"
+
+
+def test_query_capabilities_checks_and_names_the_protocol_constant(monkeypatch, novaact_env_cmd, fresh_caps_cache):
+    """核对与说明里命令行工具一侧的值都取 `WORKER_PROTOCOL_VERSION`：把它换成 7，报 2 的 worker 即不合、说明写出 7。上一条用例的
+    期望值也取这个常量，只用原值照不出核对或说明里写成了字面量。"""
+    import subprocess
+
+    monkeypatch.setattr(compose, "WORKER_PROTOCOL_VERSION", 7)
+    payload = b'{' + _OK_HEAD + b', "min_grace_s": 150' + _OK_TAIL + b'}'
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(payload))
+    with pytest.raises(compose.WorkerIncompatibleError) as ei:
+        compose.query_capabilities("novaact")
+    assert str(ei.value) == f"引擎 novaact 的能力自述格式版本是 2，这个命令行工具认的是 7：{compose.VERSION_MISMATCH_ADVICE}"
 
 
 def test_ask_worker_timeout_and_non_json_are_unavailable(monkeypatch, novaact_env_cmd, fresh_caps_cache):

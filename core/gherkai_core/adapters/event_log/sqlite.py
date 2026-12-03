@@ -94,8 +94,9 @@ class SqliteEventLog:
                 "  truncation TEXT"             # 「事件流截断」一项：截断的原因；NULL 表示没有截断
                 ")"
             )
-            # 不做加列迁移：读端在打开本库之前先核对 definition 结构版本、拒绝旧版本写出的 run（ADR 0037 决策 7），本库只会
-            # 遇到当前结构；已经发布的表结构要改时须同时把结构版本加 1，旧结构的库才会在同一处被拒。
+            # 不做加列迁移：读端在打开本库之前先按提交记录核对这个 run 的 run 记录格式版本、不读别的格式写出的 run（ADR 0037
+            # 决策 7），本库只会遇到同一个格式的表结构。表结构的改动按同一决策「加号的纪律」归类：改列名、删列或加不可为空的列，
+            # 给 run 记录格式版本加号；加可为空的列不用加号，同一个格式里早先建的库没有这一列，读端按登记的缺席含义读它。
 
     def append_event(self, scope_id: str, seq: int, line: str, emit_ts: float) -> None:
         """追加一条 worker 事件（原始 JSON 行）。INSERT OR REPLACE：同 (scope,seq) 幂等（重放/重试无副作用）。"""

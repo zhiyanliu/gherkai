@@ -57,7 +57,7 @@ import {
 } from "../engines/midscene/src/device/limits.mjs";
 import { DEVICES, UI_KINDS, type Device, type UiKind } from "../engines/midscene/src/worker/deterministic.mjs";
 import { readClassification, type SurfaceDeps, type TargetSurface } from "../engines/midscene/src/worker/surface.mjs";
-import { PROTOCOL_SCHEMA_VERSION } from "../engines/midscene/src/lib/job-source.mjs";
+import { WORKER_PROTOCOL_VERSION } from "../engines/midscene/src/lib/job-source.mjs";
 import { redactSecrets } from "../engines/midscene/src/lib/redact.mjs";
 import { errorText } from "../engines/midscene/src/lib/error-text.mjs";
 
@@ -745,7 +745,7 @@ async function runOnDevice(opts: Options): Promise<number> {
   const captured: Captured = { adapter: null, probe: null, agent: null, actionSpace: null };
   const recorder = new CommandRecorder();
   const job: SurfaceDeps["job"] = {
-    schemaVersion: PROTOCOL_SCHEMA_VERSION,
+    schemaVersion: WORKER_PROTOCOL_VERSION,
     scope: { id: SCOPE_ID, name: SCOPE_ID },
     engine: "midscene",
     assertionVotes: 1,

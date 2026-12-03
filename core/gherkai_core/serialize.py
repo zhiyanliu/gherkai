@@ -98,13 +98,13 @@ def _scenario_def_from_dict(d: dict) -> Scenario:
                     steps=tuple(_step_from_dict(s) for s in _require(d, "steps", "scenario")))
 
 
-# 结构版本（ADR 0037 决策 7）：管的是这个 run 的整套记录，提交记录（definition）与运行态都算，两者任一的形态变了都要升这个数。它只
-# 存在提交记录里（建 run 时写下、此后不改），运行态不另带版本号；运行态的键集由测试按版本登记、绑到这个数上（core 的
-# `test_the_run_state_key_set_is_bound_to_the_schema_version`）。同一结构版本下 definition 的**键集固定、不适用的值写 null**；读端只认
-# 当前这一个版本（缺键读作 0，与任何不等于它的值一律按版本不符拒绝），不为旧版本留分支或缺省——结构变化一律靶在这一个整数比较上。
-# 读端据此可以要求每个键都在（缺键是定义违约、不是「用缺省值」）。1.5 写出的第一个版本是 1；版本 2 加了运行期限 `deadline_at`，
-# 并把 job 的墙钟预算收为恒有值（ADR 0054 决策二、十），读端不为版本 1 留分支。常量名沿用 definition，是因为版本号存在提交记录里。
-DEFINITION_SCHEMA_VERSION = 2
+# run 记录格式版本（ADR 0037 决策 7「三个号各管什么」）：一个 run 的全部记录共用的格式编号。它管提交记录（本机 `run_meta.json`；
+# 云端的头、`meta_json` 与 jobs 对象）、运行态（公共部分除外，那是跨版本不变的约定）、判定明细、本机 run 目录的布局、运行态短锁与
+# run 目录改名之后的生命期锁、本机事件库与云端的退出记录，以及运行定义里记下的 worker 协议版本 `worker_protocol_version`。
+# 号只记在提交记录里，持久化的键是 `schema_version`（建 run 时写下、此后不改）；运行态与别的记录不另带号。读端只认这一个值：提交记录
+# 里没有这个号读作 0（1.5 之前写出的 run），有而不是整数即形态违约，与它不等的按别的格式写出处理，不为别的值留读法分支。运行定义的
+# 必有键恒写、不适用的值写 null，缺键是定义违约（同一决策「读的一方」）。一次改动要不要给它加号，按同一决策「加号的纪律」判。
+RUN_RECORD_FORMAT_VERSION = 2
 
 
 def definition_from_json(text: str) -> dict:
@@ -123,8 +123,8 @@ def definition_from_json(text: str) -> dict:
 
 
 def definition_schema_version(d: dict) -> int:
-    """从 definition 的 dict 读结构版本：缺键读作 0（早于结构版本号的写端）；不是整数即定义违约，显式 null 也是（云端读 META
-    顶层属性按同一口径区分缺键与 null）。"""
+    """从 definition 的 dict 读 run 记录格式版本：缺键读作 0（1.5 之前写出、没有这个号的记录）；不是整数即定义违约，显式 null 也是
+    （云端读 META 顶层属性按同一口径区分缺键与 null）。"""
     v = d.get("schema_version", 0)
     if isinstance(v, bool) or not isinstance(v, int):
         from gherkai_core.errors import DefinitionContractError
@@ -133,26 +133,26 @@ def definition_schema_version(d: dict) -> int:
 
 
 def require_definition_schema(d: dict) -> None:
-    """读 definition 的第一步：结构版本不等于本读端支持的那一个即抛 UnsupportedDefinitionSchema（带写端 CLI 版本供点名）。"""
+    """读 definition 的第一步：run 记录格式版本不等于本读端的那一个即抛 UnsupportedDefinitionSchema（带写端 CLI 版本供点名）。"""
     found = definition_schema_version(d)
-    if found != DEFINITION_SCHEMA_VERSION:
+    if found != RUN_RECORD_FORMAT_VERSION:
         from gherkai_core.errors import UnsupportedDefinitionSchema
-        raise UnsupportedDefinitionSchema(found, DEFINITION_SCHEMA_VERSION, cli_version=d.get("cli_version"))
+        raise UnsupportedDefinitionSchema(found, RUN_RECORD_FORMAT_VERSION, cli_version=d.get("cli_version"))
 
 
 def _require(d: dict, key: str, what: str):
-    """固定键集的读法：键必须在（值可为 null），缺键按定义违约报——不再用缺省值兜（那是结构版本号之前的兼容手法）。"""
+    """必有键的读法：键必须在（值可为 null），缺键按定义违约报（ADR 0037 决策 7「读的一方」）。"""
     if not isinstance(d, dict) or key not in d:
         from gherkai_core.errors import DefinitionContractError
         # 诊断只列已有键、不附整份 dict：run 级 dict 内联还原后可达数百 KB、还含隧道请求头，整份 repr 既无界也会把密文带进日志
         have = f"已有键 {sorted(d)}" if isinstance(d, dict) else f"它不是对象而是 {type(d).__name__}"
-        raise DefinitionContractError(f"definition 里的 {what} 缺键 {key}（结构版本 {DEFINITION_SCHEMA_VERSION} 的键集固定，不适用的值写 null）；{have}")
+        raise DefinitionContractError(f"definition 里的 {what} 缺键 {key}（结构版本 {RUN_RECORD_FORMAT_VERSION} 的键集固定，不适用的值写 null）；{have}")
     return d[key]
 
 
 def job_to_dict(job: Job) -> dict:
-    """Job(definition) → dict（双向，RunMeta 落盘）。键集固定（ADR 0037 决策 7）：timeout_s 恒为正数（ADR 0054 决策十）、target 桌面也写
-    desktop/web、device_request 非设备 job 写 null。"""
+    """Job(definition) → dict（双向，RunMeta 落盘）。必有键恒写、不适用的值写 null（ADR 0037 决策 7「运行定义的必有键与 null」）：
+    timeout_s 恒为正数（ADR 0054 决策十）、target 桌面也写 desktop/web、device_request 非设备 job 写 null。"""
     return {
         "scope_id": job.scope_id,
         "scope_name": job.scope_name,
@@ -166,7 +166,7 @@ def job_to_dict(job: Job) -> dict:
 
 
 def job_from_dict(d: dict) -> Job:
-    """dict → Job（键集固定，缺任一键即定义违约）。读完恒按 ADR 0048 决策 3 做推进器读 definition 时的那次结构校验
+    """dict → Job（缺任一个必有键即定义违约）。读完恒按 ADR 0048 决策 3 做推进器读 definition 时的那次结构校验
     （违约抛 DefinitionContractError）；只读完整的 definition 形态，plan 形态的非桌面 Job 通不过这次校验。"""
     job = Job(
         scope_id=_require(d, "scope_id", "job"),
@@ -374,7 +374,7 @@ def job_result_from_dict(d: dict, *, job: Job | None = None) -> JobResult:
                         votes=_votes_from_dict(st.get("votes")),
                         error_type=st.get("error_type"),
                         # 下面三个明细键缺键时各取 StepResult 的内存默认值（ADR 0031 决定六「判定结果读端对三个明细键的缺省」条）：
-                        # 判定结果不走 definition 的固定键集规则，缺键只表示这一步没有这项明细、不改变判定；index 与 status 缺键即读失败
+                        # 这三个是判定明细的可省键，不走运行定义的必有键规则：缺键只表示这一步没有这项明细、不改变判定；index 与 status 缺键即读失败
                         message=st.get("message"),  # step 级失败原因原文（ADR 0042 决策三），缺键取 None
                         report_refs=tuple(_ref_from_dict(r) for r in st.get("report_refs", [])),  # step 级产物，缺键按空列表读
                         shortcircuited=st.get("shortcircuited", False),  # scope 内短路标记，缺键取 False
@@ -438,10 +438,10 @@ def to_dict(result: RunResult) -> dict:
 
 def run_meta_to_dict(meta: RunMeta) -> dict:
     """RunMeta → dict（run_meta.json；云端提交记录把它拆成两份：去掉 `jobs` 之后的部分是头的 meta_json，`jobs` 整份是 jobs 对象，
-    见 `DynamoDBRunStore.create_run`）。键集固定、不适用写 null（ADR 0037 决策 7）：
+    见 `DynamoDBRunStore.create_run`）。必有键恒写、不适用写 null（ADR 0037 决策 7「运行定义的必有键与 null」）：
     序列化层忠实往返、不替语义层把关（0 的 max_concurrency、空串的 steps_dir、空 dict 的 worker_task_defs 都原样落）。"""
     return {
-        "schema_version": DEFINITION_SCHEMA_VERSION,
+        "schema_version": RUN_RECORD_FORMAT_VERSION,
         "cli_version": meta.cli_version,  # 只记不比（ADR 0037 决策 7）
         "run_id": meta.run_id,
         "created_at": meta.created_at,
@@ -510,7 +510,7 @@ def _max_concurrency_from_dict(d: dict) -> int | None:
 
 
 def run_meta_from_dict(d: dict) -> RunMeta:
-    """dict → RunMeta。第一步核结构版本（不等于本读端支持的即抛 UnsupportedDefinitionSchema），其后每个键都必须在（缺键是定义违约）。"""
+    """dict → RunMeta。第一步核 run 记录格式版本（不等于本读端的即抛 UnsupportedDefinitionSchema），其后每个键都必须在（缺键是定义违约）。"""
     require_definition_schema(d)
     hdrs = _require(d, "extra_http_headers", "run_meta")
     wtd = _require(d, "worker_task_defs", "run_meta")
@@ -530,13 +530,14 @@ def run_meta_from_dict(d: dict) -> RunMeta:
 
 
 def run_state_to_dict(state: RunState) -> dict:
-    """RunState → dict（run_state.json；DDB STATE 的各属性与它对齐）。运行态的形态归结构版本 `DEFINITION_SCHEMA_VERSION` 管（ADR 0037
-    决策 7「结构版本管的是这个 run 的整套记录」）：这里产出的键集（run 级与 job 条目的，含 omit-when-None 的那些）变了，要升那个数。"""
+    """RunState → dict（run_state.json；DDB STATE 的各属性与它对齐）。运行态的形态（公共部分除外）归 run 记录格式版本
+    `RUN_RECORD_FORMAT_VERSION` 管（ADR 0037 决策 7「三个号各管什么」）：这里写出的键（run 级与 job 条目的，含 omit-when-None 的那些）
+    有改动时，按同一决策「加号的纪律」判要不要给它加号。"""
     # started_at/ended_at 用 omit-when-None：无值时（如 --no-report 下在内存里算出的运行态没有开始时刻、或还没结束的 run 没有结束
     # 时刻）写成永远的 "null" 是噪音（读者会当 bug）。键缺失语义（即未取时钟）比 null（即取了为空）更诚实；
     # 有值时（建 run 写下 started_at，使 run 成为终态的那次写同时写下 ended_at，ADR 0031 决定三；写序见 ADR 0030 决定三）键自然出现。
-    # 读端（run_state_from_dict）把缺键按缺省读；别的版本写出的记录，status、explain 与两个处置入口在读运行态之前由结构版本那一道
-    # 检查挡下（ADR 0037 决策 7）。
+    # 读端（run_state_from_dict）把缺键按缺省读；别的格式写出的记录，status、explain 与两个处置入口在读运行态之前由按 run 比记录格式
+    # 版本的那一道检查挡下（ADR 0037 决策 7）。
     d: dict = {"run_id": state.run_id, "status": state.status.value}
     if state.started_at is not None:
         d["started_at"] = state.started_at
@@ -585,8 +586,8 @@ def run_state_from_dict(d: dict) -> RunState:
 
 # run_state.json 里属于 RunState 模型的顶层键：上面两个函数读写的就是这些键，单一事实源在此。本机 run store 的每个写入口把文件里
 # 不在这个集合里的顶层键（建 run 时写下的附加键，如后台执行标记）原样带回（ADR 0030 决定四「改写运行态时原样保留不认识的部分」条）。模型加键时同步加在这里：漏加的
-# 键取值为空、不落键时，文件里的旧值会被当成附加键带回。测试比对这个集合与 run_state_to_dict 的产物。键集变了同时要升结构版本
-# `DEFINITION_SCHEMA_VERSION`（它也管运行态的形态，见那里的注释）。
+# 键取值为空、不落键时，文件里的旧值会被当成附加键带回。测试比对这个集合与 run_state_to_dict 的产物。这里的键有改动时，
+# 按 `RUN_RECORD_FORMAT_VERSION` 那里的注释判要不要加号（它也管运行态除公共部分之外的形态）。
 RUN_STATE_KEYS = frozenset({
     "run_id", "status", "started_at", "ended_at", "high_water_mark", "message", "claim_count", "jobs"})
 
@@ -597,8 +598,8 @@ RUN_STATE_KEYS = frozenset({
 JOB_STATE_KEYS = frozenset({"scope_id", "status", "session_id", "claimed_at", "result_id", "message"})
 
 
-# 一份记录「读不出」的口径：读到了内容而解析不了时，上面各读端抛出的异常类别（JSON 损坏或编码不对、形态违约与定义违约、结构版本
-# 不认、状态值本版本不认识、字段类型不对）。读取本身的失败（OSError）不在其内，那是读不到这个后端。列举 run（两个 adapter）与处置
+# 一份记录「读不出」的口径：读到了内容而解析不了时，上面各读端抛出的异常类别（JSON 损坏或编码不对、形态违约与定义违约、记录格式
+# 版本不同、状态值本版本不认识、字段类型不对）。读取本身的失败（OSError）不在其内，那是读不到这个后端。列举 run（两个 adapter）与处置
 # 判断运行态、提交记录读不读得出都按它，口径只在这一处登记（ADR 0041 决策七、ADR 0054 决策六）。
 UNREADABLE_RECORD_ERRORS: Final = (ValueError, KeyError, TypeError, AttributeError)
 
@@ -618,7 +619,7 @@ def require_listing_state(state: RunState) -> RunState:
 
 def require_listing_header(header: tuple[int, str | None]) -> tuple[int, str | None]:
     """列举 run 时（ADR 0041 决策七「写出版本的标记」）对提交记录头部的类型校验：写端 CLI 版本须为字符串或缺省，否则抛
-    DefinitionContractError，两个 adapter 的列举把头部读作读不到（写出版本显示「未知」、机读为 null）。结构版本在两个 adapter
+    DefinitionContractError，两个 adapter 的列举把头部读作读不到（写出版本显示「未知」、机读为 null）。记录格式版本在两个 adapter
     读取头部时已核为整数（本机经 `definition_schema_version`，云端 adapter 按同一规则读数值属性），这里不重复。不把数字转成
     版本串：写端只写字符串或 null，数字只可能来自损坏的记录或别的写入方，转出的串不对应任何一个版本。
 
@@ -633,13 +634,13 @@ def require_listing_header(header: tuple[int, str | None]) -> tuple[int, str | N
 
 def listing_deadline(header: tuple[int, str | None] | None, raw) -> datetime | None:
     """只读头的两处读运行期限（列举 run 与 `status` 的期限提示和 `deadline_at` 键，ADR 0041 决策三、决策七「人读形态」「写出版本的
-    标记」）：`header` 是同一份提交记录的头部（结构版本、写端版本），`raw` 是记录里 `deadline_at` 的原值。头读得到、记录格式与本机相同
-    （`DEFINITION_SCHEMA_VERSION`）时按 `run_deadline.deadline_from_iso` 解析，与读整份运行定义时的校验同一取法；头读不到、记录格式
+    标记」）：`header` 是同一份提交记录的头部（记录格式版本、写端版本），`raw` 是记录里 `deadline_at` 的原值。头读得到、记录格式与本机相同
+    （`RUN_RECORD_FORMAT_VERSION`）时按 `run_deadline.deadline_from_iso` 解析，与读整份运行定义时的校验同一取法；头读不到、记录格式
     不同（期限只对同一格式的 run 读）、值缺失、不是带时区的合法时刻，或由它推出的时刻越出可表示的范围时为 None。期限在这两处只用于
     提示与展示，读不到不是错误，两个 adapter 共用这一处取法。"""
     from gherkai_core.run_deadline import deadline_from_iso  # 理由同 `_deadline_at_from_dict`
 
-    if header is None or header[0] != DEFINITION_SCHEMA_VERSION:
+    if header is None or header[0] != RUN_RECORD_FORMAT_VERSION:
         return None
     try:
         return deadline_from_iso(raw)

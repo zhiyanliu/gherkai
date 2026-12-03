@@ -12,7 +12,7 @@ import pytest
 from gherkai_cli import __main__ as m
 from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.model import Status
-from gherkai_core.serialize import DEFINITION_SCHEMA_VERSION
+from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
 from gherkai_runtime import detached
 
 from _inline_children import inline_children  # noqa: F401 —— 夹具：本机 submit 启动的后台推进进程在线程里执行
@@ -21,7 +21,7 @@ from test_main import _fake_schedule_factory, advanced  # noqa: F401 —— adva
 
 
 def _seed_local_run(tmp_path: Path, monkeypatch) -> tuple[Path, str]:
-    """用假 schedule 真实执行一次本机 run，落下结构版本 1 的 run_meta.json；返回 (报告目录, run_id)。"""
+    """用假 schedule 真实执行一次本机 run，落下本机这个 run 记录格式版本的 run_meta.json；返回 (报告目录, run_id)。"""
     monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
     reports = tmp_path / "reports"
     assert m.main(["run", str(_write_feature(tmp_path)), "--report-dir", str(reports), "--quiet"]) == 0
@@ -66,7 +66,7 @@ def _drop_a_target_key(reports: Path, run_id: str) -> None:
 def test_fresh_run_writes_current_schema_and_status_explain_read_it(tmp_path, monkeypatch, capsys):
     reports, run_id = _seed_local_run(tmp_path, monkeypatch)
     d = json.loads((reports / run_id / "run_meta.json").read_text(encoding="utf-8"))
-    assert d["schema_version"] == DEFINITION_SCHEMA_VERSION and "cli_version" in d and d["session_warmup_url"] is None
+    assert d["schema_version"] == RUN_RECORD_FORMAT_VERSION and "cli_version" in d and d["session_warmup_url"] is None
     assert m.main(["status", run_id, "--report-dir", str(reports)]) == 0
     assert m.main(["explain", run_id, "--report-dir", str(reports)]) == 0
 
@@ -74,12 +74,12 @@ def test_fresh_run_writes_current_schema_and_status_explain_read_it(tmp_path, mo
 @pytest.mark.parametrize("cmd", ["status", "explain"])
 def test_newer_schema_exits_2_naming_writer_and_upgrade(tmp_path, monkeypatch, capsys, cmd):
     reports, run_id = _seed_local_run(tmp_path, monkeypatch)
-    _rewrite_schema(reports, run_id, DEFINITION_SCHEMA_VERSION + 1)
+    _rewrite_schema(reports, run_id, RUN_RECORD_FORMAT_VERSION + 1)
     argv = [cmd, run_id, "--report-dir", str(reports)] + (["--wait"] if cmd == "status" else [])
     assert m.main(argv) == 2
     err = capsys.readouterr().err
     assert "gherkai 9.9.0" in err and "更新版本" in err and "uv tool upgrade gherkai" in err
-    assert f"第 {DEFINITION_SCHEMA_VERSION + 1} 版" in err and f"第 {DEFINITION_SCHEMA_VERSION} 版" in err
+    assert f"第 {RUN_RECORD_FORMAT_VERSION + 1} 版" in err and f"第 {RUN_RECORD_FORMAT_VERSION} 版" in err
 
 
 @pytest.mark.parametrize("cmd", ["status", "explain"])
@@ -108,7 +108,7 @@ def test_background_advancer_advances_the_definition_it_generated_without_readin
         written.append(LocalRunStore(reports).load_run_meta(meta.run_id))  # 建 run 写下的那一份
         path = reports / meta.run_id / "run_meta.json"
         if damage == "newer-schema":
-            _rewrite_schema(reports, meta.run_id, DEFINITION_SCHEMA_VERSION + 1)
+            _rewrite_schema(reports, meta.run_id, RUN_RECORD_FORMAT_VERSION + 1)
         elif damage == "not-json":
             path.write_text("{", encoding="utf-8")
         else:
@@ -133,7 +133,7 @@ def test_cloud_status_and_explain_peek_meta_header_before_state(monkeypatch, cap
         def get_item(self, **kw):
             reads.append((kw["Key"]["item_type"], kw.get("ProjectionExpression")))
             if kw["Key"]["item_type"] == "META":
-                return {"Item": {"run_id": "r1", "item_type": "META", "schema_version": DEFINITION_SCHEMA_VERSION + 1, "cli_version": "9.9.0"}}
+                return {"Item": {"run_id": "r1", "item_type": "META", "schema_version": RUN_RECORD_FORMAT_VERSION + 1, "cli_version": "9.9.0"}}
             raise AssertionError("结构版本不符时不该再读运行态")
 
     record: list = []
@@ -184,7 +184,7 @@ _real_check_version_skew = _compose_mod.check_version_skew
 def test_schema_gate_runs_before_the_state_file_is_parsed(tmp_path, monkeypatch, capsys):
     """别的版本写出的 run 目录连运行态的形状都不保证：先核结构版本，再读运行态——否则「请升级」会变成一个解析异常。"""
     reports, run_id = _seed_local_run(tmp_path, monkeypatch)
-    _rewrite_schema(reports, run_id, DEFINITION_SCHEMA_VERSION + 1)
+    _rewrite_schema(reports, run_id, RUN_RECORD_FORMAT_VERSION + 1)
     state = reports / run_id / "run_state.json"
     d = json.loads(state.read_text(encoding="utf-8"))
     d["status"] = "teleported"

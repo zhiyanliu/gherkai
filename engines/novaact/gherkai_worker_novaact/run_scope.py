@@ -70,7 +70,7 @@ from gherkai_worker_novaact.lib.constants import (
 )
 from gherkai_worker_novaact.lib.redact import redact_secrets  # 凭据脱敏（ADR 0035 决策 5）：截断前先脱敏；本模块的两个 stderr 出口（log 与未捕获异常的钩子）写出前经它，上传器的出口在 lib/artifact_upload
 from gherkai_worker_novaact.lib.job_source import JobSource  # job 入口（同上）
-from gherkai_worker_novaact.lib.precheck import PROTOCOL_SCHEMA_VERSION, precheck_job  # 协议版本与建会话前的自检（ADR 0024、0049 决策 7）
+from gherkai_worker_novaact.lib.precheck import WORKER_PROTOCOL_VERSION, precheck_job  # worker 协议版本与建会话前的自检（ADR 0024、0049 决策 7）
 from gherkai_worker_novaact.lib.artifact_upload import ArtifactUploader  # 产物 S3 上传（ADR 0029；无落点 env 时 no-op 报 file://）
 
 # 确定性 step 注册表（ADR 0022）+ 内建的 step 脚手架（同在本包内）。
@@ -1182,7 +1182,7 @@ def _capabilities() -> dict[str, object]:
     spawn 一次，同一份自述同时给出「steps 加载成功 / 清单 / grace 下限 / 目标 / 模型」（ADR 0036「5.」）。
     """
     return {
-        "schema_version": PROTOCOL_SCHEMA_VERSION,  # 协议版本一个数、两个方向各带（ADR 0024）
+        "schema_version": WORKER_PROTOCOL_VERSION,  # 协议版本一个数、两个方向各带（ADR 0024）
         "engine": _evidence.ENGINE,  # 与 evidence 里报的引擎名同源，不另写字面量
         "min_grace_s": ACT_TIMEOUT_S + NOVA_GRACE_MARGIN_S,
         "targets": [{**t, "ui_kinds": list(t["ui_kinds"])} for t in WORKER_TARGETS],  # ADR 0049 决策 1（与 Midscene 侧同样整条拷出）

@@ -321,11 +321,11 @@ def _widest_reason() -> str:
     """运行定义不可用时结束写的 error 变体可能带的原因里最长的一句（ADR 0034 机制三②「条目大小」）：在记录格式版本不合的那一句（版本数
     取上界，正负两种都试；写出版本取满它的截断长度，用四字节字符）与另外两句之间按 UTF-8 字节数取最长。"""
     from gherkai_core.run_status import DEFINITION_CONTRACT_REASON, NO_WORKER_IMAGES_REASON, schema_mismatch_reason
-    from gherkai_core.serialize import DEFINITION_SCHEMA_VERSION
+    from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
 
     writer = "\U0001d7d7" * 100  # 截断之后剩 40 个字符，每个 4 字节
     candidates = [DEFINITION_CONTRACT_REASON, NO_WORKER_IMAGES_REASON,
-                  *(schema_mismatch_reason(found, DEFINITION_SCHEMA_VERSION, writer)
+                  *(schema_mismatch_reason(found, RUN_RECORD_FORMAT_VERSION, writer)
                     for found in (_LARGEST_DDB_INTEGER, -_LARGEST_DDB_INTEGER))]
     return max(candidates, key=lambda reason: len(reason.encode()))
 

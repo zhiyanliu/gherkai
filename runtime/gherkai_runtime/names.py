@@ -2,6 +2,10 @@
 
 **零依赖**（不 import core/boto3）——`gherkai-deploy-aws`（`gherkai_deploy_aws.names`）直接 import 本模块拿命名，依赖面最小
 （曾因「CDK 独立工程、不能 import 当时的 `cli` 包（今 `gherkai_cli`）」在 iac 侧复刻一份、靠对拍测试防漂移，抽入本模块后复刻消除、真同源）。
+
+本模块也承载云端后端接口版本 `BACKEND_INTERFACE_VERSION`（ADR 0037 决策 7「常量与持久化的键」）：它所管的约定里，由前缀推出的
+资源名与参数名都在本模块，号与这些命名放在同一处；它管的全部范围见同一决策「三个号各管什么」，参数值的结构、events 表的键结构等
+不在本模块。数据版本参数的名字与三个键名也在这里（`DATA_VERSIONS_KEY` 一段）。
 """
 from __future__ import annotations
 
@@ -41,9 +45,22 @@ IAM_ROLE_NAME_MAX_LEN = 64  # AWS IAM 对角色名的长度上限
 # task-def / container：按 job.engine 拼 `{prefix}{engine}-worker`（对称 EngineResolver 按 engine 选）。
 ENGINES = ("novaact", "midscene")
 
+# 云端后端接口版本（ADR 0037 决策 7）：命令行工具与部署命令所依赖的已部署后端约定的编号，它管的范围见该决策「三个号各管什么」。正整数，
+# 只增、不复用；它不记进 run 的记录，后端不按它判断。一次改动要不要加号按同一决策「加号的纪律」判。
+BACKEND_INTERFACE_VERSION = 1
+
+# 数据版本参数（`ssm_path(prefix, DATA_VERSIONS_KEY)`，ADR 0037 决策 6）的值是 JSON 对象，键恰为下面三个、值是正整数：参数的名字与
+# 这层最外层结构属跨版本不变的约定（ADR 0037 决策 7「跨版本不变的约定」约定一），三个键名任何版本都不改。写方（stack）与读方都引这里的
+# 常量；DATA_VERSIONS_FIELDS 是读方要求恰好相等的那组键。
+RUN_RECORD_FORMAT_FIELD = "run_record_format"
+WORKER_PROTOCOL_FIELD = "worker_protocol"
+BACKEND_INTERFACE_FIELD = "backend_interface"
+DATA_VERSIONS_FIELDS = (RUN_RECORD_FORMAT_FIELD, WORKER_PROTOCOL_FIELD, BACKEND_INTERFACE_FIELD)
+
 # 后端 SSM 参数的相对键（全路径为 `ssm_path(prefix, 键)`；参数全集与各自的写者见 ADR 0038「SSM 参数与命名真源」）。
 # 调用点一律引常量、不写裸字面量——推送方/解析方/IaC/Lambda 拼的必须是同一个键。
 BACKEND_VERSION_KEY = "version"        # 后端版本戳（stack 资源随部署事务写；提交侧 skew 比对读）
+DATA_VERSIONS_KEY = "data-versions"  # 数据版本参数（stack 资源随部署事务写，ADR 0037 决策 6；名字属跨版本不变的约定，见上一段）
 DEVICE_FARM_PROJECT_KEY = "device-farm-project"  # 云端 Device Farm 项目 ARN（deploy 找回或建立后写，ADR 0051 决策 10；提交侧填设备请求时读）
 VPC_KEY = "vpc"                      # 生效的 VPC 取值（部署方三态比对读，ADR 0037 决策 6）
 WORKER_IMAGE_ROOT_KEY = "worker-image"  # `worker-image/<engine>/<tag>` 映射族的根（按路径列举时用；单条键走 worker_image_key）

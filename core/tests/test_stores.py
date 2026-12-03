@@ -716,10 +716,10 @@ def test_definition_schema_version_is_written_and_read_end_accepts_only_its_own(
     """写端恒写整数 schema_version；读端只认当前这一个：缺键读作 0 拒绝、高于拒绝（带写端 cli_version）、不是整数即定义违约；
     版本核在最前，版本不符时不再看别的键。"""
     from gherkai_core.errors import DefinitionContractError, UnsupportedDefinitionSchema
-    from gherkai_core.serialize import DEFINITION_SCHEMA_VERSION, run_meta_from_dict, run_meta_to_dict
+    from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION, run_meta_from_dict, run_meta_to_dict
 
     d = run_meta_to_dict(_sample_run("v").run_meta)
-    assert d["schema_version"] == DEFINITION_SCHEMA_VERSION == 2 and d["cli_version"] is None
+    assert d["schema_version"] == RUN_RECORD_FORMAT_VERSION == 2 and d["cli_version"] is None
     assert run_meta_from_dict(d).run_id == "v"
     with pytest.raises(UnsupportedDefinitionSchema) as ei:
         run_meta_from_dict({k: v for k, v in d.items() if k != "schema_version"})
@@ -727,7 +727,7 @@ def test_definition_schema_version_is_written_and_read_end_accepts_only_its_own(
     with pytest.raises(UnsupportedDefinitionSchema) as ei:
         run_meta_from_dict({**d, "schema_version": 3, "cli_version": "9.9.0"})
     assert ei.value.found == 3 and ei.value.cli_version == "9.9.0" and "9.9.0" in str(ei.value)
-    # 版本 1 的记录（没有运行期限、预算可为空）同样拒读：读端只认当前的结构版本（ADR 0037 决策 7）
+    # 1 不是本格式，同样拒读：读端只认本格式的 run 记录格式版本、不分方向（ADR 0037 决策 7 总则 1）
     with pytest.raises(UnsupportedDefinitionSchema) as ei:
         run_meta_from_dict({**d, "schema_version": 1})
     assert (ei.value.found, ei.value.supported) == (1, 2)
@@ -1037,7 +1037,7 @@ def test_run_state_keys_is_the_key_set_of_the_model_and_its_serialization():
 
 
 # 运行态的键集按结构版本登记（ADR 0037 决策 7「结构版本管的是这个 run 的整套记录」）：键集变了要升结构版本
-# （serialize.DEFINITION_SCHEMA_VERSION），并在这里为新版本加一份清单。只改了键集、没有升版本时，下面的用例失败。
+# （serialize.RUN_RECORD_FORMAT_VERSION），并在这里为新版本加一份清单。只改了键集、没有升版本时，下面的用例失败。
 _RUN_STATE_KEYS_BY_SCHEMA = {
     2: {
         "run": {"run_id", "status", "started_at", "ended_at", "high_water_mark", "message", "claim_count", "jobs"},
@@ -1075,10 +1075,10 @@ def test_the_run_state_key_set_is_bound_to_the_schema_version(tmp_path: Path, lo
     job 条目加一个字段（含可选字段）、改名或多写一个键而不改清单时，这里失败。"""
     import dataclasses
 
-    from gherkai_core.serialize import DEFINITION_SCHEMA_VERSION, run_state_to_dict
+    from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION, run_state_to_dict
 
-    assert DEFINITION_SCHEMA_VERSION in _RUN_STATE_KEYS_BY_SCHEMA, "升了结构版本：为新版本登记运行态的键集"
-    expected = _RUN_STATE_KEYS_BY_SCHEMA[DEFINITION_SCHEMA_VERSION]
+    assert RUN_RECORD_FORMAT_VERSION in _RUN_STATE_KEYS_BY_SCHEMA, "升了结构版本：为新版本登记运行态的键集"
+    expected = _RUN_STATE_KEYS_BY_SCHEMA[RUN_RECORD_FORMAT_VERSION]
     assert {f.name for f in dataclasses.fields(RunState)} == expected["run"]
     assert {f.name for f in dataclasses.fields(JobState)} == expected["job"]
     job = _every_field_filled(JobState, scope_id="a", status=Status.ERROR)

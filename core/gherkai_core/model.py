@@ -621,7 +621,7 @@ class RunMeta:
     extra_http_headers: tuple[tuple[str, str], ...] | None = None
     # 本 run 同时运行的 job 上限（ADR 0034 机制四）：run 级执行参数、载体 definition（推进器与提交进程可能
     # 分离，必须随 META 持久化才到得了推进器）——core 只搬运不消费，消费者是各推进器组合根（cloud 侧还会
-    # 与部署侧 cap 取 min）。None 表示提交侧没有给出（推进器按各自口径回落）；落盘为 null（键集固定，ADR 0037 决策 7）。
+    # 与部署侧 cap 取 min）。None 表示提交侧没有给出（推进器按各自口径回落）；落盘为 null（运行定义的必有键，不适用写 null，ADR 0037 决策 7）。
     max_concurrency: int | None = None
     # 使用方确定性 step 目录的绝对路径（ADR 0037 决策 4）：提交侧（run/submit 的 CLI 进程）解析成绝对路径后填这里
     # （取值顺序见该决策，配置文件那一层见 ADR 0053 决策 2），所有起 worker 的本机宿主都取 definition 里的这个值、经 env 注给
@@ -642,7 +642,7 @@ class RunMeta:
     # 载体是 definition：推进器与提交进程分离（ADR 0034），不随 META 持久化就到不了推进器。
     # None 表示本机后端；云端 definition 必有值，推进器读到 None 按定义违约标 error、不回落默认指针（ADR 0037 决策 7 不留兼容分支）。
     worker_task_defs: dict[str, str] | None = None
-    # 写出这份 definition 的命令行工具版本（ADR 0037 决策 7）：**只记不比**——结构兼容靠 serialize 层的整数结构版本号判，这里只为
+    # 写出这份 definition 的命令行工具版本（ADR 0037 决策 7）：**只记不比**——能不能读这份记录看 serialize 层的 run 记录格式版本，这里只为
     # 让「读不了这份记录」的提示能点名由哪个版本写出。未装成包取不到版本时为 None。core 只搬运。
     cli_version: str | None = None
     # 会话预热地址（ADR 0051 决策 13；本机 `--expose-local` 的隧道鉴权）：组合根起隧道之后填入，推进器从 definition 取出经 env

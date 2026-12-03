@@ -2824,12 +2824,12 @@ _WRITER_VERSION = "9.9.0"
 
 def _expected_reason(case: str) -> str:
     from gherkai_core.run_status import DEFINITION_CONTRACT_REASON, schema_mismatch_reason
-    from gherkai_core.serialize import DEFINITION_SCHEMA_VERSION
+    from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
 
     if case == "version-newer":
-        return schema_mismatch_reason(3, DEFINITION_SCHEMA_VERSION, _WRITER_VERSION)
+        return schema_mismatch_reason(3, RUN_RECORD_FORMAT_VERSION, _WRITER_VERSION)
     if case == "version-absent":
-        return schema_mismatch_reason(0, DEFINITION_SCHEMA_VERSION, _WRITER_VERSION)
+        return schema_mismatch_reason(0, RUN_RECORD_FORMAT_VERSION, _WRITER_VERSION)
     return DEFINITION_CONTRACT_REASON
 
 
@@ -5079,7 +5079,7 @@ def test_an_end_write_failure_while_settling_is_logged_as_uncertain(cloud_env, f
 
 @pytest.mark.parametrize("unreadable, head, swept", [
     ("common", "readable", True), ("common", "missing", False), ("common", "other-format", False),
-    ("common", "deadline-unreadable", False),
+    ("common", "older-format", False), ("common", "deadline-unreadable", False),
     # 其余部分读不出要到闸的第二步才认出，那时头已读过、记录格式版本是后端的：头不在与别的格式写出的两种走不到这里，闸以 error 变体结束
     ("rest", "readable", True), ("rest", "deadline-unreadable", False),
 ])
@@ -5096,6 +5096,8 @@ def test_the_overdue_timer_of_a_run_whose_state_is_unreadable_sweeps_by_the_dead
         cloud_env["runs"].delete_item(Key={"run_id": "run-1", "item_type": "META"})
     elif head == "other-format":
         _change_head(cloud_env, "version-newer")
+    elif head == "older-format":  # 只比是否相等：比后端旧的格式同样不按后端的格式解读期限
+        _change_head(cloud_env, "version-absent")
     elif head == "deadline-unreadable":
         item = _head(cloud_env)
         item["deadline_at"] = "不是时刻"

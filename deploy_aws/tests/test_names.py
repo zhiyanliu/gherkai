@@ -1,4 +1,4 @@
-"""`gherkai_deploy_aws.names` 的 Device Farm、安装包、定义前缀与一次性定时触发的命名：re-export 与产品本体是同一个对象，SSM 便捷路径与提交侧、doctor 读的是同一个键。
+"""`gherkai_deploy_aws.names` 的 Device Farm、安装包、定义前缀、一次性定时触发与数据版本的命名：re-export 与产品本体是同一个对象，SSM 便捷路径与提交侧、doctor 读的是同一个键。
 
 stack 与 provider 取命名时经本模块（`cli.py` 不能 import `stack.py`，两侧唯一的共同 import 是它），re-export 漏一项就会逼调用点写裸
 字面量或绕道另一个模块。Device Farm 项目名是例外：provider 经 `gherkai_runtime.devicefarm.project_name` 获取，不经本模块。
@@ -51,3 +51,16 @@ def test_ssm_device_farm_project_path_is_the_shared_key():
         assert names.ssm_device_farm_project_path(prefix) == runtime_names.ssm_path(
             prefix, runtime_names.DEVICE_FARM_PROJECT_KEY)
     assert names.ssm_device_farm_project_path("gherkai-") == "/gherkai-backend/device-farm-project"
+
+
+@pytest.mark.parametrize("attr", [
+    # 数据版本参数（ADR 0037 决策 6）：stack 按这些名字写参数，部署命令按同样的名字读，与命令行工具读的是同一组
+    "BACKEND_INTERFACE_VERSION",
+    "DATA_VERSIONS_KEY",
+    "DATA_VERSIONS_FIELDS",
+    "RUN_RECORD_FORMAT_FIELD",
+    "WORKER_PROTOCOL_FIELD",
+    "BACKEND_INTERFACE_FIELD",
+])
+def test_data_version_names_are_reexported_from_runtime(attr):
+    assert getattr(names, attr) is getattr(runtime_names, attr)

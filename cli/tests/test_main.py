@@ -15,7 +15,7 @@ from gherkai_core.model import JobResult, JobState, Status
 from gherkai_core.project import TRUNCATION_CHECK_HINT
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
 from gherkai_core.schedule import Execution
-from gherkai_core.serialize import DEFINITION_SCHEMA_VERSION
+from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
 
 from gherkai_cli import __main__ as m
 from gherkai_cli import submission
@@ -5219,7 +5219,7 @@ def _explain_cloud_stores(jr, state, *, meta_error: Exception | None = None, def
 
         def peek_definition_header(self, run_id):
             self.reads.append("header")
-            return DefinitionHeader(DEFINITION_SCHEMA_VERSION, None, None)  # 结构版本闸先于运行态读（ADR 0037 决策 7）：本版本、放行
+            return DefinitionHeader(RUN_RECORD_FORMAT_VERSION, None, None)  # 按 run 比记录格式版本先于运行态读（ADR 0037 决策 7）：本格式、放行
 
         def load_run_meta(self, run_id):
             self.reads.append("definition")

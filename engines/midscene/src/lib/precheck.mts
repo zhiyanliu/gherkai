@@ -1,9 +1,9 @@
-// 建会话前的自检（ADR 0049 决策 7；ADR 0024「协议版本与 job 行的固定键集」）：先核 job 行的 schemaVersion，再用与能力自述同一份
+// 建会话前的自检（ADR 0049 决策 7；ADR 0024「worker 协议版本与 job 行的键」）：先核 job 行的 schemaVersion，再用与能力自述同一份
 // targets 核对 Job 携带的测试目标与 job 墙钟预算。协议版本不等于本 worker 认的（含缺键）、目标不在 targets 里、job 墙钟预算超过该目标的
 // max_session_s，都返回一句产品语言的原因；worker 据此发 scope_done{status: error, errorType: precheck_failed, message}、不发
-// scope_started、零会话费用退出（ADR 0051 决策 4 的执行前失败）。纯函数、不读 env、不建会话。job 行的键集固定（target 恒为对象、
-// 桌面也写 desktop/web），缺键不再当桌面：那是命令行工具与 worker 版本不一致的信号。对称 Nova 的 lib/precheck.py。
-import { PROTOCOL_SCHEMA_VERSION, type Job } from "./job-source.mjs";
+// scope_started、零会话费用退出（ADR 0051 决策 4 的执行前失败）。纯函数、不读 env、不建会话。target 是 job 行的必有键（恒为对象、
+// 桌面也写 desktop/web），缺键不当作桌面。对称 Nova 的 lib/precheck.py。
+import { WORKER_PROTOCOL_VERSION, type Job } from "./job-source.mjs";
 
 export interface TargetEntry { device: string; ui_kinds: string[]; max_session_s?: number }
 
@@ -32,9 +32,9 @@ function spaced(label: string): string {
 /** job 行的协议版本（schemaVersion）不等于本 worker 认的（含缺键）→ 拒绝原因（产品语言）；null 表示通过。 */
 export function precheckSchema(job: Partial<Pick<Job, "schemaVersion">>): string | null {
   const found = job.schemaVersion;
-  if (!Number.isInteger(found) || found !== PROTOCOL_SCHEMA_VERSION) {
+  if (!Number.isInteger(found) || found !== WORKER_PROTOCOL_VERSION) {
     const shown = found === undefined || found === null ? "缺失" : String(found);
-    return `这个 job 的格式版本是 ${shown}，这个 worker 认的是 ${PROTOCOL_SCHEMA_VERSION}：命令行工具与 worker 的版本不一致，` +
+    return `这个 job 的格式版本是 ${shown}，这个 worker 认的是 ${WORKER_PROTOCOL_VERSION}：命令行工具与 worker 的版本不一致，` +
       "请把两者装成同一版本（云端用与命令行工具同版本的 worker 镜像）。";
   }
   return null;
@@ -45,7 +45,7 @@ export function precheckJob(job: Partial<Pick<Job, "schemaVersion" | "target" | 
   return precheckSchema(job) ?? precheckTarget(job, targets);
 }
 
-/** 返回拒绝原因（产品语言）；null 表示通过。target 须为对象（键集固定、桌面也写 desktop/web）。 */
+/** 返回拒绝原因（产品语言）；null 表示通过。target 须为对象（必有键、桌面也写 desktop/web）。 */
 export function precheckTarget(job: Partial<Pick<Job, "target" | "timeoutS">>, targets: ReadonlyArray<TargetEntry>): string | null {
   if (job.target === undefined || job.target === null || typeof job.target !== "object" || Array.isArray(job.target)) {  // 数组不算对象（与 Python 侧 isinstance dict 对称）
     return "这个 job 没有带测试目标：命令行工具与 worker 的版本不一致，请把两者装成同一版本。";

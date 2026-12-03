@@ -2017,7 +2017,7 @@ def _isolated_child_env(tmp_path: Path) -> dict[str, str]:
     import shlex
 
     from _fake_worker import FAKE_DETERMINISTIC_STEPS, FAKE_MIN_GRACE_S, FAKE_MODEL_ID
-    from gherkai_core.wire import PROTOCOL_SCHEMA_VERSION
+    from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
     worker = tmp_path / "fake_worker.py"
     worker.write_text(_FAKE_WORKER, encoding="utf-8")
@@ -2026,7 +2026,7 @@ def _isolated_child_env(tmp_path: Path) -> dict[str, str]:
     for engine, grace in FAKE_MIN_GRACE_S.items():
         caps = tmp_path / f"caps-{engine}.json"
         caps.write_text(json.dumps({
-            "schema_version": PROTOCOL_SCHEMA_VERSION, "engine": engine, "min_grace_s": grace,
+            "schema_version": WORKER_PROTOCOL_VERSION, "engine": engine, "min_grace_s": grace,
             "targets": [{"device": "desktop", "ui_kinds": ["web"]}], "deterministic_steps": FAKE_DETERMINISTIC_STEPS,
             "model_id": FAKE_MODEL_ID[engine], compose.SESSION_WARMUP_KEY: True}), encoding="utf-8")
         env[f"GHERKAI_WORKER_{engine.upper()}_CMD"] = shlex.join([sys.executable, str(worker), str(caps)])

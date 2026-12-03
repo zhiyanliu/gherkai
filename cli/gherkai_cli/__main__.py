@@ -50,7 +50,7 @@ from gherkai_core.errors import (
 )
 from gherkai_core.named_details import load_named_details
 from gherkai_core.project import claimed_without_detail
-from gherkai_core.serialize import DEFINITION_SCHEMA_VERSION, UNREADABLE_RECORD_ERRORS
+from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION, UNREADABLE_RECORD_ERRORS
 from gherkai_core.schedule import ScheduleOpts, schedule
 
 from gherkai_runtime import compose
@@ -2049,12 +2049,12 @@ def _schema_mismatch_message(found: int, writer: str | None, run_id: str, *, com
     """definition 结构版本不等于本 CLI 支持的那一个时给使用方的整句（ADR 0037 决策 7）：说清谁写的、两边各第几版、怎么办。
     `command` 是遇到它的命令（`status` 或 `explain`）：「用写出它的那个版本查看」给的就是这条命令。"""
     by = f"gherkai {writer}" if writer else "gherkai（版本未知）"
-    if found > DEFINITION_SCHEMA_VERSION:
+    if found > RUN_RECORD_FORMAT_VERSION:
         return (f"这个 run 的提交记录由更新版本的 {by} 写出，本机的 gherkai 读不懂它的记录格式"
-                f"（记录是第 {found} 版，本机支持第 {DEFINITION_SCHEMA_VERSION} 版）。请升级本机的 gherkai：uv tool upgrade gherkai")
+                f"（记录是第 {found} 版，本机支持第 {RUN_RECORD_FORMAT_VERSION} 版）。请升级本机的 gherkai：uv tool upgrade gherkai")
     how = (f"：uvx --from 'gherkai=={writer}' gherkai {command} {run_id} …" if writer else "")
     return (f"这个 run 的提交记录由更早版本的 {by} 写出，本机的 gherkai 不再读取这种记录格式"
-            f"（记录是第 {found} 版，本机只认第 {DEFINITION_SCHEMA_VERSION} 版）。用写出它的那个版本查看{how}，或用当前版本重新提交。")
+            f"（记录是第 {found} 版，本机只认第 {RUN_RECORD_FORMAT_VERSION} 版）。用写出它的那个版本查看{how}，或用当前版本重新提交。")
 
 
 def _definition_header_gate(run_store, run_id: str, *, command: str, say=None) -> "tuple[int | None, DefinitionHeader | None]":
@@ -2071,7 +2071,7 @@ def _definition_header_gate(run_store, run_id: str, *, command: str, say=None) -
     except DefinitionContractError as e:
         (say or _progress)(_definition_contract_message(e))
         return 2, None
-    if header is None or header.schema_version == DEFINITION_SCHEMA_VERSION:
+    if header is None or header.schema_version == RUN_RECORD_FORMAT_VERSION:
         return None, header
     (say or _progress)(_schema_mismatch_message(header.schema_version, header.cli_version, run_id, command=command))
     return 2, header
@@ -2261,8 +2261,8 @@ def _worker_meta_fields(resolutions: dict) -> dict:
 
     variant 名取任一条解析结果——「**一个 run 一个 variant 名、跨引擎同名**」是 ADR 0038 的不变量
     （某引擎缺该 variant 时上面那道闸已以退出码 2 拦下），故各条 resolution 的 variant 恒同。
-    空 dict（理论上不会有：plan 至少产一个 job）时两个字段都为 None，序列化照常写出这两个键、值为 null（definition 键集固定，
-    ADR 0037 决策 7）。
+    空 dict（理论上不会有：plan 至少产一个 job）时两个字段都为 None，序列化照常写出这两个键、值为 null（两者是运行定义的必有键，
+    不适用的值写 null，ADR 0037 决策 7「运行定义的必有键与 null」）。
     """
     if not resolutions:
         return {"worker_variant": None, "worker_task_defs": None}

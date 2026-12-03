@@ -31,7 +31,7 @@ from gherkai_core.adapters.run_store import run_dir
 from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Status, Step
 from gherkai_core.run_status import run_status_of
-from gherkai_core.serialize import DEFINITION_SCHEMA_VERSION, instant_to_iso
+from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION, instant_to_iso
 from gherkai_runtime import compose, handoff
 
 FUTURE = datetime(2100, 1, 1, tzinfo=timezone.utc)
@@ -147,7 +147,7 @@ def test_settle_runs_lists_every_local_reason_in_the_table_and_in_json(tmp_path,
     (root / broken / "run_state.json").write_text("{broken", encoding="utf-8")
     _create(root, other, holders).release()
     meta = json.loads((root / other / "run_meta.json").read_text(encoding="utf-8"))
-    meta.update(schema_version=DEFINITION_SCHEMA_VERSION + 1, cli_version="9.9.0")
+    meta.update(schema_version=RUN_RECORD_FORMAT_VERSION + 1, cli_version="9.9.0")
     (root / other / "run_meta.json").write_text(json.dumps(meta), encoding="utf-8")
     _create(root, nfs, holders).release()
     nfs_ino = os.stat(root / nfs).st_ino
@@ -169,8 +169,8 @@ def test_settle_runs_lists_every_local_reason_in_the_table_and_in_json(tmp_path,
         assert _row(out, alive) == [alive, "跳过", f"{HELD_BY_SOMEONE}；{NOT_YET}"]
         assert _row(out, paused) == [paused, "已记为已结束", "已超过允许运行的时间"]
         assert _row(out, broken) == [broken, "跳过", f"运行状态记录读不出（{broken_error}）：{UNREADABLE_REMEDY}"]
-        assert _row(out, other) == [other, "跳过", f"提交记录由 gherkai 9.9.0 写出（记录是第 {DEFINITION_SCHEMA_VERSION + 1} 版，"
-                                                   f"本版本只认第 {DEFINITION_SCHEMA_VERSION} 版）：本版本不处理它，请用写出它的版本处理"]
+        assert _row(out, other) == [other, "跳过", f"提交记录由 gherkai 9.9.0 写出（记录是第 {RUN_RECORD_FORMAT_VERSION + 1} 版，"
+                                                   f"本版本只认第 {RUN_RECORD_FORMAT_VERSION} 版）：本版本不处理它，请用写出它的版本处理"]
         assert _row(out, nfs) == [nfs, "跳过", "run 目录所在的文件系统是 nfs，本机后端不支持，无法确认执行它的进程是否还在"]
         assert _row(out, STAGING_HEADER) == [STAGING_HEADER, "处置", "原因"]
         assert _row(out, leftover.name) == [leftover.name, "已删除", "-"]
@@ -1345,15 +1345,15 @@ def test_status_wait_on_a_run_written_by_another_version_exits_2_before_waiting(
     run_id = "20300101T000000Z-aaaaaa"
     _create(root, run_id, holders).release()
     meta = json.loads((root / run_id / "run_meta.json").read_text(encoding="utf-8"))
-    meta.update(schema_version=DEFINITION_SCHEMA_VERSION + 1, cli_version="9.9.0")
+    meta.update(schema_version=RUN_RECORD_FORMAT_VERSION + 1, cli_version="9.9.0")
     (root / run_id / "run_meta.json").write_text(json.dumps(meta), encoding="utf-8")
     before = _bytes(root, run_id)
     monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("别的版本写出的 run 不进入等待"))
     rc, out, err = _status(capsys, run_id, "--report-dir", str(root), "--wait")
     assert (rc, out) == (2, "")
     assert err.splitlines() == [
-        f"这个 run 的提交记录由更新版本的 gherkai 9.9.0 写出，本机的 gherkai 读不懂它的记录格式（记录是第 {DEFINITION_SCHEMA_VERSION + 1} "
-        f"版，本机支持第 {DEFINITION_SCHEMA_VERSION} 版）。请升级本机的 gherkai：uv tool upgrade gherkai"]
+        f"这个 run 的提交记录由更新版本的 gherkai 9.9.0 写出，本机的 gherkai 读不懂它的记录格式（记录是第 {RUN_RECORD_FORMAT_VERSION + 1} "
+        f"版，本机支持第 {RUN_RECORD_FORMAT_VERSION} 版）。请升级本机的 gherkai：uv tool upgrade gherkai"]
     assert _bytes(root, run_id) == before
 
 
@@ -1536,7 +1536,7 @@ def _child_env(tmp_path: Path) -> dict[str, str]:
     """真实子进程的环境：两个引擎的 worker 换成 `_WAITING_WORKER`，不读配置文件与 steps 目录的环境变量；AWS 用假凭证、端点指向本机
     一个不监听的端口。"""
     from _fake_worker import FAKE_DETERMINISTIC_STEPS, FAKE_MIN_GRACE_S, FAKE_MODEL_ID
-    from gherkai_core.wire import PROTOCOL_SCHEMA_VERSION
+    from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
     worker = tmp_path / "waiting_worker.py"
     worker.write_text(_WAITING_WORKER, encoding="utf-8")
@@ -1547,7 +1547,7 @@ def _child_env(tmp_path: Path) -> dict[str, str]:
     for engine, grace in FAKE_MIN_GRACE_S.items():
         caps = tmp_path / f"caps-{engine}.json"
         caps.write_text(json.dumps({
-            "schema_version": PROTOCOL_SCHEMA_VERSION, "engine": engine, "min_grace_s": grace,
+            "schema_version": WORKER_PROTOCOL_VERSION, "engine": engine, "min_grace_s": grace,
             "targets": [{"device": "desktop", "ui_kinds": ["web"]}], "deterministic_steps": FAKE_DETERMINISTIC_STEPS,
             "model_id": FAKE_MODEL_ID[engine], compose.SESSION_WARMUP_KEY: True}), encoding="utf-8")
         env[f"GHERKAI_WORKER_{engine.upper()}_CMD"] = shlex.join([sys.executable, str(worker), str(caps)])

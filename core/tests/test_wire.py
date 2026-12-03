@@ -66,13 +66,13 @@ def test_job_to_json_shape():
 
 
 def test_job_to_json_key_set_is_fixed_and_carries_schema_version():
-    """协议（ADR 0024「协议版本与 job 行的固定键集」、0048 决策 3）：键集与 job 形态无关、恒为八键；无值写 null；schemaVersion 恒为 2。"""
-    from gherkai_core.wire import PROTOCOL_SCHEMA_VERSION
+    """协议（ADR 0024「worker 协议版本与 job 行的键」、0048 决策 3）：键集与 job 形态无关、恒为八键；无值写 null；schemaVersion 恒为 2。"""
+    from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
     fixed = {"schemaVersion", "scope", "engine", "scenarios", "assertionVotes", "timeoutS", "target", "deviceRequest"}
     # 协议仍允许预算为空（协议不升版，ADR 0054 决策十）：core 不再产出空值，这里显式构造一个来核协议形态
     d = job_to_json(Job(scope_id="s", scope_name="s", engine="novaact", scenarios=(), timeout_s=None))
-    assert set(d) == fixed and d["schemaVersion"] == PROTOCOL_SCHEMA_VERSION == 2
+    assert set(d) == fixed and d["schemaVersion"] == WORKER_PROTOCOL_VERSION == 2
     assert d["timeoutS"] is None and d["target"] == {"device": "desktop", "uiKind": "web"} and d["deviceRequest"] is None
     assert job_to_json(Job(scope_id="s", scope_name="s", engine="novaact", scenarios=(), timeout_s=300.0))["timeoutS"] == 300.0
 
