@@ -1005,15 +1005,20 @@ def sync_base(*, prefix: str, engines, version: str, container, aws: Aws, clock,
     """第 2 步：从 GHCR 拉当前版本基础镜像、走 push-worker 同一条内部路径推成 variant `base`（ECR 里的 tag 即 `base`）。
 
     **非纯发行版（`.dev`/`.post`/本地段）没有 GHCR 基础镜像**——那些版本由 tag 之后的 commit 派生、不可能发布
-    （ADR 0037 决策 2b），拉必然失败。此时打一条明确警告、**跳过本步继续第 3/4 步**：contributor 在自己的 dev
-    树上部署是正常用法，把 deploy 变成硬失败会逼他们绕过命令手工推。
+    （ADR 0037 决策 2b），拉必然失败；取不到发行版本时（`version` 为 `names.UNKNOWN_RELEASE_VERSION`，例如直接从源码执行）
+    同样没有可取的那一份。此时打一条明确警告、**跳过本步继续第 3/4 步**：contributor 在自己的 dev 树上部署是正常用法，
+    把 deploy 变成硬失败会逼他们绕过命令手工推。两种情形的原因不同，警告各说各的（ADR 0038「`gherkai deploy` 的 worker
+    镜像四步」第 2 步）；取不到时版本写「未知」、不显示字面量（ADR 0037 决策 7 总则 2）。
     """
     from gherkai_runtime import compose
 
     if not compose.is_pure_release(version):
-        out(f"警告：CLI 版本 {version} 不是纯发行版（含 .dev/.post/本地段）——GHCR 上不存在对应基础镜像，"
-            f"跳过基础镜像同步。\n"
-            f"     dev 版要能运行：本地 build 一份镜像后 `gherkai deploy push-worker <镜像> --engine <e> "
+        if version == names.UNKNOWN_RELEASE_VERSION:
+            reason, lead = "CLI 版本未知（取不到发行版本，例如直接从源码执行）", "从源码执行时要能运行"
+        else:
+            reason, lead = f"CLI 版本 {version} 不是纯发行版（含 .dev/.post/本地段）", "dev 版要能运行"
+        out(f"警告：{reason}——GHCR 上不存在对应基础镜像，跳过基础镜像同步。\n"
+            f"     {lead}：本地 build 一份镜像后 `gherkai deploy push-worker <镜像> --engine <e> "
             f"--variant base`（默认指针缺失时会初始化为 base；已设为别的 variant 时，提交时用 "
             f"`--worker-variant base`，或推那个同名 variant）。")
         return []

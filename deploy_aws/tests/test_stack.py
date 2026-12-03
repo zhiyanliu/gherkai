@@ -1,8 +1,8 @@
 """BackendStack 合成断言测试（ADR 0033/0037 决策 6）：纯本地 synth、不碰 AWS。
 
 用 CDK assertions.Template 断言关键契约——尤其**与 cli 侧命名/schema 的单一事实源对齐点**（ADR 0033 护栏）：
-表/桶/task-def 名、events TTL 属性、container 名不带 prefix、SSM 路径（含 version / vpc 取值 / worker-template
-三族部署戳，以及带合法项目 ARN 时的 device-farm-project）、Device Farm 授权按 context 有无与形态（ADR 0051 决策 10）。
+表/桶/task-def 名、events TTL 属性、container 名不带 prefix、SSM 路径（含 version / data-versions / vpc 取值 /
+worker-template 四族部署戳，以及带合法项目 ARN 时的 device-farm-project）、Device Farm 授权按 context 有无与形态（ADR 0051 决策 10）。
 防未来改 stack 时漂移。
 运行：uv run pytest（根或 deploy_aws/ 下皆可）。
 """
@@ -268,6 +268,7 @@ def test_ecr_repos_have_no_lifecycle_rules_and_are_retained():
 
 _BASE_SSM_PARAMS = {
     "/gherkai-backend/version",
+    "/gherkai-backend/data-versions",
     "/gherkai-backend/vpc",
     "/gherkai-backend/worker-template/novaact",
     "/gherkai-backend/worker-template/midscene",
@@ -275,20 +276,20 @@ _BASE_SSM_PARAMS = {
 
 
 @pytest.mark.parametrize("context", NO_DF_CONTEXTS)
-def test_ssm_parameter_set_without_device_farm_project_is_exactly_four(context):
-    """SSM 参数**全集**锁定（枚举型护栏）：部署戳 2（version/vpc，ADR 0037 决策 6）+ 模板 revision ARN 2（每引擎一个，
-    ADR 0038 四步第 1 步）。子网与安全组不进 SSM：只经环境变量注给两个推进器（ADR 0033 资源清单第 7 条与「VPC 来源」节）。
-    context 不带 Device Farm 项目或带「待建立」占位时，不建项目 ARN 参数（ADR 0037 决策 6：两者等价、都不报错）。
+def test_ssm_parameter_set_without_device_farm_project_is_exactly_five(context):
+    """SSM 参数**全集**锁定（枚举型护栏）：部署戳 3（version / data-versions / vpc，ADR 0037 决策 6）+ 模板 revision ARN 2
+    （每引擎一个，ADR 0038 四步第 1 步）。子网与安全组不进 SSM：只经环境变量注给两个推进器（ADR 0033 资源清单第 7 条与「VPC
+    来源」节）。context 不带 Device Farm 项目或带「待建立」占位时，不建项目 ARN 参数（ADR 0037 决策 6：两者等价、都不报错）。
 
     逐条比全集、不只验「存在」——「存在」式断言照不出**漏写**（少一个参数时子集匹配仍绿），也照不出多写（没有读者的参数
-    留在模板里），而这些参数每一个都有一个读侧消费者：漏了只在实际运行中才暴露（preflight 无戳 / 下次 deploy 无从比对 VPC /
-    push-worker 找不到模板）。
+    留在模板里），而这些参数每一个都有一个读侧消费者：漏了只在实际运行中才暴露（云端命令读不到数据版本 / 下次 deploy 无从
+    比对 VPC / push-worker 找不到模板）。
     """
     assert set(_ssm_params(_template(context=context))) == _BASE_SSM_PARAMS
 
 
 @pytest.mark.parametrize("prefix", ["gherkai-", "prod-"])
-def test_ssm_parameter_set_with_device_farm_project_is_exactly_five(prefix):
+def test_ssm_parameter_set_with_device_farm_project_is_exactly_six(prefix):
     """带合法项目 ARN 时恰多出一条 `device-farm-project`，值逐字等于传入的 ARN（ADR 0033 资源清单第 11 条、ADR 0051 决策 10）。
 
     提交侧读它填设备请求、doctor 读它列未结束的会话、下次 deploy 读它核对已有项目、diff / --synth-only / destroy 取它的现值作为
@@ -302,26 +303,126 @@ def test_ssm_parameter_set_with_device_farm_project_is_exactly_five(prefix):
     assert params[df_path] == {"Name": df_path, "Type": "String", "Value": DF_PROJECT_ARN}
 
 
-# ---- 部署戳：版本（ADR 0037 决策 6「版本戳」/ 决策 7 skew 写侧）----
+# ---- 部署戳：版本戳（ADR 0037 决策 6「版本戳」）----
 def test_ssm_version_parameter_from_context():
-    # 值来自 -c version=（命令传入的、运行中 CLI 的版本）；String 类型、路径含 prefix。
+    # 值来自 -c version=（命令传入的、运行中 CLI 的发行版本）；String 类型、路径含 prefix。
     t = _template()
     assert _ssm_params(t)["/gherkai-backend/version"] == {
         "Name": "/gherkai-backend/version", "Type": "String", "Value": STAMP_VERSION,
     }
 
 
+def test_version_context_unknown_is_written_as_is():
+    """取不到发行版本时命令传字面量 `unknown`，stack 照写（ADR 0037 决策 6「版本戳」）：读到它的各版本都显示为「未知」，
+    所以字面量本身是跨版本的约定，期望值写字面量、不经常量推导。"""
+    assert names.UNKNOWN_RELEASE_VERSION == "unknown"
+    params = _ssm_params(_template(context={"version": "unknown"}))
+    assert params["/gherkai-backend/version"]["Value"] == "unknown"
+
+
 def test_version_context_is_required():
-    # **无隐式默认**：缺 -c version= 即 synth 期 fail-fast（写错戳比缺戳更坏——戳是 preflight 唯一判据）。
-    with pytest.raises(ValueError, match="version context"):
+    # **无隐式默认**：缺 -c version= 即 synth 期 fail-fast（命令总会传入一个值，缺它只会是绕过命令直接执行 app）。
+    # 匹配缺 context 那一句：形态不合那一句也提到 version context，只匹配共有片段分不出走的是哪一支
+    with pytest.raises(ValueError, match="缺 version context"):
         BackendStack(cdk.App(), "T", prefix="gherkai-",
                      env=cdk.Environment(account=ACCOUNT, region=REGION))
 
 
-def test_version_context_must_be_pep440():
-    # 非法版本串 synth 期就拒——否则每个提交者的 preflight（packaging.version 解析）都会失败。
-    with pytest.raises(ValueError, match="PEP 440"):
-        _template(context={"version": "not a version"})
+@pytest.mark.parametrize("raw", ["not a version", "Unknown", "unknown-1", "none"])
+def test_version_context_must_be_pep440_or_unknown(raw):
+    # 命令只传 PEP 440 版本或字面量 unknown；别的串 synth 期就拒，大小写不同的 unknown 也不放行。说明点出这两种取值，
+    # 并指向只传这两种值的 gherkai deploy
+    with pytest.raises(ValueError, match="既不是合法的 PEP 440 版本，也不是 unknown") as exc_info:
+        _template(context={"version": raw})
+    assert "`gherkai deploy` 只传这两种值" in str(exc_info.value)
+
+
+# ---- 部署戳：数据版本参数（ADR 0037 决策 6「数据版本参数」、决策 7「跨版本不变的约定」约定一）----
+def test_data_versions_parameter_holds_the_three_installed_constants():
+    """值是键恰为三个的 JSON 对象，值取自已安装的三个常量；期望的常量直接取自各自所在的层（core 两个、runtime 一个），
+    不经合成它的那一个函数。"""
+    from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
+    from gherkai_core.wire import WORKER_PROTOCOL_VERSION
+
+    props = _ssm_params(_template())["/gherkai-backend/data-versions"]
+    assert props["Type"] == "String"
+    assert json.loads(props["Value"]) == {
+        "run_record_format": RUN_RECORD_FORMAT_VERSION,
+        "worker_protocol": WORKER_PROTOCOL_VERSION,
+        "backend_interface": names.BACKEND_INTERFACE_VERSION,
+    }
+
+
+def test_data_versions_parameter_takes_each_key_from_its_own_constant(monkeypatch):
+    """每个键取到的是自己那个号：三个号里现在有两个同值，比整份字典照不出这两个键对调，这里换成互不相同的三个值再比。"""
+    from gherkai_deploy_aws import stack
+
+    distinct = {"run_record_format": 11, "worker_protocol": 22, "backend_interface": 33}
+    monkeypatch.setattr(stack, "local_data_versions", lambda: dict(distinct))
+    assert json.loads(_ssm_params(_template())["/gherkai-backend/data-versions"]["Value"]) == distinct
+
+
+def test_data_versions_parameter_value_is_serialized_deterministically():
+    """序列化固定：键按 `DATA_VERSIONS_FIELDS` 的次序、分隔符不带空白，同一组常量逐字得到同一个串，不给已部署的 stack 造出
+    没有意义的变更集。值也不随 context 变化：它不经 context、不设旗标。"""
+    value = _ssm_params(_template())["/gherkai-backend/data-versions"]["Value"]
+    assert list(json.loads(value)) == list(names.DATA_VERSIONS_FIELDS)
+    assert value == json.dumps(json.loads(value), separators=(",", ":"))
+    other = _template(prefix="prod-", context={"version": "unknown", "use_default_vpc": "true", **DF_CONTEXT})
+    assert _ssm_params(other)["/prod-backend/data-versions"]["Value"] == value
+
+
+def _logical_id_of_param(t: Template, path: str) -> str:
+    [logical_id] = [lid for lid, res in t.find_resources("AWS::SSM::Parameter").items()
+                    if res["Properties"]["Name"] == path]
+    return logical_id
+
+
+# 三种模板形态：资源集合各不相同（建新 VPC 时多出整套网络资源，带项目 ARN 时多出设备授权与项目 ARN 参数）
+_DEPENDENCY_CONTEXTS = [
+    pytest.param(None, id="new-vpc"),
+    pytest.param({"use_default_vpc": "true"}, id="default-vpc"),
+    pytest.param(DF_CONTEXT, id="device-farm"),
+]
+
+
+@pytest.mark.parametrize("context", _DEPENDENCY_CONTEXTS)
+def test_version_params_are_updated_after_every_other_resource(context):
+    """更新的先后（ADR 0037 决策 6「版本戳」「数据版本参数」两条）：版本戳声明依赖除数据版本参数之外的全部资源，数据版本参数
+    声明依赖其余全部资源、含版本戳。两边都比全集：新加的资源漏在依赖之外（例如在建这两个参数之后才建）就在这里失败。
+    依赖加在 construct 上，子树里的事件源映射、调用授权与角色策略都要在内，另逐类核一遍，免得全集比较因两边一起变空而通过。
+    合成时才由 CDK 补进来的元数据资源不是后端的一部分，不在比较之内。不另核有没有资源反过来依赖这两个参数：两个参数已依赖
+    其余全部资源，任何反向的依赖都成环，`Template.from_stack` 合成时就以依赖成环拒绝，走不到这里。"""
+    t = _template(context=context)
+    resources = {lid: res for lid, res in t.to_json()["Resources"].items() if res["Type"] != "AWS::CDK::Metadata"}
+    version_id = _logical_id_of_param(t, "/gherkai-backend/version")
+    data_versions_id = _logical_id_of_param(t, "/gherkai-backend/data-versions")
+    version_deps = set(_as_list(resources[version_id].get("DependsOn", [])))
+    data_versions_deps = set(_as_list(resources[data_versions_id].get("DependsOn", [])))
+    assert version_deps == set(resources) - {version_id, data_versions_id}
+    assert data_versions_deps == set(resources) - {data_versions_id}
+    dep_types = {resources[lid]["Type"] for lid in version_deps}
+    assert {"AWS::Lambda::EventSourceMapping", "AWS::Lambda::Permission", "AWS::Lambda::Function", "AWS::Events::Rule",
+            "AWS::ECS::TaskDefinition", "AWS::SSM::Parameter", "AWS::IAM::Policy", "AWS::DynamoDB::Table"} <= dep_types
+
+
+# 带固定名字的 SSM 参数 → 逻辑 ID（含构造库按 construct 路径算出的哈希后缀）
+_SSM_PARAM_LOGICAL_IDS = {
+    "/gherkai-backend/version": "SsmVersionB1ED7502",
+    "/gherkai-backend/data-versions": "SsmDataVersions375B638A",
+    "/gherkai-backend/vpc": "SsmVpcSpecA1F34B01",
+    "/gherkai-backend/worker-template/novaact": "SsmWorkerTemplateNovaact3618122C",
+    "/gherkai-backend/worker-template/midscene": "SsmWorkerTemplateMidsceneCBEEDAFC",
+    "/gherkai-backend/device-farm-project": "SsmDeviceFarmProject9D027709",
+}
+
+
+def test_ssm_parameter_logical_ids_are_fixed():
+    """SSM 参数都带固定名字，逻辑 ID 由构造 id 与它在 construct 树里的位置算出：改构造 id 或把它挪进子 construct，已部署的
+    后端更新时 CloudFormation 把新逻辑 ID 当作新资源先建、旧的后删，新建的参数与还在的旧参数同名。逐字锁定，要改只能是有意的。"""
+    t = _template(context=DF_CONTEXT)
+    params = t.find_resources("AWS::SSM::Parameter")
+    assert {res["Properties"]["Name"]: lid for lid, res in params.items()} == _SSM_PARAM_LOGICAL_IDS
 
 
 # ---- 部署戳：生效 VPC 取值三种形态（ADR 0037 决策 6「VPC 取值持久化比对」写侧）----
@@ -716,7 +817,7 @@ def test_prefix_switches_whole_set():
     })
     # 部署戳与模板参数同样随 prefix 走（路径全走 names.ssm_path，无遗漏的硬编码 gherkai-）
     assert set(_ssm_params(t)) == {
-        "/prod-backend/version", "/prod-backend/vpc",
+        "/prod-backend/version", "/prod-backend/data-versions", "/prod-backend/vpc",
         "/prod-backend/worker-template/novaact", "/prod-backend/worker-template/midscene",
     }
     # 事件驱动链与一次性定时触发的配套同样随 prefix 走（ADR 0033 资源清单 12.、14.、15.）

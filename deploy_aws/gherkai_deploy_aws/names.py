@@ -95,8 +95,15 @@ def stack_name(prefix: str) -> str:
 
 
 def ssm_version_path(prefix: str) -> str:
-    """后端版本戳的 SSM 路径（ADR 0037 决策 6「版本戳」/ 决策 7 skew 比对读侧）。"""
+    """版本戳的 SSM 路径（ADR 0037 决策 6「版本戳」）：值是执行部署的 gherkai 的发行版本，只作事实，取不到时为
+    `UNKNOWN_RELEASE_VERSION`。"""
     return ssm_path(prefix, BACKEND_VERSION_KEY)
+
+
+def ssm_data_versions_path(prefix: str) -> str:
+    """数据版本参数的 SSM 路径（ADR 0037 决策 6「数据版本参数」）：stack 写它，命令行工具与部署命令按同一个键
+    `ssm_path(prefix, DATA_VERSIONS_KEY)` 读。名字属跨版本不变的约定（ADR 0037 决策 7「跨版本不变的约定」约定一）。"""
+    return ssm_path(prefix, DATA_VERSIONS_KEY)
 
 
 def ssm_vpc_path(prefix: str) -> str:

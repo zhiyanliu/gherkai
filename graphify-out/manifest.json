@@ -1104,27 +1104,27 @@
     "semantic_hash": ""
   },
   "cli/gherkai_cli/deploy.py": {
-    "mtime": 1795088849.1496823,
-    "seen": 1795093708.378397,
-    "ast_hash": "9188e2b5dec09a5cee3e7d14831ef5ad",
+    "mtime": 1796283560.623816,
+    "seen": 1796284077.502752,
+    "ast_hash": "74b1e78767e0ad5ac551d63afab40a3e",
     "semantic_hash": ""
   },
   "cli/tests/test_deploy_cmd.py": {
-    "mtime": 1795089277.7221487,
-    "seen": 1795093708.378407,
-    "ast_hash": "a7081c7d8a84f4a14208797e642daedf",
+    "mtime": 1796283560.6239958,
+    "seen": 1796284077.50277,
+    "ast_hash": "0c14f3b64265d11ccd29e5bbbf87cfde",
     "semantic_hash": ""
   },
   "deploy_aws/gherkai_deploy_aws/app.py": {
-    "mtime": 1793252737.6325028,
-    "seen": 1794647585.074603,
-    "ast_hash": "ff858b7a492975a8ee845caeac89a4d1",
+    "mtime": 1796283560.625104,
+    "seen": 1796284077.5028381,
+    "ast_hash": "08ca403500fb4b918fdf7c88497bca47",
     "semantic_hash": ""
   },
   "deploy_aws/gherkai_deploy_aws/cli.py": {
-    "mtime": 1796277714.917802,
-    "seen": 1796278244.1344619,
-    "ast_hash": "eda6b6161569e024bcef27c988d94516",
+    "mtime": 1796283560.6251943,
+    "seen": 1796284077.502839,
+    "ast_hash": "aa37df7f34c0d25ac513f74b54f0d528",
     "semantic_hash": ""
   },
   "deploy_aws/gherkai_deploy_aws/lambdas/exit_observer.py": {
@@ -1140,15 +1140,15 @@
     "semantic_hash": ""
   },
   "deploy_aws/gherkai_deploy_aws/names.py": {
-    "mtime": 1796278321.2591069,
-    "seen": 1796278370.665422,
-    "ast_hash": "abc5fb9fafa0ce1d189098e2c0af46e6",
+    "mtime": 1796283560.6253884,
+    "seen": 1796284077.502841,
+    "ast_hash": "6f4958d4b850c3a3cee3bddc6cc67425",
     "semantic_hash": ""
   },
   "deploy_aws/gherkai_deploy_aws/stack.py": {
-    "mtime": 1796116782.2843204,
-    "seen": 1796117261.610721,
-    "ast_hash": "f589e789d7b4dda5df1973399f9daecb",
+    "mtime": 1796283560.6254964,
+    "seen": 1796284077.502841,
+    "ast_hash": "8e491a77c7c437fe169bd407c79158a4",
     "semantic_hash": ""
   },
   "deploy_aws/tests/synth_fixture.py": {
@@ -1164,15 +1164,15 @@
     "semantic_hash": ""
   },
   "deploy_aws/tests/test_provider.py": {
-    "mtime": 1796277714.9219398,
-    "seen": 1796278244.134469,
-    "ast_hash": "78d26b0c0b05548c08078b27ee6b824b",
+    "mtime": 1796283560.625954,
+    "seen": 1796284077.502846,
+    "ast_hash": "033ed25e4cd13e9d584bd6a8fb4fc535",
     "semantic_hash": ""
   },
   "deploy_aws/tests/test_stack.py": {
-    "mtime": 1795859125.8717778,
-    "seen": 1795933708.679671,
-    "ast_hash": "0971e25df65f9e7430d571dcc85ff26f",
+    "mtime": 1796283560.6261504,
+    "seen": 1796284077.502847,
+    "ast_hash": "de546a42c4452bc50f5053fd6cba99eb",
     "semantic_hash": ""
   },
   ".github/workflows/README.md": {
@@ -1206,9 +1206,9 @@
     "semantic_hash": ""
   },
   "deploy_aws/gherkai_deploy_aws/workers.py": {
-    "mtime": 1796277714.9183655,
-    "seen": 1796278244.134465,
-    "ast_hash": "ba80c2a519103725a26e6ef5b3ccdd5f",
+    "mtime": 1796283560.6256921,
+    "seen": 1796284077.5028422,
+    "ast_hash": "d5531cb9aa94de85d8fe1e873a27772f",
     "semantic_hash": ""
   },
   "runtime/tests/test_names_worker.py": {
@@ -1230,9 +1230,9 @@
     "semantic_hash": ""
   },
   "deploy_aws/tests/test_workers.py": {
-    "mtime": 1796277714.922138,
-    "seen": 1796278244.134471,
-    "ast_hash": "b4b3e1a4c608648a61e84281b455d375",
+    "mtime": 1796283560.6263504,
+    "seen": 1796284077.502848,
+    "ast_hash": "79f1925ccf69e70c0e93fb065e928898",
     "semantic_hash": ""
   },
   "cli/tests/test_user_facing_messages.py": {
@@ -1254,9 +1254,9 @@
     "semantic_hash": ""
   },
   "deploy_aws/DEVELOPMENT.md": {
-    "mtime": 1796277714.9176445,
-    "seen": 1796278244.1345909,
-    "ast_hash": "61166c83ffdf9d01c2bf0e55f7a41ee6",
+    "mtime": 1796283560.624964,
+    "seen": 1796284077.502988,
+    "ast_hash": "8a9bac3c71f8ee0e8d45f21b018b51ec",
     "semantic_hash": ""
   },
   "engines/midscene/DEVELOPMENT.md": {
@@ -2460,9 +2460,9 @@
     "semantic_hash": ""
   },
   "deploy_aws/tests/test_names.py": {
-    "mtime": 1796277195.1576414,
-    "seen": 1796277686.514834,
-    "ast_hash": "94549843978f5d4c09cc7d0744ab0c5e",
+    "mtime": 1796283560.6258657,
+    "seen": 1796284077.502846,
+    "ast_hash": "9586db256cc8c8458080bc840ffa41de",
     "semantic_hash": ""
   },
   "runtime/gherkai_runtime/devicefarm.py": {

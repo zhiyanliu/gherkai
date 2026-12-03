@@ -420,49 +420,67 @@ def test_context_prefix_follows_the_runtime_resolution_chain(monkeypatch):
     assert _ctx("--vpc", "new", "--prefix", "prod-")["prefix"] == "prod-"
 
 
-CLI_VERSION_VERBS = ("deploy", "diff", "destroy", "synth", "push-worker", "list-workers")
+_MISSING_CLI_VERSION = ("none", "empty", "absent")
 
 
-def _cli_version_verb_call(verb: str):
-    """按动作取 Provider 方法与 args：合成 stack 的四个动作给齐 `--vpc`，worker 镜像子命令给齐必填参数。"""
-    if verb == "deploy":
-        return Provider().deploy, _parse("--vpc", "default", "--region", "us-east-1")
-    if verb == "push-worker":
-        return Provider().push_worker, _parse("push-worker", "acme:img", "--engine", "novaact", "--variant", "login",
-                                              "--region", "us-east-1")
-    if verb == "list-workers":
-        return Provider().list_workers, _parse("list-workers", "--region", "us-east-1")
-    return _verb_call(verb, "--vpc", "default", "--region", "us-east-1")
-
-
-@pytest.mark.parametrize("how", ("none", "absent"))
-@pytest.mark.parametrize("verb", CLI_VERSION_VERBS)
-def test_missing_cli_version_exits_2_without_cdk_or_aws(cdk, df, verb, how, monkeypatch, capsys):
-    """CLI 前端没交自身版本（未装成包时前端有意给 None，或别的前端根本不设这个属性）→ 以退出码 2 结束，不起 cdk、不建
-    AWS 句柄、不解析目标（ADR 0037 决策 6「版本戳」：provider 不自报；换成本包的版本，写进后端的就是另一个包的版本戳）。"""
-    aws_reads: list[str] = []
-
-    def _no_aws(**kw):
-        aws_reads.append("read")
-        raise AssertionError("缺 CLI 版本时不该读 AWS")  # 可能被宽 except 吞掉，故另立账
-
-    for factory in ("_make_cfn_client", "_make_ssm_client", "_make_hint_clients", "_make_sts_client"):
-        monkeypatch.setattr(provider_cli, factory, _no_aws)
-    # pytest.fail 抛的是 BaseException：解析目标那一口的宽 except 接不住，走到即失败
-    monkeypatch.setattr(Provider, "_resolve_target", staticmethod(lambda args: pytest.fail("缺 CLI 版本时不该解析目标")))
-
-    method, args = _cli_version_verb_call(verb)
+def _drop_cli_version(args: argparse.Namespace, how: str) -> argparse.Namespace:
+    """模拟取不到 CLI 自身版本：前端未装成包时有意给 None，别的前端可能给空串或根本不设这个属性。"""
     if how == "none":
         args.version = None
+    elif how == "empty":
+        args.version = ""
     else:
         del args.version
-    assert method(args) == EXIT_PRECONDITION
-    err = capsys.readouterr().err
-    assert "取不到 gherkai 自身的版本号" in err and "uv tool install" in err
+    return args
+
+
+def _assert_no_missing_version_notice(err: str) -> None:
+    """取不到版本时 provider 照常执行、不另外说明：不说取不到，也不要求先装成包。"""
     assert "Traceback" not in err
-    assert cdk.calls == [] and cdk.worker_steps == []
-    assert aws_reads == []
-    assert df.reads == [] and df.resolves == []
+    assert "取不到" not in err and "装成包" not in err, err
+
+
+@pytest.mark.parametrize("how", _MISSING_CLI_VERSION)
+@pytest.mark.parametrize("verb", ("deploy", "diff", "destroy", "synth"))
+def test_missing_cli_version_writes_unknown_into_the_stamp(cdk, df, verb, how, tmp_path, monkeypatch, capsys):
+    """取不到 CLI 自身版本时四个合成 stack 的动作照常执行，经 `-c version=unknown` 交给 stack（ADR 0037 决策 6「版本戳」：
+    不因取不到而拒绝，也不自报本包的版本）；deploy 交给 worker 镜像步骤的也是这个值，那里按非纯发行版本跳过基础镜像同步。"""
+    monkeypatch.chdir(tmp_path)
+    _stub_backend(monkeypatch, stack_exists=False, stored=None)
+    if verb == "deploy":
+        method, args = Provider().deploy, _parse("--vpc", "default", "--region", "us-east-1")
+    else:
+        method, args = _verb_call(verb, "--vpc", "default", "--region", "us-east-1")
+    assert method(_drop_cli_version(args, how)) == 0
+    assert _context_pairs(_argv(cdk))["version"] == "unknown"
+    if verb == "deploy":
+        assert [step["version"] for step in cdk.worker_steps] == ["unknown"]
+    _assert_no_missing_version_notice(capsys.readouterr().err)
+
+
+@pytest.mark.parametrize("how", _MISSING_CLI_VERSION)
+@pytest.mark.parametrize("verb", ("push-worker", "list-workers"))
+def test_missing_cli_version_hands_unknown_to_the_worker_verbs(cdk, verb, how, monkeypatch, capsys):
+    """push-worker 与 list-workers 不以取得发行版本为前提：取不到时交给 worker 镜像族的是 `unknown`（push-worker 把它记进
+    revision 的血缘 tag `gherkai:version`，ADR 0038「push-worker 流程」步 6），不以退出码 2 结束。"""
+    from gherkai_deploy_aws import workers
+
+    seen: list = []
+
+    def _record(*a, **kw):
+        seen.append(kw["cli_version"])
+        return 0
+
+    monkeypatch.setattr(workers, "push_worker", _record)
+    monkeypatch.setattr(workers, "list_workers", _record)
+    if verb == "push-worker":
+        method, args = Provider().push_worker, _parse("push-worker", "acme:img", "--engine", "novaact",
+                                                      "--variant", "login", "--region", "us-east-1")
+    else:
+        method, args = Provider().list_workers, _parse("list-workers", "--region", "us-east-1")
+    assert method(_drop_cli_version(args, how)) == 0
+    assert seen == ["unknown"]
+    _assert_no_missing_version_notice(capsys.readouterr().err)
 
 
 def test_context_carries_the_resolved_project_arn_verbatim_and_pending_otherwise():
@@ -1626,7 +1644,7 @@ class _AbsentEngine:
 
 
 def test_deploy_warns_about_missing_container_engine_only_for_pure_release_versions(cdk, monkeypatch, capsys):
-    """容器引擎缺失的前置警告只对**纯发行版**成立：dev/post/本地段版本的 worker 镜像步骤本就走不到「基础镜像同步」
+    """容器引擎缺失的前置警告只对**纯发行版**成立：dev/post/本地段版本与取不到的版本的 worker 镜像步骤本就走不到「基础镜像同步」
     （ADR 0038 定位链第四级门槛是 is_pure_release），那时警告「之后的镜像步骤会失败」是假警报。"""
     _stub_backend(monkeypatch, stack_exists=False, stored=None)
     monkeypatch.setattr(Provider, "_container_engine", staticmethod(lambda args: _AbsentEngine()))
@@ -1638,6 +1656,12 @@ def test_deploy_warns_about_missing_container_engine_only_for_pure_release_versi
 
     args = _parse("--vpc", "default", "--region", "us-east-1")
     args.version = "1.4.0.dev3+g0123abc"
+    assert Provider().deploy(args) == 0
+    assert "docker 未安装" not in capsys.readouterr().err
+
+    # 取不到发行版本时按非纯发行版本处理（ADR 0037 决策 7「发行版本作为取哪一份的缺省」），同样不警告
+    args = _parse("--vpc", "default", "--region", "us-east-1")
+    args.version = None
     assert Provider().deploy(args) == 0
     assert "docker 未安装" not in capsys.readouterr().err
 

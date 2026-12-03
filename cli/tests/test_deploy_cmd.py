@@ -188,14 +188,21 @@ def test_provider_exit_code_is_passed_through(monkeypatch):
 
 
 def test_cli_version_is_handed_to_provider(monkeypatch):
-    """CLI 把**自己的**版本放进 `args.version` 供 provider 写后端版本戳（ADR 0037 决策 6/7）。
-
-    戳必须是「写任务定义那一方」的版本——云端各入口（submit / status / explain / list-runs）的 skew 闸拿它比（ADR 0037 决策 7「接线」条）。
-    """
+    """CLI 把**自己的**发行版本放进 `args.version` 供 provider 写后端的版本戳（ADR 0037 决策 6「版本戳」），只作事实。"""
     prov = _StubProvider()
     _patch_eps(monkeypatch, _FakeEP("aws", prov))
     m.main(["deploy"])
     assert prov.calls[0][1].version == m._dist_version()
+
+
+def test_cli_version_is_none_when_gherkai_is_not_installed(monkeypatch):
+    """未装成包时前端交给 provider 的是 None，不是 `--version` 显示用的占位串：provider 据此写下 unknown（ADR 0037 决策 6
+    「版本戳」）。占位串本身是合法的 PEP 440 版本，交过去就会被当作一个真实的发行版本记进后端。"""
+    monkeypatch.setattr(m, "_installed_version", lambda: None)
+    prov = _StubProvider()
+    _patch_eps(monkeypatch, _FakeEP("aws", prov))
+    m.main(["deploy"])
+    assert prov.calls[0][1].version is None
 
 
 def test_provider_subverb_seam_takes_precedence(monkeypatch):

@@ -15,8 +15,8 @@ CLI 前端负责：
   `bootstrap`，都不给 → `deploy`；`gherkai destroy` → `destroy`；
 - 先声明 `--require-approval` 与 `--allow-vpc-change` 的**中立版**，使 `deploy --help` 在**没装任何 provider**
   时也列得出这两个动作选项；
-- 必须把 CLI 自身版本放进 `args.version`；缺失时 provider 以退出码 2 结束，不自报（ADR 0037 决策 6「版本戳」，见
-  `_cli_version_or_report`）；
+- 把 CLI 自身的发行版本放进 `args.version`；取不到时（未装成包）这一项可以为空或缺席，provider 不自报、按取不到传
+  `unknown`，任何动作都不因此拒绝（ADR 0037 决策 6「版本戳」，见 `_cli_version`）；
 - `gherkai doctor` 时若 provider 提供**可选**的 `doctor(args) -> list[dict]`（每项 `{name, ok, detail}` + 可选 `required`
   与可选 `skipped`，两者都缺省 False；`skipped` 为 True 表示这一项没有执行检查，同时报 ok=False 的按失败输出，不被未查的
   标记盖住；只读、不返退出码），把它并进自检输出的 provider 段（ADR 0041 决策四；契约见 ADR 0037 决策 6）。
@@ -45,7 +45,7 @@ cdk CLI 调用、VPC 取值三态比对、工具链前置检查（Node ≥ 22 �
 
 ## 退出码
 
-`0` 成功；`2` **前置/校验失败**（Node 缺失或 cdk CLI 定位不到、前端没交 CLI 自身版本（未装成包）、VPC 取值不符或无记录、prefix/region/profile 解析不出
+`0` 成功；`2` **前置/校验失败**（Node 缺失或 cdk CLI 定位不到、VPC 取值不符或无记录、prefix/region/profile 解析不出
 （`--profile` 名不存在等，见 `_resolve_target_or_report`）、读后端失败（含读不到 SSM 里的 Device Farm 项目记录、记录不是合法的项目 ARN、diff 核对记录里的项目时
 遇到权限以外的错误）、同名 Device Farm 项目不止一个、容器引擎名不认、push-worker 的架构/skew 拦截——部署方可修，对齐 CLI 既有
 preflight 退出码 2 的口径）；**`1`** 表示 cdk 已成功而 worker 镜像四步失败（账户已被改动，重新运行 `gherkai deploy` 幂等收敛，
@@ -424,9 +424,7 @@ class Provider:
         toolchain = self._toolchain_gate()
         if toolchain is not None:
             return toolchain
-        version = self._cli_version_or_report(args)
-        if version is None:
-            return EXIT_PRECONDITION
+        version = self._cli_version(args)
         # 容器引擎的两类问题也在这一关处置（本地、不花网络、不要凭证——deploy 机器需要容器引擎，
         # 同步基础镜像要 pull/push，ADR 0038「容器引擎口子」）：
         # - **名字不认**（env/flag 给了 podman）→ 纯参数问题，以退出码 2 结束、绝不动账户；
@@ -439,7 +437,7 @@ class Provider:
         if missing is not None:
             return missing
         # 探活警告放在 `--vpc` 校验之后：缺 `--vpc` 会直接以退出码 2 结束，先打两行 docker 警告只会盖住真因。
-        # **只对纯发行版探**：非纯发行版（.dev/.post/本地段）第 2 步整步跳过、根本不碰容器引擎（判据与
+        # **只对纯发行版探**：非纯发行版（.dev/.post/本地段，以及取不到版本时的 unknown）第 2 步整步跳过、根本不碰容器引擎（判据与
         # `workers.run_deploy_steps` 共用同一个 `compose.is_pure_release`，ADR 0038「容器引擎口子」），对它们预告
         # 「之后会失败（退出码 1）」是假警告，还会与 `sync_base` 的「跳过基础镜像同步」自相矛盾。
         from gherkai_runtime import compose
@@ -571,9 +569,6 @@ class Provider:
         """`gherkai deploy push-worker <镜像> --engine … --variant …`（八步见 `workers.push_worker`）。"""
         from gherkai_deploy_aws import workers
 
-        version = self._cli_version_or_report(args)
-        if version is None:
-            return EXIT_PRECONDITION
         engine = self._container_engine(args)
         if engine is None:
             return EXIT_PRECONDITION
@@ -584,7 +579,7 @@ class Provider:
             args.image, engine=args.engine, variant=args.variant,
             set_default=bool(getattr(args, "set_default", False)),
             # CLI 自身版本：只作事实（血缘 tag `gherkai:version`）与开头的版本前置用，ECR tag 即 variant 名、不带它
-            cli_version=version,
+            cli_version=self._cli_version(args),
             prefix=target.prefix, region=target.region, profile=target.profile, container=engine,
         )
 
@@ -592,13 +587,10 @@ class Provider:
         """`gherkai deploy list-workers`——只读（SSM + ECS describe），不碰容器引擎。"""
         from gherkai_deploy_aws import workers
 
-        version = self._cli_version_or_report(args)
-        if version is None:
-            return EXIT_PRECONDITION
         target = self._resolve_target_or_report(args)
         if target is None:
             return EXIT_PRECONDITION
-        return workers.list_workers(prefix=target.prefix, cli_version=version,
+        return workers.list_workers(prefix=target.prefix, cli_version=self._cli_version(args),
                                     region=target.region, profile=target.profile,
                                     as_json=getattr(args, "json", False))
 
@@ -723,8 +715,8 @@ class Provider:
     def build_context(self, args, *, target, version: str, device_farm_project: str | None) -> dict[str, str]:
         """flag → CDK context（app/stack 侧读的那四个配置项 + 命令派生的版本戳与 Device Farm 项目 ARN）。
 
-        `target`（取其 prefix）与 `version` 是调用方已解析、已检查过的值（`_resolve_target_or_report` /
-        `_cli_version_or_report`），本方法不再解析，同一次命令里各步用的就是同一组值。
+        `target`（取其 prefix）与 `version` 是调用方已取得的值（`_resolve_target_or_report` / `_cli_version`，取不到发行
+        版本时 `version` 已是 `unknown`），本方法不再解析，同一次命令里各步用的就是同一组值。
 
         `--vpc` 一个 flag 摊成两个配置项：`default` → `use_default_vpc=true`；`vpc-<id>` → `vpc_id=<id>`；
         `new` → **两个都不给**（stack 的建新分支，见 `stack._network`）。
@@ -782,15 +774,13 @@ class Provider:
             shutil.rmtree(path, ignore_errors=True)
 
     def _run_cdk(self, verb: str, args, *, extra=(), output: Path | None = None) -> int:
-        """diff / destroy / --synth-only 调 cdk 的装配入口：检查 CLI 版本、解析目标、只读 SSM 里的 Device Farm 项目记录，
-        再把这三样交给 `_invoke_cdk`。
+        """diff / destroy / --synth-only 调 cdk 的装配入口：取 CLI 版本（取不到为 `unknown`，见 `_cli_version`）、解析目标、
+        只读 SSM 里的 Device Farm 项目记录，再把这三样交给 `_invoke_cdk`。
 
         项目记录只读现值、不找回也不建立（diff 另用 GetProject 核对，见 `_stored_device_farm_project`），读不到或核对失败即
         以退出码 2 结束。deploy 不经这里：它在 cdk 之前已解析好目标、找回或建立了项目，直接调 `_invoke_cdk`。
         """
-        version = self._cli_version_or_report(args)
-        if version is None:
-            return EXIT_PRECONDITION
+        version = self._cli_version(args)
         target = self._resolve_target_or_report(args)
         if target is None:
             return EXIT_PRECONDITION
@@ -1106,26 +1096,17 @@ class Provider:
             return None
 
     @staticmethod
-    def _cli_version_or_report(args) -> str | None:
-        """CLI 前端交进来的自身版本（`args.version`，接缝契约见模块头）；缺失或为空 → 打一句诊断、返 None（调用点以退出码 2 结束）。
+    def _cli_version(args) -> str:
+        """CLI 前端交进来的自身发行版本（`args.version`，接缝契约见模块头）；为空或缺这个属性时给 `names.UNKNOWN_RELEASE_VERSION`。
 
-        返回值就是写进 SSM 版本戳的版本（ADR 0037 决策 6「版本戳」/ 决策 7 版本真源：运行中的 CLI 的版本，决策 7 比对的正是它），
-        也是 push-worker 注册 revision 时记下的血缘版本；调用点把它传给后续各步，不再另取。
-
-        **不自报、不回落**（ADR 0037 决策 6「版本戳」、决策 7「接线」）：前端在 gherkai 未装成包时有意给 None，表示「取不到
-        自身版本」；换成本包的 dist 版本会抹掉这个信号——editable 树里各包版本各自漂，写进后端的就成了另一个包的版本戳，
-        push-worker 记下的血缘版本也随之失真。戳写错比缺失更坏：缺失是「警告不拦」，写错会让所有
-        提交者的 skew 判定失真。纯本地判断：deploy / push-worker / list-workers 在入口处检查，排在任何 AWS 读之前；
-        diff / destroy / `--synth-only` 经 `_run_cdk` 检查，排在目标解析与 cdk 之前（缺 `--vpc` 时 `_require_vpc` 为补全
-        提示而做的那次读取先于它）。
+        返回值写进后端的版本戳，也是 push-worker 注册 revision 时记下的血缘版本（tag `gherkai:version`），两处都只作事实；
+        调用点把它传给后续各步，不再另取（ADR 0037 决策 6「版本戳」，ADR 0038「push-worker 流程」步 6）。取不到时任何动作都
+        照常执行：deploy 按非纯发行版本跳过基础镜像同步（`compose.is_pure_release` 对 `unknown` 为假）。
+        **不自报、不回落**：前端在 gherkai 未装成包时有意给空，表示取不到自身版本；换成本包的 dist 版本会写下另一个包的版本
+        （editable 树里各包版本各自漂），后端与 revision 上记下的事实就是错的。
         """
         version = getattr(args, "version", None)
-        if version:
-            return str(version)
-        print("取不到 gherkai 自身的版本号：gherkai 未以发行包形式安装（例如直接从源码运行）。部署命令要用这个版本号标记后端"
-              "与 worker 镜像，不能留空也不能猜。请先把 gherkai 装成包（`uv tool install 'gherkai[deploy-aws]'`，"
-              "或在工作区执行 `uv sync`）再重新运行。", file=sys.stderr)
-        return None
+        return str(version) if version else names.UNKNOWN_RELEASE_VERSION
 
 
 # ---------------------------------------------------------------------------

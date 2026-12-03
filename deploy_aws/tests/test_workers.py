@@ -2317,12 +2317,16 @@ def test_sync_base_pulls_ghcr_and_pushes_as_base(aws):
     assert all(_mapping(aws, e, "base")["revision_arn"] for e in names.ENGINES)
 
 
-def test_sync_base_skips_non_pure_release_but_deploy_continues(aws):
+@pytest.mark.parametrize("dev", [
+    "1.4.0.post3.dev0+28c1684",
+    # 取不到发行版本时 deploy 传下来的字面量（ADR 0037 决策 6「版本戳」）：按非纯发行版本处理，同样跳过
+    pytest.param("unknown", id="unknown"),
+])
+def test_sync_base_skips_non_pure_release_but_deploy_continues(aws, dev):
     """dev 版（`.dev`/`.post`/本地段）**GHCR 上不存在对应基础镜像** → 明确警告 + 跳过基础镜像同步，第 3/4 步照常执行。
 
     判据复用 `compose.is_pure_release`（决策 2b：非纯净版本一定带 `+`/`.dev`）。硬失败会逼 contributor 绕过命令。
     """
-    dev = "1.4.0.post3.dev0+28c1684"
     seed_backend(aws, stamp=dev)
     c = FakeContainer()
     out, text = _out()
@@ -2330,6 +2334,11 @@ def test_sync_base_skips_non_pure_release_but_deploy_continues(aws):
     assert rc == 0
     assert not any(k == "pull" for k, *_ in c.calls), "dev 版不该去拉 GHCR"
     assert "GHCR" in text() and "push-worker" in text()
+    # 两种情形各说各的原因（ADR 0038 四步第 2 步）：取不到时写「未知」，不显示字面量，也不说成带 .dev/.post/本地段
+    if dev == names.UNKNOWN_RELEASE_VERSION:
+        assert "CLI 版本未知" in text() and ".dev" not in text() and dev not in text()
+    else:
+        assert f"CLI 版本 {dev} 不是纯发行版" in text()
     assert aws.ssm.get_parameter(Name=names.ssm_path(PREFIX, names.WORKER_DEFAULT_KEY)
                                  )["Parameter"]["Value"] == "base", "第 3 步照常执行"
 

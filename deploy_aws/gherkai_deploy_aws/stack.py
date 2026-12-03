@@ -20,7 +20,9 @@
   触发的 Scheduler 执行角色 {prefix}timeout-scheduler
 - VPC + worker 安全组 WorkerSg：子网与安全组 ID 经环境变量注给两个推进器 Lambda（起 worker task 的只有它们），不写进 SSM
 - SSM 部署戳（**stack 资源、非命令事后 put_parameter**——与部署事务同生死、回滚不留错值，ADR 0037 决策 6）：
-  /{prefix}backend/version（版本真源，供 preflight skew 比对，ADR 0037 决策 7）、
+  /{prefix}backend/version（版本戳：执行这次部署的 gherkai 的发行版本，只作事实，取不到时为 unknown）、
+  /{prefix}backend/data-versions（数据版本参数：合成时取自已安装的三个数据版本常量，ADR 0037 决策 6、7；这两个参数在整次
+  更新的末尾才变，见 _ssm_version_params）、
   /{prefix}backend/vpc（生效 VPC 取值，供下次 deploy 三态比对）、
   /{prefix}backend/worker-template/<engine>（task-def 模板 revision ARN，ADR 0038 四步第 1 步）、
   /{prefix}backend/device-farm-project（云端 Device Farm 项目 ARN，只在 context 带合法 ARN 时建，ADR 0051 决策 10；
@@ -31,6 +33,7 @@ context 配置项由 `gherkai deploy` 拼给（见 app.py 头 / ADR 0037 决策 
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import tempfile
@@ -56,8 +59,19 @@ from aws_cdk import (
     aws_scheduler as scheduler,
 )
 from constructs import Construct
+from gherkai_runtime.data_versions import local_data_versions
 
 from gherkai_deploy_aws import names
+
+
+def _data_versions_value() -> str:
+    """数据版本参数的值：已安装的这一组包的三个数据版本，序列化成 JSON 对象（ADR 0037 决策 6「数据版本参数」）。
+
+    序列化是确定的：键按 `names.DATA_VERSIONS_FIELDS` 的次序、分隔符不带空白。同一组常量每次合成都得到同一个串，不给已部署的
+    stack 造出没有意义的变更集；读方只按 JSON 解析，键序与空白不影响它读出的值。
+    """
+    versions = local_data_versions()
+    return json.dumps({field: versions[field] for field in names.DATA_VERSIONS_FIELDS}, separators=(",", ":"))
 
 
 class BackendStack(Stack):
@@ -98,9 +112,11 @@ class BackendStack(Stack):
         self._worker_security_group(vpc)  # worker task 用的安全组（推进器的 SECURITY_GROUPS env 取它）
         # 诊断输出（cdk deploy 后打印，便于人工核对提交侧用的 --prefix 与部署一致）
         CfnOutput(self, "Prefix", value=self.prefix)
-        self._ssm_deployment_stamp()  # 写 version / vpc 取值（ADR 0037 决策 6，随事务同生死）
+        self._ssm_vpc_spec()  # 写生效 VPC 取值（ADR 0037 决策 6，随事务同生死）
         self._ssm_device_farm()  # 有项目 ARN 时写进 SSM（ADR 0051 决策 10，随事务同生死）
         self._reconcile_lambdas(vpc)  # 无状态批量运行（ADR 0034）：退出观察者 + reconciler + kicker 三 Lambda + EventBridge + Stream
+        # 必须是最后一步：两个参数声明依赖此前建好的全部子 construct，之后再建的资源不在它们的依赖里
+        self._ssm_version_params()  # 版本戳与数据版本参数（ADR 0037 决策 6，整次更新的末尾才变）
 
     # ---- prefix 长度校验（ADR 0033「命名」节护栏）----
     def _validate_prefix(self) -> None:
@@ -148,31 +164,34 @@ class BackendStack(Stack):
             )
         return seconds
 
-    # ---- 版本戳解析（ADR 0037 决策 6「版本戳」+ 决策 7 skew 三态的写侧）----
+    # ---- 版本戳解析（ADR 0037 决策 6「版本戳」）----
     def _resolve_version(self) -> str:
-        """后端版本戳（PEP 440 字符串）：**`-c version=` 必给、无隐式默认**。
+        """版本戳的值：**`-c version=` 必给、无隐式默认**，取值是 PEP 440 版本或字面量 `names.UNKNOWN_RELEASE_VERSION`。
 
-        单一真源是发起这次部署的命令（`gherkai deploy` 传自己的版本，ADR 0037 决策 6/7 版本真源）。
-        **不在此回落成「本包自报的 dist 版本」**：那会造出第二个真源——本 stack 由 cdk CLI 起的子进程合成，
-        真要与命令进程分叉（换 interpreter / 混装），回落值会静默写错戳，而戳恰是 preflight 唯一判据（决策 7
-        CLI 新于后端即以退出码 2 结束、不设放行口）。写错比缺失更坏，故缺即 fail-fast、点明该走 `gherkai deploy`。
-        **synth 期校验 PEP 440**：戳的消费者用 `packaging.version.Version` 比较（决策 7），非法串会让 preflight
-        在每个提交者那里失败；这里校验一次，那边就不会再因此失败。
+        版本戳只作事实、不参与任何判断（读它的各处见 ADR 0037 决策 6「版本戳」）。值来自发起这次部署的命令：`gherkai deploy`
+        传 CLI 自己的发行版本，取不到时（例如直接从源码执行）传 `unknown`，读到它的地方显示为「未知」。
+        **不在此回落成「本包自报的 dist 版本」**：本 stack 由 cdk CLI 起的子进程合成，与命令进程可能分叉（换 interpreter / 混装），
+        editable 树里各包版本也各自漂，回落值会静默写下另一个包的版本，记下的事实就是错的。命令总会传入一个值，缺它只会是绕过
+        命令直接执行 app，故缺即 fail-fast、点明该走 `gherkai deploy`。
+        **synth 期校验形态**：命令只传这两种值，别的串说明接线有误；用户文档还以记下的发行版本作定制镜像模板 FROM 行里基础
+        镜像 tag 的缺省，合成时就拒掉，不让一个既不是发行版本、又不是 `unknown` 的串写进后端。
         """
         raw = self.node.try_get_context("version")
         if not raw:
             raise ValueError(
-                "缺 version context：后端版本戳无隐式默认。"
-                "正式路径是 `gherkai deploy`（它传自己的版本）；手工合成请显式 -c version=<PEP 440 版本>"
+                "缺 version context：版本戳没有隐式默认。正式路径是 `gherkai deploy`（它传自己的发行版本，取不到时传 "
+                f"{names.UNKNOWN_RELEASE_VERSION}）；手工合成请显式给 -c version=<PEP 440 版本或 {names.UNKNOWN_RELEASE_VERSION}>"
             )
         version = str(raw)
+        if version == names.UNKNOWN_RELEASE_VERSION:
+            return version
         from packaging.version import InvalidVersion, Version  # 本包直接 import、直接声明（ADR 0037 决策 2c）
         try:
             Version(version)
         except InvalidVersion as exc:
             raise ValueError(
-                f"version context 非合法 PEP 440 版本：{version!r}——提交侧的版本比对按 PEP 440 解析，"
-                f"非法戳会让每个提交者的提交前检查报错。原因：{exc}"
+                f"version context 既不是合法的 PEP 440 版本，也不是 {names.UNKNOWN_RELEASE_VERSION}：{version!r}。"
+                f"`gherkai deploy` 只传这两种值；手工合成请改用其中一种。原因：{exc}"
             ) from exc
         return version
 
@@ -552,27 +571,51 @@ class BackendStack(Stack):
         )
         self._sg = sg  # 存引用：两个推进器 Lambda 起 worker task 时用同一 sg（_worker_sg_id）
 
-    # ---- SSM 部署戳：版本 + 生效 VPC 取值（ADR 0037 决策 6）----
-    def _ssm_deployment_stamp(self) -> None:
-        """把「这次部署是什么版本、落在哪个 VPC」写成 **stack 资源**（不是命令事后 `put_parameter`）。
+    # ---- SSM 部署戳：生效 VPC 取值（ADR 0037 决策 6）----
+    def _ssm_vpc_spec(self) -> None:
+        """把「这次部署落在哪个 VPC」写成 **stack 资源**（不是命令事后 `put_parameter`）。
 
-        **为何是 stack 资源**：与部署事务同生死——CloudFormation 回滚时参数一起回滚，不会留下「戳说新版本、
-        Lambda 还是旧代码」的错账；`gherkai destroy` 随 stack 删除（**不 RETAIN**，与表/桶的数据资源相反：
-        戳是部署元数据、留着只会让下次 deploy 拿到已消失环境的取值）。
-        两个消费者：`version` 供提交侧 preflight 比对 CLI 版本（skew 三态，ADR 0037 决策 7）；`vpc` 供下次
-        `gherkai deploy` 比对 `--vpc`（三态，同决策 6——只强制显式给值挡不住第二次 deploy 敲错取值）。
-        两者都落在 [0033] 已授的 `/{prefix}backend/*` 通配内，CLI 侧不新增 SSM 授权。
+        **为何是 stack 资源**：与部署事务同生死——CloudFormation 回滚时参数一起回滚，不会留下与实际部署不符的取值；
+        `gherkai destroy` 随 stack 删除（**不 RETAIN**，与表/桶的数据资源相反：它是部署元数据、留着只会让下次 deploy 拿到
+        已消失环境的取值）。读者是下次 `gherkai deploy` 的 `--vpc` 比对（三态，ADR 0037 决策 6——只强制显式给值挡不住第二次
+        deploy 敲错取值）。落在 ADR 0033 已授的 `/{prefix}backend/*` 通配内，CLI 侧不新增 SSM 授权。
         """
-        ssm.StringParameter(
-            self, "SsmVersion",
-            parameter_name=names.ssm_version_path(self.prefix),
-            string_value=self.version,  # -c version= 必给（见 _resolve_version）
-        )
         ssm.StringParameter(
             self, "SsmVpcSpec",
             parameter_name=names.ssm_vpc_path(self.prefix),
             string_value=self._vpc_spec,  # 生效取值，见 _network（new 取值含所建 vpc-id、可回溯核对）
         )
+
+    # ---- SSM 部署戳：版本戳与数据版本参数（ADR 0037 决策 6「版本戳」「数据版本参数」两条）----
+    def _ssm_version_params(self) -> None:
+        """版本戳与数据版本参数，都是 **stack 资源**，在 `__init__` 的最后一步建、声明依赖此前建好的全部子 construct。
+
+        **更新的先后**：CloudFormation 按声明的依赖先后更新资源、前一个完成之后后一个才开始（依据与实测见 ADR 0037 决策 6
+        「数据版本参数」条与实测项 7）。版本戳依赖除数据版本参数之外的全部资源；数据版本参数另依赖版本戳，在整次更新的末尾才变。
+        读方读到新的数据版本时，栈里别的资源的更新都已发起、并已被报为完成（不保证都已可用：表的索引在栈报完成时可能仍在建立），
+        一起读出的发行版本与数据版本出自同一次部署，只差两次资源更新之间那一段。
+        依赖加在 construct 上：CDK 把它展开到那个 construct 子树里的每一个 CloudFormation 资源，所以挂在 Lambda 函数下面的
+        事件源映射、挂在 EventBridge 规则下面的调用授权、角色的策略都在其内，按 `self.node.children` 取不会漏。合成时才由 CDK
+        补进来的元数据资源（`AWS::CDK::Metadata`）不在其内，它不是后端的一部分。
+        **为何是 stack 资源**：理由同 `_ssm_vpc_spec`，随部署事务写入、部署失败时随回滚改回、`destroy` 时随之删除（不 RETAIN）。
+
+        版本戳的值是命令传入的发行版本（见 `_resolve_version`），只作事实。数据版本参数的值在合成时取自已安装的三个常量
+        （`_data_versions_value`），Lambda asset 复制的是同一组已安装的包，参数的值与后端代码认的值因此出自同一处；后端代码不读
+        这个参数，也不经 context、不设旗标。两者都落在 ADR 0033 已授的 `/{prefix}backend/*` 通配内，CLI 侧不新增 SSM 授权。
+        """
+        earlier = list(self.node.children)
+        version_param = ssm.StringParameter(
+            self, "SsmVersion",
+            parameter_name=names.ssm_version_path(self.prefix),
+            string_value=self.version,  # -c version= 必给（见 _resolve_version）
+        )
+        version_param.node.add_dependency(*earlier)
+        data_versions_param = ssm.StringParameter(
+            self, "SsmDataVersions",
+            parameter_name=names.ssm_data_versions_path(self.prefix),
+            string_value=_data_versions_value(),
+        )
+        data_versions_param.node.add_dependency(*earlier, version_param)
 
     # ---- SSM：云端 Device Farm 项目 ARN（ADR 0033 资源清单第 11 条、ADR 0051 决策 10）----
     def _ssm_device_farm(self) -> None:
