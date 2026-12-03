@@ -56,7 +56,7 @@
 
 **③ 不能提前到 ② 之前**：`push-worker` / `list-workers` 各自带同一道 skew 闸（`workers._skew_gate`）拦截此情形：CLI 新于后端时以退出码 2 结束，并输出一行以「不提供放行选项的原因：」开头的说明。`gherkai deploy` 的四步不做这道前置（理由见 ADR 0038「命令族」节 `push-worker` 与 `list-workers` 的前置条）。
 
-**② 内部的顺序同样固定**：第 1 步（把模板 revision ARN 登记进 SSM）是 **stack 资源**、随 cdk 事务；第 2/3/4 步在 cdk 之后执行。故 cdk 成功而后三步失败 → 以退出码 **1** 结束，且提示「stack 已生效；重新运行 `gherkai deploy` 幂等收敛」——归并为 2（语义是「什么都没发生」）会误导。
+**② 内部的顺序同样固定**：第 1 步（把模板 revision ARN 登记进 SSM）是 **stack 资源**、随 cdk 事务；第 2/3/4 步在 cdk 之后执行。故 cdk 成功而后三步失败 → 以退出码 **1** 结束，且提示「stack 已生效；worker 镜像步骤未完成。排除上面的原因之后可以重新执行 `gherkai deploy`。」——归并为 2（语义是「什么都没发生」）会误导。
 
 操作步骤与命令样例不在本文重复，见 [`docs/user-guide/cloud-backend.md`](../user-guide/cloud-backend.md)（版本与升级、worker 镜像 variant 两节）。
 

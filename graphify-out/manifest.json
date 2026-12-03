@@ -1122,9 +1122,9 @@
     "semantic_hash": ""
   },
   "deploy_aws/gherkai_deploy_aws/cli.py": {
-    "mtime": 1796330850.3165555,
-    "seen": 1796331441.969764,
-    "ast_hash": "c97392662a16e535db739cc9fe2fd978",
+    "mtime": 1796333036.7659373,
+    "seen": 1796333661.549664,
+    "ast_hash": "76547c4c176352dceb31c0433231c373",
     "semantic_hash": ""
   },
   "deploy_aws/gherkai_deploy_aws/lambdas/exit_observer.py": {
@@ -1206,9 +1206,9 @@
     "semantic_hash": ""
   },
   "deploy_aws/gherkai_deploy_aws/workers.py": {
-    "mtime": 1796330850.3167398,
-    "seen": 1796331441.9697669,
-    "ast_hash": "75f27e8e1458b2115cee85e0b34e61eb",
+    "mtime": 1796333036.765705,
+    "seen": 1796333661.549668,
+    "ast_hash": "007b8fe15e7ceb2a0bb8a7b561d15228",
     "semantic_hash": ""
   },
   "runtime/tests/test_names_worker.py": {
@@ -1230,9 +1230,9 @@
     "semantic_hash": ""
   },
   "deploy_aws/tests/test_workers.py": {
-    "mtime": 1796330850.3171506,
-    "seen": 1796331441.969773,
-    "ast_hash": "6258a181e83408ce77e408d89a673cd2",
+    "mtime": 1796333064.3914928,
+    "seen": 1796333661.549674,
+    "ast_hash": "3513cd5a13ed50348e8b160e2ce9517b",
     "semantic_hash": ""
   },
   "cli/tests/test_user_facing_messages.py": {
@@ -1650,9 +1650,9 @@
     "semantic_hash": ""
   },
   "docs/internals/cloud-backend-carriers.md": {
-    "mtime": 1796330850.318544,
-    "seen": 1796331441.969944,
-    "ast_hash": "04da5099697ca405edcd776c34838d51",
+    "mtime": 1796333036.7662144,
+    "seen": 1796333661.5498502,
+    "ast_hash": "ff7944bc5331100b0a56d4256279be42",
     "semantic_hash": ""
   },
   "docs/internals/deterministic-step-lifecycle.md": {

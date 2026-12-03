@@ -1281,6 +1281,26 @@ def test_base_sync_and_rederive_judge_the_template_parameter_as_push_does(aws, k
     assert _mapping(aws, "novaact", "login") == before
 
 
+@pytest.mark.parametrize("kind", BAD_TEMPLATE_KINDS)
+@pytest.mark.parametrize("version", [VERSION, "1.6.0.dev3"], ids=["release", "dev"])
+def test_deploy_steps_do_not_promise_that_rerunning_fixes_a_bad_template_parameter(aws, kind, version):
+    """部署四步在模板参数不合形态处结束时（纯发行版本在基础镜像同步，开发版本在重派生）：退出码 1，输出以取模板的那一句加
+    收尾句结束。收尾句陈述 stack 已生效、排除原因后可以重新执行，不预告重新执行的结果：参数没有改回时再执行仍在同一处结束，整段
+    输出里因此没有「幂等收敛」一类的话，与前一句「把它改回」不相抵（ADR 0038「四步的失败语义」）。"""
+    templates = seed_backend(aws)
+    assert _push(aws, FakeContainer())[0] == 0  # 先有一条对应关系记录，开发版本的重派生才会去取模板
+    _put_bad_template(aws, templates, kind)
+    with pytest.raises(workers.WorkerCommandError) as said:
+        workers._template_arn(aws, prefix=PREFIX, engine="novaact")
+    out, text = _out()
+    rc = workers.run_deploy_steps(prefix=PREFIX, version=version, container=FakeContainer(), aws=aws,
+                                  clock=_at(NOW), out=out)
+    assert rc == 1
+    assert text().rstrip("\n").endswith(f"{said.value}\n{workers._STEPS_UNFINISHED}"), text()
+    assert "幂等收敛" not in text() and "改回 stack 写入的那个 revision ARN" in text()
+    assert workers._STEPS_UNFINISHED == "stack 已生效；worker 镜像步骤未完成。排除上面的原因之后可以重新执行 `gherkai deploy`。"
+
+
 # --------------------------------------------------------------------------- 清理 pass
 
 def _retire_now(aws, arn, when: datetime):
@@ -2787,7 +2807,7 @@ def test_rederive_skip_removes_a_stale_retired_at_and_does_not_read_the_template
 
 
 def test_run_deploy_steps_reports_a_missing_container_engine_as_exit_1(aws):
-    """cdk 已成功、机器上没有容器引擎 → 退出码 1 + 「stack 已生效、重新运行幂等收敛」（不是退出码 2：账户已被改过）。"""
+    """cdk 已成功、机器上没有容器引擎 → 退出码 1 + 「stack 已生效」与装好之后重新运行的办法（不是退出码 2：账户已被改过）。"""
     seed_backend(aws)
     out, text = _out()
     rc = workers.run_deploy_steps(prefix=PREFIX, version=VERSION,

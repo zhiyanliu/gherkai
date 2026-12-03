@@ -29,8 +29,8 @@ variant 不会把运行中的 run 换掉镜像。
 ## 退出码
 
 `push-worker` / `list-workers` 的部署方可修的失败 → **2**（对齐 provider 既有前置口径）。
-`gherkai deploy` 的四步失败 → **1** 且提示「stack 已生效；重新运行 `gherkai deploy` 幂等收敛」（ADR 0038
-「四步的失败语义」）——cdk 已经改了账户，压成 2 会让人以为什么都没发生。
+`gherkai deploy` 的四步失败 → **1** 且提示 stack 已生效、排除原因后可以重新执行 `gherkai deploy`（`_STEPS_UNFINISHED`；ADR 0038
+「四步的失败语义」：不预告重新执行的结果）——cdk 已经改了账户，压成 2 会让人以为什么都没发生。
 """
 from __future__ import annotations
 
@@ -1187,6 +1187,11 @@ def _repo_uri_from_template(ecs, *, template_arn: str, engine: str) -> str:
         f"模板 revision {template_arn} 里没有名为 {wanted!r} 的 container，取不到 ECR repo——重新运行 `gherkai deploy`。")
 
 
+# cdk 之后三步没有做完时的收尾句（ADR 0038「四步的失败语义」）：陈述 stack 已生效，排除原因后可以重新执行；不预告重新执行
+# 会做到哪一步、结果怎样——原因没有排除时（如模板参数被改动过）重新执行仍会在同一处结束。
+_STEPS_UNFINISHED = "stack 已生效；worker 镜像步骤未完成。排除上面的原因之后可以重新执行 `gherkai deploy`。"
+
+
 def run_deploy_steps(*, prefix: str, version: str, container, engines=None, region=None, profile=None,
                      aws: Aws | None = None, clock=None, out=print) -> int:
     """`gherkai deploy` 的 worker 镜像第 2/3/4 步 + 清理 pass（第 1 步是 stack 资源、随 cdk 事务）。
@@ -1202,7 +1207,7 @@ def run_deploy_steps(*, prefix: str, version: str, container, engines=None, regi
         if aws is None:
             # 本函数只在 cdk 成功之后执行，故按本函数契约（见 docstring）给退出码 1 并点明 stack 已生效：
             # 账户已被改动，退出码 2（即什么都没发生）会误导。
-            out("stack 已生效；worker 镜像步骤未完成——重新运行 `gherkai deploy` 幂等收敛。")
+            out(_STEPS_UNFINISHED)
             return EXIT_FAILED
     clock = clock or _utc_now
     engines = tuple(engines or names.ENGINES)
@@ -1222,7 +1227,7 @@ def run_deploy_steps(*, prefix: str, version: str, container, engines=None, regi
         init_default_pointer(prefix=prefix, aws=aws, out=out)
         rederive_variants(prefix=prefix, engines=engines, version=version, aws=aws, clock=clock, out=out)
     except Exception as exc:  # 含 AWS 侧异常：cdk 已改过账户，一律归「四步失败」这一类、不抛 traceback
-        out(f"{exc}\nstack 已生效；worker 镜像步骤未完成——重新运行 `gherkai deploy` 幂等收敛。")
+        out(f"{exc}\n{_STEPS_UNFINISHED}")
         return EXIT_FAILED
     cleanup_pass(prefix=prefix, engines=engines, ssm=aws.ssm, ecs=aws.ecs, ddb=aws.ddb, clock=clock, out=out)
     return EXIT_OK
