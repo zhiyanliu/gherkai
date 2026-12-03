@@ -40,6 +40,7 @@ from gherkai_core.model import (
     RunMeta,
     RunResult,
     RunState,
+    RunStateRead,
     Status,
 )
 from gherkai_core.run_status import CommitOutcome, RunEnding
@@ -242,7 +243,23 @@ class RunStore(Protocol):
         ...
 
     def load_run_meta(self, run_id: str) -> RunMeta | None: ...
-    def load_run_state(self, run_id: str) -> RunState | None: ...
+
+    # —— 读运行态的两种读法：同一条记录读一次，判据不同 ——
+    def load_run_state(self, run_id: str) -> RunState | None:
+        """读回完整的运行态，按本格式解析整份记录，已结束的 run 也一样。要显示或用到整份运行态的调用方用它（`status`、`explain`、
+        推进与执行的一方、组装 run 的结果与报告）。不存在返回 None；读到了内容而解析不了即抛出（`serialize.UNREADABLE_RECORD_ERRORS`
+        的口径），读取本身的失败照常抛出。"""
+        ...
+
+    def load_run_state_unless_finished(self, run_id: str) -> RunStateRead | None:
+        """读一次运行态：先按公共部分读 run 级状态，已是终态即已结束、不解析其余部分；未结束的才按本格式完整解析，与 `load_run_state`
+        同一处解析（判据在 `serialize.run_state_read`，结果的三种形态见 `RunStateRead`）。只对未结束的 run 动作的调用方用它：给出 run 标识
+        的处置（`settle.settle_run`）按它判断已结束、读不出与往下判定（ADR 0054 决策六末条、决策八「处置的次序」：run 是否结束只看 run 级
+        状态，已是终态的不算读不出）。内容解析不了不抛出，以结果表示；不存在返回 None；读取本身的失败照常抛出。
+
+        与 `load_run_state` 的分别：run 级状态已是终态而其余部分解析不了的记录，这里读作已结束，`load_run_state` 抛出；要显示完整运行态
+        的调用方因而照旧按读不出说明。"""
+        ...
     # —— 提交记录的头（ADR 0037 决策 7）：run 记录格式版本、写出版本与运行期限，一次读出（`DefinitionHeader`）。status / explain 在读
     #    任何别的东西之前先核记录格式版本，不带 --wait 的 status 再用期限给期限提示（ADR 0041 决策七「人读形态」）。不读整份 definition
     #    （云端整读另要取产物桶里的 jobs 对象，多一次 S3 请求与一份权限）。run 不存在返回 None；缺记录格式版本读作 0（1.5 之前写出、

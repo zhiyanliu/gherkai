@@ -76,11 +76,12 @@
   照常返回，这个 job 停在 running、由处置结束（日志给出带这个 run 的标识、`--backend local` 与报告目录的 `settle-runs` 整条命令：启动器构造时收下 run 标识与报告目录，命令经
   `compose.settle_runs_command` 拼出，可以记为已结束的时刻经 `settle.overdue_phrase`）
 - `settle.py` —— run 处置的判定与动作（ADR 0054 决策六到八），等待中的 `status --wait`、`settle-runs` 与云端的后端到期结束（推进 Lambda 在期限加 300 秒那一次定时触发里做的处置）三方都调它：`settle_run`
-  按决策八「处置的次序」做一次处置（读一次提交记录，记录格式版本与本机不同的即 `other_version`；读运行态，读不出、已结束即给出结果；本机经
+  按决策八「处置的次序」做一次处置（读一次提交记录，记录格式版本与本机不同的即 `other_version`；经 `RunStore.load_run_state_unless_finished`
+  读一次运行态，先按公共部分读出的 run 级状态判断，已是终态即 `already_finished`、不解析其余部分，读不出即 `unreadable`；本机经
   `LocalRunStore.probe_run_dir` 打开 run 目录、做边界检查、不阻塞地试拿；`decide` 由锁与期限取 reason，墙钟读一次、结束时刻共用这个读数；
   结束写；写成之后经 core 的 `reconcile.generate_report_from_record` 按被处置的 run 标识生成报告；锁持有到报告生成之后），结果是
   `SettleResult`（`outcome`、`reason` 与判定用到的结构化字段，报告是否生成与没有生成的原因 `ReportNotWritten` 的类别与说明分开）。这个名字下
-  已没有 run 抛 `RunGone`，读写本身的失败包成 `RecordAccessFailed`（带结构化的类别、「jobs 对象取不到」与「写成与否不确定」两项事实，后者只看失败是不是出在结束写这一步、不分类别与后端，归类只在 `record_access_failure` 一处，入口按类别选说明；读提交记录本身失败时照常读运行态，已结束即 `already_finished`），结束写写不成时重读一次分出已结束与已不在（`_end`；响应丢失、SDK 重发被条件挡下的同样按已结束给出、不生成报告，与推进器一侧同一口径），生成报告的失败隔离在处置之内、不记日志。处置目标（`SettleTarget`）按后端装配：
+  已没有 run 抛 `RunGone`，读写本身的失败包成 `RecordAccessFailed`（带结构化的类别、「jobs 对象取不到」与「写成与否不确定」两项事实，后者只看失败是不是出在结束写这一步、不分类别与后端，归类只在 `record_access_failure` 一处，入口按类别选说明；读提交记录本身失败时照常读运行态，已结束（同样按 run 级状态）即 `already_finished`），结束写写不成时重读一次分出已结束与已不在（`_end`；响应丢失、SDK 重发被条件挡下的同样按已结束给出、不生成报告，与推进器一侧同一口径），生成报告的失败隔离在处置之内、不记日志。处置目标（`SettleTarget`）按后端装配：
   `local_target` 是本机的（`run_dirs` 为本机 run 目录的专属入口），`cloud_target` 是云端的（经 `compose.build_cloud_stores`，RunStore 带 jobs
   对象的存取，判定与报告存储在产物桶的报告前缀下，`run_dirs` 为 None），推进 Lambda 的后端到期结束与命令行一侧的云端处置共用它；`listing=True` 时装配先过索引就绪检查、能列举。不给 run 标识时要处置哪些 run 由 `unfinished_run_ids`
   给出（范围按列举项读回的 run 级状态定：未结束的与 run 级状态读不出的在其中，已是终态的不在；按 run 标识降序；云端索引滞后时列出、读回已结束的不列）；逐个处置与逐个清理暂存目录的循环在 cli 的 `settle-runs` 里，不在本模块（ADR 0016

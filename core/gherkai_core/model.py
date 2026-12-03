@@ -770,3 +770,40 @@ class RunListing:
     detached: bool | None
     header: tuple[int, str | None] | None
     deadline_at: datetime | None
+
+
+@dataclass(frozen=True)
+class RunStateRead:
+    """先按 run 级状态判断是否已结束的一次读运行态（`RunStore.load_run_state_unless_finished` 的返回）。判据在
+    `serialize.run_state_read` 一处，两个 run store 共用。三种结果由结构化字段分出，判断不看任何说明文字：
+
+    - **已结束**（`finished` 为真）：`status` 是公共部分读出的终态；其余部分不解析，`state` 与 `error` 都为 None（run 是否结束只看
+      run 级状态，ADR 0054 决策六末条）。
+    - **未结束且读得出**：`status` 是 pending 或 running，`state` 是按本格式完整解析的运行态（与 `load_run_state` 同一处解析）。
+    - **读不出**（`unreadable` 为真）：`state` 为 None，`error` 是解析的原异常（`serialize.UNREADABLE_RECORD_ERRORS` 的口径）；
+      `status` 在公共部分读得出、run 未结束而其余部分解析不了时是那个状态，公共部分读不出时为 None。
+    """
+
+    status: Status | None
+    state: RunState | None = None
+    error: Exception | None = None
+
+    def __post_init__(self) -> None:
+        # 参数形态的校验：三种结果各自的字段组合，不参与任何判定
+        if self.finished:
+            shaped = self.state is None and self.error is None
+        elif self.error is not None:
+            shaped = self.state is None
+        else:
+            shaped = self.status is not None and self.state is not None
+        if not shaped:
+            raise ValueError(f"运行态的读取结果字段不相符：status={self.status}, state={'有' if self.state is not None else '无'}, "
+                             f"error={self.error!r}")
+
+    @property
+    def finished(self) -> bool:
+        return self.status in TERMINAL_STATUSES
+
+    @property
+    def unreadable(self) -> bool:
+        return self.error is not None

@@ -48,7 +48,16 @@ from datetime import datetime
 from gherkai_core.adapters._boto import require_boto3
 from gherkai_core.adapters.run_store.jobs_object import S3JobsObjects
 from gherkai_core.errors import DefinitionContractError, RunAlreadyExists, RunCreationUncertain, UnsupportedDefinitionSchema
-from gherkai_core.model import TERMINAL_STATUSES, DefinitionHeader, JobState, RunListing, RunMeta, RunState, Status
+from gherkai_core.model import (
+    TERMINAL_STATUSES,
+    DefinitionHeader,
+    JobState,
+    RunListing,
+    RunMeta,
+    RunState,
+    RunStateRead,
+    Status,
+)
 from gherkai_core.run_deadline import deadline_from_iso
 from gherkai_core.run_status import CommitOutcome, RunEnding, check_new_run, check_running_write, commit_applied, ending_applied
 from gherkai_core.serialize import (
@@ -67,6 +76,7 @@ from gherkai_core.serialize import (
     listing_row,
     run_meta_from_dict,
     run_meta_to_dict,
+    run_state_read,
     state_integer,
     write_seq_of,
 )
@@ -277,7 +287,7 @@ def _state_scalars(state: RunState) -> dict:
 
 
 def _run_state_from_item(item: dict) -> RunState:
-    """STATE item → RunState（jobs 原生 Map → dict[scope_id, JobState]）。`load_run_state` 与列举共用这一处，解析点只有一个。jobs 是
+    """STATE item → RunState（jobs 原生 Map → dict[scope_id, JobState]）。读运行态的两种读法与列举共用这一处，解析点只有一个。jobs 是
     判定轴上的属性、恒写：缺这个属性读不出（KeyError），不读成空（读成空会让结束写把这个 run 记成 passed，ADR 0037 决策 7「读的一方」）。"""
     jobs = {
         sid: _job_state_from_item(sid, m)
@@ -959,6 +969,14 @@ class DynamoDBRunStore:
         if item is None:
             return None
         return _run_state_from_item(item)
+
+    def load_run_state_unless_finished(self, run_id: str) -> RunStateRead | None:
+        """强一致读一次 STATE，先按公共部分判断是否已结束（语义见 RunStore port，判据在 `serialize.run_state_read`，完整解析与
+        `load_run_state` 同一处）。不存在返回 None；读取本身的错误原样抛出。"""
+        item = self._read_state_item(run_id)
+        if item is None:
+            return None
+        return run_state_read(item, cloud=True, parse=_run_state_from_item)
 
     def read_state_common(self, run_id: str) -> StateCommonPart | None:
         """强一致读 STATE，先只按运行态的公共部分解读（云端后端各入口共用的闸的第一步，ADR 0054 决策九「落实时，后端各入口先过同一道

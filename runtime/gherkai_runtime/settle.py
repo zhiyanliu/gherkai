@@ -3,17 +3,17 @@
 `local_target`，云端是 `cloud_target`。
 
 - **一次处置**（`settle_run`）按 ADR 0054 决策八「处置的次序」依次做：读一次提交记录（run 记录格式版本与本机不同即给出
-  `other_version`；读得出的记下期限，读不出的即期限读不出）；读运行态，不碰锁（读不出、已结束即给出结果）；本机以只读方式打开 run
-  目录、对这次打开做边界检查、不阻塞地试拿（`LocalRunDirs.probe_run_dir`）；判定（`decide`），取一次墙钟，结束时刻用同一个读数；结束写；
-  写成之后生成报告；最后关闭描述符，锁随之放开，所以锁持有到报告生成之后。云端没有打开、边界检查与试拿三步（`SettleTarget.run_dirs`
-  为 None）。
+  `other_version`；读得出的记下期限，读不出的即期限读不出）；读一次运行态，不碰锁（`RunStore.load_run_state_unless_finished`：先按
+  公共部分读出的 run 级状态判断，已是终态即已结束、不解析其余部分；读不出即给出结果）；本机以只读方式打开 run 目录、对这次打开做边界
+  检查、不阻塞地试拿（`LocalRunDirs.probe_run_dir`）；判定（`decide`），取一次墙钟，结束时刻用同一个读数；结束写；写成之后生成报告；
+  最后关闭描述符，锁随之放开，所以锁持有到报告生成之后。云端没有打开、边界检查与试拿三步（`SettleTarget.run_dirs` 为 None）。
 - **只有结束写改记录**：它自带 run 未结束的条件，前面各步之间别的一方插进来的变化都由它裁定，不在锁内重读运行态（ADR 0054「被拒
   方案」）；`dry_run` 只判定、不写，拿到的锁随即放开。
 - **「不存在」即这个名字下已没有 run**（`RunGone`）：读运行态读到不存在，或之后打开 run 目录、结束写时这个名字下已没有目录或文件。
 - **读写记录失败**（`RecordAccessFailed`）：读写本身的错误（本机的 OSError；云端的 AWS 错误、写入竞争的重读次数用尽、取 jobs 对象
   失败、列举没有读完）不是一种 reason，包成这一种带结构化类别的失败交给调用方（ADR 0054 决策三「结果的判读」、决策八「读写记录失败的
   类别」）。归类只在 `record_access_failure` 一处，两个入口与后端到期结束按类别选说明、不解析文字。读提交记录本身失败只在要处置时作数：
-  照常读运行态，run 已结束即 `already_finished`（`settle_run`）。
+  照常读运行态，run 已结束（同样按 run 级状态）即 `already_finished`（`settle_run`）。
 - **报告**：写成的一方按被处置的那个 run 标识生成（`reconcile.generate_report_from_record`，复制出来的 run 目录里它与提交记录里的
   标识不同，ADR 0054 决策七「报告」）；提交记录读不出的 run 没有报告。生成的失败隔离在这里，结果里带「报告是否生成」与没有生成的原因
   （类别与说明分开），不记日志：命令行一侧的两个入口在使用者的终端上说明、不把回溯打到终端（ADR 0039），后端到期结束把类别记进
@@ -37,7 +37,7 @@ from typing import Protocol
 
 from gherkai_core.adapters.run_store import run_dir
 from gherkai_core.errors import NamedDetailMissing, UnsupportedDefinitionSchema
-from gherkai_core.model import TERMINAL_STATUSES, RunMeta, Status
+from gherkai_core.model import TERMINAL_STATUSES, RunMeta, RunStateRead, Status
 from gherkai_core.ports import ReportStore, ResultStore, RunStore
 from gherkai_core.reconcile import generate_report_from_record
 from gherkai_core import run_deadline
@@ -60,8 +60,8 @@ class Reason(str, Enum):
     次序即定义的次序。"""
 
     OTHER_VERSION = "other_version"                     # 提交记录由别的格式写出（记录格式版本与本机不同）：本机的 gherkai 不处置它
-    UNREADABLE = "unreadable"                           # 运行态读不出（内容解析不了）：无从做条件写
-    ALREADY_FINISHED = "already_finished"               # 已结束，含结束写被别处抢先
+    UNREADABLE = "unreadable"                           # 运行态读不出（读运行态时公共部分读不出或未结束而其余部分解析不了，或结束写读到的解析不了）：无从做条件写
+    ALREADY_FINISHED = "already_finished"               # 已结束（run 级状态已是终态），含结束写被别处抢先
     UNSUPPORTED_FILESYSTEM = "unsupported_filesystem"   # run 目录不过边界检查：没有试拿
     ADVANCER_EXITED = "advancer_exited"                 # 锁拿到了：管它的进程已不在
     PAST_DEADLINE = "past_deadline"                     # 已过运行期限加 300 秒
@@ -300,7 +300,7 @@ class SettleResult:
     - `definition`：读提交记录的结果；`deadline` 在它为 READABLE 时是期限，否则为 None（期限读不出）；`definition_error` 是
       OTHER_VERSION（`UnsupportedDefinitionSchema`，带 found、supported、cli_version）与 MALFORMED 时读端的原异常，ACCESS_FAILED
       时是那次读写记录失败（`RecordAccessFailed`）。
-    - `state_error`：UNREADABLE 时解析运行态的原异常。
+    - `state_error`：UNREADABLE 时解析运行态的原异常（读运行态那一步的 `RunStateRead.error`，或结束写读到的）。
     - `boundary`：打开 run 目录之后对这次打开的边界检查（本机、走到这一步时）；UNSUPPORTED_FILESYSTEM 时据它说明文件系统类型或判断不了的原因。
     - `lock`、`lock_error`：试拿的结果与锁不可用时的原错误（本机、边界检查通过时）。
     - `report_written`：只在 SETTLED 时有值，报告是否生成；没有生成时 `report_missing` 带原因。
@@ -381,17 +381,11 @@ def settle_run(target: SettleTarget, run_id: str, *, clock: Callable[[], datetim
     deadline = None if meta is None else deadline_of(meta)
     read = {"definition": definition, "deadline": deadline, "definition_error": definition_error}
 
-    try:
-        state = target.run_store.load_run_state(run_id)
-    except Exception as e:
-        _wrapped(e, run_id=run_id)
-        if isinstance(e, UNREADABLE_RECORD_ERRORS):
-            return SettleResult(run_id, Outcome.SKIPPED, Reason.UNREADABLE, state_error=e, **read)
-        raise
-    if state is None:
-        raise RunGone(run_id)
-    if state.status in TERMINAL_STATUSES:
+    state = _read_state(target.run_store, run_id)
+    if state.finished:
         return SettleResult(run_id, Outcome.SKIPPED, Reason.ALREADY_FINISHED, **read)
+    if state.unreadable:
+        return SettleResult(run_id, Outcome.SKIPPED, Reason.UNREADABLE, state_error=state.error, **read)
 
     with ExitStack() as held:
         lock: run_dir.LockAttempt | None = None
@@ -423,20 +417,30 @@ def settle_run(target: SettleTarget, run_id: str, *, clock: Callable[[], datetim
                             report_written=missing is None, report_missing=missing)
 
 
-def _finished_despite(run_store: RunStore, run_id: str, failure: RecordAccessFailed) -> SettleResult:
-    """读提交记录本身失败之后照常读运行态（读的次序与读得出时相同）：run 已结束返回 ALREADY_FINISHED；这个名字下已没有 run 抛
-    `RunGone`；其余（未结束、运行态读不出、读运行态同样失败）抛这个失败：要处置时读不到运行定义即不处置，入口按读写记录失败说明（ADR
-    0054 决策六）。运行态读不出时不给 UNREADABLE：提交记录的头没有读到，分不出是不是别的格式写出的记录。读运行态时别的错误（装配错误
-    之类）原样抛出。"""
+def _read_state(run_store: RunStore, run_id: str) -> RunStateRead:
+    """处置读一次运行态（`RunStore.load_run_state_unless_finished`，ADR 0054 决策八「处置的次序」）：已结束、读不出与未结束而读得出由
+    结果的结构化字段分出（已结束只看 run 级状态，其余部分解析得了解析不了都一样）。这个名字下已没有 run 抛 `RunGone`；读取本身的失败抛
+    `RecordAccessFailed`；别的错误（装配错误之类）原样抛出。"""
     try:
-        state = run_store.load_run_state(run_id)
+        state = run_store.load_run_state_unless_finished(run_id)
     except Exception as e:
-        if record_access_failure(e) is None and not isinstance(e, UNREADABLE_RECORD_ERRORS):
-            raise
-        raise failure from failure.error
+        _wrapped(e, run_id=run_id)
+        raise
     if state is None:
         raise RunGone(run_id)
-    if state.status in TERMINAL_STATUSES:
+    return state
+
+
+def _finished_despite(run_store: RunStore, run_id: str, failure: RecordAccessFailed) -> SettleResult:
+    """读提交记录本身失败之后照常读运行态（读的次序与读法都与读得出时相同，`_read_state`）：run 已结束（按 run 级状态）返回
+    ALREADY_FINISHED；这个名字下已没有 run 抛 `RunGone`；其余（未结束、运行态读不出、读运行态同样失败）抛这个失败：要处置时读不到
+    运行定义即不处置，入口按读写记录失败说明（ADR 0054 决策六）。运行态读不出时不给 UNREADABLE：提交记录的头没有读到，分不出是不是
+    别的格式写出的记录。读运行态时别的错误（装配错误之类）原样抛出。"""
+    try:
+        state = _read_state(run_store, run_id)
+    except RecordAccessFailed:
+        raise failure from failure.error
+    if state.finished:
         return SettleResult(run_id, Outcome.SKIPPED, Reason.ALREADY_FINISHED, DefinitionRead.ACCESS_FAILED,
                             definition_error=failure)
     raise failure from failure.error

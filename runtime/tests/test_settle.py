@@ -16,6 +16,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -850,6 +851,141 @@ def test_the_runs_to_settle_are_scoped_by_the_run_status_on_both_backends(reques
     corrupt(ended_id, status="passed", job_status="queued")
     corrupt(stateless_id, status="paused")
     assert settle.unfinished_run_ids(target) == [stateless_id, open_id]
+    # 给出 run 标识时同一条判断（ADR 0054 决策八「处置的次序」）：不在范围里的那一条给出 already_finished，在范围里的读不出的给出 unreadable
+    given = {rid: settle.settle_run(target, rid, clock=_fixed_clock(), dry_run=True).reason for rid in (ended_id, stateless_id)}
+    assert given == {ended_id: Reason.ALREADY_FINISHED, stateless_id: Reason.UNREADABLE}
+
+
+# ---------- 给出 run 标识的处置读一次运行态，先按 run 级状态判断是否已结束（ADR 0054 决策六末条、决策八「处置的次序」）----------
+# 两个后端对同一组不合约定的样本：本机用真实的 run_state.json，云端用 moto 表里的 STATE 条目（状态分组照旧）。读运行态的次数本机由包在
+# run store 外面、记下调用的一层数，云端数的是表句柄上读 STATE 的 GetItem 请求。
+
+class _StateReads:
+    """包住一个 run store，记下按标识读运行态的调用（两种读法都记），其余照常交给它。"""
+
+    def __init__(self, inner) -> None:
+        self._inner, self.calls = inner, []
+
+    def __getattr__(self, name):
+        attr = getattr(self._inner, name)
+        if name not in ("load_run_state", "load_run_state_unless_finished"):
+            return attr
+
+        def call(*args, **kw):
+            self.calls.append(name)
+            return attr(*args, **kw)
+        return call
+
+
+# 对已有记录的改动：run 级状态之外的部分坏了（每项是 (本机的改法, 云端的改法)，作用于解析出的原始记录）
+_REST_DAMAGE = {
+    "job-status-unknown": (lambda d: d["jobs"][0].update(status="queued"), lambda d: d["jobs"]["a"].update(status="queued")),
+    "without-jobs": (lambda d: d.pop("jobs"), lambda d: d.pop("jobs")),
+    "jobs-not-a-container": (lambda d: d.update(jobs="坏了"), lambda d: d.update(jobs="坏了")),
+    "claim-count-not-an-integer": (lambda d: d.update(claim_count="many"), lambda d: d.update(claim_count="many")),
+}
+
+
+def _damaged_run(request, tmp_path, lock_holder, backend: str, damage: str, *, finished: bool):
+    """建一个两个 job 的 run（a 认领成 running），finished 为真时先以结束写结束它，再按 damage 改坏 run 级状态之外的部分。返回
+    (处置目标, 读运行态的计数, 取记录现状的函数)：计数是一个列表，每读一次运行态记一项。"""
+    if backend == "local":
+        root = tmp_path / "reports"
+        store = _make_run(root, lock_holder)
+        if finished:
+            assert store.end_run(_RID, RUN_ENDINGS["settle-past-deadline"], ended_at="t") is True
+        path = root / _RID / "run_state.json"
+        d = json.loads(path.read_text(encoding="utf-8"))
+        _REST_DAMAGE[damage][0](d)
+        path.write_text(json.dumps(d), encoding="utf-8")
+        local = settle.local_target(root)
+        counted = _StateReads(local.run_store)
+        dirs = _InterposedDirs(local.run_dirs)
+        return replace(local, run_store=counted, run_dirs=dirs), counted.calls, lambda: (_state_bytes(root), dirs.probed)
+    cloud = request.getfixturevalue("cloud")
+    cloud.run(_RID, deadline=_PAST)
+    if finished:
+        assert cloud.writer.end_run(_RID, RUN_ENDINGS["settle-past-deadline"], ended_at="t") is True
+    item = cloud.state_item(_RID)
+    _REST_DAMAGE[damage][1](item)
+    cloud.table.put_item(Item=item)
+    reads: list = []
+    real_get = cloud.table.get_item
+
+    def get_item(**kw):
+        if _is_state(kw):
+            reads.append(kw["Key"]["run_id"])
+        return real_get(**kw)
+
+    cloud.table.get_item = get_item
+    snapshot = lambda: real_get(Key={"run_id": _RID, "item_type": "STATE"}, ConsistentRead=True)["Item"]  # 不计入
+    return cloud.target(), reads, snapshot
+
+
+@pytest.mark.parametrize("backend", ["local", "cloud"])
+@pytest.mark.parametrize("damage", list(_REST_DAMAGE))
+def test_a_finished_run_whose_rest_cannot_be_parsed_is_already_finished_after_one_state_read(request, tmp_path,
+                                                                                             lock_holder, backend, damage):
+    """run 级状态已是终态、其余部分按本格式解析不了：给出 run 标识的处置给出 already_finished（带与不带 dry_run 都一样），不解析其余部分、
+    不打开 run 目录、不读墙钟、不写；每次处置只读一次运行态。"""
+    target, reads, snapshot = _damaged_run(request, tmp_path, lock_holder, backend, damage, finished=True)
+    before = snapshot()
+    for dry_run in (True, False):
+        reads.clear()
+        r = settle.settle_run(target, _RID, clock=_fixed_clock(), dry_run=dry_run)
+        assert (r.outcome, r.reason, r.state_error, r.report_written) == (_SKIPPED, Reason.ALREADY_FINISHED, None, None)
+        assert len(reads) == 1, reads
+    assert snapshot() == before
+
+
+@pytest.mark.parametrize("backend", ["local", "cloud"])
+@pytest.mark.parametrize("damage", ["job-status-unknown", "claim-count-not-an-integer"])
+def test_an_unfinished_run_whose_rest_cannot_be_parsed_stays_unreadable_after_one_state_read(request, tmp_path, lock_holder,
+                                                                                            backend, damage):
+    """run 未结束而其余部分解析不了（公共部分读不出的 job 状态，与公共部分读得出、按本格式读不出的认领计数）：照旧给出 unreadable，
+    原异常与读完整运行态时抛出的相同；不打开 run 目录、不写，只读一次运行态。"""
+    target, reads, snapshot = _damaged_run(request, tmp_path, lock_holder, backend, damage, finished=False)
+    before = snapshot()
+    r = settle.settle_run(target, _RID, clock=_fixed_clock(), dry_run=False)
+    assert (r.outcome, r.reason) == (_SKIPPED, Reason.UNREADABLE) and len(reads) == 1
+    with pytest.raises(type(r.state_error), match=re.escape(str(r.state_error))):
+        target.run_store.load_run_state(_RID)
+    assert snapshot() == before
+
+
+def _definition_unreadable(request, tmp_path, backend: str):
+    """让提交记录读不了（读取本身失败）：本机把 run_meta.json 的读权限去掉，云端删去 jobs 对象。返回恢复的函数。"""
+    if backend == "local":
+        meta_file = tmp_path / "reports" / _RID / "run_meta.json"
+        meta_file.chmod(0o000)
+        return lambda: meta_file.chmod(0o644)
+    cloud = request.getfixturevalue("cloud")
+    cloud.s3.delete_object(Bucket="gherkai-artifacts", Key=cloud.jobs_key(_RID))
+    return lambda: None
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root 不受文件权限限制")
+@pytest.mark.parametrize("backend", ["local", "cloud"])
+@pytest.mark.parametrize("finished", [True, False], ids=["finished", "unfinished"])
+def test_a_definition_read_failure_then_a_damaged_state_is_decided_by_the_run_status(request, tmp_path, lock_holder, backend,
+                                                                                    finished):
+    """读提交记录本身失败之后照常读运行态（ADR 0054 决策八「处置的次序」）：run 级状态已是终态而其余部分解析不了的给出 already_finished
+    （definition 为 ACCESS_FAILED），未结束而读不出的抛读提交记录的那个失败；都只读一次运行态、不写。"""
+    target, reads, snapshot = _damaged_run(request, tmp_path, lock_holder, backend, "job-status-unknown", finished=finished)
+    before = snapshot()
+    restore = _definition_unreadable(request, tmp_path, backend)
+    try:
+        if finished:
+            r = settle.settle_run(target, _RID, clock=_fixed_clock(), dry_run=False)
+            assert (r.outcome, r.reason, r.definition) == (_SKIPPED, Reason.ALREADY_FINISHED, DefinitionRead.ACCESS_FAILED)
+            assert isinstance(r.definition_error, settle.RecordAccessFailed)
+        else:
+            with pytest.raises(settle.RecordAccessFailed) as raised:
+                settle.settle_run(target, _RID, clock=_fixed_clock(), dry_run=False)
+            assert raised.value.category is RecordFailure.CREDENTIALS and raised.value.write_uncertain is False
+    finally:
+        restore()
+    assert len(reads) == 1 and snapshot() == before
 
 
 def test_a_listing_that_cannot_be_read_in_full_is_a_record_failure():

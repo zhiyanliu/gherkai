@@ -44,6 +44,7 @@ from gherkai_core.model import (
     RunMeta,
     RunResult,
     RunState,
+    RunStateRead,
     Scenario,
     SessionRecord,
     Status,
@@ -755,6 +756,31 @@ def listed_status(raw, *, cloud: bool) -> Status | None:
         return common_run_status(raw, cloud=cloud)
     except CommonPartUnreadable:
         return None
+
+
+def run_state_read(raw, *, cloud: bool, parse: Callable[[dict], RunState]) -> RunStateRead:
+    """按标识读运行态、先按 run 级状态判断是否已结束的那一种读法（`RunStore.load_run_state_unless_finished`，结果的三种形态见
+    `RunStateRead`）。两个 run store 都经这一处，adapter 不各写一份。`raw` 同 `common_run_status`；`parse` 是这个 run store 的
+    `load_run_state` 用的那一处完整解析。
+
+    先按公共部分读 run 级状态（`common_run_status`）：已是终态即已结束，不解析其余部分（ADR 0054 决策六末条）。未结束、或公共部分读不出
+    的，再按本格式完整解析（`parse`）：两者都读得出即读得出，否则读不出。读不出的原异常先取完整解析的那一个，它与 `load_run_state` 对
+    同一条记录抛出的相同，处置的说明与显示完整运行态的命令（不带 `--wait` 的 `status`、`explain`）对这条记录说的一样（ADR 0054 决策八
+    「等待中的 status --wait」：运行态读不出时的说明与不带 `--wait` 的 `status` 相同）；完整解析得了而公共部分读不出时取公共部分的那一个。"""
+    try:
+        status: Status | None = common_run_status(raw, cloud=cloud)
+        common_error: CommonPartUnreadable | None = None
+    except CommonPartUnreadable as exc:
+        status, common_error = None, exc
+    if status is not None and status.value not in UNFINISHED_STATUS_VALUES:
+        return RunStateRead(status=status)
+    try:
+        state = parse(raw)
+    except UNREADABLE_RECORD_ERRORS as exc:
+        return RunStateRead(status=status, error=exc)
+    if common_error is not None:
+        return RunStateRead(status=None, error=common_error)
+    return RunStateRead(status=status, state=state)
 
 
 def _require_listing_fields(state: RunState) -> RunState:

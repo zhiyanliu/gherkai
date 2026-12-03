@@ -851,6 +851,102 @@ def test_cloud_status_with_and_without_wait_and_explain_say_the_same_thing_about
     assert cloud.item(R5) == before and cloud.lam.calls == []
 
 
+# 对已结束的 run 的 STATE 条目的改动：run 级状态之外的部分坏了
+_REST_DAMAGE = {
+    "job-status-unknown": lambda item: item["jobs"]["a"].update(status="queued"),
+    "without-jobs": lambda item: item.pop("jobs"),
+    "claim-count-not-an-integer": lambda item: item.update(claim_count="many"),
+}
+
+
+def _finished_with_a_damaged_rest(cloud, damage: str) -> None:
+    """R5 按期限结束（aborted）之后，按 damage 改坏 STATE 里 run 级状态之外的部分；状态分组改回 live，不给 run 标识时经 live 分组列举
+    找得到它、读回的是终态（不合约定的记录，状态分组与状态不符）。"""
+    cloud.run(R5, PAST)
+    assert cloud.writer.end_run(R5, RUN_ENDINGS["settle-past-deadline"], ended_at="t") is True
+    item = cloud.item(R5)
+    _REST_DAMAGE[damage](item)
+    cloud.table.put_item(Item={**item, "status_group": "live"})
+
+
+def _count_state_reads(monkeypatch) -> list:
+    """组合根造的 runs 表句柄：记下每一次读 STATE 的 GetItem（记 run 标识），请求照常交给 moto。"""
+    real_table = compose._make_ddb_table
+    reads: list = []
+
+    def make(name, *, region, profile):
+        table = real_table(name, region=region, profile=profile)
+        real_get = table.get_item
+
+        def get_item(**kw):
+            if kw["Key"]["item_type"] == "STATE":
+                reads.append(kw["Key"]["run_id"])
+            return real_get(**kw)
+
+        table.get_item = get_item
+        return table
+
+    monkeypatch.setattr(compose, "_make_ddb_table", make)
+    return reads
+
+
+@pytest.mark.parametrize("damage", list(_REST_DAMAGE))
+def test_cloud_settle_runs_given_a_finished_run_whose_rest_cannot_be_parsed_skips_it_as_already_finished(damage, cloud, capsys,
+                                                                                                         monkeypatch):
+    """run 级状态已是终态、其余部分解析不了（ADR 0054 决策六末条）：给出 run 标识时跳过、原因是已结束，人读、--json 与 --dry-run 都一样，
+    不说记录读不出；这次处置只读一次 STATE。不给 run 标识时经 live 分组列举到它、读回的是终态，不在处置范围里，同一条判断。不比对报告
+    前缀，记录不变。"""
+    _finished_with_a_damaged_rest(cloud, damage)
+    before = cloud.item(R5)
+    reads = _count_state_reads(monkeypatch)
+    for flags in ([], ["--dry-run"]):
+        reads.clear()
+        rc, out, err = _main(capsys, "settle-runs", R5, *CLOUD, *flags)
+        line = next(ln for ln in out.splitlines() if R5 in ln)
+        assert (rc, err) == (0, "") and [c.strip() for c in line.split("│")[1:-1]] == [R5, "跳过", "已结束"]
+        assert reads == [R5]
+    for flags in (["--json"], ["--dry-run", "--json"]):
+        rc, out, err = _main(capsys, "settle-runs", R5, *CLOUD, *flags)
+        assert (rc, err) == (0, "")
+        assert json.loads(out)["runs"] == [{"run_id": R5, "outcome": "skipped", "reason": "already_finished"}]
+    rc, out, err = _main(capsys, "settle-runs", *CLOUD, "--json")
+    assert (rc, err) == (0, "") and json.loads(out)["runs"] == []
+    assert cloud.item(R5) == before and cloud.lam.calls == []
+
+
+@pytest.mark.parametrize("machine", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize("damage", list(_REST_DAMAGE))
+def test_cloud_status_wait_on_a_finished_run_whose_rest_cannot_be_parsed_shows_it_like_status(damage, machine, cloud, capsys,
+                                                                                             monkeypatch):
+    """run 级状态已是终态、其余部分解析不了：等待中的 status --wait 的处置给出已结束（不等待、不比对报告前缀、不说本命令处置了它），随后照
+    不带 --wait 的 status 的规则显示（ADR 0054 决策八「等待中的 status --wait」）：完整的运行态读不出，退出码、标准输出与标准错误都与不带
+    --wait 的 status 相同，explain 同一句，不打回溯；记录不变。"""
+    _finished_with_a_damaged_rest(cloud, damage)
+    before = cloud.item(R5)
+    monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("已结束的 run 不等待"))
+    real_settle, reasons = settle.settle_run, []
+
+    def settle_run(*args, **kw):
+        r = real_settle(*args, **kw)
+        reasons.append(r.reason)
+        return r
+
+    monkeypatch.setattr(settle, "settle_run", settle_run)
+    reads = _count_state_reads(monkeypatch)
+    json_flag = ["--json"] if machine else []
+    waited = _main(capsys, "status", R5, *CLOUD, "--wait", *json_flag)
+    assert reasons == [settle.Reason.ALREADY_FINISHED]
+    assert reads == [R5, R5]  # 处置读一次，显示读一次
+    assert waited == _main(capsys, "status", R5, *CLOUD, *json_flag)
+    rc, out, err = waited
+    assert (rc, out) == (2, "") and "Traceback" not in err
+    [line] = err.splitlines()
+    assert line.startswith(f"run {R5} 的运行状态记录读不出（") and line.endswith(
+        f"本命令不能显示它：settle-runs 与 status --wait 不改动这条记录，请部署方核对运行状态表 {TABLE} 里这个 run 的记录。")
+    assert _main(capsys, "explain", R5, *CLOUD) == (2, "", err)
+    assert cloud.item(R5) == before and cloud.lam.calls == []
+
+
 def test_cloud_status_wait_jobs_object_that_cannot_be_fetched_is_a_record_failure(cloud, capsys, monkeypatch):
     """处置时取不到 jobs 对象：按读写记录失败以 2 结束，说明本命令没有把它记为已结束，凭证与权限那一句之后补半句；不改动记录。键已被删去
     （有列举权限时得到「键不存在」）与得到拒绝访问（没有列举权限时缺键得到的就是它）给出同一句，不随部署方授没授列举权限而变。"""

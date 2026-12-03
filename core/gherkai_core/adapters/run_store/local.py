@@ -20,7 +20,7 @@
 **建 run 之后的各写入口在同一把 fcntl 短锁内完成读改写**（ADR 0030 决定三、ADR 0054 决策五）：update_job_state、try_claim_job、
 project_state、commit_job_states、end_run 互斥，跨进程与进程内多线程都成立；同一个 run 的各写入方（推进器，即前台执行者或后台推进
 进程，与处置方）不靠调用方串行。短锁的锁文件 `.runstate.lock` 在第一次读改写时建出。它与生命期锁是两个对象（目录里的一个
-文件、目录本身），互不阻挡。读面（load_run_state、list_runs、`status`）不持锁，靠原子写看到完整文件。
+文件、目录本身），互不阻挡。读面（读运行态的两种读法、list_runs、`status`）不持锁，靠原子写看到完整文件。
 
 **读到「不存在」即这个 run 不存在**（ADR 0030 决定四「local 读到『不存在』即这个 run 不存在」条）：读运行定义、版本头与运行态的
 各入口直接打开文件，打开得到的「不存在」（FileNotFoundError、NotADirectoryError）读作 None；写入口打开短锁的锁文件时得到「不存在」，
@@ -60,7 +60,16 @@ from typing import IO
 from gherkai_core.adapters._atomic import atomic_write_json, hit_vanished_dir
 from gherkai_core.adapters.run_store import run_dir
 from gherkai_core.errors import DefinitionContractError
-from gherkai_core.model import TERMINAL_STATUSES, DefinitionHeader, JobState, RunListing, RunMeta, RunState, Status
+from gherkai_core.model import (
+    TERMINAL_STATUSES,
+    DefinitionHeader,
+    JobState,
+    RunListing,
+    RunMeta,
+    RunState,
+    RunStateRead,
+    Status,
+)
 from gherkai_core.run_status import (
     CommitOutcome,
     RunEnding,
@@ -83,6 +92,7 @@ from gherkai_core.serialize import (
     run_meta_from_dict,
     run_meta_to_dict,
     run_state_from_dict,
+    run_state_read,
     run_state_to_dict,
 )
 
@@ -323,6 +333,19 @@ class LocalRunStore:
         path = self._state_path(run_id)
         raw = None if path is None else self._read_raw(path)
         return None if raw is None else run_state_from_dict(raw)
+
+    def load_run_state_unless_finished(self, run_id: str) -> RunStateRead | None:
+        """读一次 run_state.json，先按公共部分判断是否已结束（语义见 RunStore port，判据在 `serialize.run_state_read`，完整解析与
+        `load_run_state` 同一处）。不存在（含标识不合名字规则）返回 None；编码不对、JSON 损坏是公共部分读不出，以结果表示；读取本身的
+        失败（OSError）照常抛出。"""
+        path = self._state_path(run_id)
+        if path is None:
+            return None
+        try:
+            raw = self._read_raw(path)
+        except UNREADABLE_RECORD_ERRORS as e:  # 编码不对、JSON 损坏：与 load_run_state 对同一份文件抛出的是同一个异常
+            return RunStateRead(status=None, error=e)
+        return None if raw is None else run_state_read(raw, cloud=False, parse=run_state_from_dict)
 
     def list_runs(self, statuses: Sequence[Status], *, limit: int | None) -> list[RunListing]:
         """列举（语义见 RunStore port；本机做法见 ADR 0041 决策七「本机实现」）：列报告落点下的子目录（目录名即 run_id），逐个读

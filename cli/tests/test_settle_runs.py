@@ -32,7 +32,7 @@ from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH, gherkai_release
 from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Status, Step
 from gherkai_core.run_status import run_status_of
-from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION, instant_to_iso
+from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION, UNREADABLE_RECORD_ERRORS, instant_to_iso
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose, handoff
 
@@ -360,6 +360,61 @@ def test_settle_runs_given_a_finished_run_skips_it_as_already_finished(tmp_path,
                                            "runs": [{"run_id": run_id, "outcome": "skipped", "reason": "already_finished"}]}
     rc, out, _ = _settle(capsys, run_id, "--report-dir", str(root))
     assert _row(out, run_id) == [run_id, "跳过", "已结束"] and STAGING_HEADER not in out  # 给了标识不清理暂存目录
+    assert _bytes(root, run_id) == before
+
+
+# 对已结束的 run 的运行态的改动：run 级状态之外的部分坏了（作用于解析出的 run_state.json）
+_REST_DAMAGE = {
+    "job-status-unknown": lambda d: d["jobs"][0].update(status="queued"),
+    "without-jobs": lambda d: d.pop("jobs"),
+    "claim-count-not-an-integer": lambda d: d.update(claim_count="many"),
+}
+
+
+def _finished_with_a_damaged_rest(root: Path, holders: list, damage: str) -> str:
+    """建一个已结束（failed）的 run，再按 damage 改坏它的运行态里 run 级状态之外的部分；返回 run 标识。"""
+    run_id = "20300101T000000Z-aaaaaa"
+    _create(root, run_id, holders, statuses=(Status.FAILED, Status.PASSED)).release()
+    path = root / run_id / "run_state.json"
+    d = json.loads(path.read_text(encoding="utf-8"))
+    _REST_DAMAGE[damage](d)
+    path.write_text(json.dumps(d), encoding="utf-8")
+    return run_id
+
+
+def _count_state_reads(monkeypatch) -> list:
+    """记下经 LocalRunStore 按标识读运行态的调用（两种读法都记、记下读法的名字），真实的读照常执行。"""
+    calls: list = []
+    for name in ("load_run_state", "load_run_state_unless_finished"):
+        real = getattr(LocalRunStore, name)
+
+        def spy(self, run_id, _real=real, _name=name):
+            calls.append(_name)
+            return _real(self, run_id)
+        monkeypatch.setattr(LocalRunStore, name, spy)
+    return calls
+
+
+@pytest.mark.parametrize("damage", list(_REST_DAMAGE))
+def test_settle_runs_given_a_finished_run_whose_rest_cannot_be_parsed_skips_it_as_already_finished(damage, tmp_path, capsys,
+                                                                                                   holders, monkeypatch):
+    """run 级状态已是终态、其余部分解析不了（ADR 0054 决策六末条）：给出 run 标识时跳过、原因是已结束，人读、--json 与 --dry-run 都一样，
+    不说记录读不出；这次处置只读一次运行态。不给 run 标识时它不在处置范围里，与给出时是同一条判断。记录字节不变。"""
+    root = tmp_path / "reports"
+    run_id = _finished_with_a_damaged_rest(root, holders, damage)
+    before = _bytes(root, run_id)
+    reads = _count_state_reads(monkeypatch)
+    for flags in ([], ["--dry-run"]):
+        reads.clear()
+        rc, out, err = _settle(capsys, run_id, "--report-dir", str(root), *flags)
+        assert (rc, err) == (0, "") and _row(out, run_id) == [run_id, "跳过", "已结束"]
+        assert reads == ["load_run_state_unless_finished"]
+    for flags in (["--json"], ["--dry-run", "--json"]):
+        rc, out, err = _settle(capsys, run_id, "--report-dir", str(root), *flags)
+        assert (rc, err) == (0, "")
+        assert json.loads(out)["runs"] == [{"run_id": run_id, "outcome": "skipped", "reason": "already_finished"}]
+    rc, out, err = _settle(capsys, "--report-dir", str(root), "--json")
+    assert (rc, err) == (0, "") and json.loads(out)["runs"] == []
     assert _bytes(root, run_id) == before
 
 
@@ -1318,6 +1373,50 @@ def test_status_wait_on_a_finished_run_neither_checks_the_filesystem_nor_tries_t
     monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("已结束的 run 不等待"))
     rc, out, err = _status(capsys, run_id, "--report-dir", str(root), "--wait")
     assert rc == 1 and out.splitlines()[0] == f"run {run_id}: failed" and "本命令已把" not in err
+
+
+@pytest.mark.parametrize("machine", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize("damage", list(_REST_DAMAGE))
+def test_status_wait_on_a_finished_run_whose_rest_cannot_be_parsed_shows_it_like_status(damage, machine, tmp_path, capsys,
+                                                                                       holders, monkeypatch):
+    """run 级状态已是终态、其余部分解析不了：等待中的 status --wait 的处置读一次运行态、给出已结束（不等待、不做边界检查、不说本命令处置了
+    它），随后照不带 --wait 的 status 的规则显示（ADR 0054 决策八「等待中的 status --wait」）。显示要完整的运行态、读不出，所以退出码、
+    标准输出与标准错误都与不带 --wait 的 status 相同：以 2 结束、运行态读不出的那一句，不打回溯；explain 同一句。记录字节不变。"""
+    from gherkai_runtime import settle
+
+    root = tmp_path / "reports"
+    run_id = _finished_with_a_damaged_rest(root, holders, damage)
+    before = _bytes(root, run_id)
+
+    def no_check(fd):
+        raise AssertionError("已结束的 run 不做边界检查")
+
+    monkeypatch.setattr(run_dir, "filesystem_type", no_check)
+    monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("已结束的 run 不等待"))
+    real_settle, reasons = settle.settle_run, []
+
+    def settle_run(*args, **kw):
+        r = real_settle(*args, **kw)
+        reasons.append(r.reason)
+        return r
+
+    monkeypatch.setattr(settle, "settle_run", settle_run)
+    reads = _count_state_reads(monkeypatch)
+    json_flag = ["--json"] if machine else []
+    waited = _status(capsys, run_id, "--report-dir", str(root), "--wait", *json_flag)
+    assert reasons == [settle.Reason.ALREADY_FINISHED]
+    assert reads == ["load_run_state_unless_finished", "load_run_state"]  # 处置读一次，显示读一次
+    assert waited == _status(capsys, run_id, "--report-dir", str(root), *json_flag)
+    with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
+        LocalRunStore(root).load_run_state(run_id)
+    sentence = (f"run {run_id} 的运行状态记录读不出（{raised.value}），本命令不能显示它：settle-runs 与 status --wait 不改动这个 run "
+                f"的记录，确认不需要之后可以手工移走 run 目录 {root.resolve() / run_id}。")
+    rc, out, err = waited
+    assert (rc, out) == (2, "") and err.splitlines() == [sentence]
+    rc = m.main(["explain", run_id, "--report-dir", str(root)])
+    cap = capsys.readouterr()
+    assert (rc, cap.out, cap.err.splitlines()) == (2, "", [sentence])
+    assert _bytes(root, run_id) == before
 
 
 def test_status_wait_refuses_a_run_dir_outside_the_supported_filesystems(tmp_path, capsys, holders, monkeypatch):
