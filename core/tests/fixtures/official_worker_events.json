@@ -9,6 +9,8 @@
     "拼上的输出格式说明），Midscene 的报告名以界面类型开头（桌面为 playwright，设备为 appium-webdriver）。",
     "每个 sequence 是一个 job 的事件流，job 给出它所属 job 的标识、目标与各 scenario 的 step 数。",
     "全部样本都应当被协议核对接受（ADR 0024「事件的读法」条「应当接受」的一方）。改 worker 的事件写法时同步这里。",
+    "执行前失败与会话预热失败那几条的说明由两个 worker 的测试核对等于实际结果（engines/novaact/tests/test_precheck.py 与",
+    "test_tunnel_warmup.py、engines/midscene/src/worker/precheck.test.mts），worker 改了这几句而这里没跟上时它们失败。",
     "样本只是样本，不承担覆盖 worker 走得到的全部分支：解析没有多核（worker 走得到的各种字段组合都收）由字段变异护栏里按字段表生成的",
     "合法取值组合守（cli/tests/test_event_field_mutations.py 的 test_every_combination_of_legal_field_values_is_accepted）。"
   ],
@@ -174,7 +176,7 @@
       "lines": [
         {
           "source": "engines/novaact/gherkai_worker_novaact/run_scope.py main（precheck_job 不通过）",
-          "line": "{\"type\": \"scope_done\", \"scopeId\": \"unknown\", \"status\": \"error\", \"errorType\": \"precheck_failed\", \"message\": \"这个 job 的格式版本是 3，这个 worker 认的是 2：命令行工具与 worker 的版本不一致，请把两者装成同一版本（云端用与命令行工具同版本的 worker 镜像）。\"}"
+          "line": "{\"type\": \"scope_done\", \"scopeId\": \"unknown\", \"status\": \"error\", \"errorType\": \"precheck_failed\", \"message\": \"交给这个 worker 的 job 是 worker 协议版本 3，这个 worker 是 2，没有执行这个 job。\"}"
         }
       ]
     },

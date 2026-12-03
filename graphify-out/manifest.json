@@ -828,9 +828,9 @@
     "semantic_hash": ""
   },
   "engines/midscene/src/lib/job-source.mts": {
-    "mtime": 1796277195.157779,
-    "seen": 1796277686.514878,
-    "ast_hash": "2686d8abee38d618d93dc3600b67df71",
+    "mtime": 1796321723.3259158,
+    "seen": 1796322310.3818161,
+    "ast_hash": "a9a9765fad2be7a2e77cc4d540eef92d",
     "semantic_hash": ""
   },
   "engines/midscene/src/resolve-hook.mts": {
@@ -864,9 +864,9 @@
     "semantic_hash": ""
   },
   "engines/midscene/src/worker/deterministic.mts": {
-    "mtime": 1794046589.3340037,
-    "seen": 1794647585.074649,
-    "ast_hash": "9272dedf422314bb532e68fa046ed46a",
+    "mtime": 1796321723.326207,
+    "seen": 1796322310.381821,
+    "ast_hash": "f38c3f53fd392faade0644b4616a717b",
     "semantic_hash": ""
   },
   "engines/midscene/src/worker/deterministic.steps.mts": {
@@ -876,9 +876,9 @@
     "semantic_hash": ""
   },
   "engines/midscene/src/worker/deterministic.test.mts": {
-    "mtime": 1794046676.601386,
-    "seen": 1794647585.07465,
-    "ast_hash": "015711958927a9ff831cc4fdf3194dbd",
+    "mtime": 1796321723.3265884,
+    "seen": 1796322310.3818219,
+    "ast_hash": "de62ffb5f1e3dc82428b5a268b761edc",
     "semantic_hash": ""
   },
   "engines/midscene/src/worker/event-sink.test.mts": {
@@ -894,15 +894,15 @@
     "semantic_hash": ""
   },
   "engines/midscene/src/worker/run-scope.mts": {
-    "mtime": 1796277195.1580875,
-    "seen": 1796277686.514891,
-    "ast_hash": "5802f3e00e30a7d9dfe57fe3ba20e1a7",
+    "mtime": 1796321723.3311331,
+    "seen": 1796322310.38183,
+    "ast_hash": "648a89cca1cc14fda1de100da36bc0fa",
     "semantic_hash": ""
   },
   "engines/midscene/src/worker/run-scope.test.mts": {
-    "mtime": 1796115924.033441,
-    "seen": 1796116690.6317818,
-    "ast_hash": "52c5fe70daf73121b5704628d6afac7c",
+    "mtime": 1796321723.331333,
+    "seen": 1796322310.381831,
+    "ast_hash": "ee3de11cd2dcce6b70e74bedd87dbffd",
     "semantic_hash": ""
   },
   "engines/midscene/src/worker/user-steps.mts": {
@@ -936,9 +936,9 @@
     "semantic_hash": ""
   },
   "engines/novaact/gherkai_worker_novaact/deterministic.py": {
-    "mtime": 1794046391.4999654,
-    "seen": 1794647585.07466,
-    "ast_hash": "6a1ac3a82ba4fd504f802ba21685ba66",
+    "mtime": 1796321723.331821,
+    "seen": 1796322310.381836,
+    "ast_hash": "7a1c8d5c9b020dd8d7db28c121e6c21c",
     "semantic_hash": ""
   },
   "engines/novaact/gherkai_worker_novaact/deterministic_steps.py": {
@@ -960,9 +960,9 @@
     "semantic_hash": ""
   },
   "engines/novaact/gherkai_worker_novaact/lib/constants.py": {
-    "mtime": 1793862885.3770661,
-    "seen": 1794647585.074662,
-    "ast_hash": "f062af409d5aa19dd4d14f10af9910fb",
+    "mtime": 1796321723.3319309,
+    "seen": 1796322310.381839,
+    "ast_hash": "63479e2acb60fe1b22662938c8fda257",
     "semantic_hash": ""
   },
   "engines/novaact/gherkai_worker_novaact/lib/event_sink.py": {
@@ -984,9 +984,9 @@
     "semantic_hash": ""
   },
   "engines/novaact/gherkai_worker_novaact/run_scope.py": {
-    "mtime": 1796277195.1584847,
-    "seen": 1796277686.514903,
-    "ast_hash": "a2d71f1dc2a0333561284cff458b00d6",
+    "mtime": 1796321723.3321416,
+    "seen": 1796322310.3818429,
+    "ast_hash": "4d0485c0b7eb0e49b765bf4b0cc272a9",
     "semantic_hash": ""
   },
   "engines/novaact/gherkai_worker_novaact/user_steps.py": {
@@ -1014,9 +1014,9 @@
     "semantic_hash": ""
   },
   "engines/novaact/tests/test_deterministic.py": {
-    "mtime": 1794046522.557552,
-    "seen": 1794647585.07467,
-    "ast_hash": "f6bd2bf9415257b660985ea9e1de2ade",
+    "mtime": 1796321723.3324182,
+    "seen": 1796322310.381849,
+    "ast_hash": "0234935407bad760e7bc8f48cc865601",
     "semantic_hash": ""
   },
   "engines/novaact/tests/test_event_sink.py": {
@@ -1260,15 +1260,15 @@
     "semantic_hash": ""
   },
   "engines/midscene/DEVELOPMENT.md": {
-    "mtime": 1795598082.8198733,
-    "seen": 1795602523.932064,
-    "ast_hash": "79cb43e8a0e1e650a36187433b8f6a21",
+    "mtime": 1796321723.32461,
+    "seen": 1796322310.3819609,
+    "ast_hash": "6cd88fced1e8b36bb19d0698aa8d59ec",
     "semantic_hash": ""
   },
   "engines/novaact/DEVELOPMENT.md": {
-    "mtime": 1796277195.158291,
-    "seen": 1796277686.515012,
-    "ast_hash": "4522ea4cfa810edcfa6a09e740ac4e4e",
+    "mtime": 1796321723.331662,
+    "seen": 1796322310.381962,
+    "ast_hash": "0bd93ef151817a02bc3cdaa2a635fec0",
     "semantic_hash": ""
   },
   "core/DEVELOPMENT.md": {
@@ -2268,9 +2268,9 @@
     "semantic_hash": ""
   },
   "engines/fixtures/navigation-address-cases.json": {
-    "mtime": 1794046493.0682626,
-    "seen": 1794647585.074621,
-    "ast_hash": "ec8a9fe1d6a3a5fa1743cad622973d9a",
+    "mtime": 1796321723.3238266,
+    "seen": 1796322310.381786,
+    "ast_hash": "f1db09b72b5a058a5ab3f71ded7c65d0",
     "semantic_hash": ""
   },
   "cli/tests/test_engines_matrix.py": {
@@ -2334,27 +2334,27 @@
     "semantic_hash": ""
   },
   "engines/midscene/src/lib/precheck.mts": {
-    "mtime": 1796277195.1578636,
-    "seen": 1796277686.514878,
-    "ast_hash": "5f7a2642bce1d32cf1952c95d4679d14",
+    "mtime": 1796321723.3260186,
+    "seen": 1796322310.381817,
+    "ast_hash": "5f7e70c75d994ccfe08f84af11748815",
     "semantic_hash": ""
   },
   "engines/midscene/src/worker/precheck.test.mts": {
-    "mtime": 1796277195.1580172,
-    "seen": 1796277686.51489,
-    "ast_hash": "34b3ce243689c96308c94aa679ca2349",
+    "mtime": 1796321723.3267057,
+    "seen": 1796322310.381829,
+    "ast_hash": "d19cb2afaa91785493605801b97243cf",
     "semantic_hash": ""
   },
   "engines/novaact/gherkai_worker_novaact/lib/precheck.py": {
-    "mtime": 1796277195.1583989,
-    "seen": 1796277686.514901,
-    "ast_hash": "52115b005836a008963f087dc7f8b68d",
+    "mtime": 1796321723.3320217,
+    "seen": 1796322310.381841,
+    "ast_hash": "62be3f27db07d1666ecdd5a5f605c2fc",
     "semantic_hash": ""
   },
   "engines/novaact/tests/test_precheck.py": {
-    "mtime": 1796277195.15871,
-    "seen": 1796277686.514913,
-    "ast_hash": "e6b643cdf182930f55294b0df3ff4c5d",
+    "mtime": 1796321723.3326128,
+    "seen": 1796322310.381854,
+    "ast_hash": "cee4f15e7f0495374dc4ad5ad9b2ed44",
     "semantic_hash": ""
   },
   "cli/gherkai_cli/config.py": {
@@ -2424,15 +2424,15 @@
     "semantic_hash": ""
   },
   "engines/fixtures/tunnel-warmup.json": {
-    "mtime": 1793866725.6708775,
-    "seen": 1794647585.074622,
-    "ast_hash": "9f24ffe52585d587a069ee1393a0b34a",
+    "mtime": 1796321723.3239708,
+    "seen": 1796322310.3817868,
+    "ast_hash": "f70d140a277dd397c47a32c510b93621",
     "semantic_hash": ""
   },
   "engines/midscene/src/lib/tunnel-warmup.mts": {
-    "mtime": 1794039418.7151177,
-    "seen": 1794647585.074646,
-    "ast_hash": "71d3559b22be91fb35cc86dc21a0fff2",
+    "mtime": 1796321723.3260953,
+    "seen": 1796322310.381818,
+    "ast_hash": "7e960d7dfaddb4b0ebefc11b3441194f",
     "semantic_hash": ""
   },
   "engines/novaact/gherkai_worker_novaact/lib/tunnel_warmup.py": {
@@ -2442,9 +2442,9 @@
     "semantic_hash": ""
   },
   "engines/novaact/tests/test_tunnel_warmup.py": {
-    "mtime": 1795597487.1992579,
-    "seen": 1795602523.9319758,
-    "ast_hash": "c4704f203f29d348dfb4ea9db14dde15",
+    "mtime": 1796321723.3329668,
+    "seen": 1796322310.381858,
+    "ast_hash": "0ee85cdb35bc5b8009ecf567357a9180",
     "semantic_hash": ""
   },
   "AGENTS.md": {
@@ -2508,15 +2508,15 @@
     "semantic_hash": ""
   },
   "engines/midscene/src/device/app.mts": {
-    "mtime": 1794042507.3680952,
-    "seen": 1794647585.074629,
-    "ast_hash": "7f057d5a5c3160800a73fcdbd40b9a08",
+    "mtime": 1796321723.3249838,
+    "seen": 1796322310.381797,
+    "ast_hash": "3293e5f569eb33e32bac0b5dd918f64c",
     "semantic_hash": ""
   },
   "engines/midscene/src/device/app.test.mts": {
-    "mtime": 1794037541.4112065,
-    "seen": 1794647585.0746298,
-    "ast_hash": "52ddca42c0af5dbd164ae90a51790a72",
+    "mtime": 1796321723.3254714,
+    "seen": 1796322310.381797,
+    "ast_hash": "9dc2b2722390602355763fe72971debf",
     "semantic_hash": ""
   },
   "engines/midscene/src/device/appium.mts": {
@@ -2604,15 +2604,15 @@
     "semantic_hash": ""
   },
   "engines/midscene/src/device/session-name.mts": {
-    "mtime": 1793864037.9117703,
-    "seen": 1794647585.0746372,
-    "ast_hash": "ff454e465201869c010c47ed6e59d9d7",
+    "mtime": 1796321723.3256035,
+    "seen": 1796322310.381805,
+    "ast_hash": "789feaf91e69e0307c9bd435ff24ba3c",
     "semantic_hash": ""
   },
   "engines/midscene/src/device/session-name.test.mts": {
-    "mtime": 1793864009.3204303,
-    "seen": 1794647585.0746372,
-    "ast_hash": "94dfc96edafc32b7a59b030afc087348",
+    "mtime": 1796321723.3257813,
+    "seen": 1796322310.3818061,
+    "ast_hash": "666d7e7ed4efab698eedf4042a24d68c",
     "semantic_hash": ""
   },
   "engines/midscene/src/device/session.mts": {
@@ -2700,9 +2700,9 @@
     "semantic_hash": ""
   },
   "engines/novaact/tests/test_session_events.py": {
-    "mtime": 1796100270.062732,
-    "seen": 1796100326.0667388,
-    "ast_hash": "171da702c222135582eb9a33ee609ad3",
+    "mtime": 1796321723.3327281,
+    "seen": 1796322310.381856,
+    "ast_hash": "6af1ac786c1c5f126870b6d89e5f36f0",
     "semantic_hash": ""
   },
   "features/steps/restart_app.mts": {
@@ -3246,9 +3246,9 @@
     "semantic_hash": ""
   },
   "core/tests/fixtures/official_worker_events.json": {
-    "mtime": 1796178417.3624585,
-    "seen": 1796178922.55809,
-    "ast_hash": "805cd0ad03130b62a2f5c262ae8f0383",
+    "mtime": 1796321723.3236427,
+    "seen": 1796322310.381737,
+    "ast_hash": "9f8607e66b687dc3a64f9674bb2538b0",
     "semantic_hash": ""
   },
   "cli/tests/_event_mutations.py": {
@@ -3315,6 +3315,12 @@
     "mtime": 1796317095.2582474,
     "seen": 1796317287.726578,
     "ast_hash": "7a44edf9be5f60b2326c1e591d31a187",
+    "semantic_hash": ""
+  },
+  "engines/fixtures/worker-refusals.json": {
+    "mtime": 1796321723.324337,
+    "seen": 1796322310.381788,
+    "ast_hash": "85dd3d5b32538beb5eb7b36f0fb880bd",
     "semantic_hash": ""
   },
   "engines/midscene/package-lock.json": {

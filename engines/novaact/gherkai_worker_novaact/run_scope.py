@@ -754,8 +754,10 @@ AGENTCORE_SESSION_NAME_MAX = 100  # AgentCore 对会话名只限长度 1 到 100
 RUN_ID_ENV = "RUN_ID"
 _SCOPE_HASH_HEX_LENGTH = 16
 _UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
+# 缺 RUN_ID 是起 worker 一方的装配错误，与版本无关（job 行的协议版本在这之前已核过）：说明只陈述缺了什么、worker 应由谁启动，
+# 不要求对齐发行版本（ADR 0037 决策 7 总则 2）。
 MISSING_RUN_ID_MESSAGE = (f"缺少环境变量 {RUN_ID_ENV}（本次运行的编号），无法为浏览器会话命名。worker 应由 gherkai 命令行工具或"
-                          "云端后端启动，两者都会设置该变量；若已如此启动，请把命令行工具与后端更新到同一版本后重试")
+                          "云端后端启动，两者都会设置该变量。")
 
 
 def session_request_name(run_id: str, scope_id: str, attempt: int, *, max_length: int = AGENTCORE_SESSION_NAME_MAX) -> str:
@@ -1215,8 +1217,8 @@ def main() -> int:
 
     # 批量 match 查询（ADR 0036「4.」，plan 命中标注）：stdin 是一个 JSON 数组（读到 EOF 为止），每项为 `{keyword, text}`
     # （keyword 为 null 时不核对关键字）。stdout 输出逐条命中结果。匹配语义留在 worker（CLI 零复刻）；不建会话、零 AWS。
-    # 输入不是 JSON（含非 UTF-8 字节）或条目形状不合，都是命令行工具与 worker 版本不一致的信号：在这里显式捕获、stderr 写
-    # 一句产品语言并以非零退出、stdout 不出结果——不交给上面的 excepthook（那条出口会写出回溯）。
+    # 输入不是 JSON（含非 UTF-8 字节）或条目形状不合，都是输入不合本 worker 的协议版本的形态：在这里显式捕获、stderr 写
+    # 一句只陈述事实的产品语言并以非零退出、stdout 不出结果——不交给上面的 excepthook（那条出口会写出回溯）。
     if "--match-steps" in sys.argv:
         try:
             probes = _deterministic.match_batch(json.loads(sys.stdin.read()))
@@ -1246,10 +1248,10 @@ def main() -> int:
         log(f"worker: signal {_stop_signum} received before job start, cooperative stop")
         return 0  # 读 job 期间已收到停止信号（对齐 _run_session 顶的检查）：零事件、正常退出，core 判 error 不误归因
     sink = EventSink.from_env(log=log)  # main 级单例（对称 _uploader）；作参数注入 _run_scenario/_run_step。说明被截断时的原文经 log 写出
-    # 建会话前的自检（ADR 0049 决策 7；ADR 0024 协议版本）**先于读 job 行的任何别的键**：先核 schemaVersion（不等于本 worker 认的即版本
-    # 不一致），再用与能力自述同一份 WORKER_TARGETS 核对 Job 的目标与 job 墙钟预算（worker 不按 timeoutS 计时、不自停；除这里的
-    # 自检外，它只用来设定浏览器会话的存活上限，见 browser_session_timeout_s）。别的版本写出的 job 行连 scope / scenarios 的
-    # 形状都不保证，先取它们会把「版本不一致」变成一个 KeyError。不满足即按执行前失败的统一规则（ADR 0051 决策 4）发
+    # 建会话前的自检（ADR 0049 决策 7；ADR 0024 协议版本）**先于读 job 行的任何别的键**：先核 schemaVersion（没有记下、不是整数或与
+    # 本 worker 的不同即拒绝），再用与能力自述同一份 WORKER_TARGETS 核对 Job 的目标与 job 墙钟预算（worker 不按 timeoutS 计时、不自停；
+    # 除这里的自检外，它只用来设定浏览器会话的存活上限，见 browser_session_timeout_s）。别的版本写出的 job 行连 scope / scenarios 的
+    # 形状都不保证，先取它们会把「版本不同」变成一个 KeyError。不满足即按执行前失败的统一规则（ADR 0051 决策 4）发
     # scope_done{status: error, errorType: precheck_failed}、不发 scope_started、不建会话、以 0 退出——零会话费用；core 据此
     # 合成 SKIPPED 明细并按 scope 级 error 判定。scopeId 尽力取（形状未知时记 unknown）。
     rejected = precheck_job(job, WORKER_TARGETS)
@@ -1263,7 +1265,8 @@ def main() -> int:
     scope = job["scope"]
     scenarios = job["scenarios"]
     # definition 完整性判据（ADR 0035「边界与不变量」；ADR 0051 决策 13）：隧道模式下额外请求头与会话预热地址成对下发——收到请求头却没有
-    # 预热地址，是旧后端丢字段的部署残缺（开发版本混搭），按执行前失败发 scope_done{precheck_failed}、不建会话、零会话费用。
+    # 预热地址，是后端丢了要到达 worker 的字段（数据版本相同时，版本比对发现不了这种缺失，这里是 worker 一侧的最后一道），按执行前失败发
+    # scope_done{precheck_failed}、不建会话、零会话费用；说明只陈述事实。
     warmup_url = os.environ.get(SESSION_WARMUP_URL_ENV) or None
     extra_headers = os.environ.get(EXTRA_HTTP_HEADERS_ENV) or None  # 完整性判据与下方会话里的注入读同一个值
     if extra_headers and not warmup_url:

@@ -40,6 +40,8 @@ import re
 from dataclasses import dataclass
 from typing import Callable, Iterable
 
+from .lib.precheck import WORKER_PROTOCOL_VERSION
+
 KEYWORDS: tuple[str, ...] = ("Given", "When", "Then")  # core 已把 And / But 折叠成这三者之一（ADR 0025）
 # 测试目标的两个维度（ADR 0048 决策 1）：取值与 Job 的 target 同名同值；desktop 不在 DEVICES 里（它只有 playwright 句柄）
 UI_KINDS: tuple[str, ...] = ("web", "app")
@@ -305,8 +307,9 @@ def select_handler(hit: Hit, device: str, ui_kind: str):
     return None
 
 
-# match 查询的输入不合契约时给使用方的那一句（ADR 0036 决策 4）：与建会话前核 job 行版本不合同一口径（lib/precheck.py）。
-MATCH_INPUT_MISMATCH = "收到的确定性 step 查询不是这个 worker 认的格式：命令行工具与 worker 的版本不一致，请把两者装成同一版本。"
+# match 查询的输入不合契约时给使用方的那一句（ADR 0036 决策 4；ADR 0024「1.5 给 worker 协议版本加号」）：输入不带协议版本，只能陈述
+# 这个 worker 一边的值，不说该升级哪一边。与 Midscene worker 的同名常量逐字相同，由 engines/fixtures/worker-refusals.json 对拍。
+MATCH_INPUT_MISMATCH = f"匹配查询的输入不合这个 worker 的 worker 协议版本 {WORKER_PROTOCOL_VERSION} 的形态，没有回答。"
 
 
 class MatchInputError(ValueError):

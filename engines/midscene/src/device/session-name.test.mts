@@ -123,6 +123,7 @@ test(`runIdFromEnv：读 ${RUN_ID_ENV}；缺失或为空时报错，消息说明
       assert.ok(err instanceof Error);
       assert.match(err.message, /RUN_ID/);
       assert.match(err.message, /命名/);
+      assert.doesNotMatch(err.message, /版本/);  // 装配错误与版本无关，不引使用者去对齐版本
       assert.doesNotMatch(err.message, /ADR|决策|session-name|runIdFromEnv/);
       return true;
     });

@@ -82,12 +82,13 @@ test("存在性检查：404 记 precheck_failed，消息是 ADR 原文「安装�
   assert.equal(APP_OBJECT_MISSING_MESSAGE, "安装包已不在存储桶里，请重新提交");
 });
 
-test("存在性检查：403 同样记 precheck_failed，消息与 404 不同、说明是权限问题", async () => {
+test("存在性检查：403 同样记 precheck_failed，消息与 404 不同、说明是权限问题，不引使用者去对齐版本", async () => {
   const store = s3AppObjectStore({ client: offlineClient(403) });
   const got = await checkAppObject(store, LOC, AbortSignal.timeout(5_000));
   assert.deepEqual(got, { ok: false, termination: { errorType: "precheck_failed", message: APP_OBJECT_FORBIDDEN_MESSAGE } });
   assert.notEqual(APP_OBJECT_FORBIDDEN_MESSAGE, APP_OBJECT_MISSING_MESSAGE);
   assert.match(APP_OBJECT_FORBIDDEN_MESSAGE, /权限/);
+  assert.doesNotMatch(APP_OBJECT_FORBIDDEN_MESSAGE, /版本/);
 });
 
 test("存在性检查：桶在别的区域时 S3 回 301，按响应头给出的区域重做一次 HEAD，判定照常、放行结果带该区域并标记经过重定向", async () => {

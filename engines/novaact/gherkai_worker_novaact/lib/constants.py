@@ -69,10 +69,11 @@ WARMUP_TITLES = {"ready": "gherkai-tunnel-ready", "denied": "gherkai-tunnel-deni
 WARMUP_NAV_TIMEOUT_MS = 30_000
 WARMUP_MARKER_WAIT_S = 10.0
 WARMUP_ATTEMPTS = 3
-# 产品语言的四句（两个 worker 逐字相同；ADR 0039）；两种拒绝各给一句：令牌被拒（预热路径 401 或 AUTH REQUIRED）、会话 cookie 未通过校验（DENIED）
-INCOMPLETE_DEFINITION_MESSAGE = "后端未传递会话预热地址，部署版本可能低于命令行工具，请重新部署后再提交"
+# 产品语言的四句（两个 worker 逐字相同；ADR 0039）；两种拒绝各给一句：令牌被拒（预热路径 401 或 AUTH REQUIRED）、会话 cookie 未通过校验（DENIED）。
+# 各句的处置照 ADR 0051 决策 4 的归因表，不要求对齐发行版本（ADR 0037 决策 7 总则 2）。
+INCOMPLETE_DEFINITION_MESSAGE = "后端没有传来会话预热地址，没有执行这个 job。"
 WARMUP_AUTH_REQUIRED_MESSAGE = ("隧道会话预热被拒绝：访问令牌或会话 cookie 不被边缘节点接受——后端与命令行工具的隧道配置不一致，或隧道已重建；"
-                                "请重新提交这次运行；仍出现时核对命令行工具与后端是否同版本")
+                                "请核对隧道配置后重新提交这次运行")
 WARMUP_DENIED_MESSAGE = ("隧道会话预热被拒绝：边缘节点没有收到有效的隧道会话 cookie——浏览器可能没有保存或没有带上它，或隧道在预热期间重建；"
                          "请确认隧道仍在、浏览器允许安全 cookie，必要时换浏览器或设备后重新提交")
 WARMUP_ERROR_MESSAGE = "隧道会话预热未能确认就绪（已尝试 {attempts} 次）：{reason}——隧道可能已拆除，或浏览器到隧道入口的网络不通；请确认隧道仍在后重新提交"

@@ -29,6 +29,17 @@ def test_edge_contract_constants_match_the_cross_language_fixture():
         fx["messages"]["incomplete_definition"], fx["messages"]["auth_required"], fx["messages"]["denied"],
         fx["messages"]["error_template"])
     assert len(fx["messages"]) == 4  # fixture 多出一句而 worker 没跟上时这条断言失败
+    # 两个 worker 都等于夹具，这里核一次即覆盖两侧：处置照 ADR 0051 决策 4 的归因表，不引使用者去对齐版本（ADR 0037 决策 7 总则 2）
+    assert not [m for m in fx["messages"].values() if "版本" in m]
+
+
+def test_official_event_sample_carries_the_actual_warmup_message():
+    """core 的官方事件样本里会话预热失败那一条取本 worker 的实际说明：预热的说明改了而样本没跟上时这条失败，core 的协议核对与 CLI 的
+    字段变异护栏才不会读着 worker 早已不再写出的句子。"""
+    samples = json.loads((Path(__file__).resolve().parents[3] / "core" / "tests" / "fixtures" / "official_worker_events.json")
+                         .read_text(encoding="utf-8"))
+    seq = next(s for s in samples["sequences"] if s["name"] == "novaact-warmup-failed")
+    assert json.loads(seq["lines"][-1]["line"])["message"] == C.WARMUP_DENIED_MESSAGE
 
 
 class _Resp:

@@ -1,6 +1,10 @@
-"""建会话前的自检（ADR 0049 决策 7；0048 决策 3、4；0024 的协议版本）：job 行的 schemaVersion 不等于本 worker 认的、目标不在 targets 里、
-预算超过会话上限都拒绝；target 必有，缺键即版本不一致；消息是产品语言、不带内部指代；与能力自述同一份 WORKER_TARGETS。"""
+"""建会话前的自检（ADR 0049 决策 7；0048 决策 3、4；0024 的协议版本）：job 行的 schemaVersion 没有记下、不是整数或与本 worker 的不同，
+target 缺席或不是对象，目标不在 targets 里，预算超过会话上限，都拒绝；各句只陈述事实、不带内部指代，与 Midscene worker 逐字相同
+（engines/fixtures/worker-refusals.json）；与能力自述同一份 WORKER_TARGETS。"""
 from __future__ import annotations
+
+import json
+from pathlib import Path
 
 import pytest
 
@@ -8,38 +12,43 @@ from gherkai_worker_novaact import run_scope as rs
 from gherkai_worker_novaact.lib.precheck import WORKER_PROTOCOL_VERSION, precheck_job, precheck_schema, precheck_target, target_label
 
 DEVICE_TARGETS = [{"device": "desktop", "ui_kinds": ["web"]}, {"device": "android", "ui_kinds": ["web", "app"], "max_session_s": 8000}]
+REFUSALS = json.loads((Path(__file__).resolve().parents[2] / "fixtures" / "worker-refusals.json").read_text(encoding="utf-8"))
 
 
-def test_desktop_job_passes_and_missing_target_is_a_version_mismatch():
+def test_desktop_job_passes_against_real_targets():
     assert precheck_target({"target": {"device": "desktop", "uiKind": "web"}, "timeoutS": 300}, rs.WORKER_TARGETS) is None
     assert precheck_target({"target": {"device": "desktop", "uiKind": "web"}, "timeoutS": None}, rs.WORKER_TARGETS) is None  # 预算为空：协议允许，core 不再产出
-    msg = precheck_target({"scope": {"id": "s"}}, rs.WORKER_TARGETS)  # 键集固定：缺 target 不再当桌面
-    assert msg is not None and "没有带测试目标" in msg and "同一版本" in msg
 
 
-def test_schema_version_is_checked_first_and_pinned_by_golden():
-    """job 行的协议版本（ADR 0024）：不等于本 worker 认的（含缺键）即拒绝、先于目标核对；本 worker 认的值与跨语言 golden 一致。"""
-    import json
-    from pathlib import Path
+@pytest.mark.parametrize("case", REFUSALS["job_cases"], ids=[c["name"] for c in REFUSALS["job_cases"]])
+def test_refusal_messages_match_the_cross_language_fixture(case):
+    """同一个 job 交给两个 worker 得到同一句（ADR 0037 决策 7「说明的要点」表）：版本不同只在两边都有值时说，没有记下与不是整数各是
+    一句；先核协议版本、再核 target；缺 target 不当作桌面；各句只陈述事实，不说该升级哪一边、不提发行版本。"""
+    assert precheck_job(case["job"], REFUSALS["targets"]) == case["message"]
 
-    assert precheck_schema({"schemaVersion": WORKER_PROTOCOL_VERSION}) is None
-    assert "缺失" in precheck_schema({}) and "同一版本" in precheck_schema({})
-    v = WORKER_PROTOCOL_VERSION
-    assert all(precheck_schema({"schemaVersion": bad}) is not None for bad in (True, str(v), float(v)))  # 布尔值、字符串与浮点数都不算整数版本号
-    assert "格式版本是 1" in precheck_schema({"schemaVersion": 1})  # 1 不是任何发行的 worker 协议版本（1.4 的能力自述把它用作自己的格式号，1.4 的 job 行没有这个键）
-    assert f"格式版本是 {WORKER_PROTOCOL_VERSION + 1}" in precheck_schema({"schemaVersion": WORKER_PROTOCOL_VERSION + 1})
-    bad = {"schemaVersion": WORKER_PROTOCOL_VERSION + 1, "target": {"device": "ios", "uiKind": "app"}}
-    assert "格式版本" in precheck_job(bad, rs.WORKER_TARGETS)  # 版本先于目标
-    ok = {"schemaVersion": WORKER_PROTOCOL_VERSION, "target": {"device": "desktop", "uiKind": "web"}, "timeoutS": None}
-    assert precheck_job(ok, rs.WORKER_TARGETS) is None
-    fixture = json.loads((Path(__file__).resolve().parents[3] / "engines" / "fixtures" / "job-lines.json").read_text(encoding="utf-8"))
+
+def test_official_event_sample_carries_the_actual_refusal():
+    """core 的官方事件样本里执行前失败那一条取本 worker 的实际说明：拒绝句改了而样本没跟上时这条失败，core 的协议核对与 CLI 的
+    字段变异护栏才不会读着 worker 早已不再写出的句子。"""
+    samples = json.loads((Path(__file__).resolve().parents[3] / "core" / "tests" / "fixtures" / "official_worker_events.json")
+                         .read_text(encoding="utf-8"))
+    seq = next(s for s in samples["sequences"] if s["name"] == "novaact-precheck-unknown-scope")
+    assert json.loads(seq["lines"][-1]["line"])["message"] == precheck_job({"schemaVersion": 3}, rs.WORKER_TARGETS)
+
+
+def test_worker_protocol_version_is_pinned_by_fixtures_and_capabilities():
+    """本 worker 的协议版本常量与跨语言 golden、拒绝说明的夹具一致，能力自述写的是同一个数。"""
+    assert REFUSALS["worker_protocol_version"] == WORKER_PROTOCOL_VERSION
+    fixture = json.loads((Path(__file__).resolve().parents[2] / "fixtures" / "job-lines.json").read_text(encoding="utf-8"))
     assert {j["schemaVersion"] for j in fixture["jobs"].values()} == {WORKER_PROTOCOL_VERSION}
-    assert rs._capabilities()["schema_version"] == WORKER_PROTOCOL_VERSION  # 能力自述写的是同一个协议版本
+    assert rs._capabilities()["schema_version"] == WORKER_PROTOCOL_VERSION
+    assert precheck_schema({"schemaVersion": WORKER_PROTOCOL_VERSION}) is None
+    assert precheck_schema({"schemaVersion": float(WORKER_PROTOCOL_VERSION)}) is not None  # 解析成浮点数的值不算整数
 
 
 def test_device_job_rejected_by_nova_with_product_message():
     msg = precheck_target({"target": {"device": "ios", "uiKind": "app", "app": {"alias": "shop"}}, "timeoutS": 1500}, rs.WORKER_TARGETS)
-    assert msg == ("这个 worker 不支持在 iOS 应用上执行测试（它支持：桌面网页）。请改用支持该目标的引擎，或使用与命令行工具同版本的 worker 镜像。")
+    assert msg == "这个 worker 不支持在 iOS 应用上执行测试（它支持：桌面网页）。请改用支持该目标的引擎。"
     assert "ADR" not in msg and "precheck" not in msg
 
 
@@ -100,4 +109,5 @@ def test_main_entry_rejects_job_without_schema_version_before_reading_anything_e
     assert proc.returncode == 0, proc.stderr.decode()[-800:]
     events = [json.loads(l) for l in proc.stdout.decode("utf-8").splitlines() if l.startswith("{") and '"type"' in l]
     assert [e["type"] for e in events] == ["scope_done"], (events, proc.stderr.decode()[-500:])
-    assert events[0]["scopeId"] == expect and events[0]["errorType"] == "precheck_failed" and "格式版本是 缺失" in events[0]["message"]
+    assert events[0]["scopeId"] == expect and events[0]["errorType"] == "precheck_failed"
+    assert events[0]["message"] == f"交给这个 worker 的 job 没有记下 worker 协议版本，这个 worker 是 {WORKER_PROTOCOL_VERSION}，没有执行这个 job。"

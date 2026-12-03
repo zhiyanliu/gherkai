@@ -1,8 +1,9 @@
 // 建会话前的自检（ADR 0049 决策 7；ADR 0024「worker 协议版本与 job 行的键」）：先核 job 行的 schemaVersion，再用与能力自述同一份
-// targets 核对 Job 携带的测试目标与 job 墙钟预算。协议版本不等于本 worker 认的（含缺键）、目标不在 targets 里、job 墙钟预算超过该目标的
-// max_session_s，都返回一句产品语言的原因；worker 据此发 scope_done{status: error, errorType: precheck_failed, message}、不发
-// scope_started、零会话费用退出（ADR 0051 决策 4 的执行前失败）。纯函数、不读 env、不建会话。target 是 job 行的必有键（恒为对象、
-// 桌面也写 desktop/web），缺键不当作桌面。对称 Nova 的 lib/precheck.py。
+// targets 核对 Job 携带的测试目标与 job 墙钟预算。job 行的协议版本没有记下、记下的不是整数或与本 worker 的不同，target 缺席或不是对象，
+// 目标不在 targets 里，job 墙钟预算超过该目标的 max_session_s，都返回一句只陈述事实的产品语言原因；worker 据此发
+// scope_done{status: error, errorType: precheck_failed, message}、不发 scope_started、零会话费用退出（ADR 0051 决策 4 的执行前失败）。
+// 各句与 Nova 的 lib/precheck.py 逐字相同，由 engines/fixtures/worker-refusals.json 对拍。纯函数、不读 env、不建会话。target 是 job 行的
+// 必有键（恒为对象、桌面也写 desktop/web），缺键不当作桌面。
 import { WORKER_PROTOCOL_VERSION, type Job } from "./job-source.mjs";
 
 export interface TargetEntry { device: string; ui_kinds: string[]; max_session_s?: number }
@@ -29,13 +30,25 @@ function spaced(label: string): string {
   return `${head}${label}${tail}`;
 }
 
-/** job 行的协议版本（schemaVersion）不等于本 worker 认的（含缺键）→ 拒绝原因（产品语言）；null 表示通过。 */
-export function precheckSchema(job: Partial<Pick<Job, "schemaVersion">>): string | null {
+/** 协议版本相同、job 行不合这个版本的约定时的那一句：点名不合哪一条，说明没有执行这个 job（ADR 0024「worker 协议版本与 job 行的键」）。 */
+function contractViolation(detail: string): string {
+  return `交给这个 worker 的 job 不合 worker 协议版本 ${WORKER_PROTOCOL_VERSION} 的约定：${detail}。没有执行这个 job。`;
+}
+
+/** 核 job 行的 worker 协议版本（schemaVersion）：没有记下、记下的不是整数或与本 worker 的不同 → 拒绝原因（产品语言）；null 表示相同。
+ *  没有记下（缺键或 null）与记下的不是整数是 job 行的形态违约，各是一句、不说成版本不同；版本不同那一句只用于两边都有值的情形，
+ *  只陈述两边的值、不说该升级哪一边（ADR 0024「worker 协议版本与 job 行的键」；ADR 0037 决策 7「说明的要点」表）。
+ *  入参来自进程边界，值的类型由这里核，不由类型担保。 */
+export function precheckSchema(job: { readonly schemaVersion?: unknown }): string | null {
   const found = job.schemaVersion;
-  if (!Number.isInteger(found) || found !== WORKER_PROTOCOL_VERSION) {
-    const shown = found === undefined || found === null ? "缺失" : String(found);
-    return `这个 job 的格式版本是 ${shown}，这个 worker 认的是 ${WORKER_PROTOCOL_VERSION}：命令行工具与 worker 的版本不一致，` +
-      "请把两者装成同一版本（云端用与命令行工具同版本的 worker 镜像）。";
+  if (found === undefined || found === null) {
+    return `交给这个 worker 的 job 没有记下 worker 协议版本，这个 worker 是 ${WORKER_PROTOCOL_VERSION}，没有执行这个 job。`;
+  }
+  if (typeof found !== "number" || !Number.isInteger(found)) {  // 布尔值与字符串不算整数（与 Python 侧排除 bool 对称）
+    return `交给这个 worker 的 job 记下的 worker 协议版本不是整数，这个 worker 是 ${WORKER_PROTOCOL_VERSION}，没有执行这个 job。`;
+  }
+  if (found !== WORKER_PROTOCOL_VERSION) {
+    return `交给这个 worker 的 job 是 worker 协议版本 ${found}，这个 worker 是 ${WORKER_PROTOCOL_VERSION}，没有执行这个 job。`;
   }
   return null;
 }
@@ -47,15 +60,16 @@ export function precheckJob(job: Partial<Pick<Job, "schemaVersion" | "target" | 
 
 /** 返回拒绝原因（产品语言）；null 表示通过。target 须为对象（必有键、桌面也写 desktop/web）。 */
 export function precheckTarget(job: Partial<Pick<Job, "target" | "timeoutS">>, targets: ReadonlyArray<TargetEntry>): string | null {
-  if (job.target === undefined || job.target === null || typeof job.target !== "object" || Array.isArray(job.target)) {  // 数组不算对象（与 Python 侧 isinstance dict 对称）
-    return "这个 job 没有带测试目标：命令行工具与 worker 的版本不一致，请把两者装成同一版本。";
+  if (job.target === undefined) return contractViolation("缺 target（测试目标）");  // JSON 解析不产出 undefined：undefined 即缺键
+  if (job.target === null || typeof job.target !== "object" || Array.isArray(job.target)) {  // 数组不算对象（与 Python 侧 isinstance dict 对称）
+    return contractViolation("target（测试目标）不是对象");
   }
   const device = job.target.device;
   const uiKind = job.target.uiKind;
   const entry = targets.find((t) => t.device === device);
   if (!entry || !entry.ui_kinds.includes(uiKind)) {
     return `这个 worker 不支持在${spaced(targetLabel(device, uiKind))}上执行测试（它支持：${supportedLabel(targets)}）。` +
-      "请改用支持该目标的引擎，或使用与命令行工具同版本的 worker 镜像。";
+      "请改用支持该目标的引擎。";
   }
   const limit = entry.max_session_s;
   const timeoutS = job.timeoutS;

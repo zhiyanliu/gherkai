@@ -206,11 +206,23 @@ def test_match_batch_items_with_keyword():
     {"keyword": "Given", "text": "仅给定"},                        # 不是数组
 ])
 def test_match_batch_rejects_whole_batch_on_bad_item_shape(items):
-    """条目只接受 {keyword, text} 对象（ADR 0036 决策 4）：任一处不合即整批抛 MatchInputError，消息是版本不一致那一句。"""
+    """条目只接受 {keyword, text} 对象（ADR 0036 决策 4）：任一处不合即整批抛 MatchInputError，消息是输入不合协议版本形态的那一句。"""
     d.deterministic(r"仅给定", description="x", example="y", keywords=("Given",))(lambda ctx: None)
     with pytest.raises(d.MatchInputError) as ei:
         d.match_batch(items)
-    assert str(ei.value) == d.MATCH_INPUT_MISMATCH and "命令行工具与 worker 的版本不一致，请把两者装成同一版本" in str(ei.value)
+    assert str(ei.value) == d.MATCH_INPUT_MISMATCH
+
+
+def test_match_input_mismatch_sentence_matches_the_cross_language_fixture():
+    """输入不带协议版本，那一句只陈述这个 worker 一边的值、不说该升级哪一边；与 Midscene worker 逐字相同
+    （engines/fixtures/worker-refusals.json）。"""
+    import json as _json
+    from pathlib import Path
+
+    from gherkai_worker_novaact.lib.precheck import WORKER_PROTOCOL_VERSION
+    fx = _json.loads((Path(__file__).resolve().parents[2] / "fixtures" / "worker-refusals.json").read_text(encoding="utf-8"))
+    assert d.MATCH_INPUT_MISMATCH == fx["match_input_mismatch"]
+    assert fx["worker_protocol_version"] == WORKER_PROTOCOL_VERSION
 
 
 def test_worker_match_steps_mode_real_subprocess():
@@ -240,7 +252,7 @@ def test_worker_match_steps_mode_real_subprocess():
     b'\xff\xfe',                                      # 不是 UTF-8
 ])
 def test_worker_match_steps_rejects_bad_input_without_traceback(payload):
-    """--match-steps 真子进程（ADR 0036 决策 4）：输入不合契约时 stderr 只写版本不一致那一句、非零退出、stdout 不出结果、不带回溯
+    """--match-steps 真子进程（ADR 0036 决策 4）：输入不合契约时 stderr 只写输入不合形态那一句、非零退出、stdout 不出结果、不带回溯
     （worker 装了脱敏 excepthook，未捕获的异常会写出回溯，故入口须显式捕获）。"""
     import subprocess
     import sys as _sys

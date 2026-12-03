@@ -917,7 +917,7 @@ test("--match-steps: 真入口按 {keyword, text} 回答四态——Then 后只�
   assert.equal(got[4], null);
 });
 
-test("--match-steps: 输入不合契约（裸字符串数组、缺 keyword 键、不是 JSON）时真入口 stderr 只写版本不一致那一句、非零退出、stdout 不出结果（ADR 0036 决策 4）", async () => {
+test("--match-steps: 输入不合契约（裸字符串数组、缺 keyword 键、不是 JSON）时真入口 stderr 只写输入不合形态那一句、非零退出、stdout 不出结果（ADR 0036 决策 4）", async () => {
   const { MATCH_INPUT_MISMATCH } = await import("./deterministic.mjs");
   for (const payload of ['["https://bare.example/"]', '[{"text": "https://bare.example/"}]', "not json"]) {
     const proc = spawn(process.execPath, [path.join(import.meta.dirname, "..", "bin.mts"), "--match-steps"],
@@ -2525,7 +2525,7 @@ test("主入口的完整性判据对设备 job 同样成立：有额外请求头
 
 // 诊断流写错误不致命（ADR 0024 终止契约「诊断流写错误不致命」条）：父进程这端先关掉 stderr 的读端再喂 job，worker 的第一行诊断
 // （预检失败那行）就撞上 EPIPE。没有错误监听时它变成 uncaughtException、worker 以非零退出且发不出 scope_done；有监听时丢弃这一行、
-// 事件照常写到 EVENTS_FD、以 0 退出。job 用版本号不一致触发预检失败：不建会话、不需要凭证；凭证与端点仍按上一条测试的方式隔离。
+// 事件照常写到 EVENTS_FD、以 0 退出。job 记下的协议版本不是整数，以此触发预检失败：不建会话、不需要凭证；凭证与端点仍按上一条测试的方式隔离。
 test("stderr 管道断开后诊断写失败只丢弃这一行：预检失败的 job 仍发 scope_done 并以 0 退出", { timeout: 120_000 }, async () => {
   const fixture = path.resolve(import.meta.dirname, "..", "..", "..", "fixtures", "job-lines.json");
   const job = { ...JSON.parse(fs.readFileSync(fixture, "utf-8")).jobs.desktop, engine: "midscene", schemaVersion: "0" };

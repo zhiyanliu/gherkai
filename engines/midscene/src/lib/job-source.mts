@@ -24,7 +24,7 @@ export interface JobDeviceRequest {
   provider: string; deviceArn?: string; osVersion?: string; billingMethod: string; projectArn: string; acquireTimeoutS: number;
 }
 export interface Job {
-  schemaVersion: number;        // 建会话前先核它（precheck.mts），不等于 WORKER_PROTOCOL_VERSION 即版本不同
+  schemaVersion: number;        // 建会话前先核它（precheck.mts）：没有记下、不是整数或与 WORKER_PROTOCOL_VERSION 不同都拒绝，说明各是一句
   scope: { id: string; name: string };
   engine: string;
   scenarios: unknown[];

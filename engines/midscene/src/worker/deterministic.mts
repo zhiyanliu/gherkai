@@ -36,6 +36,7 @@
 //     step 文本命中模式但关键字不在集合内时 step 记 error、不转 AI、不顺延到别的模式。
 import type { Page } from "playwright";
 import type { Browser } from "webdriverio";
+import { WORKER_PROTOCOL_VERSION } from "../lib/job-source.mjs";
 
 export interface DeterministicCtx {
   page: Page;
@@ -421,8 +422,9 @@ export type MatchProbe =
   | { conflict: string[] }
   | { keyword_mismatch: string; keywords: Keyword[] };
 
-/** match 查询的输入不合契约时给使用方的那一句（ADR 0036 决策 4）：与建会话前核 job 行版本不合同一口径（lib/precheck.mts）。 */
-export const MATCH_INPUT_MISMATCH = "收到的确定性 step 查询不是这个 worker 认的格式：命令行工具与 worker 的版本不一致，请把两者装成同一版本。";
+/** match 查询的输入不合契约时给使用方的那一句（ADR 0036 决策 4；ADR 0024「1.5 给 worker 协议版本加号」）：输入不带协议版本，只能陈述
+ *  这个 worker 一边的值，不说该升级哪一边。与 Nova worker 的同名常量逐字相同，由 engines/fixtures/worker-refusals.json 对拍。 */
+export const MATCH_INPUT_MISMATCH = `匹配查询的输入不合这个 worker 的 worker 协议版本 ${WORKER_PROTOCOL_VERSION} 的形态，没有回答。`;
 
 /** match 查询的输入不合契约（ADR 0036 决策 4）：不是数组，或有条目不是 `{keyword, text}` 对象。整批拒绝、不逐条跳过——逐条跳过
  *  等于把那几条静默标成走 AI；条目形状就是这个入口上的协议版本信号（ADR 0024），消息即给使用方的那一句。对称 Nova 的 MatchInputError。 */

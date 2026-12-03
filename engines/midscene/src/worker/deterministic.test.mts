@@ -23,6 +23,7 @@ import {
   DeterministicKeywordMismatch,
   listRegistry,
 } from "./deterministic.mjs";
+import { WORKER_PROTOCOL_VERSION } from "../lib/job-source.mjs";
 
 // import 副作用注册的内建条目：模块求值时（第一个 beforeEach 清表之前）取快照，内建条目的用例按需还原。
 const BUILTIN = _snapshot();
@@ -110,7 +111,7 @@ test("matchBatch 的每项是 {keyword, text}：命中但不符 → keyword_mism
   assert.deepEqual(got[3], { pattern: "仅给定", description: "x" });
 });
 
-test("matchBatch 只接受 {keyword, text} 对象（ADR 0036 决策 4）：任一处不合即整批抛 MatchInputError，消息是版本不一致那一句", () => {
+test("matchBatch 只接受 {keyword, text} 对象（ADR 0036 决策 4）：任一处不合即整批抛 MatchInputError，消息是输入不合协议版本形态的那一句", () => {
   deterministic("仅给定", () => {}, { description: "x", example: "y", keywords: ["Given"] });
   const bad: unknown[] = [
     ["仅给定"],                                                // 裸字符串（1.4 命令行工具的形态）
@@ -124,9 +125,15 @@ test("matchBatch 只接受 {keyword, text} 对象（ADR 0036 决策 4）：任�
   ];
   for (const items of bad) {
     assert.throws(() => matchBatch(items), (e: unknown) =>
-      e instanceof MatchInputError && e.message === MATCH_INPUT_MISMATCH && /命令行工具与 worker 的版本不一致，请把两者装成同一版本/.test(e.message),
+      e instanceof MatchInputError && e.message === MATCH_INPUT_MISMATCH,
       JSON.stringify(items));
   }
+});
+
+test("输入不合形态的那一句只陈述这个 worker 一边的协议版本、不说该升级哪一边，与 Nova worker 逐字相同（跨语言夹具）", () => {
+  const fx = JSON.parse(fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../fixtures/worker-refusals.json"), "utf-8"));
+  assert.equal(MATCH_INPUT_MISMATCH, fx.match_input_mismatch);
+  assert.equal(fx.worker_protocol_version, WORKER_PROTOCOL_VERSION);
 });
 
 

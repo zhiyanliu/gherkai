@@ -87,13 +87,14 @@ export function encode(runId: string, scopeId: string, attempt: number, opts: Se
   return head + segment;
 }
 
-/** 读 env 里的本次运行编号；缺失或为空时报错（会话名不能缺 run 段）。 */
+/** 读 env 里的本次运行编号；缺失或为空时报错（会话名不能缺 run 段）。缺失是起 worker 一方的装配错误，与版本无关：说明只陈述
+ *  缺了什么、worker 应由谁启动，不要求对齐发行版本（ADR 0037 决策 7 总则 2）。 */
 export function runIdFromEnv(env: NodeJS.ProcessEnv = process.env): string {
   const runId = env[RUN_ID_ENV];
   if (!runId) {
     throw new Error(
       `缺少环境变量 ${RUN_ID_ENV}（本次运行的编号），无法为浏览器会话或远程访问会话命名。` +
-      "worker 应由 gherkai 命令行工具或云端后端启动，两者都会设置该变量；若已如此启动，请把命令行工具与后端更新到同一版本后重试");
+      "worker 应由 gherkai 命令行工具或云端后端启动，两者都会设置该变量。");
   }
   return runId;
 }

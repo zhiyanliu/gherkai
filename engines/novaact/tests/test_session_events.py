@@ -616,6 +616,7 @@ def test_missing_run_id_fails_before_any_session_with_a_product_message(world, m
         assert world.start_kwargs == [] and world.sink.events == []
         err = capsys.readouterr().err
         assert "RUN_ID" in err and "命名" in err
+        assert "版本" not in err, err  # 装配错误与版本无关，不引使用者去对齐版本
         for internal in ("ADR", "决策", "session_request_name", "run_scope"):
             assert internal not in err, err
 

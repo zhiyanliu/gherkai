@@ -1,0 +1,81 @@
+{
+  "_comment": "两个 worker 拒绝 job 与拒绝匹配查询输入时给出的说明（ADR 0024「worker 协议版本与 job 行的键」与「1.5 给 worker 协议版本加号」；ADR 0037 决策 7「说明的要点」表；ADR 0049 决策 7）。消费者：job_cases 与 worker_protocol_version 由 engines/novaact/tests/test_precheck.py 与 engines/midscene/src/worker/precheck.test.mts 读，match_input_mismatch 由 engines/novaact/tests/test_deterministic.py 与 engines/midscene/src/worker/deterministic.test.mts 读；两侧读同一个文件、逐字相等，同一种情形两个 worker 给同一句。worker_protocol_version 是两个 worker 的协议版本常量（两侧测试核它等于各自的常量）；job_cases 的每条用 targets 作 worker 的能力自述里的测试目标，把 job 交给建会话前的自检，message 是期望的拒绝说明，null 表示通过；match_input_mismatch 是匹配查询的输入不合形态时写到 stderr 的那一句。",
+  "worker_protocol_version": 2,
+  "targets": [
+    { "device": "desktop", "ui_kinds": ["web"] },
+    { "device": "android", "ui_kinds": ["web"], "max_session_s": 8880 }
+  ],
+  "job_cases": [
+    {
+      "name": "passes",
+      "job": { "schemaVersion": 2, "target": { "device": "desktop", "uiKind": "web" }, "timeoutS": 300 },
+      "message": null
+    },
+    {
+      "name": "other_version",
+      "job": { "schemaVersion": 3, "target": { "device": "desktop", "uiKind": "web" }, "timeoutS": 300 },
+      "message": "交给这个 worker 的 job 是 worker 协议版本 3，这个 worker 是 2，没有执行这个 job。"
+    },
+    {
+      "name": "version_1",
+      "job": { "schemaVersion": 1, "target": { "device": "desktop", "uiKind": "web" }, "timeoutS": 300 },
+      "message": "交给这个 worker 的 job 是 worker 协议版本 1，这个 worker 是 2，没有执行这个 job。"
+    },
+    {
+      "name": "version_checked_before_target",
+      "job": { "schemaVersion": 3 },
+      "message": "交给这个 worker 的 job 是 worker 协议版本 3，这个 worker 是 2，没有执行这个 job。"
+    },
+    {
+      "name": "version_missing",
+      "job": { "target": { "device": "desktop", "uiKind": "web" }, "timeoutS": 300 },
+      "message": "交给这个 worker 的 job 没有记下 worker 协议版本，这个 worker 是 2，没有执行这个 job。"
+    },
+    {
+      "name": "version_null",
+      "job": { "schemaVersion": null, "target": { "device": "desktop", "uiKind": "web" }, "timeoutS": 300 },
+      "message": "交给这个 worker 的 job 没有记下 worker 协议版本，这个 worker 是 2，没有执行这个 job。"
+    },
+    {
+      "name": "version_string",
+      "job": { "schemaVersion": "2", "target": { "device": "desktop", "uiKind": "web" }, "timeoutS": 300 },
+      "message": "交给这个 worker 的 job 记下的 worker 协议版本不是整数，这个 worker 是 2，没有执行这个 job。"
+    },
+    {
+      "name": "version_boolean",
+      "job": { "schemaVersion": true, "target": { "device": "desktop", "uiKind": "web" }, "timeoutS": 300 },
+      "message": "交给这个 worker 的 job 记下的 worker 协议版本不是整数，这个 worker 是 2，没有执行这个 job。"
+    },
+    {
+      "name": "version_fraction",
+      "job": { "schemaVersion": 2.5, "target": { "device": "desktop", "uiKind": "web" }, "timeoutS": 300 },
+      "message": "交给这个 worker 的 job 记下的 worker 协议版本不是整数，这个 worker 是 2，没有执行这个 job。"
+    },
+    {
+      "name": "target_missing",
+      "job": { "schemaVersion": 2, "timeoutS": 300 },
+      "message": "交给这个 worker 的 job 不合 worker 协议版本 2 的约定：缺 target（测试目标）。没有执行这个 job。"
+    },
+    {
+      "name": "target_null",
+      "job": { "schemaVersion": 2, "target": null, "timeoutS": 300 },
+      "message": "交给这个 worker 的 job 不合 worker 协议版本 2 的约定：target（测试目标）不是对象。没有执行这个 job。"
+    },
+    {
+      "name": "target_array",
+      "job": { "schemaVersion": 2, "target": [], "timeoutS": 300 },
+      "message": "交给这个 worker 的 job 不合 worker 协议版本 2 的约定：target（测试目标）不是对象。没有执行这个 job。"
+    },
+    {
+      "name": "target_unsupported",
+      "job": { "schemaVersion": 2, "target": { "device": "ios", "uiKind": "app" }, "timeoutS": 300 },
+      "message": "这个 worker 不支持在 iOS 应用上执行测试（它支持：桌面网页、Android 网页）。请改用支持该目标的引擎。"
+    },
+    {
+      "name": "timeout_over_session_limit",
+      "job": { "schemaVersion": 2, "target": { "device": "android", "uiKind": "web" }, "timeoutS": 9000 },
+      "message": "这个 job 的墙钟预算 9000 秒超过了 Android 网页的会话上限 8880 秒。请调低这个 scope 的 @timeout 或 --default-job-timeout。"
+    }
+  ],
+  "match_input_mismatch": "匹配查询的输入不合这个 worker 的 worker 协议版本 2 的形态，没有回答。"
+}
