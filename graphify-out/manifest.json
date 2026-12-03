@@ -516,9 +516,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0037-distribution-and-packaging.md": {
-    "mtime": 1796283334.0706065,
-    "seen": 1796283354.950187,
-    "ast_hash": "8e843e91a8b5f5c10ad1e82d9b448fde",
+    "mtime": 1796284144.3292367,
+    "seen": 1796284173.383253,
+    "ast_hash": "e8aca7e47663d3656ff1ffb576f3dea3",
     "semantic_hash": ""
   },
   "docs/adr/0038-worker-image-delivery.md": {
@@ -2994,9 +2994,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796283334.0926325,
-    "seen": 1796283354.950207,
-    "ast_hash": "d3d3528eab1f258727eb04da30030e1e",
+    "mtime": 1796284168.5060768,
+    "seen": 1796284173.383273,
+    "ast_hash": "55a867619f9384f20181dbc393446a5d",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {
