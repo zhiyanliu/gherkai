@@ -1302,6 +1302,20 @@ def test_deploy_steps_do_not_promise_that_rerunning_fixes_a_bad_template_paramet
     assert workers._STEPS_UNFINISHED == "stack 已生效；worker 镜像步骤未完成。排除上面的原因之后可以重新执行 `gherkai deploy`。"
 
 
+def test_deploy_steps_end_with_the_same_closing_sentence_when_the_clients_cannot_be_built(monkeypatch):
+    """部署四步在建 AWS 客户端这一步就失败时（cdk 已成功，随后凭证或区域取不到）：退出码 1，输出是建连失败的那一句加同一句
+    收尾句，同样不预告重新执行的结果。这个出口与三步里任一步抛出的那个出口各自输出收尾句，这里守的是建连这一个。"""
+    def no_clients(*, region, profile):
+        raise RuntimeError("You must specify a region.")
+
+    monkeypatch.setattr(workers, "make_aws", no_clients)
+    out, text = _out()
+    rc = workers.run_deploy_steps(prefix=PREFIX, version=VERSION, container=FakeContainer(), clock=_at(NOW), out=out)
+    assert rc == 1
+    assert text().rstrip("\n").endswith(f"需要可用的凭证与 region（--region / AWS_REGION / --profile）。\n{workers._STEPS_UNFINISHED}"), text()
+    assert "连不上 AWS：You must specify a region." in text() and "幂等收敛" not in text()
+
+
 # --------------------------------------------------------------------------- 清理 pass
 
 def _retire_now(aws, arn, when: datetime):
