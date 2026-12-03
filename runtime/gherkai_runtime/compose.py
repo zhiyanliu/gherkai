@@ -28,7 +28,7 @@ from pathlib import Path
 
 from gherkai_core.adapters.event_log.sqlite import DB_PATH_MAX_BYTES
 from gherkai_core.adapters.subprocess_engine import SubprocessEngine
-from gherkai_core.model import VALID_TARGETS, Job
+from gherkai_core.model import VALID_TARGETS
 from gherkai_core.ports import (Engine, ReportStore, ReportStoreWithPreflight, ResultStore, ResultStoreWithPreflight, RunStore,
                                 RunStoreWithPreflight)
 from gherkai_core.scope import FeatureSource
@@ -1434,7 +1434,7 @@ def resource_named_from_prefix(kind: str, name: str, prefix: str) -> str:
 
 
 def missing_resource(kind: str, name: str, prefix: str, *, note: str | None = None) -> str:
-    """资源不存在时的一句：只陈述缺的是哪一项、名字怎样拼出，不断定原因（这个前缀下有没有部署后端，由云端命令开头的后端版本比对
+    """资源不存在时的一句：只陈述缺的是哪一项、名字怎样拼出，不断定原因（这个前缀下有没有部署后端，由云端命令开头的数据版本比对
     报出，ADR 0033 preflight 节「先于本节的探测」条）。`note` 是这项资源的用途，括注在名字之后。"""
     noted = f"（{note}）" if note else " "
     return f"--backend cloud 的后端缺少一项资源：{resource_named_from_prefix(kind, name, prefix)}{noted}不存在。"
@@ -1471,7 +1471,7 @@ def build_cloud_run_list_store(*, table: str, region: str | None = None, profile
     """`list-runs` 用的云端 RunStore：先过索引就绪检查，再装配只读的 DynamoDBRunStore（注入列举索引名）。
 
     只读命令，不注入 jobs 对象的存取、不起 S3 client（清单只读提交记录的头，不读整份运行定义与报告）；就绪检查在装配路径上、只在这里执行
-    （ADR 0041 决策七）。调用次序约定：入口前端先过版本 skew 闸（`check_backend_skew`）再调本函数。句柄可注入（测试用），
+    （ADR 0041 决策七）。调用次序约定：入口前端先比云端后端接口版本（`data_versions.compare_with_backend`）再调本函数。句柄可注入（测试用），
     未给则走 `_make_ddb_table` 钩子。异常：`RunListIndexUnavailable` 与 DescribeTable 的 AWS 异常原样上抛。
     """
     from gherkai_core.adapters.run_store.ddb import DynamoDBRunStore
@@ -1527,7 +1527,7 @@ def _make_ecs_client(*, region, profile):
 
 
 def _make_ssm_client(*, region, profile):
-    """boto3 ssm client（读后端 SSM 参数：版本戳、worker variant 映射与默认指针、Device Farm 项目 ARN）。"""
+    """boto3 ssm client（读后端 SSM 参数：数据版本参数、版本戳、worker variant 映射与默认指针、Device Farm 项目 ARN）。"""
     import boto3
     return boto3.session.Session(profile_name=profile, region_name=region).client("ssm")
 
@@ -1643,24 +1643,20 @@ def build_fargate_engines(
 
 
 # ============================================================================
-# 版本 skew（ADR 0037 决策 7）：CLI 版本 vs 后端 SSM 版本戳，三态齐全 + 非纯净版本跳过。
-# **住产品本体、不住入口前端**：CLI 的 cloud 入口与 doctor、部署包的 push-worker / list-workers 都比「自己 vs 后端」，
-# 将来的 WebUI 复用同一处（推进器不读版本戳，只核 definition 的结构版本），判据与措辞单点维护、
-# 不在第二处复刻（同 names 抽包的理由）。比对是纯函数（不连 AWS）；读戳是下面 read_backend_version 的事。
+# 按发行版本比 CLI 与后端版本戳，调用方是 `doctor` 的版本一行与部署包的 push-worker / list-workers。云端各命令开头比的是数据版本
+# （`gherkai_runtime.data_versions`），不经这里。比对是纯函数（不连 AWS）；读戳是下面 read_backend_version 的事。
 # ============================================================================
 
 SKEW_OK = "ok"        # release 段相同
-SKEW_WARN = "warn"    # CLI 旧于后端 / 后端无戳且本 run 不要求戳——警告不拦
-SKEW_BLOCK = "block"  # CLI 新于后端，或后端无戳而本 run 要求戳——调用点以退出码 2 结束，无放行口
+SKEW_WARN = "warn"    # CLI 旧于后端 / 后端无戳——警告不拦
+SKEW_BLOCK = "block"  # CLI 新于后端——调用点以退出码 2 结束，无放行口
 SKEW_SKIP = "skip"    # 任一侧非纯发行版（或自身版本取不到）——无从比较
 
 
 def read_backend_version(*, prefix: str, region=None, profile=None, ssm=None) -> str | None:
-    """读后端版本戳 SSM 参数（`ssm_path(prefix, BACKEND_VERSION_KEY)`，由 stack 资源随部署事务写入，ADR 0037 决策 6）。
-
-    **`ParameterNotFound` → 返回 None、不抛**：戳缺失是本机制之前部署环境的正常态，决策 7 判它「警告不拦」；
-    若在此翻成异常一路以退出码 2 结束，所有现存部署会被 preflight 锁死（决策 7 明写要避免的那个后果）。其余 botocore
-    异常（凭证/region/权限/网络）照抛——由入口前端归到自己的退出码层。
+    """读后端版本戳 SSM 参数（`ssm_path(prefix, BACKEND_VERSION_KEY)`，由 stack 资源随部署事务写入，ADR 0037 决策 6），只供
+    `check_backend_skew`：`ParameterNotFound` → None，其余 botocore 异常（凭证/region/权限/网络）照抛、由入口前端归到自己的退出码层。
+    要放进说明的版本戳读数（三种读取结果分开）是 `data_versions.read_backend_release`。
     ssm client 可注入（测试）；未注入则经 `_make_ssm_client` 惰性建，与读其余后端 SSM 参数同一条 session/region 解析。
     """
     if ssm is None:
@@ -1704,16 +1700,7 @@ def _release_cmp(a: str, b: str) -> int | None:
     return (ra > rb) - (ra < rb)
 
 
-def run_requires_backend_stamp(jobs: Iterable[Job], *, tunneled: bool) -> bool:
-    """这次 run 是否要求云端后端带版本戳（ADR 0037 决策 7 的缺戳例外）：有 job 带设备目标，或给了 `--expose-local`（tunneled，
-    运行定义会带会话预热地址）即是——无戳的旧后端会丢掉这两类字段，worker 只能把它变成空判定集或在 401 页上执行，旧归约端仍可能
-    判 PASSED（ADR 0051 决策 13）。在生成运行定义之前按各 job 的目标与命令行参数对整次 run 判断（ADR 0035 决策 3「云端
-    `submit`」）：版本闸早于起隧道，那时还没有预热地址可看。"""
-    return tunneled or any(not j.target.is_desktop for j in jobs)
-
-
-def check_version_skew(ssm_version: str | None, cli_version: str | None, *, prefix: str,
-                       requires_stamp: bool = False) -> tuple[str, str]:
+def check_version_skew(ssm_version: str | None, cli_version: str | None, *, prefix: str) -> tuple[str, str]:
     """比 CLI 版本与后端版本戳 → `(verdict, message)`，verdict 取 ok / warn / block / skip 之一（ADR 0037 决策 7）。
 
     message 是给人看的整句（ok 判定为空串，调用点 `if message:` 即可）；**退出码留给调用点**——`block` 一律以退出码 2 结束
@@ -1721,9 +1708,7 @@ def check_version_skew(ssm_version: str | None, cli_version: str | None, *, pref
     后果不可知且静默；uvx 按版本临时运行同版本 CLI 零成本，放行口没有真实需求）。其余三种判定只打一行、不拦。
 
     判序——「无从比较」一律先于「比较结果」：
-    1. **戳缺失**（`ssm_version` 为 None/空）→ 默认 warn + 提示部署方运行一次 `gherkai deploy` 写入（**不可一律判成退出码 2**，
-       否则本机制之前部署的所有环境被 preflight 锁死，决策 7 明写要避免的后果）；**例外**：`requires_stamp=True`（本 run
-       带设备目标或给了 `--expose-local`，见 `run_requires_backend_stamp`）时判 block、无放行口。两条缺戳消息都写出该部署的参数路径
+    1. **戳缺失**（`ssm_version` 为 None/空）→ warn + 提示部署方运行一次 `gherkai deploy` 写入。缺戳消息写出该部署的参数路径
        `ssm_path(prefix, BACKEND_VERSION_KEY)`，使用方可直接复制去查（与 `_no_default_pointer_error` 同一写法），故 `prefix` 必给。
     2. **自身版本取不到**（`cli_version` 为 None：未装成包、从源码直接运行）→ skip。**`cli_version` 必给、不缺省成本包
        版本**：比的对象是「写任务定义那一方」（CLI）的版本，由调用点提供；editable 开发树里各包版本各自漂
@@ -1737,12 +1722,6 @@ def check_version_skew(ssm_version: str | None, cli_version: str | None, *, pref
     mine = cli_version
     if not ssm_version:
         stamp_path = _names.ssm_path(prefix, _names.BACKEND_VERSION_KEY)
-        if requires_stamp:
-            # 缺戳例外（决策 7）：带设备目标或给了 --expose-local 的 run 不能提交给没有版本戳的旧后端——block 无放行口
-            return SKEW_BLOCK, (
-                f"后端没有版本戳（SSM 参数 {stamp_path}），这个部署早于设备目标与会话预热功能，"
-                "带设备目标或使用 --expose-local 的 run 不能提交到它。请部署方先升级部署：gherkai deploy"
-            )
         return SKEW_WARN, (
             f"提示：后端没有版本戳（SSM 参数 {stamp_path}），该部署早于版本戳机制，"
             "本次不比对版本、照常执行。请部署方运行一次 gherkai deploy 写入版本戳。"
@@ -1770,24 +1749,21 @@ def check_version_skew(ssm_version: str | None, cli_version: str | None, *, pref
 
 
 def check_backend_skew(*, prefix: str, cli_version: str | None, region=None, profile=None,
-                       ssm=None, requires_stamp: bool = False) -> tuple[str, str, str | None]:
-    """读后端版本戳 + 判 skew 一步到位（ADR 0037 决策 7）——**编排住产品本体、不住入口前端**：CLI、部署包与将来的
-    WebUI 要做「自己 vs 后端」比对都调这一处（推进器不做这项比对），判据、措辞与「戳缺失→警告不拦」的分叉单点维护。
-    **调用次序约定：先于 `preflight_cloud_resources`**——skew 的修复动作是部署方运行一次 `gherkai deploy`，那一步
-    同时把资源建齐/补齐；先报「表不存在」只会把人引去查 `--prefix`、绕一圈回到同一个动作。
+                       ssm=None) -> tuple[str, str, str | None]:
+    """读后端版本戳 + 判 skew 一步到位，调用方是 `doctor` 的版本一行与部署包的 push-worker / list-workers。
     读戳的异常（凭证/region/权限）原样抛，由调用方归到自己的退出码层（与 `read_backend_version` 一致）。
     **戳一并返回**（第三元）：调用方的说明要写后端的版本（`doctor` 的版本一行、`push-worker` 的出路），全程只读一次 SSM、
     不让调用方为了拿戳绕开本函数自己读一遍。
     """
     stamp = read_backend_version(prefix=prefix, region=region, profile=profile, ssm=ssm)
-    verdict, message = check_version_skew(stamp, cli_version, prefix=prefix, requires_stamp=requires_stamp)
+    verdict, message = check_version_skew(stamp, cli_version, prefix=prefix)
     return verdict, message, stamp
 
 
 # ============================================================================
 # worker variant 解析（ADR 0038）：variant 名 → 各引擎的 task-def **revision** ARN。
 # **住产品本体、不住入口前端**：提交侧 preflight（严格拦下、退出码 2 并打印）与 doctor 的默认 variant 标注读的是同一批 SSM
-# 参数、同一套 miss 判据——各写一遍必漂（同 names 抽包、同 check_backend_skew 的理由）。推进器不读 SSM：definition 缺
+# 参数、同一套 miss 判据——各写一遍必漂，判据与说明只在这一处维护（同 names 抽包的理由）。推进器不读 SSM：definition 缺
 # worker_task_defs 按定义违约标 error、不解析默认指针（ADR 0038「读侧不留兼容路径」）。
 # ============================================================================
 
@@ -2088,7 +2064,7 @@ def preflight_cloud_resources(
     region=None, profile=None, ecs=None, ddb=None, lam=None,
 ) -> str | None:
     """fail-fast 探 cloud 资源存在性（ADR 0033 preflight 节）——用已解析 prefix 拼出的名去探，探测不过返回一句**点名 prefix** 的说明
-    （调用方据此以退出码 2 结束），全在返回 None。别运行到一半才因资源缺失而失败。调用方先比云端后端接口版本（`check_backend_skew`）：
+    （调用方据此以退出码 2 结束），全在返回 None。别运行到一半才因资源缺失而失败。调用方先比云端后端接口版本（`data_versions`）：
     这个前缀下没有部署后端在那一步报出，这里不再断定原因。
 
     云端后端只有 `submit`，它建 run、交后端推进，故 runs 表 + events 表 + cluster + `task_defs`（本 run 用到引擎的 task-def）恒探，

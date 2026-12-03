@@ -276,9 +276,9 @@ def test_config_prefix_sits_below_env_and_flag(tmp_path, monkeypatch, capsys):
 
     def gate(target):
         seen.append(target.prefix)
-        return 2, None
+        return 2
 
-    monkeypatch.setattr(m, "_cloud_skew_gate", gate)
+    monkeypatch.setattr(m, "_cloud_data_versions_gate", gate)
     monkeypatch.setattr(compose, "resolve_region", lambda r, p, **kw: "us-east-1")
     monkeypatch.delenv("AWS_RESOURCE_PREFIX", raising=False)
     assert m.main(["status", "r"]) == 2                     # backend 由配置给出 → 走云端
@@ -680,6 +680,24 @@ def test_cloud_submit_only_notes_a_malformed_local_project_arn(tmp_path, monkeyp
     assert "project-arn 不生效" in capsys.readouterr().err
 
 
+def test_cloud_submit_with_a_device_target_is_judged_only_by_the_data_versions(tmp_path, monkeypatch, capsys):
+    """带设备目标的云端 submit 同样只看数据版本（ADR 0037 决策 7 总则 2，桌面目标与带隧道的两种见 test_backend_cloud 与
+    test_tunnel_cli）：三个值与本方相同即照常提交，开头只读一次数据版本参数、不读版本戳，后端没有记下发行版本也不影响提交。"""
+    from _backend_data_versions import stub_backend_data_versions
+    from gherkai_runtime import data_versions as dv
+    from test_backend_cloud import _patch_cloud_handles
+
+    monkeypatch.chdir(tmp_path)
+    _android_env(monkeypatch)
+    _toml(tmp_path, f"[devices.android]\narn = '{DEV_ARN}'\n")
+    _patch_cloud_handles(monkeypatch, [])
+    reads: list = []
+    stub_backend_data_versions(monkeypatch, release=dv.BackendRelease(dv.ReleaseRecord.NOT_RECORDED), reads=reads)
+    monkeypatch.setattr(compose, "read_device_farm_project", lambda **kw: "arn:aws:devicefarm:us-west-2:333333333333:project:cloud")
+    assert m.main(["submit", str(_feature(tmp_path, DEVICE_FEATURE)), "--backend", "cloud", "--region", "us-east-1", "--prefix", "p-"]) == 0
+    assert [r[0] for r in reads] == ["data-versions"]
+
+
 # ---- 应用安装包：定位、上传与填位置（ADR 0051 决策 9、ADR 0048 决策 3）----
 
 APP_FEATURE_TWO_SCOPES = ("Feature: F\n  @scope:a @device:android @app:wiki\n  Scenario: a\n    When \"做事\"\n"
@@ -855,11 +873,11 @@ def test_cloud_config_reaches_every_cloud_command_and_resource_names_follow_the_
     monkeypatch.setattr(compose, "resolve_region", lambda r, p, **kw: r or kw.get("config_region"))  # 不摸 profile config
     seen: list = []
 
-    def gate(target, **kw):
+    def gate(target):
         seen.append((target.prefix, target.runs_table, target.bucket, target.region, target.profile))
-        return 2, None
+        return 2
 
-    monkeypatch.setattr(m, "_cloud_skew_gate", gate)
+    monkeypatch.setattr(m, "_cloud_data_versions_gate", gate)
     assert m.main(["status", "r"]) == 2
     assert m.main(["explain", "r"]) == 2
     assert seen == [("p-", "p-runs", "p-artifacts", "eu-west-1", "team")] * 2

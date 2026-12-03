@@ -59,7 +59,7 @@ DATA_VERSIONS_FIELDS = (RUN_RECORD_FORMAT_FIELD, WORKER_PROTOCOL_FIELD, BACKEND_
 
 # 后端 SSM 参数的相对键（全路径为 `ssm_path(prefix, 键)`；参数全集与各自的写者见 ADR 0038「SSM 参数与命名真源」）。
 # 调用点一律引常量、不写裸字面量——推送方/解析方/IaC/Lambda 拼的必须是同一个键。
-BACKEND_VERSION_KEY = "version"        # 后端版本戳（stack 资源随部署事务写；提交侧 skew 比对读）
+BACKEND_VERSION_KEY = "version"        # 后端版本戳（stack 资源随部署事务写；只作事实，放进比不上时的说明与显示后端发行版本的地方）
 DATA_VERSIONS_KEY = "data-versions"  # 数据版本参数（stack 资源随部署事务写，ADR 0037 决策 6；名字属跨版本不变的约定，见上一段）
 # 版本戳的值在部署时取不到发行版本时写下的字面量（ADR 0037 决策 6「版本戳」）：写的一方、stack 对传入值的校验与显示的一方共用这一个，
 # 读到它的地方显示为「未知」

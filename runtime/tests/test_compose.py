@@ -2224,7 +2224,7 @@ def test_fargate_stop_timeout_max_is_the_platform_cap():
     assert compose.FARGATE_STOP_TIMEOUT_MAX_S == 120
 
 
-# ---- 版本 skew（ADR 0037 决策 7）：读戳 + 三态齐全 + 非纯净跳过 ----
+# ---- 按发行版本比版本戳（doctor 的版本一行与部署包的 push-worker / list-workers）：读戳 + 三态齐全 + 非纯净跳过 ----
 
 class _StampSsm:
     """假 ssm：读版本戳参数。`value=None` 模拟 `ParameterNotFound`（本机制之前部署的环境）。"""
@@ -2252,7 +2252,7 @@ def test_read_backend_version_reads_prefixed_path():
 
 
 def test_read_backend_version_missing_parameter_is_none_not_raise():
-    """`ParameterNotFound` → None（决策 7 判「警告不拦」）——若翻成异常，本机制之前部署的所有环境会被锁死。"""
+    """`ParameterNotFound` → None，由 `check_backend_skew` 判成 warn。"""
     ssm = _StampSsm(None, error=_client_error("ParameterNotFound"))
     assert compose.read_backend_version(prefix="g-", ssm=ssm) is None
 
@@ -2386,37 +2386,6 @@ def test_resolve_cloud_target_config_layer_after_env_before_default(monkeypatch)
     assert (t.prefix, t.runs_table, t.bucket) == ("env-", "env-runs", "env-artifacts")   # 配置文件不越过环境变量
     t = compose.resolve_cloud_target(prefix="flag-", config_prefix="cfg-")
     assert (t.prefix, t.runs_table, t.bucket) == ("flag-", "flag-runs", "flag-artifacts")
-
-
-# ---- 缺戳例外（ADR 0037 决策 7）：带设备目标或给了 --expose-local 的 run 遇无戳后端即 block ----
-
-def test_skew_missing_stamp_blocks_when_run_requires_it():
-    verdict, msg = compose.check_version_skew(None, "1.5.0", prefix="g-", requires_stamp=True)
-    assert verdict == compose.SKEW_BLOCK and "没有版本戳" in msg and "gherkai deploy" in msg
-    assert "/g-backend/version" in msg and "<prefix>" not in msg
-    verdict, msg = compose.check_version_skew(None, "1.5.0", prefix="g-", requires_stamp=False)
-    assert verdict == compose.SKEW_WARN
-    assert compose.check_version_skew("1.5.0", "1.5.0", prefix="g-", requires_stamp=True) == (compose.SKEW_OK, "")  # 有戳照常比对
-
-
-def test_run_requires_backend_stamp_predicate():
-    """在生成运行定义之前按各 job 的目标与有没有给 --expose-local 判断（ADR 0035 决策 3「云端 `submit`」）：桌面且不经隧道为假，
-    有任一设备目标或经隧道为真；混合目标同样为真。"""
-    from gherkai_core.model import Job, Scenario, Step, Target
-
-    scs = (Scenario(id="f:1", name="n", steps=(Step(0, "When", "x"),)),)
-    desktop = Job(scope_id="d", scope_name="d", engine="midscene", scenarios=scs, timeout_s=300.0)
-    device = Job(scope_id="a", scope_name="a", engine="midscene", scenarios=scs, timeout_s=1500.0, target=Target(device="android", ui_kind="web"))
-    table = {
-        ((desktop,), False): False,
-        ((desktop,), True): True,
-        ((desktop, device), False): True,
-        ((device,), False): True,
-        ((device,), True): True,
-    }
-    for (jobs, tunneled), expected in table.items():
-        assert compose.run_requires_backend_stamp(jobs, tunneled=tunneled) is expected, (jobs, tunneled)
-    assert compose.run_requires_backend_stamp(iter([desktop, device]), tunneled=False) is True  # 只遍历一次的迭代器同样可用
 
 
 def test_new_run_id_takes_its_time_prefix_from_the_given_instant(monkeypatch):

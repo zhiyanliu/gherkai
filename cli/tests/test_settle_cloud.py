@@ -2,10 +2,10 @@
 决策六到八，退出码见 ADR 0031 决定五）。判定与动作在 runtime 的 settle 模块，归类与各种读写失败在 runtime/tests；这里核的是两个入口
 怎样调用它（云端第一次处置只判定、报告前缀比对的时机与次数）、输出、各句说明与退出码。
 
-证据边界：runs 表与产物桶是 moto 的内存实现（先盖假凭证、再 mock，绝不连真 AWS），建 run 走生产的 `DynamoDBRunStore.create_run`，处置、
-列举、索引就绪检查与报告都经生产代码读写它们。替身只有三处：两个推进 Lambda 的 GetFunction（`_FakeLambda`：返回配置好的环境变量，
-或抛指定的错误，并记下调用；用到 GetFunction 之外的任何操作即令用例失败，这个失败吞不掉，所以处置方调用 kicker 不会被照不出）、云端
-后端接口版本的比对（读戳与判定放行，它自己的判据在 runtime 的 compose 测试里），以及墙钟（`compose.now`）。真实 AWS 上受限角色得到的
+证据边界：runs 表、产物桶与参数存储是 moto 的内存实现（先盖假凭证、再 mock，绝不连真 AWS），建 run 走生产的 `DynamoDBRunStore.create_run`，
+处置、列举、索引就绪检查与报告都经生产代码读写它们；参数存储里写着本方的三个数据版本，开头比云端后端接口版本经生产的读函数读它。替身
+只有两处：两个推进 Lambda 的 GetFunction（`_FakeLambda`：返回配置好的环境变量，或抛指定的错误，并记下调用；用到 GetFunction 之外的
+任何操作即令用例失败，这个失败吞不掉，所以处置方调用 kicker 不会被照不出），以及墙钟（`compose.now`）。真实 AWS 上受限角色得到的
 错误码、读量与时延不在这里，列在部署之后要核的项里。
 """
 from __future__ import annotations
@@ -22,7 +22,7 @@ from gherkai_core.model import Job, RunMeta, Scenario, Status, Step
 from gherkai_core.persist import initial_run_state
 from gherkai_core.run_status import RUN_ENDINGS
 from gherkai_core.serialize import instant_to_iso
-from gherkai_runtime import compose, names, settle
+from gherkai_runtime import compose, data_versions, names, settle
 
 NOW = datetime(2030, 1, 1, 12, 0, tzinfo=timezone.utc)
 PAST = NOW - timedelta(seconds=301)      # 已过期限加 300 秒
@@ -65,7 +65,7 @@ def _job(sid: str) -> Job:
 
 @pytest.fixture
 def cloud(monkeypatch):
-    """moto 上的 runs 表（带状态分组索引）与产物桶、两个推进 Lambda 的替身、放行的版本比对与可调的墙钟。"""
+    """moto 上的 runs 表（带状态分组索引）、产物桶与写着本方三个数据版本的参数、两个推进 Lambda 的替身与可调的墙钟。"""
     import boto3
     from moto import mock_aws
 
@@ -92,12 +92,13 @@ def cloud(monkeypatch):
             BillingMode="PAY_PER_REQUEST")
         s3 = boto3.client("s3", region_name="us-east-1")
         s3.create_bucket(Bucket=BUCKET)
+        boto3.client("ssm", region_name="us-east-1").put_parameter(
+            Name=names.ssm_path(PREFIX, names.DATA_VERSIONS_KEY), Value=json.dumps(data_versions.local_data_versions()),
+            Type="String")
         writer = DynamoDBRunStore(table, jobs_objects=S3JobsObjects(s3, BUCKET, names.DEFINITIONS_PREFIX))
         clock = {"now": NOW}
         lam = _FakeLambda()
         monkeypatch.setattr(compose, "_make_lambda_client", lambda *, region, profile: lam)
-        monkeypatch.setattr(compose, "read_backend_version", lambda **kw: "<stub 版本戳>")
-        monkeypatch.setattr(compose, "check_version_skew", lambda *a, **kw: ("ok", ""))
         monkeypatch.setattr(compose, "now", lambda: clock["now"])
 
         class Cloud:
@@ -603,7 +604,12 @@ def test_cloud_settle_runs_listing_not_read_in_full_says_runs_were_not_read(clou
 
 def test_cloud_record_failure_on_a_missing_table_names_it_and_how_its_name_was_made(cloud, capsys):
     """运行状态表不存在（GetItem 得到 ResourceNotFoundException）：类别是表或索引不存在，说出缺的表与它的名字怎样由 --prefix 拼出（名字
-    只由前缀推出，ADR 0033「命名」一节）。不断定原因，也不说检查凭证或网络。settle-runs 与等待中的 status --wait 同一句怎么办。"""
+    只由前缀推出，ADR 0033「命名」一节）。不断定原因，也不说检查凭证或网络。settle-runs 与等待中的 status --wait 同一句怎么办。
+    这个前缀下记着数据版本（开头的比对通过），只是表不在。"""
+    import boto3
+
+    boto3.client("ssm", region_name="us-east-1").put_parameter(
+        Name=names.ssm_path("other-", names.DATA_VERSIONS_KEY), Value=json.dumps(data_versions.local_data_versions()), Type="String")
     args = ["--prefix", "other-"]
     where = "用 --prefix='other-' 拼出的运行状态表 other-runs 不存在"
     rc, out, err = _main(capsys, "settle-runs", R5, *CLOUD, *args)
@@ -612,6 +618,22 @@ def test_cloud_record_failure_on_a_missing_table_names_it_and_how_its_name_was_m
     rc, out, err = _main(capsys, "status", R5, *CLOUD, "--wait", *args)
     assert (rc, out) == (2, "")
     assert _one_line(err).endswith(f"本命令没有把它记为已结束；{where}。")
+
+
+@pytest.mark.parametrize("command", [["settle-runs"], ["settle-runs", R5], ["status", R5, "--wait"]],
+                         ids=["settle-runs", "settle-runs run_id", "status --wait"])
+def test_cloud_prefix_without_a_backend_ends_at_the_data_versions_read(command, cloud, capsys, monkeypatch):
+    """这个前缀与区域下没有部署后端（参数存储里没有它的数据版本参数）：两个处置入口在开头的比对那一步以退出码 2 结束，经生产的读函数
+    读 moto 上的参数存储，说明点名参数的完整路径与区域，不先报表不存在，也不读两个推进 Lambda。"""
+    from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH
+
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
+    rc, out, err = _main(capsys, *command, *CLOUD, "--prefix", "nobody-")
+    assert (rc, out) == (2, "")
+    assert err.splitlines() == [
+        "在区域 us-east-1 的 /nobody-backend/data-versions 读不到这个后端记下的数据版本（这个前缀与区域下也没有记下发行版本）。"
+        f"本机 gherkai 1.5.0 的云端后端接口版本是 {names.BACKEND_INTERFACE_VERSION}。{DATA_VERSIONS_MUST_MATCH}"]
+    assert cloud.lam.calls == []
 
 
 @pytest.mark.parametrize("finished_by", ["error-variant", "settled"])
@@ -992,9 +1014,9 @@ def test_cloud_status_wait_on_a_run_deleted_while_waiting(deleted, cloud, capsys
             "请检查凭证、权限与 region 后重新执行；权限无误时，可能是这个 run 的提交记录已不完整。")
 
 
-def _interrupt_during(monkeypatch, name: str) -> list:
-    """把 compose 上的一次云端读（name）换成：记下这时 SIGINT 的处理器，向本进程发一次真实的 SIGINT，再照常执行原来的读。"""
-    real = getattr(compose, name)
+def _interrupt_during(monkeypatch, owner, name: str) -> list:
+    """把模块 owner 上的一次云端读（name）换成：记下这时 SIGINT 的处理器，向本进程发一次真实的 SIGINT，再照常执行原来的读。"""
+    real = getattr(owner, name)
     handlers: list = []
 
     def read(*a, **kw):
@@ -1002,7 +1024,7 @@ def _interrupt_during(monkeypatch, name: str) -> list:
         signal.raise_signal(signal.SIGINT)
         return real(*a, **kw)
 
-    monkeypatch.setattr(compose, name, read)
+    monkeypatch.setattr(owner, name, read)
     return handlers
 
 
@@ -1015,7 +1037,7 @@ def test_cloud_status_wait_installs_the_interrupt_handler_before_any_cloud_read(
     看到，说明没有改动、可以再执行同一条命令接着等待，退出码 130，不打回溯。"""
     cloud.run(R5, FUTURE)
     before = cloud.item(R5)
-    handlers = _interrupt_during(monkeypatch, "read_backend_version")
+    handlers = _interrupt_during(monkeypatch, data_versions, "read_backend_data_versions")
     monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("看到中断之后不再等待"))
     rc, out, err = _main(capsys, "status", R5, *CLOUD, "--wait")
     assert len(handlers) == 1 and _installed(handlers[0])
@@ -1024,13 +1046,14 @@ def test_cloud_status_wait_installs_the_interrupt_handler_before_any_cloud_read(
     assert cloud.item(R5) == before
 
 
-@pytest.mark.parametrize("read", ["read_backend_version", "check_run_list_index"])
-def test_cloud_settle_runs_installs_the_interrupt_handler_before_any_cloud_read(read, cloud, capsys, monkeypatch):
+@pytest.mark.parametrize(("owner", "read"), [(data_versions, "read_backend_data_versions"), (compose, "check_run_list_index")],
+                         ids=["data-versions", "list-index"])
+def test_cloud_settle_runs_installs_the_interrupt_handler_before_any_cloud_read(owner, read, cloud, capsys, monkeypatch):
     """不给 run 标识的 settle-runs：比云端后端接口版本或核对索引期间收到的 Ctrl-C 只被记下（处理器先于这两步装上），列举之后看到，
     不处置列出的 run，先输出（没有处理任何 run），再说明没有改动任何记录，退出码 130，不打回溯。"""
     cloud.run(R5, PAST)
     before = cloud.item(R5)
-    handlers = _interrupt_during(monkeypatch, read)
+    handlers = _interrupt_during(monkeypatch, owner, read)
     rc, out, err = _main(capsys, "settle-runs", *CLOUD, "--json")
     assert len(handlers) == 1 and _installed(handlers[0])
     assert rc == 130 and json.loads(out)["runs"] == []

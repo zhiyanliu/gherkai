@@ -12,7 +12,7 @@
   建 run 撞 AWS 错同样以退出码 2 结束（ADR 0030 决定七「失败退出码分层」）；
 - CLI 一侧不装配 FargateEngine：起 worker task 的是推进器 Lambda（ADR 0016 决策 C），云端 submit 只写提交记录；
 - artifacts 在 cloud 下是 s3://+ddb:// 形态；
-- **三道闸的次序与退出码**：版本 skew → 资源 preflight → worker 镜像 variant 解析，
+- **三道闸的次序与退出码**：数据版本 → 资源 preflight → worker 镜像 variant 解析，
   前一道拦下时后面的一次都不执行；variant miss 即以退出码 2 结束、不回落（ADR 0037 决策 7 / 0038）；解析结果进 definition
   （ADR 0038「运行时与 preflight」的「选择进 definition」条）；
 - 带 `--expose-local` 时起不来守护进程、守护进程起隧道失败或在回报之前崩溃都以退出码 2 结束、不建 run；run 已存在时同样以
@@ -27,8 +27,12 @@ from pathlib import Path
 import pytest
 
 from gherkai_cli import __main__ as m
+from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH
+from gherkai_runtime import data_versions as _dv
+from gherkai_runtime import names as _names
 from gherkai_runtime import tunnel as gtunnel
 
+from _backend_data_versions import stub_backend_data_versions, with_interface
 from _inline_children import inline_children  # noqa: F401 —— 夹具：submit 启动的后台进程在线程里执行
 from test_main import _fake_schedule_factory
 
@@ -81,19 +85,12 @@ class _FakeS3:
         self.puts.append(kw)
 
 
-def _patch_skew(monkeypatch, record=None, *, skew=("ok", "")):
-    """把版本 skew 闸（ADR 0037 决策 7）patch 成默认放行且静默：读戳不建 ssm client、判定直接给 `skew`。
-
-    两处都得 patch——`read_backend_version` 否则真去读 SSM、`check_version_skew` 否则会对 dev 版打「跳过比对」
-    提示行、污染其它断言。skew 自身的判据在 runtime 的 compose 测试里验；此处只让云端路径通过这道闸。
-    """
-    def fake_read_version(**kwargs):
-        if record is not None:
-            record.append(("ssm", "read_backend_version", kwargs.get("prefix")))
-        return "<stub 版本戳>"
-
-    monkeypatch.setattr(m.compose, "read_backend_version", fake_read_version)
-    monkeypatch.setattr(m.compose, "check_version_skew", lambda *a, **kw: skew)
+def _patch_data_versions(monkeypatch) -> list:
+    """云端命令开头读后端数据版本的那一步换成替身（`_backend_data_versions`），读到本方的三个值、不建 ssm client；返回记下各次读的列表。
+    比较与说明照常经生产代码，判读与说明的逐字在 runtime 的 test_backend_data_versions 里验。"""
+    reads: list = []
+    stub_backend_data_versions(monkeypatch, reads=reads)
+    return reads
 
 
 _STUB_DIGEST = "sha256:" + "ab" * 32   # 64 位十六进制，形态同真 manifest digest（打印缩到前 12 位）
@@ -103,17 +100,15 @@ def _stub_revision(engine: str) -> str:
     return f"arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-{engine}-worker:7"
 
 
-def _patch_cloud_handles(monkeypatch, record, *, preflight_err=None, skew=("ok", ""),
-                         variant_err=None, resolved_variant="base"):
-    """patch store 钩子 + preflight（默认放行）+ 版本 skew 闸 + worker variant 闸（都默认放行）返回记录调用的
-    fake（不连真 AWS）。
+def _patch_cloud_handles(monkeypatch, record, *, preflight_err=None, variant_err=None, resolved_variant="base"):
+    """patch store 钩子 + preflight（默认放行）+ 开头读后端数据版本的一步（读到本方的三个值）+ worker variant 闸（默认放行）返回
+    记录调用的 fake（不连真 AWS）。
 
     preflight_cloud_resources 默认 patch 成返回 preflight_err（None 表示资源都在、放行）——它自己建 boto client 探活，
     测试里不真探，只验「接线调它 + 它的返回决定要不要以退出码 2 结束」。返回 (fake_s3, made, preflight_calls)。
 
-    **版本 skew 闸（ADR 0037 决策 7）两处都 patch**：`read_backend_version`（否则真去建 ssm client 读 SSM）与
-    `check_version_skew`（默认判 `ok`，即无提示行，让本文件其它断言不被 skew 噪声干扰）。`skew=` 可换判定，
-    skew 自身的判据在 runtime 的 compose 测试里验、此处只验接线。
+    **开头读后端数据版本**的替身见 `_patch_data_versions`，每次读记进 `made["data_versions"]`；要后端记下别的值，在本函数之后再调
+    `stub_backend_data_versions`。
 
     **worker variant 闸（ADR 0038）同理 patch `resolve_worker_variant`**：它的真实实现要读 SSM 映射 + 探 ECS/ECR。
     默认给每个被问到的引擎一条假 resolution（variant 取显式给的 `--worker-variant`，缺省则 `resolved_variant`
@@ -123,7 +118,7 @@ def _patch_cloud_handles(monkeypatch, record, *, preflight_err=None, skew=("ok",
     `build_fargate_engines` patch 成一调即失败：CLI 一侧不装配 FargateEngine（ADR 0016 决策 C），哪条路径调了它即红。
     """
     fake_s3 = _FakeS3(record)
-    made = {"ddb_tables": [], "s3_clients": [], "variant": []}
+    made = {"ddb_tables": [], "s3_clients": [], "variant": [], "data_versions": None}
     preflight_calls = []
 
     def fake_make_ddb(table, *, region, profile):
@@ -155,7 +150,7 @@ def _patch_cloud_handles(monkeypatch, record, *, preflight_err=None, skew=("ok",
             for e in kwargs["engines"]
         }
 
-    _patch_skew(monkeypatch, record, skew=skew)
+    made["data_versions"] = _patch_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "_make_ddb_table", fake_make_ddb)
     monkeypatch.setattr(m.compose, "_make_s3_client", fake_make_s3)
     monkeypatch.setattr(m.compose, "preflight_cloud_resources", fake_preflight)
@@ -439,7 +434,7 @@ def test_cloud_commands_ignore_the_retired_per_resource_env_vars(tmp_path, monke
 def test_cloud_submit_missing_boto3_exits_2(tmp_path, monkeypatch, capsys):
     # 缺 boto3：preflight 的 import boto3 抛 ImportError → 退出码 2 + 报错点名 boto3（CLI 只转述 ImportError；
     # 库消费者装 `gherkai-core[aws]` extra 补，ADR 0037 决策 2c 起 CLI 发行包自带）
-    _patch_skew(monkeypatch)
+    _patch_data_versions(monkeypatch)
 
     def boom_import(**k):
         raise ImportError("No module named 'boto3'")
@@ -467,8 +462,8 @@ def test_cloud_submit_preflight_missing_resource_exits_2_names_prefix(tmp_path, 
 # ---- 一个 run 的规模上限（ADR 0025「一个 run 的规模上限」）：云端 submit 与 plan 同一句说明、退出码 2，没有连云端 ----
 
 def test_cloud_submit_over_the_job_cap_exits_2_before_any_cloud_call(tmp_path, monkeypatch, capsys):
-    """两个后端同一个数：501 个 job 的 run 在云端 submit 上同样在计划阶段被拒，说明与 plan 逐字相同；版本闸、资源检查与建 run
-    一次都没有执行。"""
+    """两个后端同一个数：501 个 job 的 run 在云端 submit 上同样在计划阶段被拒，说明与 plan 逐字相同；数据版本比对、资源检查与
+    建 run 一次都没有执行。"""
     from test_main import _size_cap_line, _write_feature_with_jobs
 
     record: list = []
@@ -1112,7 +1107,7 @@ def test_status_cloud_artifacts_follow_the_prefix_and_report_dir(monkeypatch, ca
                 return _META_HEADER
             return {"Item": {"run_id": "r1", "item_type": "STATE", "status": "passed", "jobs": {}}}
 
-    _patch_skew(monkeypatch)
+    _patch_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _PassedTable())
     assert m.main(["status", "r1", "--backend", "cloud", "--prefix", "t-", "--report-dir", "runs",
                    "--region", "us-east-1", "--json"]) == 0
@@ -1134,7 +1129,7 @@ def test_status_cloud_reads_only_the_head_and_never_builds_an_s3_client(monkeypa
                 return _META_HEADER
             return {"Item": {"run_id": "r1", "item_type": "STATE", "status": "passed", "jobs": {}}}
 
-    _patch_skew(monkeypatch)
+    _patch_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _PassedTable())
     monkeypatch.setattr(m.compose, "_make_s3_client", lambda **kw: pytest.fail("不带 --wait 的 status 不该起 S3 client"))
     assert m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1", "--json"]) == 0
@@ -1204,7 +1199,7 @@ def test_status_cloud_exits_2_when_the_definition_header_read_hits_an_aws_error(
                 raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "denied"}}, "GetItem")
             return {"Item": {"run_id": "r1", "item_type": "STATE", "status": "passed", "jobs": {}}}
 
-    _patch_skew(monkeypatch)
+    _patch_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _Table())
     rc = m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1"])
     assert rc == 2 and reads == ["META"] and "云端不可达" in capsys.readouterr().err
@@ -1221,7 +1216,7 @@ def test_status_cloud_exits_2_when_the_first_state_read_hits_an_aws_error(monkey
                 return _META_HEADER
             raise ClientError({"Error": {"Code": "ResourceNotFoundException", "Message": "no table"}}, "GetItem")
 
-    _patch_skew(monkeypatch)
+    _patch_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "_make_ddb_table", lambda t, *, region, profile: _Table())
     rc = m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1"])
     assert rc == 2 and "云端不可达" in capsys.readouterr().err
@@ -1237,7 +1232,7 @@ def test_status_cloud_pending_run_gives_no_hint(monkeypatch, capsys):
             return {"Item": {"run_id": "r1", "item_type": "STATE", "status": "pending", "detached": True,
                              "jobs": {"a": {"scope_id": "a", "status": "pending"}}}}
 
-    _patch_skew(monkeypatch)
+    _patch_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "_make_ddb_table", lambda t, *, region, profile: _Table())
     rc = m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1"])
     cap = capsys.readouterr()
@@ -1448,110 +1443,245 @@ def test_cloud_submit_ignores_default_steps_dir_silently(tmp_path, monkeypatch, 
     assert "--steps-dir" not in capsys.readouterr().err
 
 
-# ---- 版本 skew 闸接线（ADR 0037 决策 7）：三态映射 + 「skew 先于资源 preflight」的次序 ----
-# skew 自身的判据（哪个版本组合判哪一类）在 runtime 的 test_compose 里验；这里只验前端的接线：
-# 判定 → 退出码/提示，以及 block 时**资源 preflight 一次都不执行**。
+# ---- 云端命令开头的数据版本比对（ADR 0037 决策 7「各入口比什么」「说明的要点」表）----
+# 判读、比较与逐字的说明在 runtime 的 test_backend_data_versions 里验；这里验前端的接线：五个云端入口开头比接口版本，比不上时以退出码 2
+# 结束、标准错误给那一句、标准输出为空，且不读其余云端资源；云端 submit 用同一次读数接着比另两项，都在资源 preflight 之前。
 
-def test_skew_block_stops_submit_before_resource_preflight(tmp_path, monkeypatch, capsys):
-    """block → 以退出码 2 结束，且资源 preflight 一次都没执行、runs 表没碰（决策 7 的次序：skew 先）。
+_LOCAL = _dv.local_data_versions()
+_REAL_READ = _dv.read_backend_data_versions
+_REAL_READ_RELEASE = _dv.read_backend_release
 
-    次序不是审美：skew 的修复动作是部署方运行 `gherkai deploy`，那一步同时把资源建齐——先报「表/task-def
-    不存在」只会把人引去查 --prefix，绕一圈回到同一个动作。
-    """
+_ENTRY_ARGV = {
+    "submit": lambda tmp_path: ["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"],
+    "status": lambda tmp_path: ["status", "r1", "--backend", "cloud", "--region", "us-east-1", "--json"],
+    "status --wait": lambda tmp_path: ["status", "r1", "--backend", "cloud", "--region", "us-east-1", "--wait", "--json"],
+    "explain": lambda tmp_path: ["explain", "r1", "--backend", "cloud", "--region", "us-east-1", "--json"],
+    "list-runs": lambda tmp_path: ["list-runs", "--backend", "cloud", "--region", "us-east-1", "--json"],
+    "settle-runs": lambda tmp_path: ["settle-runs", "--backend", "cloud", "--region", "us-east-1", "--json"],
+    "settle-runs run_id": lambda tmp_path: ["settle-runs", "r1", "--backend", "cloud", "--region", "us-east-1", "--json"],
+}
+
+
+def _interface_differs_line(cli: str = "1.6.0", backend_release: str = "1.5.0") -> str:
+    return (f"本机 gherkai {cli} 与这个云端后端（前缀 gherkai-，区域 us-east-1）的云端后端接口版本不同："
+            f"本机 {_LOCAL[_names.BACKEND_INTERFACE_FIELD]}，后端记下的是 {_LOCAL[_names.BACKEND_INTERFACE_FIELD] + 1}"
+            f"（后端记下的发行版本：{backend_release}）。没有读写这个后端的任何 run 记录。{DATA_VERSIONS_MUST_MATCH}")
+
+
+def _gate_lines(err: str) -> list[str]:
+    """标准错误里比对之后的各行：submit 在比对之前先打一行 plan 的计数，去掉它。"""
+    return [line for line in err.splitlines() if not line.startswith("plan: ")]
+
+
+def _forbid_other_cloud_reads(monkeypatch) -> None:
+    """开头的比对之后的每一种云端读与句柄一调即失败（比不上时一项都不该读）。"""
+    def forbidden(*a, **k):
+        raise AssertionError("数据版本比不上时不该读其余云端资源")
+
+    for name in ("_make_ddb_table", "_make_ddb_client", "_make_s3_client", "_make_lambda_client", "_make_ecs_client",
+                 "preflight_cloud_resources", "build_cloud_stores", "build_cloud_run_list_store", "resolve_worker_variant"):
+        monkeypatch.setattr(m.compose, name, forbidden)
+
+
+@pytest.mark.parametrize("command", list(_ENTRY_ARGV))
+def test_each_cloud_entry_ends_with_exit_2_when_the_interface_version_differs(command, tmp_path, monkeypatch, capsys):
+    reads: list = []
+    stub_backend_data_versions(monkeypatch, values=with_interface(_LOCAL[_names.BACKEND_INTERFACE_FIELD] + 1), reads=reads)
+    _forbid_other_cloud_reads(monkeypatch)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.6.0")
+    rc = m.main(_ENTRY_ARGV[command](tmp_path))
+    cap = capsys.readouterr()
+    assert (rc, cap.out) == (2, "")
+    assert _gate_lines(cap.err) == [_interface_differs_line()]
+    # 读一次数据版本参数，比不上之后另读一次版本戳，都用解析之后的前缀、区域与 profile（这里没有给 profile）
+    assert reads == [("data-versions", "gherkai-", "us-east-1", None), ("version", "gherkai-", "us-east-1", None)]
+
+
+@pytest.mark.parametrize("command", ["submit", "status", "list-runs"])
+def test_nothing_recorded_and_unreadable_contents_end_the_same_way(command, tmp_path, monkeypatch, capsys):
+    """这个前缀与区域下没有数据版本参数，或参数的内容读不懂：同样以退出码 2 结束、不读其余云端资源，各给自己那一句。"""
+    _forbid_other_cloud_reads(monkeypatch)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
+    stub_backend_data_versions(monkeypatch, found=False,
+                               release=_dv.BackendRelease(_dv.ReleaseRecord.NOT_RECORDED))
+    assert m.main(_ENTRY_ARGV[command](tmp_path)) == 2
+    assert _gate_lines(capsys.readouterr().err) == [
+        "在区域 us-east-1 的 /gherkai-backend/data-versions 读不到这个后端记下的数据版本（这个前缀与区域下也没有记下发行版本）。"
+        f"本机 gherkai 1.5.0 的云端后端接口版本是 {_LOCAL[_names.BACKEND_INTERFACE_FIELD]}。{DATA_VERSIONS_MUST_MATCH}"]
+    stub_backend_data_versions(monkeypatch, excerpt="v1")
+    assert m.main(_ENTRY_ARGV[command](tmp_path)) == 2
+    assert _gate_lines(capsys.readouterr().err) == [
+        f"/gherkai-backend/data-versions 的内容读不懂：v1（后端记下的发行版本：1.5.0；本机 gherkai 1.5.0）。{DATA_VERSIONS_MUST_MATCH}"]
+
+
+def test_the_comparison_runs_when_the_local_release_cannot_be_told(tmp_path, monkeypatch, capsys):
+    """从源码执行、取不到本机的发行版本时照常比较，不跳过；说明里本机一侧写「未知」，后端记下的是取不到时的字面量也写「未知」。"""
+    _forbid_other_cloud_reads(monkeypatch)
+    monkeypatch.setattr(m, "_installed_version", lambda: None)
+    stub_backend_data_versions(monkeypatch, values=with_interface(_LOCAL[_names.BACKEND_INTERFACE_FIELD] + 1),
+                               release=_dv.BackendRelease(_dv.ReleaseRecord.RECORDED, value=_names.UNKNOWN_RELEASE_VERSION))
+    assert m.main(_ENTRY_ARGV["status"](tmp_path)) == 2
+    assert _gate_lines(capsys.readouterr().err) == [_interface_differs_line(cli="未知", backend_release="未知")]
+
+
+def test_matching_data_versions_pass_silently_without_reading_the_version_stamp(tmp_path, monkeypatch, capsys):
+    """三个值都相同：照常往下（资源 preflight 执行一次），不打任何提示，也不读版本戳。能不能提交只看数据版本，与 run 带不带设备
+    目标、给没给 --expose-local 无关（带隧道的一种见 test_tunnel_cli，带设备目标的一种见 test_project_config）。读用的是解析之后的
+    前缀与区域。"""
     record: list = []
-    _, _, preflight_calls = _patch_cloud_handles(
-        monkeypatch, record, skew=("block", "版本 skew：本机 CLI 新于后端"))
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"])
-    assert rc == 2
-    assert preflight_calls == [], "block 时不该再探资源"
-    assert not [r for r in record if r[0] == "ddb"], "block 时不该碰 runs 表"
-    assert "版本 skew" in capsys.readouterr().err
+    _, made, preflight_calls = _patch_cloud_handles(monkeypatch, record)
+    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--prefix", "stage-", "--region", "us-east-1"])
+    assert rc == 0 and len(preflight_calls) == 1
+    assert made["data_versions"] == [("data-versions", "stage-", "us-east-1", None)]
+    assert "数据版本" not in capsys.readouterr().err
 
 
-def test_skew_block_stops_status_before_reading_ddb(monkeypatch, capsys):
-    """status 同受闸（cloud 各入口一致）：block 时连 DDB 都不读。"""
+def test_both_reads_use_the_profile_the_command_resolved(tmp_path, monkeypatch, capsys):
+    """开头读数据版本参数与比不上之后另读版本戳，都用这条命令解析出的 profile：与之后读别的云端资源是同一个凭证来源。"""
+    reads: list = []
+    stub_backend_data_versions(monkeypatch, values=with_interface(_LOCAL[_names.BACKEND_INTERFACE_FIELD] + 1), reads=reads)
+    _forbid_other_cloud_reads(monkeypatch)
+    assert m.main([*_ENTRY_ARGV["status"](tmp_path), "--profile", "team dev"]) == 2
+    assert reads == [("data-versions", "gherkai-", "us-east-1", "team dev"), ("version", "gherkai-", "us-east-1", "team dev")]
+
+
+class _PastTheOpeningComparison(Exception):
+    """开头的比对之后第一次装配云端存储：用例借它确认命令走过了开头的比对。"""
+
+
+@pytest.mark.parametrize("command", [c for c in _ENTRY_ARGV if c != "submit"])
+def test_viewing_and_settling_entries_compare_only_the_interface_version(command, tmp_path, monkeypatch, capsys):
+    """查看与处置的入口开头只比云端后端接口版本（ADR 0037 决策 7「各入口比什么」表首行）：后端记下的记录格式版本与协议版本都与本机
+    不同、接口版本相同时照常往下，不读版本戳。这些入口按各 run 记下的记录格式版本判断，不看后端现在的值（同表「查看」一行）。"""
+    reads: list = []
+    stub_backend_data_versions(monkeypatch, reads=reads, values={
+        **_LOCAL, _names.RUN_RECORD_FORMAT_FIELD: _LOCAL[_names.RUN_RECORD_FORMAT_FIELD] + 1,
+        _names.WORKER_PROTOCOL_FIELD: _LOCAL[_names.WORKER_PROTOCOL_FIELD] + 1})
+
+    def past(*a, **k):
+        raise _PastTheOpeningComparison
+
+    for name in ("_make_ddb_table", "build_cloud_stores", "build_cloud_run_list_store"):
+        monkeypatch.setattr(m.compose, name, past)
+    with pytest.raises(_PastTheOpeningComparison):
+        m.main(_ENTRY_ARGV[command](tmp_path))
+    assert reads == [("data-versions", "gherkai-", "us-east-1", None)]
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(("field", "subject"), [
+    (_names.RUN_RECORD_FORMAT_FIELD, "写出的 run 记录格式版本"),
+    (_names.WORKER_PROTOCOL_FIELD, "的 worker 协议版本"),
+], ids=["record-format", "cli-protocol"])
+def test_submit_compares_the_other_two_numbers_before_resource_preflight(field, subject, tmp_path, monkeypatch, capsys):
     record: list = []
-    _patch_cloud_handles(monkeypatch, record, skew=("block", "版本 skew：本机 CLI 新于后端"))
-    rc = m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1"])
-    assert rc == 2
-    assert not [r for r in record if r[0] == "ddb"]
-    assert "版本 skew" in capsys.readouterr().err
+    _, made, preflight_calls = _patch_cloud_handles(monkeypatch, record)
+    reads: list = []
+    stub_backend_data_versions(monkeypatch, values={**_LOCAL, field: _LOCAL[field] + 3}, reads=reads)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.6.0")
+    assert m.main(_ENTRY_ARGV["submit"](tmp_path)) == 2
+    assert _gate_lines(capsys.readouterr().err) == [
+        f"本机 gherkai 1.6.0 {subject}是 {_LOCAL[field]}，这个后端记下的是 {_LOCAL[field] + 3}（后端记下的发行版本：1.5.0）。"
+        f"没有写下任何记录。{DATA_VERSIONS_MUST_MATCH}"]
+    assert preflight_calls == [] and made["variant"] == [] and not [r for r in record if r[0] in ("ddb", "s3")]
+    # 同一次读数，不再读参数
+    assert reads == [("data-versions", "gherkai-", "us-east-1", None), ("version", "gherkai-", "us-east-1", None)]
 
 
-def test_skew_warn_and_skip_pass_through_with_one_line(tmp_path, monkeypatch, capsys):
-    """warn（戳缺失 / CLI 偏旧）与 skip（dev 版）都只打一行、照常往下执行——决策 7 里这两种情形不拦。"""
-    for verdict in ("warn", "skip"):
-        record: list = []
-        _, _, preflight_calls = _patch_cloud_handles(
-            monkeypatch, record, skew=(verdict, f"提示：{verdict} 判定一行"))
-        rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                     "--region", "us-east-1"])
-        assert rc == 0, verdict
-        assert len(preflight_calls) == 1, verdict          # 闸放行 → 资源 preflight 照常执行
-        assert f"提示：{verdict} 判定一行" in capsys.readouterr().err
+def test_submit_reports_only_the_first_mismatch_in_the_order_of_the_table(tmp_path, monkeypatch, capsys):
+    # 记录格式版本与协议版本都不同：只给记录格式那一句；接口版本也不同时只给接口版本那一句
+    _patch_cloud_handles(monkeypatch, [])
+    both = {**_LOCAL, _names.RUN_RECORD_FORMAT_FIELD: 9, _names.WORKER_PROTOCOL_FIELD: 9}
+    stub_backend_data_versions(monkeypatch, values=both)
+    assert m.main(_ENTRY_ARGV["submit"](tmp_path)) == 2
+    [line] = _gate_lines(capsys.readouterr().err)
+    assert "run 记录格式版本" in line and "worker 协议版本" not in line
+    stub_backend_data_versions(monkeypatch, values={**both, _names.BACKEND_INTERFACE_FIELD: 9})
+    assert m.main(_ENTRY_ARGV["submit"](tmp_path)) == 2
+    [line] = _gate_lines(capsys.readouterr().err)
+    assert "云端后端接口版本不同" in line and "记录格式" not in line
 
 
-def test_skew_ok_is_silent(tmp_path, monkeypatch, capsys):
-    """ok 这一类不打任何东西（同版本是常态，别在每次提交上加噪声）。"""
-    record: list = []
-    _patch_cloud_handles(monkeypatch, record, skew=("ok", ""))
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--region", "us-east-1"])
-    assert rc == 0 and "版本" not in capsys.readouterr().err
+class _Ssm:
+    """经 `compose._make_ssm_client` 交给生产读函数的 ssm 替身：`params` 按路径给值，`error` 给出时每次都抛它。"""
+
+    def __init__(self, params=None, error=None):
+        self.params, self.error, self.reads = dict(params or {}), error, []
+
+    def get_parameter(self, Name):
+        from botocore.exceptions import ClientError
+
+        self.reads.append(Name)
+        if self.error is not None:
+            raise self.error
+        if Name not in self.params:
+            raise ClientError({"Error": {"Code": "ParameterNotFound", "Message": ""}}, "GetParameter")
+        return {"Parameter": {"Name": Name, "Value": self.params[Name]}}
 
 
-def test_skew_reads_stamp_with_resolved_prefix(tmp_path, monkeypatch):
-    """读戳用的是**已解析的 prefix**（与 variant 映射同一族路径 `/{prefix}backend/*`，故无需新增授权）。"""
-    record: list = []
-    _patch_cloud_handles(monkeypatch, record)
-    m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--prefix", "stage-",
-            "--region", "us-east-1"])
-    assert ("ssm", "read_backend_version", "stage-") in record
+def _real_readers_on(monkeypatch, ssm: _Ssm) -> list:
+    """两个读函数换回生产代码，经 `compose._make_ssm_client` 拿到 `ssm`；返回记下每次建 client 时收到的（区域, profile）的列表。"""
+    built: list = []
+
+    def make_client(*, region, profile):
+        built.append((region, profile))
+        return ssm
+
+    monkeypatch.setattr(_dv, "read_backend_data_versions", _REAL_READ)
+    monkeypatch.setattr(_dv, "read_backend_release", _REAL_READ_RELEASE)
+    monkeypatch.setattr(m.compose, "_make_ssm_client", make_client)
+    return built
 
 
-def test_skew_real_judgement_end_to_end(tmp_path, monkeypatch, capsys):
-    """接线的真判定一次（只 stub 读戳与 CLI 自报版本，skew 判定用真函数）：新于 → 以退出码 2 结束且给两条出路。"""
-    from gherkai_runtime.compose import check_version_skew as real_check
+def test_submit_end_to_end_through_the_production_readers(tmp_path, monkeypatch, capsys):
+    """只换 ssm client，读参数、判读、比较、另读版本戳与说明全经生产代码：接口版本不同即以退出码 2 结束；参数改成相同的三个值即放行、
+    不读版本戳。两次读都用命令给出的区域与 profile 建 client。"""
+    import json as _json
 
-    record: list = []
-    _, _, preflight_calls = _patch_cloud_handles(monkeypatch, record)
-    monkeypatch.setattr(m.compose, "check_version_skew", real_check)  # 用真判定
-    monkeypatch.setattr(m.compose, "read_backend_version", lambda **kw: "1.2.0")
-    monkeypatch.setattr(m, "_installed_version", lambda: "9.9.9")
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"])
-    assert rc == 2 and preflight_calls == []
-    err = capsys.readouterr().err
-    assert "gherkai deploy" in err and "uvx --from 'gherkai==1.2.0'" in err
+    _, _, preflight_calls = _patch_cloud_handles(monkeypatch, [])
+    differs = _json.dumps(with_interface(_LOCAL[_names.BACKEND_INTERFACE_FIELD] + 1))
+    ssm = _Ssm({"/gherkai-backend/data-versions": differs, "/gherkai-backend/version": "1.5.0"})
+    built = _real_readers_on(monkeypatch, ssm)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.6.0")
+    argv = [*_ENTRY_ARGV["submit"](tmp_path), "--profile", "team dev"]
+    assert m.main(argv) == 2 and preflight_calls == []
+    assert _gate_lines(capsys.readouterr().err) == [_interface_differs_line()]
+    assert ssm.reads == ["/gherkai-backend/data-versions", "/gherkai-backend/version"]
+    assert built == [("us-east-1", "team dev")] * 2
+    ssm.params["/gherkai-backend/data-versions"] = _json.dumps(_LOCAL)
+    ssm.reads.clear()
+    assert m.main(argv) == 0 and len(preflight_calls) == 1
+    assert ssm.reads == ["/gherkai-backend/data-versions"]
 
-    # 同版本 → 放行且静默（同一条真判定，证不是「恒 block」）
-    monkeypatch.setattr(m, "_installed_version", lambda: "1.2.0")
-    rc2 = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"])
-    assert rc2 == 0 and len(preflight_calls) == 1
-    assert "版本不一致" not in capsys.readouterr().err
 
-
-def test_skew_read_failure_exits_2_naming_the_parameter(tmp_path, monkeypatch, capsys):
-    """读戳撞非 ParameterNotFound 的 AWS 错（凭证/region/权限）→ 以退出码 2 结束且点名参数路径。
-
-    不静默跳过：决策 7 的 block 这一类没有放行口，「读不到就放过」等于给它开了一个。
-    """
+def test_data_versions_read_failure_exits_2_naming_the_parameter_and_region(tmp_path, monkeypatch, capsys):
+    """读参数本身失败（凭证、权限、网络）：以退出码 2 结束、不探资源，说明点名参数与区域；它不是比不上，不带固定话、不读版本戳。"""
     from botocore.exceptions import ClientError
 
-    record: list = []
-    _, _, preflight_calls = _patch_cloud_handles(monkeypatch, record)
+    _, _, preflight_calls = _patch_cloud_handles(monkeypatch, [])
+    ssm = _Ssm(error=ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "GetParameter"))
+    _real_readers_on(monkeypatch, ssm)
+    assert m.main(_ENTRY_ARGV["submit"](tmp_path)) == 2 and preflight_calls == []
+    [line] = _gate_lines(capsys.readouterr().err)
+    assert line.startswith("在区域 us-east-1 读取 /gherkai-backend/data-versions（这个后端记下的数据版本）失败：")
+    assert "AccessDeniedException" in line and DATA_VERSIONS_MUST_MATCH not in line
+    assert ssm.reads == ["/gherkai-backend/data-versions"]
 
-    def boom(**kwargs):
-        raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "GetParameter")
 
-    monkeypatch.setattr(m.compose, "read_backend_version", boom)
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"])
-    assert rc == 2 and preflight_calls == []
-    assert "/gherkai-backend/version" in capsys.readouterr().err
+def test_missing_boto3_exits_2(tmp_path, monkeypatch, capsys):
+    def no_boto3(*, region, profile):
+        raise ImportError("No module named 'boto3'")
+
+    _patch_cloud_handles(monkeypatch, [])
+    monkeypatch.setattr(_dv, "read_backend_data_versions", _REAL_READ)
+    monkeypatch.setattr(m.compose, "_make_ssm_client", no_boto3)
+    assert m.main(_ENTRY_ARGV["status"](tmp_path)) == 2
+    assert _gate_lines(capsys.readouterr().err) == ["--backend cloud 需要 boto3：No module named 'boto3'"]
 
 
 # ---- worker 镜像 variant 闸接线 ----
 # 解析本体（读 SSM 映射 / revision ACTIVE / ECR digest 存在）在 runtime 的 compose 测试里验；这里只验前端：
-# 次序（skew → 资源 preflight → variant）、退出码 2、解析结果进 definition、打印（ADR 0038「运行时与 preflight」的
+# 次序（数据版本 → 资源 preflight → variant）、退出码 2、解析结果进 definition、打印（ADR 0038「运行时与 preflight」的
 # 「选择进 definition」条与 preflight 条）。
 
 def _two_engine_feature(tmp_path: Path) -> Path:
@@ -1657,14 +1787,14 @@ def test_variant_resolution_read_failure_exits_2(tmp_path, monkeypatch, capsys):
     assert "/stage-backend/worker-" in capsys.readouterr().err
 
 
-# ---- 次序：skew → 资源 preflight → variant（ADR 0038）----
+# ---- 次序：数据版本 → 资源 preflight → variant（ADR 0038）----
 
-def test_skew_block_prevents_both_resource_preflight_and_variant(tmp_path, monkeypatch, capsys):
-    """skew block 时资源 preflight 与 variant 解析都一次不执行——skew 的修复动作（deploy）是镜像重推的前置，
-    反过来先报「variant 没推」会让用户先推一轮镜像、推完仍要重做（ADR 0038）。"""
+def test_data_versions_mismatch_prevents_both_resource_preflight_and_variant(tmp_path, monkeypatch, capsys):
+    """接口版本不同时资源 preflight 与 variant 解析都一次不执行——数据版本比不上时重推镜像解决不了问题，先报「variant 没推」会让
+    部署方白推一轮镜像（ADR 0038「运行时与 preflight」节）。"""
     record: list = []
-    _, made, preflight_calls = _patch_cloud_handles(
-        monkeypatch, record, skew=("block", "版本 skew：本机 CLI 新于后端"))
+    _, made, preflight_calls = _patch_cloud_handles(monkeypatch, record)
+    stub_backend_data_versions(monkeypatch, values=with_interface(_LOCAL[_names.BACKEND_INTERFACE_FIELD] + 1))
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
                  "--region", "us-east-1"])
     assert rc == 2
@@ -1820,7 +1950,7 @@ def test_status_cloud_terminal_prints_s3_and_ddb_locations(monkeypatch, capsys):
             return {"Item": {"run_id": "r1", "item_type": "STATE", "status": "passed", "jobs": {},
                              "ended_at": "2026-09-10T04:28:41+00:00"}}
 
-    _patch_skew(monkeypatch)
+    _patch_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _PassedTable())
     rc = m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1"])
     assert rc == 0
@@ -1838,7 +1968,7 @@ def test_status_cloud_json_includes_artifact_locations(monkeypatch, capsys):
                 return _META_HEADER
             return {"Item": {"run_id": "r1", "item_type": "STATE", "status": "passed", "jobs": {}}}
 
-    _patch_skew(monkeypatch)
+    _patch_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _PassedTable())
     assert m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1", "--json"]) == 0
     doc = json.loads(capsys.readouterr().out)
@@ -1860,7 +1990,7 @@ def test_status_cloud_json_carries_the_deadline_from_the_head(monkeypatch, capsy
                 return {"Item": {**_META_HEADER["Item"], "deadline_at": "2026-01-01T01:00:00+00:00"}}
             return {"Item": {"run_id": "r1", "item_type": "STATE", "status": "running", "jobs": {}}}
 
-    _patch_skew(monkeypatch)
+    _patch_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _Table())
     monkeypatch.setattr(m.compose, "_make_s3_client", lambda **kw: pytest.fail("不带 --wait 的 status 不该起 S3 client"))
     assert m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1", "--json"]) == 0
@@ -1898,14 +2028,17 @@ def test_cloud_submit_writes_deadline_with_the_cloud_per_job_tail(tmp_path, monk
 # ---- 报告前缀与产物桶的保留前缀重叠（ADR 0033「资源清单」3.）：入参校验，先于任何云端读 ----
 
 def _forbid_cloud_reads(monkeypatch) -> None:
-    """入口检查之后的每一步云端读一调即失败：解析云端目标与身份（会读 profile 的配置）、版本闸、各类句柄、boto3 会话本身。"""
+    """入口检查之后的每一步云端读一调即失败：解析云端目标与身份（会读 profile 的配置）、数据版本的比对与读取、各类句柄、boto3 会话本身。
+    doctor 开头读的版本戳（`check_backend_skew`）同样禁掉。"""
     def forbidden(*a, **k):
         raise AssertionError("保留前缀检查不过时不该走到任何云端读")
 
     for name in ("resolve_cloud_target", "resolve_aws_identity", "check_backend_skew", "read_backend_version",
-                 "_make_ddb_table", "_make_s3_client", "preflight_cloud_resources", "probe_aws_identity"):
+                 "_make_ddb_table", "_make_s3_client", "_make_ssm_client", "preflight_cloud_resources", "probe_aws_identity"):
         monkeypatch.setattr(m.compose, name, forbidden)
-    monkeypatch.setattr(m, "_cloud_skew_gate", forbidden)
+    for name in ("read_backend_data_versions", "read_backend_release"):
+        monkeypatch.setattr(_dv, name, forbidden)
+    monkeypatch.setattr(m, "_cloud_data_versions_gate", forbidden)
     monkeypatch.setattr(m._InterruptState, "install", forbidden)   # status --wait 与 settle-runs：在装中断处理器之前就结束
     import boto3
     monkeypatch.setattr(boto3.session, "Session", forbidden)
@@ -1961,7 +2094,7 @@ def test_cloud_report_prefix_from_the_config_file_is_checked_the_same_way(tmp_pa
 ], ids=["prefix-lookalike", "default", "nested-lookalike", "list-runs"])
 def test_report_prefix_outside_the_reserved_prefixes_and_cloud_list_runs_go_on(argv, monkeypatch, capsys):
     reached: list = []
-    monkeypatch.setattr(m, "_cloud_skew_gate", lambda target, **kw: (reached.append(target.prefix), (2, None))[1])
+    monkeypatch.setattr(m, "_cloud_data_versions_gate", lambda target: (reached.append(target.prefix), 2)[1])
     monkeypatch.setattr(m.compose, "resolve_region", lambda r, p, **kw: "us-east-1")
     assert m.main(argv) == 2
     assert reached == ["gherkai-"] and "保留前缀" not in capsys.readouterr().err
@@ -1992,7 +2125,7 @@ def test_status_cloud_gives_the_overdue_hint_from_the_head_only(monkeypatch, cap
                 return {"Item": {**_META_HEADER["Item"], "deadline_at": "2026-01-01T01:00:00+00:00"}}
             return {"Item": {"run_id": "r1", "item_type": "STATE", "status": status, "jobs": {}}}
 
-    _patch_skew(monkeypatch)
+    _patch_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _Table())
     monkeypatch.setattr(m.compose, "_make_s3_client", lambda **kw: pytest.fail("不带 --wait 的 status 不该起 S3 client"))
     monkeypatch.setattr(m.compose, "now", lambda: datetime.fromtimestamp(1767229200 + after, tz=timezone.utc))

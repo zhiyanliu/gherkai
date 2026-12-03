@@ -3,7 +3,7 @@ definition 填完整的次序，收在这一个模块里。
 
 **次序是契约**（不是约定）：`Prepared` 是共享前置的产物——零 AWS、零副作用的解析结果；`complete_local_definition` 与
 `complete_cloud_definition` 是本机 / 云端各自把 definition 填完的唯一入口，各自的次序排定：本机「账号比对（STS）→ 设备请求 → 安装包上传
-→ 写前结构校验」，云端「读 SSM 取项目并填设备请求 → 安装包进产物桶 → 写前结构校验」；调用方只在正确的位置各调一次——本机在自己的选项校验之后、起隧道之前，云端在版本 skew 闸与资源 preflight 之后、落库之前。
+→ 写前结构校验」，云端「读 SSM 取项目并填设备请求 → 安装包进产物桶 → 写前结构校验」；调用方只在正确的位置各调一次——本机在自己的选项校验之后、起隧道之前，云端在数据版本比对与资源 preflight 之后、落库之前。
 此前这些步骤散在共享前置与两个云端分支里靠调用顺序维持，「先上传再被拒」的缺陷正出自那种形态。
 纯解析（目标拒绝、设备选择、安装包定位）也住这里，plan 复用它们做标注与存在性核对。进度与诊断经 `console.progress` 打到 stderr。
 """
@@ -243,8 +243,8 @@ def cloud_app_locations(args, target, prepared: "Prepared", jobs) -> "list | int
 
 def cloud_device_requests(args, target, prepared: "Prepared", jobs) -> "list | int":
     """云端后端的设备请求：项目 ARN 读部署写下的 SSM 参数（ADR 0051 决策 10、0048 决策 3），参数不在即「部署未启用设备支持」以退出码 2
-    结束；选项、环境变量与配置文件给的项目 ARN 在云端不生效、只提示一句（ADR 0053 决策 3）。**调用位置在版本 skew 闸与资源 preflight
-    之后**（读 SSM 是云端读，skew 先行；参数落在已授的 /{prefix}backend/* 内），之后由调用方做写前校验。没有设备 scope 时原样返回。"""
+    结束；选项、环境变量与配置文件给的项目 ARN 在云端不生效、只提示一句（ADR 0053 决策 3）。**调用位置在数据版本比对与资源 preflight
+    之后**（读 SSM 是云端读，数据版本比对先行；参数落在已授的 /{prefix}backend/* 内），之后由调用方做写前校验。没有设备 scope 时原样返回。"""
     selections = prepared.device_selections
     if not selections:
         return list(jobs)
@@ -291,7 +291,7 @@ def complete_local_definition(args, prepared: "Prepared") -> "list | int":
 
 def complete_cloud_definition(args, target, prepared: Prepared, jobs) -> "list | int":
     """云端后端填完 definition：项目 ARN 读 SSM 填设备请求 → 安装包进产物桶并补齐位置 → 写 definition 之前的结构校验。
-    调用方放在版本 skew 闸与资源 preflight 之后、落库之前（读 SSM 与写桶都是云端调用，skew 先行）。返回填完的 jobs 或退出码 2。"""
+    调用方放在数据版本比对与资源 preflight 之后、落库之前（读 SSM 与写桶都是云端调用，数据版本比对先行）。返回填完的 jobs 或退出码 2。"""
     filled = cloud_device_requests(args, target, prepared, jobs)
     if isinstance(filled, int):
         return filled

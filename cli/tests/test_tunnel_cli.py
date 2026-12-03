@@ -40,6 +40,7 @@ from gherkai_core.serialize import instant_from_iso, instant_to_iso
 from gherkai_runtime import compose, detached, handoff
 from gherkai_runtime import tunnel as gtunnel
 
+from _backend_data_versions import stub_backend_data_versions, with_interface
 from _inline_children import inline_children  # noqa: F401 —— 夹具：后台进程在线程里执行
 from test_backend_cloud import (
     _PROFILE_CASES, _TERMINAL_REMINDER, _arrange_profile_case, _backend_with_report_prefix, _definition, _isolate_project_config,
@@ -1540,17 +1541,21 @@ def test_reconcile_entry_reads_its_input_from_stdin_and_reports_a_tunnel_failure
 
 # ---- 云端 submit 与隧道守护进程（ADR 0035 决策 3「云端 `submit`」）----
 
-@pytest.mark.parametrize("gate", ["skew", "preflight", "variant", "definition"])
+@pytest.mark.parametrize("gate", ["data-versions", "preflight", "variant", "definition"])
 def test_cloud_gates_run_before_the_daemon_is_started(gate, tmp_path, monkeypatch, capsys, inline_children,
                                                       tunnel_service):
-    """云端的各道闸（版本 skew、资源 preflight、worker variant、补全运行定义）任一拦下：退出码 2，守护进程没有启动、隧道没有起。"""
+    """云端的各道闸（数据版本、资源 preflight、worker variant、补全运行定义）任一拦下：退出码 2，守护进程没有启动、隧道没有起。"""
+    from gherkai_runtime import names as _nm
+
     record: list = []
-    kwargs = {"skew": ("block", "后端版本更旧")} if gate == "skew" else {}
+    kwargs = {}
     if gate == "preflight":
         kwargs["preflight_err"] = "资源缺失：ECS cluster gherkai-cluster 不存在"
     if gate == "variant":
         kwargs["variant_err"] = compose.WorkerVariantError("这个 variant 没有推")
     _patch_cloud_handles(monkeypatch, record, **kwargs)
+    if gate == "data-versions":
+        stub_backend_data_versions(monkeypatch, values=with_interface(_nm.BACKEND_INTERFACE_VERSION + 1))
     if gate == "definition":
         monkeypatch.setattr(m, "_complete_cloud_definition", lambda *a, **k: 2)
     rc = m.main(_cloud_submit_argv(tmp_path, "--expose-local", ORIGIN))
@@ -1559,17 +1564,16 @@ def test_cloud_gates_run_before_the_daemon_is_started(gate, tmp_path, monkeypatc
     assert ("ddb", "put_item") not in record
 
 
-@pytest.mark.parametrize("expose, expected", [(True, True), (False, False)], ids=["tunneled", "plain"])
-def test_cloud_version_gate_requires_a_stamp_when_expose_local_is_given(expose, expected, tmp_path, monkeypatch,
-                                                                       inline_children, tunnel_service):
-    """缺戳例外按有没有给 --expose-local 判断（版本闸早于起隧道，这时还没有预热地址可看，ADR 0037 决策 7）：桌面目标、不带隧道时不要求。"""
-    seen: list = []
-    _patch_cloud_handles(monkeypatch, [])
-    monkeypatch.setattr(m.compose, "check_version_skew", lambda *a, **kw: seen.append(kw) or ("ok", ""))
+@pytest.mark.parametrize("expose", [True, False], ids=["tunneled", "plain"])
+def test_cloud_submit_with_or_without_a_tunnel_is_judged_only_by_the_data_versions(expose, tmp_path, monkeypatch,
+                                                                                  inline_children, tunnel_service):
+    """能不能提交只看数据版本（ADR 0037 决策 7 总则 2）：给不给 --expose-local，开头都只读一次数据版本参数，三个值相同即照常提交，
+    不读后端版本戳，后端有没有记下发行版本不影响提交。"""
+    _, made, _ = _patch_cloud_handles(monkeypatch, [])
     extra = ["--expose-local", ORIGIN] if expose else []
     assert m.main(_cloud_submit_argv(tmp_path, *extra)) == 0
     inline_children.settle()
-    assert [kw["requires_stamp"] for kw in seen] == [expected]
+    assert [r[0] for r in made["data_versions"]] == ["data-versions"]
 
 
 def test_cloud_submit_with_tunnel_maps_the_definition_and_hands_the_run_id_to_the_daemon(tmp_path, monkeypatch, capsys,

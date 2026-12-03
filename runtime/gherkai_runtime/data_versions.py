@@ -1,16 +1,32 @@
-"""数据版本（ADR 0037 决策 7）在 runtime 的一处：本方的三个值。
+"""数据版本（ADR 0037 决策 7）在 runtime 的一处：本方的三个值，读后端记下的值，逐对比较，拼比不上时的说明。
 
 三个号各管一条边界，常量各在自己管的那一层：run 记录格式版本 `serialize.RUN_RECORD_FORMAT_VERSION` 与 worker 协议版本
 `wire.WORKER_PROTOCOL_VERSION` 在 core，云端后端接口版本 `names.BACKEND_INTERFACE_VERSION` 在 runtime 的命名真源。这里把三者合成
 本方的一组值，键是数据版本参数里的三个键（`names.DATA_VERSIONS_FIELDS`）：stack 写数据版本参数要取它（参数的值与后端代码认的值由此
 出自同一组已安装的包，ADR 0037 决策 6「数据版本参数」条），各入口拿后端的值比较时，本方一侧也要取它。
+
+拿后端的值比的各入口都经这里（同一决策「各入口比什么」首段）：`read_backend_data_versions` 读参数、分出三种读数与读取失败（「后端的
+三个值怎样读」），`compare_data_versions` 逐对比较、给出结构化的不合项，判断只看不合项；说明由下面几个函数另拼，只描述读到的与比出的，
+不按方向说该升哪一边、不拼命令（总则 4）。版本戳只在有一项比不上时另读一次（`read_backend_release`，「版本戳另读」），结论与退出码
+不随它的读数变。
+
+两个读函数在调用时才取 compose 的 SSM 句柄钩子与错误分类：stack 合成时只要本方的三个值，不必为此装入 compose。
 """
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import Enum
+
+from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH, UNKNOWN_RELEASE_TEXT, release_text
 from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 from gherkai_runtime import names
+
+# 数据版本参数读不懂时，说明里带上的原值至多这么多字节（ADR 0037 决策 7「后端的三个值怎样读」），截在字符边界
+UNREADABLE_EXCERPT_BYTES = 200
 
 
 def local_data_versions() -> dict[str, int]:
@@ -20,3 +36,228 @@ def local_data_versions() -> dict[str, int]:
         names.WORKER_PROTOCOL_FIELD: WORKER_PROTOCOL_VERSION,
         names.BACKEND_INTERFACE_FIELD: names.BACKEND_INTERFACE_VERSION,
     }
+
+
+# ============================================================================
+# 读后端记下的数据版本
+# ============================================================================
+
+@dataclass(frozen=True)
+class BackendDataVersions:
+    """一次读数据版本参数（`ssm_path(prefix, DATA_VERSIONS_KEY)`）得到的结果，读取失败不在其内（抛 `DataVersionsReadError`）。
+
+    三种读数：参数存在且内容合法，`values` 是三个值；参数不存在（没有记下），`found` 为假；参数存在而内容读不懂，`values` 为 None，
+    `excerpt` 是原值的前 `UNREADABLE_EXCERPT_BYTES` 个字节。后两种后端一侧都算无值，与任何值都不相等（总则 1）。`region` 是读它的
+    区域，说明里点名。"""
+
+    prefix: str
+    region: str | None
+    found: bool
+    values: Mapping[str, int] | None = None
+    excerpt: str | None = None
+
+    @property
+    def path(self) -> str:
+        """参数的完整路径（含前缀）。"""
+        return names.ssm_path(self.prefix, names.DATA_VERSIONS_KEY)
+
+
+class DataVersionsReadError(Exception):
+    """读数据版本参数本身失败（凭证、权限、网络一类）：既不当作比不上，也不当作比得上，调用方以退出码 2 结束、把这一句交给使用者。
+
+    处理办法一并点名前缀：凭证的 `ssm:GetParameter` 只授在部署的那个前缀之下时（ADR 0033「编排进程角色」），前缀写错可能也落在这里，
+    而不是参数不存在。"""
+
+    def __init__(self, *, path: str, region: str | None, error: BaseException) -> None:
+        where = f"在区域 {region} " if region else "没有指定区域，"
+        super().__init__(f"{where}读取 {path}（这个后端记下的数据版本）失败：{error}。请核对前缀、凭证、权限与区域后重新执行。")
+        self.path, self.region, self.error = path, region, error
+
+
+def parse_data_versions(raw: str) -> dict[str, int] | None:
+    """数据版本参数的原值 → 三个值，键按 `names.DATA_VERSIONS_FIELDS` 的次序；读不懂时为 None。
+
+    读不懂：不是 JSON 对象；键集不恰为那三个（多一个或少一个都算：以后加一个维度时，持旧版本的读方按读不懂结束，不忽略新键照判三项
+    相同）；某个值不是正整数（布尔值、带小数点的数都不算）。"""
+    try:
+        doc = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(doc, dict) or set(doc) != set(names.DATA_VERSIONS_FIELDS):
+        return None
+    if not all(type(v) is int and v >= 1 for v in doc.values()):
+        return None
+    return {field: doc[field] for field in names.DATA_VERSIONS_FIELDS}
+
+
+def _excerpt(raw: str) -> str:
+    return raw.encode("utf-8")[:UNREADABLE_EXCERPT_BYTES].decode("utf-8", errors="ignore")
+
+
+def read_backend_data_versions(*, prefix: str, region: str | None, profile: str | None = None,
+                               ssm=None) -> BackendDataVersions:
+    """读后端记下的数据版本（`ssm:GetParameter` 一次，ADR 0037 决策 7「后端的三个值怎样读」）。
+
+    `ParameterNotFound` 是没有记下；读到的值按 `parse_data_versions` 判读，读不懂时留下原值的前一段；其余 AWS 错误（含建 client
+    时就得到的，如没有可用的区域、profile 不存在）抛 `DataVersionsReadError`（点名参数与区域）。原值不去空白、不把任何内容当作参数
+    不存在：读到什么就按什么判。缺 boto3 时的 `ImportError` 与 AWS 错误之外的异常原样抛出。ssm client 可由调用方给出（已有句柄的
+    部署命令），未给时经 compose 的 `_make_ssm_client` 钩子建，与读别的后端参数同一条会话与区域的解析。
+    """
+    from gherkai_runtime import compose
+
+    path = names.ssm_path(prefix, names.DATA_VERSIONS_KEY)
+    try:
+        if ssm is None:
+            ssm = compose._make_ssm_client(region=region, profile=profile)
+        raw = ssm.get_parameter(Name=path)["Parameter"]["Value"]
+    except Exception as e:
+        if compose._aws_error_code(e) == "ParameterNotFound":
+            return BackendDataVersions(prefix=prefix, region=region, found=False)
+        if compose.is_botocore_error(e):
+            raise DataVersionsReadError(path=path, region=region, error=e) from e
+        raise
+    values = parse_data_versions(raw)
+    if values is None:
+        return BackendDataVersions(prefix=prefix, region=region, found=True, excerpt=_excerpt(raw))
+    return BackendDataVersions(prefix=prefix, region=region, found=True, values=values)
+
+
+# ============================================================================
+# 逐对比较
+# ============================================================================
+
+@dataclass(frozen=True)
+class DataVersionMismatch:
+    """一个比不上的号：`field` 是 `names.DATA_VERSIONS_FIELDS` 里的一个键，`local` 是本方的值，`backend` 是后端的值（后端无值时为 None）。"""
+
+    field: str
+    local: int
+    backend: int | None
+
+
+@dataclass(frozen=True)
+class DataVersionsComparison:
+    """本方的三个值与一次读数逐对比较的结果。`mismatches` 按 `names.DATA_VERSIONS_FIELDS` 的次序列出比不上的号，后端无值时三个都在；
+    读到的三个值在 `backend.values` 里（部署命令的表要列全三行，云端提交记下后端的协议版本）。"""
+
+    local: Mapping[str, int]
+    backend: BackendDataVersions
+    mismatches: tuple[DataVersionMismatch, ...]
+
+    def mismatch(self, field: str) -> DataVersionMismatch | None:
+        """`field` 这个号比不上时给出它，比得上时为 None。"""
+        return next((m for m in self.mismatches if m.field == field), None)
+
+
+def compare_data_versions(backend: BackendDataVersions) -> DataVersionsComparison:
+    """拿本方的三个值（`local_data_versions`）与一次读数逐对比较：只比是否相等，不比大小、不分方向（总则 1）。"""
+    local = local_data_versions()
+    got = backend.values or {}
+    mismatches = tuple(DataVersionMismatch(field=f, local=local[f], backend=got.get(f))
+                       for f in names.DATA_VERSIONS_FIELDS if got.get(f) != local[f])
+    return DataVersionsComparison(local=local, backend=backend, mismatches=mismatches)
+
+
+def compare_with_backend(*, prefix: str, region: str | None, profile: str | None = None,
+                         ssm=None) -> DataVersionsComparison:
+    """读一次后端记下的数据版本并与本方比较；读取失败抛 `DataVersionsReadError`（见 `read_backend_data_versions`）。"""
+    return compare_data_versions(read_backend_data_versions(prefix=prefix, region=region, profile=profile, ssm=ssm))
+
+
+# ============================================================================
+# 版本戳另读
+# ============================================================================
+
+class ReleaseRecord(Enum):
+    """后端版本戳的三种读取结果（ADR 0037 决策 7「版本戳另读」），三个不同的事实，说明里各写各的一句。"""
+
+    RECORDED = "recorded"          # 读到了记下的值
+    NOT_RECORDED = "not_recorded"  # 参数不存在：后端没有记下发行版本
+    READ_FAILED = "read_failed"    # 其余 AWS 错误：没有证据表明参数存在，不写成记下了而读不出
+
+
+@dataclass(frozen=True)
+class BackendRelease:
+    """一次读后端版本戳（`ssm_path(prefix, BACKEND_VERSION_KEY)`）的结果：读到值时 `value` 是它，读取出错时 `error` 是原错误的文字。"""
+
+    record: ReleaseRecord
+    value: str | None = None
+    error: str | None = None
+
+    @property
+    def shown(self) -> str | None:
+        """读到的值在说明里的写法：部署时取不到发行版本而写下的 `names.UNKNOWN_RELEASE_VERSION` 写成「未知」（决策 6「版本戳」），
+        别的值原样；没有读到值时为 None。"""
+        if self.record is not ReleaseRecord.RECORDED:
+            return None
+        return UNKNOWN_RELEASE_TEXT if self.value == names.UNKNOWN_RELEASE_VERSION else self.value
+
+
+def read_backend_release(*, prefix: str, region: str | None, profile: str | None = None, ssm=None) -> BackendRelease:
+    """读后端版本戳，给出三种读取结果之一；AWS 错误不抛（读取出错是三种结果之一），别的异常原样抛出。只在要放进说明或要显示后端
+    发行版本时调用：它只作事实，不参与任何判断。ssm client 的来源同 `read_backend_data_versions`。"""
+    from gherkai_runtime import compose
+
+    try:
+        if ssm is None:
+            ssm = compose._make_ssm_client(region=region, profile=profile)
+        value = ssm.get_parameter(Name=names.ssm_path(prefix, names.BACKEND_VERSION_KEY))["Parameter"]["Value"]
+    except Exception as e:
+        if compose._aws_error_code(e) == "ParameterNotFound":
+            return BackendRelease(ReleaseRecord.NOT_RECORDED)
+        if compose.is_botocore_error(e):
+            return BackendRelease(ReleaseRecord.READ_FAILED, error=str(e))
+        raise
+    return BackendRelease(ReleaseRecord.RECORDED, value=value)
+
+
+# ============================================================================
+# 比不上时的说明（ADR 0037 决策 7「说明的要点」表）：末尾带固定话，一条说明里只出现一次
+# ============================================================================
+
+def _release_clause(release: BackendRelease, *, data_versions_found: bool = True) -> str:
+    """括号里讲后端发行版本的那一段。数据版本参数也不存在时，版本戳不存在写「这个前缀与区域下也没有记下发行版本」：那时不预设这里
+    部署过后端（「说明的要点」表「读不到数据版本」一行）。"""
+    if release.record is ReleaseRecord.RECORDED:
+        return f"后端记下的发行版本：{release.shown}"
+    if release.record is ReleaseRecord.NOT_RECORDED:
+        return "后端没有记下发行版本" if data_versions_found else "这个前缀与区域下也没有记下发行版本"
+    return f"未能读取后端记下的发行版本：{release.error}"
+
+
+def interface_problem_message(comparison: DataVersionsComparison, *, cli_version: str | None,
+                              release: BackendRelease) -> str:
+    """云端命令开头接口版本没有比上时的一句：读不到数据版本、读不懂与接口版本不同三种各一句。`cli_version` 是命令行工具自己的发行
+    版本，由调用点传入，取不到时为 None（写「未知」）。接口版本比得上时调用是调用方的缺陷，抛 ValueError。"""
+    backend = comparison.backend
+    cli = release_text(cli_version)
+    if not backend.found:
+        return (f"在区域 {backend.region} 的 {backend.path} 读不到这个后端记下的数据版本"
+                f"（{_release_clause(release, data_versions_found=False)}）。"
+                f"本机 gherkai {cli} 的云端后端接口版本是 {comparison.local[names.BACKEND_INTERFACE_FIELD]}。"
+                f"{DATA_VERSIONS_MUST_MATCH}")
+    if backend.values is None:
+        return (f"{backend.path} 的内容读不懂：{backend.excerpt}（{_release_clause(release)}；本机 gherkai {cli}）。"
+                f"{DATA_VERSIONS_MUST_MATCH}")
+    mismatch = comparison.mismatch(names.BACKEND_INTERFACE_FIELD)
+    if mismatch is None:
+        raise ValueError("云端后端接口版本相同，没有要说明的不合")
+    return (f"本机 gherkai {cli} 与这个云端后端（前缀 {backend.prefix}，区域 {backend.region}）的云端后端接口版本不同："
+            f"本机 {mismatch.local}，后端记下的是 {mismatch.backend}（{_release_clause(release)}）。"
+            f"没有读写这个后端的任何 run 记录。{DATA_VERSIONS_MUST_MATCH}")
+
+
+# 云端 submit 另比的两项在说明里的主语（接在「本机 gherkai <发行版本> 」之后）
+_SUBMIT_SUBJECTS = {
+    names.RUN_RECORD_FORMAT_FIELD: "写出的 run 记录格式版本",
+    names.WORKER_PROTOCOL_FIELD: "的 worker 协议版本",
+}
+
+
+def submit_mismatch_message(mismatch: DataVersionMismatch, *, cli_version: str | None, release: BackendRelease) -> str:
+    """云端 submit 在接口版本相同之后，记录格式版本或命令行工具自己的 worker 协议版本与后端不同时的一句。别的号抛 ValueError。"""
+    subject = _SUBMIT_SUBJECTS.get(mismatch.field)
+    if subject is None:
+        raise ValueError(f"云端提交另比的只有记录格式版本与协议版本，不说明 {mismatch.field}")
+    return (f"本机 gherkai {release_text(cli_version)} {subject}是 {mismatch.local}，这个后端记下的是 {mismatch.backend}"
+            f"（{_release_clause(release)}）。没有写下任何记录。{DATA_VERSIONS_MUST_MATCH}")

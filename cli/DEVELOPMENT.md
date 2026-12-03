@@ -69,7 +69,7 @@ uv run gherkai status "$RUN_ID" --backend cloud --prefix dev- --wait
 
 云端后端只经 `submit` 执行，`run` 给出 `--backend cloud` 即以退出码 `2` 结束（ADR 0016 决策 A）。
 `--backend cloud` 的表 / 桶 / cluster / task-def / 三个 Lambda 与 worker 镜像 variant 指针**全由 `gherkai deploy` 供给**，
-手工建一张表和一个桶不足以支撑运行：`submit --backend cloud` 建 run 之前依次通过版本 skew 闸、资源 preflight（runs 表 + events 表 + cluster +
+手工建一张表和一个桶不足以支撑运行：`submit --backend cloud` 建 run 之前依次通过数据版本比对、资源 preflight（runs 表 + events 表 + cluster +
 本 run 每个引擎的 task-def + 三个 Lambda，另比对推进器的报告前缀；不探测产物桶，桶的问题由建 run 时写 jobs 对象那一步报出、点名桶）、variant 解析、填完 definition（读 SSM 的 Device Farm 项目填设备请求、安装包放进产物桶、写前校验，见 `submission.complete_cloud_definition`），任一项失败即以退出码 `2` 结束。云端的 `--report-dir` 在这些之前、合并完各层取值之后先过保留前缀检查（`main` 里的 `_reserved_report_prefix_gate`，不读 AWS）。资源名一律由 `--prefix` 拼接，
 因此 `--prefix` 须与部署时一致；没有给单个资源另起名字的选项、环境变量或配置键（ADR 0033「命名：资源名由一个前缀推出」一节）。
 推进器取部署时注入它的环境变量，提交前检查恒按 prefix 推导。各资源名怎样拼出见
@@ -155,7 +155,7 @@ cloud 由云端 Lambda 事件驱动链推进（submit 机器无 ECS 写/执行�
 本机的 run 只由持有生命期锁的那一个进程推进（前台是执行 `run` 的进程，后台是本机后台推进进程，ADR 0034「推进器与触发源」）；它退出之后 run 不续，只能由处置方记为已结束：`settle-runs` 与等待中的 `status --wait` 都调 runtime 的 `settle.settle_run`（判定与动作只在那里，ADR 0054 决策八），CLI 只有调用序、中断的检查点、输出与退出码；`settle-runs` 不给 run 标识时，取 `settle.unfinished_run_ids` 之后逐个处置、再逐个清理暂存目录的两段循环在 `_settle_runs_body` 里，每一项之前看一次中断的标志，已处理的部分与列举出的 run 记在命令自己的 `_SettleBatch` 上（ADR 0016「run 处置」一句与紧邻的被拒方案）。中断：前台 `run`（起好隧道之后）、`settle-runs` 与等待中的 `status --wait` 整个命令期间只用一个只记标志的处理器（`_InterruptState`），各步之间看标志，解释器里没有中断引起的异常；`_sigint_deferred` 只剩云端 `submit` 交出 run 标识的那一步在用（ADR 0054 决策三「建 run 不被中断打断」、决策八「中断」与「被拒方案」）。两个处置入口在两个后端走同一条路径：`_settle_target` 按后端装配处置目标（云端先比云端后端接口版本），按后端选的说明、查看命令、落点与轮询间隔都在 `_Backend` 上，判断只看处置的结果；等待函数 `_wait_and_settle` 两个后端共用，不调用 kicker（唤醒云端推进的只有流与定时触发）。云端第一次处置只判定，得出要处置或继续等待时经 `compose.check_advancer_report_prefix` 比对一次报告前缀；读写记录失败是 `settle.RecordAccessFailed`，说明按它的类别经 `_Backend.record_failure_remedy` 选句。
 
 `submit` 不收 `--events-table`/`--cluster`/`--subnet`/`--security-group`，CLI 的其它子命令也都不收：cloud submit 不起 task、也不读网络参数：它写 runs 表与产物桶 `definitions/` 前缀下这个 run 的 jobs 对象（提交记录，ADR 0030 决定六），
-对 SSM 只读版本戳与 variant 映射（带设备 scope 时另读 Device Farm 项目参数），对 ECS 与 ECR 只做只读调用（preflight 探活与 variant 解析），带应用 scope 时另把安装包写进产物桶的 `apps/` 前缀（完整权限面登记在 ADR 0033「编排进程角色」段与「设备目标增量」段）；events 表、cluster 与 Fargate 网络由 IaC 注入 reconciler/kicker Lambda 的 env，与提交记录无关。
+对 SSM 只读数据版本参数（比不上时另读版本戳）与 variant 映射（带设备 scope 时另读 Device Farm 项目参数），对 ECS 与 ECR 只做只读调用（preflight 探活与 variant 解析），带应用 scope 时另把安装包写进产物桶的 `apps/` 前缀（完整权限面登记在 ADR 0033「编排进程角色」段与「设备目标增量」段）；events 表、cluster 与 Fargate 网络由 IaC 注入 reconciler/kicker Lambda 的 env，与提交记录无关。
 
 cloud submit 的 `--max-concurrency` 受部署侧 cap 钳制（kicker/reconciler Lambda 的 env `MAX_CONCURRENCY`，
 由 IaC 设定（`deploy_aws/gherkai_deploy_aws/stack.py` 的 `BackendStack.DEPLOY_SIDE_MAX_CONCURRENCY`），当前为 20；task 计入部署方账单，故设一道上限）；声明值超上限时 preflight 提示「本 run 将按上限并行」、不拦截提交。
@@ -167,27 +167,36 @@ local 无此上限（worker 运行在发起 run 的本机、以本机凭证计�
 `submit` 的退出码衡量「提交成功与否」，`status --wait` 衡量「该 run 的判定是否通过」：`run` 在一条命令里合并的
 「提交 + 判定」由此被拆开（ADR 0034）。执行前的配置错（投票次数、筛选值、读 feature、plan）以退出码 `2` 结束，这一判定只在 `_load_and_plan` 一处：`_cmd_plan` 直接调用，`_cmd_run` 与 `_cmd_submit` 经共享前置 `_plan_and_preflight` 调用；各写一份必然漂移。
 
-**preflight 次序是有意如此：版本 skew → 资源存在性 → variant 解析。** skew 的修复动作（`gherkai deploy`）同时补齐
-资源，也是重推镜像的前置；反过来先报「表不存在」或「variant 未推送」，只会导致一轮无效的 `--prefix` 排查或一轮无效的镜像推送。
+**preflight 次序是有意如此：数据版本 → 资源存在性 → variant 解析。** 这个前缀与区域下没有部署后端时，命令在数据版本那一步结束、
+说明点名参数的完整路径与区域，不先报资源不存在（下表「参数不存在」「读参数本身失败」两行：凭证的读权限只授在部署的那个前缀之下时，
+前缀写错得到的可能是后者）；数据版本比不上时重推镜像解决不了问题，先报「variant 未推送」只会导致一轮无效的镜像推送。
 
-## 版本 skew 六态（ADR 0037 决策 7）
+## 云端命令开头的数据版本比对（ADR 0037 决策 7）
 
-deploy 会把自身版本写成后端的版本戳；四个 cloud 入口（`submit`/`status`/`list-runs`/`explain`）**先于执行前预检与任何云端读**与它比对（`doctor --backend cloud` 另把它作为一个自检项读取）：
+云端的 `submit`、`status`（含 `--wait`）、`explain`、`list-runs` 与 `settle-runs` 开头都经 `_cloud_data_versions_gate`：读一次后端的
+数据版本参数 `/{prefix}backend/data-versions`，与本 CLI 的三个值逐对比较（`data_versions.compare_with_backend`），看云端后端接口版本。
+`status --wait` 与 `settle-runs` 先装中断处理器再比，其余入口解析完云端目标（不连 AWS）就比；都先于资源 preflight 与任何别的云端读。
+不读 AWS 的入参校验在它之前（`main` 里报告前缀与保留前缀的检查）。
 
-| 比对结果 | 行为 |
+| 读到的 | 结果 |
 |---|---|
-| 同版本 | 放行，不提示 |
-| **CLI 新于后端** | 退出码 `2`，**无放行 flag** |
-| CLI 旧于后端 | 警告不拦截（以 `uv tool upgrade gherkai` 升级即可） |
-| 后端没有版本戳（早于本机制的部署） | 警告不拦截，并提示部署方执行一次 `gherkai deploy` 写入；例外：`submit` 的 run 带设备目标或给了 `--expose-local`（运行定义会带会话预热地址）时以退出码 `2` 结束，**无放行 flag**（判据见 `compose.run_requires_backend_stamp`） |
-| 任一侧是开发版（含 `.dev`/`.post`/`+`） | 跳过比对，输出一条警告（dev 版逐提交前进，逐字比对会把每次都判成 skew） |
-| 取不到本机 CLI 版本（未以包形式安装、从源码直接运行） | 跳过比对，输出一条警告 |
+| 三个值，接口版本相同 | 往下执行，不输出任何提示 |
+| 三个值，接口版本不同 | 退出码 `2`，说明写两边的接口版本、两边的发行版本与前缀、区域 |
+| 参数不存在 | 退出码 `2`，说明读不到数据版本，点名参数的完整路径与区域 |
+| 内容读不懂（不是 JSON 对象、键集不恰为三个、某个值不是正整数） | 退出码 `2`，说明带原值的前 200 个字节 |
+| 读参数本身失败（凭证、权限、网络） | 退出码 `2`，说明点名参数与区域，请使用者核对前缀、凭证、权限与区域；不当作比不上，也不当作比得上 |
 
-判序（`compose.check_version_skew`）：先判后端有无版本戳，缺戳一律按「后端没有版本戳」一行处置，本机是开发版或取不到本机版本时也一样，带设备目标或给了 `--expose-local` 的 run 照样以退出码 `2` 结束；其次判能否取到本机 CLI 版本，再判任一侧是否开发版，最后才比较 release 段。
+前三种比不上的情形另读一次版本戳放进说明（`data_versions.read_backend_release`：读到的值、参数不存在、读取出错各写一句，部署时取不到
+发行版本而写下的值写成「未知」），结论与退出码不随这次读的结果变；说明末尾带固定话（core 的 `data_versions.DATA_VERSIONS_MUST_MATCH`），
+`--json` 下标准输出为空。本机的发行版本取不到（从源码执行）时说明里写「未知」，比较照常进行：没有放行的选项，也不因发行版本取不到或
+不是正式发行版本而跳过，所以 editable 树里的云端命令要对着同一组数据版本的后端执行。
 
-**不设放行口是有意的**：放行等于让新 CLI 写入的任务定义被旧后端读取，后果不可知且静默；以
-`uvx --from 'gherkai==<后端版本>' gherkai …` 按指定版本临时运行的成本为零。版本只有一处可调：`gherkai` 与后端被 `==`
-约束在同一版本，不存在「先升后端再升 CLI」这种次序。
+云端 `submit` 在接口版本相同之后，用同一次读数接着比 run 记录格式版本与本 CLI 自己的 worker 协议版本（`_cloud_submit_data_versions_gate`），
+按这个次序只报第一项不合，退出码 `2`，都在资源 preflight 之前、没有写下任何记录。能不能提交只看数据版本，与 run 带不带设备目标、
+给没给 `--expose-local` 无关。
+
+单测里读数据版本参数与版本戳的两步经 `tests/_backend_data_versions.py` 换成替身，缺省读到本方的三个值，比较与说明照常经生产代码；
+处置入口的 moto 用例（`tests/test_settle_cloud.py`）在参数存储里写下本方的三个值，走生产的读函数。
 
 ## VPC 取值比对
 
@@ -209,7 +218,7 @@ deploy 选错取值，而取值一旦不符，就会合成「新建整套 VPC �
 - [0034](../docs/adr/0034-detached-batch-reconciler.md) 无状态批量运行（submit/status、job timeout 两层声明与三路 enforce）
 - [0035](../docs/adr/0035-local-app-testing-via-tunnel.md) `--expose-local` 隧道（会话建在宿主进程里、三种组合的宿主与次序、submit 与后台进程的交接、边缘到点拒绝）
 - [0036](../docs/adr/0036-deterministic-capability-discovery.md) 确定性能力自述（`list-deterministic`、plan 标注）
-- [0037](../docs/adr/0037-distribution-and-packaging.md) 分发与打包（三名分离 / worker 定位链 / `steps/` 约定 / deploy 进 wheel / 版本 skew）
+- [0037](../docs/adr/0037-distribution-and-packaging.md) 分发与打包（三名分离 / worker 定位链 / `steps/` 约定 / deploy 进 wheel / 数据版本）
 - [0038](../docs/adr/0038-worker-image-delivery.md) worker 镜像交付（variant → 显式 task-def revision、被拒方案）
 - [0039](../docs/adr/0039-user-facing-surfaces-no-internal-references.md) 用户可见面不带内部指代与 markdown 强调记号（`--help`、提示与错误文案；护栏 `test_user_facing_messages.py`）
 - [0041](../docs/adr/0041-agent-facing-cli-affordances.md) 面向 AI agent 的 CLI 能力（scenario 筛选与空值拒收、`--quiet` 落盘、JSON 覆盖、`doctor` 自检、JSON 字段契约、定位参数、`list-runs` 列出 run）

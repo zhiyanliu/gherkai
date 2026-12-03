@@ -67,6 +67,8 @@ from gherkai_core.schedule import ScheduleOpts, schedule
 from gherkai_core.serialize import instant_to_iso, job_result_to_dict
 from gherkai_runtime import compose
 
+from _backend_data_versions import stub_backend_data_versions
+
 from gherkai_cli import render
 
 # ============================================================================
@@ -1260,15 +1262,15 @@ class _RenamedTableClient:
 def _cloud_cli_hooks(cloud: Cloud, target) -> Iterator[None]:
     """CLI 的云端 status 与 explain 在 moto 上执行所需的替换，只在这一段里生效：建 runs 表句柄的那一步按推出的表名给出模块级的那张表，
     建低层 DynamoDB client 的那一步（读 events 表用）给出模块级的 client、把推出的 events 表名换成模块级那张表的名字，建 S3 client 的
-    那一步给出模块级的句柄（三处都是组合根里建句柄的钩子，之后的读取全是生产代码）；后端版本戳的读取与比对放行（moto 上没有部署
-    写下的版本戳参数，比对的行为不在这里核）。"""
+    那一步给出模块级的句柄（三处都是组合根里建句柄的钩子，之后的读取全是生产代码）；开头读后端数据版本的一步读到本方的三个值（moto 上
+    没有部署写下的数据版本参数，比对的行为不在这里核）。"""
     tables = {target.runs_table: cloud.runs_table}
     events = _RenamedTableClient(cloud.events_client, {target.events_table: cloud.events_table.name})
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(compose, "_make_ddb_table", lambda table, *, region, profile: tables[table])
         mp.setattr(compose, "_make_ddb_client", lambda **_kw: events)
         mp.setattr(compose, "_make_s3_client", lambda **_kw: cloud.s3)
-        mp.setattr(compose, "read_backend_version", lambda **_kw: "<版本戳>")
+        stub_backend_data_versions(mp)
         mp.setattr(compose, "check_version_skew", lambda *_a, **_kw: ("ok", ""))
         yield
 

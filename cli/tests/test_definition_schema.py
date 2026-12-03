@@ -1,7 +1,7 @@
-"""definition 结构版本闸门在 CLI 的接线（ADR 0037 决策 7「definition 结构版本」段与「戳缺失」条的例外）：status / explain 读任何别的
+"""definition 结构版本闸门在 CLI 的接线（ADR 0037 决策 7「各入口比什么」表「查看」一行）：status / explain 读任何别的
 东西之前先核结构版本，不等于本版本支持的即以退出码 2 结束并点名写端版本；云端只读 META 顶层两个属性。等待中的 status --wait 只拦别的
 版本写出的 run，提交记录不存在或内容不合法的按期限读不出接着等待、可以被处置，处置之后按不带 --wait 的显示规则结束。本机后台推进进程用
-自己生成的那份运行定义推进、不从记录读回，所以没有「读不到可用的运行定义」这一种情形。另有缺戳例外的接线：带设备目标或给了 --expose-local 的云端 submit 遇无版本戳的后端在资源检查之前以退出码 2 结束。"""
+自己生成的那份运行定义推进、不从记录读回，所以没有「读不到可用的运行定义」这一种情形。"""
 from __future__ import annotations
 
 import json
@@ -145,40 +145,6 @@ def test_cloud_status_and_explain_peek_meta_header_before_state(monkeypatch, cap
     reads.clear()
     assert m.main(["explain", "r1", "--backend", "cloud", "--region", "us-east-1"]) == 2
     assert "gherkai 9.9.0" in capsys.readouterr().err and reads == [("META", "#sv, #cv, #dl")]
-
-
-def test_missing_stamp_blocks_runs_that_require_it_before_resource_preflight(tmp_path, monkeypatch, capsys):
-    """缺戳例外的接线：谓词为真的云端 submit 遇无版本戳后端以退出码 2 结束、资源检查一次不做；谓词为假（纯桌面）只警告放行。
-    谓词本身在 compose（run_requires_backend_stamp），此处 patch 它来验接线：它收到的是这次 run 的 job 与有没有给 --expose-local。"""
-    record: list = []
-    _, _, preflight_calls = _patch_cloud_handles(monkeypatch, record)
-    monkeypatch.setattr(m.compose, "read_backend_version", lambda **kw: None)        # 无戳
-    monkeypatch.setattr(m.compose, "check_version_skew", _real_check_version_skew)  # 验真判据，不用 _patch_skew 的假判定
-    asked: list = []
-
-    def requires(answer: bool):
-        def predicate(jobs, *, tunneled):
-            asked.append(([j.scope_id for j in jobs], tunneled))
-            return answer
-        return predicate
-
-    monkeypatch.setattr(m.compose, "run_requires_backend_stamp", requires(True))
-    argv = ["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"]
-    assert m.main(argv) == 2
-    err = capsys.readouterr().err
-    assert "没有版本戳" in err and "gherkai deploy" in err
-    assert preflight_calls == []
-    monkeypatch.setattr(m.compose, "run_requires_backend_stamp", requires(False))
-    assert m.main(argv) == 0
-    assert "没有版本戳" in capsys.readouterr().err   # 只警告
-    assert len(preflight_calls) == 1
-    assert len(asked) == 2 and all(scopes and tunneled is False for scopes, tunneled in asked)
-
-
-# `_patch_skew` 把 check_version_skew 换成了假的；缺戳例外要验真判据，取模块加载时的原函数
-import gherkai_runtime.compose as _compose_mod  # noqa: E402
-
-_real_check_version_skew = _compose_mod.check_version_skew
 
 
 def test_schema_gate_runs_before_the_state_file_is_parsed(tmp_path, monkeypatch, capsys):

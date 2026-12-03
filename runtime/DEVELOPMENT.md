@@ -51,10 +51,9 @@
     就绪检查只在这条装配路径上，不并入 `preflight_cloud_resources`，ADR 0041 决策七）/ `local_run_list_location`·`cloud_run_list_location`·`cloud_settle_location`
     （`list-runs` 与 `settle-runs` 所查落点的单点，`--json` 顶层与空清单提示都从这里取值，与 `cloud_artifact_locations` 同一做法）。只有
     `build_cloud_run_list_store` 与带 `listing=True` 的 `build_cloud_stores`（不给 run 标识的云端 `settle-runs`）把列举索引名（`names.RUNS_STATUS_GROUP_GSI`）注入 `DynamoDBRunStore`（core 不认 runtime 的命名真源），两条都先过就绪检查；不带它的 `build_cloud_stores` 得到的 store 不能列举。
-  - **版本与 variant**：`check_version_skew`·`check_backend_skew`（四个状态常量 `SKEW_OK` / `SKEW_WARN` / `SKEW_BLOCK` /
-    `SKEW_SKIP`；六种比对结果（其中「后端没有版本戳」一种另有例外：带设备目标或给了 `--expose-local` 的 run（由 `run_requires_backend_stamp(jobs, tunneled=…)` 在生成运行定义之前判定）判为
-    `SKEW_BLOCK`，ADR 0051 决策 13）如何映射到这四态、逐态措辞见 [`cli/DEVELOPMENT.md`](../cli/DEVELOPMENT.md) 的版本 skew 一节；ADR 0037 决策 7）/ `read_backend_version`
-    （读后端版本戳，缺失时返回 None）/ `resolve_worker_variant`（提交侧解析 variant → 各引擎 revision，结果为 `WorkerResolution`；失败抛 `WorkerVariantError`，消息本身是给使用方看的整句）/
+  - **版本与 variant**：`check_version_skew`·`check_backend_skew`（按发行版本比 CLI 与后端版本戳，四个状态常量 `SKEW_OK` / `SKEW_WARN` /
+    `SKEW_BLOCK` / `SKEW_SKIP`；调用方是 `doctor` 的版本一行与部署包的 `push-worker`、`list-workers`，云端各命令开头比的是数据版本，见下
+    `data_versions.py`）/ `read_backend_version`（`check_backend_skew` 读版本戳，缺失时返回 None）/ `resolve_worker_variant`（提交侧解析 variant → 各引擎 revision，结果为 `WorkerResolution`；失败抛 `WorkerVariantError`，消息本身是给使用方看的整句）/
     `read_worker_default`（部署级默认 variant 指针，doctor 也读它）/ `read_task_def_stop_timeout`（doctor cloud 侧读该 revision 上
     worker container 的 `stopTimeout`，作 grace 下限比对的对照值；没设或 task-def 里找不到该 container 时为 None）/ `new_run_id`·`now`·`now_iso`（run_id 与时钟：`now` 是
     唯一的墙钟读取点，前台 `run` 把它作为调度循环的墙钟注入，`now_iso` 是它的记录写法；读回记录里的时刻用 core 的
@@ -87,7 +86,7 @@
   `CLOUD_PER_JOB_TAIL_S`（210 秒，由超时触发的调度精度 60 秒、Fargate 停止宽限上限 120 秒与事件链尾延迟约 30 秒组成，最后一项是经验值、
   不是硬上界）；一次性余量 `STARTUP_MARGIN_S` 为 900 秒。`run_times` 由创建时刻那一次读数算出建 run 用到的各个时刻（`RunTimes`：创建
   时刻与它的记录写法、运行期限、隧道边缘的到点时刻即期限加 300 秒），前台 `run`、本机后台推进进程与云端 `submit` 都经它取
-- `data_versions.py` —— 数据版本（ADR 0037 决策 7）在 runtime 的一处：`local_data_versions` 给出本方的三个值，键是数据版本参数里的三个键（`names.DATA_VERSIONS_FIELDS`），值取 core 的 `serialize.RUN_RECORD_FORMAT_VERSION`、`wire.WORKER_PROTOCOL_VERSION` 与 `names.BACKEND_INTERFACE_VERSION`；供 stack 写数据版本参数与各入口比较后端的值时取本方一侧。云端后端接口版本的常量、数据版本参数的名字 `DATA_VERSIONS_KEY` 与三个键名在 `names.py`，说明末尾的固定话在 core 的 `data_versions.DATA_VERSIONS_MUST_MATCH`
+- `data_versions.py` —— 数据版本（ADR 0037 决策 7）在 runtime 的一处：`local_data_versions` 给出本方的三个值，键是数据版本参数里的三个键（`names.DATA_VERSIONS_FIELDS`），值取 core 的 `serialize.RUN_RECORD_FORMAT_VERSION`、`wire.WORKER_PROTOCOL_VERSION` 与 `names.BACKEND_INTERFACE_VERSION`；供 stack 写数据版本参数与各入口比较后端的值时取本方一侧。`read_backend_data_versions` 读一次数据版本参数，分出三种读数（`BackendDataVersions`：三个值、参数不存在、读不懂并留原值的前 200 个字节），读参数本身失败抛 `DataVersionsReadError`（说明点名参数与区域）；`compare_data_versions` 逐对比较、给出不合项（`DataVersionsComparison.mismatches`），`compare_with_backend` 是两者连起来；`read_backend_release` 只在比不上时另读版本戳，三种读取结果见 `ReleaseRecord`，AWS 错误不抛；`interface_problem_message`（云端命令开头）与 `submit_mismatch_message`（云端 submit 另比的两项）拼比不上时的说明，命令行工具的发行版本由调用点传入，取不到时经 core 的 `data_versions.release_text` 写「未知」。云端后端接口版本的常量、数据版本参数的名字 `DATA_VERSIONS_KEY` 与三个键名在 `names.py`，说明末尾的固定话在 core 的 `data_versions.DATA_VERSIONS_MUST_MATCH`
 - `devicefarm.py` —— 部署与诊断用的 Device Farm 客户端（ADR 0051 决策 10「调用归属」「项目」、决策 6）：`project_name`（项目名 `{prefix}devices`）/ `read_project_arn`（从后端区域的 SSM 读项目 ARN，ssm client 由调用方注入）/ `resolve_or_create_project`（供 `deploy` 在 cdk 之前找回或建立项目；记录的项目已不存在时经 `warn` 回调立即发出警告）/ `verify_project`（供 `diff` 用 GetProject 只读核对 SSM 记录的项目：存在为 True，NotFound 为 False，不按名称列举、不建立）/ `list_open_sessions`（供 `doctor` 列出未到 COMPLETED 的会话）/ `is_access_denied`（provider 判定读 SSM 失败是否为无权限，与本模块共用一份错误码集合）；无权限归为 `DeviceFarmAccessDenied`（记录的项目已不存在而找回或新建又被拒时带 `stored_project_missing`）、同名项目多于一个归为 `AmbiguousProject`，其余 botocore 异常原样抛出。Python 侧唯一构造 devicefarm 客户端的地方，区域恒为 `names.DEVICE_FARM_REGION`（构造点、区域与延迟导入的护栏在 `tests/test_devicefarm_client_placement.py`）；不创建、不停止会话（护栏在 `tests/test_devicefarm.py`）
 - `app_upload.py` —— 安装包上传到 S3 应用前缀（ADR 0051 决策 9）：按内容哈希定键、managed 桶打标签与按保留承诺同键刷新、本机应用桶只做存在性复用；s3 client 由调用方注入
 - `names.py` —— 资源命名真源（零依赖；`deploy_aws/gherkai_deploy_aws/names.py` 直接 re-export 后再加 provider 特有常量，
@@ -133,7 +132,7 @@ uv run pytest -q runtime/tests   # 仓库根：只运行本包单测（`uv run p
 传入它，它在用例结束时关闭收下的描述符（生产用的持有者没有放开锁的方法）；自动夹具把边界检查取文件系统类型的一步换成本平台清单的
 第一项，结论不依赖宿主的文件系统，带 `real_filesystem` 标记的用例不替换、用宿主真实的取法。规则与 core 的测试夹具相同。
 
-`build_cloud_stores` 与云端各入口（提交前检查、variant 解析、版本戳读取等）的 boto3 import 惰性收敛在 `_make_*` 钩子内：**纯 local 路径绝不
+`build_cloud_stores` 与云端各入口（提交前检查、variant 解析、数据版本参数与版本戳的读取等）的 boto3 import 惰性收敛在 `_make_*` 钩子内：**纯 local 路径绝不
 触发该 import**（ADR 0016 窄腰 / 0030）。`build_fargate_engines` 不建句柄：`ecs` / `s3` 由推进器 Lambda 建好传入。修改这些函数时须保持 `import boto3` 不上移到模块顶层。`devicefarm.py` 同理：boto3 只在 `_make_devicefarm_client` 内 import，CLI 与 deploy 的 `--help` 不为它拉起 AWS SDK。
 
 worker 定位链第四级（`uvx`）与 fd 传递的相互作用是实际运行得出的约束：`uvx` 穿透 fd3，`npx -y` 会替换 fd
@@ -149,7 +148,7 @@ worker 定位链第四级（`uvx`）与 fd 传递的相互作用是实际运行�
 - [0034](../docs/adr/0034-detached-batch-reconciler.md) 无状态批量运行（`detached` 宿主、推进触发源、job timeout）
 - [0035](../docs/adr/0035-local-app-testing-via-tunnel.md) 隧道暴露本机应用（`tunnel` / `tunnel_host` / `handoff`）
 - [0036](../docs/adr/0036-deterministic-capability-discovery.md) 确定性能力自述
-- [0037](../docs/adr/0037-distribution-and-packaging.md) 分发与打包（三名分离、worker 定位链、版本 skew）
+- [0037](../docs/adr/0037-distribution-and-packaging.md) 分发与打包（三名分离、worker 定位链、数据版本）
 - [0038](../docs/adr/0038-worker-image-delivery.md) worker 镜像交付（variant → 显式 revision、variant 名校验）
 - [0047](../docs/adr/0047-cli-human-readable-tables-with-rich.md) 人读输出的表格、树与状态颜色（`textui`）
 - [0049](../docs/adr/0049-worker-capabilities-targets-keys.md) 能力自述的测试目标键（`compose` 的 targets 契约校验与交集）

@@ -21,6 +21,7 @@ from gherkai_cli import __main__ as m
 from gherkai_cli import submission
 from gherkai_runtime import compose, detached, textui
 
+from _backend_data_versions import stub_backend_data_versions, with_interface
 from _inline_children import inline_children  # noqa: F401 —— 夹具：本机 submit 启动的后台推进进程在线程里执行
 from _fake_worker import FAKE_MIN_GRACE_S, FAKE_MODEL_ID  # 假 worker 自报的下限 / 模型 id（autouse 夹具注的那份）
 
@@ -448,7 +449,7 @@ def test_cloud_submit_rejects_device_job_in_shared_prestep_before_touching_cloud
         raise AssertionError("设备 job 应在写前校验被拒，不该走到云端解析")
 
     monkeypatch.setattr(compose, "resolve_cloud_target", forbidden)
-    monkeypatch.setattr(m, "_cloud_skew_gate", forbidden)
+    monkeypatch.setattr(m, "_cloud_data_versions_gate", forbidden)
     assert m.main(["submit", str(feat), "--backend", "cloud", "--prefix", "p-"]) == 2
     err = capsys.readouterr().err
     assert "没有指定用哪台设备" in err and "[devices.android]" in err and "--android-device-arn" in err
@@ -4557,7 +4558,7 @@ def _cloud_ended_device_job(monkeypatch, *, now=_CLOUD_NOW):
     state = RunState(run_id="r", status=Status.ABORTED, ended_at="t9", jobs={
         "d": JobState("d", Status.ABORTED, session_id=_SESSION_ARN, claimed_at=_CLOUD_CLAIMED, message=message)})
     stores = _explain_cloud_stores(None, state, definitions=(device,))  # 运行态没有点名明细，判定存储不会被读
-    monkeypatch.setattr(m.compose, "check_backend_skew", lambda **kw: (compose.SKEW_OK, "", "1.4.1"))
+    stub_backend_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "build_cloud_stores", lambda **kw: stores)
     _fix_now(monkeypatch, now)
     return message, state, stores
@@ -4615,7 +4616,7 @@ def test_explain_cloud_takes_the_sessions_of_a_job_the_backend_recorded_as_error
     device = _device_explain_job("d")
     state = RunState(run_id="r", status=Status.ERROR, ended_at="t9", jobs={
         "d": JobState("d", Status.ERROR, session_id=_SESSION_ARN, claimed_at=_CLOUD_CLAIMED, message="提交记录不能执行")})
-    monkeypatch.setattr(m.compose, "check_backend_skew", lambda **kw: (compose.SKEW_OK, "", "1.4.1"))
+    stub_backend_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "build_cloud_stores", lambda **kw: _explain_cloud_stores(None, state, definitions=(device,)))
     _fix_now(monkeypatch)
     events = _CloudEvents(monkeypatch, {"d": [_device_opened(), *_ONE_STEP_DONE, _device_closed(300.5)]})
@@ -4640,7 +4641,7 @@ def _cloud_run_with_two_aborted_device_jobs(monkeypatch, *, claimed: dict):
         "d": JobState("d", Status.ABORTED, session_id=_SESSION_ARN, claimed_at=claimed["d"], message=_ENDED_NO_RESULT),
         "v": JobState("v", Status.ABORTED, session_id="arn:n-v", claimed_at=claimed["v"], result_id=_CLOUD_RESULT_ID)})
     stores = _explain_cloud_stores(v_detail, state, definitions=(d_job,))
-    monkeypatch.setattr(m.compose, "check_backend_skew", lambda **kw: (compose.SKEW_OK, "", "1.4.1"))
+    stub_backend_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "build_cloud_stores", lambda **kw: stores)
     events = _CloudEvents(monkeypatch, {
         "d": [_device_opened(), *_ONE_STEP_DONE, _device_closed(300.5)],
@@ -5818,7 +5819,7 @@ def test_explain_cloud_recovers_from_events_table_and_reports_missing_permission
     jr = JobResult(job=job, status=Status.ABORTED, session_id="s-1", error_type="timeout", message="预算用尽")
     state = RunState(run_id="r", status=Status.ABORTED, ended_at="t9",
                      jobs={job.scope_id: JobState(job.scope_id, Status.ABORTED, claimed_at=_CLOUD_CLAIMED, result_id=_CLOUD_RESULT_ID)})
-    monkeypatch.setattr(m.compose, "check_backend_skew", lambda **kw: (compose.SKEW_OK, "", "1.4.1"))
+    stub_backend_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "build_cloud_stores", lambda **kw: _explain_cloud_stores(jr, state))
     _fix_now(monkeypatch)  # 认领之后一小时，在事件保留期之内
     asked = []
@@ -5899,14 +5900,15 @@ def test_sync_run_writes_the_event_stream_db_unless_no_report(tmp_path, monkeypa
     assert sorted(tmp_path.rglob("events.db")) == before  # 零落盘运行没有新建任何事件库
 
 
-def test_explain_cloud_blocks_on_version_skew_before_any_cloud_read(monkeypatch, capsys):
-    """云端后端第一道闸是版本 skew（先于任何云端读）：block → 以退出码 2 结束，且根本没去装 store。"""
-    monkeypatch.setattr(m.compose, "check_backend_skew",
-                        lambda **kw: (compose.SKEW_BLOCK, "本机 CLI 新于后端", "1.3.0"))
+def test_explain_cloud_ends_on_an_interface_version_mismatch_before_any_other_cloud_read(monkeypatch, capsys):
+    """云端 explain 开头先比云端后端接口版本（先于任何别的云端读）：不同即以退出码 2 结束，且根本没去装 store。"""
+    from gherkai_runtime import names as _nm
+
+    stub_backend_data_versions(monkeypatch, values=with_interface(_nm.BACKEND_INTERFACE_VERSION + 1))
     monkeypatch.setattr(m.compose, "build_cloud_stores",
-                        lambda **kw: (_ for _ in ()).throw(AssertionError("skew 拦下后不该装 store")))
+                        lambda **kw: (_ for _ in ()).throw(AssertionError("比不上之后不该装 store")))
     assert m.main(["explain", "r", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1"]) == 2
-    assert "本机 CLI 新于后端" in capsys.readouterr().err
+    assert "云端后端接口版本不同" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("key", ["reports/r/ev.json", "build#4/r/ev.json", "build?4/r/ev.json"])
@@ -5924,7 +5926,7 @@ def test_explain_cloud_reads_evidence_from_s3(monkeypatch, capsys, key):
                        report_refs=(ReportRef(kind="evidence", ref=f"s3://bkt/{key}", label="evidence"),))])])
     state = RunState(run_id="r", status=Status.FAILED, ended_at="t9",
                      jobs={job.scope_id: JobState(job.scope_id, Status.FAILED, claimed_at=_CLOUD_CLAIMED, result_id=_CLOUD_RESULT_ID)})
-    monkeypatch.setattr(m.compose, "check_backend_skew", lambda **kw: (compose.SKEW_OK, "", "1.4.1"))
+    stub_backend_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "build_cloud_stores", lambda **kw: _explain_cloud_stores(jr, state))
     got = []
 
@@ -5959,7 +5961,7 @@ def test_explain_cloud_not_landed_hint_carries_cloud_locator_flags(monkeypatch, 
             raise AssertionError("运行态里没有点名明细的 job，不该读判定存储")
 
     run_store = _explain_cloud_stores(None, state)[0]
-    monkeypatch.setattr(m.compose, "check_backend_skew", lambda **kw: (compose.SKEW_OK, "", "1.4.1"))
+    stub_backend_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "build_cloud_stores",
                         lambda **kw: (run_store, _NothingLanded(), object()))
     monkeypatch.delenv("GHERKAI_CONFIG", raising=False)  # 项目配置文件不另给报告前缀
@@ -5992,7 +5994,7 @@ def test_explain_cloud_detail_read_failure_asks_only_for_object_read_permission(
             raise _Denied("AccessDenied: GetObject")
 
     run_store = _explain_cloud_stores(None, state)[0]
-    monkeypatch.setattr(m.compose, "check_backend_skew", lambda **kw: (compose.SKEW_OK, "", "1.4.1"))
+    stub_backend_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "build_cloud_stores", lambda **kw: (run_store, _DeniedStore(), object()))
     monkeypatch.setattr(m.compose, "is_botocore_error", lambda e: isinstance(e, _Denied))
     rc = m.main(["explain", "r", *([scope] if scope else []), "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1"])
@@ -6014,7 +6016,7 @@ def test_explain_cloud_reads_the_whole_definition_and_lists_a_job_the_ending_wri
         "a": JobState("a", Status.PASSED, claimed_at=_CLOUD_CLAIMED, result_id=_CLOUD_RESULT_ID)})
     stores = _explain_cloud_stores(jr, state)
     stores[0].reads.clear()
-    monkeypatch.setattr(m.compose, "check_backend_skew", lambda **kw: (compose.SKEW_OK, "", "1.4.1"))
+    stub_backend_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "build_cloud_stores", lambda **kw: stores)
     _fix_now(monkeypatch)
     events = _CloudEvents(monkeypatch, {})
@@ -6042,7 +6044,7 @@ def test_explain_does_not_recover_or_point_at_worker_logs_for_a_job_that_never_s
         asked.append(kw["scope_ids"])
         return type("L", (), {"records": lambda self: []})()
 
-    monkeypatch.setattr(m.compose, "check_backend_skew", lambda **kw: (compose.SKEW_OK, "", "1.4.1"))
+    stub_backend_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "build_cloud_stores", lambda **kw: _explain_cloud_stores(None, state))
     monkeypatch.setattr(m.compose, "build_cloud_event_log", build_log)
     _fix_now(monkeypatch)  # c 认领之后一小时：在事件保留期之内，读过事件流才给出「没有读到」这一句
@@ -6077,7 +6079,7 @@ def test_explain_cloud_exits_2_without_a_partial_result_when_the_jobs_object_can
         def load_job_result(self, run_id, result_id):
             raise AssertionError("取不到 jobs 对象时不读判定明细")
 
-    monkeypatch.setattr(m.compose, "check_backend_skew", lambda **kw: (compose.SKEW_OK, "", "1.4.1"))
+    stub_backend_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "build_cloud_stores", lambda **kw: (stores[0], _Untouched(), object()))
     rc = m.main(["explain", "r", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
     cap = capsys.readouterr()
@@ -6393,15 +6395,15 @@ def test_missing_profile_exits_2_before_side_effects_on_run_and_local_submit(tmp
 @pytest.mark.parametrize("cmd", ["status", "explain"])
 def test_missing_profile_exits_2_on_cloud_queries(tmp_path, cmd, monkeypatch, capsys):
     _no_such_profile_env(tmp_path, monkeypatch)
-    monkeypatch.setattr(m, "_cloud_skew_gate", lambda *a, **k: pytest.fail("身份解析失败不该读云端"))
+    monkeypatch.setattr(m, "_cloud_data_versions_gate", lambda *a, **k: pytest.fail("身份解析失败不该读云端"))
     assert m.main([cmd, "r1", "--backend", "cloud", "--profile", _NO_SUCH_PROFILE]) == 2
     _assert_identity_error(capsys)
 
 
 def test_missing_profile_exits_2_on_cloud_submit_before_any_cloud_read(tmp_path, monkeypatch, capsys):
-    """云端 submit 在 skew 闸之前以退出码 2 结束。本机 status（含 --wait）不解析身份，见 test_settle_runs 里的同名用例。"""
+    """云端 submit 在数据版本比对之前以退出码 2 结束。本机 status（含 --wait）不解析身份，见 test_settle_runs 里的同名用例。"""
     _no_such_profile_env(tmp_path, monkeypatch)
-    monkeypatch.setattr(m, "_cloud_skew_gate", lambda *a, **k: pytest.fail("身份解析失败不该读云端"))
+    monkeypatch.setattr(m, "_cloud_data_versions_gate", lambda *a, **k: pytest.fail("身份解析失败不该读云端"))
     assert m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--profile", _NO_SUCH_PROFILE]) == 2
     _assert_identity_error(capsys)
 
@@ -6909,7 +6911,7 @@ def test_list_runs_reads_report_dir_from_the_project_config_file(tmp_path, monke
     assert doc["report_dir"] == str((proj / "out").resolve()) and len(doc["runs"]) == 1
 
 
-# 云端：skew 闸记一笔、runs 表句柄与 DescribeTable 是替身、DynamoDBRunStore 换成按调用参数返回预置清单的替身
+# 云端：开头读数据版本记一笔、runs 表句柄与 DescribeTable 是替身、DynamoDBRunStore 换成按调用参数返回预置清单的替身
 
 def _listing(run_id: str, status, *, detached: bool = True, header=(1, _LR_CLI), jobs=(), deadline_at=None):
     from gherkai_core.model import JobState, RunListing, RunState
@@ -6920,10 +6922,11 @@ def _listing(run_id: str, status, *, detached: bool = True, header=(1, _LR_CLI),
 
 
 def _cloud_list_runs_env(monkeypatch, tmp_path, *, index_status="ACTIVE", index_list=True, parts=None, list_error=None,
-                         skew_rc=None):
+                         backend_values=None):
     """把云端 list-runs 的 AWS 边界换成替身，返回记录调用顺序的列表。index_status：状态分组索引的状态，None 表示表上没有
     这个索引；index_list=False 时 DescribeTable 的响应里没有索引清单这个字段（表上没有任何索引）。parts：状态元组 → 该次
-    端口调用返回的列举项，值为异常时该次调用抛出它（只让某一次调用失败）；list_error：每次调用都抛出的异常。"""
+    端口调用返回的列举项，值为异常时该次调用抛出它（只让某一次调用失败）；list_error：每次调用都抛出的异常。
+    backend_values：后端记下的三个数据版本，缺省与本方相同；读数据版本参数与版本戳各记一笔（`_backend_data_versions`）。"""
     from types import SimpleNamespace
 
     from gherkai_core.adapters.run_store import ddb as _ddb
@@ -6934,10 +6937,7 @@ def _cloud_list_runs_env(monkeypatch, tmp_path, *, index_status="ACTIVE", index_
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(m, "_installed_version", lambda: _LR_CLI)
     calls: list = []
-
-    def skew(target, **kw):
-        calls.append(("skew", target.prefix))
-        return skew_rc, None
+    stub_backend_data_versions(monkeypatch, values=backend_values, reads=calls)
 
     def make_table(table, *, region, profile):
         def describe_table(*, TableName):
@@ -6964,7 +6964,6 @@ def _cloud_list_runs_env(monkeypatch, tmp_path, *, index_status="ACTIVE", index_
                 raise got
             return list(got)
 
-    monkeypatch.setattr(m, "_cloud_skew_gate", skew)
     monkeypatch.setattr(compose, "_make_ddb_table", make_table)
     monkeypatch.setattr(_ddb, "DynamoDBRunStore", FakeStore)
     return calls
@@ -6973,15 +6972,15 @@ def _cloud_list_runs_env(monkeypatch, tmp_path, *, index_status="ACTIVE", index_
 _TERMINAL_VALUES = ["passed", "failed", "error", "skipped", "aborted"]
 
 
-def test_list_runs_cloud_checks_skew_then_index_then_lists_ongoing_before_finished(tmp_path, monkeypatch, capsys):
-    """调用顺序：版本 skew 闸 → DescribeTable 判索引就绪 → 装配注入状态分组索引名 → 先非终态（不截断）后终态（截 N）；
+def test_list_runs_cloud_checks_data_versions_then_index_then_lists_ongoing_before_finished(tmp_path, monkeypatch, capsys):
+    """调用顺序：读数据版本比接口版本 → DescribeTable 判索引就绪 → 装配注入状态分组索引名 → 先非终态（不截断）后终态（截 N）；
     --report-dir 在云端被忽略、不报错；--json 顶层是前缀、region、解析后的表名与当前版本。"""
     from gherkai_runtime import names as _nm
 
     calls = _cloud_list_runs_env(monkeypatch, tmp_path)
     doc = _list_runs_json(capsys, "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--report-dir", "whatever")
     table = _nm.default_name("vfy-", _nm.BASE_RUNS_TABLE)
-    assert calls == [("skew", "vfy-"), ("describe", table), ("store", table, _nm.RUNS_STATUS_GROUP_GSI),
+    assert calls == [("data-versions", "vfy-", "us-east-1", None), ("describe", table), ("store", table, _nm.RUNS_STATUS_GROUP_GSI),
                      ("list", ["pending", "running"], None), ("list", _TERMINAL_VALUES, 20)]
     assert doc == {"backend": "cloud", "prefix": "vfy-", "region": "us-east-1", "ddb_table": table, "cli_version": _LR_CLI,
                    "runs": []}
@@ -7044,7 +7043,7 @@ def test_list_runs_cloud_index_missing_or_not_ready_exits_2_before_any_query(ind
     cap = capsys.readouterr()
     assert rc == 2 and cap.out == "" and "status_group-run_id-index" in cap.err
     assert all(n in cap.err for n in needles)
-    assert [c[0] for c in calls] == ["skew", "describe"]
+    assert [c[0] for c in calls] == ["data-versions", "describe"]
 
 
 def test_list_runs_cloud_index_updating_is_let_through(tmp_path, monkeypatch, capsys):
@@ -7052,10 +7051,14 @@ def test_list_runs_cloud_index_updating_is_let_through(tmp_path, monkeypatch, ca
     assert _list_runs_json(capsys, "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1")["runs"] == []
 
 
-def test_list_runs_cloud_skew_block_exits_2_before_reading_the_table(tmp_path, monkeypatch, capsys):
-    calls = _cloud_list_runs_env(monkeypatch, tmp_path, skew_rc=2)
-    assert m.main(["list-runs", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1"]) == 2
-    assert calls == [("skew", "vfy-")]
+def test_list_runs_cloud_interface_mismatch_exits_2_before_reading_the_table(tmp_path, monkeypatch, capsys):
+    from gherkai_runtime import names as _nm
+
+    calls = _cloud_list_runs_env(monkeypatch, tmp_path, backend_values=with_interface(_nm.BACKEND_INTERFACE_VERSION + 1))
+    assert m.main(["list-runs", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"]) == 2
+    cap = capsys.readouterr()
+    assert cap.out == "" and "云端后端接口版本不同" in cap.err
+    assert calls == [("data-versions", "vfy-", "us-east-1", None), ("version", "vfy-", "us-east-1", None)]
 
 
 def test_list_runs_cloud_read_failures_exit_2_without_a_partial_list(tmp_path, monkeypatch, capsys):
@@ -7143,6 +7146,6 @@ def test_list_runs_cloud_empty_hint_names_prefix_region_and_table(tmp_path, monk
 
 def test_list_runs_cloud_missing_profile_exits_2_before_reading_the_cloud(tmp_path, monkeypatch, capsys):
     _no_such_profile_env(tmp_path, monkeypatch)
-    monkeypatch.setattr(m, "_cloud_skew_gate", lambda *a, **k: pytest.fail("身份解析失败不该读云端"))
+    monkeypatch.setattr(m, "_cloud_data_versions_gate", lambda *a, **k: pytest.fail("身份解析失败不该读云端"))
     assert m.main(["list-runs", "--backend", "cloud", "--profile", _NO_SUCH_PROFILE]) == 2
     _assert_identity_error(capsys)

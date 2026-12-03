@@ -122,11 +122,11 @@ def test_cloud_backend_and_no_report_are_not_checked(tmp_path, monkeypatch, caps
     assert "路径太长" not in capsys.readouterr().err
     reached: list = []
 
-    def skew_gate(target, **kw):
+    def data_versions_gate(target):
         reached.append(target.prefix)
-        return 2, None
+        return 2
 
-    monkeypatch.setattr(m, "_cloud_skew_gate", skew_gate)
+    monkeypatch.setattr(m, "_cloud_data_versions_gate", data_versions_gate)
     assert m.main(["settle-runs", "--backend", "cloud", "--region", "us-east-1", "--report-dir", str(long)]) == 2
     assert reached == ["gherkai-"] and "路径太长" not in capsys.readouterr().err
     assert not (tmp_path / "long").exists()
@@ -179,11 +179,11 @@ def test_viewing_commands_no_report_and_the_cloud_backend_do_not_check_utf8(tmp_
         assert "UTF-8" not in cap.err + cap.out, argv
     reached: list = []
 
-    def skew_gate(target, **kw):
+    def data_versions_gate(target):
         reached.append(target.prefix)
-        return 2, None
+        return 2
 
-    monkeypatch.setattr(m, "_cloud_skew_gate", skew_gate)
+    monkeypatch.setattr(m, "_cloud_data_versions_gate", data_versions_gate)
     assert m.main(["submit", feature, "--backend", "cloud", "--region", "us-east-1", "--report-dir", bad]) == 2
     assert reached == ["gherkai-"] and "UTF-8" not in capsys.readouterr().err
     assert sorted(os.listdir(tmp_path)) == ["demo.feature"]

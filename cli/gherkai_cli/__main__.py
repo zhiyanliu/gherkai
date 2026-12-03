@@ -54,6 +54,7 @@ from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION, UNREADABLE_RECORD_
 from gherkai_core.schedule import ScheduleOpts, schedule
 
 from gherkai_runtime import compose
+from gherkai_runtime import data_versions as _data_versions
 from gherkai_runtime import handoff
 from gherkai_runtime import names as _names
 
@@ -127,9 +128,10 @@ def _dist_version() -> str:
 
 
 def _installed_version() -> "str | None":
-    """给**契约比对**用的版本（skew 三态 / 交 provider 写版本戳，ADR 0037 决策 7）：未装成包 → None（让产品本体按
-    「取不到自身版本」分叉：skew 跳过），**不给占位串**——`_dist_version()` 的 `0+unknown` 是给 `--version` 显示用的，
-    喂进比对会被当成一个真实的版本。worker variant 的校验与解析不用它（variant 名不带发行版本，ADR 0038「概念模型」节）。"""
+    """本 CLI 自己的发行版本（ADR 0037 决策 7 开头一段：由调用点传入，不缺省成 runtime 包的版本）：放进数据版本比不上时的说明、
+    记进提交记录的写出版本、交 provider 写版本戳。未装成包 → None（说明里写「未知」，版本戳写取不到时的字面量），**不给占位串**——
+    `_dist_version()` 的 `0+unknown` 是给 `--version` 显示用的，当作事实写出会被当成一个真实的版本。worker variant 的校验与解析不用它
+    （variant 名不带发行版本，ADR 0038「概念模型」节）。"""
     from importlib.metadata import PackageNotFoundError, version
 
     try:
@@ -1544,7 +1546,7 @@ def _plan_and_preflight(args, *, list_jobs: bool) -> "Prepared | int":
     `_device_selections` / `_app_entries`）。抽出的理由同 `_load_and_plan`：run 与 submit 曾各手抄一份、会漂移。
     本机后端**要碰 AWS 的两步**（项目 ARN 的账号比对、安装包上传）与随后的写前校验不在这里：它们在 `submission.complete_local_definition`，
     由调用方在自己的选项校验（`run` 的 `--grace`）之后、起隧道之前调——配置错的 run 不该先上传几百 MB 再被拒。云端后端对应的两步在
-    `submission.complete_cloud_definition`，由云端 `submit` 在 skew 闸与资源 preflight 之后调。
+    `submission.complete_cloud_definition`，由云端 `submit` 在数据版本比对与资源 preflight 之后调。
     `list_jobs`：`run` 在计数行后再逐 job 打一行（scope/engine/scenario 数）；`submit` 只打计数行（进度看 `status`）。
     """
     if not _validate_max_concurrency(args):  # 最早：读 feature/起隧道/preflight 之前（真零副作用）
@@ -1606,7 +1608,7 @@ def _plan_and_preflight(args, *, list_jobs: bool) -> "Prepared | int":
         if project is not None:
             prepared.local_project_arn, prepared.local_project_source = project
         prepared.local_app_bucket = bucket
-    # 云端后端：项目 ARN 读 SSM、安装包进产物桶，放在版本 skew 闸与资源 preflight 之后（云端 submit 调 submission.complete_cloud_definition）
+    # 云端后端：项目 ARN 读 SSM、安装包进产物桶，放在数据版本比对与资源 preflight 之后（云端 submit 调 submission.complete_cloud_definition）
     return prepared
 
 
@@ -2178,44 +2180,52 @@ def _list_runs_cmd(*, report_dir) -> str:
     return " ".join(["gherkai", "list-runs", *compose.local_locator(report_dir)])
 
 
-def _cloud_skew_gate(target, *, requires_stamp: bool = False) -> "tuple[int | None, str | None]":
-    """cloud 路径的**第一道闸**：CLI 与后端的版本 skew 三态（ADR 0037 决策 7）。
-    返回 `(退出码 or None, 后端版本戳 or None)`——放行时给 `(None, 戳)`，拦下时给 `(2, …)`。
+def _cloud_data_versions_gate(target) -> "int | _data_versions.DataVersionsComparison":
+    """云端每条命令开头的第一件事：读一次后端记下的数据版本，比云端后端接口版本（ADR 0037 决策 7「各入口比什么」表首行与「次序」段）。
+    比得上时返回这一次的比较结果（读到的三个值在其中，云端 submit 用同一次读数接着比另两项）；否则在标准错误给一句、返回退出码 2。
 
-    **必须先于资源 preflight**（决策 7 的次序）：skew 的修复动作是部署方运行一次 `gherkai deploy`，而那一步同时
-    把资源建齐/补齐——先报「表/task-def 不存在」只会把人引去查 `--prefix`，绕一圈回到同一个动作。
-    三种不拦的情形（戳缺失 / CLI 偏旧 / 任一侧 dev 版）只打一行提示；**block 无放行 flag**（决策 7 明拒）。
-
-    读戳 + 判定住产品本体（`compose.check_backend_skew`，第三元即戳；本 CLI 的五个 cloud 入口（submit / status /
-    explain / list-runs / settle-runs）与 doctor、`gherkai-deploy-aws` 的 `push_worker` / `list_workers` 都调用它，判据与措辞单点；推进器不读 SSM），
-    本函数只把 verdict 翻成退出码。
-    比的是**本 CLI 自己的**版本（`_installed_version()`，而非产品本体包的）——`gherkai deploy` 往 SSM 写的戳就是它，
-    它也是写任务定义的那一方；两者靠 `==` pin 恒同版本，显式传免得读者去猜哪个；未装成包 → None → 跳过。
-    读戳与 variant 映射、Device Farm 项目参数同一条 session/region 解析，且戳落在已授的 `/{prefix}backend/*` 通配内、不新增授权。
+    读到合法内容而接口版本不同、参数不存在（读不到数据版本）、内容读不懂，都以退出码 2 结束，另读一次版本戳放进说明，不读其余云端
+    资源；读参数本身失败同样以退出码 2 结束，说明点名这个参数与区域。没有放行的选项，也不因本机发行版本取不到而跳过比较。比较与说明
+    都在 runtime 的 `data_versions`，这里只把结果翻成退出码；发行版本用本 CLI 自己的（`_installed_version()`）。
+    两次读都落在已授的 `/{prefix}backend/*` 通配内，与 variant 映射、Device Farm 项目参数同一条会话与区域的解析。
     """
     try:
-        verdict, msg, backend_version = compose.check_backend_skew(
-            prefix=target.prefix, cli_version=_installed_version(), region=target.region, profile=target.profile,
-            requires_stamp=requires_stamp)  # 缺戳例外（决策 7）：带设备目标或给了 --expose-local 的 run 遇无戳后端即拦
+        compared = _data_versions.compare_with_backend(prefix=target.prefix, region=target.region, profile=target.profile)
     except ImportError as e:
         _progress(f"--backend cloud 需要 boto3：{e}")
-        return 2, None
-    except Exception as e:
-        if compose.is_botocore_error(e):
-            _progress(f"--backend cloud 读取后端版本戳失败（SSM 参数 {_names.ssm_path(target.prefix, _names.BACKEND_VERSION_KEY)}），"
-                      f"请检查凭证、region 与权限：{e}")
-            return 2, None
-        raise
-    if msg:
-        _progress(msg)
-    return (2 if verdict == compose.SKEW_BLOCK else None), backend_version
+        return 2
+    except _data_versions.DataVersionsReadError as e:
+        _progress(str(e))
+        return 2
+    if compared.mismatch(_names.BACKEND_INTERFACE_FIELD) is not None:
+        _progress(_data_versions.interface_problem_message(
+            compared, cli_version=_installed_version(), release=_backend_release(target)))
+        return 2
+    return compared
+
+
+def _backend_release(target) -> "_data_versions.BackendRelease":
+    """比不上时另读一次后端版本戳，放进说明（ADR 0037 决策 7「版本戳另读」）。"""
+    return _data_versions.read_backend_release(prefix=target.prefix, region=target.region, profile=target.profile)
+
+
+def _cloud_submit_data_versions_gate(target, compared: "_data_versions.DataVersionsComparison") -> "int | None":
+    """云端 submit 在接口版本相同之后，用开头那一次读数接着比 run 记录格式版本与本 CLI 自己的 worker 协议版本，按这个次序只报第一项
+    不合（ADR 0037 决策 7「云端 submit 的各种组合」表）；都在资源 preflight 之前。比不上时在标准错误给一句、返回退出码 2。"""
+    for field in (_names.RUN_RECORD_FORMAT_FIELD, _names.WORKER_PROTOCOL_FIELD):
+        mismatch = compared.mismatch(field)
+        if mismatch is not None:
+            _progress(_data_versions.submit_mismatch_message(
+                mismatch, cli_version=_installed_version(), release=_backend_release(target)))
+            return 2
+    return None
 
 
 def _cloud_worker_variant_gate(args, target, engines) -> "int | dict":
     """cloud preflight 的**第三道闸**：把 `--worker-variant`（缺省为部署级默认指针）解析成本 run 用到的
     每个引擎的 task-def revision（ADR 0038「运行时与 preflight」）。放行 → `{engine: WorkerResolution}`；拦下 → 2。
 
-    **排在开头的后端版本比对与资源 preflight 之后**（ADR 0038「运行时与 preflight」节）：前两项比不上时重推镜像解决不了
+    **排在开头的数据版本比对与资源 preflight 之后**（ADR 0038「运行时与 preflight」节）：前两项比不上时重推镜像解决不了
     问题，先报「没有读到有效登记」会让部署方白推一轮镜像。
     **engines 只含本 run 真用到的引擎**——对齐既有 task-def 判据「不探全注册表，没用到的引擎不该拦」：单引擎
     团队不必为另一个引擎凭空推镜像。
@@ -2427,8 +2437,8 @@ def _submit_cloud(args, prepped: Prepared) -> int:
     `--expose-local` 时启动隧道守护进程、拿到公网地址 → 生成运行定义 → create_run 写 definition 到 DDB（不起 task）→ 把 run 的
     标识交给守护进程 → 输出 run_id。之后云端 Lambda 事件驱动链接管推进。
 
-    各道闸（版本 skew、资源 preflight、worker variant、设备请求与安装包）都在生成运行定义之前，所需的 job 与有没有隧道取自补全之前
-    的 jobs 与命令行参数（ADR 0037 决策 7「在生成运行定义之前判断」）；闸拦下时守护进程还没有启动。守护进程回报之后、紧挨建 run
+    各道闸（数据版本、资源 preflight、worker variant、设备请求与安装包）都在生成运行定义之前，所需的 job 与有没有隧道取自补全之前
+    的 jobs 与命令行参数（ADR 0035 决策 3「云端 `submit`」）；闸拦下时守护进程还没有启动。守护进程回报之后、紧挨建 run
     之前查一次它还在不在，不在即不建 run、退出码 2；建 run 失败时先关闭它的标准输入、等它关闭会话退出（等待有时限）再报错、退出码 2。
     建 run 之后交不出 run 的标识（守护进程这时才没了）照常输出 run 标识、退出码 0，另说明隧道已不再可用。从启动守护进程到开始写出
     run 标识之间被 Ctrl-C 打断以 130 结束，按建 run 进行到哪一步说明（`_cloud_submit_interrupted`），标准输出不输出；开始写出 run 标识
@@ -2446,12 +2456,13 @@ def _submit_cloud(args, prepped: Prepared) -> int:
         return target
     engines = sorted({j.engine for j in prepped.jobs})
 
-    # 版本 skew 先于资源 preflight（ADR 0037 决策 7 的次序）。缺戳例外按各 job 的目标与有没有给 --expose-local 对整次 run
-    # 判断：版本闸早于起隧道，这时还没有预热地址可看
-    skew_rc, _backend_version = _cloud_skew_gate(
-        target, requires_stamp=compose.run_requires_backend_stamp(prepped.jobs, tunneled=bool(args.expose_local)))
-    if skew_rc is not None:
-        return skew_rc
+    # 数据版本先于资源 preflight（ADR 0037 决策 7「次序」段）：开头比接口版本，同一次读数接着比记录格式版本与本 CLI 的协议版本
+    compared = _cloud_data_versions_gate(target)
+    if isinstance(compared, int):
+        return compared
+    rc = _cloud_submit_data_versions_gate(target, compared)
+    if rc is not None:
+        return rc
 
     # preflight（runs 表/events 表/cluster + 本 run 用到引擎的 task-def + 事件驱动链三 Lambda + 推进器
     # REPORT_DIR 与 --report-dir 一致性）——配置错在提交前暴露、以退出码 2 结束。链上任一 Lambda 缺就会提交成功但 run 永不
@@ -2481,7 +2492,7 @@ def _submit_cloud(args, prepped: Prepared) -> int:
     resolutions = _cloud_worker_variant_gate(args, target, engines)
     if isinstance(resolutions, int):
         return resolutions
-    # 填完 definition（设备请求读 SSM、安装包进产物桶、写前校验，ADR 0048 决策 3）：在 skew 闸与资源 preflight 之后、起隧道与落库
+    # 填完 definition（设备请求读 SSM、安装包进产物桶、写前校验，ADR 0048 决策 3）：在数据版本比对与资源 preflight 之后、起隧道与落库
     # 之前；收的是隧道映射之前的 job
     filled = _complete_cloud_definition(args, target, prepped, prepped.jobs)
     if isinstance(filled, int):
@@ -2512,8 +2523,9 @@ def _submit_cloud(args, prepped: Prepared) -> int:
 
         # **只 create_run 写提交记录**（产物桶定义前缀下的 jobs 对象，runs 表里的头与运行态）——不起任何 task、不读网络参数、不碰 ECS
         # （ADR 0034）：冷启动由 kicker Lambda 做（runs 表 Stream 的 INSERT 触发它 tick 起首批）。submit 机器权限面因此收窄到
-        # 「runs 表写 + 定义前缀上的写对象 + preflight（探表、cluster、task-def 与三个 Lambda，不探桶）+ 版本戳与 variant 映射的 SSM 读」，带设备 scope 时另加 Device Farm 项目参数的
-        # SSM 读、带应用 scope 时另加产物桶 apps/ 前缀的读写与打标签（ADR 0051 决策 10，权限表登记在 ADR 0033）——无需 RunTask/PassRole，
+        # 「runs 表写 + 定义前缀上的写对象 + preflight（探表、cluster、task-def 与三个 Lambda，不探桶）+ 数据版本参数（比不上时另读版本戳）
+        # 与 variant 映射的 SSM 读」，带设备 scope 时另加 Device Farm 项目参数的 SSM 读、带应用 scope 时另加产物桶 apps/ 前缀的读写与
+        # 打标签（ADR 0051 决策 10，权限表登记在 ADR 0033）——无需 RunTask/PassRole，
         # 契合「提交完就走、只需提交那一下的最小权限」（受限 CI runner / 临时凭证场景）。之后全程云端 Lambda 链推进、不依赖 submit 机器。
         run_store, _rs, _rp = compose.build_cloud_stores(
             table=target.runs_table, bucket=target.bucket, prefix=args.report_dir,
@@ -2789,8 +2801,8 @@ def _settle_target(args, *, listing: bool):
     """两个处置入口的处置目标与后端（ADR 0054 决策八）：返回 (处置目标, `_Backend`)，或以一句说明结束时的退出码 2。
 
     本机：报告目录经路径长度的入口检查（`_local_report_root`），装配 `settle.local_target`。云端：解析云端目标（不连 AWS），比云端后端
-    接口版本（先于任何别的云端读，ADR 0037 决策 7；比对的逻辑与说明在 `_cloud_skew_gate`），装配 `settle.cloud_target`（带 jobs 对象的
-    存取，报告写在 `--report-dir` 这个报告前缀之下）；`listing` 为真时（不给 run 标识的 `settle-runs`）装配时先过与 `list-runs` 相同的
+    接口版本（先于任何别的云端读，ADR 0037 决策 7；比对的逻辑与说明在 `_cloud_data_versions_gate`），装配 `settle.cloud_target`（带 jobs
+    对象的存取，报告写在 `--report-dir` 这个报告前缀之下）；`listing` 为真时（不给 run 标识的 `settle-runs`）装配时先过与 `list-runs` 相同的
     索引就绪检查，不就绪与 DescribeTable 得到的 AWS 错误各按 ADR 0033 preflight 节「不存在」「探测得到别的错误」两条说明。"""
     from gherkai_runtime import settle
 
@@ -2802,9 +2814,9 @@ def _settle_target(args, *, listing: bool):
     cloud = _cloud_target(args)
     if isinstance(cloud, int):
         return cloud
-    skew_rc, _backend_version = _cloud_skew_gate(cloud)
-    if skew_rc is not None:
-        return skew_rc
+    compared = _cloud_data_versions_gate(cloud)
+    if isinstance(compared, int):
+        return compared
     try:
         target = settle.cloud_target(table=cloud.runs_table, bucket=cloud.bucket, report_dir=args.report_dir,
                                      region=cloud.region, profile=cloud.profile, listing=listing)
@@ -3089,9 +3101,9 @@ def _status_cloud(args) -> int:
     cloud = _cloud_target(args)
     if isinstance(cloud, int):
         return cloud
-    skew_rc, _backend_version = _cloud_skew_gate(cloud)
-    if skew_rc is not None:
-        return skew_rc
+    compared = _cloud_data_versions_gate(cloud)
+    if isinstance(compared, int):
+        return compared
 
     from gherkai_core.adapters.run_store.ddb import DynamoDBRunStore
 
@@ -3170,7 +3182,7 @@ def _cmd_list_runs(args) -> int:
     """[查询] 列出一个后端里的 run（ADR 0041 决策七）。
 
     按三项定位参数选定**一个**后端，不跨后端、不跨报告落点搜（决策六）。本机逐目录读 `run_state.json`（目录不存在按空清单，
-    提示说明目录不存在；目录不可读以退出码 2 结束）；云端先过版本 skew 闸，再经 compose 装配（含索引就绪检查）后读。
+    提示说明目录不存在；目录不可读以退出码 2 结束）；云端先比云端后端接口版本，再经 compose 装配（含索引就绪检查）后读。
     清单不过 definition 的结构版本闸：只读运行态里跨版本稳定的几项，旧版本写出的 run 照常列出，版本列给出各自的写出版本。
     """
     wanted = frozenset(Status(s) for s in args.status) if args.status else frozenset(Status)
@@ -3196,15 +3208,15 @@ def _cmd_list_runs(args) -> int:
 
 
 def _list_runs_cloud(args, wanted: frozenset) -> int:
-    """云端 list-runs：版本 skew 闸 → 装配（索引就绪检查在 compose 的装配路径上）→ 两次端口调用。机器只需读权限
-    （skew 闸的 SSM 读、DescribeTable、索引上的 Query 与表上的 BatchGetItem，权限清单在 ADR 0033「编排进程角色」段）。"""
+    """云端 list-runs：比云端后端接口版本 → 装配（索引就绪检查在 compose 的装配路径上）→ 两次端口调用。机器只需读权限
+    （数据版本参数的 SSM 读、DescribeTable、索引上的 Query 与表上的 BatchGetItem，权限清单在 ADR 0033「编排进程角色」段）。"""
     target = _cloud_target(args)
     if isinstance(target, int):
         return target
-    # 版本 skew 先于任何云端读（ADR 0037 决策 7 的次序）；清单不解析 worker variant、不起 task
-    skew_rc, _backend_version = _cloud_skew_gate(target)
-    if skew_rc is not None:
-        return skew_rc
+    # 接口版本先于任何别的云端读（ADR 0037 决策 7「次序」段）；清单不解析 worker variant、不起 task
+    compared = _cloud_data_versions_gate(target)
+    if isinstance(compared, int):
+        return compared
     from gherkai_core.adapters.run_store.ddb import RunListingIncomplete
 
     location = compose.cloud_run_list_location(prefix=target.prefix, region=target.region, table=target.runs_table)
@@ -3896,7 +3908,7 @@ def _explain_emit(args, state, meta: RunMeta, result_store, *, backend: "_Backen
 def _cmd_explain(args) -> int:
     """[查询] 看一个 run 的 step 级证据（ADR 0042 决策四）。
 
-    local：读 `--report-dir` 下的 run；cloud：**先过版本 skew 闸门**（先于任何云端读，同 status），再读 DDB/S3。
+    local：读 `--report-dir` 下的 run；cloud：**先比云端后端接口版本**（先于任何别的云端读，同 status），再读 DDB/S3。
     """
     if args.step is not None and not args.scenario:
         _progress("--step 要和 --scenario 一起给：步号是某条 scenario 内的序号，单给它不知道是哪条 scenario 的第几步")
@@ -3962,10 +3974,10 @@ def _cmd_explain(args) -> int:
 def _explain_cloud(args) -> int:
     """cloud explain：DDB 读提交记录的头与运行态，S3 读 jobs 对象、判定明细与证据。
 
-    次序同 `_status_cloud`：`_cloud_target`（纯字符串推导与本机 profile 配置读取、不连 AWS）→ 版本 skew 闸门（先于任何云端读，
+    次序同 `_status_cloud`：`_cloud_target`（纯字符串推导与本机 profile 配置读取、不连 AWS）→ 比云端后端接口版本（先于任何别的云端读，
     ADR 0037 决策 7）→ 装 store（带 jobs 对象的存取，`compose.build_cloud_stores`）→ 记录格式版本的闸 → 读整份运行定义
     （`_explain_definition`，取不到 jobs 对象即以退出码 2 结束）→ 读运行态。权限面与 status 不同（ADR 0042 决策四「数据来源」段）：
-    同样要版本戳读 + runs 表 GetItem，另需产物桶两处的读对象权限：定义前缀上的（jobs 对象）与报告前缀上的（判定明细与证据）；都按键
+    同样要数据版本参数的读 + runs 表 GetItem，另需产物桶两处的读对象权限：定义前缀上的（jobs 对象）与报告前缀上的（判定明细与证据）；都按键
     取、不列举前缀，不需要列举对象的权限，也不需要 Lambda 上的任何权限。没有列举权限时取一个不存在的明细键得到的是拒绝访问而不是键
     不存在，按缺读对象的权限报出，说法仍然属实。运行态读不出时与云端 status 同一句、以退出码 2 结束（`_Backend.unreadable_state`）。
     runs 表上的几次读（头、整份运行定义里的头、运行态）得到 AWS 错误时是同一句，取 jobs 对象失败时是处置方的那一句（`_explain_definition`）。
@@ -3973,9 +3985,9 @@ def _explain_cloud(args) -> int:
     target = _cloud_target(args)
     if isinstance(target, int):
         return target
-    skew_rc, _backend_version = _cloud_skew_gate(target)
-    if skew_rc is not None:
-        return skew_rc
+    compared = _cloud_data_versions_gate(target)
+    if isinstance(compared, int):
+        return compared
 
     handle: dict = {}
 
