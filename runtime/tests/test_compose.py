@@ -760,6 +760,8 @@ _OK_TAIL = _OK_STEPS + _OK_MODEL  # 两个合法的尾键：拿它填「缺陷�
     # ---- 测试目标相关键（ADR 0049 决策 1）：顶层 targets ----
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": {}' + _OK_TAIL + b'}',                                                  # targets 不是数组
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "tv", "ui_kinds": ["web"]}]' + _OK_TAIL + b'}',              # 未知 device
+    b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": ["android"], "ui_kinds": ["web"]}]' + _OK_TAIL + b'}',       # device 是数组（查合法组合要取哈希，须先核类型）
+    b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": {"a": 1}, "ui_kinds": ["web"]}]' + _OK_TAIL + b'}',          # device 是对象
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": []}]' + _OK_TAIL + b'}',              # ui_kinds 空
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web", "web"]}]' + _OK_TAIL + b'}',  # ui_kinds 重复
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["tv"]}]' + _OK_TAIL + b'}',          # 未知 ui_kind
@@ -788,6 +790,8 @@ _OK_TAIL = _OK_STEPS + _OK_MODEL  # 两个合法的尾键：拿它填「缺陷�
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "android", "ui_kinds": ["web"], "requires": ["web_context", 1]}]}]' + _OK_MODEL + b'}',  # requires 元素不是字符串
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "android", "ui_kinds": ["web", "app"]}, {"device": "android", "ui_kinds": ["app", "web"]}]}]' + _OK_MODEL + b'}',  # 只是顺序不同的重复 step 级条目
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "tv", "ui_kinds": ["web"]}]}]' + _OK_MODEL + b'}',  # step 级未知 device
+    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": ["android"], "ui_kinds": ["web"]}]}]' + _OK_MODEL + b'}',  # step 级 device 是数组
+    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": {"a": 1}, "ui_kinds": ["web"]}]}]' + _OK_MODEL + b'}',  # step 级 device 是对象
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "desktop", "ui_kinds": ["web", "app"]}]}]' + _OK_MODEL + b'}',  # step 级 desktop 带 app
     # ---- 会话预热支持键 ----
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "session_warmup": "yes"' + _OK_TAIL + b'}',  # 预热键不是 bool
@@ -879,6 +883,44 @@ def test_query_capabilities_accepts_target_keys_and_keeps_unknown_requires(monke
     assert caps["targets"][1]["max_session_s"] == 8880
     assert caps["deterministic_steps"][0]["targets"][2]["requires"] == ["foo"]  # 原样保留
     assert compose._CAPABILITIES_CACHE != {}
+
+
+def _targets_payload(targets: list[dict]) -> bytes:
+    return (b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": ' + json.dumps(targets).encode() + _OK_TAIL + b'}')
+
+
+def test_capability_targets_accept_every_valid_target_combination(monkeypatch, novaact_env_cmd, fresh_caps_cache):
+    """能力自述的 targets 按 core 的 VALID_TARGETS 判组合（ADR 0049 决策 1、0048 决策 1）：每个合法组合都接受，同一 device 的
+    合法 ui_kind 写在一个条目里。"""
+    import subprocess
+
+    from gherkai_core.model import TARGET_DEVICES, VALID_TARGETS
+
+    targets = [{"device": d, "ui_kinds": [k for dd, k in sorted(VALID_TARGETS) if dd == d]} for d in TARGET_DEVICES]
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(_targets_payload(targets)))
+    assert compose.query_capabilities("novaact")["targets"] == targets
+
+
+def _off_contract_targets() -> list[tuple[str, str]]:
+    from gherkai_core.model import TARGET_DEVICES, UI_KINDS, VALID_TARGETS
+
+    return [(d, k) for d in (*TARGET_DEVICES, "tv") for k in (*UI_KINDS, "watch") if (d, k) not in VALID_TARGETS]
+
+
+@pytest.mark.parametrize("device, ui_kind", _off_contract_targets())
+def test_capability_targets_reject_every_combination_outside_valid_targets(monkeypatch, novaact_env_cmd, fresh_caps_cache,
+                                                                          device, ui_kind):
+    """不在 VALID_TARGETS 里的组合（含两个维度之外的取值）不论出现在顶层还是 step 级条目里都不合契约，且不写缓存。"""
+    import subprocess
+
+    entry = [{"device": device, "ui_kinds": [ui_kind]}]
+    step_level = (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", '
+                  b'"example": "e", "targets": ' + json.dumps(entry).encode() + b'}]' + _OK_MODEL + b'}')
+    for payload in (_targets_payload(entry), step_level):
+        monkeypatch.setattr(subprocess, "run", lambda cmd, payload=payload, **kw: _fake_caps_proc(payload))
+        with pytest.raises(compose.WorkerIncompatibleError, match="targets"):
+            compose.query_capabilities("novaact")
+        assert compose._CAPABILITIES_CACHE == {}
 
 
 def test_target_defaults_follow_missing_key_semantics():

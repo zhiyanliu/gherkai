@@ -30,6 +30,8 @@ from typing import Literal
 from gherkai_core.errors import EventProtocolViolation, WorkerExitError, WorkerNetworkError
 from gherkai_core.redact import redact_secrets
 from gherkai_core.model import (
+    SESSION_ORIGINS,
+    SESSION_RELEASES,
     Cost,
     DeviceFarmRequest,
     Event,
@@ -357,8 +359,9 @@ def _nonneg_number(value: object, etype: str, where: str) -> int | float:
 
 @dataclass(frozen=True)
 class OneOf:
-    """封闭集合里的取值（status、origin、release）：集合之外的新值拒绝、不静默忽略（「不合时」一段）。集合 `choices` 是字段表里的
-    数据，字段变异护栏从这里取各个取值。取得的是字符串本身，要换成 model 的枚举的由事件的 `build` 换。"""
+    """封闭集合里的取值（status、origin、release）：集合之外的新值拒绝、不静默忽略（「不合时」一段）。`choices` 是那个集合的具名
+    常量本身（下面两个与 model 的 SESSION_ORIGINS、SESSION_RELEASES），字段变异护栏从字段表里取各个取值。取得的是字符串
+    本身，要换成 model 的枚举的由事件的 `build` 换。"""
 
     choices: tuple[str, ...]
 
@@ -370,7 +373,9 @@ class OneOf:
 
 # step_done 与 scenario_done 的判定只许三态（ADR 0024「status 三态」、0031 决定四）：skipped、aborted、pending、running 是 core 内态，
 # 由 core 本地赋、不经 wire（scope 内短路另走独立的 step_skipped 事件）
-_WIRE_STATUS = OneOf(("passed", "failed", "error"))
+WIRE_STATUSES: tuple[str, ...] = (Status.PASSED.value, Status.FAILED.value, Status.ERROR.value)
+# scope_done 的 status 只取 error（ADR 0051 决策 4）：正常结束的 scope 不带 status
+SCOPE_DONE_STATUSES: tuple[str, ...] = (Status.ERROR.value,)
 
 
 def _opaque_object(value: object, etype: str, where: str) -> dict:
@@ -508,7 +513,7 @@ EVENT_SPECS: Mapping[str, EventSpec] = MappingProxyType({
     "step_done": EventSpec(
         fields=(
             _SCENARIO_ID, _STEP_INDEX,
-            FieldSpec("status", True, read=_WIRE_STATUS),
+            FieldSpec("status", True, read=OneOf(WIRE_STATUSES)),
             FieldSpec("votes", False, shape="object", build=_votes, fields=(
                 FieldSpec("yes", True, read=_nonneg_int),
                 FieldSpec("total", True, read=_vote_total),
@@ -532,14 +537,14 @@ EVENT_SPECS: Mapping[str, EventSpec] = MappingProxyType({
         build=lambda v: StepSkipped(scenario_id=v["scenarioId"], step_index=v["stepIndex"]),
     ),
     "scenario_done": EventSpec(
-        fields=(_SCENARIO_ID, FieldSpec("status", True, read=_WIRE_STATUS), _REPORT_REFS),
+        fields=(_SCENARIO_ID, FieldSpec("status", True, read=OneOf(WIRE_STATUSES)), _REPORT_REFS),
         build=lambda v: ScenarioDone(scenario_id=v["scenarioId"], status=Status(v["status"]), report_refs=v["reportRefs"] or ()),
     ),
     # scope 级 error 的三项（ADR 0051 决策 4）同进同出、status 只取 error：core 要按 status 分支，猜不得
     "scope_done": EventSpec(
         fields=(
             _SCOPE_ID, _SESSION_ID, _REPORT_REFS,
-            FieldSpec("status", False, read=OneOf(("error",))),
+            FieldSpec("status", False, read=OneOf(SCOPE_DONE_STATUSES)),
             FieldSpec("errorType", False, read=_nonempty_text),  # scope 级 error 必有归因，使用方据它处置
             FieldSpec("message", False, read=_message),  # 预热失败的说明可能带地址（ADR 0035 决策 5）
         ),
@@ -553,9 +558,10 @@ EVENT_SPECS: Mapping[str, EventSpec] = MappingProxyType({
     "session_opened": EventSpec(
         fields=(
             _SCOPE_ID, _SESSION_ID, _NAME,
-            FieldSpec("origin", True, read=OneOf(("created", "discovered", "attempted"))),
+            FieldSpec("origin", True, read=OneOf(SESSION_ORIGINS)),
             FieldSpec("device", False, shape="opaque"),
         ),
+        # 两组的并恰好是 SESSION_ORIGINS（core 的 test_wire 核对）：给 origin 加值时要同时定它带不带 sessionId
         relations=(GivenWhen("sessionId", by="origin", given_for=("created", "discovered"), absent_for=("attempted",)),),
         build=lambda v: SessionOpened(scope_id=v["scopeId"], name=v["name"], origin=v["origin"], session_id=v["sessionId"],
                                       device=v["device"]),
@@ -564,7 +570,7 @@ EVENT_SPECS: Mapping[str, EventSpec] = MappingProxyType({
     "session_closed": EventSpec(
         fields=(
             _SCOPE_ID, _SESSION_ID, _NAME,
-            FieldSpec("release", True, read=OneOf(("confirmed", "unconfirmed"))),
+            FieldSpec("release", True, read=OneOf(SESSION_RELEASES)),
             FieldSpec("observedS", False, read=_nonneg_number),
             FieldSpec("providerMinutes", False, shape="opaque"),
         ),

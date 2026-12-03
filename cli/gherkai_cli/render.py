@@ -9,8 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from gherkai_core.adapters.run_store import run_dir
-from gherkai_core.model import (TERMINAL_STATUSES, Event, Job, JobResult, RunListing, RunResult, RunState, SessionRecord,
-                                Status)
+from gherkai_core.model import (EVIDENCE_REF_KIND, TERMINAL_STATUSES, Event, Job, JobResult, RunListing, RunResult, RunState,
+                                SessionRecord, Status)
 from gherkai_core.redact import redact_deep
 from gherkai_core.run_deadline import overdue_at, past_overdue
 from gherkai_runtime import settle
@@ -913,7 +913,7 @@ def _ref_line(rr: dict) -> str:
 def _evidence_ref(step: dict) -> str:
     """该 step 的 evidence ref（截断提示里指给读者的「完整内容在哪」）；没有则空串。"""
     for rr in step["report_refs"]:
-        if rr["kind"] == "evidence":
+        if rr["kind"] == EVIDENCE_REF_KIND:
             return rr["ref"]
     return ""
 

@@ -4,11 +4,15 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
+from typing import get_args, get_type_hints
 
 import pytest
 
 from gherkai_core.errors import EventProtocolViolation
 from gherkai_core.model import (
+    SESSION_ORIGINS,
+    SESSION_RELEASES,
+    STEP_ARGUMENT_KINDS,
     Cost,
     Event,
     Job,
@@ -27,7 +31,8 @@ from gherkai_core.model import (
     StepSkipped,
     Votes,
 )
-from gherkai_core.wire import EVENT_SPECS, _event_from_value, decode_event_line, event_from_line, job_to_json
+from gherkai_core.wire import (EVENT_SPECS, SCOPE_DONE_STATUSES, WIRE_STATUSES, OneOf, _event_from_value, decode_event_line,
+                               event_from_line, job_to_json)
 
 
 # ---- Job 序列化：形状符合 ADR 0024 输入示例 ----
@@ -683,6 +688,38 @@ def test_closed_sets_and_session_names():
         without = {k: v for k, v in base.items() if k != "name"}
         assert _rejected(without) == f"{etype} 缺少 name"
         assert _rejected({**base, "name": ""}) == f'{etype} 的 name 须为非空字符串，收到 ""'
+
+
+def _one_of_fields(fields, at: str = "") -> dict[str, OneOf]:
+    out: dict[str, OneOf] = {}
+    for f in fields:
+        if isinstance(f.read, OneOf):
+            out[at + f.key] = f.read
+        out.update(_one_of_fields(f.fields, f"{at}{f.key}."))
+    return out
+
+
+def test_every_closed_set_in_the_field_table_is_its_named_constant():
+    """字段表里每个封闭集合的取值就是那个集合的具名常量本身，不另抄一份（ADR 0037 决策 7「读的一方」：封闭集合是具名常量，解析与
+    基线生成都引用它）；session_opened 按 origin 定 sessionId 带不带的两组恰好分完 SESSION_ORIGINS，给 origin 加值时必须同时归组。"""
+    found = {(etype, where): one.choices for etype, spec in EVENT_SPECS.items()
+             for where, one in _one_of_fields(spec.fields).items()}
+    expected = {("step_done", "status"): WIRE_STATUSES, ("scenario_done", "status"): WIRE_STATUSES,
+                ("scope_done", "status"): SCOPE_DONE_STATUSES, ("session_opened", "origin"): SESSION_ORIGINS,
+                ("session_closed", "release"): SESSION_RELEASES}
+    assert found.keys() == expected.keys()
+    assert all(found[k] is expected[k] for k in expected)
+    assert WIRE_STATUSES == ("passed", "failed", "error") and SCOPE_DONE_STATUSES == ("error",)
+    assert SESSION_ORIGINS == ("created", "discovered", "attempted") and SESSION_RELEASES == ("confirmed", "unconfirmed")
+    # 常量就是从注解的类型取出的那个元组（is）：另写一份同值的元组即失败。注解里内联一份同值的 Literal 在运行时分辨不出（typing
+    # 缓存 Literal，同值的两次写法得到同一个对象），这一种留给代码审查
+    hints = {cls: get_type_hints(cls) for cls in (SessionOpened, SessionClosed, StepArgument)}
+    assert get_args(hints[SessionOpened]["origin"]) is SESSION_ORIGINS
+    assert get_args(hints[SessionClosed]["release"]) is SESSION_RELEASES
+    assert get_args(hints[StepArgument]["kind"]) is STEP_ARGUMENT_KINDS
+    assert STEP_ARGUMENT_KINDS == ("docString", "dataTable")
+    [by_origin] = EVENT_SPECS["session_opened"].relations
+    assert sorted(by_origin.given_for + by_origin.absent_for) == sorted(SESSION_ORIGINS)
 
 
 _SCOPE_DONE = {"type": "scope_done", "scopeId": "s", "sessionId": "x"}

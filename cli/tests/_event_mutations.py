@@ -48,7 +48,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import get_args, get_type_hints
+from typing import get_args
 from urllib.parse import unquote
 
 import pytest
@@ -58,8 +58,8 @@ from gherkai_core.adapters.event_log.recording import EventRecordingEngine
 from gherkai_core.adapters.event_log.sqlite import SqliteEventLog
 from gherkai_core.adapters.subprocess_engine import line_to_event
 from gherkai_core.errors import EventProtocolViolation
-from gherkai_core.model import (DeviceFarmRequest, ErrorType, Event, Job, JobResult, JobState, RunMeta, RunState, Scenario,
-                                SessionClosed, SessionOpened, Status, Step, Target)
+from gherkai_core.model import (SESSION_ORIGINS, SESSION_RELEASES, DeviceFarmRequest, ErrorType, Event, Job, JobResult, JobState,
+                                RunMeta, RunState, Scenario, Status, Step, Target)
 from gherkai_core.named_details import load_named_details
 from gherkai_core.persist import RunPersistence, initial_run_state
 from gherkai_core.project import EventRecord, project, recover_from_events
@@ -320,8 +320,7 @@ VALUES: tuple[object, ...] = (ABSENT, None, *_strings(), *_numbers(), True, Fals
 # （`values_for`）。errorType 的类别集保持开放（ADR 0024「字段语义」节 errorType 条），它的取值对核对与归约都只是一个字符串，不在其列
 EVENT_TYPES: tuple[str, ...] = tuple(t.__dataclass_fields__["type"].default for t in get_args(Event))
 CLOSED_SETS: tuple[tuple[str, ...], ...] = (
-    EVENT_TYPES, tuple(s.value for s in Status), get_args(get_type_hints(SessionOpened)["origin"]),
-    get_args(get_type_hints(SessionClosed)["release"]))
+    EVENT_TYPES, tuple(s.value for s in Status), SESSION_ORIGINS, SESSION_RELEASES)
 # 产物引用的 ref 另用的取值：按 URI 解析时抛错的括号，不带桶名或对象键的 s3 引用，别的 scheme，以及取不回绝对路径的 file 引用
 REF_VALUES: tuple[str, ...] = ("file://[", "s3://", "s3://bkt", "http://x", "file://host/x", "file://rel")
 

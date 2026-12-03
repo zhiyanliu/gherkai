@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from typing import Final
 
 from gherkai_core.model import (
+    STEP_ARGUMENT_KINDS,
     AppRef,
     DeviceFarmRequest,
     Job,
@@ -62,16 +63,17 @@ def _argument_to_dict(arg: StepArgument | None) -> dict | None:
 
 
 def _argument_from_dict(d: dict | None) -> StepArgument | None:
-    """step 的多行参数（可省：无参数的 step 不带 argument 键，契约页如此登记）；有则 kind 与对应正文键必在，不补空值。"""
+    """step 的多行参数（可省：无参数的 step 不带 argument 键，契约页如此登记）；有则 kind 与对应正文键必在，不补空值。kind 不在封闭集合
+    STEP_ARGUMENT_KINDS 里即定义违约。"""
     if d is None:
         return None
     kind = _require(d, "kind", "step 参数")
+    if kind not in STEP_ARGUMENT_KINDS:
+        from gherkai_core.errors import DefinitionContractError
+        raise DefinitionContractError(f"definition 里的 step 参数 kind 未知：{kind!r}")
     if kind == "docString":
         return StepArgument(kind="docString", content=_require(d, "content", "docString 参数"))
-    if kind == "dataTable":
-        return StepArgument(kind="dataTable", rows=tuple(tuple(r) for r in _require(d, "rows", "dataTable 参数")))
-    from gherkai_core.errors import DefinitionContractError
-    raise DefinitionContractError(f"definition 里的 step 参数 kind 未知：{kind!r}")
+    return StepArgument(kind="dataTable", rows=tuple(tuple(r) for r in _require(d, "rows", "dataTable 参数")))
 
 
 def _step_to_dict(s: Step) -> dict:

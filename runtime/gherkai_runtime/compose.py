@@ -28,7 +28,7 @@ from pathlib import Path
 
 from gherkai_core.adapters.event_log.sqlite import DB_PATH_MAX_BYTES
 from gherkai_core.adapters.subprocess_engine import SubprocessEngine
-from gherkai_core.model import Job
+from gherkai_core.model import VALID_TARGETS, Job
 from gherkai_core.ports import (Engine, ReportStore, ReportStoreWithPreflight, ResultStore, ResultStoreWithPreflight, RunStore,
                                 RunStoreWithPreflight)
 from gherkai_core.scope import FeatureSource
@@ -695,8 +695,6 @@ def query_capabilities(engine: str, *, steps_dir: str | Path | None = None,
 
 # ---- 测试目标（ADR 0049）：契约校验、step 级缺键语义与交集都只在本模块这一处实现，plan / list-deterministic / doctor 只消费 ----
 
-TARGET_DEVICES = ("desktop", "android", "ios")
-UI_KINDS = ("web", "app")
 # 会话预热支持键（ADR 0049 决策 1、0051 决策 13）：顶层布尔，缺键即不支持；本机 --expose-local 对不声明的 worker 的拒绝
 # 归隧道那一侧，这里只定键名与形态。
 SESSION_WARMUP_KEY = "session_warmup"
@@ -714,22 +712,21 @@ def _is_finite_number(x) -> bool:
 
 def _validate_targets(engine: str, targets, *, where: str, top_level: bool) -> None:
     """targets 数组的形态校验（ADR 0049 决策 1）：顶层 targets 必有（缺键由调用方按版本不一致拒绝），step 级只在键存在时调用；显式 null 不合契约；
-    每项 device 取 TARGET_DEVICES 之一、ui_kinds 非空不重复且都取 UI_KINDS 之一、desktop 只允许 ["web"]；顶层条目 device
-    不重复、可带 max_session_s（正有限数、排除 bool）；step 级条目可带 requires（字符串数组、不重复，取值不核——取值集合归
-    worker 注册期校验，CLI 不另立第二事实源），且不出现 device / ui_kinds / requires 三项完全相同的重复条目。
+    每项 device 是字符串、ui_kinds 非空不重复，且每个 (device, ui_kind) 都在 core 的 VALID_TARGETS 里（两个维度的取值与合法组合
+    只在 model 定义一处，desktop 只有 web）；顶层条目 device 不重复、可带 max_session_s（正有限数、排除 bool）；step 级条目可带
+    requires（字符串数组、不重复，取值不核——取值集合归 worker 注册期校验，CLI 不另立第二事实源），且不出现 device / ui_kinds /
+    requires 三项完全相同的重复条目。
     不合即 WorkerIncompatibleError（调用方不写缓存）。"""
     bad = WorkerIncompatibleError(engine, f"引擎 {engine} 自述的{where}不合契约（{targets!r}）：{VERSION_MISMATCH_ADVICE}")
     if not isinstance(targets, list):
         raise bad
     seen: list[tuple] = []
     for t in targets:
-        if not isinstance(t, dict) or t.get("device") not in TARGET_DEVICES:
+        if not isinstance(t, dict) or not isinstance(t.get("device"), str):
             raise bad
         kinds = t.get("ui_kinds")
         if (not isinstance(kinds, list) or not kinds or not all(isinstance(k, str) for k in kinds)
-                or len(set(kinds)) != len(kinds) or any(k not in UI_KINDS for k in kinds)):
-            raise bad
-        if t["device"] == "desktop" and kinds != ["web"]:
+                or len(set(kinds)) != len(kinds) or any((t["device"], k) not in VALID_TARGETS for k in kinds)):
             raise bad
         if top_level:
             if "requires" in t:

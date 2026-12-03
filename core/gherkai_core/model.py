@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Literal, NamedTuple, NewType
+from typing import Literal, NamedTuple, NewType, get_args
 
 # 资源 URI：带 scheme 的统一资源指针（本地 file://、未来云端 s3://、https://）。
 # 把一个本就存在的约定（见 ReportRef.ref / ReportStore.write）提升成命名类型——比裸 str
@@ -17,9 +17,18 @@ from typing import Literal, NamedTuple, NewType
 # （Path("s3://b/x") → "s3:/b/x"）。零运行时成本、零依赖：NewType 仅供命名/静态意图，运行时即 str。
 ResourceUri = NewType("ResourceUri", str)
 
+# 本模块里的封闭集合（ADR 0037 决策 7「加号的纪律」第 6 问里的 step 参数的 kind、目标的 device 与 ui_kind、会话的 origin 与 release、
+# explain 解引用的产物 kind）各是一个公开的具名元组，只在这里定义。带 Literal 类型的，元组由类型取出，类型注解与取值只有一份。
+# 按它们核取值的解析处：serialize 读运行定义里的 step 参数，wire 的事件字段表核 origin 与 release，scope 核 @device 标签；目标的两个
+# 维度经合法组合 VALID_TARGETS 核（target 核运行定义，compose 核能力自述）；explain 按 EVIDENCE_REF_KIND 取证据。
+
 # ============================================================================
 # 输入侧：plan(ADR 0025) 产出、喂给 worker(ADR 0024 输入) 的形状
 # ============================================================================
+
+# step 多行参数的 kind（ADR 0025）：运行定义与 job 行里都是这两个值
+StepArgumentKind = Literal["docString", "dataTable"]
+STEP_ARGUMENT_KINDS: tuple[str, ...] = get_args(StepArgumentKind)
 
 
 @dataclass(frozen=True)
@@ -30,7 +39,7 @@ class StepArgument:
     归一成下面两种之一：kind="docString" 用 content；kind="dataTable" 用 rows（行×单元格的纯字符串二维表）。
     """
 
-    kind: Literal["docString", "dataTable"]
+    kind: StepArgumentKind
     content: str | None = None  # docString 时有
     rows: tuple[tuple[str, ...], ...] | None = None  # dataTable 时有
 
@@ -80,7 +89,14 @@ MAX_JOB_TIMEOUT_S = 7200.0
 # 单条记录的大小上限与单条事件的大小（ADR 0025 同节；ADR 0024「字段语义」节「单条事件的大小」条）。
 MAX_JOBS_PER_RUN = 500
 MAX_ID_BYTES = 255
-# 合法的 (device, ui_kind) 组合（ADR 0048 决策 1）：桌面只有网页，不为桌面应用预留空位。
+# 目标的 device 与 ui_kind 两个维度的取值（ADR 0048 决策 1）：@device 的合法取值由 TARGET_DEVICES 推出（scope），合法组合
+# VALID_TARGETS 只用这两个维度里的取值
+TargetDevice = Literal["desktop", "android", "ios"]
+TARGET_DEVICES: tuple[str, ...] = get_args(TargetDevice)
+UiKind = Literal["web", "app"]
+UI_KINDS: tuple[str, ...] = get_args(UiKind)
+# 合法的 (device, ui_kind) 组合（ADR 0048 决策 1）：桌面只有网页，不为桌面应用预留空位。运行定义的校验
+# （target.validate_job_definition）与能力自述 targets 的校验（compose）都按它判。
 VALID_TARGETS: frozenset[tuple[str, str]] = frozenset({
     ("desktop", "web"), ("android", "web"), ("android", "app"), ("ios", "web"), ("ios", "app"),
 })
@@ -102,8 +118,8 @@ class AppRef:
 class Target:
     """一个 scope 运行在什么上面（ADR 0048 决策 1）：设备与界面类型；ui_kind 为 app 时带应用条目。缺省即桌面网页。"""
 
-    device: Literal["desktop", "android", "ios"] = "desktop"
-    ui_kind: Literal["web", "app"] = "web"
+    device: TargetDevice = "desktop"
+    ui_kind: UiKind = "web"
     app: AppRef | None = None
 
     @property
@@ -284,6 +300,12 @@ class ReportRef:
     label: str | None = None
 
 
+# explain 解引用的产物 kind（ADR 0042 决策五）：kind 本身是开放字符串，但读取并解析内容的只有 gherkai 自有格式的机读证据，其余 kind
+# 只当链接。解引用的 kind 是一个封闭集合，现在只有证据一个成员；按 kind 取证据的读方引用 EVIDENCE_REF_KIND。
+EVIDENCE_REF_KIND = "evidence"
+DEREFERENCED_REF_KINDS: tuple[str, ...] = (EVIDENCE_REF_KIND,)
+
+
 # --- 事件（worker 按序流式 emit；core 假定有序，ADR 0024）---
 # 三级 started/done 对齐：scope_started/scenario_started/step_started 与各自 *_done 配对。
 # started 事件让 core 用事件到达时间戳算各级墙钟时长（性能指标，与 cost 正交）。
@@ -365,6 +387,13 @@ class ScopeDone:
     type: Literal["scope_done"] = "scope_done"
 
 
+# 会话的 origin 与 release（ADR 0051 决策 4）：session_opened 与 session_closed 里的取值，wire 的字段表按它们核
+SessionOrigin = Literal["created", "discovered", "attempted"]
+SESSION_ORIGINS: tuple[str, ...] = get_args(SessionOrigin)
+SessionRelease = Literal["confirmed", "unconfirmed"]
+SESSION_RELEASES: tuple[str, ...] = get_args(SessionRelease)
+
+
 @dataclass(frozen=True)
 class SessionOpened:
     """会话打开（ADR 0051 决策 4 / 0024「会话事件」；设备与桌面 worker 都发）：会话建立后立即发（origin=created；设备在 Create
@@ -374,7 +403,7 @@ class SessionOpened:
 
     scope_id: str
     name: str  # 会话名（配对键的回退；attempted 只有它）
-    origin: Literal["created", "discovered", "attempted"]
+    origin: SessionOrigin
     session_id: str | None = None
     device: dict | None = None  # {platform, model, osVersion, unit}，不透明
     type: Literal["session_opened"] = "session_opened"
@@ -389,7 +418,7 @@ class SessionClosed:
 
     scope_id: str
     name: str
-    release: Literal["confirmed", "unconfirmed"]
+    release: SessionRelease
     session_id: str | None = None
     observed_s: float | None = None
     provider_minutes: dict | None = None
@@ -449,8 +478,8 @@ class SessionRecord:
 
     session_id: str | None
     name: str
-    origin: str  # created / discovered / attempted
-    release: str | None = None  # confirmed / unconfirmed / None（未收到 session_closed）
+    origin: str  # 取值集合见 SESSION_ORIGINS
+    release: str | None = None  # 取值集合见 SESSION_RELEASES；None 表示未收到 session_closed
     observed_s: float | None = None
     provider_minutes: dict | None = None
     device: dict | None = None  # session_opened.device 原样（platform / model / osVersion / unit，对 core 不透明；scope 表头由它派生，ADR 0051 决策 8）

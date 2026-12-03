@@ -9,6 +9,7 @@ from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.adapters.result_store.local import LocalResultStore
 from gherkai_core.serialize import instant_from_iso, job_result_from_dict, job_result_to_dict, run_meta_from_dict, to_dict
 from gherkai_core.model import (
+    STEP_ARGUMENT_KINDS,
     Job,
     JobResult,
     JobState,
@@ -962,6 +963,28 @@ def test_definition_scenario_step_and_argument_keys_are_required(mutate, match):
     mutate(d)
     with pytest.raises(DefinitionContractError, match=match):
         run_meta_from_dict(d)
+
+
+# STEP_ARGUMENT_KINDS 的每个取值各一份样本：给集合加值而读端没有跟上时，下面的往返先失败
+_ARGUMENT_SAMPLES = {"docString": {"kind": "docString", "content": "正文"}, "dataTable": {"kind": "dataTable", "rows": [["a", "b"]]}}
+
+
+@pytest.mark.parametrize("kind", STEP_ARGUMENT_KINDS)
+def test_definition_reads_every_step_argument_kind_of_the_closed_set(kind):
+    """运行定义里 step 参数的 kind 是封闭集合 STEP_ARGUMENT_KINDS（ADR 0037 决策 7「加号的纪律」第 6 问）：集合里的每个取值都读得出、
+    写回的形态与读入的相同；集合之外的取值（含不是字符串的）是定义违约。"""
+    from gherkai_core.errors import DefinitionContractError
+    from gherkai_core.serialize import run_meta_to_dict
+
+    d = run_meta_to_dict(_sample_run("sc").run_meta)
+    d["jobs"][0]["scenarios"][0]["steps"][0]["argument"] = _ARGUMENT_SAMPLES[kind]
+    step = run_meta_from_dict(d).jobs[0].scenarios[0].steps[0]
+    assert step.argument is not None and step.argument.kind == kind
+    assert run_meta_to_dict(run_meta_from_dict(d))["jobs"][0]["scenarios"][0]["steps"][0]["argument"] == _ARGUMENT_SAMPLES[kind]
+    for bad in (kind.upper(), 1, [kind]):
+        d["jobs"][0]["scenarios"][0]["steps"][0]["argument"] = {**_ARGUMENT_SAMPLES[kind], "kind": bad}
+        with pytest.raises(DefinitionContractError, match="kind 未知"):
+            run_meta_from_dict(d)
 
 
 def test_run_state_message_is_omitted_when_none_and_round_trips_when_set():

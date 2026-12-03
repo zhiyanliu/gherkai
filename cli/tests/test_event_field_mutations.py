@@ -28,8 +28,8 @@ from pathlib import Path
 
 import pytest
 
-from _event_mutations import (A, ABSENT, ARN, B, BASES, DECLARED_RELATIONS, JOBS, TARGETS, TOKEN_URL, Cloud, LineEngine, Outcome, Runner,
-                              accept_samples, base_lines, disagreements, encode, field_paths, generate_cases, legal_combinations,
+from _event_mutations import (A, ABSENT, ARN, B, BASES, CLOSED_SETS, DECLARED_RELATIONS, JOBS, TARGETS, TOKEN_URL, Cloud, LineEngine,
+                              Outcome, Runner, accept_samples, base_lines, disagreements, encode, field_paths, generate_cases, legal_combinations,
                               mutated_lines, nested, official_sequences, ownership_problems, parse_changed, rejection_problems,
                               run_foreground, run_local_detached, whole_line_cases, with_value)
 from gherkai_core import wire
@@ -102,6 +102,21 @@ def test_enumeration_is_closed():
             if not any(ev["type"] == etype and _given(ev, path) for ev in targets.values()):
                 missing.append(f"{etype} {path}")
     assert not missing, f"这些路径在基准事件里都没有给出值，变异落不到它们上面，请补进 BASES：{missing}"
+
+
+def test_closed_sets_cover_every_closed_set_of_the_field_table():
+    """字段表里每个封闭集合（`wire.OneOf`）的取值都落在 `CLOSED_SETS` 的某一个集合之内：`values_for` 按基准取值所在的集合补试其余取值，
+    字段表新增或换掉一个封闭集合而 CLOSED_SETS 没有跟上时，那条路径会少试集合里的取值，这里失败。"""
+    def closed_fields(fields, at=""):
+        for f in fields:
+            if isinstance(f.read, wire.OneOf):
+                yield at + f.key, f.read.choices
+            yield from closed_fields(f.fields, f"{at}{f.key}.")
+
+    uncovered = [f"{etype} {where} {choices}" for etype, spec in wire.EVENT_SPECS.items()
+                 for where, choices in closed_fields(spec.fields)
+                 if not any(set(choices) <= set(closed) for closed in CLOSED_SETS)]
+    assert not uncovered, f"这些封闭集合不在 CLOSED_SETS 里，请补进 _event_mutations.CLOSED_SETS：{uncovered}"
 
 
 def _given(event: dict, path: tuple) -> bool:

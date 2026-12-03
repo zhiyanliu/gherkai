@@ -26,6 +26,7 @@ from gherkai_runtime.textui import DIM, render_table, styled
 from gherkai_core.model import (
     DEFAULT_DESKTOP_JOB_TIMEOUT_S,
     DEFAULT_DEVICE_JOB_TIMEOUT_EXTRA_S,
+    EVIDENCE_REF_KIND,
     MAX_JOB_TIMEOUT_S,
     MIN_DEVICE_JOB_TIMEOUT_EXTRA_S,
     TERMINAL_STATUSES,
@@ -3506,13 +3507,14 @@ def _explain_scenario_matches(scenario, sels: list[str]) -> bool:
 def _explain_read_evidence(refs, read_bytes) -> "tuple[dict | None, str | None]":
     """读该 step 的机读证据 → `(evidence | None, evidence_missing | None)`（ADR 0042 决策四）。
 
-    只解引用 `kind == "evidence"`（gherkai 自有 schema），引擎原生产物（report/trajectory/summary）仍只当
-    链接、永不解析（ADR 0042 决策五按层收窄 0027 的消费端规则）。每 step 至多一份，多了取首条。
+    只解引用 kind 为 `EVIDENCE_REF_KIND` 的 ref（gherkai 自有 schema，解引用的 kind 只有它，见 model 的 DEREFERENCED_REF_KINDS），
+    引擎原生产物（report/trajectory/summary）仍只当链接、永不解析（ADR 0042 决策五按层收窄 0027 的消费端规则）。每 step 至多一份，
+    多了取首条。
     三种缺口分开表达：`no_ref`（本就不产 / 抽取失败，结果树分不出来）、`unreadable`（读不到或不是 JSON）、
     `unsupported_schema`（版本不认识）。**读失败不打提示行**：证据是 best-effort 的注释（0042 决策二），
     缺口已由 evidence_missing 自述，而 `--json` 要求 stdout 只有一个文档、人读视图也不该被逐 step 的噪声淹。
     """
-    ev_refs = [r for r in refs if r.kind == "evidence"]
+    ev_refs = [r for r in refs if r.kind == EVIDENCE_REF_KIND]
     if not ev_refs:
         return None, "no_ref"
     try:

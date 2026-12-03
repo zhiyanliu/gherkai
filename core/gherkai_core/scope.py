@@ -33,6 +33,7 @@ from gherkai_core.model import (
     MAX_JOB_TIMEOUT_S,
     MAX_JOBS_PER_RUN,
     MIN_DEVICE_JOB_TIMEOUT_EXTRA_S,
+    TARGET_DEVICES,
     AppRef,
     Job,
     Target,
@@ -47,7 +48,9 @@ _ENGINE_PREFIX = "@engine:"
 _TIMEOUT_PREFIX = "@timeout:"
 _DEVICE_PREFIX = "@device:"
 _APP_PREFIX = "@app:"
-_DEVICES = ("android", "ios")  # @device 的合法取值（桌面不标，ADR 0048 决策 2）
+# @device 的合法取值：目标的 device 里除桌面之外的各项（桌面不标，ADR 0048 决策 2）。`_resolve_target` 里 @device 与 @app 的两句拒绝说明
+# 照样列着这几个取值，给 device 加值时一起改（test_plan 核对两句说明列出了全部取值）
+_DEVICES = tuple(d for d in TARGET_DEVICES if d != "desktop")
 
 
 @dataclass(frozen=True)

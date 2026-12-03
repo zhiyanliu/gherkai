@@ -7,7 +7,7 @@ from typing import get_args, get_type_hints
 
 import pytest
 
-from gherkai_core.model import AppRef, DeviceFarmRequest, Target, VALID_TARGETS
+from gherkai_core.model import TARGET_DEVICES, UI_KINDS, VALID_TARGETS, AppRef, DeviceFarmRequest, Target
 
 
 def test_valid_target_combinations_are_exactly_the_five_of_adr_0048():
@@ -15,10 +15,15 @@ def test_valid_target_combinations_are_exactly_the_five_of_adr_0048():
 
 
 def test_target_dimensions_match_adr_0048_table():
+    """两个维度各是一个封闭集合的具名常量（ADR 0037 决策 7「加号的纪律」第 6 问），Target 的类型注解与它同出一处；合法组合恰好用到
+    两个维度的每个取值。"""
+    assert TARGET_DEVICES == ("desktop", "android", "ios")
+    assert UI_KINDS == ("web", "app")
     hints = get_type_hints(Target)  # 注解在模块里是字符串（from __future__ import annotations），先解析再取 Literal 的取值
-    assert set(get_args(hints["device"])) == {"desktop", "android", "ios"}
-    assert set(get_args(hints["ui_kind"])) == {"web", "app"}
-    assert {d for d, _ in VALID_TARGETS} == set(get_args(hints["device"])) and {k for _, k in VALID_TARGETS} == set(get_args(hints["ui_kind"]))
+    # 常量就是从注解的类型取出的那个元组（is）：另写一份同值的元组即失败；内联同值的 Literal 分辨不出，说明见 test_wire 的
+    # test_every_closed_set_in_the_field_table_is_its_named_constant
+    assert get_args(hints["device"]) is TARGET_DEVICES and get_args(hints["ui_kind"]) is UI_KINDS
+    assert {d for d, _ in VALID_TARGETS} == set(TARGET_DEVICES) and {k for _, k in VALID_TARGETS} == set(UI_KINDS)
     assert Target() == Target(device="desktop", ui_kind="web", app=None)
 
 

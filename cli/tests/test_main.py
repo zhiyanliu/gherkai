@@ -3731,7 +3731,8 @@ def test_explain_long_thought_is_truncated_with_pointer(tmp_path, capsys):
     """单段推理超预算 → 截断并指出完整内容在哪（--json 或那份 evidence.json）；--full 不截断。"""
     root, run_id = _explain_run(tmp_path, evidence=_evidence_fixture(thought="推" * 1000))
     _rc, out, _ = _explain(capsys, root, run_id)
-    assert "…（已截断；完整内容见 --json 或 evidence.json：file://" in out
+    ev_ref = f"file://{(root / run_id / 'evidence' / 'evidence.json').resolve()}"  # 指向那份证据，不是同一 step 的轨迹页
+    assert f"…（已截断；完整内容见 --json 或 evidence.json：{ev_ref}" in out
     assert out.count("推") == 800
     _rc, out, _ = _explain(capsys, root, run_id, "--full")
     assert "已截断" not in out and out.count("推") == 1000
@@ -3749,6 +3750,35 @@ def test_explain_unreadable_and_unsupported_evidence(tmp_path, capsys):
     assert rc == 0 and "认不出" in out
     rc, out, _ = _explain(capsys, root, run_id, "--json")
     assert json.loads(out)["scopes"][0]["scenarios"][0]["steps"][2]["evidence_missing"] == "unsupported_schema"
+
+
+def test_explain_dereferences_only_the_kinds_of_the_closed_set():
+    """explain 解引用的产物 kind 是封闭集合 DEREFERENCED_REF_KINDS（ADR 0042 决策五；ADR 0037 决策 7 第 6 问）：只读取并解析这个集合里
+    的 kind，引擎原生产物与远程访问会话的诊断文件只当链接、一次也不读；同一 step 上只有别的 kind 时记 no_ref。"""
+    from gherkai_core.model import DEREFERENCED_REF_KINDS, EVIDENCE_REF_KIND, ReportRef
+
+    assert DEREFERENCED_REF_KINDS == (EVIDENCE_REF_KIND,) == ("evidence",)
+    links = [ReportRef(kind=k, ref=f"file:///tmp/{k}") for k in ("report", "trajectory", "summary", "device_session", "future")]
+    read: list[str] = []
+
+    def read_bytes(ref: str) -> bytes:
+        read.append(ref)
+        return json.dumps({"schema_version": 1, "acts": []}).encode()
+
+    assert m._explain_read_evidence(links, read_bytes) == (None, "no_ref") and read == []
+    refs = [*links[:2], ReportRef(kind=EVIDENCE_REF_KIND, ref="file:///tmp/evidence.json"), *links[2:]]
+    assert m._explain_read_evidence(refs, read_bytes) == ({"schema_version": 1, "acts": []}, None)
+    assert read == ["file:///tmp/evidence.json"]
+
+
+def test_explain_truncation_pointer_is_the_evidence_ref_of_the_step():
+    """截断提示里指给读者的是这个 step 上 kind 为 EVIDENCE_REF_KIND 的那一份 ref，排在它前面的别的 kind 不取；没有证据 ref 时为空串。"""
+    from gherkai_cli import render
+
+    trajectory = {"kind": "trajectory", "ref": "file:///tmp/act-0.html", "label": "act 0"}
+    evidence = {"kind": "evidence", "ref": "file:///tmp/evidence.json", "label": "evidence"}
+    assert render._evidence_ref({"report_refs": [trajectory, evidence]}) == "file:///tmp/evidence.json"
+    assert render._evidence_ref({"report_refs": [trajectory]}) == ""
 
 
 @pytest.mark.parametrize("evidence_file", ["evidence/build#4/evidence.json", "evidence/build?4/evidence.json",

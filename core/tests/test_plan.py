@@ -5,7 +5,7 @@ import logging
 
 import pytest
 
-from gherkai_core.model import AppRef, Target
+from gherkai_core.model import TARGET_DEVICES, AppRef, Target
 from gherkai_core.scope import FeatureSource, PlanConfig, FeatureContractError, plan
 
 CFG = PlanConfig(default_engine="midscene")
@@ -377,6 +377,24 @@ def test_device_and_app_tags_resolve_target():
     assert c.target == Target(device="ios", ui_kind="web")
     d = next(j for j in jobs if j.scope_name == "d")
     assert d.target == Target()
+
+
+@pytest.mark.parametrize("device", [d for d in TARGET_DEVICES if d != "desktop"])
+def test_device_tag_accepts_every_target_device_but_desktop(device):
+    """@device 的合法取值取自目标的 device（model 的 TARGET_DEVICES）里除桌面之外的各项：每一个都归约成该设备上的网页目标。"""
+    [job] = _plan(f'Feature: F\n  @device:{device}\n  Scenario: a\n    When "x"\n', cfg=_cfg())
+    assert job.target == Target(device=device, ui_kind="web")
+
+
+def test_device_and_app_rejections_name_every_device_tag_value():
+    """@device 取值不对与 @app 没有标 @device 的两句拒绝说明里写着 @device 的各个合法取值：给目标的 device 加值而说明没有跟着改时，
+    这里失败。"""
+    with pytest.raises(FeatureContractError) as bad_device:
+        _plan('Feature: F\n  @device:foo\n  Scenario: a\n    When "x"\n', cfg=_cfg())
+    with pytest.raises(FeatureContractError) as app_without_device:
+        _plan('Feature: F\n  @app:shop\n  Scenario: a\n    When "x"\n', cfg=_cfg(apps=APPS))
+    for device in (d for d in TARGET_DEVICES if d != "desktop"):
+        assert device in str(bad_device.value) and f"@device:{device}" in str(app_without_device.value)
 
 
 def test_feature_level_device_tag_is_inherited():
