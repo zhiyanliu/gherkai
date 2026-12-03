@@ -2806,6 +2806,26 @@ def _doctor_cloud_json(capsys, expect_rc=0):
     return {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
 
 
+def test_doctor_cloud_variant_resolution_passes_no_release_version(monkeypatch, capsys):
+    """doctor 逐引擎解析默认 variant 时与 submit 一样不取发行版本（variant 名与记录键都不带它，ADR 0038「概念模型」节）：
+    交给解析的只有前缀、variant、这一个引擎与 region/profile，每个引擎各问一次；前缀与 region 传的是已解析值。"""
+    _fake_locator(monkeypatch, available=())
+    _cloud_backend_ok(monkeypatch)
+    asked: list[dict] = []
+
+    def resolve(**kw):
+        asked.append(kw)
+        return {e: compose.WorkerResolution(engine=e, variant=kw["variant"], revision_arn=f"arn:{e}:7", digest="sha256:0")
+                for e in kw["engines"]}
+    monkeypatch.setattr(m.compose, "resolve_worker_variant", resolve)
+    _stub_stop_timeout(monkeypatch, 120)
+    _doctor_cloud_json(capsys)
+    assert [kw["engines"] for kw in asked] == [["midscene"], ["novaact"]]
+    for kw in asked:
+        assert set(kw) == {"prefix", "variant", "engines", "region", "profile"}, kw
+        assert (kw["prefix"], kw["variant"], kw["region"]) == ("vfy-", "base", "us-east-1")
+
+
 def test_doctor_cloud_worker_grace_ok_and_skips_engine_without_local_worker(monkeypatch, capsys):
     """两态一测：本机装了的引擎（midscene）下限 ≤ 云端停止宽限 → ✓；本机没装的（novaact）**跳过**。
 

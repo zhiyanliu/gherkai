@@ -357,6 +357,24 @@ def test_delete_worker_is_a_documented_placeholder(capsys):
     assert "尚未提供" in err and "list-workers" in err
 
 
+def test_worker_verb_texts_do_not_tie_variants_to_a_release_version():
+    """variant 名与 ECR 里的 tag 都不带发行版本，list-workers 列出全部 variant（ADR 0038「概念模型」节）：push-worker 的
+    `--variant` 帮助、list-workers 的帮助与说明、delete-worker 的占位说明都不按发行版本区分 variant。"""
+    parser = argparse.ArgumentParser(prog="gherkai deploy")
+    Provider().add_arguments(parser)
+    [subs] = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+    texts = {
+        "push-worker --variant": next(a.help for a in subs.choices["push-worker"]._actions
+                                      if "--variant" in a.option_strings),
+        "list-workers 的帮助": next(a.help for a in subs._choices_actions if a.dest == "list-workers"),
+        "list-workers 的说明": subs.choices["list-workers"].description,
+        "delete-worker 的占位说明": provider_cli.DELETE_WORKER_PLACEHOLDER,
+    }
+    for where, text in texts.items():
+        for old in ("CLI 版本", "当前版本", "旧版本"):
+            assert old not in text, f"{where} 仍按发行版本描述 variant：{text}"
+
+
 def test_provider_name_is_aws():
     # entry point group `gherkai.deploy` 里的名字（多 provider 时 `--provider aws` 选它）
     assert Provider().name == "aws"

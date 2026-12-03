@@ -120,7 +120,7 @@ ssh <host> 'cd ~/<repo-copy> && export PATH=$PATH:~/.local/bin && AWS_REGION=<re
 ```
 
 - 已 push 的代码可以直接在远端 `git pull https://github.com/zhiyanliu/gherkai.git <branch>`（匿名 https；远端一般没有 git 的 SSH key，`origin` 为 SSH URL、无法拉取）。
-- 远端 `.venv` 里的发行版本是**上次 `uv sync` 时的快照**（`uv run` 会重新安装 editable 成员，但版本串取决于当时的 git 状态）；worker 镜像 tag 含精确版本串，因此这份 checkout **不能**执行 cloud `run` / `submit`（variant 解析找不到 `<该版本>-base`，退出码 2 是设计内提示）；验证云端侧新代码只能用只读命令，或另外推送 dev 版 variant（`gherkai deploy push-worker`，见 ADR 0038）。
+- 远端 `.venv` 里的发行版本是**上次 `uv sync` 时的快照**（`uv run` 会重新安装 editable 成员，但版本串取决于当时的 git 状态），通常是 dev 版本。dev 版本的 `gherkai deploy` 不同步基础镜像（GHCR 上没有 dev 版本的基础镜像），这份 checkout 的云端 `submit` 解析到的是后端上已推送的 variant（ECR 里的 tag 即 variant 名、不带版本串），执行的是那份镜像里的 worker 代码；要在云端验证新的 worker 代码，先用 `gherkai deploy push-worker` 推送 dev 版 variant（见 ADR 0038）。
 - Midscene 的 dev worker：`cd engines/midscene && npm run build` 构建出 `dist/bin.mjs`，再将其软链为 PATH 上的 `gherkai-worker-midscene`（或设 `GHERKAI_WORKER_MIDSCENE_CMD`），CLI 即可按 worker 定位链找到它。
 - 需要一份带 error act 的证据（验证 `explain` 的错误分支）时：设 `NOVA_ACT_TIMEOUT_S=2`，使 Nova 的 act 必然超时。
 - 演练中断时把信号发给 CLI 进程本身：`uv run` 不转发 SIGINT（用 `pgrep -P <uv 的进程号>` 取到子进程再 `kill -INT`）；非交互 shell 里后台启动的进程 SIGINT 被忽略、Python 不会装 KeyboardInterrupt 处理器，演练脚本要先把 SIGINT 恢复为缺省处置再 exec 命令（`python3 -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' <命令>`）。

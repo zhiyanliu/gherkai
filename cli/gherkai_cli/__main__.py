@@ -127,10 +127,9 @@ def _dist_version() -> str:
 
 
 def _installed_version() -> "str | None":
-    """给**契约比对**用的版本（skew 三态 / worker variant 解析 / 交 provider 写版本戳，ADR 0037 决策 7、0038）：
-    未装成包 → None（让产品本体按「取不到自身版本」分叉：skew 跳过、variant 解析 fail-loud 说「装成包后再提交」），
-    **不给占位串**——`_dist_version()` 的 `0+unknown` 是给 `--version` 显示用的，喂进契约会被 `image_tag` 归一化成
-    `0.unknown-<variant>`、把「你没装成包」误报成「镜像没推」。"""
+    """给**契约比对**用的版本（skew 三态 / 交 provider 写版本戳，ADR 0037 决策 7）：未装成包 → None（让产品本体按
+    「取不到自身版本」分叉：skew 跳过），**不给占位串**——`_dist_version()` 的 `0+unknown` 是给 `--version` 显示用的，
+    喂进比对会被当成一个真实的版本。worker variant 的校验与解析不用它（variant 名不带发行版本，ADR 0038「概念模型」节）。"""
     from importlib.metadata import PackageNotFoundError, version
 
     try:
@@ -923,7 +922,7 @@ def _cmd_doctor(args) -> int:
 def _doctor_cloud(args, target, add, cred_fail: str) -> None:
     """doctor 的 aws / backend 两段（拆出来只为 `_cmd_doctor` 读得下去）：region → 身份 → 版本 → 资源 → 默认 worker variant → 设备支持。
 
-    region 与身份是后面各项的前提，任一失败即结束；身份通过之后，前一组失败不拦后一组，后一组照常检查（worker 解析会用到版本一组读到的后端版本，读不到时按未知处理）。
+    region 与身份是后面各项的前提，任一失败即结束；身份通过之后，前一组失败不拦后一组，后一组照常检查。
     """
     if target.region is None:
         add("aws", "region", False, "没解析出 region：给 --region，或设 AWS_REGION / AWS_DEFAULT_REGION，或在配置文件 [common] 里给 region，或让 --profile 指的 profile 配置里带 region")
@@ -937,7 +936,6 @@ def _doctor_cloud(args, target, add, cred_fail: str) -> None:
         add("backend", "reachability", True, "未查：AWS 身份检查未通过", skipped=True)  # 失败本身由上一行必修项报
         return
     add("aws", "identity", True, f"身份 {ident['arn']}")
-    backend_version = None
     try:
         verdict, msg, backend_version = compose.check_backend_skew(
             prefix=target.prefix, cli_version=_installed_version(), region=target.region, profile=target.profile)
@@ -957,11 +955,11 @@ def _doctor_cloud(args, target, add, cred_fail: str) -> None:
             err or "运行状态表、events 表、cluster、两引擎 task-def、三个 Lambda 都在；报告前缀与 --report-dir 一致")
     except Exception as e:
         add("backend", "resources", False, f"探资源失败：{e}")
-    _doctor_worker_variants(target, add, backend_version)
+    _doctor_worker_variants(target, add)
     _doctor_devices(target, add)
 
 
-def _doctor_worker_variants(target, add, backend_version) -> None:
+def _doctor_worker_variants(target, add) -> None:
     """doctor 的 `backend.worker.*` 各行：默认 variant 指针 → 逐引擎解析 → 聚合项 → 停止宽限比对。指针缺失或读不到即止于本组。"""
     # 默认 worker variant：先读指针，再**逐引擎**解析（单引擎团队不必为另一个引擎推镜像，同 submit 只按用到的引擎判），
     # 至少一个引擎解析得开即算过（聚合项 worker.any，对称 engines.any）
@@ -980,8 +978,8 @@ def _doctor_worker_variants(target, add, backend_version) -> None:
     for eng in sorted(_names.ENGINES):
         try:
             res = compose.resolve_worker_variant(
-                prefix=target.prefix, variant=default_variant, engines=[eng], cli_version=_installed_version(),
-                backend_version=backend_version, region=target.region, profile=target.profile)
+                prefix=target.prefix, variant=default_variant, engines=[eng],
+                region=target.region, profile=target.profile)
             resolved_any = True
             revisions[eng] = res[eng].revision_arn
             add("backend", f"worker.{eng}", True, f"variant {res[eng].variant} → {res[eng].revision_arn}", required=False)
@@ -1323,9 +1321,9 @@ def _validate_max_concurrency(args) -> bool:
 def _validate_worker_variant(args) -> bool:
     """`--worker-variant` 入口校验 + 本机后端提示（对齐 `--max-concurrency` 的入口校验惯例，ADR 0038）。
 
-    **校验点复用 `names.image_tag`**：variant 名最终要拼进 ECR/docker 镜像 tag，字符集与归一化由那一处单点
-    持有（ADR 0038「tag 命名」条）——此处拿本 CLI 自己的版本试拼一次，坏名字在
-    「没开始执行就被拒」层以退出码 2 结束，而不是拖到 preflight 读 SSM 后报一句绕远的「该 variant 没有映射」。
+    **校验点是 `names.validate_variant`**：variant 名就是 ECR 里的 tag，字符集、长度与保留名由那一处单点持有，推送方与
+    提交侧的解析调的是同一处（ADR 0038「概念模型」节）。它不取发行版本，取不到本机发行版本时照常校验；坏名字在
+    「没开始执行就被拒」层以退出码 2 结束，而不是拖到 preflight 读 SSM 后报一句绕远的「没有读到有效登记」。
     **本机后端只提示不校验**：该 flag 在 local 完全不参与（确定性 step 直接从 steps 目录读、不经镜像），
     对一个从不消费的值做硬校验没有意义——同云端后端遇到 `--steps-dir` 时「警告不拦」的口径。
     用 getattr 取值：只有 `submit` 有这个 flag（`run` 只有本机后端、不收它），取不到就不校验。返回 False 表示调用方以退出码 2 结束。
@@ -1338,7 +1336,7 @@ def _validate_worker_variant(args) -> bool:
                   "（本机后端的确定性 step 直接从 steps 目录读、不经镜像）")
         return True
     try:
-        _names.image_tag(_dist_version(), variant)
+        _names.validate_variant(variant)
     except ValueError as e:
         _progress(f"--worker-variant 无效：{e}")
         return False
@@ -2188,9 +2186,7 @@ def _cloud_skew_gate(target, *, requires_stamp: bool = False) -> "tuple[int | No
     把资源建齐/补齐——先报「表/task-def 不存在」只会把人引去查 `--prefix`，绕一圈回到同一个动作。
     三种不拦的情形（戳缺失 / CLI 偏旧 / 任一侧 dev 版）只打一行提示；**block 无放行 flag**（决策 7 明拒）。
 
-    **戳一并返回、全程只读一次**：worker variant 解析（ADR 0038「运行时与 preflight」）要拿同一个戳给出
-    skew 感知的提示语（与后端同版本 → 指向 `push-worker`；CLI 偏旧 → 指向升级 CLI，不引导去推一个旧版本
-    tag 的镜像）。读戳 + 判定住产品本体（`compose.check_backend_skew`，第三元即戳；本 CLI 的五个 cloud 入口（submit / status /
+    读戳 + 判定住产品本体（`compose.check_backend_skew`，第三元即戳；本 CLI 的五个 cloud 入口（submit / status /
     explain / list-runs / settle-runs）与 doctor、`gherkai-deploy-aws` 的 `push_worker` / `list_workers` 都调用它，判据与措辞单点；推进器不读 SSM），
     本函数只把 verdict 翻成退出码。
     比的是**本 CLI 自己的**版本（`_installed_version()`，而非产品本体包的）——`gherkai deploy` 往 SSM 写的戳就是它，
@@ -2215,28 +2211,27 @@ def _cloud_skew_gate(target, *, requires_stamp: bool = False) -> "tuple[int | No
     return (2 if verdict == compose.SKEW_BLOCK else None), backend_version
 
 
-def _cloud_worker_variant_gate(args, target, engines, *, backend_version) -> "int | dict":
+def _cloud_worker_variant_gate(args, target, engines) -> "int | dict":
     """cloud preflight 的**第三道闸**：把 `--worker-variant`（缺省为部署级默认指针）解析成本 run 用到的
     每个引擎的 task-def revision（ADR 0038「运行时与 preflight」）。放行 → `{engine: WorkerResolution}`；拦下 → 2。
 
-    **次序是版本 skew → 资源 preflight → 本闸**（ADR 0038 明写）：skew 的修复动作（`gherkai deploy`）本身就是
-    镜像重推的前置，反过来先报「variant 没推」会让部署方先推一轮镜像、推完仍要因版本不一致重做。
+    **排在开头的后端版本比对与资源 preflight 之后**（ADR 0038「运行时与 preflight」节）：前两项比不上时重推镜像解决不了
+    问题，先报「没有读到有效登记」会让部署方白推一轮镜像。
     **engines 只含本 run 真用到的引擎**——对齐既有 task-def 判据「不探全注册表，没用到的引擎不该拦」：单引擎
     团队不必为另一个引擎凭空推镜像。
     **严格以退出码 2 结束、不回落默认**：静默换一套确定性 step 集与「不判 steps 内容」的分工矛盾（ADR 0038 被拒方案）；
-    提示语（含「同版本 → push-worker」/「CLI 偏旧 → 升级 CLI」的分叉）由 `WorkerVariantError` 自带，此处原样转述。
+    说明由 `WorkerVariantError` 自带，此处原样转述。解析不取发行版本（variant 名与记录键都不带它）。
     """
     try:
         resolutions = compose.resolve_worker_variant(
             prefix=target.prefix, variant=getattr(args, "worker_variant", None),
-            engines=engines, cli_version=_installed_version(), backend_version=backend_version,
-            region=target.region, profile=target.profile,
+            engines=engines, region=target.region, profile=target.profile,
         )
     except compose.WorkerVariantError as e:
         _progress(str(e))
         return 2
     except ValueError as e:
-        # `names.image_tag` 的字符集校验（唯一 ValueError 来源）。显式给的 `--worker-variant` 已在入口拦过，
+        # `names.validate_variant` 的校验（唯一 ValueError 来源）。显式给的 `--worker-variant` 已在入口拦过，
         # 走到这里只剩「后端默认指针本身是个非法名」——部署侧写坏的值，同样是可修的配置错、不该冒 traceback。
         _progress(f"--backend cloud 的 worker variant 名不合法（若未给 --worker-variant，检查后端默认指针 "
                   f"SSM {_names.ssm_path(target.prefix, _names.WORKER_DEFAULT_KEY)}）：{e}")
@@ -2451,9 +2446,9 @@ def _submit_cloud(args, prepped: Prepared) -> int:
         return target
     engines = sorted({j.engine for j in prepped.jobs})
 
-    # 版本 skew 先于资源 preflight（ADR 0037 决策 7 的次序）；戳一并拿回，供下面的 variant 解析（ADR 0038）。缺戳例外按各 job 的
-    # 目标与有没有给 --expose-local 对整次 run 判断：版本闸早于起隧道，这时还没有预热地址可看
-    skew_rc, backend_version = _cloud_skew_gate(
+    # 版本 skew 先于资源 preflight（ADR 0037 决策 7 的次序）。缺戳例外按各 job 的目标与有没有给 --expose-local 对整次 run
+    # 判断：版本闸早于起隧道，这时还没有预热地址可看
+    skew_rc, _backend_version = _cloud_skew_gate(
         target, requires_stamp=compose.run_requires_backend_stamp(prepped.jobs, tunneled=bool(args.expose_local)))
     if skew_rc is not None:
         return skew_rc
@@ -2483,7 +2478,7 @@ def _submit_cloud(args, prepped: Prepared) -> int:
 
     # worker 镜像 variant 解析（ADR 0038）：**在资源 preflight 之后**，把 variant 落成各引擎的精确 revision ARN
     # 写进 definition——云端推进器（kicker/reconciler）照 definition 起 task，故不写进去就到不了它们。
-    resolutions = _cloud_worker_variant_gate(args, target, engines, backend_version=backend_version)
+    resolutions = _cloud_worker_variant_gate(args, target, engines)
     if isinstance(resolutions, int):
         return resolutions
     # 填完 definition（设备请求读 SSM、安装包进产物桶、写前校验，ADR 0048 决策 3）：在 skew 闸与资源 preflight 之后、起隧道与落库

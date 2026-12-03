@@ -100,7 +100,7 @@ VPC_MISMATCH = "mismatch"          # ③ 取值不一致 → 以退出码 2 结�
 DELETE_WORKER_PLACEHOLDER = (
     "`delete-worker` 尚未提供。\n"
     "将来提供时会沿用 push-worker 的同一套清理规则（revision 退休满一段时间、且没有未结束的 run 仍在使用时才实际删除），"
-    "并一并回收旧版本 variant 的 ECR 标签、重推时被替换下来的旧镜像层与 worker 镜像映射。\n"
+    "并一并回收被删 variant 的 ECR 标签、重推时被替换下来的旧镜像层与 worker 镜像映射。\n"
     "当前可用的命令：`gherkai deploy list-workers` 查看现有 variant 与待清理的 revision；"
     "重推同名 variant 会直接覆盖，无需先删除。"
 )
@@ -361,7 +361,7 @@ class Provider:
         push.add_argument("--engine", required=True, choices=names.ENGINES, help="这个镜像是哪个引擎的 worker")
         push.add_argument("--variant", required=True, metavar="名",
                           help="variant 名（一套具名的确定性 step 集，自取：login / checkout-v2；"
-                               "ECR tag 形如 <CLI 版本>-<名>）")
+                               "ECR 里的 tag 就是这个名字；不能用 latest）")
         push.add_argument("--set-default", action="store_true",
                           help="同时把默认指针指向这个 variant（提交时不给 --worker-variant 就用它）")
         self._add_container_engine_flag(push)
@@ -369,8 +369,8 @@ class Provider:
         push.set_defaults(_deploy_verb=self.push_worker)
 
         listing = sub.add_parser(
-            "list-workers", help="[部署方] 列各引擎当前版本的 variant / digest / 默认指针 / 待清理 revision",
-            description="按引擎列出当前版本（即本 CLI 自身版本）的 variant、digest、推送时间与 revision，"
+            "list-workers", help="[部署方] 列各引擎的全部 variant / digest / 默认指针 / 待清理 revision",
+            description="按引擎列出全部 variant 的 digest、推送时间与 revision（ECR 里的 tag 就是 variant 名），"
                         "加上默认指针，以及已退休待清理与孤儿 revision。",
         )
         self._add_locator_flags(listing)
@@ -583,7 +583,7 @@ class Provider:
         return workers.push_worker(
             args.image, engine=args.engine, variant=args.variant,
             set_default=bool(getattr(args, "set_default", False)),
-            # tag 用的版本是 **CLI 自身版本**（与写进 SSM 的戳同一个，ADR 0038「preflight」按它解析）
+            # CLI 自身版本：只作事实（血缘 tag `gherkai:version`）与开头的版本前置用，ECR tag 即 variant 名、不带它
             cli_version=version,
             prefix=target.prefix, region=target.region, profile=target.profile, container=engine,
         )
@@ -632,7 +632,7 @@ class Provider:
         """留的口子（ADR 0038「命令族」）：**尚未提供**，以退出码 2 结束并说清为什么与将来怎么落。
 
         为何占位而不干脆不给这个子命令：不给的话部署方敲了只会得到 argparse 的「invalid choice」，读不出
-        「这件事是被想过、押后了」——而它押后的是**回收策略**（ECR untagged 层、旧版本 variant），不是忘了
+        「这件事是被想过、押后了」——而它押后的是**回收策略**（ECR untagged 层、不再使用的 variant），不是忘了
         （属 ADR 0038 重议闸门）。
         """
         print(DELETE_WORKER_PLACEHOLDER, file=sys.stderr)
@@ -1110,11 +1110,11 @@ class Provider:
         """CLI 前端交进来的自身版本（`args.version`，接缝契约见模块头）；缺失或为空 → 打一句诊断、返 None（调用点以退出码 2 结束）。
 
         返回值就是写进 SSM 版本戳的版本（ADR 0037 决策 6「版本戳」/ 决策 7 版本真源：运行中的 CLI 的版本，决策 7 比对的正是它），
-        也是 push-worker 镜像 tag 的前缀与 list-workers 的筛选版本；调用点把它传给后续各步，不再另取。
+        也是 push-worker 注册 revision 时记下的血缘版本；调用点把它传给后续各步，不再另取。
 
         **不自报、不回落**（ADR 0037 决策 6「版本戳」、决策 7「接线」）：前端在 gherkai 未装成包时有意给 None，表示「取不到
         自身版本」；换成本包的 dist 版本会抹掉这个信号——editable 树里各包版本各自漂，写进后端的就成了另一个包的版本戳，
-        push-worker 的镜像 tag 前缀与 list-workers 的版本筛选也随之失真。戳写错比缺失更坏：缺失是「警告不拦」，写错会让所有
+        push-worker 记下的血缘版本也随之失真。戳写错比缺失更坏：缺失是「警告不拦」，写错会让所有
         提交者的 skew 判定失真。纯本地判断：deploy / push-worker / list-workers 在入口处检查，排在任何 AWS 读之前；
         diff / destroy / `--synth-only` 经 `_run_cdk` 检查，排在目标解析与 cdk 之前（缺 `--vpc` 时 `_require_vpc` 为补全
         提示而做的那次读取先于它）。

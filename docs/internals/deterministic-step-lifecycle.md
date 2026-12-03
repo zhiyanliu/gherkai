@@ -105,14 +105,14 @@ variant / 默认指针 / revision / digest 这些载体本身（SSM 键、ECR ta
 | `plan` 直接以退出码 2 结束，提示「引擎 X 的 worker 自述失败，plan 拒绝出结果」，后接 worker 的报错与成因提示（使用方 steps 加载失败，或 worker 与 CLI 版本不一致），或后接「…：命令行工具与 worker 的版本不一致，请把两者装成同一版本。」 | `plan` 在发匹配查询之前对每个引擎取一次能力自述（`--capabilities`，`_plan_capabilities` → `compose.query_capabilities`）：worker 非零退出（`WorkerSelfDescribeError`）与自述不兼容（`WorkerIncompatibleError`，含协议版本不一致）都在这一步结束、不发匹配查询——匹配查询的输入不带版本号，旧 worker 对它的回答形状可能完全合法，只有先核自述才看得出不兼容。`run` / `submit` 在本机后端的执行前预检走同一个查询（`_preflight_worker_runtimes`；两命令共用 `_plan_and_preflight`）。自述通过之后的标注探活（`--match-steps`，`_probe_deterministic_dispatch` → `compose.match_deterministic`）若非零退出，提示改为「向引擎 worker 查询确定性 step 失败，plan 拒绝出结果」 | 同上，修复该文件；版本不一致时把两者装成同一版本。`plan` 对这两类失败都**不降级**：降级为「无标注」等于让读者误以为那些 step 会走 AI |
 | `plan` 在 stderr 输出一行「（标注降级）引擎 X … 无派发标注」（有非桌面 scope 时，此前目标核对那一步另输出一行「（目标核对降级）引擎 X 的能力自述取不到…」），或在匹配查询成功时输出「（标注降级）引擎 X 的能力自述取不到，命中的确定性 step 不按 scope 目标核对…」，计划本体照常输出 | 该引擎的 worker 取不到结果（`WorkerUnavailableError`）：未能定位（worker 定位链逐级都未命中，Midscene 没有第四级）、起不来、超时或输出不是合法 JSON，属环境问题 | 安装该引擎，或忽略（`plan` 只对取不到结果 best-effort，自述取不到时匹配查询照发；`run`/`submit`/`list-deterministic` 对同一件事以退出码 2 结束） |
 | 某 step 实际执行时记 `error`，`message` 里列出多条模式 | 一条 step 命中多条模式 | 收紧模式，或改 step 措辞避开；`plan` 会提前用 ⚠ 标出 |
-| `submit --backend cloud` 以退出码 2 结束，提示 variant 解析失败 | 请求的 variant 在该引擎当前版本下未推送过 / revision 已清理 / digest 已删除 | 由部署方 `push-worker` 推送；紧急情况下可临时用 `--worker-variant base`（`gherkai deploy` 已把本版本基础镜像同步成 `base`）。CLI 旧于后端时提示改为「先升 CLI」，因为向旧版本命名空间推 tag 无法消除版本不一致 |
+| `submit --backend cloud` 以退出码 2 结束，提示没有读到这个变体在某个引擎上的有效登记 | 请求的 variant 在该引擎上未推送过 / revision 已清理 / digest 已删除（几种缺失是同一句，点名记录的参数路径） | 由部署方 `push-worker` 推送，或改用另一个已推送的 variant 提交 |
 | Midscene 报「某文件一条确定性 step 都没注册」 | 双实例守卫：裸 specifier 若解析到第二份包副本，注册会写进 worker 永不读取的表 | 确认文件 import 的是 `@gherkai/worker-midscene`，且在顶层调用了 `deterministic(...)` |
 
 最后一条需要单独说明：Midscene 侧的正确性依靠**两道防线**。一是 `bin.mts` 注册的 resolve hook，把裸 specifier 固定到 worker 自身已加载的那个 URL（禁止从 cwd/argv 推算）；二是 `user-steps.mts` 的零注册检查，把「静默落回 AI」转成「启动失败」。Nova 侧没有这个风险（同进程、绝对包 import 命中同一 module 对象），因此也没有这一层防护，这是**有理由的不对称**，不是遗漏实现。
 
 另有两条筛选规则（自动加载会跳过的文件，跳过它们是约定而非降级）：Nova 排除 `_*`（供相对 import 的辅助模块）与 `test_*`；Midscene 同样排除 `_*`（同一语义的辅助模块面）与 `*.test.*`，只收 `.mts` / `.mjs`。两侧的 `_` 都判定在**路径任一段**上：`_selectors.mts` 与 `_pages/selectors.mts` 同权，辅助模块可按目录分组（被排除的目录整棵目录树不进收集，对它的相对 import 照旧生效）。自查当前状态：`gherkai doctor --steps-dir …` 的 `steps.dir` + `steps.load.<engine>` 两项即这条链的自检（有 steps 目录时 `load.*` 是必修项，没有时降为可选）。
 
-> 权威：[ADR 0037](../adr/0037-distribution-and-packaging.md) 决策 4（加载失败 fail-loud、提交侧同样前置、裸 specifier 解析与双实例不变量）、[ADR 0036](../adr/0036-deterministic-capability-discovery.md) 决策 4（`plan` 的降级与例外）、[ADR 0038](../adr/0038-worker-image-delivery.md)（variant 解析 miss 的提示分叉）。
+> 权威：[ADR 0037](../adr/0037-distribution-and-packaging.md) 决策 4（加载失败 fail-loud、提交侧同样前置、裸 specifier 解析与双实例不变量）、[ADR 0036](../adr/0036-deterministic-capability-discovery.md) 决策 4（`plan` 的降级与例外）、[ADR 0038](../adr/0038-worker-image-delivery.md)（variant 解析的存在性一项与缺失时的说明）。
 
 ## 5. 两引擎对称，与一处已知缺口
 

@@ -1,7 +1,8 @@
-"""`gherkai_runtime.names` 的 worker 镜像交付命名（ADR 0038「tag 命名」条：单一真源、同时是单一校验点）。
+"""`gherkai_runtime.names` 的 worker 镜像交付命名（ADR 0038「概念模型」节：variant 名校验是单一真源、同时是单一校验点；
+「SSM 参数与命名真源」节）。
 
-这批命名是**跨包硬契约**：`push-worker` 用它拼推送目标与 SSM 键、提交侧 preflight 与云端推进器用同一函数
-反向解析。故断言落在「同一入参恒得同一串」与「非法入参一定抛」两件事上——任一侧单独改算法即两边对不上。
+这批命名是**跨包硬契约**：`push-worker` 用它拼推送目标与 SSM 键、提交侧 preflight 用同一组函数解析。故断言落在
+「同一入参恒得同一串」与「非法入参一定抛」两件事上——任一侧单独改算法即两边对不上。
 """
 from __future__ import annotations
 
@@ -18,18 +19,14 @@ def test_ecr_repo_name_is_task_def_name():
     assert names.ecr_repo_name("prod-", "novaact") == "prod-novaact-worker"
 
 
-# ---- image_tag：PEP 440 归一化（`+` 本地段 / `!` epoch 不在 docker/ECR tag 字符集内）----
-def test_image_tag_normalizes_local_version_segment():
-    # 实测过的那串：`docker tag` 对带 `+` 的 ref 直接 invalid reference format
-    assert names.image_tag("1.4.0.post3.dev0+28c1684", "login") == "1.4.0.post3.dev0.28c1684-login"
-
-
-def test_image_tag_normalizes_epoch():
-    assert names.image_tag("1!2.0", "base") == "1.2.0-base"
-
-
-def test_image_tag_plain_release():
-    assert names.image_tag("1.4.0", "base") == "1.4.0-base"
+# ---- validate_variant：variant 名即 ECR 里的 tag，按 docker/ECR 的 tag 字符集与长度核、拒绝 `latest` ----
+@pytest.mark.parametrize("variant", [
+    "base", "login", "checkout-v2", "v1.2_x", "_private", "9lives",
+    "v" * 128,      # 长度上限本身（docker/ECR 的 tag 至多 128 个字符）
+    "Latest",       # 保留名只是全小写的 `latest`：tag 区分大小写
+])
+def test_validate_variant_returns_the_name_itself_as_the_tag(variant):
+    assert names.validate_variant(variant) == variant
 
 
 @pytest.mark.parametrize("variant", [
@@ -37,37 +34,44 @@ def test_image_tag_plain_release():
     "-login",       # 首字符非法（`-` 不在首字符集内）
     ".login",       # 同上（`.`）
     "log in",       # 空格
-    "log/in",       # `/`（会被 docker 解析成 registry 路径）
+    "log/in",       # `/`（会被 docker 解析成 registry 路径，也会让记录键多出一层）
     "log:in",       # `:`（tag 分隔符）
     "登录",          # 非 ASCII
+    "login\n",      # 末尾换行：按整串核，不让 `$` 放过它
+    "v" * 129,      # 超过 128 个字符
 ])
-def test_image_tag_rejects_invalid_variant(variant):
+def test_validate_variant_rejects_names_outside_the_tag_charset_and_length(variant):
     with pytest.raises(ValueError) as e:
-        names.image_tag("1.4.0", variant)
-    assert "variant" in str(e.value)  # 报的是 variant 那一层，不是拼出来的 tag
+        names.validate_variant(variant)
+    assert "variant 名不合法" in str(e.value) and "128" in str(e.value)
 
 
-def test_image_tag_rejects_overlong_tag():
-    """variant 本身合法但拼出来超 128 字符 → 报 tag 那一层（两类错误分开报，见 names 里两个正则的注释）。"""
+def test_validate_variant_rejects_latest():
+    """模板 revision 的镜像栏用 `<repo>:latest` 作占位，variant 不与占位同名。"""
     with pytest.raises(ValueError) as e:
-        names.image_tag("1.4.0", "v" * 200)
-    assert "镜像 tag" in str(e.value)
+        names.validate_variant("latest")
+    assert "`latest` 是保留名" in str(e.value)
 
 
-def test_image_tag_rejects_version_with_illegal_leading_char():
-    """版本串首字符非法（归一化只管 `+`/`!`）→ tag 层拒，不静默产出 docker 不认的 ref。"""
-    with pytest.raises(ValueError):
-        names.image_tag(".1.4.0", "base")
+def test_variant_naming_takes_no_release_version():
+    """variant 名与记录键都不带发行版本：校验与拼键都只收 variant 名本身（取不到发行版本时照常可用）。"""
+    import inspect
+
+    assert list(inspect.signature(names.validate_variant).parameters) == ["variant"]
+    assert list(inspect.signature(names.worker_variant_key).parameters) == ["engine", "variant"]
 
 
 # ---- SSM 键（相对键，全路径为 ssm_path(prefix, key)）----
 def test_worker_ssm_keys():
     assert names.WORKER_DEFAULT_KEY == "worker-default"
     assert names.worker_template_key("novaact") == "worker-template/novaact"
-    assert names.worker_image_key("midscene", "1.4.0-base") == "worker-image/midscene/1.4.0-base"
+    # 对应关系记录每个（引擎，variant）一条，根是 `worker-variant`（按路径列举用）
+    assert names.WORKER_VARIANT_ROOT_KEY == "worker-variant"
+    assert names.worker_variant_key("midscene", "base") == "worker-variant/midscene/base"
+    assert names.worker_variant_key("novaact", "login").startswith(names.WORKER_VARIANT_ROOT_KEY + "/")
     # 全路径落在 ADR 0033 已授的 /{prefix}backend/* 通配内
-    assert names.ssm_path("gherkai-", names.worker_image_key("novaact", "1.4.0-login")) == \
-        "/gherkai-backend/worker-image/novaact/1.4.0-login"
+    assert names.ssm_path("gherkai-", names.worker_variant_key("novaact", "login")) == \
+        "/gherkai-backend/worker-variant/novaact/login"
 
 
 # ---- 血缘 / 退休 tag 键（承载在 task-def revision 上、不进 SSM）----

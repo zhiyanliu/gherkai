@@ -287,9 +287,9 @@ step 级证据视图：判定树（**骨架是提交时的 job 定义**）与每
 
 | 键 | 含义 |
 |---|---|
-| `prefix` / `version` | 后端前缀；「当前版本」指本 CLI 版本（镜像 tag 命名空间） |
+| `prefix` / `version` | 后端前缀；执行这条命令的 gherkai 的发行版本 |
 | `default_variant` | 默认 variant 名；未初始化为 null |
 | `engines` | 按引擎名分组的对象，每个引擎一项（下面各行是它的子键） |
 | `engines.<engine>.family` / `ecr_repo` | task-def family 与 ECR 仓库名 |
-| `engines.<engine>.variants[]` | `variant`、`tag`（`<版本>-<variant>`）、`digest`、`pushed_at`、`revision_arn`、`template_arn` |
-| `engines.<engine>.pending_cleanup[]` | 待清理 revision，只列不被任何版本的映射引用的那些（仍被某个映射引用的是在用的 revision，不列）：`revision_arn`、`reason`、`variant`、`retired_at`、`registered_at`。`reason` 取 `retired` 或 `orphan`：`retired` 表示已记下退休时刻，`retired_at` 即这个时刻，从它起满静默期、且没有未到终态的 run 引用之后，清理回收它；`orphan` 表示还没有记下退休时刻（`retired_at` 为 null），后续清理在满足条件时（它的注册时刻早于那一次清理开始读取映射的时刻）补记，此后列为 `retired`。`registered_at` 是注册时刻，取不到时为 null |
+| `engines.<engine>.variants[]` | 这个引擎的全部 variant，按名字排序：`variant`、`tag`（ECR 里的 tag，即 variant 名）、`digest`、`pushed_at`、`revision_arn`、`template_arn` |
+| `engines.<engine>.pending_cleanup[]` | 待清理 revision，只列不被任何对应关系记录引用的那些（仍被某条记录引用的是在用的 revision，不列）：`revision_arn`、`reason`、`variant`、`retired_at`、`registered_at`。`reason` 取 `retired` 或 `orphan`：`retired` 表示已记下退休时刻，`retired_at` 即这个时刻，从它起满静默期、且没有未到终态的 run 引用之后，清理回收它；`orphan` 表示还没有记下退休时刻（`retired_at` 为 null），后续清理在满足条件时（它的注册时刻早于那一次清理开始读取映射的时刻）补记，此后列为 `retired`。`registered_at` 是注册时刻，取不到时为 null |

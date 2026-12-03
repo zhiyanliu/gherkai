@@ -3526,7 +3526,7 @@ def test_reconciler_writes_timestamps_in_compose_clock_format(cloud_env):
 
 def _seed_worker_ssm(*, version: str = "1.4.0", variant: str = "base", engine: str = "novaact",
                      revision_arn: str = "arn:compat-rev:1"):
-    """把「后端版本戳 + 默认指针 + (引擎,tag)→revision 映射」落进 moto SSM（即 deploy 四步走完的稳态）。"""
+    """把「后端版本戳 + 默认指针 + (引擎,variant) 的对应关系记录」落进 moto SSM（即 deploy 四步走完的稳态）。"""
     import json
 
     import boto3
@@ -3538,7 +3538,7 @@ def _seed_worker_ssm(*, version: str = "1.4.0", variant: str = "base", engine: s
     ssm.put_parameter(Name=names.ssm_path("gherkai-", names.WORKER_DEFAULT_KEY), Value=variant,
                       Type="String", Overwrite=True)
     ssm.put_parameter(
-        Name=names.ssm_path("gherkai-", names.worker_image_key(engine, names.image_tag(version, variant))),
+        Name=names.ssm_path("gherkai-", names.worker_variant_key(engine, variant)),
         Value=json.dumps({"template_arn": "arn:tpl:1", "revision_arn": revision_arn,
                           "digest": "sha256:" + "a" * 64, "pushed_at": "2026-09-08T00:00:00Z"}),
         Type="String", Overwrite=True)

@@ -118,7 +118,7 @@ def _patch_cloud_handles(monkeypatch, record, *, preflight_err=None, skew=("ok",
     **worker variant 闸（ADR 0038）同理 patch `resolve_worker_variant`**：它的真实实现要读 SSM 映射 + 探 ECS/ECR。
     默认给每个被问到的引擎一条假 resolution（variant 取显式给的 `--worker-variant`，缺省则 `resolved_variant`
     ——模拟「解析到部署级默认指针」）；`variant_err=WorkerVariantError(...)` 改成拦下的情形。调用入参记进
-    `made["variant"]`（可验次序、engines 只含本 run 用到的、backend_version 复用同一次读戳）。
+    `made["variant"]`（可验次序、engines 只含本 run 用到的、不带发行版本）。
 
     `build_fargate_engines` patch 成一调即失败：CLI 一侧不装配 FargateEngine（ADR 0016 决策 C），哪条路径调了它即红。
     """
@@ -1613,21 +1613,18 @@ def test_variant_gate_only_probes_engines_the_run_uses(tmp_path, monkeypatch, ca
                                         "midscene": _stub_revision("midscene")}
 
 
-def test_variant_gate_reuses_the_one_stamp_read(tmp_path, monkeypatch, capsys):
-    """**戳只读一次**：skew 闸读的那个戳原样喂给 variant 解析（提示语要按 skew 分叉，ADR 0038）——
-    不再为提示语二次读同一个 SSM 参数。同时验 cli_version/prefix 传的是已解析值。"""
+def test_variant_gate_passes_no_release_version(tmp_path, monkeypatch, capsys):
+    """variant 解析不取发行版本（variant 名与记录键都不带它，ADR 0038「概念模型」节）：交给解析的只有前缀、variant、
+    用到的引擎与 region/profile，本机与后端的发行版本都不在其中；前缀与 region 传的是已解析值。"""
     record: list = []
     _, made, _ = _patch_cloud_handles(monkeypatch, record)
     monkeypatch.setattr(m, "_installed_version", lambda: "1.4.0")
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--prefix", "stage-",
                  "--region", "us-east-1"])
     assert rc == 0
-    reads = [r for r in record if r[:2] == ("ssm", "read_backend_version")]
-    assert len(reads) == 1, "戳该只读一次（skew 闸读、variant 解析复用）"
-    kw = made["variant"][0]
-    assert kw["backend_version"] == "<stub 版本戳>"   # 即 _patch_skew 那次读的返回值
-    assert kw["cli_version"] == "1.4.0" and kw["prefix"] == "stage-"
-    assert kw["region"] == "us-east-1"
+    [kw] = made["variant"]
+    assert set(kw) == {"prefix", "variant", "engines", "region", "profile"}
+    assert kw["prefix"] == "stage-" and kw["region"] == "us-east-1"
 
 
 def test_variant_missing_exits_2_with_the_errors_message(tmp_path, monkeypatch, capsys):
@@ -1635,13 +1632,15 @@ def test_variant_missing_exits_2_with_the_errors_message(tmp_path, monkeypatch, 
     （静默换一套确定性 step 集是 ADR 0038 明拒的）；挡在写提交记录之前。"""
     from gherkai_runtime.compose import WorkerVariantError
 
-    err = WorkerVariantError("variant 'login' 在引擎 midscene 尚无镜像：gherkai deploy push-worker …")
+    said = ("没有读到变体 login 在 midscene 上的有效登记（/gherkai-backend/worker-variant/midscene/login）。"
+            "请部署方用 gherkai deploy push-worker 推送这个变体，或改用另一个已推送的变体提交。")
+    err = WorkerVariantError(said, engine="midscene", variant="login")
     record: list = []
     _patch_cloud_handles(monkeypatch, record, variant_err=err)
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--worker-variant", "login",
                  "--region", "us-east-1"])
     assert rc == 2
-    assert "push-worker" in capsys.readouterr().err
+    assert said in capsys.readouterr().err
     assert not [r for r in record if r[0] == "ddb"], "拦下时不该碰 runs 表（挡在 create_run 前）"
 
 
@@ -1718,11 +1717,11 @@ def test_variant_resolution_prints_one_line_per_engine(tmp_path, monkeypatch, ca
 # ---- 入口校验 + 本机后端忽略（ADR 0038）----
 
 def test_worker_variant_invalid_name_exits_2_before_any_cloud_call(tmp_path, monkeypatch, capsys):
-    """名字不合 tag 字符集 → 入口就以退出码 2 结束（对齐 --max-concurrency 的入口校验惯例）：真零副作用——
-    连读戳都没发生。校验点复用 names.image_tag（ADR 0038「tag 命名」条）。"""
+    """名字不合 tag 的字符集与长度、或是保留名 `latest` → 入口就以退出码 2 结束（对齐 --max-concurrency 的入口校验惯例）：
+    真零副作用——连读戳都没发生。校验点是 names.validate_variant（ADR 0038「概念模型」节的 variant 名校验）。"""
     record: list = []
     _, made, preflight_calls = _patch_cloud_handles(monkeypatch, record)
-    for bad in ("有中文", "-leading-dash", "bad name", ".dotfirst"):
+    for bad in ("有中文", "-leading-dash", "bad name", ".dotfirst", "latest", "v" * 129):
         # `=` 形式给值：`-` 开头的值用空格分隔会被 argparse 当成另一个 flag（与本校验无关的前端侧现实）
         rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
                      "--region", "us-east-1", f"--worker-variant={bad}"])
@@ -1732,14 +1731,35 @@ def test_worker_variant_invalid_name_exits_2_before_any_cloud_call(tmp_path, mon
 
 
 def test_worker_variant_valid_names_pass_entry_validation(tmp_path, monkeypatch, capsys):
-    """合法名放行（字母数字下划线开头，其后可含 `.` `-`）——校验不能宽到放过坏名、也不能严到误拦正常名。"""
+    """合法名放行（字母数字下划线开头，其后可含 `.` `-`，至多 128 个字符）——校验不能宽到放过坏名、也不能严到误拦正常名。"""
     record: list = []
     _, made, _ = _patch_cloud_handles(monkeypatch, record)
-    for good in ("base", "login", "checkout-v2", "v1.2_x"):
+    good_names = ("base", "login", "checkout-v2", "v1.2_x", "v" * 128)
+    for good in good_names:
         rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
                      "--region", "us-east-1", "--worker-variant", good])
         assert rc == 0, good
-    assert [c["variant"] for c in made["variant"]] == ["base", "login", "checkout-v2", "v1.2_x"]
+    assert [c["variant"] for c in made["variant"]] == list(good_names)
+
+
+def test_worker_variant_entry_validation_does_not_depend_on_the_local_release_version(tmp_path, monkeypatch, capsys):
+    """取不到本机发行版本（未装成包、从源码直接执行）时，合法的 variant 名照常通过入口校验、交给解析（ADR 0038「概念模型」
+    节：variant 名不带发行版本）。显示用的版本串换成一个拼不进镜像 tag 的值，校验若经它试拼就会把合法名拒掉。"""
+    from importlib import metadata
+
+    def _not_installed(name):
+        raise metadata.PackageNotFoundError(name)
+
+    record: list = []
+    _, made, _ = _patch_cloud_handles(monkeypatch, record)
+    monkeypatch.setattr(metadata, "version", _not_installed)
+    monkeypatch.setattr(m, "_dist_version", lambda: "未知")
+    assert m._installed_version() is None
+    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
+                 "--region", "us-east-1", "--worker-variant", "login"])
+    assert rc == 0, capsys.readouterr().err
+    assert "--worker-variant 无效" not in capsys.readouterr().err
+    assert [c["variant"] for c in made["variant"]] == ["login"]
 
 
 def test_local_submit_ignores_worker_variant_with_one_note(tmp_path, monkeypatch, capsys, inline_children):

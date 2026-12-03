@@ -1692,10 +1692,8 @@ def _release_key(v: str) -> tuple[int, ...]:
 def _release_cmp(a: str, b: str) -> int | None:
     """比两个版本的 **release 段**：`a<b` → -1、相等 → 0、`a>b` → 1；**任一侧非纯发行版 → None（无从比较）**。
 
-    两侧位数不同（`1.4` vs `1.4.0`）时补零再比，避免元组字典序把 `1.4` 判成小于 `1.4.0`。
-    抽成一处是因为有两个消费者——`check_version_skew` 的三态判定与 worker variant 解析失败时的提示语分叉
-    （ADR 0038：CLI 与后端同版本 → 引导去 push-worker；CLI 旧于后端 → 引导升级 CLI）。补零/纯净判据在两处
-    各写一遍必漂。
+    两侧位数不同（`1.4` vs `1.4.0`）时补零再比，避免元组字典序把 `1.4` 判成小于 `1.4.0`。消费者是
+    `check_version_skew` 的三态判定。
     """
     if not (a and b and is_pure_release(a) and is_pure_release(b)):
         return None
@@ -1778,8 +1776,8 @@ def check_backend_skew(*, prefix: str, cli_version: str | None, region=None, pro
     **调用次序约定：先于 `preflight_cloud_resources`**——skew 的修复动作是部署方运行一次 `gherkai deploy`，那一步
     同时把资源建齐/补齐；先报「表不存在」只会把人引去查 `--prefix`、绕一圈回到同一个动作。
     读戳的异常（凭证/region/权限）原样抛，由调用方归到自己的退出码层（与 `read_backend_version` 一致）。
-    **戳一并返回**（第三元）：调用方后续的 worker variant 解析（ADR 0038）要拿同一个戳给出 skew 感知的提示语，
-    全程只读一次 SSM、不让调用方为了拿戳绕开本函数自己读一遍。
+    **戳一并返回**（第三元）：调用方的说明要写后端的版本（`doctor` 的版本一行、`push-worker` 的出路），全程只读一次 SSM、
+    不让调用方为了拿戳绕开本函数自己读一遍。
     """
     stamp = read_backend_version(prefix=prefix, region=region, profile=profile, ssm=ssm)
     verdict, message = check_version_skew(stamp, cli_version, prefix=prefix, requires_stamp=requires_stamp)
@@ -1942,15 +1940,15 @@ def _no_default_pointer_error(prefix: str) -> WorkerVariantError:
     )
 
 
-def _read_worker_image_record(ssm, *, prefix: str, engine: str, tag: str) -> dict | None:
-    """读 `worker-image/<engine>/<tag>` 的 JSON 记录 → dict；参数不在 → None。
+def _read_worker_variant_record(ssm, *, prefix: str, engine: str, variant: str) -> dict | None:
+    """读对应关系记录 `worker-variant/<engine>/<variant>` 的 JSON → dict；参数不在 → None。
 
     JSON 畸形（人手改坏参数）翻成 `WorkerVariantError`——不让 `json.JSONDecodeError` 原样抛到入口前端（那条
     错误看不出是哪个 SSM 参数坏了）。
     """
     import json as _json
 
-    path = _names.ssm_path(prefix, _names.worker_image_key(engine, tag))
+    path = _names.ssm_path(prefix, _names.worker_variant_key(engine, variant))
     raw = _ssm_get(ssm, path)
     if raw is None:
         return None
@@ -1967,30 +1965,19 @@ def _read_worker_image_record(ssm, *, prefix: str, engine: str, tag: str) -> dic
     return rec
 
 
-def _variant_miss_hint(*, engine: str, variant: str, tag: str, what: str,
-                       cli_version: str, backend_version: str | None) -> str:
-    """variant 某一环 miss 时的整句提示——**按版本 skew 分叉**（ADR 0038「preflight」条）。
+def _variant_miss_message(*, prefix: str, engine: str, variant: str) -> str:
+    """存在性一项任一环缺失时的整句说明（ADR 0038「运行时与 preflight」节存在性一项；写法见 ADR 0037 决策 7「说明的要点」表
+    「提交：变体缺失」一行）：几种缺失是同一句，点名这条记录的参数路径，给出推送与改用另一个已推送的变体两条出路。
 
-    CLI **旧于**后端（决策 7 里「警告不拦」的那一种判定）时不能引导去 `push-worker`：那会让人推一个**旧版本
-    命名空间**的 tag，推完提交侧还是解析不到当前后端版本的映射、原地绕圈。这种情形一律引导升级 CLI。
-    其余情形（同版本 / 无从比较 / 无戳）引导 push-worker——这是真正缺镜像时的修复动作；并给第二条出路
-    「临时 `--worker-variant base`」（ADR 0038「升级不重置默认指针」的配套：deploy 已把本版本基础镜像同步成 base，
-    等不及部署方推自定义 variant 的人可以先这样运行）。
-    """
-    if _release_cmp(cli_version, backend_version or "") == -1:
-        return (f"引擎 {engine} 的 worker variant {variant!r} 解析失败（{what}）：本机 CLI {cli_version} "
-                f"旧于后端 {backend_version}，该 variant 在旧版本下没有镜像。"
-                f"请先把 CLI 升到后端版本（uv tool upgrade gherkai，或临时 uvx --from 'gherkai=={backend_version}' gherkai …）"
-                f"再提交；不要按旧版本推送镜像，后端不会使用它。")
-    return (f"引擎 {engine} 的 worker variant {variant!r} 解析失败（{what}，镜像标签 {tag}）。"
-            f"请部署方推送该 variant：gherkai deploy push-worker <本地镜像> --engine {engine} --variant {variant}"
-            f"（构建镜像时必须带 --platform linux/amd64）；或临时使用 --worker-variant base 运行"
-            f"（部署方执行过本版本的 gherkai deploy 即有）。")
+    不点名 `base`（没有读它的记录），不按发行版本分叉，不是数据版本不合、末尾不加固定话。"""
+    path = _names.ssm_path(prefix, _names.worker_variant_key(engine, variant))
+    return (f"没有读到变体 {variant} 在 {engine} 上的有效登记（{path}）。"
+            f"请部署方用 gherkai deploy push-worker 推送这个变体，或改用另一个已推送的变体提交。")
 
 
 def resolve_worker_variant(
-    *, prefix: str, variant: str | None, engines: Iterable[str], cli_version: str,
-    backend_version: str | None, region=None, profile=None, ssm=None, ecs=None, ecr=None,
+    *, prefix: str, variant: str | None, engines: Iterable[str],
+    region=None, profile=None, ssm=None, ecs=None, ecr=None,
 ) -> dict[str, WorkerResolution]:
     """把 variant 名解析成**本 run 用到的每个引擎**的 revision ARN（ADR 0038「运行时与 preflight」）。
 
@@ -1998,15 +1985,15 @@ def resolve_worker_variant(
     `worker_task_defs`）；任一环 miss → 抛 `WorkerVariantError`（调用点退出码为 2）、**绝不回落默认/family/模板**。
 
     三环校验，全是存在性与一致性、**不判 steps 内容**（越权替使用方判断，见 ADR 0038 被拒方案）：
-    ① SSM `worker-image/<engine>/<image_tag(cli_version, variant)>` 有映射；② 其 `revision_arn` 经
-    `DescribeTaskDefinition` 仍 `ACTIVE`（退休清理可能已把它注销）；③ 其 `digest` 经 ECR
-    `describe_images` 仍在（有人手工删过镜像 → RunTask 会拖到 Fargate 启动期才报 `manifest unknown`）。
+    ① SSM `worker-variant/<engine>/<variant>` 有对应关系记录；② 其 `revision_arn` 经 `DescribeTaskDefinition` 仍
+    `ACTIVE`（退休清理可能已把它注销）；③ 其 `digest` 经 ECR `describe_images` 仍在（有人手工删过镜像 → RunTask 会拖到
+    Fargate 启动期才报 `manifest unknown`）。任一环缺都是同一句说明（`_variant_miss_message`）。
 
     **只按 `engines` 判**（即本 run 实际用到的引擎），对齐既有 task-def preflight 的判据「不探全注册表——
     没用到的引擎不该拦」：单引擎团队不必为另一个引擎凭空推镜像。
-    `variant=None` → 取部署级默认指针（缺失即抛，提示运行 `gherkai deploy`）。tag 由 `names.image_tag`
-    单点拼（推送方与本函数同一个函数，键不会两边算法不同而对不上）；`cli_version` 取不到（从源码直接运行）时
-    无从拼 tag，也抛——fail-loud 好过静默解析成别的版本。
+    `variant=None` → 取部署级默认指针（缺失即抛，提示运行 `gherkai deploy`）。variant 名经 `names.validate_variant`
+    核过（不合即抛 `ValueError`，与推送方同一处），记录键由 `names.worker_variant_key` 拼；两者都不带发行版本，从源码直接
+    执行、取不到本机发行版本时照常解析（ADR 0038「概念模型」节）。
     **AWS 读失败按以下规则分流；其中 ECS 的「本次未确认可用」不等于确认资源不存在**。算 miss 的：SSM
     `ParameterNotFound`（见 `_ssm_get`）、ECS 描述报 `ClientException` 且本次列举该 family 的 ACTIVE revision 未发现它
     （见 `describe_revision_or_none_if_unlisted`；这个错误码分不出资源不在与其它客户端错误，故只在它出现时列举核对，
@@ -2017,51 +2004,43 @@ def resolve_worker_variant(
     `ecs:ListTaskDefinitions`）的提交者引去重推镜像、原地绕圈。
     句柄可注入（测试/复用同一 session）；未注入则惰性建。
     """
-    if not cli_version:
-        raise WorkerVariantError(
-            "取不到本机 CLI 版本（不是以包形式安装、从源码直接运行），worker 镜像标签含 CLI 版本，无法解析 variant。"
-            "请以包形式安装（uv tool install gherkai 或 uvx）后再提交云端后端。")
     if ssm is None:
         ssm = _make_ssm_client(region=region, profile=profile)
     if variant is None:
         variant = read_worker_default(prefix=prefix, ssm=ssm)
         if variant is None:
             raise _no_default_pointer_error(prefix)
-    tag = _names.image_tag(cli_version, variant)  # 非法 variant 名在此抛 ValueError（校验单点）
+    _names.validate_variant(variant)  # 非法 variant 名在此抛 ValueError（与推送方同一处校验）
     if ecs is None:
         ecs = _make_ecs_client(region=region, profile=profile)
     if ecr is None:
         ecr = _make_ecr_client(region=region, profile=profile)
 
-    def _miss(engine: str, what: str) -> WorkerVariantError:
-        return WorkerVariantError(
-            _variant_miss_hint(engine=engine, variant=variant, tag=tag, what=what,
-                               cli_version=cli_version, backend_version=backend_version),
-            engine=engine, variant=variant)
+    def _miss(engine: str) -> WorkerVariantError:
+        return WorkerVariantError(_variant_miss_message(prefix=prefix, engine=engine, variant=variant),
+                                  engine=engine, variant=variant)
 
     out: dict[str, WorkerResolution] = {}
     for engine in sorted(set(engines)):
-        rec = _read_worker_image_record(ssm, prefix=prefix, engine=engine, tag=tag)
+        rec = _read_worker_variant_record(ssm, prefix=prefix, engine=engine, variant=variant)
         if rec is None:
-            raise _miss(engine, "SSM 里没有这个（引擎，variant）的镜像映射")
+            raise _miss(engine)
         revision_arn, digest = rec["revision_arn"], rec["digest"]
         # 描述返回 ClientException 且本次 ACTIVE 列举未发现它才返回 None（未确认可用），其余读失败原样抛
         td = describe_revision_or_none_if_unlisted(ecs, revision_arn)
         if td is None:
-            raise _miss(engine, f"未能确认 task-def revision {revision_arn} 可用：读取它失败，该 family 当前列出的 "
-                                f"ACTIVE revision 里也没有它，可能已被清理删除，也可能刚注册、尚未出现在查询结果里；"
-                                f"刚推送过的请稍后重新提交")
+            raise _miss(engine)
         if (td.get("taskDefinition", {}).get("status") or "").upper() != "ACTIVE":
-            raise _miss(engine, f"task-def revision {revision_arn} 不是 ACTIVE（已退休/注销，不能再起新 task）")
+            raise _miss(engine)
         repo = _names.ecr_repo_name(prefix, engine)
         try:
             resp = ecr.describe_images(repositoryName=repo, imageIds=[{"imageDigest": digest}])
         except Exception as e:
             if _aws_error_code(e) in ("ImageNotFoundException", "RepositoryNotFoundException"):  # 只有镜像 / 仓库不在算 miss
-                raise _miss(engine, f"ECR 仓库 {repo} 里按 digest {digest} 找不到镜像") from e
+                raise _miss(engine) from e
             raise
         if not resp.get("imageDetails"):
-            raise _miss(engine, f"ECR 仓库 {repo} 里按 digest {digest} 找不到镜像")
+            raise _miss(engine)
         out[engine] = WorkerResolution(engine=engine, variant=variant, revision_arn=revision_arn, digest=digest)
     return out
 

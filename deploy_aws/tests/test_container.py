@@ -191,12 +191,12 @@ def test_login_password_goes_through_stdin_never_argv(tmp_path, monkeypatch):
 
 def test_tag_push_pull_command_shape(tmp_path, monkeypatch):
     fake = _Fake(tmp_path, monkeypatch)
-    fake.engine.tag("acme:login", f"{ECR_REPO}:1.4.0-login")
-    fake.engine.push(f"{ECR_REPO}:1.4.0-login")
+    fake.engine.tag("acme:login", f"{ECR_REPO}:login")
+    fake.engine.push(f"{ECR_REPO}:login")
     fake.engine.pull("ghcr.io/zhiyanliu/gherkai-worker-novaact:1.4.0", platform="linux/amd64")
     assert [c["argv"] for c in fake.calls] == [
-        ["tag", "acme:login", f"{ECR_REPO}:1.4.0-login"],
-        ["push", f"{ECR_REPO}:1.4.0-login"],
+        ["tag", "acme:login", f"{ECR_REPO}:login"],
+        ["push", f"{ECR_REPO}:login"],
         ["pull", "--platform", "linux/amd64", "ghcr.io/zhiyanliu/gherkai-worker-novaact:1.4.0"],
     ]
 
@@ -204,7 +204,7 @@ def test_tag_push_pull_command_shape(tmp_path, monkeypatch):
 def test_push_failure_raises_container_error(tmp_path, monkeypatch):
     fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 1}})
     with pytest.raises(ContainerError, match="失败"):
-        fake.engine.push(f"{ECR_REPO}:1.4.0-login")
+        fake.engine.push(f"{ECR_REPO}:login")
 
 
 def test_probe_reports_missing_binary_without_raising():

@@ -1,7 +1,7 @@
 """worker variant 解析（ADR 0038「运行时与 preflight」）：variant 名 → 各引擎的 task-def revision ARN。
 
 **证据边界（CLAUDE.md「绿≠对」）**：本文件用 moto 验的是**解析逻辑与 miss 分支**——SSM 键怎么拼、三环校验的
-每一环 miss 各自抛什么、提示语按版本 skew 怎么分叉、以及「任何 miss 都不回落」。moto 之外的真实行为不在此列：
+每一环 miss 都抛同一句说明、以及「任何 miss 都不回落」。moto 之外的真实行为不在此列：
 真 `RunTask` 吃显式 revision ARN 起得来、ECR `describe_images` 对真 digest 的行为、push 后 digest 与
 `describe-images` 一致——都要真账号（本机无 AWS 凭证），归 ADR 0038「实测项」。
 """
@@ -14,7 +14,12 @@ import pytest
 from gherkai_runtime import compose, names
 
 _PREFIX = "t-"
-_VERSION = "1.4.0"
+
+
+def _miss(engine: str, variant: str) -> str:
+    """存在性一项任一环缺失时的整句说明（ADR 0037 决策 7「说明的要点」表「提交：变体缺失」一行）：几种缺失是同一句。"""
+    return (f"没有读到变体 {variant} 在 {engine} 上的有效登记（/{_PREFIX}backend/worker-variant/{engine}/{variant}）。"
+            f"请部署方用 gherkai deploy push-worker 推送这个变体，或改用另一个已推送的变体提交。")
 
 
 @pytest.fixture(autouse=True)
@@ -70,19 +75,17 @@ def _push_image(ecr, engine: str, tag: str) -> str:
     return resp["image"]["imageId"]["imageDigest"]
 
 
-def _seed(aws, *, variant: str, engines=("novaact",), version: str = _VERSION,
-          set_default: bool = True) -> dict[str, dict]:
-    """把一个 variant 完整落到 SSM + ECS + ECR（即 push-worker 走完八步后的稳态）。返回各引擎的记录。"""
-    tag = names.image_tag(version, variant)
+def _seed(aws, *, variant: str, engines=("novaact",), set_default: bool = True) -> dict[str, dict]:
+    """把一个 variant 完整落到 SSM + ECS + ECR（即 push-worker 走完八步后的稳态；ECR 里的 tag 即 variant 名）。返回各引擎的记录。"""
     out: dict[str, dict] = {}
     for engine in engines:
-        digest = _push_image(aws["ecr"], engine, tag)
+        digest = _push_image(aws["ecr"], engine, variant)
         revision_arn = _register_revision(aws["ecs"], engine)
         rec = {"template_arn": f"arn:aws:ecs:us-east-1:1:task-definition/tpl-{engine}:1",
                "revision_arn": revision_arn, "digest": digest,
                "pushed_at": "2026-09-08T00:00:00Z"}
         aws["ssm"].put_parameter(
-            Name=names.ssm_path(_PREFIX, names.worker_image_key(engine, tag)),
+            Name=names.ssm_path(_PREFIX, names.worker_variant_key(engine, variant)),
             Value=json.dumps(rec), Type="String", Overwrite=True)
         out[engine] = rec
     if set_default:
@@ -95,8 +98,6 @@ def _resolve(aws, **kw):
     kw.setdefault("prefix", _PREFIX)
     kw.setdefault("variant", None)
     kw.setdefault("engines", ["novaact"])
-    kw.setdefault("cli_version", _VERSION)
-    kw.setdefault("backend_version", _VERSION)
     return compose.resolve_worker_variant(ssm=aws["ssm"], ecs=aws["ecs"], ecr=aws["ecr"], **kw)
 
 
@@ -147,28 +148,25 @@ def test_missing_default_pointer_hints_deploy(aws):
     assert e.value.variant is None and e.value.engine is None  # 还没轮到任何引擎
 
 
-def test_missing_mapping_hints_push_worker_when_same_version(aws):
-    """SSM 无该（引擎，variant）映射 + CLI 与后端同版本 → 引导 push-worker，**不回落默认 variant**。"""
+def test_missing_record_states_the_unregistered_variant_and_two_ways_out(aws):
+    """SSM 无该（引擎，variant）的对应关系记录 → 陈述没有读到有效登记、点名参数路径，给推送与改用另一个已推送的变体两条
+    出路（不点名 `base`，不加数据版本不合的固定话），**不回落默认 variant**。"""
     _seed(aws, variant="base")  # 默认 base 存在
     with pytest.raises(compose.WorkerVariantError) as e:
         _resolve(aws, variant="login")  # login 没推过
-    msg = str(e.value)
-    assert "push-worker" in msg and "--variant login" in msg and "--engine novaact" in msg
-    assert "--platform linux/amd64" in msg  # 顺带把 0033 记的架构坑带出来
+    assert str(e.value) == _miss("novaact", "login")
     assert e.value.engine == "novaact" and e.value.variant == "login"
 
 
-def test_missing_mapping_hints_cli_upgrade_when_cli_older(aws):
-    """CLI **旧于**后端（决策 7「警告不拦」那一种判定）→ 引导升级 CLI，**不**引导去推旧版本 tag 的镜像。
-
-    理由（ADR 0038 preflight 条）：推一个旧版本命名空间的 tag，推完后端还是解析不到，原地绕圈。
-    """
-    _seed(aws, variant="base", version="1.5.0")  # 后端已升到 1.5.0
+def test_resolution_reads_the_record_keyed_by_engine_and_variant_only(aws):
+    """记录键只由（引擎，variant）构成、不带发行版本：别的键下的同名记录（如 1.5 之前按发行版本命名的旧根）不被读取。"""
+    recs = _seed(aws, variant="login", set_default=False)
+    aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, "worker-image/novaact/1.4.9-base"),
+                             Value=json.dumps(recs["novaact"]), Type="String", Overwrite=True)
+    assert _resolve(aws, variant="login")["novaact"].revision_arn == recs["novaact"]["revision_arn"]
     with pytest.raises(compose.WorkerVariantError) as e:
-        _resolve(aws, cli_version="1.4.0", backend_version="1.5.0")
-    msg = str(e.value)
-    assert "升到后端版本" in msg or "upgrade gherkai" in msg
-    assert "push-worker" not in msg
+        _resolve(aws, variant="base")
+    assert str(e.value) == _miss("novaact", "base")
 
 
 def test_inactive_revision_is_a_miss(aws):
@@ -177,7 +175,7 @@ def test_inactive_revision_is_a_miss(aws):
     aws["ecs"].deregister_task_definition(taskDefinition=recs["novaact"]["revision_arn"])
     with pytest.raises(compose.WorkerVariantError) as e:
         _resolve(aws)
-    assert "不是 ACTIVE" in str(e.value)  # 走的是状态判支（Describe 仍成功、只是 status=INACTIVE）
+    assert str(e.value) == _miss("novaact", "base")  # 状态判支（Describe 仍成功、只是 status=INACTIVE）：同一句
 
 
 def test_digest_not_in_ecr_is_a_miss(aws):
@@ -185,39 +183,60 @@ def test_digest_not_in_ecr_is_a_miss(aws):
 
     不拦的后果：RunTask 会拖到 Fargate 启动期才 `manifest unknown`（正是 preflight 存在的理由）。
     """
-    tag = names.image_tag(_VERSION, "base")
     revision_arn = _register_revision(aws["ecs"], "novaact")
     aws["ecr"].create_repository(repositoryName=names.ecr_repo_name(_PREFIX, "novaact"))
     rec = {"template_arn": "arn:tpl", "revision_arn": revision_arn,
            "digest": "sha256:" + "0" * 64, "pushed_at": "2026-09-08T00:00:00Z"}
-    aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.worker_image_key("novaact", tag)),
+    aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.worker_variant_key("novaact", "base")),
                              Value=json.dumps(rec), Type="String", Overwrite=True)
     aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.WORKER_DEFAULT_KEY),
                              Value="base", Type="String", Overwrite=True)
     with pytest.raises(compose.WorkerVariantError) as e:
         _resolve(aws)
-    assert "digest" in str(e.value) and "ECR" in str(e.value)
+    assert str(e.value) == _miss("novaact", "base")
 
 
 def test_deleted_revision_is_a_miss(aws):
     """映射里的 revision 根本不可 Describe（不存在；真实 ECS 对从未注册过的 revision 返回 ClientException，ADR 0038 实测项 11）→ miss。"""
     recs = _seed(aws, variant="base")
     rec = dict(recs["novaact"], revision_arn="arn:aws:ecs:us-east-1:123456789012:task-definition/gone:9")
-    tag = names.image_tag(_VERSION, "base")
-    aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.worker_image_key("novaact", tag)),
+    aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.worker_variant_key("novaact", "base")),
                              Value=json.dumps(rec), Type="String", Overwrite=True)
     with pytest.raises(compose.WorkerVariantError) as e:
         _resolve(aws)
-    assert "未能确认" in str(e.value)
+    assert str(e.value) == _miss("novaact", "base")
 
 
 def test_missing_ecr_repository_is_a_miss(aws):
     """ECR 仓库整个不在（RepositoryNotFoundException）也是「找不到镜像」这一种 miss，重推同名 variant 即恢复。"""
-    recs = _seed(aws, variant="base")
+    _seed(aws, variant="base")
     aws["ecr"].delete_repository(repositoryName=names.ecr_repo_name(_PREFIX, "novaact"), force=True)
     with pytest.raises(compose.WorkerVariantError) as e:
         _resolve(aws)
-    assert "找不到镜像" in str(e.value) and recs["novaact"]["digest"] in str(e.value)
+    assert str(e.value) == _miss("novaact", "base")
+
+
+class _NoImageDetails:
+    """包一个 moto ecr client：`describe_images` 不抛错、返回空的 `imageDetails`，其余方法照常转发。moto 按不存在的 digest
+    查询时抛 `ImageNotFoundException`，走不到这一种缺失。"""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def describe_images(self, **_kw):
+        return {"imageDetails": []}
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def test_empty_image_details_is_a_miss(aws):
+    """ECR 按 digest 查询没有报错、但 `imageDetails` 为空 → 同样是「找不到镜像」这一种 miss、同一句说明，不接纳提交。"""
+    _seed(aws, variant="base")
+    with pytest.raises(compose.WorkerVariantError) as e:
+        compose.resolve_worker_variant(prefix=_PREFIX, variant=None, engines=["novaact"],
+                                       ssm=aws["ssm"], ecs=aws["ecs"], ecr=_NoImageDetails(aws["ecr"]))
+    assert str(e.value) == _miss("novaact", "base")
 
 
 class _Failing:
@@ -254,8 +273,7 @@ def test_access_errors_are_not_misses(aws, client, method, op, code):
     _seed(aws, variant="base")
     clients = {**aws, client: _Failing(aws[client], method, _client_error(code, op))}
     with pytest.raises(ClientError) as e:
-        compose.resolve_worker_variant(prefix=_PREFIX, variant=None, engines=["novaact"], cli_version=_VERSION,
-                                       backend_version=_VERSION, **clients)
+        compose.resolve_worker_variant(prefix=_PREFIX, variant=None, engines=["novaact"], **clients)
     assert not isinstance(e.value, compose.WorkerVariantError)
     assert compose.is_botocore_error(e.value)  # 入口前端靠它归到「凭证 / region / 权限」分支
 
@@ -268,8 +286,7 @@ def test_network_error_on_ecr_is_not_a_miss(aws):
     clients = {**aws, "ecr": _Failing(aws["ecr"], "describe_images",
                                       EndpointConnectionError(endpoint_url="https://api.ecr.us-east-1.amazonaws.com"))}
     with pytest.raises(EndpointConnectionError):
-        compose.resolve_worker_variant(prefix=_PREFIX, variant=None, engines=["novaact"], cli_version=_VERSION,
-                                       backend_version=_VERSION, **clients)
+        compose.resolve_worker_variant(prefix=_PREFIX, variant=None, engines=["novaact"], **clients)
 
 
 class _FailingEcs:
@@ -294,8 +311,8 @@ class _FailingEcs:
 
 
 def _resolve_with_ecs(aws, ecs):
-    return compose.resolve_worker_variant(prefix=_PREFIX, variant=None, engines=["novaact"], cli_version=_VERSION,
-                                          backend_version=_VERSION, ssm=aws["ssm"], ecs=ecs, ecr=aws["ecr"])
+    return compose.resolve_worker_variant(prefix=_PREFIX, variant=None, engines=["novaact"],
+                                          ssm=aws["ssm"], ecs=ecs, ecr=aws["ecr"])
 
 
 def _describe_error(kind: str) -> Exception:
@@ -353,7 +370,7 @@ def test_client_exception_on_a_revision_missing_from_the_active_list_is_a_miss(a
     ecs = _FailingEcs(aws["ecs"], describe_error=_client_error("ClientException", "DescribeTaskDefinition"))
     with pytest.raises(compose.WorkerVariantError) as e:
         _resolve_with_ecs(aws, ecs)
-    assert "未能确认" in str(e.value) and arn in str(e.value)
+    assert str(e.value) == _miss("novaact", "base")
     assert len(ecs.listed) == 1
 
 
@@ -367,7 +384,7 @@ def test_revision_deleted_by_cleanup_is_a_miss(aws):
     aws["ecs"].delete_task_definitions(taskDefinitions=[arn])
     with pytest.raises(compose.WorkerVariantError) as e:
         _resolve(aws)
-    assert "未能确认" in str(e.value) and arn in str(e.value)
+    assert str(e.value) == _miss("novaact", "base")
 
 
 class _PagedListing:
@@ -450,31 +467,40 @@ def test_one_engine_missing_fails_whole_resolution(aws):
     with pytest.raises(compose.WorkerVariantError) as e:
         _resolve(aws, engines=["novaact", "midscene"])
     assert e.value.engine == "midscene"
+    assert str(e.value) == _miss("midscene", "base")
 
 
 def test_malformed_ssm_record_is_named(aws):
     """SSM 值不是合法 JSON（人手改坏）→ 点名是哪个参数坏了，不让 JSONDecodeError 原样抛出。"""
-    tag = names.image_tag(_VERSION, "base")
-    aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.worker_image_key("novaact", tag)),
+    aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.worker_variant_key("novaact", "base")),
                              Value="{不是 JSON", Type="String", Overwrite=True)
     with pytest.raises(compose.WorkerVariantError) as e:
         _resolve(aws, variant="base")
-    assert "worker-image/novaact" in str(e.value)
+    assert "worker-variant/novaact/base" in str(e.value)
 
 
-def test_no_cli_version_fails_loud(aws):
-    """从源码直接运行取不到自身版本 → 抛（镜像 tag 含版本，无从拼）；fail-loud 好过静默解析成别的版本。"""
-    _seed(aws, variant="base")
-    with pytest.raises(compose.WorkerVariantError) as e:
-        _resolve(aws, cli_version="")
-    assert "版本" in str(e.value)
+class _NoReads:
+    """一读即失败的句柄：非法 variant 名要在读任何 AWS 之前拦下。"""
+
+    def __getattr__(self, name):
+        raise AssertionError(f"非法 variant 名不该走到 AWS 读（{name}）")
 
 
-def test_invalid_variant_name_rejected_at_tag_layer(aws):
-    """非法 variant 名在 `names.image_tag` 这唯一校验点抛 ValueError（不等到 AWS 那一层才报错）。"""
-    _seed(aws, variant="base")
+@pytest.mark.parametrize("bad", ["bad/name", "latest", "v" * 129])
+def test_invalid_variant_name_is_rejected_by_the_shared_check_before_any_read(bad):
+    """显式给的非法 variant 名在 `names.validate_variant` 这一处抛 ValueError（与推送方同一处校验），不拼进记录键、不读 AWS。"""
     with pytest.raises(ValueError):
-        _resolve(aws, variant="bad/name")
+        compose.resolve_worker_variant(prefix=_PREFIX, variant=bad, engines=["novaact"],
+                                       ssm=_NoReads(), ecs=_NoReads(), ecr=_NoReads())
+
+
+def test_invalid_default_pointer_is_rejected_by_the_shared_check(aws):
+    """默认指针本身是个非法名（部署侧手工写坏）：同一处校验抛 ValueError，不拿它拼记录键。"""
+    _seed(aws, variant="base")
+    aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.WORKER_DEFAULT_KEY),
+                             Value="latest", Type="String", Overwrite=True)
+    with pytest.raises(ValueError):
+        _resolve(aws)
 
 
 def test_read_worker_default_missing_is_none(aws):

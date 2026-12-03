@@ -53,13 +53,12 @@ from gherkai_runtime.names import (  # noqa: F401
     VPC_KEY,
     WORKER_PROTOCOL_FIELD,
     WORKER_DEFAULT_KEY,
-    WORKER_IMAGE_ROOT_KEY,
+    WORKER_VARIANT_ROOT_KEY,
     container_name,
     default_name,
     device_farm_interactive_endpoint_resource,
     device_farm_session_arn_prefix,
     ecr_repo_name,
-    image_tag,
     job_timeout_schedule_name,
     short_digest,
     prefix_max_len,
@@ -69,8 +68,9 @@ from gherkai_runtime.names import (  # noqa: F401
     task_def_name,
     timeout_scheduler_role_name,
     validate_device_farm_project_arn,
-    worker_image_key,
+    validate_variant,
     worker_template_key,
+    worker_variant_key,
 )
 
 

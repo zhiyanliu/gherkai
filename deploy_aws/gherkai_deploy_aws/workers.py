@@ -6,9 +6,10 @@
 
 ## 概念一句话（细节见 ADR 0038「概念模型」）
 
-一个 **variant** 就是一套具名确定性 step 集、也就是一个定制镜像，落 ECR tag `<CLI 版本>-<variant>`，并对应一个
-task-def **revision**（从 deploy 登记的**模板** revision 复制、镜像栏换成 `repo@sha256:<digest>`）。run 起
-task 时用的是 revision（不可变快照），故重推同名 variant 不会把运行中的 run 换掉镜像。
+一个 **variant** 就是一套具名确定性 step 集、也就是一个定制镜像，ECR 里的 tag 即 variant 名（不带发行版本）。每个
+（引擎，variant）一条对应关系记录 `worker-variant/<engine>/<variant>`，指向一个 task-def **revision**（从 deploy 登记的
+**模板** revision 复制、镜像栏换成 `repo@sha256:<digest>`）。run 起 task 时用的是 revision（不可变快照），故重推同名
+variant 不会把运行中的 run 换掉镜像。
 
 ## 正确性支点（改这个文件前先读）
 
@@ -20,7 +21,7 @@ task 时用的是 revision（不可变快照），故重推同名 variant 不会
 - **`gherkai:retired-at` 表示 revision 从何时起不被任何映射引用，静默期一律从它起算**：替换映射的一步在写映射
   之后现读时钟打，清理 pass 给缺这个 tag 的孤儿补打；仍在映射里的由写映射一方与清理 pass 摘除（ADR 0038「不变量」
   清理 pass 条「候选与静默期起点」「打 tag 与写映射的交错」两段）。时刻一律经注入的时钟函数现读，不用命令开始时的时刻。
-- **删 revision 前**：不在任何版本的 `worker-image/*` 映射里、tag 满 `RETIRE_QUIET_PERIOD`、runs 表索引就绪且引用快照里
+- **删 revision 前**：不在任何对应关系记录（`worker-variant/*`）里、tag 满 `RETIRE_QUIET_PERIOD`、runs 表索引就绪且引用快照里
   没有未到终态的 run 引用它，且注销之前的映射重读与最后核对都通过（`cleanup_pass`）。
   `DeregisterTaskDefinition` 让 revision 再也起不了新 task（且注销后最多 10 分钟才生效），detached run 逐 job
   起 task——删早了剩余 job 全起不来（ADR 0038 被拒方案「重派生/重推后立即删旧 revision」）。
@@ -144,14 +145,13 @@ def _put_ssm(ssm, path: str, value: str) -> None:
 
 @dataclass(frozen=True)
 class ImageMapping:
-    """SSM `worker-image/<engine>/<tag>` 的一条映射（JSON 四键 + 从键名反推的 engine/tag/variant）。
+    """一条对应关系记录 `worker-variant/<engine>/<variant>`（JSON 四键 + 从参数路径反推的 engine/variant）。
 
-    `engine` 是记录的身份位（从参数路径反推）；当前调用方都已自带 engine（`current_version_mappings` 用它做
-    过滤后才构造），故该字段暂无读点、**有意保留**。
+    `engine` 是记录的身份位（从参数路径反推）；当前调用方都已自带 engine（`engine_mappings` 用它做过滤后才构造），
+    故该字段暂无读点、**有意保留**。
     """
 
     engine: str
-    tag: str
     variant: str
     template_arn: str
     revision_arn: str
@@ -159,8 +159,8 @@ class ImageMapping:
     pushed_at: str
 
 
-def _mapping_path(prefix: str, engine: str, tag: str) -> str:
-    return names.ssm_path(prefix, names.worker_image_key(engine, tag))
+def _mapping_path(prefix: str, engine: str, variant: str) -> str:
+    return names.ssm_path(prefix, names.worker_variant_key(engine, variant))
 
 
 def _record_json(*, template_arn: str, revision_arn: str, digest: str, pushed_at: str) -> str:
@@ -169,9 +169,13 @@ def _record_json(*, template_arn: str, revision_arn: str, digest: str, pushed_at
                        "digest": digest, "pushed_at": pushed_at}, ensure_ascii=False)
 
 
-def _parse_mapping(engine: str, tag: str, raw: str, *, version: str) -> ImageMapping | None:
-    """JSON → `ImageMapping`；读不懂/缺键 → None（**不抛**：一条坏参数不该让 list-workers 或清理 pass 全瘫）。"""
+def _parse_mapping(engine: str, variant: str, raw: str) -> ImageMapping | None:
+    """JSON → `ImageMapping`；读不懂/缺键 → None（**不抛**：一条坏参数不该让 list-workers 或清理 pass 全瘫）。
+
+    参数路径末段不是合法的 variant 名（不是推送写下的，如手工建的参数）同样读不懂：列出方与推送方经同一处校验
+    （`names.validate_variant`），列不出、也不改写它。"""
     try:
+        names.validate_variant(variant)
         data = json.loads(raw)
     except ValueError:
         return None
@@ -181,25 +185,25 @@ def _parse_mapping(engine: str, tag: str, raw: str, *, version: str) -> ImageMap
     if missing:
         return None
     return ImageMapping(
-        engine=engine, tag=tag, variant=_variant_of(tag, version) or tag,
+        engine=engine, variant=variant,
         template_arn=data["template_arn"], revision_arn=data["revision_arn"],
         digest=data["digest"], pushed_at=str(data.get("pushed_at") or ""),
     )
 
 
-def read_mapping(ssm, *, prefix: str, engine: str, tag: str, version: str) -> ImageMapping | None:
-    """点读一条映射（缺失或读不懂 → None）。"""
-    raw = _read_ssm(ssm, _mapping_path(prefix, engine, tag))
-    return _parse_mapping(engine, tag, raw, version=version) if raw else None
+def read_mapping(ssm, *, prefix: str, engine: str, variant: str) -> ImageMapping | None:
+    """点读一条对应关系记录（缺失或读不懂 → None）。"""
+    raw = _read_ssm(ssm, _mapping_path(prefix, engine, variant))
+    return _parse_mapping(engine, variant, raw) if raw else None
 
 
-def _iter_image_params(ssm, prefix: str):
-    """枚举 `worker-image/*` 全部参数（**含所有版本、所有引擎**）→ `(engine, tag, value)`。
+def _iter_variant_params(ssm, prefix: str):
+    """枚举 `worker-variant/*` 全部参数（**所有引擎、所有 variant**）→ `(engine, variant, value)`。
 
     `GetParametersByPath(Recursive=True)` 单页最多 10 条、**必须翻页**（ADR 0038「SSM 参数与命名真源」末句）；
     漏翻页的后果是清理 pass 把翻到第二页的 variant 判成孤儿、静默删掉别人在用的 revision。
     """
-    root = names.ssm_path(prefix, names.WORKER_IMAGE_ROOT_KEY)
+    root = names.ssm_path(prefix, names.WORKER_VARIANT_ROOT_KEY)
     token = None
     while True:
         kwargs = {"Path": root, "Recursive": True}
@@ -207,43 +211,27 @@ def _iter_image_params(ssm, prefix: str):
             kwargs["NextToken"] = token
         resp = ssm.get_parameters_by_path(**kwargs)
         for param in resp.get("Parameters") or []:
-            rest = param["Name"][len(root):].strip("/")     # `<engine>/<tag>`
-            engine, _, tag = rest.partition("/")
-            if engine and tag:
-                yield engine, tag, param.get("Value") or ""
+            rest = param["Name"][len(root):].strip("/")     # `<engine>/<variant>`
+            engine, _, variant = rest.partition("/")
+            if engine and variant:
+                yield engine, variant, param.get("Value") or ""
         token = resp.get("NextToken")
         if not token:
             return
 
 
-def _version_tag_prefix(version: str) -> str:
-    """当前版本的 tag 前缀 `<归一化版本>-`。
+def engine_mappings(params, *, engine: str) -> list[ImageMapping]:
+    """某引擎的全部对应关系记录（按 variant 名排序；读不懂的按 `_parse_mapping` 的口径丢掉、不抛）。
 
-    **由 `names.image_tag` 反推、不复刻它的归一化规则**（拿哨兵 variant 拼出 tag 再去掉尾巴）——tag 命名是
-    单一真源、同时是单一校验点（ADR 0038「tag 命名」），第二份归一化实现就是第二个真源。
-    """
-    sentinel = "x"
-    return names.image_tag(version, sentinel)[: -len(sentinel)]
-
-
-def _variant_of(tag: str, version: str) -> str | None:
-    """`<归一化版本>-<variant>` → variant；不属于本版本 → None（variant 名本身可含 `-`，故按前缀切、不按最后一个 `-`）。"""
-    head = _version_tag_prefix(version)
-    return tag[len(head):] if tag.startswith(head) and len(tag) > len(head) else None
-
-
-def current_version_mappings(params, *, engine: str, version: str) -> list[ImageMapping]:
-    """某引擎**当前版本**的全部 variant 映射（按 variant 名排序）。旧版本的留作历史、不参与当前版本解析。
-
-    **吃一次枚举好的 `(engine, tag, value)` 序列**（`list(_iter_image_params(ssm, prefix))`）、自己不枚举：枚举与
-    筛选分开，是为让**一次** `_iter_image_params`（要翻页、且跨全部版本全部引擎）喂多个引擎的筛选——逐引擎各走
-    一遍全量枚举会把 `GetParametersByPath` 的翻页次数乘上引擎数。读不懂的映射按 `_parse_mapping` 的口径丢掉、不抛。
+    **吃一次枚举好的 `(engine, variant, value)` 序列**（`list(_iter_variant_params(ssm, prefix))`）、自己不枚举：枚举与
+    筛选分开，是为让**一次** `_iter_variant_params`（要翻页、且跨全部引擎）喂多个引擎的筛选——逐引擎各走一遍全量枚举会
+    把 `GetParametersByPath` 的翻页次数乘上引擎数。
     """
     out: list[ImageMapping] = []
-    for eng, tag, raw in params:
-        if eng != engine or _variant_of(tag, version) is None:
+    for eng, variant, raw in params:
+        if eng != engine:
             continue
-        mapping = _parse_mapping(eng, tag, raw, version=version)
+        mapping = _parse_mapping(eng, variant, raw)
         if mapping is not None:
             out.append(mapping)
     return sorted(out, key=lambda m: m.variant)
@@ -517,8 +505,8 @@ def _live_reference_snapshot(ddb, table: str) -> set[str]:
 
 
 def _mapped_arns(ssm, prefix: str) -> set[str]:
-    """全部版本、全部引擎的 `worker-image/*` 映射所引用的 revision ARN 集合（枚举失败原样抛出）。"""
-    return {a for _e, _t, raw in _iter_image_params(ssm, prefix) for a in _mapped_arn(raw)}
+    """全部引擎的全部对应关系记录（`worker-variant/*`）所引用的 revision ARN 集合（枚举失败原样抛出）。"""
+    return {a for _e, _v, raw in _iter_variant_params(ssm, prefix) for a in _mapped_arn(raw)}
 
 
 def _skip_reclaim_warning(reason: str) -> str:
@@ -538,7 +526,7 @@ def cleanup_pass(*, prefix: str, engines, ssm, ecs, ddb, clock=None, out=print) 
     """回收不被任何映射引用的 revision（**机会式**：`push-worker` 末步与 `gherkai deploy` 第四步末各执行一次）。
 
     次序按 ADR 0038「不变量」清理 pass 条的「候选与静默期起点」与「引用检查」两段：
-    1. 读映射之前记下时刻 t1，读全部版本的映射；读不全即整趟放弃（见下）。
+    1. 读映射之前记下时刻 t1，读全部对应关系记录；读不全即整趟放弃（见下）。
     2. 逐引擎列 family，对每个带血缘 tags 的 ACTIVE revision 分类：在任一映射里的不是候选，带着 `gherkai:retired-at`
        就摘掉；不在映射里、还没有这个 tag 的，`registeredAt` 早于 t1 才补打（值在紧邻请求之前现读）、本趟留下，
        取不到或不早于 t1 的本趟不打；tag 满 `RETIRE_QUIET_PERIOD` 的是成熟候选，未满的留下。
@@ -579,7 +567,7 @@ def cleanup_pass(*, prefix: str, engines, ssm, ecs, ddb, clock=None, out=print) 
             raw = rev.tags.get(names.TAG_RETIRED_AT)
             if rev.arn in mapped:
                 if raw is not None:
-                    # 仍在映射里却带着 tag：交错或早先版本留下的共用，一律摘掉（失败留到下一趟）
+                    # 仍在映射里却带着 tag：交错留下的，一律摘掉（失败留到下一趟）
                     _try_untag(ecs, rev.arn)
                 continue
             retired_at = _parse_ts(raw)
@@ -677,8 +665,8 @@ def _final_check(ecs, cand: _Mature, *, out) -> str | None:
     """注销之前的最后核对（ADR 0038「不变量」清理 pass 条「引用检查」段⑤）：再读一次，`gherkai:retired-at` 与判定成熟时
     逐字相同、且仍为 ACTIVE 才返回 None（放行注销）；否则打印一行警告、返回写进 `kept` 的原因。
 
-    它只看得到核对时刻已可见的改动：替换的一步给共用 revision 写入新时刻、或补打的一趟摘掉自己的 tag，在核对之前可见时
-    这一趟不注销；核对之后的改动不在它能识别的范围内（残余风险的总括）。
+    它只看得到核对时刻已可见的改动：替换的一步给一个仍带着早先 `gherkai:retired-at` 的 revision 写入新时刻、或补打的一趟
+    摘掉自己的 tag，在核对之前可见时这一趟不注销；核对之后的改动不在它能识别的范围内（残余风险的总括）。
     """
     short = _short_arn(cand.arn)
     try:
@@ -750,14 +738,13 @@ class PushOutcome:
     """一次「推一个引擎的一个 variant」的结果（deploy 的基础镜像同步复用同一条路径、同一个结果类型）。
 
     **不带 `template_arn`**（同 `gherkai_runtime.compose.WorkerResolution` 的取舍）：消费侧无人读，
-    「从哪个模板派生」由 `gherkai deploy list-workers` 从 SSM/血缘 tags 直读展示。
+    「从哪个模板派生」由 `gherkai deploy list-workers` 从 SSM/血缘 tags 直读展示。也不另带 ECR tag：tag 即 `variant`。
     `engine` 是本条结果的引擎身份位（`sync_base` / `rederive_variants` 返回的是跨引擎平铺 list，靠它区分归属）；
     当前 `push_worker` 的成功输出用的是自己的局部 engine，故该字段暂无读点、**有意保留**。
     """
 
     engine: str
     variant: str
-    tag: str
     digest: str
     revision_arn: str
 
@@ -813,11 +800,12 @@ def _template_arn(aws: Aws, *, prefix: str, engine: str) -> str:
 
 def _push_one(image: str, *, engine: str, variant: str, prefix: str, version: str,
               container, aws: Aws, clock, out) -> PushOutcome:
-    """ADR 0038「push-worker 流程」步 2-8 的实现（步 1 的版本 skew 前置在 `push_worker` 里；deploy 的基础镜像同步
-    与重派生共用本函数 / `_register_revision`，故这里**不做**任何 skew 判断）。"""
+    """ADR 0038「push-worker 流程」步 2-8 的实现（步 1 的 variant 名校验与版本 skew 前置在 `push_worker` 开头；deploy 的
+    基础镜像同步与重派生共用本函数 / `_register_revision`，故这里**不做**任何 skew 判断）。下面的校验对 push-worker 是
+    重复的一次，基础镜像同步直接进入本函数，tag 也取它的返回值。"""
     try:
-        tag = names.image_tag(version, variant)
-    except ValueError as exc:  # variant 名或拼出的 tag 不合 docker/ECR 字符集
+        tag = names.validate_variant(variant)  # ECR 里的 tag 即 variant 名
+    except ValueError as exc:  # variant 名不合 docker/ECR 的 tag 字符集与长度，或是保留名
         raise WorkerCommandError(str(exc)) from exc
     repo = names.ecr_repo_name(prefix, engine)
     template_arn = _template_arn(aws, prefix=prefix, engine=engine)
@@ -864,7 +852,7 @@ def _push_one(image: str, *, engine: str, variant: str, prefix: str, version: st
 
     # 步 5：查重。只在（模板 ARN、digest）二元组一致**且**映射所指的 revision 仍为 ACTIVE 时跳过注册；其余一律新注册，
     # 不从 family 里复用未被映射的 revision（ADR 0038 步 5 与被拒方案「孤儿复用」）
-    mapping = read_mapping(aws.ssm, prefix=prefix, engine=engine, tag=tag, version=version)
+    mapping = read_mapping(aws.ssm, prefix=prefix, engine=engine, variant=variant)
     # 映射所指的 revision 是否仍为 ACTIVE：既是跳过的条件之一，也决定新注册之后要不要给它打 tag——未确认仍为 ACTIVE
     # 的不打（ADR 0038「不变量」清理 pass 条「注册与回收的竞争」段其三），二元组不一致的分支同样如此
     old_active = mapping is not None and _is_active(aws.ecs, mapping.revision_arn)
@@ -873,7 +861,7 @@ def _push_one(image: str, *, engine: str, variant: str, prefix: str, version: st
             # 跳过分支不经过步 7：此前某次交错留下的 tag 在这里就摘，不等到命令末尾的清理
             _clear_retired_at_after_mapping(aws.ecs, mapping.revision_arn, out=out)
             out(f"{engine}/{variant}：映射已指向用当前模板与本 digest 注册的 {_short_arn(mapping.revision_arn)}，跳过注册")
-            return PushOutcome(engine=engine, variant=variant, tag=tag, digest=digest,
+            return PushOutcome(engine=engine, variant=variant, digest=digest,
                                revision_arn=mapping.revision_arn)
         out(f"{engine}/{variant}：未能确认映射所指的 {_short_arn(mapping.revision_arn)} 仍可用"
             f"（可能已注销或已删除），重新注册一个")
@@ -882,16 +870,16 @@ def _push_one(image: str, *, engine: str, variant: str, prefix: str, version: st
     revision_arn = _register_unretired(aws.ecs, template_arn=template_arn, engine=engine,
                                        image_ref=f"{repo_uri}@{digest}", digest=digest,
                                        variant=variant, version=version)
-    _write_mapping_and_retire(aws, prefix=prefix, engine=engine, tag=tag, template_arn=template_arn,
+    _write_mapping_and_retire(aws, prefix=prefix, engine=engine, variant=variant, template_arn=template_arn,
                               revision_arn=revision_arn, digest=digest, pushed_at=clock().isoformat(),
                               replaced=mapping.revision_arn if old_active else None,
                               clock=clock, out=out)
-    return PushOutcome(engine=engine, variant=variant, tag=tag, digest=digest,
+    return PushOutcome(engine=engine, variant=variant, digest=digest,
                        revision_arn=revision_arn)
 
 
-def _write_mapping_and_retire(aws: Aws, *, prefix: str, engine: str, tag: str, template_arn: str, revision_arn: str,
-                              digest: str, pushed_at: str, replaced: str | None, clock, out) -> None:
+def _write_mapping_and_retire(aws: Aws, *, prefix: str, engine: str, variant: str, template_arn: str,
+                              revision_arn: str, digest: str, pushed_at: str, replaced: str | None, clock, out) -> None:
     """步 7 与步 8（push-worker 与重派生共用）：写映射 → 立即摘除写进映射的 revision 上的 `gherkai:retired-at` →
     给被替换的旧 revision 打 tag。
 
@@ -899,7 +887,7 @@ def _write_mapping_and_retire(aws: Aws, *, prefix: str, engine: str, tag: str, t
     ADR 0038「不变量」清理 pass 条「注册与回收的竞争」段其三）。打 tag 的时刻在写映射成功之后、紧邻请求之前现读，
     于是不早于旧 revision 离开这条映射（同条「时钟（实装要求）」段）。
     """
-    _put_ssm(aws.ssm, _mapping_path(prefix, engine, tag),
+    _put_ssm(aws.ssm, _mapping_path(prefix, engine, variant),
              _record_json(template_arn=template_arn, revision_arn=revision_arn, digest=digest, pushed_at=pushed_at))
     _clear_retired_at_after_mapping(aws.ecs, revision_arn, out=out)
     if replaced and replaced != revision_arn:
@@ -916,6 +904,13 @@ def push_worker(image: str, *, engine: str, variant: str, set_default: bool = Fa
     """
     from gherkai_runtime import compose
 
+    # variant 名是不读 AWS 的入参校验，排在建 client、读后端与容器引擎探活之前（ADR 0037 决策 7「次序」，ADR 0038
+    # 「push-worker 流程」步 1 的解析目标）：名字本身不合法时，不先把部署方引去升级后端、修凭证或装容器引擎
+    try:
+        names.validate_variant(variant)
+    except ValueError as exc:
+        out(str(exc))
+        return EXIT_PRECONDITION
     if aws is None:
         aws = _connect(region=region, profile=profile, out=out)
         if aws is None:
@@ -936,8 +931,7 @@ def push_worker(image: str, *, engine: str, variant: str, set_default: bool = Fa
         result = _push_one(image, engine=engine, variant=variant, prefix=prefix, version=str(cli_version),
                            container=container, aws=aws, clock=clock, out=out)
         if set_default:
-            _set_default(aws, prefix=prefix, variant=variant, version=str(cli_version),
-                         engine=engine, out=out)
+            _set_default(aws, prefix=prefix, variant=variant, engine=engine, out=out)
     except (WorkerCommandError, ContainerError) as exc:
         out(str(exc))
         return EXIT_PRECONDITION
@@ -950,7 +944,7 @@ def push_worker(image: str, *, engine: str, variant: str, set_default: bool = Fa
     cleanup_pass(prefix=prefix, engines=names.ENGINES, ssm=aws.ssm, ecs=aws.ecs, ddb=aws.ddb,
                  clock=clock, out=out)
     out(f"\n✓ {engine} / variant {result.variant}\n"
-        f"  tag       {result.tag}\n"
+        f"  tag       {result.variant}\n"
         f"  digest    {result.digest}\n"
         f"  revision  {result.revision_arn}\n"
         f"提交时用 --worker-variant {result.variant}")
@@ -984,22 +978,23 @@ def _skew_gate(compose, *, prefix: str, cli_version: str | None, ssm, out) -> in
     return EXIT_PRECONDITION
 
 
-def _set_default(aws: Aws, *, prefix: str, variant: str, version: str, engine: str, out) -> None:
-    """`--set-default`：写默认指针 + **该 variant 在其它引擎尚无镜像时警告不拦**（ADR 0038 步 7）。
+def _set_default(aws: Aws, *, prefix: str, variant: str, engine: str, out) -> None:
+    """`--set-default`：写默认指针 + **没有读到该 variant 在其它引擎上的有效登记时警告不拦**（ADR 0038 步 7）。
 
     不硬要求每个引擎都有（被拒方案「`--set-default` 硬要求 variant 在每个引擎都存在」）：与 preflight
     「按本 run 用到的引擎判」同一判据，单引擎团队不该被逼着凭空推另一个引擎的镜像。
+    有效登记只看对应关系记录本身：记录在、读得懂（`read_mapping`），不另核 revision 与 ECR 镜像。警告只陈述读到的、
+    不预告提交时的结果，那几项由提交时的存在性核对判（ADR 0038「运行时与 preflight」节）。
     """
     _put_ssm(aws.ssm, names.ssm_path(prefix, names.WORKER_DEFAULT_KEY), variant)
     out(f"默认指针已设为 {variant}（提交时不给 --worker-variant 即用它）")
-    tag = names.image_tag(version, variant)
     for other in names.ENGINES:
         if other == engine:
             continue
-        if read_mapping(aws.ssm, prefix=prefix, engine=other, tag=tag, version=version) is None:
-            out(f"警告：variant `{variant}` 在 {other} 尚无镜像（tag {tag}），用到该引擎的 run 会在提交前检查被拦。"
-                f"\n     需要就为 {other} 也推一份：gherkai deploy push-worker <镜像> --engine {other} "
-                f"--variant {variant}")
+        if read_mapping(aws.ssm, prefix=prefix, engine=other, variant=variant) is None:
+            out(f"警告：没有读到 variant `{variant}` 在 {other} 上的有效登记。"
+                f"\n     要在 {other} 上使用这个 variant，用 gherkai deploy push-worker <镜像> --engine {other} "
+                f"--variant {variant} 推送。")
 
 
 # ---------------------------------------------------------------------------
@@ -1007,7 +1002,7 @@ def _set_default(aws: Aws, *, prefix: str, variant: str, version: str, engine: s
 # ---------------------------------------------------------------------------
 
 def sync_base(*, prefix: str, engines, version: str, container, aws: Aws, clock, out) -> list[PushOutcome]:
-    """第 2 步：从 GHCR 拉当前版本基础镜像、走 push-worker 同一条内部路径推成 `<版本>-base`。
+    """第 2 步：从 GHCR 拉当前版本基础镜像、走 push-worker 同一条内部路径推成 variant `base`（ECR 里的 tag 即 `base`）。
 
     **非纯发行版（`.dev`/`.post`/本地段）没有 GHCR 基础镜像**——那些版本由 tag 之后的 commit 派生、不可能发布
     （ADR 0037 决策 2b），拉必然失败。此时打一条明确警告、**跳过本步继续第 3/4 步**：contributor 在自己的 dev
@@ -1061,15 +1056,15 @@ def rederive_variants(*, prefix: str, engines, version: str, aws: Aws, clock, ou
     `pushed_at` **保留原值**：它记的是镜像推上去的时刻，重派生没碰镜像。
     """
     results: list[PushOutcome] = []
-    # 全部版本的映射只枚举一次（要翻页），各引擎的筛选共用：每个引擎只改自己那些映射参数，故这份快照与
-    # 逐引擎重读等价。
-    params = list(_iter_image_params(aws.ssm, prefix))
+    # 全部对应关系记录只枚举一次（要翻页），各引擎的筛选共用：每个引擎只改自己那些记录，故这份快照与逐引擎重读等价。
+    # 遍历的是这个引擎的全部记录，不按发行版本筛（ADR 0038「`gherkai deploy` 的 worker 镜像四步」第 4 步）。
+    params = list(_iter_variant_params(aws.ssm, prefix))
     for engine in engines:
         template_arn = _template_arn(aws, prefix=prefix, engine=engine)
         # repo URI 只依赖（模板，引擎），故**每引擎至多算一次**、到第一个需要注册的 variant 才算：放进循环会让
         # 待重派生的每个 variant 多打一次模板 describe，整个引擎无事可做时连这一次也不打。
         repo_uri: str | None = None
-        for mapping in current_version_mappings(params, engine=engine, version=version):
+        for mapping in engine_mappings(params, engine=engine):
             # 同 push-worker 步 5：既是跳过的条件之一，也决定替换之后要不要给旧 revision 打 tag（未确认仍为 ACTIVE 的不打）
             old_active = _is_active(aws.ecs, mapping.revision_arn)
             if mapping.template_arn == template_arn and old_active:
@@ -1080,7 +1075,7 @@ def rederive_variants(*, prefix: str, engines, version: str, aws: Aws, clock, ou
             new_arn = _register_unretired(aws.ecs, template_arn=template_arn, engine=engine,
                                           image_ref=f"{repo_uri}@{mapping.digest}", digest=mapping.digest,
                                           variant=mapping.variant, version=version)
-            _write_mapping_and_retire(aws, prefix=prefix, engine=engine, tag=mapping.tag, template_arn=template_arn,
+            _write_mapping_and_retire(aws, prefix=prefix, engine=engine, variant=mapping.variant, template_arn=template_arn,
                                       revision_arn=new_arn, digest=mapping.digest, pushed_at=mapping.pushed_at,
                                       replaced=mapping.revision_arn if old_active else None, clock=clock, out=out)
             if old_active:
@@ -1091,7 +1086,7 @@ def rederive_variants(*, prefix: str, engines, version: str, aws: Aws, clock, ou
                     f"（可能已注销或已删除），已按记录的镜像重新注册为 {_short_arn(new_arn)}")
             else:
                 out(f"{engine}/{mapping.variant} 的 worker 运行配置已按本次部署更新为 {_short_arn(new_arn)}")
-            results.append(PushOutcome(engine=engine, variant=mapping.variant, tag=mapping.tag,
+            results.append(PushOutcome(engine=engine, variant=mapping.variant,
                                        digest=mapping.digest, revision_arn=new_arn))
     if not results:
         out("各 variant 的 worker 运行配置已是最新，无需更新")
@@ -1163,10 +1158,10 @@ def run_deploy_steps(*, prefix: str, version: str, container, engines=None, regi
 
 def list_workers(*, prefix: str, cli_version: str | None, engines=None, region=None, profile=None,
                  aws: Aws | None = None, out=print, err=None, as_json: bool = False) -> int:
-    """按引擎列**当前版本**的 variant（tag / digest / 推送时间 / revision）+ 默认指针 + 待清理与孤儿。
+    """按引擎列全部 variant（tag 即 variant 名 / digest / 推送时间 / revision）+ 默认指针 + 待清理与孤儿。
 
-    「当前版本」指运行这条命令的 CLI 自身版本（与 push-worker 打 tag 用的同一个）——故本命令同样过 skew 前置：
-    版本对不上时列出来的是另一个命名空间的东西，比不列更误导。
+    列出的是每个引擎的全部对应关系记录，不按发行版本筛（ADR 0038「命令族」节 list-workers 条）；读不懂的记录不列。
+    开头与 push-worker 过同一道前置（`_skew_gate`）。
     """
     from gherkai_runtime import compose
 
@@ -1184,17 +1179,17 @@ def list_workers(*, prefix: str, cli_version: str | None, engines=None, region=N
     version = str(cli_version)
     try:
         default = read_default_variant(aws.ssm, prefix)
-        # 全部版本的映射只枚举一次（GetParametersByPath 每页 10 条要翻页）：孤儿对账用的 `mapped` 与
-        # 各引擎的当前版本筛选共用这一份物化结果——同 cleanup_pass 的做法（枚举一次、逐引擎对账）
-        params = list(_iter_image_params(aws.ssm, prefix))
-        mapped = {a for _e, _t, raw in params for a in _mapped_arn(raw)}
+        # 全部对应关系记录只枚举一次（GetParametersByPath 每页 10 条要翻页）：孤儿对账用的 `mapped` 与
+        # 各引擎的筛选共用这一份物化结果——同 cleanup_pass 的做法（枚举一次、逐引擎对账）
+        params = list(_iter_variant_params(aws.ssm, prefix))
+        mapped = {a for _e, _v, raw in params for a in _mapped_arn(raw)}
         doc: dict = {"prefix": prefix, "version": version, "default_variant": default, "engines": {}}
         for engine in engines:
             family = names.task_def_name(prefix, engine)
-            mappings = current_version_mappings(params, engine=engine, version=version)
+            mappings = engine_mappings(params, engine=engine)
             doc["engines"][engine] = {
                 "family": family, "ecr_repo": names.ecr_repo_name(prefix, engine),
-                "variants": [{"variant": m.variant, "tag": m.tag, "digest": m.digest, "pushed_at": m.pushed_at,
+                "variants": [{"variant": m.variant, "tag": m.variant, "digest": m.digest, "pushed_at": m.pushed_at,
                               "revision_arn": m.revision_arn, "template_arn": m.template_arn} for m in mappings],
                 "pending_cleanup": _pending_cleanup(aws, family=family, mapped=mapped),
             }
@@ -1210,7 +1205,7 @@ def list_workers(*, prefix: str, cli_version: str | None, engines=None, region=N
         out(f"\n== {engine}（family {info['family']}，ECR repo {info['ecr_repo']}）==")
         variants = info["variants"]
         if not variants:
-            out("  （本版本还没有任何 variant——`gherkai deploy` 会同步基础镜像，或 push-worker 推一个）")
+            out("  （还没有任何 variant——`gherkai deploy` 会同步基础镜像，或 push-worker 推一个）")
         else:
             rows = [[v["variant"] + (" *" if v["variant"] == default else ""), v["tag"],
                      names.short_digest(v["digest"]), _pushed_at_human(v["pushed_at"]), _short_arn(v["revision_arn"])]
@@ -1222,14 +1217,14 @@ def list_workers(*, prefix: str, cli_version: str | None, engines=None, region=N
                 out(f"  待清理 {_short_arn(item['revision_arn'])}  已退休 {item['retired_at']}"
                     f"（variant {item['variant']}）")
             else:
-                out(f"  待清理 {_short_arn(item['revision_arn'])}  孤儿：无任何版本的映射引用"
+                out(f"  待清理 {_short_arn(item['revision_arn'])}  孤儿：没有任何对应关系记录引用"
                     f"（variant {item['variant']}，注册于 {item['registered_at'] or '?'}）")
     return EXIT_OK
 
 
 def _pending_cleanup(aws: Aws, *, family: str, mapped: set) -> list[dict]:
-    """待清理条目：带血缘 tags、不在任何版本的映射里的 ACTIVE revision，判据与清理 pass 的候选判据是同一份
-    （`mapped` 是全部版本映射引用的 revision ARN 集合，调用方算一次）。列出来才可解释「为什么 family 里 revision
+    """待清理条目：带血缘 tags、不在任何对应关系记录里的 ACTIVE revision，判据与清理 pass 的候选判据是同一份
+    （`mapped` 是全部对应关系记录引用的 revision ARN 集合，调用方算一次）。列出来才可解释「为什么 family 里 revision
     比 variant 多」。机读行 {revision_arn, reason: retired|orphan, variant, retired_at, registered_at}；文本渲染在 list_workers。
 
     `reason` 是 retired / orphan 闭集（ADR 0038「命令族」节 list-workers 条）：带 `gherkai:retired-at` 的为 retired，

@@ -91,8 +91,8 @@
 - `devicefarm.py` —— 部署与诊断用的 Device Farm 客户端（ADR 0051 决策 10「调用归属」「项目」、决策 6）：`project_name`（项目名 `{prefix}devices`）/ `read_project_arn`（从后端区域的 SSM 读项目 ARN，ssm client 由调用方注入）/ `resolve_or_create_project`（供 `deploy` 在 cdk 之前找回或建立项目；记录的项目已不存在时经 `warn` 回调立即发出警告）/ `verify_project`（供 `diff` 用 GetProject 只读核对 SSM 记录的项目：存在为 True，NotFound 为 False，不按名称列举、不建立）/ `list_open_sessions`（供 `doctor` 列出未到 COMPLETED 的会话）/ `is_access_denied`（provider 判定读 SSM 失败是否为无权限，与本模块共用一份错误码集合）；无权限归为 `DeviceFarmAccessDenied`（记录的项目已不存在而找回或新建又被拒时带 `stored_project_missing`）、同名项目多于一个归为 `AmbiguousProject`，其余 botocore 异常原样抛出。Python 侧唯一构造 devicefarm 客户端的地方，区域恒为 `names.DEVICE_FARM_REGION`（构造点、区域与延迟导入的护栏在 `tests/test_devicefarm_client_placement.py`）；不创建、不停止会话（护栏在 `tests/test_devicefarm.py`）
 - `app_upload.py` —— 安装包上传到 S3 应用前缀（ADR 0051 决策 9）：按内容哈希定键、managed 桶打标签与按保留承诺同键刷新、本机应用桶只做存在性复用；s3 client 由调用方注入
 - `names.py` —— 资源命名真源（零依赖；`deploy_aws/gherkai_deploy_aws/names.py` 直接 re-export 后再加 provider 特有常量，
-  避免复刻）：资源名（含 Device Farm 项目名与固定区域 `DEVICE_FARM_REGION`）/ SSM 路径 / Device Farm 项目 ARN 校验与会话 ARN 前缀、交互端点资源的推导（task role 授权用）/ 安装包在产物桶里的键前缀、标签与过期和保留天数（`APP_OBJECT_*`，IaC 与上传侧共用）/ 引擎产物子目录名 `ARTIFACT_SUBDIR` / ECR repo 名 / 血缘 tag 键 / worker 镜像 tag（`image_tag` 是 PEP 440 → docker tag 字符集的
-  **唯一归一化与校验点**，ADR 0038）
+  避免复刻）：资源名（含 Device Farm 项目名与固定区域 `DEVICE_FARM_REGION`）/ SSM 路径 / Device Farm 项目 ARN 校验与会话 ARN 前缀、交互端点资源的推导（task role 授权用）/ 安装包在产物桶里的键前缀、标签与过期和保留天数（`APP_OBJECT_*`，IaC 与上传侧共用）/ 引擎产物子目录名 `ARTIFACT_SUBDIR` / ECR repo 名 / 血缘 tag 键 / worker 镜像 variant 名与对应关系记录的键（`validate_variant`
+  是 variant 名的**唯一校验点**，variant 名就是 ECR 里的 tag，不带发行版本；`worker_variant_key` 拼 `worker-variant/<engine>/<variant>`，ADR 0038）
 - `tunnel.py` —— 隧道 provider（ADR 0035；鉴权按 ADR 0051 决策 13）：`TunnelProvider` 两个入口，前置检查 `check_prerequisites`（真正导入一次
   SDK、查环境变量 `NGROK_AUTHTOKEN`）与起隧道 `start(local_origin, *, closes_at, timeout_s)`。`NgrokTunnel` 经 ngrok 官方 Python SDK 在宿主进程里
   建会话（不启动 ngrok 可执行文件，隧道事实里没有进程号）：每个 run 生成访问令牌与会话 cookie 值、渲染五条规则的流量策略（最前面一条在到点
@@ -150,7 +150,7 @@ worker 定位链第四级（`uvx`）与 fd 传递的相互作用是实际运行�
 - [0035](../docs/adr/0035-local-app-testing-via-tunnel.md) 隧道暴露本机应用（`tunnel` / `tunnel_host` / `handoff`）
 - [0036](../docs/adr/0036-deterministic-capability-discovery.md) 确定性能力自述
 - [0037](../docs/adr/0037-distribution-and-packaging.md) 分发与打包（三名分离、worker 定位链、版本 skew）
-- [0038](../docs/adr/0038-worker-image-delivery.md) worker 镜像交付（variant → 显式 revision、镜像 tag 归一化）
+- [0038](../docs/adr/0038-worker-image-delivery.md) worker 镜像交付（variant → 显式 revision、variant 名校验）
 - [0047](../docs/adr/0047-cli-human-readable-tables-with-rich.md) 人读输出的表格、树与状态颜色（`textui`）
 - [0049](../docs/adr/0049-worker-capabilities-targets-keys.md) 能力自述的测试目标键（`compose` 的 targets 契约校验与交集）
 - [0051](../docs/adr/0051-device-session-lifecycle-and-app-distribution.md) 远程访问会话的生命周期与应用分发（`app_upload` 的应用前缀与保留承诺、`devicefarm` 的项目找回与会话列举）

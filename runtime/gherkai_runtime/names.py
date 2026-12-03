@@ -63,7 +63,7 @@ BACKEND_VERSION_KEY = "version"        # 后端版本戳（stack 资源随部署
 DATA_VERSIONS_KEY = "data-versions"  # 数据版本参数（stack 资源随部署事务写，ADR 0037 决策 6；名字属跨版本不变的约定，见上一段）
 DEVICE_FARM_PROJECT_KEY = "device-farm-project"  # 云端 Device Farm 项目 ARN（deploy 找回或建立后写，ADR 0051 决策 10；提交侧填设备请求时读）
 VPC_KEY = "vpc"                      # 生效的 VPC 取值（部署方三态比对读，ADR 0037 决策 6）
-WORKER_IMAGE_ROOT_KEY = "worker-image"  # `worker-image/<engine>/<tag>` 映射族的根（按路径列举时用；单条键走 worker_image_key）
+WORKER_VARIANT_ROOT_KEY = "worker-variant"  # 对应关系记录 `worker-variant/<engine>/<variant>` 的根（按路径列举时用；单条键走 worker_variant_key）
 
 # 产物桶里专放云端提交记录 jobs 对象的定义前缀（ADR 0030 决定六「云端提交记录」条、ADR 0033「资源清单」3.）：在桶根下、不随报告
 # 前缀变化，不设过期规则。键为 `<本前缀><run_id>/<随机段>.json`，由组合根注入 core 的 jobs 对象存取（core 不 import 本模块）。
@@ -164,8 +164,8 @@ def prefix_max_len() -> int:
 
 
 def ssm_path(prefix: str, key: str) -> str:
-    """`/{prefix}backend/<key>`：本部署**全部** SSM 参数的路径构造单点（version/vpc、device-farm-project、
-    worker-template/worker-image/worker-default 皆经此；IAM 资源域按同一形态拼 `*`；参数全集见 ADR 0038「SSM 参数与命名真源」）。
+    """`/{prefix}backend/<key>`：本部署**全部** SSM 参数的路径构造单点（version/data-versions/vpc、device-farm-project、
+    worker-template/worker-variant/worker-default 皆经此；IAM 资源域按同一形态拼 `*`；参数全集见 ADR 0038「SSM 参数与命名真源」）。
     cli 已知 prefix 直接拼路径读、无循环依赖（ADR 0033）。"""
     return f"/{prefix}backend/{key}"
 
@@ -213,7 +213,7 @@ def device_farm_interactive_endpoint_resource(project_arn: str) -> str:
 
 
 def ecr_repo_name(prefix: str, engine: str) -> str:
-    """引擎 worker 镜像的 ECR 仓库名 —— **恒等于 `task_def_name(prefix, engine)`**（ADR 0038「tag 命名」节）。
+    """引擎 worker 镜像的 ECR 仓库名 —— **恒等于 `task_def_name(prefix, engine)`**（ADR 0038「概念模型」节）。
 
     「ECR repo 名复用 task-def family 名」是一条约定（同 prefix 心智、一个引擎一套资源同名），曾以注释 +
     内联副本散在 IaC 侧与推送脚本里；收在此处后**改名只改一处**，两侧不会漂。
@@ -222,12 +222,12 @@ def ecr_repo_name(prefix: str, engine: str) -> str:
     return task_def_name(prefix, engine)
 
 
-# worker 镜像 tag / SSM 键（ADR 0038）。
-# ---- tag 字符集（docker/OCI 与 ECR 共同约束）：首字符 `[A-Za-z0-9_]`，其后 `[A-Za-z0-9_.-]`，总长 ≤128 ----
-_TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
-# variant 名（tag 的后半段）：同字符集但不设长度上限（总长由 _TAG_RE 兜）。单独校验是为了把
-# 「variant 名本身不合法」与「拼出来的 tag 超长/首字符非法」两类错误分开报。
-_VARIANT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
+# worker 镜像 variant 名 / SSM 键（ADR 0038「概念模型」节、「SSM 参数与命名真源」节）。
+# variant 名就是 ECR 里的 tag，按 docker/OCI 与 ECR 共同的 tag 字符集与长度核对：首字符 `[A-Za-z0-9_]`，其后 `[A-Za-z0-9_.-]`，
+# 总长不超过 128。用 fullmatch 核整串（`$` 会放过末尾换行）。
+_VARIANT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
+# 模板 revision 的镜像栏用 `<repo>:latest` 作占位（ADR 0038「概念模型」节「模板 revision」行），variant 不与占位同名。
+_RESERVED_VARIANT = "latest"
 
 # 默认 variant 指针（部署级一个；deploy 初始化为 `base`，`push-worker --set-default` 改写）。
 WORKER_DEFAULT_KEY = "worker-default"
@@ -257,25 +257,21 @@ RUNS_STATE_ITEM = "STATE"
 RUNS_STATUS_GROUP_GSI = "status_group-run_id-index"
 
 
-def image_tag(version: str, variant: str) -> str:
-    """worker 镜像 tag `<归一化版本>-<variant>` —— **命名单一真源，同时是单一校验点**（ADR 0038）。
+def validate_variant(variant: str) -> str:
+    """variant 名校验 —— **单一真源，同时是单一校验点**（ADR 0038「概念模型」节）：合格即原样返回，它就是 ECR 里的 tag；
+    否则抛 `ValueError`，消息给使用方看。
 
-    PEP 440 的 `+`（本地段）与 `!`（epoch）不在 docker/ECR 的 tag 字符集内（`1.4.0.post3.dev0+28c1684` 直接
-    `docker tag` 即 `invalid reference format`，实测），故两者归一化为 `.`；返回前按字符集正则校验，不匹配即
-    `ValueError`——推送方与解析方（提交侧 preflight）拼的是同一个函数，键不会两边算法不同而对不上。
+    推送方、解析方（提交侧 preflight 与 `--worker-variant` 的入口校验）与列出方都调这一处，都不取发行版本：variant 名与 tag
+    都不带发行版本（被拒方案「variant 名、ECR 里的 tag 或记录键带发行版本」），取不到本机发行版本时照常校验。
     """
-    if not _VARIANT_RE.match(variant):
+    if variant == _RESERVED_VARIANT:
+        raise ValueError(f"`{_RESERVED_VARIANT}` 是保留名，不能用作 variant 名，请换一个名字。")
+    if _VARIANT_RE.fullmatch(variant) is None:
         raise ValueError(
-            f"variant 名不合法：{variant!r}——须匹配 {_VARIANT_RE.pattern}"
-            "（字母数字下划线开头，其后可含 `.` `-`）"
+            f"variant 名不合法：{variant!r}。variant 名就是 ECR 里的镜像 tag：以字母、数字或下划线开头，其后只含字母、数字、"
+            f"下划线、`.` 与 `-`，总长不超过 128 个字符。"
         )
-    tag = f"{version.replace('+', '.').replace('!', '.')}-{variant}"
-    if not _TAG_RE.match(tag):
-        raise ValueError(
-            f"镜像 tag 不合法：{tag!r}（由版本 {version!r} + variant {variant!r} 拼出）"
-            f"——须匹配 {_TAG_RE.pattern}"
-        )
-    return tag
+    return variant
 
 
 def worker_template_key(engine: str) -> str:
@@ -292,10 +288,10 @@ def short_digest(digest: str | None, keep: int = 12) -> str:
     return f"{algo}:{hexpart[:keep]}" if hexpart else digest[:keep]
 
 
-def worker_image_key(engine: str, tag: str) -> str:
-    """（引擎，镜像 tag）→ revision 映射的 SSM 键（相对键，全路径为 `ssm_path(prefix, 本键)`）。
+def worker_variant_key(engine: str, variant: str) -> str:
+    """（引擎，variant）的对应关系记录的 SSM 键 `worker-variant/<engine>/<variant>`（相对键，全路径为 `ssm_path(prefix, 本键)`）。
 
-    值是 JSON：`template_arn` / `revision_arn` / `digest` / `pushed_at`（ISO 8601 UTC）。键含版本，因此 variant
-    **按版本隔离**：旧版本的 variant 留作历史、不参与当前版本解析。
+    每个（引擎，variant）一条、不带发行版本（ADR 0038「SSM 参数与命名真源」节「对应关系记录的读写」段）。只做拼接、不校验：
+    variant 名在推送、解析与列出的入口经 `validate_variant` 核过。
     """
-    return f"{WORKER_IMAGE_ROOT_KEY}/{engine}/{tag}"
+    return f"{WORKER_VARIANT_ROOT_KEY}/{engine}/{variant}"
