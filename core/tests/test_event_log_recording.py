@@ -111,8 +111,8 @@ def test_recording_engine_writes_the_exit_record_on_nonzero_exit_and_on_stop(tmp
 
 
 def test_recording_handle_waits_briefly_for_the_exit_code_when_stop_returns_before_the_process_is_reaped(tmp_path):
-    """stop 的 SIGKILL 兜底与二次中断都是发出即返回、不等内核回收，此刻 poll 还看不到码：记录器带超时 wait 一次取真码；
-    仍拿不到才按退出码未知写（投影判 ERROR）。"""
+    """stop 返回时 poll 还看不到码（引擎的 stop 发出 SIGKILL 之后只有界等组长被回收，到点仍可能没有回收）：记录器带超时 wait
+    一次取真码；仍拿不到才按退出码未知写（投影判 ERROR）。"""
     log = SqliteEventLog(tmp_path / "events.db")
     killed = _StubEngine([], handle=_StubHandle(rc=None, rc_after_stop=None, rc_after_wait=-9))
     handle, _events = EventRecordingEngine(killed, log).run_scope(_job("k"))

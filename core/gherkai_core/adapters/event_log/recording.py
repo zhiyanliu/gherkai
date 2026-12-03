@@ -104,7 +104,9 @@ class _RecordingHandle:
         finally:
             self._recorder.record(self._exit_code_after_stop())
 
-    _REAP_WAIT_S = 2.0  # stop 已向整组发过信号，进程只差被内核回收；SIGKILL 兜底与二次中断两条路径都是发出即返回、不等回收
+    # stop 已向整组发过信号。SIGKILL 兜底与二次中断两条路径上，引擎的 stop 发出 SIGKILL 之后只有界等组长被回收，到点仍可能没有
+    # 取到退出码：这里再有界等一次
+    _REAP_WAIT_S = 2.0
 
     def _exit_code_after_stop(self) -> int | None:
         rc = self._inner.returncode()

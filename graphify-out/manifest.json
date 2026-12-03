@@ -156,9 +156,9 @@
     "semantic_hash": ""
   },
   "core/tests/test_subprocess_engine.py": {
-    "mtime": 1796184290.156003,
-    "seen": 1796184807.1849668,
-    "ast_hash": "45bd2b9ff95e8f1772593c9916ae9293",
+    "mtime": 1796273805.0431936,
+    "seen": 1796275905.611275,
+    "ast_hash": "c66dfcfc9a9bcbf8cc6b9c44594a1acf",
     "semantic_hash": ""
   },
   "core/tests/test_wire.py": {
@@ -648,9 +648,9 @@
     "semantic_hash": ""
   },
   "core/gherkai_core/adapters/subprocess_engine.py": {
-    "mtime": 1796105177.7708871,
-    "seen": 1796105631.0173252,
-    "ast_hash": "c6d400529dc378af76502a9bdd905754",
+    "mtime": 1796273842.6183991,
+    "seen": 1796275905.6112452,
+    "ast_hash": "063d4f94bbca6862a46547179f4328fa",
     "semantic_hash": ""
   },
   "core/gherkai_core/errors.py": {
@@ -2784,15 +2784,15 @@
     "semantic_hash": ""
   },
   "core/gherkai_core/adapters/event_log/recording.py": {
-    "mtime": 1796105177.7707195,
-    "seen": 1796105631.017317,
-    "ast_hash": "da15217be694673349a8c1d2c0667587",
+    "mtime": 1796273779.9611585,
+    "seen": 1796275905.611237,
+    "ast_hash": "373aee3a528ff59095dc9c8226132b0d",
     "semantic_hash": ""
   },
   "core/tests/test_event_log_recording.py": {
-    "mtime": 1796105177.7714326,
-    "seen": 1796105631.017343,
-    "ast_hash": "e48b4ee37b53fae1e5423f1676453871",
+    "mtime": 1796273779.9612935,
+    "seen": 1796275905.611263,
+    "ast_hash": "f9d7f70cce4beba27271a2acb91ba27a",
     "semantic_hash": ""
   },
   "tools/image_token_probe.mts": {

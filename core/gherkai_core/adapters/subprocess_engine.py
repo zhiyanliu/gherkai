@@ -67,11 +67,26 @@ class SubprocessWorkerHandle:
             return True
         return True
 
+    # 整组 SIGKILL 发出之后等组长被回收的上限：SIGKILL 不能被拦下，组长随即结束，通常几毫秒之内就能回收；到点仍没有结束的
+    # （如卡在不可中断的系统调用里）不再等，留给事件流读端在流结束处的 wait。
+    _KILL_REAP_WAIT_S = 2.0
+
+    def _reap_after_kill(self) -> None:
+        """整组 SIGKILL 发出之后回收组长，有界等待。强杀之后的回收放在这里，不指望别处顺带做：事件流读端只在流正常结束处
+        回收，读端自己出错（事件行解析不了、事件写不进）时不回收；没有被回收的组长是僵尸进程，一直留到本进程退出。各平台对只剩僵尸
+        的进程组再发信号的结果也不同（Linux 上成功，macOS 上报权限错误、由 `_signal_group` 的后备分支回收），回收放在这一处，
+        两个平台才是同一种行为。组长此前已退出时立即返回；与读端线程里的 wait 同时进行是安全的（Popen 内部有锁）。"""
+        try:
+            self._proc.wait(self._KILL_REAP_WAIT_S)
+        except subprocess.TimeoutExpired:
+            pass
+
     def stop(self, grace_period_s: float) -> None:
         if grace_period_s <= 0:
             # 使用方再次中断（ADR 0024 终止契约）：不等宽限、整组立即 SIGKILL。组长可能已因上一次 SIGTERM 退出而孙进程仍在，
             # 所以不以组长是否退出为条件。
             self._signal_group(signal.SIGKILL)
+            self._reap_after_kill()
             _join_pumps(self._pumps, 0.5)
             return
         # SIGTERM —— worker 侧**协作式**响应（ADR 0024 终止契约）：Nova 的 handler 只置停止标志（flag-only、绝不
@@ -84,6 +99,7 @@ class SubprocessWorkerHandle:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self._signal_group(signal.SIGKILL)  # SIGKILL 兜底（会话清理可能落空，已知代价，ADR 0026）
+                self._reap_after_kill()
                 break
             time.sleep(min(remaining, 0.05))
         # 进程已退 → 管道写端关、pump 读到 EOF 即结束；有界 join 让最后几行（多半是失败原因）先落到 sink，再由调用方关句柄。
@@ -96,7 +112,7 @@ class SubprocessWorkerHandle:
         per-run 进程的 SubprocessLauncher 消费完 fd3 事件流后调此拿 exitcode 写 task_exited——扮演
         「平台侧退出观察者」（cloud 对位是 ECS STOPPED 事件 payload 的 exitCode）。同步 run 的事件迭代路径不用（那条走
         schedule 迭代事件流、_read_events 内部 proc.wait）；同步 run 的事件记录器在 stop 之后带 timeout 调它取退出码
-        （ADR 0042 决策七）：stop 的 SIGKILL 兜底发出即返回、不等内核回收，此刻 poll 可能还看不到码。timeout 到期抛
+        （ADR 0042 决策七）：stop 发出 SIGKILL 之后只有界等组长被回收（`_reap_after_kill`），到点时 poll 仍可能看不到码。timeout 到期抛
         subprocess.TimeoutExpired。SIGKILL 硬杀 → 负码（Python subprocess 约定）。
         """
         return self._proc.wait(timeout)

@@ -389,6 +389,30 @@ def test_adapter_sigkill_backstop_on_deaf_worker():
     assert proc.returncode != 0  # 被信号杀（非协作以退出码 0 退出）——SIGKILL 惯例 -9
 
 
+def _in_process_table(pid: int) -> bool:
+    """进程表里是否还有这个进程，僵尸也算在。只发 0 号信号、不回收它。"""
+    import os
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("grace", [0.0, 0.3], ids=["forced", "grace-expired"])
+def test_stop_has_reaped_the_worker_it_killed_when_it_returns(grace):
+    """stop 对整组发出 SIGKILL 的两条路径（零宽限的强制停止、宽限到期的兜底）返回时，worker 已被回收、进程表里不再有它。回收由 stop
+    自己做，不靠事件流读端：这里读端停在第一条事件之后，没有读到流结束（读端出错时同样不回收）。测试不调 poll 或 wait（那会顺带
+    回收），只发 0 号信号看它在不在；没有被回收的僵尸在这个检查里仍算在，Linux 与 macOS 都是。"""
+    handle, events = _engine("deaf").run_scope(_job("s"))
+    assert next(iter(events)).type == "scope_started"  # worker 已起、忽略 SIGTERM
+    pid = handle._proc.pid  # type: ignore[attr-defined]
+    assert _in_process_table(pid)
+    handle.stop(grace)
+    assert not _in_process_table(pid)
+
+
 # ---- ADR 0028「静默 worker 超时根治」条：worker 静默卡死（吐 started 后不再吐事件）→ schedule 的 _heartbeat_wrap 让 job_timeout 能触发 ----
 # 真跨进程验证：silent worker 卡在死循环、fd3 零新事件。adapter 的事件流是纯阻塞读，靠 schedule 层
 # _heartbeat_wrap（后台线程 + queue 超时）周期性醒来查 deadline——否则超时永不触发（曾致 300s 拖到 ~620s）。
