@@ -2994,9 +2994,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796285186.4386363,
-    "seen": 1796285250.78442,
-    "ast_hash": "986b28526e1adc20c031e82a6eff0357",
+    "mtime": 1796285919.9465194,
+    "seen": 1796285926.709954,
+    "ast_hash": "0590ff788aed05d457d2a50a4313a0c9",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {
