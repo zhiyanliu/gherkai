@@ -26,6 +26,10 @@ from datetime import datetime, timezone
 from typing import Final
 
 from gherkai_core.model import (
+    DETAIL_STATUSES,
+    ENGINES,
+    SESSION_ORIGINS,
+    SESSION_RELEASES,
     STEP_ARGUMENT_KINDS,
     AppRef,
     DeviceFarmRequest,
@@ -133,7 +137,7 @@ def definition_schema_version(d: dict) -> int:
 
 
 def require_definition_schema(d: dict) -> None:
-    """读 definition 的第一步：run 记录格式版本不等于本读端的那一个即抛 UnsupportedDefinitionSchema（带写端 CLI 版本供点名）。"""
+    """读 definition 的第一步：run 记录格式版本不等于本读端的那一个即抛 UnsupportedDefinitionSchema（带原样的写出版本供说明点名）。"""
     found = definition_schema_version(d)
     if found != RUN_RECORD_FORMAT_VERSION:
         from gherkai_core.errors import UnsupportedDefinitionSchema
@@ -146,7 +150,7 @@ def _require(d: dict, key: str, what: str):
         from gherkai_core.errors import DefinitionContractError
         # 诊断只列已有键、不附整份 dict：run 级 dict 内联还原后可达数百 KB、还含隧道请求头，整份 repr 既无界也会把密文带进日志
         have = f"已有键 {sorted(d)}" if isinstance(d, dict) else f"它不是对象而是 {type(d).__name__}"
-        raise DefinitionContractError(f"definition 里的 {what} 缺键 {key}（结构版本 {RUN_RECORD_FORMAT_VERSION} 的键集固定，不适用的值写 null）；{have}")
+        raise DefinitionContractError(f"definition 里的 {what} 缺键 {key}（必有键恒写，不适用的值写 null）；{have}")
     return d[key]
 
 
@@ -168,10 +172,14 @@ def job_to_dict(job: Job) -> dict:
 def job_from_dict(d: dict) -> Job:
     """dict → Job（缺任一个必有键即定义违约）。读完恒按 ADR 0048 决策 3 做推进器读 definition 时的那次结构校验
     （违约抛 DefinitionContractError）；只读完整的 definition 形态，plan 形态的非桌面 Job 通不过这次校验。"""
+    engine = _require(d, "engine", "job")
+    if engine not in ENGINES:  # 封闭集合（model.ENGINES）：集合外的值是定义违约，不交给装配去找一个不存在的引擎
+        from gherkai_core.errors import DefinitionContractError
+        raise DefinitionContractError(f"definition 里 job 的 engine 不是认得的引擎名（现为 {engine!r}，可取 {list(ENGINES)}）")
     job = Job(
         scope_id=_require(d, "scope_id", "job"),
         scope_name=_require(d, "scope_name", "job"),
-        engine=_require(d, "engine", "job"),
+        engine=engine,
         scenarios=tuple(_scenario_def_from_dict(sc) for sc in _require(d, "scenarios", "job")),
         assertion_votes=_require(d, "assertion_votes", "job"),
         timeout_s=_require(d, "timeout_s", "job"),
@@ -269,9 +277,24 @@ def _session_to_dict(s: SessionRecord) -> dict:
 
 
 def _session_from_dict(d: dict) -> SessionRecord:
-    return SessionRecord(session_id=d.get("session_id"), name=d["name"], origin=d["origin"],
-                         release=d.get("release"), observed_s=d.get("observed_s"),
+    """判定明细里的一条会话记录 → SessionRecord。origin 与 release 是封闭集合（`model.SESSION_ORIGINS`、`SESSION_RELEASES`）：集合外的
+    值读不出（ValueError），release 缺席或为 null 读作没有收到会话关闭。"""
+    origin, release = d["origin"], d.get("release")
+    if origin not in SESSION_ORIGINS:
+        raise ValueError(f"判定明细里会话的 origin 不是认得的取值（现为 {origin!r}）")
+    if release is not None and release not in SESSION_RELEASES:
+        raise ValueError(f"判定明细里会话的 release 不是认得的取值（现为 {release!r}）")
+    return SessionRecord(session_id=d.get("session_id"), name=d["name"], origin=origin,
+                         release=release, observed_s=d.get("observed_s"),
                          provider_minutes=d.get("provider_minutes"), device=d.get("device"))
+
+
+def _detail_status(value) -> Status:
+    """判定明细里 scenario 与 step 的状态值：封闭集合（`model.DETAIL_STATUSES`），集合外的值（含 aborted 与两个前置态）读不出
+    （ValueError）。"""
+    if value not in DETAIL_STATUSES:
+        raise ValueError(f"判定明细里 scenario 或 step 的状态不是认得的取值（现为 {value!r}）")
+    return Status(value)
 
 
 def _device_keys(sessions: list[SessionRecord], observed_s: float | None, missing: int | None) -> dict:
@@ -363,13 +386,13 @@ def job_result_from_dict(d: dict, *, job: Job | None = None) -> JobResult:
         scenarios=[
             ScenarioResult(
                 scenario_id=s["scenario_id"],
-                status=Status(s["status"]),
+                status=_detail_status(s["status"]),
                 duration_ms=s.get("duration_ms"),
                 report_refs=tuple(_ref_from_dict(r) for r in s.get("report_refs", [])),
                 steps=[
                     StepResult(
                         index=st["index"],
-                        status=Status(st["status"]),
+                        status=_detail_status(st["status"]),
                         duration_ms=st.get("duration_ms"),
                         votes=_votes_from_dict(st.get("votes")),
                         error_type=st.get("error_type"),
@@ -382,7 +405,8 @@ def job_result_from_dict(d: dict, *, job: Job | None = None) -> JobResult:
                     for st in s.get("steps", [])
                 ],
             )
-            for s in d.get("scenarios", [])
+            # scenarios 是判定轴上的键，必有：缺键读不出（KeyError），不拿空列表兜底（ADR 0037 决策 7「读的一方」）
+            for s in d["scenarios"]
         ],
         session_id=d.get("session_id"),
         total_tokens=d.get("total_tokens"),
@@ -536,8 +560,8 @@ def run_state_to_dict(state: RunState) -> dict:
     # started_at/ended_at 用 omit-when-None：无值时（如 --no-report 下在内存里算出的运行态没有开始时刻、或还没结束的 run 没有结束
     # 时刻）写成永远的 "null" 是噪音（读者会当 bug）。键缺失语义（即未取时钟）比 null（即取了为空）更诚实；
     # 有值时（建 run 写下 started_at，使 run 成为终态的那次写同时写下 ended_at，ADR 0031 决定三；写序见 ADR 0030 决定三）键自然出现。
-    # 读端（run_state_from_dict）把缺键按缺省读；别的格式写出的记录，status、explain 与两个处置入口在读运行态之前由按 run 比记录格式
-    # 版本的那一道检查挡下（ADR 0037 决策 7）。
+    # 读端（run_state_from_dict）把这几个可省键的缺键按缺省读（jobs 恒写，缺键读不出）；别的格式写出的记录，status、explain 与两个
+    # 处置入口在读运行态之前由按 run 比记录格式版本的那一道检查挡下（ADR 0037 决策 7）。
     d: dict = {"run_id": state.run_id, "status": state.status.value}
     if state.started_at is not None:
         d["started_at"] = state.started_at
@@ -566,7 +590,8 @@ def run_state_to_dict(state: RunState) -> dict:
 
 
 def run_state_from_dict(d: dict) -> RunState:
-    # JSON 里 jobs 是 list；内存模型是 Map（scope_id → JobState，ADR 0030）——读回时按 scope_id 重建 Map。
+    # JSON 里 jobs 是 list；内存模型是 Map（scope_id → JobState，ADR 0030）——读回时按 scope_id 重建 Map。jobs 是判定轴上的键、恒写：
+    # 缺键读不出（KeyError），不读成空（读成空会让结束写把这个 run 记成 passed，ADR 0037 决策 7「读的一方」）
     return RunState(
         run_id=d["run_id"],
         status=Status(d["status"]),
@@ -579,7 +604,7 @@ def run_state_from_dict(d: dict) -> RunState:
             j["scope_id"]: JobState(scope_id=j["scope_id"], status=Status(j["status"]),
                                     session_id=j.get("session_id"), claimed_at=j.get("claimed_at"),
                                     result_id=j.get("result_id"), message=j.get("message"))
-            for j in d.get("jobs", [])
+            for j in d["jobs"]
         },
     )
 
@@ -623,7 +648,7 @@ def require_listing_header(header: tuple[int, str | None]) -> tuple[int, str | N
     读取头部时已核为整数（本机经 `definition_schema_version`，云端 adapter 按同一规则读数值属性），这里不重复。不把数字转成
     版本串：写端只写字符串或 null，数字只可能来自损坏的记录或别的写入方，转出的串不对应任何一个版本。
 
-    只在列举入口调用：`status` / `explain` 的版本闸读头部的行为不变。"""
+    只在列举入口调用：`status` / `explain` 按 run 比记录格式版本时读头部不经这里。"""
     from gherkai_core.errors import DefinitionContractError
 
     _schema_version, cli_version = header

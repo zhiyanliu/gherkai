@@ -51,6 +51,7 @@ from gherkai_core.errors import (
 )
 from gherkai_core.named_details import load_named_details
 from gherkai_core.project import claimed_without_detail
+from gherkai_core.run_status import format_mismatch_view_message
 from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION, UNREADABLE_RECORD_ERRORS
 from gherkai_core.schedule import ScheduleOpts, schedule
 
@@ -2066,35 +2067,24 @@ def _submit_local(args, prepped: Prepared, jobs, *, identity: "tuple[str | None,
         _close_owned(owned)
 
 
-def _schema_mismatch_message(found: int, writer: str | None, run_id: str, *, command: str) -> str:
-    """definition 结构版本不等于本 CLI 支持的那一个时给使用方的整句（ADR 0037 决策 7）：说清谁写的、两边各第几版、怎么办。
-    `command` 是遇到它的命令（`status` 或 `explain`）：「用写出它的那个版本查看」给的就是这条命令。"""
-    by = f"gherkai {writer}" if writer else "gherkai（版本未知）"
-    if found > RUN_RECORD_FORMAT_VERSION:
-        return (f"这个 run 的提交记录由更新版本的 {by} 写出，本机的 gherkai 读不懂它的记录格式"
-                f"（记录是第 {found} 版，本机支持第 {RUN_RECORD_FORMAT_VERSION} 版）。请升级本机的 gherkai：uv tool upgrade gherkai")
-    how = (f"：uvx --from 'gherkai=={writer}' gherkai {command} {run_id} …" if writer else "")
-    return (f"这个 run 的提交记录由更早版本的 {by} 写出，本机的 gherkai 不再读取这种记录格式"
-            f"（记录是第 {found} 版，本机只认第 {RUN_RECORD_FORMAT_VERSION} 版）。用写出它的那个版本查看{how}，或用当前版本重新提交。")
-
-
-def _definition_header_gate(run_store, run_id: str, *, command: str, say=None) -> "tuple[int | None, DefinitionHeader | None]":
-    """读提交记录的头（结构版本、写端版本与期限，一次读出）并过版本闸（ADR 0037 决策 7），返回（退出码或 None，读到的头）：退出码不为
-    None 时调用方即以它结束；头为 None 表示 run 不存在，放过、由调用方既有的「未找到 run」路径处理。头本身读不出来（同版本下的形态违约，
-    如版本字段不是整数）也以退出码 2 结束并说明——不让它变成裸异常；本机与云端的 status / explain 四个读端都经这里（云端的 botocore
-    异常由调用方接）；list-runs 不过这道闸、不经这里（ADR 0041 决策七「写出版本的标记」）。不带 `--wait` 的 `status` 用返回的头里的
-    期限给期限提示，不为它再读一次。`say` 是打出那一句的函数，缺省为 `_progress`：处置之后显示不了时，`status --wait --json` 经它把
-    已记为已结束这件事并进这一句（`_show_status`）。`command` 是调用的命令（`status` 或 `explain`），版本不合时给出的查看命令用它。
-
-    读端只认当前一个结构版本：高于它本机该升级，低于它用写出它的版本读或重新提交，两边都不留按版本的兼容分支。"""
+def _definition_header_gate(run_store, run_id: str, *, say=None) -> "tuple[int | None, DefinitionHeader | None]":
+    """读提交记录的头（记录格式版本、写出版本与期限，一次读出），按 run 比记录格式版本（ADR 0037 决策 7「各入口比什么」表「查看」
+    一行），返回（退出码或 None，读到的头）：退出码不为 None 时调用方即以它结束；头为 None 表示 run 不存在，放过、由调用方既有的「未找到
+    run」路径处理。记录格式版本只与本机的比是否相等，不同即以退出码 2 结束，说明在 core 一处拼出（`run_status.format_mismatch_view_message`，
+    本机的发行版本由这里传入）。头本身读不出来（编码不对、不是 JSON 对象、记录格式版本不是整数）也以退出码 2 结束并说明——不让它变成
+    裸异常（同一决策「查看与处置的出口」）；头里的写出版本不是字符串不算读不出，说明里写「未知」。本机与云端的 status / explain 四个
+    读端都经这里（云端的 botocore 异常由调用方接）；list-runs 不经这里（ADR 0041 决策七「写出版本的标记」）。不带 `--wait` 的
+    `status` 用返回的头里的期限给期限提示，不为它再读一次。`say` 是打出那一句的函数，缺省为 `_progress`：处置之后显示不了时，
+    `status --wait --json` 经它把已记为已结束这件事并进这一句（`_show_status`）。"""
     try:
         header = run_store.peek_definition_header(run_id)
-    except DefinitionContractError as e:
-        (say or _progress)(_definition_contract_message(e))
+    except DefinitionContractError:
+        (say or _progress)(_definition_contract_message(run_id))
         return 2, None
     if header is None or header.schema_version == RUN_RECORD_FORMAT_VERSION:
         return None, header
-    (say or _progress)(_schema_mismatch_message(header.schema_version, header.cli_version, run_id, command=command))
+    (say or _progress)(format_mismatch_view_message(run_id, header.schema_version, header.cli_version,
+                                                    cli_release=_installed_version()))
     return 2, header
 
 
@@ -2857,9 +2847,9 @@ def _settle_target(args, *, listing: bool):
 
 
 def _show_status(args, run_store, backend: _Backend, *, settled=None) -> int:
-    """`status` 的显示，两个后端共用，不带 --wait 与等待结束之后都经这里（ADR 0031 决定五「status」条）：版本闸 → 读运行态 → 渲染。不碰锁、
-    不做边界检查（ADR 0054 决策四「其余命令不碰锁，也不查」）。提交记录由别的版本写出或头不合法、运行态解析不了、读记录失败、run 不存在，
-    都以一句说明、退出码 2 结束，不显示这个 run；说明按后端取（`_Backend`）。
+    """`status` 的显示，两个后端共用，不带 --wait 与等待结束之后都经这里（ADR 0031 决定五「status」条）：按 run 比记录格式版本 → 读运行态
+    → 渲染。不碰锁、不做边界检查（ADR 0054 决策四「其余命令不碰锁，也不查」）。这个 run 由别的格式写出（记录格式版本与本机不同）或头不合法、
+    运行态解析不了、读记录失败、run 不存在，都以一句说明、退出码 2 结束，不显示这个 run；说明按后端取（`_Backend`）。
 
     `settled` 是本命令（等待中的 `status --wait`）刚写成的那次处置的结果，没有处置时为 None（ADR 0054 决策八「等待中的 status
     --wait」）。人读方式下先说一句本命令已把它记为已结束及原因（`_settled_notice`）。`--json` 下这件事由 JSON 文档里的状态体现，不另说；
@@ -2873,7 +2863,7 @@ def _show_status(args, run_store, backend: _Backend, *, settled=None) -> int:
         _progress(_settled_but_not_shown(settled, message) if machine_settled else message)
 
     try:
-        bad, header = _definition_header_gate(run_store, args.run_id, command="status", say=say)
+        bad, header = _definition_header_gate(run_store, args.run_id, say=say)
     except Exception as e:
         failure = backend.read_failure(args.run_id, e)
         if failure is None:
@@ -2898,7 +2888,7 @@ def _show_status(args, run_store, backend: _Backend, *, settled=None) -> int:
         return 2
     if machine_settled and (notice := _settled_notice(settled, machine=True, cloud=backend.is_cloud)) is not None:
         _progress(notice)
-    # 期限取自过版本闸时读到的那份头，不另读：--json 的 `deadline_at`（ADR 0041 决策三）与期限提示（ADR 0041 决策七「人读形态」，与
+    # 期限取自比记录格式版本时读到的那份头，不另读：--json 的 `deadline_at`（ADR 0041 决策三）与期限提示（ADR 0041 决策七「人读形态」，与
     # list-runs 的提示列同一句、同一个判断）都用它。提示只给不带 --wait 的人读输出，只看记录与期限、不碰锁
     deadline = header.deadline_at if header is not None else None
     hint = None
@@ -2924,8 +2914,8 @@ def _wait_and_settle(args, target, backend: _Backend, interrupt: "_InterruptStat
     本身以 run 不存在或读写记录失败结束时按那两种出口以 2 结束、不另按中断说明，与 `settle-runs` 读写记录失败时一样。等待的间隔分成小段，
     每段之前看一次（`_wait_interval_interrupted`），看到即以「没有改动」那一句结束。只在等得到头的两种情形下等待：锁被持有（有进程在管
     这个 run，只在本机），或期限读得出（至多等到期限加 300 秒）。其余各出口：
-    - 别的版本写出的 run：版本不合的那一句、2（第一次处置读提交记录即给出这个结果，没有改动任何东西，所以它就是开始等待之前的那道闸；
-      提交记录不存在或内容不合法不在其内，按期限读不出处理）；
+    - 别的格式写出的 run（记录格式版本与本机不同）：记录格式版本不同的那一句（`run_status.format_mismatch_view_message`）、2（第一次
+      处置读提交记录即给出这个结果，没有改动任何东西，所以它就在开始等待之前；提交记录不存在或内容不合法不在其内，按期限读不出处理）；
     - run 不存在（含等待期间被删去）：未找到 run、2；run 目录不过边界检查（本机）：说明、2，不处置也不只读地等下去；
     - 运行态读不出：与不带 --wait 的 status 同一句（`_Backend.unreadable_state`）、2，不等待：两个后端的每次写都整条原子落下，读不出是
       持续的状态，等不出结果；
@@ -2954,8 +2944,8 @@ def _wait_and_settle(args, target, backend: _Backend, interrupt: "_InterruptStat
             _progress(_wait_interrupted_notice(args.run_id, backend, settled=settled, result=r))
             return interrupt.by_signal()
         if r.reason is settle.Reason.OTHER_VERSION:
-            e = r.definition_error  # UnsupportedDefinitionSchema：写端的结构版本与 CLI 版本
-            _progress(_schema_mismatch_message(e.found, e.cli_version, args.run_id, command="status"))
+            e = r.definition_error  # UnsupportedDefinitionSchema：这个 run 的记录格式版本与原样的写出版本
+            _progress(format_mismatch_view_message(args.run_id, e.found, e.cli_version, cli_release=_installed_version()))
             return 2
         if r.reason is settle.Reason.UNREADABLE:
             _progress(backend.unreadable_state(args.run_id, r.state_error))
@@ -3205,7 +3195,7 @@ def _cmd_list_runs(args) -> int:
 
     按三项定位参数选定**一个**后端，不跨后端、不跨报告落点搜（决策六）。本机逐目录读 `run_state.json`（目录不存在按空清单，
     提示说明目录不存在；目录不可读以退出码 2 结束）；云端先比云端后端接口版本，再经 compose 装配（含索引就绪检查）后读。
-    清单不过 definition 的结构版本闸：只读运行态里跨版本稳定的几项，旧版本写出的 run 照常列出，版本列给出各自的写出版本。
+    清单不因记录格式版本拒绝任何一行：只读运行态里跨版本稳定的几项，别的格式写出的 run 照常列出，版本列给出各自的写出版本。
     """
     wanted = frozenset(Status(s) for s in args.status) if args.status else frozenset(Status)
     if args.backend == "cloud":
@@ -3613,7 +3603,7 @@ def _explain_definition(run_store, run_id: str, backend: "_Backend") -> "RunMeta
             return 2
         if not isinstance(e, UNREADABLE_RECORD_ERRORS):
             raise
-        _progress(_definition_contract_message(e))
+        _progress(_definition_contract_message(run_id))
         return 2
 
 
@@ -3823,7 +3813,9 @@ def _explain_emit(args, state, meta: RunMeta, result_store, *, backend: "_Backen
     明细只按运行态里各 job 点名的标识取，读法与前台收尾、后台报告共用一处（`named_details.load_named_details`）：云端每份一次
     GetObject、不列举前缀，所以只要读对象的权限（ADR 0042 决策四「数据来源」段；ADR 0030 决定三「点名」条）。存储里没被点名的明细
     （存下之后终态没有写成、由结束写结束的 job 先前存下的）不读、不展示。被点名的那一份读不到时打一句说明、以退出码 2 结束：不在存放
-    处或属于别的 job 是记录残缺，读取本身失败的说明按后端给出（`_Backend.detail_read_failure`），两个后端在这一处同样处理。
+    处或属于别的 job 是记录残缺，读取本身失败的说明按后端给出（`_Backend.detail_read_failure`），读得到而解析不了（不是合法的 JSON、
+    形态违约、封闭集合外的取值，`serialize.UNREADABLE_RECORD_ERRORS`）是点名这个 job 的一句（`_detail_unreadable_message`；单个 run
+    的查询哪一步读不出即以退出码 2 结束，ADR 0041 决策七「不合约定的记录」①），两个后端在这一处同样处理。
 
     `wait_hint` 是各自的 `status --wait` 整条命令（local 用 `compose.local_locator` 拼出的定位参数，cloud 用 `_cloud_locator` 拼出的
     定位参数与报告前缀），取法同 `_render_status`：本函数两路共用，定位信息只有调用方手里有（cloud 的前缀、region 与 profile 的来源
@@ -3849,21 +3841,28 @@ def _explain_emit(args, state, meta: RunMeta, result_store, *, backend: "_Backen
     absent = [js.scope_id for js in ended if js.scope_id not in definitions]
     if absent:
         # 运行态里有、运行定义里没有的 job：两份记录对不上，按提交记录形态不对说明，不显示半份结果
-        _progress(_definition_contract_message(DefinitionContractError(f"提交记录里没有 job {'、'.join(absent)} 的定义")))
+        _progress(_definition_contract_message(run_id, f"其中没有 job {'、'.join(absent)} 的定义"))
         return 2
-    try:
-        details = load_named_details(run_id, [js for js in ended if js.result_id is not None], result_store)
-    except NamedDetailMissing as e:
-        # 记录残缺（被点名的那一份不在存放处，或属于别的 job）：说明读不到哪一份、还能怎样看，退出码 2，不当作没有明细
-        _progress(f"{e}。这个 job 的状态仍可用 status 查看；要看它的判定明细，需要重新执行。")
-        return 2
-    except Exception as e:
-        # 读取本身失败（本机没有读权限、云端拒绝访问一类）：退出码 2，不显示半份结果，也不让回溯到用户终端
-        failure = backend.detail_read_failure(run_id, e)
-        if failure is None:
-            raise
-        _progress(failure)
-        return 2
+    details: dict[str, JobResult] = {}
+    for js in ended:
+        if js.result_id is None:
+            continue
+        try:  # 逐个 job 读：读不出时，说明里能指出是哪一个 job
+            details |= load_named_details(run_id, [js], result_store)
+        except NamedDetailMissing as e:
+            # 记录残缺（被点名的那一份不在存放处，或属于别的 job）：说明读不到哪一份、还能怎样看，退出码 2，不当作没有明细
+            _progress(f"{e}。{_DETAIL_REMEDY}")
+            return 2
+        except Exception as e:
+            # 读取本身失败（本机没有读权限、云端拒绝访问一类）先于「内容解析不了」：botocore 里有继承 ValueError 的异常。两者都以
+            # 退出码 2 结束，不显示半份结果，也不让回溯到用户终端
+            failure = backend.detail_read_failure(run_id, e)
+            if failure is None:
+                if not isinstance(e, UNREADABLE_RECORD_ERRORS):
+                    raise
+                failure = _detail_unreadable_message(run_id, js.scope_id)
+            _progress(failure)
+            return 2
     results = [replace(details[js.scope_id], status=js.status) if js.result_id is not None
                else _explain_skeleton(definitions[js.scope_id], js)
                for js in ended]
@@ -3948,7 +3947,7 @@ def _cmd_explain(args) -> int:
     run_store, result_store, _rp, _mk = compose.build_local_stores(report_dir=str(report_root))
     backend = _Backend(report_root=report_root)
     try:
-        bad, _header = _definition_header_gate(run_store, args.run_id, command="explain")  # 先于读运行态（ADR 0037 决策 7）
+        bad, _header = _definition_header_gate(run_store, args.run_id)  # 先于读运行态（ADR 0037 决策 7）
     except OSError as e:  # 读取本身失败（没有权限一类）：与本机 status 同一句，不打回溯
         _progress(_status_read_failure(args.run_id, report_root, e))
         return 2
@@ -4024,7 +4023,7 @@ def _explain_cloud(args) -> int:
         run_store, result_store, _rp = compose.build_cloud_stores(
             table=target.runs_table, bucket=target.bucket, prefix=args.report_dir,
             region=target.region, profile=target.profile)
-        bad, _header = _definition_header_gate(run_store, args.run_id, command="explain")  # 先于运行态读（ADR 0037 决策 7）
+        bad, _header = _definition_header_gate(run_store, args.run_id)  # 先于运行态读（ADR 0037 决策 7）
         if bad is not None:
             return bad
         meta = _explain_definition(run_store, args.run_id, backend)  # 整份运行定义，取 jobs 对象（ADR 0042 决策四「数据来源」段）
@@ -4077,10 +4076,25 @@ def _explain_cloud(args) -> int:
     )
 
 
-def _definition_contract_message(e: DefinitionContractError) -> str:
-    """本机读到同版本下形态违约的提交记录时打印的一句（ADR 0037 决策 7「definition 结构版本」段）。读到它的有 `status`（含处置之后的
-    `status --wait`）与 `explain` 读头：打印这句、以退出码 2 结束。"""
-    return f"这个 run 的提交记录不完整或形态不对，本机不能读取它：{e}（用写出它的那个版本查看，或重新提交）"
+def _definition_contract_message(run_id: str, detail: str | None = None) -> str:
+    """提交记录读得到而读不出时打印的一句（ADR 0037 决策 7「查看与处置的出口」）：`status`（含处置之后的 `status --wait`）读头、
+    `explain` 读头与读整份运行定义时遇到编码不对、不是 JSON 对象、形态违约，打印这句、以退出码 2 结束。两个后端同一句。
+
+    只陈述这条提交记录读不出、本命令不能显示它：读端的异常文字带内部的键名与形态描述，不进这一句；这里也不说「用写出它的那个版本查看」：
+    同一记录格式版本之内各个发行版本的读法相同，换一个版本读出的结果一样。`detail` 是调用方给出的、产品语言的一小段事实（例如运行态
+    与提交记录对不上时缺了哪几个 job 的定义），放在括号里。"""
+    what = f"（{detail}）" if detail else ""
+    return f"run {run_id} 的提交记录不完整或形态不对{what}，本命令不能显示它。"
+
+
+# explain 读不到或读不出某个 job 的判定明细时，说明之后接的「怎么办」：这个 job 的状态在运行态里，status 照常显示；明细本身不能复原
+_DETAIL_REMEDY = "这个 job 的状态仍可用 status 查看；要看它的判定明细，需要重新执行。"
+
+
+def _detail_unreadable_message(run_id: str, scope_id: str) -> str:
+    """explain 读到的那一份判定明细解析不了时以退出码 2 结束的一句（`_explain_emit`）：哪个 job 的明细读不出、怎么办。两个后端同一句；
+    解析异常的文字带内部的键名与取值，不进这一句。"""
+    return f"run {run_id} 中 job {scope_id} 的判定明细读不出：内容不完整或形态不对。{_DETAIL_REMEDY}"
 
 
 def _restore_default_termination_signals() -> None:

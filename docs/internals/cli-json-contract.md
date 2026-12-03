@@ -65,7 +65,7 @@
 | `report_refs[]` | array | step 级产物指针：两引擎都有 `kind=evidence`（gherkai 自有格式的机读证据，由 `gherkai explain` 读取，见下节）；Nova 另有每次 act 的轨迹页 `kind=trajectory` |
 | `shortcircuited` | bool | true 表示上游 step error 后被跳过、未执行（此时 status 为 skipped）；status 为 skipped 而此值为 false 表示 worker 报告 scope 级 error 后这一步从未执行，由本工具补记 |
 
-`run_meta`（definition；**键集固定**，不适用的值为 `null` 而不是省键）：`schema_version`（这个 run 整套记录的整数结构版本，提交记录与运行状态记录都归它管、只存在提交记录里，当前为 2；`status`（`--wait` 时在开始等待之前）/ `explain` 读到不等于本机支持的版本以退出码 2 结束并提示升级或改用写出它的版本，`settle-runs` 把这样的 run 记为跳过、`reason` 为 `other_version`）、`cli_version`（写出这份记录的 gherkai 版本，只记录；取不到时 null）、`run_id`、`created_at`、`deadline_at`（这个 run 允许运行到的时刻，UTC 的 ISO 时刻；建 run 时由各 job 的墙钟预算推出，之后不变；执行到期时的表现见顶层 `message`）、`max_concurrency`、`steps_dir`（使用方确定性 step 目录的绝对路径；没有时 null；cloud 后端恒 null，steps 构建在镜像里）、
+`run_meta`（definition；**键集固定**，不适用的值为 `null` 而不是省键）：`schema_version`（这个 run 整套记录的 run 记录格式版本，整数，提交记录与运行状态记录都归它管、只存在提交记录里，当前为 2；`status`（`--wait` 时在开始等待之前）/ `explain` 读到与本机不同的值以退出码 2 结束，说明两边的记录格式版本与写出它的 gherkai 版本，`settle-runs` 把这样的 run 记为跳过、`reason` 为 `other_version`）、`cli_version`（写出这份记录的 gherkai 版本，只记录；取不到时 null）、`run_id`、`created_at`、`deadline_at`（这个 run 允许运行到的时刻，UTC 的 ISO 时刻；建 run 时由各 job 的墙钟预算推出，之后不变；执行到期时的表现见顶层 `message`）、`max_concurrency`、`steps_dir`（使用方确定性 step 目录的绝对路径；没有时 null；cloud 后端恒 null，steps 构建在镜像里）、
 `worker_variant` / `worker_task_defs`（cloud 后端：提交时解析的 variant 与各引擎 task-def revision ARN；local 后端 null）、
 `extra_http_headers`（`--expose-local` 注入的请求头，无则 null）、`session_warmup_url`（`--expose-local` 下本次 run 的会话预热地址，输出时令牌参数的值已替换为 `***`；无则 null）、`jobs[]`：
 
@@ -119,7 +119,7 @@
 | `started_at` / `ended_at` | ISO 8601 \| 省略 | `ended_at` 只在终态出现 |
 | `high_water_mark` | int \| 省略 | 已投影的事件水位（诊断用）；仅经推进器投影写入的 run 有（`submit` 的本机后台推进与云端推进链），同步 `run` 写出的 run_state 无此键 |
 | `claim_count` | int | 这个 run 上 job 已被成功认领的次数（诊断用）；恒有，建 run 时为 0，每成功认领一个 job 加一 |
-| `message` | string \| 省略 | run 级说明：这个 run 在还有 job 没有结果时为什么结束，没有时省略。取值有三类：余下的 job 不再启动的原因，与 `run --json` 顶层的 `message` 同一组句子（「已超过允许运行的时间」由前台 `run` 写下，也由 `submit` 提交的 run 在后台推进到期时写下；fail-fast 与中断的两句只来自前台 `run`）；run 由 `settle-runs` 或 `status --wait` 记为已结束时写下的原因，「执行这个 run 的 gherkai 进程已退出（已记为已结束）」（只在本机后端）或「已超过允许运行的时间（已记为已结束）」（两个后端；云端后端在允许运行的时间之后再过 5 分钟仍没有结束时自己记下的也是这一句），这时执行中的 job 记 `aborted`、没有启动的记 `skipped`，`jobs[].message` 是对应的那一句；`submit` 提交的 run 在后台读到不能执行的提交记录（结构版本不是后端认的、提交记录不完整、缺 worker 镜像版本）时写下的原因，这时 run 级为 `error`，还没有结束的 job 都记 `error`，`jobs[].message` 是同一句。job 级原因看 `jobs[].message` 与 `explain --json` |
+| `message` | string \| 省略 | run 级说明：这个 run 在还有 job 没有结果时为什么结束，没有时省略。取值有三类：余下的 job 不再启动的原因，与 `run --json` 顶层的 `message` 同一组句子（「已超过允许运行的时间」由前台 `run` 写下，也由 `submit` 提交的 run 在后台推进到期时写下；fail-fast 与中断的两句只来自前台 `run`）；run 由 `settle-runs` 或 `status --wait` 记为已结束时写下的原因，「执行这个 run 的 gherkai 进程已退出（已记为已结束）」（只在本机后端）或「已超过允许运行的时间（已记为已结束）」（两个后端；云端后端在允许运行的时间之后再过 5 分钟仍没有结束时自己记下的也是这一句），这时执行中的 job 记 `aborted`、没有启动的记 `skipped`，`jobs[].message` 是对应的那一句；`submit` 提交的 run 在后台读到不能执行的提交记录（记录格式版本不是后端的、提交记录不完整或形态不对、没有记下 worker 镜像）时写下的原因，这时 run 级为 `error`，还没有结束的 job 都记 `error`，`jobs[].message` 是同一句。job 级原因看 `jobs[].message` 与 `explain --json` |
 | `jobs[]` | array | `scope_id`、`status`（含 `pending` / `running` 前置态）、`session_id`（未建立会话时为 null，键恒在）、`claimed_at`（被认领的时刻：前台 `run` 在起 worker 之前认领，`submit` 提交的 run 在后台推进时认领；job 墙钟预算的起算点；未认领时**省略**）、`message`（没有判定明细的 job 在 run 结束时写下的说明，如「这个 run 已超过允许运行的时间，job 没有启动」；没有时**省略**，其余 job 的原因看 `explain --json`）、`result_id`（这个 job 的判定明细的标识：job 由执行结果结束时，写下它的终态的同一次写记下所用的那一份判定明细；没有判定明细的 job 与还没有结束的 job **省略**。读明细用 `explain --json`，不按它拼文件路径） |
 | `deadline_at` | ISO 8601 \| 省略 | 这个 run 允许运行到的时刻（UTC），取自提交记录，与 `run --json` 的 `run_meta.deadline_at`、`list-runs --json` 每项的 `deadline_at` 同一值；提交记录读不到或其中没有这一项时省略。不另给是否已超过的键：拿它与当前时刻比较，晚于它再过 5 分钟仍没有结束的 run 可以用 `settle-runs` 或 `status --wait` 记为已结束 |
 | `artifacts` | object | 与 `run` 同键（`run_meta` / `run_state` / `jobs_dir` / `report_index`）；是**约定落点**，不论 run 是否结束都给出，不表示落点上已有内容：报告在 run 结束之后才生成，结束之后也可能一直没有（例如报告写入失败，或 run 已记为结束、报告还没生成时中断）；判定明细在每个 job 得出结果时写入，前台 `run` 与 `submit` 提交的 run 相同，run 还没结束时已结束的 job 即已有；没有启动的 job，以及这个 run 被结束时还没有结果的 job，没有判定明细 |
@@ -175,7 +175,7 @@
 |---|---|---|
 | `run_id` | string | 恒有 |
 | `outcome` | `settled` / `would_settle` / `skipped` | `settled`：已记为已结束；`would_settle`：`--dry-run` 下会记为已结束、没有改动；`skipped`：没有改动 |
-| `reason` | 见下 | 取第一条成立的：`other_version`（提交记录由别的版本的 gherkai 写出）、`unreadable`（运行状态记录读不出）、`already_finished`（已结束，含处理期间被别处先记为已结束）、`unsupported_filesystem`（run 目录所在的文件系统不受支持）、`advancer_exited`（执行它的 gherkai 进程已退出）、`past_deadline`（已过允许运行的时间之后再过 5 分钟）、`lock_held`（执行它的 gherkai 进程还在，或另一个 gherkai 命令正在处理它）、`undetermined`（本机：无法确认执行它的进程是否还在，也还不能按时间记为已结束；云端：提交记录读不出，不知道它允许运行到什么时候）、`within_deadline`（云端：还没有到允许运行的时间之后再过 5 分钟）。云端后端没有 `advancer_exited`、`lock_held` 与 `unsupported_filesystem`，`within_deadline` 只在云端出现。`advancer_exited` 与 `past_deadline` 的 `outcome` 是 `settled`（`--dry-run` 下 `would_settle`），其余都是 `skipped` |
+| `reason` | 见下 | 取第一条成立的：`other_version`（这个 run 的记录格式版本与本机不同，由别的格式写出）、`unreadable`（运行状态记录读不出）、`already_finished`（已结束，含处理期间被别处先记为已结束）、`unsupported_filesystem`（run 目录所在的文件系统不受支持）、`advancer_exited`（执行它的 gherkai 进程已退出）、`past_deadline`（已过允许运行的时间之后再过 5 分钟）、`lock_held`（执行它的 gherkai 进程还在，或另一个 gherkai 命令正在处理它）、`undetermined`（本机：无法确认执行它的进程是否还在，也还不能按时间记为已结束；云端：提交记录读不出，不知道它允许运行到什么时候）、`within_deadline`（云端：还没有到允许运行的时间之后再过 5 分钟）。云端后端没有 `advancer_exited`、`lock_held` 与 `unsupported_filesystem`，`within_deadline` 只在云端出现。`advancer_exited` 与 `past_deadline` 的 `outcome` 是 `settled`（`--dry-run` 下 `would_settle`），其余都是 `skipped` |
 | `report_written` | bool \| 省略 | 只在 `outcome` 为 `settled` 时出现：报告是否生成。为 `false` 时原因写在标准错误（例如提交记录读不出，报告无从按它列出 job） |
 
 `staging_dirs[]` 每项（建立 run 时中断留下的暂存目录，名字以 `.gherkai-creating-` 开头）：
@@ -191,7 +191,7 @@
 ## `gherkai explain <run_id> [<scope_id>] --json`
 
 step 级证据视图：判定树（**骨架是提交时的 job 定义**）与每个 AI step 的机读证据（设备目标上另含判为 failed / error 的确定性与导航 step，其 `acts` 为空数组）。**不表判定**：退出码只有 `0`
-（渲染成功，即使全部 step 没有证据、判定明细尚未落地）与 `2`（参数错 / run 或 scope 不存在 / 运行状态记录读不出 / 运行状态记录点名的那一份判定明细读不到 / 提交记录不存在、读不到其中的 job 列表或形态不对（含运行状态记录里已结束的 job 在其中找不到）/ 云端不可用）；
+（渲染成功，即使全部 step 没有证据、判定明细尚未落地）与 `2`（参数错 / run 或 scope 不存在 / 运行状态记录读不出 / 运行状态记录点名的那一份判定明细读不到或内容不完整、形态不对 / 提交记录不存在、读不到其中的 job 列表或形态不对（含运行状态记录里已结束的 job 在其中找不到）/ 云端不可用）；
 表判定的退出码由 `run` 或 `status --wait` 给出。`--json` 下 stdout 只有这一个文档，「run 仍在运行」这类提示一律不输出（机读侧从顶层 `status` 读运行态）。
 
 | 键 | 类型 | 含义 |

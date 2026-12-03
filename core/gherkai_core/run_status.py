@@ -5,10 +5,12 @@
   `RunStore.project_state`）。后台每一轮的无状态推演（`project.project`）同样按它给出 run 级值，推进步骤不把这个值写进记录；scenario
   判定到 job 判定的归约是另一条路径（`project._aggregate`）。
 - `RunEnding` 与 `RUN_ENDINGS`：按本格式的模型算出的结束写的说明表（ADR 0031 决定三「结束写」小节），各条来路的句子只在这里。结束写
-  的 error 变体（运行定义不可用、或 run 由别的格式写出时）只带一句原因，几种原因的句子同样只在这里（`schema_mismatch_reason`、
-  `DEFINITION_CONTRACT_REASON`、`NO_WORKER_IMAGES_REASON`），由云端推进器选取、交给 DDB adapter 上的 error 变体入口
-  （`DynamoDBRunStore.end_run_as_error`）；那个入口只写运行态的公共部分，不经本模块的作用函数，也不在 `RunStore` 端口上（ADR 0030
-  决定四「error 变体是另一个写入口」条）。本机的两种推进器用自己生成的运行定义，不从记录读回，没有这种情形。
+  的 error 变体（运行定义不可用、或 run 由别的格式写出时）只带一句原因，四句原因同样只在这里（`format_mismatch_reason`、
+  `protocol_mismatch_reason`、`DEFINITION_CONTRACT_REASON`、`NO_WORKER_IMAGES_REASON`），由云端推进器选取、交给 DDB adapter 上的
+  error 变体入口（`DynamoDBRunStore.end_run_as_error`）；那个入口只写运行态的公共部分，不经本模块的作用函数，也不在 `RunStore` 端口上
+  （ADR 0030 决定四「error 变体是另一个写入口」条）。本机的两种推进器用自己生成的运行定义，不从记录读回，没有这种情形。
+- 命令行按 run 比记录格式版本时的两句（`format_mismatch_view_message`、`format_mismatch_settle_reason`）与后端那几句在同一处拼出、
+  用同一截断（ADR 0037 决策 7「各入口比什么」首段）。
 - `ending_applied` 与 `commit_applied`：按本格式的模型算出的结束写（`RunStore.end_run`）与带结果的 job 终态写
   （`RunStore.commit_job_states`）对一份运行态的作用。两个 RunStore adapter 都用它们算出要写下的运行态，adapter 只负责写的条件与
   落盘，同一调用顺序下两端的落库结果相同。
@@ -29,7 +31,10 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Final, Literal
 
+from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH, gherkai_release
 from gherkai_core.model import TERMINAL_STATUSES, JobResult, JobState, RunMeta, RunState, Status
+from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 
 def run_status_of(job_statuses: Iterable[Status]) -> Status:
@@ -117,25 +122,77 @@ RUN_ENDINGS: Mapping[EndingRoute, RunEnding] = MappingProxyType({
 })
 
 
-# 读不到可用的运行定义时的几种原因（ADR 0037 决策 7）：产品语言的整句、长度有界，说清哪里不对与怎么办；契约异常的原文只进推进器的
-# 日志。用它们的是云端推进器：它从记录读回运行定义，读不出时以结束写的 error 变体（`DynamoDBRunStore.end_run_as_error`）结束这个
-# run，同一句既是 run 级说明，也是每个被它结束的 job 的说明。
-DEFINITION_CONTRACT_REASON: Final = "提交记录不完整或形态不对，后端不能执行它；请用与后端同版本的 gherkai 重新提交"
-NO_WORKER_IMAGES_REASON: Final = "提交记录没有记 worker 镜像版本，后端不能执行它；请用与后端同版本的 gherkai 重新提交"
+# ============================================================================
+# 按 run 判数据版本的说明（ADR 0037 决策 7「各入口比什么」首段：CLI 显示的与后端写进运行态的都在 core 这一处拼出）
+# ============================================================================
+#
+# 后端写进运行态的四句原因（ADR 0031 决定三「结束写」小节说明表下一段）：云端推进器读不到可用的运行定义、或 run 由别的格式写出时，
+# 按闸的分支（ADR 0054 决策九「落实时」）选一句，交给结束写的 error 变体（`DynamoDBRunStore.end_run_as_error`）；同一句既是 run 级
+# 说明，也是每个被它结束的 job 的说明。四句都以「后端不再执行它。」收尾，只陈述事实：不分哪一边更新、不说该升级哪一边、不给命令，也不加
+# 固定话（写在逐项字段里，ADR 0037 决策 7 总则 4）。契约异常的原文只进推进器的日志。
+# 另有两句给命令行工具用：查看与等待时以退出码 2 结束的那一句（带固定话），与 settle-runs 的原因列（不带）。
+#
+# 句里取自记录的值（写出版本、记录格式版本数、协议版本数）都按 UTF-8 字节截断（`_clipped`），整句的字节数因此有上界：后端那几句写进
+# 运行态，要落在单条记录的大小之内（ADR 0034 机制三②「条目大小」），命令行的两句用同一截断。按字节而不按字符截：按字符截时上界随字符的
+# 字节数浮动。截掉了的值末尾接「…」，读者看得出它不是原值（版本数截断之后不像另一个真实的数）。两边的值里本方那一侧取本方代码里的常量。
+
+DEFINITION_CONTRACT_REASON: Final = "提交记录不完整或形态不对，后端不再执行它。"
+NO_WORKER_IMAGES_REASON: Final = "提交记录没有记下 worker 镜像，后端不再执行它。"
+
+# 取自记录的值放进说明时至多占的字节数（截掉时连同末尾的「…」）。写出版本留到 64 字节，真实的发行版本（含开发版本的后缀）远短于它；
+# 版本数留到 24 字节，带符号的 64 位整数原样放得下。
+_WRITER_MAX_BYTES: Final = 64
+_NUMBER_MAX_BYTES: Final = 24
+_CLIPPED_MARK: Final = "…"
 
 
-def schema_mismatch_reason(found: int, supported: int, cli_version: str | None) -> str:
-    """推进器读到结构版本不等于自己认的提交记录时的原因（ADR 0037 决策 7）：谁写的、两边各第几版、怎么办。found 是记录的结构版本，
-    supported 是推进器认的版本，cli_version 是写出记录的命令行工具版本（记录自带，可以为空）。
+def _clipped(text: str, limit: int) -> str:
+    """取自记录的文本按 UTF-8 字节截断：编码不超过 limit 字节时原样；超过时截在字符边界上、末尾接「…」，连同它不超过 limit 字节。
+    编码不了的字符（JSON 里转义出来的孤立代理项）换成「?」再计数，句子总能编码、写进记录与终端。"""
+    data = text.encode("utf-8", errors="replace")
+    if len(data) <= limit:
+        return data.decode("utf-8")
+    kept = data[:limit - len(_CLIPPED_MARK.encode())].decode("utf-8", errors="ignore")  # 末尾截成半个的字符丢掉
+    return kept + _CLIPPED_MARK
 
-    与命令行读端对同一事件的说法分开写：命令行的出路是升级本机或用写端版本查看，这里的出路是升级后端或用后端版本重新提交。写端版本
-    来自提交记录、不受信，截到 40 个字符再拼进句子，损坏的值不会把运行态条目撑大。"""
-    by = f"gherkai {str(cli_version)[:40]}" if cli_version else "gherkai（版本未知）"
-    if found > supported:
-        return (f"提交记录由更新版本的 {by} 写出（记录是第 {found} 版，后端只认第 {supported} 版），后端不能执行它；"
-                "请部署方把后端升级到提交侧的版本，或用后端版本的 gherkai 重新提交")
-    return (f"提交记录由更早版本的 {by} 写出（记录是第 {found} 版，后端只认第 {supported} 版），后端不能执行它；"
-            "请把提交侧的 gherkai 升级到后端的版本后重新提交")
+
+def _number(value: int) -> str:
+    """说明里取自记录的版本数：十进制写出，按 `_NUMBER_MAX_BYTES` 截断。"""
+    return _clipped(str(value), _NUMBER_MAX_BYTES)
+
+
+def _written_by(cli_version: object) -> str:
+    """说明里「gherkai <写出版本> 写出」一段。写出版本是头里的原值，来自记录、不受信：不是字符串（含缺席与 null）或为空串时算取不到，
+    写「未知」（ADR 0037 决策 7「提交记录里另记的两项」与总则 4），句式不变；是字符串的按 `_WRITER_MAX_BYTES` 截断。"""
+    writer = _clipped(cli_version, _WRITER_MAX_BYTES) if isinstance(cli_version, str) else None
+    return gherkai_release(writer, "写出")
+
+
+def format_mismatch_reason(found: int, cli_version: object) -> str:
+    """后端写进运行态的原因：头里的记录格式版本 found 不是后端的（ADR 0031 决定三说明表下第一句）。cli_version 是头里原样的写出版本。"""
+    return (f"这个 run 的记录格式版本是 {_number(found)}（由 {_written_by(cli_version)}），"
+            f"后端执行的是 {RUN_RECORD_FORMAT_VERSION}，后端不再执行它。")
+
+
+def protocol_mismatch_reason(found: int) -> str:
+    """后端写进运行态的原因：运行定义记下的 worker 协议版本 found 不是后端的（ADR 0031 决定三说明表下第二句）。不带写出版本：写出版本
+    只随记录格式版本不合的说明出现（ADR 0037 决策 7 总则 4）。"""
+    return f"这个 run 记下的 worker 协议版本是 {_number(found)}，后端是 {WORKER_PROTOCOL_VERSION}，后端不再执行它。"
+
+
+def format_mismatch_view_message(run_id: str, found: int, cli_version: object, *, cli_release: str | None) -> str:
+    """命令行查看（`status`、`explain`）与等待中的 `status --wait` 遇到记录格式版本 found 与本机不同的 run 时，以退出码 2 结束的那一句
+    （ADR 0037 决策 7「说明的要点」表「查看或等待：记录格式不同」一行）：这个 run 的号与写出版本、本机的发行版本与号，末尾加固定话。
+    cli_version 是头里原样的写出版本；cli_release 是本机的发行版本，由调用点传入，取不到为 None（写「未知」）。"""
+    return (f"run {run_id} 的记录格式版本是 {_number(found)}（由 {_written_by(cli_version)}），"
+            f"本机 {gherkai_release(cli_release, '读写的是')} {RUN_RECORD_FORMAT_VERSION}，没有读取它的其余记录。"
+            f"{DATA_VERSIONS_MUST_MATCH}")
+
+
+def format_mismatch_settle_reason(found: int, cli_version: object) -> str:
+    """`settle-runs` 跳过记录格式版本 found 与本机不同的 run 时原因列的那一句（ADR 0037 决策 7「说明的要点」表「settle-runs 的原因列」
+    一行），不加固定话：命令照常往下处理别的 run。"""
+    return f"记录格式版本 {_number(found)}（由 {_written_by(cli_version)}），本机是 {RUN_RECORD_FORMAT_VERSION}；没有改动它"
 
 
 # ============================================================================

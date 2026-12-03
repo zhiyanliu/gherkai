@@ -42,7 +42,9 @@ SCHEDULE_NAME_DIGEST_LEN = 20
 # timeout_scheduler_role_name。带 prefix 的资源名里它最长，IAM 角色名的上限因此决定 prefix 的长度上限（prefix_max_len）。
 BASE_TIMEOUT_SCHEDULER_ROLE = "timeout-scheduler"
 IAM_ROLE_NAME_MAX_LEN = 64  # AWS IAM 对角色名的长度上限
-# task-def / container：按 job.engine 拼 `{prefix}{engine}-worker`（对称 EngineResolver 按 engine 选）。
+# task-def / container：按 job.engine 拼 `{prefix}{engine}-worker`（对称 EngineResolver 按 engine 选）。引擎名的封闭集合在 core
+# （`gherkai_core.model.ENGINES`，读运行定义时按它核）；本模块零依赖、不 import core，字面量两处各有，`runtime/tests/test_names_worker.py`
+# 钉住两者相同。
 ENGINES = ("novaact", "midscene")
 
 # 云端后端接口版本（ADR 0037 决策 7）：命令行工具与部署命令所依赖的已部署后端约定的编号，它管的范围见该决策「三个号各管什么」。正整数，

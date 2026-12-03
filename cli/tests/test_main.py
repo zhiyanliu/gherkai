@@ -1898,10 +1898,11 @@ def test_terminal_status_consumers_use_core_single_source():
 def test_render_status_shows_run_level_message_in_text_and_json(capsys):
     """run 级消息（ADR 0037 决策 7）：文本在状态行下多一行、--json 多一个键；没有消息时两处都没有。退出码不变（error 仍 1）。"""
     from gherkai_core.model import RunState
-    told = RunState(run_id="r", status=Status.ERROR, jobs={}, message="提交记录不能由本后端执行：结构版本 2，本后端认 1")
+    from gherkai_core.run_status import DEFINITION_CONTRACT_REASON
+    told = RunState(run_id="r", status=Status.ERROR, jobs={}, message=DEFINITION_CONTRACT_REASON)
     assert m._render_status(told, _args(), locations=_LOCS) == 1
     out = capsys.readouterr().out
-    assert out.splitlines()[0] == "run r: error" and "message=提交记录不能由本后端执行：结构版本 2，本后端认 1" in out
+    assert out.splitlines()[0] == "run r: error" and f"message={DEFINITION_CONTRACT_REASON}" in out
     assert m._render_status(told, _args(json_=True), locations=_LOCS) == 1
     assert json.loads(capsys.readouterr().out)["message"] == told.message
     assert m._render_status(_mk_state(Status.ERROR), _args(json_=True), locations=_LOCS) == 1
@@ -4051,7 +4052,8 @@ def test_explain_exits_2_when_the_definition_is_missing_or_lacks_a_job_of_the_st
     d = json.loads(meta_path.read_text(encoding="utf-8"))
     meta_path.write_text(json.dumps({**d, "jobs": []}), encoding="utf-8")
     rc, out, err = _explain(capsys, root, run_id)
-    assert (rc, out) == (2, "") and "提交记录里没有 job features/login.feature:6 的定义" in err
+    assert (rc, out) == (2, "") and err.splitlines() == [
+        f"run {run_id} 的提交记录不完整或形态不对（其中没有 job features/login.feature:6 的定义），本命令不能显示它。"]
     meta_path.unlink()
     rc, out, err = _explain(capsys, root, run_id, "--json")
     assert (rc, out) == (2, "") and f"run {run_id} 的提交记录不存在，读不到它的 job 定义" in err
@@ -5257,6 +5259,94 @@ def test_explain_exits_2_when_the_named_detail_cannot_be_read(tmp_path, capsys):
     assert rc == 2 and out == "" and "属于 job b" in err
 
 
+def _detail_unreadable_line(run_id: str, scope_id: str) -> str:
+    """explain 读到解析不了的判定明细时的那一句，两个后端相同。"""
+    return (f"run {run_id} 中 job {scope_id} 的判定明细读不出：内容不完整或形态不对。"
+            "这个 job 的状态仍可用 status 查看；要看它的判定明细，需要重新执行。")
+
+
+def _tamper_scenario_status(d):
+    d["scenarios"][0]["status"] = "aborted"  # aborted 只在 job 级与 run 级出现，不是判定明细里 scenario 的取值
+
+
+def _tamper_step_status(d):
+    d["scenarios"][0]["steps"][0]["status"] = "pending"
+
+
+def _tamper_drop_scenarios(d):
+    del d["scenarios"]  # 判定轴上的键：缺键不读成空
+
+
+def _tamper_session_origin(d):
+    d["sessions"] = [{"session_id": "s-1", "name": "browser", "origin": "elsewhere", "release": None}]
+
+
+def _tamper_job_engine(d):
+    d["job"]["engine"] = "selenium"  # 明细里嵌的 job 定义同样按运行定义的读法核
+
+
+# 判定明细读得到而解析不了的几种写法（ADR 0037 决策 7「读的一方」：判定轴上的键缺席、封闭集合外的取值都按违约处理）
+_DETAIL_TAMPERS = [_tamper_scenario_status, _tamper_step_status, _tamper_drop_scenarios, _tamper_session_origin, _tamper_job_engine]
+
+
+def _failed_detail(job) -> "JobResult":
+    from gherkai_core.model import ScenarioResult, StepResult
+
+    return JobResult(job=job, status=Status.FAILED, scenarios=[ScenarioResult(
+        scenario_id=job.scenarios[0].id, status=Status.FAILED, steps=[StepResult(index=0, status=Status.FAILED)])])
+
+
+@pytest.mark.parametrize("tamper", [*_DETAIL_TAMPERS, "not-json", "not-utf-8"],
+                         ids=lambda t: t if isinstance(t, str) else t.__name__.removeprefix("_tamper_"))
+def test_explain_exits_2_with_one_sentence_when_the_named_detail_cannot_be_parsed(tmp_path, capsys, tamper):
+    """被点名的那一份读得到而解析不了（被改坏、或不合约定）：点名与不点名 scope、人读与 `--json` 都以退出码 2 结束，stderr 只有点名
+    这个 job 的一句，stdout 为空、不打回溯（ADR 0041 决策七「不合约定的记录」①）；没受影响的 job 照常可读。"""
+    run_id = "20260910T080630Z-9fa26b"
+    root, run_store, result_store, jobs = _explain_two_job_run(tmp_path, run_id)
+    ra, rb = (_save_detail(result_store, run_id, _failed_detail(jobs[sid])) for sid in ("a", "b"))
+    assert run_store.commit_job_states(run_id, [JobState("a", Status.FAILED, result_id=ra),
+                                                JobState("b", Status.FAILED, result_id=rb)], ended_at="t9") == CommitOutcome.ENDED_RUN
+    path = root / run_id / "jobs" / f"{ra}.json"
+    if tamper == "not-json":
+        path.write_text("{", encoding="utf-8")
+    elif tamper == "not-utf-8":
+        path.write_bytes(b"\xff\xfe")
+    else:
+        d = json.loads(path.read_text(encoding="utf-8"))
+        tamper(d)
+        path.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    for flags in ((), ("a",), ("--json",), ("a", "--json")):
+        rc, out, err = _explain(capsys, root, run_id, *flags)
+        assert (rc, out, err.splitlines()) == (2, "", [_detail_unreadable_line(run_id, "a")]), flags
+    assert _explain(capsys, root, run_id, "b")[0] == 0
+
+
+@pytest.mark.parametrize("tamper", _DETAIL_TAMPERS, ids=lambda t: t.__name__.removeprefix("_tamper_"))
+def test_explain_cloud_exits_2_with_the_same_sentence_when_the_named_detail_cannot_be_parsed(monkeypatch, capsys, tamper):
+    """云端读回的那一份解析不了：与本机同一句、以退出码 2 结束，stdout 为空（同一种情形两个后端的说明相同）。判定存储按真实的读法解析
+    改坏的内容（`serialize.job_result_from_dict`），不按读取失败说明。"""
+    from gherkai_core.model import JobState, RunState
+    from gherkai_core.serialize import job_result_from_dict, job_result_to_dict
+
+    job = _explain_job()
+    state = RunState(run_id="r", status=Status.FAILED, ended_at="t9",
+                     jobs={job.scope_id: JobState(job.scope_id, Status.FAILED, claimed_at=_CLOUD_CLAIMED, result_id=_CLOUD_RESULT_ID)})
+    d = job_result_to_dict(_failed_detail(job))
+    tamper(d)
+
+    class _TamperedStore:
+        def load_job_result(self, run_id, result_id):
+            return job_result_from_dict(json.loads(json.dumps(d)))
+
+    run_store = _explain_cloud_stores(None, state)[0]
+    stub_backend_data_versions(monkeypatch)
+    monkeypatch.setattr(m.compose, "build_cloud_stores", lambda **kw: (run_store, _TamperedStore(), object()))
+    for flags in ((), ("--json",)):
+        rc = m.main(["explain", "r", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", *flags])
+        cap = capsys.readouterr()
+        assert (rc, cap.out, cap.err.splitlines()) == (2, "", [_detail_unreadable_line("r", job.scope_id)]), flags
+
+
 def _unreadable_file(request, path: Path) -> None:
     """把这个文件的权限改成谁都读不了，用例结束时改回。root 不受文件权限限制，那时跳过。"""
     import os
@@ -5333,8 +5423,7 @@ def test_explain_exits_2_when_the_submission_record_has_a_readable_header_but_ma
         rc, out, err = _explain(capsys, root, run_id, *flags)
         assert (rc, out) == (2, ""), flags
         [line] = err.splitlines()
-        assert line.startswith("这个 run 的提交记录不完整或形态不对，本机不能读取它：") and "Traceback" not in err, flags
-        assert "不存在" not in line, flags
+        assert line == f"run {run_id} 的提交记录不完整或形态不对，本命令不能显示它。" and "Traceback" not in err, flags
 
 
 def test_explain_takes_the_status_of_a_job_with_a_detail_from_the_run_state(tmp_path, capsys):

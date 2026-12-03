@@ -53,10 +53,11 @@ from gherkai_core.run_deadline import deadline_from_iso
 from gherkai_core.run_status import CommitOutcome, RunEnding, check_new_run, check_running_write, commit_applied, ending_applied
 from gherkai_core.serialize import (
     JOB_STATE_KEYS,
+    RUN_RECORD_FORMAT_VERSION,
     UNREADABLE_RECORD_ERRORS,
     definition_from_json,
+    definition_schema_version,
     listing_deadline,
-    require_definition_schema,
     require_listing_header,
     require_listing_state,
     run_meta_from_dict,
@@ -199,7 +200,7 @@ class RunListingIncomplete(RuntimeError):
 
 
 def _schema_version_attr(item: dict) -> int:
-    """META item 顶层的 schema_version 属性 → 整数：缺这个属性读作 0（早于结构版本号的写端）；DDB 把数值还成 Decimal，须为整数值；
+    """META item 顶层的 schema_version 属性 → 整数：缺这个属性读作 0（1.5 之前写出、没有这个号的记录）；DDB 把数值还成 Decimal，须为整数值；
     显式 null（DDB 的 NULL 类型，读回为 None）、bool、字符串、带小数的值都是定义违约——与本机读头（serialize.definition_schema_version）
     同一口径：区分「缺键」与「值为 null」，不静默转换。"""
     from decimal import Decimal
@@ -285,10 +286,11 @@ def _state_scalars(state: RunState) -> dict:
 
 
 def _run_state_from_item(item: dict) -> RunState:
-    """STATE item → RunState（jobs 原生 Map → dict[scope_id, JobState]）。`load_run_state` 与列举共用这一处，解析点只有一个。"""
+    """STATE item → RunState（jobs 原生 Map → dict[scope_id, JobState]）。`load_run_state` 与列举共用这一处，解析点只有一个。jobs 是
+    判定轴上的属性、恒写：缺这个属性读不出（KeyError），不读成空（读成空会让结束写把这个 run 记成 passed，ADR 0037 决策 7「读的一方」）。"""
     jobs = {
         sid: _job_state_from_item(sid, m)
-        for sid, m in (item.get("jobs") or {}).items()
+        for sid, m in item["jobs"].items()
     }
     hwm = item.get("high_water_mark")
     return RunState(
@@ -329,7 +331,7 @@ def _stopped_by_its_own_claim(error, scope_id: str, token: str) -> bool:
 
 
 def _header_from_item(item: dict) -> tuple[int, str | None]:
-    """META item 顶层的（结构版本, 写端 CLI 版本）：`peek_definition_header` 与列举共用。"""
+    """META item 顶层的（记录格式版本, 写出版本）：`peek_definition_header` 与列举共用。写出版本原样，类型不核。"""
     return _schema_version_attr(item), item.get("cli_version")
 
 
@@ -467,7 +469,7 @@ class DynamoDBRunStore:
             self._table.put_item(Item={
                 "run_id": run_id,
                 _ITEM_TYPE_ATTR: _META,
-                # 结构版本、写端版本与运行期限是 meta_json 里同名键的副本（ADR 0037 决策 7、ADR 0054 决策二），值恒同（同一份
+                # 记录格式版本、写出版本与运行期限是 meta_json 里同名键的副本（ADR 0037 决策 7、ADR 0054 决策二），值恒同（同一份
                 # meta_dict）：只读头的各处用投影只取它们、不解析 meta_json、不取 jobs 对象
                 "schema_version": meta_dict["schema_version"],
                 "cli_version": meta_dict["cli_version"],
@@ -892,9 +894,11 @@ class DynamoDBRunStore:
         """读整份运行定义（ADR 0030 决定六「云端提交记录」条的「读整份定义」一项）：强一致读头，按头里的 `jobs_ref` 取 jobs 对象，
         与 meta_json 拼回运行定义；头不在返回 None。没有注入 jobs 对象的存取即抛（装配缺失），先于任何读。
 
-        结构版本先于取 jobs 对象核对：不是本读端认的即抛 `UnsupportedDefinitionSchema`，不取 jobs 对象。头缺 `jobs_ref`、meta_json 里
-        另有 jobs、地址或 jobs 对象的内容形态不对、拼回的运行定义里有形态不对的字段，都是定义违约（`DefinitionContractError`）。取 jobs 对象的那一次读失败抛
-        `JobsObjectUnreadable`（带错误种类，见 `jobs_object`），它不是定义违约：读端若把可重试的故障当定义违约，会把它永久记成 error。
+        先核头顶层的记录格式版本（与闸读的是同一个属性，ADR 0030 决定六「云端提交记录」条）：不是本读端的即抛
+        `UnsupportedDefinitionSchema`（两边的号与写出版本都取自头的顶层），不解析 meta_json、不取 jobs 对象；顶层不是整数是定义违约。
+        之后头缺 meta_json 或 `jobs_ref`、meta_json 里的记录格式版本与顶层的不同或另有 jobs、地址或 jobs 对象的内容形态不对、拼回的
+        运行定义里有形态不对的字段，都是定义违约（`DefinitionContractError`）。取 jobs 对象的那一次读失败抛 `JobsObjectUnreadable`
+        （带错误种类，见 `jobs_object`），它不是定义违约：读端若把可重试的故障当定义违约，会把它永久记成 error。
 
         等于 `read_head` 之后 `meta_from_head`：云端后端各入口共用的闸把这两步分开做，中间先看头里的记录格式版本。"""
         self._require_jobs_objects()
@@ -909,25 +913,30 @@ class DynamoDBRunStore:
         云端后端各入口共用的闸的第二步用它（ADR 0054 决策九「落实时，后端各入口先过同一道闸」）：先看头里的记录格式版本
         （`SubmissionHead.schema_version`），不是本格式的不取 jobs 对象；是本格式的再经 `meta_from_head` 拼回整份运行定义，头只读这一次。
         运行态读不出时，后端到期结束只读头里的记录格式版本与期限（`SubmissionHead.deadline`），不拼回运行定义。
-        只要结构版本、写端版本与期限的各处用 `peek_definition_header`（投影只取这三个属性）。"""
+        只要记录格式版本、写出版本与期限的各处用 `peek_definition_header`（投影只取这三个属性）。"""
         item = self._table.get_item(Key={"run_id": run_id, _ITEM_TYPE_ATTR: _META}, ConsistentRead=True).get("Item")
         return None if item is None else SubmissionHead(run_id=run_id, item=item)
 
     def meta_from_head(self, head: SubmissionHead) -> RunMeta:
-        """由 `read_head` 读到的头拼回整份运行定义：解析 meta_json、核对其中的结构版本，再按头里的 `jobs_ref` 取 jobs 对象，不另读头。
-        没有注入 jobs 对象的存取即抛（装配缺失）。异常同 `load_run_meta`；头缺 meta_json 或它不是字符串同样是定义违约。
+        """由 `read_head` 读到的头拼回整份运行定义：先核头顶层的记录格式版本，再解析 meta_json、核对其中的副本与顶层相同，再按头里的
+        `jobs_ref` 取 jobs 对象，不另读头。没有注入 jobs 对象的存取即抛（装配缺失）。异常同 `load_run_meta`。闸在调用它之前已核过顶层的
+        号是后端的，所以从闸来的调用不会得到 `UnsupportedDefinitionSchema`；顶层是本格式、副本不是时两处本该恒同而不同，按定义违约。
 
         jobs 对象取回之后，拼回运行定义时读到的内容形态不对（如额外请求头不是对象、job 列表里的 scenarios 为 null），按
         `serialize.UNREADABLE_RECORD_ERRORS` 的口径一律归为定义违约：`run_meta_from_dict` 对其中几种形态抛的是 AttributeError、
         TypeError 或 ValueError，不归类就会被调用方当成读取失败，云端推进器对这条记录一再重试、永远结束不了这个 run。只包这一步：
         取 jobs 对象时 S3 之外的异常（注入的句柄不对一类的装配错误）不是记录的内容，原样抛出。"""
         jobs_objects = self._require_jobs_objects()
+        found = head.schema_version()
+        if found != RUN_RECORD_FORMAT_VERSION:
+            raise UnsupportedDefinitionSchema(found, RUN_RECORD_FORMAT_VERSION, cli_version=head.cli_version)
         item = head.item
         meta_json = item.get("meta_json")
         if not isinstance(meta_json, str):
             raise DefinitionContractError("提交记录的头缺 meta_json，或它不是字符串")
         meta_dict = definition_from_json(meta_json)
-        require_definition_schema(meta_dict)
+        if definition_schema_version(meta_dict) != found:
+            raise DefinitionContractError("提交记录 meta_json 里的记录格式版本与头的顶层不同")
         if "jobs_ref" not in item:
             raise DefinitionContractError("提交记录的头缺 jobs_ref，找不到其中的 job 列表")
         if "jobs" in meta_dict:
@@ -943,9 +952,9 @@ class DynamoDBRunStore:
             raise DefinitionContractError(f"提交记录里的运行定义形态不对（{type(exc).__name__}：{exc}）") from exc
 
     def peek_definition_header(self, run_id: str) -> DefinitionHeader | None:
-        """META item 顶层的结构版本、写端 CLI 版本与运行期限（语义见 RunStore port，ADR 0037 决策 7）；item 不存在返回 None，没有结构
-        版本读作 0，结构版本不是整数抛 DefinitionContractError。一次强一致的 GetItem，ProjectionExpression 只取这三个属性：不拖回
-        meta_json、不取 jobs 对象，不要 jobs 对象的注入与产物桶的读权限。"""
+        """META item 顶层的记录格式版本、写出版本与运行期限（语义见 RunStore port，ADR 0037 决策 7）；item 不存在返回 None，没有记录
+        格式版本读作 0，它不是整数抛 DefinitionContractError，写出版本原样返回、类型不核。一次强一致的 GetItem，ProjectionExpression
+        只取这三个属性：不拖回 meta_json、不取 jobs 对象，不要 jobs 对象的注入与产物桶的读权限。"""
         resp = self._table.get_item(
             Key={"run_id": run_id, _ITEM_TYPE_ATTR: _META},
             ConsistentRead=True,
@@ -1110,7 +1119,7 @@ class DynamoDBRunStore:
             meta_item = items.get((run_id, _META))
             try:
                 header = require_listing_header(_header_from_item(meta_item)) if meta_item is not None else None
-            except ValueError:  # 结构版本不是整数、写端版本不是字符串（DefinitionContractError）：头部解析不了，与本机同读作 None
+            except ValueError:  # 记录格式版本不是整数、写出版本不是字符串（DefinitionContractError）：头部解析不了，与本机同读作 None
                 header = None
             # 运行期限与头部同在 META 里、同一批读回，只对记录格式与本机相同的 run 读（`listing_deadline`）
             deadline = listing_deadline(header, meta_item.get("deadline_at")) if meta_item is not None else None

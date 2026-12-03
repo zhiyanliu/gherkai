@@ -245,8 +245,9 @@ class RunStore(Protocol):
     def load_run_state(self, run_id: str) -> RunState | None: ...
     # —— 提交记录的头（ADR 0037 决策 7）：run 记录格式版本、写出版本与运行期限，一次读出（`DefinitionHeader`）。status / explain 在读
     #    任何别的东西之前先核记录格式版本，不带 --wait 的 status 再用期限给期限提示（ADR 0041 决策七「人读形态」）。不读整份 definition
-    #    （云端整读另要取产物桶里的 jobs 对象，多一次 S3 请求与一份权限）。run 不存在返回 None；缺结构版本号读作 0（早于结构版本号的
-    #    写端）；结构版本不是整数抛 DefinitionContractError；期限的取法见 `DefinitionHeader`。读取本身的失败照常抛出。——
+    #    （云端整读另要取产物桶里的 jobs 对象，多一次 S3 请求与一份权限）。run 不存在返回 None；缺记录格式版本读作 0（1.5 之前写出、
+    #    没有这个号的记录）；读到了内容而解析不了（本机的编码不对、不是 JSON 对象）或记录格式版本不是整数抛 DefinitionContractError；
+    #    写出版本原样返回、类型不核；期限的取法见 `DefinitionHeader`。读取本身的失败照常抛出。——
     def peek_definition_header(self, run_id: str) -> DefinitionHeader | None: ...
 
     # —— 列举（ADR 0041 决策七「core 端口」）：`list-runs` 用，只读 ——

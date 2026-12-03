@@ -11,6 +11,7 @@ from pathlib import Path
 from gherkai_core.adapters.run_store import run_dir
 from gherkai_core.model import (EVIDENCE_REF_KIND, TERMINAL_STATUSES, Event, Job, JobResult, RunListing, RunResult, RunState,
                                 SessionRecord, Status)
+from gherkai_core import run_status
 from gherkai_core.redact import redact_deep
 from gherkai_core.run_deadline import overdue_at, past_overdue
 from gherkai_runtime import settle
@@ -431,7 +432,7 @@ def _not_yet_overdue() -> str:
     return f"还没有到可以记为已结束的时刻（{settle.overdue_phrase()}）"
 
 
-# 提交记录读不出的两种情形（期限因此读不出）在说明里的说法；结构版本不认（别的版本写出）另有一句，见 settle_reason_text
+# 提交记录读不出的两种情形（期限因此读不出）在说明里的说法；记录格式版本与本机不同（别的格式写出）另有一句，见 settle_reason_text
 _DEFINITION_PROBLEM = {settle.DefinitionRead.MISSING: "不存在", settle.DefinitionRead.MALFORMED: "不完整或形态不对"}
 
 
@@ -467,10 +468,8 @@ def settle_reason_text(r: settle.SettleResult, *, cloud: bool) -> str:
     读不出时「怎么办」按它选句（本机是这个 run 目录，云端是运行状态表里的这条记录）。"""
     R = settle.Reason
     if r.reason is R.OTHER_VERSION:
-        e = r.definition_error
-        by = f"gherkai {e.cli_version}" if getattr(e, "cli_version", None) else "另一个版本的 gherkai（版本未知）"
-        return (f"提交记录由 {by} 写出（记录是第 {e.found} 版，本版本只认第 {e.supported} 版）：本版本不处理它，"
-                "请用写出它的版本处理")
+        e = r.definition_error  # UnsupportedDefinitionSchema：这个 run 的记录格式版本与原样的写出版本，句子在 core 一处拼出
+        return run_status.format_mismatch_settle_reason(e.found, e.cli_version)
     if r.reason is R.UNREADABLE:
         remedy = cloud_unreadable_state_remedy() if cloud else unreadable_state_remedy(None)
         return f"运行状态记录读不出（{r.state_error}）：{remedy}"

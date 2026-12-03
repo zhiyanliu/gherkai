@@ -29,6 +29,7 @@ import pytest
 import gherkai_cli.__main__ as m
 from gherkai_core.adapters.run_store import run_dir
 from gherkai_core.adapters.run_store.local import LocalRunStore
+from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH, gherkai_release
 from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Status, Step
 from gherkai_core.run_status import run_status_of
 from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION, instant_to_iso
@@ -169,8 +170,8 @@ def test_settle_runs_lists_every_local_reason_in_the_table_and_in_json(tmp_path,
         assert _row(out, alive) == [alive, "跳过", f"{HELD_BY_SOMEONE}；{NOT_YET}"]
         assert _row(out, paused) == [paused, "已记为已结束", "已超过允许运行的时间"]
         assert _row(out, broken) == [broken, "跳过", f"运行状态记录读不出（{broken_error}）：{UNREADABLE_REMEDY}"]
-        assert _row(out, other) == [other, "跳过", f"提交记录由 gherkai 9.9.0 写出（记录是第 {RUN_RECORD_FORMAT_VERSION + 1} 版，"
-                                                   f"本版本只认第 {RUN_RECORD_FORMAT_VERSION} 版）：本版本不处理它，请用写出它的版本处理"]
+        assert _row(out, other) == [other, "跳过", f"记录格式版本 {RUN_RECORD_FORMAT_VERSION + 1}（由 gherkai 9.9.0 写出），"
+                                                   f"本机是 {RUN_RECORD_FORMAT_VERSION}；没有改动它"]
         assert _row(out, nfs) == [nfs, "跳过", "run 目录所在的文件系统是 nfs，本机后端不支持，无法确认执行它的进程是否还在"]
         assert _row(out, STAGING_HEADER) == [STAGING_HEADER, "处置", "原因"]
         assert _row(out, leftover.name) == [leftover.name, "已删除", "-"]
@@ -857,14 +858,9 @@ def test_status_wait_json_merges_settling_into_the_line_it_exits_2_with(tmp_path
     # 提交记录不完整：处置之后显示时与不带 --wait 的 status 一样以 2 结束、没有 JSON 文档；--json 下标准错误只有诊断，已把它记为已结束
     # 这件事（连同报告没有生成）并进以 2 结束的那一句
     assert (rc, out) == (2, "")
-    try:
-        json.loads("{")
-    except ValueError as e:
-        why = str(e)
     assert err.splitlines() == [
         f"本命令已把 run {run_id} 记为已结束（报告没有生成：这个 run 的提交记录不完整或形态不对，报告要按提交记录列出各个 job），"
-        f"但显示不了它：这个 run 的提交记录不完整或形态不对，本机不能读取它：definition 不是合法的 JSON（{why}）"
-        "（用写出它的那个版本查看，或重新提交）"]
+        f"但显示不了它：run {run_id} 的提交记录不完整或形态不对，本命令不能显示它。"]
     assert _state(root, run_id).status is Status.ABORTED
 
 
@@ -907,7 +903,7 @@ def test_status_wait_on_a_malformed_definition_tells_once_then_settles_and_shows
                         "把它记为已结束；可按 Ctrl-C 停止等待。")
     assert lines[1] == (f"本命令已把 run {run_id} 记为已结束：执行它的 gherkai 进程已退出；报告没有生成：这个 run 的提交记录不完整或形态"
                         "不对，报告要按提交记录列出各个 job。")
-    assert lines[2].startswith("这个 run 的提交记录不完整或形态不对，本机不能读取它：") and len(lines) == 3
+    assert lines[2] == f"run {run_id} 的提交记录不完整或形态不对，本命令不能显示它。" and len(lines) == 3
 
 
 @pytest.mark.parametrize("machine", [False, True], ids=["text", "json"])
@@ -1352,8 +1348,9 @@ def test_status_wait_on_a_run_written_by_another_version_exits_2_before_waiting(
     rc, out, err = _status(capsys, run_id, "--report-dir", str(root), "--wait")
     assert (rc, out) == (2, "")
     assert err.splitlines() == [
-        f"这个 run 的提交记录由更新版本的 gherkai 9.9.0 写出，本机的 gherkai 读不懂它的记录格式（记录是第 {RUN_RECORD_FORMAT_VERSION + 1} "
-        f"版，本机支持第 {RUN_RECORD_FORMAT_VERSION} 版）。请升级本机的 gherkai：uv tool upgrade gherkai"]
+        f"run {run_id} 的记录格式版本是 {RUN_RECORD_FORMAT_VERSION + 1}（由 gherkai 9.9.0 写出），"
+        f"本机 {gherkai_release(m._installed_version(), '读写的是')} {RUN_RECORD_FORMAT_VERSION}，没有读取它的其余记录。"
+        f"{DATA_VERSIONS_MUST_MATCH}"]
     assert _bytes(root, run_id) == before
 
 

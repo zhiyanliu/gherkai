@@ -17,10 +17,12 @@ from typing import Literal, NamedTuple, NewType, get_args
 # （Path("s3://b/x") → "s3:/b/x"）。零运行时成本、零依赖：NewType 仅供命名/静态意图，运行时即 str。
 ResourceUri = NewType("ResourceUri", str)
 
-# 本模块里的封闭集合（ADR 0037 决策 7「加号的纪律」第 6 问里的 step 参数的 kind、目标的 device 与 ui_kind、会话的 origin 与 release、
-# explain 解引用的产物 kind）各是一个公开的具名元组，只在这里定义。带 Literal 类型的，元组由类型取出，类型注解与取值只有一份。
-# 按它们核取值的解析处：serialize 读运行定义里的 step 参数，wire 的事件字段表核 origin 与 release，scope 核 @device 标签；目标的两个
-# 维度经合法组合 VALID_TARGETS 核（target 核运行定义，compose 核能力自述）；explain 按 EVIDENCE_REF_KIND 取证据。
+# 本模块里的封闭集合（ADR 0037 决策 7「加号的纪律」第 6 问里的 step 参数的 kind、引擎名、目标的 device 与 ui_kind、判定明细里
+# scenario 与 step 级的状态值、会话的 origin 与 release、explain 解引用的产物 kind）各是一个公开的具名元组，在这里定义；引擎名另在
+# runtime 的命名真源有一份同值的字面量（见下 `ENGINES`）。带 Literal 类型的，元组由类型取出，类型注解与取值只有一份。按它们核取值的解析处（集合外的值按违约处理，同一决策「读的一方」）：serialize 读运行
+# 定义里的 step 参数与 job 的引擎名、读判定明细里 scenario 与 step 的状态值与会话的 origin 与 release，wire 的事件字段表核 origin 与
+# release，scope 核 @device 标签；目标的两个维度经合法组合 VALID_TARGETS 核（target 核运行定义，compose 核能力自述）；explain 按
+# EVIDENCE_REF_KIND 取证据。
 
 # ============================================================================
 # 输入侧：plan(ADR 0025) 产出、喂给 worker(ADR 0024 输入) 的形状
@@ -147,6 +149,12 @@ class DeviceFarmRequest:
     provider: Literal["aws-device-farm"] = "aws-device-farm"
 
 
+# 引擎名（ADR 0016）：运行定义里 job 的 engine 只取这几个，读运行定义时按它核（`serialize.job_from_dict`），集合外的按定义违约。
+# runtime 的命名真源另有一份同值的字面量（`gherkai_runtime.names.ENGINES`：那个模块零依赖、不 import core），测试钉住两者相同。
+EngineName = Literal["novaact", "midscene"]
+ENGINES: tuple[str, ...] = get_args(EngineName)
+
+
 @dataclass(frozen=True)
 class Job:
     """一个 job 就是一个 scope、一个会话边界，也就是 schedule 交给单个 worker 的活（ADR 0016/0024/0025）。"""
@@ -241,6 +249,11 @@ _PRE_TERMINAL: frozenset[Status] = frozenset({Status.PENDING, Status.RUNNING})
 # 只有新增**前置态**才需动 `_PRE_TERMINAL`（届时 run 状态的取法 `run_status.run_status_of` 同批核对）。
 # 恒等于 `_STATUS_SEVERITY` 的键集（severity 只给终态定义，决定二）。
 TERMINAL_STATUSES: frozenset[Status] = frozenset(Status) - _PRE_TERMINAL
+
+# 判定明细里 scenario 级与 step 级的状态取值：worker 上报的三种判定（`wire.WIRE_STATUSES`），与 core 合成的 skipped（scope 内短路的 step、
+# scope 级 error 之后零事件的 scenario，ADR 0031 决定六）。aborted 只在 job 级与 run 级出现，前置态不进判定明细。读判定明细时按它核
+# （`serialize.job_result_from_dict`）。
+DETAIL_STATUSES: tuple[str, ...] = (Status.PASSED.value, Status.FAILED.value, Status.ERROR.value, Status.SKIPPED.value)
 
 
 def severity(status: Status) -> int:
@@ -701,8 +714,9 @@ class RunState:
     high_water_mark: int | None = None
     # run 级说明：run 结束的原因，随结束写（`RunStore.end_run`，句子取自 `run_status.RUN_ENDINGS`）的同一次条件写落库，让 `status`
     # 看得见原因（团队成员未必有 CloudWatch 的读权限）。写入方：执行方按运行期限、fail-fast 或使用方中断结束仍有 job 没有启动的 run
-    # 时（ADR 0031 决定三「结束写」小节的说明表；RunResult.message 取的就是它）；云端推进器读不到可用的运行定义时（结构版本不是本后端
-    # 认的、定义违约、缺 worker 镜像版本），这几种情形经运行定义不可用的结束写写下。job 都由执行结果结束的 run 没有它。
+    # 时（ADR 0031 决定三「结束写」小节的说明表；RunResult.message 取的就是它）；云端推进器读不到可用的运行定义、或 run 由别的格式写出
+    # 时（记录格式版本或运行定义记下的 worker 协议版本不是后端的、提交记录不完整或形态不对、没有记下 worker 镜像，四句原因在
+    # `run_status`），经结束写的 error 变体写下。job 都由执行结果结束的 run 没有它。
     # 边界：job 级原因（判定、超时、中止、worker 退出）一律留在 job 上（判定明细与 explain）。omit-when-None（同 started_at）。
     message: str | None = None
     # 认领计数：这个 run 上认领成功的次数。建 run 时为 0，每次 try_claim_job 成功时在同一次原子写里加一，认领失败与其它写入口
@@ -716,12 +730,13 @@ class DefinitionHeader(NamedTuple):
     对端口的列举，ADR 0037 决策 7）。`status` 与 `explain` 先拿前两项过记录格式版本的闸，不带 `--wait` 的 `status` 再用期限给期限提示
     （ADR 0041 决策七「人读形态」）。
 
-    `schema_version` 缺键读作 0（早于记录格式版本号的写端）；`cli_version` 是头里原样的写出版本，没有时为 None。`deadline_at` 带时区，
-    只对记录格式与本机相同的 run 读（`serialize.listing_deadline`），记录格式不同、没有这一项或不是合法的期限（取法见
-    `run_deadline.deadline_from_iso`）时为 None：期限在只读头的各处只用于提示与展示，读不到不是错误。"""
+    `schema_version` 缺键读作 0（1.5 之前写出、没有这个号的记录）；`cli_version` 是头里原样的写出版本：来自记录、不受信、类型不核，
+    没有这一项时为 None，也可能不是字符串（用到它的说明不是字符串即写「未知」，`run_status`）。`deadline_at` 带时区，只对记录格式与
+    本机相同的 run 读（`serialize.listing_deadline`），记录格式不同、没有这一项或不是合法的期限（取法见 `run_deadline.deadline_from_iso`）
+    时为 None：期限在只读头的各处只用于提示与展示，读不到不是错误。"""
 
     schema_version: int
-    cli_version: str | None
+    cli_version: object
     deadline_at: datetime | None
 
 
@@ -733,7 +748,7 @@ class RunListing:
     `state` 是读回的当前运行态；读回了但解析不了（形态违约、状态值本版本不认识、清单要输出的字段类型不对——起止时刻或 run 级
     message 不是字符串）时为 None，即这一行无法读取。
     `detached` 是 run 的后台执行标记（ADR 0034），与运行态存在同一处、读回即有；它是执行环境属性，所以不进 RunState、
-    只作为列举项的字段出现。`header` 是 `RunStore.peek_definition_header` 前两项那一对值（结构版本、写端 CLI 版本），
+    只作为列举项的字段出现。`header` 是 `RunStore.peek_definition_header` 前两项那一对值（记录格式版本、写出版本），
     提交记录不存在、内容解析不了或写端版本不是字符串时为 None。
     `deadline_at` 是提交记录里的运行期限（ADR 0054 决策二），带时区；与头部同一次读出，只对记录格式与本机相同的 run 读
     （`serialize.listing_deadline`），读不到（头读不到、记录格式不同、没有这一项或不是合法的期限）为 None。清单的期限提示

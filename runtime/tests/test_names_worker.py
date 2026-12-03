@@ -94,6 +94,14 @@ def test_state_worker_task_def_arns_attr_matches_ddb_writer():
     assert names.STATE_WORKER_TASK_DEF_ARNS_ATTR == ddb._WORKER_TASK_DEF_ARNS_ATTR
 
 
+def test_engine_names_match_the_closed_set_in_core():
+    """引擎名：`names.ENGINES`（命名真源，零依赖、不 import core）与 core 里读运行定义时核的封闭集合（`gherkai_core.model.ENGINES`）
+    逐项相同、次序相同：任何一边加减引擎而另一边没有跟上，这里失败。"""
+    from gherkai_core import model
+
+    assert names.ENGINES == model.ENGINES
+
+
 def test_status_group_names_match_ddb_writer():
     """状态分组的属性名与 live 分组值：`names` 的读端常量与 `DynamoDBRunStore` 的写端逐字一致（ADR 0030 决定六；清理与
     `list-runs` 按它们查状态分组索引）。live 值经写端的派生函数取，两个非终态都落在它上，终态各自取状态值、不与它相同。"""

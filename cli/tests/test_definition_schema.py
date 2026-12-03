@@ -1,7 +1,9 @@
-"""definition 结构版本闸门在 CLI 的接线（ADR 0037 决策 7「各入口比什么」表「查看」一行）：status / explain 读任何别的
-东西之前先核结构版本，不等于本版本支持的即以退出码 2 结束并点名写端版本；云端只读 META 顶层两个属性。等待中的 status --wait 只拦别的
-版本写出的 run，提交记录不存在或内容不合法的按期限读不出接着等待、可以被处置，处置之后按不带 --wait 的显示规则结束。本机后台推进进程用
-自己生成的那份运行定义推进、不从记录读回，所以没有「读不到可用的运行定义」这一种情形。"""
+"""按 run 比记录格式版本在 CLI 的接线（ADR 0037 决策 7「各入口比什么」表「查看」一行）：status / explain 读任何别的东西之前先比这个
+run 的 run 记录格式版本与本机的，不同即以退出码 2 结束，说明陈述两边的号、写出版本与本机的发行版本（句子在 core 一处拼出，写法与截断见
+core 的 test_run_status.py）；云端只读 META 顶层三个属性。提交记录读得到而读不出（编码不对、不是 JSON 对象、形态违约）走同一个出口，
+说明只陈述它读不出。等待中的 status --wait 只拦别的格式写出的 run，提交记录不存在或内容不合法的按期限读不出接着等待、可以被处置，处置
+之后按不带 --wait 的显示规则结束。本机后台推进进程用自己生成的那份运行定义推进、不从记录读回，所以没有「读不到可用的运行定义」这一种
+情形。"""
 from __future__ import annotations
 
 import json
@@ -11,6 +13,7 @@ import pytest
 
 from gherkai_cli import __main__ as m
 from gherkai_core.adapters.run_store.local import LocalRunStore
+from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH, gherkai_release
 from gherkai_core.model import Status
 from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
 from gherkai_runtime import detached
@@ -71,34 +74,50 @@ def test_fresh_run_writes_current_schema_and_status_explain_read_it(tmp_path, mo
     assert m.main(["explain", run_id, "--report-dir", str(reports)]) == 0
 
 
-@pytest.mark.parametrize("cmd", ["status", "explain"])
-def test_newer_schema_exits_2_naming_writer_and_upgrade(tmp_path, monkeypatch, capsys, cmd):
+def _other_format_sentence(run_id: str, found: int, writer: str) -> str:
+    """查看与等待遇到别的格式写出的 run 时那一句（`run_status.format_mismatch_view_message` 的样例形态），本机的发行版本取 CLI 自己的。"""
+    return (f"run {run_id} 的记录格式版本是 {found}（由 {gherkai_release(writer, '写出')}），"
+            f"本机 {gherkai_release(m._installed_version(), '读写的是')} {RUN_RECORD_FORMAT_VERSION}，没有读取它的其余记录。"
+            f"{DATA_VERSIONS_MUST_MATCH}")
+
+
+@pytest.mark.parametrize("argv_head", [["status"], ["status", "--wait"], ["explain"]], ids=["status", "status-wait", "explain"])
+@pytest.mark.parametrize("version, found", [(RUN_RECORD_FORMAT_VERSION + 1, RUN_RECORD_FORMAT_VERSION + 1),
+                                            (RUN_RECORD_FORMAT_VERSION - 1, RUN_RECORD_FORMAT_VERSION - 1), (None, 0)],
+                         ids=["higher", "lower", "missing-key"])
+def test_a_run_in_another_format_exits_2_with_one_sentence_whatever_the_direction(tmp_path, monkeypatch, capsys, argv_head,
+                                                                                 version, found):
+    """记录格式版本与本机不同（比本机大、比本机小、缺这个号读作 0）：三个查看入口都以退出码 2 结束，标准输出为空，标准错误恰是同一句：
+    这个 run 的号与写出版本、本机的发行版本与号，末尾加固定话；不分方向，不给升级或换用版本的命令。"""
     reports, run_id = _seed_local_run(tmp_path, monkeypatch)
-    _rewrite_schema(reports, run_id, RUN_RECORD_FORMAT_VERSION + 1)
-    argv = [cmd, run_id, "--report-dir", str(reports)] + (["--wait"] if cmd == "status" else [])
-    assert m.main(argv) == 2
-    err = capsys.readouterr().err
-    assert "gherkai 9.9.0" in err and "更新版本" in err and "uv tool upgrade gherkai" in err
-    assert f"第 {RUN_RECORD_FORMAT_VERSION + 1} 版" in err and f"第 {RUN_RECORD_FORMAT_VERSION} 版" in err
+    capsys.readouterr()
+    _rewrite_schema(reports, run_id, version, cli_version="9.9.0")
+    cmd, *rest = argv_head
+    assert m.main([cmd, run_id, *rest, "--report-dir", str(reports)]) == 2
+    cap = capsys.readouterr()
+    assert cap.out == "" and cap.err.splitlines() == [_other_format_sentence(run_id, found, "9.9.0")]
 
 
 @pytest.mark.parametrize("cmd", ["status", "explain"])
-@pytest.mark.parametrize("version", [None, 0], ids=["missing-key", "zero"])
-def test_older_schema_exits_2_pointing_at_the_writer_version(tmp_path, monkeypatch, capsys, version, cmd):
-    # 「用写出它的那个版本查看」给的是遇到它的那条命令：explain 给 explain，不给 status
+@pytest.mark.parametrize("writer", [None, 17], ids=["null", "a-number"])
+def test_a_writer_version_that_is_not_a_string_is_written_as_unknown(tmp_path, monkeypatch, capsys, cmd, writer):
+    """头里的写出版本不是字符串（含 null）算取不到，说明里写「未知」（ADR 0037 决策 7「提交记录里另记的两项」）；它不算头的形态违约：
+    记录格式与本机相同时 status 与 explain 照常显示（读整份运行定义的 explain 同样不因它拒绝），不同时给的仍是记录格式版本那一句。"""
     reports, run_id = _seed_local_run(tmp_path, monkeypatch)
-    _rewrite_schema(reports, run_id, version, cli_version="1.4.9")
+    _rewrite_schema(reports, run_id, RUN_RECORD_FORMAT_VERSION, cli_version=writer)
+    capsys.readouterr()
+    assert m.main([cmd, run_id, "--report-dir", str(reports)]) == 0
+    assert "Traceback" not in capsys.readouterr().err
+    _rewrite_schema(reports, run_id, RUN_RECORD_FORMAT_VERSION + 1, cli_version=writer)
     assert m.main([cmd, run_id, "--report-dir", str(reports)]) == 2
-    err = capsys.readouterr().err
-    assert "更早版本" in err and "重新提交" in err
-    assert f"uvx --from 'gherkai==1.4.9' gherkai {cmd} {run_id} …" in err
+    assert capsys.readouterr().err.splitlines() == [_other_format_sentence(run_id, RUN_RECORD_FORMAT_VERSION + 1, None)]
 
 
 @pytest.mark.parametrize("damage", ["newer-schema", "not-json", "deleted"])
 def test_background_advancer_advances_the_definition_it_generated_without_reading_it_back(tmp_path, monkeypatch, capsys,
                                                                                          inline_children, advanced, damage):
     """本机后台推进进程用自己生成的那份运行定义推进，不从记录读回（ADR 0035 决策 3「本机 `submit`」）：建 run 之后记录里的运行定义被
-    改成更新的结构版本、写坏或删去，它照常回报建成，交给推进的仍是写下时的那一份，运行态不被改写成结束。"""
+    改成别的记录格式版本、写坏或删去，它照常回报建成，交给推进的仍是写下时的那一份，运行态不被改写成结束。"""
     reports = tmp_path / "reports"
     real_assemble = detached.assemble_local_run
     written: list = []
@@ -126,7 +145,8 @@ def test_background_advancer_advances_the_definition_it_generated_without_readin
 
 
 def test_cloud_status_and_explain_peek_meta_header_before_state(monkeypatch, capsys):
-    """云端只读 META 顶层三个属性（投影：结构版本、写出版本与期限），结构版本不等于本版本即退出码 2；之后不再读 STATE。"""
+    """云端只读 META 顶层三个属性（投影：记录格式版本、写出版本与期限），记录格式版本与本机不同即退出码 2，说明与本机同一句；之后
+    不再读 STATE。"""
     reads: list = []
 
     class _Table:
@@ -134,21 +154,22 @@ def test_cloud_status_and_explain_peek_meta_header_before_state(monkeypatch, cap
             reads.append((kw["Key"]["item_type"], kw.get("ProjectionExpression")))
             if kw["Key"]["item_type"] == "META":
                 return {"Item": {"run_id": "r1", "item_type": "META", "schema_version": RUN_RECORD_FORMAT_VERSION + 1, "cli_version": "9.9.0"}}
-            raise AssertionError("结构版本不符时不该再读运行态")
+            raise AssertionError("记录格式版本不同时不该再读运行态")
 
     record: list = []
     _patch_cloud_handles(monkeypatch, record)
     monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _Table())
+    told = [_other_format_sentence("r1", RUN_RECORD_FORMAT_VERSION + 1, "9.9.0")]
     assert m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1"]) == 2
-    assert "gherkai 9.9.0" in capsys.readouterr().err
+    assert capsys.readouterr().err.splitlines()[-1:] == told
     assert reads == [("META", "#sv, #cv, #dl")]
     reads.clear()
     assert m.main(["explain", "r1", "--backend", "cloud", "--region", "us-east-1"]) == 2
-    assert "gherkai 9.9.0" in capsys.readouterr().err and reads == [("META", "#sv, #cv, #dl")]
+    assert capsys.readouterr().err.splitlines()[-1:] == told and reads == [("META", "#sv, #cv, #dl")]
 
 
 def test_schema_gate_runs_before_the_state_file_is_parsed(tmp_path, monkeypatch, capsys):
-    """别的版本写出的 run 目录连运行态的形状都不保证：先核结构版本，再读运行态——否则「请升级」会变成一个解析异常。"""
+    """别的格式写出的 run 目录连运行态的形状都不保证：先比记录格式版本，再读运行态——否则那一句会变成一个解析异常。"""
     reports, run_id = _seed_local_run(tmp_path, monkeypatch)
     _rewrite_schema(reports, run_id, RUN_RECORD_FORMAT_VERSION + 1)
     state = reports / run_id / "run_state.json"
@@ -157,7 +178,7 @@ def test_schema_gate_runs_before_the_state_file_is_parsed(tmp_path, monkeypatch,
     state.write_text(json.dumps(d), encoding="utf-8")
     for cmd in ("status", "explain"):
         assert m.main([cmd, run_id, "--report-dir", str(reports)]) == 2
-        assert "更新版本" in capsys.readouterr().err
+        assert capsys.readouterr().err.splitlines()[-1] == _other_format_sentence(run_id, RUN_RECORD_FORMAT_VERSION + 1, "9.9.0")
 
 
 def _release_on_the_second_poll(monkeypatch, lock_holder) -> list:
@@ -229,19 +250,32 @@ def test_status_wait_settles_a_run_whose_definition_is_unreadable_or_gone(tmp_pa
 
 @pytest.mark.parametrize("argv_head", [["status"], ["status", "--wait"], ["explain"]], ids=["status", "status-wait", "explain"])
 def test_header_stage_contract_violation_exits_2_and_leaves_the_run_untouched(tmp_path, monkeypatch, capsys, argv_head):
-    """读头阶段的形态违约（结构版本字段不是整数）：三个本机读端都以退出码 2 结束并说明，不是裸异常；运行态不被改动、不写 run 级消息
-    （本机读端有退出码可交）。"""
+    """读头阶段的形态违约（记录格式版本不是整数）：三个本机读端都以退出码 2 结束并说明这条提交记录读不出，不是裸异常；说明不带读端的
+    异常文字，也不说用写出它的版本查看；运行态不被改动、不写 run 级消息（本机读端有退出码可交）。"""
     reports, run_id = _seed_local_run(tmp_path, monkeypatch)
     _rewrite_schema(reports, run_id, True)
     before = (reports / run_id / "run_state.json").read_text(encoding="utf-8")
+    capsys.readouterr()
     cmd, *rest = argv_head
     assert m.main([cmd, run_id, *rest, "--report-dir", str(reports)]) == 2
-    assert "提交记录不完整" in capsys.readouterr().err
+    assert capsys.readouterr().err.splitlines() == [f"run {run_id} 的提交记录不完整或形态不对，本命令不能显示它。"]
     assert (reports / run_id / "run_state.json").read_text(encoding="utf-8") == before
 
 
+@pytest.mark.parametrize("cmd", ["status", "explain"])
+def test_a_submission_record_that_is_not_utf8_exits_2_without_a_traceback(tmp_path, monkeypatch, capsys, cmd):
+    """本机 run_meta.json 不是合法的 UTF-8：读到了内容而解析不了，与不是 JSON 同走「提交记录读不出」的出口（ADR 0037 决策 7「查看与
+    处置的出口」），以退出码 2 结束、说明那一句，不打出解码错误的回溯。"""
+    reports, run_id = _seed_local_run(tmp_path, monkeypatch)
+    (reports / run_id / "run_meta.json").write_bytes(b'{"schema_version": 2, "cli_version": "\xff\xfe"}')
+    capsys.readouterr()
+    assert m.main([cmd, run_id, "--report-dir", str(reports)]) == 2
+    cap = capsys.readouterr()
+    assert "Traceback" not in cap.err and cap.err.splitlines() == [f"run {run_id} 的提交记录不完整或形态不对，本命令不能显示它。"]
+
+
 def test_cloud_status_and_explain_report_header_contract_violation_with_exit_2(monkeypatch, capsys):
-    """云端两个读端读 META 头时的形态违约（结构版本字段不是整数）：以退出码 2 结束并说明，不是裸异常；之后不再读运行态。"""
+    """云端两个读端读 META 头时的形态违约（记录格式版本不是整数）：以退出码 2 结束并说明，不是裸异常；之后不再读运行态。"""
     reads: list = []
 
     class _Table:
@@ -256,4 +290,4 @@ def test_cloud_status_and_explain_report_header_contract_violation_with_exit_2(m
     for argv in (["status", "r1", "--backend", "cloud", "--region", "us-east-1"], ["explain", "r1", "--backend", "cloud", "--region", "us-east-1"]):
         reads.clear()
         assert m.main(argv) == 2
-        assert "提交记录不完整" in capsys.readouterr().err and reads == ["META"]
+        assert capsys.readouterr().err.splitlines()[-1] == "run r1 的提交记录不完整或形态不对，本命令不能显示它。" and reads == ["META"]

@@ -21,13 +21,13 @@ from decimal import Decimal
 import pytest
 
 from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Status, Step
-from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
+from gherkai_core.run_status import DEFINITION_CONTRACT_REASON, RUN_ENDINGS, CommitOutcome
 from tests.conftest import jobs_objects_for
 
 _T0 = "2026-11-25T00:00:00Z"
 _CLAIMED = "2026-11-25T00:01:00Z"
 _ENDED = "2026-11-25T02:00:00Z"
-_REASON = "提交记录不完整或形态不对，后端不能执行它；请用与后端同版本的 gherkai 重新提交"
+_REASON = DEFINITION_CONTRACT_REASON  # 样本：四句原因里的一句；写法与截断在 test_run_status.py
 
 
 def _meta(run_id: str, scope_ids: tuple[str, ...]) -> RunMeta:

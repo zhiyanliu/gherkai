@@ -909,8 +909,8 @@ def _gate_definition(run_id: str, common, backend: _Backend) -> _GateResult:
     本该恒同而不同，按形态不对处理。"""
     from gherkai_core.adapters.run_store.ddb import RunStateUnreadable
     from gherkai_core.adapters.run_store.jobs_object import JobsObjectFailure, JobsObjectUnreadable
-    from gherkai_core.errors import DefinitionContractError, UnsupportedDefinitionSchema
-    from gherkai_core.run_status import DEFINITION_CONTRACT_REASON, NO_WORKER_IMAGES_REASON, schema_mismatch_reason
+    from gherkai_core.errors import DefinitionContractError
+    from gherkai_core.run_status import DEFINITION_CONTRACT_REASON, NO_WORKER_IMAGES_REASON, format_mismatch_reason
     from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
 
     run_store = backend.run_store
@@ -923,15 +923,14 @@ def _gate_definition(run_id: str, common, backend: _Backend) -> _GateResult:
     except DefinitionContractError as exc:
         return _end_as_error(run_id, DEFINITION_CONTRACT_REASON, str(exc), backend)
     if version != RUN_RECORD_FORMAT_VERSION:
-        return _end_as_error(run_id, schema_mismatch_reason(version, RUN_RECORD_FORMAT_VERSION, head.cli_version), None,
-                             backend)
+        return _end_as_error(run_id, format_mismatch_reason(version, head.cli_version), None, backend)
     try:
         run_store.state_from_common(common)
     except RunStateUnreadable as exc:
         return _unreadable(run_id, exc)
     try:
         meta = run_store.meta_from_head(head)
-    except (UnsupportedDefinitionSchema, DefinitionContractError) as exc:
+    except DefinitionContractError as exc:
         return _end_as_error(run_id, DEFINITION_CONTRACT_REASON, str(exc), backend)
     except JobsObjectUnreadable as exc:
         if exc.failure is not JobsObjectFailure.MISSING:

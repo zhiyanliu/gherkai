@@ -710,10 +710,10 @@ def test_run_meta_extra_http_headers_multiple_normalize_at_write_side():
     assert run_meta_from_dict(unsorted).extra_http_headers == (("x-tunnel", "b"), ("ngrok-skip-browser-warning", "1"))
 
 
-# ---- definition 的结构版本与固定键集（ADR 0037 决策 7）----
+# ---- definition 的 run 记录格式版本与必有键（ADR 0037 决策 7）----
 
 def test_definition_schema_version_is_written_and_read_end_accepts_only_its_own():
-    """写端恒写整数 schema_version；读端只认当前这一个：缺键读作 0 拒绝、高于拒绝（带写端 cli_version）、不是整数即定义违约；
+    """写端恒写整数 schema_version；读端只认当前这一个：缺键读作 0 拒绝、高于拒绝（带原样的写出版本）、不是整数即定义违约；
     版本核在最前，版本不符时不再看别的键。"""
     from gherkai_core.errors import DefinitionContractError, UnsupportedDefinitionSchema
     from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION, run_meta_from_dict, run_meta_to_dict
@@ -726,7 +726,12 @@ def test_definition_schema_version_is_written_and_read_end_accepts_only_its_own(
     assert (ei.value.found, ei.value.supported, ei.value.cli_version) == (0, 2, None)
     with pytest.raises(UnsupportedDefinitionSchema) as ei:
         run_meta_from_dict({**d, "schema_version": 3, "cli_version": "9.9.0"})
-    assert ei.value.found == 3 and ei.value.cli_version == "9.9.0" and "9.9.0" in str(ei.value)
+    assert ei.value.found == 3 and ei.value.cli_version == "9.9.0"
+    # 异常的文字只进日志，同样只陈述两边的记录格式版本：不分哪一边更新、不给出路（ADR 0037 决策 7 总则 4）；写出版本由说明按字段拼出
+    assert str(ei.value) == "提交记录的 run 记录格式版本是 3，本读端读写的是 2"
+    with pytest.raises(UnsupportedDefinitionSchema) as ei:
+        run_meta_from_dict({**d, "schema_version": 3, "cli_version": 17})
+    assert ei.value.cli_version == 17  # 写出版本原样带出、不核类型：说明里怎样写由拼句的一处定
     # 1 不是本格式，同样拒读：读端只认本格式的 run 记录格式版本、不分方向（ADR 0037 决策 7 总则 1）
     with pytest.raises(UnsupportedDefinitionSchema) as ei:
         run_meta_from_dict({**d, "schema_version": 1})
@@ -747,8 +752,10 @@ def test_definition_run_level_keys_are_all_required(key):
 
     d = run_meta_to_dict(_sample_run("k").run_meta)
     d.pop(key)
-    with pytest.raises(DefinitionContractError, match=f"缺键 {key}"):
+    with pytest.raises(DefinitionContractError) as ei:
         run_meta_from_dict(d)
+    # 异常的文字只进日志：说清缺了哪个键与必有键的规则
+    assert str(ei.value).startswith(f"definition 里的 run_meta 缺键 {key}（必有键恒写，不适用的值写 null）；已有键 ")
 
 
 @pytest.mark.parametrize("key", ["scope_id", "scope_name", "engine", "scenarios", "assertion_votes", "timeout_s", "target", "device_request"])
@@ -759,6 +766,23 @@ def test_definition_job_level_keys_are_all_required(key):
     d = run_meta_to_dict(_sample_run("jk").run_meta)
     d["jobs"][0].pop(key)
     with pytest.raises(DefinitionContractError, match=f"缺键 {key}"):
+        run_meta_from_dict(d)
+
+
+@pytest.mark.parametrize("engine", ["selenium", "", None, "NovaAct"])
+def test_definition_job_engine_outside_the_closed_set_is_a_contract_error(engine):
+    """job 的 engine 是封闭集合（`model.ENGINES`）：集合外的值（含空串、null、大小写不同）读运行定义时按定义违约拒绝（ADR 0037 决策 7
+    「读的一方」封闭集合的新值拒绝）；集合里的每个值照常读出。"""
+    from gherkai_core.errors import DefinitionContractError
+    from gherkai_core.model import ENGINES
+    from gherkai_core.serialize import run_meta_from_dict, run_meta_to_dict
+
+    d = run_meta_to_dict(_sample_run("eng").run_meta)
+    for known in ENGINES:
+        d["jobs"][0]["engine"] = known
+        assert run_meta_from_dict(d).jobs[0].engine == known
+    d["jobs"][0]["engine"] = engine
+    with pytest.raises(DefinitionContractError, match="engine 不是认得的引擎名"):
         run_meta_from_dict(d)
 
 
@@ -825,7 +849,7 @@ def test_run_meta_max_concurrency_must_be_an_integer_or_null(bad):
 
 
 def test_report_run_meta_is_gated_by_definition_schema():
-    """RunReport / manifest 里的 definition 经 run_meta_from_dict 读，同受结构版本闸（读端只认当前版本，不分读的是哪种文件）。"""
+    """RunReport / manifest 里的 definition 经 run_meta_from_dict 读，同受按 run 比记录格式版本的那一道检查（读端只认本格式，不分读的是哪种文件）。"""
     from gherkai_core.errors import UnsupportedDefinitionSchema
 
     doc = to_dict(_sample_run("rep"))
@@ -887,6 +911,85 @@ def test_job_state_message_round_trips_and_is_omitted_when_none(tmp_path: Path, 
     raw = json.loads((tmp_path / "runs" / "msg-run" / "run_state.json").read_text("utf-8"))
     assert {e["scope_id"]: "message" in e for e in raw["jobs"]} == {sid0: True, sid1: False}
     assert store.load_run_state("msg-run") == state
+
+
+def test_a_run_state_without_jobs_is_unreadable_and_not_ended_as_passed(tmp_path: Path, lock_holder):
+    """运行态的 jobs 是判定轴上的键：缺键读不出（KeyError，`UNREADABLE_RECORD_ERRORS` 里的一类），不读成空（ADR 0037 决策 7「读的
+    一方」）。读成空的话，按本格式的模型算出的结束写会把这个 run 记成 passed；所以本机的结束写读到它即抛出，文件原样不动。jobs 为空列表
+    照常读出。"""
+    from gherkai_core.serialize import UNREADABLE_RECORD_ERRORS, run_state_from_dict, run_state_to_dict
+
+    meta = _sample_run("nojobs").run_meta
+    state = RunState(run_id="nojobs", status=Status.RUNNING, jobs={j.scope_id: JobState(j.scope_id, Status.PENDING) for j in meta.jobs})
+    d = run_state_to_dict(state)
+    del d["jobs"]
+    with pytest.raises(KeyError):
+        run_state_from_dict(d)
+    assert run_state_from_dict({**d, "jobs": []}).jobs == {}
+
+    store = LocalRunStore(tmp_path / "runs", lock_holder=lock_holder)
+    store.create_run(meta, state)
+    path = tmp_path / "runs" / "nojobs" / "run_state.json"
+    raw = json.loads(path.read_text("utf-8"))
+    del raw["jobs"]
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    before = path.read_bytes()
+    with pytest.raises(UNREADABLE_RECORD_ERRORS):
+        store.load_run_state("nojobs")
+    with pytest.raises(UNREADABLE_RECORD_ERRORS):
+        store.end_run("nojobs", RUN_ENDINGS["settle-past-deadline"], ended_at="2026-11-20T02:00:00Z")
+    assert path.read_bytes() == before
+
+
+def test_a_verdict_detail_without_scenarios_is_unreadable():
+    """判定明细缺 scenarios 是违约（ADR 0037 决策 7「读的一方」：判定轴上的键不拿空兜底），读不出（KeyError）；scenarios 为空列表照常
+    读出。两种形态（自包含与聚合）同一规则。"""
+    jr = _sample_run("nosc").details[0]
+    for d in (job_result_to_dict(jr), job_result_to_dict(jr, include_job=False)):
+        kw = {} if "job" in d else {"job": jr.job}
+        del d["scenarios"]
+        with pytest.raises(KeyError):
+            job_result_from_dict(d, **kw)
+        assert job_result_from_dict({**d, "scenarios": []}, **kw).scenarios == []
+
+
+@pytest.mark.parametrize("level", ["scenario", "step"])
+@pytest.mark.parametrize("value", ["aborted", "pending", "running", "teleported", None])
+def test_a_verdict_detail_status_outside_the_closed_set_is_unreadable(level, value):
+    """判定明细里 scenario 与 step 的状态是封闭集合（`model.DETAIL_STATUSES`：passed、failed、error、skipped）：集合外的值（含只在 job
+    级与 run 级出现的 aborted、两个前置态、不认得的值）读不出（ValueError），不按 Status 的七个值宽容读入。集合里的每个值照常读出。"""
+    from gherkai_core.model import DETAIL_STATUSES
+
+    jr = _sample_run("dst").details[0]
+    d = job_result_to_dict(jr)
+    target = d["scenarios"][0] if level == "scenario" else d["scenarios"][0]["steps"][0]
+    for known in DETAIL_STATUSES:
+        target["status"] = known
+        job_result_from_dict(d)
+    target["status"] = value
+    with pytest.raises(ValueError, match="状态不是认得的取值"):
+        job_result_from_dict(d)
+
+
+@pytest.mark.parametrize("key, value", [("origin", "borrowed"), ("origin", None), ("release", "maybe"), ("release", "")])
+def test_a_verdict_detail_session_origin_or_release_outside_the_closed_set_is_unreadable(key, value):
+    """判定明细里会话的 origin 与 release 是封闭集合（`model.SESSION_ORIGINS`、`SESSION_RELEASES`）：集合外的值读不出（ValueError）；
+    release 为 null 读作没有收到会话关闭。"""
+    from gherkai_core.model import SESSION_ORIGINS, SESSION_RELEASES, SessionRecord
+
+    jr = _sample_run("ses").details[0]
+    d = job_result_to_dict(jr)
+    d["sessions"] = [{"session_id": "arn:a", "name": "n", "origin": "created", "release": "confirmed",
+                      "observed_s": 1.0, "provider_minutes": None, "device": None}]
+    for origin in SESSION_ORIGINS:
+        for release in (*SESSION_RELEASES, None):
+            d["sessions"][0].update(origin=origin, release=release)
+            assert job_result_from_dict(d).sessions[0] == SessionRecord(
+                session_id="arn:a", name="n", origin=origin, release=release, observed_s=1.0)
+    d["sessions"][0].update(origin="created", release="confirmed")
+    d["sessions"][0][key] = value
+    with pytest.raises(ValueError, match=f"会话的 {key} 不是认得的取值"):
+        job_result_from_dict(d)
 
 
 def test_job_state_result_id_round_trips_and_is_omitted_when_none(tmp_path: Path, lock_holder):
@@ -1036,7 +1139,7 @@ def test_run_state_keys_is_the_key_set_of_the_model_and_its_serialization():
     assert set(_job_state_to_item(job)) == _JOB_ITEM_KEYS == JOB_STATE_KEYS - {"scope_id"}
 
 
-# 运行态的键集按结构版本登记（ADR 0037 决策 7「结构版本管的是这个 run 的整套记录」）：键集变了要升结构版本
+# 运行态的键集按 run 记录格式版本登记（ADR 0037 决策 7「三个号各管什么」：它管这个 run 的整套记录）：键集变了要给它加号
 # （serialize.RUN_RECORD_FORMAT_VERSION），并在这里为新版本加一份清单。只改了键集、没有升版本时，下面的用例失败。
 _RUN_STATE_KEYS_BY_SCHEMA = {
     2: {
@@ -1069,7 +1172,7 @@ def _every_field_filled(cls, **given):
 
 
 def test_the_run_state_key_set_is_bound_to_the_schema_version(tmp_path: Path, lock_holder):
-    """运行态的键集与上面为当前结构版本登记的清单相等（ADR 0037 决策 7「运行态的键集由测试绑到这个数上」）：RunState 与 JobState 的
+    """运行态的键集与上面为当前记录格式版本登记的清单相等：RunState 与 JobState 的
     字段名集合各自等于清单；每个字段都填上非空值时写出的 run 级的键与每个 job 条目的键也等于清单，含 omit-when-None、只在某些状态下才出现
     的那些（起止时刻、水位、run 级与 job 级说明、认领时刻、点名的标识）；以及本机 run_state.json 里建 run 时另写的顶层键。给 run 级或
     job 条目加一个字段（含可选字段）、改名或多写一个键而不改清单时，这里失败。"""
@@ -1077,7 +1180,7 @@ def test_the_run_state_key_set_is_bound_to_the_schema_version(tmp_path: Path, lo
 
     from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION, run_state_to_dict
 
-    assert RUN_RECORD_FORMAT_VERSION in _RUN_STATE_KEYS_BY_SCHEMA, "升了结构版本：为新版本登记运行态的键集"
+    assert RUN_RECORD_FORMAT_VERSION in _RUN_STATE_KEYS_BY_SCHEMA, "记录格式版本加了号：为新的号登记运行态的键集"
     expected = _RUN_STATE_KEYS_BY_SCHEMA[RUN_RECORD_FORMAT_VERSION]
     assert {f.name for f in dataclasses.fields(RunState)} == expected["run"]
     assert {f.name for f in dataclasses.fields(JobState)} == expected["job"]

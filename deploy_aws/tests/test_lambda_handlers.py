@@ -2818,18 +2818,20 @@ def _change_head(cloud_env, case: str) -> None:
     cloud_env["runs"].put_item(Item=head)
 
 
-# 记录格式版本不合的两种用例里头上的写出版本：种子 run 不带写出版本（读作「版本未知」），用一个具体的值才照得出原因句漏传了它
+# 记录格式版本不合的两种用例里头上的写出版本：种子 run 不带写出版本（写「未知」），用一个具体的值才照得出原因句漏传了它
 _WRITER_VERSION = "9.9.0"
 
 
 def _expected_reason(case: str) -> str:
-    from gherkai_core.run_status import DEFINITION_CONTRACT_REASON, schema_mismatch_reason
+    """各 case 在运行态里留下的原因：记录格式版本不合的取头顶层的号与写出版本（整句写法见 core 的 test_run_status.py），其余取「提交
+    记录不完整或形态不对」那一句。"""
+    from gherkai_core.run_status import DEFINITION_CONTRACT_REASON
     from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
 
     if case == "version-newer":
-        return schema_mismatch_reason(3, RUN_RECORD_FORMAT_VERSION, _WRITER_VERSION)
+        return f"这个 run 的记录格式版本是 3（由 gherkai {_WRITER_VERSION} 写出），后端执行的是 {RUN_RECORD_FORMAT_VERSION}，后端不再执行它。"
     if case == "version-absent":
-        return schema_mismatch_reason(0, RUN_RECORD_FORMAT_VERSION, _WRITER_VERSION)
+        return f"这个 run 的记录格式版本是 0（由 gherkai {_WRITER_VERSION} 写出），后端执行的是 {RUN_RECORD_FORMAT_VERSION}，后端不再执行它。"
     return DEFINITION_CONTRACT_REASON
 
 

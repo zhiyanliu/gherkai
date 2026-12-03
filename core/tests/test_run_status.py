@@ -1,6 +1,6 @@
-"""run 状态的取法与结束写的说明表（ADR 0031 决定三「取法」与「结束写」小节）：纯函数与常量，不经存储。另有读不到可用的运行定义时的
-几种原因（ADR 0037 决策 7），没有记录的执行在内存里算出的运行态（`state_without_record`，ADR 0031 决定五「数据源」）与执行中的写的参数
-校验（`check_running_write`）。
+"""run 状态的取法与结束写的说明表（ADR 0031 决定三「取法」与「结束写」小节）：纯函数与常量，不经存储。另有按 run 判数据版本的几句说明
+（后端写进运行态的四句原因与命令行的两句，ADR 0031 决定三说明表下、ADR 0037 决策 7「说明的要点」），没有记录的执行在内存里算出的运行态
+（`state_without_record`，ADR 0031 决定五「数据源」）与执行中的写的参数校验（`check_running_write`）。
 
 两个写入口对运行态的作用（`ending_applied`、`commit_applied`）经两个 RunStore adapter 核对，见 test_ending_and_commit_writes.py。
 """
@@ -8,15 +8,23 @@ from __future__ import annotations
 
 import pytest
 
+from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH
 from gherkai_core.model import Job, JobResult, JobState, RunMeta, Scenario, Status, Step
 from gherkai_core.run_status import (
+    DEFINITION_CONTRACT_REASON,
+    NO_WORKER_IMAGES_REASON,
     RUN_ENDINGS,
     RunEnding,
     check_running_write,
+    format_mismatch_reason,
+    format_mismatch_settle_reason,
+    format_mismatch_view_message,
+    protocol_mismatch_reason,
     run_status_of,
-    schema_mismatch_reason,
     state_without_record,
 )
+from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 P, R = Status.PENDING, Status.RUNNING
 OK, FAIL, ERR, SKIP, ABT = Status.PASSED, Status.FAILED, Status.ERROR, Status.SKIPPED, Status.ABORTED
@@ -89,22 +97,121 @@ def test_settle_rows_end_every_sentence_with_the_marker(route):
         assert ending.skipped_message.removesuffix("（已记为已结束）") == deadline.skipped_message
 
 
-def test_schema_mismatch_reason_names_the_writer_both_versions_and_the_way_out():
-    """结构版本不合的原因按记录比推进器新或旧分两句：都点名写出记录的版本与两边各第几版；记录更新时请部署方升级后端或用后端版本重新
-    提交，记录更旧时请升级提交侧之后重新提交。写端版本没有记下时说「版本未知」。"""
-    newer = schema_mismatch_reason(2, 1, "9.9.0")
-    assert newer.startswith("提交记录由更新版本的 gherkai 9.9.0 写出") and "第 2 版" in newer and "第 1 版" in newer
-    assert "把后端升级" in newer and "重新提交" in newer
-    older = schema_mismatch_reason(0, 1, "1.4.9")
-    assert older.startswith("提交记录由更早版本的 gherkai 1.4.9 写出") and "第 0 版" in older
-    assert "升级到后端的版本后重新提交" in older
-    assert schema_mismatch_reason(2, 1, None).startswith("提交记录由更新版本的 gherkai（版本未知）")
+_R, _W = RUN_RECORD_FORMAT_VERSION, WORKER_PROTOCOL_VERSION
 
 
-def test_schema_mismatch_reason_stays_bounded_whatever_the_recorded_writer_version():
-    """写端版本来自提交记录、不受信：截到 40 个字符再拼进句子，损坏成超长文本也不会把运行态里的说明撑大。"""
-    reason = schema_mismatch_reason(2, 1, "v" * 5000)
-    assert len(reason) < 300 and "v" * 40 in reason and "v" * 41 not in reason
+def test_the_four_backend_reasons_state_the_facts_and_end_alike():
+    """后端写进运行态的四句原因（ADR 0031 决定三说明表下一段）：记录格式版本不合的一句带这个 run 的号、写出版本与后端的号；协议版本不合
+    的一句只带两边的协议版本，不带写出版本（ADR 0037 决策 7 总则 4）；四句都以「后端不再执行它。」收尾，不分哪一边更新、不给出路、
+    不加固定话。"""
+    assert format_mismatch_reason(_R + 1, "1.5.3") == (
+        f"这个 run 的记录格式版本是 {_R + 1}（由 gherkai 1.5.3 写出），后端执行的是 {_R}，后端不再执行它。")
+    assert protocol_mismatch_reason(_W + 1) == f"这个 run 记下的 worker 协议版本是 {_W + 1}，后端是 {_W}，后端不再执行它。"
+    assert DEFINITION_CONTRACT_REASON == "提交记录不完整或形态不对，后端不再执行它。"
+    assert NO_WORKER_IMAGES_REASON == "提交记录没有记下 worker 镜像，后端不再执行它。"
+    lower = [format_mismatch_reason(0, "1.5.3"), protocol_mismatch_reason(_W - 1)]
+    assert lower == [f"这个 run 的记录格式版本是 0（由 gherkai 1.5.3 写出），后端执行的是 {_R}，后端不再执行它。",
+                     f"这个 run 记下的 worker 协议版本是 {_W - 1}，后端是 {_W}，后端不再执行它。"]  # 不论大小，同一句式
+    for reason in [format_mismatch_reason(_R + 1, "1.5.3"), protocol_mismatch_reason(_W + 1), DEFINITION_CONTRACT_REASON,
+                   NO_WORKER_IMAGES_REASON, *lower]:
+        assert reason.endswith("后端不再执行它。") and reason.count("后端不再执行它") == 1
+        assert DATA_VERSIONS_MUST_MATCH not in reason
+        assert not any(word in reason for word in ("升级", "重新提交", "更新版本", "更早版本", "uvx"))
+
+
+def test_the_command_line_sentences_for_a_run_in_another_format():
+    """命令行按 run 比记录格式版本的两句（ADR 0037 决策 7「说明的要点」表）：查看与等待时以退出码 2 结束的那一句带两边的号、写出版本与
+    本机的发行版本，末尾加一次固定话；settle-runs 的原因列不加固定话。不分方向：号比本机大或小是同一句式。"""
+    assert format_mismatch_view_message("r1", _R + 1, "1.5.3", cli_release="1.6.0") == (
+        f"run r1 的记录格式版本是 {_R + 1}（由 gherkai 1.5.3 写出），本机 gherkai 1.6.0 读写的是 {_R}，没有读取它的其余记录。"
+        f"{DATA_VERSIONS_MUST_MATCH}")
+    assert format_mismatch_view_message("r1", 0, "1.5.3", cli_release="1.6.0") == (
+        f"run r1 的记录格式版本是 0（由 gherkai 1.5.3 写出），本机 gherkai 1.6.0 读写的是 {_R}，没有读取它的其余记录。"
+        f"{DATA_VERSIONS_MUST_MATCH}")
+    assert format_mismatch_view_message("r1", 0, "1.5.3", cli_release=None).count(DATA_VERSIONS_MUST_MATCH) == 1
+    assert format_mismatch_settle_reason(_R + 1, "1.5.3") == f"记录格式版本 {_R + 1}（由 gherkai 1.5.3 写出），本机是 {_R}；没有改动它"
+    assert format_mismatch_settle_reason(0, "1.5.3") == f"记录格式版本 0（由 gherkai 1.5.3 写出），本机是 {_R}；没有改动它"
+
+
+@pytest.mark.parametrize("writer", [None, "", 17, 1.5, ["1.5.3"], {"v": "1.5.3"}, True],
+                         ids=["absent-or-null", "empty", "int", "float", "list", "object", "bool"])
+def test_a_writer_version_that_is_not_a_string_is_written_as_unknown(writer):
+    """写出版本取自记录、不受信：不是字符串（含缺席与 null）或为空串时算取不到，三句记录格式的说明在原位写「未知」，句式不变
+    （ADR 0037 决策 7「提交记录里另记的两项」、总则 4）；本机的发行版本取不到同样写「未知」。"""
+    assert format_mismatch_reason(0, writer) == f"这个 run 的记录格式版本是 0（由 gherkai 未知写出），后端执行的是 {_R}，后端不再执行它。"
+    assert format_mismatch_settle_reason(0, writer) == f"记录格式版本 0（由 gherkai 未知写出），本机是 {_R}；没有改动它"
+    assert format_mismatch_view_message("r1", 0, writer, cli_release=None) == (
+        f"run r1 的记录格式版本是 0（由 gherkai 未知写出），本机 gherkai 未知读写的是 {_R}，没有读取它的其余记录。"
+        f"{DATA_VERSIONS_MUST_MATCH}")
+
+
+def _recorded(sentence: str, head: str, tail: str) -> str:
+    """句子里夹在 head 与 tail 之间、取自记录的那一段。"""
+    start = sentence.index(head) + len(head)
+    return sentence[start:sentence.index(tail, start)]
+
+
+@pytest.mark.parametrize("lead", range(4), ids=lambda n: f"lead-{n}")
+def test_a_long_writer_version_is_clipped_by_bytes_at_a_character_boundary(lead):
+    """写出版本按 UTF-8 字节截断（ADR 0031 决定三说明表下一段）：至多 64 字节（连同末尾的「…」），截在字符边界上。lead 个单字节字符
+    之后接四字节字符，让截断点分别落在一个四字节字符的四个位置；留下的是原值里不超过 61 字节的最长前缀。不超过 64 字节的原样放进去。"""
+    writer = "a" * lead + "\U0001d7d7" * 40
+    keep = lead + (61 - lead) // 4
+    shown = _recorded(format_mismatch_reason(0, writer), "（由 gherkai ", "写出）")
+    assert shown == writer[:keep] + "…"
+    assert len(shown.encode()) <= 64 and len(writer[:keep + 1].encode()) > 61
+    for sentence in (format_mismatch_settle_reason(0, writer), format_mismatch_view_message("r1", 0, writer, cli_release=None)):
+        assert writer[:keep] + "…写出" in sentence and writer[:keep + 1] not in sentence
+    exact = "v" * 64
+    assert _recorded(format_mismatch_reason(0, exact), "（由 gherkai ", " 写出）") == exact
+
+
+@pytest.mark.parametrize("value, shown", [
+    (10 ** 24 - 1, "9" * 24),                           # 恰 24 字节，不截
+    (10 ** 24, "1" + "0" * 20 + "…"),                   # 25 个数字超过上限：留 21 个、接「…」
+    (-(10 ** 125), "-" + "1" + "0" * 19 + "…"),          # DynamoDB 数值的量级、带符号
+    (10 ** 4000, "1" + "0" * 20 + "…"),                  # JSON 整数没有上界
+])
+def test_a_long_version_number_is_clipped_by_bytes(value, shown):
+    """记录格式版本数与协议版本数同样按字节截断：十进制写出之后至多 24 字节（连同「…」）。四句里带数的几句都用这一种截法。"""
+    assert _recorded(format_mismatch_reason(value, "1.5.3"), "记录格式版本是 ", "（") == shown
+    assert _recorded(protocol_mismatch_reason(value), "worker 协议版本是 ", "，") == shown
+    assert _recorded(format_mismatch_settle_reason(value, "1.5.3"), "记录格式版本 ", "（") == shown
+    assert _recorded(format_mismatch_view_message("r1", value, "1.5.3", cli_release=None), "记录格式版本是 ", "（") == shown
+
+
+def test_a_writer_version_with_an_unencodable_character_still_gives_an_encodable_sentence():
+    """JSON 里转义出来的孤立代理项编码不了：换成「?」再计数，句子总能按 UTF-8 编码（写进记录与终端都不出错）。"""
+    reason = format_mismatch_reason(0, "1.5\ud800")
+    assert "（由 gherkai 1.5?写出）" in reason
+    reason.encode("utf-8")
+
+
+# 后端写进运行态的原因句的字节上界（ADR 0034 机制三②「条目大小」）：取自记录的各值取满截断上限时最长的一句的 UTF-8 字节数。真实的表上
+# 写最宽一格的那条用例（core/tests/test_cloud_integration.py 的 test_ddb_endings_of_the_widest_run_land_real）用的就是这一句；这个数变了，
+# 要在真实的表上重做那条用例。
+_WIDEST_REASON_BYTES = 199
+
+# 写出版本取满 64 字节的两类值。截断过的：前面垫 0 到 3 个单字节字符、后接远超上限的四字节字符，截断点落在一个四字节字符的每一个位置上，
+# 截下的值以「…」收尾。恰为 64 字节、不截断的：末字符是拉丁字母或数字时，与后接的「写出」之间留一个空格（空格规则在
+# `data_versions.gherkai_release`），比截断过的多一个字节，末字符取单字节、两字节、四字节各一种。
+_WIDEST_WRITERS = ["a" * lead + "\U0001d7d7" * 40 for lead in range(4)] + ["a" * 64, "é" * 32, "a" * 60 + "\U0001d7d7"]
+
+
+def test_the_backend_reasons_have_a_byte_bound():
+    """四句原因的最终 UTF-8 字节数有上界：写出版本取满 64 字节的两类值（`_WIDEST_WRITERS`），版本数取远超截断上限的值（正负两种），
+    最长的一句恰为 `_WIDEST_REASON_BYTES`。命令行的 settle-runs 原因列用同一截断，同样有上界；查看那一句另含使用者给的 run 标识，
+    上界随它而定。"""
+    writers = _WIDEST_WRITERS
+    assert all(len(w.encode()) == 64 for w in writers[4:])  # 构造的前提：不截断的几个恰为上限
+    numbers = [10 ** 125, -(10 ** 125)]
+    reasons = [DEFINITION_CONTRACT_REASON, NO_WORKER_IMAGES_REASON,
+               *(format_mismatch_reason(n, w) for n in numbers for w in writers), *(protocol_mismatch_reason(n) for n in numbers)]
+    assert max(len(r.encode()) for r in reasons) == _WIDEST_REASON_BYTES
+    settle = [format_mismatch_settle_reason(n, w) for n in numbers for w in writers]
+    assert max(len(r.encode()) for r in settle) < _WIDEST_REASON_BYTES
+    view = [format_mismatch_view_message("r1", n, w, cli_release="1.6.0") for n in numbers for w in writers]
+    assert max(len(r.encode()) for r in view) < 2 * _WIDEST_REASON_BYTES
 
 
 @pytest.mark.parametrize("kwargs", [

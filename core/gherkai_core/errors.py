@@ -97,16 +97,16 @@ class EventLineUnparseable(EventStreamFailed):
 
 
 class UnsupportedDefinitionSchema(ValueError):
-    """definition 的结构版本不是本读端认的那一个（ADR 0037 决策 7）。
+    """提交记录的 run 记录格式版本不是本读端的那一个（ADR 0037 决策 7）：这个 run 由别的格式写出，读端不读它的其余记录。
 
-    读端只认当前一个结构版本：高于它表示写端更新（读端该升级），低于它或缺键表示写端更旧（用写出它的那个版本读，或重新提交）。
-    读端不为任何旧版本留分支或缺省，结构变化一律靶在这一个比较上。`found` / `supported` 供调用点写出两边的版本号，
-    `cli_version` 是写出这份 definition 的命令行工具版本（definition 自记、只记不比），有则用来点名「由哪个版本写出」。
+    读端只认一个值、只比是否相等，不分大小，也不为别的值留读法分支；缺这个号的记录读作 0。`found` / `supported` 是两边的记录格式
+    版本，`cli_version` 是提交记录里原样的写出版本（只记不比；来自记录、不受信，可能缺席或不是字符串），供说明点名由哪个版本写出。
+    给使用者的说明不取本异常的文字，在 `run_status` 一处按这几个字段拼出（`format_mismatch_view_message` 与
+    `format_mismatch_settle_reason`）。
     """
 
-    def __init__(self, found: int, supported: int, *, cli_version: str | None = None) -> None:
-        by = f"（由 gherkai {cli_version} 写出）" if cli_version else ""
-        super().__init__(f"definition 的结构版本为 {found}，本读端只认 {supported}{by}")
+    def __init__(self, found: int, supported: int, *, cli_version: object = None) -> None:
+        super().__init__(f"提交记录的 run 记录格式版本是 {found}，本读端读写的是 {supported}")
         self.found = found
         self.supported = supported
         self.cli_version = cli_version

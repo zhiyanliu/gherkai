@@ -59,6 +59,7 @@ from typing import IO
 
 from gherkai_core.adapters._atomic import atomic_write_json, hit_vanished_dir
 from gherkai_core.adapters.run_store import run_dir
+from gherkai_core.errors import DefinitionContractError
 from gherkai_core.model import TERMINAL_STATUSES, DefinitionHeader, JobState, RunListing, RunMeta, RunState, Status
 from gherkai_core.run_status import (
     CommitOutcome,
@@ -161,15 +162,18 @@ class LocalRunStore:
             raise
 
     @staticmethod
-    def _read_text(path: Path | None) -> str | None:
-        """直接读一个记录文件的文本；path 为 None（标识不合名字规则）或打开得到「不存在」（文件不在、run 目录不在、同名的不是目录）
-        时返回 None，别的读取失败原样抛出。"""
+    def _read_definition_text(path: Path | None) -> str | None:
+        """直接读 run_meta.json 的文本；path 为 None（标识不合名字规则）或打开得到「不存在」（文件不在、run 目录不在、同名的不是目录）
+        时返回 None。内容不是合法的 UTF-8 是读到了内容而解析不了，与不是 JSON 同属定义违约（抛 DefinitionContractError），读端按同一个
+        出口说明，不让解码错误的回溯到用户终端；别的读取失败原样抛出。"""
         if path is None:
             return None
         try:
             return path.read_text(encoding="utf-8")
         except (FileNotFoundError, NotADirectoryError):
             return None
+        except UnicodeDecodeError as e:
+            raise DefinitionContractError(f"definition 不是合法的 UTF-8 文本（{e}）") from e
 
     @staticmethod
     def _read_raw(path: Path) -> dict | None:
@@ -297,15 +301,16 @@ class LocalRunStore:
         return open_at_write[0]
 
     def load_run_meta(self, run_id: str) -> RunMeta | None:
-        """读回 definition（RunMeta）；不存在（含标识不合名字规则、打开时 run 目录已不在）返回 None。"""
-        text = self._read_text(self._meta_path(run_id))
+        """读回 definition（RunMeta）；不存在（含标识不合名字规则、打开时 run 目录已不在）返回 None。记录格式版本不是本读端的抛
+        `UnsupportedDefinitionSchema`；内容不是合法的 UTF-8、不是 JSON 对象或形态不对是定义违约。"""
+        text = self._read_definition_text(self._meta_path(run_id))
         return None if text is None else run_meta_from_dict(definition_from_json(text))
 
     def peek_definition_header(self, run_id: str) -> DefinitionHeader | None:
-        """提交记录的头：结构版本、写端 CLI 版本与运行期限，读一次 run_meta.json（语义见 RunStore port，ADR 0037 决策 7）；
-        run_meta.json 不存在（含标识不合名字规则、打开时 run 目录已不在）返回 None。内容不是 JSON 对象、结构版本不是整数照常抛出
-        （`UNREADABLE_RECORD_ERRORS` 里的一类）。"""
-        text = self._read_text(self._meta_path(run_id))
+        """提交记录的头：记录格式版本、写出版本与运行期限，读一次 run_meta.json（语义见 RunStore port，ADR 0037 决策 7）；
+        run_meta.json 不存在（含标识不合名字规则、打开时 run 目录已不在）返回 None。内容不是合法的 UTF-8、不是 JSON 对象、记录格式版本
+        不是整数抛 DefinitionContractError；写出版本原样返回、类型不核。"""
+        text = self._read_definition_text(self._meta_path(run_id))
         if text is None:
             return None
         d = definition_from_json(text)
@@ -380,7 +385,7 @@ class LocalRunStore:
 
     def _listing_head(self, run_id: str) -> tuple[tuple[int, str | None] | None, datetime | None]:
         """列举用的头部读取：经 `peek_definition_header` 读一次 run_meta.json，头部的两项再经 `require_listing_header` 核类型，运行期限
-        取同一次读出的那一项。文件不在（含列出之后 run 目录被删去）与内容解析不了（JSON 损坏、不是对象、结构版本不是整数、写端版本
+        取同一次读出的那一项。文件不在（含列出之后 run 目录被删去）与内容解析不了（编码不对、JSON 损坏、不是对象、记录格式版本不是整数、写出版本
         不是字符串）两项都读作 None，访问失败（OSError）照常抛出——权限一类问题不吞成「版本未知」（ADR 0041 决策七「写出版本的标记」）。"""
         try:
             head = self.peek_definition_header(run_id)

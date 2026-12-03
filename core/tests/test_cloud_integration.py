@@ -313,21 +313,31 @@ _RUNNING_AT_MOST = 20
 
 
 # DynamoDB 数值类型能存下的最大整数：38 位有效数字、至多 9.99…E+125，读回是 126 位的整数。云端读头时记录格式版本数只受这一点约束
-# （`DynamoDBRunStore` 读 META 顶层的 schema_version 接受任意整数值），它就是原因句里这个数的上界。
+# （`DynamoDBRunStore` 读 META 顶层的 schema_version 接受任意整数值）；协议版本数取自 meta_json，是没有上界的 JSON 整数。两者在原因句里
+# 都按字节截断，这里取超过截断上限的值。
 _LARGEST_DDB_INTEGER = int("9" * 38) * 10 ** 88
 
 
 def _widest_reason() -> str:
-    """运行定义不可用时结束写的 error 变体可能带的原因里最长的一句（ADR 0034 机制三②「条目大小」）：在记录格式版本不合的那一句（版本数
-    取上界，正负两种都试；写出版本取满它的截断长度，用四字节字符）与另外两句之间按 UTF-8 字节数取最长。"""
-    from gherkai_core.run_status import DEFINITION_CONTRACT_REASON, NO_WORKER_IMAGES_REASON, schema_mismatch_reason
-    from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
+    """结束写的 error 变体可能带的原因里最长的一句（ADR 0034 机制三②「条目大小」）：在四句原因之间按最终的 UTF-8 字节数取最长。带值
+    的两句里，版本数取上界（正负两种都试），写出版本取满 64 字节的两类值（截断过的与恰为上限、不截断的，与 core/tests/test_run_status.py
+    钉住上界的那条用例同一组 `_WIDEST_WRITERS`）。原因句的写法与截断见 `gherkai_core.run_status`，最长那一句的字节数在那条用例里钉住，
+    这里取到的必须就是它。"""
+    from gherkai_core.run_status import (
+        DEFINITION_CONTRACT_REASON,
+        NO_WORKER_IMAGES_REASON,
+        format_mismatch_reason,
+        protocol_mismatch_reason,
+    )
+    from tests.test_run_status import _WIDEST_REASON_BYTES, _WIDEST_WRITERS
 
-    writer = "\U0001d7d7" * 100  # 截断之后剩 40 个字符，每个 4 字节
+    numbers = (_LARGEST_DDB_INTEGER, -_LARGEST_DDB_INTEGER)
     candidates = [DEFINITION_CONTRACT_REASON, NO_WORKER_IMAGES_REASON,
-                  *(schema_mismatch_reason(found, RUN_RECORD_FORMAT_VERSION, writer)
-                    for found in (_LARGEST_DDB_INTEGER, -_LARGEST_DDB_INTEGER))]
-    return max(candidates, key=lambda reason: len(reason.encode()))
+                  *(format_mismatch_reason(found, writer) for found in numbers for writer in _WIDEST_WRITERS),
+                  *(protocol_mismatch_reason(found) for found in numbers)]
+    widest = max(candidates, key=lambda reason: len(reason.encode()))
+    assert len(widest.encode()) == _WIDEST_REASON_BYTES, "前提：取到的是上界那一句"
+    return widest
 
 
 def _widest_run(store, real_aws, tag: str, *, others_finished: bool) -> tuple[str, dict[str, JobState], dict[str, str]]:
@@ -374,14 +384,15 @@ def _entry(js: JobState, **changed) -> dict:
 
 def test_ddb_endings_of_the_widest_run_land_real(real_aws):
     """真 DDB 上一条记录装得下按规模上限取最宽形态的 run 的结束写（ADR 0034 机制三②「条目大小」与「实测项」：结束写给由它结束的 job
-    各添一句说明，落在结束这类 run 必须写成的那一次写上）。两种结束写各取自己最宽的组合，各对一个这样的 run 写一次，都整条写成、读回
-    的每个条目与预期逐项相同：
+    各添一句说明，落在结束这类 run 必须写成的那一次写上）。各对一个这样的 run 写一次，都整条写成、读回的每个条目与预期逐项相同：
     - 处置的结束写：其余由执行结果结束（处置的句子不到 90 字节，给没有启动的 job 添一句也窄于由执行结果结束的条目），说明取处置两行里
       较长的一行；执行中的记 aborted、带那一句，认领标记随之去掉，其余不变。
-    - 运行定义不可用时的 error 变体：其余都没有启动（它给没有启动的 job 各添一句原因，原因长于约 330 字节时这一格比由执行结果结束的
-      更宽），原因取它可能带的最长的一句（`_widest_reason`）；执行中与没有启动的都记 error、带那一句，其余属性不变，执行中那几个的认领
-      标记留着（ADR 0034 机制三「run 级状态只进不退」条④的「代价」一项：标记占的字节以同时在执行的 job 数为界）。
-    超出单条记录的大小上限时这两次写以 ValidationException 失败（不是条件不成立），这条用例随之失败。"""
+    - 运行定义不可用时的 error 变体，原因取它可能带的最长的一句（`_widest_reason`），其余 job 的两种形态各写一次：其余由执行结果结束
+      （只有执行中的那几个添上原因），与其余都没有启动（每个没有启动的 job 都添上原因）。哪一种更宽取决于原因的长度与由执行结果结束的
+      条目多出的会话、认领时刻与点名的标识，两种都写，不论原因句以后变长还是变短都覆盖最宽的那一格。执行中与没有启动的都记 error、带
+      那一句，其余属性不变，执行中那几个的认领标记留着（ADR 0034 机制三「run 级状态只进不退」条④的「代价」一项：标记占的字节以同时在
+      执行的 job 数为界）。
+    超出单条记录的大小上限时这几次写以 ValidationException 失败（不是条件不成立），这条用例随之失败。"""
     store = _ddb_store(real_aws)
     ended_at = "2026-07-01T03:00:00.000000+00:00"
 
@@ -397,13 +408,15 @@ def test_ddb_endings_of_the_widest_run_land_real(real_aws):
                            for sid, js in jobs.items()}
 
     reason = _widest_reason()
-    assert len(reason.encode()) > 330, "前提：原因长到让没有启动的那一格更宽"
-    rid, jobs, tokens = _widest_run(store, real_aws, "ddb-widest-error", others_finished=False)
-    assert store.end_run_as_error(rid, reason, ended_at=ended_at) is True
-    raw = _raw_state(real_aws, rid)
-    assert (raw["status"], raw["status_group"], raw["message"], raw["ended_at"]) == ("error", "error", reason, ended_at)
-    assert raw["jobs"] == {sid: _entry(js, status="error", message=reason, claim_token=tokens.get(sid))
-                           for sid, js in jobs.items()}
+    for others_finished in (True, False):
+        tag = "ddb-widest-error-" + ("finished" if others_finished else "not-started")
+        rid, jobs, tokens = _widest_run(store, real_aws, tag, others_finished=others_finished)
+        assert store.end_run_as_error(rid, reason, ended_at=ended_at) is True
+        raw = _raw_state(real_aws, rid)
+        assert (raw["status"], raw["status_group"], raw["message"], raw["ended_at"]) == ("error", "error", reason, ended_at)
+        assert raw["jobs"] == {sid: (_entry(js, status="error", message=reason, claim_token=tokens.get(sid))
+                                     if js.status in (Status.PENDING, Status.RUNNING) else _entry(js))
+                               for sid, js in jobs.items()}, tag
 
 
 # ---- S3ResultStore：真 S3 上按标识存取 ----
