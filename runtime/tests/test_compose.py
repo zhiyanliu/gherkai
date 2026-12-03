@@ -935,6 +935,23 @@ def test_query_capabilities_checks_and_names_the_protocol_constant(monkeypatch, 
     assert ei.value.cli_protocol_version == 7
 
 
+def test_self_description_violation_names_the_protocol_constant(monkeypatch, novaact_env_cmd, fresh_caps_cache):
+    """自述不合约定那一句点名的协议版本取 `WORKER_PROTOCOL_VERSION`：把它换成 7，报 7 而下限不合的 worker，说明写的是「协议版本 7
+    的约定」。其余用例的期望值也取这个常量，只用原值照不出这一句里写成了字面量。"""
+    import subprocess
+
+    monkeypatch.setattr(compose, "WORKER_PROTOCOL_VERSION", 7)
+    payload = (b'{"schema_version": 7, "engine": "novaact", "targets": [{"device": "desktop", "ui_kinds": ["web"]}], '
+               b'"min_grace_s": -1' + _OK_TAIL + b'}')
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(payload))
+    with pytest.raises(compose.WorkerIncompatibleError) as ei:
+        compose.query_capabilities("novaact", cli_version=_CLI)
+    assert not isinstance(ei.value, compose.WorkerProtocolMismatchError)
+    assert str(ei.value) == ("引擎 novaact 的 worker 的能力自述不合 worker 协议版本 7 的约定："
+                             "min_grace_s（最短停止宽限）不是非负的有限数。没有用它执行。")
+    assert ei.value.reported_protocol_version == 7
+
+
 @pytest.mark.parametrize("payload, what", [
     (b'[{' + _OK_HEAD + b', "min_grace_s": 150' + _OK_TAIL + b'}]', "输出不是 JSON 对象"),     # 不是 JSON 对象
     (b'"x"', "输出不是 JSON 对象"),
