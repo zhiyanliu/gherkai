@@ -2089,16 +2089,36 @@ def test_submit_local_writes_max_concurrency_into_definition(tmp_path, monkeypat
     assert [mt.max_concurrency for mt in advanced] == [3]
 
 
-def test_version_flag_prints_dist_version(capsys):
+def test_version_flag_prints_the_installed_release(capsys):
     """--version 打印「gherkai <发行版本>」并以退出码 0 结束——版本真源是包元数据（git tag → uv-dynamic-versioning），
     代码内不复制版本号（ADR 0037 决策 2b）。"""
-    import pytest
-
     with pytest.raises(SystemExit) as ei:
         m.main(["--version"])
     assert ei.value.code == 0
-    out = capsys.readouterr().out.strip()
-    assert out.startswith("gherkai ") and len(out.split()) == 2, out
+    assert capsys.readouterr().out.strip() == f"gherkai {m._installed_version()}"
+
+
+def _not_installed(monkeypatch) -> None:
+    """包元数据里没有 gherkai（从源码直接执行）：取发行版本的那一步得到 PackageNotFoundError。"""
+    from importlib import metadata
+
+    def _missing(name):
+        raise metadata.PackageNotFoundError(name)
+    monkeypatch.setattr(metadata, "version", _missing)
+
+
+def test_version_flag_and_doctor_show_unknown_when_gherkai_is_not_installed(monkeypatch, capsys):
+    """未装成包时 `--version` 与 doctor 的 `cli.version` 都显示「未知」，不显示占位串（ADR 0037 决策 7 开头一段）。"""
+    _not_installed(monkeypatch)
+    with pytest.raises(SystemExit) as ei:
+        m.main(["--version"])
+    assert ei.value.code == 0
+    assert capsys.readouterr().out.strip() == "gherkai 未知"
+    _fake_locator(monkeypatch)
+    _no_provider(monkeypatch)
+    assert m.main(["doctor", "--json"]) == 0
+    row = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}[("cli", "version")]
+    assert row["detail"].startswith("gherkai 未知，Python ") and row["ok"] is True and row["required"] is False
 
 
 # ---- worker 定位链的 miss 语义**按调用点分叉**（ADR 0037 决策 3）----
@@ -2732,7 +2752,7 @@ def test_doctor_no_engine_at_all_fails_locally_but_not_for_cloud(monkeypatch, ca
     assert json.loads(capsys.readouterr().out)["ok"] is False
     # 云端后端不需要本机 worker：engines.any 降为可选，其余云端项被 fake 成 ok
     monkeypatch.setattr(m.compose, "probe_aws_identity", lambda *, region, profile: {"account": "x", "arn": "arn:aws:sts::x:assumed-role/r", "region": region})
-    monkeypatch.setattr(m.compose, "check_backend_skew", lambda **kw: (compose.SKEW_OK, "", "1.4.1"))
+    stub_backend_data_versions(monkeypatch)
     preflights: list[dict] = []
     monkeypatch.setattr(m.compose, "preflight_cloud_resources", lambda **kw: preflights.append(kw))
     monkeypatch.setattr(m.compose, "read_worker_default", lambda **kw: "base")
@@ -2748,17 +2768,18 @@ def test_doctor_no_engine_at_all_fails_locally_but_not_for_cloud(monkeypatch, ca
     assert by[("engines", "any")]["required"] is False
     assert by[("aws", "region")]["ok"] and by[("aws", "region")]["detail"] == "us-east-1"
     assert by[("aws", "identity")]["ok"] and "assumed-role" in by[("aws", "identity")]["detail"]
-    assert by[("backend", "version")]["ok"] and by[("backend", "resources")]["ok"]
+    assert by[("backend", "data_versions")]["ok"] and by[("backend", "resources")]["ok"]
     assert by[("backend", "worker.default")]["ok"] and by[("backend", "worker.default")]["required"] is False
     assert by[("backend", "worker.novaact")]["ok"] and "arn:novaact:7" in by[("backend", "worker.novaact")]["detail"]
     assert by[("backend", "worker.novaact")]["required"] is False and by[("backend", "worker.any")]["ok"] and by[("backend", "worker.any")]["required"] is True
 
 
 def test_doctor_cloud_reports_backend_failures_and_exits_2(monkeypatch, capsys):
+    """数据版本通过之后，资源、默认 variant 两组的失败各自照报，前一组失败不拦后一组。"""
     _fake_locator(monkeypatch)
     _no_provider(monkeypatch)
     monkeypatch.setattr(m.compose, "probe_aws_identity", lambda *, region, profile: {"account": "x", "arn": "arn", "region": region})
-    monkeypatch.setattr(m.compose, "check_backend_skew", lambda **kw: (compose.SKEW_BLOCK, "版本 skew：本机 CLI 新于后端", "1.3.0"))
+    stub_backend_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "preflight_cloud_resources", lambda **kw: "events 表 vfy-events 不存在——prefix 配错或后端未部署")
     monkeypatch.setattr(m.compose, "read_worker_default", lambda **kw: "base")
     monkeypatch.setattr(m.compose, "resolve_worker_variant", lambda **kw: (_ for _ in ()).throw(compose.WorkerVariantError("没有映射", engine=kw["engines"][0])))
@@ -2766,7 +2787,7 @@ def test_doctor_cloud_reports_backend_failures_and_exits_2(monkeypatch, capsys):
     assert m.main(["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"]) == 2  # 给了 --prefix 即查云端
     doc = json.loads(capsys.readouterr().out)
     by = {(c["section"], c["name"]): c for c in doc["checks"]}
-    assert not by[("backend", "version")]["ok"] and "skew" in by[("backend", "version")]["detail"]
+    assert by[("backend", "data_versions")]["ok"]
     assert not by[("backend", "resources")]["ok"] and "vfy-events" in by[("backend", "resources")]["detail"]
     assert not by[("backend", "worker.novaact")]["ok"] and not by[("backend", "worker.midscene")]["ok"]
     assert not by[("backend", "worker.any")]["ok"] and by[("backend", "worker.any")]["required"] is True  # 两引擎都解析不到才算必修失败
@@ -2775,7 +2796,7 @@ def test_doctor_cloud_reports_backend_failures_and_exits_2(monkeypatch, capsys):
     assert grace["skipped"] is True and grace["ok"] is True and grace["required"] is False
     assert "没有解析到镜像的引擎" in grace["detail"]
     # 查过而没通过的行不记未查
-    assert by[("backend", "version")]["skipped"] is False and by[("backend", "worker.any")]["skipped"] is False
+    assert by[("backend", "resources")]["skipped"] is False and by[("backend", "worker.any")]["skipped"] is False
 
 
 # ---- doctor --backend cloud 的停止宽限比对（ADR 0024「引擎自报下限」× ADR 0032 真容器校准结论 4）----
@@ -2785,7 +2806,7 @@ def _cloud_backend_ok(monkeypatch):
     _no_provider(monkeypatch)
     monkeypatch.setattr(m.compose, "probe_aws_identity",
                         lambda *, region, profile: {"account": "x", "arn": "arn", "region": region})
-    monkeypatch.setattr(m.compose, "check_backend_skew", lambda **kw: (compose.SKEW_OK, "", "1.4.1"))
+    stub_backend_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "preflight_cloud_resources", lambda **kw: None)
     monkeypatch.setattr(m.compose, "read_worker_default", lambda **kw: "base")
     monkeypatch.setattr(m.compose, "resolve_worker_variant", lambda **kw: {
@@ -2950,38 +2971,182 @@ def test_doctor_cloud_worker_grace_query_failure_lands_in_detail(monkeypatch, ca
     assert row["ok"] is False and "未能从本机 worker 取得收尾宽限" in row["detail"]
 
 
-@pytest.mark.parametrize("stamp, cli_version, verdict, phrase", [
-    (None, "1.4.1", compose.SKEW_WARN, "后端没有版本戳"),
-    ("1.4.1", None, compose.SKEW_SKIP, "取不到自身版本"),
-    ("1.4.1", "1.5.0.dev3+g1234567", compose.SKEW_SKIP, "不是正式发行版本"),
-], ids=["stamp-missing", "cli-version-unknown", "not-a-release"])
-def test_doctor_cloud_backend_version_warn_or_skip_verdict_is_a_checked_pass(
-        monkeypatch, capsys, stamp, cli_version, verdict, phrase):
-    """版本戳缺失、CLI 版本取不到、有一侧不是正式发行版本：读到或确认缺失版本戳并按规则得出了「提示、不拦」的结论，
-    这一行是查过且通过（ok=true、skipped=false），不记未查。判定与提示语走真实的比对规则，只替掉读版本戳与取自身版本两处。"""
-    _fake_locator(monkeypatch, available=("novaact", "midscene"))
-    real_skew = m.compose.check_backend_skew
-    _cloud_backend_ok(monkeypatch)
-    _stub_stop_timeout(monkeypatch, 10_000)
-    monkeypatch.setattr(m.compose, "check_backend_skew", real_skew)
-    monkeypatch.setattr(m.compose, "read_backend_version", lambda **kw: stamp)
-    monkeypatch.setattr(m, "_installed_version", lambda: cli_version)
-    assert compose.check_version_skew(stamp, cli_version, prefix="vfy-")[0] == verdict  # 用例摆出的确实是这种判定
-    row = _doctor_cloud_json(capsys)[("backend", "version")]
-    assert row["ok"] is True and row["skipped"] is False and row["required"] is True
-    assert phrase in row["detail"]
+# ---- doctor 的必修行 backend.data_versions（ADR 0041 决策四、ADR 0037 决策 7「各入口比什么」的 doctor 一段）----
+
+_LOCAL_DV = m._data_versions.local_data_versions()
+# 数据版本没有通过时其后各组的头一行：记为未查，三组之下的行不出现
+_AFTER_DATA_VERSIONS = {("backend", "resources"), ("backend", "worker.default"), ("backend", "devices.project")}
+_BELOW_THE_GROUPS = {("backend", f"worker.{e}") for e in ("novaact", "midscene")} | {
+    ("backend", "worker.any"), ("backend", "worker.grace"), ("backend", "devices.sessions")}
 
 
-def test_doctor_cloud_backend_version_read_error_is_a_failure_not_unchecked(monkeypatch, capsys):
-    """读版本戳本身出错（权限、网络）：检查失败而不是未查——ok=false、skipped=false，必修项失败以退出码 2 结束。"""
+_DV_LABELS = {"run_record_format": "run 记录格式版本", "worker_protocol": "worker 协议版本",
+              "backend_interface": "云端后端接口版本"}
+
+
+def _dv_pairs(backend_side: dict) -> str:
+    """说明里逐号列出的「<号名> <后端一半>、本机 <值>」。"""
+    return "；".join(f"{_DV_LABELS[f]} {backend_side[f]}、本机 {_LOCAL_DV[f]}" for f in _LOCAL_DV)
+
+
+def _assert_later_cloud_rows_unchecked(by: dict) -> None:
+    for key in _AFTER_DATA_VERSIONS:
+        row = by[key]
+        assert row["skipped"] is True and row["ok"] is True and row["required"] is False, key
+        assert row["detail"] == "未查：后端的数据版本检查未通过", key
+    assert not (_BELOW_THE_GROUPS & set(by)), _BELOW_THE_GROUPS & set(by)
+
+
+def test_doctor_cloud_data_versions_pass_lists_the_three_pairs_and_both_releases(monkeypatch, capsys):
+    """三个值都与后端相同：查过且通过；说明逐号列出后端与本机的值、两边的发行版本（另读一次版本戳），结构化字段带两边的三个值。
+    这一行排在身份一行之后，其后各组照常检查。"""
     _fake_locator(monkeypatch, available=("novaact", "midscene"))
     _cloud_backend_ok(monkeypatch)
     _stub_stop_timeout(monkeypatch, 10_000)
-    monkeypatch.setattr(m.compose, "check_backend_skew",
-                        lambda **kw: (_ for _ in ()).throw(RuntimeError("AccessDeniedException")))
-    row = _doctor_cloud_json(capsys, expect_rc=2)[("backend", "version")]
+    reads: list = []
+    stub_backend_data_versions(monkeypatch, reads=reads)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.1")
+    assert m.main(["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"]) == 0
+    checks = json.loads(capsys.readouterr().out)["checks"]
+    keys = [(c["section"], c["name"]) for c in checks]
+    assert keys.index(("backend", "data_versions")) == keys.index(("aws", "identity")) + 1
+    row = checks[keys.index(("backend", "data_versions"))]
+    assert row["ok"] is True and row["required"] is True and row["skipped"] is False
+    assert row["detail"] == (f"本机与后端的数据版本都相同。{_dv_pairs({f: f'后端 {v}' for f, v in _LOCAL_DV.items()})}"
+                             "（后端记下的发行版本：1.5.0；本机 gherkai 1.5.1）")
+    assert row["data_versions"] == {"cli": _LOCAL_DV, "backend": _LOCAL_DV}
+    assert reads == [("data-versions", "vfy-", "us-east-1", None), ("version", "vfy-", "us-east-1", None)]
+    assert not any(c["skipped"] for c in checks if c["section"] == "backend")
+    assert all("data_versions" not in c for c in checks if c["name"] != "data_versions")  # 结构化字段只在这一行
+
+
+def _later_cloud_reads_fail(monkeypatch) -> None:
+    """数据版本一行没有通过时，其后各组的读一次都不该发生。"""
+    for name in ("preflight_cloud_resources", "read_worker_default", "resolve_worker_variant", "read_device_farm_project"):
+        monkeypatch.setattr(m.compose, name, lambda *a, **k: pytest.fail("数据版本没有通过时不该读其后的云端资源"))
+
+
+@pytest.mark.parametrize("field", list(_DV_LABELS))
+def test_doctor_cloud_data_versions_one_number_differs_fails_and_marks_later_cloud_rows_unchecked(monkeypatch, capsys,
+                                                                                                    field):
+    """后端记下的三个号里任一个与本 CLI 的不同（三对都相同才通过）：必修项未通过（查过，不是未查），退出码 2；说明先点名那个号、只
+    陈述事实、不加固定话；其后各组的头一行记为未查、不读，三组之下的行不出现。人读形态：这一行 ✗，其后三行 ·。"""
+    _fake_locator(monkeypatch, available=("novaact", "midscene"))
+    _cloud_backend_ok(monkeypatch)
+    _stub_stop_timeout(monkeypatch, 10_000)
+    backend = {**_LOCAL_DV, field: _LOCAL_DV[field] + 1}
+    stub_backend_data_versions(monkeypatch, values=backend)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.1")
+    _later_cloud_reads_fail(monkeypatch)
+    by = _doctor_cloud_json(capsys, expect_rc=2)
+    row = by[("backend", "data_versions")]
+    assert row["ok"] is False and row["required"] is True and row["skipped"] is False
+    assert row["detail"] == (f"{_DV_LABELS[field]}与后端不同。{_dv_pairs({f: f'后端 {v}' for f, v in backend.items()})}"
+                             "（后端记下的发行版本：1.5.0；本机 gherkai 1.5.1）")
+    assert row["data_versions"] == {"cli": _LOCAL_DV, "backend": backend}
+    _assert_later_cloud_rows_unchecked(by)
+    assert m.main(["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1"]) == 2
+    out = capsys.readouterr().out
+    assert re.search(r"✗\s*│\s*backend\.data_versions\s", out)
+    for row_name in ("backend.resources", "backend.worker.default", "backend.devices.project"):
+        assert re.search(r"·\s*│\s*" + re.escape(row_name) + r"\s", out), row_name
+
+
+@pytest.mark.parametrize("found, excerpt, lead", [
+    (False, None, "在区域 us-east-1 的 /vfy-backend/data-versions 读不到这个后端记下的数据版本。"),
+    (True, "v1", "/vfy-backend/data-versions 的内容读不懂：v1。"),
+], ids=["not-recorded", "unreadable"])
+def test_doctor_cloud_data_versions_without_backend_values_is_checked_and_not_passed(monkeypatch, capsys, found, excerpt,
+                                                                                     lead):
+    """参数不存在或内容读不懂：查过、未通过（必修项失败），后端一侧没有值，结构化字段的 backend 为 null；其后各组记为未查。"""
+    _fake_locator(monkeypatch, available=("novaact", "midscene"))
+    _cloud_backend_ok(monkeypatch)
+    stub_backend_data_versions(monkeypatch, found=found, excerpt=excerpt,
+                               release=m._data_versions.BackendRelease(m._data_versions.ReleaseRecord.NOT_RECORDED))
+    monkeypatch.setattr(m, "_installed_version", lambda: None)
+    by = _doctor_cloud_json(capsys, expect_rc=2)
+    row = by[("backend", "data_versions")]
+    assert row["ok"] is False and row["required"] is True and row["skipped"] is False
+    side = "后端未记下" if not found else "后端读不懂"
+    clause = "这个前缀与区域下也没有记下发行版本" if not found else "后端没有记下发行版本"
+    assert row["detail"] == f"{lead}{_dv_pairs({f: side for f in _LOCAL_DV})}（{clause}；本机 gherkai 未知）"
+    assert row["data_versions"] == {"cli": _LOCAL_DV, "backend": None}
+    _assert_later_cloud_rows_unchecked(by)
+
+
+def test_doctor_cloud_data_versions_read_error_is_a_failure_not_unchecked(monkeypatch, capsys):
+    """读数据版本参数本身出错（权限、网络）：检查失败而不是未查——ok=false、skipped=false，必修项失败以退出码 2 结束；说明点名参数、
+    区域与原错误。读函数是真的，只把建 ssm client 的钩子换成抛权限错误的 client。其后各组记为未查。"""
+    from botocore.exceptions import ClientError
+
+    class _DeniedSsm:
+        def get_parameter(self, Name):
+            raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "not authorized"}}, "GetParameter")
+
+    _fake_locator(monkeypatch, available=("novaact", "midscene"))
+    _cloud_backend_ok(monkeypatch)
+    monkeypatch.setattr(m._data_versions, "read_backend_data_versions", _REAL_READ_BACKEND_DATA_VERSIONS)
+    monkeypatch.setattr(m.compose, "_make_ssm_client", lambda **kw: _DeniedSsm())
+    _later_cloud_reads_fail(monkeypatch)
+    by = _doctor_cloud_json(capsys, expect_rc=2)
+    row = by[("backend", "data_versions")]
     assert row["ok"] is False and row["skipped"] is False and row["required"] is True
-    assert "读不到后端版本戳" in row["detail"] and "AccessDeniedException" in row["detail"]
+    assert "/vfy-backend/data-versions" in row["detail"] and "us-east-1" in row["detail"]
+    assert "AccessDeniedException" in row["detail"]
+    assert row["data_versions"] == {"cli": _LOCAL_DV, "backend": None}
+    _assert_later_cloud_rows_unchecked(by)
+
+
+_REAL_READ_BACKEND_DATA_VERSIONS = m._data_versions.read_backend_data_versions  # 导入本模块时取真函数：用例里可能已换成替身
+
+
+def test_doctor_cloud_data_versions_unexpected_error_is_a_failure_without_a_traceback(monkeypatch, capsys):
+    """读的一步抛出 AWS 错误之外的异常（如缺 boto3）：这一行同样是检查失败，说明点名参数与原错误，doctor 照常输出各行、不打回溯。"""
+    _fake_locator(monkeypatch, available=("novaact", "midscene"))
+    _cloud_backend_ok(monkeypatch)
+
+    def _no_boto3(**kw):
+        raise ImportError("No module named 'boto3'")
+    monkeypatch.setattr(m._data_versions, "read_backend_data_versions", _no_boto3)
+    _later_cloud_reads_fail(monkeypatch)
+    by = _doctor_cloud_json(capsys, expect_rc=2)
+    row = by[("backend", "data_versions")]
+    assert row["ok"] is False and row["skipped"] is False and row["required"] is True
+    assert row["detail"] == "读取 /vfy-backend/data-versions（这个后端记下的数据版本）出错：No module named 'boto3'"
+    assert row["data_versions"] == {"cli": _LOCAL_DV, "backend": None}
+    _assert_later_cloud_rows_unchecked(by)
+
+
+def test_doctor_and_cloud_commands_read_the_same_result_but_doctor_has_its_own_sentences(monkeypatch, capsys, tmp_path):
+    """给普通云端命令与 doctor 注入同一份读取结果：参数不存在时两边都点名非缺省前缀的完整路径与实际所用的区域；参数可读而协议版本
+    不同时，云端提交以带固定话的那一句结束，doctor 各行都不带固定话，`backend.data_versions` 的说明仍列三对值与两边的发行版本。"""
+    from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH
+
+    _fake_locator(monkeypatch, available=("novaact", "midscene"))
+    _cloud_backend_ok(monkeypatch)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.1")
+    nothing = m._data_versions.BackendRelease(m._data_versions.ReleaseRecord.NOT_RECORDED)
+    stub_backend_data_versions(monkeypatch, found=False, release=nothing)
+    where = "在区域 eu-west-1 的 /acme-backend/data-versions 读不到这个后端记下的数据版本"
+    assert m.main(["status", "r1", "--backend", "cloud", "--prefix", "acme-", "--region", "eu-west-1"]) == 2
+    assert where in capsys.readouterr().err
+    assert m.main(["doctor", "--backend", "cloud", "--prefix", "acme-", "--region", "eu-west-1", "--json"]) == 2
+    checks = json.loads(capsys.readouterr().out)["checks"]
+    by = {(c["section"], c["name"]): c for c in checks}
+    assert by[("backend", "data_versions")]["detail"].startswith(where)
+    assert not any(DATA_VERSIONS_MUST_MATCH in c["detail"] for c in checks)
+
+    backend = {**_LOCAL_DV, "worker_protocol": _LOCAL_DV["worker_protocol"] + 1}
+    stub_backend_data_versions(monkeypatch, values=backend)
+    assert m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--prefix", "acme-",
+                   "--region", "eu-west-1"]) == 2
+    assert capsys.readouterr().err.rstrip().endswith(DATA_VERSIONS_MUST_MATCH)
+    assert m.main(["doctor", "--backend", "cloud", "--prefix", "acme-", "--region", "eu-west-1", "--json"]) == 2
+    checks = json.loads(capsys.readouterr().out)["checks"]
+    assert not any(DATA_VERSIONS_MUST_MATCH in c["detail"] for c in checks)
+    detail = {(c["section"], c["name"]): c for c in checks}[("backend", "data_versions")]["detail"]
+    assert _dv_pairs({f: f"后端 {v}" for f, v in backend.items()}) in detail
+    assert detail.endswith("（后端记下的发行版本：1.5.0；本机 gherkai 1.5.1）")
 
 
 def test_doctor_provider_section_comes_from_provider_doctor(monkeypatch, capsys):
@@ -3084,14 +3249,13 @@ def test_doctor_tail_line_explains_unchecked_mark_only_when_present(monkeypatch,
 def test_doctor_tail_line_on_failure_without_unchecked_rows_omits_unchecked_mark(monkeypatch, capsys):
     """必修项失败、但表里没有未查的行：退出码 2，尾行只注 ✗ 与 -，不出 · 的说明——这句跟着未查的行出现，不跟着失败出现。"""
     _every_row_checked(monkeypatch)
-    monkeypatch.setattr(m.compose, "check_backend_skew",
-                        lambda **kw: (compose.SKEW_BLOCK, "版本不一致：本机 CLI 新于后端", "1.3.0"))
+    monkeypatch.setattr(m.compose, "preflight_cloud_resources", lambda **kw: "events 表 vfy-events 不存在")
     by = _doctor_cloud_json(capsys, expect_rc=2)
-    assert by[("backend", "version")]["ok"] is False and by[("backend", "version")]["required"] is True
+    assert by[("backend", "resources")]["ok"] is False and by[("backend", "resources")]["required"] is True
     assert not any(c["skipped"] for c in by.values())
     assert m.main(["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1"]) == 2
     out = capsys.readouterr().out
-    assert re.search(r"✗\s*│\s*backend\.version\s", out)
+    assert re.search(r"✗\s*│\s*backend\.resources\s", out)
     assert "·" not in out and out.rstrip().endswith("自检有失败项（✗ 为必修；- 为可选能力缺失）")
 
 
@@ -3140,8 +3304,8 @@ def test_doctor_cloud_credential_failure_is_required_and_exits_2(monkeypatch, ca
     这一行不重复报问题）、以退出码 2 结束；不去碰后端。人读形态：上一行 ✗、占位行 ·。"""
     _fake_locator(monkeypatch); _no_provider(monkeypatch)
     monkeypatch.setattr(m.compose, "probe_aws_identity", lambda **kw: (_ for _ in ()).throw(RuntimeError("Unable to locate credentials")))
-    touched = []
-    monkeypatch.setattr(m.compose, "check_backend_skew", lambda **kw: touched.append("skew") or (compose.SKEW_OK, "", "1"))
+    touched: list = []
+    stub_backend_data_versions(monkeypatch, reads=touched)
     assert m.main(["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"]) == 2
     doc = json.loads(capsys.readouterr().out)
     by = {(c["section"], c["name"]): c for c in doc["checks"]}
@@ -3185,7 +3349,7 @@ def test_doctor_cloud_profile_error_at_target_resolution_is_a_credential_failure
 def test_doctor_cloud_missing_default_pointer_is_required_failure(monkeypatch, capsys):
     _fake_locator(monkeypatch); _no_provider(monkeypatch)
     monkeypatch.setattr(m.compose, "probe_aws_identity", lambda **kw: {"account": "x", "arn": "arn", "region": kw["region"]})
-    monkeypatch.setattr(m.compose, "check_backend_skew", lambda **kw: (compose.SKEW_OK, "", "1.4.1"))
+    stub_backend_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "preflight_cloud_resources", lambda **kw: None)
     monkeypatch.setattr(m.compose, "read_worker_default", lambda **kw: None)
     _stub_device_farm(monkeypatch)

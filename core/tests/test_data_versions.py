@@ -1,11 +1,12 @@
-"""core 里两个数据版本的常量、固定话与取不到的发行版本的写法（ADR 0037 决策 7「总则」1、2、4 与「常量与持久化的键」）。
+"""core 里两个数据版本的常量、固定话、取不到的发行版本的写法与「gherkai <发行版本>」一段的空格（ADR 0037 决策 7「总则」1、2、4 与
+「常量与持久化的键」）。
 
 取值范围只核总则 1 与「跨版本不变的约定」约定七给出的界：正整数、不是布尔值；run 记录格式版本的 0 留给没有这个号的记录，
 worker 协议版本不取 1（1.4 的能力自述把 1 用作它自己的格式号）。新值是否大于已发行的值不在这里核。
 """
 from __future__ import annotations
 
-from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH, UNKNOWN_RELEASE_TEXT, release_text
+from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH, UNKNOWN_RELEASE_TEXT, gherkai_release, release_text
 from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
@@ -32,3 +33,16 @@ def test_a_release_version_that_cannot_be_told_is_written_as_unknown():
     assert UNKNOWN_RELEASE_TEXT == "未知"
     assert release_text(None) == release_text("") == "未知"
     assert release_text("1.5.0") == "1.5.0"
+
+
+def test_the_gherkai_release_phrase_spaces_a_version_number_from_following_han_but_not_unknown():
+    """「gherkai <发行版本>」与后文之间：版本号接汉字时留一个空格，「未知」接汉字时不留（ADR 0037 决策 7 总则 4 的样例「本机 gherkai
+    未知」「由 gherkai 未知写出」）；后文以标点起头时两种都不留；没有后文时就是这一小段本身。"""
+    assert gherkai_release("1.6.0", "的 worker 协议版本") == "gherkai 1.6.0 的 worker 协议版本"
+    assert gherkai_release(None, "的 worker 协议版本") == "gherkai 未知的 worker 协议版本"
+    assert gherkai_release("", "写出") == "gherkai 未知写出"
+    assert gherkai_release("1.5.0.dev3+gabc1234", "写出") == "gherkai 1.5.0.dev3+gabc1234 写出"
+    assert gherkai_release("1.6.0", "）。") == "gherkai 1.6.0）。"
+    assert gherkai_release(None, "，Python") == "gherkai 未知，Python"
+    assert gherkai_release(None, "worker") == "gherkai 未知 worker"
+    assert gherkai_release("1.6.0") == "gherkai 1.6.0" and gherkai_release(None) == "gherkai 未知"

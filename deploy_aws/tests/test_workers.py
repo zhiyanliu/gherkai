@@ -25,6 +25,9 @@ import boto3
 import pytest
 from moto import mock_aws
 
+from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH
+from gherkai_runtime import data_versions as dv
+
 from gherkai_deploy_aws import names, workers
 from gherkai_deploy_aws.container import ContainerError, ImageInfo
 
@@ -34,6 +37,7 @@ REGION = "us-east-1"
 ACCOUNT = "123456789012"          # moto 的固定账号
 REGISTRY = f"{ACCOUNT}.dkr.ecr.{REGION}.amazonaws.com"
 NOW = datetime(2026, 9, 8, 12, 0, tzinfo=timezone.utc)
+LOCAL_DV = dv.local_data_versions()   # 本方的三个数据版本：seed_backend 缺省写下它，即与本命令行工具同一组数据版本的后端
 
 
 # --------------------------------------------------------------------------- 夹具
@@ -65,11 +69,13 @@ def _presentation_is_environment_independent(monkeypatch):
     monkeypatch.setattr(textui, "output_width", lambda: textui.NO_WRAP_WIDTH)
 
 
-def seed_backend(aws: workers.Aws, *, stamp: str | None = VERSION, cpu: str = "1024") -> dict[str, str]:
+def seed_backend(aws: workers.Aws, *, stamp: str | None = VERSION, cpu: str = "1024",
+                 data_versions: dict | None = LOCAL_DV) -> dict[str, str]:
     """把「`gherkai deploy` 已经运行过一次」的后端摆出来：ECR repo ×2 + 模板 revision ×2（SSM worker-template）
-    + 版本戳 + runs 表（带状态分组索引）。返回 {engine: 模板 revision ARN}。
+    + 版本戳 + 数据版本参数 + runs 表（带状态分组索引）。返回 {engine: 模板 revision ARN}。
 
-    `cpu` 供「deploy 改了模板」那组测试造出**第二个**模板 revision。
+    `cpu` 供「deploy 改了模板」那组测试造出**第二个**模板 revision。`data_versions` 是数据版本参数里写下的三个值，缺省与本方
+    相同，给 None 即不写这个参数（这个前缀下没有记下数据版本）。
     """
     templates = {}
     for engine in names.ENGINES:
@@ -95,6 +101,9 @@ def seed_backend(aws: workers.Aws, *, stamp: str | None = VERSION, cpu: str = "1
                               Value=arn, Type="String", Overwrite=True)
     if stamp:
         aws.ssm.put_parameter(Name=names.ssm_path(PREFIX, "version"), Value=stamp,
+                              Type="String", Overwrite=True)
+    if data_versions is not None:
+        aws.ssm.put_parameter(Name=names.ssm_path(PREFIX, names.DATA_VERSIONS_KEY), Value=json.dumps(data_versions),
                               Type="String", Overwrite=True)
     table = names.default_name(PREFIX, names.BASE_RUNS_TABLE)
     if table not in aws.ddb.list_tables()["TableNames"]:
@@ -196,6 +205,21 @@ class Spy:
             return attr(*a, **kw)
 
         return wrapped
+
+
+class ReadingSsm:
+    """SSM client 的记参壳：记下每次 `get_parameter` 读的参数名（验「读了哪几个参数、各几次」）——`Spy` 只记方法名，数不出这个。"""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.reads: list[str] = []
+
+    def get_parameter(self, **kw):
+        self.reads.append(kw["Name"])
+        return self._inner.get_parameter(**kw)
+
+    def __getattr__(self, item):
+        return getattr(self._inner, item)
 
 
 class CountingEcs:
@@ -549,7 +573,7 @@ def test_missing_this_repo_digest_after_push_exits_2_without_registering(aws):
 def test_arch_mismatch_exits_2_before_touching_ecr_or_ecs(aws):
     """架构判据在**任何 ECR/ECS 动作之前**拦下（ADR 0038 步 2：把 Fargate 启动期的 `exec format error` 提前）。
 
-    「之前」的边界：skew 前置本身是一次 SSM 读（ADR 步 1 就在那儿），故这里断言的是 **ECR/ECS 一次没碰**。
+    「之前」的边界：数据版本前置本身是 SSM 读（ADR 步 1 就在那儿），故这里断言的是 **ECR/ECS 一次没碰**。
     """
     seed_backend(aws)
     aws = workers.Aws(ssm=aws.ssm, ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=aws.ddb)
@@ -580,22 +604,69 @@ def test_missing_local_image_exits_2(aws):
     assert rc == 2 and "本地找不到镜像" in text
 
 
-def test_skew_block_exits_2_before_any_container_call(aws):
-    """CLI **新于**后端 → 以退出码 2 结束、无放行口（ADR 0037 决策 7 三态原样沿用），且**一次容器引擎都不碰**：
-    被拦下的人该去升后端，不该先被要求装 docker / build 镜像。提示按本命令所在的包给出 extra 形态。"""
-    seed_backend(aws, stamp="1.3.0")
+def _interface_plus_one() -> dict:
+    return {**LOCAL_DV, names.BACKEND_INTERFACE_FIELD: LOCAL_DV[names.BACKEND_INTERFACE_FIELD] + 1}
+
+
+def _protocol_plus_one() -> dict:
+    return {**LOCAL_DV, names.WORKER_PROTOCOL_FIELD: LOCAL_DV[names.WORKER_PROTOCOL_FIELD] + 1}
+
+
+def test_push_ends_on_an_interface_version_mismatch_before_any_container_ecr_or_ecs_call(aws):
+    """开头比云端后端接口版本（ADR 0037 决策 7「各入口比什么」表首行）：不同即以退出码 2 结束、没有放行的选项，说明与云端各命令开头
+    同一句（两边的接口版本与发行版本，末尾固定话）；容器引擎（含探活）、ECR 与 ECS 一次都不碰：被拦下的人要处理的是版本。部署前端
+    取不到发行版本时交来的是 `unknown`，这一句里同样写「未知」。"""
+    seed_backend(aws, stamp="1.5.2", data_versions=_interface_plus_one())
+    aws = workers.Aws(ssm=aws.ssm, ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=aws.ddb)
     c = FakeContainer()
-    rc, text = _push(aws, c, version="1.4.0")
+    rc, text = _push(aws, c, version="1.6.0")
     assert rc == 2
-    assert c.calls == []
-    assert "gherkai[deploy-aws]==1.3.0" in text
+    i = LOCAL_DV[names.BACKEND_INTERFACE_FIELD]
+    assert text == (f"本机 gherkai 1.6.0 与这个云端后端（前缀 {PREFIX}，区域 {REGION}）的云端后端接口版本不同：本机 {i}，"
+                    f"后端记下的是 {i + 1}（后端记下的发行版本：1.5.2）。没有读写这个后端的任何 run 记录。{DATA_VERSIONS_MUST_MATCH}")
+    rc, text = _push(aws, c, version=names.UNKNOWN_RELEASE_VERSION)
+    assert rc == 2
+    assert text.startswith(f"本机 gherkai 未知与这个云端后端（前缀 {PREFIX}，区域 {REGION}）的云端后端接口版本不同：")
+    assert c.calls == [] and aws.ecr.calls == [] and aws.ecs.calls == []
 
 
-def test_skew_warn_does_not_block(aws):
-    """CLI **旧于**后端 → 警告不拦（这是决策 7 的口径）。"""
-    seed_backend(aws, stamp="1.5.0")
-    rc, text = _push(aws, FakeContainer(), version=VERSION)
-    assert rc == 0 and "旧于后端" in text
+def test_push_ends_on_a_cli_protocol_mismatch_with_the_same_read(aws):
+    """接口版本相同之后，用同一次读数比本命令行工具自己的 worker 协议版本：不同即以退出码 2 结束（「说明的要点」表「推送：协议版本
+    不同」），容器引擎、ECR 与 ECS 一次都不碰；数据版本参数只读一次，版本戳只在比不上时另读一次。部署前端取不到发行版本时交来的是
+    `unknown`，说明里写「未知」。"""
+    seed_backend(aws, stamp="1.5.2", data_versions=_protocol_plus_one())
+    reading = ReadingSsm(aws.ssm)
+    aws = workers.Aws(ssm=reading, ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=aws.ddb)
+    c = FakeContainer()
+    rc, text = _push(aws, c, version=names.UNKNOWN_RELEASE_VERSION)
+    assert rc == 2
+    p = LOCAL_DV[names.WORKER_PROTOCOL_FIELD]
+    assert text == (f"本机 gherkai 未知的 worker 协议版本是 {p}，这个后端记下的是 {p + 1}（后端记下的发行版本：1.5.2）。"
+                    f"没有推送这个镜像。{DATA_VERSIONS_MUST_MATCH}")
+    assert c.calls == [] and aws.ecr.calls == [] and aws.ecs.calls == []
+    assert reading.reads == [names.ssm_path(PREFIX, names.DATA_VERSIONS_KEY), names.ssm_path(PREFIX, "version")]
+
+
+def test_push_without_recorded_data_versions_names_the_full_path_and_the_region_of_the_client(aws):
+    """这个前缀与区域下没有数据版本参数（也没有版本戳）：以退出码 2 结束，说明点名参数的完整路径与读它的 client 实际所在的区域
+    （注入句柄时调用方不给 region，区域只能取自 client）。"""
+    seed_backend(aws, stamp=None, data_versions=None)
+    c = FakeContainer()
+    rc, text = _push(aws, c)
+    assert rc == 2 and c.calls == []
+    assert text.startswith(f"在区域 {REGION} 的 /{PREFIX}backend/data-versions 读不到这个后端记下的数据版本"
+                           "（这个前缀与区域下也没有记下发行版本）。")
+    assert text.endswith(DATA_VERSIONS_MUST_MATCH)
+
+
+def test_push_with_matching_data_versions_reads_the_parameter_once_and_not_the_stamp(aws):
+    """三个值都相同：照常推送；数据版本参数只读一次，版本戳不读（发行版本只在比不上时进说明）。"""
+    seed_backend(aws)
+    reading = ReadingSsm(aws.ssm)
+    rc, text = _push(workers.Aws(ssm=reading, ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer())
+    assert rc == 0, text
+    dv_path, stamp_path = names.ssm_path(PREFIX, names.DATA_VERSIONS_KEY), names.ssm_path(PREFIX, "version")
+    assert reading.reads.count(dv_path) == 1 and stamp_path not in reading.reads
 
 
 def test_dedupe_skips_register_when_template_and_digest_match(aws):
@@ -2643,31 +2714,44 @@ def test_list_workers_marks_retired_and_orphan_revisions(aws):
     assert f"待清理 {workers._short_arn(orphan)}" in body and "孤儿" in body
 
 
-def test_list_workers_is_blocked_by_skew(aws):
-    seed_backend(aws, stamp="1.3.0")
+def test_list_workers_compares_only_the_interface_version(aws):
+    """list-workers 开头只比云端后端接口版本（ADR 0037 决策 7「各入口比什么」）：接口版本不同以退出码 2 结束、不读别的资源，部署
+    前端交来的 `unknown` 在说明里写「未知」；只有协议版本不同时照常列出。"""
+    seed_backend(aws, data_versions=_interface_plus_one())
     out, text = _out()
     assert workers.list_workers(prefix=PREFIX, cli_version=VERSION, aws=aws, out=out) == 2
-    assert "版本不一致" in text()
+    assert "云端后端接口版本不同" in text() and "==" not in text()
+    out, text = _out()
+    assert workers.list_workers(prefix=PREFIX, cli_version=names.UNKNOWN_RELEASE_VERSION, aws=aws, out=out) == 2
+    assert text().startswith(f"本机 gherkai 未知与这个云端后端（前缀 {PREFIX}，")
+    seed_backend(aws, data_versions=_protocol_plus_one())
+    out, text = _out()
+    assert workers.list_workers(prefix=PREFIX, cli_version=VERSION, aws=aws, out=out) == 0, text()
+    assert f"prefix {PREFIX}" in text()
 
 
-def test_skew_gate_read_failure_exits_2_without_a_traceback(aws):
-    """读戳失败（无凭证/无权限）→ 退出码 2 + 一句可读的说明。
+def test_data_versions_read_failure_exits_2_without_a_traceback(aws):
+    """读数据版本参数本身失败（无凭证、无权限）→ 退出码 2 + 一句点名参数与区域的说明，不吐 botocore 的堆栈（实际运行中遇到过：
+    没有凭证时 `gherkai deploy list-workers` 直接吐 `NoCredentialsError` 的堆栈）。push-worker 同样。"""
+    from types import SimpleNamespace
 
-    `compose.read_backend_version` 有意把这类异常抛给入口前端决定退出码，**本模块就是那个前端**——实际运行中遇到过：
-    没有凭证时 `gherkai deploy list-workers` 直接吐 botocore 的 `NoCredentialsError` 堆栈。
-    """
+    from botocore.exceptions import NoCredentialsError
+
     class _BrokenSsm:
+        meta = SimpleNamespace(region_name=REGION)
+
         def get_parameter(self, **kw):
-            raise RuntimeError("Unable to locate credentials")
+            raise NoCredentialsError()
 
     broken = workers.Aws(ssm=_BrokenSsm(), ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb)
     out, text = _out()
     assert workers.list_workers(prefix=PREFIX, cli_version=VERSION, aws=broken, out=out) == 2
-    assert "读取后端版本戳失败" in text() and "凭证" in text()
+    assert f"在区域 {REGION} 读取 /{PREFIX}backend/data-versions" in text() and "凭证" in text()
     out2, text2 = _out()
+    c = FakeContainer()
     assert workers.push_worker("acme:img", engine="novaact", variant="v", cli_version=VERSION,
-                               prefix=PREFIX, container=FakeContainer(), aws=broken, clock=_at(NOW), out=out2) == 2
-    assert "读取后端版本戳失败" in text2()
+                               prefix=PREFIX, container=c, aws=broken, clock=_at(NOW), out=out2) == 2
+    assert f"/{PREFIX}backend/data-versions" in text2() and c.calls == []
 
 
 def test_list_workers_reports_unreachable_aws_without_a_traceback():
@@ -2840,16 +2924,11 @@ def test_pending_cleanup_is_json_serializable_with_real_registered_at(monkeypatc
 
 
 def test_list_workers_json_sends_diagnostics_to_err_sink(aws):
-    """--json 下 stdout 只留一个 JSON 文档：skew 提示 / 读失败诊断走 err（stderr），文本输出行为不变。"""
-    seed_backend(aws, stamp="9.9.9")  # 后端戳与 CLI 版本不一致 → skew 提示
+    """--json 下 stdout 只留一个 JSON 文档：数据版本比不上的说明 / 读失败诊断走 err（stderr），stdout 为空。"""
+    seed_backend(aws, data_versions=_interface_plus_one())
     out, text = _out()
     errs: list[str] = []
     rc = workers.list_workers(prefix=PREFIX, cli_version=VERSION, aws=aws, out=out,
                               err=lambda *a: errs.append(" ".join(str(x) for x in a)), as_json=True)
-    body = text()
-    if rc == 0:
-        import json as _json
-        _json.loads(body)  # stdout 可解析
-        assert errs, "skew 提示应走 err"
-    else:
-        assert body == "" and errs  # block 判定：stdout 为空、诊断在 err
+    assert rc == 2 and text() == ""
+    assert len(errs) == 1 and "云端后端接口版本不同" in errs[0]

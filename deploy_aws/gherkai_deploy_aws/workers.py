@@ -41,6 +41,8 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
+from gherkai_runtime import data_versions
+
 from gherkai_deploy_aws import names
 from gherkai_deploy_aws.container import ContainerError, digest_for_repo
 
@@ -115,7 +117,7 @@ def _error_code(exc: Exception) -> str | None:
     """botocore `ClientError` 的 `Error.Code`（非 ClientError → None）。
 
     鸭子类型、**不 import botocore**：本模块不该为读一个错误码把 botocore 变成 import 期依赖
-    （同 `cli._error_code` / `compose.read_backend_version` 的处理；三行的东西不值得跨模块借私名）。
+    （同 `cli._error_code` 的处理；三行的东西不值得跨模块借私名）。
     """
     resp = getattr(exc, "response", None)
     if not isinstance(resp, dict):
@@ -800,9 +802,10 @@ def _template_arn(aws: Aws, *, prefix: str, engine: str) -> str:
 
 def _push_one(image: str, *, engine: str, variant: str, prefix: str, version: str,
               container, aws: Aws, clock, out) -> PushOutcome:
-    """ADR 0038「push-worker 流程」步 2-8 的实现（步 1 的 variant 名校验与版本 skew 前置在 `push_worker` 开头；deploy 的
-    基础镜像同步与重派生共用本函数 / `_register_revision`，故这里**不做**任何 skew 判断）。下面的校验对 push-worker 是
-    重复的一次，基础镜像同步直接进入本函数，tag 也取它的返回值。"""
+    """ADR 0038「push-worker 流程」步 2-8 的实现。步 1 的 variant 名校验与开头的数据版本比对在 `push_worker` 开头；deploy 的
+    基础镜像同步与重派生共用本函数 / `_register_revision`，开头那一项比对归 deploy 自己（ADR 0037 决策 7「各入口比什么」表
+    push-worker 一行），所以这里不读数据版本参数。下面的 variant 名校验对 push-worker 是重复的一次，基础镜像同步直接进入本函数，
+    tag 也取它的返回值。"""
     try:
         tag = names.validate_variant(variant)  # ECR 里的 tag 即 variant 名
     except ValueError as exc:  # variant 名不合 docker/ECR 的 tag 字符集与长度，或是保留名
@@ -902,8 +905,6 @@ def push_worker(image: str, *, engine: str, variant: str, set_default: bool = Fa
     八步见 ADR 0038「push-worker 流程」。**一次一个引擎**（两引擎镜像本就分别 build，被拒方案「一次收两个引擎」）。
     `clock` 是时钟函数（缺省本机时钟）：推送时间与退休时刻在用到的那一刻现读，不用命令开始时的时刻。
     """
-    from gherkai_runtime import compose
-
     # variant 名是不读 AWS 的入参校验，排在建 client、读后端与容器引擎探活之前（ADR 0037 决策 7「次序」，ADR 0038
     # 「push-worker 流程」步 1 的解析目标）：名字本身不合法时，不先把部署方引去升级后端、修凭证或装容器引擎
     try:
@@ -917,11 +918,17 @@ def push_worker(image: str, *, engine: str, variant: str, set_default: bool = Fa
             return EXIT_PRECONDITION
     clock = clock or _utc_now
 
-    # 步 1 的版本 skew 前置（ADR 0038「push-worker 与 list-workers 的前置」，沿用 0037 决策 7 三态、无放行口）
-    blocked = _skew_gate(compose, prefix=prefix, cli_version=cli_version, ssm=aws.ssm, out=out)
-    if blocked is not None:
-        return blocked
-    # 容器引擎探活**在 skew 之后**：被 skew 拦下的人（CLI 超前于后端）该去升后端，不该先被要求装 docker。
+    # 步 1：开头读一次数据版本参数，先比云端后端接口版本，再用同一次读数比本命令行工具自己的 worker 协议版本（ADR 0037 决策 7
+    # 「各入口比什么」，ADR 0038「push-worker 流程」步 1）；比不上即以退出码 2 结束，没有放行的选项
+    compared = _interface_gate(prefix=prefix, cli_version=cli_version, ssm=aws.ssm, out=out)
+    if isinstance(compared, int):
+        return compared
+    mismatch = compared.mismatch(names.WORKER_PROTOCOL_FIELD)
+    if mismatch is not None:
+        out(data_versions.push_mismatch_message(mismatch, cli_version=_shown_release(cli_version),
+                                                release=_backend_release(prefix, aws.ssm)))
+        return EXIT_PRECONDITION
+    # 容器引擎探活排在数据版本比对之后：数据版本比不上的部署方要处理的是版本，不该先被要求装容器引擎
     probe = container.probe()
     if probe:
         out(probe)
@@ -951,31 +958,33 @@ def push_worker(image: str, *, engine: str, variant: str, set_default: bool = Fa
     return EXIT_OK
 
 
-def _skew_gate(compose, *, prefix: str, cli_version: str | None, ssm, out) -> int | None:
-    """版本 skew 前置：block → 以退出码 2 结束（无放行口）；warn/skip → 打一行继续；ok → 静默；**读不到戳（凭证/权限）
-    也以退出码 2 结束**（对部署方是「先修凭证」，与前置同一类）。
+def _interface_gate(*, prefix: str, cli_version: str | None, ssm, out):
+    """push-worker 与 list-workers 开头的第一项 AWS 读：读一次后端记下的数据版本，比云端后端接口版本（ADR 0037 决策 7「各入口比什么」
+    表首行）。比得上时返回这一次的比较结果（push-worker 用同一次读数接着比协议版本）；否则给一句说明、返回退出码 2。
 
-    判据与措辞的单一真源是 `compose.check_backend_skew`（ADR 0037 决策 7）。**block 时补一句本命令专属的出路**：
-    push-worker 住 `gherkai-deploy-aws`，临时用同版本 CLI 要带 extra（`gherkai[deploy-aws]==X.Y.Z`），
-    compose 那句给的是不带 extra 的形态；戳由 `check_backend_skew` 一并返回、不二次读。
-    """
+    读与比、说明都与云端各命令开头同一处（`gherkai_runtime.data_versions`）：读不到数据版本、读不懂、接口版本不同各一句，另读一次版本戳
+    放进说明；读参数本身失败（凭证、权限、网络）给点名参数与区域的那一句。说明里的区域取这个 ssm client 实际所在的区域。"""
     try:
-        verdict, message, stamp = compose.check_backend_skew(prefix=prefix, cli_version=cli_version, ssm=ssm)
-    except Exception as exc:
-        # 读戳失败（凭证/权限/region/网络）——`read_backend_version` 有意把这类异常抛给入口前端决定退出码，
-        # 本模块就是那个前端：归到「前置失败」这一类、不抛 traceback（同 `cli._guard_vpc_spec` 的口径）。
-        out(f"读取后端版本戳失败（SSM 参数 {names.ssm_path(prefix, names.BACKEND_VERSION_KEY)}）：{exc}\n"
-            f"需要可用的凭证与 region（--region / AWS_REGION / --profile），以及 ssm:GetParameter 权限。")
+        compared = data_versions.compare_with_backend(prefix=prefix, region=ssm.meta.region_name, ssm=ssm)
+    except data_versions.DataVersionsReadError as exc:
+        out(str(exc))
         return EXIT_PRECONDITION
-    if verdict != compose.SKEW_BLOCK:
-        if message:
-            out(message)
-        return None
-    out(message)
-    out(f"本命令随 gherkai[deploy-aws] 扩展安装，临时使用同版本 CLI 时写作：uvx --from 'gherkai[deploy-aws]=={stamp}' gherkai deploy …\n"
-        f"不提供放行选项的原因：worker 镜像标签含 CLI 版本，CLI 领先于后端时推送的镜像不会被后端使用，"
-        f"提交者仍会被要求先升级后端。")
-    return EXIT_PRECONDITION
+    if compared.mismatch(names.BACKEND_INTERFACE_FIELD) is not None:
+        out(data_versions.interface_problem_message(compared, cli_version=_shown_release(cli_version),
+                                                   release=_backend_release(prefix, ssm)))
+        return EXIT_PRECONDITION
+    return compared
+
+
+def _backend_release(prefix: str, ssm) -> "data_versions.BackendRelease":
+    """比不上时另读一次后端版本戳，放进说明（ADR 0037 决策 7「版本戳另读」）。"""
+    return data_versions.read_backend_release(prefix=prefix, region=ssm.meta.region_name, ssm=ssm)
+
+
+def _shown_release(cli_version: str | None) -> str | None:
+    """说明里命令行工具一侧的发行版本：前端取不到时交来的是 `names.UNKNOWN_RELEASE_VERSION`（`cli.Provider._cli_version`），
+    与 None 同样按取不到处理，说明里写「未知」（ADR 0037 决策 6「版本戳」）。"""
+    return None if cli_version in (None, names.UNKNOWN_RELEASE_VERSION) else cli_version
 
 
 def _set_default(aws: Aws, *, prefix: str, variant: str, engine: str, out) -> None:
@@ -1121,7 +1130,8 @@ def run_deploy_steps(*, prefix: str, version: str, container, engines=None, regi
                      aws: Aws | None = None, clock=None, out=print) -> int:
     """`gherkai deploy` 的 worker 镜像第 2/3/4 步 + 清理 pass（第 1 步是 stack 资源、随 cdk 事务）。
 
-    **不做版本 skew 前置**（ADR 0038）：deploy 本身就是改戳的动作——前置在 cdk 前会把自己拦死、在 cdk 后恒真。
+    **不经 push-worker 开头的数据版本比对**：那一项比对在 deploy 里由它自己的检查承担（ADR 0037 决策 7「各入口比什么」表
+    push-worker 一行与「`deploy` 入口的检查」）。
     失败 → 以退出码 1 结束且点明「stack 已生效」：cdk 已经改了账户，退出码 2（即什么都没发生）会误导。
     """
     from gherkai_runtime import compose
@@ -1166,21 +1176,19 @@ def list_workers(*, prefix: str, cli_version: str | None, engines=None, region=N
     """按引擎列全部 variant（tag 即 variant 名 / digest / 推送时间 / revision）+ 默认指针 + 待清理与孤儿。
 
     列出的是每个引擎的全部对应关系记录，不按发行版本筛（ADR 0038「命令族」节 list-workers 条）；读不懂的记录不列。
-    开头与 push-worker 过同一道前置（`_skew_gate`）。
+    开头比云端后端接口版本（`_interface_gate`），不比命令行工具自己的协议版本（ADR 0037 决策 7「各入口比什么」）。
     """
-    from gherkai_runtime import compose
-
     engines = tuple(engines or names.ENGINES)
     err = err or (lambda *a: print(*a, file=sys.stderr))
-    # diag 在建句柄**之前**定好：连不上 AWS 的诊断与 skew 提示同属诊断面，--json 下同样不能污染那个 JSON 文档
-    diag = err if as_json else out  # --json 下 stdout 只留一个 JSON 文档：skew 提示 / 读失败诊断走 stderr（ADR 0041 决策三）
+    # diag 在建句柄**之前**定好：连不上 AWS 的诊断与数据版本比不上的说明同属诊断面，--json 下同样不能污染那个 JSON 文档
+    diag = err if as_json else out  # --json 下 stdout 只留一个 JSON 文档：比不上的说明 / 读失败诊断走 stderr（ADR 0041 决策三）
     if aws is None:
         aws = _connect(region=region, profile=profile, out=diag)
         if aws is None:
             return EXIT_PRECONDITION
-    blocked = _skew_gate(compose, prefix=prefix, cli_version=cli_version, ssm=aws.ssm, out=diag)
-    if blocked is not None:
-        return blocked
+    compared = _interface_gate(prefix=prefix, cli_version=cli_version, ssm=aws.ssm, out=diag)
+    if isinstance(compared, int):
+        return compared
     version = str(cli_version)
     try:
         default = read_default_variant(aws.ssm, prefix)

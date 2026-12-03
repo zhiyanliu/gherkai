@@ -42,9 +42,9 @@ build-backend = "hatchling.build"
 source = "uv-dynamic-versioning"
 
 # 版本唯一真源 = git tag vX.Y.Z（ADR 0037 决策 2b）。三项显式固定（style / strict / dirty），metadata 有意留默认：
-# style=pep440（镜像 tag 归一化与 skew 比较都建立在 PEP 440 形态上）；strict=true（无 tag 即 build 失败，
-# 不静默回落 0.0.0）；dirty=true（任何非纯净发行状态都带 + 本地段——默认下 tag commit 上带
-# 未提交改动构建出的版本与正式发行版逐字节相同，skew 的「非纯净版本跳过」就不会触发）。
+# style=pep440（纯发行版本的判据 `compose.is_pure_release` 建立在 PEP 440 形态上）；strict=true（无 tag 即 build 失败，
+# 不静默回落 0.0.0）；dirty=true（任何非纯净发行状态都带 + 本地段——默认下 tag commit 上带未提交改动构建出的版本与
+# 正式发行版逐字节相同，基础镜像同步与定位链第四级用到的纯发行版本判据就会把脏构建当成正式版）。
 [tool.uv-dynamic-versioning]
 vcs = "git"
 style = "pep440"

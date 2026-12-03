@@ -192,7 +192,7 @@ def test_cli_version_is_handed_to_provider(monkeypatch):
     prov = _StubProvider()
     _patch_eps(monkeypatch, _FakeEP("aws", prov))
     m.main(["deploy"])
-    assert prov.calls[0][1].version == m._dist_version()
+    assert prov.calls[0][1].version == m._installed_version()
 
 
 def test_cli_version_is_none_when_gherkai_is_not_installed(monkeypatch):

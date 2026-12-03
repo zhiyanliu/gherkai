@@ -1462,8 +1462,9 @@ _ENTRY_ARGV = {
 }
 
 
-def _interface_differs_line(cli: str = "1.6.0", backend_release: str = "1.5.0") -> str:
-    return (f"本机 gherkai {cli} 与这个云端后端（前缀 gherkai-，区域 us-east-1）的云端后端接口版本不同："
+def _interface_differs_line(local: str = "gherkai 1.6.0 ", backend_release: str = "1.5.0") -> str:
+    """接口版本不同的那一句；`local` 是「本机 」与「与这个云端后端」之间的原文（版本号与后接的汉字之间有空格，「未知」与后接的汉字之间没有）。"""
+    return (f"本机 {local}与这个云端后端（前缀 gherkai-，区域 us-east-1）的云端后端接口版本不同："
             f"本机 {_LOCAL[_names.BACKEND_INTERFACE_FIELD]}，后端记下的是 {_LOCAL[_names.BACKEND_INTERFACE_FIELD] + 1}"
             f"（后端记下的发行版本：{backend_release}）。没有读写这个后端的任何 run 记录。{DATA_VERSIONS_MUST_MATCH}")
 
@@ -1521,7 +1522,7 @@ def test_the_comparison_runs_when_the_local_release_cannot_be_told(tmp_path, mon
     stub_backend_data_versions(monkeypatch, values=with_interface(_LOCAL[_names.BACKEND_INTERFACE_FIELD] + 1),
                                release=_dv.BackendRelease(_dv.ReleaseRecord.RECORDED, value=_names.UNKNOWN_RELEASE_VERSION))
     assert m.main(_ENTRY_ARGV["status"](tmp_path)) == 2
-    assert _gate_lines(capsys.readouterr().err) == [_interface_differs_line(cli="未知", backend_release="未知")]
+    assert _gate_lines(capsys.readouterr().err) == [_interface_differs_line(local="gherkai 未知", backend_release="未知")]
 
 
 def test_matching_data_versions_pass_silently_without_reading_the_version_stamp(tmp_path, monkeypatch, capsys):
@@ -1874,7 +1875,7 @@ def test_worker_variant_valid_names_pass_entry_validation(tmp_path, monkeypatch,
 
 def test_worker_variant_entry_validation_does_not_depend_on_the_local_release_version(tmp_path, monkeypatch, capsys):
     """取不到本机发行版本（未装成包、从源码直接执行）时，合法的 variant 名照常通过入口校验、交给解析（ADR 0038「概念模型」
-    节：variant 名不带发行版本）。显示用的版本串换成一个拼不进镜像 tag 的值，校验若经它试拼就会把合法名拒掉。"""
+    节：variant 名不带发行版本）。这时显示的版本是「未知」，拼不进镜像 tag：校验若经发行版本试拼就会把合法名拒掉。"""
     from importlib import metadata
 
     def _not_installed(name):
@@ -1883,7 +1884,6 @@ def test_worker_variant_entry_validation_does_not_depend_on_the_local_release_ve
     record: list = []
     _, made, _ = _patch_cloud_handles(monkeypatch, record)
     monkeypatch.setattr(metadata, "version", _not_installed)
-    monkeypatch.setattr(m, "_dist_version", lambda: "未知")
     assert m._installed_version() is None
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
                  "--region", "us-east-1", "--worker-variant", "login"])
@@ -2028,12 +2028,12 @@ def test_cloud_submit_writes_deadline_with_the_cloud_per_job_tail(tmp_path, monk
 # ---- 报告前缀与产物桶的保留前缀重叠（ADR 0033「资源清单」3.）：入参校验，先于任何云端读 ----
 
 def _forbid_cloud_reads(monkeypatch) -> None:
-    """入口检查之后的每一步云端读一调即失败：解析云端目标与身份（会读 profile 的配置）、数据版本的比对与读取、各类句柄、boto3 会话本身。
-    doctor 开头读的版本戳（`check_backend_skew`）同样禁掉。"""
+    """入口检查之后的每一步云端读一调即失败：解析云端目标与身份（会读 profile 的配置）、数据版本的比对与读取（doctor 的数据版本一行
+    读的是同一组函数）、各类句柄、boto3 会话本身。"""
     def forbidden(*a, **k):
         raise AssertionError("保留前缀检查不过时不该走到任何云端读")
 
-    for name in ("resolve_cloud_target", "resolve_aws_identity", "check_backend_skew", "read_backend_version",
+    for name in ("resolve_cloud_target", "resolve_aws_identity",
                  "_make_ddb_table", "_make_s3_client", "_make_ssm_client", "preflight_cloud_resources", "probe_aws_identity"):
         monkeypatch.setattr(m.compose, name, forbidden)
     for name in ("read_backend_data_versions", "read_backend_release"):

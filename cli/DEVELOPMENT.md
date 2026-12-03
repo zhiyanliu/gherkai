@@ -195,6 +195,12 @@ local 无此上限（worker 运行在发起 run 的本机、以本机凭证计�
 按这个次序只报第一项不合，退出码 `2`，都在资源 preflight 之前、没有写下任何记录。能不能提交只看数据版本，与 run 带不带设备目标、
 给没给 `--expose-local` 无关。
 
+`doctor` 的必修行 `backend.data_versions`（`_doctor_data_versions`）排在身份一行之后，经同一个 `compare_with_backend` 按云端提交要的条件
+比三个值：都相同才通过；参数不存在或读不懂是查过、未通过，读参数本身失败时这一行失败。说明由 `data_versions.doctor_detail` 拼出（逐号列出
+后端与本机的一对值和两边的发行版本，读得到参数时总是另读一次版本戳），不带固定话；另带结构化字段 `data_versions`。这一行没有通过时，
+其后的资源、默认 variant 与设备支持三组只出头一行、记为未查。部署包的 `push-worker` 与 `list-workers` 开头经同一处读与比
+（`gherkai_deploy_aws.workers._interface_gate`），见 [`deploy_aws/DEVELOPMENT.md`](../deploy_aws/DEVELOPMENT.md)。
+
 单测里读数据版本参数与版本戳的两步经 `tests/_backend_data_versions.py` 换成替身，缺省读到本方的三个值，比较与说明照常经生产代码；
 处置入口的 moto 用例（`tests/test_settle_cloud.py`）在参数存储里写下本方的三个值，走生产的读函数。
 

@@ -1643,26 +1643,8 @@ def build_fargate_engines(
 
 
 # ============================================================================
-# 按发行版本比 CLI 与后端版本戳，调用方是 `doctor` 的版本一行与部署包的 push-worker / list-workers。云端各命令开头比的是数据版本
-# （`gherkai_runtime.data_versions`），不经这里。比对是纯函数（不连 AWS）；读戳是下面 read_backend_version 的事。
+# 云端 Device Farm 项目参数（ADR 0051 决策 10）：提交侧与 doctor 读同一个函数
 # ============================================================================
-
-SKEW_OK = "ok"        # release 段相同
-SKEW_WARN = "warn"    # CLI 旧于后端 / 后端无戳——警告不拦
-SKEW_BLOCK = "block"  # CLI 新于后端——调用点以退出码 2 结束，无放行口
-SKEW_SKIP = "skip"    # 任一侧非纯发行版（或自身版本取不到）——无从比较
-
-
-def read_backend_version(*, prefix: str, region=None, profile=None, ssm=None) -> str | None:
-    """读后端版本戳 SSM 参数（`ssm_path(prefix, BACKEND_VERSION_KEY)`，由 stack 资源随部署事务写入，ADR 0037 决策 6），只供
-    `check_backend_skew`：`ParameterNotFound` → None，其余 botocore 异常（凭证/region/权限/网络）照抛、由入口前端归到自己的退出码层。
-    要放进说明的版本戳读数（三种读取结果分开）是 `data_versions.read_backend_release`。
-    ssm client 可注入（测试）；未注入则经 `_make_ssm_client` 惰性建，与读其余后端 SSM 参数同一条 session/region 解析。
-    """
-    if ssm is None:
-        ssm = _make_ssm_client(region=region, profile=profile)
-    return _ssm_get(ssm, _names.ssm_path(prefix, _names.BACKEND_VERSION_KEY))  # 「不在 → None、其余照抛、空串视缺失」与 _ssm_get 同一份
-
 
 def read_device_farm_project(*, prefix: str, region=None, profile=None, ssm=None) -> str | None:
     """读云端 Device Farm 项目 ARN 的 SSM 参数（`ssm_path(prefix, DEVICE_FARM_PROJECT_KEY)`，deploy 找回或建立项目后写，ADR 0051 决策 10）。
@@ -1673,91 +1655,6 @@ def read_device_farm_project(*, prefix: str, region=None, profile=None, ssm=None
     if ssm is None:
         ssm = _make_ssm_client(region=region, profile=profile)
     return _ssm_get(ssm, _names.ssm_path(prefix, _names.DEVICE_FARM_PROJECT_KEY))
-
-
-def _release_key(v: str) -> tuple[int, ...]:
-    """PEP 440 版本的 release 段（`1.4.0.post3+sha` → `(1, 4, 0)`）。
-
-    只在 `is_pure_release` 已放行后调用——它对解析不了的版本返回 False，故此处不会撞 `InvalidVersion`。
-    """
-    from packaging.version import Version
-
-    return Version(v).release
-
-
-def _release_cmp(a: str, b: str) -> int | None:
-    """比两个版本的 **release 段**：`a<b` → -1、相等 → 0、`a>b` → 1；**任一侧非纯发行版 → None（无从比较）**。
-
-    两侧位数不同（`1.4` vs `1.4.0`）时补零再比，避免元组字典序把 `1.4` 判成小于 `1.4.0`。消费者是
-    `check_version_skew` 的三态判定。
-    """
-    if not (a and b and is_pure_release(a) and is_pure_release(b)):
-        return None
-    ra, rb = _release_key(a), _release_key(b)
-    n = max(len(ra), len(rb))
-    ra += (0,) * (n - len(ra))
-    rb += (0,) * (n - len(rb))
-    return (ra > rb) - (ra < rb)
-
-
-def check_version_skew(ssm_version: str | None, cli_version: str | None, *, prefix: str) -> tuple[str, str]:
-    """比 CLI 版本与后端版本戳 → `(verdict, message)`，verdict 取 ok / warn / block / skip 之一（ADR 0037 决策 7）。
-
-    message 是给人看的整句（ok 判定为空串，调用点 `if message:` 即可）；**退出码留给调用点**——`block` 一律以退出码 2 结束
-    且**无放行口**（决策 7 明拒 `--allow-version-skew`：放行等于让新 CLI 写的 definition 进旧 Lambda runtime 读，
-    后果不可知且静默；uvx 按版本临时运行同版本 CLI 零成本，放行口没有真实需求）。其余三种判定只打一行、不拦。
-
-    判序——「无从比较」一律先于「比较结果」：
-    1. **戳缺失**（`ssm_version` 为 None/空）→ warn + 提示部署方运行一次 `gherkai deploy` 写入。缺戳消息写出该部署的参数路径
-       `ssm_path(prefix, BACKEND_VERSION_KEY)`，使用方可直接复制去查（与 `_no_default_pointer_error` 同一写法），故 `prefix` 必给。
-    2. **自身版本取不到**（`cli_version` 为 None：未装成包、从源码直接运行）→ skip。**`cli_version` 必给、不缺省成本包
-       版本**：比的对象是「写任务定义那一方」（CLI）的版本，由调用点提供；editable 开发树里各包版本各自漂
-       （按各自 git 状态算），缺省读 `gherkai-runtime` 版本会埋一个只在各包同版本的发行态下才等价的第二真源。
-    3. **任一侧非纯发行版**（含 `.dev`/`.post`/本地段，或压根解析不了）→ skip：dev 版逐提交前进，逐字比较
-       会把每次都判成 skew（判据 `is_pure_release` 与定位链第四级共用——它靠 2b 的 `dirty = true` 加 metadata 默认行为
-       保证「非纯净构建一定带 `+`」才可靠；显式 `metadata = true` 是 2b 的被拒方案，会让干净 tag 也带 `+<sha>`）。
-    4. **只比 release 段**（决策 7）：pre/post/dev/本地段不参与，故同 release 段的 rc 与正式版视作同版本。
-       两侧位数不同（`1.4` vs `1.4.0`）时补零再比，避免元组字典序把 `1.4` 判成小于 `1.4.0`。
-    """
-    mine = cli_version
-    if not ssm_version:
-        stamp_path = _names.ssm_path(prefix, _names.BACKEND_VERSION_KEY)
-        return SKEW_WARN, (
-            f"提示：后端没有版本戳（SSM 参数 {stamp_path}），该部署早于版本戳机制，"
-            "本次不比对版本、照常执行。请部署方运行一次 gherkai deploy 写入版本戳。"
-        )
-    if not mine:
-        return SKEW_SKIP, "提示：本机的 gherkai 不是以包形式安装（从源码直接运行），取不到自身版本，跳过版本比对。"
-    cmp = _release_cmp(mine, ssm_version)  # None 表示任一侧非纯发行版（判序 3）；补零比较在 _release_cmp
-    if cmp is None:
-        return SKEW_SKIP, (
-            f"提示：CLI {mine} 与后端 {ssm_version} 中有一侧不是正式发行版本（带 .dev、.post 或本地版本段），跳过版本比对。"
-        )
-    if cmp == 0:
-        return SKEW_OK, ""
-    if cmp > 0:
-        return SKEW_BLOCK, (
-            f"版本不一致：本机 CLI {mine} 新于后端 {ssm_version}，拒绝执行。新版本 CLI 写出的任务定义，旧版本后端读不懂，"
-            f"因此不提供强行放行的选项。可选的处理：\n"
-            f"  1. 部署方把后端升级到 {mine}：gherkai deploy\n"
-            f"  2. 临时使用与后端同版本的 CLI，不改动本机安装：uvx --from 'gherkai=={ssm_version}' gherkai …"
-        )
-    return SKEW_WARN, (
-        f"提示：本机 CLI {mine} 旧于后端 {ssm_version}，照常执行；旧版本 CLI 写出的任务定义新版本后端能读。"
-        f"升级 CLI：uv tool upgrade gherkai。"
-    )
-
-
-def check_backend_skew(*, prefix: str, cli_version: str | None, region=None, profile=None,
-                       ssm=None) -> tuple[str, str, str | None]:
-    """读后端版本戳 + 判 skew 一步到位，调用方是 `doctor` 的版本一行与部署包的 push-worker / list-workers。
-    读戳的异常（凭证/region/权限）原样抛，由调用方归到自己的退出码层（与 `read_backend_version` 一致）。
-    **戳一并返回**（第三元）：调用方的说明要写后端的版本（`doctor` 的版本一行、`push-worker` 的出路），全程只读一次 SSM、
-    不让调用方为了拿戳绕开本函数自己读一遍。
-    """
-    stamp = read_backend_version(prefix=prefix, region=region, profile=profile, ssm=ssm)
-    verdict, message = check_version_skew(stamp, cli_version, prefix=prefix)
-    return verdict, message, stamp
 
 
 # ============================================================================
@@ -1885,9 +1782,8 @@ def _active_revision_arns(ecs, family: str):
 def _ssm_get(ssm, path: str) -> str | None:
     """读一个 SSM String 参数 → 值（strip 后空串视作缺失）；**`ParameterNotFound` → None，其余异常照抛**。
 
-    把「参数不在」与「凭证/权限/网络坏了」分开：前者是本 ADR 各 miss 分支要翻成带指引提示的正常态，后者该
-    原样冒泡给入口前端归到自己的退出码层。**两个 ADR 的读侧共用本函数**：0038 各 variant miss 分支把 None 翻成带指引提示；
-    0037 决策 7 的版本戳（`read_backend_version`）缺失必须是 None——翻成异常会把所有本机制之前的部署 preflight 锁死。
+    把「参数不在」与「凭证/权限/网络坏了」分开：前者是 ADR 0038 各 miss 分支要翻成带指引提示的正常态（Device Farm 项目参数的
+    缺失同样，`read_device_farm_project`），后者该原样冒泡给入口前端归到自己的退出码层。
     """
     try:
         resp = ssm.get_parameter(Name=path)

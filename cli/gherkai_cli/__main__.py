@@ -41,6 +41,7 @@ from gherkai_core.model import (
 from gherkai_core.parse import FeatureParseError
 from gherkai_core.persist import RunPersistence, initial_run_state, result_without_record
 from gherkai_core.scope import PlanConfig, FeatureContractError, plan
+from gherkai_core.data_versions import gherkai_release, release_text
 from gherkai_core.errors import (
     DefinitionContractError,
     NamedDetailMissing,
@@ -116,22 +117,12 @@ def _add_config_flag(p: argparse.ArgumentParser) -> None:
                         "都没有就不用配置文件）。取值顺序：命令行选项 > 环境变量 > 配置文件 > 内建默认")
 
 
-def _dist_version() -> str:
-    """发行版本字符串（唯一真源是 git tag，经 uv-dynamic-versioning 写进包元数据，ADR 0037 决策 2b；
-    代码内不复制版本号）。未以包形式安装（如直接以源码路径运行）时给可辨识的占位、不抛。"""
-    from importlib.metadata import PackageNotFoundError, version
-
-    try:
-        return version("gherkai")
-    except PackageNotFoundError:
-        return "0+unknown"
-
-
 def _installed_version() -> "str | None":
-    """本 CLI 自己的发行版本（ADR 0037 决策 7 开头一段：由调用点传入，不缺省成 runtime 包的版本）：放进数据版本比不上时的说明、
-    记进提交记录的写出版本、交 provider 写版本戳。未装成包 → None（说明里写「未知」，版本戳写取不到时的字面量），**不给占位串**——
-    `_dist_version()` 的 `0+unknown` 是给 `--version` 显示用的，当作事实写出会被当成一个真实的版本。worker variant 的校验与解析不用它
-    （variant 名不带发行版本，ADR 0038「概念模型」节）。"""
+    """本 CLI 自己的发行版本（唯一真源是 git tag，经 uv-dynamic-versioning 写进包元数据，ADR 0037 决策 2b；ADR 0037 决策 7 开头一段：
+    由调用点传入，不缺省成 runtime 包的版本）：`--version` 与 doctor 的 `cli.version` 显示它，放进数据版本比不上时的说明、记进提交
+    记录的写出版本、交 provider 写版本戳。未装成包（如直接以源码路径运行）→ None：显示与说明里写「未知」，版本戳写取不到时的字面量；
+    不给占位串——占位串是合法的 PEP 440 版本，写出去会被当成一个真实的发行版本。worker variant 的校验与解析不用它（variant 名不带
+    发行版本，ADR 0038「概念模型」节）。"""
     from importlib.metadata import PackageNotFoundError, version
 
     try:
@@ -286,7 +277,7 @@ def _build_parser(*, provider: object | None = None, provider_error: str | None 
         prog="gherkai",
         description="解析 .feature → 分组 scope → 调度两个 AI 引擎 → 汇总运行结果（会产生真实 AWS 费用）。",
     )
-    p.add_argument("--version", action="version", version=f"%(prog)s {_dist_version()}")
+    p.add_argument("--version", action="version", version=f"%(prog)s {release_text(_installed_version())}")
     sub = p.add_subparsers(dest="command")
 
     run = sub.add_parser("run", help="运行一个或多个 .feature")
@@ -550,7 +541,7 @@ def _build_parser(*, provider: object | None = None, provider_error: str | None 
     le = sub.add_parser("list-engines", help="列出可用引擎及其 spawn 命令")
     le.add_argument("--json", action="store_true", help="输出机器可读 JSON（每引擎 available/cmd/source/hint）")
 
-    dr = sub.add_parser("doctor", help="自检环境（只读）：引擎 worker、steps 目录、凭证、后端资源与版本、部署工具链；必修项全过则退出码为 0，任一必修项失败则退出码为 2（可选能力缺失只标 -）")
+    dr = sub.add_parser("doctor", help="自检环境（只读）：引擎 worker、steps 目录、凭证、后端资源与数据版本、部署工具链；必修项全过则退出码为 0，任一必修项失败则退出码为 2（可选能力缺失只标 -）")
     dr.add_argument("--backend", choices=["local", "cloud"], default=None,
                     help="cloud（或给了 --prefix）时连带查凭证与后端；local 只查本机")
     dr.add_argument("--prefix", default=None, metavar="P", help="[cloud] 资源名前缀（须与部署一致）")
@@ -808,12 +799,14 @@ def _cmd_doctor(args) -> int:
     provider 段经 deploy 接缝调 provider 可选的 `doctor(args) -> list[dict]`（部署方工具链归 provider 自查，入口只编排）。"""
     checks: list[dict] = []
 
-    def add(section: str, name: str, ok: bool, detail: str, *, required: bool = True, skipped: bool = False) -> None:
-        # 未查的行不报告问题、也不是必修：ok 与 required 在这里定死，调用点给的值不参与（ADR 0041 决策四）
+    def add(section: str, name: str, ok: bool, detail: str, *, required: bool = True, skipped: bool = False,
+            **fields) -> None:
+        # 未查的行不报告问题、也不是必修：ok 与 required 在这里定死，调用点给的值不参与（ADR 0041 决策四）。fields 是这一行另带的
+        # 结构化字段（如 backend.data_versions 的 data_versions），排在六个公共键之后
         checks.append({"section": section, "name": name, "ok": True if skipped else bool(ok),
-                       "required": False if skipped else required, "skipped": bool(skipped), "detail": detail})
+                       "required": False if skipped else required, "skipped": bool(skipped), "detail": detail, **fields})
 
-    add("cli", "version", True, f"gherkai {_dist_version()}，Python {sys.version.split()[0]}", required=False)
+    add("cli", "version", True, f"{gherkai_release(_installed_version())}，Python {sys.version.split()[0]}", required=False)
     # 本次加载的配置文件（ADR 0053 决策 1）：排查「我改的配置为什么没生效」的第一眼
     cfg = getattr(args, "project_config", _config.NO_CONFIG)
     add("config", "file", True,
@@ -922,9 +915,12 @@ def _cmd_doctor(args) -> int:
 
 
 def _doctor_cloud(args, target, add, cred_fail: str) -> None:
-    """doctor 的 aws / backend 两段（拆出来只为 `_cmd_doctor` 读得下去）：region → 身份 → 版本 → 资源 → 默认 worker variant → 设备支持。
+    """doctor 的 aws / backend 两段（拆出来只为 `_cmd_doctor` 读得下去）：region → 身份 → 数据版本 → 资源 → 默认 worker variant →
+    设备支持。
 
-    region 与身份是后面各项的前提，任一失败即结束；身份通过之后，前一组失败不拦后一组，后一组照常检查。
+    region 与身份是后面各项的前提，任一失败即结束。数据版本一行没有通过（未通过或失败）时，其后的云端各行不读、记为未查（ADR 0037
+    决策 7「各入口比什么」的 doctor 一段，ADR 0041 决策四「哪些行算未查」）：只出资源、默认 variant 与设备支持三组的头一行，三组之下
+    各行的出现条件不变（默认 variant 指针与项目 ARN 都没有读，它们之下的行不出现）。数据版本通过之后，三组之间前一组失败不拦后一组。
     """
     if target.region is None:
         add("aws", "region", False, "没解析出 region：给 --region，或设 AWS_REGION / AWS_DEFAULT_REGION，或在配置文件 [common] 里给 region，或让 --profile 指的 profile 配置里带 region")
@@ -938,13 +934,10 @@ def _doctor_cloud(args, target, add, cred_fail: str) -> None:
         add("backend", "reachability", True, "未查：AWS 身份检查未通过", skipped=True)  # 失败本身由上一行必修项报
         return
     add("aws", "identity", True, f"身份 {ident['arn']}")
-    try:
-        verdict, msg, backend_version = compose.check_backend_skew(
-            prefix=target.prefix, cli_version=_installed_version(), region=target.region, profile=target.profile)
-        add("backend", "version", verdict != compose.SKEW_BLOCK,
-            msg or f"后端 {backend_version}，CLI {_installed_version()}：一致")
-    except Exception as e:
-        add("backend", "version", False, f"读不到后端版本戳（prefix 配错或后端未部署？）：{e}")
+    if not _doctor_data_versions(target, add):
+        for name in ("resources", "worker.default", "devices.project"):
+            add("backend", name, True, "未查：后端的数据版本检查未通过", skipped=True)  # 问题本身由上一行报
+        return
     try:
         # 与 submit 的提交前检查同一个函数；不探测产物桶（ADR 0033 preflight 节「preflight 探哪些资源」条，ADR 0041 决策四）
         err = compose.preflight_cloud_resources(
@@ -959,6 +952,34 @@ def _doctor_cloud(args, target, add, cred_fail: str) -> None:
         add("backend", "resources", False, f"探资源失败：{e}")
     _doctor_worker_variants(target, add)
     _doctor_devices(target, add)
+
+
+def _doctor_data_versions(target, add) -> bool:
+    """doctor 的必修行 `backend.data_versions`（ADR 0041 决策四，比对规则在 ADR 0037 决策 7「各入口比什么」的 doctor 一段），返回这一行
+    是否通过。
+
+    按云端提交要的条件比：接口版本、记录格式版本与本 CLI 的 worker 协议版本三对都与后端相同才通过；参数不存在或读不懂是查过、未通过；
+    读参数本身失败时这一行失败，说明点名参数与原错误。读与比经云端各命令开头的同一个函数（`data_versions.compare_with_backend`），说明是
+    doctor 自己的（`data_versions.doctor_detail`：列三对值与两边的发行版本，不加固定话）；要显示后端的发行版本，所以读得到参数时总是另读
+    一次版本戳。结构化字段 `data_versions` 的 `cli` 与 `backend` 各是三个值的对象，键同数据版本参数，后端无值或读取失败时 `backend` 为
+    null。"""
+    local = _data_versions.local_data_versions()
+    try:
+        compared = _data_versions.compare_with_backend(prefix=target.prefix, region=target.region, profile=target.profile)
+    except _data_versions.DataVersionsReadError as e:
+        add("backend", "data_versions", False, str(e), data_versions={"cli": local, "backend": None})
+        return False
+    except Exception as e:  # 读函数之外的意外（如缺 boto3）：同样是这一行的检查失败，不让 doctor 以回溯结束
+        path = _names.ssm_path(target.prefix, _names.DATA_VERSIONS_KEY)
+        add("backend", "data_versions", False, f"读取 {path}（这个后端记下的数据版本）出错：{e}",
+            data_versions={"cli": local, "backend": None})
+        return False
+    passed = not compared.mismatches
+    backend = compared.backend.values
+    add("backend", "data_versions", passed,
+        _data_versions.doctor_detail(compared, cli_version=_installed_version(), release=_backend_release(target)),
+        data_versions={"cli": dict(compared.local), "backend": dict(backend) if backend is not None else None})
+    return passed
 
 
 def _doctor_worker_variants(target, add) -> None:
@@ -2205,7 +2226,8 @@ def _cloud_data_versions_gate(target) -> "int | _data_versions.DataVersionsCompa
 
 
 def _backend_release(target) -> "_data_versions.BackendRelease":
-    """比不上时另读一次后端版本戳，放进说明（ADR 0037 决策 7「版本戳另读」）。"""
+    """另读一次后端版本戳：有一项比不上时放进说明，doctor 的数据版本一行要显示后端的发行版本，比得上时也读（ADR 0037 决策 7
+    「版本戳另读」）。"""
     return _data_versions.read_backend_release(prefix=target.prefix, region=target.region, profile=target.profile)
 
 
@@ -4798,8 +4820,8 @@ def _cmd_destroy(args) -> int:
 def _cmd_skill_install(args) -> int:
     """[使用方] 把包内那份 agent skill 收敛安装到目标目录（行为与判据见 `skill_install` 模块头，ADR 0043 决策三）。
 
-    版本显式传进去：标记值取法与后端版本 skew 比对同源（`_installed_version()`，未装成包 → None →
-    标记记「版本未知」、安装照常完成）；`--version` 显示用的占位串不进标记。
+    版本显式传进去：标记值与命令行工具别处记下的发行版本同一取法（`_installed_version()`，未装成包 → None → 标记记「版本未知」、
+    安装照常完成）。
     """
     return _skill_install.install(args, version=_installed_version())
 

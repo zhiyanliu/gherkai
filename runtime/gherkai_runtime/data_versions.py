@@ -1,4 +1,4 @@
-"""数据版本（ADR 0037 决策 7）在 runtime 的一处：本方的三个值，读后端记下的值，逐对比较，拼比不上时的说明。
+"""数据版本（ADR 0037 决策 7）在 runtime 的一处：本方的三个值，读后端记下的值，逐对比较，拼比不上时的说明与 doctor 的数据版本一行。
 
 三个号各管一条边界，常量各在自己管的那一层：run 记录格式版本 `serialize.RUN_RECORD_FORMAT_VERSION` 与 worker 协议版本
 `wire.WORKER_PROTOCOL_VERSION` 在 core，云端后端接口版本 `names.BACKEND_INTERFACE_VERSION` 在 runtime 的命名真源。这里把三者合成
@@ -7,8 +7,8 @@
 
 拿后端的值比的各入口都经这里（同一决策「各入口比什么」首段）：`read_backend_data_versions` 读参数、分出三种读数与读取失败（「后端的
 三个值怎样读」），`compare_data_versions` 逐对比较、给出结构化的不合项，判断只看不合项；说明由下面几个函数另拼，只描述读到的与比出的，
-不按方向说该升哪一边、不拼命令（总则 4）。版本戳只在有一项比不上时另读一次（`read_backend_release`，「版本戳另读」），结论与退出码
-不随它的读数变。
+不按方向说该升哪一边、不拼命令（总则 4）。版本戳在有一项比不上时、以及要显示后端发行版本时（doctor）另读一次
+（`read_backend_release`，「版本戳另读」），结论与退出码不随它的读数变。
 
 两个读函数在调用时才取 compose 的 SSM 句柄钩子与错误分类：stack 合成时只要本方的三个值，不必为此装入 compose。
 """
@@ -19,7 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 
-from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH, UNKNOWN_RELEASE_TEXT, release_text
+from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH, UNKNOWN_RELEASE_TEXT, gherkai_release
 from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
@@ -230,34 +230,86 @@ def interface_problem_message(comparison: DataVersionsComparison, *, cli_version
     """云端命令开头接口版本没有比上时的一句：读不到数据版本、读不懂与接口版本不同三种各一句。`cli_version` 是命令行工具自己的发行
     版本，由调用点传入，取不到时为 None（写「未知」）。接口版本比得上时调用是调用方的缺陷，抛 ValueError。"""
     backend = comparison.backend
-    cli = release_text(cli_version)
     if not backend.found:
         return (f"在区域 {backend.region} 的 {backend.path} 读不到这个后端记下的数据版本"
                 f"（{_release_clause(release, data_versions_found=False)}）。"
-                f"本机 gherkai {cli} 的云端后端接口版本是 {comparison.local[names.BACKEND_INTERFACE_FIELD]}。"
-                f"{DATA_VERSIONS_MUST_MATCH}")
+                f"本机 {gherkai_release(cli_version, '的云端后端接口版本是')} "
+                f"{comparison.local[names.BACKEND_INTERFACE_FIELD]}。{DATA_VERSIONS_MUST_MATCH}")
     if backend.values is None:
-        return (f"{backend.path} 的内容读不懂：{backend.excerpt}（{_release_clause(release)}；本机 gherkai {cli}）。"
+        return (f"{backend.path} 的内容读不懂：{backend.excerpt}（{_release_clause(release)}；本机 {gherkai_release(cli_version)}）。"
                 f"{DATA_VERSIONS_MUST_MATCH}")
     mismatch = comparison.mismatch(names.BACKEND_INTERFACE_FIELD)
     if mismatch is None:
         raise ValueError("云端后端接口版本相同，没有要说明的不合")
-    return (f"本机 gherkai {cli} 与这个云端后端（前缀 {backend.prefix}，区域 {backend.region}）的云端后端接口版本不同："
-            f"本机 {mismatch.local}，后端记下的是 {mismatch.backend}（{_release_clause(release)}）。"
+    return (f"本机 {gherkai_release(cli_version, '与这个云端后端')}（前缀 {backend.prefix}，区域 {backend.region}）的云端后端"
+            f"接口版本不同：本机 {mismatch.local}，后端记下的是 {mismatch.backend}（{_release_clause(release)}）。"
             f"没有读写这个后端的任何 run 记录。{DATA_VERSIONS_MUST_MATCH}")
 
 
-# 云端 submit 另比的两项在说明里的主语（接在「本机 gherkai <发行版本> 」之后）
-_SUBMIT_SUBJECTS = {
+# 接口版本相同之后，命令行工具自己的值与后端的另比一项时，说明里的主语（接在「本机 gherkai <发行版本>」之后）
+_CLI_SIDE_SUBJECTS = {
     names.RUN_RECORD_FORMAT_FIELD: "写出的 run 记录格式版本",
     names.WORKER_PROTOCOL_FIELD: "的 worker 协议版本",
 }
 
 
+def _cli_side_message(mismatch: DataVersionMismatch, *, cli_version: str | None, release: BackendRelease,
+                      outcome: str) -> str:
+    """「本机 gherkai X <号>是 A，这个后端记下的是 B（后端记下的发行版本：V）。<没有做的事>」加固定话。"""
+    return (f"本机 {gherkai_release(cli_version, _CLI_SIDE_SUBJECTS[mismatch.field])}是 {mismatch.local}，"
+            f"这个后端记下的是 {mismatch.backend}（{_release_clause(release)}）。{outcome}{DATA_VERSIONS_MUST_MATCH}")
+
+
 def submit_mismatch_message(mismatch: DataVersionMismatch, *, cli_version: str | None, release: BackendRelease) -> str:
     """云端 submit 在接口版本相同之后，记录格式版本或命令行工具自己的 worker 协议版本与后端不同时的一句。别的号抛 ValueError。"""
-    subject = _SUBMIT_SUBJECTS.get(mismatch.field)
-    if subject is None:
+    if mismatch.field not in _CLI_SIDE_SUBJECTS:
         raise ValueError(f"云端提交另比的只有记录格式版本与协议版本，不说明 {mismatch.field}")
-    return (f"本机 gherkai {release_text(cli_version)} {subject}是 {mismatch.local}，这个后端记下的是 {mismatch.backend}"
-            f"（{_release_clause(release)}）。没有写下任何记录。{DATA_VERSIONS_MUST_MATCH}")
+    return _cli_side_message(mismatch, cli_version=cli_version, release=release, outcome="没有写下任何记录。")
+
+
+def push_mismatch_message(mismatch: DataVersionMismatch, *, cli_version: str | None, release: BackendRelease) -> str:
+    """push-worker 在接口版本相同之后，命令行工具自己的 worker 协议版本与后端不同时的一句（「说明的要点」表「推送：协议版本不同」
+    一行的前一句）。别的号抛 ValueError。"""
+    if mismatch.field != names.WORKER_PROTOCOL_FIELD:
+        raise ValueError(f"推送另比的只有命令行工具的协议版本，不说明 {mismatch.field}")
+    return _cli_side_message(mismatch, cli_version=cli_version, release=release, outcome="没有推送这个镜像。")
+
+
+# ============================================================================
+# doctor 的数据版本一行（ADR 0041 决策四、ADR 0037 决策 7「各入口比什么」的 doctor 一段）：命令照常往下，不加固定话
+# ============================================================================
+
+# 三个号在说明里的名字，按 `names.DATA_VERSIONS_FIELDS` 的键
+DATA_VERSION_LABELS = {
+    names.RUN_RECORD_FORMAT_FIELD: "run 记录格式版本",
+    names.WORKER_PROTOCOL_FIELD: "worker 协议版本",
+    names.BACKEND_INTERFACE_FIELD: "云端后端接口版本",
+}
+
+
+def _backend_side(backend: BackendDataVersions, field: str) -> str:
+    """一对值里后端的那一半：读到值时是它，参数不存在写「未记下」，读到了而读不懂写「读不懂」（同 deploy 的数据版本表）。"""
+    if not backend.found:
+        return "后端未记下"
+    if backend.values is None:
+        return "后端读不懂"
+    return f"后端 {backend.values[field]}"
+
+
+def doctor_detail(comparison: DataVersionsComparison, *, cli_version: str | None, release: BackendRelease) -> str:
+    """doctor 的 `backend.data_versions` 一行的说明：先陈述比的结果（都相同、哪几个号不同、读不到、读不懂），再逐号列出后端与本机的
+    一对值，括号里是两边的发行版本。这一行比不上时 doctor 照常往下（其后的云端各行记为未查），所以不加固定话（总则 4）；读参数本身
+    失败不经这里，调用方给 `DataVersionsReadError` 的那一句。"""
+    backend = comparison.backend
+    if not backend.found:
+        lead = f"在区域 {backend.region} 的 {backend.path} 读不到这个后端记下的数据版本"
+    elif backend.values is None:
+        lead = f"{backend.path} 的内容读不懂：{backend.excerpt}"
+    elif comparison.mismatches:
+        lead = "、".join(DATA_VERSION_LABELS[m.field] for m in comparison.mismatches) + "与后端不同"
+    else:
+        lead = "本机与后端的数据版本都相同"
+    pairs = "；".join(f"{DATA_VERSION_LABELS[field]} {_backend_side(backend, field)}、本机 {comparison.local[field]}"
+                     for field in names.DATA_VERSIONS_FIELDS)
+    return (f"{lead}。{pairs}（{_release_clause(release, data_versions_found=backend.found)}；"
+            f"本机 {gherkai_release(cli_version)}）")

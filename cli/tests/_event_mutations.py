@@ -1271,7 +1271,6 @@ def _cloud_cli_hooks(cloud: Cloud, target) -> Iterator[None]:
         mp.setattr(compose, "_make_ddb_client", lambda **_kw: events)
         mp.setattr(compose, "_make_s3_client", lambda **_kw: cloud.s3)
         stub_backend_data_versions(mp)
-        mp.setattr(compose, "check_version_skew", lambda *_a, **_kw: ("ok", ""))
         yield
 
 

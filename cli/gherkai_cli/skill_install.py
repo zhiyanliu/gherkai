@@ -8,10 +8,9 @@
 跨版本升级不会留下上一版多出来的 reference。删前只认三种目标：不存在 / 空 / 带标记——否则以退出码 2 结束，
 防 `--dir` 打错时误删使用方自己的目录。
 
-**版本由调用方传进来**（`__main__._cmd_skill_install` 交 `_installed_version()`，与后端版本 skew 比对同一取法，
+**版本由调用方传进来**（`__main__._cmd_skill_install` 交 `_installed_version()`，与命令行工具别处记下的发行版本同一取法，
 ADR 0037 决策 7）：本模块不自己去要版本，既避免与 `__main__` 循环 import，也让「版本怎么取」单点维护。
-从源码直接运行取不到 → 标记记 `UNKNOWN_VERSION`、安装照常完成（与「取不到就跳过比较」的分叉一致）；
-`_dist_version()` 给 `--version` 显示用的占位串绝不写进标记。
+从源码直接运行取不到 → 标记记 `UNKNOWN_VERSION`、安装照常完成（发行版本只作事实，不因取不到而拒绝操作）。
 
 **输出面**：stdout 只属 `--print`（供管道），其余全部诊断经 `console.progress` 输出到 stderr（本模块内别名 `_stderr`）。
 退出码只有 0 / 2。

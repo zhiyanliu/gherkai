@@ -25,6 +25,8 @@ from gherkai_cli.config import DevicePlatformConfig, DevicesConfig, ProjectConfi
 from gherkai_cli.device_selection import build_device_request, resolve_device_selection
 from gherkai_runtime import compose
 
+from _backend_data_versions import stub_backend_data_versions
+
 DOC = Path(__file__).resolve().parents[2] / "docs" / "internals" / "cli-json-contract.md"
 
 # 节引用白名单：契约页对与另一节形状相同的子结构只写一处，本节写一句「形状同 …」指过去（不复制表格，免得两处各自漂移）。
@@ -396,7 +398,7 @@ def test_doctor_json_keys_are_documented(monkeypatch, capsys):
 
 
 def test_doctor_cloud_json_keys_are_documented(monkeypatch, capsys):
-    """云端变体：AWS 调用全部打桩（身份、版本戳、资源、默认 variant 与解析、停止宽限、Device Farm 项目参数与会话列举），
+    """云端变体：AWS 调用全部打桩（身份、数据版本参数与版本戳、资源、默认 variant 与解析、停止宽限、Device Farm 项目参数与会话列举），
     让 `_doctor_cloud` 一路走到设备支持两行：项目已部署、有一个未结束的会话，`backend.devices.sessions` 才会出现。
     本机变体只走到云端未查的占位，aws / backend 两段的真实项名要靠这一条进差集。"""
     from datetime import datetime, timezone
@@ -406,7 +408,7 @@ def test_doctor_cloud_json_keys_are_documented(monkeypatch, capsys):
     _stub_local_doctor(monkeypatch)
     monkeypatch.setattr(m.compose, "probe_aws_identity", lambda *, region, profile: {
         "account": "123456789012", "arn": "arn:aws:sts::123456789012:assumed-role/r/s", "region": region})
-    monkeypatch.setattr(m.compose, "check_backend_skew", lambda **kw: (compose.SKEW_OK, "", "1.5.0"))
+    stub_backend_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "preflight_cloud_resources", lambda **kw: None)
     monkeypatch.setattr(m.compose, "read_worker_default", lambda **kw: "base")
     monkeypatch.setattr(m.compose, "resolve_worker_variant", lambda **kw: {
@@ -422,7 +424,7 @@ def test_doctor_cloud_json_keys_are_documented(monkeypatch, capsys):
     doc = json.loads(capsys.readouterr().out)
     by = {(c["section"], c["name"]): c for c in doc["checks"]}
     # 正向断言：打桩确实让 doctor 走到了云端各项与设备两行（少一个替身就会提前结束，差集在缺项上直接变绿）
-    assert {("aws", "region"), ("aws", "identity"), ("backend", "version"), ("backend", "resources"),
+    assert {("aws", "region"), ("aws", "identity"), ("backend", "data_versions"), ("backend", "resources"),
             ("backend", "worker.default"), ("backend", "worker.any"), ("backend", "worker.grace"),
             ("backend", "devices.project"), ("backend", "devices.sessions")} <= set(by)
     assert _DF_ARN in by[("backend", "devices.sessions")]["detail"]

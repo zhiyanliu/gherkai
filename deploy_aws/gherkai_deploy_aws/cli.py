@@ -47,7 +47,7 @@ cdk CLI 调用、VPC 取值三态比对、工具链前置检查（Node ≥ 22 �
 
 `0` 成功；`2` **前置/校验失败**（Node 缺失或 cdk CLI 定位不到、VPC 取值不符或无记录、prefix/region/profile 解析不出
 （`--profile` 名不存在等，见 `_resolve_target_or_report`）、读后端失败（含读不到 SSM 里的 Device Farm 项目记录、记录不是合法的项目 ARN、diff 核对记录里的项目时
-遇到权限以外的错误）、同名 Device Farm 项目不止一个、容器引擎名不认、push-worker 的架构/skew 拦截——部署方可修，对齐 CLI 既有
+遇到权限以外的错误）、同名 Device Farm 项目不止一个、容器引擎名不认、push-worker 与 list-workers 的数据版本拦截与 push-worker 的架构拦截——部署方可修，对齐 CLI 既有
 preflight 退出码 2 的口径）；**`1`** 表示 cdk 已成功而 worker 镜像四步失败（账户已被改动，重新运行 `gherkai deploy` 幂等收敛，
 ADR 0038），或 deploy 在 cdk 之前找回或建立 Device Farm 项目时遇到权限以外的错误（限流、网络、服务端故障；不猜测，
 stack 未改动，重新运行会沿用已建立的同名项目，ADR 0051 决策 10）；其余是 cdk CLI 自己的返回码（原样透传，
@@ -224,7 +224,7 @@ def _ssm_read_failure_hint(exc: BaseException) -> str:
 
 def _error_code(exc: Exception) -> str | None:
     """botocore ClientError 的 `Error.Code`（非 ClientError → None）。不 import botocore：本包不该为读一个
-    错误码把 botocore 变成 import 期依赖，鸭子类型足够（compose.read_backend_version 同样处理）。"""
+    错误码把 botocore 变成 import 期依赖，鸭子类型足够（compose._aws_error_code 同样处理）。"""
     resp = getattr(exc, "response", None)
     if not isinstance(resp, dict):
         return None
@@ -578,7 +578,7 @@ class Provider:
         return workers.push_worker(
             args.image, engine=args.engine, variant=args.variant,
             set_default=bool(getattr(args, "set_default", False)),
-            # CLI 自身版本：只作事实（血缘 tag `gherkai:version`）与开头的版本前置用，ECR tag 即 variant 名、不带它
+            # CLI 自身版本：只作事实（血缘 tag `gherkai:version` 与数据版本比不上时的说明），ECR tag 即 variant 名、不带它
             cli_version=self._cli_version(args),
             prefix=target.prefix, region=target.region, profile=target.profile, container=engine,
         )
@@ -635,7 +635,7 @@ class Provider:
     def _container_engine(args):
         """解析 `--container-engine` / env → 引擎对象；本期未实装的名字 → 打诊断并返回 None（调用点以退出码 2 结束）。
 
-        **只解析、不探活**：探活（`probe()`）归真要用它的那一步——push-worker 在 skew 前置之后探（skew 拦下的
+        **只解析、不探活**：探活（`probe()`）归真要用它的那一步——push-worker 在开头的数据版本比对之后探（数据版本比不上的
         人不该先被要求装 docker）；deploy 对纯发行版在 cdk 之前探一次、只警告（见 `deploy`），cdk 之后由
         `workers.run_deploy_steps` 再探并决定退出码 1。
         """
@@ -655,8 +655,8 @@ class Provider:
         引擎名字不认在 cdk 之前就以退出码 2 结束了（ADR 0038「容器引擎口子」），到这里必是已实装的引擎；「装了但不可用」归
         `workers.run_deploy_steps`（退出码 1）。
 
-        **不做版本 skew 前置**：deploy 就是改戳的那个动作（ADR 0038）。失败给退出码 1（不是 2）——账户已经被 cdk
-        改过了，压成「前置失败」会让人以为什么都没发生。
+        **不经 push-worker 开头的数据版本比对**：那一项在 deploy 里由它自己的检查承担（ADR 0037 决策 7「各入口比什么」）。
+        失败给退出码 1（不是 2）——账户已经被 cdk 改过了，压成「前置失败」会让人以为什么都没发生。
         """
         from gherkai_deploy_aws import workers
 

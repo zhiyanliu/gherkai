@@ -269,8 +269,15 @@ def test_interface_differs(release, clause):
 
 
 def test_the_local_release_that_cannot_be_told_is_written_as_unknown_in_place():
+    """本机的发行版本取不到时在原位写「未知」，与后接的汉字之间不留空格（ADR 0037 决策 7 总则 4 的样例「本机 gherkai 未知」）。"""
     message = dv.interface_problem_message(_interface_differs(), cli_version=None, release=RELEASE)
-    assert message.startswith("本机 gherkai 未知 与这个云端后端（前缀 gherkai-，区域 us-east-1）的云端后端接口版本不同：")
+    assert message.startswith("本机 gherkai 未知与这个云端后端（前缀 gherkai-，区域 us-east-1）的云端后端接口版本不同：")
+    nothing = dv.compare_data_versions(dv.BackendDataVersions(prefix="gherkai-", region="us-east-1", found=False))
+    assert (f"本机 gherkai 未知的云端后端接口版本是 {LOCAL[names.BACKEND_INTERFACE_FIELD]}。"
+            in dv.interface_problem_message(nothing, cli_version=None, release=NO_RELEASE))
+    unreadable = dv.compare_data_versions(dv.BackendDataVersions(prefix="gherkai-", region="us-east-1", found=True,
+                                                                 excerpt="v1"))
+    assert "；本机 gherkai 未知）。" in dv.interface_problem_message(unreadable, cli_version=None, release=RELEASE)
 
 
 @pytest.mark.parametrize(("release", "clause"), [
@@ -307,9 +314,11 @@ def test_submit_record_format_and_protocol_sentences():
     assert dv.submit_mismatch_message(fmt, cli_version="1.6.0", release=RELEASE) == (
         f"本机 gherkai 1.6.0 写出的 run 记录格式版本是 4，这个后端记下的是 3（后端记下的发行版本：1.5.2）。"
         f"没有写下任何记录。{DATA_VERSIONS_MUST_MATCH}")
+    assert dv.submit_mismatch_message(fmt, cli_version=None, release=RELEASE).startswith(
+        "本机 gherkai 未知写出的 run 记录格式版本是 4，")
     proto = dv.DataVersionMismatch(names.WORKER_PROTOCOL_FIELD, 3, 2)
     assert dv.submit_mismatch_message(proto, cli_version=None, release=NO_RELEASE) == (
-        f"本机 gherkai 未知 的 worker 协议版本是 3，这个后端记下的是 2（后端没有记下发行版本）。没有写下任何记录。{DATA_VERSIONS_MUST_MATCH}")
+        f"本机 gherkai 未知的 worker 协议版本是 3，这个后端记下的是 2（后端没有记下发行版本）。没有写下任何记录。{DATA_VERSIONS_MUST_MATCH}")
 
 
 def test_submit_sentence_is_only_for_the_two_numbers_it_compares():
@@ -318,13 +327,70 @@ def test_submit_sentence_is_only_for_the_two_numbers_it_compares():
                                    cli_version="1.6.0", release=RELEASE)
 
 
+def test_push_protocol_sentence():
+    """push-worker 在接口版本相同之后比命令行工具自己的 worker 协议版本（「说明的要点」表「推送：协议版本不同」一行的前一句）。"""
+    proto = dv.DataVersionMismatch(names.WORKER_PROTOCOL_FIELD, 3, 2)
+    assert dv.push_mismatch_message(proto, cli_version="1.6.0", release=RELEASE) == (
+        f"本机 gherkai 1.6.0 的 worker 协议版本是 3，这个后端记下的是 2（后端记下的发行版本：1.5.2）。没有推送这个镜像。"
+        f"{DATA_VERSIONS_MUST_MATCH}")
+    assert dv.push_mismatch_message(proto, cli_version=None, release=RELEASE_FAILED) == (
+        f"本机 gherkai 未知的 worker 协议版本是 3，这个后端记下的是 2（未能读取后端记下的发行版本：AccessDenied: no）。"
+        f"没有推送这个镜像。{DATA_VERSIONS_MUST_MATCH}")
+    with pytest.raises(ValueError):
+        dv.push_mismatch_message(dv.DataVersionMismatch(names.RUN_RECORD_FORMAT_FIELD, 4, 3),
+                                 cli_version="1.6.0", release=RELEASE)
+
+
 @pytest.mark.parametrize("message", [
     dv.interface_problem_message(_interface_differs(), cli_version="1.6.0", release=RELEASE),
     dv.submit_mismatch_message(dv.DataVersionMismatch(names.WORKER_PROTOCOL_FIELD, 3, 2), cli_version="1.6.0",
                                release=RELEASE),
-], ids=["interface", "submit"])
+    dv.push_mismatch_message(dv.DataVersionMismatch(names.WORKER_PROTOCOL_FIELD, 3, 2), cli_version="1.6.0",
+                             release=RELEASE),
+], ids=["interface", "submit", "push"])
 def test_messages_state_facts_only(message):
     # 不按方向说该升哪一边、不拼命令；固定话只在末尾出现一次
     assert message.endswith(DATA_VERSIONS_MUST_MATCH) and message.count(DATA_VERSIONS_MUST_MATCH) == 1
     for word in ("gherkai deploy", "uv tool", "uvx", "升级", "新于", "旧于"):
         assert word not in message
+
+
+# ---- doctor 的数据版本一行 ----
+
+def _pairs(backend_side: dict) -> str:
+    """三个号「<名> <后端一半>、本机 <值>」的一串，后端一半按号给出。"""
+    return "；".join(f"{dv.DATA_VERSION_LABELS[f]} {backend_side[f]}、本机 {LOCAL[f]}" for f in names.DATA_VERSIONS_FIELDS)
+
+
+def test_doctor_detail_lists_three_pairs_and_both_releases_when_all_match():
+    detail = dv.doctor_detail(dv.compare_data_versions(_recorded()), cli_version="1.5.0", release=RELEASE)
+    assert detail == (f"本机与后端的数据版本都相同。{_pairs({f: f'后端 {LOCAL[f]}' for f in LOCAL})}"
+                      "（后端记下的发行版本：1.5.2；本机 gherkai 1.5.0）")
+
+
+def test_doctor_detail_names_the_numbers_that_differ_without_the_fixed_phrase():
+    """协议版本不同：先点名不同的号，三对值照列、两边的发行版本照写，不加固定话（命令照常往下，总则 4）。"""
+    backend = {**LOCAL, names.WORKER_PROTOCOL_FIELD: LOCAL[names.WORKER_PROTOCOL_FIELD] + 1}
+    detail = dv.doctor_detail(dv.compare_data_versions(_recorded(backend)), cli_version=None, release=UNKNOWN)
+    assert detail == (f"worker 协议版本与后端不同。{_pairs({f: f'后端 {backend[f]}' for f in LOCAL})}"
+                      "（后端记下的发行版本：未知；本机 gherkai 未知）")
+    assert DATA_VERSIONS_MUST_MATCH not in detail
+    two = {**backend, names.BACKEND_INTERFACE_FIELD: LOCAL[names.BACKEND_INTERFACE_FIELD] + 1}
+    assert dv.doctor_detail(dv.compare_data_versions(_recorded(two)), cli_version="1.5.0",
+                            release=RELEASE).startswith("worker 协议版本、云端后端接口版本与后端不同。")
+
+
+def test_doctor_detail_when_nothing_is_recorded_names_the_full_path_and_the_region():
+    compared = dv.compare_data_versions(dv.BackendDataVersions(prefix="acme-", region="eu-west-1", found=False))
+    detail = dv.doctor_detail(compared, cli_version="1.5.0", release=NO_RELEASE)
+    assert detail == ("在区域 eu-west-1 的 /acme-backend/data-versions 读不到这个后端记下的数据版本。"
+                      f"{_pairs({f: '后端未记下' for f in LOCAL})}（这个前缀与区域下也没有记下发行版本；本机 gherkai 1.5.0）")
+    assert DATA_VERSIONS_MUST_MATCH not in detail
+
+
+def test_doctor_detail_when_the_contents_are_unreadable_carries_the_excerpt():
+    compared = dv.compare_data_versions(dv.BackendDataVersions(prefix="gherkai-", region="us-east-1", found=True,
+                                                               excerpt='{"v": 1}'))
+    detail = dv.doctor_detail(compared, cli_version="1.5.0", release=NO_RELEASE)
+    assert detail == (f'{DV_PATH} 的内容读不懂：{{"v": 1}}。{_pairs({f: "后端读不懂" for f in LOCAL})}'
+                      "（后端没有记下发行版本；本机 gherkai 1.5.0）")
