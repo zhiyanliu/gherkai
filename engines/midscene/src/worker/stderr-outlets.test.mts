@@ -1,7 +1,7 @@
 // Midscene worker 写 stderr 的出口清单的静态差集（ADR 0051 决策 11、ADR 0035 决策 5）。运行：npx tsx --test src/worker/stderr-outlets.test.mts。
 //
 // worker 自己写 stderr 的出口都在写出时经 lib/redact.mts 的 redactSecrets：云端没有 core 的转发层，worker 的 stderr 原样进入
-// CloudWatch。出口恰为五处：bin.mts 的 worker fatal 行、ArtifactUploader 的缺省 logFn、loadUserSteps 的缺省 logFn、run-scope 的
+// CloudWatch。出口恰为五处：bin.mts 的 worker fatal 行与运行时下限的说明、ArtifactUploader 的缺省 logFn、loadUserSteps 的缺省 logFn、run-scope 的
 // log() 与 stepEvidenceRef 的缺省 logFn。脱敏规则由 redact.test.mts 用跨语言用例表守，各出口写出的文字由 redact.test.mts 与
 // evidence.test.mts 的运行期用例逐处核对；本文件守的是出口集合本身：只靠人记录清单时，新加的出口容易漏掉脱敏。与 Nova worker
 // 的 engines/novaact/tests/test_stderr_redaction.py 的静态差集对称。
@@ -69,7 +69,7 @@ const SRC = path.resolve(import.meta.dirname, "..");
 
 /** 登记的出口：文件（相对 src）、所在声明与说明。新出口先经 redactSecrets，再登记进这里。 */
 const STDERR_OUTLETS: ReadonlyArray<readonly [string, string, string]> = [
-  ["bin.mts", "(module)", "worker fatal 行"],
+  ["bin.mts", "(module)", "worker fatal 行与运行时下限的说明"],
   ["lib/artifact-upload.mts", "ArtifactUploader.logFn", "ArtifactUploader 的缺省 logFn"],
   ["worker/evidence.mts", "stepEvidenceRef", "stepEvidenceRef 的缺省 logFn"],
   ["worker/run-scope.mts", "log", "run-scope 的 log()"],

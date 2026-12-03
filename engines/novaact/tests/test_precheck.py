@@ -1,30 +1,121 @@
-"""建会话前的自检（ADR 0049 决策 7；0048 决策 3、4；0024 的协议版本）：job 行的 schemaVersion 没有记下、不是整数或与本 worker 的不同，
-target 缺席或不是对象，目标不在 targets 里，预算超过会话上限，都拒绝；各句只陈述事实、不带内部指代，与 Midscene worker 逐字相同
-（engines/fixtures/worker-refusals.json）；与能力自述同一份 WORKER_TARGETS。"""
+"""建会话前的自检（ADR 0049 决策 7；0048 决策 3、4；0024「worker 协议版本与 job 行的键」）：job 行从原始字节读起，不是 JSON 对象、
+schemaVersion 没有记下、不是整数或与本 worker 的不同、形态不合约定（缺必有键、取值不合、整数按字面量判断）、目标不在 targets 里、
+预算超过会话上限，都拒绝；各句只陈述事实、不带内部指代，与 Midscene worker 逐字相同（engines/fixtures/worker-refusals.json）；
+与能力自述同一份 WORKER_TARGETS。"""
 from __future__ import annotations
 
+import copy
+import http.server
 import json
+import os
+import re
+import subprocess
+import sys
+import threading
 from pathlib import Path
 
 import pytest
 
 from gherkai_worker_novaact import run_scope as rs
-from gherkai_worker_novaact.lib.precheck import WORKER_PROTOCOL_VERSION, precheck_job, precheck_schema, precheck_target, target_label
+from gherkai_worker_novaact.lib.job_source import JobSource
+from gherkai_worker_novaact.lib.precheck import WORKER_PROTOCOL_VERSION, Refusal, precheck_job, precheck_target, target_label
 
 DEVICE_TARGETS = [{"device": "desktop", "ui_kinds": ["web"]}, {"device": "android", "ui_kinds": ["web", "app"], "max_session_s": 8000}]
-REFUSALS = json.loads((Path(__file__).resolve().parents[2] / "fixtures" / "worker-refusals.json").read_text(encoding="utf-8"))
+FIXTURES = Path(__file__).resolve().parents[2] / "fixtures"
+REFUSALS = json.loads((FIXTURES / "worker-refusals.json").read_text(encoding="utf-8"))
+GOLDEN = json.loads((FIXTURES / "job-lines.json").read_text(encoding="utf-8"))["jobs"]
+
+
+def _slot(job, path: str):
+    """路径（点分隔、数组下标写成数字）→ (所在的容器, 最后一段的键或下标)。"""
+    *parents, last = path.split(".")
+    node = job
+    for seg in parents:
+        node = node[int(seg)] if isinstance(node, list) else node[seg]
+    return node, (int(last) if isinstance(node, list) else last)
+
+
+def case_line(case: dict) -> bytes:
+    """夹具里的一条 → job 行的原始字节（写法见夹具的 _comment）。"""
+    if "line_hex" in case:
+        return bytes.fromhex(case["line_hex"])
+    if "line" in case:
+        return case["line"].encode("utf-8")
+    job = copy.deepcopy(GOLDEN[case["base"]])
+    for path in case.get("unset", []):
+        holder, key = _slot(job, path)
+        del holder[key]
+    for path, value in case.get("set", {}).items():
+        holder, key = _slot(job, path)
+        holder[key] = value
+    literals = list(case.get("literal", {}).items())
+    literals += [(path, "[" * depth + "]" * depth) for path, depth in case.get("nested_arrays", {}).items()]
+    for i, (path, _) in enumerate(literals):
+        holder, key = _slot(job, path)
+        holder[key] = f"@@literal{i}@@"
+    text = json.dumps(job, ensure_ascii=False)
+    for i, (_, literal) in enumerate(literals):
+        text = text.replace(json.dumps(f"@@literal{i}@@"), literal)
+    return text.encode("utf-8")
+
+
+def _line(job: dict) -> bytes:
+    return json.dumps(job, ensure_ascii=False).encode("utf-8")
+
+
+def _case(name: str) -> dict:
+    return next(c for c in REFUSALS["job_cases"] if c["name"] == name)
+
+
+@pytest.mark.parametrize("case", REFUSALS["job_cases"], ids=[c["name"] for c in REFUSALS["job_cases"]])
+def test_refusal_messages_match_the_cross_language_fixture(case):
+    """同一行 job 交给两个 worker 得到同一个放行或拒绝、拒绝时同一句（ADR 0037 决策 7「说明的要点」表；ADR 0024「worker 协议版本与
+    job 行的键」）：不是 JSON 对象一句；版本不同只在两边都有值时说，没有记下与不是整数各是一句；先核协议版本、再核形态、最后核目标与
+    预算；整数按字面量判断（2.0、2e0、true、"2" 都不是整数）；形态违约点名缺了哪个键或不合哪一条；各句只陈述事实。"""
+    line = case_line(case)
+    got = precheck_job(line, REFUSALS["targets"])
+    if case["message"] is None:
+        assert got == json.loads(line.decode("utf-8"))  # 通过时交回解析出的 job，主流程读的就是它
+    else:
+        assert isinstance(got, Refusal) and got.message == case["message"]
+        if "scope_id" in case:
+            assert got.scope_id == case["scope_id"]
+
+
+def test_fixture_literals_reach_the_raw_bytes():
+    """夹具里要紧的写法确实到了原始字节：literal 的位置保留 2.0、2e0、\\ud800 这类写法（序列化之后再替换），nested_arrays 写成嵌套的
+    数组；生成器回归成写入字符串时，这几条用例会改走字符串的分支、照样通过，所以单独核原始字节。"""
+    assert re.search(rb'"schemaVersion": 2\.0[,}]', case_line(_case("version_decimal_point")))
+    assert re.search(rb'"schemaVersion": 2e0[,}]', case_line(_case("version_exponent")))
+    assert re.search(rb'"index": 1\.0[,}]', case_line(_case("step_index_decimal_point")))
+    assert re.search(rb'"id": "a\\ud800"[,}]', case_line(_case("scope_id_lone_surrogate")))
+    assert re.search(rb'"x": \[{1000}', case_line(_case("nesting_beyond_both_parsers")))
+
+
+def test_the_fixture_covers_every_refusal_family():
+    """夹具的覆盖面：通过、不是 JSON 对象、版本的三句、形态违约、目标与预算各有用例，数字字面量的写法与原始字节也有。"""
+    messages = [c["message"] for c in REFUSALS["job_cases"]]
+    assert None in messages
+    for head in ("交给这个 worker 的 job 不是 JSON 对象", "交给这个 worker 的 job 是 worker 协议版本", "交给这个 worker 的 job 没有记下",
+                 "交给这个 worker 的 job 记下的 worker 协议版本不是整数", "交给这个 worker 的 job 不合 worker 协议版本", "这个 worker 不支持",
+                 "这个 job 的墙钟预算"):
+        assert any(m is not None and m.startswith(head) for m in messages), head
+    assert any("literal" in c for c in REFUSALS["job_cases"]) and any("line_hex" in c for c in REFUSALS["job_cases"])
+
+
+def test_a_refused_job_reports_a_non_empty_scope_id():
+    """拒绝时 scope_done 的 scopeId 是能按 UTF-8 编码的非空字符串（事件核对的要求）：读得出这样的 scope.id 时取它，否则是 unknown。"""
+    for case in REFUSALS["job_cases"]:
+        got = precheck_job(case_line(case), REFUSALS["targets"])
+        if isinstance(got, Refusal):
+            assert isinstance(got.scope_id, str) and got.scope_id, case["name"]
+            got.scope_id.encode("utf-8")
 
 
 def test_desktop_job_passes_against_real_targets():
     assert precheck_target({"target": {"device": "desktop", "uiKind": "web"}, "timeoutS": 300}, rs.WORKER_TARGETS) is None
     assert precheck_target({"target": {"device": "desktop", "uiKind": "web"}, "timeoutS": None}, rs.WORKER_TARGETS) is None  # 预算为空：协议允许，core 不再产出
-
-
-@pytest.mark.parametrize("case", REFUSALS["job_cases"], ids=[c["name"] for c in REFUSALS["job_cases"]])
-def test_refusal_messages_match_the_cross_language_fixture(case):
-    """同一个 job 交给两个 worker 得到同一句（ADR 0037 决策 7「说明的要点」表）：版本不同只在两边都有值时说，没有记下与不是整数各是
-    一句；先核协议版本、再核 target；缺 target 不当作桌面；各句只陈述事实，不说该升级哪一边、不提发行版本。"""
-    assert precheck_job(case["job"], REFUSALS["targets"]) == case["message"]
+    assert precheck_job(_line(GOLDEN["desktop"]), rs.WORKER_TARGETS) == GOLDEN["desktop"]
 
 
 def test_official_event_sample_carries_the_actual_refusal():
@@ -33,17 +124,16 @@ def test_official_event_sample_carries_the_actual_refusal():
     samples = json.loads((Path(__file__).resolve().parents[3] / "core" / "tests" / "fixtures" / "official_worker_events.json")
                          .read_text(encoding="utf-8"))
     seq = next(s for s in samples["sequences"] if s["name"] == "novaact-precheck-unknown-scope")
-    assert json.loads(seq["lines"][-1]["line"])["message"] == precheck_job({"schemaVersion": 3}, rs.WORKER_TARGETS)
+    sampled = json.loads(seq["lines"][-1]["line"])
+    got = precheck_job(b'{"schemaVersion": 3}', rs.WORKER_TARGETS)
+    assert isinstance(got, Refusal) and (sampled["message"], sampled["scopeId"]) == (got.message, got.scope_id)
 
 
 def test_worker_protocol_version_is_pinned_by_fixtures_and_capabilities():
     """本 worker 的协议版本常量与跨语言 golden、拒绝说明的夹具一致，能力自述写的是同一个数。"""
     assert REFUSALS["worker_protocol_version"] == WORKER_PROTOCOL_VERSION
-    fixture = json.loads((Path(__file__).resolve().parents[2] / "fixtures" / "job-lines.json").read_text(encoding="utf-8"))
-    assert {j["schemaVersion"] for j in fixture["jobs"].values()} == {WORKER_PROTOCOL_VERSION}
+    assert {j["schemaVersion"] for j in GOLDEN.values()} == {WORKER_PROTOCOL_VERSION}
     assert rs._capabilities()["schema_version"] == WORKER_PROTOCOL_VERSION
-    assert precheck_schema({"schemaVersion": WORKER_PROTOCOL_VERSION}) is None
-    assert precheck_schema({"schemaVersion": float(WORKER_PROTOCOL_VERSION)}) is not None  # 解析成浮点数的值不算整数
 
 
 def test_device_job_rejected_by_nova_with_product_message():
@@ -65,49 +155,128 @@ def test_timeout_over_session_limit_is_rejected_and_within_passes():
     assert precheck_target({"target": {"device": "desktop", "uiKind": "web"}, "timeoutS": 10 ** 9}, DEVICE_TARGETS) is None  # 桌面无上限
 
 
-def test_main_entry_rejects_device_job_before_any_session():
-    """自检接在主入口建会话之前（ADR 0049 决策 7）：真子进程、剥掉 AWS 环境、喂一个 android/web 的 job——唯一的事件是
-    scope_done{status: error, errorType: precheck_failed, message}，不发 scope_started，退出码 0。"""
-    import json
-    import os
-    import subprocess
-    import sys
+def test_target_label_matches_cli_wording():
+    assert target_label("desktop", "web") == "桌面网页" and target_label("android", "app") == "Android 应用" and target_label("ios", "web") == "iOS 网页"
 
+
+# ---- 两个入口：stdin 与对象存储都交出原始字节，经同一处自检 ----
+
+def test_job_source_hands_over_the_raw_first_line_from_both_entries(monkeypatch):
+    """两个入口都交出首行的原始字节、不解析：2.0 这类写法留给自检判断，不是 UTF-8 的字节也原样交出、由自检拒绝；单独的 \\r 不算换行。"""
+    import io
+    from unittest.mock import MagicMock
+    import boto3
+
+    raw = b'{"schemaVersion": 2.0,\r "x": "\xff"}'
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(raw + b"\n{}\n")))
+    assert JobSource.from_env().read() == raw
+    fake_s3 = MagicMock()
+    fake_s3.get_object.side_effect = lambda Bucket, Key: {"Body": io.BytesIO(raw + b"\n{}\n")}
+    monkeypatch.setattr(boto3, "client", lambda *a, **k: fake_s3)
+    monkeypatch.setenv("JOB_S3_URI", "s3://bkt/run-1/jobs/web.json")
+    assert JobSource.from_env().read() == raw
+
+
+def _clean_env() -> dict:
     keep = ("PATH", "PYTHONPATH", "PYTHONHOME", "HOME", "TMPDIR", "LANG", "LC_ALL", "SYSTEMROOT", "VIRTUAL_ENV")
     env = {k: v for k, v in os.environ.items() if k in keep}
     env["AWS_EC2_METADATA_DISABLED"] = "true"
-    job = {"schemaVersion": 2, "scope": {"id": "dev", "name": "dev"}, "engine": "novaact", "assertionVotes": 1, "timeoutS": 1500,
-           "target": {"device": "android", "uiKind": "web"}, "deviceRequest": None,
-           "scenarios": [{"id": "d.feature:3", "name": "s", "steps": [{"index": 0, "keyword": "Given", "text": "https://x/"}]}]}
-    proc = subprocess.run([sys.executable, "-m", "gherkai_worker_novaact"], input=(json.dumps(job) + "\n").encode("utf-8"),
-                          capture_output=True, timeout=120, env=env)
-    assert proc.returncode == 0, proc.stderr.decode()[-800:]
+    return env
+
+
+def _run_worker(stdin: bytes, env: dict) -> tuple[int, list[dict], str]:
+    proc = subprocess.run([sys.executable, "-m", "gherkai_worker_novaact"], input=stdin, capture_output=True, timeout=120, env=env)
     events = [json.loads(l) for l in proc.stdout.decode("utf-8").splitlines() if l.startswith("{") and '"type"' in l]
-    assert [e["type"] for e in events] == ["scope_done"], (events, proc.stderr.decode()[-500:])
+    return proc.returncode, events, proc.stderr.decode("utf-8", "replace")
+
+
+def test_main_entry_rejects_device_job_before_any_session():
+    """自检接在主入口建会话之前（ADR 0049 决策 7）：真子进程、剥掉 AWS 环境、喂一个形态完整的 android/web job——唯一的事件是
+    scope_done{status: error, errorType: precheck_failed, message}，不发 scope_started，退出码 0。"""
+    code, events, err = _run_worker(_line(GOLDEN["android_web"]) + b"\n", _clean_env())
+    assert code == 0, err[-800:]
+    assert [e["type"] for e in events] == ["scope_done"], (events, err[-500:])
     assert (events[0]["status"], events[0]["errorType"]) == ("error", "precheck_failed") and "不支持在 Android 网页上" in events[0]["message"]
 
 
-def test_target_label_matches_cli_wording():
-    assert target_label("desktop", "web") == "桌面网页" and target_label("android", "app") == "Android 应用" and target_label("ios", "web") == "iOS 网页"
+@pytest.mark.parametrize("name", ["version_decimal_point", "version_exponent", "version_checked_before_missing_scope",
+                                  "version_checked_before_lone_surrogate_scope_id", "scope_id_lone_surrogate",
+                                  "device_target_without_device_request", "json_null", "not_utf8"])
+def test_main_entry_refuses_raw_job_lines_before_any_session(name):
+    """主入口从 stdin 的原始字节读起：字面量 2.0 与 2e0、异版本且缺 scope、scope.id 含孤立的代理码元（异版本与同版本各一）、同版本但
+    设备目标没有设备请求、顶层 null、不是 UTF-8 的字节，都只得到一条 scope_done{precheck_failed}，scopeId 是能按 UTF-8 编码的非空
+    字符串（读不出这样的值时为 unknown），说明与夹具逐字相同，退出码 0，不建会话。"""
+    case = _case(name)
+    code, events, err = _run_worker(case_line(case) + b"\n", _clean_env())
+    assert code == 0, err[-800:]
+    assert events == [{"type": "scope_done", "scopeId": case["scope_id"], "status": "error", "errorType": "precheck_failed",
+                       "message": case["message"]}], err[-500:]
 
 
 @pytest.mark.parametrize("scope_id, expect", [("old", "old"), ([1], "unknown"), (True, "unknown")], ids=["text", "list", "bool"])
 def test_main_entry_rejects_job_without_schema_version_before_reading_anything_else(scope_id, expect):
     """版本核对先于读 job 行的任何别的键：缺 schemaVersion 的桌面 job（scenarios 也缺）只得到一条 precheck_failed，不是 KeyError 退出；
     scopeId 尽力取，不是非空文本时记 unknown（与 Midscene 侧同一兜底）。"""
-    import json
-    import os
-    import subprocess
-    import sys
-
-    keep = ("PATH", "PYTHONPATH", "PYTHONHOME", "HOME", "TMPDIR", "LANG", "LC_ALL", "SYSTEMROOT", "VIRTUAL_ENV")
-    env = {k: v for k, v in os.environ.items() if k in keep}
-    env["AWS_EC2_METADATA_DISABLED"] = "true"
     job = {"scope": {"id": scope_id, "name": "old"}, "engine": "novaact", "assertionVotes": 1}
-    proc = subprocess.run([sys.executable, "-m", "gherkai_worker_novaact"], input=(json.dumps(job) + "\n").encode("utf-8"),
-                          capture_output=True, timeout=120, env=env)
-    assert proc.returncode == 0, proc.stderr.decode()[-800:]
-    events = [json.loads(l) for l in proc.stdout.decode("utf-8").splitlines() if l.startswith("{") and '"type"' in l]
-    assert [e["type"] for e in events] == ["scope_done"], (events, proc.stderr.decode()[-500:])
+    code, events, err = _run_worker(_line(job) + b"\n", _clean_env())
+    assert code == 0, err[-800:]
+    assert [e["type"] for e in events] == ["scope_done"], (events, err[-500:])
     assert events[0]["scopeId"] == expect and events[0]["errorType"] == "precheck_failed"
     assert events[0]["message"] == f"交给这个 worker 的 job 没有记下 worker 协议版本，这个 worker 是 {WORKER_PROTOCOL_VERSION}，没有执行这个 job。"
+
+
+class _FakeAws(http.server.BaseHTTPRequestHandler):
+    """本机回环上的假端点：GET /<桶>/<键> 回对象；DynamoDB 的 PutItem 记下请求体、回空对象。"""
+    objects: dict = {}
+    put_items: list = []
+
+    def do_GET(self):  # noqa: N802
+        body = self.objects.get(self.path, b"")
+        self.send_response(200 if self.path in self.objects else 404)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):  # noqa: N802
+        data = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        if self.headers.get("X-Amz-Target", "").endswith(".PutItem"):
+            self.put_items.append(json.loads(data))
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-amz-json-1.0")
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.mark.parametrize("name", ["version_exponent", "version_checked_before_lone_surrogate_scope_id"])
+def test_cloud_entry_refuses_the_object_store_job_line_and_writes_the_event_to_the_events_table(tmp_path, name):
+    """云端的两个边缘：job 行从对象存储读（JOB_S3_URI），事件直写 events 表（EVENTS_DDB_TABLE）。对象里的 schemaVersion 写成 2e0，
+    或异版本且 scope.id 含孤立的代理码元，worker 在建会话之前拒绝，events 表里恰有一条 scope_done{precheck_failed}，正文与夹具逐字
+    相同。真子进程，AWS 的两个端点是本机回环上的假端点（AWS_ENDPOINT_URL），不联网。"""
+    case = _case(name)
+    _FakeAws.objects = {"/bkt/run-1/jobs/web.json": case_line(case) + b"\n"}
+    _FakeAws.put_items = []
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeAws)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        env = _clean_env()
+        env.update({
+            "HOME": str(tmp_path), "AWS_CONFIG_FILE": str(tmp_path / "absent"), "AWS_SHARED_CREDENTIALS_FILE": str(tmp_path / "absent"),
+            "AWS_REGION": "us-east-1", "AWS_ACCESS_KEY_ID": "test-access-key", "AWS_SECRET_ACCESS_KEY": "test-secret-key",
+            "AWS_ENDPOINT_URL": f"http://127.0.0.1:{server.server_address[1]}",
+            "JOB_S3_URI": "s3://bkt/run-1/jobs/web.json", "EVENTS_DDB_TABLE": "events", "RUN_ID": "run-1", "SCOPE_ID": "web",
+        })
+        proc = subprocess.run([sys.executable, "-m", "gherkai_worker_novaact"], stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=120, env=env)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")[-800:]
+    assert len(_FakeAws.put_items) == 1, _FakeAws.put_items
+    item = _FakeAws.put_items[0]["Item"]
+    assert item["pk"] == {"S": "run-1#web"}
+    assert json.loads(item["body"]["S"]) == {"type": "scope_done", "scopeId": case["scope_id"], "status": "error",
+                                             "errorType": "precheck_failed", "message": case["message"]}

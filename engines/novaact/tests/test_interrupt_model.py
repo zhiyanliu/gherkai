@@ -10,6 +10,7 @@
 - scenario 循环 / 投票循环收到 _stop → 协作式停（正常 break/return，不 raise 穿透）。
 - 退避用 _stop.wait（可被 set 唤醒），而非 time.sleep。
 """
+import io
 import signal
 import time
 
@@ -101,19 +102,9 @@ def test_sigterm_and_sigint_both_installed_as_flag_only(monkeypatch):
     # 拦截 signal.signal 记录注册的 (signum, handler)，执行到装 handler 那步即可（不真建连）。
     installed = {}
     monkeypatch.setattr(rs.signal, "signal", lambda s, h: installed.__setitem__(s, h))
-    # 让 main 在装完 handler 后、真干活前停下：stdin 给个 job，但 ensure_workflow_definition 打桩抛已知信号
-    monkeypatch.setattr(rs.sys, "stdin", type("S", (), {"readline": staticmethod(lambda: '{"scope":{"id":"x"},"scenarios":[]}')})())
-
-    class _Stop(Exception):
-        pass
-
-    def _boom(*a, **k):
-        raise _Stop()
-    monkeypatch.setattr(rs, "ensure_workflow_definition", _boom)
-    try:
-        rs.main()
-    except _Stop:
-        pass
+    # 让 main 在装完 handler 后、建会话之前停下：stdin 给的 job 缺 schemaVersion，main 在建会话前的自检处拒绝、以 0 返回
+    monkeypatch.setattr(rs.sys, "stdin", type("S", (), {"buffer": io.BytesIO(b'{"scope":{"id":"x"},"scenarios":[]}\n')})())
+    assert rs.main() == 0
     assert signal.SIGTERM in installed and signal.SIGINT in installed
     # 两个信号共用同一个 flag-only handler；调用它只置标志、不抛
     installed[signal.SIGTERM](signal.SIGTERM, None)

@@ -377,6 +377,9 @@ const VERSION_MODEL_ALLOWED: ReadonlyMap<string, ReadonlyMap<string, Exemption>>
     ["JobDeviceRequest", exempt("协议载荷", "Job 设备请求里的 osVersion")],
     ["JOB_KEYS", exempt("协议载荷", "Job 设备请求的已知键")],
   ])],
+  ["lib/precheck.mts", new Map([
+    ["checkShape", exempt("协议载荷", "建会话前核 job 行的形态：设备请求里的 osVersion 只核在不在、是不是非空字符串，不按取值分支")],
+  ])],
   ["worker/deterministic.mts", new Map([
     ["WebdriverDevice", exempt("句柄上下文的透传", "注册面对 webdriver 句柄 ctx.device 的类型声明")],
   ])],

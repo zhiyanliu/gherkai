@@ -1017,9 +1017,9 @@ test("--capabilities: 一个 JSON 对象即以退出码 0 结束；七键含 tar
 // ---- 删掉的 flag 不留别名：--list-deterministic（ADR 0036 被拒方案「每个自述项一个独立 flag」）----
 // **必须真实运行**：「argv 里的某个 flag 不再被任何分支处理 → 掉进 job 模式」是进程 + argv + stdin 层的真实
 // 行为，注 fake 的单测照不出（留个别名照样绿）。留了别名就等于保留第二个非 job 入口，run 前置每加一个自述项
-// 就多一次 spawn，正是那条被拒方案的坑。stdin 给 /dev/null（stdio ignore）：job 模式读到空载荷立刻非零退出、
-// 不挂在等 stdin 上。
-test("--list-deterministic 已删、不留别名：非零退出且 stdout 不吐 JSON 载荷", async () => {
+// 就多一次 spawn，正是那条被拒方案的坑。stdin 给 /dev/null（stdio ignore）：job 模式读到的空行不是 JSON 对象，
+// 建会话前的自检立刻拒绝、不挂在等 stdin 上。
+test("--list-deterministic 已删、不留别名：落进 job 模式，stdout 只有自检拒绝的那一条 scope_done、没有自述的载荷", async () => {
   const proc = spawn(process.execPath, [
     "--import", import.meta.resolve("tsx"), path.join(import.meta.dirname, "..", "bin.mts"), "--list-deterministic",
   ], { stdio: ["ignore", "pipe", "pipe"] });
@@ -1028,9 +1028,12 @@ test("--list-deterministic 已删、不留别名：非零退出且 stdout 不吐
   proc.stderr.on("data", (c) => err.push(c));
   const code: number = await new Promise((r) => proc.on("close", r));
   const raw = Buffer.concat(out).toString("utf-8");
-  assert.notEqual(code, 0, `该 flag 不该被识别（应掉进 job 模式后失败退出），stdout=${raw}`);
-  // 关键断言是「stdout 没有结构化载荷」：还认这个 flag 的 worker 会在这里吐出清单数组或自述对象。
-  assert.equal(/[{[]/.test(raw), false, `stdout 不该有 JSON 载荷：${raw}`);
+  assert.equal(code, 0, `该 flag 不该被识别（应掉进 job 模式、被自检拒绝），stderr=${Buffer.concat(err).toString("utf-8")}`);
+  // 关键断言是「stdout 没有自述的载荷」：还认这个 flag 的 worker 会在这里吐出清单数组或自述对象；落进 job 模式的只写一条 scope_done。
+  assert.equal(/deterministic_steps|min_grace_s/.test(raw), false, `stdout 不该有自述的载荷：${raw}`);
+  const payloads = raw.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l));
+  assert.deepEqual(payloads.map((p) => [p.type, p.errorType]), [["scope_done", "precheck_failed"]], raw);
+  assert.match(String(payloads[0].message), /不是 JSON 对象/);
   assert.ok(Buffer.concat(err).length > 0, "该有一行诊断说清为什么退出");
 });
 
@@ -1927,6 +1930,23 @@ test("job 的 assertionVotes 为 3：runScope 把它交给 AI 断言，Then 投�
   ]);
   assert.deepEqual(events.find((e) => e.type === "scenario_done"), { type: "scenario_done", scenarioId: "f:1", status: "passed" });
 });
+
+for (const votes of ["null", "absent"] as const) {
+  test(`job 的 assertionVotes 缺省（${votes === "null" ? "为 null" : "键不在"}）：runScope 读作 1，Then 只投一票、step_done 的票数总数为 1`, async () => {
+    const { runScope } = await importMod();
+    const calls: string[] = [];
+    const agent = { ...scopeAgent(), aiBoolean: async () => { calls.push("aiBoolean"); return true; } };
+    const { createSurface } = desktopFactory(agent);
+    const { io, events } = scopeIo(createSurface);
+    const job = aJob([{ id: "f:1", steps: [step("Then", '"设置页已打开"', 0)] }]);
+    if (votes === "null") job.assertionVotes = null; else delete job.assertionVotes;
+    assert.equal(await runScope(job, io), 0);
+    assert.deepEqual(calls, ["aiBoolean"]);
+    assert.deepEqual(events.filter((e) => e.type === "step_done"), [
+      { type: "step_done", scenarioId: "f:1", stepIndex: 0, status: "passed", votes: { yes: 1, total: 1 } },
+    ]);
+  });
+}
 
 test("桌面建连重试：丢弃那次的 Stop 没成功 → 先不发，留到最后一次清理按最终处置发（每个会话恰一条）", async () => {
   const { runScope } = await importMod();

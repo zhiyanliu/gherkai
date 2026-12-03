@@ -61,7 +61,7 @@ v1 定位尚有一项验收未完成，前置条件是取得可用的真实业�
 ├── engines/                   ← 两个可插拔引擎，与 core 平级
 │   ├── midscene/              ← npm 包 @gherkai/worker-midscene（ESM）：薄 worker + 使用方 steps 文件唯一应 import 的公开 API
 │   ├── novaact/               ← 发行包 gherkai-worker-novaact：薄 worker，`python -m` 入口
-│   └── fixtures/              ← core、runtime 与两个引擎共读的跨语言一致性夹具（JSON）：凭据脱敏、导航地址、确定性句柄、job 行、会话预热常量、浏览器会话超时、失败原因的一行化的取值规则
+│   └── fixtures/              ← core、runtime 与两个引擎共读的跨语言一致性夹具（JSON）：凭据脱敏、导航地址、确定性句柄、job 行、会话预热常量、浏览器会话超时、失败原因的一行化、事件的截断、worker 的拒绝说明与 job 行的放行和拒绝的取值规则
 ├── deploy_aws/                ← 发行包 gherkai-deploy-aws：`gherkai deploy` 的 AWS provider（Python CDK stack + 随部署打成 asset 的三个 Lambda handler 源 + worker 镜像交付命令，ADR 0033/0034/0037/0038）
 ├── skills/                    ← 不是 skill 的源文件（源文件在 cli/、随 wheel 发行）：gherkai-evals/ = agent skill 的评测资产，contributor 与 AI 侧、不分发，资产清单与运行方法在 ADR 0043 决策七；结果工作区 gherkai-workspace/ 不入库
 ├── graphify-out/              ← 代码 + 文档知识图（供 AI agent 先查图再读源码；刷新见下文「知识图刷新」）

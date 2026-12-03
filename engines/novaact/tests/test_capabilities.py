@@ -141,12 +141,14 @@ def test_broken_steps_dir_makes_capabilities_exit_nonzero(tmp_path):
 def test_list_deterministic_flag_no_longer_recognized():
     """`--list-deterministic` 已删、**不留别名**（ADR 0036 被拒方案末条「每个自述项一个独立 flag」）。
 
-    只有真 argv 证得到：这个 flag 认不出 → 落进 job 模式去读 stdin，stdin 给 DEVNULL（无 job 载荷）→
-    非 0 退出、stdout 一个 JSON 对象都不吐；若哪天有人为兼容偷偷把它接回自述，这条即红。
+    只有真 argv 证得到：这个 flag 认不出 → 落进 job 模式去读 stdin，stdin 给 DEVNULL（空的 job 行不是 JSON 对象）→
+    建会话前的自检拒绝、stdout 只有那一条 scope_done 事件，没有自述的载荷；若哪天有人为兼容偷偷把它接回自述，这条即红。
     """
     proc = subprocess.run([sys.executable, "-m", "gherkai_worker_novaact", "--list-deterministic"],
                           stdin=subprocess.DEVNULL, capture_output=True, timeout=60, env=_clean_env())
-    assert proc.returncode != 0, proc.stdout.decode("utf-8")[-500:]
     out = proc.stdout.decode("utf-8")
+    assert proc.returncode == 0, proc.stderr.decode("utf-8")[-500:]
     assert "deterministic_steps" not in out and "min_grace_s" not in out, out
-    assert not [ln for ln in out.splitlines() if ln.strip().startswith("{")], out  # 没有半份 JSON 对象
+    payloads = [json.loads(ln) for ln in out.splitlines() if ln.strip().startswith("{")]
+    assert [(p.get("type"), p.get("errorType")) for p in payloads] == [("scope_done", "precheck_failed")], out  # 落进了 job 模式
+    assert "不是 JSON 对象" in payloads[0]["message"]

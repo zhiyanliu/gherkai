@@ -34,7 +34,7 @@ import { EventSink } from "../lib/event-sink.mjs";  // 事件出口（ADR 0024�
 import { boundEvent } from "../lib/event-bounds.mjs";  // 单条事件的大小（ADR 0024「字段语义」节）：step_done 在产 evidence 之前先截断
 import { startParentWatchdog } from "../lib/parent-watchdog.mjs";  // 所属进程消失视同 SIGTERM（ADR 0024 终止契约）
 import { JobSource, WORKER_PROTOCOL_VERSION, type Job as WireJob } from "../lib/job-source.mjs";  // job 入口（同上）；Job 类型是 core 发来的 job 行形状
-import { precheckJob } from "../lib/precheck.mjs";  // 建会话前的协议版本、目标与预算自检（ADR 0049 决策 7、0024）
+import { precheckJob, Refusal } from "../lib/precheck.mjs";  // 建会话前的协议版本、job 行形态、目标与预算自检（ADR 0049 决策 7、0024）
 // 设备目标的会话上限与设备收尾之和（ADR 0049 决策 4、5），以及重规划上限覆盖键的启动期校验（ADR 0044 决策 2）：限值常量模块
 // 不 import 任何 SDK，是桌面路径允许静态加载的两个设备模块之一（另一个是桌面实现用的 device/session-name.mts，由
 // worker/no-device-deps.test.mts 守，ADR 0052 决策 3）
@@ -426,27 +426,25 @@ export async function main(): Promise<number> {
   });
 
   // I/O 边缘可注入接口（ADR 0024）：job 入口 / 事件出口从内联收进 lib 组件，subprocess 态即读 stdin、写 EVENTS_FD。
-  const raw = await JobSource.fromEnv().read();
+  const line = await JobSource.fromEnv().read();
   // 重规划上限覆盖键的启动期校验（ADR 0044 决策 2）：非法值即抛 → bin 一行 stderr + 非零退出、点名该键。位置在读 job 之后、
   // 建界面接缝之前，任何会话都还没建；桌面与设备都校验，只有设备实现把取值经构造项传给 SDK。返回值不用，这一步只为早失败。
   replanningCycleLimit();
   const eventSink = EventSink.fromEnv(log);  // main 级单例（对称 uploader）；作参数注入 runScenario/runStep。说明被截断时的原文经 log 写出
 
-  // 建会话前的自检（ADR 0049 决策 7；ADR 0024 协议版本）**先于读 job 行的任何别的键**：先核 schemaVersion（没有记下、不是整数或与本
-  // worker 的不同即拒绝），再用与能力自述同一份 WORKER_TARGETS 核对 Job 的目标与 job 墙钟预算（worker 不据 timeoutS 计时、不自停；
-  // 除这里的自检外，它只用于桌面实现设定浏览器会话的服务端存活上限，见 surface-desktop.mts 的 browserSessionTimeoutS，ADR 0024 输入节）。
-  // 别的版本写出的 job 行连 scope 的形状都不保证，先取它会把「版本不同」变成一个 TypeError。不满足即按执行前失败的统一规则（ADR 0051 决策 4）发
-  // scope_done{status: error, errorType: precheck_failed}、不发 scope_started、不建会话、以 0 退出——零会话费用；core 据此合成 SKIPPED
-  // 明细并按 scope 级 error 判定。scopeId 尽力取（形状未知时记 unknown）。
-  const rejected = precheckJob(raw as Partial<Pick<Job, "schemaVersion" | "target" | "timeoutS">>, WORKER_TARGETS);
-  if (rejected !== null) {
-    log(`worker: precheck failed — ${rejected}`);
-    const rawScope = (raw as { scope?: { id?: unknown } } | null)?.scope;
-    const scopeId = rawScope && typeof rawScope === "object" && typeof rawScope.id === "string" && rawScope.id ? rawScope.id : "unknown";
-    await eventSink.emit(scopeErrorEvent(scopeId, undefined, { errorType: "precheck_failed", message: rejected }));
+  // 建会话前的自检（ADR 0049 决策 7；ADR 0024「worker 协议版本与 job 行的键」）是读 job 行的唯一入口：原始字节先读成 JSON 对象，再先核
+  // schemaVersion、后核 job 行的形态（必有键、取值、整数按字面量），最后用与能力自述同一份 WORKER_TARGETS 核对目标与 job 墙钟预算
+  // （worker 不据 timeoutS 计时、不自停；除这里的自检外，它只用于桌面实现设定浏览器会话的服务端存活上限，见 surface-desktop.mts 的
+  // browserSessionTimeoutS，ADR 0024 输入节）。别的版本写出的 job 行连 scope 的形状都不保证，所以主流程只读通过了自检的 job。不满足即按
+  // 执行前失败的统一规则（ADR 0051 决策 4）发 scope_done{status: error, errorType: precheck_failed}、不发 scope_started、不建会话、以 0
+  // 退出——零会话费用；core 据此合成 SKIPPED 明细并按 scope 级 error 判定。scopeId 读不出时记 unknown（与 Nova 侧同一兜底）。
+  const checked = precheckJob(line, WORKER_TARGETS);
+  if (checked instanceof Refusal) {
+    log(`worker: precheck failed — ${checked.message}`);
+    await eventSink.emit(scopeErrorEvent(checked.scopeId, undefined, { errorType: "precheck_failed", message: checked.message }));
     return 0;
   }
-  const job = raw as Job;
+  const job = checked as Job;  // 自检核过 scenarios 与 step 的形态，即本文件的 Scenario 与 Step
   // definition 完整性判据（ADR 0035「边界与不变量」；ADR 0051 决策 13）：隧道模式下额外请求头与会话预热地址成对下发——收到请求头却没有
   // 预热地址，是后端丢了要到达 worker 的字段（数据版本相同时，版本比对发现不了这种缺失，这里是 worker 一侧的最后一道），按执行前失败发
   // scope_done{precheck_failed}、不建会话、零会话费用；说明只陈述事实。

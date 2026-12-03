@@ -11,7 +11,7 @@ observedS 与 providerMinutes。停止信号到达时 Start 仍在途、等待�
 不 import core。下面的假 SDK 只覆盖 worker 自己的次序与配对逻辑；Start 与 Stop 在真实 AgentCore 上的返回时机不在 mock 之内，
 桌面真实执行核对见 tools/e2e_harness.py。
 
-文件末尾一例借同一套 main 级替身，核 job 的 assertionVotes 经 main 与真实的 step 派发交到 AI 断言这一步。
+文件末尾两例借同一套 main 级替身，核 job 的 assertionVotes（给出时，以及缺省时读作 1）经 main 与真实的 step 派发交到 AI 断言这一步。
 """
 from __future__ import annotations
 
@@ -298,7 +298,9 @@ def world(monkeypatch, tmp_path):
     w.sink = sink
     w.job = _job()
     monkeypatch.setattr(rs.signal, "signal", lambda s, h: None)
-    monkeypatch.setattr(rs.sys, "stdin", type("S", (), {"readline": staticmethod(lambda: w.job)})())
+    # job 走 stdin 的二进制流（JobSource 读 sys.stdin.buffer）；读的时刻才取 w.job，用例在调用 main 之前改它即可
+    monkeypatch.setattr(rs.sys, "stdin", type("S", (), {"buffer": type("B", (), {"readline": staticmethod(
+        lambda: w.job.encode("utf-8") + b"\n")})()})())
     monkeypatch.setattr(rs, "ensure_workflow_definition", lambda *a, **k: None)
     monkeypatch.setattr(rs, "Workflow", lambda **k: _Cm())
     monkeypatch.setattr(rs, "get_current_workflow", lambda: None)
@@ -622,10 +624,15 @@ def test_missing_run_id_fails_before_any_session_with_a_product_message(world, m
 
 
 def test_precheck_rejection_does_not_need_run_id(world, monkeypatch):
+    """目标不受支持的拒绝发生在读 RUN_ID 之前：job 行形态完整（android/web 带完整的设备请求），没有 RUN_ID 也只得到那一句拒绝。"""
     monkeypatch.delenv("RUN_ID", raising=False)
-    world.job = _job(target={"device": "android", "uiKind": "web"})
+    job = json.loads(_job(target={"device": "android", "uiKind": "web"}))
+    job["deviceRequest"] = {"provider": "aws-device-farm", "billingMethod": "METERED",
+                            "projectArn": "arn:aws:devicefarm:us-west-2:123456789012:project:p", "acquireTimeoutS": 600, "osVersion": "15"}
+    world.job = json.dumps(job)
     assert rs.main() == 0
     assert _types(world) == ["scope_done"] and world.sink.events[0]["errorType"] == "precheck_failed"
+    assert world.sink.events[0]["message"] == "这个 worker 不支持在 Android 网页上执行测试（它支持：桌面网页）。请改用支持该目标的引擎。"
 
 
 # ---- main 级：job 的 assertionVotes 传到 AI 断言这一步 ----
@@ -670,3 +677,30 @@ def test_job_assertion_votes_reach_the_ai_assertion_through_main(world, monkeypa
         {"type": "step_done", "scenarioId": sc_id, "stepIndex": 1, "status": "passed", "votes": {"yes": 2, "total": 3}},
     ]
     assert {"type": "scenario_done", "scenarioId": sc_id, "status": "passed"} in world.sink.events
+
+
+@pytest.mark.parametrize("votes", ["null", "absent"])
+def test_job_without_assertion_votes_reaches_the_ai_assertion_as_a_single_vote(world, monkeypatch, votes):
+    """assertionVotes 是可省键：缺省（为 null 或键不在）时 main 读作 1，Then 只投一票、step_done 的票数总数为 1，不在读它时抛错。"""
+    calls: list[str] = []
+
+    class _VotingNova(_Nova):
+        def act_get(self, instr, schema, timeout=None):
+            calls.append("act_get")
+            return _Answer(True)
+
+    monkeypatch.setattr(rs, "NovaAct", lambda **k: _VotingNova(world))
+    monkeypatch.setattr(rs, "_run_scenario", _REAL_RUN_SCENARIO)
+    monkeypatch.setenv("GHERKAI_NO_ARTIFACTS", "1")
+    job = json.loads(_job())
+    if votes == "null":
+        job["assertionVotes"] = None
+    else:
+        del job["assertionVotes"]
+    job["scenarios"][0]["steps"] = [{"index": 0, "keyword": "Then", "text": "设置页已打开"}]
+    world.job = json.dumps(job)
+    assert rs.main() == 0
+    assert calls == ["act_get"]
+    assert [e for e in world.sink.events if e["type"] == "step_done"] == [
+        {"type": "step_done", "scenarioId": f"{SCOPE_ID}:0", "stepIndex": 0, "status": "passed", "votes": {"yes": 1, "total": 1}},
+    ]

@@ -409,8 +409,7 @@ export class DeviceFarmSessionBlock implements DeviceFarmSessions {
   private readonly request: JobDeviceRequest;
 
   constructor(env: DevicePartsEnv, options: DeviceFarmSessionOptions = {}) {
-    if (env.job.deviceRequest === null) throw new Error("这个 job 是移动设备目标，却没有带获取设备的请求");
-    this.request = env.job.deviceRequest;
+    this.request = env.job.deviceRequest!;  // 设备目标的设备请求是完整的对象，由建会话前的自检保证（lib/precheck.mts）
     this.platform = env.job.target.device as Device;
     this.scopeId = env.job.scope.id;
     this.runId = options.runId ?? runIdFromEnv(env.processEnv);
@@ -424,9 +423,10 @@ export class DeviceFarmSessionBlock implements DeviceFarmSessions {
   // ---- DeviceFarmSessions ----
 
   async resolve(budget: AcquireBudget): Promise<Outcome<DeviceChoice>> {
-    const { deviceArn, osVersion } = this.request;
+    // deviceArn 与 osVersion 恰有其一、给出的那一项是非空字符串，由建会话前的自检保证（lib/precheck.mts）
+    const { deviceArn } = this.request;
     if (deviceArn) return { ok: true, value: { deviceArn, model: null, osVersion: null } };
-    if (!osVersion) throw new Error("这个 job 的设备请求既没有设备 ARN，也没有系统版本");
+    const osVersion = this.request.osVersion!;
     let pick = select(await this.listAllDevices(budget.signal), this.platform, osVersion);
     if (pick.matching.length === 0) {
       await this.timers.sleep(DEVICE_RELIST_DELAY_MS, budget.signal);

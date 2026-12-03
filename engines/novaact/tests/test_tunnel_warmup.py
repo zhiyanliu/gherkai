@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import io
 import json
 from contextlib import contextmanager
 from pathlib import Path
@@ -253,6 +254,11 @@ class _FakeNovaAct:
         return "nova-sess-fake"  # Nova Act 服务侧的 id，只给 SDK 产物目录；血缘用的是 BrowserClient 给的 "sess-fake"
 
 
+def _stdin(job: dict):
+    """main() 读 job 的 stdin 替身：JobSource 读 sys.stdin.buffer 的首行字节。"""
+    return type("S", (), {"buffer": io.BytesIO(json.dumps(job, ensure_ascii=False).encode("utf-8") + b"\n")})()
+
+
 @pytest.fixture
 def driven(monkeypatch, tmp_path):
     """main() 的 SDK 面全 fake：job 走 stdin（scenarios 空）、事件进内存 sink、会话与 cdp 的进出记进 trace。返回 (trace, sink, set_page)。"""
@@ -260,10 +266,9 @@ def driven(monkeypatch, tmp_path):
     sink = _Sink(trace)
     box: dict = {"page": _FakePage([200], [C.WARMUP_TITLES["ready"]])}
     monkeypatch.setattr(rs.signal, "signal", lambda s, h: None)
-    monkeypatch.setattr(rs.sys, "stdin", type("S", (), {"readline": staticmethod(
-        lambda: json.dumps({"schemaVersion": 2, "scope": {"id": "x", "name": "x"}, "scenarios": [],
-                            "target": {"device": "desktop", "uiKind": "web"}, "engine": "novaact", "assertionVotes": 1,
-                            "timeoutS": None, "deviceRequest": None}))})())
+    monkeypatch.setattr(rs.sys, "stdin", _stdin({"schemaVersion": 2, "scope": {"id": "x", "name": "x"}, "scenarios": [],
+                                                 "target": {"device": "desktop", "uiKind": "web"}, "engine": "novaact",
+                                                 "assertionVotes": 1, "timeoutS": None, "deviceRequest": None}))
     monkeypatch.setattr(rs, "ensure_workflow_definition", lambda *a, **k: None)
     monkeypatch.setattr(rs, "Workflow", lambda **k: _FakeCm())
     monkeypatch.setattr(rs, "get_current_workflow", lambda: None)
@@ -340,12 +345,12 @@ def test_warmup_navigation_failures_end_as_engine_error_with_exit_0(driven, monk
 def test_warmup_precedes_scope_started_and_scenarios(driven, monkeypatch):
     """次序：预热导航 → scope_started → scenario_started → 执行 → scenario_done → scope_done；预热只做一次，不按 scenario 重做。"""
     trace, sink, box = driven
-    monkeypatch.setattr(rs.sys, "stdin", type("S", (), {"readline": staticmethod(
-        lambda: json.dumps({"schemaVersion": 2, "scope": {"id": "x", "name": "x"},
-                            "scenarios": [{"id": "x:1", "name": "s", "steps": [{"index": 0, "keyword": "Given", "text": "a"}]},
-                                          {"id": "x:2", "name": "t", "steps": [{"index": 0, "keyword": "Given", "text": "b"}]}],
-                            "target": {"device": "desktop", "uiKind": "web"}, "engine": "novaact", "assertionVotes": 1,
-                            "timeoutS": None, "deviceRequest": None}))})())
+    monkeypatch.setattr(rs.sys, "stdin", _stdin({
+        "schemaVersion": 2, "scope": {"id": "x", "name": "x"},
+        "scenarios": [{"id": "x:1", "name": "s", "steps": [{"index": 0, "keyword": "Given", "text": "a"}]},
+                      {"id": "x:2", "name": "t", "steps": [{"index": 0, "keyword": "Given", "text": "b"}]}],
+        "target": {"device": "desktop", "uiKind": "web"}, "engine": "novaact", "assertionVotes": 1,
+        "timeoutS": None, "deviceRequest": None}))
 
     class _TracingPage(_FakePage):
         def goto(self, url, **kw):

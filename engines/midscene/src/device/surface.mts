@@ -129,9 +129,6 @@ export const HELPER_REJECTED_AGAIN_MESSAGE =
 /** 设备拒绝安装驱动辅助程序，剩余的等待时间不够再换一台。 */
 export const HELPER_REJECTED_NO_TIME_MESSAGE =
   "设备拒绝安装执行测试所需的驱动辅助程序，剩余的等待时间不够再换一台设备；请调大获取设备的等待时间后重试，或换一个机型";
-/** 应用目标的 job 没有带安装包的存储位置。 */
-export const APP_LOCATION_MISSING_MESSAGE =
-  "这个 job 没有带安装包的存储位置，无法安装被测应用；请用与 worker 同版本的命令行工具重新提交";
 /** 句柄种类与目标不符（selectHandler 不会给出，防御用）。 */
 export const HANDLER_KIND_MISMATCH_MESSAGE = "这一步的确定性实现只能在桌面浏览器上执行，不能在设备上执行";
 
@@ -438,8 +435,9 @@ export interface DeviceSurfaceOptions {
 
 // ---- 构造 ----
 
-/** 设备侧接缝的构造函数（导出名由 worker/surface.mts 的 DeviceSurfaceModule 固定）。只组装、不做 I/O；目标不是设备、缺设备
- *  请求、重规划上限的覆盖值非法或缺本次运行编号时同步抛出。 */
+/** 设备侧接缝的构造函数（导出名由 worker/surface.mts 的 DeviceSurfaceModule 固定）。只组装、不做 I/O；目标不是设备、重规划上限的
+ *  覆盖值非法或缺本次运行编号时同步抛出。job 已过建会话前的自检（lib/precheck.mts）：设备目标的设备请求是完整的对象，应用目标带
+ *  完整的应用条目，缺了在自检就以 precheck_failed 拒绝，到不了这里。 */
 export function createDeviceSurface(deps: SurfaceDeps, options: DeviceSurfaceOptions = {}): TargetSurface {
   const { job } = deps;
   const device = job.target.device;
@@ -447,7 +445,6 @@ export function createDeviceSurface(deps: SurfaceDeps, options: DeviceSurfaceOpt
   if (!(DEVICES as readonly string[]).includes(device) || !(UI_KINDS as readonly string[]).includes(uiKind)) {
     throw new Error(`这个 job 的测试目标不是移动设备（设备 ${JSON.stringify(device)}，界面类型 ${JSON.stringify(uiKind)}）`);
   }
-  if (job.deviceRequest === null) throw new Error("这个 job 是移动设备目标，却没有带获取设备的请求");
   const processEnv = options.env ?? process.env;
   const agentOpts = deviceAgentOpts(deps.agentOpts, processEnv);
   const now = options.now ?? Date.now;
@@ -656,10 +653,7 @@ class DeviceSurface<A extends DriverAdapter> implements TargetSurface {
     //    截止信号（见模块头「获取预算」）：信号先中止即停下，晚到的 404 / 403 不再改判为 precheck_failed。
     let appObject: { location: AppObjectLocation; region: string } | null = null;
     if (this.cfg.uiKind === "app") {
-      const app = this.deps.job.target.app;
-      if (!app || !app.bucket || !app.key || !app.appId) {
-        return { ok: false, termination: { errorType: "precheck_failed", message: APP_LOCATION_MISSING_MESSAGE } };
-      }
+      const app = this.deps.job.target.app!;  // 应用目标的应用条目五项齐全且非空，由建会话前的自检保证
       const location: AppObjectLocation = { bucket: app.bucket, key: app.key };
       const head = await awaitUnlessAborted(budget.signal, () => checkAppObject(this.parts.appStore, location, budget.signal));
       if (head === null) return this.appPreparationStopped();

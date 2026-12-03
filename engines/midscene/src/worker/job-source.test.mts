@@ -1,5 +1,5 @@
-// JobSource 单测（Midscene，ADR 0024「I/O 边缘可注入接口」）：subprocess 态读 stdin 到 EOF、切首行 JSON。
-// 此前内联在 run-scope main（JSON.parse((await readStdin()).split("\n")[0])），无测试覆盖。运行：node --import tsx --test。
+// JobSource 单测（Midscene，ADR 0024「I/O 边缘可注入接口」）：两个入口都交出 job 行的原始字节（首行、不含换行），解析在建会话前的
+// 自检（lib/precheck.mts）。subprocess 态读 stdin 到 EOF 再切首行。运行：node --import tsx --test。
 import { test } from "node:test";
 import assert from "node:assert";
 import { Readable } from "node:stream";
@@ -44,38 +44,38 @@ test("Python 到 TS 的往返（ADR 0048 决策 3）：golden 三种形态的键
   assert.deepEqual(jobs["desktop"].target, { device: "desktop", uiKind: "web" });
 });
 
-test("read parses first-line JSON from stdin", async () => {
-  const line = JSON.stringify({ scope: { id: "s:0", name: "S" }, engine: "midscene", scenarios: [], assertionVotes: 3 }) + "\n";
-  const job = await withStdin(line, () => JobSource.fromEnv().read());
-  assert.equal(job.scope.id, "s:0");
-  assert.equal(job.assertionVotes, 3);
+test("read 交出 stdin 首行的原始字节、不解析", async () => {
+  const line = JSON.stringify({ scope: { id: "s:0", name: "S" }, engine: "midscene", scenarios: [], assertionVotes: 3 });
+  const got = await withStdin(line + "\n", () => JobSource.fromEnv().read());
+  assert.equal(Buffer.from(got).toString("utf-8"), line);
 });
 
-test("read reads to EOF then takes only first line (尾随行不干扰)", async () => {
-  const stdin = JSON.stringify({ scope: { id: "s:0", name: "S" }, engine: "midscene", scenarios: [] }) + "\n后续噪声行不该被解析\n";
-  const job = await withStdin(stdin, () => JobSource.fromEnv().read());
-  assert.equal(job.scope.id, "s:0");  // 只解析首行
+test("read reads to EOF then takes only first line (尾随行不干扰)；没有结尾换行的整行照样交出，空 stdin 交出空字节", async () => {
+  const first = JSON.stringify({ scope: { id: "s:0", name: "S" }, engine: "midscene", scenarios: [] });
+  const got = await withStdin(first + "\n后续噪声行不该被解析\n", () => JobSource.fromEnv().read());
+  assert.equal(Buffer.from(got).toString("utf-8"), first);  // 只取首行
+  assert.equal(Buffer.from(await withStdin(first, () => JobSource.fromEnv().read())).toString("utf-8"), first);
+  assert.equal((await withStdin("", () => JobSource.fromEnv().read())).length, 0);  // 由自检按「不是 JSON 对象」拒绝
 });
 
-test("S3 态：JOB_S3_URI 注入 → read() = GetObject + 解析首行 JSON（注入 fake client，不连真 AWS）", async () => {
-  // S3 态（Fargate 化，ADR 0024）：mock S3 client send（对称 artifact-upload.test 惯例）；验 s3:// URI 解析 + 首行 JSON。
+test("S3 态：JOB_S3_URI 注入 → read() = GetObject 取首行字节（注入 fake client，不连真 AWS）", async () => {
+  // S3 态（Fargate 化，ADR 0024）：mock S3 client send（对称 artifact-upload.test 惯例）；验 s3:// URI 解析 + 首行字节。
   const saved = process.env.JOB_S3_URI;
   process.env.JOB_S3_URI = "s3://bkt/run-1/jobs/browse.json";
   const captured: any = {};
+  const first = JSON.stringify({ scope: { id: "browse", name: "B" }, engine: "midscene", scenarios: [], assertionVotes: 3 });
   const fakeClient = {
     send: async (cmd: any) => {
       captured.Bucket = cmd.input.Bucket;
       captured.Key = cmd.input.Key;
-      const line = JSON.stringify({ scope: { id: "browse", name: "B" }, engine: "midscene", scenarios: [], assertionVotes: 3 }) + "\n";
-      return { Body: { transformToString: async (_enc: string) => line } };
+      return { Body: { transformToByteArray: async () => new Uint8Array(Buffer.from(first + "\n", "utf-8")) } };
     },
   };
   try {
-    const job = await JobSource.fromEnv().read(fakeClient);
+    const got = await JobSource.fromEnv().read(fakeClient);
     assert.equal(captured.Bucket, "bkt");
     assert.equal(captured.Key, "run-1/jobs/browse.json");  // s3:// URI 解析正确
-    assert.equal(job.scope.id, "browse");
-    assert.equal(job.assertionVotes, 3);
+    assert.equal(Buffer.from(got).toString("utf-8"), first);
   } finally {
     if (saved === undefined) delete process.env.JOB_S3_URI; else process.env.JOB_S3_URI = saved;
   }
@@ -95,9 +95,9 @@ test("空串 JOB_S3_URI 当作未注入（|| undefined）→ 走 stdin、不误�
   const saved = process.env.JOB_S3_URI;
   process.env.JOB_S3_URI = "";
   try {
-    const line = JSON.stringify({ scope: { id: "s:0", name: "S" }, engine: "midscene", scenarios: [] }) + "\n";
-    const job = await withStdin(line, () => JobSource.fromEnv().read());
-    assert.equal(job.scope.id, "s:0");
+    const line = JSON.stringify({ scope: { id: "s:0", name: "S" }, engine: "midscene", scenarios: [] });
+    const got = await withStdin(line + "\n", () => JobSource.fromEnv().read());
+    assert.equal(Buffer.from(got).toString("utf-8"), line);
   } finally {
     if (saved === undefined) delete process.env.JOB_S3_URI; else process.env.JOB_S3_URI = saved;
   }

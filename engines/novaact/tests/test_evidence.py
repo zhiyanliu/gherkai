@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 from pathlib import Path
 
@@ -691,9 +692,9 @@ class _RaisingSink:
 def main_fakes(monkeypatch, logs_dir):
     """把 main() 的 SDK 面全 fake 掉（job 走 stdin、scenarios 空 → 只执行到收尾序列）。"""
     monkeypatch.setattr(rs.signal, "signal", lambda s, h: None)
-    monkeypatch.setattr(rs.sys, "stdin", type("S", (), {"readline": staticmethod(
-        lambda: json.dumps({"schemaVersion": 2, "scope": {"id": "x"}, "scenarios": [],
-                            "target": {"device": "desktop", "uiKind": "web"}}))})())  # 键集固定：协议版本与桌面目标都要带
+    job = {"schemaVersion": 2, "scope": {"id": "x", "name": "x"}, "engine": "novaact", "scenarios": [], "assertionVotes": 1,
+           "timeoutS": None, "target": {"device": "desktop", "uiKind": "web"}, "deviceRequest": None}  # job 行的必有键都要带
+    monkeypatch.setattr(rs.sys, "stdin", type("S", (), {"buffer": io.BytesIO(json.dumps(job).encode("utf-8") + b"\n")})())
     monkeypatch.setattr(rs, "ensure_workflow_definition", lambda *a, **k: None)
     monkeypatch.setattr(rs, "Workflow", lambda **k: _FakeCm())      # with wf: 用同一个上下文管理器形状
     monkeypatch.setattr(rs, "get_current_workflow", lambda: None)

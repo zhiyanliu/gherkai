@@ -3,11 +3,12 @@
 // 对称 Nova 的 lib/job_source.py（各语言各写、语义契约对称，ADR 0024）+ 对称本引擎 ArtifactUploader 结构骨架
 // （fromEnv 唯一读 env、退化态是同类实例、外部 client 惰性建）。
 //
-// read() 返回**已解析的 job 对象**（非流/句柄）——否则「从哪读」漏进 worker 主流程，S3/stdin 两态就无法对
-// 主流程呈现同一形态。read 为 async（stdin 聚合本就 async + S3 态的 GetObject 也 async）。
-// subprocess 态：读整个 stdin 到 EOF 再切首行 JSON（core 侧 job_to_line 写单行 + \n，ADR 0024）。
+// read() 返回 **job 行的原始字节**（首行、不含换行；core 侧 job_to_line 写单行 + \n，ADR 0024）。两态交出同一形态，「从哪读」
+// 不漏进 worker 主流程；解码、解析与形态核对都在建会话前的自检里（lib/precheck.mts），两个入口因此走同一条读法：JSON 解析会把
+// 2.0、2e0 与 2 解成同一个数，job 行里数字字面量的写法要在解析时取源文本判断（ADR 0024「worker 协议版本与 job 行的键」）。
+// read 为 async（stdin 聚合本就 async + S3 态的 GetObject 也 async）。subprocess 态：读整个 stdin 到 EOF 再切首行。
 //
-// 两态（ADR 0024）：subprocess 态读 stdin 首行 JSON；S3 态（JOB_S3_URI 指针 + GetObject，因 RunTask overrides
+// 两态（ADR 0024）：subprocess 态读 stdin 首行；S3 态（JOB_S3_URI 指针 + GetObject，因 RunTask overrides
 // 8192 上限塞不下含 feature 的 job）Fargate 化用。判据是有没有注入 JOB_S3_URI，非「是否 Fargate」（ADR 0016 红线）。
 // **无「回落调试」分支**：stdin 本就是手动直接运行的入口，subprocess 态即调试态。
 import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
@@ -18,22 +19,24 @@ import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
 /** 本 worker 的 worker 协议版本（ADR 0024「worker 协议版本与 job 行的键」）：一个数、两个方向各带——能力自述写进 schema_version、
  *  job 行核 schemaVersion；与 core 的 wire.WORKER_PROTOCOL_VERSION 同值，由 golden 钉住。 */
 export const WORKER_PROTOCOL_VERSION = 2;
-export interface JobApp { alias: string; bucket: string | null; key: string | null; sha256: string | null; appId: string }
+// 下面的形状是 job 行通过建会话前的自检（lib/precheck.mts）之后成立的形状：应用目标带应用条目、五项都非空；设备请求在设备目标上
+// 是对象、在桌面目标上是 null，deviceArn 与 osVersion 恰有其一（缺省的那一项可以是 null）。
+export interface JobApp { alias: string; bucket: string; key: string; sha256: string; appId: string }
 export interface JobTargetShape { device: string; uiKind: string; app?: JobApp }
 export interface JobDeviceRequest {
-  provider: string; deviceArn?: string; osVersion?: string; billingMethod: string; projectArn: string; acquireTimeoutS: number;
+  provider: string; deviceArn?: string | null; osVersion?: string | null; billingMethod: string; projectArn: string; acquireTimeoutS: number;
 }
 export interface Job {
   schemaVersion: number;        // 建会话前先核它（precheck.mts）：没有记下、不是整数或与 WORKER_PROTOCOL_VERSION 不同都拒绝，说明各是一句
   scope: { id: string; name: string };
   engine: string;
   scenarios: unknown[];
-  assertionVotes: number;
+  assertionVotes?: number | null;  // 可省键：缺省（键不在或为 null）读作 1，表示单次判定；给出时是 1 到 5 的整数（ADR 0024 输入节）
   timeoutS: number | null;      // job 墙钟预算（秒），只在两处读：建会话前与目标的 max_session_s 比较作自检（ADR 0051 决策 2），以及桌面实现据它设定浏览器会话的服务端存活上限（ADR 0024 泄漏兜底条）；worker 不据此计时、不自停；协议允许为 null（协议不升版），core 不再产出空值（ADR 0054 决策十）
   target: JobTargetShape;       // 桌面也写 desktop/web（ADR 0048 决策 3）
   deviceRequest: JobDeviceRequest | null;
 }
-/** TS 侧认得的字段清单（显式写出，不从类型推导——JobSource 只是 JSON.parse，「解析再序列化」证不了什么）。
+/** TS 侧认得的字段清单（显式写出，不从类型推导——job 行的解析只是 JSON.parse，「解析再序列化」证不了什么）。
  *  与上面的接口双向绑定：`satisfies` 保证清单里每个键都是接口的键，下面的类型断言保证接口的每个键都在清单里——任一侧漏一项，
  *  `npm run build` 的类型检查就失败；运行期由 job-source.test.mts 对照 golden。 */
 export const JOB_KEYS = {
@@ -62,19 +65,19 @@ export class JobSource {
     return new JobSource(process.env.JOB_S3_URI || undefined);
   }
 
-  // 读并解析一个 job（返回对象，非流）。subprocess 态：读 stdin 到 EOF、切首行 JSON。
-  // S3 态（Fargate 化）：JOB_S3_URI=s3://bucket/key → GetObject + 解析首行 JSON。不静默走 stdin（否则 Fargate
+  // 读一个 job 行（原始字节，不含换行）。subprocess 态：读 stdin 到 EOF、切首行。
+  // S3 态（Fargate 化）：JOB_S3_URI=s3://bucket/key → GetObject 取首行。不静默走 stdin（否则 Fargate
   // 无 stdin、会挂在 for await 上；判 uri 分流、fail-loud，对称 Nova）。
   // client 可注入（测试塞 fake、绕真 aws-sdk——对称 artifact-upload.test 的 mock 惯例）；不注入则生产内部 new。
-  async read(client?: { send: (cmd: any, opts?: any) => Promise<any> }): Promise<Job> {
+  async read(client?: { send: (cmd: any, opts?: any) => Promise<any> }): Promise<Uint8Array> {
     if (this.uri !== undefined) return JobSource.readS3(this.uri, client);
     const chunks: Buffer[] = [];
     for await (const c of process.stdin) chunks.push(c as Buffer);
-    return JSON.parse(Buffer.concat(chunks).toString("utf-8").split("\n")[0]);
+    return firstLine(Buffer.concat(chunks));
   }
 
-  // s3://bucket/key → GetObject → 首行 JSON。用已有 @aws-sdk/client-s3（对称 ArtifactUploader）。
-  private static async readS3(uri: string, client?: { send: (cmd: any, opts?: any) => Promise<any> }): Promise<Job> {
+  // s3://bucket/key → GetObject → 首行字节。用已有 @aws-sdk/client-s3（对称 ArtifactUploader）。
+  private static async readS3(uri: string, client?: { send: (cmd: any, opts?: any) => Promise<any> }): Promise<Uint8Array> {
     if (!uri.startsWith("s3://")) throw new Error(`JobSource: JOB_S3_URI 须为 s3:// URI，得到 ${uri}`);
     const rest = uri.slice("s3://".length);
     const slash = rest.indexOf("/");
@@ -89,7 +92,11 @@ export class JobSource {
     const s3 = client ?? new S3Client({ region: process.env.AWS_REGION, maxAttempts: 1 });
     const resp = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key }),
       { abortSignal: AbortSignal.timeout(10_000) });
-    const text = await resp.Body!.transformToString("utf-8");
-    return JSON.parse(text.split("\n")[0]);  // job 是单行 JSON（core job_to_line + \n）
+    return firstLine(await resp.Body!.transformToByteArray());  // job 是单行 JSON（core job_to_line + \n）
   }
+}
+
+function firstLine(data: Uint8Array): Uint8Array {
+  const end = data.indexOf(0x0a);
+  return end < 0 ? data : data.subarray(0, end);
 }

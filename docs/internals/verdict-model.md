@@ -81,7 +81,7 @@
 | `network_error` | `error` | 桌面目标上的两侧 worker：act 执行中的瞬时网络故障（**仅分类、不触发重试**，因为 act 不幂等）；core：worker 以网络专用退出码退出（判据见 §3c 图）。设备目标上没有这个出口：执行异常先认命令守卫挂上的归类（结果未知记 `engine_error`、会话丢失记 `session_lost`），获取期未带归类的异常也不进本类，设备 worker 也不会以网络专用退出码退出（ADR 0052 决策 6） |
 | `engine_error` | `error` | 默认类别：worker 其余未细分的异常；core 侧各条收场判据见 §3c 图 |
 | `navigation_error` | （`error`） | **协议中已声明、当前无生产者**：桌面目标上两引擎的导航失败按异常性质归入 `network_error` 或 `engine_error`；设备目标上的导航失败不进 `network_error`，默认归 `engine_error`，另有两类：经 DeepLink 打开地址做不到的情形（iOS 设备不支持经系统打开地址、Android 上命令报无法解析该地址、Android 地址含传不过的字符）归 `capability_unavailable`，会话中途丢失归 `session_lost` |
-| `precheck_failed` | `error` | worker（scope 级，经 `scope_done{status: error}`）：执行前判定这次执行无法开始、重试不会变（建会话前的自检不过：job 行结构版本不符、目标不受支持、墙钟预算超过会话上限；会话预热被拒，或后端未传递会话预热地址；设备目标另有零候选、应用缺失或启动即自退等情形，完整清单见 ADR 0051 决策 4） |
+| `precheck_failed` | `error` | worker（scope 级，经 `scope_done{status: error}`）：执行前判定这次执行无法开始、重试不会变（建会话前的自检不过：job 行不是 JSON 对象、worker 协议版本不同、没有记下或记下的不是整数、job 行的形态不合约定、目标不受支持、墙钟预算超过会话上限；会话预热被拒，或后端未传递会话预热地址；设备目标另有零候选、应用缺失或启动即自退等情形，完整清单见 ADR 0051 决策 4） |
 | `acquire_timeout` | `error` | worker（scope 级）：获取设备超过预算 |
 | `session_lost` | `error` | worker：会话在执行中途被外部停止或到期（在 step 中途发现时，当前 step 的 `step_done` 与随后的 `scope_done` 都带它；会话年龄在两条 scenario 之间到点，或此前有命令结果未知、下一条 scenario 前的存活探测查到会话已结束时，只由 `scope_done` 带出，后一种情形下结果未知的那一步记的是 `engine_error`）；会话在准备设备期间（等待就绪、能力探测、会话预热）就已结束时没有在途 step，只由 `scope_done` 带出 |
 | `capability_unavailable` | `error` | worker（step 级）：这一步需要的能力当前目标不提供、重试不会变 |

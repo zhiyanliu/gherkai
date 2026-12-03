@@ -47,6 +47,14 @@ registerLoaderHook(hookSpec, { parentURL: import.meta.url, data: { target } });
 // 属于安装损坏，交给 Node 对未捕获异常的缺省输出（同样非零退出），不写一条未经脱敏的 fatal 行。
 const { redactSecrets } = await import("./lib/redact.mjs");
 
+// 运行时的下限是 Node.js 22（package.json 的 engines，ADR 0037 决策 3），npm 对它只给警告，所以在进入任何入口之前按所需的功能核一次：
+// 建会话前的自检按 job 行里数字的原始写法判断整数，靠 JSON 解析把每个数的源文本交给 reviver 的第三个参数（lib/precheck.mts）。
+// 不提供它的运行时上，每个 job 都会被说成记下的协议版本不是整数，说明指向错的原因；这里说清缺的是什么并以 1 退出（同下面的启动失败）。
+if (JSON.parse("1", (_key: string, value: unknown, context?: { source?: string }) => context?.source ?? value) !== "1") {
+  process.stderr.write(redactSecrets(`这个 worker 需要 Node.js 22 或更新的版本，当前的 Node.js（${process.version}）在解析 JSON 时不提供数字的原始写法。`) + "\n");
+  process.exit(1);
+}
+
 // ③ 执行 worker 主流程。退出码统一由这里落地（run-scope.main 只返回码、不自己退——便于单测）。
 try {
   const { main } = await import("./worker/run-scope.mjs");

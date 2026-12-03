@@ -70,7 +70,7 @@ from gherkai_worker_novaact.lib.constants import (
 )
 from gherkai_worker_novaact.lib.redact import redact_secrets  # 凭据脱敏（ADR 0035 决策 5）：截断前先脱敏；本模块的两个 stderr 出口（log 与未捕获异常的钩子）写出前经它，上传器的出口在 lib/artifact_upload
 from gherkai_worker_novaact.lib.job_source import JobSource  # job 入口（同上）
-from gherkai_worker_novaact.lib.precheck import WORKER_PROTOCOL_VERSION, precheck_job  # worker 协议版本与建会话前的自检（ADR 0024、0049 决策 7）
+from gherkai_worker_novaact.lib.precheck import WORKER_PROTOCOL_VERSION, Refusal, precheck_job  # worker 协议版本与建会话前的自检（ADR 0024、0049 决策 7）
 from gherkai_worker_novaact.lib.artifact_upload import ArtifactUploader  # 产物 S3 上传（ADR 0029；无落点 env 时 no-op 报 file://）
 
 # 确定性 step 注册表（ADR 0022）+ 内建的 step 脚手架（同在本包内）。
@@ -1243,25 +1243,24 @@ def main() -> int:
     _start_parent_watchdog()  # 所属进程消失视同 SIGTERM（ADR 0024）：与信号处理器同一时点装上，读 job 期间的窗口同样覆盖
 
     # I/O 边缘可注入接口（ADR 0024）：job 入口 / 事件出口从内联收进 lib 组件，subprocess 态即读 stdin、写 EVENTS_FD。
-    job = JobSource.from_env().read()
+    line = JobSource.from_env().read()
     if _stop.is_set():
         log(f"worker: signal {_stop_signum} received before job start, cooperative stop")
         return 0  # 读 job 期间已收到停止信号（对齐 _run_session 顶的检查）：零事件、正常退出，core 判 error 不误归因
     sink = EventSink.from_env(log=log)  # main 级单例（对称 _uploader）；作参数注入 _run_scenario/_run_step。说明被截断时的原文经 log 写出
-    # 建会话前的自检（ADR 0049 决策 7；ADR 0024 协议版本）**先于读 job 行的任何别的键**：先核 schemaVersion（没有记下、不是整数或与
-    # 本 worker 的不同即拒绝），再用与能力自述同一份 WORKER_TARGETS 核对 Job 的目标与 job 墙钟预算（worker 不按 timeoutS 计时、不自停；
-    # 除这里的自检外，它只用来设定浏览器会话的存活上限，见 browser_session_timeout_s）。别的版本写出的 job 行连 scope / scenarios 的
-    # 形状都不保证，先取它们会把「版本不同」变成一个 KeyError。不满足即按执行前失败的统一规则（ADR 0051 决策 4）发
-    # scope_done{status: error, errorType: precheck_failed}、不发 scope_started、不建会话、以 0 退出——零会话费用；core 据此
-    # 合成 SKIPPED 明细并按 scope 级 error 判定。scopeId 尽力取（形状未知时记 unknown）。
-    rejected = precheck_job(job, WORKER_TARGETS)
-    if rejected is not None:
-        log(f"worker: precheck failed — {rejected}")
-        raw_scope = job.get("scope") if isinstance(job, dict) else None
-        raw_id = raw_scope.get("id") if isinstance(raw_scope, dict) else None
-        scope_id = raw_id if isinstance(raw_id, str) and raw_id else "unknown"  # 形状未知时记 unknown（与 Midscene 侧同一兜底）
-        sink.emit({"type": "scope_done", "scopeId": scope_id, "status": "error", "errorType": "precheck_failed", "message": rejected})
+    # 建会话前的自检（ADR 0049 决策 7；ADR 0024「worker 协议版本与 job 行的键」）是读 job 行的唯一入口：原始字节先读成 JSON 对象，
+    # 再先核 schemaVersion、后核 job 行的形态（必有键、取值、整数按字面量），最后用与能力自述同一份 WORKER_TARGETS 核对目标与 job
+    # 墙钟预算（worker 不按 timeoutS 计时、不自停；除这里的自检外，它只用来设定浏览器会话的存活上限，见 browser_session_timeout_s）。
+    # 别的版本写出的 job 行连 scope / scenarios 的形状都不保证，所以主流程只读通过了自检的 job。不满足即按执行前失败的统一规则
+    # （ADR 0051 决策 4）发 scope_done{status: error, errorType: precheck_failed}、不发 scope_started、不建会话、以 0 退出——零会话费用；
+    # core 据此合成 SKIPPED 明细并按 scope 级 error 判定。scopeId 读不出时记 unknown（与 Midscene 侧同一兜底）。
+    checked = precheck_job(line, WORKER_TARGETS)
+    if isinstance(checked, Refusal):
+        log(f"worker: precheck failed — {checked.message}")
+        sink.emit({"type": "scope_done", "scopeId": checked.scope_id, "status": "error", "errorType": "precheck_failed",
+                   "message": checked.message})
         return 0
+    job = checked
     scope = job["scope"]
     scenarios = job["scenarios"]
     # definition 完整性判据（ADR 0035「边界与不变量」；ADR 0051 决策 13）：隧道模式下额外请求头与会话预热地址成对下发——收到请求头却没有
@@ -1280,7 +1279,10 @@ def main() -> int:
     if not run_id:
         log(f"worker: {MISSING_RUN_ID_MESSAGE}")
         return 1
-    votes_n = int(job.get("assertionVotes", 1))  # AI 断言投票次数（ADR 0014/0024）；缺省 1
+    # AI 断言投票次数（ADR 0014/0024）：可省键，缺省（键不在或为 null）读作 1，表示单次判定；给出时是 1 到 5 的整数（自检已核）
+    votes_n = job.get("assertionVotes")
+    if votes_n is None:
+        votes_n = 1
     session_id = None  # AgentCore 浏览器会话 id（血缘，进 scope_started / scope_done；ADR 0051 决策 4 对 sessionId 的定义）
     nova_session_id = None  # Nova Act 服务侧的会话 id：只用于定位 SDK 落盘的 session_summary.json（路径按它拼）
     warmup_failure: _warmup.WarmupFailure | None = None  # 会话预热的归因（ADR 0051 决策 13）：非 None 即不发 scope_started、经 scope_done 传递
