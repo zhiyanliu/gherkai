@@ -18,14 +18,14 @@ FAKE_DETERMINISTIC_STEPS = [
 FAKE_MODEL_ID = {"novaact": "nova-act-v1.0", "midscene": "qwen.qwen3-vl-235b-a22b"}
 
 
-def fake_query_capabilities(engine: str, *, steps_dir=None, timeout_s: float = 60.0) -> dict:
+def fake_query_capabilities(engine: str, *, cli_version, steps_dir=None, timeout_s: float = 60.0) -> dict:
     """`compose.query_capabilities` 的替身：给出确定性的能力自述对象。定位链照真实的走（`resolve_worker_cmd`），只换掉「问 worker」
-    那一跳（理由见 `conftest.py` 模块头）。"""
+    那一跳（理由见 `conftest.py` 模块头）。cli_version 与真实现一样是必给的关键字参数：调用点漏传时替身同样报 TypeError。"""
     from gherkai_runtime import compose
 
     if engine not in FAKE_MIN_GRACE_S:
         raise ValueError(f"未知引擎 {engine!r}")  # 同 compose 定位链的引擎名校验
-    compose.resolve_worker_cmd(engine)  # 定位链照真走：miss → WorkerNotFoundError，同真查询的第一步
+    compose.resolve_worker_cmd(engine, version=cli_version)  # 定位链照真走：miss → WorkerNotFoundError，同真查询的第一步
     caps = {"schema_version": 2, "engine": engine, "min_grace_s": FAKE_MIN_GRACE_S[engine],
             "targets": [{"device": "desktop", "ui_kinds": ["web"]}],  # 顶层 targets 必有（ADR 0049 决策 2）
             "deterministic_steps": [dict(e) for e in FAKE_DETERMINISTIC_STEPS],

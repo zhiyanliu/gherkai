@@ -658,11 +658,22 @@ def _resolve_steps_dir_for_backend(args) -> str | int | None:
 
 
 # worker 自述（--capabilities）非零退出的两种成因，各消费点（run/submit 运行前检查、list-deterministic、doctor、plan）同一句：
-# 该入口会加载使用方 steps，非零退出既可能是那些文件加载失败，也可能是 worker 与 CLI 版本不一致（不认该入口、掉进
-# job 模式读到空 stdin 即退）；只转述 worker 的 stderr 时，后一种只剩一句与版本无关的 JSON 解析错、使用方不知升级哪一侧。
-# 只接在 WorkerSelfDescribeError 之后：自述取到了、不兼容（WorkerIncompatibleError）与取不到时，消息本身就是诊断、自带改法。
+# 该入口会加载使用方 steps，非零退出既可能是那些文件加载失败，也可能是这个 worker 不认能力自述这个入口（掉进 job 模式读到
+# 空 stdin 即退）；只转述 worker 的 stderr 时，后一种只剩一句与成因无关的 JSON 解析错。成因只陈述事实，不要求使用者对齐两边的
+# 发行版本、不说该升哪一边（ADR 0037 决策 7 总则 2、4）。
+# 只接在 WorkerSelfDescribeError 之后：自述取到了、不兼容（WorkerIncompatibleError）与取不到时，消息本身就是诊断。
 _SELF_DESCRIBE_CAUSES = ("（以 worker 自己的报错为准；若它只报了一句解析错误、没说原因，常见成因是 steps/ 目录里的"
-                         "文件加载失败，或 worker 与命令行工具版本不一致——两者须同版本安装）")
+                         "文件加载失败，或这个 worker 不认能力自述这个入口）")
+
+
+def _self_describe_failure(engine: str, error: Exception, *, outcome: str) -> str:
+    """问能力自述失败时给使用方的那一句，本机执行之前的各调用点（`run` / `submit` 的运行前检查与停止宽限、`plan`）同一种写法：
+    自述取到了而不兼容（WorkerIncompatibleError，含协议版本不同）时原样输出 compose 给的整句（ADR 0036 决策 4：各命令转述同一句），
+    不加前缀；其余失败前面点明是哪个引擎的自述失败、命令怎样结束（outcome，如「拒绝运行」），worker 非零退出时另接两种成因。"""
+    if isinstance(error, compose.WorkerIncompatibleError):
+        return str(error)
+    line = f"引擎 {engine} 的 worker 自述失败，{outcome}：{error}"
+    return f"{line}\n{_SELF_DESCRIBE_CAUSES}" if isinstance(error, compose.WorkerSelfDescribeError) else line
 
 
 def _preflight_worker_runtimes(jobs, steps_dir: str | None, *, require_session_warmup: bool = False) -> int | None:
@@ -681,25 +692,23 @@ def _preflight_worker_runtimes(jobs, steps_dir: str | None, *, require_session_w
     **只查本次用到的引擎**——另一个引擎没装不影响本次检查（dev 下 midscene 常态未装）。返回 2 或 None。
     云端后端不调用本函数：那个后端的 worker 在 Fargate 容器里运行，本机定位链无关。
     """
+    cli_version = _installed_version()
     for engine in sorted({j.engine for j in jobs}):
         try:
-            compose.resolve_worker_cmd(engine)
+            compose.resolve_worker_cmd(engine, version=cli_version)
         except compose.WorkerNotFoundError as e:
             _progress(f"引擎运行时缺失，拒绝运行：{e}")
             return 2
         try:
-            caps = compose.query_capabilities(engine, steps_dir=steps_dir)
-        except compose.WorkerSelfDescribeError as e:
-            # worker 起来了但非零退出：文案中性、点到两种成因（见 _SELF_DESCRIBE_CAUSES）
-            _progress(f"引擎 {engine} 的 worker 自述失败，拒绝运行：{e}\n{_SELF_DESCRIBE_CAUSES}")
-            return 2
+            caps = compose.query_capabilities(engine, cli_version=cli_version, steps_dir=steps_dir)
         except (ValueError, RuntimeError) as e:
-            # 自述不兼容（含版本不一致，消息以版本不一致那一句收尾）、取不到（超时 / 起不来 / 输出非 JSON）、
-            # NOVA_ACT_TIMEOUT_S 取值不合法：消息本身即诊断，三类失败在这里都以退出码 2 结束（ADR 0036「5.」末段）
-            _progress(f"引擎 {engine} 的 worker 自述失败，拒绝运行：{e}")
+            # worker 非零退出（文案中性、点到两种成因）、自述不兼容（含协议版本不同，原样输出那一句）、取不到（超时 / 起不来 /
+            # 输出非 JSON）、NOVA_ACT_TIMEOUT_S 取值不合法：都在这里以退出码 2 结束（ADR 0036「5.」末段），写法见 _self_describe_failure
+            _progress(_self_describe_failure(engine, e, outcome="拒绝运行"))
             return 2
         if require_session_warmup and caps.get(compose.SESSION_WARMUP_KEY) is not True:
-            _progress(f"引擎 {engine} 的 worker 不支持本机应用测试需要的会话预热（--expose-local）：请把 worker 与命令行工具装成同一个版本后重试。")
+            # 能力不满足，不是数据版本不合：给出改法，不提发行版本、不加固定话（ADR 0051 决策 13「能力与拒绝点」）
+            _progress(f"引擎 {engine} 的 worker 不支持本机应用测试需要的会话预热（--expose-local），没有执行。请换用支持它的引擎。")
             return 2
         # 执行前预检的两项目标检查（ADR 0048 决策 3、4）：目标不在该引擎声明的 targets 里、job 墙钟预算超过会话上限——都在建立任何会话之前拒绝，
         # 不产生费用；归类为用例契约违约（改法在用例或命令行上），以退出码 2 结束。
@@ -719,11 +728,14 @@ def _cmd_list_deterministic(args) -> int:
         return steps_dir
     try:
         # 清单即能力自述对象的 deterministic_steps 键（ADR 0036「5.」「加键不加入口」：worker 只有两个非 job 入口）
-        caps = compose.query_capabilities(args.engine, steps_dir=steps_dir)
+        caps = compose.query_capabilities(args.engine, cli_version=_installed_version(), steps_dir=steps_dir)
+    except compose.WorkerIncompatibleError as e:  # 自述不兼容（含协议版本不同）：与运行前检查同一句、原样输出（ADR 0036 决策 4）
+        _progress(str(e))
+        return 2
     except compose.WorkerSelfDescribeError as e:  # 与运行前检查同一口径（两种成因）
         _progress(f"list-deterministic 失败：{e}\n{_SELF_DESCRIBE_CAUSES}")
         return 2
-    except (ValueError, RuntimeError) as e:  # 定位链 miss（消息自带安装指引）、自述不兼容、其余取不到：消息本身即诊断
+    except (ValueError, RuntimeError) as e:  # 定位链 miss（消息自带安装指引）、其余取不到：消息本身即诊断
         _progress(f"list-deterministic 失败：{e}")
         return 2
     entries = caps["deterministic_steps"]
@@ -762,9 +774,10 @@ def _cmd_list_deterministic(args) -> int:
 def _probe_engines() -> list[dict]:
     """两引擎各走一遍定位链（ADR 0037 决策 3）→ 机读行：{engine, available, cmd, cwd, source, hint}。list-engines 与 doctor 共用。"""
     rows: list[dict] = []
+    cli_version = _installed_version()
     for name in sorted(_names.ENGINES):
         try:
-            wc = compose.resolve_worker_cmd(name)
+            wc = compose.resolve_worker_cmd(name, version=cli_version)
             rows.append({"engine": name, "available": True, "cmd": list(wc.cmd), "cwd": wc.cwd, "source": wc.source, "hint": None})
         except compose.WorkerNotFoundError as e:
             rows.append({"engine": name, "available": False, "cmd": None, "cwd": None, "source": None, "hint": str(e)})
@@ -815,30 +828,51 @@ def _cmd_doctor(args) -> int:
         else "未使用配置文件（按 --config、环境变量 GHERKAI_CONFIG、当前目录的 gherkai.toml 查找）", required=False)
 
     rows = _probe_engines()
-    for r in rows:
-        add("engines", r["engine"], r["available"],
-            (" ".join(r["cmd"]) + f"（{r['source']}）") if r["available"] else r["hint"], required=False)
-    any_engine = any(r["available"] for r in rows)
-    add("engines", "any", any_engine,
-        "至少一个引擎的 worker 可用" if any_engine
-        else "两个引擎的 worker 都没定位到：本机后端一个 job 也起不来（只提交云端后端的人可忽略本项）",
-        required=(args.backend != "cloud"))
-
     steps_dir, steps_err = _steps_dir_or_error(args)
-    # 对每个可用引擎执行**一次** worker 自述，同一份对象供两段：engines 段的模型行、steps 段的加载结果。
+    cli_version = _installed_version()
+    # 对每个定位到的引擎执行**一次** worker 自述，同一份对象供三处：engines 段的协议版本比对、模型行与目标行，steps 段的加载结果。
     # 先完成全部自述、再按段 add：文本视图的表格行按 add 的插入顺序排列（见下方渲染），模型行若紧邻自身的 load 行
     # 插入，会使 engines / steps 两段交错、分组难以阅读。
-    described: list[tuple[str, dict | None, str]] = []
+    asked: dict[str, "tuple[dict | None, Exception | None]"] = {}
     if not steps_err:
         for r in rows:
-            if not r["available"]:
-                continue
-            try:
-                described.append((r["engine"], compose.query_capabilities(r["engine"], steps_dir=steps_dir), ""))
-            except Exception as e:  # 自述失败（使用方 steps 加载失败 / 版本不一致 / 起不来）：原样转述，detail 要给「怎么办」——
-                # worker 非零退出时另点到两种成因；不兼容与取不到的消息自带改法
-                described.append((r["engine"], None, f"{e}{_SELF_DESCRIBE_CAUSES}"
-                                  if isinstance(e, compose.WorkerSelfDescribeError) else str(e)))
+            if r["available"]:
+                try:
+                    asked[r["engine"]] = (compose.query_capabilities(r["engine"], cli_version=cli_version, steps_dir=steps_dir), None)
+                except Exception as e:  # 自述失败（使用方 steps 加载失败 / 不兼容 / 起不来）：下面按类分到引擎行或加载行
+                    asked[r["engine"]] = (None, e)
+    # 引擎行：定位链的结果；定位到的再比自述报出的 worker 协议版本（ADR 0037 决策 7「各入口比什么」的 doctor 一段）：与本机的不同即
+    # 这个引擎不可用（可选项），说明只陈述两边的值，不加固定话（doctor 不因一行比不上而停下、照常往下查，ADR 0041 决策四）。没有读出
+    # 协议版本的（自述失败、读不出它、steps 目录有误而没有问）照定位链的结果给出，说明里交代没有比对；失败本身由 steps 段报。
+    usable: list[str] = []  # 定位到、协议版本没有比出不同的引擎：只有它们出模型、目标与加载各行
+    for r in rows:
+        engine = r["engine"]
+        if not r["available"]:
+            add("engines", engine, False, r["hint"], required=False)
+            continue
+        located = " ".join(r["cmd"]) + f"（{r['source']}）"
+        caps, error = asked.get(engine, (None, None))
+        if isinstance(error, compose.WorkerProtocolMismatchError):
+            add("engines", engine, False,
+                f"{located}；这个 worker 报出的 worker 协议版本是 {error.reported_protocol_version}，"
+                f"本机 {gherkai_release(cli_version, '是')} {error.cli_protocol_version}", required=False)
+            continue
+        compared = caps is not None or (isinstance(error, compose.WorkerIncompatibleError)
+                                        and error.reported_protocol_version is not None)
+        add("engines", engine, True, located if compared else f"{located}；没有读出它的 worker 协议版本，未比对", required=False)
+        usable.append(engine)
+    add("engines", "any", bool(usable),
+        "至少一个引擎的 worker 可用" if usable
+        else "两个引擎都没有可用的 worker（见上两行）：本机后端一个 job 也起不来（只提交云端后端的人可忽略本项）",
+        required=(args.backend != "cloud"))
+    described: list[tuple[str, dict | None, str]] = []
+    for engine in usable:
+        if engine not in asked:
+            continue
+        caps, error = asked[engine]
+        # 加载行的说明原样转述失败：worker 非零退出时另点到两种成因；不兼容与取不到的消息本身就是诊断
+        described.append((engine, caps, "" if error is None else f"{error}{_SELF_DESCRIBE_CAUSES}"
+                          if isinstance(error, compose.WorkerSelfDescribeError) else str(error)))
     # 模型行：worker 自报「它起 job 时实际会用哪个模型」，让 env 覆盖过的机器一眼可见（ADR 0004「模型版本选择
     # 策略」）。纯展示故 required=False；自述失败时**不出这一行**——模型未知就别拿占位符冒充事实（失败本身已由
     # steps.load 那行报）。
@@ -846,7 +880,7 @@ def _cmd_doctor(args) -> int:
         if caps is not None:
             add("engines", f"model.{engine}", True, f"模型 {caps['model_id']}（本机 worker 自报）", required=False)
     # 目标行（ADR 0049 决策 6）：该引擎 worker 支持的测试目标，带会话上限的目标附分钟数；纯展示、不展示 requires、
-    # 不支持设备不算失败；与模型行同源于同一次自述，自述失败时同样不出这一行（自述缺 targets 按版本不一致由契约校验拒绝）。
+    # 不支持设备不算失败；与模型行同源于同一次自述，自述失败时同样不出这一行（自述缺 targets 由契约校验按不合约定拒绝）。
     for engine, caps, _err in described:
         if caps is not None:
             add("engines", f"targets.{engine}", True,
@@ -1093,9 +1127,10 @@ def _doctor_worker_grace(target, add, revisions: dict) -> None:
     → 收尾被 SIGKILL 截断、会话靠 AgentCore 会话 TTL 兜底），故按**可选能力缺失**口径报（`-`、required=False），
     不是必修失败：它不挡任何一次正常的批量运行，只是把「这台后端的宽限够不够最坏情形」变成看得见的一行。
     比对面两侧各有前置：**只比已解析到 revision 的引擎**（没解析到的，上面 worker.<engine> 行已报）；
-    **本机没定位到该引擎 worker 就跳过**（下限是 worker 自报的，没 worker 就问不出来——只用云端后端的提交者不必为
-    这一行装运行时，同 engines.any 在云端后端降为可选的判据）。一个引擎都没比到时整行记未查（没有解析到镜像的引擎，或解析到的
-    引擎本机都没有 worker）；只要有一个引擎完成了比对、或探测本身出错，就按已做的部分给结果，跳过的引擎写进说明（ADR 0041 决策四）。
+    **本机没定位到该引擎 worker、或它的 worker 协议版本与本机不同就跳过**（下限是 worker 自报的，没 worker 就问不出来，协议版本
+    不同的自述不按本版本解读——只用云端后端的提交者不必为这一行装运行时，同 engines.any 在云端后端降为可选的判据）。一个引擎都
+    没比到时整行记未查（没有解析到镜像的引擎，或解析到的引擎本机都没有可用的 worker）；只要有一个引擎完成了比对、或探测本身
+    出错，就按已做的部分给结果，跳过的引擎写进说明（ADR 0041 决策四）。
     文案不能只给「抬高」一条路：`stopTimeout` 的部署缺省就是 Fargate 平台硬顶（deploy_aws 的 DEFAULT_STOP_TIMEOUT_S
     取的就是 FARGATE_STOP_TIMEOUT_MAX_S），Nova 自报下限恒大于它 → 部署正常的后端上这一行对 Nova **恒为 `-`**；cli 不依赖
     deploy_aws，这一行也不按平台上限挑出其中一支，故文案分「未顶满可抬 / 顶满即接受」两支，别让部署方追一个 ADR 0032 已记录接受的残余。
@@ -1110,9 +1145,11 @@ def _doctor_worker_grace(target, add, revisions: dict) -> None:
     ok_all = True
     for eng, revision_arn in sorted(revisions.items()):
         try:
-            need = compose.engine_min_grace(eng)
-        except compose.WorkerNotFoundError:
-            skipped.append(eng)  # 本机没装该引擎 worker：取不到它需要的收尾宽限，跳过（不是故障）
+            need = compose.engine_min_grace(eng, cli_version=_installed_version())
+        except (compose.WorkerNotFoundError, compose.WorkerProtocolMismatchError):
+            # 本机没装该引擎 worker，或装的 worker 协议版本与本机不同（engines 段那一行已报，它自报的值不按本版本解读）：
+            # 取不到它需要的收尾宽限，跳过（不是故障）
+            skipped.append(eng)
             continue
         except Exception as e:
             ok_all = False
@@ -1147,10 +1184,10 @@ def _doctor_worker_grace(target, add, revisions: dict) -> None:
             )
     if len(skipped) == len(revisions):  # 解析到的引擎本机都没有 worker：一项比对都没做
         add("backend", "worker.grace", True,
-            f"未查：本机没有 {'/'.join(skipped)} 的 worker，无从取得所需的收尾宽限（只提交、不在本机运行不需要它）", skipped=True)
+            f"未查：本机没有 {'/'.join(skipped)} 可用的 worker，无从取得所需的收尾宽限（只提交、不在本机运行不需要它）", skipped=True)
         return
     if skipped:
-        details.append(f"本机没有 {'/'.join(skipped)} 的 worker，跳过（只提交、不在本机运行不需要它）")
+        details.append(f"本机没有 {'/'.join(skipped)} 可用的 worker，跳过（只提交、不在本机运行不需要它）")
     add("backend", "worker.grace", ok_all, "；".join(details), required=False)
 
 
@@ -1374,21 +1411,18 @@ def _plan_capabilities(jobs, steps_dir: str | None) -> "dict[str, dict | compose
     同一道闸门——匹配查询的输入不带版本号，旧 worker 的回答形状可能完全合法，只有先核自述才看得出不兼容。
     返回 {引擎: 自述对象，或取不到时的 WorkerUnavailableError}：这一结果在本次 plan 内复用（目标拒绝、标注的目标交集都用它，
     取不到也不再重问），故自述取到时每引擎至多 spawn 两次（自述一次、匹配查询一次）。以下情形打诊断、返回退出码 2，
-    都不发匹配查询：worker 非零退出（使用方 steps 加载失败，或旧 worker 不认该入口）、自述与命令行工具不兼容（含版本
-    不一致，转述 compose 给的那一句）、`NOVA_ACT_TIMEOUT_S` 取值不合法——plan 不比 `run` 宽。只有取不到（定位不到
-    worker、起不来、超时、输出不是合法 JSON）降级：那是环境问题，只让该引擎的目标不核对，匹配查询照发。
+    都不发匹配查询：worker 非零退出（使用方 steps 加载失败，或这个 worker 不认能力自述这个入口）、自述与命令行工具不兼容
+    （读不出协议版本、协议版本不同、其余部分不合约定，都原样输出 compose 给的那一句）、`NOVA_ACT_TIMEOUT_S` 取值不合法——plan 不比
+    `run` 宽。只有取不到（定位不到 worker、起不来、超时、输出不是合法 JSON）降级：那是环境问题，只让该引擎的目标不核对，匹配查询照发。
     """
     out: dict = {}
     for engine in sorted({j.engine for j in jobs}):
         try:
-            out[engine] = compose.query_capabilities(engine, steps_dir=steps_dir)
+            out[engine] = compose.query_capabilities(engine, cli_version=_installed_version(), steps_dir=steps_dir)
         except compose.WorkerUnavailableError as e:
             out[engine] = e
-        except compose.WorkerSelfDescribeError as e:
-            _progress(f"引擎 {engine} 的 worker 自述失败，plan 拒绝出结果：{e}\n{_SELF_DESCRIBE_CAUSES}")
-            return 2
-        except (ValueError, RuntimeError) as e:  # 自述不兼容（WorkerIncompatibleError）与 NOVA_ACT_TIMEOUT_S 取值不合法：消息本身即诊断
-            _progress(f"引擎 {engine} 的 worker 自述失败，plan 拒绝出结果：{e}")
+        except (ValueError, RuntimeError) as e:  # 非零退出、自述不兼容与 NOVA_ACT_TIMEOUT_S 取值不合法，写法见 _self_describe_failure
+            _progress(_self_describe_failure(engine, e, outcome="plan 拒绝出结果"))
             return 2
     return out
 
@@ -1405,8 +1439,8 @@ def _probe_deterministic_dispatch(jobs, steps_dir: str | None,
     按引擎 best-effort：某引擎的匹配查询取不到结果（WorkerUnavailableError）只让该引擎的 job 无标注（stderr 警告），
     不影响其他引擎与 plan 本体——**含定位链 miss**（该引擎运行时没装，ADR 0037 决策 3 明确 plan 保持本降级、不像
     run/submit 那样以退出码 2 结束）。其余失败原样抛出、由 `_cmd_plan` 以退出码 2 结束：典型是 worker 起来了但非零退出
-    （WorkerSelfDescribeError：使用方 steps 加载失败，或旧 worker 不认新的查询输入形态）——降级成无标注等于静默把定制
-    step 换成 AI（ADR 0037 决策 4）。
+    （WorkerSelfDescribeError：使用方 steps 加载失败，或 worker 拒绝了查询的输入、stderr 里陈述输入与它的形态不合；协议版本
+    此前已在能力自述那一步核过）——降级成无标注等于静默把定制 step 换成 AI（ADR 0037 决策 4）。
     steps_dir 透传给 worker 查询入口，使标注反映使用方定制 step（ADR 0037 决策 4）。
     """
     by_engine: dict[str, list[tuple[tuple, dict, object]]] = {}
@@ -1418,7 +1452,8 @@ def _probe_deterministic_dispatch(jobs, steps_dir: str | None,
     ok_any = False
     for engine, items in by_engine.items():
         try:
-            probes = compose.match_deterministic(engine, [it for _, it, _t in items], steps_dir=steps_dir)
+            probes = compose.match_deterministic(engine, [it for _, it, _t in items], cli_version=_installed_version(),
+                                                 steps_dir=steps_dir)
         except compose.WorkerUnavailableError as e:
             _progress(f"（标注降级）引擎 {engine} 的确定性命中查询失败，该引擎 step 无派发标注：{e}")
             continue
@@ -1825,9 +1860,9 @@ def _local_submit_grace(jobs) -> "float | int":
     grace = 0.0
     for engine in sorted({j.engine for j in jobs}):
         try:
-            grace = max(grace, compose.engine_min_grace(engine))
-        except (ValueError, RuntimeError) as e:  # 版本不一致的 worker 不认该入口 / 起不来 / 输出不合契约
-            _progress(f"引擎 {engine} 的 worker 自述失败，拒绝提交：{e}")
+            grace = max(grace, compose.engine_min_grace(engine, cli_version=_installed_version()))
+        except (ValueError, RuntimeError) as e:  # 不认该入口 / 起不来 / 不兼容：写法与运行前检查相同（_self_describe_failure）
+            _progress(_self_describe_failure(engine, e, outcome="拒绝提交"))
             return 2
     return grace
 
@@ -1882,9 +1917,10 @@ def _cmd_plan(args) -> int:
     try:
         dispatch = _probe_deterministic_dispatch(jobs, steps_dir, capabilities)
     except compose.WorkerSelfDescribeError as e:
-        # 不降级（ADR 0036 决策 4）：成因可能是使用方 steps 加载失败，也可能是 worker 与 CLI 版本不一致（旧 worker
-        # 不认新的 match 查询输入形态），两种都不能降级成「无标注」——那等于把定制 step 悄悄换成 AI。成因提示与其它入口同一句。
-        _progress(f"向引擎 worker 查询确定性 step 失败，plan 拒绝出结果（否则标注静默缺失，即定制 step 被悄悄换成 AI）：{e}\n{_SELF_DESCRIBE_CAUSES}")
+        # 不降级（ADR 0036 决策 4）：成因可能是使用方 steps 加载失败，也可能是 worker 拒绝了查询的输入（它的 stderr 里那一句陈述
+        # 输入与它的形态不合），都不能降级成「无标注」——那等于把定制 step 悄悄换成 AI。能力自述此前已通过（协议版本相同、steps 已加载），
+        # 所以不接自述失败的成因提示（那是能力自述这个入口的两种成因），只原样转述 worker 的报错。
+        _progress(f"向引擎 worker 查询确定性 step 失败，plan 拒绝出结果（否则标注静默缺失，即定制 step 被悄悄换成 AI）：{e}")
         return 2
     except (ValueError, RuntimeError) as e:  # 取不到之外的其余失败同样不降级（只有取不到是环境问题）
         _progress(f"向引擎 worker 查询确定性 step 失败，plan 拒绝出结果：{e}")
@@ -4184,7 +4220,8 @@ def _advance_submitted(inp: "handoff.AdvancerInput", *, report_fd: int, input_fd
             # 本进程对 SIGINT 取缺省处置、收到即结束，建 run 的那一次调用里没有解释器层面的中断（ADR 0054 决策三）
             run_store.create_run(meta, initial_run_state(meta, started_at=compose.now_iso()))
             created = True
-            advancer = detached.assemble_local_run(meta, str(report_root), region=inp.region, profile=inp.profile)
+            advancer = detached.assemble_local_run(meta, str(report_root), region=inp.region, profile=inp.profile,
+                                                   cli_version=_installed_version())
             log_fd = handoff.open_log(report_root / meta.run_id / "reconcile.log")
         # 建事件库失败抛 sqlite3.OperationalError，它不是 OSError；锁不可用是 OSError 的子类，另两种建 run 的拒绝不是
         except (OSError, sqlite3.Error, run_dir.RunDirRejected, run_dir.StagingContended) as e:
@@ -4294,9 +4331,9 @@ def _cmd_run(args) -> int:
         try:
             # 正常路径上运行前检查已带 steps 目录问过一次 → 这里命中进程内缓存（下限与 step 无关，见
             # compose.engine_min_grace）；缓存没命中就是真去问，故 fail-loud 的兜底照留。
-            min_grace = max(min_grace, compose.engine_min_grace(_engine))
-        except (ValueError, RuntimeError) as e:  # 版本不一致的 worker 不认该入口 / 起不来 / 输出不合契约
-            _progress(f"引擎 {_engine} 的 worker 自述失败，拒绝运行：{e}")
+            min_grace = max(min_grace, compose.engine_min_grace(_engine, cli_version=_installed_version()))
+        except (ValueError, RuntimeError) as e:  # 不认该入口 / 起不来 / 不兼容：写法与运行前检查相同（_self_describe_failure）
+            _progress(_self_describe_failure(_engine, e, outcome="拒绝运行"))
             return 2
     import math as _math
     if args.grace is not None and (not _math.isfinite(args.grace) or args.grace <= 0 or args.grace < min_grace):
@@ -4464,6 +4501,7 @@ def _run_after_tunnel(args, tunneled, *, steps_dir, report_root, times, grace: f
         # 本 run 的 id（ADR 0024「run_id + scope_id 注入 worker」条）：经 env RUN_ID 注给 worker，编码会话名的 run 段；
         # 与是否生成报告无关，--no-report 下照传
         run_id=run_id,
+        cli_version=_installed_version(),  # 定位链第四级按命令行工具自己的发行版本取 worker 包（ADR 0037 决策 3）
         worker_log=worker_log_fh,  # --quiet 时的 worker 日志落点；None 表示 stderr 透传（默认）
     )
     resolver = compose.make_resolver(engines)

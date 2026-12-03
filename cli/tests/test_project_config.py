@@ -49,7 +49,7 @@ def _plan_json(argv: list[str], capsys) -> dict:
     return json.loads(capsys.readouterr().out)
 
 
-def _android_caps(engine, *, steps_dir=None, timeout_s=60.0):
+def _android_caps(engine, *, cli_version, steps_dir=None, timeout_s=60.0):
     return {"schema_version": 2, "engine": engine, "min_grace_s": 150.0, "deterministic_steps": [], "model_id": "m",
             "targets": [{"device": "desktop", "ui_kinds": ["web"]}, {"device": "android", "ui_kinds": ["web", "app"], "max_session_s": 8000.0}]}
 
@@ -984,7 +984,7 @@ def test_invalid_grace_or_failed_engine_self_description_is_rejected_before_any_
     assert m.main(["run", str(feat), "--no-report", "--grace", "0"]) == 2
     assert "--grace" in capsys.readouterr().err and s3.uploads == [] and sts_calls == []
 
-    def self_description_fails(engine):
+    def self_description_fails(engine, *, cli_version):
         raise RuntimeError("worker 没有在时限内答出能力自述")
 
     monkeypatch.setattr(compose, "engine_min_grace", self_description_fails)

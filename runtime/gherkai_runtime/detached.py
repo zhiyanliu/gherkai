@@ -137,7 +137,7 @@ class SubprocessLauncher:
         # settle-runs 整条命令（`_pump`，ADR 0054 决策八「管它的进程退出而 run 未结束的出口」）
         self._run_id = run_id
         self._report_dir = report_dir
-        # engine→grace 下限，**必传**（组合根传 compose.engine_min_grace；测试传显式 fake）：timeout stop 用它当协作停
+        # engine→grace 下限，**必传**（`assemble_local_run` 传经 compose.engine_min_grace 取值的函数；测试传显式 fake）：timeout stop 用它当协作停
         # 宽限（grace 小于引擎自报的收尾下限时，worker 可能在释放会话或保存产物之前被强制终止，ADR 0024 grace 硬约束——
         # 超时停止也不豁免）。不留缺省：任何回落值都必然低于引擎下限（如 Nova 150s），漏注入宁可在构造期抛 TypeError，
         # 别让超时停止静默变成强制终止、丢掉会话清理（同 run_reconcile_loop 的 clock 立场）。
@@ -308,12 +308,14 @@ class LocalAdvancer(NamedTuple):
     report_store: ReportStore
 
 
-def assemble_local_run(meta: RunMeta, report_dir: str, *, region: str | None, profile: str | None) -> LocalAdvancer:
+def assemble_local_run(meta: RunMeta, report_dir: str, *, region: str | None, profile: str | None,
+                       cli_version: str | None) -> LocalAdvancer:
     """按这份运行定义装配本机推进一个 run 所需的各部分（ADR 0034）：事件库、RunStore、启动器、判定存储与报告存储。
 
     调用方是本机后台推进进程：用自己生成的那份运行定义，在建 run 之后、回报 `submit` 之前调用（装配失败时 `submit` 还没有输出
     「已提交」，ADR 0035 决策 3「本机 `submit`」）。请求头、预热地址、step 目录与 run 标识都取自传入的运行定义，本函数不从别处取它们。
     report_dir 是解析之后的绝对路径（提交进程交来的）：启动器的日志据它与 run 标识给出照抄的 settle-runs 命令。
+    cli_version 是命令行工具自己的发行版本（取不到为 None），交给定位链第四级与停止宽限的查询（`compose.query_capabilities`）。
 
     返回的 `run_store` 不带锁的持有者，不能建 run（ADR 0030 决定四「持锁的描述符交给注入的持有者」条）：后台推进进程在调用它之前已用
     `compose.build_local_stores` 带着 `compose.process_lock_holder()` 建好 run，生命期锁由那一次交出的持有者持到进程退出。推进期间的写都
@@ -349,10 +351,12 @@ def assemble_local_run(meta: RunMeta, report_dir: str, *, region: str | None, pr
         # 本 run 的 id（ADR 0024「run_id + scope_id 注入 worker」条）：经 env RUN_ID 注给 worker，编码会话名的 run 段
         # （ADR 0051 决策 3、4）；取被推进的这个 run，宿主 shell 里的同名值由 build_engines 清掉
         run_id=run_id,
+        cli_version=cli_version,
     )
     resolver = compose.make_resolver(engines)
-    launcher = SubprocessLauncher(resolver, log, min_grace_fn=compose.engine_min_grace, clock=compose.now, run_id=run_id,
-                                  report_dir=root)
+    launcher = SubprocessLauncher(resolver, log,
+                                  min_grace_fn=lambda engine: compose.engine_min_grace(engine, cli_version=cli_version),
+                                  clock=compose.now, run_id=run_id, report_dir=root)
     # ResultStore + ReportStore（判定明细与报告，落点与 RunStore 同 <report_dir>/<run_id>/，对齐同步 run 路径）。判定存储走
     # compose.local_result_store：本机推进器用的判定存储只有这一个装配入口，保存失败的退避重试与前台 run 相同（ADR 0030 决定三
     # 「保存明细失败」条）

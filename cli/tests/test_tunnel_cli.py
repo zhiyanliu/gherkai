@@ -233,7 +233,7 @@ def test_run_wires_session_warmup_url_into_local_engines(tmp_path, monkeypatch, 
 
     def spy_build(**kwargs):
         box["kwargs"] = kwargs
-        return real_build(run_id=kwargs["run_id"])
+        return real_build(run_id=kwargs["run_id"], cli_version=kwargs["cli_version"])
 
     monkeypatch.setattr(m.compose, "build_engines", spy_build)
     monkeypatch.setattr(m, "schedule", _fake_schedule(box))
@@ -635,13 +635,17 @@ def test_run_json_masks_tunnel_credentials_but_run_meta_keeps_them(tmp_path, mon
 
 def test_expose_local_rejects_worker_without_session_warmup_before_starting_tunnel(tmp_path, monkeypatch, capsys,
                                                                                    tunnel_service):
-    """本机后端 --expose-local：worker 自述不声明会话预热支持 → 退出码 2，且隧道没有起（拒绝点在起隧道之前，ADR 0051 决策 13）。"""
+    """本机后端 --expose-local：worker 自述不声明会话预热支持 → 退出码 2，且隧道没有起（拒绝点在起隧道之前，ADR 0051 决策 13）。
+    能力不满足不是数据版本不合：说明点名引擎、说没有执行并给出改法，不提发行版本、不加固定话（0051 决策 13「能力与拒绝点」）。"""
     real = compose.query_capabilities
     monkeypatch.setattr(compose, "query_capabilities",
                         lambda engine, **kw: {k: v for k, v in real(engine, **kw).items() if k != compose.SESSION_WARMUP_KEY})
     rc = m.main(["run", str(_write_feature(tmp_path)), "--no-report", "--expose-local", ORIGIN])
     assert rc == 2
-    assert "会话预热" in capsys.readouterr().err and tunnel_service.starts == []
+    err = capsys.readouterr().err
+    assert err.splitlines()[-1] == ("引擎 novaact 的 worker 不支持本机应用测试需要的会话预热（--expose-local），没有执行。"
+                                    "请换用支持它的引擎。")
+    assert "同一个版本" not in err and tunnel_service.starts == []
 
 
 # ---- plan 与入口校验（ADR 0035 决策 2）----

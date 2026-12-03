@@ -398,7 +398,7 @@ def test_plan_shows_device_target_and_session_count_when_engine_supports_it(tmp_
     feat = tmp_path / "dev.feature"
     feat.write_text("@device:android\nFeature: F\n  Scenario: a\n    When \"做事\"\n", encoding="utf-8")
 
-    def caps_with_android(engine, *, steps_dir=None, timeout_s=60.0):
+    def caps_with_android(engine, *, cli_version, steps_dir=None, timeout_s=60.0):
         return {"schema_version": 2, "engine": engine, "min_grace_s": 150.0, "deterministic_steps": [], "model_id": "m",
                 "targets": [{"device": "desktop", "ui_kinds": ["web"]}, {"device": "android", "ui_kinds": ["web", "app"], "max_session_s": 8000.0}]}
 
@@ -474,7 +474,7 @@ def test_plan_target_check_degrades_when_capabilities_unavailable(tmp_path, monk
     feat = tmp_path / "dev.feature"
     feat.write_text("@device:android\nFeature: F\n  Scenario: a\n    When \"做事\"\n", encoding="utf-8")
 
-    def unavailable(engine, *, steps_dir=None, timeout_s=60.0):
+    def unavailable(engine, *, cli_version, steps_dir=None, timeout_s=60.0):
         raise compose.WorkerUnavailableError(engine, "自述超时")
 
     def no_match(engine, *a, **k):
@@ -513,30 +513,60 @@ def _fake_old_worker(tmp_path: Path, monkeypatch, *, engine: str, schema_version
 
 
 def test_plan_checks_protocol_version_before_match_query(tmp_path, monkeypatch, capsys):
-    """ADR 0036 决策 4「匹配查询的前置」：新命令行工具配协议版本为 1 的旧 Midscene worker，plan 先取能力自述、核到版本不一致即以
-    退出码 2 结束并转述版本不一致那一句，不发匹配查询（旧 worker 对匹配查询的回答形状完全合法，先发就会被当作全部走 AI）。"""
+    """ADR 0036 决策 4「匹配查询的前置」：新命令行工具配协议版本为 1 的旧 Midscene worker，plan 先取能力自述、核到协议版本不同即以
+    退出码 2 结束并原样输出协议版本不同那一句（不加「自述失败」之类的前缀，与 run 等命令同一句），不发匹配查询（旧 worker 对匹配
+    查询的回答形状完全合法，先发就会被当作全部走 AI）。"""
     feat = tmp_path / "t.feature"
     feat.write_text('@engine:midscene\nFeature: t\n  Scenario: s\n    Given "https://example.com/"\n', encoding="utf-8")
     log = _fake_old_worker(tmp_path, monkeypatch, engine="midscene", schema_version=1)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
     assert m.main(["plan", str(feat)]) == 2
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "plan 拒绝出结果" in captured.err and "能力自述格式版本是 1，这个命令行工具认的是 2" in captured.err
-    assert "命令行工具与 worker 的版本不一致，请把两者装成同一版本。" in captured.err
-    assert "标注降级" not in captured.err and "以 worker 自己的报错为准" not in captured.err  # 不是降级、也不是 worker 自己的报错
+    import os
+    import shlex
+
+    cmd = " ".join(shlex.split(os.environ["GHERKAI_WORKER_MIDSCENE_CMD"]))
+    assert captured.err.strip() == (f"引擎 midscene 的 worker（{cmd}）报出的 worker 协议版本是 1，本机 gherkai 1.5.0 是 "
+                                    f"{compose.WORKER_PROTOCOL_VERSION}，没有用它执行。数据版本相同的两方才能一起使用。")
     assert log.read_text(encoding="utf-8").split() == ["--capabilities"]  # 匹配查询没有发出
 
 
+@pytest.mark.parametrize("schema_part", ["", "'schema_version': None, ", "'schema_version': '2', "])
+def test_plan_exits_2_without_match_query_when_protocol_version_unreadable(tmp_path, monkeypatch, capsys, schema_part):
+    """自述里的 schema_version 缺席或不是整数：读不出协议版本，是自述不合约定、不是取不到 worker——plan 不降级，以退出码 2 结束、不发
+    匹配查询，说明是「读不出它的 worker 协议版本」那一句，不加固定话（ADR 0036 决策 4，0048 决策 4 的降级只对取不到）。"""
+    import shlex
+    import sys
+
+    feat = tmp_path / "t.feature"
+    feat.write_text('@engine:midscene\nFeature: t\n  Scenario: s\n    Given "https://example.com/"\n', encoding="utf-8")
+    log = tmp_path / "calls.log"
+    script = tmp_path / "w.py"
+    script.write_text("import json, sys\nopen(sys.argv[1], 'a').write(sys.argv[2] + '\\n')\n"
+                      "print(json.dumps({" + schema_part + "'engine': 'midscene', 'targets': [{'device': 'desktop', 'ui_kinds': ['web']}],"
+                      " 'min_grace_s': 31, 'deterministic_steps': [], 'model_id': 'm'}))\n", encoding="utf-8")
+    monkeypatch.setenv("GHERKAI_WORKER_MIDSCENE_CMD", f"{shlex.quote(sys.executable)} {shlex.quote(str(script))} {shlex.quote(str(log))}")
+    monkeypatch.setattr(compose, "query_capabilities", _REAL_QUERY_CAPABILITIES)
+    assert m.main(["plan", str(feat)]) == 2
+    captured = capsys.readouterr()
+    why = "缺席" if not schema_part else "不是整数"
+    assert captured.err.strip() == f"引擎 midscene 的 worker 的能力自述里的 schema_version {why}，读不出它的 worker 协议版本。没有用它执行。"
+    assert captured.out == "" and log.read_text(encoding="utf-8").split() == ["--capabilities"]
+
+
 @pytest.mark.parametrize("failure", [
-    compose.WorkerIncompatibleError("novaact", "引擎 novaact 自述的模型 id 不是非空字符串（''）：命令行工具与 worker 的版本不一致，请把两者装成同一版本。"),
-    compose.WorkerIncompatibleError("novaact", "要问的是引擎 novaact 的 worker，回答的却自称 'midscene'——这个引擎的 worker 路径指错了？（检查 GHERKAI_WORKER_*_CMD）"),
+    compose.WorkerIncompatibleError("novaact", "引擎 novaact 的 worker 的能力自述不合 worker 协议版本 2 的约定：model_id（所用的模型）不是非空字符串。没有用它执行。",
+                                    reported_protocol_version=2),
+    compose.WorkerIncompatibleError("novaact", "要问的是引擎 novaact 的 worker，回答的却自称 'midscene'——这个引擎的 worker 路径指错了？（检查 GHERKAI_WORKER_*_CMD）",
+                                    reported_protocol_version=2),
     ValueError("环境变量 NOVA_ACT_TIMEOUT_S 须是正整数秒（单个 AI 操作的时间上界），当前值：'120s'。改成整数秒（如 120），或删掉它使用默认值 120。"),
     compose.WorkerSelfDescribeError("novaact", 2, "demo.py：SyntaxError", "能力自述"),
 ])
 def test_plan_exits_2_without_match_query_when_capabilities_incompatible_or_misconfigured(tmp_path, monkeypatch, capsys, failure):
     """自述取到了但不兼容（身份位或载荷键不合契约）、NOVA_ACT_TIMEOUT_S 取值不合法、worker 自述非零退出（使用方 steps 加载失败）：
-    plan 与 run 同样以退出码 2 结束、转述该项诊断，不降级、不发匹配查询（ADR 0036 决策 4：plan 不比 run 宽）；成因提示只接在
-    worker 非零退出之后，其余几项的消息出自命令行工具自己、本身即诊断。"""
+    plan 与 run 同样以退出码 2 结束、转述该项诊断，不降级、不发匹配查询（ADR 0036 决策 4：plan 不比 run 宽）；不兼容的那一句原样输出、
+    不加前缀，其余两项前面点明 plan 拒绝出结果；成因提示只接在 worker 非零退出之后。"""
     def broken(engine, **kw):
         raise failure
 
@@ -547,7 +577,11 @@ def test_plan_exits_2_without_match_query_when_capabilities_incompatible_or_misc
     monkeypatch.setattr(m.compose, "match_deterministic", forbidden)
     assert m.main(["plan", str(_det_feature(tmp_path))]) == 2
     err = capsys.readouterr().err
-    assert "plan 拒绝出结果" in err and str(failure) in err and "降级" not in err
+    assert str(failure) in err and "降级" not in err
+    if isinstance(failure, compose.WorkerIncompatibleError):
+        assert err.strip() == str(failure)
+    else:
+        assert "plan 拒绝出结果" in err
     assert ("以 worker 自己的报错为准" in err) is isinstance(failure, compose.WorkerSelfDescribeError)
 
 
@@ -565,7 +599,7 @@ def test_plan_asks_capabilities_before_match_once_per_engine(tmp_path, monkeypat
     monkeypatch.setattr(m.compose, "query_capabilities",
                         lambda engine, **kw: calls.append(("capabilities", engine)) or stubbed(engine, **kw))
     monkeypatch.setattr(m.compose, "match_deterministic",
-                        lambda engine, items, steps_dir=None: calls.append(("match", engine)) or [None for _ in items])
+                        lambda engine, items, *, cli_version, steps_dir=None: calls.append(("match", engine)) or [None for _ in items])
     assert m.main(["plan", str(feat)]) == 0
     assert sorted(calls[:2]) == [("capabilities", "midscene"), ("capabilities", "novaact")]
     assert sorted(calls[2:]) == [("match", "midscene"), ("match", "novaact")]
@@ -745,7 +779,7 @@ def test_local_run_asks_each_engine_for_capabilities_once(tmp_path, monkeypatch,
 
 
 def test_run_engine_self_describe_failure_refuses_to_run(tmp_path, monkeypatch, capsys):
-    """取不到引擎自报的下限（版本不一致的 worker 不认该入口 / 起不来 / 输出不合契约）→ **以退出码 2 结束、绝不回落猜的下限**
+    """取不到引擎自报的下限（worker 不认能力自述这个入口 / 起不来 / 自述不兼容）→ **以退出码 2 结束、绝不回落猜的下限**
     （ADR 0024「引擎自报下限」fail-loud；回落就是 grace 默默不够、收尾被强杀）。文案与自述失败同一口径。"""
     box = {}
     monkeypatch.setattr(m, "schedule", _capturing_schedule(Status.PASSED, box))
@@ -785,6 +819,33 @@ def test_run_writes_deadline_from_the_resolved_grace_even_with_no_report(tmp_pat
     assert _deadline_offset_s(box["run_meta"]) == 900 + 300 + 2 * grace + 10
 
 
+def test_local_submit_and_run_hand_their_own_release_to_the_worker_lookups(tmp_path, monkeypatch, inline_children, advanced):
+    """命令行工具自己的发行版本由调用点传入（ADR 0037 决策 7 开头一段，不缺省成 runtime 包的版本）：前台 run 交给装配引擎的定位链，
+    本机 submit 的后台推进进程交给它的装配（定位链第四级与停止宽限的查询），运行前检查的能力自述查询同样收到它。run 的宽限循环与
+    本机 submit 的宽限在正常流程里命中缓存、不去问 worker，缓存没命中时才用到这个版本，所以这里核的是它们交出的参数。"""
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.3")
+    asked: list = []
+    real_query = m.compose.query_capabilities
+    monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, **kw: asked.append(kw["cli_version"]) or real_query(engine, **kw))
+    graced: list = []
+    real_grace = m.compose.engine_min_grace
+    monkeypatch.setattr(m.compose, "engine_min_grace", lambda engine, **kw: graced.append(kw["cli_version"]) or real_grace(engine, **kw))
+    built: dict = {}
+    real_build = m.compose.build_engines
+    monkeypatch.setattr(m.compose, "build_engines", lambda **kw: built.update(kw) or real_build(**kw))
+    monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
+    assert m.main(["run", str(_write_feature(tmp_path)), "--no-report"]) == 0
+    assert built["cli_version"] == "1.5.3" and asked and set(asked) == {"1.5.3"}
+    assert graced == ["1.5.3"]  # run 的宽限循环
+    assembled: list = []
+    real_assemble = detached.assemble_local_run
+    monkeypatch.setattr(detached, "assemble_local_run", lambda *a, **kw: assembled.append(kw) or real_assemble(*a, **kw))
+    assert m.main(["submit", str(_write_feature(tmp_path)), "--report-dir", str(tmp_path / "reports")]) == 0
+    inline_children.settle()
+    assert [kw["cli_version"] for kw in assembled] == ["1.5.3"]
+    assert graced == ["1.5.3"] * 2  # 本机 submit 的宽限（推进本身被替换，启动器不去问）
+
+
 def test_local_submit_deadline_takes_the_largest_engine_grace(tmp_path, monkeypatch, inline_children, advanced):
     """本机 submit 没有 run 级的停止宽限：期限取这个 run 用到的各引擎自报宽限里最大的一个，每个 job 都按它算尾段。宽限由提交进程算好
     交给后台推进进程，写进它生成的运行定义，推进用的也是这一份。"""
@@ -811,14 +872,36 @@ def test_local_submit_exits_2_when_engine_grace_cannot_be_read(tmp_path, monkeyp
     forked = []
     monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: forked.append(cmd))
 
-    def boom(engine):
+    def boom(engine, *, cli_version):
         raise RuntimeError("worker 起不来")
 
     monkeypatch.setattr(m.compose, "engine_min_grace", boom)
     reports = tmp_path / "reports"
     assert m.main(["submit", str(_write_feature(tmp_path)), "--report-dir", str(reports)]) == 2
     assert forked == [] and not reports.exists()
-    assert "worker 自述失败，拒绝提交" in capsys.readouterr().err
+    assert "引擎 novaact 的 worker 自述失败，拒绝提交：worker 起不来" in capsys.readouterr().err
+
+
+def test_grace_lookup_outputs_the_protocol_mismatch_sentence_as_is(tmp_path, monkeypatch, capsys):
+    """停止宽限下限的查询在缓存没命中时真去问 worker，问到的协议版本不同：run 的宽限循环与本机 submit 的宽限都以退出码 2 结束，原样输出
+    那一句、不加「worker 自述失败」的前缀，与运行前检查同一句（ADR 0036 决策 4：各命令转述同一句）。"""
+    import subprocess
+
+    failure = _mismatch("novaact")
+
+    def mismatch(engine, *, cli_version):
+        raise failure
+
+    monkeypatch.setattr(m.compose, "engine_min_grace", mismatch)
+    monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("协议版本不同时不应起 job"))
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("协议版本不同时不应起后台推进进程"))
+    reports = tmp_path / "reports"
+    for argv in (["run", str(_write_feature(tmp_path)), "--no-report"],
+                 ["submit", str(_write_feature(tmp_path)), "--report-dir", str(reports)]):
+        assert m.main(argv) == 2, argv
+        err = capsys.readouterr().err
+        assert err.splitlines()[-1] == str(failure) and "自述失败" not in err, argv
+    assert not reports.exists()
 
 
 # ---- #8 畸形 feature → 友好诊断、以退出码 2 结束、无 traceback ----
@@ -1775,7 +1858,7 @@ def test_run_wires_artifact_dirs_to_build_engines(tmp_path, monkeypatch, capsys)
 
     def spy_build(**kwargs):
         box["kwargs"] = kwargs
-        return real_build(run_id=kwargs["run_id"])  # 只转发必给的 run id、不带落点：拿真 engines（cmd 正确），落点断言看 box
+        return real_build(run_id=kwargs["run_id"], cli_version=kwargs["cli_version"])  # 只转发必给的 run id、不带落点：拿真 engines（cmd 正确），落点断言看 box
 
     monkeypatch.setattr(m.compose, "build_engines", spy_build)
     monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
@@ -1803,7 +1886,7 @@ def test_no_report_disables_artifacts_instead_of_tempdir(tmp_path, monkeypatch):
 
     def spy_build(**kwargs):
         box.update(kwargs)
-        return real_build(run_id=kwargs["run_id"])
+        return real_build(run_id=kwargs["run_id"], cli_version=kwargs["cli_version"])
 
     monkeypatch.setattr(m.compose, "build_engines", spy_build)
     monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
@@ -1820,7 +1903,7 @@ def test_report_run_passes_absolute_artifact_dirs_and_no_flag(tmp_path, monkeypa
 
     def spy_build(**kwargs):
         box.update(kwargs)
-        return real_build(run_id=kwargs["run_id"])
+        return real_build(run_id=kwargs["run_id"], cli_version=kwargs["cli_version"])
 
     monkeypatch.setattr(m.compose, "build_engines", spy_build)
     monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
@@ -1927,7 +2010,7 @@ def test_list_deterministic_text_and_json(monkeypatch, capsys):
                {"pattern": "^all$", "description": "三个关键字都声明", "example": "Then all", "keywords": ["Given", "When", "Then"]}]
     calls = []
     monkeypatch.setattr(m.compose, "query_capabilities",
-                        lambda engine, *, steps_dir=None, timeout_s=60.0: calls.append(engine) or
+                        lambda engine, *, cli_version, steps_dir=None, timeout_s=60.0: calls.append(engine) or
                         {"schema_version": 2, "engine": engine, "min_grace_s": 150.0, "model_id": "qwen.qwen3-vl-235b-a22b",
                          "targets": [{"device": "desktop", "ui_kinds": ["web"]}], "deterministic_steps": entries})
     assert m.main(["list-deterministic", "--engine", "midscene"]) == 0
@@ -1954,7 +2037,7 @@ def test_list_deterministic_targets_column_intersection_and_unsupported_note(mon
                    {"device": "ios", "ui_kinds": ["app"]}]},
                {"pattern": "b", "description": "只有设备", "example": "Then b", "targets": [{"device": "ios", "ui_kinds": ["web"], "requires": ["foo"]}]}]
     monkeypatch.setattr(m.compose, "query_capabilities",
-                        lambda engine, *, steps_dir=None, timeout_s=60.0: {
+                        lambda engine, *, cli_version, steps_dir=None, timeout_s=60.0: {
                             "schema_version": 2, "engine": engine, "min_grace_s": 31.0, "model_id": "m",
                             "targets": [{"device": "desktop", "ui_kinds": ["web"]}, {"device": "android", "ui_kinds": ["web"], "max_session_s": 8880}],
                             "deterministic_steps": entries})
@@ -1972,7 +2055,7 @@ def test_list_deterministic_targets_column_intersection_and_unsupported_note(mon
 
 
 def test_list_deterministic_worker_failure_exits_2(monkeypatch, capsys):
-    def boom(engine, *, steps_dir=None, timeout_s=60.0):
+    def boom(engine, *, cli_version, steps_dir=None, timeout_s=60.0):
         raise RuntimeError("worker 自述失败（退出码 1）：...")
 
     monkeypatch.setattr(m.compose, "query_capabilities", boom)
@@ -1990,7 +2073,7 @@ def _det_feature(tmp_path):
 
 def test_plan_annotates_deterministic_hits(tmp_path, monkeypatch, capsys):
     """plan 标注：worker 自述命中 → 行尾「← 确定性:」；AI step 不标（噪声控制）。"""
-    def fake_match(engine, items, steps_dir=None):
+    def fake_match(engine, items, *, cli_version, steps_dir=None):
         assert all(set(it) == {"keyword", "text"} for it in items), items  # 探针每项带关键字与裸文本（ADR 0036 / 0050 决策 1）
         return [({"pattern": "p", "description": "URL 断言"} if "页面地址" in it["text"] else None) for it in items]
 
@@ -2004,7 +2087,7 @@ def test_plan_annotates_deterministic_hits(tmp_path, monkeypatch, capsys):
 def test_plan_conflict_annotated_and_warned(tmp_path, monkeypatch, capsys):
     """冲突预检（实际运行将 error 的注册表配置错）：行内 ⚠ 标注 + stderr 警告；plan 本体仍 0。"""
     monkeypatch.setattr(m.compose, "match_deterministic",
-                        lambda engine, items, steps_dir=None: [{"conflict": ["p1", "p2"]} for _ in items])
+                        lambda engine, items, *, cli_version, steps_dir=None: [{"conflict": ["p1", "p2"]} for _ in items])
     assert m.main(["plan", str(_det_feature(tmp_path))]) == 0
     captured = capsys.readouterr()
     assert "⚠ 命中多条确定性模式" in captured.out
@@ -2016,7 +2099,7 @@ def test_plan_keyword_mismatch_annotated_and_warned(tmp_path, monkeypatch, capsy
     f = tmp_path / "kw.feature"
     f.write_text('Feature: k\n  Scenario: s\n    Given "https://x"\n    Then "https://x"\n', encoding="utf-8")
 
-    def fake_match(engine, items, steps_dir=None):
+    def fake_match(engine, items, *, cli_version, steps_dir=None):
         return [({"pattern": "nav", "description": "内建导航"} if it["keyword"] != "Then"
                  else {"keyword_mismatch": "nav", "keywords": ["Given", "When"]}) for it in items]
 
@@ -2033,7 +2116,7 @@ def test_plan_keyword_mismatch_annotated_and_warned(tmp_path, monkeypatch, capsy
 
 def test_plan_annotation_degrades_gracefully(tmp_path, monkeypatch, capsys):
     """标注 best-effort：引擎环境未装、查询取不到结果 → 无标注 + stderr 警告，plan 核心输出不受影响。"""
-    def boom(engine, items, steps_dir=None):
+    def boom(engine, items, *, cli_version, steps_dir=None):
         raise compose.WorkerUnavailableError(engine, "worker 起不来")
 
     monkeypatch.setattr(m.compose, "match_deterministic", boom)
@@ -2045,7 +2128,7 @@ def test_plan_annotation_degrades_gracefully(tmp_path, monkeypatch, capsys):
 
 def test_plan_json_carries_deterministic_field(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(m.compose, "match_deterministic",
-                        lambda engine, items, steps_dir=None: [({"pattern": "p", "description": "d"}
+                        lambda engine, items, *, cli_version, steps_dir=None: [({"pattern": "p", "description": "d"}
                                                                 if "页面地址" in it["text"] else None) for it in items])
     assert m.main(["plan", str(_det_feature(tmp_path)), "--json"]) == 0
     doc = json.loads(capsys.readouterr().out)
@@ -2182,7 +2265,7 @@ def test_submit_local_exits_2_when_worker_runtime_missing(tmp_path, monkeypatch,
 
 def test_list_deterministic_worker_not_found_exits_2(monkeypatch, capsys):
     # list-deterministic 的分叉：以退出码 2 结束、消息带安装指引（自述查不了就是查不了，无降级余地）
-    def boom(engine, *, steps_dir=None, timeout_s=60.0):
+    def boom(engine, *, cli_version, steps_dir=None, timeout_s=60.0):
         raise _miss(engine)
 
     monkeypatch.setattr(m.compose, "query_capabilities", boom)
@@ -2193,7 +2276,7 @@ def test_list_deterministic_worker_not_found_exits_2(monkeypatch, capsys):
 def test_plan_degrades_when_worker_runtime_missing(tmp_path, monkeypatch, capsys):
     """plan 的分叉与 run/submit **相反**（ADR 0037 决策 3 明示 + ADR 0036 决策 4）：保持 best-effort 降级——
     只丢该引擎的派发标注 + stderr 警告，plan 本体照出、以退出码 0 结束（feature 作者没装引擎运行时也该能预检写法）。"""
-    def boom(engine, items, steps_dir=None):
+    def boom(engine, items, *, cli_version, steps_dir=None):
         raise _miss("midscene")
 
     monkeypatch.setattr(m.compose, "match_deterministic", boom)
@@ -2329,9 +2412,9 @@ def test_plan_and_list_deterministic_pass_steps_dir_to_worker(tmp_path, monkeypa
     monkeypatch.chdir(tmp_path)
     seen = {}
     monkeypatch.setattr(m.compose, "match_deterministic",
-                        lambda engine, texts, steps_dir=None: seen.update(match=steps_dir) or [None] * len(texts))
+                        lambda engine, texts, *, cli_version, steps_dir=None: seen.update(match=steps_dir) or [None] * len(texts))
     monkeypatch.setattr(m.compose, "query_capabilities",
-                        lambda engine, *, steps_dir=None, timeout_s=60.0: seen.update(query=steps_dir) or
+                        lambda engine, *, cli_version, steps_dir=None, timeout_s=60.0: seen.update(query=steps_dir) or
                         {"schema_version": 2, "engine": engine, "min_grace_s": 150.0, "deterministic_steps": [], "model_id": "nova-act-v1.0",
                          "targets": [{"device": "desktop", "ui_kinds": ["web"]}]})
     assert m.main(["plan", str(_det_feature(tmp_path))]) == 0
@@ -2346,7 +2429,7 @@ def _steps_dir_with_file(tmp_path: Path) -> Path:
     return d
 
 
-def _fake_worker_cmd(engine: str, **kw):
+def _fake_worker_cmd(engine: str, *, version):
     return compose.WorkerCmd(cmd=["python", "-m", "x"], cwd=None, source="test")
 
 
@@ -2356,24 +2439,25 @@ def test_plan_exits_2_when_user_steps_fail_to_load(tmp_path, monkeypatch, capsys
     feat.write_text('Feature: t\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
     steps = _steps_dir_with_file(tmp_path)
 
-    def boom(engine, texts, *, steps_dir=None, timeout_s=60.0):
+    def boom(engine, texts, *, cli_version, steps_dir=None, timeout_s=60.0):
         raise compose.WorkerSelfDescribeError(engine, 2, "demo.py：SyntaxError", "确定性命中查询")
 
     monkeypatch.setattr(compose, "match_deterministic", boom)
     rc = m.main(["plan", str(feat), "--steps-dir", str(steps)])
     assert rc == 2
     err = capsys.readouterr().err
-    assert "plan 拒绝出结果" in err and "版本不一致" in err  # 不降级；成因提示（steps 加载失败或版本不一致）与其它入口同一句
+    # 不降级、原样转述 worker 的报错；能力自述此前已通过，不接自述入口的成因提示
+    assert "plan 拒绝出结果" in err and "demo.py：SyntaxError" in err and "以 worker 自己的报错为准" not in err
 
 
 def test_plan_exits_2_and_relays_worker_sentence_when_match_input_rejected(tmp_path, monkeypatch, capsys):
-    """worker 拒绝 match 查询的输入形状（命令行工具与 worker 版本不一致，ADR 0036 决策 4）→ plan 以退出码 2 结束并转述 worker 的那一句，
-    不降级成「无标注」；worker 的这次非零退出与 steps 加载失败同属 WorkerSelfDescribeError，CLI 不另设分支。"""
+    """worker 拒绝 match 查询的输入形状（ADR 0036 决策 4）→ plan 以退出码 2 结束并转述 worker 的那一句，不降级成「无标注」；worker 的
+    这次非零退出与 steps 加载失败同属 WorkerSelfDescribeError，CLI 不另设分支。"""
     feat = tmp_path / "t.feature"
     feat.write_text('Feature: t\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
-    sentence = "收到的确定性 step 查询不是这个 worker 认的格式：命令行工具与 worker 的版本不一致，请把两者装成同一版本。"
+    sentence = "匹配查询的输入不合这个 worker 的 worker 协议版本 2 的形态，没有回答。"
 
-    def rejected(engine, items, *, steps_dir=None, timeout_s=60.0):
+    def rejected(engine, items, *, cli_version, steps_dir=None, timeout_s=60.0):
         raise compose.WorkerSelfDescribeError(engine, 2, f"worker: {sentence}\n", "确定性 step 查询")
 
     monkeypatch.setattr(compose, "match_deterministic", rejected)
@@ -2387,7 +2471,7 @@ def test_plan_degrades_when_worker_missing(tmp_path, monkeypatch, capsys):
     feat = tmp_path / "t.feature"
     feat.write_text('Feature: t\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
 
-    def missing(engine, texts, *, steps_dir=None, timeout_s=60.0):
+    def missing(engine, texts, *, cli_version, steps_dir=None, timeout_s=60.0):
         raise compose.WorkerNotFoundError(engine, "装法：…")
 
     monkeypatch.setattr(compose, "match_deterministic", missing)
@@ -2399,14 +2483,14 @@ def test_plan_degrades_when_worker_missing(tmp_path, monkeypatch, capsys):
 def test_run_and_submit_exit_2_before_spawn_when_user_steps_fail(tmp_path, monkeypatch, capsys):
     """run / submit：运行前先问一次能力自述，worker 非零退出 → 起任何 job 之前以退出码 2 结束（不进 job 级 error）。
 
-    **文案中性**：该入口现在会加载使用方 steps，非零退出既可能是那些文件加载失败、也可能是这个引擎的 worker
-    与命令行工具版本不一致（不认该入口）——两种成因都得点到，别把用户往单一方向带。"""
+    **文案中性**：该入口现在会加载使用方 steps，非零退出既可能是那些文件加载失败、也可能是这个引擎的 worker 不认能力自述这个入口——
+    两种成因都得点到，别把用户往单一方向带；成因只陈述事实，不要求把两边装成同一个发行版本（ADR 0037 决策 7 总则 2）。"""
     feat = tmp_path / "t.feature"
     feat.write_text('Feature: t\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
     steps = _steps_dir_with_file(tmp_path)
     monkeypatch.setattr(compose, "resolve_worker_cmd", _fake_worker_cmd)
 
-    def boom(engine, *, steps_dir=None, timeout_s=60.0):
+    def boom(engine, *, cli_version, steps_dir=None, timeout_s=60.0):
         raise compose.WorkerSelfDescribeError(engine, 2, "demo.py：SyntaxError", "能力自述")
 
     monkeypatch.setattr(compose, "query_capabilities", boom)
@@ -2417,29 +2501,142 @@ def test_run_and_submit_exit_2_before_spawn_when_user_steps_fail(tmp_path, monke
     assert m.main(["submit", str(feat), "--report-dir", str(tmp_path / "r"), "--steps-dir", str(steps)]) == 2
     err = capsys.readouterr().err
     assert "demo.py：SyntaxError" in err  # 原样转述 worker 诊断
-    assert "steps/ 目录里的文件加载失败" in err and "版本不一致" in err
+    assert err.count("引擎 novaact 的 worker 自述失败，拒绝运行：") == 2
+    assert err.count("steps/ 目录里的文件加载失败，或这个 worker 不认能力自述这个入口") == 2
+    assert "版本不一致" not in err and "同版本" not in err
     assert not (tmp_path / "r").exists() or not any((tmp_path / "r").iterdir())  # 没落任何 run 记录
 
 
 def test_incompatible_self_description_is_relayed_without_worker_cause_hint(tmp_path, monkeypatch, capsys):
-    """自述取到了、与命令行工具不兼容（此处是协议版本不一致）：run、list-deterministic 以退出码 2 结束，doctor 落进 steps.load 行，
-    三处都只转述 compose 给的那一句，不接「以 worker 自己的报错为准」的成因提示——这句诊断出自命令行工具自己的契约核对，
-    不是 worker 的报错（ADR 0036「5.」末段：消费者按异常类区分）。"""
-    sentence = "引擎 novaact 的能力自述格式版本是 1，这个命令行工具认的是 2：命令行工具与 worker 的版本不一致，请把两者装成同一版本。"
+    """自述取到了、协议版本相同而其余部分不合约定：run、list-deterministic 以退出码 2 结束，doctor 落进 steps.load 行，三处都原样输出
+    compose 给的那一句，不加「自述失败」的前缀、不接「以 worker 自己的报错为准」的成因提示——这句诊断出自命令行工具自己的契约核对，
+    不是 worker 的报错（ADR 0036「5.」末段：消费者按异常类区分）。doctor 的引擎行照常可用：协议版本比过、相同。"""
+    sentence = "引擎 novaact 的 worker 的能力自述不合 worker 协议版本 2 的约定：缺 targets（支持的测试目标）。没有用它执行。"
     _fake_locator(monkeypatch)
     _no_provider(monkeypatch)
     monkeypatch.delenv("GHERKAI_STEPS_DIR", raising=False)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, **kw: (_ for _ in ()).throw(
-        compose.WorkerIncompatibleError(engine, sentence)))
+        compose.WorkerIncompatibleError(engine, sentence, reported_protocol_version=compose.WORKER_PROTOCOL_VERSION)))
     monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("自述不兼容时不应起 job"))
     assert m.main(["run", str(_write_feature(tmp_path)), "--no-report"]) == 2
     assert m.main(["list-deterministic"]) == 2
     err = capsys.readouterr().err
-    assert err.count(sentence) == 2 and "以 worker 自己的报错为准" not in err
+    assert err == f"{sentence}\n" * 2 or (err.count(sentence) == 2 and "自述失败" not in err)
+    assert "以 worker 自己的报错为准" not in err and "list-deterministic 失败" not in err
     assert m.main(["doctor", "--json"]) == 0  # 无 steps/ 目录：自述失败只是可选项
     by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
     assert by[("steps", "load.novaact")]["detail"] == f"worker 自述失败：{sentence}"
+    assert by[("engines", "novaact")]["ok"] and "未比对" not in by[("engines", "novaact")]["detail"]
+
+
+def _mismatch(engine: str, *, worker: int = 1, cli_version: "str | None" = "1.5.0") -> compose.WorkerProtocolMismatchError:
+    return compose.WorkerProtocolMismatchError(engine, worker_cmd=["python", "-m", f"gherkai_worker_{engine}"],
+                                               reported_protocol_version=worker,
+                                               cli_protocol_version=compose.WORKER_PROTOCOL_VERSION, cli_version=cli_version)
+
+
+def test_protocol_mismatch_sentence_is_output_as_is_by_every_local_entry(tmp_path, monkeypatch, capsys):
+    """本机 worker 的协议版本与命令行工具的不同：run、本机 submit、plan、list-deterministic 都以退出码 2 结束、原样输出那一句（含固定话），
+    不加「worker 自述失败」一类前缀，四个命令同一句（ADR 0036 决策 4、0037 决策 7「各入口比什么」）；不起 job、不写 run 记录、plan 不发
+    匹配查询。"""
+    import subprocess
+
+    failure = _mismatch("novaact")
+    monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, **kw: (_ for _ in ()).throw(failure))
+    monkeypatch.setattr(m.compose, "match_deterministic", lambda *a, **k: pytest.fail("协议版本不同时不应发匹配查询"))
+    monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("协议版本不同时不应起 job"))
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("协议版本不同时不应起后台推进进程"))
+    feat, reports = _write_feature(tmp_path), tmp_path / "reports"
+    for argv in (["run", str(feat), "--report-dir", str(reports)], ["submit", str(feat), "--report-dir", str(reports)],
+                 ["plan", str(feat)], ["list-deterministic"]):
+        assert m.main(argv) == 2, argv
+        err = capsys.readouterr().err  # run / submit 之前另有 plan 的进度行
+        assert err.splitlines()[-1] == str(failure) and err.count(str(failure)) == 1 and "自述失败" not in err, argv
+    assert str(failure).endswith("没有用它执行。数据版本相同的两方才能一起使用。")
+    assert not reports.exists() or not any(reports.iterdir())
+
+
+def test_old_worker_with_another_protocol_version_stops_run_submit_and_list_deterministic(tmp_path, monkeypatch, capsys):
+    """真起一个报出协议版本 1 的 worker 子进程（1.4 的能力自述用的就是 1，不另设分支）：run、本机 submit、list-deterministic 都只问一次
+    能力自述就以退出码 2 结束，说明点名引擎、worker 的拉起命令、两边的协议版本与本机的发行版本，末尾是固定话；没有写下 run 目录。"""
+    import os
+    import shlex
+
+    log = _fake_old_worker(tmp_path, monkeypatch, engine="novaact", schema_version=1)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
+    cmd = " ".join(shlex.split(os.environ["GHERKAI_WORKER_NOVAACT_CMD"]))
+    expected = (f"引擎 novaact 的 worker（{cmd}）报出的 worker 协议版本是 1，本机 gherkai 1.5.0 是 {compose.WORKER_PROTOCOL_VERSION}，"
+                "没有用它执行。数据版本相同的两方才能一起使用。")
+    feat, reports = _write_feature(tmp_path), tmp_path / "reports"
+    for argv in (["run", str(feat), "--report-dir", str(reports)], ["submit", str(feat), "--report-dir", str(reports)],
+                 ["list-deterministic", "--engine", "novaact"]):
+        assert m.main(argv) == 2, argv
+        err = capsys.readouterr().err
+        assert err.splitlines()[-1] == expected and "自述失败" not in err, argv
+    assert log.read_text(encoding="utf-8").split() == ["--capabilities"] * 3
+    assert not reports.exists() or not any(reports.iterdir())
+
+
+def test_doctor_engine_row_reports_protocol_mismatch_as_unavailable(tmp_path, monkeypatch, capsys):
+    """doctor 的本机引擎行：定位到了、自述报出的协议版本与本机不同 → 这个引擎不可用（可选项），说明只陈述两边的值、不加固定话（ADR 0037
+    决策 7「各入口比什么」的 doctor 一段、0041 决策四）；不出它的模型、目标与加载行（下游各行只对可用的引擎）。另一个引擎可用时聚合项
+    通过；两个都不同时聚合项（本机后端必修）失败，退出码 2。"""
+    _fake_locator(monkeypatch, available=("novaact", "midscene"))
+    _no_provider(monkeypatch)
+    monkeypatch.delenv("GHERKAI_STEPS_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
+    real = m.compose.query_capabilities
+
+    def caps(engine, **kw):
+        if engine == "novaact":
+            raise _mismatch(engine)
+        return real(engine, **kw)
+
+    monkeypatch.setattr(m.compose, "query_capabilities", caps)
+    assert m.main(["doctor", "--json"]) == 0
+    by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
+    row = by[("engines", "novaact")]
+    assert (row["ok"], row["required"], row["skipped"]) == (False, False, False)
+    assert row["detail"] == ("python -m gherkai_worker_novaact（同 venv 模块 gherkai_worker_novaact）；这个 worker 报出的 worker 协议版本是 1，"
+                             f"本机 gherkai 1.5.0 是 {compose.WORKER_PROTOCOL_VERSION}")
+    assert "数据版本相同的两方才能一起使用" not in json.dumps(list(by.values()), ensure_ascii=False)
+    assert by[("engines", "midscene")]["ok"] and by[("engines", "any")]["ok"]
+    for name in (("engines", "model.novaact"), ("engines", "targets.novaact"), ("steps", "load.novaact")):
+        assert name not in by, name
+    assert ("steps", "load.midscene") in by
+
+    monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, **kw: (_ for _ in ()).throw(_mismatch(engine, worker=3)))
+    assert m.main(["doctor", "--json"]) == 2
+    by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
+    assert not by[("engines", "novaact")]["ok"] and not by[("engines", "midscene")]["ok"]
+    assert (by[("engines", "any")]["ok"], by[("engines", "any")]["required"]) == (False, True)
+    assert "（见上两行）" in by[("engines", "any")]["detail"]
+
+
+def test_doctor_engine_row_says_when_the_protocol_version_was_not_compared(tmp_path, monkeypatch, capsys):
+    """没有读出协议版本的引擎（自述非零退出、读不出它、steps 目录有误而没有问）照定位链的结果算可用，说明里交代没有比对；失败本身由
+    steps 段报（ADR 0041 决策四「部分检查没做时在说明里交代」）。"""
+    _fake_locator(monkeypatch, available=("novaact", "midscene"))
+    _no_provider(monkeypatch)
+    monkeypatch.delenv("GHERKAI_STEPS_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    failures = {"novaact": compose.WorkerSelfDescribeError("novaact", 2, "boom", "能力自述"),
+                "midscene": compose.WorkerIncompatibleError(
+                    "midscene", "引擎 midscene 的 worker 的能力自述输出不是 JSON 对象，读不出它的 worker 协议版本。没有用它执行。",
+                    reported_protocol_version=None)}
+    monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, **kw: (_ for _ in ()).throw(failures[engine]))
+    assert m.main(["doctor", "--json"]) == 0
+    by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
+    for engine in ("novaact", "midscene"):
+        assert by[("engines", engine)]["ok"], engine
+        assert by[("engines", engine)]["detail"].endswith("；没有读出它的 worker 协议版本，未比对"), engine
+        assert not by[("steps", f"load.{engine}")]["ok"], engine
+    assert by[("engines", "any")]["ok"]
+    assert m.main(["doctor", "--json", "--steps-dir", str(tmp_path / "missing")]) == 2  # steps 目录有误：没有问自述
+    by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
+    assert by[("engines", "novaact")]["detail"].endswith("未比对") and not by[("steps", "dir")]["ok"]
 
 
 def test_plan_rejects_a_directory_as_feature(tmp_path, capsys):
@@ -2639,7 +2836,7 @@ def test_run_quiet_writes_worker_log_and_reports_its_location(tmp_path, monkeypa
 # ---- list-engines --json / doctor（ADR 0041 决策三、四）----
 def _fake_locator(monkeypatch, available=("novaact",)):
     """把定位链换成假的：available 里的引擎命中「同 venv 模块」，其余 miss（带安装指引）。"""
-    def fake(name, *, version=None):
+    def fake(name, *, version):
         if name in available:
             return compose.WorkerCmd(cmd=["python", "-m", f"gherkai_worker_{name}"], cwd=None, source=f"同 venv 模块 gherkai_worker_{name}")
         raise compose.WorkerNotFoundError(name, f"引擎 {name} 的 worker 运行时未找到。装法略")
@@ -2690,13 +2887,59 @@ def test_list_engines_json_shape(monkeypatch, capsys):
     assert by["midscene"]["available"] is False and by["midscene"]["cmd"] is None and "未找到" in by["midscene"]["hint"]
 
 
+def test_local_entries_launch_the_worker_of_the_cli_release_when_only_the_fourth_level_finds_it(tmp_path, monkeypatch, capsys):
+    """novaact 只能经定位链第四级（uvx 按命令行工具的发行版本取 worker 包）拉起时，各本机入口用的都是与命令行工具同一发行版本的
+    worker 包（ADR 0037 决策 3；发行版本由调用点传入，决策 7 开头一段）：run 的运行前检查与能力自述、list-engines、doctor 的引擎行与
+    能力自述、plan 的能力自述与匹配查询。契约核对照真的走，只替换起子进程的那一步；每个命令之前清掉进程内的自述缓存，各自真去问。"""
+    import subprocess
+
+    pinned = ["uvx", "gherkai-worker-novaact==1.5.3"]
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.3")
+    monkeypatch.delenv("GHERKAI_WORKER_NOVAACT_CMD", raising=False)
+    monkeypatch.delenv("GHERKAI_STEPS_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(compose, "_find_worker_spec", lambda mod: False)
+    monkeypatch.setattr(compose.shutil, "which", lambda n: f"/bin/{n}" if n == "uvx" else None)
+    monkeypatch.setattr(compose, "query_capabilities", _REAL_QUERY_CAPABILITIES)
+    caps = {"schema_version": compose.WORKER_PROTOCOL_VERSION, "engine": "novaact", "min_grace_s": 150,
+            "targets": [{"device": "desktop", "ui_kinds": ["web"]}], "deterministic_steps": [], "model_id": "nova-act-v1.0"}
+    spawned: list[list[str]] = []
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kw):
+        if cmd[0] != "uvx":
+            return real_run(cmd, **kw)
+        spawned.append(cmd)
+        out = caps if cmd[-1] == "--capabilities" else [None] * len(json.loads(kw["input"]))
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(out).encode(), stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
+    _no_provider(monkeypatch)
+    feat = _write_feature(tmp_path)
+
+    assert m.main(["run", str(feat), "--no-report"]) == 0
+    capsys.readouterr()
+    compose._CAPABILITIES_CACHE.clear()
+    assert m.main(["list-engines", "--json"]) == 0
+    assert {r["engine"]: r["cmd"] for r in json.loads(capsys.readouterr().out)}["novaact"] == pinned
+    compose._CAPABILITIES_CACHE.clear()
+    assert m.main(["doctor", "--json"]) == 0
+    by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
+    assert by[("engines", "novaact")]["detail"].startswith(" ".join(pinned)) and by[("steps", "load.novaact")]["ok"]
+    compose._CAPABILITIES_CACHE.clear()
+    assert m.main(["plan", str(feat)]) == 0
+    assert "标注降级" not in capsys.readouterr().err
+    assert spawned == [pinned + [flag] for flag in ("--capabilities", "--capabilities", "--capabilities", "--match-steps")]
+
+
 def test_doctor_local_json_checks_and_exit_codes(tmp_path, monkeypatch, capsys):
     """local 自检：引擎（一缺一在→any ok）、steps 目录加载、云端两项与未装的 provider 标未查；全 required ok → 0；
     steps 加载失败 → 2（agent 据退出码分流）。"""
     _fake_locator(monkeypatch)
     _no_provider(monkeypatch)
     steps = tmp_path / "steps"; steps.mkdir()
-    monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, *, steps_dir=None, timeout_s=60.0: {
+    monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, *, cli_version, steps_dir=None, timeout_s=60.0: {
         "schema_version": 2, "engine": engine, "min_grace_s": 150.0, "model_id": "nova-act-v1.0",
         "targets": [{"device": "desktop", "ui_kinds": ["web"]}],
         "deterministic_steps": [{"pattern": "a"}, {"pattern": "b"}]})  # 计数取自述对象的清单键（ADR 0036「5.」）
@@ -2737,7 +2980,7 @@ def test_doctor_local_json_checks_and_exit_codes(tmp_path, monkeypatch, capsys):
     assert re.search(r"✓\s*│\s*engines\.novaact\s", out)
     assert "自检通过（· 为未查，原因见说明列）" in out
 
-    def boom(engine, *, steps_dir=None, timeout_s=60.0):
+    def boom(engine, *, cli_version, steps_dir=None, timeout_s=60.0):
         raise RuntimeError("worker 自述以退出码 1 结束：steps/login.py 第 3 行 SyntaxError")  # doctor 对任何加载异常都原样转述
     monkeypatch.setattr(m.compose, "query_capabilities", boom)
     assert m.main(["doctor", "--json", "--steps-dir", str(steps)]) == 2
@@ -2849,6 +3092,20 @@ def test_doctor_cloud_variant_resolution_passes_no_release_version(monkeypatch, 
         assert (kw["prefix"], kw["variant"], kw["region"]) == ("vfy-", "base", "us-east-1")
 
 
+def test_doctor_cloud_worker_grace_hands_the_cli_release_to_the_lookup(monkeypatch, capsys):
+    """停止宽限比对问本机 worker 的下限时交出命令行工具自己的发行版本（ADR 0037 决策 7 开头一段）：缓存没命中（例如 steps 目录有误、
+    engines 段没有问自述）时它真去问，定位链第四级按它取 worker 包。"""
+    _fake_locator(monkeypatch, available=("novaact", "midscene"))
+    _cloud_backend_ok(monkeypatch)
+    _stub_stop_timeout(monkeypatch, 600)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.3")
+    graced: list = []
+    real_grace = m.compose.engine_min_grace
+    monkeypatch.setattr(m.compose, "engine_min_grace", lambda engine, **kw: graced.append((engine, kw)) or real_grace(engine, **kw))
+    assert _doctor_cloud_json(capsys)[("backend", "worker.grace")]["ok"]
+    assert graced == [("midscene", {"cli_version": "1.5.3"}), ("novaact", {"cli_version": "1.5.3"})]
+
+
 def test_doctor_cloud_worker_grace_ok_and_skips_engine_without_local_worker(monkeypatch, capsys):
     """两态一测：本机装了的引擎（midscene）下限 ≤ 云端停止宽限 → ✓；本机没装的（novaact）**跳过**。
 
@@ -2864,8 +3121,30 @@ def test_doctor_cloud_worker_grace_ok_and_skips_engine_without_local_worker(monk
     assert row["ok"] and row["required"] is False
     assert row["skipped"] is False  # 比了一个引擎：按已做的部分给结果，跳过的那个写在说明里，不记未查
     assert f"收尾需 {FAKE_MIN_GRACE_S['midscene']:g}s ≤ 云端停止宽限 120s" in row["detail"]
-    assert "本机没有 novaact 的 worker，跳过" in row["detail"]
+    assert "本机没有 novaact 可用的 worker，跳过" in row["detail"]
     assert asked == [("midscene", "arn:midscene:7")]  # 跳过的引擎不 describe
+
+
+def test_doctor_cloud_worker_grace_skips_engine_whose_local_worker_has_another_protocol_version(monkeypatch, capsys):
+    """本机 worker 的协议版本与本机不同：它自报的停止宽限下限不按本版本解读，与没装同样跳过（引擎行已报协议版本不同）；说明里不出现
+    协议版本那一句与固定话。"""
+    _fake_locator(monkeypatch, available=("novaact", "midscene"))
+    _cloud_backend_ok(monkeypatch)
+    real = m.compose.query_capabilities
+
+    def caps(engine, **kw):
+        if engine == "novaact":
+            raise _mismatch(engine)
+        return real(engine, **kw)
+
+    monkeypatch.setattr(m.compose, "query_capabilities", caps)
+    asked: list[tuple] = []
+    _stub_stop_timeout(monkeypatch, 120, asked)
+    by = _doctor_cloud_json(capsys)
+    row = by[("backend", "worker.grace")]
+    assert row["ok"] and "本机没有 novaact 可用的 worker，跳过" in row["detail"]
+    assert "协议版本" not in row["detail"] and asked == [("midscene", "arn:midscene:7")]
+    assert not by[("engines", "novaact")]["ok"]
 
 
 def test_doctor_cloud_worker_grace_without_any_local_worker_is_unchecked(monkeypatch, capsys):
@@ -2901,7 +3180,7 @@ def test_doctor_cloud_worker_grace_single_revision_without_its_local_worker_is_u
     assert by[("backend", "worker.midscene")]["ok"] and not by[("backend", "worker.novaact")]["ok"]
     row = by[("backend", "worker.grace")]
     assert row["skipped"] is True and row["ok"] is True and row["required"] is False
-    assert row["detail"].startswith("未查：") and "本机没有 midscene 的 worker" in row["detail"]
+    assert row["detail"].startswith("未查：") and "本机没有 midscene 可用的 worker" in row["detail"]
     assert asked == []
 
 
@@ -2912,7 +3191,7 @@ def test_doctor_cloud_worker_grace_probe_error_with_other_engine_skipped_is_a_re
     _stub_stop_timeout(monkeypatch, lambda engine: (_ for _ in ()).throw(RuntimeError("ThrottlingException")))
     row = _doctor_cloud_json(capsys)[("backend", "worker.grace")]
     assert row["skipped"] is False and row["ok"] is False and row["required"] is False
-    assert "读不到云端为它设的停止宽限" in row["detail"] and "本机没有 novaact 的 worker，跳过" in row["detail"]
+    assert "读不到云端为它设的停止宽限" in row["detail"] and "本机没有 novaact 可用的 worker，跳过" in row["detail"]
 
 
 def test_doctor_cloud_worker_grace_shortfall_is_optional_gap_not_failure(monkeypatch, capsys):
@@ -2960,7 +3239,7 @@ def test_doctor_cloud_worker_grace_unset_stop_timeout_is_reported(monkeypatch, c
 
 
 def test_doctor_cloud_worker_grace_query_failure_lands_in_detail(monkeypatch, capsys):
-    """取不到本机 worker 的下限（版本不一致的 worker 不认该入口 / 起不来）→ 转述诊断、不静默按「够用」放过；
+    """取不到本机 worker 的下限（worker 不认能力自述这个入口 / 起不来）→ 转述诊断、不静默按「够用」放过；
     doctor 是只读自检，一行报到底，不像 run 那样以退出码 2 结束。"""
     _fake_locator(monkeypatch, available=("midscene",))
     _cloud_backend_ok(monkeypatch)
@@ -3539,7 +3818,7 @@ def test_doctor_runs_worker_self_describe_even_without_steps_dir(monkeypatch, ca
     _fake_locator(monkeypatch); _no_provider(monkeypatch)
     monkeypatch.chdir(monkeypatch._temp_dir if hasattr(monkeypatch, "_temp_dir") else ".")
     monkeypatch.delenv("GHERKAI_STEPS_DIR", raising=False)
-    monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, *, steps_dir=None, timeout_s=60.0: (_ for _ in ()).throw(RuntimeError("worker 起不来")))
+    monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, *, cli_version, steps_dir=None, timeout_s=60.0: (_ for _ in ()).throw(RuntimeError("worker 起不来")))
     assert m.main(["doctor", "--json"]) == 0
     by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
     assert not by[("steps", "load.novaact")]["ok"] and by[("steps", "load.novaact")]["required"] is False
@@ -3604,7 +3883,7 @@ def test_doctor_reports_worker_targets_with_session_limit_minutes(tmp_path, monk
 
 
 def test_doctor_omits_model_row_when_self_describe_fails(tmp_path, monkeypatch, capsys):
-    """自述失败（版本不一致 / 起不来 / 使用方 steps 报错）→ **没有** 模型行：模型未知就不出这一行，
+    """自述失败（不认能力自述这个入口 / 起不来 / 使用方 steps 报错）→ **没有** 模型行：模型未知就不出这一行，
     不拿占位符冒充事实（失败本身由 steps.load 那行报）。"""
     _fake_locator(monkeypatch); _no_provider(monkeypatch)
     monkeypatch.delenv("GHERKAI_STEPS_DIR", raising=False); monkeypatch.chdir(tmp_path)
@@ -6429,7 +6708,7 @@ def test_complete_definition_entry_points_run_the_pre_write_check(capsys):
 def test_plan_marks_hit_without_handle_on_scope_target_as_ai(tmp_path, monkeypatch, capsys):
     """命中了确定性 step、但它在该 scope 的目标上没有实现（句柄声明与 worker 支持的交集不含该目标，ADR 0049 决策 3、6；0050 决策 1）：
     plan 不标「确定性」、--json 里 deterministic 为 null、stderr 说明将由 AI 执行；同引擎里在该目标上有实现的 step 照常标注。"""
-    def fake_match(engine, items, steps_dir=None):
+    def fake_match(engine, items, *, cli_version, steps_dir=None):
         return [({"pattern": "设备专用", "description": "只有设备句柄"} if "设备专用" in it["text"]
                  else {"pattern": "p", "description": "URL 断言"} if "页面地址" in it["text"] else None) for it in items]
 
@@ -6459,7 +6738,7 @@ def test_plan_degrades_target_check_with_a_note_when_capabilities_unavailable(tm
     """能力自述取不到（超时、起不来、输出不是合法 JSON）时按目标核对那一步降级（命中仍标确定性），stderr 有降级提示而不是静默；
     match 查询照发。取不到这一结果在本次 plan 内复用：自述只问一次，标注阶段不再重问（ADR 0036 决策 4）。"""
     monkeypatch.setattr(m.compose, "match_deterministic",
-                        lambda engine, items, steps_dir=None: [({"pattern": "p", "description": "URL 断言"} if "页面地址" in it["text"] else None) for it in items])
+                        lambda engine, items, *, cli_version, steps_dir=None: [({"pattern": "p", "description": "URL 断言"} if "页面地址" in it["text"] else None) for it in items])
     asked: list[str] = []
 
     def boom(engine, *, steps_dir=None, **kw):
@@ -6589,7 +6868,7 @@ def test_plan_shows_step_requires_only_on_targets_that_declare_it(tmp_path, monk
                                  {"device": "android", "ui_kinds": ["web"], "requires": ["web_context"]}]}]}
 
     monkeypatch.setattr(m.compose, "match_deterministic",
-                        lambda engine, items, steps_dir=None: [({"pattern": "p", "description": "URL 断言"}
+                        lambda engine, items, *, cli_version, steps_dir=None: [({"pattern": "p", "description": "URL 断言"}
                                                                 if "页面地址" in it["text"] else None) for it in items])
     monkeypatch.setattr(m.compose, "query_capabilities", fake_caps)
     note = "（需要网页上下文；设备不提供时记为错误）"

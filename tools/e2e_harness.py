@@ -74,9 +74,15 @@ def worker_cmd(engine: str) -> tuple[list[str], str | None]:
     """worker 拉起命令走 `gherkai_runtime.compose.resolve_worker_cmd` 的定位链（ADR 0037 决策 3）——与 CLI 同一真源，
     不再按仓库布局拼路径（曾直指 engines/*/.venv 与 worker/ 脚本，包化后全部失效）。miss → WorkerNotFoundError 带安装指引。
     dev 下 midscene 用 env GHERKAI_WORKER_MIDSCENE_CMD 指向本仓库 `node engines/midscene/dist/bin.mjs`。"""
+    from importlib.metadata import PackageNotFoundError, version
+
     from gherkai_runtime.compose import resolve_worker_cmd  # noqa: E402  harness 与 CLI 同 venv
 
-    wc = resolve_worker_cmd(engine)
+    try:  # 定位链第四级取命令行工具自己的发行版本（与 CLI 同一取法）；没有装成包时取不到，第四级跳过
+        cli_version = version("gherkai")
+    except PackageNotFoundError:
+        cli_version = None
+    wc = resolve_worker_cmd(engine, version=cli_version)
     return list(wc.cmd), wc.cwd
 
 

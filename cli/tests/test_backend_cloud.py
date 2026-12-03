@@ -1088,7 +1088,7 @@ def test_local_does_not_inject_artifact_s3(tmp_path, monkeypatch):
 
     def spy_build(**kwargs):
         box.update(kwargs)
-        return real_build(run_id=kwargs["run_id"])
+        return real_build(run_id=kwargs["run_id"], cli_version=kwargs["cli_version"])
 
     monkeypatch.setattr(m.compose, "build_engines", spy_build)
     monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
@@ -1406,7 +1406,7 @@ def test_cloud_submit_does_not_consult_local_worker(tmp_path, monkeypatch, capsy
                             m.compose.WorkerNotFoundError(engine, "本机没装 worker 运行时")))
     monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, **kw: (_ for _ in ()).throw(
         AssertionError("云端后端不该向本机 worker 问能力自述")))
-    monkeypatch.setattr(m.compose, "engine_min_grace", lambda engine: (_ for _ in ()).throw(
+    monkeypatch.setattr(m.compose, "engine_min_grace", lambda engine, **kw: (_ for _ in ()).throw(
         AssertionError("云端后端不该向本机 worker 问停止宽限下限")))
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
                  "--region", "us-east-1"])

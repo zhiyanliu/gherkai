@@ -22,8 +22,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from typing import TYPE_CHECKING, Final, Iterable, Mapping
-from importlib.metadata import PackageNotFoundError
-from importlib.metadata import version as _dist_version
 from pathlib import Path
 
 from gherkai_core.adapters.event_log.sqlite import DB_PATH_MAX_BYTES
@@ -93,9 +91,10 @@ from gherkai_runtime import names as _names  # noqa: E402
 # 注入的 NOVA_ACT_TIMEOUT_S 与那个目录的内容都不会变，而调用点按 job / 按引擎逐个问（run 里 N 个 job 同一引擎）。
 _CAPABILITIES_CACHE: dict[tuple[str, str | None], dict] = {}
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION  # worker 协议版本一个数、两个方向各带（ADR 0024）：能力自述的 schema_version 核它
+from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH, gherkai_release  # 协议版本不同的那一句（ADR 0037 决策 7）
 
 
-def engine_min_grace(engine_name: str) -> float:
+def engine_min_grace(engine_name: str, *, cli_version: str | None) -> float:
     """问该引擎 worker 自报的 grace 下限（ADR 0024「引擎自报下限」，自述契约见 ADR 0036「5.」）。
 
     **组合根不再持任何引擎特定的下限常量**：下限的真值是 worker 自己的收尾预算（Nova 是注入的
@@ -105,14 +104,14 @@ def engine_min_grace(engine_name: str) -> float:
     「grace ≥ 此下限」的引擎无关关系）。混引擎 run 由调用方取各引擎下限的 max（grace 是 run 级单值）。
     **下限与使用方 step 无关**（它只是引擎自己的收尾预算）→ 该引擎**任一** steps 目录下的缓存对象都供得出这个
     值；一份都没有时才无 steps 地问一次。故 `run` 的运行前检查带着 steps 目录问过之后，本机 run 每引擎只 spawn 一次。
-    **查不到即抛、绝不回落常量**（异常与契约校验见 `query_capabilities`；版本不一致的 worker 不认该 flag 即
-    fail-loud，CLI 与 worker 须同版本安装）：静默回落一个猜的下限意味着 grace 默默不够、收尾被 SIGKILL 截断，
-    正是本机制要消除的漂移。
+    cli_version：命令行工具自己的发行版本，只在缓存没命中、要真去问时用到（含义同 `query_capabilities`）。
+    **查不到即抛、绝不回落常量**（异常与契约校验见 `query_capabilities`；不认能力自述入口的 worker 非零退出，同样
+    fail-loud）：静默回落一个猜的下限意味着 grace 默默不够、收尾被 SIGKILL 截断，正是本机制要消除的漂移。
     """
     for (engine, _steps_dir), caps in _CAPABILITIES_CACHE.items():
         if engine == engine_name:
             return float(caps["min_grace_s"])
-    return float(query_capabilities(engine_name)["min_grace_s"])
+    return float(query_capabilities(engine_name, cli_version=cli_version)["min_grace_s"])
 
 
 def new_run_id(at: datetime | None = None) -> str:
@@ -202,13 +201,10 @@ class WorkerCmd:
 
 
 # 非 job 入口的失败按成因分三类、各由一个异常类表达（ADR 0036「5.」末段），调用点据类分叉、不解析消息文本：
-# WorkerSelfDescribeError（worker 起来了但非零退出）、WorkerIncompatibleError（取到了、与命令行工具不兼容）、
-# WorkerUnavailableError（取不到，WorkerNotFoundError 是它的子类）。前两类在任何调用点都不降级（`run` / `submit` /
-# `list-deterministic` / `plan` 以退出码 2 结束，doctor 记为失败项）；只有取不到可由调用点降级（`plan` 的标注与目标核对）。
-
-# 版本不一致的诊断（ADR 0024「协议版本与 job 行的固定键集」条）：与 worker 拒绝不合版本的 job 行、match 查询输入时同一句；
-# 能力自述不合契约的各项诊断都以它收尾，`engine` 身份位指错引擎的那一项除外（那一项的改法是改正 worker 路径）。
-VERSION_MISMATCH_ADVICE = "命令行工具与 worker 的版本不一致，请把两者装成同一版本。"
+# WorkerSelfDescribeError（worker 起来了但非零退出）、WorkerIncompatibleError（取到了、与命令行工具不兼容，协议版本不同是它的
+# 子类 WorkerProtocolMismatchError）、WorkerUnavailableError（取不到，WorkerNotFoundError 是它的子类）。前两类在任何调用点都不降级
+# （`run` / `submit` / `list-deterministic` / `plan` 以退出码 2 结束，doctor 记为失败项或这个引擎不可用）；只有取不到可由调用点降级
+# （`plan` 的标注与目标核对）。
 
 
 class WorkerSelfDescribeError(RuntimeError):
@@ -222,13 +218,38 @@ class WorkerSelfDescribeError(RuntimeError):
 
 
 class WorkerIncompatibleError(RuntimeError):
-    """能力自述**取到了、与命令行工具不兼容**：stdout 解析成 JSON 之后契约不合（身份位或载荷键，含 `schema_version` 与
-    命令行工具认的协议版本不等，ADR 0036「5.」）。消息是给使用方看的整句、自带改法；调用点一律以退出码 2 结束、不降级
-    ——不兼容不是「环境没装」，降级成无标注会把它藏起来。"""
+    """能力自述**取到了、与命令行工具不兼容**：stdout 解析成 JSON 之后，读不出它的 worker 协议版本（不是 JSON 对象，或
+    `schema_version` 缺席、不是整数）、协议版本与命令行工具的不同（子类 `WorkerProtocolMismatchError`），或协议版本相同而其余部分
+    不合约定（ADR 0036「5.」、0037 决策 7「说明的要点」表「本机 worker 的自述不合约定」一行）。消息是给使用方看的整句，调用点原样
+    输出；一律以退出码 2 结束、不降级——不兼容不是「环境没装」，降级成无标注会把它藏起来。
 
-    def __init__(self, engine: str, message: str) -> None:
+    reported_protocol_version：自述报出的 worker 协议版本；读不出时为 None。协议版本相同而其余部分不合约定时，它就是命令行工具的
+    值（doctor 据此分辨这个引擎的协议版本比过没有）。"""
+
+    def __init__(self, engine: str, message: str, *, reported_protocol_version: int | None) -> None:
         self.engine = engine
+        self.reported_protocol_version = reported_protocol_version
         super().__init__(message)
+
+
+class WorkerProtocolMismatchError(WorkerIncompatibleError):
+    """本机 worker 的能力自述报出的 worker 协议版本与命令行工具的不同：数据版本不合（ADR 0037 决策 7「说明的要点」表「本机 worker 的
+    协议版本不同」一行）。说明陈述引擎、worker 的拉起命令、两边的协议版本与命令行工具的发行版本，末尾带固定话；`run`、`submit`、`plan`、
+    `list-deterministic` 原样输出这一句。doctor 不用这一句：它按字段自己写引擎那一行（不加固定话，ADR 0041 决策四）。
+
+    worker_cmd：拉起这个 worker 的命令（定位链的结果）；cli_protocol_version：命令行工具的 worker 协议版本；cli_version：命令行工具的
+    发行版本，取不到时为 None（说明里写「未知」）。"""
+
+    def __init__(self, engine: str, *, worker_cmd: list[str], reported_protocol_version: int, cli_protocol_version: int,
+                 cli_version: str | None) -> None:
+        self.worker_cmd = list(worker_cmd)
+        self.cli_protocol_version = cli_protocol_version
+        self.cli_version = cli_version
+        super().__init__(
+            engine,
+            f"引擎 {engine} 的 worker（{' '.join(worker_cmd)}）报出的 worker 协议版本是 {reported_protocol_version}，"
+            f"本机 {gherkai_release(cli_version, '是')} {cli_protocol_version}，没有用它执行。{DATA_VERSIONS_MUST_MATCH}",
+            reported_protocol_version=reported_protocol_version)
 
 
 class WorkerUnavailableError(RuntimeError):
@@ -294,7 +315,7 @@ def is_pure_release(v: str) -> bool:
     return not (pv.is_devrelease or pv.is_postrelease or pv.local)
 
 
-def resolve_worker_cmd(engine: str, *, version: str | None = None) -> WorkerCmd:
+def resolve_worker_cmd(engine: str, *, version: str | None) -> WorkerCmd:
     """按四级定位链解析某引擎 worker 的拉起命令（ADR 0037 决策 3）。
 
     1. env `GHERKAI_WORKER_<ENGINE>_CMD`（`shlex` 拆分）+ 可选配套 `GHERKAI_WORKER_<ENGINE>_CWD`——显式覆写：
@@ -309,8 +330,9 @@ def resolve_worker_cmd(engine: str, *, version: str | None = None) -> WorkerCmd:
        uvx 是包装进程但**实测不吞 fd3**：子进程里 EVENTS_FD 与父侧同一 pipe inode、事件到达，SIGTERM 也转发。
        midscene **没有本级**：`npx -y <包>@<版本>` 实测把 fd 换掉（node 里该号上是 npm 自己的 FIFO、写即 EBADF），
        事件全丢，按「预演不过则降为报错 + 安装指引」处置（ADR 0037 决策 3）。
-    version：第四级 pin 的版本，缺省取本包（gherkai-runtime）版本——worker 与 CLI `==` 同版本
-    （ADR 0037 决策 2b），未装成包（从源码直接运行）时取不到 → 第四级跳过。
+    version：第四级 pin 的版本，即命令行工具自己的发行版本，由调用点传入、不缺省成本包（gherkai-runtime）的版本
+    （editable 树里各包版本各自漂，ADR 0037 决策 7 开头一段；这里是取哪一份 worker 包的缺省，不是兼容判断，同决策「发行版本作为
+    取哪一份的缺省」）。取不到（None，如从源码直接运行）按非纯发行版处理，第四级跳过。
     """
     if engine not in _names.ENGINES:
         raise ValueError(f"未知引擎：{engine!r}（可用：{sorted(_names.ENGINES)}）")
@@ -337,10 +359,9 @@ def resolve_worker_cmd(engine: str, *, version: str | None = None) -> WorkerCmd:
     if found:
         return WorkerCmd(cmd=[found], cwd=None, source=f"PATH 可执行 {bin_name}")
     fallback = _WORKER_FALLBACK.get(engine)  # midscene 无第四级（见 _WORKER_FALLBACK 注）
-    v = version if version is not None else _runtime_version()
-    if fallback is not None and v is not None and is_pure_release(v) and shutil.which(fallback[0]):
+    if fallback is not None and version is not None and is_pure_release(version) and shutil.which(fallback[0]):
         launcher, build = fallback
-        return WorkerCmd(cmd=build(v), cwd=None, source=f"{launcher} 兜底拉起（版本 {v}）")
+        return WorkerCmd(cmd=build(version), cwd=None, source=f"{launcher} 兜底拉起（版本 {version}）")
     raise WorkerNotFoundError(
         engine,
         f"引擎 {engine} 的 worker 运行时未找到。"
@@ -355,14 +376,6 @@ def _find_worker_spec(module: str) -> bool:
         return importlib.util.find_spec(module) is not None
     except (ImportError, ValueError):
         return False
-
-
-def _runtime_version() -> str | None:
-    """本包（`gherkai-runtime`）的发行版本：定位链第四级的 pin 值。未装成包（从源码直接运行）→ None。"""
-    try:
-        return _dist_version("gherkai-runtime")
-    except PackageNotFoundError:
-        return None
 
 
 # 组合根拥有的 worker env（`GHERKAI_STEPS_DIR`、`GHERKAI_NO_ARTIFACTS`——ADR 0037 决策 4/3；
@@ -395,6 +408,7 @@ def scrubbed_environ() -> dict[str, str]:
 def build_engines(
     *,
     run_id: str,
+    cli_version: str | None,
     nova_logs_dir: str | Path | None = None,
     midscene_run_dir: str | Path | None = None,
     region: str | None = None,
@@ -423,6 +437,7 @@ def build_engines(
 
     **cmd/cwd 来自 `resolve_worker_cmd` 的四级定位链**（ADR 0037 决策 3），不再由仓库结构推导；
     某引擎 miss 只让那个引擎项变成「一用即报错」（见 `_UnavailableEngine`），不影响另一个引擎项。
+    cli_version：命令行工具自己的发行版本（取不到为 None），交给定位链第四级（见 `resolve_worker_cmd`）。
 
     产物持久落点（两引擎对称，经环境变量传给 SDK，ADR 0027）——**归集方式下调用方须给绝对路径**；
     `--no-report` 方式恒给 None（真不生成，见上 no_artifacts 条）。绝对路径是硬要求：worker 已无专属 cwd
@@ -524,7 +539,7 @@ def build_engines(
         if engine == "novaact" and nova_bad_timeout is not None:
             return _UnavailableEngine(nova_bad_timeout)
         try:
-            wc = resolve_worker_cmd(engine)
+            wc = resolve_worker_cmd(engine, version=cli_version)
         except WorkerNotFoundError as miss:
             return _UnavailableEngine(miss)
         engine_impl = SubprocessEngine(cmd=wc.cmd, cwd=wc.cwd, env=env, log_sink=worker_log)
@@ -537,7 +552,7 @@ def build_engines(
     return {"novaact": _leg("novaact", nova_env), "midscene": _leg("midscene", midscene_env)}
 
 
-def _ask_worker(engine: str, flag: str, *, what: str, steps_dir: str | Path | None = None,
+def _ask_worker(engine: str, wc: WorkerCmd, flag: str, *, what: str, steps_dir: str | Path | None = None,
                 timeout_s: float = 60.0, payload: bytes | None = None,
                 extra_env: Mapping[str, str] | None = None) -> list | dict:
     """spawn 一次某引擎 worker 的**非 job 入口**、收一行 JSON（ADR 0036「4.」/「5.」两个入口的共同机制）。
@@ -546,17 +561,17 @@ def _ask_worker(engine: str, flag: str, *, what: str, steps_dir: str | Path | No
     与 `--match-steps`（查询，同 ADR「4.」）——只差 flag、stdin、注入 env 与错误措辞，故共用本体（曾各抄一份
     spawn+诊断，会漂移）。
     返回值形状随入口：match 查询是数组、能力自述是对象（契约校验在各自的调用方，见 `query_capabilities`）。
-    - worker cmd 走定位链（ADR 0037 决策 3）：miss → WorkerNotFoundError（取不到的一种，调用点分叉）。
+    - wc 是调用方经定位链（ADR 0037 决策 3）解析出的拉起方式：定位链要命令行工具自己的发行版本，由调用方传入；能力自述
+      的协议版本说明还要点名这条命令，所以解析放在调用方，这里只拉起。
     - steps_dir（ADR 0037 决策 4）经 env 注入：两个入口同样加载 steps 目录，故 `list-deterministic` 的清单
       与 `plan` 标注反映使用方定制 step（注册表即内建脚手架 + 加载的使用方模块）。
     - extra_env：该入口特有的注入（能力自述给 Nova 注 `NOVA_ACT_TIMEOUT_S`，见 `query_capabilities`）——
       叠在 scrub 后的继承 env 上，与 steps_dir 同一份 env。
-    引擎名非法 → ValueError；worker 非 0 退出 → WorkerSelfDescribeError（如 steps 加载失败，调用点以退出码 2 结束、不降级）；
+    worker 非 0 退出 → WorkerSelfDescribeError（如 steps 加载失败，调用点以退出码 2 结束、不降级）；
     起不来/超时/输出非 JSON → WorkerUnavailableError 带诊断（取不到，只有 `plan` 据此降级）。
     """
     import subprocess
 
-    wc = resolve_worker_cmd(engine)  # 引擎名非法 → ValueError（定位链里查一次即够，此处不复刻校验）
     cmd = list(wc.cmd) + [flag]
     # env 恒自建：steps 目录同样「有值显式注、无值显式清」（见 `_COMPOSE_OWNED_WORKER_ENV`）——自述/标注要反映
     # 调用方解析出的那份 step 集，不受宿主 shell 里同名 env 影响。
@@ -567,8 +582,8 @@ def _ask_worker(engine: str, flag: str, *, what: str, steps_dir: str | Path | No
         env.update(extra_env)
     try:
         # payload 为 None 的入口（`--capabilities`）显式给 DEVNULL、**不继承调用者 stdin**：
-        # 不认该 flag 的 worker（版本不一致）会掉进 job 模式读 stdin——继承来的 stdin 是 TTY 时它挂到 timeout_s
-        # 才被判超时（诊断成「自述超时」而非「版本不一致」）、还会吞掉使用方在终端敲的内容；DEVNULL 让它立刻读到
+        # 不认该 flag 的 worker（有这个入口之前的版本）会掉进 job 模式读 stdin——继承来的 stdin 是 TTY 时它挂到 timeout_s
+        # 才被判超时（诊断成「自述超时」而非「不认这个入口」）、还会吞掉使用方在终端敲的内容；DEVNULL 让它立刻读到
         # EOF、非零退出 → WorkerSelfDescribeError，「不认该入口即 fail-loud」才真落地（实测：不认该 flag 的
         # Nova worker 接常开的 stdin 管子阻塞 >20s 不退）。
         proc = subprocess.run(cmd, cwd=wc.cwd, env=env, capture_output=True, timeout=timeout_s,
@@ -591,7 +606,7 @@ def _ask_worker(engine: str, flag: str, *, what: str, steps_dir: str | Path | No
         raise WorkerUnavailableError(engine, f"引擎 {engine} 的 {what}输出非 JSON：{proc.stdout[:200]!r}") from e
 
 
-def query_capabilities(engine: str, *, steps_dir: str | Path | None = None,
+def query_capabilities(engine: str, *, cli_version: str | None, steps_dir: str | Path | None = None,
                        timeout_s: float = 60.0) -> dict:
     """查某引擎 worker 的能力自述（ADR 0036「5.」）：spawn `worker --capabilities` 收一个 JSON 对象。
 
@@ -600,104 +615,200 @@ def query_capabilities(engine: str, *, steps_dir: str | Path | None = None,
     （`engine_min_grace`）、该 worker 实际会用的模型 id（doctor 的模型行，ADR 0004「模型版本选择策略」）都取这
     同一份对象——本机 run 每引擎因此只 spawn 一次（进程内按「引擎 + steps 目录」缓存；Nova 每次 spawn 都要
     import SDK，自述项各占一个 flag 时 spawn 次数随项数增长）。
-    **契约校验全在这里**（不散到各消费者：每个取键的人都该受同一道）——`engine`/`schema_version` 两个身份位、
-    `min_grace_s` 非负有限数、`deterministic_steps` 是数组、`model_id` 是非空字符串；**不合契约不写缓存**
-    （一次坏自述不该被记成「这引擎就这样」）。身份位当场核的理由见下方注释。
+    **契约核对全在这里**（不散到各消费者：每个取键的人都该受同一道），次序是先协议版本、后其余各键：
+    1. 输出不是 JSON 对象，或其中的 `schema_version` 缺席、不是整数：读不出它的 worker 协议版本（不读作 0，ADR 0037 决策 7 总则 1）；
+    2. `schema_version` 与 `WORKER_PROTOCOL_VERSION` 不同：数据版本不合（`WorkerProtocolMismatchError`）。`schema_version` 在自述里的
+       位置与含义是跨版本不变的约定，所以它排在最前：协议版本不同的 worker，其余各键不按本版本的约定解读；
+    3. 协议版本相同之后按能力对象的契约核其余各键（`capability_violations` 加上只属于自述的三个键，见 `_self_description_violations`）。
+    **不合契约不写缓存**（一次坏自述不该被记成「这引擎就这样」）。
     **Nova 查询也注入 `NOVA_ACT_TIMEOUT_S`**：它自报的下限是这个注入值 + worker 侧 margin，不注入则 worker 按
     自带缺省算——operator 调大单 act 上界后下限静默偏低，正是「两端同源」要挡的漂移（见 `nova_act_timeout_s` 上方注释；
     两个实际运行路径 build_engines / build_fargate_engines 注的是同一个值）。
+    cli_version：命令行工具自己的发行版本（取不到为 None），由调用点传入：定位链第四级按它取 worker 包，协议版本不同的说明写出它
+    （ADR 0037 决策 7 开头一段）。它不进缓存键：一个进程里只有一个值。
     steps_dir（ADR 0037 决策 4）：该入口同样加载 steps 目录，故 `deterministic_steps` 是内建脚手架 + 使用方定制、
     且使用方 steps 加载失败在这里就 fail-loud；不给时组合根拥有的键被显式清（见 `_ask_worker`），即「无使用方
     step」的情形（grace 下限与 step 无关，故 `engine_min_grace` 走这一种）。
-    异常按三类（见 WorkerSelfDescribeError 上方注释）：`_ask_worker` 给出非零退出与取不到两类；解析成 JSON 之后的契约
-    不合（含输出不是 JSON 对象）在这里抛 WorkerIncompatibleError，`schema_version` 不等时的诊断以版本不一致那一句收尾
-    （VERSION_MISMATCH_ADVICE）。调用方各自分叉：`run`/`submit`/`list-deterministic` 三类都退出码为 2、doctor 只报一行、
-    `plan` 只对取不到降级（ADR 0036 决策 4）；`NOVA_ACT_TIMEOUT_S` 取值不合法或引擎名非法 → ValueError，不 spawn。
+    异常按三类（见 WorkerSelfDescribeError 上方注释）：`_ask_worker` 给出非零退出与取不到两类；解析成 JSON 之后的不兼容在这里抛
+    WorkerIncompatibleError（协议版本不同是子类 WorkerProtocolMismatchError），消息是给使用方的整句、调用点原样输出。调用方各自分叉：
+    `run`/`submit`/`list-deterministic`/`plan` 都以退出码 2 结束（`plan` 只对取不到降级，ADR 0036 决策 4），doctor 把协议版本不同记为
+    这个引擎不可用、其余记在加载那一行；`NOVA_ACT_TIMEOUT_S` 取值不合法或引擎名非法 → ValueError，不 spawn。
     """
     key = (engine, None if steps_dir is None else str(steps_dir))
     cached = _CAPABILITIES_CACHE.get(key)
     if cached is not None:
         return cached
     extra_env = {"NOVA_ACT_TIMEOUT_S": str(nova_act_timeout_s())} if engine == "novaact" else None  # 值不合要求 → ValueError
-    caps = _ask_worker(engine, "--capabilities", what="能力自述", steps_dir=steps_dir,
+    wc = resolve_worker_cmd(engine, version=cli_version)  # 引擎名非法 → ValueError；定位不到 → WorkerNotFoundError
+    caps = _ask_worker(engine, wc, "--capabilities", what="能力自述", steps_dir=steps_dir,
                        timeout_s=timeout_s, extra_env=extra_env)
     if not isinstance(caps, dict):
-        raise WorkerIncompatibleError(engine, f"引擎 {engine} 的能力自述输出不是 JSON 对象（{caps!r}）：{VERSION_MISMATCH_ADVICE}")
-    # 身份位当场核（**不是**将来才用的预留位）：定位链第一级是 env 覆写（GHERKAI_WORKER_*_CMD），指错引擎时不核
-    # 就静默拿另一引擎的自述（Nova 拿到 midscene 自报的下限（按当前常量 63.5s）→ grace < 单 act 上界 120s → SIGTERM 落 act 中途必被硬杀、
-    # 会话泄漏），正是本机制要消除的「grace 默默不够」。schema_version 同理：认不出的格式版本按 fail-loud 处置、
-    # 不猜键语义。
-    if caps.get("engine") != engine:
+        raise WorkerIncompatibleError(
+            engine, f"引擎 {engine} 的 worker 的能力自述输出不是 JSON 对象，读不出它的 worker 协议版本。没有用它执行。",
+            reported_protocol_version=None)
+    reported = caps.get("schema_version")
+    # 整数的口径与 worker 核 job 行的 schemaVersion 相同：布尔值、浮点数（含 2.0）、字符串都不是整数（ADR 0024「事件的读法」）
+    if isinstance(reported, bool) or not isinstance(reported, int):
+        why = "缺席" if "schema_version" not in caps else "不是整数"
+        raise WorkerIncompatibleError(
+            engine, f"引擎 {engine} 的 worker 的能力自述里的 schema_version {why}，读不出它的 worker 协议版本。没有用它执行。",
+            reported_protocol_version=None)
+    if reported != WORKER_PROTOCOL_VERSION:
+        raise WorkerProtocolMismatchError(engine, worker_cmd=wc.cmd, reported_protocol_version=reported,
+                                          cli_protocol_version=WORKER_PROTOCOL_VERSION, cli_version=cli_version)
+    violations = _self_description_violations(caps, engine=engine)
+    wrong_engine = next((v for v in violations if v.rule is CapabilityRule.WRONG_ENGINE), None)
+    if wrong_engine is not None:
+        # 身份位当场核（**不是**将来才用的预留位）：定位链第一级是 env 覆写（GHERKAI_WORKER_*_CMD），指错引擎时不核
+        # 就静默拿另一引擎的自述（Nova 拿到 midscene 自报的下限（按当前常量 63.5s）→ grace < 单 act 上界 120s → SIGTERM 落 act 中途
+        # 必被硬杀、会话泄漏），正是本机制要消除的「grace 默默不够」。它的改法是改正 worker 路径，所以单独一句，其余不合项不再列出。
         raise WorkerIncompatibleError(
             engine,
-            f"要问的是引擎 {engine} 的 worker，回答的却自称 {caps.get('engine')!r}"
-            "——这个引擎的 worker 路径指错了？（检查 GHERKAI_WORKER_*_CMD）"
-        )
-    found = caps.get("schema_version")
-    if isinstance(found, bool) or not isinstance(found, int) or found != WORKER_PROTOCOL_VERSION:  # 布尔值不算整数版本号（与 worker 核 job 行的口径对称）
-        # 写法与 worker 拒绝不合版本的 job 行一致：先点明两个版本号，再接版本不一致那一句（ADR 0036 决策 4）
-        shown = "缺失" if "schema_version" not in caps else json.dumps(found, ensure_ascii=False)
+            f"要问的是引擎 {engine} 的 worker，回答的却自称 {wrong_engine.found!r}"
+            "——这个引擎的 worker 路径指错了？（检查 GHERKAI_WORKER_*_CMD）",
+            reported_protocol_version=reported)
+    if violations:
         raise WorkerIncompatibleError(
             engine,
-            f"引擎 {engine} 的能力自述格式版本是 {shown}，这个命令行工具认的是 {WORKER_PROTOCOL_VERSION}："
-            f"{VERSION_MISMATCH_ADVICE}"
-        )
-    raw = caps.get("min_grace_s")
-    # 契约校验：非负有限数（bool 是 int 子类、单独挡）。不合契约意味着 worker 与 CLI 不同版本 / 自述实现错，
-    # 与「输出不是 JSON 对象」同类 fail-loud——把它当 0 会让 core 的 grace 护栏形同废除。
-    if not _is_finite_number(raw) or raw < 0:
-        raise WorkerIncompatibleError(
-            engine, f"引擎 {engine} 自述的最短停止宽限不是非负有限数（{raw!r}）：{VERSION_MISMATCH_ADVICE}")
-    # 清单同类校验：不是数组则消费者（list-deterministic / doctor 计数）会拿 len() 崩在无关处，
-    # 且「清单不可信」本身就是版本/实现不一致的信号。
-    if not isinstance(caps.get("deterministic_steps"), list):
-        raise WorkerIncompatibleError(
-            engine,
-            f"引擎 {engine} 自述的确定性 step 清单不是数组（{caps.get('deterministic_steps')!r}）：{VERSION_MISMATCH_ADVICE}")
-    # 条目的 keywords 声明（ADR 0050 决策 1）：可缺键（自述契约的缺省：未声明即接受 Given / When / Then 全部，ADR 0036「2.」）；
-    # 有键则须是封闭集合里不重复的非空字符串数组（显式 null 也不合契约）。先核元素类型再去重：非字符串元素进 set() 会抛
-    # TypeError，绕过这里的契约错误。
-    for entry in caps["deterministic_steps"]:
-        if not isinstance(entry, dict):
-            raise WorkerIncompatibleError(
-                engine, f"引擎 {engine} 自述的确定性 step 清单项不是对象（{entry!r}）：{VERSION_MISMATCH_ADVICE}")
-        if "keywords" not in entry:
-            continue
-        kws = entry["keywords"]
-        if (not isinstance(kws, list) or not kws or not all(isinstance(k, str) for k in kws)
-                or len(set(kws)) != len(kws) or any(k not in ("Given", "When", "Then") for k in kws)):
-            raise WorkerIncompatibleError(
-                engine, f"引擎 {engine} 自述的确定性 step 条目 keywords 不合契约（{kws!r}）：{VERSION_MISMATCH_ADVICE}")
-    # 模型 id 同类校验：doctor 据它显示「这台机器实际会用的模型」（ADR 0004「模型版本选择策略」的 env 覆盖因此
-    # 可见）。缺键 / 空串会让那一行显示成没信息的「模型 」，等于把「不知道」伪装成「知道了」——与下限、清单同为
-    # 版本/实现不一致的信号，一并 fail-loud。
-    if not isinstance(caps.get("model_id"), str) or not caps["model_id"]:
-        raise WorkerIncompatibleError(
-            engine, f"引擎 {engine} 自述的模型 id 不是非空字符串（{caps.get('model_id')!r}）：{VERSION_MISMATCH_ADVICE}")
-    # 测试目标相关的键（ADR 0049 决策 1、2）：顶层 targets **必有**（缺键即版本不一致，不再当「只有桌面网页」兜）；每个清单项的
-    # targets 可缺（使用方 step 未声明目标即只在桌面网页上有实现，见 step_targets）；会话预热支持键可缺。有则形态须合契约；
-    # 交集不在这里算、不改写对象（消费点经下面的纯函数取）。
-    if "targets" not in caps:
-        raise WorkerIncompatibleError(
-            engine, f"引擎 {engine} 的能力自述缺 targets（支持的测试目标）：{VERSION_MISMATCH_ADVICE}")
-    _validate_targets(engine, caps["targets"], where="顶层 targets", top_level=True)
-    for entry in caps["deterministic_steps"]:
-        if "targets" in entry:
-            _validate_targets(engine, entry["targets"], where=f"确定性 step 条目 {entry.get('pattern')!r} 的 targets",
-                              top_level=False)
-    if SESSION_WARMUP_KEY in caps and not isinstance(caps[SESSION_WARMUP_KEY], bool):
-        raise WorkerIncompatibleError(
-            engine,
-            f"引擎 {engine} 自述的会话预热支持键 {SESSION_WARMUP_KEY} 不是布尔值（{caps[SESSION_WARMUP_KEY]!r}）：{VERSION_MISMATCH_ADVICE}")
+            f"引擎 {engine} 的 worker 的能力自述不合 worker 协议版本 {WORKER_PROTOCOL_VERSION} 的约定："
+            f"{'；'.join(v.describe() for v in violations)}。没有用它执行。",
+            reported_protocol_version=reported)
     _CAPABILITIES_CACHE[key] = caps
     return caps
 
 
-# ---- 测试目标（ADR 0049）：契约校验、step 级缺键语义与交集都只在本模块这一处实现，plan / list-deterministic / doctor 只消费 ----
+# ---- 能力对象的契约（ADR 0036 决策 5、0049 决策 1、0038「概念模型」节下「镜像标注」段）----
+# 本机读 worker 的能力自述，与解读镜像的能力标注、对应关系记录里的能力对象，用的是同一份契约：`capability_violations` 核三种形态
+# 共有的键，自述另有三个必有键（`_self_description_violations`）。校验只给结构化的不合项，说明由各调用方按自己的情形拼；
+# 测试目标的交集与缺键语义也只在本模块实现，plan / list-deterministic / doctor 只消费。
 
 # 会话预热支持键（ADR 0049 决策 1、0051 决策 13）：顶层布尔，缺键即不支持；本机 --expose-local 对不声明的 worker 的拒绝
 # 归隧道那一侧，这里只定键名与形态。
 SESSION_WARMUP_KEY = "session_warmup"
+
+
+class CapabilityRule(Enum):
+    """能力对象里一个键不合的那一条约定。"""
+
+    MISSING = "missing"                                # 必有键缺席
+    WRONG_ENGINE = "wrong_engine"                      # 身份位 engine 不是所期望的引擎
+    NOT_BOOLEAN = "not_boolean"
+    NOT_NONEMPTY_STRING = "not_nonempty_string"
+    NOT_NONNEGATIVE_FINITE = "not_nonnegative_finite"
+    NOT_ARRAY = "not_array"
+    NOT_OBJECT = "not_object"
+    KEYWORDS = "keywords"                              # 不是 Given / When / Then 里不重复的非空子集
+    TARGETS = "targets"                                # 不合测试目标的约定（取值、组合、唯一性与各条目可带的键）
+
+
+# 说明里每个键后面括号里的一句（ADR 0037 决策 7「说明的要点」表的样例「缺 targets（支持的测试目标）」）。顶层键与确定性 step 条目里的
+# 键分两张表：同名的 targets 在两处含义不同。
+_TOP_KEY_LABELS: Final = {
+    "engine": "所属的引擎", "targets": "支持的测试目标", SESSION_WARMUP_KEY: "是否支持会话预热",
+    "min_grace_s": "最短停止宽限", "deterministic_steps": "确定性 step 清单", "model_id": "所用的模型",
+}
+_STEP_KEY_LABELS: Final = {"keywords": "接受的关键字", "targets": "有实现的测试目标"}
+_RULE_TEXT: Final = {
+    CapabilityRule.NOT_BOOLEAN: "不是布尔值",
+    CapabilityRule.NOT_NONEMPTY_STRING: "不是非空字符串",
+    CapabilityRule.NOT_NONNEGATIVE_FINITE: "不是非负的有限数",
+    CapabilityRule.NOT_ARRAY: "不是数组",
+    CapabilityRule.NOT_OBJECT: "不是对象",
+    CapabilityRule.KEYWORDS: "不是 Given、When、Then 里不重复的非空子集",
+    CapabilityRule.TARGETS: "不合测试目标的约定",
+}
+
+
+@dataclass(frozen=True)
+class CapabilityViolation:
+    """能力对象里的一个不合项：哪个键、不合哪一条。
+
+    key：从对象顶层起的路径——顶层键是 `("targets",)`；确定性 step 清单的第 i 项（从 0 起）是 `("deterministic_steps", i)`，
+    其中的键是 `("deterministic_steps", i, "keywords")`。found：`WRONG_ENGINE` 时对象里写的引擎，其余为 None。"""
+
+    key: tuple[str | int, ...]
+    rule: CapabilityRule
+    found: object = None
+
+    def describe(self) -> str:
+        """说明里「哪一项不合」的那一段，如「缺 targets（支持的测试目标）」「session_warmup（是否支持会话预热）不是布尔值」。
+        整句（主语、协议版本与结局）由调用方拼。"""
+        if len(self.key) == 1:
+            name = f"{self.key[0]}（{_TOP_KEY_LABELS[self.key[0]]}）"
+        else:
+            entry = f"{self.key[0]} 第 {self.key[1] + 1} 项"
+            name = entry if len(self.key) == 2 else f"{entry}的 {self.key[2]}（{_STEP_KEY_LABELS[self.key[2]]}）"
+        if self.rule is CapabilityRule.MISSING:
+            return f"缺 {name}"
+        if self.rule is CapabilityRule.WRONG_ENGINE:
+            shown = self.found if isinstance(self.found, str) else json.dumps(self.found, ensure_ascii=False)
+            return f"{name}写的是 {shown}"
+        return f"{name}{_RULE_TEXT[self.rule]}"
+
+
+def capability_violations(caps: Mapping, *, engine: str) -> list[CapabilityViolation]:
+    """能力对象的契约校验（纯函数），返回全部不合项（空表即合约定），按 engine、targets、session_warmup 的次序。
+
+    caps：已是 JSON 对象的能力对象——本机 worker 的能力自述、镜像的能力标注或对应关系记录里的能力对象。不是对象的情形由调用方先判：
+    各处的处置不同（自述读不出协议版本，记录算读不懂）。engine：期望的引擎（自述是所问的引擎，标注是推送给的引擎，记录是记录所在的
+    引擎）。各形态另有的身份位——自述里的 `schema_version`、标注与记录里的协议版本——由调用方先核：协议版本不同时不解读能力对象
+    （0038「镜像标注」段「读出」）。
+
+    只核三种形态共有的已知键，不认识的键忽略（ADR 0049 决策 1：同一协议版本下再新增可省的能力键不影响已有的读方）；只属于自述的
+    键出现在标注或记录里同样按不认识的键忽略：
+    - `engine` 必有，须等于 engine（`WRONG_ENGINE` 带上对象里写的值）；
+    - `targets` 必有，形态见 `_targets_conform`（顶层条目）；缺键不兜缺省（ADR 0049 决策 2）；
+    - 会话预热支持键可省，有则须是布尔值。"""
+    out: list[CapabilityViolation] = []
+    if "engine" not in caps:
+        out.append(CapabilityViolation(("engine",), CapabilityRule.MISSING))
+    elif caps["engine"] != engine:
+        out.append(CapabilityViolation(("engine",), CapabilityRule.WRONG_ENGINE, found=caps["engine"]))
+    if "targets" not in caps:
+        out.append(CapabilityViolation(("targets",), CapabilityRule.MISSING))
+    elif not _targets_conform(caps["targets"], top_level=True):
+        out.append(CapabilityViolation(("targets",), CapabilityRule.TARGETS))
+    if SESSION_WARMUP_KEY in caps and not isinstance(caps[SESSION_WARMUP_KEY], bool):
+        out.append(CapabilityViolation((SESSION_WARMUP_KEY,), CapabilityRule.NOT_BOOLEAN))
+    return out
+
+
+def _self_description_violations(caps: Mapping, *, engine: str) -> list[CapabilityViolation]:
+    """能力自述的契约校验（纯函数）：`capability_violations` 加上只属于自述的三个必有键（ADR 0036「5.」）。
+
+    - `min_grace_s`：非负有限数（bool 是 int 子类、单独挡）。把不合契约的值当 0 会让 core 的 grace 护栏形同废除。
+    - `deterministic_steps`：数组，每项是对象；条目的 `keywords` 可缺（未声明即接受 Given / When / Then 全部，ADR 0050 决策 1），
+      有则须是封闭集合里不重复的非空字符串数组（显式 null 也不合）；条目的 `targets` 可缺（只在桌面网页上有实现，见 `step_targets`），
+      有则形态见 `_targets_conform`（step 级条目）。不是数组时消费者（list-deterministic / doctor 计数）会拿 len() 崩在无关处。
+    - `model_id`：非空字符串。doctor 据它显示这台机器实际会用的模型（ADR 0004「模型版本选择策略」的 env 覆盖因此可见），
+      缺键或空串会把「不知道」伪装成「知道了」。"""
+    out = capability_violations(caps, engine=engine)
+    if "min_grace_s" not in caps:
+        out.append(CapabilityViolation(("min_grace_s",), CapabilityRule.MISSING))
+    elif not _is_finite_number(caps["min_grace_s"]) or caps["min_grace_s"] < 0:
+        out.append(CapabilityViolation(("min_grace_s",), CapabilityRule.NOT_NONNEGATIVE_FINITE))
+    steps = caps.get("deterministic_steps")
+    if "deterministic_steps" not in caps:
+        out.append(CapabilityViolation(("deterministic_steps",), CapabilityRule.MISSING))
+    elif not isinstance(steps, list):
+        out.append(CapabilityViolation(("deterministic_steps",), CapabilityRule.NOT_ARRAY))
+    else:
+        for i, entry in enumerate(steps):
+            if not isinstance(entry, dict):
+                out.append(CapabilityViolation(("deterministic_steps", i), CapabilityRule.NOT_OBJECT))
+                continue
+            # 先核元素类型再去重：非字符串元素进 set() 会抛 TypeError
+            kws = entry.get("keywords")
+            if "keywords" in entry and (not isinstance(kws, list) or not kws or not all(isinstance(k, str) for k in kws)
+                                        or len(set(kws)) != len(kws) or any(k not in ("Given", "When", "Then") for k in kws)):
+                out.append(CapabilityViolation(("deterministic_steps", i, "keywords"), CapabilityRule.KEYWORDS))
+            if "targets" in entry and not _targets_conform(entry["targets"], top_level=False):
+                out.append(CapabilityViolation(("deterministic_steps", i, "targets"), CapabilityRule.TARGETS))
+    if "model_id" not in caps:
+        out.append(CapabilityViolation(("model_id",), CapabilityRule.MISSING))
+    elif not isinstance(caps["model_id"], str) or not caps["model_id"]:
+        out.append(CapabilityViolation(("model_id",), CapabilityRule.NOT_NONEMPTY_STRING))
+    return out
 
 
 def _is_finite_number(x) -> bool:
@@ -710,43 +821,42 @@ def _is_finite_number(x) -> bool:
         return False
 
 
-def _validate_targets(engine: str, targets, *, where: str, top_level: bool) -> None:
-    """targets 数组的形态校验（ADR 0049 决策 1）：顶层 targets 必有（缺键由调用方按版本不一致拒绝），step 级只在键存在时调用；显式 null 不合契约；
-    每项 device 是字符串、ui_kinds 非空不重复，且每个 (device, ui_kind) 都在 core 的 VALID_TARGETS 里（两个维度的取值与合法组合
-    只在 model 定义一处，desktop 只有 web）；顶层条目 device 不重复、可带 max_session_s（正有限数、排除 bool）；step 级条目可带
-    requires（字符串数组、不重复，取值不核——取值集合归 worker 注册期校验，CLI 不另立第二事实源），且不出现 device / ui_kinds /
-    requires 三项完全相同的重复条目。
-    不合即 WorkerIncompatibleError（调用方不写缓存）。"""
-    bad = WorkerIncompatibleError(engine, f"引擎 {engine} 自述的{where}不合契约（{targets!r}）：{VERSION_MISMATCH_ADVICE}")
+def _targets_conform(targets, *, top_level: bool) -> bool:
+    """targets 数组合不合约定（ADR 0049 决策 1，纯函数）：显式 null 不合；每项 device 是字符串、ui_kinds 非空不重复，且每个
+    (device, ui_kind) 都在 core 的 VALID_TARGETS 里（两个维度的取值与合法组合只在 model 定义一处，desktop 只有 web）。
+    顶层条目（top_level）device 不重复、可带 max_session_s（正有限数、排除 bool）、不带 requires；step 级条目可带 requires（字符串数组、
+    不重复，取值不核——取值集合归 worker 注册期校验，CLI 不另立第二事实源）、不带 max_session_s，且不出现 device / ui_kinds /
+    requires 三项完全相同（只是元素顺序不同也算）的重复条目。"""
     if not isinstance(targets, list):
-        raise bad
+        return False
     seen: list[tuple] = []
     for t in targets:
         if not isinstance(t, dict) or not isinstance(t.get("device"), str):
-            raise bad
+            return False
         kinds = t.get("ui_kinds")
         if (not isinstance(kinds, list) or not kinds or not all(isinstance(k, str) for k in kinds)
                 or len(set(kinds)) != len(kinds) or any((t["device"], k) not in VALID_TARGETS for k in kinds)):
-            raise bad
+            return False
         if top_level:
             if "requires" in t:
-                raise bad
+                return False
             if "max_session_s" in t:
                 ms = t["max_session_s"]
                 if not _is_finite_number(ms) or ms <= 0:
-                    raise bad
+                    return False
             fingerprint: tuple = (t["device"],)
         else:
             if "max_session_s" in t:
-                raise bad
+                return False
             req = t.get("requires")
             if "requires" in t and (not isinstance(req, list) or not all(isinstance(r, str) for r in req)
                                     or len(set(req)) != len(req)):
-                raise bad  # 显式 null 与非字符串元素都不合契约（step_targets 会原样复制它）
-            fingerprint = (t["device"], frozenset(kinds), frozenset(req or ()))  # 元素相同只是顺序不同也算重复
+                return False  # 显式 null 与非字符串元素都不合契约（step_targets 会原样复制它）
+            fingerprint = (t["device"], frozenset(kinds), frozenset(req or ()))
         if fingerprint in seen:
-            raise bad
+            return False
         seen.append(fingerprint)
+    return True
 
 
 def _default_targets() -> list[dict]:
@@ -754,12 +864,9 @@ def _default_targets() -> list[dict]:
 
 
 def worker_targets(caps: dict) -> list[dict]:
-    """worker 支持的测试目标（ADR 0049 决策 2）：顶层 targets 必有，缺键不兜缺省——那是 worker 与命令行工具版本不一致，
-    `query_capabilities` 的契约校验已拒绝；绕过它的调用方（测试替身）给了没有 targets 的对象在这里 fail-loud。返回副本。"""
-    raw = caps.get("targets")
-    if raw is None:
-        raise WorkerIncompatibleError(str(caps.get("engine")), f"能力自述缺 targets（支持的测试目标）：{VERSION_MISMATCH_ADVICE}")
-    return [dict(t, ui_kinds=list(t["ui_kinds"])) for t in raw]
+    """worker 支持的测试目标（ADR 0049 决策 2），返回副本。caps 须已过契约校验（`capability_violations`）：顶层 targets 必有、
+    不兜缺省，没有它的对象在那里就被拒绝了。"""
+    return [dict(t, ui_kinds=list(t["ui_kinds"])) for t in caps["targets"]]
 
 
 def step_targets(entry: dict) -> list[dict]:
@@ -821,7 +928,7 @@ def unsupported_targets(declared: list[dict], supported: list[dict]) -> list[dic
     return out
 
 
-def match_deterministic(engine: str, items: list[dict], *, steps_dir: str | Path | None = None,
+def match_deterministic(engine: str, items: list[dict], *, cli_version: str | None, steps_dir: str | Path | None = None,
                         timeout_s: float = 60.0) -> list[dict | None]:
     """批量问某引擎 worker「这些 step 各命中哪条确定性模式」（ADR 0036 决策 4，plan 标注用）。
 
@@ -832,8 +939,10 @@ def match_deterministic(engine: str, items: list[dict], *, steps_dir: str | Path
     核对条目的 keywords 声明，不进模式匹配（ADR 0050 决策 1）。
     异常语义见 `_ask_worker`（非零退出 / 取不到两类）；调用方 plan 在此之前已核过能力自述的协议版本（ADR 0036 决策 4
     「匹配查询的前置」条：输入不带版本号，旧 worker 的回答形状可能完全合法），只对取不到降级。
+    cli_version：命令行工具自己的发行版本，交给定位链（同 `query_capabilities`）。
     """
-    return _ask_worker(engine, "--match-steps", what="确定性 step 查询", steps_dir=steps_dir,  # what 进用户可见的失败文案（ADR 0039：不带协议名）
+    wc = resolve_worker_cmd(engine, version=cli_version)
+    return _ask_worker(engine, wc, "--match-steps", what="确定性 step 查询", steps_dir=steps_dir,  # what 进用户可见的失败文案（ADR 0039：不带协议名）
                        timeout_s=timeout_s, payload=json.dumps(items, ensure_ascii=False).encode("utf-8"))
 
 

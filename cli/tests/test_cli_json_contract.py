@@ -349,7 +349,7 @@ def test_list_runs_json_keys_are_documented(tmp_path, monkeypatch, capsys):
 
 
 def test_list_engines_and_deterministic_json_keys_are_documented(monkeypatch, capsys):
-    def fake(name, *, version=None):
+    def fake(name, *, version):
         if name == "novaact":
             return compose.WorkerCmd(cmd=["python", "-m", "gherkai_worker_novaact"], cwd=None, source="同 venv 模块 gherkai_worker_novaact")
         raise compose.WorkerNotFoundError(name, "未找到")
@@ -357,7 +357,7 @@ def test_list_engines_and_deterministic_json_keys_are_documented(monkeypatch, ca
     _assert_documented(m._probe_engines(), section="list-engines")
     # list-deterministic：样例取真实命令的 --json 输出（worker 原样条目加 CLI 追加的 available_targets，ADR 0049 决策 6），
     # 以后 CLI 再追加键也进对照
-    monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, *, steps_dir=None, timeout_s=60.0: {
+    monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, *, cli_version, steps_dir=None, timeout_s=60.0: {
         "schema_version": 2, "engine": engine, "min_grace_s": 150.0, "model_id": "nova-act-v1.0",
         "targets": [{"device": "desktop", "ui_kinds": ["web"]}],
         "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "keywords": ["Given", "When"],
@@ -370,10 +370,10 @@ def test_list_engines_and_deterministic_json_keys_are_documented(monkeypatch, ca
 def _stub_local_doctor(monkeypatch):
     """doctor 本机各段的替身：两个引擎都定位得到、自述带全部键，没有部署 provider。"""
     monkeypatch.setattr(m.compose, "resolve_worker_cmd",
-                        lambda name, *, version=None: compose.WorkerCmd(cmd=["x"], cwd=None, source="s"))
+                        lambda name, *, version: compose.WorkerCmd(cmd=["x"], cwd=None, source="s"))
     monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [])
     monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (None, "没有可用的部署 provider"))
-    monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, *, steps_dir=None, timeout_s=60.0: {
+    monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, *, cli_version, steps_dir=None, timeout_s=60.0: {
         "schema_version": 2, "engine": engine, "min_grace_s": 150.0, "deterministic_steps": [],
         "targets": [{"device": "desktop", "ui_kinds": ["web"]}, {"device": "android", "ui_kinds": ["web"], "max_session_s": 8880}],
         "model_id": "nova-act-v1.0"})  # 自述六键齐（doctor 的模型行取 model_id、目标行取 targets，ADR 0036「5.」、0049 决策 6）

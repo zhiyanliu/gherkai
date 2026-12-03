@@ -364,7 +364,7 @@ def _assembled(holder, tmp_path, meta: RunMeta, *, region=None, profile=None):
     from gherkai_runtime import detached
 
     LocalRunStore(tmp_path, lock_holder=holder).create_run(meta, initial_run_state(meta, started_at="t0"))
-    return detached.assemble_local_run(meta, str(tmp_path), region=region, profile=profile)
+    return detached.assemble_local_run(meta, str(tmp_path), region=region, profile=profile, cli_version="1.5.0")
 
 
 def test_assembly_resolves_region_like_foreground(tmp_path, monkeypatch, lock_holder):
@@ -541,10 +541,10 @@ def test_assemble_local_run_starts_no_child_process(tmp_path, monkeypatch, lock_
     monkeypatch.setenv("GHERKAI_WORKER_NOVAACT_CMD", f"{sys.executable} {_ECHO}")
     monkeypatch.setenv("GHERKAI_WORKER_MIDSCENE_CMD", "node /fake/midscene-worker.mjs")
     grace_queries: list[str] = []
-    monkeypatch.setattr(compose, "engine_min_grace", lambda engine: grace_queries.append(engine) or 1.0)
+    monkeypatch.setattr(compose, "engine_min_grace", lambda engine, **kw: grace_queries.append(engine) or 1.0)
     _refuse_child_processes(monkeypatch)
 
-    parts = detached.assemble_local_run(meta, str(tmp_path), region=None, profile=None)
+    parts = detached.assemble_local_run(meta, str(tmp_path), region=None, profile=None, cli_version="1.5.0")
 
     assert compose.events_db_path(tmp_path, "run-p").is_file()
     assert grace_queries == []
@@ -552,6 +552,24 @@ def test_assemble_local_run_starts_no_child_process(tmp_path, monkeypatch, lock_
         assert parts.launcher._resolver(engine)._env["RUN_ID"] == "run-p", engine
     with pytest.raises(AssertionError, match="不应启动子进程"):
         subprocess.run([sys.executable, "-c", "pass"], check=False)
+
+
+def test_assemble_local_run_hands_the_cli_version_to_the_worker_lookups(tmp_path, monkeypatch, lock_holder):
+    """命令行工具自己的发行版本由后台推进进程传入（ADR 0037 决策 7 开头一段：由调用点传入），装配把它交给引擎的定位链（第四级取哪一份
+    worker 包）与停止宽限的查询（launch 时才问）。"""
+    from gherkai_core.persist import initial_run_state
+    from gherkai_runtime import compose, detached
+
+    meta = _def("run-v", max_concurrency=1)
+    LocalRunStore(tmp_path, detached=True, lock_holder=lock_holder).create_run(meta, initial_run_state(meta, started_at="t0"))
+    monkeypatch.setenv("AWS_REGION", "us-test-9")
+    seen: dict = {}
+    monkeypatch.setattr(compose, "build_engines", lambda **kw: seen.setdefault("engines", kw) and {"novaact": object()})
+    monkeypatch.setattr(compose, "engine_min_grace", lambda engine, **kw: seen.setdefault("grace", (engine, kw)) and 1.0)
+    parts = detached.assemble_local_run(meta, str(tmp_path), region=None, profile=None, cli_version="1.5.2")
+    assert seen["engines"]["cli_version"] == "1.5.2" and "grace" not in seen
+    assert parts.launcher._min_grace_fn("novaact") == 1.0
+    assert seen["grace"] == ("novaact", {"cli_version": "1.5.2"})
 
 
 def test_advance_local_run_uses_the_definition_it_is_given_not_the_record(tmp_path, monkeypatch, lock_holder):
@@ -571,9 +589,9 @@ def test_advance_local_run_uses_the_definition_it_is_given_not_the_record(tmp_pa
     env = {**os.environ, "WORKER_MODE": "pass"}
     monkeypatch.setattr(compose, "build_engines",
                         lambda **kw: {"novaact": SubprocessEngine(cmd=[sys.executable, _ECHO], env=env)})
-    monkeypatch.setattr(compose, "engine_min_grace", lambda _engine: 1.0)
+    monkeypatch.setattr(compose, "engine_min_grace", lambda _engine, **kw: 1.0)
 
-    parts = detached.assemble_local_run(meta, str(tmp_path), region=None, profile=None)
+    parts = detached.assemble_local_run(meta, str(tmp_path), region=None, profile=None, cli_version="1.5.0")
     detached.advance_local_run(parts, meta, poll_interval_s=0.01)
 
     state = LocalRunStore(tmp_path).load_run_state("run-mem")
@@ -597,9 +615,9 @@ def test_advance_local_run_takes_the_concurrency_from_the_definition(tmp_path, m
     env = {**os.environ, "WORKER_MODE": "silent"}
     monkeypatch.setattr(compose, "build_engines",
                         lambda **kw: {"novaact": SubprocessEngine(cmd=[sys.executable, _ECHO], env=env)})
-    monkeypatch.setattr(compose, "engine_min_grace", lambda _engine: 1.0)
+    monkeypatch.setattr(compose, "engine_min_grace", lambda _engine, **kw: 1.0)
 
-    parts = detached.assemble_local_run(meta, str(tmp_path), region=None, profile=None)
+    parts = detached.assemble_local_run(meta, str(tmp_path), region=None, profile=None, cli_version="1.5.0")
     detached.advance_local_run(parts, meta, poll_interval_s=0.02)
 
     state = LocalRunStore(tmp_path).load_run_state("run-c")
@@ -622,7 +640,7 @@ def test_advance_local_run_refuses_a_definition_without_concurrency(tmp_path, mo
     before = LocalRunStore(tmp_path).load_run_state("run-nc")
     monkeypatch.setenv("AWS_REGION", "us-test-9")
     monkeypatch.setattr(compose, "build_engines", lambda **kw: {"novaact": object()})
-    parts = detached.assemble_local_run(meta, str(tmp_path), region=None, profile=None)
+    parts = detached.assemble_local_run(meta, str(tmp_path), region=None, profile=None, cli_version="1.5.0")
 
     with pytest.raises(ValueError, match="并发上限"):
         detached.advance_local_run(parts, meta, poll_interval_s=0.01)
@@ -1681,7 +1699,7 @@ def test_advance_local_run_stops_when_saves_keep_failing(tmp_path, monkeypatch, 
     env = {**os.environ, "WORKER_MODE": "pass"}
     monkeypatch.setattr(compose, "build_engines",
                         lambda **kw: {"novaact": SubprocessEngine(cmd=[sys.executable, _ECHO], env=env)})
-    monkeypatch.setattr(compose, "engine_min_grace", lambda _engine: 1.0)
+    monkeypatch.setattr(compose, "engine_min_grace", lambda _engine, **kw: 1.0)
     stores: list[_FlakySaves] = []
     sleeps: list[float] = []
 
@@ -1690,7 +1708,7 @@ def test_advance_local_run_stops_when_saves_keep_failing(tmp_path, monkeypatch, 
         return RetryingResultStore(stores[-1], sleep=sleeps.append)
 
     monkeypatch.setattr(compose, "local_result_store", _always_failing)
-    parts = detached.assemble_local_run(meta, str(tmp_path), region=None, profile=None)
+    parts = detached.assemble_local_run(meta, str(tmp_path), region=None, profile=None, cli_version="1.5.0")
 
     with pytest.raises(OSError, match="No space left on device"):
         detached.advance_local_run(parts, meta, poll_interval_s=0.01)
