@@ -474,15 +474,15 @@
     "semantic_hash": ""
   },
   "docs/adr/0033-iac-aws-backend-and-composition-wiring.md": {
-    "mtime": 1796207322.0209818,
-    "seen": 1796207328.257005,
-    "ast_hash": "85c2e219a2ff8940db910d8f434e63d5",
+    "mtime": 1796273064.471743,
+    "seen": 1796273114.7778828,
+    "ast_hash": "c310d78c822376e0d0f95efa0815f2a4",
     "semantic_hash": ""
   },
   "docs/adr/0034-detached-batch-reconciler.md": {
-    "mtime": 1796268029.2338748,
-    "seen": 1796268069.7866392,
-    "ast_hash": "c8cc2bbc16a70909b8e3b5313daa76dc",
+    "mtime": 1796273064.4720376,
+    "seen": 1796273114.777884,
+    "ast_hash": "283298b65ff5379e640f93dc33c06a3a",
     "semantic_hash": ""
   },
   "engines/midscene/README.md": {
@@ -2994,15 +2994,15 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796271428.7674885,
-    "seen": 1796271434.2430139,
-    "ast_hash": "feb338d70ca0a133c413a6e466a2d862",
+    "mtime": 1796273096.0431461,
+    "seen": 1796273114.777905,
+    "ast_hash": "712a923f9e81efbb43e525cad5b1e1ef",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {
-    "mtime": 1796271428.6753316,
-    "seen": 1796271434.243003,
-    "ast_hash": "e16f098b567ec3deaf607bcab85db087",
+    "mtime": 1796273064.4724925,
+    "seen": 1796273114.7778938,
+    "ast_hash": "8875c687260db364e69ecb57f9d7dcd0",
     "semantic_hash": ""
   },
   "docs/journey/0019-comment-pointers-removed-pending-implementation.md": {
