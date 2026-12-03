@@ -12,6 +12,7 @@ from gherkai_core.adapters.event_log import SqliteEventLog
 from gherkai_core.adapters.event_log.sqlite import DB_PATH_MAX_BYTES
 from gherkai_core.model import Job, RunMeta, Scenario, Status, Step
 from gherkai_core.project import project
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 
 def _log(tmp_path) -> SqliteEventLog:
@@ -76,7 +77,7 @@ def test_records_feed_project_to_terminal(tmp_path):
     meta = RunMeta(run_id="r", created_at="t", jobs=(
         Job(scope_id="a", scope_name="a", engine="novaact",
             scenarios=(Scenario(id="a:1", name="s", steps=(Step(0, "Given", "x"),)),), timeout_s=300.0),
-    ), deadline_at="2026-01-01T01:00:00+00:00")
+    ), deadline_at="2026-01-01T01:00:00+00:00", worker_protocol_version=WORKER_PROTOCOL_VERSION)
     state = project(meta, log.records())
     assert state.jobs["a"].status == Status.PASSED
     assert state.jobs["a"].session_id == "s"
@@ -150,7 +151,7 @@ def test_records_reads_events_and_exits_from_one_snapshot(tmp_path, monkeypatch)
             self._conn = conn
 
         def execute(self, sql, *params):
-            if sql.lstrip().upper().startswith("SELECT"):
+            if sql.lstrip().upper().startswith("SELECT") and "sqlite_master" not in sql:  # 只数读两张表的那两条
                 selects.append(sql)
                 if len(selects) == 2:
                     writer.append_event("a", 3, '{"type":"scope_done","scopeId":"a"}', 3.0)
@@ -320,7 +321,8 @@ def test_records_truncate_a_scope_at_a_stored_line_that_does_not_parse(tmp_path)
     [cut] = [r for r in recs if r.kind == "truncated"]
     assert cut.reason == _CUT
     assert [r.scope_id for r in recs if r.kind == "exit"] == ["a"]
-    meta = RunMeta(run_id="r", created_at="t", deadline_at="2999-01-01T00:00:00+00:00", jobs=tuple(
+    meta = RunMeta(run_id="r", created_at="t", deadline_at="2999-01-01T00:00:00+00:00",
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION, jobs=tuple(
         Job(scope_id=s, scope_name=s, engine="novaact", scenarios=(Scenario(id=f"{s}:1", name="s", steps=(Step(0, "Given", "x"),)),),
             timeout_s=300.0) for s in ("a", "b")))
     state = project(meta, recs)
@@ -375,3 +377,287 @@ def test_truncate_scope_stops_at_the_first_violation():
 
     with pytest.raises(KeyError):
         truncate_scope("s", [(1, "ok")], decode=defect, position=lambda e: e[0])
+
+
+# ---- 只读的读方（`SqliteEventReader`，explain 补取用；ADR 0037 决策 7「读的一方」末条：读时不执行建表与库的设置）----
+# 读方以只读方式打开、不建表、不设 WAL；只读目录里的 WAL 库能否读、读时会不会建出 -wal 与 -shm，是解释器自带的 SQLite 的真实行为，
+# 这几条用真实的文件与目录权限守住。
+
+def _written(tmp_path):
+    """建 run 的进程写下的库：一个 scope 的两条事件与它的退出记录，写方的连接都已关闭。返回库文件的路径。"""
+    path = tmp_path / "run" / "events.db"
+    log = SqliteEventLog(path)
+    log.append_event("a", 1, '{"type":"scope_started","scopeId":"a","sessionId":"s1"}', 100.0)
+    log.append_event("a", 2, '{"type":"scope_done","scopeId":"a"}', 101.0)
+    log.record_exit("a", 0)
+    return path
+
+
+def test_the_reader_reads_what_the_writer_reads(tmp_path):
+    from gherkai_core.adapters.event_log import SqliteEventReader
+
+    path = _written(tmp_path)
+    assert SqliteEventReader(path).records() == SqliteEventLog(path).records()
+
+
+def test_the_reader_neither_creates_tables_nor_changes_the_journal_mode(tmp_path):
+    """读方不建表、不设 WAL：库文件在而没有表时按没有记录读（建 run 的进程在建表之前就已退出），读完库里仍没有表；不是 WAL 的库读完
+    仍不是。库文件与它所在的目录都不在时，读方构造时不建目录，读取时报错（调用方在构造之前先看库文件在不在）。"""
+    import sqlite3
+
+    import pytest
+
+    from gherkai_core.adapters.event_log import SqliteEventReader
+
+    path = tmp_path / "events.db"
+    path.write_bytes(b"")  # 空文件是一个没有表的 SQLite 库
+    assert SqliteEventReader(path).records() == []
+    conn = sqlite3.connect(path)
+    try:
+        assert conn.execute("SELECT name FROM sqlite_master").fetchall() == []
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+    finally:
+        conn.close()
+    missing = tmp_path / "no-such-run" / "events.db"
+    reader = SqliteEventReader(missing)
+    assert not missing.parent.exists()
+    with pytest.raises(sqlite3.OperationalError):
+        reader.records()
+    assert not missing.parent.exists()
+
+
+def test_the_reader_reads_a_database_with_only_one_of_the_two_tables(tmp_path):
+    """库里只有一张表时另一张按没有行读，不报错。"""
+    import sqlite3
+
+    from gherkai_core.adapters.event_log import SqliteEventReader
+
+    path = tmp_path / "events.db"
+    conn = sqlite3.connect(path)
+    with conn:
+        conn.execute("CREATE TABLE events (scope_id TEXT NOT NULL, seq INTEGER NOT NULL, line TEXT NOT NULL,"
+                     " emit_ts REAL NOT NULL, PRIMARY KEY (scope_id, seq))")
+        conn.execute("INSERT INTO events VALUES ('a', 1, '{\"type\":\"scope_started\",\"scopeId\":\"a\"}', 1.0)")
+    conn.close()
+    recs = SqliteEventReader(path).records()
+    assert [(r.kind, r.scope_id, r.seq) for r in recs] == [("event", "a", 1)]
+
+
+def test_the_reader_reads_a_database_in_a_read_only_directory_without_touching_it(tmp_path):
+    """run 目录不可写、写方的连接都已关闭（目录里没有 -wal 与 -shm）：读方照常读出全部记录，不因只读报错；库文件的修改时间不变，目录里
+    不多出 -wal 与 -shm（SQLite 在这种目录里以只读方式打开 WAL 库会拒绝，读方改用 immutable 打开）。"""
+    import pytest
+
+    from gherkai_core.adapters.event_log import SqliteEventReader
+
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root 不受目录权限限制")
+    path = _written(tmp_path)
+    expected = SqliteEventLog(path).records()
+    assert sorted(p.name for p in path.parent.iterdir()) == ["events.db"]
+    before = path.stat().st_mtime_ns
+    path.parent.chmod(0o555)
+    try:
+        assert SqliteEventReader(path).records() == expected
+        assert sorted(p.name for p in path.parent.iterdir()) == ["events.db"]
+        assert path.stat().st_mtime_ns == before
+    finally:
+        path.parent.chmod(0o755)
+
+
+def test_the_reader_sees_what_a_writer_still_connected_has_committed_in_a_read_only_directory(tmp_path):
+    """写方的连接还开着（目录里有 -wal 与 -shm）时目录变成不可写：读方以只读方式打开、读到写方已提交、还在 WAL 里的事件，不改用
+    immutable（那会跳过 WAL 里的内容）。"""
+    import sqlite3
+
+    import pytest
+
+    from gherkai_core.adapters.event_log import SqliteEventReader
+
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root 不受目录权限限制")
+    path = _written(tmp_path)
+    held = sqlite3.connect(path)  # 一个开着的写方连接：最后一个连接关闭之前 -wal 与 -shm 都在
+    try:
+        with held:
+            held.execute("INSERT INTO events VALUES ('b', 1, '{\"type\":\"scope_started\",\"scopeId\":\"b\"}', 1.0)")
+        assert {"events.db-wal", "events.db-shm"} <= {p.name for p in path.parent.iterdir()}
+        path.parent.chmod(0o555)
+        try:
+            recs = SqliteEventReader(path).records()
+        finally:
+            path.parent.chmod(0o755)
+        assert ("b", 1) in {(r.scope_id, r.seq) for r in recs if r.kind == "event"}
+    finally:
+        held.close()
+
+
+# 只读的文件系统上以只读方式打开 WAL 库以 SQLITE_CANTOPEN 失败，-wal 与 -shm 在不在都一样（macOS 上的只读磁盘映像实测，见
+# `SqliteEventReader` 的类说明）。测试里没有常驻的只读挂载：这一次失败由替身给出，目录不可写由目录权限给出，库与两个文件是真实的。
+
+def _failing_read_only_open(monkeypatch, code: int, message: str) -> list[str]:
+    """读方以只读方式打开（不带 immutable）的那一次连接抛错误码为 code 的 OperationalError，其余连接照常。返回读方各次连接的 URI。"""
+    import sqlite3
+
+    from gherkai_core.adapters.event_log import sqlite as sqlite_module
+
+    uris: list[str] = []
+    real_connect = sqlite3.connect
+
+    def connect(database, *args, **kwargs):
+        if kwargs.get("uri"):
+            uris.append(str(database))
+            if str(database).endswith("?mode=ro"):
+                error = sqlite3.OperationalError(message)
+                error.sqlite_errorcode = code
+                raise error
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite_module.sqlite3, "connect", connect)
+    return uris
+
+
+def _read_only_dir(path):
+    """把库所在的目录改成不可写，退出时改回。root 不受目录权限限制，跳过。"""
+    import contextlib
+
+    import pytest
+
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root 不受目录权限限制")
+
+    @contextlib.contextmanager
+    def held():
+        path.parent.chmod(0o555)
+        try:
+            yield
+        finally:
+            path.parent.chmod(0o755)
+
+    return held()
+
+
+def test_the_reader_reads_a_database_on_a_read_only_file_system(tmp_path, monkeypatch):
+    """只读打开以 SQLITE_CANTOPEN 失败、目录不可写：-wal 不在，或为空（之前在可写的目录里读过一次，留下空的 -wal 与 -shm）时，已提交的
+    内容都在库文件里，读方改用 immutable 读出全部记录。"""
+    import sqlite3
+
+    from gherkai_core.adapters.event_log import SqliteEventReader
+
+    clean = _written(tmp_path / "clean")
+    leftover = _written(tmp_path / "leftover")
+    # 写方的连接最后一个关闭时删去 -wal 与 -shm，所以先由写方读出预期，再由读方读一次留下两个文件
+    expected = {path: SqliteEventLog(path).records() for path in (clean, leftover)}
+    SqliteEventReader(leftover).records()
+    assert (leftover.parent / "events.db-wal").stat().st_size == 0 and (leftover.parent / "events.db-shm").exists()
+    assert sorted(p.name for p in clean.parent.iterdir()) == ["events.db"]
+    uris = _failing_read_only_open(monkeypatch, sqlite3.SQLITE_CANTOPEN, "unable to open database file")
+    for path in (clean, leftover):
+        uris.clear()
+        with _read_only_dir(path):
+            assert SqliteEventReader(path).records() == expected[path]
+        assert [u.rsplit("?", 1)[1] for u in uris] == ["mode=ro", "mode=ro&immutable=1"]
+
+
+def test_the_reader_does_not_skip_committed_wal_content_on_a_read_only_file_system(tmp_path, monkeypatch):
+    """只读打开以 SQLITE_CANTOPEN 失败、目录不可写，-wal 里有已提交而还没写回库文件的内容：原样抛出，不改用 immutable（那会漏掉这些
+    内容，把对应的 step 显示成没有执行过）。"""
+    import sqlite3
+
+    import pytest
+
+    from gherkai_core.adapters.event_log import SqliteEventReader
+
+    path = _written(tmp_path)
+    held = sqlite3.connect(path)  # 开着的写方连接：最后一个连接关闭之前，提交的内容留在 -wal 里
+    try:
+        with held:
+            held.execute("INSERT INTO events VALUES ('b', 1, '{\"type\":\"scope_started\",\"scopeId\":\"b\"}', 1.0)")
+        assert (path.parent / "events.db-wal").stat().st_size > 0
+        uris = _failing_read_only_open(monkeypatch, sqlite3.SQLITE_CANTOPEN, "unable to open database file")
+        with _read_only_dir(path), pytest.raises(sqlite3.OperationalError) as caught:
+            SqliteEventReader(path).records()
+    finally:
+        held.close()
+    assert caught.value.sqlite_errorcode == sqlite3.SQLITE_CANTOPEN
+    assert [u.rsplit("?", 1)[1] for u in uris] == ["mode=ro"]
+
+
+def test_the_reader_reads_the_database_file_alone_only_when_it_cannot_write_the_directory(tmp_path, monkeypatch):
+    """只读打开以 SQLITE_CANTOPEN 失败而目录可写（失败另有原因）：原样抛出，不改用 immutable。"""
+    import sqlite3
+
+    import pytest
+
+    from gherkai_core.adapters.event_log import SqliteEventReader
+
+    path = _written(tmp_path)
+    uris = _failing_read_only_open(monkeypatch, sqlite3.SQLITE_CANTOPEN, "unable to open database file")
+    with pytest.raises(sqlite3.OperationalError):
+        SqliteEventReader(path).records()
+    assert [u.rsplit("?", 1)[1] for u in uris] == ["mode=ro"]
+
+
+def test_the_reader_raises_other_failures_of_the_read_only_open(tmp_path, monkeypatch):
+    """只读打开以别的错误失败（如写方正在写时的 SQLITE_BUSY）：即使目录不可写、-wal 不在，也原样抛出，不改用 immutable（不加锁地读
+    正在写的库可能读到不一致的页）。"""
+    import sqlite3
+
+    import pytest
+
+    from gherkai_core.adapters.event_log import SqliteEventReader
+
+    path = _written(tmp_path)
+    uris = _failing_read_only_open(monkeypatch, sqlite3.SQLITE_BUSY, "database is locked")
+    with _read_only_dir(path), pytest.raises(sqlite3.OperationalError) as caught:
+        SqliteEventReader(path).records()
+    assert caught.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+    assert [u.rsplit("?", 1)[1] for u in uris] == ["mode=ro"]
+
+
+def test_the_reader_reads_events_and_exits_from_one_snapshot(tmp_path, monkeypatch):
+    """读方与写方的 `records()` 同一种读法：两张表在同一读事务内读取。读方的连接在读两张表之间，写方先提交末尾事件、再提交退出记录，
+    结果里两者要么都在、要么都不在（同 `test_records_reads_events_and_exits_from_one_snapshot`）。"""
+    import sqlite3
+
+    from gherkai_core.adapters.event_log import SqliteEventReader
+    from gherkai_core.adapters.event_log import sqlite as sqlite_module
+
+    path = tmp_path / "events.db"
+    writer = SqliteEventLog(path)
+    writer.append_event("a", 1, '{"type":"scope_started","scopeId":"a"}', 1.0)
+    writer.append_event("a", 2, '{"type":"scenario_done","scenarioId":"a:1","status":"passed"}', 2.0)
+    selects: list[str] = []
+    real_connect = sqlite3.connect
+
+    class _Interleaving:
+        def __init__(self, conn) -> None:
+            self._conn = conn
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+        def __enter__(self):
+            self._conn.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._conn.__exit__(*exc)
+
+        def execute(self, sql, *params):
+            if sql.lstrip().upper().startswith("SELECT") and "sqlite_master" not in sql:
+                selects.append(sql)
+                if len(selects) == 2:
+                    writer.append_event("a", 3, '{"type":"scope_done","scopeId":"a"}', 3.0)
+                    writer.record_exit("a", 0)
+            return self._conn.execute(sql, *params)
+
+    def connect(database, *args, **kwargs):
+        conn = real_connect(database, *args, **kwargs)
+        return _Interleaving(conn) if "mode=ro" in str(database) else conn  # 只包读方的只读连接
+
+    monkeypatch.setattr(sqlite_module.sqlite3, "connect", connect)
+    recs = SqliteEventReader(path).records()
+    assert len(selects) == 2, "读方没有分两条 SELECT 读两表，插入点不在两次读取之间"
+    seqs = {r.seq for r in recs if r.kind == "event"}
+    assert (3 in seqs) == any(r.kind == "exit" for r in recs)

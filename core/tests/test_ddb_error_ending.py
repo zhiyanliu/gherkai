@@ -22,6 +22,7 @@ import pytest
 
 from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Status, Step
 from gherkai_core.run_status import DEFINITION_CONTRACT_REASON, RUN_ENDINGS, CommitOutcome
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.conftest import jobs_objects_for
 
 _T0 = "2026-11-25T00:00:00Z"
@@ -36,6 +37,7 @@ def _meta(run_id: str, scope_ids: tuple[str, ...]) -> RunMeta:
             scenarios=(Scenario(id=f"{s}:1", name="s", steps=(Step(index=0, keyword="Given", text="x"),)),))
         for s in scope_ids)
     return RunMeta(run_id=run_id, created_at=_T0, jobs=jobs, deadline_at="2026-11-25T01:00:00+00:00",
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION,
                    worker_task_defs={"novaact": "arn:aws:ecs:us-east-1:111122223333:task-definition/w:1"})
 
 

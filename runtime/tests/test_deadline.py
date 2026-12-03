@@ -9,6 +9,7 @@ import pytest
 from gherkai_core.model import Job
 from gherkai_core.run_deadline import overdue_at
 from gherkai_core.serialize import instant_from_iso, instant_to_iso
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose, deadline
 
 
@@ -59,7 +60,8 @@ def test_record_instants_read_by_the_core_rules_round_trip_in_the_same_form():
     got = deadline.compute_deadline_at(created, [_job("a", 300.0)], per_job_tail_s=210.0)
     for written in (created, got):
         assert instant_to_iso(instant_from_iso(written)) == written
-    meta = RunMeta(run_id="r", created_at=created, jobs=(_job("a", 300.0),), deadline_at=got)
+    meta = RunMeta(run_id="r", created_at=created, jobs=(_job("a", 300.0),), deadline_at=got,
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
     assert (deadline_of(meta) - instant_from_iso(created)).total_seconds() == 1410.0
 
 

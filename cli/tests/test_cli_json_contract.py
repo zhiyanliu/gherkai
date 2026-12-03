@@ -18,6 +18,7 @@ from gherkai_core.project import assemble_run_result
 from gherkai_core.run_status import RUN_ENDINGS
 from gherkai_core.serialize import run_state_to_dict
 from gherkai_core.target import validate_job_definition
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 from gherkai_cli import __main__ as m
 from gherkai_cli import render
@@ -173,6 +174,7 @@ def _sample_run_result() -> M.RunResult:
                     scenarios=(M.Scenario(id="s.feature:3", name="没有启动", steps=(M.Step(0, "Then", "对吗"),)),),
                     timeout_s=300.0)
     meta = _mk(M.RunMeta, run_id="r", created_at="t", deadline_at="2026-01-01T01:00:00+00:00",
+               worker_protocol_version=WORKER_PROTOCOL_VERSION,
                jobs=(job, dev_job, ios_job, unstarted), max_concurrency=2, steps_dir="/p/steps",
                worker_variant="base", worker_task_defs={"novaact": "arn"}, extra_http_headers=(("X-Test", "y"),))
     claimed = "2026-01-01T00:00:01+00:00"
@@ -513,7 +515,8 @@ def test_explain_json_for_jobs_ended_while_running_is_documented():
              SessionClosed(scope_id="d1.feature:3", name="n-a", release="confirmed", session_id=_DF_ARN, observed_s=42.0)]
     events = [EventRecord(scope_id="d1.feature:3", kind="event", seq=i, emit_ts=float(i), event=e) for i, e in enumerate(lines, 1)]
     recovered, truncations, errors = m._explain_recover(skeletons, lambda scope_ids: (events, None), states=states,
-                                                        unclaimed=frozenset(), claimed_without=frozenset(states), events_retention_s=None)
+                                                        unclaimed=frozenset(), claimed_without=frozenset(states), events_retention_s=None,
+                                                        recorded_protocol=WORKER_PROTOCOL_VERSION)
     results, sources = m._explain_session_views(skeletons, without_detail=frozenset(states), claimed_without=frozenset(states),
                                                 recovered=recovered, truncations=truncations)
     doc = render.explain_to_dict(run_id="r", status="aborted", results=results, session_sources=sources, recovered=recovered,

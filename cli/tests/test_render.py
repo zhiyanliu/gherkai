@@ -20,6 +20,7 @@ from gherkai_core.model import (
     Votes,
 )
 from gherkai_core.run_status import RUN_ENDINGS
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 from gherkai_cli import render
 
@@ -44,7 +45,8 @@ def _result(jobs, details=(), *, ended=None, run_message=None, duration_ms=None,
             states[j.scope_id] = JobState(j.scope_id, status, message=message)
         else:
             states[j.scope_id] = JobState(j.scope_id, Status.PENDING)
-    meta = RunMeta(run_id=run_id, created_at="", jobs=tuple(jobs), deadline_at="2026-01-01T01:00:00+00:00")
+    meta = RunMeta(run_id=run_id, created_at="", jobs=tuple(jobs), deadline_at="2026-01-01T01:00:00+00:00",
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
     state = RunState(run_id=run_id, status=run_status_of(js.status for js in states.values()), jobs=states, message=run_message)
     return assemble_run_result(meta, state, list(details), duration_ms=duration_ms)
 
@@ -250,7 +252,8 @@ def test_run_tree_takes_the_job_status_from_the_run_state():
 
     job = Job(scope_id="s", scope_name="s", engine="novaact", scenarios=(), timeout_s=300.0)
     jr = JobResult(job=job, status=Status.PASSED)
-    meta = RunMeta(run_id="r", created_at="", jobs=(job,), deadline_at="2026-01-01T01:00:00+00:00")
+    meta = RunMeta(run_id="r", created_at="", jobs=(job,), deadline_at="2026-01-01T01:00:00+00:00",
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
     state = RunState(run_id="r", status=Status.ERROR, jobs={"s": JobState("s", Status.ERROR)})
     root = render.run_tree(assemble_run_result(meta, state, [jr], duration_ms=None))
     assert str(root.label) == "运行结果  总状态: error"

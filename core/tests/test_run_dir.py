@@ -36,6 +36,7 @@ from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.adapters.run_store.run_dir import Boundary, LockState
 from gherkai_core.errors import RunAlreadyExists
 from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Status, Step
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 # conftest 的自动替身在用例开始时才换上，导入时取到的是真实的取法
 _REAL_FILESYSTEM_TYPE = run_dir.filesystem_type
@@ -46,7 +47,8 @@ _TIMEOUT_S = 30
 def _meta(run_id: str, scope_ids=("a",), created_at: str = "2026-11-21T00:00:00Z") -> RunMeta:
     jobs = tuple(Job(scope_id=s, scope_name=s, engine="midscene", timeout_s=300.0,
                      scenarios=(Scenario(id=f"{s}:1", name="sc", steps=(Step(0, "Given", "x"),)),)) for s in scope_ids)
-    return RunMeta(run_id=run_id, created_at=created_at, jobs=jobs, deadline_at="2026-11-21T01:00:00+00:00")
+    return RunMeta(run_id=run_id, created_at=created_at, jobs=jobs, deadline_at="2026-11-21T01:00:00+00:00",
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
 
 
 def _pending(run_id: str, scope_ids=("a",)) -> RunState:
@@ -783,10 +785,12 @@ import json, os, subprocess, sys, time
 from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.adapters.run_store.run_dir import HoldUntilExit
 from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Status, Step
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 a = json.loads(sys.argv[1])
 job = Job(scope_id="a", scope_name="a", engine="midscene", timeout_s=300.0,
           scenarios=(Scenario(id="a:1", name="sc", steps=(Step(0, "Given", "x"),)),))
-meta = RunMeta(run_id="r", created_at="t", jobs=(job,), deadline_at="2026-11-21T01:00:00+00:00")
+meta = RunMeta(run_id="r", created_at="t", jobs=(job,), deadline_at="2026-11-21T01:00:00+00:00",
+               worker_protocol_version=WORKER_PROTOCOL_VERSION)
 state = RunState(run_id="r", status=Status.PENDING, jobs={"a": JobState("a", Status.PENDING)}, started_at="t")
 held = []
 
@@ -913,11 +917,13 @@ import json, os, subprocess, sys, threading, time
 from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.adapters.run_store.run_dir import HoldUntilExit
 from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Status, Step
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 a = json.loads(sys.argv[1])
 work, mode = a["work"], a["mode"]
 job = Job(scope_id="a", scope_name="a", engine="midscene", timeout_s=300.0,
           scenarios=(Scenario(id="a:1", name="sc", steps=(Step(0, "Given", "x"),)),))
-meta = RunMeta(run_id="r", created_at="t", jobs=(job,), deadline_at="2026-11-21T01:00:00+00:00")
+meta = RunMeta(run_id="r", created_at="t", jobs=(job,), deadline_at="2026-11-21T01:00:00+00:00",
+               worker_protocol_version=WORKER_PROTOCOL_VERSION)
 state = RunState(run_id="r", status=Status.PENDING, jobs={"a": JobState("a", Status.PENDING)}, started_at="t")
 held = []
 real_fstat = os.fstat

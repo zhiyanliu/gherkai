@@ -896,8 +896,11 @@ def _gate_definition(run_id: str, common, backend: _Backend) -> _GateResult:
     - 头里的记录格式版本不是后端的（缺这个属性读作 0）：error 变体，原因取记录格式版本不合的那一句，之后清扫；不取 jobs 对象，也不按
       后端的格式读运行态的其余部分；
     - 是后端的：按后端的格式读运行态的其余部分（`state_from_common`，用第一步读到的条目），读不出与第一步「公共部分读不出」同样处理；
-      读得出时取 jobs 对象、读整份运行定义（`meta_from_head`，头不另读），不可用即 error 变体之后清扫：定义违约与 jobs 对象已不在取
-      「提交记录不完整或形态不对」那一句，缺任务定义修订取没有记下 worker 镜像的那一句。jobs 对象已不在凭「键不存在」认出（ADR 0030
+      读得出时取 jobs 对象、读整份运行定义（`meta_from_head`，头不另读），不可用即 error 变体之后清扫：定义违约（含运行定义里的
+      `worker_protocol_version` 缺键、为 null 或不是整数，由读端认出）与 jobs 对象已不在取「提交记录不完整或形态不对」那一句；运行定义
+      记下的 worker 协议版本与后端的（`wire.WORKER_PROTOCOL_VERSION`）不同取协议版本不合的那一句，这个 run 按别的格式写出处理（ADR 0037
+      决策 7「后端遇到别的格式写出的 run」），不再按后端的协议解读它运行定义里的其余各项，所以先于缺任务定义修订判断；缺任务定义修订
+      取没有记下 worker 镜像的那一句。后端比的是自己代码里的常量，不读数据版本参数。jobs 对象已不在凭「键不存在」认出（ADR 0030
       决定六「jobs 对象取不到时」的后端一项）：本 Lambda 的执行角色有桶的列举权限（ADR 0033「资源清单」10.），缺键得到的就是它；取回
       jobs 对象时别的错误（含拒绝访问）与读头的错误一样原样抛出，记为这条记录的失败，由之后的触发再读——拒绝访问不能确认对象已不在，
       记成 error 会把一次可能恢复的故障永久定下。
@@ -910,8 +913,14 @@ def _gate_definition(run_id: str, common, backend: _Backend) -> _GateResult:
     from gherkai_core.adapters.run_store.ddb import RunStateUnreadable
     from gherkai_core.adapters.run_store.jobs_object import JobsObjectFailure, JobsObjectUnreadable
     from gherkai_core.errors import DefinitionContractError
-    from gherkai_core.run_status import DEFINITION_CONTRACT_REASON, NO_WORKER_IMAGES_REASON, format_mismatch_reason
+    from gherkai_core.run_status import (
+        DEFINITION_CONTRACT_REASON,
+        NO_WORKER_IMAGES_REASON,
+        format_mismatch_reason,
+        protocol_mismatch_reason,
+    )
     from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
+    from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
     run_store = backend.run_store
     head = run_store.read_head(run_id)
@@ -936,6 +945,8 @@ def _gate_definition(run_id: str, common, backend: _Backend) -> _GateResult:
         if exc.failure is not JobsObjectFailure.MISSING:
             raise
         return _end_as_error(run_id, DEFINITION_CONTRACT_REASON, str(exc), backend)
+    if meta.worker_protocol_version != WORKER_PROTOCOL_VERSION:
+        return _end_as_error(run_id, protocol_mismatch_reason(meta.worker_protocol_version), None, backend)
     if not meta.worker_task_defs:
         return _end_as_error(run_id, NO_WORKER_IMAGES_REASON, None, backend)
     return _GateResult(_Gate.ADMITTED, meta)

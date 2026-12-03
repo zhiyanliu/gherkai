@@ -13,6 +13,7 @@ from gherkai_core import run_deadline as rd
 from gherkai_core.errors import DefinitionContractError
 from gherkai_core.model import RunMeta
 from gherkai_core.serialize import instant_from_iso, instant_to_iso, run_meta_from_dict, run_meta_to_dict
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 UTC = timezone.utc
 DEADLINE = datetime(2026, 11, 15, 10, 0, 0, tzinfo=UTC)
@@ -108,7 +109,8 @@ def test_job_cutoff_keeps_sub_second_budgets():
 
 
 def _meta(deadline_at: str) -> RunMeta:
-    return RunMeta(run_id="r", created_at="2026-11-15T08:00:00+00:00", jobs=(), deadline_at=deadline_at)
+    return RunMeta(run_id="r", created_at="2026-11-15T08:00:00+00:00", jobs=(), deadline_at=deadline_at,
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
 
 
 def test_deadline_of_reads_the_definition_into_an_aware_datetime():

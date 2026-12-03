@@ -35,6 +35,7 @@ import itertools
 import pytest
 
 from gherkai_core.model import JobState, RunMeta, RunState, Status
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.conftest import jobs_objects_for
 
 
@@ -46,7 +47,8 @@ def _meta(run_id: str = "run-1", *scope_ids: str) -> RunMeta:
             scenarios=(Scenario(id=f"{s}:1", name="s", steps=(Step(index=0, keyword="Given", text="x"),)),), timeout_s=300.0)
         for s in ids
     )
-    return RunMeta(run_id=run_id, created_at="2026-07-19T00:00:00Z", jobs=jobs, deadline_at="2026-01-01T01:00:00+00:00")
+    return RunMeta(run_id=run_id, created_at="2026-07-19T00:00:00Z", jobs=jobs, deadline_at="2026-01-01T01:00:00+00:00",
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
 
 
 def _initial(meta: RunMeta, hwm: int | None = None) -> RunState:
@@ -603,7 +605,8 @@ def _only_jobs_already_terminal(run_store) -> RunState:
 def test_create_run_rejects_a_definition_without_jobs(run_store):
     """建 run 的入口拒绝没有 job 的运行定义（两个 adapter 对拍，ADR 0031 决定三「取法」）：抛 ValueError，什么都不写。run 的终态只由
     job 的终态写与结束写带出，没有 job 的 run 建得出来就没有任何一次写能使它结束。"""
-    meta = RunMeta(run_id="run-1", created_at="2026-07-19T00:00:00Z", jobs=(), deadline_at="2026-01-01T01:00:00+00:00")
+    meta = RunMeta(run_id="run-1", created_at="2026-07-19T00:00:00Z", jobs=(), deadline_at="2026-01-01T01:00:00+00:00",
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
     with pytest.raises(ValueError, match="没有 job"):
         run_store.create_run(meta, RunState(run_id="run-1", status=Status.PENDING, jobs={}))
     assert run_store.load_run_state("run-1") is None and run_store.load_run_meta("run-1") is None

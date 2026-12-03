@@ -33,6 +33,7 @@ from gherkai_core.persist import FinalizedRun, RunPersistence, initial_run_state
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
 from gherkai_core.schedule import Execution
 from gherkai_core.serialize import instant_to_iso
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.fake_engine import FAR_DEADLINE
 
 _CLAIMED = datetime(2030, 1, 1, 8, 0, 0, tzinfo=timezone.utc)
@@ -45,7 +46,8 @@ def _job(scope_id: str) -> Job:
 
 
 def _meta(run_id: str, scope_ids: list[str]) -> RunMeta:
-    return RunMeta(run_id=run_id, created_at="t0", jobs=tuple(_job(s) for s in scope_ids), deadline_at=FAR_DEADLINE)
+    return RunMeta(run_id=run_id, created_at="t0", jobs=tuple(_job(s) for s in scope_ids), deadline_at=FAR_DEADLINE,
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
 
 
 def _jr(scope_id: str, status: Status = Status.PASSED, session_id: str | None = None) -> JobResult:
@@ -825,7 +827,7 @@ def test_deadline_finalize_ends_unstarted_jobs_by_the_end_write(tmp_path, lock_h
     base = datetime(2030, 1, 1, tzinfo=timezone.utc)
     p, run_store, result_store, _ = _local(tmp_path, ("a", "b"), lock_holder=lock_holder)
     meta = RunMeta(run_id="r", created_at="t0", jobs=_meta("r", ["a", "b"]).jobs,
-                   deadline_at=(base + timedelta(seconds=1000)).isoformat())
+                   deadline_at=(base + timedelta(seconds=1000)).isoformat(), worker_protocol_version=WORKER_PROTOCOL_VERSION)
 
     class _Sink(CollectSink):  # a 的内容一完整，墙钟就越过停止启动的时刻（期限减 60 秒）
         def __call__(self, job, event) -> None:

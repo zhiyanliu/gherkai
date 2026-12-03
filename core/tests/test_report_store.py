@@ -21,6 +21,7 @@ from gherkai_core.model import (
     Votes,
 )
 from gherkai_core.project import assemble_run_result
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 
 def _uri_to_path(uri: str) -> Path:
@@ -41,7 +42,7 @@ def _rr(run_id: str, jobs: list[JobResult], *, status: Status, duration_ms: floa
     状态与说明；原生量合计由明细求和。"""
     ended = tuple(Job(scope_id=sid, scope_name=sid, engine="novaact", scenarios=(), timeout_s=300.0) for sid, _, _ in without_detail)
     meta = RunMeta(run_id=run_id, created_at="", jobs=tuple(jr.job for jr in jobs) + ended,
-                   deadline_at="2026-01-01T01:00:00+00:00")
+                   deadline_at="2026-01-01T01:00:00+00:00", worker_protocol_version=WORKER_PROTOCOL_VERSION)
     states = {jr.scope_id: JobState(jr.scope_id, jr.status) for jr in jobs}
     states.update({sid: JobState(sid, st, message=msg) for sid, st, msg in without_detail})
     state = RunState(run_id=run_id, status=status, jobs=states, message=message)
@@ -519,7 +520,8 @@ def test_index_lists_jobs_ended_without_detail_after_the_detailed_ones_without_a
              "c": (Status.ABORTED, "执行这个 run 的 gherkai 进程已退出，job 没有结果（已记为已结束）")}
     jobs = (Job(scope_id="b", scope_name="b", engine="novaact", scenarios=(), timeout_s=300.0), detailed.job,
             Job(scope_id="c", scope_name="c", engine="novaact", scenarios=(), timeout_s=300.0))
-    meta = RunMeta(run_id="order", created_at="", jobs=jobs, deadline_at="2026-01-01T01:00:00+00:00")
+    meta = RunMeta(run_id="order", created_at="", jobs=jobs, deadline_at="2026-01-01T01:00:00+00:00",
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
     # 运行态里 a 的状态与明细里的不同：页面以运行态为准
     states = {"a": JobState("a", Status.ERROR), **{sid: JobState(sid, st, message=msg) for sid, (st, msg) in ended.items()}}
     run = assemble_run_result(meta, RunState(run_id="order", status=Status.ERROR, jobs=states,
@@ -547,7 +549,8 @@ def test_index_notes_the_unrecorded_device_metering_only_for_a_device_job_ended_
     jobs = (Job(scope_id="d", scope_name="d", engine="midscene", scenarios=(), timeout_s=300.0, target=device),
             Job(scope_id="p", scope_name="p", engine="midscene", scenarios=(), timeout_s=300.0, target=device),
             Job(scope_id="w", scope_name="w", engine="novaact", scenarios=(), timeout_s=300.0))
-    meta = RunMeta(run_id="metering", created_at="", jobs=jobs, deadline_at="2026-01-01T01:00:00+00:00")
+    meta = RunMeta(run_id="metering", created_at="", jobs=jobs, deadline_at="2026-01-01T01:00:00+00:00",
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
     states = {"d": JobState("d", Status.ABORTED, session_id="arn:d", claimed_at=claimed, message="没有结果"),
               "p": JobState("p", Status.SKIPPED, message="没有启动"),
               "w": JobState("w", Status.ABORTED, session_id="bs-1", claimed_at=claimed, message="没有结果")}

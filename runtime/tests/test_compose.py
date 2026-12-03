@@ -17,6 +17,7 @@ from gherkai_core.adapters.run_store import run_dir
 from gherkai_runtime import compose
 from gherkai_runtime import names
 from gherkai_core.scope import FeatureSource
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 
 # 命令行工具的发行版本：由调用点传给定位链与能力自述查询（ADR 0037 决策 7 开头一段），用例里取一个纯发行版本
@@ -260,13 +261,15 @@ def test_build_engines_wraps_subprocess_legs_with_event_recorder_when_event_log_
 
 
 def test_events_db_path_and_local_event_log(tmp_path: Path):
-    """事件库路径单点 <report_dir>/<run_id>/events.db；库不存在时 build_local_event_log 给 None（旧版本执行的 run 或 --no-report）。"""
-    from gherkai_core.adapters.event_log import SqliteEventLog
+    """事件库路径单点 <report_dir>/<run_id>/events.db；库文件不在时 build_local_event_log 给 None，也不建 run 目录；在时给只读的读方
+    （`SqliteEventReader`，explain 补取用），不是建表的写方。"""
+    from gherkai_core.adapters.event_log import SqliteEventLog, SqliteEventReader
     assert compose.events_db_path(tmp_path, "r1") == tmp_path / "r1" / "events.db"
     assert compose.build_local_event_log(tmp_path, "r1") is None
+    assert not (tmp_path / "r1").exists()
     (tmp_path / "r1").mkdir()
     SqliteEventLog(tmp_path / "r1" / "events.db")
-    assert isinstance(compose.build_local_event_log(tmp_path, "r1"), SqliteEventLog)
+    assert type(compose.build_local_event_log(tmp_path, "r1")) is SqliteEventReader
 
 
 class _QueryRecorder:
@@ -1606,7 +1609,8 @@ def _local_run(run_id: str):
 
     job = Job(scope_id="a", scope_name="a", engine="midscene", timeout_s=300.0,
               scenarios=(Scenario(id="a:1", name="sc", steps=(Step(0, "Given", "x"),)),))
-    meta = RunMeta(run_id=run_id, created_at="t0", jobs=(job,), deadline_at="2999-01-01T00:00:00+00:00")
+    meta = RunMeta(run_id=run_id, created_at="t0", jobs=(job,), deadline_at="2999-01-01T00:00:00+00:00",
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
     return meta, RunState(run_id=run_id, status=Status.PENDING, jobs={"a": JobState("a", Status.PENDING)}, started_at="t0")
 
 
@@ -1654,11 +1658,13 @@ def test_build_local_stores_without_a_lock_holder_gives_a_run_store_that_cannot_
 _HOLDING_CREATOR = r"""
 import gc, json, os, sys, time
 from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Status, Step
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose
 a = json.loads(sys.argv[1])
 job = Job(scope_id="a", scope_name="a", engine="midscene", timeout_s=300.0,
           scenarios=(Scenario(id="a:1", name="sc", steps=(Step(0, "Given", "x"),)),))
-meta = RunMeta(run_id="r1", created_at="t0", jobs=(job,), deadline_at="2999-01-01T00:00:00+00:00")
+meta = RunMeta(run_id="r1", created_at="t0", jobs=(job,), deadline_at="2999-01-01T00:00:00+00:00",
+               worker_protocol_version=WORKER_PROTOCOL_VERSION)
 state = RunState(run_id="r1", status=Status.PENDING, jobs={"a": JobState("a", Status.PENDING)}, started_at="t0")
 stores = compose.build_local_stores(report_dir=a["root"], detached=True, lock_holder=compose.process_lock_holder())
 stores[0].create_run(meta, state)
@@ -1768,7 +1774,8 @@ def test_build_cloud_run_list_store_checks_the_index_before_assembling(with_list
         writer = DynamoDBRunStore(table, jobs_objects=S3JobsObjects(s3, "vfy-artifacts", names.DEFINITIONS_PREFIX))
         job = Job(scope_id="a", scope_name="a", engine="novaact", timeout_s=300.0,
                   scenarios=(Scenario(id="a:1", name="s", steps=(Step(index=0, keyword="Given", text="x"),)),))
-        meta = RunMeta(run_id="r1", created_at="2026-07-01T00:00:00Z", jobs=(job,), deadline_at="2026-01-01T01:00:00+00:00")
+        meta = RunMeta(run_id="r1", created_at="2026-07-01T00:00:00Z", jobs=(job,), deadline_at="2026-01-01T01:00:00+00:00",
+                       worker_protocol_version=WORKER_PROTOCOL_VERSION)
         initial = RunState(run_id="r1", status=Status.RUNNING, jobs={"a": JobState("a", Status.RUNNING)})
         writer.create_run(meta, initial)
         assert [r.run_id for r in store.list_runs([Status.RUNNING], limit=None)] == ["r1"]

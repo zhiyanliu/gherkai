@@ -34,6 +34,7 @@ from gherkai_core.model import JobResult, JobState, ReportRef, RunMeta, RunState
 from gherkai_core.persist import initial_run_state
 from gherkai_core.run_status import RUN_ENDINGS
 from gherkai_core.serialize import instant_to_iso
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose
 
 # 样本里代替原样带入的文字的两个标记
@@ -394,7 +395,7 @@ def report_index_notes(root: Path) -> list[Sample]:
     from gherkai_core.adapters.report_store.local import LocalReportStore
 
     meta = RunMeta(run_id="guard-report", created_at=instant_to_iso(T0), jobs=(JOB_B,),
-                   deadline_at=instant_to_iso(T0 + timedelta(days=1)))
+                   deadline_at=instant_to_iso(T0 + timedelta(days=1)), worker_protocol_version=WORKER_PROTOCOL_VERSION)
     state = RunState(run_id=meta.run_id, status=Status.PASSED, jobs={B: JobState(B, Status.PASSED)},
                      started_at=instant_to_iso(T0), ended_at=instant_to_iso(T0))
     detail = JobResult(job=JOB_B, status=Status.PASSED, report_refs=(ReportRef(kind="summary", ref=""),
@@ -462,7 +463,7 @@ class _ExitLog:
 
 def _meta(*, budget: float = 300.0, deadline: str = "2999-01-01T00:00:00+00:00") -> RunMeta:
     return RunMeta(run_id=_RECONCILE_RUN, created_at=_CLAIMED, jobs=(dataclasses.replace(JOB_B, timeout_s=budget),),
-                   deadline_at=deadline)
+                   deadline_at=deadline, worker_protocol_version=WORKER_PROTOCOL_VERSION)
 
 
 @functools.cache

@@ -5,8 +5,8 @@
 表结构镜像 DDB events 的单 PK 段：(scope_id, seq)（DDB 侧 PK=run_id#scope_id，本地库按 run 分文件、
 run_id 隐含在路径里）+ 独立键空间的 task_exited 退出记录（机制一）。
 """
-from gherkai_core.adapters.event_log.sqlite import SqliteEventLog
+from gherkai_core.adapters.event_log.sqlite import SqliteEventLog, SqliteEventReader
 from gherkai_core.adapters.event_log.ddb import DdbEventLog
 from gherkai_core.adapters.event_log.recording import EventRecordingEngine, make_raw_sink
 
-__all__ = ["SqliteEventLog", "DdbEventLog", "EventRecordingEngine", "make_raw_sink"]
+__all__ = ["SqliteEventLog", "SqliteEventReader", "DdbEventLog", "EventRecordingEngine", "make_raw_sink"]

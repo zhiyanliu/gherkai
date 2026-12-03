@@ -23,6 +23,7 @@ import pytest
 
 from gherkai_core.model import JobState, RunMeta, RunState, Status
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.conftest import jobs_objects_for
 from tests.test_stores import _sample_run
 
@@ -270,7 +271,8 @@ def _meta_of(rid: str, scope_ids) -> RunMeta:
         Job(scope_id=sid, scope_name=f"job-{i}", engine="novaact", timeout_s=300.0,
             scenarios=(Scenario(id=f"{i}:1", name="s", steps=(Step(index=0, keyword="Given", text="x"),)),))
         for i, sid in enumerate(scope_ids))
-    return RunMeta(run_id=rid, created_at="2026-07-01T00:00:00Z", jobs=jobs, deadline_at="2026-07-01T02:00:00+00:00")
+    return RunMeta(run_id=rid, created_at="2026-07-01T00:00:00Z", jobs=jobs, deadline_at="2026-07-01T02:00:00+00:00",
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
 
 
 def test_ddb_error_ending_copies_entries_and_ends_the_run_real(real_aws):
@@ -457,7 +459,7 @@ def _wide_meta(rid: str, n_jobs: int, n_steps: int) -> RunMeta:
                 Step(k, "When", f"在结算页填写第 {k} 项收货信息并确认页面显示正确的合计金额与优惠-{i:03d}")
                 for k in range(n_steps))),))
     return RunMeta(run_id=rid, created_at="t", jobs=tuple(job(i) for i in range(n_jobs)),
-                   deadline_at="2026-01-01T01:00:00+00:00")
+                   deadline_at="2026-01-01T01:00:00+00:00", worker_protocol_version=WORKER_PROTOCOL_VERSION)
 
 
 def _jobs_keys_real(real_aws, rid: str) -> list[str]:

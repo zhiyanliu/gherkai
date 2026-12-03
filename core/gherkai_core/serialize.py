@@ -467,6 +467,7 @@ def run_meta_to_dict(meta: RunMeta) -> dict:
     return {
         "schema_version": RUN_RECORD_FORMAT_VERSION,
         "cli_version": meta.cli_version,  # 只记不比（ADR 0037 决策 7）
+        "worker_protocol_version": meta.worker_protocol_version,  # 后端的闸与 explain 的补取拿它比（ADR 0037 决策 7）；恒为整数
         "run_id": meta.run_id,
         "created_at": meta.created_at,
         "deadline_at": meta.deadline_at,  # 运行期限（ADR 0054 决策二）；云端另摊成 META 条目的顶层属性
@@ -533,6 +534,17 @@ def _max_concurrency_from_dict(d: dict) -> int | None:
     return v
 
 
+def _worker_protocol_version_from_dict(d: dict) -> int:
+    """run_meta 的 worker_protocol_version：必须是整数（bool 是 int 的子类，同样不接受）。它没有「不适用」的情形，null 与缺键一样是
+    定义违约，不读作 0：0 在协议版本上没有定义，读作 0 会把形态不对的记录说成协议版本不同（ADR 0037 决策 7 总则 1）。核在读整份
+    definition 的这一处，读它的各入口（后端的闸、explain、处置）对同一份定义得出同一结论；拿值与本方比的是调用方。"""
+    v = _require(d, "worker_protocol_version", "run_meta")
+    if isinstance(v, bool) or not isinstance(v, int):
+        from gherkai_core.errors import DefinitionContractError
+        raise DefinitionContractError(f"definition 里 run_meta 的 worker_protocol_version 须为整数（现为 {v!r}）")
+    return v
+
+
 def run_meta_from_dict(d: dict) -> RunMeta:
     """dict → RunMeta。第一步核 run 记录格式版本（不等于本读端的即抛 UnsupportedDefinitionSchema），其后每个键都必须在（缺键是定义违约）。"""
     require_definition_schema(d)
@@ -542,6 +554,7 @@ def run_meta_from_dict(d: dict) -> RunMeta:
         run_id=_require(d, "run_id", "run_meta"),
         created_at=_require(d, "created_at", "run_meta"),
         deadline_at=_deadline_at_from_dict(d),
+        worker_protocol_version=_worker_protocol_version_from_dict(d),
         jobs=tuple(job_from_dict(j) for j in _require(d, "jobs", "run_meta")),
         extra_http_headers=tuple(hdrs.items()) if hdrs else None,  # 原样保序（键序已由写端规范化）；null 与空表都读回 None
         max_concurrency=_max_concurrency_from_dict(d),

@@ -22,10 +22,13 @@ worker 事件（原始 ADR 0024 JSON 行 + worker 段单调 seq）+ 平台侧退
 库），这一支只在库被改动过、或写库与读库的发行版本对协议核对的收紧不同时走到。
 
 并发：detached 下后台推进进程写、reconciler 读（同进程内两职责）；本机一个 run 任何时刻至多一个推进器（[0034]「推进器与触发源」），
-别的进程不往这个库里写；explain 在另一进程只读。同步 run 下 schedule 的各 worker 读线程各持一个 scope 的闭包写（每条一次连接加一次
-提交，SQLite 文件锁串行）。SQLite WAL 模式 + 短事务，多读少写足够。`records()` 的两表在同一读事务内读取，保证一份快照：WAL 下自动
-提交模式每条 SELECT 各取一个快照，分两次读可能读到某 scope 的退出记录、却漏掉在它之前提交的末尾事件（如 scope_done），投影会把它
-判成 ERROR。
+别的进程不往这个库里写；explain 在另一进程经 `SqliteEventReader` 只读。同步 run 下 schedule 的各 worker 读线程各持一个 scope 的闭包写
+（每条一次连接加一次提交，SQLite 文件锁串行）。SQLite WAL 模式 + 短事务，多读少写足够。`records()` 的两表在同一读事务内读取，保证一份
+快照：WAL 下自动提交模式每条 SELECT 各取一个快照，分两次读可能读到某 scope 的退出记录、却漏掉在它之前提交的末尾事件（如 scope_done），
+投影会把它判成 ERROR。
+
+建表与库的设置（WAL）只由建 run 的进程在写入时做（`SqliteEventLog`）；读的一方不改动记录（ADR 0037 决策 7「读的一方」末条），
+`SqliteEventReader` 以只读方式打开库文件，不建目录、不设 WAL、不建表。
 
 库文件路径的长度上限 `DB_PATH_MAX_BYTES`：报告目录路径长度的入口检查由它推出（ADR 0030 决定四「报告目录的路径长度」条）。
 """
@@ -33,6 +36,7 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+import os
 import sqlite3
 from collections.abc import Iterator
 from datetime import datetime
@@ -149,30 +153,92 @@ class SqliteEventLog:
         （`_truncate.truncate_scope`）：一个 scope 读不回的第一行处交出截断记录、之后的行不交出（见模块头「读端截断」段）；解析
         代码自身的缺陷原样抛出。exits 行成 TaskExited，「事件流截断」一项读回 truncation。
         两表在同一读事务内读取，保证一份快照（见模块头「并发」段）：读到某 scope 的退出记录时，写端在它之前提交的
-        事件必然也在。
+        事件必然也在。读法与只读的读方（`SqliteEventReader`）同一处（`_read_rows`、`_records_from_rows`）。
         """
         with self._connect() as conn:
-            # deferred 读事务：WAL 下第一条 SELECT 起固定单一快照，块结束时提交即结束读事务
-            conn.execute("BEGIN")
-            rows = conn.execute("SELECT scope_id, seq, line, emit_ts FROM events ORDER BY scope_id, seq").fetchall()
-            exits = conn.execute("SELECT scope_id, exit_code, timed_out, reason, exited_at, truncation FROM exits").fetchall()
-        recs: list[EventRecord] = []
-        for scope_id, scope_rows in itertools.groupby(rows, key=lambda row: row[0]):
-            recs.extend(truncate_scope(scope_id, scope_rows, decode=_event_record, position=lambda row: row[1]))
-        for scope_id, exit_code, timed_out, reason, exited_at, truncation in exits:
-            recs.append(EventRecord(
-                scope_id=scope_id, kind="exit",
-                exited=TaskExited(scope_id=scope_id, exit_code=exit_code, timed_out=bool(timed_out), reason=reason,
-                                  exited_at=instant_from_iso(exited_at) if exited_at is not None else None,
-                                  truncation=truncation),
-            ))
-        return recs
+            rows, exits = _read_rows(conn)
+        return _records_from_rows(rows, exits)
 
     def max_seq(self, scope_id: str) -> int:
         """某 scope 当前 events 的 max seq（per-run 进程读 fd3 时续号用；空 → 0）。"""
         with self._connect() as conn:
             row = conn.execute("SELECT MAX(seq) FROM events WHERE scope_id = ?", (scope_id,)).fetchone()
             return row[0] or 0 if row else 0
+
+
+class SqliteEventReader:
+    """本机事件库的读方：explain 补取时经 `compose.build_local_event_log` 用它（ADR 0042 决策七）。读的一方不改动记录（ADR 0037
+    决策 7「读的一方」末条）：以只读方式打开库文件，不建目录、不设 WAL、不建表；库里没有表时按没有记录读（`_read_rows`）。读出的记录
+    与写方的 `SqliteEventLog.records()` 同一种读法。
+
+    只读打开 WAL 库时，SQLite 要在库所在的目录里用到 `-wal` 与 `-shm` 两个文件：它们已经在（有连接开着这个库）就用，不在就建。这个进程
+    写不了这个目录时，打开可能失败：目录不可写、两个文件又都不在时以 `SQLITE_READONLY_DIRECTORY` 失败；目录在只读的文件系统上时以
+    `SQLITE_CANTOPEN` 失败，两个文件在不在都一样（macOS 上的只读磁盘映像实测）。以这两种之一失败、这个进程写不了这个目录、`-wal` 又
+    不在或为空时，已提交的内容都在库文件里，经这个目录写库的一方同样写不了这个库（写 WAL 库要用到这两个文件），库文件在这次读取期间
+    不会变，所以改用 `immutable=1` 再读一次：SQLite 不加锁、不找这两个文件，直接读库文件（`_readable_from_the_file_alone`）。`-wal` 里
+    有内容时 immutable 会漏掉这些内容，原样抛出；别的失败也原样抛出。
+    目录可写时，只读连接建出的这两个文件在它最后一个关闭时留在目录里（`-wal` 为空），库文件本身不被写；之后打开这个库的连接照常使用它们。"""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self._path = Path(db_path)
+
+    def records(self) -> list[EventRecord]:
+        """读回全量 records，内容与形态同 `SqliteEventLog.records()`。"""
+        try:
+            rows, exits = self._read("mode=ro")
+        except sqlite3.OperationalError as e:
+            if not self._readable_from_the_file_alone(e):
+                raise
+            rows, exits = self._read("mode=ro&immutable=1")
+        return _records_from_rows(rows, exits)
+
+    def _readable_from_the_file_alone(self, error: sqlite3.OperationalError) -> bool:
+        """只读打开失败之后能不能不经 `-wal` 与 `-shm`、只读库文件（见类说明）：失败是写不了目录时的那两种，这个进程写不了库所在的
+        目录，`-wal` 不在或为空。"""
+        if error.sqlite_errorcode not in (sqlite3.SQLITE_READONLY_DIRECTORY, sqlite3.SQLITE_CANTOPEN):
+            return False
+        if os.access(self._path.parent, os.W_OK):
+            return False
+        try:
+            return self._path.with_name(f"{self._path.name}-wal").stat().st_size == 0
+        except FileNotFoundError:
+            return True
+
+    def _read(self, params: str) -> tuple[list, list]:
+        conn = sqlite3.connect(f"{self._path.absolute().as_uri()}?{params}", uri=True, timeout=30.0)
+        try:
+            with conn:
+                return _read_rows(conn)
+        finally:
+            conn.close()
+
+
+def _read_rows(conn: sqlite3.Connection) -> tuple[list, list]:
+    """在一个读事务里读出两张表的行（见模块头「并发」段）：deferred 读事务，WAL 下第一条 SELECT 起固定单一快照，调用方结束这个事务。
+    库里没有某张表时那张表按没有行读：建表只由写方做，只读的读方遇到表还没有建成的库（建 run 的进程在建表之前就已退出）不报错。"""
+    conn.execute("BEGIN")
+    present = {name for (name,) in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('events', 'exits')")}
+    rows = (conn.execute("SELECT scope_id, seq, line, emit_ts FROM events ORDER BY scope_id, seq").fetchall()
+            if "events" in present else [])
+    exits = (conn.execute("SELECT scope_id, exit_code, timed_out, reason, exited_at, truncation FROM exits").fetchall()
+             if "exits" in present else [])
+    return rows, exits
+
+
+def _records_from_rows(rows: list, exits: list) -> list[EventRecord]:
+    """两张表的行 → EventRecord 列表（`SqliteEventLog.records()` 的读法）：事件行按 scope 经共用的截断一处，退出行成 TaskExited。"""
+    recs: list[EventRecord] = []
+    for scope_id, scope_rows in itertools.groupby(rows, key=lambda row: row[0]):
+        recs.extend(truncate_scope(scope_id, scope_rows, decode=_event_record, position=lambda row: row[1]))
+    for scope_id, exit_code, timed_out, reason, exited_at, truncation in exits:
+        recs.append(EventRecord(
+            scope_id=scope_id, kind="exit",
+            exited=TaskExited(scope_id=scope_id, exit_code=exit_code, timed_out=bool(timed_out), reason=reason,
+                              exited_at=instant_from_iso(exited_at) if exited_at is not None else None,
+                              truncation=truncation),
+        ))
+    return recs
 
 
 def _event_record(row: tuple[str, int, str, float]) -> EventRecord:

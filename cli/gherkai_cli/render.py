@@ -729,8 +729,8 @@ _NO_RECORD = "无记录（未执行或未上报）"          # 骨架有、判�
 _THOUGHT_BUDGET = 800                            # 单段推理文本的字符预算（ADR 0042 决策四「文本预算」）
 # 补取提示的前半句：只在需要从事件流补取却补不到或不补取时打，后接原因（ADR 0042 决策七）。要补取的 job 状态是 aborted 或 error，
 # 状态已在 scope 行与判定行给出，这里不再说状态。前半句只说没有取到的那几项：有判定明细的 job 会话取自明细，只说 step（第一句）；
-# 没有判定明细的 job 的会话记录也取自事件流，读不到事件时连同会话一并说明（第二句），读到了事件、补上了 step 而没有会话记录时只说
-# 会话记录（第三句）；后两种情形设备 job 的两个计量键为 null。机读输出的键名 aborted_hint 不随之改动
+# 没有判定明细的 job 的会话记录也取自事件流，读不到事件或不补取时连同会话一并说明（第二句），读到了事件、补上了 step 而没有会话记录时
+# 只说会话记录（第三句）；后两种情形设备 job 的两个计量键为 null。机读输出的键名 aborted_hint 不随之改动
 _ABORTED_PARTIAL_HINT = "无法从事件流补取本 job 已执行 step 的记录与证据"  # 后接原因（ADR 0042 决策七）
 _ABORTED_NO_SESSIONS_HINT = "无法从事件流补取本 job 已执行 step 的记录、证据与会话记录"  # 后接原因
 _ABORTED_SESSIONS_HINT = "无法从事件流补取本 job 的会话记录"  # 后接原因
@@ -780,8 +780,8 @@ def explain_to_dict(*, run_id: str, status: str | None, results: list[JobResult]
     recovered：scope_id → 从事件流补取的视图（`project.RecoveredScope`，ADR 0042 决策七），这里只用其中的 scenario：补到的 step 以
     record_source="events" 进文档，scenario 的 status 取事件流里的 scenario_done（没有即 null 并标 unfinished）。会话记录由调用方
     先放进 results 里那一项（`_explain_session_views`），这里与有明细的 job 同样渲染。
-    recovery_errors：scope_id → 需要补取却补不到或不补取时的原因（事件流读不到、事件流里没有读到这个 job 的事件、读到的事件里没有
-    会话记录、云端过了事件保留期），落到该 scope 的 aborted_hint。
+    recovery_errors：scope_id → 需要补取却补不到或不补取时的原因（这个 run 记下的 worker 协议版本与本机不同、事件流读不到、事件流里
+    没有读到这个 job 的事件、读到的事件里没有会话记录、云端过了事件保留期），落到该 scope 的 aborted_hint。
     session_sources：scope_id → 会话记录与设备计量的来源（`verdict` / `events` / None），随 sessions 进文档为 `sessions_source`。
     必传、results 里每个 scope 都要有一项：来源只有调用方知道（这个 job 有没有判定明细、读到了会话记录没有），这里不设缺省，免得漏传时
     把没有明细的 job 标成取自明细（`_explain_session_views` 给出它）。aborted_hint 的前半句按来源与补取结果给（`_recovery_hint_prefix`）。

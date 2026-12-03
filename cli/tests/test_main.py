@@ -16,6 +16,7 @@ from gherkai_core.project import TRUNCATION_CHECK_HINT
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
 from gherkai_core.schedule import Execution
 from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 from gherkai_cli import __main__ as m
 from gherkai_cli import submission
@@ -4062,7 +4063,8 @@ def _explain_run(tmp_path, *, evidence=..., run_status=None, with_results=True, 
     run_store, result_store, _rp, _mk = compose.build_local_stores(report_dir=str(root), lock_holder=compose.process_lock_holder())
     # 运行态经写入口得到，写序同写入方：建 run（全 pending）→ 执行中的写记 running（run 随之为 running）→ 先存明细，终态写再记下这个
     # job 的终态并点名那一份（只有一个 job，run 随之成为终态）。run_status 给 running 时明细已存下而终态还没有写，那一份不被点名
-    run_store.create_run(RunMeta(run_id=run_id, created_at="2026-09-10T08:06:30Z", jobs=(job,), deadline_at="2026-01-01T01:00:00+00:00"),
+    run_store.create_run(RunMeta(run_id=run_id, created_at="2026-09-10T08:06:30Z", jobs=(job,), deadline_at="2026-01-01T01:00:00+00:00",
+                                 worker_protocol_version=WORKER_PROTOCOL_VERSION),
                          RunState(run_id=run_id, status=S.PENDING, jobs={job.scope_id: JobState(job.scope_id, S.PENDING)},
                                   started_at="t0"))
     if ev_path is not None:
@@ -4326,7 +4328,8 @@ def test_explain_lists_a_job_the_ending_write_ended_on_its_definition_skeleton(t
     run_id = "20260910T080630Z-9fa262"
     a, b = _explain_job(scope_id="a"), _explain_job(scope_id="b")
     run_store, result_store, _rp, _mk = compose.build_local_stores(report_dir=str(root), lock_holder=compose.process_lock_holder())
-    run_store.create_run(RunMeta(run_id=run_id, created_at="2026-09-10T08:06:30Z", jobs=(a, b), deadline_at="2026-01-01T01:00:00+00:00"),
+    run_store.create_run(RunMeta(run_id=run_id, created_at="2026-09-10T08:06:30Z", jobs=(a, b), deadline_at="2026-01-01T01:00:00+00:00",
+                                 worker_protocol_version=WORKER_PROTOCOL_VERSION),
                          RunState(run_id=run_id, status=Status.PENDING, started_at="t0",
                                   jobs={"a": JobState("a", Status.PENDING), "b": JobState("b", Status.PENDING)}))
     rid = _save_detail(result_store, run_id, JobResult(job=a, status=Status.ERROR, error_type="engine_error", message="m"))
@@ -4425,7 +4428,7 @@ def test_explain_skeleton_takes_the_session_id_from_the_run_state(tmp_path, caps
     sessions = {"d": _SESSION_ARN, "w": "01a0deadbeef"}
     run_store, _result_store, _rp, _mk = compose.build_local_stores(report_dir=str(root), lock_holder=compose.process_lock_holder())
     run_store.create_run(RunMeta(run_id=run_id, created_at="2026-09-10T08:06:30Z", jobs=(device, desktop),
-                                 deadline_at="2026-09-10T09:06:30+00:00"),
+                                 deadline_at="2026-09-10T09:06:30+00:00", worker_protocol_version=WORKER_PROTOCOL_VERSION),
                          RunState(run_id=run_id, status=Status.PENDING, started_at="t0",
                                   jobs={sid: JobState(sid, Status.PENDING) for sid in sessions}))
     claimed = "2026-09-10T08:06:31+00:00"
@@ -4474,7 +4477,7 @@ def _run_ended_while_running(tmp_path, jobs, *, claimed: dict, while_running=Non
     run_id = "20260910T080630Z-9fa2d0"
     run_store, _rs, _rp, _mk = compose.build_local_stores(report_dir=str(root), lock_holder=compose.process_lock_holder())
     run_store.create_run(RunMeta(run_id=run_id, created_at="2026-09-10T08:06:30Z", jobs=tuple(jobs),
-                                 deadline_at="2026-09-10T09:06:30+00:00"),
+                                 deadline_at="2026-09-10T09:06:30+00:00", worker_protocol_version=WORKER_PROTOCOL_VERSION),
                          RunState(run_id=run_id, status=Status.PENDING, started_at="t0",
                                   jobs={j.scope_id: JobState(j.scope_id, Status.PENDING) for j in jobs}))
     at = "2026-09-10T08:06:31+00:00"
@@ -4622,7 +4625,8 @@ def test_explain_keeps_the_sessions_of_a_job_with_a_detail_even_when_it_reads_th
     root = tmp_path / "reports"
     run_id = "20260910T080630Z-9fa2d1"
     run_store, result_store, _rp, _mk = compose.build_local_stores(report_dir=str(root), lock_holder=compose.process_lock_holder())
-    run_store.create_run(RunMeta(run_id=run_id, created_at="2026-09-10T08:06:30Z", jobs=(job,), deadline_at="2026-09-10T09:06:30+00:00"),
+    run_store.create_run(RunMeta(run_id=run_id, created_at="2026-09-10T08:06:30Z", jobs=(job,), deadline_at="2026-09-10T09:06:30+00:00",
+                                 worker_protocol_version=WORKER_PROTOCOL_VERSION),
                          RunState(run_id=run_id, status=Status.PENDING, started_at="t0", jobs={"d": JobState("d", Status.PENDING)}))
     assert run_store.try_claim_job(run_id, "d", claimed_at="2026-09-10T08:06:31+00:00") is True
     sessions = [SessionRecord(session_id="arn:n-1", name="n-1", origin="created", release="confirmed", observed_s=120.0),
@@ -4667,7 +4671,8 @@ def test_explain_keeps_the_verdict_metering_of_a_device_job_whose_events_hold_no
     root = tmp_path / "reports"
     run_id = "20260910T080630Z-9fa2d2"
     run_store, result_store, _rp, _mk = compose.build_local_stores(report_dir=str(root), lock_holder=compose.process_lock_holder())
-    run_store.create_run(RunMeta(run_id=run_id, created_at="2026-09-10T08:06:30Z", jobs=(job,), deadline_at="2026-09-10T09:06:30+00:00"),
+    run_store.create_run(RunMeta(run_id=run_id, created_at="2026-09-10T08:06:30Z", jobs=(job,), deadline_at="2026-09-10T09:06:30+00:00",
+                                 worker_protocol_version=WORKER_PROTOCOL_VERSION),
                          RunState(run_id=run_id, status=Status.PENDING, started_at="t0", jobs={"v": JobState("v", Status.PENDING)}))
     assert run_store.try_claim_job(run_id, "v", claimed_at="2026-09-10T08:06:31+00:00") is True
     sessions = [SessionRecord(session_id="arn:n-v", name="n-v", origin="created", release="confirmed", observed_s=120.0)]
@@ -4929,7 +4934,8 @@ def test_run_keeps_the_write_failure_of_a_slowly_stopping_job_when_fail_fast_sto
 ], ids=["no-record-for-the-job", "unreadable-db", "no-db"])
 def test_explain_gives_null_metering_and_the_reason_when_the_sessions_cannot_be_read(tmp_path, capsys, events, reason):
     """会话取不到时如实给未知：事件流里没有读到这个 job 的事件、事件库读取失败、这个 run 没有事件库，设备目标的两个计量键为 null、会话
-    清单为空、来源为 null，原因经补取提示给出（连同 step 与会话一并说明）；explain 仍以退出码 0 结束，文本形态写 null。"""
+    清单为空、来源为 null，原因经补取提示给出（连同 step 与会话一并说明），之后接到设备控制台核对的一句（本机事件库不过期，没有确知
+    已停下的会话）；explain 仍以退出码 0 结束，文本形态写 null。"""
     root, run_id = _run_ended_while_running(tmp_path, [_device_explain_job("d"), _explain_job(scope_id="w")],
                                             claimed={"d": _SESSION_ARN, "w": "bs-1"})
     if events == "other-job-only":
@@ -4941,9 +4947,89 @@ def test_explain_gives_null_metering_and_the_reason_when_the_sessions_cannot_be_
     assert rc == 0 and (d["device_observed_s"], d["device_observed_missing"], d["sessions"], d["sessions_source"]) == (
         None, None, [], None)
     assert d["aborted_hint"].startswith(m.render._ABORTED_NO_SESSIONS_HINT + "：") and reason in d["aborted_hint"]
+    assert d["aborted_hint"].endswith(f"；{m._DEVICE_SESSIONS_UNCONFIRMED}")
     assert d["message"] == _ENDED_NO_RESULT
     rc, out, _err = _explain(capsys, root, run_id, "d")
     assert rc == 0 and "device_observed_s: null  device_observed_missing: null" in out and reason in out
+
+
+def _record_protocol(root, run_id: str, value) -> None:
+    """把本机 run 的运行定义里记下的 worker 协议版本改成 value（None 即写 null；`...` 即删去这个键）。"""
+    path = root / run_id / "run_meta.json"
+    d = json.loads(path.read_text(encoding="utf-8"))
+    if value is ...:
+        del d["worker_protocol_version"]
+    else:
+        d["worker_protocol_version"] = value
+    path.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+
+
+def test_explain_does_not_read_the_local_events_of_a_run_that_records_another_worker_protocol(tmp_path, capsys, monkeypatch):
+    """这个 run 的运行定义记下的 worker 协议版本与本机不同（ADR 0037 决策 7「各入口比什么」、ADR 0042 决策七第 3 条）：不补取，连事件库
+    都不打开；要补取的各 job 的 aborted_hint 是前半句接协议版本那一句（只陈述两边的值）。执行中被结束、没有判定明细的 job 的会话与
+    计量的补取同样挡住：会话为空、来源为 null，设备 job 的两个计量键为 null，原因之后接到设备控制台核对的一句（桌面 job 不接）。
+    判定与说明照常显示，退出码 0，文本形态同样给出原因。"""
+    root, run_id = _run_ended_while_running(tmp_path, [_device_explain_job("d"), _explain_job(scope_id="w")],
+                                            claimed={"d": _SESSION_ARN, "w": "bs-1"})
+    _write_events(root, run_id, "d", [_device_opened(), *_ONE_STEP_DONE, _device_closed(300.5)])
+    _write_events(root, run_id, "w", _ONE_STEP_DONE)
+    _record_protocol(root, run_id, WORKER_PROTOCOL_VERSION + 1)
+    monkeypatch.setattr(m.compose, "build_local_event_log", lambda *a, **kw: pytest.fail("协议版本不同时不该打开事件库"))
+    rc, out, _err = _explain(capsys, root, run_id, "--json")
+    assert rc == 0
+    by = {sc["scope_id"]: sc for sc in json.loads(out)["scopes"]}
+    reason = f"这个 run 记下的 worker 协议版本是 {WORKER_PROTOCOL_VERSION + 1}，本机是 {WORKER_PROTOCOL_VERSION}"
+    d, w = by["d"], by["w"]
+    assert d["aborted_hint"] == f"{m.render._ABORTED_NO_SESSIONS_HINT}：{reason}；{m._DEVICE_SESSIONS_UNCONFIRMED}"
+    assert w["aborted_hint"] == f"{m.render._ABORTED_NO_SESSIONS_HINT}：{reason}"
+    assert (d["sessions"], d["sessions_source"], d["device_observed_s"], d["device_observed_missing"]) == ([], None, None, None)
+    assert not {"sessions", "sessions_source"} & set(w)
+    for sc in (d, w):
+        assert (sc["status"], sc["message"], sc["recovered_steps"]) == ("aborted", _ENDED_NO_RESULT, 0)
+        assert all(st["record_missing"] for scn in sc["scenarios"] for st in scn["steps"])
+    rc, out, _err = _explain(capsys, root, run_id)
+    assert rc == 0 and out.count(reason) == 2
+
+
+def test_explain_does_not_recover_the_steps_of_a_job_with_detail_when_the_worker_protocol_differs(tmp_path, capsys):
+    """有判定明细、因有无记录的 step 而要补取的 job：协议版本不同时 step 不补，前半句只说 step，会话仍取自明细（来源 verdict）。"""
+    root, run_id = _explain_run(tmp_path, job_only=True)
+    scope = "features/login.feature:6"
+    _events_db_with_unfinished_scenario(root, run_id, scope, "file:///tmp/none.json")
+    _record_protocol(root, run_id, WORKER_PROTOCOL_VERSION - 1)
+    [sc] = json.loads(_explain(capsys, root, run_id, "--json")[1])["scopes"]
+    reason = f"这个 run 记下的 worker 协议版本是 {WORKER_PROTOCOL_VERSION - 1}，本机是 {WORKER_PROTOCOL_VERSION}"
+    assert sc["aborted_hint"] == f"{m.render._ABORTED_PARTIAL_HINT}：{reason}"
+    assert sc["recovered_steps"] == 0 and sc["message"] == "job 墙钟预算用尽被停"
+    assert all(st["record_missing"] for scn in sc["scenarios"] for st in scn["steps"])
+
+
+def test_explain_reads_a_run_in_a_read_only_directory_without_touching_its_events_db(tmp_path, capsys):
+    """真实的 SQLite 与目录权限：run 目录（与报告目录）不可写时 explain 照常补取、退出码 0，不因只读报错；events.db 的修改时间不变，run
+    目录里不多出 -wal 与 -shm（读方不建表、不设 WAL，ADR 0037 决策 7「读的一方」末条）。"""
+    import os
+
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root 不受目录权限限制")
+    root, run_id = _run_ended_while_running(tmp_path, [_device_explain_job("d")], claimed={"d": _SESSION_ARN})
+    _write_events(root, run_id, "d", [_device_opened(), *_ONE_STEP_DONE, _device_closed(300.5)])
+    run_dir = root / run_id
+    db = compose.events_db_path(root, run_id)
+    names = sorted(p.name for p in run_dir.iterdir())
+    assert "events.db" in names and not any(n.startswith("events.db-") for n in names)
+    before = db.stat().st_mtime_ns
+    run_dir.chmod(0o555)
+    root.chmod(0o555)
+    try:
+        rc, out, err = _explain(capsys, root, run_id, "--json")
+        assert sorted(p.name for p in run_dir.iterdir()) == names
+    finally:
+        root.chmod(0o755)
+        run_dir.chmod(0o755)
+    assert rc == 0 and "Traceback" not in err
+    [d] = json.loads(out)["scopes"]
+    assert (d["recovered_steps"], d["sessions_source"], d["device_observed_s"], d["aborted_hint"]) == (1, "events", 300.5, None)
+    assert db.stat().st_mtime_ns == before
 
 
 def _count_local_reads(monkeypatch) -> list:
@@ -5214,17 +5300,76 @@ def test_explain_cloud_does_not_recover_a_job_past_the_event_retention(monkeypat
 ])
 def test_explain_cloud_treats_an_unreadable_claim_time_as_unknown(monkeypatch, capsys, claimed):
     """认领时刻缺失或读不出（不是带时区的 ISO 时刻）：无法确认这个 job 的事件是否已开始过期，按未知处理，不从事件流补取（不进读取的清单），
-    原因写明开始执行的时刻读不出；不按没过保留期处理、不按读到的给数。云端起过 worker 的 job 恒带认领时刻，读不出只出自记录被改动。"""
+    原因写明开始执行的时刻读不出；不按没过保留期处理、不按读到的给数。云端起过 worker 的 job 恒带认领时刻，读不出只出自记录被改动。
+    没有判定明细的设备 job d 无从确认会话是否已停止，原因之后接到设备控制台核对的一句；有明细的 v 不接。"""
     _state, _v, _stores, events = _cloud_run_with_two_aborted_device_jobs(monkeypatch, claimed=claimed)
     _fix_now(monkeypatch)
     by = _explain_cloud_scopes(capsys)
     d, v = by["d"], by["v"]
     assert events.asked == events.reads == []
     reason = m._CLAIM_UNREADABLE
-    assert d["aborted_hint"] == f"{m.render._ABORTED_NO_SESSIONS_HINT}：{reason}" and "claimed_at" in reason
-    assert v["aborted_hint"] == f"{m.render._ABORTED_PARTIAL_HINT}：{reason}"
+    assert d["aborted_hint"] == f"{m.render._ABORTED_NO_SESSIONS_HINT}：{reason}；{m._DEVICE_SESSIONS_UNCONFIRMED}"
+    assert "claimed_at" in reason and v["aborted_hint"] == f"{m.render._ABORTED_PARTIAL_HINT}：{reason}"
     assert (d["device_observed_s"], d["device_observed_missing"], d["sessions_source"]) == (None, None, None)
     assert (v["device_observed_s"], v["sessions_source"], v["recovered_steps"]) == (120.0, "verdict", 0)
+
+
+def test_explain_cloud_does_not_query_the_events_table_for_a_run_that_records_another_worker_protocol(monkeypatch, capsys):
+    """云端 run 的运行定义记下的 worker 协议版本与本机不同：不补取，events 表一次都不查询（经真实的 `DdbEventLog` 与低层 client 替身），
+    三个执行中被结束的设备 job 都给协议版本那一句：保留期之内的 i、恰到保留期末（现在等于认领时刻加 7 天）的 e、认领时刻读不出的 u。
+    协议版本先于保留期判断，e 同样给协议版本那一句；到设备控制台核对的那一句按一条规则接：i 与 u 接，确知已过保留期的 e 不接（那时会话
+    早已到时长上限停下）。会话与计量都不补：会话为空、来源为 null、两个计量键为 null；判定与说明照常显示。"""
+    from gherkai_core.model import RunState
+
+    message = RUN_ENDINGS["settle-past-deadline"].aborted_message
+    now = _CLOUD_RETENTION_END
+    claimed = {"i": (now - timedelta(hours=1)).isoformat(), "e": _CLOUD_CLAIMED, "u": "not-a-time"}
+    state = RunState(run_id="r", status=Status.ABORTED, ended_at="t9", jobs={
+        sid: JobState(sid, Status.ABORTED, session_id=_SESSION_ARN, claimed_at=at, message=message) for sid, at in claimed.items()})
+    stores = _explain_cloud_stores(None, state, definitions=tuple(_device_explain_job(sid) for sid in claimed),
+                                   recorded_protocol=WORKER_PROTOCOL_VERSION + 1)
+    stub_backend_data_versions(monkeypatch)
+    monkeypatch.setattr(m.compose, "build_cloud_stores", lambda **kw: stores)
+    _fix_now(monkeypatch, now)
+    client = _EventsClient(monkeypatch, {sid: [_device_opened(), *_ONE_STEP_DONE, _device_closed(300.5)] for sid in claimed})
+
+    by = _explain_cloud_scopes(capsys)
+
+    assert client.queried == []
+    reason = f"这个 run 记下的 worker 协议版本是 {WORKER_PROTOCOL_VERSION + 1}，本机是 {WORKER_PROTOCOL_VERSION}"
+    assert {sid: sc["aborted_hint"] for sid, sc in by.items()} == {
+        "i": f"{m.render._ABORTED_NO_SESSIONS_HINT}：{reason}；{m._DEVICE_SESSIONS_UNCONFIRMED}",
+        "e": f"{m.render._ABORTED_NO_SESSIONS_HINT}：{reason}",
+        "u": f"{m.render._ABORTED_NO_SESSIONS_HINT}：{reason}；{m._DEVICE_SESSIONS_UNCONFIRMED}"}
+    for sc in by.values():
+        assert (sc["sessions"], sc["sessions_source"], sc["device_observed_s"], sc["device_observed_missing"]) == ([], None, None, None)
+        assert (sc["status"], sc["message"], sc["recovered_steps"]) == ("aborted", message, 0)
+    assert stores[0].writes == []
+
+
+def test_explain_cloud_with_the_same_worker_protocol_still_reads_within_the_retention(monkeypatch, capsys):
+    """对照：同样三个设备 job、协议版本与本机相同时，保留期之内的 i 照常进读取的清单、补到会话；恰到保留期末的 e 给保留期那一句、不接
+    核对的一句；认领时刻读不出的 u 给读不出的那一句、接核对的一句。"""
+    from gherkai_core.model import RunState
+
+    message = RUN_ENDINGS["settle-past-deadline"].aborted_message
+    now = _CLOUD_RETENTION_END
+    claimed = {"i": (now - timedelta(hours=1)).isoformat(), "e": _CLOUD_CLAIMED, "u": "not-a-time"}
+    state = RunState(run_id="r", status=Status.ABORTED, ended_at="t9", jobs={
+        sid: JobState(sid, Status.ABORTED, session_id=_SESSION_ARN, claimed_at=at, message=message) for sid, at in claimed.items()})
+    stores = _explain_cloud_stores(None, state, definitions=tuple(_device_explain_job(sid) for sid in claimed))
+    stub_backend_data_versions(monkeypatch)
+    monkeypatch.setattr(m.compose, "build_cloud_stores", lambda **kw: stores)
+    _fix_now(monkeypatch, now)
+    client = _EventsClient(monkeypatch, {sid: [_device_opened(), *_ONE_STEP_DONE, _device_closed(300.5)] for sid in claimed})
+
+    by = _explain_cloud_scopes(capsys)
+
+    assert client.queried == ["r#i"]
+    past = "这个 job 开始执行已超过 7 天，云端 events 表的记录只保留 7 天、按写入时刻逐条过期，可能已不完整"
+    assert by["i"]["aborted_hint"] is None and by["i"]["sessions_source"] == "events"
+    assert by["e"]["aborted_hint"] == f"{m.render._ABORTED_NO_SESSIONS_HINT}：{past}"
+    assert by["u"]["aborted_hint"] == f"{m.render._ABORTED_NO_SESSIONS_HINT}：{m._CLAIM_UNREADABLE}；{m._DEVICE_SESSIONS_UNCONFIRMED}"
 
 
 class _RawEntry:
@@ -5269,7 +5414,8 @@ class _EventsClient:
 def test_explain_cloud_read_failure_gives_every_job_of_the_read_the_same_reason(monkeypatch, capsys, failure):
     """读事件是这次查看里的一次读取（ADR 0042 决策七「explain 的用法」）：events 表逐个 scope 查询，先查的 d 读全了，后查的 v 失败
     （连接断开，或读取时意外出错——产品自身的缺陷，这里注入一个与协议无关的异常），这次要补取的各 job 都按补取失败给同一句原因，d 读全
-    的那部分不保留；前半句仍按会话的来源给。读不到表时原因句带上重新执行 explain；意外出错时不带（重新执行仍是同一结果）。经真实的
+    的那部分不保留；前半句仍按会话的来源给，没有判定明细的设备 job d 在原因之后另接到设备控制台核对的一句。读不到表时原因句带上
+    重新执行 explain；意外出错时不带（重新执行仍是同一结果）。经真实的
     `DdbEventLog`：查询中途失败即整次读取失败是它的行为，读取对象的替身照不出它。worker 写的不合协议的条目不在此列，见下一个用例。"""
     from botocore.exceptions import EndpointConnectionError
 
@@ -5285,8 +5431,8 @@ def test_explain_cloud_read_failure_gives_every_job_of_the_read_the_same_reason(
     by = _explain_cloud_scopes(capsys)
     d, v = by["d"], by["v"]
     assert client.queried == ["r#d", "r#v"]  # d 的分区先读全，失败出在 v
-    reason = d["aborted_hint"].split("：", 1)[1]
-    assert d["aborted_hint"] == f"{m.render._ABORTED_NO_SESSIONS_HINT}：{reason}"
+    reason = v["aborted_hint"].split("：", 1)[1]
+    assert d["aborted_hint"] == f"{m.render._ABORTED_NO_SESSIONS_HINT}：{reason}；{m._DEVICE_SESSIONS_UNCONFIRMED}"
     assert v["aborted_hint"] == f"{m.render._ABORTED_PARTIAL_HINT}：{reason}"
     assert "vfy-events" in reason
     if failure == "unreachable":
@@ -5346,7 +5492,8 @@ def test_explain_scenario_candidates_include_jobs_listed_on_their_definition_ske
     b = Job(scope_id="b", scope_name="b", engine="novaact", timeout_s=300.0,
             scenarios=(Scenario(id="features/b.feature:3", name="只在 b 里", steps=(Step(0, "Given", "x"),)),))
     run_store, result_store, _rp, _mk = compose.build_local_stores(report_dir=str(root), lock_holder=compose.process_lock_holder())
-    run_store.create_run(RunMeta(run_id=run_id, created_at="2026-09-10T08:06:30Z", jobs=(a, b), deadline_at="2026-01-01T01:00:00+00:00"),
+    run_store.create_run(RunMeta(run_id=run_id, created_at="2026-09-10T08:06:30Z", jobs=(a, b), deadline_at="2026-01-01T01:00:00+00:00",
+                                 worker_protocol_version=WORKER_PROTOCOL_VERSION),
                          RunState(run_id=run_id, status=Status.PENDING, started_at="t0",
                                   jobs={"a": JobState("a", Status.PENDING), "b": JobState("b", Status.PENDING)}))
     rid = _save_detail(result_store, run_id, JobResult(job=a, status=Status.ERROR, error_type="engine_error", message="m"))
@@ -5371,7 +5518,7 @@ def test_explain_named_scope_still_running_while_the_run_is_running_says_not_lan
     a, b = _explain_job(scope_id="a"), _explain_job(scope_id="b")
     run_store, _result_store, _rp, _mk = compose.build_local_stores(report_dir=str(root), lock_holder=compose.process_lock_holder())
     run_store.create_run(RunMeta(run_id=run_id, created_at="2026-09-10T08:06:30Z", jobs=(a, b),
-                                 deadline_at="2026-09-10T09:06:30+00:00"),
+                                 deadline_at="2026-09-10T09:06:30+00:00", worker_protocol_version=WORKER_PROTOCOL_VERSION),
                          RunState(run_id=run_id, status=Status.PENDING, started_at="t0",
                                   jobs={"a": JobState("a", Status.PENDING), "b": JobState("b", Status.PENDING)}))
     assert run_store.try_claim_job(run_id, "a", claimed_at="2026-09-10T08:06:31+00:00") is True
@@ -5402,7 +5549,7 @@ def test_explain_named_scope_still_running_after_another_job_landed_says_not_lan
     a, b = _explain_job(scope_id="a"), _explain_job(scope_id="b")
     run_store, result_store, _rp, _mk = compose.build_local_stores(report_dir=str(root), lock_holder=compose.process_lock_holder())
     run_store.create_run(RunMeta(run_id=run_id, created_at="2026-09-10T08:06:30Z", jobs=(a, b),
-                                 deadline_at="2026-09-10T09:06:30+00:00"),
+                                 deadline_at="2026-09-10T09:06:30+00:00", worker_protocol_version=WORKER_PROTOCOL_VERSION),
                          RunState(run_id=run_id, status=Status.PENDING, started_at="t0",
                                   jobs={"a": JobState("a", Status.PENDING), "b": JobState("b", Status.PENDING)}))
     assert run_store.try_claim_job(run_id, "a", claimed_at="2026-09-10T08:06:31+00:00") is True
@@ -5448,7 +5595,7 @@ def _explain_two_job_run(tmp_path, run_id: str, scopes=("a", "b")):
     jobs = {sid: _explain_job(scope_id=sid) for sid in scopes}
     run_store, result_store, _rp, _mk = compose.build_local_stores(report_dir=str(root), lock_holder=compose.process_lock_holder())
     run_store.create_run(RunMeta(run_id=run_id, created_at="2026-09-10T08:06:30Z", jobs=tuple(jobs.values()),
-                                 deadline_at="2026-09-10T09:06:30+00:00"),
+                                 deadline_at="2026-09-10T09:06:30+00:00", worker_protocol_version=WORKER_PROTOCOL_VERSION),
                          RunState(run_id=run_id, status=Status.PENDING, started_at="t0",
                                   jobs={sid: JobState(sid, Status.PENDING) for sid in scopes}))
     for sid in scopes:
@@ -5507,7 +5654,7 @@ def test_explain_does_not_show_a_detail_left_by_a_job_the_ending_write_ended(tmp
     [sc] = json.loads(out)["scopes"]
     assert (sc["scope_id"], sc["status"], sc["message"], sc["error_type"], sc["has_step_records"]) == (
         "a", "aborted", ending.aborted_message, None, False)
-    assert sc["aborted_hint"].endswith("本机没有这个 run 的事件流记录（由不落事件流的旧版本执行，或库文件已被删除）")
+    assert sc["aborted_hint"].endswith("本机没有这个 run 的事件流记录（run 目录里没有 events.db）")
     assert "没被采用的结果" not in out
 
 
@@ -5770,7 +5917,7 @@ def test_explain_job_without_step_records_gets_a_job_block(tmp_path, capsys):
     assert out.count("无记录（未执行或未上报）") == 8
     assert "scenario features/login.feature:20  锁定账户提示  无记录（未执行或未上报）" in out
     doc = json.loads(_explain(capsys, root, run_id, "--json")[1])
-    # 被中止且有无记录 step → 要从事件流补取；这个 run 没有 events.db（旧版本执行或 --no-report）→ 提示写明读不到的原因（ADR 0042 决策七）
+    # 被中止且有无记录 step → 要从事件流补取；这个 run 目录里没有 events.db → 提示写明读不到的原因（ADR 0042 决策七）
     hint = doc["scopes"][0]["aborted_hint"]  # 有判定明细的 job：会话取自明细，提示不说补不到会话记录
     assert hint.startswith(m.render._ABORTED_PARTIAL_HINT + "：") and "事件流记录" in hint and "会话记录" not in hint
 
@@ -5778,10 +5925,12 @@ def test_explain_job_without_step_records_gets_a_job_block(tmp_path, capsys):
 _CLOUD_RESULT_ID = "0123456789abcdef"  # 假云端运行态里点名的标识
 
 
-def _explain_cloud_stores(jr, state, *, meta_error: Exception | None = None, definitions=()):
+def _explain_cloud_stores(jr, state, *, meta_error: Exception | None = None, definitions=(),
+                          recorded_protocol: int = WORKER_PROTOCOL_VERSION):
     """假的云端两 store（explain 只读 RunStore/ResultStore）：验接线与读路径，不连真 AWS。判定存储与真端口一样只有按标识取的读法、
     没有列举入口；jr 存在运行态里这个 job 点名的标识下，别的标识下没有明细。运行定义按运行态里的 job 搭（jr 的那个用它自己的 job 定义，
-    `definitions` 里给出的用给出的，其余用 `_explain_job`）；`meta_error` 给出时读整份运行定义即抛它（如取 jobs 对象失败）。各次读记在
+    `definitions` 里给出的用给出的，其余用 `_explain_job`），记下的 worker 协议版本是 `recorded_protocol`；`meta_error` 给出时读整份
+    运行定义即抛它（如取 jobs 对象失败）。各次读记在
     `reads` 里。上面没有定义的入口都按写处理（建 run、认领、执行中与终态的写、结束写、存明细）：只记进两个 store 共用的 `writes`、不执行，
     供用例核对 explain 一次也没有写。"""
     from gherkai_core.model import DefinitionHeader, RunMeta
@@ -5790,7 +5939,8 @@ def _explain_cloud_stores(jr, state, *, meta_error: Exception | None = None, def
     given = {j.scope_id: j for j in definitions}
     jobs = tuple(jr.job if jr is not None and sid == jr.scope_id else given.get(sid) or _explain_job(scope_id=sid)
                  for sid in state.jobs)
-    meta = RunMeta(run_id=state.run_id, created_at="2026-09-10T08:06:30Z", jobs=jobs, deadline_at="2026-01-01T01:00:00+00:00")
+    meta = RunMeta(run_id=state.run_id, created_at="2026-09-10T08:06:30Z", jobs=jobs, deadline_at="2026-01-01T01:00:00+00:00",
+                   worker_protocol_version=recorded_protocol)
     writes: list = []
 
     class _Recording:
@@ -6059,8 +6209,8 @@ def test_explain_does_not_append_the_truncation_to_a_job_with_detail(tmp_path, c
 def test_explain_gives_every_job_the_same_reason_when_reading_the_local_events_fails_unexpectedly(
         tmp_path, capsys, monkeypatch):
     """读本机事件库时意外出错（产品自身的缺陷；worker 违约的行由读端截断，不走到这里）：这次要补取的各 job 都给同一句原因，不归咎
-    worker、句末不带重新执行 explain（ADR 0042 决策七「explain 的用法」）。"""
-    from gherkai_core.adapters.event_log import SqliteEventLog
+    worker、句末不带重新执行 explain（ADR 0042 决策七「explain 的用法」）。explain 经只读的读方读库（`SqliteEventReader`）。"""
+    from gherkai_core.adapters.event_log import SqliteEventReader
 
     root, run_id = _run_ended_while_running(tmp_path, [_explain_job(scope_id="a"), _explain_job(scope_id="b")],
                                             claimed={"a": "bs-a", "b": "bs-b"})
@@ -6069,7 +6219,7 @@ def test_explain_gives_every_job_the_same_reason_when_reading_the_local_events_f
     def records_with_a_defect(self):
         raise RuntimeError("读端的缺陷")
 
-    monkeypatch.setattr(SqliteEventLog, "records", records_with_a_defect)
+    monkeypatch.setattr(SqliteEventReader, "records", records_with_a_defect)
     rc, out, _err = _explain(capsys, root, run_id, "--json")
     by = {sc["scope_id"]: sc for sc in json.loads(out)["scopes"]}
     assert rc == 0
@@ -6127,7 +6277,8 @@ def test_explain_states_only_what_it_read_and_gives_no_status_word_in_the_hint(t
     root = tmp_path / "reports"
     run_id = "20260910T080630Z-9fa2d4"
     run_store, result_store, _rp, _mk = compose.build_local_stores(report_dir=str(root), lock_holder=compose.process_lock_holder())
-    run_store.create_run(RunMeta(run_id=run_id, created_at="2026-09-10T08:06:30Z", jobs=(job,), deadline_at="2026-09-10T09:06:30+00:00"),
+    run_store.create_run(RunMeta(run_id=run_id, created_at="2026-09-10T08:06:30Z", jobs=(job,), deadline_at="2026-09-10T09:06:30+00:00",
+                                 worker_protocol_version=WORKER_PROTOCOL_VERSION),
                          RunState(run_id=run_id, status=Status.PENDING, started_at="t0",
                                   jobs={job.scope_id: JobState(job.scope_id, Status.PENDING)}))
     assert run_store.try_claim_job(run_id, job.scope_id, claimed_at="2026-09-10T08:06:31+00:00") is True
@@ -7026,7 +7177,8 @@ def _seed_run(root: Path, run_id: str, status, job_statuses=(), *, detached: boo
                         scenarios=(Scenario(id=sid, name="s", steps=(Step(index=0, keyword="Given", text="x"),)),))
                     for sid in (jobs or {"f.feature:0": None}))
     LocalRunStore(root, detached=detached, lock_holder=compose.process_lock_holder()).create_run(
-        RunMeta(run_id=run_id, created_at=started_at, jobs=defined, cli_version=cli_version, deadline_at="2026-01-01T01:00:00+00:00"),
+        RunMeta(run_id=run_id, created_at=started_at, jobs=defined, cli_version=cli_version, deadline_at="2026-01-01T01:00:00+00:00",
+                worker_protocol_version=WORKER_PROTOCOL_VERSION),
         RunState(run_id=run_id, status=status, jobs=jobs, started_at=started_at, ended_at=ended_at, message=message))
 
 

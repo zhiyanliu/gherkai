@@ -488,6 +488,7 @@ from gherkai_core.adapters.event_log import SqliteEventLog  # noqa: E402
 from gherkai_core.adapters.run_store.local import LocalRunStore  # noqa: E402
 from gherkai_core.model import (Job, JobState, RunMeta, RunState, Scenario, Status, Step,  # noqa: E402
                                 StepArgument)
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -586,7 +587,8 @@ def test_job_timeout_schedule_is_armed_at_the_cutoff_capped_by_the_run_deadline(
     def armed_at(sub: str, deadline_at: str) -> str:
         job = Job(scope_id="a", scope_name="a", engine="novaact", timeout_s=300.0,
                   scenarios=(Scenario(id="a:1", name="s", steps=(Step(0, "Given", "x"),)),))
-        meta = RunMeta(run_id="run-1", created_at="t0", jobs=(job,), deadline_at=deadline_at)
+        meta = RunMeta(run_id="run-1", created_at="t0", jobs=(job,), deadline_at=deadline_at,
+                       worker_protocol_version=WORKER_PROTOCOL_VERSION)
         store = LocalRunStore(tmp_path / sub, lock_holder=_ReleaseAtOnce())
         store.create_run(meta, RunState(run_id="run-1", status=Status.PENDING, jobs={"a": JobState("a", Status.PENDING)},
                                         started_at="t0", high_water_mark=0))
@@ -651,7 +653,8 @@ def timeout_built(monkeypatch):
                   deadline_at="2999-01-01T00:00:00+00:00"):
             job = Job(scope_id="a", scope_name="a", engine="novaact", timeout_s=300.0,
                       scenarios=(Scenario(id="a:1", name="s", steps=(Step(0, "Given", "x"),)),))
-            meta = RunMeta(run_id="run-1", created_at="t0", jobs=(job,), deadline_at=deadline_at)
+            meta = RunMeta(run_id="run-1", created_at="t0", jobs=(job,), deadline_at=deadline_at,
+                           worker_protocol_version=WORKER_PROTOCOL_VERSION)
             store = LocalRunStore(root, lock_holder=_ReleaseAtOnce())
             store.create_run(meta, RunState(
                 run_id="run-1", status=Status.RUNNING,
@@ -1336,7 +1339,7 @@ def test_the_two_run_timer_times():
         "2026-11-08T18:01:37+08:00": ("2026-11-08T10:01:37", "2026-11-08T10:07:00"),       # 别的时区偏移换算回 UTC
     }
     for deadline_at, (deadline_expr, overdue_expr) in cases.items():
-        meta = RunMeta(run_id="run-1", created_at="t0", jobs=(), deadline_at=deadline_at)
+        meta = RunMeta(run_id="run-1", created_at="t0", jobs=(), deadline_at=deadline_at, worker_protocol_version=WORKER_PROTOCOL_VERSION)
         times = reconciler._run_timer_times(meta)
         assert {k: t.strftime("%Y-%m-%dT%H:%M:%S") for k, t in times.items()} == {
             "deadline": deadline_expr, "overdue": overdue_expr}, deadline_at
@@ -1352,7 +1355,8 @@ def test_the_overdue_margin_comes_from_core_alone(cloud_env, fake_ecs, monkeypat
     from gherkai_runtime import settle
 
     monkeypatch.setattr(run_deadline, "OVERDUE_MARGIN_S", 600.0)
-    meta = RunMeta(run_id="run-1", created_at="t0", jobs=(), deadline_at="2026-11-08T10:00:30+00:00")
+    meta = RunMeta(run_id="run-1", created_at="t0", jobs=(), deadline_at="2026-11-08T10:00:30+00:00",
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
     assert reconciler._run_timer_times(meta)["overdue"] == _dt.datetime(2026, 11, 8, 10, 11, tzinfo=_dt.timezone.utc)
     assert reconciler._overdue_minutes() == "10"
 
@@ -1379,7 +1383,8 @@ def test_a_run_timer_whose_time_is_not_later_than_the_clock_reading_is_not_armed
 
     client = _FakeSchedulerClient()
     backend = types.SimpleNamespace(schedules=_schedules(client))
-    meta = RunMeta(run_id="run-1", created_at="t0", jobs=(), deadline_at="2026-11-08T10:00:00.500000+00:00")
+    meta = RunMeta(run_id="run-1", created_at="t0", jobs=(), deadline_at="2026-11-08T10:00:00.500000+00:00",
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
 
     def armed(now: str) -> list[str]:
         client.calls.clear()
@@ -1412,7 +1417,8 @@ def test_job_and_run_timers_share_one_way_of_creating_and_differ_only_in_how_a_f
     schedules = _schedules(ok)
     at = _dt.datetime(2026, 11, 8, 10, 5, 7, tzinfo=_dt.timezone.utc)
     reconciler.EventBridgeTimeoutWatch(schedules).arm("run-1", "a", at)
-    meta = RunMeta(run_id="run-1", created_at="t0", jobs=(), deadline_at="2026-11-08T10:05:07+00:00")
+    meta = RunMeta(run_id="run-1", created_at="t0", jobs=(), deadline_at="2026-11-08T10:05:07+00:00",
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
     assert reconciler._arm_run_timers("run-1", meta, types.SimpleNamespace(schedules=schedules),
                                       now=_dt.datetime(2026, 11, 8, 10, 0, tzinfo=_dt.timezone.utc)) == []
     shape = {(c["GroupName"], c["FlexibleTimeWindow"]["Mode"], c["ActionAfterCompletion"], c["Target"]["Arn"],
@@ -1534,7 +1540,8 @@ def test_advance_writes_the_report_from_the_record_when_its_tick_commits(monkeyp
     from gherkai_core.serialize import instant_from_iso
 
     real_signature = inspect.signature(_cr.write_report_from_record)
-    meta = RunMeta(run_id="run-1", created_at="t0", jobs=(), deadline_at="2999-01-01T00:00:00+00:00")
+    meta = RunMeta(run_id="run-1", created_at="t0", jobs=(), deadline_at="2999-01-01T00:00:00+00:00",
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
     run_store = _StateStub()
     reports: list = []
     monkeypatch.setattr(_cr, "tick", lambda *a, **kw: _cr.TickResult(_cr.TickOutcome.COMMITTED, ()))
@@ -1811,7 +1818,7 @@ def _seed_run(runs_table, *, detached: bool = True, max_concurrency: int | None 
                 worker_variant="base" if worker_task_defs else None,
                 worker_task_defs=worker_task_defs,
                 extra_http_headers=tuple(extra_http_headers.items()) if extra_http_headers else None,
-                session_warmup_url=session_warmup_url, deadline_at=deadline_at),
+                session_warmup_url=session_warmup_url, deadline_at=deadline_at, worker_protocol_version=WORKER_PROTOCOL_VERSION),
         RunState(run_id=run_id, status=Status.PENDING, jobs={sid: JobState(sid, Status.PENDING) for sid in scopes},
                  started_at="t0"))
     return store
@@ -2464,7 +2471,7 @@ def test_the_handler_paths_use_every_listed_grant(cloud_env, fake_ecs, monkeypat
         RunMeta(run_id="run-1", created_at="t0", jobs=jobs, max_concurrency=2, worker_variant="base",
                 worker_task_defs={"novaact": _WORKER_REV,
                                   "midscene": f"arn:aws:ecs:us-east-1:{_ACCOUNT}:task-definition/gherkai-midscene-worker:3"},
-                deadline_at="2999-01-01T00:00:00+00:00"),
+                deadline_at="2999-01-01T00:00:00+00:00", worker_protocol_version=WORKER_PROTOCOL_VERSION),
         RunState(run_id="run-1", status=Status.PENDING, jobs={sid: JobState(sid, Status.PENDING) for sid in ("a", "b")},
                  started_at="t0"))
 
@@ -2513,7 +2520,8 @@ def test_build_wires_jobs_objects_so_the_full_definition_reads_back(cloud_env):
                                               argument=StepArgument(kind="docString", content=body)),)),), timeout_s=300.0)
     store.create_run(
         RunMeta(run_id="run-1", created_at="t0", jobs=(job,), worker_variant="base",
-                worker_task_defs={"novaact": _WORKER_REV}, deadline_at="2999-01-01T00:00:00+00:00"),
+                worker_task_defs={"novaact": _WORKER_REV}, deadline_at="2999-01-01T00:00:00+00:00",
+                worker_protocol_version=WORKER_PROTOCOL_VERSION),
         RunState(run_id="run-1", status=Status.PENDING, jobs={"a": JobState("a", Status.PENDING)},
                  started_at="t0"))
 
@@ -2604,7 +2612,8 @@ def _seed_finished_run(cloud_env, *, status=Status.PASSED):
               scenarios=(Scenario(id="a:1", name="s", steps=(Step(0, "Given", "x"),)),), timeout_s=300.0)
     named = _SEEDED_RESULT_ID if status in TERMINAL_STATUSES else None
     store.create_run(
-        RunMeta(run_id="run-1", created_at="t0", jobs=(job,), worker_task_defs={"novaact": _WORKER_REV}, deadline_at="2999-01-01T00:00:00+00:00"),
+        RunMeta(run_id="run-1", created_at="t0", jobs=(job,), worker_task_defs={"novaact": _WORKER_REV}, deadline_at="2999-01-01T00:00:00+00:00",
+                worker_protocol_version=WORKER_PROTOCOL_VERSION),
         RunState(run_id="run-1", status=status,
                  jobs={"a": JobState("a", status, claimed_at="2026-09-01T00:00:00+00:00", result_id=named)},
                  started_at="2026-09-01T00:00:00+00:00", ended_at="2026-09-01T00:03:00+00:00"))
@@ -2813,9 +2822,23 @@ def _change_head(cloud_env, case: str) -> None:
         meta = json.loads(head["meta_json"])
         meta["extra_http_headers"] = ["x"]
         head["meta_json"] = json.dumps(meta, ensure_ascii=False)
+    elif case.startswith("protocol-"):
+        # 运行定义记下的 worker 协议版本（在 meta_json 里，头的顶层没有它的副本）：改成别的整数、删去、写成 null 或不是整数的值
+        meta = json.loads(head["meta_json"])
+        if case == "protocol-absent":
+            del meta["worker_protocol_version"]
+        else:
+            meta["worker_protocol_version"] = _PROTOCOL_CASES[case]
+        head["meta_json"] = json.dumps(meta, ensure_ascii=False)
     else:
         raise AssertionError(case)
     cloud_env["runs"].put_item(Item=head)
+
+
+# 运行定义里 worker_protocol_version 的几种改法：别的整数（比后端的高或低）是协议版本不合；null、带小数点的数与布尔值是定义违约
+# （ADR 0037 决策 7 总则 1）
+_PROTOCOL_CASES = {"protocol-other": WORKER_PROTOCOL_VERSION + 1, "protocol-lower": WORKER_PROTOCOL_VERSION - 1,
+                   "protocol-null": None, "protocol-a-float": float(WORKER_PROTOCOL_VERSION), "protocol-a-bool": True}
 
 
 # 记录格式版本不合的两种用例里头上的写出版本：种子 run 不带写出版本（写「未知」），用一个具体的值才照得出原因句漏传了它
@@ -2825,9 +2848,11 @@ _WRITER_VERSION = "9.9.0"
 def _expected_reason(case: str) -> str:
     """各 case 在运行态里留下的原因：记录格式版本不合的取头顶层的号与写出版本（整句写法见 core 的 test_run_status.py），其余取「提交
     记录不完整或形态不对」那一句。"""
-    from gherkai_core.run_status import DEFINITION_CONTRACT_REASON
+    from gherkai_core.run_status import DEFINITION_CONTRACT_REASON, protocol_mismatch_reason
     from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
 
+    if case in ("protocol-other", "protocol-lower"):
+        return protocol_mismatch_reason(_PROTOCOL_CASES[case])
     if case == "version-newer":
         return f"这个 run 的记录格式版本是 3（由 gherkai {_WRITER_VERSION} 写出），后端执行的是 {RUN_RECORD_FORMAT_VERSION}，后端不再执行它。"
     if case == "version-absent":
@@ -2845,14 +2870,20 @@ def _expected_reason(case: str) -> str:
     "meta-json-broken",        # 定义违约：契约异常的原文只进诊断行
     "headers-a-list",          # 定义违约，取回 jobs 对象之后拼回运行定义时才认出：不漏成读取失败、一再重试
     "max-concurrency-a-string",  # 同上：这个值到装配与认领时才用到，不在读定义时拒绝的话闸会放行、之后每次都以类型错误失败
+    "protocol-other",          # 运行定义记下的 worker 协议版本不是后端的：取协议版本不合的那一句
+    "protocol-lower",          # 比后端的低同样不合：闸比的是两值相同，不是新旧
+    "protocol-absent",         # 缺键、null、不是整数：定义违约，不读作 0、不按协议版本不合处理
+    "protocol-null",
+    "protocol-a-float",
+    "protocol-a-bool",
 ])
 @pytest.mark.parametrize("entry", sorted(_GATE_ENTRIES))
 def test_an_unusable_submission_record_ends_the_run_with_the_error_ending_and_sweeps(cloud_env, fake_ecs, monkeypatch,
                                                                                        capsys, case, entry):
-    """闸的第二步（ADR 0054 决策九「落实时」一段）：头不在、头里的记录格式版本不是整数或不是后端的、运行定义违约，都以结束写的 error
-    变体结束这个 run（未结束的 job 与 run 都记 error，原因取 `run_status` 里那一句，ADR 0031 决定三「结束写」小节说明表下；记录格式
-    版本不合的那一句写出取自头的写出版本），结束时刻是记录写法的时刻；之后清扫；不推进、不生成报告。记录格式版本不合的不取 jobs
-    对象。各入口相同。"""
+    """闸的第二步（ADR 0054 决策九「落实时」一段）：头不在、头里的记录格式版本不是整数或不是后端的、运行定义违约、运行定义记下的 worker
+    协议版本不是后端的，都以结束写的 error 变体结束这个 run（未结束的 job 与 run 都记 error，原因取 `run_status` 里那一句，ADR 0031
+    决定三「结束写」小节说明表下；记录格式版本不合的那一句写出取自头的写出版本），结束时刻是记录写法的时刻；之后清扫；不推进、不生成
+    报告。记录格式版本不合的不取 jobs 对象。后端比的是自己代码里的协议版本，不读数据版本参数（这里的 SSM 里没有它）。各入口相同。"""
     import boto3
     from gherkai_core.serialize import instant_from_iso
 
@@ -2876,8 +2907,8 @@ def test_an_unusable_submission_record_ends_the_run_with_the_error_ending_and_sw
     if case == "meta-json-broken":
         assert "不是合法的 JSON" in out and "不是合法的 JSON" not in state.message
     _assert_swept_once(fake_ecs, stopped=["arn:task/1"])
-    # 头与运行定义里的形态问题都在取 jobs 对象之前认出；拼回运行定义时才认出的，jobs 对象恰好取了一次
-    assert len(reads) == (1 if case in ("headers-a-list", "max-concurrency-a-string") else 0)
+    # 头与运行定义里的形态问题都在取 jobs 对象之前认出；拼回运行定义时才认出的（含协议版本那一键），jobs 对象恰好取了一次
+    assert len(reads) == (1 if case in ("headers-a-list", "max-concurrency-a-string") or case.startswith("protocol-") else 0)
     listed = boto3.client("s3", region_name="us-east-1").list_objects_v2(Bucket=_BUCKET, Prefix="reports/run-1/")
     assert listed.get("Contents", []) == []  # error 变体之后不生成报告
 
@@ -2896,6 +2927,46 @@ def test_a_run_written_in_another_format_is_ended_without_reading_the_rest_of_it
     assert (item["status"], item["jobs"]["a"]["status"], item["claim_count"]) == ("error", "error", "许多")
     _assert_swept_once(fake_ecs, stopped=["arn:task/1"])
     del store
+
+
+def test_a_run_that_records_another_worker_protocol_is_ended_and_its_running_task_stopped(cloud_env, fake_ecs, monkeypatch):
+    """运行定义记下的 worker 协议版本不是后端的（ADR 0037 决策 7「后端遇到别的格式写出的 run」「保证的范围」）：有执行中的 job 时，
+    run 与未结束的 job 都记 error、说明是协议版本那一句，执行中的 task 被停（StopTask 的说明不含超时哨兵），不推进、不生成报告；
+    error 变体只写公共部分，STATE 里公共部分之外的属性（认领计数与一个写方不认识的属性）原样留下。"""
+    import boto3
+    from gherkai_core.run_status import protocol_mismatch_reason
+
+    store = _seed_run(cloud_env["runs"], scopes=("a", "b"))
+    assert store.try_claim_job("run-1", "a", claimed_at="2026-09-01T00:00:00+00:00") is True
+    _change_head(cloud_env, "protocol-other")
+    before = _corrupt_state(cloud_env, extra_note="留着")
+    fake_ecs.add("arn:task/1")
+    _forbid_advancing(monkeypatch)
+
+    assert reconciler.handler({"Records": [_stream_record("run-1#a")]}, None)["ok"] is True
+
+    reason = protocol_mismatch_reason(WORKER_PROTOCOL_VERSION + 1)
+    item = cloud_env["runs"].get_item(Key={"run_id": "run-1", "item_type": "STATE"}, ConsistentRead=True)["Item"]
+    assert (item["status"], item["message"]) == ("error", reason)
+    assert {sid: (j["status"], j["message"]) for sid, j in item["jobs"].items()} == {"a": ("error", reason), "b": ("error", reason)}
+    assert (item["claim_count"], item["extra_note"]) == (before["claim_count"], "留着")
+    _assert_swept_once(fake_ecs, stopped=["arn:task/1"])
+    listed = boto3.client("s3", region_name="us-east-1").list_objects_v2(Bucket=_BUCKET, Prefix="reports/run-1/")
+    assert listed.get("Contents", []) == []
+
+
+def test_another_worker_protocol_is_told_before_missing_worker_images(cloud_env, fake_ecs):
+    """运行定义记下的 worker 协议版本不是后端的、又没有记下 worker 镜像：给协议版本那一句。这个 run 按别的格式写出处理，后端不再按自己的
+    协议解读它运行定义里的其余各项（`reconciler._gate_definition`）。"""
+    from gherkai_core.run_status import protocol_mismatch_reason
+
+    store = _seed_run(cloud_env["runs"], worker_task_defs=None)
+    _change_head(cloud_env, "protocol-other")
+
+    assert reconciler.handler({"Records": [_stream_record("run-1#a")]}, None)["ok"] is True
+
+    state = store.load_run_state("run-1")
+    assert (state.status, state.message) == (Status.ERROR, protocol_mismatch_reason(WORKER_PROTOCOL_VERSION + 1))
 
 
 def test_the_error_ending_that_finds_the_run_already_ended_still_sweeps(cloud_env, fake_ecs, monkeypatch, capsys):
@@ -3390,7 +3461,8 @@ def test_handler_returns_normally_when_the_record_read_for_the_report_fails(clou
     job = Job(scope_id="a", scope_name="a", engine="novaact",
               scenarios=(Scenario(id="a:1", name="s", steps=(Step(0, "Given", "x"),)),), timeout_s=300.0)
     store.create_run(
-        RunMeta(run_id="run-1", created_at="t0", jobs=(job,), worker_task_defs={"novaact": _WORKER_REV}, deadline_at="2999-01-01T00:00:00+00:00"),
+        RunMeta(run_id="run-1", created_at="t0", jobs=(job,), worker_task_defs={"novaact": _WORKER_REV}, deadline_at="2999-01-01T00:00:00+00:00",
+                worker_protocol_version=WORKER_PROTOCOL_VERSION),
         RunState(run_id="run-1", status=Status.RUNNING,
                  jobs={"a": JobState("a", Status.RUNNING, claimed_at="2026-09-01T00:00:00+00:00")},
                  started_at="2026-09-01T00:00:00+00:00"))
@@ -4201,8 +4273,8 @@ def test_without_the_injected_target_or_role_the_run_timers_count_as_not_armed(c
     assert out.count("定时触发没有建成，首轮推进照常做") == 2 and "建定时触发所需的目标函数与执行角色" in out
 
 
-@pytest.mark.parametrize("case", ["finished", "state-missing", "unreadable", "other-format", "no-worker-images",
-                                  "ending-write"])
+@pytest.mark.parametrize("case", ["finished", "state-missing", "unreadable", "other-format", "other-protocol",
+                                  "no-worker-images", "ending-write"])
 def test_no_run_timer_is_armed_unless_the_gate_admits_a_state_insert(cloud_env, fake_ecs, recorded_schedules, case):
     """闸给出运行态不存在、读不出、已结束、run 由别的格式写出或运行定义不可用时不建（ADR 0054 决策九第 1 条「次序与失败」）；只有 STATE
     条目的新建才建，使 run 成为终态的那次写（这里读到的 run 未结束）不建——按流记录的种类分辨，不按读到的状态。"""
@@ -4217,6 +4289,8 @@ def test_no_run_timer_is_armed_unless_the_gate_admits_a_state_insert(cloud_env, 
             _corrupt_state(cloud_env, status="unknown-status")
         elif case == "other-format":
             _change_head(cloud_env, "version-newer")
+        elif case == "other-protocol":
+            _change_head(cloud_env, "protocol-other")
     assert reconciler.kicker_handler({"Records": [record]}, None)["ok"] is True
     assert recorded_schedules.calls == []
 
@@ -5236,7 +5310,7 @@ def _meta_with_budgets(**budgets: float) -> RunMeta:
     jobs = tuple(Job(scope_id=sid, scope_name=sid, engine="novaact", timeout_s=budget,
                      scenarios=(Scenario(id=f"{sid}:1", name="s", steps=(Step(0, "Given", "x"),)),))
                  for sid, budget in budgets.items())
-    return RunMeta(run_id="run-1", created_at="t0", jobs=jobs, deadline_at=_FAR_DEADLINE)
+    return RunMeta(run_id="run-1", created_at="t0", jobs=jobs, deadline_at=_FAR_DEADLINE, worker_protocol_version=WORKER_PROTOCOL_VERSION)
 
 
 class _ExitWrites:

@@ -16,6 +16,7 @@ from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH, gherkai_release
 from gherkai_core.model import Status
 from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import detached
 
 from _inline_children import inline_children  # noqa: F401 —— 夹具：本机 submit 启动的后台推进进程在线程里执行
@@ -67,11 +68,47 @@ def _drop_a_target_key(reports: Path, run_id: str) -> None:
 
 
 def test_fresh_run_writes_current_schema_and_status_explain_read_it(tmp_path, monkeypatch, capsys):
+    """前台 run 写下的运行定义带本机的记录格式版本与本 CLI 的 worker 协议版本（ADR 0037 决策 7「运行定义记下 worker_protocol_version」）。"""
     reports, run_id = _seed_local_run(tmp_path, monkeypatch)
     d = json.loads((reports / run_id / "run_meta.json").read_text(encoding="utf-8"))
     assert d["schema_version"] == RUN_RECORD_FORMAT_VERSION and "cli_version" in d and d["session_warmup_url"] is None
+    assert d["worker_protocol_version"] == WORKER_PROTOCOL_VERSION
     assert m.main(["status", run_id, "--report-dir", str(reports)]) == 0
     assert m.main(["explain", run_id, "--report-dir", str(reports)]) == 0
+
+
+def test_local_submit_records_this_cli_worker_protocol_in_the_definition(tmp_path, capsys, inline_children, advanced):
+    """本机 submit 的后台推进进程建 run 时，运行定义记下本 CLI 的 worker 协议版本：写下的与交给推进的是同一份。"""
+    reports = tmp_path / "reports"
+    assert m.main(["submit", str(_write_feature(tmp_path)), "--report-dir", str(reports)]) == 0
+    inline_children.settle()
+    run_id = capsys.readouterr().out.strip()
+    d = json.loads((reports / run_id / "run_meta.json").read_text(encoding="utf-8"))
+    assert d["worker_protocol_version"] == WORKER_PROTOCOL_VERSION
+    assert [meta.worker_protocol_version for meta in advanced] == [WORKER_PROTOCOL_VERSION]
+
+
+@pytest.mark.parametrize("value", [..., None, str(WORKER_PROTOCOL_VERSION), float(WORKER_PROTOCOL_VERSION), True],
+                         ids=["absent", "null", "a-string", "a-float", "a-bool"])
+def test_a_worker_protocol_version_that_is_absent_or_not_an_integer_is_a_malformed_definition(tmp_path, monkeypatch, capsys,
+                                                                                             value):
+    """运行定义里的 worker_protocol_version 缺键、为 null 或不是整数，是读整份运行定义时才发现的形态违约（ADR 0037 决策 7 总则 1、
+    「查看与处置的出口」）：explain 以退出码 2 结束、说明这条提交记录读不出，不当作协议版本不同、也不落进补取的提示；只读头的 status
+    不读它，照常显示。"""
+    reports, run_id = _seed_local_run(tmp_path, monkeypatch)
+    path = reports / run_id / "run_meta.json"
+    d = json.loads(path.read_text(encoding="utf-8"))
+    if value is ...:
+        del d["worker_protocol_version"]
+    else:
+        d["worker_protocol_version"] = value
+    path.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    capsys.readouterr()
+    assert m.main(["explain", run_id, "--report-dir", str(reports)]) == 2
+    cap = capsys.readouterr()
+    assert cap.out == "" and cap.err.splitlines() == [m._definition_contract_message(run_id)]
+    assert m.main(["status", run_id, "--report-dir", str(reports)]) == 0
+    assert "Traceback" not in capsys.readouterr().err
 
 
 def _other_format_sentence(run_id: str, found: int, writer: str) -> str:

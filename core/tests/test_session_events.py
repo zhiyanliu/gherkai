@@ -28,7 +28,7 @@ from gherkai_core.model import (
 from gherkai_core.project import assemble_run_result
 from gherkai_core.run_status import state_without_record
 from gherkai_core.serialize import job_result_from_dict, job_result_to_dict, to_dict
-from gherkai_core.wire import event_from_line, raise_for_worker_exit
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION, event_from_line, raise_for_worker_exit
 
 
 # ---- wire：按 ADR 0024 的 camelCase 示例形状解析 ----
@@ -216,11 +216,13 @@ def _assembled(meta: RunMeta, details: list[JobResult]):
 def test_run_result_run_level_metering_keys_follow_the_same_omit_rule():
     """run 级的两个设备计量键按运行定义里有没有设备 job 出现（ADR 0051 决策 7）。RunResult 只有写端，断言 to_dict 与它的 JSON。"""
     desk = _job("a")
-    desktop_meta = RunMeta(run_id="r", created_at="t", jobs=(desk,), deadline_at="2026-01-01T01:00:00+00:00")
+    desktop_meta = RunMeta(run_id="r", created_at="t", jobs=(desk,), deadline_at="2026-01-01T01:00:00+00:00",
+                           worker_protocol_version=WORKER_PROTOCOL_VERSION)
     desktop_run = _assembled(desktop_meta, [JobResult(job=desk, status=Status.PASSED)])
     assert not {"device_observed_s", "device_observed_missing"} & set(to_dict(desktop_run))
     dev = replace(_job("b"), target=Target(device="android", ui_kind="web"))
-    device_meta = RunMeta(run_id="r", created_at="t", jobs=(desk, dev), deadline_at="2026-01-01T01:00:00+00:00")
+    device_meta = RunMeta(run_id="r", created_at="t", jobs=(desk, dev), deadline_at="2026-01-01T01:00:00+00:00",
+                          worker_protocol_version=WORKER_PROTOCOL_VERSION)
     device_run = _assembled(device_meta, [
         JobResult(job=desk, status=Status.PASSED),
         JobResult(job=dev, status=Status.ERROR, sessions=[

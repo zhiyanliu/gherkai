@@ -27,6 +27,7 @@ from gherkai_core.model import (
 )
 from gherkai_core.project import assemble_run_result
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 
 def _job_def(scope_id: str, scope_name: str, engine: str) -> Job:
@@ -47,7 +48,8 @@ def _sample_run(run_id: str = "20260629-abc") -> RunResult:
     """两个由执行结果结束的 job（各有判定明细）的 run，经唯一的组装处得到：状态取运行态，明细作附件。"""
     j0 = _job_def("features/wiki.feature:6", "wiki", "midscene")  # 含 /:，测不透明 id 编码
     j1 = _job_def("登录场景", "登录场景", "novaact")              # 中文 scope_id，测可逆编码
-    meta = RunMeta(run_id=run_id, created_at="2026-06-29T00:00:00Z", jobs=(j0, j1), deadline_at="2026-06-29T02:15:00+00:00")
+    meta = RunMeta(run_id=run_id, created_at="2026-06-29T00:00:00Z", jobs=(j0, j1), deadline_at="2026-06-29T02:15:00+00:00",
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
     state = RunState(run_id=run_id, status=Status.FAILED, jobs={
         j0.scope_id: JobState(j0.scope_id, Status.PASSED, session_id="sess-1"),
         j1.scope_id: JobState(j1.scope_id, Status.FAILED),
@@ -743,10 +745,11 @@ def test_definition_schema_version_is_written_and_read_end_accepts_only_its_own(
         run_meta_from_dict({"schema_version": 3})  # 版本不符先于缺键
 
 
-@pytest.mark.parametrize("key", ["cli_version", "run_id", "created_at", "deadline_at", "jobs", "extra_http_headers", "max_concurrency",
-                                 "steps_dir", "worker_variant", "worker_task_defs", "session_warmup_url"])
+@pytest.mark.parametrize("key", ["cli_version", "worker_protocol_version", "run_id", "created_at", "deadline_at", "jobs",
+                                 "extra_http_headers", "max_concurrency", "steps_dir", "worker_variant", "worker_task_defs",
+                                 "session_warmup_url"])
 def test_definition_run_level_keys_are_all_required(key):
-    """键集固定：run 级任一键缺失都是定义违约（不再用缺省值兜），值可为 null。"""
+    """run 级各键都是必有键：任一键缺失都是定义违约（不用缺省值兜），不适用的值写 null（worker_protocol_version 没有不适用的情形）。"""
     from gherkai_core.errors import DefinitionContractError
     from gherkai_core.serialize import run_meta_from_dict, run_meta_to_dict
 
@@ -808,6 +811,42 @@ def test_run_meta_cli_version_and_session_warmup_url_round_trip():
     d2 = run_meta_to_dict(meta2)
     assert d2["cli_version"] == "1.5.0" and d2["session_warmup_url"].endswith("=T")
     assert run_meta_from_dict(d2) == meta2
+
+
+def test_run_meta_worker_protocol_version_has_no_default():
+    """运行定义记下的 worker 协议版本是必有字段、没有缺省值（ADR 0037 决策 7「运行定义记下 worker_protocol_version」）：漏给即构造失败，
+    不会静默写出一个别的值。"""
+    with pytest.raises(TypeError, match="worker_protocol_version"):
+        RunMeta(run_id="r", created_at="t", jobs=(), deadline_at="2026-06-29T02:15:00+00:00")
+
+
+def test_run_meta_worker_protocol_version_round_trips_and_must_be_an_integer(tmp_path: Path, lock_holder):
+    """`worker_protocol_version` 原样写出、原样读回（本机落盘的 run_meta.json 里同样带着它）；读端只核它是整数、不与本方比：别的整数照常
+    读出，比值的是后端的闸与 explain。null、带小数点的数（JSON 里的 `2.0` 与 `2e0` 读回都是小数）、字符串、布尔值都是定义违约，不读作 0。"""
+    import dataclasses
+
+    from gherkai_core.errors import DefinitionContractError
+    from gherkai_core.serialize import definition_from_json, run_meta_from_dict, run_meta_to_dict
+
+    r = _sample_run("pv")
+    d = run_meta_to_dict(r.run_meta)
+    assert d["worker_protocol_version"] == WORKER_PROTOCOL_VERSION and run_meta_from_dict(d) == r.run_meta
+    other = dataclasses.replace(r.run_meta, worker_protocol_version=WORKER_PROTOCOL_VERSION + 7)
+    assert run_meta_from_dict(run_meta_to_dict(other)).worker_protocol_version == WORKER_PROTOCOL_VERSION + 7
+    store = LocalRunStore(tmp_path, lock_holder=lock_holder)
+    store.create_run(r.run_meta, r.state)
+    on_disk = json.loads((tmp_path / "pv" / "run_meta.json").read_text(encoding="utf-8"))
+    assert on_disk["worker_protocol_version"] == WORKER_PROTOCOL_VERSION
+    assert store.load_run_meta("pv").worker_protocol_version == WORKER_PROTOCOL_VERSION
+    for bad in (None, "2", True, False, [2]):
+        with pytest.raises(DefinitionContractError, match="worker_protocol_version 须为整数"):
+            run_meta_from_dict({**d, "worker_protocol_version": bad})
+    text = json.dumps(d)
+    for raw in (f"{WORKER_PROTOCOL_VERSION}.0", f"{WORKER_PROTOCOL_VERSION}e0"):
+        spelled = text.replace(f'"worker_protocol_version": {WORKER_PROTOCOL_VERSION}', f'"worker_protocol_version": {raw}')
+        assert spelled != text
+        with pytest.raises(DefinitionContractError, match="worker_protocol_version 须为整数"):
+            run_meta_from_dict(definition_from_json(spelled))
 
 
 def test_run_meta_deadline_at_round_trip_through_dict_and_local_store(tmp_path: Path, lock_holder):

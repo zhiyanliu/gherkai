@@ -22,6 +22,7 @@ from gherkai_core.model import Job, RunMeta, Scenario, Status, Step
 from gherkai_core.persist import initial_run_state
 from gherkai_core.run_status import RUN_ENDINGS
 from gherkai_core.serialize import instant_to_iso
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose, data_versions, names, settle
 
 NOW = datetime(2030, 1, 1, 12, 0, tzinfo=timezone.utc)
@@ -108,7 +109,8 @@ def cloud(monkeypatch):
         c.table, c.s3, c.writer, c.clock, c.lam = table, s3, writer, clock, lam
 
         def run(run_id: str, deadline: datetime = PAST, *, claim=("a",)) -> None:
-            meta = RunMeta(run_id=run_id, created_at="t0", jobs=(_job("a"), _job("b")), deadline_at=instant_to_iso(deadline))
+            meta = RunMeta(run_id=run_id, created_at="t0", jobs=(_job("a"), _job("b")), deadline_at=instant_to_iso(deadline),
+                           worker_protocol_version=WORKER_PROTOCOL_VERSION)
             writer.create_run(meta, initial_run_state(meta, started_at="t0"))
             for sid in claim:
                 assert writer.try_claim_job(run_id, sid, claimed_at=instant_to_iso(NOW)) is True

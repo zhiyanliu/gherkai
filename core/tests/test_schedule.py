@@ -41,6 +41,7 @@ from gherkai_core.persist import result_without_record
 from gherkai_core.project import TRUNCATION_CHECK_HINT
 from gherkai_core.run_status import RUN_ENDINGS
 from gherkai_core.schedule import Execution, ScheduleOpts, schedule
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.fake_engine import FAR_DEADLINE, CollectSink, FakeEngine, FakeResolver, scope_done_processed
 
 
@@ -127,7 +128,8 @@ def _job(scope_id: str, engine: str = "midscene", n_scenarios: int = 1, timeout_
 
 def _rm(jobs: list[Job], run_id: str = "test-run") -> RunMeta:
     """测试用：把 Job[] 包成 RunMeta（definition）喂 schedule（ADR 0016）。"""
-    return RunMeta(run_id=run_id, created_at="", jobs=tuple(jobs), deadline_at=FAR_DEADLINE)
+    return RunMeta(run_id=run_id, created_at="", jobs=tuple(jobs), deadline_at=FAR_DEADLINE,
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
 
 
 def _passing_events(scope_id: str, scenario_id: str) -> list:
@@ -3146,7 +3148,8 @@ class _FakeRecord:
 
 
 def _rm_at(jobs: list[Job], deadline_at: str) -> RunMeta:
-    return RunMeta(run_id="test-run", created_at="", jobs=tuple(jobs), deadline_at=deadline_at)
+    return RunMeta(run_id="test-run", created_at="", jobs=tuple(jobs), deadline_at=deadline_at,
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
 
 
 def test_job_budget_is_judged_on_the_wall_clock_not_the_monotonic_one():

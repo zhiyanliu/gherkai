@@ -283,7 +283,7 @@ KEY_TOKEN = re.compile(r"^[a-z][a-z0-9_]*$")  # 形如 JSON 键：天然排除 f
 PROSE_DOCUMENTED_KEYS = frozenset({
     # run_meta 那段散文（契约页 `gherkai run … --json` 节里的 `run_meta`（definition）段）
     "created_at", "deadline_at", "schema_version", "cli_version", "max_concurrency", "steps_dir", "worker_variant", "worker_task_defs",
-    "extra_http_headers", "session_warmup_url",
+    "extra_http_headers", "session_warmup_url", "worker_protocol_version",
     # plan / run 的 `steps[].deterministic` 四态那段
     "conflict", "keyword_mismatch",
 })

@@ -20,6 +20,7 @@ from gherkai_core.errors import RunAlreadyExists
 from gherkai_core.model import JobState, RunState, Status
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
 from gherkai_core.serialize import instant_from_iso
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.test_stores import _initial_state, _sample_run
 
 
@@ -62,7 +63,8 @@ def _deep_meta(run_id: str):
             Step(2, "Then", "再看", StepArgument(kind="docString", content="同一 scenario 的第二段正文")),
         )),
     ), timeout_s=300.0)
-    meta = RunMeta(run_id=run_id, created_at="t", jobs=(job,), deadline_at="2026-01-01T01:00:00+00:00")
+    meta = RunMeta(run_id=run_id, created_at="t", jobs=(job,), deadline_at="2026-01-01T01:00:00+00:00",
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
     return meta, RunState(run_id=run_id, status=Status.PENDING, jobs={job.scope_id: JobState(job.scope_id, Status.PENDING)})
 
 
@@ -194,7 +196,8 @@ def test_detached_flag_on_state_item(aws, jobs_objects):
     def _mk(run_id):
         job = Job(scope_id="s", scope_name="s", engine="novaact", scenarios=(
             Scenario(id="s:1", name="sc", steps=(Step(0, "Given", "x"),)),), timeout_s=300.0)
-        meta = RunMeta(run_id=run_id, created_at="t", jobs=(job,), deadline_at="2026-01-01T01:00:00+00:00")
+        meta = RunMeta(run_id=run_id, created_at="t", jobs=(job,), deadline_at="2026-01-01T01:00:00+00:00",
+                       worker_protocol_version=WORKER_PROTOCOL_VERSION)
         state = RunState(run_id=run_id, status=Status.PENDING,
                          jobs={"s": JobState("s", Status.PENDING)}, started_at="t")
         return meta, state
@@ -230,7 +233,8 @@ def test_worker_task_def_arns_on_state_item(aws, jobs_objects):
         job = Job(scope_id="s", scope_name="s", engine="novaact", scenarios=(
             Scenario(id="s:1", name="sc", steps=(Step(0, "Given", "x"),)),), timeout_s=300.0)
         meta = RunMeta(run_id=run_id, created_at="t", jobs=(job,),
-                       worker_task_defs=worker_task_defs, deadline_at="2026-01-01T01:00:00+00:00")
+                       worker_task_defs=worker_task_defs, deadline_at="2026-01-01T01:00:00+00:00",
+                       worker_protocol_version=WORKER_PROTOCOL_VERSION)
         state = RunState(run_id=run_id, status=Status.PENDING,
                          jobs={"s": JobState("s", Status.PENDING)}, started_at="t")
         return meta, state
@@ -305,7 +309,8 @@ def _pending_run(run_id: str):
 
     job = Job(scope_id="s", scope_name="s", engine="novaact", scenarios=(
         Scenario(id="s:1", name="sc", steps=(Step(0, "Given", "x"),)),), timeout_s=300.0)
-    return (RunMeta(run_id=run_id, created_at="t", jobs=(job,), deadline_at="2026-01-01T01:00:00+00:00"),
+    return (RunMeta(run_id=run_id, created_at="t", jobs=(job,), deadline_at="2026-01-01T01:00:00+00:00",
+                    worker_protocol_version=WORKER_PROTOCOL_VERSION),
             RunState(run_id=run_id, status=Status.PENDING, jobs={"s": JobState("s", Status.PENDING)}, started_at="t"))
 
 
@@ -728,7 +733,8 @@ def test_store_without_jobs_objects_refuses_create_and_full_read_for_every_run(a
         monkeypatch.setattr(aws["s3"], name, lambda _n=name, **kw: calls.append(_n))
 
     other = _sample_run("other").run_meta
-    empty = RunMeta(run_id="empty", created_at="t", jobs=(), deadline_at="2026-01-01T01:00:00+00:00")
+    empty = RunMeta(run_id="empty", created_at="t", jobs=(), deadline_at="2026-01-01T01:00:00+00:00",
+                    worker_protocol_version=WORKER_PROTOCOL_VERSION)
     for create in (lambda: bare.create_run(other, _initial_state("other", [j.scope_id for j in other.jobs])),
                    lambda: bare.create_run(empty, RunState(run_id="empty", status=Status.PENDING, jobs={}))):
         with pytest.raises(RuntimeError, match="jobs_objects"):
@@ -756,7 +762,8 @@ def _doc_meta(run_id: str, content: str, *, extra_scope: bool = False):
             Scenario(id=f"{scope_id}:1", name="sc", steps=(
                 Step(0, "Then", "看结果", StepArgument(kind="docString", content=content)),)),))
     jobs = (job("s"), job("t")) if extra_scope else (job("s"),)
-    meta = RunMeta(run_id=run_id, created_at="t", jobs=jobs, deadline_at="2026-01-01T01:00:00+00:00")
+    meta = RunMeta(run_id=run_id, created_at="t", jobs=jobs, deadline_at="2026-01-01T01:00:00+00:00",
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
     state = RunState(run_id=run_id, status=Status.PENDING, started_at="t",
                      jobs={j.scope_id: JobState(j.scope_id, Status.PENDING) for j in jobs})
     return meta, state

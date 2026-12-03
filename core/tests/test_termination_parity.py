@@ -37,6 +37,7 @@ from gherkai_core.project import (DEADLINE_TIMEOUT_MESSAGE, DESKTOP_RELEASE_FAIL
 from gherkai_core.run_status import RUN_ENDINGS, state_without_record
 from gherkai_core.schedule import DRAIN_MARGIN_S, ScheduleOpts, schedule
 from gherkai_core.serialize import job_result_to_dict
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.fake_engine import FAR_DEADLINE, CollectSink, FakeEngine, FakeResolver
 
 SCOPE = "dev"
@@ -174,7 +175,8 @@ def _sync(row: Row, deadline_at: str = FAR_DEADLINE):
         # 说明里多出截断的事实，与云端补写的未知退出不是同一种情形
         engine.hang_after_stop = {SCOPE}
         engine.on_stop = lambda _scope: setattr(clock, "t", clock.t + 1.0 + DRAIN_MARGIN_S + 1.0)
-    res = schedule(RunMeta(run_id="r", created_at="", jobs=(job,), deadline_at=deadline_at), FakeResolver(engine), clock.sink(),
+    res = schedule(RunMeta(run_id="r", created_at="", jobs=(job,), deadline_at=deadline_at,
+                           worker_protocol_version=WORKER_PROTOCOL_VERSION), FakeResolver(engine), clock.sink(),
                    opts=ScheduleOpts(max_concurrency=1, clock=clock, wall_clock=clock.wall, heartbeat_interval_s=0.05,
                                      grace_period_s=1.0))
     return res.results[0]
@@ -187,7 +189,8 @@ def _stateless(row: Row, deadline_at: str = FAR_DEADLINE):
     records.append(EventRecord(scope_id=SCOPE, kind="exit",
                                exited=TaskExited(scope_id=SCOPE, exit_code=row.exit_code, timed_out=row.timed_out)))
     # 认领时刻取同步路径认领时的假墙钟（零点起、只差几毫秒），超时时起作用的截止时刻两边由同一组值算出
-    res = project_full(RunMeta(run_id="r", created_at="", jobs=(job,), deadline_at=deadline_at), records,
+    res = project_full(RunMeta(run_id="r", created_at="", jobs=(job,), deadline_at=deadline_at,
+                               worker_protocol_version=WORKER_PROTOCOL_VERSION), records,
                        claimed_at={SCOPE: _Clock.T0})
     return res[0]
 
@@ -266,7 +269,8 @@ def _sync_late_stop(row: Row, grace_s: float = _LateStopClock.GRACE_S):
     main = list(row.events) + [ScenarioStarted(scenario_id=f"{SCOPE}:1")]
     engine = FakeEngine({SCOPE: main}, tail_after_stop={SCOPE: list(row.tail)},  # 发完事件后活着等停，收尾隔一会儿才到
                         exit_code={SCOPE: row.exit_code} if row.exit_code else {}, tail_delay_s=0.2, on_stop=clock.on_stop)
-    res = schedule(RunMeta(run_id="r", created_at="", jobs=(job,), deadline_at=FAR_DEADLINE), FakeResolver(engine), clock.inner.sink(),
+    res = schedule(RunMeta(run_id="r", created_at="", jobs=(job,), deadline_at=FAR_DEADLINE,
+                           worker_protocol_version=WORKER_PROTOCOL_VERSION), FakeResolver(engine), clock.inner.sink(),
                    opts=ScheduleOpts(max_concurrency=1, clock=clock, wall_clock=clock.wall, heartbeat_interval_s=0.02,
                                      grace_period_s=grace_s))
     return res.results[0]
@@ -318,7 +322,7 @@ def test_in_flight_job_state_agrees(tmp_path, events, expected, lock_holder):
     from gherkai_core.adapters.run_store.local import LocalRunStore
     from gherkai_core.persist import RunPersistence
 
-    meta = RunMeta(run_id="r", created_at="", jobs=(_job(),), deadline_at=FAR_DEADLINE)
+    meta = RunMeta(run_id="r", created_at="", jobs=(_job(),), deadline_at=FAR_DEADLINE, worker_protocol_version=WORKER_PROTOCOL_VERSION)
     run_store = LocalRunStore(tmp_path, lock_holder=lock_holder)
     persistence = RunPersistence("r", run_store, LocalResultStore(tmp_path))
     persistence.begin(meta, started_at="t0")
@@ -381,7 +385,8 @@ def test_stateless_run_level_device_metering():
     for scope, evs in ((SCOPE, row.events), ("dev2", other_events), ("web", web_events)):
         records += [EventRecord(scope_id=scope, kind="event", seq=i + 1, event=ev, emit_ts=float(i)) for i, ev in enumerate(evs)]
         records.append(EventRecord(scope_id=scope, kind="exit", exited=TaskExited(scope_id=scope, exit_code=0)))
-    meta = RunMeta(run_id="r", created_at="", jobs=(job, other, desktop), deadline_at=FAR_DEADLINE)
+    meta = RunMeta(run_id="r", created_at="", jobs=(job, other, desktop), deadline_at=FAR_DEADLINE,
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
     details = project_full(meta, records, claimed_at={sid: _Clock.T0 for sid in (SCOPE, "dev2", "web")})
     res = assemble_run_result(meta, state_without_record(meta, details, None, ended_at="t1"), details, duration_ms=None)
     by = {jr.scope_id: jr for jr in details}
@@ -500,7 +505,8 @@ def test_sync_path_new_verdicts_come_from_the_shared_finalize(monkeypatch, cause
         sink = _Sink()
     engine = FakeEngine({SCOPE: list(row.events) + [ScenarioStarted(scenario_id=f"{SCOPE}:1")]},
                         tail_after_stop={SCOPE: list(row.tail)})
-    meta = RunMeta(run_id="r", created_at="", jobs=(job,), deadline_at=(_Clock.T0 + timedelta(seconds=100)).isoformat())
+    meta = RunMeta(run_id="r", created_at="", jobs=(job,), deadline_at=(_Clock.T0 + timedelta(seconds=100)).isoformat(),
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
     res = schedule(meta, FakeResolver(engine), sink,
                    opts=ScheduleOpts(max_concurrency=1, clock=clock, wall_clock=clock.wall, heartbeat_interval_s=0.02,
                                      grace_period_s=1.0, record=record, interrupt_poll_s=0.02))
@@ -567,7 +573,8 @@ def _sync_self_exit(row: SelfExit):
     job = _job(5.0, "desktop")
     engine = FakeEngine({SCOPE: list(row.events)}, exit_code={SCOPE: row.exit_code} if row.exit_code else {})
     clock = _Clock(jump_after=len(row.events) if row.after_cutoff else None)
-    res = schedule(RunMeta(run_id="r", created_at="", jobs=(job,), deadline_at=FAR_DEADLINE), FakeResolver(engine), clock.sink(),
+    res = schedule(RunMeta(run_id="r", created_at="", jobs=(job,), deadline_at=FAR_DEADLINE,
+                           worker_protocol_version=WORKER_PROTOCOL_VERSION), FakeResolver(engine), clock.sink(),
                    opts=ScheduleOpts(max_concurrency=1, clock=clock, wall_clock=clock.wall, heartbeat_interval_s=0,
                                      grace_period_s=1.0))
     assert not engine.handles[SCOPE].stopped  # worker 是自己退出的：同步路径没有发出过停止请求
@@ -580,7 +587,8 @@ def _stateless_self_exit(row: SelfExit):
     exited_at = _Clock.T0 + timedelta(seconds=1000.0 if row.after_cutoff else 1.0)
     records.append(EventRecord(scope_id=SCOPE, kind="exit",
                                exited=TaskExited(scope_id=SCOPE, exit_code=row.exit_code, exited_at=exited_at)))
-    res = project_full(RunMeta(run_id="r", created_at="", jobs=(job,), deadline_at=FAR_DEADLINE), records,
+    res = project_full(RunMeta(run_id="r", created_at="", jobs=(job,), deadline_at=FAR_DEADLINE,
+                               worker_protocol_version=WORKER_PROTOCOL_VERSION), records,
                        claimed_at={SCOPE: _Clock.T0})
     return res[0]
 
@@ -607,7 +615,7 @@ def _boom_sync(deadline_at: str, timeout_s: float, *, slow: bool):
                 clock.t += 1000.0
             raise OSError("spawn 失败")
 
-    meta = RunMeta(run_id="r", created_at="", jobs=(job,), deadline_at=deadline_at)
+    meta = RunMeta(run_id="r", created_at="", jobs=(job,), deadline_at=deadline_at, worker_protocol_version=WORKER_PROTOCOL_VERSION)
     return schedule(meta, FakeResolver(Boom()), CollectSink(),
                     opts=ScheduleOpts(max_concurrency=1, clock=clock, wall_clock=clock.wall, grace_period_s=1.0))
 
@@ -623,7 +631,7 @@ def _boom_stateless(tmp_path, deadline_at: str, timeout_s: float, *, slow: bool,
     from gherkai_core.reconcile import TickOutcome, tick
 
     job = _job(timeout_s, "desktop")
-    meta = RunMeta(run_id="r", created_at="", jobs=(job,), deadline_at=deadline_at)
+    meta = RunMeta(run_id="r", created_at="", jobs=(job,), deadline_at=deadline_at, worker_protocol_version=WORKER_PROTOCOL_VERSION)
     store, log = LocalRunStore(tmp_path, lock_holder=lock_holder), SqliteEventLog(tmp_path / "e.db")
     store.create_run(meta, RunState(run_id="r", status=Status.PENDING, jobs={SCOPE: JobState(SCOPE, Status.PENDING)},
                                     started_at="t0", high_water_mark=0))
@@ -684,7 +692,7 @@ def test_expiry_agrees_between_the_foreground_and_the_advancer(tmp_path, lock_ho
         return Job(scope_id=sid, scope_name=sid, engine="novaact", timeout_s=7200.0,
                    scenarios=(Scenario(id=f"{sid}:0", name="sc0", steps=(Step(0, "Given", "a"),)),))
 
-    meta = RunMeta(run_id="r", created_at="", jobs=(job("a"), job("b")), deadline_at=_NEAR)
+    meta = RunMeta(run_id="r", created_at="", jobs=(job("a"), job("b")), deadline_at=_NEAR, worker_protocol_version=WORKER_PROTOCOL_VERSION)
     a_events = [ScopeStarted(scope_id="a", session_id="s"), ScenarioDone(scenario_id="a:0", status=Status.PASSED),
                 ScopeDone(scope_id="a")]
     clock = _Clock(jump_after=len(a_events))  # a 的最后一条事件之后越过停止启动的时刻
@@ -789,7 +797,8 @@ def _cut_sync(row: Cut):
 
     clock = _Clock(jump_after=None)
     engine = FakeEngine({SCOPE: gen})
-    res = schedule(RunMeta(run_id="r", created_at="", jobs=(_job(device=row.device),), deadline_at=FAR_DEADLINE),
+    res = schedule(RunMeta(run_id="r", created_at="", jobs=(_job(device=row.device),), deadline_at=FAR_DEADLINE,
+                           worker_protocol_version=WORKER_PROTOCOL_VERSION),
                    FakeResolver(engine), clock.sink(),
                    opts=ScheduleOpts(max_concurrency=1, clock=clock, wall_clock=clock.wall, heartbeat_interval_s=0.05,
                                      grace_period_s=1.0))
@@ -819,7 +828,8 @@ def _cut_local(row: Cut, tmp_path):
         log.append_event(SCOPE, i + 1, text, float(i))
     log.record_exit(SCOPE, None, timed_out=False, exited_at=_Clock.T0 + timedelta(seconds=1), truncation=reason)
     records = log.records()
-    return project_full(RunMeta(run_id="r", created_at="", jobs=(_job(device=row.device),), deadline_at=FAR_DEADLINE), records,
+    return project_full(RunMeta(run_id="r", created_at="", jobs=(_job(device=row.device),), deadline_at=FAR_DEADLINE,
+                                worker_protocol_version=WORKER_PROTOCOL_VERSION), records,
                         claimed_at={SCOPE: _Clock.T0})[0], records
 
 
@@ -834,7 +844,8 @@ def _cut_cloud(row: Cut):
     # 观察者记下的执行停止时刻晚于截止时刻（预算 7200 秒）：停止的宽限跨过截止时刻，被截断的 job 不因此改判为超时
     records.append(EventRecord(scope_id=SCOPE, kind="exit", exited=TaskExited(
         scope_id=SCOPE, exit_code=row.observed_exit, exited_at=_Clock.T0 + timedelta(seconds=7200 + 60))))
-    return project_full(RunMeta(run_id="r", created_at="", jobs=(_job(device=row.device),), deadline_at=FAR_DEADLINE), records,
+    return project_full(RunMeta(run_id="r", created_at="", jobs=(_job(device=row.device),), deadline_at=FAR_DEADLINE,
+                                worker_protocol_version=WORKER_PROTOCOL_VERSION), records,
                         claimed_at={SCOPE: _Clock.T0})[0], records
 
 

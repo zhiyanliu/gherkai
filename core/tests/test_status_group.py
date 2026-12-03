@@ -19,6 +19,7 @@ import pytest
 
 from gherkai_core.model import JobState, RunMeta, RunState, Status
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.conftest import STATUS_GROUP_INDEX
 
 _TERMINAL = (Status.PASSED, Status.FAILED, Status.ERROR, Status.SKIPPED, Status.ABORTED)
@@ -39,7 +40,8 @@ def _meta(run_id: str = "run-1", *scope_ids: str) -> RunMeta:
         for s in ids
     )
     return RunMeta(run_id=run_id, created_at="2026-11-12T00:00:00Z", jobs=jobs,
-                   worker_task_defs={"novaact": _ARNS[0]}, deadline_at="2026-01-01T01:00:00+00:00")
+                   worker_task_defs={"novaact": _ARNS[0]}, deadline_at="2026-01-01T01:00:00+00:00",
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
 
 
 def _initial(meta: RunMeta, status: Status = Status.PENDING) -> RunState:

@@ -27,6 +27,7 @@ from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.errors import RunAlreadyExists
 from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Status, Step
 from gherkai_core.run_status import RUN_ENDINGS
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 _TIMEOUT_S = 120
 
@@ -37,6 +38,7 @@ import json, sys, time, pathlib
 from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.errors import RunAlreadyExists
 from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Status, Step
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 a = json.loads(sys.argv[1])
 if a["role"] == "create":
     from gherkai_core.adapters.run_store.run_dir import HoldUntilExit
@@ -70,7 +72,8 @@ elif role == "create":
               scenarios=(Scenario(id="s:1", name="sc", steps=(Step(0, "Given", "x"),)),))
     outcomes = []
     for rid in a["run_ids"]:
-        meta = RunMeta(run_id=rid, created_at=a["marker"], jobs=(job,), deadline_at="2026-01-01T01:00:00+00:00")
+        meta = RunMeta(run_id=rid, created_at=a["marker"], jobs=(job,), deadline_at="2026-01-01T01:00:00+00:00",
+                       worker_protocol_version=WORKER_PROTOCOL_VERSION)
         state = RunState(run_id=rid, status=Status.PENDING, jobs={"s": JobState("s", Status.PENDING)},
                          started_at=a["marker"])
         try:
@@ -109,7 +112,8 @@ def _run_together(tmp_path: Path, roles: list[dict]) -> list[str]:
 def _meta(run_id: str, scope_ids: list[str], created_at: str = "2026-11-15T00:00:00Z") -> RunMeta:
     jobs = tuple(Job(scope_id=s, scope_name=s, engine="midscene", timeout_s=300.0,
                      scenarios=(Scenario(id=f"{s}:1", name="sc", steps=(Step(0, "Given", "x"),)),)) for s in scope_ids)
-    return RunMeta(run_id=run_id, created_at=created_at, jobs=jobs, deadline_at="2026-01-01T01:00:00+00:00")
+    return RunMeta(run_id=run_id, created_at=created_at, jobs=jobs, deadline_at="2026-01-01T01:00:00+00:00",
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
 
 
 def _pending(run_id: str, scope_ids: list[str]) -> RunState:

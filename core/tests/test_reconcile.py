@@ -36,6 +36,7 @@ from gherkai_core.project import DEADLINE_TIMEOUT_MESSAGE
 from gherkai_core.reconcile import TickOutcome, generate_report_from_record, tick, write_report_from_record
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
 from gherkai_core.serialize import instant_to_iso
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.fake_engine import FAR_DEADLINE
 
 T0 = datetime(2030, 1, 1, tzinfo=timezone.utc)  # 假墙钟的零点（远早于 FAR_DEADLINE）
@@ -118,7 +119,8 @@ def _job(sid: str) -> Job:
 
 
 def _meta(*sids: str, deadline_at: str = FAR_DEADLINE) -> RunMeta:
-    return RunMeta(run_id="run-1", created_at="t0", jobs=tuple(_job(s) for s in sids), deadline_at=deadline_at)
+    return RunMeta(run_id="run-1", created_at="t0", jobs=tuple(_job(s) for s in sids), deadline_at=deadline_at,
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
 
 
 # 期限在 T0 之后 100 秒：停止启动的时刻是 T0+40

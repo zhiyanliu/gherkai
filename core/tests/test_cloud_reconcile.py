@@ -19,6 +19,7 @@ from gherkai_core.errors import EventProtocolViolation
 from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Status, Step
 from gherkai_core.project import project
 from gherkai_core.serialize import instant_to_iso
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.conftest import jobs_objects_for
 from tests.fake_engine import FAR_DEADLINE
 
@@ -29,7 +30,8 @@ def _job(sid: str, timeout_s: float = 7200.0) -> Job:
 
 
 def _meta(*sids: str, deadline_at: str = FAR_DEADLINE) -> RunMeta:
-    return RunMeta(run_id="run-1", created_at="t0", jobs=tuple(_job(s) for s in sids), deadline_at=deadline_at)
+    return RunMeta(run_id="run-1", created_at="t0", jobs=tuple(_job(s) for s in sids), deadline_at=deadline_at,
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
 
 
 _EVENTS_TABLE = "gherkai-events"

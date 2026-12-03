@@ -33,6 +33,7 @@ from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH, gherkai_release
 from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Status, Step
 from gherkai_core.run_status import run_status_of
 from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION, instant_to_iso
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose, handoff
 
 FUTURE = datetime(2100, 1, 1, tzinfo=timezone.utc)
@@ -77,7 +78,8 @@ def _create(root: Path, run_id: str, holders: list, *, deadline: datetime = FUTU
     holder = Holder()
     holders.append(holder)
     jobs = _jobs(len(statuses))
-    meta = RunMeta(run_id=run_id, created_at="2030-01-01T00:00:00+00:00", jobs=jobs, deadline_at=instant_to_iso(deadline))
+    meta = RunMeta(run_id=run_id, created_at="2030-01-01T00:00:00+00:00", jobs=jobs, deadline_at=instant_to_iso(deadline),
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
     run_status = run_status_of(statuses)  # run 的状态只由 job 的状态算出（与写入口同一处取法）
     state = RunState(run_id=run_id, status=run_status, started_at="2030-01-01T00:00:00+00:00",
                      jobs={j.scope_id: JobState(j.scope_id, s, claimed_at="2030-01-01T00:00:01+00:00" if s is Status.RUNNING else None)

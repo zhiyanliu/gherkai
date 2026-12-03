@@ -19,6 +19,7 @@ from gherkai_core.run_status import (
     format_mismatch_reason,
     format_mismatch_settle_reason,
     format_mismatch_view_message,
+    protocol_mismatch_explain_reason,
     protocol_mismatch_reason,
     run_status_of,
     state_without_record,
@@ -133,6 +134,14 @@ def test_the_command_line_sentences_for_a_run_in_another_format():
     assert format_mismatch_settle_reason(0, "1.5.3") == f"记录格式版本 0（由 gherkai 1.5.3 写出），本机是 {_R}；没有改动它"
 
 
+def test_the_explain_reason_for_another_worker_protocol_states_both_values_only():
+    """`explain` 不从事件流补取时的原因（ADR 0037 决策 7「说明的要点」表「`explain` 不补取事件时的原因」一行）：只陈述这个 run 记下的与
+    本机的 worker 协议版本，不说状态、不带写出版本、不加固定话；它接在补取提示的前半句之后，句末不带句号。不分方向。"""
+    assert protocol_mismatch_explain_reason(_W + 1) == f"这个 run 记下的 worker 协议版本是 {_W + 1}，本机是 {_W}"
+    assert protocol_mismatch_explain_reason(_W - 1) == f"这个 run 记下的 worker 协议版本是 {_W - 1}，本机是 {_W}"
+    assert DATA_VERSIONS_MUST_MATCH not in protocol_mismatch_explain_reason(_W + 1)
+
+
 @pytest.mark.parametrize("writer", [None, "", 17, 1.5, ["1.5.3"], {"v": "1.5.3"}, True],
                          ids=["absent-or-null", "empty", "int", "float", "list", "object", "bool"])
 def test_a_writer_version_that_is_not_a_string_is_written_as_unknown(writer):
@@ -176,6 +185,7 @@ def test_a_long_version_number_is_clipped_by_bytes(value, shown):
     """记录格式版本数与协议版本数同样按字节截断：十进制写出之后至多 24 字节（连同「…」）。四句里带数的几句都用这一种截法。"""
     assert _recorded(format_mismatch_reason(value, "1.5.3"), "记录格式版本是 ", "（") == shown
     assert _recorded(protocol_mismatch_reason(value), "worker 协议版本是 ", "，") == shown
+    assert _recorded(protocol_mismatch_explain_reason(value), "worker 协议版本是 ", "，") == shown
     assert _recorded(format_mismatch_settle_reason(value, "1.5.3"), "记录格式版本 ", "（") == shown
     assert _recorded(format_mismatch_view_message("r1", value, "1.5.3", cli_release=None), "记录格式版本是 ", "（") == shown
 
@@ -261,7 +271,8 @@ def _meta(*scope_ids: str) -> RunMeta:
     jobs = tuple(Job(scope_id=s, scope_name=s, engine="novaact", timeout_s=300.0,
                      scenarios=(Scenario(id=f"{s}:1", name="s", steps=(Step(index=0, keyword="Given", text="x"),)),))
                  for s in scope_ids)
-    return RunMeta(run_id="r", created_at="t0", jobs=jobs, deadline_at="2026-01-01T01:00:00+00:00")
+    return RunMeta(run_id="r", created_at="t0", jobs=jobs, deadline_at="2026-01-01T01:00:00+00:00",
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
 
 
 def _result(meta: RunMeta, sid: str, status: Status, session_id: str | None = None) -> JobResult:

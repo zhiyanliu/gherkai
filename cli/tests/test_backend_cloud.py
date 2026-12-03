@@ -28,6 +28,7 @@ import pytest
 
 from gherkai_cli import __main__ as m
 from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import data_versions as _dv
 from gherkai_runtime import names as _names
 from gherkai_runtime import tunnel as gtunnel
@@ -1411,6 +1412,21 @@ def test_cloud_submit_does_not_consult_local_worker(tmp_path, monkeypatch, capsy
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
                  "--region", "us-east-1"])
     assert rc == 0
+
+
+def test_cloud_submit_records_the_backend_worker_protocol_read_at_the_start(tmp_path, monkeypatch):
+    """云端 submit 写下的运行定义记下后端的 worker 协议版本（ADR 0037 决策 7「运行定义记下 worker_protocol_version」）：取命令开头那一次
+    读到的值，数据版本参数只读这一次。这里本 CLI 与后端记下的都是一个与 core 的常量不同的值：写下的是读到的那一个，不是常量。"""
+    record: list = []
+    _fake_s3, made, _pf = _patch_cloud_handles(monkeypatch, record)
+    ours = {**_dv.local_data_versions(), _names.WORKER_PROTOCOL_FIELD: WORKER_PROTOCOL_VERSION + 5}
+    monkeypatch.setattr(_dv, "local_data_versions", lambda: dict(ours))
+    reads: list = []
+    stub_backend_data_versions(monkeypatch, values=ours, reads=reads)
+    assert m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"]) == 0
+    [head] = [item for t in made["ddb_tables"] for item in t.puts if item.get("item_type") == "META"]
+    assert json.loads(head["meta_json"])["worker_protocol_version"] == WORKER_PROTOCOL_VERSION + 5
+    assert [r[0] for r in reads].count("data-versions") == 1
 
 
 def test_cloud_submit_omits_steps_dir_and_warns_when_given(tmp_path, monkeypatch, capsys):

@@ -30,6 +30,7 @@ from gherkai_core.persist import result_without_record
 from gherkai_core.project import DEADLINE_TIMEOUT_MESSAGE, TRUNCATION_CHECK_HINT
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
 from gherkai_core.serialize import instant_from_iso, instant_to_iso
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 from gherkai_runtime.detached import SubprocessLauncher, run_reconcile_loop
 
@@ -78,7 +79,7 @@ def _setup(tmp_path, holder, mode, *sids, timeout_s: float = 600.0, clock=_now, 
     时刻算出，两处时钟不同就比较不出意义。log 与 resolver 不给时用 run 目录旁的真实事件库与按 mode 起 echo_worker 的引擎。jobs
     给出时运行定义用这几个 job（sids 不再用），否则按 sids 与 timeout_s 构造。"""
     jobs = jobs if jobs is not None else tuple(_job(s, timeout_s=timeout_s) for s in sids)
-    meta = RunMeta(run_id="run-1", created_at="t0", jobs=jobs, deadline_at=deadline_at)
+    meta = RunMeta(run_id="run-1", created_at="t0", jobs=jobs, deadline_at=deadline_at, worker_protocol_version=WORKER_PROTOCOL_VERSION)
     log = log if log is not None else SqliteEventLog(tmp_path / "events.db")
     store = LocalRunStore(tmp_path, lock_holder=holder)
     store.create_run(meta, RunState(run_id="run-1", status=Status.PENDING,
@@ -188,7 +189,8 @@ def test_report_is_generated_from_the_record_after_the_commit(tmp_path, lock_hol
     from gherkai_runtime import compose
 
     # 真时钟（非 _now 常量）：开始与结束两个时刻都要能解析，墙钟才有值
-    meta = RunMeta(run_id="run-1", created_at=compose.now_iso(), jobs=(_job("a"), _job("b")), deadline_at=_FAR)
+    meta = RunMeta(run_id="run-1", created_at=compose.now_iso(), jobs=(_job("a"), _job("b")), deadline_at=_FAR,
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
     log = SqliteEventLog(tmp_path / "events.db")
     store = LocalRunStore(tmp_path, lock_holder=lock_holder)
     store.create_run(meta, RunState(run_id="run-1", status=Status.PENDING,
@@ -355,7 +357,8 @@ def test_loop_does_not_rewrite_the_report_of_a_committed_run(tmp_path, lock_hold
 
 def _def(run_id: str, **fields) -> RunMeta:
     """一个单 job 的运行定义，其余字段按参数。"""
-    return RunMeta(run_id=run_id, created_at="t0", jobs=(_job("a"),), deadline_at=_FAR, **fields)
+    return RunMeta(run_id=run_id, created_at="t0", jobs=(_job("a"),), deadline_at=_FAR,
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION, **fields)
 
 
 def _assembled(holder, tmp_path, meta: RunMeta, *, region=None, profile=None):
@@ -461,7 +464,8 @@ def test_run_state_timestamps_share_one_format(tmp_path, lock_holder):
     """
     from gherkai_runtime import compose
 
-    meta = RunMeta(run_id="run-1", created_at=compose.now_iso(), jobs=(_job("a"),), deadline_at=_FAR)
+    meta = RunMeta(run_id="run-1", created_at=compose.now_iso(), jobs=(_job("a"),), deadline_at=_FAR,
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
     log = SqliteEventLog(tmp_path / "events.db")
     store = LocalRunStore(tmp_path, lock_holder=lock_holder)
     store.create_run(meta, RunState(run_id="run-1", status=Status.PENDING,
@@ -608,7 +612,7 @@ def test_advance_local_run_takes_the_concurrency_from_the_definition(tmp_path, m
     from gherkai_runtime import compose, detached
 
     meta = RunMeta(run_id="run-c", created_at=compose.now_iso(), jobs=(_job("a", timeout_s=1.0), _job("b", timeout_s=1.0)),
-                   deadline_at=_FAR, max_concurrency=max_concurrency)
+                   deadline_at=_FAR, worker_protocol_version=WORKER_PROTOCOL_VERSION, max_concurrency=max_concurrency)
     LocalRunStore(tmp_path, detached=True, lock_holder=lock_holder).create_run(
         meta, initial_run_state(meta, started_at=meta.created_at))
     monkeypatch.setenv("AWS_REGION", "us-test-9")
@@ -658,7 +662,8 @@ def test_the_loop_claims_and_commits_alike_with_or_without_the_high_water_mark(t
     finals = {}
     for name, hwm in (("absent", None), ("zero", 0)):
         root = tmp_path / name
-        meta = RunMeta(run_id="run-1", created_at="t0", jobs=(_job("a"), _job("b")), deadline_at=_FAR)
+        meta = RunMeta(run_id="run-1", created_at="t0", jobs=(_job("a"), _job("b")), deadline_at=_FAR,
+                       worker_protocol_version=WORKER_PROTOCOL_VERSION)
         store = LocalRunStore(root, detached=True, lock_holder=lock_holder)
         store.create_run(meta, replace(initial_run_state(meta, started_at="t0"), high_water_mark=hwm))
         raw = json.loads((root / "run-1" / "run_state.json").read_text(encoding="utf-8"))

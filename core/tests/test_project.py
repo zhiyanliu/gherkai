@@ -32,6 +32,7 @@ from gherkai_core.project import (DEADLINE_TIMEOUT_MESSAGE, PLATFORM_FAILED_EXIT
                                   apply_device_metering, assemble_run_result, plan_next, project, project_full,
                                   recover_from_events, run_duration_ms, run_totals)
 from gherkai_core.run_status import RUN_ENDINGS, run_status_of, state_without_record
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.fake_engine import FAR_DEADLINE
 
 
@@ -42,7 +43,7 @@ def _job(scope_id: str, engine: str = "novaact") -> Job:
 
 def _meta(*scope_ids: str) -> RunMeta:
     return RunMeta(run_id="run-1", created_at="2026-07-19T00:00:00Z",
-                   jobs=tuple(_job(s) for s in scope_ids), deadline_at=FAR_DEADLINE)
+                   jobs=tuple(_job(s) for s in scope_ids), deadline_at=FAR_DEADLINE, worker_protocol_version=WORKER_PROTOCOL_VERSION)
 
 
 def _ev(scope_id: str, seq: int, event, ts: float = 0.0) -> EventRecord:
@@ -555,7 +556,7 @@ def test_assembled_device_keys_follow_the_definition_when_the_device_job_has_no_
     """后台到期的结束写：设备 job 没有记录、project_full 不给它明细，由结束写记 skipped；组装出的 run 结果的设备计量两键按运行定义判
     出现与否，两键为 0、不省键。"""
     meta = RunMeta(run_id="run-1", created_at="2026-07-19T00:00:00Z", jobs=(_device_job("d"), _job("w")),
-                   deadline_at=FAR_DEADLINE)
+                   deadline_at=FAR_DEADLINE, worker_protocol_version=WORKER_PROTOCOL_VERSION)
     full = _full(meta, _passed_events("w") + [_exit("w", 0)])
     assert [jr.scope_id for jr in full] == ["w"]
     result = assemble_run_result(meta, state_without_record(meta, full, "deadline", ended_at="t1"), full, duration_ms=None)

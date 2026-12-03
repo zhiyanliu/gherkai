@@ -1170,10 +1170,12 @@ def report_dir_not_utf8(report_root: str | Path) -> ReportDirNotUtf8 | None:
 
 
 def build_local_event_log(report_dir: str | Path, run_id: str):
-    """本机后端读一个 run 的事件流：库文件存在返回 SqliteEventLog，不存在返回 None（不落事件流的旧版本执行的 run，或 --no-report）。"""
-    from gherkai_core.adapters.event_log import SqliteEventLog
+    """本机后端读一个 run 的事件流（explain 补取用，ADR 0042 决策七）：库文件在返回只读的读方 `SqliteEventReader`，不在返回 None。
+    读方打开时不建目录、不设 WAL、不建表（ADR 0037 决策 7「读的一方」末条），建表与库的设置只由建 run 的进程在写入时做；打开本身
+    不碰库文件，读不了（库文件损坏、没有读权限）在 `records()` 时抛出。"""
+    from gherkai_core.adapters.event_log import SqliteEventReader
     path = events_db_path(report_dir, run_id)
-    return SqliteEventLog(path) if path.exists() else None
+    return SqliteEventReader(path) if path.exists() else None
 
 
 def build_cloud_event_log(*, events_table: str, run_id: str, scope_ids: list[str],

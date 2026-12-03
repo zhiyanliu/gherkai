@@ -16,13 +16,15 @@ from gherkai_core.model import Job, RunMeta, RunResult, Scenario, ScopeDone, Sco
 from gherkai_core.persist import result_without_record
 from gherkai_core.project import TRUNCATION_CHECK_HINT
 from gherkai_core.schedule import Execution, schedule, ScheduleOpts
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.fake_engine import FAR_DEADLINE, CollectSink, scope_done_processed
 
 _WORKER = str(Path(__file__).parent / "fixtures" / "echo_worker.py")
 
 
 def _rm(jobs: list[Job], run_id: str = "test-run") -> RunMeta:
-    return RunMeta(run_id=run_id, created_at="", jobs=tuple(jobs), deadline_at=FAR_DEADLINE)
+    return RunMeta(run_id=run_id, created_at="", jobs=tuple(jobs), deadline_at=FAR_DEADLINE,
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
 
 
 def _summary(ex: Execution) -> RunResult:
@@ -1035,7 +1037,8 @@ def test_real_worker_is_stopped_at_the_run_deadline_and_the_queued_job_never_sta
 
     start = datetime.now(timezone.utc)
     meta = RunMeta(run_id="r", created_at="", jobs=(_job("s1"), _job("s2")),
-                   deadline_at=(start + timedelta(seconds=61.5)).isoformat())  # 起 s1 时离停止启动的时刻还有 1.5 秒
+                   deadline_at=(start + timedelta(seconds=61.5)).isoformat(),
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)  # 起 s1 时离停止启动的时刻还有 1.5 秒
     seen: list = []
     t0 = time.monotonic()
     result = schedule(meta, lambda name: engine, _Sink(), on_job_complete=seen.append,

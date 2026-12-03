@@ -9,8 +9,9 @@
   `protocol_mismatch_reason`、`DEFINITION_CONTRACT_REASON`、`NO_WORKER_IMAGES_REASON`），由云端推进器选取、交给 DDB adapter 上的
   error 变体入口（`DynamoDBRunStore.end_run_as_error`）；那个入口只写运行态的公共部分，不经本模块的作用函数，也不在 `RunStore` 端口上
   （ADR 0030 决定四「error 变体是另一个写入口」条）。本机的两种推进器用自己生成的运行定义，不从记录读回，没有这种情形。
-- 命令行按 run 比记录格式版本时的两句（`format_mismatch_view_message`、`format_mismatch_settle_reason`）与后端那几句在同一处拼出、
-  用同一截断（ADR 0037 决策 7「各入口比什么」首段）。
+- 命令行按 run 比记录格式版本时的两句（`format_mismatch_view_message`、`format_mismatch_settle_reason`），与 `explain` 因运行定义记下的
+  worker 协议版本不是本机的而不补取事件流时的原因（`protocol_mismatch_explain_reason`），与后端那几句在同一处拼出、用同一截断（ADR
+  0037 决策 7「各入口比什么」首段）。
 - `ending_applied` 与 `commit_applied`：按本格式的模型算出的结束写（`RunStore.end_run`）与带结果的 job 终态写
   （`RunStore.commit_job_states`）对一份运行态的作用。两个 RunStore adapter 都用它们算出要写下的运行态，adapter 只负责写的条件与
   落盘，同一调用顺序下两端的落库结果相同。
@@ -178,6 +179,13 @@ def protocol_mismatch_reason(found: int) -> str:
     """后端写进运行态的原因：运行定义记下的 worker 协议版本 found 不是后端的（ADR 0031 决定三说明表下第二句）。不带写出版本：写出版本
     只随记录格式版本不合的说明出现（ADR 0037 决策 7 总则 4）。"""
     return f"这个 run 记下的 worker 协议版本是 {_number(found)}，后端是 {WORKER_PROTOCOL_VERSION}，后端不再执行它。"
+
+
+def protocol_mismatch_explain_reason(found: int) -> str:
+    """`explain` 不从事件流补取时的原因：运行定义记下的 worker 协议版本 found 不是本机的（ADR 0037 决策 7「说明的要点」表「`explain`
+    不补取事件时的原因」一行）。它接在补取提示的前半句之后（ADR 0042 决策七第 3 条），所以句末不带句号，与别的补取原因同一写法；只陈述
+    两边的协议版本，不说状态、不带写出版本（总则 4），也不加固定话：命令照常显示判定明细与运行态。"""
+    return f"这个 run 记下的 worker 协议版本是 {_number(found)}，本机是 {WORKER_PROTOCOL_VERSION}"
 
 
 def format_mismatch_view_message(run_id: str, found: int, cli_version: object, *, cli_release: str | None) -> str:

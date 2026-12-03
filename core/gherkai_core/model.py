@@ -628,6 +628,11 @@ class RunMeta:
     # （算式在 gherkai_runtime.deadline），之后不变。它是这个 run 的规则，所有执行方都要遵守、所有读者都看得到；每个 job 都有有限的
     # 预算，所以每个 run 都有期限，没有空值。读 definition 时核它是带时区的 ISO 时刻（serialize.run_meta_from_dict），不是即定义违约。
     deadline_at: str
+    # 这个 run 的 worker 协议版本（ADR 0037 决策 7「各入口比什么」里「运行定义记下 worker_protocol_version」一段）：本机建 run 写本 CLI
+    # 的 `wire.WORKER_PROTOCOL_VERSION`，云端提交写后端记下的值（提交时它已与本 CLI、所选镜像的值比过、相同）。必有、没有「不适用」的
+    # 情形，所以没有缺省值；读 definition 时核它是整数（serialize.run_meta_from_dict），缺键、null 或不是整数即定义违约。拿它的值与本方
+    # 比的只有后端的闸与 explain 的补取，别的读方只搬运。
+    worker_protocol_version: int
     # 浏览器 context 级额外请求头（ADR 0035 决策 4，如 ngrok-skip-browser-warning）：组合根填充、engine
     # adapter 注 env、worker setExtraHTTPHeaders 消费——core 只搬运不消费语义。tuple pairs 保 frozen 惯例；
     # None 表示无（默认路径零变化）。载体是 definition：cloud detached 下要跨进程到 Lambda 重建 engine，必须随 META 持久化。

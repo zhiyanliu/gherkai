@@ -34,6 +34,7 @@ from gherkai_core.model import Job, JobState, RunMeta, Scenario, Status, Step
 from gherkai_core.persist import initial_run_state
 from gherkai_core.run_status import RUN_ENDINGS
 from gherkai_core.serialize import instant_to_iso
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose, settle
 from gherkai_runtime.settle import DefinitionRead, Outcome, Reason, RecordFailure, ReportMissing
 
@@ -63,7 +64,8 @@ def _make_run(root: Path, holder, run_id: str = _RID, *, deadline: datetime = _F
               claim=("a",)) -> LocalRunStore:
     """用生产的建 run 入口建一个 run，holder 收下持锁的描述符；claim 里的 job 认领成 running。"""
     meta = RunMeta(run_id=run_id, created_at=instant_to_iso(_NOW - timedelta(hours=2)),
-                   jobs=tuple(_job(s) for s in scopes), deadline_at=instant_to_iso(deadline))
+                   jobs=tuple(_job(s) for s in scopes), deadline_at=instant_to_iso(deadline),
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
     store = LocalRunStore(root, lock_holder=holder)
     store.create_run(meta, initial_run_state(meta, started_at=meta.created_at))
     for sid in claim:
@@ -332,7 +334,8 @@ def test_the_cloud_target_settles_on_the_cloud_stores(monkeypatch):
         s3.create_bucket(Bucket="gherkai-artifacts")
         writer = DynamoDBRunStore(table, jobs_objects=S3JobsObjects(s3, "gherkai-artifacts", names.DEFINITIONS_PREFIX))
         for run_id, deadline in (("20261121T120001Z-000001", _FAR), ("20261121T120002Z-000002", _PAST)):
-            meta = RunMeta(run_id=run_id, created_at="t0", jobs=(_job("a"), _job("b")), deadline_at=instant_to_iso(deadline))
+            meta = RunMeta(run_id=run_id, created_at="t0", jobs=(_job("a"), _job("b")), deadline_at=instant_to_iso(deadline),
+                           worker_protocol_version=WORKER_PROTOCOL_VERSION)
             writer.create_run(meta, initial_run_state(meta, started_at="t0"))
             assert writer.try_claim_job(run_id, "a", claimed_at=instant_to_iso(_NOW)) is True
 
@@ -395,7 +398,8 @@ def cloud(monkeypatch):
         writer = DynamoDBRunStore(table, jobs_objects=S3JobsObjects(s3, "gherkai-artifacts", names.DEFINITIONS_PREFIX))
 
         def run(run_id: str = _CLOUD_RID, deadline: datetime = _PAST) -> None:
-            meta = RunMeta(run_id=run_id, created_at="t0", jobs=(_job("a"), _job("b")), deadline_at=instant_to_iso(deadline))
+            meta = RunMeta(run_id=run_id, created_at="t0", jobs=(_job("a"), _job("b")), deadline_at=instant_to_iso(deadline),
+                           worker_protocol_version=WORKER_PROTOCOL_VERSION)
             writer.create_run(meta, initial_run_state(meta, started_at="t0"))
             assert writer.try_claim_job(run_id, "a", claimed_at=instant_to_iso(_NOW)) is True
 
@@ -486,6 +490,31 @@ def test_a_corrupted_jobs_object_makes_the_deadline_unreadable_and_nothing_is_wr
     before = cloud.state_item()
     r = settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
     assert (r.outcome, r.reason, r.definition, r.deadline) == (_SKIPPED, Reason.UNDETERMINED, DefinitionRead.MALFORMED, None)
+    assert cloud.state_item() == before
+
+
+def _record_protocol_in_the_head(cloud, value, run_id: str = _CLOUD_RID) -> None:
+    """把云端提交记录的头里 meta_json 记下的 worker 协议版本改成 value。"""
+    head = cloud.table.get_item(Key={"run_id": run_id, "item_type": "META"}, ConsistentRead=True)["Item"]
+    meta = json.loads(head["meta_json"])
+    meta["worker_protocol_version"] = value
+    cloud.table.put_item(Item={**head, "meta_json": json.dumps(meta)})
+
+
+def test_a_null_worker_protocol_makes_the_deadline_unreadable_while_another_one_does_not_matter(cloud):
+    """处置读整份运行定义（ADR 0054 决策六）：运行定义里的 worker_protocol_version 为 null 是定义违约，期限读不出，云端即 undetermined，
+    预览与实际处置都不写；它是一个与本机不同的整数时处置不比它（比它的只有后端的闸与 explain），已过期限加 300 秒的 run 照常按期限
+    处置，预览给出 would_settle。"""
+    cloud.run(deadline=_PAST)
+    _record_protocol_in_the_head(cloud, None)
+    before = cloud.state_item()
+    for dry_run in (True, False):
+        r = settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=dry_run)
+        assert (r.outcome, r.reason, r.definition, r.deadline) == (_SKIPPED, Reason.UNDETERMINED, DefinitionRead.MALFORMED, None)
+        assert cloud.state_item() == before
+    _record_protocol_in_the_head(cloud, WORKER_PROTOCOL_VERSION + 1)
+    r = settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=True)
+    assert (r.outcome, r.reason, r.deadline) == (_WOULD, Reason.PAST_DEADLINE, _PAST)
     assert cloud.state_item() == before
 
 
@@ -1213,11 +1242,13 @@ if a["role"] == "advancer":
     from gherkai_core.adapters.run_store.run_dir import HoldUntilExit
     from gherkai_core.model import Job, JobState, RunMeta, Scenario, Status, Step
     from gherkai_core.persist import initial_run_state
+    from gherkai_core.wire import WORKER_PROTOCOL_VERSION
     store = LocalRunStore(a["root"], lock_holder=HoldUntilExit())
     for r in a["runs"]:
         jobs = tuple(Job(scope_id=s, scope_name=s, engine="midscene", timeout_s=300.0,
                          scenarios=(Scenario(id=s + ":1", name="sc", steps=(Step(0, "Given", "x"),)),)) for s in r["scopes"])
-        meta = RunMeta(run_id=r["run_id"], created_at=a["at"], jobs=jobs, deadline_at=r["deadline_at"])
+        meta = RunMeta(run_id=r["run_id"], created_at=a["at"], jobs=jobs, deadline_at=r["deadline_at"],
+                       worker_protocol_version=WORKER_PROTOCOL_VERSION)
         store.create_run(meta, initial_run_state(meta, started_at=a["at"]))
         for sid in r["claim"]:
             assert store.try_claim_job(r["run_id"], sid, claimed_at=a["at"])

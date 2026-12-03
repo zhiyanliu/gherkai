@@ -19,6 +19,7 @@ from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.model import Job, JobResult, JobState, RunMeta, Scenario, Status, Step
 from gherkai_core.named_details import new_result_id
 from gherkai_core.persist import initial_run_state
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose, settle
 
 
@@ -69,7 +70,7 @@ def test_a_whole_run_fits_under_a_report_dir_of_exactly_the_limit(tmp_path, monk
     job_a, job_b = (Job(scope_id=s, scope_name=s, engine="midscene", timeout_s=300.0,
                         scenarios=(Scenario(id=f"{s}:1", name="sc", steps=(Step(0, "Given", "x"),)),)) for s in "ab")
     meta = RunMeta(run_id=run_id, created_at="2026-11-21T00:00:00+00:00", jobs=(job_a, job_b),
-                   deadline_at="2999-01-01T00:00:00+00:00")
+                   deadline_at="2999-01-01T00:00:00+00:00", worker_protocol_version=WORKER_PROTOCOL_VERSION)
     store = LocalRunStore(root, lock_holder=lock_holder)
     store.create_run(meta, initial_run_state(meta, started_at=meta.created_at))
     assert store.try_claim_job(run_id, "a", claimed_at=meta.created_at) is True

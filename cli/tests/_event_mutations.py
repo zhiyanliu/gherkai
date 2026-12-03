@@ -65,6 +65,7 @@ from gherkai_core.persist import RunPersistence, initial_run_state
 from gherkai_core.project import EventRecord, project, recover_from_events
 from gherkai_core.schedule import ScheduleOpts, schedule
 from gherkai_core.serialize import instant_to_iso, job_result_to_dict
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose
 
 from _backend_data_versions import stub_backend_data_versions
@@ -174,7 +175,8 @@ TARGETS: tuple[tuple[str, str], ...] = tuple((b.name, t) for b in BASES.values()
 
 
 def run_meta(run_id: str, jobs: Sequence[Job] = JOBS) -> RunMeta:
-    return RunMeta(run_id=run_id, created_at=instant_to_iso(T0), jobs=tuple(jobs), deadline_at=instant_to_iso(T0 + timedelta(days=1)))
+    return RunMeta(run_id=run_id, created_at=instant_to_iso(T0), jobs=tuple(jobs), deadline_at=instant_to_iso(T0 + timedelta(days=1)),
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
 
 
 # ============================================================================
