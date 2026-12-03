@@ -456,9 +456,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0030-realtime-persistence-seam.md": {
-    "mtime": 1796268029.2335823,
-    "seen": 1796268069.786637,
-    "ast_hash": "03cf56867f7ced7d0ce8c985918017a8",
+    "mtime": 1796280230.477656,
+    "seen": 1796280262.4855192,
+    "ast_hash": "7ee534857ed11ce4df8e4e5758790335",
     "semantic_hash": ""
   },
   "docs/adr/0031-job-lifecycle-states-and-severity.md": {
@@ -516,9 +516,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0037-distribution-and-packaging.md": {
-    "mtime": 1796271428.6742647,
-    "seen": 1796271434.2429938,
-    "ast_hash": "eeb05a2e1a7e40acb8ff730d1c3f0d1b",
+    "mtime": 1796280230.4779716,
+    "seen": 1796280262.485523,
+    "ast_hash": "92ff2f575c99d4ace04d734b78c18c76",
     "semantic_hash": ""
   },
   "docs/adr/0038-worker-image-delivery.md": {
@@ -1326,9 +1326,9 @@
     "semantic_hash": "b0a2b5dd030bc0c16720a0326bb04f58"
   },
   "docs/adr/0041-agent-facing-cli-affordances.md": {
-    "mtime": 1796271428.675014,
-    "seen": 1796271434.242996,
-    "ast_hash": "0104e3336797985ac05bd08d4a3a6e91",
+    "mtime": 1796280230.4783983,
+    "seen": 1796280262.485525,
+    "ast_hash": "c0da23dc02a282d045005409f24fa896",
     "semantic_hash": ""
   },
   "cli/tests/test_cli_json_contract.py": {
@@ -2994,15 +2994,15 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796278358.659814,
-    "seen": 1796278370.665604,
-    "ast_hash": "9e02a252ef945bd4b7ad405dea30d146",
+    "mtime": 1796280256.5566232,
+    "seen": 1796280262.4855418,
+    "ast_hash": "a05e9e5844c9de1de971bfa512d34e33",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {
-    "mtime": 1796273064.4724925,
-    "seen": 1796273114.7778938,
-    "ast_hash": "8875c687260db364e69ecb57f9d7dcd0",
+    "mtime": 1796280230.4786212,
+    "seen": 1796280262.4855318,
+    "ast_hash": "f1c9716e35807b63eb2b99cdf443c8ba",
     "semantic_hash": ""
   },
   "docs/journey/0019-comment-pointers-removed-pending-implementation.md": {

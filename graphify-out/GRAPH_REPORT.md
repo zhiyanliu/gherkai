@@ -1,7 +1,7 @@
 # Graph Report - yaozhou  (2026-12-03)
 
 ## Corpus Check
-- 529 files · ~1,213,286 words
+- 529 files · ~1,213,492 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 31 file(s) not represented in the graph (top: (none) 17, .feature 7, .xml 6)
 
@@ -11,7 +11,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `f9b5e9da`
+- Built from commit: `b5232429`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -2323,7 +2323,7 @@ Nodes (94): cli/DEVELOPMENT.md, cli 包 contributor 文档, gherkai 命令行发
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `Midscene 引擎开发笔记（contributor）` connect `ADR 0044: 引擎模型选择与覆盖` to `device_reprobe 使用说明（Midscene 设备模块的真机重新探测）`, `ADR 0024: worker–core 协议`, `bin.mts`, `User Guide 入口`, `CONTRIBUTING（contributor 入口）`?**
-  _High betweenness centrality (0.184) - this node is a cross-community bridge._
+  _High betweenness centrality (0.165) - this node is a cross-community bridge._
 - **Are the 370 inferred relationships involving `Status` (e.g. with `_cmd_list_runs()` and `run_job_counts()`) actually correct?**
   _`Status` has 370 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `DeviceWarmup`, `AdapterRegistry`, `AppiumConnector` to the rest of the system?**
@@ -2331,7 +2331,7 @@ _Questions this graph is uniquely positioned to answer:_
 - **Should `guard.mts` be split into smaller, more focused modules?**
   _Cohesion score 0.0539906103286385 - nodes in this community are weakly interconnected._
 - **Why does `tsx` connect `package.json` to `bin.mts`?**
-  _High betweenness centrality (0.084) - this node is a cross-community bridge._
+  _High betweenness centrality (0.079) - this node is a cross-community bridge._
 
 ### Low-confidence Hints
 _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._
