@@ -23,7 +23,7 @@ cli/gherkai_cli/
 ├── device_selection.py ← 设备选择与设备请求的解析，以及本机后端项目 ARN 与应用桶的取值（选项 > 环境变量 > 配置文件，三处来源的顺序只写在这里；ARN 只核服务与资源类型段；ADR 0053 决策 2、3、4、0048 决策 3），纯函数、不连 AWS
 ├── deploy.py     ← deploy/destroy 的命令面 + 部署 provider 发现（entry point group `gherkai.deploy`）；**零 IaC 知识**、不 import aws_cdk（ADR 0037 决策 6）
 ├── render.py     ← 表层渲染：0024 事件 → 进度行；plan 的 scope/job 分组 → 文本 / JSON；RunResult → 树形汇总 / JSON；RunState → status 视图（表格与树经 `gherkai_runtime.textui` 渲染）；
-│                    JobResult + evidence → explain 的文本/JSON（两形态同源，见模块内 explain 节的注释）；RunListing → list-runs 的表格 / JSON（写出版本的标记两形态共用 `writer_version_mark`）
+│                    JobResult + evidence → explain 的文本/JSON（两形态同源，见模块内 explain 节的注释）；RunListing → list-runs 的表格 / JSON（写出版本与记录格式版本两形态共用 `listing_versions`，人读的记录格式标注在 `record_format_mark`）
 ├── skill_install.py ← `gherkai skill install`：importlib.resources 定位包内 skills/gherkai/、整目录收敛 + `.gherkai-skill-version` 标记、`--print`（ADR 0043 决策三）
 └── skills/gherkai/  ← 随 wheel 发行的 agent skill（SKILL.md + references/；hatchling 把包目录内的非 `.py` 文件一并收进 wheel；sdist 侧由 `include` 白名单整目录收录）。references/cli-json-contract.md **不手写**：
                      由 `tools/render_skill_contract.py` 从 docs/internals/cli-json-contract.md 确定性生成（ADR 0043 决策四）

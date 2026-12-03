@@ -114,31 +114,41 @@
 
 ## `gherkai list-runs --json`
 
-一个对象：顶层是所查的落点与执行这次清单的 gherkai 版本，`runs[]` 是找到的 run，按 run_id 降序（即按创建时间从新到旧，创建时间取执行 `run` 或 `submit` 的那台机器的时钟；同一秒内创建的 run 之间先后不定）。默认列出这个后端全部未结束的 run（`pending` / `running`）与最近创建的 `--limit` 条已结束的 run（默认 20 条）；给了 `--status` 时只列这些状态的 run，其中已结束的状态仍受 `--limit` 约束。**不表判定**：退出码只有 `0`（读到了清单；清单为空时 `runs` 是空数组，含 `unreadable` 项的清单同样为 `0`）与 `2`（参数不合法或读不到这个后端，stdout 没有输出）；`--json` 下不输出人读提示，读取方凭顶层的落点分辨「这里没有 run」与「查错了地方」。
+一个对象：顶层是所查的落点、执行这次清单的 gherkai 版本与它读写的 run 记录格式版本，`runs[]` 是找到的 run，按 run_id 降序（即按创建时间从新到旧，创建时间取执行 `run` 或 `submit` 的那台机器的时钟；同一秒内创建的 run 之间先后不定）。默认列出这个后端全部未结束的 run（`pending` / `running`）与最近创建的 `--limit` 条已结束的 run（默认 20 条）；给了 `--status` 时只列这些状态的 run，其中已结束的状态仍受 `--limit` 约束。**不表判定**：退出码只有 `0`（读到了清单；清单为空时 `runs` 是空数组，含 `unreadable` 项的清单同样为 `0`）与 `2`（参数不合法或读不到这个后端，stdout 没有输出）；`--json` 下不输出人读提示，读取方凭顶层的落点分辨「这里没有 run」与「查错了地方」。
 
 | 键 | 类型 | 含义 |
 |---|---|---|
 | `backend` | `local` / `cloud` | 所查的后端，恒有 |
 | `report_dir` | string | 仅本机后端：所查的报告落点目录（各层取值解析后的绝对路径；目录不存在时同样给出） |
 | `prefix` / `region` / `ddb_table` | string | 仅云端后端：所查部署的资源名前缀、region 与运行状态表名（前缀与 region 是各层取值解析后的值，不区分来自选项、环境变量还是配置文件；表名由前缀推出）。不带 profile（它只决定用哪份凭证），不带云端的报告前缀（清单不读报告） |
-| `cli_version` | string \| null | 恒有：执行这次清单的 gherkai 版本，取不到时为 null。与 `runs[]` 各项的 `cli_version` 比较，可知哪些 run 由当前版本写出；为 null 时无从比较，没有哪一项算当前版本写出 |
+| `cli_version` | string \| null | 恒有：执行这次清单的 gherkai 版本，取不到时为 null。只作事实，不用来判断能否查看或处置哪个 run |
+| `run_record_format_version` | int | 恒有：执行这次清单的 gherkai 读写的 run 记录格式版本，是 `runs[]` 各项同名键的比对对象（见下） |
 | `runs[]` | array | 每个 run 一项，见下 |
 
-`runs[]` 每项：
+`runs[]` 每项是下面三种形态之一：
+
+- 记录格式与本机相同（项的 `run_record_format_version` 与顶层的相同）的可读项：带下表除 `unreadable` 之外的键，各按出现条件。
+- 记录格式与本机不同，或提交记录不存在或读不出（项的 `run_record_format_version` 与顶层的不同或为 null）的可读项：只带 `run_id`、`status`、`started_at`、`ended_at`、`message`、`job_counts`、`cli_version` 与 `run_record_format_version`，不带 `detached` 与 `deadline_at`。除两个版本键外，这几项取自运行状态记录里各个记录格式共有的部分。
+- 无法读取的项：只含 `run_id`、`unreadable`、`cli_version` 与 `run_record_format_version`，其余键省略。
 
 | 键 | 类型 | 含义 |
 |---|---|---|
 | `run_id` | string | 恒有 |
-| `status` | 同 `status` 一节 | run 级状态，取值与 `status --json` 的 `status` 相同；是读回时的当前状态 |
+| `status` | 同 `status` 一节 | 可读的项恒有：run 级状态，取值与 `status --json` 的 `status` 相同；是读回时的当前状态 |
 | `started_at` / `ended_at` | ISO 8601 \| 省略 | 无值时省略 |
 | `message` | string \| 省略 | 含义同 `status --json` 的 `message`，无值时省略 |
-| `job_counts` | object | 按 job 状态计数，形如 `{"passed": 2, "failed": 1}`：键取 job 级状态值 `pending` / `running` / `passed` / `failed` / `error` / `skipped` / `aborted`，只含出现的状态，缺的状态按 0 读。逐个 job 的状态用 `status --json` 的 `jobs[]` 取（形状不同，所以键名不复用） |
-| `deadline_at` | ISO 8601 \| 省略 | 这个 run 允许运行到的时刻（UTC），取自提交记录，与 `run --json` 的 `run_meta.deadline_at` 同一值；提交记录读不到、由别的记录格式写出或其中没有这一项时省略。不另给是否已超过的键：拿它与当前时刻比较，晚于它再过 5 分钟仍没有结束的 run 可以用 `settle-runs` 或 `status --wait` 记为已结束 |
-| `detached` | bool | 运行态读得出的项恒有：true 表示这个 run 由 `submit` 提交，false 表示由前台 `run` 执行。只作描述，不参与任何判断：执行它的进程已不在的未结束 run，不论这一项取什么，都由 `settle-runs` 或 `status --wait` 以同一种方式记为已结束 |
-| `cli_version` | string \| null | 恒有：写出这个 run 的 gherkai 版本，读不到（提交记录不存在、其中没有版本或内容无法解析）时为 null。不为 null 且与顶层 `cli_version` 相同，即由当前版本写出 |
-| `unreadable` | `true` \| 省略 | 只在这个 run 的运行态无法解析时出现（可能由其它版本写出）。这样的项只含 `run_id`、`unreadable` 与 `cli_version`，其余键省略；它没有可用的状态，不参与 `--status` 过滤与 `--limit` 截取，找到即列出。用 `gherkai status <run_id>` 查看 |
+| `job_counts` | object | 可读的项恒有：按 job 状态计数，形如 `{"passed": 2, "failed": 1}`：键取 job 级状态值 `pending` / `running` / `passed` / `failed` / `error` / `skipped` / `aborted`，只含出现的状态，缺的状态按 0 读。逐个 job 的状态用 `status --json` 的 `jobs[]` 取（形状不同，所以键名不复用） |
+| `deadline_at` | ISO 8601 \| 省略 | 这个 run 允许运行到的时刻（UTC），取自提交记录，与 `run --json` 的 `run_meta.deadline_at` 同一值；只对记录格式与本机相同的项给出，提交记录读不到、记录格式与本机不同或其中没有这一项时省略。不另给是否已超过的键：拿它与当前时刻比较，晚于它再过 5 分钟仍没有结束的 run 可以用 `settle-runs` 或 `status --wait` 记为已结束 |
+| `detached` | bool \| 省略 | 记录格式与本机相同的可读项恒有，其余的项省略：true 表示这个 run 由 `submit` 提交，false 表示由前台 `run` 执行。只作描述，不参与任何判断：执行它的进程已不在的未结束 run，不论这一项取什么，都由 `settle-runs` 或 `status --wait` 以同一种方式记为已结束 |
+| `cli_version` | string \| null | 恒有，无法读取的项同样有：写出这个 run 的 gherkai 版本，取自提交记录；提交记录不存在或读不出、其中没有写出版本或写出版本不是字符串时为 null。只作事实，不用来判断能否查看或处置这个 run |
+| `run_record_format_version` | int \| null | 恒有，无法读取的项同样有：这个 run 的 run 记录格式版本，取自提交记录；提交记录里没有这个号的（1.5 之前写出）为 0，提交记录不存在或读不出（含这个号不是整数）为 null。与顶层的 `run_record_format_version` 比较：是整数而与顶层的不同，即这个 run 由别的记录格式写出，本机的 gherkai 不能查看细节或处置它；为 null 时不能据此判断，能否查看与处置以 `status` 与 `settle-runs` 给出的为准 |
+| `unreadable` | `true` \| 省略 | 只在这一项无法读取时出现，有两种情形：记录格式与本机相同，而运行状态记录读不出（记录可能已损坏）；记录格式与本机不同，或提交记录不存在或读不出，而运行状态记录里各个记录格式共有的部分或要列出的字段读不出 |
 
-清单不带产物落点、任务定义的内容、事件水位与认领计数：对选中的 run 用 `status --json` 与 `explain --json` 取。云端后端按状态找 run 的那一步是最终一致的，刚结束或刚建的 run 偶尔会在一次清单里缺席，稍后再查即可见；各项的状态、时刻与 job 计数以读回的运行态为准。由更新版本写出、状态值当前所用的 gherkai 版本不认识的 run，本机后端列为 `unreadable`；云端后端只在这个状态值属于未结束的 run 时列为 `unreadable`（前提是写出它的版本沿用同一套索引规则），属于已结束的 run 时看不到。
+`unreadable` 的项同样按 run 级状态参与 `--status` 过滤：run 级状态读得出的（项里不带 `status`，清单仍按它判断）属于所请求的状态才列出，已结束的不占 `--limit` 的名额；run 级状态也读不出的没有状态可归，不参与 `--status` 过滤与 `--limit` 截取，找到即列出。
+
+清单不带产物落点、任务定义的内容、事件水位与认领计数：对选中的 run 用 `status --json` 与 `explain --json` 取。云端后端按状态找 run 的那一步是最终一致的，刚结束或刚建的 run 偶尔会在一次清单里缺席，稍后再查即可见；各项的状态、时刻与 job 计数以读回的运行态为准。
+
+`unreadable` 的项出自被手工改动、写出它的程序有缺陷或环境损坏（如掉电截断）的记录。两个后端找 run 的途径不同，遇到的这类记录不一定相同：run 级状态读不出的记录，本机后端每次都列出；云端后端按记录里记下的状态分类找 run，只在它所在的那一类被查到、并且在凑满 `--limit` 条之前读到时才列出（未结束的 run 不受 `--limit` 限制，都会读到），记下的分类与 run 级状态不符的可能出现在别的状态下，或者找不到。run 级状态读得出、读了提交记录之后才发现无法读取的记录，两个后端都只列出在凑满该状态的 `--limit` 条可读 run 之前遇到的，排在其后的不列出。
 
 ## `gherkai settle-runs [<run_id>] --json`
 

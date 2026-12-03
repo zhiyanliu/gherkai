@@ -7161,7 +7161,9 @@ def test_status_hints_quote_report_dir_with_spaces(tmp_path, monkeypatch, capsys
 
 # ---- list-runs ----
 
-_LR_CLI = "1.5.0"  # 用例里本 CLI 的版本（哪些 run 由当前版本写出，以它为比对对象）
+# 用例里本机的发行版本，也是 `_seed_run` 默认写进提交记录头的写出版本。只作事实：进 --json 顶层的 cli_version 与表格上方讲记录格式
+# 不同的那一句，不参与判断哪一行能不能查看
+_LR_CLI = "1.5.0"
 
 
 def _seed_run(root: Path, run_id: str, status, job_statuses=(), *, detached: bool = False, cli_version: "str | None" = _LR_CLI,
@@ -7260,39 +7262,44 @@ def test_list_runs_local_status_filter_keeps_unreadable_rows_and_limit_only_on_f
         "20261110T100000Z-a00003", "20261110T090000Z-a00002"]
 
 
-def test_list_runs_local_json_shape_and_writer_version_marking(tmp_path, monkeypatch, capsys):
-    """顶层是所查的落点（解析后的绝对路径）与执行这次清单的版本 cli_version；每项的键按出现条件给出，cli_version 恒有：
-    写出这个 run 的版本，读不到为 null，不为 null 且与顶层相同即由当前版本写出。"""
+def test_list_runs_local_json_shape_and_version_keys(tmp_path, monkeypatch, capsys):
+    """顶层是所查的落点（解析后的绝对路径）、执行这次清单的发行版本 cli_version 与本机的 run 记录格式版本；每项的键按出现条件给出，
+    cli_version（写出这个 run 的发行版本，读不到为 null）与 run_record_format_version（这个 run 的记录格式版本，头读不到为 null）恒有，
+    无法读取的项同样带。"""
     monkeypatch.setattr(m, "_installed_version", lambda: _LR_CLI)
     monkeypatch.chdir(tmp_path)
     _seed_listing_fixture(tmp_path / "reports")
     doc = _list_runs_json(capsys, "--report-dir", "reports")
-    assert set(doc) == {"backend", "report_dir", "cli_version", "runs"}
+    assert set(doc) == {"backend", "report_dir", "cli_version", "run_record_format_version", "runs"}
     assert doc["backend"] == "local" and doc["report_dir"] == str((tmp_path / "reports").resolve())
-    assert doc["cli_version"] == _LR_CLI
+    assert doc["cli_version"] == _LR_CLI and doc["run_record_format_version"] == RUN_RECORD_FORMAT_VERSION
     by = {r["run_id"]: r for r in doc["runs"]}
     assert by["20261110T080000Z-a00001"] == {
         "run_id": "20261110T080000Z-a00001", "status": "passed", "started_at": "2026-11-10T08:00:00+00:00",
         "ended_at": "2026-11-10T08:05:00+00:00", "job_counts": {"passed": 2}, "deadline_at": "2026-01-01T01:00:00+00:00",
-        "detached": False, "cli_version": _LR_CLI}  # 当前版本写出：与顶层的 cli_version 相同；期限取自提交记录
+        "detached": False, "cli_version": _LR_CLI, "run_record_format_version": RUN_RECORD_FORMAT_VERSION}  # 期限取自提交记录
+    # 写出版本与本机的发行版本不同、记录格式相同：只是事实，项的形态与本机写出的相同
     assert by["20261110T090000Z-a00002"]["cli_version"] == "1.4.0"
+    assert by["20261110T090000Z-a00002"]["run_record_format_version"] == RUN_RECORD_FORMAT_VERSION
     assert by["20261110T090000Z-a00002"]["job_counts"] == {"passed": 1, "failed": 1}
     assert by["20261110T100000Z-a00003"]["cli_version"] is None and by["20261110T100000Z-a00003"]["message"] == "提交记录不完整"
     assert by["20261110T070000Z-b00001"]["detached"] is True and "ended_at" not in by["20261110T070000Z-b00001"]
-    # 运行态解析不了的项只有 run_id、unreadable 与 cli_version（没有 run_meta.json，读不到写出版本）
-    assert by["20261110T050000Z-c00001"] == {"run_id": "20261110T050000Z-c00001", "unreadable": True, "cli_version": None}
-    assert by["20261110T040000Z-c00002"] == {"run_id": "20261110T040000Z-c00002", "unreadable": True, "cli_version": None}
-    assert all("cli_version" in r for r in doc["runs"])
-    # 本 CLI 版本未知（未装成包）时顶层为 null，每项照常给出写出版本
+    # 运行态解析不了的项只有 run_id、unreadable 与两个版本键（没有 run_meta.json：两者都读不到）
+    assert by["20261110T050000Z-c00001"] == {"run_id": "20261110T050000Z-c00001", "unreadable": True, "cli_version": None,
+                                              "run_record_format_version": None}
+    assert by["20261110T040000Z-c00002"] == {"run_id": "20261110T040000Z-c00002", "unreadable": True, "cli_version": None,
+                                              "run_record_format_version": None}
+    assert all({"cli_version", "run_record_format_version"} <= set(r) for r in doc["runs"])
+    # 本 CLI 版本未知（未装成包）时顶层的 cli_version 为 null，本机的记录格式版本照常给出，每项照常给出写出版本
     monkeypatch.setattr(m, "_installed_version", lambda: None)
     doc = _list_runs_json(capsys, "--report-dir", "reports")
-    assert doc["cli_version"] is None
+    assert doc["cli_version"] is None and doc["run_record_format_version"] == RUN_RECORD_FORMAT_VERSION
     assert {r["run_id"]: r["cli_version"] for r in doc["runs"]}["20261110T080000Z-a00001"] == _LR_CLI
 
 
 def test_list_runs_local_wrongly_typed_fields_are_unreadable_rows_and_unknown_versions(tmp_path, monkeypatch, capsys):
     """运行态里清单要输出的字段类型不对（起始时刻是数字、run 级 message 是对象、job 状态值不合法）列为无法读取；写出版本不是字符串
-    读作未知。--json 不带出非字符串的值，人读表格照常输出。"""
+    读作未知：版本列显示「未知」、机读为 null，记录格式版本照旧，不因此标成记录格式未知。--json 不带出非字符串的值，人读表格照常输出。"""
     monkeypatch.setattr(m, "_installed_version", lambda: _LR_CLI)
     root = tmp_path / "reports"
     bad_states = {"20261110T080000Z-e00001": {"started_at": 1731225600},
@@ -7300,22 +7307,29 @@ def test_list_runs_local_wrongly_typed_fields_are_unreadable_rows_and_unknown_ve
                   "20261110T080000Z-e00003": {"jobs": [{"scope_id": "s", "status": 3}]}}
     for run_id, bad in bad_states.items():
         _seed_raw_run_state(root, run_id, json.dumps({"run_id": run_id, "status": "passed", "jobs": [], **bad}))
-    numeric_writer = "20261110T090000Z-e00004"
-    _seed_run(root, numeric_writer, Status.PASSED, [Status.PASSED], ended_at="2026-11-10T09:05:00+00:00")
-    (root / numeric_writer / "run_meta.json").write_text(json.dumps({"schema_version": 1, "cli_version": 150}), encoding="utf-8")
+    # 写出版本是数字：一个与本机同格式（照常按本格式读，有后台执行标记），一个别的格式（只经公共部分读，没有后台执行标记）
+    numeric_writer, numeric_other = "20261110T090000Z-e00004", "20261110T090000Z-e00005"
+    for run_id, record_format in ((numeric_writer, RUN_RECORD_FORMAT_VERSION), (numeric_other, 1)):
+        _seed_run(root, run_id, Status.PASSED, [Status.PASSED], ended_at="2026-11-10T09:05:00+00:00")
+        meta = json.loads((root / run_id / "run_meta.json").read_text(encoding="utf-8"))
+        (root / run_id / "run_meta.json").write_text(json.dumps({**meta, "schema_version": record_format, "cli_version": 17}),
+                                                     encoding="utf-8")
 
     by = {r["run_id"]: r for r in _list_runs_json(capsys, "--report-dir", str(root))["runs"]}
     for run_id in bad_states:
-        assert by[run_id] == {"run_id": run_id, "unreadable": True, "cli_version": None}
+        assert by[run_id] == {"run_id": run_id, "unreadable": True, "cli_version": None, "run_record_format_version": None}
     assert by[numeric_writer]["status"] == "passed" and by[numeric_writer]["cli_version"] is None
-    assert "detached" not in by[numeric_writer]  # 记录格式版本 1 与本机不同：只经公共部分读，没有后台执行标记
+    assert by[numeric_writer]["run_record_format_version"] == RUN_RECORD_FORMAT_VERSION
+    assert by[numeric_writer]["detached"] is False and by[numeric_writer]["deadline_at"] == "2026-01-01T01:00:00+00:00"
+    assert by[numeric_other]["status"] == "passed" and by[numeric_other]["cli_version"] is None
+    assert by[numeric_other]["run_record_format_version"] == 1
+    assert "detached" not in by[numeric_other] and "deadline_at" not in by[numeric_other]
     assert m.main(["list-runs", "--report-dir", str(root)]) == 0
     out = capsys.readouterr().out
-    for run_id in bad_states:
-        assert _table_row(out, run_id)[1:] == [m.render.UNREADABLE_RUN_STATUS, "-", "-", "-", "-", "-", "未知"]  # 没有任何提示：提示列不出现
-    # 当前版本已知、没有任何一行由它写出、也没有提示列：图例照样是第一行（它说明比对的基准，不承诺有带星的行）
-    assert out.splitlines()[0] == f"当前 gherkai 版本 {_LR_CLI}（版本列以 * 标出）" and " *" not in out.split("\n", 1)[1]
+    for run_id in bad_states:  # 没有提交记录：标为记录格式未知；没有任何提示：提示列不出现
+        assert _table_row(out, run_id)[1:] == ["无法读取（记录格式未知）", "-", "-", "-", "-", "-", "未知（记录格式未知）"]
     assert _table_row(out, numeric_writer)[7] == "未知"
+    assert _table_row(out, numeric_other)[7] == "未知（记录格式 1）"
     assert "提示" not in _table_row(out, "run_id")
 
 
@@ -7333,16 +7347,18 @@ def test_list_runs_local_text_table_marks_version_and_unreadable(tmp_path, monke
     monkeypatch.setattr(m.compose, "now", lambda: datetime(2026, 11, 10, 12, tzinfo=timezone.utc))
     assert m.main(["list-runs", "--report-dir", str(root)]) == 0
     out = capsys.readouterr().out
-    # 表格上方一行图例点明当前版本；版本列恒有值，当前版本写出的在版本串后带 *
-    assert out.splitlines()[0] == f"当前 gherkai 版本 {_LR_CLI}（版本列以 * 标出）"
+    # 夹具里只有没有提交记录的两行标出记录格式（记录格式未知）：表格上方只有讲这种行的一句，没有讲记录格式不同的那一句
+    assert out.splitlines()[0] == m.render.UNKNOWN_RECORD_FORMAT_NOTE
+    assert out.splitlines()[1].startswith("╭") and "记录格式版本是" not in out
     header = _table_row(out, "run_id")
     assert header == ["run_id", "状态", "开始（本地）", "结束（本地）", "已运行", "允许运行至（本地）", "job", "版本", "提示"]
     same = _table_row(out, "20261110T080000Z-a00001")
     # 已结束的 run：「已运行」是总时长；job 的状态都与 run 的状态相同：只给总数，不把状态列再说一遍
     assert same == ["20261110T080000Z-a00001", "passed", "2026-11-10 16:00:00", "2026-11-10 16:05:00", "5m00s",
-                    "2026-01-01 09:00:00", "2", f"{_LR_CLI} *", ""]  # UTC 08:00 → 本机 16:00
-    # 有 job 的状态与 run 的状态不同：总数后括注各状态的个数；其它版本写出的只给版本串、不带 *
+                    "2026-01-01 09:00:00", "2", _LR_CLI, ""]  # UTC 08:00 → 本机 16:00
+    # 有 job 的状态与 run 的状态不同：总数后括注各状态的个数；写出版本与本机不同而记录格式相同：只给版本串、不加标注
     assert _table_row(out, "20261110T090000Z-a00002")[6:8] == ["2（passed 1 · failed 1）", "1.4.0"]
+    assert "*" not in out
     errored = _table_row(out, "20261110T100000Z-a00003")
     assert errored[7] == "未知" and errored[8] == "提交记录不完整"
     assert errored[6] == "1（pending 1）"  # 只有一种 job 状态、但与 run 的状态不同：同样括注
@@ -7352,7 +7368,7 @@ def test_list_runs_local_text_table_marks_version_and_unreadable(tmp_path, monke
     assert _table_row(out, "20261110T060000Z-b00002")[8] == m.render.OVERDUE_HINT
     assert _table_row(out, "20261110T070000Z-b00001")[8] == m.render.OVERDUE_HINT
     broken = _table_row(out, "20261110T050000Z-c00001")
-    assert broken == ["20261110T050000Z-c00001", m.render.UNREADABLE_RUN_STATUS, "-", "-", "-", "-", "-", "未知", ""]
+    assert broken == ["20261110T050000Z-c00001", "无法读取（记录格式未知）", "-", "-", "-", "-", "-", "未知（记录格式未知）", ""]
     assert "20261110T030000Z-d00001" not in out
 
 
@@ -7525,36 +7541,63 @@ def test_overdue_hint_needs_a_readable_deadline(tmp_path, monkeypatch, capsys):
     assert m.render.OVERDUE_HINT not in capsys.readouterr().err
 
 
-def test_list_runs_local_text_table_without_a_known_current_version_has_no_legend_and_no_star(tmp_path, monkeypatch, capsys):
-    """本 CLI 版本取不到（未装成包）时不打图例、没有哪一行带 *，版本列照常给出各 run 的写出版本。"""
-    monkeypatch.setattr(m, "_installed_version", lambda: None)
+def _rewrite_record_format(root: Path, run_id: str, record_format: int, cli_version) -> None:
+    """把一个已建好的 run 的提交记录改成别的记录格式写出的：头里的记录格式版本与写出版本换成给出的值，其余照旧。"""
+    path = root / run_id / "run_meta.json"
+    meta = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**meta, "schema_version": record_format, "cli_version": cli_version}), encoding="utf-8")
+
+
+def test_list_runs_text_table_explains_other_record_formats_above_the_table(tmp_path, monkeypatch, capsys):
+    """有记录格式版本与本机不同的行时表格上方给出讲它们的那一句（带本机的发行版本与记录格式版本），这一行在版本串后标「（记录格式 N）」；
+    没有标为记录格式未知的行时不给另一句。本机的发行版本取不到时那一句里写「未知」、句式不变。"""
     root = tmp_path / "reports"
-    _seed_listing_fixture(root)
+    other, same = "20261110T090000Z-h00001", "20261110T080000Z-h00002"
+    _seed_run(root, other, Status.PASSED, [Status.PASSED], ended_at="2026-11-10T09:05:00+00:00")
+    _rewrite_record_format(root, other, RUN_RECORD_FORMAT_VERSION + 1, "1.6.0")
+    _seed_run(root, same, Status.PASSED, [Status.PASSED], ended_at="2026-11-10T08:05:00+00:00")
+    for release, said in ((_LR_CLI, f"gherkai {_LR_CLI} 读写的"), (None, "gherkai 未知读写的")):
+        monkeypatch.setattr(m, "_installed_version", lambda release=release: release)
+        assert m.main(["list-runs", "--report-dir", str(root)]) == 0
+        lines = capsys.readouterr().out.splitlines()
+        assert lines[0] == (f"本机 {said} run 记录格式版本是 {RUN_RECORD_FORMAT_VERSION}；"
+                            "记录格式版本与之不同的 run，本机的 gherkai 不能查看细节或处置。")
+        assert lines[1].startswith("╭") and m.render.UNKNOWN_RECORD_FORMAT_NOTE not in lines
+        out = "\n".join(lines)
+        assert _table_row(out, other)[1] == "passed"  # 状态取自运行态的公共部分
+        assert _table_row(out, other)[5:8] == ["-", "1", f"1.6.0（记录格式 {RUN_RECORD_FORMAT_VERSION + 1}）"]  # 不读期限
+        assert _table_row(out, same)[7] == _LR_CLI
+    # 只有本机格式的行：上方没有说明
+    _rewrite_record_format(root, other, RUN_RECORD_FORMAT_VERSION, "1.6.0")
     assert m.main(["list-runs", "--report-dir", str(root)]) == 0
-    out = capsys.readouterr().out
-    assert "当前 gherkai 版本" not in out and "*" not in out
-    assert out.lstrip().startswith("╭")  # 表格直接开头，上方没有图例行
-    assert _table_row(out, "20261110T080000Z-a00001")[7] == _LR_CLI
-    assert _table_row(out, "20261110T090000Z-a00002")[7] == "1.4.0"
-    assert _table_row(out, "20261110T100000Z-a00003")[7] == "未知"
+    assert capsys.readouterr().out.startswith("╭")
 
 
-def test_list_runs_local_unreadable_rows_still_carry_the_writer_version(tmp_path, monkeypatch, capsys):
-    """运行态解析失败、提交记录头部读得到的 run：机读项照常带写出版本，人读版本列照常给出，当前版本写出的同样带 *。"""
+def test_list_runs_local_unreadable_rows_say_why_and_still_carry_both_versions(tmp_path, monkeypatch, capsys):
+    """运行态解析失败、提交记录头部读得到的 run：机读项照常带写出版本与记录格式版本，人读版本列照常给出。状态列按记录格式写两种：
+    与本机相同的写「无法读取（记录可能已损坏）」，别的格式写出的写「无法读取（记录格式 N）」、版本列同样标出。"""
     monkeypatch.setattr(m, "_installed_version", lambda: _LR_CLI)
     root = tmp_path / "reports"
-    mine, older = "20261110T090000Z-g00001", "20261110T080000Z-g00002"
+    mine, older, other = "20261110T090000Z-g00001", "20261110T080000Z-g00002", "20261110T070000Z-g00003"
     _seed_run(root, mine, Status.PASSED, [Status.PASSED])
     _seed_run(root, older, Status.PASSED, [Status.PASSED], cli_version="1.4.0")
-    for run_id in (mine, older):
+    _seed_run(root, other, Status.PASSED, [Status.PASSED])
+    _rewrite_record_format(root, other, 1, "1.4.9")
+    for run_id in (mine, older, other):
         (root / run_id / "run_state.json").write_text("{broken", encoding="utf-8")
     by = {r["run_id"]: r for r in _list_runs_json(capsys, "--report-dir", str(root))["runs"]}
-    assert by[mine] == {"run_id": mine, "unreadable": True, "cli_version": _LR_CLI}
-    assert by[older] == {"run_id": older, "unreadable": True, "cli_version": "1.4.0"}
+    assert by[mine] == {"run_id": mine, "unreadable": True, "cli_version": _LR_CLI,
+                        "run_record_format_version": RUN_RECORD_FORMAT_VERSION}
+    assert by[older] == {"run_id": older, "unreadable": True, "cli_version": "1.4.0",
+                         "run_record_format_version": RUN_RECORD_FORMAT_VERSION}
+    assert by[other] == {"run_id": other, "unreadable": True, "cli_version": "1.4.9", "run_record_format_version": 1}
     assert m.main(["list-runs", "--report-dir", str(root)]) == 0
     out = capsys.readouterr().out
-    assert _table_row(out, mine)[1:] == [m.render.UNREADABLE_RUN_STATUS, "-", "-", "-", "-", "-", f"{_LR_CLI} *"]
+    assert m.render.UNREADABLE_RUN_STATUS == "无法读取（记录可能已损坏）"
+    assert _table_row(out, mine)[1:] == [m.render.UNREADABLE_RUN_STATUS, "-", "-", "-", "-", "-", _LR_CLI]
     assert _table_row(out, older)[1:] == [m.render.UNREADABLE_RUN_STATUS, "-", "-", "-", "-", "-", "1.4.0"]
+    assert _table_row(out, other)[1:] == ["无法读取（记录格式 1）", "-", "-", "-", "-", "-", "1.4.9（记录格式 1）"]
+    assert out.splitlines()[0] == m.render.other_record_format_note(_LR_CLI)  # 无法读取的别的格式的行同样算在其中
 
 
 def test_list_runs_local_text_table_gives_an_out_of_range_time_as_is(tmp_path, monkeypatch, capsys, request):
@@ -7577,7 +7620,7 @@ def test_list_runs_local_text_table_gives_an_out_of_range_time_as_is(tmp_path, m
 
 def test_list_runs_local_empty_hints_name_the_directory_and_tell_missing_from_empty(tmp_path, monkeypatch, capsys):
     """空清单只打一行：目录不存在与目录下没有 run 两种说法，都点名解析后的目录、提示核对定位参数；--json 下没有提示，
-    只有落点、当前版本与空数组。"""
+    只有落点、本机的发行版本与记录格式版本和空数组。"""
     monkeypatch.setattr(m, "_installed_version", lambda: _LR_CLI)
     missing = tmp_path / "nope"
     assert m.main(["list-runs", "--report-dir", str(missing)]) == 0
@@ -7592,7 +7635,8 @@ def test_list_runs_local_empty_hints_name_the_directory_and_tell_missing_from_em
     assert m.main(["list-runs", "--report-dir", str(empty), "--status", "failed", "--status", "error"]) == 0
     assert "没有状态为 failed、error 的 run" in capsys.readouterr().out
     cap_json = _list_runs_json(capsys, "--report-dir", str(missing))
-    assert cap_json == {"backend": "local", "report_dir": str(missing.resolve()), "cli_version": _LR_CLI, "runs": []}
+    assert cap_json == {"backend": "local", "report_dir": str(missing.resolve()), "cli_version": _LR_CLI,
+                        "run_record_format_version": RUN_RECORD_FORMAT_VERSION, "runs": []}
 
 
 def test_list_runs_local_unreadable_report_dir_exits_2(tmp_path, capsys):
@@ -7700,7 +7744,7 @@ _TERMINAL_VALUES = ["passed", "failed", "error", "skipped", "aborted"]
 
 def test_list_runs_cloud_checks_data_versions_then_index_then_lists_ongoing_before_finished(tmp_path, monkeypatch, capsys):
     """调用顺序：读数据版本比接口版本 → DescribeTable 判索引就绪 → 装配注入状态分组索引名 → 先非终态（不截断）后终态（截 N）；
-    --report-dir 在云端被忽略、不报错；--json 顶层是前缀、region、解析后的表名与当前版本。"""
+    --report-dir 在云端被忽略、不报错；--json 顶层是前缀、region、解析后的表名、本机的发行版本与记录格式版本。"""
     from gherkai_runtime import names as _nm
 
     calls = _cloud_list_runs_env(monkeypatch, tmp_path)
@@ -7709,7 +7753,7 @@ def test_list_runs_cloud_checks_data_versions_then_index_then_lists_ongoing_befo
     assert calls == [("data-versions", "vfy-", "us-east-1", None), ("describe", table), ("store", table, _nm.RUNS_STATUS_GROUP_GSI),
                      ("list", ["pending", "running"], None), ("list", _TERMINAL_VALUES, 20)]
     assert doc == {"backend": "cloud", "prefix": "vfy-", "region": "us-east-1", "ddb_table": table, "cli_version": _LR_CLI,
-                   "runs": []}
+                   "run_record_format_version": RUN_RECORD_FORMAT_VERSION, "runs": []}
     assert "whatever" not in json.dumps(doc)
 
 

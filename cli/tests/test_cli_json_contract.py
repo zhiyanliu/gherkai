@@ -301,44 +301,108 @@ def test_status_json_keys_are_documented():
     _assert_documented(doc_ended, section="status")
 
 
+# list-runs 里标出记录格式的项（记录格式与本机不同，或提交记录不存在或读不出）只带的键：由运行态里各个记录格式共有的部分推出的
+# 几项与两个版本键
+_MARKED_LISTING_KEYS = {"run_id", "status", "started_at", "ended_at", "message", "job_counts", "cli_version",
+                        "run_record_format_version"}
+
+
+def _table_key_columns(text: str) -> list[set[str]]:
+    """一段文档里各张键表首列写出的键名（书写形态同 `_documented_keys`），按表在文中的先后；表头与分隔行不计。"""
+    tables: list[set[str]] = []
+    in_table = False
+    for line in text.splitlines():
+        if not line.startswith("|"):
+            in_table = False
+            continue
+        if not in_table:  # 表头行：新的一张表开始
+            tables.append(set())
+            in_table = True
+            continue
+        first = re.split(r"(?<!\\)\|", line)[1]
+        if not re.fullmatch(r"\s*-+\s*", first):  # 分隔行
+            tables[-1] |= _documented_keys(first)
+    return tables
+
+
+def _assert_list_runs_layers_documented(doc: dict) -> None:
+    """list-runs 一节有两张键表，顶层一张、`runs[]` 每项一张，两层有同名的键（`cli_version`、`run_record_format_version`）。整节的差集
+    只看键名在节里出现过没有，一层的那一行缺了会被另一层的同名行或正文里的提及补上，所以每层的键另与那一层的表的首列对照。"""
+    top, item = _table_key_columns(_sections()["list-runs"])
+    assert set(doc) <= top, f"list-runs 顶层的这些键不在契约页顶层那张表的首列：{sorted(set(doc) - top)}"
+    item_keys = {k for r in doc["runs"] for k in r}
+    assert item_keys <= item, f"list-runs 每项的这些键不在契约页 `runs[]` 那张表的首列：{sorted(item_keys - item)}"
+
+
 def _assert_list_runs_value_types(doc: dict) -> None:
-    """list-runs 的值类型：差集只核键名，值的类型（契约页「list-runs」一节写明的字符串、布尔、计数）由这里核。
-    顶层与每项的 `cli_version` 恒有，值是字符串或 null。"""
+    """list-runs 的值类型与各项的三种形态：差集只核键名，值的类型（契约页「list-runs」一节写明的字符串、布尔、计数、整数）与各形态的
+    键集由这里核。顶层与每项的 `cli_version` 恒有，值是字符串或 null；顶层的 `run_record_format_version` 恒有、是整数，每项的恒有、
+    是整数或 null。记录格式与本机相同的可读项带布尔的 `detached`，标出记录格式的项不带它与 `deadline_at`。"""
     assert "cli_version" in doc and (doc["cli_version"] is None or isinstance(doc["cli_version"], str))
+    local_format = doc["run_record_format_version"]
+    assert type(local_format) is int
     for r in doc["runs"]:
         assert isinstance(r["run_id"], str)
-        if "unreadable" in r:
-            assert r["unreadable"] is True and set(r) == {"run_id", "unreadable", "cli_version"}
-        else:
-            assert isinstance(r["status"], str) and isinstance(r["detached"], bool)
-            assert all(isinstance(r[k], str) for k in ("started_at", "ended_at", "message", "deadline_at") if k in r)
-            assert isinstance(r["job_counts"], dict)
-            assert all(isinstance(k, str) and type(n) is int for k, n in r["job_counts"].items())
         assert "cli_version" in r and (r["cli_version"] is None or isinstance(r["cli_version"], str))
+        assert "run_record_format_version" in r
+        assert r["run_record_format_version"] is None or type(r["run_record_format_version"]) is int
+        if "unreadable" in r:
+            assert r["unreadable"] is True and set(r) == {"run_id", "unreadable", "cli_version", "run_record_format_version"}
+            continue
+        assert isinstance(r["status"], str)
+        assert all(isinstance(r[k], str) for k in ("started_at", "ended_at", "message", "deadline_at") if k in r)
+        assert isinstance(r["job_counts"], dict)
+        assert all(isinstance(k, str) and type(n) is int for k, n in r["job_counts"].items())
+        if r["run_record_format_version"] == local_format:
+            assert isinstance(r["detached"], bool)
+        else:
+            assert set(r) <= _MARKED_LISTING_KEYS
 
 
 def test_list_runs_json_keys_are_documented(tmp_path, monkeypatch, capsys):
-    """list-runs 的样例取真实命令的 --json 输出。本机 fixture 两个 run：一个终态（起止时刻、run 级 message 齐全，由别的版本写出），
-    一个未结束（当前版本写出，cli_version 与顶层相同）；另加一个运行态损坏的目录，`unreadable` 进差集。
-    云端变体经替身 store 让顶层落点的三个云端键进差集。"""
-    from test_main import _cloud_list_runs_env, _listing, _seed_raw_run_state, _seed_run
+    """list-runs 的样例取真实命令的 --json 输出，各行都经真实的本机运行存储列出。本机 fixture：一个终态（起止时刻、run 级 message
+    齐全，写出版本与本机的发行版本不同）、一个未结束（写出版本与本机相同）、一个写出版本不是字符串的、一个别的记录格式写出的、一个没有
+    提交记录而运行态读得出的，另加一个运行态损坏的目录，`unreadable` 进差集。云端变体经替身 store 让顶层落点的三个云端键进差集。"""
+    from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
+    from test_main import _cloud_list_runs_env, _listing, _rewrite_record_format, _seed_raw_run_state, _seed_run
 
     monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
     root = tmp_path / "reports"
-    _seed_run(root, "20261110T080000Z-a00001", M.Status.FAILED, [M.Status.PASSED, M.Status.FAILED], cli_version="1.4.0",
+    _seed_run(root, "20261110T080000Z-a00001", M.Status.FAILED, [M.Status.PASSED, M.Status.FAILED], cli_version="1.5.1",
               ended_at="2026-11-10T08:05:00+00:00", message="m")
     _seed_run(root, "20261110T090000Z-b00001", M.Status.RUNNING, [M.Status.RUNNING], cli_version="1.5.0")
+    _seed_run(root, "20261110T091000Z-b00002", M.Status.RUNNING, [M.Status.RUNNING])
+    _rewrite_record_format(root, "20261110T091000Z-b00002", RUN_RECORD_FORMAT_VERSION, 17)
+    _seed_run(root, "20261110T092000Z-o00001", M.Status.FAILED, [M.Status.FAILED], ended_at="2026-11-10T09:25:00+00:00",
+              message="m")
+    _rewrite_record_format(root, "20261110T092000Z-o00001", 1, "1.4.9")
+    _seed_raw_run_state(root, "20261110T093000Z-u00001", json.dumps({
+        "run_id": "20261110T093000Z-u00001", "status": "running", "started_at": "2026-11-10T09:30:00+00:00", "detached": True,
+        "jobs": [{"scope_id": "s", "status": "running"}]}))
     _seed_raw_run_state(root, "20261110T100000Z-c00001", "{broken")
     assert m.main(["list-runs", "--report-dir", str(root), "--json"]) == 0
     doc = json.loads(capsys.readouterr().out)
     by = {r["run_id"]: r for r in doc["runs"]}
     # 正向断言：条件出现的键确实出现了（少一个 run，差集在缺键上直接变绿）
-    assert {"started_at", "ended_at", "message", "cli_version", "job_counts", "deadline_at", "detached"} <= set(
-        by["20261110T080000Z-a00001"])
-    assert doc["cli_version"] == "1.5.0" and by["20261110T090000Z-b00001"]["cli_version"] == doc["cli_version"]
-    assert by["20261110T080000Z-a00001"]["cli_version"] == "1.4.0"
+    assert {"started_at", "ended_at", "message", "cli_version", "run_record_format_version", "job_counts", "deadline_at",
+            "detached"} <= set(by["20261110T080000Z-a00001"])
+    assert doc["cli_version"] == "1.5.0" and doc["run_record_format_version"] == RUN_RECORD_FORMAT_VERSION
+    assert by["20261110T080000Z-a00001"]["cli_version"] == "1.5.1"
+    # 写出版本不是字符串：机读为 null，记录格式版本照旧，按本格式读（带后台执行标记）
+    assert by["20261110T091000Z-b00002"]["cli_version"] is None
+    assert by["20261110T091000Z-b00002"]["run_record_format_version"] == RUN_RECORD_FORMAT_VERSION
+    assert by["20261110T091000Z-b00002"]["detached"] is False
+    # 标出记录格式的两项：只带由运行态里各个记录格式共有的部分推出的键与两个版本键
+    assert by["20261110T092000Z-o00001"] == {
+        "run_id": "20261110T092000Z-o00001", "status": "failed", "started_at": "2026-11-10T08:00:00+00:00",
+        "ended_at": "2026-11-10T09:25:00+00:00", "message": "m", "job_counts": {"failed": 1}, "cli_version": "1.4.9",
+        "run_record_format_version": 1}
+    assert by["20261110T093000Z-u00001"] == {
+        "run_id": "20261110T093000Z-u00001", "status": "running", "started_at": "2026-11-10T09:30:00+00:00",
+        "job_counts": {"running": 1}, "cli_version": None, "run_record_format_version": None}
     assert by["20261110T100000Z-c00001"]["unreadable"] is True
     _assert_documented(doc, section="list-runs")
+    _assert_list_runs_layers_documented(doc)
     _assert_list_runs_value_types(doc)
 
     _cloud_list_runs_env(monkeypatch, tmp_path, parts={("pending", "running"): [
@@ -347,6 +411,7 @@ def test_list_runs_json_keys_are_documented(tmp_path, monkeypatch, capsys):
     doc = json.loads(capsys.readouterr().out)
     assert {"prefix", "region", "ddb_table"} <= set(doc) and len(doc["runs"]) == 1
     _assert_documented(doc, section="list-runs")
+    _assert_list_runs_layers_documented(doc)
     _assert_list_runs_value_types(doc)
 
 

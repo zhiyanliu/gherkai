@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from gherkai_core.adapters.run_store import run_dir
+from gherkai_core.data_versions import gherkai_release, release_text
 from gherkai_core.model import (EVIDENCE_REF_KIND, TERMINAL_STATUSES, Event, Job, JobResult, RunListing, RunResult, RunState,
                                 SessionRecord, Status)
 from gherkai_core import run_status
@@ -16,7 +17,7 @@ from gherkai_core.redact import redact_deep
 from gherkai_core.run_deadline import overdue_at, past_overdue
 from gherkai_runtime import settle
 from gherkai_runtime.textui import DIM, Text, TreeNode, render_table, render_tree, status_text, styled  # rich 只经 textui 进来（ADR 0047 渲染面单点）
-from gherkai_core.serialize import instant_to_iso, run_state_to_dict, to_dict  # 单一真理源（ADR 0027）：cli --json 与 manifest 共用
+from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION, instant_to_iso, run_state_to_dict, to_dict  # 单一真理源（ADR 0027）：cli --json 与 manifest 共用
 # ReportRef → dict 与 jobs/*.json、run --json 同一份（单一序列化真源，ADR 0027）；explain 的 report_refs 原样搬。
 from gherkai_core.serialize import ref_to_dict
 from gherkai_core.device_session import console_url, device_label, representative_device
@@ -262,9 +263,40 @@ def status_to_dict(state: RunState, *, artifacts: dict, deadline_at: datetime | 
     return doc
 
 
-# ---- run 清单（list-runs，ADR 0041 决策七「写出版本的标记」）----
+# ---- run 清单（list-runs，ADR 0041 决策七「人读形态」「机读形态」「写出版本的标记」）----
+# 本机的 run 记录格式版本取 `RUN_RECORD_FORMAT_VERSION`，`serialize.listing_row` 判断一行按哪种格式解析时用的也是这个常量：标出
+# 记录格式的行恰是只经运行态的公共部分读出的行，两处不会对一行是哪种格式给出不同的结论。
 
-UNREADABLE_RUN_STATUS = "无法读取（可能由其它版本写出），用 status 查看"
+# 无法读取的行的状态列，记录格式与本机相同时写这一句（记录不合约定，ADR 0041 决策七「不合约定的记录」①）；标出记录格式的行写
+# 「无法读取」接上它的记录格式标注（`record_format_mark`）
+UNREADABLE_RUN_STATUS = "无法读取（记录可能已损坏）"
+
+# 表格上方的第二种说明：有标为记录格式未知的行时给出。头读不到的 run 不算别的格式写出，所以不断言本机能否查看与处置它，也不预告
+# status 与 settle-runs 的结果
+UNKNOWN_RECORD_FORMAT_NOTE = "标为记录格式未知的 run，它的提交记录不存在或读不出，能否查看与处置以 status 与 settle-runs 给出的为准。"
+
+
+def other_record_format_note(cli_version: str | None) -> str:
+    """表格上方的第一种说明：有记录格式版本与本机不同的行时给出，只针对这些行。本机的发行版本取不到时写「未知」，句式不变
+    （`data_versions.gherkai_release`）。"""
+    return (f"本机 {gherkai_release(cli_version, '读写的')} run 记录格式版本是 {RUN_RECORD_FORMAT_VERSION}；"
+            "记录格式版本与之不同的 run，本机的 gherkai 不能查看细节或处置。")
+
+
+def listing_versions(item: RunListing) -> tuple[int | None, str | None]:
+    """列举项的（记录格式版本, 写出版本），取自提交记录的头：头读不到时两项都为 None；写出版本不是字符串时只那一项为 None，记录格式
+    照旧（`serialize.listing_header`）。人读与机读两种形态都经这一处取。"""
+    return item.header if item.header is not None else (None, None)
+
+
+def record_format_mark(item: RunListing) -> str | None:
+    """这一行要标出的记录格式：头读不到为「（记录格式未知）」，记录格式版本与本机不同为「（记录格式 N）」，与本机相同为 None、不标。
+    写出版本取不到不影响它：写出版本只作事实，不决定一行能不能被查看。"""
+    record_format, _writer = listing_versions(item)
+    if record_format is None:
+        return "（记录格式未知）"
+    return None if record_format == RUN_RECORD_FORMAT_VERSION else f"（记录格式 {record_format}）"
+
 
 # 期限提示（ADR 0041 决策七「人读形态」）：list-runs 的提示列与不带 --wait 的 status 给同一句，本机与云端相同。只看记录与期限、不碰锁
 OVERDUE_HINT = "已超过允许运行的时间（可用 settle-runs 或 status --wait 记为已结束）"
@@ -279,26 +311,23 @@ def overdue_hint(state: RunState | None, deadline: datetime | None, now: datetim
     return OVERDUE_HINT if past_overdue(now, deadline) else None
 
 
-def writer_version_mark(item: RunListing, cli_version: str | None) -> tuple[bool, str | None]:
-    """写出版本与当前版本的关系：返回（是不是当前版本写出的，写出它的 CLI 版本）。两个版本都已知且相同才算当前版本写出；
-    提交记录头部读不到或其中没有版本时，写出版本为 None（人读显示「未知」、机读为 null）。"""
-    writer = item.header[1] if item.header is not None else None
-    return (writer is not None and cli_version is not None and writer == cli_version), writer
-
-
 def run_job_counts(state: RunState) -> dict[str, int]:
     """按 job 状态计数：只含出现的状态，键序取 `Status` 的声明序（缺的状态读作 0）。"""
     counts = Counter(js.status for js in state.jobs.values())
     return {s.value: counts[s] for s in Status if counts[s]}
 
 
-def run_listing_to_dict(item: RunListing, *, cli_version: str | None) -> dict:
-    """`list-runs --json` 的一项：`run_id`、`status` 必有，`started_at` / `ended_at` / `message` 无值省略，`job_counts` 恒有；`detached`
-    只对记录格式与本机相同的项给出，标出记录格式的项省略（`RunListing.detached`）；`deadline_at` 是提交记录里的运行期限（UTC 的 ISO
-    时刻，与提交记录同一写法），读不到时省略（ADR 0041 决策七「机读形态」）；运行态解析失败的项只含 `run_id`、`unreadable` 与 `cli_version`。`cli_version` 是写出这个 run 的版本，恒有、读不到为 null；
-    是不是当前版本写出的，由读者拿它与文档顶层的 `cli_version` 比较。不另给由期限推出的键（如是否已过期限加 300 秒）：读者拿
-    `deadline_at` 与当前时刻比较。"""
-    _current, writer = writer_version_mark(item, cli_version)
+def run_listing_to_dict(item: RunListing) -> dict:
+    """`list-runs --json` 的一项（ADR 0041 决策七「机读形态」「写出版本的标记」）。
+
+    可读的项：`run_id`、`status` 必有，`started_at` / `ended_at` / `message` 无值省略，`job_counts` 恒有；`deadline_at` 是提交记录里的
+    运行期限（UTC 的 ISO 时刻，与提交记录同一写法），读不到时省略；`detached` 只对记录格式与本机相同的可读项给出。标出记录格式的项
+    两者都没有（`RunListing.deadline_at`、`RunListing.detached` 对它们为 None），只带由运行态的公共部分推出的几项。无法读取的项只含
+    `run_id`、`unreadable` 与下面两个版本键。不另给由期限推出的键（如是否已过期限加 300 秒）：读者拿 `deadline_at` 与当前时刻比较。
+
+    每项恒带 `cli_version`（写出这个 run 的发行版本，取不到为 null，只作事实）与 `run_record_format_version`（这个 run 的记录格式
+    版本，头读不到为 null）。本机能不能查看与处置这个 run，由读者拿后者与文档顶层的同名键比较，每项不另设布尔键。"""
+    record_format, writer = listing_versions(item)
     st = item.state
     if st is None:
         d: dict = {"run_id": item.run_id, "unreadable": True}
@@ -310,16 +339,18 @@ def run_listing_to_dict(item: RunListing, *, cli_version: str | None) -> dict:
         d["job_counts"] = run_job_counts(st)
         if item.deadline_at is not None:
             d["deadline_at"] = instant_to_iso(item.deadline_at)
-        if item.detached is not None:  # 标出记录格式的行没有后台执行标记（`RunListing.detached`）
+        if item.detached is not None:
             d["detached"] = item.detached
     d["cli_version"] = writer
+    d["run_record_format_version"] = record_format
     return d
 
 
 def run_list_to_dict(location: dict, items: list[RunListing], *, cli_version: str | None) -> dict:
-    """`list-runs --json` 整个文档：顶层是所查的落点（compose 的清单落点单点给出）与执行这次清单的 gherkai 版本
-    `cli_version`（取不到为 null），加 `runs` 数组（顺序同输入）。"""
-    return {**location, "cli_version": cli_version, "runs": [run_listing_to_dict(i, cli_version=cli_version) for i in items]}
+    """`list-runs --json` 整个文档：顶层是所查的落点（compose 的清单落点单点给出）、执行这次清单的 gherkai 版本 `cli_version`（取不到
+    为 null，只作事实）与本机的 run 记录格式版本 `run_record_format_version`（各项同名键的比对对象），加 `runs` 数组（顺序同输入）。"""
+    return {**location, "cli_version": cli_version, "run_record_format_version": RUN_RECORD_FORMAT_VERSION,
+            "runs": [run_listing_to_dict(i) for i in items]}
 
 
 def _instant(ts: str | None) -> datetime | None:
@@ -387,18 +418,23 @@ def render_run_list(items: list[RunListing], *, cli_version: str | None, now: da
     决策七「人读形态」：run_id、状态、开始、结束、已运行、允许运行至、job、版本、提示。`now` 是这次清单读的墙钟时刻，各行共用这一个
     读数：「已运行」（`_elapsed_text`）与期限提示（`overdue_hint`）都拿它比。
 
-    「允许运行至」是运行期限换算到本机时区，读不到期限时为 -。job 列是 job 总数；各 job 的状态与 run 的状态不全相同时，括注各状态的
-    个数（全相同时状态列已经说明，不重复）。版本列恒给出写出这个 run 的版本（读不到为「未知」），当前版本写出的在版本串后加 ` *`，
-    表格上方一行图例点明当前版本（同 `deploy list-workers` 标默认 variant 的写法）。提示列放期限提示与 run 级 `message`，没有任何一行
-    有提示时整列不出现；后台执行标记（`detached`）只作描述、不进提示；job 级的原因不在运行态里，清单不列，用 `explain` 看。
-    运行态解析失败的行只有 run_id 与版本列有值。空清单由调用方打一行落点提示，不经这里。"""
+    「允许运行至」是运行期限换算到本机时区，读不到期限时为 -（标出记录格式的行不读期限，恒为 -）。job 列是 job 总数；各 job 的状态与
+    run 的状态不全相同时，括注各状态的个数（全相同时状态列已经说明，不重复）。提示列放期限提示与 run 级 `message`，没有任何一行有提示时
+    整列不出现；后台执行标记（`detached`）只作描述、不进提示；job 级的原因不在运行态里，清单不列，用 `explain` 看。
+
+    版本列只显示写出这个 run 的发行版本（取不到为「未知」），记录格式与本机不同或头读不到的行在其后标出记录格式
+    （`record_format_mark`），与本机相同的不加标注。有标出的行时表格上方加说明：记录格式版本与本机不同的行一句
+    （`other_record_format_note`，`cli_version` 是本机的发行版本、只进这一句），标为记录格式未知的行一句（`UNKNOWN_RECORD_FORMAT_NOTE`），
+    各自只在有这种行时给出。无法读取的行只有 run_id、状态与版本列有值，状态列写「无法读取」：记录格式与本机相同的接
+    `UNREADABLE_RUN_STATUS` 的括注，标出记录格式的接它的记录格式标注。空清单由调用方打一行落点提示，不经这里。"""
     rows = []
     for item in items:
-        current, writer = writer_version_mark(item, cli_version)
-        version = f"{writer} *" if current else (writer or "未知")
+        mark = record_format_mark(item)
+        version = release_text(listing_versions(item)[1]) + (mark or "")
         st = item.state
         if st is None:
-            rows.append([item.run_id, UNREADABLE_RUN_STATUS, None, None, None, None, None, version, ""])
+            unreadable = f"无法读取{mark}" if mark else UNREADABLE_RUN_STATUS
+            rows.append([item.run_id, unreadable, None, None, None, None, None, version, ""])
             continue
         hint = overdue_hint(st, item.deadline_at, now)
         notes = ([hint] if hint else []) + ([_one_line(st.message)] if st.message else [])
@@ -410,12 +446,18 @@ def render_run_list(items: list[RunListing], *, cli_version: str | None, now: da
         rows.append([item.run_id, status_text(st.status.value), _local_time_label(st.started_at), _local_time_label(st.ended_at),
                      _elapsed_text(st, item.deadline_at, now), until, jobs, version, "；".join(notes)])
     headers = ["run_id", "状态", "开始（本地）", "结束（本地）", "已运行", "允许运行至（本地）", "job", "版本", "提示"]
-    legend = f"当前 gherkai 版本 {cli_version}（版本列以 * 标出）\n" if cli_version else ""
+    formats = {listing_versions(item)[0] for item in items}
+    explanations = []
+    if any(f is not None and f != RUN_RECORD_FORMAT_VERSION for f in formats):
+        explanations.append(other_record_format_note(cli_version))
+    if None in formats:
+        explanations.append(UNKNOWN_RECORD_FORMAT_NOTE)
+    above = "".join(line + "\n" for line in explanations)
     hint_col = len(headers) - 1
     if not any(r[hint_col] for r in rows):  # 没有任何提示时不留一列空白
         headers, rows = headers[:hint_col], [r[:hint_col] for r in rows]
-        return legend + render_table(headers, rows, wrap=[1])
-    return legend + render_table(headers, rows, wrap=[1, hint_col])
+        return above + render_table(headers, rows, wrap=[1])
+    return above + render_table(headers, rows, wrap=[1, hint_col])
 
 
 # ---- run 处置（settle-runs 与等待中的 status --wait，ADR 0054 决策八）----

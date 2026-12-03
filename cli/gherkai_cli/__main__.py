@@ -1710,7 +1710,7 @@ def _build_run_meta(jobs, *, times: "deadline.RunTimes", max_concurrency: int, s
         extra_http_headers=tuple(tunnel_headers.items()) if tunnel_headers else None,
         max_concurrency=max_concurrency,
         steps_dir=steps_dir,
-        cli_version=_installed_version(),  # 写端版本只记不比（ADR 0037 决策 7）；未装成包为 None
+        cli_version=_installed_version(),  # 写出版本只记不比（ADR 0037 决策 7）；未装成包为 None
         session_warmup_url=warmup_url,
     )
 
@@ -3244,8 +3244,12 @@ def _run_noun(wanted: frozenset) -> str:
 
 
 def _emit_run_list(args, location: dict, items: list, *, empty_hint: str) -> int:
-    """输出清单：`--json` 恒为一个文档（空清单也是，不打人读提示，ADR 0041 决策三）；人读形态为表格，空清单只打一行落点提示。"""
-    mine = _installed_version()  # 写出版本的比对对象：本 CLI 自己的版本，未装成包时为 None（没有哪一行算当前版本写出）
+    """输出清单：`--json` 恒为一个文档（空清单也是，不打人读提示，ADR 0041 决策三）；人读形态为表格，空清单只打一行落点提示。
+    本机的 run 记录格式版本由渲染器取 core 的常量，列举判断一行按哪种格式解析时用的也是它（`render.run_list_to_dict`、
+    `render.record_format_mark`）。"""
+    # 本 CLI 的发行版本只作事实：进 --json 顶层的 cli_version 与表格上方讲记录格式不同的那一句，不用来判断哪一行能不能查看；
+    # 未装成包时为 None
+    mine = _installed_version()
     if args.json:
         print(json.dumps(render.run_list_to_dict(location, items, cli_version=mine), ensure_ascii=False, indent=2))
     elif not items:
@@ -3260,7 +3264,8 @@ def _cmd_list_runs(args) -> int:
 
     按三项定位参数选定**一个**后端，不跨后端、不跨报告落点搜（决策六）。本机逐目录读 `run_state.json`（目录不存在按空清单，
     提示说明目录不存在；目录不可读以退出码 2 结束）；云端先比云端后端接口版本，再经 compose 装配（含索引就绪检查）后读。
-    清单不因记录格式版本拒绝任何一行：只读运行态里跨版本稳定的几项，别的格式写出的 run 照常列出，版本列给出各自的写出版本。
+    清单不因记录格式版本拒绝任何一行，只做标注（决策七「写出版本的标记」）：记录格式与本机相同的 run 按本格式读；别的格式写出的
+    run，与提交记录不存在或读不出的 run，只读运行态的公共部分，照常列出并标出记录格式。
     """
     wanted = frozenset(Status(s) for s in args.status) if args.status else frozenset(Status)
     if args.backend == "cloud":
