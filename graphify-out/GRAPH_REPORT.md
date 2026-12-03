@@ -1,7 +1,7 @@
 # Graph Report - yaozhou  (2026-12-03)
 
 ## Corpus Check
-- 524 files · ~1,210,964 words
+- 524 files · ~1,211,045 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 31 file(s) not represented in the graph (top: (none) 17, .feature 7, .xml 6)
 
@@ -11,7 +11,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `19671ab8`
+- Built from commit: `c35c6307`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -551,14 +551,14 @@
 ## Surprising Connections (you probably didn't know these)
 - `查看-6（mixed，S）` --references--> `check_report_dir()`  [INFERRED]
   docs/journey/0021-run-ownership-implementation-clue-map.md → core/gherkai_core/adapters/run_store/run_dir.py
-- `锁-2（mixed，M）` --references--> `_cmd_doctor()`  [INFERRED]
-  docs/journey/0021-run-ownership-implementation-clue-map.md → cli/gherkai_cli/__main__.py
 - `小结` --references--> `load_named_details()`  [INFERRED]
   docs/journey/0021-run-ownership-implementation-clue-map.md → core/gherkai_core/named_details.py
-- `补-2（code，S）` --references--> `_submit_cloud()`  [INFERRED]
-  docs/journey/0021-run-ownership-implementation-clue-map.md → cli/gherkai_cli/__main__.py
 - `实测项（实装时逐项核，结果内联回这里）` --references--> `past_deadline()`  [INFERRED]
   docs/adr/0054-run-deadline-lifetime-lock-and-settling.md → core/gherkai_core/run_deadline.py
+- `实测依据` --references--> `console_url()`  [INFERRED]
+  docs/adr/0051-device-session-lifecycle-and-app-distribution.md → core/gherkai_core/device_session.py
+- `5. 收尾顺序、终结四阶段与退出码` --references--> `stop_reason()`  [INFERRED]
+  docs/adr/0051-device-session-lifecycle-and-app-distribution.md → core/tests/test_project.py
 
 ## Import Cycles
 - None detected.
@@ -2230,7 +2230,7 @@ Nodes (93): cli/DEVELOPMENT.md, cli 包 contributor 文档, gherkai 命令行发
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `实装` connect `compose.py` to `test_cloud_integration.py`, `JobState`, `test_reconcile.py`, `run-scope.mts`, `gherkai_cli/__main__.py`, `test_termination_parity.py`, `test_ddb_write_seq.py`, `推进权与状态投影：ADR 写回的结果与实装线索`, `test_report_store.py`, `_handle_timeout`, `DdbEventLog`, `project.py`, `RunMeta`, `settle_run`, `test_s3_result_store.py`, `test_status_group.py`, `RunPersistence`, `test_read_resource.py`, `_submit_cloud`, `load_named_details`, `LocalResultStore`, `test_subprocess_engine.py`, `Job`, `test_report_dir_length.py`, `_explain_emit`, `FargateEngine`, `_on_overdue`, `_advance`, `ScenarioStarted`, `instant_from_iso`?**
-  _High betweenness centrality (0.179) - this node is a cross-community bridge._
+  _High betweenness centrality (0.157) - this node is a cross-community bridge._
 - **Are the 309 inferred relationships involving `Status` (e.g. with `_cmd_list_runs()` and `reconciler_texts()`) actually correct?**
   _`Status` has 309 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `DeviceWarmup`, `AdapterRegistry`, `AppiumConnector` to the rest of the system?**
@@ -2238,7 +2238,7 @@ _Questions this graph is uniquely positioned to answer:_
 - **Should `guard.mts` be split into smaller, more focused modules?**
   _Cohesion score 0.0539906103286385 - nodes in this community are weakly interconnected._
 - **Why does `runStep()` connect `run-scope.mts` to `compose.py`?**
-  _High betweenness centrality (0.177) - this node is a cross-community bridge._
+  _High betweenness centrality (0.155) - this node is a cross-community bridge._
 
 ### Low-confidence Hints
 _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._
