@@ -1759,11 +1759,36 @@ def read_device_farm_project(*, prefix: str, region=None, profile=None, ssm=None
     """读云端 Device Farm 项目 ARN 的 SSM 参数（`ssm_path(prefix, DEVICE_FARM_PROJECT_KEY)`，deploy 找回或建立项目后写，ADR 0051 决策 10）。
 
     `ParameterNotFound` → None：部署方没有 Device Farm 权限或部署版本早于本功能时参数不在，调用方翻成「部署未启用设备支持」以退出码 2
-    结束（ADR 0048 决策 3）；其余 botocore 异常照抛、由入口前端归到自己的退出码层。ssm client 可注入（测试）。
+    结束（ADR 0048 决策 3）；其余 botocore 异常照抛、由入口前端归到自己的退出码层。读到的值原样返回、不去空白（`_ssm_get`），
+    用它之前经 `check_device_farm_project` 核。ssm client 可注入（测试）。
     """
     if ssm is None:
         ssm = _make_ssm_client(region=region, profile=profile)
     return _ssm_get(ssm, _names.ssm_path(prefix, _names.DEVICE_FARM_PROJECT_KEY))
+
+
+class DeviceFarmProjectInvalid(ValueError):
+    """后端的 Device Farm 项目参数读到的值不是合法的项目 ARN（`check_device_farm_project` 抛出）。
+
+    stack 只写校验过的值，这种值只会因手工改动出现。消息是给使用方看的一句事实：点名参数路径、写明读到的值与应有的形态；怎么办由
+    调用方接在后面：部署命令给出查回项目 ARN 的命令，提交与 doctor 请部署方重新运行部署命令、照它给出的办法处理。
+    """
+
+    def __init__(self, path: str, error: ValueError) -> None:
+        super().__init__(f"后端记录的 Device Farm 项目 ARN 不合法（SSM 参数 {path}）：{error}")
+        self.path = path
+
+
+def check_device_farm_project(prefix: str, value: str) -> str:
+    """`read_device_farm_project` 读到的原值在使用之前的校验：整串经 `names.validate_device_farm_project_arn` 核（带首尾空白或只含
+    空白的值都不合格），合格原样返回，否则抛 `DeviceFarmProjectInvalid`。
+
+    云端提交填设备请求、doctor 列举会话与部署命令沿用记录之前都经这里，同一个值在这几处判定相同、说明的事实部分也是同一句。
+    """
+    try:
+        return _names.validate_device_farm_project_arn(value)
+    except ValueError as e:
+        raise DeviceFarmProjectInvalid(_names.ssm_path(prefix, _names.DEVICE_FARM_PROJECT_KEY), e) from e
 
 
 # ============================================================================
@@ -1889,10 +1914,12 @@ def _active_revision_arns(ecs, family: str):
 
 
 def _ssm_get(ssm, path: str) -> str | None:
-    """读一个 SSM String 参数 → 值（strip 后空串视作缺失）；**`ParameterNotFound` → None，其余异常照抛**。
+    """读一个 SSM String 参数 → 读到的原值；**`ParameterNotFound` → None，其余异常照抛**。
 
     把「参数不在」与「凭证/权限/网络坏了」分开：前者是 ADR 0038 各 miss 分支要翻成带指引提示的正常态（Device Farm 项目参数的
     缺失同样，`read_device_farm_project`），后者该原样冒泡给入口前端归到自己的退出码层。
+    值不去空白，也不把任何读到的值当作参数不存在：只有 `ParameterNotFound` 是不存在，读到什么由调用方按什么判（同数据版本参数的
+    读法，ADR 0037 决策 7「后端的三个值怎样读」）。
     """
     try:
         resp = ssm.get_parameter(Name=path)
@@ -1900,11 +1927,12 @@ def _ssm_get(ssm, path: str) -> str | None:
         if _aws_error_code(e) == "ParameterNotFound":
             return None
         raise
-    return (resp["Parameter"]["Value"] or "").strip() or None
+    return resp["Parameter"]["Value"]
 
 
 def read_worker_default(*, prefix: str, region=None, profile=None, ssm=None) -> str | None:
-    """读部署级默认 variant 指针（SSM `worker-default`，ADR 0038）。缺失 → None（调用方决定怎么报）。
+    """读部署级默认 variant 指针（SSM `worker-default`，ADR 0038）。缺失 → None（调用方决定怎么报）；读到的值原样返回、不去空白，
+    当作 variant 名之前整串经 `names.validate_variant` 核。
 
     单独公开是因为有两个消费者：`resolve_worker_variant` 的 variant 缺省取值与 doctor 的默认 variant 标注。
     """
@@ -1925,7 +1953,9 @@ def _read_worker_variant_record(ssm, *, prefix: str, engine: str, variant: str) 
     """读对应关系记录 `worker-variant/<engine>/<variant>` 的 JSON → dict；参数不在 → None。
 
     JSON 畸形（人手改坏参数）翻成 `WorkerVariantError`——不让 `json.JSONDecodeError` 原样抛到入口前端（那条
-    错误看不出是哪个 SSM 参数坏了）。
+    错误看不出是哪个 SSM 参数坏了）。`revision_arn` 与 `digest` 缺失、为空或不是字符串（数组、对象、数字、布尔、null）同样翻成
+    `WorkerVariantError`：这两个值要交给 ECS 与 ECR 的请求，不是字符串时请求在发出之前的参数校验处失败，那条错误不点名这条记录，
+    入口前端还会把它当作凭证或权限问题报出。
     """
     import json as _json
 
@@ -1940,7 +1970,7 @@ def _read_worker_variant_record(ssm, *, prefix: str, engine: str, variant: str) 
             f"SSM 参数 {path!r} 的值不是合法 JSON（{e}）——预期 `push-worker` 写入的 "
             f"{{template_arn, revision_arn, digest, pushed_at}} 记录。重推该 variant 可覆盖修复。",
             engine=engine) from e
-    if not isinstance(rec, dict) or not rec.get("revision_arn") or not rec.get("digest"):
+    if not isinstance(rec, dict) or not all(isinstance(rec.get(k), str) and rec[k] for k in ("revision_arn", "digest")):
         raise WorkerVariantError(
             f"SSM 参数 {path!r} 的记录缺 revision_arn/digest——重推该 variant 可覆盖修复。", engine=engine)
     return rec
@@ -1973,8 +2003,9 @@ def resolve_worker_variant(
     **只按 `engines` 判**（即本 run 实际用到的引擎），对齐既有 task-def preflight 的判据「不探全注册表——
     没用到的引擎不该拦」：单引擎团队不必为另一个引擎凭空推镜像。
     `variant=None` → 取部署级默认指针（缺失即抛，提示运行 `gherkai deploy`）。variant 名经 `names.validate_variant`
-    核过（不合即抛 `ValueError`，与推送方同一处），记录键由 `names.worker_variant_key` 拼；两者都不带发行版本，从源码直接
-    执行、取不到本机发行版本时照常解析（ADR 0038「概念模型」节）。
+    核过（不合即抛 `ValueError`，与推送方同一处）：显式给的名字在建任何 AWS client 之前核，它是不读 AWS 的入参校验；默认指针
+    读到的原值整串交给它核，不去空白。记录键由 `names.worker_variant_key` 拼；两者都不带发行版本，从源码直接执行、取不到本机发行
+    版本时照常解析（ADR 0038「概念模型」节）。
     **AWS 读失败按以下规则分流；其中 ECS 的「本次未确认可用」不等于确认资源不存在**。算 miss 的：SSM
     `ParameterNotFound`（见 `_ssm_get`）、ECS 描述报 `ClientException` 且本次列举该 family 的 ACTIVE revision 未发现它
     （见 `describe_revision_or_none_if_unlisted`；这个错误码分不出资源不在与其它客户端错误，故只在它出现时列举核对，
@@ -1985,13 +2016,15 @@ def resolve_worker_variant(
     `ecs:ListTaskDefinitions`）的提交者引去重推镜像、原地绕圈。
     句柄可注入（测试/复用同一 session）；未注入则惰性建。
     """
-    if ssm is None:
-        ssm = _make_ssm_client(region=region, profile=profile)
     if variant is None:
+        if ssm is None:
+            ssm = _make_ssm_client(region=region, profile=profile)
         variant = read_worker_default(prefix=prefix, ssm=ssm)
         if variant is None:
             raise _no_default_pointer_error(prefix)
     _names.validate_variant(variant)  # 非法 variant 名在此抛 ValueError（与推送方同一处校验）
+    if ssm is None:
+        ssm = _make_ssm_client(region=region, profile=profile)
     if ecs is None:
         ecs = _make_ecs_client(region=region, profile=profile)
     if ecr is None:

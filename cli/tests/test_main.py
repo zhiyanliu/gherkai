@@ -3641,6 +3641,25 @@ def test_doctor_cloud_missing_default_pointer_is_required_failure(monkeypatch, c
     assert ("backend", "devices.project") in by
 
 
+@pytest.mark.parametrize("value", [" base ", "base\n", "   "])
+def test_doctor_cloud_default_pointer_that_is_not_a_valid_name_is_required_failure(monkeypatch, capsys, value):
+    """默认指针读到的原值整串核（与提交时解析默认指针同一处校验）：带首尾空白或只含空白的值不标为可用，点名参数路径、不再逐引擎解析。"""
+    _fake_locator(monkeypatch); _no_provider(monkeypatch)
+    monkeypatch.setattr(m.compose, "probe_aws_identity", lambda **kw: {"account": "x", "arn": "arn", "region": kw["region"]})
+    stub_backend_data_versions(monkeypatch)
+    monkeypatch.setattr(m.compose, "preflight_cloud_resources", lambda **kw: None)
+    monkeypatch.setattr(m.compose, "read_worker_default", lambda **kw: value)
+    resolved: list = []
+    monkeypatch.setattr(m.compose, "resolve_worker_variant", lambda **kw: resolved.append(kw))
+    _stub_device_farm(monkeypatch)
+    assert m.main(["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"]) == 2
+    by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
+    row = by[("backend", "worker.default")]
+    assert not row["ok"] and row["required"] is True
+    assert "/vfy-backend/worker-default" in row["detail"] and "variant 名不合法" in row["detail"]
+    assert resolved == [] and ("backend", "worker.any") not in by
+
+
 # ---- doctor --backend cloud 的设备支持两行（ADR 0051 决策 6 泄漏护栏、决策 10；项名见 docs/internals/cli-json-contract.md）----
 
 _DF_PROJECT = "arn:aws:devicefarm:us-west-2:123456789012:project:proj-1"
@@ -3713,6 +3732,21 @@ def test_doctor_cloud_devices_lists_open_sessions_with_console_link_and_stop_com
     assert "https://us-west-2.console.aws.amazon.com/devicefarm/" in detail
     assert calls["list"] == [(_DF_PROJECT, profile)]  # 列举用 SSM 读到的项目 ARN，凭证沿用 doctor 的 profile
     assert [kw["profile"] for kw in calls["read"]] == [profile]  # 读 SSM 记录同样沿用 doctor 的 profile
+
+
+@pytest.mark.parametrize("value", [_DF_PROJECT + "\n", f" {_DF_PROJECT} ", "   "])
+def test_doctor_cloud_devices_project_value_that_is_not_a_valid_arn_fails_the_row(monkeypatch, capsys, value):
+    """项目参数读到的原值整串核（`compose.check_device_farm_project`，与提交侧、部署命令同一个校验）：带首尾空白或只含空白的值让
+    `backend.devices.project` 一行失败（仍是可选项、退出码不变），说明点名参数路径与读到的值、请部署方重新运行 gherkai deploy；
+    不拿它列举会话，会话一行不出现。"""
+    by, calls = _doctor_devices_cloud(monkeypatch, capsys, arn=value)
+    row = by[("backend", "devices.project")]
+    assert row["ok"] is False and row["required"] is False and row["skipped"] is False
+    with pytest.raises(compose.DeviceFarmProjectInvalid) as fact:
+        compose.check_device_farm_project("vfy-", value)
+    assert row["detail"].startswith(str(fact.value)) and "/vfy-backend/device-farm-project" in row["detail"]
+    assert "请部署方重新运行 gherkai deploy" in row["detail"]
+    assert ("backend", "devices.sessions") not in by and calls["list"] == []
 
 
 def test_doctor_cloud_devices_without_open_sessions_passes(monkeypatch, capsys):

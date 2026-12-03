@@ -461,11 +461,11 @@ def _tags(aws, arn) -> dict[str, str]:
 # --------------------------------------------------------------------------- 对应关系记录的枚举与筛选
 
 def _variant_param(engine, variant, *, revision="arn:rev", raw=None):
-    """`_iter_variant_params` 那种 `(engine, variant, value)` 三元组（不过 SSM，直接喂筛选函数）。"""
+    """`_iter_variant_params` 那种 `(相对于根的键, value)` 二元组，键为 `<engine>/<variant>`（不经 SSM，直接交给筛选函数）。"""
     if raw is None:
         raw = json.dumps({"template_arn": "arn:tpl", "revision_arn": revision,
                           "digest": "sha256:" + "a" * 64, "pushed_at": NOW.isoformat()})
-    return engine, variant, raw
+    return f"{engine}/{variant}", raw
 
 
 def test_engine_mappings_filters_one_engine_out_of_a_shared_enumeration():
@@ -482,6 +482,7 @@ def test_engine_mappings_filters_one_engine_out_of_a_shared_enumeration():
         _variant_param("novaact", "halfwritten", raw='{"template_arn": "arn:tpl"}'),   # 缺键：同上
         _variant_param("novaact", "latest"),                        # 路径末段不是合法的 variant 名：不是推送写下的，同上
         _variant_param("novaact", "a/b"),                           # 同上（多出一层路径）
+        ("novaact", _variant_param("novaact", "x")[1]),             # 少一层路径：没有 variant 段，同上
     ]
 
     nova = workers.engine_mappings(params, engine="novaact")
@@ -491,18 +492,21 @@ def test_engine_mappings_filters_one_engine_out_of_a_shared_enumeration():
     assert [m.variant for m in workers.engine_mappings(params, engine="midscene")] == ["login"]
 
 
-def test_enumeration_reads_every_record_under_the_worker_variant_root_and_nothing_else(aws):
-    """枚举 `worker-variant/<engine>/<variant>` 下的全部记录（跨页读完），产出 `(engine, variant, value)`；别的根下的参数
-    （如 1.5 之前按发行版本命名的 `worker-image/`、默认指针）不在其中。"""
+def test_enumeration_reads_every_parameter_under_the_worker_variant_root_and_nothing_else(aws):
+    """枚举 `worker-variant/` 根下的全部参数（跨页读完），产出 `(相对于根的键, value)`，不论路径形态：少一段、多一段的也在其中
+    （清理对账要看它们，见 `_referenced_arns`）；别的根下的参数（如 1.5 之前按发行版本命名的 `worker-image/`、默认指针）不在其中。"""
     for i in range(12):                      # 多于 GetParametersByPath 的一页（10 条）
         aws.ssm.put_parameter(Name=names.ssm_path(PREFIX, names.worker_variant_key("novaact", f"v{i:02d}")),
                               Value=f"rec{i}", Type="String")
     aws.ssm.put_parameter(Name=names.ssm_path(PREFIX, names.worker_variant_key("midscene", "base")),
                           Value="mid", Type="String")
+    aws.ssm.put_parameter(Name=names.ssm_path(PREFIX, "worker-variant/misfiled"), Value="short", Type="String")
+    aws.ssm.put_parameter(Name=names.ssm_path(PREFIX, "worker-variant/novaact/a/b"), Value="long", Type="String")
     aws.ssm.put_parameter(Name=names.ssm_path(PREFIX, "worker-image/novaact/1.4.9-login"), Value="old", Type="String")
     aws.ssm.put_parameter(Name=names.ssm_path(PREFIX, names.WORKER_DEFAULT_KEY), Value="base", Type="String")
     got = sorted(workers._iter_variant_params(aws.ssm, PREFIX))
-    assert got == sorted([("novaact", f"v{i:02d}", f"rec{i}") for i in range(12)] + [("midscene", "base", "mid")])
+    assert got == sorted([(f"novaact/v{i:02d}", f"rec{i}") for i in range(12)]
+                         + [("midscene/base", "mid"), ("misfiled", "short"), ("novaact/a/b", "long")])
 
 
 # --------------------------------------------------------------------------- push-worker 八步
@@ -1201,6 +1205,82 @@ def test_bad_variant_name_exits_2_before_any_aws_access_or_container_probe(monke
     assert connected == [] and c.calls == []
 
 
+@pytest.mark.parametrize("bad, said", [("latest", "保留名"), ("bad/name", "variant 名不合法"), ("-bad", "variant 名不合法")])
+def test_push_one_rejects_a_bad_variant_name_before_touching_the_container_or_aws(aws, bad, said):
+    """`_push_one` 自己核 variant 名、tag 取核过的返回值：基础镜像同步直接进入它、不经 `push_worker` 开头的那道校验。非法名在
+    读模板、inspect、打 tag 与推送之前以 `WorkerCommandError` 拒绝，容器引擎与 AWS 都没有被调用。"""
+    seed_backend(aws)
+    c = FakeContainer()
+    spies = workers.Aws(ssm=Spy(aws.ssm), ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=Spy(aws.ddb))
+    out, text = _out()
+    with pytest.raises(workers.WorkerCommandError, match=said):
+        workers._push_one("acme:img", engine="novaact", variant=bad, prefix=PREFIX, version=VERSION,
+                          container=c, aws=spies, clock=_at(NOW), out=out)
+    assert c.calls == [] and text() == ""
+    assert (spies.ssm.calls, spies.ecs.calls, spies.ecr.calls, spies.ddb.calls) == ([], [], [], [])
+
+
+# 模板参数里不能当作 novaact 模板的几种值：只含空白、带首尾空白、末尾换行、另一个引擎的模板、本 family 不带编号的 ARN
+# （描述请求按 family 解析成它最新的 revision，那可能是某个 variant 的）
+BAD_TEMPLATE_KINDS = ("blank", "padded", "newline", "other_engine", "no_revision")
+
+
+def _put_bad_template(aws, templates, kind: str) -> tuple[str, str]:
+    """把 novaact 的模板参数改成 `kind` 那种值 → (参数路径, 写下的值)。"""
+    tpl = templates["novaact"]
+    value = {"blank": "   ", "padded": f" {tpl} ", "newline": f"{tpl}\n", "other_engine": templates["midscene"],
+             "no_revision": tpl.rsplit(":", 1)[0]}[kind]
+    path = names.ssm_worker_template_path(PREFIX, "novaact")
+    aws.ssm.put_parameter(Name=path, Value=value, Type="String", Overwrite=True)
+    return path, value
+
+
+@pytest.mark.parametrize("kind", BAD_TEMPLATE_KINDS)
+def test_push_rejects_a_template_parameter_that_is_not_this_engines_revision_before_inspecting(aws, kind):
+    """模板参数读到的原值整串核：须是这个引擎 family 的 task-def revision ARN。不是 → 退出码 2，说明点名参数路径与读到的值、
+    请把它改回 stack 写入的值；容器引擎只做过探活，没有 inspect、打 tag 与推送，ECR、ECS 一次都没调用，也没有写对应关系记录。"""
+    templates = seed_backend(aws)
+    path, value = _put_bad_template(aws, templates, kind)
+    c = FakeContainer()
+    spies = workers.Aws(ssm=aws.ssm, ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=Spy(aws.ddb))
+    rc, text = _push(spies, c)
+    assert rc == 2, text
+    assert f"（SSM {path}）读到的值不是这个引擎的 worker 模板：{value!r}" in text
+    # 出路只说把参数改回去：stack 没有变化时，重新部署不一定改写这个参数，不把它写成出路
+    assert "改回 stack 写入的那个 revision ARN" in text and "重新运行" not in text
+    assert c.calls == [("probe",)]
+    assert (spies.ecs.calls, spies.ecr.calls, spies.ddb.calls) == ([], [], [])
+    with pytest.raises(aws.ssm.exceptions.ParameterNotFound):
+        _mapping(aws, "novaact", "login")
+
+
+@pytest.mark.parametrize("kind", BAD_TEMPLATE_KINDS)
+def test_base_sync_and_rederive_judge_the_template_parameter_as_push_does(aws, kind):
+    """基础镜像同步与重派生经同一个函数取模板：同一个值在 push-worker、基础镜像同步与重派生上判定相同、说明相同，都在 inspect、
+    推送与任何 ECR、ECS 调用之前拒绝（基础镜像同步的 pull 在取模板之前）；已有的对应关系记录不变。"""
+    templates = seed_backend(aws)
+    assert _push(aws, FakeContainer())[0] == 0
+    before = _mapping(aws, "novaact", "login")
+    _put_bad_template(aws, templates, kind)
+    with pytest.raises(workers.WorkerCommandError) as said:
+        workers._template_arn(aws, prefix=PREFIX, engine="novaact")
+    rc, text = _push(aws, FakeContainer())
+    assert rc == 2 and str(said.value) in text
+    spies = workers.Aws(ssm=aws.ssm, ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=Spy(aws.ddb))
+    c = FakeContainer()
+    out, _text = _out()
+    with pytest.raises(workers.WorkerCommandError) as synced:
+        workers.sync_base(prefix=PREFIX, engines=("novaact",), version=VERSION, container=c, aws=spies,
+                          clock=_at(NOW), out=out)
+    assert str(synced.value) == str(said.value)
+    assert [call[0] for call in c.calls] == ["pull"]
+    with pytest.raises(workers.WorkerCommandError) as rederived:
+        workers.rederive_variants(prefix=PREFIX, engines=("novaact",), version=VERSION, aws=spies, clock=_at(NOW), out=out)
+    assert str(rederived.value) == str(said.value)
+    assert (spies.ecs.calls, spies.ecr.calls, spies.ddb.calls) == ([], [], [])
+    assert _mapping(aws, "novaact", "login") == before
+
+
 # --------------------------------------------------------------------------- 清理 pass
 
 def _retire_now(aws, arn, when: datetime):
@@ -1470,6 +1550,55 @@ def test_cleanup_treats_a_revision_referenced_only_outside_the_worker_variant_ro
     outcome, _ = _cleanup(aws, NOW + workers.RETIRE_QUIET_PERIOD + timedelta(minutes=1))
     assert outcome.deleted == (old_only,)
     assert in_use in _revisions(aws, "novaact")
+
+
+# `worker-variant/` 根下推送不会写出的四种参数（相对于根的键）：路径少一段、多一段、variant 名不合法，以及路径合形态而内容读不懂
+STRAY_RECORD_KEYS = ("misfiled", "novaact/a/b", "novaact/latest", "novaact/half")
+
+
+def _put_stray_record(aws, key: str, arn: str) -> None:
+    """在 `worker-variant/<key>` 写一个只带 `revision_arn` 的 JSON 对象（缺 template_arn 与 digest，按记录读不懂）。"""
+    aws.ssm.put_parameter(Name=names.ssm_path(PREFIX, f"{names.WORKER_VARIANT_ROOT_KEY}/{key}"), Type="String",
+                          Overwrite=True, Value=json.dumps({"revision_arn": arn}))
+
+
+@pytest.mark.parametrize("key", STRAY_RECORD_KEYS)
+def test_cleanup_counts_any_parameter_under_the_root_that_yields_a_revision_arn_as_a_reference(aws, key):
+    """`worker-variant/` 根下的参数不论路径形态、内容读不读得懂，值是 JSON 对象且取得到 `revision_arn`，它所指的 revision 就算
+    被引用：清理不给它补打 `gherkai:retired-at`（ADR 0038「SSM 参数与命名真源」节「对应关系记录的读写」段：宁滞留不早删）。
+    已带着这个 tag、满静默期的 revision 同样不回收，由 `test_cleanup_keeps_a_retired_revision_referenced_only_by_such_a_parameter`
+    核。"""
+    templates = seed_backend(aws)
+    arn = _register_unmapped(aws, templates, digest="sha256:" + "9" * 64, variant="stray")
+    _put_stray_record(aws, key, arn)
+    ecs = HookedEcs(aws.ecs, registered_at=NOW - timedelta(days=1))
+    outcome, _ = _cleanup(aws, NOW, ecs=ecs)
+    assert ecs.tagged == [] and names.TAG_RETIRED_AT not in _tags(aws, arn), outcome
+
+
+@pytest.mark.parametrize("key", STRAY_RECORD_KEYS)
+def test_cleanup_keeps_a_retired_revision_referenced_only_by_such_a_parameter(aws, key):
+    """已退休满静默期、只被一个这样的参数引用的 revision：第一次读就算被引用，不进候选、不注销，摘掉 tag。"""
+    templates = seed_backend(aws)
+    arn = _unmapped_retired(aws, templates, retired_at=NOW - timedelta(hours=3))
+    _put_stray_record(aws, key, arn)
+    ddb = HookedDdb(aws.ddb)
+    outcome, _ = _cleanup(aws, NOW, ddb=ddb)
+    assert outcome.deleted == () and arn in _revisions(aws, "novaact")
+    assert names.TAG_RETIRED_AT not in _tags(aws, arn)
+    assert ddb.calls == [], "没有成熟候选，不读 runs 表"
+
+
+@pytest.mark.parametrize("key", STRAY_RECORD_KEYS)
+def test_reread_before_deregistering_counts_such_a_parameter(aws, key):
+    """注销之前的重读与第一次读经同一个收集函数：成熟候选在两次读之间被一个这样的参数引用，同样不注销、摘掉 tag。"""
+    templates = seed_backend(aws)
+    arn = _unmapped_retired(aws, templates, retired_at=NOW - timedelta(hours=3))
+    ssm = HookedSsm(aws.ssm, before_enumeration=lambda n: _put_stray_record(aws, key, arn) if n == 2 else None)
+    outcome, _ = _cleanup(aws, NOW, ssm=ssm)
+    assert ssm.enumerations == 2 and outcome.deleted == () and arn in _revisions(aws, "novaact")
+    assert any(a == arn and "重新被映射引用" in why for a, why in outcome.kept), outcome
+    assert names.TAG_RETIRED_AT not in _tags(aws, arn)
 
 
 @pytest.mark.parametrize("registered_at", ["missing", "not_before_t1"])
@@ -2370,6 +2499,24 @@ def test_init_default_pointer_only_when_missing(aws):
     out2, text2 = _out()
     assert workers.init_default_pointer(prefix=PREFIX, aws=aws, out=out2) == "common"
     assert "已保留默认 worker 镜像 variant `common`" in text2(), "默认指针记的是团队意图，升级不重置（ADR 0038）"
+    assert "警告" not in text2()
+
+
+@pytest.mark.parametrize("value", ["   ", " login ", "login\n", "bad/name", "latest"])
+def test_default_pointer_is_read_as_is_and_any_value_counts_as_present(aws, value):
+    """默认指针读到的值不去空白（与提交时的读法同一条规则：只有参数不存在才是缺失）：只含空白或带首尾空白的值也算已存在，
+    deploy 不改写它。读到的值整串经 variant 名校验（与 list-workers 表头、提交时的解析同一处）：不合法时说明写明它不能用作
+    variant 名、点名参数路径并给出重设的命令，不说成保留了一个 variant。"""
+    seed_backend(aws)
+    path = names.ssm_path(PREFIX, names.WORKER_DEFAULT_KEY)
+    aws.ssm.put_parameter(Name=path, Value=value, Type="String", Overwrite=True)
+    assert workers.read_default_variant(aws.ssm, PREFIX) == value
+    out, text = _out()
+    assert workers.init_default_pointer(prefix=PREFIX, aws=aws, out=out) == value
+    assert aws.ssm.get_parameter(Name=path)["Parameter"]["Value"] == value
+    body = text()
+    assert body.startswith("警告：") and path in body and "不能用作 variant 名" in body
+    assert "--set-default" in body and "已保留默认 worker 镜像 variant `" not in body
 
 
 def test_sync_base_pulls_ghcr_and_pushes_as_base(aws):
@@ -2730,6 +2877,34 @@ def test_list_workers_compares_only_the_interface_version(aws):
     assert f"prefix {PREFIX}" in text()
 
 
+def test_no_cli_version_is_handled_like_the_unknown_one_the_frontend_passes(aws):
+    """直接调用时 `cli_version=None` 与前端取不到发行版本时交来的 `names.UNKNOWN_RELEASE_VERSION` 同样处理：血缘 tag
+    `gherkai:version` 与 list-workers 的输出里是同一个值，不出现 `None`。"""
+    seed_backend(aws)
+    container = FakeContainer()   # 一个替身推两次：两次推送的 digest 不同，各注册自己的 revision
+
+    def push(variant, cli_version):
+        out, text = _out()
+        assert workers.push_worker("acme:img", engine="novaact", variant=variant, cli_version=cli_version,
+                                   prefix=PREFIX, container=container, aws=aws, clock=_at(NOW), out=out) == 0
+        return _tags(aws, _mapping(aws, "novaact", variant)["revision_arn"])[names.TAG_VERSION], text()
+
+    def listing(cli_version):
+        shown = []
+        for as_json in (False, True):
+            out, text = _out()
+            assert workers.list_workers(prefix=PREFIX, cli_version=cli_version, aws=aws, out=out, as_json=as_json) == 0
+            shown.append(text())
+        return shown
+
+    tag, pushed = push("a", None)
+    assert (tag, push("b", names.UNKNOWN_RELEASE_VERSION)[0]) == (names.UNKNOWN_RELEASE_VERSION,) * 2
+    body, doc = listing(None)
+    assert json.loads(doc)["version"] == names.UNKNOWN_RELEASE_VERSION
+    assert "None" not in pushed and "None" not in body and "None" not in doc
+    assert listing(names.UNKNOWN_RELEASE_VERSION) == [body, doc]
+
+
 def test_data_versions_read_failure_exits_2_without_a_traceback(aws):
     """读数据版本参数本身失败（无凭证、无权限）→ 退出码 2 + 一句点名参数与区域的说明，不吐 botocore 的堆栈（实际运行中遇到过：
     没有凭证时 `gherkai deploy list-workers` 直接吐 `NoCredentialsError` 的堆栈）。push-worker 同样。"""
@@ -2775,6 +2950,24 @@ def test_list_workers_says_when_the_default_pointer_is_missing(aws):
     out, text = _out()
     assert workers.list_workers(prefix=PREFIX, cli_version=VERSION, aws=aws, out=out) == 0
     assert "未初始化" in text()
+
+
+@pytest.mark.parametrize("value", [" login ", "login\n", "   "])
+def test_list_workers_shows_a_default_pointer_that_is_not_a_valid_name_as_read(aws, value):
+    """默认指针读到的值整串经 variant 名校验：带首尾空白或只含空白的不是合法的 variant 名，表头带引号原样写出并说明，不标出任何行；
+    `--json` 原样带出读到的值。"""
+    seed_backend(aws)
+    _push(aws, FakeContainer(digests=["sha256:" + "6" * 64]))
+    aws.ssm.put_parameter(Name=names.ssm_path(PREFIX, names.WORKER_DEFAULT_KEY), Value=value, Type="String",
+                          Overwrite=True)
+    out, text = _out()
+    assert workers.list_workers(prefix=PREFIX, cli_version=VERSION, aws=aws, out=out) == 0
+    body = text()
+    assert f"默认 variant {value!r}（不是合法的 variant 名）" in body
+    assert "表中以 * 标出" not in body and "login *" not in body and "未初始化" not in body
+    out, text = _out()
+    assert workers.list_workers(prefix=PREFIX, cli_version=VERSION, aws=aws, out=out, as_json=True) == 0
+    assert json.loads(text())["default_variant"] == value
 
 
 def test_list_workers_enumerates_ssm_once_for_all_engines(aws):
@@ -2845,6 +3038,108 @@ def test_list_workers_lists_only_revisions_outside_every_mapping(aws):
     assert f"待清理 {workers._short_arn(mapped)} " not in body
     assert f"待清理 {workers._short_arn(retired)}  已退休 " in body
     assert f"待清理 {workers._short_arn(orphan)}  孤儿：没有任何对应关系记录引用" in body
+
+
+def test_list_workers_counts_references_with_the_same_algorithm_as_the_cleanup_pass(aws):
+    """待清理条目的引用集合与清理 pass 同一份算法：只被 `worker-variant/` 根下形态不合的参数引用的 revision（路径少一段、多一段、
+    variant 名不合法、内容读不懂）在清理里算被引用，这里也不列为孤儿；这些参数本身不列为 variant。"""
+    templates = seed_backend(aws)
+    arns = {}
+    for i, key in enumerate(STRAY_RECORD_KEYS):
+        arns[key] = _register_unmapped(aws, templates, digest="sha256:" + str(i + 1) * 64, variant="stray")
+        _put_stray_record(aws, key, arns[key])
+    out, text = _out()
+    assert workers.list_workers(prefix=PREFIX, cli_version=VERSION, aws=aws, out=out, as_json=True) == 0
+    nova = json.loads(text())["engines"]["novaact"]
+    assert nova["pending_cleanup"] == [] and nova["variants"] == []
+    outcome, _ = _cleanup(aws, NOW, ecs=HookedEcs(aws.ecs, registered_at=NOW - timedelta(days=1)))
+    assert not set(arns.values()) & {a for a, _why in outcome.kept}, "清理同样不把它们当作孤儿"
+
+
+# `revision_arn` 不是字符串的几种 JSON 值：数组、对象、数字、布尔、null
+NON_STRING_REVISION_ARNS = (["arn:aws:ecs:us-east-1:123456789012:task-definition/gherkai-novaact-worker:9"],
+                            {"arn": "x"}, 5, True, None)
+
+
+@pytest.mark.parametrize("revision", NON_STRING_REVISION_ARNS, ids=lambda v: type(v).__name__)
+def test_mapped_arn_yields_only_a_non_empty_string_revision_arn(revision):
+    """`revision_arn` 不是字符串（或为空串）的参数不产出引用，与不是 JSON、不是对象同样处理（ADR 0038「SSM 参数与命名真源」节
+    「对应关系记录的读写」段：取得到 `revision_arn` 的才算引用）。"""
+    assert list(workers._mapped_arn(json.dumps({"revision_arn": revision}))) == []
+    assert list(workers._mapped_arn(json.dumps({"revision_arn": ""}))) == []
+    assert list(workers._mapped_arn(json.dumps({"revision_arn": "arn:r"}))) == ["arn:r"]
+
+
+@pytest.mark.parametrize("revision", NON_STRING_REVISION_ARNS, ids=lambda v: type(v).__name__)
+def test_a_parameter_whose_revision_arn_is_not_a_string_breaks_neither_listing_nor_cleanup(aws, revision):
+    """`worker-variant/` 根下有参数的 `revision_arn` 不是字符串：路径合形态、其余键齐全的那条按读不懂跳过，列出与重派生都不含它，
+    推送同名 variant 按映射缺失整条换新；路径不合形态的同样不算引用。list-workers 照常列出别的 variant，清理不整趟放弃：
+    已退休满静默期、没有被引用的 revision 照常回收。"""
+    templates = seed_backend(aws)
+    assert _push(aws, FakeContainer())[0] == 0
+    retired = _unmapped_retired(aws, templates, retired_at=NOW - timedelta(hours=3), variant="old")
+    for key in ("novaact/weird", "misfiled"):
+        aws.ssm.put_parameter(Name=names.ssm_path(PREFIX, f"{names.WORKER_VARIANT_ROOT_KEY}/{key}"), Type="String",
+                              Value=json.dumps({"template_arn": templates["novaact"], "revision_arn": revision,
+                                                "digest": "sha256:" + "7" * 64, "pushed_at": NOW.isoformat()}))
+    assert workers.read_mapping(aws.ssm, prefix=PREFIX, engine="novaact", variant="weird") is None
+    out, text = _out()
+    assert workers.list_workers(prefix=PREFIX, cli_version=VERSION, aws=aws, out=out, err=out, as_json=True) == 0, text()
+    nova = json.loads(text())["engines"]["novaact"]
+    assert [v["variant"] for v in nova["variants"]] == ["login"]
+    assert [i["revision_arn"] for i in nova["pending_cleanup"]] == [retired]
+    out, _text = _out()
+    assert workers.rederive_variants(prefix=PREFIX, engines=("novaact",), version=VERSION, aws=aws,
+                                     clock=_at(NOW), out=out) == []
+    outcome, said = _cleanup(aws, NOW)
+    assert "读不全" not in said and outcome.deleted == (retired,), (outcome, said)
+    assert _push(aws, FakeContainer(), variant="weird")[0] == 0
+    assert isinstance(_mapping(aws, "novaact", "weird")["revision_arn"], str)
+
+
+@pytest.mark.parametrize("digest", NON_STRING_REVISION_ARNS, ids=lambda v: type(v).__name__)
+def test_a_record_whose_digest_is_not_a_string_is_unreadable(aws, digest):
+    """`digest` 不是字符串的记录读不懂（它拼进镜像引用与血缘 tag；判据与提交时读记录同一条）：列出不含它，重派生不改写它、
+    不拿它注册 revision，即使记录的模板与当前模板不同；推送同名 variant 按映射缺失整条换新。"""
+    templates = seed_backend(aws)
+    old = _register_unmapped(aws, templates, digest="sha256:" + "8" * 64, variant="weird")
+    path = names.ssm_path(PREFIX, names.worker_variant_key("novaact", "weird"))
+    raw = json.dumps({"template_arn": templates["novaact"] + "-old", "revision_arn": old, "digest": digest,
+                      "pushed_at": NOW.isoformat()})
+    aws.ssm.put_parameter(Name=path, Value=raw, Type="String")
+    assert workers.read_mapping(aws.ssm, prefix=PREFIX, engine="novaact", variant="weird") is None
+    out, text = _out()
+    assert workers.list_workers(prefix=PREFIX, cli_version=VERSION, aws=aws, out=out, err=out, as_json=True) == 0, text()
+    assert json.loads(text())["engines"]["novaact"]["variants"] == []
+    out, _text = _out()
+    assert workers.rederive_variants(prefix=PREFIX, engines=("novaact",), version=VERSION, aws=aws,
+                                     clock=_at(NOW), out=out) == []
+    assert aws.ssm.get_parameter(Name=path)["Parameter"]["Value"] == raw
+    assert _push(aws, FakeContainer(), variant="weird")[0] == 0
+    assert isinstance(_mapping(aws, "novaact", "weird")["digest"], str)
+
+
+@pytest.mark.parametrize("template", [["arn:tpl"], {"arn": "tpl"}, 5, True], ids=lambda v: type(v).__name__)
+def test_a_record_whose_template_arn_is_not_a_string_is_listed_and_rederived(aws, template):
+    """`template_arn` 只与当前模板比较、不进任何请求：不是字符串的非空值不使记录读不懂（提交时读记录同样不看它）。这条记录照常
+    列出，它与当前模板不相等，重派生按当前模板与记录的 digest 重新注册，记录改写成当前模板。"""
+    templates = seed_backend(aws)
+    assert _push(aws, FakeContainer())[0] == 0
+    record = _mapping(aws, "novaact", "login")
+    path = names.ssm_path(PREFIX, names.worker_variant_key("novaact", "login"))
+    aws.ssm.put_parameter(Name=path, Value=json.dumps({**record, "template_arn": template}), Type="String",
+                          Overwrite=True)
+    out, text = _out()
+    assert workers.list_workers(prefix=PREFIX, cli_version=VERSION, aws=aws, out=out, err=out, as_json=True) == 0, text()
+    listed = json.loads(text())["engines"]["novaact"]["variants"]
+    assert [(v["variant"], v["template_arn"]) for v in listed] == [("login", template)]
+    out, _text = _out()
+    rederived = workers.rederive_variants(prefix=PREFIX, engines=("novaact",), version=VERSION, aws=aws,
+                                          clock=_at(NOW), out=out)
+    assert [r.variant for r in rederived] == ["login"]
+    after = _mapping(aws, "novaact", "login")
+    assert after["template_arn"] == templates["novaact"] and after["digest"] == record["digest"]
+    assert after["revision_arn"] != record["revision_arn"]
 
 
 # 契约页的切节与键名提取规则同 cli/tests/test_cli_json_contract.py 的 `_sections` 与 `_documented_keys`（同源复制，改一处须同步另一处）。

@@ -1141,6 +1141,22 @@ def test_malformed_project_record_exits_2_and_names_the_parameter(cdk, df, verb,
     assert cdk.calls == [] and df.resolves == [] and df.verifies == []
 
 
+@pytest.mark.parametrize("value", [STORED_ARN + "\n", f" {STORED_ARN} ", "   "])
+def test_malformed_project_record_is_judged_by_the_check_shared_with_submit_and_doctor(cdk, df, monkeypatch, capsys, value):
+    """部署命令与云端提交、doctor 经同一个校验判这条记录（`compose.check_device_farm_project`）：带首尾空白或只含空白的值同样以
+    退出码 2 结束、不找回不建立，说明的第一句与提交、doctor 拒绝它时相同，之后才是查回项目 ARN 的处置。"""
+    from gherkai_runtime import compose
+
+    _stub_backend(monkeypatch, stack_exists=True, stored="default")
+    df.stored = value
+    assert _deploy() == EXIT_PRECONDITION
+    err = capsys.readouterr().err
+    with pytest.raises(compose.DeviceFarmProjectInvalid) as fact:
+        compose.check_device_farm_project("vfy-", value)
+    assert f"{fact.value}\n这个参数由 `gherkai deploy` 写入" in err and "list-projects" in err
+    assert cdk.calls == [] and df.resolves == []
+
+
 @pytest.mark.parametrize(("options", "env", "shown"), [
     (["--profile", "acme"], {}, " --profile acme"),
     (["--profile=-qa"], {}, " --profile=-qa"),

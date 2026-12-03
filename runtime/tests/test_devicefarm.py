@@ -413,3 +413,19 @@ def test_read_project_arn_other_errors_propagate(ssm, code):
     with pytest.raises(ClientError) as ei:
         devicefarm.read_project_arn(client, PREFIX)
     assert ei.value.response["Error"]["Code"] == code
+
+
+@pytest.mark.parametrize("value", [STORED + "\n", f" {STORED} ", "   ", f"arn:aws:devicefarm:us-east-1:{ACCOUNT}:project:p"])
+def test_project_parameter_value_is_read_as_is_and_checked_whole_before_use(ssm, value):
+    """读到的值原样返回、不去空白；使用之前整串经同一个形态校验（`compose.check_device_farm_project`，提交、doctor 与部署命令共用）：
+    带首尾空白、只含空白或形态不对的都不合格，说明点名参数路径与读到的值。"""
+    from gherkai_runtime import compose
+
+    client, stubber = ssm
+    stubber.add_response("get_parameter", {"Parameter": {"Name": PATH, "Value": value}}, {"Name": PATH})
+    assert devicefarm.read_project_arn(client, PREFIX) == value
+    with pytest.raises(compose.DeviceFarmProjectInvalid) as ei:
+        compose.check_device_farm_project(PREFIX, value)
+    assert isinstance(ei.value, ValueError) and ei.value.path == PATH
+    assert str(ei.value).startswith(f"后端记录的 Device Farm 项目 ARN 不合法（SSM 参数 {PATH}）：") and repr(value) in str(ei.value)
+    assert compose.check_device_farm_project(PREFIX, STORED) == STORED

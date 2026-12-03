@@ -920,7 +920,7 @@ class Provider:
                   f"{_ssm_read_failure_hint(exc)}本次没有改动后端。", file=sys.stderr)
             return EXIT_PRECONDITION, None
         if stored is not None:
-            blocked = self._report_malformed_device_farm_record(target, path, stored)
+            blocked = self._report_malformed_device_farm_record(target, stored)
             if blocked is not None:
                 return blocked, None
 
@@ -1006,7 +1006,7 @@ class Provider:
                   file=sys.stderr)
             return EXIT_PRECONDITION, None
         if stored is not None:
-            blocked = self._report_malformed_device_farm_record(target, path, stored)
+            blocked = self._report_malformed_device_farm_record(target, stored)
             if blocked is not None:
                 return blocked, None
         if verb != "diff":
@@ -1038,9 +1038,11 @@ class Provider:
         return None, None
 
     @staticmethod
-    def _report_malformed_device_farm_record(target, path: str, stored: str) -> int | None:
+    def _report_malformed_device_farm_record(target, stored: str) -> int | None:
         """SSM 记录不是合法的项目 ARN 时报错并返回退出码 2，合法返回 None。
 
+        校验与说明的事实部分经 `compose.check_device_farm_project`，与云端提交、doctor 同一处：同一个值在三处判定相同、说法一致，
+        这里接上查回项目 ARN 的处置。
         这种值只会因手工改动出现（stack 只写校验过的值）。不当作「没有记录」继续：那会在无权限降级时撤掉已部署的授权；也不建议
         删除参数：它归 stack 管理，删掉后只要找回的 ARN 与上次相同，CloudFormation 不会重建它；不给写回参数的命令：参数归 stack
         管理，给了等于默许手工写回。stack 合成期的形态校验保留，作接线错误的兜底（ADR 0037 决策 6）。查项目的命令里的 `--profile`
@@ -1051,11 +1053,11 @@ class Provider:
         from gherkai_runtime import compose, devicefarm
 
         try:
-            names.validate_device_farm_project_arn(stored)
-        except ValueError as exc:
+            compose.check_device_farm_project(target.prefix, stored)
+        except compose.DeviceFarmProjectInvalid as exc:
             profile = target.echoed_profile
             profile_flag = f" {compose.copyable_option('--profile', profile)}" if profile is not None else ""
-            print(f"后端记录的 Device Farm 项目 ARN 不合法（SSM 参数 {path}）：{exc}\n"
+            print(f"{exc}\n"
                   f"这个参数由 `gherkai deploy` 写入，通常是被手工改过。请查到名为 {devicefarm.project_name(target.prefix)} 的项目 ARN：\n"
                   f"  aws devicefarm list-projects --region {names.DEVICE_FARM_REGION}{profile_flag}\n"
                   f"把参数改回这个值后重新执行原命令；本次没有改动后端。", file=sys.stderr)

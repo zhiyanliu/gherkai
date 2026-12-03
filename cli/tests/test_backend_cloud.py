@@ -1940,6 +1940,41 @@ def test_bad_default_pointer_name_exits_2_pointing_at_the_parameter(tmp_path, mo
     assert "/stage-backend/worker-default" in err and "不合法" in err
 
 
+@pytest.mark.parametrize("value", ["login\n", " login ", "   "])
+def test_default_pointer_with_surrounding_whitespace_is_not_resolved_as_the_name_inside(tmp_path, monkeypatch, capsys,
+                                                                                         value):
+    """默认指针读到的原值整串核：带首尾空白或只含空白的指针以退出码 2 结束、点名参数路径，不解析成里面的名字。解析经生产代码，
+    只把 SSM 换成按路径给值的替身；校验在读任何对应关系记录与建 ECS、ECR client 之前。"""
+    from botocore.exceptions import ClientError
+
+    real_resolve = m.compose.resolve_worker_variant
+    record: list = []
+    _patch_cloud_handles(monkeypatch, record)
+    monkeypatch.setattr(m.compose, "resolve_worker_variant", real_resolve)
+    default_path = _names.ssm_path("stage-", _names.WORKER_DEFAULT_KEY)
+    reads: list[str] = []
+
+    class _Ssm:
+        def get_parameter(self, Name):
+            reads.append(Name)
+            if Name == default_path:
+                return {"Parameter": {"Name": Name, "Value": value}}
+            raise ClientError({"Error": {"Code": "ParameterNotFound", "Message": Name}}, "GetParameter")
+
+    def no_client(*, region, profile):
+        raise AssertionError("默认指针不合法时不该建 ECS 或 ECR client")
+
+    monkeypatch.setattr(m.compose, "_make_ssm_client", lambda *, region, profile: _Ssm())
+    monkeypatch.setattr(m.compose, "_make_ecs_client", no_client)
+    monkeypatch.setattr(m.compose, "_make_ecr_client", no_client)
+    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
+                 "--region", "us-east-1", "--prefix", "stage-"])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert default_path in err and "variant 名不合法" in err
+    assert reads == [default_path]
+
+
 def test_status_cloud_terminal_prints_s3_and_ddb_locations(monkeypatch, capsys):
     """cloud status 到终态打出与本机 run 结束时同一形态的位置行（s3:// 报告与判定明细、ddb:// 元信息），
     落点按 --prefix 推理出的桶/表与 --report-dir 前缀拼——用户不用自己拼 S3 路径。"""

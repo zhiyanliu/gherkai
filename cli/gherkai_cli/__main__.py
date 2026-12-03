@@ -1018,7 +1018,8 @@ def _doctor_data_versions(target, add) -> bool:
 
 
 def _doctor_worker_variants(target, add) -> None:
-    """doctor 的 `backend.worker.*` 各行：默认 variant 指针 → 逐引擎解析 → 聚合项 → 停止宽限比对。指针缺失或读不到即止于本组。"""
+    """doctor 的 `backend.worker.*` 各行：默认 variant 指针 → 逐引擎解析 → 聚合项 → 停止宽限比对。指针缺失、读不到或读到的值
+    不是合法的 variant 名即止于本组。"""
     # 默认 worker variant：先读指针，再**逐引擎**解析（单引擎团队不必为另一个引擎推镜像，同 submit 只按用到的引擎判），
     # 至少一个引擎解析得开即算过（聚合项 worker.any，对称 engines.any）
     try:
@@ -1029,6 +1030,14 @@ def _doctor_worker_variants(target, add) -> None:
     if default_variant is None:
         add("backend", "worker.default", False,
             "后端没有默认 worker variant 指针——请部署方运行一次 gherkai deploy 初始化；或提交时用 --worker-variant 显式指定")
+        return
+    # 读到的原值整串核，与提交时解析默认指针同一处校验（`compose.resolve_worker_variant`）：提交不接受的值，这里也不标为可用
+    try:
+        _names.validate_variant(default_variant)
+    except ValueError as e:
+        add("backend", "worker.default", False,
+            f"后端的默认 worker variant 指针（SSM {_names.ssm_path(target.prefix, _names.WORKER_DEFAULT_KEY)}）"
+            f"读到的值不能用作 variant 名。{e}提交时用 --worker-variant 显式指定，或请部署方重设默认指针")
         return
     add("backend", "worker.default", True, f"默认 variant {default_variant}", required=False)
     resolved_any = False
@@ -1053,7 +1062,8 @@ def _doctor_devices(target, add) -> None:
     """doctor 的 `backend.devices.project` / `backend.devices.sessions` 两行：设备支持是否已部署，以及项目里未结束的远程访问会话。
 
     项目 ARN 读部署写下的 SSM 参数（后端区域、doctor 的凭证与 profile，与提交侧同一个读函数，ADR 0051 决策 10）；没有即「部署未启用
-    设备支持」，只出项目一行。有项目就列举其中未到 COMPLETED 的会话（含排队中），逐条给控制台链接与手动停止命令——这是 ADR 0051
+    设备支持」，读到的值不是合法的项目 ARN 即项目一行失败（与提交侧同一处校验），两种都只出项目一行。有合法的项目 ARN 就列举其中未到
+    COMPLETED 的会话（含排队中），逐条给控制台链接与手动停止命令——这是 ADR 0051
     决策 6 的泄漏护栏：SIGKILL 一类补发不到 Stop 的退出由 Device Farm 的 150 分钟上限封顶，doctor 让它看得见。doctor 只列举、
     不停止（会话归 worker 独自持有，列举结果判断不了会话是否仍在被某个 run 使用；CLI 也不持有 Stop 权限）。
     两行全是可选项：设备支持本身可选，未启用、无权限、有残留、读失败都只标 `-`，与停止宽限一行同一口径；读失败原样转述，
@@ -1079,6 +1089,14 @@ def _doctor_devices(target, add) -> None:
             "部署未启用设备支持：这个后端部署时没有建立 Device Farm 项目（部署版本早于本功能，或部署方没有 Device Farm 权限），"
             "带设备目标的云端 run 会在提交前被拒。需要时请部署方用有 Device Farm 权限的凭证重新执行 gherkai deploy",
             required=False)
+        return
+    # 读到的原值整串核，与提交侧、部署命令同一处校验（`compose.check_device_farm_project`）：提交不接受的值，这里也不标为可用、不拿它列举
+    try:
+        compose.check_device_farm_project(target.prefix, project_arn)
+    except compose.DeviceFarmProjectInvalid as e:
+        add("backend", "devices.project", False,
+            f"{e}。带设备目标的云端 run 会在提交前被拒；这个参数由 gherkai deploy 写入，通常是被手工改过，请部署方重新运行 "
+            "gherkai deploy，照它给出的办法把参数改回", required=False)
         return
     add("backend", "devices.project", True, f"Device Farm 项目 {project_arn}（{_names.DEVICE_FARM_REGION}）", required=False)
     try:

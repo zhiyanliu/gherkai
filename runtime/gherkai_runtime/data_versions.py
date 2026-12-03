@@ -100,8 +100,9 @@ def read_backend_data_versions(*, prefix: str, region: str | None, profile: str 
 
     `ParameterNotFound` 是没有记下；读到的值按 `parse_data_versions` 判读，读不懂时留下原值的前一段；其余 AWS 错误（含建 client
     时就得到的，如没有可用的区域、profile 不存在）抛 `DataVersionsReadError`（点名参数与区域）。原值不去空白、不把任何内容当作参数
-    不存在：读到什么就按什么判。缺 boto3 时的 `ImportError` 与 AWS 错误之外的异常原样抛出。ssm client 可由调用方给出（已有句柄的
-    部署命令），未给时经 compose 的 `_make_ssm_client` 钩子建，与读别的后端参数同一条会话与区域的解析。
+    不存在：读到什么就按什么判。缺 boto3 时的 `ImportError` 与 AWS 错误之外的异常原样抛出：先按异常类型认出 AWS 错误，再按错误码
+    分流，不是 botocore 的异常即使带着同样形态的错误码也不当作没有记下。ssm client 可由调用方给出（已有句柄的部署命令），未给时经
+    compose 的 `_make_ssm_client` 钩子建，与读别的后端参数同一条会话与区域的解析。
     """
     from gherkai_runtime import compose
 
@@ -111,11 +112,11 @@ def read_backend_data_versions(*, prefix: str, region: str | None, profile: str 
             ssm = compose._make_ssm_client(region=region, profile=profile)
         raw = ssm.get_parameter(Name=path)["Parameter"]["Value"]
     except Exception as e:
+        if not compose.is_botocore_error(e):
+            raise
         if compose._aws_error_code(e) == "ParameterNotFound":
             return BackendDataVersions(prefix=prefix, region=region, found=False)
-        if compose.is_botocore_error(e):
-            raise DataVersionsReadError(path=path, region=region, error=e) from e
-        raise
+        raise DataVersionsReadError(path=path, region=region, error=e) from e
     values = parse_data_versions(raw)
     if values is None:
         return BackendDataVersions(prefix=prefix, region=region, found=True, excerpt=_excerpt(raw))
@@ -194,8 +195,9 @@ class BackendRelease:
 
 
 def read_backend_release(*, prefix: str, region: str | None, profile: str | None = None, ssm=None) -> BackendRelease:
-    """读后端版本戳，给出三种读取结果之一；AWS 错误不抛（读取出错是三种结果之一），别的异常原样抛出。只在要放进说明或要显示后端
-    发行版本时调用：它只作事实，不参与任何判断。ssm client 的来源同 `read_backend_data_versions`。"""
+    """读后端版本戳，给出三种读取结果之一；AWS 错误不抛（读取出错是三种结果之一），别的异常原样抛出，异常类型与错误码的先后同
+    `read_backend_data_versions`。只在要放进说明或要显示后端发行版本时调用：它只作事实，不参与任何判断。ssm client 的来源同
+    `read_backend_data_versions`。"""
     from gherkai_runtime import compose
 
     try:
@@ -203,11 +205,11 @@ def read_backend_release(*, prefix: str, region: str | None, profile: str | None
             ssm = compose._make_ssm_client(region=region, profile=profile)
         value = ssm.get_parameter(Name=names.ssm_path(prefix, names.BACKEND_VERSION_KEY))["Parameter"]["Value"]
     except Exception as e:
+        if not compose.is_botocore_error(e):
+            raise
         if compose._aws_error_code(e) == "ParameterNotFound":
             return BackendRelease(ReleaseRecord.NOT_RECORDED)
-        if compose.is_botocore_error(e):
-            return BackendRelease(ReleaseRecord.READ_FAILED, error=str(e))
-        raise
+        return BackendRelease(ReleaseRecord.READ_FAILED, error=str(e))
     return BackendRelease(ReleaseRecord.RECORDED, value=value)
 
 

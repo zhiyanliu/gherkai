@@ -109,6 +109,13 @@ def test_whitespace_is_not_taken_as_a_missing_parameter():
     assert (got.found, got.values, got.excerpt) == (True, None, "   ")
 
 
+def test_the_reader_judges_the_value_it_read_without_stripping_it():
+    # 换页符包着的合法 JSON：去掉首尾空白之后读得懂，原值读不懂；读函数交给判读的是原值，摘录同样是原值
+    raw = "\x0c" + json.dumps(LOCAL) + "\x0c"
+    got, _ = _read(raw)
+    assert (got.found, got.values, got.excerpt) == (True, None, raw)
+
+
 def test_other_aws_errors_are_a_read_failure_naming_the_parameter_and_region():
     with pytest.raises(dv.DataVersionsReadError) as caught:
         _read(error=_client_error("AccessDeniedException", "not authorized"))
@@ -123,6 +130,21 @@ def test_other_aws_errors_are_a_read_failure_naming_the_parameter_and_region():
 def test_errors_that_are_not_from_aws_propagate():
     with pytest.raises(RuntimeError, match="缺陷"):
         _read(error=RuntimeError("读端自身的缺陷"))
+
+
+def _not_from_aws_with_a_not_found_code() -> RuntimeError:
+    """不是 botocore 的异常，却带着与 `ClientError` 同样形态的 `response`，错误码是 ParameterNotFound。"""
+    error = RuntimeError("wrapper failed")
+    error.response = {"Error": {"Code": "ParameterNotFound"}}
+    return error
+
+
+def test_errors_not_from_aws_propagate_even_when_they_carry_a_not_found_code():
+    # 先按异常类型认出 AWS 错误，再看错误码：这样的异常不当作没有记下，原样抛出的是同一个异常对象
+    error = _not_from_aws_with_a_not_found_code()
+    with pytest.raises(RuntimeError) as caught:
+        _read(error=error)
+    assert caught.value is error
 
 
 def test_both_readers_build_the_client_with_the_given_region_and_profile(monkeypatch):
@@ -242,6 +264,13 @@ def test_release_not_recorded_and_read_failure_are_two_results_and_do_not_raise(
 def test_release_errors_that_are_not_from_aws_propagate():
     with pytest.raises(RuntimeError):
         dv.read_backend_release(prefix="gherkai-", region="us-east-1", ssm=_Ssm(errors={STAMP_PATH: RuntimeError("缺陷")}))
+
+
+def test_release_errors_not_from_aws_propagate_even_when_they_carry_a_not_found_code():
+    error = _not_from_aws_with_a_not_found_code()
+    with pytest.raises(RuntimeError) as caught:
+        dv.read_backend_release(prefix="gherkai-", region="us-east-1", ssm=_Ssm(errors={STAMP_PATH: error}))
+    assert caught.value is error
 
 
 # ---- 说明 ----

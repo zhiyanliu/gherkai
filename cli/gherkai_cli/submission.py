@@ -243,7 +243,8 @@ def cloud_app_locations(args, target, prepared: "Prepared", jobs) -> "list | int
 
 def cloud_device_requests(args, target, prepared: "Prepared", jobs) -> "list | int":
     """云端后端的设备请求：项目 ARN 读部署写下的 SSM 参数（ADR 0051 决策 10、0048 决策 3），参数不在即「部署未启用设备支持」以退出码 2
-    结束；选项、环境变量与配置文件给的项目 ARN 在云端不生效、只提示一句（ADR 0053 决策 3）。**调用位置在数据版本比对与资源 preflight
+    结束，读到的值不是合法的项目 ARN（`compose.check_device_farm_project`）同样以退出码 2 结束、点名参数路径；选项、环境变量与配置文件
+    给的项目 ARN 在云端不生效、只提示一句（ADR 0053 决策 3）。**调用位置在数据版本比对与资源 preflight
     之后**（读 SSM 是云端读，数据版本比对先行；参数落在已授的 /{prefix}backend/* 内），之后由调用方做写前校验。没有设备 scope 时原样返回。"""
     selections = prepared.device_selections
     if not selections:
@@ -266,6 +267,13 @@ def cloud_device_requests(args, target, prepared: "Prepared", jobs) -> "list | i
     if arn is None:
         progress("部署未启用设备支持：这个后端部署时没有建立 Device Farm 项目（部署版本早于本功能，或部署方没有 Device Farm 权限）。"
                   "请部署方用有 Device Farm 权限的凭证重新执行 gherkai deploy，再提交设备 scope。")
+        return 2
+    # 读到的原值整串核，与 doctor、部署命令同一处校验（`compose.check_device_farm_project`）：不合即拒绝，不写进设备请求
+    try:
+        compose.check_device_farm_project(target.prefix, arn)
+    except compose.DeviceFarmProjectInvalid as e:
+        progress(f"{e}\n这个参数由 gherkai deploy 写入，通常是被手工改过。请部署方重新运行 gherkai deploy，"
+                  "照它给出的办法把参数改回，再提交设备 scope。")
         return 2
     return fill_device_requests(args, jobs, selections, arn)
 

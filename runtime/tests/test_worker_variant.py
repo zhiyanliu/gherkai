@@ -479,6 +479,21 @@ def test_malformed_ssm_record_is_named(aws):
     assert "worker-variant/novaact/base" in str(e.value)
 
 
+@pytest.mark.parametrize("key", ["revision_arn", "digest"])
+@pytest.mark.parametrize("value", [["x"], {"a": 1}, 5, True, None, ""], ids=lambda v: type(v).__name__ + (repr(v) if v == "" else ""))
+def test_record_whose_revision_arn_or_digest_is_not_a_string_is_named(aws, key, value):
+    """记录里的 `revision_arn` 或 `digest` 不是非空字符串（数组、对象、数字、布尔、null、空串）→ 点名这条记录的那一句，不把这个值
+    交给 ECS 或 ECR 的请求（那会在请求的参数校验处失败、不点名记录）。"""
+    recs = _seed(aws, variant="base")
+    rec = dict(recs["novaact"], **{key: value})
+    path = names.ssm_path(_PREFIX, names.worker_variant_key("novaact", "base"))
+    aws["ssm"].put_parameter(Name=path, Value=json.dumps(rec), Type="String", Overwrite=True)
+    with pytest.raises(compose.WorkerVariantError) as e:
+        _resolve(aws, variant="base")
+    assert str(e.value) == f"SSM 参数 {path!r} 的记录缺 revision_arn/digest——重推该 variant 可覆盖修复。"
+    assert e.value.engine == "novaact"
+
+
 class _NoReads:
     """一读即失败的句柄：非法 variant 名要在读任何 AWS 之前拦下。"""
 
@@ -503,12 +518,42 @@ def test_invalid_default_pointer_is_rejected_by_the_shared_check(aws):
         _resolve(aws)
 
 
-def test_read_worker_default_missing_is_none(aws):
-    """默认指针缺失 → None（不抛）：调用方各自决定怎么报（解析函数抛带指引的错、日志只是点名）。"""
-    assert compose.read_worker_default(prefix=_PREFIX, ssm=aws["ssm"]) is None
+@pytest.mark.parametrize("value", ["login\n", " login ", "   "])
+def test_default_pointer_is_validated_as_read_without_stripping(aws, value):
+    """默认指针读到的原值整串交给同一处校验：`login` 已登记有效镜像，带首尾空白或只含空白的指针仍抛 ValueError，不解析成
+    `login`（只含空白的也不当作指针缺失）。"""
+    _seed(aws, variant="login")
     aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.WORKER_DEFAULT_KEY),
-                             Value="  login  ", Type="String", Overwrite=True)
-    assert compose.read_worker_default(prefix=_PREFIX, ssm=aws["ssm"]) == "login"  # strip
+                             Value=value, Type="String", Overwrite=True)
+    with pytest.raises(ValueError, match="variant 名不合法"):
+        _resolve(aws)
+
+
+def test_explicit_invalid_variant_is_rejected_before_any_client_is_built(monkeypatch):
+    """显式给的非法名是不读 AWS 的入参校验：没有注入句柄时，在建任何 AWS client 之前拒绝（不先报 profile 或区域的问题）。"""
+    built: list[str] = []
+
+    def no_client(kind):
+        def make(*, region, profile):
+            built.append(kind)
+            raise AssertionError(f"非法 variant 名不该走到建 {kind} client")
+        return make
+
+    for kind in ("ssm", "ecs", "ecr"):
+        monkeypatch.setattr(compose, f"_make_{kind}_client", no_client(kind))
+    with pytest.raises(ValueError, match="variant 名不合法"):
+        compose.resolve_worker_variant(prefix=_PREFIX, variant="bad/name", engines=["novaact"])
+    assert built == []
+
+
+def test_read_worker_default_missing_is_none_and_a_value_is_returned_as_read(aws):
+    """默认指针缺失 → None（不抛）：调用方各自决定怎么报（解析函数抛带指引的错、日志只是点名）。读到的值原样返回、不去空白，
+    只有参数不存在才是缺失。"""
+    assert compose.read_worker_default(prefix=_PREFIX, ssm=aws["ssm"]) is None
+    for value in ("  login  ", "   "):
+        aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.WORKER_DEFAULT_KEY),
+                                 Value=value, Type="String", Overwrite=True)
+        assert compose.read_worker_default(prefix=_PREFIX, ssm=aws["ssm"]) == value
 
 
 # ---- build_fargate_engines：映射外的引擎装空占位项、一用即抛（不 KeyError、不回落 family）----

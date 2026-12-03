@@ -665,6 +665,45 @@ def test_cloud_submit_reads_project_arn_from_ssm_after_preflight_and_rejects_whe
     assert len(made["ddb_tables"]) == tables_before   # 没落库
 
 
+@pytest.mark.parametrize("value", [PROJECT_ARN + "\n", f" {PROJECT_ARN} ", "   "])
+def test_cloud_submit_rejects_a_project_parameter_that_is_not_a_valid_arn(tmp_path, monkeypatch, capsys, value):
+    """部署写下的项目参数读到的原值整串核（`compose.check_device_farm_project`，与 doctor、部署命令同一个校验）：带首尾空白或只含
+    空白的值以退出码 2 结束，说明的第一句与部署命令拒绝它时相同、点名参数路径，并请部署方重新运行 gherkai deploy；不写进设备请求、
+    不落库、不往桶里写：scope 带着安装包，安装包也没有上传（核对在上传安装包之前）。读经生产代码，只把 SSM 换成按路径给值的替身。"""
+    from botocore.exceptions import ClientError
+    from gherkai_runtime import names as _names
+    from test_backend_cloud import _patch_cloud_handles
+
+    monkeypatch.chdir(tmp_path)
+    _android_env(monkeypatch)
+    monkeypatch.delenv("GHERKAI_APP_BUCKET", raising=False)
+    _app_project(tmp_path, app_bucket=None)
+    record: list = []
+    _, made, _ = _patch_cloud_handles(monkeypatch, record)
+    s3 = _UploadS3()   # 安装包上传与定义对象的写入都经它
+    monkeypatch.setattr(compose, "_make_s3_client", lambda *, region, profile: s3)
+    path = _names.ssm_path("p-", _names.DEVICE_FARM_PROJECT_KEY)
+    reads: list[str] = []
+
+    class _Ssm:
+        def get_parameter(self, Name):
+            reads.append(Name)
+            if Name == path:
+                return {"Parameter": {"Name": Name, "Value": value}}
+            raise ClientError({"Error": {"Code": "ParameterNotFound", "Message": Name}}, "GetParameter")
+
+    monkeypatch.setattr(compose, "_make_ssm_client", lambda *, region, profile: _Ssm())
+    feat = _feature(tmp_path, "@device:android @app:wiki\nFeature: F\n  Scenario: a\n    When \"做事\"\n")
+    assert m.main(["submit", str(feat), "--backend", "cloud", "--region", "us-east-1", "--prefix", "p-"]) == 2
+    err = capsys.readouterr().err
+    with pytest.raises(compose.DeviceFarmProjectInvalid) as fact:
+        compose.check_device_farm_project("p-", value)
+    assert f"{fact.value}\n" in err and path in err and repr(value) in err
+    assert "请部署方重新运行 gherkai deploy" in err
+    assert reads == [path]
+    assert made["ddb_tables"] == [] and s3.puts == [] and s3.uploads == []   # 没落库，也没往桶里写、没上传安装包
+
+
 def test_cloud_submit_only_notes_a_malformed_local_project_arn(tmp_path, monkeypatch, capsys):
     """本机给的项目 ARN 在云端只提示、不拦截（ADR 0053 决策 3）：形态不对也不在云端核对、不以退出码 2 结束。"""
     from test_backend_cloud import _patch_cloud_handles

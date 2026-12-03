@@ -130,14 +130,17 @@ def _error_code(exc: Exception) -> str | None:
 # ---------------------------------------------------------------------------
 
 def _read_ssm(ssm, path: str) -> str | None:
-    """读一个参数；`ParameterNotFound` → None（缺失是正常分叉，由调用点给专属提示）。"""
+    """读一个参数 → 读到的原值；`ParameterNotFound` → None（缺失是正常分叉，由调用点给专属提示）。
+
+    值不去空白，也不把任何读到的值当作参数不存在：只有 `ParameterNotFound` 是不存在，读到什么由调用点按什么判（同提交侧读后端
+    参数的 `gherkai_runtime.compose._ssm_get`）。"""
     try:
         resp = ssm.get_parameter(Name=path)
     except Exception as exc:
         if _error_code(exc) == "ParameterNotFound":
             return None
         raise
-    return (resp["Parameter"]["Value"] or "").strip() or None
+    return resp["Parameter"]["Value"]
 
 
 def _put_ssm(ssm, path: str, value: str) -> None:
@@ -175,7 +178,10 @@ def _parse_mapping(engine: str, variant: str, raw: str) -> ImageMapping | None:
     """JSON → `ImageMapping`；读不懂/缺键 → None（**不抛**：一条坏参数不该让 list-workers 或清理 pass 全瘫）。
 
     参数路径末段不是合法的 variant 名（不是推送写下的，如手工建的参数）同样读不懂：列出方与推送方经同一处校验
-    （`names.validate_variant`），列不出、也不改写它。"""
+    （`names.validate_variant`），列不出、也不改写它。`revision_arn` 与 `digest` 缺失、为空或不是字符串（数组、对象、数字、
+    布尔、null）都是读不懂：前者要进 ECS 请求，后者拼进镜像引用与血缘 tag；判据与提交时读记录同一条
+    （`compose._read_worker_variant_record`）。`template_arn` 只与当前模板比较、不进任何请求，缺失或为空才算读不懂：别的值
+    与当前模板不相等，重派生与推送照常按当前模板重新注册并改写记录。列出与重派生跳过读不懂的记录，推送按映射缺失处理。"""
     try:
         names.validate_variant(variant)
         data = json.loads(raw)
@@ -183,8 +189,9 @@ def _parse_mapping(engine: str, variant: str, raw: str) -> ImageMapping | None:
         return None
     if not isinstance(data, dict):
         return None
-    missing = [k for k in ("template_arn", "revision_arn", "digest") if not data.get(k)]
-    if missing:
+    if not data.get("template_arn"):
+        return None
+    if not all(isinstance(data.get(k), str) and data[k] for k in ("revision_arn", "digest")):
         return None
     return ImageMapping(
         engine=engine, variant=variant,
@@ -200,10 +207,13 @@ def read_mapping(ssm, *, prefix: str, engine: str, variant: str) -> ImageMapping
 
 
 def _iter_variant_params(ssm, prefix: str):
-    """枚举 `worker-variant/*` 全部参数（**所有引擎、所有 variant**）→ `(engine, variant, value)`。
+    """枚举 `worker-variant/` 根下的全部参数（**所有引擎、所有 variant，不论路径形态**）→ `(相对于根的键, value)`，
+    键形如 `<engine>/<variant>`。
 
     `GetParametersByPath(Recursive=True)` 单页最多 10 条、**必须翻页**（ADR 0038「SSM 参数与命名真源」末句）；
     漏翻页的后果是清理 pass 把翻到第二页的 variant 判成孤儿、静默删掉别人在用的 revision。
+    这里不按路径形态筛：清理对账要看根下的每一个参数（`_referenced_arns`），列出与重派生只取路径合（引擎，variant）形态的
+    （`engine_mappings`），两者使用同一次枚举的结果。
     """
     root = names.ssm_path(prefix, names.WORKER_VARIANT_ROOT_KEY)
     token = None
@@ -213,10 +223,7 @@ def _iter_variant_params(ssm, prefix: str):
             kwargs["NextToken"] = token
         resp = ssm.get_parameters_by_path(**kwargs)
         for param in resp.get("Parameters") or []:
-            rest = param["Name"][len(root):].strip("/")     # `<engine>/<variant>`
-            engine, _, variant = rest.partition("/")
-            if engine and variant:
-                yield engine, variant, param.get("Value") or ""
+            yield param["Name"][len(root):].strip("/"), param.get("Value") or ""
         token = resp.get("NextToken")
         if not token:
             return
@@ -225,12 +232,15 @@ def _iter_variant_params(ssm, prefix: str):
 def engine_mappings(params, *, engine: str) -> list[ImageMapping]:
     """某引擎的全部对应关系记录（按 variant 名排序；读不懂的按 `_parse_mapping` 的口径丢掉、不抛）。
 
-    **吃一次枚举好的 `(engine, variant, value)` 序列**（`list(_iter_variant_params(ssm, prefix))`）、自己不枚举：枚举与
-    筛选分开，是为让**一次** `_iter_variant_params`（要翻页、且跨全部引擎）喂多个引擎的筛选——逐引擎各走一遍全量枚举会
-    把 `GetParametersByPath` 的翻页次数乘上引擎数。
+    **接收一次枚举好的 `(键, value)` 序列**（`list(_iter_variant_params(ssm, prefix))`）、自己不枚举：枚举与
+    筛选分开，是为让**一次** `_iter_variant_params`（要翻页、且跨全部引擎）供多个引擎的筛选与清理对账使用——逐引擎各走一遍
+    全量枚举会把 `GetParametersByPath` 的翻页次数乘上引擎数。
+    只取路径合 `<engine>/<variant>` 形态的：少一段时 variant 为空、多一段时 variant 带 `/`，都过不了 `_parse_mapping` 里的
+    variant 名校验。
     """
     out: list[ImageMapping] = []
-    for eng, variant, raw in params:
+    for key, raw in params:
+        eng, _, variant = key.partition("/")
         if eng != engine:
             continue
         mapping = _parse_mapping(eng, variant, raw)
@@ -240,7 +250,8 @@ def engine_mappings(params, *, engine: str) -> list[ImageMapping]:
 
 
 def read_default_variant(ssm, prefix: str) -> str | None:
-    """默认指针（部署级一个；缺失 → None）。"""
+    """默认指针（部署级一个；缺失 → None）。读到的值原样返回、不去空白（`_read_ssm`）：用作 variant 名的一方整串经
+    `names.validate_variant` 核，与提交时解析默认指针同一处校验。"""
     return _read_ssm(ssm, names.ssm_path(prefix, names.WORKER_DEFAULT_KEY))
 
 
@@ -506,9 +517,21 @@ def _live_reference_snapshot(ddb, table: str) -> set[str]:
             return referenced
 
 
+def _referenced_arns(params) -> set[str]:
+    """一次枚举（`_iter_variant_params`）里的全部参数所引用的 revision ARN 集合。
+
+    根下的每一个参数都算，不论路径形态（少一段、多一段、variant 名不合法）与内容读不读得懂：值是 JSON 对象且其中的
+    `revision_arn` 是非空字符串（`_mapped_arn`），它所指的 revision 就算被引用（ADR 0038「SSM 参数与命名真源」节「对应关系记录的读写」段：这条记录仍指着
+    那个 revision，宁滞留不早删）。清理 pass 的两次读（`_mapped_arns`）与 list-workers 的待清理条目用的都是这一份算法，
+    同一个 revision 不会在清理里算被引用、在列出里标成孤儿。
+    """
+    return {a for _key, raw in params for a in _mapped_arn(raw)}
+
+
 def _mapped_arns(ssm, prefix: str) -> set[str]:
-    """全部引擎的全部对应关系记录（`worker-variant/*`）所引用的 revision ARN 集合（枚举失败原样抛出）。"""
-    return {a for _e, _v, raw in _iter_variant_params(ssm, prefix) for a in _mapped_arn(raw)}
+    """清理 pass 读映射的一步：枚举一次 `worker-variant/` 根下的全部参数，取它们引用的 revision ARN（`_referenced_arns`）。
+    第一次读与注销之前的重读都经这里；枚举失败原样抛出。"""
+    return _referenced_arns(_iter_variant_params(ssm, prefix))
 
 
 def _skip_reclaim_warning(reason: str) -> str:
@@ -698,16 +721,18 @@ def _try_untag(ecs, arn: str) -> None:
 
 
 def _mapped_arn(raw: str):
-    """映射 JSON → 它引用的 revision ARN（读不懂 → 不产出）。
+    """一个参数的值 → 它引用的 revision ARN：值是 JSON 对象且 `revision_arn` 是非空字符串即产出，不看别的键与参数路径；
+    不是 JSON、不是对象，或 `revision_arn` 缺失、为空、不是字符串（数组、对象、数字、布尔、null）→ 不产出。
 
-    **读不懂时产出空** 有安全含义：那条映射保护不了它的 revision，于是该 revision 会被判成孤儿。可接受——
-    映射由本模块写、格式坏掉说明有人手改过 SSM；而静默期 + 运行中 run 引用检查仍然拦着。
+    **不产出** 有安全含义：那个参数保护不了任何 revision，它原本所指的会被判成孤儿。可接受——
+    映射由本模块写、坏到连字符串形态的 `revision_arn` 都取不出说明有人手改过 SSM；而静默期 + 运行中 run 引用检查仍然拦着。
+    这样的参数也不让清理整趟放弃或让 list-workers 失败：引用集合只收字符串（`_referenced_arns`）。
     """
     try:
         data = json.loads(raw)
     except ValueError:
         return
-    if isinstance(data, dict) and data.get("revision_arn"):
+    if isinstance(data, dict) and isinstance(data.get("revision_arn"), str) and data["revision_arn"]:
         yield data["revision_arn"]
 
 
@@ -787,15 +812,33 @@ def _tag_digest(ecr, repo: str, tag: str) -> str | None:
 
 
 def _template_arn(aws: Aws, *, prefix: str, engine: str) -> str:
-    """读该引擎的模板 revision ARN（缺 → 让人先 `gherkai deploy`：它由 **stack 资源**写、随 cdk 事务）。"""
+    """读该引擎的模板 revision ARN（缺 → 让人先 `gherkai deploy`：它由 **stack 资源**写、随 cdk 事务）。
+
+    读到的原值（`_read_ssm` 不去空白）整串核：须是这个引擎 family（`names.task_def_name`）的任务定义 revision ARN，形态判断与
+    提交侧描述 revision 时同一处（`compose._task_def_family_of`）；不是即抛 `WorkerCommandError`。push-worker 与基础镜像同步
+    （`_push_one`）、重派生（`rederive_variants`）都经这里取模板，且在 inspect、推送与任何 ECR、ECS 调用之前取：同一个值在这几条
+    路径上判定相同；形态不合的值（不是这个引擎 family 的 revision ARN）不会等到推送之后才在描述模板时失败（那时 ECR 里的 tag 已
+    指向新镜像，对应关系记录却没有写），也不会被原样记进对应关系记录的 `template_arn`。这里只核形态、不调用 ECS（ADR 0038
+    「push-worker 流程」步 2：推送之前的远程调用只有 SSM 点读与取仓库地址）：形态合格而所指的 revision 已不存在，或区域、账号
+    不是本后端的值，仍要到推送之后描述模板时才失败。"""
+    from gherkai_runtime import compose
+
     path = names.ssm_worker_template_path(prefix, engine)  # 与 stack 的写侧同一个 helper，不重拼
     arn = _read_ssm(aws.ssm, path)
-    if not arn:
+    if arn is None:
         raise WorkerCommandError(
             f"读不到 {engine} 的 worker task-def 模板（SSM {path}）："
             f"这个参数由 stack 随 `gherkai deploy` 的 cdk 事务写入。\n"
             f"出路：先运行 `gherkai deploy --prefix {prefix} …`（本 prefix 的后端可能还没部署，"
             f"或上次部署用的 CLI 版本还没有 worker 镜像机制）。"
+        )
+    family = names.task_def_name(prefix, engine)
+    if compose._task_def_family_of(arn) != family:
+        raise WorkerCommandError(
+            f"{engine} 的 worker task-def 模板参数（SSM {path}）读到的值不是这个引擎的 worker 模板：{arn!r}，"
+            f"应是 family {family} 的 task-def revision ARN（形如 arn:aws:ecs:<区域>:<账号>:task-definition/{family}:<编号>）。\n"
+            f"这个参数由 stack 随 `gherkai deploy` 的 cdk 事务写入，通常是被手工改过。"
+            f"出路：把它改回 stack 写入的那个 revision ARN 之后重新执行。"
         )
     return arn
 
@@ -904,7 +947,9 @@ def push_worker(image: str, *, engine: str, variant: str, set_default: bool = Fa
 
     八步见 ADR 0038「push-worker 流程」。**一次一个引擎**（两引擎镜像本就分别 build，被拒方案「一次收两个引擎」）。
     `clock` 是时钟函数（缺省本机时钟）：推送时间与退休时刻在用到的那一刻现读，不用命令开始时的时刻。
+    `cli_version` 为 None 时与前端取不到发行版本时交来的值同样处理（`_cli_release`）。
     """
+    cli_version = _cli_release(cli_version)
     # variant 名是不读 AWS 的入参校验，排在建 client、读后端与容器引擎探活之前（ADR 0037 决策 7「次序」，ADR 0038
     # 「push-worker 流程」步 1 的解析目标）：名字本身不合法时，不先把部署方引去升级后端、修凭证或装容器引擎
     try:
@@ -935,7 +980,7 @@ def push_worker(image: str, *, engine: str, variant: str, set_default: bool = Fa
         return EXIT_PRECONDITION
 
     try:
-        result = _push_one(image, engine=engine, variant=variant, prefix=prefix, version=str(cli_version),
+        result = _push_one(image, engine=engine, variant=variant, prefix=prefix, version=cli_version,
                            container=container, aws=aws, clock=clock, out=out)
         if set_default:
             _set_default(aws, prefix=prefix, variant=variant, engine=engine, out=out)
@@ -958,7 +1003,7 @@ def push_worker(image: str, *, engine: str, variant: str, set_default: bool = Fa
     return EXIT_OK
 
 
-def _interface_gate(*, prefix: str, cli_version: str | None, ssm, out):
+def _interface_gate(*, prefix: str, cli_version: str, ssm, out):
     """push-worker 与 list-workers 开头的第一项 AWS 读：读一次后端记下的数据版本，比云端后端接口版本（ADR 0037 决策 7「各入口比什么」
     表首行）。比得上时返回这一次的比较结果（push-worker 用同一次读数接着比协议版本）；否则给一句说明、返回退出码 2。
 
@@ -981,10 +1026,17 @@ def _backend_release(prefix: str, ssm) -> "data_versions.BackendRelease":
     return data_versions.read_backend_release(prefix=prefix, region=ssm.meta.region_name, ssm=ssm)
 
 
-def _shown_release(cli_version: str | None) -> str | None:
-    """说明里命令行工具一侧的发行版本：前端取不到时交来的是 `names.UNKNOWN_RELEASE_VERSION`（`cli.Provider._cli_version`），
-    与 None 同样按取不到处理，说明里写「未知」（ADR 0037 决策 6「版本戳」）。"""
-    return None if cli_version in (None, names.UNKNOWN_RELEASE_VERSION) else cli_version
+def _cli_release(cli_version: str | None) -> str:
+    """`push_worker` 与 `list_workers` 开头的一步：命令行工具自己的发行版本归成一个值。前端取不到时交来的是
+    `names.UNKNOWN_RELEASE_VERSION`（`cli.Provider._cli_version`）；直接调用时给的 None 与空串同样归成它，之后血缘 tag
+    `gherkai:version` 与输出用的都是归好的值。"""
+    return cli_version or names.UNKNOWN_RELEASE_VERSION
+
+
+def _shown_release(cli_version: str) -> str | None:
+    """说明里命令行工具一侧的发行版本（收 `_cli_release` 归好的值）：`names.UNKNOWN_RELEASE_VERSION` 按取不到处理，给 None，
+    说明里写「未知」（ADR 0037 决策 6「版本戳」）。"""
+    return None if cli_version == names.UNKNOWN_RELEASE_VERSION else cli_version
 
 
 def _set_default(aws: Aws, *, prefix: str, variant: str, engine: str, out) -> None:
@@ -1049,9 +1101,18 @@ def sync_base(*, prefix: str, engines, version: str, container, aws: Aws, clock,
 
 def init_default_pointer(*, prefix: str, aws: Aws, out) -> str:
     """第 3 步：默认指针缺失 → `base`；**已存在则不动**（ADR 0038「默认指针不自动重置」——它记的是团队意图，
-    升级时重置回 base 会抹掉它，被拒方案有专条）。"""
+    升级时重置回 base 会抹掉它，被拒方案有专条）。缺失只指参数不存在：读到的任何值都算已存在（`read_default_variant` 不去空白）。
+    已存在的值整串经 `names.validate_variant` 核（与提交时解析默认指针、list-workers 表头同一处校验）：不合法时照样不改写，
+    说明写明它不能用作 variant 名与重设的命令，不称它为 variant。"""
     current = read_default_variant(aws.ssm, prefix)
-    if current:
+    if current is not None:
+        try:
+            names.validate_variant(current)
+        except ValueError as exc:
+            out(f"警告：默认 worker 镜像 variant 指针（SSM {names.ssm_path(prefix, names.WORKER_DEFAULT_KEY)}）读到的值"
+                f"不能用作 variant 名。{exc}\n     部署不改动已有的默认设置，这个值照原样保留。要重设，用 gherkai deploy "
+                f"push-worker <镜像> --engine <e> --variant <名> --set-default。")
+            return current
         out(f"已保留默认 worker 镜像 variant `{current}`（部署不改动已有的默认设置）")
         return current
     _put_ssm(aws.ssm, names.ssm_path(prefix, names.WORKER_DEFAULT_KEY), BASE_VARIANT)
@@ -1177,7 +1238,9 @@ def list_workers(*, prefix: str, cli_version: str | None, engines=None, region=N
 
     列出的是每个引擎的全部对应关系记录，不按发行版本筛（ADR 0038「命令族」节 list-workers 条）；读不懂的记录不列。
     开头比云端后端接口版本（`_interface_gate`），不比命令行工具自己的协议版本（ADR 0037 决策 7「各入口比什么」）。
+    `cli_version` 为 None 时与前端取不到发行版本时交来的值同样处理（`_cli_release`）。
     """
+    cli_version = _cli_release(cli_version)
     engines = tuple(engines or names.ENGINES)
     err = err or (lambda *a: print(*a, file=sys.stderr))
     # diag 在建句柄**之前**定好：连不上 AWS 的诊断与数据版本比不上的说明同属诊断面，--json 下同样不能污染那个 JSON 文档
@@ -1189,13 +1252,13 @@ def list_workers(*, prefix: str, cli_version: str | None, engines=None, region=N
     compared = _interface_gate(prefix=prefix, cli_version=cli_version, ssm=aws.ssm, out=diag)
     if isinstance(compared, int):
         return compared
-    version = str(cli_version)
+    version = cli_version
     try:
         default = read_default_variant(aws.ssm, prefix)
-        # 全部对应关系记录只枚举一次（GetParametersByPath 每页 10 条要翻页）：孤儿对账用的 `mapped` 与
-        # 各引擎的筛选共用这一份物化结果——同 cleanup_pass 的做法（枚举一次、逐引擎对账）
+        # `worker-variant/` 根下的全部参数只枚举一次（GetParametersByPath 每页 10 条要翻页）：孤儿对账用的 `mapped` 与
+        # 各引擎的筛选共用这一份物化结果；`mapped` 与清理 pass 经同一个函数算出（`_referenced_arns`），不按路径形态筛
         params = list(_iter_variant_params(aws.ssm, prefix))
-        mapped = {a for _e, _v, raw in params for a in _mapped_arn(raw)}
+        mapped = _referenced_arns(params)
         doc: dict = {"prefix": prefix, "version": version, "default_variant": default, "engines": {}}
         for engine in engines:
             family = names.task_def_name(prefix, engine)
@@ -1212,8 +1275,7 @@ def list_workers(*, prefix: str, cli_version: str | None, engines=None, region=N
     if as_json:  # 机读形态（ADR 0041 决策三）：同一份 doc、不另拼
         out(json.dumps(doc, ensure_ascii=False, indent=2))
         return EXIT_OK
-    out(f"prefix {prefix}    版本 {version}    默认 variant {default or '（未初始化——运行一次 gherkai deploy）'}"
-        + ("（表中以 * 标出）" if default else ""))
+    out(f"prefix {prefix}    版本 {version}    默认 variant {_default_variant_text(default)}")
     for engine, info in doc["engines"].items():
         out(f"\n== {engine}（family {info['family']}，ECR repo {info['ecr_repo']}）==")
         variants = info["variants"]
@@ -1237,8 +1299,9 @@ def list_workers(*, prefix: str, cli_version: str | None, engines=None, region=N
 
 def _pending_cleanup(aws: Aws, *, family: str, mapped: set) -> list[dict]:
     """待清理条目：带血缘 tags、不在任何对应关系记录里的 ACTIVE revision，判据与清理 pass 的候选判据是同一份
-    （`mapped` 是全部对应关系记录引用的 revision ARN 集合，调用方算一次）。列出来才可解释「为什么 family 里 revision
-    比 variant 多」。机读行 {revision_arn, reason: retired|orphan, variant, retired_at, registered_at}；文本渲染在 list_workers。
+    （`mapped` 是 `worker-variant/` 根下全部参数引用的 revision ARN 集合，调用方经 `_referenced_arns` 算一次）。
+    列出来才可解释「为什么 family 里 revision 比 variant 多」。
+    机读行 {revision_arn, reason: retired|orphan, variant, retired_at, registered_at}；文本渲染在 list_workers。
 
     `reason` 是 retired / orphan 闭集（ADR 0038「命令族」节 list-workers 条）：带 `gherkai:retired-at` 的为 retired，
     `retired_at` 即静默期的起点，替换映射时打上的与清理 pass 补打的不区分；还没有这个 tag 的为 orphan（`retired_at`
@@ -1255,6 +1318,18 @@ def _pending_cleanup(aws: Aws, *, family: str, mapped: set) -> list[dict]:
                       "variant": rev.tags.get(names.TAG_VARIANT, "?"), "retired_at": retired_at,
                       "registered_at": reg})
     return items
+
+
+def _default_variant_text(default: str | None) -> str:
+    """list-workers 表头里的默认 variant。读到的值整串经 `names.validate_variant` 核（与提交时解析默认指针同一处校验）：
+    不合法的值带引号原样写出、说明不是合法的 variant 名，表里也没有以 * 标出的行（标出按名字逐字相等）。"""
+    if default is None:
+        return "（未初始化——运行一次 gherkai deploy）"
+    try:
+        names.validate_variant(default)
+    except ValueError:
+        return f"{default!r}（不是合法的 variant 名）"
+    return f"{default}（表中以 * 标出）"
 
 
 def _pushed_at_human(iso: str | None) -> str:
