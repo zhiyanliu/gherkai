@@ -1326,9 +1326,9 @@
     "semantic_hash": "b0a2b5dd030bc0c16720a0326bb04f58"
   },
   "docs/adr/0041-agent-facing-cli-affordances.md": {
-    "mtime": 1796412582.15034,
-    "seen": 1796412590.1102028,
-    "ast_hash": "ac743e5a19174309b3d8b1aafaaea238",
+    "mtime": 1796413240.9392126,
+    "seen": 1796413920.174916,
+    "ast_hash": "4c108ef3e360257906d6e3f718df80e4",
     "semantic_hash": ""
   },
   "cli/tests/test_cli_json_contract.py": {
@@ -3342,9 +3342,9 @@
     "semantic_hash": ""
   },
   "cli/tests/test_copyable_deploy_commands.py": {
-    "mtime": 1796412582.1071,
-    "seen": 1796412590.1099699,
-    "ast_hash": "e1198c7f62591c27e91e18f4a9e90bf2",
+    "mtime": 1796413240.9385176,
+    "seen": 1796413920.174685,
+    "ast_hash": "ac316a02887c2beeb3da67129f34fbe1",
     "semantic_hash": ""
   },
   ".github/scripts/worker_labels.py": {
