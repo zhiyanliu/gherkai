@@ -251,7 +251,9 @@ class RunPersistence:
         1. 本进程的终态写已使 run 成为终态：不再写，直接到第 4 步。
         2. 已发现 run 被别处结束（停手信号成立）：不写、不生成报告，为说明读回一次完整的运行态，抛 `RunAlreadyEnded`（带读回的
            运行态）。这次读回失败或读不到运行态时仍抛 `RunAlreadyEnded`（`recorded` 为 None，读回失败时那个异常作为它的起因）：run
-           已被别处结束这个结论不靠读回，调用方照同一个出口结束。
+           已被别处结束这个结论不靠读回，调用方照同一个出口结束。读回失败时再按 run 级状态读一次
+           （`RunStore.load_run_state_unless_finished`），读到已结束即带上那个终态（记录的其余部分解析不了时说明里仍给得出状态）；
+           这一次读到运行态不存在、未结束或读不出，或读取本身失败时不带状态，它的失败不外抛。
         3. 否则仍有未结束的 job：以 execution.stopped_by 这条来路做结束写（说明取 `RUN_ENDINGS` 里那一行，结束时刻经注入的墙钟取）。
            来路为空、或为「已发现 run 被别处结束」而停手信号没有成立，执行事实不自洽，抛 ValueError（`run_status.ending_of_stop`，
            与没有记录时同一处检查）。结束写没有写成时先判断 run 是否已结束（`RunStore.load_run_state_unless_finished`，只看 run 级
@@ -314,12 +316,26 @@ class RunPersistence:
     def _raise_already_ended(self, *, status: Status | None = None) -> NoReturn:
         """run 已被别处结束（调用方持锁，停手信号已成立）：为说明读回一次完整的运行态，抛 `RunAlreadyEnded`。读回只供调用方说明记录
         里的状态与 run 级原因，不参与判断：读回失败或读不到运行态时照样抛出（`recorded` 为 None，读回失败时那个异常作为起因）。status
-        是调用方判断 run 已结束时读到的 run 级状态（见 finalize 第 3 步），没有读回完整的运行态时说明里仍给得出它。"""
+        是调用方判断 run 已结束时读到的 run 级状态（见 finalize 第 3 步）；调用方没有给出时（finalize 第 2 步），读回失败之后再按 run 级
+        状态读一次（`_ended_status_for_notice`）。两种来源都使说明在没有读回完整的运行态时仍给得出记录的状态：记录的其余部分解析不了
+        而 run 级状态读得出时，读得出的只有它。"""
         try:
             recorded = self._run_store.load_run_state(self._run_id)
         except Exception as e:
+            if status is None:
+                status = self._ended_status_for_notice()
             raise RunAlreadyEnded(self._run_id, None, status=status) from e
         raise RunAlreadyEnded(self._run_id, recorded, status=status)
+
+    def _ended_status_for_notice(self) -> Status | None:
+        """完整读回失败之后为说明再读一次 run 级状态（`RunStore.load_run_state_unless_finished`，只看 run 级状态）：读到已结束时返回那个
+        终态；运行态不存在、未结束或读不出时为 None。这次读只供说明，读取本身失败同样为 None、不外抛：出口仍是 `RunAlreadyEnded`，起因
+        仍是完整读回的那个异常，run 已被别处结束这个结论不靠这次读。"""
+        try:
+            read = self._run_store.load_run_state_unless_finished(self._run_id)
+        except Exception:
+            return None
+        return read.status if read is not None and read.finished else None
 
 
 def result_without_record(execution: Execution, *, ended_at: str) -> RunResult:

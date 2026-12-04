@@ -1840,8 +1840,9 @@ def _end_interrupted_before_start(persistence: RunPersistence, run_meta: RunMeta
 
     只记标志的中断处理器这时仍装着，这一步期间再收到的中断只记下、不打断它。说这个 run 已因中断记为已结束的那一句只在 finalize 正常
     返回（结束写已经写成）之后给；结束写本身失败时说明这个 run 停在未结束、给出把它记为已结束的命令（`_end_before_start_failed`），结束写
-    写成之后读回记录失败时按运行期落库失败的说明结束（`_store_failure_notice`），记录已被别处结束时照「已被别处结束」的说明结束。退出码
-    都是调用方按信号取的 exit_code。标准输出不输出（没有开始执行，没有汇总）。"""
+    写成之后读回记录失败时按运行期落库失败的说明结束（`_store_failure_notice`），记录已被别处结束时照「已被别处结束」的说明结束，读到
+    未结束而解析不了的运行态时与执行期间同一句（`_unreadable_state_stop_notice`，是不是这一种同样按记录里的事实判断）。退出码都是调用方
+    按信号取的 exit_code。标准输出不输出（没有开始执行，没有汇总）。"""
     from gherkai_core.schedule import Execution
 
     run_id = run_meta.run_id
@@ -1854,6 +1855,10 @@ def _end_interrupted_before_start(persistence: RunPersistence, run_meta: RunMeta
             _progress(_store_failure_notice(run_id, e, report_dir=report_dir, run_ended=True))
         else:
             _progress(_end_before_start_failed(run_id, e, report_dir=report_dir))
+    except UNREADABLE_RECORD_ERRORS as e:
+        if not _run_state_unreadable(Path(report_dir), run_id):
+            raise
+        _progress(_unreadable_state_stop_notice(run_id, e, report_dir=report_dir, stopped="执行"))
     else:
         _progress(f"已停止：run {run_id} 已因中断记为已结束，没有 job 开始执行；可用 "
                   f"{_status_cmd(run_id, report_dir=report_dir)} 查看。")
@@ -4321,13 +4326,11 @@ def _advance_submitted(inp: "handoff.AdvancerInput", *, report_fd: int, input_fd
             _progress(_advance_store_failure_notice(meta.run_id, e, report_dir=report_root))
             return 1
         except UNREADABLE_RECORD_ERRORS as e:
-            # 推进中读到的运行态解析不了：这样的 run 处置方也不结束（ADR 0054 决策六最后一条），说明取 settle-runs 对它的同一句、不说
-            # 可以记为已结束。是不是这一种按记录里的事实判断（再读一次运行态，run 未结束而解析不了才是），不按异常的类型猜：别的值错误
-            # 原样抛出
+            # 推进中读到的运行态解析不了：是不是这一种按记录里的事实判断（再读一次运行态，run 未结束而解析不了才是），不按异常的类型猜：
+            # 别的值错误原样抛出。判断与说明与前台 run 同一处（`_run_state_unreadable`、`_unreadable_state_stop_notice`）
             if not _run_state_unreadable(report_root, meta.run_id):
                 raise
-            _progress(f"run {meta.run_id} 的运行状态记录读不出，后台推进已停止：{e}。"
-                      f"{render.unreadable_state_remedy(report_root / meta.run_id)}。")
+            _progress(_unreadable_state_stop_notice(meta.run_id, e, report_dir=report_root, stopped="后台推进"))
             return 1
         return 0
     finally:
@@ -4337,12 +4340,22 @@ def _advance_submitted(inp: "handoff.AdvancerInput", *, report_fd: int, input_fd
 
 def _run_state_unreadable(report_root: Path, run_id: str) -> bool:
     """这个 run 的运行态现在是否读不出：run 未结束而读得到的内容解析不了（`RunStore.load_run_state_unless_finished` 的结果，与处置同一
-    判据；run 级状态已是终态的不算读不出，ADR 0054 决策六末条）。读不到或读取本身失败都不算。"""
+    判据；run 级状态已是终态的不算读不出，ADR 0054 决策六末条）。读不到或读取本身失败都不算。前台 `run` 与本机后台推进进程在执行中
+    遇到「读不出」口径之内的异常时都经它判断是不是这一种。"""
     try:
         read = compose.build_local_stores(report_dir=report_root)[0].load_run_state_unless_finished(run_id)
     except OSError:
         return False
     return read is not None and read.unreadable
+
+
+def _unreadable_state_stop_notice(run_id: str, error: BaseException, *, report_dir, stopped: str) -> str:
+    """推进 run 的进程在执行中或收尾时读到未结束而解析不了的运行态、就此停下时的一句（前台 `run` 与本机后台推进进程共用）：发生了
+    什么、原错误、怎么办。这样的 run 处置方也不结束（ADR 0054 决策六末条），怎么办取 settle-runs 对它的同一句
+    （`render.unreadable_state_remedy`），不说可以记为已结束。`stopped` 是停下的那一方：前台为「执行」，后台推进进程为「后台推进」；
+    两处只有这一项不同，陈述的事实与出路相同。"""
+    return (f"run {run_id} 的运行状态记录读不出，{stopped}已停止：{error}。"
+            f"{render.unreadable_state_remedy(Path(report_dir) / run_id)}。")
 
 
 def _advance_store_failure_notice(run_id: str, error: BaseException, *, report_dir) -> str:
@@ -4641,6 +4654,10 @@ def _run_after_tunnel(args, tunneled, *, steps_dir, report_root, times, grace: f
         _progress(_interrupt_prompt(level, grace=grace))
 
     store_failure: OSError | None = None  # 运行期读写本机运行记录的失败（见 _store_failure_notice）
+    # 执行中或收尾时读到的运行态未结束而解析不了（见 _unreadable_state_stop_notice）：是不是这一种按记录里的事实判断，与本机后台推进进程
+    # 同一处（`_run_state_unreadable`：再读一次，run 未结束而解析不了才是）；别的值错误原样抛出。run 已被别处结束、其余部分坏了的不是
+    # 这一种，由收尾的「已被别处结束」出口说明
+    unreadable: Exception | None = None
     execution = None
     try:
         execution = schedule(
@@ -4667,6 +4684,10 @@ def _run_after_tunnel(args, tunneled, *, steps_dir, report_root, times, grace: f
         if persistence is None:  # 没有记录的执行不读写运行记录：这里的 OSError 另有来源，原样抛出
             raise
         store_failure = e
+    except UNREADABLE_RECORD_ERRORS as e:
+        if persistence is None or not _run_state_unreadable(report_root, run_id):
+            raise
+        unreadable = e
     finally:
         if worker_log_fh is not None:
             worker_log_fh.close()  # 任何路径都关（异常/提前 return 也不留句柄）；下面只读它的路径
@@ -4682,7 +4703,7 @@ def _run_after_tunnel(args, tunneled, *, steps_dir, report_root, times, grace: f
     artifacts: dict[str, str] = {}
     ended_elsewhere: RunAlreadyEnded | None = None
     result = None
-    if store_failure is None:
+    if store_failure is None and unreadable is None:
         if persistence:
             try:
                 finalized = persistence.finalize(execution)
@@ -4690,6 +4711,10 @@ def _run_after_tunnel(args, tunneled, *, steps_dir, report_root, times, grace: f
                 ended_elsewhere = e
             except OSError as e:
                 store_failure = e
+            except UNREADABLE_RECORD_ERRORS as e:
+                if not _run_state_unreadable(report_root, run_id):
+                    raise
+                unreadable = e
             else:
                 result = finalized.result
                 artifacts = make_artifacts(run_id, finalized.report_index)  # report_index=None（report 写失败被隔离）时该键省略
@@ -4704,6 +4729,15 @@ def _run_after_tunnel(args, tunneled, *, steps_dir, report_root, times, grace: f
         # 末尾的规则一致。
         _progress(_store_failure_notice(run_id, store_failure, report_dir=report_root,
                                         run_ended=persistence.ended_run))
+        if worker_log_fh is not None:
+            _progress(f"worker 日志: {artifacts['worker_log']}")
+        return interrupt.exit_code(otherwise=1)
+
+    if unreadable is not None:
+        # 运行态未结束而解析不了：执行中的 worker 已被停下（schedule 对落库回调、认领与重试之前的读抛出的任何异常都先停下它们再冒泡），
+        # 这个 run 停在未结束，处置方也不结束它。与运行期落库失败同样的出口：stdout 不输出，stderr 一句说明（与后台推进进程同一句，只有
+        # 停下的那一方不同）、不打回溯，退出码取 1，处理过使用方中断时仍按信号取
+        _progress(_unreadable_state_stop_notice(run_id, unreadable, report_dir=report_root, stopped="执行"))
         if worker_log_fh is not None:
             _progress(f"worker 日志: {artifacts['worker_log']}")
         return interrupt.exit_code(otherwise=1)
@@ -4745,8 +4779,8 @@ def _ended_elsewhere_notice(run_id: str, ended: RunAlreadyEnded) -> str:
     """`run` 发现这个 run 已被别处结束时的终端说明（ADR 0054 决策五）：本次执行没有覆盖已有的记录、也没有生成报告，以及记录里的状态与
     run 级原因（有才给）。不说本次的结果已写入：得知 run 已结束之后，本次执行不再存明细、不再写终态（ADR 0054 决策五「执行方得知
     run 已结束之后就不存明细」条），结果以记录为准。状态与原因取 `RunAlreadyEnded` 带的：读回了完整的运行态（`recorded`）时给状态与
-    原因；只有 run 级状态（`status`，记录的其余部分没有读回）时只给状态，不提原因：记录里也可能本来没有原因；都没有（读回失败）时
-    写明记录里的状态没有读出来。"""
+    原因；只有 run 级状态（`status`，记录的其余部分没有读回）时只给状态，不提原因：记录里也可能本来没有原因；都没有（完整读回与 run
+    级状态都没有读出）时写明记录里的状态没有读出来。"""
     head = f"run {run_id} 在本次执行结束之前已被记为已结束，本次执行没有覆盖这条记录，也没有生成报告。"
     if ended.status is None:
         return head + "记录里的状态这一次没有读出来。"

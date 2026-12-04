@@ -599,6 +599,53 @@ def test_end_write_failure_after_an_interrupt_before_execution_is_reported_witho
     assert LocalRunStore(reports).load_run_state(FIXED_RUN_ID).status == Status.PENDING
 
 
+def test_unreadable_state_at_the_end_write_after_an_interrupt_before_execution_is_said_like_during_execution(
+        tmp_path, monkeypatch, capsys):
+    """建 run 之后被中断、做那次结束写时运行态已解析不了（run 未结束）：与执行期间读到同一情形同一句（执行已停止、settle-runs 对它的那句
+    怎么办），不打回溯，标准输出为空，退出码仍按信号取 130；记录不被改写。"""
+    _fix_run_id(monkeypatch)
+    _raise_signal_at("after-the-call", monkeypatch)
+    real_end_run = LocalRunStore.end_run
+
+    def end_run(self, run_id, ending, *, ended_at):
+        (tmp_path / "reports" / run_id / "run_state.json").write_text("{broken", encoding="utf-8")
+        return real_end_run(self, run_id, ending, ended_at=ended_at)
+
+    monkeypatch.setattr(LocalRunStore, "end_run", end_run)
+    monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("启动第一个 job 之前已收到中断时不该调用 schedule"))
+    reports = tmp_path / "reports"
+    rc = _main(["run", str(_write_feature(tmp_path)), "--report-dir", str(reports)])
+    cap = capsys.readouterr()
+    try:
+        json.loads("{broken")
+    except ValueError as e:
+        why = str(e)
+    assert rc == 130 and cap.out == "" and "Traceback" not in cap.err
+    assert cap.err.splitlines()[-1] == (
+        f"run {FIXED_RUN_ID} 的运行状态记录读不出，执行已停止：{why}。settle-runs 与 status --wait 不改动这个 run 的记录，"
+        f"确认不需要之后可以手工移走 run 目录 {(reports / FIXED_RUN_ID).resolve()}。")
+    assert (reports / FIXED_RUN_ID / "run_state.json").read_text(encoding="utf-8") == "{broken"
+
+
+def test_a_value_error_at_the_end_write_after_an_interrupt_before_execution_that_is_not_about_the_record_goes_through(
+        tmp_path, monkeypatch, capsys):
+    """建 run 之后被中断、那次结束写抛出值错误，而运行态照样读得出（run 停在 pending）：不是「运行态读不出」，原样抛出，不打那一句；
+    是不是这一种按记录里的事实判断，不按异常的类型猜。"""
+    _fix_run_id(monkeypatch)
+    _raise_signal_at("after-the-call", monkeypatch)
+
+    def end_run(self, run_id, ending, *, ended_at):
+        raise ValueError("not about the record")
+
+    monkeypatch.setattr(LocalRunStore, "end_run", end_run)
+    monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("启动第一个 job 之前已收到中断时不该调用 schedule"))
+    reports = tmp_path / "reports"
+    with pytest.raises(ValueError, match="not about the record"):
+        _main(["run", str(_write_feature(tmp_path)), "--report-dir", str(reports)])
+    assert "运行状态记录读不出" not in capsys.readouterr().err
+    assert LocalRunStore(reports).load_run_state(FIXED_RUN_ID).status == Status.PENDING
+
+
 def test_run_json_masks_tunnel_credentials_but_run_meta_keeps_them(tmp_path, monkeypatch, capsys, tunnel_service):
     """run --json 的输出脱敏、落盘的 run 定义保留明文（ADR 0035 决策 5）。
 

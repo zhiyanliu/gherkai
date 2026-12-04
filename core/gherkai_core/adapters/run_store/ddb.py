@@ -79,6 +79,7 @@ from gherkai_core.serialize import (
     definition_from_json,
     definition_schema_version,
     full_run_state,
+    job_state_from_entry,
     listed_status,
     listing_deadline,
     listing_header,
@@ -86,7 +87,7 @@ from gherkai_core.serialize import (
     run_meta_from_dict,
     run_meta_to_dict,
     run_state_read,
-    state_integer,
+    run_state_with_jobs,
     write_seq_of,
 )
 
@@ -170,9 +171,10 @@ class RunStateWriteContended(RuntimeError):
 class RunStateUnreadable(ValueError):
     """读到的 STATE 读不出：闸的第一步（`read_state_common`）与结束写的 error 变体（`end_run_as_error`）读到的运行态公共部分读不出
     （`serialize.common_run_status`：run 级状态读不出，或 run 未结束而 jobs 的形态、各条目的状态或写入序号不合，见 `_common_status`）；
-    或闸的第二步按本格式读其余部分读不出（`state_from_common`）。抛出它的写入口这次没有写，运行态不变。端口上的写入口读到公共部分读不出
-    时不抛它，抛 `serialize.CommonPartUnreadable`，与 `load_run_state` 对同一条目抛出的相同（本机 adapter 同样如此），处置与显示完整
-    运行态的命令因而对这条记录说同一句（ADR 0054 决策八「等待中的 status --wait」）。
+    或闸的第二步按本格式读其余部分读不出（`state_from_common`）。抛出它的写入口只有 error 变体，这次没有写，运行态不变；整体替换 jobs
+    时用的写入序号是公共部分的解析已核过形态的值，取用时不另抛它。端口上的写入口读到公共部分读不出时不抛它，抛
+    `serialize.CommonPartUnreadable`，与 `load_run_state` 对同一条目抛出的相同（本机 adapter 同样如此），处置与显示完整运行态的命令因而
+    对这条记录说同一句（ADR 0054 决策八「等待中的 status --wait」）。
 
     云端后端各入口共用的闸按「运行态读不出」处理它（ADR 0054 决策九「落实时，后端各入口先过同一道闸」第一步与第二步末项：只记
     日志、不写、不推进、不清扫），不按读写失败处理。它是 ValueError 的子类，落在 `serialize.UNREADABLE_RECORD_ERRORS` 的「读到了内容而解析不了」
@@ -273,12 +275,6 @@ def _carried_job_attrs(entry: dict | None, status: Status) -> dict:
     return carried
 
 
-def _job_state_from_item(scope_id: str, m: dict) -> JobState:
-    return JobState(scope_id=scope_id, status=Status(m["status"]),
-                    session_id=m.get("session_id"), claimed_at=m.get("claimed_at"), result_id=m.get("result_id"),
-                    message=m.get("message"))
-
-
 def _state_scalars(state: RunState) -> dict:
     """RunState 顶层标量 → DDB 属性（status + omit-when-None 的起止、hwm 与 message + 恒写的认领计数，对齐
     serialize.run_state_to_dict），另加由 status
@@ -297,24 +293,11 @@ def _state_scalars(state: RunState) -> dict:
 
 
 def _run_state_from_item(item: dict) -> RunState:
-    """STATE item → RunState（jobs 原生 Map → dict[scope_id, JobState]）。读运行态的两种读法与列举共用这一处，解析点只有一个。jobs 是
-    判定轴上的属性、恒写：缺这个属性读不出（KeyError），不读成空（读成空会让结束写把这个 run 记成 passed，ADR 0037 决策 7「读的一方」）。"""
-    jobs = {
-        sid: _job_state_from_item(sid, m)
-        for sid, m in item["jobs"].items()
-    }
-    return RunState(
-        run_id=item["run_id"],
-        status=Status(item["status"]),
-        jobs=jobs,
-        started_at=item.get("started_at"),
-        ended_at=item.get("ended_at"),
-        # 两个数值属性读回是 Decimal，与本机同一处读法转成 int（`serialize.state_integer`）：高水位缺属性为 None（还没有过投影写），
-        # 认领计数缺属性读作 0
-        high_water_mark=state_integer(item, "high_water_mark", missing=None),
-        message=item.get("message"),
-        claim_count=state_integer(item, "claim_count", missing=0),
-    )
+    """STATE item → RunState（jobs 原生 Map → dict[scope_id, JobState]，Map 的键即 scope_id）。读运行态的两种读法与列举共用这一处，
+    解析点只有一个。jobs 是判定轴上的属性、恒写：缺这个属性读不出（KeyError），不读成空（读成空会让结束写把这个 run 记成 passed，
+    ADR 0037 决策 7「读的一方」）。各属性的读法与类型的判据与本机同一处（`serialize.run_state_with_jobs`、`serialize.job_state_from_entry`）：
+    两个数值属性读回是 Decimal，转成 int；字符串属性读回是别的类型（如数值）即读不出。"""
+    return run_state_with_jobs(item, {sid: job_state_from_entry(sid, m) for sid, m in item["jobs"].items()})
 
 
 def _item_at_failed_condition(error) -> dict | None:
@@ -806,11 +789,11 @@ class DynamoDBRunStore:
                 return False
             if self._common_status(run_id, item) in TERMINAL_STATUSES:
                 return False
-            # 未结束：公共部分的解析已核过 jobs 是 Map、各条目的状态是七个取值之一、写入序号的形态
+            # 未结束：公共部分的解析已核过 jobs 是 Map、各条目的状态是七个取值之一、写入序号的形态，这里直接取用
             replaced = {sid: ({**entry, "status": Status.ERROR.value, "message": reason}
                               if entry["status"] in UNFINISHED_STATUS_VALUES else entry)
                         for sid, entry in item["jobs"].items()}
-            seen_seq = self._seen_write_seq(run_id, item)
+            seen_seq = write_seq_of(item)
             run_set, run_names, run_values = _run_status_assignment(Status.ERROR)
             seq_set, seq_names, seq_values = _write_seq_increment()
             sets = ["jobs = :jobs", run_set, "ended_at = :e", "#msg = :m", seq_set]
@@ -827,14 +810,6 @@ class DynamoDBRunStore:
         经它；端口上的写入口直接调 `common_run_status`，读不出抛的是 `CommonPartUnreadable`（见 `RunStateUnreadable`）。"""
         try:
             return common_run_status(item, cloud=True)
-        except CommonPartUnreadable as exc:
-            raise RunStateUnreadable(self._table.name, run_id, exc.what) from exc
-
-    def _seen_write_seq(self, run_id: str, item: dict) -> int | None:
-        """读到的 STATE 里的写入序号，三个整体替换 jobs 的写入口共用这一种读法（`serialize.write_seq_of`，与公共部分的解析同一处）：没有
-        这个属性为 None（条件取「仍没有这个属性」）；有则须为整数值，在而为 null 同样不是，否则抛 `RunStateUnreadable`。"""
-        try:
-            return write_seq_of(item)
         except CommonPartUnreadable as exc:
             raise RunStateUnreadable(self._table.name, run_id, exc.what) from exc
 
@@ -856,9 +831,10 @@ class DynamoDBRunStore:
         原样保留不认识的部分」条）；其中的认领标记只并回 `after` 里仍为 running 的条目，这次写把 job 写成别的状态时标记随之去掉
         （见 `_carried_job_attrs`）。已知键不从读到的值并入：并入会把这次应当无值而省去的键按读到的旧值写回。
 
-        条件：写入序号等于 `seen` 里读到的值（读到时没有这个属性即要求仍没有；读法见 `_seen_write_seq`），并且 run 未结束。前一项挡住
-        读与写之间落下的、改变了 jobs 或 run 状态的写（这样的写都把序号加一）；后一项使「终态不可变」不只依赖每一次写都加了序号（ADR
-        0054 决策五），它也挡住 STATE 已不在的情形。"""
+        条件：写入序号等于 `seen` 里读到的值（读到时没有这个属性即要求仍没有；取法是 `serialize.write_seq_of`，调用方此前已按公共部分
+        解析过同一个条目，未结束的 run 的写入序号的形态在那里核过，这里直接取用），并且 run 未结束。前一项挡住读与写之间落下的、改变了
+        jobs 或 run 状态的写（这样的写都把序号加一）；后一项使「终态不可变」不只依赖每一次写都加了序号（ADR 0054 决策五），它也挡住
+        STATE 已不在的情形。"""
         run_set, run_names, run_values = _run_status_assignment(after.status)
         seq_set, seq_names, seq_values = _write_seq_increment()
         sets = ["jobs = :jobs", run_set, seq_set]
@@ -875,7 +851,7 @@ class DynamoDBRunStore:
             sets.append("#msg = :m")
             names["#msg"] = "message"
             values[":m"] = after.message
-        return self._conditional_replace(run_id, self._seen_write_seq(run_id, seen), sets, names, values)
+        return self._conditional_replace(run_id, write_seq_of(seen), sets, names, values)
 
     def _conditional_replace(self, run_id: str, seen_seq, sets: list[str], names: dict, values: dict) -> bool:
         """整体替换 jobs 的三个写入口共用的那一次 update_item：在调用方给出的 SET 片段上加两项条件，写入序号等于读到的值 `seen_seq`

@@ -621,37 +621,75 @@ def _integral(value) -> int | None:
 def state_integer(raw: dict, key: str, *, missing: int | None) -> int | None:
     """运行态里两端都写的两个整数属性（认领计数 `claim_count`、高水位 `high_water_mark`）的读法。两个 run store 按本格式解析运行态时
     共用这一处，同一条记录在两端读得出与读不出相同（ADR 0041 决策七「云端实现」条末）：没有这个属性取 `missing`；有则须为整数值的数
-    （见 `_integral`），转成 int；bool、字符串、null 与带小数的值抛 ValueError。"""
+    （见 `_integral`），转成 int；bool、字符串、null 与带小数的值抛 ValueError。说明与 `state_string` 同一种写法，只点名字段与规则，
+    不写读到的值与它在解释器里的类型：这一句经 `status`、`explain` 到使用方终端（ADR 0039），云端读回的数值是 Decimal，照写会带出
+    解释器内部的写法。"""
     if key not in raw:
         return missing
     value = _integral(raw[key])
     if value is None:
-        raise ValueError(f"运行态的 {key} 须为整数，现为 {raw[key]!r}")
+        raise ValueError(f"运行态的 {key} 须为整数")
     return value
+
+
+def state_string(raw: dict, key: str, *, owner: str = "运行态", required: bool = False) -> str | None:
+    """运行态里字符串属性的读法，按模型的声明核类型：两个 run store 按本格式解析运行态（`run_state_with_jobs`、`job_state_from_entry`）与
+    列举只经公共部分读的行（`_common_view`）都经这一处，同一条记录在两端读得出与读不出相同（ADR 0041 决策七「云端实现」条末）。
+
+    `required` 的属性（run 标识、本机 job 条目里的 scope_id）缺席抛 KeyError，为 null 与别的非字符串值同样不合；可省的属性缺席或为 null
+    读作 None，空串照原样读出。值不是字符串抛 ValueError，说明由 `owner`（这个属性属于哪一项）与属性名点明是哪个字段，不写读到的值在
+    解释器里是哪种类型：这一句经 `status`、`explain` 到使用方终端（ADR 0039）。"""
+    if required:
+        value = raw[key]
+    else:
+        value = raw.get(key)
+        if value is None:
+            return None
+    if not isinstance(value, str):
+        raise ValueError(f"{owner}的 {key} 须为字符串")
+    return value
+
+
+def job_state_from_entry(scope_id: str, entry: dict) -> JobState:
+    """运行态里一个 job 条目 → JobState，两个 run store 按本格式解析运行态时共用这一处：本机 jobs 列表里的一项（scope_id 取自条目，调用方
+    已按 `state_string` 核过），云端 jobs Map 里的一项（scope_id 是 Map 的键，条目里没有这一项）。状态须为认得的取值，其余属性按 JobState
+    的声明核类型（`state_string`）；不合即抛「读不出」口径之内的异常（`UNREADABLE_RECORD_ERRORS`）。"""
+    owner = f"运行态里 job {scope_id} "
+    return JobState(scope_id=scope_id, status=Status(entry["status"]),
+                    session_id=state_string(entry, "session_id", owner=owner),
+                    claimed_at=state_string(entry, "claimed_at", owner=owner),
+                    result_id=state_string(entry, "result_id", owner=owner),
+                    message=state_string(entry, "message", owner=owner))
+
+
+def run_state_with_jobs(raw: dict, jobs: dict[str, JobState]) -> RunState:
+    """运行态的 run 级属性连同读好的 jobs → RunState，两个 run store 按本格式解析运行态时共用这一处；jobs 由调用方按各自的容器形态读出
+    （本机是列表、云端是 Map，每一项经 `job_state_from_entry`）。run 标识、起止时刻与 run 级说明按 RunState 的声明核类型（`state_string`），
+    两个整数属性经 `state_integer`；不合即抛「读不出」口径之内的异常。"""
+    return RunState(
+        run_id=state_string(raw, "run_id", required=True),
+        status=Status(raw["status"]),
+        jobs=jobs,
+        started_at=state_string(raw, "started_at"),
+        ended_at=state_string(raw, "ended_at"),
+        # 没有值时不写出：缺键读作 None（ADR 0034 机制三）
+        high_water_mark=state_integer(raw, "high_water_mark", missing=None),
+        message=state_string(raw, "message"),
+        claim_count=state_integer(raw, "claim_count", missing=0),  # 缺键读作 0（ADR 0034 机制三「run 级状态只进不退」条①）
+    )
 
 
 def run_state_from_dict(d: dict) -> RunState:
     # JSON 里 jobs 是 list；内存模型是 Map（scope_id → JobState，ADR 0030）——读回时按 scope_id 重建 Map。jobs 是判定轴上的键、恒写：
     # 缺键读不出（KeyError），不读成空（读成空会让结束写把这个 run 记成 passed，ADR 0037 决策 7「读的一方」）
-    return RunState(
-        run_id=d["run_id"],
-        status=Status(d["status"]),
-        started_at=d.get("started_at"),
-        ended_at=d.get("ended_at"),
-        # 没有值时不写出：缺键读作 None（ADR 0034 机制三）
-        high_water_mark=state_integer(d, "high_water_mark", missing=None),
-        message=d.get("message"),
-        claim_count=state_integer(d, "claim_count", missing=0),  # 缺键读作 0（ADR 0034 机制三「run 级状态只进不退」条①）
-        jobs={
-            j["scope_id"]: JobState(scope_id=j["scope_id"], status=Status(j["status"]),
-                                    session_id=j.get("session_id"), claimed_at=j.get("claimed_at"),
-                                    result_id=j.get("result_id"), message=j.get("message"))
-            for j in d["jobs"]
-        },
-    )
+    jobs: dict[str, JobState] = {}
+    for entry in d["jobs"]:
+        scope_id = state_string(entry, "scope_id", owner="运行态里 job 条目", required=True)
+        jobs[scope_id] = job_state_from_entry(scope_id, entry)
+    return run_state_with_jobs(d, jobs)
 
 
-# run_state.json 里属于 RunState 模型的顶层键：上面两个函数读写的就是这些键，单一事实源在此。本机 run store 的每个写入口把文件里
+# run_state.json 里属于 RunState 模型的顶层键：`run_state_to_dict` 与 `run_state_from_dict` 读写的就是这些键，单一事实源在此。本机 run store 的每个写入口把文件里
 # 不在这个集合里的顶层键（建 run 时写下的附加键，如后台执行标记）原样带回（ADR 0030 决定四「改写运行态时原样保留不认识的部分」条）。模型加键时同步加在这里：漏加的
 # 键取值为空、不落键时，文件里的旧值会被当成附加键带回。测试比对这个集合与 run_state_to_dict 的产物。这里的键有改动时，
 # 按 `RUN_RECORD_FORMAT_VERSION` 那里的注释判要不要加号（它也管运行态除公共部分之外的形态）。
@@ -736,8 +774,8 @@ def common_run_status(raw, *, cloud: bool) -> Status:
 
     先后：先读 run 级状态，不是七个取值之一即读不出，这条记录没有状态可归；已是终态的到此为止，不核 jobs 与写入序号（run 是否结束只看
     run 级状态）；未结束的再核 jobs 的容器形态与各 job 的状态值（`_common_job_statuses`），云端另核写入序号的形态（`write_seq_of`），
-    后端的闸与结束写要用它们，任何一项不合同样读不出。只解析结构与状态：起止时刻与说明的类型由列举另核（`listing_row`）；条目与顶层里
-    的其余属性（云端的认领标记、别的格式的属性）不理会；云端的状态分组不核，它只供索引查询。"""
+    后端的闸与结束写要用它们，任何一项不合同样读不出。只解析结构与状态：起止时刻与说明的类型由按本格式的完整解析与列举只经公共部分读
+    的行另核（`state_string`）；条目与顶层里的其余属性（云端的认领标记、别的格式的属性）不理会；云端的状态分组不核，它只供索引查询。"""
     if not isinstance(raw, dict):
         raise CommonPartUnreadable("运行态不是对象")
     status = raw.get("status")
@@ -764,11 +802,10 @@ def full_run_state(raw, *, cloud: bool, parse: Callable[[dict], RunState]) -> Ru
     `common_run_status`；`parse` 是这个 run store 按本格式完整解析运行态的那一处（本机 `run_state_from_dict`，云端
     `ddb._run_state_from_item`）。
 
-    先过公共部分的解析（`common_run_status`），读不出即抛它的 `CommonPartUnreadable`；再按本格式完整解析，解析不了即抛 `parse` 的原异常。
-    公共部分读得出是完整解析读得出的前提：本格式解析得了而公共部分读不出的记录（如本机某个 job 的 scope_id 不是字符串、云端未结束的
-    run 的写入序号不是整数）同样读不出，所以显示完整运行态的命令（`status`、`explain`）、处置与执行方对同一条记录得出同一个读不出、
-    同一句说明（ADR 0054 决策八「等待中的 status --wait」）。run 级状态已是终态的，公共部分不核 jobs 与写入序号，其余部分按本格式解析
-    得了即读得出。"""
+    先过公共部分的解析（`common_run_status`），读不出即抛它的 `CommonPartUnreadable`；再按本格式完整解析（每个字段按模型的声明核类型），
+    解析不了即抛 `parse` 的原异常。公共部分读得出是完整解析读得出的前提：本格式解析得了而公共部分读不出的记录（如云端未结束的 run 的
+    写入序号不是整数）同样读不出，所以显示完整运行态的命令（`status`、`explain`）、处置与执行方对同一条记录得出同一个读不出、同一句
+    说明（ADR 0054 决策八「等待中的 status --wait」）。run 级状态已是终态的，公共部分不核 jobs 与写入序号，只有完整解析这一关。"""
     common_run_status(raw, cloud=cloud)
     return parse(raw)
 
@@ -792,16 +829,6 @@ def run_state_read(raw, *, cloud: bool, parse: Callable[[dict], RunState]) -> Ru
         return RunStateRead(status=status, error=exc)
 
 
-def _require_listing_fields(state: RunState) -> RunState:
-    """清单要显示的 run 级字段的类型（ADR 0041 决策七「云端实现」条末）：起止时刻与 run 级 message 须为字符串或缺省，否则抛 ValueError，
-    这一行按无法读取显示，人读表格与 `list-runs --json` 都不会带出非字符串的值。`status` 与 `explain` 读同一份运行态时不经这里。"""
-    for key in ("started_at", "ended_at", "message"):
-        value = getattr(state, key)
-        if value is not None and not isinstance(value, str):
-            raise ValueError(f"运行态的 {key} 须为字符串，现为 {type(value).__name__}")
-    return state
-
-
 def _listing_detached(raw: dict) -> bool:
     """后台执行标记（ADR 0034 端到端 cloud 第 1b 步）：没有这一项为 False，有则须为布尔，否则抛 ValueError、这一行按无法读取显示。"""
     value = raw.get("detached", False)
@@ -812,10 +839,12 @@ def _listing_detached(raw: dict) -> bool:
 
 def _common_view(run_id: str, raw: dict, status: Status, *, cloud: bool) -> RunState:
     """标出记录格式的行要显示的运行态，只取公共部分：run 级状态（已由 `common_run_status` 读出）、起止时刻、run 级说明与各 job 的状态。
-    jobs 在这里对已结束的 run 同样要核：job 计数要用。条目的说明、认领计数与高水位不在其内，留空。"""
+    jobs 在这里对已结束的 run 同样要核：job 计数要用。起止时刻与说明是清单要显示的字段，类型与按本格式解析时同一处核（`state_string`），
+    人读表格与 `list-runs --json` 都不会带出非字符串的值。条目的说明、认领计数与高水位不在其内，留空。"""
     jobs = _common_job_statuses(raw, cloud=cloud)
     return RunState(run_id=run_id, status=status, jobs={sid: JobState(scope_id=sid, status=st) for sid, st in jobs.items()},
-                    started_at=raw.get("started_at"), ended_at=raw.get("ended_at"), message=raw.get("message"))
+                    started_at=state_string(raw, "started_at"), ended_at=state_string(raw, "ended_at"),
+                    message=state_string(raw, "message"))
 
 
 def listing_row(run_id: str, raw, status: Status | None, header: tuple[int, str | None] | None,
@@ -824,17 +853,18 @@ def listing_row(run_id: str, raw, status: Status | None, header: tuple[int, str 
     adapter 不各写一份读法。
 
     `status` 是公共部分读出的 run 级状态（`listed_status`），为 None 时这一行没有状态可归，运行态与后台执行标记都为空。头里的记录格式
-    版本与本机相同（`RUN_RECORD_FORMAT_VERSION`）的按本格式完整解析：`parse` 是这个 run store 按标识读运行态用的那一处，之后再核清单
-    要显示的字段与后台执行标记。头读不到或记录格式不同（标出记录格式的行）只经公共部分读（`_common_view`），没有后台执行标记。任何
-    一步读不出（`UNREADABLE_RECORD_ERRORS`），运行态与后台执行标记都为空，这一行按无法读取显示；它的 `status` 照旧，成员按它定。"""
+    版本与本机相同（`RUN_RECORD_FORMAT_VERSION`）的按本格式完整解析：`parse` 是这个 run store 按标识读运行态用的那一处（它按模型的声明
+    核每个字段的类型，清单要显示的字段在其内），之后再核后台执行标记。头读不到或记录格式不同（标出记录格式的行）只经公共部分读
+    （`_common_view`，要显示的字段按同一处核类型），没有后台执行标记。任何一步读不出（`UNREADABLE_RECORD_ERRORS`），运行态与后台执行
+    标记都为空，这一行按无法读取显示；它的 `status` 照旧，成员按它定。"""
     state: RunState | None = None
     detached: bool | None = None
     if status is not None:
         try:
             if header is not None and header[0] == RUN_RECORD_FORMAT_VERSION:
-                state, detached = _require_listing_fields(parse(raw)), _listing_detached(raw)
+                state, detached = parse(raw), _listing_detached(raw)
             else:
-                state = _require_listing_fields(_common_view(run_id, raw, status, cloud=cloud))
+                state = _common_view(run_id, raw, status, cloud=cloud)
         except UNREADABLE_RECORD_ERRORS:
             state, detached = None, None
     return RunListing(run_id=run_id, status=status, state=state, detached=detached, header=header, deadline_at=deadline_at)

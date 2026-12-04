@@ -158,9 +158,10 @@ class RunAlreadyEnded(RuntimeError):
     明细、也不再写终态，结果以记录为准。
 
     `recorded` 是得知之后为说明读回的完整运行态，调用方据它说明记录里的状态与原因（run 级 `message`）；没有读回完整的运行态时为 None。
-    `status` 是读到的 run 级状态：有 `recorded` 时取它的，否则是调用方给出的、只按公共部分读出的那一个（收尾的结束写被挡下之后判断
-    run 是否已结束时读到的，见 `RunPersistence.finalize` 第 3 步；记录的其余部分解析不了时只有它），这时说明里只给状态、不给原因；
-    两者都没有（读回失败）时为 None，结论不变，只是说明里给不出记录的状态。
+    `status` 是读到的 run 级状态：有 `recorded` 时取它的，否则是调用方给出的、只按公共部分读出的那一个（记录的其余部分解析不了时只有
+    它），这时说明里只给状态、不给原因。它有两种来源：收尾的结束写被挡下之后判断 run 是否已结束时读到的（`RunPersistence.finalize`
+    第 3 步）；停手信号已成立而完整读回失败时，另按 run 级状态读一次所得的终态（同一处第 2 步）。两者都没有（完整读回与 run 级状态
+    都没有读出）时为 None，结论不变，只是说明里给不出记录的状态。
     """
 
     def __init__(self, run_id: str, recorded: RunState | None, *, status: Status | None = None) -> None:

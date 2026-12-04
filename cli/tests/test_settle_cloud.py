@@ -14,6 +14,7 @@ import json
 import signal
 import time
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 import pytest
 
@@ -848,6 +849,46 @@ def test_cloud_status_with_and_without_wait_and_explain_say_the_same_thing_about
     [line] = said
     assert line.startswith(f"run {R5} 的运行状态记录读不出（") and line.endswith(
         f"本命令不能显示它：settle-runs 与 status --wait 不改动这条记录，请部署方核对运行状态表 {TABLE} 里这个 run 的记录。")
+    assert cloud.item(R5) == before and cloud.lam.calls == []
+
+
+# STATE 条目里字符串属性类型不对的几种改法（数值读回是 Decimal，json.dumps 也过不去）
+_WRONGLY_TYPED = {
+    "run-message-a-number": lambda item: item.update(message=Decimal(5)),
+    "session-id-a-number": lambda item: item["jobs"]["a"].update(session_id=Decimal(7)),
+    "started-at-a-map": lambda item: item.update(started_at={"t": "t0"}),
+}
+
+
+@pytest.mark.parametrize("finished", [True, False], ids=["finished", "unfinished"])
+@pytest.mark.parametrize("damage", list(_WRONGLY_TYPED))
+def test_cloud_wrongly_typed_state_field_is_unreadable_alike_for_status_and_explain(damage, finished, cloud, capsys,
+                                                                                    monkeypatch):
+    """STATE 里的字符串属性类型不对（run 级说明或会话标识是数值、开始时刻是 Map）：不带 --wait 的 status（人读与 --json）、等待中的
+    status --wait 与 explain 都以退出码 2 结束、同一句说明（请部署方核对运行状态表里的这条记录）、标准输出为空、不打回溯，已结束的 run
+    也是如此；settle-runs 对已结束的给 already_finished，对未结束的给 unreadable；不比对报告前缀，记录不变。"""
+    cloud.run(R5, PAST)
+    if finished:
+        assert cloud.writer.end_run(R5, RUN_ENDINGS["settle-past-deadline"], ended_at="t") is True
+    item = cloud.item(R5)
+    _WRONGLY_TYPED[damage](item)
+    cloud.table.put_item(Item=item)
+    before = cloud.item(R5)
+    monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("运行态读不出与已结束的 run 都不等待"))
+    said = set()
+    for argv in (["status", R5], ["status", R5, "--json"], ["status", R5, "--wait"], ["status", R5, "--wait", "--json"],
+                 ["explain", R5]):
+        rc, out, err = _main(capsys, *argv, *CLOUD)
+        assert (rc, out) == (2, "") and "Traceback" not in err, (argv, err)
+        [line] = err.splitlines()
+        said.add(line)
+    [line] = said
+    assert line.startswith(f"run {R5} 的运行状态记录读不出（") and "须为字符串" in line and line.endswith(
+        f"本命令不能显示它：settle-runs 与 status --wait 不改动这条记录，请部署方核对运行状态表 {TABLE} 里这个 run 的记录。")
+    rc, out, err = _main(capsys, "settle-runs", R5, *CLOUD, "--json")
+    assert (rc, err) == (0, "")
+    assert json.loads(out)["runs"] == [{"run_id": R5, "outcome": "skipped",
+                                        "reason": "already_finished" if finished else "unreadable"}]
     assert cloud.item(R5) == before and cloud.lam.calls == []
 
 

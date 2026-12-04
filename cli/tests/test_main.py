@@ -1325,9 +1325,12 @@ def test_run_ended_elsewhere_after_an_interrupt_exits_by_signal(tmp_path, monkey
     assert cap.out == "" and "在本次执行结束之前已被记为已结束" in cap.err
 
 
-def test_run_ended_elsewhere_exits_by_signal_even_when_the_record_cannot_be_read_back(tmp_path, monkeypatch, capsys):
-    """处理过使用方中断、得知 run 已被别处结束之后读回运行态又失败：仍走同一个出口，退出码按信号取（SIGTERM 为 143），
-    说明照常给出并写明记录没有读出来，判定明细的落点照常给出；没有未归类的异常。"""
+@pytest.mark.parametrize("run_status_read", ["readable", "fails"])
+def test_run_ended_elsewhere_exits_by_signal_even_when_the_record_cannot_be_read_back(tmp_path, monkeypatch, capsys,
+                                                                                     run_status_read):
+    """处理过使用方中断、得知 run 已被别处结束之后读回完整的运行态又失败：仍走同一个出口，退出码按信号取（SIGTERM 为 143），判定明细的
+    落点照常给出；没有未归类的异常。读回失败之后再按 run 级状态读一次：读得出时说明给出记录里的状态（没有原因，原因在没有读回的其余
+    部分里），这一次的读取也失败时写明记录里的状态没有读出来。"""
     import signal as _signal
 
     from gherkai_core.adapters.run_store.local import LocalRunStore
@@ -1342,14 +1345,17 @@ def test_run_ended_elsewhere_exits_by_signal_even_when_the_record_cannot_be_read
             raise OSError("读取失败")
 
         monkeypatch.setattr(LocalRunStore, "load_run_state", failing_read)   # 之后的读回失败
+        if run_status_read == "fails":
+            monkeypatch.setattr(LocalRunStore, "load_run_state_unless_finished", failing_read)
 
     monkeypatch.setattr(m, "schedule", _schedule_ended_elsewhere(end_it, signum=_signal.SIGTERM))
     rc = m.main(["run", str(_two_scope_feature(tmp_path)), "--report-dir", str(reports)])
     cap = capsys.readouterr()
     assert rc == 143 and cap.out == ""
     [run_dir] = [d for d in reports.iterdir() if d.is_dir()]
+    told = "记录里的状态为 aborted。" if run_status_read == "readable" else "记录里的状态这一次没有读出来。"
     assert (f"run {run_dir.name} 在本次执行结束之前已被记为已结束，本次执行没有覆盖这条记录，也没有生成报告。"
-            "记录里的状态这一次没有读出来。\n") in cap.err
+            f"{told}\n") in cap.err
     assert "判定明细: " in cap.err and "Traceback" not in cap.err
 
 
@@ -6622,6 +6628,115 @@ def test_background_advancer_lets_a_value_error_that_is_not_about_the_record_thr
     assert str(child.expect_error(ValueError)) == "not about the record"
     run_id = _submitted_run_dir(reports).name
     assert "运行状态记录读不出" not in (reports / run_id / "reconcile.log").read_text(encoding="utf-8")
+
+
+def _session_id_a_number(path: Path) -> None:
+    d = json.loads(path.read_text(encoding="utf-8"))
+    d["jobs"][0]["session_id"] = 7
+    path.write_text(json.dumps(d), encoding="utf-8")
+
+
+# 把未结束的 run 的运行态改成解析不了的两种改法（JSON 损坏；某个 job 的会话标识是数字），run 级状态照旧未结束
+_BREAK_THE_STATE = {
+    "json": lambda path: path.write_text("{broken", encoding="utf-8"),
+    "wrongly-typed": _session_id_a_number,
+}
+_FIXED_RUN_ID = "20300102T030405Z-abcdef"
+
+
+def _foreground_run_breaking_the_state(tmp_path: Path, monkeypatch, capsys, *, when: str, damage: str,
+                                       signum: int | None = None) -> tuple:
+    """前台 run 一个只有一个 job 的 run（报告目录 tmp_path/<when>-reports，run 标识固定），假 schedule 在 `when` 那一步之前按 damage 把运行态
+    改坏：schedule 在落库回调写这个 job 的终态之前（job 已由执行中的写记为 running），wrap-up 在 schedule 返回之后、收尾的结束写之前（job
+    没有启动，来路是到期）。给了 signum 时假 schedule 先像真 schedule 一样处理一次使用方中断（向本进程发信号、回调 on_interrupt(1)），
+    wrap-up 的来路随之是使用方中断。返回 (退出码, 标准输出, 标准错误, 报告目录, 改坏之后的运行态字节)。"""
+    import signal as _signal
+
+    from gherkai_core.model import ScopeStarted
+
+    reports = tmp_path / f"{when}-reports"
+    broken: list[bytes] = []
+
+    def fake_schedule(run_meta, engines, sink, opts=None, on_job_complete=None, on_event=None):
+        [job] = run_meta.jobs
+        path = reports / run_meta.run_id / "run_state.json"
+        if signum is not None:
+            _signal.raise_signal(signum)
+            opts.on_interrupt(1)
+        if when == "schedule":
+            on_event(job, ScopeStarted(scope_id=job.scope_id))
+        _BREAK_THE_STATE[damage](path)
+        broken.append(path.read_bytes())
+        if when == "schedule":
+            on_job_complete(JobResult(job=job, status=Status.PASSED))
+        return _execution(run_meta, [], stopped_by="deadline" if signum is None else "interrupt")
+
+    monkeypatch.setattr(compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
+    monkeypatch.setattr(m, "schedule", fake_schedule)
+    rc = m.main(["run", str(_write_feature(tmp_path)), "--report-dir", str(reports)])
+    cap = capsys.readouterr()
+    return rc, cap.out, cap.err, reports, broken[0]
+
+
+@pytest.mark.parametrize("damage", list(_BREAK_THE_STATE))
+def test_run_stops_with_the_background_sentence_when_the_state_becomes_unreadable(damage, tmp_path, monkeypatch, capsys,
+                                                                                  inline_children):
+    """前台 run 在执行中（落库回调写终态时）或收尾时（结束写）读到 run 未结束而解析不了的运行态：执行中的 worker 由 schedule 停下（它对
+    落库回调抛出的任何异常都先停 worker 再冒泡，core 的 schedule 测试核这一点），stdout 不输出，stderr 一句说明、不打回溯，退出码 1；
+    记录不被改写，run 停在未结束。这一句与本机后台推进进程推进中遇到同一情形时的那一句只有停下的那一方不同（「执行已停止」对「后台推进
+    已停止」），其余逐字相同（报告目录各自不同，比较时换成同一个占位）。"""
+    real_advance = detached.advance_local_run
+
+    def advance_after_breaking(advancer, meta, **kw):
+        _BREAK_THE_STATE[damage](tmp_path / "reports" / meta.run_id / "run_state.json")
+        return real_advance(advancer, meta, **kw)
+
+    monkeypatch.setattr(compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
+    monkeypatch.setattr(detached, "advance_local_run", advance_after_breaking)
+    bg_reports, run_id, returncode = _submit_one_job(tmp_path, monkeypatch, inline_children)
+    capsys.readouterr()
+    assert returncode == 1
+    [bg_line] = [ln for ln in (bg_reports / run_id / "reconcile.log").read_text(encoding="utf-8").splitlines()
+                 if "运行状态记录读不出" in ln]
+    for when in ("schedule", "wrap-up"):
+        rc, out, err, fg_reports, broken = _foreground_run_breaking_the_state(tmp_path, monkeypatch, capsys, when=when,
+                                                                              damage=damage)
+        assert (rc, out) == (1, "") and "Traceback" not in err, (when, err)
+        fg_line = err.splitlines()[-1]
+        assert fg_line.startswith(f"run {run_id} 的运行状态记录读不出，执行已停止：")
+        assert (fg_line.replace("执行已停止", "<stopped>").replace(str(fg_reports.resolve()), "<reports>")
+                == bg_line.replace("后台推进已停止", "<stopped>").replace(str(bg_reports.resolve()), "<reports>")), when
+        assert (fg_reports / run_id / "run_state.json").read_bytes() == broken  # 不写：run 停在未结束
+        assert not (fg_reports / run_id / "index.html").exists()
+
+
+@pytest.mark.parametrize("when", ["schedule", "wrap-up"])
+def test_run_stopped_on_an_unreadable_state_after_an_interrupt_exits_by_signal(when, tmp_path, monkeypatch, capsys):
+    """处理过使用方中断之后，执行中或收尾时又读到 run 未结束而解析不了的运行态：同一个出口（stdout 为空、末行是那一句、不打回溯），
+    退出码按信号取（SIGINT 为 130），与运行期读写记录失败及「已被别处结束」两个出口的规则一致；记录不被改写。"""
+    import signal as _signal
+
+    rc, out, err, reports, broken = _foreground_run_breaking_the_state(tmp_path, monkeypatch, capsys, when=when,
+                                                                       damage="wrongly-typed", signum=_signal.SIGINT)
+    assert (rc, out) == (130, "") and "Traceback" not in err, err
+    assert err.splitlines()[-1].startswith(f"run {_FIXED_RUN_ID} 的运行状态记录读不出，执行已停止：")
+    assert (reports / _FIXED_RUN_ID / "run_state.json").read_bytes() == broken
+
+
+@pytest.mark.parametrize("when", ["schedule", "wrap-up"])
+def test_run_lets_a_value_error_that_is_not_about_the_record_through(when, tmp_path, monkeypatch, capsys):
+    """前台 run 执行中或收尾时抛出的值错误，而运行态照样读得出：不是「运行态读不出」，原样抛出，不打那一句。收尾时的那一种是执行事实不
+    自洽（仍有未结束的 job 而执行没有交来不再启动的来源，结束写无从选说明）。"""
+    def fake_schedule(run_meta, engines, sink, opts=None, on_job_complete=None, on_event=None):
+        if when == "schedule":
+            raise ValueError("not about the record")
+        return _execution(run_meta, [], stopped_by=None)
+
+    monkeypatch.setattr(m, "schedule", fake_schedule)
+    expected = "not about the record" if when == "schedule" else "仍有没有结束的 job"
+    with pytest.raises(ValueError, match=expected):
+        m.main(["run", str(_write_feature(tmp_path)), "--report-dir", str(tmp_path / "reports")])
+    assert "运行状态记录读不出" not in capsys.readouterr().err
 
 
 def test_explain_cloud_recovers_from_events_table_and_reports_missing_permission(monkeypatch, capsys):

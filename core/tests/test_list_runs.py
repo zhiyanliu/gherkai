@@ -3,7 +3,7 @@
 本机侧用真目录造 run；云端侧两套：moto 建带状态分组索引的 runs 表（分区键 status_group、排序键 run_id、投影 INCLUDE
 worker_task_def_arns，与部署侧同一形态），测与本机同一批行为与读回形状，无法读取的行不占名额、非终态按读回的状态归入另有两端
 参数化对拍；同一组原始记录喂两个 run store 的对拍（成员与名额按公共部分读出的 run 级状态、本机读了哪些头、按头里的记录格式选解析，
-以及 run 级状态读不出的记录两端找到的途径不同）；moto 造不出的情形（Query 一页不足 Limit 却还有下一页、按页补读的逐页续读、索引尚未跟上导致的重复键与 STATE 已不在、
+本格式的行与 `load_run_state` 经同一处完整解析，以及 run 级状态读不出的记录两端找到的途径不同）；moto 造不出的情形（Query 一页不足 Limit 却还有下一页、按页补读的逐页续读、索引尚未跟上导致的重复键与 STATE 已不在、
 读回的状态已不在所请求的状态、未处理键）用只实现列举所需三样的假表测。
 """
 from __future__ import annotations
@@ -144,6 +144,26 @@ def test_local_list_runs_lists_wrongly_typed_state_fields_as_unreadable(tmp_path
     assert (row.status, row.state, row.detached, row.header) == (Status.PASSED, None, None, (2, "1.5.0"))
     # 成员按 run 级状态定：只请求非终态时不列出它
     assert store.list_runs([Status.PENDING], limit=None) == []
+
+
+@pytest.mark.parametrize("run_id_value", [7, None], ids=["number", "null"])
+def test_local_list_runs_lists_a_row_whose_run_id_is_not_a_string_as_unreadable(tmp_path: Path, run_id_value, lock_holder):
+    """本格式的行里运行态的 run 标识不是字符串（含 null；云端的 run 标识是表的分区键，只能是字符串）：清单与 `load_run_state` 经同一处
+    完整解析（ADR 0041 决策七「云端实现」），这一行按无法读取列出、状态照旧、不占名额，同一条记录 `load_run_state` 读不出。"""
+    from gherkai_core.serialize import UNREADABLE_RECORD_ERRORS
+
+    store = LocalRunStore(tmp_path, lock_holder=lock_holder)
+    for run_id in ("run-01", "run-02", "run-03"):
+        _make(store, run_id, Status.PASSED)
+    path = tmp_path / "run-03" / "run_state.json"
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "run_id": run_id_value}), encoding="utf-8")
+    rows = store.list_runs([Status.PASSED], limit=1)
+    # run-03 无法读取、不占名额：名额给 run-02，run-01 不列
+    assert _ids(rows) == ["run-03", "run-02"]
+    assert (rows[0].status, rows[0].state, rows[0].detached, rows[0].header) == (Status.PASSED, None, None, (2, "1.5.0"))
+    assert rows[1].state == store.load_run_state("run-02")
+    with pytest.raises(UNREADABLE_RECORD_ERRORS):
+        store.load_run_state("run-03")
 
 
 @pytest.mark.parametrize("content", [b"{broken", b"[]", json.dumps({"schema_version": "x"}).encode(),
@@ -697,6 +717,35 @@ def test_the_two_run_stores_find_rows_without_a_run_status_by_different_paths(re
     assert _ids(cloud.list_runs([Status.PENDING], limit=None)) == ["q0"]
     assert _ids(local.list_runs([Status.PASSED], limit=None)) == ["q2", "q1"]
     assert _ids(cloud.list_runs([Status.PASSED], limit=None)) == ["q2"]
+
+
+@pytest.mark.parametrize("status", ["passed", "running"], ids=["finished", "unfinished"])
+@pytest.mark.parametrize("key, value", [("session_id", 7), ("claimed_at", {"t": 1})],
+                         ids=["session-id-number", "claimed-at-object"])
+def test_both_run_stores_list_a_row_whose_job_string_field_is_wrongly_typed_as_unreadable(
+        request, tmp_path: Path, monkeypatch, status, key, value):
+    """本格式的行里某个 job 条目的字符串字段类型不对（云端的数值读回是 Decimal、Map 读回是 dict）：清单与 `load_run_state` 经同一处完整
+    解析（ADR 0041 决策七「云端实现」），这一行按无法读取列出，状态照旧、成员按它定；同一条记录 `load_run_state` 读不出，两端相同。
+    run 已结束时公共部分不核 jobs、未结束时公共部分读得出，两种都只有完整解析这一关。这类行不占名额：limit 为 1 时两条坏行之后仍取到
+    一条可读的，更旧的一条不读。"""
+    from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION, UNREADABLE_RECORD_ERRORS
+
+    def wrongly_typed(run_id: str):
+        return _raw_state(run_id, status, jobs=[{"scope_id": "a", "status": status, key: value}]), _THIS, None
+
+    records = [wrongly_typed("w4"), wrongly_typed("w3"), (_raw_state("w2", status), _THIS, None),
+               (_raw_state("w1", status), _THIS, None)]
+    local, cloud, local_heads, cloud_reads = _seed_both(request, tmp_path, monkeypatch, records)
+    rows, heads, reads = _list_on_both(local, cloud, local_heads, cloud_reads, [Status(status)], 1)
+    assert _ids(rows) == ["w4", "w3", "w2"] and heads == reads == {"w4", "w3", "w2"}
+    for row in rows[:2]:
+        assert (row.status, row.state, row.detached, row.header) == (
+            Status(status), None, None, (RUN_RECORD_FORMAT_VERSION, "1.5.0"))
+    assert rows[2].state is not None and rows[2].state == local.load_run_state("w2") == cloud.load_run_state("w2")
+    for store in (local, cloud):
+        for run_id in ("w4", "w3"):
+            with pytest.raises(UNREADABLE_RECORD_ERRORS):
+                store.load_run_state(run_id)
 
 
 def test_ddb_list_runs_reads_the_common_part_with_the_same_criteria_as_the_gate(cloud_runs, listing_table):

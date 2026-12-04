@@ -470,6 +470,53 @@ def test_finalize_on_a_finished_run_whose_rest_cannot_be_parsed_reports_it_as_en
     assert (tmp_path / "r" / "run_state.json").read_bytes() == before
 
 
+@pytest.mark.parametrize("found_by", ["claim", "still_open"])
+def test_finalize_after_the_stop_signal_on_a_finished_run_whose_rest_cannot_be_parsed_gives_the_run_status(
+        tmp_path, lock_holder, found_by):
+    """停手信号成立之后（认领被拒，或重试之前的读读到已结束）收尾，记录是 run 级状态已是终态、其余部分解析不了：为说明的完整读回失败，
+    再按 run 级状态读一次，抛 RunAlreadyEnded（recorded 为 None，status 是记录里的终态，完整读回的异常仍是起因），说明里给得出记录的
+    状态；不做结束写、不生成报告，记录字节不变。"""
+    from gherkai_core.serialize import UNREADABLE_RECORD_ERRORS
+
+    calls, _, _, report = _recording()
+    p, _run_store, _rs, meta = _local(tmp_path, ("a",), report_store=report, lock_holder=lock_holder)
+    before = _finish_with_a_damaged_rest(tmp_path)
+    if found_by == "claim":
+        assert p.claim("a", _CLAIMED) is False
+    else:
+        assert p.still_open() is False
+    assert p.ended_elsewhere() is True
+
+    with pytest.raises(RunAlreadyEnded) as exc:
+        p.finalize(_execution(meta, [], stopped_by="ended-elsewhere"))
+    assert (exc.value.recorded, exc.value.status) == (None, Status.ABORTED)
+    assert isinstance(exc.value.__cause__, UNREADABLE_RECORD_ERRORS)
+    assert "（aborted）" in str(exc.value)
+    assert p.ended_run is False
+    assert not any(m == "write" for m in _methods(calls))
+    assert (tmp_path / "r" / "run_state.json").read_bytes() == before
+
+
+def test_finalize_after_the_stop_signal_gives_no_status_when_the_run_status_cannot_be_read_either(tmp_path, lock_holder):
+    """停手信号成立之后收尾，完整读回失败（其余部分解析不了），再读 run 级状态时读取本身也失败：仍抛 RunAlreadyEnded，不带状态，起因是
+    完整读回的那个异常，不被这次读的异常盖掉。"""
+    from gherkai_core.serialize import UNREADABLE_RECORD_ERRORS
+
+    p, run_store, _rs, meta = _local(tmp_path, ("a",), lock_holder=lock_holder)
+    _finish_with_a_damaged_rest(tmp_path)
+    assert p.claim("a", _CLAIMED) is False
+
+    def failing_read(run_id):
+        raise OSError("读不回运行态")
+
+    run_store.load_run_state_unless_finished = failing_read
+    with pytest.raises(RunAlreadyEnded) as exc:
+        p.finalize(_execution(meta, [], stopped_by="ended-elsewhere"))
+    assert (exc.value.recorded, exc.value.status) == (None, None)
+    assert isinstance(exc.value.__cause__, UNREADABLE_RECORD_ERRORS) and not isinstance(exc.value.__cause__, OSError)
+    assert "（" not in str(exc.value)
+
+
 def test_still_open_reads_a_finished_run_whose_rest_cannot_be_parsed_as_ended(tmp_path, lock_holder):
     """重试之前的读遇到 run 级状态已是终态、其余部分解析不了的记录：按已被别处结束处理（返回 False、发出停手信号），不当作读写记录
     失败抛出；记录字节不变。"""
@@ -627,7 +674,8 @@ def test_finalize_after_the_stop_signal_still_reports_ended_elsewhere_when_the_r
 
 def test_finalize_after_the_stop_signal_still_reports_ended_elsewhere_when_the_read_back_fails():
     """停手信号成立之后收尾的那次读回本身失败（如云端的读取报错）：仍抛 RunAlreadyEnded，recorded 为 None、读回的异常是它的起因。
-    调用方因此走同一个出口（说明、按信号取的退出码），不会因为多出的这次读得到一个未归类的异常。不做结束写、不生成报告。"""
+    调用方因此走同一个出口（说明、按信号取的退出码），不会因为多出的这次读得到一个未归类的异常。读回失败之后再按 run 级状态读一次，
+    这里读到运行态不存在，不带状态。不做结束写、不生成报告。"""
     calls, run, result, report = _recording(claim_lands=False)
     boom = RuntimeError("读取失败")
 
@@ -643,7 +691,8 @@ def test_finalize_after_the_stop_signal_still_reports_ended_elsewhere_when_the_r
     assert exc.value.recorded is None and exc.value.run_id == "r"
     assert exc.value.__cause__ is boom
     assert "（" not in str(exc.value)  # 没有读到状态：消息里不留一对空括号
-    assert _methods(calls) == ["try_claim_job", "load_run_state"]  # 没有结束写、报告没有写
+    # 没有结束写、报告没有写
+    assert _methods(calls) == ["try_claim_job", "load_run_state", "load_run_state_unless_finished"]
 
 
 # ---- 决定二：begin 写初始全 pending 态，jobs Map 与 run_meta 对齐 ----

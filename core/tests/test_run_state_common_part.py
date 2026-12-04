@@ -1,5 +1,6 @@
 """运行态的公共部分在 core 一处解析（`serialize.common_run_status`，ADR 0037 决策 7「运行态的公共部分」、ADR 0041 决策七「云端实现」
-条末），以及两端都写的运行态属性的同一处读法（`serialize.state_integer`）。
+条末），以及两端都写的运行态属性的同一处读法（整数属性 `serialize.state_integer`，字符串属性 `serialize.state_string`：按本格式的
+完整解析按字段的声明核类型）。
 
 公共部分的解析两种形态各测一遍：本机 run_state.json（jobs 为带 scope_id 的列表）与云端 STATE 条目（jobs 为以 scope_id 为键的 Map，
 另有写入序号；数值读回是 Decimal）。两个 run store 按标识读运行态的两种读法、各条件写入口判断 run 是否已结束，都对同一组记录一起测。
@@ -125,13 +126,15 @@ def test_write_seq_of_reads_integers_and_tells_a_null_from_a_missing_attribute()
 # ---- 两端都写的计数属性：同一处读法 ----
 
 def test_state_integer_takes_integers_from_either_store_and_rejects_the_rest():
+    """说明只点名字段与规则，不写读到的值（云端的 Decimal 照写会带出解释器内部的写法，这一句会到使用方终端）。"""
     assert state_integer({}, "claim_count", missing=0) == 0
     assert state_integer({}, "high_water_mark", missing=None) is None
     assert state_integer({"claim_count": 3}, "claim_count", missing=0) == 3
     assert state_integer({"claim_count": Decimal("3")}, "claim_count", missing=0) == 3
     for bad in ("3", 3.0, True, None, Decimal("2.5"), [3]):
-        with pytest.raises(ValueError, match="claim_count"):
+        with pytest.raises(ValueError) as raised:
             state_integer({"claim_count": bad}, "claim_count", missing=0)
+        assert str(raised.value) == "运行态的 claim_count 须为整数", bad
 
 
 @pytest.mark.parametrize("attrs, readable", [
@@ -158,9 +161,11 @@ def test_both_run_stores_read_the_counters_alike(tmp_path: Path, ddb_run_store, 
         assert got[0] == got[1] and (got[0].claim_count, got[0].high_water_mark) == (3, 5)
         assert type(got[1].claim_count) is int and type(got[1].high_water_mark) is int
     else:
+        [key] = attrs
         for store in stores:
-            with pytest.raises(UNREADABLE_RECORD_ERRORS):
+            with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
                 store.load_run_state("r")
+            assert str(raised.value) == f"运行态的 {key} 须为整数"  # 两端同一句，不写读到的值
 
 
 # ---- 先按 run 级状态判断是否已结束的读法（`RunStore.load_run_state_unless_finished`）：两个 run store 同一组记录 ----
@@ -282,19 +287,149 @@ def test_a_rest_that_parses_but_a_common_part_that_does_not_is_unreadable_on_bot
         assert str(raised.value) == str(read.error)
 
 
-def test_a_finished_run_whose_rest_parses_is_read_whole_without_checking_the_jobs(tmp_path: Path, ddb_run_store):
-    """run 级状态已是终态、其余部分按本格式解析得了：`load_run_state` 照常读出整份运行态，公共部分对已结束的 run 不核 jobs 与写入序号
-    （本机 job 的 scope_id 不是字符串、云端写入序号不是整数也一样）。"""
-    from gherkai_core.adapters.run_store.local import LocalRunStore
-
-    (tmp_path / "r").mkdir()
-    (tmp_path / "r" / "run_state.json").write_text(
-        json.dumps({"run_id": "r", "status": "failed", "jobs": [{"scope_id": 3, "status": "failed"}]}), encoding="utf-8")
+def test_a_finished_run_whose_rest_parses_is_read_whole_without_checking_the_write_seq(ddb_run_store):
+    """run 级状态已是终态、其余部分按本格式解析得了：`load_run_state` 照常读出整份运行态，公共部分对已结束的 run 不核写入序号（云端写入
+    序号不是整数也一样，完整解析不读它）。"""
     ddb_run_store._table.put_item(Item={"run_id": "r", "item_type": "STATE", "status": "failed",
                                         "jobs": {"a": {"status": "failed"}}, "write_seq": "x"})
-    for store in (LocalRunStore(tmp_path), ddb_run_store):
-        assert store.load_run_state("r").status is Status.FAILED
-        assert store.load_run_state_unless_finished("r").finished
+    assert ddb_run_store.load_run_state("r").status is Status.FAILED
+    assert ddb_run_store.load_run_state_unless_finished("r").finished
+
+
+# ---- 按本格式的完整解析按字段的声明核类型：两个 run store 同一处判据（`serialize.state_string`） ----
+
+# (编号, 字段所在, 字段名, 本机写下的值, 云端写下的值)；云端条目以 scope_id 为 Map 的键、run 标识是表的分区键，两者在云端都只能是字符串，
+# 只在本机改。末几项是假值（0、false、空数组、空对象）：可省的字段只有缺席或为 null 才读作 None，假值与别的非字符串值一样不合
+_WRONGLY_TYPED = [
+    ("run-id", "run", "run_id", 7, None),
+    ("started-at", "run", "started_at", 1731225600, Decimal(1731225600)),
+    ("ended-at", "run", "ended_at", ["t"], ["t"]),
+    ("run-message", "run", "message", 5, Decimal(5)),
+    ("scope-id", "job", "scope_id", 3, None),
+    ("session-id", "job", "session_id", 7, Decimal(7)),
+    ("claimed-at", "job", "claimed_at", {"t": 1}, {"t": 1}),
+    ("result-id", "job", "result_id", 9, Decimal(9)),
+    ("job-message", "job", "message", True, True),
+    ("run-message-zero", "run", "message", 0, Decimal(0)),
+    ("session-id-false", "job", "session_id", False, False),
+    ("started-at-empty-array", "run", "started_at", [], []),
+    ("claimed-at-empty-object", "job", "claimed_at", {}, {}),
+]
+
+
+def _wrongly_typed_record(status: str, where: str, key: str, value, *, cloud: bool) -> dict:
+    """一份运行态（两个 job 与 run 同一状态，a 已认领），把 where（run 级或 job a 的条目）里的 key 改成 value。"""
+    jobs = {"a": {"status": status, "claimed_at": "t1"}, "b": {"status": status}}
+    raw = _state(status, jobs, cloud=cloud, started_at="t0", **({"ended_at": "t9"} if status == "failed" else {}))
+    if where == "run":
+        raw[key] = value
+    else:
+        (raw["jobs"]["a"] if cloud else raw["jobs"][0])[key] = value
+    return raw
+
+
+@pytest.mark.parametrize("status", ["failed", "running"], ids=["finished", "unfinished"])
+@pytest.mark.parametrize("where, key, local_value, cloud_value", [r[1:] for r in _WRONGLY_TYPED],
+                         ids=[r[0] for r in _WRONGLY_TYPED])
+def test_a_wrongly_typed_field_makes_the_whole_state_unreadable_on_both_run_stores(tmp_path: Path, ddb_run_store, status,
+                                                                                  where, key, local_value, cloud_value):
+    """运行态里的字符串字段类型不对（本机读回的是整数、数组、对象或布尔，云端数值读回是 Decimal）：按标识读整份运行态即读不出，抛「读不出」
+    口径之内的异常，说明点名这个字段、不写读到的值在解释器里的类型名（这一句会到使用方终端）；已结束的 run 公共部分不核 jobs，只有
+    完整解析这一关，同样读不出。只问是否已结束的读法对已结束的仍给已结束（只看 run 级状态，不经完整解析），对未结束的给读不出。本机
+    条目的 scope_id 不是字符串时，未结束的 run 由公共部分先挡下（它的说明是 job 清单的形态）。"""
+    from gherkai_core.adapters.run_store.local import LocalRunStore
+
+    stores = [("local", local_value)] + ([("cloud", cloud_value)] if cloud_value is not None else [])
+    for backend, value in stores:
+        raw = _wrongly_typed_record(status, where, key, value, cloud=backend == "cloud")
+        if backend == "local":
+            (tmp_path / "r").mkdir(exist_ok=True)
+            (tmp_path / "r" / "run_state.json").write_text(json.dumps(raw), encoding="utf-8")
+            store = LocalRunStore(tmp_path)
+        else:
+            ddb_run_store._table.put_item(Item={**raw, "item_type": "STATE"})
+            store = ddb_run_store
+        with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
+            store.load_run_state("r")
+        if (backend, status, key) == ("local", "running", "scope_id"):
+            assert isinstance(raised.value, CommonPartUnreadable) and "job 清单" in raised.value.what
+        else:
+            assert type(raised.value) is ValueError and str(raised.value).endswith(f"的 {key} 须为字符串"), (backend, raised.value)
+        read = store.load_run_state_unless_finished("r")
+        if status == "failed":
+            assert (read.finished, read.unreadable, read.status) == (True, False, Status.FAILED), backend
+        else:
+            common_unreadable = isinstance(raised.value, CommonPartUnreadable)
+            assert (read.finished, read.unreadable) == (False, True), backend
+            assert read.status == (None if common_unreadable else Status.RUNNING)
+            assert type(read.error) is type(raised.value) and str(read.error) == str(raised.value)
+
+
+@pytest.mark.parametrize("status", ["failed", "running"], ids=["finished", "unfinished"])
+@pytest.mark.parametrize("where, key, absent", [("job", "scope_id", True), ("job", "scope_id", False), ("run", "run_id", True),
+                                                ("run", "run_id", False)],
+                         ids=["scope-id-absent", "scope-id-null", "run-id-absent", "run-id-null"])
+def test_a_required_field_absent_or_null_makes_a_local_state_unreadable(tmp_path: Path, status, where, key, absent):
+    """本机运行态里必有的字符串字段（run 标识、job 条目的 scope_id）缺席或为 null：按标识读整份运行态即读不出，不读出标识为 None 的
+    运行态或 job 条目。run 标识公共部分不核，已结束的 run 公共部分也不核 jobs，这几种只有完整解析这一关；未结束的 run 的条目缺 scope_id
+    由公共部分先挡下。云端的这两项是表的分区键与 jobs Map 的键，缺不了。"""
+    from gherkai_core.adapters.run_store.local import LocalRunStore
+
+    raw = _wrongly_typed_record(status, where, key, None, cloud=False)
+    if absent:
+        (raw if where == "run" else raw["jobs"][0]).pop(key)
+    (tmp_path / "r").mkdir()
+    (tmp_path / "r" / "run_state.json").write_text(json.dumps(raw), encoding="utf-8")
+    store = LocalRunStore(tmp_path)
+    with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
+        store.load_run_state("r")
+    assert isinstance(raised.value, CommonPartUnreadable) is (status == "running" and key == "scope_id"), raised.value
+    read = store.load_run_state_unless_finished("r")
+    assert (read.finished, read.unreadable) == ((True, False) if status == "failed" else (False, True))
+
+
+def test_mixed_scope_id_types_in_a_finished_local_state_are_unreadable():
+    """本机 jobs 里 scope_id 有整数也有字符串（已结束的 run：公共部分不核 jobs）：完整解析读不出，不读出一份 scope_id 混着类型的运行态
+    交给排序与组装（那里会以 TypeError 出现在终端上）。"""
+    from gherkai_core.serialize import run_state_from_dict
+
+    with pytest.raises(ValueError, match="scope_id 须为字符串"):
+        run_state_from_dict({"run_id": "r", "status": "passed",
+                             "jobs": [{"scope_id": "a", "status": "passed"}, {"scope_id": 1, "status": "passed"}]})
+
+
+def test_optional_string_fields_absent_or_null_read_as_none_on_both_run_stores(tmp_path: Path, ddb_run_store):
+    """可省的字符串字段缺席或为 null 都读作 None（本机写端把没有会话的 job 写成 null），两端读出的运行态相同。"""
+    from gherkai_core.adapters.run_store.local import LocalRunStore
+
+    nulls = {"session_id": None, "claimed_at": None, "result_id": None, "message": None}
+    jobs = {"a": {"status": "running", **nulls}, "b": {"status": "pending"}}
+    local_raw = _state("running", jobs, cloud=False, started_at=None, message=None)
+    cloud_raw = _state("running", jobs, cloud=True, started_at=None, message=None)
+    (tmp_path / "r").mkdir()
+    (tmp_path / "r" / "run_state.json").write_text(json.dumps(local_raw), encoding="utf-8")
+    ddb_run_store._table.put_item(Item={**cloud_raw, "item_type": "STATE"})
+    got = [store.load_run_state("r") for store in (LocalRunStore(tmp_path), ddb_run_store)]
+    assert got[0] == got[1]
+    assert (got[0].started_at, got[0].ended_at, got[0].message) == (None, None, None)
+    assert all((js.session_id, js.claimed_at, js.result_id, js.message) == (None, None, None, None) for js in got[0].jobs.values())
+
+
+def test_an_empty_optional_string_reads_back_as_itself_on_both_run_stores(tmp_path: Path, ddb_run_store):
+    """可省的字符串字段是空串时两端都原样读回空串，不当作缺席：读作 None 的只有缺席与 null。"""
+    from gherkai_core.adapters.run_store.local import LocalRunStore
+
+    jobs = {"a": {"status": "running", "session_id": "", "claimed_at": "", "result_id": "", "message": ""}}
+    (tmp_path / "r").mkdir()
+    (tmp_path / "r" / "run_state.json").write_text(
+        json.dumps(_state("running", jobs, cloud=False, started_at="", ended_at="", message="")), encoding="utf-8")
+    ddb_run_store._table.put_item(Item={**_state("running", jobs, cloud=True, started_at="", ended_at="", message=""),
+                                        "item_type": "STATE"})
+    got = [store.load_run_state("r") for store in (LocalRunStore(tmp_path), ddb_run_store)]
+    assert got[0] == got[1]
+    assert (got[0].started_at, got[0].ended_at, got[0].message) == ("", "", "")
+    js = got[0].jobs["a"]
+    assert (js.session_id, js.claimed_at, js.result_id, js.message) == ("", "", "", "")
 
 
 # ---- 各条件写入口判断 run 是否已结束只看 run 级状态：两个 run store 同一组记录 ----

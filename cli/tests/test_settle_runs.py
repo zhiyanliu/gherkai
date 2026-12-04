@@ -1703,6 +1703,50 @@ def test_explain_on_an_unreadable_state_exits_2_with_the_same_sentence_as_status
         f"确认不需要之后可以手工移走 run 目录 {root.resolve() / run_id}。"]
 
 
+# 运行态里字符串字段类型不对的几种改法（作用于解析出的原始记录，run 级状态照旧）
+_WRONGLY_TYPED = {
+    "mixed-scope-id-types": lambda d: d["jobs"][0].update(scope_id=1),
+    "session-id-a-number": lambda d: d["jobs"][0].update(session_id=7),
+    "run-message-a-number": lambda d: d.update(message=5),
+}
+
+
+@pytest.mark.parametrize("finished", [True, False], ids=["finished", "unfinished"])
+@pytest.mark.parametrize("damage", list(_WRONGLY_TYPED))
+def test_a_wrongly_typed_state_field_is_unreadable_alike_for_status_and_explain(damage, finished, tmp_path, capsys, holders,
+                                                                                monkeypatch):
+    """运行态里的字符串字段类型不对（本机 jobs 里 scope_id 混着整数与字符串、会话标识或 run 级说明是数字）：不带 --wait 的 status
+    （人读与 --json）、等待中的 status --wait 与 explain 都以退出码 2 结束、同一句说明、标准输出为空、不打回溯（已结束的 run 公共部分不核
+    jobs，同样如此）；settle-runs 对已结束的给 already_finished（只看 run 级状态），对未结束的给 unreadable；记录字节不变。"""
+    root = tmp_path / "reports"
+    run_id = "20300101T000000Z-aaaaaa"
+    statuses = (Status.PASSED, Status.FAILED) if finished else (Status.RUNNING, Status.PENDING)
+    _create(root, run_id, holders, statuses=statuses).release()
+    path = root / run_id / "run_state.json"
+    d = json.loads(path.read_text(encoding="utf-8"))
+    _WRONGLY_TYPED[damage](d)
+    path.write_text(json.dumps(d), encoding="utf-8")
+    before = _bytes(root, run_id)
+    try:
+        LocalRunStore(root).load_run_state(run_id)
+    except UNREADABLE_RECORD_ERRORS as e:
+        why = str(e)
+    monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("运行态读不出与已结束的 run 都不等待"))
+    expected = [f"run {run_id} 的运行状态记录读不出（{why}），本命令不能显示它：settle-runs 与 status --wait 不改动这个 run 的记录，"
+                f"确认不需要之后可以手工移走 run 目录 {root.resolve() / run_id}。"]
+    for argv in (["status", run_id], ["status", run_id, "--json"], ["status", run_id, "--wait"],
+                 ["status", run_id, "--wait", "--json"], ["explain", run_id]):
+        rc = m.main([*argv, "--report-dir", str(root)])
+        cap = capsys.readouterr()
+        assert (rc, cap.out) == (2, ""), argv
+        assert "Traceback" not in cap.err and cap.err.splitlines() == expected, argv
+    rc, out, err = _settle(capsys, run_id, "--report-dir", str(root), "--json")
+    assert (rc, err) == (0, "")
+    assert json.loads(out)["runs"] == [{"run_id": run_id, "outcome": "skipped",
+                                        "reason": "already_finished" if finished else "unreadable"}]
+    assert _bytes(root, run_id) == before
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root 不受文件权限限制")
 def test_status_without_wait_exits_2_when_the_record_cannot_be_read(tmp_path, capsys, holders):
     root = tmp_path / "reports"

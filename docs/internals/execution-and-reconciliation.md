@@ -65,7 +65,7 @@ per-run 进程:取创建时刻 → 起隧道(给了 --expose-local 时) → 生�
 status [--wait]:只读运行态查进度;--wait 只等待,每轮做一次处置(§4d),不执行 tick、不认领、不起 worker;per-run 进程不在了,run 只能经处置结束
 ```
 
-要点：推进进程是 **per-run** 的（一个 run 一个，不是常驻守护进程）；以新会话启动使它在 CLI 与终端退出后继续存在；一个本机 run 从建立到结束都在这一个进程里，步骤与次序同前台 `run`；SQLite 里的事件表结构刻意镜像 DDB events 表（保持心智对称）。submit 与它之间的交接（一行一条的消息、对端还在不在的判据）在 `gherkai_runtime.handoff`：回报之前它的输出接在 submit 的标准错误上、不启动子进程，回报之后改接 `reconcile.log`；起隧道、建 run 或装配失败时回报原因，submit 以退出码 2 结束。它在 run 未结束时退出的各个出口（读写记录失败、事件库出错、记录写下之后准备执行用的文件失败）都在说明里给出把这个 run 记为已结束的 `settle-runs` 整条命令，前台 `run` 在同样的出口给同一句，只有「重新执行」与「重新提交」之别；因运行态解析不了而退出的给的是 `settle-runs` 对 `unreadable` 的那一句（处置方也不结束它）。submit 在回报之前读到它退出时不知道 run 标识，给不带 run 标识的那一条（它同时清理暂存目录）（[ADR 0054](../adr/0054-run-deadline-lifetime-lock-and-settling.md) 决策八「管它的进程退出而 run 未结束的出口」）。
+要点：推进进程是 **per-run** 的（一个 run 一个，不是常驻守护进程）；以新会话启动使它在 CLI 与终端退出后继续存在；一个本机 run 从建立到结束都在这一个进程里，步骤与次序同前台 `run`；SQLite 里的事件表结构刻意镜像 DDB events 表（保持心智对称）。submit 与它之间的交接（一行一条的消息、对端还在不在的判据）在 `gherkai_runtime.handoff`：回报之前它的输出接在 submit 的标准错误上、不启动子进程，回报之后改接 `reconcile.log`；起隧道、建 run 或装配失败时回报原因，submit 以退出码 2 结束。它在 run 未结束时退出的各个出口（读写记录失败、事件库出错、记录写下之后准备执行用的文件失败）都在说明里给出把这个 run 记为已结束的 `settle-runs` 整条命令，前台 `run` 在同样的出口给同一句，只有「重新执行」与「重新提交」之别；因运行态解析不了（run 未结束）而退出的给的是 `settle-runs` 对 `unreadable` 的那一句（处置方也不结束它），前台 `run` 在执行中或收尾时遇到同一情形给同一句，只有停下的那一方不同（「后台推进已停止」与「执行已停止」）。submit 在回报之前读到它退出时不知道 run 标识，给不带 run 标识的那一条（它同时清理暂存目录）（[ADR 0054](../adr/0054-run-deadline-lifetime-lock-and-settling.md) 决策八「管它的进程退出而 run 未结束的出口」）。
 
 > 权威：[ADR 0034](../adr/0034-detached-batch-reconciler.md)「端到端流程」节的 local 半边、[ADR 0035](../adr/0035-local-app-testing-via-tunnel.md) 决策 3「本机 `submit`」（建 run 的次序、交接与一方先退出时各怎样）。
 
