@@ -1,8 +1,9 @@
 name: ci
 
 # push/PR 的常规检查。与 release.yml 的关系：这里运行的 `uv build --all-packages` smoke 用的是
-# **同一份**产物校验脚本（.github/scripts/check_dist_metadata.py），镜像 gate 用的是同一份构建脚本
-# （.github/scripts/image_gate.sh），发布链上那两道 gate 因此都不会是「第一次运行」——打包元数据 / metadata hook、
+# **同一份**产物校验脚本（.github/scripts/check_dist_metadata.py），发布 gate 演练执行同一份版本号与已发行数据版本文件的检查
+# （.github/scripts/check_released_data_versions.py），镜像 gate 用的是同一份构建脚本（.github/scripts/image_gate.sh），
+# 发布链上这几道 gate 因此都不会是「第一次运行」——打包元数据 / metadata hook、已发行数据版本文件的改动、
 # Dockerfile 与冒烟的回归在日常提交就暴露，不必等推 tag（ADR 0037 决策 8）。
 on:
   push:
@@ -129,12 +130,17 @@ jobs:
         # release.yml 的 gate。日常 CI 由此照出「干净 tag commit 也算出带 +local 版本」这类回归（曾因 pyproject
         # 显式 `metadata = true` 埋下、只有推送正式版本 tag 时才会失败，ADR 0037 决策 2b），不必等到发布日。
         # 产物落 /tmp：dist/ 里已有上一步构建出的非纯净版本产物，与本步的 99.0.0 混放会被产物校验判成「同一成员多个版本」。
+        # 打下 tag 之后、构建之前，执行与 release.yml 相同的版本号与已发行数据版本文件的检查（ADR 0037 决策 7 护栏的「簿记」一项）：
+        # v99.0.0 大于任何已发行的 tag，第一步总是通过；第二步拿本提交对照版本号最大的已发行 tag，已发行的数据版本文件被改在日常
+        # 提交上就失败。分支还没有合入最新一次发行时，那次发行新增的文件本提交里没有，这一步同样失败，先合入那次发行。
+        # 上面 checkout 的 fetch-depth: 0 取回远端的全部 tag，这一步看得到每一个已发行的 tag。
         run: |
           set -euo pipefail
           if [ -n "$(git status --porcelain)" ]; then
             echo "::error::工作树不干净，gate 演练无意义："; git status --porcelain; exit 1
           fi
           git -c user.email=ci@localhost -c user.name=ci tag -a v99.0.0 -m "ci gate rehearsal (local only)"
+          uv run --no-project python .github/scripts/check_released_data_versions.py --tag v99.0.0
           uv build --all-packages --out-dir /tmp/dist-rehearsal
           uv run --no-project python .github/scripts/check_dist_metadata.py \
             --dist /tmp/dist-rehearsal --expect-version 99.0.0

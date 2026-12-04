@@ -2,7 +2,8 @@ name: release
 
 # 推 tag `vX.Y.Z` 即触发发布全链（ADR 0037 决策 8）：一个 git tag 派生五个 wheel 的版本、npm 包版本、
 # 基础镜像 tag、GitHub Release——版本真源（ADR 0037 决策 2b/7）。
-# 顺序与失败语义按 ADR 0037 决策 8：gate（tag 形态 + 算出的版本与 tag 一致）与产物定稿（wheel + npm tarball）
+# 顺序与失败语义按 ADR 0037 决策 8：gate（tag 形态 + 版本号递增、已发行的数据版本文件没有改动 + CHANGELOG.md 有本版节、
+# README 的 skill 安装命令钉本版 tag + 产物校验，断言清单见 .github/scripts/check_dist_metadata.py）与产物定稿（wheel + npm tarball）
 # → 镜像 gate（用这份产物按 local 态构建两个基础镜像，不推送）→ ① PyPI（attest → publish）→ ② npm（发布定稿的 tarball）
 # → ③ GHCR 基础镜像（index 态，依赖 ①② 索引可见）→ ④ GitHub Release。
 # 一次性人工前置（PyPI trusted publisher / npm trusted publisher / GHCR 包可见性）见 .github/workflows/README.md。
@@ -68,6 +69,13 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: gate：版本号大于已有的正式发行 tag、已发行的数据版本文件没有改动
+        # 两步（ADR 0037 决策 7「加号的纪律」护栏的「簿记」一项）：本 tag 的版本号大于仓库里其它每一个 vX.Y.Z tag；
+        # 版本号排在本 tag 之前的最近一个 vX.Y.Z tag 里 core/tests/data_versions/ 下的文件，本 tag 所在的提交里都在、逐字节相同。
+        # 放在构建之前：已发行的基线是同一个数据版本之下后续改动的判据，改了它就不该发出任何产物。
+        # 依赖上面 checkout 的 fetch-depth: 0 取回全部 tag；浅克隆时脚本拒绝检查（见脚本头）。
+        run: uv run --no-project python .github/scripts/check_released_data_versions.py --tag "${GITHUB_REF_NAME}"
 
       - name: gate：CHANGELOG.md 有本版节、README 的 skill 安装命令钉本版 tag
         # 每版说明「不写发不出」（ADR 0045 决策五）：Release 正文为该节正文 + 固定装法块（.github/release_body_footer.md）。

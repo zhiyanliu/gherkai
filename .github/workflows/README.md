@@ -9,8 +9,8 @@
 
 | 文件 | 触发 | 作用 |
 |---|---|---|
-| `ci.yml` | push 任意分支 / 所有 PR / 手动 | ① `uv sync --locked` + 根 `pytest`（全 workspace 成员，含 deploy_aws 的 CDK synth 测试）；② midscene `npm ci && npm run build && npm test`，再 `npm pack` 出 tarball；③ `uv build --all-packages` smoke + 产物校验 + 发布 gate 演练（打本地临时 tag、不 push：版本必须逐字等于 tag）；④ 镜像 gate：用 ② 的 tarball 与 ③ 的 wheel 按 local 态构建两个基础镜像（不推送），每次都运行、不按路径过滤 |
-| `release.yml` | push tag `v*` | gate（tag 形态 + CHANGELOG.md 有本版节 + 根 README 的 skill 安装命令钉本版 tag + 算出的版本与 tag 一致）→ 镜像 gate（用将要发布的 wheel 与 tarball 按 local 态构建两个基础镜像，不推送）→ ① PyPI → ② npm → ③ GHCR 基础镜像 → ④ GitHub Release（正文由 `.github/scripts/release_notes.py` 从 CHANGELOG.md 渲染） |
+| `ci.yml` | push 任意分支 / 所有 PR / 手动 | ① `uv sync --locked` + 根 `pytest`（全 workspace 成员，含 deploy_aws 的 CDK synth 测试）；② midscene `npm ci && npm run build && npm test`，再 `npm pack` 出 tarball；③ `uv build --all-packages` smoke + 产物校验 + 发布 gate 演练（打本地临时 tag `v99.0.0`、不 push：先执行版本号与已发行数据版本文件的检查，再构建，版本必须逐字等于 tag）；④ 镜像 gate：用 ② 的 tarball 与 ③ 的 wheel 按 local 态构建两个基础镜像（不推送），每次都运行、不按路径过滤 |
+| `release.yml` | push tag `v*` | gate（tag 形态 + 版本号大于已有的正式发行 tag、已发行的数据版本文件没有改动 + CHANGELOG.md 有本版节 + 根 README 的 skill 安装命令钉本版 tag + 产物校验：算出的版本与 tag 一致等，断言清单见 `.github/scripts/check_dist_metadata.py` 的文件头）→ 镜像 gate（用将要发布的 wheel 与 tarball 按 local 态构建两个基础镜像，不推送）→ ① PyPI → ② npm → ③ GHCR 基础镜像 → ④ GitHub Release（正文由 `.github/scripts/release_notes.py` 从 CHANGELOG.md 渲染） |
 | `pages.yml` | push 改动 `docs/diagrams/**` 或 `pages.yml` 自身（只在默认分支部署）/ 手动 | 只把 `docs/diagrams/` 原样上传 GitHub Pages（`index.html` + 已入库的可交互 HTML + SVG，不做任何构建）；Pages 的 build type 已切为 workflow，不再从分支根目录做 Jekyll 构建（ADR 0045 决策七） |
 
 发布是**一个动作**：`git tag vX.Y.Z && git push origin vX.Y.Z`。版本真源只有 git tag
@@ -20,7 +20,7 @@
 ### `release.yml` 的 job 图与重新运行语义
 
 ```
-build（gate + uv build --all-packages + 产物校验 + npm version <tag> → npm ci → build → npm pack；Python 产物与 tarball 各上传一个 artifact）
+build（gate：tag 形态 → 版本号递增与已发行数据版本文件 → CHANGELOG 与 README；uv build --all-packages + 产物校验 + npm version <tag> → npm ci → build → npm pack；Python 产物与 tarball 各上传一个 artifact）
  └─▶ image-gate（matrix novaact/midscene：local 态构建 + 冒烟（含两个镜像标注与能力自述的核对），不推送）
       ├─▶ pypi   （needs: build + image-gate；download artifact → attest-action 生成 PEP 740 → uv publish，OIDC 免密）
       ├─▶ npm    （needs: build + image-gate；npm publish <build 定稿的 tarball>，trusted publishing、provenance 自动）
@@ -29,6 +29,16 @@ build（gate + uv build --all-packages + 产物校验 + npm version <tag> → np
            └─▶ release（GitHub Release：正文 = CHANGELOG.md 本版节 + 装法块，文档链接固定到 tag）
 ```
 
+- **版本号递增与已发行数据版本文件的检查排在构建之前**（`.github/scripts/check_released_data_versions.py`；规则见 ADR 0037 决策 7
+  「加号的纪律」护栏的「簿记」一项）：本 tag 的版本号必须大于仓库里其它每一个 `vX.Y.Z` tag；版本号排在本 tag 之前的最近一个
+  `vX.Y.Z` tag 里 `core/tests/data_versions/` 下的文件，本 tag 所在的提交里必须都在、逐字节相同（新增文件不受限）。任一步不满足，
+  build job 在构建之前失败，下游各 job 都不运行。它要看到全部 tag，依赖 build job 的 `fetch-depth: 0`；浅克隆时脚本以退出码 2 拒绝检查。
+  `ci.yml` 的发布 gate 演练在打下本地 tag `v99.0.0` 之后执行同一项检查，第二步拿本提交对照版本号最大的已发行 tag。
+  分支还没有合入最新一次发行时（起点早于那次发行），那次发行新增的文件本提交里没有，演练同样失败，说明里列出的是这些文件：
+  先合入那次发行，不要把文件逐个 checkout 进来。
+- **发版次序**：按版本号递增、一次只发一个版本，上一个 tag 的发布链结束之后再打下一个。打了而没有发出任何产物的 tag
+  （gate 失败，要改提交或换版本号重发）先从远端与本地删去（`git push --delete origin vX.Y.Z && git tag -d vX.Y.Z`）再重发：
+  留着它，同号打不上 tag，换版本号时它又成了下一次检查对照的「上一个发行」。
 - **`image-gate` 排在不可逆发布之前**（ADR 0037 决策 8「发布前镜像 gate」）：PyPI 与 npm 的同一版本号都不能重发，
   而 `images` 排在两者之后，Dockerfile、冒烟或 worker 包内容的回归若到 `images` 才暴露，重新运行用的仍是同一份
   Dockerfile 与同一份已发行包，只能另发新版本。gate 装的是将要发布的同一份产物：novaact 用 build job 产出、`pypi` 将上传的 wheel，
@@ -47,6 +57,7 @@ build（gate + uv build --all-packages + 产物校验 + npm version <tag> → np
 - **单独重新运行 `images` 是「PyPI 已发、镜像缺失」半发布态的修复动作**（ADR 0037 决策 8）：适用于索引传播、推送这类失败
   （Dockerfile、冒烟与包内容的回归已由 `image-gate` 挡在发布之前）；对同一 tag 幂等，
   且**重新运行旧版本不会动 `latest`**——`latest` 只在「本 tag 是全仓库版本序最大的**正式发行** tag」时才推。
+  已有更新 tag 的旧版本只能这样单独重新运行：选 Re-run all jobs 会重新执行 build job，在版本号递增那一步被拒。
 - **`pypi` 可重新运行**：`uv publish --check-url` 跳过已存在且逐字节相同的文件（内容不同则报错，不静默覆盖）。
 - **`npm` 可重新运行**：publish 前先用 `npm view` 查询一次，已发行就跳过（npm 不允许重发同版本）；发布的始终是 build job 定稿的那个 tarball。
 - **fork 不会误发**：`pypi` / `npm` 两个 job 带 `if: github.repository == 'zhiyanliu/gherkai'`。
@@ -152,6 +163,11 @@ uv run --no-project python .github/scripts/check_dist_metadata.py --dist dist
 # 3) 等索引脚本（用任意已发行的包版本验证；退出码为 0 表示索引上已可见）
 WAIT_ATTEMPTS=1 bash .github/scripts/wait_for_index.sh pypi packaging 24.2
 WAIT_ATTEMPTS=1 bash .github/scripts/wait_for_index.sh npm @midscene/web 1.9.8
+
+# 4) 版本号与已发行数据版本文件的检查（与 ci.yml 的演练相同：先取回远端的全部 tag，在 HEAD 上打本地 tag，查完删掉；
+#    查的是已提交的内容，不含工作区里未提交的改动；整条命令的退出码就是检查的退出码：0 可以发行、1 不能发行、2 无法检查）
+git fetch --tags origin
+git tag v99.0.0 && (uv run --no-project python .github/scripts/check_released_data_versions.py --tag v99.0.0; rc=$?; git tag -d v99.0.0; exit $rc)
 ```
 
 **只有向本仓库推送正式 tag 才能验证的**：trusted publishing 的 OIDC 交换、attestation 真的落到 PyPI 上、

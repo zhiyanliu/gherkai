@@ -1176,21 +1176,21 @@
     "semantic_hash": ""
   },
   ".github/workflows/README.md": {
-    "mtime": 1796405363.423194,
-    "seen": 1796407535.9644532,
-    "ast_hash": "07c4d5c2649c89ba1aabdd9f97008713",
+    "mtime": 1796420854.2458568,
+    "seen": 1796420940.1851242,
+    "ast_hash": "4b2758b33f3f774941b140fe6ec20cb2",
     "semantic_hash": ""
   },
   ".github/workflows/ci.yml": {
-    "mtime": 1796405363.4232972,
-    "seen": 1796407535.964225,
-    "ast_hash": "2af3b0a9c20307ba18f75cd13b674dd7",
+    "mtime": 1796420854.2459867,
+    "seen": 1796420940.1849039,
+    "ast_hash": "7425d47f2b708dcc22eb4ccdbc0c6e3d",
     "semantic_hash": ""
   },
   ".github/workflows/release.yml": {
-    "mtime": 1796405363.423393,
-    "seen": 1796407535.964227,
-    "ast_hash": "33a3208a1ea482b6aa0bd30f667dd7c2",
+    "mtime": 1796420854.2461019,
+    "seen": 1796420940.184905,
+    "ast_hash": "068f1e80bb95fdd74342f6b384fef015",
     "semantic_hash": ""
   },
   "deploy_aws/tests/test_lambda_handlers.py": {
@@ -1584,9 +1584,9 @@
     "semantic_hash": ""
   },
   "CONTRIBUTING.md": {
-    "mtime": 1796329772.9888654,
-    "seen": 1796330395.184578,
-    "ast_hash": "844f624ef652832534c41a5b07b36536",
+    "mtime": 1796420854.2462878,
+    "seen": 1796420940.185127,
+    "ast_hash": "7f5cc3af1e9203e553dcc976d5cf3674",
     "semantic_hash": ""
   },
   "docs/README.md": {
@@ -2994,9 +2994,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796420784.8737655,
-    "seen": 1796420817.008215,
-    "ast_hash": "41bfc0044759c849579dc34d4d0323e9",
+    "mtime": 1796420932.9434698,
+    "seen": 1796420940.185173,
+    "ast_hash": "a1b6a80c673f0a2dd68f30753dc008af",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {
@@ -3357,6 +3357,18 @@
     "mtime": 1796405363.4235506,
     "seen": 1796407535.964252,
     "ast_hash": "24b890a0c924a54150ae55bc872c1c0e",
+    "semantic_hash": ""
+  },
+  ".github/scripts/check_released_data_versions.py": {
+    "mtime": 1796420854.2456944,
+    "seen": 1796420940.184899,
+    "ast_hash": "8ad3b5b605de642f4bb01f4e7a971ef2",
+    "semantic_hash": ""
+  },
+  "cli/tests/test_check_released_data_versions.py": {
+    "mtime": 1796420854.2465158,
+    "seen": 1796420940.1849222,
+    "ast_hash": "c7d87295d5cee69f054ee975e0085b12",
     "semantic_hash": ""
   },
   "engines/midscene/package-lock.json": {

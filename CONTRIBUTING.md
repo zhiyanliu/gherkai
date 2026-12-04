@@ -203,21 +203,26 @@ tools/graphify_refresh.sh --force    # 全量重抽（清残留节点时；费�
 
 ## 发布与版本
 
-**推送 tag `vX.Y.Z` 不触发 CI、直接进入发布链**（`.github/workflows/release.yml`；CI 的分支过滤把 tag 排除在外）：发布路径上只有下述两道 gate（版本与变更说明的 gate、发布前镜像 gate），不运行 `pytest` 与 `npm test`，因此测试与本地校验必须在推送 tag 之前全部完成并通过。
+**推送 tag `vX.Y.Z` 不触发 CI、直接进入发布链**（`.github/workflows/release.yml`；CI 的分支过滤把 tag 排除在外）：发布路径上只有下述三道检查（版本与变更说明的 gate、版本号递增与已发行数据版本文件的检查、发布前镜像 gate），不运行 `pytest` 与 `npm test`，因此测试与本地校验必须在推送 tag 之前全部完成并通过。
 
 **版本真源只有 git tag `vX.Y.Z`**——五个 Python 发行包、npm 包 `@gherkai/worker-midscene`、两个 worker 基础镜像都使用这个版本号（ADR 0037 决策 2b/7）。五个发行包的 pyproject 都把 `version` 列进 `dynamic`、没有版本字段（版本号由 uv-dynamic-versioning 从 tag 计算；依赖兄弟包的 `gherkai` / `gherkai-runtime` / `gherkai-deploy-aws` 另把依赖也声明为动态，同版本 pin 由同一 metadata hook 在构建时渲染；不发行的 workspace 根另固定为 `0.0.0`）；`engines/midscene/package.json` 只留占位 `0.0.0-dev`，发布链在 `npm publish` 前按 tag 改写它，该行不应由人工维护。发布因此是一个动作，前提是该版的变更说明已写就：
 
 ```bash
-git tag vX.Y.Z && git push origin vX.Y.Z   # GitHub Actions 接手：gate（tag 形态 + CHANGELOG 有本版节 + README 的 skill 安装命令钉本版 tag + 版本与 tag 一致）→ 镜像 gate（local 态构建两个基础镜像，不推送）→ PyPI → npm → GHCR 基础镜像 → GitHub Release
+git tag vX.Y.Z && git push origin vX.Y.Z   # GitHub Actions 接手：gate（tag 形态 + 版本号大于已有的正式发行 tag、已发行的数据版本文件没有改动 + CHANGELOG 有本版节 + README 的 skill 安装命令钉本版 tag + 产物校验，断言清单见 .github/scripts/check_dist_metadata.py）→ 镜像 gate（local 态构建两个基础镜像，不推送）→ PyPI → npm → GHCR 基础镜像 → GitHub Release
 ```
 
 发版前写 `CHANGELOG.md` 的该版节（Keep a Changelog 形态、使用者语言：小节名用 新增 / 变化 / 移除 / 修复，外加本项目自加的 升级须知；需要暂停使用才能完成的升级在升级须知里放在最前，写明影响与做法，判据见 ADR 0037 决策 7「后端形态变更的迁移口径」），并把根 `README.md` 里 `npx skills add …/tree/vX.Y.Z/…` 命令的 tag 改成本版；发布 gate 校验本 tag 在 changelog 里有非空节、README 的这条命令钉的是本版，任一不满足则发版失败（ADR 0043 决策三）；GitHub Release 正文由该节加 `.github/release_body_footer.md` 的固定块组成，由 `.github/scripts/release_notes.py` 渲染（ADR 0045 决策五）。
+
+**发行按版本号递增、一次只发一个版本**：上一个 tag 的发布链结束之后再打下一个。构建之前的检查有两步，任一步不满足即不发行（脚本 `.github/scripts/check_released_data_versions.py`）：本次 tag 的版本号必须大于仓库里其它每一个 `vX.Y.Z` tag，给较旧的版本补发不支持；版本号排在本次之前的最近一个 `vX.Y.Z` tag 里 `core/tests/data_versions/` 整树（数据版本的基线、样本与登记）下的文件，本次必须都在、逐字节相同，同一个数据版本之内的改动只新增文件。日常 CI 的发布 gate 演练打下本地 tag 之后同样执行这项检查，已发行的文件被改在日常提交上就失败；分支还没有合入最新一次发行时，那次发行新增的文件在本提交里没有，同样失败，先合入那次发行。规则与理由见 [ADR 0037 决策 7](./docs/adr/0037-distribution-and-packaging.md)「加号的纪律」护栏的「簿记」一项。由此有两条操作上的约定：
+
+- 打了而没有发出任何产物的 tag（gate 失败，要改提交或换版本号重发）先从远端与本地删去，再重新打：`git push --delete origin vX.Y.Z && git tag -d vX.Y.Z`。留着它，同号重发打不上 tag；换版本号重发时，下一次检查会把它当作上一个发行来对照。
+- 已发出部分产物的版本（如「PyPI 已发、镜像缺失」）不删 tag，在那次运行里只单独重新运行失败的 job。对已有更新 tag 的旧版本选 Re-run all jobs 会重新执行 build job，在版本号那一步被拒。
 
 发版后的验证中有一项需手动执行：把新版本部署到验证环境后，用 agent skill 的云端命令链（`doctor --backend cloud --prefix <前缀>` → `plan` → `submit` → `status --wait` → `explain`）在有凭证的机器上完整执行一次；云端后端这一侧是 skill 评测里唯一没被真实数据覆盖的部分（评测舞台刻意不配凭证），结论回填 ADR 0043「验证」节。
 
 另一项是 Midscene 的真机验收矩阵，按条件触发而不是每版必做：升级 Midscene SDK 或 WebdriverIO，或 Device Farm 的 Appium 服务端版本变化时，由人在真机上执行一轮——Android 加两代 iOS、网页目标加应用目标、故障演练，iOS 26 的整条链路单列一行。执行矩阵之前先用 `tools/device_reprobe.mts` 在每个平台上重新探测一次，差集不为空时先修适配器与快照。矩阵、每一行的判据与结论回写到哪条 ADR，见 [`engines/midscene/DEVELOPMENT.md`](./engines/midscene/DEVELOPMENT.md)「真机验收矩阵」节；它需要远程访问会话与模型费用、失败要人判断是平台变化还是用例问题，所以不进 CI（ADR 0052 决策 8）。
 
-CI（任意分支的 push、PR、手动触发）运行四项检查：全成员 `pytest`、midscene 的 `npm ci && npm run build && npm test`、`uv build --all-packages` 的打包元数据 smoke + 发布 gate 演练，以及用后两项的产物按 local 态构建两个基础镜像的镜像 gate（与发布链同一道）。一次性人工前置（PyPI trusted publisher、npm trusted publisher、GHCR 可见性核对）、TestPyPI 演练，以及**不推 tag 也可做的本地静态校验**，全在 [`.github/workflows/README.md`](./.github/workflows/README.md)；决策与理由在 [ADR 0037 决策 8](./docs/adr/0037-distribution-and-packaging.md)。
+CI（任意分支的 push、PR、手动触发）运行四项检查：全成员 `pytest`、midscene 的 `npm ci && npm run build && npm test`、`uv build --all-packages` 的打包元数据 smoke + 发布 gate 演练（打本地 tag `v99.0.0` 之后先执行版本号与已发行数据版本文件的检查，再构建并校验版本与 tag 一致），以及用后两项的产物按 local 态构建两个基础镜像的镜像 gate（与发布链同一道）。一次性人工前置（PyPI trusted publisher、npm trusted publisher、GHCR 可见性核对）、TestPyPI 演练，以及**不推 tag 也可做的本地静态校验**，全在 [`.github/workflows/README.md`](./.github/workflows/README.md)；决策与理由在 [ADR 0037 决策 8](./docs/adr/0037-distribution-and-packaging.md)。
 
 ## 文档去哪读
 
