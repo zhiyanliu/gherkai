@@ -16,7 +16,7 @@ CLI 按以下顺序确定目录，命中即用：
 
 | 顺序 | 来源 | 说明 |
 |---|---|---|
-| 1 | `--steps-dir DIR` | `run` / `plan` / `submit` / `doctor` / `list-deterministic` 五个子命令都有此选项 |
+| 1 | `--steps-dir DIR` | `run` / `plan` / `submit` / `doctor` / `list-engines` / `list-deterministic` 六个子命令都有此选项 |
 | 2 | 环境变量 `GHERKAI_STEPS_DIR` | 与上一条同义，适合固定在 shell 或 CI 环境里 |
 | 3 | 项目配置文件（默认 `gherkai.toml`）的 `steps-dir` | 相对配置文件所在目录解析，见 [`configuration.md`](./configuration.md) |
 | 4 | `./steps` | 相对当前工作目录，存在即用 |
@@ -376,7 +376,7 @@ gherkai doctor --steps-dir ./steps                                 # 目录与�
 
 - `list-deterministic`：一张五列表格——示例、说明、模式、关键字（没有声明的显示「任意」）、目标（这条 step 在该引擎上实际可用的测试目标；声明了该引擎不支持的目标时单独注明，含义见 [`engines.md`](./engines.md)），每条一行；`--engine` 缺省 `novaact`；清单含内建与你注册的全部条目。该引擎的 worker 没装时命令以退出码 2 结束，并原地给出安装命令。
 - `plan`：命中的 step 后面标 `← 确定性: <说明>`，冲突与写法同关键字不符的都标 `← ⚠`（后者写出这条 step 接受的关键字），走 AI 的不标（减少噪声）。某个引擎的 worker 不可用时 `plan` 不会失败，但该引擎的 step 一个标注都没有，stderr 会说明标注已降级——这种情况下不要把「没有标注」读成「都走 AI」。示例 `.feature` 在仓库的 [`features/`](../../features/) 目录。
-- `doctor`：`steps.dir` 显示解析到的目录（没有目录时说明只有内建 step），`steps.load.<引擎>` 显示该引擎加载后共有多少条。
+- `doctor`：`steps.dir` 显示解析到的目录（没有目录时说明只有内建 step），`steps.load.<引擎>` 显示该引擎加载后共有多少条。有文件加载失败的引擎不可用：这一行不出现，`engines.<引擎>` 行写出 worker 的报错，用到这个引擎的 `run` 与 `submit --backend local` 在执行之前以退出码 2 结束。
 
 这些命令都不建浏览器会话、不调模型，不产生模型费用。
 

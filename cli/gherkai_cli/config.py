@@ -132,6 +132,10 @@ def load_project_config(path: Path | None, *, common_keys: Collection[str], clou
             doc = tomllib.load(fh)
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"配置文件 {path} 不是合法的 TOML：{e}") from None
+    except UnicodeDecodeError as e:
+        # TOML 文件须是 UTF-8 文本（tomllib 先整份解码、再解析）：与语法错同一种处置，点名第一个无法解码的字节的位置（从 1 数起）
+        raise ConfigError(f"配置文件 {path} 不是合法的 TOML：TOML 文件须是 UTF-8 编码的文本，"
+                          f"第 {e.start + 1} 个字节无法按 UTF-8 解码") from None
     except OSError as e:
         raise ConfigError(f"配置文件 {path} 读不了：{e}") from None
     unknown = sorted(set(doc) - set(SECTIONS))

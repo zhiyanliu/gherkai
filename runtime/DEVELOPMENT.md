@@ -30,12 +30,19 @@
     各一个异常类，调用点据类分叉、不解析消息（ADR 0036「5.」末段）：worker 已启动但非零退出（最常见的成因是使用方 `steps/` 加载失败）抛
     `WorkerSelfDescribeError`；自述取到了、与命令行工具不兼容抛 `WorkerIncompatibleError`（读不出协议版本、或协议版本相同而其余部分不合约定；
     `reported_protocol_version` 是自述报出的协议版本，读不出时为 None），其中协议版本不同是子类 `WorkerProtocolMismatchError`（带引擎、worker 的
-    拉起命令、两边的协议版本与命令行工具的发行版本，说明末尾带数据版本的固定话）；消息是给使用方的整句，调用点原样输出；取不到（起不来、
-    超时、输出不是合法 JSON）抛 `WorkerUnavailableError`，定位不到的 `WorkerNotFoundError` 是它的子类。前两类在各调用点都不降级（命令以退出码 2
-    结束，doctor 把协议版本不同记为这个引擎不可用、其余记为失败项），只有 `plan` 对取不到降级。能力对象的契约校验是纯函数
+    拉起命令、两边的协议版本与命令行工具的发行版本）；`reason` 只陈述不合的是什么，消息（`str(e)`）是停下的入口原样输出的整句，在原因之后
+    接「没有用它执行。」，协议版本不同时另接数据版本的固定话；取不到（起不来、超时、输出不是合法 JSON）抛 `WorkerUnavailableError`，定位不到的
+    `WorkerNotFoundError` 是它的子类（定位链第 1 级的值解析不了是再下一层的子类 `WorkerOverrideUnparsableError`，调用方据类区分没装与覆写无效，
+    不解析指引的文字）。前两类在各调用点都不降级（命令以退出码 2 结束），只有 `plan` 对取不到降级。能力对象的契约校验是纯函数
     `capability_violations(能力对象, engine=期望的引擎)`：只核本机自述、镜像的能力标注与对应关系记录共有的键（`engine`、`targets`、会话预热支持键），
     返回结构化的不合项 `CapabilityViolation`（`key` 是从顶层起的路径，`rule` 是 `CapabilityRule` 里不合的那一条，`describe()` 给出说明里描述那一项的
     一段），整句由各调用方拼；自述另有的三个必有键（下限、清单、模型）在 `_self_description_violations` 里核。自述对象里测试目标的读取与取交集由同组的纯函数提供（`worker_targets` / `step_targets`（step 未声明目标时视为只在桌面网页上有实现）/ `available_targets`·`unsupported_targets`（声明目标与支持目标的交集、差集）/ `target_supported`·`target_session_limit`，ADR 0049 决策 2、3），plan / list-deterministic / doctor / 执行前预检只调用这些函数、不各自取交集。
+  - **一个引擎在本机可用的判断**（ADR 0037 决策 7「各入口比什么」的 doctor 一段本机一条）：`check_engine(engine, cli_version=, steps_dir=)`
+    先定位、定位到再经 `query_capabilities` 问一次自述，结果是 `EngineCheck`（`worker` 是定位链的结果、`not_found` 是没有定位到时的异常、
+    `capabilities` 是判定它可用的那一次自述、`failure` 是问自述的那一次失败；`available`、`judged` 与只陈述事实的 `reason` 由它们推出）。
+    doctor 的引擎行、`list-engines` 与 `run` / `submit` 的执行前预检都用它，前两者写 `reason`，执行前预检按自己既定的写法转述 `failure`；
+    `locate_engine` 只定位、不问自述，doctor 在 steps 目录有误时用它。`plan` 与 `list-deterministic` 直接调 `query_capabilities`：两项同时
+    出错时（定位链第 1 级的值解析不了，`NOVA_ACT_TIMEOUT_S` 又取值不合法），它们先报后者，执行前预检先报前者，三者都以退出码 2 结束。
   - **存储与云端目标装配**：`build_local_stores`（关键字参数 `lock_holder` 原样交给 core 的 `LocalRunStore`：推进这个 run 的进程，即前台
     `run` 与本机后台推进进程，传 `process_lock_holder()`，查询命令不传，拿到的 RunStore 不能建 run）/ `process_lock_holder`（建 run 的进程用的生命期锁
     持有者，返回 core 的 `run_dir.HoldUntilExit`：收下的描述符不关闭也不交出，锁随进程退出释放；「从建 run 起持锁到进程退出」是组合根对进程的

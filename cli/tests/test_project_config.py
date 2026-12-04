@@ -62,10 +62,10 @@ def _no_match(engine, *a, **k):
 # ---- 键集差集（ADR 0053 决策 6）----
 
 def test_every_long_option_is_classified_and_the_derived_key_sets_match():
-    """九个读配置命令的每个长选项都落在四份名单之一；由 argparse 推出的 [common] / [cloud] 接受集恰等于名单（多一键或少一键都红）。"""
+    """十个读配置命令的每个长选项都落在四份名单之一；由 argparse 推出的 [common] / [cloud] 接受集恰等于名单（多一键或少一键都红）。"""
     parser = m._build_parser()
-    assert settings.CONFIG_COMMANDS == ("run", "plan", "submit", "status", "explain", "doctor", "list-deterministic", "list-runs",
-                                        "settle-runs")
+    assert settings.CONFIG_COMMANDS == ("run", "plan", "submit", "status", "explain", "doctor", "list-engines", "list-deterministic",
+                                        "list-runs", "settle-runs")
     # settle-runs 的定位参数与 status 同名、同样读配置文件（ADR 0054 决策八）：--dry-run 是按次选择型、不进配置文件
     flags = {s for a in settings.subparser(parser, "settle-runs")._actions for s in a.option_strings if s.startswith("--")}
     assert flags - {"--help"} == {"--config", "--backend", "--report-dir", "--dry-run", "--json", "--prefix",
@@ -152,6 +152,48 @@ def test_config_errors_exit_2_naming_file_section_and_key(tmp_path, monkeypatch,
     assert m.main(["submit", str(_feature(tmp_path)), "--backend", "cloud"]) == 2
     err = capsys.readouterr().err
     assert "gherkai.toml" in err and needle in err
+
+
+_ARGV_PER_CONFIG_COMMAND = {"run": ["run", "f.feature"], "plan": ["plan", "f.feature"], "submit": ["submit", "f.feature"],
+                            "status": ["status", "r1"], "explain": ["explain", "r1"], "doctor": ["doctor"],
+                            "list-engines": ["list-engines"], "list-deterministic": ["list-deterministic"],
+                            "list-runs": ["list-runs"], "settle-runs": ["settle-runs"]}
+
+
+def test_argv_table_covers_every_command_that_reads_the_config_file():
+    assert set(_ARGV_PER_CONFIG_COMMAND) == set(settings.CONFIG_COMMANDS)
+
+
+@pytest.mark.parametrize("given", ["flag", "cwd"])
+@pytest.mark.parametrize("command", sorted(_ARGV_PER_CONFIG_COMMAND))
+def test_config_file_that_is_not_utf8_is_rejected_at_the_entry_like_invalid_toml(tmp_path, monkeypatch, capsys, command, given):
+    """配置文件不是合法的 UTF-8 文本：与不是合法 TOML 同样处理，读配置文件的每个命令都在入口以退出码 2 结束，标准输出为空，一句点名文件的
+    说明、没有回溯（ADR 0053 决策 1）。经 --config 显式给出与当前目录的缺省位置同一结果。"""
+    monkeypatch.chdir(tmp_path)
+    _feature(tmp_path)
+    cfg = tmp_path / ("bin.toml" if given == "flag" else "gherkai.toml")
+    cfg.write_bytes(b"[common]\n\xff\xfe\x00 = 1\n")
+    argv = _ARGV_PER_CONFIG_COMMAND[command] + (["--config", str(cfg)] if given == "flag" else [])
+    monkeypatch.setattr(m.compose, "query_capabilities", lambda *a, **k: pytest.fail("配置文件不可用时不应问 worker"))
+    assert m.main(argv) == 2
+    cap = capsys.readouterr()
+    assert cap.out == ""
+    assert cap.err.strip() == f"配置文件 {cfg.resolve()} 不是合法的 TOML：TOML 文件须是 UTF-8 编码的文本，第 10 个字节无法按 UTF-8 解码"
+    assert "Traceback" not in cap.err and "UnicodeDecodeError" not in cap.err
+
+
+def test_config_file_that_is_not_utf8_ends_the_real_process_without_a_traceback(tmp_path):
+    """同上，在独立进程里执行真实的入口：退出码 2、标准输出为空、标准错误只有那一句（不靠测试进程替它接住异常）。"""
+    import subprocess
+    import sys
+
+    cfg = tmp_path / "bin.toml"
+    cfg.write_bytes(b"\xff\xfe\x00bad")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GHERKAI_")}
+    proc = subprocess.run([sys.executable, "-m", "gherkai_cli", "doctor", "--json", "--config", str(cfg)], cwd=tmp_path, env=env,
+                          capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+    assert (proc.returncode, proc.stdout) == (2, "")
+    assert proc.stderr.strip() == f"配置文件 {cfg.resolve()} 不是合法的 TOML：TOML 文件须是 UTF-8 编码的文本，第 1 个字节无法按 UTF-8 解码"
 
 
 def test_removed_tunnel_ttl_is_unknown_on_the_command_line_and_in_the_config_file(tmp_path, monkeypatch, capsys):

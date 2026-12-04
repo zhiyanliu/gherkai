@@ -132,7 +132,7 @@ class SubprocessEngine:
 
     @property
     def cmd(self) -> list[str]:
-        """启 worker 的命令行（只读自省口，不在 Engine port 契约内）。生产路径不经此——CLI 的 list-engines / doctor 走 compose.resolve_worker_cmd 的定位链；现由组合根装配的单测断言接线用。"""
+        """启 worker 的命令行（只读自省口，不在 Engine port 契约内）。生产路径不经此——CLI 的 list-engines / doctor 经 compose.check_engine 取定位链的结果；现由组合根装配的单测断言接线用。"""
         return list(self._cmd)
 
     def run_scope(

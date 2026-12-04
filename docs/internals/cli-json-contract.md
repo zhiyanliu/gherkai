@@ -277,15 +277,18 @@ step 级证据视图：判定树（**骨架是提交时的 job 定义**）与每
 
 ## `gherkai list-engines --json`
 
-数组，每引擎一项：
+数组，每引擎一项。每个引擎是三种状态之一：可用；定位到 worker 而不可用（`reason` 有值）；没有定位到 worker（`cmd` 为 null、`hint` 有值）。判断与 `doctor` 的 `engines.<engine>` 行、`run` 与本机 `submit` 的执行前检查相同，为此每个定位到的 worker 都被拉起问一次能力自述（带着这次解析到的 steps 目录）。
 
 | 键 | 含义 |
 |---|---|
 | `engine` | `novaact` / `midscene` |
-| `available` | 本机能否启动该引擎的 worker |
-| `cmd` / `cwd` | 启动命令（数组）与工作目录（多为 null）；不可用时为 null |
-| `source` | 命中 worker 定位链的哪一级（`env …` / `同 venv 模块 …` / `PATH 可执行 …` / `uvx 兜底拉起 …`）；不可用时为 null |
-| `hint` | 不可用时的安装指引；可用时 null |
+| `available` | bool：这个引擎在本机能否使用，即 worker 定位到了、带着这次解析到的 steps 目录问到的能力自述取得到并且合约定。为 false 时，`run` 与本机 `submit` 用到它时在执行之前以退出码 2 结束 |
+| `cmd` / `cwd` | 启动命令（数组）与工作目录：定位到 worker 即有，与可用与否无关；`cwd` 只在给了工作目录时有值（经环境变量 `GHERKAI_WORKER_<ENGINE>_CWD`）、否则为 null；没有定位到时两者都为 null |
+| `source` | 命中 worker 定位链的哪一级（`env …` / `同 venv 模块 …` / `PATH 可执行 …` / `uvx 兜底拉起 …`）；没有定位到时为 null |
+| `hint` | 没有定位到时的处置指引（没装时是安装方法；显式覆写的环境变量解析不了时是修正它的办法）；定位到时为 null |
+| `reason` | 定位到而不可用时的原因，与 `doctor` 的 `engines.<engine>` 行写的同一句：只陈述事实，如能力自述里不合约定的是什么、协议版本不同时两边的值、以非零退出时的退出码与 worker 报错的尾部；可用或没有定位到时为 null |
+
+退出码：恒为 0（引擎不可用或没有定位到是要展示的信息）；只有入口校验不过时为 2，这时标准输出为空：steps 目录有误（`--steps-dir`、环境变量 `GHERKAI_STEPS_DIR` 或配置文件的 `steps-dir` 给出的路径不存在或不是目录），或项目配置文件没有通过校验。
 
 ## `gherkai list-deterministic --engine <名> --json`
 
@@ -299,14 +302,14 @@ step 级证据视图：判定树（**骨架是提交时的 job 定义**）与每
 | 键 | 含义 |
 |---|---|
 | `section` | `cli` / `config` / `engines` / `steps` / `aws` / `backend` / `provider` |
-| `name` | 项名：`cli`：`version`；`config`：`file`（本次加载的项目配置文件 gherkai.toml 的绝对路径，或「未使用配置文件」；纯展示，required=false）；`engines`：`novaact` / `midscene`（定位到 worker、且它的 worker 协议版本没有比出与本机不同时 ok=true；比出不同时 ok=false、detail 陈述两边的值，这个引擎不再出模型、目标与加载各行；required=false）/ `any`（至少一个引擎可用）/ `model.<engine>`（本机该引擎 worker 自报的模型 id（云端 job 使用镜像内的模型），仅自述成功时出现）/ `targets.<engine>`（该引擎 worker 支持的测试目标清单，带会话上限的目标附分钟数；纯展示，required=false）；`steps`：`dir` / `load.<engine>`；`aws`：`region` / `identity`；`backend`：`data_versions`（必修：本机的 run 记录格式版本、worker 协议版本与云端后端接口版本是否都与后端记下的相同；detail 逐号列出后端与本机的值和两边的发行版本；参数不存在或读不懂为 ok=false，读取失败同样 ok=false、detail 点名参数与原错误）/ `resources` / `worker.default` / `worker.<engine>` / `worker.any` / `worker.grace`（本机 worker 自报的收尾宽限与云端 `stopTimeout` 的对比，缺口 ok=false/required=false）/ `reachability`（云端未查时的占位，恒为未查）/ `devices.project`（设备支持是否已部署：部署时建立的 Device Farm 项目 ARN 是否记在 SSM 中，记着合法的项目 ARN 时 detail 给出它；未部署、读 SSM 失败、记着的值不是合法的项目 ARN（detail 点名参数路径与读到的值）均为 ok=false/required=false）/ `devices.sessions`（读到合法的项目 ARN 才出现：该项目里未到 COMPLETED 的远程访问会话，含排队中的；detail 给出会话数，以及每个会话的 ARN、状态（服务返回名称与创建时间时一并给出）、控制台链接与停止命令；没有会话 ok=true，有残留或列举失败（含无权限）ok=false/required=false）；`provider`：`deploy-aws`（provider 不可用时的占位：未安装，或装了多个部署 provider 而未指名时为未查；已安装但加载失败时 ok=false、required=true）、provider 自报的 `node` / `cdk` / `container-engine`，或 provider 自身的 `name`（provider 未提供自检时以它作项名、为未查；自检抛错时同样以它作项名、ok=false） |
+| `name` | 项名：`cli`：`version`；`config`：`file`（本次加载的项目配置文件 gherkai.toml 的绝对路径，或「未使用配置文件」；纯展示，required=false）；`engines`：`novaact` / `midscene`（这个引擎在本机能否使用，判断与 `list-engines` 的 `available` 相同：可用时 ok=true；定位到而不可用时 ok=false，detail 在定位结果之后写原因，与 `list-engines` 的 `reason` 同一句；没有定位到时 ok=false，detail 是处置指引；required=false）/ `any`（由各引擎行推出：有一个引擎可用即 ok=true；没有可用的而有未查的即未查；都不可用即 ok=false。本机后端时 required=true，`--backend cloud` 时 required=false）/ `model.<engine>`（本机该引擎 worker 自报的模型 id（云端 job 使用镜像内的模型），只对可用的引擎出现；纯展示，required=false）/ `targets.<engine>`（该引擎 worker 支持的测试目标清单，带会话上限的目标附分钟数；只对可用的引擎出现；纯展示，required=false）；`steps`：`dir`（解析到的 steps 目录，或没有 steps 目录；显式给出的路径不存在或不是目录时 ok=false、required=true）/ `load.<engine>`（这个引擎加载的确定性 step 条数，含内建；只对可用的引擎出现；纯展示，required=false。使用方 step 加载失败让这个引擎不可用，原因写在 `engines.<engine>` 行）；`aws`：`region` / `identity`；`backend`：`data_versions`（必修：本机的 run 记录格式版本、worker 协议版本与云端后端接口版本是否都与后端记下的相同；detail 逐号列出后端与本机的值和两边的发行版本；参数不存在或读不懂为 ok=false，读取失败同样 ok=false、detail 点名参数与原错误）/ `resources` / `worker.default` / `worker.<engine>` / `worker.any` / `worker.grace`（本机 worker 自报的收尾宽限与云端 `stopTimeout` 的对比，缺口 ok=false/required=false）/ `reachability`（云端未查时的占位，恒为未查）/ `devices.project`（设备支持是否已部署：部署时建立的 Device Farm 项目 ARN 是否记在 SSM 中，记着合法的项目 ARN 时 detail 给出它；未部署、读 SSM 失败、记着的值不是合法的项目 ARN（detail 点名参数路径与读到的值）均为 ok=false/required=false）/ `devices.sessions`（读到合法的项目 ARN 才出现：该项目里未到 COMPLETED 的远程访问会话，含排队中的；detail 给出会话数，以及每个会话的 ARN、状态（服务返回名称与创建时间时一并给出）、控制台链接与停止命令；没有会话 ok=true，有残留或列举失败（含无权限）ok=false/required=false）；`provider`：`deploy-aws`（provider 不可用时的占位：未安装，或装了多个部署 provider 而未指名时为未查；已安装但加载失败时 ok=false、required=true）、provider 自报的 `node` / `cdk` / `container-engine`，或 provider 自身的 `name`（provider 未提供自检时以它作项名、为未查；自检抛错时同样以它作项名、ok=false） |
 | `ok` | 这一行没有报告问题；查过且通过要同时看 `skipped` 为 false。false 专指这一行自己报告了问题 |
 | `required` | true 表示必修项，没通过时退出码为 2；false 表示可选项，没通过只表示可选能力缺失（另一个引擎未安装、部署工具链缺项），不影响退出码。未查的行恒为 false |
 | `skipped` | bool，恒有：true 表示这一行没有执行检查，原因在 `detail`，这时 `ok` 恒为 true、`required` 恒为 false；其余行为 false |
 | `detail` | 一句说明：通过时给事实（命令、版本、ARN），失败时给处置办法，未查时给没有检查的原因 |
 | `data_versions` | 只在 `backend.data_versions` 一行出现：`cli` 与 `backend` 各是三个数据版本的对象，键为 `run_record_format` / `worker_protocol` / `backend_interface`，值为正整数；后端没有记下、记下的内容读不懂或读取失败时 `backend` 为 null |
 
-未查的行：未给 `--backend cloud` / `--prefix` 时的 `aws.identity` 与 `backend.reachability`；给了云端参数而 region 或凭证先失败时的 `backend.reachability`（失败本身由其上的 `aws` 段必修项报出）；`backend.data_versions` 没有通过时其后的 `backend.resources`、`backend.worker.default` 与 `backend.devices.project`（失败本身由 `backend.data_versions` 报出；默认 variant 与设备支持之下的各行这时不出现）；没有可比对的引擎时的 `backend.worker.grace`（没有解析到镜像的引擎，或解析到的引擎本机都没有 worker；比了一部分时按已比的部分给结果、`skipped` 为 false，跳过的引擎写在 `detail`）；`provider` 段的占位行在未安装部署 provider、装了多个而未指名、或装上的 provider 不提供自检时。整体能否运行看顶层 `ok` 与退出码，只取决于必修项；某一行查过且通过是 `skipped` 为 false 且 `ok` 为 true；按 `required` 为 true 且 `ok` 为 false 挑阻塞项，不必另看 `skipped`。
+未查的行：steps 目录有误（`steps.dir` 为 ok=false）时定位到 worker 的 `engines.<engine>` 行与 `engines.any`（这时没有问能力自述，可用与否没有判断；两个引擎都没有定位到时 `engines.any` 照常为 ok=false）；未给 `--backend cloud` / `--prefix` 时的 `aws.identity` 与 `backend.reachability`；给了云端参数而 region 或凭证先失败时的 `backend.reachability`（失败本身由其上的 `aws` 段必修项报出）；`backend.data_versions` 没有通过时其后的 `backend.resources`、`backend.worker.default` 与 `backend.devices.project`（失败本身由 `backend.data_versions` 报出；默认 variant 与设备支持之下的各行这时不出现）；没有可比对的引擎时的 `backend.worker.grace`（没有解析到镜像的引擎，或解析到的引擎本机都没有 worker；比了一部分时按已比的部分给结果、`skipped` 为 false，跳过的引擎写在 `detail`）；`provider` 段的占位行在未安装部署 provider、装了多个而未指名、或装上的 provider 不提供自检时。整体能否运行看顶层 `ok` 与退出码，只取决于必修项；某一行查过且通过是 `skipped` 为 false 且 `ok` 为 true；按 `required` 为 true 且 `ok` 为 false 挑阻塞项，不必另看 `skipped`。
 
 ## `gherkai deploy list-workers --json`
 

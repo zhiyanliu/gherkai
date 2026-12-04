@@ -10,7 +10,7 @@
 |---|---|---|
 | ① 写 | 使用方项目的 `steps/*.py`（Nova）/ `steps/*.mts`（Midscene） | `@deterministic(正则, description=…, example=…, keywords=…)` / `deterministic(正则, handler, {description, example, keywords})`；第二参也可以是按句柄种类分键的字典 / 对象（`playwright` 与 `webdriver` 条目，条目的 `uiKinds` × `devices` 覆盖全部组合、可带 `requires`），注册期校验与 step 级 `targets` 的推出规则归 ADR 0050 决策 1，`keywords` 可选 |
 | ② 装 | worker 进程启动的第一件事 | 内建导航条目先注册（脚手架模块 import 副作用），再按 env `GHERKAI_STEPS_DIR` 排序递归加载使用方的文件，注册进**同一张**表 |
-| ③ 查 | `list-deterministic` / `plan` 标注 / `doctor` / `run`·`submit` 的执行前预检（本机后端） | 这些入口都 spawn 一次瞬时 worker（自述或 match 查询），查询的都是这张表 |
+| ③ 查 | `list-deterministic` / `plan` 标注 / `doctor` / `list-engines` / `run`·`submit` 的执行前预检（本机后端） | 这些入口都 spawn 一次瞬时 worker（自述或 match 查询），查询的都是这张表 |
 | ④ 执行 | worker 派发每个 step | 先查这张表（内建导航也是表里的一条），命中后按当前目标取句柄（`selectHandler` / `select_handler`）再调用；命中但目标上没有句柄、或未命中，落到 AI |
 
 handler 怎么写（签名、`ctx` 提供什么、正则具名组如何传参）**不在本文范围**，见使用者向的 [`docs/user-guide/writing-deterministic-steps.md`](../user-guide/writing-deterministic-steps.md)（Python 与 TypeScript 两侧并排）。本文讲的是这四段之间的接缝，例如 handler 抛异常后如何落成判定（见 §1 的映射表）。
@@ -52,7 +52,7 @@ worker 收到的只有 `keyword` + 裸 `text`（+可选多行参数）。派发�
 
 | 入口 | 调用者 | worker 做什么 |
 |---|---|---|
-| `--capabilities`（自述） | `gherkai list-deterministic`、`gherkai plan` 在发匹配查询之前对每个引擎取一次（`_plan_capabilities`，先核 worker 协议版本、不兼容以退出码 2 结束；同一份结果供目标核对（不受支持的目标以退出码 2 结束）与派发标注里按 scope 目标核对命中的 step（`_available_step_targets`））、`doctor` 的 `engines.<engine>`（比 worker 协议版本）、`steps.load.<engine>`、`engines.model.<engine>` 与 `engines.targets.<engine>` 四项（同一次自述）、`run` / `submit` 在本机后端的执行前预检（共用 `_plan_and_preflight`；`run` 侧同一次 spawn 兼定 grace 下限）、`doctor --backend cloud` 比对云端停止宽限、本机后端 `submit` 的后台推进进程启动带墙钟预算的 job 前取 grace 下限（`detached.assemble_local_run` 把 `compose.engine_min_grace` 交给 launcher；这一处不带 steps 目录） | 输出一个 JSON 对象即退出：`deterministic_steps`（`list_registry()` / `listRegistry()`，每项 `pattern` / `description` / `example` / `keywords` / `targets`）+ `targets`（该 worker 支持的测试目标）+ `session_warmup`（是否支持隧道会话预热，本机后端在 `--expose-local` 下的执行前预检据此放行）+ `min_grace_s` + `model_id`（该 worker 起 job 时真会用的模型 id，`doctor` 的 `engines.model.<engine>` 行取它）+ `engine` / `schema_version`；先加载 steps 目录，加载失败同样 fail-loud |
+| `--capabilities`（自述） | `gherkai list-deterministic`、`gherkai plan` 在发匹配查询之前对每个引擎取一次（`_plan_capabilities`，先核 worker 协议版本、不兼容以退出码 2 结束；同一份结果供目标核对（不受支持的目标以退出码 2 结束）与派发标注里按 scope 目标核对命中的 step（`_available_step_targets`））、`doctor` 的 `engines.<engine>`、`list-engines` 与 `run` / `submit` 在本机后端的执行前预检判这个引擎可用与否（三处同一个判断 `compose.check_engine`：定位到、带着 steps 目录取到的自述合约定才算可用；执行前预检共用 `_plan_and_preflight`，`run` 侧同一次 spawn 兼定 grace 下限）、`doctor` 对可用引擎另出的 `steps.load.<engine>`、`engines.model.<engine>` 与 `engines.targets.<engine>` 三项（取自判定它可用的那一次自述）、`doctor --backend cloud` 比对云端停止宽限、本机后端 `submit` 的后台推进进程启动带墙钟预算的 job 前取 grace 下限（`detached.assemble_local_run` 把 `compose.engine_min_grace` 交给 launcher；这一处不带 steps 目录） | 输出一个 JSON 对象即退出：`deterministic_steps`（`list_registry()` / `listRegistry()`，每项 `pattern` / `description` / `example` / `keywords` / `targets`）+ `targets`（该 worker 支持的测试目标）+ `session_warmup`（是否支持隧道会话预热，本机后端在 `--expose-local` 下的执行前预检据此放行）+ `min_grace_s` + `model_id`（该 worker 起 job 时真会用的模型 id，`doctor` 的 `engines.model.<engine>` 行取它）+ `engine` / `schema_version`；先加载 steps 目录，加载失败同样 fail-loud |
 | `--match-steps`（查询） | `gherkai plan` 的派发标注 | 自 stdin 读入原始字节，按与 job 行相同的读法（UTF-8 严格解码、标准 JSON）解出 `{keyword, text}` 数组（`match_query` / `matchQuery`）→ `match_batch` / `matchBatch` → 输出一行 JSON 即退出；输入不合时一条也不回答、以 2 退出 |
 | job 模式（无 flag） | `run` / `submit` 实际执行 | 建立会话、按 §1 派发 |
 
@@ -110,7 +110,7 @@ variant / 默认指针 / revision / digest 这些载体本身（SSM 键、ECR ta
 
 最后一条需要单独说明：Midscene 侧的正确性依靠**两道防线**。一是 `bin.mts` 注册的 resolve hook，把裸 specifier 固定到 worker 自身已加载的那个 URL（禁止从 cwd/argv 推算）；二是 `user-steps.mts` 的零注册检查，把「静默落回 AI」转成「启动失败」。Nova 侧没有这个风险（同进程、绝对包 import 命中同一 module 对象），因此也没有这一层防护，这是**有理由的不对称**，不是遗漏实现。
 
-另有两条筛选规则（自动加载会跳过的文件，跳过它们是约定而非降级）：Nova 排除 `_*`（供相对 import 的辅助模块）与 `test_*`；Midscene 同样排除 `_*`（同一语义的辅助模块面）与 `*.test.*`，只收 `.mts` / `.mjs`。两侧的 `_` 都判定在**路径任一段**上：`_selectors.mts` 与 `_pages/selectors.mts` 同权，辅助模块可按目录分组（被排除的目录整棵目录树不进收集，对它的相对 import 照旧生效）。自查当前状态：`gherkai doctor --steps-dir …` 的 `steps.dir` + `steps.load.<engine>` 两项即这条链的自检（有 steps 目录时 `load.*` 是必修项，没有时降为可选）。
+另有两条筛选规则（自动加载会跳过的文件，跳过它们是约定而非降级）：Nova 排除 `_*`（供相对 import 的辅助模块）与 `test_*`；Midscene 同样排除 `_*`（同一语义的辅助模块面）与 `*.test.*`，只收 `.mts` / `.mjs`。两侧的 `_` 都判定在**路径任一段**上：`_selectors.mts` 与 `_pages/selectors.mts` 同权，辅助模块可按目录分组（被排除的目录整棵目录树不进收集，对它的相对 import 照旧生效）。自查当前状态：`gherkai doctor --steps-dir …` 的 `steps.dir` 与各引擎行即这条链的自检：使用方文件加载失败的引擎带着 steps 目录以非零退出，记为不可用、原因在 `engines.<engine>` 行；可用的引擎另出 `steps.load.<engine>`（可选的展示项）给出加载到的条数。
 
 > 权威：[ADR 0037](../adr/0037-distribution-and-packaging.md) 决策 4（加载失败 fail-loud、提交侧同样前置、裸 specifier 解析与双实例不变量）、[ADR 0036](../adr/0036-deterministic-capability-discovery.md) 决策 4（`plan` 的降级与例外）、[ADR 0038](../adr/0038-worker-image-delivery.md)（variant 解析的存在性一项与缺失时的说明）。
 

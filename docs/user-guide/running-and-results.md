@@ -77,7 +77,7 @@ gherkai explain "$RUN_ID"                                  # 有用例没过时�
 | `gherkai list-runs` | 列出一个后端里的 run，用来找回 run_id：默认列出全部未结束的 run 与最近创建的 20 条已结束的 run。只读，见下「找回 run_id」 | `--backend`、`--report-dir`、`--prefix`、`--status`、`--limit`、`--json` |
 | `gherkai settle-runs [<run_id>]` | 把执行它的 gherkai 进程已不在（本机后端）、或已过允许运行的时间之后再过 5 分钟仍没有结束的 run 记为已结束；不给 run_id 时处理这个后端里全部未结束的 run，本机后端另清理建立 run 时中断留下的暂存目录。见下「结束停住的 run」 | `--dry-run`、`--backend`、`--report-dir`、`--prefix`、`--json` |
 | `gherkai explain <run_id> [<scope_id>]` | 看每一步的证据：问了 AI 什么、AI 看见了什么、为什么这么判。用例没过时先运行这个命令 | `--scenario`、`--step`、`--all`、`--full`、`--json` |
-| `gherkai list-engines` | 列出本机两个引擎 worker 的拉起命令与来源，没装的那个在同一行给出安装提示 | `--json` |
+| `gherkai list-engines` | 列出本机两个引擎能否使用：可用、不可用（附原因）或没有找到 worker（附安装提示），以及 worker 的拉起命令与来源。判断与 `run`、`submit --backend local` 在执行之前做的检查相同，为此会带着解析到的 steps 目录启动每个找到的 worker 一次 | `--steps-dir`、`--json` |
 | `gherkai list-deterministic` | 列出某个引擎支持的确定性 step（含项目 `steps/` 里的），写 feature 时据此复用 | `--engine {midscene,novaact}`（默认 `novaact`）、`--steps-dir`、`--json` |
 | `gherkai doctor` | 只读自检：CLI 版本、引擎 worker、实际使用的模型、`steps/` 加载结果；装了部署工具链（Node、cdk、容器引擎）时连带自检它；给了 `--backend cloud` 或 `--prefix` 时再查凭证、后端资源与后端版本 | `--backend cloud`、`--prefix`、`--report-dir`、`--steps-dir`、`--json` |
 | `gherkai --version` | 打印 CLI 版本 | — |
@@ -174,7 +174,7 @@ job 的墙钟预算从这个 job 被安排执行时起按系统时钟计，前�
 | `explain` | 证据读出来了吗 | 渲染出来了，用例判失败也以退出码 0 结束；判定明细尚未写出同样如此 | — | 参数写错（例如 `--step` 没同时给 `--scenario`）、run 或 scope 查不到、本机后端的报告目录路径太长或其中一层名字太长、这个 run 的运行状态记录读不出、运行记录指向的那一份判定明细读不到（被删除、移动，或没有读它的权限）、提交记录不存在或读不到（云端后端下读不到其中的 job 列表多为凭证缺读它的权限）、云端读不到、CLI 与后端版本不匹配、提交记录的格式版本与本机 CLI 不一致或记录不完整 |
 | `doctor` | 必修项都过了吗 | 全过 | — | 任一必修项失败（可选能力缺失只标 `-`，不影响退出码） |
 | `list-deterministic` | 这个引擎有哪些确定性 step | 列出来了 | — | `--steps-dir` 指的不是目录、worker 定位不到、`steps/` 加载失败、该引擎的 worker 自述失败（多为 worker 与 CLI 版本不一致，处置见 [`troubleshooting.md`](./troubleshooting.md)） |
-| `list-engines` | 这台机器的引擎环境什么样 | 恒 `0`（某个引擎没装正是要展示的信息，不算命令失败） | — | — |
+| `list-engines` | 这台机器的引擎环境什么样 | 列出来了，含引擎不可用或没装（这正是要展示的信息，不算命令失败） | — | `--steps-dir`、环境变量 `GHERKAI_STEPS_DIR` 或配置文件的 `steps-dir` 指的不是目录；项目配置文件不可用（显式给出的路径不存在、不是合法的 TOML、有不认识的键等）。这两种情形不输出列表 |
 | `skill install` | agent skill 装上了吗 | 已安装（`--print` 则已打印正文） | — | `--dir` 不是目录、目标目录里已有不是本命令装的内容、包内 agent skill 缺失、写入失败 |
 
 前台 `run` 运行期间处理了中断时退出码不表示判定：按一次 Ctrl-C（或向 CLI 进程发 SIGTERM），CLI 请求全部 worker 停止并等它们释放会话，然后照常输出汇总与产物位置；退出码为 130（Ctrl-C）或 143（SIGTERM），与各 job 的判定无关。执行中被停下的 job 记 `aborted`（说明「收到中断信号：本 job 被中止」），收到中断时已报完全部结果的 job 不记 `aborted`（worker 收尾之后正常退出的按报出的结果判，非正常退出的记 `error`），还没有启动的 job 记 `skipped`（说明「收到中断信号，本 job 没有启动」，没有判定明细），run 级写下说明「收到中断信号，余下的 job 不再启动」；总状态按各 job 的状态得出：有 job 出错为 `error`，否则有用例失败为 `failed`，否则为 `aborted`。中断之前已经超过允许运行的时间、或已因 `--fail-fast` 不再启动 job 的，说明取先发生的那一种。全部 job 都已结束之后（收尾、生成报告与输出汇总期间）才收到的中断不改变结果，退出码照常按判定给出。给 worker 的释放宽限由 `--grace` 指定，到期强制结束 worker、再收集结果，再按一次 Ctrl-C 则立即强制结束，已报完全部结果、仍在收尾的 job 这时同样被结束，记 `aborted`。强制结束后会话可能来不及释放、继续计费，请到 AWS 控制台核对并手动停止（设备目标看 Device Farm 的远程访问会话，桌面目标看 AgentCore 的浏览器会话）。用 `kill -9` 结束本机 CLI 进程时 worker 收不到任何通知，通常在 CLI 退出后的几秒内检测到并开始释放会话；CLI 已退出但尚未被它的父进程回收、或进程号已被复用时，这项检测可能延后或不触发。释放完成所需的时间取决于当时正在执行的操作与收尾。

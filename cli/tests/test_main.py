@@ -557,10 +557,11 @@ def test_plan_exits_2_without_match_query_when_protocol_version_unreadable(tmp_p
 
 
 @pytest.mark.parametrize("failure", [
-    compose.WorkerIncompatibleError("novaact", "引擎 novaact 的 worker 的能力自述不合 worker 协议版本 2 的约定：model_id（所用的模型）不是非空字符串。没有用它执行。",
+    compose.WorkerIncompatibleError("novaact", "引擎 novaact 的 worker 的能力自述不合 worker 协议版本 2 的约定：model_id（所用的模型）不是非空字符串",
                                     reported_protocol_version=2),
     compose.WorkerIncompatibleError("novaact", "要问的是引擎 novaact 的 worker，回答的却自称 'midscene'——这个引擎的 worker 路径指错了？（检查 GHERKAI_WORKER_*_CMD）",
-                                    reported_protocol_version=2),
+                                    reported_protocol_version=2,
+                                    message="要问的是引擎 novaact 的 worker，回答的却自称 'midscene'——这个引擎的 worker 路径指错了？（检查 GHERKAI_WORKER_*_CMD）"),
     ValueError("环境变量 NOVA_ACT_TIMEOUT_S 须是正整数秒（单个 AI 操作的时间上界），当前值：'120s'。改成整数秒（如 120），或删掉它使用默认值 120。"),
     compose.WorkerSelfDescribeError("novaact", 2, "demo.py：SyntaxError", "能力自述"),
 ])
@@ -2601,26 +2602,29 @@ def test_run_and_submit_exit_2_before_spawn_when_user_steps_fail(tmp_path, monke
 
 
 def test_incompatible_self_description_is_relayed_without_worker_cause_hint(tmp_path, monkeypatch, capsys):
-    """自述取到了、协议版本相同而其余部分不合约定：run、list-deterministic 以退出码 2 结束，doctor 落进 steps.load 行，三处都原样输出
-    compose 给的那一句，不加「自述失败」的前缀、不接「以 worker 自己的报错为准」的成因提示——这句诊断出自命令行工具自己的契约核对，
-    不是 worker 的报错（ADR 0036「5.」末段：消费者按异常类区分）。doctor 的引擎行照常可用：协议版本比过、相同。"""
-    sentence = "引擎 novaact 的 worker 的能力自述不合 worker 协议版本 2 的约定：缺 targets（支持的测试目标）。没有用它执行。"
+    """自述取到了、协议版本相同而其余部分不合约定：run、list-deterministic 以退出码 2 结束，原样输出 compose 给的那一句，不加「自述失败」
+    的前缀、不接「以 worker 自己的报错为准」的成因提示——这句诊断出自命令行工具自己的契约核对，不是 worker 的报错（ADR 0036「5.」末段：
+    消费者按异常类区分）。doctor 把这个引擎记为不可用，引擎行在定位结果之后写同一个原因、不带「没有用它执行。」（ADR 0041 决策四）。"""
+    reason = "引擎 novaact 的 worker 的能力自述不合 worker 协议版本 2 的约定：缺 targets（支持的测试目标）"
+    sentence = f"{reason}。没有用它执行。"
     _fake_locator(monkeypatch)
     _no_provider(monkeypatch)
     monkeypatch.delenv("GHERKAI_STEPS_DIR", raising=False)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, **kw: (_ for _ in ()).throw(
-        compose.WorkerIncompatibleError(engine, sentence, reported_protocol_version=compose.WORKER_PROTOCOL_VERSION)))
+        compose.WorkerIncompatibleError(engine, reason, reported_protocol_version=compose.WORKER_PROTOCOL_VERSION)))
     monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("自述不兼容时不应起 job"))
     assert m.main(["run", str(_write_feature(tmp_path)), "--no-report"]) == 2
     assert m.main(["list-deterministic"]) == 2
     err = capsys.readouterr().err
     assert err == f"{sentence}\n" * 2 or (err.count(sentence) == 2 and "自述失败" not in err)
     assert "以 worker 自己的报错为准" not in err and "list-deterministic 失败" not in err
-    assert m.main(["doctor", "--json"]) == 0  # 无 steps/ 目录：自述失败只是可选项
+    assert m.main(["doctor", "--json"]) == 2  # 唯一定位到的引擎不可用：本机后端的聚合项失败
     by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
-    assert by[("steps", "load.novaact")]["detail"] == f"worker 自述失败：{sentence}"
-    assert by[("engines", "novaact")]["ok"] and "未比对" not in by[("engines", "novaact")]["detail"]
+    row = by[("engines", "novaact")]
+    assert (row["ok"], row["required"], row["skipped"]) == (False, False, False)
+    assert row["detail"] == f"python -m gherkai_worker_novaact（同 venv 模块 gherkai_worker_novaact）；{reason}"
+    assert ("steps", "load.novaact") not in by
 
 
 def _mismatch(engine: str, *, worker: int = 1, cli_version: "str | None" = "1.5.0") -> compose.WorkerProtocolMismatchError:
@@ -2676,9 +2680,9 @@ def test_old_worker_with_another_protocol_version_stops_run_submit_and_list_dete
 
 
 def test_doctor_engine_row_reports_protocol_mismatch_as_unavailable(tmp_path, monkeypatch, capsys):
-    """doctor 的本机引擎行：定位到了、自述报出的协议版本与本机不同 → 这个引擎不可用（可选项），说明只陈述两边的值、不加固定话（ADR 0037
-    决策 7「各入口比什么」的 doctor 一段、0041 决策四）；不出它的模型、目标与加载行（下游各行只对可用的引擎）。另一个引擎可用时聚合项
-    通过；两个都不同时聚合项（本机后端必修）失败，退出码 2。"""
+    """doctor 的本机引擎行：定位到了、自述报出的协议版本与本机不同 → 这个引擎不可用（可选项），定位结果之后的原因陈述两边的值、不加
+    「没有用它执行。」与固定话（ADR 0037 决策 7「各入口比什么」的 doctor 一段、0041 决策四）；不出它的模型、目标与加载行（下游各行只对
+    可用的引擎）。另一个引擎可用时聚合项通过；两个都不同时聚合项（本机后端必修）失败，退出码 2。"""
     _fake_locator(monkeypatch, available=("novaact", "midscene"))
     _no_provider(monkeypatch)
     monkeypatch.delenv("GHERKAI_STEPS_DIR", raising=False)
@@ -2696,7 +2700,8 @@ def test_doctor_engine_row_reports_protocol_mismatch_as_unavailable(tmp_path, mo
     by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
     row = by[("engines", "novaact")]
     assert (row["ok"], row["required"], row["skipped"]) == (False, False, False)
-    assert row["detail"] == ("python -m gherkai_worker_novaact（同 venv 模块 gherkai_worker_novaact）；这个 worker 报出的 worker 协议版本是 1，"
+    assert row["detail"] == ("python -m gherkai_worker_novaact（同 venv 模块 gherkai_worker_novaact）；引擎 novaact 的 worker"
+                             "（python -m gherkai_worker_novaact）报出的 worker 协议版本是 1，"
                              f"本机 gherkai 1.5.0 是 {compose.WORKER_PROTOCOL_VERSION}")
     assert "数据版本相同的两方才能一起使用" not in json.dumps(list(by.values()), ensure_ascii=False)
     assert by[("engines", "midscene")]["ok"] and by[("engines", "any")]["ok"]
@@ -2712,28 +2717,40 @@ def test_doctor_engine_row_reports_protocol_mismatch_as_unavailable(tmp_path, mo
     assert "（见上两行）" in by[("engines", "any")]["detail"]
 
 
-def test_doctor_engine_row_says_when_the_protocol_version_was_not_compared(tmp_path, monkeypatch, capsys):
-    """没有读出协议版本的引擎（自述非零退出、读不出它、steps 目录有误而没有问）照定位链的结果算可用，说明里交代没有比对；失败本身由
-    steps 段报（ADR 0041 决策四「部分检查没做时在说明里交代」）。"""
+def test_doctor_engine_whose_self_description_fails_or_has_no_protocol_version_is_unavailable(tmp_path, monkeypatch, capsys):
+    """问到能力自述而失败（以非零退出）或读不出它的协议版本的引擎不可用：引擎行 ok=false、可选，定位结果之后写原因；它不出模型、目标
+    与加载各行；两个都不可用时本机后端的聚合项失败。steps 目录有误时不问自述，定位到的引擎行与聚合项记未查（ADR 0041 决策四）。"""
     _fake_locator(monkeypatch, available=("novaact", "midscene"))
     _no_provider(monkeypatch)
     monkeypatch.delenv("GHERKAI_STEPS_DIR", raising=False)
     monkeypatch.chdir(tmp_path)
     failures = {"novaact": compose.WorkerSelfDescribeError("novaact", 2, "boom", "能力自述"),
                 "midscene": compose.WorkerIncompatibleError(
-                    "midscene", "引擎 midscene 的 worker 的能力自述输出不是 JSON 对象，读不出它的 worker 协议版本。没有用它执行。",
+                    "midscene", "引擎 midscene 的 worker 的能力自述输出不是 JSON 对象，读不出它的 worker 协议版本",
                     reported_protocol_version=None)}
     monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, **kw: (_ for _ in ()).throw(failures[engine]))
-    assert m.main(["doctor", "--json"]) == 0
+    assert m.main(["doctor", "--json"]) == 2
     by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
-    for engine in ("novaact", "midscene"):
-        assert by[("engines", engine)]["ok"], engine
-        assert by[("engines", engine)]["detail"].endswith("；没有读出它的 worker 协议版本，未比对"), engine
-        assert not by[("steps", f"load.{engine}")]["ok"], engine
-    assert by[("engines", "any")]["ok"]
+    located = {e: f"python -m gherkai_worker_{e}（同 venv 模块 gherkai_worker_{e}）" for e in failures}
+    assert by[("engines", "novaact")]["detail"] == (f"{located['novaact']}；引擎 novaact 的 能力自述失败（退出码 2）：boom"
+                                                    f"{compose.SELF_DESCRIBE_CAUSES}")
+    assert by[("engines", "midscene")]["detail"] == (f"{located['midscene']}；引擎 midscene 的 worker 的能力自述输出不是 JSON 对象，"
+                                                     "读不出它的 worker 协议版本")
+    for engine in failures:
+        assert (by[("engines", engine)]["ok"], by[("engines", engine)]["required"], by[("engines", engine)]["skipped"]) == (
+            False, False, False), engine
+        for name in (("engines", f"model.{engine}"), ("engines", f"targets.{engine}"), ("steps", f"load.{engine}")):
+            assert name not in by, name
+    any_row = by[("engines", "any")]
+    assert (any_row["ok"], any_row["required"], any_row["skipped"]) == (False, True, False)
     assert m.main(["doctor", "--json", "--steps-dir", str(tmp_path / "missing")]) == 2  # steps 目录有误：没有问自述
     by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
-    assert by[("engines", "novaact")]["detail"].endswith("未比对") and not by[("steps", "dir")]["ok"]
+    for engine in failures:
+        row = by[("engines", engine)]
+        assert (row["ok"], row["required"], row["skipped"]) == (True, False, True), engine
+        assert row["detail"].startswith(located[engine] + "；未查"), engine
+    assert (by[("engines", "any")]["ok"], by[("engines", "any")]["skipped"]) == (True, True)
+    assert not by[("steps", "dir")]["ok"] and by[("steps", "dir")]["required"]
 
 
 def test_plan_rejects_a_directory_as_feature(tmp_path, capsys):
@@ -3027,12 +3044,13 @@ def test_local_entries_launch_the_worker_of_the_cli_release_when_only_the_fourth
     compose._CAPABILITIES_CACHE.clear()
     assert m.main(["plan", str(feat)]) == 0
     assert "标注降级" not in capsys.readouterr().err
-    assert spawned == [pinned + [flag] for flag in ("--capabilities", "--capabilities", "--capabilities", "--match-steps")]
+    # list-engines 判引擎可用也问一次能力自述（ADR 0041 决策三），与 run、doctor、plan 各一次
+    assert spawned == [pinned + [flag] for flag in ("--capabilities",) * 4 + ("--match-steps",)]
 
 
 def test_doctor_local_json_checks_and_exit_codes(tmp_path, monkeypatch, capsys):
     """local 自检：引擎（一缺一在→any ok）、steps 目录加载、云端两项与未装的 provider 标未查；全 required ok → 0；
-    steps 加载失败 → 2（agent 据退出码分流）。"""
+    唯一定位到的引擎 steps 加载失败 → 它不可用、聚合项失败 → 2（agent 据退出码分流）。"""
     _fake_locator(monkeypatch)
     _no_provider(monkeypatch)
     steps = tmp_path / "steps"; steps.mkdir()
@@ -3080,10 +3098,12 @@ def test_doctor_local_json_checks_and_exit_codes(tmp_path, monkeypatch, capsys):
     def boom(engine, *, cli_version, steps_dir=None, timeout_s=60.0):
         raise RuntimeError("worker 自述以退出码 1 结束：steps/login.py 第 3 行 SyntaxError")  # doctor 对任何加载异常都原样转述
     monkeypatch.setattr(m.compose, "query_capabilities", boom)
+    # 唯一定位到的引擎带着 steps 目录问自述失败：它不可用、原因在引擎行，本机后端的聚合项因此失败
     assert m.main(["doctor", "--json", "--steps-dir", str(steps)]) == 2
     doc = json.loads(capsys.readouterr().out)
-    bad = next(c for c in doc["checks"] if c["name"] == "load.novaact")
-    assert doc["ok"] is False and bad["ok"] is False and "SyntaxError" in bad["detail"]
+    by = {(c["section"], c["name"]): c for c in doc["checks"]}
+    assert doc["ok"] is False and by[("engines", "novaact")]["ok"] is False and "SyntaxError" in by[("engines", "novaact")]["detail"]
+    assert ("steps", "load.novaact") not in by and by[("engines", "any")]["ok"] is False
 
 
 def test_doctor_no_engine_at_all_fails_locally_but_not_for_cloud(monkeypatch, capsys):
@@ -3944,15 +3964,27 @@ def test_doctor_provider_installed_but_broken_is_required_failure(monkeypatch, c
     assert row["skipped"] is True and row["ok"] is True and row["required"] is False and "多个部署 provider" in row["detail"]
 
 
-def test_doctor_runs_worker_self_describe_even_without_steps_dir(monkeypatch, capsys):
-    """无 steps/ 目录也对可用引擎执行一次自述（验 worker 起得来），但只作可选项：自述失败不改退出码。"""
-    _fake_locator(monkeypatch); _no_provider(monkeypatch)
-    monkeypatch.chdir(monkeypatch._temp_dir if hasattr(monkeypatch, "_temp_dir") else ".")
+def test_doctor_runs_worker_self_describe_even_without_steps_dir(tmp_path, monkeypatch, capsys):
+    """无 steps/ 目录也对定位到的引擎执行一次自述（验 worker 起得来）：自述失败的引擎不可用，引擎行是可选项；另一个引擎可用时不改退出码。"""
+    _fake_locator(monkeypatch, available=("novaact", "midscene")); _no_provider(monkeypatch)
+    monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("GHERKAI_STEPS_DIR", raising=False)
-    monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, *, cli_version, steps_dir=None, timeout_s=60.0: (_ for _ in ()).throw(RuntimeError("worker 起不来")))
+    stubbed = compose.query_capabilities
+    asked: list[tuple[str, object]] = []
+
+    def caps(engine, **kw):
+        asked.append((engine, kw.get("steps_dir")))
+        if engine == "novaact":
+            raise RuntimeError("worker 起不来")
+        return stubbed(engine, **kw)
+
+    monkeypatch.setattr(m.compose, "query_capabilities", caps)
     assert m.main(["doctor", "--json"]) == 0
     by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
-    assert not by[("steps", "load.novaact")]["ok"] and by[("steps", "load.novaact")]["required"] is False
+    assert sorted(asked) == [("midscene", None), ("novaact", None)]
+    assert (by[("engines", "novaact")]["ok"], by[("engines", "novaact")]["required"]) == (False, False)
+    assert by[("engines", "novaact")]["detail"].endswith("；worker 起不来")
+    assert ("steps", "load.novaact") not in by and by[("steps", "load.midscene")]["ok"]
 
 
 def test_doctor_reports_worker_self_reported_model(tmp_path, monkeypatch, capsys):
@@ -4015,16 +4047,23 @@ def test_doctor_reports_worker_targets_with_session_limit_minutes(tmp_path, monk
 
 def test_doctor_omits_model_row_when_self_describe_fails(tmp_path, monkeypatch, capsys):
     """自述失败（不认能力自述这个入口 / 起不来 / 使用方 steps 报错）→ **没有** 模型行：模型未知就不出这一行，
-    不拿占位符冒充事实（失败本身由 steps.load 那行报）。"""
-    _fake_locator(monkeypatch); _no_provider(monkeypatch)
+    不拿占位符冒充事实（失败本身由这个引擎的引擎行报）。"""
+    _fake_locator(monkeypatch, available=("novaact", "midscene")); _no_provider(monkeypatch)
     monkeypatch.delenv("GHERKAI_STEPS_DIR", raising=False); monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, **kw: (_ for _ in ()).throw(
-        compose.WorkerSelfDescribeError(engine, 2, "unrecognized arguments: --capabilities", "能力自述")))
-    assert m.main(["doctor", "--json"]) == 0  # 无 steps/ 目录 → 自述失败只是可选项
+    stubbed = compose.query_capabilities
+
+    def caps(engine, **kw):
+        if engine == "novaact":
+            raise compose.WorkerSelfDescribeError(engine, 2, "unrecognized arguments: --capabilities", "能力自述")
+        return stubbed(engine, **kw)
+
+    monkeypatch.setattr(m.compose, "query_capabilities", caps)
+    assert m.main(["doctor", "--json"]) == 0  # 另一个引擎可用：聚合项通过
     by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
     assert ("engines", "model.novaact") not in by
     assert ("engines", "targets.novaact") not in by  # 目标行与模型行同一口径：自述失败就不出
-    assert not by[("steps", "load.novaact")]["ok"]
+    assert ("steps", "load.novaact") not in by and not by[("engines", "novaact")]["ok"]
+    assert ("engines", "model.midscene") in by and ("steps", "load.midscene") in by
 
 
 def test_doctor_steps_dir_error_reason_lands_in_json_detail(tmp_path, monkeypatch, capsys):

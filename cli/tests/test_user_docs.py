@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import argparse
 import re
 from pathlib import Path
 
@@ -391,6 +392,27 @@ def test_final_transcript_exemption_follows_the_manifest_hash(tmp_path):
     assert not final_transcript(narration)
     labels = {label for _, label, _ in scan("user-doc", narration)}
     assert {"口头语或自造复合词", "正文箭头", "内部指代", "裸 WP 编号", "退役旧名"} <= labels
+
+
+@pytest.mark.parametrize("flag, label", [("--config", "`--config FILE`"), ("--steps-dir", "`--steps-dir DIR`")])
+def test_cross_command_option_rows_list_exactly_the_commands_that_have_the_option(flag, label):
+    """configuration.md 跨命令选项表里 `--config FILE` 与 `--steps-dir DIR` 两行的「出现在」一列，与 argparse 按差集对照：列出的命令恰是
+    带这个选项的子命令（不含使用方不直接调用的、以下划线开头的入口）；`--config` 另对照读项目配置文件的命令名单
+    `settings.CONFIG_COMMANDS`。有命令开始读配置文件或加上 `--steps-dir` 而这一页没有跟上，或这一页多列了命令，即红。"""
+    from gherkai_cli import __main__ as m
+    from gherkai_cli import settings
+
+    parser = m._build_parser()
+    sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    having = {name for name, p in sub.choices.items()
+              if not name.startswith("_") and any(flag in a.option_strings for a in p._actions)}
+    rows = [line for line in (USER_GUIDE / "configuration.md").read_text(encoding="utf-8").splitlines()
+            if line.startswith(f"| {label} |")]
+    assert len(rows) == 1, f"configuration.md 里应恰有一行 {label}"
+    listed = set(re.findall(r"`([a-z][a-z-]*)`", rows[0].split("|")[2]))
+    assert listed == having, f"{label} 一行列出的命令与 argparse 不符：多列 {sorted(listed - having)}，漏列 {sorted(having - listed)}"
+    if flag == "--config":
+        assert having == set(settings.CONFIG_COMMANDS)
 
 
 def test_supported_filesystem_list_in_user_docs_matches_the_code():

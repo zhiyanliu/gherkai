@@ -16,7 +16,7 @@ gherkai doctor --json             # 机读 {ok, checks[]}
 |---|---|
 | `✓` | 查过且通过 |
 | `✗` | **必修项**没通过 |
-| `-` | 查过、可选项没通过，不影响退出码（例如另一个引擎没装、部署工具链不全、项目里还有未结束的远程访问会话） |
+| `-` | 查过、可选项没通过，不影响退出码（例如另一个引擎没装或不可用、部署工具链不全、项目里还有未结束的远程访问会话） |
 | `·` | 未查：这一行这次没有检查，说明列写着原因（例如没给云端参数、前面的凭证检查已失败、没装部署 extra）。不影响退出码，也不表示那一部分没有问题 |
 
 有未查的行时，表格下方的结论行会点明 `·` 的含义。退出码规则与 `--json` 每项的字段见[开始使用](./getting-started.md)的「用 doctor 自检」。下表说明每一行在查什么、判 `✗` 时怎么办。
@@ -27,12 +27,12 @@ gherkai doctor --json             # 机读 {ok, checks[]}
 |---|---|---|
 | `cli.version` | 总是 | CLI 版本与 Python 版本。展示项 |
 | `config.file` | 总是 | 本次加载的项目配置文件路径；没有加载时注明按 `--config`、环境变量 `GHERKAI_CONFIG`、当前目录的 `gherkai.toml` 依次查找。展示项 |
-| `engines.novaact`、`engines.midscene` | 总是 | 该引擎 worker 的拉起命令与来源；找不到时这一行就是该引擎的安装指引。单个引擎缺失只标 `-` |
-| `engines.any` | 总是 | 至少一个引擎的 worker 可用（本机运行的前提）。必修；`--backend cloud` 下降为可选，因为云端 worker 在容器里运行 |
-| `engines.model.<引擎>` | 该引擎 worker 自述成功时 | 这台机器起 job 时**实际会用**的模型 id，由 worker 自报。展示项 |
-| `engines.targets.<引擎>` | 该引擎 worker 自述成功时 | 该引擎 worker 支持的测试目标（桌面网页、Android 网页这类名称），带会话上限的目标附分钟数；由 worker 自报，不支持设备不算失败。展示项；两引擎的能力矩阵见 [`engines.md`](./engines.md) |
+| `engines.novaact`、`engines.midscene` | 总是 | 该引擎在本机能否使用：找到 worker 之后，带着解析到的 steps 目录启动它一次、读取它报告的能力，worker 正常回答且与这个版本的 gherkai 兼容才算可用，与 `run`、`submit --backend local` 在执行之前做的检查相同。说明列先写 worker 的拉起命令与来源；不可用时接着写原因，例如 worker 以非零退出码结束时的退出码与它的报错（`steps/` 里有文件加载失败也是这种情形）、两边的 worker 协议版本；找不到 worker 时这一行是该引擎的安装指引。都是可选项，不可用只标 `-`：用到这个引擎的 `run` 与 `submit --backend local` 在执行之前以同一个原因、退出码 2 结束（`submit --backend cloud` 不用本机 worker，不受影响）。`steps.dir` 判 `✗` 时不启动 worker，找到了 worker 的引擎这一行标 `·` |
+| `engines.any` | 总是 | 至少一个引擎可用（本机运行的前提），由两个引擎行推出：有一个可用即通过，两个都不可用时失败；`steps.dir` 判 `✗` 而有引擎行标 `·` 时这一行也标 `·`。必修；`--backend cloud` 下降为可选，因为云端 worker 在容器里运行。这一行通过时仍可能有一个引擎不可用：自检以退出码 0 结束时，表格下方另有一句点名找到了 worker 却不可用的引擎，以及 `GHERKAI_WORKER_<引擎>_CMD` 给出的拉起命令无法解析的引擎（没装的引擎不点名） |
+| `engines.model.<引擎>` | 该引擎可用时 | 这台机器起 job 时**实际会用**的模型 id，由 worker 自报。展示项 |
+| `engines.targets.<引擎>` | 该引擎可用时 | 该引擎 worker 支持的测试目标（桌面网页、Android 网页这类名称），带会话上限的目标附分钟数；由 worker 自报，不支持设备不算失败。展示项；两引擎的能力矩阵见 [`engines.md`](./engines.md) |
 | `steps.dir` | 总是 | 解析到的确定性 step 目录。没有 `steps/` 目录是多数项目的常态；`--steps-dir`、`GHERKAI_STEPS_DIR` 或配置文件的 `steps-dir` 指的路径不是目录时是必修失败 |
-| `steps.load.<引擎>` | 每个可用引擎（`steps.dir` 判 `✗` 时不查询 worker 的能力自述，本行与 `engines.model.<引擎>`、`engines.targets.<引擎>` 都不出现） | 该引擎加载到多少条确定性 step（含内建）。有 steps 目录时必修，没有时只是可选 |
+| `steps.load.<引擎>` | 该引擎可用时 | 该引擎加载到多少条确定性 step（含内建的；没有 steps 目录时只有内建的）。展示项。`steps/` 里有文件加载失败时这个引擎不可用，这一行不出现，原因写在它的 `engines.<引擎>` 行 |
 | `aws.region` | 云端（region 只剩 profile 配置这一处可取时——`--profile` / `AWS_PROFILE` / 配置文件 `[common]` 的 `profile` 指的 profile 读不出来，这一行不出现，失败报在 `aws.identity` 那行） | 落实到的 region。五处都没有 region 时必修失败 |
 | `aws.identity` | 总是（云端而 `aws.region` 判 `✗` 时不出现） | 调用者身份。凭证不可用或 profile 名不存在时必修失败；未给云端参数时这一行标 `·`，说明为「未查（给 --backend cloud 或 --prefix 才查云端）」 |
 | `backend.reachability` | 未给云端参数时，或给了云端参数而 `aws.region`、`aws.identity` 先失败时（两者都通过就没有这一行，下面几行即实际探测结果） | 这一行只交代云端为什么没查，总是标 `·`：三种情形的说明依次为「未查（同上）」/「未查：region 未能解析」/「未查：AWS 身份检查未通过」。后两种情形下真正的失败在它上面那一行（标 `✗`），`backend.*` 其余各行都不出现 |

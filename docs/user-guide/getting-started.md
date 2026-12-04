@@ -27,7 +27,7 @@ pipx install --python 3.13 --fetch-python missing gherkai   # 不用 uv 时改�
 
 pipx 那一行的 `--python 3.13` 是必要的：pipx 只在请求了某个版本、而本机又没有它时才下载解释器，不指定版本就会用默认解释器，默认解释器低于 3.13 时安装失败。
 
-Nova Act 的 worker 随 `[local]` extra 装进同一个 Python 环境，Midscene 的 worker 是 Node 包、走 npm。`npm i -g` 写入 npm 的全局目录：该目录属于系统时（如发行版自带的 Node 把全局包放在 `/usr/lib/node_modules`），安装与升级都要加 `sudo`，否则报 `EACCES`；不想用 `sudo` 就先把全局目录改到用户目录（`npm config set prefix ~/.npm-global`，并把其下的 `bin` 加进 PATH）。只用 `--backend cloud` 提交的人两个都不用装，worker 运行在云端。`gherkai list-engines` 打印本机检测到哪个引擎可用，缺的那个在同一行给出安装命令。用 pipx 或 uvx 装 extra 时，包名写成 `'gherkai[local]'`。
+Nova Act 的 worker 随 `[local]` extra 装进同一个 Python 环境，Midscene 的 worker 是 Node 包、走 npm。`npm i -g` 写入 npm 的全局目录：该目录属于系统时（如发行版自带的 Node 把全局包放在 `/usr/lib/node_modules`），安装与升级都要加 `sudo`，否则报 `EACCES`；不想用 `sudo` 就先把全局目录改到用户目录（`npm config set prefix ~/.npm-global`，并把其下的 `bin` 加进 PATH）。只用 `--backend cloud` 提交的人两个都不用装，worker 运行在云端。`gherkai list-engines` 打印本机哪个引擎能用：装好的 worker 会被启动一次、确认它能正常回答，不能用的那个在同一行写出原因，没装的那个在同一行给出安装命令；项目有自己的确定性 step 时，它与 `run` 一样读 `--steps-dir`、环境变量 `GHERKAI_STEPS_DIR` 或项目配置文件（`--config`）里的 `steps-dir`。用 pipx 或 uvx 装 extra 时，包名写成 `'gherkai[local]'`。
 
 tunnel 组件只在用 `--expose-local` 时需要，安装时要与已经装的其它组件一并列出（只往云端提交的人写 `'gherkai[tunnel]'`）；它是 ngrok 官方的 Python SDK，机器上不需要 ngrok 可执行文件，另需在环境变量 `NGROK_AUTHTOKEN` 里给出 ngrok 账号的令牌，见[测本机应用](./local-app-testing.md)。
 
@@ -89,7 +89,7 @@ gherkai doctor --backend cloud --prefix gherkai-    # 连带查凭证、region �
 │ ✓    │ config.file               │ 未使用配置文件（按 --config、环境变量 GHERKAI_CONFIG、当前目录的 gherkai.toml 查找）            │
 │ -    │ engines.midscene          │ 引擎 midscene 的 worker 运行时未找到。装法：npm i -g @gherkai/worker-midscene（需 Node ≥ 22）…… │
 │ ✓    │ engines.novaact           │ /path/to/python3 -m gherkai_worker_novaact（同 venv 模块 gherkai_worker_novaact）               │
-│ ✓    │ engines.any               │ 至少一个引擎的 worker 可用                                                                      │
+│ ✓    │ engines.any               │ 至少一个引擎可用                                                                                │
 │ ✓    │ engines.model.novaact     │ 模型 nova-act-v1.0（本机 worker 自报）                                                          │
 │ ✓    │ engines.targets.novaact   │ 支持的测试目标：桌面网页（本机 worker 自报）                                                    │
 │ ✓    │ steps.dir                 │ 无 steps/ 目录：只有内建确定性 step                                                             │

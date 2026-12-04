@@ -203,8 +203,19 @@ class WorkerCmd:
 # 非 job 入口的失败按成因分三类、各由一个异常类表达（ADR 0036「5.」末段），调用点据类分叉、不解析消息文本：
 # WorkerSelfDescribeError（worker 起来了但非零退出）、WorkerIncompatibleError（取到了、与命令行工具不兼容，协议版本不同是它的
 # 子类 WorkerProtocolMismatchError）、WorkerUnavailableError（取不到，WorkerNotFoundError 是它的子类）。前两类在任何调用点都不降级
-# （`run` / `submit` / `list-deterministic` / `plan` 以退出码 2 结束，doctor 记为失败项或这个引擎不可用）；只有取不到可由调用点降级
+# （`run` / `submit` / `list-deterministic` / `plan` 以退出码 2 结束，doctor 与 list-engines 记这个引擎不可用）；只有取不到可由调用点降级
 # （`plan` 的标注与目标核对）。
+
+# 能力自述不兼容时，停下的入口（执行前预检、plan、list-deterministic）在原因之后接的那一句：它说的是命令为什么停下，doctor 与
+# list-engines 不执行 job、不接它（ADR 0037 决策 7「各入口比什么」的 doctor 一段本机一条）
+NOT_RUN_WITH_IT = "没有用它执行。"
+# worker 非零退出时接在原因之后的两种常见成因：该入口会加载使用方 steps，非零退出既可能是那些文件加载失败，也可能是这个 worker 不认
+# 能力自述这个入口、读 job 行时又不先做自检（掉进 job 模式读到空 stdin、解析失败即退，如有这个入口之前的版本）；只转述 worker 的 stderr
+# 时，后一种只剩一句与成因无关的 JSON 解析错。成因只陈述事实，不要求使用者对齐两边的发行版本、不说该升哪一边（ADR 0037 决策 7 总则 2、4）。
+# 只接在 WorkerSelfDescribeError 之后：自述取到了而不兼容（WorkerIncompatibleError）与取不到时，消息本身就是诊断。在 job 模式先自检 job 行的
+# worker（本仓库的两个 worker）不认这个入口时以 0 退出、stdout 是一条拒绝事件，归不兼容（读不出协议版本那一句，见 `_ask_worker`），不接这一句。
+SELF_DESCRIBE_CAUSES = ("（以 worker 自己的报错为准；若它只报了一句解析错误、没说原因，常见成因是 steps/ 目录里的"
+                        "文件加载失败，或这个 worker 不认能力自述这个入口）")
 
 
 class WorkerSelfDescribeError(RuntimeError):
@@ -220,22 +231,25 @@ class WorkerSelfDescribeError(RuntimeError):
 class WorkerIncompatibleError(RuntimeError):
     """能力自述**取到了、与命令行工具不兼容**：stdout 解析成 JSON 之后，读不出它的 worker 协议版本（不是 JSON 对象，或
     `schema_version` 缺席、不是整数）、协议版本与命令行工具的不同（子类 `WorkerProtocolMismatchError`），或协议版本相同而其余部分
-    不合约定（ADR 0036「5.」、0037 决策 7「说明的要点」表「本机 worker 的自述不合约定」一行）。消息是给使用方看的整句，调用点原样
-    输出；一律以退出码 2 结束、不降级——不兼容不是「环境没装」，降级成无标注会把它藏起来。
+    不合约定（ADR 0036「5.」、0037 决策 7「说明的要点」表「本机 worker 的自述不合约定」一行）。一律以退出码 2 结束、不降级——不兼容
+    不是「环境没装」，降级成无标注会把它藏起来。
 
-    reported_protocol_version：自述报出的 worker 协议版本；读不出时为 None。协议版本相同而其余部分不合约定时，它就是命令行工具的
-    值（doctor 据此分辨这个引擎的协议版本比过没有）。"""
+    reason：只陈述不合的是什么的那一句，doctor 的引擎行与 list-engines 写它（`EngineCheck.reason`）。消息（`str(e)`）是停下的入口原样
+    输出的整句：缺省是原因之后接「没有用它执行。」；原因本身已是整句、不接这一句的（自称别的引擎）给 message 覆盖。
+    reported_protocol_version：自述报出的 worker 协议版本；读不出时为 None。"""
 
-    def __init__(self, engine: str, message: str, *, reported_protocol_version: int | None) -> None:
+    def __init__(self, engine: str, reason: str, *, reported_protocol_version: int | None, message: str | None = None) -> None:
         self.engine = engine
+        self.reason = reason
         self.reported_protocol_version = reported_protocol_version
-        super().__init__(message)
+        super().__init__(f"{reason}。{NOT_RUN_WITH_IT}" if message is None else message)
 
 
 class WorkerProtocolMismatchError(WorkerIncompatibleError):
     """本机 worker 的能力自述报出的 worker 协议版本与命令行工具的不同：数据版本不合（ADR 0037 决策 7「说明的要点」表「本机 worker 的
-    协议版本不同」一行）。说明陈述引擎、worker 的拉起命令、两边的协议版本与命令行工具的发行版本，末尾带固定话；`run`、`submit`、`plan`、
-    `list-deterministic` 原样输出这一句。doctor 不用这一句：它按字段自己写引擎那一行（不加固定话，ADR 0041 决策四）。
+    协议版本不同」一行）。原因陈述引擎、worker 的拉起命令、两边的协议版本与命令行工具的发行版本；`run`、`submit`、`plan`、
+    `list-deterministic` 原样输出的整句在原因之后接「没有用它执行。」与固定话，doctor 与 list-engines 只写原因、不加固定话（ADR 0037
+    决策 7 总则 4 的例外：命令不因它停下）。
 
     worker_cmd：拉起这个 worker 的命令（定位链的结果）；cli_protocol_version：命令行工具的 worker 协议版本；cli_version：命令行工具的
     发行版本，取不到时为 None（说明里写「未知」）。"""
@@ -245,11 +259,10 @@ class WorkerProtocolMismatchError(WorkerIncompatibleError):
         self.worker_cmd = list(worker_cmd)
         self.cli_protocol_version = cli_protocol_version
         self.cli_version = cli_version
-        super().__init__(
-            engine,
-            f"引擎 {engine} 的 worker（{' '.join(worker_cmd)}）报出的 worker 协议版本是 {reported_protocol_version}，"
-            f"本机 {gherkai_release(cli_version, '是')} {cli_protocol_version}，没有用它执行。{DATA_VERSIONS_MUST_MATCH}",
-            reported_protocol_version=reported_protocol_version)
+        reason = (f"引擎 {engine} 的 worker（{' '.join(worker_cmd)}）报出的 worker 协议版本是 {reported_protocol_version}，"
+                  f"本机 {gherkai_release(cli_version, '是')} {cli_protocol_version}")
+        super().__init__(engine, reason, reported_protocol_version=reported_protocol_version,
+                         message=f"{reason}，{NOT_RUN_WITH_IT}{DATA_VERSIONS_MUST_MATCH}")
 
 
 class WorkerUnavailableError(RuntimeError):
@@ -275,15 +288,21 @@ class WorkerNotFoundError(WorkerUnavailableError):
         super().__init__(engine, hint)
 
 
+class WorkerOverrideUnparsableError(WorkerNotFoundError):
+    """定位链第 1 级显式覆写的值解析不了（如引号不配对）：不落到下一级，指引是修正这个环境变量或取消它（ADR 0037 决策 3「miss 语义」条
+    的第二种）。与四级全 miss 分开成一个子类，调用方据类区分两种情形、不解析指引的文字：使用方明确指了一个 worker 而它没有生效，doctor
+    的尾行点名这个引擎；没装是寻常的状态，不点名（ADR 0041 决策四 `engines` 一条）。"""
+
+
 class _UnavailableEngine:
     """某引擎这次装配不出来时的「一用即抛」空占位项——两个后端共用（local: ADR 0037 决策 3；cloud: ADR 0038）。
 
     存在的理由：两个 builder 都恒建两个引擎项，而一次 run 往往只用一个引擎——某引擎装配不出**不该影响另一个**
     （本机后端 dev 下 midscene 无已安装 npm 包即常态，须走定位链第一级 env 覆写；云端后端则是「本 run 没用到
     该引擎、故 definition 里也没解析它的 worker revision」，是正常态）。装一个空占位项保住「引擎名恒在册」
-    （resolver / list-engines 语义不变），把 miss 的报错推迟到实际要起它那一刻，且抛出的是带修复指引的
+    （resolver 语义不变），把 miss 的报错推迟到实际要起它那一刻，且抛出的是带修复指引的
     结构化异常——而非 resolver 的「未知引擎」（那会把「没装/未解析」误导成「名字拼错」）。
-    正门仍是调用点 preflight：`run` 与本机 `submit` 先对本次 plan 用到的引擎 `resolve_worker_cmd`、云端 `submit`
+    正门仍是调用点 preflight：`run` 与本机 `submit` 先对本次 plan 用到的引擎 `check_engine`（定位并问能力自述）、云端 `submit`
     先解析 worker variant，miss 即以退出码 2 结束。
 
     **`run_scope` 与 `start_scope` 都抛**：两个后端的宿主入口不同（本机后端的前台 run 与后台推进进程走 `run_scope`，
@@ -333,6 +352,7 @@ def resolve_worker_cmd(engine: str, *, version: str | None) -> WorkerCmd:
     version：第四级 pin 的版本，即命令行工具自己的发行版本，由调用点传入、不缺省成本包（gherkai-runtime）的版本
     （editable 树里各包版本各自漂，ADR 0037 决策 7 开头一段；这里是取哪一份 worker 包的缺省，不是兼容判断，同决策「发行版本作为
     取哪一份的缺省」）。取不到（None，如从源码直接运行）按非纯发行版处理，第四级跳过。
+    没有定位到时抛 WorkerNotFoundError，带安装指引；第 1 级的值解析不了时抛它的子类 WorkerOverrideUnparsableError，带修正指引。
     """
     if engine not in _names.ENGINES:
         raise ValueError(f"未知引擎：{engine!r}（可用：{sorted(_names.ENGINES)}）")
@@ -344,7 +364,7 @@ def resolve_worker_cmd(engine: str, *, version: str | None) -> WorkerCmd:
         except ValueError as e:
             # 引号不配对之类：**不静默落到下一级**——使用方明确指了一个 worker，悄悄换成别的（或报「没装」）
             # 是最难查的那种错。点名 env 让他修（miss 语义走同一条分叉：调用点退出码为 2 / plan 降级）。
-            raise WorkerNotFoundError(
+            raise WorkerOverrideUnparsableError(
                 engine, f"env {env_key} 的值无法解析（{e}）：{raw!r}——修正引号，"
                         f"或 unset 它改用已安装的 worker") from e
         return WorkerCmd(cmd=argv, cwd=os.environ.get(f"GHERKAI_WORKER_{engine.upper()}_CWD"),
@@ -589,7 +609,7 @@ def _ask_worker(engine: str, wc: WorkerCmd, flag: str, *, what: str, steps_dir: 
         #   scope_done{precheck_failed}、以 0 退出，这里解析成对象交回，query_capabilities 按 schema_version 缺席、读不出协议版本
         #   抛 WorkerIncompatibleError；
         # - 读 job 行时不做这一道自检的 worker（如有这个入口之前的版本）解析空行失败、非零退出 → WorkerSelfDescribeError，
-        #   调用点另点到「不认这个入口」这一成因（cli 的 _SELF_DESCRIBE_CAUSES）。
+        #   调用点另点到「不认这个入口」这一成因（`SELF_DESCRIBE_CAUSES`）。
         # 与旗标无关、在分派入口之前就失败的 worker（使用方 steps 加载失败；Midscene 遇到解析 JSON 时不提供数字原始写法的
         # Node.js）同样非零退出，归 WorkerSelfDescribeError；命令本身起不来（OSError）与超时归取不到，见下面两支。
         proc = subprocess.run(cmd, cwd=wc.cwd, env=env, capture_output=True, timeout=timeout_s,
@@ -637,8 +657,9 @@ def query_capabilities(engine: str, *, cli_version: str | None, steps_dir: str |
     step」的情形（grace 下限与 step 无关，故 `engine_min_grace` 走这一种）。
     异常按三类（见 WorkerSelfDescribeError 上方注释）：`_ask_worker` 给出非零退出与取不到两类；解析成 JSON 之后的不兼容在这里抛
     WorkerIncompatibleError（协议版本不同是子类 WorkerProtocolMismatchError），消息是给使用方的整句、调用点原样输出。调用方各自分叉：
-    `run`/`submit`/`list-deterministic`/`plan` 都以退出码 2 结束（`plan` 只对取不到降级，ADR 0036 决策 4），doctor 把协议版本不同记为
-    这个引擎不可用、其余记在加载那一行；`NOVA_ACT_TIMEOUT_S` 取值不合法或引擎名非法 → ValueError，不 spawn。
+    `list-deterministic`/`plan` 都以退出码 2 结束（`plan` 只对取不到降级，ADR 0036 决策 4）；`run`/`submit` 的执行前预检、doctor 与
+    list-engines 经 `check_engine` 用这一道检查判引擎可用与否；`NOVA_ACT_TIMEOUT_S` 取值不合法或引擎名非法 → ValueError，不 spawn。
+    `NOVA_ACT_TIMEOUT_S` 排在定位之前：`plan` 对定位不到降级，先定位会让两项都出错时 plan 降级之后以 0 结束。
     """
     key = (engine, None if steps_dir is None else str(steps_dir))
     cached = _CAPABILITIES_CACHE.get(key)
@@ -650,14 +671,13 @@ def query_capabilities(engine: str, *, cli_version: str | None, steps_dir: str |
                        timeout_s=timeout_s, extra_env=extra_env)
     if not isinstance(caps, dict):
         raise WorkerIncompatibleError(
-            engine, f"引擎 {engine} 的 worker 的能力自述输出不是 JSON 对象，读不出它的 worker 协议版本。没有用它执行。",
-            reported_protocol_version=None)
+            engine, f"引擎 {engine} 的 worker 的能力自述输出不是 JSON 对象，读不出它的 worker 协议版本", reported_protocol_version=None)
     reported = caps.get("schema_version")
     # 整数的口径与 worker 核 job 行的 schemaVersion 相同：布尔值、浮点数（含 2.0）、字符串都不是整数（ADR 0024「事件的读法」）
     if isinstance(reported, bool) or not isinstance(reported, int):
         why = "缺席" if "schema_version" not in caps else "不是整数"
         raise WorkerIncompatibleError(
-            engine, f"引擎 {engine} 的 worker 的能力自述里的 schema_version {why}，读不出它的 worker 协议版本。没有用它执行。",
+            engine, f"引擎 {engine} 的 worker 的能力自述里的 schema_version {why}，读不出它的 worker 协议版本",
             reported_protocol_version=None)
     if reported != WORKER_PROTOCOL_VERSION:
         raise WorkerProtocolMismatchError(engine, worker_cmd=wc.cmd, reported_protocol_version=reported,
@@ -668,19 +688,87 @@ def query_capabilities(engine: str, *, cli_version: str | None, steps_dir: str |
         # 身份位当场核（**不是**将来才用的预留位）：定位链第一级是 env 覆写（GHERKAI_WORKER_*_CMD），指错引擎时不核
         # 就静默拿另一引擎的自述（Nova 拿到 midscene 自报的下限（按当前常量 63.5s）→ grace < 单 act 上界 120s → SIGTERM 落 act 中途
         # 必被硬杀、会话泄漏），正是本机制要消除的「grace 默默不够」。它的改法是改正 worker 路径，所以单独一句，其余不合项不再列出。
-        raise WorkerIncompatibleError(
-            engine,
-            f"要问的是引擎 {engine} 的 worker，回答的却自称 {wrong_engine.found!r}"
-            "——这个引擎的 worker 路径指错了？（检查 GHERKAI_WORKER_*_CMD）",
-            reported_protocol_version=reported)
+        reason = (f"要问的是引擎 {engine} 的 worker，回答的却自称 {wrong_engine.found!r}"
+                  "——这个引擎的 worker 路径指错了？（检查 GHERKAI_WORKER_*_CMD）")
+        raise WorkerIncompatibleError(engine, reason, reported_protocol_version=reported, message=reason)
     if violations:
         raise WorkerIncompatibleError(
             engine,
             f"引擎 {engine} 的 worker 的能力自述不合 worker 协议版本 {WORKER_PROTOCOL_VERSION} 的约定："
-            f"{'；'.join(v.describe() for v in violations)}。没有用它执行。",
+            f"{'；'.join(v.describe() for v in violations)}",
             reported_protocol_version=reported)
     _CAPABILITIES_CACHE[key] = caps
     return caps
+
+
+@dataclass(frozen=True)
+class EngineCheck:
+    """一个引擎在本机能否使用的那一次判断的结果（ADR 0037 决策 7「各入口比什么」的 doctor 一段本机一条）。
+
+    三种状态按先后判，定位在先：没有定位到（`not_found` 有值）即不再判别的；定位到了（`worker` 有值）才问能力自述，得到可用
+    （`capabilities` 是判定它可用的那一次自述）或不可用（`failure` 是那一次失败）。`locate_engine` 只定位、不问自述，定位到时
+    两者都为空，即可用与否没有判断。
+    worker：定位链的结果，定位到即有，与可用与否无关（list-engines 的 `cmd` / `cwd` / `source` 取它）。
+    not_found：没有定位到时定位链抛出的异常；它的类区分四级全 miss（WorkerNotFoundError）与第 1 级的值解析不了
+    （WorkerOverrideUnparsableError），`str()` 是定位链给的处置指引。
+    failure：停下的入口（执行前预检）按自己既定的写法转述它；doctor 与 list-engines 写 `reason`。
+    """
+
+    engine: str
+    worker: WorkerCmd | None = None
+    not_found: WorkerNotFoundError | None = None
+    capabilities: dict | None = None
+    failure: Exception | None = None
+
+    @property
+    def available(self) -> bool:
+        return self.capabilities is not None
+
+    @property
+    def judged(self) -> bool:
+        """可用与否判断过没有：没有定位到时已经得出（不可用）；定位到而没有问自述时没有判断。"""
+        return self.worker is None or self.capabilities is not None or self.failure is not None
+
+    @property
+    def reason(self) -> str | None:
+        """定位到而不可用时的原因：只陈述事实，不带停下的入口另说的命令为什么停下的那一部分（「没有用它执行。」与固定话）。
+        不兼容时是契约核对给的那一句（协议版本不同时写两边的值）；以非零退出时是退出码与 worker 报错的尾部，另接两种常见成因
+        （`SELF_DESCRIBE_CAUSES`）；取不到与命令行一侧的配置不合法时是那一次失败的消息。其余情形为 None。"""
+        e = self.failure
+        if e is None:
+            return None
+        if isinstance(e, WorkerIncompatibleError):
+            return e.reason
+        if isinstance(e, WorkerSelfDescribeError):
+            return f"{e}{SELF_DESCRIBE_CAUSES}"
+        return str(e)
+
+
+def locate_engine(engine: str, *, cli_version: str | None) -> EngineCheck:
+    """只走定位链、不问能力自述（ADR 0037 决策 3）：没有定位到时结果带定位链的异常，定位到时带拉起方式、可用与否没有判断。
+    doctor 在 steps 目录有误时用它：那时不问自述，定位到的引擎行记未查（ADR 0041 决策四「哪些行算未查」）。"""
+    try:
+        return EngineCheck(engine, worker=resolve_worker_cmd(engine, version=cli_version))
+    except WorkerNotFoundError as miss:
+        return EngineCheck(engine, not_found=miss)
+
+
+def check_engine(engine: str, *, cli_version: str | None, steps_dir: str | Path | None) -> EngineCheck:
+    """判一个引擎在本机能否使用：定位到了，带着这次解析到的 steps 目录（没有时为 None）问到的能力自述取得到并且合约定（ADR 0037 决策 7
+    「各入口比什么」的 doctor 一段本机一条）。doctor 的引擎行、list-engines、`run` 与本机 `submit` 的执行前预检都经这一处判断、用它给的原因，
+    各入口不各判一遍；执行前预检另拿这次的 job 与命令行选项对照能力（测试目标、会话预热），不在这里。
+
+    定位在先：没有定位到即返回、不问自述（包括第 1 级的值解析不了而 `NOVA_ACT_TIMEOUT_S` 同时不合法的情形，执行前预检因此先报定位）。
+    定位到之后经 `query_capabilities` 那一道契约核对问一次自述；它抛的一切失败（非零退出、不兼容、取不到、`NOVA_ACT_TIMEOUT_S` 取值
+    不合法）都是不可用，记进 `failure`、不再抛出。"""
+    located = locate_engine(engine, cli_version=cli_version)
+    if located.worker is None:
+        return located
+    try:
+        caps = query_capabilities(engine, cli_version=cli_version, steps_dir=steps_dir)
+    except (ValueError, RuntimeError) as e:
+        return EngineCheck(engine, worker=located.worker, failure=e)
+    return EngineCheck(engine, worker=located.worker, capabilities=caps)
 
 
 # ---- 能力对象的契约（ADR 0036 决策 5、0049 决策 1、0038「概念模型」节下「镜像标注」段）----

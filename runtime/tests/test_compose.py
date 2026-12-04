@@ -70,6 +70,68 @@ def test_chain_level1_unparsable_env_fails_loud(monkeypatch):
         compose.resolve_worker_cmd("novaact", version=None)
 
 
+def test_chain_miss_kind_is_structured_not_in_the_hint_wording(monkeypatch):
+    """没有定位到属于哪一种随结果以类交给调用方（ADR 0037 决策 3「miss 语义」条）：第 1 级的值解析不了是 WorkerOverrideUnparsableError，
+    四级全 miss 是 WorkerNotFoundError 本身、不是那个子类；两者都仍是 WorkerNotFoundError（run / plan / list-deterministic 的分叉照旧）。
+    `locate_engine` 与 `check_engine` 原样带出这个异常，不问自述。"""
+    monkeypatch.setattr(compose, "_find_worker_spec", lambda mod: False)
+    monkeypatch.setattr(compose.shutil, "which", lambda n: None)
+    monkeypatch.delenv("GHERKAI_WORKER_MIDSCENE_CMD", raising=False)
+    monkeypatch.setenv("GHERKAI_WORKER_NOVAACT_CMD", 'python -m "unclosed')
+    monkeypatch.setattr(compose, "query_capabilities", lambda *a, **k: pytest.fail("没有定位到时不问能力自述"))
+    with pytest.raises(compose.WorkerNotFoundError) as ei:
+        compose.resolve_worker_cmd("midscene", version=None)
+    assert type(ei.value) is compose.WorkerNotFoundError
+    with pytest.raises(compose.WorkerOverrideUnparsableError):
+        compose.resolve_worker_cmd("novaact", version=None)
+    for engine, kind in (("midscene", compose.WorkerNotFoundError), ("novaact", compose.WorkerOverrideUnparsableError)):
+        for check in (compose.locate_engine(engine, cli_version=None), compose.check_engine(engine, cli_version=None, steps_dir=None)):
+            assert type(check.not_found) is kind and check.worker is None, engine
+            assert (check.available, check.judged, check.capabilities, check.failure, check.reason) == (False, True, None, None, None)
+
+
+@pytest.mark.parametrize("failure, reason", [
+    (compose.WorkerProtocolMismatchError("novaact", worker_cmd=["w", "x"], reported_protocol_version=1, cli_protocol_version=2,
+                                         cli_version="1.5.0"),
+     "引擎 novaact 的 worker（w x）报出的 worker 协议版本是 1，本机 gherkai 1.5.0 是 2"),
+    (compose.WorkerIncompatibleError("novaact", "引擎 novaact 的 worker 的能力自述不合 worker 协议版本 2 的约定：缺 targets（支持的测试目标）",
+                                     reported_protocol_version=2),
+     "引擎 novaact 的 worker 的能力自述不合 worker 协议版本 2 的约定：缺 targets（支持的测试目标）"),
+    (compose.WorkerSelfDescribeError("novaact", 3, "boom\n", "能力自述"),
+     f"引擎 novaact 的 能力自述失败（退出码 3）：boom\n{compose.SELF_DESCRIBE_CAUSES}"),
+    (compose.WorkerUnavailableError("novaact", "引擎 novaact 的 能力自述超时（60s）"), "引擎 novaact 的 能力自述超时（60s）"),
+    (ValueError("环境变量 NOVA_ACT_TIMEOUT_S 须是正整数秒"), "环境变量 NOVA_ACT_TIMEOUT_S 须是正整数秒"),
+])
+def test_check_engine_located_but_unavailable_gives_the_fact_without_why_the_command_stopped(monkeypatch, failure, reason):
+    """定位到而问自述失败：结果不可用、带那一次失败（执行前预检按自己的写法转述它）与只陈述事实的原因（doctor 与 list-engines 写它）。
+    原因不带停下的入口另说的「没有用它执行。」与固定话；停下的入口原样输出的整句仍带它们。"""
+    monkeypatch.setenv("GHERKAI_WORKER_NOVAACT_CMD", "w x")
+    monkeypatch.setattr(compose, "query_capabilities", lambda *a, **k: (_ for _ in ()).throw(failure))
+    check = compose.check_engine("novaact", cli_version=None, steps_dir=None)
+    assert check.worker == compose.WorkerCmd(cmd=["w", "x"], cwd=None, source="env GHERKAI_WORKER_NOVAACT_CMD")
+    assert (check.available, check.judged, check.not_found, check.capabilities) == (False, True, None, None)
+    assert check.failure is failure and check.reason == reason
+    assert "没有用它执行" not in check.reason and compose.DATA_VERSIONS_MUST_MATCH not in check.reason
+    if isinstance(failure, compose.WorkerProtocolMismatchError):
+        assert str(failure) == f"{reason}，没有用它执行。{compose.DATA_VERSIONS_MUST_MATCH}"
+    elif isinstance(failure, compose.WorkerIncompatibleError):
+        assert str(failure) == f"{reason}。没有用它执行。"
+
+
+def test_check_engine_available_and_locate_only(monkeypatch, tmp_path):
+    """可用：结果带判定它可用的那一次自述（带着给的 steps 目录问）；`locate_engine` 只定位，定位到时可用与否没有判断、不问自述。"""
+    monkeypatch.setenv("GHERKAI_WORKER_MIDSCENE_CMD", "node w.mjs")
+    asked: list = []
+    caps = {"engine": "midscene"}
+    monkeypatch.setattr(compose, "query_capabilities", lambda engine, *, cli_version, steps_dir: asked.append(steps_dir) or caps)
+    check = compose.check_engine("midscene", cli_version=None, steps_dir=str(tmp_path))
+    assert (check.available, check.judged, check.capabilities, check.failure, check.reason) == (True, True, caps, None, None)
+    assert asked == [str(tmp_path)]
+    located = compose.locate_engine("midscene", cli_version=None)
+    assert located.worker.cmd == ["node", "w.mjs"] and (located.available, located.judged) == (False, False)
+    assert asked == [str(tmp_path)]
+
+
 def test_chain_level2_same_venv_module_no_wrapper(monkeypatch):
     """第二级（仅 Python 引擎）：find_spec 命中 → `sys.executable -m <import 名>`、cwd=None。
 
@@ -1157,8 +1219,11 @@ def test_query_capabilities_wrong_engine_names_the_misconfiguration(monkeypatch,
         compose.query_capabilities("novaact", cli_version=_CLI)
     assert not isinstance(ei.value, compose.WorkerProtocolMismatchError)
     assert ei.value.reported_protocol_version == compose.WORKER_PROTOCOL_VERSION
-    assert "novaact" in str(ei.value)  # 点名要问的是哪个引擎
     assert "targets" not in str(ei.value) and "min_grace_s" not in str(ei.value)  # 只这一句，同一份自述里别的不合项不列出
+    # 原因本身已是整句：停下的入口原样输出的整句就是它，不接「没有用它执行。」；doctor 与 list-engines 写的原因是同一句
+    sentence = ("要问的是引擎 novaact 的 worker，回答的却自称 'midscene'——这个引擎的 worker 路径指错了？"
+                "（检查 GHERKAI_WORKER_*_CMD）")
+    assert (str(ei.value), ei.value.reason) == (sentence, sentence)
     assert compose._CAPABILITIES_CACHE == {}
 
 

@@ -113,7 +113,7 @@ def _add_device_flags(p: argparse.ArgumentParser, *, project: bool) -> None:
 
 
 def _add_config_flag(p: argparse.ArgumentParser) -> None:
-    """九个读项目配置文件的子命令共用（名单是 `settings.CONFIG_COMMANDS`）。"""
+    """十个读项目配置文件的子命令共用（名单是 `settings.CONFIG_COMMANDS`）。"""
     p.add_argument("--config", default=None, metavar="FILE",
                    help="项目配置文件 gherkai.toml 的路径（不给时依次找环境变量 GHERKAI_CONFIG、当前目录的 gherkai.toml；"
                         "都没有就不用配置文件）。取值顺序：命令行选项 > 环境变量 > 配置文件 > 内建默认")
@@ -540,8 +540,12 @@ def _build_parser(*, provider: object | None = None, provider_error: str | None 
     tw = sub.add_parser("_tunnel_watch")  # 同 _reconcile：不传 help（见上）
     tw.add_argument("--report-fd", type=int, required=True)
 
-    le = sub.add_parser("list-engines", help="列出可用引擎及其 spawn 命令")
-    le.add_argument("--json", action="store_true", help="输出机器可读 JSON（每引擎 available/cmd/source/hint）")
+    le = sub.add_parser("list-engines", help="列出两个引擎在本机能否使用：可用、不可用（附原因）或未定位到 worker（附处置指引），"
+                                             "以及 worker 的拉起命令与来源；要拉起每个找到的 worker 问一次能力自述")
+    le.add_argument("--steps-dir", default=None, metavar="DIR", help=_STEPS_DIR_HELP)
+    le.add_argument("--json", action="store_true",
+                    help="输出机器可读 JSON（每个引擎 engine/available/cmd/cwd/source/hint/reason）")
+    _add_config_flag(le)
 
     dr = sub.add_parser("doctor", help="自检环境（只读）：引擎 worker、steps 目录、凭证、后端资源与数据版本、部署工具链；必修项全过则退出码为 0，任一必修项失败则退出码为 2（可选能力缺失只标 -）")
     dr.add_argument("--backend", choices=["local", "cloud"], default=None,
@@ -658,15 +662,9 @@ def _resolve_steps_dir_for_backend(args) -> str | int | None:
     return None
 
 
-# worker 自述（--capabilities）非零退出的两种成因，各消费点（run/submit 运行前检查、list-deterministic、doctor、plan）同一句：
-# 该入口会加载使用方 steps，非零退出既可能是那些文件加载失败，也可能是这个 worker 不认能力自述这个入口、读 job 行时又不先做自检
-# （掉进 job 模式读到空 stdin、解析失败即退，如有这个入口之前的版本）；只转述 worker 的 stderr 时，后一种只剩一句与成因无关的 JSON
-# 解析错。成因只陈述事实，不要求使用者对齐两边的发行版本、不说该升哪一边（ADR 0037 决策 7 总则 2、4）。
-# 只接在 WorkerSelfDescribeError 之后：自述取到了、不兼容（WorkerIncompatibleError）与取不到时，消息本身就是诊断。在 job 模式
-# 先自检 job 行的 worker（本仓库的两个 worker）不认这个入口时以 0 退出、stdout 是一条拒绝事件，归不兼容（读不出协议版本那一句，
-# 见 compose._ask_worker），不接这一句。
-_SELF_DESCRIBE_CAUSES = ("（以 worker 自己的报错为准；若它只报了一句解析错误、没说原因，常见成因是 steps/ 目录里的"
-                         "文件加载失败，或这个 worker 不认能力自述这个入口）")
+# worker 自述（--capabilities）非零退出时接在诊断之后的两种成因，各消费点（run/submit 运行前检查、list-deterministic、plan，以及 doctor
+# 与 list-engines 的不可用原因）同一句；写法与只接在 WorkerSelfDescribeError 之后的理由见 compose.SELF_DESCRIBE_CAUSES。
+_SELF_DESCRIBE_CAUSES = compose.SELF_DESCRIBE_CAUSES
 
 
 def _self_describe_failure(engine: str, error: Exception, *, outcome: str) -> str:
@@ -682,9 +680,12 @@ def _self_describe_failure(engine: str, error: Exception, *, outcome: str) -> st
 def _preflight_worker_runtimes(jobs, steps_dir: str | None, *, require_session_warmup: bool = False) -> int | None:
     """本次 plan 用到的各引擎：worker 运行时能否定位 + 能力自述能否完成（ADR 0037 决策 3/4）。
 
-    - 定位链四级全 miss → 打安装指引 + **以退出码 2 结束**：「运行时没装」是环境/配置问题，属「没开始执行就被拒」层，
+    「一个引擎可用」由 `compose.check_engine` 判，与 doctor 的引擎行、list-engines 是同一处判断（ADR 0037 决策 7「各入口比什么」的
+    doctor 一段本机一条）；这里只按本命令既定的写法转述它的结果：
+    - 没有定位到 → 打定位链给的指引 + **以退出码 2 结束**：「运行时没装」是环境/配置问题，属「没开始执行就被拒」层，
       不该变成一批 job 级 `engine_error`（更不该运行到一半才发现）。
-    - **每个引擎恒问一次能力自述**（`--capabilities`，ADR 0036「5.」）：worker 非零退出 → 转述其诊断 + **以退出码 2 结束**；
+    - **每个引擎恒问一次能力自述**（`--capabilities`，ADR 0036「5.」）：问不成（worker 非零退出、自述不兼容、取不到、
+      `NOVA_ACT_TIMEOUT_S` 取值不合法）→ 转述其诊断 + **以退出码 2 结束**（写法见 `_self_describe_failure`）；
       自述到手后再做两项目标检查（ADR 0048 决策 3、4）：job 的测试目标不在该引擎声明的 targets 里、或 job 墙钟预算超过该目标的会话上限 → 退出码 2。
       否则 `submit` 会「提交成功」后逐 job error、诊断只落 reconcile.log——那是静默降级（ADR 0037 决策 4
       「提交侧同样前置」）。**不再按「有没有 steps 目录」分支**：这一份自述同时给出「steps 加载成功 + 清单 +
@@ -697,18 +698,14 @@ def _preflight_worker_runtimes(jobs, steps_dir: str | None, *, require_session_w
     """
     cli_version = _installed_version()
     for engine in sorted({j.engine for j in jobs}):
-        try:
-            compose.resolve_worker_cmd(engine, version=cli_version)
-        except compose.WorkerNotFoundError as e:
-            _progress(f"引擎运行时缺失，拒绝运行：{e}")
+        check = compose.check_engine(engine, cli_version=cli_version, steps_dir=steps_dir)
+        if check.not_found is not None:
+            _progress(f"引擎运行时缺失，拒绝运行：{check.not_found}")
             return 2
-        try:
-            caps = compose.query_capabilities(engine, cli_version=cli_version, steps_dir=steps_dir)
-        except (ValueError, RuntimeError) as e:
-            # worker 非零退出（文案中性、点到两种成因）、自述不兼容（含协议版本不同，原样输出那一句）、取不到（超时 / 起不来 /
-            # 输出非 JSON）、NOVA_ACT_TIMEOUT_S 取值不合法：都在这里以退出码 2 结束（ADR 0036「5.」末段），写法见 _self_describe_failure
-            _progress(_self_describe_failure(engine, e, outcome="拒绝运行"))
+        if not check.available:
+            _progress(_self_describe_failure(engine, check.failure, outcome="拒绝运行"))
             return 2
+        caps = check.capabilities
         if require_session_warmup and caps.get(compose.SESSION_WARMUP_KEY) is not True:
             # 能力不满足，不是数据版本不合：给出改法，不提发行版本、不加固定话（ADR 0051 决策 13「能力与拒绝点」）
             _progress(f"引擎 {engine} 的 worker 不支持本机应用测试需要的会话预热（--expose-local），没有执行。请换用支持它的引擎。")
@@ -774,43 +771,64 @@ def _cmd_list_deterministic(args) -> int:
     return 0
 
 
-def _probe_engines() -> list[dict]:
-    """两引擎各走一遍定位链（ADR 0037 决策 3）→ 机读行：{engine, available, cmd, cwd, source, hint}。list-engines 与 doctor 共用。"""
-    rows: list[dict] = []
+def _engine_checks(steps_dir: str | None, *, ask: bool = True) -> "list[compose.EngineCheck]":
+    """两个引擎各判一次能否在本机使用（`compose.check_engine`，与执行前预检同一处判断，ADR 0037 决策 7「各入口比什么」的 doctor 一段
+    本机一条）。list-engines 与 doctor 共用；ask=False 只定位、不问能力自述（doctor 在 steps 目录有误时，ADR 0041 决策四）。"""
     cli_version = _installed_version()
-    for name in sorted(_names.ENGINES):
-        try:
-            wc = compose.resolve_worker_cmd(name, version=cli_version)
-            rows.append({"engine": name, "available": True, "cmd": list(wc.cmd), "cwd": wc.cwd, "source": wc.source, "hint": None})
-        except compose.WorkerNotFoundError as e:
-            rows.append({"engine": name, "available": False, "cmd": None, "cwd": None, "source": None, "hint": str(e)})
-    return rows
+    return [compose.check_engine(name, cli_version=cli_version, steps_dir=steps_dir) if ask
+            else compose.locate_engine(name, cli_version=cli_version) for name in sorted(_names.ENGINES)]
+
+
+def _located_text(worker: "compose.WorkerCmd") -> str:
+    """定位链的结果写成一句：拉起命令，括注来源与工作目录（定位链给了工作目录时）。doctor 的引擎行与 list-engines 的表给同一组事实。"""
+    return " ".join(worker.cmd) + f"（{worker.source}" + (f"；工作目录 {worker.cwd}" if worker.cwd else "") + "）"
+
+
+def _engine_row(check: "compose.EngineCheck") -> dict:
+    """list-engines --json 的一行（ADR 0041 决策三）：`available` 是可用与否；`cmd` / `cwd` / `source` 是定位链的结果，定位到即有、与可用
+    与否无关（`cwd` 只在定位链给了工作目录时有值），没有定位到时为 null；`hint` 在没有定位到时是定位链给的处置指引，`reason` 在定位到而
+    不可用时是原因，不适用时两者为 null。"""
+    worker = check.worker
+    return {"engine": check.engine, "available": check.available,
+            "cmd": list(worker.cmd) if worker is not None else None,
+            "cwd": worker.cwd if worker is not None else None,
+            "source": worker.source if worker is not None else None,
+            "hint": str(check.not_found) if check.not_found is not None else None,
+            "reason": check.reason}
 
 
 def _cmd_list_engines(args) -> int:
-    """列出各引擎 worker 的拉起命令 + 命中的定位链级别（ADR 0037 决策 3 的自省口）；miss 则打安装指引。
+    """列出两个引擎在本机能否使用（ADR 0041 决策三）：每个引擎是可用、不可用（写原因，与 doctor 的引擎行同一句）、未定位到（写定位链的
+    处置指引）三种之一，另给定位链的结果（拉起命令、工作目录、来源）。判断与执行前预检同一处（`_engine_checks`），所以要拉起每个定位到的
+    worker 问一次能力自述，steps 目录与 doctor 由同一处解析（读项目配置文件那一层，ADR 0053 决策 1）。
 
-    **恒以退出码 0 结束**：本命令是「告诉我这台机器上环境什么样」的诊断，某引擎没装正是要展示的信息、不是命令失败
-    （要判「装了没」的脚本请看具体引擎那行，或用 run/list-deterministic 的退出码 2）。--json 给机读行（ADR 0041 决策三）。
+    steps 目录有误时在入口以退出码 2 结束（标准输出不出表、--json 下不给文档）；配置文件没有通过入口校验时同样以退出码 2 结束（在分派
+    之前）。其余情形**恒以退出码 0 结束**：引擎不可用或没有定位到是要展示的信息，不是命令失败。
     """
-    rows = _probe_engines()
+    steps_dir = _resolve_steps_dir(args)
+    if isinstance(steps_dir, int):
+        return steps_dir
+    checks = _engine_checks(steps_dir)
     if args.json:
-        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        print(json.dumps([_engine_row(c) for c in checks], ensure_ascii=False, indent=2))
         return 0
-    print("可用引擎（本机 worker 运行时的探测结果）：")
-    # 表格渲染（ADR 0047）：没定位到的引擎把安装指引放在「拉起命令」列，同一张表里看全两引擎
-    print(render_table(
-        ["引擎", "状态", "拉起命令", "来源"],
-        [[r["engine"], "可用", " ".join(r["cmd"]) + (f"（cwd {r['cwd']}）" if r["cwd"] else ""), r["source"]]
-         if r["available"] else [r["engine"], "未定位到 worker 运行时", r["hint"], "-"]
-         for r in rows], wrap=[2]))  # 拉起命令 / 安装指引是长文本，可折
+
+    def row(c: "compose.EngineCheck") -> list[str]:
+        if c.worker is None:
+            return [c.engine, "未定位到", "-", "-", str(c.not_found)]
+        launch = " ".join(c.worker.cmd) + (f"（工作目录 {c.worker.cwd}）" if c.worker.cwd else "")
+        return [c.engine, "可用" if c.available else "不可用", launch, c.worker.source, "-" if c.available else c.reason]
+
+    print("本机各引擎能否使用（找到 worker 之后各问一次能力自述）：")
+    # 表格渲染（ADR 0047）：拉起命令与说明（不可用的原因、没有定位到时的处置指引）是长文本，可折
+    print(render_table(["引擎", "状态", "拉起命令", "来源", "说明"], [row(c) for c in checks], wrap=[2, 4]))
     return 0
 
 
 def _cmd_doctor(args) -> int:
     """只读自检（ADR 0041 决策四）：一个入口、按组件分组；每项 {section, name, ok, required, skipped, detail}。
     **退出码只看 required 项**：全过则退出码为 0，任一 required 项 fail 则退出码为 2；required=False 的项失败只作能力展示（另一个引擎
-    没装、容器引擎 daemon 没起）。不给 --backend cloud / --prefix 时只查本机。
+    没定位到或不可用、容器引擎 daemon 没起）。不给 --backend cloud / --prefix 时只查本机。
     一行检查没有执行时记未查（skipped=True，恒 ok=True、required=False，原因在 detail）；哪些行算未查见 ADR 0041 决策四
     「未查是单独一种结果」条，各调用点只在那些情形下传 skipped=True。
     provider 段经 deploy 接缝调 provider 可选的 `doctor(args) -> list[dict]`（部署方工具链归 provider 自查，入口只编排）。"""
@@ -830,65 +848,40 @@ def _cmd_doctor(args) -> int:
         str(cfg.path) if cfg.path is not None
         else "未使用配置文件（按 --config、环境变量 GHERKAI_CONFIG、当前目录的 gherkai.toml 查找）", required=False)
 
-    rows = _probe_engines()
     steps_dir, steps_err = _steps_dir_or_error(args)
-    cli_version = _installed_version()
-    # 对每个定位到的引擎执行**一次** worker 自述，同一份对象供三处：engines 段的协议版本比对、模型行与目标行，steps 段的加载结果。
-    # 先完成全部自述、再按段 add：文本视图的表格行按 add 的插入顺序排列（见下方渲染），模型行若紧邻自身的 load 行
-    # 插入，会使 engines / steps 两段交错、分组难以阅读。
-    asked: dict[str, "tuple[dict | None, Exception | None]"] = {}
-    if not steps_err:
-        for r in rows:
-            if r["available"]:
-                try:
-                    asked[r["engine"]] = (compose.query_capabilities(r["engine"], cli_version=cli_version, steps_dir=steps_dir), None)
-                except Exception as e:  # 自述失败（使用方 steps 加载失败 / 不兼容 / 起不来）：下面按类分到引擎行或加载行
-                    asked[r["engine"]] = (None, e)
-    # 引擎行：定位链的结果；定位到的再比自述报出的 worker 协议版本（ADR 0037 决策 7「各入口比什么」的 doctor 一段）：与本机的不同即
-    # 这个引擎不可用（可选项），说明只陈述两边的值，不加固定话（doctor 不因一行比不上而停下、照常往下查，ADR 0041 决策四）。没有读出
-    # 协议版本的（自述失败、读不出它、steps 目录有误而没有问）照定位链的结果给出，说明里交代没有比对；失败本身由 steps 段报。
-    usable: list[str] = []  # 定位到、协议版本没有比出不同的引擎：只有它们出模型、目标与加载各行
-    for r in rows:
-        engine = r["engine"]
-        if not r["available"]:
-            add("engines", engine, False, r["hint"], required=False)
-            continue
-        located = " ".join(r["cmd"]) + f"（{r['source']}）"
-        caps, error = asked.get(engine, (None, None))
-        if isinstance(error, compose.WorkerProtocolMismatchError):
-            add("engines", engine, False,
-                f"{located}；这个 worker 报出的 worker 协议版本是 {error.reported_protocol_version}，"
-                f"本机 {gherkai_release(cli_version, '是')} {error.cli_protocol_version}", required=False)
-            continue
-        compared = caps is not None or (isinstance(error, compose.WorkerIncompatibleError)
-                                        and error.reported_protocol_version is not None)
-        add("engines", engine, True, located if compared else f"{located}；没有读出它的 worker 协议版本，未比对", required=False)
-        usable.append(engine)
-    add("engines", "any", bool(usable),
-        "至少一个引擎的 worker 可用" if usable
-        else "两个引擎都没有可用的 worker（见上两行）：本机后端一个 job 也起不来（只提交云端后端的人可忽略本项）",
-        required=(args.backend != "cloud"))
-    described: list[tuple[str, dict | None, str]] = []
-    for engine in usable:
-        if engine not in asked:
-            continue
-        caps, error = asked[engine]
-        # 加载行的说明原样转述失败：worker 非零退出时另点到两种成因；不兼容与取不到的消息本身就是诊断
-        described.append((engine, caps, "" if error is None else f"{error}{_SELF_DESCRIBE_CAUSES}"
-                          if isinstance(error, compose.WorkerSelfDescribeError) else str(error)))
-    # 模型行：worker 自报「它起 job 时实际会用哪个模型」，让 env 覆盖过的机器一眼可见（ADR 0004「模型版本选择
-    # 策略」）。纯展示故 required=False；自述失败时**不出这一行**——模型未知就别拿占位符冒充事实（失败本身已由
-    # steps.load 那行报）。
-    for engine, caps, _err in described:
-        if caps is not None:
-            add("engines", f"model.{engine}", True, f"模型 {caps['model_id']}（本机 worker 自报）", required=False)
-    # 目标行（ADR 0049 决策 6）：该引擎 worker 支持的测试目标，带会话上限的目标附分钟数；纯展示、不展示 requires、
-    # 不支持设备不算失败；与模型行同源于同一次自述，自述失败时同样不出这一行（自述缺 targets 由契约校验按不合约定拒绝）。
-    for engine, caps, _err in described:
-        if caps is not None:
-            add("engines", f"targets.{engine}", True,
-                f"支持的测试目标：{render.targets_label(compose.worker_targets(caps), with_requires=False, with_session_limit=True)}"
-                "（本机 worker 自报）", required=False)
+    # 每个引擎可用与否与 list-engines、执行前预检同一处判断（ADR 0037 决策 7「各入口比什么」的 doctor 一段本机一条）；判定它可用的那一次
+    # 自述同时给出模型、目标与 step 加载三行。steps 目录有误时两组都不问自述：只定位，定位到的引擎行与聚合项记未查（ADR 0041 决策四）。
+    # 先完成全部判断、再按段 add：文本视图的表格行按 add 的插入顺序排列，模型行若紧邻自身的加载行插入，engines / steps 两段会交错。
+    engine_checks = _engine_checks(steps_dir, ask=not steps_err)
+    unchecked = "未查：steps 目录有误（见 steps.dir 一行），没有问能力自述"
+    for c in engine_checks:
+        if c.worker is None:
+            add("engines", c.engine, False, str(c.not_found), required=False)  # 没有定位到：可用与否已经得出，这一行查过
+        elif not c.judged:
+            add("engines", c.engine, True, f"{_located_text(c.worker)}；{unchecked}", skipped=True)
+        elif c.available:
+            add("engines", c.engine, True, _located_text(c.worker), required=False)
+        else:
+            add("engines", c.engine, False, f"{_located_text(c.worker)}；{c.reason}", required=False)
+    usable = [c for c in engine_checks if c.available]
+    # 聚合项由各引擎行推出：有一行可用即通过；没有可用的而有未查的即未查；都不可用即失败。本机后端时必修，云端后端时可选（ADR 0041 决策四）
+    if usable:
+        add("engines", "any", True, "至少一个引擎可用", required=(args.backend != "cloud"))
+    elif not all(c.judged for c in engine_checks):
+        add("engines", "any", True, unchecked, skipped=True)
+    else:
+        add("engines", "any", False,
+            "两个引擎都不可用（见上两行），用到它们的 run 与本机后端的 submit 在执行之前同样会被拒绝：本机后端一个 job 也起不来"
+            "（只提交云端后端的人可忽略本项）", required=(args.backend != "cloud"))
+    # 模型行：worker 自报「它起 job 时实际会用哪个模型」，让 env 覆盖过的机器一眼可见（ADR 0004「模型版本选择策略」）。目标行（ADR 0049
+    # 决策 6）：该引擎 worker 支持的测试目标，带会话上限的目标附分钟数；不展示 requires、不支持设备不算失败。两行与下面的加载行都是纯展示，
+    # 只对可用的引擎出、取自判定它可用的那一次自述；不可用的引擎不出，原因在它的引擎行（模型未知就别拿占位符冒充事实）。
+    for c in usable:
+        add("engines", f"model.{c.engine}", True, f"模型 {c.capabilities['model_id']}（本机 worker 自报）", required=False)
+    for c in usable:
+        add("engines", f"targets.{c.engine}", True,
+            f"支持的测试目标：{render.targets_label(compose.worker_targets(c.capabilities), with_requires=False, with_session_limit=True)}"
+            "（本机 worker 自报）", required=False)
 
     if steps_err:
         add("steps", "dir", False, steps_err)
@@ -896,17 +889,12 @@ def _cmd_doctor(args) -> int:
         add("steps", "dir", True, "无 steps/ 目录：只有内建确定性 step", required=False)
     else:
         add("steps", "dir", True, steps_dir, required=False)
-    # 加载结果：有 steps 目录时验使用方 step 能否加载（必修——加载失败会静默降级成 AI，ADR 0037 决策 4 fail-loud）；
-    # 没有时只验「worker 起得来、能自述」（可选：某个引擎起不来不影响其余检查项，与 engines.<engine> 同为可选）
-    for engine, caps, err in described:
-        if caps is not None:
-            add("steps", f"load.{engine}", True,
-                f"{len(caps['deterministic_steps'])} 条确定性 step（含内建）"
-                + ("" if steps_dir else "；无 steps/ 目录，仅内建"),
-                required=steps_dir is not None)
-        else:
-            add("steps", f"load.{engine}", False, f"worker 自述失败：{err}",
-                required=steps_dir is not None)
+    # 加载条数：可选的展示项。使用方 step 加载失败不单独成为必修项失败：它让这个引擎带着 steps 目录以非零退出，即不可用，原因在引擎行
+    # （ADR 0041 决策四 `steps` 一条）
+    for c in usable:
+        add("steps", f"load.{c.engine}", True,
+            f"{len(c.capabilities['deterministic_steps'])} 条确定性 step（含内建）" + ("" if steps_dir else "；无 steps/ 目录，仅内建"),
+            required=False)
 
     if not _uses_cloud_backend(args):
         add("aws", "identity", True, "未查（给 --backend cloud 或 --prefix 才查云端）", skipped=True)
@@ -944,6 +932,14 @@ def _cmd_doctor(args) -> int:
         print(render_table(["结果", "检查项", "说明"], rows, wrap=[2]))  # 说明列可折，结果与检查项不折
         if any(c["section"] == "provider" and not c["ok"] for c in checks):
             print("\n部署工具链有缺口（provider 段）：只影响 gherkai deploy / push-worker，不影响提交与本机运行")
+        # 退出码 0 不说明每个引擎都可用：点名定位到却不可用的引擎与显式覆写的拉起命令解析不了的引擎，指向它们的引擎行；四级全 miss 的
+        # 不点名（没装是寻常的状态，引擎行已给出处置指引）。--json 不为此另加键（ADR 0041 决策四 `engines` 一条）。后半句只说本机执行：
+        # 本机 worker 只由本机后端的执行前预检查，云端后端的 submit 不查它，所以这一句不随 --backend 变
+        named = [c.engine for c in engine_checks if (c.worker is not None and c.judged and not c.available)
+                 or isinstance(c.not_found, compose.WorkerOverrideUnparsableError)]
+        if ok_all and named:
+            print(f"\n不可用的引擎：{'、'.join(named)}（原因见 {'、'.join(f'engines.{n}' for n in named)} 一行），"
+                  f"用到{'它' if len(named) == 1 else '它们'}的 run 与本机后端的 submit 会在执行之前被拒绝")
         # 尾行括注符号的含义：有失败时注 ✗ 与 -，有未查行时注 ·（ADR 0041 决策四）
         legend = [] if ok_all else ["✗ 为必修", "- 为可选能力缺失"]
         if any(c["skipped"] for c in checks):

@@ -27,7 +27,7 @@ gherkai 把 Gherkin `.feature` 里的每一步交给云端浏览器里的 AI 引
 
 ## 2 引擎怎么选
 
-Midscene 对被测 UI 的语言不限。Nova Act 的支持范围是英文 UI：在非英文页面上能导航、能判页面级语义，但「正文里是否出现某个中文词」这类文本包含断言会系统性判否（同一页面上的英文词仍可靠），增加投票也无法纠正。诊断规则：Nova Act 引擎下非英文页面的断言判否，先排查引擎语言面，别先当被测应用的 bug。三条出路：给 scenario 标 `@engine:midscene`（或 `--default-engine midscene`）、把断言改写成页面级语义陈述、把文本与结构检查改成确定性 step。默认引擎是 novaact；`gherkai list-engines` 看本机装了哪个。证据的 schema 两引擎结构相同，但填充有系统性差异（某些字段只有一侧给值），是引擎事实不是抽取失败，细表见 `references/engines.md`。
+Midscene 对被测 UI 的语言不限。Nova Act 的支持范围是英文 UI：在非英文页面上能导航、能判页面级语义，但「正文里是否出现某个中文词」这类文本包含断言会系统性判否（同一页面上的英文词仍可靠），增加投票也无法纠正。诊断规则：Nova Act 引擎下非英文页面的断言判否，先排查引擎语言面，别先当被测应用的 bug。三条出路：给 scenario 标 `@engine:midscene`（或 `--default-engine midscene`）、把断言改写成页面级语义陈述、把文本与结构检查改成确定性 step。默认引擎是 novaact；`gherkai list-engines` 看本机哪些引擎能用（`available`）。证据的 schema 两引擎结构相同，但填充有系统性差异（某些字段只有一侧给值），是引擎事实不是抽取失败，细表见 `references/engines.md`。
 
 ## 3 本机还是云端，run 还是 submit
 

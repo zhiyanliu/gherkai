@@ -19,23 +19,23 @@
 - **Nova Act**：① 环境变量 `GHERKAI_WORKER_NOVAACT_CMD`（+ 可选 `GHERKAI_WORKER_NOVAACT_CWD`）显式指定；② 与 CLI 同一个 Python 环境；③ PATH 上的 `gherkai-worker-novaact`；④ 三级都没有、CLI 是正式发行版、机器上有 uvx 时临时拉起同版本 worker。四级都没命中：local 后端的 `run` / `submit` 与 `list-deterministic` 以退出码 2 结束并打印装法（`submit` 也在提交前就拒）；`submit --backend cloud` 不看本机 worker（它运行在云端容器里）；`plan` 不拦，只少了那个引擎的派发标注。
 - **Midscene**：PATH 上的 `gherkai-worker-midscene`（`npm i -g` 的结果），或环境变量 `GHERKAI_WORKER_MIDSCENE_CMD`（+ 可选 `GHERKAI_WORKER_MIDSCENE_CWD`）显式覆写。**必须实际安装**，没有临时拉起的兜底。
 
-`gherkai list-engines` 打出每个引擎的探测结果与来源，缺的那个原地给安装命令；`--json` 机读（`engine` / `available` / `cmd` / `cwd` / `source` / `hint`）。
+`gherkai list-engines` 列出每个引擎能否使用：找到的 worker 各被启动一次，带着与 `run` 相同的 steps 目录（`--steps-dir`、环境变量 `GHERKAI_STEPS_DIR` 或 `gherkai.toml` 的 `steps-dir`），判断与 `run` / `submit --backend local` 执行之前的检查相同。`--json` 每项 `engine` / `available` / `cmd` / `cwd` / `source` / `hint` / `reason`：选引擎看 `available`；`cmd` 为 null、`hint` 有值是没找到 worker（`hint` 给出安装命令，或修正 `GHERKAI_WORKER_*_CMD` 的办法）；找到了而 `available` 为 false 时 `reason` 写原因（两边的 worker 协议版本、worker 的退出码与报错、steps 加载失败等），用到这个引擎的 `run` / `submit --backend local` 会以同一个原因、退出码 2 结束（`submit --backend cloud` 不用本机 worker）。退出码恒为 0；只有 steps 目录或配置文件有误时为 2，这时标准输出为空。
 
 ## 3 `gherkai doctor` 怎么读
 
-只读自检，不建会话、不调模型、不花钱。输出是一张表，每项一行（终端过窄时说明列在格内折行；要机读用 `--json`），第一列是结果：`✓` 查过且通过、`✗` 必修项没过、`-` 查过而可选能力缺失（如另一个引擎没装）、`·` 未查（原因在说明列，如没给云端参数、前面的凭证检查已失败、没装部署 extra；不影响退出码，也不表示那一部分没有问题）。检查项按段分组：
+只读自检，不建会话、不调模型、不花钱。输出是一张表，每项一行（终端过窄时说明列在格内折行；要机读用 `--json`），第一列是结果：`✓` 查过且通过、`✗` 必修项没过、`-` 查过而可选能力缺失（如另一个引擎没装或不可用）、`·` 未查（原因在说明列，如没给云端参数、前面的凭证检查已失败、没装部署 extra；不影响退出码，也不表示那一部分没有问题）。检查项按段分组：
 
 | 段 | 查什么 | 何时查 |
 |---|---|---|
 | `cli.*` | CLI 版本与 Python | 总是 |
 | `config.*` | 本次加载的项目配置文件；没有使用时列出查找顺序 | 总是 |
-| `engines.*` | 每个引擎的 worker 能否定位、至少一个可用、本机 worker 各自自报的模型与支持的测试目标 | 总是 |
-| `steps.*` | steps 目录是否存在、每个引擎加载 steps 是否成功、几条 | 总是（`--steps-dir` 可改目录） |
+| `engines.*` | 每个引擎能否使用（与 `list-engines` 的 `available` 同一个判断，不可用时说明列在拉起命令之后写原因）、至少一个可用（本机后端必修）、可用引擎的 worker 自报的模型与支持的测试目标 | 总是 |
+| `steps.*` | steps 目录是否存在（显式给的目录不存在即必修失败，这时不启动 worker，找到了 worker 的引擎行标 `·`）、每个可用引擎加载了几条 step。某个引擎的 steps 加载失败时它不可用，原因在它的 `engines.<引擎>` 行，不单独让 doctor 失败 | 总是（`--steps-dir` 可改目录） |
 | `aws.*` | region、凭证身份 | 给了 `--backend cloud` 或 `--prefix` |
 | `backend.*` | 后端版本与 CLI 比对、资源齐全、报告前缀一致、默认 variant 与逐引擎镜像能否解析、本机 worker 自报的收尾宽限与云端为它设的停止宽限的对比、设备支持是否已部署（`devices.project`）与项目里未结束的远程访问会话（`devices.sessions`，有残留时逐条给控制台链接与停止命令，停止前须确认没有 run 在使用它）。宽限比对与设备两行（`worker.grace`、`devices.project`、`devices.sessions`）没过时只标 `-`、不影响退出码 | 同上 |
 | `provider.*` | Node、cdk、容器引擎（部署方工具链） | 装了部署 extra 时 |
 
-退出码：全部通过为 0；有**必修项**失败为 2（非必修项失败只标出不影响退出码）。`--json` 每项给 `section` / `name` / `ok` / `required` / `skipped` / `detail`，脚本按 `required && !ok` 找阻塞项；`skipped` 为 true 的行没有检查（这时 `ok` 恒为 true），确认某一行查过且通过要看 `ok && !skipped`。
+退出码：全部通过为 0；有**必修项**失败为 2（非必修项失败只标出不影响退出码）。`--json` 每项给 `section` / `name` / `ok` / `required` / `skipped` / `detail`，脚本按 `required && !ok` 找阻塞项；`skipped` 为 true 的行没有检查（这时 `ok` 恒为 true），确认某一行查过且通过要看 `ok && !skipped`。退出码 0 不代表两个引擎都能用：只要有一个可用，doctor 就以 0 结束，人读输出的末尾另有一句点名不可用的引擎；本次要用哪个引擎，就看它的 `engines.<引擎>` 行（`--json` 下看它的 `ok`），要区分没装与装了却不可用，读 `list-engines --json`。
 
 ## 4 凭证与 region
 

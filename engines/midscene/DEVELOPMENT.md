@@ -51,7 +51,7 @@ spikes/                ← 分段自检脚本（不进包、不编译）：01 �
 ```bash
 echo '<job json>' | AWS_REGION=us-east-1 RUN_ID=<本次运行的编号> node dist/bin.mjs
 
-# 两个非 job 入口（不建会话、不执行 job、零 AWS，[ADR 0036](../../docs/adr/0036-deterministic-capability-discovery.md)）；cli 的 `list-deterministic` / `doctor` / run 前置 / plan 标注即转述它们：
+# 两个非 job 入口（不建会话、不执行 job、零 AWS，[ADR 0036](../../docs/adr/0036-deterministic-capability-discovery.md)）；cli 的 `list-deterministic` / `doctor` / `list-engines` / run 前置 / plan 标注即转述它们：
 node dist/bin.mjs --capabilities                          # 能力自述：{schema_version, engine, min_grace_s, targets, deterministic_steps, model_id, session_warmup}（清单每项 pattern、description、example、keywords、targets）
 echo '[{"keyword":"Given","text":"\"https://example.com/\""}]' | node dist/bin.mjs --match-steps   # 批量查询这些 step 各自命中的确定性 pattern（内建导航在表里）
 ```

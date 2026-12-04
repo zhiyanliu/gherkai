@@ -9,10 +9,10 @@ gherkai 的项目配置文件、环境变量与跨命令选项清单如下：每
 | 位置 | 谁读它 | 怎么设 |
 |---|---|---|
 | 本机 CLI 进程 | `gherkai run` / `plan` / `submit` / `status` / `list-runs` / `settle-runs` / `explain` / `doctor` / `list-engines` / `list-deterministic` 本身 | 在运行命令的 shell 里 export |
-| 本机 worker 进程 | 本机后端（`--backend local`）下由 CLI 起的引擎 worker。`plan`、`list-deterministic`、`doctor` 也各起一次本机 worker 读它的确定性 step 信息（`doctor` 还读它自报的模型与测试目标），与 `--backend` 无关 | 同上 |
+| 本机 worker 进程 | 本机后端（`--backend local`）下由 CLI 起的引擎 worker。`plan`、`list-deterministic`、`doctor` 也各起一次本机 worker 读它的确定性 step 信息（`doctor` 还读它自报的模型与测试目标），`list-engines` 同样起一次、据它的回答判断这个引擎能否使用，都与 `--backend` 无关 | 同上 |
 | 云端 worker 容器 | 云端后端（`--backend cloud`）下在 Fargate 上运行的 worker | 把变量写进 worker 镜像 variant 的 `ENV`，再用 `gherkai deploy push-worker` 推送并注册（见 [`cloud-backend.md`](./cloud-backend.md)） |
 | 部署机 | `gherkai deploy` / `destroy` / `push-worker` / `list-workers` / `delete-worker` | 在运行部署命令的 shell 里 export |
-| 项目配置文件 `gherkai.toml` | `gherkai run` / `plan` / `submit` / `status` / `list-runs` / `settle-runs` / `explain` / `doctor` / `list-deterministic` 本身；worker、云端后端与部署命令都不读 | 放在运行命令的当前目录，或用 `--config` / `GHERKAI_CONFIG` 指定；见下文「项目配置文件」 |
+| 项目配置文件 `gherkai.toml` | `gherkai run` / `plan` / `submit` / `status` / `list-runs` / `settle-runs` / `explain` / `doctor` / `list-engines` / `list-deterministic` 本身；worker、云端后端与部署命令都不读 | 放在运行命令的当前目录，或用 `--config` / `GHERKAI_CONFIG` 指定；见下文「项目配置文件」 |
 
 值怎么从你设的地方到真正读它的进程：
 
@@ -24,7 +24,7 @@ gherkai 的项目配置文件、环境变量与跨命令选项清单如下：每
 
 每个项目基本固定的值写进 `gherkai.toml`，与 `.feature` 一起入库共享，不必每次在命令行重复。
 
-**定位**：`--config <路径>`、环境变量 `GHERKAI_CONFIG`、运行命令的当前目录下的 `gherkai.toml`，依次优先；只找当前目录，不向上级目录查找。缺省位置没有文件不算错，等于不用配置文件；显式给出的路径不存在、或文件不是合法的 TOML，以退出码 2 结束并点名文件与出错位置。只有 `run`、`plan`、`submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor`、`list-deterministic` 读它：读出的值在提交时解析成具体值写进提交记录，后台推进、云端 worker 与部署命令都不再读文件，提交之后改文件不影响已提交的 run。`gherkai doctor` 的 `config.file` 行显示本次加载的是哪个文件。
+**定位**：`--config <路径>`、环境变量 `GHERKAI_CONFIG`、运行命令的当前目录下的 `gherkai.toml`，依次优先；只找当前目录，不向上级目录查找。缺省位置没有文件不算错，等于不用配置文件；显式给出的路径不存在、或文件不是合法的 TOML，以退出码 2 结束并点名文件与出错位置。只有 `run`、`plan`、`submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor`、`list-engines`、`list-deterministic` 读它：读出的值在提交时解析成具体值写进提交记录，后台推进、云端 worker 与部署命令都不再读文件，提交之后改文件不影响已提交的 run。`gherkai doctor` 的 `config.file` 行显示本次加载的是哪个文件。
 
 **取值顺序**：命令行选项、环境变量、配置文件、内建默认依次优先。配置文件排在环境变量之后，是因为环境变量通常是本次调用的临时覆盖（CI 矩阵、单次排障），文件是项目的稳定基线。
 
@@ -62,7 +62,7 @@ ios     = { file = "build/Wikipedia.ipa", bundle-id = "org.wikimedia.wikipedia" 
 | `[common]` | `default-engine`、`assertion-votes`、`default-job-timeout` | `run`、`plan`、`submit` |
 | `[common]` | `max-concurrency` | `run`、`submit` |
 | `[common]` | `report-dir`、`backend` | `run`、`submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor` |
-| `[common]` | `steps-dir` | `run`、`plan`、`submit`、`doctor`、`list-deterministic` |
+| `[common]` | `steps-dir` | `run`、`plan`、`submit`、`doctor`、`list-engines`、`list-deterministic` |
 | `[common]` | `region`、`profile` | `run`、`submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor` |
 | `[common]` | `expose-local` | `run`、`plan`、`submit` |
 | `[common]` | `tunnel`、`grace` | `tunnel`：`run`、`submit`；`grace`：`run` |
@@ -191,7 +191,7 @@ region 依次取 `--region`、`AWS_REGION`、`AWS_DEFAULT_REGION`、配置文件
 | `--backend {local,cloud}` | `run`、`submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor` | 默认 `local`。`run` 只在本机后端执行：给出 `cloud`（命令行上或配置文件里）时以退出码 2 结束，云端后端用 `submit --backend cloud`。查一个 run 的 `status` / `explain`、列 run 的 `list-runs`、处理 run 的 `settle-runs` 要给与产生 run 的 `run` 或 `submit` 相同的值 |
 | `--prefix P` | `submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor`、`deploy`、`destroy`、`deploy push-worker`、`deploy list-workers`、`deploy delete-worker` | 在 `submit` / `status` / `list-runs` / `settle-runs` / `explain` / `doctor` 上只对云端后端起作用，部署命令用它给资源命名；两侧的值须一致。部署侧的前缀至多 47 个字符，见 [`cloud-backend.md`](./cloud-backend.md)「deploy 与 destroy 的选项」。多环境切换（`prod-` / `stage-`）用它 |
 | `--report-dir DIR` | `run`、`submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor` | `status` / `explain` / `settle-runs` 要给与 `submit` 相同的值才找得到这个 run，本机后端的 `list-runs` 同样据它定位；云端后端的 `list-runs` 不用它，给了也忽略。本机后端下解析之后的路径不超过 470 字节、每一层名字在所在文件系统允许的长度之内，否则这些命令以退出码 2 结束（见 [`running-and-results.md`](./running-and-results.md)「本机后端的报告目录」）；输出里的报告目录与提示里给出的整条命令带的 `--report-dir` 都是解析之后的绝对路径，换了工作目录照抄仍指向同一处；云端后端下提示里给出的 `status` 命令同样带着这条命令的 `--report-dir`。`submit --backend cloud` 下这个值还须与后端所用的报告前缀一致，不一致在提交前即被拒；云端的 `status --wait` 与 `settle-runs` 在把未结束的 run 记为已结束或开始等待之前同样比对，不一致即以退出码 2 结束。云端后端下它是产物桶内的键前缀，不能等于 `definitions` 或 `apps`、也不能落在它们之下（这两个前缀存放提交记录与安装包）：`submit`、`status`、`explain`、`settle-runs`、`doctor` 在开始时、读任何云端资源之前即以退出码 2 结束，云端的 `list-runs` 不用它 |
-| `--steps-dir DIR` | `run`、`plan`、`submit`、`doctor`、`list-deterministic` | 五个命令上同义；云端后端不生效（云端 worker 的 step 构建在镜像里） |
+| `--steps-dir DIR` | `run`、`plan`、`submit`、`doctor`、`list-engines`、`list-deterministic` | 六个命令上同义；云端后端不生效（云端 worker 的 step 构建在镜像里） |
 | `--default-engine {midscene,novaact}` | `run`、`plan`、`submit` | 三个命令上同义 |
 | `--scope ID`、`--tags TAG[,TAG...]`、`--scenario SEL` | `run`、`plan`、`submit`；`--scenario` 也在 `explain` 上 | 前三个命令上同义，都是选这个 run 里哪些 scenario 要运行；`explain --scenario` 选的是看哪些 scenario 的证据，选择器写法与它们同一套 |
 | `--assertion-votes N` | `run`、`plan`、`submit` | 三个命令上同义，取 1 到 5（配置文件里的 `assertion-votes` 同样），超出时以退出码 2 结束。`plan` 不执行断言，给它是为了让用例预检列出的每个 job 的票数与实际运行一致 |
@@ -204,7 +204,7 @@ region 依次取 `--region`、`AWS_REGION`、`AWS_DEFAULT_REGION`、配置文件
 | `--json` | `run`、`plan`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor`、`list-engines`、`list-deterministic`、`deploy list-workers` | 每个命令输出各自的 JSON 文档；`submit` 没有这个选项，它的输出本来就只有一个 `run_id` |
 | `--quiet` | `run` | 只影响进度输出与本机 worker 日志的落点 |
 | `--region R`、`--profile P` | `run`、`submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor`、`deploy`、`destroy`、`deploy push-worker`、`deploy list-workers`、`deploy delete-worker` | 优先于同义的环境变量（解析链见上）。云端 worker 只收 region，凭证用它自己的任务角色 |
-| `--config FILE` | `run`、`plan`、`submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor`、`list-deterministic` | 九个命令上同义：项目配置文件的路径，见上文「项目配置文件」 |
+| `--config FILE` | `run`、`plan`、`submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor`、`list-engines`、`list-deterministic` | 十个命令上同义：项目配置文件的路径，见上文「项目配置文件」 |
 | `--android-device-arn ARN`、`--ios-device-arn ARN` | `run`、`plan`、`submit` | 三个命令上同义：该平台的设备 scope 用哪台设备。`plan` 上只用于标注，不连任何 AWS 服务 |
 | `--device-farm-project-arn ARN`、`--app-bucket NAME` | `run`、`submit` | 只对本机后端起作用：远程访问会话所属的 Device Farm 项目，与放安装包的 S3 桶；云端后端用部署时建立的项目与产物桶，给了只提示一句 |
 

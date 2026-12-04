@@ -421,7 +421,9 @@ def test_list_engines_and_deterministic_json_keys_are_documented(monkeypatch, ca
             return compose.WorkerCmd(cmd=["python", "-m", "gherkai_worker_novaact"], cwd=None, source="同 venv 模块 gherkai_worker_novaact")
         raise compose.WorkerNotFoundError(name, "未找到")
     monkeypatch.setattr(m.compose, "resolve_worker_cmd", fake)
-    _assert_documented(m._probe_engines(), section="list-engines")
+    # 样例取真实命令的 --json 输出：一个引擎可用、一个没有定位到（键集与可用与否无关，各值为 null 或有值）
+    assert m.main(["list-engines", "--json"]) == 0
+    _assert_documented(json.loads(capsys.readouterr().out), section="list-engines")
     # list-deterministic：样例取真实命令的 --json 输出（worker 原样条目加 CLI 追加的 available_targets，ADR 0049 决策 6），
     # 以后 CLI 再追加键也进对照
     monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, *, cli_version, steps_dir=None, timeout_s=60.0: {
