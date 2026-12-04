@@ -53,7 +53,7 @@ worker 收到的只有 `keyword` + 裸 `text`（+可选多行参数）。派发�
 | 入口 | 调用者 | worker 做什么 |
 |---|---|---|
 | `--capabilities`（自述） | `gherkai list-deterministic`、`gherkai plan` 在发匹配查询之前对每个引擎取一次（`_plan_capabilities`，先核 worker 协议版本、不兼容以退出码 2 结束；同一份结果供目标核对（不受支持的目标以退出码 2 结束）与派发标注里按 scope 目标核对命中的 step（`_available_step_targets`））、`doctor` 的 `engines.<engine>`、`list-engines` 与 `run` / `submit` 在本机后端的执行前预检判这个引擎可用与否（三处同一个判断 `compose.check_engine`：定位到、带着 steps 目录取到的自述合约定才算可用；执行前预检共用 `_plan_and_preflight`，`run` 侧同一次 spawn 兼定 grace 下限）、`doctor` 对可用引擎另出的 `steps.load.<engine>`、`engines.model.<engine>` 与 `engines.targets.<engine>` 三项（取自判定它可用的那一次自述）、`doctor --backend cloud` 比对云端停止宽限、本机后端 `submit` 的后台推进进程启动带墙钟预算的 job 前取 grace 下限（`detached.assemble_local_run` 把 `compose.engine_min_grace` 交给 launcher；这一处不带 steps 目录） | 输出一个 JSON 对象即退出：`deterministic_steps`（`list_registry()` / `listRegistry()`，每项 `pattern` / `description` / `example` / `keywords` / `targets`）+ `targets`（该 worker 支持的测试目标）+ `session_warmup`（是否支持隧道会话预热，本机后端在 `--expose-local` 下的执行前预检据此放行）+ `min_grace_s` + `model_id`（该 worker 起 job 时真会用的模型 id，`doctor` 的 `engines.model.<engine>` 行取它）+ `engine` / `schema_version`；先加载 steps 目录，加载失败同样 fail-loud |
-| `--match-steps`（查询） | `gherkai plan` 的派发标注 | 自 stdin 读入原始字节，按与 job 行相同的读法（UTF-8 严格解码、标准 JSON）解出 `{keyword, text}` 数组（`match_query` / `matchQuery`）→ `match_batch` / `matchBatch` → 输出一行 JSON 即退出；输入不合时一条也不回答、以 2 退出 |
+| `--match-steps`（查询） | `gherkai plan` 的派发标注 | 自 stdin 读入原始字节，按与 job 行相同的读法（UTF-8 严格解码、解析之前的文本预检、标准 JSON）解出 `{keyword, text}` 数组（`match_query` / `matchQuery`）→ `match_batch` / `matchBatch` → 输出一行 JSON 即退出；输入不合时一条也不回答、以 2 退出 |
 | job 模式（无 flag） | `run` / `submit` 实际执行 | 建立会话、按 §1 派发 |
 
 不可能分叉的两道结构保证：

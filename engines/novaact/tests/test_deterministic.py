@@ -222,19 +222,43 @@ def _refusals_fixture() -> dict:
     return _json.loads((Path(__file__).resolve().parents[2] / "fixtures" / "worker-refusals.json").read_text(encoding="utf-8"))
 
 
+def _match_input(case: dict) -> bytes:
+    """夹具里的一份匹配查询输入 → 原始字节（写法见夹具的 _comment）：input_hex 是原始字节，否则把 input 里的两种占位换成给定层数的
+    嵌套空数组、给定位数的整数。"""
+    if "input_hex" in case:
+        return bytes.fromhex(case["input_hex"])
+    depth = case.get("nested_arrays", 0)
+    text = case["input"].replace('"@@nested_arrays@@"', "[" * depth + "]" * depth)
+    return text.replace('"@@long_integer@@"', "1" * case.get("long_integer", 0)).encode("utf-8")
+
+
+def _match_case(name: str) -> dict:
+    return next(c for c in _refusals_fixture()["match_input_cases"] if c["name"] == name)
+
+
+def test_match_input_fixture_places_the_limits_where_the_names_say():
+    """夹具里上限两侧的几份输入确实到了原始字节：层数从顶层数组算起（条目对象是第 2 层），未知键里的 30 层与 31 层嵌套即整份 32 层与
+    33 层；数字字面量是给定的字符数；5000 位的整数写成了 5000 个 1。"""
+    item = '[{"keyword": "Given", "text": "x", "note": %s}]'
+    assert _match_input(_match_case("nesting_32_levels_in_unknown_key")).decode() == item % ("[" * 30 + "]" * 30)
+    assert _match_input(_match_case("nesting_33_levels_in_unknown_key")).decode() == item % ("[" * 31 + "]" * 31)
+    assert _match_input(_match_case("nesting_33_levels_of_arrays")).decode() == "[" * 33 + "]" * 33
+    assert _match_input(_match_case("number_64_chars_integer_in_unknown_key")).decode() == item % ("1" * 64)
+    assert _match_input(_match_case("number_65_chars_integer_in_unknown_key")).decode() == item % ("1" * 65)
+    assert _match_input(_match_case("integer_5000_digits_in_unknown_key")).decode() == item % ("1" * 5000)
+
+
 @pytest.mark.parametrize("case", _refusals_fixture()["match_input_cases"], ids=lambda c: c["name"])
 def test_match_query_reads_raw_bytes_like_the_job_line(case):
-    """匹配查询入口的读法（ADR 0036 决策 4）：原始字节按 UTF-8 严格解码、按标准 JSON 解析，与 job 行同一读法；不是 UTF-8 文本、不是 JSON
-    （`NaN`、`Infinity`、`-Infinity` 出现在任何位置）都整批拒绝，命令行工具写出的输入照常回答；嵌套 2500 层的输入照形态回答或拒绝。
-    用例与 Midscene 侧共用跨语言夹具（engines/fixtures/worker-refusals.json 的 match_input_cases），两个 worker 对同一份输入给同一结论。"""
+    """匹配查询入口的读法（ADR 0036 决策 4）：原始字节按 UTF-8 严格解码，过与 job 行相同的文本预检（嵌套至多 32 层、数字字面量至多
+    64 个字符），再按标准 JSON 解析；不是 UTF-8 文本、超出文本预检的上限（含 5000 位的数字与十万层的嵌套）、不是 JSON（`NaN`、
+    `Infinity`、`-Infinity` 出现在任何位置）都整批拒绝，恰在上限之内的输入照形态回答或拒绝，命令行工具写出的输入照常回答（字符串里的
+    括号、数字与反斜杠不计入预检）。用例与 Midscene 侧共用跨语言夹具（engines/fixtures/worker-refusals.json 的 match_input_cases），
+    两个 worker 对同一份输入给同一结论。"""
     import json as _json
 
     d.deterministic(r"打开 (?P<url>.+)", description="x", example="y")(lambda ctx, url: None)
-    if "input_hex" in case:
-        raw = bytes.fromhex(case["input_hex"])
-    else:
-        depth = case.get("nested_arrays", 0)
-        raw = case["input"].replace('"@@nested_arrays@@"', "[" * depth + "]" * depth).encode("utf-8")
+    raw = _match_input(case)
     if case["accepted"]:
         assert d.match_query(raw) == d.match_batch(_json.loads(raw.decode("utf-8")))
     else:
@@ -273,6 +297,35 @@ def test_worker_match_steps_mode_real_subprocess():
     assert got[1] == {"keyword_mismatch": got[0]["pattern"], "keywords": ["Given", "When"]}  # Then 后只有地址
     assert got[2] is None  # 句子里还有别的内容 → 不是导航、走 AI
     assert got[3] is not None and got[3]["pattern"] == got[0]["pattern"]  # keyword 为 null：不核对关键字
+
+
+@pytest.mark.parametrize("case", _refusals_fixture()["match_input_cases"], ids=lambda c: c["name"])
+def test_worker_match_steps_entry_answers_the_fixture_inputs_like_the_in_process_reading(case):
+    """--match-steps 真子进程（ADR 0036 决策 4）：跨语言夹具里的每一份输入交给真入口。整批拒绝的（含嵌套 33 层、65 个字符的数字、5000 位
+    的数字与十万层的嵌套）以 2 退出、stdout 为空，stderr 恰是输入不合形态那一行、不带回溯；照常回答的（含恰在上限之内的输入与命令行
+    工具写出的输入）以 0 退出、stderr 为空，stdout 是一行 JSON，与对内建注册表直接核形态、逐条匹配的结果相同。Midscene 侧的
+    deterministic.test.mts 在它的真入口上对同一份夹具做同样的核对。不设 GHERKAI_STEPS_DIR，子进程里只有内建条目。"""
+    import importlib
+    import json as _json
+    import os as _os
+    import subprocess
+    import sys as _sys
+
+    from gherkai_worker_novaact import deterministic_steps
+
+    raw = _match_input(case)
+    env = {k: v for k, v in _os.environ.items() if k != "GHERKAI_STEPS_DIR"}
+    proc = subprocess.run([_sys.executable, "-m", "gherkai_worker_novaact", "--match-steps"],
+                          input=raw, capture_output=True, timeout=60, env=env)
+    err = proc.stderr.decode("utf-8", errors="replace")
+    if not case["accepted"]:
+        assert (proc.returncode, proc.stdout, err) == (2, b"", f"worker: {d.MATCH_INPUT_MISMATCH}\n")
+        return
+    importlib.reload(deterministic_steps)  # 本文件的用例从空表起：重新注册内建条目，与子进程里的注册表相同
+    out = proc.stdout.decode("utf-8")
+    assert (proc.returncode, err) == (0, ""), err[-800:]
+    assert out.endswith("\n") and out.count("\n") == 1, out[-300:]
+    assert _json.loads(out) == d.match_batch(_json.loads(raw.decode("utf-8")))
 
 
 @pytest.mark.parametrize("payload", [

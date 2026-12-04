@@ -372,9 +372,10 @@ export async function main(): Promise<number> {
   modelFamily();
 
   // 批量 match 查询（ADR 0036 决策 4，plan 命中标注）：stdin 一行 JSON 数组（每项 `{keyword, text}`，keyword 为 null 时不核对
-  // 关键字）→ stdout 一行逐条命中结果。匹配语义留在 worker（CLI 零复刻）；同样不建会话、零 AWS。读的是 stdin 的原始字节，解码与 job
-  // 行同一读法、按标准 JSON 解析（见 matchQuery）。输入不是 UTF-8 文本、不是 JSON 或条目形状不合，都是输入不合本 worker 的协议版本的形态：在这里
-  // 显式捕获、stderr 写一句只陈述事实的产品语言并以非零退出、stdout 不出结果，不落到 bin 的 fatal 行（那一行带异常类名与解析器的原文）。
+  // 关键字）→ stdout 一行逐条命中结果。匹配语义留在 worker（CLI 零复刻）；同样不建会话、零 AWS。读的是 stdin 的原始字节，解码与文本
+  // 预检和 job 行同一读法、按标准 JSON 解析（见 matchQuery）。输入不是 UTF-8 文本、超出文本预检的上限、不是 JSON 或条目形状不合，都是
+  // 输入不合本 worker 的协议版本的形态：在这里显式捕获、stderr 写一句只陈述事实的产品语言并以非零退出、stdout 不出结果，不落到 bin 的
+  // fatal 行（那一行带异常类名与解析器的原文）。
   if (process.argv.includes("--match-steps")) {
     const chunks: Buffer[] = [];
     for await (const c of process.stdin) chunks.push(c as Buffer);

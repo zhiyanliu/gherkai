@@ -787,6 +787,38 @@ def _record_object_reads(monkeypatch) -> list[str]:
     return gets
 
 
+def _record_runs_table_reads(monkeypatch) -> list[tuple[str, str | None]]:
+    """组合根造的 runs 表：在它的 client 上记下每一次读条目的调用，请求照常交给 moto。按键读的（GetItem；BatchGetItem 与
+    TransactGetItems 按每个键各记一项）记操作名与键里的 item_type；Query 与 Scan 不按单个键读、读到哪些条目由条件决定，记 None，
+    在表本身上与在状态分组索引上一样：索引里只有 STATE 条目（部署的栈投影它的键、状态分组与 worker revision 列表），
+    在它上面读同样可能读到这个 run 的运行态。记在 client 收参数的那一步，资源层的 Table 方法与直接用 client 的调用都经过这里。"""
+    real_table = compose._make_ddb_table
+    reads: list[tuple[str, str | None]] = []
+
+    def item_type(key: dict) -> str:
+        v = key["item_type"]
+        return v["S"] if isinstance(v, dict) else v  # 资源层交来的是 Python 值，直接用 client 的是带类型的写法
+
+    def record(params, model, **_):
+        op = model.name
+        if op == "GetItem":
+            reads.append((op, item_type(params["Key"])))
+        elif op == "BatchGetItem":
+            reads.extend((op, item_type(k)) for spec in params["RequestItems"].values() for k in spec["Keys"])
+        elif op == "TransactGetItems":
+            reads.extend((op, item_type(t["Get"]["Key"])) for t in params["TransactItems"])
+        elif op in ("Query", "Scan"):
+            reads.append((op, None))
+
+    def recording_table(table, *, region, profile):
+        t = real_table(table, region=region, profile=profile)
+        t.meta.client.meta.events.register("provide-client-params.dynamodb", record)
+        return t
+
+    monkeypatch.setattr(compose, "_make_ddb_table", recording_table)
+    return reads
+
+
 @pytest.mark.parametrize("machine", [False, True], ids=["text", "json"])
 @pytest.mark.parametrize("version, found", [(RUN_RECORD_FORMAT_VERSION + 1, RUN_RECORD_FORMAT_VERSION + 1),
                                             (RUN_RECORD_FORMAT_VERSION - 1, RUN_RECORD_FORMAT_VERSION - 1), (None, 0)],
@@ -795,11 +827,12 @@ def test_cloud_status_wait_on_a_run_written_in_another_format_exits_2_before_wai
                                                                                      monkeypatch):
     """记录格式版本与本机不同（比本机大、比本机小、缺这个号读作 0；ADR 0037 决策 7「各入口比什么」表「查看」一行）：等待中的
     status --wait 不进入等待，以退出码 2 结束，标准输出为空，标准错误恰是与本机同一句，带 --json 时同样；不读这个 run 的其余记录
-    （不对产物桶 definitions/ 发 GetObject），运行态不变。"""
+    （不对产物桶 definitions/ 发 GetObject，对 runs 表的读调用里没有 STATE 条目），运行态不变。"""
     cloud.run(R5, PAST)
     _written_in_another_format(cloud, R5, version)
     before = cloud.item(R5)
     gets = _record_object_reads(monkeypatch)
+    reads = _record_runs_table_reads(monkeypatch)
     monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("别的格式写出的 run 不进入等待"))
     rc, out, err = _main(capsys, "status", R5, *CLOUD, "--wait", *(["--json"] if machine else []))
     assert (rc, out) == (2, "")
@@ -808,6 +841,8 @@ def test_cloud_status_wait_on_a_run_written_in_another_format_exits_2_before_wai
         f"本机 {gherkai_release(m._installed_version(), '读写的是')} {RUN_RECORD_FORMAT_VERSION}，没有读取它的其余记录。"
         f"{DATA_VERSIONS_MUST_MATCH}"]
     assert [k for k in gets if k.startswith(names.DEFINITIONS_PREFIX)] == []
+    assert any(kind == "META" for _, kind in reads), reads  # 记录办法确实接在了这个命令用的 runs 表上
+    assert [r for r in reads if r[1] in ("STATE", None)] == [], reads  # 不读运行态（在表上或索引上按条件读也算可能读到它）
     assert cloud.item(R5) == before
 
 

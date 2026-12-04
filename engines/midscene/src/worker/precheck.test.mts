@@ -270,10 +270,14 @@ test("主入口的版本核对先于读 job 行的任何别的键：缺 schemaVe
   assert.equal(events[0].message, `交给这个 worker 的 job 没有记下 worker 协议版本，这个 worker 是 ${WORKER_PROTOCOL_VERSION}，没有执行这个 job。`);
 });
 
-test("云端的两个边缘：job 行从对象存储读（JOB_S3_URI）、事件直写 events 表（EVENTS_DDB_TABLE）；对象里的 schemaVersion 写成 2e0，或异版本且 scope.id 含孤立的代理码元，或嵌套 33 层、有 65 个字符的数字，建会话之前拒绝，events 表里恰有一条 scope_done{precheck_failed}，正文与夹具逐字相同（真子进程，AWS 的两个端点是本机回环上的假端点，不联网）", async () => {
+test("云端的两个边缘：job 行从对象存储读（JOB_S3_URI）、事件直写 events 表（EVENTS_DDB_TABLE）；对象里的 schemaVersion 写成 2e0，或异版本且 scope.id 含孤立的代理码元，或嵌套 33 层、有 65 个字符的数字，建会话之前拒绝，events 表里恰有一条 scope_done{precheck_failed}，正文与夹具逐字相同；假端点收到的请求恰是读这个对象的一次 GetObject 与写这条事件的一次 PutItem，没有别的（不建会话）（真子进程，AWS 的两个端点是本机回环上的假端点，不联网）", async () => {
   const objects = new Map<string, Buffer>();
   const putItems: Array<{ Item: Record<string, { S?: string; N?: string }> }> = [];
+  // 收到的每一个请求：带 x-amz-target 的记操作名，别的记方法与不带查询串的路径
+  const requests: string[] = [];
   const server = http.createServer((req, res) => {
+    const target = String(req.headers["x-amz-target"] ?? "");
+    requests.push(target ? target.slice(target.lastIndexOf(".") + 1) : `${req.method} ${(req.url ?? "").split("?")[0]}`);
     const chunks: Buffer[] = [];
     req.on("data", (d: Buffer) => chunks.push(d));
     req.on("end", () => {
@@ -304,8 +308,10 @@ test("云端的两个边缘：job 行从对象存储读（JOB_S3_URI）、事件
       const c = caseNamed(name);
       objects.set("/bkt/run-1/jobs/web.json", Buffer.concat([caseLine(c), Buffer.from("\n")]));
       putItems.length = 0;
+      requests.length = 0;
       const result = await runWorker(null, env);
       assert.equal(result.code, 0, `${name}：${result.err.slice(-800)}`);
+      assert.deepEqual([...requests].sort(), ["GET /bkt/run-1/jobs/web.json", "PutItem"].sort(), name);
       assert.equal(putItems.length, 1, `${name}：${JSON.stringify(putItems)}`);
       assert.deepEqual(putItems[0].Item.pk, { S: "run-1#web" }, name);
       assert.deepEqual(JSON.parse(putItems[0].Item.body.S!),

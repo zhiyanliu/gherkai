@@ -2474,6 +2474,36 @@ def test_match_deterministic_feeds_stdin_and_parses(monkeypatch, novaact_env_cmd
     assert sentence in str(ei.value)
 
 
+def test_match_deterministic_writes_exactly_the_cli_written_inputs_of_the_cross_language_fixture(monkeypatch, novaact_env_cmd):
+    """命令行工具写出的匹配查询输入（ADR 0036「4.」）：跨语言夹具 engines/fixtures/worker-refusals.json 里名字以 written_by_the_cli 开头的
+    几份输入，把它们解析出的条目交给 match_deterministic，组合根经 stdin 交给 worker 的正是这几份字节（两个引擎相同）。两个 worker 的
+    真入口用例（engines/novaact/tests/test_deterministic.py、engines/midscene/src/worker/deterministic.test.mts）对这几份字节照常回答，
+    合起来即命令行工具写出的输入不被文本预检拒绝。"""
+    refusals = json.loads((Path(__file__).resolve().parents[2] / "engines" / "fixtures" / "worker-refusals.json")
+                          .read_text(encoding="utf-8"))
+    cases = [c for c in refusals["match_input_cases"] if c["name"].startswith("written_by_the_cli")]
+    assert len(cases) >= 2
+    sent: list = []
+
+    class _P:
+        returncode = 0
+        stderr = b""
+
+        def __init__(self, n: int):
+            self.stdout = json.dumps([None] * n).encode()
+
+    def fake_run(cmd, **kw):
+        sent.append(kw["input"])
+        return _P(len(json.loads(kw["input"])))
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    for engine in ("novaact", "midscene"):
+        sent.clear()
+        for c in cases:
+            compose.match_deterministic(engine, json.loads(c["input"]), cli_version=_CLI)
+        assert sent == [c["input"].encode("utf-8") for c in cases], engine
+
+
 # ---- read_task_def_stop_timeout（doctor 的 cloud 侧对照值，ADR 0032 真容器校准结论 4）----
 
 class _StopTimeoutEcs:

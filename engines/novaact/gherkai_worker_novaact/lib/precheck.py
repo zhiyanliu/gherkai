@@ -8,7 +8,7 @@ message}`、不发 scope_started、零会话费用退出（ADR 0051 决策 4 的
 读法与次序（ADR 0024 同一条；文本预检与「事件的读法」条核对清单第 1 项同一条规则）：
 - 原始字节按 UTF-8 严格解码；不是 UTF-8 文本时说明是「不是 JSON 对象」那一句。解码在这里做、不交给解释器的文本流：文本流的解码方式
   随区域设置变，换行的认法也与 Midscene 一侧不同。
-- 文本预检（`_precheck_text`）：解码之后、交给 JSON 解析器之前，按文本从前往后核嵌套层数与数字字面量的长度，先遇到哪一种超限就报
+- 文本预检（`precheck_text`）：解码之后、交给 JSON 解析器之前，按文本从前往后核嵌套层数与数字字面量的长度，先遇到哪一种超限就报
   哪一种，各是一句；范围是整行，含不认识的键与被后一个重复键盖掉的值。两个上限远低于 JSON 解析器自身的上限（本侧解释器的递归深度
   与整数位数、Midscene 一侧运行时的调用栈深度），解析器自身的上限因此碰不到：它们随版本、设置与调用栈的余量不同，碰得到时两个
   worker 对同一行的结论就可能不同。
@@ -28,8 +28,9 @@ message}`、不发 scope_started、零会话费用退出（ADR 0051 决策 4 的
   别的写法解成双精度浮点（`9007199254740993.0` 解成 2 的 53 次方，通过），与 core 读事件时相同；Midscene 一侧解析之后整数字面量已经
   失真，取字面量的精确值，结论与这里相同。`assertionVotes` 的取值本来就限在 1 到 5；`schemaVersion` 超过这个范围时与本 worker 的值
   不等，照「版本不同」那一句。
-- 匹配查询的输入（`--match-steps` 的 stdin）与 job 行共用解码与解析这两步（`decode_text`、`parse_json`）：不是 UTF-8 文本、不是标准
-  JSON 的输入在两个 worker 上同样整批拒绝。
+- 匹配查询的输入（`--match-steps` 的 stdin）与 job 行共用解码、文本预检与解析这三步（`decode_text`、`precheck_text`、`parse_json`）：
+  不是 UTF-8 文本、超出文本预检的上限、不是标准 JSON 的输入在两个 worker 上同样整批拒绝。文本预检对两个入口是同一个判据，说明各入口
+  各有一句：job 行把超出的那一项写进「读不出协议版本」那一句，匹配查询只有输入不合形态那一句。
 """
 from __future__ import annotations
 
@@ -123,9 +124,10 @@ def _unreadable_message(why: str) -> str:
     return f"交给这个 worker 的 job {why}，读不出它的 worker 协议版本，这个 worker 是 {WORKER_PROTOCOL_VERSION}，没有执行这个 job。"
 
 
-def _precheck_text(text: str) -> str | None:
-    """文本预检（见模块头）：在字符串之外数括号的层数、量数字字面量的长度，从前往后先遇到哪一种超限就返回那一句；None 表示都在上限
-    之内。数字类字符的一整段只量开头合数字文法的部分（见 `_TEXT_TOKEN` 上方的说明）。"""
+def precheck_text(text: str) -> str | None:
+    """文本预检（见模块头）：在字符串之外数括号的层数、量数字字面量的长度，从前往后先遇到哪一种超限就返回超出的那一项（「嵌套超过
+    32 层」「里有超过 64 个字符的数字」，job 行把它写进拒绝说明）；None 表示都在上限之内。数字类字符的一整段只量开头合数字文法的部分
+    （见 `_TEXT_TOKEN` 上方的说明）。job 行与匹配查询的输入共用这一步。"""
     depth = 0
     for m in _TEXT_TOKEN.finditer(text):
         head = text[m.start()]
@@ -134,11 +136,11 @@ def _precheck_text(text: str) -> str | None:
         if head in "[{":
             depth += 1
             if depth > MAX_JOB_NESTING:
-                return _unreadable_message(f"嵌套超过 {MAX_JOB_NESTING} 层")
+                return f"嵌套超过 {MAX_JOB_NESTING} 层"
         elif head in "]}":
             depth -= 1
         elif (number := _JSON_NUMBER.match(text, m.start(), m.end())) and number.end() - number.start() > MAX_NUMBER_LITERAL_CHARS:
-            return _unreadable_message(f"里有超过 {MAX_NUMBER_LITERAL_CHARS} 个字符的数字")
+            return f"里有超过 {MAX_NUMBER_LITERAL_CHARS} 个字符的数字"
     return None
 
 
@@ -154,9 +156,8 @@ def parse_json(text: str):
     """按标准 JSON 解析 → JSON 值；不是标准 JSON（含 `NaN`、`Infinity`、`-Infinity` 出现在任何位置）时返回 NOT_JSON。job 行与匹配查询的
     输入共用这一步。
 
-    ValueError 是语法错误、非 JSON 字面量与超过解释器整数位数上限的整数。解释器的嵌套层数上限（RecursionError）不在这里接。job 行先过
-    文本预检，这两个上限都碰不到；匹配查询的输入不过文本预检，整数位数超过上限时这里返回 NOT_JSON，嵌套超过上限时 RecursionError
-    照样抛出。"""
+    ValueError 是语法错误与非 JSON 字面量。解释器的整数位数与嵌套层数两个上限（ValueError、RecursionError）在这里碰不到：job 行与
+    匹配查询的输入都先过文本预检，那里的两个上限远低于它们。"""
     try:
         return json.loads(text, parse_constant=_reject_constant)
     except ValueError:
@@ -186,9 +187,9 @@ def precheck_job(line: bytes, targets) -> dict | Refusal:
     text = decode_text(line)
     if text is None:
         return Refusal(_unreadable_message("不是 JSON 对象"), "unknown")
-    too_big = _precheck_text(text)
-    if too_big is not None:
-        return Refusal(too_big, "unknown")
+    over = precheck_text(text)
+    if over is not None:
+        return Refusal(_unreadable_message(over), "unknown")
     job = parse_json(text)
     scope_id = _readable_scope_id(job)
     if not isinstance(job, dict):

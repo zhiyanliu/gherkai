@@ -40,7 +40,7 @@ import re
 from dataclasses import dataclass
 from typing import Callable, Iterable
 
-from .lib.precheck import NOT_JSON, WORKER_PROTOCOL_VERSION, decode_text, parse_json
+from .lib.precheck import NOT_JSON, WORKER_PROTOCOL_VERSION, decode_text, parse_json, precheck_text
 
 KEYWORDS: tuple[str, ...] = ("Given", "When", "Then")  # core 已把 And / But 折叠成这三者之一（ADR 0025）
 # 测试目标的两个维度（ADR 0048 决策 1）：取值与 Job 的 target 同名同值；desktop 不在 DEVICES 里（它只有 playwright 句柄）
@@ -313,8 +313,9 @@ MATCH_INPUT_MISMATCH = f"匹配查询的输入不合这个 worker 的 worker 协
 
 
 class MatchInputError(ValueError):
-    """match 查询的输入不合契约（ADR 0036 决策 4）：不是 UTF-8 文本、不是标准 JSON、不是数组，或有条目不是 `{keyword, text}` 对象。整批拒绝、不逐条跳过——
-    逐条跳过等于把那几条静默标成走 AI；条目形状就是这个入口上的协议版本信号（ADR 0024），消息即给使用方的那一句。"""
+    """match 查询的输入不合契约（ADR 0036 决策 4）：不是 UTF-8 文本、超出文本预检的上限、不是标准 JSON、不是数组，或有条目不是
+    `{keyword, text}` 对象。整批拒绝、不逐条跳过——逐条跳过等于把那几条静默标成走 AI；条目形状就是这个入口上的协议版本信号
+    （ADR 0024），消息即给使用方的那一句。"""
 
     def __init__(self) -> None:
         super().__init__(MATCH_INPUT_MISMATCH)
@@ -357,11 +358,15 @@ def match_batch(items: object) -> list[dict | None]:
 def match_query(raw: bytes) -> list[dict | None]:
     """`--match-steps` 入口的整批读法：stdin 的原始字节 → 逐条结果（ADR 0036 决策 4）。
 
-    解码与解析和 job 行共用（`lib/precheck.py` 的 `decode_text`、`parse_json`：UTF-8 严格解码，`NaN`、`Infinity`、`-Infinity`
-    不是 JSON）；Midscene worker 的 matchQuery 共用它那一侧的解码、用同一个标准 JSON 解析器，不是 UTF-8 文本、不是标准 JSON 的输入在
-    两个 worker 上同样整批拒绝。解出的值交 match_batch 核形态。任一步不合即整批抛 MatchInputError。"""
+    解码、文本预检与解析和 job 行共用（`lib/precheck.py` 的 `decode_text`、`precheck_text`、`parse_json`：UTF-8 严格解码，解析之前
+    核嵌套层数与数字字面量长度的上限，`NaN`、`Infinity`、`-Infinity` 不是 JSON）；Midscene worker 的 matchQuery 共用它那一侧的解码
+    与文本预检、用同一个标准 JSON 解析器，不是 UTF-8 文本、超出文本预检的上限、不是标准 JSON 的输入在两个 worker 上同样整批拒绝。
+    文本预检排在解析之前，两侧解析器自身的上限因此碰不到（ADR 0036「4.」）。解出的值交 match_batch 核形态。任一步不合即整批抛
+    MatchInputError。"""
     text = decode_text(raw)
-    items = NOT_JSON if text is None else parse_json(text)
+    if text is None or precheck_text(text) is not None:
+        raise MatchInputError()
+    items = parse_json(text)
     if items is NOT_JSON:
         raise MatchInputError()
     return match_batch(items)

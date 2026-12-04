@@ -29,8 +29,9 @@
 //   起已经失真（9007199254740993 读成 9007199254740992），只看它会放行 Nova 一侧拒绝的行；别的写法取解析得到的双精度值
 //   （9007199254740993.0 读成 2 的 53 次方，通过），与 Nova 一侧按解析得到的值核相同。assertionVotes 的取值本来就限在 1 到 5；
 //   schemaVersion 超过这个范围时与本 worker 的值不等，照「版本不同」那一句。
-// - 匹配查询的输入（--match-steps 的 stdin）与 job 行共用解码这一步（decodeText），解析见 deterministic.mts 的 matchQuery：不是
-//   UTF-8 文本、不是标准 JSON 的输入在两个 worker 上同样整批拒绝。
+// - 匹配查询的输入（--match-steps 的 stdin）与 job 行共用解码与文本预检这两步（decodeText、precheckText），解析见 deterministic.mts
+//   的 matchQuery：不是 UTF-8 文本、超出文本预检的上限、不是标准 JSON 的输入在两个 worker 上同样整批拒绝。文本预检对两个入口是同一个
+//   判据，说明各入口各有一句：job 行把超出的那一项写进「读不出协议版本」那一句，匹配查询只有输入不合形态那一句。
 import { WORKER_PROTOCOL_VERSION, type Job } from "./job-source.mjs";
 
 export interface TargetEntry { device: string; ui_kinds: string[]; max_session_s?: number }
@@ -117,9 +118,10 @@ function isNumberChar(c: number): boolean {
   return (c >= 0x30 && c <= 0x39) || c === 0x2d || c === 0x2b || c === 0x2e || c === 0x65 || c === 0x45;  // 0-9 - + . e E
 }
 
-/** 文本预检（见模块头与上方的说明）：在字符串之外数括号的层数、量数字字面量的长度，从前往后先遇到哪一种超限就返回那一句；null
- *  表示都在上限之内。 */
-function precheckText(text: string): string | null {
+/** 文本预检（见模块头与上方的说明）：在字符串之外数括号的层数、量数字字面量的长度，从前往后先遇到哪一种超限就返回超出的那一项
+ *  （「嵌套超过 32 层」「里有超过 64 个字符的数字」，job 行把它写进拒绝说明）；null 表示都在上限之内。job 行与匹配查询的输入共用
+ *  这一步。 */
+export function precheckText(text: string): string | null {
   let depth = 0;
   let i = 0;
   while (i < text.length) {
@@ -128,7 +130,7 @@ function precheckText(text: string): string | null {
       i = stringEnd(text, i + 1);
     } else if (c === 0x5b || c === 0x7b) {  // [ {
       depth += 1;
-      if (depth > MAX_JOB_NESTING) return unreadableMessage(`嵌套超过 ${MAX_JOB_NESTING} 层`);
+      if (depth > MAX_JOB_NESTING) return `嵌套超过 ${MAX_JOB_NESTING} 层`;
       i += 1;
     } else if (c === 0x5d || c === 0x7d) {  // ] }
       depth -= 1;
@@ -137,7 +139,7 @@ function precheckText(text: string): string | null {
       let end = i + 1;
       while (end < text.length && isNumberChar(text.charCodeAt(end))) end += 1;
       if ((JSON_NUMBER.exec(text.slice(i, end))?.[0].length ?? 0) > MAX_NUMBER_LITERAL_CHARS) {
-        return unreadableMessage(`里有超过 ${MAX_NUMBER_LITERAL_CHARS} 个字符的数字`);
+        return `里有超过 ${MAX_NUMBER_LITERAL_CHARS} 个字符的数字`;
       }
       i = end;
     } else {
@@ -220,8 +222,8 @@ function readableScopeId(value: unknown): string {
 export function precheckJob(line: Uint8Array, targets: ReadonlyArray<TargetEntry>): Job | Refusal {
   const text = decodeText(line);
   if (text === null) return new Refusal(unreadableMessage("不是 JSON 对象"), "unknown");
-  const tooBig = precheckText(text);
-  if (tooBig !== null) return new Refusal(tooBig, "unknown");
+  const over = precheckText(text);
+  if (over !== null) return new Refusal(unreadableMessage(over), "unknown");
   const parsed = parse(text);
   const scopeId = readableScopeId(parsed?.value);
   if (parsed === null || !isObject(parsed.value)) return new Refusal(unreadableMessage("不是 JSON 对象"), scopeId);

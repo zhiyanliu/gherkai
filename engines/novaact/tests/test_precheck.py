@@ -262,9 +262,19 @@ def test_main_entry_rejects_job_without_schema_version_before_reading_anything_e
 
 
 class _FakeAws(http.server.BaseHTTPRequestHandler):
-    """本机回环上的假端点：GET /<桶>/<键> 回对象；DynamoDB 的 PutItem 记下请求体、回空对象。"""
+    """本机回环上的假端点：记下收到的每一个请求（带 X-Amz-Target 的记操作名，别的记方法与不带查询串的路径）；GET /<桶>/<键> 回对象；
+    DynamoDB 的 PutItem 记下请求体、回空对象。"""
     objects: dict = {}
     put_items: list = []
+    requests: list = []
+
+    def parse_request(self):
+        # 每个请求在按方法分派之前都经过这里：没有对应处理方法的请求（如 HEAD、PUT）也记下
+        ok = super().parse_request()
+        if ok:
+            target = self.headers.get("X-Amz-Target")
+            self.requests.append(target.rsplit(".", 1)[-1] if target else f"{self.command} {self.path.split('?')[0]}")
+        return ok
 
     def do_GET(self):  # noqa: N802
         body = self.objects.get(self.path, b"")
@@ -292,10 +302,12 @@ class _FakeAws(http.server.BaseHTTPRequestHandler):
 def test_cloud_entry_refuses_the_object_store_job_line_and_writes_the_event_to_the_events_table(tmp_path, name):
     """云端的两个边缘：job 行从对象存储读（JOB_S3_URI），事件直写 events 表（EVENTS_DDB_TABLE）。对象里的 schemaVersion 写成 2e0，
     或异版本且 scope.id 含孤立的代理码元，或嵌套 33 层、有 65 个字符的数字，worker 在建会话之前拒绝，events 表里恰有一条
-    scope_done{precheck_failed}，正文与夹具逐字相同。真子进程，AWS 的两个端点是本机回环上的假端点（AWS_ENDPOINT_URL），不联网。"""
+    scope_done{precheck_failed}，正文与夹具逐字相同；假端点收到的请求恰是读这个对象的一次 GetObject 与写这条事件的一次 PutItem，
+    没有别的（不建会话）。真子进程，AWS 的两个端点是本机回环上的假端点（AWS_ENDPOINT_URL），不联网。"""
     case = _case(name)
     _FakeAws.objects = {"/bkt/run-1/jobs/web.json": case_line(case) + b"\n"}
     _FakeAws.put_items = []
+    _FakeAws.requests = []
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeAws)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -312,6 +324,7 @@ def test_cloud_entry_refuses_the_object_store_job_line_and_writes_the_event_to_t
         server.shutdown()
         server.server_close()
     assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")[-800:]
+    assert sorted(_FakeAws.requests) == sorted(["GET /bkt/run-1/jobs/web.json", "PutItem"]), _FakeAws.requests
     assert len(_FakeAws.put_items) == 1, _FakeAws.put_items
     item = _FakeAws.put_items[0]["Item"]
     assert item["pk"] == {"S": "run-1#web"}

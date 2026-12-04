@@ -37,7 +37,7 @@
 import type { Page } from "playwright";
 import type { Browser } from "webdriverio";
 import { WORKER_PROTOCOL_VERSION } from "../lib/job-source.mjs";
-import { decodeText } from "../lib/precheck.mjs";
+import { decodeText, precheckText } from "../lib/precheck.mjs";
 
 export interface DeterministicCtx {
   page: Page;
@@ -427,8 +427,9 @@ export type MatchProbe =
  *  这个 worker 一边的值，不说该升级哪一边。与 Nova worker 的同名常量逐字相同，由 engines/fixtures/worker-refusals.json 对拍。 */
 export const MATCH_INPUT_MISMATCH = `匹配查询的输入不合这个 worker 的 worker 协议版本 ${WORKER_PROTOCOL_VERSION} 的形态，没有回答。`;
 
-/** match 查询的输入不合契约（ADR 0036 决策 4）：不是 UTF-8 文本、不是标准 JSON、不是数组，或有条目不是 `{keyword, text}` 对象。整批拒绝、不逐条跳过——逐条跳过
- *  等于把那几条静默标成走 AI；条目形状就是这个入口上的协议版本信号（ADR 0024），消息即给使用方的那一句。对称 Nova 的 MatchInputError。 */
+/** match 查询的输入不合契约（ADR 0036 决策 4）：不是 UTF-8 文本、超出文本预检的上限、不是标准 JSON、不是数组，或有条目不是
+ *  `{keyword, text}` 对象。整批拒绝、不逐条跳过——逐条跳过等于把那几条静默标成走 AI；条目形状就是这个入口上的协议版本信号（ADR 0024），
+ *  消息即给使用方的那一句。对称 Nova 的 MatchInputError。 */
 export class MatchInputError extends Error {
   constructor() {
     super(MATCH_INPUT_MISMATCH);
@@ -461,14 +462,14 @@ export function matchBatch(items: unknown): MatchProbe[] {
   });
 }
 
-/** --match-steps 入口的整批读法：stdin 的原始字节 → 逐条结果（ADR 0036 决策 4）。解码与 job 行共用 lib/precheck.mts 的 decodeText
- *  （UTF-8 严格解码，不把坏字节换成替换字符）；解析用不带 reviver 的 JSON.parse，与读 job 行是同一个解析器（NaN、Infinity、-Infinity
- *  同样不收），只是不取数的源文本：匹配查询用不到它，而 reviver 的递归在两千层上下的嵌套处就耗尽调用栈，这份输入又不像 job 行那样
- *  先过文本预检；不带 reviver 时实测一百万层照常解析。不是 UTF-8 文本、不是标准 JSON 的输入在两个 worker 上同样整批拒绝
- *  （Nova 一侧是 match_query）；解出的值交 matchBatch 核形态。任一步不合即整批抛 MatchInputError。 */
+/** --match-steps 入口的整批读法：stdin 的原始字节 → 逐条结果（ADR 0036 决策 4）。解码与文本预检和 job 行共用 lib/precheck.mts 的
+ *  decodeText、precheckText（UTF-8 严格解码，不把坏字节换成替换字符；解析之前核嵌套层数与数字字面量长度的上限）；解析用不带 reviver
+ *  的 JSON.parse，与读 job 行是同一个解析器（NaN、Infinity、-Infinity 同样不收），只是不取数的源文本，匹配查询用不到它。文本预检排在
+ *  解析之前，两侧解析器自身的上限因此碰不到（ADR 0036「4.」）。不是 UTF-8 文本、超出文本预检的上限、不是标准 JSON 的输入在两个
+ *  worker 上同样整批拒绝（Nova 一侧是 match_query）；解出的值交 matchBatch 核形态。任一步不合即整批抛 MatchInputError。 */
 export function matchQuery(raw: Uint8Array): MatchProbe[] {
   const text = decodeText(raw);
-  if (text === null) throw new MatchInputError();
+  if (text === null || precheckText(text) !== null) throw new MatchInputError();
   let items: unknown;
   try {
     items = JSON.parse(text);

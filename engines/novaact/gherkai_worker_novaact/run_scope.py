@@ -1217,9 +1217,10 @@ def main() -> int:
 
     # 批量 match 查询（ADR 0036「4.」，plan 命中标注）：stdin 是一个 JSON 数组（读到 EOF 为止），每项为 `{keyword, text}`
     # （keyword 为 null 时不核对关键字）。stdout 输出逐条命中结果。匹配语义留在 worker（CLI 零复刻）；不建会话、零 AWS。
-    # 读的是 stdin 的原始字节，解码与解析和 job 行同一读法（见 match_query）：解释器的文本流按区域设置解码，POSIX 区域设置下会把
-    # 不是 UTF-8 的字节换成代理码元放行。输入不是 UTF-8 文本、不是 JSON 或条目形状不合，都是输入不合本 worker 的协议版本的形态：
-    # 在这里显式捕获、stderr 写一句只陈述事实的产品语言并以非零退出、stdout 不出结果——不交给上面的 excepthook（那条出口会写出回溯）。
+    # 读的是 stdin 的原始字节，解码、文本预检与解析和 job 行同一读法（见 match_query）：解释器的文本流按区域设置解码，POSIX 区域设置
+    # 下会把不是 UTF-8 的字节换成代理码元放行。输入不是 UTF-8 文本、超出文本预检的上限、不是 JSON 或条目形状不合，都是输入不合本
+    # worker 的协议版本的形态：在这里显式捕获、stderr 写一句只陈述事实的产品语言并以非零退出、stdout 不出结果——不交给上面的
+    # excepthook（那条出口会写出回溯）。
     if "--match-steps" in sys.argv:
         try:
             probes = _deterministic.match_query(sys.stdin.buffer.read())

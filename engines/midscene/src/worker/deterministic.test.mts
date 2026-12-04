@@ -4,6 +4,7 @@ import { test, beforeEach } from "node:test";
 import assert from "node:assert";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { spawn } from "node:child_process";  // 匹配查询的真入口（真子进程）
 import { fileURLToPath } from "node:url";
 import { ADDRESS_PATTERN, injectDeviceNavigate } from "./deterministic.steps.mjs";  // 内建导航条目的模式（import 副作用注册的条目被 beforeEach 清掉）
 import type { Keyword } from "./deterministic.mjs";
@@ -131,21 +132,70 @@ test("matchBatch 只接受 {keyword, text} 对象（ADR 0036 决策 4）：任�
   }
 });
 
-test("匹配查询入口的读法：原始字节按 UTF-8 严格解码（与 job 行共用）、按标准 JSON 解析，不是 UTF-8 文本、不是 JSON（NaN、Infinity、-Infinity 出现在任何位置）都整批拒绝，命令行工具写出的输入照常回答，嵌套 2500 层的输入照形态回答或拒绝；用例与 Nova 侧共用跨语言夹具，两个 worker 对同一份输入给同一结论（ADR 0036 决策 4）", () => {
-  const fx = JSON.parse(fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../fixtures/worker-refusals.json"), "utf-8")) as {
-    match_input_cases: Array<{ name: string; input?: string; input_hex?: string; nested_arrays?: number; accepted: boolean }>;
-  };
+interface MatchInputCase { name: string; input?: string; input_hex?: string; nested_arrays?: number; long_integer?: number; accepted: boolean }
+const MATCH_CASES = (JSON.parse(fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../fixtures/worker-refusals.json"), "utf-8")) as {
+  match_input_cases: MatchInputCase[];
+}).match_input_cases;
+
+/** 夹具里的一份匹配查询输入 → 原始字节（写法见夹具的 _comment）：input_hex 是原始字节，否则把 input 里的两种占位换成给定层数的嵌套空
+ *  数组、给定位数的整数。 */
+function matchInput(c: MatchInputCase): Buffer {
+  if (c.input_hex !== undefined) return Buffer.from(c.input_hex, "hex");
+  const depth = c.nested_arrays ?? 0;
+  const text = c.input!.replace('"@@nested_arrays@@"', () => "[".repeat(depth) + "]".repeat(depth))
+    .replace('"@@long_integer@@"', () => "1".repeat(c.long_integer ?? 0));
+  return Buffer.from(text, "utf-8");
+}
+
+function matchCase(name: string): MatchInputCase {
+  const c = MATCH_CASES.find((x) => x.name === name);
+  assert.ok(c, name);
+  return c;
+}
+
+test("夹具里上限两侧的几份输入确实到了原始字节：层数从顶层数组算起（条目对象是第 2 层），未知键里的 30 层与 31 层嵌套即整份 32 层与 33 层；数字字面量是给定的字符数；5000 位的整数写成了 5000 个 1", () => {
+  const item = (note: string) => `[{"keyword": "Given", "text": "x", "note": ${note}}]`;
+  assert.equal(matchInput(matchCase("nesting_32_levels_in_unknown_key")).toString("utf-8"), item("[".repeat(30) + "]".repeat(30)));
+  assert.equal(matchInput(matchCase("nesting_33_levels_in_unknown_key")).toString("utf-8"), item("[".repeat(31) + "]".repeat(31)));
+  assert.equal(matchInput(matchCase("nesting_33_levels_of_arrays")).toString("utf-8"), "[".repeat(33) + "]".repeat(33));
+  assert.equal(matchInput(matchCase("number_64_chars_integer_in_unknown_key")).toString("utf-8"), item("1".repeat(64)));
+  assert.equal(matchInput(matchCase("number_65_chars_integer_in_unknown_key")).toString("utf-8"), item("1".repeat(65)));
+  assert.equal(matchInput(matchCase("integer_5000_digits_in_unknown_key")).toString("utf-8"), item("1".repeat(5000)));
+});
+
+test("匹配查询入口的读法：原始字节按 UTF-8 严格解码，过与 job 行相同的文本预检（嵌套至多 32 层、数字字面量至多 64 个字符），再按标准 JSON 解析；不是 UTF-8 文本、超出文本预检的上限（含 5000 位的数字与十万层的嵌套）、不是 JSON（NaN、Infinity、-Infinity 出现在任何位置）都整批拒绝，恰在上限之内的输入照形态回答或拒绝，命令行工具写出的输入照常回答（字符串里的括号、数字与反斜杠不计入预检）；用例与 Nova 侧共用跨语言夹具，两个 worker 对同一份输入给同一结论（ADR 0036 决策 4）", () => {
   deterministic("打开 (?<url>.+)", () => {}, { description: "x", example: "y" });
-  assert.ok(fx.match_input_cases.length > 0);
-  for (const c of fx.match_input_cases) {
-    const depth = c.nested_arrays ?? 0;
-    const raw = c.input_hex !== undefined ? Buffer.from(c.input_hex, "hex")
-      : Buffer.from(c.input!.replace('"@@nested_arrays@@"', "[".repeat(depth) + "]".repeat(depth)), "utf-8");
+  assert.ok(MATCH_CASES.length > 0);
+  for (const c of MATCH_CASES) {
+    const raw = matchInput(c);
     if (c.accepted) {
       assert.deepEqual(matchQuery(raw), matchBatch(JSON.parse(raw.toString("utf-8"))), c.name);
     } else {
       assert.throws(() => matchQuery(raw), (e: unknown) => e instanceof MatchInputError && e.message === MATCH_INPUT_MISMATCH, c.name);
     }
+  }
+});
+
+test("--match-steps 真入口（真子进程）：跨语言夹具里的每一份输入交给真入口。整批拒绝的（含嵌套 33 层、65 个字符的数字、5000 位的数字与十万层的嵌套）以 2 退出、stdout 为空，stderr 恰是输入不合形态那一行、不带堆栈；照常回答的（含恰在上限之内的输入与命令行工具写出的输入）以 0 退出、stderr 为空，stdout 是一行 JSON，与对内建注册表直接核形态、逐条匹配的结果相同；Nova 侧 test_deterministic.py 在它的真入口上对同一份夹具做同样的核对（ADR 0036 决策 4）", async () => {
+  _restore(BUILTIN);  // 子进程里只有内建条目（不设 GHERKAI_STEPS_DIR）
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "GHERKAI_STEPS_DIR"));
+  for (const c of MATCH_CASES) {
+    const raw = matchInput(c);
+    const proc = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), path.join(import.meta.dirname, "..", "bin.mts"), "--match-steps"],
+      { stdio: ["pipe", "pipe", "pipe"], env });
+    proc.stdin.end(raw);
+    const out: Buffer[] = []; const err: Buffer[] = [];
+    proc.stdout.on("data", (d: Buffer) => out.push(d)); proc.stderr.on("data", (d: Buffer) => err.push(d));
+    const code: number | null = await new Promise((r) => proc.on("close", r));
+    const stdout = Buffer.concat(out).toString("utf-8");
+    const stderr = Buffer.concat(err).toString("utf-8");
+    if (!c.accepted) {
+      assert.deepEqual({ code, stdout, stderr }, { code: 2, stdout: "", stderr: `worker: ${MATCH_INPUT_MISMATCH}\n` }, c.name);
+      continue;
+    }
+    assert.deepEqual({ code, stderr }, { code: 0, stderr: "" }, c.name);
+    assert.ok(stdout.endsWith("\n") && stdout.indexOf("\n") === stdout.length - 1, `${c.name}：${stdout.slice(-300)}`);
+    assert.deepEqual(JSON.parse(stdout), matchBatch(JSON.parse(raw.toString("utf-8"))), c.name);
   }
 });
 
