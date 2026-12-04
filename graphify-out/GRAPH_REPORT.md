@@ -1,17 +1,17 @@
 # Graph Report - yaozhou  (2026-12-05)
 
 ## Corpus Check
-- 538 files · ~1,265,298 words
+- 538 files · ~1,265,509 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 31 file(s) not represented in the graph (top: (none) 17, .feature 7, .xml 6)
 
 ## Summary
-- 18948 nodes · 46348 edges · 558 communities (408 shown, 150 thin omitted)
-- Extraction: 92% EXTRACTED · 8% INFERRED · 0% AMBIGUOUS · INFERRED: 3831 edges (avg confidence: 0.88)
+- 18948 nodes · 46347 edges · 558 communities (408 shown, 150 thin omitted)
+- Extraction: 92% EXTRACTED · 8% INFERRED · 0% AMBIGUOUS · INFERRED: 3830 edges (avg confidence: 0.88)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `ef04f449`
+- Built from commit: `db2a061a`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -576,16 +576,16 @@
 10. `_job()` - 153 edges
 
 ## Surprising Connections (you probably didn't know these)
+- `词表与退役词` --references--> `test_each_write_entry_keeps_top_level_extras()`  [INFERRED]
+  docs/journey/0018-run-ownership-adr-writeback-plan.md → core/tests/test_conditional_writes.py
+- `测试` --references--> `test_create_derives_group_from_the_initial_status()`  [INFERRED]
+  docs/journey/0018-run-ownership-adr-writeback-plan.md → core/tests/test_status_group.py
+- `建 run 中途被强杀留下的残留（owner 2026-11-19：要清）` --references--> `_scan_overdue_timeouts()`  [INFERRED]
+  docs/journey/0018-run-ownership-adr-writeback-plan.md → deploy_aws/gherkai_deploy_aws/lambdas/reconciler.py
 - `查看-6（mixed，S）` --references--> `check_report_dir()`  [INFERRED]
   docs/journey/0021-run-ownership-implementation-clue-map.md → core/gherkai_core/adapters/run_store/run_dir.py
 - `小结` --references--> `load_named_details()`  [INFERRED]
   docs/journey/0021-run-ownership-implementation-clue-map.md → core/gherkai_core/named_details.py
-- `查看-7（code，L）` --references--> `load_named_details()`  [INFERRED]
-  docs/journey/0021-run-ownership-implementation-clue-map.md → core/gherkai_core/named_details.py
-- `锁-2（mixed，M）` --references--> `_cmd_doctor()`  [INFERRED]
-  docs/journey/0021-run-ownership-implementation-clue-map.md → cli/gherkai_cli/__main__.py
-- `建 run 中途被强杀留下的残留（owner 2026-11-19：要清）` --references--> `_scan_overdue_timeouts()`  [INFERRED]
-  docs/journey/0018-run-ownership-adr-writeback-plan.md → deploy_aws/gherkai_deploy_aws/lambdas/reconciler.py
 
 ## Import Cycles
 - None detected.
@@ -2289,7 +2289,7 @@ Nodes (97): cli/DEVELOPMENT.md, cli 包 contributor 文档, gherkai 命令行发
   docs/diagrams/run-execution.svg · relation: references
 
 ## Knowledge Gaps
-- **497 isolated node(s):** `PATH`, `PATH`, `PATH`, `PYTHONHASHSEED`, `GRAPHIFY_BEDROCK_MODEL` (+492 more)
+- **497 isolated node(s):** `DeviceWarmup`, `AdapterRegistry`, `AppiumConnector`, `CapabilityProbe`, `DeviceFinalizer` (+492 more)
   These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 8623 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
 - **150 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
@@ -2297,15 +2297,15 @@ Nodes (97): cli/DEVELOPMENT.md, cli 包 contributor 文档, gherkai 命令行发
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `实装` connect `实装` to `RetryingResultStore`, `test_conditional_writes.py`, `run-scope.mts`, `workers.py`, `load_named_details`, `DdbEventLog`, `test_ddb_run_store.py`, `Status`, `test_terminal.py`, `resolve_worker_cmd`, `settle_run`, `.on_event`, `RunResult`, `JobState`, `wire.py`, `build_cloud_event_log`, `run_dir.py`, `test_detached_launcher.py`, `test_cloud_reconcile.py`, `test_lifecycle_states.py`, `_handle_timeout`, `tick`, `test_run_status.py`, `RunPersistence`, `_InterruptState`, `serialize.py`, `_submit_cloud`, `EventBridgeTimeoutWatch`, `test_subprocess_engine.py`, `write_report_from_record`, `test_cli_json_contract.py`, `instant_from_iso`, `instant_to_iso`, `test_fargate_engine.py`, `LocalResultStore`, `compose.py`, `new_result_id`?**
-  _High betweenness centrality (0.154) - this node is a cross-community bridge._
+  _High betweenness centrality (0.174) - this node is a cross-community bridge._
 - **Are the 438 inferred relationships involving `Status` (e.g. with `_cmd_list_runs()` and `_cli_docs()`) actually correct?**
   _`Status` has 438 INFERRED edges - model-reasoned connections that need verification._
-- **What connects `PATH`, `PATH`, `PATH` to the rest of the system?**
+- **What connects `DeviceWarmup`, `AdapterRegistry`, `AppiumConnector` to the rest of the system?**
   _497 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `guard.mts` be split into smaller, more focused modules?**
   _Cohesion score 0.06685633001422475 - nodes in this community are weakly interconnected._
 - **Why does `runStep()` connect `run-scope.mts` to `实装`?**
-  _High betweenness centrality (0.152) - this node is a cross-community bridge._
+  _High betweenness centrality (0.171) - this node is a cross-community bridge._
 
 ### Low-confidence Hints
 _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._

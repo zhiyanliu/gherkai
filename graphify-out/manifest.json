@@ -522,9 +522,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0038-worker-image-delivery.md": {
-    "mtime": 1796330850.317532,
-    "seen": 1796331441.9699268,
-    "ast_hash": "d7ed1a6655fd7518de4f2552c773f8ad",
+    "mtime": 1796407853.9680398,
+    "seen": 1796407877.160752,
+    "ast_hash": "1f8abb69c3cb1743c7f9458cf0e26d98",
     "semantic_hash": ""
   },
   "cli/gherkai_cli/__init__.py": {
@@ -2994,9 +2994,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796397563.0853462,
-    "seen": 1796397571.0959492,
-    "ast_hash": "94ec9a9037deb973a26f83afc03daae5",
+    "mtime": 1796407871.151538,
+    "seen": 1796407877.16077,
+    "ast_hash": "b11c52b4e75788220eb9a8f7195ad729",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {
