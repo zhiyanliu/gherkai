@@ -19,10 +19,11 @@ from decimal import Decimal
 import pytest
 
 import gherkai_cli.__main__ as m
+from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH, gherkai_release
 from gherkai_core.model import Job, RunMeta, Scenario, Status, Step
 from gherkai_core.persist import initial_run_state
 from gherkai_core.run_status import RUN_ENDINGS
-from gherkai_core.serialize import instant_to_iso
+from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION, instant_to_iso
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose, data_versions, names, settle
 
@@ -334,6 +335,41 @@ def test_cloud_settle_runs_stops_when_the_jobs_object_cannot_be_fetched(cloud, c
     assert line.endswith("上面列出的已处理完，出错的那个与其余的没有改动；请检查凭证、权限与 region 后重新执行；"
                          "权限无误时，可能是这个 run 的提交记录已不完整。")
     assert {rid: cloud.item(rid) for rid in before} == before
+
+
+_OTHER_WRITER = "9.9.0"  # 别的格式写出的 run 头里的写出版本
+
+
+def _written_in_another_format(cloud, run_id: str, version) -> None:
+    """把这个 run 的提交记录头改成别的格式写出的形态：META 顶层与 meta_json 里的记录格式版本都改成 version（None 即两处都删去，读作 0），
+    写出版本都改成 `_OTHER_WRITER`。"""
+    item = cloud.item(run_id, "META")
+    meta = json.loads(item["meta_json"])
+    for d in (item, meta):
+        if version is None:
+            d.pop("schema_version")
+        else:
+            d["schema_version"] = version
+        d["cli_version"] = _OTHER_WRITER
+    item["meta_json"] = json.dumps(meta, ensure_ascii=False)
+    cloud.table.put_item(Item=item)
+
+
+def test_cloud_settle_runs_given_a_run_written_in_another_format_skips_it(cloud, capsys):
+    """给出 run 标识、它的记录格式版本与本机不同（ADR 0037 决策 7「各入口比什么」表 settle-runs 一行）：不处置，跳过、原因为
+    other_version；人读的原因列与本机同一句，陈述两边的记录格式版本与这个 run 的写出版本。退出码 0，运行态不变、不生成报告。"""
+    cloud.run(R5, PAST)  # 期限加 300 秒早已过：按本格式读就该被处置
+    _written_in_another_format(cloud, R5, RUN_RECORD_FORMAT_VERSION + 1)
+    before = cloud.item(R5)
+    rc, out, err = _main(capsys, "settle-runs", R5, *CLOUD, "--json")
+    assert (rc, err) == (0, "")
+    assert json.loads(out)["runs"] == [{"run_id": R5, "outcome": "skipped", "reason": "other_version"}]
+    rc, out, err = _main(capsys, "settle-runs", R5, *CLOUD)
+    line = next(ln for ln in out.splitlines() if R5 in ln)
+    assert (rc, err) == (0, "") and [c.strip() for c in line.split("│")[1:-1]] == [
+        R5, "跳过", f"记录格式版本 {RUN_RECORD_FORMAT_VERSION + 1}（由 gherkai {_OTHER_WRITER} 写出），"
+                    f"本机是 {RUN_RECORD_FORMAT_VERSION}；没有改动它"]
+    assert cloud.item(R5) == before and cloud.reports(R5) == []
 
 
 def _one_line(err: str) -> str:
@@ -725,6 +761,50 @@ def test_cloud_status_wait_with_a_report_prefix_mismatch_neither_waits_nor_settl
         assert err.splitlines() == [compose.report_prefix_mismatch(report_dir="mine", function=KICKER, configuration={})]
         assert cloud.lam.calls == [KICKER]
     assert {rid: cloud.item(rid) for rid in before} == before
+
+
+def _record_object_reads(monkeypatch) -> list[str]:
+    """组合根造的 S3 client：记下每一次 GetObject 的键，请求照常交给 moto。"""
+    real_client = compose._make_s3_client
+    gets: list[str] = []
+
+    def recording_client(*, region, profile):
+        client = real_client(region=region, profile=profile)
+        real_get = client.get_object
+
+        def get_object(**kw):
+            gets.append(kw["Key"])
+            return real_get(**kw)
+
+        client.get_object = get_object
+        return client
+
+    monkeypatch.setattr(compose, "_make_s3_client", recording_client)
+    return gets
+
+
+@pytest.mark.parametrize("machine", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize("version, found", [(RUN_RECORD_FORMAT_VERSION + 1, RUN_RECORD_FORMAT_VERSION + 1),
+                                            (RUN_RECORD_FORMAT_VERSION - 1, RUN_RECORD_FORMAT_VERSION - 1), (None, 0)],
+                         ids=["higher", "lower", "missing"])
+def test_cloud_status_wait_on_a_run_written_in_another_format_exits_2_before_waiting(version, found, machine, cloud, capsys,
+                                                                                     monkeypatch):
+    """记录格式版本与本机不同（比本机大、比本机小、缺这个号读作 0；ADR 0037 决策 7「各入口比什么」表「查看」一行）：等待中的
+    status --wait 不进入等待，以退出码 2 结束，标准输出为空，标准错误恰是与本机同一句，带 --json 时同样；不读这个 run 的其余记录
+    （不对产物桶 definitions/ 发 GetObject），运行态不变。"""
+    cloud.run(R5, PAST)
+    _written_in_another_format(cloud, R5, version)
+    before = cloud.item(R5)
+    gets = _record_object_reads(monkeypatch)
+    monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("别的格式写出的 run 不进入等待"))
+    rc, out, err = _main(capsys, "status", R5, *CLOUD, "--wait", *(["--json"] if machine else []))
+    assert (rc, out) == (2, "")
+    assert err.splitlines() == [
+        f"run {R5} 的记录格式版本是 {found}（由 gherkai {_OTHER_WRITER} 写出），"
+        f"本机 {gherkai_release(m._installed_version(), '读写的是')} {RUN_RECORD_FORMAT_VERSION}，没有读取它的其余记录。"
+        f"{DATA_VERSIONS_MUST_MATCH}"]
+    assert [k for k in gets if k.startswith(names.DEFINITIONS_PREFIX)] == []
+    assert cloud.item(R5) == before
 
 
 def test_cloud_status_wait_on_a_finished_run_shows_it_without_comparing(cloud, capsys):
@@ -1201,6 +1281,30 @@ def test_cloud_explain_exits_2_when_the_run_state_is_there_and_the_submission_re
         assert err.splitlines() == [f"run {R5} 的提交记录不存在，读不到它的 job 定义，本命令不能显示它；"
                                     f"只查看它现在的状态可用 gherkai status {R5} --backend cloud --prefix {PREFIX} --region us-east-1 "
                                     "--report-dir reports。"], flags
+
+
+@pytest.mark.parametrize("value", [..., None, str(WORKER_PROTOCOL_VERSION), float(WORKER_PROTOCOL_VERSION), True],
+                         ids=["absent", "null", "a-string", "a-float", "a-bool"])
+def test_cloud_explain_of_a_definition_whose_worker_protocol_version_is_malformed_exits_2(value, cloud, capsys):
+    """运行定义里的 worker_protocol_version 缺键、为 null 或不是整数（ADR 0037 决策 7 总则 1、「查看与处置的出口」）：云端 explain 读整份
+    运行定义时认出这个定义违约，人读与 --json 都以退出码 2 结束、只说这条提交记录读不出（与本机同一句），不按协议版本不同处理；只读头的
+    status 不读它，照常显示。记录不变。"""
+    cloud.run(R5, FUTURE)
+    head = cloud.item(R5, "META")
+    meta = json.loads(head["meta_json"])
+    if value is ...:
+        del meta["worker_protocol_version"]
+    else:
+        meta["worker_protocol_version"] = value
+    head["meta_json"] = json.dumps(meta, ensure_ascii=False)
+    cloud.table.put_item(Item=head)
+    before = cloud.item(R5)
+    for flags in ((), ("--json",)):
+        rc, out, err = _main(capsys, "explain", R5, *CLOUD, *flags)
+        assert (rc, out) == (2, ""), flags
+        assert err.splitlines() == [f"run {R5} 的提交记录不完整或形态不对，本命令不能显示它。"], flags
+    assert _main(capsys, "status", R5, *CLOUD)[0] == 0
+    assert cloud.item(R5) == before
 
 
 @pytest.mark.parametrize("read", ["peek_definition_header", "read_head", "load_run_state"])

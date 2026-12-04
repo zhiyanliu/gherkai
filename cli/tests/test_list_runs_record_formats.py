@@ -2,7 +2,8 @@
 
 同一组原始记录分别写进本机的报告目录与 moto 上的 runs 表（取 `test_settle_cloud` 的 `cloud` 夹具：带状态分组索引的表、写着本方三个
 数据版本的参数、可调的墙钟），两边各经真实的运行存储与命令入口列出，断言两个后端给出相同的行与相同的表格上方说明。记录覆盖版本列与
-状态列的各种写法：与本机同格式、写出版本不是字符串、别的记录格式写出、头里没有记录格式版本（读作 0）、没有提交记录，以及三种无法读取的行。
+状态列的各种写法：与本机同格式、写出版本不是字符串、别的记录格式写出、头里没有记录格式版本（读作 0）、没有提交记录、头里的记录格式版本
+不是整数（头读不到），以及三种无法读取的行。
 """
 from __future__ import annotations
 
@@ -41,6 +42,7 @@ _RECORDS = [
             message="后端写下的说明", future={"x": 1}), _OTHER, None),
     (_state("20300101T000006Z-z00001", "passed", [("a", "passed")], ended_at="2030-01-01T11:00:00+00:00"), _NO_NUMBER, None),
     (_state("20300101T000005Z-n00001", "running", [("a", "running")]), None, None),
+    (_state("20300101T000004Z-u00001", "running", [("a", "running")]), ("x", _RELEASE), None),  # 头读不到，头里另有合法的期限
     (_state("20300101T000004Z-b00001", "passed", [("a", "paused")]), _THIS, None),             # 本格式，job 状态不认识
     (_state("20300101T000003Z-b00002", "passed", [("a", "passed")], message={"t": 1}), _OTHER, None),  # 别的格式，说明不是字符串
     (_state("20300101T000002Z-b00003", "paused", [("a", "passed")]), None, "passed"),           # run 级状态读不出
@@ -113,6 +115,9 @@ def test_list_runs_json_gives_the_same_items_on_both_backends(both, capsys):
         {"run_id": "20300101T000006Z-z00001", "status": "passed", "started_at": started, "ended_at": "2030-01-01T11:00:00+00:00",
          "job_counts": {"passed": 1}, "cli_version": None, "run_record_format_version": 0},
         {"run_id": "20300101T000005Z-n00001", "status": "running", "started_at": started, "job_counts": {"running": 1},
+         "cli_version": None, "run_record_format_version": None},
+        # 头里的记录格式版本不是整数：头读不到，与没有提交记录的一样，不带头里的期限
+        {"run_id": "20300101T000004Z-u00001", "status": "running", "started_at": started, "job_counts": {"running": 1},
          "cli_version": None, "run_record_format_version": None},
         {"run_id": "20300101T000004Z-b00001", "unreadable": True, "cli_version": _RELEASE,
          "run_record_format_version": RUN_RECORD_FORMAT_VERSION},

@@ -3031,6 +3031,26 @@ def test_another_worker_protocol_is_told_before_missing_worker_images(cloud_env,
     assert (state.status, state.message) == (Status.ERROR, protocol_mismatch_reason(WORKER_PROTOCOL_VERSION + 1))
 
 
+@pytest.mark.parametrize("entry", sorted(set(_ENTRIES) - {"ending-write"}))
+def test_a_writer_version_that_is_not_a_string_does_not_stop_the_gate(cloud_env, fake_ecs, capsys, entry):
+    """两个号都与后端相同，头顶层与运行定义里的写出版本却不是字符串（这里是 17）：写出版本只记不比（ADR 0037 决策 7「提交记录里另记的
+    两项」），闸放行，run 照常推进到认领，不记 error。终态写那一个入口过闸之后不推进，不在此列。"""
+    import json
+
+    store = _seed_run(cloud_env["runs"])
+    head = _head(cloud_env)
+    meta = json.loads(head["meta_json"])
+    meta["cli_version"] = 17
+    head.update(cli_version=17, meta_json=json.dumps(meta, ensure_ascii=False))
+    cloud_env["runs"].put_item(Item=head)
+
+    assert _ENTRIES[entry]()["ok"] is True
+
+    state = store.load_run_state("run-1")
+    assert state.status is not Status.ERROR and state.jobs["a"].status == Status.RUNNING
+    assert "不推进、标为 error" not in capsys.readouterr().out
+
+
 def test_the_error_ending_that_finds_the_run_already_ended_still_sweeps(cloud_env, fake_ecs, monkeypatch, capsys):
     """error 变体没写成、它重读到 run 已结束（别的写方先使 run 成为终态）时同样当场清扫（ADR 0054 决策九第 2 条③）；记录保持先结束它的
     那一方的结果。交错用钩子固定：闸读过运行态（未结束）之后、error 变体写之前，处置方以结束写结束了这个 run。"""

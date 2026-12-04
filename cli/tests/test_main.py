@@ -6139,14 +6139,26 @@ def test_explain_recovers_a_scenario_whose_scenario_done_never_reached_the_verdi
     assert "scenario features/login.feature:20  锁定账户提示  passed" in out and out.count("（记录取自事件流）") == 2
 
 
-def test_explain_unreadable_event_db_degrades_to_the_hint(tmp_path, capsys):
-    """events.db 打不开或损坏：explain 仍以退出码 0 输出，只在该 job 的 aborted_hint 写明读取失败（ADR 0042 决策七第 3 条）。"""
+@pytest.mark.parametrize("fs_error", [None, PermissionError(13, "Permission denied", "events.db-wal")],
+                         ids=["sqlite-error", "file-system-error"])
+def test_explain_unreadable_event_db_degrades_to_the_hint(tmp_path, capsys, monkeypatch, fs_error):
+    """events.db 打不开或损坏（SQLite 的错误，或读方得到文件系统的错误）：explain 仍以退出码 0 输出，只在该 job 的 aborted_hint 写明读取
+    失败与原错误（ADR 0042 决策七第 3 条）。"""
+    from gherkai_core.adapters.event_log import SqliteEventReader
+
     root, run_id = _explain_run(tmp_path, job_only=True)
     compose.events_db_path(root, run_id).write_bytes(b"not a sqlite file at all")
+    if fs_error is not None:
+        def records_failing_on_the_file_system(self):
+            raise fs_error
+
+        monkeypatch.setattr(SqliteEventReader, "records", records_failing_on_the_file_system)
     rc, out, err = _explain(capsys, root, run_id, "--json")
     assert rc == 0
     sc = json.loads(out)["scopes"][0]
     assert sc["aborted_hint"].startswith(m.render._ABORTED_PARTIAL_HINT + "：") and "读取失败" in sc["aborted_hint"]
+    # 原错误：SQLite 认不出这个库文件，或文件系统拒绝访问
+    assert f"：{'file is not a database' if fs_error is None else fs_error}。" in sc["aborted_hint"]
     assert sc["aborted_hint"].endswith("重新执行 explain")
     assert "会话记录" not in sc["aborted_hint"]  # 有判定明细的 job：会话取自明细
     assert all(st["record_missing"] for scen in sc["scenarios"] for st in scen["steps"])

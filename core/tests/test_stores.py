@@ -901,7 +901,7 @@ def test_report_run_meta_is_gated_by_definition_schema():
 def test_local_run_store_peeks_definition_header_without_full_read(tmp_path: Path, lock_holder):
     import dataclasses
 
-    from gherkai_core.errors import UnsupportedDefinitionSchema
+    from gherkai_core.errors import DefinitionContractError, UnsupportedDefinitionSchema
     r = _sample_run("pk")
     store = LocalRunStore(tmp_path, lock_holder=lock_holder)
     store.create_run(dataclasses.replace(r.run_meta, cli_version="1.5.0"), r.state)
@@ -914,6 +914,16 @@ def test_local_run_store_peeks_definition_header_without_full_read(tmp_path: Pat
     assert store.peek_definition_header("pk") == (3, "1.5.0", None)  # 只读头、不按本版本解释正文；别的格式不读期限
     with pytest.raises(UnsupportedDefinitionSchema):
         store.load_run_meta("pk")
+    # 内容不是合法的 UTF-8：读到了内容而解析不了，读头与读整份定义都按定义违约抛出，不漏出解码错误。写进去的是一份完整的本格式定义，
+    # 只有写出版本的值里是两个非法字节，所以抛出只能来自解码
+    d.update(schema_version=2, cli_version="@@")
+    raw = json.dumps(d).encode("utf-8")
+    path.write_bytes(raw)
+    assert store.load_run_meta("pk").cli_version == "@@"  # 换进非法字节之前，这份定义照常读回
+    path.write_bytes(raw.replace(b'"@@"', b'"\xff\xfe"'))
+    for read in (store.peek_definition_header, store.load_run_meta):
+        with pytest.raises(DefinitionContractError):
+            read("pk")
 
 
 def test_job_state_claimed_at_round_trip(tmp_path: Path, lock_holder):

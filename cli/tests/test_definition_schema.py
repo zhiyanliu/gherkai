@@ -34,13 +34,17 @@ def _seed_local_run(tmp_path: Path, monkeypatch) -> tuple[Path, str]:
 
 
 def _rewrite_schema(reports: Path, run_id: str, version, cli_version="9.9.0") -> None:
+    """改写 run_meta.json 头里的两项：version 为 None 即删去 schema_version，cli_version 为 `...` 即删去 cli_version。"""
     path = reports / run_id / "run_meta.json"
     d = json.loads(path.read_text(encoding="utf-8"))
     if version is None:
         d.pop("schema_version")
     else:
         d["schema_version"] = version
-    d["cli_version"] = cli_version
+    if cli_version is ...:
+        d.pop("cli_version")
+    else:
+        d["cli_version"] = cli_version
     path.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
 
 
@@ -118,14 +122,16 @@ def _other_format_sentence(run_id: str, found: int, writer: str) -> str:
             f"{DATA_VERSIONS_MUST_MATCH}")
 
 
-@pytest.mark.parametrize("argv_head", [["status"], ["status", "--wait"], ["explain"]], ids=["status", "status-wait", "explain"])
+@pytest.mark.parametrize("argv_head", [["status"], ["status", "--json"], ["status", "--wait"], ["status", "--wait", "--json"],
+                                       ["explain"]],
+                         ids=["status", "status-json", "status-wait", "status-wait-json", "explain"])
 @pytest.mark.parametrize("version, found", [(RUN_RECORD_FORMAT_VERSION + 1, RUN_RECORD_FORMAT_VERSION + 1),
                                             (RUN_RECORD_FORMAT_VERSION - 1, RUN_RECORD_FORMAT_VERSION - 1), (None, 0)],
                          ids=["higher", "lower", "missing-key"])
 def test_a_run_in_another_format_exits_2_with_one_sentence_whatever_the_direction(tmp_path, monkeypatch, capsys, argv_head,
                                                                                  version, found):
     """记录格式版本与本机不同（比本机大、比本机小、缺这个号读作 0）：三个查看入口都以退出码 2 结束，标准输出为空，标准错误恰是同一句：
-    这个 run 的号与写出版本、本机的发行版本与号，末尾加固定话；不分方向，不给升级或换用版本的命令。"""
+    这个 run 的号与写出版本、本机的发行版本与号，末尾加固定话；不分方向，不给升级或换用版本的命令。带 --json 时同样只有标准错误这一句。"""
     reports, run_id = _seed_local_run(tmp_path, monkeypatch)
     capsys.readouterr()
     _rewrite_schema(reports, run_id, version, cli_version="9.9.0")
@@ -148,6 +154,18 @@ def test_a_writer_version_that_is_not_a_string_is_written_as_unknown(tmp_path, m
     _rewrite_schema(reports, run_id, RUN_RECORD_FORMAT_VERSION + 1, cli_version=writer)
     assert m.main([cmd, run_id, "--report-dir", str(reports)]) == 2
     assert capsys.readouterr().err.splitlines() == [_other_format_sentence(run_id, RUN_RECORD_FORMAT_VERSION + 1, None)]
+
+
+@pytest.mark.parametrize("cmd", ["status", "explain"])
+def test_a_header_without_the_writer_version_key_is_written_as_unknown(tmp_path, monkeypatch, capsys, cmd):
+    """头里没有 cli_version 这个键同样算写出版本取不到（ADR 0037 决策 7「提交记录里另记的两项」）：记录格式与本机不同时，读头的
+    status 与 explain 都给记录格式版本那一句、在原位写「未知」，不因缺这个键出错。"""
+    reports, run_id = _seed_local_run(tmp_path, monkeypatch)
+    _rewrite_schema(reports, run_id, RUN_RECORD_FORMAT_VERSION + 1, cli_version=...)
+    capsys.readouterr()
+    assert m.main([cmd, run_id, "--report-dir", str(reports)]) == 2
+    cap = capsys.readouterr()
+    assert cap.out == "" and cap.err.splitlines() == [_other_format_sentence(run_id, RUN_RECORD_FORMAT_VERSION + 1, None)]
 
 
 @pytest.mark.parametrize("damage", ["newer-schema", "not-json", "deleted"])
