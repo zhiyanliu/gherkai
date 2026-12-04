@@ -1,17 +1,17 @@
 # Graph Report - yaozhou  (2026-12-04)
 
 ## Corpus Check
-- 534 files · ~1,248,251 words
+- 534 files · ~1,248,237 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 31 file(s) not represented in the graph (top: (none) 17, .feature 7, .xml 6)
 
 ## Summary
-- 18594 nodes · 45634 edges · 593 communities (431 shown, 162 thin omitted)
-- Extraction: 91% EXTRACTED · 9% INFERRED · 0% AMBIGUOUS · INFERRED: 4043 edges (avg confidence: 0.89)
+- 18594 nodes · 45632 edges · 593 communities (431 shown, 162 thin omitted)
+- Extraction: 91% EXTRACTED · 9% INFERRED · 0% AMBIGUOUS · INFERRED: 4041 edges (avg confidence: 0.89)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `552e5fbb`
+- Built from commit: `c1825306`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -611,16 +611,16 @@
 10. `_job()` - 153 edges
 
 ## Surprising Connections (you probably didn't know these)
-- `锁-2（mixed，M）` --references--> `_cmd_doctor()`  [INFERRED]
-  docs/journey/0021-run-ownership-implementation-clue-map.md → cli/gherkai_cli/__main__.py
-- `补-2（code，S）` --references--> `_submit_cloud()`  [INFERRED]
-  docs/journey/0021-run-ownership-implementation-clue-map.md → cli/gherkai_cli/__main__.py
 - `查看-6（mixed，S）` --references--> `check_report_dir()`  [INFERRED]
   docs/journey/0021-run-ownership-implementation-clue-map.md → core/gherkai_core/adapters/run_store/run_dir.py
-- `小结` --references--> `load_named_details()`  [INFERRED]
-  docs/journey/0021-run-ownership-implementation-clue-map.md → core/gherkai_core/named_details.py
-- `查看-7（code，L）` --references--> `load_named_details()`  [INFERRED]
-  docs/journey/0021-run-ownership-implementation-clue-map.md → core/gherkai_core/named_details.py
+- `锁-2（mixed，M）` --references--> `_cmd_doctor()`  [INFERRED]
+  docs/journey/0021-run-ownership-implementation-clue-map.md → cli/gherkai_cli/__main__.py
+- `实测项（实装时逐项核，结果内联回这里）` --references--> `past_deadline()`  [INFERRED]
+  docs/adr/0054-run-deadline-lifetime-lock-and-settling.md → core/gherkai_core/run_deadline.py
+- `补-2（code，S）` --references--> `_submit_cloud()`  [INFERRED]
+  docs/journey/0021-run-ownership-implementation-clue-map.md → cli/gherkai_cli/__main__.py
+- `实测依据` --references--> `console_url()`  [INFERRED]
+  docs/adr/0051-device-session-lifecycle-and-app-distribution.md → core/gherkai_core/device_session.py
 
 ## Import Cycles
 - None detected.
@@ -731,7 +731,7 @@ Nodes (43): _classify_act_error(), _emit_step_done(), _run_scenario(), _run_step
 
 ### Community 14 - "gherkai_cli/__main__.py"
 Cohesion: 0.02
-Nodes (77): progress(), _advance_store_failure_notice(), _advance_submitted(), _allowed_filesystems_text(), _aws_identity(), _build_run_meta(), _check_report_dir_boundary(), _check_tunnel_prerequisites() (+69 more)
+Nodes (76): progress(), _advance_store_failure_notice(), _advance_submitted(), _allowed_filesystems_text(), _aws_identity(), _build_run_meta(), _check_report_dir_boundary(), _check_tunnel_prerequisites() (+68 more)
 
 ### Community 15 - "time"
 Cohesion: 0.09
@@ -803,7 +803,7 @@ Nodes (53): _env(), _injected_mirror(), _insert_positions(), _load_module(), _na
 
 ### Community 33 - "render.py"
 Cohesion: 0.03
-Nodes (53): selection_label(), selection_to_dict(), _available_step_targets(), target_cell(), _cmd_plan(), _probe_deterministic_dispatch(), progress_sink(), _add_act() (+45 more)
+Nodes (52): selection_label(), selection_to_dict(), _available_step_targets(), target_cell(), _cmd_plan(), _probe_deterministic_dispatch(), progress_sink(), _add_act() (+44 more)
 
 ### Community 34 - "test_worker_variant.py"
 Cohesion: 0.03
@@ -1786,8 +1786,8 @@ Cohesion: 0.09
 Nodes (12): _failed_jobs_text(), _locate_tasks(), _Located, _stop_due_jobs(), _summarize(), _stop_job(), _stop_listed_task(), _stop_reason() (+4 more)
 
 ### Community 305 - "_render_status"
-Cohesion: 0.08
-Nodes (18): _cmd_status(), _cmd_status_body(), _print_artifact_lines(), _render_status(), _settled_but_not_shown(), _show_status(), say(), _status_interrupted_notice() (+10 more)
+Cohesion: 0.09
+Nodes (15): _cmd_status(), _cmd_status_body(), _print_artifact_lines(), _render_status(), _status_interrupted_notice(), _status_wait(), _args(), test_artifact_lines_report_write_failure_falls_back_to_a_note() (+7 more)
 
 ### Community 306 - "image_token_probe：截图缩放后的图片 token 探针"
 Cohesion: 0.50
@@ -2295,7 +2295,7 @@ Nodes (3): TunnelInfo, _FakeProvider, test_tunnel_info_carries_clean_url_and_kee
 
 ### Community 494 - "_Backend"
 Cohesion: 0.03
-Nodes (32): _Backend, _cloud_create_failed(), _cmd_settle_runs(), _emit_settle_runs(), _list_runs_cmd(), _record_failure_error_text(), _report_dir_too_long_message(), _run_not_found() (+24 more)
+Nodes (37): _Backend, _cloud_create_failed(), _cmd_settle_runs(), _emit_settle_runs(), _list_runs_cmd(), _record_failure_error_text(), _report_dir_too_long_message(), _run_not_found() (+29 more)
 
 ### Community 495 - "test_an_end_write_resent_by_the_sdk_after_it_took_effect_is_already_finished_without_a_report"
 Cohesion: 0.17
@@ -2400,18 +2400,18 @@ Nodes (89): cli/DEVELOPMENT.md, cli 包 contributor 文档, gherkai 命令行发
 ## Ambiguous Edges - Review These
 - `终止契约（core 请求 worker 优雅停止）` → `step 顺序 = 书写顺序，keyword 只决定派发`  [AMBIGUOUS]
   docs/adr/0025-plan-module-feature-to-jobs.md · relation: references
-- `Cloud Backend Upgrade Windows Diagram` → `Cloud Delivery Identity Diagram`  [AMBIGUOUS]
-  docs/diagrams/cloud-backend-upgrade-windows.svg · relation: conceptually_related_to
-- `Cloud Delivery Identity Diagram` → `Execution Cloud Cascade Diagram`  [AMBIGUOUS]
-  docs/diagrams/execution-cloud-cascade.svg · relation: conceptually_related_to
-- `Configuration Env Inheritance Diagram` → `Getting Started Component Ownership Diagram`  [AMBIGUOUS]
-  docs/diagrams/getting-started-component-ownership.svg · relation: conceptually_related_to
 - `五层职责切分（用例/产品/执行/浏览器/被测应用）` → `本机应用测试隧道拓扑图`  [AMBIGUOUS]
   docs/diagrams/local-app-testing-tunnel-topology.svg · relation: conceptually_related_to
 - `五层职责切分（用例/产品/执行/浏览器/被测应用）` → `README 运行时拓扑图`  [AMBIGUOUS]
   docs/diagrams/readme-runtime-topology.svg · relation: conceptually_related_to
 - `架构总览：五层结构、一次 run 的生命周期、包与发行物` → `scenario 到 job 图`  [AMBIGUOUS]
   docs/diagrams/writing-features-scenario-to-job.svg · relation: conceptually_related_to
+- `Cloud Backend Upgrade Windows Diagram` → `Cloud Delivery Identity Diagram`  [AMBIGUOUS]
+  docs/diagrams/cloud-backend-upgrade-windows.svg · relation: conceptually_related_to
+- `Cloud Delivery Identity Diagram` → `Execution Cloud Cascade Diagram`  [AMBIGUOUS]
+  docs/diagrams/execution-cloud-cascade.svg · relation: conceptually_related_to
+- `Configuration Env Inheritance Diagram` → `Getting Started Component Ownership Diagram`  [AMBIGUOUS]
+  docs/diagrams/getting-started-component-ownership.svg · relation: conceptually_related_to
 - `执行与推进模型导览（run/submit × local/cloud）` → `run 执行图`  [AMBIGUOUS]
   docs/diagrams/run-execution.svg · relation: references
 
@@ -2424,7 +2424,7 @@ Nodes (89): cli/DEVELOPMENT.md, cli 包 contributor 文档, gherkai 命令行发
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `Midscene 引擎开发笔记（contributor）` connect `ADR 0044: 引擎模型选择与覆盖` to `ADR 0024: worker–core 协议`, `判定的计算路径：从单次投票到退出码`, `bin.mts`, `User Guide 入口`, `device_reprobe 使用说明（Midscene 设备模块的真机重新探测）`?**
-  _High betweenness centrality (0.140) - this node is a cross-community bridge._
+  _High betweenness centrality (0.133) - this node is a cross-community bridge._
 - **Are the 531 inferred relationships involving `Status` (e.g. with `_cmd_list_runs()` and `_cli_docs()`) actually correct?**
   _`Status` has 531 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `DeviceWarmup`, `AdapterRegistry`, `AppiumConnector` to the rest of the system?**
@@ -2432,12 +2432,12 @@ _Questions this graph is uniquely positioned to answer:_
 - **Should `guard.mts` be split into smaller, more focused modules?**
   _Cohesion score 0.0539906103286385 - nodes in this community are weakly interconnected._
 - **Why does `tsx` connect `package.json` to `bin.mts`?**
-  _High betweenness centrality (0.077) - this node is a cross-community bridge._
+  _High betweenness centrality (0.062) - this node is a cross-community bridge._
 
 ### Low-confidence Hints
 _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._
 
 - **What is the exact relationship between `终止契约（core 请求 worker 优雅停止）` and `step 顺序 = 书写顺序，keyword 只决定派发`?**
   _Edge tagged AMBIGUOUS (relation: references) - confidence is low._
-- **What is the exact relationship between `Cloud Backend Upgrade Windows Diagram` and `Cloud Delivery Identity Diagram`?**
+- **What is the exact relationship between `五层职责切分（用例/产品/执行/浏览器/被测应用）` and `本机应用测试隧道拓扑图`?**
   _Edge tagged AMBIGUOUS (relation: conceptually_related_to) - confidence is low._
