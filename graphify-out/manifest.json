@@ -516,9 +516,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0037-distribution-and-packaging.md": {
-    "mtime": 1796360837.594781,
-    "seen": 1796360886.240939,
-    "ast_hash": "6863028f797fb1797a0b91e2ba9fde38",
+    "mtime": 1796361855.9135778,
+    "seen": 1796361875.155061,
+    "ast_hash": "600b102188e67314818e388534ad838e",
     "semantic_hash": ""
   },
   "docs/adr/0038-worker-image-delivery.md": {
@@ -1326,9 +1326,9 @@
     "semantic_hash": "b0a2b5dd030bc0c16720a0326bb04f58"
   },
   "docs/adr/0041-agent-facing-cli-affordances.md": {
-    "mtime": 1796360862.9964309,
-    "seen": 1796360886.2409432,
-    "ast_hash": "f9caf7b05fca4032c86b21df58dce4e1",
+    "mtime": 1796361855.9145968,
+    "seen": 1796361875.155064,
+    "ast_hash": "c90571e26b8e5522426a90ec3d1e0f89",
     "semantic_hash": ""
   },
   "cli/tests/test_cli_json_contract.py": {
@@ -1386,9 +1386,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0043-agent-skill-for-driving-gherkai.md": {
-    "mtime": 1795492965.4904733,
-    "seen": 1795602523.9320378,
-    "ast_hash": "bcb9200cb3291a8d935dd1928160271a",
+    "mtime": 1796361855.915404,
+    "seen": 1796361875.155065,
+    "ast_hash": "a5949b27691481c455ce447b7d9b996e",
     "semantic_hash": ""
   },
   "cli/gherkai_cli/skill_install.py": {
