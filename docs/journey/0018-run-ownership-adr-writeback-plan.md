@@ -91,6 +91,10 @@
 | 随这一批实装要对齐的：用户文档与 `docs/internals/` 里票数的说法（取 1 到 5）；部署方的升级须知里没有权限变化（这一批最终没有改部署方的仓库权限）；`doctor --backend cloud` 逐引擎一行解读能力之前先校验 | 这一批实装时 | 「实装」一节第七批 |
 | 方法上的一条观察，待与 owner 提：按核对意见修正跨多篇 ADR 的接缝问题（同一项规定的唯一落点、指针的两头）时，几位修正者各管几篇并行改会互相等对方或朝相反方向改，这一批里因此多出一轮；这类修正改由一位修正者通改全部文件、另一位只核指针的两头，一轮即闭合。要不要写进 `docs/ai-eng/peer-review.md` 或 doc-health 的方法，等 owner 定 | 停顿点与 owner 谈 | 本表 |
 | 作图时发现的一条布局经验（删去节点之后同一节点右侧的主路线边与分支边的端口次序对调，给分支边只钉起点一侧即恢复），要不要补进 `docs/ai-eng/diagram-authoring.md` | 停顿点问 owner | 本表 |
+| `doctor` 的 `steps.load.<引擎>` 在有 steps 目录时的必修范围要 owner 定（现有行为，设计写回时照现状写进 0041 决策四）：与 steps 目录无关的失败（拉起 worker 之前就查出的 `NOVA_ACT_TIMEOUT_S` 不合法、起不来、读不出协议版本、其余部分不合约定）也记为这一行必修失败，协议版本不同的引擎却不出这一行；另一个引擎可用时前几种让 doctor 以退出码 2 结束、后一种以 0 结束。owner 定的第 3 点只覆盖使用方 step 写坏。倾向：这一行只在 worker 以非零退出（成因可能出自 steps 目录）或合约定时出，其余原因只记在 `engines.<引擎>`；它改变几种状态下的退出码 | `doctor` 这一小段实装之前问 owner | 0041 决策四「组件与归属」`steps` 一条 |
+| `doctor --backend cloud` 时 `steps.load.<引擎>` 仍按本机解析到的 steps 目录定为必修，而云端提交不用本机的 steps 目录 | `doctor` 这一小段实装时一并看，改退出码的交 owner | `cli/gherkai_cli/__main__.py` 的 `_cmd_doctor` |
+| 云端停止宽限一行逐引擎跳过的前提（解析到镜像、本机有对应的 worker）与 `doctor` 和执行前预检共用的「可用」不是同一套判断 | `doctor` 这一小段实装时一并看 | `cli/gherkai_cli/__main__.py` 的 `_doctor_worker_grace` |
+| `list-engines` 的 `available` 与表格里的「可用」指的只是定位到，与 `doctor` 和执行前预检的「可用」不是一个意思；要不要改称「已定位」 | `doctor` 这一小段实装时问 owner | `cli/gherkai_cli/__main__.py` 的 `_probe_engines` |
 
 ## 另一家模型核落到位
 

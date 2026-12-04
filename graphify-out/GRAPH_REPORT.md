@@ -1,17 +1,17 @@
 # Graph Report - yaozhou  (2026-12-04)
 
 ## Corpus Check
-- 534 files · ~1,244,096 words
+- 534 files · ~1,244,451 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 31 file(s) not represented in the graph (top: (none) 17, .feature 7, .xml 6)
 
 ## Summary
-- 18465 nodes · 45575 edges · 601 communities (408 shown, 193 thin omitted)
-- Extraction: 91% EXTRACTED · 9% INFERRED · 0% AMBIGUOUS · INFERRED: 4309 edges (avg confidence: 0.89)
+- 18465 nodes · 45578 edges · 601 communities (408 shown, 193 thin omitted)
+- Extraction: 91% EXTRACTED · 9% INFERRED · 0% AMBIGUOUS · INFERRED: 4312 edges (avg confidence: 0.89)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `23440604`
+- Built from commit: `013de5fd`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -735,7 +735,7 @@ Nodes (42): _classify_act_error(), _run_scenario(), _run_step(), _ActBoom, _done
 
 ### Community 14 - "gherkai_cli/__main__.py"
 Cohesion: 0.02
-Nodes (96): progress(), _advance_store_failure_notice(), _advance_submitted(), _allowed_filesystems_text(), _available_step_targets(), _aws_identity(), _backend_release(), _build_run_meta() (+88 more)
+Nodes (94): progress(), _advance_store_failure_notice(), _advance_submitted(), _allowed_filesystems_text(), _available_step_targets(), _aws_identity(), _backend_release(), _build_run_meta() (+86 more)
 
 ### Community 15 - "time"
 Cohesion: 0.09
@@ -807,7 +807,7 @@ Nodes (53): _env(), _injected_mirror(), _insert_positions(), _load_module(), _na
 
 ### Community 33 - "render.py"
 Cohesion: 0.03
-Nodes (53): target_cell(), _add_act(), _add_device_evidence(), _add_step(), _arg_hint(), _cost_bits(), device_header_lines(), device_session_count() (+45 more)
+Nodes (52): target_cell(), _add_act(), _add_device_evidence(), _add_step(), _arg_hint(), _cost_bits(), device_header_lines(), device_session_count() (+44 more)
 
 ### Community 34 - "test_worker_variant.py"
 Cohesion: 0.04
@@ -1055,7 +1055,7 @@ Nodes (22): bytes, sha256, files, chapters.md, gherkai-value-method-v12-material
 
 ### Community 98 - "deploy.py"
 Cohesion: 0.07
-Nodes (14): add_parsers(), _add_provider_flag(), provider_entry_points(), resolve_provider(), _cmd_doctor(), _cmd_list_engines(), _doctor_cloud(), _doctor_devices() (+6 more)
+Nodes (15): add_parsers(), _add_provider_flag(), provider_entry_points(), resolve_provider(), _cmd_doctor(), _cmd_list_engines(), _doctor_cloud(), _doctor_devices() (+7 more)
 
 ### Community 99 - ".acquireSteps"
 Cohesion: 0.13
@@ -1706,8 +1706,8 @@ Cohesion: 0.08
 Nodes (54): CLAUDE.md（项目约定）, Bash, Claude Code 在本仓库的操作要点, hooks, Workflow, 记忆文件, _doc_rules.py（逐行可判规则与扫描面的唯一源）, test_skill.py（skill 产品面与真值护栏） (+46 more)
 
 ### Community 282 - "_explain_recover"
-Cohesion: 0.07
-Nodes (14): _definition_contract_message(), _detail_unreadable_message(), _events_withheld(), recover(), _explain_emit(), _explain_empty(), _explain_read_evidence(), _explain_recover() (+6 more)
+Cohesion: 0.12
+Nodes (8): _events_withheld(), recover(), _explain_recover(), _needs_recovery(), _read_events_and_recover(), _recovery_defect(), _sessions_read(), _with_device_console_hint()
 
 ### Community 283 - "probe.test.mts"
 Cohesion: 0.05
@@ -2234,8 +2234,8 @@ Cohesion: 0.04
 Nodes (44): AcquireResult, AddressReading, attachClassification(), CLASSIFICATION_KEY, ControlItem, Controls, ControlsMissing, DeviceSurfaceModule (+36 more)
 
 ### Community 463 - "test_cli_json_contract.py"
-Cohesion: 0.05
-Nodes (33): build_device_request(), _explain_skeleton(), _device_keys_for_explain(), explain_to_dict(), _recovery_hint_prefix(), _assert_check_names_documented(), _assert_documented(), _assert_list_runs_layers_documented() (+25 more)
+Cohesion: 0.04
+Nodes (40): build_device_request(), _definition_contract_message(), _detail_unreadable_message(), _explain_emit(), _explain_empty(), _explain_read_evidence(), _explain_scenario_matches(), _explain_skeleton() (+32 more)
 
 ### Community 467 - "_build_selector"
 Cohesion: 0.33
@@ -2259,7 +2259,7 @@ Nodes (4): TunnelInfo, warmup_url_for(), _FakeProvider, test_tunnel_info_carries
 
 ### Community 494 - "_Backend"
 Cohesion: 0.03
-Nodes (34): _Backend, _cloud_create_failed(), _cloud_run_not_found(), _cmd_explain(), recover(), _definition_missing_message(), _emit_settle_runs(), _explain_cloud() (+26 more)
+Nodes (35): _Backend, _cloud_create_failed(), _cloud_run_not_found(), _cmd_explain(), recover(), _definition_missing_message(), _emit_settle_runs(), _explain_cloud() (+27 more)
 
 ### Community 495 - "test_an_end_write_resent_by_the_sdk_after_it_took_effect_is_already_finished_without_a_report"
 Cohesion: 0.17
@@ -2312,18 +2312,18 @@ Nodes (99): cli/DEVELOPMENT.md, cli 包 contributor 文档, gherkai 命令行发
 ## Ambiguous Edges - Review These
 - `终止契约（core 请求 worker 优雅停止）` → `step 顺序 = 书写顺序，keyword 只决定派发`  [AMBIGUOUS]
   docs/adr/0025-plan-module-feature-to-jobs.md · relation: references
-- `五层职责切分（用例/产品/执行/浏览器/被测应用）` → `本机应用测试隧道拓扑图`  [AMBIGUOUS]
-  docs/diagrams/local-app-testing-tunnel-topology.svg · relation: conceptually_related_to
-- `五层职责切分（用例/产品/执行/浏览器/被测应用）` → `README 运行时拓扑图`  [AMBIGUOUS]
-  docs/diagrams/readme-runtime-topology.svg · relation: conceptually_related_to
-- `架构总览：五层结构、一次 run 的生命周期、包与发行物` → `scenario 到 job 图`  [AMBIGUOUS]
-  docs/diagrams/writing-features-scenario-to-job.svg · relation: conceptually_related_to
 - `Cloud Backend Upgrade Windows Diagram` → `Cloud Delivery Identity Diagram`  [AMBIGUOUS]
   docs/diagrams/cloud-backend-upgrade-windows.svg · relation: conceptually_related_to
 - `Cloud Delivery Identity Diagram` → `Execution Cloud Cascade Diagram`  [AMBIGUOUS]
   docs/diagrams/execution-cloud-cascade.svg · relation: conceptually_related_to
 - `Configuration Env Inheritance Diagram` → `Getting Started Component Ownership Diagram`  [AMBIGUOUS]
   docs/diagrams/getting-started-component-ownership.svg · relation: conceptually_related_to
+- `五层职责切分（用例/产品/执行/浏览器/被测应用）` → `本机应用测试隧道拓扑图`  [AMBIGUOUS]
+  docs/diagrams/local-app-testing-tunnel-topology.svg · relation: conceptually_related_to
+- `五层职责切分（用例/产品/执行/浏览器/被测应用）` → `README 运行时拓扑图`  [AMBIGUOUS]
+  docs/diagrams/readme-runtime-topology.svg · relation: conceptually_related_to
+- `架构总览：五层结构、一次 run 的生命周期、包与发行物` → `scenario 到 job 图`  [AMBIGUOUS]
+  docs/diagrams/writing-features-scenario-to-job.svg · relation: conceptually_related_to
 - `执行与推进模型导览（run/submit × local/cloud）` → `run 执行图`  [AMBIGUOUS]
   docs/diagrams/run-execution.svg · relation: references
 
@@ -2336,20 +2336,20 @@ Nodes (99): cli/DEVELOPMENT.md, cli 包 contributor 文档, gherkai 命令行发
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `Midscene 引擎开发笔记（contributor）` connect `ADR 0044: 引擎模型选择与覆盖` to `ADR 0024: worker–core 协议`, `判定的计算路径：从单次投票到退出码`, `bin.mts`, `User Guide 入口`, `device_reprobe 使用说明（Midscene 设备模块的真机重新探测）`?**
-  _High betweenness centrality (0.183) - this node is a cross-community bridge._
+  _High betweenness centrality (0.177) - this node is a cross-community bridge._
 - **Are the 822 inferred relationships involving `Status` (e.g. with `_cmd_list_runs()` and `_cli_docs()`) actually correct?**
   _`Status` has 822 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `DeviceWarmup`, `AdapterRegistry`, `AppiumConnector` to the rest of the system?**
   _508 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `guard.mts` be split into smaller, more focused modules?**
   _Cohesion score 0.0539906103286385 - nodes in this community are weakly interconnected._
-- **Why does `tsx` connect `bin.mts` to `package.json`?**
-  _High betweenness centrality (0.086) - this node is a cross-community bridge._
+- **Why does `Status` connect `Status` to `test_schedule.py`, `_FakeEcs`, `test_ddb_run_store.py`, `gherkai_cli/__main__.py`, `test_the_truncation_summary_names_each_job_left_unhandled_with_its_own_cause`, `test_wire.py`, `settle.py`, `test_run_dir.py`, `test_ddb_error_ending.py`, `test_cloud_integration.py`, `_event_protocol_sentences.py`, `HookedEcs`, `_seed_run`, `test_terminal.py`, `run_store/ddb.py`, `test_the_cloud_target_lists_only_when_asked_and_checks_the_index_first`, `parametrize`, `test_detached_launcher.py`, `test_definition_schema.py`, `test_tunnel_host.py`, `StepResult`, `test_report_dir_length.py`, `test_report_store.py`, `_fixed_clock`, `_settle`, `test_each_combination_gets_its_reason_and_only_the_settled_ones_write`, `test_subprocess_engine.py`, `test_lambda_handlers.py`, `test_run_state_common_part.py`, `CloudLauncher`, `run_foreground`, `test_settle_cloud.py`, `video.py`, `_exits_of`, `LocalRunStore`, `test_sqlite_event_log.py`, `event_from_line`, `_iso_ago`, `_fixed_clock`, `Job`, `_stream_record`, `RetryingResultStore`, `test_reconcile.py`, `_state`, `test_settle.py`, `test_termination_parity.py`, `Status`, `RunMeta`, `_runs_stream_record`, `_Worker`, `gherkai_runtime/names.py`, `test_persist.py`, `_create`, `test_cloud_reconcile.py`, `instant_to_iso`, `_seed_claimed_run`, `parametrize`, `ScopeStarted`, `test_s3_report_store.py`, `DdbEventLog`, `test_cloud_failure_before_the_end_write_says_nothing_was_recorded`, `wire.py`, `_handle_timeout`, `_seed_run`, `_stop_truncated`, `_make_api_call`, `_signal_inside_end_run`, `tunnel_host.py`, `test_status_wait_on_a_finished_run_whose_rest_cannot_be_parsed_shows_it_like_status`, `_spy_settles`, `test_tick_with_ddb_backend`, `test_project.py`, `Status`, `test_settle_runs.py`, `_World`, `test_settle_runs.py`, `test_settle_cloud.py`, `_StubBackend`, `test_drain_bound_applies_before_deadline_under_fail_fast`, `test_an_end_write_resent_by_the_sdk_after_it_took_effect_is_already_finished_without_a_report`?**
+  _High betweenness centrality (0.087) - this node is a cross-community bridge._
 
 ### Low-confidence Hints
 _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._
 
 - **What is the exact relationship between `终止契约（core 请求 worker 优雅停止）` and `step 顺序 = 书写顺序，keyword 只决定派发`?**
   _Edge tagged AMBIGUOUS (relation: references) - confidence is low._
-- **What is the exact relationship between `五层职责切分（用例/产品/执行/浏览器/被测应用）` and `本机应用测试隧道拓扑图`?**
+- **What is the exact relationship between `Cloud Backend Upgrade Windows Diagram` and `Cloud Delivery Identity Diagram`?**
   _Edge tagged AMBIGUOUS (relation: conceptually_related_to) - confidence is low._

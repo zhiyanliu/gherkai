@@ -516,9 +516,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0037-distribution-and-packaging.md": {
-    "mtime": 1796333896.742944,
-    "seen": 1796334406.764113,
-    "ast_hash": "b078a80d8a292641901de3259131f481",
+    "mtime": 1796355446.8128657,
+    "seen": 1796355493.890924,
+    "ast_hash": "8d78cf45e65d061fb0eaf0abf8c54de5",
     "semantic_hash": ""
   },
   "docs/adr/0038-worker-image-delivery.md": {
@@ -1326,9 +1326,9 @@
     "semantic_hash": "b0a2b5dd030bc0c16720a0326bb04f58"
   },
   "docs/adr/0041-agent-facing-cli-affordances.md": {
-    "mtime": 1796283334.071044,
-    "seen": 1796283354.950189,
-    "ast_hash": "deaa5058e40af7a7f496856052ca3f11",
+    "mtime": 1796355446.8132699,
+    "seen": 1796355493.890927,
+    "ast_hash": "7c9669755c0a424c58c2905bc8595088",
     "semantic_hash": ""
   },
   "cli/tests/test_cli_json_contract.py": {
@@ -2994,9 +2994,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796350401.9388752,
-    "seen": 1796350885.83828,
-    "ast_hash": "80871def093d8334b46dfe3b1a058628",
+    "mtime": 1796355475.1785724,
+    "seen": 1796355493.890945,
+    "ast_hash": "eed2ca059eb11fc7ea7f71b06964b145",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {
