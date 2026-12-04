@@ -1163,6 +1163,38 @@ def test_set_default_writes_pointer_and_warns_about_the_other_engine(aws):
     assert "novaact 上的有效登记" not in text          # 推送给的那个引擎不比
 
 
+@pytest.mark.parametrize("denied", [False, True], ids=["record-missing", "read-denied"])
+def test_set_default_has_written_the_pointer_by_the_time_it_reads_the_other_engines_record(aws, denied):
+    """`--set-default` 先写默认指针、再读另一个引擎的记录（ADR 0038 步 7）：读那条记录的时刻，指针已经是这次推送的 variant。
+    两步的先后在读被拒时看得出结果：命令以退出码 2 结束，指针留在新值上，下一次不给 variant 的提交从它解析。"""
+    from botocore.exceptions import ClientError
+
+    seed_backend(aws)
+    pointer = names.ssm_path(PREFIX, names.WORKER_DEFAULT_KEY)
+    aws.ssm.put_parameter(Name=pointer, Value="base", Type="String", Overwrite=True)
+    other = names.ssm_path(PREFIX, names.worker_variant_key("midscene", "login"))
+    pointer_at_read = []
+
+    class Ssm:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def get_parameter(self, **kw):
+            if kw["Name"] == other:
+                pointer_at_read.append(self._inner.get_parameter(Name=pointer)["Parameter"]["Value"])
+                if denied:
+                    raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "denied"}}, "GetParameter")
+            return self._inner.get_parameter(**kw)
+
+    rc, text = _push(workers.Aws(ssm=Ssm(aws.ssm), ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer(), set_default=True)
+    assert rc == (2 if denied else 0), text
+    assert pointer_at_read == ["login"]
+    assert aws.ssm.get_parameter(Name=pointer)["Parameter"]["Value"] == "login"
+
+
 def test_set_default_no_warning_once_both_engines_have_it(aws):
     seed_backend(aws)
     _push(aws, FakeContainer(), engine="midscene")
