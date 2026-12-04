@@ -178,6 +178,31 @@ def test_inactive_revision_is_a_miss(aws):
     assert str(e.value) == _miss("novaact", "base")  # 状态判支（Describe 仍成功、只是 status=INACTIVE）：同一句
 
 
+class _DescribedAs:
+    """包装一个 moto ecs client：`describe_task_definition` 返回 moto 的响应，只把其中修订的 `status` 换成给定的值，其余方法照常
+    转发。moto 注销修订之后状态只有 INACTIVE，得不到别的非 ACTIVE 状态。"""
+
+    def __init__(self, inner, status: str):
+        self._inner, self._status = inner, status
+
+    def describe_task_definition(self, **kw):
+        resp = self._inner.describe_task_definition(**kw)
+        return {**resp, "taskDefinition": {**resp["taskDefinition"], "status": self._status}}
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def test_revision_in_a_non_active_state_is_a_miss(aws):
+    """修订描述得到、状态不是 ACTIVE 也不是 INACTIVE（真实账户上发起删除之后观察到 DELETE_IN_PROGRESS，ADR 0038 实测项 11）：
+    同样是缺失、同一句说明，不接纳提交。"""
+    _seed(aws, variant="base")
+    with pytest.raises(compose.WorkerVariantError) as e:
+        compose.resolve_worker_variant(prefix=_PREFIX, variant=None, engines=["novaact"],
+                                       ssm=aws["ssm"], ecs=_DescribedAs(aws["ecs"], "DELETE_IN_PROGRESS"), ecr=aws["ecr"])
+    assert str(e.value) == _miss("novaact", "base")
+
+
 def test_digest_not_in_ecr_is_a_miss(aws):
     """映射与 revision 都在、但 ECR 里按 digest 找不到镜像 → miss。
 

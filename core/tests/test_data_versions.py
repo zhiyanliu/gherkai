@@ -6,9 +6,14 @@ worker 协议版本不取 1（1.4 的能力自述把 1 用作它自己的格式�
 """
 from __future__ import annotations
 
+import subprocess
+from pathlib import Path
+
 from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH, UNKNOWN_RELEASE_TEXT, gherkai_release, release_text
 from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
+
+REPO = Path(__file__).resolve().parents[2]
 
 
 def _is_int(v) -> bool:
@@ -21,6 +26,19 @@ def test_run_record_format_version_is_a_positive_integer():
 
 def test_worker_protocol_version_is_an_integer_above_1():
     assert _is_int(WORKER_PROTOCOL_VERSION) and WORKER_PROTOCOL_VERSION >= 2
+
+
+# 两个版本常量的旧名。拼接成串来写，免得本文件被下面的搜索命中
+_RETIRED_CONSTANT_NAMES = ("DEFINITION_" + "SCHEMA_VERSION", "PROTOCOL_" + "SCHEMA_VERSION")
+
+
+def test_retired_version_constant_names_are_gone_from_the_tree():
+    """两个版本常量的旧名不再出现在仓库跟踪的文件里（ADR 0037 决策 7「常量与持久化的键」）：留下的别名或引用会让人以为旧名仍可用。
+    ADR 与 journey 记述改名时会写出旧名，知识图谱是生成的，这三处不在搜索范围。搜索用 git，要在仓库的工作副本里执行。"""
+    proc = subprocess.run(["git", "-C", str(REPO), "grep", "-n", "-E", "|".join(_RETIRED_CONSTANT_NAMES), "--",
+                           ".", ":!docs/adr", ":!docs/journey", ":!graphify-out"],
+                          capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    assert proc.returncode == 1 and proc.stdout == "", proc.stdout + proc.stderr
 
 
 def test_the_fixed_phrase():

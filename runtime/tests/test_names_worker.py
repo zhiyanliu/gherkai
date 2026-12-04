@@ -6,6 +6,10 @@
 """
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
+
 import pytest
 
 from gherkai_runtime import names
@@ -100,6 +104,18 @@ def test_engine_names_match_the_closed_set_in_core():
     from gherkai_core import model
 
     assert names.ENGINES == model.ENGINES
+
+
+def test_importing_names_loads_neither_core_nor_boto3():
+    """`names` 是零依赖的命名真源：在新进程里只导入它，之后 `sys.modules` 里没有 gherkai_core，也没有 boto3 与 botocore（ADR 0038
+    「SSM 参数与命名真源」节键名常量单点在 `gherkai_runtime.names` 一句）。放在子进程里：本会话的其他测试早已导入过这几个包。
+    子进程不带 `-I`，与当前进程一样从环境给出的搜索路径加载被测的包。"""
+    code = ("import json, sys\n"
+            "import gherkai_runtime.names\n"
+            "print(json.dumps(sorted(m for m in sys.modules if m.partition('.')[0] in ('gherkai_core', 'boto3', 'botocore'))))\n")
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == []
 
 
 def test_status_group_names_match_ddb_writer():

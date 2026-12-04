@@ -38,6 +38,9 @@ CREATED_ARN = "arn:aws:devicefarm:us-west-2:111122223333:project:created-0002"  
 PENDING = names.DEVICE_FARM_PROJECT_PENDING
 # 夹具替换之前的真实现：只有专门验它的那条用例调用（见 test_has_aws_credentials_follows_the_credential_chain）
 _REAL_HAS_AWS_CREDENTIALS = provider_cli._has_aws_credentials
+# 夹具替换之前的 SSM 钩子：只有核「没有建任何 AWS 客户端」的那条用例换回它
+# （见 test_push_worker_rejects_a_bad_variant_before_building_clients_or_probing_the_engine）
+_REAL_MAKE_SSM_CLIENT = provider_cli._make_ssm_client
 
 
 @pytest.fixture(autouse=True)
@@ -331,6 +334,31 @@ def test_push_worker_requires_engine_and_variant():
                  ("push-worker", "img", "--engine", "nope", "--variant", "v")):
         with pytest.raises(SystemExit):
             _parse(*argv)
+
+
+@pytest.mark.parametrize("bad", ["latest", "-bad", "v" * 129], ids=["reserved", "leading-dash", "too-long"])
+def test_push_worker_rejects_a_bad_variant_before_building_clients_or_probing_the_engine(monkeypatch, capsys, bad):
+    """经 provider 的命令面给不合法的 variant 名（连字符开头的值写成等号形式才到得了变体名校验）：退出码 2，输出校验给的那一句；
+    变体名校验排在建 AWS 客户端与容器引擎探活之前（ADR 0038「push-worker 流程」步 1），两者一次都没有发生。"""
+    import boto3
+
+    from gherkai_deploy_aws import container, workers
+
+    built, probed = [], []
+    monkeypatch.setattr(workers, "make_aws", lambda **kw: built.append(kw))
+    # 除 workers.make_aws 之外，provider_cli 的 _make_*_client 钩子与直接使用 boto3 的写法都经 Session.client 建客户端：在这一处
+    # 记下服务名，不转发、不连 AWS。夹具把 SSM 钩子换成了替身，这里换回真实现，使它同样经过这一处
+    monkeypatch.setattr(boto3.session.Session, "client", lambda self, service, *a, **kw: built.append(service))
+    monkeypatch.setattr(provider_cli, "_make_ssm_client", _REAL_MAKE_SSM_CLIENT)
+    monkeypatch.setattr(container.ContainerEngine, "probe", lambda self: probed.append(self.name))
+    with pytest.raises(ValueError) as said:
+        names.validate_variant(bad)
+    rc = Provider().push_worker(_parse("push-worker", "img", "--engine", "novaact", f"--variant={bad}",
+                                       "--region", "us-east-1"))
+    cap = capsys.readouterr()
+    assert rc == EXIT_PRECONDITION
+    assert str(said.value) in cap.out + cap.err
+    assert built == [] and probed == []
 
 
 def test_locator_flags_work_on_either_side_of_the_subverb():

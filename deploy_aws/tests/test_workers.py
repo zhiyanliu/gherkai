@@ -1271,7 +1271,8 @@ def _put_bad_template(aws, templates, kind: str) -> tuple[str, str]:
 @pytest.mark.parametrize("kind", BAD_TEMPLATE_KINDS)
 def test_push_rejects_a_template_parameter_that_is_not_this_engines_revision_before_inspecting(aws, kind):
     """模板参数读到的原值整串核：须是这个引擎 family 的 task-def revision ARN。不是 → 退出码 2，说明点名参数路径与读到的值、
-    请把它改回 stack 写入的值；容器引擎只做过探活，没有 inspect、打 tag 与推送，ECR、ECS 一次都没调用，也没有写对应关系记录。"""
+    陈述应有的形态（本引擎的 family 与修订 ARN 的写法），请把它改回 stack 写入的值；容器引擎只做过探活，没有 inspect、打 tag
+    与推送，ECR、ECS 一次都没调用，也没有写对应关系记录。"""
     templates = seed_backend(aws)
     path, value = _put_bad_template(aws, templates, kind)
     c = FakeContainer()
@@ -1279,6 +1280,11 @@ def test_push_rejects_a_template_parameter_that_is_not_this_engines_revision_bef
     rc, text = _push(spies, c)
     assert rc == 2, text
     assert f"（SSM {path}）读到的值不是这个引擎的 worker 模板：{value!r}" in text
+    # 应有的形态核陈述的事实（本引擎的 family；修订 ARN 在 family 之后接冒号与修订号），不核占位符的写法。读到的值本身可能含
+    # `task-definition/<family>:`，先从说明里去掉它的回显，余下的部分才算陈述
+    family = names.task_def_name(PREFIX, "novaact")
+    stated = text.replace(repr(value), "")
+    assert f"family {family}" in stated and f"task-definition/{family}:" in stated
     # 出路只说把参数改回去：stack 没有变化时，重新部署不一定改写这个参数，不把它写成出路
     assert "改回 stack 写入的那个 revision ARN" in text and "重新运行" not in text
     assert c.calls == [("probe",)]
@@ -3124,32 +3130,49 @@ def test_list_workers_counts_references_with_the_same_algorithm_as_the_cleanup_p
     assert not set(arns.values()) & {a for a, _why in outcome.kept}, "清理同样不把它们当作孤儿"
 
 
-# `revision_arn` 不是字符串的几种 JSON 值：数组、对象、数字、布尔、null
-NON_STRING_REVISION_ARNS = (["arn:aws:ecs:us-east-1:123456789012:task-definition/gherkai-novaact-worker:9"],
-                            {"arn": "x"}, 5, True, None)
+# `revision_arn` 不是非空字符串的几种 JSON 值：数组、对象、数字、布尔、null、空串
+NOT_NON_EMPTY_STRINGS = (["arn:aws:ecs:us-east-1:123456789012:task-definition/gherkai-novaact-worker:9"],
+                         {"arn": "x"}, 5, True, None, "")
+# 取不到 `revision_arn` 的整个参数值：JSON 数组、数字、JSON 字符串（都不是对象），以及没有 `revision_arn` 键的对象
+NO_REVISION_ARN_VALUES = {"array": ["arn:aws:ecs:us-east-1:123456789012:task-definition/gherkai-novaact-worker:9"],
+                          "number": 5, "string": "arn:aws:ecs:us-east-1:123456789012:task-definition/gherkai-novaact-worker:9",
+                          "no_revision_key": {"digest": "sha256:" + "7" * 64, "template_arn": "arn:tpl"}}
 
 
-@pytest.mark.parametrize("revision", NON_STRING_REVISION_ARNS, ids=lambda v: type(v).__name__)
+def _value_id(v) -> str:
+    return "empty" if v == "" else type(v).__name__
+
+
+@pytest.mark.parametrize("revision", NOT_NON_EMPTY_STRINGS, ids=_value_id)
 def test_mapped_arn_yields_only_a_non_empty_string_revision_arn(revision):
-    """`revision_arn` 不是字符串（或为空串）的参数不产出引用，与不是 JSON、不是对象同样处理（ADR 0038「SSM 参数与命名真源」节
+    """`revision_arn` 不是非空字符串的参数不产出引用，与不是 JSON、不是对象、没有这个键同样处理（ADR 0038「SSM 参数与命名真源」节
     「对应关系记录的读写」段：取得到 `revision_arn` 的才算引用）。"""
     assert list(workers._mapped_arn(json.dumps({"revision_arn": revision}))) == []
-    assert list(workers._mapped_arn(json.dumps({"revision_arn": ""}))) == []
+    for value in NO_REVISION_ARN_VALUES.values():
+        assert list(workers._mapped_arn(json.dumps(value))) == [], value
     assert list(workers._mapped_arn(json.dumps({"revision_arn": "arn:r"}))) == ["arn:r"]
 
 
-@pytest.mark.parametrize("revision", NON_STRING_REVISION_ARNS, ids=lambda v: type(v).__name__)
-def test_a_parameter_whose_revision_arn_is_not_a_string_breaks_neither_listing_nor_cleanup(aws, revision):
-    """`worker-variant/` 根下有参数的 `revision_arn` 不是字符串：路径合形态、其余键齐全的那条按读不懂跳过，列出与重派生都不含它，
-    推送同名 variant 按映射缺失整条换新；路径不合形态的同样不算引用。list-workers 照常列出别的 variant，清理不整趟放弃：
-    已退休满静默期、没有被引用的 revision 照常回收。"""
+def _record_with_revision(revision):
+    """返回一个函数：由 `seed_backend` 的结果给出 `revision_arn` 取给定值、其余键齐全（模板是当前模板）的记录。"""
+    return lambda templates: {"template_arn": templates["novaact"], "revision_arn": revision,
+                              "digest": "sha256:" + "7" * 64, "pushed_at": NOW.isoformat()}
+
+
+@pytest.mark.parametrize("value_for", [
+    *(pytest.param(_record_with_revision(r), id=_value_id(r)) for r in NOT_NON_EMPTY_STRINGS),
+    *(pytest.param(lambda _templates, v=v: v, id=name) for name, v in NO_REVISION_ARN_VALUES.items()),
+])
+def test_a_parameter_that_references_no_revision_breaks_neither_listing_nor_cleanup(aws, value_for):
+    """`worker-variant/` 根下有参数取不到被引用的 revision（`revision_arn` 不是非空字符串，或整个值不是对象、没有这个键）：路径合
+    形态的那条按读不懂跳过，列出与重派生都不含它，推送同名 variant 按映射缺失整条换新；路径不合形态的同样不算引用。list-workers
+    照常列出别的 variant，清理不整趟放弃：已退休满静默期、没有被引用的 revision 照常回收。"""
     templates = seed_backend(aws)
     assert _push(aws, FakeContainer())[0] == 0
     retired = _unmapped_retired(aws, templates, retired_at=NOW - timedelta(hours=3), variant="old")
     for key in ("novaact/weird", "misfiled"):
         aws.ssm.put_parameter(Name=names.ssm_path(PREFIX, f"{names.WORKER_VARIANT_ROOT_KEY}/{key}"), Type="String",
-                              Value=json.dumps({"template_arn": templates["novaact"], "revision_arn": revision,
-                                                "digest": "sha256:" + "7" * 64, "pushed_at": NOW.isoformat()}))
+                              Value=json.dumps(value_for(templates)))
     assert workers.read_mapping(aws.ssm, prefix=PREFIX, engine="novaact", variant="weird") is None
     out, text = _out()
     assert workers.list_workers(prefix=PREFIX, cli_version=VERSION, aws=aws, out=out, err=out, as_json=True) == 0, text()
@@ -3165,9 +3188,9 @@ def test_a_parameter_whose_revision_arn_is_not_a_string_breaks_neither_listing_n
     assert isinstance(_mapping(aws, "novaact", "weird")["revision_arn"], str)
 
 
-@pytest.mark.parametrize("digest", NON_STRING_REVISION_ARNS, ids=lambda v: type(v).__name__)
-def test_a_record_whose_digest_is_not_a_string_is_unreadable(aws, digest):
-    """`digest` 不是字符串的记录读不懂（它拼进镜像引用与血缘 tag；判据与提交时读记录同一条）：列出不含它，重派生不改写它、
+@pytest.mark.parametrize("digest", NOT_NON_EMPTY_STRINGS, ids=_value_id)
+def test_a_record_whose_digest_is_not_a_non_empty_string_is_unreadable(aws, digest):
+    """`digest` 不是非空字符串的记录读不懂（它拼进镜像引用与血缘 tag；判据与提交时读记录同一条）：列出不含它，重派生不改写它、
     不拿它注册 revision，即使记录的模板与当前模板不同；推送同名 variant 按映射缺失整条换新。"""
     templates = seed_backend(aws)
     old = _register_unmapped(aws, templates, digest="sha256:" + "8" * 64, variant="weird")
@@ -3208,6 +3231,32 @@ def test_a_record_whose_template_arn_is_not_a_string_is_listed_and_rederived(aws
     after = _mapping(aws, "novaact", "login")
     assert after["template_arn"] == templates["novaact"] and after["digest"] == record["digest"]
     assert after["revision_arn"] != record["revision_arn"]
+
+
+_ABSENT = object()
+
+
+@pytest.mark.parametrize("template", [[], {}, False, 0, "", _ABSENT],
+                         ids=["empty_list", "empty_dict", "false", "zero", "empty", "absent"])
+def test_a_record_whose_template_arn_is_empty_or_absent_is_skipped_by_listing_and_rederive(aws, template):
+    """`template_arn` 缺席或是空数组、空对象、false、0、空串的记录读不懂：列出不含它，重派生跳过它、不按当前模板重新注册，
+    记录原样不变。"""
+    seed_backend(aws)
+    assert _push(aws, FakeContainer())[0] == 0
+    record = _mapping(aws, "novaact", "login")
+    del record["template_arn"]
+    if template is not _ABSENT:
+        record["template_arn"] = template
+    path = names.ssm_path(PREFIX, names.worker_variant_key("novaact", "login"))
+    raw = json.dumps(record)
+    aws.ssm.put_parameter(Name=path, Value=raw, Type="String", Overwrite=True)
+    out, text = _out()
+    assert workers.list_workers(prefix=PREFIX, cli_version=VERSION, aws=aws, out=out, err=out, as_json=True) == 0, text()
+    assert json.loads(text())["engines"]["novaact"]["variants"] == []
+    out, _text = _out()
+    assert workers.rederive_variants(prefix=PREFIX, engines=("novaact",), version=VERSION, aws=aws,
+                                     clock=_at(NOW), out=out) == []
+    assert aws.ssm.get_parameter(Name=path)["Parameter"]["Value"] == raw
 
 
 # 契约页的切节与键名提取规则同 cli/tests/test_cli_json_contract.py 的 `_sections` 与 `_documented_keys`（同源复制，改一处须同步另一处）。

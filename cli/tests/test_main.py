@@ -4096,11 +4096,12 @@ def _explain_job(*, scope_id="features/login.feature:6"):
 
 
 def _explain_run(tmp_path, *, evidence=..., run_status=None, with_results=True, job_only=False,
-                 evidence_text=None, job=None, evidence_file="evidence/evidence.json"):
+                 evidence_text=None, job=None, evidence_file="evidence/evidence.json", step_links=None, evidence_at=0):
     """在 tmp_path/reports 下搭一个 run：run_meta/run_state + 一份 JobResult（+ 真 evidence.json）。
 
     evidence=None → step 2 不挂 evidence ref（no_ref）；evidence_text 给非 JSON 串 → unreadable；
     evidence_file 是证据文件相对 run 目录的位置，ref 照 worker 的写法是 file:// 接原样的绝对路径（不做百分号编码）；
+    step_links 是 step 2 上证据之外的 ref（缺省一条 trajectory），evidence_at 是证据 ref 插在其中的位置（缺省排在最前）；
     with_results=False → 只落 run_meta/run_state（后台 run 还没有 job 得出结果时的零文件形态）；
     job_only=True → JobResult 有 job 级判定但零 step 记录（worker 没起来/起来就被掐）；
     job 给了就替换默认的 `_explain_job()`（scenario id 与 step 数须与之一致，判定记录照默认那份搭）。
@@ -4110,7 +4111,9 @@ def _explain_run(tmp_path, *, evidence=..., run_status=None, with_results=True, 
     root = tmp_path / "reports"
     run_id = "20260910T080630Z-9fa261"
     job = job or _explain_job()
-    refs2 = [ReportRef(kind="trajectory", ref="file:///tmp/act-0.html", label="act 0")]
+    if step_links is None:
+        step_links = [ReportRef(kind="trajectory", ref="file:///tmp/act-0.html", label="act 0")]
+    refs2 = list(step_links)
     if evidence is not ... or evidence_text is not None:
         payload = evidence_text if evidence_text is not None else json.dumps(evidence, ensure_ascii=False)
     else:
@@ -4118,7 +4121,7 @@ def _explain_run(tmp_path, *, evidence=..., run_status=None, with_results=True, 
     ev_path = None  # 证据文件在建 run 之后写进 run 目录：建 run 要求以 run 标识命名的位置还没有非空目录
     if evidence is not None or evidence_text is not None:
         ev_path = root / run_id / evidence_file
-        refs2.insert(0, ReportRef(kind="evidence", ref=f"file://{ev_path.resolve()}", label="evidence"))
+        refs2.insert(evidence_at, ReportRef(kind="evidence", ref=f"file://{ev_path.resolve()}", label="evidence"))
     scenarios = [] if job_only else [
         ScenarioResult(scenario_id="features/login.feature:12", status=S.FAILED, duration_ms=22600.0, steps=[
             StepResult(index=0, status=S.PASSED, duration_ms=1100.0),
@@ -4308,11 +4311,17 @@ def test_explain_masks_tunnel_credentials_in_text_and_json(tmp_path, capsys):
 
 
 def test_explain_long_thought_is_truncated_with_pointer(tmp_path, capsys):
-    """单段推理超预算 → 截断并指出完整内容在哪（--json 或那份 evidence.json）；--full 不截断。"""
-    root, run_id = _explain_run(tmp_path, evidence=_evidence_fixture(thought="推" * 1000))
+    """单段推理超预算 → 截断并指出完整内容在哪（--json 或那份 evidence.json）；--full 不截断。这个 step 的 ref 依次是 trajectory、
+    evidence 与 device_session：提示指向的是证据那一条，不按位置取。"""
+    from gherkai_core.model import ReportRef
+
+    links = [ReportRef(kind="trajectory", ref="file:///tmp/act-0.html", label="act 0"),
+             ReportRef(kind="device_session", ref="file:///tmp/device-session.json", label="device session")]
+    root, run_id = _explain_run(tmp_path, evidence=_evidence_fixture(thought="推" * 1000), step_links=links, evidence_at=1)
     _rc, out, _ = _explain(capsys, root, run_id)
     ev_ref = f"file://{(root / run_id / 'evidence' / 'evidence.json').resolve()}"  # 指向那份证据，不是同一 step 的轨迹页
     assert f"…（已截断；完整内容见 --json 或 evidence.json：{ev_ref}" in out
+    assert not [link.ref for link in links if f"evidence.json：{link.ref}" in out]
     assert out.count("推") == 800
     _rc, out, _ = _explain(capsys, root, run_id, "--full")
     assert "已截断" not in out and out.count("推") == 1000

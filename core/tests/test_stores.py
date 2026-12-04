@@ -1,5 +1,6 @@
 """RunStore / ResultStore local adapter + serialize 单测（ADR 0016 三层切分）：definition、运行态与判定明细往返；run 的结果
 （RunResult）只有写端，核对 to_dict 的输出形态。"""
+import copy
 import json
 from pathlib import Path
 
@@ -1108,22 +1109,25 @@ def test_definition_scenario_step_and_argument_keys_are_required(mutate, match):
 
 
 # STEP_ARGUMENT_KINDS 的每个取值各一份样本：给集合加值而读端没有跟上时，下面的往返先失败
-_ARGUMENT_SAMPLES = {"docString": {"kind": "docString", "content": "正文"}, "dataTable": {"kind": "dataTable", "rows": [["a", "b"]]}}
+# docString 的正文每行都有缩进、首行带行尾空白、末尾带换行：往返不改动正文（不去首尾空白、不去公共缩进、不去行尾空白）
+_ARGUMENT_SAMPLES = {"docString": {"kind": "docString", "content": "  正文  \n  第二行\n"},
+                     "dataTable": {"kind": "dataTable", "rows": [["a", "b"]]}}
 
 
 @pytest.mark.parametrize("kind", STEP_ARGUMENT_KINDS)
 def test_definition_reads_every_step_argument_kind_of_the_closed_set(kind):
     """运行定义里 step 参数的 kind 是封闭集合 STEP_ARGUMENT_KINDS（ADR 0037 决策 7「加号的纪律」第 6 问）：集合里的每个取值都读得出、
-    写回的形态与读入的相同；集合之外的取值（含不是字符串的）是定义违约。"""
+    写回的形态与读入的相同；集合之外的取值（含不是字符串的与 null）是定义违约。"""
     from gherkai_core.errors import DefinitionContractError
     from gherkai_core.serialize import run_meta_to_dict
 
     d = run_meta_to_dict(_sample_run("sc").run_meta)
-    d["jobs"][0]["scenarios"][0]["steps"][0]["argument"] = _ARGUMENT_SAMPLES[kind]
+    # 读入的是样本的独立副本：读端若就地改写读入的字典，与样本比对时照得出来
+    d["jobs"][0]["scenarios"][0]["steps"][0]["argument"] = copy.deepcopy(_ARGUMENT_SAMPLES[kind])
     step = run_meta_from_dict(d).jobs[0].scenarios[0].steps[0]
     assert step.argument is not None and step.argument.kind == kind
     assert run_meta_to_dict(run_meta_from_dict(d))["jobs"][0]["scenarios"][0]["steps"][0]["argument"] == _ARGUMENT_SAMPLES[kind]
-    for bad in (kind.upper(), 1, [kind]):
+    for bad in (kind.upper(), 1, [kind], None):
         d["jobs"][0]["scenarios"][0]["steps"][0]["argument"] = {**_ARGUMENT_SAMPLES[kind], "kind": bad}
         with pytest.raises(DefinitionContractError, match="kind 未知"):
             run_meta_from_dict(d)

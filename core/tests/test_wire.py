@@ -665,8 +665,11 @@ def test_cost_native_quantities():
 
 
 def test_error_type_and_message_are_strings_checked_before_redaction():
-    """第 7 项：errorType 与 message 各自缺省或是字符串（类别集保持开放）；message 先核、再脱敏。"""
-    assert _ev({**_STEP, "status": "error", "errorType": "brand_new_category"}).error_type == "brand_new_category"
+    """第 7 项：errorType 与 message 各自缺省或是字符串（类别集保持开放：不认识的类别原样读入，判定只看 status）；message 先核、
+    再脱敏。"""
+    for status in (Status.ERROR, Status.FAILED):
+        ev = _ev({**_STEP, "status": status.value, "errorType": "brand_new_category"})
+        assert (ev.status, ev.error_type) == (status, "brand_new_category")
     assert _rejected({**_STEP, "errorType": 5}) == "step_done 的 errorType 须为字符串，收到 5"
     assert _rejected({**_STEP, "message": 5}) == "step_done 的 message 须为字符串，收到 5"
     assert _rejected({**_STEP, "message": ["m"]}) == "step_done 的 message 须为字符串，收到数组"
@@ -781,14 +784,16 @@ _SCOPE_ERROR = {"status": "error", "errorType": "precheck_failed", "message": "m
 
 def test_scope_done_error_fields_come_and_go_together_by_the_absent_rule():
     """第 11 项：三项要么都缺省、要么都给出；「缺省」是键不在或值为 null，所以三项都写 null、只写一个 status: null，以及两种写法
-    混用，都等于普通的 scope_done。只给出一部分即违约；status 只取 error，errorType 是非空字符串，message 是字符串。"""
+    混用，都等于普通的 scope_done。只给出一部分即违约；status 只取 error，errorType 是非空字符串（类别集保持开放：不认识的类别原样
+    读入），message 是字符串。"""
     plain = _ev(_SCOPE_DONE)
     assert isinstance(plain, ScopeDone) and (plain.status, plain.error_type, plain.message) == (None, None, None)
     assert _ev({**_SCOPE_DONE, "status": None, "errorType": None, "message": None}) == plain
     assert _ev({**_SCOPE_DONE, "status": None}) == plain
     assert _ev({**_SCOPE_DONE, "errorType": None}) == plain
-    failed = _ev({**_SCOPE_DONE, **_SCOPE_ERROR})
-    assert (failed.status, failed.error_type, failed.message) == (Status.ERROR, "precheck_failed", "m")
+    for error_type in ("precheck_failed", "another_new"):
+        failed = _ev({**_SCOPE_DONE, **_SCOPE_ERROR, "errorType": error_type})
+        assert (failed.status, failed.error_type, failed.message) == (Status.ERROR, error_type, "m")
     sentence = "scope_done 的 status、errorType、message 须同时给出或同时缺省，只给出了 "
     for partial, given in (({"status": "error"}, "status"), ({"message": "m"}, "message"),
                            ({"status": "error", "errorType": "x"}, "status、errorType"),

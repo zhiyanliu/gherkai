@@ -1775,24 +1775,38 @@ def test_variant_gate_passes_no_release_version(tmp_path, monkeypatch, capsys):
 
 
 def test_variant_missing_exits_2_with_the_errors_message(tmp_path, monkeypatch, capsys):
-    """variant 在某引擎缺映射 → 以退出码 2 结束且原样转述 WorkerVariantError 的提示语，**不回落默认**
-    （静默换一套确定性 step 集是 ADR 0038 明拒的）；挡在写提交记录之前。"""
+    """显式给的 variant 在某引擎缺映射 → 以退出码 2 结束，那一句说明原样转述成一行、末尾不加数据版本不合的固定话（这不是数据版本
+    不合）；**不回落默认**：默认指针所指的 variant 有有效登记也不改用它再解析（静默换一套确定性 step 集是 ADR 0038 明拒的）；
+    挡在写提交记录之前。"""
     from gherkai_runtime.compose import WorkerVariantError
 
-    said = ("没有读到变体 login 在 midscene 上的有效登记（/gherkai-backend/worker-variant/midscene/login）。"
+    said = ("没有读到变体 login 在 novaact 上的有效登记（/gherkai-backend/worker-variant/novaact/login）。"
             "请部署方用 gherkai deploy push-worker 推送这个变体，或改用另一个已推送的变体提交。")
-    err = WorkerVariantError(said, engine="midscene", variant="login")
     record: list = []
-    _patch_cloud_handles(monkeypatch, record, variant_err=err)
+    _patch_cloud_handles(monkeypatch, record)
+    asked: list = []
+
+    def resolve_only_the_default(**kwargs):
+        """login 缺失；不给 variant（取默认指针）时解析得到 base。"""
+        asked.append(kwargs["variant"])
+        if kwargs["variant"] == "login":
+            raise WorkerVariantError(said, engine="novaact", variant="login")
+        return {e: m.compose.WorkerResolution(engine=e, variant="base", revision_arn=_stub_revision(e), digest=_STUB_DIGEST)
+                for e in kwargs["engines"]}
+
+    monkeypatch.setattr(m.compose, "resolve_worker_variant", resolve_only_the_default)
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--worker-variant", "login",
                  "--region", "us-east-1"])
-    assert rc == 2
-    assert said in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert rc == 2, err
+    assert said in err.splitlines() and DATA_VERSIONS_MUST_MATCH not in err
+    assert asked == ["login"]
     assert not [r for r in record if r[0] == "ddb"], "拦下时不该碰 runs 表（挡在 create_run 前）"
 
 
 def test_variant_resolution_read_failure_exits_2(tmp_path, monkeypatch, capsys):
-    """解析时撞 AWS 错（凭证/权限/region）→ 以退出码 2 结束并点名读的是哪族参数，不冒 traceback。"""
+    """解析时撞 AWS 错（凭证/权限/region）→ 以退出码 2 结束并点名读的是哪族参数，不冒 traceback。读失败不是变体缺失：不说没有读到
+    有效登记，也不给推送变体的出路（重新推送镜像解决不了权限问题）。"""
     from botocore.exceptions import ClientError
 
     record: list = []
@@ -1801,7 +1815,10 @@ def test_variant_resolution_read_failure_exits_2(tmp_path, monkeypatch, capsys):
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
                  "--region", "us-east-1", "--prefix", "stage-"])
     assert rc == 2
-    assert "/stage-backend/worker-" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "/stage-backend/worker-" in err
+    # 点名命令与不点名命令的推送出路都不给；现在这一出口的整段输出里既没有命令名，也没有「推送」二字
+    assert "有效登记" not in err and "push-worker" not in err and "推送" not in err
 
 
 # ---- 次序：数据版本 → 资源 preflight → variant（ADR 0038）----
@@ -1908,9 +1925,11 @@ def test_worker_variant_entry_validation_does_not_depend_on_the_local_release_ve
     assert [c["variant"] for c in made["variant"]] == ["login"]
 
 
-def test_local_submit_ignores_worker_variant_with_one_note(tmp_path, monkeypatch, capsys, inline_children):
-    """本机后端的 submit 忽略该 flag、只打一行提示（不拦、不校验——local 的确定性 step 直接从 steps 目录读、不经镜像）。
-    run 不收这个 flag，见 test_run_and_submit_do_not_accept_cloud_execution_flags。后台推进进程在线程里执行，推进换成记录调用的函数。"""
+@pytest.mark.parametrize("variant", ["login", "bad/x"])
+def test_local_submit_ignores_worker_variant_with_one_note(tmp_path, monkeypatch, capsys, inline_children, variant):
+    """本机后端的 submit 忽略该 flag、只打一行提示（不拦、不校验——local 的确定性 step 直接从 steps 目录读、不经镜像）：
+    不合法的名字同样只提示不生效、照常提交。run 不收这个 flag，见 test_run_and_submit_do_not_accept_cloud_execution_flags。
+    后台推进进程在线程里执行，推进换成记录调用的函数。"""
     from gherkai_runtime import detached
 
     record: list = []
@@ -1918,10 +1937,11 @@ def test_local_submit_ignores_worker_variant_with_one_note(tmp_path, monkeypatch
     advanced: list = []
     monkeypatch.setattr(detached, "advance_local_run", lambda advancer, meta, **kw: advanced.append(meta))
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--report-dir", str(tmp_path / "r"),
-                 "--worker-variant", "login"])
+                 "--worker-variant", variant])
     inline_children.settle()
-    assert rc == 0
-    assert "--worker-variant 不生效" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert rc == 0, err
+    assert "--worker-variant 不生效" in err and "--worker-variant 无效" not in err
     assert made["variant"] == []      # local 从不解析
     assert record == []               # 也没碰任何云端读
     assert len(advanced) == 1 and advanced[0].worker_variant is None
