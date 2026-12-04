@@ -3323,7 +3323,8 @@ def test_doctor_cloud_worker_grace_shortfall_is_optional_gap_not_failure(monkeyp
     row = by[("backend", "worker.grace")]
     assert row["ok"] is False and row["required"] is False  # 可选缺失：退出码 0（上面的 expect_rc）
     assert f"novaact: 收尾需 {FAKE_MIN_GRACE_S['novaact']:g}s > 云端停止宽限 120s" in row["detail"]
-    assert "gherkai deploy --stop-timeout" in row["detail"]
+    # 请部署方执行的命令带 doctor 解析出的前缀与 region（ADR 0041 决策六「照抄的部署命令」一条）
+    assert "gherkai deploy --prefix vfy- --region us-east-1 --stop-timeout <秒数> … 提高超时配置" in row["detail"]
     assert "已知并接受" in row["detail"]  # 顶满平台上限的那支处置也在（Nova 在部署缺省下恒落此格）
     assert f"midscene: 收尾需 {FAKE_MIN_GRACE_S['midscene']:g}s ≤" in row["detail"]  # 另一个引擎照过
     # 人读形态：- 标可选缺失（同 provider 段可选项）
@@ -3343,7 +3344,7 @@ def test_doctor_cloud_worker_grace_shortfall_consequence_follows_engine(monkeypa
     assert "AI 操作" in nova and "云端会话超时回收" in nova
     assert "AI 操作" not in mids and "浏览器会话" not in mids
     assert "可能在释放会话或保存产物之前被强制终止" in mids
-    assert "gherkai deploy --stop-timeout" in mids  # 处置照给
+    assert "gherkai deploy --prefix vfy- --region us-east-1 --stop-timeout <秒数> …" in mids  # 处置照给
 
 
 def test_doctor_cloud_worker_grace_unset_stop_timeout_is_reported(monkeypatch, capsys):
@@ -8115,6 +8116,9 @@ def test_list_runs_cloud_index_missing_or_not_ready_exits_2_before_any_query(ind
     cap = capsys.readouterr()
     assert rc == 2 and cap.out == "" and "status_group-run_id-index" in cap.err
     assert all(n in cap.err for n in needles)
+    # 请部署方重新部署的两种状态里，部署命令带这条 list-runs 解析出的前缀与 region；索引还在建立的不请人重新部署
+    redeploy = "请部署方用当前版本重新执行 gherkai deploy --prefix vfy- --region us-east-1 …。"
+    assert (redeploy in cap.err) is (index_status != "CREATING") and cap.err.count("gherkai deploy") == (index_status != "CREATING")
     assert [c[0] for c in calls] == ["data-versions", "describe"]
 
 

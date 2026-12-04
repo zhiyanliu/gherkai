@@ -299,7 +299,7 @@ worker 内容 = 工具自身的脚手架 + 使用方确定性 step，属业界�
 | 提交：CLI 的协议版本不同 | 本机 gherkai 1.6.0 的 worker 协议版本是 3，这个后端记下的是 2（后端记下的发行版本：1.5.2）。没有写下任何记录。（固定话） |
 | 提交：镜像的协议版本不同 | 变体 login 在 novaact 上的镜像的 worker 协议版本是 2，后端记下的是 3（后端记下的发行版本：1.6.0；这个镜像推送于 <时刻>）。没有写下任何记录。（固定话） |
 | 提交：记录里的能力对象不合约定（协议版本相同，不是数据版本不合，不加固定话） | 变体 login 在 novaact 上的对应关系记录（/gherkai-backend/worker-variant/novaact/login）里的能力不合本机 gherkai 1.7.0 的 worker 协议版本 3 的约定：session_warmup（是否支持会话预热）不是布尔值。没有写下任何记录。 |
-| 提交：变体缺失（不是数据版本不合，不加固定话） | 没有读到变体 common 在 novaact 上的有效登记（/gherkai-backend/worker-variant/novaact/common）。请部署方用 gherkai deploy push-worker 推送这个变体，或改用另一个已推送的变体提交。 |
+| 提交：变体缺失（不是数据版本不合，不加固定话） | 没有读到变体 common 在 novaact 上的有效登记（/gherkai-backend/worker-variant/novaact/common）。请部署方用 gherkai deploy push-worker --prefix gherkai- --region us-east-1 推送这个变体，或改用另一个已推送的变体提交。（部署命令带这次提交解析出的前缀与区域，[0041](./0041-agent-facing-cli-affordances.md) 决策六「照抄的部署命令」） |
 | 推送：协议版本不同 | 本机 gherkai 1.6.0 的 worker 协议版本是 3，这个后端记下的是 2（后端记下的发行版本：1.5.2）。没有推送这个镜像。（固定话）镜像与它们不同时写三方的值：镜像 acme-novaact:login 的 worker 协议版本是 2，本机 gherkai 1.6.0 是 3，这个后端记下的也是 3。没有推送这个镜像。（固定话） |
 | 查看或等待：记录格式不同 | run <id> 的记录格式版本是 2（由 gherkai 1.5.3 写出），本机 gherkai 1.6.0 读写的是 3，没有读取它的其余记录。（固定话）写出版本取不到的（含由 1.4 写出、没有记下它的）同一句式，在原位写「未知」，如「记录格式版本是 0（由 gherkai 未知写出）」 |
 | `settle-runs` 的原因列 | 记录格式版本 2（由 gherkai 1.5.3 写出），本机是 3；没有改动它 |

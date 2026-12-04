@@ -14,12 +14,14 @@ import pytest
 from gherkai_runtime import compose, names
 
 _PREFIX = "t-"
+_REGION = "eu-west-1"  # 调用方解析出的 region：与环境变量里的不同，说明里的部署命令带的是调用方给的这个
 
 
 def _miss(engine: str, variant: str) -> str:
-    """存在性一项任一环缺失时的整句说明（ADR 0037 决策 7「说明的要点」表「提交：变体缺失」一行）：几种缺失是同一句。"""
+    """存在性一项任一环缺失时的整句说明（ADR 0037 决策 7「说明的要点」表「提交：变体缺失」一行）：几种缺失是同一句。推送的命令带
+    调用方解析出的前缀与 region，与参数路径里的前缀同一个（ADR 0041 决策六「照抄的部署命令」一条）。"""
     return (f"没有读到变体 {variant} 在 {engine} 上的有效登记（/{_PREFIX}backend/worker-variant/{engine}/{variant}）。"
-            f"请部署方用 gherkai deploy push-worker 推送这个变体，或改用另一个已推送的变体提交。")
+            f"请部署方用 gherkai deploy push-worker --prefix {_PREFIX} --region {_REGION} 推送这个变体，或改用另一个已推送的变体提交。")
 
 
 @pytest.fixture(autouse=True)
@@ -96,6 +98,7 @@ def _seed(aws, *, variant: str, engines=("novaact",), set_default: bool = True) 
 
 def _resolve(aws, **kw):
     kw.setdefault("prefix", _PREFIX)
+    kw.setdefault("region", _REGION)
     kw.setdefault("variant", None)
     kw.setdefault("engines", ["novaact"])
     return compose.resolve_worker_variant(ssm=aws["ssm"], ecs=aws["ecs"], ecr=aws["ecr"], **kw)
@@ -144,7 +147,8 @@ def test_missing_default_pointer_hints_deploy(aws):
     with pytest.raises(compose.WorkerVariantError) as e:
         _resolve(aws)
     msg = str(e.value)
-    assert "gherkai deploy" in msg and names.WORKER_DEFAULT_KEY in msg
+    # 请部署方执行的部署命令带调用方解析出的前缀与 region，落在同一个后端（ADR 0041 决策六「照抄的部署命令」一条）
+    assert f"请部署方运行一次 `gherkai deploy --prefix {_PREFIX} --region {_REGION} …`" in msg and names.WORKER_DEFAULT_KEY in msg
     assert e.value.variant is None and e.value.engine is None  # 还没轮到任何引擎
 
 
@@ -198,7 +202,7 @@ def test_revision_in_a_non_active_state_is_a_miss(aws):
     同样是缺失、同一句说明，不接纳提交。"""
     _seed(aws, variant="base")
     with pytest.raises(compose.WorkerVariantError) as e:
-        compose.resolve_worker_variant(prefix=_PREFIX, variant=None, engines=["novaact"],
+        compose.resolve_worker_variant(prefix=_PREFIX, region=_REGION, variant=None, engines=["novaact"],
                                        ssm=aws["ssm"], ecs=_DescribedAs(aws["ecs"], "DELETE_IN_PROGRESS"), ecr=aws["ecr"])
     assert str(e.value) == _miss("novaact", "base")
 
@@ -259,7 +263,7 @@ def test_empty_image_details_is_a_miss(aws):
     """ECR 按 digest 查询没有报错、但 `imageDetails` 为空 → 同样是「找不到镜像」这一种 miss、同一句说明，不接纳提交。"""
     _seed(aws, variant="base")
     with pytest.raises(compose.WorkerVariantError) as e:
-        compose.resolve_worker_variant(prefix=_PREFIX, variant=None, engines=["novaact"],
+        compose.resolve_worker_variant(prefix=_PREFIX, region=_REGION, variant=None, engines=["novaact"],
                                        ssm=aws["ssm"], ecs=aws["ecs"], ecr=_NoImageDetails(aws["ecr"]))
     assert str(e.value) == _miss("novaact", "base")
 
@@ -298,7 +302,7 @@ def test_access_errors_are_not_misses(aws, client, method, op, code):
     _seed(aws, variant="base")
     clients = {**aws, client: _Failing(aws[client], method, _client_error(code, op))}
     with pytest.raises(ClientError) as e:
-        compose.resolve_worker_variant(prefix=_PREFIX, variant=None, engines=["novaact"], **clients)
+        compose.resolve_worker_variant(prefix=_PREFIX, region=_REGION, variant=None, engines=["novaact"], **clients)
     assert not isinstance(e.value, compose.WorkerVariantError)
     assert compose.is_botocore_error(e.value)  # 入口前端靠它归到「凭证 / region / 权限」分支
 
@@ -311,7 +315,7 @@ def test_network_error_on_ecr_is_not_a_miss(aws):
     clients = {**aws, "ecr": _Failing(aws["ecr"], "describe_images",
                                       EndpointConnectionError(endpoint_url="https://api.ecr.us-east-1.amazonaws.com"))}
     with pytest.raises(EndpointConnectionError):
-        compose.resolve_worker_variant(prefix=_PREFIX, variant=None, engines=["novaact"], **clients)
+        compose.resolve_worker_variant(prefix=_PREFIX, region=_REGION, variant=None, engines=["novaact"], **clients)
 
 
 class _FailingEcs:
@@ -336,7 +340,7 @@ class _FailingEcs:
 
 
 def _resolve_with_ecs(aws, ecs):
-    return compose.resolve_worker_variant(prefix=_PREFIX, variant=None, engines=["novaact"],
+    return compose.resolve_worker_variant(prefix=_PREFIX, region=_REGION, variant=None, engines=["novaact"],
                                           ssm=aws["ssm"], ecs=ecs, ecr=aws["ecr"])
 
 

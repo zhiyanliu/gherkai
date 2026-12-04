@@ -702,8 +702,12 @@ def test_cloud_submit_reads_project_arn_from_ssm_after_preflight_and_rejects_whe
     assert d["jobs"][0]["device_request"]["project_arn"].endswith(":project:cloud") and d["jobs"][0]["device_request"]["device_arn"] == DEV_ARN
     tables_before = len(made["ddb_tables"])
     monkeypatch.setattr(compose, "read_device_farm_project", lambda **kw: None)
-    assert m.main(["submit", str(feat), "--backend", "cloud", "--region", "us-east-1", "--prefix", "p-"]) == 2
-    assert "部署未启用设备支持" in capsys.readouterr().err
+    assert m.main(["submit", str(feat), "--backend", "cloud", "--region", "us-east-1", "--prefix", "p-",
+                   "--profile", "submitter"]) == 2
+    err = capsys.readouterr().err
+    # 请部署方执行的部署命令带这次提交解析出的前缀与 region，不带提交者的 profile（ADR 0041 决策六「照抄的部署命令」一条）
+    assert "部署未启用设备支持" in err
+    assert "请部署方用有 Device Farm 权限的凭证重新执行 gherkai deploy --prefix p- --region us-east-1 …，再提交设备 scope。" in err
     assert len(made["ddb_tables"]) == tables_before   # 没落库
 
 
@@ -741,7 +745,8 @@ def test_cloud_submit_rejects_a_project_parameter_that_is_not_a_valid_arn(tmp_pa
     with pytest.raises(compose.DeviceFarmProjectInvalid) as fact:
         compose.check_device_farm_project("p-", value)
     assert f"{fact.value}\n" in err and path in err and repr(value) in err
-    assert "请部署方重新运行 gherkai deploy" in err
+    # 请部署方执行的部署命令带这次提交解析出的前缀与 region（ADR 0041 决策六「照抄的部署命令」一条）
+    assert "请部署方重新运行 gherkai deploy --prefix p- --region us-east-1 …，照它给出的办法把参数改回" in err
     assert reads == [path]
     assert made["ddb_tables"] == [] and s3.puts == [] and s3.uploads == []   # 没落库，也没往桶里写、没上传安装包
 

@@ -1016,6 +1016,12 @@ def _doctor_data_versions(target, add) -> bool:
     return passed
 
 
+def _deploy_cmd(target: "compose.CloudTarget", rest: str = "…") -> str:
+    """doctor 请部署方执行的 `gherkai deploy`：带这条命令解析出的前缀与 region，不带这里的 profile（提交者与 doctor 的 profile 不是
+    部署方的凭证，ADR 0041 决策六「照抄的部署命令」一条）。`rest` 是 deploy 其余的选项，缺省写省略号。"""
+    return compose.deploy_command(rest=rest, prefix=target.prefix, region=target.region)
+
+
 def _doctor_worker_variants(target, add) -> None:
     """doctor 的 `backend.worker.*` 各行：默认 variant 指针 → 逐引擎解析 → 聚合项 → 停止宽限比对。指针缺失、读不到或读到的值
     不是合法的 variant 名即止于本组。"""
@@ -1028,7 +1034,8 @@ def _doctor_worker_variants(target, add) -> None:
         return
     if default_variant is None:
         add("backend", "worker.default", False,
-            "后端没有默认 worker variant 指针——请部署方运行一次 gherkai deploy 初始化；或提交时用 --worker-variant 显式指定")
+            f"后端没有默认 worker variant 指针——请部署方运行一次 {_deploy_cmd(target)} 初始化；"
+            "或提交时用 --worker-variant 显式指定")
         return
     # 读到的原值整串核，与提交时解析默认指针同一处校验（`compose.resolve_worker_variant`）：提交不接受的值，这里也不标为可用
     try:
@@ -1086,7 +1093,7 @@ def _doctor_devices(target, add) -> None:
     if project_arn is None:
         add("backend", "devices.project", False,
             "部署未启用设备支持：这个后端部署时没有建立 Device Farm 项目（部署版本早于本功能，或部署方没有 Device Farm 权限），"
-            "带设备目标的云端 run 会在提交前被拒。需要时请部署方用有 Device Farm 权限的凭证重新执行 gherkai deploy",
+            f"带设备目标的云端 run 会在提交前被拒。需要时请部署方用有 Device Farm 权限的凭证重新执行 {_deploy_cmd(target)}",
             required=False)
         return
     # 读到的原值整串核，与提交侧、部署命令同一处校验（`compose.check_device_farm_project`）：提交不接受的值，这里也不标为可用、不拿它列举
@@ -1095,7 +1102,7 @@ def _doctor_devices(target, add) -> None:
     except compose.DeviceFarmProjectInvalid as e:
         add("backend", "devices.project", False,
             f"{e}。带设备目标的云端 run 会在提交前被拒；这个参数由 gherkai deploy 写入，通常是被手工改过，请部署方重新运行 "
-            "gherkai deploy，照它给出的办法把参数改回", required=False)
+            f"{_deploy_cmd(target)}，照它给出的办法把参数改回", required=False)
         return
     add("backend", "devices.project", True, f"Device Farm 项目 {project_arn}（{_names.DEVICE_FARM_REGION}）", required=False)
     try:
@@ -1108,7 +1115,7 @@ def _doctor_devices(target, add) -> None:
     except Exception as e:
         add("backend", "devices.sessions", False,
             f"列举远程访问会话失败，无法检查是否有未结束的会话：{e}。请排除凭证与网络问题后重新运行 doctor；错误为项目不存在时，"
-            "部署记录的 Device Farm 项目已被删除，请部署方重新执行 gherkai deploy", required=False)
+            f"部署记录的 Device Farm 项目已被删除，请部署方重新执行 {_deploy_cmd(target)}", required=False)
         return
     if not sessions:
         add("backend", "devices.sessions", True, "没有未结束的远程访问会话", required=False)
@@ -1196,7 +1203,7 @@ def _doctor_worker_grace(target, add, revisions: dict) -> None:
                 consequence = "收尾较慢时，worker 可能在释放会话或保存产物之前被强制终止"
             details.append(
                 f"{eng}: 收尾需 {need:g}s > 云端停止宽限 {stop_timeout}s——{consequence}。"
-                f"云端宽限尚未达到平台上限时，可让部署方运行一次 gherkai deploy --stop-timeout 提高超时配置；"
+                f"云端宽限尚未达到平台上限时，可让部署方运行一次 {_deploy_cmd(target, '--stop-timeout <秒数> …')} 提高超时配置；"
                 f"已达平台上限时则无法再提高——这条差距来自平台限制，属已知并接受的代价，不必处理"
             )
     if len(skipped) == len(revisions):  # 解析到的引擎本机都没有 worker：一项比对都没做
@@ -2216,13 +2223,10 @@ def _cloud_locator(target: "compose.CloudTarget") -> list[str]:
     profile 由使用者给过时再带 `--profile NAME`（`CloudTarget.echoed_profile`）。P 与 R 都是这条命令解析之后的值，R 就是这条命令交给
     SDK 的那一个，照抄的命令因此落在同一个后端上；region 解析不出时没有可带的值，不带。每一项经 `compose.copyable_option` 拼出：值经
     shell 转义，以连字符开头的值写成 `--选项=值`。各条提示里的云端命令都由 `_status_cmd` 经这里拼出，判断只在这一处；`status` 另带的
-    报告前缀由 `_status_cmd` 加上，不属于定位后端的这一段。"""
-    parts = ["--backend", "cloud", compose.copyable_option("--prefix", target.prefix)]
-    if target.region is not None:
-        parts.append(compose.copyable_option("--region", target.region))
-    if target.echoed_profile is not None:
-        parts.append(compose.copyable_option("--profile", target.echoed_profile))
-    return parts
+    报告前缀由 `_status_cmd` 加上，不属于定位后端的这一段。`--backend cloud` 之后的三项与照抄的部署命令同经
+    `compose.backend_locator` 拼出。"""
+    return ["--backend", "cloud",
+            *compose.backend_locator(prefix=target.prefix, region=target.region, profile=target.echoed_profile)]
 
 
 def _status_cmd(run_id: str, *, report_dir, cloud: "compose.CloudTarget | None" = None, wait: bool = False) -> str:
@@ -2897,7 +2901,7 @@ def _settle_target(args, *, listing: bool):
         target = settle.cloud_target(table=cloud.runs_table, bucket=cloud.bucket, report_dir=args.report_dir,
                                      region=cloud.region, profile=cloud.profile, listing=listing)
     except compose.RunListIndexUnavailable as e:
-        _progress(str(e))
+        _progress(e.message(prefix=cloud.prefix, region=cloud.region))
         return 2
     except ImportError as e:
         _progress(f"--backend cloud 需要 boto3：{e}")
@@ -3309,7 +3313,7 @@ def _list_runs_cloud(args, wanted: frozenset) -> int:
     try:
         run_store = compose.build_cloud_run_list_store(table=target.runs_table, region=target.region, profile=target.profile)
     except compose.RunListIndexUnavailable as e:
-        _progress(str(e))
+        _progress(e.message(prefix=target.prefix, region=target.region))
         return 2
     except ImportError as e:
         _progress(f"--backend cloud 需要 boto3：{e}")

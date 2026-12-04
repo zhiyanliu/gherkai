@@ -13,6 +13,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawn } from "node:child_process";  // 自述入口的 stdout 完整性只能真实运行子进程验（见文件末那条）
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { StartBrowserSessionCommand, StopBrowserSessionCommand } from "@aws-sdk/client-bedrock-agentcore";  // 假控制面按命令类型应答
 
 const _events: any[] = [];
@@ -1126,6 +1127,52 @@ test("--capabilities: MIDSCENE_MODEL_ID 覆盖时自报的 model_id 跟着变（
   const got = JSON.parse(out);
   assert.equal(got.model_id, override, "自报得反映 env 覆盖——doctor 正是拿这个键显示当前用哪个模型");
   assert.notEqual(got.model_id, DEFAULT_MODEL, "覆盖了还等于默认，说明这个覆盖项其实没接上");
+});
+
+// 加载钩子在 tsx 转译之前改写 lib/job-source.mts 的源码，把协议版本常量换成哨兵值：钩子先于 tsx 注册，链上排在 tsx 之后，
+// 收到的是读出的原始源码。声明不是恰好一处时钩子抛错，子进程以非零退出码结束，用例随之失败。
+const PROTOCOL_SENTINEL_HOOK = `
+let target; let value;
+export function initialize(data) { target = data.target; value = data.value; }
+export async function load(url, context, next) {
+  const result = await next(url, context);
+  if (url.split("?")[0] !== target) return result;
+  const source = typeof result.source === "string" ? result.source : Buffer.from(result.source).toString("utf8");
+  const pattern = /export const WORKER_PROTOCOL_VERSION = \\d+;/g;
+  const hits = source.match(pattern) ?? [];
+  if (hits.length !== 1) throw new Error("expected exactly one WORKER_PROTOCOL_VERSION declaration, found " + hits.length);
+  return { ...result, source: source.replace(pattern, "export const WORKER_PROTOCOL_VERSION = " + value + ";") };
+}
+`;
+
+test("--capabilities: schema_version 取自 lib/job-source 的 WORKER_PROTOCOL_VERSION——常量换成哨兵值，自述跟着变", async () => {
+  const { WORKER_PROTOCOL_VERSION } = await import("../lib/job-source.mjs");
+  const sentinel = WORKER_PROTOCOL_VERSION + 5;
+  // 子进程按真实路径加载模块（/tmp 这类经符号链接的目录在 URL 里是解析之后的路径），钩子按同一写法比对
+  const target = pathToFileURL(fs.realpathSync(fileURLToPath(new URL("../lib/job-source.mts", import.meta.url)))).href;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-protocol-sentinel-"));
+  try {
+    const hook = path.join(dir, "sentinel-hook.mjs");
+    fs.writeFileSync(hook, PROTOCOL_SENTINEL_HOOK);
+    const reg = path.join(dir, "sentinel-register.mjs");
+    fs.writeFileSync(reg, [
+      'import { register } from "node:module";',
+      `register(${JSON.stringify(pathToFileURL(hook).href)}, { data: { target: ${JSON.stringify(target)}, value: ${sentinel} } });`,
+    ].join("\n"));
+    const proc = spawn(process.execPath, [
+      "--import", pathToFileURL(reg).href, "--import", import.meta.resolve("tsx"),
+      path.join(import.meta.dirname, "..", "bin.mts"), "--capabilities",
+    ], { stdio: ["ignore", "pipe", "pipe"],
+         env: Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "GHERKAI_STEPS_DIR")) });
+    const out: Buffer[] = []; const err: Buffer[] = [];
+    proc.stdout.on("data", (c) => out.push(c));
+    proc.stderr.on("data", (c) => err.push(c));
+    const code: number = await new Promise((r) => proc.on("close", r));
+    assert.equal(code, 0, `应以退出码 0 结束，stderr=${Buffer.concat(err).toString("utf-8")}`);
+    assert.equal(JSON.parse(Buffer.concat(out).toString("utf-8")).schema_version, sentinel);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("模型家族推不出 → worker 启动期即非零退出，连自述入口都被挡下（不等到建了云端浏览器会话才失败）", async () => {

@@ -739,7 +739,11 @@ def test_definition_schema_version_is_written_and_read_end_accepts_only_its_own(
     with pytest.raises(UnsupportedDefinitionSchema) as ei:
         run_meta_from_dict({**d, "schema_version": 1})
     assert (ei.value.found, ei.value.supported) == (1, 2)
-    for bad in ("1", 1.0, True, None):
+    with pytest.raises(UnsupportedDefinitionSchema) as ei:
+        run_meta_from_dict({**d, "schema_version": 0})  # 显式的 0 与缺键同样是不认的版本，不是定义违约
+    assert ei.value.found == 0
+    # 与本格式的号数值相等的 "2" 与 2.0（Python 里 2.0 == 2）也是定义违约：先核类型、再比版本，比相等在前就会把它当作本格式读出
+    for bad in (str(RUN_RECORD_FORMAT_VERSION), float(RUN_RECORD_FORMAT_VERSION), "1", 1.0, True, None):
         with pytest.raises(DefinitionContractError, match="schema_version 须为整数"):
             run_meta_from_dict({**d, "schema_version": bad})
     with pytest.raises(UnsupportedDefinitionSchema):
@@ -1138,7 +1142,9 @@ def test_definition_reads_every_step_argument_kind_of_the_closed_set(kind):
     step = run_meta_from_dict(d).jobs[0].scenarios[0].steps[0]
     assert step.argument is not None and step.argument.kind == kind
     assert run_meta_to_dict(run_meta_from_dict(d))["jobs"][0]["scenarios"][0]["steps"][0]["argument"] == _ARGUMENT_SAMPLES[kind]
-    for bad in (kind.upper(), 1, [kind], None):
+    # 首字母大写的写法（"DocString"、"DataTable"，与 Gherkin 自己的节点名写法相同）逐字送进去：只认它的放宽（当作别名收下、把首字母
+    # 规整成小写）不会让全大写的写法变成集合里的值，只送全大写的照不出
+    for bad in (kind[:1].upper() + kind[1:], kind.upper(), 1, [kind], None):
         d["jobs"][0]["scenarios"][0]["steps"][0]["argument"] = {**_ARGUMENT_SAMPLES[kind], "kind": bad}
         with pytest.raises(DefinitionContractError, match="kind 未知"):
             run_meta_from_dict(d)

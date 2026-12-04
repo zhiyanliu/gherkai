@@ -302,12 +302,16 @@ def test_cloud_settle_runs_checks_the_index_before_listing(cloud, capsys, monkey
 
     cloud.run(R5, FUTURE)
 
+    missing = compose.RunListIndexUnavailable(status=None, table=TABLE, index="status_group-run_id-index")
+
     def not_ready(table):
-        raise compose.RunListIndexUnavailable("云端后端的 run 清单索引还在建立")
+        raise missing
 
     monkeypatch.setattr(compose, "check_run_list_index", not_ready)
     rc, out, err = _main(capsys, "settle-runs", *CLOUD, "--json")
-    assert (rc, out, err) == (2, "", "云端后端的 run 清单索引还在建立\n")
+    # 整句按这条命令解析出的前缀与 region 拼出：请部署方执行的部署命令落在同一个后端
+    assert (rc, out, err) == (2, "", missing.message(prefix=PREFIX, region="us-east-1") + "\n")
+    assert f"重新执行 gherkai deploy --prefix {PREFIX} --region us-east-1 …。" in err
 
     def denied(t):
         raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no DescribeTable"}}, "DescribeTable")

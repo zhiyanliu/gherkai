@@ -29,7 +29,7 @@ variant 不会把运行中的 run 换掉镜像。
 ## 退出码
 
 `push-worker` / `list-workers` 的部署方可修的失败 → **2**（对齐 provider 既有前置口径）。
-`gherkai deploy` 的四步失败 → **1** 且提示 stack 已生效、排除原因后可以重新执行 `gherkai deploy`（`_STEPS_UNFINISHED`；ADR 0038
+`gherkai deploy` 的四步失败 → **1** 且提示 stack 已生效、排除原因后可以重新执行 `gherkai deploy`（`_steps_unfinished`；ADR 0038
 「四步的失败语义」：不预告重新执行的结果）——cdk 已经改了账户，压成 2 会让人以为什么都没发生。
 """
 from __future__ import annotations
@@ -94,6 +94,16 @@ def make_aws(*, region=None, profile=None) -> Aws:
     session = boto3.session.Session(profile_name=profile, region_name=region)
     return Aws(ssm=session.client("ssm"), ecs=session.client("ecs"),
                ecr=session.client("ecr"), ddb=session.client("dynamodb"))
+
+
+def deploy_command(target, verb: str | None = None, rest: str | None = None) -> str:
+    """部署命令（`deploy`、`push-worker`、`list-workers`）在说明里给出的 `gherkai deploy` 一族命令。定位的一段带这条命令解析出的前缀、
+    region，与使用者在命令行给过的 profile（`CloudTarget.echoed_profile`：部署命令不读项目配置文件，profile 只会取自命令行选项、
+    环境变量或 SDK 缺省，回显的只有第一种）；拼法在 `compose.deploy_command`（ADR 0041 决策六「照抄的部署命令」一条）。本模块与
+    deploy 的 provider 给出的各条说明都经这里。`target` 是这条命令的 `compose.CloudTarget`。"""
+    from gherkai_runtime import compose
+
+    return compose.deploy_command(verb, rest, prefix=target.prefix, region=target.region, profile=target.echoed_profile)
 
 
 def _connect(*, region, profile, out) -> Aws | None:
@@ -336,11 +346,12 @@ def _lineage_tags(*, variant: str, version: str, digest: str, template_arn: str)
 
 
 def _register_revision(ecs, *, template_arn: str, engine: str, image_ref: str, digest: str,
-                       variant: str, version: str) -> str:
+                       variant: str, version: str, target) -> str:
     """从**模板 revision** 复制出一个新 revision（镜像栏是 `image_ref`）+ 打血缘 tags → 新 revision ARN。
 
     **永远从模板复制、不抄「最近一次」revision**（ADR 0038 被拒方案）：最近一次可能是别人某个 variant 的、
     或模板改过后已过期。只读字段见 `_READ_ONLY_TASK_DEF_KEYS`，其余原样（`runtimePlatform` 因此自动继承 X86_64）。
+    `target` 是发起这次注册的命令的 `compose.CloudTarget`，只用在说明里给出的部署命令（`deploy_command`）。
     """
     td, _ = _describe_revision(ecs, template_arn)
     payload = {k: v for k, v in td.items() if k not in _READ_ONLY_TASK_DEF_KEYS}
@@ -350,7 +361,7 @@ def _register_revision(ecs, *, template_arn: str, engine: str, image_ref: str, d
     if not hit:
         raise WorkerCommandError(
             f"模板 revision {template_arn} 里没有名为 {wanted!r} 的 container——container 名是 RunTask 逐字匹配的"
-            f"硬契约。模板不该被手工改过；重新运行 `gherkai deploy` 让 stack 重建模板。"
+            f"硬契约。模板不该被手工改过；重新运行 `{deploy_command(target, rest='…')}` 让 stack 重建模板。"
         )
     for c in hit:
         c["image"] = image_ref  # `repo@sha256:<digest>`——按 digest 引用（被拒方案「revision 按 tag 引用镜像」）
@@ -421,7 +432,7 @@ def _is_active(ecs, arn: str) -> bool:
 
 
 def _register_unretired(ecs, *, template_arn: str, engine: str, image_ref: str, digest: str,
-                        variant: str, version: str) -> str:
+                        variant: str, version: str, target) -> str:
     """注册一个 revision，并在写映射之前再读一次：仍为 ACTIVE 且不带 `gherkai:retired-at` 才返回它的 ARN（ADR 0038 步 6）。
 
     不满足即重新注册一个、同样再读；第二次仍不满足时抛 `WorkerCommandError`（至多重新注册一次）。「不满足」含带着这个
@@ -435,7 +446,7 @@ def _register_unretired(ecs, *, template_arn: str, engine: str, image_ref: str, 
 
     for _attempt in range(2):
         arn = _register_revision(ecs, template_arn=template_arn, engine=engine, image_ref=image_ref,
-                                 digest=digest, variant=variant, version=version)
+                                 digest=digest, variant=variant, version=version, target=target)
         resp = compose.describe_revision_or_none_if_unlisted(ecs, arn, include=["TAGS"])
         if resp is None:
             continue
@@ -811,7 +822,7 @@ def _tag_digest(ecr, repo: str, tag: str) -> str | None:
     return details[0].get("imageDigest") if details else None
 
 
-def _template_arn(aws: Aws, *, prefix: str, engine: str) -> str:
+def _template_arn(aws: Aws, *, target, engine: str) -> str:
     """读该引擎的模板 revision ARN（缺 → 让人先 `gherkai deploy`：它由 **stack 资源**写、随 cdk 事务）。
 
     读到的原值（`_read_ssm` 不去空白）整串核：须是这个引擎 family（`names.task_def_name`）的任务定义 revision ARN，形态判断与
@@ -820,16 +831,18 @@ def _template_arn(aws: Aws, *, prefix: str, engine: str) -> str:
     路径上判定相同；形态不合的值（不是这个引擎 family 的 revision ARN）不会等到推送之后才在描述模板时失败（那时 ECR 里的 tag 已
     指向新镜像，对应关系记录却没有写），也不会被原样记进对应关系记录的 `template_arn`。这里只核形态、不调用 ECS（ADR 0038
     「push-worker 流程」步 2：推送之前的远程调用只有 SSM 点读与取仓库地址）：形态合格而所指的 revision 已不存在，或区域、账号
-    不是本后端的值，仍要到推送之后描述模板时才失败。"""
+    不是本后端的值，仍要到推送之后描述模板时才失败。`target` 是这条命令的 `compose.CloudTarget`：前缀取自它，参数缺失时说明里的
+    部署命令也按它带上定位的一段（`deploy_command`）。"""
     from gherkai_runtime import compose
 
+    prefix = target.prefix
     path = names.ssm_worker_template_path(prefix, engine)  # 与 stack 的写侧同一个 helper，不重拼
     arn = _read_ssm(aws.ssm, path)
     if arn is None:
         raise WorkerCommandError(
             f"读不到 {engine} 的 worker task-def 模板（SSM {path}）："
             f"这个参数由 stack 随 `gherkai deploy` 的 cdk 事务写入。\n"
-            f"出路：先运行 `gherkai deploy --prefix {prefix} …`（本 prefix 的后端可能还没部署，"
+            f"出路：先运行 `{deploy_command(target, rest='…')}`（本 prefix 的后端可能还没部署，"
             f"或上次部署用的 CLI 版本还没有 worker 镜像机制）。"
         )
     family = names.task_def_name(prefix, engine)
@@ -843,18 +856,19 @@ def _template_arn(aws: Aws, *, prefix: str, engine: str) -> str:
     return arn
 
 
-def _push_one(image: str, *, engine: str, variant: str, prefix: str, version: str,
+def _push_one(image: str, *, engine: str, variant: str, target, version: str,
               container, aws: Aws, clock, out) -> PushOutcome:
     """ADR 0038「push-worker 流程」步 2-8 的实现。步 1 的 variant 名校验与开头的数据版本比对在 `push_worker` 开头；deploy 的
     基础镜像同步与重派生共用本函数 / `_register_revision`，开头那一项比对归 deploy 自己（ADR 0037 决策 7「各入口比什么」表
     push-worker 一行），所以这里不读数据版本参数。下面的 variant 名校验对 push-worker 是重复的一次，基础镜像同步直接进入本函数，
-    tag 也取它的返回值。"""
+    tag 也取它的返回值。`target` 是发起推送的命令的 `compose.CloudTarget`。"""
+    prefix = target.prefix
     try:
         tag = names.validate_variant(variant)  # ECR 里的 tag 即 variant 名
     except ValueError as exc:  # variant 名不合 docker/ECR 的 tag 字符集与长度，或是保留名
         raise WorkerCommandError(str(exc)) from exc
     repo = names.ecr_repo_name(prefix, engine)
-    template_arn = _template_arn(aws, prefix=prefix, engine=engine)
+    template_arn = _template_arn(aws, target=target, engine=engine)
 
     # 步 2：inspect 本地镜像——只取**存在**与**架构**（此时读到的 repo digest 不证明仓库里有这份内容，不取，见 container 模块头）
     info = container.inspect(image)
@@ -880,15 +894,15 @@ def _push_one(image: str, *, engine: str, variant: str, prefix: str, version: st
     previous_digest = _tag_digest(aws.ecr, repo, tag)  # 必须在 push 之前问
     registry = _ecr_login(aws, container)              # 步 3
     repo_uri = f"{registry}/{repo}"
-    target = f"{repo_uri}:{tag}"
+    pushed_ref = f"{repo_uri}:{tag}"
 
     # 步 4：tag + push；**digest 的唯一来源是推送成功之后再 inspect、按本 repo 挑**（push 失败由非零退出码抛错，走不到这里）
-    container.tag(image, target)
-    container.push(target)
-    digest = digest_for_repo(container.inspect(target).repo_digests, repo_uri)
+    container.tag(image, pushed_ref)
+    container.push(pushed_ref)
+    digest = digest_for_repo(container.inspect(pushed_ref).repo_digests, repo_uri)
     if not digest:
         raise WorkerCommandError(
-            f"推送后在 {target} 上取不到本仓库（{repo_uri}）的 digest，无法注册 revision："
+            f"推送后在 {pushed_ref} 上取不到本仓库（{repo_uri}）的 digest，无法注册 revision："
             f"revision 按推送成功之后本仓库的 digest 引用镜像。\n"
             f"请确认这次 push 确实成功，再重新运行这条命令（推送与注册都是幂等的）。"
         )
@@ -915,7 +929,7 @@ def _push_one(image: str, *, engine: str, variant: str, prefix: str, version: st
     # 步 6：从模板注册新 revision（镜像栏按 digest 引用），写映射之前再读一次
     revision_arn = _register_unretired(aws.ecs, template_arn=template_arn, engine=engine,
                                        image_ref=f"{repo_uri}@{digest}", digest=digest,
-                                       variant=variant, version=version)
+                                       variant=variant, version=version, target=target)
     _write_mapping_and_retire(aws, prefix=prefix, engine=engine, variant=variant, template_arn=template_arn,
                               revision_arn=revision_arn, digest=digest, pushed_at=clock().isoformat(),
                               replaced=mapping.revision_arn if old_active else None,
@@ -941,14 +955,16 @@ def _write_mapping_and_retire(aws: Aws, *, prefix: str, engine: str, variant: st
 
 
 def push_worker(image: str, *, engine: str, variant: str, set_default: bool = False,
-                cli_version: str | None, prefix: str, region=None, profile=None, container,
+                cli_version: str | None, target, container,
                 aws: Aws | None = None, clock=None, out=print) -> int:
     """`gherkai deploy push-worker <本地镜像> --engine <e> --variant <v> [--set-default]` → 退出码。
 
     八步见 ADR 0038「push-worker 流程」。**一次一个引擎**（两引擎镜像本就分别 build，被拒方案「一次收两个引擎」）。
     `clock` 是时钟函数（缺省本机时钟）：推送时间与退休时刻在用到的那一刻现读，不用命令开始时的时刻。
-    `cli_version` 为 None 时与前端取不到发行版本时交来的值同样处理（`_cli_release`）。
+    `cli_version` 为 None 时与前端取不到发行版本时交来的值同样处理（`_cli_release`）。`target` 是 provider 解析出的
+    `compose.CloudTarget`：前缀、region 与 profile 都取自它，说明里给出的部署命令也按它带上定位的一段（`deploy_command`）。
     """
+    prefix = target.prefix
     cli_version = _cli_release(cli_version)
     # variant 名是不读 AWS 的入参校验，排在建 client、读后端与容器引擎探活之前（ADR 0037 决策 7「次序」，ADR 0038
     # 「push-worker 流程」步 1 的解析目标）：名字本身不合法时，不先把部署方引去升级后端、修凭证或装容器引擎
@@ -958,7 +974,7 @@ def push_worker(image: str, *, engine: str, variant: str, set_default: bool = Fa
         out(str(exc))
         return EXIT_PRECONDITION
     if aws is None:
-        aws = _connect(region=region, profile=profile, out=out)
+        aws = _connect(region=target.region, profile=target.profile, out=out)
         if aws is None:
             return EXIT_PRECONDITION
     clock = clock or _utc_now
@@ -980,10 +996,10 @@ def push_worker(image: str, *, engine: str, variant: str, set_default: bool = Fa
         return EXIT_PRECONDITION
 
     try:
-        result = _push_one(image, engine=engine, variant=variant, prefix=prefix, version=cli_version,
+        result = _push_one(image, engine=engine, variant=variant, target=target, version=cli_version,
                            container=container, aws=aws, clock=clock, out=out)
         if set_default:
-            _set_default(aws, prefix=prefix, variant=variant, engine=engine, out=out)
+            _set_default(aws, target=target, variant=variant, engine=engine, out=out)
     except (WorkerCommandError, ContainerError) as exc:
         out(str(exc))
         return EXIT_PRECONDITION
@@ -1039,37 +1055,40 @@ def _shown_release(cli_version: str) -> str | None:
     return None if cli_version == names.UNKNOWN_RELEASE_VERSION else cli_version
 
 
-def _set_default(aws: Aws, *, prefix: str, variant: str, engine: str, out) -> None:
+def _set_default(aws: Aws, *, target, variant: str, engine: str, out) -> None:
     """`--set-default`：写默认指针 + **没有读到该 variant 在其它引擎上的有效登记时警告不拦**（ADR 0038 步 7）。
 
     不硬要求每个引擎都有（被拒方案「`--set-default` 硬要求 variant 在每个引擎都存在」）：与 preflight
     「按本 run 用到的引擎判」同一判据，单引擎团队不该被逼着凭空推另一个引擎的镜像。
     有效登记只看对应关系记录本身：记录在、读得懂（`read_mapping`），不另核 revision 与 ECR 镜像。警告只陈述读到的、
-    不预告提交时的结果，那几项由提交时的存在性核对判（ADR 0038「运行时与 preflight」节）。
+    不预告提交时的结果，那几项由提交时的存在性核对判（ADR 0038「运行时与 preflight」节）。警告里的推送命令带这条 push-worker 的
+    定位的一段（`deploy_command`），推到的是同一个后端。
     """
+    prefix = target.prefix
     _put_ssm(aws.ssm, names.ssm_path(prefix, names.WORKER_DEFAULT_KEY), variant)
     out(f"默认指针已设为 {variant}（提交时不给 --worker-variant 即用它）")
     for other in names.ENGINES:
         if other == engine:
             continue
         if read_mapping(aws.ssm, prefix=prefix, engine=other, variant=variant) is None:
+            push = deploy_command(target, "push-worker", f"<镜像> --engine {other} --variant {variant}")
             out(f"警告：没有读到 variant `{variant}` 在 {other} 上的有效登记。"
-                f"\n     要在 {other} 上使用这个 variant，用 gherkai deploy push-worker <镜像> --engine {other} "
-                f"--variant {variant} 推送。")
+                f"\n     要在 {other} 上使用这个 variant，用 {push} 推送。")
 
 
 # ---------------------------------------------------------------------------
 # `gherkai deploy` 的 worker 镜像四步（第 1 步是 stack 资源；后三步 + 清理在这里）
 # ---------------------------------------------------------------------------
 
-def sync_base(*, prefix: str, engines, version: str, container, aws: Aws, clock, out) -> list[PushOutcome]:
+def sync_base(*, target, engines, version: str, container, aws: Aws, clock, out) -> list[PushOutcome]:
     """第 2 步：从 GHCR 拉当前版本基础镜像、走 push-worker 同一条内部路径推成 variant `base`（ECR 里的 tag 即 `base`）。
 
     **非纯发行版（`.dev`/`.post`/本地段）没有 GHCR 基础镜像**——那些版本由 tag 之后的 commit 派生、不可能发布
     （ADR 0037 决策 2b），拉必然失败；取不到发行版本时（`version` 为 `names.UNKNOWN_RELEASE_VERSION`，例如直接从源码执行）
     同样没有可取的那一份。此时打一条明确警告、**跳过本步继续第 3/4 步**：contributor 在自己的 dev 树上部署是正常用法，
     把 deploy 变成硬失败会逼他们绕过命令手工推。两种情形的原因不同，警告各说各的（ADR 0038「`gherkai deploy` 的 worker
-    镜像四步」第 2 步）；取不到时版本写「未知」、不显示字面量（ADR 0037 决策 7 总则 2）。
+    镜像四步」第 2 步）；取不到时版本写「未知」、不显示字面量（ADR 0037 决策 7 总则 2）。说明里给出的部署命令带这次 deploy 的
+    定位的一段（`deploy_command`）。
     """
     from gherkai_runtime import compose
 
@@ -1078,9 +1097,9 @@ def sync_base(*, prefix: str, engines, version: str, container, aws: Aws, clock,
             reason, lead = "CLI 版本未知（取不到发行版本，例如直接从源码执行）", "从源码执行时要能运行"
         else:
             reason, lead = f"CLI 版本 {version} 不是纯发行版（含 .dev/.post/本地段）", "dev 版要能运行"
+        push = deploy_command(target, "push-worker", f"<镜像> --engine <e> --variant {BASE_VARIANT}")
         out(f"警告：{reason}——GHCR 上不存在对应基础镜像，跳过基础镜像同步。\n"
-            f"     {lead}：本地 build 一份镜像后 `gherkai deploy push-worker <镜像> --engine <e> "
-            f"--variant base`（默认指针缺失时会初始化为 base；已设为别的 variant 时，提交时用 "
+            f"     {lead}：本地 build 一份镜像后 `{push}`（默认指针缺失时会初始化为 base；已设为别的 variant 时，提交时用 "
             f"`--worker-variant base`，或推那个同名 variant）。")
         return []
     results = []
@@ -1092,26 +1111,28 @@ def sync_base(*, prefix: str, engines, version: str, container, aws: Aws, clock,
         except ContainerError as exc:
             raise WorkerCommandError(
                 f"{exc}\n拉不到基础镜像 {ref}：PyPI 已发、镜像还没发完的半发布态是已知情形——"
-                f"等镜像发布完成后再 `gherkai deploy`（幂等收敛）。"
+                f"等镜像发布完成后再 `{deploy_command(target, rest='…')}`（幂等收敛）。"
             ) from exc
-        results.append(_push_one(ref, engine=engine, variant=BASE_VARIANT, prefix=prefix, version=version,
+        results.append(_push_one(ref, engine=engine, variant=BASE_VARIANT, target=target, version=version,
                                  container=container, aws=aws, clock=clock, out=out))
     return results
 
 
-def init_default_pointer(*, prefix: str, aws: Aws, out) -> str:
+def init_default_pointer(*, target, aws: Aws, out) -> str:
     """第 3 步：默认指针缺失 → `base`；**已存在则不动**（ADR 0038「默认指针不自动重置」——它记的是团队意图，
     升级时重置回 base 会抹掉它，被拒方案有专条）。缺失只指参数不存在：读到的任何值都算已存在（`read_default_variant` 不去空白）。
     已存在的值整串经 `names.validate_variant` 核（与提交时解析默认指针、list-workers 表头同一处校验）：不合法时照样不改写，
-    说明写明它不能用作 variant 名与重设的命令，不称它为 variant。"""
+    说明写明它不能用作 variant 名与重设的命令，不称它为 variant；重设的命令带这次 deploy 的定位的一段（`deploy_command`），改写的是
+    同一个后端的默认指针。"""
+    prefix = target.prefix
     current = read_default_variant(aws.ssm, prefix)
     if current is not None:
         try:
             names.validate_variant(current)
         except ValueError as exc:
+            reset = deploy_command(target, "push-worker", "<镜像> --engine <e> --variant <名> --set-default")
             out(f"警告：默认 worker 镜像 variant 指针（SSM {names.ssm_path(prefix, names.WORKER_DEFAULT_KEY)}）读到的值"
-                f"不能用作 variant 名。{exc}\n     部署不改动已有的默认设置，这个值照原样保留。要重设，用 gherkai deploy "
-                f"push-worker <镜像> --engine <e> --variant <名> --set-default。")
+                f"不能用作 variant 名。{exc}\n     部署不改动已有的默认设置，这个值照原样保留。要重设，用 {reset}。")
             return current
         out(f"已保留默认 worker 镜像 variant `{current}`（部署不改动已有的默认设置）")
         return current
@@ -1120,7 +1141,7 @@ def init_default_pointer(*, prefix: str, aws: Aws, out) -> str:
     return BASE_VARIANT
 
 
-def rederive_variants(*, prefix: str, engines, version: str, aws: Aws, clock, out) -> list[PushOutcome]:
+def rederive_variants(*, target, engines, version: str, aws: Aws, clock, out) -> list[PushOutcome]:
     """第 4 步：用**当前模板 + 映射里记录的 digest** 重注册需要更新的 variant 的 revision（镜像一个字节不动）。
 
     为何必须（ADR 0038 被拒方案「deploy 改模板后不重派生既有 variant」）：revision 是不可变快照、无继承——
@@ -1128,14 +1149,15 @@ def rederive_variants(*, prefix: str, engines, version: str, aws: Aws, clock, ou
     跳过的判据同 push-worker 步 5：映射记录的模板 ARN 与当前模板一致、且所指 revision 仍为 ACTIVE 才跳过，并在确认之后
     摘一次 `gherkai:retired-at`；未能确认所指 revision 仍为 ACTIVE 时按映射缺失处理、新注册，且不给它打 tag。**不在 family 里
     匹配已有的 revision**（被拒方案「孤儿复用」）：中断在注册与写映射之间时，重新执行再注册一批，前一批由清理回收。
-    `pushed_at` **保留原值**：它记的是镜像推上去的时刻，重派生没碰镜像。
+    `pushed_at` **保留原值**：它记的是镜像推上去的时刻，重派生没碰镜像。`target` 是这次 deploy 的 `compose.CloudTarget`。
     """
+    prefix = target.prefix
     results: list[PushOutcome] = []
     # 全部对应关系记录只枚举一次（要翻页），各引擎的筛选共用：每个引擎只改自己那些记录，故这份快照与逐引擎重读等价。
     # 遍历的是这个引擎的全部记录，不按发行版本筛（ADR 0038「`gherkai deploy` 的 worker 镜像四步」第 4 步）。
     params = list(_iter_variant_params(aws.ssm, prefix))
     for engine in engines:
-        template_arn = _template_arn(aws, prefix=prefix, engine=engine)
+        template_arn = _template_arn(aws, target=target, engine=engine)
         # repo URI 只依赖（模板，引擎），故**每引擎至多算一次**、到第一个需要注册的 variant 才算：放进循环会让
         # 待重派生的每个 variant 多打一次模板 describe，整个引擎无事可做时连这一次也不打。
         repo_uri: str | None = None
@@ -1146,10 +1168,10 @@ def rederive_variants(*, prefix: str, engines, version: str, aws: Aws, clock, ou
                 _clear_retired_at_after_mapping(aws.ecs, mapping.revision_arn, out=out)
                 continue
             if repo_uri is None:
-                repo_uri = _repo_uri_from_template(aws.ecs, template_arn=template_arn, engine=engine)
+                repo_uri = _repo_uri_from_template(aws.ecs, template_arn=template_arn, engine=engine, target=target)
             new_arn = _register_unretired(aws.ecs, template_arn=template_arn, engine=engine,
                                           image_ref=f"{repo_uri}@{mapping.digest}", digest=mapping.digest,
-                                          variant=mapping.variant, version=version)
+                                          variant=mapping.variant, version=version, target=target)
             _write_mapping_and_retire(aws, prefix=prefix, engine=engine, variant=mapping.variant, template_arn=template_arn,
                                       revision_arn=new_arn, digest=mapping.digest, pushed_at=mapping.pushed_at,
                                       replaced=mapping.revision_arn if old_active else None, clock=clock, out=out)
@@ -1168,11 +1190,12 @@ def rederive_variants(*, prefix: str, engines, version: str, aws: Aws, clock, ou
     return results
 
 
-def _repo_uri_from_template(ecs, *, template_arn: str, engine: str) -> str:
+def _repo_uri_from_template(ecs, *, template_arn: str, engine: str, target) -> str:
     """模板 container 的镜像栏 → 本引擎的 ECR repo URI（`<registry>/<repo>`）。
 
     重派生**不推镜像、不登录**，故 registry host 只能从这里学：模板的镜像栏是 CDK 建的 `<repo-uri>:latest`
     占位（ADR 0038「模板 revision」）。`:` 只在最后一段（ECR host 无端口）才是 tag 分隔符，故按最后一个 `/` 之后找。
+    `target` 只用在取不到时说明里给出的部署命令（`deploy_command`）。
     """
     td, _ = _describe_revision(ecs, template_arn)
     wanted = names.container_name(engine)
@@ -1184,30 +1207,34 @@ def _repo_uri_from_template(ecs, *, template_arn: str, engine: str) -> str:
         head, _, last = ref.rpartition("/")
         return f"{head}/{last.split(':', 1)[0]}" if head else last.split(":", 1)[0]
     raise WorkerCommandError(
-        f"模板 revision {template_arn} 里没有名为 {wanted!r} 的 container，取不到 ECR repo——重新运行 `gherkai deploy`。")
+        f"模板 revision {template_arn} 里没有名为 {wanted!r} 的 container，取不到 ECR repo——"
+        f"重新运行 `{deploy_command(target, rest='…')}`。")
 
 
-# cdk 之后三步没有做完时的收尾句（ADR 0038「四步的失败语义」）：陈述 stack 已生效，排除原因后可以重新执行；不预告重新执行
-# 会做到哪一步、结果怎样——原因没有排除时（如模板参数被改动过）重新执行仍会在同一处结束。
-_STEPS_UNFINISHED = "stack 已生效；worker 镜像步骤未完成。排除上面的原因之后可以重新执行 `gherkai deploy`。"
+def _steps_unfinished(target) -> str:
+    """cdk 之后三步没有做完时的收尾句（ADR 0038「四步的失败语义」）：陈述 stack 已生效，排除原因后可以重新执行；不预告重新执行
+    会做到哪一步、结果怎样——原因没有排除时（如模板参数被改动过）重新执行仍会在同一处结束。重新执行的命令带这次 deploy 的定位的
+    一段（`deploy_command`）。"""
+    return f"stack 已生效；worker 镜像步骤未完成。排除上面的原因之后可以重新执行 `{deploy_command(target, rest='…')}`。"
 
 
-def run_deploy_steps(*, prefix: str, version: str, container, engines=None, region=None, profile=None,
+def run_deploy_steps(*, target, version: str, container, engines=None,
                      aws: Aws | None = None, clock=None, out=print) -> int:
     """`gherkai deploy` 的 worker 镜像第 2/3/4 步 + 清理 pass（第 1 步是 stack 资源、随 cdk 事务）。
 
     **不经 push-worker 开头的数据版本比对**：那一项比对在 deploy 里由它自己的检查承担（ADR 0037 决策 7「各入口比什么」表
     push-worker 一行与「`deploy` 入口的检查」）。
     失败 → 以退出码 1 结束且点明「stack 已生效」：cdk 已经改了账户，退出码 2（即什么都没发生）会误导。
+    `target` 是这次 deploy 的 `compose.CloudTarget`（与 cdk 用的同一个）。
     """
     from gherkai_runtime import compose
 
     if aws is None:
-        aws = _connect(region=region, profile=profile, out=out)
+        aws = _connect(region=target.region, profile=target.profile, out=out)
         if aws is None:
             # 本函数只在 cdk 成功之后执行，故按本函数契约（见 docstring）给退出码 1 并点明 stack 已生效：
             # 账户已被改动，退出码 2（即什么都没发生）会误导。
-            out(_STEPS_UNFINISHED)
+            out(_steps_unfinished(target))
             return EXIT_FAILED
     clock = clock or _utc_now
     engines = tuple(engines or names.ENGINES)
@@ -1219,17 +1246,17 @@ def run_deploy_steps(*, prefix: str, version: str, container, engines=None, regi
         probe = container.probe()
         if probe:
             out(f"{probe}\nstack 已生效，但同步基础镜像要 pull/push——deploy 的机器需要容器引擎。\n"
-                f"装好后重新运行 `gherkai deploy`（幂等收敛，不会重复注册）。")
+                f"装好后重新运行 `{deploy_command(target, rest='…')}`（幂等收敛，不会重复注册）。")
             return EXIT_FAILED
     try:
-        sync_base(prefix=prefix, engines=engines, version=version, container=container,
+        sync_base(target=target, engines=engines, version=version, container=container,
                   aws=aws, clock=clock, out=out)
-        init_default_pointer(prefix=prefix, aws=aws, out=out)
-        rederive_variants(prefix=prefix, engines=engines, version=version, aws=aws, clock=clock, out=out)
+        init_default_pointer(target=target, aws=aws, out=out)
+        rederive_variants(target=target, engines=engines, version=version, aws=aws, clock=clock, out=out)
     except Exception as exc:  # 含 AWS 侧异常：cdk 已改过账户，一律归「四步失败」这一类、不抛 traceback
-        out(f"{exc}\n{_STEPS_UNFINISHED}")
+        out(f"{exc}\n{_steps_unfinished(target)}")
         return EXIT_FAILED
-    cleanup_pass(prefix=prefix, engines=engines, ssm=aws.ssm, ecs=aws.ecs, ddb=aws.ddb, clock=clock, out=out)
+    cleanup_pass(prefix=target.prefix, engines=engines, ssm=aws.ssm, ecs=aws.ecs, ddb=aws.ddb, clock=clock, out=out)
     return EXIT_OK
 
 
@@ -1237,21 +1264,23 @@ def run_deploy_steps(*, prefix: str, version: str, container, engines=None, regi
 # list-workers
 # ---------------------------------------------------------------------------
 
-def list_workers(*, prefix: str, cli_version: str | None, engines=None, region=None, profile=None,
+def list_workers(*, target, cli_version: str | None, engines=None,
                  aws: Aws | None = None, out=print, err=None, as_json: bool = False) -> int:
     """按引擎列全部 variant（tag 即 variant 名 / digest / 推送时间 / revision）+ 默认指针 + 待清理与孤儿。
 
     列出的是每个引擎的全部对应关系记录，不按发行版本筛（ADR 0038「命令族」节 list-workers 条）；读不懂的记录不列。
     开头比云端后端接口版本（`_interface_gate`），不比命令行工具自己的协议版本（ADR 0037 决策 7「各入口比什么」）。
-    `cli_version` 为 None 时与前端取不到发行版本时交来的值同样处理（`_cli_release`）。
+    `cli_version` 为 None 时与前端取不到发行版本时交来的值同样处理（`_cli_release`）。`target` 是 provider 解析出的
+    `compose.CloudTarget`，人读输出里给出的部署命令按它带上定位的一段（`deploy_command`）。
     """
+    prefix = target.prefix
     cli_version = _cli_release(cli_version)
     engines = tuple(engines or names.ENGINES)
     err = err or (lambda *a: print(*a, file=sys.stderr))
     # diag 在建句柄**之前**定好：连不上 AWS 的诊断与数据版本比不上的说明同属诊断面，--json 下同样不能污染那个 JSON 文档
     diag = err if as_json else out  # --json 下 stdout 只留一个 JSON 文档：比不上的说明 / 读失败诊断走 stderr（ADR 0041 决策三）
     if aws is None:
-        aws = _connect(region=region, profile=profile, out=diag)
+        aws = _connect(region=target.region, profile=target.profile, out=diag)
         if aws is None:
             return EXIT_PRECONDITION
     compared = _interface_gate(prefix=prefix, cli_version=cli_version, ssm=aws.ssm, out=diag)
@@ -1280,12 +1309,13 @@ def list_workers(*, prefix: str, cli_version: str | None, engines=None, region=N
     if as_json:  # 机读形态（ADR 0041 决策三）：同一份 doc、不另拼
         out(json.dumps(doc, ensure_ascii=False, indent=2))
         return EXIT_OK
-    out(f"prefix {prefix}    版本 {version}    默认 variant {_default_variant_text(default)}")
+    out(f"prefix {prefix}    版本 {version}    默认 variant {_default_variant_text(default, target)}")
     for engine, info in doc["engines"].items():
         out(f"\n== {engine}（family {info['family']}，ECR repo {info['ecr_repo']}）==")
         variants = info["variants"]
         if not variants:
-            out("  （还没有任何 variant——`gherkai deploy` 会同步基础镜像，或 push-worker 推一个）")
+            push = deploy_command(target, "push-worker", f"<镜像> --engine {engine} --variant <名>")
+            out(f"  （还没有任何 variant——`{deploy_command(target, rest='…')}` 会同步基础镜像，或用 `{push}` 推一个）")
         else:
             rows = [[v["variant"] + (" *" if v["variant"] == default else ""), v["tag"],
                      names.short_digest(v["digest"]), _pushed_at_human(v["pushed_at"]), _short_arn(v["revision_arn"])]
@@ -1325,11 +1355,12 @@ def _pending_cleanup(aws: Aws, *, family: str, mapped: set) -> list[dict]:
     return items
 
 
-def _default_variant_text(default: str | None) -> str:
+def _default_variant_text(default: str | None, target) -> str:
     """list-workers 表头里的默认 variant。读到的值整串经 `names.validate_variant` 核（与提交时解析默认指针同一处校验）：
-    不合法的值带引号原样写出、说明不是合法的 variant 名，表里也没有以 * 标出的行（标出按名字逐字相等）。"""
+    不合法的值带引号原样写出、说明不是合法的 variant 名，表里也没有以 * 标出的行（标出按名字逐字相等）。指针缺失时请人执行的
+    部署命令带这条 list-workers 的定位的一段（`deploy_command`）。"""
     if default is None:
-        return "（未初始化——运行一次 gherkai deploy）"
+        return f"（未初始化——运行一次 {deploy_command(target, rest='…')}）"
     try:
         names.validate_variant(default)
     except ValueError:

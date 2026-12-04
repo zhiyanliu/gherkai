@@ -254,6 +254,8 @@ def cloud_device_requests(args, target, prepared: "Prepared", jobs) -> "list | i
         progress(f"注：云端后端使用部署时建立的 Device Farm 项目，{_devsel.PROJECT_ARN_FLAG}、环境变量 {_devsel.PROJECT_ARN_ENV} 与"
                   "配置文件里的 project-arn 不生效")
     path = _names.ssm_path(target.prefix, _names.DEVICE_FARM_PROJECT_KEY)
+    # 请部署方执行的部署命令带这次提交解析出的前缀与 region，不带提交者的 profile（ADR 0041 决策六「照抄的部署命令」一条）
+    redeploy = compose.deploy_command(rest="…", prefix=target.prefix, region=target.region)
     try:
         arn = compose.read_device_farm_project(prefix=target.prefix, region=target.region, profile=target.profile)
     except ImportError as e:
@@ -266,13 +268,13 @@ def cloud_device_requests(args, target, prepared: "Prepared", jobs) -> "list | i
         raise
     if arn is None:
         progress("部署未启用设备支持：这个后端部署时没有建立 Device Farm 项目（部署版本早于本功能，或部署方没有 Device Farm 权限）。"
-                  "请部署方用有 Device Farm 权限的凭证重新执行 gherkai deploy，再提交设备 scope。")
+                  f"请部署方用有 Device Farm 权限的凭证重新执行 {redeploy}，再提交设备 scope。")
         return 2
     # 读到的原值整串核，与 doctor、部署命令同一处校验（`compose.check_device_farm_project`）：不合即拒绝，不写进设备请求
     try:
         compose.check_device_farm_project(target.prefix, arn)
     except compose.DeviceFarmProjectInvalid as e:
-        progress(f"{e}\n这个参数由 gherkai deploy 写入，通常是被手工改过。请部署方重新运行 gherkai deploy，"
+        progress(f"{e}\n这个参数由 gherkai deploy 写入，通常是被手工改过。请部署方重新运行 {redeploy}，"
                   "照它给出的办法把参数改回，再提交设备 scope。")
         return 2
     return fill_device_requests(args, jobs, selections, arn)

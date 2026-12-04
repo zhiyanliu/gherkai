@@ -150,6 +150,25 @@ def test_worker_protocol_version_is_pinned_by_fixtures_and_capabilities():
     assert rs._capabilities()["schema_version"] == WORKER_PROTOCOL_VERSION
 
 
+def test_capabilities_schema_version_follows_the_protocol_constant(monkeypatch):
+    """能力自述的 schema_version 取自本 worker 核 job 行用的那个常量（lib/precheck 的 WORKER_PROTOCOL_VERSION）：只把源头的常量换成
+    哨兵值，再加载一份新的 run_scope，自述跟着变。只在现值下比相等，自述写的是常量还是字面量都一样通过；只改 run_scope 自己的绑定，
+    run_scope 另写一份同名常量时也一样通过。两种写法下常量升号之后，自述与核 job 行用的版本都会不一致。"""
+    import importlib
+
+    import gherkai_worker_novaact
+    from gherkai_worker_novaact.lib import precheck
+
+    sentinel = WORKER_PROTOCOL_VERSION + 5
+    monkeypatch.setattr(precheck, "WORKER_PROTOCOL_VERSION", sentinel)
+    # 新加载的模块只在本用例里用：结束时 sys.modules 与包上的属性都还原成原来那一份，别的用例 patch 的仍是它
+    monkeypatch.delitem(sys.modules, rs.__name__)
+    monkeypatch.setattr(gherkai_worker_novaact, "run_scope", rs)
+    fresh = importlib.import_module(rs.__name__)
+    assert fresh is not rs
+    assert fresh._capabilities()["schema_version"] == sentinel
+
+
 def test_device_job_rejected_by_nova_with_product_message():
     msg = precheck_target({"target": {"device": "ios", "uiKind": "app", "app": {"alias": "shop"}}, "timeoutS": 1500}, rs.WORKER_TARGETS)
     assert msg == "这个 worker 不支持在 iOS 应用上执行测试（它支持：桌面网页）。请改用支持该目标的引擎。"

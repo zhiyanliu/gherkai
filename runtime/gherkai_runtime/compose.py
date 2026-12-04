@@ -1386,6 +1386,33 @@ def copyable_option(name: str, value: object) -> str:
     return f"{name}={quoted}" if text.startswith("-") else f"{name} {quoted}"
 
 
+def backend_locator(*, prefix: str, region: str | None, profile: str | None = None) -> list[str]:
+    """照抄的命令里定位一套云端后端的一段：`--prefix P --region R`，再给 profile 时带 `--profile NAME`（ADR 0041 决策六「照抄的云端
+    命令」与「照抄的部署命令」两条）。P 与 R 是给出这句说明的那条命令解析之后的值；region 解析不出时没有可带的值，不带。带哪个
+    profile 由调用方按这两条的判断给出（云端 gherkai 命令与部署命令给 `CloudTarget.echoed_profile`，运行侧给出的部署命令不带），这里
+    不另做判断。每一项经 `copyable_option` 拼出。云端 gherkai 命令的定位段（命令行入口的 `_cloud_locator`）与照抄的部署命令
+    （`deploy_command`）都经这里，拼法只有一处。"""
+    parts = [copyable_option("--prefix", prefix)]
+    if region is not None:
+        parts.append(copyable_option("--region", region))
+    if profile is not None:
+        parts.append(copyable_option("--profile", profile))
+    return parts
+
+
+def deploy_command(verb: str | None = None, rest: str | None = None, *, prefix: str, region: str | None,
+                   profile: str | None = None) -> str:
+    """说明里给出的 `gherkai deploy` 一族命令（ADR 0041 决策六「照抄的部署命令」一条）：`gherkai deploy [verb] --prefix P --region R
+    [--profile NAME] [rest]`，定位的一段紧跟在子命令之后、经 `backend_locator` 拼出。`verb` 是 `push-worker` / `list-workers`，给
+    None 即 `deploy` 本身；`rest` 是其余部分的原文，要由读者填的部分写占位（`<镜像>`、`<名>`），`deploy` 本身的其余选项写省略号，
+    这里不再转义（占位与省略号不是值）。部署命令不读项目配置文件，命令里不带前缀时落到环境变量或内建缺省所指的另一套后端，所以
+    运行侧请部署方去做的与部署命令自己给出的都经这里。"""
+    parts = ["gherkai", "deploy", *([verb] if verb else []), *backend_locator(prefix=prefix, region=region, profile=profile)]
+    if rest:
+        parts.append(rest)
+    return " ".join(parts)
+
+
 def local_locator(report_dir) -> list[str]:
     """照抄的本机 gherkai 命令里定位后端的一段：`--backend local --report-dir DIR`，DIR 是调用方传的解析之后的绝对路径（ADR 0041
     决策六「照抄的本机命令」一条）。命令里不带后端时，后端由执行照抄命令时读到的
@@ -1588,21 +1615,37 @@ def build_cloud_stores(*, table: str, bucket: str, prefix: str = "",
 
 
 class RunListIndexUnavailable(RuntimeError):
-    """runs 表上列举 run 用的索引缺失或还不能查询（ADR 0041 决策七「索引就绪判据」）：消息是给使用方的整句，调用方原样打印并以退出码 2 结束。"""
+    """runs 表上列举 run 用的索引缺失或还不能查询（ADR 0041 决策七「索引就绪判据」）。带的是事实：索引的状态（缺失为 None）、表名与
+    索引名。给使用方的整句由 `message` 按给出说明的那条命令解析出的前缀与 region 拼出，调用方打印它并以退出码 2 结束；句里请部署方
+    执行的部署命令带定位的一段（ADR 0041 决策六「照抄的部署命令」），所以整句不在抛出的地方拼：就绪检查手里没有前缀。异常自身的
+    文本只陈述事实，供日志与断言用。"""
+
+    def __init__(self, *, status: str | None, table: str, index: str) -> None:
+        self.status = status
+        self.table = table
+        self.index = index
+        super().__init__(f"runs 表 {table} 的索引 {index} 不能查询（{'不存在' if status is None else f'状态 {status}'}）")
+
+    def message(self, *, prefix: str, region: str | None) -> str:
+        """给使用方的整句（产品语言）：发生了什么、怎么办。`prefix` 与 `region` 是给出说明的那条命令解析出的值。"""
+        template = _RUN_LIST_INDEX_NOT_READY.get(self.status, _RUN_LIST_INDEX_OTHER)
+        return template.format(table=self.table, index=self.index, status=self.status,
+                               deploy=deploy_command(rest="…", prefix=prefix, region=region))
 
 
-# 索引状态 → 给使用方的整句（产品语言）。ACTIVE 与 UPDATING 放行、不在表里：UPDATING 只表示索引设置在变更，拦下它会让
-# 一次与清单无关的变更挡住清单；那期间查询若失败，按读不到这个后端处理（ADR 0041 决策七）。
+# 索引状态 → 给使用方的整句的模板（`RunListIndexUnavailable.message` 填入表名、索引名与请部署方执行的部署命令）。ACTIVE 与 UPDATING
+# 放行、不在表里：UPDATING 只表示索引设置在变更，拦下它会让一次与清单无关的变更挡住清单；那期间查询若失败，按读不到这个后端处理
+# （ADR 0041 决策七）。
 _RUN_LIST_INDEX_NOT_READY = {
-    None: ("云端后端还没有 run 清单索引，不能列出 run。请部署方用当前版本重新执行 gherkai deploy。"
+    None: ("云端后端还没有 run 清单索引，不能列出 run。请部署方用当前版本重新执行 {deploy}。"
            "（表 {table}，索引 {index}）"),
     "CREATING": ("云端后端的 run 清单索引还在建立，暂时不能列出 run。请稍后重试；长时间仍是这样时，"
                  "请部署方检查索引的建立进度。（表 {table}，索引 {index}）"),
-    "DELETING": ("云端后端的 run 清单索引正在被删除，不能列出 run。请部署方用当前版本重新执行 gherkai deploy。"
+    "DELETING": ("云端后端的 run 清单索引正在被删除，不能列出 run。请部署方用当前版本重新执行 {deploy}。"
                  "（表 {table}，索引 {index}）"),
 }
 _RUN_LIST_INDEX_OTHER = ("云端后端的 run 清单索引当前不能查询（状态 {status}）。请稍后重试；若重试后仍无法查询，"
-                         "请部署方用当前版本重新执行 gherkai deploy。（表 {table}，索引 {index}）")
+                         "请部署方用当前版本重新执行 {deploy}。（表 {table}，索引 {index}）")
 
 
 def check_run_list_index(ddb_table) -> None:
@@ -1622,8 +1665,7 @@ def check_run_list_index(ddb_table) -> None:
                    if g.get("IndexName") == index), None)
     if status in ("ACTIVE", "UPDATING"):
         return
-    template = _RUN_LIST_INDEX_NOT_READY.get(status, _RUN_LIST_INDEX_OTHER)
-    raise RunListIndexUnavailable(template.format(table=ddb_table.name, index=index, status=status))
+    raise RunListIndexUnavailable(status=status, table=ddb_table.name, index=index)
 
 
 # ---- 探测一项后端资源失败时给使用方的说法（ADR 0033 preflight 节「探测得到别的错误」与「不存在」两条）：资源不存在与读不到（拒绝
@@ -2037,11 +2079,13 @@ def read_worker_default(*, prefix: str, region=None, profile=None, ssm=None) -> 
     return _ssm_get(ssm, _names.ssm_path(prefix, _names.WORKER_DEFAULT_KEY))
 
 
-def _no_default_pointer_error(prefix: str) -> WorkerVariantError:
+def _no_default_pointer_error(prefix: str, region: str | None) -> WorkerVariantError:
+    """默认指针缺失时的说明。请部署方执行的 `gherkai deploy` 带这次解析出的前缀与 region（`deploy_command`），不带提交者的
+    profile（ADR 0041 决策六「照抄的部署命令」一条）。"""
     return WorkerVariantError(
         f"后端没有 worker 默认 variant 指针（SSM {_names.ssm_path(prefix, _names.WORKER_DEFAULT_KEY)}）——"
-        f"这个部署还没走过 worker 镜像交付的初始化。请部署方运行一次 `gherkai deploy`（会把基础镜像同步成 "
-        f"`base` 并把默认指针初始化为它），或提交时用 `--worker-variant <名>` 显式指定。"
+        f"这个部署还没走过 worker 镜像交付的初始化。请部署方运行一次 `{deploy_command(rest='…', prefix=prefix, region=region)}`"
+        f"（会把基础镜像同步成 `base` 并把默认指针初始化为它），或提交时用 `--worker-variant <名>` 显式指定。"
     )
 
 
@@ -2072,14 +2116,16 @@ def _read_worker_variant_record(ssm, *, prefix: str, engine: str, variant: str) 
     return rec
 
 
-def _variant_miss_message(*, prefix: str, engine: str, variant: str) -> str:
+def _variant_miss_message(*, prefix: str, region: str | None, engine: str, variant: str) -> str:
     """存在性一项任一环缺失时的整句说明（ADR 0038「运行时与 preflight」节存在性一项；写法见 ADR 0037 决策 7「说明的要点」表
-    「提交：变体缺失」一行）：几种缺失是同一句，点名这条记录的参数路径，给出推送与改用另一个已推送的变体两条出路。
+    「提交：变体缺失」一行）：几种缺失是同一句，点名这条记录的参数路径，给出推送与改用另一个已推送的变体两条出路。推送的命令带这次
+    解析出的前缀与 region（`deploy_command`，ADR 0041 决策六「照抄的部署命令」一条），与参数路径里的前缀同一个。
 
     不点名 `base`（没有读它的记录），不按发行版本分叉，不是数据版本不合、末尾不加固定话。"""
     path = _names.ssm_path(prefix, _names.worker_variant_key(engine, variant))
     return (f"没有读到变体 {variant} 在 {engine} 上的有效登记（{path}）。"
-            f"请部署方用 gherkai deploy push-worker 推送这个变体，或改用另一个已推送的变体提交。")
+            f"请部署方用 {deploy_command('push-worker', prefix=prefix, region=region)} 推送这个变体，"
+            f"或改用另一个已推送的变体提交。")
 
 
 def resolve_worker_variant(
@@ -2110,14 +2156,15 @@ def resolve_worker_variant(
     `RepositoryNotFoundException`。权限不足、限流、网络等其余 botocore 异常原样抛，由入口前端按「凭证 / region / 权限」
     诊断——翻成 miss 会把缺只读权限（ADR 0038 提交者的 `ecr:DescribeImages` / `ecs:DescribeTaskDefinition` /
     `ecs:ListTaskDefinitions`）的提交者引去重推镜像、原地绕圈。
-    句柄可注入（测试/复用同一 session）；未注入则惰性建。
+    句柄可注入（测试/复用同一 session）；未注入则惰性建。`prefix` 与 `region` 是调用方解析之后的值，缺失时说明里请部署方执行的
+    部署命令带的也是它们。
     """
     if variant is None:
         if ssm is None:
             ssm = _make_ssm_client(region=region, profile=profile)
         variant = read_worker_default(prefix=prefix, ssm=ssm)
         if variant is None:
-            raise _no_default_pointer_error(prefix)
+            raise _no_default_pointer_error(prefix, region)
     _names.validate_variant(variant)  # 非法 variant 名在此抛 ValueError（与推送方同一处校验）
     if ssm is None:
         ssm = _make_ssm_client(region=region, profile=profile)
@@ -2127,7 +2174,7 @@ def resolve_worker_variant(
         ecr = _make_ecr_client(region=region, profile=profile)
 
     def _miss(engine: str) -> WorkerVariantError:
-        return WorkerVariantError(_variant_miss_message(prefix=prefix, engine=engine, variant=variant),
+        return WorkerVariantError(_variant_miss_message(prefix=prefix, region=region, engine=engine, variant=variant),
                                   engine=engine, variant=variant)
 
     out: dict[str, WorkerResolution] = {}

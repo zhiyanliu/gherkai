@@ -1641,7 +1641,7 @@ def test_build_cloud_stores_with_listing_checks_the_index_before_injecting_its_n
     assert seen["run_store"][1]["list_index_name"] == names.RUNS_STATUS_GROUP_GSI
 
     def not_ready(table):
-        raise compose.RunListIndexUnavailable("还在建立")
+        raise compose.RunListIndexUnavailable(status="CREATING", table="prod-runs", index=names.RUNS_STATUS_GROUP_GSI)
 
     monkeypatch.setattr(compose, "check_run_list_index", not_ready)
     seen.clear()
@@ -1929,9 +1929,28 @@ def test_check_run_list_index_lets_active_and_updating_through(status, ok):
 ], ids=["no-index-list", "only-other-index-active"])
 def test_check_run_list_index_reports_missing_index_even_when_another_index_is_active(table_desc):
     """状态分组索引不在表上时一律按缺失报告，表上另有 ACTIVE 的索引也不能顶替它放行。"""
-    with pytest.raises(compose.RunListIndexUnavailable, match="还没有 run 清单索引") as exc:
+    with pytest.raises(compose.RunListIndexUnavailable) as exc:
         compose.check_run_list_index(_describe_only_table(table_desc))
+    assert (exc.value.status, exc.value.index) == (None, names.RUNS_STATUS_GROUP_GSI)
     assert names.RUNS_STATUS_GROUP_GSI in str(exc.value)
+
+
+@pytest.mark.parametrize("status, starts, redeploy", [
+    (None, "云端后端还没有 run 清单索引，不能列出 run。", True),
+    ("CREATING", "云端后端的 run 清单索引还在建立，暂时不能列出 run。", False),
+    ("DELETING", "云端后端的 run 清单索引正在被删除，不能列出 run。", True),
+    ("BACKFILLING", "云端后端的 run 清单索引当前不能查询（状态 BACKFILLING）。", True),
+], ids=["missing", "creating", "deleting", "other"])
+def test_run_list_index_message_names_the_table_and_the_deploy_command_for_this_backend(status, starts, redeploy):
+    """索引缺失或不能查询时给使用方的整句：说明发生了什么，点名表与索引；请部署方重新部署的三种状态里，给出的部署命令带给出说明的
+    那条命令解析出的前缀与 region（ADR 0041 决策六「照抄的部署命令」），值里有空格时加引号；索引还在建立的不请人重新部署。异常自身的
+    文本只陈述事实，不带出路。"""
+    error = compose.RunListIndexUnavailable(status=status, table="my stage-runs", index=names.RUNS_STATUS_GROUP_GSI)
+    said = error.message(prefix="my stage-", region="eu-west-1")
+    assert said.startswith(starts) and said.endswith(f"（表 my stage-runs，索引 {names.RUNS_STATUS_GROUP_GSI}）")
+    command = "gherkai deploy --prefix 'my stage-' --region eu-west-1 …"
+    assert (f"请部署方用当前版本重新执行 {command}。" in said) is redeploy
+    assert ("gherkai deploy" in said) is redeploy and "gherkai deploy" not in str(error)
 
 
 @pytest.mark.parametrize("report_dir, reserved", [

@@ -1781,7 +1781,7 @@ def test_variant_missing_exits_2_with_the_errors_message(tmp_path, monkeypatch, 
     from gherkai_runtime.compose import WorkerVariantError
 
     said = ("没有读到变体 login 在 novaact 上的有效登记（/gherkai-backend/worker-variant/novaact/login）。"
-            "请部署方用 gherkai deploy push-worker 推送这个变体，或改用另一个已推送的变体提交。")
+            "请部署方用 gherkai deploy push-worker --prefix gherkai- --region us-east-1 推送这个变体，或改用另一个已推送的变体提交。")
     record: list = []
     _patch_cloud_handles(monkeypatch, record)
     asked: list = []
@@ -1810,15 +1810,18 @@ def test_variant_resolution_read_failure_exits_2(tmp_path, monkeypatch, capsys):
     from botocore.exceptions import ClientError
 
     record: list = []
-    _patch_cloud_handles(monkeypatch, record, variant_err=ClientError(
-        {"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "GetParameter"))
+    denied = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "GetParameter")
+    _patch_cloud_handles(monkeypatch, record, variant_err=denied)
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
                  "--region", "us-east-1", "--prefix", "stage-"])
     assert rc == 2
-    err = capsys.readouterr().err
-    assert "/stage-backend/worker-" in err
-    # 点名命令与不点名命令的推送出路都不给；现在这一出口的整段输出里既没有命令名，也没有「推送」二字
-    assert "有效登记" not in err and "push-worker" not in err and "推送" not in err
+    err = capsys.readouterr().err.splitlines()
+    assert err[0].startswith("plan: ")
+    # plan 计数行之后恰好一行：是闸的读失败那一句（点名读的是哪族参数），不是变体缺失的说明；句末就是原错误，其后不接任何写法的
+    # 出路（推送、重推、改用别的变体都不给），也没有另一行。只比关键词照不出换了说法的出路；中间的措辞不在此核
+    [line] = err[1:]
+    assert line.startswith("--backend cloud 解析 worker 镜像 variant 失败（读 SSM /stage-backend/worker-*"), line
+    assert line.endswith(f"：{denied}"), line
 
 
 # ---- 次序：数据版本 → 资源 preflight → variant（ADR 0038）----
@@ -1885,12 +1888,19 @@ def test_worker_variant_invalid_name_exits_2_before_any_cloud_call(tmp_path, mon
     真零副作用——连读戳都没发生。校验点是 names.validate_variant（ADR 0038「概念模型」节的 variant 名校验）。"""
     record: list = []
     _, made, preflight_calls = _patch_cloud_handles(monkeypatch, record)
+    planned: list = []   # 读 feature 并 plan 的入口每被调一次记一条：入口校验排在它之前，名字不合时它一次也不发生
+    load_and_plan = m._load_and_plan
+    monkeypatch.setattr(m, "_load_and_plan", lambda args: planned.append(args) or load_and_plan(args))
     for bad in ("有中文", "-leading-dash", "bad name", ".dotfirst", "latest", "v" * 129):
         # `=` 形式给值：`-` 开头的值用空格分隔会被 argparse 当成另一个 flag（与本校验无关的前端侧现实）
         rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
                      "--region", "us-east-1", f"--worker-variant={bad}"])
         assert rc == 2, bad
-        assert "--worker-variant 无效" in capsys.readouterr().err
+        assert planned == [], bad
+        with pytest.raises(ValueError) as said:
+            _names.validate_variant(bad)
+        # 整份 stderr 就是这一句：冒号之后是校验给的那一句（保留名，或字符集、长度不合），此外没有别的输出
+        assert capsys.readouterr().err == f"--worker-variant 无效：{said.value}\n", bad
     assert record == [] and preflight_calls == [] and made["variant"] == []
 
 

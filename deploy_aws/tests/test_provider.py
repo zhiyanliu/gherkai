@@ -378,11 +378,25 @@ def test_list_and_delete_worker_bind_their_verbs():
 
 
 def test_delete_worker_is_a_documented_placeholder(capsys):
-    """留口子：以退出码 2 结束并说清「押后的是回收策略」，而不是让人只看到 argparse 的 invalid choice。"""
+    """留口子：以退出码 2 结束并说清「押后的是回收策略」，而不是让人只看到 argparse 的 invalid choice。帮助里的说明就是执行时
+    先输出的两句。出路里照抄的命令落在哪一套后端由 test_copyable_deploy_commands 核。"""
     rc = Provider().delete_worker(_parse("delete-worker"))
     assert rc == EXIT_PRECONDITION
     err = capsys.readouterr().err
-    assert "尚未提供" in err and "list-workers" in err
+    assert err.startswith(provider_cli.DELETE_WORKER_PLACEHOLDER + "\n") and "list-workers" in err
+    parser = argparse.ArgumentParser(prog="gherkai deploy")
+    Provider().add_arguments(parser)
+    [subs] = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+    assert subs.choices["delete-worker"].description == provider_cli.DELETE_WORKER_PLACEHOLDER
+
+
+def test_delete_worker_says_it_is_not_provided_even_when_the_profile_does_not_exist(capsys):
+    """本机 AWS 配置有错（profile 不存在、又没有给 region）时，「尚未提供」两句照样先输出，出路换成解析目标失败的那一句，退出码仍是 2。"""
+    rc = Provider().delete_worker(_parse("delete-worker", "--profile", "definitely-not-a-profile"))
+    assert rc == EXIT_PRECONDITION
+    err = capsys.readouterr().err
+    assert err.startswith(provider_cli.DELETE_WORKER_PLACEHOLDER + "\n连不上 AWS："), err
+    assert "list-workers" not in err and "Traceback" not in err
 
 
 def test_worker_verb_texts_do_not_tie_variants_to_a_release_version():
@@ -397,6 +411,7 @@ def test_worker_verb_texts_do_not_tie_variants_to_a_release_version():
         "list-workers 的帮助": next(a.help for a in subs._choices_actions if a.dest == "list-workers"),
         "list-workers 的说明": subs.choices["list-workers"].description,
         "delete-worker 的占位说明": provider_cli.DELETE_WORKER_PLACEHOLDER,
+        "delete-worker 执行时的出路": provider_cli.DELETE_WORKER_OUTLET,
     }
     for where, text in texts.items():
         for old in ("CLI 版本", "当前版本", "旧版本"):
@@ -743,10 +758,12 @@ def test_guard_first_deploy_proceeds(monkeypatch):
 def test_guard_unrecorded_blocks_and_points_at_diff(monkeypatch, capsys):
     # ② 参数缺失 + stack 已存在即本机制之前部署的环境（最危险的那一次）→ 以退出码 2 结束，指路 --diff
     _stub_backend(monkeypatch, stack_exists=True, stored=None)
-    rc = _guard(_parse("--vpc", "default", "--region", "us-east-1"))
+    rc = _guard(_parse("--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-"))
     assert rc == EXIT_PRECONDITION
     err = capsys.readouterr().err
-    assert "--diff" in err and "--allow-vpc-change" in err
+    # 核对变更集的命令带这次部署的定位的一段（ADR 0041 决策六「照抄的部署命令」一条）
+    assert "先 `gherkai deploy --prefix vfy- --region us-east-1 --diff …`（带同一组 flag）核对变更集" in err
+    assert "--allow-vpc-change" in err
 
 
 def test_guard_unrecorded_allowed_once(monkeypatch, capsys):
@@ -944,12 +961,14 @@ def test_deploy_runs_the_worker_image_steps_after_a_successful_cdk(cdk, monkeypa
     assert len(cdk.worker_steps) == 1
 
 
-def test_deploy_skips_the_worker_image_steps_when_cdk_fails(cdk, monkeypatch):
-    """cdk 失败 → 不碰镜像（stack 没生效，推上去的 revision 会指着不存在的模板）。退出码透传 cdk 自己的。"""
+def test_deploy_skips_the_worker_image_steps_when_cdk_fails(cdk, monkeypatch, capsys):
+    """cdk 失败 → 不碰镜像（stack 没生效，推上去的 revision 会指着不存在的模板）。退出码透传 cdk 自己的。提示里 bootstrap 的命令带
+    这次部署的定位的一段（ADR 0041 决策六「照抄的部署命令」一条）：profile 取自选项时一并带上。"""
     cdk.returncode = 7
     _stub_backend(monkeypatch, stack_exists=False, stored=None)
-    assert Provider().deploy(_parse("--vpc", "default", "--region", "us-east-1")) == 7
+    assert Provider().deploy(_parse("--vpc", "default", "--region", "eu-west-1", "--prefix", "vfy-", "--profile", "ops")) == 7
     assert cdk.worker_steps == []
+    assert "先运行 `gherkai deploy --prefix vfy- --region eu-west-1 --profile ops --bootstrap`。" in capsys.readouterr().err
 
 
 def test_deploy_rejects_an_unimplemented_container_engine_before_touching_the_account(monkeypatch, capsys):
@@ -1103,7 +1122,8 @@ def test_deploy_without_permission_after_the_recorded_project_vanished_skips_dev
     err = capsys.readouterr().err
     assert err.count("已不存在") == 1  # 同一事实只说一遍：前一条警告已说明项目没了，无权限那条只说授权撤了、怎么恢复
     assert STORED_ARN in err and "未启用设备支持" in err and "保持不变" not in err
-    assert "devicefarm:ListProjects" in err and "devicefarm:CreateProject" in err and "gherkai deploy" in err
+    assert "devicefarm:ListProjects" in err and "devicefarm:CreateProject" in err
+    assert "再重新运行 `gherkai deploy --prefix vfy- --region us-east-1 …`。" in err   # 带这次部署的定位的一段
     assert _context_pairs(_argv(cdk))["device_farm_project"] == PENDING
     assert len(cdk.worker_steps) == 1  # 降级不影响 cdk 之后的镜像步骤
 
@@ -1116,6 +1136,7 @@ def test_deploy_without_permission_and_without_record_skips_device_support_and_w
     err = capsys.readouterr().err
     assert "警告" in err and "不启用设备支持" in err
     assert "devicefarm:ListProjects" in err and "devicefarm:CreateProject" in err  # 怎么办：要补的权限点名
+    assert "再重新运行 `gherkai deploy --prefix vfy- --region us-east-1 …`。" in err   # 带这次部署的定位的一段
     assert _context_pairs(_argv(cdk))["device_farm_project"] == PENDING
 
 
@@ -1132,7 +1153,8 @@ def test_deploy_other_device_farm_errors_exit_1_without_guessing(cdk, df, monkey
     df.resolve_error = error
     assert _deploy() == EXIT_FAILED
     err = capsys.readouterr().err
-    assert "vfy-devices" in err and "gherkai deploy" in err and "Traceback" not in err
+    assert "vfy-devices" in err and "Traceback" not in err
+    assert "稍后重新运行 `gherkai deploy --prefix vfy- --region us-east-1 …` 即可" in err   # 带这次部署的定位的一段
     assert cdk.calls == [] and cdk.worker_steps == []
 
 
@@ -1182,6 +1204,20 @@ def test_malformed_project_record_is_judged_by_the_check_shared_with_submit_and_
     with pytest.raises(compose.DeviceFarmProjectInvalid) as fact:
         compose.check_device_farm_project("vfy-", value)
     assert f"{fact.value}\n这个参数由 `gherkai deploy` 写入" in err and "list-projects" in err
+    assert cdk.calls == [] and df.resolves == []
+
+
+def test_malformed_project_record_broken_output_is_verbatim(cdk, df, monkeypatch, capsys):
+    """原值为 `broken` 时 deploy 的整段输出逐字不变：事实句、请查回的项目名（按这次部署的前缀）、查项目的命令与末句各一行。"""
+    _stub_backend(monkeypatch, stack_exists=True, stored="default")
+    df.stored = "broken"
+    assert _deploy() == EXIT_PRECONDITION
+    assert capsys.readouterr().err == (
+        "后端记录的 Device Farm 项目 ARN 不合法（SSM 参数 /vfy-backend/device-farm-project）：Device Farm 项目 ARN 形态不对："
+        "须形如 arn:aws:devicefarm:us-west-2:<12 位账号>:project:<项目 id>，现在是 'broken'\n"
+        "这个参数由 `gherkai deploy` 写入，通常是被手工改过。请查到名为 vfy-devices 的项目 ARN：\n"
+        "  aws devicefarm list-projects --region us-west-2\n"
+        "把参数改回这个值后重新执行原命令；本次没有改动后端。\n")
     assert cdk.calls == [] and df.resolves == []
 
 
@@ -1693,10 +1729,12 @@ def test_deploy_warns_about_missing_container_engine_only_for_pure_release_versi
     _stub_backend(monkeypatch, stack_exists=False, stored=None)
     monkeypatch.setattr(Provider, "_container_engine", staticmethod(lambda args: _AbsentEngine()))
 
-    args = _parse("--vpc", "default", "--region", "us-east-1")
+    args = _parse("--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-")
     args.version = "1.4.0"
     assert Provider().deploy(args) == 0
-    assert "docker 未安装" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    # 重新运行的命令带这次部署的定位的一段（ADR 0041 决策六「照抄的部署命令」一条）
+    assert "docker 未安装" in err and "装好容器引擎后重新运行 `gherkai deploy --prefix vfy- --region us-east-1 …` 幂等收敛" in err
 
     args = _parse("--vpc", "default", "--region", "us-east-1")
     args.version = "1.4.0.dev3+g0123abc"
