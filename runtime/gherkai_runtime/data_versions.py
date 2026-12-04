@@ -7,8 +7,9 @@
 
 拿后端的值比的各入口都经这里（同一决策「各入口比什么」首段）：`read_backend_data_versions` 读参数、分出三种读数与读取失败（「后端的
 三个值怎样读」），`compare_data_versions` 逐对比较、给出结构化的不合项，判断只看不合项；说明由下面几个函数另拼，只描述读到的与比出的，
-不按方向说该升哪一边、不拼命令（总则 4）。版本戳在有一项比不上时、以及要显示后端发行版本时（doctor）另读一次
-（`read_backend_release`，「版本戳另读」），结论与退出码不随它的读数变。
+不按方向说该升哪一边、不拼命令（总则 4）。版本戳在有一项比不上时、以及要显示后端发行版本时（doctor、deploy 的数据版本表）另读一次
+（`read_backend_release`，「版本戳另读」），结论与退出码不随它的读数变。deploy 的数据版本表（`deploy_report`）与 cdk 之后比不上时
+的一句（`deploy_after_cdk_message`）同样在这里拼；数未结束的 run 与默认不继续的结尾是部署命令自己的事，在 provider 里接上。
 
 两个读函数在调用时才取 compose 的 SSM 句柄钩子与错误分类：stack 合成时只要本方的三个值，不必为此装入 compose。
 """
@@ -66,11 +67,13 @@ class DataVersionsReadError(Exception):
     """读数据版本参数本身失败（凭证、权限、网络一类）：既不当作比不上，也不当作比得上，调用方以退出码 2 结束、把这一句交给使用者。
 
     处理办法一并点名前缀：凭证的 `ssm:GetParameter` 只授在部署的那个前缀之下时（ADR 0033「编排进程角色」），前缀写错可能也落在这里，
-    而不是参数不存在。"""
+    而不是参数不存在。`fact` 是不带处理办法的那半句：`deploy` 在 cdk 之后读取失败时，接的是部署四步共用的收尾句（ADR 0038「四步的
+    失败语义」），不接这里的处理办法。"""
 
     def __init__(self, *, path: str, region: str | None, error: BaseException) -> None:
         where = f"在区域 {region} " if region else "没有指定区域，"
-        super().__init__(f"{where}读取 {path}（这个后端记下的数据版本）失败：{error}。请核对前缀、凭证、权限与区域后重新执行。")
+        self.fact = f"{where}读取 {path}（这个后端记下的数据版本）失败：{error}。"
+        super().__init__(f"{self.fact}请核对前缀、凭证、权限与区域后重新执行。")
         self.path, self.region, self.error = path, region, error
 
 
@@ -315,3 +318,65 @@ def doctor_detail(comparison: DataVersionsComparison, *, cli_version: str | None
                      for field in names.DATA_VERSIONS_FIELDS)
     return (f"{lead}。{pairs}（{_release_clause(release, data_versions_found=backend.found)}；"
             f"本机 {gherkai_release(cli_version)}）")
+
+
+# ============================================================================
+# deploy 的数据版本表与 cdk 之后比不上时的一句（ADR 0037 决策 7「`deploy` 入口的检查」）。两处的 stack 都已在，后端一侧的版本戳不存在
+# 时写「后端没有记下发行版本」，不用「读不到数据版本」那一行里不预设部署过后端的写法。`cli_version` 是这次部署的发行版本，取不到时
+# 为 None（写「未知」）。
+# ============================================================================
+
+# 数据版本表里后端一侧没有值时的两种写法（参数不存在、读到了而读不懂），与 doctor 一行里的「后端未记下」「后端读不懂」同义
+_TABLE_NOT_RECORDED = "未记下"
+_TABLE_UNREADABLE = "读不懂"
+
+
+def _backend_cell(backend: BackendDataVersions, field: str) -> str:
+    if not backend.found:
+        return _TABLE_NOT_RECORDED
+    if backend.values is None:
+        return _TABLE_UNREADABLE
+    return str(backend.values[field])
+
+
+def deploy_report(comparison: DataVersionsComparison, *, cli_version: str | None, release: BackendRelease) -> str:
+    """deploy 入口的检查（与 `deploy --diff`）在有不同时输出的开头：一句表头（两边的发行版本），三行表格（每个号在后端的值与本次的
+    值，相同的号也列），后端没有记下或读不懂时另一句（读不懂的那一句带原值的前一段）。之后的事实句与结尾由调用方接上。只陈述读到的
+    值与本次的值，不加固定话：这里是命令照常往下的信息（总则 4）。表头只在后端读得出值时说两边的不同；没有记下或读不懂时只作表的
+    标题，不说后端记下了数据版本，由表后那一句陈述后端的情形。三个号都相同时调用是调用方的缺陷，抛 ValueError。"""
+    from gherkai_runtime.textui import render_table
+
+    if not comparison.mismatches:
+        raise ValueError("数据版本都相同，deploy 不输出数据版本表")
+    backend = comparison.backend
+    lead = "后端记下的数据版本与本次的不同" if backend.values is not None else "后端与本次的数据版本"
+    lines = [f"{lead}（{_release_clause(release)}，本次是 {gherkai_release(cli_version)}）：",
+             render_table(("数据版本", "后端", "本次"),
+                          [(DATA_VERSION_LABELS[f], _backend_cell(backend, f), str(comparison.local[f]))
+                           for f in names.DATA_VERSIONS_FIELDS])]
+    if not backend.found:
+        lines.append("这个后端没有记下数据版本。")
+    elif backend.values is None:
+        lines.append(f"这个后端记下的数据版本读不懂：{backend.excerpt}")
+    return "\n".join(lines)
+
+
+def deploy_after_cdk_message(comparison: DataVersionsComparison, *, cli_version: str | None,
+                             release: BackendRelease) -> str:
+    """deploy 在 cdk 之后的三步开头重读数据版本、与本次的值比不上时的一句（「说明的要点」表「`deploy` 在 cdk 之后比不上」一行）：
+    stack 已生效，逐个列出比不上的号在后端与本次的值，括号里是两边的发行版本，再说后三步都没有做，末尾加固定话。不给重新执行
+    `gherkai deploy` 的提示：比不上的常见原因是另一位部署方刚部署了别的版本，提示重新执行会引导覆盖对方的部署（ADR 0038「四步的
+    失败语义」）。三个号都相同时调用是调用方的缺陷，抛 ValueError。"""
+    if not comparison.mismatches:
+        raise ValueError("数据版本都相同，没有要说明的不合")
+    backend = comparison.backend
+    if not backend.found:
+        lead = f"在区域 {backend.region} 的 {backend.path} 读不到后端现在记下的数据版本"
+    elif backend.values is None:
+        lead = f"后端现在记下的数据版本读不懂（{backend.path} 的内容：{backend.excerpt}）"
+    else:
+        lead = "后端现在记下的数据版本与本次部署的不同"
+    pairs = "；".join(f"{DATA_VERSION_LABELS[m.field]} {_backend_side(backend, m.field)} · 本次 {m.local}"
+                      for m in comparison.mismatches)
+    return (f"本次部署的 stack 已生效，{lead}：{pairs}（{_release_clause(release)}，本次是 {gherkai_release(cli_version)}）。"
+            f"本次没有同步基础镜像、没有初始化默认指针、没有重派生既有变体。{DATA_VERSIONS_MUST_MATCH}")

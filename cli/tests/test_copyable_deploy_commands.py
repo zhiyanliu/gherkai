@@ -194,6 +194,9 @@ def _deploy_side_sentences(target) -> list[str]:
             workers._repo_uri_from_template(aws.ecs, template_arn=arn, engine="novaact", target=target)
         sentences.append(str(no_repo.value))
         sentences.append(workers._steps_unfinished(target))
+        # cdk 成功之后数据版本参数就是本次的值：部署四步开头的重读比得上，才走到容器引擎探活那一句；list-workers 开头比接口版本也读它
+        aws.ssm.put_parameter(Name=names.ssm_path(target.prefix, names.DATA_VERSIONS_KEY),
+                              Value=json.dumps(dv.local_data_versions()), Type="String")
         lines: list[str] = []
         assert workers.run_deploy_steps(target=target, version="1.5.0", container=_NoContainerYet(probe="docker 不可用"),
                                         aws=aws, out=lines.append) == workers.EXIT_FAILED
@@ -201,8 +204,6 @@ def _deploy_side_sentences(target) -> list[str]:
             workers.sync_base(target=target, engines=("novaact",), version="1.5.0",
                               container=_NoContainerYet(pull_error="manifest unknown"), aws=aws, clock=None, out=lines.append)
         sentences.append(str(pull.value))
-        aws.ssm.put_parameter(Name=names.ssm_path(target.prefix, names.DATA_VERSIONS_KEY),
-                              Value=json.dumps(dv.local_data_versions()), Type="String")
         assert workers.list_workers(target=target, cli_version="1.5.0", aws=aws, out=lines.append) == workers.EXIT_OK
         sentences += lines
     return sentences

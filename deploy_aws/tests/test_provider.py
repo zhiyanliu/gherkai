@@ -1,10 +1,12 @@
-"""`Provider` 测试（ADR 0037 决策 6）：flag 面、context 拼装（含闭集护栏）、生成的 cdk.json、cdk 调用、VPC 取值三态，
+"""`Provider` 测试（ADR 0037 决策 6）：flag 面、context 拼装（含闭集护栏）、生成的 cdk.json、cdk 调用、VPC 取值三态、
+deploy 与 --diff 在 cdk 之前的数据版本检查（ADR 0037 决策 7「`deploy` 入口的检查」；cdk 之后的重读在 `test_workers.py`），
 以及 Device Farm 项目在 cdk 之前的找回或建立与只读取值（ADR 0051 决策 10）。
 
 **全部不碰 AWS、不起 cdk**：boto3 句柄、`gherkai_runtime.devicefarm` 的三个入口与 `subprocess.run` 都打桩（Device Farm 那一层
 由 autouse 夹具 `df` 默认打桩，漏桩的用例会在构造 Device Farm 客户端时失败，而不是直连真账户）。故这里的证据边界是「拼出来的
 东西对不对、编排的先后与分支对不对」——cdk 实际运行（synth/deploy）、真 CloudFormation/SSM/Device Farm 的错误码形态，是另一层
-（实际运行 synth 见提交记录；deploy 与部署方无 Device Farm 权限时的真实错误码需真账号）。
+（实际运行 synth 见提交记录；deploy 与部署方无 Device Farm 权限时的真实错误码需真账号）。数未结束的 run 的请求形态另经 moto 核一遍；
+真实表上的读量、计数的滞后与索引建立中的表现要部署之后核。
 """
 from __future__ import annotations
 
@@ -15,6 +17,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from gherkai_runtime import data_versions as dv
 from gherkai_runtime import devicefarm
 
 from gherkai_deploy_aws import cli as provider_cli
@@ -110,8 +113,20 @@ def df(monkeypatch) -> _DeviceFarmStub:
 
     monkeypatch.setattr(devicefarm, "_make_devicefarm_client", _no_client)
     monkeypatch.setattr(provider_cli, "_has_aws_credentials", lambda **kw: stub.has_credentials)
-    monkeypatch.setattr(provider_cli, "_make_ssm_client", lambda **kw: _Ssm(None))
+    monkeypatch.setattr(provider_cli, "_make_ssm_client", lambda **kw: _Ssm())
     return stub
+
+
+@pytest.fixture(autouse=True)
+def _backend_reads(monkeypatch):
+    """deploy 与 --diff 读 stack 的句柄缺省换成「stack 不存在」的替身（不读后端的数据版本，与第一次部署相同），数未结束的 run 的句柄
+    缺省换成直接失败：现有用例不经此就会直连真 CloudFormation；没有摆好计数替身的用例走到计数即暴露。`_stub_backend` 再覆盖它们。"""
+    monkeypatch.setattr(provider_cli, "_make_cfn_client", lambda **kw: _Cfn(False))
+
+    def _no_ddb(**kw):
+        pytest.fail("这条用例不该数未结束的 run")  # BaseException：provider 的宽 except 接不住
+
+    monkeypatch.setattr(provider_cli, "_make_ddb_client", _no_ddb)
 
 
 def _context_pairs(argv: list[str]) -> dict[str, str]:
@@ -126,6 +141,7 @@ def _parse(*argv: str) -> argparse.Namespace:
     # provider 的声明生效（真实接线顺序，见 cli 模块头「两层声明」）。
     parser = argparse.ArgumentParser(prog="gherkai deploy", conflict_handler="resolve")
     parser.add_argument("--allow-vpc-change", action="store_true")
+    parser.add_argument("--allow-data-version-change", action="store_true")
     parser.add_argument("--require-approval", default=None, metavar="MODE")
     Provider().add_arguments(parser)
     args = parser.parse_args(argv)
@@ -257,8 +273,8 @@ def test_vpc_rejects_anything_else(value):
 
 
 def test_contributed_flag_surface_is_exactly_the_provider_specific_set():
-    """flag 面全集锁定（枚举型护栏）：三个 context 配置项 flag + AWS 定位二件套 + 两个「前端的中立版的 AWS
-    精确化」（见 cli 模块头「两层声明」）+ 查询缓存选项 `--refresh-context`，**就这八个**。
+    """flag 面全集锁定（枚举型护栏）：三个 context 配置项 flag + AWS 定位二件套 + 三个「前端的中立版的 AWS
+    精确化」（见 cli 模块头「两层声明」）+ 查询缓存选项 `--refresh-context`，**就这九个**。
 
     比全集而非「某个 flag 在不在」：少一个 → 用户够不到某个选项；多一个 → 越界抢走前端的命令面 flag。
     两种都只在接线后才暴露。
@@ -267,15 +283,15 @@ def test_contributed_flag_surface_is_exactly_the_provider_specific_set():
     Provider().add_arguments(parser)
     options = {opt for action in parser._actions for opt in action.option_strings} - {"-h", "--help"}
     assert options == {"--prefix", "--vpc", "--stop-timeout", "--region", "--profile",
-                       "--allow-vpc-change", "--require-approval", "--refresh-context"}
+                       "--allow-vpc-change", "--allow-data-version-change", "--require-approval", "--refresh-context"}
 
 
-def test_the_two_action_knobs_are_only_on_deploy():
-    """`--allow-vpc-change` / `--require-approval` **只贴 deploy**（枚举型全集比对，同上条口径）。
+def test_the_three_action_knobs_are_only_on_deploy():
+    """`--allow-vpc-change` / `--allow-data-version-change` / `--require-approval` **只贴 deploy**（枚举型全集比对，同上条口径）。
 
-    destroy 两个都不消费：它不做 VPC 取值三态比对，`cdk destroy` 也没有 `--require-approval`——贴上去就是
-    `--help` 里两个恒无效的选项，且措辞讲的是 deploy 的变更集。前端的中立版同样只在 deploy 上（见 cli 模块头
-    「两层声明」），故 destroy 上这两个 flag 只可能来自本 provider。
+    destroy 三个都不消费：它不做 VPC 取值三态比对与数据版本检查，`cdk destroy` 也没有 `--require-approval`——贴上去就是
+    `--help` 里三个恒无效的选项，且措辞讲的是 deploy 的变更集。前端的中立版同样只在 deploy 上（见 cli 模块头
+    「两层声明」），故 destroy 上这三个 flag 只可能来自本 provider。
     """
     def _flags(prog: str) -> set[str]:
         parser = argparse.ArgumentParser(prog=prog, conflict_handler="resolve")
@@ -284,15 +300,36 @@ def test_the_two_action_knobs_are_only_on_deploy():
 
     shared = {"--prefix", "--vpc", "--stop-timeout", "--region", "--profile", "--refresh-context"}
     # deploy 还多一个 `--container-engine`（第 2 步同步基础镜像要用它）、destroy 多一个 `--yes`——两者各自的专属项
-    assert _flags("gherkai deploy") == shared | {"--allow-vpc-change", "--require-approval", "--container-engine"}
+    assert _flags("gherkai deploy") == shared | {"--allow-vpc-change", "--allow-data-version-change", "--require-approval",
+                                                 "--container-engine"}
     assert _flags("gherkai destroy") == shared | {"--yes"}
-    # 行为变化：destroy 上给这两个从「静默忽略」变成 argparse 报错（退出码 2，与 preflight 一致）
+    # destroy 上给这三个是 argparse 报错（退出码 2，与 preflight 一致），不静默忽略
     destroy = argparse.ArgumentParser(prog="gherkai destroy", conflict_handler="resolve")
     Provider().add_arguments(destroy)
     for argv in (["--vpc", "default", "--require-approval", "never"],
-                 ["--vpc", "default", "--allow-vpc-change"]):
-        with pytest.raises(SystemExit):
+                 ["--vpc", "default", "--allow-vpc-change"],
+                 ["--vpc", "default", "--allow-data-version-change"]):
+        with pytest.raises(SystemExit) as exited:
             destroy.parse_args(argv)
+        assert exited.value.code == 2, argv
+
+
+def test_allow_data_version_change_help_states_the_rules_after_deploying():
+    """`--allow-data-version-change` 的帮助按规则陈述部署之后的后果（ADR 0037 决策 7「输出只陈述事实」末项：这些后果由帮助文字按规则
+    陈述，不由命令套到它读到的数上）：默认拦下的条件、后端遇到别的格式写出、尚未结束的 run 时把它结束、数据版本不同的 gherkai 不能
+    提交、接口版本不同的云端命令即结束、镜像协议版本不同的变体不能用于提交，以及读取或计数失败时它不起作用。结束别的格式的 run 写成
+    后端遇到它时怎样做，不写成部署之后这些 run 一定被结束：后端要被带到这个 run 才结束它，降级与回滚的方向不保证做到（同一决策
+    「后端遇到别的格式写出的 run」里「保证的范围」）。"""
+    parser = argparse.ArgumentParser(prog="gherkai deploy", conflict_handler="resolve")
+    Provider().add_arguments(parser)
+    [action] = [a for a in parser._actions if "--allow-data-version-change" in a.option_strings]
+    for fact in ("以退出码 2 结束、不改动账户", "后端遇到记录格式版本或 worker 协议版本与它不同、尚未结束的 run 时把这个 run 结束",
+                 "数据版本与后端不同的 gherkai 不能向它提交",
+                 "云端后端接口版本不同的执行云端命令时即结束", "镜像的 worker 协议版本与后端不同的变体不能用于提交",
+                 "读取数据版本或数未结束的 run 失败时本选项不起作用"):
+        assert fact in action.help, fact
+    assert "会被后端结束" not in action.help
+    assert action.default is False and getattr(_parse("--vpc", "new"), "allow_data_version_change") is False
 
 
 def test_worker_subverb_surface_is_exactly_three_and_only_on_deploy():
@@ -715,38 +752,127 @@ def test_credential_error_names_exist_in_botocore():
     assert {n for n in provider_cli._CREDENTIAL_ERROR_NAMES if not hasattr(be, n)} == set()
 
 
+def _botocore_error(code: str, operation: str = "GetParameter"):
+    """真的 botocore `ClientError`：读数据版本参数与版本戳的一方先按异常类型认出 AWS 错误、再按错误码分流，形状替身认不出。"""
+    from botocore.exceptions import ClientError
+
+    return ClientError({"Error": {"Code": code, "Message": f"{code} message"}}, operation)
+
+
 class _Cfn:
-    def __init__(self, exists: bool) -> None:
+    """CloudFormation 替身：`describe_stacks` 记进 `calls`。"""
+
+    def __init__(self, exists: bool, *, calls: list | None = None) -> None:
         self._exists = exists
+        self.calls = calls if calls is not None else []
 
     def describe_stacks(self, StackName):  # noqa: N803（boto3 参数名）
+        self.calls.append(("describe_stacks", StackName))
         if self._exists:
             return {"Stacks": [{"StackName": StackName}]}
         raise _ClientError("ValidationError", f"Stack with id {StackName} does not exist")
 
 
 class _Ssm:
-    def __init__(self, value: str | None) -> None:
-        self._value = value
+    """SSM 替身：参数按 `/{prefix}backend/` 之后的那一段取值（`values` 里没有即参数不存在，抛真的 botocore 错误），值是异常时抛出它；
+    每次读记进 `calls`。只有读方法：被测代码调到任何写方法都会以 AttributeError 失败。"""
+
+    def __init__(self, values: dict | None = None, *, calls: list | None = None, region: str = "us-east-1") -> None:
+        self.values = dict(values or {})
+        self.calls = calls if calls is not None else []
+        self.meta = type("Meta", (), {"region_name": region})()
 
     def get_parameter(self, Name):  # noqa: N803
-        if self._value is None:
-            raise _ClientError("ParameterNotFound", f"Parameter {Name} not found.")
-        return {"Parameter": {"Name": Name, "Value": self._value}}
+        key = Name.split("backend/", 1)[1]
+        self.calls.append(("get_parameter", key))
+        value = self.values.get(key)
+        if value is None:
+            raise _botocore_error("ParameterNotFound")
+        if isinstance(value, BaseException):
+            raise value
+        return {"Parameter": {"Name": Name, "Value": value}}
 
 
-def _stub_backend(monkeypatch, *, stack_exists: bool, stored: str | None) -> None:
-    """打桩后端读取。**三个钩子都要打**：VPC 取值三态比对走 `_make_cfn_client` / `_make_ssm_client`，
-    「缺 --vpc」提示走短超时的 `_make_hint_clients`——同一批桩数据喂两条路径各自的句柄来源。"""
-    monkeypatch.setattr(provider_cli, "_make_cfn_client", lambda **kw: _Cfn(stack_exists))
-    monkeypatch.setattr(provider_cli, "_make_ssm_client", lambda **kw: _Ssm(stored))
+class _Ddb:
+    """DynamoDB 低层 client 替身：`describe_table` 按 `table` 给出（None 即表不存在，异常即抛出），`query` 依次给出 `pages` 里每页的
+    条数（异常即抛出），翻页以 `LastEvaluatedKey` 表示。每次调用连同参数记进 `calls`；只有这两个读方法。"""
+
+    def __init__(self, *, table: dict | BaseException | None, pages=(0,), calls: list | None = None) -> None:
+        self.table, self.pages = table, list(pages)
+        self.calls = calls if calls is not None else []
+
+    def describe_table(self, TableName):  # noqa: N803
+        self.calls.append(("describe_table", TableName))
+        if self.table is None:
+            raise _botocore_error("ResourceNotFoundException", "DescribeTable")
+        if isinstance(self.table, BaseException):
+            raise self.table
+        return {"Table": self.table}
+
+    def query(self, **kwargs):
+        self.calls.append(("query", kwargs))
+        page = self.pages.pop(0)
+        if isinstance(page, BaseException):
+            raise page
+        resp = {"Count": page, "ScannedCount": page}
+        if self.pages:
+            resp["LastEvaluatedKey"] = {"run_id": {"S": f"page-{len(self.pages)}"}}
+        return resp
+
+
+def _index(status: str | None = "ACTIVE", *, name: str = names.RUNS_STATUS_GROUP_GSI) -> dict:
+    """DescribeTable 的 `Table`：表上只有一个索引，状态为 `status`（None 即这个索引没有给出状态）。"""
+    gsi = {"IndexName": name} if status is None else {"IndexName": name, "IndexStatus": status}
+    return {"TableName": "t", "GlobalSecondaryIndexes": [gsi]}
+
+
+_LOCAL_DV = dv.local_data_versions()
+
+
+def _dv_json(**changes: int) -> str:
+    """数据版本参数的值：本方的三个值，按 `changes` 改其中几个。"""
+    return json.dumps({**_LOCAL_DV, **changes})
+
+
+def _bumped(field: str) -> int:
+    return _LOCAL_DV[field] + 1
+
+
+def _stub_backend(monkeypatch, *, stack_exists: bool, stored: str | None, data_versions=_dv_json(),
+                  stamp=None, ddb: _Ddb | None = None, opened: list | None = None) -> list:
+    """打桩后端读取，返回各替身共用的调用记录。**四个钩子都要打**：VPC 取值三态比对与数据版本检查走 `_make_cfn_client` /
+    `_make_ssm_client`，数未结束的 run 走 `_make_ddb_client`，「缺 --vpc」提示走短超时的 `_make_hint_clients`——同一批桩数据喂
+    各条路径各自的句柄来源。`stored` 是 VPC 取值参数；`data_versions` 是数据版本参数（缺省与本方相同，None 即不存在），`stamp`
+    是版本戳；`ddb` 不给时建它即失败（数未结束的 run 不该发生）。`opened` 给出时，前三个钩子每建一个句柄记下 (服务, 收到的参数)，
+    供核对句柄取的是哪个区域与 profile。"""
+    calls: list = []
+    opened = opened if opened is not None else []
+    values = {names.VPC_KEY: stored, names.DATA_VERSIONS_KEY: data_versions, names.BACKEND_VERSION_KEY: stamp}
+
+    def _hook(service: str, make):
+        def _open(**kw):
+            opened.append((service, kw))
+            return make()
+        return _open
+
+    monkeypatch.setattr(provider_cli, "_make_cfn_client",
+                        _hook("cloudformation", lambda: _Cfn(stack_exists, calls=calls)))
+    monkeypatch.setattr(provider_cli, "_make_ssm_client", _hook("ssm", lambda: _Ssm(values, calls=calls)))
     monkeypatch.setattr(provider_cli, "_make_hint_clients",
-                        lambda **kw: (_Cfn(stack_exists), _Ssm(stored)))
+                        lambda **kw: (_Cfn(stack_exists), _Ssm(values)))
+    if ddb is not None:
+        ddb.calls = calls
+        monkeypatch.setattr(provider_cli, "_make_ddb_client", _hook("dynamodb", lambda: ddb))
+    return calls
 
 
 def _guard(args: argparse.Namespace) -> int | None:
-    """deploy 里的那一步：目标先按真实解析链解析好，再交 VPC 取值比对。"""
-    return Provider()._guard_vpc_spec(args, _target(args))
+    """deploy 里的那两步：目标先按真实解析链解析好，读一次 stack，再交 VPC 取值比对。"""
+    target = _target(args)
+    exists = Provider._read_stack_exists(target)
+    if exists is None:
+        return EXIT_PRECONDITION
+    return Provider()._guard_vpc_spec(args, target, stack_exists=exists)
 
 
 def test_guard_first_deploy_proceeds(monkeypatch):
@@ -795,13 +921,14 @@ def test_guard_mismatch_allowed(monkeypatch):
 
 
 def test_guard_unexpected_read_error_exits_2_not_traceback(monkeypatch, capsys):
-    """凭证/权限/网络故障 → 退出码 2 + 一句话（对用户是「先修凭证」，与 Node 缺失同一类），不抛 traceback。"""
+    """凭证/权限/网络故障 → 退出码 2 + 一句话（对用户是「先修凭证」，与 Node 缺失同一类），不抛 traceback。注入的错误文字不含动作名：
+    所需的权限由说明自己点名，原错误（网络、凭证一类）里往往没有它。"""
     def boom(**kw):
-        raise _ClientError("AccessDenied", "not authorized to perform cloudformation:DescribeStacks")
+        raise _ClientError("AccessDenied", "User is not authorized")
     monkeypatch.setattr(provider_cli, "_make_cfn_client", lambda **kw: boom())
     rc = _guard(_parse("--vpc", "new", "--region", "us-east-1"))
     assert rc == EXIT_PRECONDITION
-    assert "cloudformation:DescribeStacks" in capsys.readouterr().err
+    assert "需要 cloudformation:DescribeStacks 权限" in capsys.readouterr().err
 
 
 def test_a_bad_profile_exits_2_at_the_entry_not_a_traceback(cdk, df, capsys):
@@ -1038,7 +1165,7 @@ def test_deploy_resolves_the_project_after_the_vpc_guard_and_before_cdk(cdk, df,
     df.events = events
     guard = Provider._guard_vpc_spec
     monkeypatch.setattr(Provider, "_guard_vpc_spec",
-                        staticmethod(lambda a, t: (events.append("vpc"), guard(a, t))[1]))
+                        staticmethod(lambda a, t, **kw: (events.append("vpc"), guard(a, t, **kw))[1]))
 
     def _run(argv, **kw):
         events.append("cdk")
@@ -1280,7 +1407,7 @@ def test_deploy_resolves_the_target_once_and_hands_the_same_values_to_every_step
     guarded: list = []
     guard = Provider._guard_vpc_spec
     monkeypatch.setattr(Provider, "_guard_vpc_spec",
-                        staticmethod(lambda a, t: (guarded.append(t), guard(a, t))[1]))
+                        staticmethod(lambda a, t, **kw: (guarded.append(t), guard(a, t, **kw))[1]))
     assert _deploy() == 0
     assert len(resolved) == 1
     assert guarded == resolved
@@ -1292,8 +1419,8 @@ def test_deploy_resolves_the_target_once_and_hands_the_same_values_to_every_step
 
 @pytest.mark.parametrize("verb", READ_ONLY_VERBS)
 def test_read_only_verbs_resolve_the_target_once(cdk, df, verb, tmp_path, monkeypatch):
-    """diff / --synth-only / destroy 经 `_run_cdk` 解析一次目标，拼 context 时沿用它、不再解析。
-    （提供了 `--vpc`，「缺 --vpc」提示那次 best-effort 解析不发生。）"""
+    """diff / --synth-only / destroy 各解析一次目标（diff 自己解析、再读 stack 与做数据版本检查，--synth-only 与 destroy 经
+    `_run_cdk`），拼 context 时沿用它、不再解析。（提供了 `--vpc`，「缺 --vpc」提示那次 best-effort 解析不发生。）"""
     monkeypatch.chdir(tmp_path)
     resolved = _record_target_resolutions(monkeypatch)
     method, args = _verb_call(verb, "--vpc", "new", "--region", "us-east-1", "--prefix", "vfy-")
@@ -1502,7 +1629,8 @@ def test_missing_cdk_stops_deploy_before_any_aws_read(df, monkeypatch, capsys):
 
     monkeypatch.setattr(provider_cli, "_make_cfn_client", _no_aws)
     monkeypatch.setattr(provider_cli, "_make_ssm_client", _no_aws)
-    monkeypatch.setattr(provider_cli, "_make_hint_clients", _no_aws)  # 建句柄的入口有三个，漏一个就留洞
+    monkeypatch.setattr(provider_cli, "_make_hint_clients", _no_aws)  # 建句柄的入口有四个，漏一个就留洞
+    monkeypatch.setattr(provider_cli, "_make_ddb_client", _no_aws)
 
     rc = Provider().deploy(_parse("--vpc", "default", "--region", "us-east-1"))
     assert rc == EXIT_PRECONDITION
@@ -1533,6 +1661,7 @@ def test_missing_node_stops_read_only_verbs_before_the_vpc_hint_reads_aws(df, ve
     monkeypatch.setattr(provider_cli, "_make_cfn_client", _no_aws)
     monkeypatch.setattr(provider_cli, "_make_ssm_client", _no_aws)
     monkeypatch.setattr(provider_cli, "_make_hint_clients", _no_aws)
+    monkeypatch.setattr(provider_cli, "_make_ddb_client", _no_aws)
 
     method, args = _verb_call(verb, "--region", "us-east-1")
     assert args.vpc is None
@@ -1616,7 +1745,7 @@ def test_tolerates_a_shell_that_declares_neither_command_face_flag(monkeypatch, 
     args.version = VERSION
     del args.allow_vpc_change, args.require_approval  # 模拟「前端压根没这两个 flag」
     _stub_backend(monkeypatch, stack_exists=True, stored="vpc-0abc")
-    assert Provider()._guard_vpc_spec(args, _target(args)) == EXIT_PRECONDITION
+    assert Provider()._guard_vpc_spec(args, _target(args), stack_exists=True) == EXIT_PRECONDITION
 
 
 # ---------------------------------------------------------------- CDK 环境查询缓存（cdk.context.json 跨调用持久化）
@@ -1688,9 +1817,9 @@ def test_context_cache_is_per_prefix(monkeypatch, tmp_path):
 # ---------------------------------------------------------------- destroy --yes（非交互销毁）
 
 def _parse_destroy(*argv: str) -> argparse.Namespace:
-    # 前端在 destroy parser 上**只**贴 provider 选择那一个 flag：`--allow-vpc-change` / `--require-approval`
-    # 的中立版只在 deploy 上（见 `_parse` 与 cli 模块头「两层声明」），故这里不能手工补——补了就掩盖
-    # 「destroy 侧根本没有这两个选项」这条接线事实。
+    # 前端在 destroy parser 上**只**贴 provider 选择那一个 flag：`--allow-vpc-change` / `--allow-data-version-change` /
+    # `--require-approval` 的中立版只在 deploy 上（见 `_parse` 与 cli 模块头「两层声明」），故这里不能手工补——补了就掩盖
+    # 「destroy 侧根本没有这三个选项」这条接线事实。
     parser = argparse.ArgumentParser(prog="gherkai destroy", conflict_handler="resolve")
     Provider().add_arguments(parser)
     args = parser.parse_args(argv)
@@ -1772,3 +1901,445 @@ def test_provider_doctor_reports_toolchain(monkeypatch):
     monkeypatch.setattr(provider_cli, "cdk_command", lambda: [])
     checks = {c["name"]: c for c in Provider().doctor(SimpleNamespace())}
     assert not checks["node"]["ok"] and not checks["cdk"]["ok"] and "npx" in checks["cdk"]["detail"]
+
+
+# ---------------------------------------------------------------- 数据版本检查（ADR 0037 决策 7「`deploy` 入口的检查」）
+
+@pytest.fixture(autouse=True)
+def _presentation_is_environment_independent(monkeypatch):
+    """人读渲染（ADR 0047）不随运行测试的终端变化：固定关色、表格不按终端取宽。"""
+    from gherkai_runtime import textui
+
+    monkeypatch.setattr(textui, "use_color", lambda: False)
+    monkeypatch.setattr(textui, "output_width", lambda: textui.NO_WRAP_WIDTH)
+
+
+_LABELS = {field: dv.DATA_VERSION_LABELS[field] for field in names.DATA_VERSIONS_FIELDS}
+_RF, _WP, _BI = names.RUN_RECORD_FORMAT_FIELD, names.WORKER_PROTOCOL_FIELD, names.BACKEND_INTERFACE_FIELD
+# 只读的调用：入口检查拦下时记下的调用只能是这几种（「本次没有改动账户」由此守住）
+_READ_CALLS = {"describe_stacks", "get_parameter", "describe_table", "query"}
+_STACK = names.stack_name("vfy-")
+
+
+def _rows(text: str) -> dict[str, list[str]]:
+    """数据版本表里的三行：号的名字 → [后端, 本次]（按框线分格，不看排版）。"""
+    rows = {}
+    for line in text.splitlines():
+        cells = [c.strip() for c in line.strip().strip("│").split("│")]
+        if len(cells) == 3 and cells[0] in _LABELS.values():
+            rows[cells[0]] = cells[1:]
+    return rows
+
+
+def _expected_rows(backend: dict | str) -> dict[str, list[str]]:
+    """三行的期望：`backend` 是后端读到的三个值，或没有值时那一格的写法（「未记下」「读不懂」）。"""
+    return {_LABELS[f]: [backend if isinstance(backend, str) else str(backend[f]), str(_LOCAL_DV[f])]
+            for f in names.DATA_VERSIONS_FIELDS}
+
+
+def _deploy_with(monkeypatch, cdk, df, *extra, data_versions=_dv_json(**{_RF: _bumped(_RF)}), stamp="1.5.2",
+                 ddb: _Ddb | None = None) -> tuple[int, list]:
+    """stack 已在、VPC 取值相同的后端上执行一次 deploy：返回 (退出码, 调用记录)。调用记录里另按先后记下 Device Farm 的找回或建立与
+    cdk 的调用（`devicefarm`、`("cdk",)`），供先后的断言在后一步发生的那一刻看到前一步已经发生。"""
+    calls = _stub_backend(monkeypatch, stack_exists=True, stored="default", data_versions=data_versions, stamp=stamp, ddb=ddb)
+    df.events = calls
+
+    def _run(argv, **kw):
+        calls.append(("cdk",))
+        return cdk(argv, **kw)
+
+    monkeypatch.setattr(provider_cli.subprocess, "run", _run)
+    return _deploy(*extra), calls
+
+
+def _assert_untouched(calls: list, cdk, df) -> None:
+    """没有改动账户：记下的 AWS 调用都是读，没有找回或建立 Device Farm 项目，没有调 cdk，也没有执行 worker 镜像步骤。"""
+    assert {c[0] for c in calls if isinstance(c, tuple)} <= _READ_CALLS, calls
+    assert "devicefarm" not in calls and df.resolves == []
+    assert cdk.calls == [] and cdk.worker_steps == []
+
+
+def test_first_deploy_and_its_diff_read_no_data_versions_and_print_nothing_about_them(cdk, df, monkeypatch, capsys):
+    """stack 不在即第一次部署：deploy 与 --diff 都只读一次 stack，不读数据版本参数、不数 run、不输出这一项，照常调 cdk。"""
+    calls = _stub_backend(monkeypatch, stack_exists=False, stored=None)
+    assert _deploy() == 0
+    assert calls == [("describe_stacks", _STACK)]
+    assert Provider().diff(_parse("--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-")) == 0
+    assert calls == [("describe_stacks", _STACK)] * 2
+    assert "数据版本" not in capsys.readouterr().err
+    assert [c["argv"][1] for c in cdk.calls] == ["deploy", "diff"]
+
+
+def test_matching_data_versions_deploy_quietly_without_reading_the_stamp_or_counting(cdk, df, monkeypatch, capsys):
+    """三个号都与本次相同：照常部署、不输出；不另读版本戳、不数 run（数未结束的 run 的句柄一建即失败）。stack 只读一次，VPC 取值
+    三态与数据版本检查共用它。"""
+    rc, calls = _deploy_with(monkeypatch, cdk, df, data_versions=_dv_json())
+    assert rc == 0
+    assert calls == [("describe_stacks", _STACK), ("get_parameter", names.VPC_KEY),
+                     ("get_parameter", names.DATA_VERSIONS_KEY), "devicefarm", ("cdk",)]
+    assert "数据版本" not in capsys.readouterr().err
+    assert len(cdk.worker_steps) == 1
+
+
+def test_the_check_runs_after_the_vpc_guard_and_before_the_project_and_cdk(cdk, df, monkeypatch):
+    """先后：读 stack → VPC 取值比对 → 读数据版本参数、另读版本戳、核索引并计数 → 找回或建立 Device Farm 项目 → cdk。"""
+    rc, calls = _deploy_with(monkeypatch, cdk, df, ddb=_Ddb(table=_index("ACTIVE"), pages=[0]))
+    assert rc == 0
+    assert [c if isinstance(c, str) else c[:2] if c[0] == "get_parameter" else c[0] for c in calls] == [
+        "describe_stacks", ("get_parameter", names.VPC_KEY), ("get_parameter", names.DATA_VERSIONS_KEY),
+        ("get_parameter", names.BACKEND_VERSION_KEY), "describe_table", "query", "devicefarm", "cdk"]
+
+
+def test_the_vpc_guard_blocking_first_reads_no_data_versions(cdk, df, monkeypatch):
+    """VPC 取值三态拦下的部署不读数据版本参数：检查排在三态之后。"""
+    calls = _stub_backend(monkeypatch, stack_exists=True, stored="vpc-0abc", data_versions=_dv_json(**{_RF: _bumped(_RF)}))
+    assert _deploy() == EXIT_PRECONDITION
+    assert calls == [("describe_stacks", _STACK), ("get_parameter", names.VPC_KEY)]
+    assert cdk.calls == [] and df.resolves == []
+
+
+def test_reading_the_stack_fails_exits_2_before_any_other_read(cdk, df, monkeypatch, capsys):
+    """读 stack 失败（权限、凭证、网络）以退出码 2 结束：VPC 取值与数据版本都不读、不调 cdk，说明自己点名 DescribeStacks 权限（注入的
+    错误文字不含动作名，断言看到的不是回显的原错误）。"""
+    calls = _stub_backend(monkeypatch, stack_exists=True, stored="default")
+
+    def denied(**kw):
+        raise _ClientError("AccessDenied", "User is not authorized")
+
+    monkeypatch.setattr(provider_cli, "_make_cfn_client", denied)
+    for run in (_deploy, lambda: Provider().diff(_parse("--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-"))):
+        assert run() == EXIT_PRECONDITION
+        err = capsys.readouterr().err
+        assert f"读不到后端 stack {_STACK}" in err and "User is not authorized" in err
+        assert "需要 cloudformation:DescribeStacks 权限" in err
+    assert calls == [] and cdk.calls == [] and df.reads == []
+
+
+def test_reading_the_vpc_spec_fails_exits_2_without_reading_the_data_versions(cdk, df, monkeypatch, capsys):
+    """stack 在而读 VPC 取值参数失败（权限、凭证、网络）：以退出码 2 结束、不抛 traceback，说明点名参数路径与 ssm:GetParameter 权限；
+    不读数据版本参数、不找回或建立项目、不调 cdk。"""
+    calls = _stub_backend(monkeypatch, stack_exists=True, stored=_ClientError("AccessDenied", "User is not authorized"))
+    assert _deploy() == EXIT_PRECONDITION
+    err = capsys.readouterr().err
+    assert f"读不到后端 VPC 取值（SSM {names.ssm_vpc_path('vfy-')}）" in err and "User is not authorized" in err
+    assert "需要 ssm:GetParameter 权限" in err
+    assert calls == [("describe_stacks", _STACK), ("get_parameter", names.VPC_KEY)]
+    assert cdk.calls == [] and df.resolves == []
+
+
+def test_differences_with_zero_live_runs_list_the_three_rows_and_deploy(cdk, df, monkeypatch, capsys):
+    """有不同、接口版本相同、读到 0 个：列出表头、三行（相同的号也列）与「读到 0 个」，照常部署（cdk 与后三步都执行），不带结尾。"""
+    ddb = _Ddb(table=_index("ACTIVE"), pages=[0])
+    rc, _ = _deploy_with(monkeypatch, cdk, df, ddb=ddb)
+    assert rc == 0
+    err = capsys.readouterr().err
+    assert f"后端记下的数据版本与本次的不同（后端记下的发行版本：1.5.2，本次是 gherkai {VERSION}）：" in err
+    assert _rows(err) == _expected_rows({**_LOCAL_DV, _RF: _bumped(_RF)})
+    assert "后端里读到 0 个未结束的 run。" in err.splitlines()
+    assert provider_cli.DATA_VERSION_HOLD not in err
+    assert len(cdk.calls) == 1 and len(cdk.worker_steps) == 1
+
+
+def test_live_runs_hold_the_deploy_without_touching_the_account(cdk, df, monkeypatch, capsys):
+    """有不同、读到的未结束 run 多于 0、没带旗标：以退出码 2 结束，输出与 ADR 的样例同构（表头、三行、个数、固定的结尾），只发出读的
+    调用，不找回或建立项目、不调 cdk。计数按页累加（两页共 3 个）。"""
+    rc, calls = _deploy_with(monkeypatch, cdk, df, ddb=_Ddb(table=_index("ACTIVE"), pages=[2, 1]))
+    assert rc == EXIT_PRECONDITION
+    err = capsys.readouterr().err
+    lines = err.rstrip("\n").splitlines()
+    assert lines[0] == f"后端记下的数据版本与本次的不同（后端记下的发行版本：1.5.2，本次是 gherkai {VERSION}）："
+    assert lines[-2:] == ["后端里读到 3 个未结束的 run。",
+                          "本次没有改动账户。要继续部署，带 --allow-data-version-change 再执行。"]
+    assert provider_cli.DATA_VERSION_HOLD == lines[-1]
+    assert _rows(err) == _expected_rows({**_LOCAL_DV, _RF: _bumped(_RF)})
+    assert "数据版本相同的两方才能一起使用" not in err   # 表与事实句是照常往下的信息，不加固定话
+    _assert_untouched(calls, cdk, df)
+
+
+def test_the_flag_lets_live_runs_through_and_the_output_drops_the_closing_sentence(cdk, df, monkeypatch, capsys):
+    """带 `--allow-data-version-change`：同样列出三行与个数，不带结尾，接着找回或建立项目、调 cdk、执行后三步。"""
+    rc, calls = _deploy_with(monkeypatch, cdk, df, "--allow-data-version-change", ddb=_Ddb(table=_index("ACTIVE"), pages=[3]))
+    assert rc == 0
+    err = capsys.readouterr().err
+    assert "后端里读到 3 个未结束的 run。" in err and provider_cli.DATA_VERSION_HOLD not in err
+    assert calls.index("devicefarm") < calls.index(("cdk",)) and len(cdk.worker_steps) == 1
+
+
+def test_a_shell_without_the_flag_is_treated_as_not_giving_it(cdk, df, monkeypatch):
+    """别的前端没有声明 `--allow-data-version-change` 时按没给处理（fail-closed）：读到未结束的 run 即拦下。"""
+    calls = _stub_backend(monkeypatch, stack_exists=True, stored="default", data_versions=_dv_json(**{_RF: _bumped(_RF)}),
+                          ddb=_Ddb(table=_index("ACTIVE"), pages=[1]))
+    args = _parse("--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-")
+    del args.allow_data_version_change
+    assert Provider().deploy(args) == EXIT_PRECONDITION
+    _assert_untouched(calls, cdk, df)
+
+
+def test_the_count_queries_the_live_group_of_the_status_group_index_and_follows_every_page(cdk, df, monkeypatch):
+    """计数先以 DescribeTable 核索引，再对状态分组索引的 `live` 分组做 `Select=COUNT` 的 Query，按 LastEvaluatedKey 翻页读完、不加过滤，
+    表名由前缀推出。"""
+    ddb = _Ddb(table=_index("UPDATING"), pages=[4, 0, 2])   # UPDATING 与 list-runs 同样放行
+    rc, calls = _deploy_with(monkeypatch, cdk, df, ddb=ddb)
+    assert rc == EXIT_PRECONDITION
+    queries = [kw for c in calls if isinstance(c, tuple) and c[0] == "query" for kw in (c[1],)]
+    assert [c[1] for c in calls if isinstance(c, tuple) and c[0] == "describe_table"] == ["vfy-runs"]
+    assert len(queries) == 3
+    for i, kw in enumerate(queries):
+        assert {k: v for k, v in kw.items() if k != "ExclusiveStartKey"} == {
+            "TableName": "vfy-runs", "IndexName": names.RUNS_STATUS_GROUP_GSI, "Select": "COUNT",
+            "KeyConditionExpression": "#g = :g", "ExpressionAttributeNames": {"#g": names.STATE_STATUS_GROUP_ATTR},
+            "ExpressionAttributeValues": {":g": {"S": names.STATUS_GROUP_LIVE}}}
+        assert ("ExclusiveStartKey" in kw) is (i > 0)
+    assert queries[1]["ExclusiveStartKey"] == {"run_id": {"S": "page-2"}}
+    assert queries[2]["ExclusiveStartKey"] == {"run_id": {"S": "page-1"}}
+
+
+@pytest.mark.parametrize("verb", ("deploy", "diff"))
+def test_the_check_opens_every_client_in_the_region_and_profile_of_the_resolved_target(cdk, df, monkeypatch, verb):
+    """读 stack、读参数与数未结束的 run 的句柄都按解析出的目标取区域与 profile，带 `--region` 与 `--profile` 时就是这两个值：计数的
+    句柄若取了缺省的凭证或区域，数的就是别处的同名表，读到的个数与这个后端无关。"""
+    opened: list = []
+    _stub_backend(monkeypatch, stack_exists=True, stored="default", data_versions=_dv_json(**{_RF: _bumped(_RF)}),
+                  stamp="1.5.2", ddb=_Ddb(table=_index("ACTIVE"), pages=[0]), opened=opened)
+    args = _parse("--vpc", "default", "--region", "eu-west-1", "--profile", "acme", "--prefix", "vfy-")
+    assert (Provider().deploy if verb == "deploy" else Provider().diff)(args) == 0
+    assert {service for service, _ in opened} == {"cloudformation", "ssm", "dynamodb"}
+    assert all(kw == {"region": "eu-west-1", "profile": "acme"} for _, kw in opened), opened
+
+
+_UNCOUNTABLE = [
+    pytest.param(None, "运行状态表 vfy-runs 不存在，", id="table-missing"),
+    pytest.param(_index("ACTIVE", name="other-index"), f"运行状态表 vfy-runs 上没有索引 {names.RUNS_STATUS_GROUP_GSI}，",
+                 id="index-missing"),
+    pytest.param({"TableName": "t"}, f"运行状态表 vfy-runs 上没有索引 {names.RUNS_STATUS_GROUP_GSI}，", id="no-index-list"),
+    pytest.param(_index("DELETING"), f"运行状态表 vfy-runs 上的索引 {names.RUNS_STATUS_GROUP_GSI} 正在删除，", id="deleting"),
+]
+
+
+@pytest.mark.parametrize("table, reason", _UNCOUNTABLE)
+def test_three_confirmed_backend_shapes_are_uncountable_and_the_flag_lets_them_through(cdk, df, monkeypatch, capsys,
+                                                                                        table, reason):
+    """核索引的结果里数不出的只有三种：表不存在、表在而状态分组索引不存在（表上另一个 ACTIVE 的索引顶替不了它）、索引正在删除。
+    说明写出所见的事实与无法确认，默认不继续（退出码 2、固定的结尾、只读）；带旗标即部署。不发计数的 Query。"""
+    rc, calls = _deploy_with(monkeypatch, cdk, df, ddb=_Ddb(table=table))
+    assert rc == EXIT_PRECONDITION
+    lines = capsys.readouterr().err.rstrip("\n").splitlines()
+    assert lines[-2:] == [f"{reason}无法确认后端里有几个未结束的 run。", provider_cli.DATA_VERSION_HOLD]
+    assert "query" not in {c[0] for c in calls if isinstance(c, tuple)}
+    _assert_untouched(calls, cdk, df)
+
+    rc, calls = _deploy_with(monkeypatch, cdk, df, "--allow-data-version-change", ddb=_Ddb(table=table))
+    assert rc == 0
+    assert f"{reason}无法确认后端里有几个未结束的 run。" in capsys.readouterr().err
+    assert ("cdk",) in calls and len(cdk.worker_steps) == 1
+
+
+_COUNT_FAILURES = [
+    pytest.param(_Ddb(table=_index("CREATING")),
+                 f"运行状态表 vfy-runs 上的索引 {names.RUNS_STATUS_GROUP_GSI} 正在建立（状态 CREATING），现在数不了未结束的 run。"
+                 "请等它就绪之后再执行。", id="creating"),
+    pytest.param(_Ddb(table=_index("ARCHIVING")),
+                 f"运行状态表 vfy-runs 上的索引 {names.RUNS_STATUS_GROUP_GSI} 的状态是 ARCHIVING，不是可以查询的状态，"
+                 "没有数未结束的 run。", id="unknown-status"),
+    pytest.param(_Ddb(table=_index(None)),
+                 f"运行状态表 vfy-runs 上的索引 {names.RUNS_STATUS_GROUP_GSI} 没有给出状态，没有数未结束的 run。", id="no-status"),
+    pytest.param(_Ddb(table=_botocore_error("AccessDeniedException", "DescribeTable")),
+                 "读取运行状态表 vfy-runs（数未结束的 run）失败：", id="describe-denied"),
+    pytest.param(_Ddb(table=_index("ACTIVE"), pages=[1, _botocore_error("ThrottlingException", "Query")]),
+                 "读取运行状态表 vfy-runs（数未结束的 run）失败：", id="query-throttled"),
+]
+
+
+@pytest.mark.parametrize("ddb, said", _COUNT_FAILURES)
+@pytest.mark.parametrize("flag", [(), ("--allow-data-version-change",)], ids=["no-flag", "flag"])
+def test_count_failures_exit_2_with_or_without_the_flag(cdk, df, monkeypatch, capsys, ddb, said, flag):
+    """计数失败：索引正在建立（写出状态、请等它就绪之后再执行）、状态认不出、没有给出状态、DescribeTable 或 Query 出错。三行照样列出，
+    以退出码 2 结束，带不带旗标都一样，不给默认不继续的结尾，末句陈述没有改动账户；只读。"""
+    import copy
+
+    rc, calls = _deploy_with(monkeypatch, cdk, df, *flag, ddb=copy.deepcopy(ddb))
+    assert rc == EXIT_PRECONDITION
+    err = capsys.readouterr().err
+    lines = err.rstrip("\n").splitlines()
+    assert lines[-2].startswith(said) and lines[-1] == "本次没有改动账户。"
+    assert _rows(err) == _expected_rows({**_LOCAL_DV, _RF: _bumped(_RF)})
+    assert provider_cli.DATA_VERSION_HOLD not in err and "无法确认" not in err
+    _assert_untouched(calls, cdk, df)
+
+
+_NO_VALUE = [
+    pytest.param(None, "未记下", "这个后端没有记下数据版本。", id="not-recorded"),
+    pytest.param("not json", "读不懂", "这个后端记下的数据版本读不懂：not json", id="unreadable"),
+    pytest.param(json.dumps({**_LOCAL_DV, "extra": 1}), "读不懂", "这个后端记下的数据版本读不懂：", id="unreadable-key-set"),
+]
+
+
+@pytest.mark.parametrize("value, cell, sentence", _NO_VALUE)
+def test_backend_without_values_is_uncountable_without_reading_the_runs_table(cdk, df, monkeypatch, capsys,
+                                                                              value, cell, sentence):
+    """后端没有记下数据版本或读不懂：表头只作表的标题、不说后端记下的与本次的不同，三行的后端一格写「未记下」或「读不懂」，随后那一句
+    （读不懂的带原值），记为数不出、不读 runs 表（数未结束的 run 的句柄一建即失败），默认不继续；带旗标即部署。"""
+    rc, calls = _deploy_with(monkeypatch, cdk, df, data_versions=value)
+    assert rc == EXIT_PRECONDITION
+    err = capsys.readouterr().err
+    lines = err.rstrip("\n").splitlines()
+    assert lines[0] == f"后端与本次的数据版本（后端记下的发行版本：1.5.2，本次是 gherkai {VERSION}）："
+    assert _rows(err) == _expected_rows(cell)
+    assert lines[-3].startswith(sentence) and (value is None or value in lines[-3])
+    assert lines[-2:] == ["无法确认后端里有几个未结束的 run。", provider_cli.DATA_VERSION_HOLD]
+    _assert_untouched(calls, cdk, df)
+    assert _deploy_with(monkeypatch, cdk, df, "--allow-data-version-change", data_versions=value)[0] == 0
+    assert len(cdk.worker_steps) == 1
+
+
+def test_an_interface_version_change_is_uncountable_without_reading_the_runs_table(cdk, df, monkeypatch, capsys):
+    """接口版本也要变：本次不认识后端表的形态，不去读它，记为数不出，默认不继续；三行里接口版本一行两边的值不同。"""
+    rc, calls = _deploy_with(monkeypatch, cdk, df, data_versions=_dv_json(**{_BI: _bumped(_BI)}))
+    assert rc == EXIT_PRECONDITION
+    err = capsys.readouterr().err
+    assert _rows(err) == _expected_rows({**_LOCAL_DV, _BI: _bumped(_BI)})
+    assert err.rstrip("\n").splitlines()[-2:] == ["无法确认后端里有几个未结束的 run。", provider_cli.DATA_VERSION_HOLD]
+    _assert_untouched(calls, cdk, df)
+
+
+@pytest.mark.parametrize("flag", [(), ("--allow-data-version-change",)], ids=["no-flag", "flag"])
+def test_reading_the_data_versions_fails_exits_2_with_or_without_the_flag(cdk, df, monkeypatch, capsys, flag):
+    """读数据版本参数本身失败（凭证、权限、网络）：以退出码 2 结束、旗标不起作用，说明点名参数与区域、带原错误，末句陈述没有改动账户；
+    不另读版本戳、不数 run、不输出表。"""
+    rc, calls = _deploy_with(monkeypatch, cdk, df, *flag, data_versions=_botocore_error("AccessDeniedException"))
+    assert rc == EXIT_PRECONDITION
+    err = capsys.readouterr().err
+    assert err.splitlines()[0].startswith("在区域 us-east-1 读取 /vfy-backend/data-versions（这个后端记下的数据版本）失败：")
+    assert "AccessDeniedException" in err and err.rstrip("\n").splitlines()[-1] == "本次没有改动账户。"
+    assert ("get_parameter", names.BACKEND_VERSION_KEY) not in calls and _rows(err) == {}
+    _assert_untouched(calls, cdk, df)
+
+
+@pytest.mark.parametrize("stamp, clause", [
+    ("1.5.2", "后端记下的发行版本：1.5.2"),
+    (names.UNKNOWN_RELEASE_VERSION, "后端记下的发行版本：未知"),
+    (None, "后端没有记下发行版本"),
+    (_botocore_error("ThrottlingException"), "未能读取后端记下的发行版本："),
+], ids=["recorded", "unknown", "not-recorded", "read-failed"])
+@pytest.mark.parametrize("version, shown", [(VERSION, f"gherkai {VERSION}"), (None, "gherkai 未知")], ids=["cli", "cli-unknown"])
+def test_the_header_states_both_release_versions_and_the_conclusion_does_not_follow_them(cdk, df, monkeypatch, capsys,
+                                                                                       stamp, clause, version, shown):
+    """表头写两边的发行版本：版本戳的三种读取结果各写各的（读取出错带原错误），本次一侧取不到写「未知」；结论与退出码不随它们变
+    （这里读到 0 个，照常部署）。"""
+    calls = _stub_backend(monkeypatch, stack_exists=True, stored="default", data_versions=_dv_json(**{_WP: _bumped(_WP)}),
+                          stamp=stamp, ddb=_Ddb(table=_index("ACTIVE"), pages=[0]))
+    args = _parse("--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-")
+    args.version = version
+    assert Provider().deploy(args) == 0
+    header = capsys.readouterr().err.splitlines()[0]
+    assert header.startswith(f"后端记下的数据版本与本次的不同（{clause}") and header.endswith(f"，本次是 {shown}）：")
+    assert calls.count(("get_parameter", names.BACKEND_VERSION_KEY)) == 1
+
+
+def _diff_with(monkeypatch, cdk, df, *, data_versions=_dv_json(**{_RF: _bumped(_RF)}), ddb=None, returncode=0):
+    """stack 已在的后端上执行一次 deploy --diff：返回 (退出码, 调用记录)。调用记录里另按先后记下读项目记录与 cdk。"""
+    calls = _stub_backend(monkeypatch, stack_exists=True, stored="default", data_versions=data_versions, stamp="1.5.2", ddb=ddb)
+    read = devicefarm.read_project_arn
+    monkeypatch.setattr(devicefarm, "read_project_arn", lambda ssm, prefix: (calls.append("project"), read(ssm, prefix))[1])
+    cdk.returncode = returncode
+
+    def _run(argv, **kw):
+        calls.append(("cdk",))
+        return cdk(argv, **kw)
+
+    monkeypatch.setattr(provider_cli.subprocess, "run", _run)
+    return Provider().diff(_parse("--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-")), calls
+
+
+@pytest.mark.parametrize("ddb, data_versions, last", [
+    pytest.param(_Ddb(table=_index("ACTIVE"), pages=[3]), _dv_json(**{_RF: _bumped(_RF)}), "后端里读到 3 个未结束的 run。",
+                 id="live-runs"),
+    pytest.param(None, None, "无法确认后端里有几个未结束的 run。", id="not-recorded"),
+    pytest.param(_Ddb(table=_index("DELETING")), _dv_json(**{_RF: _bumped(_RF)}),
+                 f"运行状态表 vfy-runs 上的索引 {names.RUNS_STATUS_GROUP_GSI} 正在删除，无法确认后端里有几个未结束的 run。",
+                 id="index-deleting"),
+])
+@pytest.mark.parametrize("returncode", [0, 7])
+def test_diff_shows_the_same_rows_and_facts_without_the_closing_sentence_and_exits_as_cdk_diff(
+        cdk, df, monkeypatch, capsys, ddb, data_versions, last, returncode):
+    """deploy --diff 做与 deploy 相同的读取与计数，把三行与事实句作为信息输出，不带结尾、不拦、不要旗标，退出码按 cdk diff；读取排在
+    项目记录与 cdk 之前，不找回或建立项目。"""
+    import copy
+
+    rc, calls = _diff_with(monkeypatch, cdk, df, data_versions=data_versions, ddb=copy.deepcopy(ddb), returncode=returncode)
+    assert rc == returncode
+    err = capsys.readouterr().err
+    lines = err.rstrip("\n").splitlines()
+    lead = "后端与本次的数据版本" if data_versions is None else "后端记下的数据版本与本次的不同"
+    assert lines[0] == f"{lead}（后端记下的发行版本：1.5.2，本次是 gherkai {VERSION}）："
+    assert last in lines and provider_cli.DATA_VERSION_HOLD not in err and "本次没有改动账户" not in err
+    assert calls.index(("get_parameter", names.DATA_VERSIONS_KEY)) < calls.index("project") < calls.index(("cdk",))
+    assert [c["argv"][1] for c in cdk.calls] == ["diff"] and df.resolves == []
+
+
+@pytest.mark.parametrize("data_versions, ddb, said", [
+    pytest.param(_botocore_error("AccessDeniedException"), None, "读取 /vfy-backend/data-versions（这个后端记下的数据版本）失败",
+                 id="read-failed"),
+    pytest.param(_dv_json(**{_RF: _bumped(_RF)}), _Ddb(table=_index("CREATING")), "正在建立（状态 CREATING）", id="creating"),
+    pytest.param(_dv_json(**{_RF: _bumped(_RF)}), _Ddb(table=_index("ACTIVE"), pages=[_botocore_error("ThrottlingException")]),
+                 "读取运行状态表 vfy-runs（数未结束的 run）失败", id="query-failed"),
+])
+def test_diff_exits_2_before_cdk_when_reading_or_counting_fails(cdk, df, monkeypatch, capsys, data_versions, ddb, said):
+    """--diff 读数据版本参数失败与计数失败属于调用 cdk 之前的阶段：以退出码 2 结束，不读项目记录、不调 cdk；diff 本来不改动账户，
+    说明不补「没有改动账户」那一句。"""
+    import copy
+
+    rc, calls = _diff_with(monkeypatch, cdk, df, data_versions=data_versions, ddb=copy.deepcopy(ddb))
+    assert rc == EXIT_PRECONDITION
+    err = capsys.readouterr().err
+    assert said in err and "本次没有改动账户" not in err and provider_cli.DATA_VERSION_HOLD not in err
+    assert "project" not in calls and cdk.calls == []
+
+
+@pytest.mark.parametrize("verb", ("synth", "destroy"))
+def test_synth_only_and_destroy_neither_read_the_stack_nor_the_data_versions(cdk, df, verb, tmp_path, monkeypatch, capsys):
+    """--synth-only 与 destroy 不做这项检查：不读 stack、不读数据版本参数，不输出这一项，照常调 cdk。"""
+    monkeypatch.chdir(tmp_path)
+    calls = _stub_backend(monkeypatch, stack_exists=True, stored="default", data_versions=_dv_json(**{_RF: _bumped(_RF)}))
+    method, args = _verb_call(verb, "--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-")
+    assert method(args) == 0
+    assert calls == [] and "数据版本" not in capsys.readouterr().err
+    assert len(cdk.calls) == 1
+
+
+def test_the_count_against_a_real_runs_table_shape_counts_only_the_live_group(monkeypatch):
+    """计数的请求形态经 botocore 与 moto 核一遍：runs 表带状态分组索引（键与投影同 stack），三个 `live` 分组的 run、两个已结束的 run，
+    读到 3 个；表没有这个索引时归数不出。真实表上的读量与最终一致的滞后要部署之后核，这里不证。"""
+    import boto3
+    from moto import mock_aws
+
+    for var, value in (("AWS_ACCESS_KEY_ID", "t"), ("AWS_SECRET_ACCESS_KEY", "t")):
+        monkeypatch.setenv(var, value)
+    target = provider_cli.Provider._resolve_target(_parse("--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-"))
+    with mock_aws():
+        ddb = boto3.client("dynamodb", region_name="us-east-1")
+        monkeypatch.setattr(provider_cli, "_make_ddb_client", lambda **kw: ddb)
+
+        def create(name: str, *, with_index: bool) -> None:
+            attrs = [{"AttributeName": "run_id", "AttributeType": "S"}, {"AttributeName": "item_type", "AttributeType": "S"}]
+            extra = {}
+            if with_index:
+                attrs.append({"AttributeName": names.STATE_STATUS_GROUP_ATTR, "AttributeType": "S"})
+                extra["GlobalSecondaryIndexes"] = [{
+                    "IndexName": names.RUNS_STATUS_GROUP_GSI,
+                    "KeySchema": [{"AttributeName": names.STATE_STATUS_GROUP_ATTR, "KeyType": "HASH"},
+                                  {"AttributeName": "run_id", "KeyType": "RANGE"}],
+                    "Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": [names.STATE_WORKER_TASK_DEF_ARNS_ATTR]}}]
+            ddb.create_table(TableName=name, KeySchema=[{"AttributeName": "run_id", "KeyType": "HASH"},
+                                                        {"AttributeName": "item_type", "KeyType": "RANGE"}],
+                             AttributeDefinitions=attrs, BillingMode="PAY_PER_REQUEST", **extra)
+
+        create(target.runs_table, with_index=True)
+        for run_id, group in (("r1", "live"), ("r2", "live"), ("r3", "live"), ("r4", "passed"), ("r5", "error")):
+            ddb.put_item(TableName=target.runs_table, Item={
+                "run_id": {"S": run_id}, "item_type": {"S": names.RUNS_STATE_ITEM},
+                names.STATE_STATUS_GROUP_ATTR: {"S": group}})
+        assert provider_cli._count_live_runs(target) == provider_cli.LiveRuns(3)
+        ddb.delete_table(TableName=target.runs_table)
+        create(target.runs_table, with_index=False)
+        assert provider_cli._count_live_runs(target).count is None

@@ -424,3 +424,101 @@ def test_doctor_detail_when_the_contents_are_unreadable_carries_the_excerpt():
     detail = dv.doctor_detail(compared, cli_version="1.5.0", release=NO_RELEASE)
     assert detail == (f'{DV_PATH} 的内容读不懂：{{"v": 1}}。{_pairs({f: "后端读不懂" for f in LOCAL})}'
                       "（后端没有记下发行版本；本机 gherkai 1.5.0）")
+
+
+def test_a_read_failure_also_offers_the_fact_without_the_remedy():
+    """读取失败的说明分两半：`fact` 只陈述读哪个参数、在哪个区域、得到什么错误；整句另接处理办法。deploy 在 cdk 之后读取失败时接的是
+    部署四步共用的收尾句，用的是前一半。"""
+    with pytest.raises(dv.DataVersionsReadError) as caught:
+        _read(error=_client_error("AccessDeniedException", "not authorized"))
+    fact = caught.value.fact
+    assert fact.startswith(f"在区域 us-east-1 读取 {DV_PATH}（这个后端记下的数据版本）失败：") and fact.endswith("。")
+    assert "AccessDeniedException" in fact and "请核对" not in fact
+    assert str(caught.value) == f"{fact}请核对前缀、凭证、权限与区域后重新执行。"
+
+
+# ---- deploy 的数据版本表与 cdk 之后比不上时的一句 ----
+
+def _table_rows(text: str) -> dict[str, list[str]]:
+    rows = {}
+    for line in text.splitlines():
+        cells = [c.strip() for c in line.strip().strip("│").split("│")]
+        if len(cells) == 3 and cells[0] in dv.DATA_VERSION_LABELS.values():
+            rows[cells[0]] = cells[1:]
+    return rows
+
+
+@pytest.fixture
+def _plain_tables(monkeypatch):
+    from gherkai_runtime import textui
+
+    monkeypatch.setattr(textui, "use_color", lambda: False)
+    monkeypatch.setattr(textui, "output_width", lambda: textui.NO_WRAP_WIDTH)
+
+
+@pytest.mark.parametrize("release, clause", [
+    (RELEASE, "后端记下的发行版本：1.5.2"), (UNKNOWN, "后端记下的发行版本：未知"), (NO_RELEASE, "后端没有记下发行版本"),
+    (RELEASE_FAILED, "未能读取后端记下的发行版本：AccessDenied: no"),
+], ids=["recorded", "unknown", "not-recorded", "read-failed"])
+def test_deploy_report_has_a_header_with_both_releases_and_three_rows(_plain_tables, release, clause):
+    """deploy 的数据版本表：表头写两边的发行版本（版本戳不存在写没有记下，不用「也没有记下」的写法：stack 已在），三行列全三个号、
+    相同的号也列，不加固定话。"""
+    backend = {**LOCAL, names.RUN_RECORD_FORMAT_FIELD: LOCAL[names.RUN_RECORD_FORMAT_FIELD] + 1}
+    report = dv.deploy_report(dv.compare_data_versions(_recorded(backend)), cli_version="1.6.0", release=release)
+    assert report.splitlines()[0] == f"后端记下的数据版本与本次的不同（{clause}，本次是 gherkai 1.6.0）："
+    assert _table_rows(report) == {dv.DATA_VERSION_LABELS[f]: [str(backend[f]), str(LOCAL[f])] for f in LOCAL}
+    assert DATA_VERSIONS_MUST_MATCH not in report and "未记下" not in report and "读不懂" not in report
+
+
+def test_deploy_report_writes_the_missing_and_the_unreadable_backend_side(_plain_tables):
+    """后端没有记下：后端一格写「未记下」，随后一句「这个后端没有记下数据版本」；读不懂：写「读不懂」，随后那一句带原值的前一段。
+    这两种情形的表头只作表的标题，不说后端记下的数据版本与本次的不同：后端没有读得出的值。本次一侧取不到发行版本写「未知」。"""
+    missing = dv.compare_data_versions(dv.BackendDataVersions(prefix="gherkai-", region="us-east-1", found=False))
+    report = dv.deploy_report(missing, cli_version=None, release=NO_RELEASE)
+    assert report.splitlines()[0] == "后端与本次的数据版本（后端没有记下发行版本，本次是 gherkai 未知）："
+    assert _table_rows(report) == {dv.DATA_VERSION_LABELS[f]: ["未记下", str(LOCAL[f])] for f in LOCAL}
+    assert report.splitlines()[-1] == "这个后端没有记下数据版本。"
+    unreadable = dv.compare_data_versions(dv.BackendDataVersions(prefix="gherkai-", region="us-east-1", found=True,
+                                                                 excerpt='{"v": 1}'))
+    report = dv.deploy_report(unreadable, cli_version="1.6.0", release=RELEASE)
+    assert report.splitlines()[0] == "后端与本次的数据版本（后端记下的发行版本：1.5.2，本次是 gherkai 1.6.0）："
+    assert _table_rows(report) == {dv.DATA_VERSION_LABELS[f]: ["读不懂", str(LOCAL[f])] for f in LOCAL}
+    assert report.splitlines()[-1] == '这个后端记下的数据版本读不懂：{"v": 1}'
+
+
+def test_no_deploy_report_or_after_cdk_sentence_when_everything_matches():
+    with pytest.raises(ValueError):
+        dv.deploy_report(dv.compare_data_versions(_recorded()), cli_version="1.6.0", release=RELEASE)
+    with pytest.raises(ValueError):
+        dv.deploy_after_cdk_message(dv.compare_data_versions(_recorded()), cli_version="1.6.0", release=RELEASE)
+
+
+def test_the_after_cdk_sentence_follows_the_sample_and_gives_no_rerun_hint():
+    """cdk 之后比不上：与「说明的要点」表那一行的样例同构——stack 已生效、比不上的号在两边的值、两边的发行版本、后三步都没有做、
+    固定话；几个号都不同时逐个列出；不给重新执行 gherkai deploy 的提示。"""
+    rf = names.RUN_RECORD_FORMAT_FIELD
+    one = dv.compare_data_versions(_recorded({**LOCAL, rf: LOCAL[rf] + 1}))
+    said = dv.deploy_after_cdk_message(one, cli_version="1.6.0", release=dv.BackendRelease(dv.ReleaseRecord.RECORDED,
+                                                                                            value="1.7.0"))
+    assert said == (f"本次部署的 stack 已生效，后端现在记下的数据版本与本次部署的不同：run 记录格式版本 后端 {LOCAL[rf] + 1} · "
+                    f"本次 {LOCAL[rf]}（后端记下的发行版本：1.7.0，本次是 gherkai 1.6.0）。"
+                    f"本次没有同步基础镜像、没有初始化默认指针、没有重派生既有变体。{DATA_VERSIONS_MUST_MATCH}")
+    wp = names.WORKER_PROTOCOL_FIELD
+    two = dv.compare_data_versions(_recorded({**LOCAL, rf: LOCAL[rf] + 1, wp: LOCAL[wp] + 2}))
+    said = dv.deploy_after_cdk_message(two, cli_version=None, release=UNKNOWN)
+    assert (f"：run 记录格式版本 后端 {LOCAL[rf] + 1} · 本次 {LOCAL[rf]}；worker 协议版本 后端 {LOCAL[wp] + 2} · 本次 {LOCAL[wp]}"
+            "（后端记下的发行版本：未知，本次是 gherkai 未知）。") in said
+    assert said.count(DATA_VERSIONS_MUST_MATCH) == 1 and "gherkai deploy" not in said and "重新执行" not in said
+
+
+def test_the_after_cdk_sentence_names_the_parameter_when_nothing_is_recorded_or_it_is_unreadable():
+    missing = dv.compare_data_versions(dv.BackendDataVersions(prefix="acme-", region="eu-west-1", found=False))
+    said = dv.deploy_after_cdk_message(missing, cli_version="1.6.0", release=NO_RELEASE)
+    assert said.startswith("本次部署的 stack 已生效，在区域 eu-west-1 的 /acme-backend/data-versions 读不到后端现在记下的数据版本："
+                           f"run 记录格式版本 后端未记下 · 本次 {LOCAL[names.RUN_RECORD_FORMAT_FIELD]}；")
+    assert "（后端没有记下发行版本，本次是 gherkai 1.6.0）。" in said
+    unreadable = dv.compare_data_versions(dv.BackendDataVersions(prefix="gherkai-", region="us-east-1", found=True,
+                                                                 excerpt="oops"))
+    said = dv.deploy_after_cdk_message(unreadable, cli_version="1.6.0", release=RELEASE_FAILED)
+    assert said.startswith(f"本次部署的 stack 已生效，后端现在记下的数据版本读不懂（{DV_PATH} 的内容：oops）：")
+    assert "（未能读取后端记下的发行版本：AccessDenied: no，本次是 gherkai 1.6.0）。" in said

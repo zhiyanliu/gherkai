@@ -1,8 +1,8 @@
 """agent skill 里 `deploy` / `destroy` 那批命令 token 对照 provider 的真 parser（ADR 0043 决策六）。
 
 **为什么这条护栏在这里、不在 `cli/tests/test_skill.py`**：`deploy` 段的 flag 按来源分两刀——前端自己声明的中立
-flag（`--provider` / `--diff` / `--synth-only` / `--bootstrap` / `--require-approval` / `--allow-vpc-change`）
-在 provider 未加载时也挂在主 parser 上，仍在 `cli/tests` 比对；provider 贴的选项与子动词（`--prefix` /
+flag（`--provider` / `--diff` / `--synth-only` / `--bootstrap` / `--require-approval` / `--allow-vpc-change` /
+`--allow-data-version-change`）在 provider 未加载时也挂在主 parser 上，仍在 `cli/tests` 比对；provider 贴的选项与子动词（`--prefix` /
 `--vpc` / `--stop-timeout` / `--region` / `--profile`、`push-worker` / `list-workers`）在 provider=None 时**不存在**。
 provider 住 `gherkai[deploy-aws]` optional extra、只有部署方装（ADR 0037 决策 6），前端的测试不该强依赖它，故这批
 放本包。
@@ -42,13 +42,14 @@ def _build(verb: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=f"gherkai {verb}", conflict_handler="resolve")
     parser.add_argument("--provider", default=None)
     if verb == "deploy":
-        # 三个互斥的「不真部署」动作 + 两个被 provider 精确化的中立 flag（destroy 上前端只声明 --provider）
+        # 三个互斥的「不真部署」动作 + 三个被 provider 精确化的中立 flag（destroy 上前端只声明 --provider）
         action = parser.add_mutually_exclusive_group()
         action.add_argument("--diff", action="store_true")
         action.add_argument("--synth-only", default=None)
         action.add_argument("--bootstrap", action="store_true")
         parser.add_argument("--require-approval", default=None)
         parser.add_argument("--allow-vpc-change", action="store_true")
+        parser.add_argument("--allow-data-version-change", action="store_true")
     Provider().add_arguments(parser)
     return parser
 

@@ -52,11 +52,11 @@
 
 **①→② 之间的提交会被拒绝，这是预期行为**：提交侧四个 cloud 入口（`submit` / `status` / `list-runs` / `explain`）都先经过 `compose.check_backend_skew`，CLI 新于后端 → `SKEW_BLOCK` → 退出码 2、**无放行口**；② 执行完即恢复。不希望改动本机安装的部署方可以用 `uvx --from 'gherkai[deploy-aws]==X.Y.Z' gherkai deploy` 先升级后端。
 
-**② 结束时新加的 GSI 可能仍在回填**：给已有的 runs 表加索引（如 `status_group-run_id-index`）时，DynamoDB 在后台为已有且带 `status_group` 属性的 STATE item 回填，CloudFormation 发起建索引后不等回填完成就继续更新。建索引期间（`DescribeTable` 里该索引的 `IndexStatus` 为 `CREATING`，回填也在这一阶段）`list-runs` 以退出码 2 结束并说明须等索引就绪，清理跳过这一趟、不注销任何 revision；`run`、`submit` 与 `status` 不用这个索引，不因它尚未就绪而被拦截。索引 `ACTIVE` 之前这张表也不能再被更新，这段时间里再次执行要改 runs 表的 `gherkai deploy` 会失败。权威：[ADR 0041](../adr/0041-agent-facing-cli-affordances.md) 决策七「更早的索引形态」与「索引就绪判据」条，清理一侧见 [ADR 0038](../adr/0038-worker-image-delivery.md)「不变量」清理 pass 条。
+**② 结束时新加的 GSI 可能仍在回填**：给已有的 runs 表加索引（如 `status_group-run_id-index`）时，DynamoDB 在后台为已有且带 `status_group` 属性的 STATE item 回填，CloudFormation 发起建索引后不等回填完成就继续更新。建索引期间（`DescribeTable` 里该索引的 `IndexStatus` 为 `CREATING`，回填也在这一阶段）`list-runs` 以退出码 2 结束并说明须等索引就绪，清理跳过这一趟、不注销任何 revision；`run`、`submit` 与 `status` 不用这个索引，不因它尚未就绪而被拦截。索引 `ACTIVE` 之前这张表也不能再被更新，这段时间里再次执行要改 runs 表的 `gherkai deploy` 会失败；数据版本要变的 `gherkai deploy` 与 `--diff` 在数未结束的 run 时读到索引正在建立，同样以退出码 2 结束、说明请等它就绪之后再执行（[ADR 0037](../adr/0037-distribution-and-packaging.md) 决策 7「`deploy` 入口的检查」）。权威：[ADR 0041](../adr/0041-agent-facing-cli-affordances.md) 决策七「更早的索引形态」与「索引就绪判据」条，清理一侧见 [ADR 0038](../adr/0038-worker-image-delivery.md)「不变量」清理 pass 条。
 
-**③ 不能提前到 ② 之前**：`push-worker` / `list-workers` 各自带同一道 skew 闸（`workers._skew_gate`）拦截此情形：CLI 新于后端时以退出码 2 结束，并输出一行以「不提供放行选项的原因：」开头的说明。`gherkai deploy` 的四步不做这道前置（理由见 ADR 0038「命令族」节 `push-worker` 与 `list-workers` 的前置条）。
+**③ 不能提前到 ② 之前**：`push-worker` / `list-workers` 各自带同一道 skew 闸（`workers._skew_gate`）拦截此情形：CLI 新于后端时以退出码 2 结束，并输出一行以「不提供放行选项的原因：」开头的说明。`gherkai deploy` 的后三步不经 `push-worker` 的前置：开头另读一次数据版本参数、与本次部署的三个常量比，比不上或读取失败即后三步都不做（`workers.run_deploy_steps`，退出码与提示见下段；理由见 [ADR 0038](../adr/0038-worker-image-delivery.md)「命令族」节 `push-worker` 与 `list-workers` 的前置条）。
 
-**② 内部的顺序同样固定**：第 1 步（把模板 revision ARN 登记进 SSM）是 **stack 资源**、随 cdk 事务；第 2/3/4 步在 cdk 之后执行。故 cdk 成功而后三步失败 → 以退出码 **1** 结束，且提示「stack 已生效；worker 镜像步骤未完成。排除上面的原因之后可以重新执行 `gherkai deploy --prefix P --region R …`。」（P、R 是这次部署的前缀与 region，部署时给过 `--profile` 的另带它）——归并为 2（语义是「什么都没发生」）会误导。
+**② 内部的顺序同样固定**：第 1 步（把模板 revision ARN 登记进 SSM）是 **stack 资源**、随 cdk 事务；第 2/3/4 步在 cdk 之后执行。故 cdk 成功而后三步失败 → 以退出码 **1** 结束，且提示「stack 已生效；worker 镜像步骤未完成。排除上面的原因之后可以重新执行 `gherkai deploy --prefix P --region R …`。」（P、R 是这次部署的前缀与 region，部署时给过 `--profile` 的另带它）——归并为 2（语义是「什么都没发生」）会误导。例外是后三步开头重读数据版本比不上：退出码同样是 **1**，说明陈述 stack 已生效、后端现在记下的值与本次部署的值、后三步都没有做，**不给**重新执行的提示；这次读取本身失败时照上面那句提示。权威与理由：[ADR 0038](../adr/0038-worker-image-delivery.md)「四步的失败语义」。
 
 操作步骤与命令样例不在本文重复，见 [`docs/user-guide/cloud-backend.md`](../user-guide/cloud-backend.md)（版本与升级、worker 镜像 variant 两节）。
 
@@ -76,7 +76,7 @@
 | 退出码 2，提示「读不到 worker task-def 模板（SSM `worker-template/<engine>`）」 | 本 prefix 从未执行过 `gherkai deploy`（或上次部署所用的 CLI 版本尚无镜像机制） | `workers._template_arn` |
 | `deploy` 调整了 cpu / `stopTimeout`，但 variant 仍以旧配置运行 | ② 的第 4 步（重派生）未完成：revision 是不可变快照、不继承模板变更 | `workers.rederive_variants`（按模板 ARN 判定、幂等；`pushed_at` 保留原值，镜像内容不变） |
 | 提交以退出码 2 结束，提示「产物前缀不一致」 | 推进器 Lambda 的 `REPORT_DIR` 与提交侧 `--report-dir` 不同（前者 IaC 有意不注入、由 handler 缺省供给） | `compose.preflight_cloud_resources` |
-| `deploy` 以退出码 1 结束并提示「stack 已生效，但同步基础镜像要 pull/push——deploy 的机器需要容器引擎」 | ② 的第 2 步未执行：纯发行版要求部署机具备容器引擎，探活失败即**硬失败**，第 3/4 步与清理 pass 均未执行——安装后重新运行 `gherkai deploy`（幂等收敛）。非纯发行版不探测容器引擎，第 2 步整步跳过并输出一条警告，第 3/4 步照常执行 | `workers.run_deploy_steps`（探活分支退出码 1）/ `workers.sync_base`（非纯发行版跳过；判据 `compose.is_pure_release`）；cdk 前那句预告在 `cli.Provider.deploy` |
+| `deploy` 以退出码 1 结束并提示「同步基础镜像要 pull/push，deploy 的机器需要容器引擎」与「stack 已生效；worker 镜像步骤未完成」 | ② 的第 2 步未执行：纯发行版要求部署机具备容器引擎，探活失败即**硬失败**，第 3/4 步与清理 pass 均未执行——装好之后可以重新执行 `gherkai deploy`。非纯发行版不探测容器引擎，第 2 步整步跳过并输出一条警告，第 3/4 步照常执行 | `workers.run_deploy_steps`（探活分支退出码 1）/ `workers.sync_base`（非纯发行版跳过；判据 `compose.is_pure_release`）；cdk 前那句预告在 `cli.Provider.deploy` |
 | `list-workers` 里 revision 比 variant 多 | 正常现象：已退休 / 孤儿 revision 正等待清理 pass（见 §5），`_pending_cleanup` 逐条列出原因（只列不在任何映射里的 revision；带退休标签的为 `retired`，还没有的为 `orphan`） | `workers.list_workers` |
 
 `gherkai doctor --backend cloud --prefix …` 是这张表的只读版：一次性输出身份、后端版本比对、资源与三个 Lambda、报告前缀一致性、默认 variant 指针与**逐引擎的 revision 解析**（即上表「没有读到变体的有效登记」那行的只读探针，至少一个引擎解析成功即算通过），云端 task-def 的停止宽限与本机 worker 自报的最短收尾宽限之间的比对（可选项；本机没有该引擎 worker 时跳过该引擎），Device Farm 项目记录（部署是否启用设备支持）与项目里未结束的远程访问会话（两项都是可选项），以及部署工具链（Node / cdk / 容器引擎）。

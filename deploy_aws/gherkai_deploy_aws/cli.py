@@ -13,8 +13,8 @@ CLI 前端负责：
 - 声明 **provider 中立的命令面 flag** 并据其选调本类哪个方法（ADR 0037 决策 6「命令面」）：
   `--diff` → `diff`、`--synth-only DIR` → `synth_only`（DIR 落 `args.synth_only`）、`--bootstrap` →
   `bootstrap`，都不给 → `deploy`；`gherkai destroy` → `destroy`；
-- 先声明 `--require-approval` 与 `--allow-vpc-change` 的**中立版**，使 `deploy --help` 在**没装任何 provider**
-  时也列得出这两个动作选项；
+- 先声明 `--require-approval`、`--allow-vpc-change` 与 `--allow-data-version-change` 的**中立版**，使 `deploy --help` 在
+  **没装任何 provider** 时也列得出这三个动作选项；
 - 把 CLI 自身的发行版本放进 `args.version`；取不到时（未装成包）这一项可以为空或缺席，provider 不自报、按取不到传
   `unknown`，任何动作都不因此拒绝（ADR 0037 决策 6「版本戳」，见 `_cli_version`）；
 - `gherkai doctor` 时若 provider 提供**可选**的 `doctor(args) -> list[dict]`（每项 `{name, ok, detail}` + 可选 `required`
@@ -23,18 +23,21 @@ CLI 前端负责：
 
 Provider 负责（CLI 一概不懂）：`--prefix`/`--vpc`/`--stop-timeout` 三个 context 配置项 + AWS 概念的
 `--region`/`--profile`（CLI 前端不在 deploy/destroy 子命令上声明这五个）、context 拼装、`cdk.json` 生成、
-cdk CLI 调用、VPC 取值三态比对、工具链前置检查（Node ≥ 22 与 cdk CLI 可定位，见 `_toolchain_gate`），以及云端 Device Farm
-项目 `{prefix}devices`：deploy 在 VPC 取值三态之后、cdk 之前找回或建立它（经 `gherkai_runtime.devicefarm`），ARN 作为命令
+cdk CLI 调用、VPC 取值三态比对、数据版本检查（deploy 与 --diff 在 cdk 之前读后端记下的数据版本、有不同时数未结束的 run，见
+`_check_data_versions`；cdk 之后的三步开头的重读在 `workers.run_deploy_steps`，ADR 0037 决策 7「`deploy` 入口的检查」）、
+工具链前置检查（Node ≥ 22 与 cdk CLI 可定位，见 `_toolchain_gate`），以及云端 Device Farm
+项目 `{prefix}devices`：deploy 在 VPC 取值三态与数据版本检查之后、cdk 之前找回或建立它（经 `gherkai_runtime.devicefarm`），ARN 作为命令
 派生的 context `device_farm_project` 交给 stack；diff / --synth-only / destroy 不建立项目，只读 SSM 现值，diff 另用 GetProject
 核对记录的项目是否还在（ADR 0051 决策 10，见 `_resolve_device_farm_project_for_deploy` 与 `_stored_device_farm_project`）。
 
-**`--require-approval` / `--allow-vpc-change` 是有意的两层声明**：前端给中立版（provider 缺席时帮助不残缺），
-本类**再声明一次**带 AWS 语义的版本（`--require-approval` 的取值是 cdk 的三个审批级别，能 `choices` 校验；
-`--allow-vpc-change` 的措辞要点名 VPC 取值三态）。前端的 subparser 开了 `conflict_handler="resolve"`，同名即
-以后贴的（本类）为准——两层不是重复真源，是「中立占位 + provider 精确化」。两层都**只贴 deploy**：destroy
-不消费它们（不做 VPC 取值三态比对，cdk destroy 也没有 `--require-approval`），前端的中立版同样只在 deploy 上。
-本类另经 `getattr` 容忍它们彻底缺席（别的前端）：缺 `--allow-vpc-change` 即一律不放行（fail-closed）、
-缺 `--require-approval` 即交给 cdk 默认。
+**`--require-approval` / `--allow-vpc-change` / `--allow-data-version-change` 是有意的两层声明**：前端给中立版（provider 缺席时
+帮助不残缺），本类**再声明一次**带 AWS 语义的版本（`--require-approval` 的取值是 cdk 的三个审批级别，能 `choices` 校验；
+`--allow-vpc-change` 的措辞要点名 VPC 取值三态；`--allow-data-version-change` 的帮助按规则陈述部署之后的后果，ADR 0037 决策 7
+「输出只陈述事实」）。前端的 subparser 开了 `conflict_handler="resolve"`，同名即
+以后贴的（本类）为准——两层不是重复真源，是「中立占位 + provider 精确化」。三个都**只贴 deploy**：destroy
+不消费它们（不做 VPC 取值三态比对与数据版本检查，cdk destroy 也没有 `--require-approval`），前端的中立版同样只在 deploy 上。
+本类另经 `getattr` 容忍它们彻底缺席（别的前端）：缺 `--allow-vpc-change` 或 `--allow-data-version-change` 即一律不放行
+（fail-closed）、缺 `--require-approval` 即交给 cdk 默认。
 
 ## worker 镜像子动词（ADR 0038 命令族）
 
@@ -46,10 +49,12 @@ cdk CLI 调用、VPC 取值三态比对、工具链前置检查（Node ≥ 22 �
 ## 退出码
 
 `0` 成功；`2` **前置/校验失败**（Node 缺失或 cdk CLI 定位不到、VPC 取值不符或无记录、prefix/region/profile 解析不出
-（`--profile` 名不存在等，见 `_resolve_target_or_report`）、读后端失败（含读不到 SSM 里的 Device Farm 项目记录、记录不是合法的项目 ARN、diff 核对记录里的项目时
-遇到权限以外的错误）、同名 Device Farm 项目不止一个、容器引擎名不认、push-worker 与 list-workers 的数据版本拦截与 push-worker 的架构拦截——部署方可修，对齐 CLI 既有
-preflight 退出码 2 的口径）；**`1`** 表示 cdk 已成功而 worker 镜像四步失败（账户已被改动，排除原因后可以重新执行 `gherkai deploy`，
-ADR 0038），或 deploy 在 cdk 之前找回或建立 Device Farm 项目时遇到权限以外的错误（限流、网络、服务端故障；不猜测，
+（`--profile` 名不存在等，见 `_resolve_target_or_report`）、读后端失败（含读不到 stack、读不到 SSM 里的 Device Farm 项目记录、记录不是合法的项目 ARN、diff 核对记录里的项目时
+遇到权限以外的错误）、同名 Device Farm 项目不止一个、容器引擎名不认、deploy 与 --diff 读数据版本参数或数未结束的 run 失败、deploy 的
+数据版本要变而读到未结束的 run 或数不出且没带 `--allow-data-version-change`、push-worker 与 list-workers 的数据版本拦截与
+push-worker 的架构拦截——部署方可修，对齐 CLI 既有 preflight 退出码 2 的口径；这些都在 cdk 之前，账户没有改动）；**`1`** 表示
+cdk 已成功而 worker 镜像四步失败（账户已被改动；含后三步开头重读数据版本时比不上或读取失败，ADR 0038「四步的失败语义」），或
+deploy 在 cdk 之前找回或建立 Device Farm 项目时遇到权限以外的错误（限流、网络、服务端故障；不猜测，
 stack 未改动，重新运行会沿用已建立的同名项目，ADR 0051 决策 10）；其余是 cdk CLI 自己的返回码（原样透传，
 别把 cdk 的失败压成自己的码）。
 """
@@ -64,6 +69,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from gherkai_deploy_aws import names
@@ -161,9 +167,16 @@ def _make_sts_client(*, region, profile):
 
 
 def _make_ssm_client(*, region, profile):
-    """boto3 ssm client（读生效 VPC 取值参数）。"""
+    """boto3 ssm client（读生效 VPC 取值参数、数据版本参数与版本戳）。"""
     import boto3
     return boto3.session.Session(profile_name=profile, region_name=region).client("ssm")
+
+
+def _make_ddb_client(*, region, profile):
+    """boto3 低层 dynamodb client（数未结束的 run：runs 表的 `DescribeTable` 与状态分组索引上的 `Query`）。计数只要响应里的条数，
+    用低层 client 而不是 Table 资源，不经资源的类型转换。"""
+    import boto3
+    return boto3.session.Session(profile_name=profile, region_name=region).client("dynamodb")
 
 
 def _has_aws_credentials(*, profile) -> bool:
@@ -260,6 +273,107 @@ def _read_stored_vpc_spec(ssm, prefix: str) -> str | None:
     return (resp["Parameter"]["Value"] or "").strip() or None
 
 
+# ---------------------------------------------------------------------------
+# 数据版本检查里的数未结束的 run（ADR 0037 决策 7「`deploy` 入口的检查」「数未结束的 run」条）
+# ---------------------------------------------------------------------------
+
+# 默认不继续时固定的结尾（同一决策「输出只陈述事实」）：不随情形变化，不承诺带旗标之后的结果
+DATA_VERSION_HOLD = "本次没有改动账户。要继续部署，带 --allow-data-version-change 再执行。"
+# deploy 在检查里以退出码 2 结束、旗标不起作用时（读参数失败、计数失败）补在说明之后的一句；--diff 本来就不改动账户，不补
+_ACCOUNT_UNTOUCHED = "本次没有改动账户。"
+# 计数前核索引时，数不出、带旗标可以继续的只有这一种索引状态（另两种是表不存在与索引不存在）；其余不能查询的状态归计数失败
+_INDEX_DELETING = "DELETING"
+# 计数失败里唯一给出等待提示的状态：索引正在建立，等它就绪就数得出
+_INDEX_CREATING = "CREATING"
+
+
+@dataclass(frozen=True)
+class LiveRuns:
+    """数未结束的 run 的结果：`count` 是读到的个数，数不出时为 None；`reason` 是数不出的原因那半句，只有核索引时确认后端形态不合约定
+    的三种情形（表不存在、索引不存在、索引正在删除）带它，后端无值或接口版本也要变时不读表、为 None（三行表格已陈述原因）。
+    计数失败不在其内，抛 `LiveRunsCountFailed`。"""
+
+    count: int | None
+    reason: str | None = None
+
+    @property
+    def sentence(self) -> str:
+        """跟在三行之后的那一句：读到几个写几个（读到 0 个也写），不写「没有」；数不出时写无法确认（计数是最终一致的读）。"""
+        if self.count is not None:
+            return f"后端里读到 {self.count} 个未结束的 run。"
+        return f"{self.reason or ''}无法确认后端里有几个未结束的 run。"
+
+
+class LiveRunsCountFailed(Exception):
+    """数未结束的 run 失败：`DescribeTable` 或 `Query` 出错，或状态分组索引正在建立、状态认不出、没有给出状态。`str(exc)` 是给部署方
+    的整句；带不带 `--allow-data-version-change` 都以退出码 2 结束：等一会儿就数得出、或工具并没有确认后端形态不合约定，放行等于
+    在没有完成计数时改动账户。"""
+
+
+def _index_not_countable(table: str, status: str | None) -> str:
+    """状态分组索引在、而状态不能查询时的一句：正在建立写出状态并请等它就绪，状态认不出或缺状态各写所见的事实。"""
+    index = names.RUNS_STATUS_GROUP_GSI
+    if status == _INDEX_CREATING:
+        return (f"运行状态表 {table} 上的索引 {index} 正在建立（状态 {status}），现在数不了未结束的 run。"
+                "请等它就绪之后再执行。")
+    if status is None:
+        return f"运行状态表 {table} 上的索引 {index} 没有给出状态，没有数未结束的 run。"
+    return f"运行状态表 {table} 上的索引 {index} 的状态是 {status}，不是可以查询的状态，没有数未结束的 run。"
+
+
+def _count_read_failure(table: str, exc: BaseException) -> str:
+    return f"读取运行状态表 {table}（数未结束的 run）失败：{exc}。请核对凭证、权限与区域后重新执行。"
+
+
+def _query_live_count(ddb, table: str) -> int:
+    """对状态分组索引的 `live` 分组做 `Query`（`Select=COUNT`），按 `LastEvaluatedKey` 翻页、累加每页的 `Count`。不加过滤：过滤在读取
+    之后才应用、不减少读量；非终态 run 共用这一个分组，一次查询就覆盖全部非终态，别的格式写出、还没被结束的 run 也在里面（状态分组
+    属于公共部分）。走索引的 Query、不 Scan：runs 表随历史单调增长。"""
+    total, token = 0, None
+    while True:
+        kwargs = {
+            "TableName": table,
+            "IndexName": names.RUNS_STATUS_GROUP_GSI,
+            "Select": "COUNT",
+            "KeyConditionExpression": "#g = :g",
+            "ExpressionAttributeNames": {"#g": names.STATE_STATUS_GROUP_ATTR},
+            "ExpressionAttributeValues": {":g": {"S": names.STATUS_GROUP_LIVE}},
+        }
+        if token:
+            kwargs["ExclusiveStartKey"] = token
+        resp = ddb.query(**kwargs)
+        total += resp["Count"]
+        token = resp.get("LastEvaluatedKey")
+        if not token:
+            return total
+
+
+def _count_live_runs(target) -> LiveRuns:
+    """数这个后端里未结束的 run：先以 runs 表的 `DescribeTable` 核状态分组索引（放行的状态与列举 run 的命令同一个判据，
+    `compose.RunListIndexState.queryable`），再对 `live` 分组计数。核索引的结果里，数不出的只有三种：表不存在、表在而索引不存在、
+    索引的状态是 `DELETING`；其余不能查询的状态与任何读取错误都抛 `LiveRunsCountFailed`。"""
+    from gherkai_runtime import compose
+
+    table = target.runs_table
+    try:
+        ddb = _make_ddb_client(region=target.region, profile=target.profile)
+        state = compose.describe_run_list_index(ddb, table)
+    except Exception as exc:
+        if _error_code(exc) == "ResourceNotFoundException":
+            return LiveRuns(None, f"运行状态表 {table} 不存在，")
+        raise LiveRunsCountFailed(_count_read_failure(table, exc)) from exc
+    if not state.present:
+        return LiveRuns(None, f"运行状态表 {table} 上没有索引 {names.RUNS_STATUS_GROUP_GSI}，")
+    if state.status == _INDEX_DELETING:
+        return LiveRuns(None, f"运行状态表 {table} 上的索引 {names.RUNS_STATUS_GROUP_GSI} 正在删除，")
+    if not state.queryable:
+        raise LiveRunsCountFailed(_index_not_countable(table, state.status))
+    try:
+        return LiveRuns(_query_live_count(ddb, table))
+    except Exception as exc:
+        raise LiveRunsCountFailed(_count_read_failure(table, exc)) from exc
+
+
 class Provider:
     """AWS provider——`gherkai deploy` 族命令在 AWS 上的实现（接缝契约见模块头）。"""
 
@@ -293,15 +407,24 @@ class Provider:
             help="丢弃本机缓存的 CDK 环境查询结果（VPC/子网/AZ，见 --vpc default|<id> 的 from_lookup）重新查询；"
                  "默认复用缓存（CDK 标准做法，也避免每次为缺失查询预合成占位模板）",
         )
-        # 下面两个是**前端已声明的中立版的 AWS 精确化**（`conflict_handler="resolve"` 令本处生效，见模块头
-        # 「两层声明」）：一个加 cdk 的取值 `choices`、一个把措辞钉到 VPC 取值三态上。
-        # **只贴 deploy**：destroy 两个都不消费（不做 VPC 取值三态比对，cdk destroy 也没有 `--require-approval`），
-        # 贴上去就是 `--help` 里两个恒无效的选项。`prog` 认不出时仍贴（同 `_is_destroy_parser` 的降级口径：
+        # 下面三个是**前端已声明的中立版的 AWS 精确化**（`conflict_handler="resolve"` 令本处生效，见模块头
+        # 「两层声明」）：一个加 cdk 的取值 `choices`、一个把措辞钉到 VPC 取值三态上、一个按规则陈述数据版本变了之后的后果
+        # （ADR 0037 决策 7「输出只陈述事实」：部署之后的事由帮助文字按规则陈述，不由命令套到它读到的数上）。
+        # **只贴 deploy**：destroy 三个都不消费（不做 VPC 取值三态比对与数据版本检查，cdk destroy 也没有 `--require-approval`），
+        # 贴上去就是 `--help` 里三个恒无效的选项。`prog` 认不出时仍贴（同 `_is_destroy_parser` 的降级口径：
         # 无 prog 的 parser 要拿得到全集）。
         if not self._is_destroy_parser(parser):
             parser.add_argument(
                 "--allow-vpc-change", action="store_true",
                 help="放行一次 VPC 取值变更/首次登记（默认拦：取值与后端记录不符即以退出码 2 结束，先 --diff 核对变更集）",
+            )
+            parser.add_argument(
+                "--allow-data-version-change", action="store_true",
+                help="放行一次数据版本变更（默认拦：本次的数据版本与后端记下的不同，而后端里读到未结束的 run、或无法确认有几个时，"
+                     "以退出码 2 结束、不改动账户；--diff 列出两边的值与读到的个数）。部署之后，后端遇到记录格式版本或 worker "
+                     "协议版本与它不同、尚未结束的 run 时把这个 run 结束；数据版本与后端不同的 gherkai 不能向它提交，云端后端接口版本不同的"
+                     "执行云端命令时即结束；镜像的 worker 协议版本与后端不同的变体不能用于提交。读取数据版本或数未结束的 run 失败时"
+                     "本选项不起作用",
             )
             parser.add_argument(
                 "--require-approval", default=None,
@@ -416,8 +539,10 @@ class Provider:
 
     # ---- 命令面（CLI 前端据它自己的 flag 选调；每个方法自成一次完整调用）----
     def deploy(self, args) -> int:
-        """供给/更新后端。**先过 VPC 取值三态**（ADR 0037 决策 6），再找回或建立 Device Farm 项目（ADR 0051 决策 10），
-        过了才调 `cdk deploy`。项目排在三态之后：被三态拦下的部署不该先在账户里建出项目。"""
+        """供给/更新后端。读一次 stack 在不在，**先过 VPC 取值三态**（ADR 0037 决策 6），再过数据版本检查（ADR 0037 决策 7「`deploy`
+        入口的检查」），然后找回或建立 Device Farm 项目（ADR 0051 决策 10），过了才调 `cdk deploy`；cdk 成功之后执行 worker 镜像
+        后三步，它们开头另读一次数据版本（`workers.run_deploy_steps`）。项目排在两项检查之后：被拦下的部署不该先在账户里建出项目；
+        两项检查都只读，拦下时账户没有改动。"""
         # 工具链前置（Node + cdk CLI）先于 VPC 取值比对，理由见 `_toolchain_gate`。**cdk 可定位性必须也在这一关**：
         # 若只在调起 cdk 的 `_invoke_cdk` 里拦，就要等读过后端、比对过 VPC 取值之后才以退出码 2 结束，而那条路径上 cdk
         # 一行输出都没有——底下「失败原因见上方 cdk 输出」的提示会变成误导（它建议的 `--bootstrap` 也会以同样的原因失败）。
@@ -428,7 +553,7 @@ class Provider:
         # 容器引擎的两类问题也在这一关处置（本地、不花网络、不要凭证——deploy 机器需要容器引擎，
         # 同步基础镜像要 pull/push，ADR 0038「容器引擎口子」）：
         # - **名字不认**（env/flag 给了 podman）→ 纯参数问题，以退出码 2 结束、绝不动账户；
-        # - **装了但不可用 / 没装** → 只警告：退出码语义归 cdk 之后的四步（账户已改 → 退出码 1、重新运行幂等收敛）。
+        # - **装了但不可用 / 没装** → 只警告：退出码语义归 cdk 之后的四步（账户已改 → 退出码 1，排除原因后可以重新执行）。
         #   仍要提前说一声——cdk deploy 是分钟级动作，让人等到运行结束才知道「还差个 docker」是白等。
         engine = self._container_engine(args)
         if engine is None:
@@ -437,8 +562,9 @@ class Provider:
         if missing is not None:
             return missing
         # 目标只在这里解析一次，排在上面几道本地前置之后：不存在的 `--profile` 与漏给的 `--vpc` 同时出现时，报的仍是
-        # 缺 `--vpc`。target 依次传给 VPC 取值比对、项目找回或建立、cdk 与 worker 镜像步骤，后两步还带上入口处取得的
-        # version，各步用的是同一组值；说明里给出的部署命令按它带上定位的一段（`workers.deploy_command`）。
+        # 缺 `--vpc`。target 依次传给读 stack、VPC 取值比对、数据版本检查、项目找回或建立、cdk 与 worker 镜像步骤，数据版本检查、
+        # cdk 与 worker 镜像步骤还带上入口处取得的 version，各步用的是同一组值；说明里给出的部署命令按它带上定位的一段
+        # （`workers.deploy_command`）。
         from gherkai_deploy_aws import workers
         from gherkai_runtime import compose
 
@@ -456,7 +582,14 @@ class Provider:
                 print(f"警告：{probe}\n     stack 会照常部署，但之后的 worker 镜像步骤（同步基础镜像）会失败"
                       f"（退出码 1）；装好容器引擎后重新运行 `{workers.deploy_command(target, rest='…')}` 幂等收敛。",
                       file=sys.stderr)
-        blocked = self._guard_vpc_spec(args, target)
+        # stack 在不在只读这一次，交给 VPC 取值三态与数据版本检查（ADR 0037 决策 7「`deploy` 入口的检查」「位置」条）
+        stack_exists = self._read_stack_exists(target)
+        if stack_exists is None:
+            return EXIT_PRECONDITION
+        blocked = self._guard_vpc_spec(args, target, stack_exists=stack_exists)
+        if blocked is not None:
+            return blocked
+        blocked = self._check_data_versions(args, target, version=version, stack_exists=stack_exists, preview=False)
         if blocked is not None:
             return blocked
         blocked, project = self._resolve_device_farm_project_for_deploy(target)
@@ -478,7 +611,7 @@ class Provider:
         """销毁 stack。**表/桶/ECR 是 `RETAIN`、不随之删**（防误删，ADR 0033）——残留资源清单与手动清理步骤见
         `docs/user-guide/cloud-backend.md`「拆除与清理」节。
 
-        不过 VPC 取值三态：destroy 不改 VPC 形态，比对只会拦住「取值记错了但想删干净」的人。
+        不过 VPC 取值三态，也不做数据版本检查：destroy 不改 VPC 形态，比对只会拦住「取值记错了但想删干净」的人。
         但 `--vpc` 仍必给：destroy 也要合成 app（stack 的网络分支按取值走），缺了它合成不出同一个 stack。
         Device Farm 项目只读 SSM 现值（见 `_stored_device_farm_project`）；项目本身不归 stack 管理，destroy 保留它
         （含会话记录与录像，ADR 0051 决策 10），stack 写的那个 SSM 参数随 stack 删除。
@@ -500,14 +633,31 @@ class Provider:
         或项目已不存在（警告）就以「待建立」占位。占位时用于计算变更集的模板不含设备支持相关的授权与项目 ARN 参数：已部署的
         模板含它们时（记录的项目已被删除），变更集会显示移除它们；真 deploy 会先找回或建立项目、再带着 ARN 合成，所以首次启用
         设备支持（或记录的项目已被删除）后的那次 deploy 会比 diff 多出这两部分，提示与警告都把这一点说给使用方。读不到记录、记录不是合法的项目 ARN、核对遇到权限以外的失败则以退出码 2 结束；核对被拒则沿用
-        记录并警告（见 `_stored_device_farm_project`）。"""
+        记录并警告（见 `_stored_device_farm_project`）。
+
+        **数据版本检查作为信息输出**（ADR 0037 决策 7「`deploy --diff`」条）：解析目标之后读一次 stack，在就做与 deploy 相同的读取、
+        计数与输出，不带默认不继续的结尾、不拦；读 stack、读数据版本参数与数未结束的 run 失败以退出码 2 结束、不调 cdk。排在项目核对
+        之前，与 deploy 的先后相同。其余情形退出码按 cdk diff。"""
         blocked = self._toolchain_gate()  # 先于 `_require_vpc`，同 destroy
         if blocked is not None:
             return blocked
         missing = self._require_vpc(args)
         if missing is not None:
             return missing
-        return self._run_cdk("diff", args)
+        version = self._cli_version(args)
+        target = self._resolve_target_or_report(args)
+        if target is None:
+            return EXIT_PRECONDITION
+        stack_exists = self._read_stack_exists(target)
+        if stack_exists is None:
+            return EXIT_PRECONDITION
+        blocked = self._check_data_versions(args, target, version=version, stack_exists=stack_exists, preview=True)
+        if blocked is not None:
+            return blocked
+        blocked, project = self._stored_device_farm_project("diff", target)
+        if blocked is not None:
+            return blocked
+        return self._invoke_cdk("diff", args, target=target, version=version, device_farm_project=project)
 
     def synth_only(self, args) -> int:
         """导出 CloudFormation 模板到 `args.synth_only`（escape valve：给部署方的 reviewer 留一个靶点，部署方审阅
@@ -665,7 +815,8 @@ class Provider:
         引擎名字不认在 cdk 之前就以退出码 2 结束了（ADR 0038「容器引擎口子」），到这里必是已实装的引擎；「装了但不可用」归
         `workers.run_deploy_steps`（退出码 1）。
 
-        **不经 push-worker 开头的数据版本比对**：那一项在 deploy 里由它自己的检查承担（ADR 0037 决策 7「各入口比什么」）。
+        **不经 push-worker 开头的数据版本比对**：后三步开头另读一次数据版本参数、与本次的三个常量比，比不上或读取失败即不做后三步
+        （`workers.run_deploy_steps`，ADR 0037 决策 7「`deploy` 入口的检查」末条）。
         失败给退出码 1（不是 2）——账户已经被 cdk 改过了，压成「前置失败」会让人以为什么都没发生。
         """
         from gherkai_deploy_aws import workers
@@ -781,11 +932,11 @@ class Provider:
             shutil.rmtree(path, ignore_errors=True)
 
     def _run_cdk(self, verb: str, args, *, extra=(), output: Path | None = None) -> int:
-        """diff / destroy / --synth-only 调 cdk 的装配入口：取 CLI 版本（取不到为 `unknown`，见 `_cli_version`）、解析目标、
-        只读 SSM 里的 Device Farm 项目记录，再把这三样交给 `_invoke_cdk`。
+        """destroy / --synth-only 调 cdk 的装配入口：取 CLI 版本（取不到为 `unknown`，见 `_cli_version`）、解析目标、
+        只读 SSM 里的 Device Farm 项目记录，再把这三样交给 `_invoke_cdk`。这两个动作不读 stack、不做数据版本检查。
 
-        项目记录只读现值、不找回也不建立（diff 另用 GetProject 核对，见 `_stored_device_farm_project`），读不到或核对失败即
-        以退出码 2 结束。deploy 不经这里：它在 cdk 之前已解析好目标、找回或建立了项目，直接调 `_invoke_cdk`。
+        项目记录只读现值、不找回也不建立，读不到即以退出码 2 结束。deploy 与 diff 不经这里：它们在解析目标之后另有读 stack 与
+        数据版本检查（deploy 还找回或建立项目，diff 用 GetProject 核对记录的项目），各自直接调 `_invoke_cdk`。
         """
         version = self._cli_version(args)
         target = self._resolve_target_or_report(args)
@@ -801,8 +952,8 @@ class Provider:
                     extra=(), output: Path | None = None) -> int:
         """拼 context 与 argv、在一次性工作目录里调 cdk CLI，返回它的退出码。
 
-        `target`、`version`、`device_farm_project` 由调用方解析好传入（deploy 自己解析并找回或建立项目，其余动作经
-        `_run_cdk`），本方法不再解析。三者都必给、没有默认值：`device_farm_project` 为 None 表示已解析、本次没有可用的 ARN
+        `target`、`version`、`device_farm_project` 由调用方解析好传入（deploy 自己解析并找回或建立项目，diff 自己解析并核对记录的
+        项目，destroy / --synth-only 经 `_run_cdk`），本方法不再解析。三者都必给、没有默认值：`device_farm_project` 为 None 表示已解析、本次没有可用的 ARN
         （context 里给「待建立」占位），漏传若静默成 None，deploy 就会撤掉已部署的设备授权。
         """
         blocked = self._toolchain_gate()
@@ -852,29 +1003,39 @@ class Provider:
                 shutil.copyfile(work_ctx, ctx_cache)
             return rc
 
-    # ---- 内部：VPC 取值三态 ----
+    # ---- 内部：读 stack、VPC 取值三态、数据版本检查 ----
     @staticmethod
-    def _guard_vpc_spec(args, target) -> int | None:
+    def _read_stack_exists(target) -> bool | None:
+        """读一次 stack 在不在（`DescribeStacks`）：deploy 把结果交给 VPC 取值三态与数据版本检查，--diff 交给数据版本检查，各只读这
+        一次（ADR 0037 决策 7「`deploy` 入口的检查」「位置」条）。读不到（凭证/权限/网络）打一句、返回 None，调用点以退出码 2 结束，
+        不抛 traceback：对部署方是「先修凭证」，与 Node 缺失同一类。"""
+        stack = names.stack_name(target.prefix)
+        try:
+            return _stack_exists(_make_cfn_client(region=target.region, profile=target.profile), stack)
+        except Exception as exc:
+            print(f"读不到后端 stack {stack}：{exc}\n需要 cloudformation:DescribeStacks 权限，以及可用的凭证/region。",
+                  file=sys.stderr)
+            return None
+
+    @staticmethod
+    def _guard_vpc_spec(args, target, *, stack_exists: bool) -> int | None:
         """deploy 前的 VPC 取值比对。放行 → None；拦 → 退出码（2）。
 
         只在 deploy 前执行（见 `diff`/`destroy` 的 docstring）。`target` 由 `deploy` 解析好传入（解析失败在那里以退出码 2
-        结束）。读后端失败（凭证/权限/网络）以退出码 2 结束而非抛 traceback：对部署方是「先修凭证」，与 Node 缺失同一类。
+        结束），`stack_exists` 是它读过的那一次 stack（`_read_stack_exists`）。读 VPC 取值参数失败（凭证/权限/网络）以退出码 2
+        结束而非抛 traceback。
         """
         stack = names.stack_name(target.prefix)
-        try:
-            cfn = _make_cfn_client(region=target.region, profile=target.profile)
-            exists = _stack_exists(cfn, stack)
-            stored = None
-            if exists:
-                ssm = _make_ssm_client(region=target.region, profile=target.profile)
-                stored = _read_stored_vpc_spec(ssm, target.prefix)
-        except Exception as exc:
-            print(f"读不到后端 VPC 取值（stack {stack} / SSM {names.ssm_vpc_path(target.prefix)}）：{exc}\n"
-                  f"需要 cloudformation:DescribeStacks 与 ssm:GetParameter 权限，以及可用的凭证/region。",
-                  file=sys.stderr)
-            return EXIT_PRECONDITION
+        stored = None
+        if stack_exists:
+            try:
+                stored = _read_stored_vpc_spec(_make_ssm_client(region=target.region, profile=target.profile), target.prefix)
+            except Exception as exc:
+                print(f"读不到后端 VPC 取值（SSM {names.ssm_vpc_path(target.prefix)}）：{exc}\n"
+                      f"需要 ssm:GetParameter 权限，以及可用的凭证/region。", file=sys.stderr)
+                return EXIT_PRECONDITION
 
-        state = classify_vpc_state(stack_exists=exists, stored_spec=stored, requested=args.vpc)
+        state = classify_vpc_state(stack_exists=stack_exists, stored_spec=stored, requested=args.vpc)
         if state in (VPC_FIRST_DEPLOY, VPC_MATCH):
             return None
 
@@ -900,6 +1061,46 @@ class Provider:
         print(f"{message}\n出路：① 先 `{workers.deploy_command(target, rest='--diff …')}`（带同一组 flag）核对变更集；"
               f"② 确认无误后带 `--allow-vpc-change` 放行这一次。", file=sys.stderr)
         return EXIT_PRECONDITION
+
+    @staticmethod
+    def _check_data_versions(args, target, *, version: str, stack_exists: bool, preview: bool) -> int | None:
+        """deploy（`preview` 为假）与 --diff（为真）在 cdk 之前的数据版本检查（ADR 0037 决策 7「`deploy` 入口的检查」）。放行 →
+        None；结束 → 退出码 2。只读，不改动账户；说明写到标准错误（ADR 0041 决策三）。
+
+        stack 不在即第一次部署，不检查、不输出。否则读一次数据版本参数（读取失败以退出码 2 结束，旗标不起作用），与本次的三个常量比
+        （`version` 是入口处取得的本次发行版本，只进说明）：三个都相同不输出；有不同时另读版本戳，输出表头、三行与事实句，并在后端
+        有值且接口版本相同时数未结束的 run（`_count_live_runs`），后端无值或接口版本也要变时记为数不出、不读表（去读别的接口版本的
+        表，就是让新版本保留读旧版本的分支）。计数失败以退出码 2 结束，旗标不起作用。deploy 在读到的个数多于 0 或数不出、且没带
+        `--allow-data-version-change` 时以退出码 2 结束并给固定的结尾；--diff 不带结尾、不拦。旗标经 getattr 读，缺席按没给处理。
+        """
+        if not stack_exists:
+            return None
+        from gherkai_runtime import data_versions
+
+        shown = None if version == names.UNKNOWN_RELEASE_VERSION else version
+        untouched = "" if preview else f"\n{_ACCOUNT_UNTOUCHED}"
+        ssm = _make_ssm_client(region=target.region, profile=target.profile)
+        region = ssm.meta.region_name
+        try:
+            compared = data_versions.compare_with_backend(prefix=target.prefix, region=region, ssm=ssm)
+        except data_versions.DataVersionsReadError as exc:
+            print(f"{exc}{untouched}", file=sys.stderr)
+            return EXIT_PRECONDITION
+        if not compared.mismatches:
+            return None
+        release = data_versions.read_backend_release(prefix=target.prefix, region=region, ssm=ssm)
+        report = data_versions.deploy_report(compared, cli_version=shown, release=release)
+        if compared.backend.values is None or compared.mismatch(names.BACKEND_INTERFACE_FIELD) is not None:
+            live = LiveRuns(None)
+        else:
+            try:
+                live = _count_live_runs(target)
+            except LiveRunsCountFailed as exc:
+                print(f"{report}\n{exc}{untouched}", file=sys.stderr)
+                return EXIT_PRECONDITION
+        held = not preview and live.count != 0 and not getattr(args, "allow_data_version_change", False)
+        print("\n".join([report, live.sentence, *([DATA_VERSION_HOLD] if held else [])]), file=sys.stderr)
+        return EXIT_PRECONDITION if held else None
 
     # ---- 内部：Device Farm 项目（ADR 0051 决策 10「项目」与无权限降级；ADR 0037 决策 6 的 context 闭集）----
     def _resolve_device_farm_project_for_deploy(self, target) -> tuple[int | None, str | None]:

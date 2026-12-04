@@ -654,6 +654,102 @@ def test_settle_sentences_carry_no_internal_pointers_or_emphasis():
         assert not FORBIDDEN.search(s) and not EMPHASIS.search(s) and not internal.search(s), s
 
 
+# ---- deploy 的数据版本检查与 cdk 之后重读给出的整句 ----
+
+def _deploy_data_version_sentences(monkeypatch, capsys) -> list[str]:
+    """deploy 与 --diff 的数据版本检查在判定表各分支上实际输出的整段（表头、三行、事实句与结尾由几处拼成，只扫字面量看不到整段），
+    以及 cdk 之后的三步开头重读比不上与读取失败时的那一句。后端读取经替身给出，输出取自真实的 provider 与部署四步的拼法。"""
+    import json
+
+    from botocore.exceptions import ClientError
+    from gherkai_deploy_aws import cli as provider_cli
+    from gherkai_deploy_aws import names, workers
+    from gherkai_deploy_aws.cli import Provider
+    from gherkai_runtime import compose, data_versions, textui
+
+    monkeypatch.setattr(textui, "use_color", lambda: False)
+    monkeypatch.setattr(textui, "output_width", lambda: textui.NO_WRAP_WIDTH)
+    local = data_versions.local_data_versions()
+
+    def error(code, op="GetParameter"):
+        return ClientError({"Error": {"Code": code, "Message": code}}, op)
+
+    class Ssm:
+        meta = SimpleNamespace(region_name="us-east-1")
+
+        def __init__(self, values):
+            self.values = values
+
+        def get_parameter(self, Name):  # noqa: N803
+            value = self.values.get(Name.split("backend/", 1)[1])
+            if value is None:
+                raise error("ParameterNotFound")
+            if isinstance(value, BaseException):
+                raise value
+            return {"Parameter": {"Value": value}}
+
+    class Ddb:
+        def __init__(self, table, count=0):
+            self.table, self.count = table, count
+
+        def describe_table(self, TableName):  # noqa: N803
+            if isinstance(self.table, BaseException):
+                raise self.table
+            return {"Table": self.table}
+
+        def query(self, **kw):
+            if isinstance(self.count, BaseException):
+                raise self.count
+            return {"Count": self.count}
+
+    def index(status="ACTIVE", name=names.RUNS_STATUS_GROUP_GSI):
+        return {"GlobalSecondaryIndexes": [{"IndexName": name, **({"IndexStatus": status} if status else {})}]}
+
+    bumped = json.dumps({**local, names.RUN_RECORD_FORMAT_FIELD: local[names.RUN_RECORD_FORMAT_FIELD] + 1})
+    interface = json.dumps({**local, names.BACKEND_INTERFACE_FIELD: local[names.BACKEND_INTERFACE_FIELD] + 1})
+    cases = [  # (数据版本参数, 版本戳, runs 表)：判定表的每个分支至少一份
+        (error("AccessDeniedException"), "1.5.2", None),
+        (bumped, "1.5.2", Ddb(index(), 0)), (bumped, names.UNKNOWN_RELEASE_VERSION, Ddb(index(), 3)),
+        (bumped, None, Ddb(error("ResourceNotFoundException", "DescribeTable"))),
+        (bumped, error("ThrottlingException"), Ddb(index(name="other"))), (bumped, "1.5.2", Ddb(index("DELETING"))),
+        (bumped, "1.5.2", Ddb(index("CREATING"))), (bumped, "1.5.2", Ddb(index("ARCHIVING"))), (bumped, "1.5.2", Ddb(index(None))),
+        (bumped, "1.5.2", Ddb(error("AccessDeniedException", "DescribeTable"))),
+        (bumped, "1.5.2", Ddb(index(), error("ThrottlingException", "Query"))),
+        (interface, "1.5.2", None), (None, None, None), ("not json", "1.5.2", None),
+    ]
+    target = compose.resolve_cloud_target(prefix="p-", region="us-east-1")
+    out = []
+    for raw, stamp, ddb in cases:
+        values = {names.DATA_VERSIONS_KEY: raw, names.BACKEND_VERSION_KEY: stamp}
+        monkeypatch.setattr(provider_cli, "_make_ssm_client", lambda values=values, **kw: Ssm(values))
+        monkeypatch.setattr(provider_cli, "_make_ddb_client", lambda ddb=ddb, **kw: ddb)
+        for preview in (False, True):
+            Provider._check_data_versions(SimpleNamespace(), target, version="1.6.0", stack_exists=True, preview=preview)
+            out.append(capsys.readouterr().err)
+    with_values = data_versions.BackendDataVersions(prefix="p-", region="us-east-1", found=True, values=json.loads(bumped))
+    for backend in (with_values, data_versions.BackendDataVersions(prefix="p-", region="us-east-1", found=False),
+                    data_versions.BackendDataVersions(prefix="p-", region="us-east-1", found=True, excerpt="oops")):
+        out.append(data_versions.deploy_after_cdk_message(
+            data_versions.compare_data_versions(backend), cli_version=None,
+            release=data_versions.BackendRelease(data_versions.ReleaseRecord.RECORDED, value="1.5.2")))
+    failed = data_versions.DataVersionsReadError(path="/p-backend/data-versions", region="us-east-1",
+                                                 error=error("AccessDeniedException"))
+    out.append(f"{failed.fact}\n{workers._steps_unfinished(target)}")
+    return out
+
+
+def test_deploy_data_version_sentences_carry_no_internal_pointers_or_emphasis(monkeypatch, capsys):
+    """deploy 数据版本检查在各分支上的整段输出与 cdk 之后重读的那几句：按实际给出的样子判一次禁词与强调记号，另核它们不带内部的
+    类型名、取值名与函数名（如 `LiveRuns`、`RunListIndexState`、`queryable`、`None`）：说明只描述。"""
+    internal = re.compile(r"LiveRuns|RunListIndexState|ReleaseRecord|BackendRelease|BackendDataVersions|DataVersionsReadError"
+                          r"|queryable|run_record_format|worker_protocol|backend_interface|ClientError"
+                          r"|_check_data_versions|_count_live_runs|\bNone\b|\bTrue\b|\bFalse\b")
+    sentences = _deploy_data_version_sentences(monkeypatch, capsys)
+    assert len(sentences) == 32 and all(sentences)
+    for s in sentences:
+        assert not FORBIDDEN.search(s) and not EMPHASIS.search(s) and not internal.search(s), s
+
+
 # ---- 事件协议违约与事件流截断给出的整句 ----
 # 违约句回显取值、终结函数与 explain 把截断的原因接进说明、推进 Lambda 的日志代入 run 与 task 的标识，字面量扫描都看不到整句。样本由
 # `_event_protocol_sentences.py` 从生产代码生成（各组怎样取见那里各函数的说明）；原错误的文字按设计原样带在说明里，样本里已换成标记，

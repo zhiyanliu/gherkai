@@ -1929,6 +1929,26 @@ def test_check_run_list_index_lets_active_and_updating_through(status, ok):
             compose.check_run_list_index(table)
 
 
+@pytest.mark.parametrize("table_desc, state", [
+    ({}, compose.RunListIndexState(present=False, status=None)),
+    ({"GlobalSecondaryIndexes": [{"IndexName": "other-index", "IndexStatus": "ACTIVE"}]},
+     compose.RunListIndexState(present=False, status=None)),
+    ({"GlobalSecondaryIndexes": [{"IndexName": names.RUNS_STATUS_GROUP_GSI}]},
+     compose.RunListIndexState(present=True, status=None)),
+    ({"GlobalSecondaryIndexes": [{"IndexName": "other-index", "IndexStatus": "CREATING"},
+                                 {"IndexName": names.RUNS_STATUS_GROUP_GSI, "IndexStatus": "DELETING"}]},
+     compose.RunListIndexState(present=True, status="DELETING")),
+], ids=["no-index-list", "only-other-index", "index-without-status", "deleting-after-another"])
+def test_describe_run_list_index_tells_a_missing_index_from_one_without_a_status(table_desc, state):
+    """读索引的命令共用的那一份读法：表上没有状态分组索引（另一个索引顶替不了它）与索引在而没有给出状态是两种结果，后者照样不能查询。
+    `deploy` 数未结束的 run 据此把前者归为数不出、后者归为计数失败（ADR 0037 决策 7「`deploy` 入口的检查」）。"""
+    got = compose.describe_run_list_index(_describe_only_table(table_desc).meta.client, "t")
+    assert got == state and got.queryable is False
+    with pytest.raises(compose.RunListIndexUnavailable) as exc:
+        compose.check_run_list_index(_describe_only_table(table_desc))
+    assert exc.value.status == state.status
+
+
 @pytest.mark.parametrize("table_desc", [
     {},  # 表上没有任何索引：DescribeTable 的响应里没有索引清单这个字段
     {"GlobalSecondaryIndexes": [{"IndexName": "other-index", "IndexStatus": "ACTIVE"}]},  # 只有另一个 ACTIVE 的索引
@@ -1955,7 +1975,8 @@ def test_run_list_index_message_names_the_table_and_the_deploy_command_for_this_
     said = error.message(prefix="my stage-", region="eu-west-1")
     assert said.startswith(starts) and said.endswith(f"（表 my stage-runs，索引 {names.RUNS_STATUS_GROUP_GSI}）")
     command = "gherkai deploy --prefix 'my stage-' --region eu-west-1 …"
-    assert (f"请部署方用当前版本重新执行 {command}。" in said) is redeploy
+    assert (f"请部署方重新执行 {command}。" in said) is redeploy
+    assert "当前版本" not in said
     assert ("gherkai deploy" in said) is redeploy and "gherkai deploy" not in str(error)
 
 

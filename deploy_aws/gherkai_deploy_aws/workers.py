@@ -30,7 +30,8 @@ variant 不会把运行中的 run 换掉镜像。
 
 `push-worker` / `list-workers` 的部署方可修的失败 → **2**（对齐 provider 既有前置口径）。
 `gherkai deploy` 的四步失败 → **1** 且提示 stack 已生效、排除原因后可以重新执行 `gherkai deploy`（`_steps_unfinished`；ADR 0038
-「四步的失败语义」：不预告重新执行的结果）——cdk 已经改了账户，压成 2 会让人以为什么都没发生。
+「四步的失败语义」：不预告重新执行的结果）——cdk 已经改了账户，压成 2 会让人以为什么都没发生。后三步开头重读数据版本、与本次比不上
+时同样是 **1**，说明是这一句的例外：陈述两边的值与后三步都没有做，不给重新执行的提示（`run_deploy_steps`）。
 """
 from __future__ import annotations
 
@@ -1222,10 +1223,12 @@ def run_deploy_steps(*, target, version: str, container, engines=None,
                      aws: Aws | None = None, clock=None, out=print) -> int:
     """`gherkai deploy` 的 worker 镜像第 2/3/4 步 + 清理 pass（第 1 步是 stack 资源、随 cdk 事务）。
 
-    **不经 push-worker 开头的数据版本比对**：那一项比对在 deploy 里由它自己的检查承担（ADR 0037 决策 7「各入口比什么」表
-    push-worker 一行与「`deploy` 入口的检查」）。
-    失败 → 以退出码 1 结束且点明「stack 已生效」：cdk 已经改了账户，退出码 2（即什么都没发生）会误导。
-    `target` 是这次 deploy 的 `compose.CloudTarget`（与 cdk 用的同一个）。
+    **不经 push-worker 开头的数据版本比对**，开头另读一次数据版本参数（建连之后、容器引擎探活之前），与本次的三个常量比（ADR 0037
+    决策 7「`deploy` 入口的检查」末条）：cdk 成功之后参数就是本次的值，比得上；比不上（通常是检查之后另有一次部署改了后端，说明不
+    断定原因）时后三步与清理都不做，接着做会把与后端协议版本不同的镜像推成 `base`。比不上时的说明不给重新执行的提示（ADR 0038
+    「四步的失败语义」写明的例外），读取本身失败时接共用的收尾句。
+    失败 → 以退出码 1 结束且点明「stack 已生效」：cdk 已经改了账户，退出码 2（即什么都没发生）会误导。说明都经 `out`，与本函数
+    别的失败说明同一条流。`target` 是这次 deploy 的 `compose.CloudTarget`（与 cdk 用的同一个），`version` 是这次部署的发行版本。
     """
     from gherkai_runtime import compose
 
@@ -1239,14 +1242,24 @@ def run_deploy_steps(*, target, version: str, container, engines=None,
     clock = clock or _utc_now
     engines = tuple(engines or names.ENGINES)
 
+    region = aws.ssm.meta.region_name
+    try:
+        compared = data_versions.compare_with_backend(prefix=target.prefix, region=region, ssm=aws.ssm)
+    except data_versions.DataVersionsReadError as exc:
+        out(f"{exc.fact}\n{_steps_unfinished(target)}")
+        return EXIT_FAILED
+    if compared.mismatches:
+        out(data_versions.deploy_after_cdk_message(compared, cli_version=_shown_release(version),
+                                                   release=_backend_release(target.prefix, aws.ssm)))
+        return EXIT_FAILED
+
     # 容器引擎只有第 2 步（同步基础镜像 pull/push）用；非纯发行版本步会整步跳过（见 `sync_base`），此时不探活——
     # contributor 在没装 docker 的机器上 deploy dev 版，第 3/4 步照样收敛，不为用不到的东西给退出码 1。
     # （纯发行版则 deploy 的机器必须有容器引擎；「免容器引擎的 registry 直拷」是 ADR 0038 重议闸门里的加法。）
     if compose.is_pure_release(version):
         probe = container.probe()
         if probe:
-            out(f"{probe}\nstack 已生效，但同步基础镜像要 pull/push——deploy 的机器需要容器引擎。\n"
-                f"装好后重新运行 `{deploy_command(target, rest='…')}`（幂等收敛，不会重复注册）。")
+            out(f"{probe}\n同步基础镜像要 pull/push，deploy 的机器需要容器引擎。\n{_steps_unfinished(target)}")
             return EXIT_FAILED
     try:
         sync_base(target=target, engines=engines, version=version, container=container,

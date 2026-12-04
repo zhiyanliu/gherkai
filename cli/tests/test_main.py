@@ -8127,7 +8127,7 @@ def test_list_runs_cloud_index_missing_or_not_ready_exits_2_before_any_query(ind
     assert rc == 2 and cap.out == "" and "status_group-run_id-index" in cap.err
     assert all(n in cap.err for n in needles)
     # 请部署方重新部署的两种状态里，部署命令带这条 list-runs 解析出的前缀与 region；索引还在建立的不请人重新部署
-    redeploy = "请部署方用当前版本重新执行 gherkai deploy --prefix vfy- --region us-east-1 …。"
+    redeploy = "请部署方重新执行 gherkai deploy --prefix vfy- --region us-east-1 …。"
     assert (redeploy in cap.err) is (index_status != "CREATING") and cap.err.count("gherkai deploy") == (index_status != "CREATING")
     assert [c[0] for c in calls] == ["data-versions", "describe"]
 

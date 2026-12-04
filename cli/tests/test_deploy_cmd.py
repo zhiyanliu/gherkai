@@ -141,12 +141,33 @@ def test_provider_flags_contributed_and_reach_provider(monkeypatch):
 
 
 def test_command_face_flags_reach_provider(monkeypatch):
-    """前端自己的命令面 flag（`--require-approval` / `--allow-vpc-change`）也落在同一个 args 上给 provider 取。"""
+    """前端自己的命令面 flag（`--require-approval` / `--allow-vpc-change` / `--allow-data-version-change`）也落在同一个 args 上给
+    provider 取；不给时两个放行旗标都是 False（provider 按没给处理）。"""
     prov = _StubProvider()
     _patch_eps(monkeypatch, _FakeEP("aws", prov))
-    assert m.main(["deploy", "--require-approval", "never", "--allow-vpc-change"]) == 0
+    assert m.main(["deploy", "--require-approval", "never", "--allow-vpc-change", "--allow-data-version-change"]) == 0
     _verb, args = prov.calls[0]
-    assert args.require_approval == "never" and args.allow_vpc_change is True
+    assert args.require_approval == "never" and args.allow_vpc_change is True and args.allow_data_version_change is True
+    assert m.main(["deploy"]) == 0
+    _verb, args = prov.calls[1]
+    assert args.allow_vpc_change is False and args.allow_data_version_change is False
+
+
+def test_the_neutral_action_flags_are_only_on_deploy(monkeypatch, capsys):
+    """前端的中立版只声明在 deploy 上：没装 provider 时 `deploy --help` 照样列出三个动作选项；destroy 上给其中任一个是 argparse 的
+    用法错误（退出码 2），不静默忽略（ADR 0037 决策 6「两层都只贴 deploy」）。"""
+    _patch_eps(monkeypatch)
+    with pytest.raises(SystemExit) as e:
+        m.main(["deploy", "--help"])
+    assert e.value.code == 0
+    out = capsys.readouterr().out
+    for flag in ("--require-approval", "--allow-vpc-change", "--allow-data-version-change"):
+        assert flag in out, flag
+    _patch_eps(monkeypatch, _FakeEP("aws", _StubProvider()))
+    for flag in ("--allow-vpc-change", "--allow-data-version-change"):
+        with pytest.raises(SystemExit) as e:
+            m.main(["destroy", flag])
+        assert e.value.code == 2, flag
 
 
 @pytest.mark.parametrize("argv,verb", [

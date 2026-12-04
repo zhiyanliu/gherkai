@@ -1633,39 +1633,63 @@ class RunListIndexUnavailable(RuntimeError):
                                deploy=deploy_command(rest="…", prefix=prefix, region=region))
 
 
-# 索引状态 → 给使用方的整句的模板（`RunListIndexUnavailable.message` 填入表名、索引名与请部署方执行的部署命令）。ACTIVE 与 UPDATING
-# 放行、不在表里：UPDATING 只表示索引设置在变更，拦下它会让一次与清单无关的变更挡住清单；那期间查询若失败，按读不到这个后端处理
-# （ADR 0041 决策七）。
+# 索引状态 → 给使用方的整句的模板（`RunListIndexUnavailable.message` 填入表名、索引名与请部署方执行的部署命令）。放行的状态
+# （`_RUN_LIST_INDEX_QUERYABLE`）不在表里。这几句是写给列举 run 的人的；`deploy` 数未结束的 run 遇到同样的索引状态时另有自己的句子。
 _RUN_LIST_INDEX_NOT_READY = {
-    None: ("云端后端还没有 run 清单索引，不能列出 run。请部署方用当前版本重新执行 {deploy}。"
+    None: ("云端后端还没有 run 清单索引，不能列出 run。请部署方重新执行 {deploy}。"
            "（表 {table}，索引 {index}）"),
     "CREATING": ("云端后端的 run 清单索引还在建立，暂时不能列出 run。请稍后重试；长时间仍是这样时，"
                  "请部署方检查索引的建立进度。（表 {table}，索引 {index}）"),
-    "DELETING": ("云端后端的 run 清单索引正在被删除，不能列出 run。请部署方用当前版本重新执行 {deploy}。"
+    "DELETING": ("云端后端的 run 清单索引正在被删除，不能列出 run。请部署方重新执行 {deploy}。"
                  "（表 {table}，索引 {index}）"),
 }
 _RUN_LIST_INDEX_OTHER = ("云端后端的 run 清单索引当前不能查询（状态 {status}）。请稍后重试；若重试后仍无法查询，"
-                         "请部署方用当前版本重新执行 {deploy}。（表 {table}，索引 {index}）")
+                         "请部署方重新执行 {deploy}。（表 {table}，索引 {index}）")
+
+# 放行的索引状态（ADR 0041 决策七「索引就绪判据」）：UPDATING 只表示索引设置在变更，拦下它会让一次与读索引无关的变更挡住读索引的
+# 命令；那期间查询若失败，按各命令读不到这个后端的那一支处理
+_RUN_LIST_INDEX_QUERYABLE = frozenset({"ACTIVE", "UPDATING"})
+
+
+@dataclass(frozen=True)
+class RunListIndexState:
+    """一次 DescribeTable 里状态分组索引（`names.RUNS_STATUS_GROUP_GSI`）的样子：`present` 为假即表上没有这个索引；`status` 是它的
+    `IndexStatus`，索引在而没有给出状态时为 None。"""
+
+    present: bool
+    status: str | None
+
+    @property
+    def queryable(self) -> bool:
+        """读这个索引的命令能不能读它：判据只有这一处，`list-runs`、不给 run 标识的 `settle-runs` 与 `deploy` 数未结束的 run 共用
+        （ADR 0041 决策七「索引就绪判据」，ADR 0037 决策 7「`deploy` 入口的检查」）。"""
+        return self.present and self.status in _RUN_LIST_INDEX_QUERYABLE
+
+
+def describe_run_list_index(client, table: str) -> RunListIndexState:
+    """取 runs 表 `table` 的 DescribeTable 结果，给出状态分组索引的样子；不解析 Query 的报错文本。表上其它索引的状态不影响结果。
+    `client` 是能发 `describe_table` 的 DynamoDB 低层 client（Table 资源的 `meta.client` 也是）。DescribeTable 的 AWS 异常（表不存在、
+    无权限、凭证）原样抛出，由调用方归类：列举的两条装配路径按读不到这个后端处理，`deploy` 把表不存在归为数不出、其余归为计数失败。"""
+    desc = client.describe_table(TableName=table)["Table"]
+    for gsi in desc.get("GlobalSecondaryIndexes") or ():
+        if gsi.get("IndexName") == _names.RUNS_STATUS_GROUP_GSI:
+            return RunListIndexState(present=True, status=gsi.get("IndexStatus"))
+    return RunListIndexState(present=False, status=None)
 
 
 def check_run_list_index(ddb_table) -> None:
-    """`list-runs` 的索引就绪检查（ADR 0041 决策七「索引就绪判据」）：取该表的 DescribeTable 结果判，不解析 Query 的报错文本。
+    """列举 run 之前的索引就绪检查（ADR 0041 决策七「索引就绪判据」）：经 `describe_run_list_index` 取状态分组索引的样子，不能查询
+    （缺失、`CREATING`、`DELETING`、其它状态或没有给出状态）即抛 `RunListIndexUnavailable`，`ACTIVE` 与 `UPDATING` 放行。
 
-    检查对象是列举所读的状态分组索引（`names.RUNS_STATUS_GROUP_GSI`），表上其它索引的状态不影响判定。
-    缺失、`CREATING`（索引建立中）、`DELETING` 与其它未知状态抛 `RunListIndexUnavailable`；`ACTIVE` 与
-    `UPDATING` 放行。worker revision 清理对同一索引另做检查、只放行 `ACTIVE`，比这里严（理由见 ADR 0038「不变量」清理
-    pass 条），不是两处不一致。只由列举的两条装配路径调用（`build_cloud_run_list_store` 与带 `listing` 的 `build_cloud_stores`），
-    不并入 run / submit 共用的 `preflight_cloud_resources`：
-    那些命令不用这个索引，不能因它缺失或尚未建立完成而被拦。DescribeTable 的 AWS 异常（表不存在、无权限、凭证）原样抛出，
-    由调用方按读不到这个后端归到退出码 2。`ddb_table` 是 boto3 的 `dynamodb.Table` 资源，经它的 client 发请求、与读数据同一份会话。
+    worker revision 清理对同一索引另做检查、只放行 `ACTIVE`，比这里严（理由见 ADR 0038「不变量」清理 pass 条），不是两处不一致。
+    列举一侧只由两条装配路径调用（`build_cloud_run_list_store` 与带 `listing` 的 `build_cloud_stores`），不并入 run / submit 共用的
+    `preflight_cloud_resources`：那些命令不用这个索引，不能因它缺失或尚未建立完成而被拦。`deploy` 数未结束的 run 用同一个判据
+    （`RunListIndexState.queryable`），拦下之后怎样归类、给哪一句由它自己定，不经这里。DescribeTable 的 AWS 异常原样抛出，由调用方按
+    读不到这个后端归到退出码 2。`ddb_table` 是 boto3 的 `dynamodb.Table` 资源，经它的 client 发请求、与读数据同一份会话。
     """
-    desc = ddb_table.meta.client.describe_table(TableName=ddb_table.name)["Table"]
-    index = _names.RUNS_STATUS_GROUP_GSI
-    status = next((g.get("IndexStatus") for g in desc.get("GlobalSecondaryIndexes") or ()
-                   if g.get("IndexName") == index), None)
-    if status in ("ACTIVE", "UPDATING"):
-        return
-    raise RunListIndexUnavailable(status=status, table=ddb_table.name, index=index)
+    state = describe_run_list_index(ddb_table.meta.client, ddb_table.name)
+    if not state.queryable:
+        raise RunListIndexUnavailable(status=state.status, table=ddb_table.name, index=_names.RUNS_STATUS_GROUP_GSI)
 
 
 # ---- 探测一项后端资源失败时给使用方的说法（ADR 0033 preflight 节「探测得到别的错误」与「不存在」两条）：资源不存在与读不到（拒绝

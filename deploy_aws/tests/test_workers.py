@@ -1366,6 +1366,131 @@ def test_deploy_steps_end_with_the_same_closing_sentence_when_the_clients_cannot
     assert "连不上 AWS：You must specify a region." in text() and "幂等收敛" not in text()
 
 
+class _RecordingSsm(ReadingSsm):
+    """`ReadingSsm` 再记下写参数的调用，读与写都按先后记进共用的 `events`；`deny` 给出时，读数据版本参数抛它。"""
+
+    def __init__(self, inner, events: list, *, deny: BaseException | None = None):
+        super().__init__(inner)
+        self.events, self.deny = events, deny
+
+    def get_parameter(self, **kw):
+        self.events.append(("read", kw["Name"]))
+        if self.deny is not None and kw["Name"] == names.ssm_path(PREFIX, names.DATA_VERSIONS_KEY):
+            raise self.deny
+        return super().get_parameter(**kw)
+
+    def put_parameter(self, **kw):
+        self.events.append(("put", kw["Name"]))
+        return self._inner.put_parameter(**kw)
+
+
+class _ProbeSeesReads(FakeContainer):
+    """探活的那一刻记下此前已有的事件（核重读在探活之前已经发生）。"""
+
+    def __init__(self, events: list, **kw):
+        super().__init__(**kw)
+        self.events = events
+
+    def probe(self):
+        self.events.append(("probe", tuple(self.events)))
+        return super().probe()
+
+
+def test_deploy_steps_reread_the_data_versions_after_connecting_and_before_probing(aws, monkeypatch):
+    """cdk 之后的三步开头读一次数据版本参数（ADR 0037 决策 7「`deploy` 入口的检查」末条）：在建连之后、容器引擎探活之前；比得上即照常
+    执行后三步，不另读版本戳（同一决策「版本戳另读」：比得上时不读）。探活那一刻，建连与这次读取都已发生。"""
+    seed_backend(aws)
+    events: list = []
+
+    def connect(*, region, profile):
+        events.append(("connect",))
+        return workers.Aws(ssm=_RecordingSsm(aws.ssm, events), ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb)
+
+    monkeypatch.setattr(workers, "make_aws", connect)
+    c = _ProbeSeesReads(events)
+    out, _ = _out()
+    assert workers.run_deploy_steps(target=_target(), version=VERSION, container=c, clock=_at(NOW), out=out) == 0
+    [(_, seen)] = [e for e in events if e[0] == "probe"]
+    dv_path = names.ssm_path(PREFIX, names.DATA_VERSIONS_KEY)
+    assert seen[0] == ("connect",) and ("read", dv_path) in seen
+    assert events.count(("read", dv_path)) == 1
+    assert ("read", names.ssm_path(PREFIX, names.BACKEND_VERSION_KEY)) not in events
+
+
+def _mismatched_data_versions():
+    return [
+        pytest.param(json.dumps({**LOCAL_DV, names.RUN_RECORD_FORMAT_FIELD: LOCAL_DV[names.RUN_RECORD_FORMAT_FIELD] + 1}),
+                     id="values-differ"),
+        pytest.param(None, id="not-recorded"),
+        pytest.param("not json", id="unreadable"),
+    ]
+
+
+@pytest.mark.parametrize("raw", _mismatched_data_versions())
+def test_deploy_steps_stop_with_exit_1_and_do_nothing_when_the_reread_does_not_match(aws, raw):
+    """重读到的数据版本与本次的不同（含没有记下与读不懂）：以退出码 1 结束，后三步与清理都不做——不探活、不拉取不推送、不写参数、
+    不注册 revision、不读 runs 表。说明陈述 stack 已生效、比不上的号在两边的值与两边的发行版本、后三步都没有做，末尾加固定话，不给
+    重新执行 gherkai deploy 的提示（「说明的要点」表「`deploy` 在 cdk 之后比不上」一行；值不同的那一句与样例逐字同构）。"""
+    seed_backend(aws, data_versions=None)
+    dv_path = names.ssm_path(PREFIX, names.DATA_VERSIONS_KEY)
+    if raw is not None:
+        aws.ssm.put_parameter(Name=dv_path, Value=raw, Type="String", Overwrite=True)
+    events: list = []
+    spied = workers.Aws(ssm=_RecordingSsm(aws.ssm, events), ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=Spy(aws.ddb))
+    c = FakeContainer()
+    out, text = _out()
+    assert workers.run_deploy_steps(target=_target(), version=VERSION, container=c, aws=spied, clock=_at(NOW), out=out) == 1
+    assert c.calls == [] and (spied.ecs.calls, spied.ecr.calls, spied.ddb.calls) == ([], [], [])
+    assert [e for e in events if e[0] == "put"] == []
+    assert events == [("read", dv_path), ("read", names.ssm_path(PREFIX, names.BACKEND_VERSION_KEY))]
+    said = text()
+    assert said.startswith("本次部署的 stack 已生效，")
+    assert said.endswith(f"（后端记下的发行版本：{VERSION}，本次是 gherkai {VERSION}）。"
+                         f"本次没有同步基础镜像、没有初始化默认指针、没有重派生既有变体。{DATA_VERSIONS_MUST_MATCH}")
+    assert "gherkai deploy" not in said and "重新执行" not in said
+    label, local = dv.DATA_VERSION_LABELS[names.RUN_RECORD_FORMAT_FIELD], LOCAL_DV[names.RUN_RECORD_FORMAT_FIELD]
+    if raw is None:
+        assert f"在区域 {REGION} 的 {dv_path} 读不到后端现在记下的数据版本：{label} 后端未记下 · 本次 {local}；" in said
+    elif raw == "not json":
+        assert f"后端现在记下的数据版本读不懂（{dv_path} 的内容：not json）：{label} 后端读不懂 · 本次 {local}；" in said
+    else:
+        assert said == (f"本次部署的 stack 已生效，后端现在记下的数据版本与本次部署的不同：{label} 后端 {local + 1} · 本次 {local}"
+                        f"（后端记下的发行版本：{VERSION}，本次是 gherkai {VERSION}）。"
+                        f"本次没有同步基础镜像、没有初始化默认指针、没有重派生既有变体。{DATA_VERSIONS_MUST_MATCH}")
+    with pytest.raises(aws.ssm.exceptions.ParameterNotFound):
+        aws.ssm.get_parameter(Name=names.ssm_path(PREFIX, names.WORKER_DEFAULT_KEY))
+
+
+def test_deploy_steps_write_unknown_for_this_release_when_the_reread_does_not_match(aws):
+    """这次部署取不到发行版本（前端交来 `names.UNKNOWN_RELEASE_VERSION`）而重读比不上：说明里本次一侧写「未知」，不显示这个字面量
+    （ADR 0037 决策 7 总则 4）；退出码同样是 1。"""
+    rf = names.RUN_RECORD_FORMAT_FIELD
+    seed_backend(aws, data_versions={**LOCAL_DV, rf: LOCAL_DV[rf] + 1})
+    out, text = _out()
+    assert workers.run_deploy_steps(target=_target(), version=names.UNKNOWN_RELEASE_VERSION, container=FakeContainer(),
+                                    aws=aws, clock=_at(NOW), out=out) == 1
+    assert f"（后端记下的发行版本：{VERSION}，本次是 gherkai 未知）。" in text()
+    assert names.UNKNOWN_RELEASE_VERSION not in text()
+
+
+def test_deploy_steps_stop_with_exit_1_and_the_closing_sentence_when_the_reread_fails(aws):
+    """重读本身失败（权限、凭证、网络）：以退出码 1 结束，后三步与清理都不做；说明点名参数、区域与原错误，接部署四步共用的收尾句
+    （排除原因后可以重新执行，带这次部署的定位的一段，ADR 0038「四步的失败语义」），不说成比不上、不加固定话，也不另读版本戳。"""
+    seed_backend(aws)
+    events: list = []
+    spied = workers.Aws(ssm=_RecordingSsm(aws.ssm, events, deny=_client_error("AccessDeniedException")),
+                        ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=Spy(aws.ddb))
+    c = FakeContainer()
+    out, text = _out()
+    assert workers.run_deploy_steps(target=_target(), version=VERSION, container=c, aws=spied, clock=_at(NOW), out=out) == 1
+    dv_path = names.ssm_path(PREFIX, names.DATA_VERSIONS_KEY)
+    assert text() == (f"在区域 {REGION} 读取 {dv_path}（这个后端记下的数据版本）失败：{_client_error('AccessDeniedException')}。\n"
+                      f"{workers._steps_unfinished(_target())}")
+    assert DATA_VERSIONS_MUST_MATCH not in text()
+    assert events == [("read", dv_path)]
+    assert c.calls == [] and (spied.ecs.calls, spied.ecr.calls, spied.ddb.calls) == ([], [], [])
+
+
 # --------------------------------------------------------------------------- 清理 pass
 
 def _retire_now(aws, arn, when: datetime):
@@ -2883,6 +3008,8 @@ def test_run_deploy_steps_reports_a_missing_container_engine_as_exit_1(aws):
                                  aws=aws, clock=_at(NOW), out=out)
     assert rc == 1
     assert "stack 已生效" in text() and "容器引擎" in text()
+    # 与部署四步别的失败同一句收尾（ADR 0038「四步的失败语义」），不预告重新执行的结果
+    assert text().endswith(workers._steps_unfinished(_target())) and "幂等收敛" not in text()
 
 
 def test_deploy_steps_are_idempotent(aws):

@@ -36,8 +36,8 @@ PROVIDER_GROUP = "gherkai.deploy"
 #                               与可选 skipped（缺省 False，这一项没有执行检查时给 True；同时报 ok=False 的按失败输出）；
 #                               只读、不返退出码（ADR 0041 决策四）。缺席则入口在 doctor 结果中给出一项「provider 未提供自检」，记未查。
 # 全部收**已解析的 argparse.Namespace**、返回**进程退出码**：provider 自己声明的 flag 自己读，前端声明的命令面
-# flag（`--require-approval` / `--allow-vpc-change`）也在同一个 Namespace 上，provider 按需取。
-# 前端**不代 provider 做**：VPC 取值的 SSM 三态比对、版本戳写入、Node 前置检查、cdk 调用——全在 provider 内
+# flag（`--require-approval` / `--allow-vpc-change` / `--allow-data-version-change`）也在同一个 Namespace 上，provider 按需取。
+# 前端**不代 provider 做**：VPC 取值的 SSM 三态比对、数据版本检查、版本戳写入、Node 前置检查、cdk 调用——全在 provider 内
 # （它们要连 AWS / 起 node，是被 `[deploy-aws]` extra 隔离的那半边）。
 #
 # **子动词接缝**（`gherkai deploy push-worker` / `list-workers` 那族 worker 镜像命令，ADR 0038）：provider 在
@@ -122,7 +122,7 @@ def add_parsers(sub, *, provider: object | None = None, provider_error: str | No
     **`conflict_handler="resolve"`**：命令面 flag 由前端声明、provider 的选项由 provider 声明，两侧同名时以
     provider 为准而非抛 `ArgumentError`——同名即同义（选项的真源在 provider 那半边），让 `--help` 因重名崩掉
     是最没价值的失败方式。**这不是假想情形**：AWS provider 就重声明了 `--allow-vpc-change` /
-    `--require-approval`（带上自己的 choices 与措辞），resolve 让它的声明生效、前端的那份自然让位。
+    `--allow-data-version-change` / `--require-approval`（带上自己的 choices 与措辞），resolve 让它的声明生效、前端的那份自然让位。
     不同义的重名属集成 bug，会在分派读不到自己的 dest 时暴露（前端只读自己那三个动作 flag）。
     """
     # provider 缺席时把原因写进 epilog：不然「帮助里没有 --prefix/--vpc」看着像 flag 面残缺，
@@ -142,7 +142,7 @@ def add_parsers(sub, *, provider: object | None = None, provider_error: str | No
     act = dp.add_mutually_exclusive_group()
     act.add_argument(
         "--diff", action="store_true",
-        help="只呈变更集、不部署（先看清这次会改什么，尤其网络/IAM）",
+        help="只呈变更集、不部署（先看清这次会改什么，尤其网络/IAM；数据版本与后端记下的不同时，一并列出两边的值）",
     )
     act.add_argument(
         "--synth-only", default=None, metavar="DIR",
@@ -162,6 +162,11 @@ def add_parsers(sub, *, provider: object | None = None, provider_error: str | No
         help="放行 VPC 取值变更：本次的取值与后端记录的上次生效取值不一致、或 stack 已存在但后端还没有取值记录时，"
              "deploy 以退出码 2 结束，提示先用 `--diff` 核对变更集；核对变更集后可带本选项放行一次。"
              "更改 VPC 取值可能触发网络与安全组的替换",
+    )
+    dp.add_argument(
+        "--allow-data-version-change", action="store_true",
+        help="放行数据版本变更：本次部署的数据版本与后端记下的不同，而后端里读到未结束的 run、或无法确认有几个时，"
+             "deploy 以退出码 2 结束、不改动账户；带本选项即继续部署。读取数据版本或数未结束的 run 失败时本选项不起作用",
     )
 
     # 说明按原样分行输出（RawDescriptionHelpFormatter）：默认的自动折行会在连字符处断开，把里面的删除命令拆成
