@@ -35,7 +35,7 @@ from gherkai_core.model import Job, JobResult, JobState, RunMeta, RunState, Scen
 from gherkai_core.project import DEADLINE_TIMEOUT_MESSAGE
 from gherkai_core.reconcile import TickOutcome, generate_report_from_record, tick, write_report_from_record
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
-from gherkai_core.serialize import UNREADABLE_RECORD_ERRORS, instant_to_iso
+from gherkai_core.serialize import UNREADABLE_RECORD_ERRORS, CommonPartUnreadable, instant_to_iso
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.fake_engine import FAR_DEADLINE
 
@@ -1556,21 +1556,6 @@ def _damage_the_jobs_of_an_unfinished_run(inner) -> None:
                              ExpressionAttributeValues={":v": "坏了"})
 
 
-def test_an_expiry_end_write_refused_then_an_unfinished_run_that_cannot_be_read_raises_the_parse_error(any_store, tmp_path):
-    """到期的结束写没有写成（写下时有执行中的 job：读取之后有了新的认领），随后的重读读到 run 未结束而运行态读不出：抛解析的原异常，
-    不按继续推进返回、也不按已结束返回。交错用钩子固定：结束写之前另一方认领 a，结束写之后记录被改坏。两个 RunStore 一样。"""
-    from gherkai_core.serialize import CommonPartUnreadable
-
-    meta, log, store = _setup(tmp_path, "a", deadline_at=_NEAR, store=any_store)
-    store.before["end_run"] = lambda: store.inner.try_claim_job("run-1", "a", claimed_at=_iso(40))
-    store.after["end_run"] = lambda: _damage_the_jobs_of_an_unfinished_run(store.inner)
-
-    with pytest.raises(CommonPartUnreadable):
-        tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(41),
-             result_store=_RecordingResultStore())
-    assert store.writes == ["project_state", "end_run"]
-
-
 def _set_the_claim_count_of_an_unfinished_run(inner) -> None:
     """把 run-1 的运行态里的认领计数改成不是整数的值，run 级状态照旧未结束：公共部分读得出、其余部分按本格式解析不了。"""
     import json as _json
@@ -1581,6 +1566,28 @@ def _set_the_claim_count_of_an_unfinished_run(inner) -> None:
         return
     inner._table.update_item(Key={"run_id": "run-1", "item_type": "STATE"}, UpdateExpression="SET claim_count = :v",
                              ExpressionAttributeValues={":v": "many"})
+
+
+@pytest.mark.parametrize("damage, raised_type, named", [
+    (_damage_the_jobs_of_an_unfinished_run, CommonPartUnreadable, ("job 清单", "形态不对")),
+    (_set_the_claim_count_of_an_unfinished_run, ValueError, ("claim_count", "须为整数")),
+], ids=["common-part-unreadable", "rest-unreadable"])
+def test_an_expiry_end_write_refused_then_an_unfinished_run_that_cannot_be_read_raises_the_parse_error(any_store, tmp_path, damage,
+                                                                                                     raised_type, named):
+    """到期的结束写没有写成（写下时有执行中的 job：读取之后有了新的认领），随后的重读读到 run 未结束而运行态读不出（公共部分读不出，或
+    公共部分读得出、其余部分按本格式解析不了）：抛解析的原异常，类型确切、说明说到读不出的那一项与规则；不按继续推进返回、也不按已结束
+    返回。交错用钩子固定：结束写之前另一方认领 a，结束写之后记录被改坏。两个 RunStore 一样。"""
+    meta, log, store = _setup(tmp_path, "a", deadline_at=_NEAR, store=any_store)
+    store.before["end_run"] = lambda: store.inner.try_claim_job("run-1", "a", claimed_at=_iso(40))
+    store.after["end_run"] = lambda: damage(store.inner)
+
+    with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
+        tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(41),
+             result_store=_RecordingResultStore())
+    assert type(raised.value) is raised_type
+    for part in named:
+        assert part in str(raised.value), (part, raised.value)
+    assert store.writes == ["project_state", "end_run"]
 
 
 @pytest.mark.parametrize("damage", [_damage_the_jobs_of_an_unfinished_run, _set_the_claim_count_of_an_unfinished_run],

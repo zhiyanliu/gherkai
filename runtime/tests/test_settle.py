@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import errno
+import io
 import json
 import os
 import re
@@ -943,24 +944,38 @@ def test_the_runs_to_settle_are_scoped_by_the_run_status_on_both_backends(reques
 
 
 # ---------- 给出 run 标识的处置读一次运行态，先按 run 级状态判断是否已结束（ADR 0054 决策六末条、决策八「处置的次序」）----------
-# 两个后端对同一组不合约定的样本：本机用真实的 run_state.json，云端用 moto 表里的 STATE 条目（状态分组照旧）。读运行态的次数本机由包在
-# run store 外面、记下调用的一层数，云端数的是表句柄上读 STATE 的 GetItem 请求。
+# 两个后端对同一组不合约定的样本：本机用真实的 run_state.json，云端用 moto 表里的 STATE 条目（状态分组照旧）。读运行态的次数都在读取
+# 的那一处数：本机数以读的方式打开 run_state.json 的次数，云端数的是表句柄上读 STATE 的 GetItem 请求。
 
-class _StateReads:
-    """包住一个 run store，记下按标识读运行态的调用（两种读法都记），其余照常交给它。"""
+def _count_file_reads(monkeypatch, path: Path) -> list:
+    """记下以读的方式打开 path 的每一次，打开照常执行：经 `io.open` 与内建的 `open` 的（pathlib 的 read_text 与 read_bytes 都经前者）
+    记下 mode；经 `os.open` 以只读方式打开、得到的描述符与 path 是同一个文件的（含相对于目录描述符打开的）记 "os.open"。"""
+    import builtins
 
-    def __init__(self, inner) -> None:
-        self._inner, self.calls = inner, []
+    reads: list = []
+    real_open, real_os_open, target = io.open, os.open, os.path.realpath(path)
 
-    def __getattr__(self, name):
-        attr = getattr(self._inner, name)
-        if name not in ("load_run_state", "load_run_state_unless_finished"):
-            return attr
+    def counting_open(file, mode="r", *args, **kw):
+        if (isinstance(file, (str, bytes, os.PathLike)) and not any(c in mode for c in "wax+")
+                and os.path.realpath(os.fsdecode(file)) == target):
+            reads.append(mode)
+        return real_open(file, mode, *args, **kw)
 
-        def call(*args, **kw):
-            self.calls.append(name)
-            return attr(*args, **kw)
-        return call
+    def counting_os_open(file, flags, *args, **kw):
+        fd = real_os_open(file, flags, *args, **kw)
+        if not flags & (os.O_WRONLY | os.O_RDWR):
+            try:
+                same = os.path.samestat(os.fstat(fd), os.stat(target))
+            except OSError:
+                same = False
+            if same:
+                reads.append("os.open")
+        return fd
+
+    monkeypatch.setattr(io, "open", counting_open)
+    monkeypatch.setattr(builtins, "open", counting_open)
+    monkeypatch.setattr(os, "open", counting_os_open)
+    return reads
 
 
 # 对已有记录的改动：run 级状态之外的部分坏了（每项是 (本机的改法, 云端的改法)，作用于解析出的原始记录）
@@ -985,9 +1000,14 @@ def _damaged_run(request, tmp_path, lock_holder, backend: str, damage: str, *, f
         _REST_DAMAGE[damage][0](d)
         path.write_text(json.dumps(d), encoding="utf-8")
         local = settle.local_target(root)
-        counted = _StateReads(local.run_store)
+        uncounted_open = io.open  # 取记录现状用计数之前的打开，不计入
+        reads = _count_file_reads(request.getfixturevalue("monkeypatch"), path)
         dirs = _InterposedDirs(local.run_dirs)
-        return replace(local, run_store=counted, run_dirs=dirs), counted.calls, lambda: (_state_bytes(root), dirs.probed)
+
+        def snapshot():
+            with uncounted_open(path, "rb") as f:
+                return f.read(), dirs.probed
+        return replace(local, run_dirs=dirs), reads, snapshot
     cloud = request.getfixturevalue("cloud")
     cloud.run(_RID, deadline=_PAST)
     if finished:
@@ -995,16 +1015,24 @@ def _damaged_run(request, tmp_path, lock_holder, backend: str, damage: str, *, f
     item = cloud.state_item(_RID)
     _REST_DAMAGE[damage][1](item)
     cloud.table.put_item(Item=item)
+    # 读 STATE 的 GetItem 在请求发出的那一层数（这张表的 client 组装请求之前）：经表对象与经低层 client 发出的都数得到
     reads: list = []
-    real_get = cloud.table.get_item
+    counting = {"on": True}
 
-    def get_item(**kw):
-        if _is_state(kw):
-            reads.append(kw["Key"]["run_id"])
-        return real_get(**kw)
+    def record(params, **_):
+        key = {k: (next(iter(v.values())) if isinstance(v, dict) else v) for k, v in params["Key"].items()}
+        if counting["on"] and key.get("item_type") == "STATE":
+            reads.append(key["run_id"])
 
-    cloud.table.get_item = get_item
-    snapshot = lambda: real_get(Key={"run_id": _RID, "item_type": "STATE"}, ConsistentRead=True)["Item"]  # 不计入
+    cloud.table.meta.client.meta.events.register("before-parameter-build.dynamodb.GetItem", record)
+
+    def snapshot():  # 取记录现状的那一次不计入
+        counting["on"] = False
+        try:
+            return cloud.table.get_item(Key={"run_id": _RID, "item_type": "STATE"}, ConsistentRead=True)["Item"]
+        finally:
+            counting["on"] = True
+
     return cloud.target(), reads, snapshot
 
 

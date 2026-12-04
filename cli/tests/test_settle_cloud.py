@@ -1050,6 +1050,44 @@ def test_cloud_explain_wait_command_runs_as_given_with_a_non_default_report_pref
     assert written and cloud.reports(R5) == []  # 报告写在后端所用的前缀之下
 
 
+def test_cloud_status_shows_a_finished_run_whose_detached_mark_is_not_a_boolean(cloud, capsys):
+    """已结束（passed）的 run 的 STATE 里后台执行标记不是布尔（"yes"）：这一项只有清单要显示，清单按无法读取列出这一行；同一条记录上
+    不带 --wait 的 status（人读与 --json）照常显示它的终态，退出码按终态取 0。"""
+    from gherkai_core.model import JobState
+    from gherkai_core.run_status import CommitOutcome
+
+    cloud.run(R5, FUTURE, claim=("a", "b"))
+    claimed = "2030-01-01T12:00:00+00:00"  # 认领时刻是 NOW
+    assert cloud.writer.commit_job_states(R5, [JobState("a", Status.PASSED, claimed_at=claimed),
+                                               JobState("b", Status.PASSED, claimed_at=claimed)],
+                                          ended_at="t9") is CommitOutcome.ENDED_RUN
+    cloud.table.put_item(Item={**cloud.item(R5), "detached": "yes"})
+    rc, out, err = _main(capsys, "list-runs", *CLOUD, "--json")
+    assert (rc, err) == (0, "")
+    assert json.loads(out)["runs"] == [{"run_id": R5, "unreadable": True, "cli_version": None, "run_record_format_version": 2}]
+    reports, record = f"s3://{BUCKET}/reports/{R5}", f"ddb://{TABLE}/{R5}"
+    rc, out, err = _main(capsys, "status", R5, *CLOUD)
+    assert rc == 0
+    assert out == (f"run {R5}: passed\n"
+                   "╭──────────┬────────┬─────────╮\n"
+                   "│ scope_id │ 状态   │ session │\n"
+                   "├──────────┼────────┼─────────┤\n"
+                   "│ a        │ passed │ -       │\n"
+                   "│ b        │ passed │ -       │\n"
+                   "╰──────────┴────────┴─────────╯\n"
+                   "ended_at=t9\n")
+    assert err == f"\n报告: {reports}/index.html\n运行元信息: {record}#META、{record}#STATE\n判定明细: {reports}/jobs/\n"
+    rc, out, err = _main(capsys, "status", R5, *CLOUD, "--json")
+    assert (rc, err) == (0, "")
+    assert json.loads(out) == {
+        "run_id": R5, "status": "passed", "started_at": "t0", "ended_at": "t9", "claim_count": 2,
+        "jobs": [{"scope_id": "a", "status": "passed", "session_id": None, "claimed_at": claimed},
+                 {"scope_id": "b", "status": "passed", "session_id": None, "claimed_at": claimed}],
+        "deadline_at": "2030-01-02T12:00:00+00:00",  # 运行期限是 FUTURE
+        "artifacts": {"run_meta": f"{record}#META", "run_state": f"{record}#STATE", "jobs_dir": f"{reports}/jobs/",
+                      "report_index": f"{reports}/index.html"}}
+
+
 def test_cloud_status_with_and_without_wait_and_explain_say_the_same_thing_about_an_unreadable_state(cloud, capsys):
     """运行态读不出：不带 --wait 的 status、等待中的 --wait 与 explain 都以退出码 2 结束、同一句说明（请部署方核对运行状态表里的这条记录），
     不打回溯；--wait 不比对、不等待、不改动记录。"""
@@ -1066,6 +1104,9 @@ def test_cloud_status_with_and_without_wait_and_explain_say_the_same_thing_about
     [line] = said
     assert line.startswith(f"run {R5} 的运行状态记录读不出（") and line.endswith(
         f"本命令不能显示它：settle-runs 与 status --wait 不改动这条记录，请部署方核对运行状态表 {TABLE} 里这个 run 的记录。")
+    reason = line[line.index("（") + 1:line.index("），本命令不能显示它")]
+    assert "job 清单" in reason
+    assert "形态不对" in reason  # jobs 在而不是 Map：不只说缺失
     assert cloud.item(R5) == before and cloud.lam.calls == []
 
 
@@ -1074,6 +1115,12 @@ _WRONGLY_TYPED = {
     "run-message-a-number": lambda item: item.update(message=Decimal(5)),
     "session-id-a-number": lambda item: item["jobs"]["a"].update(session_id=Decimal(7)),
     "started-at-a-map": lambda item: item.update(started_at={"t": "t0"}),
+}
+# 括号里那一句要说到的各项：所属的 job（job 条目里的字段）、字段名、规则
+_WRONGLY_TYPED_NAMED = {
+    "run-message-a-number": ("message", "须为字符串"),
+    "session-id-a-number": ("job a", "session_id", "须为字符串"),
+    "started-at-a-map": ("started_at", "须为字符串"),
 }
 
 
@@ -1102,6 +1149,9 @@ def test_cloud_wrongly_typed_state_field_is_unreadable_alike_for_status_and_expl
     [line] = said
     assert line.startswith(f"run {R5} 的运行状态记录读不出（") and "须为字符串" in line and line.endswith(
         f"本命令不能显示它：settle-runs 与 status --wait 不改动这条记录，请部署方核对运行状态表 {TABLE} 里这个 run 的记录。")
+    reason = line[line.index("（") + 1:line.index("），本命令不能显示它")]
+    for named in _WRONGLY_TYPED_NAMED[damage]:
+        assert named in reason, (named, reason)
     rc, out, err = _main(capsys, "settle-runs", R5, *CLOUD, "--json")
     assert (rc, err) == (0, "")
     assert json.loads(out)["runs"] == [{"run_id": R5, "outcome": "skipped",
@@ -1129,20 +1179,19 @@ def _finished_with_a_damaged_rest(cloud, damage: str) -> None:
 
 
 def _count_state_reads(monkeypatch) -> list:
-    """组合根造的 runs 表句柄：记下每一次读 STATE 的 GetItem（记 run 标识），请求照常交给 moto。"""
+    """组合根造的 runs 表句柄：记下每一次读 STATE 的 GetItem（记 run 标识），请求照常交给 moto。在请求发出的那一层数（这张表的
+    client 组装请求之前）：经表对象与经低层 client 发出的都数得到。"""
     real_table = compose._make_ddb_table
     reads: list = []
 
+    def record(params, **_):
+        key = {k: (next(iter(v.values())) if isinstance(v, dict) else v) for k, v in params["Key"].items()}
+        if key.get("item_type") == "STATE":
+            reads.append(key["run_id"])
+
     def make(name, *, region, profile):
         table = real_table(name, region=region, profile=profile)
-        real_get = table.get_item
-
-        def get_item(**kw):
-            if kw["Key"]["item_type"] == "STATE":
-                reads.append(kw["Key"]["run_id"])
-            return real_get(**kw)
-
-        table.get_item = get_item
+        table.meta.client.meta.events.register("before-parameter-build.dynamodb.GetItem", record)
         return table
 
     monkeypatch.setattr(compose, "_make_ddb_table", make)
@@ -1165,9 +1214,11 @@ def test_cloud_settle_runs_given_a_finished_run_whose_rest_cannot_be_parsed_skip
         assert (rc, err) == (0, "") and [c.strip() for c in line.split("│")[1:-1]] == [R5, "跳过", "已结束"]
         assert reads == [R5]
     for flags in (["--json"], ["--dry-run", "--json"]):
+        reads.clear()
         rc, out, err = _main(capsys, "settle-runs", R5, *CLOUD, *flags)
         assert (rc, err) == (0, "")
         assert json.loads(out)["runs"] == [{"run_id": R5, "outcome": "skipped", "reason": "already_finished"}]
+        assert reads == [R5]
     rc, out, err = _main(capsys, "settle-runs", *CLOUD, "--json")
     assert (rc, err) == (0, "") and json.loads(out)["runs"] == []
     assert cloud.item(R5) == before and cloud.lam.calls == []
@@ -1278,6 +1329,12 @@ _UNREADABLE_BEFORE_THE_END_WRITE = {
     "jobs-not-a-container": ("SET #j = :v", {"#j": "jobs"}, {":v": "坏了"}),
     "job-status-unknown": ("SET #j.a.#s = :v", {"#j": "jobs", "#s": "status"}, {":v": "queued"}),
 }
+# 上面几种改法下括号里那一句要说到的各项：读不出的那一项与实际的情形（值在而形态不对、不是认得的取值，不只说缺失）
+_UNREADABLE_BEFORE_THE_END_WRITE_NAMED = {
+    "write-seq-not-an-integer": ("写入序号", "不是整数"),
+    "jobs-not-a-container": ("job 清单", "形态不对"),
+    "job-status-unknown": ("某个 job 的状态", "不是认得的状态值"),
+}
 
 
 @pytest.mark.parametrize("entry", ["status-wait", "settle-runs"])
@@ -1309,6 +1366,9 @@ def test_cloud_run_made_unreadable_just_before_its_end_write_is_said_alike_by_st
         rc, out, err = waited
         assert (rc, out) == (2, "") and "Traceback" not in err
         assert err.startswith(f"run {R5} 的运行状态记录读不出（") and "这次没有改写它" not in err
+        reason = err[err.index("（") + 1:err.index("），本命令不能显示它")]
+        for named in _UNREADABLE_BEFORE_THE_END_WRITE_NAMED[damage]:
+            assert named in reason, (named, reason)
     else:
         rc, out, err = _main(capsys, "settle-runs", R5, *CLOUD, "--json")
         assert (rc, err) == (0, "")

@@ -6925,6 +6925,68 @@ def test_run_lets_a_value_error_that_is_not_about_the_record_through(when, tmp_p
     assert "运行状态记录读不出" not in capsys.readouterr().err
 
 
+def _assert_names_the_broken_session_id(line: str, scope_id: str) -> None:
+    """说明里的原错误点名记录里坏的那一项：所属的 job、字段名与规则各自在。"""
+    assert f"job {scope_id} " in line, line
+    assert "session_id" in line, line
+    assert "须为字符串" in line, line
+
+
+@pytest.mark.parametrize("when", ["schedule", "wrap-up"])
+def test_run_with_two_faults_names_the_broken_field_of_the_record(when, tmp_path, monkeypatch, capsys):
+    """前台 run 执行中或收尾时同时有两个故障：运行态里某个 job 的会话标识是数字（run 未结束而读不出），另有一个与记录无关的值错误（执行
+    中抛出，或收尾时执行事实不自洽）。说明里的原错误取确认读不出的那一次读给出的解析错误：末行点名记录里坏的那个字段，不说另一个故障；
+    退出码 1，stdout 为空，不打回溯，记录不被改写。"""
+    reports = tmp_path / "reports"
+    seen: list = []
+
+    def fake_schedule(run_meta, engines, sink, opts=None, on_job_complete=None, on_event=None):
+        [job] = run_meta.jobs
+        path = reports / run_meta.run_id / "run_state.json"
+        _session_id_a_number(path)
+        seen.append((job.scope_id, path.read_bytes()))
+        if when == "schedule":
+            raise ValueError("not about the record")
+        return _execution(run_meta, [], stopped_by=None)
+
+    monkeypatch.setattr(compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
+    monkeypatch.setattr(m, "schedule", fake_schedule)
+    rc = m.main(["run", str(_write_feature(tmp_path)), "--report-dir", str(reports)])
+    cap = capsys.readouterr()
+    [(scope_id, broken)] = seen
+    assert (rc, cap.out) == (1, "")
+    assert "Traceback" not in cap.err
+    line = cap.err.splitlines()[-1]
+    assert line.startswith(f"run {_FIXED_RUN_ID} 的运行状态记录读不出，执行已停止：")
+    _assert_names_the_broken_session_id(line, scope_id)
+    assert "not about the record" not in line and "仍有没有结束的 job" not in line
+    assert (reports / _FIXED_RUN_ID / "run_state.json").read_bytes() == broken
+
+
+def test_background_advancer_with_two_faults_names_the_broken_field_of_the_record(tmp_path, monkeypatch, capsys,
+                                                                                  inline_children):
+    """后台推进进程推进中同时有两个故障：运行态里某个 job 的会话标识是数字（run 未结束而读不出），推进又抛出一个与记录无关的值错误。
+    reconcile.log 里那一句的原错误取确认读不出的那一次读给出的解析错误，点名记录里坏的那个字段，不说另一个故障；退出码 1，不打回溯。"""
+    seen: list = []
+
+    def advance(advancer, meta, **kw):
+        [job] = meta.jobs
+        _session_id_a_number(tmp_path / "reports" / meta.run_id / "run_state.json")
+        seen.append(job.scope_id)
+        raise ValueError("not about the record")
+
+    monkeypatch.setattr(detached, "advance_local_run", advance)
+    reports, run_id, returncode = _submit_one_job(tmp_path, monkeypatch, inline_children)
+    capsys.readouterr()
+    log = (reports / run_id / "reconcile.log").read_text(encoding="utf-8")
+    [scope_id] = seen
+    assert returncode == 1 and "Traceback" not in log
+    [line] = [ln for ln in log.splitlines() if "运行状态记录读不出" in ln]
+    assert line.startswith(f"run {run_id} 的运行状态记录读不出，后台推进已停止：")
+    _assert_names_the_broken_session_id(line, scope_id)
+    assert "not about the record" not in line
+
+
 def test_explain_cloud_recovers_from_events_table_and_reports_missing_permission(monkeypatch, capsys):
     """云端：补取经 compose.build_cloud_event_log（events 表 Query）；表读不到或缺权限时只在 aborted_hint 写原因、退出码仍 0。"""
     from gherkai_core.model import JobResult, JobState, RunState

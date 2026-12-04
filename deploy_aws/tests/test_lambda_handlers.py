@@ -488,6 +488,7 @@ from gherkai_core.adapters.event_log import SqliteEventLog  # noqa: E402
 from gherkai_core.adapters.run_store.local import LocalRunStore  # noqa: E402
 from gherkai_core.model import (Job, JobState, RunMeta, RunState, Scenario, Status, Step,  # noqa: E402
                                 StepArgument)
+from gherkai_core.serialize import UNREADABLE_RECORD_ERRORS, CommonPartUnreadable  # noqa: E402
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION  # noqa: E402
 
 
@@ -1047,6 +1048,23 @@ def test_handle_timeout_reports_the_run_as_over_when_the_recheck_reads_it_ended_
     assert ecs.listed == [] and ecs.stopped == []
 
 
+def test_handle_timeout_on_a_run_ended_with_a_damaged_rest_reads_no_event_even_with_an_exit_record(timeout_built, tmp_path,
+                                                                                                    monkeypatch):
+    """复查读到 run 已结束（aborted，其余部分解析不了：没有 jobs）即到此为止，不读事件：events 表里已有这个 job 的退出记录也一样，退出
+    记录的点查 0 次，返回 run 已结束的那个结果串，调用方凭它当场清扫。先查退出记录会返回「退出记录已在、投影在途」，调用方走不到当场
+    清扫的那一支。"""
+    monkeypatch.setenv("CLUSTER", "test-cluster")
+    ecs = _FakeEcs(task_arns=["arn:task/1"])
+    built = timeout_built(tmp_path, claimed_at=_CLAIMED, with_exit=True)
+    _end_the_run_or_drop_its_state(built, "ended-rest-damaged", tmp_path)
+    event_calls: list = []
+    built[1]._client.meta.events.register("before-call.dynamodb", lambda **kw: event_calls.append(kw["event_name"]))
+    r = reconciler._handle_timeout("run-1", "a", built, ecs_client=ecs)
+    assert r == "noop-run-over"
+    assert event_calls == []
+    assert ecs.listed == [] and ecs.stopped == []
+
+
 @pytest.mark.parametrize("change", ["run-ended", "ended-rest-damaged", "state-gone"])
 def test_handle_timeout_reports_the_run_as_over_when_it_ends_during_the_wait(timeout_built, tmp_path, monkeypatch, change):
     """等待期间 run 被别处结束（例如用户一侧的处置）或运行态不在了：醒来的那次重读同样返回 `_RUN_OVER`，不停 task。醒来之后只看
@@ -1199,39 +1217,56 @@ def test_scan_overdue_timeouts_reports_the_run_as_over_when_its_first_read_finds
     assert reconciler._scan_overdue_timeouts("run-1", built) is True
 
 
-def _damage_the_jobs_of_the_unfinished_run(root) -> None:
-    """把 `timeout_built` 在 root 下构造的 run 的 jobs 改成不是容器的值，run 级状态照旧未结束：公共部分读不出。"""
+def _damage_the_unfinished_run(root, **attrs) -> None:
+    """把 `timeout_built` 在 root 下构造的 run 的运行态里 attrs 列出的几项改成给定的值，run 级状态照旧未结束。"""
     import json
 
     path = root / "run-1" / "run_state.json"
-    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "jobs": "坏了"}), encoding="utf-8")
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), **attrs}), encoding="utf-8")
 
 
-def test_handle_timeout_on_an_unfinished_run_that_cannot_be_read_raises_the_parse_error(timeout_built, tmp_path, monkeypatch):
-    """复查读到 run 未结束而运行态读不出：抛解析的原异常（job 到点停止的触发把它记为这次调用的失败），不当作 run 已结束、不列 task、不发
-    超时停止。"""
-    from gherkai_core.serialize import CommonPartUnreadable
+# 未结束的 run 的运行态读不出的两种改法，与解析的原异常的类型、说明要说到的各项：jobs 不是容器（公共部分读不出），认领计数不是整数
+# （公共部分读得出、run 级状态照样读得出，其余部分按本格式解析不了）
+_UNREADABLE_WHILE_UNFINISHED = {
+    "common-part-unreadable": ({"jobs": "坏了"}, CommonPartUnreadable, ("job 清单", "形态不对")),
+    "rest-unreadable": ({"claim_count": "many"}, ValueError, ("claim_count", "须为整数")),
+}
 
+
+def _assert_the_parse_error(raised: BaseException, damage: str) -> None:
+    """raised 是 damage 那种改法下解析的原异常：类型确切，说明说到读不出的那一项与规则。"""
+    _attrs, raised_type, named = _UNREADABLE_WHILE_UNFINISHED[damage]
+    assert type(raised) is raised_type, raised
+    for part in named:
+        assert part in str(raised), (part, raised)
+
+
+@pytest.mark.parametrize("damage", list(_UNREADABLE_WHILE_UNFINISHED))
+def test_handle_timeout_on_an_unfinished_run_that_cannot_be_read_raises_the_parse_error(timeout_built, tmp_path, monkeypatch,
+                                                                                        damage):
+    """复查读到 run 未结束而运行态读不出（公共部分读不出，或公共部分读得出、其余部分解析不了）：抛解析的原异常（job 到点停止的触发把它
+    记为这次调用的失败），不当作 run 已结束、不列 task、不发超时停止。"""
     monkeypatch.setenv("CLUSTER", "test-cluster")
     ecs = _FakeEcs(task_arns=["arn:task/1"])
     built = timeout_built(tmp_path, claimed_at="2026-08-13T00:00:00+00:00")
-    _damage_the_jobs_of_the_unfinished_run(tmp_path)
-    with pytest.raises(CommonPartUnreadable):
+    _damage_the_unfinished_run(tmp_path, **_UNREADABLE_WHILE_UNFINISHED[damage][0])
+    with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
         reconciler._handle_timeout("run-1", "a", built, ecs_client=ecs)
+    _assert_the_parse_error(raised.value, damage)
     assert ecs.listed == [] and ecs.stopped == []
 
 
+@pytest.mark.parametrize("damage", list(_UNREADABLE_WHILE_UNFINISHED))
 def test_scan_overdue_timeouts_on_an_unfinished_run_that_cannot_be_read_raises_the_parse_error(timeout_built, tmp_path,
-                                                                                               monkeypatch):
-    """扫描开头的重读读到 run 未结束而运行态读不出：抛解析的原异常（调用方把它隔离在这次调用之内、只记日志），不处置任何 job，也不按
-    已结束交调用方清扫。"""
-    from gherkai_core.serialize import CommonPartUnreadable
-
+                                                                                               monkeypatch, damage):
+    """扫描开头的重读读到 run 未结束而运行态读不出（公共部分读不出，或公共部分读得出、其余部分解析不了）：抛解析的原异常（调用方把它
+    隔离在这次调用之内、只记日志），不处置任何 job，也不按已结束交调用方清扫。"""
     monkeypatch.setattr(reconciler, "_handle_timeout", lambda *a, **kw: pytest.fail("运行态读不出，不该处置 job"))
     built = timeout_built(tmp_path, claimed_at="2026-08-13T00:00:00+00:00")
-    _damage_the_jobs_of_the_unfinished_run(tmp_path)
-    with pytest.raises(CommonPartUnreadable):
+    _damage_the_unfinished_run(tmp_path, **_UNREADABLE_WHILE_UNFINISHED[damage][0])
+    with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
         reconciler._scan_overdue_timeouts("run-1", built)
+    _assert_the_parse_error(raised.value, damage)
 
 
 class _StubBackend:
@@ -2786,7 +2821,13 @@ def test_a_run_whose_common_part_is_unreadable_is_left_alone(cloud_env, fake_ecs
 
     assert fake_ecs.listed == [] and fake_ecs.stopped == []
     assert cloud_env["runs"].get_item(Key={"run_id": "run-1", "item_type": "STATE"}, ConsistentRead=True)["Item"] == corrupted
-    assert "运行状态记录读不出" in capsys.readouterr().out
+    [line] = _unreadable_lines(capsys.readouterr().out)
+    assert "run-1" in line
+
+
+def _unreadable_lines(out: str) -> list[str]:
+    """日志里说运行状态记录读不出的那几行。"""
+    return [ln for ln in out.splitlines() if "运行状态记录读不出" in ln]
 
 
 @pytest.mark.parametrize("entry", sorted(_GATE_ENTRIES))
@@ -2835,7 +2876,24 @@ def test_a_run_whose_remaining_attributes_are_unreadable_is_left_alone(cloud_env
 
     assert fake_ecs.listed == [] and fake_ecs.stopped == []
     assert cloud_env["runs"].get_item(Key={"run_id": "run-1", "item_type": "STATE"}, ConsistentRead=True)["Item"] == corrupted
-    assert "运行状态记录读不出" in capsys.readouterr().out
+    [line] = _unreadable_lines(capsys.readouterr().out)
+    assert "run-1" in line
+
+
+def test_each_unreadable_run_of_a_batch_is_named_in_its_own_log_line(cloud_env, fake_ecs, capsys):
+    """同一批里两个 run 的运行态都读不出（run-1 的状态值不认得，公共部分读不出；run-2 的认领计数不是整数，其余部分读不出）：调用照常
+    返回，各记一行，每一行点名自己的 run，两行不同。"""
+    _seed_run(cloud_env["runs"], run_id="run-1")
+    _seed_run(cloud_env["runs"], run_id="run-2")
+    _corrupt_state(cloud_env, "run-1", status="unknown-status")
+    _corrupt_state(cloud_env, "run-2", claim_count="许多")
+    out = reconciler.handler({"Records": [_stream_record("run-1#a"), _stream_record("run-2#a")]}, None)
+    assert out == {"ok": True, "runs": ["run-1", "run-2"]}
+    lines = _unreadable_lines(capsys.readouterr().out)
+    assert len(lines) == 2
+    assert len({ln for ln in lines if "run-1" in ln and "run-2" not in ln}) == 1
+    assert len({ln for ln in lines if "run-2" in ln and "run-1" not in ln}) == 1
+    assert fake_ecs.run_tasks == [] and fake_ecs.stopped == []
 
 
 def _head(cloud_env, run_id="run-1") -> dict:

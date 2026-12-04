@@ -627,6 +627,40 @@ def test_unreadable_state_at_the_end_write_after_an_interrupt_before_execution_i
     assert (reports / FIXED_RUN_ID / "run_state.json").read_text(encoding="utf-8") == "{broken"
 
 
+def test_two_faults_at_the_end_write_after_an_interrupt_before_execution_name_the_broken_field_of_the_record(
+        tmp_path, monkeypatch, capsys):
+    """建 run 之后被中断、做那次结束写时同时有两个故障：运行态里某个 job 的会话标识已是数字（run 未结束而读不出），结束写又抛出一个与记录
+    无关的值错误。说明里的原错误取确认读不出的那一次读给出的解析错误：末行点名记录里坏的那个字段（所属的 job、字段名与规则），不说另一个
+    故障；退出码仍按信号取 130，不打回溯，记录不被改写。"""
+    _fix_run_id(monkeypatch)
+    _raise_signal_at("after-the-call", monkeypatch)
+    broken: list = []
+
+    def end_run(self, run_id, ending, *, ended_at):
+        path = tmp_path / "reports" / run_id / "run_state.json"
+        d = json.loads(path.read_text(encoding="utf-8"))
+        d["jobs"][0]["session_id"] = 7
+        path.write_text(json.dumps(d), encoding="utf-8")
+        broken.append((d["jobs"][0]["scope_id"], path.read_bytes()))
+        raise ValueError("not about the record")
+
+    monkeypatch.setattr(LocalRunStore, "end_run", end_run)
+    monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("启动第一个 job 之前已收到中断时不该调用 schedule"))
+    reports = tmp_path / "reports"
+    rc = _main(["run", str(_write_feature(tmp_path)), "--report-dir", str(reports)])
+    cap = capsys.readouterr()
+    [(scope_id, written)] = broken
+    assert (rc, cap.out) == (130, "")
+    assert "Traceback" not in cap.err
+    line = cap.err.splitlines()[-1]
+    assert line.startswith(f"run {FIXED_RUN_ID} 的运行状态记录读不出，执行已停止：")
+    assert f"job {scope_id} " in line
+    assert "session_id" in line
+    assert "须为字符串" in line
+    assert "not about the record" not in line
+    assert (reports / FIXED_RUN_ID / "run_state.json").read_bytes() == written
+
+
 def test_a_value_error_at_the_end_write_after_an_interrupt_before_execution_that_is_not_about_the_record_goes_through(
         tmp_path, monkeypatch, capsys):
     """建 run 之后被中断、那次结束写抛出值错误，而运行态照样读得出（run 停在 pending）：不是「运行态读不出」，原样抛出，不打那一句；
