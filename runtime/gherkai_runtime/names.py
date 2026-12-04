@@ -237,6 +237,13 @@ _RESERVED_VARIANT = "latest"
 # 默认 variant 指针（部署级一个；deploy 初始化为 `base`，`push-worker --set-default` 改写）。
 WORKER_DEFAULT_KEY = "worker-default"
 
+# 基础镜像的两个镜像标注的键（ADR 0038「概念模型」节下「镜像标注」段）：构建基础镜像时写入（两个引擎的 Dockerfile 与读回标注的
+# `.github/scripts/image_gate.sh` 里各有同样的字面量，`cli/tests/test_image_labels.py` 钉住它们与这里相同），推送与部署同步基础镜像时
+# 从目标引用读出。协议版本标注的键名属跨版本不变的
+# 约定（ADR 0037 决策 7「跨版本不变的约定」约定六），能力标注的键名不在约定之内。
+IMAGE_LABEL_WORKER_PROTOCOL_VERSION = "gherkai.worker-protocol-version"
+IMAGE_LABEL_WORKER_CAPABILITIES = "gherkai.worker-capabilities"
+
 # task-def revision 上记血缘与退休时刻的 tag 键（ADR 0038：退休时刻与血缘**不进 SSM**、随 revision 同生死）。
 TAG_VARIANT = "gherkai:variant"
 TAG_VERSION = "gherkai:version"

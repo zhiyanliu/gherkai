@@ -163,7 +163,8 @@ jobs:
     # 发布前镜像 gate（ADR 0037 决策 8「发布前镜像 gate」条）：PyPI 与 npm 的同一版本号都不能重发，而 ③ 排在两者之后；
     # Dockerfile、冒烟或包内容的回归若到 ③ 才暴露，重新运行 ③ 修不好、只能另发新版本。故在 ①② 之前，用 build job
     # 定稿的 wheel 与 tarball 按 local 态构建两个基础镜像（不推送），任一引擎失败则 ①② 都不运行。
-    # 覆盖不到 index 态安装分支、索引可见性与 GHCR 推送，这几类失败仍在 ③ 暴露（边界见同一条 ADR）。
+    # 覆盖不到 index 态安装分支、索引可见性与 GHCR 推送，这几类失败仍在 ③ 暴露（边界见同一条 ADR）；③ 经 build-push-action
+    # 把两个镜像标注的取值交给 buildx 的那一环也只在 ③ 执行（gate 由 docker 直接从环境变量取值，不经过 build-push-action）。
     # 构建逻辑在 .github/scripts/image_gate.sh，与 ci.yml 的 image-gate 共用。
     name: image gate ${{ matrix.engine }}
     needs: build
@@ -187,6 +188,12 @@ jobs:
         with:
           name: ${{ matrix.artifact }}
           path: ${{ runner.temp }}/gate-input
+
+      # image_gate.sh 用 uv 执行 worker_labels.py，算出两个镜像标注的取值（协议版本取自 core 的常量）。
+      - uses: astral-sh/setup-uv@v10.0.1
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
 
       - name: local 态构建 + 冒烟（不推送）
         run: bash .github/scripts/image_gate.sh "${ENGINE}" "${RUNNER_TEMP}/gate-input"
@@ -391,6 +398,42 @@ jobs:
           IMAGE: ${{ steps.meta.outputs.image }}
           VERSION: ${{ needs.build.outputs.version }}
 
+      # 两个镜像标注的取值（ADR 0037 决策 5「两个镜像标注」条）：final stage 要它们作构建参数，能力标注的取值要在装好 worker 的
+      # 镜像里执行能力自述才有。所以先只构建安装阶段（worker-index）并载入本机，由 worker_labels.py 在里面读自述、算出两个构建参数
+      # （协议版本取自 core 的常量），再由下面推送的那次构建带上它们；两次构建在同一个 builder 上，第二次复用这一次的层缓存，
+      # 装进去的是同一份 worker。与 image_gate.sh 是同一种两遍构建，只是这里装的是索引上已发行的包。
+      - name: 构建安装阶段（读能力自述用，不推送）
+        uses: docker/build-push-action@v7.3.0
+        if: steps.exists.outputs.skip != 'true'
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.context }}/Dockerfile
+          platforms: linux/amd64
+          target: worker-index
+          load: true
+          push: false
+          tags: gherkai-worker-${{ matrix.engine }}:install
+          build-args: |
+            WORKER_SOURCE=index
+            WORKER_VERSION=${{ needs.build.outputs.version }}
+          provenance: false
+          sbom: false
+
+      - uses: astral-sh/setup-uv@v10.0.1
+        if: steps.exists.outputs.skip != 'true'
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: 两个镜像标注的取值
+        if: steps.exists.outputs.skip != 'true'
+        # 两行「名字=取值」追加进 GITHUB_ENV，下一步的 build-args 只给名字，取值留在环境变量里：能力标注的取值是 JSON，含逗号
+        # 与引号，不内联进 build-push-action 要逐条解析的 build-args。image_gate.sh 用同一种传法，但那里由 docker 直接从环境变量
+        # 取值；build-push-action 把只给名字的条目交给 buildx、buildx 从步骤环境取值这一环，gate 不经过，只在这里执行。
+        run: uv run --no-project python .github/scripts/worker_labels.py "${ENGINE}" "gherkai-worker-${ENGINE}:install" >> "$GITHUB_ENV"
+        env:
+          ENGINE: ${{ matrix.engine }}
+
       - uses: docker/build-push-action@v7.3.0
         id: push
         if: steps.exists.outputs.skip != 'true'
@@ -401,14 +444,16 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           # 两态 Dockerfile 的 index 态（ADR 0037 决策 5，推往 GHCR 的构建用此态）：按 tag 版本从 PyPI/npm 装已发行的 worker 包——
-          # 这就是上面「等索引可见」一步存在的原因（本 job 真消费索引）。
+          # 这就是上面「等索引可见」一步存在的原因（本 job 真消费索引）。末两项是两个镜像标注的取值，只给名字（见上一步）。
           build-args: |
             WORKER_SOURCE=index
             WORKER_VERSION=${{ needs.build.outputs.version }}
+            WORKER_PROTOCOL_VERSION
+            WORKER_CAPABILITIES
           # 关掉 provenance/sbom attestation：开着会把推上去的东西变成带 unknown/unknown 附属 manifest
-          # 的 image index，而基础镜像下游要被 `gherkai deploy` pull 下来、重推进使用方 ECR、再按
-          # `RepoDigests` 取 manifest digest 注册 task-def，并做「架构必须是 linux/amd64」的 inspect 校验
-          # （ADR 0038）——那条同步路径已验的是单 manifest 单架构的形态，带构建证明的索引重推后的 digest 一致性没有核过，
+          # 的 image index，而基础镜像下游要被 `gherkai deploy` 拉下来、重推进使用方 ECR，推送之前对目标引用做本机
+          # inspect，核架构必须是 linux/amd64 并读出两个镜像标注，digest 取自推送输出（ADR 0038「`push-worker` 流程」）——
+          # 那条同步路径已验的是单 manifest 单架构的形态，带构建证明的索引重推后的 digest 一致性没有核过，
           # 所以这份发布物保持单 manifest（ADR 0037 决策 8）。
           provenance: false
           sbom: false

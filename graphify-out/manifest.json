@@ -744,9 +744,9 @@
     "semantic_hash": ""
   },
   "runtime/gherkai_runtime/names.py": {
-    "mtime": 1796324163.5749354,
-    "seen": 1796324680.184992,
-    "ast_hash": "a29fa976285f99d73ae71eefa8ab95f6",
+    "mtime": 1796405363.4241834,
+    "seen": 1796407535.964423,
+    "ast_hash": "373d2ccf7895581e5143c579d18e4b7f",
     "semantic_hash": ""
   },
   "runtime/gherkai_runtime/tunnel.py": {
@@ -1176,21 +1176,21 @@
     "semantic_hash": ""
   },
   ".github/workflows/README.md": {
-    "mtime": 1794035886.103797,
-    "seen": 1794647585.074701,
-    "ast_hash": "dcd2aa16de0c5fa1ad3093d922b795b8",
+    "mtime": 1796405363.423194,
+    "seen": 1796407535.9644532,
+    "ast_hash": "07c4d5c2649c89ba1aabdd9f97008713",
     "semantic_hash": ""
   },
   ".github/workflows/ci.yml": {
-    "mtime": 1794288873.1231081,
-    "seen": 1794647585.074548,
-    "ast_hash": "e44ea5133ee0e35a129f878948310d37",
+    "mtime": 1796405363.4232972,
+    "seen": 1796407535.964225,
+    "ast_hash": "2af3b0a9c20307ba18f75cd13b674dd7",
     "semantic_hash": ""
   },
   ".github/workflows/release.yml": {
-    "mtime": 1794290071.3122025,
-    "seen": 1794647585.07455,
-    "ast_hash": "43d2b0ea6394db6d450e28ec4e657fd3",
+    "mtime": 1796405363.423393,
+    "seen": 1796407535.964227,
+    "ast_hash": "33a3208a1ea482b6aa0bd30f667dd7c2",
     "semantic_hash": ""
   },
   "deploy_aws/tests/test_lambda_handlers.py": {
@@ -1260,15 +1260,15 @@
     "semantic_hash": ""
   },
   "engines/midscene/DEVELOPMENT.md": {
-    "mtime": 1796396393.4326248,
-    "seen": 1796397571.095959,
-    "ast_hash": "e3b1871e91a5ffc134182f9e5912d460",
+    "mtime": 1796405363.4237132,
+    "seen": 1796407535.964514,
+    "ast_hash": "7d986264f2fe439fb90783ac00ec0df0",
     "semantic_hash": ""
   },
   "engines/novaact/DEVELOPMENT.md": {
-    "mtime": 1796396393.4339569,
-    "seen": 1796397571.0959601,
-    "ast_hash": "4e25ad364c3ec31784868de18121c2a6",
+    "mtime": 1796405363.4239852,
+    "seen": 1796407535.964515,
+    "ast_hash": "2f52d135439d0788ea69bc2fe26c8b3a",
     "semantic_hash": ""
   },
   "core/DEVELOPMENT.md": {
@@ -2826,9 +2826,9 @@
     "semantic_hash": ""
   },
   ".github/scripts/image_gate.sh": {
-    "mtime": 1794036098.4077663,
-    "seen": 1794647585.0745459,
-    "ast_hash": "9b02ba3895178b58cc3234864354efb1",
+    "mtime": 1796405363.4229922,
+    "seen": 1796407535.9642198,
+    "ast_hash": "93081ff0dbf2d7826a533a3080ca8739",
     "semantic_hash": ""
   },
   "engines/midscene/src/device/sleep.mts": {
@@ -3345,6 +3345,18 @@
     "mtime": 1796402860.6402867,
     "seen": 1796405328.042887,
     "ast_hash": "636794d026c21fc7a3f9b777a8824250",
+    "semantic_hash": ""
+  },
+  ".github/scripts/worker_labels.py": {
+    "mtime": 1796405363.4230788,
+    "seen": 1796407535.964223,
+    "ast_hash": "d4433753fdbb9c709554b7419b4c52c8",
+    "semantic_hash": ""
+  },
+  "cli/tests/test_image_labels.py": {
+    "mtime": 1796405363.4235506,
+    "seen": 1796407535.964252,
+    "ast_hash": "24b890a0c924a54150ae55bc872c1c0e",
     "semantic_hash": ""
   },
   "engines/midscene/package-lock.json": {

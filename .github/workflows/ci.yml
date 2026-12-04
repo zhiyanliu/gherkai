@@ -164,6 +164,12 @@ jobs:
           name: ${{ matrix.artifact }}
           path: ${{ runner.temp }}/gate-input
 
+      # image_gate.sh 用 uv 执行 worker_labels.py，算出两个镜像标注的取值（协议版本取自 core 的常量）。
+      - uses: astral-sh/setup-uv@v10.0.1
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+
       - name: local 态构建 + 冒烟（不推送）
         run: bash .github/scripts/image_gate.sh "${ENGINE}" "${RUNNER_TEMP}/gate-input"
         env:

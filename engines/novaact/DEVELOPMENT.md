@@ -142,14 +142,15 @@ Nova Act 每次 `act`/`act_get` 各产出一个 trajectory HTML。落点分两�
 同一份 Dockerfile 有**两态**，由 `--build-arg WORKER_SOURCE=` 选择（ADR 0037 决策 5）：
 
 - `index`（默认；发布链推往 GHCR 的构建用此态）：按 `--build-arg WORKER_VERSION=X.Y.Z` 从 PyPI 安装已发行包；本态不 COPY，build context 任意。
-- `local`（发行前本地验证镜像；CI 与发布链的镜像 gate 也用此态，见 [`.github/workflows/README.md`](../../.github/workflows/README.md)）：安装 build context 里的 wheel；容器内无 git 元数据，`pip install .` 无法算出版本，故先执行 `uv build`：
+- `local`（发行前本地验证镜像；CI 与发布链的镜像 gate 也用此态，见 [`.github/workflows/README.md`](../../.github/workflows/README.md)）：安装 build context 里的 wheel；容器内无 git 元数据，`pip install .` 无法算出版本，故先执行 `uv build`，再用镜像 gate 的脚本构建（从 repo 根执行，要 docker 与 uv）：
 
 ```bash
-uv build --package gherkai-worker-novaact --out-dir dist
-docker build --platform linux/amd64 -f engines/novaact/Dockerfile \
-  --build-arg WORKER_SOURCE=local --build-arg WORKER_WHEEL=gherkai_worker_novaact-<ver>-py3-none-any.whl \
-  -t gherkai-worker-novaact:dev dist/        # context = 放 wheel 的目录
+rm -rf dist/image   # 先清空：dev 版本号随提交变化，目录里留着别的版本的 wheel 时脚本拒绝构建（它要求恰有一个）
+uv build --package gherkai-worker-novaact --out-dir dist/image
+bash .github/scripts/image_gate.sh novaact dist/image   # 只把匹配的 wheel 拷进临时 context；镜像 tag 为 gherkai-worker-novaact:gate
 ```
+
+基础镜像带两个镜像标注（worker 协议版本与能力，[ADR 0038](../../docs/adr/0038-worker-image-delivery.md)「概念模型」节下「镜像标注」段），取值以构建参数传入，没给或与 worker 的能力自述不一致时 final stage 的冒烟让构建失败，所以不直接 `docker build` 整份 Dockerfile：脚本先只构建安装阶段、在里面执行能力自述算出两个取值，再构建整份文件（做法与 index 态的手动构建见 `.github/workflows/README.md`「两态基础镜像 Dockerfile 的本地态 build」节）。
 
 实际构建已验证的三条约束：
 

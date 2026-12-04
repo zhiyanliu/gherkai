@@ -6,12 +6,12 @@
 # **两态**（ADR 0037 决策 5）——同一份 Dockerfile，`--build-arg WORKER_SOURCE=` 选：
 #   index（默认，推往 GHCR 的构建用此态）：按版本从 npm 装已发行的包（`npm install -g`，运行时依赖全在 dependencies——
 #       ADR 0037 决策 3）。`--build-arg WORKER_VERSION=X.Y.Z`（release.yml 传 tag 版本）。build context 任意（本态不 COPY）。
-#   local（CI 与发布链的镜像 gate、contributor 发行前验镜像都用此态）：装 build context 里 `npm pack` 出的 tarball：
+#   local（CI 与发布链的镜像 gate、contributor 发行前验镜像都用此态）：装 build context 里 `npm pack` 出的 tarball。
+#       `--build-arg WORKER_TARBALL=<tarball 文件名>`，context 是放 tarball 的目录（会被整体 COPY 进 local stage）。在仓库根目录下执行：
 #     (cd engines/midscene && npm ci && npm run build && npm pack --pack-destination ../../dist)
-#     docker build --platform linux/amd64 -f engines/midscene/Dockerfile \
-#       --build-arg WORKER_SOURCE=local --build-arg WORKER_TARBALL=gherkai-worker-midscene-<ver>.tgz \
-#       -t gherkai-worker-midscene:dev dist/         # ← context 指放 tarball 的目录（会被整体 COPY 进 local stage）
-#   镜像 gate 用同一组参数构建，入口是 `bash .github/scripts/image_gate.sh midscene <产物目录>`（只把匹配的 tarball 拷进临时 context）。
+#     bash .github/scripts/image_gate.sh midscene dist   # 只把匹配的 tarball 拷进临时 context；镜像 tag 为 gherkai-worker-midscene:gate
+# 两态都另要两个镜像标注的取值作构建参数（见 final stage），没给即构建失败：镜像 gate 的脚本与 release.yml 的 images job 先只构建
+# 安装阶段、在里面执行能力自述算出取值，再构建整份文件。
 # **必须 `--platform linux/amd64`**：Fargate task-def 固定 X86_64（ARM64 是被拒方案，ADR 0038）；arm Mac 不加则 build 出
 # arm64、Fargate 启动期 exec format error 挂死（ADR 0033）。
 #
@@ -45,15 +45,37 @@ RUN if [ -n "${WORKER_TARBALL}" ]; then npm install -g "/tmp/pkg/${WORKER_TARBAL
  && rm -rf /tmp/pkg
 
 FROM worker-${WORKER_SOURCE} AS final
-# 两态共同的诚实校验 + 冒烟：worker 必须真装上、bin 必须真能启动（`--capabilities` 自述不需要 AWS）。
-# 漏 build-arg（选了 index 却没给版本 / 选了 local 却没给 tarball）在此 fail-loud，不拖到 Fargate 启动期。
-RUN gherkai-worker-midscene --capabilities > /dev/null
+# 两个镜像标注的取值（ADR 0037 决策 5「两个镜像标注」条；键、取值与放哪些键见 ADR 0038「概念模型」节下「镜像标注」段）：
+# 协议版本取自 core 的常量，能力是能力自述里构建时就确定的键，由 .github/scripts/worker_labels.py 算出、以构建参数传入。
+ARG WORKER_PROTOCOL_VERSION
+ARG WORKER_CAPABILITIES
+# 两态共同的诚实校验 + 冒烟：worker 必须真装上、bin 必须真能启动（`--capabilities` 自述不需要 AWS），两个标注的取值与自述一致：
+# 协议版本标注对自述的 schema_version，能力标注（须是带 engine 与 targets 的 JSON 对象）的每个键对自述里的同名键，JSON 取值逐个
+# 相等（对象不计键的次序）；自述里别的键不比。漏 build-arg（选了 index 却没给版本 / 选了 local 却没给 tarball / 没给两个标注的
+# 取值，说明只点名没给的那几个）或取值与自述不一致都在此 fail-loud，不拖到推送或 Fargate 启动期。写成一行的 `node -e`：经典
+# builder 不认 RUN 的 heredoc；能力标注参数不是 JSON 时取 undefined、落到「应是 JSON 对象」那句。
+# 两条 ARG 排在这条 RUN 与 LABEL 之前：stage 里先引用、后声明的构建参数展开成空串。cli/tests/test_image_labels.py 离线执行这一步。
+RUN node --input-type=module -e "import { execFileSync } from 'node:child_process'; \
+const v = process.env.WORKER_PROTOCOL_VERSION ?? '', c = process.env.WORKER_CAPABILITIES ?? ''; \
+const fail = (msg) => { console.error(msg); process.exit(1); }; \
+const miss = [['WORKER_PROTOCOL_VERSION', v], ['WORKER_CAPABILITIES', c]].filter(([, x]) => !x).map(([n]) => n); \
+if (miss.length) fail('没有给构建参数 ' + miss.join(' 与 ') + '。两个镜像标注的取值都以构建参数传入：在仓库根目录下用 .github/scripts/image_gate.sh 构建；或先只构建安装阶段，用 .github/scripts/worker_labels.py 从这份镜像算出两个取值再传入，步骤见 .github/workflows/README.md'); \
+const s = JSON.parse(execFileSync('gherkai-worker-midscene', ['--capabilities'], { encoding: 'utf8' })); \
+const caps = (() => { try { return JSON.parse(c); } catch { return undefined; } })(); \
+if (caps === null || typeof caps !== 'object' || Array.isArray(caps) || !('engine' in caps) || !('targets' in caps)) fail('构建参数 WORKER_CAPABILITIES 应是带 engine 与 targets 的 JSON 对象，收到的是 ' + c); \
+const canon = (x) => Array.isArray(x) ? '[' + x.map(canon).join(',') + ']' : x !== null && typeof x === 'object' ? '{' + Object.keys(x).sort().map((k) => JSON.stringify(k) + ':' + canon(x[k])).join(',') + '}' : JSON.stringify(x); \
+const bad = (v === String(s.schema_version) ? [] : ['协议版本标注是 ' + v + '，自述的 schema_version 是 ' + JSON.stringify(s.schema_version)]) \
+ .concat(Object.keys(caps).filter((k) => !(k in s) || canon(caps[k]) !== canon(s[k])).map((k) => k + ' 在能力标注里是 ' + JSON.stringify(caps[k]) + '，' + (k in s ? '自述里是 ' + JSON.stringify(s[k]) : '自述里没有这个键'))); \
+if (bad.length) fail('镜像标注与 worker 的能力自述不一致：' + bad.join('；'));"
 # 设备依赖的冒烟：`--capabilities` 按设计不加载设备模块（ADR 0052 决策 3「设备模块动态加载」），照不出 WebdriverIO、
 # Device Farm SDK 或 `@aws-sdk/s3-request-presigner` 没装进镜像——那要等到云端第一个设备 job 动态 import 时才失败。这里只
 # import 设备接缝模块（连带解析它的全部静态依赖），不调用任何导出、不建会话，零 AWS 调用。接缝模块静态 import 设备部件的
 # 缺省装配，三项设备依赖都在这条静态闭包里（presigner 经 src/device/app.mts 进入；src/device/surface.test.mts 守这一点），
 # 闭包断了这条冒烟就会在缺依赖时照样通过。
 RUN node --input-type=module -e "await import('$(npm root -g)/@gherkai/worker-midscene/dist/device/surface.mjs')"
+# 镜像标注的键与 gherkai_runtime.names 的 IMAGE_LABEL_* 常量相同（cli/tests/test_image_labels.py 钉住）。定制镜像经 FROM 继承它们。
+LABEL gherkai.worker-protocol-version="${WORKER_PROTOCOL_VERSION}" \
+      gherkai.worker-capabilities="${WORKER_CAPABILITIES}"
 # region 不写进镜像：AWS_REGION 经 RunTask overrides 注入（agentcore-sigv4 的 getRegion 读它、全可配，ADR 0033/0016 决策 C）；
 # 凭证走 task role（fromNodeProviderChain 解析 AWS_CONTAINER_CREDENTIALS_RELATIVE_URI）。
 CMD ["gherkai-worker-midscene"]

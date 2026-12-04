@@ -21,11 +21,11 @@
 
 ```
 build（gate + uv build --all-packages + 产物校验 + npm version <tag> → npm ci → build → npm pack；Python 产物与 tarball 各上传一个 artifact）
- └─▶ image-gate（matrix novaact/midscene：local 态构建 + 冒烟，不推送）
+ └─▶ image-gate（matrix novaact/midscene：local 态构建 + 冒烟（含两个镜像标注与能力自述的核对），不推送）
       ├─▶ pypi   （needs: build + image-gate；download artifact → attest-action 生成 PEP 740 → uv publish，OIDC 免密）
       ├─▶ npm    （needs: build + image-gate；npm publish <build 定稿的 tarball>，trusted publishing、provenance 自动）
       │
-      └─▶ images （needs: build + pypi + npm；matrix novaact/midscene，index 态 → GHCR）
+      └─▶ images （needs: build + pypi + npm；matrix novaact/midscene，index 态：先构建安装阶段算出两个镜像标注的取值，再构建并推送 → GHCR）
            └─▶ release（GitHub Release：正文 = CHANGELOG.md 本版节 + 装法块，文档链接固定到 tag）
 ```
 
@@ -34,7 +34,9 @@ build（gate + uv build --all-packages + 产物校验 + npm version <tag> → np
   Dockerfile 与同一份已发行包，只能另发新版本。gate 装的是将要发布的同一份产物：novaact 用 build job 产出、`pypi` 将上传的 wheel，
   midscene 用 build job 打出、`npm` 将发布的 tarball（`npm` job 不重新构建）。任一引擎失败，`pypi` / `npm` 都不运行，
   PyPI、npm、GHCR 上都还没有这个版本。
-- **`image-gate` 覆盖不到的**：Dockerfile 的 index 态安装分支、「等索引可见」、GHCR 推送；第三方传递依赖在
+- **`image-gate` 覆盖不到的**：Dockerfile 的 index 态安装分支、「等索引可见」、GHCR 推送，以及 `images` 里经
+  build-push-action 把两个镜像标注的取值交给 buildx 的那一环（两边都把取值设成环境变量、`--build-arg` 只给名字；gate 由 docker
+  直接从环境变量取值，不经过 build-push-action）；第三方传递依赖在
   gate 与 `images` 各解析一次，不保证结果相同。这几类失败仍在 `images` 才暴露。GHCR 包可见性不由任何 job 检查，
   见下文「一次性人工前置」第 4 步。
 - **build job 里 npm 的版本改写与打包（`npm version` 到 `npm pack`）排在 `uv build` 与产物校验之后**：`npm version`
@@ -158,10 +160,33 @@ npm provenance（以 tarball 发布时是否照常附带）、GHCR 推送与包�
 ## 两态基础镜像 Dockerfile 的本地态 build（不发行也能验镜像）
 
 `release.yml` 的 `images` job 用 index 态（按 tag 版本装已发行包）；两个工作流的 `image-gate` 用 local 态，装的是同一次构建出的 wheel 与 tarball，
-构建逻辑共用 `.github/scripts/image_gate.sh <novaact|midscene> <产物目录>`（只把目录里匹配的那一个产物拷进临时 build context），本地复现 gate 用同一条命令。在发行前验证镜像内容，同样用 local 态装入本地构建的产物——命令与 build-arg
-见各 `engines/*/Dockerfile` 头注释（`uv build --package gherkai-worker-novaact` 出 wheel、`npm pack` 出 tarball，
-`--build-arg WORKER_SOURCE=local`，context 即放产物的目录）。冒烟（不需要 AWS）：`docker run --rm --platform linux/amd64 <镜像> python -m gherkai_worker_novaact --capabilities` /
-`… <镜像> gherkai-worker-midscene --capabilities`（要给完整命令：上游 `node:22-slim` 镜像的 entrypoint 会把以 `-` 开头的首参当 node 选项）。index 态用任一已发行版本验证（`--build-arg WORKER_VERSION=<已发行的 X.Y.Z>`；占位版本 `0.0.0` 是空包，不含 worker）。
+构建逻辑共用 `.github/scripts/image_gate.sh <novaact|midscene> <产物目录>`（只把目录里匹配的那一个产物拷进临时 build context），本地复现 gate 用同一条命令。在发行前验证镜像内容，同样用这条命令以 local 态装入本地构建的产物（要 docker 与 uv）——产物的构建命令
+见各 `engines/*/Dockerfile` 头注释（`uv build --package gherkai-worker-novaact` 出 wheel、`npm pack` 出 tarball）。
+
+基础镜像带两个镜像标注（worker 协议版本与能力；键与取值见 [ADR 0038](../../docs/adr/0038-worker-image-delivery.md)「概念模型」节下「镜像标注」段），取值以构建参数
+`WORKER_PROTOCOL_VERSION` 与 `WORKER_CAPABILITIES` 传入；没给、或与镜像里 worker 的能力自述不一致时，final stage 的冒烟让构建失败，所以只给
+`WORKER_SOURCE` 等参数直接 `docker build` 整份 Dockerfile 会失败。`image_gate.sh` 与 `images` job 都分两遍构建：先只构建安装阶段
+（`--target worker-local` / `worker-index`），由 `.github/scripts/worker_labels.py` 在这份镜像里执行能力自述、算出两个取值（协议版本取自
+检出的 core 的常量），再带着它们构建整份 Dockerfile，第二遍复用第一遍的层缓存。两个取值都设成环境变量、`--build-arg` 只给名字：能力标注的
+取值是 JSON，含逗号与引号，不内联进 build-push-action 要逐条解析的 build-args 输入。`image_gate.sh` 在第二遍之后读回镜像上的两个标注，
+与传入的取值逐字比对，不同即以非零退出：冒烟比的是构建参数，标注实际写成什么只有读镜像才知道。
+
+`image_gate.sh` 构建出的镜像打本地 tag `gherkai-worker-<引擎>:gate`。读两个标注：
+`docker image inspect --format '{{json .Config.Labels}}' gherkai-worker-novaact:gate`（containerd 镜像存储下本机平台不是 amd64 时，
+如 arm Mac，顶层视图是空的，加 `--platform linux/amd64`）。冒烟（不需要 AWS）：`docker run --rm --platform linux/amd64 <镜像> python -m gherkai_worker_novaact --capabilities` /
+`… <镜像> gherkai-worker-midscene --capabilities`（要给完整命令：上游 `node:22-slim` 镜像的 entrypoint 会把以 `-` 开头的首参当 node 选项）。
+index 态在已发行版本的 tag 上验证（协议版本标注取自检出的 core，与装进去的 worker 的不同时冒烟失败；占位版本 `0.0.0` 是空包，不含 worker），
+在仓库根目录下按 `images` job 的两遍构建执行：
+
+```bash
+v=<已发行的 X.Y.Z>; e=novaact   # 或 midscene
+docker build --platform linux/amd64 -f engines/$e/Dockerfile --target worker-index \
+  --build-arg WORKER_VERSION=$v -t gherkai-worker-$e:install engines/$e
+while IFS= read -r kv; do export "$kv"; done \
+  < <(uv run --no-project python .github/scripts/worker_labels.py $e gherkai-worker-$e:install)
+docker build --platform linux/amd64 -f engines/$e/Dockerfile --build-arg WORKER_VERSION=$v \
+  --build-arg WORKER_PROTOCOL_VERSION --build-arg WORKER_CAPABILITIES -t gherkai-worker-$e:index engines/$e
+```
 
 ## 维护
 
