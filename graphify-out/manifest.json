@@ -516,9 +516,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0037-distribution-and-packaging.md": {
-    "mtime": 1796355446.8128657,
-    "seen": 1796355493.890924,
-    "ast_hash": "8d78cf45e65d061fb0eaf0abf8c54de5",
+    "mtime": 1796360837.594781,
+    "seen": 1796360886.240939,
+    "ast_hash": "6863028f797fb1797a0b91e2ba9fde38",
     "semantic_hash": ""
   },
   "docs/adr/0038-worker-image-delivery.md": {
@@ -1326,9 +1326,9 @@
     "semantic_hash": "b0a2b5dd030bc0c16720a0326bb04f58"
   },
   "docs/adr/0041-agent-facing-cli-affordances.md": {
-    "mtime": 1796355787.607279,
-    "seen": 1796356508.8931599,
-    "ast_hash": "c2ebb5fc3e33314b669d2d63278d7fcb",
+    "mtime": 1796360862.9964309,
+    "seen": 1796360886.2409432,
+    "ast_hash": "f9caf7b05fca4032c86b21df58dce4e1",
     "semantic_hash": ""
   },
   "cli/tests/test_cli_json_contract.py": {
@@ -2244,9 +2244,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0053-project-config-file.md": {
-    "mtime": 1795592403.9948404,
-    "seen": 1795602523.932043,
-    "ast_hash": "4e8e5838414f83619b878b11edbf6c74",
+    "mtime": 1796360862.9970927,
+    "seen": 1796360886.2409542,
+    "ast_hash": "dc5478a2d9c5da24bc8dfb3e09fd7e57",
     "semantic_hash": ""
   },
   "docs/journey/0013-mobile-devices-implementation.md": {

@@ -19,7 +19,7 @@
 ### 1. 文件定位：只有运行侧 CLI 读它，读出的值解析成具体值随 Job 走
 
 - 文件名 `gherkai.toml`。查找规则：`--config PATH`、环境变量 `GHERKAI_CONFIG`、当前目录下的 `gherkai.toml` 依次优先。缺省位置不存在不算错（等同于没有配置文件）；显式给出的路径不存在、或文件不是合法 TOML，以退出码 2 结束并点名文件与出错位置。
-- **读它的只有运行侧 CLI 进程**：`run`、`plan`、`submit`、`status`、`explain`、`doctor`、`list-deterministic`、`list-runs`（[0041](./0041-agent-facing-cli-affordances.md) 决策七）、`settle-runs`（[0054](./0054-run-deadline-lifetime-lock-and-settling.md) 决策八）。worker、云端后端（Fargate、Lambda）、部署命令（`deploy`、`destroy`、`deploy push-worker`、`deploy list-workers`）都不读。
+- **读它的只有运行侧 CLI 进程**：`run`、`plan`、`submit`、`status`、`explain`、`doctor`、`list-engines`（它要解析 steps 目录，[0041](./0041-agent-facing-cli-affordances.md) 决策三）、`list-deterministic`、`list-runs`（[0041](./0041-agent-facing-cli-affordances.md) 决策七）、`settle-runs`（[0054](./0054-run-deadline-lifetime-lock-and-settling.md) 决策八）。worker、云端后端（Fargate、Lambda）、部署命令（`deploy`、`destroy`、`deploy push-worker`、`deploy list-workers`）都不读。
 - **解析发生在组合根，产物是具体值**：CLI 把配置文件、选项、环境变量合成后的结果写进 definition 与 Job（具名的设备请求：设备 ARN 或筛选条件、`billing_method`、获取预算、项目 ARN；应用条目的完整 S3 位置与包名或 bundle id，字段形态见 [0048](./0048-test-targets-device-and-ui-kind.md) 决策 3）。启动 worker 的宿主都用这次写下的那份 definition，不重新解析配置文件：本机的两个宿主（前台 `run` 的进程、后台推进进程）用自己生成的那份，不从记录读回，后台推进进程生成它所用的 Job 与各项值由 `submit` 按解析后的值经标准输入交来（[0035](./0035-local-app-testing-via-tunnel.md) 决策 3「本机 `submit`」一条）；云端推进器从记录读回。这沿用 [0037](./0037-distribution-and-packaging.md) 决策 4 对 `steps_dir` 的同一惯例：只有随 definition 走，两个本机宿主与云端宿主才对同一个 run 一致，提交之后修改配置文件也不会改变已提交 run 的判定条件。
 - 解析用 Python 标准库 `tomllib`（CLI 要求 Python 3.13 起），零新增依赖；CLI 只读不写，不提供 `config set` 一类改写命令。
 - `doctor` 显示本次加载的配置文件绝对路径，或「未使用配置文件」，便于排查「我改的配置为什么没生效」。
