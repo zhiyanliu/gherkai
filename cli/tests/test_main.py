@@ -4085,8 +4085,8 @@ def test_doctor_reports_worker_targets_with_session_limit_minutes(tmp_path, monk
     mid = by[("engines", "targets.midscene")]
     assert mid["ok"] is True and mid["required"] is False  # 不支持设备不算失败、支持设备也只是展示
     assert "桌面网页、Android 网页、Android 应用（会话上限 148 分钟）" in mid["detail"]
-    assert m.render.targets_label([{"device": "ios", "ui_kinds": ["web"], "max_session_s": 1000}], with_session_limit=True) == "iOS 网页（会话上限 16.7 分钟）"
-    assert m.render.targets_label([], with_session_limit=True) == "无"  # worker 声明不支持任何目标
+    assert m.compose.targets_label([{"device": "ios", "ui_kinds": ["web"], "max_session_s": 1000}], with_session_limit=True) == "iOS 网页（会话上限 16.7 分钟）"
+    assert m.compose.targets_label([], with_session_limit=True) == "无"  # worker 声明不支持任何目标
     assert m.main(["doctor"]) == 0
     out = capsys.readouterr().out
     assert out.index("engines.targets.novaact") < out.index("steps.dir")  # 仍在 engines 段内
@@ -7375,7 +7375,8 @@ def test_plan_marks_hit_without_handle_on_scope_target_as_ai(tmp_path, monkeypat
     assert m.main(["plan", str(f)]) == 0
     captured = capsys.readouterr()
     assert "← 确定性: URL 断言" in captured.out and captured.out.count("← 确定性") == 1
-    assert "设备专用" in captured.err and "没有实现" in captured.err and "由 AI 执行" in captured.err
+    assert "设备专用" in captured.err and "由 AI 执行" in captured.err
+    assert "在桌面网页上没有实现" in captured.err  # 点名的是这个 scope 的目标（没有声明设备的 scope 是桌面网页）
     assert m.main(["plan", str(f), "--json"]) == 0
     steps = json.loads(capsys.readouterr().out)["jobs"][0]["scenarios"][0]["steps"]
     assert steps[0]["deterministic"] is None and steps[1]["deterministic"] == {"pattern": "p", "description": "URL 断言"}

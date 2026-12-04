@@ -1056,6 +1056,43 @@ def unsupported_targets(declared: list[dict], supported: list[dict]) -> list[dic
     return out
 
 
+# 测试目标的产品语言名称（ADR 0049 决策 6；ADR 0039：用户可见文本不带内部指代）——list-deterministic、doctor、plan 的目标核对提示与
+# 确定性标注、run / submit 的目标拒绝消息，以及 list-workers 的能力各列共用这一份。放在 runtime，部署包也取得到。
+_DEVICE_LABEL: Final = {"desktop": "桌面", "android": "Android", "ios": "iOS"}
+_UI_KIND_LABEL: Final = {"web": "网页", "app": "应用"}
+_REQUIRES_LABEL: Final = {"web_context": "需要网页上下文"}
+
+
+def target_label(device: str, ui_kind: str) -> str:
+    """(device, ui_kind) → 「桌面网页」「Android 应用」这类名称；未知取值原样拼出（形态由契约校验把关，这里只呈现）。"""
+    d = _DEVICE_LABEL.get(device, device)
+    k = _UI_KIND_LABEL.get(ui_kind, ui_kind)
+    return f"{d}{k}" if device == "desktop" else f"{d} {k}"
+
+
+def requires_label(requires: list[str]) -> str:
+    """前提清单 → 「需要网页上下文」；未知取值按「需要 <取值>」原样显示（ADR 0049 决策 1：命令行工具不另立取值集合）。"""
+    return "、".join(_REQUIRES_LABEL.get(r, f"需要 {r}") for r in requires)
+
+
+def targets_label(targets: list[dict], *, with_requires: bool = True, with_session_limit: bool = False) -> str:
+    """一组目标条目 → 「桌面网页、Android 网页（需要网页上下文）」；带 max_session_s 的条目按分钟附会话上限（doctor 与 list-workers
+    用）；空清单显示「无」（声明不支持任何目标）。"""
+    if not targets:
+        return "无"
+    parts: list[str] = []
+    for t in targets:
+        names = "、".join(target_label(t["device"], k) for k in t["ui_kinds"])
+        notes: list[str] = []
+        if with_requires and t.get("requires"):
+            notes.append(requires_label(t["requires"]))
+        if with_session_limit and t.get("max_session_s") is not None:
+            minutes = t["max_session_s"] / 60
+            notes.append(f"会话上限 {minutes:.0f} 分钟" if float(minutes).is_integer() else f"会话上限 {minutes:.1f} 分钟")
+        parts.append(names + (f"（{'；'.join(notes)}）" if notes else ""))
+    return "、".join(parts)
+
+
 def match_deterministic(engine: str, items: list[dict], *, cli_version: str | None, steps_dir: str | Path | None = None,
                         timeout_s: float = 60.0) -> list[dict | None]:
     """批量问某引擎 worker「这些 step 各命中哪条确定性模式」（ADR 0036 决策 4，plan 标注用）。
@@ -2072,6 +2109,22 @@ class WorkerVariantRecord:
     capabilities: Mapping
 
 
+def pushed_at_label(iso: str | None) -> str:
+    """对应关系记录里推送时刻的人读写法：`2026-09-29T07:09:14.961520+00:00` → `2026-09-29 07:09`（换算到 UTC、到分钟）。list-workers
+    的推送时间一列、云端提交与 doctor 说明里「这个镜像推送于……」用同一种写法，读者拿说明里的时刻就能在表里对上是哪一次推送。缺值给
+    `-`；不带时区或读不懂的串原样返回、不抛（记录里的时刻出自带时区的时钟，这样的串不是推送写的）。机读形态（`--json`）不经这里，
+    仍是记录里的原串。"""
+    if not iso:
+        return "-"
+    from gherkai_core.serialize import instant_from_iso
+
+    try:
+        instant = instant_from_iso(str(iso))
+    except ValueError:
+        return str(iso)
+    return instant.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M")
+
+
 def parse_worker_variant_record(raw: str, *, prefix: str, engine: str) -> WorkerVariantRecord | None:
     """对应关系记录的原值 → `WorkerVariantRecord`；读不懂时为 None（不抛：一条坏参数不该让列出或清理整个失败）。
 
@@ -2106,6 +2159,29 @@ def parse_worker_variant_record(raw: str, *, prefix: str, engine: str) -> Worker
     return WorkerVariantRecord(data=data, template_arn=data["template_arn"], revision_arn=revision_arn, digest=digest,
                                pushed_at=pushed_at if isinstance(pushed_at, str) else None,
                                worker_protocol_version=version, capabilities=capabilities)
+
+
+@dataclass(frozen=True)
+class RecordCapabilityLabels:
+    """对应关系记录里能力对象的人读呈现（`gherkai deploy list-workers` 的能力各列）：支持的测试目标、是否支持会话预热。"""
+
+    targets: str
+    session_warmup: str
+
+
+def record_capability_labels(worker_protocol_version: int, capabilities: Mapping, *,
+                             engine: str) -> RecordCapabilityLabels | None:
+    """一条读得懂的对应关系记录里的协议版本与能力对象 → 人读呈现；不解读时为 None，调用方在能力各列显示 `-`。
+
+    解读的前提（ADR 0038「概念模型」节下「镜像标注」段「读出」）：记录里的协议版本与本命令行工具的相同，能力对象的格式归它；相同时
+    再按本方的契约校验（`capability_violations`，与本机读能力自述同一处，engine 是记录所在的引擎），有不合项同样不解读。协议版本不同
+    的不校验：本方的契约不适用于别的协议版本的能力对象。会话预热支持键缺席即不支持（ADR 0049 决策 1）。"""
+    if worker_protocol_version != WORKER_PROTOCOL_VERSION or capability_violations(capabilities, engine=engine):
+        return None
+    warmup = "支持" if capabilities.get(SESSION_WARMUP_KEY, False) else "不支持"
+    return RecordCapabilityLabels(
+        targets=targets_label(worker_targets(capabilities), with_requires=False, with_session_limit=True),
+        session_warmup=warmup)
 
 
 class WorkerVariantError(Exception):

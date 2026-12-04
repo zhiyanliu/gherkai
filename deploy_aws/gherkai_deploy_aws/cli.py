@@ -493,13 +493,14 @@ class Provider:
         push.set_defaults(_deploy_verb=self.push_worker)
 
         listing = sub.add_parser(
-            "list-workers", help="[部署方] 列各引擎的全部 variant / digest / 默认指针 / 待清理 revision",
-            description="按引擎列出全部 variant 的 digest、推送时间与 revision（ECR 里的 tag 就是 variant 名），"
-                        "加上默认指针，以及已退休待清理与孤儿 revision。",
+            "list-workers", help="[部署方] 列各引擎的全部 variant（digest、worker 协议版本与能力）、默认指针与待清理 revision",
+            description="按引擎列出全部 variant：digest、推送时间、镜像的 worker 协议版本、能力（支持的测试目标、是否支持会话预热）"
+                        "与 revision（ECR 里的 tag 就是 variant 名）；表头写后端的 worker 协议版本、后端记下的发行版本与默认指针；"
+                        "之后是已退休待清理与孤儿 revision。",
         )
         self._add_locator_flags(listing)
         listing.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
-                             help="输出机器可读 JSON（prefix/version/default_variant/engines）")
+                             help="输出机器可读 JSON（prefix/backend_worker_protocol_version/default_variant/engines）")
         listing.set_defaults(_deploy_verb=self.list_workers)
 
         delete = sub.add_parser(

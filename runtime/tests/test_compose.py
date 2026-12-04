@@ -1079,6 +1079,46 @@ def test_capability_violations_reports_each_rule_with_key_and_description():
         "deterministic_steps 第 3 项的 targets（有实现的测试目标）不合测试目标的约定")
 
 
+_DESKTOP_AND_ANDROID = [{"device": "desktop", "ui_kinds": ["web"]},
+                        {"device": "android", "ui_kinds": ["web", "app"], "max_session_s": 3600}]
+
+
+@pytest.mark.parametrize("warmup, shown", [(True, "支持"), (False, "不支持"), (None, "不支持")],
+                         ids=["true", "false", "absent"])
+def test_record_capability_labels_renders_targets_and_session_warmup(warmup, shown):
+    """协议版本与本命令行工具相同、能力对象合约定时给出两格：支持的测试目标（带会话上限的附分钟数，不认识的键不影响），是否支持会话
+    预热（缺键即不支持，ADR 0049 决策 1）。"""
+    caps = {"engine": "novaact", "targets": _DESKTOP_AND_ANDROID, "later": {"x": 1}}
+    if warmup is not None:
+        caps["session_warmup"] = warmup
+    assert compose.record_capability_labels(WORKER_PROTOCOL_VERSION, caps, engine="novaact") == compose.RecordCapabilityLabels(
+        targets="桌面网页、Android 网页、Android 应用（会话上限 60 分钟）", session_warmup=shown)
+    assert compose.record_capability_labels(WORKER_PROTOCOL_VERSION, {"engine": "midscene", "targets": []},
+                                            engine="midscene") == compose.RecordCapabilityLabels("无", "不支持")
+
+
+@pytest.mark.parametrize("delta", [1, -1])
+def test_record_capability_labels_does_not_interpret_another_protocol_version(delta):
+    """记录里的协议版本与本命令行工具的不同：能力对象的格式归那个协议版本，不按本方的契约解读，合不合本方的约定都给 None
+    （ADR 0038「镜像标注」段「读出」）。"""
+    caps = {"engine": "novaact", "targets": _DESKTOP_AND_ANDROID, "session_warmup": True}
+    assert compose.record_capability_labels(WORKER_PROTOCOL_VERSION, caps, engine="novaact") is not None  # 对照：本方的版本下解读
+    assert compose.record_capability_labels(WORKER_PROTOCOL_VERSION + delta, caps, engine="novaact") is None
+
+
+@pytest.mark.parametrize("caps", [
+    pytest.param({"targets": [{"device": "desktop", "ui_kinds": ["web"]}]}, id="no_engine"),
+    pytest.param({"engine": "midscene", "targets": [{"device": "desktop", "ui_kinds": ["web"]}]}, id="engine_of_another_record"),
+    pytest.param({"engine": "novaact"}, id="no_targets"),
+    pytest.param({"engine": "novaact", "targets": [{"device": "desktop", "ui_kinds": ["app"]}]}, id="target_outside_the_contract"),
+    pytest.param({"engine": "novaact", "targets": [{"device": "desktop", "ui_kinds": ["web"]}], "session_warmup": "yes"},
+                 id="warmup_not_boolean"),
+])
+def test_record_capability_labels_does_not_interpret_an_object_outside_the_contract(caps):
+    """协议版本相同而能力对象不合本方的契约（与本机读能力自述同一处校验，engine 须是记录所在的引擎）：给 None，调用方显示 `-`。"""
+    assert compose.record_capability_labels(WORKER_PROTOCOL_VERSION, caps, engine="novaact") is None
+
+
 def test_ask_worker_timeout_and_non_json_are_unavailable(monkeypatch, novaact_env_cmd, fresh_caps_cache):
     """超时与 stdout 不是合法 JSON 归入「取不到」（WorkerUnavailableError）：plan 只对这一类降级，与「取到了、不兼容」分开
     （ADR 0036「5.」末段的三类）；两个非 job 入口同一机制。"""
@@ -2804,3 +2844,17 @@ def test_fargate_engines_carry_session_warmup_url_in_extra_env_only_when_given(m
     captured.clear()
     compose.build_fargate_engines(**common)
     assert all("GHERKAI_SESSION_WARMUP_URL" not in k["extra_env"] for k in captured)
+
+
+@pytest.mark.parametrize("recorded, shown", [
+    ("2026-09-29T07:09:14.961520+00:00", "2026-09-29 07:09"),
+    ("2026-09-08T08:09:14.961520+08:00", "2026-09-08 00:09"),   # 换算到 UTC
+    ("2026-09-29T07:09:59+00:00", "2026-09-29 07:09"),           # 到分钟，不进位
+    (None, "-"), ("", "-"),
+    ("2026-09-29T07:09:14", "2026-09-29T07:09:14"),              # 不带时区：不是推送写的，原样给出
+    ("昨天", "昨天"),
+])
+def test_pushed_at_label_is_the_utc_minute_of_the_recorded_instant(recorded, shown):
+    """对应关系记录里推送时刻的人读写法（list-workers 的推送时间一列与提交、doctor 说明里的时刻共用）：换算到 UTC、到分钟；缺值给 `-`；
+    不带时区或读不懂的串原样给出、不抛。"""
+    assert compose.pushed_at_label(recorded) == shown

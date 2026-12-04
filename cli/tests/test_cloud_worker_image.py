@@ -22,12 +22,16 @@ from gherkai_runtime import data_versions as _dv
 from gherkai_runtime import names as _names
 
 from _backend_data_versions import stub_backend_data_versions
-from test_backend_cloud import ORIGIN, STUB_VARIANT_CAPABILITIES, _install_fake_tunnel, _patch_cloud_handles
+from test_backend_cloud import (ORIGIN, STUB_VARIANT_CAPABILITIES, STUB_VARIANT_PUSHED_AT, _install_fake_tunnel,
+                                _patch_cloud_handles)
 from test_main import _cloud_backend_ok, _fake_locator, _stub_device_farm, _stub_stop_timeout
 
 P = WORKER_PROTOCOL_VERSION
 FIXED = "数据版本相同的两方才能一起使用。"
-PUSHED = "2026-09-08T00:00:00+00:00"
+# 记录里的推送时刻（带微秒与东八区的偏移）与说明里它的写法：换算到 UTC、到分钟，与 list-workers 的推送时间一列相同
+PUSHED = STUB_VARIANT_PUSHED_AT
+assert PUSHED == "2026-09-08T08:09:14.961520+08:00"
+PUSHED_SHOWN = "2026-09-08 00:09（UTC）"
 
 DESKTOP = 'Feature: demo\n  Scenario: s\n    When "做点啥"\n'
 ANDROID = '@device:android\nFeature: F\n  Scenario: a\n    When "做事"\n'
@@ -109,7 +113,7 @@ def test_submit_refuses_an_image_whose_protocol_differs_from_the_backend_before_
     assert rc == 2 and out == ""
     assert err == ("plan: 1 job(s)  (default_engine=novaact)\n"
                    f"变体 base 在 novaact 上的镜像的 worker 协议版本是 {P + 1}，后端记下的是 {P}"
-                   f"（后端记下的发行版本：1.5.0；这个镜像推送于 {PUSHED}）。没有写下任何记录。{FIXED}\n")
+                   f"（后端记下的发行版本：1.5.0；这个镜像推送于 {PUSHED_SHOWN}）。没有写下任何记录。{FIXED}\n")
     assert FIXED == DATA_VERSIONS_MUST_MATCH
     assert reads == [("data-versions", "stage-", "us-east-1", None), ("version", "stage-", "us-east-1", None)]
     _no_side_effects(calls, record)
@@ -128,7 +132,7 @@ def test_submit_compares_the_image_with_the_backend_value_read_at_the_start_not_
     assert m.main(_argv(tmp_path)) == 2
     err = capsys.readouterr().err
     assert err.splitlines()[-1] == (f"变体 base 在 novaact 上的镜像的 worker 协议版本是 {P}，后端记下的是 {P + 5}"
-                                    f"（后端记下的发行版本：1.5.0；这个镜像推送于 {PUSHED}）。没有写下任何记录。{FIXED}")
+                                    f"（后端记下的发行版本：1.5.0；这个镜像推送于 {PUSHED_SHOWN}）。没有写下任何记录。{FIXED}")
     _no_side_effects(calls, record)
 
 
@@ -144,7 +148,7 @@ def test_submit_with_two_engines_gives_one_line_per_mismatched_engine_and_the_fi
                    f"变体 base 在 midscene 上的镜像的 worker 协议版本是 {P + 2}，后端记下的是 {P}"
                    "（后端记下的发行版本：1.5.0；没有记下这个镜像的推送时刻）。\n"
                    f"变体 base 在 novaact 上的镜像的 worker 协议版本是 {P + 1}，后端记下的是 {P}"
-                   f"（后端记下的发行版本：1.5.0；这个镜像推送于 {PUSHED}）。没有写下任何记录。{FIXED}\n")
+                   f"（后端记下的发行版本：1.5.0；这个镜像推送于 {PUSHED_SHOWN}）。没有写下任何记录。{FIXED}\n")
     _no_side_effects(calls, record)
 
 
@@ -157,7 +161,7 @@ def test_submit_reports_only_the_protocol_line_while_any_used_engine_differs(tmp
     assert rc == 2 and out == ""
     assert err.splitlines()[1:] == [
         f"变体 base 在 novaact 上的镜像的 worker 协议版本是 {P + 1}，后端记下的是 {P}"
-        f"（后端记下的发行版本：1.5.0；这个镜像推送于 {PUSHED}）。没有写下任何记录。{FIXED}"]
+        f"（后端记下的发行版本：1.5.0；这个镜像推送于 {PUSHED_SHOWN}）。没有写下任何记录。{FIXED}"]
     _no_side_effects(calls, record)
 
 
@@ -320,7 +324,7 @@ def test_doctor_marks_an_engine_whose_image_protocol_differs_as_unavailable(monk
     _doctor_records(monkeypatch, novaact={"worker_protocol_version": P + 1})
     by, out = _doctor(capsys, 0)
     assert by[("backend", "worker.novaact")] == _row(
-        "worker.novaact", False, f"变体 base 在 novaact 上的镜像的 worker 协议版本是 {P + 1}，后端记下的是 {P}（这个镜像推送于 {PUSHED}）")
+        "worker.novaact", False, f"变体 base 在 novaact 上的镜像的 worker 协议版本是 {P + 1}，后端记下的是 {P}（这个镜像推送于 {PUSHED_SHOWN}）")
     assert by[("backend", "worker.midscene")] == _row(
         "worker.midscene", True, f"variant base → arn:midscene:7（镜像的 worker 协议版本 {P}）")
     assert by[("backend", "worker.any")] == _row("worker.any", True, "至少一个引擎的默认 variant 镜像可用", required=True)
@@ -341,7 +345,7 @@ def test_doctor_compares_images_with_the_backend_value_of_the_data_versions_read
     by, _ = _doctor(capsys, 0)
     assert by[("backend", "worker.midscene")]["ok"] is True
     assert by[("backend", "worker.novaact")] == _row(
-        "worker.novaact", False, f"变体 base 在 novaact 上的镜像的 worker 协议版本是 {P}，后端记下的是 {P + 5}（这个镜像推送于 {PUSHED}）")
+        "worker.novaact", False, f"变体 base 在 novaact 上的镜像的 worker 协议版本是 {P}，后端记下的是 {P + 5}（这个镜像推送于 {PUSHED_SHOWN}）")
     assert [r[0] for r in reads].count("data-versions") == 1
 
 

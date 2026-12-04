@@ -16,6 +16,7 @@ from gherkai_core import run_status
 from gherkai_core.redact import redact_deep
 from gherkai_core.run_deadline import overdue_at, past_overdue
 from gherkai_runtime import settle
+from gherkai_runtime.compose import requires_label  # 测试目标的产品语言名称在 runtime 一处（部署包的 list-workers 也用）
 from gherkai_runtime.textui import DIM, Text, TreeNode, render_table, render_tree, status_text, styled  # rich 只经 textui 进来（ADR 0047 渲染面单点）
 from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION, instant_to_iso, run_state_to_dict, to_dict  # 单一真理源（ADR 0027）：cli --json 与 manifest 共用
 # ReportRef → dict 与 jobs/*.json、run --json 同一份（单一序列化真源，ADR 0027）；explain 的 report_refs 原样搬。
@@ -651,48 +652,12 @@ def plan_tree(jobs: list[Job], default_engine: str, dispatch: dict | None = None
     return root
 
 
-# 测试目标的产品语言名称（ADR 0049 决策 6；ADR 0039：用户可见文本不带内部指代）——list-deterministic、doctor、plan 的目标核对提示与
-# 确定性标注，以及 run / submit 的目标拒绝消息共用这一份。
-_DEVICE_LABEL = {"desktop": "桌面", "android": "Android", "ios": "iOS"}
-_UI_KIND_LABEL = {"web": "网页", "app": "应用"}
-_REQUIRES_LABEL = {"web_context": "需要网页上下文"}
-
-
 def spaced(label: str) -> str:
-    """把名称嵌进中文句子时，拉丁字母开头或结尾处补一个空格（「在 Android 网页上」而不是「在Android 网页上」）；全中文的名称原样。"""
+    """把名称嵌进中文句子时，拉丁字母开头或结尾处补一个空格（「在 Android 网页上」而不是「在Android 网页上」）；全中文的名称原样。
+    测试目标的名称本身在 `compose.target_label`。"""
     head = " " if label[:1].isascii() and label[:1].isalnum() else ""
     tail = " " if label[-1:].isascii() and label[-1:].isalnum() else ""
     return f"{head}{label}{tail}"
-
-
-def target_label(device: str, ui_kind: str) -> str:
-    """(device, ui_kind) → 「桌面网页」「Android 应用」这类名称；未知取值原样拼出（自述形态由组合根校验，这里只呈现）。"""
-    d = _DEVICE_LABEL.get(device, device)
-    k = _UI_KIND_LABEL.get(ui_kind, ui_kind)
-    return f"{d}{k}" if device == "desktop" else f"{d} {k}"
-
-
-def requires_label(requires: list[str]) -> str:
-    """前提清单 → 「需要网页上下文」；未知取值按「需要 <取值>」原样显示（ADR 0049 决策 1：CLI 不另立取值集合）。"""
-    return "、".join(_REQUIRES_LABEL.get(r, f"需要 {r}") for r in requires)
-
-
-def targets_label(targets: list[dict], *, with_requires: bool = True, with_session_limit: bool = False) -> str:
-    """一组目标条目 → 「桌面网页、Android 网页（需要网页上下文）」；带 max_session_s 的条目按分钟附会话上限（doctor 用）；
-    空清单显示「无」（worker 声明不支持任何目标）。"""
-    if not targets:
-        return "无"
-    parts: list[str] = []
-    for t in targets:
-        names = "、".join(target_label(t["device"], k) for k in t["ui_kinds"])
-        notes: list[str] = []
-        if with_requires and t.get("requires"):
-            notes.append(requires_label(t["requires"]))
-        if with_session_limit and t.get("max_session_s") is not None:
-            minutes = t["max_session_s"] / 60
-            notes.append(f"会话上限 {minutes:.0f} 分钟" if float(minutes).is_integer() else f"会话上限 {minutes:.1f} 分钟")
-        parts.append(names + (f"（{'；'.join(notes)}）" if notes else ""))
-    return "、".join(parts)
 
 
 def _dispatch_hint(dispatch: dict | None, scope_id: str, scenario_id: str, step_index: int) -> str:

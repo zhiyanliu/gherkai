@@ -765,9 +765,9 @@ def _cmd_list_deterministic(args) -> int:
     def target_cell(declared: list[dict]) -> str:
         avail = compose.available_targets(declared, supported)
         missing = compose.unsupported_targets(declared, supported)
-        text = render.targets_label(avail) if avail else "（此引擎上无可用目标）"
+        text = compose.targets_label(avail) if avail else "（此引擎上无可用目标）"
         if missing:
-            text += f"；声明了「{render.targets_label(missing)}」，此引擎不支持"
+            text += f"；声明了「{compose.targets_label(missing)}」，此引擎不支持"
         return text
 
     # 表格渲染（ADR 0047）：示例列是 feature 作者的复制源，放最前；关键字列只在条目有声明时有内容（缺省接受全部）；
@@ -890,7 +890,7 @@ def _cmd_doctor(args) -> int:
         add("engines", f"model.{c.engine}", True, f"模型 {c.capabilities['model_id']}（本机 worker 自报）", required=False)
     for c in usable:
         add("engines", f"targets.{c.engine}", True,
-            f"支持的测试目标：{render.targets_label(compose.worker_targets(c.capabilities), with_requires=False, with_session_limit=True)}"
+            f"支持的测试目标：{compose.targets_label(compose.worker_targets(c.capabilities), with_requires=False, with_session_limit=True)}"
             "（本机 worker 自报）", required=False)
 
     if steps_err:
@@ -1527,7 +1527,7 @@ def _probe_deterministic_dispatch(jobs, steps_dir: str | None,
             if avail is not None:
                 matched = [t for t in avail if t["device"] == target.device and target.ui_kind in t["ui_kinds"]]
                 if not matched:
-                    label = render.spaced(render.target_label(target.device, target.ui_kind))
+                    label = render.spaced(compose.target_label(target.device, target.ui_kind))
                     _progress(f"提示：scope {key[0]!r} 的 step「{item['text']}」命中确定性 step「{probe.get('description', probe['pattern'])}」，"
                               f"但这条 step 在{label}上没有实现，将由 AI 执行。")
                     continue

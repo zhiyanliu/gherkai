@@ -1160,7 +1160,8 @@ def push_worker(image: str, *, engine: str, variant: str, set_default: bool = Fa
 
 def _interface_gate(*, prefix: str, cli_version: str, ssm, out):
     """push-worker 与 list-workers 开头的第一项 AWS 读：读一次后端记下的数据版本，比云端后端接口版本（ADR 0037 决策 7「各入口比什么」
-    表首行）。比得上时返回这一次的比较结果（push-worker 用同一次读数接着比协议版本）；否则给一句说明、返回退出码 2。
+    表首行）。比得上时返回这一次的比较结果：push-worker 用同一次读数接着比协议版本，list-workers 从同一次读数取后端的 worker 协议版本、
+    写进表头与 `--json`，都不另读（ADR 0038「命令族」节「前置」条）；否则给一句说明、返回退出码 2。
 
     读与比、说明都与云端各命令开头同一处（`gherkai_runtime.data_versions`）：读不到数据版本、读不懂、接口版本不同各一句，另读一次版本戳
     放进说明；读参数本身失败（凭证、权限、网络）给点名参数与区域的那一句。说明里的区域取这个 ssm client 实际所在的区域。"""
@@ -1177,7 +1178,8 @@ def _interface_gate(*, prefix: str, cli_version: str, ssm, out):
 
 
 def _backend_release(prefix: str, ssm) -> "data_versions.BackendRelease":
-    """比不上时另读一次后端版本戳，放进说明（ADR 0037 决策 7「版本戳另读」）。"""
+    """另读一次后端版本戳（ADR 0037 决策 7「版本戳另读」）：接口版本比不上时放进说明；list-workers 比得上时也读它，后端记下的发行版本
+    写进文本形态的表头。"""
     return data_versions.read_backend_release(prefix=prefix, region=ssm.meta.region_name, ssm=ssm)
 
 
@@ -1423,12 +1425,17 @@ def run_deploy_steps(*, target, version: str, container, engines=None,
 
 def list_workers(*, target, cli_version: str | None, engines=None,
                  aws: Aws | None = None, out=print, err=None, as_json: bool = False) -> int:
-    """按引擎列全部 variant（tag 即 variant 名 / digest / 推送时间 / revision）+ 默认指针 + 待清理与孤儿。
+    """按引擎列全部 variant，每个（引擎，variant）一行：digest、推送时间、镜像的 worker 协议版本与能力、revision；加上默认指针与
+    待清理、孤儿 revision。
 
-    列出的是每个引擎的全部对应关系记录，不按发行版本筛（ADR 0038「命令族」节 list-workers 条）；读不懂的记录不列。
-    开头比云端后端接口版本（`_interface_gate`），不比命令行工具自己的协议版本（ADR 0037 决策 7「各入口比什么」）。
-    `cli_version` 为 None 时与前端取不到发行版本时交来的值同样处理（`_cli_release`）。`target` 是 provider 解析出的
-    `compose.CloudTarget`，人读输出里给出的部署命令按它带上定位的一段（`deploy_command`）。
+    列出的是每个引擎的全部对应关系记录，不按发行版本筛（ADR 0038「命令族」节 list-workers 条）；读不懂的记录不列（判据与提交、重派生
+    同一处，`compose.parse_worker_variant_record`）。开头比云端后端接口版本（`_interface_gate`），不比命令行工具自己的协议版本（ADR 0037
+    决策 7「各入口比什么」）；那一次读到的后端 worker 协议版本进表头与 `--json`，不另读。人读表里镜像的协议版本与后端的不同时在那一格
+    标出；能力各列经 `compose.record_capability_labels` 解读，记录里的协议版本与命令行工具的不同、或能力对象不合命令行工具的约定时
+    显示 `-`。`--json` 原样带出记录里的协议版本与能力对象，不解读也不校验。后端记下的发行版本只在文本形态的表头里，所以只在文本形态
+    另读一次版本戳（ADR 0037 决策 7「版本戳另读」），它的读数不影响退出码。
+    `cli_version` 只用于接口版本比不上时的说明；为 None 时与前端取不到发行版本时交来的值同样处理（`_cli_release`）。`target` 是
+    provider 解析出的 `compose.CloudTarget`，人读输出里给出的部署命令按它带上定位的一段（`deploy_command`）。
     """
     prefix = target.prefix
     cli_version = _cli_release(cli_version)
@@ -1443,21 +1450,25 @@ def list_workers(*, target, cli_version: str | None, engines=None,
     compared = _interface_gate(prefix=prefix, cli_version=cli_version, ssm=aws.ssm, out=diag)
     if isinstance(compared, int):
         return compared
-    version = cli_version
+    # 接口版本比得上即读到了三个值（后端没有记下或读不懂时三个号都比不上，已在上面结束）
+    backend_protocol = compared.backend.values[names.WORKER_PROTOCOL_FIELD]
     try:
         default = read_default_variant(aws.ssm, prefix)
         # `worker-variant/` 根下的全部参数只枚举一次（GetParametersByPath 每页 10 条要翻页）：孤儿对账用的 `mapped` 与
         # 各引擎的筛选共用这一份物化结果；`mapped` 与清理 pass 经同一个函数算出（`_referenced_arns`），不按路径形态筛
         params = list(_iter_variant_params(aws.ssm, prefix))
         mapped = _referenced_arns(params)
-        doc: dict = {"prefix": prefix, "version": version, "default_variant": default, "engines": {}}
+        doc: dict = {"prefix": prefix, "backend_worker_protocol_version": backend_protocol, "default_variant": default,
+                     "engines": {}}
         for engine in engines:
             family = names.task_def_name(prefix, engine)
             mappings = engine_mappings(params, prefix=prefix, engine=engine)
             doc["engines"][engine] = {
                 "family": family, "ecr_repo": names.ecr_repo_name(prefix, engine),
                 "variants": [{"variant": m.variant, "tag": m.variant, "digest": m.digest, "pushed_at": m.pushed_at,
-                              "revision_arn": m.revision_arn, "template_arn": m.template_arn} for m in mappings],
+                              "revision_arn": m.revision_arn, "template_arn": m.template_arn,
+                              "worker_protocol_version": m.worker_protocol_version, "capabilities": m.capabilities}
+                             for m in mappings],
                 "pending_cleanup": _pending_cleanup(aws, family=family, mapped=mapped),
             }
     except Exception as exc:  # 读侧命令：连不上/没权限也别抛 traceback（同 provider 其余读侧的口径）
@@ -1466,7 +1477,9 @@ def list_workers(*, target, cli_version: str | None, engines=None,
     if as_json:  # 机读形态（ADR 0041 决策三）：同一份 doc、不另拼
         out(json.dumps(doc, ensure_ascii=False, indent=2))
         return EXIT_OK
-    out(f"prefix {prefix}    版本 {version}    默认 variant {_default_variant_text(default, target)}")
+    release = data_versions.backend_release_fact(_backend_release(prefix, aws.ssm))
+    out(f"prefix {prefix}    后端的 worker 协议版本 {backend_protocol}    {release}    "
+        f"默认 variant {_default_variant_text(default, target)}")
     for engine, info in doc["engines"].items():
         out(f"\n== {engine}（family {info['family']}，ECR repo {info['ecr_repo']}）==")
         variants = info["variants"]
@@ -1474,10 +1487,8 @@ def list_workers(*, target, cli_version: str | None, engines=None,
             push = deploy_command(target, "push-worker", f"<镜像> --engine {engine} --variant <名>")
             out(f"  （还没有任何 variant——`{deploy_command(target, rest='…')}` 会同步基础镜像，或用 `{push}` 推一个）")
         else:
-            rows = [[v["variant"] + (" *" if v["variant"] == default else ""), v["tag"],
-                     names.short_digest(v["digest"]), _pushed_at_human(v["pushed_at"]), _short_arn(v["revision_arn"])]
-                    for v in variants]
-            out(render_table(["variant", "tag", "digest", "推送时间（UTC）", "revision"], rows))
+            rows = [_variant_row(engine, v, default=default, backend_protocol=backend_protocol) for v in variants]
+            out(render_table(_VARIANT_COLUMNS, rows, wrap=(_VARIANT_COLUMNS.index("支持的测试目标"),)))
         # 待清理条目分已退休与孤儿两类、字段不同，不构成同结构的清单，按 ADR 0047 保持逐行输出、不手工对齐列。
         for item in info["pending_cleanup"]:
             if item["reason"] == "retired":
@@ -1512,6 +1523,23 @@ def _pending_cleanup(aws: Aws, *, family: str, mapped: set) -> list[dict]:
     return items
 
 
+# list-workers 人读表的列（ADR 0038「命令族」节 list-workers 条）。默认 variant 在 variant 列以 ` *` 标出（表头写明）；ECR 里的 tag 就是
+# variant 名，不另列。
+_VARIANT_COLUMNS = ("variant", "digest", "推送时间（UTC）", "worker 协议版本", "支持的测试目标", "会话预热", "revision")
+
+
+def _variant_row(engine: str, v: Mapping, *, default: str | None, backend_protocol: int) -> list[str]:
+    """list-workers 表里一个（引擎，variant）的一行，`v` 是 `--json` 里的那一项。镜像的协议版本与后端的不同时在那一格标出；能力各列
+    不解读时（`compose.record_capability_labels` 给 None）显示 `-`。只陈述记录里的事实，不预告用它提交会怎样。"""
+    from gherkai_runtime import compose
+
+    protocol = v["worker_protocol_version"]
+    labels = compose.record_capability_labels(protocol, v["capabilities"], engine=engine)
+    return [v["variant"] + (" *" if v["variant"] == default else ""), names.short_digest(v["digest"]),
+            compose.pushed_at_label(v["pushed_at"]), str(protocol) if protocol == backend_protocol else f"{protocol}（与后端不同）",
+            labels.targets if labels else "-", labels.session_warmup if labels else "-", _short_arn(v["revision_arn"])]
+
+
 def _default_variant_text(default: str | None, target) -> str:
     """list-workers 表头里的默认 variant。读到的值整串经 `names.validate_variant` 核（与提交时解析默认指针同一处校验）：
     不合法的值带引号原样写出、说明不是合法的 variant 名，表里也没有以 * 标出的行（标出按名字逐字相等）。指针缺失时请人执行的
@@ -1523,14 +1551,5 @@ def _default_variant_text(default: str | None, target) -> str:
     except ValueError:
         return f"{default!r}（不是合法的 variant 名）"
     return f"{default}（表中以 * 标出）"
-
-
-def _pushed_at_human(iso: str | None) -> str:
-    """推送时间的人读形态：`2026-09-29T07:09:14.961520+00:00` → `2026-09-29 07:09`（换算到 UTC、到分钟）。
-    机读形态（`--json`）仍是完整的 ISO 串；缺值给 `-`；解析不了的原样返回、不抛。"""
-    if not iso:
-        return "-"
-    dt = _parse_ts(iso)  # 与 tag 时刻同一个解析入口；不带时区的与读不懂的同样原样返回
-    return iso if dt is None else dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M")
 
 

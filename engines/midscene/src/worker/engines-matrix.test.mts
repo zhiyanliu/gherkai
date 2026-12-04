@@ -12,7 +12,7 @@ import { spawn } from "node:child_process";
 
 const MATRIX = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../../../docs/user-guide/engines.md");
 const HANDLE_BY_DEVICE: Record<string, string> = { desktop: "playwright", android: "webdriver", ios: "webdriver" };
-// 目标的产品语言名称（与 cli/gherkai_cli/render.py 的 target_label 同一口径；文档用的是人读名称，不是协议取值）
+// 目标的产品语言名称（与 runtime/gherkai_runtime/compose.py 的 target_label 同一口径；文档用的是人读名称，不是协议取值）
 const DEVICE_LABEL: Record<string, string> = { desktop: "桌面", android: "Android", ios: "iOS" };
 const UI_KIND_LABEL: Record<string, string> = { web: "网页", app: "应用" };
 const targetLabel = (device: string, kind: string) =>

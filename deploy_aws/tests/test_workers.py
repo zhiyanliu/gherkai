@@ -3412,22 +3412,166 @@ def test_deploy_steps_are_idempotent(aws):
 
 # --------------------------------------------------------------------------- list-workers
 
+VARIANT_COLUMNS = ["variant", "digest", "推送时间（UTC）", "worker 协议版本", "支持的测试目标", "会话预热", "revision"]
+
+
+def _variant_tables(body: str) -> dict[str, tuple[list[str], list[dict[str, str]]]]:
+    """list-workers 人读输出里各引擎的 variant 表 → {引擎: (表头各列, 各行 {列名: 格})}；还没有任何 variant 的引擎没有表、不在其中。"""
+    tables: dict[str, tuple[list[str], list[dict[str, str]]]] = {}
+    engine = None
+    for line in body.splitlines():
+        if hit := re.match(r"== (\S+)（family ", line):
+            engine = hit.group(1)
+        elif line.startswith("│"):
+            cells = [c.strip() for c in line.strip("│").split("│")]
+            if engine not in tables:
+                tables[engine] = (cells, [])
+            else:
+                tables[engine][1].append(dict(zip(tables[engine][0], cells, strict=True)))
+    return tables
+
+
+def _header_facts(body: str) -> list[str]:
+    """表头一行里以四个空格分开的各项事实。"""
+    return body.splitlines()[0].split("    ")
+
+
+def _put_record(aws, engine: str, variant: str, record) -> None:
+    """直接写一条对应关系记录（不经推送）：用来摆出推送写不出的记录，例如协议版本与后端不同、能力对象不合命令行工具的约定。"""
+    aws.ssm.put_parameter(Name=names.ssm_path(PREFIX, names.worker_variant_key(engine, variant)), Type="String",
+                          Value=record if isinstance(record, str) else json.dumps(record), Overwrite=True)
+
+
+def _short_revision(aws, engine: str, variant: str) -> str:
+    """表里 revision 一格的期望值：ARN 里 `task-definition/` 之后的 `<family>:<编号>`。"""
+    return _mapping(aws, engine, variant)["revision_arn"].rpartition("/")[2]
+
+
 def test_list_workers_output_shape(aws):
+    """人读形态（ADR 0038「命令族」节 list-workers 条）：表头依次是前缀、后端的 worker 协议版本、后端记下的发行版本与默认指针；每个
+    （引擎，variant）恰好一行，列为 variant（默认的以 * 标出）、digest、推送时间、镜像的 worker 协议版本、支持的测试目标、是否支持会话
+    预热、revision，没有 tag 列；读不懂的记录不占一行；没有 variant 的引擎明说，不留空白。"""
     seed_backend(aws)
     _push(aws, FakeContainer(digests=["sha256:" + "6" * 64]), set_default=True)
-    _push(aws, FakeContainer(digests=["sha256:" + "7" * 64]), variant="base")
+    caps = capabilities_for("novaact", session_warmup=True, targets=[
+        {"device": "desktop", "ui_kinds": ["web"]}, {"device": "android", "ui_kinds": ["web", "app"], "max_session_s": 3600}])
+    _push(aws, FakeContainer(digests=["sha256:" + "7" * 64], labels=image_labels("novaact", capabilities=caps)), variant="base")
+    _put_record(aws, "novaact", "broken", "{ 这不是 JSON")
     out, text = _out()
     rc = workers.list_workers(target=_target(), cli_version=VERSION, aws=aws, out=out)
     body = text()
     assert rc == 0, body
-    # 合法的默认指针下表头整行照旧，含说明标记的后半句
-    assert body.splitlines()[0] == f"prefix {PREFIX}    版本 {VERSION}    默认 variant login（表中以 * 标出）"
-    family = names.task_def_name(PREFIX, "novaact")
-    assert f"== novaact（family {family}" in body and "== midscene（" in body
-    for expected in ("base", "login", "sha256:666666666666", f"{family}:"):
-        assert expected in body, expected
-    assert f"{VERSION}-login" not in body              # tag 列即 variant 名，不带发行版本
-    assert "（还没有任何 variant" in body, "midscene 没推过 → 明说，别留空白"
+    assert _header_facts(body) == [f"prefix {PREFIX}", f"后端的 worker 协议版本 {P}", f"后端记下的发行版本：{VERSION}",
+                                   "默认 variant login（表中以 * 标出）"]
+    tables = _variant_tables(body)
+    assert list(tables) == ["novaact"], body
+    columns, rows = tables["novaact"]
+    assert columns == VARIANT_COLUMNS
+    assert rows == [
+        {"variant": "base", "digest": "sha256:777777777777", "推送时间（UTC）": "2026-09-08 12:00", "worker 协议版本": str(P),
+         "支持的测试目标": "桌面网页、Android 网页、Android 应用（会话上限 60 分钟）", "会话预热": "支持",
+         "revision": _short_revision(aws, "novaact", "base")},
+        {"variant": "login *", "digest": "sha256:666666666666", "推送时间（UTC）": "2026-09-08 12:00", "worker 协议版本": str(P),
+         "支持的测试目标": "桌面网页", "会话预热": "不支持", "revision": _short_revision(aws, "novaact", "login")},
+    ]
+    assert f"== midscene（family {PREFIX}midscene-worker，ECR repo {PREFIX}midscene-worker）==" in body
+    assert "（还没有任何 variant" in body.partition("== midscene")[2]
+
+
+@pytest.mark.parametrize("stamp, shown", [
+    pytest.param("1.5.2", "后端记下的发行版本：1.5.2", id="recorded"),
+    pytest.param("unknown", "后端记下的发行版本：未知", id="recorded_unknown"),
+    pytest.param(None, "后端没有记下发行版本", id="not_recorded"),
+])
+def test_list_workers_header_states_what_the_version_stamp_read_gave(aws, stamp, shown):
+    """表头里后端记下的发行版本另读一次版本戳（ADR 0037 决策 7「版本戳另读」）：读到的值原样写，部署时取不到而写下的 `unknown` 写
+    「未知」，参数不存在写后端没有记下；退出码不随它变。"""
+    seed_backend(aws, stamp=stamp)
+    out, text = _out()
+    assert workers.list_workers(target=_target(), cli_version=VERSION, aws=aws, out=out) == 0, text()
+    assert _header_facts(text())[2] == shown
+
+
+def test_list_workers_header_says_when_the_version_stamp_cannot_be_read(aws):
+    """读版本戳出错（这里是没有读权限）：表头写未能读取后端记下的发行版本并带原错误，不写成没有记下；照常列出，退出码 0。"""
+    from botocore.exceptions import ClientError
+
+    seed_backend(aws)
+    assert _push(aws, FakeContainer())[0] == 0
+    stamp_path = f"/{PREFIX}backend/version"
+
+    class _StampDenied:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def get_parameter(self, **kw):
+            if kw["Name"] == stamp_path:
+                raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "not allowed"}}, "GetParameter")
+            return self._inner.get_parameter(**kw)
+
+        def __getattr__(self, item):
+            return getattr(self._inner, item)
+
+    out, text = _out()
+    assert workers.list_workers(target=_target(), cli_version=VERSION, out=out,
+                                aws=workers.Aws(ssm=_StampDenied(aws.ssm), ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb)) == 0
+    assert _header_facts(text())[2] == ("未能读取后端记下的发行版本：An error occurred (AccessDeniedException) when calling the "
+                                        "GetParameter operation: not allowed")
+    assert [row["variant"] for row in _variant_tables(text())["novaact"][1]] == ["login"]
+
+
+def test_list_workers_reads_the_version_stamp_only_for_the_text_form(aws):
+    """后端记下的发行版本只进文本形态的表头：文本形态另读一次版本戳，`--json` 不读；两种形态都只读一次数据版本参数，后端的 worker
+    协议版本取自那一次。"""
+    seed_backend(aws)
+    stamp, data_versions = f"/{PREFIX}backend/version", f"/{PREFIX}backend/data-versions"
+    for as_json, stamp_reads in ((False, 1), (True, 0)):
+        reading = ReadingSsm(aws.ssm)
+        out, text = _out()
+        assert workers.list_workers(target=_target(), cli_version=VERSION, out=out, as_json=as_json,
+                                    aws=workers.Aws(ssm=reading, ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb)) == 0
+        assert (reading.reads.count(stamp), reading.reads.count(data_versions)) == (stamp_reads, 1), (as_json, reading.reads)
+
+
+def test_list_workers_marks_protocol_versions_and_interprets_capabilities_only_under_its_own(aws):
+    """命令行工具与后端的协议版本不同时 list-workers 照常列出（它只比接口版本）：表头写后端的协议版本；镜像的协议版本与后端不同的那一格
+    标出；能力各列只在记录里的协议版本与命令行工具的相同时解读，与后端相同而与命令行工具不同的记录，能力对象即使合命令行工具的约定
+    也显示 `-`（ADR 0038「命令族」节 list-workers 条）。"""
+    seed_backend(aws, data_versions=_protocol_plus_one())
+    _put_record(aws, "novaact", "cli-side", _record("novaact", worker_protocol_version=P))
+    _put_record(aws, "novaact", "backend-side",
+                _record("novaact", worker_protocol_version=P + 1, capabilities=capabilities_for("novaact", session_warmup=True)))
+    out, text = _out()
+    assert workers.list_workers(target=_target(), cli_version=VERSION, aws=aws, out=out) == 0, text()
+    assert _header_facts(text())[1] == f"后端的 worker 协议版本 {P + 1}"
+    rows = {row["variant"]: row for row in _variant_tables(text())["novaact"][1]}
+    assert set(rows) == {"cli-side", "backend-side"}
+    assert [rows["cli-side"][c] for c in ("worker 协议版本", "支持的测试目标", "会话预热")] == [f"{P}（与后端不同）", "桌面网页", "不支持"]
+    assert [rows["backend-side"][c] for c in ("worker 协议版本", "支持的测试目标", "会话预热")] == [str(P + 1), "-", "-"]
+
+
+@pytest.mark.parametrize("caps", [
+    pytest.param({"targets": [{"device": "desktop", "ui_kinds": ["web"]}]}, id="no_engine"),
+    pytest.param(capabilities_for("midscene"), id="engine_of_another_record"),
+    pytest.param({"engine": "novaact"}, id="no_targets"),
+    pytest.param(capabilities_for("novaact", targets=[{"device": "desktop", "ui_kinds": ["app"]}]), id="target_outside_the_contract"),
+    pytest.param(capabilities_for("novaact", session_warmup="yes"), id="warmup_not_boolean"),
+])
+def test_list_workers_shows_dashes_for_capabilities_outside_its_contract(aws, caps):
+    """协议版本相同而记录里的能力对象不合命令行工具自己的约定：这一行的能力各列显示 `-`，协议版本照常显示（与后端相同、不标出）；别的
+    行照常解读；`--json` 原样带出这个能力对象，不校验。"""
+    seed_backend(aws)
+    _put_record(aws, "novaact", "good", _record("novaact"))
+    _put_record(aws, "novaact", "odd", _record("novaact", capabilities=caps))
+    out, text = _out()
+    assert workers.list_workers(target=_target(), cli_version=VERSION, aws=aws, out=out) == 0, text()
+    rows = {row["variant"]: row for row in _variant_tables(text())["novaact"][1]}
+    assert [rows["odd"][c] for c in ("worker 协议版本", "支持的测试目标", "会话预热")] == [str(P), "-", "-"]
+    assert [rows["good"][c] for c in ("worker 协议版本", "支持的测试目标", "会话预热")] == [str(P), "桌面网页", "不支持"]
+    out, text = _out()
+    assert workers.list_workers(target=_target(), cli_version=VERSION, aws=aws, out=out, as_json=True) == 0
+    listed = {v["variant"]: v for v in json.loads(text())["engines"]["novaact"]["variants"]}
+    assert (listed["odd"]["worker_protocol_version"], listed["odd"]["capabilities"]) == (P, caps)
 
 
 def test_list_workers_lists_every_variant_regardless_of_the_release_version(aws):
@@ -3480,7 +3624,7 @@ def test_list_workers_compares_only_the_interface_version(aws):
 
 def test_no_cli_version_is_handled_like_the_unknown_one_the_frontend_passes(aws):
     """直接调用时 `cli_version=None` 与前端取不到发行版本时交来的 `names.UNKNOWN_RELEASE_VERSION` 同样处理：血缘 tag
-    `gherkai:version` 与 list-workers 的输出里是同一个值，不出现 `None`。"""
+    `gherkai:version` 是同一个值，list-workers 的两种输出相同，都不出现 `None`。"""
     seed_backend(aws)
     container = FakeContainer()   # 一个替身推两次：两次推送的 digest 不同，各注册自己的 revision
 
@@ -3501,7 +3645,6 @@ def test_no_cli_version_is_handled_like_the_unknown_one_the_frontend_passes(aws)
     tag, pushed = push("a", None)
     assert (tag, push("b", names.UNKNOWN_RELEASE_VERSION)[0]) == (names.UNKNOWN_RELEASE_VERSION,) * 2
     body, doc = listing(None)
-    assert json.loads(doc)["version"] == names.UNKNOWN_RELEASE_VERSION
     assert "None" not in pushed and "None" not in body and "None" not in doc
     assert listing(names.UNKNOWN_RELEASE_VERSION) == [body, doc]
 
@@ -3592,23 +3735,61 @@ def test_list_workers_enumerates_ssm_once_for_all_engines(aws):
 
 
 def test_list_workers_json_shape(aws):
-    """list-workers --json（ADR 0041 决策三）：与文本同一份 doc——prefix/version/default_variant/engines{family, ecr_repo,
-    variants[], pending_cleanup[]}；退休 revision 进 pending_cleanup 且 reason=retired。"""
+    """list-workers --json（ADR 0041 决策三、ADR 0038「命令族」节 list-workers 条）：顶层是前缀、后端的 worker 协议版本（命令开头读到的
+    那一次）、默认指针与各引擎，不带发行版本；每个 variant 带记录里的协议版本与能力对象的原样（不认识的键、不合命令行工具约定的取值、
+    与后端不同的协议版本都照样带出），读不懂的记录不列；标准错误为空。"""
+    seed_backend(aws, data_versions={**LOCAL_DV, names.WORKER_PROTOCOL_FIELD: 7})
+    # family 名按「前缀 + 引擎 + -worker」在这里写出；前缀、区域与账号现读本模块的值（真实账户装置会改写它们）
+    novaact_arn = f"arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{PREFIX}novaact-worker:{{}}".format
+    midscene_arn = f"arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{PREFIX}midscene-worker:4"
+    caps_a = {"engine": "novaact", "targets": [{"device": "desktop", "ui_kinds": ["web"]}], "future_key": {"nested": [1, 2]}}
+    caps_b = {"engine": "novaact", "targets": [{"device": "tv", "ui_kinds": ["web"]}], "session_warmup": "yes"}
+    record = {"template_arn": "arn:tpl", "pushed_at": "2026-09-08T12:00:00+00:00", "note": "读方不认识的键"}
+    _put_record(aws, "novaact", "a", {**record, "revision_arn": novaact_arn(5), "digest": "sha256:" + "a" * 64,
+                                      "worker_protocol_version": 7, "capabilities": caps_a})
+    _put_record(aws, "novaact", "b", {**record, "revision_arn": novaact_arn(6), "digest": "sha256:" + "b" * 64,
+                                      "worker_protocol_version": 9, "capabilities": caps_b})
+    _put_record(aws, "novaact", "c", {**record, "revision_arn": novaact_arn(7), "digest": "sha256:" + "c" * 64,
+                                      "worker_protocol_version": 7})
+    _put_record(aws, "midscene", "m", {**record, "revision_arn": midscene_arn, "digest": "sha256:" + "d" * 64,
+                                       "worker_protocol_version": 7, "capabilities": {"engine": "midscene", "targets": []}})
+    aws.ssm.put_parameter(Name=f"/{PREFIX}backend/worker-default", Value="a", Type="String", Overwrite=True)
+    out, text = _out()
+    errs: list[str] = []
+    assert workers.list_workers(target=_target(), cli_version=VERSION, aws=aws, out=out, err=errs.append, as_json=True) == 0
+    assert errs == []
+
+    def variant(name, arn, digest, protocol, caps):
+        return {"variant": name, "tag": name, "digest": digest, "pushed_at": "2026-09-08T12:00:00+00:00", "revision_arn": arn,
+                "template_arn": "arn:tpl", "worker_protocol_version": protocol, "capabilities": caps}
+
+    assert json.loads(text()) == {
+        "prefix": PREFIX, "backend_worker_protocol_version": 7, "default_variant": "a",
+        "engines": {
+            "novaact": {"family": f"{PREFIX}novaact-worker", "ecr_repo": f"{PREFIX}novaact-worker", "pending_cleanup": [],
+                        "variants": [variant("a", novaact_arn(5), "sha256:" + "a" * 64, 7, caps_a),
+                                     variant("b", novaact_arn(6), "sha256:" + "b" * 64, 9, caps_b)]},
+            "midscene": {"family": f"{PREFIX}midscene-worker", "ecr_repo": f"{PREFIX}midscene-worker", "pending_cleanup": [],
+                         "variants": [variant("m", midscene_arn, "sha256:" + "d" * 64, 7, {"engine": "midscene", "targets": []})]},
+        },
+    }
+
+
+def test_list_workers_json_help_names_the_top_level_keys(aws):
+    """`list-workers --json` 的帮助里列出的顶层键与真实输出的顶层键相同（次序也相同）。"""
+    import argparse
+
+    from gherkai_deploy_aws.cli import Provider
+
+    parser = argparse.ArgumentParser(prog="gherkai deploy")
+    Provider().add_arguments(parser)
+    [subs] = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+    [json_help] = [a.help for a in subs.choices["list-workers"]._actions if "--json" in a.option_strings]
+    named = re.fullmatch(r"输出机器可读 JSON（(.+)）", json_help).group(1).split("/")
     seed_backend(aws)
-    _push(aws, FakeContainer(digests=["sha256:" + "6" * 64]), set_default=True)
-    _push(aws, FakeContainer(digests=["sha256:" + "7" * 64]))  # 重推 login → 旧 revision 退休
     out, text = _out()
     assert workers.list_workers(target=_target(), cli_version=VERSION, aws=aws, out=out, as_json=True) == 0
-    import json as _json
-    doc = _json.loads(text())
-    assert doc["prefix"] == PREFIX and doc["version"] == VERSION and doc["default_variant"] == "login"
-    nova = doc["engines"]["novaact"]
-    assert nova["family"] == names.task_def_name(PREFIX, "novaact") and nova["ecr_repo"] == names.ecr_repo_name(PREFIX, "novaact")
-    assert [v["variant"] for v in nova["variants"]] == ["login"]
-    v = nova["variants"][0]
-    assert v["tag"] == "login" and v["digest"].startswith("sha256:7") and v["revision_arn"] and v["template_arn"]
-    assert nova["pending_cleanup"] and nova["pending_cleanup"][0]["reason"] == "retired" and nova["pending_cleanup"][0]["retired_at"]
-    assert doc["engines"]["midscene"]["variants"] == []
+    assert named == list(json.loads(text()))
 
 
 def test_list_workers_lists_only_revisions_outside_every_mapping(aws):
@@ -3919,20 +4100,23 @@ def _documented_keys(text: str) -> set[str]:
 def test_list_workers_json_keys_match_contract_doc(aws):
     """`--json` 字段契约护栏（ADR 0041 决策五，与 cli/tests/test_cli_json_contract.py 读同一份文档）：从真实输出递归收集全部键名，
     逐个断言出现在契约页「`gherkai deploy list-workers --json`」一节里（以反引号写出）；别节写过的同名键不计入本节。
-    样例含 variant 与退休 revision，键才收得全。"""
+    样例含 variant 与退休 revision，键才收得全。`capabilities` 是原样带出的记录内容，它本身要写进契约页，它以下的键不属本契约：
+    收集到它就停止下钻（契约页头部登记的不向下递归的节点之一）。样例的能力对象带着契约页没写的键，停止下钻失效时本用例变红。"""
     seed_backend(aws)
     _push(aws, FakeContainer(digests=["sha256:" + "6" * 64]), set_default=True)
     _push(aws, FakeContainer(digests=["sha256:" + "7" * 64]))
     out, text = _out()
     assert workers.list_workers(target=_target(), cli_version=VERSION, aws=aws, out=out, as_json=True) == 0
     doc = json.loads(text())
+    opaque = {"capabilities"}
 
     def leaf_keys(o, acc=None):
         acc = set() if acc is None else acc
         if isinstance(o, dict):
             for k, v in o.items():
                 acc.add(k)
-                leaf_keys(v, acc)
+                if k not in opaque:
+                    leaf_keys(v, acc)
         elif isinstance(o, list):
             for v in o:
                 leaf_keys(v, acc)
@@ -3942,6 +4126,23 @@ def test_list_workers_json_keys_match_contract_doc(aws):
     missing = sorted(k for k in leaf_keys(doc) if k not in documented and k not in {"novaact", "midscene"})  # 引擎名是键、非契约字段
     assert not missing, (f"[deploy list-workers] 这些键出现在真实输出里、契约页「deploy list-workers」一节没写：{missing}——改 "
                          "docs/internals/cli-json-contract.md 的对应节")
+
+
+def test_list_workers_contract_doc_has_a_row_for_exactly_the_top_level_keys(aws):
+    """契约页「`gherkai deploy list-workers --json`」一节表格里登记顶层键的行，恰好覆盖真实输出的顶层键：上一条只核输出的键在本节
+    以反引号出现过，只在别的行里被提到、没有自己那一行的键照不出；登记了却已不输出的键（如删去的顶层 `version`）也照不出。
+    登记顶层键的行是第一列首个键名不带 `.` 的行，这一格里写出的键都是顶层键。"""
+    seed_backend(aws)
+    out, text = _out()
+    assert workers.list_workers(target=_target(), cli_version=VERSION, aws=aws, out=out, as_json=True) == 0
+    registered: set[str] = set()
+    for line in _sections()["deploy list-workers"].splitlines():
+        if not line.startswith("| `"):
+            continue
+        keys = re.findall(r"`([^`]+)`", line.split("|")[1])
+        if "." not in keys[0]:
+            registered.update(keys)
+    assert registered == set(json.loads(text()))
 
 
 def test_pending_cleanup_is_json_serializable_with_real_registered_at(monkeypatch):

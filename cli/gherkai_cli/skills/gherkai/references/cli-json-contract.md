@@ -301,9 +301,10 @@ step 级证据视图：判定树（**骨架是提交时的 job 定义**）与每
 
 | 键 | 含义 |
 |---|---|
-| `prefix` / `version` | 后端前缀；执行这条命令的 gherkai 的发行版本 |
+| `prefix` | 后端前缀 |
+| `backend_worker_protocol_version` | 后端记下的 worker 协议版本（正整数），取自这条命令开头读到的后端数据版本。后端记下的发行版本不在 `--json` 里，只在文本输出的表头 |
 | `default_variant` | 默认指针读到的值，原样给出、不去首尾空白，不一定是合法的 variant 名（不合法时文本输出的表头写明这一点，表中也不标出任何一行）；未初始化为 null |
 | `engines` | 按引擎名分组的对象，每个引擎一项（下面各行是它的子键） |
 | `engines.<engine>.family` / `ecr_repo` | task-def family 与 ECR 仓库名 |
-| `engines.<engine>.variants[]` | 这个引擎的全部 variant，按名字排序：`variant`、`tag`（ECR 里的 tag，即 variant 名）、`digest`、`pushed_at`、`revision_arn`、`template_arn` |
+| `engines.<engine>.variants[]` | 这个引擎的全部 variant，按名字排序：`variant`、`tag`（ECR 里的 tag，即 variant 名）、`digest`、`pushed_at`、`revision_arn`、`template_arn`、`worker_protocol_version`（这个镜像的 worker 协议版本，正整数，可能与 `backend_worker_protocol_version` 不同）、`capabilities`（这个镜像的能力对象）。后两项取自后端 SSM 参数 `/<prefix>backend/worker-variant/<engine>/<variant>` 里这个 variant 的记录，原样给出，不按本工具的契约解读或校验：能力对象的格式归它自己的 worker 协议版本，可能带本工具不认识的键，本页不列它的子键。记录读不懂的 variant 不列，判据与云端提交时读这条记录相同：记录不是 JSON 对象，或缺少必有的键、键的值形态不对（必有的键是 `revision_arn`、`digest`、`template_arn`、`worker_protocol_version` 与 `capabilities`，其中 `revision_arn` 须是这个引擎的 task-def family 的完整 revision ARN，协议版本须是正整数，能力须是 JSON 对象）；参数路径末段不是合法的 variant 名的同样不列 |
 | `engines.<engine>.pending_cleanup[]` | 待清理 revision，只列没有被引用的那些：后端 SSM 参数 `/<prefix>backend/worker-variant/` 下任一参数的值是 JSON 对象、其中的 `revision_arn` 是非空字符串，它所指的 revision 就算被引用，不论参数路径的形态，也不论这个值能不能读成一条对应关系记录（被引用的 revision 不是清理的候选，不列）：`revision_arn`、`reason`、`variant`、`retired_at`、`registered_at`。`reason` 取 `retired` 或 `orphan`：`retired` 表示已记下退休时刻，`retired_at` 即这个时刻，从它起满静默期、且没有未到终态的 run 引用之后，清理回收它；`orphan` 表示还没有记下退休时刻（`retired_at` 为 null），后续清理在满足条件时（它的注册时刻早于那一次清理开始读取映射的时刻）补记，此后列为 `retired`。`registered_at` 是注册时刻，取不到时为 null |

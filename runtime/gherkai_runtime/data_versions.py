@@ -7,9 +7,10 @@
 
 拿后端的值比的各入口都经这里（同一决策「各入口比什么」首段）：`read_backend_data_versions` 读参数、分出三种读数与读取失败（「后端的
 三个值怎样读」），`compare_data_versions` 逐对比较、给出结构化的不合项，判断只看不合项；说明由下面几个函数另拼，只描述读到的与比出的，
-不按方向说该升哪一边、不拼命令（总则 4）。版本戳在有一项比不上时、以及要显示后端发行版本时（doctor、deploy 的数据版本表）另读一次
-（`read_backend_release`，「版本戳另读」），结论与退出码不随它的读数变。deploy 的数据版本表（`deploy_report`）与 cdk 之后比不上时
-的一句（`deploy_after_cdk_message`）同样在这里拼；数未结束的 run 与默认不继续的结尾是部署命令自己的事，在 provider 里接上。
+不按方向说该升哪一边、不拼命令（总则 4）。版本戳在有一项比不上时、以及要显示后端发行版本时（doctor、list-workers 的表头、deploy 的
+数据版本表）另读一次（`read_backend_release`，「版本戳另读」），结论与退出码不随它的读数变。deploy 的数据版本表（`deploy_report`）
+与 cdk 之后比不上时的一句（`deploy_after_cdk_message`）同样在这里拼；数未结束的 run 与默认不继续的结尾是部署命令自己的事，在 provider
+里接上。
 
 两个读函数在调用时才取 compose 的 SSM 句柄钩子与错误分类：stack 合成时只要本方的三个值，不必为此装入 compose。
 """
@@ -216,6 +217,12 @@ def read_backend_release(*, prefix: str, region: str | None, profile: str | None
     return BackendRelease(ReleaseRecord.RECORDED, value=value)
 
 
+def backend_release_fact(release: BackendRelease) -> str:
+    """单独显示后端发行版本时的写法（list-workers 的表头）：三种读取结果各一句，与说明括号里的那一段相同。调用方已读到后端记下的
+    数据版本，版本戳不存在写「后端没有记下发行版本」。"""
+    return _release_clause(release)
+
+
 # ============================================================================
 # 比不上时的说明（ADR 0037 决策 7「说明的要点」表）：末尾带固定话，一条说明里只出现一次
 # ============================================================================
@@ -296,7 +303,9 @@ def variant_image_mismatch(resolution, *, backend: int, release: BackendRelease 
     是后端记下的发行版本（给了 `release` 时）与这个镜像推送的时刻。`resolution` 是变体解析给出的 `compose.WorkerResolution`，推送时刻
     取自同一次读到的对应关系记录、没有记下时照实说。云端提交的说明经 `submit_image_mismatch_message` 用它；doctor 的逐引擎行照常往下，
     直接用它、不带发行版本（`backend.data_versions` 一行已列出两边的发行版本），也不加固定话（总则 4）。"""
-    pushed = (f"这个镜像推送于 {resolution.pushed_at}" if resolution.pushed_at is not None
+    from gherkai_runtime.compose import pushed_at_label  # 时刻的写法与 list-workers 的推送时间一列相同（UTC、到分钟）
+
+    pushed = (f"这个镜像推送于 {pushed_at_label(resolution.pushed_at)}（UTC）" if resolution.pushed_at is not None
               else "没有记下这个镜像的推送时刻")
     clauses = [pushed] if release is None else [_release_clause(release), pushed]
     return (f"变体 {resolution.variant} 在 {resolution.engine} 上的镜像的 worker 协议版本是 "

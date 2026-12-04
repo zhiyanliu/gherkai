@@ -52,7 +52,7 @@ def target_rejections(jobs, caps: dict, *, variant: str | None = None) -> list[s
     out: list[str] = []
     for j in jobs:
         t = j.target
-        label = render.spaced(render.target_label(t.device, t.ui_kind))
+        label = render.spaced(compose.target_label(t.device, t.ui_kind))
         who = f"引擎 {j.engine}" if variant is None else f"引擎 {j.engine} 的变体 {variant}"
         if not compose.target_supported(supported, t.device, t.ui_kind):
             first = j.scenarios[0].id if j.scenarios else j.scope_id
@@ -60,7 +60,7 @@ def target_rejections(jobs, caps: dict, *, variant: str | None = None) -> list[s
                    else "或用 --default-engine 更改默认引擎，或用 --worker-variant 换用支持这个目标的变体。")
             out.append(
                 f"场景 {first} 所在的 scope 要求在{label}上执行，但它使用的{who} 不支持这个目标"
-                f"（它支持：{render.targets_label(supported, with_requires=False)}）。请在这个 scope 的任一场景上加 @engine:<支持该目标的引擎>，"
+                f"（它支持：{compose.targets_label(supported, with_requires=False)}）。请在这个 scope 的任一场景上加 @engine:<支持该目标的引擎>，"
                 f"{fix}"
             )
             continue

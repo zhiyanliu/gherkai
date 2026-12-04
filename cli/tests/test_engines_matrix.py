@@ -14,7 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from gherkai_cli.render import target_label
+from gherkai_runtime.compose import target_label
 from gherkai_runtime import names
 
 REPO = Path(__file__).resolve().parents[2]
@@ -52,8 +52,8 @@ def test_matrix_lists_exactly_the_two_engines():
 
 
 def test_matrix_target_names_are_the_product_labels():
-    """目标列只能用产品语言名称（render.target_label 产出的那一套）：Midscene 行由 npm 侧按手抄的名称映射核，这里把两侧
-    名称拼法钉在同一来源上，改了 render 的名称而没改矩阵或 TS 测试里的副本时在此失败。"""
+    """目标列只能用产品语言名称（compose.target_label 产出的那一套）：Midscene 行由 npm 侧按手抄的名称映射核，这里把两侧
+    名称拼法钉在同一来源上，改了 compose 里的名称而没改矩阵或 TS 测试里的副本时在此失败。"""
     labels = {target_label(d, k) for d in ("desktop", "android", "ios") for k in ("web", "app")} - {target_label("desktop", "app")}
     for r in matrix_rows():
         assert r["target"] in labels, f"矩阵目标名 {r['target']!r} 不是产品名称之一：{sorted(labels)}"
