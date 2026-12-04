@@ -610,27 +610,6 @@ def test_push_worker_happy_path(aws):
     assert "--worker-variant login" in text
 
 
-def test_push_says_beforehand_that_upload_progress_is_not_shown(aws):
-    """推送输出经管道读取，容器引擎这时不显示上传进度（ADR 0038「push-worker 流程」步 4）：发出推送的那一刻，输出里已经有一行点名
-    目标引用、说明各层推送完成时才显示一行；这一行只出现一次。"""
-    seed_backend(aws)
-    target = f"{REGISTRY}/{names.ecr_repo_name(PREFIX, 'novaact')}:login"
-    notice = f"推送 {target}：各层推送完成时各显示一行，其间不显示上传进度。"
-    out, text = _out()
-    shown_at_push: list[str] = []
-
-    class _Watching(FakeContainer):
-        def push(self, ref):
-            shown_at_push.append(text())
-            return super().push(ref)
-
-    rc = workers.push_worker("acme:img", engine="novaact", variant="login", set_default=False, cli_version=VERSION,
-                             target=_target(), container=_Watching(), aws=aws, clock=_at(NOW), out=out)
-    assert rc == 0, text()
-    assert len(shown_at_push) == 1 and shown_at_push[0].splitlines()[-1] == notice
-    assert text().splitlines().count(notice) == 1
-
-
 class _Timeline:
     """跨容器引擎与 AWS 的调用次序：各边界在调用发出的那一刻记下一项（`(来源, 动作)`）。"""
 

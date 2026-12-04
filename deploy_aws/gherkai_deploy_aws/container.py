@@ -13,7 +13,9 @@ push-worker 与 `gherkai deploy` 的基础镜像同步之外，CLI / runtime / C
   被拒方案「digest 取自本机 `inspect`」）：overlay2 存储下 `.Id` 是配置对象的摘要、不是 `repo@sha256:` 要的 manifest 摘要；containerd
   镜像存储下 `tag` 到 ECR 引用之后就有该仓库的 `RepoDigests` 条目，从未推送也有；本地引用是多平台索引、本机只有 linux/amd64 一份内容
   时，推送之后本机报的仍是索引的摘要，仓库里这个 tag 指向的却是单平台 manifest。所以 `inspect` 不给摘要，`push` 从推送输出里取：只认
-  恰好一行 `<tag>: digest: sha256:<64 位十六进制> size: <字节数>`，取不到即按推送失败（`PushDigestNotFound`）。
+  恰好一行 `<tag>: digest: sha256:<64 位十六进制> size: <字节数>`，取不到即按推送失败（`PushDigestNotFound`）。推送输出原样转给
+  使用者：使用者的标准输出是终端时容器引擎接在伪终端上，显示与直接执行它相同（上传进度在原地改写）；不是终端时接管道。两种接法都从
+  转给使用者的同一份输出里找结果行，伪终端下先去掉终端控制序列（ADR 0038「push-worker 流程」步 4）。
 - **标注从目标引用读，多平台索引取 linux/amd64 那一份的视图**：调用方先 `tag` 再对目标引用 `inspect`，读到的就是将要推送的那一份
   （ADR 0038「镜像标注」段「读出」）；本地引用不存在时 `tag` 先失败（`LocalImageNotFound`）。
 
@@ -23,7 +25,10 @@ push-worker 与 `gherkai deploy` 的基础镜像同步之外，CLI / runtime / C
 """
 from __future__ import annotations
 
+import codecs
+import errno
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -45,6 +50,8 @@ TARGET_PLATFORM = f"{TARGET_OS}/{TARGET_ARCH}"
 
 # 推送结果那一行（ADR 0038「push-worker 流程」步 4，实测项 13）：`<tag>: digest: sha256:<64 位十六进制> size: <字节数>`。
 _PUSH_RESULT = re.compile(r"(?P<tag>\S+): digest: (?P<digest>sha256:[0-9a-f]{64}) size: [0-9]+")
+# 终端控制序列（CSI 序列与两个字符的 ESC 序列）：伪终端下的推送输出带着它们，找结果行之前去掉
+_TERMINAL_CONTROL = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
 # 本地没有某个引用时引擎报错里的那一句（`docker tag` 与 `docker image inspect` 相同，两种镜像存储下都是退出码 1）
 _NO_SUCH_IMAGE = ("No such image", "no such image")
 
@@ -199,12 +206,12 @@ class ContainerEngine:
     def push(self, ref: str) -> str:
         """推送 `ref`（形如 `<仓库>:<tag>`），返回推上去的镜像的摘要（`sha256:<hex>`），取自推送输出（见模块头）。
 
-        推送输出逐行转给使用者，同时留下来找推送结果那一行（`pushed_digest`）。标准输出接在管道上，容器引擎这时只输出各层的状态行
-        与结果行，不显示上传进度（ADR 0038「push-worker 流程」步 4）。以非零退出码结束 → `ContainerError`（带引擎报错的尾部）；
-        以 0 退出而取不到摘要 → `PushDigestNotFound`。"""
+        推送输出原样转给使用者，同时留下来找推送结果那一行（`pushed_digest`）：使用者的标准输出是终端时容器引擎接在伪终端上，
+        显示与直接执行它相同；不是终端时接管道，容器引擎这时只输出各层的状态行与结果行（见模块头）。以非零退出码结束 →
+        `ContainerError`（带引擎报错的尾部）；以 0 退出而取不到摘要 → `PushDigestNotFound`。"""
         tag = ref.rpartition(":")[2]
         argv = ["push", ref]
-        rc, out_lines, err_lines = self._tee(argv, keep_stdout=True)
+        rc, out_lines, err_lines = self._tee_on_terminal(argv) if _output_goes_to_a_terminal() else self._tee(argv, keep_stdout=True)
         if rc != 0:
             raise ContainerError(self._failed(argv, rc, err_lines))
         digest = pushed_digest(out_lines, tag)
@@ -244,7 +251,7 @@ class ContainerEngine:
 
     def _tee(self, argv: list[str], *, keep_stdout: bool) -> tuple[int, list[str], list[str]]:
         """长命令（push/pull）：标准错误逐行转给使用者、同时留下（失败说明要带引擎的原话）；`keep_stdout` 时标准输出同样逐行转给
-        使用者、同时留下（push 要从中取推送结果；这时容器引擎不显示上传进度），否则标准输出直通终端（pull 的层进度照常显示）。返回 (退出码, 标准输出各行,
+        使用者、同时留下（push 在使用者的标准输出不是终端时经这里，要从中取推送结果），否则标准输出直通终端（pull 的层进度照常显示）。返回 (退出码, 标准输出各行,
         标准错误各行)。标准错误在另一个线程里读：两条管道都由本进程读时，只读一条会让另一条写满、子进程停住。"""
         try:
             proc = subprocess.Popen([self.binary, *argv], stdout=subprocess.PIPE if keep_stdout else None,
@@ -262,6 +269,69 @@ class ContainerEngine:
         return rc, out_lines, err_lines
 
 
+    def _tee_on_terminal(self, argv: list[str]) -> tuple[int, list[str], list[str]]:
+        """长命令的标准输出接在伪终端上：容器引擎照在终端里那样输出（上传进度在原地改写），原样转给使用者、同时留下。返回的形态同
+        `_tee`；标准输出各行是去掉终端控制序列之后按回车与换行切开的。标准错误照旧经管道逐行转给使用者。容器引擎只是标准输出换成了
+        伪终端，仍在使用者终端的前台进程组里，中断键照常到达它。"""
+        import pty
+
+        master, slave = pty.openpty()
+        try:
+            _copy_window_size(slave)
+            proc = subprocess.Popen([self.binary, *argv], stdout=slave, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                                    errors="replace")
+        except OSError as exc:
+            os.close(master)
+            raise ContainerError(f"无法启动 `{self.binary} {argv[0]}`：{exc}") from exc
+        finally:
+            os.close(slave)
+        err_lines: list[str] = []
+        reader = threading.Thread(target=_copy_lines, args=(proc.stderr, sys.stderr, err_lines), daemon=True)
+        reader.start()
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        shown: list[str] = []
+        try:
+            while True:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError as exc:  # Linux 上从属端都关闭之后读主端报 EIO，别的平台读到空
+                    if exc.errno != errno.EIO:
+                        raise
+                    break
+                if not chunk:
+                    break
+                text = decoder.decode(chunk)
+                sys.stdout.write(text)
+                sys.stdout.flush()
+                shown.append(text)
+        finally:
+            os.close(master)
+        rc = proc.wait()
+        reader.join()
+        plain = _TERMINAL_CONTROL.sub("", "".join(shown))
+        return rc, [line for line in re.split(r"[\r\n]+", plain) if line], err_lines
+
+
+def _output_goes_to_a_terminal() -> bool:
+    """推送输出要不要接伪终端：使用者的标准输出是终端，且这个平台有伪终端。"""
+    try:
+        import pty  # noqa: F401（只为确认这个平台有伪终端）
+        return sys.stdout.isatty()
+    except (ImportError, AttributeError, ValueError):
+        return False
+
+
+def _copy_window_size(slave: int) -> None:
+    """把使用者终端的行列数交给伪终端（容器引擎按它排进度条）；取不到时用伪终端的缺省。"""
+    try:
+        import fcntl
+        import termios
+
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"\0" * 8))
+    except (ImportError, OSError, ValueError, AttributeError):
+        pass
+
+
 def _copy_lines(stream, sink, kept: list[str]) -> None:
     """把子进程的一条输出逐行转写到 `sink`、同时留进 `kept`（去掉行尾换行）。"""
     for line in stream:
@@ -277,8 +347,6 @@ def resolve_container_engine(requested: str | None = None) -> ContainerEngine:
     未实装的名字 → `UnsupportedContainerEngine`（调用方以退出码 2 结束）。**不静默回落 docker**：给了 `--container-engine
     podman` 却运行 docker，用户会以为自己验过 podman 路径（ADR 0038 只实现 docker）。
     """
-    import os
-
     name = (requested or os.environ.get(CONTAINER_ENGINE_ENV) or DEFAULT_CONTAINER_ENGINE).strip()
     if name not in SUPPORTED_ENGINES:
         raise UnsupportedContainerEngine(

@@ -17,6 +17,7 @@ import uuid
 
 import pytest
 
+from gherkai_deploy_aws import container
 from gherkai_deploy_aws.container import (
     CONTAINER_ENGINE_ENV,
     TARGET_PLATFORM,
@@ -45,7 +46,9 @@ spec = json.loads(os.environ.get("FAKE_DOCKER_SPEC") or "{}")
 # 带 --platform 的 inspect（多平台索引的目标平台视图）可用 "image inspect --platform" 单独指定响应；没指定则与不带的同一份
 k2 = " ".join(sys.argv[1:3])
 r = (spec.get(k2 + " --platform") if "--platform" in sys.argv else None) or spec.get(k2) or spec.get(sys.argv[1]) or {}
-sys.stdout.write(r.get("stdout", ""))
+# 标准输出是终端时（被测的一方把它接在伪终端上）可用 "stdout_on_terminal" 另给一份输出，照容器引擎在终端里的写法带控制序列
+on_terminal = os.isatty(1) and "stdout_on_terminal" in r
+sys.stdout.write(r["stdout_on_terminal"] if on_terminal else r.get("stdout", ""))
 sys.stderr.write(r.get("stderr", ""))
 sys.exit(int(r.get("rc", 0)))
 '''
@@ -265,6 +268,61 @@ def test_push_without_exactly_one_result_line_raises(tmp_path, monkeypatch, stdo
     fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": stdout}})
     with pytest.raises(PushDigestNotFound, match="没有从推送输出里取到这次推上去的镜像的摘要"):
         fake.engine.push(f"{ECR_REPO}:login")
+
+
+def _terminal_push_output(*, tag: str = "login", digest: str) -> str:
+    """容器引擎在终端里推送时写出的内容（照 Docker 29 在伪终端上的真实形态摆）：各层的状态与进度行靠光标上移、清行在原地改写；结果行在
+    最后。它写的是换行，伪终端把换行转成回车加换行交给读的一方。"""
+    up, clear = "\x1b[1A", "\x1b[2K"
+    return ("The push refers to repository [r]\n"
+            "5f70bf18a086: Preparing \n"
+            f"{up}{clear}\r5f70bf18a086: Pushing [=====>     ]  1.2MB/3MB\n"
+            f"{up}{clear}\r5f70bf18a086: Pushing [==========>]    3MB/3MB\n"
+            f"{up}{clear}\r5f70bf18a086: Pushed \n"
+            f"{tag}: digest: {digest} size: 741\n")
+
+
+def test_push_on_a_terminal_shows_what_the_engine_shows_there_and_takes_the_digest_from_it(tmp_path, monkeypatch, capsys):
+    """使用者的标准输出是终端时，容器引擎的标准输出接在伪终端上（它照在终端里那样输出进度）：转给使用者的是它输出的原样，连同控制
+    序列；摘要取自同一份输出，去掉控制序列之后的结果行。标准错误照旧转出去。"""
+    shown_on_terminal = _terminal_push_output(digest=D2)
+    fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": "容器引擎没有看到终端\n", "stderr": "a warning\n",
+                                                  "stdout_on_terminal": shown_on_terminal}})
+    monkeypatch.setattr(container, "_output_goes_to_a_terminal", lambda: True)
+    assert fake.engine.push(f"{ECR_REPO}:login") == D2
+    shown = capsys.readouterr()
+    assert shown.out == shown_on_terminal.replace("\n", "\r\n") and shown.err == "a warning\n"
+
+
+def test_push_not_on_a_terminal_gives_the_engine_a_pipe(tmp_path, monkeypatch, capsys):
+    """使用者的标准输出不是终端时（测试进程即如此），容器引擎的标准输出接管道：它看不到终端，输出的是不带进度的那一份。"""
+    fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": _push_stdout(digest=D1),
+                                                  "stdout_on_terminal": _terminal_push_output(digest=D2)}})
+    assert container._output_goes_to_a_terminal() is False
+    assert fake.engine.push(f"{ECR_REPO}:login") == D1
+    assert capsys.readouterr().out == _push_stdout(digest=D1)
+
+
+@pytest.mark.parametrize("output", [
+    pytest.param("5f70bf18a086: Pushed \n", id="no_result_line"),
+    pytest.param(_terminal_push_output(digest=D1) + _terminal_push_output(digest=D2), id="two_result_lines"),
+    pytest.param(_terminal_push_output(tag="other", digest=D1), id="another_tag"),
+])
+def test_push_on_a_terminal_without_exactly_one_result_line_raises(tmp_path, monkeypatch, output):
+    """伪终端下同一条规则：以 0 退出而去掉控制序列之后没有恰好一行这次推送的结果 → `PushDigestNotFound`。"""
+    fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout_on_terminal": output}})
+    monkeypatch.setattr(container, "_output_goes_to_a_terminal", lambda: True)
+    with pytest.raises(PushDigestNotFound, match="没有从推送输出里取到这次推上去的镜像的摘要"):
+        fake.engine.push(f"{ECR_REPO}:login")
+
+
+def test_push_failure_on_a_terminal_raises_container_error_with_the_engines_words(tmp_path, monkeypatch):
+    fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 1, "stdout_on_terminal": "5f70bf18a086: Preparing \n",
+                                                  "stderr": "denied: not authorized to perform ecr:InitiateLayerUpload\n"}})
+    monkeypatch.setattr(container, "_output_goes_to_a_terminal", lambda: True)
+    with pytest.raises(ContainerError, match="退出码 1.*denied: not authorized") as exc:
+        fake.engine.push(f"{ECR_REPO}:login")
+    assert not isinstance(exc.value, PushDigestNotFound)
 
 
 def test_push_failure_raises_container_error_with_the_engines_words(tmp_path, monkeypatch):

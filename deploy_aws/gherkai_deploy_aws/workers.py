@@ -1037,9 +1037,7 @@ def _push_one(image: str, *, engine: str, variant: str, target, version: str,
     previous_digest = _tag_digest(aws.ecr, repo, tag)  # 步 3：必须在 push 之前问
     container.login(creds.registry, creds.username, creds.password)
 
-    # 步 4：推送，digest 的唯一来源是推送输出（推送以非零退出码失败即抛错，走不到这里）。推送输出经管道读取，容器引擎这时不显示上传
-    # 进度（ADR 0038「push-worker 流程」步 4），先说明这一点
-    out(f"推送 {pushed_ref}：各层推送完成时各显示一行，其间不显示上传进度。")
+    # 步 4：推送，digest 的唯一来源是推送输出（推送以非零退出码失败即抛错，走不到这里）
     try:
         digest = container.push(pushed_ref)
     except PushDigestNotFound as exc:
