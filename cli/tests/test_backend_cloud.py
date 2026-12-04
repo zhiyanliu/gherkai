@@ -147,7 +147,10 @@ def _patch_cloud_handles(monkeypatch, record, *, preflight_err=None, variant_err
         effective = kwargs.get("variant") or resolved_variant
         return {
             e: m.compose.WorkerResolution(
-                engine=e, variant=effective, revision_arn=_stub_revision(e), digest=_STUB_DIGEST)
+                engine=e, variant=effective, revision_arn=_stub_revision(e), digest=_STUB_DIGEST,
+                worker_protocol_version=WORKER_PROTOCOL_VERSION,
+                capabilities={"engine": e, "targets": [{"device": "desktop", "ui_kinds": ["web"]}]},
+                pushed_at="2026-09-08T00:00:00+00:00")
             for e in kwargs["engines"]
         }
 
@@ -1791,7 +1794,10 @@ def test_variant_missing_exits_2_with_the_errors_message(tmp_path, monkeypatch, 
         asked.append(kwargs["variant"])
         if kwargs["variant"] == "login":
             raise WorkerVariantError(said, engine="novaact", variant="login")
-        return {e: m.compose.WorkerResolution(engine=e, variant="base", revision_arn=_stub_revision(e), digest=_STUB_DIGEST)
+        return {e: m.compose.WorkerResolution(engine=e, variant="base", revision_arn=_stub_revision(e), digest=_STUB_DIGEST,
+                                              worker_protocol_version=WORKER_PROTOCOL_VERSION,
+                                              capabilities={"engine": e, "targets": [{"device": "desktop", "ui_kinds": ["web"]}]},
+                                              pushed_at="2026-09-08T00:00:00+00:00")
                 for e in kwargs["engines"]}
 
     monkeypatch.setattr(m.compose, "resolve_worker_variant", resolve_only_the_default)

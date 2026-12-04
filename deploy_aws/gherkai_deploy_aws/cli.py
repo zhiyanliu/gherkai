@@ -52,7 +52,7 @@ cdk CLI 调用、VPC 取值三态比对、数据版本检查（deploy 与 --diff
 （`--profile` 名不存在等，见 `_resolve_target_or_report`）、读后端失败（含读不到 stack、读不到 SSM 里的 Device Farm 项目记录、记录不是合法的项目 ARN、diff 核对记录里的项目时
 遇到权限以外的错误）、同名 Device Farm 项目不止一个、容器引擎名不认、deploy 与 --diff 读数据版本参数或数未结束的 run 失败、deploy 的
 数据版本要变而读到未结束的 run 或数不出且没带 `--allow-data-version-change`、push-worker 与 list-workers 的数据版本拦截与
-push-worker 的架构拦截——部署方可修，对齐 CLI 既有 preflight 退出码 2 的口径；这些都在 cdk 之前，账户没有改动）；**`1`** 表示
+push-worker 推送之前的架构、镜像标注与记录大小拦截——部署方可修，对齐 CLI 既有 preflight 退出码 2 的口径；这些都在 cdk 之前，账户没有改动）；**`1`** 表示
 cdk 已成功而 worker 镜像四步失败（账户已被改动；含后三步开头重读数据版本时比不上或读取失败，ADR 0038「四步的失败语义」），或
 deploy 在 cdk 之前找回或建立 Device Farm 项目时遇到权限以外的错误（限流、网络、服务端故障；不猜测，
 stack 未改动，重新运行会沿用已建立的同名项目，ADR 0051 决策 10）；其余是 cdk CLI 自己的返回码（原样透传，

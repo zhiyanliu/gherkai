@@ -1,6 +1,6 @@
 """容器引擎口子（ADR 0038「容器引擎口子」）：worker 镜像交付碰容器引擎的**唯一落点**。
 
-**只五个动词**：`inspect`（存在 + 架构；**推送后**才取 digest）/ `tag` / `login` / `push` / `pull`。
+**只五个动词**：`inspect`（对打好 tag 的目标引用读存在、平台与镜像标注）/ `tag` / `login` / `push`（返回推上去的镜像的摘要）/ `pull`。
 push-worker 与 `gherkai deploy` 的基础镜像同步之外，CLI / runtime / CDK 一概不碰容器引擎——口子收在这里，
 将来 podman（子命令结构相同）或「免容器引擎的 registry 直拷」（ADR 0038 重议闸门）都只改本文件。
 
@@ -9,14 +9,13 @@ push-worker 与 `gherkai deploy` 的基础镜像同步之外，CLI / runtime / C
 
 ## 两条与 ADR 绑死的事实（别「优化」掉）
 
-- **推送前不取 digest**：推送前的 `RepoDigests` 随镜像存储而不同（真引擎核过，ADR 0038 实测项 6）——overlay2 存储下，
-  本地 build、从未推过的镜像为空，`tag` 到 ECR ref 后仍空；containerd 镜像存储下，构建后即有本地名的一条，`tag` 到 ECR ref
-  后即有该 repo 的一条（同一 digest），都没有推送。所以本地出现某个仓库的条目，不证明仓库里有这份内容。`.Id` 也顶替不了：
-  overlay2 存储下它是 **config digest**、不是 `repo@sha256:` 需要的 manifest digest——拿它注册 ECS 只校格式、RunTask
-  拉镜像时才 `manifest unknown`（ADR 0038 被拒方案「推送前用本地 inspect 的 image Id 当 digest」）。故本类的 `inspect`
-  只负责「存在 + 架构」，digest 由调用方在 `push` **成功返回之后**再 `inspect` 一次、经 `digest_for_repo` 按仓库挑。
-- **digest 要按仓库挑、不能取 `RepoDigests` 第一条**：基础镜像同步路径先 `pull` 过 GHCR，同一个本地镜像会同时
-  挂着 GHCR 与 ECR 两条 repo digest（`docker pull` 后的 `alpine:3.20` 就带着 `alpine@sha256:…`，真机核过）。
+- **digest 只取自推送输出**：本机 `inspect` 报的摘要不证明仓库里有这份内容，也不一定是仓库收下的那一份（ADR 0038 实测项 6、13，
+  被拒方案「digest 取自本机 `inspect`」）：overlay2 存储下 `.Id` 是配置对象的摘要、不是 `repo@sha256:` 要的 manifest 摘要；containerd
+  镜像存储下 `tag` 到 ECR 引用之后就有该仓库的 `RepoDigests` 条目，从未推送也有；本地引用是多平台索引、本机只有 linux/amd64 一份内容
+  时，推送之后本机报的仍是索引的摘要，仓库里这个 tag 指向的却是单平台 manifest。所以 `inspect` 不给摘要，`push` 从推送输出里取：只认
+  恰好一行 `<tag>: digest: sha256:<64 位十六进制> size: <字节数>`，取不到即按推送失败（`PushDigestNotFound`）。
+- **标注从目标引用读，多平台索引取 linux/amd64 那一份的视图**：调用方先 `tag` 再对目标引用 `inspect`，读到的就是将要推送的那一份
+  （ADR 0038「镜像标注」段「读出」）；本地引用不存在时 `tag` 先失败（`LocalImageNotFound`）。
 
 ## 密码永不进 argv
 
@@ -25,8 +24,12 @@ push-worker 与 `gherkai deploy` 的基础镜像同步之外，CLI / runtime / C
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
+import sys
+import threading
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 # `--container-engine` 的 env 等价物（flag 优先）。名字与 flag 同源，见 `resolve_container_engine`。
@@ -40,6 +43,11 @@ TARGET_OS = "linux"
 TARGET_ARCH = "amd64"
 TARGET_PLATFORM = f"{TARGET_OS}/{TARGET_ARCH}"
 
+# 推送结果那一行（ADR 0038「push-worker 流程」步 4，实测项 13）：`<tag>: digest: sha256:<64 位十六进制> size: <字节数>`。
+_PUSH_RESULT = re.compile(r"(?P<tag>\S+): digest: (?P<digest>sha256:[0-9a-f]{64}) size: [0-9]+")
+# 本地没有某个引用时引擎报错里的那一句（`docker tag` 与 `docker image inspect` 相同，两种镜像存储下都是退出码 1）
+_NO_SUCH_IMAGE = ("No such image", "no such image")
+
 
 class ContainerError(Exception):
     """容器引擎侧的失败（**用户可修**：引擎没装、daemon 没起、镜像不存在、push 被拒……）。
@@ -52,18 +60,26 @@ class UnsupportedContainerEngine(ContainerError):
     """要求了本期未实装的容器引擎（ADR 0038：只 docker）。"""
 
 
+class LocalImageNotFound(ContainerError):
+    """`tag` 的源引用在本机不存在（引擎报 `No such image`）：调用方据此给「本地找不到镜像」的专属说明。"""
+
+
+class PushDigestNotFound(ContainerError):
+    """`push` 以 0 退出，但推送输出里没有恰好一行推送结果，取不到这次推上去的镜像的摘要（ADR 0038「push-worker 流程」步 4）。"""
+
+
 @dataclass(frozen=True)
 class ImageInfo:
-    """`inspect` 的结果——**只有三件事**：在不在、什么平台、有哪些 repo digest 条目。
+    """`inspect` 的结果：在不在、什么平台、镜像标注。不带摘要（digest 只取自推送输出，见模块头）。
 
-    `repo_digests` 是 `<repo>@sha256:<hex>` 形态的原始条目（可能多条、可能空，见模块头两条事实）。
+    `labels` 是镜像配置里的标注（`Config.Labels`，没有时为空），多平台索引时取目标平台那一份的视图（`multi_platform`）。
     """
 
     exists: bool
     os: str | None = None
     architecture: str | None = None
-    repo_digests: tuple[str, ...] = field(default_factory=tuple)
-    # 本地引用是多平台索引（containerd 镜像存储下 pull / buildx 多平台的产物）：`os` / `architecture` 取自目标平台的视图——
+    labels: Mapping[str, str] = field(default_factory=dict)
+    # 本地引用是多平台索引（containerd 镜像存储下 pull / buildx 多平台的产物）：`os` / `architecture` / `labels` 取自目标平台的视图——
     # 本机有 linux/amd64 的内容时是 linux / amd64，索引列了该平台却没有内容、或根本不含该平台时为 None（ADR 0038 步 2）。
     multi_platform: bool = False
 
@@ -77,18 +93,16 @@ class ImageInfo:
         return self.os == TARGET_OS and self.architecture == TARGET_ARCH
 
 
-def digest_for_repo(repo_digests, repo_uri: str) -> str | None:
-    """从 `RepoDigests` 里挑出**本仓库**那条的 digest（`sha256:<hex>`）；没有 → None。
+def pushed_digest(output_lines, tag: str) -> str | None:
+    """推送输出里推送结果那一行的摘要（`sha256:<hex>`）：恰好一行形如 `<tag>: digest: sha256:<64 位十六进制> size: <字节数>`、且
+    `<tag>` 就是这次推送的 tag 时给出它；没有这样的一行或不止一行 → None。行首尾的空白不计。"""
+    hits = [m for line in output_lines if (m := _PUSH_RESULT.fullmatch(line.strip())) and m.group("tag") == tag]
+    return hits[0].group("digest") if len(hits) == 1 else None
 
-    **绝不取第一条**：基础镜像同步先 `pull` 过 GHCR，同一镜像会挂着多个仓库的 digest，取错了写进 task-def 就是
-    「ECR 里不存在这个 digest」——RunTask 拉镜像时才失败（ADR 0038 步 4）。
-    **只在推送成功之后用它取 digest**：containerd 镜像存储下 `tag` 之后就有该仓库的条目，推送前挑出值不说明推送过（见模块头）。
-    """
-    for entry in repo_digests or ():
-        repo, _, digest = str(entry).partition("@")
-        if repo == repo_uri and digest:
-            return digest
-    return None
+
+def _labels_of(view: dict) -> dict[str, str]:
+    labels = (view.get("Config") or {}).get("Labels")
+    return {str(k): str(v) for k, v in labels.items()} if isinstance(labels, dict) else {}
 
 
 class ContainerEngine:
@@ -125,90 +139,136 @@ class ContainerEngine:
 
     # ---- 五动词 ----
     def inspect(self, ref: str) -> ImageInfo:
-        """本地镜像的存在 + 平台 + repo digest 条目列表。镜像不存在 → `ImageInfo(exists=False)`（**不抛**：
-        「本地没这个镜像」是调用方要给专属提示的正常分叉）。其余失败（daemon 挂了）→ `ContainerError`。"""
+        """本机镜像的存在 + 平台 + 镜像标注。镜像不存在 → `ImageInfo(exists=False)`（**不抛**：调用方给专属提示）。其余失败
+        （daemon 挂了）→ `ContainerError`。不执行镜像。"""
         out = subprocess.run([self.binary, "image", "inspect", ref, "--format", "{{json .}}"],
                              capture_output=True, text=True)
         if out.returncode != 0:
             err = (out.stderr or "") + (out.stdout or "")
-            if "No such image" in err or "no such image" in err:
+            if any(s in err for s in _NO_SUCH_IMAGE):
                 return ImageInfo(exists=False)
             raise ContainerError(f"`{self.binary} image inspect {ref}` 失败（退出码 {out.returncode}）：{_tail(err)}")
         try:
             data = json.loads(out.stdout.strip().splitlines()[0])
         except (ValueError, IndexError) as exc:
             raise ContainerError(f"读不懂 `{self.binary} image inspect {ref}` 的输出：{exc}") from exc
-        digests = data.get("RepoDigests") or []
         os_, arch = data.get("Os") or None, data.get("Architecture") or None
-        multi_platform = False
         if os_ is None and arch is None:
             # containerd 镜像存储（Docker 29 起新装的缺省，GitHub 托管 runner 亦然）下，本地引用若是多平台索引，顶层给的是**本机
             # 平台那一份**的视图：本机平台的内容在就有值，不在（如 amd64 主机只拉了 arm64、arm 主机只构建了 linux/amd64）就是空串、
-            # `Descriptor` 是 index——不能据此说「平台未知」就拒，要问目标平台的视图：本机有 linux/amd64 的内容时视图给出 linux/amd64；
-            # 索引列了该平台却没拉取内容时视图仍为空；索引根本不含该平台时引擎报错（Docker 29.1.3 真机核过，ADR 0038 实测项 7）。
-            # 旧的 overlay2 存储装不下索引、顶层字段恒有值，不会走到这里。
-            multi_platform = True
-            os_, arch = self._target_platform_view(ref)
-        return ImageInfo(
-            exists=True,
-            os=os_,
-            architecture=arch,
-            repo_digests=tuple(str(d) for d in digests),
-            multi_platform=multi_platform,
-        )
+            # `Descriptor` 是 index——不能据此说「平台未知」就拒，要问目标平台的视图：本机有 linux/amd64 的内容时视图给出 linux/amd64，
+            # 两个镜像标注也从这一视图读；索引列了该平台却没拉取内容时视图仍为空；索引根本不含该平台时引擎报错（Docker 29.1.3 真机
+            # 核过，ADR 0038 实测项 7）。旧的 overlay2 存储装不下索引、顶层字段恒有值，不会走到这里。
+            os_, arch, labels = self._target_platform_view(ref)
+            return ImageInfo(exists=True, os=os_, architecture=arch, labels=labels, multi_platform=True)
+        return ImageInfo(exists=True, os=os_, architecture=arch, labels=_labels_of(data))
 
-    def _target_platform_view(self, ref: str) -> tuple[str | None, str | None]:
-        """多平台索引的目标平台视图（`inspect --platform linux/amd64`）：返回 (os, architecture)，本机没有该平台的内容 → (None, None)。"""
+    def _target_platform_view(self, ref: str) -> tuple[str | None, str | None, dict[str, str]]:
+        """多平台索引的目标平台视图（`inspect --platform linux/amd64`）：返回 (os, architecture, labels)，本机没有该平台的内容 →
+        (None, None, {})。"""
         out = subprocess.run([self.binary, "image", "inspect", ref, "--format", "{{json .}}", "--platform", TARGET_PLATFORM],
                              capture_output=True, text=True)
         if out.returncode != 0:
             err = (out.stderr or "") + (out.stdout or "")
-            if "does not provide the specified platform" in err or "No such image" in err or "no such image" in err:
-                return None, None  # 索引不含目标平台：引擎按「找到了镜像但没有这个平台」报
+            if "does not provide the specified platform" in err or any(s in err for s in _NO_SUCH_IMAGE):
+                return None, None, {}  # 索引不含目标平台：引擎按「找到了镜像但没有这个平台」报
             raise ContainerError(f"`{self.binary} image inspect {ref} --platform {TARGET_PLATFORM}` 失败（退出码 {out.returncode}）："
                                  f"{_tail(err)}")
         try:
             data = json.loads(out.stdout.strip().splitlines()[0])
         except (ValueError, IndexError) as exc:
             raise ContainerError(f"读不懂 `{self.binary} image inspect {ref} --platform {TARGET_PLATFORM}` 的输出：{exc}") from exc
-        return data.get("Os") or None, data.get("Architecture") or None  # 列了却没拉取内容时两字段仍为空串
+        # 列了却没拉取内容时两字段仍为空串
+        return data.get("Os") or None, data.get("Architecture") or None, _labels_of(data)
 
     def tag(self, src: str, dst: str) -> None:
-        self._run(["tag", src, dst])
+        """把本地引用 `src` 打成 `dst`。`src` 在本机不存在 → `LocalImageNotFound`（引擎以退出码 1 结束、报 `No such image`，
+        overlay2 与 containerd 两种镜像存储下相同）；其余失败 → `ContainerError`。"""
+        argv = ["tag", src, dst]
+        out = self._completed(argv)
+        if out.returncode != 0:
+            err = (out.stderr or "") + (out.stdout or "")
+            if any(s in err for s in _NO_SUCH_IMAGE):
+                raise LocalImageNotFound(f"本机没有镜像 {src}（`{self.binary} tag` 报：{_tail(err)}）")
+            raise ContainerError(f"`{self.binary} {' '.join(argv)}` 失败（退出码 {out.returncode}）：{_tail(err)}")
 
     def login(self, registry: str, username: str, password: str) -> None:
         """登录 registry。**密码经 stdin**（`--password-stdin`）——绝不进 argv（见模块头）。"""
         self._run(["login", "--username", username, "--password-stdin", registry], stdin_text=password)
 
-    def push(self, ref: str) -> None:
-        """推镜像。**输出直通用户终端**（层进度条要能看见——推一个 worker 镜像是分钟级的事）。"""
-        self._stream(["push", ref])
+    def push(self, ref: str) -> str:
+        """推送 `ref`（形如 `<仓库>:<tag>`），返回推上去的镜像的摘要（`sha256:<hex>`），取自推送输出（见模块头）。
+
+        推送输出逐行转给使用者，同时留下来找推送结果那一行（`pushed_digest`）。标准输出接在管道上，容器引擎这时只输出各层的状态行
+        与结果行，不显示上传进度（ADR 0038「push-worker 流程」步 4）。以非零退出码结束 → `ContainerError`（带引擎报错的尾部）；
+        以 0 退出而取不到摘要 → `PushDigestNotFound`。"""
+        tag = ref.rpartition(":")[2]
+        argv = ["push", ref]
+        rc, out_lines, err_lines = self._tee(argv, keep_stdout=True)
+        if rc != 0:
+            raise ContainerError(self._failed(argv, rc, err_lines))
+        digest = pushed_digest(out_lines, tag)
+        if digest is None:
+            raise PushDigestNotFound(
+                f"`{self.binary} {' '.join(argv)}` 以 0 结束，但输出里没有恰好一行「{tag}: digest: sha256:<64 位十六进制> "
+                f"size: <字节数>」形态的推送结果，没有从推送输出里取到这次推上去的镜像的摘要。")
+        return digest
 
     def pull(self, ref: str, *, platform: str | None = None) -> None:
-        """拉镜像（基础镜像同步用）。`platform` 给了就显式指定，避免在 arm Mac 上拉到 arm 变体。"""
+        """拉镜像（基础镜像同步用）。`platform` 给了就显式指定，避免在 arm Mac 上拉到 arm 变体。层进度直通终端；失败时
+        `ContainerError` 带引擎报错的原话（尾部）。"""
         argv = ["pull", *(["--platform", platform] if platform else []), ref]
-        self._stream(argv)
+        rc, _out, err_lines = self._tee(argv, keep_stdout=False)
+        if rc != 0:
+            raise ContainerError(self._failed(argv, rc, err_lines))
 
     # ---- 内部 ----
-    def _run(self, argv: list[str], *, stdin_text: str | None = None) -> str:
-        """短命令：捕输出、失败即抛（**stderr 不直通**——login 的失败要能包进我们的文案里）。"""
+    def _failed(self, argv: list[str], rc: int, err_lines: list[str]) -> str:
+        """长命令失败的一句：哪条命令、退出码与引擎报错的原话（尾部）。"""
+        detail = _tail("\n".join(err_lines))
+        return f"`{self.binary} {' '.join(argv)}` 失败（退出码 {rc}）：{detail}"
+
+    def _completed(self, argv: list[str], *, stdin_text: str | None = None) -> subprocess.CompletedProcess:
         try:
-            out = subprocess.run([self.binary, *argv], capture_output=True, text=True, input=stdin_text)
+            return subprocess.run([self.binary, *argv], capture_output=True, text=True, input=stdin_text)
         except OSError as exc:
             raise ContainerError(f"无法启动 `{self.binary} {argv[0]}`：{exc}") from exc
+
+    def _run(self, argv: list[str], *, stdin_text: str | None = None) -> str:
+        """短命令：捕输出、失败即抛（**stderr 不直通**——login 的失败要能包进我们的文案里）。"""
+        out = self._completed(argv, stdin_text=stdin_text)
         if out.returncode != 0:
             raise ContainerError(f"`{self.binary} {' '.join(argv)}` 失败（退出码 {out.returncode}）："
                                  f"{_tail(out.stderr) or _tail(out.stdout)}")
         return out.stdout or ""
 
-    def _stream(self, argv: list[str]) -> None:
-        """长命令（push/pull）：stdio 直通、只看返回码。进度条对用户有价值，捕下来反而是把它憋住。"""
+    def _tee(self, argv: list[str], *, keep_stdout: bool) -> tuple[int, list[str], list[str]]:
+        """长命令（push/pull）：标准错误逐行转给使用者、同时留下（失败说明要带引擎的原话）；`keep_stdout` 时标准输出同样逐行转给
+        使用者、同时留下（push 要从中取推送结果；这时容器引擎不显示上传进度），否则标准输出直通终端（pull 的层进度照常显示）。返回 (退出码, 标准输出各行,
+        标准错误各行)。标准错误在另一个线程里读：两条管道都由本进程读时，只读一条会让另一条写满、子进程停住。"""
         try:
-            rc = subprocess.run([self.binary, *argv]).returncode
+            proc = subprocess.Popen([self.binary, *argv], stdout=subprocess.PIPE if keep_stdout else None,
+                                    stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
         except OSError as exc:
             raise ContainerError(f"无法启动 `{self.binary} {argv[0]}`：{exc}") from exc
-        if rc != 0:
-            raise ContainerError(f"`{self.binary} {' '.join(argv)}` 失败（退出码 {rc}）——诊断见上方 {self.binary} 输出。")
+        err_lines: list[str] = []
+        reader = threading.Thread(target=_copy_lines, args=(proc.stderr, sys.stderr, err_lines), daemon=True)
+        reader.start()
+        out_lines: list[str] = []
+        if keep_stdout:
+            _copy_lines(proc.stdout, sys.stdout, out_lines)
+        rc = proc.wait()
+        reader.join()
+        return rc, out_lines, err_lines
+
+
+def _copy_lines(stream, sink, kept: list[str]) -> None:
+    """把子进程的一条输出逐行转写到 `sink`、同时留进 `kept`（去掉行尾换行）。"""
+    for line in stream:
+        sink.write(line)
+        sink.flush()
+        kept.append(line.rstrip("\r\n"))
+    stream.close()
 
 
 def resolve_container_engine(requested: str | None = None) -> ContainerEngine:

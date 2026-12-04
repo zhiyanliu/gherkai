@@ -1967,14 +1967,73 @@ class WorkerResolution:
 
     `revision_arn` 是**唯一进 RunTask 的字段**（不变量：显式 revision、永不 family）；`digest` 是解析途中顺带取回的事实，
     不进 RunTask，供 preflight 打印「这次运行的到底是哪份镜像」——「用的是哪份可见、可查」是本 ADR 要解的
-    问题之一，故一起带回来、不让调用方二次读 SSM。（SSM 记录里的 `template_arn` 不带回：解析侧无消费者，「从哪个模板派生」
-    由 `gherkai deploy list-workers` 从 SSM/血缘 tags 直读展示。）
+    问题之一，故一起带回来、不让调用方二次读 SSM。`worker_protocol_version`、`capabilities` 与 `pushed_at` 取自同一次读到的
+    对应关系记录（`WorkerVariantRecord`），供提交与 doctor 比镜像的协议版本、核对能力，并在说明里写这个镜像推送于何时：
+    `capabilities` 是记录里的原样，解读之前由解读方按自己的契约再校验（`capability_violations`）。（SSM 记录里的 `template_arn`
+    不带回：解析侧无消费者，「从哪个模板派生」由 `gherkai deploy list-workers` 从 SSM/血缘 tags 直读展示。）
     """
 
     engine: str
     variant: str
     revision_arn: str
     digest: str
+    worker_protocol_version: int
+    capabilities: Mapping
+    pushed_at: str | None
+
+
+@dataclass(frozen=True)
+class WorkerVariantRecord:
+    """一条读得懂的对应关系记录 `worker-variant/<engine>/<variant>`（判据见 `parse_worker_variant_record`）。
+
+    `data` 是读到的整个 JSON 对象，含不认识的键：重派生在它上面只换 `template_arn` 与 `revision_arn` 再写回（ADR 0038「SSM 参数与
+    命名真源」节「对应关系记录的读写」段：写的一方先读、再改、再写）。其余字段取自它：`template_arn` 照原样（只与当前模板比较、不进
+    任何请求，不是字符串的非空值也照原样带着）；`capabilities` 照原样，解读之前由解读方按自己的契约再校验；`pushed_at` 是字符串时
+    照原样，否则为 None（它只用于显示，不使记录读不懂）。"""
+
+    data: Mapping
+    template_arn: object
+    revision_arn: str
+    digest: str
+    pushed_at: str | None
+    worker_protocol_version: int
+    capabilities: Mapping
+
+
+def parse_worker_variant_record(raw: str, *, prefix: str, engine: str) -> WorkerVariantRecord | None:
+    """对应关系记录的原值 → `WorkerVariantRecord`；读不懂时为 None（不抛：一条坏参数不该让列出或清理整个失败）。
+
+    读得懂的判据只在这一处，提交时的解析、doctor、推送时的查重、重派生与 list-workers 都经这里（ADR 0038「SSM 参数与命名真源」节
+    「对应关系记录的读写」段）。读不懂的情形：不是 JSON 对象；`revision_arn` 不是这个引擎 family（`names.task_def_name(prefix,
+    engine)`）的完整任务定义 revision ARN（形态判断与描述 revision 时同一处，`_task_def_family_of`；只写 `<family>:<编号>` 或裸的
+    family 名的，交给 ECS 时会被解析成那个编号或这个 family 最新的 ACTIVE revision，不是这条记录登记的那一个）；`digest` 不是非空
+    字符串（它拼进镜像引用与血缘 tag）；`template_arn` 缺席或为空（空串、空数组、空对象、false、0、null）；`worker_protocol_version`
+    缺席或不是正整数（布尔值不算）；`capabilities` 缺席或不是 JSON 对象。不认识的键忽略。读数之外的核对（revision 是否仍为 ACTIVE、
+    镜像是否还在、协议版本与谁比、能力对象合不合约定）由各调用方各自做。清理对账不经这里：它只看取不取得到 `revision_arn` 这个非空
+    字符串，读不懂的记录也算引用（宁滞留不早删）。"""
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    revision_arn, digest = data.get("revision_arn"), data.get("digest")
+    if not isinstance(revision_arn, str) or _task_def_family_of(revision_arn) != _names.task_def_name(prefix, engine):
+        return None
+    if not isinstance(digest, str) or not digest:
+        return None
+    if not data.get("template_arn"):
+        return None
+    version = data.get("worker_protocol_version")
+    if type(version) is not int or version < 1:
+        return None
+    capabilities = data.get("capabilities")
+    if not isinstance(capabilities, dict):
+        return None
+    pushed_at = data.get("pushed_at")
+    return WorkerVariantRecord(data=data, template_arn=data["template_arn"], revision_arn=revision_arn, digest=digest,
+                               pushed_at=pushed_at if isinstance(pushed_at, str) else None,
+                               worker_protocol_version=version, capabilities=capabilities)
 
 
 class WorkerVariantError(Exception):
@@ -2113,31 +2172,14 @@ def _no_default_pointer_error(prefix: str, region: str | None) -> WorkerVariantE
     )
 
 
-def _read_worker_variant_record(ssm, *, prefix: str, engine: str, variant: str) -> dict | None:
-    """读对应关系记录 `worker-variant/<engine>/<variant>` 的 JSON → dict；参数不在 → None。
-
-    JSON 畸形（人手改坏参数）翻成 `WorkerVariantError`——不让 `json.JSONDecodeError` 原样抛到入口前端（那条
-    错误看不出是哪个 SSM 参数坏了）。`revision_arn` 与 `digest` 缺失、为空或不是字符串（数组、对象、数字、布尔、null）同样翻成
-    `WorkerVariantError`：这两个值要交给 ECS 与 ECR 的请求，不是字符串时请求在发出之前的参数校验处失败，那条错误不点名这条记录，
-    入口前端还会把它当作凭证或权限问题报出。
-    """
-    import json as _json
-
-    path = _names.ssm_path(prefix, _names.worker_variant_key(engine, variant))
-    raw = _ssm_get(ssm, path)
+def _read_worker_variant_record(ssm, *, prefix: str, engine: str, variant: str) -> WorkerVariantRecord | None:
+    """点读对应关系记录 `worker-variant/<engine>/<variant>`：参数不在或读不懂（`parse_worker_variant_record`）都是 None，提交时两者
+    同样按这个引擎没有可用的镜像处理、给同一句说明（ADR 0038「运行时与 preflight」节存在性一项）。读不懂的值不交给 ECS 与 ECR 的请求：
+    不是字符串时请求在发出之前的参数校验处失败，那条错误不点名这条记录，入口前端还会把它当作凭证或权限问题报出。"""
+    raw = _ssm_get(ssm, _names.ssm_path(prefix, _names.worker_variant_key(engine, variant)))
     if raw is None:
         return None
-    try:
-        rec = _json.loads(raw)
-    except ValueError as e:
-        raise WorkerVariantError(
-            f"SSM 参数 {path!r} 的值不是合法 JSON（{e}）——预期 `push-worker` 写入的 "
-            f"{{template_arn, revision_arn, digest, pushed_at}} 记录。重推该 variant 可覆盖修复。",
-            engine=engine) from e
-    if not isinstance(rec, dict) or not all(isinstance(rec.get(k), str) and rec[k] for k in ("revision_arn", "digest")):
-        raise WorkerVariantError(
-            f"SSM 参数 {path!r} 的记录缺 revision_arn/digest——重推该 variant 可覆盖修复。", engine=engine)
-    return rec
+    return parse_worker_variant_record(raw, prefix=prefix, engine=engine)
 
 
 def _variant_miss_message(*, prefix: str, region: str | None, engine: str, variant: str) -> str:
@@ -2162,7 +2204,7 @@ def resolve_worker_variant(
     `worker_task_defs`）；任一环 miss → 抛 `WorkerVariantError`（调用点退出码为 2）、**绝不回落默认/family/模板**。
 
     三环校验，全是存在性与一致性、**不判 steps 内容**（越权替使用方判断，见 ADR 0038 被拒方案）：
-    ① SSM `worker-variant/<engine>/<variant>` 有对应关系记录；② 其 `revision_arn` 经 `DescribeTaskDefinition` 仍
+    ① SSM `worker-variant/<engine>/<variant>` 有对应关系记录、且读得懂（`parse_worker_variant_record`）；② 其 `revision_arn` 经 `DescribeTaskDefinition` 仍
     `ACTIVE`（退休清理可能已把它注销）；③ 其 `digest` 经 ECR `describe_images` 仍在（有人手工删过镜像 → RunTask 会拖到
     Fargate 启动期才报 `manifest unknown`）。任一环缺都是同一句说明（`_variant_miss_message`）。
 
@@ -2206,7 +2248,7 @@ def resolve_worker_variant(
         rec = _read_worker_variant_record(ssm, prefix=prefix, engine=engine, variant=variant)
         if rec is None:
             raise _miss(engine)
-        revision_arn, digest = rec["revision_arn"], rec["digest"]
+        revision_arn, digest = rec.revision_arn, rec.digest
         # 描述返回 ClientException 且本次 ACTIVE 列举未发现它才返回 None（未确认可用），其余读失败原样抛
         td = describe_revision_or_none_if_unlisted(ecs, revision_arn)
         if td is None:
@@ -2222,7 +2264,9 @@ def resolve_worker_variant(
             raise
         if not resp.get("imageDetails"):
             raise _miss(engine)
-        out[engine] = WorkerResolution(engine=engine, variant=variant, revision_arn=revision_arn, digest=digest)
+        out[engine] = WorkerResolution(engine=engine, variant=variant, revision_arn=revision_arn, digest=digest,
+                                       worker_protocol_version=rec.worker_protocol_version,
+                                       capabilities=rec.capabilities, pushed_at=rec.pushed_at)
     return out
 
 

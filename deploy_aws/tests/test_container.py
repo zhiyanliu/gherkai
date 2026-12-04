@@ -1,11 +1,12 @@
 """容器引擎口子测试（ADR 0038「容器引擎口子」）。
 
 **两层证据，分清边界**：
-- 大部分用一个**假 docker**（记 argv/stdin 的 python 脚本）——验的是「拼出的命令与 stdin 用法」，这层纯逻辑。
-- 末尾三条用**真 docker**（`skipif` 保护）——验只有真引擎才给得出的形态：未推送镜像的 `RepoDigests` 随镜像存储而不同
-  （overlay2 存储下为空；containerd 镜像存储下构建与 `tag` 之后就有条目）、`--platform linux/arm64` 拉下来的镜像会被架构判据拒。
+- 大部分用一个**假 docker**（记 argv/stdin 的 python 脚本）——验的是「拼出的命令与 stdin 用法」、怎样从推送输出里取摘要、怎样读标注，
+  这层纯逻辑；假 docker 的输出照真实引擎的形态写（推送结果那一行、本地没有源引用时 `tag` 的退出码与报错）。
+- 末尾三条用**真 docker**（`skipif` 保护）——验只有真引擎才给得出的形态：打成 ECR 目标引用之后从它读出的标注与构建时写入的相同
+  （两种镜像存储下，多平台索引经目标平台的视图）、本地没有源引用时 `tag` 失败、`--platform linux/arm64` 拉下来的镜像会被架构判据拒。
   这些 mock 不出来（「绿≠对」）。
-真 push 不在这里也不在任何单测里：本机无 AWS 凭证，推 ECR 只能真账号验。
+真 push 不在这里也不在任何单测里：推送输出的真实形态与其中的摘要等于仓库里的，要推到真实仓库才核得了（ADR 0038 实测项 13）。
 """
 from __future__ import annotations
 
@@ -22,8 +23,10 @@ from gherkai_deploy_aws.container import (
     ContainerEngine,
     ContainerError,
     ImageInfo,
+    LocalImageNotFound,
+    PushDigestNotFound,
     UnsupportedContainerEngine,
-    digest_for_repo,
+    pushed_digest,
     resolve_container_engine,
 )
 
@@ -94,19 +97,32 @@ def test_unsupported_engine_is_rejected_not_silently_downgraded():
     assert "podman" in str(exc.value) and "未实装" in str(exc.value)
 
 
-# ---------------------------------------------------------------- digest 挑选（正确性支点）
+# ---------------------------------------------------------------- 推送结果那一行（正确性支点）
 
-def test_digest_picked_by_repo_not_first_entry():
-    """基础镜像同步先 pull 过 GHCR → `RepoDigests` 多条；**取第一条就会把 GHCR 的 digest 写进 task-def**
-    （ECR 里不存在它，RunTask 拉镜像时才失败，ADR 0038 步 4）。"""
-    entries = [f"ghcr.io/zhiyanliu/gherkai-worker-novaact@sha256:{'a' * 64}",
-               f"{ECR_REPO}@sha256:{'b' * 64}"]
-    assert digest_for_repo(entries, ECR_REPO) == f"sha256:{'b' * 64}"
+D1, D2 = "sha256:" + "a" * 64, "sha256:" + "b" * 64
 
 
-def test_digest_none_when_repo_absent_or_empty():
-    assert digest_for_repo([], ECR_REPO) is None
-    assert digest_for_repo([f"other/repo@sha256:{'c' * 64}"], ECR_REPO) is None
+def test_pushed_digest_takes_the_one_result_line_of_this_tag():
+    """推送输出里恰好一行 `<tag>: digest: sha256:<64 位十六进制> size: <字节数>`、且 tag 是这次推送的：取它的摘要（ADR 0038 步 4）；
+    别的行（层进度、多平台索引缺内容时的提示）不算，行首尾的空白不计。"""
+    lines = ["The push refers to repository [r/x]", "5f70bf18a086: Pushed",
+             f"missing content for platforms, pushed {D2} instead of the index",
+             f"  login: digest: {D1} size: 1234  "]
+    assert pushed_digest(lines, "login") == D1
+
+
+@pytest.mark.parametrize("lines", [
+    pytest.param([], id="empty"),
+    pytest.param(["5f70bf18a086: Pushed"], id="no_result_line"),
+    pytest.param([f"login: digest: {D1} size: 1", f"login: digest: {D2} size: 2"], id="two_result_lines"),
+    pytest.param([f"other: digest: {D1} size: 1"], id="another_tag"),
+    pytest.param([f"login: digest: sha256:{'a' * 63} size: 1"], id="short_hex"),
+    pytest.param([f"login: digest: sha256:{'A' * 64} size: 1"], id="uppercase_hex"),
+    pytest.param([f"login: digest: {D1}"], id="no_size"),
+    pytest.param([f"login: digest: {D1} size: 1 extra"], id="trailing_text"),
+])
+def test_pushed_digest_is_none_without_exactly_one_result_line(lines):
+    assert pushed_digest(lines, "login") is None
 
 
 def test_target_platform_judgement():
@@ -118,29 +134,38 @@ def test_target_platform_judgement():
 
 # ---------------------------------------------------------------- 五动词的命令面（假 docker）
 
-def test_inspect_parses_os_arch_and_repo_digests(tmp_path, monkeypatch):
+LABELS = {"gherkai.worker-protocol-version": "2", "gherkai.worker-capabilities": '{"engine": "novaact"}', "other": "x"}
+
+
+def test_inspect_parses_os_arch_and_labels(tmp_path, monkeypatch):
     fake = _Fake(tmp_path, monkeypatch, _inspect_spec(
-        Os="linux", Architecture="amd64", RepoDigests=[f"{ECR_REPO}@sha256:{'d' * 64}"]))
+        Os="linux", Architecture="amd64", RepoDigests=[f"{ECR_REPO}@sha256:{'d' * 64}"], Config={"Labels": LABELS}))
     info = fake.engine.inspect("acme:login")
-    assert (info.exists, info.os, info.architecture) == (True, "linux", "amd64")
-    assert info.repo_digests == (f"{ECR_REPO}@sha256:{'d' * 64}",)
+    assert info == ImageInfo(exists=True, os="linux", architecture="amd64", labels=LABELS, multi_platform=False)
     assert fake.calls[0]["argv"] == ["image", "inspect", "acme:login", "--format", "{{json .}}"]
-    assert len(fake.calls) == 1 and info.multi_platform is False  # 单平台镜像：顶层字段有值，不再问平台视图
+    assert len(fake.calls) == 1  # 单平台镜像：顶层字段有值，不再问平台视图
 
 
-_INDEX_TOP = dict(Os="", Architecture="", RepoDigests=["alpine@sha256:" + "e" * 64],
+@pytest.mark.parametrize("config", [{}, {"Config": None}, {"Config": {"Labels": None}}])
+def test_inspect_without_labels_gives_empty_labels(tmp_path, monkeypatch, config):
+    fake = _Fake(tmp_path, monkeypatch, _inspect_spec(Os="linux", Architecture="amd64", **config))
+    assert fake.engine.inspect("acme:login").labels == {}
+
+
+_INDEX_TOP = dict(Os="", Architecture="", RepoDigests=["alpine@sha256:" + "e" * 64], Config={"Labels": {"top": "1"}},
                   Descriptor={"mediaType": "application/vnd.oci.image.index.v1+json", "digest": "sha256:" + "e" * 64})
 _PLATFORM_ARGV = ["image", "inspect", "alpine:3.20", "--format", "{{json .}}", "--platform", "linux/amd64"]
 
 
 def test_inspect_multi_platform_index_with_amd64_content_matches(tmp_path, monkeypatch):
-    """containerd 镜像存储下的多平台索引（顶层 Os / Architecture 空串）：问目标平台视图，本机有 linux/amd64 的内容 → 匹配；
-    RepoDigests 取顶层那次（索引 digest，推送后 ECS 从索引选 amd64，ADR 0038 实测项 7）。"""
+    """containerd 镜像存储下的多平台索引（顶层 Os / Architecture 空串）：问目标平台视图，本机有 linux/amd64 的内容 → 匹配，标注也取自
+    这一视图、不取顶层的（ADR 0038「镜像标注」段「读出」：多平台索引取 linux/amd64 那一份的视图）。"""
     spec = _inspect_spec(**_INDEX_TOP)
-    spec["image inspect --platform"] = {"rc": 0, "stdout": json.dumps(dict(Os="linux", Architecture="amd64", RepoDigests=_INDEX_TOP["RepoDigests"]))}
+    spec["image inspect --platform"] = {"rc": 0, "stdout": json.dumps(dict(Os="linux", Architecture="amd64",
+                                                                          Config={"Labels": LABELS}))}
     fake = _Fake(tmp_path, monkeypatch, spec)
     info = fake.engine.inspect("alpine:3.20")
-    assert info == ImageInfo(exists=True, os="linux", architecture="amd64", repo_digests=tuple(_INDEX_TOP["RepoDigests"]), multi_platform=True)
+    assert info == ImageInfo(exists=True, os="linux", architecture="amd64", labels=LABELS, multi_platform=True)
     assert info.matches_target_platform()
     assert [c["argv"] for c in fake.calls] == [["image", "inspect", "alpine:3.20", "--format", "{{json .}}"], _PLATFORM_ARGV]
 
@@ -155,7 +180,7 @@ def test_inspect_multi_platform_index_without_amd64_content_is_rejected_not_an_e
     fake = _Fake(tmp_path, monkeypatch, spec)
     info = fake.engine.inspect("alpine:3.20")
     assert info.exists and info.multi_platform and (info.os, info.architecture) == (None, None)
-    assert not info.matches_target_platform() and info.platform == "?/?"
+    assert not info.matches_target_platform() and info.platform == "?/?" and info.labels == {}
 
 
 def test_inspect_platform_view_other_failure_raises(tmp_path, monkeypatch):
@@ -189,8 +214,13 @@ def test_login_password_goes_through_stdin_never_argv(tmp_path, monkeypatch):
     assert call["stdin"] == "s3cr3t-token"
 
 
+def _push_stdout(tag: str = "login", digest: str = D1) -> str:
+    return (f"The push refers to repository [{ECR_REPO}]\n5f70bf18a086: Preparing\n5f70bf18a086: Pushed\n"
+            f"{tag}: digest: {digest} size: 1234\n")
+
+
 def test_tag_push_pull_command_shape(tmp_path, monkeypatch):
-    fake = _Fake(tmp_path, monkeypatch)
+    fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": _push_stdout()}})
     fake.engine.tag("acme:login", f"{ECR_REPO}:login")
     fake.engine.push(f"{ECR_REPO}:login")
     fake.engine.pull("ghcr.io/zhiyanliu/gherkai-worker-novaact:1.4.0", platform="linux/amd64")
@@ -201,10 +231,67 @@ def test_tag_push_pull_command_shape(tmp_path, monkeypatch):
     ]
 
 
-def test_push_failure_raises_container_error(tmp_path, monkeypatch):
-    fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 1}})
-    with pytest.raises(ContainerError, match="失败"):
+def test_tag_of_a_missing_local_image_raises_its_own_error(tmp_path, monkeypatch):
+    """本机没有源引用：真 docker 以退出码 1 结束、标准错误是「Error response from daemon: No such image: <引用>」（overlay2 与 containerd
+    两种镜像存储下相同）→ `LocalImageNotFound`，调用方据此给「本地找不到镜像」的说明。"""
+    fake = _Fake(tmp_path, monkeypatch, {"tag": {"rc": 1, "stderr": "Error response from daemon: No such image: acme:nope\n"}})
+    with pytest.raises(LocalImageNotFound) as exc:
+        fake.engine.tag("acme:nope", f"{ECR_REPO}:login")
+    assert "acme:nope" in str(exc.value)
+
+
+def test_tag_other_failure_is_a_plain_container_error(tmp_path, monkeypatch):
+    fake = _Fake(tmp_path, monkeypatch, {"tag": {"rc": 1, "stderr": "Cannot connect to the Docker daemon"}})
+    with pytest.raises(ContainerError, match="daemon") as exc:
+        fake.engine.tag("acme:login", f"{ECR_REPO}:login")
+    assert not isinstance(exc.value, LocalImageNotFound)
+
+
+def test_push_returns_the_digest_of_the_result_line_and_still_shows_the_output(tmp_path, monkeypatch, capsys):
+    """push 捕获推送输出取摘要，同时照样逐行显示给使用者（标准输出与标准错误都转出去）。"""
+    fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": _push_stdout(digest=D2), "stderr": "a warning\n"}})
+    assert fake.engine.push(f"{ECR_REPO}:login") == D2
+    shown = capsys.readouterr()
+    assert shown.out == _push_stdout(digest=D2) and shown.err == "a warning\n"
+
+
+@pytest.mark.parametrize("stdout", [
+    pytest.param("5f70bf18a086: Pushed\n", id="no_result_line"),
+    pytest.param(_push_stdout() + _push_stdout(digest=D2), id="two_result_lines"),
+    pytest.param(_push_stdout(tag="other"), id="another_tag"),
+])
+def test_push_without_exactly_one_result_line_raises(tmp_path, monkeypatch, stdout):
+    """以 0 退出、输出里没有恰好一行这次推送的推送结果 → `PushDigestNotFound`，说明写明没有从推送输出里取到摘要。"""
+    fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": stdout}})
+    with pytest.raises(PushDigestNotFound, match="没有从推送输出里取到这次推上去的镜像的摘要"):
         fake.engine.push(f"{ECR_REPO}:login")
+
+
+def test_push_failure_raises_container_error_with_the_engines_words(tmp_path, monkeypatch):
+    fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 1, "stderr": "denied: not authorized to perform ecr:InitiateLayerUpload\n"}})
+    with pytest.raises(ContainerError, match="退出码 1.*denied: not authorized") as exc:
+        fake.engine.push(f"{ECR_REPO}:login")
+    assert not isinstance(exc.value, PushDigestNotFound)
+
+
+def test_pull_failure_raises_container_error_with_the_engines_words(tmp_path, monkeypatch):
+    """拉取失败的说明带容器引擎的原话（部署同步基础镜像时，说明给出拉的是哪一份与这句原话、不断定原因）。"""
+    fake = _Fake(tmp_path, monkeypatch, {"pull": {"rc": 1, "stderr": "Error response from daemon: manifest unknown\n"}})
+    ref = "ghcr.io/zhiyanliu/gherkai-worker-novaact:1.5.0"
+    with pytest.raises(ContainerError) as exc:
+        fake.engine.pull(ref, platform="linux/amd64")
+    assert str(exc.value) == (f"`{fake.engine.binary} pull --platform linux/amd64 {ref}` 失败（退出码 1）："
+                              f"Error response from daemon: manifest unknown")
+
+
+def test_pull_shows_both_output_streams_to_the_user(tmp_path, monkeypatch, capfd):
+    """拉取成功时容器引擎的两条输出都显示给使用者：标准输出直通终端，标准错误逐行转出（同时留下，失败时作说明里的原话）。"""
+    fake = _Fake(tmp_path, monkeypatch, {"pull": {"rc": 0, "stdout": "1.5.0: Pulling from zhiyanliu/gherkai-worker-novaact\n",
+                                                  "stderr": "a warning from the engine\n"}})
+    fake.engine.pull("ghcr.io/zhiyanliu/gherkai-worker-novaact:1.5.0", platform="linux/amd64")
+    shown = capfd.readouterr()
+    assert shown.out == "1.5.0: Pulling from zhiyanliu/gherkai-worker-novaact\n"
+    assert shown.err == "a warning from the engine\n"
 
 
 def test_probe_reports_missing_binary_without_raising():
@@ -221,24 +308,15 @@ def _docker_ok() -> bool:
                           capture_output=True).returncode == 0
 
 
-def _containerd_image_store() -> bool:
-    """引擎用的是不是 containerd 镜像存储（`docker info` 的 DriverStatus 带 `io.containerd.snapshotter`）；否则是 overlay2 等旧存储。"""
-    out = subprocess.run(["docker", "info", "--format", "{{json .DriverStatus}}"], capture_output=True, text=True)
-    assert out.returncode == 0, f"`docker info` 失败：{out.stderr.strip()[-600:]}"
-    return "io.containerd.snapshotter" in out.stdout
-
-
-def _repo_of(entry: str) -> str:
-    """`<repo>@sha256:<hex>` 的 repo 段。"""
-    return entry.partition("@")[0]
-
-
 real_docker = pytest.mark.skipif(not _docker_ok(), reason="需要可用的 docker daemon（真引擎事实，非纯逻辑）")
 
 # 现构建测试镜像的基础镜像。必须与 arm64 那条用例的 `alpine:3.20` 不同：containerd 镜像存储下同一引用是一个多平台索引，
 # 拉过的各平台内容都留在本机，amd64 主机上这里一旦拉了 3.20 的 linux/amd64 内容，那条用例的「本机没有 linux/amd64 的内容」
 # 前提就不成立、顶层视图直接给出 linux/amd64（ADR 0038 实测项 7）。
-_NEVER_PUSHED_BASE = "alpine:3.21"
+_LABELLED_BASE = "alpine:3.21"
+# 现构建的测试镜像带的两个镜像标注（键名与基础镜像的相同，取值是这条用例自己的）
+_TEST_LABELS = {"gherkai.worker-protocol-version": "7",
+                "gherkai.worker-capabilities": '{"engine": "novaact", "targets": [{"device": "desktop", "ui_kinds": ["web"]}]}'}
 
 
 def _has_local_content(ref: str, platform: str) -> bool:
@@ -247,19 +325,20 @@ def _has_local_content(ref: str, platform: str) -> bool:
 
 
 @pytest.fixture(scope="module")
-def never_pushed_image():
-    """现构建一个只属于本次测试、从未推送过的极小 linux/amd64 镜像，返回 (repo, ref)，用完删除。
+def labelled_image():
+    """现构建一个只属于本次测试的极小 linux/amd64 镜像，带 `_TEST_LABELS` 两个标注与一条唯一 LABEL，返回 (repo, ref)，用完删除。
 
-    以 `_NEVER_PUSHED_BASE` 为基础加一条唯一 LABEL，名字带随机后缀。不借用本机已有的 worker 镜像：在做过 push-worker 的机器上，
-    它已带着 ECR 的 repo digest，「从未推送」的前提不成立。基础镜像先由 `docker pull` 拉到本机（与 arm64 那条用例同样经 daemon 拉取），
-    构建时就不必再由构建器自己访问 registry。
+    以 `_LABELLED_BASE` 为基础，名字带随机后缀。基础镜像先由 `docker pull` 拉到本机（与 arm64 那条用例同样经 daemon 拉取），构建时
+    就不必再由构建器自己访问 registry。arm 主机上开着 containerd 镜像存储时，按 linux/amd64 构建出的本地引用顶层视图为空、标注要经
+    目标平台的视图读（ADR 0038 实测项 7、12）。
     """
     nonce = uuid.uuid4().hex[:12]
-    repo = f"gherkai-test-never-pushed-{nonce}"
+    repo = f"gherkai-test-labelled-{nonce}"
     ref = f"{repo}:dev"
-    assert subprocess.run(["docker", "pull", "--platform", TARGET_PLATFORM, _NEVER_PUSHED_BASE],
-                          capture_output=True).returncode == 0, f"拉 {TARGET_PLATFORM} 的 {_NEVER_PUSHED_BASE} 失败（需要网络）"
-    dockerfile = f"FROM {_NEVER_PUSHED_BASE}\nLABEL gherkai.test.nonce={nonce}\n"
+    assert subprocess.run(["docker", "pull", "--platform", TARGET_PLATFORM, _LABELLED_BASE],
+                          capture_output=True).returncode == 0, f"拉 {TARGET_PLATFORM} 的 {_LABELLED_BASE} 失败（需要网络）"
+    labels = "".join(f"LABEL {k}={json.dumps(v)}\n" for k, v in _TEST_LABELS.items())
+    dockerfile = f"FROM {_LABELLED_BASE}\n{labels}LABEL gherkai.test.nonce={nonce}\n"
     built = subprocess.run(["docker", "build", "--platform", TARGET_PLATFORM, "-t", ref, "-"],
                            input=dockerfile, capture_output=True, text=True)
     assert built.returncode == 0, f"构建测试镜像失败：{(built.stderr or built.stdout).strip()[-600:]}"
@@ -270,19 +349,29 @@ def never_pushed_image():
 
 
 @real_docker
-def test_real_never_pushed_image_repo_digests_follow_the_image_store(never_pushed_image):
-    """从未推送的镜像在两种镜像存储下的 `RepoDigests` 形态（ADR 0038 步 2、实测项 6）。
+def test_real_labels_are_read_from_the_tagged_target_ref(labelled_image):
+    """把本地引用 `tag` 成 ECR 目标引用、没有推送，对目标引用 `inspect`：读到的两个标注与构建时写入的逐字相同、平台是 linux/amd64
+    （ADR 0038「push-worker 流程」步 2、「镜像标注」段「读出」）。containerd 镜像存储下若顶层视图为空，标注经目标平台的视图读出；
+    两种存储下读到的相同。mock 一份 inspect 输出证明不了引擎真的这样给出标注，只有真引擎给出的才算数。"""
+    _repo, ref = labelled_image
+    engine = resolve_container_engine()
+    target = f"{ECR_REPO}:test-only-labelled-{uuid.uuid4().hex[:12]}"
+    engine.tag(ref, target)
+    try:
+        info = engine.inspect(target)
+        assert info.exists and info.matches_target_platform(), info
+        assert {k: info.labels.get(k) for k in _TEST_LABELS} == _TEST_LABELS, info.labels
+    finally:
+        subprocess.run(["docker", "image", "rm", target], capture_output=True)
 
-    overlay2 等旧存储：为空。containerd 镜像存储：构建后即有本地名的一条，没有任何 registry 的条目。两种形态都说明推送前
-    读到的东西当不了 registry digest，push-worker 只在推送成功之后取 digest。mock 一个列表证明不了它，只有真引擎给出的才算数。
-    """
-    repo, ref = never_pushed_image
-    info = resolve_container_engine().inspect(ref)
-    assert info.exists and info.matches_target_platform(), info
-    if _containerd_image_store():
-        assert [_repo_of(d) for d in info.repo_digests] == [repo], info.repo_digests
-    else:
-        assert info.repo_digests == (), f"overlay2 等旧存储下从未推送的镜像不该有 repo digest：{info.repo_digests}"
+
+@real_docker
+def test_real_tag_of_a_missing_local_image_raises_local_image_not_found():
+    """本机没有源引用时 `docker tag` 以退出码 1 结束、报 `No such image`：`tag` 抛 `LocalImageNotFound`（push-worker 据此说本地找不到
+    镜像）。overlay2 与 containerd 两种镜像存储下相同（Docker 29 上实测）。"""
+    missing = f"gherkai-test-missing-{uuid.uuid4().hex[:12]}:dev"
+    with pytest.raises(LocalImageNotFound):
+        resolve_container_engine().tag(missing, f"{ECR_REPO}:test-only-missing")
 
 
 @real_docker
@@ -298,7 +387,7 @@ def test_real_arm64_image_is_rejected_by_the_platform_gate():
                           capture_output=True).returncode == 0, "拉 arm64 alpine 失败（需要网络）"
     if _has_local_content("alpine:3.20", TARGET_PLATFORM):
         # containerd 镜像存储按内容寻址：本机别的镜像引用着 alpine:3.20 的 linux/amd64 内容时，它一直在本机，这条用例的
-        # 「本机没有 linux/amd64 的内容」前提不成立（不强行删除：那会连带删掉别的镜像的内容）
+        # 「本机没有 linux/amd64 的内容」前提就不成立（不强行删除：那会连带删掉别的镜像的内容）
         pytest.skip("本机的镜像存储里已有 alpine:3.20 的 linux/amd64 内容，「只拉了 arm64」的前提不成立")
     info = engine.inspect("alpine:3.20")
     assert info.exists and not info.matches_target_platform(), info
@@ -306,29 +395,3 @@ def test_real_arm64_image_is_rejected_by_the_platform_gate():
         assert (info.os, info.architecture) == (None, None), info  # 索引形态：目标平台没有内容
     else:
         assert info.architecture == "arm64", info  # 单平台形态：就是 arm64
-
-
-@real_docker
-def test_real_tag_to_ecr_ref_without_push_per_image_store(never_pushed_image):
-    """`docker tag` 到 ECR ref、没有推送时，两种镜像存储下的形态（ADR 0038 步 4、实测项 6）。
-
-    overlay2 等旧存储：仍没有该 repo 的条目，`digest_for_repo` 给 None。containerd 镜像存储：`tag` 之后就多出该 repo 的一条，
-    digest 与本地名那条相同——`digest_for_repo` 对这个从未推送过的 repo 也挑得出值，可见本地有这一条不等于推送过。
-    所以 push-worker 在 `push` 成功返回之后才取 digest、按本仓库挑。
-    """
-    repo, ref = never_pushed_image
-    engine = resolve_container_engine()
-    target = f"{ECR_REPO}:test-only-never-pushed-{uuid.uuid4().hex[:12]}"
-    engine.tag(ref, target)
-    try:
-        info = engine.inspect(target)
-        assert info.exists and info.matches_target_platform(), info
-        if _containerd_image_store():
-            assert sorted(_repo_of(d) for d in info.repo_digests) == sorted([repo, ECR_REPO]), info.repo_digests
-            local = digest_for_repo(info.repo_digests, repo)
-            assert local and digest_for_repo(info.repo_digests, ECR_REPO) == local, info.repo_digests
-        else:
-            assert info.repo_digests == (), info.repo_digests
-            assert digest_for_repo(info.repo_digests, ECR_REPO) is None
-    finally:
-        subprocess.run(["docker", "image", "rm", target], capture_output=True)

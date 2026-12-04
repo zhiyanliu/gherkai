@@ -25,7 +25,6 @@ from moto import mock_aws
 from gherkai_cli import __main__ as m
 from gherkai_deploy_aws import names, workers
 from gherkai_deploy_aws.cli import Provider
-from gherkai_deploy_aws.container import ContainerError
 from gherkai_runtime import compose
 from gherkai_runtime import data_versions as dv
 
@@ -167,8 +166,11 @@ def test_skipped_base_sync_gives_a_base_push_command_on_the_same_backend(monkeyp
     值（两组不同的填值各解析一次，命令里写死的引擎分得出来），推到这次部署的那一套后端。"""
     args, target = _producing(monkeypatch, f"gherkai deploy --vpc default {locator}", env)
     lines: list[str] = []
-    assert workers.sync_base(target=target, engines=names.ENGINES, version="1.5.0.dev1", container=None, aws=None,
-                             clock=None, out=lines.append) == []
+    # 部署四步开头读到的数据版本与本次相同时的那一次比较（跳过同步时用不到它）
+    compared = dv.compare_data_versions(dv.BackendDataVersions(prefix=target.prefix, region=target.region, found=True,
+                                                               values=dv.local_data_versions()))
+    assert workers.sync_base(target=target, engines=names.ENGINES, version="1.5.0.dev1", compared=compared,
+                             container=None, aws=None, clock=None, out=lines.append) == []
     command = re.search(r"本地 build 一份镜像后 `(gherkai deploy [^`]*)`", "\n".join(lines)).group(1)
     for image, engine in ((IMAGE, "novaact"), ("acme-midscene:base", "midscene")):
         ns = _parse(_fill(command, **{"<镜像>": image, "<e>": engine}))
@@ -193,21 +195,19 @@ def test_delete_worker_placeholder_gives_a_list_workers_command_on_the_same_back
 # ---- 只点名部署命令的各句：补全占位与省略号之后同样落在这一套后端 ----
 
 class _NoContainerYet:
-    """容器引擎替身：探活报不可用，或拉取基础镜像失败。"""
+    """容器引擎替身：探活报不可用。"""
 
-    def __init__(self, *, probe=None, pull_error=None):
-        self._probe, self._pull_error = probe, pull_error
+    def __init__(self, *, probe):
+        self._probe = probe
 
     def probe(self):
         return self._probe
 
-    def pull(self, ref, *, platform=None):
-        raise ContainerError(self._pull_error)
-
 
 def _deploy_side_sentences(target) -> list[str]:
     """部署命令一侧只点名 `gherkai deploy` 的各句（真实输出）：模板参数缺失、模板里没有本引擎的 container（注册与取仓库地址两处）、
-    四步未完成的收尾句、容器引擎不可用、拉不到基础镜像、list-workers 表头与没有任何 variant 的那一行。"""
+    四步未完成的收尾句、容器引擎不可用、list-workers 表头与没有任何 variant 的那一行。拉不到基础镜像的那一句只给出拉的是哪一份与
+    容器引擎的原话、不点名部署命令（ADR 0038「四步的失败语义」），不在其中。"""
     sentences: list[str] = []
     with mock_aws():
         aws = workers.Aws(ssm=boto3.client("ssm", region_name=OTHER_REGION), ecs=boto3.client("ecs", region_name=OTHER_REGION),
@@ -231,10 +231,6 @@ def _deploy_side_sentences(target) -> list[str]:
         lines: list[str] = []
         assert workers.run_deploy_steps(target=target, version="1.5.0", container=_NoContainerYet(probe="docker 不可用"),
                                         aws=aws, out=lines.append) == workers.EXIT_FAILED
-        with pytest.raises(workers.WorkerCommandError) as pull:
-            workers.sync_base(target=target, engines=("novaact",), version="1.5.0",
-                              container=_NoContainerYet(pull_error="manifest unknown"), aws=aws, clock=None, out=lines.append)
-        sentences.append(str(pull.value))
         assert workers.list_workers(target=target, cli_version="1.5.0", aws=aws, out=lines.append) == workers.EXIT_OK
         sentences += lines
     return sentences
@@ -250,8 +246,8 @@ def test_deploy_side_sentences_name_deploy_commands_on_the_same_backend(monkeypa
     text = "\n".join(_deploy_side_sentences(target)).replace("由 stack 随 `gherkai deploy` 的 cdk 事务写入", "")
     commands = re.findall(r"`(gherkai deploy[^`]*)`", text) + re.findall(r"运行一次 (gherkai deploy [^）]*)）", text)
     parsed = [(command, _parse(_fill(command))) for command in commands]
-    # 模板参数缺失、注册、取仓库地址、收尾句、容器引擎、拉取各一条真部署，list-workers 两个引擎下各有一条真部署与一条推送，表头一条真部署
-    assert sorted(_action(ns) for _, ns in parsed) == ["deploy"] * 9 + ["push-worker"] * 2, text
+    # 模板参数缺失、注册、取仓库地址、收尾句、容器引擎各一条真部署，list-workers 两个引擎下各有一条真部署与一条推送，表头一条真部署
+    assert sorted(_action(ns) for _, ns in parsed) == ["deploy"] * 8 + ["push-worker"] * 2, text
     for command, ns in parsed:
         assert ns.command == "deploy", command
         if _action(ns) == "deploy":

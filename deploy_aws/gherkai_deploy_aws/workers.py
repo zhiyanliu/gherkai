@@ -13,7 +13,8 @@ variant 不会把运行中的 run 换掉镜像。
 
 ## 正确性支点（改这个文件前先读）
 
-- **digest 只在推送后取，且要按仓库挑**：见 `container` 模块头两条事实。
+- **digest 只取自推送输出，标注从打好 tag 的目标引用读**：见 `container` 模块头两条事实；推送之前依次核存在、架构、两个镜像标注与
+  记录大小，都在推送与任何 ECS 调用之前（`_push_one`）。
 - **幂等靠每步先查再做**：`RegisterTaskDefinition` 不幂等，故以（模板 ARN、digest）二元组查重，且只在映射所指的
   revision 仍为 ACTIVE 时跳过注册；SSM 写是覆盖语义；ECR push 同 digest 天然无操作。中断在注册与写映射之间时，
   重新执行会再注册一个，不从 family 里复用未被映射的 revision（ADR 0038 被拒方案「孤儿复用」），上次注册的那个
@@ -38,14 +39,16 @@ from __future__ import annotations
 import base64
 from gherkai_runtime.textui import render_table  # 表格渲染单点（ADR 0047）
 import json
+import re
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from gherkai_runtime import data_versions
 
 from gherkai_deploy_aws import names
-from gherkai_deploy_aws.container import ContainerError, digest_for_repo
+from gherkai_deploy_aws.container import ContainerError, LocalImageNotFound, PushDigestNotFound
 
 EXIT_OK = 0
 EXIT_FAILED = 1        # cdk 成功、四步失败（账户已被改动，见模块头「退出码」）
@@ -161,7 +164,9 @@ def _put_ssm(ssm, path: str, value: str) -> None:
 
 @dataclass(frozen=True)
 class ImageMapping:
-    """一条对应关系记录 `worker-variant/<engine>/<variant>`（JSON 四键 + 从参数路径反推的 engine/variant）。
+    """一条读得懂的对应关系记录 `worker-variant/<engine>/<variant>`：字段取自 runtime 一处的解析（`compose.parse_worker_variant_record`，
+    读得懂的判据只在那里），加上从参数路径反推的 engine 与 variant。`data` 是读到的整个 JSON 对象（含不认识的键），重派生在它上面
+    改写（`_rederived_record`）；`pushed_at` 不是字符串时为空串（只用于列出）。
 
     `engine` 是记录的身份位（从参数路径反推）；当前调用方都已自带 engine（`engine_mappings` 用它做过滤后才构造），
     故该字段暂无读点、**有意保留**。
@@ -169,52 +174,70 @@ class ImageMapping:
 
     engine: str
     variant: str
-    template_arn: str
+    template_arn: object
     revision_arn: str
     digest: str
     pushed_at: str
+    worker_protocol_version: int
+    capabilities: Mapping
+    data: Mapping
 
 
 def _mapping_path(prefix: str, engine: str, variant: str) -> str:
     return names.ssm_path(prefix, names.worker_variant_key(engine, variant))
 
 
-def _record_json(*, template_arn: str, revision_arn: str, digest: str, pushed_at: str) -> str:
-    """映射记录的 JSON——**四个键名是跨组件契约**（提交侧 preflight 的 variant 解析读它，ADR 0038）。"""
-    return json.dumps({"template_arn": template_arn, "revision_arn": revision_arn,
-                       "digest": digest, "pushed_at": pushed_at}, ensure_ascii=False)
+def _record_json(record: Mapping) -> str:
+    """对应关系记录写进 SSM 的字符串。写出与推送之前的大小核对（`_record_size_problem`）都经这里：两处用同一个序列化，算出的字符数
+    就是将要写出的。"""
+    return json.dumps(record, ensure_ascii=False)
 
 
-def _parse_mapping(engine: str, variant: str, raw: str) -> ImageMapping | None:
-    """JSON → `ImageMapping`；读不懂/缺键 → None（**不抛**：一条坏参数不该让 list-workers 或清理 pass 全瘫）。
+def _ssm_chars(value: str) -> int:
+    """SSM 给参数值计的字符数：按 UTF-16 的码元计，基本多文种平面之外的一个字符计两个（ADR 0038「push-worker 流程」步 2 的实测）。"""
+    return len(value.encode("utf-16-le")) // 2
 
-    参数路径末段不是合法的 variant 名（不是推送写下的，如手工建的参数）同样读不懂：列出方与推送方经同一处校验
-    （`names.validate_variant`），列不出、也不改写它。`revision_arn` 与 `digest` 缺失、为空或不是字符串（数组、对象、数字、
-    布尔、null）都是读不懂：前者要进 ECS 请求，后者拼进镜像引用与血缘 tag；判据与提交时读记录同一条
-    （`compose._read_worker_variant_record`）。`template_arn` 只与当前模板比较、不进任何请求，缺失或为空才算读不懂：别的值
-    与当前模板不相等，重派生与推送照常按当前模板重新注册并改写记录。列出与重派生跳过读不懂的记录，推送按映射缺失处理。"""
+
+def _pushed_record(*, template_arn: str, revision_arn: str, digest: str, pushed_at: str, worker_protocol_version: int,
+                   capabilities: Mapping) -> dict:
+    """推送写出的整条记录，六个键（ADR 0038「push-worker 流程」步 7）：`worker_protocol_version` 与 `capabilities` 取自推送之前从目标
+    引用读出的两个镜像标注，`capabilities` 是能力标注里那个对象的原样。推送换了镜像是整条换新，不带原记录里的任何键。"""
+    return {"template_arn": template_arn, "revision_arn": revision_arn, "digest": digest, "pushed_at": pushed_at,
+            "worker_protocol_version": worker_protocol_version, "capabilities": capabilities}
+
+
+def _rederived_record(mapping: ImageMapping, *, template_arn: str, revision_arn: str) -> dict:
+    """重派生改写的记录：在读到的原记录上只换 `template_arn` 与 `revision_arn`，`pushed_at`、`worker_protocol_version`、`capabilities`
+    与不认识的键照原样保留（ADR 0038「gherkai deploy 的 worker 镜像四步」第 4 步：镜像一个字节不动，标注也不变）。"""
+    return {**mapping.data, "template_arn": template_arn, "revision_arn": revision_arn}
+
+
+def _parse_mapping(prefix: str, engine: str, variant: str, raw: str) -> ImageMapping | None:
+    """参数的原值 → `ImageMapping`；读不懂 → None（**不抛**：一条坏参数不该让 list-workers 或清理 pass 全瘫）。
+
+    读得懂的判据在 `compose.parse_worker_variant_record`（与提交时读记录同一处）。参数路径末段不是合法的 variant 名（不是推送写下的，
+    如手工建的参数）同样读不懂：列出方与推送方经同一处校验（`names.validate_variant`），列不出、也不改写它。列出与重派生跳过读不懂
+    的记录，推送按映射缺失处理、整条换新。"""
+    from gherkai_runtime import compose
+
     try:
         names.validate_variant(variant)
-        data = json.loads(raw)
     except ValueError:
         return None
-    if not isinstance(data, dict):
-        return None
-    if not data.get("template_arn"):
-        return None
-    if not all(isinstance(data.get(k), str) and data[k] for k in ("revision_arn", "digest")):
+    record = compose.parse_worker_variant_record(raw, prefix=prefix, engine=engine)
+    if record is None:
         return None
     return ImageMapping(
-        engine=engine, variant=variant,
-        template_arn=data["template_arn"], revision_arn=data["revision_arn"],
-        digest=data["digest"], pushed_at=str(data.get("pushed_at") or ""),
+        engine=engine, variant=variant, template_arn=record.template_arn, revision_arn=record.revision_arn,
+        digest=record.digest, pushed_at=record.pushed_at or "", worker_protocol_version=record.worker_protocol_version,
+        capabilities=record.capabilities, data=record.data,
     )
 
 
 def read_mapping(ssm, *, prefix: str, engine: str, variant: str) -> ImageMapping | None:
     """点读一条对应关系记录（缺失或读不懂 → None）。"""
     raw = _read_ssm(ssm, _mapping_path(prefix, engine, variant))
-    return _parse_mapping(engine, variant, raw) if raw else None
+    return _parse_mapping(prefix, engine, variant, raw) if raw is not None else None
 
 
 def _iter_variant_params(ssm, prefix: str):
@@ -240,7 +263,7 @@ def _iter_variant_params(ssm, prefix: str):
             return
 
 
-def engine_mappings(params, *, engine: str) -> list[ImageMapping]:
+def engine_mappings(params, *, prefix: str, engine: str) -> list[ImageMapping]:
     """某引擎的全部对应关系记录（按 variant 名排序；读不懂的按 `_parse_mapping` 的口径丢掉、不抛）。
 
     **接收一次枚举好的 `(键, value)` 序列**（`list(_iter_variant_params(ssm, prefix))`）、自己不枚举：枚举与
@@ -254,7 +277,7 @@ def engine_mappings(params, *, engine: str) -> list[ImageMapping]:
         eng, _, variant = key.partition("/")
         if eng != engine:
             continue
-        mapping = _parse_mapping(eng, variant, raw)
+        mapping = _parse_mapping(prefix, eng, variant, raw)
         if mapping is not None:
             out.append(mapping)
     return sorted(out, key=lambda m: m.variant)
@@ -788,10 +811,19 @@ class PushOutcome:
     revision_arn: str
 
 
-def _ecr_login(aws: Aws, container) -> str:
-    """ECR 登录（ADR 0038 步 3）→ **registry host**。
+@dataclass(frozen=True)
+class _EcrCredentials:
+    """`ecr:GetAuthorizationToken` 一次取得的仓库地址与登录凭据（ADR 0038「push-worker 流程」步 2 取地址、步 3 用同一次的结果登录）。"""
 
-    令牌是 base64 的 `user:password`（ECR 恒 `AWS:<token>`，12 小时有效、重新运行即重登、幂等）。
+    registry: str
+    username: str
+    password: str
+
+
+def _ecr_credentials(aws: Aws) -> _EcrCredentials:
+    """取 ECR 的仓库地址与登录凭据（只读、不改动账户）。
+
+    令牌是 base64 的 `user:password`（ECR 恒 `AWS:<token>`，12 小时有效、重新运行即重取、幂等）。
     registry host 取 `proxyEndpoint`——**不用 STS 拼 `<account>.dkr.ecr.<region>`**：授权响应里已经带着权威值，
     少一个 API、少一个「account/region 从哪来」的分叉。
     """
@@ -805,8 +837,7 @@ def _ecr_login(aws: Aws, container) -> str:
         raise WorkerCommandError(f"ECR 授权令牌解不开（base64）：{exc}") from exc
     user, _, password = decoded.partition(":")
     registry = data["proxyEndpoint"].removeprefix("https://").removeprefix("http://").rstrip("/")
-    container.login(registry, user, password)
-    return registry
+    return _EcrCredentials(registry=registry, username=user, password=password)
 
 
 def _tag_digest(ecr, repo: str, tag: str) -> str | None:
@@ -857,12 +888,113 @@ def _template_arn(aws: Aws, *, target, engine: str) -> str:
     return arn
 
 
+# 推送之前核对记录大小时，这时还没有的三个值按各自形态的最大长度计（ADR 0038「push-worker 流程」步 2）：digest 是 `sha256:` 加 64 位
+# 十六进制；revision ARN 是模板 ARN 换上最长的 revision 编号（ECS 的 revision 编号是 32 位有符号整数）；推送时刻是带时区、到微秒的
+# ISO 串（`_utc_now().isoformat()` 的形态）。
+_LONGEST_DIGEST = "sha256:" + "f" * 64
+_LONGEST_REVISION_NUMBER = str(2 ** 31 - 1)
+_LONGEST_PUSHED_AT = datetime.max.replace(tzinfo=timezone.utc).isoformat()
+# SSM 标准参数的值至多这么多个字符，不按字节数计；字符数的计法见 `_ssm_chars`（ADR 0038「push-worker 流程」步 2 的实测）
+SSM_STANDARD_VALUE_MAX_CHARS = 4096
+# 说明里引用标注原值时至多带这么多个字节，截在字符边界
+_LABEL_EXCERPT_BYTES = 200
+_DECIMAL_POSITIVE = re.compile(r"[1-9][0-9]*")
+
+
+def _local_image_missing(image: str) -> str:
+    return (f"本地找不到镜像 {image!r}：push-worker 只推已经构建好的镜像，不替你 build。\n"
+            f"定制镜像的 Dockerfile 模板见 https://github.com/zhiyanliu/gherkai/blob/HEAD/docs/user-guide/cloud-backend.md 。")
+
+
+def _label_excerpt(value: str) -> str:
+    return repr(value.encode("utf-8")[:_LABEL_EXCERPT_BYTES].decode("utf-8", errors="ignore"))
+
+
+def _image_labels(image: str, labels: Mapping[str, str], *, engine: str, cli_release: str | None,
+                  compared: "data_versions.DataVersionsComparison") -> tuple[int, dict]:
+    """从目标引用读到的标注里取出镜像的 worker 协议版本与能力对象，按 ADR 0038「镜像标注」段「读出」一段的次序校验，任一项不合即抛
+    `WorkerCommandError`（说明只陈述事实，结尾是「没有推送这个镜像」）。
+
+    协议版本标注的三项排在能力标注各项之前：协议版本标注的名字跨版本不变，能力标注的名字不在约定之内，协议版本不同的一方可能读不到
+    能力标注，那时报的应是协议版本不同。能力对象的取值经与本机读能力自述同一处的契约校验（`compose.capability_violations`），说明在
+    这里按推送的情形拼：缺必有键在前，其次是引擎与推送给的不同（ADR 写定的那一句，不是数据版本不合、不加固定话），再次是已知键的取值。
+    `image` 是使用者给的本地引用（部署同步时是拉下来的基础镜像），说明里引用它；`engine` 是推送给的引擎（部署同步时是所同步的引擎）；
+    `compared` 是这条命令开头那一次数据版本比较，命令行工具与后端两侧的协议版本都取自它。"""
+    from gherkai_core.data_versions import gherkai_release
+    from gherkai_runtime import compose
+
+    protocol_key, caps_key = names.IMAGE_LABEL_WORKER_PROTOCOL_VERSION, names.IMAGE_LABEL_WORKER_CAPABILITIES
+    raw_version = labels.get(protocol_key)
+    if raw_version is None:
+        raise WorkerCommandError(
+            f"镜像 {image} 的元数据里没有 worker 协议版本标注（{protocol_key}），读不出镜像的 worker 协议版本。gherkai 发布的"
+            f"基础镜像带这个标注，以它为 FROM 构建的镜像会继承。没有推送这个镜像。")
+    if _DECIMAL_POSITIVE.fullmatch(raw_version) is None:
+        raise WorkerCommandError(
+            f"镜像 {image} 的 worker 协议版本标注（{protocol_key}）是 {_label_excerpt(raw_version)}，不是十进制正整数，读不出镜像的"
+            f" worker 协议版本。没有推送这个镜像。")
+    image_version = int(raw_version)
+    local = compared.local[names.WORKER_PROTOCOL_FIELD]
+    if image_version != local:
+        raise WorkerCommandError(data_versions.push_image_mismatch_message(
+            image=image, image_version=image_version, cli_version=cli_release, local=local,
+            backend=compared.backend.values[names.WORKER_PROTOCOL_FIELD]))
+    raw_caps = labels.get(caps_key)
+    if raw_caps is None:
+        raise WorkerCommandError(
+            f"镜像 {image} 的元数据里没有能力标注（{caps_key}），读不出镜像的能力。gherkai 发布的基础镜像带这个标注，以它为 FROM"
+            f" 构建的镜像会继承。没有推送这个镜像。")
+    try:
+        caps = json.loads(raw_caps)
+    except (ValueError, RecursionError):
+        caps = None
+    if not isinstance(caps, dict):
+        raise WorkerCommandError(f"镜像 {image} 的能力标注（{caps_key}）不是 JSON 对象。没有推送这个镜像。")
+    violations = compose.capability_violations(caps, engine=engine)
+    missing = [v for v in violations if v.rule is compose.CapabilityRule.MISSING]
+    wrong_engine = [v for v in violations if v.rule is compose.CapabilityRule.WRONG_ENGINE]
+    if wrong_engine and not missing:
+        found = wrong_engine[0].found
+        shown = found if isinstance(found, str) else json.dumps(found, ensure_ascii=False)
+        raise WorkerCommandError(f"镜像 {image} 的能力标注写的引擎是 {shown}，这次推送给的是 {engine}。没有推送这个镜像。")
+    if violations:
+        listed = missing or violations
+        raise WorkerCommandError(
+            f"镜像 {image} 的能力标注（{caps_key}）不合本机 {gherkai_release(cli_release, '的')} worker 协议版本 {local} 的约定："
+            + "；".join(v.describe() for v in listed) + "。没有推送这个镜像。")
+    return image_version, caps
+
+
+def _record_size_problem(image: str, *, path: str, template_arn: str, worker_protocol_version: int,
+                         capabilities: Mapping) -> str | None:
+    """按推送写出的形态（`_pushed_record` 经 `_record_json`）算出对应关系记录的大小，这时还没有的 digest、revision ARN 与推送时刻按
+    各自形态的最大长度计；超过 SSM 标准参数的上限时给一句说明，否则为 None。过大的记录会让写记录那一步在 revision 注册之后才失败
+    （ADR 0038「push-worker 流程」步 2）。"""
+    longest = _pushed_record(
+        template_arn=template_arn, revision_arn=f"{template_arn.rpartition(':')[0]}:{_LONGEST_REVISION_NUMBER}",
+        digest=_LONGEST_DIGEST, pushed_at=_LONGEST_PUSHED_AT, worker_protocol_version=worker_protocol_version,
+        capabilities=capabilities)
+    size = _ssm_chars(_record_json(longest))
+    if size <= SSM_STANDARD_VALUE_MAX_CHARS:
+        return None
+    caps_size = _ssm_chars(_record_json(capabilities))
+    return (f"推送之后要写下的对应关系记录（{path}）至多有 {size} 个字符，超过 SSM 标准参数的上限 {SSM_STANDARD_VALUE_MAX_CHARS}"
+            f" 个字符；其中镜像 {image} 的能力标注（{names.IMAGE_LABEL_WORKER_CAPABILITIES}）里的对象占 {caps_size} 个字符。"
+            f"没有推送这个镜像。")
+
+
 def _push_one(image: str, *, engine: str, variant: str, target, version: str,
-              container, aws: Aws, clock, out) -> PushOutcome:
+              compared: "data_versions.DataVersionsComparison", container, aws: Aws, clock, out) -> PushOutcome:
     """ADR 0038「push-worker 流程」步 2-8 的实现。步 1 的 variant 名校验与开头的数据版本比对在 `push_worker` 开头；deploy 的
     基础镜像同步与重派生共用本函数 / `_register_revision`，开头那一项比对归 deploy 自己（ADR 0037 决策 7「各入口比什么」表
-    push-worker 一行），所以这里不读数据版本参数。下面的 variant 名校验对 push-worker 是重复的一次，基础镜像同步直接进入本函数，
-    tag 也取它的返回值。`target` 是发起推送的命令的 `compose.CloudTarget`。"""
+    push-worker 一行），所以这里不读数据版本参数，`compared` 是调用方开头那一次比较的结果（比镜像的协议版本标注要用两侧的值）。
+    下面的 variant 名校验对 push-worker 是重复的一次，基础镜像同步直接进入本函数，tag 也取它的返回值。`version` 是执行这次推送的
+    gherkai 的发行版本（取不到时为 `names.UNKNOWN_RELEASE_VERSION`），只作血缘 tag 与说明里的事实。`target` 是发起推送的命令的
+    `compose.CloudTarget`。
+
+    步 2 的次序：取仓库地址与登录凭据 → 把本地引用打成目标引用 → 对目标引用 inspect → 存在、架构、两个镜像标注 → 记录大小；这些都在
+    推送与任何 ECS 调用之前，此前的远程调用只有 SSM 点读（数据版本参数在调用方、模板参数在这里）与取地址的那一次。步 3 再读原 digest、
+    用同一份凭据登录，步 4 推送并从推送输出取 digest。"""
     prefix = target.prefix
     try:
         tag = names.validate_variant(variant)  # ECR 里的 tag 即 variant 名
@@ -871,13 +1003,17 @@ def _push_one(image: str, *, engine: str, variant: str, target, version: str,
     repo = names.ecr_repo_name(prefix, engine)
     template_arn = _template_arn(aws, target=target, engine=engine)
 
-    # 步 2：inspect 本地镜像——只取**存在**与**架构**（此时读到的 repo digest 不证明仓库里有这份内容，不取，见 container 模块头）
-    info = container.inspect(image)
+    # 步 2：取地址 → 打成目标引用 → 对目标引用 inspect（读到的就是将要推送的那一份，被拒方案「读本地引用的标注、再按名字打 tag 与推送」）
+    creds = _ecr_credentials(aws)
+    repo_uri = f"{creds.registry}/{repo}"
+    pushed_ref = f"{repo_uri}:{tag}"
+    try:
+        container.tag(image, pushed_ref)
+    except LocalImageNotFound as exc:
+        raise WorkerCommandError(_local_image_missing(image)) from exc
+    info = container.inspect(pushed_ref)
     if not info.exists:
-        raise WorkerCommandError(
-            f"本地找不到镜像 {image!r}：push-worker 只推已经构建好的镜像，不替你 build。\n"
-            f"定制镜像的 Dockerfile 模板见 https://github.com/zhiyanliu/gherkai/blob/HEAD/docs/user-guide/cloud-backend.md 。"
-        )
+        raise WorkerCommandError(_local_image_missing(image))
     if not info.matches_target_platform():
         if info.multi_platform:
             raise WorkerCommandError(
@@ -891,28 +1027,29 @@ def _push_one(image: str, *, engine: str, variant: str, target, version: str,
             f"（arm Mac 上漏 `--platform` 的后果本来要拖到 Fargate 启动期 `exec format error` 才暴露，"
             f"这里提前拦下。）"
         )
+    worker_protocol_version, capabilities = _image_labels(image, info.labels, engine=engine,
+                                                          cli_release=_shown_release(version), compared=compared)
+    too_big = _record_size_problem(image, path=_mapping_path(prefix, engine, variant), template_arn=template_arn,
+                                   worker_protocol_version=worker_protocol_version, capabilities=capabilities)
+    if too_big:
+        raise WorkerCommandError(too_big)
 
-    previous_digest = _tag_digest(aws.ecr, repo, tag)  # 必须在 push 之前问
-    registry = _ecr_login(aws, container)              # 步 3
-    repo_uri = f"{registry}/{repo}"
-    pushed_ref = f"{repo_uri}:{tag}"
+    previous_digest = _tag_digest(aws.ecr, repo, tag)  # 步 3：必须在 push 之前问
+    container.login(creds.registry, creds.username, creds.password)
 
-    # 步 4：tag + push；**digest 的唯一来源是推送成功之后再 inspect、按本 repo 挑**（push 失败由非零退出码抛错，走不到这里）
-    container.tag(image, pushed_ref)
-    container.push(pushed_ref)
-    digest = digest_for_repo(container.inspect(pushed_ref).repo_digests, repo_uri)
-    if not digest:
-        raise WorkerCommandError(
-            f"推送后在 {pushed_ref} 上取不到本仓库（{repo_uri}）的 digest，无法注册 revision："
-            f"revision 按推送成功之后本仓库的 digest 引用镜像。\n"
-            f"请确认这次 push 确实成功，再重新运行这条命令（推送与注册都是幂等的）。"
-        )
+    # 步 4：推送，digest 的唯一来源是推送输出（推送以非零退出码失败即抛错，走不到这里）。推送输出经管道读取，容器引擎这时不显示上传
+    # 进度（ADR 0038「push-worker 流程」步 4），先说明这一点
+    out(f"推送 {pushed_ref}：各层推送完成时各显示一行，其间不显示上传进度。")
+    try:
+        digest = container.push(pushed_ref)
+    except PushDigestNotFound as exc:
+        raise WorkerCommandError(f"{exc}没有注册 revision，也没有写对应关系记录。") from exc
     if previous_digest and previous_digest != digest:
         out(f"tag {tag} 原已存在：原 digest {names.short_digest(previous_digest)} → 新 digest {names.short_digest(digest)}"
             f"（重推同名 variant 放行；运行中 run 手里的旧 revision 按 digest 指着旧镜像层、不受影响）")
 
-    # 步 5：查重。只在（模板 ARN、digest）二元组一致**且**映射所指的 revision 仍为 ACTIVE 时跳过注册；其余一律新注册，
-    # 不从 family 里复用未被映射的 revision（ADR 0038 步 5 与被拒方案「孤儿复用」）
+    # 步 5：查重。只在（模板 ARN、digest）二元组一致**且**映射所指的 revision 仍为 ACTIVE 时跳过注册；记录缺失或读不懂按映射缺失
+    # 处理（`read_mapping`）；其余一律新注册，不从 family 里复用未被映射的 revision（ADR 0038 步 5 与被拒方案「孤儿复用」）
     mapping = read_mapping(aws.ssm, prefix=prefix, engine=engine, variant=variant)
     # 映射所指的 revision 是否仍为 ACTIVE：既是跳过的条件之一，也决定新注册之后要不要给它打 tag——未确认仍为 ACTIVE
     # 的不打（ADR 0038「不变量」清理 pass 条「注册与回收的竞争」段其三），二元组不一致的分支同样如此
@@ -931,25 +1068,28 @@ def _push_one(image: str, *, engine: str, variant: str, target, version: str,
     revision_arn = _register_unretired(aws.ecs, template_arn=template_arn, engine=engine,
                                        image_ref=f"{repo_uri}@{digest}", digest=digest,
                                        variant=variant, version=version, target=target)
-    _write_mapping_and_retire(aws, prefix=prefix, engine=engine, variant=variant, template_arn=template_arn,
-                              revision_arn=revision_arn, digest=digest, pushed_at=clock().isoformat(),
-                              replaced=mapping.revision_arn if old_active else None,
-                              clock=clock, out=out)
+    # 步 7：整条换新，两个标注读出的值记进记录
+    record = _pushed_record(template_arn=template_arn, revision_arn=revision_arn, digest=digest,
+                            pushed_at=clock().isoformat(), worker_protocol_version=worker_protocol_version,
+                            capabilities=capabilities)
+    _write_mapping_and_retire(aws, prefix=prefix, engine=engine, variant=variant, record=record,
+                              replaced=mapping.revision_arn if old_active else None, clock=clock, out=out)
     return PushOutcome(engine=engine, variant=variant, digest=digest,
                        revision_arn=revision_arn)
 
 
-def _write_mapping_and_retire(aws: Aws, *, prefix: str, engine: str, variant: str, template_arn: str,
-                              revision_arn: str, digest: str, pushed_at: str, replaced: str | None, clock, out) -> None:
+def _write_mapping_and_retire(aws: Aws, *, prefix: str, engine: str, variant: str, record: Mapping,
+                              replaced: str | None, clock, out) -> None:
     """步 7 与步 8（push-worker 与重派生共用）：写映射 → 立即摘除写进映射的 revision 上的 `gherkai:retired-at` →
     给被替换的旧 revision 打 tag。
 
+    `record` 是要写出的整条记录：推送是整条换新的那一条（`_pushed_record`），重派生是在原记录上改写的那一条（`_rederived_record`）。
     `replaced` 为 None 即没有要退休的旧 revision（映射原本缺失，或未确认所指的 revision 仍为 ACTIVE：这样的不打，
     ADR 0038「不变量」清理 pass 条「注册与回收的竞争」段其三）。打 tag 的时刻在写映射成功之后、紧邻请求之前现读，
     于是不早于旧 revision 离开这条映射（同条「时钟（实装要求）」段）。
     """
-    _put_ssm(aws.ssm, _mapping_path(prefix, engine, variant),
-             _record_json(template_arn=template_arn, revision_arn=revision_arn, digest=digest, pushed_at=pushed_at))
+    revision_arn = record["revision_arn"]
+    _put_ssm(aws.ssm, _mapping_path(prefix, engine, variant), _record_json(record))
     _clear_retired_at_after_mapping(aws.ecs, revision_arn, out=out)
     if replaced and replaced != revision_arn:
         _retire(aws.ecs, replaced, clock=clock, out=out)
@@ -998,7 +1138,7 @@ def push_worker(image: str, *, engine: str, variant: str, set_default: bool = Fa
 
     try:
         result = _push_one(image, engine=engine, variant=variant, target=target, version=cli_version,
-                           container=container, aws=aws, clock=clock, out=out)
+                           compared=compared, container=container, aws=aws, clock=clock, out=out)
         if set_default:
             _set_default(aws, target=target, variant=variant, engine=engine, out=out)
     except (WorkerCommandError, ContainerError) as exc:
@@ -1081,8 +1221,13 @@ def _set_default(aws: Aws, *, target, variant: str, engine: str, out) -> None:
 # `gherkai deploy` 的 worker 镜像四步（第 1 步是 stack 资源；后三步 + 清理在这里）
 # ---------------------------------------------------------------------------
 
-def sync_base(*, target, engines, version: str, container, aws: Aws, clock, out) -> list[PushOutcome]:
+def sync_base(*, target, engines, version: str, compared: "data_versions.DataVersionsComparison", container, aws: Aws,
+              clock, out) -> list[PushOutcome]:
     """第 2 步：从 GHCR 拉当前版本基础镜像、走 push-worker 同一条内部路径推成 variant `base`（ECR 里的 tag 即 `base`）。
+
+    同一条路径即推送之前在目标引用上读出并校验两个镜像标注（能力标注里的引擎须是所同步的那个引擎）、digest 取自推送输出、记录里记下
+    协议版本与能力（`_push_one`）；不做 push-worker 开头那一项比对，`compared` 是部署后三步开头那一次比较的结果（ADR 0038「gherkai
+    deploy 的 worker 镜像四步」第 2 步）。标注不合、拉取失败都抛出，由 `run_deploy_steps` 按「四步的失败语义」以退出码 1 结束。
 
     **非纯发行版（`.dev`/`.post`/本地段）没有 GHCR 基础镜像**——那些版本由 tag 之后的 commit 派生、不可能发布
     （ADR 0037 决策 2b），拉必然失败；取不到发行版本时（`version` 为 `names.UNKNOWN_RELEASE_VERSION`，例如直接从源码执行）
@@ -1110,12 +1255,11 @@ def sync_base(*, target, engines, version: str, container, aws: Aws, clock, out)
         try:
             container.pull(ref, platform="linux/amd64")
         except ContainerError as exc:
-            raise WorkerCommandError(
-                f"{exc}\n拉不到基础镜像 {ref}：PyPI 已发、镜像还没发完的半发布态是已知情形——"
-                f"等镜像发布完成后再 `{deploy_command(target, rest='…')}`（幂等收敛）。"
-            ) from exc
+            # 只给出拉的是哪一份与容器引擎的原话，不断定原因：可能是这个版本的基础镜像还没有发布，也可能是出网、限流或鉴权，
+            # 命令分不清；也不预告重新执行的结果（ADR 0038「四步的失败语义」）
+            raise WorkerCommandError(f"拉不到 {engine} 的基础镜像 {ref}：{exc}") from exc
         results.append(_push_one(ref, engine=engine, variant=BASE_VARIANT, target=target, version=version,
-                                 container=container, aws=aws, clock=clock, out=out))
+                                 compared=compared, container=container, aws=aws, clock=clock, out=out))
     return results
 
 
@@ -1150,7 +1294,9 @@ def rederive_variants(*, target, engines, version: str, aws: Aws, clock, out) ->
     跳过的判据同 push-worker 步 5：映射记录的模板 ARN 与当前模板一致、且所指 revision 仍为 ACTIVE 才跳过，并在确认之后
     摘一次 `gherkai:retired-at`；未能确认所指 revision 仍为 ACTIVE 时按映射缺失处理、新注册，且不给它打 tag。**不在 family 里
     匹配已有的 revision**（被拒方案「孤儿复用」）：中断在注册与写映射之间时，重新执行再注册一批，前一批由清理回收。
-    `pushed_at` **保留原值**：它记的是镜像推上去的时刻，重派生没碰镜像。`target` 是这次 deploy 的 `compose.CloudTarget`。
+    改写记录时先读、再改、再写（`_rederived_record`）：只换模板与 revision，`pushed_at`（它记的是镜像推上去的时刻）、协议版本、能力与
+    不认识的键照原样保留，重派生没碰镜像；读不懂的记录不改写（`engine_mappings` 不给出它）。`target` 是这次 deploy 的
+    `compose.CloudTarget`。
     """
     prefix = target.prefix
     results: list[PushOutcome] = []
@@ -1162,7 +1308,7 @@ def rederive_variants(*, target, engines, version: str, aws: Aws, clock, out) ->
         # repo URI 只依赖（模板，引擎），故**每引擎至多算一次**、到第一个需要注册的 variant 才算：放进循环会让
         # 待重派生的每个 variant 多打一次模板 describe，整个引擎无事可做时连这一次也不打。
         repo_uri: str | None = None
-        for mapping in engine_mappings(params, engine=engine):
+        for mapping in engine_mappings(params, prefix=prefix, engine=engine):
             # 同 push-worker 步 5：既是跳过的条件之一，也决定替换之后要不要给旧 revision 打 tag（未确认仍为 ACTIVE 的不打）
             old_active = _is_active(aws.ecs, mapping.revision_arn)
             if mapping.template_arn == template_arn and old_active:
@@ -1173,8 +1319,8 @@ def rederive_variants(*, target, engines, version: str, aws: Aws, clock, out) ->
             new_arn = _register_unretired(aws.ecs, template_arn=template_arn, engine=engine,
                                           image_ref=f"{repo_uri}@{mapping.digest}", digest=mapping.digest,
                                           variant=mapping.variant, version=version, target=target)
-            _write_mapping_and_retire(aws, prefix=prefix, engine=engine, variant=mapping.variant, template_arn=template_arn,
-                                      revision_arn=new_arn, digest=mapping.digest, pushed_at=mapping.pushed_at,
+            _write_mapping_and_retire(aws, prefix=prefix, engine=engine, variant=mapping.variant,
+                                      record=_rederived_record(mapping, template_arn=template_arn, revision_arn=new_arn),
                                       replaced=mapping.revision_arn if old_active else None, clock=clock, out=out)
             if old_active:
                 out(f"{engine}/{mapping.variant} 的 worker 运行配置已按本次部署更新为 {_short_arn(new_arn)}"
@@ -1262,7 +1408,7 @@ def run_deploy_steps(*, target, version: str, container, engines=None,
             out(f"{probe}\n同步基础镜像要 pull/push，deploy 的机器需要容器引擎。\n{_steps_unfinished(target)}")
             return EXIT_FAILED
     try:
-        sync_base(target=target, engines=engines, version=version, container=container,
+        sync_base(target=target, engines=engines, version=version, compared=compared, container=container,
                   aws=aws, clock=clock, out=out)
         init_default_pointer(target=target, aws=aws, out=out)
         rederive_variants(target=target, engines=engines, version=version, aws=aws, clock=clock, out=out)
@@ -1309,7 +1455,7 @@ def list_workers(*, target, cli_version: str | None, engines=None,
         doc: dict = {"prefix": prefix, "version": version, "default_variant": default, "engines": {}}
         for engine in engines:
             family = names.task_def_name(prefix, engine)
-            mappings = engine_mappings(params, engine=engine)
+            mappings = engine_mappings(params, prefix=prefix, engine=engine)
             doc["engines"][engine] = {
                 "family": family, "ecr_repo": names.ecr_repo_name(prefix, engine),
                 "variants": [{"variant": m.variant, "tag": m.variant, "digest": m.digest, "pushed_at": m.pushed_at,

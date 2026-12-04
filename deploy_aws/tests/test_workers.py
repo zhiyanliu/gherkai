@@ -31,7 +31,7 @@ from gherkai_runtime import compose
 from gherkai_runtime import data_versions as dv
 
 from gherkai_deploy_aws import names, workers
-from gherkai_deploy_aws.container import ContainerError, ImageInfo
+from gherkai_deploy_aws.container import ContainerError, ImageInfo, LocalImageNotFound, PushDigestNotFound, pushed_digest
 
 PREFIX = "gherkai-"
 VERSION = "1.4.0"
@@ -135,24 +135,55 @@ def seed_backend(aws: workers.Aws, *, stamp: str | None = VERSION, cpu: str = "1
     return templates
 
 
-class FakeContainer:
-    """容器引擎替身。**只有 push 过的 ref 才有 `repo_digests`**——照抄 overlay2 存储下真 docker 的形态（见 container 模块头：
-    本地 build、未推送的镜像 `RepoDigests` 为空）。containerd 镜像存储下 `tag` 之后就有条目，编排只在 `push` 成功返回之后
-    才读，两种形态对它等价；在这个替身上提前读会取不到 digest、测试失败。
+def capabilities_for(engine: str, **extra) -> dict:
+    """与推送给的引擎相符的一份最小能力对象（`engine` 与 `targets` 两个必有键），`extra` 另加键。"""
+    return {"engine": engine, "targets": [{"device": "desktop", "ui_kinds": ["web"]}], **extra}
 
-    `ghcr_noise=True` 时 post-push 的 `repo_digests` **第一条是 GHCR 的**（基础镜像同步路径的真实形态），
-    用来让「取第一条」这种实现方式必然测红。
+
+def image_labels(engine: str, *, protocol=WORKER_PROTOCOL_VERSION, capabilities=None) -> dict[str, str]:
+    """基础镜像带的两个镜像标注（键取 names 的常量）：协议版本缺省与本命令行工具相同，能力缺省是 `capabilities_for(engine)`。
+    给 None 即不带那一个标注；`capabilities` 给字符串时原样作标注的值（用来摆不是 JSON 对象的标注）。"""
+    labels: dict[str, str] = {}
+    if protocol is not None:
+        labels[names.IMAGE_LABEL_WORKER_PROTOCOL_VERSION] = str(protocol)
+    caps = capabilities_for(engine) if capabilities is None else capabilities
+    if caps is not _NO_LABEL:
+        labels[names.IMAGE_LABEL_WORKER_CAPABILITIES] = caps if isinstance(caps, str) else json.dumps(caps)
+    return labels
+
+
+_NO_LABEL = object()   # 给 image_labels 的 capabilities：不带能力标注
+
+
+def _engine_of(ref: str) -> str:
+    """目标引用 `<registry>/<prefix><engine>-worker:<tag>` 里的引擎。"""
+    repo = ref.rpartition(":")[0].rpartition("/")[2]
+    [engine] = [e for e in names.ENGINES if repo.endswith(f"{e}-worker")]
+    return engine
+
+
+class FakeContainer:
+    """容器引擎替身，形态照真实 docker：
+
+    - `tag(src, dst)`：本机没有 `src`（`exists=False`）时抛 `LocalImageNotFound`（真 docker 以退出码 1 结束、报 `No such image`，
+      两种镜像存储下相同）；否则记下 `dst`。
+    - `inspect(ref)`：只认打过 tag 的目标引用（别的引用读作不存在），给出存在、平台与镜像标注。`labels` 缺省时按目标引用里的引擎
+      给 `image_labels(引擎)`（协议版本与本命令行工具相同、能力标注里的引擎与推送给的相同），给 dict 即一律用它。
+    - `push(ref)`：按推送输出给摘要——拼一段 docker 形态的推送输出（`push_output(tag, digest)` 可换掉它），经 container 的
+      `pushed_digest` 取摘要，取不到时与真实引擎同样抛 `PushDigestNotFound`。摘要缺省按序生成，`digests` 给定时按序取。
     """
 
     def __init__(self, *, arch: str | None = "amd64", os_: str | None = "linux", exists: bool = True,
-                 digests: list[str] | None = None, ghcr_noise: bool = True, probe_error: str | None = None,
-                 multi_platform: bool = False):
+                 digests: list[str] | None = None, probe_error: str | None = None, multi_platform: bool = False,
+                 labels: dict | None = None, push_output=None):
         self.arch, self.os_, self.exists = arch, os_, exists
         self.multi_platform = multi_platform  # 本地引用是多平台索引（containerd 镜像存储）
         self.probe_error = probe_error
-        self.ghcr_noise = ghcr_noise
+        self.labels = labels
+        self.push_output = push_output or _docker_push_output
         self._queue = list(digests or [])
         self._n = 0
+        self.tagged: dict[str, str] = {}
         self.pushed: dict[str, str] = {}
         self.calls: list[tuple] = []
 
@@ -166,34 +197,47 @@ class FakeContainer:
         self.calls.append(("probe",))
         return self.probe_error
 
-    def inspect(self, ref: str) -> ImageInfo:
-        self.calls.append(("inspect", ref))
-        if ref in self.pushed:
-            repo_uri = ref.rsplit(":", 1)[0]
-            entries = []
-            if self.ghcr_noise:
-                entries.append(f"ghcr.io/zhiyanliu/gherkai-worker-novaact@sha256:{'a' * 64}")
-            entries.append(f"{repo_uri}@{self.pushed[ref]}")
-            return ImageInfo(exists=True, os=self.os_, architecture=self.arch, repo_digests=tuple(entries),
-                             multi_platform=self.multi_platform)
-        if not self.exists:
-            return ImageInfo(exists=False)
-        return ImageInfo(exists=True, os=self.os_, architecture=self.arch, multi_platform=self.multi_platform)
-
     def tag(self, src, dst):
         self.calls.append(("tag", src, dst))
+        if not self.exists:
+            raise LocalImageNotFound(f"本机没有镜像 {src}（`docker tag` 报：Error response from daemon: No such image: {src}）")
+        self.tagged[dst] = src
+
+    def inspect(self, ref: str) -> ImageInfo:
+        self.calls.append(("inspect", ref))
+        if ref not in self.tagged:
+            return ImageInfo(exists=False)
+        labels = self.labels if self.labels is not None else image_labels(_engine_of(ref))
+        return ImageInfo(exists=True, os=self.os_, architecture=self.arch, labels=labels, multi_platform=self.multi_platform)
 
     def login(self, registry, username, password):
         self.calls.append(("login", registry, username))
 
     def push(self, ref):
         self.calls.append(("push", ref))
-        self.pushed[ref] = self._next_digest()
+        repo, _, tag = ref.rpartition(":")
+        digest = pushed_digest(self.push_output(repo, tag, self._next_digest()), tag)
+        if digest is None:
+            raise PushDigestNotFound(_fake_push_digest_not_found(ref))
+        self.pushed[ref] = digest
+        return digest
 
     def pull(self, ref, *, platform=None):
         self.calls.append(("pull", ref, platform))
         if getattr(self, "pull_fails", False):
             raise ContainerError("模拟 GHCR 拉取失败")
+
+
+def _fake_push_digest_not_found(ref: str) -> str:
+    """替身取不到摘要时 `PushDigestNotFound` 带的文字。生产一侧的措辞由 `test_container.py` 核；这里只用来核 workers 把它原样带进
+    说明、接上自己的后半句。"""
+    return f"（替身）`docker push {ref}` 的推送输出里取不到摘要。"
+
+
+def _docker_push_output(repo: str, tag: str, digest: str) -> list[str]:
+    """docker 推送一份单平台镜像时的输出（标准输出被捕获、不是终端时逐行打印；最后一行是推送结果，ADR 0038 实测项 13）。"""
+    return [f"The push refers to repository [{repo}]", "5f70bf18a086: Preparing", "5f70bf18a086: Pushed",
+            f"{tag}: digest: {digest} size: 1234"]
 
 
 class Spy:
@@ -450,6 +494,11 @@ def _push(aws, container, *, engine="novaact", variant="login", set_default=Fals
     return rc, text()
 
 
+def _matching_compared() -> "dv.DataVersionsComparison":
+    """命令开头读到的数据版本与本方相同时的那一次比较结果（直接调用 `_push_one` 与 `sync_base` 时交给它们）。"""
+    return dv.compare_data_versions(dv.BackendDataVersions(prefix=PREFIX, region=REGION, found=True, values=LOCAL_DV))
+
+
 def _mapping(aws, engine, variant) -> dict:
     raw = aws.ssm.get_parameter(Name=names.ssm_path(
         PREFIX, names.worker_variant_key(engine, variant)))["Parameter"]["Value"]
@@ -468,11 +517,23 @@ def _tags(aws, arn) -> dict[str, str]:
 
 # --------------------------------------------------------------------------- 对应关系记录的枚举与筛选
 
-def _variant_param(engine, variant, *, revision="arn:rev", raw=None):
+def _revision_arn(engine: str, number: int = 7) -> str:
+    """本引擎 family 的一个完整的任务定义 revision ARN（不必真的注册过）。"""
+    return f"arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{names.task_def_name(PREFIX, engine)}:{number}"
+
+
+def _record(engine: str, *, revision: str | None = None, template: str = "arn:tpl", digest: str = "sha256:" + "a" * 64,
+            **extra) -> dict:
+    """一条读得懂的对应关系记录（推送写出的六个键），`extra` 改写或另加键。"""
+    return {"template_arn": template, "revision_arn": revision or _revision_arn(engine), "digest": digest,
+            "pushed_at": NOW.isoformat(), "worker_protocol_version": WORKER_PROTOCOL_VERSION,
+            "capabilities": capabilities_for(engine), **extra}
+
+
+def _variant_param(engine, variant, *, revision=None, raw=None):
     """`_iter_variant_params` 那种 `(相对于根的键, value)` 二元组，键为 `<engine>/<variant>`（不经 SSM，直接交给筛选函数）。"""
     if raw is None:
-        raw = json.dumps({"template_arn": "arn:tpl", "revision_arn": revision,
-                          "digest": "sha256:" + "a" * 64, "pushed_at": NOW.isoformat()})
+        raw = json.dumps(_record(engine, revision=revision))
     return f"{engine}/{variant}", raw
 
 
@@ -493,11 +554,11 @@ def test_engine_mappings_filters_one_engine_out_of_a_shared_enumeration():
         ("novaact", _variant_param("novaact", "x")[1]),             # 少一层路径：没有 variant 段，同上
     ]
 
-    nova = workers.engine_mappings(params, engine="novaact")
+    nova = workers.engine_mappings(params, prefix=PREFIX, engine="novaact")
     assert [m.variant for m in nova] == ["base", "login"]
     assert {m.engine for m in nova} == {"novaact"}
     # 同一份序列再喂另一个引擎（多引擎共用一次枚举的实际用法）
-    assert [m.variant for m in workers.engine_mappings(params, engine="midscene")] == ["login"]
+    assert [m.variant for m in workers.engine_mappings(params, prefix=PREFIX, engine="midscene")] == ["login"]
 
 
 def test_enumeration_reads_every_parameter_under_the_worker_variant_root_and_nothing_else(aws):
@@ -520,22 +581,24 @@ def test_enumeration_reads_every_parameter_under_the_worker_variant_root_and_not
 # --------------------------------------------------------------------------- push-worker 八步
 
 def test_push_worker_happy_path(aws):
-    """一次干净的推送：tag/push 到 ECR ref → 从模板注册 revision（镜像按 digest、血缘 tags 齐）→ 写 SSM 映射。"""
+    """一次干净的推送：tag 成 ECR 目标引用、读它的标注 → 推送、digest 取自推送输出 → 从模板注册 revision（镜像按 digest、血缘 tags 齐）
+    → 写 SSM 对应关系记录，六个键（ADR 0038「push-worker 流程」步 7），协议版本与能力取自目标引用上的两个标注。"""
     templates = seed_backend(aws)
-    c = FakeContainer(digests=["sha256:" + "b" * 64])
+    caps = capabilities_for("novaact", session_warmup=True, not_yet_known={"x": [1, 2]})   # 不认识的键照原样记下
+    c = FakeContainer(digests=["sha256:" + "b" * 64], labels=image_labels("novaact", capabilities=caps))
     rc, text = _push(aws, c)
     assert rc == 0, text
 
     repo_uri = f"{REGISTRY}/{names.ecr_repo_name(PREFIX, 'novaact')}"
     target = f"{repo_uri}:login"       # ECR 里的 tag 即 variant 名，不带发行版本
-    assert ("tag", "acme:img", target) in c.calls and ("push", target) in c.calls
-    assert ("login", REGISTRY, "AWS") in c.calls, c.calls   # registry 取自 proxyEndpoint、不拼 STS
+    assert c.calls == [("probe",), ("tag", "acme:img", target), ("inspect", target), ("login", REGISTRY, "AWS"),
+                       ("push", target)]    # registry 取自 proxyEndpoint、不拼 STS；推送之后不再 inspect
 
     record = _mapping(aws, "novaact", "login")
-    assert list(record) == ["template_arn", "revision_arn", "digest", "pushed_at"]  # 四键契约（跨组件读侧）
-    assert record["template_arn"] == templates["novaact"]
-    assert record["digest"] == "sha256:" + "b" * 64
-    assert record["pushed_at"] == NOW.isoformat()
+    assert list(record) == ["template_arn", "revision_arn", "digest", "pushed_at", "worker_protocol_version", "capabilities"]
+    assert record == {"template_arn": templates["novaact"], "revision_arn": record["revision_arn"],
+                      "digest": "sha256:" + "b" * 64, "pushed_at": NOW.isoformat(),
+                      "worker_protocol_version": WORKER_PROTOCOL_VERSION, "capabilities": caps}
 
     td = aws.ecs.describe_task_definition(taskDefinition=record["revision_arn"])["taskDefinition"]
     assert td["containerDefinitions"][0]["image"] == f"{repo_uri}@sha256:{'b' * 64}"
@@ -547,58 +610,140 @@ def test_push_worker_happy_path(aws):
     assert "--worker-variant login" in text
 
 
-def test_digest_comes_from_post_push_inspect_and_is_picked_by_repo(aws):
-    """digest 的唯一来源是 **推送后**那次 inspect，且在多条 `RepoDigests` 里**按本 repo 挑**（GHCR 那条在第一位）。"""
+def test_push_says_beforehand_that_upload_progress_is_not_shown(aws):
+    """推送输出经管道读取，容器引擎这时不显示上传进度（ADR 0038「push-worker 流程」步 4）：发出推送的那一刻，输出里已经有一行点名
+    目标引用、说明各层推送完成时才显示一行；这一行只出现一次。"""
     seed_backend(aws)
-    c = FakeContainer(digests=["sha256:" + "c" * 64], ghcr_noise=True)
+    target = f"{REGISTRY}/{names.ecr_repo_name(PREFIX, 'novaact')}:login"
+    notice = f"推送 {target}：各层推送完成时各显示一行，其间不显示上传进度。"
+    out, text = _out()
+    shown_at_push: list[str] = []
+
+    class _Watching(FakeContainer):
+        def push(self, ref):
+            shown_at_push.append(text())
+            return super().push(ref)
+
+    rc = workers.push_worker("acme:img", engine="novaact", variant="login", set_default=False, cli_version=VERSION,
+                             target=_target(), container=_Watching(), aws=aws, clock=_at(NOW), out=out)
+    assert rc == 0, text()
+    assert len(shown_at_push) == 1 and shown_at_push[0].splitlines()[-1] == notice
+    assert text().splitlines().count(notice) == 1
+
+
+class _Timeline:
+    """跨容器引擎与 AWS 的调用次序：各边界在调用发出的那一刻记下一项（`(来源, 动作)`）。"""
+
+    def __init__(self):
+        self.events: list[tuple[str, str]] = []
+
+    def client(self, inner, source: str):
+        timeline = self
+
+        class _Recorded:
+            def __getattr__(self, item):
+                attr = getattr(inner, item)
+                if not callable(attr):
+                    return attr
+
+                def wrapped(*a, **kw):
+                    timeline.events.append((source, item))
+                    return attr(*a, **kw)
+                return wrapped
+        return _Recorded()
+
+    def container(self, inner: "FakeContainer"):
+        timeline = self
+
+        class _Recorded:
+            def __getattr__(self, item):
+                attr = getattr(inner, item)
+
+                def wrapped(*a, **kw):
+                    timeline.events.append(("container", item))
+                    return attr(*a, **kw)
+                return wrapped
+        return _Recorded()
+
+
+def test_push_steps_happen_in_the_order_the_flow_defines(aws):
+    """步 2 到步 7 的先后（ADR 0038「push-worker 流程」）：取仓库地址 → tag 成目标引用 → 对目标引用 inspect → 读原 digest → 用同一份
+    凭据登录 → 推送 → 注册 revision → 写对应关系记录。校验都在推送与任何 ECS 调用之前，此前的远程调用只有 SSM 点读与取地址那一次。"""
+    seed_backend(aws)
+    t = _Timeline()
+    spied = workers.Aws(ssm=t.client(aws.ssm, "ssm"), ecs=t.client(aws.ecs, "ecs"), ecr=t.client(aws.ecr, "ecr"), ddb=aws.ddb)
+    rc, text = _push(spied, t.container(FakeContainer()))
+    assert rc == 0, text
+    before_push = t.events[:t.events.index(("container", "push"))]
+    assert {source for source, _ in before_push} <= {"ssm", "ecr", "container"}
+    assert [e for e in before_push if e[0] != "ssm"] == [
+        ("container", "probe"), ("ecr", "get_authorization_token"), ("container", "tag"), ("container", "inspect"),
+        ("ecr", "describe_images"), ("container", "login")]
+    assert [e[1] for e in before_push if e[0] == "ssm"] == ["get_parameter", "get_parameter"]   # 数据版本参数与模板参数
+    after_push = t.events[len(before_push):]
+    assert after_push.index(("ecs", "register_task_definition")) < after_push.index(("ssm", "put_parameter"))
+
+
+def test_digest_comes_from_the_push_output(aws):
+    """digest 的唯一来源是推送输出里推送结果那一行（ADR 0038「push-worker 流程」步 4）：不在推送之后再 inspect；revision 的镜像栏、
+    血缘 tag 与记录里的 digest 都是那一行里的摘要，推送输出里另有提示行时也一样。"""
+    seed_backend(aws)
+    digest = "sha256:" + "c" * 64
+
+    def output(repo, tag, _digest):
+        return [f"The push refers to repository [{repo}]", "5f70bf18a086: Layer already exists",
+                "missing content for linux/arm64, only linux/amd64 was pushed",
+                f"{tag}: digest: {digest} size: 528"]
+
+    c = FakeContainer(push_output=output)
     rc, text = _push(aws, c)
     assert rc == 0, text
-    inspects = [ref for kind, ref in ((k, a[0]) for k, *a in c.calls if k == "inspect")]
-    assert len(inspects) == 2 and inspects[0] == "acme:img"           # 推送前一次（存在+架构）
-    assert inspects[1].endswith(":login")                             # 推送后一次（取 digest）
-    assert _mapping(aws, "novaact", "login")["digest"] == "sha256:" + "c" * 64
+    assert [k for k, *_ in c.calls].count("inspect") == 1
+    record = _mapping(aws, "novaact", "login")
+    assert record["digest"] == digest
+    assert _tags(aws, record["revision_arn"])[names.TAG_DIGEST] == digest
+    td = aws.ecs.describe_task_definition(taskDefinition=record["revision_arn"])["taskDefinition"]
+    assert td["containerDefinitions"][0]["image"].endswith(f"@{digest}")
 
 
-def test_missing_this_repo_digest_after_push_exits_2_without_registering(aws):
-    """推送后的 inspect 里没有本仓库的条目（只剩 GHCR 那条）→ 以退出码 2 结束、不注册 revision、不写映射。
-
-    提示点名本仓库、请人确认 push 后重新运行这条命令（同一段流程也服务 `gherkai deploy` 的基础镜像同步，不点名 push-worker）。
-    """
+@pytest.mark.parametrize("lines", [
+    pytest.param(lambda repo, tag, d: [f"The push refers to repository [{repo}]", "5f70bf18a086: Pushed"], id="no_result_line"),
+    pytest.param(lambda repo, tag, d: [f"{tag}: digest: {d} size: 1", f"{tag}: digest: sha256:{'e' * 64} size: 2"],
+                 id="two_result_lines"),
+    pytest.param(lambda repo, tag, d: [f"other: digest: {d} size: 1"], id="result_line_of_another_tag"),
+    pytest.param(lambda repo, tag, d: [f"{tag}: digest: sha256:{'e' * 63} size: 1"], id="short_digest"),
+])
+def test_push_output_without_exactly_one_result_line_exits_2_without_registering(aws, lines):
+    """推送以 0 退出，但输出里没有恰好一行这次推送的推送结果：按推送失败、以退出码 2 结束，说明是容器引擎一侧的那句（取不到摘要，
+    措辞由 `test_container.py` 核）接上没有注册 revision、也没有写记录；ECS 一次都没有调用，对应关系记录不存在。"""
     seed_backend(aws)
-
-    class NoRepoDigest(FakeContainer):
-        def inspect(self, ref):
-            info = super().inspect(ref)
-            kept = tuple(d for d in info.repo_digests if d.startswith("ghcr.io/"))
-            return ImageInfo(exists=info.exists, os=info.os, architecture=info.architecture, repo_digests=kept,
-                             multi_platform=info.multi_platform)
-
-    before = _revisions(aws, "novaact")
-    rc, text = _push(aws, NoRepoDigest())
+    spies = workers.Aws(ssm=Spy(aws.ssm), ecs=Spy(aws.ecs), ecr=aws.ecr, ddb=aws.ddb)
+    rc, text = _push(spies, FakeContainer(push_output=lines))
     assert rc == 2, text
-    assert "取不到本仓库" in text and names.ecr_repo_name(PREFIX, "novaact") in text and "重新运行这条命令" in text
-    assert _revisions(aws, "novaact") == before
+    target = f"{REGISTRY}/{names.ecr_repo_name(PREFIX, 'novaact')}:login"
+    assert text.endswith(_fake_push_digest_not_found(target) + "没有注册 revision，也没有写对应关系记录。")
+    assert spies.ecs.calls == [] and "put_parameter" not in spies.ssm.calls
     with pytest.raises(aws.ssm.exceptions.ParameterNotFound):
         _mapping(aws, "novaact", "login")
 
 
-def test_arch_mismatch_exits_2_before_touching_ecr_or_ecs(aws):
-    """架构判据在**任何 ECR/ECS 动作之前**拦下（ADR 0038 步 2：把 Fargate 启动期的 `exec format error` 提前）。
+def test_arch_mismatch_exits_2_before_pushing_or_any_ecs_call(aws):
+    """架构判据在推送与任何 ECS 动作之前拦下（ADR 0038 步 2：把 Fargate 启动期的 `exec format error` 提前）。
 
-    「之前」的边界：数据版本前置本身是 SSM 读（ADR 步 1 就在那儿），故这里断言的是 **ECR/ECS 一次没碰**。
-    """
+    「之前」的边界：取仓库地址（`GetAuthorizationToken`）与打 tag 在核对之前（核对的是打好 tag 的目标引用）；读原 digest、登录、推送
+    与 ECS 都没有发生。"""
     seed_backend(aws)
     aws = workers.Aws(ssm=aws.ssm, ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=aws.ddb)
     c = FakeContainer(arch="arm64")
     rc, text = _push(aws, c)
     assert rc == 2
     assert "linux/arm64" in text and "--platform linux/amd64" in text
-    assert aws.ecr.calls == [] and aws.ecs.calls == []
-    assert not any(k in ("tag", "push", "login") for k, *_ in c.calls)
+    assert aws.ecr.calls == ["get_authorization_token"] and aws.ecs.calls == []
+    assert [k for k, *_ in c.calls] == ["probe", "tag", "inspect"]
 
 
 def test_push_rejects_multi_platform_index_without_amd64_content_with_its_own_hint(aws, capsys):
-    """containerd 镜像存储下的多平台索引、本机没有 linux/amd64 内容：同样在任何 ECR/ECS 动作之前拦下，提示说清是索引没有内容、
+    """containerd 镜像存储下的多平台索引、本机没有 linux/amd64 内容：同样在推送与任何 ECS 动作之前拦下，提示说清是索引没有内容、
     而不是「平台是 ?/?」（ADR 0038 步 2）。对偶：索引里有 amd64 内容则照常通过架构判据（别的用例走的 amd64 路径不受影响）。"""
     seed_backend(aws)
     aws = workers.Aws(ssm=aws.ssm, ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=aws.ddb)
@@ -606,14 +751,219 @@ def test_push_rejects_multi_platform_index_without_amd64_content_with_its_own_hi
     rc, text = _push(aws, c)
     assert rc == 2
     assert "多平台索引" in text and "--platform linux/amd64" in text and "?/?" not in text
-    assert aws.ecr.calls == [] and aws.ecs.calls == []
-    assert not any(k in ("tag", "push", "login") for k, *_ in c.calls)
+    assert aws.ecr.calls == ["get_authorization_token"] and aws.ecs.calls == []
+    assert [k for k, *_ in c.calls] == ["probe", "tag", "inspect"]
 
 
 def test_missing_local_image_exits_2(aws):
+    """本地引用不存在时打 tag 先失败，译成「本地找不到镜像」：不 inspect、不读原 digest、不登录推送，ECS 一次都没有调用。"""
     seed_backend(aws)
-    rc, text = _push(aws, FakeContainer(exists=False))
-    assert rc == 2 and "本地找不到镜像" in text
+    spies = workers.Aws(ssm=aws.ssm, ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=aws.ddb)
+    c = FakeContainer(exists=False)
+    rc, text = _push(spies, c)
+    assert rc == 2 and text.startswith("本地找不到镜像 'acme:img'：push-worker 只推已经构建好的镜像")
+    assert [k for k, *_ in c.calls] == ["probe", "tag"]
+    assert spies.ecr.calls == ["get_authorization_token"] and spies.ecs.calls == []
+
+
+# ---- 镜像标注的读出与校验（ADR 0038「概念模型」节下「镜像标注」段「读出」一段）----
+
+P = WORKER_PROTOCOL_VERSION
+_LABEL_P, _LABEL_C = names.IMAGE_LABEL_WORKER_PROTOCOL_VERSION, names.IMAGE_LABEL_WORKER_CAPABILITIES
+_INHERIT = "gherkai 发布的基础镜像带这个标注，以它为 FROM 构建的镜像会继承。没有推送这个镜像。"
+
+
+def _rejected_before_pushing(aws, labels: dict, *, version: str = VERSION, engine: str = "novaact") -> str:
+    """用带 `labels` 的镜像执行一次 push-worker：断言以退出码 2 结束，标注读自打好 tag 的目标引用，读原 digest、登录、推送都没有发生，
+    ECS 一次都没有调用，SSM 没有写，对应关系记录不存在；返回输出。"""
+    seed_backend(aws)
+    spies = workers.Aws(ssm=Spy(aws.ssm), ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=aws.ddb)
+    c = FakeContainer(labels=labels)
+    rc, text = _push(spies, c, engine=engine, version=version)
+    assert rc == 2, text
+    target = f"{REGISTRY}/{names.ecr_repo_name(PREFIX, engine)}:login"
+    assert c.calls == [("probe",), ("tag", "acme:img", target), ("inspect", target)]
+    assert spies.ecr.calls == ["get_authorization_token"] and spies.ecs.calls == []
+    assert "put_parameter" not in spies.ssm.calls
+    with pytest.raises(aws.ssm.exceptions.ParameterNotFound):
+        _mapping(aws, engine, "login")
+    return text
+
+
+def test_image_without_the_protocol_label_is_rejected_before_pushing(aws):
+    """没有协议版本标注：说明这个镜像的元数据里没有它、读不出镜像的 worker 协议版本，基础镜像带它、FROM 会继承；不是比出了不同，
+    不加固定话。"""
+    text = _rejected_before_pushing(aws, image_labels("novaact", protocol=None))
+    assert text == (f"镜像 acme:img 的元数据里没有 worker 协议版本标注（{_LABEL_P}），读不出镜像的 worker 协议版本。{_INHERIT}")
+
+
+@pytest.mark.parametrize("value", ["", "abc", "0", "-1", "2.0", " 2", "2 ", "٢", "1e1"])
+def test_protocol_label_that_is_not_a_decimal_positive_integer_is_rejected_before_pushing(aws, value):
+    """协议版本标注不是十进制正整数（空串、文字、0、负数、小数、带空白、非 ASCII 的数字、指数写法）：点名这个标注与读到的值。"""
+    text = _rejected_before_pushing(aws, {**image_labels("novaact"), _LABEL_P: value})
+    assert text == (f"镜像 acme:img 的 worker 协议版本标注（{_LABEL_P}）是 {value!r}，不是十进制正整数，读不出镜像的 worker 协议版本。"
+                    f"没有推送这个镜像。")
+    assert DATA_VERSIONS_MUST_MATCH not in text
+
+
+def test_a_long_protocol_label_is_quoted_up_to_200_bytes_cut_at_a_character_boundary(aws):
+    """说明里引用的标注原值至多 200 字节、截在字符边界：第 200 个字节落在一个三字节汉字中间时，引用的是它之前的 199 个字符，
+    汉字与之后的内容都不出现。"""
+    value = "a" * 199 + "汉" + "b" * 5000
+    text = _rejected_before_pushing(aws, {**image_labels("novaact"), _LABEL_P: value})
+    assert text == (f"镜像 acme:img 的 worker 协议版本标注（{_LABEL_P}）是 {'a' * 199!r}，不是十进制正整数，读不出镜像的 worker 协议版本。"
+                    f"没有推送这个镜像。")
+
+
+@pytest.mark.parametrize("version, shown", [("1.6.0", "gherkai 1.6.0 是"), (names.UNKNOWN_RELEASE_VERSION, "gherkai 未知是")])
+def test_protocol_label_differing_from_the_cli_states_the_three_values_and_the_fixed_sentence(aws, version, shown):
+    """协议版本标注与命令行工具的不同：写镜像、本机与后端三方的值，末尾加固定话（ADR 0037 决策 7「说明的要点」表「推送：协议版本
+    不同」一行）；本机的发行版本取不到时写「未知」。"""
+    text = _rejected_before_pushing(aws, image_labels("novaact", protocol=P + 1), version=version)
+    assert text == (f"镜像 acme:img 的 worker 协议版本是 {P + 1}，本机 {shown} {P}，这个后端记下的也是 {P}。没有推送这个镜像。"
+                    f"{DATA_VERSIONS_MUST_MATCH}")
+
+
+def test_protocol_label_is_judged_before_the_capability_label(aws):
+    """协议版本标注的三项排在能力标注各项之前：协议版本不同的镜像同时缺能力标注时，报的是协议版本不同（能力标注的名字不在跨版本
+    不变的约定之内，协议版本不同的一方可能读不到它）。"""
+    text = _rejected_before_pushing(aws, image_labels("novaact", protocol=P + 1, capabilities=_NO_LABEL))
+    assert text.startswith(f"镜像 acme:img 的 worker 协议版本是 {P + 1}，") and _LABEL_C not in text
+
+
+def test_image_without_the_capability_label_is_rejected_before_pushing(aws):
+    """没有能力标注：与缺协议版本标注同样处理（不设缺省），说明点名这个标注、读不出镜像的能力。"""
+    text = _rejected_before_pushing(aws, image_labels("novaact", capabilities=_NO_LABEL))
+    assert text == f"镜像 acme:img 的元数据里没有能力标注（{_LABEL_C}），读不出镜像的能力。{_INHERIT}"
+
+
+@pytest.mark.parametrize("value", ["不是 JSON", "[1, 2]", '"novaact"', "null", "3", "[" * 100000])
+def test_capability_label_that_is_not_a_json_object_is_rejected_before_pushing(aws, value):
+    text = _rejected_before_pushing(aws, image_labels("novaact", capabilities=value))
+    assert text == f"镜像 acme:img 的能力标注（{_LABEL_C}）不是 JSON 对象。没有推送这个镜像。"
+
+
+@pytest.mark.parametrize("drop, said", [("engine", "缺 engine（所属的引擎）"), ("targets", "缺 targets（支持的测试目标）")])
+def test_capability_label_missing_a_required_key_is_rejected_before_pushing(aws, drop, said):
+    """能力标注缺必有键 `engine` 或 `targets`：说明点名不合的那一项与本机协议版本的约定（缺 targets 同样被拒，ADR 0049 决策 2 末条）；
+    不是数据版本不合，不加固定话。"""
+    caps = capabilities_for("novaact")
+    del caps[drop]
+    text = _rejected_before_pushing(aws, image_labels("novaact", capabilities=caps))
+    assert text == (f"镜像 acme:img 的能力标注（{_LABEL_C}）不合本机 gherkai {VERSION} 的 worker 协议版本 {P} 的约定：{said}。"
+                    f"没有推送这个镜像。")
+
+
+def test_capability_label_naming_another_engine_states_both_engines(aws):
+    """能力标注里的引擎与 `--engine` 不同：陈述两边的值，句子是 ADR 写定的那一句；不是数据版本不合，不加固定话。"""
+    text = _rejected_before_pushing(aws, image_labels("midscene"))
+    assert text == "镜像 acme:img 的能力标注写的引擎是 midscene，这次推送给的是 novaact。没有推送这个镜像。"
+
+
+def test_capability_label_missing_a_key_is_judged_before_naming_another_engine(aws):
+    """缺必有键排在引擎不同之前（ADR 0038「读出」一段的次序）：引擎写错、同时缺 targets 时，报的是缺 targets。"""
+    caps = capabilities_for("midscene")
+    del caps["targets"]
+    text = _rejected_before_pushing(aws, image_labels("novaact", capabilities=caps))
+    assert "缺 targets（支持的测试目标）" in text and "这次推送给的是" not in text
+
+
+@pytest.mark.parametrize("change, said", [
+    ({"session_warmup": "yes"}, "session_warmup（是否支持会话预热）不是布尔值"),
+    ({"targets": [{"device": "desktop", "ui_kinds": ["native"]}]}, "targets（支持的测试目标）不合测试目标的约定"),
+    ({"targets": None}, "targets（支持的测试目标）不合测试目标的约定"),
+])
+def test_capability_label_with_a_known_key_out_of_contract_is_rejected_before_pushing(aws, change, said):
+    """能力标注里已知键的取值不合约定：经与本机读能力自述同一处的契约校验，说明点名那一项。"""
+    text = _rejected_before_pushing(aws, image_labels("novaact", capabilities={**capabilities_for("novaact"), **change}))
+    assert text == (f"镜像 acme:img 的能力标注（{_LABEL_C}）不合本机 gherkai {VERSION} 的 worker 协议版本 {P} 的约定：{said}。"
+                    f"没有推送这个镜像。")
+
+
+def test_engine_label_of_a_midscene_push_is_judged_against_midscene(aws):
+    """引擎的判据是这次推送给的引擎：推给 midscene 的镜像，能力标注写 midscene 才放行，写 novaact 即被拒。"""
+    text = _rejected_before_pushing(aws, image_labels("novaact"), engine="midscene")
+    assert text == "镜像 acme:img 的能力标注写的引擎是 novaact，这次推送给的是 midscene。没有推送这个镜像。"
+
+
+# ---- 记录大小（ADR 0038「push-worker 流程」步 2）----
+
+def _longest_record_size(template: str, caps: dict) -> int:
+    """推送之前核对时那条记录的字符数：digest、revision ARN 与推送时刻按各自形态的最大长度计（与写出同一个序列化）。"""
+    longest = {"template_arn": template, "revision_arn": f"{template.rpartition(':')[0]}:2147483647",
+               "digest": "sha256:" + "f" * 64, "pushed_at": "9999-12-31T23:59:59.999999+00:00",
+               "worker_protocol_version": P, "capabilities": caps}
+    return _ssm_chars(json.dumps(longest, ensure_ascii=False))
+
+
+def _ssm_chars(value: str) -> int:
+    """SSM 给参数值计的字符数（测试一侧独立算）：基本多文种平面之外的一个字符计两个，其余计一个。"""
+    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in value)
+
+
+def _padded(template: str, size: int, fill: str) -> dict:
+    """能力对象：另加一个不认识的键、用 `fill` 填到核对时那条记录恰好 `size` 个字符。"""
+    caps = capabilities_for("novaact", padding="")
+    caps["padding"] = fill * (size - _longest_record_size(template, caps))
+    assert _longest_record_size(template, caps) == size
+    return caps
+
+
+@pytest.mark.parametrize("fill", ["x", "汉"], ids=["ascii", "han"])
+def test_record_size_is_checked_in_characters_before_pushing(aws, fill):
+    """核对时那条记录恰好 4096 个字符的镜像照常推送（汉字也按字符计：这时的字节数远大于 4096），多一个字符的在读原 digest、登录、推送
+    与任何 ECS 调用之前被拒，说明陈述记录的字符数、上限与能力标注占的字符数。"""
+    templates = seed_backend(aws)
+    at_limit = _padded(templates["novaact"], 4096, fill)
+    c = FakeContainer(labels=image_labels("novaact", capabilities=at_limit))
+    rc, text = _push(aws, c)
+    assert rc == 0, text
+    assert _mapping(aws, "novaact", "login")["capabilities"] == at_limit
+    if fill == "汉":
+        assert len(json.dumps(at_limit, ensure_ascii=False).encode("utf-8")) > 4096
+
+    over = _padded(templates["novaact"], 4097, fill)
+    spies = workers.Aws(ssm=Spy(aws.ssm), ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=aws.ddb)
+    c = FakeContainer(labels=image_labels("novaact", capabilities=over))
+    rc, text = _push(spies, c, variant="big")
+    assert rc == 2, text
+    path = names.ssm_path(PREFIX, names.worker_variant_key("novaact", "big"))
+    caps_size = len(json.dumps(over, ensure_ascii=False))
+    assert text == (f"推送之后要写下的对应关系记录（{path}）至多有 4097 个字符，超过 SSM 标准参数的上限 4096 个字符；其中镜像 acme:img"
+                    f" 的能力标注（{_LABEL_C}）里的对象占 {caps_size} 个字符。没有推送这个镜像。")
+    assert not any(k in ("login", "push") for k, *_ in c.calls)
+    assert spies.ecr.calls == ["get_authorization_token"] and spies.ecs.calls == []
+
+
+def test_record_size_counts_a_character_outside_the_bmp_as_two(aws):
+    """SSM 按 UTF-16 的码元计上限（ADR 0038「push-worker 流程」步 2 的实测：4095 个 ASCII 字符加一个 U+1F600 的值被拒）：基本多文种
+    平面之外的一个字符计两个。核对时那条记录按字符个数是 4096、按 SSM 的计法是 4097 的镜像，在读原 digest、登录、推送与任何 ECS 调用
+    之前被拒，说明里的字符数是 SSM 的计法；按 SSM 的计法恰好 4096 的照常推送。"""
+    templates = seed_backend(aws)
+    at_limit = _padded(templates["novaact"], 4094, "x")
+    at_limit["padding"] += "\U0001F600"
+    assert _longest_record_size(templates["novaact"], at_limit) == 4096
+    c = FakeContainer(labels=image_labels("novaact", capabilities=at_limit))
+    rc, text = _push(aws, c)
+    assert rc == 0, text
+    assert _mapping(aws, "novaact", "login")["capabilities"] == at_limit
+
+    over = _padded(templates["novaact"], 4095, "x")
+    over["padding"] += "\U0001F600"
+    record = {"template_arn": templates["novaact"], "revision_arn": f"{templates['novaact'].rpartition(':')[0]}:2147483647",
+              "digest": "sha256:" + "f" * 64, "pushed_at": "9999-12-31T23:59:59.999999+00:00", "worker_protocol_version": P,
+              "capabilities": over}
+    assert len(json.dumps(record, ensure_ascii=False)) == 4096  # 按字符个数没有超
+    spies = workers.Aws(ssm=Spy(aws.ssm), ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=aws.ddb)
+    c = FakeContainer(labels=image_labels("novaact", capabilities=over))
+    rc, text = _push(spies, c, variant="big")
+    assert rc == 2, text
+    path = names.ssm_path(PREFIX, names.worker_variant_key("novaact", "big"))
+    caps_size = len(json.dumps(over, ensure_ascii=False)) + 1
+    assert text == (f"推送之后要写下的对应关系记录（{path}）至多有 4097 个字符，超过 SSM 标准参数的上限 4096 个字符；其中镜像 acme:img"
+                    f" 的能力标注（{_LABEL_C}）里的对象占 {caps_size} 个字符。没有推送这个镜像。")
+    assert not any(k in ("login", "push") for k, *_ in c.calls)
+    assert spies.ecr.calls == ["get_authorization_token"] and spies.ecs.calls == []
 
 
 def _interface_plus_one() -> dict:
@@ -1258,7 +1608,7 @@ def test_push_one_rejects_a_bad_variant_name_before_touching_the_container_or_aw
     out, text = _out()
     with pytest.raises(workers.WorkerCommandError, match=said):
         workers._push_one("acme:img", engine="novaact", variant=bad, target=_target(), version=VERSION,
-                          container=c, aws=spies, clock=_at(NOW), out=out)
+                          compared=_matching_compared(), container=c, aws=spies, clock=_at(NOW), out=out)
     assert c.calls == [] and text() == ""
     assert (spies.ssm.calls, spies.ecs.calls, spies.ecr.calls, spies.ddb.calls) == ([], [], [], [])
 
@@ -1319,8 +1669,8 @@ def test_base_sync_and_rederive_judge_the_template_parameter_as_push_does(aws, k
     c = FakeContainer()
     out, _text = _out()
     with pytest.raises(workers.WorkerCommandError) as synced:
-        workers.sync_base(target=_target(), engines=("novaact",), version=VERSION, container=c, aws=spies,
-                          clock=_at(NOW), out=out)
+        workers.sync_base(target=_target(), engines=("novaact",), version=VERSION, compared=_matching_compared(),
+                          container=c, aws=spies, clock=_at(NOW), out=out)
     assert str(synced.value) == str(said.value)
     assert [call[0] for call in c.calls] == ["pull"]
     with pytest.raises(workers.WorkerCommandError) as rederived:
@@ -1527,9 +1877,7 @@ def _write_mapping_to(aws, arn: str, *, variant: str = "late"):
     """另一条命令把 `arn` 写进一条映射（交错用例里摆在某一刻）。"""
     aws.ssm.put_parameter(
         Name=names.ssm_path(PREFIX, names.worker_variant_key("novaact", variant)),
-        Value=json.dumps({"template_arn": "arn:tpl", "revision_arn": arn, "digest": "sha256:" + "0" * 64,
-                          "pushed_at": NOW.isoformat()}),
-        Type="String", Overwrite=True)
+        Value=json.dumps(_record("novaact", revision=arn, digest="sha256:" + "0" * 64)), Type="String", Overwrite=True)
 
 
 def test_cleanup_keeps_within_the_quiet_period(aws):
@@ -2733,19 +3081,69 @@ def test_default_pointer_is_read_as_is_and_any_value_counts_as_present(aws, valu
 
 
 def test_sync_base_pulls_ghcr_and_pushes_as_base(aws):
+    """第 2 步拉执行这次部署的发行版本的基础镜像，走推送同一条路径推成 `base`：在目标引用上读两个标注，记录记下协议版本与能力，
+    digest 取自推送输出（ADR 0038「gherkai deploy 的 worker 镜像四步」第 2 步）。不做 push-worker 开头的数据版本前置：数据版本参数
+    一次也不读（比对由部署四步开头那一次承担，结果经 `compared` 交进来）。"""
     seed_backend(aws)
     c = FakeContainer()
     out, text = _out()
-    results = workers.sync_base(target=_target(), engines=names.ENGINES, version=VERSION, container=c,
-                               aws=aws, clock=_at(NOW), out=out)
+    reading = ReadingSsm(aws.ssm)
+    results = workers.sync_base(target=_target(), engines=names.ENGINES, version=VERSION, compared=_matching_compared(),
+                                container=c, aws=workers.Aws(ssm=reading, ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb),
+                                clock=_at(NOW), out=out)
+    assert names.ssm_path(PREFIX, names.DATA_VERSIONS_KEY) not in reading.reads
     assert [r.variant for r in results] == ["base", "base"]
     pulls = [(ref, platform) for kind, ref, platform in (c_ for c_ in c.calls if c_[0] == "pull")]
     assert pulls == [("ghcr.io/zhiyanliu/gherkai-worker-novaact:1.4.0", "linux/amd64"),
                      ("ghcr.io/zhiyanliu/gherkai-worker-midscene:1.4.0", "linux/amd64")]
     # 推成 variant `base`：ECR 里的 tag 即 `base`、不带发行版本，记录在 `worker-variant/<engine>/base`
-    pushed = [ref for kind, ref, *_ in c.calls if kind == "push"]
-    assert pushed == [f"{REGISTRY}/{names.ecr_repo_name(PREFIX, e)}:base" for e in names.ENGINES]
-    assert all(_mapping(aws, e, "base")["revision_arn"] for e in names.ENGINES)
+    targets = [f"{REGISTRY}/{names.ecr_repo_name(PREFIX, e)}:base" for e in names.ENGINES]
+    assert [ref for kind, ref, *_ in c.calls if kind == "push"] == targets
+    assert [call[1:] for call in c.calls if call[0] == "tag"] == [
+        (f"ghcr.io/zhiyanliu/gherkai-worker-{e}:1.4.0", t) for e, t in zip(names.ENGINES, targets)]
+    assert [ref for kind, ref, *_ in c.calls if kind == "inspect"] == targets      # 标注读自打好 tag 的目标引用
+    for engine, result in zip(names.ENGINES, results):
+        record = _mapping(aws, engine, "base")
+        assert record == {"template_arn": record["template_arn"], "revision_arn": result.revision_arn,
+                          "digest": c.pushed[f"{REGISTRY}/{names.ecr_repo_name(PREFIX, engine)}:base"],
+                          "pushed_at": NOW.isoformat(), "worker_protocol_version": WORKER_PROTOCOL_VERSION,
+                          "capabilities": capabilities_for(engine)}
+
+
+def test_sync_base_rejects_a_base_image_whose_capability_label_names_another_engine_with_exit_1(aws):
+    """同步的基础镜像的能力标注里的引擎不是所同步的那个：在推送与任何 ECS 调用之前拒绝，说明与 push-worker 同一句；在 cdk 之后，
+    部署以退出码 1 结束，接四步共用的收尾句（ADR 0038「镜像标注」段「读出」、「四步的失败语义」）。"""
+    seed_backend(aws)
+    c = FakeContainer(labels=image_labels("midscene"))
+    spies = workers.Aws(ssm=Spy(aws.ssm), ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=aws.ddb)
+    out, text = _out()
+    rc = workers.run_deploy_steps(target=_target(), version=VERSION, container=c, aws=spies, clock=_at(NOW), out=out)
+    assert rc == 1
+    ref = "ghcr.io/zhiyanliu/gherkai-worker-novaact:1.4.0"
+    assert text().endswith(f"镜像 {ref} 的能力标注写的引擎是 midscene，这次推送给的是 novaact。没有推送这个镜像。\n"
+                           f"{workers._steps_unfinished(_target())}")
+    assert not any(call[0] in ("login", "push") for call in c.calls)
+    assert spies.ecs.calls == [] and spies.ecr.calls == ["get_authorization_token"]
+    assert "put_parameter" not in spies.ssm.calls
+
+
+def test_sync_base_rejects_a_base_image_of_another_protocol_version_with_the_three_values_and_exit_1(aws):
+    """同步的基础镜像的协议版本标注与这次部署的命令行工具不同：写镜像、本机与后端三方的值（后端一侧取自部署四步开头那一次读到的），
+    末尾加固定话；在推送与任何 ECS 调用之前结束，部署以退出码 1 结束、接四步共用的收尾句（ADR 0038「gherkai deploy 的 worker 镜像
+    四步」第 2 步、ADR 0037 决策 7「说明的要点」表「推送：协议版本不同」一行）。"""
+    seed_backend(aws)
+    c = FakeContainer(labels=image_labels("novaact", protocol=WORKER_PROTOCOL_VERSION + 1))
+    spies = workers.Aws(ssm=Spy(aws.ssm), ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=aws.ddb)
+    out, text = _out()
+    rc = workers.run_deploy_steps(target=_target(), version=VERSION, container=c, aws=spies, clock=_at(NOW), out=out)
+    assert rc == 1
+    ref = "ghcr.io/zhiyanliu/gherkai-worker-novaact:1.4.0"
+    p = WORKER_PROTOCOL_VERSION
+    assert text().endswith(f"镜像 {ref} 的 worker 协议版本是 {p + 1}，本机 gherkai {VERSION} 是 {p}，这个后端记下的也是 {p}。"
+                           f"没有推送这个镜像。{DATA_VERSIONS_MUST_MATCH}\n{workers._steps_unfinished(_target())}")
+    assert not any(call[0] in ("login", "push") for call in c.calls)
+    assert spies.ecs.calls == [] and spies.ecr.calls == ["get_authorization_token"]
+    assert "put_parameter" not in spies.ssm.calls
 
 
 @pytest.mark.parametrize("dev", [
@@ -2774,38 +3172,46 @@ def test_sync_base_skips_non_pure_release_but_deploy_continues(aws, dev):
                                  )["Parameter"]["Value"] == "base", "第 3 步照常执行"
 
 
-def test_sync_base_pull_failure_points_at_the_half_published_state(aws):
+def test_sync_base_pull_failure_names_the_image_and_the_engines_words_without_asserting_a_cause(aws):
+    """拉不到基础镜像：以退出码 1 结束，说明给出拉的是哪一份与容器引擎的原话，不断定原因（可能是这个版本还没有发布，也可能是出网、
+    限流、鉴权），也不预告重新执行的结果；之后只接四步共用的收尾句（ADR 0038「四步的失败语义」）。"""
     seed_backend(aws)
     c = FakeContainer()
     c.pull_fails = True
     out, text = _out()
     rc = workers.run_deploy_steps(target=_target(), version=VERSION, container=c, aws=aws, clock=_at(NOW), out=out)
     assert rc == 1, "cdk 已成功而后续步骤失败 → 退出码 1"
-    # 断言用户能据以行动的两句：状态（stack 已生效）+ 重新运行哪个命令。
-    assert "拉不到基础镜像" in text() and "半发布态" in text()  # sync_base 自己那条（不是四步兜底行）
-    assert "stack 已生效" in text() and "gherkai deploy" in text()
+    ref = "ghcr.io/zhiyanliu/gherkai-worker-novaact:1.4.0"
+    assert text().endswith(f"拉不到 novaact 的基础镜像 {ref}：模拟 GHCR 拉取失败\n{workers._steps_unfinished(_target())}")
+    for said in ("半发布态", "PyPI", "幂等收敛", "等镜像发布"):
+        assert said not in text()
 
 
 def test_rederive_registers_from_the_new_template_and_retires_the_old(aws):
-    """deploy 改了模板（如 cpu）→ 用**新模板 + 已记录的 digest** 重注册；镜像一个字节不动、`pushed_at` 保留。"""
+    """deploy 改了模板（如 cpu）→ 用**新模板 + 已记录的 digest** 重注册；镜像一个字节不动。改写记录时先读、再改、再写：只换
+    `template_arn` 与 `revision_arn`，`pushed_at`、协议版本、能力与不认识的键（记录顶层与能力对象里的）照原样保留（ADR 0038
+    「gherkai deploy 的 worker 镜像四步」第 4 步）。"""
     seed_backend(aws)
-    _push(aws, FakeContainer(digests=["sha256:" + "3" * 64]))
-    before = _mapping(aws, "novaact", "login")
+    caps = capabilities_for("novaact", session_warmup=False, later_key=[1])
+    _push(aws, FakeContainer(digests=["sha256:" + "3" * 64], labels=image_labels("novaact", capabilities=caps)))
+    path = names.ssm_path(PREFIX, names.worker_variant_key("novaact", "login"))
+    before = {**_mapping(aws, "novaact", "login"), "written_by_a_later_release": {"k": "v"}}
+    aws.ssm.put_parameter(Name=path, Value=json.dumps(before), Type="String", Overwrite=True)
     new_templates = seed_backend(aws, cpu="2048")            # 模拟 cdk 换出新模板 revision
     assert new_templates["novaact"] != before["template_arn"]
 
     out, text = _out()
     results = workers.rederive_variants(target=_target(), engines=("novaact",), version=VERSION,
-                                        aws=aws, clock=_at(NOW), out=out)
+                                        aws=aws, clock=_at(NOW + timedelta(days=3)), out=out)
     after = _mapping(aws, "novaact", "login")
     assert [r.variant for r in results] == ["login"]
-    assert after["template_arn"] == new_templates["novaact"]
     assert after["revision_arn"] != before["revision_arn"]
-    assert after["digest"] == before["digest"] and after["pushed_at"] == before["pushed_at"]
+    assert after == {**before, "template_arn": new_templates["novaact"], "revision_arn": after["revision_arn"]}
+    assert list(after) == list(before)
     td = aws.ecs.describe_task_definition(taskDefinition=after["revision_arn"])["taskDefinition"]
     assert td["cpu"] == "2048", "重派生的意义就在于让既有 variant 跟上模板的新配置"
     assert td["containerDefinitions"][0]["image"].endswith(f"@{before['digest']}")
-    assert _tags(aws, before["revision_arn"])[names.TAG_RETIRED_AT] == NOW.isoformat()
+    assert _tags(aws, before["revision_arn"])[names.TAG_RETIRED_AT] == (NOW + timedelta(days=3)).isoformat()
     assert "运行配置已按本次部署更新" in text()
 
 
@@ -3296,9 +3702,9 @@ def test_mapped_arn_yields_only_a_non_empty_string_revision_arn(revision):
 
 
 def _record_with_revision(revision):
-    """返回一个函数：由 `seed_backend` 的结果给出 `revision_arn` 取给定值、其余键齐全（模板是当前模板）的记录。"""
-    return lambda templates: {"template_arn": templates["novaact"], "revision_arn": revision,
-                              "digest": "sha256:" + "7" * 64, "pushed_at": NOW.isoformat()}
+    """返回一个函数：由 `seed_backend` 的结果给出 `revision_arn` 取给定值、其余五个键齐全（模板是当前模板）的记录。"""
+    return lambda templates: {**_record("novaact", template=templates["novaact"], digest="sha256:" + "7" * 64),
+                              "revision_arn": revision}
 
 
 @pytest.mark.parametrize("value_for", [
@@ -3337,8 +3743,7 @@ def test_a_record_whose_digest_is_not_a_non_empty_string_is_unreadable(aws, dige
     templates = seed_backend(aws)
     old = _register_unmapped(aws, templates, digest="sha256:" + "8" * 64, variant="weird")
     path = names.ssm_path(PREFIX, names.worker_variant_key("novaact", "weird"))
-    raw = json.dumps({"template_arn": templates["novaact"] + "-old", "revision_arn": old, "digest": digest,
-                      "pushed_at": NOW.isoformat()})
+    raw = json.dumps({**_record("novaact", revision=old, template=templates["novaact"] + "-old"), "digest": digest})
     aws.ssm.put_parameter(Name=path, Value=raw, Type="String")
     assert workers.read_mapping(aws.ssm, prefix=PREFIX, engine="novaact", variant="weird") is None
     out, text = _out()
@@ -3354,8 +3759,8 @@ def test_a_record_whose_digest_is_not_a_non_empty_string_is_unreadable(aws, dige
 
 @pytest.mark.parametrize("template", [["arn:tpl"], {"arn": "tpl"}, 5, True], ids=lambda v: type(v).__name__)
 def test_a_record_whose_template_arn_is_not_a_string_is_listed_and_rederived(aws, template):
-    """`template_arn` 只与当前模板比较、不进任何请求：不是字符串的非空值不使记录读不懂（提交时读记录同样不看它）。这条记录照常
-    列出，它与当前模板不相等，重派生按当前模板与记录的 digest 重新注册，记录改写成当前模板。"""
+    """`template_arn` 只与当前模板比较、不进任何请求：不是字符串的非空值不使记录读不懂（提交时的解析经同一处判据，同样只看它在不在、
+    是否为空）。这条记录照常列出，它与当前模板不相等，重派生按当前模板与记录的 digest 重新注册，记录改写成当前模板。"""
     templates = seed_backend(aws)
     assert _push(aws, FakeContainer())[0] == 0
     record = _mapping(aws, "novaact", "login")
@@ -3399,6 +3804,109 @@ def test_a_record_whose_template_arn_is_empty_or_absent_is_skipped_by_listing_an
     assert workers.rederive_variants(target=_target(), engines=("novaact",), version=VERSION, aws=aws,
                                      clock=_at(NOW), out=out) == []
     assert aws.ssm.get_parameter(Name=path)["Parameter"]["Value"] == raw
+
+
+def _unreadable(kind: str, record: dict) -> dict:
+    """在一条读得懂的记录上做出读不懂的那一种（ADR 0038「SSM 参数与命名真源」节「对应关系记录的读写」段）。"""
+    record = dict(record)
+    family_revision = _revision_arn("novaact", 7).rpartition("/")[2]          # `<family>:<编号>`
+    if kind.startswith("no_"):
+        del record[kind[3:]]
+        return record
+    value = {
+        "protocol_zero": ("worker_protocol_version", 0), "protocol_negative": ("worker_protocol_version", -1),
+        "protocol_true": ("worker_protocol_version", True), "protocol_string": ("worker_protocol_version", "2"),
+        "protocol_float": ("worker_protocol_version", 2.0), "protocol_null": ("worker_protocol_version", None),
+        "capabilities_array": ("capabilities", [{"engine": "novaact"}]), "capabilities_string": ("capabilities", "{}"),
+        "capabilities_null": ("capabilities", None),
+        "revision_family_and_number": ("revision_arn", family_revision),
+        "revision_family_only": ("revision_arn", family_revision.rpartition(":")[0]),
+        "revision_of_another_engine": ("revision_arn", _revision_arn("midscene", 7)),
+        "revision_without_number": ("revision_arn", _revision_arn("novaact", 7).rpartition(":")[0]),
+    }[kind]
+    record[value[0]] = value[1]
+    return record
+
+
+UNREADABLE_KINDS = ("no_worker_protocol_version", "protocol_zero", "protocol_negative", "protocol_true", "protocol_string",
+                    "protocol_float", "protocol_null", "no_capabilities", "capabilities_array", "capabilities_string",
+                    "capabilities_null", "revision_family_and_number", "revision_family_only", "revision_of_another_engine",
+                    "revision_without_number")
+
+
+@pytest.mark.parametrize("kind", UNREADABLE_KINDS)
+def test_an_unreadable_record_is_not_listed_not_rederived_and_replaced_whole_by_a_push(aws, kind):
+    """缺协议版本或它不是正整数（布尔值不算）、缺能力或它不是 JSON 对象、`revision_arn` 不是本引擎 family 的完整 revision ARN（只写
+    `<family>:<编号>`、裸的 family 名、别的引擎的、不带编号的）的记录读不懂，判据与提交时读记录同一处：列出不含它；重派生不改写它，
+    即使记录的模板与当前模板不同；推送同名 variant 按映射缺失、整条换新，写出的是六个键、原记录里的键一个不留。"""
+    templates = seed_backend(aws)
+    old = _register_unmapped(aws, templates, digest="sha256:" + "8" * 64)
+    path = names.ssm_path(PREFIX, names.worker_variant_key("novaact", "login"))
+    good = _record("novaact", revision=old, template=templates["novaact"] + "-old", digest="sha256:" + "8" * 64,
+                   kept_only_by_a_rewrite="x")
+    raw = json.dumps(_unreadable(kind, good))
+    aws.ssm.put_parameter(Name=path, Value=raw, Type="String")
+    assert workers.read_mapping(aws.ssm, prefix=PREFIX, engine="novaact", variant="login") is None
+    assert compose.parse_worker_variant_record(json.dumps(good), prefix=PREFIX, engine="novaact") is not None  # 对照：原样读得懂
+    out, text = _out()
+    assert workers.list_workers(target=_target(), cli_version=VERSION, aws=aws, out=out, err=out, as_json=True) == 0, text()
+    assert json.loads(text())["engines"]["novaact"]["variants"] == []
+    out, _text = _out()
+    assert workers.rederive_variants(target=_target(), engines=("novaact",), version=VERSION, aws=aws,
+                                     clock=_at(NOW), out=out) == []
+    assert aws.ssm.get_parameter(Name=path)["Parameter"]["Value"] == raw
+    rc, text = _push(aws, FakeContainer(digests=["sha256:" + "8" * 64]))
+    assert rc == 0, text
+    assert "跳过注册" not in text
+    after = _mapping(aws, "novaact", "login")
+    assert after == {"template_arn": templates["novaact"], "revision_arn": after["revision_arn"], "digest": "sha256:" + "8" * 64,
+                     "pushed_at": NOW.isoformat(), "worker_protocol_version": P, "capabilities": capabilities_for("novaact")}
+    assert after["revision_arn"] != old
+
+
+_SAME_IMAGE_UNREADABLE = (*(k for k in UNREADABLE_KINDS if not k.startswith("revision_")), "revision_short_form_of_the_same")
+
+
+@pytest.mark.parametrize("kind", _SAME_IMAGE_UNREADABLE)
+def test_a_push_of_the_same_image_does_not_keep_an_unreadable_record_of_it(aws, kind):
+    """记录的模板是当前模板、digest 与这次推送的相同、所指 revision 仍为 ACTIVE，只是协议版本或能力读不懂，或 `revision_arn` 写成
+    同一个 revision 的 `<family>:<编号>`：推送照样按映射缺失处理（ADR 0038「push-worker 流程」步 5），不跳过注册，新注册一个
+    revision，记录整条换新，协议版本与能力取自这次读出的标注、推送时刻是这一次的。这样的记录若被沿用，提交时一直读不懂，按说明重推
+    这个镜像也换不掉它。"""
+    templates = seed_backend(aws)
+    digest = "sha256:" + "8" * 64
+    assert _push(aws, FakeContainer(digests=[digest]))[0] == 0
+    first = _mapping(aws, "novaact", "login")
+    if kind == "revision_short_form_of_the_same":
+        broken = {**first, "revision_arn": first["revision_arn"].rpartition("/")[2]}
+    else:
+        broken = _unreadable(kind, first)
+    path = names.ssm_path(PREFIX, names.worker_variant_key("novaact", "login"))
+    aws.ssm.put_parameter(Name=path, Value=json.dumps({**broken, "kept_only_by_a_rewrite": "x"}), Type="String",
+                          Overwrite=True)
+    later = NOW + timedelta(minutes=5)
+    rc, text = _push(aws, FakeContainer(digests=[digest]), now=later)
+    assert rc == 0, text
+    assert "跳过注册" not in text
+    after = _mapping(aws, "novaact", "login")
+    assert after == {"template_arn": templates["novaact"], "revision_arn": after["revision_arn"], "digest": digest,
+                     "pushed_at": later.isoformat(), "worker_protocol_version": P, "capabilities": capabilities_for("novaact")}
+    assert after["revision_arn"] != first["revision_arn"] and after["revision_arn"] in _revisions(aws, "novaact")
+
+
+def test_a_push_of_a_new_image_replaces_a_readable_record_whole(aws):
+    """推送换了镜像是整条换新（ADR 0038「push-worker 流程」步 7）：原记录里读方不认识的键不带进新记录，协议版本与能力取自这次的标注。"""
+    seed_backend(aws)
+    assert _push(aws, FakeContainer(digests=["sha256:" + "1" * 64]))[0] == 0
+    path = names.ssm_path(PREFIX, names.worker_variant_key("novaact", "login"))
+    aws.ssm.put_parameter(Name=path, Value=json.dumps({**_mapping(aws, "novaact", "login"), "extra": 1}), Type="String",
+                          Overwrite=True)
+    caps = capabilities_for("novaact", session_warmup=True)
+    rc, text = _push(aws, FakeContainer(digests=["sha256:" + "2" * 64], labels=image_labels("novaact", capabilities=caps)))
+    assert rc == 0, text
+    after = _mapping(aws, "novaact", "login")
+    assert set(after) == {"template_arn", "revision_arn", "digest", "pushed_at", "worker_protocol_version", "capabilities"}
+    assert (after["digest"], after["capabilities"]) == ("sha256:" + "2" * 64, caps)
 
 
 # 契约页的切节与键名提取规则同 cli/tests/test_cli_json_contract.py 的 `_sections` 与 `_documented_keys`（同源复制，改一处须同步另一处）。

@@ -77,15 +77,24 @@ def _push_image(ecr, engine: str, tag: str) -> str:
     return resp["image"]["imageId"]["imageDigest"]
 
 
+def _capabilities(engine: str) -> dict:
+    return {"engine": engine, "targets": [{"device": "desktop", "ui_kinds": ["web"]}], "session_warmup": True}
+
+
+def _record(engine: str, *, revision_arn: str, digest: str) -> dict:
+    """推送写出的六个键的记录。"""
+    return {"template_arn": f"arn:aws:ecs:us-east-1:1:task-definition/tpl-{engine}:1", "revision_arn": revision_arn,
+            "digest": digest, "pushed_at": "2026-09-08T00:00:00Z", "worker_protocol_version": 2,
+            "capabilities": _capabilities(engine)}
+
+
 def _seed(aws, *, variant: str, engines=("novaact",), set_default: bool = True) -> dict[str, dict]:
     """把一个 variant 完整落到 SSM + ECS + ECR（即 push-worker 走完八步后的稳态；ECR 里的 tag 即 variant 名）。返回各引擎的记录。"""
     out: dict[str, dict] = {}
     for engine in engines:
         digest = _push_image(aws["ecr"], engine, variant)
         revision_arn = _register_revision(aws["ecs"], engine)
-        rec = {"template_arn": f"arn:aws:ecs:us-east-1:1:task-definition/tpl-{engine}:1",
-               "revision_arn": revision_arn, "digest": digest,
-               "pushed_at": "2026-09-08T00:00:00Z"}
+        rec = _record(engine, revision_arn=revision_arn, digest=digest)
         aws["ssm"].put_parameter(
             Name=names.ssm_path(_PREFIX, names.worker_variant_key(engine, variant)),
             Value=json.dumps(rec), Type="String", Overwrite=True)
@@ -114,6 +123,27 @@ def test_variant_none_uses_default_pointer(aws):
     assert r.engine == "novaact" and r.variant == "base"
     assert r.revision_arn == recs["novaact"]["revision_arn"]
     assert r.digest == recs["novaact"]["digest"]
+
+
+def test_resolution_carries_the_protocol_version_capabilities_and_push_time_of_the_record(aws):
+    """解析结果带出同一次读到的记录里的协议版本、能力（原样，含不认识的键）与推送时刻（ADR 0038「运行时与 preflight」节协议版本与
+    能力两项：提交与 doctor 拿它们比与核）；记录里不认识的键不影响解析。"""
+    recs = _seed(aws, variant="base")
+    rec = {**recs["novaact"], "worker_protocol_version": 9, "capabilities": {**_capabilities("novaact"), "later": [1]},
+           "pushed_at": "2026-10-01T08:00:00+00:00", "written_by_a_later_release": True}
+    aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.worker_variant_key("novaact", "base")),
+                             Value=json.dumps(rec), Type="String", Overwrite=True)
+    r = _resolve(aws)["novaact"]
+    assert (r.worker_protocol_version, r.capabilities, r.pushed_at) == (9, rec["capabilities"], "2026-10-01T08:00:00+00:00")
+
+
+@pytest.mark.parametrize("pushed_at", [None, 5, ["x"]], ids=["null", "number", "array"])
+def test_a_push_time_that_is_not_a_string_is_carried_as_none(aws, pushed_at):
+    """推送时刻只用于说明：不是字符串时解析照常、带出 None，不使记录读不懂。"""
+    recs = _seed(aws, variant="base")
+    aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.worker_variant_key("novaact", "base")),
+                             Value=json.dumps({**recs["novaact"], "pushed_at": pushed_at}), Type="String", Overwrite=True)
+    assert _resolve(aws)["novaact"].pushed_at is None
 
 
 def test_explicit_variant_ignores_default_pointer(aws):
@@ -214,8 +244,7 @@ def test_digest_not_in_ecr_is_a_miss(aws):
     """
     revision_arn = _register_revision(aws["ecs"], "novaact")
     aws["ecr"].create_repository(repositoryName=names.ecr_repo_name(_PREFIX, "novaact"))
-    rec = {"template_arn": "arn:tpl", "revision_arn": revision_arn,
-           "digest": "sha256:" + "0" * 64, "pushed_at": "2026-09-08T00:00:00Z"}
+    rec = _record("novaact", revision_arn=revision_arn, digest="sha256:" + "0" * 64)
     aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.worker_variant_key("novaact", "base")),
                              Value=json.dumps(rec), Type="String", Overwrite=True)
     aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.WORKER_DEFAULT_KEY),
@@ -226,9 +255,11 @@ def test_digest_not_in_ecr_is_a_miss(aws):
 
 
 def test_deleted_revision_is_a_miss(aws):
-    """映射里的 revision 根本不可 Describe（不存在；真实 ECS 对从未注册过的 revision 返回 ClientException，ADR 0038 实测项 11）→ miss。"""
+    """映射里的 revision 根本不可 Describe（本引擎 family 里从未注册过的编号；真实 ECS 对从未注册过的 revision 返回 ClientException，
+    ADR 0038 实测项 11）→ miss。"""
     recs = _seed(aws, variant="base")
-    rec = dict(recs["novaact"], revision_arn="arn:aws:ecs:us-east-1:123456789012:task-definition/gone:9")
+    family = names.task_def_name(_PREFIX, "novaact")
+    rec = dict(recs["novaact"], revision_arn=f"arn:aws:ecs:us-east-1:123456789012:task-definition/{family}:99")
     aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.worker_variant_key("novaact", "base")),
                              Value=json.dumps(rec), Type="String", Overwrite=True)
     with pytest.raises(compose.WorkerVariantError) as e:
@@ -499,28 +530,73 @@ def test_one_engine_missing_fails_whole_resolution(aws):
     assert str(e.value) == _miss("midscene", "base")
 
 
-def test_malformed_ssm_record_is_named(aws):
-    """SSM 值不是合法 JSON（人手改坏）→ 点名是哪个参数坏了，不让 JSONDecodeError 原样抛出。"""
-    aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.worker_variant_key("novaact", "base")),
-                             Value="{不是 JSON", Type="String", Overwrite=True)
-    with pytest.raises(compose.WorkerVariantError) as e:
-        _resolve(aws, variant="base")
-    assert "worker-variant/novaact/base" in str(e.value)
+class _NoCalls:
+    """一调用即失败的句柄：读不懂的记录不交给 ECS 与 ECR 的请求。"""
+
+    def __getattr__(self, name):
+        raise AssertionError(f"读不懂的记录不该走到 {name}")
 
 
-@pytest.mark.parametrize("key", ["revision_arn", "digest"])
-@pytest.mark.parametrize("value", [["x"], {"a": 1}, 5, True, None, ""], ids=lambda v: type(v).__name__ + (repr(v) if v == "" else ""))
-def test_record_whose_revision_arn_or_digest_is_not_a_string_is_named(aws, key, value):
-    """记录里的 `revision_arn` 或 `digest` 不是非空字符串（数组、对象、数字、布尔、null、空串）→ 点名这条记录的那一句，不把这个值
-    交给 ECS 或 ECR 的请求（那会在请求的参数校验处失败、不点名记录）。"""
+def _unreadable(kind: str, rec: dict) -> str:
+    """在一条读得懂的记录上做出读不懂的那一种，返回参数的原值（ADR 0038「SSM 参数与命名真源」节「对应关系记录的读写」段）。"""
+    family = names.task_def_name(_PREFIX, "novaact")
+    full = f"arn:aws:ecs:us-east-1:123456789012:task-definition/{family}:1"
+    raw = {"not_json": "{不是 JSON", "array": json.dumps([rec]), "deep": "[" * 100000}.get(kind)
+    if raw is not None:
+        return raw
+    rec = dict(rec)
+    key, value = {
+        "no_protocol": ("worker_protocol_version", None), "protocol_zero": ("worker_protocol_version", 0),
+        "protocol_true": ("worker_protocol_version", True), "protocol_string": ("worker_protocol_version", "2"),
+        "protocol_float": ("worker_protocol_version", 2.0),
+        "no_capabilities": ("capabilities", None), "capabilities_array": ("capabilities", []),
+        "capabilities_string": ("capabilities", "{}"),
+        "revision_family_and_number": ("revision_arn", f"{family}:1"), "revision_family_only": ("revision_arn", family),
+        "revision_of_another_engine": ("revision_arn", full.replace("novaact", "midscene")),
+        "revision_without_number": ("revision_arn", full.rpartition(":")[0]),
+        "revision_list": ("revision_arn", [full]), "revision_empty": ("revision_arn", ""),
+        "digest_number": ("digest", 5), "digest_empty": ("digest", ""), "no_digest": ("digest", None),
+        "no_template": ("template_arn", None), "template_empty": ("template_arn", ""),
+    }[kind]
+    if value is None:
+        del rec[key]
+    else:
+        rec[key] = value
+    return json.dumps(rec)
+
+
+UNREADABLE = ("not_json", "array", "deep", "no_protocol", "protocol_zero", "protocol_true", "protocol_string", "protocol_float",
+              "no_capabilities", "capabilities_array", "capabilities_string", "revision_family_and_number",
+              "revision_family_only", "revision_of_another_engine", "revision_without_number", "revision_list",
+              "revision_empty", "digest_number", "digest_empty", "no_digest", "no_template", "template_empty")
+
+
+@pytest.mark.parametrize("kind", UNREADABLE)
+def test_an_unreadable_record_is_the_same_miss_as_a_missing_one(aws, kind):
+    """记录读不懂（不是 JSON 对象；`revision_arn` 不是本引擎 family 的完整 revision ARN——只写 `<family>:<编号>` 或裸的 family 名的，
+    交给 ECS 会被解析成那个编号或最新的 ACTIVE revision；`digest` 不是非空字符串；`template_arn` 缺席或为空；协议版本缺席或不是正整数；
+    能力缺席或不是对象）：提交时按这个引擎没有可用的镜像处理，与记录缺失同一句说明（ADR 0038「运行时与 preflight」节存在性一项）；
+    读不懂的值不交给 ECS 与 ECR 的请求。"""
     recs = _seed(aws, variant="base")
-    rec = dict(recs["novaact"], **{key: value})
     path = names.ssm_path(_PREFIX, names.worker_variant_key("novaact", "base"))
-    aws["ssm"].put_parameter(Name=path, Value=json.dumps(rec), Type="String", Overwrite=True)
+    aws["ssm"].put_parameter(Name=path, Value=_unreadable(kind, recs["novaact"]), Type="String", Overwrite=True)
     with pytest.raises(compose.WorkerVariantError) as e:
-        _resolve(aws, variant="base")
-    assert str(e.value) == f"SSM 参数 {path!r} 的记录缺 revision_arn/digest——重推该 variant 可覆盖修复。"
-    assert e.value.engine == "novaact"
+        compose.resolve_worker_variant(prefix=_PREFIX, region=_REGION, variant="base", engines=["novaact"],
+                                       ssm=aws["ssm"], ecs=_NoCalls(), ecr=_NoCalls())
+    assert str(e.value) == _miss("novaact", "base")
+    assert (e.value.engine, e.value.variant) == ("novaact", "base")
+
+
+def test_the_shared_criterion_reads_a_record_as_written(aws):
+    """读得懂的记录：`parse_worker_variant_record` 给出各字段，`data` 是整个对象（含不认识的键，重派生在它上面改写）。"""
+    rec = _record("novaact", revision_arn=f"arn:aws:ecs:us-east-1:1:task-definition/{names.task_def_name(_PREFIX, 'novaact')}:3",
+                  digest="sha256:" + "1" * 64)
+    rec["later"] = {"k": 1}
+    got = compose.parse_worker_variant_record(json.dumps(rec), prefix=_PREFIX, engine="novaact")
+    assert got == compose.WorkerVariantRecord(data=rec, template_arn=rec["template_arn"], revision_arn=rec["revision_arn"],
+                                              digest=rec["digest"], pushed_at=rec["pushed_at"], worker_protocol_version=2,
+                                              capabilities=rec["capabilities"])
+    assert compose.parse_worker_variant_record(json.dumps(rec), prefix=_PREFIX, engine="midscene") is None
 
 
 class _NoReads:

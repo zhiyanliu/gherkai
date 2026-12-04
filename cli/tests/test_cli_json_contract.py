@@ -39,6 +39,13 @@ SECTION_REFS: dict[str, dict[str, str]] = {
     "explain": {"sessions": "run", "report_refs": "run", "votes": "run"},
 }
 
+def _resolution(engine: str, variant: str) -> compose.WorkerResolution:
+    """`resolve_worker_variant` 替身给出的一个引擎的解析结果：记录里的协议版本与本命令行工具相同、能力对象是最小的一份。"""
+    return compose.WorkerResolution(engine=engine, variant=variant, revision_arn=f"arn:{engine}:7", digest="sha256:0",
+                                    worker_protocol_version=WORKER_PROTOCOL_VERSION,
+                                    capabilities={"engine": engine, "targets": [{"device": "desktop", "ui_kinds": ["web"]}]},
+                                    pushed_at="2026-09-08T00:00:00+00:00")
+
 
 def _sections() -> dict[str, str]:
     """契约页按 `## ` 标题切节：键是标题里 `gherkai` 之后的命令名（`run`、`list-deterministic`、`deploy list-workers`…，
@@ -481,7 +488,7 @@ def test_doctor_cloud_json_keys_are_documented(monkeypatch, capsys):
     monkeypatch.setattr(m.compose, "preflight_cloud_resources", lambda **kw: None)
     monkeypatch.setattr(m.compose, "read_worker_default", lambda **kw: "base")
     monkeypatch.setattr(m.compose, "resolve_worker_variant", lambda **kw: {
-        e: compose.WorkerResolution(engine=e, variant=kw["variant"], revision_arn=f"arn:{e}:7", digest="sha256:0")
+        e: _resolution(e, kw["variant"])
         for e in kw["engines"]})
     monkeypatch.setattr(m.compose, "read_task_def_stop_timeout",
                         lambda revision_arn, *, engine, region=None, profile=None, ecs=None: 120)

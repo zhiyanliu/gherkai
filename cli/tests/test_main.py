@@ -30,6 +30,14 @@ from _fake_worker import FAKE_MIN_GRACE_S, FAKE_MODEL_ID  # 假 worker 自报的
 _REAL_QUERY_CAPABILITIES = compose.query_capabilities
 
 
+def _resolution(engine: str, variant: str) -> compose.WorkerResolution:
+    """`resolve_worker_variant` 替身给出的一个引擎的解析结果：记录里的协议版本与本命令行工具相同、能力对象是最小的一份。"""
+    return compose.WorkerResolution(engine=engine, variant=variant, revision_arn=f"arn:{engine}:7", digest="sha256:0",
+                                    worker_protocol_version=WORKER_PROTOCOL_VERSION,
+                                    capabilities={"engine": engine, "targets": [{"device": "desktop", "ui_kinds": ["web"]}]},
+                                    pushed_at="2026-09-08T00:00:00+00:00")
+
+
 def _execution(run_meta, results, stopped_by=None) -> Execution:
     """假 schedule 交回的执行事实：判出结果的 job、余下的 job 不再启动的来源（没有为 None）；墙钟时长取 0。"""
     return Execution(run_meta=run_meta, results=tuple(results), stopped_by=stopped_by, duration_ms=0.0)
@@ -3128,7 +3136,7 @@ def test_doctor_no_engine_at_all_fails_locally_but_not_for_cloud(monkeypatch, ca
     monkeypatch.setattr(m.compose, "preflight_cloud_resources", lambda **kw: preflights.append(kw))
     monkeypatch.setattr(m.compose, "read_worker_default", lambda **kw: "base")
     monkeypatch.setattr(m.compose, "resolve_worker_variant", lambda **kw: {
-        e: compose.WorkerResolution(engine=e, variant=kw["variant"], revision_arn=f"arn:{e}:7", digest="sha256:0") for e in kw["engines"]})
+        e: _resolution(e, kw["variant"]) for e in kw["engines"]})
     _stub_device_farm(monkeypatch)
     assert m.main(["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"]) == 0
     doc = json.loads(capsys.readouterr().out)
@@ -3181,7 +3189,7 @@ def _cloud_backend_ok(monkeypatch):
     monkeypatch.setattr(m.compose, "preflight_cloud_resources", lambda **kw: None)
     monkeypatch.setattr(m.compose, "read_worker_default", lambda **kw: "base")
     monkeypatch.setattr(m.compose, "resolve_worker_variant", lambda **kw: {
-        e: compose.WorkerResolution(engine=e, variant=kw["variant"], revision_arn=f"arn:{e}:7", digest="sha256:0")
+        e: _resolution(e, kw["variant"])
         for e in kw["engines"]})
     _stub_device_farm(monkeypatch)
 
@@ -3208,7 +3216,7 @@ def test_doctor_cloud_variant_resolution_passes_no_release_version(monkeypatch, 
 
     def resolve(**kw):
         asked.append(kw)
-        return {e: compose.WorkerResolution(engine=e, variant=kw["variant"], revision_arn=f"arn:{e}:7", digest="sha256:0")
+        return {e: _resolution(e, kw["variant"])
                 for e in kw["engines"]}
     monkeypatch.setattr(m.compose, "resolve_worker_variant", resolve)
     _stub_stop_timeout(monkeypatch, 120)
@@ -3299,7 +3307,7 @@ def test_doctor_cloud_worker_grace_single_revision_without_its_local_worker_is_u
         eng = kw["engines"][0]
         if eng != "midscene":
             raise compose.WorkerVariantError("没有映射", engine=eng)
-        return {eng: compose.WorkerResolution(engine=eng, variant=kw["variant"], revision_arn=f"arn:{eng}:7", digest="sha256:0")}
+        return {eng: _resolution(eng, kw["variant"])}
     monkeypatch.setattr(m.compose, "resolve_worker_variant", resolve)
     asked: list[tuple] = []
     _stub_stop_timeout(monkeypatch, 120, asked)
