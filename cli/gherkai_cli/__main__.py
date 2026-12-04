@@ -85,6 +85,7 @@ from gherkai_cli.submission import (
     local_app_bucket as _local_app_bucket,
     local_project_arn_value as _local_project_arn_value,
     require_device_selections as _require_device_selections,
+    session_warmup_rejection as _session_warmup_rejection,
     target_rejections as _target_rejections,
 )
 
@@ -720,9 +721,11 @@ def _preflight_engine_refusals(engine: str, engine_jobs, steps_dir: str | None, 
     if not check.available:
         return [_self_describe_failure(engine, check.failure, outcome="拒绝运行")]
     caps = check.capabilities
-    if require_session_warmup and caps.get(compose.SESSION_WARMUP_KEY) is not True:
-        # 能力不满足，不是数据版本不合：给出改法，不提发行版本、不加固定话（ADR 0051 决策 13「能力与拒绝点」）
-        return [f"引擎 {engine} 的 worker 不支持本机应用测试需要的会话预热（--expose-local），没有执行。请换用支持它的引擎。"]
+    # 会话预热与云端提交按所选变体的记录核对是同一个判断（ADR 0051 决策 13「能力与拒绝点」）；它不满足即不再核这个引擎的目标，
+    # 云端在一个引擎之内是同一次序（`_cloud_worker_image_refusals`）
+    refused = _session_warmup_rejection(engine, caps) if require_session_warmup else None
+    if refused is not None:
+        return [refused]
     # 都在建立任何会话之前拒绝，不产生费用；归类为用例契约违约（改法在用例或命令行上）
     return _target_rejections(engine_jobs, caps)
 
@@ -975,7 +978,8 @@ def _doctor_cloud(args, target, add, cred_fail: str) -> None:
         add("backend", "reachability", True, "未查：AWS 身份检查未通过", skipped=True)  # 失败本身由上一行必修项报
         return
     add("aws", "identity", True, f"身份 {ident['arn']}")
-    if not _doctor_data_versions(target, add):
+    compared = _doctor_data_versions(target, add)
+    if compared is None:
         for name in ("resources", "worker.default", "devices.project"):
             add("backend", name, True, "未查：后端的数据版本检查未通过", skipped=True)  # 问题本身由上一行报
         return
@@ -991,13 +995,14 @@ def _doctor_cloud(args, target, add, cred_fail: str) -> None:
             err or "运行状态表、events 表、cluster、两引擎 task-def、三个 Lambda 都在；报告前缀与 --report-dir 一致")
     except Exception as e:
         add("backend", "resources", False, f"探资源失败：{e}")
-    _doctor_worker_variants(target, add)
+    # 默认变体的逐引擎行拿镜像的协议版本与这一次读到的后端值比，不另读一次数据版本参数
+    _doctor_worker_variants(target, add, backend_protocol_version=compared.backend.values[_names.WORKER_PROTOCOL_FIELD])
     _doctor_devices(target, add)
 
 
-def _doctor_data_versions(target, add) -> bool:
-    """doctor 的必修行 `backend.data_versions`（ADR 0041 决策四，比对规则在 ADR 0037 决策 7「各入口比什么」的 doctor 一段），返回这一行
-    是否通过。
+def _doctor_data_versions(target, add) -> "_data_versions.DataVersionsComparison | None":
+    """doctor 的必修行 `backend.data_versions`（ADR 0041 决策四，比对规则在 ADR 0037 决策 7「各入口比什么」的 doctor 一段）。这一行通过时
+    返回这一次的比较结果（读到的三个值在其中），没有通过（未通过或失败）时返回 None。
 
     按云端提交要的条件比：接口版本、记录格式版本与本 CLI 的 worker 协议版本三对都与后端相同才通过；参数不存在或读不懂是查过、未通过；
     读参数本身失败时这一行失败，说明点名参数与原错误。读与比经云端各命令开头的同一个函数（`data_versions.compare_with_backend`），说明是
@@ -1009,18 +1014,18 @@ def _doctor_data_versions(target, add) -> bool:
         compared = _data_versions.compare_with_backend(prefix=target.prefix, region=target.region, profile=target.profile)
     except _data_versions.DataVersionsReadError as e:
         add("backend", "data_versions", False, str(e), data_versions={"cli": local, "backend": None})
-        return False
+        return None
     except Exception as e:  # 读函数之外的意外（如缺 boto3）：同样是这一行的检查失败，不让 doctor 以回溯结束
         path = _names.ssm_path(target.prefix, _names.DATA_VERSIONS_KEY)
         add("backend", "data_versions", False, f"读取 {path}（这个后端记下的数据版本）出错：{e}",
             data_versions={"cli": local, "backend": None})
-        return False
+        return None
     passed = not compared.mismatches
     backend = compared.backend.values
     add("backend", "data_versions", passed,
         _data_versions.doctor_detail(compared, cli_version=_installed_version(), release=_backend_release(target)),
         data_versions={"cli": dict(compared.local), "backend": dict(backend) if backend is not None else None})
-    return passed
+    return compared if passed else None
 
 
 def _deploy_cmd(target: "compose.CloudTarget", rest: str = "…") -> str:
@@ -1029,11 +1034,16 @@ def _deploy_cmd(target: "compose.CloudTarget", rest: str = "…") -> str:
     return compose.deploy_command(rest=rest, prefix=target.prefix, region=target.region)
 
 
-def _doctor_worker_variants(target, add) -> None:
-    """doctor 的 `backend.worker.*` 各行：默认 variant 指针 → 逐引擎解析 → 聚合项 → 停止宽限比对。指针缺失、读不到或读到的值
-    不是合法的 variant 名即止于本组。"""
-    # 默认 worker variant：先读指针，再**逐引擎**解析（单引擎团队不必为另一个引擎推镜像，同 submit 只按用到的引擎判），
-    # 至少一个引擎解析得开即算过（聚合项 worker.any，对称 engines.any）
+def _doctor_worker_variants(target, add, *, backend_protocol_version: int) -> None:
+    """doctor 的 `backend.worker.*` 各行：默认 variant 指针 → 逐引擎解析并判镜像能不能用 → 聚合项 → 停止宽限比对。指针缺失、读不到或
+    读到的值不是合法的 variant 名即止于本组。
+
+    逐引擎行（可选项）与云端提交是同一个判断（ADR 0037 决策 7「各入口比什么」的 doctor 一段云端一条、ADR 0041 决策四 `backend` 一条）：
+    存在性之后经 `compose.check_variant_image` 拿镜像记下的 worker 协议版本与后端的比（`backend_protocol_version` 取自 `backend.data_versions`
+    那一次读数），相同之后按本 CLI 的契约校验记录里的能力对象；协议版本不同或能力对象不合约定时这个引擎不可用，说明只陈述事实、不加
+    固定话（doctor 照常往下查）。可用时说明带上镜像的 worker 协议版本。聚合项 `worker.any` 只计可用的引擎，必修。停止宽限比对的是
+    task-def 的停止宽限，与镜像能不能用无关，照旧对解析到 revision 的引擎都比。"""
+    # 默认 worker variant：先读指针，再**逐引擎**解析（单引擎团队不必为另一个引擎推镜像，同 submit 只按用到的引擎判）
     try:
         default_variant = compose.read_worker_default(prefix=target.prefix, region=target.region, profile=target.profile)
     except Exception as e:
@@ -1053,21 +1063,31 @@ def _doctor_worker_variants(target, add) -> None:
             f"读到的值不能用作 variant 名。{e}提交时用 --worker-variant 显式指定，或请部署方重设默认指针")
         return
     add("backend", "worker.default", True, f"默认 variant {default_variant}", required=False)
-    resolved_any = False
+    usable_any = False
     revisions: dict[str, str] = {}  # 引擎 → 已解析的 revision ARN（供下面的停止宽限比对，只比解析得开的）
     for eng in sorted(_names.ENGINES):
         try:
             res = compose.resolve_worker_variant(
                 prefix=target.prefix, variant=default_variant, engines=[eng],
-                region=target.region, profile=target.profile)
-            resolved_any = True
-            revisions[eng] = res[eng].revision_arn
-            add("backend", f"worker.{eng}", True, f"variant {res[eng].variant} → {res[eng].revision_arn}", required=False)
+                region=target.region, profile=target.profile)[eng]
         except Exception as e:
             add("backend", f"worker.{eng}", False, str(e), required=False)
-    add("backend", "worker.any", resolved_any,
-        "至少一个引擎解析到 worker 镜像" if resolved_any
-        else "两个引擎都解析不到默认 variant 的镜像：云端后端一个 job 也起不来（见上各引擎那行的指引）")
+            continue
+        revisions[eng] = res.revision_arn
+        check = compose.check_variant_image(res, backend_protocol_version=backend_protocol_version)
+        if not check.protocol_matches:
+            add("backend", f"worker.{eng}", False,
+                _data_versions.variant_image_mismatch(res, backend=backend_protocol_version), required=False)
+        elif check.violations:
+            add("backend", f"worker.{eng}", False,
+                check.capability_reason(prefix=target.prefix, cli_version=_installed_version()), required=False)
+        else:
+            usable_any = True
+            add("backend", f"worker.{eng}", True,
+                f"variant {res.variant} → {res.revision_arn}（镜像的 worker 协议版本 {res.worker_protocol_version}）", required=False)
+    add("backend", "worker.any", usable_any,
+        "至少一个引擎的默认 variant 镜像可用" if usable_any
+        else "两个引擎的默认 variant 镜像都不可用：云端后端一个 job 也起不来（见上各引擎那行）")
     _doctor_worker_grace(target, add, revisions)
 
 
@@ -1099,7 +1119,7 @@ def _doctor_devices(target, add) -> None:
         return
     if project_arn is None:
         add("backend", "devices.project", False,
-            "部署未启用设备支持：这个后端部署时没有建立 Device Farm 项目（部署版本早于本功能，或部署方没有 Device Farm 权限），"
+            "部署未启用设备支持：这个后端部署时没有建立 Device Farm 项目（部署方没有 Device Farm 权限时如此），"
             f"带设备目标的云端 run 会在提交前被拒。需要时请部署方用有 Device Farm 权限的凭证重新执行 {_deploy_cmd(target)}",
             required=False)
         return
@@ -1936,7 +1956,7 @@ def _cmd_plan(args) -> int:
         if isinstance(caps, compose.WorkerUnavailableError):
             if any(not j.target.is_desktop for j in engine_jobs):
                 _progress(f"（目标核对降级）引擎 {engine} 的能力自述取不到，该引擎 job 的测试目标未核对——不受支持的目标仍会在执行前被拒绝："
-                          f"本机后端由执行前预检拒绝，云端最迟由 worker 在建会话前自检拒绝：{caps}")
+                          f"本机后端由执行前预检拒绝，云端后端在提交时按所选变体的登记拒绝：{caps}")
             continue
         rejections.extend(_target_rejections(engine_jobs, caps))
     if rejections:
@@ -2308,17 +2328,21 @@ def _cloud_submit_data_versions_gate(target, compared: "_data_versions.DataVersi
     return None
 
 
-def _cloud_worker_variant_gate(args, target, engines) -> "int | dict":
+def _cloud_worker_variant_gate(args, target, jobs, *, backend_protocol_version: int) -> "int | dict":
     """cloud preflight 的**第三道闸**：把 `--worker-variant`（缺省为部署级默认指针）解析成本 run 用到的
-    每个引擎的 task-def revision（ADR 0038「运行时与 preflight」）。放行 → `{engine: WorkerResolution}`；拦下 → 2。
+    每个引擎的 task-def revision，再核所选镜像能不能用于这个 run（ADR 0038「运行时与 preflight」三项：存在性、协议版本、能力）。
+    放行 → `{engine: WorkerResolution}`；拦下 → 2。
 
     **排在开头的数据版本比对与资源 preflight 之后**（ADR 0038「运行时与 preflight」节）：前两项比不上时重推镜像解决不了
     问题，先报「没有读到有效登记」会让部署方白推一轮镜像。
-    **engines 只含本 run 真用到的引擎**——对齐既有 task-def 判据「不探全注册表，没用到的引擎不该拦」：单引擎
+    **只按本 run 真用到的引擎判**（取自 jobs）——对齐既有 task-def 判据「不探全注册表，没用到的引擎不该拦」：单引擎
     团队不必为另一个引擎凭空推镜像。
     **严格以退出码 2 结束、不回落默认**：静默换一套确定性 step 集与「不判 steps 内容」的分工矛盾（ADR 0038 被拒方案）；
-    说明由 `WorkerVariantError` 自带，此处原样转述。解析不取发行版本（variant 名与记录键都不带它）。
+    存在性的说明由 `WorkerVariantError` 自带，此处原样转述。解析不取发行版本（variant 名与记录键都不带它）。
+    解析之后的协议版本与能力两项见 `_cloud_worker_image_refusals`；`backend_protocol_version` 是命令开头那一次读到的后端的 worker 协议
+    版本，不另读一次。三项都过才打印各引擎解析到的 variant 与 digest。
     """
+    engines = sorted({j.engine for j in jobs})
     try:
         resolutions = compose.resolve_worker_variant(
             prefix=target.prefix, variant=getattr(args, "worker_variant", None),
@@ -2342,10 +2366,51 @@ def _cloud_worker_variant_gate(args, target, engines) -> "int | dict":
                       f"或探 ECS/ECR——凭证/region/权限？）：{e}")
             return 2
         raise
+    refusals = _cloud_worker_image_refusals(args, target, jobs, resolutions, backend_protocol_version=backend_protocol_version)
+    if refusals:
+        for line in refusals:
+            _progress(line)
+        return 2
     for engine in sorted(resolutions):  # 唯一的调用方 submit 没有 --quiet，恒打印（同它其它进度行）
         r = resolutions[engine]
         _progress(f"{engine}: variant {r.variant} · digest {_names.short_digest(r.digest)} · revision {r.revision_arn}")
     return resolutions
+
+
+def _cloud_worker_image_refusals(args, target, jobs, resolutions: dict, *, backend_protocol_version: int) -> list[str]:
+    """变体解析之后，逐个用到的引擎核所选镜像（ADR 0038「运行时与 preflight」协议版本与能力两项、ADR 0037 决策 7「云端 submit 的各种
+    组合」表）；返回给使用方的各句，空表即都过。不在第一个被拒的引擎处停下：每个引擎都核，各给自己的说明。
+
+    - 协议版本：经 `compose.check_variant_image` 拿记录里的值与后端的比，与 doctor 的逐引擎行同一个判断。有引擎不同时只报这一项：每个
+      不同的引擎一行，另读一次版本戳放进说明，末尾的「没有写下任何记录。」与固定话只出现一次（`data_versions.submit_image_mismatch_message`）；
+      协议版本都相同才往下，表里能力两行的前提就是协议版本都相同。
+    - 能力对象：协议版本相同之后按本 CLI 的契约校验，不合约定的引擎一句，点名这个变体在这个引擎上的记录与全部不合项，不加固定话。
+    - 能力满足这个 run：能力对象合约定的引擎，用本机执行前预检同一个判断核对它（`submission.session_warmup_rejection` 与
+      `submission.target_rejections`，给出变体名，说明点名引擎与变体、改法含换用变体）：带 `--expose-local` 时声明会话预热支持，
+      用到的测试目标都在 targets 里、job 墙钟预算不超过该目标的会话上限。一个引擎之内的次序与本机执行前预检相同（ADR 0038「运行时与
+      preflight」：本机与云端在这几项上是同一种判定）：会话预热不满足即只给那一句，不再核这个引擎的目标；目标两项逐个 job 给出。
+      能力不满足不是数据版本不合，不提发行版本、不加固定话。
+    走到这里时还没有补全运行定义、起隧道、上传安装包或写任何记录。"""
+    checks = [compose.check_variant_image(resolutions[e], backend_protocol_version=backend_protocol_version)
+              for e in sorted(resolutions)]
+    mismatched = [c.resolution for c in checks if not c.protocol_matches]
+    if mismatched:
+        message = _data_versions.submit_image_mismatch_message(
+            mismatched, backend=backend_protocol_version, release=_backend_release(target))
+        return message.splitlines()
+    refusals: list[str] = []
+    for c in checks:
+        r = c.resolution
+        if c.violations:
+            refusals.append(f"{c.capability_reason(prefix=target.prefix, cli_version=_installed_version())}。没有写下任何记录。")
+            continue
+        if args.expose_local:
+            refused = _session_warmup_rejection(r.engine, r.capabilities, variant=r.variant)
+            if refused is not None:
+                refusals.append(refused)
+                continue
+        refusals.extend(_target_rejections([j for j in jobs if j.engine == r.engine], r.capabilities, variant=r.variant))
+    return refusals
 
 
 def _worker_meta_fields(resolutions: dict) -> dict:
@@ -2524,8 +2589,8 @@ def _submit_cloud(args, prepped: Prepared) -> int:
     `--expose-local` 时启动隧道守护进程、拿到公网地址 → 生成运行定义 → create_run 写 definition 到 DDB（不起 task）→ 把 run 的
     标识交给守护进程 → 输出 run_id。之后云端 Lambda 事件驱动链接管推进。
 
-    各道闸（数据版本、资源 preflight、worker variant、设备请求与安装包）都在生成运行定义之前，所需的 job 与有没有隧道取自补全之前
-    的 jobs 与命令行参数（ADR 0035 决策 3「云端 `submit`」）；闸拦下时守护进程还没有启动。守护进程回报之后、紧挨建 run
+    各道闸（数据版本、资源 preflight、worker variant 与所选镜像的协议版本和能力、设备请求与安装包）都在生成运行定义之前，所需的 job
+    与有没有隧道取自补全之前的 jobs 与命令行参数（ADR 0035 决策 3「云端 `submit`」）；闸拦下时守护进程还没有启动。守护进程回报之后、紧挨建 run
     之前查一次它还在不在，不在即不建 run、退出码 2；建 run 失败时先关闭它的标准输入、等它关闭会话退出（等待有时限）再报错、退出码 2。
     建 run 之后交不出 run 的标识（守护进程这时才没了）照常输出 run 标识、退出码 0，另说明隧道已不再可用。从启动守护进程到开始写出
     run 标识之间被 Ctrl-C 打断以 130 结束，按建 run 进行到哪一步说明（`_cloud_submit_interrupted`），标准输出不输出；开始写出 run 标识
@@ -2575,8 +2640,10 @@ def _submit_cloud(args, prepped: Prepared) -> int:
         return 2
 
     # worker 镜像 variant 解析（ADR 0038）：**在资源 preflight 之后**，把 variant 落成各引擎的精确 revision ARN
-    # 写进 definition——云端推进器（kicker/reconciler）照 definition 起 task，故不写进去就到不了它们。
-    resolutions = _cloud_worker_variant_gate(args, target, engines)
+    # 写进 definition——云端推进器（kicker/reconciler）照 definition 起 task，故不写进去就到不了它们。解析之后核所选镜像的协议版本
+    # （与开头那一次读到的后端值比）与能力，都在补全运行定义、起隧道、上传安装包之前
+    resolutions = _cloud_worker_variant_gate(
+        args, target, prepped.jobs, backend_protocol_version=compared.backend.values[_names.WORKER_PROTOCOL_FIELD])
     if isinstance(resolutions, int):
         return resolutions
     # 填完 definition（设备请求读 SSM、安装包进产物桶、写前校验，ADR 0048 决策 3）：在数据版本比对与资源 preflight 之后、起隧道与落库

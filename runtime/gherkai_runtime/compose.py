@@ -809,8 +809,9 @@ def check_engine(engine: str, *, cli_version: str | None, steps_dir: str | Path 
 # 共有的键，自述另有三个必有键（`_self_description_violations`）。校验只给结构化的不合项，说明由各调用方按自己的情形拼；
 # 测试目标的交集与缺键语义也只在本模块实现，plan / list-deterministic / doctor 只消费。
 
-# 会话预热支持键（ADR 0049 决策 1、0051 决策 13）：顶层布尔，缺键即不支持；本机 --expose-local 对不声明的 worker 的拒绝
-# 归隧道那一侧，这里只定键名与形态。
+# 会话预热支持键（ADR 0049 决策 1、0051 决策 13）：顶层布尔，缺键即不支持。给了 --expose-local 时对不声明的拒绝在命令行一侧
+# （`gherkai_cli.submission.session_warmup_rejection`），本机按 worker 的能力自述、云端按所选变体的对应关系记录，是同一个判断；
+# 这里只定键名与形态。
 SESSION_WARMUP_KEY = "session_warmup"
 
 
@@ -1991,8 +1992,8 @@ def build_fargate_engines(
 def read_device_farm_project(*, prefix: str, region=None, profile=None, ssm=None) -> str | None:
     """读云端 Device Farm 项目 ARN 的 SSM 参数（`ssm_path(prefix, DEVICE_FARM_PROJECT_KEY)`，deploy 找回或建立项目后写，ADR 0051 决策 10）。
 
-    `ParameterNotFound` → None：部署方没有 Device Farm 权限或部署版本早于本功能时参数不在，调用方翻成「部署未启用设备支持」以退出码 2
-    结束（ADR 0048 决策 3）；其余 botocore 异常照抛、由入口前端归到自己的退出码层。读到的值原样返回、不去空白（`_ssm_get`），
+    `ParameterNotFound` → None：这个后端部署时没有建立 Device Farm 项目（部署方没有 Device Farm 权限时如此，ADR 0051 决策 10），调用方
+    翻成「部署未启用设备支持」以退出码 2 结束（ADR 0048 决策 3）；其余 botocore 异常照抛、由入口前端归到自己的退出码层。读到的值原样返回、不去空白（`_ssm_get`），
     用它之前经 `check_device_farm_project` 核。ssm client 可注入（测试）。
     """
     if ssm is None:
@@ -2339,6 +2340,49 @@ def resolve_worker_variant(
                                        worker_protocol_version=rec.worker_protocol_version,
                                        capabilities=rec.capabilities, pushed_at=rec.pushed_at)
     return out
+
+
+@dataclass(frozen=True)
+class VariantImageCheck:
+    """所选变体在一个引擎上的镜像能不能用的那一次判断（ADR 0038「运行时与 preflight」协议版本与能力两项）。云端提交与 doctor 的默认
+    变体逐引擎行用同一个判断（ADR 0037 决策 7「各入口比什么」的 doctor 一段云端一条），由 `check_variant_image` 给出。
+
+    先比记录里的 worker 协议版本与后端的（`backend_protocol_version`，取自命令开头那一次读到的数据版本参数）：不同时不解读能力对象，
+    `violations` 为空（能力对象的格式归协议版本，0038「概念模型」节下「镜像标注」段「读出」）。相同之后按命令行工具自己的契约校验记录里的
+    能力对象，与本机读能力自述是同一处校验（`capability_violations`，身份位 `engine` 须是这条记录所在的引擎），`violations` 是全部不合项。
+    两项都过才可用。拿这次的 job 与命令行选项对照能力（测试目标、会话上限、会话预热）是提交一侧另做的一步，不在这里：doctor 没有这次的
+    job 与选项。"""
+
+    resolution: WorkerResolution
+    backend_protocol_version: int
+    violations: tuple[CapabilityViolation, ...] = ()
+
+    @property
+    def protocol_matches(self) -> bool:
+        return self.resolution.worker_protocol_version == self.backend_protocol_version
+
+    @property
+    def usable(self) -> bool:
+        return self.protocol_matches and not self.violations
+
+    def capability_reason(self, *, prefix: str, cli_version: str | None) -> str:
+        """能力对象不合约定时的原因（ADR 0037 决策 7「说明的要点」表「提交：记录里的能力对象不合约定」一行，不含句号与之后说命令怎样
+        结束的部分）：点名这个变体在这个引擎上的对应关系记录与它的参数路径，写出命令行工具的发行版本与它的 worker 协议版本，列出全部
+        不合项。不是数据版本不合，调用方不加固定话。`cli_version` 是命令行工具自己的发行版本，取不到为 None（写「未知」）。"""
+        r = self.resolution
+        path = _names.ssm_path(prefix, _names.worker_variant_key(r.engine, r.variant))
+        return (f"变体 {r.variant} 在 {r.engine} 上的对应关系记录（{path}）里的能力不合本机 "
+                f"{gherkai_release(cli_version, '的 worker 协议版本')} {WORKER_PROTOCOL_VERSION} 的约定："
+                f"{'；'.join(v.describe() for v in self.violations)}")
+
+
+def check_variant_image(resolution: WorkerResolution, *, backend_protocol_version: int) -> VariantImageCheck:
+    """判所选变体在 `resolution.engine` 上的镜像能不能用（见 `VariantImageCheck`）。纯函数，不读 AWS：记录是变体解析那一次读到的，
+    后端的协议版本是命令开头那一次读到的。"""
+    if resolution.worker_protocol_version != backend_protocol_version:
+        return VariantImageCheck(resolution, backend_protocol_version)
+    return VariantImageCheck(resolution, backend_protocol_version,
+                             tuple(capability_violations(resolution.capabilities, engine=resolution.engine)))
 
 
 def _worker_container_stop_timeout(task_def: Mapping, engine: str) -> int | None:

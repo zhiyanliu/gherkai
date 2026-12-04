@@ -23,6 +23,7 @@ from botocore.exceptions import ClientError
 from moto import mock_aws
 
 from gherkai_cli import __main__ as m
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_deploy_aws import names, workers
 from gherkai_deploy_aws.cli import Provider
 from gherkai_runtime import compose
@@ -500,14 +501,14 @@ def test_doctor_rows_name_deploy_commands_on_the_same_backend(monkeypatch):
         raise RuntimeError("NotFoundException: project not found")
 
     monkeypatch.setattr(compose, "read_worker_default", lambda **kw: None)
-    m._doctor_worker_variants(target, add)
+    m._doctor_worker_variants(target, add, backend_protocol_version=WORKER_PROTOCOL_VERSION)
     # 默认指针是 smoke，两个引擎上都没有它的登记（moto 里的空后端）
     monkeypatch.setattr(compose, "read_worker_default", lambda **kw: "smoke")
     with mock_aws():
         for svc in ("ssm", "ecs", "ecr"):
             monkeypatch.setattr(compose, f"_make_{svc}_client",
                                 lambda client=boto3.client(svc, region_name=OTHER_REGION), **kw: client)
-        m._doctor_worker_variants(target, add)
+        m._doctor_worker_variants(target, add, backend_protocol_version=WORKER_PROTOCOL_VERSION)
     monkeypatch.setattr(devicefarm, "list_open_sessions", no_project)
     for project in (None, "broken", _DF_PROJECT):
         monkeypatch.setattr(compose, "read_device_farm_project", lambda project=project, **kw: project)

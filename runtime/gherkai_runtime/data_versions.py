@@ -291,6 +291,29 @@ def push_image_mismatch_message(*, image: str, image_version: int, cli_version: 
             f"这个后端记下的{also}是 {backend}。没有推送这个镜像。{DATA_VERSIONS_MUST_MATCH}")
 
 
+def variant_image_mismatch(resolution, *, backend: int, release: BackendRelease | None = None) -> str:
+    """所选变体在一个引擎上的镜像的 worker 协议版本与后端不同时的那一段事实（不含句号）：哪个变体、哪个引擎、镜像与后端两边的值，括号里
+    是后端记下的发行版本（给了 `release` 时）与这个镜像推送的时刻。`resolution` 是变体解析给出的 `compose.WorkerResolution`，推送时刻
+    取自同一次读到的对应关系记录、没有记下时照实说。云端提交的说明经 `submit_image_mismatch_message` 用它；doctor 的逐引擎行照常往下，
+    直接用它、不带发行版本（`backend.data_versions` 一行已列出两边的发行版本），也不加固定话（总则 4）。"""
+    pushed = (f"这个镜像推送于 {resolution.pushed_at}" if resolution.pushed_at is not None
+              else "没有记下这个镜像的推送时刻")
+    clauses = [pushed] if release is None else [_release_clause(release), pushed]
+    return (f"变体 {resolution.variant} 在 {resolution.engine} 上的镜像的 worker 协议版本是 "
+            f"{resolution.worker_protocol_version}，后端记下的是 {backend}（{'；'.join(clauses)}）")
+
+
+def submit_image_mismatch_message(resolutions, *, backend: int, release: BackendRelease) -> str:
+    """云端 submit 在变体解析之后，所选变体在用到的引擎上的镜像的 worker 协议版本与后端不同时的说明（「说明的要点」表「提交：镜像的
+    协议版本不同」一行）：`resolutions` 是协议版本不同的那几个引擎的解析结果，每个一行、按给出的次序；「没有写下任何记录。」与固定话
+    接在最后一行末尾，只出现一次。`backend` 是命令开头那一次读到的后端的协议版本，`release` 是另读一次的版本戳。"""
+    lines = [f"{variant_image_mismatch(r, backend=backend, release=release)}。" for r in resolutions]
+    if not lines:
+        raise ValueError("没有协议版本不同的镜像，没有要说明的不合")
+    lines[-1] += f"没有写下任何记录。{DATA_VERSIONS_MUST_MATCH}"
+    return "\n".join(lines)
+
+
 # ============================================================================
 # doctor 的数据版本一行（ADR 0041 决策四、ADR 0037 决策 7「各入口比什么」的 doctor 一段）：命令照常往下，不加固定话
 # ============================================================================

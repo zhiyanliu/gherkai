@@ -70,6 +70,9 @@
     （`list-runs` 与 `settle-runs` 所查落点的单点，`--json` 顶层与空清单提示都从这里取值，与 `cloud_artifact_locations` 同一做法）。只有
     `build_cloud_run_list_store` 与带 `listing=True` 的 `build_cloud_stores`（不给 run 标识的云端 `settle-runs`）把列举索引名（`names.RUNS_STATUS_GROUP_GSI`）注入 `DynamoDBRunStore`（core 不认 runtime 的命名真源），两条都先过就绪检查；不带它的 `build_cloud_stores` 得到的 store 不能列举。
   - **variant 解析与默认指针、停止宽限的读取、时钟与 feature 加载**：`resolve_worker_variant`（提交侧解析 variant → 各引擎 revision，结果为 `WorkerResolution`；失败抛 `WorkerVariantError`，消息本身是给使用方看的整句）/
+    `check_variant_image`（纯函数：拿一条解析结果里镜像的 worker 协议版本与后端的比，相同之后经 `capability_violations` 校验记录里的能力对象，
+    结果为 `VariantImageCheck`，`capability_reason` 拼能力对象不合约定时的原因；云端提交与 doctor 的默认变体逐引擎行用同一个判断，协议版本不同时
+    的那一句在 `data_versions.variant_image_mismatch` 与 `submit_image_mismatch_message`）/
     `read_worker_default`（部署级默认 variant 指针，doctor 也读它）/ `read_task_def_stop_timeout`（doctor cloud 侧读该 revision 上
     worker container 的 `stopTimeout`，作 grace 下限比对的对照值；没设或 task-def 里找不到该 container 时为 None）/ `new_run_id`·`now`·`now_iso`（run_id 与时钟：`now` 是
     唯一的墙钟读取点，前台 `run` 把它作为调度循环的墙钟注入，`now_iso` 是它的记录写法；读回记录里的时刻用 core 的

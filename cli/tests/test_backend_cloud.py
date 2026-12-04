@@ -101,6 +101,16 @@ def _stub_revision(engine: str) -> str:
     return f"arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-{engine}-worker:7"
 
 
+# `_patch_cloud_handles` 的假对应关系记录里的能力对象（`engine` 另按引擎补上）：全部合法的测试目标（设备目标的会话上限与真 worker
+# 算出的相同）与会话预热支持
+STUB_VARIANT_CAPABILITIES = {
+    "targets": [{"device": "desktop", "ui_kinds": ["web"]},
+                {"device": "android", "ui_kinds": ["web", "app"], "max_session_s": 8880},
+                {"device": "ios", "ui_kinds": ["web", "app"], "max_session_s": 8880}],
+    "session_warmup": True,
+}
+
+
 def _patch_cloud_handles(monkeypatch, record, *, preflight_err=None, variant_err=None, resolved_variant="base"):
     """patch store 钩子 + preflight（默认放行）+ 开头读后端数据版本的一步（读到本方的三个值）+ worker variant 闸（默认放行）返回
     记录调用的 fake（不连真 AWS）。
@@ -114,7 +124,9 @@ def _patch_cloud_handles(monkeypatch, record, *, preflight_err=None, variant_err
     **worker variant 闸（ADR 0038）同理 patch `resolve_worker_variant`**：它的真实实现要读 SSM 映射 + 探 ECS/ECR。
     默认给每个被问到的引擎一条假 resolution（variant 取显式给的 `--worker-variant`，缺省则 `resolved_variant`
     ——模拟「解析到部署级默认指针」）；`variant_err=WorkerVariantError(...)` 改成拦下的情形。调用入参记进
-    `made["variant"]`（可验次序、engines 只含本 run 用到的、不带发行版本）。
+    `made["variant"]`（可验次序、engines 只含本 run 用到的、不带发行版本）。记录里的协议版本与本 CLI 的相同，能力对象是
+    `STUB_VARIANT_CAPABILITIES`：声明全部合法的测试目标与会话预热支持，解析之后核镜像能力的那一步对不以它为题的用例一律放行；
+    以它为题的用例另给替身。
 
     `build_fargate_engines` patch 成一调即失败：CLI 一侧不装配 FargateEngine（ADR 0016 决策 C），哪条路径调了它即红。
     """
@@ -149,7 +161,7 @@ def _patch_cloud_handles(monkeypatch, record, *, preflight_err=None, variant_err
             e: m.compose.WorkerResolution(
                 engine=e, variant=effective, revision_arn=_stub_revision(e), digest=_STUB_DIGEST,
                 worker_protocol_version=WORKER_PROTOCOL_VERSION,
-                capabilities={"engine": e, "targets": [{"device": "desktop", "ui_kinds": ["web"]}]},
+                capabilities={"engine": e, **STUB_VARIANT_CAPABILITIES},
                 pushed_at="2026-09-08T00:00:00+00:00")
             for e in kwargs["engines"]
         }
@@ -1419,11 +1431,16 @@ def test_cloud_submit_does_not_consult_local_worker(tmp_path, monkeypatch, capsy
 
 def test_cloud_submit_records_the_backend_worker_protocol_read_at_the_start(tmp_path, monkeypatch):
     """云端 submit 写下的运行定义记下后端的 worker 协议版本（ADR 0037 决策 7「运行定义记下 worker_protocol_version」）：取命令开头那一次
-    读到的值，数据版本参数只读这一次。这里本 CLI 与后端记下的都是一个与 core 的常量不同的值：写下的是读到的那一个，不是常量。"""
+    读到的值，数据版本参数只读这一次。这里本 CLI、后端与所选镜像记下的都是一个与 core 的常量不同的值：写下的是读到的那一个，不是常量。"""
+    from dataclasses import replace
+
     record: list = []
     _fake_s3, made, _pf = _patch_cloud_handles(monkeypatch, record)
     ours = {**_dv.local_data_versions(), _names.WORKER_PROTOCOL_FIELD: WORKER_PROTOCOL_VERSION + 5}
     monkeypatch.setattr(_dv, "local_data_versions", lambda: dict(ours))
+    resolve = m.compose.resolve_worker_variant
+    monkeypatch.setattr(m.compose, "resolve_worker_variant", lambda **kw: {
+        e: replace(r, worker_protocol_version=WORKER_PROTOCOL_VERSION + 5) for e, r in resolve(**kw).items()})
     reads: list = []
     stub_backend_data_versions(monkeypatch, values=ours, reads=reads)
     assert m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"]) == 0
@@ -1545,8 +1562,8 @@ def test_the_comparison_runs_when_the_local_release_cannot_be_told(tmp_path, mon
 
 
 def test_matching_data_versions_pass_silently_without_reading_the_version_stamp(tmp_path, monkeypatch, capsys):
-    """三个值都相同：照常往下（资源 preflight 执行一次），不打任何提示，也不读版本戳。能不能提交只看数据版本，与 run 带不带设备
-    目标、给没给 --expose-local 无关（带隧道的一种见 test_tunnel_cli，带设备目标的一种见 test_project_config）。读用的是解析之后的
+    """三个值都相同：照常往下（资源 preflight 执行一次），不打任何提示，也不读版本戳。开头的版本比对只看数据版本，与 run 带不带
+    设备目标、给没给 --expose-local 无关（带隧道的一种见 test_tunnel_cli，带设备目标的一种见 test_project_config）。读用的是解析之后的
     前缀与区域。"""
     record: list = []
     _, made, preflight_calls = _patch_cloud_handles(monkeypatch, record)

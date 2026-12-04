@@ -1671,10 +1671,10 @@ def test_cloud_gates_run_before_the_daemon_is_started(gate, tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("expose", [True, False], ids=["tunneled", "plain"])
-def test_cloud_submit_with_or_without_a_tunnel_is_judged_only_by_the_data_versions(expose, tmp_path, monkeypatch,
-                                                                                  inline_children, tunnel_service):
-    """能不能提交只看数据版本（ADR 0037 决策 7 总则 2）：给不给 --expose-local，开头都只读一次数据版本参数，三个值相同即照常提交，
-    不读后端版本戳，后端有没有记下发行版本不影响提交。"""
+def test_cloud_submit_with_or_without_a_tunnel_compares_only_the_data_versions(expose, tmp_path, monkeypatch,
+                                                                               inline_children, tunnel_service):
+    """开头的版本比对只看数据版本、不看发行版本（ADR 0037 决策 7 总则 2）：给不给 --expose-local，开头都只读一次数据版本参数、
+    不读后端版本戳，三个值相同即通过这一步，后端有没有记下发行版本不影响它。所选变体的记录声明了会话预热支持，之后照常提交。"""
     _, made, _ = _patch_cloud_handles(monkeypatch, [])
     extra = ["--expose-local", ORIGIN] if expose else []
     assert m.main(_cloud_submit_argv(tmp_path, *extra)) == 0

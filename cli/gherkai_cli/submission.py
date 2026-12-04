@@ -40,29 +40,49 @@ class Prepared:
     report_root: "Path | None" = None
 
 
-def target_rejections(jobs, caps: dict) -> list[str]:
-    """按引擎能力自述核对各 job 的测试目标（ADR 0048 决策 4；0049 决策 4）：目标不在该引擎 worker 声明的 targets 里、或 job 墙钟预算超过
-    该目标的会话上限，各给一条产品语言消息并指出改法。core 不内置引擎名到目标的对照，只看自述。"""
+def target_rejections(jobs, caps: dict, *, variant: str | None = None) -> list[str]:
+    """按一份能力对象核对各 job 的测试目标（ADR 0048 决策 3、4；0049 决策 4）：目标不在该引擎声明的 targets 里、或 job 墙钟预算超过
+    该目标的会话上限，各给一条产品语言消息并指出改法。core 不内置引擎名到目标的对照，只看能力对象。
+
+    本机与云端是同一个判断（ADR 0038「运行时与 preflight」能力一项），只是能力对象的来源不同：本机是 worker 的能力自述（`variant` 为
+    None），云端是所选变体在这个引擎上的对应关系记录（`variant` 是变体名）。云端的消息点名引擎与变体，改法另加换用变体
+    （`--worker-variant`）；不指向 doctor：doctor 显示的是本机 worker 支持的目标，不是这个变体的。caps 须已过契约校验
+    （`compose.worker_targets`）。能力不满足不是数据版本不合，消息不提发行版本、不加固定话。"""
     supported = compose.worker_targets(caps)
     out: list[str] = []
     for j in jobs:
         t = j.target
         label = render.spaced(render.target_label(t.device, t.ui_kind))
+        who = f"引擎 {j.engine}" if variant is None else f"引擎 {j.engine} 的变体 {variant}"
         if not compose.target_supported(supported, t.device, t.ui_kind):
             first = j.scenarios[0].id if j.scenarios else j.scope_id
+            fix = ("或用 --default-engine 更改默认引擎；各引擎支持的目标见 gherkai doctor。" if variant is None
+                   else "或用 --default-engine 更改默认引擎，或用 --worker-variant 换用支持这个目标的变体。")
             out.append(
-                f"场景 {first} 所在的 scope 要求在{label}上执行，但它使用的引擎 {j.engine} 不支持这个目标"
+                f"场景 {first} 所在的 scope 要求在{label}上执行，但它使用的{who} 不支持这个目标"
                 f"（它支持：{render.targets_label(supported, with_requires=False)}）。请在这个 scope 的任一场景上加 @engine:<支持该目标的引擎>，"
-                f"或用 --default-engine 更改默认引擎；各引擎支持的目标见 gherkai doctor。"
+                f"{fix}"
             )
             continue
         limit = compose.target_session_limit(supported, t.device)
         if limit is not None and j.timeout_s > limit:
-            out.append(
-                f"scope {j.scope_id!r} 的 job 墙钟预算 {j.timeout_s:g} 秒超过了引擎 {j.engine} 在{label}上的会话上限 {limit:g} 秒："
-                f"请调低这个 scope 的 @timeout 或 --default-job-timeout。"
-            )
+            fix = ("请调低这个 scope 的 @timeout 或 --default-job-timeout。" if variant is None
+                   else "请调低这个 scope 的 @timeout 或 --default-job-timeout，或用 --worker-variant 换用会话上限更长的变体。")
+            out.append(f"scope {j.scope_id!r} 的 job 墙钟预算 {j.timeout_s:g} 秒超过了{who} 在{label}上的会话上限 {limit:g} 秒：{fix}")
     return out
+
+
+def session_warmup_rejection(engine: str, caps, *, variant: str | None = None) -> str | None:
+    """给了 `--expose-local` 时核对一份能力对象声明了会话预热支持（ADR 0051 决策 13「能力与拒绝点」）：键缺席或不是真即不支持，返回给
+    使用方的那一句；支持时为 None。本机按 worker 的能力自述核对（`variant` 为 None），云端按所选变体在这个引擎上的对应关系记录核对
+    （`variant` 是变体名），是同一个判断。消息点名引擎（云端另点名变体）、说明没有执行（云端是没有写下任何记录），改法是换用支持它的
+    引擎，云端另可换用支持它的变体。能力不满足不是数据版本不合：不提发行版本、不加固定话。"""
+    if caps.get(compose.SESSION_WARMUP_KEY) is True:
+        return None
+    if variant is None:
+        return f"引擎 {engine} 的 worker 不支持本机应用测试需要的会话预热（--expose-local），没有执行。请换用支持它的引擎。"
+    return (f"引擎 {engine} 的变体 {variant} 不支持本机应用测试需要的会话预热（--expose-local），没有写下任何记录。"
+            "请换用支持它的引擎，或用 --worker-variant 换用支持它的变体。")
 
 
 def validate_definition(jobs) -> int | None:
@@ -267,7 +287,7 @@ def cloud_device_requests(args, target, prepared: "Prepared", jobs) -> "list | i
             return 2
         raise
     if arn is None:
-        progress("部署未启用设备支持：这个后端部署时没有建立 Device Farm 项目（部署版本早于本功能，或部署方没有 Device Farm 权限）。"
+        progress("部署未启用设备支持：这个后端部署时没有建立 Device Farm 项目（部署方没有 Device Farm 权限时如此）。"
                   f"请部署方用有 Device Farm 权限的凭证重新执行 {redeploy}，再提交设备 scope。")
         return 2
     # 读到的原值整串核，与 doctor、部署命令同一处校验（`compose.check_device_farm_project`）：不合即拒绝，不写进设备请求

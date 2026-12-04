@@ -192,13 +192,26 @@ local 无此上限（worker 运行在发起 run 的本机、以本机凭证计�
 不是正式发行版本而跳过，所以 editable 树里的云端命令要对着同一组数据版本的后端执行。
 
 云端 `submit` 在接口版本相同之后，用同一次读数接着比 run 记录格式版本与本 CLI 自己的 worker 协议版本（`_cloud_submit_data_versions_gate`），
-按这个次序只报第一项不合，退出码 `2`，都在资源 preflight 之前、没有写下任何记录。能不能提交只看数据版本，与 run 带不带设备目标、
+按这个次序只报第一项不合，退出码 `2`，都在资源 preflight 之前、没有写下任何记录。这两项只看数据版本，与 run 带不带设备目标、
 给没给 `--expose-local` 无关。
+
+资源 preflight 之后，`_cloud_worker_variant_gate` 解析所选变体，再逐个用到的引擎核所选镜像（`_cloud_worker_image_refusals`），都在补全
+运行定义、起隧道、上传安装包之前，任一引擎不过即退出码 `2`，每个引擎都核、各给自己的说明：
+
+| 核什么 | 判断 | 说明 |
+|---|---|---|
+| 镜像的 worker 协议版本 | `compose.check_variant_image`：记录里的值与同一次读数里后端的值比 | 有引擎不同时只报这一项，每个不同的引擎一行，另读一次版本戳；「没有写下任何记录。」与固定话在最后一行末尾（`data_versions.submit_image_mismatch_message`） |
+| 记录里的能力对象 | 同上，协议版本相同之后经 `compose.capability_violations` 校验 | 点名这个变体在这个引擎上的记录与全部不合项（`VariantImageCheck.capability_reason`），不带固定话 |
+| 能力满足这个 run | 与本机执行前预检同一个判断：`submission.session_warmup_rejection`（带 `--expose-local` 时）与 `submission.target_rejections`（只给这个引擎的 job），给出变体名；一个引擎之内的次序也与本机相同，会话预热不满足即不再核这个引擎的目标 | 点名引擎与变体，改法含换用变体（`--worker-variant`），不提发行版本、不带固定话 |
+
+三项都过才打印各引擎解析到的 variant 与 digest。
 
 `doctor` 的必修行 `backend.data_versions`（`_doctor_data_versions`）排在身份一行之后，经同一个 `compare_with_backend` 按云端提交要的条件
 比三个值：都相同才通过；参数不存在或读不懂是查过、未通过，读参数本身失败时这一行失败。说明由 `data_versions.doctor_detail` 拼出（逐号列出
 后端与本机的一对值和两边的发行版本，读得到参数时总是另读一次版本戳），不带固定话；另带结构化字段 `data_versions`。这一行没有通过时，
-其后的资源、默认 variant 与设备支持三组只出头一行、记为未查。部署包的 `push-worker` 与 `list-workers` 开头经同一处读与比
+其后的资源、默认 variant 与设备支持三组只出头一行、记为未查；通过时交出这一次的比较结果，默认变体的逐引擎行（`_doctor_worker_variants`）
+拿其中后端的 worker 协议版本经同一个 `compose.check_variant_image` 判镜像能不能用：协议版本不同或能力对象不合约定时这个引擎是可选项
+失败，说明只陈述事实、不带固定话；聚合项 `worker.any` 只计可用的引擎。部署包的 `push-worker` 与 `list-workers` 开头经同一处读与比
 （`gherkai_deploy_aws.workers._interface_gate`），见 [`deploy_aws/DEVELOPMENT.md`](../deploy_aws/DEVELOPMENT.md)。
 
 单测里读数据版本参数与版本戳的两步经 `tests/_backend_data_versions.py` 换成替身，缺省读到本方的三个值，比较与说明照常经生产代码；

@@ -68,18 +68,20 @@
 |---|---|---|
 | 任何 cloud 命令直接以退出码 2 结束，提示「本机 CLI 新于后端」 | ② 未执行（stack 未重新部署 → 版本戳仍是旧值） | `compose.SKEW_BLOCK` 分支 |
 | 退出码 2，提示后端没有版本戳、部署早于设备目标功能 | ② 未执行（旧部署没有版本戳，带隧道或设备目标的 run 要求后端先升级） | `compose.check_version_skew` 的缺戳分支 |
-| 带设备目标的云端 run 以退出码 2 结束，提示「部署未启用设备支持」 | ② 执行时没有建立 Device Farm 项目：部署所用的 CLI 早于设备目标功能，或部署方凭证没有 Device Farm 权限（deploy 只警告并按未启用设备支持部署）；用有 Device Farm 权限的凭证重新执行 `gherkai deploy` | `compose.read_device_farm_project` 读不到参数（提示语在 `submission.cloud_device_requests`）；降级分支在 `cli.Provider._resolve_device_farm_project_for_deploy` |
+| 带设备目标的云端 run 以退出码 2 结束，提示「部署未启用设备支持」 | ② 执行时没有建立 Device Farm 项目：部署方凭证没有 Device Farm 权限（deploy 只警告并按未启用设备支持部署）；用有 Device Farm 权限的凭证重新执行 `gherkai deploy` | `compose.read_device_farm_project` 读不到参数（提示语在 `submission.cloud_device_requests`）；降级分支在 `cli.Provider._resolve_device_farm_project_for_deploy` |
 | 云端 `submit` 的判定明细缺新字段（如 step 级 `message`），同版本本机 `run` 却有 | ② 未执行（**Lambda asset** 未重新上传；云端 `jobs/*.json` 由 asset 里那份 `gherkai_core` 投影产出） | [ADR 0042](../adr/0042-step-evidence-and-explain.md)「交付链」条 |
 | 云端 `submit` 的 run 已结束，`explain` 却读不到任何 job 的判定明细，`status --json` 的 `jobs[]` 没有 `result_id` | ② 未执行（**Lambda asset** 未重新上传：旧的推进器存明细时不点名，新的 CLI 只读运行态点名的那一份） | [ADR 0030](../adr/0030-realtime-persistence-seam.md) 决定三「点名」条 |
 | 云端执行完没有证据 / step 行为仍是旧的 | ③ 未执行（**worker 镜像**未重新推送；发行版经 ② 的基础镜像同步，dev 树经 `push-worker`） | 同上 |
 | 提交以退出码 2 结束，提示「没有读到变体 X 在 `<engine>` 上的有效登记（`/<prefix>backend/worker-variant/<engine>/X`）」 | 这个 variant 没有推送到该引擎，或它的对应关系记录缺失或读不懂（判据在 `compose.parse_worker_variant_record`）、所指 revision 或 ECR 镜像缺了一项（几种情形是同一句）。**默认指针不随升级重置**（它记录的是团队意图，`init_default_pointer` 在参数已存在时不改动）：不给 `--worker-variant` 时解析的仍是指针里的 `X` | `compose.resolve_worker_variant`；说明在 `compose._variant_miss_message` |
+| 提交以退出码 2 结束，提示「变体 X 在 `<engine>` 上的镜像的 worker 协议版本是 a，后端记下的是 b」 | 推送这个变体之后，后端经 `gherkai deploy` 换了 worker 协议版本：推送时已比过命令行工具、镜像与后端三者的协议版本（不同即不推送、不写记录），重派生改写记录时保留原来的协议版本，所以记录与后端不同出在推送之后；记录被手工改过时也会这样。按后端记下的发行版本重建并推送这个变体 | `compose.check_variant_image`；说明在 `data_versions.submit_image_mismatch_message` |
+| 提交以退出码 2 结束，提示对应关系记录里的能力不合约定，或这个变体不支持某个测试目标、会话上限或会话预热 | 记录里的能力对象来自镜像的能力标注：定制层改写了标注，或这个变体的镜像本来就不支持这次用到的能力；换用支持它的引擎或变体，或重建镜像 | `compose.check_variant_image`；能力满足与否的判断与本机执行前预检同一处（`submission.target_rejections`、`submission.session_warmup_rejection`） |
 | 退出码 2，提示「读不到 worker task-def 模板（SSM `worker-template/<engine>`）」 | 本 prefix 从未执行过 `gherkai deploy`（或上次部署所用的 CLI 版本尚无镜像机制） | `workers._template_arn` |
 | `deploy` 调整了 cpu / `stopTimeout`，但 variant 仍以旧配置运行 | ② 的第 4 步（重派生）未完成：revision 是不可变快照、不继承模板变更 | `workers.rederive_variants`（按模板 ARN 判定、幂等；改写记录时只换模板与 revision 两个 ARN，`pushed_at`、协议版本、能力与不认识的键保留原值，镜像内容不变） |
 | 提交以退出码 2 结束，提示「产物前缀不一致」 | 推进器 Lambda 的 `REPORT_DIR` 与提交侧 `--report-dir` 不同（前者 IaC 有意不注入、由 handler 缺省供给） | `compose.preflight_cloud_resources` |
 | `deploy` 以退出码 1 结束并提示「同步基础镜像要 pull/push，deploy 的机器需要容器引擎」与「stack 已生效；worker 镜像步骤未完成」 | ② 的第 2 步未执行：纯发行版要求部署机具备容器引擎，探活失败即**硬失败**，第 3/4 步与清理 pass 均未执行——装好之后可以重新执行 `gherkai deploy`。非纯发行版不探测容器引擎，第 2 步整步跳过并输出一条警告，第 3/4 步照常执行 | `workers.run_deploy_steps`（探活分支退出码 1）/ `workers.sync_base`（非纯发行版跳过；判据 `compose.is_pure_release`）；cdk 前那句预告在 `cli.Provider.deploy` |
 | `list-workers` 里 revision 比 variant 多 | 正常现象：已退休 / 孤儿 revision 正等待清理 pass（见 §5），`_pending_cleanup` 逐条列出原因（只列不在任何映射里的 revision；带退休标签的为 `retired`，还没有的为 `orphan`） | `workers.list_workers` |
 
-`gherkai doctor --backend cloud --prefix …` 是这张表的只读版：一次性输出身份、后端版本比对、资源与三个 Lambda、报告前缀一致性、默认 variant 指针与**逐引擎的 revision 解析**（即上表「没有读到变体的有效登记」那行的只读探针，至少一个引擎解析成功即算通过），云端 task-def 的停止宽限与本机 worker 自报的最短收尾宽限之间的比对（可选项；本机没有该引擎 worker 时跳过该引擎），Device Farm 项目记录（部署是否启用设备支持）与项目里未结束的远程访问会话（两项都是可选项），以及部署工具链（Node / cdk / 容器引擎）。
+`gherkai doctor --backend cloud --prefix …` 是这张表的只读版：一次性输出身份、数据版本比对、资源与三个 Lambda、报告前缀一致性、默认 variant 指针与**逐引擎的镜像检查**（存在性、镜像的协议版本与记录里能力对象的契约校验，与提交同一个判断，是上表「没有读到变体的有效登记」「镜像的 worker 协议版本」两行与能力一行里「记录里的能力不合约定」那一种情形的只读探针；至少一个引擎的镜像可用即算通过。doctor 没有这次的 job 与选项，变体支不支持某个测试目标、会话上限或会话预热要到提交时才判断），云端 task-def 的停止宽限与本机 worker 自报的最短收尾宽限之间的比对（可选项；本机没有该引擎 worker 时跳过该引擎），Device Farm 项目记录（部署是否启用设备支持）与项目里未结束的远程访问会话（两项都是可选项），以及部署工具链（Node / cdk / 容器引擎）。
 
 > 权威：[ADR 0038](../adr/0038-worker-image-delivery.md)（四步、preflight、`--set-default` 只警告不拦）、[ADR 0041](../adr/0041-agent-facing-cli-affordances.md) 决策四（`doctor` 的 provider 段）、[ADR 0051](../adr/0051-device-session-lifecycle-and-app-distribution.md) 决策 6、10（doctor 读项目记录并列未结束的会话）。
 
@@ -87,7 +89,7 @@
 
 cloud 提交是**定义期解析、运行期照抄**，这是「重推 variant 不影响正在运行的 run」的全部根据：
 
-1. preflight 把 `--worker-variant`（缺省即默认指针）解析成**本 run 用到的每个引擎**的 task-def revision，三环校验：SSM 有这个（引擎，variant）的对应关系记录（`worker-variant/<engine>/<variant>`）且读得懂 → 该 revision 仍 `ACTIVE` → 该 digest 在 ECR 中仍存在（三个阶段的先后见下图）；任一环缺失即以退出码 2 结束，**绝不回落**默认指针 / family 最新 ACTIVE / 模板 revision。
+1. preflight 把 `--worker-variant`（缺省即默认指针）解析成**本 run 用到的每个引擎**的 task-def revision，三环校验：SSM 有这个（引擎，variant）的对应关系记录（`worker-variant/<engine>/<variant>`）且读得懂 → 该 revision 仍 `ACTIVE` → 该 digest 在 ECR 中仍存在（三个阶段的先后见下图）；任一环缺失即以退出码 2 结束，**绝不回落**默认指针 / family 最新 ACTIVE / 模板 revision。三环之后逐个引擎核所选镜像：记录里的 worker 协议版本与命令开头读到的后端值相同，记录里的能力对象合本机的约定，且满足这个 run 用到的测试目标、会话上限与会话预热；不满足同样以退出码 2 结束，都在补全运行定义、起隧道与上传安装包之前。
 2. 解析结果写进 definition：`RunMeta.worker_variant`（人读）+ `RunMeta.worker_task_defs`（引擎到 revision ARN 的映射），同一批 ARN 另以扁平形式写入 runs 表 STATE item 的顶层属性 `worker_task_def_arns`。
 3. 云端推进器（kicker / reconciler）一律**照 definition 起 task**，用显式 revision、永不用 family 取最新；revision 的镜像栏是 `repo@sha256:<digest>`。
 4. 记录格式版本不是后端的提交记录（由别的格式写出）、definition 里没有 `worker_task_defs` 的提交记录，以及头还在而产物桶 `definitions/` 下的 jobs 对象已被删去的提交记录（取它得到「键不存在」；别的读取错误原样抛出、由之后的触发再读），都**不被执行**：推进器把该 run 标为 `error`、原因写进 run 级 `message`（`status` 可见），不按默认指针解析；同批别的 run 不受影响（events Stream 一批含多个 run，向外抛异常才会让该批次重投后丢弃）。

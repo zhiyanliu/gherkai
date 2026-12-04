@@ -781,9 +781,10 @@ def test_cloud_submit_only_notes_a_malformed_local_project_arn(tmp_path, monkeyp
     assert "project-arn 不生效" in capsys.readouterr().err
 
 
-def test_cloud_submit_with_a_device_target_is_judged_only_by_the_data_versions(tmp_path, monkeypatch, capsys):
-    """带设备目标的云端 submit 同样只看数据版本（ADR 0037 决策 7 总则 2，桌面目标与带隧道的两种见 test_backend_cloud 与
-    test_tunnel_cli）：三个值与本方相同即照常提交，开头只读一次数据版本参数、不读版本戳，后端没有记下发行版本也不影响提交。"""
+def test_cloud_submit_with_a_device_target_compares_only_the_data_versions(tmp_path, monkeypatch, capsys):
+    """带设备目标的云端 submit，开头的版本比对同样只看数据版本（ADR 0037 决策 7 总则 2，桌面目标与带隧道的两种见
+    test_backend_cloud 与 test_tunnel_cli）：开头只读一次数据版本参数、不读版本戳，三个值与本方相同即通过这一步，后端没有记下
+    发行版本也不影响它；所选变体的记录声明了这个目标，之后照常提交。"""
     from _backend_data_versions import stub_backend_data_versions
     from gherkai_runtime import data_versions as dv
     from test_backend_cloud import _patch_cloud_handles
