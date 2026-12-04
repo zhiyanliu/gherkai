@@ -34,13 +34,20 @@ def test_edge_contract_constants_match_the_cross_language_fixture():
     assert not [m for m in fx["messages"].values() if "版本" in m]
 
 
-def test_official_event_sample_carries_the_actual_warmup_message():
-    """core 的官方事件样本里会话预热失败那一条取本 worker 的实际说明：预热的说明改了而样本没跟上时这条失败，core 的协议核对与 CLI 的
-    字段变异护栏才不会读着 worker 早已不再写出的句子。"""
+def test_official_event_sample_carries_the_actual_warmup_message(driven, monkeypatch):
+    """core 的官方事件样本里会话预热失败那一条取本 worker 主流程实际发出的事件：以预热被拒（会话 cookie 没有通过校验）驱动 main()，
+    发出的 scope_done 除 scopeId 与 sessionId 两个标识之外与样本逐键相等。预热的说明改了而样本没跟上、或主流程写进事件的不是那一句时
+    这条失败，core 的协议核对与 CLI 的字段变异护栏才不会读着 worker 早已不再写出的句子。"""
+    trace, sink, box = driven
+    box["page"] = _FakePage([200], [C.WARMUP_TITLES["denied"]])
+    monkeypatch.setenv(C.EXTRA_HTTP_HEADERS_ENV, '{"ngrok-skip-browser-warning": "1"}')
+    monkeypatch.setenv(C.SESSION_WARMUP_URL_ENV, WARMUP_URL)
+    assert rs.main() == 0
     samples = json.loads((Path(__file__).resolve().parents[3] / "core" / "tests" / "fixtures" / "official_worker_events.json")
                          .read_text(encoding="utf-8"))
     seq = next(s for s in samples["sequences"] if s["name"] == "novaact-warmup-failed")
-    assert json.loads(seq["lines"][-1]["line"])["message"] == C.WARMUP_DENIED_MESSAGE
+    sampled = json.loads(seq["lines"][-1]["line"])
+    assert sink.events[-1] == {**sampled, "scopeId": "x", "sessionId": "sess-fake"}
 
 
 class _Resp:
@@ -307,7 +314,30 @@ def test_headers_without_warmup_url_is_precheck_failed_before_any_session(driven
     assert [e["type"] for e in sink.events] == ["scope_done"]
     assert sink.events[0]["status"] == "error" and sink.events[0]["errorType"] == "precheck_failed"
     assert sink.events[0]["message"] == C.INCOMPLETE_DEFINITION_MESSAGE
-    assert ("nova_init",) not in trace  # 没建会话：零会话费用
+    assert trace.count(("session_start",)) == 0  # 建会话的调用（BrowserClient.start）一次也没有：零会话费用
+
+
+def test_headers_without_warmup_url_main_entry_writes_only_the_refusal_event_to_stdout():
+    """真子进程（不设 EVENTS_FD，事件回落到 stdout）：有额外请求头、没有预热地址的桌面 job，原始标准输出恰是一行，即那一条
+    scope_done{precheck_failed}，退出码 0——多出的任何一行（诊断文字、空行）交给 core 都是协议违约。不给 AWS 凭证、关掉实例元数据：
+    判据若排到了建会话之后，会话建不起来，标准输出也不是这一行。Midscene 侧 tunnel-warmup.test.mts 在它的真入口上做同样的核对。"""
+    import os
+    import subprocess
+    import sys
+
+    job = json.loads((Path(__file__).resolve().parents[2] / "fixtures" / "job-lines.json").read_text(encoding="utf-8"))["jobs"]["desktop"]
+    assert job["engine"] == "novaact" and job["target"] == {"device": "desktop", "uiKind": "web"}
+    keep = ("PATH", "PYTHONPATH", "PYTHONHOME", "HOME", "TMPDIR", "LANG", "LC_ALL", "SYSTEMROOT", "VIRTUAL_ENV")
+    env = {k: v for k, v in os.environ.items() if k in keep}
+    env.update({"AWS_EC2_METADATA_DISABLED": "true", "RUN_ID": "20260629T141207Z-a3f9c1",
+                C.EXTRA_HTTP_HEADERS_ENV: '{"ngrok-skip-browser-warning": "1"}'})
+    proc = subprocess.run([sys.executable, "-m", "gherkai_worker_novaact"], input=json.dumps(job, ensure_ascii=False).encode("utf-8") + b"\n",
+                          capture_output=True, timeout=120, env=env)
+    out = proc.stdout.decode("utf-8")
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")[-800:]
+    assert out.endswith("\n") and out.count("\n") == 1, out[:800]
+    assert json.loads(out) == {"type": "scope_done", "scopeId": job["scope"]["id"], "status": "error", "errorType": "precheck_failed",
+                               "message": C.INCOMPLETE_DEFINITION_MESSAGE}
 
 
 def test_warmup_ready_navigates_once_before_scope_started(driven, monkeypatch):

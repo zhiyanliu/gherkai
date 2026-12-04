@@ -68,10 +68,11 @@ export class Refusal {
   constructor(readonly message: string, readonly scopeId: string) {}
 }
 
-/** (device, ui_kind) → 「桌面网页」「iOS 应用」这类名称（产品语言，与命令行工具的呈现同一口径）。 */
+/** (device, ui_kind) → 「桌面网页」「iOS 应用」这类名称（产品语言，与命令行工具的呈现同一口径）。两个值来自 job 行，只按标签表的
+ *  自有键查：toString 这类 Object.prototype 上的同名属性不算标签，认不出的值原样写出，与 Nova 一侧的 dict 查表相同。 */
 export function targetLabel(device: string, uiKind: string): string {
-  const d = DEVICE_LABEL[device] ?? device;
-  const k = UI_KIND_LABEL[uiKind] ?? uiKind;
+  const d = Object.hasOwn(DEVICE_LABEL, device) ? DEVICE_LABEL[device] : device;
+  const k = Object.hasOwn(UI_KIND_LABEL, uiKind) ? UI_KIND_LABEL[uiKind] : uiKind;
   return device === "desktop" ? `${d}${k}` : `${d} ${k}`;
 }
 

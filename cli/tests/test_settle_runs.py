@@ -208,6 +208,29 @@ def test_settle_runs_lists_every_local_reason_in_the_table_and_in_json(tmp_path,
         os.close(busy_fd)
 
 
+def test_settle_runs_states_both_numbers_for_a_run_whose_header_has_neither_version_key(tmp_path, capsys, holders):
+    """头里既没有记录格式版本也没有写出版本、执行它的进程已退出（按本格式读本该被处置）：跳过、不处置。人读的原因列陈述两边的号：这个
+    run 的号缺而读作 0、写出版本未知、本机的号是 2（ADR 0037 决策 7「说明的要点」表「settle-runs 的原因列」一行）；给 run 标识与不给
+    都一样，退出码 0，run 目录里的文件字节不变。期望值照 ADR 手写。"""
+    root = tmp_path / "reports"
+    rid = "20300101T000001Z-aaaaaa"
+    _create(root, rid, holders).release()
+    path = root / rid / "run_meta.json"
+    meta = json.loads(path.read_text(encoding="utf-8"))
+    del meta["schema_version"], meta["cli_version"]
+    path.write_text(json.dumps(meta), encoding="utf-8")
+    before = _bytes(root, rid)
+    for argv in ((rid,), ()):
+        rc, out, err = _settle(capsys, *argv, "--report-dir", str(root))
+        assert (rc, err) == (0, ""), argv
+        run_cell, outcome, reason = _row(out, rid)
+        assert (run_cell, outcome) == (rid, "跳过"), argv
+        assert reason.startswith("记录格式版本 0（"), argv  # 这个 run 的号：缺号读作 0
+        assert "本机是 2；" in reason, argv  # 本机的号
+        assert reason == "记录格式版本 0（由 gherkai 未知写出），本机是 2；没有改动它", argv
+    assert _bytes(root, rid) == before
+
+
 def test_settle_runs_json_reports_settled_runs_with_report_written(tmp_path, capsys, holders):
     """--json 的 settled 项带 report_written：生成了报告为 true；提交记录不存在的 run 只凭锁处置、没有报告，为 false，原因作为诊断写在
     标准错误（不打回溯）。人读输出在「处置」一栏说明，见下一条。"""

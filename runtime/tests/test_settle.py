@@ -31,7 +31,7 @@ import pytest
 from gherkai_core.adapters.run_store import run_dir
 from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.errors import UnsupportedDefinitionSchema
-from gherkai_core.model import Job, JobState, RunMeta, Scenario, Status, Step
+from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Status, Step
 from gherkai_core.persist import initial_run_state
 from gherkai_core.run_status import RUN_ENDINGS
 from gherkai_core.serialize import instant_to_iso
@@ -517,6 +517,86 @@ def test_a_null_worker_protocol_makes_the_deadline_unreadable_while_another_one_
     r = settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=True)
     assert (r.outcome, r.reason, r.deadline) == (_WOULD, Reason.PAST_DEADLINE, _PAST)
     assert cloud.state_item() == before
+
+
+@pytest.mark.parametrize("recorded", [1, 3], ids=["lower", "higher"])
+def test_a_worker_protocol_other_than_this_cli_one_still_lets_the_cloud_settle_past_the_overdue_time(cloud, recorded):
+    """运行定义记下的 worker 协议版本是比本方（2）小的 1 或大的 3：处置只核它是整数、不与本方比（比它的是后端的闸与 explain，ADR 0037
+    决策 7「运行定义记下 worker_protocol_version」、ADR 0054 决策六），已过期限加 300 秒的云端 run 照常按期限处置。预览给 would_settle、
+    不写；实际处置给 settled、reason 为 past_deadline，读回的运行态整份是按期限结束的那一份：run 与执行中的 a 记 aborted，没有启动的 b 记
+    skipped，说明取结束写说明表里按期限的那一行，结束时刻是判定那一次的墙钟读数。期望值照 ADR 0031 决定三「结束写」小节手写。"""
+    cloud.run(deadline=_PAST)
+    _record_protocol_in_the_head(cloud, recorded)
+    before = cloud.state_item()
+
+    preview = settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=True)
+    assert (preview.outcome, preview.reason, preview.definition, preview.deadline) == (
+        _WOULD, Reason.PAST_DEADLINE, DefinitionRead.READABLE, _PAST)
+    assert cloud.state_item() == before
+
+    r = settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW, _NOW), dry_run=False)
+    assert (r.outcome, r.reason, r.definition, r.report_written) == (_SETTLED, Reason.PAST_DEADLINE, DefinitionRead.READABLE, True)
+    assert cloud.writer.load_run_state(_CLOUD_RID) == RunState(
+        run_id=_CLOUD_RID, status=Status.ABORTED, started_at="t0", ended_at="2026-11-21T12:00:00+00:00",
+        message="已超过允许运行的时间（已记为已结束）", claim_count=1,
+        jobs={"a": JobState("a", Status.ABORTED, claimed_at="2026-11-21T12:00:00+00:00",
+                            message="这个 run 已超过允许运行的时间，job 没有结果（已记为已结束）"),
+              "b": JobState("b", Status.SKIPPED, message="这个 run 已超过允许运行的时间，job 没有启动（已记为已结束）")})
+
+
+@pytest.mark.parametrize("recorded", [1, 3], ids=["lower", "higher"])
+def test_a_worker_protocol_other_than_this_cli_one_leaves_a_cloud_run_within_the_overdue_time_untouched(cloud, recorded):
+    """运行定义记下比本方（2）小的 1 或大的 3、已过期限而还没过期限加 300 秒的云端 run：处置不比协议版本，照常按期限判定（ADR 0054
+    决策八），预览与实际处置都给 skipped、within_deadline，期限读得出；不写，运行态条目不变、产物桶里没有报告。"""
+    cloud.run(deadline=_WITHIN)
+    _record_protocol_in_the_head(cloud, recorded)
+    before = cloud.state_item()
+    for dry_run in (True, False):
+        r = settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=dry_run)
+        assert (r.outcome, r.reason, r.definition, r.deadline, r.report_written) == (
+            _SKIPPED, Reason.WITHIN_DEADLINE, DefinitionRead.READABLE, _WITHIN, None), dry_run
+        assert cloud.state_item() == before, dry_run
+    assert cloud.s3.list_objects_v2(Bucket="gherkai-artifacts", Prefix="reports/")["KeyCount"] == 0
+
+
+def _record_protocol_in_the_run_meta(root: Path, value: int, run_id: str = _RID) -> None:
+    """把本机 run 的 run_meta.json 记下的 worker 协议版本改成 value。"""
+    path = root / run_id / "run_meta.json"
+    d = json.loads(path.read_text(encoding="utf-8"))
+    d["worker_protocol_version"] = value
+    path.write_text(json.dumps(d), encoding="utf-8")
+
+
+@pytest.mark.parametrize("recorded", [1, 3], ids=["lower", "higher"])
+def test_a_worker_protocol_other_than_this_cli_one_still_lets_a_local_run_be_settled_by_its_lock(tmp_path, lock_holder, recorded):
+    """本机 run 的运行定义记下比本方（2）小的 1 或大的 3、执行它的进程已退出（生命期锁空闲）、期限远在之后：处置不比协议版本，照常按锁
+    处置（ADR 0037 决策 7「运行定义记下 worker_protocol_version」、ADR 0054 决策八）。预览给 would_settle、advancer_exited，
+    run_state.json 逐字节不变、不生成报告；实际处置给 settled、advancer_exited，提交记录读得出，报告照常生成（report_written 为真，
+    run 目录里有 index.html 与按这个 run 写的 manifest.json）；读回的运行态整份是执行进程已退出的那一份：run 与执行中的 a 记 aborted，
+    没有启动的 b 记 skipped，说明取结束写说明表里进程已退出的那一行，结束时刻是判定那一次的墙钟读数。期望值照 ADR 0031 决定三「结束写」
+    小节手写（`_EXITED`）。"""
+    root = tmp_path / "reports"
+    _make_run(root, lock_holder)
+    _record_protocol_in_the_run_meta(root, recorded)
+    lock_holder.close_all()
+    before = _state_bytes(root)
+
+    preview = settle.settle_run(settle.local_target(root), _RID, clock=_fixed_clock(_NOW), dry_run=True)
+    assert (preview.outcome, preview.reason, preview.definition, preview.deadline) == (
+        _WOULD, Reason.ADVANCER_EXITED, DefinitionRead.READABLE, _FAR)
+    assert _state_bytes(root) == before
+    assert not (root / _RID / "index.html").exists() and not (root / _RID / "manifest.json").exists()
+
+    r = settle.settle_run(settle.local_target(root), _RID, clock=_fixed_clock(_NOW, _NOW), dry_run=False)
+    assert (r.outcome, r.reason, r.definition, r.report_written, r.report_missing) == (
+        _SETTLED, Reason.ADVANCER_EXITED, DefinitionRead.READABLE, True, None)
+    assert (root / _RID / "index.html").is_file()
+    assert json.loads((root / _RID / "manifest.json").read_text(encoding="utf-8"))["run_id"] == _RID
+    assert LocalRunStore(root).load_run_state(_RID) == RunState(
+        run_id=_RID, status=Status.ABORTED, started_at="2026-11-21T10:00:00+00:00", ended_at="2026-11-21T12:00:00+00:00",
+        message=_EXITED["run"], claim_count=1,
+        jobs={"a": JobState("a", Status.ABORTED, claimed_at="2026-11-21T10:00:00+00:00", message=_EXITED["aborted"]),
+              "b": JobState("b", Status.SKIPPED, message=_EXITED["skipped"])})
 
 
 @pytest.mark.parametrize("how", ["deleted", "access-denied"])

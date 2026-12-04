@@ -695,6 +695,27 @@ def test_expose_local_rejects_worker_without_session_warmup_before_starting_tunn
     assert "同一个版本" not in err and tunnel_service.starts == []
 
 
+def test_expose_local_checks_session_warmup_on_every_engine_the_run_uses(tmp_path, monkeypatch, capsys, tunnel_service):
+    """会话预热的检查逐引擎都做：两个引擎都用到、都不声明会话预热支持时，各给一句、按引擎名的次序，以退出码 2 结束，隧道没有起。"""
+    def located(engine, *, version):
+        return compose.WorkerCmd(cmd=["python", "-m", f"gherkai_worker_{engine}"], cwd=None, source=f"同 venv 模块 gherkai_worker_{engine}")
+
+    monkeypatch.setattr(compose, "resolve_worker_cmd", located)  # 两个引擎都定位到（开发机上常常没有装 midscene）
+    real = compose.query_capabilities
+    monkeypatch.setattr(compose, "query_capabilities",
+                        lambda engine, **kw: {k: v for k, v in real(engine, **kw).items() if k != compose.SESSION_WARMUP_KEY})
+    monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("执行前预检拒绝时不应起 job"))
+    feat = tmp_path / "mixed.feature"
+    feat.write_text('Feature: t\n  @engine:midscene\n  Scenario: a\n    When "打开 http://localhost:3000/login"\n'
+                    '  @engine:novaact\n  Scenario: b\n    When "打开 http://localhost:3000/login"\n', encoding="utf-8")
+    assert m.main(["run", str(feat), "--no-report", "--expose-local", ORIGIN]) == 2
+    err = capsys.readouterr().err
+    assert [line for line in err.splitlines() if "会话预热" in line] == [
+        f"引擎 {engine} 的 worker 不支持本机应用测试需要的会话预热（--expose-local），没有执行。请换用支持它的引擎。"
+        for engine in ("midscene", "novaact")]
+    assert tunnel_service.starts == []
+
+
 # ---- plan 与入口校验（ADR 0035 决策 2）----
 
 def test_plan_expose_local_annotates_not_replaces(tmp_path, capsys):

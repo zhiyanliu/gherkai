@@ -753,21 +753,43 @@ def test_run_grace_sentinel_derives_from_engine_self_report(tmp_path, monkeypatc
 
 
 def test_run_grace_mixed_engines_takes_max_of_self_reported(tmp_path, monkeypatch, capsys):
-    """混引擎 run 取各引擎自报下限的 max（grace 是 run 级单值，ADR 0024）——两个引擎都问、按大的那个定。"""
+    """混引擎 run 取各引擎自报下限的 max（grace 是 run 级单值，ADR 0024）——两个引擎都问、按大的那个定。
+
+    执行前预检期间的询问单独计数：执行前预检之后计算停止宽限期时，缓存里没有的引擎会再问一次，整条命令的询问记录在执行前预检漏问一个
+    引擎时也凑得齐。两个引擎都在执行前预检里问过时，计算停止宽限期命中同一份进程内缓存，整条命令每个引擎只问一次。"""
     feat = tmp_path / "mixed.feature"
     feat.write_text(
         "Feature: mixed\n"
         "  @engine:midscene\n  Scenario: a\n    When \"做点啥\"\n"
         "  @engine:novaact\n  Scenario: b\n    When \"做点啥\"\n", encoding="utf-8")
     _fake_locator(monkeypatch, available=("novaact", "midscene"))  # 两个引擎都得「装了」才能取得（dev 机常缺 midscene）
+    in_preflight = {"on": False}
     asked: list[str] = []
+    asked_overall: list[str] = []
     stubbed = compose.query_capabilities  # conftest autouse 装的确定性假替身（不是真 spawn），此处只在它外面加计数
-    monkeypatch.setattr(m.compose, "query_capabilities",
-                        lambda engine, **kw: asked.append(engine) or stubbed(engine, **kw))
+
+    def counting_query(engine, **kw):
+        asked_overall.append(engine)
+        if in_preflight["on"]:
+            asked.append(engine)
+        return stubbed(engine, **kw)
+
+    real_preflight = m._preflight_worker_runtimes
+
+    def preflight(*a, **kw):
+        in_preflight["on"] = True
+        try:
+            return real_preflight(*a, **kw)
+        finally:
+            in_preflight["on"] = False
+
+    monkeypatch.setattr(m.compose, "query_capabilities", counting_query)
+    monkeypatch.setattr(m, "_preflight_worker_runtimes", preflight)
     box = {}
     monkeypatch.setattr(m, "schedule", _capturing_schedule(Status.PASSED, box))
     assert m.main(["run", str(feat), "--no-report"]) == 0
     assert sorted(asked) == ["midscene", "novaact"]
+    assert sorted(asked_overall) == ["midscene", "novaact"]
     assert box["opts"].min_grace_s == max(FAKE_MIN_GRACE_S.values())
 
 
@@ -2222,6 +2244,10 @@ def test_plan_annotation_degrades_gracefully(tmp_path, monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "页面地址匹配" in captured.out and "← 确定性" not in captured.out
     assert "标注降级" in captured.err
+    # 警告里的事实逐项：取不到的是哪个引擎的哪一步、后果（该引擎的 step 没有标注）、取不到的原因
+    assert "引擎 novaact 的确定性命中查询失败" in captured.err
+    assert "该引擎 step 无派发标注" in captured.err
+    assert "worker 起不来" in captured.err
 
 
 def test_plan_json_carries_deterministic_field(tmp_path, monkeypatch, capsys):
@@ -2561,7 +2587,9 @@ def test_plan_exits_2_and_relays_worker_sentence_when_match_input_rejected(tmp_p
     sentence = "匹配查询的输入不合这个 worker 的 worker 协议版本 2 的形态，没有回答。"
 
     def rejected(engine, items, *, cli_version, steps_dir=None, timeout_s=60.0):
-        raise compose.WorkerSelfDescribeError(engine, 2, f"worker: {sentence}\n", "确定性 step 查询")
+        # 报错尾部照 compose 交出的写法：不带 worker 报错末尾的换行（假 worker 子进程经真实的 compose 走这一路的用例在
+        # test_engine_availability.py）
+        raise compose.WorkerSelfDescribeError(engine, 2, f"worker: {sentence}", "确定性 step 查询")
 
     monkeypatch.setattr(compose, "match_deterministic", rejected)
     assert m.main(["plan", str(feat)]) == 2
@@ -5154,6 +5182,35 @@ def test_explain_does_not_read_the_local_events_of_a_run_that_records_another_wo
     assert rc == 0 and out.count(reason) == 2
 
 
+# 补取提示里各要素的现文，照 ADR 0042 决策七「explain 的用法」手写（期望值不取自生产常量）：没有取到的那几项（没有判定明细的 job 连同
+# 会话记录一并说明）、到设备控制台核对的那一句、认领时刻读不出时的原因（只说无法确认是否已开始过期）
+_NOT_RECOVERED_WITH_SESSIONS = "无法从事件流补取本 job 已执行 step 的记录、证据与会话记录："
+_CHECK_ON_THE_DEVICE_CONSOLE = "无法据事件流确认这个 job 是否开启过远程访问会话、会话是否已经停止，需要时请在设备控制台核对"
+_CLAIM_TIME_UNREADABLE = "运行状态记录里这个 job 开始执行的时刻（claimed_at）缺失或读不出，无法确认事件流里它的记录是否已开始过期"
+
+
+@pytest.mark.parametrize("recorded", [1, 3], ids=["lower", "higher"])
+def test_explain_says_what_it_did_not_recover_and_where_to_check_when_the_worker_protocol_differs(tmp_path, capsys, recorded):
+    """本机 run 的运行定义记下比本机（2）小的 1 或大的 3：执行中被结束、没有判定明细的设备 job d 与桌面 job w 的补取提示逐项说明——没有
+    补取的是 step 的记录、证据与会话记录，原因是两边的协议版本；d 之后接到设备控制台核对（设备 job 没有取到会话记录，ADR 0042 决策七
+    「explain 的用法」核对句的规则）。文本形态里到设备控制台核对的提示恰好出现一次（只有 d 一个设备 job）。"""
+    root, run_id = _run_ended_while_running(tmp_path, [_device_explain_job("d"), _explain_job(scope_id="w")],
+                                            claimed={"d": _SESSION_ARN, "w": "bs-1"})
+    _write_events(root, run_id, "d", [_device_opened(), *_ONE_STEP_DONE, _device_closed(300.5)])
+    _write_events(root, run_id, "w", _ONE_STEP_DONE)
+    _record_protocol(root, run_id, recorded)
+    rc, out, _err = _explain(capsys, root, run_id, "--json")
+    assert rc == 0
+    by = {sc["scope_id"]: sc for sc in json.loads(out)["scopes"]}
+    for sid in ("d", "w"):
+        hint = by[sid]["aborted_hint"]
+        assert hint.startswith(_NOT_RECOVERED_WITH_SESSIONS), sid  # 没有补取的对象：step 的记录、证据与会话记录
+        assert f"：这个 run 记下的 worker 协议版本是 {recorded}，本机是 2" in hint, sid  # 原因：两边的协议版本
+    assert by["d"]["aborted_hint"].endswith(f"；{_CHECK_ON_THE_DEVICE_CONSOLE}")  # 该去核对的地方：设备控制台
+    rc, out, _err = _explain(capsys, root, run_id)
+    assert rc == 0 and out.count("设备控制台") == 1
+
+
 def test_explain_does_not_recover_the_steps_of_a_job_with_detail_when_the_worker_protocol_differs(tmp_path, capsys):
     """有判定明细、因有无记录的 step 而要补取的 job：协议版本不同时 step 不补，前半句只说 step，会话仍取自明细（来源 verdict）。"""
     root, run_id = _explain_run(tmp_path, job_only=True)
@@ -5533,6 +5590,50 @@ def test_explain_cloud_with_the_same_worker_protocol_still_reads_within_the_rete
     assert by["i"]["aborted_hint"] is None and by["i"]["sessions_source"] == "events"
     assert by["e"]["aborted_hint"] == f"{m.render._ABORTED_NO_SESSIONS_HINT}：{past}"
     assert by["u"]["aborted_hint"] == f"{m.render._ABORTED_NO_SESSIONS_HINT}：{m._CLAIM_UNREADABLE}；{m._DEVICE_SESSIONS_UNCONFIRMED}"
+    # 各要素照 ADR 手写另核：没有补取的对象；e 确知已过保留期，原因说它已超过；u 的认领时刻读不出，原因只说无法确认是否已开始过期，
+    # 之后接到设备控制台核对
+    e_hint, u_hint = by["e"]["aborted_hint"], by["u"]["aborted_hint"]
+    for hint in (e_hint, u_hint):
+        assert hint.startswith(_NOT_RECOVERED_WITH_SESSIONS)
+    assert "：这个 job 开始执行已超过 7 天" in e_hint
+    assert f"：{_CLAIM_TIME_UNREADABLE}" in u_hint
+    assert u_hint.endswith(f"；{_CHECK_ON_THE_DEVICE_CONSOLE}")
+    rc = m.main(["explain", "r", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1"])
+    assert rc == 0 and capsys.readouterr().out.count("设备控制台") == 1  # 文本形态：只有 u 接核对的一句
+
+
+@pytest.mark.parametrize("recorded", [1, 3], ids=["lower", "higher"])
+def test_explain_cloud_says_what_it_did_not_recover_and_where_to_check_when_the_worker_protocol_differs(monkeypatch, capsys,
+                                                                                                       recorded):
+    """云端 run 的运行定义记下比本机（2）小的 1 或大的 3：保留期之内的 i、恰到保留期末的 e、认领时刻读不出的 u 三个执行中被结束的设备
+    job 的补取提示逐项说明——没有补取的是 step 的记录、证据与会话记录，原因是两边的协议版本（先于保留期判断）；i 与 u 之后接到设备控制台
+    核对（ADR 0042 决策七「explain 的用法」核对句的规则）。events 表一次都不查询；文本形态里到设备控制台核对的提示恰好出现两次。"""
+    from gherkai_core.model import RunState
+
+    message = RUN_ENDINGS["settle-past-deadline"].aborted_message
+    now = _CLOUD_RETENTION_END
+    claimed = {"i": (now - timedelta(hours=1)).isoformat(), "e": _CLOUD_CLAIMED, "u": "not-a-time"}
+    state = RunState(run_id="r", status=Status.ABORTED, ended_at="t9", jobs={
+        sid: JobState(sid, Status.ABORTED, session_id=_SESSION_ARN, claimed_at=at, message=message) for sid, at in claimed.items()})
+    stores = _explain_cloud_stores(None, state, definitions=tuple(_device_explain_job(sid) for sid in claimed),
+                                   recorded_protocol=recorded)
+    stub_backend_data_versions(monkeypatch)
+    monkeypatch.setattr(m.compose, "build_cloud_stores", lambda **kw: stores)
+    _fix_now(monkeypatch, now)
+    client = _EventsClient(monkeypatch, {sid: [_device_opened(), *_ONE_STEP_DONE, _device_closed(300.5)] for sid in claimed})
+
+    by = _explain_cloud_scopes(capsys)
+
+    assert client.queried == []
+    for sid in ("i", "e", "u"):
+        hint = by[sid]["aborted_hint"]
+        assert hint.startswith(_NOT_RECOVERED_WITH_SESSIONS), sid  # 没有补取的对象：step 的记录、证据与会话记录
+        assert f"：这个 run 记下的 worker 协议版本是 {recorded}，本机是 2" in hint, sid  # 原因：两边的协议版本
+    for sid in ("i", "u"):
+        assert by[sid]["aborted_hint"].endswith(f"；{_CHECK_ON_THE_DEVICE_CONSOLE}"), sid  # 该去核对的地方：设备控制台
+    rc = m.main(["explain", "r", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1"])
+    assert rc == 0 and capsys.readouterr().out.count("设备控制台") == 2
+    assert client.queried == [] and stores[0].writes == []
 
 
 class _RawEntry:
@@ -5600,6 +5701,8 @@ def test_explain_cloud_read_failure_gives_every_job_of_the_read_the_same_reason(
     assert "vfy-events" in reason
     if failure == "unreachable":
         assert "不可达或缺读权限" in reason and reason.endswith("重新执行 explain")
+        # 先排除读取失败的原因、再重新执行：原错误之后的那一段恰是这一句
+        assert reason.rsplit("。", 1)[1] == "排除网络、凭证与权限问题之后重新执行 explain"
     else:
         assert reason == "云端 events 表 vfy-events 里的事件流记录在补取时意外出错：读端自身的缺陷"
     assert (d["sessions_source"], d["device_observed_s"], d["device_observed_missing"], d["recovered_steps"]) == (
@@ -6229,6 +6332,8 @@ def test_explain_unreadable_event_db_degrades_to_the_hint(tmp_path, capsys, monk
     # 原错误：SQLite 认不出这个库文件，或文件系统拒绝访问
     assert f"：{'file is not a database' if fs_error is None else fs_error}。" in sc["aborted_hint"]
     assert sc["aborted_hint"].endswith("重新执行 explain")
+    # 原错误之后的怎么办分先后：先处理好读取失败的原因，再重新执行 explain（照 ADR 0042 决策七第 3 条手写）
+    assert sc["aborted_hint"].rsplit("。", 1)[1] == "处理好原因之后重新执行 explain"
     assert "会话记录" not in sc["aborted_hint"]  # 有判定明细的 job：会话取自明细
     assert all(st["record_missing"] for scen in sc["scenarios"] for st in scen["steps"])
 
@@ -6867,7 +6972,9 @@ def test_explain_cloud_recovers_from_events_table_and_reports_missing_permission
     sc = json.loads(capsys.readouterr().out)["scopes"][0]
     assert rc == 0 and sc["aborted_hint"].startswith(m.render._ABORTED_PARTIAL_HINT + "：") and "vfy-events" in sc["aborted_hint"]
     assert "会话记录" not in sc["aborted_hint"]  # 有判定明细的 job：会话取自明细
-    assert "不可达或缺读权限" in sc["aborted_hint"] and sc["aborted_hint"].endswith("重新执行 explain")  # 读取失败：重新执行即可
+    # 读取失败：先排除原因、再重新执行
+    assert "不可达或缺读权限" in sc["aborted_hint"]
+    assert sc["aborted_hint"].rsplit("。", 1)[1] == "排除网络、凭证与权限问题之后重新执行 explain"
     assert all(st["record_missing"] for scen in sc["scenarios"] for st in scen["steps"])
 
     # 读取时意外出错（不是 botocore 异常；产品自身的缺陷，这里注入一个与协议无关的异常）同样降级：explain 不抛、原因写明
@@ -7227,7 +7334,12 @@ def test_plan_degrades_target_check_with_a_note_when_capabilities_unavailable(tm
     assert m.main(["plan", str(_det_feature(tmp_path))]) == 0
     captured = capsys.readouterr()
     assert "← 确定性: URL 断言" in captured.out
-    assert "标注降级" in captured.err and "不按 scope 目标核对" in captured.err and "能力自述超时" in captured.err
+    assert "标注降级" in captured.err
+    # 警告里的事实逐项：取不到的是哪个引擎的哪一步、后果（目标不核对，命中照标确定性）、取不到的原因
+    assert "引擎 novaact 的能力自述取不到" in captured.err
+    assert "不按 scope 目标核对" in captured.err
+    assert "一律标为确定性" in captured.err
+    assert "能力自述超时" in captured.err
     assert asked == ["novaact"]
 
 

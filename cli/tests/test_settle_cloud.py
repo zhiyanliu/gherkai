@@ -20,12 +20,14 @@ import pytest
 
 import gherkai_cli.__main__ as m
 from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH, gherkai_release
-from gherkai_core.model import Job, RunMeta, Scenario, Status, Step
+from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Status, Step
 from gherkai_core.persist import initial_run_state
 from gherkai_core.run_status import RUN_ENDINGS
 from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION, instant_to_iso
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose, data_versions, names, settle
+
+from test_main import _DETAIL_TAMPERS, _failed_detail
 
 NOW = datetime(2030, 1, 1, 12, 0, tzinfo=timezone.utc)
 PAST = NOW - timedelta(seconds=301)      # 已过期限加 300 秒
@@ -373,6 +375,29 @@ def test_cloud_settle_runs_given_a_run_written_in_another_format_skips_it(cloud,
     assert (rc, err) == (0, "") and [c.strip() for c in line.split("│")[1:-1]] == [
         R5, "跳过", f"记录格式版本 {RUN_RECORD_FORMAT_VERSION + 1}（由 gherkai {_OTHER_WRITER} 写出），"
                     f"本机是 {RUN_RECORD_FORMAT_VERSION}；没有改动它"]
+    assert cloud.item(R5) == before and cloud.reports(R5) == []
+
+
+def test_cloud_settle_runs_states_both_numbers_for_a_run_whose_header_has_neither_version_key(cloud, capsys):
+    """META 顶层与 meta_json 里都既没有记录格式版本也没有写出版本、期限加 300 秒早已过（按本格式读本该被处置）：跳过、不处置。人读的
+    原因列与本机同一句，陈述两边的号：这个 run 的号缺而读作 0、写出版本未知、本方的号是 2（ADR 0037 决策 7「说明的要点」表
+    「settle-runs 的原因列」一行）；退出码 0，运行态不变、不生成报告。期望值照 ADR 手写。"""
+    cloud.run(R5, PAST)
+    item = cloud.item(R5, "META")
+    meta = json.loads(item["meta_json"])
+    for d in (item, meta):
+        del d["schema_version"], d["cli_version"]
+    item["meta_json"] = json.dumps(meta, ensure_ascii=False)
+    cloud.table.put_item(Item=item)
+    before = cloud.item(R5)
+    rc, out, err = _main(capsys, "settle-runs", R5, *CLOUD)
+    assert (rc, err) == (0, "")
+    line = next(ln for ln in out.splitlines() if R5 in ln)
+    run_cell, outcome, reason = [c.strip() for c in line.split("│")[1:-1]]
+    assert (run_cell, outcome) == (R5, "跳过")
+    assert reason.startswith("记录格式版本 0（")  # 这个 run 的号：缺号读作 0
+    assert "本机是 2；" in reason  # 本方的号
+    assert reason == "记录格式版本 0（由 gherkai 未知写出），本机是 2；没有改动它"
     assert cloud.item(R5) == before and cloud.reports(R5) == []
 
 
@@ -739,6 +764,61 @@ def test_cloud_status_wait_settles_past_the_overdue_time_without_invoking_any_la
     assert settles == [(R5, True), (R5, False)] and cloud.lam.calls == [KICKER, RECONCILER]
 
 
+def _record_worker_protocol(cloud, run_id: str, value: int) -> None:
+    """把这个 run 的提交记录头里 meta_json 记下的 worker 协议版本改成 value（头的顶层没有它的副本）。"""
+    item = cloud.item(run_id, "META")
+    meta = json.loads(item["meta_json"])
+    meta["worker_protocol_version"] = value
+    item["meta_json"] = json.dumps(meta, ensure_ascii=False)
+    cloud.table.put_item(Item=item)
+
+
+@pytest.mark.parametrize("machine", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize("recorded", [1, 3], ids=["lower", "higher"])
+def test_cloud_status_wait_settles_a_run_that_records_another_worker_protocol_past_the_overdue_time(recorded, machine, cloud,
+                                                                                                    capsys, monkeypatch):
+    """运行定义记下的 worker 协议版本是比本方（2）小的 1 或大的 3：等待中的 status --wait 经处置读它只核是整数、不与本方比（ADR 0037
+    决策 7「运行定义记下 worker_protocol_version」、ADR 0054 决策六），期限加 300 秒已过即按期限处置、不进入等待，以退出码 1 结束并显示
+    aborted；读回的运行态整份是按期限结束的那一份。人读形态的标准错误先说本命令已把它记为已结束、再给报告与记录的位置，--json 的标准错误
+    为空、标准输出是运行态的那一份文档。期望值照 ADR 0031 决定三「结束写」小节与 ADR 0054 决策八手写。"""
+    cloud.run(R5, PAST)
+    _record_worker_protocol(cloud, R5, recorded)
+    monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("条件成立时不等待"))
+    rc, out, err = _main(capsys, "status", R5, *CLOUD, "--wait", *(["--json"] if machine else []))
+    assert rc == 1
+    ended, run_message = "2030-01-01T12:00:00+00:00", "已超过允许运行的时间（已记为已结束）"
+    a_message = "这个 run 已超过允许运行的时间，job 没有结果（已记为已结束）"
+    b_message = "这个 run 已超过允许运行的时间，job 没有启动（已记为已结束）"
+    where = (f"报告: s3://{BUCKET}/reports/{R5}/index.html\n"
+             f"运行元信息: ddb://{TABLE}/{R5}#META、ddb://{TABLE}/{R5}#STATE\n"
+             f"判定明细: s3://{BUCKET}/reports/{R5}/jobs/\n")
+    if machine:
+        assert err == ""
+        assert json.loads(out) == {
+            "run_id": R5, "status": "aborted", "started_at": "t0", "ended_at": ended, "message": run_message, "claim_count": 1,
+            "jobs": [{"scope_id": "a", "status": "aborted", "session_id": None, "claimed_at": ended, "message": a_message},
+                     {"scope_id": "b", "status": "skipped", "session_id": None, "message": b_message}],
+            "deadline_at": "2030-01-01T11:54:59+00:00",
+            "artifacts": {"run_meta": f"ddb://{TABLE}/{R5}#META", "run_state": f"ddb://{TABLE}/{R5}#STATE",
+                          "jobs_dir": f"s3://{BUCKET}/reports/{R5}/jobs/",
+                          "report_index": f"s3://{BUCKET}/reports/{R5}/index.html"}}
+    else:
+        assert err == f"本命令已把 run {R5} 记为已结束：已超过允许运行的时间。\n\n{where}"
+        assert out == (f"run {R5}: aborted\n"
+                       f"message={run_message}\n"
+                       "╭──────────┬─────────┬─────────╮\n"
+                       "│ scope_id │ 状态    │ session │\n"
+                       "├──────────┼─────────┼─────────┤\n"
+                       "│ a        │ aborted │ -       │\n"
+                       "│ b        │ skipped │ -       │\n"
+                       "╰──────────┴─────────┴─────────╯\n"
+                       f"ended_at={ended}\n")
+    assert cloud.writer.load_run_state(R5) == RunState(
+        run_id=R5, status=Status.ABORTED, started_at="t0", ended_at=ended, message=run_message, claim_count=1,
+        jobs={"a": JobState("a", Status.ABORTED, claimed_at=ended, message=a_message),
+              "b": JobState("b", Status.SKIPPED, message=b_message)})
+
+
 def test_cloud_status_wait_compares_once_and_settles_when_the_overdue_time_passes(cloud, capsys, monkeypatch):
     """期限加 300 秒之内：比对一次之后开始等待，不说明；轮询间隔 3 秒、切成不超过 0.2 秒的小段，每次轮询一次处置；墙钟过了期限加 300 秒
     的那一轮按期限处置，整条命令只比对一次。"""
@@ -844,6 +924,24 @@ def test_cloud_status_wait_on_a_run_written_in_another_format_exits_2_before_wai
     assert any(kind == "META" for _, kind in reads), reads  # 记录办法确实接在了这个命令用的 runs 表上
     assert [r for r in reads if r[1] in ("STATE", None)] == [], reads  # 不读运行态（在表上或索引上按条件读也算可能读到它）
     assert cloud.item(R5) == before
+
+
+@pytest.mark.parametrize("flags", [(), ("--json",)], ids=["text", "json"])
+@pytest.mark.parametrize("version, found", [(3, 3), (1, 1), (None, 0)], ids=["higher", "lower", "missing"])
+def test_cloud_explain_and_explain_json_on_a_run_written_in_another_format_say_the_one_sentence(version, found, flags, cloud,
+                                                                                               capsys, monkeypatch):
+    """云端 explain 与 explain --json 遇到别的格式写出的 run（META 顶层与 meta_json 里的号同为 3、同为 1 或都删去读作 0，本方是 2）：
+    两种形态都以退出码 2 结束，标准输出为空，标准错误恰是与本机同式的那一句（ADR 0037 决策 7「说明的要点」表「查看或等待：记录格式
+    不同」一行）；--json 不把这一句换成别的输出。记录不变。期望的整句照 ADR 手写，本机的发行版本经 `_installed_version` 定为 1.5.0。"""
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
+    cloud.run(R5, PAST)
+    _written_in_another_format(cloud, R5, version)
+    before = {kind: cloud.item(R5, kind) for kind in ("META", "STATE")}
+    rc, out, err = _main(capsys, "explain", R5, *CLOUD, *flags)
+    assert (rc, out, err) == (
+        2, "", f"run {R5} 的记录格式版本是 {found}（由 gherkai 9.9.0 写出），本机 gherkai 1.5.0 读写的是 2，没有读取它的其余记录。"
+               "数据版本相同的两方才能一起使用。\n")
+    assert {kind: cloud.item(R5, kind) for kind in ("META", "STATE")} == before
 
 
 def test_cloud_status_wait_on_a_finished_run_shows_it_without_comparing(cloud, capsys):
@@ -1403,6 +1501,35 @@ def test_cloud_explain_exits_2_without_the_jobs_object(how, cloud, capsys, monke
     assert (rc, out) == (2, "") and err.splitlines() == [
         f"读取 run {R5} 的记录失败：取不到这个 run 的提交记录里的 job 列表（s3://{BUCKET}/{key}）。本命令不能显示它；"
         "请检查凭证、权限与 region 后重新执行；权限无误时，可能是这个 run 的提交记录已不完整。"]
+
+
+@pytest.mark.parametrize("tamper", _DETAIL_TAMPERS, ids=lambda t: t.__name__.removeprefix("_tamper_"))
+def test_cloud_explain_of_a_detail_that_is_there_but_cannot_be_parsed_says_so_through_the_real_result_store(tamper, cloud,
+                                                                                                            capsys):
+    """被点名的判定明细在产物桶里、内容解析不了（判定轴上的键缺席或取值在封闭集合之外，ADR 0037 决策 7「读的一方」）：explain 经生产的
+    `S3ResultStore` 从 moto 的桶里取到这一份，说它内容不完整或形态不对，不说它不在存放处、可能已被删除；人读与 --json 都以退出码 2
+    结束、标准输出为空、标准错误恰是点名这个 job 的那一句（ADR 0041 决策七「不合约定的记录」①）。没受影响的 b 照常可读。期望的整句
+    照 ADR 手写。"""
+    from gherkai_core.adapters.result_store.s3 import S3ResultStore
+    from gherkai_core.run_status import CommitOutcome
+
+    cloud.run(R5, FUTURE, claim=("a", "b"))
+    store = S3ResultStore(cloud.s3, BUCKET, "reports/")
+    ids = {sid: f"{sid}0123456789abcde" for sid in ("a", "b")}
+    for sid, rid in ids.items():
+        store.save_job_result(R5, rid, _failed_detail(_job(sid)))
+    assert cloud.writer.commit_job_states(R5, [JobState(sid, Status.FAILED, result_id=rid) for sid, rid in ids.items()],
+                                          ended_at="t9") == CommitOutcome.ENDED_RUN
+    key = f"reports/{R5}/jobs/{ids['a']}.json"
+    d = json.loads(cloud.s3.get_object(Bucket=BUCKET, Key=key)["Body"].read())  # 确是生产的存储写下、按它的键取得到的那一份
+    tamper(d)
+    cloud.s3.put_object(Bucket=BUCKET, Key=key, Body=json.dumps(d, ensure_ascii=False).encode("utf-8"))
+    told = (f"run {R5} 中 job a 的判定明细读不出：内容不完整或形态不对。"
+            "这个 job 的状态仍可用 status 查看；要看它的判定明细，需要重新执行。\n")
+    for flags in ((), ("a",), ("--json",), ("a", "--json")):
+        assert _main(capsys, "explain", R5, *flags, *CLOUD) == (2, "", told), flags
+    rc, out, err = _main(capsys, "explain", R5, "b", *CLOUD, "--json")
+    assert (rc, err) == (0, "") and [sc["scope_id"] for sc in json.loads(out)["scopes"]] == ["b"]
 
 
 @pytest.mark.parametrize("deleted", ["the-whole-run", "only-the-jobs-object"])

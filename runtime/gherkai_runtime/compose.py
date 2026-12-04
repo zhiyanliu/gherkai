@@ -265,9 +265,19 @@ class WorkerProtocolMismatchError(WorkerIncompatibleError):
                          message=f"{reason}，{NOT_RUN_WITH_IT}{DATA_VERSIONS_MUST_MATCH}")
 
 
+class WorkerAnswerError(RuntimeError):
+    """匹配查询的回答**取到了、不合约定**：stdout 解析成 JSON 之后，不是与查询的 step 逐条对应的数组，或其中一条既不是 null、也不是
+    三种命中结果之一（见 `match_deterministic`）。与能力自述取到了而不合约定同一类（ADR 0036「4.」「回答的读法」、「5.」）：不是环境
+    问题，`plan` 不降级、以退出码 2 结束。"""
+
+    def __init__(self, engine: str, message: str) -> None:
+        self.engine = engine
+        super().__init__(message)
+
+
 class WorkerUnavailableError(RuntimeError):
-    """非 job 入口**取不到结果**：worker 起不来（命令不可执行、工作目录不可用）、超时、stdout 不是合法 JSON，
-    以及定位不到 worker（子类 WorkerNotFoundError）。属环境问题：`plan` 只对这一类降级（ADR 0036 决策 4），
+    """非 job 入口**取不到结果**：worker 起不来（命令不可执行、工作目录不可用）、超时、stdout 不是合法 JSON（含 NaN、Infinity、
+    -Infinity），以及定位不到 worker（子类 WorkerNotFoundError）。属环境问题：`plan` 只对这一类降级（ADR 0036 决策 4），
     其余调用点以退出码 2 结束。"""
 
     def __init__(self, engine: str, message: str) -> None:
@@ -338,8 +348,8 @@ def resolve_worker_cmd(engine: str, *, version: str | None) -> WorkerCmd:
     """按四级定位链解析某引擎 worker 的拉起命令（ADR 0037 决策 3）。
 
     1. env `GHERKAI_WORKER_<ENGINE>_CMD`（`shlex` 拆分）+ 可选配套 `GHERKAI_WORKER_<ENGINE>_CWD`——显式覆写：
-       contributor 指向 repo 内源码、调试、自建 worker 都走这里。**cwd 配套存在的理由**：`node --import tsx`
-       的裸 specifier `tsx` 按 cwd 上溯 `node_modules` 解析，实测在无关目录下直接 `Cannot find package 'tsx'`。
+       contributor 指向 repo 内源码、调试、自建 worker 都走这里。两个变量的值为空或只含空白时都按没有给。**cwd 配套存在的理由**：
+       `node --import tsx` 的裸 specifier `tsx` 按 cwd 上溯 `node_modules` 解析，实测在无关目录下直接 `Cannot find package 'tsx'`。
     2. 同 venv 入口（**仅 Python 引擎**）：`find_spec` 命中 → `[sys.executable, "-m", <import 名>]`。
        **无包装层是硬要求**——EVENTS_FD 经 `pass_fds` 只到**被直接 spawn 的那个进程**（ADR 0024 三通道），
        包装进程会吞 fd3（midscene 换 `--import tsx` 那次实际遇到过：tsx 二进制再 spawn 子-node → fd3 EBADF）。
@@ -367,8 +377,9 @@ def resolve_worker_cmd(engine: str, *, version: str | None) -> WorkerCmd:
             raise WorkerOverrideUnparsableError(
                 engine, f"env {env_key} 的值无法解析（{e}）：{raw!r}——修正引号，"
                         f"或 unset 它改用已安装的 worker") from e
-        return WorkerCmd(cmd=argv, cwd=os.environ.get(f"GHERKAI_WORKER_{engine.upper()}_CWD"),
-                         source=f"env {env_key}")
+        # 工作目录的覆写与拉起命令的覆写同一种读法：空或只含空白按没有给（继承当前进程 CWD），不把空串当作工作目录交给 worker
+        raw_cwd = os.environ.get(f"GHERKAI_WORKER_{engine.upper()}_CWD")
+        return WorkerCmd(cmd=argv, cwd=raw_cwd if raw_cwd and raw_cwd.strip() else None, source=f"env {env_key}")
     module = _WORKER_PY_MODULE.get(engine)
     if module is not None and _find_worker_spec(module):
         # cwd=None：同 venv 的 `-m` 入口不依赖任何相对路径，继承调用者 CWD 即可（也让相对 `steps/` 等
@@ -588,7 +599,8 @@ def _ask_worker(engine: str, wc: WorkerCmd, flag: str, *, what: str, steps_dir: 
     - extra_env：该入口特有的注入（能力自述给 Nova 注 `NOVA_ACT_TIMEOUT_S`，见 `query_capabilities`）——
       叠在 scrub 后的继承 env 上，与 steps_dir 同一份 env。
     worker 非 0 退出 → WorkerSelfDescribeError（如 steps 加载失败，调用点以退出码 2 结束、不降级）；
-    起不来/超时/输出非 JSON → WorkerUnavailableError 带诊断（取不到，只有 `plan` 据此降级）。
+    起不来/超时/输出非 JSON → WorkerUnavailableError 带诊断（取不到，只有 `plan` 据此降级）。输出按标准 JSON 解析：NaN、Infinity、
+    -Infinity 不收，与输出非 JSON 同一类。
     """
     import subprocess
 
@@ -624,12 +636,33 @@ def _ask_worker(engine: str, wc: WorkerCmd, flag: str, *, what: str, steps_dir: 
     except subprocess.TimeoutExpired as e:
         raise WorkerUnavailableError(engine, f"引擎 {engine} 的 {what}超时（{timeout_s:.0f}s）") from e
     if proc.returncode != 0:
-        tail = proc.stderr.decode("utf-8", errors="replace")[-400:]
+        # 报错的尾部不带末尾的换行：worker 的报错多以换行结尾，转述它的各处或在它之后另起一行写成因（能力自述这一步的 run、submit、
+        # plan 与 list-deterministic；doctor 与 list-engines 把成因接在同一句里），或以它结束那一行（plan 的匹配查询），留着它就多出
+        # 一个空行；报错有好几行时中间的换行原样保留
+        tail = proc.stderr.decode("utf-8", errors="replace").rstrip("\r\n")[-400:]
         raise WorkerSelfDescribeError(engine, proc.returncode, tail, what)
     try:
-        return json.loads(proc.stdout.decode("utf-8"))
+        return json.loads(proc.stdout.decode("utf-8"), parse_constant=_reject_non_json_constant)
+    except _NonJsonConstant as e:
+        # 说明点名是哪一个字面量：它多在不认识的键里、排在输出的末尾，截取的开头那一段看上去是合法的 JSON
+        raise WorkerUnavailableError(
+            engine, f"引擎 {engine} 的 {what}输出非 JSON（其中的 {e.literal} 不属标准 JSON）：{proc.stdout[:200]!r}") from e
     except ValueError as e:  # UnicodeDecodeError 也是 ValueError 子类，一并归入取不到
         raise WorkerUnavailableError(engine, f"引擎 {engine} 的 {what}输出非 JSON：{proc.stdout[:200]!r}") from e
+
+
+class _NonJsonConstant(ValueError):
+    """worker 的输出里有 NaN、Infinity 或 -Infinity（literal 是读到的那一个）：这三个字面量不属标准 JSON（worker 读 job 行与匹配查询的
+    输入、core 读事件行同一口径），输出即不是合法 JSON，归取不到。"""
+
+    def __init__(self, literal: str) -> None:
+        self.literal = literal
+        super().__init__(f"{literal} 不属标准 JSON")
+
+
+def _reject_non_json_constant(name: str) -> object:
+    """JSON 解析器遇到 NaN、Infinity、-Infinity 时的钩子（不认识的键里的同样触发）：抛 `_NonJsonConstant`，解析器原样向外传出。"""
+    raise _NonJsonConstant(name)
 
 
 def query_capabilities(engine: str, *, cli_version: str | None, steps_dir: str | Path | None = None,
@@ -1033,11 +1066,49 @@ def match_deterministic(engine: str, items: list[dict], *, cli_version: str | No
     核对条目的 keywords 声明，不进模式匹配（ADR 0050 决策 1）。
     异常语义见 `_ask_worker`（非零退出 / 取不到两类）；调用方 plan 在此之前已核过能力自述的协议版本（ADR 0036 决策 4
     「匹配查询的前置」条：输入不带版本号，旧 worker 的回答形状可能完全合法），只对取不到降级。
+    回答解析得出之后按约定核（ADR 0036「4.」「回答的读法」）：是与 items 逐条对应的数组，每条是 null 或三种命中结果之一、各键的类型
+    如上，不认识的键忽略。不合即 `WorkerAnswerError`，说明写明是哪一条的哪一处：回答取到了而不合约定，不属取不到，调用方不降级。
     cli_version：命令行工具自己的发行版本，交给定位链（同 `query_capabilities`）。
     """
+    what = "确定性 step 查询"  # 进用户可见的失败文案（ADR 0039：不带协议名）
     wc = resolve_worker_cmd(engine, version=cli_version)
-    return _ask_worker(engine, wc, "--match-steps", what="确定性 step 查询", steps_dir=steps_dir,  # what 进用户可见的失败文案（ADR 0039：不带协议名）
-                       timeout_s=timeout_s, payload=json.dumps(items, ensure_ascii=False).encode("utf-8"))
+    probes = _ask_worker(engine, wc, "--match-steps", what=what, steps_dir=steps_dir,
+                         timeout_s=timeout_s, payload=json.dumps(items, ensure_ascii=False).encode("utf-8"))
+    if not isinstance(probes, list):
+        raise WorkerAnswerError(engine, f"引擎 {engine} 的 {what}输出不是 JSON 数组")
+    if len(probes) != len(items):
+        raise WorkerAnswerError(engine, f"引擎 {engine} 的 {what}给出 {len(probes)} 条回答，查询的 step 有 {len(items)} 条")
+    for i, probe in enumerate(probes, start=1):
+        problem = _match_answer_problem(probe)
+        if problem:
+            raise WorkerAnswerError(engine, f"引擎 {engine} 的 {what}的第 {i} 条回答{problem}")
+    return probes
+
+
+def _is_string_list(value) -> bool:
+    return isinstance(value, list) and all(isinstance(x, str) for x in value)
+
+
+def _match_answer_problem(probe) -> str | None:
+    """匹配查询的一条回答哪一处不合约定（接在「第 N 条回答」之后的半句）；是 null 或三种命中结果之一时为 None。三种结果按读的一方
+    分辨它们的次序核：命中多条（`conflict` 是字符串数组）、命中而关键字不符（`keyword_mismatch` 是字符串、`keywords` 是字符串数组）、
+    命中（`pattern` 与 `description` 都是字符串）。"""
+    if probe is None:
+        return None
+    if not isinstance(probe, dict):
+        return "不是 JSON 对象或 null"
+    if "conflict" in probe:
+        return None if _is_string_list(probe["conflict"]) else "的 conflict 不是字符串数组"
+    if "keyword_mismatch" in probe:
+        if not isinstance(probe["keyword_mismatch"], str):
+            return "的 keyword_mismatch 不是字符串"
+        return None if _is_string_list(probe.get("keywords")) else "的 keywords 不是字符串数组"
+    if "pattern" in probe:
+        for key in ("pattern", "description"):
+            if not isinstance(probe.get(key), str):
+                return f"的 {key} 不是字符串"
+        return None
+    return "不带 pattern、conflict、keyword_mismatch 中的任何一个键"
 
 
 def make_resolver(engines: dict[str, Engine]):

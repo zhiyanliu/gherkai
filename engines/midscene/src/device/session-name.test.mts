@@ -123,6 +123,9 @@ test(`runIdFromEnv：读 ${RUN_ID_ENV}；缺失或为空时报错，消息说明
       assert.ok(err instanceof Error);
       assert.match(err.message, /RUN_ID/);
       assert.match(err.message, /命名/);
+      // worker 应由谁启动：两条启动途径各是一项事实
+      assert.match(err.message, /gherkai 命令行工具/);
+      assert.match(err.message, /云端后端/);
       assert.doesNotMatch(err.message, /版本/);  // 装配错误与版本无关，不引使用者去对齐版本
       assert.doesNotMatch(err.message, /ADR|决策|session-name|runIdFromEnv/);
       return true;

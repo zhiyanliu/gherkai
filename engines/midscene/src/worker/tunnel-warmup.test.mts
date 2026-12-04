@@ -4,6 +4,9 @@
 import { test } from "node:test";
 import assert from "node:assert";
 import * as fs from "node:fs";
+import * as http from "node:http";
+import type { AddressInfo } from "node:net";
+import * as os from "node:os";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -120,27 +123,48 @@ test("预算内没有任何标记 → engine_error，消息说明", async () => 
   assert.doesNotMatch(f2!.message, /null|undefined|""/);
 });
 
-test("主入口的完整性判据：有额外请求头、没有预热地址 → 唯一事件 scope_done{precheck_failed}，不建会话、退出码 0（真子进程）", async () => {
-  const env: Record<string, string> = {};
-  for (const k of ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "NODE_OPTIONS"]) if (process.env[k] !== undefined) env[k] = process.env[k]!;
-  env["AWS_EC2_METADATA_DISABLED"] = "true";
-  env[W.EXTRA_HTTP_HEADERS_ENV] = '{"ngrok-skip-browser-warning": "1"}';
-  const job = { schemaVersion: 2, scope: { id: "s", name: "s" }, engine: "midscene", assertionVotes: 1, timeoutS: null,
-    target: { device: "desktop", uiKind: "web" }, deviceRequest: null,
-    scenarios: [{ id: "f:3", name: "s", steps: [{ index: 0, keyword: "Given", text: "https://x/" }] }] };
-  const result = await new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
-    const proc = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), path.join(import.meta.dirname, "..", "bin.mts")],
-      { env, stdio: ["pipe", "pipe", "pipe"] });
-    let out = ""; let err = "";
-    proc.stdout.on("data", (d) => { out += d.toString(); });
-    proc.stderr.on("data", (d) => { err += d.toString(); });
-    proc.on("close", (code) => resolve({ code, out, err }));
-    proc.stdin.end(JSON.stringify(job) + "\n");
+test("主入口的完整性判据：有额外请求头、没有预热地址 → 标准输出恰是一行、读成唯一事件 scope_done{precheck_failed}，退出码 0；建会话的请求一次也没有发出（真子进程，AWS 端点是本机回环上记下全部请求的假端点，不联网）", async () => {
+  // 建会话这一步的边界是发往 AgentCore 的 StartBrowserSession 请求：凭证、区域与 RUN_ID 都给齐、AWS 端点指向假端点，worker 一旦去建
+  // 会话，请求就落到这里（同一个 job 带上预热地址时，假端点收到的正是 StartBrowserSession）
+  const requests: string[] = [];
+  const server = http.createServer((req, res) => {
+    requests.push(`${req.method} ${req.url}`);
+    req.resume();
+    req.on("end", () => { res.writeHead(500, { "Content-Type": "application/json" }); res.end("{}"); });
   });
-  assert.equal(result.code, 0, result.err.slice(-800));
-  const events = result.out.split("\n").filter((l) => l.startsWith("{") && l.includes('"type"')).map((l) => JSON.parse(l));
-  assert.deepEqual(events.map((e) => e.type), ["scope_done"], result.err.slice(-500));
-  assert.equal(events[0].status, "error");
-  assert.equal(events[0].errorType, "precheck_failed");
-  assert.equal(events[0].message, W.INCOMPLETE_DEFINITION_MESSAGE);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-warmup-incomplete-"));
+  try {
+    const env: Record<string, string> = {};
+    for (const k of ["PATH", "TMPDIR", "LANG", "LC_ALL", "NODE_OPTIONS"]) if (process.env[k] !== undefined) env[k] = process.env[k]!;
+    Object.assign(env, {
+      HOME: dir, AWS_CONFIG_FILE: path.join(dir, "absent"), AWS_SHARED_CREDENTIALS_FILE: path.join(dir, "absent"),
+      AWS_EC2_METADATA_DISABLED: "true", AWS_REGION: "us-east-1", AWS_ACCESS_KEY_ID: "test-access-key",
+      AWS_SECRET_ACCESS_KEY: "test-secret-key", AWS_ENDPOINT_URL: `http://127.0.0.1:${port}`, RUN_ID: "20260629T141207Z-a3f9c1",
+      [W.EXTRA_HTTP_HEADERS_ENV]: '{"ngrok-skip-browser-warning": "1"}',
+    });
+    const job = { schemaVersion: 2, scope: { id: "s", name: "s" }, engine: "midscene", assertionVotes: 1, timeoutS: null,
+      target: { device: "desktop", uiKind: "web" }, deviceRequest: null,
+      scenarios: [{ id: "f:3", name: "s", steps: [{ index: 0, keyword: "Given", text: "https://x/" }] }] };
+    const result = await new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
+      const proc = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), path.join(import.meta.dirname, "..", "bin.mts")],
+        { env, cwd: dir, stdio: ["pipe", "pipe", "pipe"], timeout: 60_000 });
+      let out = ""; let err = "";
+      proc.stdout.on("data", (d) => { out += d.toString(); });
+      proc.stderr.on("data", (d) => { err += d.toString(); });
+      proc.on("close", (code) => resolve({ code, out, err }));
+      proc.stdin.end(JSON.stringify(job) + "\n");
+    });
+    assert.deepEqual(requests, [], result.err.slice(-800));
+    assert.equal(result.code, 0, result.err.slice(-800));
+    // 不设 EVENTS_FD，事件回落到标准输出：原始标准输出恰是这一行事件，多出的任何一行（诊断文字、空行）交给 core 都是协议违约
+    assert.ok(result.out.endsWith("\n") && result.out.indexOf("\n") === result.out.length - 1,
+      `标准输出应恰是一行：${JSON.stringify(result.out.slice(0, 800))}`);
+    assert.deepEqual(JSON.parse(result.out), { type: "scope_done", scopeId: "s", status: "error", errorType: "precheck_failed",
+      message: W.INCOMPLETE_DEFINITION_MESSAGE });
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

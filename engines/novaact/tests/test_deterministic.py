@@ -279,6 +279,34 @@ def test_match_input_mismatch_sentence_matches_the_cross_language_fixture():
     assert fx["worker_protocol_version"] == WORKER_PROTOCOL_VERSION
 
 
+def test_match_input_mismatch_sentence_follows_the_protocol_constant():
+    """匹配查询拒绝句里的协议版本取自本 worker 的协议版本常量（lib/precheck 的 WORKER_PROTOCOL_VERSION）：真子进程里先把源头的常量
+    换成哨兵值、再加载 worker，经 --match-steps 主入口拒绝 `{}`，写到 stderr 的那一句里的号跟着变。只在现值下比相等，拒绝句（常量的
+    定义处或主入口写 stderr 的那一处）写的是常量还是字面量都一样通过；常量升号之后，写成字面量的那一句会说错这个 worker 的协议版本。
+    Midscene 侧 run-scope.test.mts 在它的真入口上做同样的核对。"""
+    import json as _json
+    import os as _os
+    import subprocess
+    import sys as _sys
+    from pathlib import Path
+
+    from gherkai_worker_novaact.lib.precheck import WORKER_PROTOCOL_VERSION
+
+    fx = _json.loads((Path(__file__).resolve().parents[2] / "fixtures" / "worker-refusals.json").read_text(encoding="utf-8"))
+    sentinel = WORKER_PROTOCOL_VERSION + 5
+    expected = fx["match_input_mismatch"].replace(f"协议版本 {fx['worker_protocol_version']} 的", f"协议版本 {sentinel} 的")
+    assert expected != fx["match_input_mismatch"]
+    # 引导脚本在加载 worker 的任何别的模块之前改写源头的常量，之后经 worker 的 main() 进入，与 `python -m gherkai_worker_novaact` 同一入口
+    bootstrap = ("import sys\n"
+                 "from gherkai_worker_novaact.lib import precheck\n"
+                 f"precheck.WORKER_PROTOCOL_VERSION = {sentinel}\n"
+                 "from gherkai_worker_novaact.run_scope import main\n"
+                 "sys.exit(main())\n")
+    env = {k: v for k, v in _os.environ.items() if k != "GHERKAI_STEPS_DIR"}
+    proc = subprocess.run([_sys.executable, "-c", bootstrap, "--match-steps"], input=b"{}", capture_output=True, timeout=60, env=env)
+    assert (proc.returncode, proc.stdout, proc.stderr.decode("utf-8", errors="replace")) == (2, b"", f"worker: {expected}\n")
+
+
 def test_worker_match_steps_mode_real_subprocess():
     """--match-steps 自述模式真子进程：stdin JSON 数组 → 逐条命中结果（真 step 命中面与派发一致）。"""
     import json as _json

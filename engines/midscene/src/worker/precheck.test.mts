@@ -30,8 +30,40 @@ const REFUSALS = JSON.parse(fs.readFileSync(path.join(FIXTURES, "worker-refusals
   targets: TargetEntry[];
   job_cases: JobCase[];
 };
-const GOLDEN = JSON.parse(fs.readFileSync(path.join(FIXTURES, "job-lines.json"), "utf-8")).jobs as Record<string, Record<string, unknown>>;
+const GOLDEN_TEXT = fs.readFileSync(path.join(FIXTURES, "job-lines.json"), "utf-8");
+const GOLDEN = JSON.parse(GOLDEN_TEXT).jobs as Record<string, Record<string, unknown>>;
 const BIN = path.join(import.meta.dirname, "..", "bin.mts");
+
+/** job-lines.json 里一个数的原始写法（1500.0 与 1500 是两种写法），生成 job 行时原样写回。 */
+class AsWritten {
+  constructor(readonly text: string) {}
+}
+
+/** 夹具生成器用的 golden：名为 base 的那份 job，每个数换成它的原始写法（经 reviver 的第三个参数取得源文本）。每次重新解析，交回
+ *  一份可以改的副本。job-lines.json 里的数照 core 写 job 行的写法写着（Nova 一侧的测试核），Nova 一侧经 json.dumps 写出的正是这份
+ *  写法，两侧对同一条用例生成同一份原始字节。 */
+function goldenAsWritten(base: string): any {
+  const asWritten = (_key: string, v: unknown, context?: { source?: string }) => typeof v === "number" ? new AsWritten(context!.source!) : v;
+  return JSON.parse(GOLDEN_TEXT, asWritten as (key: string, v: unknown) => unknown).jobs[base];
+}
+
+/** 把 node 里留着原始写法的数换成占位串、写法依次记进 texts；返回换过之后的 node。 */
+function holdNumbers(node: unknown, texts: string[]): unknown {
+  if (node instanceof AsWritten) {
+    texts.push(node.text);
+    return `@@literal${texts.length - 1}@@`;
+  }
+  if (Array.isArray(node)) return node.map((x) => holdNumbers(x, texts));
+  if (node !== null && typeof node === "object") return Object.fromEntries(Object.entries(node).map(([k, v]) => [k, holdNumbers(v, texts)]));
+  return node;
+}
+
+/** JSON 值 → core 写 job 行的那种文本：Python json.dumps 的缺省写法，逗号与冒号之后各一个空格，非 ASCII 字符原样。 */
+function dumps(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(dumps).join(", ")}]`;
+  if (v !== null && typeof v === "object") return `{${Object.entries(v).map(([k, x]) => `${JSON.stringify(k)}: ${dumps(x)}`).join(", ")}}`;
+  return JSON.stringify(v);
+}
 
 /** 路径（点分隔、数组下标写成数字）→ [所在的容器, 最后一段的键或下标]。 */
 function slot(job: any, p: string): [any, string | number] {
@@ -42,11 +74,13 @@ function slot(job: any, p: string): [any, string | number] {
   return [node, Array.isArray(node) ? Number(last) : last];
 }
 
-/** 夹具里的一条 → job 行的原始字节（写法见夹具的 _comment）。literal 在序列化之后替换，解析之后分不出的写法（2.0 与 2）才留得住。 */
+/** 夹具里的一条 → job 行的原始字节（写法见夹具的 _comment）。literal 与 golden 里的数都在序列化之后换成原始写法，解析之后分不出的
+ *  写法（2.0 与 2）才留得住：set 写入的值按解析之后的值写出，golden 里的数照原样写回，整行按 core 写 job 行的写法序列化（与 Nova 一侧的
+ *  case_line 逐字节相同）。 */
 function caseLine(c: JobCase): Buffer {
   if (c.line_hex !== undefined) return Buffer.from(c.line_hex, "hex");
   if (c.line !== undefined) return Buffer.from(c.line, "utf-8");
-  const job = structuredClone(GOLDEN[c.base!]);
+  const job = goldenAsWritten(c.base!);
   for (const p of c.unset ?? []) {
     const [holder, key] = slot(job, p);
     if (Array.isArray(holder)) holder.splice(key as number, 1); else delete holder[key];
@@ -63,9 +97,9 @@ function caseLine(c: JobCase): Buffer {
     const [holder, key] = slot(job, p);
     holder[key] = `@@literal${i}@@`;
   });
-  let text = JSON.stringify(job);
-  literals.forEach(([, literal], i) => { text = text.replace(JSON.stringify(`@@literal${i}@@`), () => literal); });
-  return Buffer.from(text, "utf-8");
+  const texts = literals.map(([, literal]) => literal);
+  const text = dumps(holdNumbers(job, texts));
+  return Buffer.from(text.replace(/"@@literal(\d+)@@"/g, (_, i: string) => texts[Number(i)]), "utf-8");
 }
 
 /** 拒绝时 scope_done 应带的 scopeId：夹具写明的 scope_id，省略时即 base 那份 job 的 scope.id（夹具的 _comment）。 */
@@ -99,15 +133,19 @@ test("同一行 job 交给两个 worker 得到同一个放行或拒绝、拒绝�
   }
 });
 
-test("夹具里要紧的写法确实到了原始字节：literal 的位置保留 2.0、2e0、\\ud800 这类写法（JSON.stringify 之后再替换），不经解析抹平；nested_arrays 写成嵌套的数组，long_integers 写成给定位数的整数，escaped_newlines 写成由 \\n 转义组成的字符串", () => {
-  assert.ok(caseLine(caseNamed("passes_string_of_8000000_escapes")).toString("utf-8").includes(`"futureKey":"${"\\n".repeat(8_000_000)}"`));
-  assert.match(caseLine(caseNamed("version_decimal_point")).toString("utf-8"), /"schemaVersion":2\.0[,}]/);
-  assert.match(caseLine(caseNamed("version_exponent")).toString("utf-8"), /"schemaVersion":2e0[,}]/);
-  assert.match(caseLine(caseNamed("step_index_decimal_point")).toString("utf-8"), /"index":1\.0[,}]/);
-  assert.match(caseLine(caseNamed("scope_id_lone_surrogate")).toString("utf-8"), /"id":"a\\ud800"[,}]/);
-  assert.match(caseLine(caseNamed("nesting_beyond_both_parsers")).toString("utf-8"), /"x":\[{1000}/);
-  assert.match(caseLine(caseNamed("integer_5000_digits_in_unknown_key")).toString("utf-8"), /"futureKey":1{5000}[,}]/);
-  assert.match(caseLine(caseNamed("nesting_33_levels_mixed")).toString("utf-8"), /"futureKey":\{"k":\[\{"k":\[/);
+test("夹具里要紧的写法确实到了原始字节：literal 的位置保留 2.0、2e0、\\ud800 这类写法（序列化之后再替换），不经解析抹平；golden 里的数照原样写回（1500.0 不写成 1500）；分隔与 core 写 job 行的相同；nested_arrays 写成嵌套的数组，long_integers 写成给定位数的整数，escaped_newlines 写成由 \\n 转义组成的字符串", () => {
+  assert.ok(caseLine(caseNamed("passes_string_of_8000000_escapes")).toString("utf-8").includes(`"futureKey": "${"\\n".repeat(8_000_000)}"`));
+  assert.match(caseLine(caseNamed("version_decimal_point")).toString("utf-8"), /"schemaVersion": 2\.0[,}]/);
+  assert.match(caseLine(caseNamed("version_exponent")).toString("utf-8"), /"schemaVersion": 2e0[,}]/);
+  assert.match(caseLine(caseNamed("step_index_decimal_point")).toString("utf-8"), /"index": 1\.0[,}]/);
+  assert.match(caseLine(caseNamed("scope_id_lone_surrogate")).toString("utf-8"), /"id": "a\\ud800"[,}]/);
+  assert.match(caseLine(caseNamed("nesting_beyond_both_parsers")).toString("utf-8"), /"x": \[{1000}/);
+  assert.match(caseLine(caseNamed("integer_5000_digits_in_unknown_key")).toString("utf-8"), /"futureKey": 1{5000}[,}]/);
+  assert.match(caseLine(caseNamed("nesting_33_levels_mixed")).toString("utf-8"), /"futureKey": \{"k":\[\{"k":\[/);
+  // golden 里写成带小数点的数：timeoutS 与 deviceRequest.acquireTimeoutS 原样到达自检，与 Nova 一侧生成的字节相同
+  const androidWeb = caseLine(caseNamed("passes_android_web")).toString("utf-8");
+  assert.match(androidWeb, /"timeoutS": 1500\.0[,}]/);
+  assert.match(androidWeb, /"acquireTimeoutS": 600\.0[,}]/);
 });
 
 test("job 行解出的字符数超过运行时的字符串长度上限时读不成文本，与不是 UTF-8 的行同一句、scopeId 记 unknown，不抛出", () => {
@@ -192,10 +230,11 @@ test("目标名称与命令行工具同一口径", () => {
 
 // ---- 两个入口：stdin 与对象存储都交出原始字节，经同一处自检 ----
 
-test("JobSource 的两个入口都交出首行的原始字节、不解析：2.0 这类写法留给自检判断，不是 UTF-8 的字节也原样交出、由自检拒绝；单独的 \\r 不算换行（与 Nova 侧同一条）", async () => {
+test("JobSource 的两个入口都交出首行的原始字节、不解析：2.0 这类写法留给自检判断，不是 UTF-8 的字节也原样交出、由自检拒绝；单独的 \\r 不算换行；首行之后的内容不交出（两个入口读同一份多行内容，与 Nova 侧同一条）", async () => {
   const raw = Buffer.concat([Buffer.from('{"schemaVersion": 2.0,\r "x": "'), Buffer.from([0xff]), Buffer.from('"}')]);
+  const content = Buffer.concat([raw, Buffer.from("\n{}\n")]);
   const saved = Object.getOwnPropertyDescriptor(process, "stdin");
-  Object.defineProperty(process, "stdin", { value: Readable.from([Buffer.concat([raw, Buffer.from("\n{}\n")])]), configurable: true });
+  Object.defineProperty(process, "stdin", { value: Readable.from([content]), configurable: true });
   try {
     assert.deepEqual(Buffer.from(await JobSource.fromEnv().read()), raw);
   } finally {
@@ -204,7 +243,7 @@ test("JobSource 的两个入口都交出首行的原始字节、不解析：2.0 
   const savedUri = process.env.JOB_S3_URI;
   process.env.JOB_S3_URI = "s3://bkt/run-1/jobs/web.json";
   try {
-    const client = { send: async () => ({ Body: { transformToByteArray: async () => new Uint8Array(Buffer.concat([raw, Buffer.from("\n")])) } }) };
+    const client = { send: async () => ({ Body: { transformToByteArray: async () => new Uint8Array(content) } }) };
     assert.deepEqual(Buffer.from(await JobSource.fromEnv().read(client)), raw);
   } finally {
     if (savedUri === undefined) delete process.env.JOB_S3_URI; else process.env.JOB_S3_URI = savedUri;
@@ -230,23 +269,23 @@ async function runWorker(stdin: Buffer | null, env: Record<string, string>): Pro
   });
 }
 
-function stdoutEvents(out: string): Array<Record<string, unknown>> {
-  return out.split("\n").filter((l) => l.startsWith("{") && l.includes('"type"')).map((l) => JSON.parse(l));
+/** 不设 EVENTS_FD 时事件回落到标准输出，标准输出上的每一行都交给 core 按事件读：拒绝时它恰是一行（那一条事件，没有别的文字行），
+ *  交回这一行读成的事件。 */
+function onlyStdoutLine(out: string, label: string): Record<string, unknown> {
+  assert.ok(out.endsWith("\n") && out.indexOf("\n") === out.length - 1, `${label}：标准输出应恰是一行：${JSON.stringify(out.slice(0, 800))}`);
+  return JSON.parse(out);
 }
 
-test("主入口在建会话之前自检：真子进程喂墙钟预算超过会话上限的 android/web job，唯一事件是 scope_done{error, precheck_failed}，退出码 0", async () => {
+test("主入口在建会话之前自检：真子进程喂墙钟预算超过会话上限的 android/web job，标准输出恰是一行、读成唯一事件 scope_done{error, precheck_failed}，退出码 0", async () => {
   // 9000 秒（服务商的会话硬上限）大于本 worker 自述的 max_session_s 8880：自检在建会话之前拒绝，不发 scope_started、零会话费用
   const job = { ...GOLDEN.android_web, engine: "midscene", timeoutS: 9000 };
   const result = await runWorker(Buffer.from(JSON.stringify(job) + "\n"), baseEnv());
   assert.equal(result.code, 0, result.err.slice(-800));
-  const events = stdoutEvents(result.out);
-  assert.deepEqual(events.map((e) => e.type), ["scope_done"], result.err.slice(-500));
-  assert.equal(events[0].status, "error");
-  assert.equal(events[0].errorType, "precheck_failed");
-  assert.ok(String(events[0].message).includes("超过了 Android 网页的会话上限 8880 秒"), String(events[0].message));
+  assert.deepEqual(onlyStdoutLine(result.out, "android/web"), { type: "scope_done", scopeId: "aw", status: "error",
+    errorType: "precheck_failed", message: caseNamed("timeout_over_session_limit").message });
 });
 
-test("主入口从 stdin 的原始字节读起：字面量 2.0 与 2e0、异版本且缺 scope、scope.id 含孤立的代理码元（异版本与同版本各一）、同版本但设备目标没有设备请求、顶层 null、不是 UTF-8 的字节（含读得出 scope.id 的合法 job 里的一个坏字节，不换成替换字符之后放行）、嵌套 33 层、65 个字符的数字，都只得到一条 scope_done{precheck_failed}，scopeId 是能按 UTF-8 编码的非空字符串，说明与夹具逐字相同，退出码 0，不建会话（真子进程）", async () => {
+test("主入口从 stdin 的原始字节读起：字面量 2.0 与 2e0、异版本且缺 scope、scope.id 含孤立的代理码元（异版本与同版本各一）、同版本但设备目标没有设备请求、顶层 null、不是 UTF-8 的字节（含读得出 scope.id 的合法 job 里的一个坏字节，不换成替换字符之后放行）、嵌套 33 层、65 个字符的数字，标准输出都恰是一行、读成唯一一条 scope_done{precheck_failed}，scopeId 是能按 UTF-8 编码的非空字符串，说明与夹具逐字相同，退出码 0，不建会话（真子进程）", async () => {
   for (const name of ["version_decimal_point", "version_exponent", "version_checked_before_missing_scope",
     "version_checked_before_lone_surrogate_scope_id", "scope_id_lone_surrogate",
     "device_target_without_device_request", "json_null", "not_utf8", "not_utf8_in_otherwise_valid_job", "nesting_33_levels_of_arrays",
@@ -254,20 +293,18 @@ test("主入口从 stdin 的原始字节读起：字面量 2.0 与 2e0、异版�
     const c = caseNamed(name);
     const result = await runWorker(Buffer.concat([caseLine(c), Buffer.from("\n")]), baseEnv());
     assert.equal(result.code, 0, `${name}：${result.err.slice(-800)}`);
-    assert.deepEqual(stdoutEvents(result.out),
-      [{ type: "scope_done", scopeId: c.scope_id, status: "error", errorType: "precheck_failed", message: c.message }], name);
+    assert.deepEqual(onlyStdoutLine(result.out, name),
+      { type: "scope_done", scopeId: expectedScopeId(c), status: "error", errorType: "precheck_failed", message: c.message }, name);
   }
 });
 
-test("主入口的版本核对先于读 job 行的任何别的键：缺 schemaVersion 的 job（scenarios 也缺）只得到一条 precheck_failed", async () => {
+test("主入口的版本核对先于读 job 行的任何别的键：缺 schemaVersion 的 job（scenarios 也缺）标准输出恰是一行、读成唯一一条 precheck_failed", async () => {
   const job = { scope: { id: "old", name: "old" }, engine: "midscene", assertionVotes: 1 };
   const result = await runWorker(Buffer.from(JSON.stringify(job) + "\n"), baseEnv());
   assert.equal(result.code, 0, result.err.slice(-800));
-  const events = stdoutEvents(result.out);
-  assert.deepEqual(events.map((e) => e.type), ["scope_done"], result.err.slice(-500));
-  assert.equal(events[0].scopeId, "old");
-  assert.equal(events[0].errorType, "precheck_failed");
-  assert.equal(events[0].message, `交给这个 worker 的 job 没有记下 worker 协议版本，这个 worker 是 ${WORKER_PROTOCOL_VERSION}，没有执行这个 job。`);
+  assert.deepEqual(onlyStdoutLine(result.out, "缺 schemaVersion"), { type: "scope_done", scopeId: "old", status: "error",
+    errorType: "precheck_failed",
+    message: `交给这个 worker 的 job 没有记下 worker 协议版本，这个 worker 是 ${WORKER_PROTOCOL_VERSION}，没有执行这个 job。` });
 });
 
 test("云端的两个边缘：job 行从对象存储读（JOB_S3_URI）、事件直写 events 表（EVENTS_DDB_TABLE）；对象里的 schemaVersion 写成 2e0，或异版本且 scope.id 含孤立的代理码元，或嵌套 33 层、有 65 个字符的数字，建会话之前拒绝，events 表里恰有一条 scope_done{precheck_failed}，正文与夹具逐字相同；假端点收到的请求恰是读这个对象的一次 GetObject 与写这条事件的一次 PutItem，没有别的（不建会话）（真子进程，AWS 的两个端点是本机回环上的假端点，不联网）", async () => {

@@ -2892,15 +2892,22 @@ def _change_head(cloud_env, case: str) -> None:
         else:
             meta["worker_protocol_version"] = _PROTOCOL_CASES[case]
         head["meta_json"] = json.dumps(meta, ensure_ascii=False)
+        if case == "protocol-an-exponent":
+            # JSON 原文写成指数形式：序列化写不出这种写法，先写一个占位的整数、再在文本里换掉
+            placeholder = f'"worker_protocol_version": {_PROTOCOL_CASES[case]}'
+            assert head["meta_json"].count(placeholder) == 1
+            head["meta_json"] = head["meta_json"].replace(placeholder, '"worker_protocol_version": 2e0')
     else:
         raise AssertionError(case)
     cloud_env["runs"].put_item(Item=head)
 
 
-# 运行定义里 worker_protocol_version 的几种改法：别的整数（比后端的高或低）是协议版本不合；null、带小数点的数与布尔值是定义违约
-# （ADR 0037 决策 7 总则 1）
+# 运行定义里 worker_protocol_version 的几种改法：别的整数（比后端的高或低）是协议版本不合；null、带小数点的数、JSON 原文写成指数
+# 形式的数、布尔值与字符串是定义违约（ADR 0037 决策 7 总则 1）。指数形式那一种的取值是写进文本之前的占位整数（见 `_change_head`
+# 里换成 `2e0` 的一步）
 _PROTOCOL_CASES = {"protocol-other": WORKER_PROTOCOL_VERSION + 1, "protocol-lower": WORKER_PROTOCOL_VERSION - 1,
-                   "protocol-null": None, "protocol-a-float": float(WORKER_PROTOCOL_VERSION), "protocol-a-bool": True}
+                   "protocol-null": None, "protocol-a-float": float(WORKER_PROTOCOL_VERSION), "protocol-a-bool": True,
+                   "protocol-a-string": "2", "protocol-an-exponent": 987654321}
 
 
 # 记录格式版本不合的两种用例里头上的写出版本：种子 run 不带写出版本（写「未知」），用一个具体的值才照得出原因句漏传了它
@@ -2922,6 +2929,19 @@ def _expected_reason(case: str) -> str:
     return DEFINITION_CONTRACT_REASON
 
 
+# 读端的诊断原文在拒绝那一行上要出现的各项：运行定义违约的几种 case 是出问题的字段名与读到的值（缺键的是缺了哪一键），照读端
+# （`serialize.run_meta_from_dict`）的报法手写；只列点名了诊断的 case
+_GATE_DIAGNOSES = {
+    "meta-json-broken": ("不是合法的 JSON",),
+    "protocol-absent": ("缺键 worker_protocol_version",),
+    "protocol-null": ("worker_protocol_version", "现为 None"),
+    "protocol-a-float": ("worker_protocol_version", "现为 2.0"),
+    "protocol-a-bool": ("worker_protocol_version", "现为 True"),
+    "protocol-a-string": ("worker_protocol_version", "现为 '2'"),
+    "protocol-an-exponent": ("worker_protocol_version", "现为 2.0"),
+}
+
+
 @pytest.mark.parametrize("case", [
     "head-missing",            # 头不在
     "version-not-an-integer",  # 头里的记录格式版本不是整数
@@ -2938,6 +2958,8 @@ def _expected_reason(case: str) -> str:
     "protocol-null",
     "protocol-a-float",
     "protocol-a-bool",
+    "protocol-a-string",
+    "protocol-an-exponent",    # JSON 原文是 2e0：解析出来是带小数点的数，不是整数
 ])
 @pytest.mark.parametrize("entry", sorted(_GATE_ENTRIES))
 def test_an_unusable_submission_record_ends_the_run_with_the_error_ending_and_sweeps(cloud_env, fake_ecs, monkeypatch,
@@ -2965,9 +2987,12 @@ def test_an_unusable_submission_record_ends_the_run_with_the_error_ending_and_sw
         assert _WRITER_VERSION in state.message
     instant_from_iso(state.ended_at)  # 带时区的记录写法，读不出即抛
     out = capsys.readouterr().out
-    assert "不推进、标为 error" in out
-    if case == "meta-json-broken":
-        assert "不是合法的 JSON" in out and "不是合法的 JSON" not in state.message
+    # 部署方按 run 标识筛选拒绝日志：这个 run 的拒绝恰是一行，原因与读端的诊断原文都在这一行上
+    [rejected] = [ln for ln in out.splitlines() if ln.startswith("reject: run run-1 ")]
+    assert rejected.startswith(f"reject: run run-1 不推进、标为 error——{reason}")
+    for part in _GATE_DIAGNOSES.get(case, ()):
+        assert part in rejected, (part, rejected)
+        assert part not in state.message  # 诊断原文只进日志，不进运行态
     _assert_swept_once(fake_ecs, stopped=["arn:task/1"])
     # 头与运行定义里的形态问题都在取 jobs 对象之前认出；拼回运行定义时才认出的（含协议版本那一键），jobs 对象恰好取了一次
     assert len(reads) == (1 if case in ("headers-a-list", "max-concurrency-a-string") or case.startswith("protocol-") else 0)

@@ -680,44 +680,51 @@ def _self_describe_failure(engine: str, error: Exception, *, outcome: str) -> st
 def _preflight_worker_runtimes(jobs, steps_dir: str | None, *, require_session_warmup: bool = False) -> int | None:
     """本次 plan 用到的各引擎：worker 运行时能否定位 + 能力自述能否完成（ADR 0037 决策 3/4）。
 
-    「一个引擎可用」由 `compose.check_engine` 判，与 doctor 的引擎行、list-engines 是同一处判断（ADR 0037 决策 7「各入口比什么」的
-    doctor 一段本机一条）；这里只按本命令既定的写法转述它的结果：
-    - 没有定位到 → 打定位链给的指引 + **以退出码 2 结束**：「运行时没装」是环境/配置问题，属「没开始执行就被拒」层，
-      不该变成一批 job 级 `engine_error`（更不该运行到一半才发现）。
-    - **每个引擎恒问一次能力自述**（`--capabilities`，ADR 0036「5.」）：问不成（worker 非零退出、自述不兼容、取不到、
-      `NOVA_ACT_TIMEOUT_S` 取值不合法）→ 转述其诊断 + **以退出码 2 结束**（写法见 `_self_describe_failure`）；
-      自述到手后再做两项目标检查（ADR 0048 决策 3、4）：job 的测试目标不在该引擎声明的 targets 里、或 job 墙钟预算超过该目标的会话上限 → 退出码 2。
-      否则 `submit` 会「提交成功」后逐 job error、诊断只落 reconcile.log——那是静默降级（ADR 0037 决策 4
-      「提交侧同样前置」）。**不再按「有没有 steps 目录」分支**：这一份自述同时给出「steps 加载成功 + 清单 +
-      grace 下限」（ADR 0036「5.」），恒问一次后 `_cmd_run` 的 grace 下限（`compose.engine_min_grace`）命中同一份
-      进程内缓存——本机 run 每引擎只 spawn 一次自述。
-    - `require_session_warmup`（本机后端给了 `--expose-local`，ADR 0051 决策 13「能力与拒绝点」）：worker 自述不声明会话预热支持
-      （键缺失或为 false）即以退出码 2 拒绝，在起隧道之前。
+    **用到的每个引擎都核一遍**（按引擎名的次序，ADR 0037 决策 4「加载失败 fail-loud」的「对本 run 用到的每个引擎以自述入口恒探一次」）：
+    一个引擎被拒绝不跳过其余引擎，被拒绝的引擎各给出自己的说明（逐引擎的判断与写法见 `_preflight_engine_refusals`）；有任一个被拒绝即
+    **以退出码 2 结束**，调用方不调度 job、不起后台推进进程。否则 `submit` 会「提交成功」后逐 job error、诊断只落 reconcile.log——那是
+    静默降级（ADR 0037 决策 4「提交侧同样前置」）。
+    定位到的每个引擎恰好问一次能力自述（没有定位到的不问），带的是这次解析到的 steps 目录：这一份自述同时给出「steps 加载成功 + 清单 +
+    grace 下限」（ADR 0036「5.」），全部通过之后 `_cmd_run` 的 grace 下限（`compose.engine_min_grace`）命中同一份进程内缓存——本机 run
+    每引擎只 spawn 一次自述。
     **只查本次用到的引擎**——另一个引擎没装不影响本次检查（dev 下 midscene 常态未装）。返回 2 或 None。
     云端后端不调用本函数：那个后端的 worker 在 Fargate 容器里运行，本机定位链无关。
     """
     cli_version = _installed_version()
+    refused = False
     for engine in sorted({j.engine for j in jobs}):
-        check = compose.check_engine(engine, cli_version=cli_version, steps_dir=steps_dir)
-        if check.not_found is not None:
-            _progress(f"引擎运行时缺失，拒绝运行：{check.not_found}")
-            return 2
-        if not check.available:
-            _progress(_self_describe_failure(engine, check.failure, outcome="拒绝运行"))
-            return 2
-        caps = check.capabilities
-        if require_session_warmup and caps.get(compose.SESSION_WARMUP_KEY) is not True:
-            # 能力不满足，不是数据版本不合：给出改法，不提发行版本、不加固定话（ADR 0051 决策 13「能力与拒绝点」）
-            _progress(f"引擎 {engine} 的 worker 不支持本机应用测试需要的会话预热（--expose-local），没有执行。请换用支持它的引擎。")
-            return 2
-        # 执行前预检的两项目标检查（ADR 0048 决策 3、4）：目标不在该引擎声明的 targets 里、job 墙钟预算超过会话上限——都在建立任何会话之前拒绝，
-        # 不产生费用；归类为用例契约违约（改法在用例或命令行上），以退出码 2 结束。
-        rejections = _target_rejections([j for j in jobs if j.engine == engine], caps)
-        if rejections:
-            for msg in rejections:
-                _progress(msg)
-            return 2
-    return None
+        messages = _preflight_engine_refusals(engine, [j for j in jobs if j.engine == engine], steps_dir, cli_version=cli_version,
+                                              require_session_warmup=require_session_warmup)
+        for msg in messages:
+            _progress(msg)
+        refused = refused or bool(messages)
+    return 2 if refused else None
+
+
+def _preflight_engine_refusals(engine: str, engine_jobs, steps_dir: str | None, *, cli_version: str | None,
+                               require_session_warmup: bool) -> list[str]:
+    """执行前预检里一个引擎的判断：返回它被拒绝的说明（空表即通过）。按先后判，前一项不过即不判后一项：
+
+    - 「一个引擎可用」由 `compose.check_engine` 判，与 doctor 的引擎行、list-engines 是同一处判断（ADR 0037 决策 7「各入口比什么」的
+      doctor 一段本机一条）；这里只按本命令既定的写法转述它的结果。没有定位到 → 定位链给的指引：「运行时没装」是环境/配置问题，属
+      「没开始执行就被拒」层，不该变成一批 job 级 `engine_error`（更不该运行到一半才发现）。定位到而问不成能力自述（`--capabilities`，
+      ADR 0036「5.」：worker 非零退出、自述不兼容、取不到、`NOVA_ACT_TIMEOUT_S` 取值不合法）→ 转述其诊断（写法见 `_self_describe_failure`）。
+    - `require_session_warmup`（本机后端给了 `--expose-local`，ADR 0051 决策 13「能力与拒绝点」）：worker 自述不声明会话预热支持
+      （键缺失或为 false）即拒绝，在起隧道之前。
+    - 两项目标检查（ADR 0048 决策 3、4）：这个引擎的 job 的测试目标不在它声明的 targets 里、或 job 墙钟预算超过该目标的会话上限，每个不合的
+      job 一句。
+    """
+    check = compose.check_engine(engine, cli_version=cli_version, steps_dir=steps_dir)
+    if check.not_found is not None:
+        return [f"引擎运行时缺失，拒绝运行：{check.not_found}"]
+    if not check.available:
+        return [_self_describe_failure(engine, check.failure, outcome="拒绝运行")]
+    caps = check.capabilities
+    if require_session_warmup and caps.get(compose.SESSION_WARMUP_KEY) is not True:
+        # 能力不满足，不是数据版本不合：给出改法，不提发行版本、不加固定话（ADR 0051 决策 13「能力与拒绝点」）
+        return [f"引擎 {engine} 的 worker 不支持本机应用测试需要的会话预热（--expose-local），没有执行。请换用支持它的引擎。"]
+    # 都在建立任何会话之前拒绝，不产生费用；归类为用例契约违约（改法在用例或命令行上）
+    return _target_rejections(engine_jobs, caps)
 
 
 def _cmd_list_deterministic(args) -> int:
@@ -1435,12 +1442,14 @@ def _plan_capabilities(jobs, steps_dir: str | None) -> "dict[str, dict | compose
     同一道闸门——匹配查询的输入不带版本号，旧 worker 的回答形状可能完全合法，只有先核自述才看得出不兼容。
     返回 {引擎: 自述对象，或取不到时的 WorkerUnavailableError}：这一结果在本次 plan 内复用（目标拒绝、标注的目标交集都用它，
     取不到也不再重问），故自述取到时每引擎至多 spawn 两次（自述一次、匹配查询一次）。以下情形打诊断、返回退出码 2，
-    都不发匹配查询：worker 非零退出（使用方 steps 加载失败，或这个 worker 不认能力自述这个入口）、自述与命令行工具不兼容
+    都不发匹配查询；用到的引擎都问完才返回，每个这样的引擎各给一句（ADR 0037 决策 4「加载失败 fail-loud」：对本 run 用到的每个引擎
+    恒探一次，与 `run` / `submit` 的执行前预检相同）：worker 非零退出（使用方 steps 加载失败，或这个 worker 不认能力自述这个入口）、自述与命令行工具不兼容
     （读不出协议版本、协议版本不同、其余部分不合约定，都原样输出 compose 给的那一句；在 job 模式先自检的 worker 不认这个入口时
     归读不出协议版本）、`NOVA_ACT_TIMEOUT_S` 取值不合法——plan 不比 `run` 宽。只有取不到（定位不到 worker、起不来、超时、输出不是
     合法 JSON）降级：那是环境问题，只让该引擎的目标不核对，匹配查询照发。
     """
     out: dict = {}
+    refused = False
     for engine in sorted({j.engine for j in jobs}):
         try:
             out[engine] = compose.query_capabilities(engine, cli_version=_installed_version(), steps_dir=steps_dir)
@@ -1448,8 +1457,8 @@ def _plan_capabilities(jobs, steps_dir: str | None) -> "dict[str, dict | compose
             out[engine] = e
         except (ValueError, RuntimeError) as e:  # 非零退出、自述不兼容与 NOVA_ACT_TIMEOUT_S 取值不合法，写法见 _self_describe_failure
             _progress(_self_describe_failure(engine, e, outcome="plan 拒绝出结果"))
-            return 2
-    return out
+            refused = True
+    return 2 if refused else out
 
 
 def _probe_deterministic_dispatch(jobs, steps_dir: str | None,

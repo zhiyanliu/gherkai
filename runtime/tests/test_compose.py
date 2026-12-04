@@ -231,7 +231,7 @@ def test_cli_version_reaches_level4_from_every_entry(monkeypatch, fresh_caps_cac
     assert compose.build_engines(cli_version="1.5.2", run_id=_RUN_ID)["novaact"].cmd == ["uvx", "gherkai-worker-novaact==1.5.2"]
     spawned: list[list[str]] = []
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: spawned.append(cmd) or _fake_caps_proc(
-        _caps_json() if "--capabilities" in cmd else b"[]"))
+        _caps_json() if "--capabilities" in cmd else b"[null]"))
     compose.query_capabilities("novaact", cli_version="1.5.2")
     compose._CAPABILITIES_CACHE.clear()  # 停止宽限下限的查询先找缓存：清掉之后它才真去问
     assert compose.engine_min_grace("novaact", cli_version="1.5.2") == 150
@@ -874,7 +874,7 @@ _OK_TAIL = _OK_STEPS + _OK_MODEL  # 两个合法的尾键：拿它填「缺陷�
     b'{' + _OK_HEAD + b', "min_grace_s": "150"' + _OK_TAIL + b'}',       # 字符串
     b'{' + _OK_HEAD + b', "min_grace_s": true' + _OK_TAIL + b'}',        # bool（是 int 子类，须单独挡）
     b'{' + _OK_HEAD + b', "min_grace_s": -1' + _OK_TAIL + b'}',          # 负数
-    b'{' + _OK_HEAD + b', "min_grace_s": Infinity' + _OK_TAIL + b'}',    # 非有限（json 认它）
+    b'{' + _OK_HEAD + b', "min_grace_s": 1e999' + _OK_TAIL + b'}',       # 非有限（合法的数字字面量、解析成无穷；Infinity 字面量不属 JSON，归取不到）
     b'{' + _OK_HEAD + b', "min_grace_s": 150' + _OK_MODEL + b'}',        # 缺清单键
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": {}' + _OK_MODEL + b'}',  # 清单不是数组
     b'{' + _OK_HEAD + b', "min_grace_s": 150' + _OK_STEPS + b'}',                   # 缺模型 id 键
@@ -1100,6 +1100,133 @@ def test_ask_worker_timeout_and_non_json_are_unavailable(monkeypatch, novaact_en
     assert compose._CAPABILITIES_CACHE == {}
 
 
+@pytest.mark.parametrize("constant", [b"NaN", b"Infinity", b"-Infinity"])
+def test_non_standard_json_constants_in_worker_output_are_unavailable(monkeypatch, novaact_env_cmd, fresh_caps_cache, constant):
+    """worker 的输出按标准 JSON 解析：NaN、Infinity、-Infinity 不属 JSON，出现在能力自述里（含不认识的键）或匹配查询的回答里，都按
+    输出不是合法 JSON 归取不到（ADR 0036「5.」末段），不当作取到了的自述去核契约，也不写缓存。说明点名读到的是哪一个字面量：它落在
+    截取的输出开头之后时，那一段看上去是合法的 JSON，只有这一项告诉读者哪里不是 JSON。"""
+    import subprocess
+
+    literal = constant.decode()
+    named = f"（其中的 {literal} 不属标准 JSON）"
+    caps = (b'{' + _OK_HEAD + b', "min_grace_s": 150, "notes": "' + b"x" * 300 + b'", "future_key": ' + constant + _OK_TAIL + b'}')
+    assert constant not in caps[:200]  # 前提：字面量在截取的开头之后
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(caps))
+    with pytest.raises(compose.WorkerUnavailableError) as ei:
+        compose.query_capabilities("novaact", cli_version=_CLI)
+    assert str(ei.value).startswith("引擎 novaact 的 能力自述输出非 JSON"), str(ei.value)
+    assert named in str(ei.value)
+    assert str(ei.value).endswith(f"：{caps[:200]!r}"), str(ei.value)
+    assert compose._CAPABILITIES_CACHE == {}
+    for answer in (constant, b"[" + constant + b"]"):
+        monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(answer))
+        with pytest.raises(compose.WorkerUnavailableError) as ei:
+            compose.match_deterministic("novaact", [{"keyword": None, "text": "x"}], cli_version=_CLI)
+        assert str(ei.value).startswith("引擎 novaact 的 确定性 step 查询输出非 JSON"), str(ei.value)
+        assert named in str(ei.value), answer
+
+
+def test_output_that_is_not_json_for_other_reasons_does_not_name_a_literal(monkeypatch, novaact_env_cmd, fresh_caps_cache):
+    """不是因为这三个字面量而读不成 JSON 时，说明只有输出的开头，不点名字面量：写成 nan、Infinite 的文本同样只是读不成 JSON。"""
+    import subprocess
+
+    for out in (b"hello", b'{"a": nan}', b'{"a": Infinite}'):
+        monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(out))
+        with pytest.raises(compose.WorkerUnavailableError) as ei:
+            compose.query_capabilities("novaact", cli_version=_CLI)
+        assert str(ei.value) == f"引擎 novaact 的 能力自述输出非 JSON：{out!r}"
+
+
+@pytest.mark.parametrize("answer, items, message", [
+    (b"{}", 1, "引擎 novaact 的 确定性 step 查询输出不是 JSON 数组"),
+    (b'"x"', 1, "引擎 novaact 的 确定性 step 查询输出不是 JSON 数组"),
+    (b"[]", 1, "引擎 novaact 的 确定性 step 查询给出 0 条回答，查询的 step 有 1 条"),
+    (b"[null, null, null]", 2, "引擎 novaact 的 确定性 step 查询给出 3 条回答，查询的 step 有 2 条"),
+    (b'[null, "x"]', 2, "引擎 novaact 的 确定性 step 查询的第 2 条回答不是 JSON 对象或 null"),
+    (b"[1]", 1, "引擎 novaact 的 确定性 step 查询的第 1 条回答不是 JSON 对象或 null"),
+    (b"[[]]", 1, "引擎 novaact 的 确定性 step 查询的第 1 条回答不是 JSON 对象或 null"),
+])
+def test_match_answer_not_one_object_or_null_per_step_is_out_of_contract(monkeypatch, novaact_env_cmd, answer, items, message):
+    """匹配查询的回答解析得出而不是与查询的 step 逐条对应的数组（不是数组、条数不同、有一条既不是对象也不是 null）：回答取到了而不合
+    约定（`WorkerAnswerError`），不属取不到，plan 据此以退出码 2 结束；说明写明是哪一处不对。"""
+    import subprocess
+
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(answer))
+    with pytest.raises(compose.WorkerAnswerError) as ei:
+        compose.match_deterministic("novaact", [{"keyword": None, "text": f"s{i}"} for i in range(items)], cli_version=_CLI)
+    assert type(ei.value) is compose.WorkerAnswerError and not isinstance(ei.value, compose.WorkerUnavailableError)
+    assert str(ei.value) == message
+
+
+@pytest.mark.parametrize("entry, problem", [
+    ({"pattern": ["p"], "description": "d"}, "的 pattern 不是字符串"),
+    ({"pattern": "p"}, "的 description 不是字符串"),
+    ({"pattern": "p", "description": 5}, "的 description 不是字符串"),
+    ({"conflict": "a"}, "的 conflict 不是字符串数组"),
+    ({"conflict": ["a", 2]}, "的 conflict 不是字符串数组"),
+    ({"keyword_mismatch": 3, "keywords": ["Given"]}, "的 keyword_mismatch 不是字符串"),
+    ({"keyword_mismatch": "p"}, "的 keywords 不是字符串数组"),
+    ({"keyword_mismatch": "p", "keywords": "Given"}, "的 keywords 不是字符串数组"),
+    ({"x": 1}, "不带 pattern、conflict、keyword_mismatch 中的任何一个键"),
+    ({}, "不带 pattern、conflict、keyword_mismatch 中的任何一个键"),
+])
+def test_match_answer_entry_that_is_none_of_the_three_results_is_out_of_contract(monkeypatch, novaact_env_cmd, entry, problem):
+    """一条回答是对象而不是三种命中结果之一（ADR 0036「4.」：命中是 pattern 与 description 两个字符串，命中多条是 conflict 字符串数组，
+    关键字不符是 keyword_mismatch 字符串加 keywords 字符串数组）：回答不合约定，说明点名是第几条的哪一处。"""
+    import subprocess
+
+    answer = json.dumps([None, entry]).encode("utf-8")
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(answer))
+    with pytest.raises(compose.WorkerAnswerError) as ei:
+        compose.match_deterministic("novaact", [{"keyword": None, "text": "a"}, {"keyword": None, "text": "b"}], cli_version=_CLI)
+    assert str(ei.value) == f"引擎 novaact 的 确定性 step 查询的第 2 条回答{problem}"
+
+
+def test_match_answer_of_one_object_or_null_per_step_is_returned(monkeypatch, novaact_env_cmd):
+    import subprocess
+
+    answer = [None, {"pattern": "p", "description": "d"}, {"conflict": ["a", "b"]},
+              {"keyword_mismatch": "p", "keywords": ["Given", "When"]},
+              {"pattern": "p", "description": "d", "a_key_this_cli_does_not_know": [1]}]   # 不认识的键忽略
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(json.dumps(answer).encode("utf-8")))
+    assert compose.match_deterministic("novaact", [{"keyword": None, "text": f"s{i}"} for i in range(5)], cli_version=_CLI) == answer
+
+
+@pytest.mark.parametrize("stderr, tail", [
+    (b"boom\n", "boom"),
+    (b"boom\r\n", "boom"),
+    (b"boom\n\n", "boom"),
+    (b"first line\nsecond line\n", "first line\nsecond line"),
+    (b"boom", "boom"),
+])
+def test_self_describe_failure_quotes_the_worker_error_without_its_trailing_newline(monkeypatch, novaact_env_cmd, fresh_caps_cache,
+                                                                                    stderr, tail):
+    """worker 以非零退出时转述它报错的尾部，去掉末尾的换行：能力自述与匹配查询两个入口相同。转述它的各处或在它之后另起一行写成因、
+    或以它结束那一行，末尾的换行留着就多出一个空行。报错有好几行时中间的换行原样保留。"""
+    import subprocess
+
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(b"", returncode=3, stderr=stderr))
+    with pytest.raises(compose.WorkerSelfDescribeError) as ei:
+        compose.query_capabilities("novaact", cli_version=_CLI)
+    assert ei.value.stderr_tail == tail
+    assert str(ei.value) == f"引擎 novaact 的 能力自述失败（退出码 3）：{tail}"
+    with pytest.raises(compose.WorkerSelfDescribeError) as ei:
+        compose.match_deterministic("novaact", [{"keyword": None, "text": "x"}], cli_version=_CLI)
+    assert ei.value.stderr_tail == tail
+    assert str(ei.value) == f"引擎 novaact 的 确定性 step 查询失败（退出码 3）：{tail}"
+
+
+def test_self_describe_failure_tail_keeps_the_last_characters_of_the_error_itself(monkeypatch, novaact_env_cmd, fresh_caps_cache):
+    """尾部取报错本身的最后 400 个字符：报错之后跟着一串空行时，取到的仍是报错的文字，不是只剩空行。"""
+    import subprocess
+
+    stderr = ("x" * 1000 + "boom").encode("utf-8") + b"\n" * 500
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(b"", returncode=3, stderr=stderr))
+    with pytest.raises(compose.WorkerSelfDescribeError) as ei:
+        compose.query_capabilities("novaact", cli_version=_CLI)
+    assert ei.value.stderr_tail == "x" * 396 + "boom"
+
+
 def test_query_capabilities_accepts_keywords_declaration_and_missing_key(monkeypatch, novaact_env_cmd, fresh_caps_cache):
     """keywords 合契约的形态都放行：声明子集、声明全部、缺键（旧 worker，视为接受全部）——反例见上一条。"""
     import subprocess
@@ -1242,7 +1369,7 @@ def test_ask_worker_no_payload_entry_does_not_inherit_stdin(monkeypatch, novaact
 
     captured: list[dict] = []
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: captured.append(kw) or _fake_caps_proc(
-        _caps_json() if "--capabilities" in cmd else b"[]"))
+        _caps_json() if "--capabilities" in cmd else b"[null]"))
     compose.query_capabilities("novaact", cli_version=_CLI)
     compose.match_deterministic("novaact", [{"keyword": None, "text": "x"}], cli_version=_CLI)
     assert [kw.get("stdin") for kw in captured] == [subprocess.DEVNULL, None]

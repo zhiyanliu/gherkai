@@ -10,6 +10,8 @@
 import { test, beforeEach } from "node:test";
 import assert from "node:assert";
 import * as fs from "node:fs";
+import * as http from "node:http";
+import type { AddressInfo } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawn } from "node:child_process";  // 自述入口的 stdout 完整性只能真实运行子进程验（见文件末那条）
@@ -1130,7 +1132,8 @@ test("--capabilities: MIDSCENE_MODEL_ID 覆盖时自报的 model_id 跟着变（
 });
 
 // 加载钩子在 tsx 转译之前改写 lib/job-source.mts 的源码，把协议版本常量换成哨兵值：钩子先于 tsx 注册，链上排在 tsx 之后，
-// 收到的是读出的原始源码。声明不是恰好一处时钩子抛错，子进程以非零退出码结束，用例随之失败。
+// 收到的是读出的原始源码。声明的写法不限于 `= 2;`（带类型标注、`2 as const` 这类等价写法同样认得），整条声明换成哨兵值；声明不是
+// 恰好一处时钩子抛错，子进程以非零退出码结束，用例随之失败。
 const PROTOCOL_SENTINEL_HOOK = `
 let target; let value;
 export function initialize(data) { target = data.target; value = data.value; }
@@ -1138,16 +1141,15 @@ export async function load(url, context, next) {
   const result = await next(url, context);
   if (url.split("?")[0] !== target) return result;
   const source = typeof result.source === "string" ? result.source : Buffer.from(result.source).toString("utf8");
-  const pattern = /export const WORKER_PROTOCOL_VERSION = \\d+;/g;
+  const pattern = /export const WORKER_PROTOCOL_VERSION\\b[^=]*=[^;]*;/g;
   const hits = source.match(pattern) ?? [];
   if (hits.length !== 1) throw new Error("expected exactly one WORKER_PROTOCOL_VERSION declaration, found " + hits.length);
   return { ...result, source: source.replace(pattern, "export const WORKER_PROTOCOL_VERSION = " + value + ";") };
 }
 `;
 
-test("--capabilities: schema_version 取自 lib/job-source 的 WORKER_PROTOCOL_VERSION——常量换成哨兵值，自述跟着变", async () => {
-  const { WORKER_PROTOCOL_VERSION } = await import("../lib/job-source.mjs");
-  const sentinel = WORKER_PROTOCOL_VERSION + 5;
+/** 协议版本常量换成哨兵值之后，以 args 启动真实的 worker 子进程（stdin 为 null 时不接）。 */
+async function spawnWithProtocolSentinel(sentinel: number, args: string[], stdin: Buffer | null): Promise<{ code: number | null; out: string; err: string }> {
   // 子进程按真实路径加载模块（/tmp 这类经符号链接的目录在 URL 里是解析之后的路径），钩子按同一写法比对
   const target = pathToFileURL(fs.realpathSync(fileURLToPath(new URL("../lib/job-source.mts", import.meta.url)))).href;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-protocol-sentinel-"));
@@ -1161,18 +1163,37 @@ test("--capabilities: schema_version 取自 lib/job-source 的 WORKER_PROTOCOL_V
     ].join("\n"));
     const proc = spawn(process.execPath, [
       "--import", pathToFileURL(reg).href, "--import", import.meta.resolve("tsx"),
-      path.join(import.meta.dirname, "..", "bin.mts"), "--capabilities",
-    ], { stdio: ["ignore", "pipe", "pipe"],
+      path.join(import.meta.dirname, "..", "bin.mts"), ...args,
+    ], { stdio: [stdin === null ? "ignore" : "pipe", "pipe", "pipe"],
          env: Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "GHERKAI_STEPS_DIR")) });
     const out: Buffer[] = []; const err: Buffer[] = [];
-    proc.stdout.on("data", (c) => out.push(c));
-    proc.stderr.on("data", (c) => err.push(c));
-    const code: number = await new Promise((r) => proc.on("close", r));
-    assert.equal(code, 0, `应以退出码 0 结束，stderr=${Buffer.concat(err).toString("utf-8")}`);
-    assert.equal(JSON.parse(Buffer.concat(out).toString("utf-8")).schema_version, sentinel);
+    proc.stdout!.on("data", (c) => out.push(c));
+    proc.stderr!.on("data", (c) => err.push(c));
+    if (stdin !== null) proc.stdin!.end(stdin);
+    const code: number | null = await new Promise((r) => proc.on("close", r));
+    return { code, out: Buffer.concat(out).toString("utf-8"), err: Buffer.concat(err).toString("utf-8") };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+}
+
+test("--capabilities: schema_version 取自 lib/job-source 的 WORKER_PROTOCOL_VERSION——常量换成哨兵值，自述跟着变", async () => {
+  const { WORKER_PROTOCOL_VERSION } = await import("../lib/job-source.mjs");
+  const sentinel = WORKER_PROTOCOL_VERSION + 5;
+  const { code, out, err } = await spawnWithProtocolSentinel(sentinel, ["--capabilities"], null);
+  assert.equal(code, 0, `应以退出码 0 结束，stderr=${err}`);
+  assert.equal(JSON.parse(out).schema_version, sentinel);
+});
+
+test("--match-steps: 拒绝那一句里的协议版本取自 lib/job-source 的 WORKER_PROTOCOL_VERSION——常量换成哨兵值，拒绝句里的号跟着变", async () => {
+  // 只在现值下比相等，拒绝句写的是常量还是字面量都一样通过；常量升号之后，写成字面量的那一句会说错这个 worker 的协议版本
+  const { WORKER_PROTOCOL_VERSION } = await import("../lib/job-source.mjs");
+  const sentinel = WORKER_PROTOCOL_VERSION + 5;
+  const fx = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, "..", "..", "..", "fixtures", "worker-refusals.json"), "utf-8"));
+  const expected = (fx.match_input_mismatch as string).replace(`协议版本 ${fx.worker_protocol_version} 的`, `协议版本 ${sentinel} 的`);
+  assert.notEqual(expected, fx.match_input_mismatch);
+  const { code, out, err } = await spawnWithProtocolSentinel(sentinel, ["--match-steps"], Buffer.from("{}"));
+  assert.deepEqual({ code, out, err }, { code: 2, out: "", err: `worker: ${expected}\n` });
 });
 
 test("模型家族推不出 → worker 启动期即非零退出，连自述入口都被挡下（不等到建了云端浏览器会话才失败）", async () => {
@@ -2569,27 +2590,50 @@ test("exitAfterFailure：ScopeTerminationError（会话预热失败）同样先�
   assert.equal("reportRefs" in events3[0], false, "空链接不带这个键（桌面的这条事件逐字节不变）");
 });
 
-test("主入口的完整性判据对设备 job 同样成立：有额外请求头、没有预热地址 → 唯一事件 scope_done{precheck_failed}，退出码 0，不加载设备模块之外也不建会话（真子进程）", async () => {
+test("主入口的完整性判据对设备 job 同样成立：有额外请求头、没有预热地址 → 标准输出恰是一行、读成唯一事件 scope_done{precheck_failed}，退出码 0；建会话的请求一次也没有发出（真子进程，AWS 端点是本机回环上记下全部请求的假端点，不联网）", async () => {
   const W = await import("../lib/tunnel-warmup.mjs");
   const fixture = path.resolve(import.meta.dirname, "..", "..", "..", "fixtures", "job-lines.json");
   const job = { ...JSON.parse(fs.readFileSync(fixture, "utf-8")).jobs.android_web, engine: "midscene" };
   assert.equal(job.target.device, "android");
-  const env: Record<string, string> = {};
-  for (const k of ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "NODE_OPTIONS"]) if (process.env[k] !== undefined) env[k] = process.env[k]!;
-  env["AWS_EC2_METADATA_DISABLED"] = "true";
-  env[W.EXTRA_HTTP_HEADERS_ENV] = '{"ngrok-skip-browser-warning": "1"}';
-  const result = await new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
-    const proc = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), path.join(import.meta.dirname, "..", "bin.mts")],
-      { env, stdio: ["pipe", "pipe", "pipe"] });
-    let out = ""; let err = "";
-    proc.stdout.on("data", (d) => { out += d.toString(); });
-    proc.stderr.on("data", (d) => { err += d.toString(); });
-    proc.on("close", (code) => resolve({ code, out, err }));
-    proc.stdin.end(JSON.stringify(job) + "\n");
+  // 建会话这一步的边界是发往 Device Farm 的请求（先列举设备、再建远程访问会话）：凭证、区域与 RUN_ID 都给齐、AWS 端点指向假端点，
+  // worker 一旦去建会话，请求就落到这里（同一个 job 带上预热地址时，假端点先收到 ListDevices）
+  const requests: string[] = [];
+  const server = http.createServer((req, res) => {
+    requests.push(`${req.method} ${req.url} ${String(req.headers["x-amz-target"] ?? "")}`);
+    req.resume();
+    req.on("end", () => { res.writeHead(500, { "Content-Type": "application/x-amz-json-1.1" }); res.end("{}"); });
   });
-  assert.equal(result.code, 0, result.err.slice(-800));
-  const events = result.out.split("\n").filter((l) => l.startsWith("{") && l.includes('"type"')).map((l) => JSON.parse(l));
-  assert.deepEqual(events, [{ type: "scope_done", scopeId: job.scope.id, status: "error", errorType: "precheck_failed", message: W.INCOMPLETE_DEFINITION_MESSAGE }]);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-warmup-incomplete-device-"));
+  try {
+    const env: Record<string, string> = {};
+    for (const k of ["PATH", "TMPDIR", "LANG", "LC_ALL", "NODE_OPTIONS"]) if (process.env[k] !== undefined) env[k] = process.env[k]!;
+    Object.assign(env, {
+      HOME: dir, AWS_CONFIG_FILE: path.join(dir, "absent"), AWS_SHARED_CREDENTIALS_FILE: path.join(dir, "absent"),
+      AWS_EC2_METADATA_DISABLED: "true", AWS_REGION: "us-east-1", AWS_ACCESS_KEY_ID: "test-access-key",
+      AWS_SECRET_ACCESS_KEY: "test-secret-key", AWS_ENDPOINT_URL: `http://127.0.0.1:${port}`, RUN_ID: "20260629T141207Z-a3f9c1",
+      [W.EXTRA_HTTP_HEADERS_ENV]: '{"ngrok-skip-browser-warning": "1"}',
+    });
+    const result = await new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
+      const proc = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), path.join(import.meta.dirname, "..", "bin.mts")],
+        { env, cwd: dir, stdio: ["pipe", "pipe", "pipe"], timeout: 60_000 });
+      let out = ""; let err = "";
+      proc.stdout.on("data", (d) => { out += d.toString(); });
+      proc.stderr.on("data", (d) => { err += d.toString(); });
+      proc.on("close", (code) => resolve({ code, out, err }));
+      proc.stdin.end(JSON.stringify(job) + "\n");
+    });
+    assert.deepEqual(requests, [], result.err.slice(-800));
+    assert.equal(result.code, 0, result.err.slice(-800));
+    // 不设 EVENTS_FD，事件回落到标准输出：原始标准输出恰是这一行事件，多出的任何一行（诊断文字、空行）交给 core 都是协议违约
+    assert.ok(result.out.endsWith("\n") && result.out.indexOf("\n") === result.out.length - 1,
+      `标准输出应恰是一行：${JSON.stringify(result.out.slice(0, 800))}`);
+    assert.deepEqual(JSON.parse(result.out), { type: "scope_done", scopeId: job.scope.id, status: "error", errorType: "precheck_failed", message: W.INCOMPLETE_DEFINITION_MESSAGE });
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // 诊断流写错误不致命（ADR 0024 终止契约「诊断流写错误不致命」条）：父进程这端先关掉 stderr 的读端再喂 job，worker 的第一行诊断

@@ -182,6 +182,21 @@ def test_config_file_that_is_not_utf8_is_rejected_at_the_entry_like_invalid_toml
     assert "Traceback" not in cap.err and "UnicodeDecodeError" not in cap.err
 
 
+@pytest.mark.parametrize("command", sorted(_ARGV_PER_CONFIG_COMMAND))
+def test_config_file_that_is_not_utf8_names_the_byte_position_after_multibyte_text(tmp_path, monkeypatch, capsys, command):
+    """无法解码的字节之前有中文时，说明里的位置按字节数（从 1 数起），不按已解码的字符数：「[common]\\n# 中文\\n」是 18 个字节、14 个字符，
+    其后的 0xff 是第 19 个字节。"""
+    monkeypatch.chdir(tmp_path)
+    _feature(tmp_path)
+    cfg = tmp_path / "bin.toml"
+    cfg.write_bytes("[common]\n# 中文\n".encode("utf-8") + b"\xff = 1\n")
+    monkeypatch.setattr(m.compose, "query_capabilities", lambda *a, **k: pytest.fail("配置文件不可用时不应问 worker"))
+    assert m.main(_ARGV_PER_CONFIG_COMMAND[command] + ["--config", str(cfg)]) == 2
+    cap = capsys.readouterr()
+    assert cap.out == ""
+    assert cap.err.strip() == f"配置文件 {cfg.resolve()} 不是合法的 TOML：TOML 文件须是 UTF-8 编码的文本，第 19 个字节无法按 UTF-8 解码"
+
+
 def test_config_file_that_is_not_utf8_ends_the_real_process_without_a_traceback(tmp_path):
     """同上，在独立进程里执行真实的入口：退出码 2、标准输出为空、标准错误只有那一句（不靠测试进程替它接住异常）。"""
     import subprocess

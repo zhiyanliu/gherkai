@@ -37,7 +37,9 @@ def _slot(job, path: str):
 
 
 def case_line(case: dict) -> bytes:
-    """夹具里的一条 → job 行的原始字节（写法见夹具的 _comment）。"""
+    """夹具里的一条 → job 行的原始字节（写法见夹具的 _comment）。按 core 写 job 行的写法（json.dumps）序列化，golden 里的数因此照它在
+    job-lines.json 里的写法写出（那份写法即 json.dumps 的产出，见 test_golden_numbers_are_written_the_way_core_writes_them），与 Midscene
+    一侧的同名生成函数逐字节相同。"""
     if "line_hex" in case:
         return bytes.fromhex(case["line_hex"])
     if "line" in case:
@@ -91,9 +93,9 @@ def test_refusal_messages_match_the_cross_language_fixture(case):
 
 
 def test_fixture_literals_reach_the_raw_bytes():
-    """夹具里要紧的写法确实到了原始字节：literal 的位置保留 2.0、2e0、\\ud800 这类写法（序列化之后再替换），nested_arrays 写成嵌套的
-    数组，escaped_newlines 写成由 \\n 转义组成的字符串；生成器回归成写入字符串时，这几条用例会改走字符串的分支、照样通过，所以单独核
-    原始字节。"""
+    """夹具里要紧的写法确实到了原始字节：literal 的位置保留 2.0、2e0、\\ud800 这类写法（序列化之后再替换），golden 里的数照它的写法
+    写出（1500.0 不写成 1500），nested_arrays 写成嵌套的数组，escaped_newlines 写成由 \\n 转义组成的字符串；生成器回归成写入字符串时，
+    这几条用例会改走字符串的分支、照样通过，所以单独核原始字节。"""
     assert b'"futureKey": "' + b"\\n" * 8_000_000 + b'"' in case_line(_case("passes_string_of_8000000_escapes"))
     assert re.search(rb'"schemaVersion": 2\.0[,}]', case_line(_case("version_decimal_point")))
     assert re.search(rb'"schemaVersion": 2e0[,}]', case_line(_case("version_exponent")))
@@ -102,6 +104,45 @@ def test_fixture_literals_reach_the_raw_bytes():
     assert re.search(rb'"x": \[{1000}', case_line(_case("nesting_beyond_both_parsers")))
     assert re.search(rb'"futureKey": 1{5000}[,}]', case_line(_case("integer_5000_digits_in_unknown_key")))
     assert re.search(rb'"futureKey": \{"k":\[\{"k":\[', case_line(_case("nesting_33_levels_mixed")))
+    # golden 里写成带小数点的数：timeoutS 与 deviceRequest.acquireTimeoutS 原样到达自检，与 Midscene 一侧生成的字节相同
+    android_web = case_line(_case("passes_android_web"))
+    assert re.search(rb'"timeoutS": 1500\.0[,}]', android_web)
+    assert re.search(rb'"acquireTimeoutS": 600\.0[,}]', android_web)
+
+
+def _numbers(value):
+    if isinstance(value, bool):
+        return
+    if isinstance(value, (int, float)):
+        yield value
+    elif isinstance(value, list):
+        for x in value:
+            yield from _numbers(x)
+    elif isinstance(value, dict):
+        for x in value.values():
+            yield from _numbers(x)
+
+
+def test_golden_numbers_are_written_the_way_core_writes_them():
+    """job-lines.json 里的每个数照 core 写 job 行的写法写着（json.dumps 的产出，如 1500.0）：本侧的生成器经 json.dumps 写出 golden 里的
+    数，Midscene 一侧的生成器照 golden 的原样写回，两者相同，两侧才生成同一份原始字节。"""
+    written: list[str] = []
+    json.loads((FIXTURES / "job-lines.json").read_text(encoding="utf-8"),
+               parse_int=lambda s: written.append(s) or int(s), parse_float=lambda s: written.append(s) or float(s))
+    assert written
+    assert [s for s in written if json.dumps(json.loads(s)) != s] == []
+
+
+def test_numbers_written_by_set_read_the_same_in_both_languages():
+    """set 写入的值按解析之后的值写出：其中的数在两种语言里写法相同，两侧的生成器才生成同一份原始字节。三种数两侧写法不同，要写进
+    literal：整数值的小数（9000.0，JavaScript 解析之后写成 9000）；绝对值小于 1e-4 或不小于 1e16 的小数（两种语言改用指数写法的界不同）；
+    绝对值超过 2 的 53 次方的整数（JavaScript 读成相邻的数）。"""
+    for case in REFUSALS["job_cases"]:
+        for v in _numbers(case.get("set", {})):
+            if isinstance(v, int):
+                assert abs(v) <= 2 ** 53, case["name"]
+            else:
+                assert not v.is_integer() and 1e-4 <= abs(v) < 1e16, case["name"]
 
 
 def test_the_fixture_covers_every_refusal_family():
@@ -218,9 +259,10 @@ def _clean_env() -> dict:
 
 
 def _run_worker(stdin: bytes, env: dict) -> tuple[int, list[dict], str]:
-    """真子进程（不设 EVENTS_FD，事件回落到 stdout）：stdout 的每一行非空文本都按 JSON 解析，多出一行不是事件的文字即失败。"""
+    """真子进程（不设 EVENTS_FD，事件回落到 stdout）：stdout 的每一行都按 JSON 解析，与 core 读事件通道同一口径（空行与只有空白的行
+    同样读不成事件），多出一行不是事件的文字或空行即失败。"""
     proc = subprocess.run([sys.executable, "-m", "gherkai_worker_novaact"], input=stdin, capture_output=True, timeout=120, env=env)
-    events = [json.loads(l) for l in proc.stdout.decode("utf-8").splitlines() if l.strip()]
+    events = [json.loads(l) for l in proc.stdout.decode("utf-8").splitlines()]
     return proc.returncode, events, proc.stderr.decode("utf-8", "replace")
 
 

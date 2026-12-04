@@ -141,6 +141,44 @@ def test_a_run_in_another_format_exits_2_with_one_sentence_whatever_the_directio
     assert cap.out == "" and cap.err.splitlines() == [_other_format_sentence(run_id, found, "9.9.0")]
 
 
+def _damage_the_submission_record(reports: Path, run_id: str, damage: str) -> None:
+    """把 run_meta.json 改成 damage：higher / lower 的记录格式版本为 3 / 1、missing-key 删去这个号（写出版本都写 9.9.0）；not-json 写坏、
+    not-utf-8 写进非 UTF-8 的字节、a-string 把号写成字符串 "2"。"""
+    path = reports / run_id / "run_meta.json"
+    if damage in ("higher", "lower", "missing-key"):
+        _rewrite_schema(reports, run_id, {"higher": 3, "lower": 1, "missing-key": None}[damage], cli_version="9.9.0")
+    elif damage == "not-json":
+        path.write_text("{not json", encoding="utf-8")
+    elif damage == "not-utf-8":
+        path.write_bytes(b'{"schema_version": 2, "cli_version": "\xff\xfe"}')
+    else:
+        assert damage == "a-string", damage
+        _rewrite_schema(reports, run_id, "2")
+
+
+@pytest.mark.parametrize("flags", [(), ("--json",)], ids=["text", "json"])
+@pytest.mark.parametrize("damage, found", [("higher", 3), ("lower", 1), ("missing-key", 0), ("not-json", None),
+                                           ("not-utf-8", None), ("a-string", None)])
+def test_explain_and_explain_json_say_the_one_sentence_of_the_submission_record(tmp_path, monkeypatch, capsys, flags, damage,
+                                                                                found):
+    """本机 explain 与 explain --json 遇到别的格式写出的 run（记录格式版本比本机的 2 大、小或缺号读作 0）与读得到而读不出的提交记录
+    （不是 JSON、不是 UTF-8、号是字符串）：两种形态都以退出码 2 结束，标准输出为空，标准错误恰是那一句（ADR 0037 决策 7「说明的要点」表
+    「查看或等待：记录格式不同」一行、「查看与处置的出口」）。--json 不把这一句换成别的输出，调用方据它分得清版本不合与提交记录损坏。
+    期望的整句照 ADR 手写，本机的发行版本经 `_installed_version` 定为 1.5.0。"""
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
+    reports, run_id = _seed_local_run(tmp_path, monkeypatch)
+    capsys.readouterr()
+    _damage_the_submission_record(reports, run_id, damage)
+    rc = m.main(["explain", run_id, *flags, "--report-dir", str(reports)])
+    cap = capsys.readouterr()
+    if found is None:
+        told = f"run {run_id} 的提交记录不完整或形态不对，本命令不能显示它。\n"
+    else:
+        told = (f"run {run_id} 的记录格式版本是 {found}（由 gherkai 9.9.0 写出），本机 gherkai 1.5.0 读写的是 2，没有读取它的其余记录。"
+                "数据版本相同的两方才能一起使用。\n")
+    assert (rc, cap.out, cap.err) == (2, "", told)
+
+
 @pytest.mark.parametrize("cmd", ["status", "explain"])
 @pytest.mark.parametrize("writer", [None, 17], ids=["null", "a-number"])
 def test_a_writer_version_that_is_not_a_string_is_written_as_unknown(tmp_path, monkeypatch, capsys, cmd, writer):
