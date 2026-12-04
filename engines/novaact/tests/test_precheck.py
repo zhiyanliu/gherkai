@@ -199,8 +199,9 @@ def _clean_env() -> dict:
 
 
 def _run_worker(stdin: bytes, env: dict) -> tuple[int, list[dict], str]:
+    """真子进程（不设 EVENTS_FD，事件回落到 stdout）：stdout 的每一行非空文本都按 JSON 解析，多出一行不是事件的文字即失败。"""
     proc = subprocess.run([sys.executable, "-m", "gherkai_worker_novaact"], input=stdin, capture_output=True, timeout=120, env=env)
-    events = [json.loads(l) for l in proc.stdout.decode("utf-8").splitlines() if l.startswith("{") and '"type"' in l]
+    events = [json.loads(l) for l in proc.stdout.decode("utf-8").splitlines() if l.strip()]
     return proc.returncode, events, proc.stderr.decode("utf-8", "replace")
 
 
@@ -215,12 +216,13 @@ def test_main_entry_rejects_device_job_before_any_session():
 
 @pytest.mark.parametrize("name", ["version_decimal_point", "version_exponent", "version_checked_before_missing_scope",
                                   "version_checked_before_lone_surrogate_scope_id", "scope_id_lone_surrogate",
-                                  "device_target_without_device_request", "json_null", "not_utf8", "nesting_33_levels_of_arrays",
-                                  "number_65_chars_integer"])
+                                  "device_target_without_device_request", "json_null", "not_utf8", "not_utf8_in_otherwise_valid_job",
+                                  "nesting_33_levels_of_arrays", "number_65_chars_integer"])
 def test_main_entry_refuses_raw_job_lines_before_any_session(name):
     """主入口从 stdin 的原始字节读起：字面量 2.0 与 2e0、异版本且缺 scope、scope.id 含孤立的代理码元（异版本与同版本各一）、同版本但
-    设备目标没有设备请求、顶层 null、不是 UTF-8 的字节、嵌套 33 层、65 个字符的数字，都只得到一条 scope_done{precheck_failed}，scopeId
-    是能按 UTF-8 编码的非空字符串（读不出这样的值时为 unknown），说明与夹具逐字相同，退出码 0，不建会话。"""
+    设备目标没有设备请求、顶层 null、不是 UTF-8 的字节（含读得出 scope.id 的合法 job 里的一个坏字节）、嵌套 33 层、65 个字符的数字，
+    stdout 都只有一行，即一条 scope_done{precheck_failed}，scopeId 是能按 UTF-8 编码的非空字符串（读不出这样的值时为 unknown），说明
+    与夹具逐字相同，退出码 0，不建会话。"""
     case = _case(name)
     code, events, err = _run_worker(case_line(case) + b"\n", _clean_env())
     assert code == 0, err[-800:]

@@ -204,6 +204,8 @@ def test_match_batch_items_with_keyword():
     [{"keyword": "Given", "text": 1}],                            # text 不是字符串
     [{"keyword": 1, "text": "仅给定"}],                            # keyword 既不是字符串也不是 null
     {"keyword": "Given", "text": "仅给定"},                        # 不是数组
+    {},                                                           # 空对象：同样不是数组
+    None, 5,                                                      # 不能逐项遍历的值
 ])
 def test_match_batch_rejects_whole_batch_on_bad_item_shape(items):
     """条目只接受 {keyword, text} 对象（ADR 0036 决策 4）：任一处不合即整批抛 MatchInputError，消息是输入不合协议版本形态的那一句。"""
@@ -211,6 +213,34 @@ def test_match_batch_rejects_whole_batch_on_bad_item_shape(items):
     with pytest.raises(d.MatchInputError) as ei:
         d.match_batch(items)
     assert str(ei.value) == d.MATCH_INPUT_MISMATCH
+
+
+def _refusals_fixture() -> dict:
+    import json as _json
+    from pathlib import Path
+
+    return _json.loads((Path(__file__).resolve().parents[2] / "fixtures" / "worker-refusals.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("case", _refusals_fixture()["match_input_cases"], ids=lambda c: c["name"])
+def test_match_query_reads_raw_bytes_like_the_job_line(case):
+    """匹配查询入口的读法（ADR 0036 决策 4）：原始字节按 UTF-8 严格解码、按标准 JSON 解析，与 job 行同一读法；不是 UTF-8 文本、不是 JSON
+    （`NaN`、`Infinity`、`-Infinity` 出现在任何位置）都整批拒绝，命令行工具写出的输入照常回答；嵌套 2500 层的输入照形态回答或拒绝。
+    用例与 Midscene 侧共用跨语言夹具（engines/fixtures/worker-refusals.json 的 match_input_cases），两个 worker 对同一份输入给同一结论。"""
+    import json as _json
+
+    d.deterministic(r"打开 (?P<url>.+)", description="x", example="y")(lambda ctx, url: None)
+    if "input_hex" in case:
+        raw = bytes.fromhex(case["input_hex"])
+    else:
+        depth = case.get("nested_arrays", 0)
+        raw = case["input"].replace('"@@nested_arrays@@"', "[" * depth + "]" * depth).encode("utf-8")
+    if case["accepted"]:
+        assert d.match_query(raw) == d.match_batch(_json.loads(raw.decode("utf-8")))
+    else:
+        with pytest.raises(d.MatchInputError) as ei:
+            d.match_query(raw)
+        assert str(ei.value) == d.MATCH_INPUT_MISMATCH
 
 
 def test_match_input_mismatch_sentence_matches_the_cross_language_fixture():
@@ -248,20 +278,25 @@ def test_worker_match_steps_mode_real_subprocess():
 @pytest.mark.parametrize("payload", [
     b'["https://bare.example/"]',                     # 1.4 命令行工具发的裸字符串数组
     b'[{"text": "https://bare.example/"}]',           # 缺 keyword 键
+    b"{}", b'"x"', b"null",                            # 不是数组
     b"not json",                                      # 不是 JSON
+    b'[{"keyword": "Given", "text": "x", "note": NaN}]',  # 不属 JSON 的字面量
     b'\xff\xfe',                                      # 不是 UTF-8
+    b'[{"keyword": "Given", "text": "x\xff"}]',        # 条目的 text 里有一个不是 UTF-8 的字节
 ])
 def test_worker_match_steps_rejects_bad_input_without_traceback(payload):
-    """--match-steps 真子进程（ADR 0036 决策 4）：输入不合契约时 stderr 只写输入不合形态那一句、非零退出、stdout 不出结果、不带回溯
-    （worker 装了脱敏 excepthook，未捕获的异常会写出回溯，故入口须显式捕获）。"""
+    """--match-steps 真子进程（ADR 0036 决策 4）：输入不合契约时以 2 退出、stdout 不出结果，stderr 只有输入不合形态那一句，不带回溯
+    （worker 装了脱敏 excepthook，未捕获的异常会写出回溯，故入口须显式捕获）。不设 GHERKAI_STEPS_DIR，stderr 里没有加载 steps 的那一行。"""
+    import os as _os
     import subprocess
     import sys as _sys
 
+    env = {k: v for k, v in _os.environ.items() if k != "GHERKAI_STEPS_DIR"}
     proc = subprocess.run([_sys.executable, "-m", "gherkai_worker_novaact", "--match-steps"],
-                          input=payload, capture_output=True, timeout=60)
+                          input=payload, capture_output=True, timeout=60, env=env)
     err = proc.stderr.decode("utf-8", errors="replace")
-    assert proc.returncode != 0 and proc.stdout == b"", (proc.returncode, proc.stdout, err)
-    assert d.MATCH_INPUT_MISMATCH in err and "Traceback" not in err, err
+    assert proc.returncode == 2 and proc.stdout == b"", (proc.returncode, proc.stdout, err)
+    assert err == f"worker: {d.MATCH_INPUT_MISMATCH}\n", err
 
 
 # ---- 多句柄注册面（ADR 0050 决策 1）：跨语言 fixture、单函数兼容、按目标选句柄、不顺延 ----

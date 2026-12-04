@@ -763,11 +763,13 @@ def test_query_capabilities_worker_failure_fails_loud_verbatim(monkeypatch, nova
     import subprocess
 
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(
-        b"", returncode=2, stderr="steps/demo.py：SyntaxError".encode()))
+        b"", returncode=3, stderr="steps/demo.py：SyntaxError".encode()))
     with pytest.raises(compose.WorkerSelfDescribeError) as ei:
         compose.query_capabilities("novaact", cli_version=_CLI, steps_dir="/tmp/steps")
-    assert "steps/demo.py：SyntaxError" in str(ei.value)
-    assert "同版本安装" not in str(ei.value)
+    message = str(ei.value)  # 各命令原样转述这一句：带 worker 自己的退出码（与命令行工具的退出码 2 不同）与 worker 的 stderr
+    assert ei.value.returncode == 3
+    assert "（退出码 3）" in message and "steps/demo.py：SyntaxError" in message, message
+    assert "同版本安装" not in message
     assert compose._CAPABILITIES_CACHE == {}
 
 
@@ -1001,6 +1003,8 @@ def test_capability_violations_reports_each_rule_with_key_and_description():
     assert got == [V(("engine",), R.WRONG_ENGINE, found="midscene"), V(("targets",), R.TARGETS)]
     assert [v.describe() for v in got] == ["engine（所属的引擎）写的是 midscene", "targets（支持的测试目标）不合测试目标的约定"]
     assert compose.capability_violations({"engine": "novaact"}, engine="novaact") == [V(("targets",), R.MISSING)]
+    # 显式 null 不是缺键：是不合测试目标的约定（ADR 0049 决策 2：必有键，不兜缺省）
+    assert compose.capability_violations({"engine": "novaact", "targets": None}, engine="novaact") == [V(("targets",), R.TARGETS)]
     assert V(("targets",), R.MISSING).describe() == "缺 targets（支持的测试目标）"
     assert V(("engine",), R.WRONG_ENGINE, found=7).describe() == "engine（所属的引擎）写的是 7"
     assert V(("deterministic_steps", 2, "targets"), R.TARGETS).describe() == (
@@ -1044,17 +1048,19 @@ def test_query_capabilities_accepts_keywords_declaration_and_missing_key(monkeyp
 def test_query_capabilities_accepts_target_keys_and_keeps_unknown_requires(monkeypatch, novaact_env_cmd, fresh_caps_cache):
     """测试目标相关键合契约的形态都放行（ADR 0049 决策 1）：顶层多 device、设备条目带 max_session_s、step 级条目带 requires
     （取值不核：未知字符串如 "foo" 原样保留，取值集合归 worker 注册期校验）、预热键为 bool；同一 device 与 ui_kind 只是
-    requires 不同的两个 step 级条目不算重复；未知的顶层键照旧容忍（向前兼容）。"""
+    requires 不同的两个 step 级条目不算重复；不认识的键照旧忽略，顶层与顶层 targets 的条目里都一样（ADR 0049 决策 1「契约校验只核
+    已知键」、ADR 0037 决策 7「读的一方」：结构字段的每一层都忽略不认识的键）。"""
     import subprocess
 
     payload = (b'{' + _OK_HEAD + b', "min_grace_s": 150, "session_warmup": true, "future_key": 1, "targets": ['
-               b'{"device": "desktop", "ui_kinds": ["web"]}, {"device": "android", "ui_kinds": ["web", "app"], "max_session_s": 8880}], '
+               b'{"device": "desktop", "ui_kinds": ["web"], "note": "x"}, {"device": "android", "ui_kinds": ["web", "app"], "max_session_s": 8880}], '
                b'"deterministic_steps": [{"pattern": "a", "description": "d", "example": "e", "targets": ['
                b'{"device": "desktop", "ui_kinds": ["web"]}, {"device": "android", "ui_kinds": ["web"], "requires": ["web_context"]}, '
                b'{"device": "android", "ui_kinds": ["web"], "requires": ["foo"]}]}]' + _OK_MODEL + b'}')
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(payload))
     caps = compose.query_capabilities("novaact", cli_version=_CLI)
     assert caps["targets"][1]["max_session_s"] == 8880
+    assert caps["targets"][0] == {"device": "desktop", "ui_kinds": ["web"], "note": "x"}  # 带不认识的键的条目照样取到
     assert caps["deterministic_steps"][0]["targets"][2]["requires"] == ["foo"]  # 原样保留
     assert compose._CAPABILITIES_CACHE != {}
 
@@ -1151,7 +1157,8 @@ def test_query_capabilities_wrong_engine_names_the_misconfiguration(monkeypatch,
         compose.query_capabilities("novaact", cli_version=_CLI)
     assert not isinstance(ei.value, compose.WorkerProtocolMismatchError)
     assert ei.value.reported_protocol_version == compose.WORKER_PROTOCOL_VERSION
-    assert "targets" not in str(ei.value) and "min_grace_s" not in str(ei.value)
+    assert "novaact" in str(ei.value)  # 点名要问的是哪个引擎
+    assert "targets" not in str(ei.value) and "min_grace_s" not in str(ei.value)  # 只这一句，同一份自述里别的不合项不列出
     assert compose._CAPABILITIES_CACHE == {}
 
 

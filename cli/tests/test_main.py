@@ -2567,7 +2567,8 @@ def test_plan_degrades_when_worker_missing(tmp_path, monkeypatch, capsys):
 
 
 def test_run_and_submit_exit_2_before_spawn_when_user_steps_fail(tmp_path, monkeypatch, capsys):
-    """run / submit：运行前先问一次能力自述，worker 非零退出 → 起任何 job 之前以退出码 2 结束（不进 job 级 error）。
+    """run / submit：运行前先问一次能力自述，worker 非零退出 → 起任何 job 之前以退出码 2 结束（不进 job 级 error）；list-deterministic
+    同样以退出码 2 结束、转述 compose 给的那一句（含 worker 的报错）并接上两种成因。
 
     **文案中性**：该入口现在会加载使用方 steps，非零退出既可能是那些文件加载失败、也可能是这个引擎的 worker 不认能力自述这个入口——
     两种成因都得点到，别把用户往单一方向带；成因只陈述事实，不要求把两边装成同一个发行版本（ADR 0037 决策 7 总则 2）。"""
@@ -2576,8 +2577,11 @@ def test_run_and_submit_exit_2_before_spawn_when_user_steps_fail(tmp_path, monke
     steps = _steps_dir_with_file(tmp_path)
     monkeypatch.setattr(compose, "resolve_worker_cmd", _fake_worker_cmd)
 
+    # worker 的退出码取 3，与命令行工具自己的退出码 2 分开：说明里转述的是 worker 的退出码，命令自己以 2 结束
+    failure = compose.WorkerSelfDescribeError("novaact", 3, "demo.py：SyntaxError", "能力自述")
+
     def boom(engine, *, cli_version, steps_dir=None, timeout_s=60.0):
-        raise compose.WorkerSelfDescribeError(engine, 2, "demo.py：SyntaxError", "能力自述")
+        raise failure
 
     monkeypatch.setattr(compose, "query_capabilities", boom)
     spawned = {"n": 0}
@@ -2585,10 +2589,13 @@ def test_run_and_submit_exit_2_before_spawn_when_user_steps_fail(tmp_path, monke
     assert m.main(["run", str(feat), "--no-report", "--steps-dir", str(steps)]) == 2
     assert spawned["n"] == 0
     assert m.main(["submit", str(feat), "--report-dir", str(tmp_path / "r"), "--steps-dir", str(steps)]) == 2
+    assert m.main(["list-deterministic", "--steps-dir", str(steps)]) == 2
     err = capsys.readouterr().err
     assert "demo.py：SyntaxError" in err  # 原样转述 worker 诊断
     assert err.count("引擎 novaact 的 worker 自述失败，拒绝运行：") == 2
-    assert err.count("steps/ 目录里的文件加载失败，或这个 worker 不认能力自述这个入口") == 2
+    assert err.count(str(failure)) == 3  # 三条命令都原样转述 compose 给的那一句
+    assert err.count("以 worker 自己的报错为准") == 3
+    assert err.count("steps/ 目录里的文件加载失败，或这个 worker 不认能力自述这个入口") == 3
     assert "版本不一致" not in err and "同版本" not in err
     assert not (tmp_path / "r").exists() or not any((tmp_path / "r").iterdir())  # 没落任何 run 记录
 
@@ -2635,10 +2642,14 @@ def test_protocol_mismatch_sentence_is_output_as_is_by_every_local_entry(tmp_pat
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("协议版本不同时不应起后台推进进程"))
     feat, reports = _write_feature(tmp_path), tmp_path / "reports"
     for argv in (["run", str(feat), "--report-dir", str(reports)], ["submit", str(feat), "--report-dir", str(reports)],
-                 ["plan", str(feat)], ["list-deterministic"]):
+                 ["plan", str(feat)], ["list-deterministic"],
+                 ["run", str(feat), "--report-dir", str(reports), "--json"], ["plan", str(feat), "--json"], ["list-deterministic", "--json"]):
         assert m.main(argv) == 2, argv
-        err = capsys.readouterr().err  # run / submit 之前另有 plan 的进度行
+        captured = capsys.readouterr()
+        err = captured.err  # run / submit 之前另有 plan 的进度行
         assert err.splitlines()[-1] == str(failure) and err.count(str(failure)) == 1 and "自述失败" not in err, argv
+        if "--json" in argv:
+            assert captured.out == "", argv  # 机读输出为空：失败只经 stderr 说明
     assert str(failure).endswith("没有用它执行。数据版本相同的两方才能一起使用。")
     assert not reports.exists() or not any(reports.iterdir())
 

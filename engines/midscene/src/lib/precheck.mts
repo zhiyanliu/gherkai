@@ -24,6 +24,13 @@
 //   判断：解析时经 reviver 的第三个参数取得每个数的源文本（Node 22 起提供；不提供它的运行时上 bin.mts 在任何入口之前拒绝启动），
 //   整数的值取字面量的精确值（BigInt）。Nova 一侧的解析只把整数字面量解成 int，按类型判断即同一口径。「数」（timeoutS、
 //   acquireTimeoutS）按解析得到的双精度浮点取值，与 Nova 一侧相同。
+// - 数值的范围与事件核对同一条（ADR 0024「事件的读法」条核对清单第 1 项）：形态核对里按整数或数核的键（step 的 index、timeoutS、
+//   acquireTimeoutS）过了各自的类型与取值核对之后，绝对值超过 2 的 53 次方即不合约定。整数字面量取精确值：解析得到的数从 2 的 53 次方
+//   起已经失真（9007199254740993 读成 9007199254740992），只看它会放行 Nova 一侧拒绝的行；别的写法取解析得到的双精度值
+//   （9007199254740993.0 读成 2 的 53 次方，通过），与 Nova 一侧按解析得到的值核相同。assertionVotes 的取值本来就限在 1 到 5；
+//   schemaVersion 超过这个范围时与本 worker 的值不等，照「版本不同」那一句。
+// - 匹配查询的输入（--match-steps 的 stdin）与 job 行共用解码这一步（decodeText），解析见 deterministic.mts 的 matchQuery：不是
+//   UTF-8 文本、不是标准 JSON 的输入在两个 worker 上同样整批拒绝。
 import { WORKER_PROTOCOL_VERSION, type Job } from "./job-source.mjs";
 
 export interface TargetEntry { device: string; ui_kinds: string[]; max_session_s?: number }
@@ -42,6 +49,7 @@ const DEVICES: ReadonlyArray<string> = ["android", "ios"];  // 设备目标的 d
 const APP_KEYS = ["alias", "bucket", "key", "sha256", "appId"] as const;  // 应用条目的五项，都必有且非空（ADR 0048 决策 3）
 const DEVICE_FARM = "aws-device-farm";  // 设备请求的服务商判别值（ADR 0048 决策 3）
 const MAX_ASSERTION_VOTES = 5n;  // AI 断言投票次数取 1 到 5（ADR 0024 输入节、ADR 0014）
+const MAX_MAGNITUDE = 2n ** 53n;  // 数值的绝对值上限（见模块头），与 core 的 wire 核事件的同值
 const INTEGER_LITERAL = /^-?(?:0|[1-9][0-9]*)$/;  // 不带小数点与指数的 JSON 数字字面量
 const LONE_SURROGATE = /\p{Cs}/u;  // u 模式按码点匹配，成对的代理码元合成一个码点、不命中，命中的只有孤立的
 
@@ -149,6 +157,17 @@ function stringEnd(text: string, start: number): number {
   return text.length;
 }
 
+/** 原始字节按 UTF-8 严格解码（见模块头）；读不成文本时返回 null。job 行与匹配查询的输入共用这一步。 */
+export function decodeText(raw: Uint8Array): string | null {
+  try {
+    return UTF8.decode(raw);
+  } catch (e) {
+    // 读不成文本的两种（见模块头）：不是 UTF-8 的字节（fatal 模式的解码器抛 TypeError），解出的字符数超过字符串长度上限
+    if (!(e instanceof TypeError) && (e as { code?: unknown }).code !== "ERR_STRING_TOO_LONG") throw e;
+    return null;
+  }
+}
+
 /** 已过文本预检的 job 行 → JSON 值与数的源文本；不是标准 JSON 时返回 null。只接 SyntaxError：解析与 reviver 的递归超过调用栈
  *  （RangeError）在文本预检之后碰不到。 */
 function parse(text: string): Parsed | null {
@@ -199,14 +218,8 @@ function readableScopeId(value: unknown): string {
  *  次序：解码 → 文本预检 → 读成 JSON 对象 → 协议版本 → 形态 → 目标与预算（precheckTarget）。解析之前的拒绝读不出 scope.id，
  *  scopeId 记 unknown。 */
 export function precheckJob(line: Uint8Array, targets: ReadonlyArray<TargetEntry>): Job | Refusal {
-  let text: string;
-  try {
-    text = UTF8.decode(line);
-  } catch (e) {
-    // 读不成文本的两种（见模块头）：不是 UTF-8 的字节（fatal 模式的解码器抛 TypeError），解出的字符数超过字符串长度上限
-    if (!(e instanceof TypeError) && (e as { code?: unknown }).code !== "ERR_STRING_TOO_LONG") throw e;
-    return new Refusal(unreadableMessage("不是 JSON 对象"), "unknown");
-  }
+  const text = decodeText(line);
+  if (text === null) return new Refusal(unreadableMessage("不是 JSON 对象"), "unknown");
   const tooBig = precheckText(text);
   if (tooBig !== null) return new Refusal(tooBig, "unknown");
   const parsed = parse(text);
@@ -282,6 +295,14 @@ function identifier(v: unknown, path: string): string {
   return s;
 }
 
+/** 过了类型与取值核对的数值键：绝对值超过 2 的 53 次方即不合约定（见模块头），点名这个键。整数字面量取精确值，别的写法取解析得到的
+ *  双精度值。 */
+function withinRange(p: Parsed, holder: Obj, key: string, path: string): void {
+  const exact = integerAt(p, holder, key);
+  const beyond = exact !== null ? (exact < 0n ? -exact : exact) > MAX_MAGNITUDE : Math.abs(holder[key] as number) > Number(MAX_MAGNITUDE);
+  if (beyond) throw new Violation(`${lead(path)}超过 2 的 53 次方`);
+}
+
 /** 有限的正数，按解析得到的双精度浮点取值（超出双精度范围的字面量解析成无穷，不算有限）。 */
 function isPositiveNumber(v: unknown): boolean {
   return typeof v === "number" && Number.isFinite(v) && v > 0;
@@ -310,7 +331,10 @@ function checkShape(p: Parsed, job: Obj): void {
     if (n === null || n < 1n || n > MAX_ASSERTION_VOTES) throw new Violation(`${lead("assertionVotes")}不是 1 到 ${MAX_ASSERTION_VOTES} 的整数`);
   }
   const timeoutS = required(job, "timeoutS", "timeoutS");  // 协议允许 null，core 不再产出空值（ADR 0054 决策十）
-  if (timeoutS !== null && !isPositiveNumber(timeoutS)) throw new Violation(`${lead("timeoutS")}不是正数或 null`);
+  if (timeoutS !== null) {
+    if (!isPositiveNumber(timeoutS)) throw new Violation(`${lead("timeoutS")}不是正数或 null`);
+    withinRange(p, job, "timeoutS", "timeoutS");
+  }
   const target = object(required(job, "target", "target"), "target");  // 桌面也写 desktop/web，缺键不当作桌面
   const device = string(required(target, "device", "target.device"), "target.device");
   const uiKind = string(required(target, "uiKind", "target.uiKind"), "target.uiKind");
@@ -334,6 +358,7 @@ function checkShape(p: Parsed, job: Obj): void {
   if (!isPositiveNumber(required(request, "acquireTimeoutS", "deviceRequest.acquireTimeoutS"))) {
     throw new Violation(`${lead("deviceRequest.acquireTimeoutS")}不是正数`);
   }
+  withinRange(p, request, "acquireTimeoutS", "deviceRequest.acquireTimeoutS");
   // 设备选择两键恰有其一；缺省（键不在或为 null）即没有这一键（ADR 0048 决策 3）
   const arn = own(request, "deviceArn") ?? null;
   const osVersion = own(request, "osVersion") ?? null;
@@ -353,8 +378,9 @@ function checkScenario(p: Parsed, value: unknown, path: string): void {
 function checkStep(p: Parsed, value: unknown, path: string): void {
   const step = object(value, path);
   required(step, "index", `${path}.index`);
-  const index = integerAt(p, step, "index");  // 事件的 stepIndex 照它回写，事件核对要求非负整数
+  const index = integerAt(p, step, "index");  // 事件的 stepIndex 照它回写，事件核对要求不超过 2 的 53 次方的非负整数
   if (index === null || index < 0n) throw new Violation(`${path}.index 不是非负整数`);
+  withinRange(p, step, "index", `${path}.index`);
   string(required(step, "keyword", `${path}.keyword`), `${path}.keyword`);
   string(required(step, "text", `${path}.text`), `${path}.text`);
   const raw = own(step, "argument");  // 可省键：缺省即没有多行参数（形态见 ADR 0025）

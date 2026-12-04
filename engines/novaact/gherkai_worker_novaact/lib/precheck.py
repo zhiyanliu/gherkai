@@ -23,6 +23,13 @@ message}`、不发 scope_started、零会话费用退出（ADR 0051 决策 4 的
 - 「整数」指不带小数点与指数的 JSON 数字字面量。本侧的 JSON 解析只把这种字面量解成 int（`2.0`、`2e0` 解成 float，`true` 解成
   bool），所以按解析得到的类型判断即合这个口径；Midscene 一侧解析之后分不出这几种写法，按原始行里的字面量判断。「数」（`timeoutS`、
   `acquireTimeoutS`）按双精度浮点取值，与 JavaScript 一侧解析得到的值相同。
+- 数值的范围与事件核对同一条（ADR 0024「事件的读法」条核对清单第 1 项）：形态核对里按整数或数核的键（step 的 `index`、`timeoutS`、
+  `acquireTimeoutS`）过了各自的类型与取值核对之后，绝对值超过 2 的 53 次方即不合约定。按解析得到的值核：整数字面量解成精确的 int，
+  别的写法解成双精度浮点（`9007199254740993.0` 解成 2 的 53 次方，通过），与 core 读事件时相同；Midscene 一侧解析之后整数字面量已经
+  失真，取字面量的精确值，结论与这里相同。`assertionVotes` 的取值本来就限在 1 到 5；`schemaVersion` 超过这个范围时与本 worker 的值
+  不等，照「版本不同」那一句。
+- 匹配查询的输入（`--match-steps` 的 stdin）与 job 行共用解码与解析这两步（`decode_text`、`parse_json`）：不是 UTF-8 文本、不是标准
+  JSON 的输入在两个 worker 上同样整批拒绝。
 """
 from __future__ import annotations
 
@@ -62,6 +69,7 @@ _DEVICES = ("android", "ios")  # 设备目标的 device 取值（ADR 0048 决策
 _APP_KEYS = ("alias", "bucket", "key", "sha256", "appId")  # 应用条目的五项，都必有且非空（ADR 0048 决策 3）
 _DEVICE_FARM = "aws-device-farm"  # 设备请求的服务商判别值（ADR 0048 决策 3）
 _MAX_ASSERTION_VOTES = 5  # AI 断言投票次数取 1 到 5（ADR 0024 输入节、ADR 0014）
+_MAX_MAGNITUDE = 2 ** 53  # 数值的绝对值上限（见模块头），与 core 的 wire 核事件的同值
 
 
 @dataclass(frozen=True)
@@ -100,14 +108,14 @@ def _num(v) -> str:
 
 
 class _NotJson(ValueError):
-    """job 行的文本不是标准 JSON：解析器另外接受的三个非 JSON 字面量。"""
+    """文本不是标准 JSON：解析器另外接受的三个非 JSON 字面量。"""
 
 
 def _reject_constant(name: str):
     raise _NotJson(name)
 
 
-_UNREADABLE = object()  # 解不出 JSON 的 job 行：不是任何 JSON 值，按「不是 JSON 对象」拒绝
+NOT_JSON = object()  # 解不出 JSON 的文本：不是任何 JSON 值（job 行按「不是 JSON 对象」拒绝，匹配查询的输入整批拒绝）
 
 
 def _unreadable_message(why: str) -> str:
@@ -134,14 +142,25 @@ def _precheck_text(text: str) -> str | None:
     return None
 
 
-def _parse(text: str):
-    """已过文本预检的 job 行 → JSON 值；不是标准 JSON 时返回 _UNREADABLE。
+def decode_text(raw: bytes) -> str | None:
+    """原始字节按 UTF-8 严格解码（见模块头）；不是 UTF-8 文本时返回 None。job 行与匹配查询的输入共用这一步。"""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
-    ValueError 是语法错误与非 JSON 字面量。解释器的嵌套层数上限（RecursionError）与整数位数上限在文本预检之后碰不到，不在这里接。"""
+
+def parse_json(text: str):
+    """按标准 JSON 解析 → JSON 值；不是标准 JSON（含 `NaN`、`Infinity`、`-Infinity` 出现在任何位置）时返回 NOT_JSON。job 行与匹配查询的
+    输入共用这一步。
+
+    ValueError 是语法错误、非 JSON 字面量与超过解释器整数位数上限的整数。解释器的嵌套层数上限（RecursionError）不在这里接。job 行先过
+    文本预检，这两个上限都碰不到；匹配查询的输入不过文本预检，整数位数超过上限时这里返回 NOT_JSON，嵌套超过上限时 RecursionError
+    照样抛出。"""
     try:
         return json.loads(text, parse_constant=_reject_constant)
     except ValueError:
-        return _UNREADABLE
+        return NOT_JSON
 
 
 def _encodable(s: str) -> bool:
@@ -164,14 +183,13 @@ def precheck_job(line: bytes, targets) -> dict | Refusal:
 
     次序：解码 → 文本预检 → 读成 JSON 对象 → 协议版本 → 形态 → 目标与预算（precheck_target）。解析之前的拒绝读不出 scope.id，
     scopeId 记 unknown。"""
-    try:
-        text = line.decode("utf-8")
-    except UnicodeDecodeError:
+    text = decode_text(line)
+    if text is None:
         return Refusal(_unreadable_message("不是 JSON 对象"), "unknown")
     too_big = _precheck_text(text)
     if too_big is not None:
         return Refusal(too_big, "unknown")
-    job = _parse(text)
+    job = parse_json(text)
     scope_id = _readable_scope_id(job)
     if not isinstance(job, dict):
         return Refusal(_unreadable_message("不是 JSON 对象"), scope_id)
@@ -246,6 +264,12 @@ def _integer(v) -> int | None:
     return v if type(v) is int else None
 
 
+def _within_range(v, path: str) -> None:
+    """过了类型与取值核对的数值键：绝对值超过 2 的 53 次方即不合约定（见模块头），点名这个键。"""
+    if abs(v) > _MAX_MAGNITUDE:
+        raise _Violation(f"{_lead(path)}超过 2 的 53 次方")
+
+
 def _is_positive_number(v) -> bool:
     """有限的正数，按双精度浮点取值（见模块头）。超出双精度范围的字面量（如 `1e400`）解析成无穷，不算有限，与 JavaScript 一侧相同；
     整数字面量过了文本预检至多 64 个字符，换成浮点不会溢出。"""
@@ -277,8 +301,10 @@ def _check_shape(job: dict) -> None:
         if n is None or not 1 <= n <= _MAX_ASSERTION_VOTES:
             raise _Violation(f"{_lead('assertionVotes')}不是 1 到 {_MAX_ASSERTION_VOTES} 的整数")
     timeout_s = _require(job, "timeoutS", "timeoutS")  # 协议允许 null，core 不再产出空值（ADR 0054 决策十）
-    if timeout_s is not None and not _is_positive_number(timeout_s):
-        raise _Violation(f"{_lead('timeoutS')}不是正数或 null")
+    if timeout_s is not None:
+        if not _is_positive_number(timeout_s):
+            raise _Violation(f"{_lead('timeoutS')}不是正数或 null")
+        _within_range(timeout_s, "timeoutS")
     target = _object(_require(job, "target", "target"), "target")  # 桌面也写 desktop/web，缺键不当作桌面
     device = _string(_require(target, "device", "target.device"), "target.device")
     ui_kind = _string(_require(target, "uiKind", "target.uiKind"), "target.uiKind")
@@ -301,8 +327,10 @@ def _check_shape(job: dict) -> None:
         raise _Violation(f"deviceRequest.provider 不是 {_DEVICE_FARM}")
     _string(_require(request, "billingMethod", "deviceRequest.billingMethod"), "deviceRequest.billingMethod", non_empty=True)
     _string(_require(request, "projectArn", "deviceRequest.projectArn"), "deviceRequest.projectArn", non_empty=True)
-    if not _is_positive_number(_require(request, "acquireTimeoutS", "deviceRequest.acquireTimeoutS")):
+    acquire_timeout_s = _require(request, "acquireTimeoutS", "deviceRequest.acquireTimeoutS")
+    if not _is_positive_number(acquire_timeout_s):
         raise _Violation(f"{_lead('deviceRequest.acquireTimeoutS')}不是正数")
+    _within_range(acquire_timeout_s, "deviceRequest.acquireTimeoutS")
     # 设备选择两键恰有其一；缺省（键不在或为 null）即没有这一键（ADR 0048 决策 3）
     arn, os_version = request.get("deviceArn"), request.get("osVersion")
     if arn is None and os_version is None:
@@ -325,9 +353,10 @@ def _check_scenario(scenario, path: str) -> None:
 
 def _check_step(step, path: str) -> None:
     step = _object(step, path)
-    index = _integer(_require(step, "index", f"{path}.index"))  # 事件的 stepIndex 照它回写，事件核对要求非负整数
+    index = _integer(_require(step, "index", f"{path}.index"))  # 事件的 stepIndex 照它回写，事件核对要求不超过 2 的 53 次方的非负整数
     if index is None or index < 0:
         raise _Violation(f"{path}.index 不是非负整数")
+    _within_range(index, f"{path}.index")
     _string(_require(step, "keyword", f"{path}.keyword"), f"{path}.keyword")
     _string(_require(step, "text", f"{path}.text"), f"{path}.text")
     argument = step.get("argument")  # 可省键：缺省即没有多行参数（形态见 ADR 0025）

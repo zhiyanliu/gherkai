@@ -917,20 +917,22 @@ test("--match-steps: 真入口按 {keyword, text} 回答四态——Then 后只�
   assert.equal(got[4], null);
 });
 
-test("--match-steps: 输入不合契约（裸字符串数组、缺 keyword 键、不是 JSON）时真入口 stderr 只写输入不合形态那一句、非零退出、stdout 不出结果（ADR 0036 决策 4）", async () => {
+test("--match-steps: 输入不合契约（裸字符串数组、缺 keyword 键、不是 JSON、不属 JSON 的字面量、不是 UTF-8 的字节）时真入口以 2 退出、stdout 不出结果，stderr 只有输入不合形态那一句、没有 fatal 行或堆栈（ADR 0036 决策 4）", async () => {
   const { MATCH_INPUT_MISMATCH } = await import("./deterministic.mjs");
-  for (const payload of ['["https://bare.example/"]', '[{"text": "https://bare.example/"}]', "not json"]) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "GHERKAI_STEPS_DIR"));  // stderr 里没有加载 steps 的那一行
+  for (const payload of [Buffer.from('["https://bare.example/"]'), Buffer.from('[{"text": "https://bare.example/"}]'), Buffer.from("not json"),
+    Buffer.from('[{"keyword": "Given", "text": "x", "note": NaN}]'),
+    Buffer.concat([Buffer.from('[{"keyword": "Given", "text": "x'), Buffer.from([0xff]), Buffer.from('"}]')])]) {
     const proc = spawn(process.execPath, [path.join(import.meta.dirname, "..", "bin.mts"), "--match-steps"],
-      { stdio: ["pipe", "pipe", "pipe"] });
+      { stdio: ["pipe", "pipe", "pipe"], env });
     proc.stdin.end(payload);
     const out: Buffer[] = []; const err: Buffer[] = [];
     proc.stdout.on("data", (c) => out.push(c)); proc.stderr.on("data", (c) => err.push(c));
     const code: number = await new Promise((r) => proc.on("close", r));
     const stderr = Buffer.concat(err).toString("utf-8");
-    assert.notEqual(code, 0, `${payload}：应以非零退出，stderr=${stderr}`);
+    assert.equal(code, 2, `${payload}：stderr=${stderr}`);
     assert.equal(Buffer.concat(out).length, 0, `${payload}：stdout 不该有结果`);
-    assert.ok(stderr.includes(MATCH_INPUT_MISMATCH), `${payload}：stderr=${stderr}`);
-    assert.ok(!stderr.includes("worker fatal") && !/\n\s+at /.test(stderr), `${payload}：不该有 fatal 行或堆栈，stderr=${stderr}`);
+    assert.equal(stderr, `worker: ${MATCH_INPUT_MISMATCH}\n`, `${payload}`);
   }
 });
 

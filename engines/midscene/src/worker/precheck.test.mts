@@ -118,9 +118,10 @@ test("job 行解出的字符数超过运行时的字符串长度上限时读不�
   assert.equal(got.scopeId, "unknown");
 });
 
-test("运行时不提供 JSON 解析的源文本时，worker 在任何入口之前以 1 退出并说明需要的 Node.js 版本，不把每个 job 说成协议版本不是整数（真子进程，用 V8 的开关关掉这项功能）", async () => {
+test("运行时不提供 JSON 解析的源文本时，worker 在任何入口之前以 1 退出并说明需要的 Node.js 版本，不把每个 job 说成协议版本不是整数（真子进程，用 V8 的开关关掉这项功能；能力自述、匹配查询与 job 模式三个入口都核）", async () => {
   // 这项功能关掉之后，自检读不出数字的原始写法：拒绝必须发生在入口之前，否则形态完整的 job 会被说成「记下的 worker 协议版本不是整数」
-  for (const [args, stdin] of [[["--capabilities"], null], [[], Buffer.from(JSON.stringify(GOLDEN.desktop) + "\n")]] as const) {
+  for (const [args, stdin] of [[["--capabilities"], null], [["--match-steps"], Buffer.from("[]\n")],
+    [[], Buffer.from(JSON.stringify(GOLDEN.desktop) + "\n")]] as const) {
     const result = await new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
       const proc = spawn(process.execPath, ["--no-harmony-json-parse-with-source", "--import", import.meta.resolve("tsx"), BIN, ...args],
         { env: baseEnv(), stdio: [stdin === null ? "ignore" : "pipe", "pipe", "pipe"] });
@@ -245,10 +246,11 @@ test("主入口在建会话之前自检：真子进程喂墙钟预算超过会�
   assert.ok(String(events[0].message).includes("超过了 Android 网页的会话上限 8880 秒"), String(events[0].message));
 });
 
-test("主入口从 stdin 的原始字节读起：字面量 2.0 与 2e0、异版本且缺 scope、scope.id 含孤立的代理码元（异版本与同版本各一）、同版本但设备目标没有设备请求、顶层 null、不是 UTF-8 的字节、嵌套 33 层、65 个字符的数字，都只得到一条 scope_done{precheck_failed}，scopeId 是能按 UTF-8 编码的非空字符串，说明与夹具逐字相同，退出码 0，不建会话（真子进程）", async () => {
+test("主入口从 stdin 的原始字节读起：字面量 2.0 与 2e0、异版本且缺 scope、scope.id 含孤立的代理码元（异版本与同版本各一）、同版本但设备目标没有设备请求、顶层 null、不是 UTF-8 的字节（含读得出 scope.id 的合法 job 里的一个坏字节，不换成替换字符之后放行）、嵌套 33 层、65 个字符的数字，都只得到一条 scope_done{precheck_failed}，scopeId 是能按 UTF-8 编码的非空字符串，说明与夹具逐字相同，退出码 0，不建会话（真子进程）", async () => {
   for (const name of ["version_decimal_point", "version_exponent", "version_checked_before_missing_scope",
     "version_checked_before_lone_surrogate_scope_id", "scope_id_lone_surrogate",
-    "device_target_without_device_request", "json_null", "not_utf8", "nesting_33_levels_of_arrays", "number_65_chars_integer"]) {
+    "device_target_without_device_request", "json_null", "not_utf8", "not_utf8_in_otherwise_valid_job", "nesting_33_levels_of_arrays",
+    "number_65_chars_integer"]) {
     const c = caseNamed(name);
     const result = await runWorker(Buffer.concat([caseLine(c), Buffer.from("\n")]), baseEnv());
     assert.equal(result.code, 0, `${name}：${result.err.slice(-800)}`);

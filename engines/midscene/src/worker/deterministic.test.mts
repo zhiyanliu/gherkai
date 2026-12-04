@@ -12,6 +12,7 @@ import {
   registerBuiltin,
   match,
   matchBatch,
+  matchQuery,
   MatchInputError,
   MATCH_INPUT_MISMATCH,
   selectHandler,
@@ -127,6 +128,24 @@ test("matchBatch 只接受 {keyword, text} 对象（ADR 0036 决策 4）：任�
     assert.throws(() => matchBatch(items), (e: unknown) =>
       e instanceof MatchInputError && e.message === MATCH_INPUT_MISMATCH,
       JSON.stringify(items));
+  }
+});
+
+test("匹配查询入口的读法：原始字节按 UTF-8 严格解码（与 job 行共用）、按标准 JSON 解析，不是 UTF-8 文本、不是 JSON（NaN、Infinity、-Infinity 出现在任何位置）都整批拒绝，命令行工具写出的输入照常回答，嵌套 2500 层的输入照形态回答或拒绝；用例与 Nova 侧共用跨语言夹具，两个 worker 对同一份输入给同一结论（ADR 0036 决策 4）", () => {
+  const fx = JSON.parse(fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../fixtures/worker-refusals.json"), "utf-8")) as {
+    match_input_cases: Array<{ name: string; input?: string; input_hex?: string; nested_arrays?: number; accepted: boolean }>;
+  };
+  deterministic("打开 (?<url>.+)", () => {}, { description: "x", example: "y" });
+  assert.ok(fx.match_input_cases.length > 0);
+  for (const c of fx.match_input_cases) {
+    const depth = c.nested_arrays ?? 0;
+    const raw = c.input_hex !== undefined ? Buffer.from(c.input_hex, "hex")
+      : Buffer.from(c.input!.replace('"@@nested_arrays@@"', "[".repeat(depth) + "]".repeat(depth)), "utf-8");
+    if (c.accepted) {
+      assert.deepEqual(matchQuery(raw), matchBatch(JSON.parse(raw.toString("utf-8"))), c.name);
+    } else {
+      assert.throws(() => matchQuery(raw), (e: unknown) => e instanceof MatchInputError && e.message === MATCH_INPUT_MISMATCH, c.name);
+    }
   }
 });
 
