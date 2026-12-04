@@ -54,6 +54,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
 from typing import IO
 
@@ -73,6 +74,7 @@ from gherkai_core.model import (
 from gherkai_core.run_status import (
     CommitOutcome,
     RunEnding,
+    check_commit_write,
     check_new_run,
     check_running_write,
     commit_applied,
@@ -83,8 +85,10 @@ from gherkai_core.serialize import (
     JOB_STATE_KEYS,
     RUN_STATE_KEYS,
     UNREADABLE_RECORD_ERRORS,
+    common_run_status,
     definition_from_json,
     definition_schema_version,
+    full_run_state,
     listed_status,
     listing_deadline,
     listing_header,
@@ -112,6 +116,15 @@ def _atomic_write_json(path: Path, obj) -> None:
     对外可读的是数据面 jobs/*.json 与报告产物，不是这两个文件。
     """
     atomic_write_json(path, obj, mode=0o600)
+
+
+class _Rmw(Enum):
+    """一次锁内读改写（`LocalRunStore._locked_rmw`）的结果。"""
+
+    WRITTEN = "written"      # 写成
+    UNCHANGED = "unchanged"  # 条件不成立，没有写
+    ENDED = "ended"          # run 已结束（run 级状态已是终态），没有写
+    ABSENT = "absent"        # 运行态不存在，没有写
 
 
 def _extras(raw: dict) -> dict:
@@ -187,14 +200,14 @@ class LocalRunStore:
             raise DefinitionContractError(f"definition 不是合法的 UTF-8 文本（{e}）") from e
 
     @staticmethod
-    def _read_raw(path: Path) -> dict | None:
-        """读 run_state.json 原文为 dict；文件不存在（含 run 目录不在、同名的不是目录）返回 None。内容损坏照常抛出（写路径
-        不吞错：读不出就不写，不会把损坏的文件当成「没有附加键」覆盖掉）。"""
+    def _read_state_text(path: Path) -> str | None:
+        """读 run_state.json 的文本；文件不存在（含 run 目录不在、同名的不是目录）返回 None，只有这一种读作不存在。内容不是合法的
+        UTF-8 照常抛出（UnicodeDecodeError，属读不出的口径）。调用方按 JSON 解码之后交给公共部分的解析：文件在而内容不是对象（含 JSON
+        的 null）是读不出、不是不存在，与 `list_runs` 同一口径。写路径不吞错：读不出就不写，不会把损坏的文件当成「没有附加键」覆盖掉。"""
         try:
-            text = path.read_text(encoding="utf-8")
+            return path.read_text(encoding="utf-8")
         except (FileNotFoundError, NotADirectoryError):
             return None
-        return json.loads(text)
 
     @staticmethod
     def _write_state(path: Path, state: RunState, extras: dict, job_extras: dict[str, dict] | None = None) -> None:
@@ -228,32 +241,40 @@ class LocalRunStore:
 
     # ---- 写入口：建 run 经暂存目录与改名，之后的各写入口在文件锁内读改写 ----
 
-    def _locked_rmw(self, run_id: str, mutate) -> bool | None:
-        """在 run_state.json 上做跨进程原子读改写：持文件锁 → 读原文 → mutate(state) → (新 state | None) → 写回。
+    def _locked_rmw(self, run_id: str, mutate) -> _Rmw:
+        """在 run_state.json 上做跨进程原子读改写：持文件锁 → 读原文 → 判断 run 是否已结束 → mutate(state) → (新 state | None) → 写回。
 
-        返回 True 表示写成；False 表示 mutate 返回 None（条件不成立），不写；None 表示运行态不存在（含标识不合名字规则、打开锁文件时
-        run 目录已不在），不写。条件写入口把后两种都当作写不成，update_job_state 与 commit_job_states 把 None 翻成 FileNotFoundError。
-        写回时带上读到的附加键：顶层的与各 job 条目一级的（按 scope_id），所以每个写入口都不丢别的写方写下、本版本不认识的键。锁文件在
-        这里第一次用到时建出（建 run 不取这把锁）；run 目录在而运行态不在时（这个目录不是 run）锁文件同样建出，运行态不写。"""
+        run 是否已结束只看公共部分读出的 run 级状态（`serialize.common_run_status`，各写入口共用这一处判断，ADR 0054 决策六末条）：已是
+        终态即返回 `ENDED`、不解析其余部分、不调 mutate、文件原样不动；公共部分读不出抛它的 `CommonPartUnreadable`。未结束的才按本格式
+        完整解析（与 `load_run_state` 同一处），解析不了照常抛出，交给 mutate 的运行态因而总是未结束的。
+
+        返回 `WRITTEN` 表示写成；`UNCHANGED` 表示 mutate 返回 None（条件不成立），不写；`ABSENT` 表示运行态不存在（含标识不合名字规则、
+        打开锁文件时 run 目录已不在），不写。各写入口按自己的返回值翻译这几种结果，update_job_state 与 commit_job_states 把 `ABSENT`
+        翻成 FileNotFoundError。写回时带上读到的附加键：顶层的与各 job 条目一级的（按 scope_id），所以每个写入口都不丢别的写方写下、本
+        版本不认识的键。锁文件在这里第一次用到时建出（建 run 不取这把锁）；run 目录在而运行态不在时（这个目录不是 run）锁文件同样建出，
+        运行态不写。"""
         import fcntl
 
         path = self._state_path(run_id)
         if path is None:
-            return None
+            return _Rmw.ABSENT
         lf = self._open_lock_file(path.parent)
         if lf is None:
-            return None  # 直接打开、不先查：查与开之间 run 目录可能被删去
+            return _Rmw.ABSENT  # 直接打开、不先查：查与开之间 run 目录可能被删去
         with lf:
             fcntl.flock(lf, fcntl.LOCK_EX)
             try:
-                raw = self._read_raw(path)
-                if raw is None:
-                    return None
+                text = self._read_state_text(path)
+                if text is None:
+                    return _Rmw.ABSENT
+                raw = json.loads(text)
+                if common_run_status(raw, cloud=False) in TERMINAL_STATUSES:
+                    return _Rmw.ENDED
                 new_state = mutate(run_state_from_dict(raw))
                 if new_state is None:
-                    return False
+                    return _Rmw.UNCHANGED
                 self._write_state(path, new_state, _extras(raw), _job_extras(raw))
-                return True
+                return _Rmw.WRITTEN
             finally:
                 fcntl.flock(lf, fcntl.LOCK_UN)
 
@@ -287,29 +308,25 @@ class LocalRunStore:
         `_locked_rmw`）。run_state.json 不存在则报错（须先 create_run）；
         写入的不是 running、带点名的标识或带 job 级说明，即抛 ValueError（`run_status.check_running_write`），文件不被改动。
 
-        锁内读到 run 已结束、这个 job 不在 Map 里或已是终态时都不写：run 到终态之后不再接受任何写（ADR 0054 决策五），不臆造 job，
-        终态只写一次（ADR 0031 决定一·补）。写成时 run 状态按锁内读到的整份运行态经取法算出（ADR 0031 决定三），与 job 在同一次读改写里
-        写下（ADR 0034 机制三「run 级状态只进不退」条③）。读改写在文件锁内，与别的写入口互斥：已落下的终态不会被一次读在终态之前的写
-        改回 running（ADR 0054 决策五）。
+        锁内读到 run 已结束（`_locked_rmw` 按 run 级状态判断）、这个 job 不在 Map 里或已是终态时都不写：run 到终态之后不再接受任何写
+        （ADR 0054 决策五），不臆造 job，终态只写一次（ADR 0031 决定一·补）。写成时 run 状态按锁内读到的整份运行态经取法算出（ADR 0031
+        决定三），与 job 在同一次读改写里写下（ADR 0034 机制三「run 级状态只进不退」条③）。读改写在文件锁内，与别的写入口互斥：已落下的
+        终态不会被一次读在终态之前的写改回 running（ADR 0054 决策五）。
         返回 run 在这次写时是否仍未结束：判据取锁内读到的 run 状态，与写在同一次读改写里（ADR 0054 决策五）；job 不在 Map 里或已是终态
         而没有写时同样按它给出。"""
         check_running_write(job_state)
-        open_at_write: list[bool] = []
 
         def mutate(state: RunState) -> RunState | None:
-            still_open = state.status not in TERMINAL_STATUSES
-            open_at_write.append(still_open)
-            if not still_open:
-                return None  # run 已结束：不再接受写
             current = state.jobs.get(job_state.scope_id)
             if current is None or current.status in TERMINAL_STATUSES:
                 return None  # 不在运行态里的 job 不臆造；已结束的 job 不被执行中的写改写
             jobs = {**state.jobs, job_state.scope_id: job_state}  # Map 定位：各 scope 互不干扰
             # run 状态按取法写下；其余字段原样保留（含 run 级 message 与认领计数）
             return replace(state, status=run_status_of(js.status for js in jobs.values()), jobs=jobs)
-        if self._locked_rmw(run_id, mutate) is None:
+        outcome = self._locked_rmw(run_id, mutate)
+        if outcome is _Rmw.ABSENT:
             raise FileNotFoundError(f"update_job_state：run_state 不存在（须先 create_run）：{run_id}")
-        return open_at_write[0]
+        return outcome is not _Rmw.ENDED
 
     def load_run_meta(self, run_id: str) -> RunMeta | None:
         """读回 definition（RunMeta）；不存在（含标识不合名字规则、打开时 run 目录已不在）返回 None。记录格式版本不是本读端的抛
@@ -329,23 +346,25 @@ class LocalRunStore:
         return DefinitionHeader(version, writer, listing_deadline((version, writer), d.get("deadline_at")))
 
     def load_run_state(self, run_id: str) -> RunState | None:
-        """读回运行态（RunState）；不存在（含标识不合名字规则）返回 None。"""
+        """读回运行态（RunState），先过公共部分的解析、再完整解析（语义见 RunStore port，判据在 `serialize.full_run_state`）；文件不存在
+        （含标识不合名字规则）返回 None，文件在而内容不是对象（含 JSON 的 null）是读不出、照常抛出。"""
         path = self._state_path(run_id)
-        raw = None if path is None else self._read_raw(path)
-        return None if raw is None else run_state_from_dict(raw)
+        text = None if path is None else self._read_state_text(path)
+        return None if text is None else full_run_state(json.loads(text), cloud=False, parse=run_state_from_dict)
 
     def load_run_state_unless_finished(self, run_id: str) -> RunStateRead | None:
         """读一次 run_state.json，先按公共部分判断是否已结束（语义见 RunStore port，判据在 `serialize.run_state_read`，完整解析与
-        `load_run_state` 同一处）。不存在（含标识不合名字规则）返回 None；编码不对、JSON 损坏是公共部分读不出，以结果表示；读取本身的
+        `load_run_state` 同一处）。文件不存在（含标识不合名字规则）返回 None；编码不对、JSON 损坏是公共部分读不出，以结果表示；读取本身的
         失败（OSError）照常抛出。"""
         path = self._state_path(run_id)
         if path is None:
             return None
         try:
-            raw = self._read_raw(path)
+            text = self._read_state_text(path)
+            raw = None if text is None else json.loads(text)
         except UNREADABLE_RECORD_ERRORS as e:  # 编码不对、JSON 损坏：与 load_run_state 对同一份文件抛出的是同一个异常
             return RunStateRead(status=None, error=e)
-        return None if raw is None else run_state_read(raw, cloud=False, parse=run_state_from_dict)
+        return None if text is None else run_state_read(raw, cloud=False, parse=run_state_from_dict)
 
     def list_runs(self, statuses: Sequence[Status], *, limit: int | None) -> list[RunListing]:
         """列举（语义见 RunStore port；本机做法见 ADR 0041 决策七「本机实现」）：列报告落点下的子目录（目录名即 run_id），逐个读
@@ -432,10 +451,9 @@ class LocalRunStore:
         """CAS：仅当 jobs[scope_id] 当前 PENDING 且 run 未收尾才置 RUNNING（机制四）；随写 claimed_at（timeout 起算点）。
 
         同一次锁内写回把 run 级置为 RUNNING 并把认领计数加一（ADR 0034 机制三「run 级状态只进不退」条①）：
-        run 已收尾后不再接受新认领，条件不成立（job 不存在、已非 pending、run 已收尾）一律返回 False、不写。HWM 不变。"""
+        run 已收尾后不再接受新认领（`_locked_rmw` 按 run 级状态判断），条件不成立（job 不存在、已非 pending、run 已收尾）一律返回
+        False、不写。HWM 不变。"""
         def mutate(state: RunState):
-            if state.status not in (Status.PENDING, Status.RUNNING):
-                return None  # run 已收尾：不再接受新认领
             js = state.jobs.get(scope_id)
             if js is None or js.status != Status.PENDING:
                 return None  # 不存在 / 已非 pending（已被别人认领或已运行）→ 不改
@@ -443,12 +461,12 @@ class LocalRunStore:
             jobs[scope_id] = replace(js, status=Status.RUNNING, claimed_at=claimed_at)  # 会话与 job 级说明原样保留
             # 其余字段原样保留（含 run 级 message），与 DDB 只 SET jobs.#sid、顶层 status 与认领计数对拍
             return replace(state, status=Status.RUNNING, jobs=jobs, claim_count=state.claim_count + 1)
-        return self._locked_rmw(run_id, mutate) is True
+        return self._locked_rmw(run_id, mutate) is _Rmw.WRITTEN
 
     def project_state(self, run_id: str, state: RunState) -> bool:
         """投影写（语义见 RunStore port）：在文件锁内一次读改写。传入 HWM 小于库中 HWM（机制三①，挡 stale 覆盖）或库中 run 已结束时
-        不写；否则只写 HWM、各 job 态，以及按下段规则写 run 状态，传入的 run 级 status、started_at、ended_at、message、认领计数不用，
-        库中值原样保留（与 DDB 只 SET HWM、job 属性与 run 状态对拍）。
+        （`_locked_rmw` 按 run 级状态判断）不写；否则只写 HWM、各 job 态，以及按下段规则写 run 状态，传入的 run 级 status、started_at、
+        ended_at、message、认领计数不用，库中值原样保留（与 DDB 只 SET HWM、job 属性与 run 状态对拍）。
 
         **job 态不越过 running**：投影里已有结果的 job 按 running 写，它的终态只由终态写记下（ADR 0034 机制三「② 的 job 级半边落地
         形态」段）。各 job 态与库中现态按生命周期序逐 job 单调合并（机制三②的 job 级半边）：task_exited 走独立键空间、不带数值 seq，
@@ -467,8 +485,6 @@ class LocalRunStore:
             new_hwm = state.high_water_mark or 0
             if new_hwm < cur_hwm:
                 return None  # stale：读到的事件比库中记录的少，不写（机制三①）
-            if cur.status in TERMINAL_STATUSES:
-                return None  # run 已结束：运行态不再接受写（ADR 0054 决策五）
             # 逐 job 与库中现态取较推进者，写下的 job 态不越过 running；库中已是终态的不改，同为 running 时取本次投影的值
             # （ADR 0034 机制三「② 的 job 级半边落地形态」段）
             jobs: dict[str, JobState] = dict(cur.jobs)  # 从库中现态出发：投影没带的 job 原样保留
@@ -492,27 +508,30 @@ class LocalRunStore:
             # 只写 HWM、run 状态与 jobs，其余字段（started_at、ended_at、message、认领计数）保留库中值，与 DDB 只 SET 这几项对拍；
             # HWM 为 None 时按 0 落库，同 DDB
             return replace(cur, status=status, jobs=jobs, high_water_mark=new_hwm)
-        return self._locked_rmw(run_id, mutate) is True
+        return self._locked_rmw(run_id, mutate) is _Rmw.WRITTEN
 
     # ---- run 的状态只由 job 的终态算出（ADR 0031 决定三）：两个写入口的作用由 run_status 给出，这里只负责锁与落盘 ----
 
     def commit_job_states(self, run_id: str, job_states: Sequence[JobState], *, ended_at: str) -> CommitOutcome:
-        """带结果的 job 终态写（语义见 RunStore port）：持文件锁读运行态，按 `run_status.commit_applied` 算出这次写的作用与结果，
-        写成时原子写回，run 已结束时不写。判断用的是锁内读到的整份运行态（ADR 0034 机制三②），同一把锁挡住别的写入口插在读与写之间。
-        运行态不存在抛 FileNotFoundError；参数不合要求时 commit_applied 抛 ValueError，文件不被改动。"""
+        """带结果的 job 终态写（语义见 RunStore port）：先核不依赖运行态的参数（`run_status.check_commit_write`），再持文件锁读运行态：
+        run 已结束（`_locked_rmw` 按 run 级状态判断）返回 ALREADY_ENDED、不写；否则按 `run_status.commit_applied` 算出这次写的作用与结果，
+        写成时原子写回。判断用的是锁内读到的整份运行态（ADR 0034 机制三②），同一把锁挡住别的写入口插在读与写之间。运行态不存在抛
+        FileNotFoundError；参数不合要求时抛 ValueError，文件不被改动。"""
         job_states = tuple(job_states)
+        check_commit_write(job_states)
         outcome: list[CommitOutcome] = []
 
         def mutate(state: RunState) -> RunState | None:
             new_state, result = commit_applied(state, job_states, ended_at=ended_at)
             outcome.append(result)
             return new_state
-        if self._locked_rmw(run_id, mutate) is None:
+        written = self._locked_rmw(run_id, mutate)
+        if written is _Rmw.ABSENT:
             raise FileNotFoundError(f"commit_job_states：run_state 不存在（须先 create_run）：{run_id}")
-        return outcome[0]
+        return CommitOutcome.ALREADY_ENDED if written is _Rmw.ENDED else outcome[0]
 
     def end_run(self, run_id: str, ending: RunEnding, *, ended_at: str) -> bool:
         """结束写（语义见 RunStore port）：持文件锁读运行态，按 `run_status.ending_applied` 算出要写下的运行态，成立时原子写回。
-        run 已结束、条件不成立（不结束执行中 job 的来路，即 `ending.ends_running_jobs` 为 False，遇到 running 的 job）、运行态不存在，
-        都返回 False、不写。"""
-        return self._locked_rmw(run_id, lambda state: ending_applied(state, ending, ended_at=ended_at)) is True
+        run 已结束（`_locked_rmw` 按 run 级状态判断，其余部分解析得了解析不了都一样）、条件不成立（不结束执行中 job 的来路，即
+        `ending.ends_running_jobs` 为 False，遇到 running 的 job）、运行态不存在，都返回 False、不写。"""
+        return self._locked_rmw(run_id, lambda state: ending_applied(state, ending, ended_at=ended_at)) is _Rmw.WRITTEN

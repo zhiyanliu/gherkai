@@ -24,14 +24,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal
 
-from gherkai_core.model import TERMINAL_STATUSES, Job, Status
+from gherkai_core.model import Job, Status
 from gherkai_core.serialize import instant_from_iso
 
 from gherkai_runtime import compose, handoff
 from gherkai_runtime import tunnel as _tunnel
 
 if TYPE_CHECKING:
-    from gherkai_core.model import RunState
+    from gherkai_core.model import RunStateRead
     from gherkai_core.ports import RunStore
 
 # 隧道模式恒注入的额外请求头（ADR 0035 决策 4）：ngrok 免费层对浏览器返回 interstitial 警告页（对自动化
@@ -117,20 +117,21 @@ class _PendingRead:
 
     store: RunStore | None
     done: threading.Event = field(default_factory=threading.Event)
-    state: RunState | None = None
+    state_read: RunStateRead | None = None
     error: BaseException | None = None
 
 
 def _start_read(run_id: str, store: RunStore | None, opener: Callable[[], RunStore]) -> _PendingRead:
-    """在一个守护线程里装配存储（`store` 为 None 时）并读一次 run 的状态，立即返回这次读。线程里的异常（含 BaseException）记进这次
-    读、不外抛，不经线程的缺省异常处理写到标准错误；被放弃的读的线程不妨碍进程退出。"""
+    """在一个守护线程里装配存储（`store` 为 None 时）并读一次 run 的状态，立即返回这次读。读法是 `RunStore.load_run_state_unless_finished`：
+    轮询只问 run 是否已结束，只看 run 级状态（ADR 0054 决策六末条）。线程里的异常（含 BaseException）记进这次读、不外抛，不经线程的
+    缺省异常处理写到标准错误；被放弃的读的线程不妨碍进程退出。"""
     pending = _PendingRead(store=store)
 
     def _target() -> None:
         try:
             if pending.store is None:
                 pending.store = opener()
-            pending.state = pending.store.load_run_state(run_id)
+            pending.state_read = pending.store.load_run_state_unless_finished(run_id)
         except BaseException as e:  # noqa: BLE001 —— 交给轮询按种类处理或原样抛出
             pending.error = e
         finally:
@@ -181,14 +182,17 @@ def watch_cloud_run(run_id: str, *, runs_table: str, region: str | None, profile
         store = read.store
         kind: _ReadKind = None
         error: BaseException | None = read.error
+        state_read = read.state_read
         if error is not None:
             if not isinstance(error, Exception):
                 raise error
             kind = "read_error"  # 瞬时的网络、限流与凭证问题都按读失败继续轮询，到点时刻是上限
-        elif read.state is None:
+        elif state_read is None:
             kind = "missing"
-        elif read.state.status in TERMINAL_STATUSES:
-            return WatchEnd(reason="run_ended", status=read.state.status)
+        elif state_read.finished:  # 只看 run 级状态，其余部分解析得了解析不了都一样
+            return WatchEnd(reason="run_ended", status=state_read.status)
+        elif state_read.unreadable:
+            kind, error = "read_error", state_read.error  # 未结束而运行态读不出：与读失败同一处理，继续轮询
         if kind != last_kind:
             if kind == "missing":
                 on_note("读不到这个 run，继续轮询")

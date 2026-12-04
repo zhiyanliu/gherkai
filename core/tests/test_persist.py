@@ -23,6 +23,7 @@ from gherkai_core.model import (
     JobState,
     RunMeta,
     RunState,
+    RunStateRead,
     ScenarioDone,
     ScopeStarted,
     StepDone,
@@ -68,7 +69,8 @@ def _recording(*, commit: CommitOutcome = CommitOutcome.ENDED_RUN, end_run_lands
                run_open_at_job_write: bool = True, claim_lands: bool = True):
     """fake RunStore/ResultStore/ReportStore 共享一个有序 calls log：(store, method, 参数)。
 
-    commit：commit_job_states 的返回值。end_run_lands：end_run 是否写成。recorded：load_run_state 读回的运行态。
+    commit：commit_job_states 的返回值。end_run_lands：end_run 是否写成。recorded：读回的运行态（`load_run_state` 读回它本身，
+    `load_run_state_unless_finished` 按它的 run 级状态读作已结束或未结束而读得出）。
     run_open_at_job_write：update_job_state 报告的「这次写时 run 级是否仍未结束」。claim_lands：try_claim_job 是否写成。
 
     点名与真 store 一致：终态写写成（返回的不是 ALREADY_ENDED）时记下各 job 给出的标识，读回的 recorded 里这些 job 是终态的即带上它；
@@ -101,6 +103,13 @@ def _recording(*, commit: CommitOutcome = CommitOutcome.ENDED_RUN, end_run_lands
             return replace(recorded, jobs={
                 sid: replace(js, result_id=named[sid]) if sid in named and js.status in TERMINAL_STATUSES else js
                 for sid, js in recorded.jobs.items()})
+        def load_run_state_unless_finished(self, run_id):
+            calls.append(("run", "load_run_state_unless_finished", None))
+            if recorded is None:
+                return None
+            if recorded.status in TERMINAL_STATUSES:
+                return RunStateRead(status=recorded.status)
+            return RunStateRead(status=recorded.status, state=recorded)
 
     class FakeResultStore:
         def preflight(self): calls.append(("result", "preflight", None))
@@ -367,9 +376,10 @@ def test_finalize_without_a_usable_stop_source_is_an_internal_error(stopped_by):
 
 
 def test_finalize_end_write_refused_on_a_run_ended_elsewhere_keeps_the_record_and_writes_no_report(tmp_path, lock_holder):
-    """本次执行结束之前别处已把 run 结束（这里是处置的结束写），而本进程直到收尾才碰到它：收尾的结束写被已有的终态挡下，读回之后发出
-    停手信号、抛 RunAlreadyEnded（带读回的运行态）；已有的终态、结束时刻与说明不被覆盖，不生成报告。本次已存下、终态写也写成的那一份
-    明细原样在，别处的结束写保留了它的点名。用真 LocalRunStore，结束写的条件在 adapter 里。"""
+    """本次执行结束之前别处已把 run 结束（这里是处置的结束写），而本进程直到收尾才碰到它：收尾的结束写被已有的终态挡下，判断出已结束
+    之后发出停手信号、为说明读回完整的运行态、抛 RunAlreadyEnded（带读回的运行态，其中有 run 级原因）；已有的终态、结束时刻与说明不被
+    覆盖，不生成报告。本次已存下、终态写也写成的那一份明细原样在，别处的结束写保留了它的点名。用真 LocalRunStore，结束写的条件在
+    adapter 里。"""
     calls, _, _, report = _recording()
     p, run_store, result_store, meta = _local(tmp_path, ("a", "b"), report_store=report, lock_holder=lock_holder)
     p.on_job_complete(_jr("a", Status.PASSED))
@@ -379,9 +389,10 @@ def test_finalize_end_write_refused_on_a_run_ended_elsewhere_keeps_the_record_an
     with pytest.raises(RunAlreadyEnded) as exc:
         p.finalize(_execution(meta, [_jr("a")], stopped_by="interrupt"))
     assert exc.value.run_id == "r"
-    assert (exc.value.recorded.status, exc.value.recorded.message) == (Status.ABORTED, settled.run_message)
+    assert exc.value.status == Status.ABORTED and exc.value.recorded.message == settled.run_message
     assert p.ended_elsewhere() is True
     state = run_store.load_run_state("r")
+    assert exc.value.recorded == state
     assert (state.status, state.ended_at, state.message) == (Status.ABORTED, "t5", settled.run_message)
     assert (state.jobs["a"].status, state.jobs["b"].status) == (Status.PASSED, Status.SKIPPED)
     assert not any(m == "write" for m in _methods(calls))  # 报告不生成
@@ -397,7 +408,7 @@ def test_finalize_end_write_refused_without_a_run_state_is_not_reported_as_ended
     p = RunPersistence("r", run, result, report)
     with pytest.raises(FileNotFoundError):
         p.finalize(_execution(meta, [], stopped_by="fail-fast"))
-    assert _methods(calls) == ["end_run", "load_run_state"]
+    assert _methods(calls) == ["end_run", "load_run_state_unless_finished"]
 
 
 def test_finalize_end_write_refused_while_a_job_is_still_running_is_an_internal_error():
@@ -418,15 +429,95 @@ def test_finalize_end_write_refused_and_the_read_back_failing_raises_the_read_fa
     boom = OSError("读不回运行态")
 
     def failing_read(run_id):
-        calls.append(("run", "load_run_state", None))
+        calls.append(("run", "load_run_state_unless_finished", None))
         raise boom
 
-    run.load_run_state = failing_read
+    run.load_run_state_unless_finished = failing_read
     p = RunPersistence("r", run, result, report)
     with pytest.raises(OSError) as exc:
         p.finalize(_execution(meta, [], stopped_by="fail-fast"))
     assert exc.value is boom and not isinstance(exc.value, RunAlreadyEnded)
-    assert _methods(calls) == ["end_run", "load_run_state"]  # 没有写报告
+    assert _methods(calls) == ["end_run", "load_run_state_unless_finished"]  # 没有写报告
+    assert p.ended_elsewhere() is False and p.ended_run is False
+
+
+def _finish_with_a_damaged_rest(tmp_path) -> bytes:
+    """把本机 run r 的运行态改成 run 级状态已是终态（aborted）、其余部分解析不了（没有 jobs）的记录，返回改后的字节。"""
+    import json
+
+    path = tmp_path / "r" / "run_state.json"
+    d = json.loads(path.read_text(encoding="utf-8"))
+    d["status"] = "aborted"
+    d.pop("jobs")
+    path.write_text(json.dumps(d), encoding="utf-8")
+    return path.read_bytes()
+
+
+def test_finalize_on_a_finished_run_whose_rest_cannot_be_parsed_reports_it_as_ended_elsewhere(tmp_path, lock_holder):
+    """收尾时运行态已是终态而其余部分解析不了（别处先使 run 成为终态、之后记录被改坏）：收尾的结束写按已结束写不成、不改记录，重读按
+    run 级状态读出已结束，发出停手信号、抛 RunAlreadyEnded（带读出的 run 级状态），不按读不出的记录报错；不生成报告，记录字节不变
+    （ADR 0054 决策六末条：run 是否结束只看 run 级状态）。"""
+    calls, _, _, report = _recording()
+    p, _run_store, _rs, meta = _local(tmp_path, ("a", "b"), report_store=report, lock_holder=lock_holder)
+    p.on_job_complete(_jr("a", Status.PASSED))
+    before = _finish_with_a_damaged_rest(tmp_path)
+
+    with pytest.raises(RunAlreadyEnded) as exc:
+        p.finalize(_execution(meta, [_jr("a")], stopped_by="interrupt"))
+    assert (exc.value.recorded, exc.value.status) == (None, Status.ABORTED)
+    assert p.ended_elsewhere() is True and p.ended_run is False
+    assert not any(m == "write" for m in _methods(calls))
+    assert (tmp_path / "r" / "run_state.json").read_bytes() == before
+
+
+def test_still_open_reads_a_finished_run_whose_rest_cannot_be_parsed_as_ended(tmp_path, lock_holder):
+    """重试之前的读遇到 run 级状态已是终态、其余部分解析不了的记录：按已被别处结束处理（返回 False、发出停手信号），不当作读写记录
+    失败抛出；记录字节不变。"""
+    p, _run_store, _rs, _meta_ = _local(tmp_path, lock_holder=lock_holder)
+    before = _finish_with_a_damaged_rest(tmp_path)
+    assert p.still_open() is False and p.ended_elsewhere() is True
+    assert (tmp_path / "r" / "run_state.json").read_bytes() == before
+
+
+def test_still_open_on_an_unfinished_run_whose_state_cannot_be_read_raises_the_parse_error(tmp_path, lock_holder):
+    """run 未结束而运行态读不出（某个 job 的 scope_id 不是字符串，公共部分读不出）：照常按读不出抛出解析的原异常，不当作已结束、不发
+    停手信号。"""
+    import json
+
+    from gherkai_core.serialize import CommonPartUnreadable
+
+    p, _run_store, _rs, _meta_ = _local(tmp_path, lock_holder=lock_holder)
+    path = tmp_path / "r" / "run_state.json"
+    d = json.loads(path.read_text(encoding="utf-8"))
+    d["jobs"][0]["scope_id"] = 3
+    path.write_text(json.dumps(d), encoding="utf-8")
+    with pytest.raises(CommonPartUnreadable):
+        p.still_open()
+    assert p.ended_elsewhere() is False
+
+
+def test_finalize_end_write_refused_then_an_unfinished_run_that_cannot_be_read_raises_the_parse_error(tmp_path, lock_holder):
+    """收尾的结束写没有写成（另一方认领的 b 仍在执行，fail-fast 这条来路不结束执行中的 job），随后的重读读到 run 未结束而运行态读不出
+    （结束写之后记录被改坏，交错用钩子固定在结束写之后）：抛解析的原异常，不说成仍有执行中的 job（RuntimeError），也不说成已被别处
+    结束；停手信号不成立，本进程也没有使 run 成为终态。"""
+    import json
+
+    from gherkai_core.serialize import CommonPartUnreadable
+
+    p, run_store, _rs, meta = _local(tmp_path, ("a", "b"), lock_holder=lock_holder)
+    p.on_job_complete(_jr("a", Status.PASSED))
+    assert run_store.try_claim_job("r", "b", claimed_at="t1") is True
+    path = tmp_path / "r" / "run_state.json"
+    real_end_run = run_store.end_run
+
+    def end_run(run_id, ending, *, ended_at):
+        written = real_end_run(run_id, ending, ended_at=ended_at)
+        path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "jobs": "坏了"}), encoding="utf-8")
+        return written
+
+    run_store.end_run = end_run
+    with pytest.raises(CommonPartUnreadable):
+        p.finalize(_execution(meta, [_jr("a")], stopped_by="fail-fast"))
     assert p.ended_elsewhere() is False and p.ended_run is False
 
 

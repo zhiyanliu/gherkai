@@ -1219,6 +1219,84 @@ def test_run_keeps_the_recorded_end_when_the_run_was_ended_elsewhere(tmp_path, m
     assert not (run_dir / "index.html").exists()
 
 
+def test_run_wrap_up_on_a_run_ended_elsewhere_with_a_damaged_rest_says_it_was_ended_elsewhere(tmp_path, monkeypatch, capsys):
+    """收尾之前这个 run 已被别处记为已结束、记录随后被改坏（run 级状态已是终态，其余部分解析不了）：收尾的结束写按已结束写不成、不改
+    记录，重读按 run 级状态读出已结束（ADR 0054 决策六末条），照「已被别处结束」的出口结束：说明给出读出的状态，不按读写记录失败说明、
+    不打回溯；退出码 1，记录不变，没有报告。"""
+    reports = tmp_path / "reports"
+    damaged: list[bytes] = []
+
+    def fake_schedule(run_meta, engines, sink, opts=None, on_job_complete=None, on_event=None):
+        path = reports / run_meta.run_id / "run_state.json"
+        d = json.loads(path.read_text(encoding="utf-8"))
+        d["status"] = "aborted"
+        d.pop("jobs")
+        path.write_text(json.dumps(d), encoding="utf-8")
+        damaged.append(path.read_bytes())
+        return _execution(run_meta, [], stopped_by="deadline")  # 没有 job 判出结果：收尾要做结束写
+
+    monkeypatch.setattr(m, "schedule", fake_schedule)
+    rc = m.main(["run", str(_two_scope_feature(tmp_path)), "--report-dir", str(reports)])
+    cap = capsys.readouterr()
+    assert rc == 1 and cap.out == ""
+    [run_dir] = [d for d in reports.iterdir() if d.is_dir()]
+    assert (f"run {run_dir.name} 在本次执行结束之前已被记为已结束，本次执行没有覆盖这条记录，也没有生成报告。"
+            "记录里的状态为 aborted。\n") in cap.err
+    assert "Traceback" not in cap.err and "读写本机的运行记录失败" not in cap.err
+    assert (run_dir / "run_state.json").read_bytes() == damaged[0]
+    assert not (run_dir / "index.html").exists()
+
+
+def _end_by_settling(reports: Path, run_id: str) -> None:
+    """别处以处置的结束写结束这个 run（带 run 级说明）。"""
+    from gherkai_core.adapters.run_store.local import LocalRunStore
+
+    assert LocalRunStore(reports).end_run(run_id, _SETTLED, ended_at=_ENDED_AT) is True
+
+
+def _end_by_the_last_commit(reports: Path, run_id: str) -> None:
+    """别处以终态写记下每个 job，run 随最后一个 job 的终态成为终态（没有 run 级说明）。"""
+    from gherkai_core.adapters.run_store.local import LocalRunStore
+
+    store = LocalRunStore(reports)
+    jobs = store.load_run_state(run_id).jobs
+    assert store.commit_job_states(run_id, [JobState(sid, Status.FAILED) for sid in jobs],
+                                   ended_at=_ENDED_AT) is CommitOutcome.ENDED_RUN
+
+
+@pytest.mark.parametrize("end_it", [_end_by_settling, _end_by_the_last_commit], ids=["settled", "committed"])
+def test_run_wrap_up_on_a_well_formed_run_ended_elsewhere_names_the_recorded_status_without_claiming_a_failed_read(
+        end_it, tmp_path, monkeypatch, capsys):
+    """收尾的结束写之前别处结束了这个 run，记录合乎约定：结束写写不成，判断出已结束，照「已被别处结束」的出口结束。说明给出记录里的
+    状态与 run 级原因，不说有什么没有读出来；run 没有 run 级说明时不留空的「原因」。退出码 1，记录不变，没有报告。"""
+    from gherkai_core.adapters.run_store.local import LocalRunStore
+
+    reports = tmp_path / "reports"
+    ended: list[bytes] = []
+
+    def fake_schedule(run_meta, engines, sink, opts=None, on_job_complete=None, on_event=None):
+        end_it(reports, run_meta.run_id)
+        ended.append((reports / run_meta.run_id / "run_state.json").read_bytes())
+        return _execution(run_meta, [], stopped_by="deadline")  # 没有 job 判出结果：收尾要做结束写
+
+    monkeypatch.setattr(m, "schedule", fake_schedule)
+    rc = m.main(["run", str(_two_scope_feature(tmp_path)), "--report-dir", str(reports)])
+    cap = capsys.readouterr()
+    assert rc == 1 and cap.out == ""
+    [run_dir] = [d for d in reports.iterdir() if d.is_dir()]
+    [line] = [ln for ln in cap.err.splitlines() if "已被记为已结束" in ln]
+    recorded = LocalRunStore(reports).load_run_state(run_dir.name)
+    head = (f"run {run_dir.name} 在本次执行结束之前已被记为已结束，本次执行没有覆盖这条记录，也没有生成报告。"
+            f"记录里的状态为 {recorded.status.value}")
+    assert "没有读出来" not in line and "Traceback" not in cap.err
+    if end_it is _end_by_the_last_commit:
+        assert recorded.message is None and line == head + "。"
+    else:
+        assert recorded.message and line == head + f"，原因：{recorded.message}。"
+    assert (run_dir / "run_state.json").read_bytes() == ended[0]
+    assert not (run_dir / "index.html").exists()
+
+
 def test_run_ended_elsewhere_without_a_run_level_reason_names_only_the_recorded_status(tmp_path, monkeypatch, capsys):
     """别处使 run 成为终态的写没有带 run 级说明（另一个写入方以终态写记下余下的 job，run 随最后一个 job 的终态成为终态）：说明里只给
     记录里的状态，不留一个空的「原因」。"""
@@ -1961,7 +2039,9 @@ def test_render_status_terminal_no_hint_and_exitcode(capsys):
 
 
 def test_terminal_status_consumers_use_core_single_source():
-    """终态真源不漂移（ADR 0031 决定一·补末条）：三处消费方全引 `gherkai_core.model.TERMINAL_STATUSES`、不各写白名单。
+    """终态真源不漂移（ADR 0031 决定一·补末条）：消费方全引 `gherkai_core.model.TERMINAL_STATUSES`、不各写白名单。隧道守护进程
+    的轮询不自己判终态，按 core 的读法（`RunStore.load_run_state_unless_finished`）读出的 `RunStateRead.finished` 判断，那里用的
+    同是这一份。
 
     跨 core/cli/gherkai 三栈的结构性护栏（cli 是唯一同时看得见三者的层）——曾有两份逐字副本，
     新增终态漏改哪份、那份就永远判不到终态（`status --wait` 无限轮询 / 隧道守护进程要等到期限加 300 秒才关闭隧道）。
@@ -1972,7 +2052,6 @@ def test_terminal_status_consumers_use_core_single_source():
     from gherkai_runtime import tunnel_host
 
     assert m.TERMINAL_STATUSES is TERMINAL_STATUSES
-    assert tunnel_host.TERMINAL_STATUSES is TERMINAL_STATUSES
     for mod in (m, tunnel_host):
         src = Path(mod.__file__).read_text(encoding="utf-8")
         # 白名单副本的字面特征（正列终态集）——出现即回归
@@ -6509,16 +6588,25 @@ def test_background_advancer_exits_1_with_one_sentence_when_the_record_breaks_wh
         assert "settle-runs " + run_id not in log  # 不给把它记为已结束的命令
 
 
-def test_background_advancer_lets_a_value_error_that_is_not_about_the_record_through(tmp_path, monkeypatch, capsys,
+@pytest.mark.parametrize("record", ["readable", "ended-with-a-damaged-rest"])
+def test_background_advancer_lets_a_value_error_that_is_not_about_the_record_through(record, tmp_path, monkeypatch, capsys,
                                                                                      inline_children):
-    """推进中抛出的值错误，而运行态照样读得出：不是「运行态读不出」，原样抛出（进程以回溯结束），不打那一句。"""
+    """推进中抛出的值错误，而运行态照样读得出，或这时 run 已被别处结束、记录随后被改坏（run 级状态已是终态，其余部分解析不了：不算读不出，
+    ADR 0054 决策六末条）：不是「运行态读不出」，原样抛出（进程以回溯结束），不打那一句。"""
+    reports = tmp_path / "reports"
+
     def advance(advancer, meta, **kw):
+        if record == "ended-with-a-damaged-rest":
+            path = reports / meta.run_id / "run_state.json"
+            d = json.loads(path.read_text(encoding="utf-8"))
+            d["status"] = "aborted"
+            d.pop("jobs")
+            path.write_text(json.dumps(d), encoding="utf-8")
         raise ValueError("not about the record")
 
     monkeypatch.setattr(detached, "advance_local_run", advance)
     _fake_locator(monkeypatch, available=("novaact", "midscene"))
     monkeypatch.setattr(m.compose, "build_engines", lambda **kw: {})
-    reports = tmp_path / "reports"
     assert m.main(["submit", str(_write_feature(tmp_path)), "--report-dir", str(reports)]) == 0
     inline_children.settle()
     child = inline_children.only()

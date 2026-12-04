@@ -188,6 +188,9 @@ class _Store:
     def load_run_state(self, run_id):
         return self._call("load_run_state", run_id)
 
+    def load_run_state_unless_finished(self, run_id):
+        return self._call("load_run_state_unless_finished", run_id)
+
     def project_state(self, run_id, state):
         self.writes.append("project_state")
         self.projections.append(state)
@@ -428,12 +431,12 @@ def test_ending_inserted_after_baseline_read_continues_then_stops(tmp_path, lock
     class _EndedRightAfterRead(LocalRunStore):
         armed = False
 
-        def load_run_state(self, run_id):
-            state = super().load_run_state(run_id)
+        def load_run_state_unless_finished(self, run_id):
+            read = super().load_run_state_unless_finished(run_id)
             if self.armed:
                 self.armed = False
                 assert self.end_run(run_id, RUN_ENDINGS["settle-advancer-exited"], ended_at="other") is True
-            return state
+            return read
 
     meta, log, store = _setup(tmp_path, "a", store=_EndedRightAfterRead(tmp_path, lock_holder=lock_holder))
     launcher, rs = FakeLauncher(), _RecordingResultStore()
@@ -658,12 +661,14 @@ def test_proposed_starts_follow_the_definition_order_not_the_stored_order(any_st
     运行定义里靠前的那个。各推进器按同一次序提议，并发上限才靠认领碰撞守得住。"""
 
     class _Reversed(_Store):
-        def load_run_state(self, run_id):
-            state = super().load_run_state(run_id)
-            return None if state is None else replace(state, jobs=dict(sorted(state.jobs.items(), reverse=True)))
+        def load_run_state_unless_finished(self, run_id):
+            read = super().load_run_state_unless_finished(run_id)
+            if read is None or read.state is None:
+                return read
+            return replace(read, state=replace(read.state, jobs=dict(sorted(read.state.jobs.items(), reverse=True))))
 
     meta, log, store = _setup(tmp_path, "a", "b", "c", store=_Reversed(any_store.inner))
-    assert list(store.load_run_state("run-1").jobs) == ["c", "b", "a"]
+    assert list(store.load_run_state_unless_finished("run-1").state.jobs) == ["c", "b", "a"]
     launcher = FakeLauncher()
 
     tick("run-1", meta, log, store, launcher, max_concurrency=1, clock=Clock(), result_store=_RecordingResultStore())
@@ -772,7 +777,7 @@ def test_a_job_claimed_after_the_read_is_not_committed_this_round(ddb_run_store,
         _done_events(log, "b", base=10)
 
     store.clear()
-    store.after["load_run_state"] = _other_advancer_claims_and_b_finishes
+    store.after["load_run_state_unless_finished"] = _other_advancer_claims_and_b_finishes
     rs, launcher = _RecordingResultStore(), FakeLauncher()
 
     ticked = tick("run-1", meta, log, store, launcher, max_concurrency=1, clock=Clock(at), result_store=rs)
@@ -1477,3 +1482,90 @@ def test_the_truncated_jobs_are_empty_when_the_launcher_records_the_truncation(t
     assert after_exit == (TickOutcome.COMMITTED, ())
     assert [jr.scope_id for jr in rs.saved] == ["a"]
     assert store.load_run_state("run-1").jobs["a"].status == Status.ERROR
+
+
+# ---------- run 是否结束只看 run 级状态：run 级状态已是终态而其余部分解析不了的记录读作已结束（ADR 0054 决策六末条）----------
+
+def _damage_the_rest_of_an_ended_run(inner) -> object:
+    """把 run-1 的运行态改成 run 级状态已是终态（aborted）、其余部分解析不了（没有 jobs）的记录（本机改文件、云端改条目），返回读原始
+    记录的函数。"""
+    import json as _json
+
+    if isinstance(inner, LocalRunStore):
+        path = inner._root / "run-1" / "run_state.json"
+        d = _json.loads(path.read_text(encoding="utf-8"))
+        d["status"] = "aborted"
+        d.pop("jobs")
+        path.write_text(_json.dumps(d), encoding="utf-8")
+        return path.read_bytes
+    key = {"run_id": "run-1", "item_type": "STATE"}
+    item = inner._table.get_item(Key=key, ConsistentRead=True)["Item"]
+    item.pop("jobs")
+    item.update(status="aborted", status_group="aborted")
+    inner._table.put_item(Item=item)
+    return lambda: inner._table.get_item(Key=key, ConsistentRead=True)["Item"]
+
+
+def test_a_round_on_a_run_ended_with_a_damaged_rest_ends_without_reading_events_or_writing(any_store, tmp_path):
+    """每一轮的第一次读按 run 级状态判断是否已结束：已是终态而其余部分解析不了的记录读作已结束，返回 ENDED，不读事件、不发任何写，记录
+    原样不动；不当作读不出的记录抛出。两个 RunStore 一样。"""
+    meta, log, store = _setup(tmp_path, "a", "b", store=any_store)
+    raw = _damage_the_rest_of_an_ended_run(store.inner)
+    before = raw()
+    event_reads: list[None] = []
+    real_records = log.records
+    log.records = lambda: event_reads.append(None) or real_records()
+
+    done = tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(0, 1),
+                result_store=_RecordingResultStore())
+
+    assert done.outcome is TickOutcome.ENDED and done.truncated_running == ()
+    assert event_reads == [] and store.writes == [] and raw() == before
+
+
+def test_an_expiry_end_write_that_finds_a_run_ended_with_a_damaged_rest_returns_ended(any_store, tmp_path):
+    """到期的结束写之前（这一轮读运行态之后）别处结束了这个 run、记录随后被改坏：结束写按已结束写不成、不改记录，重读按 run 级状态读出
+    已结束，返回 ENDED，不当作读不出的记录抛出。交错用钩子固定在结束写之前。两个 RunStore 一样。"""
+    meta, log, store = _setup(tmp_path, "a", deadline_at=_NEAR, store=any_store)
+    damaged: list = []
+
+    def damage() -> None:
+        raw = _damage_the_rest_of_an_ended_run(store.inner)
+        damaged.append((raw, raw()))
+
+    store.before["end_run"] = damage
+
+    done = tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(41),
+                result_store=_RecordingResultStore())
+
+    assert done.outcome is TickOutcome.ENDED
+    assert store.writes == ["project_state", "end_run"]
+    [(raw, before)] = damaged
+    assert raw() == before
+
+
+def _damage_the_jobs_of_an_unfinished_run(inner) -> None:
+    """把 run-1 的运行态里的 jobs 改成不是容器的值，run 级状态照旧未结束：公共部分读不出（本机改文件、云端改条目）。"""
+    import json as _json
+
+    if isinstance(inner, LocalRunStore):
+        path = inner._root / "run-1" / "run_state.json"
+        path.write_text(_json.dumps({**_json.loads(path.read_text(encoding="utf-8")), "jobs": "坏了"}), encoding="utf-8")
+        return
+    inner._table.update_item(Key={"run_id": "run-1", "item_type": "STATE"}, UpdateExpression="SET jobs = :v",
+                             ExpressionAttributeValues={":v": "坏了"})
+
+
+def test_an_expiry_end_write_refused_then_an_unfinished_run_that_cannot_be_read_raises_the_parse_error(any_store, tmp_path):
+    """到期的结束写没有写成（写下时有执行中的 job：读取之后有了新的认领），随后的重读读到 run 未结束而运行态读不出：抛解析的原异常，
+    不按继续推进返回、也不按已结束返回。交错用钩子固定：结束写之前另一方认领 a，结束写之后记录被改坏。两个 RunStore 一样。"""
+    from gherkai_core.serialize import CommonPartUnreadable
+
+    meta, log, store = _setup(tmp_path, "a", deadline_at=_NEAR, store=any_store)
+    store.before["end_run"] = lambda: store.inner.try_claim_job("run-1", "a", claimed_at=_iso(40))
+    store.after["end_run"] = lambda: _damage_the_jobs_of_an_unfinished_run(store.inner)
+
+    with pytest.raises(CommonPartUnreadable):
+        tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(41),
+             result_store=_RecordingResultStore())
+    assert store.writes == ["project_state", "end_run"]

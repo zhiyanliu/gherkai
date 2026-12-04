@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from gherkai_core.model import Job, RunState, Scenario, Status, Step
+from gherkai_core.model import TERMINAL_STATUSES, Job, RunState, RunStateRead, Scenario, Status, Step
 from gherkai_core.serialize import instant_to_iso
 from gherkai_runtime import compose, handoff, tunnel_host
 from gherkai_runtime import tunnel as gtunnel
@@ -38,8 +38,11 @@ def _job(scope_id: str, timeout_s: float = 300.0) -> Job:
                                    steps=(Step(0, "Given", f'"{ORIGIN}/a"'),)),))
 
 
-def _state(status: Status) -> RunState:
-    return RunState(run_id="r1", status=status, jobs={})
+def _state(status: Status) -> RunStateRead:
+    """守护进程读到的一次运行态（`RunStore.load_run_state_unless_finished` 的结果）：终态为已结束，否则为未结束且读得出。"""
+    if status in TERMINAL_STATUSES:
+        return RunStateRead(status=status)
+    return RunStateRead(status=status, state=RunState(run_id="r1", status=status, jobs={}))
 
 
 class _FakeProvider:
@@ -97,7 +100,7 @@ class _Store:
         self.seq = list(seq)
         self.reads = 0
 
-    def load_run_state(self, run_id):
+    def load_run_state_unless_finished(self, run_id):
         assert run_id == "r1"
         self.reads += 1
         got = self.seq.pop(0) if len(self.seq) > 1 else self.seq[0]
@@ -210,6 +213,36 @@ def test_watch_notes_once_per_change_of_kind_not_per_message():
     assert store.reads == 8
 
 
+def test_watch_reads_whether_the_run_ended_by_its_run_status_on_a_real_runs_table(monkeypatch):
+    """经生产的 DynamoDBRunStore（moto）读：run 级状态已是终态而其余部分坏了（没有 jobs）的记录读作已结束，按记录里的状态结束轮询
+    （ADR 0054 决策六末条：run 是否结束只看 run 级状态）；未结束而公共部分读不出（写入序号不是整数）的按读失败记一句、继续轮询到到点
+    时刻。"""
+    import boto3
+    from moto import mock_aws
+
+    from gherkai_core.adapters.run_store.ddb import DynamoDBRunStore
+
+    for k, v in {"AWS_ACCESS_KEY_ID": "testing", "AWS_SECRET_ACCESS_KEY": "testing", "AWS_SESSION_TOKEN": "testing",
+                 "AWS_DEFAULT_REGION": "us-east-1"}.items():
+        monkeypatch.setenv(k, v)
+    with mock_aws():
+        table = boto3.resource("dynamodb", region_name="us-east-1").create_table(
+            TableName="tbl", BillingMode="PAY_PER_REQUEST",
+            KeySchema=[{"AttributeName": "run_id", "KeyType": "HASH"}, {"AttributeName": "item_type", "KeyType": "RANGE"}],
+            AttributeDefinitions=[{"AttributeName": "run_id", "AttributeType": "S"},
+                                  {"AttributeName": "item_type", "AttributeType": "S"}])
+        store = DynamoDBRunStore(table)
+        table.put_item(Item={"run_id": "r1", "item_type": "STATE", "status": "aborted", "write_seq": 3})
+        clock, notes = _Clock(T0), []
+        assert _watch(store, clock, notes) == tunnel_host.WatchEnd(reason="run_ended", status=Status.ABORTED)
+        assert notes == []
+        table.put_item(Item={"run_id": "r1", "item_type": "STATE", "status": "running", "write_seq": "x",
+                             "jobs": {"a": {"status": "running"}}})
+        clock, notes = _Clock(CLOSES_AT - timedelta(seconds=7)), []
+        assert _watch(store, clock, notes) == tunnel_host.WatchEnd(reason="past_closes_at", status=None)
+        assert notes == ["读 run 的状态失败（写入序号不是整数），继续轮询"]
+
+
 def test_watch_retries_store_assembly_on_the_next_round():
     """装配存储失败按读失败处理：记一句，下一轮再装。"""
     store, clock, notes, opens = _Store([_state(Status.PASSED)]), _Clock(T0), [], []
@@ -287,7 +320,7 @@ class _BlockedStore:
         self.reads = 0
         self.entered = threading.Event()
 
-    def load_run_state(self, run_id):
+    def load_run_state_unless_finished(self, run_id):
         self.reads += 1
         self.entered.set()
         self.gate.wait(30)
@@ -377,7 +410,7 @@ def test_watch_abandoned_read_does_not_keep_the_process_alive():
         "from datetime import datetime, timedelta, timezone\n"
         "from gherkai_runtime import tunnel_host\n"
         "class Stuck:\n"
-        "    def load_run_state(self, run_id):\n"
+        "    def load_run_state_unless_finished(self, run_id):\n"
         "        threading.Event().wait()\n"
         "now = lambda: datetime.now(timezone.utc)\n"
         "end = tunnel_host.watch_cloud_run('r1', runs_table='t', region=None, profile=None,\n"

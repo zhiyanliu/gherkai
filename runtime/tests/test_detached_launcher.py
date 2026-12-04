@@ -265,7 +265,7 @@ class _RecordingReports:
 
 
 class _BoundedReads:
-    """代理真 RunStore：load_run_state 超过上限即抛，推进循环不结束时用例以失败结束而不是挂住。"""
+    """代理真 RunStore：按标识读运行态（两种读法合计）超过上限即抛，推进循环不结束时用例以失败结束而不是挂住。"""
 
     def __init__(self, inner, limit: int) -> None:
         self._inner, self._limit, self.reads = inner, limit, 0
@@ -273,11 +273,18 @@ class _BoundedReads:
     def __getattr__(self, name):
         return getattr(self._inner, name)
 
-    def load_run_state(self, run_id):
+    def _count(self) -> None:
         self.reads += 1
         if self.reads > self._limit:
             raise RuntimeError("推进循环没有结束")
+
+    def load_run_state(self, run_id):
+        self._count()
         return self._inner.load_run_state(run_id)
+
+    def load_run_state_unless_finished(self, run_id):
+        self._count()
+        return self._inner.load_run_state_unless_finished(run_id)
 
 
 def test_loop_ends_on_a_run_ended_by_a_settling_ending_without_report(tmp_path, lock_holder):

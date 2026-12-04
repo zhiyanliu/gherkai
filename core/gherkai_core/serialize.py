@@ -729,9 +729,10 @@ def _common_job_statuses(raw: dict, *, cloud: bool) -> dict[str, Status]:
 
 
 def common_run_status(raw, *, cloud: bool) -> Status:
-    """按运行态的公共部分解析一份运行态，返回 run 级状态；读不出抛 `CommonPartUnreadable`。两个 run store 的列举与云端后端各入口的闸
-    （DDB adapter 的 `read_state_common` 与结束写的 error 变体）都经这一处，一套判据。`raw` 是本机 run_state.json 解析出的值（`cloud`
-    为 False），或云端的 STATE 条目（`cloud` 为 True）。
+    """按运行态的公共部分解析一份运行态，返回 run 级状态；读不出抛 `CommonPartUnreadable`。两个 run store 的列举、按标识读运行态的两种
+    读法（`full_run_state`、`run_state_read`）、各条件写入口判断 run 是否已结束，以及云端后端各入口的闸（DDB adapter 的
+    `read_state_common` 与结束写的 error 变体）都经这一处，一套判据。`raw` 是本机 run_state.json 解析出的值（`cloud` 为 False），或
+    云端的 STATE 条目（`cloud` 为 True）。
 
     先后：先读 run 级状态，不是七个取值之一即读不出，这条记录没有状态可归；已是终态的到此为止，不核 jobs 与写入序号（run 是否结束只看
     run 级状态）；未结束的再核 jobs 的容器形态与各 job 的状态值（`_common_job_statuses`），云端另核写入序号的形态（`write_seq_of`），
@@ -758,29 +759,37 @@ def listed_status(raw, *, cloud: bool) -> Status | None:
         return None
 
 
+def full_run_state(raw, *, cloud: bool, parse: Callable[[dict], RunState]) -> RunState:
+    """按标识读完整运行态的那一种读法（`RunStore.load_run_state`）。两个 run store 都经这一处，adapter 不各写一份。`raw` 同
+    `common_run_status`；`parse` 是这个 run store 按本格式完整解析运行态的那一处（本机 `run_state_from_dict`，云端
+    `ddb._run_state_from_item`）。
+
+    先过公共部分的解析（`common_run_status`），读不出即抛它的 `CommonPartUnreadable`；再按本格式完整解析，解析不了即抛 `parse` 的原异常。
+    公共部分读得出是完整解析读得出的前提：本格式解析得了而公共部分读不出的记录（如本机某个 job 的 scope_id 不是字符串、云端未结束的
+    run 的写入序号不是整数）同样读不出，所以显示完整运行态的命令（`status`、`explain`）、处置与执行方对同一条记录得出同一个读不出、
+    同一句说明（ADR 0054 决策八「等待中的 status --wait」）。run 级状态已是终态的，公共部分不核 jobs 与写入序号，其余部分按本格式解析
+    得了即读得出。"""
+    common_run_status(raw, cloud=cloud)
+    return parse(raw)
+
+
 def run_state_read(raw, *, cloud: bool, parse: Callable[[dict], RunState]) -> RunStateRead:
     """按标识读运行态、先按 run 级状态判断是否已结束的那一种读法（`RunStore.load_run_state_unless_finished`，结果的三种形态见
-    `RunStateRead`）。两个 run store 都经这一处，adapter 不各写一份。`raw` 同 `common_run_status`；`parse` 是这个 run store 的
-    `load_run_state` 用的那一处完整解析。
+    `RunStateRead`）。两个 run store 都经这一处，adapter 不各写一份。`raw` 与 `parse` 同 `full_run_state`。
 
-    先按公共部分读 run 级状态（`common_run_status`）：已是终态即已结束，不解析其余部分（ADR 0054 决策六末条）。未结束、或公共部分读不出
-    的，再按本格式完整解析（`parse`）：两者都读得出即读得出，否则读不出。读不出的原异常先取完整解析的那一个，它与 `load_run_state` 对
-    同一条记录抛出的相同，处置的说明与显示完整运行态的命令（不带 `--wait` 的 `status`、`explain`）对这条记录说的一样（ADR 0054 决策八
-    「等待中的 status --wait」：运行态读不出时的说明与不带 `--wait` 的 `status` 相同）；完整解析得了而公共部分读不出时取公共部分的那一个。"""
+    先按公共部分读 run 级状态（`common_run_status`）：读不出即读不出；已是终态即已结束，不解析其余部分（ADR 0054 决策六末条）。未结束的
+    再按本格式完整解析（`parse`），解析得了即读得出，否则读不出。读不出时带的原异常与 `full_run_state` 对同一条记录抛出的相同（公共部分
+    读不出取公共部分的那一个，否则取完整解析的那一个），处置的说明与显示完整运行态的命令对这条记录说的一样。"""
     try:
-        status: Status | None = common_run_status(raw, cloud=cloud)
-        common_error: CommonPartUnreadable | None = None
+        status = common_run_status(raw, cloud=cloud)
     except CommonPartUnreadable as exc:
-        status, common_error = None, exc
-    if status is not None and status.value not in UNFINISHED_STATUS_VALUES:
+        return RunStateRead(status=None, error=exc)
+    if status.value not in UNFINISHED_STATUS_VALUES:
         return RunStateRead(status=status)
     try:
-        state = parse(raw)
+        return RunStateRead(status=status, state=parse(raw))
     except UNREADABLE_RECORD_ERRORS as exc:
         return RunStateRead(status=status, error=exc)
-    if common_error is not None:
-        return RunStateRead(status=None, error=common_error)
-    return RunStateRead(status=status, state=state)
 
 
 def _require_listing_fields(state: RunState) -> RunState:

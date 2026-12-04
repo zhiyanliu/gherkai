@@ -182,9 +182,10 @@ def tick(
 
     幂等：可反复调、并发调。一轮的步骤（ADR 0034「端到端流程」cloud 第 4 步与机制三「run 级状态只进不退」条④的步骤；ADR 0054
     决策二后台推进条）：
-    1. 读库中运行态作 baseline。读不到即返回 `CONTINUE`，不读事件、不写任何东西：这一轮的认领、投影与结束写都写不成，终态写会抛错。
-       run 已是终态即返回 `ENDED`，不读事件、不投影、不认领、不存明细（ADR 0034 机制三「run 级状态只进不退」条④）。这两处交回的
-       truncated_running 为空。
+    1. 读库中运行态作 baseline（`RunStore.load_run_state_unless_finished`）。读不到即返回 `CONTINUE`，不读事件、不写任何东西：这一轮
+       的认领、投影与结束写都写不成，终态写会抛错。run 已是终态即返回 `ENDED`，不读事件、不投影、不认领、不存明细（ADR 0034 机制三
+       「run 级状态只进不退」条④）；是否已结束只看 run 级状态，其余部分解析得了解析不了都一样（ADR 0054 决策六末条）。这两处交回的
+       truncated_running 为空。未结束而运行态读不出即抛解析的原异常。
     2. 读 EventLog 全量 records，project() 纯推演出 RunState（含 HWM），再以 project_state() 投影写：投影只前进、不越过 running，
        不写 job 的终态（adapter 写的时候把事件推出的终态钳在 running）；只交 baseline 里未结束的 job，已是终态的 job 不发写（ADR 0034
        机制三「逐 job 写：内容不变不写，注定不成立的不发」段）；写不成（stale 被挡、run 已结束）无害，返回值不看。同一份 records 与
@@ -228,11 +229,14 @@ def tick(
         # 基线取当前 RunStore 态，先于读事件：已结束时省掉全量事件读，判停、推演与推进决策用的是同一份 baseline。基线让 project 的
         # job 态单调不倒退（已认领成 running 但 worker 还没吐 scope_started 的 job，不被降回 pending → 不重复 launch，机制四）。
         # 首 tick 时 STATE 已由 create_run 建。手里的运行态可能比事件旧，写终态之前按 job 检查，见 `_committable`。
-        baseline = run_store.load_run_state(run_id)
-        if baseline is None:
+        read = run_store.load_run_state_unless_finished(run_id)
+        if read is None:
             return TickResult(TickOutcome.CONTINUE, ())
-        if baseline.status in TERMINAL_STATUSES:
+        if read.finished:
             return TickResult(TickOutcome.ENDED, ())
+        if read.unreadable:
+            raise read.error
+        baseline = read.state
         records = event_log.records()
         # 取自这一遍的 records 与 baseline：重做时整个重算，第一遍的不带进来
         truncated = _truncated_running(meta, records, baseline)
@@ -351,11 +355,14 @@ def _end_expired(run_id: str, run_store: RunStore, *, ended_at: datetime) -> Tic
     运行态里是 pending 的 job 记 skipped、带到期的说明，run 随之成为终态。结束写的条件是写下时 run 未结束、没有 running 的 job。结束写
     不点名：由它结束的 job 没有标识，已由终态写记下的 job 点名的标识原样保留。
 
-    写成即 `COMMITTED`。没写成时重读一次运行态：已是终态说明别人已经结束了它，返回 `ENDED`；仍未结束（写下时有执行中的 job：读取之后
-    有了新的认领）或读不到返回 `CONTINUE`，新认领的 job 照常在它的截止时刻被停下。"""
+    写成即 `COMMITTED`。没写成时重读一次运行态（`RunStore.load_run_state_unless_finished`，是否已结束只看 run 级状态）：已是终态说明
+    别人已经结束了它，返回 `ENDED`，其余部分解析得了解析不了都一样；仍未结束而读得出（写下时有执行中的 job：读取之后有了新的认领）或
+    读不到返回 `CONTINUE`，新认领的 job 照常在它的截止时刻被停下；未结束而读不出抛解析的原异常。"""
     if run_store.end_run(run_id, RUN_ENDINGS["deadline"], ended_at=instant_to_iso(ended_at)):
         return TickOutcome.COMMITTED
-    after = run_store.load_run_state(run_id)
-    if after is not None and after.status in TERMINAL_STATUSES:
+    after = run_store.load_run_state_unless_finished(run_id)
+    if after is not None and after.finished:
         return TickOutcome.ENDED
+    if after is not None and after.unreadable:
+        raise after.error
     return TickOutcome.CONTINUE

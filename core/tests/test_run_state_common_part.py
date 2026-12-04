@@ -2,8 +2,9 @@
 条末），以及两端都写的运行态属性的同一处读法（`serialize.state_integer`）。
 
 公共部分的解析两种形态各测一遍：本机 run_state.json（jobs 为带 scope_id 的列表）与云端 STATE 条目（jobs 为以 scope_id 为键的 Map，
-另有写入序号；数值读回是 Decimal）。两个 run store 的列举怎样用它、两端对拍见 test_list_runs.py，闸与结束写的 error 变体怎样用它见
-test_ddb_run_store.py 与 test_ddb_error_ending.py。
+另有写入序号；数值读回是 Decimal）。两个 run store 按标识读运行态的两种读法、各条件写入口判断 run 是否已结束，都对同一组记录一起测。
+两个 run store 的列举怎样用它、两端对拍见 test_list_runs.py，闸与结束写的 error 变体怎样用它见 test_ddb_run_store.py 与
+test_ddb_error_ending.py。
 """
 from __future__ import annotations
 
@@ -245,9 +246,11 @@ def test_a_run_that_does_not_exist_reads_as_none_on_both_run_stores(tmp_path: Pa
     assert ddb_run_store.load_run_state_unless_finished("r") is None
 
 
-@pytest.mark.parametrize("content", [b"{broken", b"\xff\xfe", b"[]"], ids=["json", "encoding", "not-an-object"])
+@pytest.mark.parametrize("content", [b"{broken", b"\xff\xfe", b"[]", b"null"],
+                         ids=["json", "encoding", "not-an-object", "json-null"])
 def test_a_local_state_file_that_cannot_be_decoded_is_unreadable_with_the_same_error(tmp_path: Path, content):
-    """本机 run_state.json 编码不对、JSON 损坏或不是对象：公共部分读不出，结果带的原异常与 `load_run_state` 抛出的相同，不抛出。"""
+    """本机 run_state.json 编码不对、JSON 损坏或不是对象（含 JSON 的 null：文件在而内容不是对象即读不出，只有文件不在才算不存在，与
+    列举同一口径）：公共部分读不出，结果带的原异常与 `load_run_state` 抛出的相同，不抛出。"""
     from gherkai_core.adapters.run_store.local import LocalRunStore
 
     (tmp_path / "r").mkdir()
@@ -260,10 +263,9 @@ def test_a_local_state_file_that_cannot_be_decoded_is_unreadable_with_the_same_e
     assert type(read.error) is type(raised.value) and str(read.error) == str(raised.value)
 
 
-def test_a_rest_that_parses_but_a_common_part_that_does_not_is_unreadable_with_the_common_part_error(tmp_path: Path,
-                                                                                                    ddb_run_store):
-    """完整解析得了而公共部分读不出（本机 job 的 scope_id 不是字符串，云端写入序号不是整数）：未结束的 run 照样读不出，原异常是公共部分
-    的那一个；`load_run_state` 照旧读得出。"""
+def test_a_rest_that_parses_but_a_common_part_that_does_not_is_unreadable_on_both_reads(tmp_path: Path, ddb_run_store):
+    """本格式解析得了而公共部分读不出（本机 job 的 scope_id 不是字符串，云端写入序号不是整数）：未结束的 run 两种读法都读不出，原异常
+    同是公共部分的那一个（`serialize.full_run_state` 先过公共部分的解析），显示完整运行态的命令与处置对它得出同一个读不出。"""
     from gherkai_core.adapters.run_store.local import LocalRunStore
 
     (tmp_path / "r").mkdir()
@@ -275,4 +277,152 @@ def test_a_rest_that_parses_but_a_common_part_that_does_not_is_unreadable_with_t
         read = store.load_run_state_unless_finished("r")
         assert (read.status, read.state) == (None, None)
         assert isinstance(read.error, CommonPartUnreadable) and what in read.error.what
-        assert store.load_run_state("r").status is Status.RUNNING
+        with pytest.raises(CommonPartUnreadable) as raised:
+            store.load_run_state("r")
+        assert str(raised.value) == str(read.error)
+
+
+def test_a_finished_run_whose_rest_parses_is_read_whole_without_checking_the_jobs(tmp_path: Path, ddb_run_store):
+    """run 级状态已是终态、其余部分按本格式解析得了：`load_run_state` 照常读出整份运行态，公共部分对已结束的 run 不核 jobs 与写入序号
+    （本机 job 的 scope_id 不是字符串、云端写入序号不是整数也一样）。"""
+    from gherkai_core.adapters.run_store.local import LocalRunStore
+
+    (tmp_path / "r").mkdir()
+    (tmp_path / "r" / "run_state.json").write_text(
+        json.dumps({"run_id": "r", "status": "failed", "jobs": [{"scope_id": 3, "status": "failed"}]}), encoding="utf-8")
+    ddb_run_store._table.put_item(Item={"run_id": "r", "item_type": "STATE", "status": "failed",
+                                        "jobs": {"a": {"status": "failed"}}, "write_seq": "x"})
+    for store in (LocalRunStore(tmp_path), ddb_run_store):
+        assert store.load_run_state("r").status is Status.FAILED
+        assert store.load_run_state_unless_finished("r").finished
+
+
+# ---- 各条件写入口判断 run 是否已结束只看 run 级状态：两个 run store 同一组记录 ----
+
+# 对已结束（aborted）的 run 的运行态里 run 级状态之外的部分的改动；本机与云端各自形态里都能造出的几种，外加各自独有的一种
+_ENDED_REST_DAMAGE = {
+    "without-jobs": _drop_jobs,
+    "jobs-not-a-container": _set(jobs="坏了"),
+    "job-status-unknown": _job_status("queued"),
+    "claim-count-not-an-integer": _set(claim_count="many"),
+}
+
+
+def _ended_with_a_damaged_rest(tmp_path: Path, ddb_run_store, damage: str) -> tuple:
+    """同一条已结束、其余部分改坏的记录按两种形态各写一份，返回两个 run store 与读原始记录的函数（本机读文件字节，云端读整个条目）。"""
+    stores = _write_both(tmp_path, ddb_run_store, "aborted", _ENDED_REST_DAMAGE[damage])
+
+    def raw_local():
+        return (tmp_path / "r" / "run_state.json").read_bytes()
+
+    def raw_cloud():
+        return ddb_run_store._table.get_item(Key={"run_id": "r", "item_type": "STATE"}, ConsistentRead=True)["Item"]
+
+    return tuple(zip(stores, (raw_local, raw_cloud)))
+
+
+@pytest.mark.parametrize("damage", list(_ENDED_REST_DAMAGE))
+def test_every_conditional_write_reads_a_finished_run_by_its_run_status_on_both_run_stores(tmp_path: Path, ddb_run_store,
+                                                                                         damage):
+    """run 级状态已是终态、其余部分坏了（ADR 0054 决策六末条）：两个 run store 的各条件写入口都按已结束返回各自的值、不写，记录原样
+    不动，不论其余部分坏成什么样——结束写与执行中的写、认领、投影为 False，终态写为 ALREADY_ENDED。"""
+    from gherkai_core.model import JobState, RunState
+    from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
+
+    projected = RunState(run_id="r", status=Status.RUNNING, high_water_mark=9,
+                         jobs={"a": JobState("a", Status.RUNNING), "b": JobState("b", Status.RUNNING)})
+    for store, raw in _ended_with_a_damaged_rest(tmp_path, ddb_run_store, damage):
+        before = raw()
+        assert store.end_run("r", RUN_ENDINGS["settle-past-deadline"], ended_at="t") is False
+        assert store.end_run("r", RUN_ENDINGS["deadline"], ended_at="t") is False
+        assert store.commit_job_states("r", [JobState("a", Status.PASSED, claimed_at="t1")],
+                                       ended_at="t") is CommitOutcome.ALREADY_ENDED
+        assert store.update_job_state("r", JobState("a", Status.RUNNING, session_id="s")) is False
+        assert store.try_claim_job("r", "b", claimed_at="t2") is False
+        assert store.project_state("r", projected) is False
+        assert raw() == before
+
+
+def test_a_commit_with_bad_arguments_is_rejected_before_the_run_is_found_finished(tmp_path: Path, ddb_run_store):
+    """终态写不依赖运行态的参数校验先于读运行态（`run_status.check_commit_write`）：run 已结束、其余部分坏了时，空的、重复的与不是终态的
+    参数照样抛 ValueError，不因 run 已结束而按已结束放过；记录不动。"""
+    from gherkai_core.model import JobState
+
+    for store, raw in _ended_with_a_damaged_rest(tmp_path, ddb_run_store, "without-jobs"):
+        before = raw()
+        for bad in ([], [JobState("a", Status.PASSED), JobState("a", Status.FAILED)], [JobState("a", Status.RUNNING)]):
+            with pytest.raises(ValueError):
+                store.commit_job_states("r", bad, ended_at="t")
+        assert raw() == before
+
+
+def test_an_unfinished_run_whose_state_cannot_be_read_is_unreadable_on_every_conditional_write_that_reads_it(tmp_path: Path,
+                                                                                                         ddb_run_store):
+    """run 未结束而公共部分读不出（本机 job 的 scope_id 不是字符串，云端写入序号不是整数）：读记录的条件写入口（两个 adapter 的结束写与
+    终态写、云端条件不成立的执行中的写，本机的每个写入口）照常按读不出抛出，抛的与 `load_run_state` 对同一条记录抛出的相同（公共部分的
+    `CommonPartUnreadable`、同一句），处置与显示完整运行态的命令因而说同一句；不按已结束返回；记录不动。"""
+    from gherkai_core.adapters.run_store.local import LocalRunStore
+    from gherkai_core.model import JobState
+    from gherkai_core.run_status import RUN_ENDINGS
+
+    (tmp_path / "r").mkdir()
+    local_path = tmp_path / "r" / "run_state.json"
+    local_path.write_text(json.dumps({"run_id": "r", "status": "running",
+                                      "jobs": [{"scope_id": 3, "status": "running"}, {"scope_id": "b", "status": "pending"}]}),
+                          encoding="utf-8")
+    ddb_run_store._table.put_item(Item={"run_id": "r", "item_type": "STATE", "status": "running", "write_seq": "x",
+                                        "jobs": {"a": {"status": "running"}, "b": {"status": "pending"}}})
+    local = LocalRunStore(tmp_path)
+    before = {"local": local_path.read_bytes(), "cloud": _cloud_state(ddb_run_store)}
+
+    def raises_what_load_run_state_raises(store, write) -> None:
+        with pytest.raises(CommonPartUnreadable) as loaded:
+            store.load_run_state("r")
+        with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
+            write()
+        assert (type(raised.value), str(raised.value)) == (CommonPartUnreadable, str(loaded.value))
+
+    for store in (local, ddb_run_store):
+        raises_what_load_run_state_raises(store, lambda: store.end_run("r", RUN_ENDINGS["settle-past-deadline"], ended_at="t"))
+        raises_what_load_run_state_raises(
+            store, lambda: store.commit_job_states("r", [JobState("b", Status.PASSED)], ended_at="t"))
+    # 云端执行中的写对不在 Map 里的 job 条件不成立，据带回的条目判断 run 是否已结束
+    raises_what_load_run_state_raises(ddb_run_store, lambda: ddb_run_store.update_job_state("r", JobState("c", Status.RUNNING)))
+    for write in (lambda: local.update_job_state("r", JobState("b", Status.RUNNING)),
+                  lambda: local.try_claim_job("r", "b", claimed_at="t2"),
+                  lambda: local.project_state("r", _projection_of_b())):
+        raises_what_load_run_state_raises(local, write)
+    assert {"local": local_path.read_bytes(), "cloud": _cloud_state(ddb_run_store)} == before
+
+
+def _cloud_state(ddb_run_store) -> dict:
+    """云端 run r 的整个 STATE 条目（强一致读）。"""
+    return ddb_run_store._table.get_item(Key={"run_id": "r", "item_type": "STATE"}, ConsistentRead=True)["Item"]
+
+
+def _projection_of_b():
+    """一次把 b 投影为执行中的投影写的参数。"""
+    from gherkai_core.model import JobState, RunState
+
+    return RunState(run_id="r", status=Status.RUNNING, high_water_mark=1, jobs={"b": JobState("b", Status.RUNNING)})
+
+
+@pytest.mark.parametrize("content", [b"null", b"[]"], ids=["json-null", "not-an-object"])
+def test_a_local_state_file_that_is_not_an_object_is_unreadable_on_every_write(tmp_path: Path, content):
+    """本机 run_state.json 在而内容不是对象（含 JSON 的 null）：各写入口按读不出抛出，不当作运行态不存在（不抛 FileNotFoundError、不按
+    写不成返回 False）；文件不动。只有文件不在才算不存在。"""
+    from gherkai_core.adapters.run_store.local import LocalRunStore
+    from gherkai_core.model import JobState
+    from gherkai_core.run_status import RUN_ENDINGS
+
+    (tmp_path / "r").mkdir()
+    (tmp_path / "r" / "run_state.json").write_bytes(content)
+    store = LocalRunStore(tmp_path)
+    for write in (lambda: store.end_run("r", RUN_ENDINGS["settle-past-deadline"], ended_at="t"),
+                  lambda: store.commit_job_states("r", [JobState("a", Status.PASSED)], ended_at="t"),
+                  lambda: store.update_job_state("r", JobState("a", Status.RUNNING)),
+                  lambda: store.try_claim_job("r", "a", claimed_at="t2"),
+                  lambda: store.project_state("r", _projection_of_b())):
+        with pytest.raises(CommonPartUnreadable):
+            write()
+    assert (tmp_path / "r" / "run_state.json").read_bytes() == content

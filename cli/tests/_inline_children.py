@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 import pytest
 
 import gherkai_cli.__main__ as m
-from gherkai_core.model import RunState, Status
+from gherkai_core.model import RunStateRead, Status
 from gherkai_runtime import handoff, tunnel_host
 
 ENTRIES = ("_reconcile", "_tunnel_watch")
@@ -48,9 +48,9 @@ class TerminalStore:
     def __init__(self) -> None:
         self.reads: list[str] = []
 
-    def load_run_state(self, run_id):
+    def load_run_state_unless_finished(self, run_id):
         self.reads.append(run_id)
-        return RunState(run_id=run_id, status=Status.PASSED, jobs={})
+        return RunStateRead(status=Status.PASSED)
 
 
 @dataclass(eq=False)

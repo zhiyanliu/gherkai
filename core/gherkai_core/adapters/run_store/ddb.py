@@ -59,7 +59,15 @@ from gherkai_core.model import (
     Status,
 )
 from gherkai_core.run_deadline import deadline_from_iso
-from gherkai_core.run_status import CommitOutcome, RunEnding, check_new_run, check_running_write, commit_applied, ending_applied
+from gherkai_core.run_status import (
+    CommitOutcome,
+    RunEnding,
+    check_commit_write,
+    check_new_run,
+    check_running_write,
+    commit_applied,
+    ending_applied,
+)
 from gherkai_core.serialize import (
     JOB_STATE_KEYS,
     RUN_RECORD_FORMAT_VERSION,
@@ -70,6 +78,7 @@ from gherkai_core.serialize import (
     common_run_status,
     definition_from_json,
     definition_schema_version,
+    full_run_state,
     listed_status,
     listing_deadline,
     listing_header,
@@ -160,9 +169,10 @@ class RunStateWriteContended(RuntimeError):
 
 class RunStateUnreadable(ValueError):
     """读到的 STATE 读不出：闸的第一步（`read_state_common`）与结束写的 error 变体（`end_run_as_error`）读到的运行态公共部分读不出
-    （`serialize.common_run_status`：run 级状态读不出，或 run 未结束而 jobs 的形态、各条目的状态或写入序号不合），或另两个整体替换
-    jobs 的写入口读到的写入序号不是整数（见 `_seen_write_seq`）；或闸的第二步按本格式读其余部分读不出（`state_from_common`）。抛出
-    它的写入口这次没有写，运行态不变。
+    （`serialize.common_run_status`：run 级状态读不出，或 run 未结束而 jobs 的形态、各条目的状态或写入序号不合，见 `_common_status`）；
+    或闸的第二步按本格式读其余部分读不出（`state_from_common`）。抛出它的写入口这次没有写，运行态不变。端口上的写入口读到公共部分读不出
+    时不抛它，抛 `serialize.CommonPartUnreadable`，与 `load_run_state` 对同一条目抛出的相同（本机 adapter 同样如此），处置与显示完整
+    运行态的命令因而对这条记录说同一句（ADR 0054 决策八「等待中的 status --wait」）。
 
     云端后端各入口共用的闸按「运行态读不出」处理它（ADR 0054 决策九「落实时，后端各入口先过同一道闸」第一步与第二步末项：只记
     日志、不写、不推进、不清扫），不按读写失败处理。它是 ValueError 的子类，落在 `serialize.UNREADABLE_RECORD_ERRORS` 的「读到了内容而解析不了」
@@ -525,7 +535,8 @@ class DynamoDBRunStore:
         决定三）。
         条件不成立时这次写带回条件判断那一刻的 STATE（`ReturnValuesOnConditionCheckFailure`），据它分辨原因，不另读：
         - 没有带回条目：STATE 不存在，抛 FileNotFoundError。
-        - run 级已是终态：返回 False。
+        - run 级已是终态：返回 False。判断按公共部分（`serialize.common_run_status`，与别的写入口同一处），其余部分解析得了解析不了
+          都一样；公共部分读不出抛它的 `CommonPartUnreadable`。
         - 否则（这个 job 已是终态，或不在 Map 里）：不写，返回 True。
         返回值因而是条件判断那一刻 run 是否仍未结束，由条件写本身给出。写成时写入序号加一（见 `_write_seq_increment`）。
         """
@@ -561,7 +572,7 @@ class DynamoDBRunStore:
             seen_item = _item_at_failed_condition(e)
         if seen_item is None:
             raise FileNotFoundError(f"update_job_state：STATE 不存在（须先 create_run）：{run_id}")
-        return _run_state_from_item(seen_item).status not in TERMINAL_STATUSES
+        return common_run_status(seen_item, cloud=True) not in TERMINAL_STATUSES
 
     # ---- 条件写（ADR 0034 机制三/四、ADR 0054 决策五）----
     # DDB 原生 ConditionExpression 做原子 CAS——对位 local 的 fcntl 文件锁（DDB 单 item 写天然原子、
@@ -714,24 +725,30 @@ class DynamoDBRunStore:
         return True
 
     # ---- run 的状态只由 job 的终态算出（ADR 0031 决定三）：两个写入口的作用由 run_status 给出，这里只负责读、写的条件与重试 ----
-    # 两者的步骤相同：强一致读 STATE，按 run_status 的纯函数从读到的运行态算出要写下的运行态，再以「写入序号等于读到的值、run 未结束」
-    # 为条件整体替换 jobs 并写下 run 状态（连同状态分组）；条件不成立即重读再算（ADR 0034 机制三②），次数上限见 `_REPLACE_MAX_RETRIES`。
+    # 两者的步骤相同：强一致读 STATE，先按公共部分判断 run 是否已结束（`serialize.common_run_status`，与 error 变体同一处判据，读不出
+    # 抛它的 `CommonPartUnreadable`），已结束即按各自的返回值返回、不解析其余部分；未结束的按 run_status 的纯函数从读到的运行态算出要
+    # 写下的运行态，再以「写入序号等于读到的值、run 未结束」为条件整体替换 jobs 并写下 run 状态（连同状态分组）；条件不成立即重读再算
+    # （ADR 0034 机制三②），次数上限见 `_REPLACE_MAX_RETRIES`。
 
     def commit_job_states(self, run_id: str, job_states: Sequence[JobState], *, ended_at: str) -> CommitOutcome:
-        """带结果的 job 终态写（语义见 RunStore port）：每一轮按读到的运行态经 `run_status.commit_applied` 算出这次写的作用与结果。
+        """带结果的 job 终态写（语义见 RunStore port）：先核不依赖运行态的参数（`run_status.check_commit_write`），每一轮按读到的运行态
+        经 `run_status.commit_applied` 算出这次写的作用与结果。
 
-        run 已结束（ALREADY_ENDED）时不写；给出的 job 在库中都已是终态时运行态不变，同样不写、返回 OPEN。否则发一次条件写（见
-        `_replace_state`），写成即返回这一轮算出的结果，被挡下即重读再算：重读到 run 已结束返回 ALREADY_ENDED。每一轮都按这一轮读到的
-        条目合并给出的 job（规则见 `run_status.commit_applied`）：读与写之间别的写为它写下的认领时刻在重读之后留下，写下的会话只在给出的
-        job 没有会话时留下，两者都不被空值覆盖；每一轮用的都是同一组给出的 job，点名的标识因此不随重读改变。读不到 STATE 抛
-        FileNotFoundError；参数不合要求时 commit_applied 在任何写之前抛 ValueError；要写时读到的写入序号不是整数抛
-        `RunStateUnreadable`、不写。重试用尽抛 `RunStateWriteContended`。"""
+        run 已结束（按公共部分读出的 run 级状态，其余部分解析得了解析不了都一样）时不写、返回 ALREADY_ENDED；给出的 job 在库中都已是
+        终态时运行态不变，同样不写、返回 OPEN。否则发一次条件写（见 `_replace_state`），写成即返回这一轮算出的结果，被挡下即重读再算：
+        重读到 run 已结束返回 ALREADY_ENDED。每一轮都按这一轮读到的条目合并给出的 job（规则见 `run_status.commit_applied`）：读与写之间
+        别的写为它写下的认领时刻在重读之后留下，写下的会话只在给出的 job 没有会话时留下，两者都不被空值覆盖；每一轮用的都是同一组给出的
+        job，点名的标识因此不随重读改变。读不到 STATE 抛 FileNotFoundError；参数不合要求时在任何写之前抛 ValueError；公共部分读不出（含
+        写入序号不是整数）抛 `CommonPartUnreadable`、不写。重试用尽抛 `RunStateWriteContended`。"""
         job_states = tuple(job_states)
+        check_commit_write(job_states)
         for attempt in range(_REPLACE_MAX_RETRIES + 1):
             self._back_off(attempt)
             item = self._read_state_item(run_id)
             if item is None:
                 raise FileNotFoundError(f"commit_job_states：STATE 不存在（须先 create_run）：{run_id}")
+            if common_run_status(item, cloud=True) in TERMINAL_STATUSES:
+                return CommitOutcome.ALREADY_ENDED
             before = _run_state_from_item(item)
             after, outcome = commit_applied(before, job_states, ended_at=ended_at)
             if after is None or after == before:
@@ -743,15 +760,17 @@ class DynamoDBRunStore:
     def end_run(self, run_id: str, ending: RunEnding, *, ended_at: str) -> bool:
         """结束写（语义见 RunStore port）：每一轮按读到的运行态经 `run_status.ending_applied` 算出要写下的运行态。
 
-        STATE 不存在、run 已结束、或结束写不成立（不结束执行中 job 的来路，即 `ending.ends_running_jobs` 为 False，遇到 running 的
-        job）时返回 False、不写。否则发一次条件写（见 `_replace_state`），写成返回 True，被挡下即重读再算：重读到 run 已结束返回 False；
-        不结束执行中 job 的来路重读到读之后落下、还没有结果的认领（出现了 running 的 job）时，重算得出不成立、返回 False（ADR 0054
-        决策二后台推进条「收尾与报告」：按继续推进处理）。要写时读到的写入序号不是整数抛 `RunStateUnreadable`、不写。重试用尽抛
-        `RunStateWriteContended`。"""
+        STATE 不存在、run 已结束（按公共部分读出的 run 级状态，其余部分解析得了解析不了都一样）、或结束写不成立（不结束执行中 job 的
+        来路，即 `ending.ends_running_jobs` 为 False，遇到 running 的 job）时返回 False、不写。否则发一次条件写（见 `_replace_state`），
+        写成返回 True，被挡下即重读再算：重读到 run 已结束返回 False；不结束执行中 job 的来路重读到读之后落下、还没有结果的认领（出现了
+        running 的 job）时，重算得出不成立、返回 False（ADR 0054 决策二后台推进条「收尾与报告」：按继续推进处理）。公共部分读不出（含写入
+        序号不是整数）抛 `CommonPartUnreadable`、不写。重试用尽抛 `RunStateWriteContended`。"""
         for attempt in range(_REPLACE_MAX_RETRIES + 1):
             self._back_off(attempt)
             item = self._read_state_item(run_id)
             if item is None:
+                return False
+            if common_run_status(item, cloud=True) in TERMINAL_STATUSES:
                 return False
             before = _run_state_from_item(item)
             after = ending_applied(before, ending, ended_at=ended_at)
@@ -804,7 +823,8 @@ class DynamoDBRunStore:
 
     def _common_status(self, run_id: str, item: dict) -> Status:
         """读到的 STATE 按运行态的公共部分解析（`serialize.common_run_status`，判据只在那一处），返回 run 级状态；读不出即抛
-        `RunStateUnreadable`。只核公共部分：别的属性 error 变体原样复制、不解读。"""
+        `RunStateUnreadable`，闸凭这个类型按读不出的记录处理。只核公共部分：别的属性 error 变体原样复制、不解读。闸的第一步与 error 变体
+        经它；端口上的写入口直接调 `common_run_status`，读不出抛的是 `CommonPartUnreadable`（见 `RunStateUnreadable`）。"""
         try:
             return common_run_status(item, cloud=True)
         except CommonPartUnreadable as exc:
@@ -962,13 +982,16 @@ class DynamoDBRunStore:
     def load_run_state(self, run_id: str) -> RunState | None:
         """读回运行态（从 STATE item，jobs 原生 Map → dict[scope_id, JobState]）；不存在返回 None。
 
+        先过公共部分的解析、再完整解析（判据在 `serialize.full_run_state`）：公共部分读不出（如未结束的 run 的写入序号不是整数）抛它的
+        `CommonPartUnreadable`，其余部分解析得了也一样。
+
         ConsistentRead=True（ADR 0030 决定六「读用 ConsistentRead=True」条）：使 run 成为终态的那次写之后立刻读（组装 run 的结果、
         生成报告）要读到这次写。
         """
         item = self._read_state_item(run_id)
         if item is None:
             return None
-        return _run_state_from_item(item)
+        return full_run_state(item, cloud=True, parse=_run_state_from_item)
 
     def load_run_state_unless_finished(self, run_id: str) -> RunStateRead | None:
         """强一致读一次 STATE，先按公共部分判断是否已结束（语义见 RunStore port，判据在 `serialize.run_state_read`，完整解析与

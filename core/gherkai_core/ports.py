@@ -154,6 +154,13 @@ class RunStore(Protocol):
     按标识的读写都不认以点开头的名字（ADR 0030 决定四）。**run 级终态不可变**
     （ADR 0054 决策五）：run 级状态只从 pending 到 running 再到终态，到了终态任何写入口都不再改它；没有无条件改写终态或整份
     重写运行态的入口。
+
+    **各条件写入口判断 run 是否已结束只看 run 级状态**（ADR 0054 决策六末条）：按运行态的公共部分读出（`serialize.common_run_status`），
+    已是终态即按各自「已结束」的返回值返回（`update_job_state`、`try_claim_job`、`project_state`、`end_run` 为 False，`commit_job_states`
+    为 `ALREADY_ENDED`）、不写、记录原样不动，其余部分解析得了解析不了都一样；run 未结束而运行态读不出（公共部分读不出，或要按本格式
+    解析其余部分而解析不了）的照常抛出（`serialize.UNREADABLE_RECORD_ERRORS` 的口径），公共部分读不出时抛的是
+    `serialize.CommonPartUnreadable`，与 `load_run_state` 对同一条记录抛出的相同。云端的认领与投影的条件写在服务端按 run 级状态判断，
+    不读记录。
     """
 
     # —— 生命周期写入口 ——
@@ -216,8 +223,9 @@ class RunStore(Protocol):
           「STATE item 带写入序号」条），调用方按写不进运行态处理。
         - **返回**：`CommitOutcome.OPEN`（写成，run 仍未结束）、`ENDED_RUN`（写成，这次写使 run 成为终态）、`ALREADY_ENDED`（run 在
           这次写之前已是终态，运行态不变）。run 成为终态只发生一次，返回 ENDED_RUN 的写入方生成报告，不靠写后读回推断。
-        - **参数错误**：job_states 为空、scope_id 重复、某个 job 不是终态、或不在这个 run 的运行态里，都抛 ValueError、不写任何东西。
-          运行态不存在抛 FileNotFoundError（须先 create_run）。
+        - **参数错误**：job_states 为空、scope_id 重复、某个 job 不是终态，在读运行态之前抛 ValueError（`run_status.check_commit_write`）；
+          run 未结束而某个 job 不在这个 run 的运行态里，同样抛 ValueError。都不写任何东西。run 已结束时不解析其余部分，不核给出的 job
+          在不在运行态里，返回 `ALREADY_ENDED`。运行态不存在抛 FileNotFoundError（须先 create_run）。
         """
         ...
 
@@ -246,16 +254,19 @@ class RunStore(Protocol):
 
     # —— 读运行态的两种读法：同一条记录读一次，判据不同 ——
     def load_run_state(self, run_id: str) -> RunState | None:
-        """读回完整的运行态，按本格式解析整份记录，已结束的 run 也一样。要显示或用到整份运行态的调用方用它（`status`、`explain`、
-        推进与执行的一方、组装 run 的结果与报告）。不存在返回 None；读到了内容而解析不了即抛出（`serialize.UNREADABLE_RECORD_ERRORS`
-        的口径），读取本身的失败照常抛出。"""
+        """读回完整的运行态：先过公共部分的解析、再按本格式解析整份记录（判据在 `serialize.full_run_state`），已结束的 run 也一样。
+        要显示或用到整份运行态的调用方用它（`status`、`explain`、组装 run 的结果与报告、前台得知 run 已结束之后的说明）；要先判断 run
+        是否已结束的调用方用 `load_run_state_unless_finished`。不存在返回 None；读到了内容而解析不了即抛出
+        （`serialize.UNREADABLE_RECORD_ERRORS` 的口径；公共部分读不出时抛它的 `serialize.CommonPartUnreadable`，其余部分解析得了也一样），
+        读取本身的失败照常抛出。"""
         ...
 
     def load_run_state_unless_finished(self, run_id: str) -> RunStateRead | None:
         """读一次运行态：先按公共部分读 run 级状态，已是终态即已结束、不解析其余部分；未结束的才按本格式完整解析，与 `load_run_state`
-        同一处解析（判据在 `serialize.run_state_read`，结果的三种形态见 `RunStateRead`）。只对未结束的 run 动作的调用方用它：给出 run 标识
-        的处置（`settle.settle_run`）按它判断已结束、读不出与往下判定（ADR 0054 决策六末条、决策八「处置的次序」：run 是否结束只看 run 级
-        状态，已是终态的不算读不出）。内容解析不了不抛出，以结果表示；不存在返回 None；读取本身的失败照常抛出。
+        同一处解析（判据在 `serialize.run_state_read`，结果的三种形态见 `RunStateRead`）。只对未结束的 run 动作、或只问 run 是否已结束的
+        调用方用它：给出 run 标识的处置（`settle.settle_run`）按它判断已结束、读不出与往下判定，结束写没有写成之后的重读、推进器每一轮的
+        第一次读、前台重试之前与收尾时的读同样按它判断已结束（ADR 0054 决策六末条、决策八「处置的次序」：run 是否结束只看 run 级状态，
+        已是终态的不算读不出）。内容解析不了不抛出，以结果表示；不存在返回 None；读取本身的失败照常抛出。
 
         与 `load_run_state` 的分别：run 级状态已是终态而其余部分解析不了的记录，这里读作已结束，`load_run_state` 抛出；要显示完整运行态
         的调用方因而照旧按读不出说明。"""

@@ -1147,6 +1147,54 @@ def test_a_state_damaged_between_the_read_and_the_end_write_is_unreadable(tmp_pa
     assert state_file.read_bytes() == b'{"jobs": '
 
 
+class _GoneAtTheEndWrite:
+    """包住一个 run store：结束写之前运行态被删去（`drop`），结束写因而按不存在写不成；结束写之后这个名字下出现一条读不出的运行态
+    （`put`）。其余照常交给它。用来把「结束写没有写成、随后的重读读到 run 未结束而读不出」这一种先后固定下来。"""
+
+    def __init__(self, inner, drop, put) -> None:
+        self._inner, self._drop, self._put = inner, drop, put
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def end_run(self, run_id, ending, *, ended_at):
+        self._drop()
+        written = self._inner.end_run(run_id, ending, ended_at=ended_at)
+        self._put()
+        return written
+
+
+@pytest.mark.parametrize("backend", ["local", "cloud"])
+def test_an_end_write_refused_then_an_unfinished_run_that_cannot_be_read_is_unreadable(request, tmp_path, lock_holder,
+                                                                                       backend):
+    """结束写没有写成，随后的重读读到 run 未结束而运行态读不出（jobs 不是容器，公共部分读不出）：给出 unreadable，带的原异常与读完整
+    运行态时抛出的相同；不说成已结束，也不说成这个名字下已没有 run。两个后端一样。"""
+    from gherkai_core.serialize import CommonPartUnreadable
+
+    if backend == "local":
+        root = tmp_path / "reports"
+        _make_run(root, lock_holder)
+        lock_holder.close_all()  # 管它的进程已退出：处置走到结束写
+        path = root / _RID / "run_state.json"
+        target = settle.local_target(root)
+        drop = path.unlink
+        put = lambda: path.write_text(json.dumps({"run_id": _RID, "status": "running", "jobs": "坏了"}), encoding="utf-8")
+    else:
+        cloud = request.getfixturevalue("cloud")
+        cloud.run(_RID, deadline=_PAST)
+        target = cloud.target()
+        key = {"run_id": _RID, "item_type": "STATE"}
+        drop = lambda: cloud.table.delete_item(Key=key)
+        put = lambda: cloud.table.put_item(Item={**key, "status": "running", "status_group": "live", "jobs": "坏了"})
+    target = replace(target, run_store=_GoneAtTheEndWrite(target.run_store, drop, put))
+
+    r = settle.settle_run(target, _RID, clock=_fixed_clock(_NOW), dry_run=False)
+    assert (r.outcome, r.reason) == (_SKIPPED, Reason.UNREADABLE)
+    assert isinstance(r.state_error, CommonPartUnreadable)
+    with pytest.raises(CommonPartUnreadable, match=re.escape(str(r.state_error))):
+        target.run_store.load_run_state(_RID)
+
+
 def test_a_run_ended_elsewhere_between_the_read_and_the_end_write_is_already_finished(tmp_path, lock_holder):
     """读运行态之后、结束写之前另一方先结束了它：结束写写不成，重读到终态即 already_finished；记录是先写成的那一方的，这一方不生成
     报告。"""

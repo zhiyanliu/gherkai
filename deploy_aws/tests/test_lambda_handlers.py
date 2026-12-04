@@ -1012,33 +1012,42 @@ def test_handle_timeout_noop_when_job_finishes_during_wait(timeout_built, tmp_pa
     assert exits["a"].exit_code == 0 and exits["a"].timed_out is False
 
 
-def _end_the_run_or_drop_its_state(built, change: str) -> None:
-    """让 `timeout_built` 构造的 run 结束（处置以结束写结束它，执行中的 job 记 aborted），或让它的运行态读不到（读运行态返回 None，
-    即 STATE 条目被人删去）。"""
+def _end_the_run_or_drop_its_state(built, change: str, root) -> None:
+    """让 `timeout_built` 在 root 下构造的 run 结束（处置以结束写结束它，执行中的 job 记 aborted），或结束之后再把运行态里 run 级状态
+    之外的部分改坏（没有 jobs：run 级状态已是终态，其余部分解析不了），或让它的运行态读不到（读运行态返回 None，即 STATE 条目被人
+    删去）。"""
+    import json
+
     from gherkai_core.run_status import RUN_ENDINGS
 
     store = built[2]
-    if change == "run-ended":
+    if change in ("run-ended", "ended-rest-damaged"):
         assert store.end_run("run-1", RUN_ENDINGS["settle-past-deadline"], ended_at="2026-11-08T10:07:00+00:00") is True
+        if change == "ended-rest-damaged":
+            path = root / "run-1" / "run_state.json"
+            d = json.loads(path.read_text(encoding="utf-8"))
+            d.pop("jobs")
+            path.write_text(json.dumps(d), encoding="utf-8")
     else:
-        store.load_run_state = lambda run_id: None
+        store.load_run_state_unless_finished = lambda run_id: None
 
 
-@pytest.mark.parametrize("change", ["run-ended", "state-gone"])
+@pytest.mark.parametrize("change", ["run-ended", "ended-rest-damaged", "state-gone"])
 def test_handle_timeout_reports_the_run_as_over_when_the_recheck_reads_it_ended_or_gone(timeout_built, tmp_path,
                                                                                          monkeypatch, change):
     """复查读到 run 已结束或运行态不存在时不动手，返回 `_RUN_OVER` 交调用方当场清扫（ADR 0054 决策九第 2 条③与①）：不列 task、不发
-    超时停止。按「job 不在执行中」处理时，到点触发的调用会照常推进，不在这一处清扫。"""
+    超时停止。按「job 不在执行中」处理时，到点触发的调用会照常推进，不在这一处清扫。已结束只看 run 级状态：其余部分解析不了的同样读作
+    已结束，不当作读不出的记录抛出（ADR 0054 决策六末条）。"""
     monkeypatch.setenv("CLUSTER", "test-cluster")
     ecs = _FakeEcs(task_arns=["arn:task/1"])
     built = timeout_built(tmp_path)
-    _end_the_run_or_drop_its_state(built, change)
+    _end_the_run_or_drop_its_state(built, change, tmp_path)
     r = reconciler._handle_timeout("run-1", "a", built, ecs_client=ecs)
     assert r == reconciler._RUN_OVER
     assert ecs.listed == [] and ecs.stopped == []
 
 
-@pytest.mark.parametrize("change", ["run-ended", "state-gone"])
+@pytest.mark.parametrize("change", ["run-ended", "ended-rest-damaged", "state-gone"])
 def test_handle_timeout_reports_the_run_as_over_when_it_ends_during_the_wait(timeout_built, tmp_path, monkeypatch, change):
     """等待期间 run 被别处结束（例如用户一侧的处置）或运行态不在了：醒来的那次重读同样返回 `_RUN_OVER`，不停 task。醒来之后只看
     job 的状态而照常等完时，等过截止时刻会对一个已结束的 run 的 task 发出带超时哨兵的停止。"""
@@ -1050,7 +1059,7 @@ def test_handle_timeout_reports_the_run_as_over_when_it_ends_during_the_wait(tim
     def change_once():
         if not changed:
             changed.append(None)
-            _end_the_run_or_drop_its_state(built, change)
+            _end_the_run_or_drop_its_state(built, change, tmp_path)
 
     clock = _Clock("2026-11-08T10:04:30+00:00", during_sleep=change_once)
     r = reconciler._handle_timeout("run-1", "a", built, ecs_client=ecs, now_fn=clock.now, sleep_fn=clock.sleep)
@@ -1179,15 +1188,50 @@ def test_scan_overdue_timeouts_uses_the_cutoff_capped_by_the_run_deadline(timeou
         assert calls == expected, sub
 
 
-@pytest.mark.parametrize("change", ["run-ended", "state-gone"])
+@pytest.mark.parametrize("change", ["run-ended", "ended-rest-damaged", "state-gone"])
 def test_scan_overdue_timeouts_reports_the_run_as_over_when_its_first_read_finds_it_ended_or_gone(timeout_built, tmp_path,
                                                                                                     monkeypatch, change):
     """扫描开头的重读读到 run 已结束或运行态不存在：不处置任何 job，返回 True 交调用方当场清扫（ADR 0054 决策九第 2 条③与①）。读到
-    不存在时若当作没有要扫的 job、返回 False，这次调用就不清扫。"""
+    不存在时若当作没有要扫的 job、返回 False，这次调用就不清扫。已结束只看 run 级状态，其余部分解析不了的同样读作已结束。"""
     monkeypatch.setattr(reconciler, "_handle_timeout", lambda *a, **kw: pytest.fail("run 已结束或运行态不在，不该处置 job"))
     built = timeout_built(tmp_path, claimed_at="2026-08-13T00:00:00+00:00")  # 截止时刻早已过去，run 未结束时会进处置
-    _end_the_run_or_drop_its_state(built, change)
+    _end_the_run_or_drop_its_state(built, change, tmp_path)
     assert reconciler._scan_overdue_timeouts("run-1", built) is True
+
+
+def _damage_the_jobs_of_the_unfinished_run(root) -> None:
+    """把 `timeout_built` 在 root 下构造的 run 的 jobs 改成不是容器的值，run 级状态照旧未结束：公共部分读不出。"""
+    import json
+
+    path = root / "run-1" / "run_state.json"
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "jobs": "坏了"}), encoding="utf-8")
+
+
+def test_handle_timeout_on_an_unfinished_run_that_cannot_be_read_raises_the_parse_error(timeout_built, tmp_path, monkeypatch):
+    """复查读到 run 未结束而运行态读不出：抛解析的原异常（job 到点停止的触发把它记为这次调用的失败），不当作 run 已结束、不列 task、不发
+    超时停止。"""
+    from gherkai_core.serialize import CommonPartUnreadable
+
+    monkeypatch.setenv("CLUSTER", "test-cluster")
+    ecs = _FakeEcs(task_arns=["arn:task/1"])
+    built = timeout_built(tmp_path, claimed_at="2026-08-13T00:00:00+00:00")
+    _damage_the_jobs_of_the_unfinished_run(tmp_path)
+    with pytest.raises(CommonPartUnreadable):
+        reconciler._handle_timeout("run-1", "a", built, ecs_client=ecs)
+    assert ecs.listed == [] and ecs.stopped == []
+
+
+def test_scan_overdue_timeouts_on_an_unfinished_run_that_cannot_be_read_raises_the_parse_error(timeout_built, tmp_path,
+                                                                                               monkeypatch):
+    """扫描开头的重读读到 run 未结束而运行态读不出：抛解析的原异常（调用方把它隔离在这次调用之内、只记日志），不处置任何 job，也不按
+    已结束交调用方清扫。"""
+    from gherkai_core.serialize import CommonPartUnreadable
+
+    monkeypatch.setattr(reconciler, "_handle_timeout", lambda *a, **kw: pytest.fail("运行态读不出，不该处置 job"))
+    built = timeout_built(tmp_path, claimed_at="2026-08-13T00:00:00+00:00")
+    _damage_the_jobs_of_the_unfinished_run(tmp_path)
+    with pytest.raises(CommonPartUnreadable):
+        reconciler._scan_overdue_timeouts("run-1", built)
 
 
 class _StubBackend:
@@ -4967,6 +5011,41 @@ def test_the_overdue_timer_that_finds_the_run_ended_after_the_gate_sweeps_at_onc
     assert [r.reason for r in results] == [settle.Reason.ALREADY_FINISHED]
     assert clock.slept == []
     _assert_swept_once(fake_ecs, stopped=["arn:task/a"])
+
+
+def test_the_overdue_timer_reads_a_run_ended_with_a_damaged_rest_before_its_end_write_as_ended(cloud_env, fake_ecs,
+                                                                                              monkeypatch, capsys):
+    """处置读运行态之后、结束写之前，记录被改成 run 级状态已是终态而其余部分解析不了（别的写方先结束了这个 run，之后记录被改坏）：结束写
+    按已结束写不成、不改记录，重读按 run 级状态读出已结束（ADR 0054 决策六末条），处置给出已结束；当场清扫（第 2 条③），不等确认时刻、
+    不按读不出的记录走确认之后再清扫的那一路；记录与之前相同。交错用钩子固定在结束写入口上。"""
+    from gherkai_runtime import settle
+
+    _seed_claimed_run(cloud_env, ["a"], deadline_at=_iso_ago(400))
+    fake_ecs.add("arn:task/a")
+    settles = _record_settles(monkeypatch)
+    state_key = {"run_id": "run-1", "item_type": "STATE"}
+    damaged: list[dict] = []
+    real_end_run = DynamoDBRunStore.end_run
+
+    def end_run(self, run_id, ending, *, ended_at):
+        if not damaged:
+            item = cloud_env["runs"].get_item(Key=state_key, ConsistentRead=True)["Item"]
+            item.pop("jobs")
+            item.update(status="aborted", status_group="aborted")
+            cloud_env["runs"].put_item(Item=item)
+            damaged.append(cloud_env["runs"].get_item(Key=state_key, ConsistentRead=True)["Item"])
+        return real_end_run(self, run_id, ending, ended_at=ended_at)
+
+    monkeypatch.setattr(DynamoDBRunStore, "end_run", end_run)
+    slept: list[float] = []
+
+    reconciler._on_overdue("run-1", reconciler._backend(), sleep_fn=slept.append)
+
+    assert [(r.outcome, r.reason) for _, r in settles] == [(settle.Outcome.SKIPPED, settle.Reason.ALREADY_FINISHED)]
+    assert damaged and cloud_env["runs"].get_item(Key=state_key, ConsistentRead=True)["Item"] == damaged[0]
+    assert slept == []
+    _assert_swept_once(fake_ecs, stopped=["arn:task/a"])
+    assert "overdue: run run-1 已结束，没有再把它记为已结束" in capsys.readouterr().out
 
 
 def test_the_overdue_timer_sweeps_at_once_after_the_advancer_ended_the_run_first(cloud_env, fake_ecs, monkeypatch):

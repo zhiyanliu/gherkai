@@ -300,7 +300,8 @@ class SettleResult:
     - `definition`：读提交记录的结果；`deadline` 在它为 READABLE 时是期限，否则为 None（期限读不出）；`definition_error` 是
       OTHER_VERSION（`UnsupportedDefinitionSchema`，带 found、supported、cli_version）与 MALFORMED 时读端的原异常，ACCESS_FAILED
       时是那次读写记录失败（`RecordAccessFailed`）。
-    - `state_error`：UNREADABLE 时解析运行态的原异常（读运行态那一步的 `RunStateRead.error`，或结束写读到的）。
+    - `state_error`：UNREADABLE 时解析运行态的原异常（读运行态那一步或结束写没有写成之后那次重读的 `RunStateRead.error`，或结束写
+      读到的）。
     - `boundary`：打开 run 目录之后对这次打开的边界检查（本机、走到这一步时）；UNSUPPORTED_FILESYSTEM 时据它说明文件系统类型或判断不了的原因。
     - `lock`、`lock_error`：试拿的结果与锁不可用时的原错误（本机、边界检查通过时）。
     - `report_written`：只在 SETTLED 时有值，报告是否生成；没有生成时 `report_missing` 带原因。
@@ -449,9 +450,11 @@ def _finished_despite(run_store: RunStore, run_id: str, failure: RecordAccessFai
 def _end(run_store: RunStore, run_id: str, reason: Reason, *, now: datetime) -> tuple[Reason, Exception | None] | None:
     """结束写。写成返回 None；没有写成返回 (UNREADABLE, 原异常) 或 (ALREADY_FINISHED, None)；这个名字下已没有 run 抛 `RunGone`。
 
-    处置的两行结束执行中的 job，结束写只在 run 已结束或运行态不存在时写不成（`run_status.ending_applied`），所以写不成之后重读一次分出
-    两者：重读到终态即已结束（含被别处抢先）；重读到不存在即 run 已不在。重读到未结束说明结束写那一刻运行态不存在（终态不会变回未结束），
-    现在这个名字下是另一个 run，同样按原来那个已不在处理。
+    处置的两行结束执行中的 job，结束写只在 run 已结束或运行态不存在时写不成（`run_status.ending_applied`；已结束只看 run 级状态，
+    其余部分解析得了解析不了都一样），所以写不成之后重读一次分出两者。重读与读运行态那一步是同一种读法
+    （`RunStore.load_run_state_unless_finished`，run 是否结束只看 run 级状态）：重读到已结束即已结束（含被别处抢先）；重读到不存在即
+    run 已不在；读不出给 UNREADABLE。重读到未结束而读得出说明结束写那一刻运行态不存在（终态不会变回未结束），现在这个名字下是另一个
+    run，同样按原来那个已不在处理。
 
     云端条件写的响应丢失时，同样按已结束给出：本次的写其实已在服务端生效，SDK 重发时被写入序号的条件挡下，adapter 重读到终态、返回
     未写成，这里重读到的也是终态。这一方不生成报告，报告缺失是已接受的代价（ADR 0034 机制三「run 级状态只进不退」条④的「代价」：报告
@@ -469,15 +472,15 @@ def _end(run_store: RunStore, run_id: str, reason: Reason, *, now: datetime) -> 
             return Reason.UNREADABLE, e  # 写的一方读到的运行态解析不了
         raise
     try:
-        state = run_store.load_run_state(run_id)
+        state = run_store.load_run_state_unless_finished(run_id)
     except Exception as e:
         _wrapped(e, run_id=run_id, ending=True)
-        if isinstance(e, UNREADABLE_RECORD_ERRORS):
-            return Reason.UNREADABLE, e
         raise
-    if state is None or state.status not in TERMINAL_STATUSES:
-        raise RunGone(run_id)
-    return Reason.ALREADY_FINISHED, None
+    if state is not None and state.finished:
+        return Reason.ALREADY_FINISHED, None
+    if state is not None and state.unreadable:
+        return Reason.UNREADABLE, state.error
+    raise RunGone(run_id)
 
 
 def _generate_report(target: SettleTarget, run_id: str, meta: RunMeta | None, definition: DefinitionRead,

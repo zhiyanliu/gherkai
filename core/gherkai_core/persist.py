@@ -33,6 +33,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from typing import NoReturn
 
 from gherkai_core.errors import RunAlreadyEnded
 from gherkai_core.model import (
@@ -159,14 +160,17 @@ class RunPersistence:
         return claimed
 
     def still_open(self) -> bool:
-        """读一次 run 级状态（`RunRecord.still_open`，job 级重试重新起 worker 之前调用）：pending 或 running 返回 True；已是终态即发出
-        停手信号（读与发布在同一把锁内，见类文档串）、返回 False。运行态不存在（begin 之后不该发生）抛 FileNotFoundError，读取失败
-        照常抛出。"""
+        """读一次 run 级状态（`RunRecord.still_open`，job 级重试重新起 worker 之前调用；`RunStore.load_run_state_unless_finished`，
+        run 是否结束只看 run 级状态，ADR 0054 决策六末条）：未结束而读得出返回 True；已是终态即发出停手信号（读与发布在同一把锁内，见
+        类文档串）、返回 False，其余部分解析得了解析不了都一样。运行态不存在（begin 之后不该发生）抛 FileNotFoundError；未结束而运行态
+        读不出抛解析的原异常，读取失败照常抛出。"""
         with self._lock:
-            state = self._run_store.load_run_state(self._run_id)
-            if state is None:
+            read = self._run_store.load_run_state_unless_finished(self._run_id)
+            if read is None:
                 raise FileNotFoundError(f"run {self._run_id} 的运行状态不存在，无法确认它是否已结束")
-            if state.status in (Status.PENDING, Status.RUNNING):
+            if read.unreadable:
+                raise read.error
+            if not read.finished:
                 return True
             self._ended.set()
             return False
@@ -245,14 +249,16 @@ class RunPersistence:
         """run 结束（schedule 返回之后）：需要时做结束写，再从记录组装 run 的结果并生成报告（ADR 0030 决定三「run 结束」一段）。
 
         1. 本进程的终态写已使 run 成为终态：不再写，直接到第 4 步。
-        2. 已发现 run 被别处结束（停手信号成立）：不写、不生成报告，读回一次运行态，抛 `RunAlreadyEnded`（带读回的运行态）。这次读回
-           失败或读不到运行态时仍抛 `RunAlreadyEnded`（`recorded` 为 None，读回失败时那个异常作为它的起因）：run 已被别处结束这个
-           结论不靠读回，调用方照同一个出口结束。
+        2. 已发现 run 被别处结束（停手信号成立）：不写、不生成报告，为说明读回一次完整的运行态，抛 `RunAlreadyEnded`（带读回的
+           运行态）。这次读回失败或读不到运行态时仍抛 `RunAlreadyEnded`（`recorded` 为 None，读回失败时那个异常作为它的起因）：run
+           已被别处结束这个结论不靠读回，调用方照同一个出口结束。
         3. 否则仍有未结束的 job：以 execution.stopped_by 这条来路做结束写（说明取 `RUN_ENDINGS` 里那一行，结束时刻经注入的墙钟取）。
            来路为空、或为「已发现 run 被别处结束」而停手信号没有成立，执行事实不自洽，抛 ValueError（`run_status.ending_of_stop`，
-           与没有记录时同一处检查）。结束写没有写成时读回一次：运行态
-           不存在抛 FileNotFoundError（begin 之后不该发生）；已是终态说明别处恰在这之前结束了它，发出停手信号并抛 `RunAlreadyEnded`；
-           仍未结束（有 running 的 job，而本进程的 job 都已结束）抛 RuntimeError。
+           与没有记录时同一处检查）。结束写没有写成时先判断 run 是否已结束（`RunStore.load_run_state_unless_finished`，只看 run 级
+           状态）：运行态不存在抛 FileNotFoundError（begin 之后不该发生）；已是终态说明别处恰在这之前结束了它，其余部分解析得了解析
+           不了都一样，发出停手信号，再照第 2 步为说明读回一次完整的运行态并抛 `RunAlreadyEnded`（带判断时读到的 run 级状态；读回
+           失败时仍有这个状态，只是没有完整的运行态）；未结束而运行态读不出抛解析的原异常；仍未结束（有 running 的 job，而本进程的
+           job 都已结束）抛 RuntimeError。
         4. 使 run 成为终态的那次写是本进程写成的：读一次运行态。终态之后运行态不再变，这次读到的就是定论。各 job 的明细按其中点名的
            标识从判定存储读回（`named_details.load_named_details`，与后台报告、explain 同一种读法；由结束写结束的 job 没有标识、不读），
            不用本进程内存里的那一份：输出与随后的 status、explain、报告出自同一份记录（ADR 0027「RunResult 的组装只有一处」条）。再组装
@@ -273,11 +279,7 @@ class RunPersistence:
             now = instant_to_iso(self._clock())
             if not self._ended_run:
                 if self._ended.is_set():
-                    try:
-                        recorded = self._run_store.load_run_state(self._run_id)
-                    except Exception as e:
-                        raise RunAlreadyEnded(self._run_id, None) from e
-                    raise RunAlreadyEnded(self._run_id, recorded)
+                    self._raise_already_ended()
                 self._end_remaining(execution.stopped_by, ended_at=now)
             state = self._run_store.load_run_state(self._run_id)
             if state is None:
@@ -299,13 +301,25 @@ class RunPersistence:
         if self._run_store.end_run(self._run_id, ending_of_stop(stopped_by), ended_at=ended_at):
             self._ended_run = True
             return
-        recorded = self._run_store.load_run_state(self._run_id)
-        if recorded is None:
+        read = self._run_store.load_run_state_unless_finished(self._run_id)
+        if read is None:
             raise FileNotFoundError(f"run {self._run_id} 的运行状态不存在，无法记下结果")
-        if recorded.status in TERMINAL_STATUSES:
+        if read.finished:
             self._ended.set()
-            raise RunAlreadyEnded(self._run_id, recorded)
+            self._raise_already_ended(status=read.status)
+        if read.unreadable:
+            raise read.error
         raise RuntimeError(f"run {self._run_id} 仍有执行中的 job，无法结束它")
+
+    def _raise_already_ended(self, *, status: Status | None = None) -> NoReturn:
+        """run 已被别处结束（调用方持锁，停手信号已成立）：为说明读回一次完整的运行态，抛 `RunAlreadyEnded`。读回只供调用方说明记录
+        里的状态与 run 级原因，不参与判断：读回失败或读不到运行态时照样抛出（`recorded` 为 None，读回失败时那个异常作为起因）。status
+        是调用方判断 run 已结束时读到的 run 级状态（见 finalize 第 3 步），没有读回完整的运行态时说明里仍给得出它。"""
+        try:
+            recorded = self._run_store.load_run_state(self._run_id)
+        except Exception as e:
+            raise RunAlreadyEnded(self._run_id, None, status=status) from e
+        raise RunAlreadyEnded(self._run_id, recorded, status=status)
 
 
 def result_without_record(execution: Execution, *, ended_at: str) -> RunResult:

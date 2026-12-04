@@ -81,7 +81,7 @@
   `LocalRunStore.probe_run_dir` 打开 run 目录、做边界检查、不阻塞地试拿；`decide` 由锁与期限取 reason，墙钟读一次、结束时刻共用这个读数；
   结束写；写成之后经 core 的 `reconcile.generate_report_from_record` 按被处置的 run 标识生成报告；锁持有到报告生成之后），结果是
   `SettleResult`（`outcome`、`reason` 与判定用到的结构化字段，报告是否生成与没有生成的原因 `ReportNotWritten` 的类别与说明分开）。这个名字下
-  已没有 run 抛 `RunGone`，读写本身的失败包成 `RecordAccessFailed`（带结构化的类别、「jobs 对象取不到」与「写成与否不确定」两项事实，后者只看失败是不是出在结束写这一步、不分类别与后端，归类只在 `record_access_failure` 一处，入口按类别选说明；读提交记录本身失败时照常读运行态，已结束（同样按 run 级状态）即 `already_finished`），结束写写不成时重读一次分出已结束与已不在（`_end`；响应丢失、SDK 重发被条件挡下的同样按已结束给出、不生成报告，与推进器一侧同一口径），生成报告的失败隔离在处置之内、不记日志。处置目标（`SettleTarget`）按后端装配：
+  已没有 run 抛 `RunGone`，读写本身的失败包成 `RecordAccessFailed`（带结构化的类别、「jobs 对象取不到」与「写成与否不确定」两项事实，后者只看失败是不是出在结束写这一步、不分类别与后端，归类只在 `record_access_failure` 一处，入口按类别选说明；读提交记录本身失败时照常读运行态，已结束（同样按 run 级状态）即 `already_finished`），结束写写不成时重读一次分出已结束与已不在（`_end`，与读运行态那一步同一种读法；响应丢失、SDK 重发被条件挡下的同样按已结束给出、不生成报告，与推进器一侧同一口径），生成报告的失败隔离在处置之内、不记日志。处置目标（`SettleTarget`）按后端装配：
   `local_target` 是本机的（`run_dirs` 为本机 run 目录的专属入口），`cloud_target` 是云端的（经 `compose.build_cloud_stores`，RunStore 带 jobs
   对象的存取，判定与报告存储在产物桶的报告前缀下，`run_dirs` 为 None），推进 Lambda 的后端到期结束与命令行一侧的云端处置共用它；`listing=True` 时装配先过索引就绪检查、能列举。不给 run 标识时要处置哪些 run 由 `unfinished_run_ids`
   给出（范围按列举项读回的 run 级状态定：未结束的与 run 级状态读不出的在其中，已是终态的不在；按 run 标识降序；云端索引滞后时列出、读回已结束的不列）；逐个处置与逐个清理暂存目录的循环在 cli 的 `settle-runs` 里，不在本模块（ADR 0016
@@ -111,7 +111,8 @@
   守护进程回报的地址之后直接调用它）；会话预热地址在 `TunnelInfo.warmup_url`（经 `TunnelSetup.info` 取得）。云端 `submit` 的隧道守护进程的
   主体 `hold_tunnel_for_cloud_run`（起隧道、回报、等 run 的标识、轮询到终态或到点时刻、关闭会话；隐藏子命令 `_tunnel_watch` 的入口在 cli）
   与它的轮询 `watch_cloud_run`（间隔 `WATCH_POLL_INTERVAL_S`，到点时刻即运行期限加 300 秒、按墙钟判断；每次读在一个守护线程里进行，轮询分段
-  等它的结果，一次读不返回时照样在到点时刻结束；读不到与读失败按情形的种类记一句）
+  等它的结果，一次读不返回时照样在到点时刻结束；读法是 `RunStore.load_run_state_unless_finished`，是否已结束只看 run 级状态；读不到与读失败
+  （含未结束而运行态读不出）按情形的种类记一句）
 - `handoff.py` —— `submit` 与它启动的两种后台进程（本机后台推进进程、云端隧道守护进程）之间的交接协议（ADR 0035 决策 3）：四种消息
   （`AdvancerInput` / `AdvancerReport` / `WatchInput` / `WatchReport`，各为一行 JSON）与编解码；原始描述符的读写（`read_line` / `write_all` /
   `wait_readable` / `close_quietly`，以及对端还在不在的判据 `peer_closed`：对一条由对端独占写端的管道的读端做一次非阻塞读）；回报之后把输出

@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from gherkai_core.model import RunState
+    from gherkai_core.model import RunState, Status
 
 
 class WorkerExitError(RuntimeError):
@@ -155,15 +155,20 @@ class RunAlreadyEnded(RuntimeError):
 
     `RunPersistence.finalize` 在两种情形下抛出：收尾时停手信号已经成立（执行中已发现 run 被别处结束），或收尾的结束写被已有的终态
     挡下。已有的终态不被覆盖，报告也不生成（报告只由使 run 成为终态的那次写的写入方生成）。得知 run 已结束之后，本次执行不再存判定
-    明细、也不再写终态，结果以记录为准。`recorded` 是得知之后读回的运行态，调用方据它说明记录里的状态与原因（run 级 `message`）；
-    这次读回失败时为 None，结论不变，只是说明里给不出记录的状态。
+    明细、也不再写终态，结果以记录为准。
+
+    `recorded` 是得知之后为说明读回的完整运行态，调用方据它说明记录里的状态与原因（run 级 `message`）；没有读回完整的运行态时为 None。
+    `status` 是读到的 run 级状态：有 `recorded` 时取它的，否则是调用方给出的、只按公共部分读出的那一个（收尾的结束写被挡下之后判断
+    run 是否已结束时读到的，见 `RunPersistence.finalize` 第 3 步；记录的其余部分解析不了时只有它），这时说明里只给状态、不给原因；
+    两者都没有（读回失败）时为 None，结论不变，只是说明里给不出记录的状态。
     """
 
-    def __init__(self, run_id: str, recorded: RunState | None) -> None:
-        state = f"（{recorded.status.value}）" if recorded is not None else ""
-        super().__init__(f"run {run_id} 在本次执行结束之前已被记为已结束{state}，本次的结果没有覆盖它")
+    def __init__(self, run_id: str, recorded: RunState | None, *, status: Status | None = None) -> None:
         self.run_id = run_id
         self.recorded = recorded
+        self.status = recorded.status if recorded is not None else status
+        state = f"（{self.status.value}）" if self.status is not None else ""
+        super().__init__(f"run {run_id} 在本次执行结束之前已被记为已结束{state}，本次的结果没有覆盖它")
 
 
 class NamedDetailMissing(FileNotFoundError):

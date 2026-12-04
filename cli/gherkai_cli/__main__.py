@@ -1848,7 +1848,7 @@ def _end_interrupted_before_start(persistence: RunPersistence, run_meta: RunMeta
     try:
         persistence.finalize(Execution(run_meta=run_meta, results=(), stopped_by="interrupt", duration_ms=0.0))
     except RunAlreadyEnded as e:
-        _progress(_ended_elsewhere_notice(run_id, e.recorded))
+        _progress(_ended_elsewhere_notice(run_id, e))
     except OSError as e:
         if persistence.ended_run:
             _progress(_store_failure_notice(run_id, e, report_dir=report_dir, run_ended=True))
@@ -4322,7 +4322,8 @@ def _advance_submitted(inp: "handoff.AdvancerInput", *, report_fd: int, input_fd
             return 1
         except UNREADABLE_RECORD_ERRORS as e:
             # 推进中读到的运行态解析不了：这样的 run 处置方也不结束（ADR 0054 决策六最后一条），说明取 settle-runs 对它的同一句、不说
-            # 可以记为已结束。是不是这一种按记录里的事实判断（再读一次运行态，解析不了才是），不按异常的类型猜：别的值错误原样抛出
+            # 可以记为已结束。是不是这一种按记录里的事实判断（再读一次运行态，run 未结束而解析不了才是），不按异常的类型猜：别的值错误
+            # 原样抛出
             if not _run_state_unreadable(report_root, meta.run_id):
                 raise
             _progress(f"run {meta.run_id} 的运行状态记录读不出，后台推进已停止：{e}。"
@@ -4335,14 +4336,13 @@ def _advance_submitted(inp: "handoff.AdvancerInput", *, report_fd: int, input_fd
 
 
 def _run_state_unreadable(report_root: Path, run_id: str) -> bool:
-    """这个 run 的运行态现在是否解析不了（读得到内容而解析失败，`serialize.UNREADABLE_RECORD_ERRORS`）；读不到或读取本身失败都不算。"""
+    """这个 run 的运行态现在是否读不出：run 未结束而读得到的内容解析不了（`RunStore.load_run_state_unless_finished` 的结果，与处置同一
+    判据；run 级状态已是终态的不算读不出，ADR 0054 决策六末条）。读不到或读取本身失败都不算。"""
     try:
-        compose.build_local_stores(report_dir=report_root)[0].load_run_state(run_id)
-    except UNREADABLE_RECORD_ERRORS:
-        return True
+        read = compose.build_local_stores(report_dir=report_root)[0].load_run_state_unless_finished(run_id)
     except OSError:
         return False
-    return False
+    return read is not None and read.unreadable
 
 
 def _advance_store_failure_notice(run_id: str, error: BaseException, *, report_dir) -> str:
@@ -4711,7 +4711,7 @@ def _run_after_tunnel(args, tunneled, *, steps_dir, report_root, times, grace: f
     if ended_elsewhere is not None:
         # run 由别处结束，结果以记录为准、用 status 读；本次执行看到的只是其中一部分，所以不输出汇总与 --json 文档
         # （ADR 0054 决策五），说明与判定明细的落点走 stderr。退出码取 1，处理过使用方中断时仍按信号取（ADR 0031 决定五「run」条）。
-        _progress(_ended_elsewhere_notice(run_id, ended_elsewhere.recorded))
+        _progress(_ended_elsewhere_notice(run_id, ended_elsewhere))
         # 得知之前没有 job 判出结果时，明细目录还没有建出来，不指向不存在的位置。这次探测只决定要不要多打一行：探测本身失败
         # （例如目录已不可访问）按没有处理，不让它盖掉上面的说明与退出码
         try:
@@ -4741,16 +4741,18 @@ def _run_after_tunnel(args, tunneled, *, steps_dir, report_root, times, grace: f
     return interrupt.exit_code(otherwise=0 if result.status == Status.PASSED else 1)
 
 
-def _ended_elsewhere_notice(run_id: str, recorded) -> str:
+def _ended_elsewhere_notice(run_id: str, ended: RunAlreadyEnded) -> str:
     """`run` 发现这个 run 已被别处结束时的终端说明（ADR 0054 决策五）：本次执行没有覆盖已有的记录、也没有生成报告，以及记录里的状态与
     run 级原因（有才给）。不说本次的结果已写入：得知 run 已结束之后，本次执行不再存明细、不再写终态（ADR 0054 决策五「执行方得知
-    run 已结束之后就不存明细」条），结果以记录为准。recorded 是得知之后读回的运行态；那次读回失败时为 None，说明里改为写明记录没有
-    读出来。"""
+    run 已结束之后就不存明细」条），结果以记录为准。状态与原因取 `RunAlreadyEnded` 带的：读回了完整的运行态（`recorded`）时给状态与
+    原因；只有 run 级状态（`status`，记录的其余部分没有读回）时只给状态，不提原因：记录里也可能本来没有原因；都没有（读回失败）时
+    写明记录里的状态没有读出来。"""
     head = f"run {run_id} 在本次执行结束之前已被记为已结束，本次执行没有覆盖这条记录，也没有生成报告。"
-    if recorded is None:
+    if ended.status is None:
         return head + "记录里的状态这一次没有读出来。"
-    reason = f"，原因：{recorded.message}" if recorded.message else ""
-    return head + f"记录里的状态为 {recorded.status.value}{reason}。"
+    recorded = ended.recorded
+    reason = f"，原因：{recorded.message}" if recorded is not None and recorded.message else ""
+    return head + f"记录里的状态为 {ended.status.value}{reason}。"
 
 
 def _store_failure_notice(run_id: str, error: OSError, *, report_dir, run_ended: bool) -> str:

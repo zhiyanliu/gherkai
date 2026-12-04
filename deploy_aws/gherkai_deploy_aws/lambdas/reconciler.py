@@ -552,7 +552,7 @@ def _handle_timeout(run_id: str, scope_id: str, built, ecs_client=None, *, wait_
     （`_stop_job`）；这一遍定位不了时不处置，抛出 `_TaskNotLocated`，与列 task、停 task 的失败一样原样抛出：job 到点停止的触发把它记为
     这次调用的失败、由 AWS 的重试再调用，防御性超时扫描把它隔离在调用之内。返回结果串（日志/测试断言用）。"""
     import boto3
-    from gherkai_core.model import TERMINAL_STATUSES, Status
+    from gherkai_core.model import Status
     from gherkai_runtime import compose
 
     meta, event_log, run_store, *_ = built
@@ -560,11 +560,14 @@ def _handle_timeout(run_id: str, scope_id: str, built, ecs_client=None, *, wait_
     sleep_fn = sleep_fn or time.sleep
 
     def _check() -> tuple[str | None, str | None]:
-        """读一次 job 状态：返回 (no-op 结果串, claimed_at)，结果串为 None 表示仍需处置。"""
-        state = run_store.load_run_state(run_id)
-        if state is None or state.status in TERMINAL_STATUSES:
+        """读一次 job 状态：返回 (no-op 结果串, claimed_at)，结果串为 None 表示仍需处置。是否已结束只看 run 级状态
+        （`load_run_state_unless_finished`，其余部分解析得了解析不了都一样）；未结束而运行态读不出抛解析的原异常。"""
+        read = run_store.load_run_state_unless_finished(run_id)
+        if read is None or read.finished:
             return _RUN_OVER, None  # 过闸之后运行态不在了或 run 已被别处结束 → 不动手，调用方当场清扫
-        js = state.jobs.get(scope_id)
+        if read.unreadable:
+            raise read.error
+        js = read.state.jobs.get(scope_id)
         if js is None or js.status != Status.RUNNING:
             return "noop-not-running", None  # 到点时 job 早收敛/未知 → 幂等 no-op（best-effort 边界）
         # 只查本 scope（`DdbEventLog.has_exit` 单点查）——一个 scope 的处置不该逐 scope 重放整 run 的 events。
@@ -608,13 +611,16 @@ def _scan_overdue_timeouts(run_id: str, built, *, ecs_client=None) -> bool:
     逐个 job 隔离：某个 job 的处置失败时记下、接着处置其余的，全部处置完之后抛出第一个失败（与期限那一次的停止同一取法：一个停不掉的
     job 不让同一 run 里别的 job 留到下一次推进）；调用方把它隔离在这次调用之内、只记日志。这一遍定位不了某个 job 的 task
     （`_TaskNotLocated`）同样算这个 job 的处置失败。"""
-    from gherkai_core.model import TERMINAL_STATUSES, Status
+    from gherkai_core.model import Status
     from gherkai_runtime import compose
 
     meta, event_log, run_store, *_ = built
-    state = run_store.load_run_state(run_id)
-    if state is None or state.status in TERMINAL_STATUSES:
+    read = run_store.load_run_state_unless_finished(run_id)  # 是否已结束只看 run 级状态，其余部分解析得了解析不了都一样
+    if read is None or read.finished:
         return True
+    if read.unreadable:
+        raise read.error
+    state = read.state
     job_by_scope = {j.scope_id: j for j in meta.jobs}
     now = compose.now()
     failures: list[tuple[str, Exception]] = []

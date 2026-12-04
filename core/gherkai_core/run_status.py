@@ -17,7 +17,8 @@
   落盘，同一调用顺序下两端的落库结果相同。
 - `state_without_record`：没有记录的执行（`run --no-report`）按同一组作用在内存里算出的运行态（ADR 0031 决定五「数据源」）。
 - `StopSource`：前台执行里余下的 job 不再启动的来源，作结束写的来路（ADR 0031 决定三「结束写」小节「一次结束写只带一行说明」条）。
-- `check_running_write`：执行中的写（`RunStore.update_job_state`）的参数校验，两个 adapter 共用。
+- `check_running_write`：执行中的写（`RunStore.update_job_state`）的参数校验；`check_commit_write`：带结果的 job 终态写不依赖运行态的
+  那几项参数校验。两个 adapter 共用，都在读运行态之前调。
 
 说明文字只是描述，这里与 adapter 都不解释它（ADR 0031 决定一「状态是一切计算的唯一依据」条）：写成与否、job 与 run 记成什么，都不看
 说明有没有、是什么；结束写成立与否只看运行态与 `RunEnding` 的结构字段 `ends_running_jobs`。说明表一行的
@@ -266,21 +267,14 @@ def commit_applied(state: RunState, job_states: Sequence[JobState], *,
                    ended_at: str) -> tuple[RunState | None, CommitOutcome]:
     """带结果的 job 终态写对一份运行态的作用：返回要写下的运行态（没有写成时为 None）与这次写的结果。
 
-    给出的每个 job 都要是终态，scope_id 不重复、都在这份运行态的 job 里，至少一个；不满足即抛 ValueError、不写任何东西。run 已是终态时
-    没有写成（ALREADY_ENDED）。否则库中已是终态的 job 不被改写（终态只写一次，ADR 0031 决定一·补；别的写入方点名的标识原样保留），
-    其余给出的 job 按 `_committed` 的字段规则与库中的条目合并（ADR 0030 决定四），各点名各自给出的标识；run 状态按取法随之写下，成为
-    终态时同一次写下结束时刻（ENDED_RUN），否则为 OPEN。HWM、认领计数、开始时刻与 run 级说明不变。不要求给出的终态带标识：没有记录的
-    执行（`state_without_record`）不存明细，写下的终态不点名。"""
+    给出的每个 job 都要是终态，scope_id 不重复、至少一个（`check_commit_write`），并且都在这份运行态的 job 里；不满足即抛 ValueError、
+    不写任何东西。run 已是终态时没有写成（ALREADY_ENDED）。否则库中已是终态的 job 不被改写（终态只写一次，ADR 0031 决定一·补；别的
+    写入方点名的标识原样保留），其余给出的 job 按 `_committed` 的字段规则与库中的条目合并（ADR 0030 决定四），各点名各自给出的标识；
+    run 状态按取法随之写下，成为终态时同一次写下结束时刻（ENDED_RUN），否则为 OPEN。HWM、认领计数、开始时刻与 run 级说明不变。不要求
+    给出的终态带标识：没有记录的执行（`state_without_record`）不存明细，写下的终态不点名。"""
     job_states = tuple(job_states)
-    if not job_states:
-        raise ValueError("终态写至少要给出一个 job")
-    seen: set[str] = set()
+    check_commit_write(job_states)
     for js in job_states:
-        if js.scope_id in seen:
-            raise ValueError(f"终态写里 job {js.scope_id} 出现了不止一次")
-        seen.add(js.scope_id)
-        if js.status not in TERMINAL_STATUSES:
-            raise ValueError(f"终态写只记终态，job {js.scope_id} 的状态是 {js.status.value}")
         if js.scope_id not in state.jobs:
             raise ValueError(f"job {js.scope_id} 不在 run {state.run_id} 的运行态里")
     if state.status in TERMINAL_STATUSES:
@@ -294,6 +288,21 @@ def commit_applied(state: RunState, job_states: Sequence[JobState], *,
     if status in TERMINAL_STATUSES:
         return replace(state, status=status, jobs=jobs, ended_at=ended_at), CommitOutcome.ENDED_RUN
     return replace(state, status=status, jobs=jobs), CommitOutcome.OPEN
+
+
+def check_commit_write(job_states: Sequence[JobState]) -> None:
+    """带结果的 job 终态写（`RunStore.commit_job_states`）不依赖运行态的那几项参数校验：至少给出一个 job、scope_id 不重复、每个都是
+    终态，否则抛 ValueError、不写。两个 adapter 在读运行态之前调它：run 已结束时不解析其余部分、不调 `commit_applied`，这几项照样先核，
+    调用方的参数错误不因 run 已结束而被当作「已结束」放过。给出的 job 在不在运行态里要按运行态核，在 `commit_applied` 里。"""
+    if not job_states:
+        raise ValueError("终态写至少要给出一个 job")
+    seen: set[str] = set()
+    for js in job_states:
+        if js.scope_id in seen:
+            raise ValueError(f"终态写里 job {js.scope_id} 出现了不止一次")
+        seen.add(js.scope_id)
+        if js.status not in TERMINAL_STATUSES:
+            raise ValueError(f"终态写只记终态，job {js.scope_id} 的状态是 {js.status.value}")
 
 
 def check_new_run(meta: RunMeta) -> None:

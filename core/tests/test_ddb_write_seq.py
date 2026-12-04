@@ -847,11 +847,12 @@ def test_an_error_other_than_a_failed_condition_is_raised_without_rereading(tabl
 @pytest.mark.parametrize("entry", _REPLACING_ENTRIES)
 @pytest.mark.parametrize("value", [None, "seven"], ids=["null", "not-a-number"])
 def test_a_write_seq_that_is_not_an_integer_raises_unreadable_without_writing(table, store, monkeypatch, entry, value):
-    """读到的写入序号在而不是整数（含值为 null：它不按缺属性处理）：三个整体替换入口都抛 RunStateUnreadable（ValueError 的子类，落在
-    读不出的口径之内），只读一次、不发写，记录不变。按缺属性处理时，「仍没有这个属性」的条件对它永不成立，会重读到次数用尽、把读不出的
-    记录报成写入竞争。"""
+    """读到的写入序号在而不是整数（含值为 null：它不按缺属性处理）：三个整体替换入口都按读不出抛出（落在读不出的口径之内），只读一次、
+    不发写，记录不变。按缺属性处理时，「仍没有这个属性」的条件对它永不成立，会重读到次数用尽、把读不出的记录报成写入竞争。端口上的两个
+    入口抛的与 `load_run_state` 对同一条目抛出的相同（公共部分的 `CommonPartUnreadable`），处置与显示完整运行态的命令因而说同一句；
+    只在 adapter 上、供闸用的 error 变体抛 `RunStateUnreadable`。"""
     from gherkai_core.adapters.run_store.ddb import RunStateUnreadable
-    from gherkai_core.serialize import UNREADABLE_RECORD_ERRORS
+    from gherkai_core.serialize import UNREADABLE_RECORD_ERRORS, CommonPartUnreadable
 
     meta = _create(store)
     _claim(store, meta)
@@ -859,12 +860,18 @@ def test_a_write_seq_that_is_not_an_integer_raises_unreadable_without_writing(ta
     before = _raw(table)
     log = _record(table, monkeypatch)
 
-    with pytest.raises(RunStateUnreadable) as raised:
+    with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
         _replace_via(store, entry)
 
-    assert isinstance(raised.value, UNREADABLE_RECORD_ERRORS)
     assert log == ["read"]
     assert _raw(table) == before
+    if entry == "end_run_as_error":
+        assert isinstance(raised.value, RunStateUnreadable)
+    else:
+        assert type(raised.value) is CommonPartUnreadable
+        with pytest.raises(CommonPartUnreadable) as loaded:
+            store.load_run_state("run-1")
+        assert str(raised.value) == str(loaded.value)
 
 
 # ---------- jobs Map 条目的 job 级说明 ----------
