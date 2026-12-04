@@ -585,6 +585,9 @@ def test_plan_exits_2_without_match_query_when_capabilities_incompatible_or_misc
     else:
         assert "plan 拒绝出结果" in err
     assert ("以 worker 自己的报错为准" in err) is isinstance(failure, compose.WorkerSelfDescribeError)
+    if isinstance(failure, compose.WorkerSelfDescribeError):
+        # 成因那一句在 compose 给的那一句之后另起一行、单独成行（worker 的报错尾部这里不以换行结尾）
+        assert f"{failure}\n{compose.SELF_DESCRIBE_CAUSES}\n" in err
 
 
 def test_plan_asks_capabilities_before_match_once_per_engine(tmp_path, monkeypatch, capsys):
@@ -2310,7 +2313,7 @@ def test_run_exits_2_before_spawn_when_worker_runtime_missing(tmp_path, monkeypa
     reports = tmp_path / "reports"
     rc = m.main(["run", str(_write_feature(tmp_path)), "--report-dir", str(reports)])
     assert rc == 2
-    assert "uv tool install" in capsys.readouterr().err
+    assert capsys.readouterr().err.splitlines()[-1] == f"引擎运行时缺失，拒绝运行：{_miss('novaact')}"
     assert started == []            # 没开始执行
     assert not reports.exists()     # 也没落库（拒在 persistence.begin 之前，不留半成品 run）
 
@@ -2347,7 +2350,7 @@ def test_submit_local_exits_2_when_worker_runtime_missing(tmp_path, monkeypatch,
     rc = m.main(["submit", str(_write_feature(tmp_path)), "--report-dir", str(reports)])
     assert rc == 2 and forked == []
     assert not reports.exists()
-    assert "uv tool install" in capsys.readouterr().err
+    assert capsys.readouterr().err.splitlines()[-1] == f"引擎运行时缺失，拒绝运行：{_miss('novaact')}"  # 与 run 同一句
 
 
 def test_list_deterministic_worker_not_found_exits_2(monkeypatch, capsys):
@@ -2492,21 +2495,26 @@ def test_submit_local_persists_steps_dir_into_definition(tmp_path, monkeypatch, 
 
 
 def test_plan_and_list_deterministic_pass_steps_dir_to_worker(tmp_path, monkeypatch, capsys):
-    """两个非 job 入口同样加载 steps 目录（ADR 0037 决策 4）→ plan 标注与 list-deterministic 清单反映定制 step。"""
+    """两个非 job 入口同样加载 steps 目录（ADR 0037 决策 4）→ plan 标注与 list-deterministic 清单反映定制 step。每一次询问在调用边界上
+    连同发起它的入口记下，后一个入口的询问不覆盖前一个的。"""
     steps = tmp_path / "steps"
     steps.mkdir()
     monkeypatch.delenv("GHERKAI_STEPS_DIR", raising=False)
     monkeypatch.chdir(tmp_path)
-    seen = {}
+    seen: list[tuple[str, str, object]] = []
+    entry = {"name": None}
     monkeypatch.setattr(m.compose, "match_deterministic",
-                        lambda engine, texts, *, cli_version, steps_dir=None: seen.update(match=steps_dir) or [None] * len(texts))
+                        lambda engine, texts, *, cli_version, steps_dir=None:
+                        seen.append((entry["name"], "match", steps_dir)) or [None] * len(texts))
     monkeypatch.setattr(m.compose, "query_capabilities",
-                        lambda engine, *, cli_version, steps_dir=None, timeout_s=60.0: seen.update(query=steps_dir) or
+                        lambda engine, *, cli_version, steps_dir=None, timeout_s=60.0: seen.append((entry["name"], "query", steps_dir)) or
                         {"schema_version": 2, "engine": engine, "min_grace_s": 150.0, "deterministic_steps": [], "model_id": "nova-act-v1.0",
                          "targets": [{"device": "desktop", "ui_kinds": ["web"]}]})
-    assert m.main(["plan", str(_det_feature(tmp_path))]) == 0
-    assert m.main(["list-deterministic"]) == 0
-    assert seen["match"] == str(steps.resolve()) and seen["query"] == str(steps.resolve())
+    for name, argv in (("plan", ["plan", str(_det_feature(tmp_path))]), ("list-deterministic", ["list-deterministic"])):
+        entry["name"] = name
+        assert m.main(argv) == 0, name
+    resolved = str(steps.resolve())
+    assert set(seen) == {("plan", "query", resolved), ("plan", "match", resolved), ("list-deterministic", "query", resolved)}
 
 
 def _steps_dir_with_file(tmp_path: Path) -> Path:
@@ -2597,6 +2605,8 @@ def test_run_and_submit_exit_2_before_spawn_when_user_steps_fail(tmp_path, monke
     assert err.count(str(failure)) == 3  # 三条命令都原样转述 compose 给的那一句
     assert err.count("以 worker 自己的报错为准") == 3
     assert err.count("steps/ 目录里的文件加载失败，或这个 worker 不认能力自述这个入口") == 3
+    # 成因那一句另起一行、单独成行：三条命令都是 compose 给的那一句之后换行接它（worker 的报错尾部这里不以换行结尾）
+    assert err.count(f"{failure}\n{compose.SELF_DESCRIBE_CAUSES}\n") == 3
     assert "版本不一致" not in err and "同版本" not in err
     assert not (tmp_path / "r").exists() or not any((tmp_path / "r").iterdir())  # 没落任何 run 记录
 

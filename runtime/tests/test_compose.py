@@ -61,13 +61,19 @@ def test_chain_level1_blank_env_falls_through(monkeypatch):
 
 
 def test_chain_level1_unparsable_env_fails_loud(monkeypatch):
-    """第一级 env 值 shlex 解析不了（引号不配对）→ **不静默落下一级**，报 miss 并点名该 env。
+    """第一级 env 值 shlex 解析不了（引号不配对）→ **不静默落下一级**：第 2 级本可命中时，抛的同样是覆写解析不了的那一种
+    （WorkerOverrideUnparsableError），点名该 env。
 
     悄悄换用别的 worker（或报「没装」）是最难查的错：使用方明确指了一个，就该指明这一个哪儿不对。
     """
+    # 第 2 级（同 venv 模块）显式摆成命中，不靠执行环境里恰好装着 worker：没有覆写时落在这一级
+    monkeypatch.setattr(compose, "_find_worker_spec", lambda module: True)
+    monkeypatch.delenv("GHERKAI_WORKER_NOVAACT_CMD", raising=False)
+    assert compose.resolve_worker_cmd("novaact", version=None).cmd == [sys.executable, "-m", "gherkai_worker_novaact"]
     monkeypatch.setenv("GHERKAI_WORKER_NOVAACT_CMD", 'python -m "unclosed')
-    with pytest.raises(compose.WorkerNotFoundError, match="GHERKAI_WORKER_NOVAACT_CMD"):
+    with pytest.raises(compose.WorkerNotFoundError, match="GHERKAI_WORKER_NOVAACT_CMD") as ei:
         compose.resolve_worker_cmd("novaact", version=None)
+    assert type(ei.value) is compose.WorkerOverrideUnparsableError
 
 
 def test_chain_miss_kind_is_structured_not_in_the_hint_wording(monkeypatch):

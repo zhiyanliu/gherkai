@@ -3,10 +3,12 @@ list-engines（ADR 0041 决策三、四），以及 run 的执行前预检。
 
 worker 由按状态给出输出的假 worker 子进程充当，定位链与能力自述的契约核对照真的走（conftest 的自述替身在这里换回真实现），只把定位链
 第 2 至 4 级摆成没有命中：两个引擎的状态都由第 1 级的显式覆写选定，没有覆写的即四级全 miss。每个状态下 doctor、list-engines 与 run 在
-同一进程里先后执行，比对它们对同一个引擎得出的结论。
+同一进程里先后执行，比对它们对同一个引擎得出的结论。停下的几个入口（run、本机 submit、plan、list-deterministic）在各状态下照各自既定的
+写法结束，由同一批假 worker 另行核对。
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shlex
@@ -66,9 +68,10 @@ if flag == "--match-steps":
 sys.exit(1)
 ''' % {"protocol": WORKER_PROTOCOL_VERSION}
 
-# 各状态的不可用原因里要出现的事实（哪个值、什么原因；引擎名另行断言）
+# 各状态的不可用原因里要出现的事实（哪个值、什么原因；引擎名另行断言）。起不来时带操作系统给的错误（拉起命令指向的文件没有执行权限）
+# 与成因提示，那个文件的路径另行断言
 _REASON_FACTS = {
-    "unstartable": ("起不来",),
+    "unstartable": ("起不来", os.strerror(errno.EACCES), "该命令不可执行或工作目录不可用？"),
     "nonzero": ("退出码 3", "unrecognized arguments: --capabilities", "以 worker 自己的报错为准"),
     "notjson": ("输出非 JSON", "hello, not json"),
     "nonobject": ("能力自述输出不是 JSON 对象", "读不出它的 worker 协议版本"),
@@ -192,7 +195,12 @@ def test_doctor_list_engines_and_run_preflight_agree_on_every_engine_state(nova,
 
     # ---- doctor --json ----
     rc = m.main(["doctor", "--json", *cloud_args, *steps_args])
-    by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
+    doc = json.loads(capsys.readouterr().out)
+    # 不为区分「没有定位到」与「定位到而不可用」加键（要区分的调用方读 list-engines --json）：顶层只有这两个键，每一行（引擎行、
+    # engines.any 与其余各行，三种结果都一样）只带契约页写的六个公共键。云端各段换成了替身，带结构化字段的 backend.data_versions 不出现
+    assert set(doc) == {"ok", "checks"}
+    assert [c for c in doc["checks"] if set(c) != {"section", "name", "ok", "required", "skipped", "detail"}] == []
+    by = {(c["section"], c["name"]): c for c in doc["checks"]}
     assert sorted(asked) == want_asked
     asked.clear()
     # ---- list-engines --json ----
@@ -244,6 +252,10 @@ def test_doctor_list_engines_and_run_preflight_agree_on_every_engine_state(nova,
             assert f"引擎 {engine} " in reason or modes[engine] == "timeout_bad", engine
             for fact in _REASON_FACTS[modes[engine]]:
                 assert fact in reason, (engine, fact)
+            if modes[engine] == "unstartable":
+                # 开头点明是这个引擎的 worker 起不来；操作系统给的错误点名那个不可执行的文件
+                assert reason.startswith(f"引擎 {engine} 的 worker 起不来"), engine
+                assert str(tmp_path / f"notexec-{engine}") in reason, engine
             # 只陈述事实：不带停下的入口另说的命令为什么停下
             assert "没有用它执行" not in reason and "数据版本相同的两方才能一起使用" not in reason, engine
         # 模型、目标与加载三行只对可用的引擎出，都是可选的展示项
@@ -335,8 +347,12 @@ def test_working_directory_from_the_locator_is_reported_by_both_entries_whether_
     if wd_exists:
         assert (row["ok"], row["detail"], nova["reason"]) == (True, located, None)
     else:
-        assert "引擎 novaact 的 worker 起不来" in nova["reason"]
-        assert (row["ok"], row["detail"]) == (False, f"{located}；{nova['reason']}")
+        reason = nova["reason"]
+        # 起不来的那一句：开头点明，带操作系统给的错误（点名那个不存在的工作目录）与成因提示
+        assert reason.startswith("引擎 novaact 的 worker 起不来")
+        assert os.strerror(errno.ENOENT) in reason and str(wd) in reason
+        assert "该命令不可执行或工作目录不可用？" in reason
+        assert (row["ok"], row["detail"]) == (False, f"{located}；{reason}")
 
     assert m.main(["list-engines"]) == 0
     nova_line = next(line for line in capsys.readouterr().out.splitlines() if "│ novaact" in line)
@@ -398,6 +414,73 @@ def test_override_that_cannot_be_parsed_and_bad_timeout_keep_each_entry_order(tm
     assert m.main(["list-engines", "--json"]) == 0
     nova = {r["engine"]: r for r in json.loads(capsys.readouterr().out)}["novaact"]
     assert nova["available"] is False and nova["cmd"] is None and _OVERRIDE_HINT in nova["hint"] and nova["reason"] is None
+    # 指引点名这个环境变量，并给出两条出路：修正引号，或取消它改用已安装的 worker
+    hint = nova["hint"]
+    assert "GHERKAI_WORKER_NOVAACT_CMD" in hint
+    assert "修正引号" in hint and "unset 它" in hint
+
+
+@pytest.mark.parametrize("state", ["missing", "unstartable", "notjson", "nonzero", "steps_broken"])
+def test_stopping_entries_keep_their_own_wording_for_each_kind_of_failure(state, tmp_path, monkeypatch, capsys, worker_env):
+    """feature 只用 novaact、midscene 正常时，run、本机 submit、plan 与 list-deterministic 对 novaact 的各类失败照各自既定的写法结束
+    （ADR 0037 决策 7「doctor」一段本机一条：这几个入口的输出不因 doctor 与 list-engines 用上同一处判断而改变；决策 3「miss 语义」条）：
+    - 四级全 miss：run 与 submit 写「引擎运行时缺失，拒绝运行：」接安装指引；plan 降级、以退出码 0 结束，标准错误只有一句
+      「（标注降级）」开头的警告（桌面 job 不出目标核对降级那一句）；
+    - 起不来、输出不是合法 JSON：run 与 submit 写「引擎 novaact 的 worker 自述失败，拒绝运行：」接那一次失败的消息，plan 降级；
+    - 以非零退出、带着 steps 目录时使用方 step 加载失败：四个入口都以退出码 2 结束（plan 带着解析到的 steps 目录问自述，在那一步就结束），
+      两种常见成因那一句在消息之后另起一行。
+    list-deterministic 在这三类失败下都以退出码 2 结束，标准错误里有那一次失败的消息。那一次失败的消息取 list-engines 对同一状态给的
+    hint 或 reason（同一处判断）。"""
+    worker_env("novaact", state)
+    worker_env("midscene", "available")
+    monkeypatch.chdir(tmp_path)
+    steps_args = []
+    if state == "steps_broken":
+        (tmp_path / "proj-steps").mkdir()
+        steps_args = ["--steps-dir", str(tmp_path / "proj-steps")]
+    feat = tmp_path / "n.feature"
+    feat.write_text('@engine:novaact\nFeature: f\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
+    monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("执行前预检拒绝时不应起 job"))
+    monkeypatch.setattr(m, "_start_background", lambda *a, **k: pytest.fail("执行前预检拒绝时不应起后台推进进程"))
+    assert m.main(["list-engines", "--json", *steps_args]) == 0
+    nova = {r["engine"]: r for r in json.loads(capsys.readouterr().out)}["novaact"]
+
+    def stderr_of(argv: list[str]) -> tuple[int, str]:
+        rc = m.main(argv)
+        return rc, capsys.readouterr().err
+
+    run = stderr_of(["run", str(feat), "--no-report", *steps_args])
+    submit = stderr_of(["submit", str(feat), "--report-dir", str(tmp_path / "r"), *steps_args])
+    plan = stderr_of(["plan", str(feat), *steps_args])
+    listed = stderr_of(["list-deterministic", "--engine", "novaact", *steps_args])
+    causes = compose.SELF_DESCRIBE_CAUSES
+    if state == "missing":
+        hint = nova["hint"]
+        for name, (rc, err) in (("run", run), ("submit", submit)):
+            assert (rc, err.splitlines()[-1]) == (2, f"引擎运行时缺失，拒绝运行：{hint}"), name
+        assert plan[0] == 0
+        assert len(plan[1].splitlines()) == 1 and plan[1].startswith("（标注降级）")
+        assert listed[0] == 2 and hint in listed[1]
+    elif state in ("unstartable", "notjson"):
+        reason = nova["reason"]
+        for name, (rc, err) in (("run", run), ("submit", submit)):
+            assert (rc, err.splitlines()[-1]) == (2, f"引擎 novaact 的 worker 自述失败，拒绝运行：{reason}"), name
+        assert plan[0] == 0 and plan[1].startswith("（标注降级）")
+        assert listed[0] == 2 and reason in listed[1]
+    else:
+        # list-engines 的原因是那一次失败的消息接成因（只陈述事实）；停下的入口在消息之后另起一行写成因。worker 的报错以换行结尾时
+        # 消息与成因之间是否隔着空行不在核对之内：只比对非空的行
+        def nonblank(err: str) -> list[str]:
+            return [line for line in err.splitlines() if line.strip()]
+
+        assert nova["reason"].endswith(causes)
+        failure = nova["reason"].removesuffix(causes).rstrip("\n")
+        for name, (rc, err) in (("run", run), ("submit", submit)):
+            assert (rc, nonblank(err)[-2:]) == (2, [f"引擎 novaact 的 worker 自述失败，拒绝运行：{failure}", causes]), name
+        # plan 在问自述那一步就结束：标准错误只有这两行
+        assert (plan[0], nonblank(plan[1])) == (2, [f"引擎 novaact 的 worker 自述失败，plan 拒绝出结果：{failure}", causes])
+        listed_lines = nonblank(listed[1])
+        assert listed[0] == 2 and listed_lines[-1] == causes and listed_lines[-2].endswith(failure)
 
 
 def test_doctor_tail_line_follows_the_kind_of_miss_not_its_wording(tmp_path, monkeypatch, capsys, worker_env):
@@ -463,15 +546,33 @@ def test_list_engines_reads_the_project_config_and_steps_dir(tmp_path, monkeypat
     assert cap.out == "" and "nope.toml" in cap.err
 
 
-def test_list_engines_human_table_shows_each_state_with_its_reason_or_hint(tmp_path, monkeypatch, capsys, worker_env):
-    """人读形态：每个引擎一行三种状态之一，不可用的写原因（与 --json 的 reason 同一句）、未定位到的写处置指引；退出码 0。"""
-    worker_env("novaact", "mismatch")
+def _table_rows(out: str) -> dict[str, list[str]]:
+    """list-engines 的人读表按列拆开：引擎 → [引擎, 状态, 拉起命令, 来源, 说明]，各格去掉两侧空白。测试里的输出宽度不折行，每个引擎恰好一行。"""
+    rows: dict[str, list[str]] = {}
+    for line in out.splitlines():
+        cells = [cell.strip() for cell in line.split("│")[1:-1]]
+        if cells and cells[0] in ("novaact", "midscene"):
+            rows[cells[0]] = cells
+    return rows
+
+
+@pytest.mark.parametrize("nova, mid", [("available", "mismatch"), ("mismatch", "missing")])
+def test_list_engines_human_table_shows_each_state_with_its_reason_or_hint(nova, mid, tmp_path, monkeypatch, capsys, worker_env):
+    """人读形态：每个引擎一行三种状态之一；可用的说明列是「-」，不可用的写原因（与 --json 的 reason 同一句），未定位到的写处置指引；
+    退出码 0。按列取格比对：「可用」是「不可用」的子串，按整行包含核不出状态列。"""
+    worker_env("novaact", nova)
+    worker_env("midscene", mid)
     monkeypatch.chdir(tmp_path)
     assert m.main(["list-engines", "--json"]) == 0
     rows = {r["engine"]: r for r in json.loads(capsys.readouterr().out)}
     assert m.main(["list-engines"]) == 0
-    out = capsys.readouterr().out
-    nova_line = next(line for line in out.splitlines() if "│ novaact" in line)
-    assert "不可用" in nova_line and rows["novaact"]["reason"] in nova_line
-    mid_line = next(line for line in out.splitlines() if "│ midscene" in line)
-    assert "未定位到" in mid_line and rows["midscene"]["hint"].split("。")[0] in mid_line
+    table = _table_rows(capsys.readouterr().out)
+    assert set(table) == {"novaact", "midscene"}
+    for engine, mode in (("novaact", nova), ("midscene", mid)):
+        status, note = table[engine][1], table[engine][4]
+        if mode == "available":
+            assert (status, note) == ("可用", "-"), engine
+        elif mode == "missing":
+            assert status == "未定位到" and rows[engine]["hint"].split("。")[0] in note, engine
+        else:
+            assert (status, note) == ("不可用", rows[engine]["reason"]), engine
