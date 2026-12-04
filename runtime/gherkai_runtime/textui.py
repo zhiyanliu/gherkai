@@ -19,6 +19,7 @@ from gherkai_core.termcolor import color_env_override
 from typing import Iterable, Sequence
 
 from rich import box
+from rich.cells import cell_len
 from rich.console import Console
 from rich.table import Table
 from rich.text import Text
@@ -53,7 +54,8 @@ def _stdout_is_tty() -> bool:
 
 
 def output_width() -> int:
-    """表格用的宽度：标准输出是终端时取其实际列数（取不到时 80；窄终端也按实际列数，让 rich 自行收窄），否则不折行。"""
+    """表格用的宽度：标准输出是终端时取其实际列数（取不到时 80），否则不折行。标识列在这个宽度里放不下时，表按放得下它们的宽度输出
+    （`render_table`）。"""
     if _stdout_is_tty():
         return max(20, shutil.get_terminal_size((80, 24)).columns)
     return NO_WRAP_WIDTH
@@ -88,20 +90,44 @@ def render_table(headers: Sequence[object], rows: Iterable[Sequence[object]], *,
                  wrap: Sequence[int] = (), width: int | None = None) -> str:
     """表头与各行 → 一段多行文本（末尾不带换行）。
 
-    `wrap` 列出允许在格内折行的列下标（说明类长文本）；其余列是标识列，永不折断。单元格可给字符串或已上色的
+    `wrap` 列出允许在格内折行的列下标（说明类长文本）；其余列是标识列，永不折断、也不截断。单元格可给字符串或已上色的
     Text；None 显示为 `-`。`width` 不给时按 `output_width()`（终端取列数，非终端不折行）。
+
+    标识列连同折行列的最小宽度在 `width` 里放不下时，表按放得下的宽度输出，超出终端的部分由终端折到下一行：标识（revision、digest、
+    scope 标识）要整条可读、可复制，按终端宽度硬收窄会把它们裁短成别的值（ADR 0047「表格」一条）。
     """
+    head = [_as_text(h) for h in headers]
+    body = [[_as_text(cell) for cell in row] for row in rows]
     table = Table(box=box.ROUNDED, show_header=True, header_style="", pad_edge=True)
-    for i, h in enumerate(headers):
+    for i, h in enumerate(head):
         if i in wrap:
-            table.add_column(_as_text(h), overflow="fold")
+            table.add_column(h, overflow="fold")
         else:
-            table.add_column(_as_text(h), no_wrap=True, overflow="ignore")
-    for row in rows:
-        table.add_row(*[_as_text(cell) for cell in row])
+            table.add_column(h, no_wrap=True, overflow="ignore")
+    for row in body:
+        table.add_row(*row)
     buf = io.StringIO()
-    _console(buf, width or output_width()).print(table)
+    _console(buf, max(width or output_width(), _width_keeping_identifiers(head, body, wrap))).print(table)
     return buf.getvalue().rstrip("\n")
+
+
+# 折行列至少留这么多格（一格是一个半角字符的宽度）：再窄每行只剩两三个汉字，读不成句
+_WRAP_COLUMN_FLOOR = 16
+
+
+def _cell_width(text: Text) -> int:
+    """一格内容不折行时占的显示宽度（多行内容取最宽的一行；东亚宽字符按两格计）。"""
+    return max((cell_len(line) for line in text.plain.split("\n")), default=0)
+
+
+def _width_keeping_identifiers(head: Sequence[Text], body: Sequence[Sequence[Text]], wrap: Sequence[int]) -> int:
+    """整张表至少要多宽，标识列才不被裁短：标识列各取自己最宽的一格，折行列取最宽的一格与 `_WRAP_COLUMN_FLOOR` 两者里小的，再加上
+    每列两侧各一格的留白与列之间、两端的框线。"""
+    total = len(head) + 1
+    for i, h in enumerate(head):
+        natural = max([_cell_width(h)] + [_cell_width(row[i]) for row in body if i < len(row)])
+        total += (min(natural, _WRAP_COLUMN_FLOOR) if i in wrap else natural) + 2
+    return total
 
 
 class TreeNode:

@@ -38,6 +38,35 @@ def test_identifier_columns_never_fold_but_wrap_columns_do():
     assert all(_shown(l) <= 70 for l in lines), lines     # 折的是说明列，整表仍守住宽度
 
 
+def test_identifier_columns_stay_whole_when_they_do_not_fit_the_width():
+    """标识列加起来比给的宽度还宽时不截断：表按放得下它们的宽度输出（ADR 0047「表格」一条）。照 list-workers 的七列摆：80 列的终端里
+    revision、digest、带标记的 variant、带括注的协议版本与表头都整条出现，折行的那一列在格内折成多行、每行至少留得下几个字，
+    各行的显示宽度仍然相同（框线不乱）。"""
+    headers = ["variant", "digest", "推送时间（UTC）", "worker 协议版本", "支持的测试目标", "会话预热", "revision"]
+    targets = "桌面网页、Android 网页（会话上限 148 分钟）、Android 应用（会话上限 148 分钟）"
+    rows = [["base *", "sha256:777777777777", "2026-09-08 12:00", "2", targets, "支持", "gherkai-novaact-worker:13"],
+            ["login", "sha256:666666666666", "2026-09-08 12:00", "2（与后端不同）", "桌面网页", "不支持", "gherkai-novaact-worker:7"]]
+    text = render_table(headers, rows, wrap=[4], width=80)
+    lines = text.splitlines()
+    for whole in ("base *", "sha256:777777777777", "2026-09-08 12:00", "2（与后端不同）", "不支持", "gherkai-novaact-worker:13",
+                  "gherkai-novaact-worker:7", "推送时间（UTC）", "worker 协议版本", "支持的测试目标", "会话预热", "revision"):
+        assert any(whole in l for l in lines), whole          # 每个标识与表头都整条在某一行里
+    row_of_13 = next(l for l in lines if "gherkai-novaact-worker:13" in l)
+    assert "base *" in row_of_13 and "sha256:777777777777" in row_of_13   # 同一行的几个标识仍在同一行
+    assert sum(1 for l in lines if "Android" in l or "分钟" in l) > 1      # 目标一列在格内折成多行
+    assert "".join(l.split("│")[5].strip() for l in lines if l.startswith("│")).replace(" ", "").startswith(
+        ("支持的测试目标" + targets).replace(" ", ""))                       # 折行不丢字：那一列各行接起来是表头加原文
+    assert len({_shown(l) for l in lines}) == 1 and _shown(lines[0]) > 80   # 比给的宽度宽，各行等宽
+
+
+def test_a_table_that_fits_keeps_the_given_width():
+    """放得下时照给的宽度排：标识列整条在，折行列用掉余下的宽度，整表不超过给的宽度。"""
+    text = render_table(["scope_id", "说明"], [["a.feature:3", "说明" * 40]], wrap=[1], width=60)
+    lines = text.splitlines()
+    assert "a.feature:3" in text and all(_shown(l) <= 60 for l in lines), lines
+    assert sum(1 for l in lines if "说明说明" in l) > 1
+
+
 def test_no_ansi_when_stdout_is_not_a_tty_and_none_shows_dash():
     text = render_table(["a", "b"], [["x", None]], width=80)
     assert "\x1b[" not in text
