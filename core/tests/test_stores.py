@@ -964,17 +964,18 @@ def test_job_state_message_round_trips_and_is_omitted_when_none(tmp_path: Path, 
 
 
 def test_a_run_state_without_jobs_is_unreadable_and_not_ended_as_passed(tmp_path: Path, lock_holder):
-    """运行态的 jobs 是判定轴上的键：缺键读不出（KeyError，`UNREADABLE_RECORD_ERRORS` 里的一类），不读成空（ADR 0037 决策 7「读的
-    一方」）。读成空的话，按本格式的模型算出的结束写会把这个 run 记成 passed；所以本机的结束写读到它即抛出，文件原样不动。jobs 为空列表
-    照常读出。"""
+    """运行态的 jobs 是判定轴上的键：缺键读不出（ValueError，`UNREADABLE_RECORD_ERRORS` 里的一类，说明与公共部分的同一句），不读成空
+    （ADR 0037 决策 7「读的一方」）。读成空的话，按本格式的模型算出的结束写会把这个 run 记成 passed；所以本机的结束写读到它即抛出，文件
+    原样不动。jobs 为空列表照常读出。"""
     from gherkai_core.serialize import UNREADABLE_RECORD_ERRORS, run_state_from_dict, run_state_to_dict
 
     meta = _sample_run("nojobs").run_meta
     state = RunState(run_id="nojobs", status=Status.RUNNING, jobs={j.scope_id: JobState(j.scope_id, Status.PENDING) for j in meta.jobs})
     d = run_state_to_dict(state)
     del d["jobs"]
-    with pytest.raises(KeyError):
+    with pytest.raises(ValueError) as raised:
         run_state_from_dict(d)
+    assert str(raised.value) == "job 清单缺失或形态不对"
     assert run_state_from_dict({**d, "jobs": []}).jobs == {}
 
     store = LocalRunStore(tmp_path / "runs", lock_holder=lock_holder)

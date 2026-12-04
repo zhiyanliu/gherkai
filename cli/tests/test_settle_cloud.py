@@ -976,6 +976,7 @@ def test_cloud_wrongly_typed_state_field_is_unreadable_alike_for_status_and_expl
 _REST_DAMAGE = {
     "job-status-unknown": lambda item: item["jobs"]["a"].update(status="queued"),
     "without-jobs": lambda item: item.pop("jobs"),
+    "jobs-not-a-container": lambda item: item.update(jobs="坏了"),
     "claim-count-not-an-integer": lambda item: item.update(claim_count="many"),
 }
 
@@ -1065,6 +1066,14 @@ def test_cloud_status_wait_on_a_finished_run_whose_rest_cannot_be_parsed_shows_i
     assert line.startswith(f"run {R5} 的运行状态记录读不出（") and line.endswith(
         f"本命令不能显示它：settle-runs 与 status --wait 不改动这条记录，请部署方核对运行状态表 {TABLE} 里这个 run 的记录。")
     assert _main(capsys, "explain", R5, *CLOUD) == (2, "", err)
+    if damage in ("without-jobs", "jobs-not-a-container"):
+        # jobs 缺失或不是 Map：括号里是公共部分对 jobs 读不出的那一句，不带解释器的报错原文
+        assert line.startswith(f"run {R5} 的运行状态记录读不出（job 清单缺失或形态不对），")
+        assert not any(raw in line for raw in ("indices", "has no attribute", "'jobs'"))
+    if damage == "job-status-unknown":
+        # job 的状态不是认得的取值：括号里点名这个 job 与读不出的是它的状态，不带枚举的报错原文
+        assert line.startswith(f"run {R5} 的运行状态记录读不出（运行态里 job a 的状态缺失或不是认得的状态值），"), line
+        assert "is not a valid" not in line
     assert cloud.item(R5) == before and cloud.lam.calls == []
 
 

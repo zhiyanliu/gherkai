@@ -367,6 +367,7 @@ def test_settle_runs_given_a_finished_run_skips_it_as_already_finished(tmp_path,
 _REST_DAMAGE = {
     "job-status-unknown": lambda d: d["jobs"][0].update(status="queued"),
     "without-jobs": lambda d: d.pop("jobs"),
+    "jobs-not-a-container": lambda d: d.update(jobs="坏了"),
     "claim-count-not-an-integer": lambda d: d.update(claim_count="many"),
 }
 
@@ -1416,6 +1417,15 @@ def test_status_wait_on_a_finished_run_whose_rest_cannot_be_parsed_shows_it_like
     rc = m.main(["explain", run_id, "--report-dir", str(root)])
     cap = capsys.readouterr()
     assert (rc, cap.out, cap.err.splitlines()) == (2, "", [sentence])
+    if damage in ("without-jobs", "jobs-not-a-container"):
+        # jobs 缺失或不是容器：括号里是公共部分对 jobs 读不出的那一句，不带解释器的报错原文
+        assert str(raised.value) == "job 清单缺失或形态不对"
+        assert not any(raw in line for line in (err, cap.err) for raw in ("indices", "has no attribute", "'jobs'"))
+    if damage == "job-status-unknown":
+        # job 的状态不是认得的取值：括号里点名这个 job 与读不出的是它的状态，不带枚举的报错原文
+        scope_id = json.loads((root / run_id / "run_state.json").read_text(encoding="utf-8"))["jobs"][0]["scope_id"]
+        assert str(raised.value) == f"运行态里 job {scope_id} 的状态缺失或不是认得的状态值"
+        assert not any("is not a valid" in line for line in (err, cap.err))
     assert _bytes(root, run_id) == before
 
 

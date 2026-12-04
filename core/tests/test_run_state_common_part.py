@@ -49,6 +49,8 @@ def test_it_returns_the_run_status_and_ignores_attributes_outside_the_common_par
             "b": {"status": "pending", "message": 3}}
     raw = _state("running", jobs, cloud=cloud, started_at=17, message={"x": 1}, claim_count="many", status_group="passed")
     assert common_run_status(raw, cloud=cloud) is Status.RUNNING
+    raw["status_group"] = "bogus"  # 不是认得的分组值
+    assert common_run_status(raw, cloud=cloud) is Status.RUNNING
     raw.pop("status_group")
     assert common_run_status(raw, cloud=cloud) is Status.RUNNING
 
@@ -80,6 +82,8 @@ def test_an_unreadable_common_part_names_what_cannot_be_read(cloud, change, what
     with pytest.raises(CommonPartUnreadable) as raised:
         common_run_status(raw, cloud=cloud)
     assert isinstance(raised.value, UNREADABLE_RECORD_ERRORS) and what in raised.value.what
+    if what == "job 清单" and not cloud:  # 本机的 jobs 不是列表：整句
+        assert raised.value.what == "job 清单缺失或形态不对"
 
 
 @pytest.mark.parametrize("cloud", [False, True], ids=["local", "cloud"])
@@ -91,9 +95,15 @@ def test_an_unfinished_run_with_an_unreadable_job_status_is_unreadable(cloud, en
 
 
 def test_the_local_jobs_must_be_a_list_of_objects_with_a_scope_id():
-    for jobs in ({"a": {"status": "pending"}}, ["a"], [{"status": "pending"}], [{"scope_id": 3, "status": "pending"}]):
-        with pytest.raises(CommonPartUnreadable, match="job 清单"):
-            common_run_status({"status": "pending", "jobs": jobs}, cloud=False)
+    """本机未结束的 run：jobs 不是列表、条目不是对象或没有字符串的 scope_id，公共部分读不出；jobs 不是列表或某个条目的 scope_id 是整数
+    时，`what` 是「job 清单缺失或形态不对」。"""
+    for status in ("pending", "running"):
+        for jobs, named in (({"a": {"status": "pending"}}, True), (["a"], False), ([{"status": "pending"}], False),
+                            ([{"scope_id": 3, "status": "pending"}], True)):
+            with pytest.raises(CommonPartUnreadable, match="job 清单") as raised:
+                common_run_status({"status": status, "jobs": jobs}, cloud=False)
+            if named:
+                assert raised.value.what == "job 清单缺失或形态不对", (status, jobs)
     assert common_run_status({"status": "pending", "jobs": []}, cloud=False) is Status.PENDING
 
 
@@ -110,10 +120,14 @@ def test_the_cloud_jobs_must_be_a_map_of_objects_and_the_write_seq_an_integer():
     assert common_run_status({"status": "pending", "jobs": [], "write_seq": "x"}, cloud=False) is Status.PENDING
 
 
-def test_a_record_that_is_not_an_object_is_unreadable():
+@pytest.mark.parametrize("cloud", [False, True], ids=["local", "cloud"])
+def test_a_record_that_is_not_an_object_is_unreadable(cloud):
+    """运行态本身不是对象：公共部分读不出；是 JSON 的 null 或列表时，`what` 是「运行态不是对象」。"""
     for raw in (None, [], "pending", 3):
-        with pytest.raises(CommonPartUnreadable):
-            common_run_status(raw, cloud=False)
+        with pytest.raises(CommonPartUnreadable) as raised:
+            common_run_status(raw, cloud=cloud)
+        if raw is None or raw == []:
+            assert raised.value.what == "运行态不是对象", raw
 
 
 def test_write_seq_of_reads_integers_and_tells_a_null_from_a_missing_attribute():
@@ -384,8 +398,76 @@ def test_a_required_field_absent_or_null_makes_a_local_state_unreadable(tmp_path
     with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
         store.load_run_state("r")
     assert isinstance(raised.value, CommonPartUnreadable) is (status == "running" and key == "scope_id"), raised.value
+    if not isinstance(raised.value, CommonPartUnreadable):
+        # 完整解析的说明点名字段，缺席与为 null 各一句；不是 KeyError 的原文（这一句经 `status`、`explain` 到使用方终端）
+        owner = "运行态" if where == "run" else "运行态里 job 条目"
+        assert (type(raised.value), str(raised.value)) == (ValueError, f"{owner}的 {key} {'缺失' if absent else '须为字符串'}")
     read = store.load_run_state_unless_finished("r")
     assert (read.finished, read.unreadable) == ((True, False) if status == "failed" else (False, True))
+
+
+# jobs 缺失或不是约定的容器形态的几种改法（本机是对象的列表，云端是以 scope_id 为键、值为对象的 Map），作用于两种形态各自的原始记录
+_JOBS_NOT_WELL_FORMED = {
+    "missing": _drop_jobs,
+    "a-string": _set(jobs="坏了"),
+    "a-number": _set(jobs=3),
+    "an-entry-not-an-object": lambda raw: raw.update(jobs=["a"] if isinstance(raw["jobs"], list) else {"a": "failed"}),
+}
+
+
+@pytest.mark.parametrize("damage", list(_JOBS_NOT_WELL_FORMED))
+def test_jobs_missing_or_not_well_formed_in_a_finished_run_say_the_common_part_sentence_on_both_run_stores(
+        tmp_path: Path, ddb_run_store, damage):
+    """已结束的 run 的 jobs 缺失或不是约定的容器形态：公共部分不核已结束的 run 的 jobs，按本格式的完整解析读到它，抛「读不出」口径之内的
+    异常，说明与公共部分对 jobs 读不出说的是同一句，不带解释器的报错原文（这一句经 `status`、`explain` 到使用方终端）。两个 run store
+    一样。"""
+    for store in _write_both(tmp_path, ddb_run_store, "failed", _JOBS_NOT_WELL_FORMED[damage]):
+        with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
+            store.load_run_state("r")
+        assert str(raised.value) == "job 清单缺失或形态不对", (type(store).__name__, raised.value)
+
+
+def _drop_job_status(raw: dict) -> None:
+    jobs = raw["jobs"]
+    (jobs[0] if isinstance(jobs, list) else jobs["a"]).pop("status")
+
+
+# 已结束的 run 里 job a 的状态读不出的几种改法，作用于两种形态各自的原始记录
+_JOB_STATUS_UNREADABLE = {
+    "absent": _drop_job_status,
+    "unknown": _job_status("queued"),
+    "null": _job_status(None),
+    "a-list": _job_status(["failed"]),
+}
+
+
+@pytest.mark.parametrize("damage", list(_JOB_STATUS_UNREADABLE))
+def test_a_job_status_that_cannot_be_read_in_a_finished_run_names_the_job_on_both_run_stores(
+        tmp_path: Path, ddb_run_store, damage):
+    """已结束的 run 里某个 job 条目的状态缺失或不是认得的取值：公共部分不核已结束的 run 的 jobs，按本格式的完整解析读到它，抛
+    ValueError，说明点名这个 job 与读不出的是它的状态，不带解释器或枚举的报错原文（这一句经 `status`、`explain` 到使用方终端）。两个
+    run store 同一句。"""
+    for store in _write_both(tmp_path, ddb_run_store, "failed", _JOB_STATUS_UNREADABLE[damage]):
+        with pytest.raises(ValueError) as raised:
+            store.load_run_state("r")
+        assert (type(raised.value), str(raised.value)) == (ValueError, "运行态里 job a 的状态缺失或不是认得的状态值"), (
+            type(store).__name__, raised.value)
+
+
+def test_a_full_parse_given_an_unreadable_run_status_says_the_common_part_sentence():
+    """完整解析的入口直接拿到 run 级状态读不出的记录（两个 run store 都先过公共部分，到不了这里）：抛 ValueError，说明与公共部分对 run 级
+    状态读不出说的是同一句，不带解释器或枚举的报错原文。"""
+    from gherkai_core.serialize import run_state_from_raw
+
+    for cloud in (False, True):
+        for change in (_set(status="cancelled"), lambda raw: raw.pop("status")):
+            raw = _state("failed", {"a": {"status": "failed"}}, cloud=cloud)
+            change(raw)
+            with pytest.raises(ValueError) as raised:
+                run_state_from_raw(raw, cloud=cloud)
+            with pytest.raises(CommonPartUnreadable) as common:
+                common_run_status(raw, cloud=cloud)
+            assert (type(raised.value), str(raised.value)) == (ValueError, common.value.what)
 
 
 def test_mixed_scope_id_types_in_a_finished_local_state_are_unreadable():

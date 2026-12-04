@@ -250,17 +250,17 @@ def test_local_list_runs_raises_when_an_entry_cannot_be_inspected(tmp_path: Path
 
 
 def test_local_list_runs_keeps_rows_with_null_message_and_empty_jobs(tmp_path: Path, lock_holder):
-    """历史运行态的合法形态不被类型校验误判：message 与 ended_at 显式为 null、jobs 为空映射或空列表，都能读出、不是不可读行。"""
+    """运行态的合法形态不被类型校验误判：message 与 ended_at 显式为 null、jobs 为空列表，都能读出、不是不可读行（本机的 jobs 约定是
+    对象的列表，判据在 `serialize.run_state_from_raw`）。"""
     store = LocalRunStore(tmp_path, lock_holder=lock_holder)
-    for rid, jobs in (("run-01", {}), ("run-02", [])):
-        _make(store, rid, Status.PASSED)
-        path = tmp_path / rid / "run_state.json"
-        d = json.loads(path.read_text(encoding="utf-8"))
-        d.update(message=None, ended_at=None, jobs=jobs)
-        path.write_text(json.dumps(d), encoding="utf-8")
-    rows = store.list_runs([Status.PASSED], limit=None)
-    assert _ids(rows) == ["run-02", "run-01"]
-    assert all(r.state is not None and r.state.status == Status.PASSED and r.state.message is None and r.state.ended_at is None for r in rows)
+    _make(store, "run-01", Status.PASSED)
+    path = tmp_path / "run-01" / "run_state.json"
+    d = json.loads(path.read_text(encoding="utf-8"))
+    d.update(message=None, ended_at=None, jobs=[])
+    path.write_text(json.dumps(d), encoding="utf-8")
+    [row] = store.list_runs([Status.PASSED], limit=None)
+    assert row.state is not None and row.state.status == Status.PASSED and row.state.message is None and row.state.ended_at is None
+    assert row.state.jobs == {}
 
 
 # ============================================================================
@@ -369,14 +369,14 @@ def test_ddb_list_runs_lists_wrongly_typed_fields_as_unreadable_and_unknown_vers
     meta = {"item_type": "META", "schema_version": Decimal(version), "cli_version": "1.5.0", "meta_json": "{}",
             "deadline_at": "2026-01-01T01:00:00+00:00"}
     for run_id, extra in (("run-07", {"started_at": 1731225600}), ("run-08", {"message": {"text": "m"}}),
-                          ("run-09", {"jobs": {"s": {"status": 3}}})):
+                          ("run-09", {"jobs": {"s": {"status": 3}}}), ("run-11", {"ended_at": 1731225600})):
         listing_table.put_item(Item={**_state_item(run_id, "passed"), **extra})
         listing_table.put_item(Item={"run_id": run_id, **meta})
     listing_table.put_item(Item=_state_item("run-10", "passed"))
     listing_table.put_item(Item={"run_id": "run-10", **meta, "cli_version": Decimal("1.5")})
 
     rows = {r.run_id: r for r in cloud_runs.list_runs([Status.PASSED], limit=None)}
-    for run_id in ("run-07", "run-08", "run-09"):
+    for run_id in ("run-07", "run-08", "run-09", "run-11"):
         assert (rows[run_id].status, rows[run_id].state, rows[run_id].header) == (Status.PASSED, None, (version, "1.5.0"))
     # 写出版本不是字符串：那一项为 None，头照读、不把数字转成版本串，这一行照常读得出；运行期限只按记录格式判断读不读
     assert rows["run-10"].state is not None and rows["run-10"].header == (version, None)
@@ -630,27 +630,29 @@ _ENDED = {"ended_at": "2026-07-01T00:05:00Z", "message": "后端写下的说明"
 
 
 def _ended_records() -> list:
-    """passed 分组里自新到旧七条：S 是公共部分读不出的（run 级状态不在七个取值之内，分组仍是 passed），U 是 run 级状态读得出而显示不了的
-    （本格式的起止时刻是数字、本格式的 job 状态不认识、别的格式的说明是对象），R 是可读的（本格式；别的格式与没有提交记录的经公共部分读，
-    条目与顶层另带公共部分之外的、本格式读不了的属性）。三条 R 都带结束时刻与 run 级说明。"""
+    """passed 分组里自新到旧八条：S 是公共部分读不出的（run 级状态不在七个取值之内，分组仍是 passed），U 是 run 级状态读得出而显示不了的
+    （本格式的起止时刻是数字、本格式的 job 状态不认识、别的格式的说明是对象、别的格式的结束时刻是数字），R 是可读的（本格式；别的格式与
+    没有提交记录的经公共部分读，条目与顶层另带公共部分之外的、本格式读不了的属性，r7 的 job 条目里会话标识是数字）。三条 R 都带结束时刻
+    与 run 级说明。"""
     return [
         (_raw_state("r9", "paused"), _THIS, "passed"),                                                  # S
         (_raw_state("r8", "passed", started_at=1731225600), _THIS, None),                               # U
         (_raw_state("r7", "passed", claim_count="many", future={"x": 1}, **_ENDED,
-                    jobs=[{"scope_id": "a", "status": "passed", "note": [1]}]), _OTHER, None),          # R
+                    jobs=[{"scope_id": "a", "status": "passed", "note": [1], "session_id": 7}]), _OTHER, None),  # R
         (_raw_state("r6", "passed", jobs=[{"scope_id": "a", "status": "queued"}]), _THIS, None),        # U
         (_raw_state("r5", "passed", high_water_mark="x", **_ENDED), None, None),                        # R
         (_raw_state("r4", "passed", message={"text": "m"}), _OTHER, None),                              # U
         (_raw_state("r3", "passed", detached=True, ended_at="2026-07-01T00:09:00Z", message="本格式的说明"),
          _THIS, None),                                                                                  # R
+        (_raw_state("r2", "passed", ended_at=1731225600), _OTHER, None),                                # U
     ]
 
 
 @pytest.mark.parametrize("limit, listed", [
     (1, ["r9", "r8", "r7"]),                      # r6 排在第 1 条可读的 r7 之后：不读、不列
     (2, ["r9", "r8", "r7", "r6", "r5"]),          # r4 排在第 2 条可读的 r5 之后：不读、不列
-    (3, ["r9", "r8", "r7", "r6", "r5", "r4", "r3"]),
-    (None, ["r9", "r8", "r7", "r6", "r5", "r4", "r3"]),
+    (3, ["r9", "r8", "r7", "r6", "r5", "r4", "r3"]),  # r2 排在第 3 条可读的 r3 之后：不读、不列
+    (None, ["r9", "r8", "r7", "r6", "r5", "r4", "r3", "r2"]),
 ])
 def test_both_run_stores_give_the_same_rows_and_read_heads_only_until_the_limit_is_met(
         request, tmp_path: Path, monkeypatch, limit, listed):
@@ -661,7 +663,7 @@ def test_both_run_stores_give_the_same_rows_and_read_heads_only_until_the_limit_
     assert _ids(rows) == listed and heads == reads == set(listed)
     by_id = {r.run_id: r for r in rows}
     assert by_id["r9"].status is None and by_id["r9"].state is None
-    for run_id in {"r8", "r6", "r4"} & set(listed):
+    for run_id in {"r8", "r6", "r4", "r2"} & set(listed):
         assert (by_id[run_id].status, by_id[run_id].state, by_id[run_id].detached) == (Status.PASSED, None, None)
     # 标出记录格式的行只经公共部分读：状态、起止时刻、说明与各 job 的状态，没有后台执行标记；本格式的行按本格式完整解析
     common = RunState(run_id="r7", status=Status.PASSED, started_at="2026-07-01T00:00:00Z",

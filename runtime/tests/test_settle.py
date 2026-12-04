@@ -823,7 +823,8 @@ def test_the_runs_to_settle_leave_out_listed_runs_that_read_back_finished():
 @pytest.mark.parametrize("backend", ["local", "cloud"])
 def test_the_runs_to_settle_are_scoped_by_the_run_status_on_both_backends(request, tmp_path, lock_holder, backend):
     """同一对不合约定的样本两端同一结果：run 级状态是 passed 而某个 job 的状态坏了的不在范围之内（已结束的 run 没有可处置的）；run 级
-    状态坏了的没有状态可归，在范围之内（云端这一条仍在 live 分组里，找得到）。可读、未结束的照常在其中。"""
+    状态坏了的没有状态可归，在范围之内（云端这一条仍在 live 分组里，找得到）。可读、未结束的照常在其中。云端另有一条 run 级状态读不出、
+    状态分组是终态值的：范围只经 live 分组找，它不在其中（ADR 0041 决策七「不合约定的记录」④）。"""
     open_id, ended_id, stateless_id = "20261121T120001Z-000001", "20261121T120002Z-000002", "20261121T120003Z-000003"
     if backend == "local":
         root = tmp_path / "reports"
@@ -850,6 +851,11 @@ def test_the_runs_to_settle_are_scoped_by_the_run_status_on_both_backends(reques
         target = cloud.target(listing=True)
     corrupt(ended_id, status="passed", job_status="queued")
     corrupt(stateless_id, status="paused")
+    if backend == "cloud":
+        grouped_id = "20261121T120004Z-000004"
+        cloud.run(grouped_id)
+        cloud.table.put_item(Item={**cloud.state_item(grouped_id), "status": "cancelled", "status_group": "aborted"})
+        assert grouped_id not in settle.unfinished_run_ids(target)
     assert settle.unfinished_run_ids(target) == [stateless_id, open_id]
     # 给出 run 标识时同一条判断（ADR 0054 决策八「处置的次序」）：不在范围里的那一条给出 already_finished，在范围里的读不出的给出 unreadable
     given = {rid: settle.settle_run(target, rid, clock=_fixed_clock(), dry_run=True).reason for rid in (ended_id, stateless_id)}

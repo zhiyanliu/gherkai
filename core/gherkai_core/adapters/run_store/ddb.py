@@ -79,15 +79,14 @@ from gherkai_core.serialize import (
     definition_from_json,
     definition_schema_version,
     full_run_state,
-    job_state_from_entry,
     listed_status,
     listing_deadline,
     listing_header,
     listing_row,
     run_meta_from_dict,
     run_meta_to_dict,
+    run_state_from_raw,
     run_state_read,
-    run_state_with_jobs,
     write_seq_of,
 )
 
@@ -294,10 +293,10 @@ def _state_scalars(state: RunState) -> dict:
 
 def _run_state_from_item(item: dict) -> RunState:
     """STATE item → RunState（jobs 原生 Map → dict[scope_id, JobState]，Map 的键即 scope_id）。读运行态的两种读法与列举共用这一处，
-    解析点只有一个。jobs 是判定轴上的属性、恒写：缺这个属性读不出（KeyError），不读成空（读成空会让结束写把这个 run 记成 passed，
-    ADR 0037 决策 7「读的一方」）。各属性的读法与类型的判据与本机同一处（`serialize.run_state_with_jobs`、`serialize.job_state_from_entry`）：
-    两个数值属性读回是 Decimal，转成 int；字符串属性读回是别的类型（如数值）即读不出。"""
-    return run_state_with_jobs(item, {sid: job_state_from_entry(sid, m) for sid, m in item["jobs"].items()})
+    解析点只有一个。各属性的读法与判据与本机同一处（`serialize.run_state_from_raw`）：jobs 缺失或不是以 scope_id 为键、值为对象的 Map
+    即读不出，说明与公共部分的同一句，不读成空（ADR 0037 决策 7「读的一方」）；两个数值属性读回是 Decimal，转成 int；字符串属性读回是
+    别的类型（如数值）即读不出。"""
+    return run_state_from_raw(item, cloud=True)
 
 
 def _item_at_failed_condition(error) -> dict | None:

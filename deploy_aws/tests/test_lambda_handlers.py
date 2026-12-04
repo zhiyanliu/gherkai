@@ -2991,6 +2991,27 @@ def test_a_run_written_in_another_format_is_ended_without_reading_the_rest_of_it
     del store
 
 
+@pytest.mark.parametrize("entry", sorted(_GATE_ENTRIES))
+def test_an_unfinished_run_without_status_group_or_write_seq_in_another_format_is_ended_through_the_gate(
+        cloud_env, fake_ecs, monkeypatch, entry):
+    """未结束的 STATE 缺状态分组与写入序号、头里的记录格式版本不是后端的：闸的第一步读得出（状态分组缺席不算读不出，ADR 0030 决定六
+    「runs 表只有一个 GSI」条），第二步以 error 变体结束这个 run：run 与 job 都为 error，状态分组按派生规则写成 error，写入序号从 0 起算
+    得 1；之后清扫一次。各入口相同。"""
+    _seed_run(cloud_env["runs"])
+    _change_head(cloud_env, "version-newer")
+    key = {"run_id": "run-1", "item_type": "STATE"}
+    cloud_env["runs"].update_item(Key=key, UpdateExpression="REMOVE status_group, write_seq")
+    fake_ecs.add("arn:task/1")
+    _forbid_advancing(monkeypatch)
+
+    assert _GATE_ENTRIES[entry]()["ok"] is True
+
+    item = cloud_env["runs"].get_item(Key=key, ConsistentRead=True)["Item"]
+    assert (item["status"], item["status_group"], item["write_seq"], item["jobs"]["a"]["status"]) == (
+        "error", "error", 1, "error")
+    _assert_swept_once(fake_ecs, stopped=["arn:task/1"])
+
+
 def test_a_run_that_records_another_worker_protocol_is_ended_and_its_running_task_stopped(cloud_env, fake_ecs, monkeypatch):
     """运行定义记下的 worker 协议版本不是后端的（ADR 0037 决策 7「后端遇到别的格式写出的 run」「保证的范围」）：有执行中的 job 时，
     run 与未结束的 job 都记 error、说明是协议版本那一句，执行中的 task 被停（StopTask 的说明不含超时哨兵），不推进、不生成报告；

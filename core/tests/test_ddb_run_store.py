@@ -337,6 +337,11 @@ def test_read_state_common_gives_the_four_outcomes_from_one_strongly_consistent_
     item = _state_item(ddb_run_store, "open")
     assert common.item == item
 
+    # 未结束的条目缺状态分组与写入序号同样读得出：状态分组只供索引查询，写入序号缺席时写入口以「仍没有这个属性」为条件
+    ddb_run_store._table.put_item(Item={k: v for k, v in item.items() if k not in ("status_group", "write_seq")})
+    common = ddb_run_store.read_state_common("open")
+    assert (common.status, common.ended) == ("pending", False)
+
     item.pop("status_group")
     ddb_run_store._table.put_item(Item={**item, "status": "passed", "jobs": {"s": {"status": "passed"}}})
     assert ddb_run_store.read_state_common("open").ended is True
@@ -371,7 +376,7 @@ def test_state_from_common_reads_the_rest_from_the_same_item_and_reports_it_unre
 
 
 def test_a_state_item_without_jobs_is_unreadable_and_not_ended_as_passed(ddb_run_store):
-    """STATE 缺 jobs 读不出（KeyError），不读成空（ADR 0037 决策 7「读的一方」，与本机 run_state.json 同一规则）：按本格式读运行态的
+    """STATE 缺 jobs 读不出，不读成空（ADR 0037 决策 7「读的一方」，与本机 run_state.json 同一规则）：按本格式读运行态的
     各处（读运行态、闸的第二步、按本格式的模型算出的结束写）都得到读不出，结束写不把它写成 passed，条目原样不动。"""
     from gherkai_core.adapters.run_store.ddb import RunStateUnreadable
     from gherkai_core.serialize import UNREADABLE_RECORD_ERRORS

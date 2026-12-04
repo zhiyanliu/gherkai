@@ -22,7 +22,7 @@ cost 只含 engine 报的原生量、不折美元（ADR 0024）；report_refs �
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from typing import Final
 
@@ -633,42 +633,87 @@ def state_integer(raw: dict, key: str, *, missing: int | None) -> int | None:
 
 
 def state_string(raw: dict, key: str, *, owner: str = "运行态", required: bool = False) -> str | None:
-    """运行态里字符串属性的读法，按模型的声明核类型：两个 run store 按本格式解析运行态（`run_state_with_jobs`、`job_state_from_entry`）与
+    """运行态里字符串属性的读法，按模型的声明核类型：两个 run store 按本格式解析运行态（`run_state_from_raw`、`job_state_from_entry`）与
     列举只经公共部分读的行（`_common_view`）都经这一处，同一条记录在两端读得出与读不出相同（ADR 0041 决策七「云端实现」条末）。
 
-    `required` 的属性（run 标识、本机 job 条目里的 scope_id）缺席抛 KeyError，为 null 与别的非字符串值同样不合；可省的属性缺席或为 null
-    读作 None，空串照原样读出。值不是字符串抛 ValueError，说明由 `owner`（这个属性属于哪一项）与属性名点明是哪个字段，不写读到的值在
-    解释器里是哪种类型：这一句经 `status`、`explain` 到使用方终端（ADR 0039）。"""
-    if required:
-        value = raw[key]
-    else:
-        value = raw.get(key)
-        if value is None:
-            return None
+    `required` 的属性（run 标识、本机 job 条目里的 scope_id）缺席、为 null 与别的非字符串值都不合；可省的属性缺席或为 null 读作 None，
+    空串照原样读出。不合即抛 ValueError，说明由 `owner`（这个属性属于哪一项）与属性名点明是哪个字段，缺席与类型不对各一句，不写读到的
+    值在解释器里是哪种类型，也不带解释器的报错原文：这一句经 `status`、`explain` 到使用方终端（ADR 0039）。"""
+    if key not in raw:
+        if required:
+            raise ValueError(f"{owner}的 {key} 缺失")
+        return None
+    value = raw[key]
+    if value is None and not required:
+        return None
     if not isinstance(value, str):
         raise ValueError(f"{owner}的 {key} 须为字符串")
     return value
 
 
 def job_state_from_entry(scope_id: str, entry: dict) -> JobState:
-    """运行态里一个 job 条目 → JobState，两个 run store 按本格式解析运行态时共用这一处：本机 jobs 列表里的一项（scope_id 取自条目，调用方
-    已按 `state_string` 核过），云端 jobs Map 里的一项（scope_id 是 Map 的键，条目里没有这一项）。状态须为认得的取值，其余属性按 JobState
-    的声明核类型（`state_string`）；不合即抛「读不出」口径之内的异常（`UNREADABLE_RECORD_ERRORS`）。"""
+    """运行态里一个 job 条目 → JobState，两个 run store 按本格式解析运行态时经这一处（`run_state_from_raw`）：本机 jobs 列表里的一项
+    （scope_id 取自条目，已按 `state_string` 核过），云端 jobs Map 里的一项（scope_id 是 Map 的键，条目里没有这一项）。状态须为认得的取值
+    （`_status_of`），其余属性按 JobState 的声明核类型（`state_string`）；不合即抛 ValueError，说明点名这个 job 与不合的那一项，属「读不出」
+    的口径（`UNREADABLE_RECORD_ERRORS`）。"""
     owner = f"运行态里 job {scope_id} "
-    return JobState(scope_id=scope_id, status=Status(entry["status"]),
+    status = _status_of(entry)
+    if status is None:
+        raise ValueError(f"{owner}的状态缺失或不是认得的状态值")
+    return JobState(scope_id=scope_id, status=status,
                     session_id=state_string(entry, "session_id", owner=owner),
                     claimed_at=state_string(entry, "claimed_at", owner=owner),
                     result_id=state_string(entry, "result_id", owner=owner),
                     message=state_string(entry, "message", owner=owner))
 
 
-def run_state_with_jobs(raw: dict, jobs: dict[str, JobState]) -> RunState:
-    """运行态的 run 级属性连同读好的 jobs → RunState，两个 run store 按本格式解析运行态时共用这一处；jobs 由调用方按各自的容器形态读出
-    （本机是列表、云端是 Map，每一项经 `job_state_from_entry`）。run 标识、起止时刻与 run 级说明按 RunState 的声明核类型（`state_string`），
-    两个整数属性经 `state_integer`；不合即抛「读不出」口径之内的异常。"""
+# run 级状态读不出时的说明：公共部分的解析（`common_run_status`）与按本格式的完整解析（`run_state_from_raw`）同用这一句。
+_RUN_STATUS_UNREADABLE: Final = "run 级状态缺失或不是认得的状态值"
+
+
+def _status_of(raw: dict) -> Status | None:
+    """记录里的一个状态值（run 级的，或一个 job 条目的 `status`）：是七个取值之一的字符串即给出对应的 Status，缺失或别的值为 None。
+    公共部分的解析与按本格式的完整解析同用这一处，一个状态值认不认得只有一套判据；说明由调用方按自己读的是哪一项给出，不带解释器
+    或枚举的报错原文（ADR 0039）。"""
+    value = raw.get("status")
+    if not isinstance(value, str) or value not in COMMON_STATUS_VALUES:
+        return None
+    return Status(value)
+
+
+# 运行态的 jobs 缺失或不是约定的容器形态时的说明：公共部分的解析（`_common_job_statuses`）与按本格式的完整解析（`run_state_from_raw`）
+# 同用这一句。它经 `status`、`explain` 到使用方终端（ADR 0039），只点名读不出的那一项，不带解释器的报错原文。
+_JOBS_NOT_WELL_FORMED: Final = "job 清单缺失或形态不对"
+
+
+def _state_job_entries(raw: dict, *, cloud: bool) -> Iterator[tuple[str, dict]]:
+    """按本格式完整解析时 jobs 的各条目，依次给出（scope_id, 条目）。jobs 是判定轴上的键、恒写：缺失或不是约定的容器形态（本机是对象的
+    列表，云端是以 scope_id 为键、值为对象的 Map），在给出第一项之前抛 ValueError（`_JOBS_NOT_WELL_FORMED`），不读成空（读成空会让结束写
+    把这个 run 记成 passed，ADR 0037 决策 7「读的一方」）。本机条目的 scope_id 按 `state_string` 核，云端的是 Map 的键。"""
+    jobs = raw.get("jobs")
+    if cloud:
+        if not isinstance(jobs, dict) or not all(isinstance(entry, dict) for entry in jobs.values()):
+            raise ValueError(_JOBS_NOT_WELL_FORMED)
+        yield from jobs.items()
+        return
+    if not isinstance(jobs, list) or not all(isinstance(entry, dict) for entry in jobs):
+        raise ValueError(_JOBS_NOT_WELL_FORMED)
+    for entry in jobs:
+        yield state_string(entry, "scope_id", owner="运行态里 job 条目", required=True), entry
+
+
+def run_state_from_raw(raw: dict, *, cloud: bool) -> RunState:
+    """按本格式完整解析一份运行态 → RunState，两个 run store 都经这一处（本机 `run_state_from_dict`，云端 `ddb._run_state_from_item`）；
+    `raw` 是本机 run_state.json 解析出的对象（`cloud` 为 False）或云端的 STATE 条目（`cloud` 为 True），调用方都已按公共部分解析过它。
+    jobs 的容器形态在这里核（`_state_job_entries`），每个条目经 `job_state_from_entry`，内存模型里是以 scope_id 为键的 Map（ADR 0030）。run 标识、起止时刻与 run 级说明按 RunState 的声明核类型（`state_string`），两个整数属性经
+    `state_integer`；不合即抛「读不出」口径之内的异常。"""
+    jobs = {scope_id: job_state_from_entry(scope_id, entry) for scope_id, entry in _state_job_entries(raw, cloud=cloud)}
+    status = _status_of(raw)
+    if status is None:
+        raise ValueError(_RUN_STATUS_UNREADABLE)
     return RunState(
         run_id=state_string(raw, "run_id", required=True),
-        status=Status(raw["status"]),
+        status=status,
         jobs=jobs,
         started_at=state_string(raw, "started_at"),
         ended_at=state_string(raw, "ended_at"),
@@ -680,13 +725,9 @@ def run_state_with_jobs(raw: dict, jobs: dict[str, JobState]) -> RunState:
 
 
 def run_state_from_dict(d: dict) -> RunState:
-    # JSON 里 jobs 是 list；内存模型是 Map（scope_id → JobState，ADR 0030）——读回时按 scope_id 重建 Map。jobs 是判定轴上的键、恒写：
-    # 缺键读不出（KeyError），不读成空（读成空会让结束写把这个 run 记成 passed，ADR 0037 决策 7「读的一方」）
-    jobs: dict[str, JobState] = {}
-    for entry in d["jobs"]:
-        scope_id = state_string(entry, "scope_id", owner="运行态里 job 条目", required=True)
-        jobs[scope_id] = job_state_from_entry(scope_id, entry)
-    return run_state_with_jobs(d, jobs)
+    """run_state.json 的内容 → RunState（本机按本格式的完整解析）。JSON 里 jobs 是 list，读回时按 scope_id 重建 Map；判据见
+    `run_state_from_raw`。"""
+    return run_state_from_raw(d, cloud=False)
 
 
 # run_state.json 里属于 RunState 模型的顶层键：`run_state_to_dict` 与 `run_state_from_dict` 读写的就是这些键，单一事实源在此。本机 run store 的每个写入口把文件里
@@ -751,18 +792,18 @@ def _common_job_statuses(raw: dict, *, cloud: bool) -> dict[str, Status]:
     jobs = raw.get("jobs")
     if cloud:
         if not isinstance(jobs, dict):
-            raise CommonPartUnreadable("job 清单缺失或形态不对")
+            raise CommonPartUnreadable(_JOBS_NOT_WELL_FORMED)
         entries = list(jobs.items())
     else:
         if not isinstance(jobs, list) or not all(isinstance(e, dict) and isinstance(e.get("scope_id"), str) for e in jobs):
-            raise CommonPartUnreadable("job 清单缺失或形态不对")
+            raise CommonPartUnreadable(_JOBS_NOT_WELL_FORMED)
         entries = [(e["scope_id"], e) for e in jobs]
     statuses: dict[str, Status] = {}
     for scope_id, entry in entries:
-        value = entry.get("status") if isinstance(entry, dict) else None
-        if not isinstance(value, str) or value not in COMMON_STATUS_VALUES:
+        status = _status_of(entry) if isinstance(entry, dict) else None
+        if status is None:
             raise CommonPartUnreadable("某个 job 的状态缺失或不是认得的状态值")
-        statuses[scope_id] = Status(value)
+        statuses[scope_id] = status
     return statuses
 
 
@@ -778,14 +819,14 @@ def common_run_status(raw, *, cloud: bool) -> Status:
     的行另核（`state_string`）；条目与顶层里的其余属性（云端的认领标记、别的格式的属性）不理会；云端的状态分组不核，它只供索引查询。"""
     if not isinstance(raw, dict):
         raise CommonPartUnreadable("运行态不是对象")
-    status = raw.get("status")
-    if not isinstance(status, str) or status not in COMMON_STATUS_VALUES:
-        raise CommonPartUnreadable("run 级状态缺失或不是认得的状态值")
-    if status in UNFINISHED_STATUS_VALUES:
+    status = _status_of(raw)
+    if status is None:
+        raise CommonPartUnreadable(_RUN_STATUS_UNREADABLE)
+    if status.value in UNFINISHED_STATUS_VALUES:
         _common_job_statuses(raw, cloud=cloud)
         if cloud:
             write_seq_of(raw)
-    return Status(status)
+    return status
 
 
 def listed_status(raw, *, cloud: bool) -> Status | None:

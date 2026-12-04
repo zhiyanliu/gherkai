@@ -35,7 +35,7 @@ from gherkai_core.model import Job, JobResult, JobState, RunMeta, RunState, Scen
 from gherkai_core.project import DEADLINE_TIMEOUT_MESSAGE
 from gherkai_core.reconcile import TickOutcome, generate_report_from_record, tick, write_report_from_record
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
-from gherkai_core.serialize import instant_to_iso
+from gherkai_core.serialize import UNREADABLE_RECORD_ERRORS, instant_to_iso
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.fake_engine import FAR_DEADLINE
 
@@ -1569,3 +1569,36 @@ def test_an_expiry_end_write_refused_then_an_unfinished_run_that_cannot_be_read_
         tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(41),
              result_store=_RecordingResultStore())
     assert store.writes == ["project_state", "end_run"]
+
+
+def _set_the_claim_count_of_an_unfinished_run(inner) -> None:
+    """把 run-1 的运行态里的认领计数改成不是整数的值，run 级状态照旧未结束：公共部分读得出、其余部分按本格式解析不了。"""
+    import json as _json
+
+    if isinstance(inner, LocalRunStore):
+        path = inner._root / "run-1" / "run_state.json"
+        path.write_text(_json.dumps({**_json.loads(path.read_text(encoding="utf-8")), "claim_count": "many"}), encoding="utf-8")
+        return
+    inner._table.update_item(Key={"run_id": "run-1", "item_type": "STATE"}, UpdateExpression="SET claim_count = :v",
+                             ExpressionAttributeValues={":v": "many"})
+
+
+@pytest.mark.parametrize("damage", [_damage_the_jobs_of_an_unfinished_run, _set_the_claim_count_of_an_unfinished_run],
+                         ids=["common-part-unreadable", "rest-unreadable"])
+def test_a_round_on_an_unfinished_run_that_cannot_be_read_raises_the_parse_error(any_store, tmp_path, damage):
+    """每一轮的第一次读读到 run 未结束而运行态读不出（公共部分读不出，或公共部分读得出而其余部分解析不了）：抛解析的原异常，与
+    `load_run_state` 对同一条记录抛出的类型与说明相同；不按继续推进返回，不读事件、不发任何写。两个 RunStore 一样。"""
+    meta, log, store = _setup(tmp_path, "a", "b", store=any_store)
+    damage(store.inner)
+    with pytest.raises(UNREADABLE_RECORD_ERRORS) as loaded:
+        store.inner.load_run_state("run-1")
+    event_reads: list[None] = []
+    real_records = log.records
+    log.records = lambda: event_reads.append(None) or real_records()
+
+    with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
+        tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(0, 1),
+             result_store=_RecordingResultStore())
+
+    assert (type(raised.value), str(raised.value)) == (type(loaded.value), str(loaded.value))
+    assert event_reads == [] and store.writes == []
