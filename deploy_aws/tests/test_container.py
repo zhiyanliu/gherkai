@@ -241,6 +241,11 @@ real_docker = pytest.mark.skipif(not _docker_ok(), reason="需要可用的 docke
 _NEVER_PUSHED_BASE = "alpine:3.21"
 
 
+def _has_local_content(ref: str, platform: str) -> bool:
+    """本机的镜像存储里有没有这个引用在指定平台上的内容（`docker image inspect --platform`；引擎不认这个选项时按没有处理）。"""
+    return subprocess.run(["docker", "image", "inspect", "--platform", platform, ref], capture_output=True).returncode == 0
+
+
 @pytest.fixture(scope="module")
 def never_pushed_image():
     """现构建一个只属于本次测试、从未推送过的极小 linux/amd64 镜像，返回 (repo, ref)，用完删除。
@@ -291,6 +296,10 @@ def test_real_arm64_image_is_rejected_by_the_platform_gate():
     engine = resolve_container_engine()
     assert subprocess.run(["docker", "pull", "--platform", "linux/arm64", "alpine:3.20"],
                           capture_output=True).returncode == 0, "拉 arm64 alpine 失败（需要网络）"
+    if _has_local_content("alpine:3.20", TARGET_PLATFORM):
+        # containerd 镜像存储按内容寻址：本机别的镜像引用着 alpine:3.20 的 linux/amd64 内容时，它一直在本机，这条用例的
+        # 「本机没有 linux/amd64 的内容」前提不成立（不强行删除：那会连带删掉别的镜像的内容）
+        pytest.skip("本机的镜像存储里已有 alpine:3.20 的 linux/amd64 内容，「只拉了 arm64」的前提不成立")
     info = engine.inspect("alpine:3.20")
     assert info.exists and not info.matches_target_platform(), info
     if info.multi_platform:

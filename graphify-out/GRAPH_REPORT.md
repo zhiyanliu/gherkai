@@ -1,17 +1,17 @@
 # Graph Report - yaozhou  (2026-12-04)
 
 ## Corpus Check
-- 534 files · ~1,248,237 words
+- 534 files · ~1,248,411 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 31 file(s) not represented in the graph (top: (none) 17, .feature 7, .xml 6)
 
 ## Summary
-- 18594 nodes · 45632 edges · 593 communities (431 shown, 162 thin omitted)
+- 18594 nodes · 45637 edges · 606 communities (437 shown, 169 thin omitted)
 - Extraction: 91% EXTRACTED · 9% INFERRED · 0% AMBIGUOUS · INFERRED: 4041 edges (avg confidence: 0.89)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `c1825306`
+- Built from commit: `4609e412`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -21,7 +21,7 @@
 - test_persist.py
 - stderr-outlets.test.mts
 - Path
-- query_capabilities
+- test_compose.py
 - test_schedule.py
 - test_skill.py
 - test_status_group.py
@@ -36,7 +36,7 @@
 - test_the_truncation_summary_names_each_job_left_unhandled_with_its_own_cause
 - test_deploy_cmd.py
 - test_wire.py
-- test_compose.py
+- _FakeDdbClient
 - test_doc_rules_check.py
 - settle.py
 - os
@@ -76,7 +76,7 @@
 - test_tunnel_host.py
 - codex_usage.py
 - guard.test.mts
-- test_provider.py
+- test_deploy_warns_about_missing_container_engine_only_for_pure_release_versions
 - test_plan_marks_hit_without_handle_on_scope_target_as_ai
 - StepResult
 - surface-desktop.mts
@@ -89,7 +89,7 @@
 - _fixed_clock
 - policy_instant
 - test_settle_runs.py
-- _RecUploader
+- 03-midscene-grounding.ts
 - test_subprocess_engine.py
 - test_lambda_handlers.py
 - test_tunnel_warmup.py
@@ -135,7 +135,7 @@
 - Job
 - initial_run_state
 - with
-- build_fargate_engines
+- log
 - core/tests/test_redact.py
 - test_fargate_engine.py
 - .records
@@ -181,7 +181,7 @@
 - ddb_capacity.py
 - Graphify Refresh Script
 - tunnel.py
-- compare_data_versions
+- _Deleted
 - read-points.test.mts
 - Cooperative Stop Design
 - _Worker
@@ -241,7 +241,7 @@
 - precheck_job
 - Index Wait Script
 - gherkai Workspace Root
-- warmup.mts
+- appium.test.mts
 - _Daemon
 - app_upload.py
 - Execution Backend
@@ -257,14 +257,14 @@
 - reconciler.py
 - device/surface.test.mts
 - _seed_claimed_run
-- test_names_worker.py
+- test_deterministic.py
 - parametrize
 - _advance
 - skill_install.py
 - bin.mts
 - jobs
 - JobSource
-- read_backend_release
+- test_backend_data_versions.py
 - cloud
 - Bundled JetBrains Mono WOFF2 Subsets
 - xcuitest.mts
@@ -279,7 +279,7 @@
 - parametrize
 - test_cloud_failure_before_the_end_write_says_nothing_was_recorded
 - runScope
-- deterministic.py
+- deterministic
 - test_read_resource.py
 - build_diagrams.mjs
 - exit_observer.py
@@ -303,9 +303,9 @@
 - image-gate
 - include
 - _FakeTunnelService
-- BackendDataVersions
+- deterministic.py
 - 决策
-- read_backend_data_versions
+- xcuitest.test.mts
 - wire.py
 - steps
 - _handle_timeout
@@ -325,7 +325,7 @@
 - cli.py
 - parametrize
 - test_engines_matrix.py
-- gherkai_runtime/data_versions.py
+- _CdkWritingContext
 - _ReadRecorder
 - parent-watchdog.mts
 - test_container.py
@@ -371,20 +371,20 @@
 - test_cloud_failure_before_the_end_write_says_nothing_was_recorded
 - test_skill_deploy_tokens.py
 - sleep.mts
-- test_missing_cli_version_writes_unknown_into_the_stamp
+- _each_run
 - _spy_settles
-- TargetSurface
+- aws
 - _HeartbeatFeed
-- 推进权与状态投影：ADR 写回的结果与实装线索
+- build_fargate_engines
 - test_both_reports_come_from_the_same_snapshot_even_when_a_request_completes_after_the_command_returns
 - _StubEcs
 - codex_review.py
 - test_whole_jobs_writes_do_not_write_back_a_model_key_the_new_state_omits
 - .calls
 - WorkerVariantError
-- parametrize
+- _context_pairs
 - reconciler.py
-- Spy
+- test_list_workers_compares_only_the_interface_version
 - _StagedCreator
 - ./deterministic.steps.mjs
 - 逐条
@@ -416,7 +416,7 @@
 - test_project.py
 - DriverAdapter
 - _BackendProbes
-- _out
+- seed_backend
 - _wire_capture
 - parametrize
 - test_cloud_explain_says_the_same_thing_about_an_aws_error_on_any_read_of_the_runs_table
@@ -474,7 +474,7 @@
 - surface.mts
 - DevicePartsEnv
 - test_cli_json_contract.py
-- ssm_device_farm_project_path
+- parametrize
 - test_interrupt_process.py
 - test_cloud_submit_stops_waiting_for_the_daemon_after_the_close_limit
 - _build_selector
@@ -569,7 +569,7 @@
 - RunListingIncomplete
 - test_an_exception_whose_response_has_an_unexpected_shape_is_raised_unchanged
 - test_devicefarm.py
-- test_set_default_has_written_the_pointer_by_the_time_it_reads_the_other_engines_record
+- match_batch
 - local_root
 - _CountedStopHandle
 - _advancer_stmts
@@ -588,14 +588,27 @@
 - .__init__
 - test_prefix_limit_is_derived_from_the_scheduler_role_name
 - test_a_run_ended_elsewhere_between_the_read_and_the_cloud_end_write_is_already_finished
-- Provider
+- test_provider.py
 - _interrupt_prompt
 - _GoneAtTheEndWrite
 - _ParkedChecks
 - holders
 - test_projection_writes_only_hwm_run_status_and_jobs
 - test_each_combination_gets_its_reason_and_only_the_settled_ones_write
-- __getattr__
+- list_registry
+- run 处置：settle-runs 与 status --wait
+- DeterministicKeywordMismatch
+- _all_option_dests
+- CountingEcs
+- ReadingSsm
+- 词表与退役词
+- 行为文档（随所改行为的实装批同一提交改）
+- deterministic_steps.py
+- test_match_batch_rejects_whole_batch_on_bad_item_shape
+- ContainerError
+- 报告
+- test_provider_doctor_reports_toolchain
+- 收尾
 - ADR 0024: worker–core 协议
 
 ## God Nodes (most connected - your core abstractions)
@@ -671,7 +684,7 @@
 - **云端一次改动的传播：载体 → 镜像真值源 → 证据落点** — docs_internals_cloud_backend_carriers, docs_internals_cloud_backend_carriers_revision_pinning, docs_internals_deterministic_step_lifecycle_registry, docs_internals_artifacts_and_evidence_evidence_deref [INFERRED 0.70]
 - **agent 驾驭面：机读输出 + 证据 + 教材 + 文案纪律** — docs_adr_0041_agent_facing_cli_affordances_json_contract, docs_adr_0042_step_evidence_and_explain_explain, docs_adr_0043_agent_skill_for_driving_gherkai_derived_copy, docs_adr_0039_user_facing_surfaces_no_internal_references_message_guardrail [INFERRED 0.80]
 
-## Communities (593 total, 162 thin omitted)
+## Communities (606 total, 169 thin omitted)
 
 ### Community 0 - "guard.mts"
 Cohesion: 0.05
@@ -693,9 +706,9 @@ Nodes (65): ALIAS_ASSIGNMENTS, Bindings, bindingsOf(), CONSOLE_STDERR, DECLARATI
 Cohesion: 0.02
 Nodes (71): _assert_left_running(), _deadline_mid_run(), script_a(), _detail_files(), _end_by_settling(), _end_locally(), end_it(), _execution() (+63 more)
 
-### Community 5 - "query_capabilities"
-Cohesion: 0.04
-Nodes (40): engine_min_grace(), match_deterministic(), query_capabilities(), _caps_json(), _fake_caps_proc(), _targets_payload(), test_ask_worker_cwd_not_a_directory_is_unavailable(), test_ask_worker_no_payload_entry_does_not_inherit_stdin() (+32 more)
+### Community 5 - "test_compose.py"
+Cohesion: 0.02
+Nodes (87): engine_min_grace(), _find_worker_spec(), is_pure_release(), match_deterministic(), nova_act_timeout_s(), query_capabilities(), resolve_region(), resolve_worker_cmd() (+79 more)
 
 ### Community 6 - "test_schedule.py"
 Cohesion: 0.03
@@ -715,7 +728,7 @@ Nodes (77): Target, FeatureSource, plan(), PlanConfig, _cfg(), _outline(), _plan
 
 ### Community 10 - "workers.py"
 Cohesion: 0.03
-Nodes (70): Aws, _backend_release(), cleanup_pass(), CleanupOutcome, _clear_retired_at_after_mapping(), _cli_release(), _connect(), _default_variant_text() (+62 more)
+Nodes (67): ssm_worker_template_path(), _backend_release(), cleanup_pass(), CleanupOutcome, _clear_retired_at_after_mapping(), _cli_release(), _connect(), _default_variant_text() (+59 more)
 
 ### Community 11 - "_FakeEcs"
 Cohesion: 0.03
@@ -727,7 +740,7 @@ Nodes (77): other(), _assert_created(), _client_error(), _deep_meta(), _doc_meta
 
 ### Community 13 - "_run_step"
 Cohesion: 0.05
-Nodes (43): _classify_act_error(), _emit_step_done(), _run_scenario(), _run_step(), _ActBoom, _done(), _FakeNova, _FakeResult (+35 more)
+Nodes (42): _classify_act_error(), _run_scenario(), _run_step(), _ActBoom, _done(), _FakeNova, _FakeResult, _Meta (+34 more)
 
 ### Community 14 - "gherkai_cli/__main__.py"
 Cohesion: 0.02
@@ -753,9 +766,9 @@ Nodes (26): _FakeEP, _patch_eps(), _StubProvider, test_cli_does_not_import_aws_c
 Cohesion: 0.03
 Nodes (73): decode_event_line(), event_from_line(), _event_from_value(), _kind_word(), _ev(), _line(), _nested(), _optional_paths() (+65 more)
 
-### Community 20 - "test_compose.py"
-Cohesion: 0.03
-Nodes (67): _find_worker_spec(), is_pure_release(), resolve_region(), resolve_worker_cmd(), _aws_client_error(), _ErrDdb, _FakeDdbClient, _FakeEcsClient (+59 more)
+### Community 20 - "_FakeDdbClient"
+Cohesion: 0.06
+Nodes (29): _aws_client_error(), _CountingLambda, _ErrDdb, _FakeDdbClient, _FakeEcsClient, _FakeLambdaClient, _preflight_cap(), test_preflight_all_present_returns_none() (+21 more)
 
 ### Community 21 - "test_doc_rules_check.py"
 Cohesion: 0.10
@@ -774,7 +787,7 @@ Cohesion: 0.07
 Nodes (28): 小结, 逐条, 隧道（0035）与两种 `submit` 的新流程, 隧道-3（mixed，L）, AdvancerInput, AdvancerReport, _decode(), decode_advancer_input() (+20 more)
 
 ### Community 25 - "ensure_workflow_definition"
-Cohesion: 0.09
+Cohesion: 0.08
 Nodes (15): ensure_workflow_definition(), main(), _fmt_seconds(), run(), _time_worked_s(), _FakeNovaActClient, exceptions, ConflictException (+7 more)
 
 ### Community 26 - "_submit_cloud"
@@ -791,7 +804,7 @@ Nodes (24): _absolute(), _default_model_claims(), _default_model_ids(), _link_ta
 
 ### Community 29 - "Provider"
 Cohesion: 0.05
-Nodes (11): readonly_flag_conflict(), cdk_command(), check_cdk(), check_node(), context_cache_path(), _make_sts_client(), _node_major(), test_cdk_command_prefers_path_cdk_then_npx() (+3 more)
+Nodes (5): readonly_flag_conflict(), cdk_command(), check_cdk(), _make_sts_client(), test_cdk_command_prefers_path_cdk_then_npx()
 
 ### Community 30 - "device_reprobe.mts"
 Cohesion: 0.05
@@ -807,7 +820,7 @@ Nodes (52): selection_label(), selection_to_dict(), _available_step_targets(), t
 
 ### Community 34 - "test_worker_variant.py"
 Cohesion: 0.03
-Nodes (60): describe_revision_or_none_if_unlisted(), _no_default_pointer_error(), read_worker_default(), _read_worker_variant_record(), resolve_worker_variant(), _miss(), _variant_miss_message(), ecr_repo_name() (+52 more)
+Nodes (60): describe_revision_or_none_if_unlisted(), _make_ssm_client(), _no_default_pointer_error(), read_device_farm_project(), read_worker_default(), _read_worker_variant_record(), resolve_worker_variant(), _miss() (+52 more)
 
 ### Community 35 - "test_a_truncation_after_the_timeout_stop_gets_the_same_verdict_on_both_sides"
 Cohesion: 0.07
@@ -838,8 +851,8 @@ Cohesion: 0.02
 Nodes (113): _explain_skeleton(), format_event(), test_explain_json_for_jobs_ended_while_running_is_documented(), test_format_event_omits_scope_id(), test_format_event_renders_session_events_without_endpoints(), test_format_event_single_vote_hides_tally(), test_format_event_step_done_with_votes_and_cost(), test_progress_line_prefix_is_the_job_handed_over_not_the_event_scope_id() (+105 more)
 
 ### Community 42 - "package.json"
-Cohesion: 0.03
-Nodes (75): ADR-0010, ADR-0012, bin, gherkai-worker-midscene, dependencies, @aws-crypto/sha256-js@^5.2.0, @aws-sdk/client-bedrock-agentcore@^3.1074.0, @aws-sdk/client-dynamodb@^3.1081.0 (+67 more)
+Cohesion: 0.06
+Nodes (39): bin, gherkai-worker-midscene, dependencies, @aws-crypto/sha256-js@^5.2.0, @aws-sdk/credential-providers@^3.1074.0, @aws-sdk/protocol-http@^3.370.0, @aws-sdk/s3-request-presigner@^3.1074.0, @aws-sdk/signature-v4@^3.370.0 (+31 more)
 
 ### Community 43 - "test_user_steps.py"
 Cohesion: 0.04
@@ -870,8 +883,8 @@ Cohesion: 0.07
 Nodes (20): _change_head(), _corrupt_state(), _expected_reason(), _forbid_advancing(), _head(), _record_jobs_object_reads(), test_a_run_that_records_another_worker_protocol_is_ended_and_its_running_task_stopped(), test_a_run_whose_common_part_is_unreadable_is_left_alone() (+12 more)
 
 ### Community 52 - "build_engines"
-Cohesion: 0.04
-Nodes (36): Engine, build_engines(), _env(), _inject_aws(), load_feature(), make_resolver(), nova_act_timeout_s(), gherkai-runtime README (PyPI 入口页) (+28 more)
+Cohesion: 0.05
+Nodes (30): build_engines(), _env(), _inject_aws(), load_feature(), make_resolver(), gherkai-runtime README (PyPI 入口页), test_a_run_created_with_the_process_lock_holder_stays_locked_until_the_process_exits(), test_bad_nova_act_timeout_only_disables_nova_leg() (+22 more)
 
 ### Community 53 - "LocalResultStore"
 Cohesion: 0.07
@@ -901,10 +914,6 @@ Nodes (20): _catalog(), _context_cell(), _default_sessions_dirs(), _figures(), _
 Cohesion: 0.07
 Nodes (17): adapterWith(), codeError(), FakeElement, FakeExec, FakeServer, fakeWebDriver(), Harness, harness() (+9 more)
 
-### Community 60 - "test_provider.py"
-Cohesion: 0.04
-Nodes (31): classify_vpc_state(), vpc_spec_matches(), _AbsentEngine, _all_option_dests(), _app_context_keys(), _ctx(), _target(), test_bare_deploy_still_parses_with_subverbs_present() (+23 more)
-
 ### Community 61 - "test_plan_marks_hit_without_handle_on_scope_target_as_ai"
 Cohesion: 0.15
 Nodes (6): test_plan_annotates_deterministic_hits(), fake_match(), test_plan_keyword_mismatch_annotated_and_warned(), test_plan_marks_hit_without_handle_on_scope_target_as_ai(), fake_caps(), test_plan_shows_step_requires_only_on_targets_that_declare_it()
@@ -915,7 +924,7 @@ Nodes (36): _device_keys_for_explain(), explain_to_dict(), _recovery_hint_prefix
 
 ### Community 63 - "surface-desktop.mts"
 Cohesion: 0.06
-Nodes (31): ADR-0033, ADR-0044, desktopSeam(), AWS_TRANSIENT_NAMES, AWS_TRANSIENT_STATUS, BROWSER_CLOSE_BUDGET_MS, BROWSER_SESSION_TIMEOUT, browserSessionTimeoutS() (+23 more)
+Nodes (30): ADR-0033, ADR-0044, AWS_TRANSIENT_NAMES, AWS_TRANSIENT_STATUS, BROWSER_CLOSE_BUDGET_MS, BROWSER_SESSION_TIMEOUT, browserSessionTimeoutS(), CONNECT_BACKOFF_MS (+22 more)
 
 ### Community 64 - "manifest.json"
 Cohesion: 0.06
@@ -934,12 +943,12 @@ Cohesion: 0.11
 Nodes (38): _failed_detail(), test_explain_to_dict_drops_unmatched_scopes_and_keeps_job_fact(), recorded(), LocalReportStore, ReportRef, ResourceUri, ScenarioResult, StepResult (+30 more)
 
 ### Community 68 - "_is_transient_network"
-Cohesion: 0.11
+Cohesion: 0.12
 Nodes (26): _is_transient_client_error(), _is_transient_network(), _client_error(), _target_closed(), test_agentcore_permanent_wrapping_chain_not_transient(), test_agentcore_startfailed_wrapping_chain_is_transient(), test_client_error_5xx_status_is_transient(), test_client_error_throttling_is_transient() (+18 more)
 
 ### Community 69 - "app.mts"
-Cohesion: 0.08
-Nodes (27): APP_LAUNCH_SELF_EXIT_MESSAGE, APP_OBJECT_FORBIDDEN_MESSAGE, APP_OBJECT_MISSING_MESSAGE, APP_RESTART_SELF_EXIT_MESSAGE, APP_STATE, AppControl, appHandle(), AppObjectCheck (+19 more)
+Cohesion: 0.05
+Nodes (45): APP_LAUNCH_SELF_EXIT_MESSAGE, APP_OBJECT_FORBIDDEN_MESSAGE, APP_OBJECT_MISSING_MESSAGE, APP_RESTART_SELF_EXIT_MESSAGE, APP_STATE, AppControl, appHandle(), AppObjectCheck (+37 more)
 
 ### Community 70 - "_fixed_clock"
 Cohesion: 0.07
@@ -953,9 +962,9 @@ Nodes (11): policy_instant(), render_traffic_policy(), TunnelProvider, _policy()
 Cohesion: 0.05
 Nodes (52): test_settle_runs_json_keys_are_documented(), test_status_wait_interrupted_after_settling_gives_the_resolved_report_dir(), _create(), _hold_dir(), _lock_state(), _row(), _run_endings(), _settle() (+44 more)
 
-### Community 73 - "_RecUploader"
-Cohesion: 0.05
-Nodes (16): _drain_evidence_uploads(), _FakeBrowserClient, _FakeNovaAct, _install_browser_client(), _RaisingSink, _RecUploader, test_drain_logs_one_line_when_not_fully_drained(), test_drain_noop_when_uploader_never_used() (+8 more)
+### Community 73 - "03-midscene-grounding.ts"
+Cohesion: 0.06
+Nodes (35): ADR-0010, ADR-0012, @aws-sdk/client-bedrock-agentcore@^3.1074.0, @midscene/web@1.15.1, openai@^6.3.0, playwright@1.63.0, BASE_URL, main() (+27 more)
 
 ### Community 74 - "test_subprocess_engine.py"
 Cohesion: 0.03
@@ -1042,8 +1051,8 @@ Cohesion: 0.04
 Nodes (76): _build_parser(), _tunnel_providers(), apply_project_config(), configurable_keys(), convert_config_value(), fail(), option_actions(), subparser() (+68 more)
 
 ### Community 95 - "tunnel_warmup.py"
-Cohesion: 0.09
-Nodes (14): _leave_warmup_page(), _one_line(), _wait_for_marker(), warmup_session(), WarmupFailure, WarmupStopped, _error_text(), _one_line() (+6 more)
+Cohesion: 0.08
+Nodes (16): _leave_warmup_page(), _one_line(), _wait_for_marker(), warmup_session(), WarmupFailure, WarmupStopped, _error_text(), _one_line() (+8 more)
 
 ### Community 96 - "Path"
 Cohesion: 0.09
@@ -1066,8 +1075,8 @@ Cohesion: 0.08
 Nodes (11): S3ResultStore, _jr(), _RecordingClient, test_an_id_that_is_not_a_plain_name_stays_one_segment(), test_an_id_without_a_detail_reads_none(), test_prefix_isolates_runs(), test_s3_load_lets_errors_other_than_no_such_key_through(), test_s3_store_saves_and_reads_without_listing() (+3 more)
 
 ### Community 101 - "run_scope.py"
-Cohesion: 0.06
-Nodes (42): bound_event(), bound_text(), utf8_bytes(), _where(), EventSink, redact_secrets(), _logs(), _long_step_done() (+34 more)
+Cohesion: 0.05
+Nodes (44): _log(), bound_event(), bound_text(), utf8_bytes(), _where(), EventSink, redact_secrets(), _emit_step_done() (+36 more)
 
 ### Community 102 - "决策"
 Cohesion: 0.13
@@ -1137,9 +1146,9 @@ Nodes (13): initial_run_state(), now_iso(), advance_local_run(), assemble_local_
 Cohesion: 0.06
 Nodes (33): with, body_path, build-args, cache, cache-dependency-glob, cache-dependency-path, context, enable-cache (+25 more)
 
-### Community 119 - "build_fargate_engines"
-Cohesion: 0.07
-Nodes (15): build_fargate_engines(), cloud_artifact_locations(), cloud_run_list_location(), cloud_settle_location(), local_run_list_location(), _normalize_prefix(), reserved_prefix_of(), test_bad_nova_act_timeout_only_disables_nova_fargate_leg() (+7 more)
+### Community 119 - "log"
+Cohesion: 0.06
+Nodes (13): browser_session_timeout_s(), _BrowserSession, _run(), _enqueue_evidence_shots(), log(), _run_session(), _StartUnresolved, stop_session_within_budget() (+5 more)
 
 ### Community 120 - "core/tests/test_redact.py"
 Cohesion: 0.12
@@ -1178,12 +1187,12 @@ Cohesion: 0.17
 Nodes (13): AppLocation, ensure_app_object(), _file(), _S3, _S3Redirecting, test_403_on_head_is_a_permission_error_and_other_errors_propagate(), test_ensure_app_object_returns_the_last_signing_region_and_unregisters_on_every_path(), test_first_upload_failure_is_a_product_error_not_a_raw_exception() (+5 more)
 
 ### Community 129 - "_ClientError"
-Cohesion: 0.11
-Nodes (8): _botocore_like(), _Cfn, _ClientError, test_guard_unexpected_read_error_exits_2_not_traceback(), boom(), test_stack_not_found_detection_needs_both_code_and_text(), describe_stacks(), test_synth_only_treats_a_credential_lookup_error_as_having_credentials()
+Cohesion: 0.10
+Nodes (9): _botocore_like(), _Cfn, _ClientError, test_deploy_relays_the_not_found_warning_even_when_resolution_then_fails(), test_guard_unexpected_read_error_exits_2_not_traceback(), boom(), test_stack_not_found_detection_needs_both_code_and_text(), describe_stacks() (+1 more)
 
 ### Community 130 - "probe.mts"
-Cohesion: 0.07
-Nodes (37): applicationLongEdge(), AttemptFailure, ensureNative(), execScreenshot(), firstApplication(), log(), lostOutcome(), ADR-0052 (+29 more)
+Cohesion: 0.14
+Nodes (26): applicationLongEdge(), AttemptFailure, ensureNative(), execScreenshot(), firstApplication(), log(), lostOutcome(), ADR-0052 (+18 more)
 
 ### Community 131 - "Media Conversion Verification"
 Cohesion: 0.14
@@ -1215,7 +1224,7 @@ Nodes (13): DynamoDB 共享 events 表作 events-out 传输, EventSink（可注�
 
 ### Community 138 - "test_stderr_redaction.py"
 Cohesion: 0.04
-Nodes (36): _log(), _redacting_excepthook(), _assert_redacted(), _calls_redact(), _import_bindings(), _is_sys_module(), _is_writer(), _Outlet (+28 more)
+Nodes (34): _assert_redacted(), _calls_redact(), _import_bindings(), _is_sys_module(), _is_writer(), _Outlet, _package_sources(), _plain() (+26 more)
 
 ### Community 139 - "决策"
 Cohesion: 0.17
@@ -1226,12 +1235,12 @@ Cohesion: 0.08
 Nodes (12): canonical(), _differences(), disagreements(), first_difference(), project_at(), on_event(), terminal_view(), test_a_change_in_one_backend_only_is_reported() (+4 more)
 
 ### Community 141 - "_ask_worker"
-Cohesion: 0.08
-Nodes (12): NonTerminalSnapshot, _ask_worker(), RunListIndexUnavailable, scrubbed_environ(), WorkerCmd, WorkerIncompatibleError, WorkerNotFoundError, WorkerProtocolMismatchError (+4 more)
+Cohesion: 0.09
+Nodes (9): NonTerminalSnapshot, _ask_worker(), scrubbed_environ(), WorkerCmd, WorkerIncompatibleError, WorkerNotFoundError, WorkerProtocolMismatchError, WorkerSelfDescribeError (+1 more)
 
 ### Community 142 - "ContainerEngine"
-Cohesion: 0.10
-Nodes (4): ContainerEngine, ContainerError, _tail(), test_probe_reports_missing_binary_without_raising()
+Cohesion: 0.11
+Nodes (3): ContainerEngine, _tail(), test_probe_reports_missing_binary_without_raising()
 
 ### Community 143 - "main"
 Cohesion: 0.04
@@ -1242,8 +1251,8 @@ Cohesion: 0.21
 Nodes (12): detached.py（local 无状态批量运行宿主）, EventLog port（无状态推进的写模型）, Job（提交给执行面的单元 = Scope）, JobResult（持有 Job 的判定结果）, Launcher port（CAS 抢占后起一个 job）, project.py（events → RunState/JobResult 纯归约投影）, reconcile.py（无状态推进 tick）, RunMeta（definition：前置身份 + Job[]） (+4 more)
 
 ### Community 145 - "test_evidence.py"
-Cohesion: 0.03
-Nodes (65): act_evidence(), _actions(), ActRecord, _calls(), _decode_data_url(), _kwargs(), read_trajectory(), scenario_key() (+57 more)
+Cohesion: 0.02
+Nodes (78): act_evidence(), _actions(), ActRecord, _calls(), _decode_data_url(), _kwargs(), read_trajectory(), scenario_key() (+70 more)
 
 ### Community 146 - "argument.mts"
 Cohesion: 0.43
@@ -1255,7 +1264,7 @@ Nodes (15): now(), _Child, children(), advancer(), settler(), _run(), _state_byt
 
 ### Community 148 - "evidence.test.mts"
 Cohesion: 0.09
-Nodes (21): build(), DESKTOP_SNAP, DEVICE_AI_SNAP, dumpAgent(), exec(), fileRef(), FIXTURE, fixtureAgent (+13 more)
+Nodes (22): build(), DESKTOP_SNAP, desktopSeam(), DEVICE_AI_SNAP, dumpAgent(), exec(), fileRef(), FIXTURE (+14 more)
 
 ### Community 149 - "session.test.mts"
 Cohesion: 0.08
@@ -1287,7 +1296,7 @@ Nodes (36): _docker_ok(), main(), assert_no_installed_skill(), assert_prepared()
 
 ### Community 156 - "ref_node_assert"
 Cohesion: 0.02
-Nodes (57): ENDPOINT_PATH, FIXTURE, ADR-0051, PRESIGNED_SECRETS, ADR-0024, fixture, ADR-0024, BUILTIN (+49 more)
+Nodes (67): crossRegionStore(), FAKE_CREDS, LOC, ADR-0050, ADR-0051, ADR-0052, offlineClient(), regionalClient() (+59 more)
 
 ### Community 157 - "_initial"
 Cohesion: 0.06
@@ -1321,9 +1330,9 @@ Nodes (8): GRAPHIFY_API_TIMEOUT, GRAPHIFY_BEDROCK_MODEL, GRAPHIFY_LLM_TEMPERATUR
 Cohesion: 0.06
 Nodes (28): _cannot_load(), _gen_secret(), _import_sdk(), _load_sdk(), make_tunnel(), sub(), NgrokTunnel, _close_late() (+20 more)
 
-### Community 165 - "compare_data_versions"
-Cohesion: 0.16
-Nodes (15): compare_data_versions(), compare_with_backend(), DataVersionsComparison, doctor_detail(), _pairs(), _recorded(), test_a_smaller_backend_value_is_the_same_kind_of_mismatch(), test_compare_with_backend_reads_once_and_compares() (+7 more)
+### Community 165 - "_Deleted"
+Cohesion: 0.09
+Nodes (10): _client_error(), _Deleted, _deny_describe_of(), deny(), _ecs_deleting_on_register(), _UnlistedEcs, deny(), 与 moto 不同的地方 (+2 more)
 
 ### Community 166 - "read-points.test.mts"
 Cohesion: 0.07
@@ -1334,16 +1343,16 @@ Cohesion: 0.25
 Nodes (8): 建连早期误报 engine_error 根治, handler 内零 I/O（只置标志 + 记信号号）, 安全点按「单元完成度」判定丢弃, Nova worker flag-only 协作式停止, 被拒方案：asyncio 化消除 greenlet, 被拒方案：handler raise _Terminated 穿透 with, 泄漏兜底：AgentCore 原生 session TTL, SIGINT（Ctrl-C）纳入 flag-only handler
 
 ### Community 169 - "build_cloud_event_log"
-Cohesion: 0.08
-Nodes (11): build_cloud_event_log(), _make_ddb_client(), _fake_store_ctors(), _rec(), _QueryRecorder, test_build_cloud_event_log_builds_a_low_level_client_for_the_given_region_and_profile(), test_build_cloud_event_log_reads_back_an_event_through_the_default_client(), test_build_cloud_event_log_uses_the_injected_low_level_client() (+3 more)
+Cohesion: 0.05
+Nodes (18): build_cloud_event_log(), check_run_list_index(), _make_ddb_client(), RunListIndexUnavailable, _describe_only_table(), _fake_store_ctors(), _rec(), _QueryRecorder (+10 more)
 
 ### Community 170 - "parse_changed"
 Cohesion: 0.11
 Nodes (11): parse_changed(), Parsed, rejection_problems(), violation_sentences(), _pipeline_failures(), test_accepted_mutations_survive_and_paths_agree(), test_every_combination_of_legal_field_values_is_accepted(), test_expected_accept_samples() (+3 more)
 
 ### Community 171 - "adapters.contract.test.mts"
-Cohesion: 0.04
-Nodes (43): ADAPTERS, ContractCase, ContractFixture, FIXTURES, flatten(), FOREGROUND_POLL, guarded(), HIDE_METHODS (+35 more)
+Cohesion: 0.05
+Nodes (31): @midscene/core@1.15.1, ADAPTERS, ContractCase, ContractFixture, FIXTURES, flatten(), FOREGROUND_POLL, guarded() (+23 more)
 
 ### Community 172 - "gherkai_deploy_aws/names.py"
 Cohesion: 0.08
@@ -1366,8 +1375,8 @@ Cohesion: 0.12
 Nodes (9): job_timeout_schedule_name(), run_timer_schedule_name(), schedule_group_name(), _schedule_name(), test_job_timeout_schedule_name_is_the_base_and_a_fixed_length_digest_without_prefix(), test_run_timer_kinds_are_exactly_deadline_and_overdue_and_others_are_rejected(), test_run_timer_schedule_name_is_the_base_and_a_fixed_length_digest_without_prefix(), test_schedule_group_name_carries_the_prefix() (+1 more)
 
 ### Community 177 - "推进权与状态投影：实装线索逐条对到 code 的摸底"
-Cohesion: 0.07
-Nodes (30): run 处置：settle-runs 与 status --wait, 删除过程文档之前找到、ADR 里还没有的内容, 判定明细点名与落库写序, 处置-2（mixed，L）, 处置-3（mixed，M）, 小结, 小结, 小结 (+22 more)
+Cohesion: 0.17
+Nodes (12): 删除过程文档之前找到、ADR 里还没有的内容, 判定明细点名与落库写序, 小结, 小结, 推进权与状态投影：实装线索逐条对到 code 的摸底, 本机推进器、生命期锁与边界检查, 状态取法与结束写（core 与两个 RunStore adapter）, 线索没有覆盖的改动点 (+4 more)
 
 ### Community 178 - "Graceful Stop Contract"
 Cohesion: 0.33
@@ -1402,8 +1411,8 @@ Cohesion: 0.03
 Nodes (74): staging_names(), StagingSweep, sweep_staging_dir(), _acquired_within(), _built_run(), _fail_opening_the_staging_directory(), open_(), _make_staging() (+66 more)
 
 ### Community 186 - "_Deleted"
-Cohesion: 0.05
-Nodes (31): _client_error(), _Deleted, deny(), _ecs_deleting_on_register(), on_register(), _UnlistedEcs, deny(), env_region() (+23 more)
+Cohesion: 0.10
+Nodes (17): env_region(), _parse(), _problem_line(), problems(), pytest_configure(), pytest_runtest_logreport(), pytest_runtest_makereport(), pytest_runtest_protocol() (+9 more)
 
 ### Community 187 - "device_reprobe 使用说明（Midscene 设备模块的真机重新探测）"
 Cohesion: 0.05
@@ -1502,12 +1511,12 @@ Cohesion: 0.36
 Nodes (3): _rel(), test_scan_face_is_not_empty(), test_technical_doc_uses_written_register()
 
 ### Community 220 - "test_precheck.py"
-Cohesion: 0.10
-Nodes (17): _case(), case_line(), _clean_env(), expected_scope_id(), _line(), _run_worker(), _slot(), test_a_refused_job_reports_a_non_empty_scope_id() (+9 more)
+Cohesion: 0.11
+Nodes (15): _case(), case_line(), _clean_env(), expected_scope_id(), _line(), _run_worker(), _slot(), test_cloud_entry_refuses_the_object_store_job_line_and_writes_the_event_to_the_events_table() (+7 more)
 
 ### Community 221 - "run_scope.py"
 Cohesion: 0.03
-Nodes (47): _argument_text(), _attach_evidence(), _attach_traj_refs(), browser_session_timeout_s(), _BrowserSession, _run(), _capabilities(), _clean_cell() (+39 more)
+Nodes (36): _act_record(), _argument_text(), _attach_evidence(), _attach_traj_refs(), _capabilities(), _clean_cell(), _collect_traj(), _cost_from_result() (+28 more)
 
 ### Community 222 - "ADR 0044: 引擎模型选择与覆盖"
 Cohesion: 0.06
@@ -1519,11 +1528,11 @@ Nodes (48): APP_KEYS, array(), checkScenario(), checkShape(), checkStep(), DEVIC
 
 ### Community 224 - "precheck_job"
 Cohesion: 0.12
-Nodes (10): _encodable(), precheck_job(), _precheck_schema(), _precheck_shape(), _precheck_text(), _readable_scope_id(), Refusal, _unreadable_message() (+2 more)
+Nodes (11): _encodable(), precheck_job(), _precheck_schema(), _precheck_shape(), _precheck_text(), _readable_scope_id(), Refusal, _unreadable_message() (+3 more)
 
-### Community 227 - "warmup.mts"
-Cohesion: 0.05
-Nodes (44): @aws-sdk/client-s3@^3.1074.0, crossRegionStore(), FAKE_CREDS, LOC, ADR-0050, ADR-0051, ADR-0052, offlineClient() (+36 more)
+### Community 227 - "appium.test.mts"
+Cohesion: 0.10
+Nodes (13): ACQUIRE_TIMED_OUT, ANDROID_APP, budgetOf(), connector(), connectWith(), FakeClient, fakeWdio(), FakeWdioScript (+5 more)
 
 ### Community 228 - "_Daemon"
 Cohesion: 0.13
@@ -1542,8 +1551,8 @@ Cohesion: 0.30
 Nodes (11): _bad_line_then_wait(), emit(), main(), _on_sigterm(), _release_on_sigterm(), _session(), _slow_stop_on_sigterm(), _touch() (+3 more)
 
 ### Community 241 - "reconciler.py"
-Cohesion: 0.12
-Nodes (8): _at_instant(), EventBridgeTimeoutWatch, _input_text(), _job_timeout_input(), _next_whole_minute(), OneTimeSchedules, _run_timer_times(), 云端后端（runs 表、kicker 与 reconciler、定时触发、清扫、权限）
+Cohesion: 0.14
+Nodes (7): _arm_run_timers(), _at_instant(), _input_text(), _job_timeout_input(), _next_whole_minute(), _run_timer_input(), _run_timer_times()
 
 ### Community 242 - "device/surface.test.mts"
 Cohesion: 0.06
@@ -1553,25 +1562,25 @@ Nodes (16): ADR-0051, APP_PREPARE_TIMEOUT, HANGING_VARIANTS, harness(), HarnessO
 Cohesion: 0.03
 Nodes (46): _assert_swept_once(), _before_the_settle(), cloud_env(), _record_settles(), settle_run(), _RemainingMs, _report_bytes(), _runs_items() (+38 more)
 
-### Community 244 - "test_names_worker.py"
+### Community 244 - "test_deterministic.py"
 Cohesion: 0.12
-Nodes (9): validate_variant(), test_engine_names_match_the_closed_set_in_core(), test_runs_item_type_names_match_ddb_writer(), test_state_worker_task_def_arns_attr_matches_ddb_writer(), test_status_group_names_match_ddb_writer(), test_validate_variant_rejects_latest(), test_validate_variant_rejects_names_outside_the_tag_charset_and_length(), test_validate_variant_returns_the_name_itself_as_the_tag() (+1 more)
+Nodes (10): clear(), _handles_fixture(), _isolate(), test_address_pattern_cross_engine_fixture(), test_match_input_mismatch_sentence_matches_the_cross_language_fixture(), test_missing_metadata_fails_loud(), test_multi_handle_registration_cross_engine_fixture(), test_registry_dump_via_capabilities_real_subprocess() (+2 more)
 
 ### Community 245 - "parametrize"
 Cohesion: 0.11
 Nodes (12): _entry(), _Raw, _resend_applied_end_write(), make(), resend_once(), throttle(), make(), update_item() (+4 more)
 
 ### Community 246 - "_advance"
-Cohesion: 0.10
-Nodes (13): _advance(), _arm_run_timers(), _assemble(), _Assembled, advance(), on_record(), on_timeout(), _run_timer_input() (+5 more)
+Cohesion: 0.11
+Nodes (15): _advance(), _assemble(), _Assembled, _backend(), EventBridgeTimeoutWatch, handler(), advance(), kicker_handler() (+7 more)
 
 ### Community 247 - "skill_install.py"
 Cohesion: 0.17
 Nodes (8): _agents(), _append_pointer(), _ask_pointer(), _converge(), install(), _is_ours(), _packaged_skill_dir(), _print_skill()
 
 ### Community 248 - "bin.mts"
-Cohesion: 0.10
-Nodes (15): fromSource, hookSpec, ADR-0024, ADR-0028, ADR-0037, ADR-0051, ADR-0037, engineRequire (+7 more)
+Cohesion: 0.09
+Nodes (17): tsx@^4.22.4, fromSource, hookSpec, ADR-0024, ADR-0028, ADR-0037, ADR-0051, ADR-0037 (+9 more)
 
 ### Community 249 - "jobs"
 Cohesion: 0.14
@@ -1579,11 +1588,11 @@ Nodes (13): concurrency, cancel-in-progress, group, env, NODE_VERSION, PYTHON_VE
 
 ### Community 250 - "JobSource"
 Cohesion: 0.13
-Nodes (10): _first_line(), JobSource, _stdin(), test_empty_s3_uri_treated_as_unset(), test_read_hands_over_the_first_line_bytes_from_stdin(), test_read_takes_only_first_line_not_eof(), test_read_without_trailing_newline_and_with_empty_stdin(), test_s3_state_getobject() (+2 more)
+Nodes (11): _first_line(), JobSource, _stdin(), test_empty_s3_uri_treated_as_unset(), test_read_hands_over_the_first_line_bytes_from_stdin(), test_read_takes_only_first_line_not_eof(), test_read_without_trailing_newline_and_with_empty_stdin(), test_s3_state_getobject() (+3 more)
 
-### Community 251 - "read_backend_release"
-Cohesion: 0.14
-Nodes (19): read_backend_release(), _client_error(), _not_from_aws_with_a_not_found_code(), _read(), _Ssm, test_both_readers_build_the_client_with_the_given_region_and_profile(), test_errors_not_from_aws_propagate_even_when_they_carry_a_not_found_code(), test_errors_that_are_not_from_aws_propagate() (+11 more)
+### Community 251 - "test_backend_data_versions.py"
+Cohesion: 0.04
+Nodes (62): _backend_side(), BackendDataVersions, BackendRelease, _cli_side_message(), compare_data_versions(), compare_with_backend(), DataVersionMismatch, DataVersionsComparison (+54 more)
 
 ### Community 252 - "cloud"
 Cohesion: 0.22
@@ -1637,9 +1646,9 @@ Nodes (8): test_cloud_explain_exits_2_without_the_jobs_object(), denied_client()
 Cohesion: 0.09
 Nodes (21): 1. 链路一句话, 2. 签名契约：五条决定成败的细节, 3. 失败模式表, 4. 依赖与自检, Midscene 调 Bedrock 的 SigV4 自签：签什么、不签什么、怎么排障, 延伸阅读, createSurface(), cumulativeTokens() (+13 more)
 
-### Community 266 - "deterministic.py"
-Cohesion: 0.03
-Nodes (47): clear(), _closed_set(), deterministic(), register(), DeterministicConflict, DeterministicKeywordMismatch, _Entry, Handles (+39 more)
+### Community 266 - "deterministic"
+Cohesion: 0.14
+Nodes (13): deterministic(), Hit, match(), select_handler(), gherkai-worker-novaact README (PyPI 入口页), test_decorator_form_is_playwright_only_and_select_handler_by_target(), test_handler_assertion_propagates(), test_match_checks_keyword_after_hit() (+5 more)
 
 ### Community 267 - "test_read_resource.py"
 Cohesion: 0.11
@@ -1671,7 +1680,7 @@ Nodes (9): _check(), _mod(), test_cli_check_exit_codes(), test_render_pins_links
 
 ### Community 274 - "compose.py"
 Cohesion: 0.03
-Nodes (47): _active_revision_arns(), advancer_lambdas(), _aws_error_code(), make_artifacts(), CapabilityRule, check_advancer_report_prefix(), copyable_option(), _default_targets() (+39 more)
+Nodes (51): _active_revision_arns(), advancer_lambdas(), _aws_error_code(), make_artifacts(), CapabilityRule, check_advancer_report_prefix(), check_device_farm_project(), cloud_artifact_locations() (+43 more)
 
 ### Community 275 - "ci.yml"
 Cohesion: 0.18
@@ -1686,8 +1695,8 @@ Cohesion: 0.18
 Nodes (10): _acts_from_scope(), analyze(), _emit_epoch(), main(), _percentile(), _print_human(), _query_by_pk(), _scan_by_run_id() (+2 more)
 
 ### Community 278 - "event-sink.mts"
-Cohesion: 0.18
-Nodes (7): ADR-0034, EventSink, ADR-0016, ADR-0024, ADR-0032, ADR-0033, resolveEventsFd()
+Cohesion: 0.15
+Nodes (9): ADR-0034, @aws-sdk/client-dynamodb@^3.1081.0, EventSink, ADR-0016, ADR-0024, ADR-0032, ADR-0033, resolveEventsFd() (+1 more)
 
 ### Community 279 - "image-gate"
 Cohesion: 0.18
@@ -1706,20 +1715,20 @@ Cohesion: 0.12
 Nodes (8): _events_withheld(), recover(), _explain_recover(), _needs_recovery(), _read_events_and_recover(), _recovery_defect(), _sessions_read(), _with_device_console_hint()
 
 ### Community 283 - "probe.test.mts"
-Cohesion: 0.04
-Nodes (36): webdriverio@10.0.2, ACQUIRE_TIMED_OUT, ANDROID_APP, budgetOf(), connector(), connectWith(), FakeClient, fakeWdio() (+28 more)
+Cohesion: 0.03
+Nodes (48): webdriverio@10.0.2, ADR-0044, ADR-0052, fakeSession(), HERE, ADR-0052, probeWith(), Script (+40 more)
 
 ### Community 284 - "RunResult"
 Cohesion: 0.07
 Nodes (14): test_console_url_only_for_session_arns(), collect_report_index(), _fmt_ms(), identity_href(), _linked_by_local_path(), local_path_from_uri(), _reason_html(), _ref_html() (+6 more)
 
 ### Community 285 - "逐条"
-Cohesion: 0.12
-Nodes (16): 小结, 线索没有覆盖的改动点, 行为文档-10（doc，M）, 行为文档-16（doc，M）, 行为文档-17（doc，S）, 行为文档-19（doc，S）, 行为文档-2（doc，L）, 行为文档-4（doc，S） (+8 more)
+Cohesion: 0.17
+Nodes (12): 行为文档-10（doc，M）, 行为文档-16（doc，M）, 行为文档-17（doc，S）, 行为文档-19（doc，S）, 行为文档-2（doc，L）, 行为文档-4（doc，S）, 行为文档-5（doc，M）, 行为文档-6（mixed，M） (+4 more)
 
 ### Community 286 - "test_workers.py"
 Cohesion: 0.03
-Nodes (114): _after_mapping_reread(), after_enumeration(), _cleanup(), _deny_describe_of(), _failing_mapping_put(), FakeContainer, _final_check_pass(), _held_push() (+106 more)
+Nodes (75): _after_mapping_reread(), after_enumeration(), _change_on_final_check(), on_describe(), _cleanup(), _final_check_pass(), act(), _held_push() (+67 more)
 
 ### Community 287 - "image-gate"
 Cohesion: 0.20
@@ -1729,17 +1738,17 @@ Nodes (10): name, needs, runs-on, strategy, artifact, engine, image-gate, includ
 Cohesion: 0.22
 Nodes (10): strategy, strategy, artifact, context, engine, index, package, include (+2 more)
 
-### Community 290 - "BackendDataVersions"
+### Community 290 - "deterministic.py"
 Cohesion: 0.15
-Nodes (11): _backend_side(), BackendDataVersions, interface_problem_message(), _interface_differs(), test_interface_differs(), test_messages_state_facts_only(), test_no_interface_message_when_the_interface_matches(), test_no_value_on_the_backend_matches_nothing() (+3 more)
+Nodes (9): _closed_set(), register(), _Entry, Handles, _hits(), _normalize_handlers(), _normalize_keywords(), step_targets() (+1 more)
 
 ### Community 291 - "决策"
 Cohesion: 0.12
 Nodes (16): 0054. 运行期限、生命期锁与 run 处置：每个 run 遵守由 job 预算推出的期限；本机 run 由持有生命期锁的进程推进，死活由锁回答；run 结束之后记录不变、不再接受新的认领；管它的进程不在了、或已过期限加 300 秒的 run 可由处置方结束, 一、定位与范围, 七、处置做什么, 三、生命期锁：加在 run 目录上, 九、云端后端：到期结束 run，run 结束之后清扫它的 task, 五、终态不可变，执行方服从记录：run 结束之后不再接受新的认领, 八、处置方与入口, 六、死活的判断与处置的条件 (+8 more)
 
-### Community 292 - "read_backend_data_versions"
-Cohesion: 0.12
-Nodes (7): DataVersionsReadError, _excerpt(), parse_data_versions(), read_backend_data_versions(), test_a_valid_value_gives_the_three_values_in_the_parameter_key_order(), test_an_aws_error_while_building_the_client_is_a_read_failure_too(), test_contents_that_cannot_be_read()
+### Community 292 - "xcuitest.test.mts"
+Cohesion: 0.16
+Nodes (14): app(), attrs(), button(), DONE_RECT, FIXTURES, key(), keyboard(), KEYBOARD_RECT (+6 more)
 
 ### Community 293 - "wire.py"
 Cohesion: 0.05
@@ -1750,8 +1759,8 @@ Cohesion: 0.39
 Nodes (9): steps, ENGINE, steps, steps, steps, env, name, run (+1 more)
 
 ### Community 295 - "_handle_timeout"
-Cohesion: 0.12
-Nodes (16): _handle_timeout(), _check(), _job_cutoff(), settle_once(), _scan_overdue_timeouts(), 建 run 中途被强杀留下的残留（owner 2026-11-19：要清）, 云端-1（mixed，L）, 云端-2（mixed，S） (+8 more)
+Cohesion: 0.11
+Nodes (17): _handle_timeout(), _check(), _Moment, _on_deadline(), confirm_past_overdue(), settle_once(), _wait_past(), 云端-1（mixed，L） (+9 more)
 
 ### Community 297 - "core/tests/conftest.py"
 Cohesion: 0.10
@@ -1782,8 +1791,8 @@ Cohesion: 0.06
 Nodes (24): @aws-sdk/client-device-farm@^3.1150.0, deleteAppiumSession(), emitAttempted(), finalizeOnce(), ADR-0051, ADR-0052, observedSeconds(), RELEASE_RETRY_DELAY_MS (+16 more)
 
 ### Community 304 - "_stop_truncated"
-Cohesion: 0.09
-Nodes (12): _failed_jobs_text(), _locate_tasks(), _Located, _stop_due_jobs(), _summarize(), _stop_job(), _stop_listed_task(), _stop_reason() (+4 more)
+Cohesion: 0.10
+Nodes (12): _failed_jobs_text(), _job_cutoff(), _scan_overdue_timeouts(), _stop_due_jobs(), _summarize(), _stop_job(), _stop_listed_task(), _stop_reason() (+4 more)
 
 ### Community 305 - "_render_status"
 Cohesion: 0.09
@@ -1802,8 +1811,8 @@ Cohesion: 0.08
 Nodes (14): _as_scheduler_delivers(), _FakeSchedulerClient, exceptions, ConflictException, _schedules(), test_a_run_timer_whose_time_is_not_later_than_the_clock_reading_is_not_armed(), test_a_scope_that_reads_like_a_scheduler_keyword_is_delivered_as_written(), test_job_and_run_timers_share_one_way_of_creating_and_differ_only_in_how_a_failure_is_taken() (+6 more)
 
 ### Community 309 - "cli.py"
-Cohesion: 0.07
-Nodes (11): _error_code(), _has_aws_credentials(), _is_credential_error(), _make_cfn_client(), _make_hint_clients(), _make_ssm_client(), _read_stored_vpc_spec(), _ssm_read_failure_hint() (+3 more)
+Cohesion: 0.05
+Nodes (20): check_node(), classify_vpc_state(), _error_code(), _has_aws_credentials(), _is_credential_error(), _make_cfn_client(), _make_hint_clients(), _make_ssm_client() (+12 more)
 
 ### Community 310 - "parametrize"
 Cohesion: 0.24
@@ -1813,9 +1822,9 @@ Nodes (11): _assert_warning(), _enter(), _project(), _stub_get_not_found(), _stu
 Cohesion: 0.13
 Nodes (9): expected_rows(), matrix_rows(), test_matrix_lists_exactly_the_two_engines(), test_matrix_rows_for_novaact_match_the_worker_self_description(), test_matrix_target_names_are_the_product_labels(), _string_constants(), test_the_fixed_phrase_is_written_out_only_where_it_is_defined(), test_the_scan_sees_the_phrase_split_across_literals() (+1 more)
 
-### Community 312 - "gherkai_runtime/data_versions.py"
+### Community 312 - "_CdkWritingContext"
 Cohesion: 0.15
-Nodes (10): BackendRelease, _cli_side_message(), DataVersionMismatch, push_mismatch_message(), _release_clause(), ReleaseRecord, submit_mismatch_message(), test_push_protocol_sentence() (+2 more)
+Nodes (7): context_cache_path(), _cache_env(), _CdkWritingContext, test_context_cache_is_per_prefix(), test_context_cache_is_saved_after_the_run_and_seeded_into_the_next_fresh_work_dir(), test_context_cache_survives_a_failed_cdk_run(), test_refresh_context_discards_the_cache_before_running()
 
 ### Community 313 - "_ReadRecorder"
 Cohesion: 0.18
@@ -1827,7 +1836,7 @@ Nodes (6): ADR-0024, ownerPidFromEnv(), PARENT_PID_ENV, PARENT_POLL_MS, ParentWa
 
 ### Community 316 - "test_container.py"
 Cohesion: 0.06
-Nodes (28): digest_for_repo(), ImageInfo, resolve_container_engine(), UnsupportedContainerEngine, _containerd_image_store(), _Fake, _inspect_spec(), never_pushed_image() (+20 more)
+Nodes (29): digest_for_repo(), ImageInfo, resolve_container_engine(), UnsupportedContainerEngine, _containerd_image_store(), _Fake, _has_local_content(), _inspect_spec() (+21 more)
 
 ### Community 317 - "_make_api_call"
 Cohesion: 0.05
@@ -1838,8 +1847,8 @@ Cohesion: 0.15
 Nodes (6): _no_sleep(), test_cloud_status_wait_compares_once_and_settles_when_the_overdue_time_passes(), test_cloud_status_wait_interrupted_while_waiting_changes_nothing(), test_cloud_status_wait_on_a_run_deleted_while_waiting(), delete(), update_item()
 
 ### Community 319 - "datetime"
-Cohesion: 0.12
-Nodes (9): Clock, _fail_default_pointer(), _failing_default_pointer_put(), before_put(), test_retired_at_of_the_replaced_revision_is_read_after_the_mapping_write(), after_put(), test_writing_the_mapping_is_followed_by_removing_retired_at_from_the_new_revision(), before_put() (+1 more)
+Cohesion: 0.16
+Nodes (5): Clock, _failing_mapping_put(), before_put(), test_retired_at_of_the_replaced_revision_is_read_after_the_mapping_write(), after_put()
 
 ### Community 320 - "severity 数值序（_STATUS_SEVERITY）"
 Cohesion: 0.32
@@ -1989,17 +1998,21 @@ Nodes (6): make(), test_cloud_failure_before_the_end_write_says_nothing_was_reco
 Cohesion: 0.18
 Nodes (6): _build(), _deploy_spans(), _nodes(), walk(), test_deploy_flags_are_attached_to_the_right_subverb(), test_provider_only_flag_table_is_backed_by_the_real_parser()
 
-### Community 360 - "test_missing_cli_version_writes_unknown_into_the_stamp"
-Cohesion: 0.17
-Nodes (6): _assert_no_missing_version_notice(), _drop_cli_version(), _parse_destroy(), test_destroy_yes_passes_force_to_cdk_and_is_off_by_default(), test_missing_cli_version_hands_unknown_to_the_worker_verbs(), test_missing_cli_version_writes_unknown_into_the_stamp()
+### Community 360 - "_each_run"
+Cohesion: 0.14
+Nodes (5): _each_run(), _run_timer_text(), _RunsNotDone, _RunTimersNotArmed, _SchedulesNotConfigured
 
 ### Community 361 - "_spy_settles"
 Cohesion: 0.25
 Nodes (4): _spy_settles(), test_cloud_settle_runs_dry_run_compares_the_report_prefix_and_writes_nothing(), test_cloud_settle_runs_settles_past_the_overdue_time_and_skips_the_rest(), test_cloud_status_wait_settles_past_the_overdue_time_without_invoking_any_lambda()
 
-### Community 364 - "推进权与状态投影：ADR 写回的结果与实装线索"
-Cohesion: 0.07
-Nodes (21): documenting 清单（ADR 0048 到 0053 第 7 类内容的汇总）, 移动真机支持（1.5）：实施进度总纲, 遗留项, owner 定的写回口径, owner 的裁定与落实, 另一家模型核落到位, 各批用时与轮数, 实装之前的一批：Status 头清理 (+13 more)
+### Community 362 - "aws"
+Cohesion: 0.16
+Nodes (10): aws(), _fail_default_pointer(), _failing_default_pointer_put(), on_register(), test_no_cli_version_is_handled_like_the_unknown_one_the_frontend_passes(), listing(), push(), test_writing_the_mapping_is_followed_by_removing_retired_at_from_the_new_revision() (+2 more)
+
+### Community 364 - "build_fargate_engines"
+Cohesion: 0.05
+Nodes (24): Engine, documenting 清单（ADR 0048 到 0053 第 7 类内容的汇总）, 移动真机支持（1.5）：实施进度总纲, 遗留项, owner 定的写回口径, owner 的裁定与落实, 另一家模型核落到位, 各批用时与轮数 (+16 more)
 
 ### Community 365 - "test_both_reports_come_from_the_same_snapshot_even_when_a_request_completes_after_the_command_returns"
 Cohesion: 0.20
@@ -2021,17 +2034,17 @@ Nodes (12): ensure(), _damaged_just_before_the_end_write(), _made_unreadable_jus
 Cohesion: 0.09
 Nodes (12): events_table(), _engine(), _make_ecs_client(), read_task_def_stop_timeout(), _UnavailableEngine, _worker_container_stop_timeout(), WorkerVariantError, container_name() (+4 more)
 
-### Community 371 - "parametrize"
-Cohesion: 0.05
-Nodes (41): _argv(), _context_pairs(), _deploy(), _guard(), _record_target_resolutions(), _stub_backend(), test_deploy_other_device_farm_errors_exit_1_without_guessing(), test_deploy_passes_require_approval_through() (+33 more)
+### Community 371 - "_context_pairs"
+Cohesion: 0.09
+Nodes (13): _context_pairs(), _deploy(), _record_target_resolutions(), test_deploy_reports_a_created_project_and_relays_the_resolution_warning(), test_deploy_reports_a_found_same_named_project(), test_deploy_resolves_the_project_after_the_vpc_guard_and_before_cdk(), test_deploy_resolves_the_target_once_and_hands_the_same_values_to_every_step(), test_deploy_with_several_same_named_projects_exits_2_without_cdk() (+5 more)
 
 ### Community 372 - "reconciler.py"
 Cohesion: 0.11
-Nodes (15): _backend(), _classify_payload(), _each_run(), _Gate, handler(), _image_s(), _is_text(), kicker_handler() (+7 more)
+Nodes (12): _classify_payload(), _Gate, _image_s(), _is_text(), _locate_tasks(), _Located, _Payload, _PayloadKind (+4 more)
 
-### Community 373 - "Spy"
-Cohesion: 0.08
-Nodes (12): _interface_plus_one(), _protocol_plus_one(), ReadingSsm, Spy, test_arch_mismatch_exits_2_before_touching_ecr_or_ecs(), test_list_workers_compares_only_the_interface_version(), test_list_workers_enumerates_ssm_once_for_all_engines(), test_list_workers_json_sends_diagnostics_to_err_sink() (+4 more)
+### Community 373 - "test_list_workers_compares_only_the_interface_version"
+Cohesion: 0.33
+Nodes (4): _interface_plus_one(), _protocol_plus_one(), test_list_workers_compares_only_the_interface_version(), test_list_workers_json_sends_diagnostics_to_err_sink()
 
 ### Community 375 - "./deterministic.steps.mjs"
 Cohesion: 0.07
@@ -2066,20 +2079,20 @@ Cohesion: 0.18
 Nodes (5): _ddb_store_counting_updates(), test_ddb_claim_is_one_write_setting_job_and_run_status(), test_ddb_job_write_update_item_counts(), test_ddb_projection_writes_scalar_once_plus_unskipped_jobs(), test_ddb_rejected_scalar_write_issues_no_job_writes()
 
 ### Community 385 - "job-source.mts"
-Cohesion: 0.14
-Nodes (12): firstLine(), Job, JOB_KEYS, JobApp, JobDeviceRequest, JobSource, JobTargetShape, Missing (+4 more)
+Cohesion: 0.12
+Nodes (14): @aws-sdk/client-s3@^3.1074.0, firstLine(), Job, JOB_KEYS, JobApp, JobDeviceRequest, JobSource, JobTargetShape (+6 more)
 
 ### Community 386 - "agentcore-sigv4.mts"
-Cohesion: 0.11
-Nodes (19): BASE_URL, main(), makePng(), REGION, ADR-0033, main(), bedrockCompatBody(), DEFAULT_MODEL (+11 more)
+Cohesion: 0.17
+Nodes (14): main(), bedrockCompatBody(), DEFAULT_MODEL, getBaseUrl(), getRegion(), MODEL, MODEL_FAMILY_PATTERNS, modelSigner_() (+6 more)
 
 ### Community 387 - ".attempt"
 Cohesion: 0.25
 Nodes (8): Lifecycle, log(), probeFacts(), recordingParts(), runOnDevice(), saveMaterial(), valueOf(), writeMatrix()
 
 ### Community 388 - "_Backend"
-Cohesion: 0.12
-Nodes (15): _Backend, _end_as_error(), _gate(), _gate_definition(), _GateResult, _log_backend_settle(), _Moment, _on_deadline() (+7 more)
+Cohesion: 0.16
+Nodes (11): _Backend, _end_as_error(), _gate(), _gate_definition(), _GateResult, _log_backend_settle(), _on_overdue(), _overdue_minutes() (+3 more)
 
 ### Community 389 - "WebdriverCtx"
 Cohesion: 0.33
@@ -2098,8 +2111,8 @@ Cohesion: 0.29
 Nodes (4): _assert_left_alone(), _seed_a_run_every_recognised_payload_would_change(), test_kicker_logs_and_ignores_any_payload_not_exactly_of_a_recognised_shape(), test_reconciler_logs_and_ignores_every_payload_but_a_stream_batch()
 
 ### Community 394 - "test_names_device_farm.py"
-Cohesion: 0.06
-Nodes (22): check_device_farm_project(), DeviceFarmProjectInvalid, default_name(), device_farm_interactive_endpoint_resource(), device_farm_session_arn_prefix(), _match_device_farm_project_arn(), prefix_max_len(), short_digest() (+14 more)
+Cohesion: 0.04
+Nodes (32): default_name(), device_farm_interactive_endpoint_resource(), device_farm_session_arn_prefix(), ecr_repo_name(), _match_device_farm_project_arn(), prefix_max_len(), short_digest(), task_def_name() (+24 more)
 
 ### Community 396 - "verify_project"
 Cohesion: 0.25
@@ -2125,9 +2138,9 @@ Nodes (6): _aws_env(), _presentation_is_environment_independent(), fresh_caps_ca
 Cohesion: 0.03
 Nodes (82): Status, Action, EventRecord, platform_exit_reason(), project(), run_totals(), TaskExited, test_projection_clamps_the_terminal_run_status_from_project() (+74 more)
 
-### Community 406 - "_out"
-Cohesion: 0.05
-Nodes (28): ssm_worker_template_path(), _at(), aws(), _change_on_final_check(), on_describe(), CountingEcs, act(), _out() (+20 more)
+### Community 406 - "seed_backend"
+Cohesion: 0.04
+Nodes (74): Aws, _at(), FakeContainer, _mapping(), _out(), _push(), _put_bad_template(), seed_backend() (+66 more)
 
 ### Community 407 - "_wire_capture"
 Cohesion: 0.29
@@ -2211,7 +2224,7 @@ Nodes (3): run_task(), _FakeListener, _FakeSdk
 
 ### Community 436 - "harness.py"
 Cohesion: 0.04
-Nodes (45): AdaptedEcs, after_each_test(), aws(), _aws_env(), _batch_put(), _client_config(), _conftest(), _delete_repo() (+37 more)
+Nodes (49): AdaptedEcs, after_each_test(), aws(), _aws_env(), _batch_put(), _client_config(), _conftest(), _delete_repo() (+41 more)
 
 ### Community 437 - "test_ddb_capacity.py"
 Cohesion: 0.10
@@ -2220,10 +2233,6 @@ Nodes (6): test_a_malformed_request_still_gets_the_sdk_validation_error(), test_
 ### Community 440 - "test_plan_target_check_degrades_when_capabilities_unavailable"
 Cohesion: 0.25
 Nodes (3): test_plan_shows_device_target_and_session_count_when_engine_supports_it(), no_match(), test_plan_target_check_degrades_when_capabilities_unavailable()
-
-### Community 451 - "_MemoryJobsObjects"
-Cohesion: 0.22
-Nodes (3): _MemoryJobsObjects, _run_store_writer(), test_snapshot_sees_what_the_real_run_store_writes_until_the_run_finishes()
 
 ### Community 452 - ".from_env"
 Cohesion: 0.33
@@ -2254,16 +2263,16 @@ Cohesion: 0.29
 Nodes (7): capture(), _delta_s(), _describe(), _ecs(), _iso(), main(), _print_human()
 
 ### Community 461 - "surface.mts"
-Cohesion: 0.05
-Nodes (43): AcquireResult, AddressReading, attachClassification(), CLASSIFICATION_KEY, ControlItem, Controls, ControlsMissing, DeviceSurfaceModule (+35 more)
+Cohesion: 0.04
+Nodes (44): AcquireResult, AddressReading, attachClassification(), CLASSIFICATION_KEY, ControlItem, Controls, ControlsMissing, DeviceSurfaceModule (+36 more)
 
 ### Community 463 - "test_cli_json_contract.py"
 Cohesion: 0.06
 Nodes (30): _explain_session_views(), settle_runs_to_dict(), staging_sweep_to_dict(), _assert_check_names_documented(), _assert_documented(), _assert_list_runs_layers_documented(), _assert_list_runs_value_types(), _device_selections() (+22 more)
 
-### Community 464 - "ssm_device_farm_project_path"
-Cohesion: 0.22
-Nodes (5): ssm_device_farm_project_path(), _assert_record_read_hint(), test_deploy_unreadable_project_record_exits_2_without_resolving(), test_diff_exits_2_when_verifying_the_recorded_project_fails_otherwise(), test_read_only_verbs_exit_2_when_the_record_is_unreadable()
+### Community 464 - "parametrize"
+Cohesion: 0.08
+Nodes (17): ssm_device_farm_project_path(), _assert_no_missing_version_notice(), _assert_record_read_hint(), test_deploy_unreadable_project_record_exits_2_without_resolving(), test_diff_exits_2_when_verifying_the_recorded_project_fails_otherwise(), test_malformed_project_record_exits_2_and_names_the_parameter(), test_missing_cli_version_hands_unknown_to_the_worker_verbs(), test_missing_cli_version_writes_unknown_into_the_stamp() (+9 more)
 
 ### Community 465 - "test_interrupt_process.py"
 Cohesion: 0.24
@@ -2353,6 +2362,10 @@ Nodes (3): _command_literals_by_function(), visit(), test_copyable_commands_are_
 Cohesion: 0.13
 Nodes (11): list_open_sessions(), OpenSession, _session(), test_list_open_sessions_access_denied_is_classified(), test_list_open_sessions_drops_completed_and_keeps_queued_states(), test_list_open_sessions_empty_project(), test_list_open_sessions_other_errors_propagate(), test_module_never_creates_or_stops_sessions() (+3 more)
 
+### Community 560 - "match_batch"
+Cohesion: 0.17
+Nodes (5): _is_match_item(), match_batch(), MatchInputError, test_match_batch_hit_miss_conflict(), test_match_batch_items_with_keyword()
+
 ### Community 561 - "local_root"
 Cohesion: 0.29
 Nodes (3): cloud_runs(), listing_table(), local_root()
@@ -2381,9 +2394,9 @@ Nodes (6): 一、功能约束与触发点, 三、简报怎么写（两档通用�
 Cohesion: 0.33
 Nodes (3): test_a_run_ended_elsewhere_between_the_read_and_the_cloud_end_write_is_already_finished(), test_an_end_write_contended_until_its_retries_run_out_is_uncertain(), update_item()
 
-### Community 579 - "Provider"
-Cohesion: 0.04
-Nodes (40): Provider, _cache_env(), _CdkWritingContext, _parse(), _Recorder, test_a_bad_profile_exits_2_at_the_entry_not_a_traceback(), test_app_command_uses_current_interpreter_and_module(), test_asset_dir_env_points_into_the_work_dir() (+32 more)
+### Community 579 - "test_provider.py"
+Cohesion: 0.03
+Nodes (77): Provider, _app_context_keys(), _argv(), _ctx(), _drop_cli_version(), _guard(), _parse(), _parse_destroy() (+69 more)
 
 ### Community 580 - "_interrupt_prompt"
 Cohesion: 0.40
@@ -2392,6 +2405,30 @@ Nodes (3): _interrupt_prompt(), _on_interrupt(), test_interrupt_prompts_by_level
 ### Community 585 - "test_each_combination_gets_its_reason_and_only_the_settled_ones_write"
 Cohesion: 0.12
 Nodes (6): _batch_root(), _Holder, _lock_unavailable(), _replace_with_file(), _set_definition(), test_each_combination_gets_its_reason_and_only_the_settled_ones_write()
+
+### Community 590 - "list_registry"
+Cohesion: 0.25
+Nodes (5): list_registry(), test_keywords_declaration_normalized_and_validated(), test_list_registry_reflects_registrations(), test_registry_cross_engine_fixture(), sub()
+
+### Community 592 - "run 处置：settle-runs 与 status --wait"
+Cohesion: 0.33
+Nodes (6): run 处置：settle-runs 与 status --wait, 处置-2（mixed，L）, 处置-3（mixed，M）, 小结, 线索没有覆盖的改动点, 逐条
+
+### Community 597 - "词表与退役词"
+Cohesion: 0.40
+Nodes (5): 小结, 线索没有覆盖的改动点, 词表-1（mixed，M）, 词表与退役词, 逐条
+
+### Community 598 - "行为文档（随所改行为的实装批同一提交改）"
+Cohesion: 0.40
+Nodes (4): 小结, 线索没有覆盖的改动点, 行为文档（随所改行为的实装批同一提交改）, process_lock_holder()
+
+### Community 602 - "报告"
+Cohesion: 0.50
+Nodes (4): 小结, 报告, 线索没有覆盖的改动点, 逐条
+
+### Community 604 - "收尾"
+Cohesion: 0.67
+Nodes (3): 小结, 收尾, 线索没有覆盖的改动点
 
 ### Community 614 - "ADR 0024: worker–core 协议"
 Cohesion: 0.09
@@ -2417,8 +2454,8 @@ Nodes (89): cli/DEVELOPMENT.md, cli 包 contributor 文档, gherkai 命令行发
 
 ## Knowledge Gaps
 - **508 isolated node(s):** `DeviceWarmup`, `AdapterRegistry`, `AppiumConnector`, `CapabilityProbe`, `DeviceFinalizer` (+503 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 8474 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **162 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 8473 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **169 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
@@ -2431,8 +2468,8 @@ _Questions this graph is uniquely positioned to answer:_
   _508 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `guard.mts` be split into smaller, more focused modules?**
   _Cohesion score 0.0539906103286385 - nodes in this community are weakly interconnected._
-- **Why does `tsx` connect `package.json` to `bin.mts`?**
-  _High betweenness centrality (0.062) - this node is a cross-community bridge._
+- **Why does `tsx` connect `bin.mts` to `package.json`?**
+  _High betweenness centrality (0.060) - this node is a cross-community bridge._
 
 ### Low-confidence Hints
 _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._
