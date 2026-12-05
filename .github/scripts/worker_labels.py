@@ -84,15 +84,24 @@ def build_args(self_description: object, engine: str) -> list[tuple[str, str]]:
 
 
 def read_self_description(engine: str, image: str) -> object:
-    """在镜像里执行 worker 的能力自述（不需要 AWS，不挂 steps 目录），返回解析出的 JSON。worker 的 stderr 原样留在构建日志里。"""
+    """在镜像里执行 worker 的能力自述（不需要 AWS，不挂 steps 目录），返回解析出的 JSON。worker 的 stderr 原样留在构建日志里。
+
+    与命令行工具读能力自述同一种读法（ADR 0036「5.」）：输出按 UTF-8 严格解码之后按标准 JSON 解析。解码不了、开头带 BOM 的都按不是
+    JSON 失败：字节串直接交给 json.loads 时，它会自行认出 BOM 与 UTF-16、UTF-32 并照常读出，命令行工具对同一份输出却读不出。NaN、
+    Infinity、-Infinity 不属标准 JSON，出现在任何位置（含不认识的键里）同样按不是 JSON 失败，说明点名读到的是哪一个。"""
     cmd = ["docker", "run", "--rm", "--platform", "linux/amd64", image, *WORKER_COMMAND[engine], "--capabilities"]
     proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=False)
     if proc.returncode != 0:
         raise LabelError(f"在镜像 {image} 里执行 {engine} worker 的能力自述失败，退出码 {proc.returncode}")
     try:
-        return json.loads(proc.stdout)
-    except ValueError as e:
+        return json.loads(proc.stdout.decode("utf-8"), parse_constant=_reject_non_json_constant)
+    except ValueError as e:  # UnicodeDecodeError 也是 ValueError 的子类
         raise LabelError(f"镜像 {image} 里 {engine} worker 的能力自述不是 JSON：{e}") from None
+
+
+def _reject_non_json_constant(name: str) -> object:
+    """JSON 解析器遇到 NaN、Infinity、-Infinity 时的钩子：抛 ValueError，句子点名是哪一个，解析器原样向外传出。"""
+    raise ValueError(f"其中的 {name} 不属标准 JSON")
 
 
 def main(argv: list[str] | None = None) -> int:

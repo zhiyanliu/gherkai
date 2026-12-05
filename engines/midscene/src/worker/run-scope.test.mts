@@ -2566,7 +2566,12 @@ test("桌面缺本次运行的编号（RUN_ID）→ 构造期报错、点名该�
   try {
     const core = fakeAgentCore();
     const { io, events } = scopeIo(async (deps) => createDesktopSurface({ ...deps, agentOpts: {} }, { client: core.client }));
-    await assert.rejects(runScope(aJob([{ id: "f:1", steps: [] }]), io), /RUN_ID/);
+    // main 把这个报错原样交给入口、由入口写进标准错误：不引使用者去对齐版本，落在这个报错的整段文字上看（不只看 runIdFromEnv 给的那一句）
+    await assert.rejects(runScope(aJob([{ id: "f:1", steps: [] }]), io), (e: unknown) => {
+      assert.match(String(e), /RUN_ID/);
+      assert.doesNotMatch(String(e), /版本/);
+      return true;
+    });
     assert.deepEqual(events, []);
     assert.deepEqual(core.names, []);
   } finally {

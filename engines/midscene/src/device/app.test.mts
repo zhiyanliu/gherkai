@@ -88,7 +88,13 @@ test("存在性检查：403 同样记 precheck_failed，消息与 404 不同、�
   assert.deepEqual(got, { ok: false, termination: { errorType: "precheck_failed", message: APP_OBJECT_FORBIDDEN_MESSAGE } });
   assert.notEqual(APP_OBJECT_FORBIDDEN_MESSAGE, APP_OBJECT_MISSING_MESSAGE);
   assert.match(APP_OBJECT_FORBIDDEN_MESSAGE, /权限/);
-  assert.doesNotMatch(APP_OBJECT_FORBIDDEN_MESSAGE, /版本/);
+  // 不引使用者去对齐版本：落在这个出口的整份结果上看
+  assert.doesNotMatch(JSON.stringify(got), /版本/);
+  // 这一句是固定的常量句：整句的现文另钉一处
+  assert.equal(APP_OBJECT_FORBIDDEN_MESSAGE,
+    "没有读取安装包的权限，存储桶拒绝了读取请求：使用云端后端时，读取安装包的是部署建立的 worker 任务角色，" +
+    "请部署方确认它能读取产物桶里的这个安装包；" +
+    "使用本机后端时请确认当前凭证以及应用桶的访问策略和加密密钥允许读取这个安装包。核对后重新提交");
 });
 
 test("存在性检查：桶在别的区域时 S3 回 301，按响应头给出的区域重做一次 HEAD，判定照常、放行结果带该区域并标记经过重定向", async () => {

@@ -8,6 +8,7 @@ WebUI 的 bootstrap 将来复用本模块——组合根逻辑（引擎注册表
 """
 from __future__ import annotations
 
+import codecs
 import errno
 import importlib.util
 import json
@@ -18,6 +19,7 @@ import secrets
 import shlex
 import shutil
 import sys
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -646,9 +648,39 @@ def _ask_worker(engine: str, wc: WorkerCmd, flag: str, *, what: str, steps_dir: 
     except _NonJsonConstant as e:
         # 说明点名是哪一个字面量：它多在不认识的键里、排在输出的末尾，截取的开头那一段看上去是合法的 JSON
         raise WorkerUnavailableError(
-            engine, f"引擎 {engine} 的 {what}输出非 JSON（其中的 {e.literal} 不属标准 JSON）：{proc.stdout[:200]!r}") from e
+            engine, f"引擎 {engine} 的 {what}输出非 JSON（其中的 {e.literal} 不属标准 JSON）：{_output_head(proc.stdout)}") from e
     except ValueError as e:  # UnicodeDecodeError 也是 ValueError 子类，一并归入取不到
-        raise WorkerUnavailableError(engine, f"引擎 {engine} 的 {what}输出非 JSON：{proc.stdout[:200]!r}") from e
+        raise WorkerUnavailableError(engine, f"引擎 {engine} 的 {what}输出非 JSON：{_output_head(proc.stdout)}") from e
+
+
+def _output_head(stdout: bytes) -> str:
+    """输出不是合法 JSON 时说明里附带的 worker 输出开头：截取前 200 个字节、截在字符边界上，按 UTF-8 解码，前后用「」括起。这一句会到
+    使用方终端，不用解释器的字节串写法。worker 输出里解不了的字节换成替换符；截断处切开的那个字符整个不显示、不换成替换符，免得读来
+    像 worker 输出了不是 UTF-8 的字节（说明里截取原值的别处同样截在字符边界上，如 `data_versions._excerpt`）。末尾的换行不进括号，
+    与转述 worker 报错的尾部同一种处理（见 `_ask_worker` 非零退出那一支）。括号里的文字始终是一行：中间的换行、制表符、别的控制字符与
+    不显示的格式字符写成看得见的转义（`_visible`）。这段开头是放进一句说明里的旁证，折成几行会让按行读这一句的人只拿到半句；回车与
+    终端控制序列原样给出会改写终端上已有的文字；开头的 U+FEFF 这类零宽字符原样给出时括号里看上去是合法的 JSON，看不出成因。"""
+    # 输出超过 200 个字节时截下的不是最后一段（final 为假）：末尾不完整的那个字符留在解码器里、不输出。输出本身到此为止时，末尾不完整
+    # 的字节确实解不了，同样换成替换符
+    head = codecs.getincrementaldecoder("utf-8")("replace").decode(stdout[:200], final=len(stdout) <= 200).rstrip("\r\n")
+    return f"「{_visible(head)}」"
+
+
+_VISIBLE_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
+
+
+def _visible(text: str) -> str:
+    """把一段文字里的控制字符与不显示的格式字符（Unicode 类别 Cc、Cf）写成看得见的转义，其余照原样：换行、回车、制表符写成 `\\n`、
+    `\\r`、`\\t`，别的写成 `\\xNN` 或 `\\uNNNN`。"""
+    out: list[str] = []
+    for ch in text:
+        if ch in _VISIBLE_ESCAPES:
+            out.append(_VISIBLE_ESCAPES[ch])
+        elif unicodedata.category(ch) in ("Cc", "Cf"):
+            out.append(f"\\x{ord(ch):02x}" if ord(ch) < 0x100 else f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 class _NonJsonConstant(ValueError):

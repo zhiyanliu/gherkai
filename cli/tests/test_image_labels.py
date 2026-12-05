@@ -428,6 +428,40 @@ def test_cli_fails_without_printing_assignments(tmp_path, output, exit_code, exp
     assert "::error::" in r.stderr and expected in r.stderr, r.stderr
 
 
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity"])
+def test_cli_reads_the_self_description_as_standard_json(tmp_path, literal):
+    """能力自述按标准 JSON 读，与命令行工具读它同一种读法：不认识的键里有 NaN、Infinity 或 -Infinity 时整份不是 JSON，算不出标注，
+    以 1 退出、不输出两行赋值，说明点名读到的是哪一个。"""
+    env, _ = _fake_docker(tmp_path)
+    sd = json.dumps(_self_description("novaact"))
+    env.update(FAKE_SELF_DESCRIPTION=f'{sd[:-1]}, "future_key": {literal}}}', FAKE_DOCKER_RUN_EXIT="0")
+    r = subprocess.run([sys.executable, str(SCRIPT), "novaact", "img:install"], env=env, capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL, timeout=60)
+    assert (r.returncode, r.stdout) == (1, "")
+    assert r.stderr == f"::error::镜像 img:install 里 novaact worker 的能力自述不是 JSON：其中的 {literal} 不属标准 JSON\n"
+
+
+@pytest.mark.parametrize("encode", [
+    lambda text: b"\xef\xbb\xbf" + text.encode("utf-8"),
+    lambda text: text.encode("utf-16"),
+], ids=["utf-8-with-bom", "utf-16"])
+def test_cli_decodes_the_self_description_as_utf_8_before_parsing(monkeypatch, capsys, encode):
+    """能力自述先按 UTF-8 严格解码、再按标准 JSON 解析，与命令行工具读它同一种读法：同一份合法的自述带 BOM 或按 UTF-16 写出时，命令行
+    工具读不出，这里同样算不出标注，以 1 退出、不输出两行赋值。字节串直接交给 json.loads 时它自行认出这两种编码、照常读出。"""
+    from types import SimpleNamespace
+
+    sd = _self_description("novaact")
+    raw = encode(json.dumps(sd))
+    assert json.loads(raw) == sd  # 前提：字节串直接交给 json.loads 时读得出
+    mod = _labels_mod()
+    monkeypatch.setattr(mod, "subprocess", SimpleNamespace(
+        run=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=raw), DEVNULL=subprocess.DEVNULL, PIPE=subprocess.PIPE))
+    assert mod.main(["novaact", "img:install"]) == 1
+    with pytest.raises(ValueError) as cause:  # 原样转述的解码或解析错误：现场调用同一个库函数得到
+        json.loads(raw.decode("utf-8"))
+    assert capsys.readouterr() == ("", f"::error::镜像 img:install 里 novaact worker 的能力自述不是 JSON：{cause.value}\n")
+
+
 # ---- image_gate.sh 的两遍构建 ---------------------------------------------------------------------------------------
 _ARTIFACT = {"novaact": ("gherkai_worker_novaact-1.2.3-py3-none-any.whl", "WORKER_WHEEL"),
              "midscene": ("gherkai-worker-midscene-1.2.3.tgz", "WORKER_TARBALL")}

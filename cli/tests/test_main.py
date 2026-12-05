@@ -1274,8 +1274,12 @@ def test_run_wrap_up_on_a_run_ended_elsewhere_with_a_damaged_rest_says_it_was_en
     cap = capsys.readouterr()
     assert rc == 1 and cap.out == ""
     [run_dir] = [d for d in reports.iterdir() if d.is_dir()]
-    assert (f"run {run_dir.name} 在本次执行结束之前已被记为已结束，本次执行没有覆盖这条记录，也没有生成报告。"
-            "记录里的状态为 aborted。\n") in cap.err
+    # 只读出 run 级状态时只给状态，不说有什么没读出来：那一句是 stderr 的最后一行，紧接在开始执行的那一行之后，前后没有别的句子
+    *_, started, notice = cap.err.splitlines()
+    assert started.startswith(f"run_id={run_dir.name} "), started
+    assert notice == (f"run {run_dir.name} 在本次执行结束之前已被记为已结束，本次执行没有覆盖这条记录，也没有生成报告。"
+                      "记录里的状态为 aborted。")
+    assert "没有读出来" not in cap.out + cap.err
     assert "Traceback" not in cap.err and "读写本机的运行记录失败" not in cap.err
     assert (run_dir / "run_state.json").read_bytes() == damaged[0]
     assert not (run_dir / "index.html").exists()
@@ -1322,7 +1326,7 @@ def test_run_wrap_up_on_a_well_formed_run_ended_elsewhere_names_the_recorded_sta
     recorded = LocalRunStore(reports).load_run_state(run_dir.name)
     head = (f"run {run_dir.name} 在本次执行结束之前已被记为已结束，本次执行没有覆盖这条记录，也没有生成报告。"
             f"记录里的状态为 {recorded.status.value}")
-    assert "没有读出来" not in line and "Traceback" not in cap.err
+    assert "没有读出来" not in cap.out + cap.err and "Traceback" not in cap.err
     if end_it is _end_by_the_last_commit:
         assert recorded.message is None and line == head + "。"
     else:
@@ -1388,9 +1392,14 @@ def test_run_ended_elsewhere_exits_by_signal_even_when_the_record_cannot_be_read
     assert rc == 143 and cap.out == ""
     [run_dir] = [d for d in reports.iterdir() if d.is_dir()]
     told = "记录里的状态为 aborted。" if run_status_read == "readable" else "记录里的状态这一次没有读出来。"
-    assert (f"run {run_dir.name} 在本次执行结束之前已被记为已结束，本次执行没有覆盖这条记录，也没有生成报告。"
-            f"{told}\n") in cap.err
-    assert "判定明细: " in cap.err and "Traceback" not in cap.err
+    # 读出了 run 级状态时只给状态，不说有什么没读出来：那一句之前是最后一个 job 的进度行，之后紧接判定明细的落点、是最后一行，前后
+    # 没有别的句子
+    *_, before, notice, details = cap.err.splitlines()
+    assert before.startswith("[core "), before
+    assert notice == (f"run {run_dir.name} 在本次执行结束之前已被记为已结束，本次执行没有覆盖这条记录，也没有生成报告。{told}")
+    assert details == f"判定明细: {compose.local_artifact_locations(str(reports), run_dir.name)['jobs_dir']}"
+    assert cap.err.count("没有读出来") == (run_status_read == "fails")
+    assert "Traceback" not in cap.err
 
 
 def test_run_ended_elsewhere_before_any_job_result_names_no_detail_location(tmp_path, monkeypatch, capsys):
@@ -2634,8 +2643,12 @@ def test_run_and_submit_exit_2_before_spawn_when_user_steps_fail(tmp_path, monke
     assert m.main(["run", str(feat), "--no-report", "--steps-dir", str(steps)]) == 2
     assert spawned["n"] == 0
     assert m.main(["submit", str(feat), "--report-dir", str(tmp_path / "r"), "--steps-dir", str(steps)]) == 2
+    before_listing = capsys.readouterr()
     assert m.main(["list-deterministic", "--steps-dir", str(steps)]) == 2
-    err = capsys.readouterr().err
+    listed = capsys.readouterr()
+    # list-deterministic 的前缀不含「worker 自述失败」：落在它自己的整份输出上看（run 与 submit 的输出里本来就有这几个字）
+    assert "worker 自述失败" not in listed.out + listed.err
+    err = before_listing.err + listed.err
     assert "demo.py：SyntaxError" in err  # 原样转述 worker 诊断
     assert err.count("引擎 novaact 的 worker 自述失败，拒绝运行：") == 2
     assert err.count(str(failure)) == 3  # 三条命令都原样转述 compose 给的那一句
@@ -2645,6 +2658,15 @@ def test_run_and_submit_exit_2_before_spawn_when_user_steps_fail(tmp_path, monke
     assert err.count(f"{failure}\n{compose.SELF_DESCRIBE_CAUSES}\n") == 3
     assert "版本不一致" not in err and "同版本" not in err
     assert not (tmp_path / "r").exists() or not any((tmp_path / "r").iterdir())  # 没落任何 run 记录
+
+
+def _plan_progress(feat: Path, command: str) -> str:
+    """`_write_feature` 写的 feature（一个 scope、缺省引擎）在命令停下之前输出的 plan 进度行，整份输出逐字比时拼在说明之前：run 与
+    submit（本机与云端）都有计数行，run 另列出每个 job；plan 与 list-deterministic 不输出进度行。"""
+    if command not in ("run", "submit"):
+        return ""
+    jobs = f"  - scope='{feat}:2' engine=novaact target=desktop/web scenarios=1\n" if command == "run" else ""
+    return f"plan: 1 job(s)  (default_engine=novaact)\n{jobs}"
 
 
 def test_incompatible_self_description_is_relayed_without_worker_cause_hint(tmp_path, monkeypatch, capsys):
@@ -2660,11 +2682,14 @@ def test_incompatible_self_description_is_relayed_without_worker_cause_hint(tmp_
     monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, **kw: (_ for _ in ()).throw(
         compose.WorkerIncompatibleError(engine, reason, reported_protocol_version=compose.WORKER_PROTOCOL_VERSION)))
     monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("自述不兼容时不应起 job"))
-    assert m.main(["run", str(_write_feature(tmp_path)), "--no-report"]) == 2
+    feat = _write_feature(tmp_path)
+    assert m.main(["run", str(feat), "--no-report"]) == 2
+    ran = capsys.readouterr()
     assert m.main(["list-deterministic"]) == 2
-    err = capsys.readouterr().err
-    assert err == f"{sentence}\n" * 2 or (err.count(sentence) == 2 and "自述失败" not in err)
-    assert "以 worker 自己的报错为准" not in err and "list-deterministic 失败" not in err
+    listed = capsys.readouterr()
+    # 整份输出逐字比：run 在 plan 的进度行之后、list-deterministic 直接给出那一句，都不加前缀、不接成因提示
+    assert (ran.out, ran.err) == ("", f"{_plan_progress(feat, 'run')}{sentence}\n")
+    assert (listed.out, listed.err) == ("", f"{sentence}\n")
     assert m.main(["doctor", "--json"]) == 2  # 唯一定位到的引擎不可用：本机后端的聚合项失败
     by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
     row = by[("engines", "novaact")]
@@ -2696,10 +2721,9 @@ def test_protocol_mismatch_sentence_is_output_as_is_by_every_local_entry(tmp_pat
                  ["run", str(feat), "--report-dir", str(reports), "--json"], ["plan", str(feat), "--json"], ["list-deterministic", "--json"]):
         assert m.main(argv) == 2, argv
         captured = capsys.readouterr()
-        err = captured.err  # run / submit 之前另有 plan 的进度行
-        assert err.splitlines()[-1] == str(failure) and err.count(str(failure)) == 1 and "自述失败" not in err, argv
-        if "--json" in argv:
-            assert captured.out == "", argv  # 机读输出为空：失败只经 stderr 说明
+        # 整份输出逐字比：run 与 submit 之前只有 plan 的进度行，那一句原样输出、不加任何前缀；标准输出为空（含机读输出：失败只经
+        # stderr 说明）
+        assert (captured.out, captured.err) == ("", f"{_plan_progress(feat, argv[0])}{failure}\n"), argv
     assert str(failure).endswith("没有用它执行。数据版本相同的两方才能一起使用。")
     assert not reports.exists() or not any(reports.iterdir())
 
@@ -2719,8 +2743,9 @@ def test_old_worker_with_another_protocol_version_stops_run_submit_and_list_dete
     for argv in (["run", str(feat), "--report-dir", str(reports)], ["submit", str(feat), "--report-dir", str(reports)],
                  ["list-deterministic", "--engine", "novaact"]):
         assert m.main(argv) == 2, argv
-        err = capsys.readouterr().err
-        assert err.splitlines()[-1] == expected and "自述失败" not in err, argv
+        cap = capsys.readouterr()
+        # 整份输出逐字比：plan 的进度行之后只有那一句，不加「worker 自述失败」一类前缀
+        assert (cap.out, cap.err) == ("", f"{_plan_progress(feat, argv[0])}{expected}\n"), argv
     assert log.read_text(encoding="utf-8").split() == ["--capabilities"] * 3
     assert not reports.exists() or not any(reports.iterdir())
 
@@ -5183,10 +5208,20 @@ def test_explain_does_not_read_the_local_events_of_a_run_that_records_another_wo
 
 
 # 补取提示里各要素的现文，照 ADR 0042 决策七「explain 的用法」手写（期望值不取自生产常量）：没有取到的那几项（没有判定明细的 job 连同
-# 会话记录一并说明）、到设备控制台核对的那一句、认领时刻读不出时的原因（只说无法确认是否已开始过期）
+# 会话记录一并说明，有判定明细的只说 step）、到设备控制台核对的那一句、认领时刻读不出时的原因（只说无法确认是否已开始过期）
 _NOT_RECOVERED_WITH_SESSIONS = "无法从事件流补取本 job 已执行 step 的记录、证据与会话记录："
+_NOT_RECOVERED_STEPS_ONLY = "无法从事件流补取本 job 已执行 step 的记录与证据："
 _CHECK_ON_THE_DEVICE_CONSOLE = "无法据事件流确认这个 job 是否开启过远程访问会话、会话是否已经停止，需要时请在设备控制台核对"
 _CLAIM_TIME_UNREADABLE = "运行状态记录里这个 job 开始执行的时刻（claimed_at）缺失或读不出，无法确认事件流里它的记录是否已开始过期"
+
+
+def test_recovery_hint_constants_are_the_sentences_written_above():
+    """explain 补取提示的整句比对里，期望值有几处部件取自生产常量（两种前半句、到设备控制台核对的那一句、认领时刻读不出时的原因）：各在
+    这里与上面手写的现文逐字比一次，那些整句比对由此同样钉住了措辞，常量里多出的一句或一段照得出。"""
+    assert f"{m.render._ABORTED_NO_SESSIONS_HINT}：" == _NOT_RECOVERED_WITH_SESSIONS
+    assert f"{m.render._ABORTED_PARTIAL_HINT}：" == _NOT_RECOVERED_STEPS_ONLY
+    assert m._DEVICE_SESSIONS_UNCONFIRMED == _CHECK_ON_THE_DEVICE_CONSOLE
+    assert m._CLAIM_UNREADABLE == _CLAIM_TIME_UNREADABLE
 
 
 @pytest.mark.parametrize("recorded", [1, 3], ids=["lower", "higher"])
@@ -5588,16 +5623,10 @@ def test_explain_cloud_with_the_same_worker_protocol_still_reads_within_the_rete
     assert client.queried == ["r#i"]
     past = "这个 job 开始执行已超过 7 天，云端 events 表的记录只保留 7 天、按写入时刻逐条过期，可能已不完整"
     assert by["i"]["aborted_hint"] is None and by["i"]["sessions_source"] == "events"
-    assert by["e"]["aborted_hint"] == f"{m.render._ABORTED_NO_SESSIONS_HINT}：{past}"
-    assert by["u"]["aborted_hint"] == f"{m.render._ABORTED_NO_SESSIONS_HINT}：{m._CLAIM_UNREADABLE}；{m._DEVICE_SESSIONS_UNCONFIRMED}"
-    # 各要素照 ADR 手写另核：没有补取的对象；e 确知已过保留期，原因说它已超过；u 的认领时刻读不出，原因只说无法确认是否已开始过期，
-    # 之后接到设备控制台核对
-    e_hint, u_hint = by["e"]["aborted_hint"], by["u"]["aborted_hint"]
-    for hint in (e_hint, u_hint):
-        assert hint.startswith(_NOT_RECOVERED_WITH_SESSIONS)
-    assert "：这个 job 开始执行已超过 7 天" in e_hint
-    assert f"：{_CLAIM_TIME_UNREADABLE}" in u_hint
-    assert u_hint.endswith(f"；{_CHECK_ON_THE_DEVICE_CONSOLE}")
+    # 整句逐字比，期望值全是手写的现文：e 确知已过保留期，原因说它已超过，不接核对的一句；u 的认领时刻读不出，原因只说无法确认是否已
+    # 开始过期、不把过期说成确定的事实，之后接到设备控制台核对。只比开头、结尾与包含，照不出原因之后多出的一句或核对句之前多出的一段
+    assert by["e"]["aborted_hint"] == f"{_NOT_RECOVERED_WITH_SESSIONS}{past}"
+    assert by["u"]["aborted_hint"] == f"{_NOT_RECOVERED_WITH_SESSIONS}{_CLAIM_TIME_UNREADABLE}；{_CHECK_ON_THE_DEVICE_CONSOLE}"
     rc = m.main(["explain", "r", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1"])
     assert rc == 0 and capsys.readouterr().out.count("设备控制台") == 1  # 文本形态：只有 u 接核对的一句
 
@@ -6780,10 +6809,7 @@ def test_background_advancer_exits_1_with_one_sentence_when_the_record_breaks_wh
 
         assert LocalRunStore(reports).load_run_state(run_id).status not in m.TERMINAL_STATUSES
     else:
-        try:
-            json.loads("{broken")
-        except ValueError as e:
-            why = str(e)
+        why = "运行态不是合法的 JSON"  # 解析器的报错原文不进说明
         assert (f"run {run_id} 的运行状态记录读不出，后台推进已停止：{why}。settle-runs 与 status --wait 不改动这个 run 的记录，"
                 f"确认不需要之后可以手工移走 run 目录 {(reports / run_id).resolve()}。") in log
         assert "settle-runs " + run_id not in log  # 不给把它记为已结束的命令
@@ -8295,23 +8321,27 @@ def test_list_runs_cloud_limit_does_not_cut_ongoing_runs(tmp_path, monkeypatch, 
         "20261110T120000Z-a", "20261110T110000Z-b", "20261110T100000Z-c", "20261110T090000Z-d"]
 
 
-@pytest.mark.parametrize("index_status, index_list, needles", [
-    (None, False, ("还没有 run 清单索引",)),  # 响应里没有索引清单
-    (None, True, ("还没有 run 清单索引",)),  # 表上只有另一个 ACTIVE 的索引
-    ("CREATING", True, ("还在建立", "请部署方检查索引的建立进度")),
-    ("DELETING", True, ("正在被删除",)),
+# 请部署方重新部署的那一句：部署命令带这条 list-runs 解析出的前缀与 region
+_REDEPLOY_VFY_RUN_LIST_INDEX = "请部署方重新执行 gherkai deploy --prefix vfy- --region us-east-1 …。"
+
+
+@pytest.mark.parametrize("index_status, index_list, said", [
+    # 响应里没有索引清单
+    (None, False, f"云端后端还没有 run 清单索引，不能列出 run。{_REDEPLOY_VFY_RUN_LIST_INDEX}"),
+    # 表上只有另一个 ACTIVE 的索引
+    (None, True, f"云端后端还没有 run 清单索引，不能列出 run。{_REDEPLOY_VFY_RUN_LIST_INDEX}"),
+    ("CREATING", True, "云端后端的 run 清单索引还在建立，暂时不能列出 run。请稍后重试；长时间仍是这样时，请部署方检查索引的建立进度。"),
+    ("DELETING", True, f"云端后端的 run 清单索引正在被删除，不能列出 run。{_REDEPLOY_VFY_RUN_LIST_INDEX}"),
 ], ids=["no-index-list", "only-other-index-active", "creating", "deleting"])
-def test_list_runs_cloud_index_missing_or_not_ready_exits_2_before_any_query(index_status, index_list, needles, tmp_path,
+def test_list_runs_cloud_index_missing_or_not_ready_exits_2_before_any_query(index_status, index_list, said, tmp_path,
                                                                              monkeypatch, capsys):
-    """索引缺失或未就绪：退出码 2、提示点名索引，不装配 store、不发查询。"""
+    """索引缺失或未就绪：退出码 2、提示点名表与索引，不装配 store、不发查询。整份输出逐字比：请部署方重新部署的两种状态里，部署命令带
+    这条 list-runs 解析出的前缀与 region；索引还在建立的不请人重新部署，只比关键词照不出这个出口另补的、不带命令的重新部署建议。"""
     calls = _cloud_list_runs_env(monkeypatch, tmp_path, index_status=index_status, index_list=index_list)
     rc = m.main(["list-runs", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
     cap = capsys.readouterr()
-    assert rc == 2 and cap.out == "" and "status_group-run_id-index" in cap.err
-    assert all(n in cap.err for n in needles)
-    # 请部署方重新部署的两种状态里，部署命令带这条 list-runs 解析出的前缀与 region；索引还在建立的不请人重新部署
-    redeploy = "请部署方重新执行 gherkai deploy --prefix vfy- --region us-east-1 …。"
-    assert (redeploy in cap.err) is (index_status != "CREATING") and cap.err.count("gherkai deploy") == (index_status != "CREATING")
+    assert rc == 2
+    assert (cap.out, cap.err) == ("", f"{said}（表 vfy-runs，索引 status_group-run_id-index）\n")
     assert [c[0] for c in calls] == ["data-versions", "describe"]
 
 

@@ -35,7 +35,7 @@ from gherkai_runtime import tunnel as gtunnel
 
 from _backend_data_versions import stub_backend_data_versions, with_interface
 from _inline_children import inline_children  # noqa: F401 —— 夹具：submit 启动的后台进程在线程里执行
-from test_main import _fake_schedule_factory
+from test_main import _fake_schedule_factory, _plan_progress
 
 
 def _write_feature(tmp_path: Path) -> Path:
@@ -1820,11 +1820,13 @@ def test_variant_missing_exits_2_with_the_errors_message(tmp_path, monkeypatch, 
                 for e in kwargs["engines"]}
 
     monkeypatch.setattr(m.compose, "resolve_worker_variant", resolve_only_the_default)
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--worker-variant", "login",
-                 "--region", "us-east-1"])
-    err = capsys.readouterr().err
-    assert rc == 2, err
-    assert said in err.splitlines() and DATA_VERSIONS_MUST_MATCH not in err
+    feat = _write_feature(tmp_path)
+    rc = m.main(["submit", str(feat), "--backend", "cloud", "--worker-variant", "login", "--region", "us-east-1"])
+    cap = capsys.readouterr()
+    assert rc == 2, cap.err
+    # 整份输出逐字比：plan 计数行之后只有原样转述的那一句，不接固定话、不另点名默认的 base 或给别的出路
+    assert (cap.out, cap.err) == ("", f"{_plan_progress(feat, 'submit')}{said}\n")
+    assert DATA_VERSIONS_MUST_MATCH not in cap.err
     assert asked == ["login"]
     assert not [r for r in record if r[0] == "ddb"], "拦下时不该碰 runs 表（挡在 create_run 前）"
 
@@ -1837,16 +1839,14 @@ def test_variant_resolution_read_failure_exits_2(tmp_path, monkeypatch, capsys):
     record: list = []
     denied = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "GetParameter")
     _patch_cloud_handles(monkeypatch, record, variant_err=denied)
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--region", "us-east-1", "--prefix", "stage-"])
+    feat = _write_feature(tmp_path)
+    rc = m.main(["submit", str(feat), "--backend", "cloud", "--region", "us-east-1", "--prefix", "stage-"])
     assert rc == 2
-    err = capsys.readouterr().err.splitlines()
-    assert err[0].startswith("plan: ")
-    # plan 计数行之后恰好一行：是闸的读失败那一句（点名读的是哪族参数），不是变体缺失的说明；句末就是原错误，其后不接任何写法的
-    # 出路（推送、重推、改用别的变体都不给），也没有另一行。只比关键词照不出换了说法的出路；中间的措辞不在此核
-    [line] = err[1:]
-    assert line.startswith("--backend cloud 解析 worker 镜像 variant 失败（读 SSM /stage-backend/worker-*"), line
-    assert line.endswith(f"：{denied}"), line
+    cap = capsys.readouterr()
+    # 整份输出逐字比：plan 计数行之后恰好一行，是闸的读失败那一句（点名读的是哪族参数），不是变体缺失的说明；句末就是原错误，其后不接
+    # 任何写法的出路（推送、重推、改用别的变体都不给），也没有另一行。只比关键词或开头与结尾，照不出插在中间、换了说法的出路
+    assert (cap.out, cap.err) == ("", f"{_plan_progress(feat, 'submit')}--backend cloud 解析 worker 镜像 variant 失败（读 SSM "
+                                      f"/stage-backend/worker-* 或探 ECS/ECR——凭证/region/权限？）：{denied}\n")
 
 
 # ---- 次序：数据版本 → 资源 preflight → variant（ADR 0038）----

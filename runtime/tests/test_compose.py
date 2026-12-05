@@ -1156,7 +1156,7 @@ def test_non_standard_json_constants_in_worker_output_are_unavailable(monkeypatc
         compose.query_capabilities("novaact", cli_version=_CLI)
     assert str(ei.value).startswith("引擎 novaact 的 能力自述输出非 JSON"), str(ei.value)
     assert named in str(ei.value)
-    assert str(ei.value).endswith(f"：{caps[:200]!r}"), str(ei.value)
+    assert str(ei.value).endswith(f"：「{caps[:200].decode()}」"), str(ei.value)
     assert compose._CAPABILITIES_CACHE == {}
     for answer in (constant, b"[" + constant + b"]"):
         monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(answer))
@@ -1174,7 +1174,42 @@ def test_output_that_is_not_json_for_other_reasons_does_not_name_a_literal(monke
         monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(out))
         with pytest.raises(compose.WorkerUnavailableError) as ei:
             compose.query_capabilities("novaact", cli_version=_CLI)
-        assert str(ei.value) == f"引擎 novaact 的 能力自述输出非 JSON：{out!r}"
+        assert str(ei.value) == f"引擎 novaact 的 能力自述输出非 JSON：「{out.decode()}」"
+
+
+@pytest.mark.parametrize("out, shown", [
+    # 不是 UTF-8 的字节换成替换符；末尾的换行不进括号
+    (b"\xff\xfe not utf-8\n", "�� not utf-8"),
+    # 截取前 200 个字节、截在字符边界上：66 个三字节的汉字之后，第 67 个只截到两个字节，整个不显示，不换成替换符
+    ("错".encode() * 67 + b"tail", "错" * 66),
+    # 截断处那个字节本身解不了（不是被切开的字符）：照样换成替换符
+    (b"x" * 199 + b"\xff" + b"tail", "x" * 199 + "�"),
+    # 输出本身在一个字符中间结束（没有截断）：末尾的字节解不了，换成替换符
+    (b"ab\xe9\x94", "ab�"),
+    # 括号里始终是一行：中间的换行与制表符写成看得见的转义
+    (b"Traceback (most recent call last):\n\tboom\n", "Traceback (most recent call last):\\n\\tboom"),
+    # 只去末尾的换行：开头的空白与末尾的空格原样保留
+    (b"  x \n", "  x "),
+    # 回车与终端控制序列不原样给出：原样给出会改写终端上已有的文字
+    (b"abc\rxyz\x1b[31mred\n", "abc\\rxyz\\x1b[31mred"),
+    # 开头的 U+FEFF 看不见：写成转义，读的人看得出这份输出为什么不是合法 JSON
+    (b"\xef\xbb\xbf{}\n", "\\ufeff{}"),
+], ids=["not-utf-8", "cut-inside-a-character", "undecodable-byte-at-the-cut", "ends-inside-a-character", "several-lines",
+        "surrounding-spaces", "carriage-return-and-escape-sequence", "byte-order-mark"])
+def test_output_head_is_shown_as_decoded_text_in_corner_brackets(monkeypatch, novaact_env_cmd, fresh_caps_cache, out, shown):
+    """输出不是合法 JSON 时说明里附带的开头是解码之后的文字，前后用「」括起，不是解释器的字节串写法（这一句会到使用方终端）：截取前
+    200 个字节、截在字符边界上，按 UTF-8 解码，worker 输出里解不了的字节换成替换符；括号里始终是一行，换行、制表符、别的控制字符与
+    不显示的格式字符写成看得见的转义；两个非 job 入口相同，整句各是一行。"""
+    import subprocess
+
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(out))
+    with pytest.raises(compose.WorkerUnavailableError) as ei:
+        compose.query_capabilities("novaact", cli_version=_CLI)
+    assert str(ei.value) == f"引擎 novaact 的 能力自述输出非 JSON：「{shown}」" and "b'" not in str(ei.value)
+    with pytest.raises(compose.WorkerUnavailableError) as ei:
+        compose.match_deterministic("novaact", [{"keyword": None, "text": "x"}], cli_version=_CLI)
+    assert str(ei.value) == f"引擎 novaact 的 确定性 step 查询输出非 JSON：「{shown}」"
+    assert "b'" not in str(ei.value) and len(str(ei.value).splitlines()) == 1
 
 
 @pytest.mark.parametrize("answer, items, message", [
@@ -2128,23 +2163,24 @@ def test_check_run_list_index_reports_missing_index_even_when_another_index_is_a
     assert names.RUNS_STATUS_GROUP_GSI in str(exc.value)
 
 
-@pytest.mark.parametrize("status, starts, redeploy", [
-    (None, "云端后端还没有 run 清单索引，不能列出 run。", True),
-    ("CREATING", "云端后端的 run 清单索引还在建立，暂时不能列出 run。", False),
-    ("DELETING", "云端后端的 run 清单索引正在被删除，不能列出 run。", True),
-    ("BACKFILLING", "云端后端的 run 清单索引当前不能查询（状态 BACKFILLING）。", True),
+# 请部署方重新部署的那一句：命令带给出说明的那条命令解析出的前缀与 region，值里有空格时加引号
+_REDEPLOY_RUN_LIST_INDEX = "请部署方重新执行 gherkai deploy --prefix 'my stage-' --region eu-west-1 …。"
+
+
+@pytest.mark.parametrize("status, expected", [
+    (None, f"云端后端还没有 run 清单索引，不能列出 run。{_REDEPLOY_RUN_LIST_INDEX}"),
+    ("CREATING", "云端后端的 run 清单索引还在建立，暂时不能列出 run。请稍后重试；长时间仍是这样时，请部署方检查索引的建立进度。"),
+    ("DELETING", f"云端后端的 run 清单索引正在被删除，不能列出 run。{_REDEPLOY_RUN_LIST_INDEX}"),
+    ("BACKFILLING", f"云端后端的 run 清单索引当前不能查询（状态 BACKFILLING）。请稍后重试；若重试后仍无法查询，{_REDEPLOY_RUN_LIST_INDEX}"),
 ], ids=["missing", "creating", "deleting", "other"])
-def test_run_list_index_message_names_the_table_and_the_deploy_command_for_this_backend(status, starts, redeploy):
+def test_run_list_index_message_names_the_table_and_the_deploy_command_for_this_backend(status, expected):
     """索引缺失或不能查询时给使用方的整句：说明发生了什么，点名表与索引；请部署方重新部署的三种状态里，给出的部署命令带给出说明的
-    那条命令解析出的前缀与 region（ADR 0041 决策六「照抄的部署命令」），值里有空格时加引号；索引还在建立的不请人重新部署。异常自身的
-    文本只陈述事实，不带出路。"""
+    那条命令解析出的前缀与 region（ADR 0041 决策六「照抄的部署命令」），值里有空格时加引号；索引还在建立的不请人重新部署。整句逐字比：
+    只比开头、结尾与关键词，照不出插在中间、换了说法的重新部署。异常自身的文本只陈述事实，不带出路。"""
     error = compose.RunListIndexUnavailable(status=status, table="my stage-runs", index=names.RUNS_STATUS_GROUP_GSI)
     said = error.message(prefix="my stage-", region="eu-west-1")
-    assert said.startswith(starts) and said.endswith(f"（表 my stage-runs，索引 {names.RUNS_STATUS_GROUP_GSI}）")
-    command = "gherkai deploy --prefix 'my stage-' --region eu-west-1 …"
-    assert (f"请部署方重新执行 {command}。" in said) is redeploy
-    assert "当前版本" not in said
-    assert ("gherkai deploy" in said) is redeploy and "gherkai deploy" not in str(error)
+    assert said == f"{expected}（表 my stage-runs，索引 {names.RUNS_STATUS_GROUP_GSI}）"
+    assert "gherkai deploy" not in str(error)
 
 
 @pytest.mark.parametrize("report_dir, reserved", [

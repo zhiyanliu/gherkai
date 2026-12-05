@@ -427,13 +427,24 @@ def test_delete_worker_is_a_documented_placeholder(capsys):
     assert subs.choices["delete-worker"].description == provider_cli.DELETE_WORKER_PLACEHOLDER
 
 
+# delete-worker 执行时先输出的「尚未提供」两句的样例
+_DELETE_WORKER_NOT_PROVIDED = (
+    "`delete-worker` 尚未提供。\n"
+    "将来提供时会沿用 push-worker 的同一套清理规则（revision 退休满一段时间、且没有未结束的 run 仍在使用时才实际删除），"
+    "并一并回收被删 variant 的 ECR 标签、重推时被替换下来的旧镜像层与 worker 镜像映射。")
+
+
 def test_delete_worker_says_it_is_not_provided_even_when_the_profile_does_not_exist(capsys):
-    """本机 AWS 配置有错（profile 不存在、又没有给 region）时，「尚未提供」两句照样先输出，出路换成解析目标失败的那一句，退出码仍是 2。"""
+    """本机 AWS 配置有错（profile 不存在、又没有给 region）时，「尚未提供」两句照样先输出，出路换成解析目标失败的那一句，退出码仍是 2。
+    整份输出逐字比：解析不出目标时不给 list-workers 一类的出路（那条命令带不出定位的一段），换了说法的出路同样照得出。"""
+    from botocore.exceptions import ProfileNotFound
+
     rc = Provider().delete_worker(_parse("delete-worker", "--profile", "definitely-not-a-profile"))
     assert rc == EXIT_PRECONDITION
-    err = capsys.readouterr().err
-    assert err.startswith(provider_cli.DELETE_WORKER_PLACEHOLDER + "\n连不上 AWS："), err
-    assert "list-workers" not in err and "Traceback" not in err
+    cap = capsys.readouterr()
+    reason = ProfileNotFound(profile="definitely-not-a-profile")  # 转述的原错误：现场构造 botocore 的同一个异常取它的文字
+    assert (cap.out, cap.err) == ("", f"{_DELETE_WORKER_NOT_PROVIDED}\n连不上 AWS：{reason}\n"
+                                      "需要可用的凭证与 region（--region / AWS_REGION / --profile）。\n")
 
 
 def test_worker_verb_texts_do_not_tie_variants_to_a_release_version():

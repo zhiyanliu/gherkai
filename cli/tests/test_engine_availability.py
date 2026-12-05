@@ -229,7 +229,8 @@ def test_doctor_list_engines_and_run_preflight_agree_on_every_engine_state(nova,
 
     # ---- doctor --json ----
     rc = m.main(["doctor", "--json", *cloud_args, *steps_args])
-    doc = json.loads(capsys.readouterr().out)
+    doctor_json = capsys.readouterr()
+    doc = json.loads(doctor_json.out)
     # 不为区分「没有定位到」与「定位到而不可用」加键（要区分的调用方读 list-engines --json）：顶层只有这两个键，每一行（引擎行、
     # engines.any 与其余各行，三种结果都一样）只带契约页写的六个公共键。云端各段换成了替身，带结构化字段的 backend.data_versions 不出现
     assert set(doc) == {"ok", "checks"}
@@ -251,6 +252,9 @@ def test_doctor_list_engines_and_run_preflight_agree_on_every_engine_state(nova,
         assert le_rc == 0
         le = {r["engine"]: r for r in json.loads(le_out)}
         assert set(le) == {"novaact", "midscene"}
+    # 原因只陈述事实：停下的入口另说的「没有用它执行。」与固定话不出现在 doctor 与 list-engines 的整份输出里（不只是原因那一个字段）
+    for text in (doctor_json.out + doctor_json.err, le_out + le_err):
+        assert "没有用它执行" not in text and "数据版本相同的两方才能一起使用" not in text
 
     for engine, want in expected.items():
         row = by[("engines", engine)]
@@ -294,8 +298,6 @@ def test_doctor_list_engines_and_run_preflight_agree_on_every_engine_state(nova,
                 # 以非零退出时，worker 的报错（以换行结尾）去掉末尾的换行之后紧接两种常见成因，原因是一行
                 assert f"{_FAKE_WORKER_ERRORS[modes[engine]]}{compose.SELF_DESCRIBE_CAUSES}" in reason, engine
                 assert "\n" not in reason, (engine, reason)
-            # 只陈述事实：不带停下的入口另说的命令为什么停下
-            assert "没有用它执行" not in reason and "数据版本相同的两方才能一起使用" not in reason, engine
         # 模型、目标与加载三行只对可用的引擎出，都是可选的展示项
         for name in (("engines", f"model.{engine}"), ("engines", f"targets.{engine}"), ("steps", f"load.{engine}")):
             if want == "available":
@@ -326,7 +328,9 @@ def test_doctor_list_engines_and_run_preflight_agree_on_every_engine_state(nova,
 
     # ---- 人读形态的尾行：以退出码 0 结束时点名定位到却不可用的与显式覆写解析不了的引擎 ----
     assert m.main(["doctor", *cloud_args, *steps_args]) == want_rc
-    out = capsys.readouterr().out
+    human = capsys.readouterr()
+    out = human.out
+    assert "没有用它执行" not in out + human.err and "数据版本相同的两方才能一起使用" not in out + human.err
     named = [e for e in ("midscene", "novaact") if expected[e] == "unavailable" or modes[e] == "override"]
     if want_rc == 0 and named:
         # 整句相等：点名的引擎、指向的引擎行，以及被拒绝的只是本机执行（云端后端那几格同样是这一句，云端的 submit 不查本机 worker）
@@ -447,8 +451,11 @@ def test_override_that_cannot_be_parsed_and_bad_timeout_keep_each_entry_order(tm
     feat.write_text('Feature: f\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
     monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("不应起 job"))
     assert m.main(["run", str(feat), "--no-report"]) == 2
-    last = capsys.readouterr().err.strip().splitlines()[-1]
-    assert last.startswith("引擎运行时缺失，拒绝运行：env GHERKAI_WORKER_NOVAACT_CMD 的值无法解析") and "NOVA_ACT_TIMEOUT_S" not in last
+    ran = capsys.readouterr()
+    last = ran.err.strip().splitlines()[-1]
+    # 不提超时配置：落在 run 的整份输出上看，不只看最后一行
+    assert last.startswith("引擎运行时缺失，拒绝运行：env GHERKAI_WORKER_NOVAACT_CMD 的值无法解析")
+    assert "NOVA_ACT_TIMEOUT_S" not in ran.out + ran.err
     assert m.main(["plan", str(feat)]) == 2
     last = capsys.readouterr().err.strip().splitlines()[-1]
     assert last.startswith("引擎 novaact 的 worker 自述失败，plan 拒绝出结果：环境变量 NOVA_ACT_TIMEOUT_S 须是正整数秒")

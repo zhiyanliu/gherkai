@@ -128,6 +128,10 @@ test(`runIdFromEnv：读 ${RUN_ID_ENV}；缺失或为空时报错，消息说明
       assert.match(err.message, /云端后端/);
       assert.doesNotMatch(err.message, /版本/);  // 装配错误与版本无关，不引使用者去对齐版本
       assert.doesNotMatch(err.message, /ADR|决策|session-name|runIdFromEnv/);
+      // 这一句是固定的句子：整句的现文另钉一处
+      assert.equal(err.message,
+        "缺少环境变量 RUN_ID（本次运行的编号），无法为浏览器会话或远程访问会话命名。" +
+        "worker 应由 gherkai 命令行工具或云端后端启动，两者都会设置该变量。");
       return true;
     });
   }

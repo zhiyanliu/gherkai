@@ -616,14 +616,19 @@ def test_missing_run_id_fails_before_any_session_with_a_product_message(world, m
             monkeypatch.setenv("RUN_ID", value)
         assert rs.main() == 1
         assert world.start_kwargs == [] and world.sink.events == []
-        err = capsys.readouterr().err
+        cap = capsys.readouterr()
+        err = cap.err
         assert "RUN_ID" in err and "命名" in err
         # worker 应由谁启动：两条启动途径各是一项事实
         assert "gherkai 命令行工具" in err, err
         assert "云端后端" in err, err
-        assert "版本" not in err, err  # 装配错误与版本无关，不引使用者去对齐版本
+        # 装配错误与版本无关，不引使用者去对齐版本：落在整份输出（标准输出加标准错误）上看
+        assert "版本" not in cap.out + err, err
         for internal in ("ADR", "决策", "session_request_name", "run_scope"):
             assert internal not in err, err
+    # 这一句是固定的常量句：整句的现文另钉一处
+    assert rs.MISSING_RUN_ID_MESSAGE == ("缺少环境变量 RUN_ID（本次运行的编号），无法为浏览器会话命名。worker 应由 gherkai 命令行工具或"
+                                         "云端后端启动，两者都会设置该变量。")
 
 
 def test_precheck_rejection_does_not_need_run_id(world, monkeypatch):

@@ -1607,6 +1607,16 @@ def _put_bad_template(aws, templates, kind: str) -> tuple[str, str]:
     return path, value
 
 
+def _bad_template_said(path: str, value: str) -> str:
+    """novaact 的模板参数不合形态时那一句的样例：点名参数路径、回显读到的原值，陈述应有的形态（本后端前缀下这个引擎的 family 与修订
+    ARN 的写法），出路只说把参数改回去（stack 没有变化时重新部署不一定改写这个参数，不把它写成出路）。"""
+    family = names.task_def_name(PREFIX, "novaact")
+    return (f"novaact 的 worker task-def 模板参数（SSM {path}）读到的值不是这个引擎的 worker 模板：{value!r}，"
+            f"应是 family {family} 的 task-def revision ARN（形如 arn:aws:ecs:<区域>:<账号>:task-definition/{family}:<编号>）。\n"
+            "这个参数由 stack 随 `gherkai deploy` 的 cdk 事务写入，通常是被手工改过。"
+            "出路：把它改回 stack 写入的那个 revision ARN 之后重新执行。")
+
+
 @pytest.mark.parametrize("kind", BAD_TEMPLATE_KINDS)
 def test_push_rejects_a_template_parameter_that_is_not_this_engines_revision_before_inspecting(aws, kind):
     """模板参数读到的原值整串核：须是这个引擎 family 的 task-def revision ARN。不是 → 退出码 2，说明点名参数路径与读到的值、
@@ -1618,14 +1628,8 @@ def test_push_rejects_a_template_parameter_that_is_not_this_engines_revision_bef
     spies = workers.Aws(ssm=aws.ssm, ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=Spy(aws.ddb))
     rc, text = _push(spies, c)
     assert rc == 2, text
-    assert f"（SSM {path}）读到的值不是这个引擎的 worker 模板：{value!r}" in text
-    # 应有的形态核陈述的事实（本引擎的 family；修订 ARN 在 family 之后接冒号与修订号），不核占位符的写法。读到的值本身可能含
-    # `task-definition/<family>:`，先从说明里去掉它的回显，余下的部分才算陈述
-    family = names.task_def_name(PREFIX, "novaact")
-    stated = text.replace(repr(value), "")
-    assert f"family {family}" in stated and f"task-definition/{family}:" in stated
-    # 出路只说把参数改回去：stack 没有变化时，重新部署不一定改写这个参数，不把它写成出路。出路那一句是说明的最后一句，整句比对
-    assert text.split("出路：", 1)[1] == "把它改回 stack 写入的那个 revision ARN 之后重新执行。"
+    # 整份输出逐字比：只比出路那一句或逐个要素，照不出插在前面各句之间的另一条出路
+    assert text == _bad_template_said(path, value)
     assert c.calls == [("probe",)]
     assert (spies.ecs.calls, spies.ecr.calls, spies.ddb.calls) == ([], [], [])
     with pytest.raises(aws.ssm.exceptions.ParameterNotFound):
@@ -3056,7 +3060,8 @@ def test_default_pointer_is_read_as_is_and_any_value_counts_as_present(aws, valu
     assert body.startswith("警告：") and path in body and "不能用作 variant 名" in body
     # 重设的命令带这次 deploy 的定位的一段；照抄之后解析出的子命令与各选项由 cli/tests/test_copyable_deploy_commands.py 核
     reset = f"gherkai deploy push-worker --prefix {PREFIX} --region {REGION} <镜像> --engine <e> --variant <名> --set-default"
-    assert body.endswith(f"要重设，用 {reset}。") and "已保留默认 worker 镜像 variant `" not in body
+    # 不说成保留了一个 variant：整份输出里不出现「已保留」这个词，换了说法的「已保留」同样照得出
+    assert body.endswith(f"要重设，用 {reset}。") and "已保留" not in body
 
 
 def test_sync_base_pulls_ghcr_and_pushes_as_base(aws):

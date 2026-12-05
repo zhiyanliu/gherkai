@@ -377,12 +377,10 @@ def test_a_wrongly_typed_field_makes_the_whole_state_unreadable_on_both_run_stor
         if (backend, status, key) == ("local", "running", "scope_id"):
             assert isinstance(raised.value, CommonPartUnreadable) and "job 清单" in raised.value.what
         else:
-            assert type(raised.value) is ValueError and str(raised.value).endswith(f"的 {key} 须为字符串"), (backend, raised.value)
-            # 说明的三项各自在：所属的 job（job 条目里除 scope_id 之外的字段，scope_id 本身就是它的标识）、字段名、类型要求
-            if where == "job" and key != "scope_id":
-                assert "job a " in str(raised.value), (backend, raised.value)
-            assert key in str(raised.value), (backend, raised.value)
-            assert "须为字符串" in str(raised.value), (backend, raised.value)
+            # 整句逐字比：只点名字段与所属的 job（本机条目的 scope_id 不是字符串时那个 job 没有可点的名字）；只比结尾照不出插在前面的
+            # 类型名
+            owner = "运行态的" if where == "run" else ("运行态里 job 条目的" if key == "scope_id" else "运行态里 job a 的")
+            assert type(raised.value) is ValueError and str(raised.value) == f"{owner} {key} 须为字符串", (backend, raised.value)
         read = store.load_run_state_unless_finished("r")
         if status == "failed":
             assert (read.finished, read.unreadable, read.status) == (True, False, Status.FAILED), backend

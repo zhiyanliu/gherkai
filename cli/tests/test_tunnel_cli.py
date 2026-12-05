@@ -616,10 +616,7 @@ def test_unreadable_state_at_the_end_write_after_an_interrupt_before_execution_i
     reports = tmp_path / "reports"
     rc = _main(["run", str(_write_feature(tmp_path)), "--report-dir", str(reports)])
     cap = capsys.readouterr()
-    try:
-        json.loads("{broken")
-    except ValueError as e:
-        why = str(e)
+    why = "运行态不是合法的 JSON"  # 解析器的报错原文不进说明
     assert rc == 130 and cap.out == "" and "Traceback" not in cap.err
     assert cap.err.splitlines()[-1] == (
         f"run {FIXED_RUN_ID} 的运行状态记录读不出，执行已停止：{why}。settle-runs 与 status --wait 不改动这个 run 的记录，"

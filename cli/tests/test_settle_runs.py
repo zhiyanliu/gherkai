@@ -161,10 +161,7 @@ def test_settle_runs_lists_every_local_reason_in_the_table_and_in_json(tmp_path,
     busy_fd = _hold_dir(busy)
     try:
         before = {rid: _bytes(root, rid) for rid in (alive, broken, other, nfs)}
-        try:
-            json.loads("{broken")
-        except ValueError as e:
-            broken_error = str(e)
+        broken_error = "运行态不是合法的 JSON"  # 解析器的报错原文不进说明
 
         rc, out, err = _settle(capsys, "--report-dir", str(root))
         assert (rc, err) == (0, "")
@@ -1017,25 +1014,26 @@ def test_status_wait_on_a_malformed_definition_tells_once_then_settles_and_shows
     assert lines[2] == f"run {run_id} 的提交记录不完整或形态不对，本命令不能显示它。" and len(lines) == 3
 
 
+@pytest.mark.parametrize("content, why", [
+    (b"{broken", "运行态不是合法的 JSON"),
+    (b"\xff\xfe{}", "运行态不是 UTF-8 编码的文本"),
+], ids=["not-json", "not-utf-8"])
 @pytest.mark.parametrize("machine", [False, True], ids=["text", "json"])
-def test_status_wait_on_an_unreadable_state_exits_2_like_status_without_waiting(machine, tmp_path, capsys, holders,
+def test_status_wait_on_an_unreadable_state_exits_2_like_status_without_waiting(machine, content, why, tmp_path, capsys, holders,
                                                                                  monkeypatch):
     """运行态读不出：本命令不处置它，也不等待（读不出是持续的状态，等不出结果），以退出码 2 结束；说明与不带 --wait 的 status 是同一句
-    （--json 下同样给出，它是以 2 结束的原因），记录字节不变。"""
+    （--json 下同样给出，它是以 2 结束的原因），记录字节不变。状态文件不是合法的 JSON、或不是 UTF-8 编码的文本时，括号里是产品语言的
+    一句，解析器与解码器的报错原文不进说明（整份标准错误与样例逐字相等）。"""
     root = tmp_path / "reports"
     run_id = "20300101T000000Z-aaaaaa"
     _create(root, run_id, holders).release()
-    (root / run_id / "run_state.json").write_text("{broken", encoding="utf-8")
+    (root / run_id / "run_state.json").write_bytes(content)
     before = _bytes(root, run_id)
     monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("运行态读不出时不等待"))
     json_flag = ["--json"] if machine else []
     rc, out, err = _status(capsys, run_id, "--report-dir", str(root), "--wait", *json_flag)
     assert (rc, out) == (2, "")
     assert (2, "", err) == _status(capsys, run_id, "--report-dir", str(root), *json_flag)
-    try:
-        json.loads("{broken")
-    except ValueError as e:
-        why = str(e)
     assert err.splitlines() == [
         f"run {run_id} 的运行状态记录读不出（{why}），本命令不能显示它：settle-runs 与 status --wait 不改动这个 run 的记录，"
         f"确认不需要之后可以手工移走 run 目录 {root.resolve() / run_id}。"]
@@ -1690,6 +1688,7 @@ def test_every_command_says_the_same_about_an_unfinished_run_whose_common_part_c
         rc = m.main([*argv, "--report-dir", str(root)])
         cap = capsys.readouterr()
         assert (rc, cap.out) == (2, "") and "Traceback" not in cap.err
+        assert "未找到 run" not in cap.err  # 读不出不说成没有这个 run：落在整份输出上看
         [line] = cap.err.splitlines()
         said.add(line)
     [line] = said
@@ -1794,10 +1793,7 @@ def test_status_without_wait_on_an_unreadable_state_exits_2_with_what_to_do(tmp_
     run_id = "20300101T000000Z-aaaaaa"
     _create(root, run_id, holders).release()
     (root / run_id / "run_state.json").write_text("{broken", encoding="utf-8")
-    try:
-        json.loads("{broken")
-    except ValueError as e:
-        why = str(e)
+    why = "运行态不是合法的 JSON"  # 解析器的报错原文不进说明
     rc, out, err = _status(capsys, run_id, "--report-dir", str(root))
     assert (rc, out) == (2, "")
     assert err.splitlines() == [
@@ -1811,10 +1807,7 @@ def test_explain_on_an_unreadable_state_exits_2_with_the_same_sentence_as_status
     run_id = "20300101T000000Z-aaaaaa"
     _create(root, run_id, holders).release()
     (root / run_id / "run_state.json").write_text("{broken", encoding="utf-8")
-    try:
-        json.loads("{broken")
-    except ValueError as e:
-        why = str(e)
+    why = "运行态不是合法的 JSON"  # 解析器的报错原文不进说明
     rc = m.main(["explain", run_id, "--report-dir", str(root)])
     cap = capsys.readouterr()
     assert (rc, cap.out) == (2, "") and "Traceback" not in cap.err

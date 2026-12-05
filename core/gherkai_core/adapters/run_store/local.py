@@ -201,13 +201,25 @@ class LocalRunStore:
 
     @staticmethod
     def _read_state_text(path: Path) -> str | None:
-        """读 run_state.json 的文本；文件不存在（含 run 目录不在、同名的不是目录）返回 None，只有这一种读作不存在。内容不是合法的
-        UTF-8 照常抛出（UnicodeDecodeError，属读不出的口径）。调用方按 JSON 解码之后交给公共部分的解析：文件在而内容不是对象（含 JSON
-        的 null）是读不出、不是不存在，与 `list_runs` 同一口径。写路径不吞错：读不出就不写，不会把损坏的文件当成「没有附加键」覆盖掉。"""
+        """读 run_state.json 的文本；文件不存在（含 run 目录不在、同名的不是目录）返回 None，只有这一种读作不存在。内容不是 UTF-8
+        编码的文本时抛 ValueError（属读不出的口径）。调用方经 `_state_json` 解码之后交给公共部分的解析：文件在而内容不是对象（含 JSON
+        的 null）是读不出、不是不存在，与 `list_runs` 同一口径。写路径不吞错：读不出就不写，不会把损坏的文件当成「没有附加键」覆盖掉。
+        编码不对与不是合法 JSON 两种的说明都是产品语言的一句：它们经处置与显示整份运行态的命令到使用方终端，解码器与解析器的报错原文
+        留在异常链上、不进说明。"""
         try:
             return path.read_text(encoding="utf-8")
         except (FileNotFoundError, NotADirectoryError):
             return None
+        except UnicodeDecodeError as e:
+            raise ValueError("运行态不是 UTF-8 编码的文本") from e
+
+    @staticmethod
+    def _state_json(text: str):
+        """run_state.json 的文本 → 解码出的 JSON 值；不是合法的 JSON 时抛 ValueError（说明的写法见 `_read_state_text`）。"""
+        try:
+            return json.loads(text)
+        except ValueError as e:
+            raise ValueError("运行态不是合法的 JSON") from e
 
     @staticmethod
     def _write_state(path: Path, state: RunState, extras: dict, job_extras: dict[str, dict] | None = None) -> None:
@@ -267,7 +279,7 @@ class LocalRunStore:
                 text = self._read_state_text(path)
                 if text is None:
                     return _Rmw.ABSENT
-                raw = json.loads(text)
+                raw = self._state_json(text)
                 if common_run_status(raw, cloud=False) in TERMINAL_STATUSES:
                     return _Rmw.ENDED
                 new_state = mutate(run_state_from_dict(raw))
@@ -350,7 +362,7 @@ class LocalRunStore:
         （含标识不合名字规则）返回 None，文件在而内容不是对象（含 JSON 的 null）是读不出、照常抛出。"""
         path = self._state_path(run_id)
         text = None if path is None else self._read_state_text(path)
-        return None if text is None else full_run_state(json.loads(text), cloud=False, parse=run_state_from_dict)
+        return None if text is None else full_run_state(self._state_json(text), cloud=False, parse=run_state_from_dict)
 
     def load_run_state_unless_finished(self, run_id: str) -> RunStateRead | None:
         """读一次 run_state.json，先按公共部分判断是否已结束（语义见 RunStore port，判据在 `serialize.run_state_read`，完整解析与
@@ -361,7 +373,7 @@ class LocalRunStore:
             return None
         try:
             text = self._read_state_text(path)
-            raw = None if text is None else json.loads(text)
+            raw = None if text is None else self._state_json(text)
         except UNREADABLE_RECORD_ERRORS as e:  # 编码不对、JSON 损坏：与 load_run_state 对同一份文件抛出的是同一个异常
             return RunStateRead(status=None, error=e)
         return None if text is None else run_state_read(raw, cloud=False, parse=run_state_from_dict)
