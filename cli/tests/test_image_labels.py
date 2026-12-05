@@ -796,6 +796,50 @@ def test_check_image_labels_cannot_compare_when_docker_cannot_read_the_image(tmp
     assert calls == _inspects("img:gate", view=view)[:reads]
 
 
+# 末尾换行那几格用的取值：脚本只比两边，取值不取自生产的常量
+_NL_CAPS = '{"engine":"novaact","targets":[]}'
+_READ_ARCH = ["image", "inspect", "--format", "{{.Architecture}}", "img:gate"]
+_READ_PROTOCOL = ["image", "inspect", "--format", '{{index .Config.Labels "gherkai.worker-protocol-version"}}', "img:gate"]
+_READ_CAPS = ["image", "inspect", "--format", '{{index .Config.Labels "gherkai.worker-capabilities"}}', "img:gate"]
+_LABELS_EQUAL = WorkerExit(0, "::notice::镜像 img:gate 上的两个镜像标注与构建参数相同\n", "")
+
+
+@pytest.mark.parametrize("on_image, given, expected, calls", [
+    # 协议版本标注：两边都以一个换行结尾（相同）；镜像上多一个末尾的换行；镜像上少一个末尾的换行
+    ({"gherkai.worker-protocol-version": "7\n", "gherkai.worker-capabilities": _NL_CAPS},
+     {"WORKER_PROTOCOL_VERSION": "7\n", "WORKER_CAPABILITIES": _NL_CAPS},
+     _LABELS_EQUAL, [_READ_ARCH, _READ_PROTOCOL, _READ_CAPS]),
+    ({"gherkai.worker-protocol-version": "7\n", "gherkai.worker-capabilities": _NL_CAPS},
+     {"WORKER_PROTOCOL_VERSION": "7", "WORKER_CAPABILITIES": _NL_CAPS},
+     WorkerExit(1, "", "::error::镜像 img:gate 上标注 gherkai.worker-protocol-version 的取值与构建参数 WORKER_PROTOCOL_VERSION 不同："
+                       "镜像上是「7\n」，构建参数是「7」\n"), [_READ_ARCH, _READ_PROTOCOL]),
+    ({"gherkai.worker-protocol-version": "7", "gherkai.worker-capabilities": _NL_CAPS},
+     {"WORKER_PROTOCOL_VERSION": "7\n", "WORKER_CAPABILITIES": _NL_CAPS},
+     WorkerExit(1, "", "::error::镜像 img:gate 上标注 gherkai.worker-protocol-version 的取值与构建参数 WORKER_PROTOCOL_VERSION 不同："
+                       "镜像上是「7」，构建参数是「7\n」\n"), [_READ_ARCH, _READ_PROTOCOL]),
+    # 能力标注：同上三格
+    ({"gherkai.worker-protocol-version": "7", "gherkai.worker-capabilities": _NL_CAPS + "\n"},
+     {"WORKER_PROTOCOL_VERSION": "7", "WORKER_CAPABILITIES": _NL_CAPS + "\n"},
+     _LABELS_EQUAL, [_READ_ARCH, _READ_PROTOCOL, _READ_CAPS]),
+    ({"gherkai.worker-protocol-version": "7", "gherkai.worker-capabilities": _NL_CAPS + "\n"},
+     {"WORKER_PROTOCOL_VERSION": "7", "WORKER_CAPABILITIES": _NL_CAPS},
+     WorkerExit(1, "", "::error::镜像 img:gate 上标注 gherkai.worker-capabilities 的取值与构建参数 WORKER_CAPABILITIES 不同："
+                       '镜像上是「{"engine":"novaact","targets":[]}\n」，构建参数是「{"engine":"novaact","targets":[]}」\n'),
+     [_READ_ARCH, _READ_PROTOCOL, _READ_CAPS]),
+    ({"gherkai.worker-protocol-version": "7", "gherkai.worker-capabilities": _NL_CAPS},
+     {"WORKER_PROTOCOL_VERSION": "7", "WORKER_CAPABILITIES": _NL_CAPS + "\n"},
+     WorkerExit(1, "", "::error::镜像 img:gate 上标注 gherkai.worker-capabilities 的取值与构建参数 WORKER_CAPABILITIES 不同："
+                       '镜像上是「{"engine":"novaact","targets":[]}」，构建参数是「{"engine":"novaact","targets":[]}\n」\n'),
+     [_READ_ARCH, _READ_PROTOCOL, _READ_CAPS]),
+], ids=["protocol-same", "protocol-image-has-one-more", "protocol-image-has-one-fewer",
+        "capabilities-same", "capabilities-image-has-one-more", "capabilities-image-has-one-fewer"])
+def test_check_image_labels_compares_the_trailing_newlines_too(tmp_path, on_image, given, expected, calls):
+    """读回的取值连末尾的换行一并比：docker 在模板输出之后补一个换行，脚本只去掉这一个；构建参数一侧取环境变量的原值。两边都以一个
+    换行结尾时相同，镜像上多一个或少一个末尾的换行都是不同、以 1 退出。整份比退出码、两个输出流与发给 docker 的调用。"""
+    got, seen = _run_readback(tmp_path, on_image, given=given)
+    assert (got, seen) == (expected, calls)
+
+
 # ---- image_gate.sh：本机构建 -----------------------------------------------------------------------------------
 def _run_gate(tmp_path: Path, engine: str, self_description: dict, *, labels_on_image: dict[str, str] | None = None,
               arch: str = "amd64", artifacts: list[str] | None = None):
@@ -1245,7 +1289,7 @@ def test_the_check_for_image_builds_recognizes_these_steps(step, builds):
 
 def test_no_workflow_builds_a_worker_image_outside_the_action():
     """镜像构建只有一条路径：各条工作流里没有别的步骤构建镜像、装 buildx、算两个标注的取值或执行本机构建与两个共用脚本。images job
-    查询版本镜像那一步（`docker buildx imagetools inspect`）不算构建。"""
+    查询版本镜像那一步（执行 version_image_exists.sh，脚本里是 `docker buildx imagetools inspect`）不算构建。"""
     assert not _builds_an_image(_images_step("版本镜像已存在则跳过（版本 tag 不可变）"))
     found = [(workflow, job_id, step.get("name") or step.get("uses"))
              for workflow in _WORKFLOW_FILES for job_id, job in _jobs(workflow).items()
@@ -1343,11 +1387,12 @@ def test_the_ci_version_step_reads_the_version_from_the_novaact_wheel_name(tmp_p
 def test_release_images_job_keeps_only_its_own_steps_around_the_action_and_skips_it_when_the_version_image_exists():
     """整份 job 比。留在 images job 里的是只属 ③ 的五步（等索引可见、算镜像 tag、登录、版本镜像已存在则跳过、记 digest）；版本镜像已存在
     时 action 与记 digest 都跳过，digest 取自查询结果，构建时取自 action 的输出。除这两步之外没有一步带条件，没有一步带
-    continue-on-error：查询失败时 job 停下，不误入构建、覆盖不可变的版本 tag。查询与记 digest 两步的脚本由下面执行它们的用例核对，
-    算镜像 tag 的脚本（latest 的判定）不在本文件之内，这三步只比其余的键。连同取值的类型比（fail-fast、persist-credentials 与 push
+    continue-on-error：查询失败时 job 停下，不误入构建、覆盖不可变的版本 tag。查询一步执行 version_image_exists.sh、给的是算镜像 tag
+    一步算出的镜像名与本次的版本，这一步整份比，脚本本身由下面以子进程执行它的用例核对；记 digest 的脚本同样由下面执行它的用例核对，
+    算镜像 tag 的脚本（latest 的判定）不在本文件之内，这两步只比其余的键。连同取值的类型比（fail-fast、persist-credentials 与 push
     是布尔值）。"""
     job = _jobs("release.yml")["images"]
-    assert _typed({**job, "steps": _scripts_masked(job["steps"], {"meta", "exists", "记 digest"})}) == _typed({
+    assert _typed({**job, "steps": _scripts_masked(job["steps"], {"meta", "记 digest"})}) == _typed({
         "name": "base image ${{ matrix.engine }}", "needs": ["build", "pypi", "npm"], "runs-on": "ubuntu-latest",
         "permissions": {"contents": "read", "packages": "write"},
         "strategy": {"fail-fast": False, "matrix": {"include": [
@@ -1362,7 +1407,8 @@ def test_release_images_job_keeps_only_its_own_steps_around_the_action_and_skips
              "env": {"ENGINE": "${{ matrix.engine }}", "VERSION": "${{ needs.build.outputs.version }}"}},
             {"uses": "docker/login-action@v4.6.0",
              "with": {"registry": "ghcr.io", "username": "${{ github.actor }}", "password": "${{ secrets.GITHUB_TOKEN }}"}},
-            {"name": "版本镜像已存在则跳过（版本 tag 不可变）", "id": "exists", "run": _SCRIPT_NOT_COMPARED,
+            {"name": "版本镜像已存在则跳过（版本 tag 不可变）", "id": "exists",
+             "run": 'bash .github/scripts/version_image_exists.sh "${IMAGE}" "${VERSION}"',
              "env": {"IMAGE": "${{ steps.meta.outputs.image }}", "VERSION": "${{ needs.build.outputs.version }}"}},
             _PUSH_CALL,
             {"name": "记 digest", "if": _SKIP_IF, "run": _SCRIPT_NOT_COMPARED,
@@ -1378,16 +1424,15 @@ def _images_step(name: str) -> dict:
 
 def _run_images_step(name: str, tmp_path: Path, env: dict[str, str]) -> tuple[WorkerExit, str, str]:
     out, summary = tmp_path / "github_output", tmp_path / "step_summary"
-    out.write_text("", encoding="utf-8")
-    summary.write_text("", encoding="utf-8")
+    out.write_bytes(b"")
+    summary.write_bytes(b"")
     got = process_exit(["bash", "-e", "-c", _images_step(name)["run"]],
                        env=worker_env(GITHUB_OUTPUT=str(out), GITHUB_STEP_SUMMARY=str(summary), **env), cwd=tmp_path, timeout=60)
-    return got, out.read_text(encoding="utf-8"), summary.read_text(encoding="utf-8")
+    return got, out.read_bytes().decode("utf-8"), summary.read_bytes().decode("utf-8")
 
 
-def _fake_imagetools(tmp_path: Path, *, stdout: str, stderr: str, code: int) -> tuple[str, Path]:
-    """PATH 上的 docker 替身：每次调用把整份参数记一行，打印给定的输出并以给定的退出码结束。返回新的 PATH 与调用记录的文件（由 _calls
-    读回）。"""
+def _fake_imagetools(tmp_path: Path, *, stdout: str, stderr: str, code: int) -> tuple[Path, Path]:
+    """docker 替身：每次调用把整份参数记一行，打印给定的输出并以给定的退出码结束。返回放它的目录与调用记录的文件（由 _calls 读回）。"""
     bindir = tmp_path / "imagetools-bin"
     bindir.mkdir()
     log = tmp_path / "imagetools.log"
@@ -1399,41 +1444,122 @@ sys.stdout.write({stdout!r})
 sys.stderr.write({stderr!r})
 sys.exit({code})
 """)
-    return f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}", log
+    return bindir, log
+
+
+def _script_tools(tmp_path: Path) -> Path:
+    """只放 version_image_exists.sh 要用的 bash、awk 与 grep 的目录（各是指向本机那一个的符号链接）：执行时 PATH 上只有它与用例给的
+    docker 替身，本机装没装 docker 不影响结果。"""
+    tools = tmp_path / "tools-bin"
+    tools.mkdir()
+    for name in ("bash", "awk", "grep"):
+        found = shutil.which(name)
+        assert found is not None, f"前提：本机有 {name}"
+        (tools / name).symlink_to(found)
+    return tools
+
+
+VERSION_IMAGE = REPO / ".github/scripts/version_image_exists.sh"
+_REF = "ghcr.io/o/gherkai-worker-novaact:1.5.0"
+
+
+def _query_version_image(tmp_path: Path, docker: tuple[str, str, int] | None, *, argv=("ghcr.io/o/gherkai-worker-novaact", "1.5.0"),
+                         env: dict[str, str | None] | None = None) -> tuple[WorkerExit, str, str, list]:
+    """以真实子进程执行 version_image_exists.sh，返回（整份出口，GITHUB_OUTPUT 的整份内容，GITHUB_STEP_SUMMARY 的整份内容，发给 docker
+    的调用）。docker 是替身的（标准输出，标准错误，退出码）；None 即 PATH 上没有 docker。两个文件事先建成空文件，按字节读回再解码。"""
+    out, summary = tmp_path / "github_output", tmp_path / "step_summary"
+    out.write_bytes(b"")
+    summary.write_bytes(b"")
+    path = [_script_tools(tmp_path)]
+    log = tmp_path / "imagetools.log"
+    if docker is not None:
+        bindir, log = _fake_imagetools(tmp_path, stdout=docker[0], stderr=docker[1], code=docker[2])
+        path.insert(0, bindir)
+    given = {"PATH": os.pathsep.join(str(p) for p in path), "GITHUB_OUTPUT": str(out), "GITHUB_STEP_SUMMARY": str(summary), **(env or {})}
+    got = process_exit(["bash", str(VERSION_IMAGE), *argv], cwd=tmp_path, timeout=60, env=worker_env(**given))
+    calls = [json.loads(line) for line in log.read_bytes().decode("utf-8").splitlines()] if log.exists() else []
+    return got, out.read_bytes().decode("utf-8"), summary.read_bytes().decode("utf-8"), calls
+
+
+# 查询的是这一次要发行的版本镜像，不是 latest 或别的 tag：发给 docker 的调用恰为这一次
+_INSPECT_THE_VERSION_IMAGE = [["buildx", "imagetools", "inspect", "ghcr.io/o/gherkai-worker-novaact:1.5.0"]]
+_EXISTING = ("Name:      ghcr.io/o/gherkai-worker-novaact:1.5.0\n"
+             "MediaType: application/vnd.oci.image.manifest.v1+json\n"
+             "Digest:    sha256:1111\n")
+_NO_DIGEST = ("Name:      ghcr.io/o/gherkai-worker-novaact:1.5.0\n"
+              "MediaType: application/vnd.oci.image.index.v1+json\n")
+_NO_CREDENTIAL_HELPER = ('ERROR: error getting credentials - err: exec: "docker-credential-desktop": executable file not found in $PATH, '
+                         "out: ``\n")
+# 鉴权或权限失败时的报错带着 manifests 地址：含 manifest 一词而不是错误码 manifest unknown
+_FORBIDDEN = "ERROR: unexpected status from HEAD request to https://ghcr.io/v2/o/gherkai-worker-novaact/manifests/1.5.0: 403 Forbidden\n"
+
+
+def _query_failed(answer: str) -> tuple[WorkerExit, str, str, list]:
+    """查询失败（不是确认不存在）时的整份结果：以 1 退出，标准错误是 ::error:: 一句、处置、再接查询的整份输出，两个文件都不写。"""
+    return (WorkerExit(1, "", "::error::查询 ghcr.io/o/gherkai-worker-novaact:1.5.0 失败，没有往下构建。排除原因（网络、鉴权，容器引擎或"
+                              f"凭证工具不可用）之后单独重新运行这个 job。查询的输出：{answer}"), "", "", _INSPECT_THE_VERSION_IMAGE)
+
+
+_CONFIRMED_MISSING = (WorkerExit(0, "", ""), "skip=false\n", "", _INSPECT_THE_VERSION_IMAGE)
+
+
+@pytest.mark.parametrize("docker, expected", [
+    # 镜像存在：跳过构建，digest 取自查询结果
+    ((_EXISTING, "", 0), (
+        WorkerExit(0, "::notice::ghcr.io/o/gherkai-worker-novaact:1.5.0 已存在，跳过构建（版本 tag 不可变）\n", ""),
+        "skip=true\n", "- `ghcr.io/o/gherkai-worker-novaact:1.5.0` 已存在 → `sha256:1111`（未重建）\n", _INSPECT_THE_VERSION_IMAGE)),
+    # 确认不存在的两种回答：恰是 `ERROR: <镜像>:<版本>: not found` 的一行（只有这一行，或另有别的行），或带 registry 的错误码
+    # manifest unknown
+    (("", "ERROR: ghcr.io/o/gherkai-worker-novaact:1.5.0: not found\n", 1), _CONFIRMED_MISSING),
+    (("", "WARNING: falling back to the default context\nERROR: ghcr.io/o/gherkai-worker-novaact:1.5.0: not found\n", 1),
+     _CONFIRMED_MISSING),
+    (("", "ERROR: ghcr.io/o/gherkai-worker-novaact:1.5.0: manifest unknown\n", 1), _CONFIRMED_MISSING),
+    # 那一句嵌在更长的一行里：不恰是那一行，查询失败
+    (("", "WARNING: retrying after ERROR: ghcr.io/o/gherkai-worker-novaact:1.5.0: not found\n", 1),
+     _query_failed("WARNING: retrying after ERROR: ghcr.io/o/gherkai-worker-novaact:1.5.0: not found\n")),
+    # 同一镜像、另一个版本不存在：不是这一次要发行的版本，查询失败
+    (("", "ERROR: ghcr.io/o/gherkai-worker-novaact:1.4.0: not found\n", 1),
+     _query_failed("ERROR: ghcr.io/o/gherkai-worker-novaact:1.4.0: not found\n")),
+    # 凭证工具不在 PATH 上：输出里虽有 not found，不是确认不存在，查询失败、不构建
+    (("", _NO_CREDENTIAL_HELPER, 1), _query_failed(_NO_CREDENTIAL_HELPER)),
+    # 鉴权错误：同样是查询失败；带 manifests 地址的 403 也是
+    (("", "ERROR: unauthorized\n", 1), _query_failed("ERROR: unauthorized\n")),
+    (("", _FORBIDDEN, 1), _query_failed(_FORBIDDEN)),
+    # 查询成功而输出里没有 Digest: 一行：取不到 digest，按查询失败处理，不写下空的 digest、不跳过
+    ((_NO_DIGEST, "", 0), (WorkerExit(1, "", (
+        "::error::查询 ghcr.io/o/gherkai-worker-novaact:1.5.0 失败：输出里没有 Digest: 一行，取不到这个版本镜像的 digest，没有往下构建。"
+        "在 GHCR 上核对这个版本镜像、排除原因之后单独重新运行这个 job。查询的输出："
+        "Name:      ghcr.io/o/gherkai-worker-novaact:1.5.0\nMediaType: application/vnd.oci.image.index.v1+json\n")), "", "",
+        _INSPECT_THE_VERSION_IMAGE)),
+    # PATH 上没有容器引擎：查询失败，不往下构建
+    (None, (WorkerExit(1, "", "::error::查询 ghcr.io/o/gherkai-worker-novaact:1.5.0 失败：PATH 上没有 docker，没有往下构建。让 PATH 上有 "
+                              "docker 之后单独重新运行这个 job\n"), "", "", [])),
+], ids=["exists", "not-found", "not-found-after-another-line", "manifest-unknown", "not-found-inside-a-longer-line",
+        "another-version-not-found", "credential-helper-not-found", "unauthorized", "forbidden-on-the-manifests-url", "no-digest-line",
+        "no-docker"])
+def test_the_version_image_query_builds_only_when_the_image_is_confirmed_missing(tmp_path, docker, expected):
+    """只有确认版本镜像不存在才往下构建（skip=false）；已存在时跳过（skip=true）、从查询结果记下 digest；别的回答一律让这一步失败、
+    两个文件都不写：查询失败时误入构建，推送成功就覆盖了已发行的版本镜像。比退出码、两个输出流、GITHUB_OUTPUT 与
+    GITHUB_STEP_SUMMARY 的整份内容与发给 docker 的整份调用。"""
+    assert _query_version_image(tmp_path, docker) == expected
+
+
+@pytest.mark.parametrize("argv, env, said", [
+    ((), {}, "::error::参数不对：应恰好给出非空的镜像名与版本两个参数。用法：version_image_exists.sh <镜像> <版本>\n"),
+    (("ghcr.io/o/gherkai-worker-novaact", ""), {},
+     "::error::参数不对：应恰好给出非空的镜像名与版本两个参数。用法：version_image_exists.sh <镜像> <版本>\n"),
+    (("ghcr.io/o/gherkai-worker-novaact", "1.5.0"), {"GITHUB_OUTPUT": None},
+     "::error::没有设环境变量 GITHUB_OUTPUT：查询结果写进它指向的文件。本脚本在 GitHub Actions 的步骤里执行\n"),
+    (("ghcr.io/o/gherkai-worker-novaact", "1.5.0"), {"GITHUB_STEP_SUMMARY": None},
+     "::error::没有设环境变量 GITHUB_STEP_SUMMARY：查询结果写进它指向的文件。本脚本在 GitHub Actions 的步骤里执行\n"),
+], ids=["no-arguments", "empty-version", "no-github-output", "no-step-summary"])
+def test_the_version_image_query_refuses_without_its_inputs(tmp_path, argv, env, said):
+    """参数不是非空的镜像名与版本、或没有设写结果的两个环境变量时，以 2 退出，不查询、两个文件都不写。docker 替身摆着镜像存在的回答，
+    查询了就照得出。"""
+    assert _query_version_image(tmp_path, (_EXISTING, "", 0), argv=argv, env=env) == (WorkerExit(2, "", said), "", "", [])
 
 
 _IMAGE_ENV = {"IMAGE": "ghcr.io/o/gherkai-worker-novaact", "VERSION": "1.5.0"}
-# 查询的是这一次要发行的版本镜像，不是 latest 或别的 tag：发给 docker 的调用恰为这一次
-_INSPECT_THE_VERSION_IMAGE = [["buildx", "imagetools", "inspect", "ghcr.io/o/gherkai-worker-novaact:1.5.0"]]
-
-
-def test_an_existing_version_image_is_skipped_and_its_digest_taken_from_the_query(tmp_path):
-    path, log = _fake_imagetools(tmp_path, code=0, stderr="", stdout=(
-        "Name:      ghcr.io/o/gherkai-worker-novaact:1.5.0\n"
-        "MediaType: application/vnd.oci.image.manifest.v1+json\n"
-        "Digest:    sha256:1111\n"))
-    assert (_run_images_step("版本镜像已存在则跳过（版本 tag 不可变）", tmp_path, {**_IMAGE_ENV, "PATH": path}), _calls(log)) == ((
-        WorkerExit(0, "::notice::ghcr.io/o/gherkai-worker-novaact:1.5.0 已存在，跳过构建（版本 tag 不可变）\n", ""),
-        "skip=true\n", "- `ghcr.io/o/gherkai-worker-novaact:1.5.0` 已存在 → `sha256:1111`（未重建）\n"), _INSPECT_THE_VERSION_IMAGE)
-
-
-@pytest.mark.parametrize("stderr", [
-    "ERROR: ghcr.io/o/gherkai-worker-novaact:1.5.0: not found\n",
-    "ERROR: ghcr.io/o/gherkai-worker-novaact:1.5.0: manifest unknown\n",
-], ids=["not-found", "manifest-unknown"])
-def test_a_missing_version_image_goes_on_to_the_build(tmp_path, stderr):
-    """查询报出「不存在」的两种说法（not found 与 manifest unknown）都继续构建。"""
-    path, log = _fake_imagetools(tmp_path, code=1, stdout="", stderr=stderr)
-    assert (_run_images_step("版本镜像已存在则跳过（版本 tag 不可变）", tmp_path, {**_IMAGE_ENV, "PATH": path}), _calls(log)) == (
-        (WorkerExit(0, "", ""), "skip=false\n", ""), _INSPECT_THE_VERSION_IMAGE)
-
-
-def test_a_failed_query_for_the_version_image_stops_the_job(tmp_path):
-    """网络或鉴权错误不当作「不存在」：否则查询失败时误入构建、覆盖已发行的版本镜像。"""
-    path, log = _fake_imagetools(tmp_path, code=1, stdout="", stderr="ERROR: unauthorized\n")
-    assert (_run_images_step("版本镜像已存在则跳过（版本 tag 不可变）", tmp_path, {**_IMAGE_ENV, "PATH": path}), _calls(log)) == ((
-        WorkerExit(1, "::error::查询 ghcr.io/o/gherkai-worker-novaact:1.5.0 失败：ERROR: unauthorized\n", ""), "", ""),
-        _INSPECT_THE_VERSION_IMAGE)
 
 
 @pytest.mark.parametrize("digest, expected", [
@@ -1445,5 +1571,5 @@ def test_a_failed_query_for_the_version_image_stops_the_job(tmp_path):
 ], ids=["from-the-action", "action-gave-none"])
 def test_the_built_image_digest_is_taken_from_the_action_output(tmp_path, digest, expected):
     """digest 缺失时说明怎样补救：单独重新运行这个 job，已推送的版本镜像在查询那一步被认出、从查询结果记下 digest
-    （test_an_existing_version_image_is_skipped_and_its_digest_taken_from_the_query）。"""
+    （test_the_version_image_query_builds_only_when_the_image_is_confirmed_missing 的 exists 一格）。"""
     assert _run_images_step("记 digest", tmp_path, {**_IMAGE_ENV, "DIGEST": digest}) == expected

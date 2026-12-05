@@ -194,7 +194,7 @@ def _peek_deploy_provider(argv: list[str] | None) -> "tuple[object | None, str |
         return None, None, None
     if ns.command not in _DEPLOY_COMMANDS:
         return None, None, None
-    return _deploy.resolve_provider(ns.provider)
+    return _deploy.resolve_provider(ns.provider, accepts_provider_option=True)
 
 
 def _add_selection_flags(p: argparse.ArgumentParser) -> None:
@@ -1144,13 +1144,11 @@ def _doctor_worker_variants(target, add, *, backend_protocol_version: int) -> No
             f"后端没有默认 worker variant 指针——请部署方运行一次 {_deploy_cmd(target)} 初始化；"
             "或提交时用 --worker-variant 显式指定")
         return
-    # 读到的原值整串核，与提交时解析默认指针同一处校验（`compose.resolve_worker_variant`）：提交不接受的值，这里也不标为可用
+    # 读到的原值整串核，与提交时解析默认指针同一处校验（`compose.check_worker_default`）：提交不接受的值，这里也不标为可用
     try:
-        _names.validate_variant(default_variant)
-    except ValueError as e:
-        add("backend", "worker.default", False,
-            f"后端的默认 worker variant 指针（SSM {_names.ssm_path(target.prefix, _names.WORKER_DEFAULT_KEY)}）"
-            f"读到的值不能用作 variant 名。{e}提交时用 --worker-variant 显式指定，或请部署方重设默认指针")
+        compose.check_worker_default(target.prefix, default_variant)
+    except compose.WorkerDefaultInvalid as e:
+        add("backend", "worker.default", False, f"{e}提交时用 --worker-variant 显式指定，或请部署方重设默认指针")
         return
     add("backend", "worker.default", True, f"默认 variant {default_variant}", required=False)
     usable_any = False
@@ -1351,7 +1349,8 @@ def _doctor_provider(args, add) -> None:
     if not eps:
         add("provider", "deploy-aws", True, "未装 [deploy-aws] extra（只有部署方需要）", skipped=True)
         return
-    provider, provider_name, perr = _deploy.resolve_provider(None)
+    # doctor 没有 --provider：加载失败那一句只给重装一条出路
+    provider, provider_name, perr = _deploy.resolve_provider(None, accepts_provider_option=False)
     if provider is None and len(eps) > 1:
         add("provider", "deploy-aws", True, perr or "装了多个部署 provider：本项未查", skipped=True)  # 不是故障，doctor 不替部署方猜哪个云
         return
@@ -2455,11 +2454,10 @@ def _cloud_worker_variant_gate(args, target, jobs, *, backend_protocol_version: 
     except compose.WorkerVariantError as e:
         _progress(str(e))
         return 2
-    except ValueError as e:
-        # `names.validate_variant` 的校验（唯一 ValueError 来源）。显式给的 `--worker-variant` 已在入口拦过，
-        # 走到这里只剩「后端默认指针本身是个非法名」——部署侧写坏的值，同样是可修的配置错、不该冒 traceback。
-        _progress(f"--backend cloud 的 worker variant 名不合法（若未给 --worker-variant，检查后端默认指针 "
-                  f"SSM {_names.ssm_path(target.prefix, _names.WORKER_DEFAULT_KEY)}）：{e}")
+    except compose.WorkerDefaultInvalid as e:
+        # 后端默认指针读到的值不能用作 variant 名（显式给的 `--worker-variant` 已在入口拦过）：事实部分与 doctor 的默认 variant 一行
+        # 同一句（`compose.check_worker_default`），怎么办也相同
+        _progress(f"{e}提交时用 --worker-variant 显式指定，或请部署方重设默认指针。")
         return 2
     except ImportError as e:
         _progress(f"--backend cloud 需要 boto3：{e}")

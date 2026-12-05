@@ -209,6 +209,29 @@ def test_a_directory_outside_any_repo_cannot_be_checked(tmp_path):
         2, "", f"::error::执行 git rev-parse --show-toplevel 失败：{git.stderr.strip()}。请在这个仓库的检出里执行（工作流里排在取代码之后），并确认 git 可用\n")
 
 
+# PATH 上放的 git：None 即没有；不能执行的文件；可以执行、首行指向不存在的解释器的脚本（execve 报的同是「没有这个文件」）
+_GIT_ON_PATH = {"no-git": None, "git-not-executable": ("#!/bin/sh\nexit 0\n", 0o644),
+                "git-interpreter-missing": ("#!/nonexistent/interp\nexit 0\n", 0o755)}
+
+
+@pytest.mark.parametrize("git_on_path", list(_GIT_ON_PATH))
+def test_a_git_that_cannot_be_started_cannot_be_checked(repo, tmp_path, git_on_path):
+    """起不了 git 时与 git 执行失败同一个出口：退出码 2，说明讲发生了什么与怎么办，不带解释器的回溯与原话。PATH 只有一个目录：里面没有
+    git，只有一个不能执行的 git，或只有一个解释器不在的 git 脚本。三种是同一句：说明不断言是哪一种（后两种里 PATH 上确有 git）。仓库照常
+    摆好（有 tag v1.5.0），这一格只差在起不起得了 git。"""
+    _tags_on_commits(repo, ["v1.5.0"])
+    bindir = tmp_path / "path-bin"
+    bindir.mkdir()
+    if _GIT_ON_PATH[git_on_path] is not None:
+        text, mode = _GIT_ON_PATH[git_on_path]
+        (bindir / "git").write_text(text, encoding="utf-8")
+        (bindir / "git").chmod(mode)
+    got = process_exit([sys.executable, str(SCRIPT), "--tag", "v1.5.0"],
+                       env=worker_env(GIT_CEILING_DIRECTORIES=str(tmp_path), PATH=str(bindir)), cwd=repo, timeout=60)
+    assert got == WorkerExit(2, "", "::error::无法执行 git rev-parse --show-toplevel：PATH 上没有 git，或 PATH 上的 git 不能启动。"
+                                    "装好 git、让一个能执行的 git 在 PATH 上之后重新执行\n")
+
+
 # ---- 两条工作流 -----------------------------------------------------------------------------------------------------
 def _jobs(workflow: str) -> dict:
     return yaml.safe_load((WORKFLOWS / workflow).read_text(encoding="utf-8"))["jobs"]

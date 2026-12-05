@@ -141,7 +141,8 @@ def apply_project_config(args, parser: argparse.ArgumentParser) -> int | None:
     之后；③ [cloud] 整节只在 --backend cloud 下生效，backend 自身先按「选项 > [common] > 内建」定下来；只对本机后端起作用的
     [common] 键（LOCAL_ONLY_OPTIONS）在 --backend cloud 下跳过、不写进 args，submit 上提示一句（run 给出云端后端由入口以退出码 2 结束）。
     [common] 里对当前命令不存在的键忽略（配置文件是项目级的，各命令只取自己有的那几项）。
-    路径类值相对配置文件所在目录（决策 2）：steps-dir 恒绝对化；report-dir 只在本机后端下绝对化（云端是桶内键前缀、原样）。
+    路径类值相对配置文件所在目录（决策 2）：steps-dir 绝对化，查云端的 doctor 例外（它不用 steps 目录，只核取值的类型、不解析路径）；
+    report-dir 只在本机后端下绝对化（云端是桶内键前缀、原样）。
     """
     if getattr(args, "command", None) not in CONFIG_COMMANDS:
         return None
@@ -177,7 +178,13 @@ def apply_project_config(args, parser: argparse.ArgumentParser) -> int | None:
                 continue
             value = convert_config_value(action, source[key], section=section, key=key, path=cfg.path)
             if dest in ENV_LAYER_OPTIONS:
-                args.config_values[dest] = cfg.resolve_path(value) if dest == "steps_dir" else value
+                if dest == "steps_dir":
+                    # 查云端的 doctor 不用 steps 目录（ADR 0041 决策四「参数与所查那一边对不上时」）：取值的类型照常核，路径不解析、
+                    # 不交给 doctor，与命令行和环境变量给出的同一口径；路径不可用（含空字符等）的报错因此只出在会用到它的命令上
+                    if use_cloud and args.command == "doctor":
+                        continue
+                    value = cfg.resolve_path(value)
+                args.config_values[dest] = value
                 continue
             if getattr(args, dest) is not None:
                 continue

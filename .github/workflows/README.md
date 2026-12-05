@@ -58,6 +58,11 @@ build（gate：tag 形态 → 版本号递增 → CHANGELOG 与 README；uv buil
 - **`images` 依赖 `pypi`/`npm` 且带「等索引可见」一步**：`images` 以 index 态按版本装已发行的 worker 包
   （ADR 0037 决策 5「两态」），而上传成功不等于立刻可装（索引过 CDN）。等待逻辑与完整理由在
   `.github/scripts/wait_for_index.sh` 的头注释里。
+- **版本镜像已存在则跳过，只在确认不存在时才构建**（`.github/scripts/version_image_exists.sh`；版本 tag 不可变，ADR 0037 决策 5）：
+  查询 `<镜像>:<版本>`，已存在就跳过构建、从查询结果记下 digest；认作不存在的只有两种回答——输出里有一行恰是
+  `ERROR: <镜像>:<版本>: not found`，或带 registry 的错误码 `manifest unknown`。别的回答（网络、鉴权，容器引擎或凭证工具不在
+  PATH 上）与查询成功而取不到 digest 都让这一步失败、不构建：误入构建时推送成功就覆盖了已发行的版本镜像。排除原因之后单独重新运行
+  `images`。
 - **单独重新运行 `images` 是「PyPI 已发、镜像缺失」半发布态的修复动作**（ADR 0037 决策 8）：适用于索引传播、推送这类失败
   （Dockerfile、冒烟与包内容的回归已由 `image-gate` 挡在发布之前）；对同一 tag 幂等，
   且**重新运行旧版本不会动 `latest`**——`latest` 只在「本 tag 是全仓库版本序最大的**正式发行** tag」时才推。

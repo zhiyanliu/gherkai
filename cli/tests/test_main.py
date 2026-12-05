@@ -3171,7 +3171,7 @@ def _fake_locator(monkeypatch, available=("novaact",)):
 
 def _no_provider(monkeypatch):
     monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [])
-    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (None, None, "没有可用的部署 provider：装 `gherkai[deploy-aws]`"))
+    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name, *, accepts_provider_option: (None, None, "没有可用的部署 provider：装 `gherkai[deploy-aws]`"))
 
 
 def _stub_device_farm(monkeypatch, *, arn=None, sessions=(), list_error=None, read_error=None):
@@ -3831,7 +3831,7 @@ def _provider_with_doctor(monkeypatch, checks):
         def doctor(self, args):
             return checks
     monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [object()])
-    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (_Prov(), "aws", None))
+    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name, *, accepts_provider_option: (_Prov(), "aws", None))
 
 
 def test_doctor_provider_reported_skipped_is_kept_but_never_masks_a_failure(monkeypatch, capsys):
@@ -3866,7 +3866,7 @@ def test_doctor_provider_without_self_check_is_unchecked(monkeypatch, capsys):
     class _NoDoctor:
         name = "aws"
     monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [object()])
-    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (_NoDoctor(), "aws", None))
+    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name, *, accepts_provider_option: (_NoDoctor(), "aws", None))
     got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
     rows = _cloud_ok_rows(_GRACE_MIDSCENE_ONLY, provider=[("·", "provider.aws", False, "provider 未提供自检")])
     assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
@@ -3876,7 +3876,7 @@ def test_doctor_provider_without_self_check_is_unchecked(monkeypatch, capsys):
 
         def doctor(self, args):
             raise RuntimeError("node 版本解析失败")
-    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (_Boom(), "aws", None))
+    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name, *, accepts_provider_option: (_Boom(), "aws", None))
     got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
     rows = _cloud_ok_rows(_GRACE_MIDSCENE_ONLY, provider=[("-", "provider.aws", False, "provider 自检出错：node 版本解析失败")])
     assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
@@ -4244,16 +4244,16 @@ def test_doctor_provider_installed_but_broken_is_an_optional_failure(monkeypatch
     monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
     _stub_stop_timeout(monkeypatch, 120)
     monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [object()])
-    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (None, None, "部署 provider 'aws' 加载失败（entry point x）：ImportError"))
+    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name, *, accepts_provider_option: (None, None, "部署 provider 'aws' 加载失败（entry point x）：ImportError"))
     got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
     rows = _cloud_ok_rows(_GRACE_MIDSCENE_ONLY,
                           provider=[("-", "provider.deploy-aws", False, "部署 provider 'aws' 加载失败（entry point x）：ImportError")])
     assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
     monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [object(), object()])
-    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (None, None, "装了多个部署 provider（aws, gcp）：用 --provider <名> 指定其一。"))
+    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name, *, accepts_provider_option: (None, None, "装了多个部署 provider（aws, gcp）；部署时用部署命令的 --provider <名> 指定其一。"))
     got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
     rows = _cloud_ok_rows(_GRACE_MIDSCENE_ONLY,
-                          provider=[("·", "provider.deploy-aws", False, "装了多个部署 provider（aws, gcp）：用 --provider <名> 指定其一。")])
+                          provider=[("·", "provider.deploy-aws", False, "装了多个部署 provider（aws, gcp）；部署时用部署命令的 --provider <名> 指定其一。")])
     assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
 
 

@@ -59,17 +59,20 @@ def provider_entry_points() -> list[EntryPoint]:
     return sorted(entry_points(group=PROVIDER_GROUP), key=lambda ep: ep.name)
 
 
-def resolve_provider(name: str | None) -> tuple[object | None, str | None, str | None]:
+def resolve_provider(name: str | None, *, accepts_provider_option: bool) -> tuple[object | None, str | None, str | None]:
     """按 `--provider` 值（或唯一性）选出 provider 并加载 → `(provider, 选中的 entry point 名, None)`；失败 → `(None, None, 人读的一句)`。
 
     三分叉（ADR 0037 决策 6）：**零个** → 提示装 `gherkai[deploy-aws]`；**一个** → 直接用、无需 `--provider`；
-    **多个** → 必须 `--provider <名>`，否则列出名字让人选（前端不替部署方猜「哪个云」）。全部失败情形由调用点以退出码 2 结束。
+    **多个** → 必须 `--provider <名>`，否则列出名字让人选（前端不替部署方猜「哪个云」）。部署命令上的失败情形由调用点以退出码 2 结束。
     选中的名字是这个 provider 的 entry point 名（只装了一个、没有给 `--provider` 时即那一个的名字），调用点把它放进交给 provider 的
     Namespace（`args.provider`，见上 Provider 契约）。
 
     加载即 `ep.load()`：拿到**类**则实例化（entry point 惯例指向 `Provider` 类），拿到现成对象/单例则原样用。
     加载失败（provider 包半装 / 版本不匹配 / 它自己的 import 链抛异常）不直接输出 traceback——翻成点名 entry point
     的一句诊断（部署方视角这是「装了但不可用」，与「没装」是两回事，措辞必须分开）。
+    `accepts_provider_option` 是发出这一句的命令接不接受 `--provider`（`deploy` / `destroy` 接受，`doctor` 不接受），决定两句各给什么出路
+    （ADR 0039：只给这条命令上做得了的），两种写法的其余部分是同一句：加载失败那一句，接受时给重装与用 `--provider` 换一个两条，不接受时
+    只给重装；装了多个而未指名那一句，接受时请人用 `--provider` 指名，不接受时只说部署时怎样指名。
     """
     eps = provider_entry_points()
     if not eps:
@@ -80,7 +83,8 @@ def resolve_provider(name: str | None) -> tuple[object | None, str | None, str |
     names = ", ".join(ep.name for ep in eps)
     if name is None:
         if len(eps) > 1:
-            return None, None, f"装了多个部署 provider（{names}）：用 --provider <名> 指定其一。"
+            how = "：用 --provider <名> 指定其一。" if accepts_provider_option else "；部署时用部署命令的 --provider <名> 指定其一。"
+            return None, None, f"装了多个部署 provider（{names}）{how}"
         ep = eps[0]
     else:
         match = [ep for ep in eps if ep.name == name]
@@ -91,9 +95,10 @@ def resolve_provider(name: str | None) -> tuple[object | None, str | None, str |
         loaded = ep.load()
         obj = loaded() if isinstance(loaded, type) else loaded  # 实例化也算「加载」：__init__ 抛异常同属装了但不可用
     except Exception as e:  # 半装 / 版本不匹配 / provider 自己的 import 链或 __init__ 抛异常
+        fixes = "重装 `gherkai[deploy-aws]`" + (" 或 --provider 换一个" if accepts_provider_option else "")
         return None, None, (
             f"部署 provider {ep.name!r} 加载失败（entry point {ep.value}）：{type(e).__name__}: {e}"
-            f"——装了但不可用（版本不匹配？半装？），重装 `gherkai[deploy-aws]` 或 --provider 换一个。"
+            f"——装了但不可用（版本不匹配？半装？），{fixes}。"
         )
     return obj, ep.name, None
 

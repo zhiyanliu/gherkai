@@ -11,6 +11,7 @@ AWS 的配置文件与凭证文件指向用例自己写的文件（凭证文件�
 from __future__ import annotations
 
 import json
+import os
 import platform
 import shlex
 import sys
@@ -35,6 +36,9 @@ _CREDENTIALS_ORIGIN = ("（凭证取自 --profile、环境变量 AWS_PROFILE 或
                        "凭证来源）。请在这一来源配置可用的凭证（已过期的先刷新），再重新运行 doctor")
 _NO_CREDENTIALS = f"AWS 凭证不可用：Unable to locate credentials{_CREDENTIALS_ORIGIN}"
 _REAL_RESOLVE_WORKER_CMD = compose.resolve_worker_cmd  # 导入本模块时取到的真实定位链：夹具在每条用例里把它换成替身
+# 导入本模块时取到的真实 provider 发现与加载：夹具在每条用例里把它们换成替身，provider 加载失败的几格换回真实的
+_REAL_PROVIDER_ENTRY_POINTS = m._deploy.provider_entry_points
+_REAL_RESOLVE_PROVIDER = m._deploy.resolve_provider
 _NO_REGION = ("没解析出 region：给 --region，或设 AWS_REGION / AWS_DEFAULT_REGION，或在配置文件 [common] 里给 region，"
               "或让 --profile 指的 profile 配置里带 region")
 _CONFLICT = ("--backend local 与 --prefix 不能同时给：--backend local 指定查本机，--prefix 指定查云端。"
@@ -73,7 +77,7 @@ def doctor_env(tmp_path, monkeypatch):
 
     monkeypatch.setattr(compose, "resolve_worker_cmd", locate)
     monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [object()])
-    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (_Provider(), "aws", None))
+    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name, *, accepts_provider_option: (_Provider(), "aws", None))
     return tmp_path
 
 
@@ -322,6 +326,98 @@ def test_cloud_doctor_still_rejects_a_steps_dir_of_the_wrong_type_in_the_config_
     assert requests == []
 
 
+@pytest.mark.parametrize("side", [["--backend", "cloud"], []], ids=["cloud", "local"])
+def test_a_steps_dir_of_the_wrong_type_makes_the_config_file_unusable_on_both_sides(side, doctor_env, capsys, monkeypatch):
+    """配置文件里 steps-dir 写成数字：查云端（命令行给 `--backend cloud`）与查本机是同一句配置文件的错误、退出码 2、不出检查项、不发请求。"""
+    (doctor_env / "gherkai.toml").write_text("[common]\nsteps-dir = 7\n", encoding="utf-8")
+    requests = aws_requests(monkeypatch)
+    got = cli_exit(capsys, ["doctor", "--json", *side])
+    assert (got, list(requests)) == (Exit(
+        2, "", f"配置文件 {_config_file_path(doctor_env)} 的 [common] steps-dir 取值 7 无效：应为文本（要求与命令行选项 --steps-dir 相同）\n"),
+        [])
+
+
+# 配置文件里 steps-dir 的三种取值：不存在的目录、带空字符的串、指向自身的符号链接。名字都以 gk-steps- 开头，文件系统调用按它认出
+_STEPS_VALUES = {
+    # 名字: (TOML 里的写法, 相对配置文件目录的路径名, 是否在那里摆一个指向自身的符号链接)
+    "missing": ('"gk-steps-missing"', "gk-steps-missing", False),
+    "nul": ('"gk-steps-a\\u0000b"', "gk-steps-a\x00b", False),
+    "self-symlink": ('"gk-steps-loop"', "gk-steps-loop", True),
+}
+_CLOUD_FORMS = {"backend-cloud": ["--backend", "cloud"], "prefix-only": ["--prefix", "vfy-"]}
+
+
+def _write_steps_config(cfg_dir: Path, value: str | None) -> Path:
+    """在 cfg_dir 写项目配置文件：value 是 _STEPS_VALUES 的名字，None 即同一位置的配置文件不写 steps-dir。返回解析之后的配置文件路径。"""
+    path = cfg_dir / "gherkai.toml"
+    if value is None:
+        path.write_text("[common]\n", encoding="utf-8")
+    else:
+        toml, name, loop = _STEPS_VALUES[value]
+        path.write_text(f"[common]\nsteps-dir = {toml}\n", encoding="utf-8")
+        if loop:
+            (cfg_dir / name).symlink_to(name)
+    return path.resolve()
+
+
+def _steps_fs_calls(mp) -> list[tuple[str, str]]:
+    """记下对名字带 gk-steps- 的路径的 os.lstat、os.stat、os.readlink、os.scandir 调用（路径解析与判断目录都经这几个），按先后。"""
+    calls: list[tuple[str, str]] = []
+    for name in ("lstat", "stat", "readlink", "scandir"):
+        def recorder(*args, _name=name, _real=getattr(os, name), **kwargs):
+            if args and isinstance(args[0], (str, bytes, os.PathLike)) and "gk-steps-" in os.fsdecode(args[0]):
+                calls.append((_name, os.fsdecode(args[0])))
+            return _real(*args, **kwargs)
+        mp.setattr(os, name, recorder)
+    return calls
+
+
+@pytest.mark.parametrize("form", list(_CLOUD_FORMS))
+@pytest.mark.parametrize("value", list(_STEPS_VALUES))
+def test_cloud_doctor_does_not_resolve_the_steps_dir_from_the_config_file(value, form, doctor_env, capsys, monkeypatch):
+    """查云端的 doctor（`--backend cloud` 与只给 `--prefix` 两种形态）不解析配置文件里的 steps-dir：不存在的目录、带空字符的串、指向
+    自身的符号链接三种取值，退出码、整个标准输出与整个标准错误都与同一位置的配置文件不写这一项时相同，也与这里写出的期望相同；执行
+    期间对那个路径的文件系统调用一次也没有。对照见下一条：同样三种取值在查本机时各有自己的结果，对那个路径的调用也记得到。"""
+    argv = ["doctor", "--json", *_CLOUD_FORMS[form]]
+    _write_steps_config(doctor_env, None)
+    without = cli_exit(capsys, argv)
+    config_file = _write_steps_config(doctor_env, value)
+    with monkeypatch.context() as mp:
+        calls = _steps_fs_calls(mp)
+        got = cli_exit(capsys, argv)
+    expected = Exit(2, json.dumps(_doc(_cloud_without_credentials(str(config_file)), False), ensure_ascii=False, indent=2) + "\n", "")
+    assert (got, without, calls) == (expected, expected, [])
+
+
+_NOT_A_DIR = "不是目录：其中的确定性 step 一条都加载不了。静默跳过等于把这些 step 悄悄换成 AI 判定（可能假绿），故拒绝运行"
+_UNCHECKED = "未查：steps 目录有误（见 steps.dir 一行），没有问能力自述"
+
+
+@pytest.mark.parametrize("value", list(_STEPS_VALUES))
+def test_local_doctor_resolves_the_steps_dir_from_the_config_file(value, doctor_env, capsys, monkeypatch):
+    """对照：查本机的 doctor 照旧解析配置文件里的 steps-dir。不存在的目录与指向自身的符号链接解析得出、不是目录，必修的 steps.dir 一行
+    失败、引擎行与聚合项记未查；带空字符的串解析不了，配置文件不可用、在分派之前以退出码 2 结束、不出检查项。路径解析与判断目录对那个
+    路径的文件系统调用按先后记下。"""
+    config_file = _write_steps_config(doctor_env, value)
+    target = str(config_file.parent / _STEPS_VALUES[value][1])
+    with monkeypatch.context() as mp:
+        calls = _steps_fs_calls(mp)
+        got = cli_exit(capsys, ["doctor", "--json"])
+    if value == "nul":
+        assert (got, calls) == (Exit(2, "", f"配置文件 {config_file} 里的路径 'gk-steps-a\\x00b' 不是可用的路径，请改成一个有效的路径\n"),
+                                [("lstat", target)])
+        return
+    rows = [*_head(str(config_file)),
+            ("-", "engines.midscene", False, "引擎 midscene 的 worker 运行时未找到。装法略"),
+            ("·", "engines.novaact", False, f"python -m gherkai_worker_novaact（同 venv 模块 gherkai_worker_novaact）；{_UNCHECKED}"),
+            ("·", "engines.any", False, _UNCHECKED),
+            ("✗", "steps.dir", True, f"配置文件 {config_file} 的 steps-dir={target!r} {_NOT_A_DIR}"),
+            _REGION_FROM_ENV]
+    expected_calls = {"missing": [("lstat", target), ("stat", target)],
+                      "self-symlink": [("lstat", target), ("readlink", target), ("lstat", target), ("stat", target)]}[value]
+    assert (got, calls) == (Exit(2, json.dumps(_doc(rows, False), ensure_ascii=False, indent=2) + "\n", ""), expected_calls)
+
+
 # ---- engines.any：恒必修；失败时说明末尾指向查云端的 doctor ----
 
 _ENGINES_NONE = "两个引擎都不可用（见上两行），用到它们的 run 与本机后端的 submit 在执行之前同样会被拒绝：本机后端一个 job 也起不来；"
@@ -435,21 +531,92 @@ _NOVA_ONLY_GRACE = ("✓", "backend.worker.grace", False,
                     "只提交、不在本机执行时不需要本机 worker")
 
 
+def _installed_provider_that_fails_to_load(monkeypatch) -> None:
+    """装着一个部署 provider、加载时失败：发现结果里只有一个真实的 entry point，它指向一个不存在的模块，加载经真实的 import 失败。
+    provider 的发现与加载换回真实的那一层。"""
+    from importlib.metadata import EntryPoint
+
+    broken = EntryPoint(name="aws", value="gherkai_missing_provider.cli:Provider", group=m._deploy.PROVIDER_GROUP)
+    monkeypatch.setattr(m._deploy, "provider_entry_points", _REAL_PROVIDER_ENTRY_POINTS)
+    monkeypatch.setattr(m._deploy, "resolve_provider", _REAL_RESOLVE_PROVIDER)
+    monkeypatch.setattr(m._deploy, "entry_points", lambda group: [broken] if group == m._deploy.PROVIDER_GROUP else [])
+
+
+# doctor 不接受 --provider：说明只给重装一条出路（gherkai deploy 上的同一句另带「或 --provider 换一个」，见 test_deploy_cmd.py）
+_PROVIDER_FAILS_TO_LOAD = ("部署 provider 'aws' 加载失败（entry point gherkai_missing_provider.cli:Provider）：ModuleNotFoundError: "
+                           "No module named 'gherkai_missing_provider'——装了但不可用（版本不匹配？半装？），重装 `gherkai[deploy-aws]`。")
+
+
+def test_cloud_doctor_gives_only_the_way_out_doctor_can_take_when_the_provider_fails_to_load(doctor_env, capsys, monkeypatch):
+    """`doctor --json --backend cloud`、部署 provider 装了而加载失败：provider 一行的说明只给重装一条出路（doctor 不接受 --provider）。
+    整份文档比：region 通过、凭证链为空，身份一行失败。"""
+    _installed_provider_that_fails_to_load(monkeypatch)
+    rows = [*_head(), _REGION_FROM_ENV, ("✗", "aws.identity", True, _NO_CREDENTIALS),
+            ("·", "backend.reachability", False, "未查：AWS 身份检查未通过"),
+            ("-", "provider.deploy-aws", False, _PROVIDER_FAILS_TO_LOAD)]
+    assert cli_exit(capsys, ["doctor", "--json", "--backend", "cloud"]) == Exit(
+        2, json.dumps(_doc(rows, False), ensure_ascii=False, indent=2) + "\n", "")
+
+
+def test_cloud_doctor_names_no_option_it_does_not_take_when_several_providers_are_installed(doctor_env, capsys, monkeypatch):
+    """`doctor --json --backend cloud`、装着两个部署 provider（发现结果里是两个真实的 entry point，都没有被加载）：provider 一行记未查，
+    说明只讲部署时怎样指名，不请人在 doctor 上用它不接受的 `--provider`（`gherkai deploy` 上的同一句见 test_deploy_cmd.py）。整份文档比。"""
+    from importlib.metadata import EntryPoint
+
+    two = [EntryPoint(name=name, value=f"gherkai_missing_provider_{name}.cli:Provider", group=m._deploy.PROVIDER_GROUP)
+           for name in ("aws", "gcp")]
+    monkeypatch.setattr(m._deploy, "provider_entry_points", _REAL_PROVIDER_ENTRY_POINTS)
+    monkeypatch.setattr(m._deploy, "resolve_provider", _REAL_RESOLVE_PROVIDER)
+    monkeypatch.setattr(m._deploy, "entry_points", lambda group: two if group == m._deploy.PROVIDER_GROUP else [])
+    rows = [*_head(), _REGION_FROM_ENV, ("✗", "aws.identity", True, _NO_CREDENTIALS),
+            ("·", "backend.reachability", False, "未查：AWS 身份检查未通过"),
+            ("·", "provider.deploy-aws", False, "装了多个部署 provider（aws, gcp）；部署时用部署命令的 --provider <名> 指定其一。")]
+    assert cli_exit(capsys, ["doctor", "--json", "--backend", "cloud"]) == Exit(
+        2, json.dumps(_doc(rows, False), ensure_ascii=False, indent=2) + "\n", "")
+
+
 @pytest.mark.parametrize("form", ["json", "human"])
 def test_cloud_doctor_reports_a_provider_that_fails_to_load_as_optional(form, doctor_env, capsys, monkeypatch):
     """查云端、云端后端各行都通过：部署 provider 装了而加载失败是可选项失败，退出码仍为 0（云端提交用不到它）；人读尾行点出部署工具链
     有缺口。查云端时 engines 与 steps 两组不出现（novaact 的 worker 定位得到也一样）；本机有不可用的引擎时也没有「不可用的引擎」
     一句，见下面停止宽限比对那一条的人读各格。"""
     _cloud_backend_passes(monkeypatch)
-    broken = "部署 provider 'aws' 加载失败（entry point gherkai.deploy:aws）：ImportError: No module named 'aws_cdk'"
-    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (None, None, broken))
-    rows = _cloud_passing(_NOVA_ONLY_GRACE, ("-", "provider.deploy-aws", False, broken))
+    _installed_provider_that_fails_to_load(monkeypatch)
+    rows = _cloud_passing(_NOVA_ONLY_GRACE, ("-", "provider.deploy-aws", False, _PROVIDER_FAILS_TO_LOAD))
     got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", *(["--json"] if form == "json" else [])])
     if form == "json":
-        assert (got.code, json.loads(got.out), got.err) == (0, _doc(rows, True), "")
+        assert got == Exit(0, json.dumps(_doc(rows, True), ensure_ascii=False, indent=2) + "\n", "")
     else:
         assert (got.code, parse_output(got.out), got.err) == (0, _human(
             rows, "部署工具链有缺口（provider 段）：只影响 gherkai deploy / push-worker，不影响提交与本机运行", "自检通过"), "")
+
+
+# 默认指针读到不能用作 variant 名的值：带前导空格的 base 与保留名 latest，各自那一句的形态说明
+_POINTER_FORMS = {
+    " base": ("variant 名不合法：' base'。variant 名就是 ECR 里的镜像 tag：以字母、数字或下划线开头，其后只含字母、数字、下划线、`.` 与 "
+              "`-`，总长不超过 128 个字符。"),
+    "latest": "`latest` 是保留名，不能用作 variant 名，请换一个名字。",
+}
+
+
+@pytest.mark.parametrize("value", list(_POINTER_FORMS))
+def test_cloud_doctor_says_who_writes_a_default_pointer_that_is_not_a_variant_name(value, doctor_env, capsys, monkeypatch):
+    """`doctor --json --backend cloud`，云端后端各行摆成通过，只有默认指针读到带前导空格的 base 或保留名 latest：默认 variant 一行必修失败，
+    说明点名参数、写明读到的值与应有的形态与由谁写入，再给提交时显式指定与请部署方重设两条出路；逐引擎行、聚合项与停止宽限不出现，
+    设备支持一行照常。整份文档比。"""
+    _cloud_backend_passes(monkeypatch)
+    monkeypatch.setattr(compose, "read_worker_default", lambda **kw: value)
+    passing = _cloud_passing(None, _PROVIDER)
+    rows = [*passing[:6],
+            ("✗", "backend.worker.default", True,
+             f"后端的默认 worker variant 指针（SSM /vfy-backend/worker-default）读到的值不能用作 variant 名。{_POINTER_FORMS[value]}"
+             "这个参数由 `gherkai deploy` 初始化、由 `push-worker --set-default` 写入，通常是被手工改过。提交时用 --worker-variant 显式指定，"
+             "或请部署方重设默认指针"),
+            *passing[-2:]]
+    assert [r[1] for r in rows] == ["cli.version", "config.file", "aws.region", "aws.identity", "backend.data_versions", "backend.resources",
+                                    "backend.worker.default", "backend.devices.project", "provider.node"], "前提：取出的是这几行"
+    assert cli_exit(capsys, ["doctor", "--json", "--backend", "cloud", "--prefix", "vfy-"]) == Exit(
+        2, json.dumps(_doc(rows, False), ensure_ascii=False, indent=2) + "\n", "")
 
 
 # 协议版本不同的那一格：midscene 的拉起命令经 GHERKAI_WORKER_MIDSCENE_CMD 指向这个假 worker，它的能力自述报协议版本 3（本机是 2），由

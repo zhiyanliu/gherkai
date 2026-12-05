@@ -1470,6 +1470,85 @@ def test_cloud_submit_ignores_default_steps_dir_silently(tmp_path, monkeypatch, 
     assert "--steps-dir" not in capsys.readouterr().err
 
 
+# 项目配置文件里 steps-dir 的几种取值。名字: (TOML 里的写法, 相对配置文件目录的路径名, 在那里摆什么)：存在的目录、不存在的目录、带空字符
+# 的串、指向自身的符号链接。查云端的 doctor 不解析这一项（test_doctor_sides.py 里同样几种取值的那几格），云端 submit 照常解析
+_CONFIG_STEPS = {
+    "existing-dir": ('"gk-steps-dir"', "gk-steps-dir", "dir"),
+    "missing": ('"gk-steps-missing"', "gk-steps-missing", None),
+    "nul": ('"gk-steps-a\\u0000b"', "gk-steps-a\x00b", None),
+    "self-symlink": ('"gk-steps-loop"', "gk-steps-loop", "loop"),
+}
+_NO_DEFAULT_POINTER = ("后端没有 worker 默认 variant 指针（SSM /stage-backend/worker-default）——这个部署还没走过 worker 镜像交付的初始化。"
+                       "请部署方运行一次 `gherkai deploy --provider aws --prefix stage- --region us-east-1 …`（会把基础镜像同步成 `base` 并把"
+                       "默认指针初始化为它），或提交时用 `--worker-variant <名>` 显式指定。\n")
+_STEPS_IGNORED = ("注：--backend cloud 下 --steps-dir 不生效（配置文件里的 steps-dir 同样）——云端 worker 的确定性 step 构建在定制镜像里"
+                  "（构建镜像时 COPY steps/），本机目录进不了容器\n")
+_NOT_A_DIR = "不是目录：其中的确定性 step 一条都加载不了。静默跳过等于把这些 step 悄悄换成 AI 判定（可能假绿），故拒绝运行\n"
+
+
+@pytest.mark.parametrize("value", ["not-given", *_CONFIG_STEPS])
+def test_cloud_submit_still_resolves_the_steps_dir_from_the_config_file(tmp_path, monkeypatch, capsys, value):
+    """云端 submit（命令行给 `--backend cloud`，不给 `--worker-variant`）照常解析项目配置文件里的 steps-dir：不解析它的只有查云端的
+    doctor。存在的目录：提示一句不生效、照常往下；不存在的目录与指向自身的符号链接：不是目录，在读 AWS 之前以退出码 2 结束；带空字符的
+    串：配置文件不可用，在分派之前以退出码 2 结束；配置文件不写这一项是对照。照常往下的两格停在后端没有默认指针那一句：数据版本与资源
+    preflight 换成放行的替身，默认指针经 moto 读、没有摆。整份比退出码、两条流与发出的 AWS 请求序列。"""
+    from moto import mock_aws
+
+    from _exits import AwsRequest, Exit, aws_requests, cli_exit
+
+    monkeypatch.chdir(tmp_path)
+    for name in ("AWS_PROFILE", "GHERKAI_STEPS_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    stub_backend_data_versions(monkeypatch)
+    monkeypatch.setattr(m.compose, "preflight_cloud_resources", lambda **kw: None)
+    feature = _write_feature(tmp_path)
+    config_file = (tmp_path / "gherkai.toml").resolve()
+    if value == "not-given":
+        config_file.write_text("[common]\n", encoding="utf-8")
+    else:
+        toml, name, place = _CONFIG_STEPS[value]
+        config_file.write_text(f"[common]\nsteps-dir = {toml}\n", encoding="utf-8")
+        if place == "dir":
+            (tmp_path / name).mkdir()
+        elif place == "loop":
+            (tmp_path / name).symlink_to(name)
+    with mock_aws():
+        requests = aws_requests(monkeypatch)
+        got = cli_exit(capsys, ["submit", str(feature), "--backend", "cloud", "--region", "us-east-1", "--prefix", "stage-"])
+        seen = list(requests)
+    plan = "plan: 1 job(s)  (default_engine=novaact)\n"
+    read_pointer = [AwsRequest("ssm", "GetParameter", {"Name": "/stage-backend/worker-default"})]
+    expected = {
+        "not-given": (Exit(2, "", plan + _NO_DEFAULT_POINTER), read_pointer),
+        "existing-dir": (Exit(2, "", plan + _STEPS_IGNORED + _NO_DEFAULT_POINTER), read_pointer),
+        "missing": (Exit(2, "", f"{plan}配置文件 {config_file} 的 steps-dir='{config_file.parent}/gk-steps-missing' {_NOT_A_DIR}"), []),
+        "nul": (Exit(2, "", f"配置文件 {config_file} 里的路径 'gk-steps-a\\x00b' 不是可用的路径，请改成一个有效的路径\n"), []),
+        "self-symlink": (Exit(2, "", f"{plan}配置文件 {config_file} 的 steps-dir='{config_file.parent}/gk-steps-loop' {_NOT_A_DIR}"), []),
+    }[value]
+    assert (got, seen) == expected
+
+
+@pytest.mark.parametrize("value", ["not-given", "nul"])
+def test_run_with_the_cloud_backend_from_the_config_file_still_resolves_its_steps_dir(tmp_path, monkeypatch, capsys, value):
+    """run 的云端后端由配置文件给出（命令行给出时在读配置文件之前就结束）：配置文件里带空字符的 steps-dir 同样在合成配置时解析、配置
+    文件不可用，以那一句、退出码 2 结束；不写这一项时是 run 不支持云端后端的那一句。整份比退出码与两条流。"""
+    from _exits import Exit, cli_exit
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GHERKAI_STEPS_DIR", raising=False)
+    feature = _write_feature(tmp_path)
+    config_file = (tmp_path / "gherkai.toml").resolve()
+    steps = '' if value == "not-given" else 'steps-dir = "gk-steps-a\\u0000b"\n'
+    config_file.write_text(f'[common]\nbackend = "cloud"\n{steps}', encoding="utf-8")
+    expected = {
+        "not-given": (f"gherkai run 只在本机执行，不支持云端后端（配置文件 {config_file} 的 [common] backend 给出的是 cloud）：要在云端后端"
+                      "执行，请用 gherkai submit --backend cloud 提交（按要提交到的后端给出 --prefix、--region 与 --profile），再用提交成功时"
+                      "给出的 status 命令查看进度；要在本机执行，给 --backend local（命令行选项优先于配置文件）。\n"),
+        "nul": f"配置文件 {config_file} 里的路径 'gk-steps-a\\x00b' 不是可用的路径，请改成一个有效的路径\n",
+    }[value]
+    assert cli_exit(capsys, ["run", str(feature)]) == Exit(2, "", expected)
+
+
 # ---- 云端命令开头的数据版本比对（ADR 0037 决策 7「各入口比什么」「说明的要点」表）----
 # 判读、比较与逐字的说明在 runtime 的 test_backend_data_versions 里验；这里验前端的接线：五个云端入口开头比接口版本，比不上时以退出码 2
 # 结束、标准错误给那一句、标准输出为空，且不读其余云端资源；云端 submit 用同一次读数接着比另两项，都在资源 preflight 之前。
@@ -1986,19 +2065,39 @@ def test_local_definition_omits_worker_variant_fields(tmp_path, monkeypatch, cap
     assert doc["worker_variant"] is None and doc["worker_task_defs"] is None
 
 
-def test_bad_default_pointer_name_exits_2_pointing_at_the_parameter(tmp_path, monkeypatch, capsys):
-    """后端默认指针本身是个非法 variant 名（部署侧写坏）→ 以退出码 2 结束并点名那个 SSM 参数，不冒 traceback。
+# 默认指针读到不能用作 variant 名的值：带前导空格的 base 与保留名 latest，各自那一句的形态说明
+_POINTER_FORMS = {
+    " base": ("variant 名不合法：' base'。variant 名就是 ECR 里的镜像 tag：以字母、数字或下划线开头，其后只含字母、数字、下划线、`.` 与 "
+              "`-`，总长不超过 128 个字符。"),
+    "latest": "`latest` 是保留名，不能用作 variant 名，请换一个名字。",
+}
 
-    显式 `--worker-variant` 的坏名字在入口就被拦（见上），故这条 ValueError 只可能来自后端的默认指针。
-    """
-    record: list = []
-    _patch_cloud_handles(monkeypatch, record,
-                         variant_err=ValueError("variant 名不合法：'有中文'——须匹配 …"))
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--region", "us-east-1", "--prefix", "stage-"])
-    assert rc == 2
-    err = capsys.readouterr().err
-    assert "/stage-backend/worker-default" in err and "不合法" in err
+
+@pytest.mark.parametrize("value", list(_POINTER_FORMS))
+def test_cloud_submit_says_who_writes_a_default_pointer_that_is_not_a_variant_name(tmp_path, monkeypatch, capsys, value):
+    """云端 submit 不给 `--worker-variant`，后端的默认指针读到带前导空格的 base 或保留名 latest：从命令行入口执行，以退出码 2 结束，说明
+    点名参数、写明读到的值与应有的形态与由谁写入，再给提交时显式指定与请部署方重设两条出路。默认指针经 moto 读，数据版本与资源 preflight
+    换成放行的替身；读默认指针之后不读对应关系记录、不建 ECS 与 ECR 的请求：整份请求序列只有读默认指针那一次。"""
+    import boto3
+    from moto import mock_aws
+
+    from _exits import AwsRequest, Exit, aws_requests, cli_exit
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    stub_backend_data_versions(monkeypatch)
+    monkeypatch.setattr(m.compose, "preflight_cloud_resources", lambda **kw: None)
+    feature = _write_feature(tmp_path)
+    with mock_aws():
+        boto3.client("ssm", region_name="us-east-1").put_parameter(Name="/stage-backend/worker-default", Value=value, Type="String")
+        requests = aws_requests(monkeypatch)
+        got = cli_exit(capsys, ["submit", str(feature), "--backend", "cloud", "--region", "us-east-1", "--prefix", "stage-"])
+        seen = list(requests)
+    assert (got, seen) == (Exit(2, "", (
+        "plan: 1 job(s)  (default_engine=novaact)\n"
+        f"后端的默认 worker variant 指针（SSM /stage-backend/worker-default）读到的值不能用作 variant 名。{_POINTER_FORMS[value]}"
+        "这个参数由 `gherkai deploy` 初始化、由 `push-worker --set-default` 写入，通常是被手工改过。提交时用 --worker-variant 显式指定，"
+        "或请部署方重设默认指针。\n")), [AwsRequest("ssm", "GetParameter", {"Name": "/stage-backend/worker-default"})])
 
 
 @pytest.mark.parametrize("value", ["login\n", " login ", "   "])

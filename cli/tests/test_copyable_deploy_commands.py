@@ -397,8 +397,9 @@ def test_dev_deploy_steps_give_push_reset_and_deploy_commands_on_the_same_backen
         f"警告：CLI 版本 {DEV} 不是纯发行版（含 .dev/.post/本地段）——GHCR 上不存在对应基础镜像，跳过基础镜像同步。\n"
         f"     dev 版要能运行：本地 build 一份镜像后 `{base}`（默认指针缺失时会初始化为 base；已设为别的 variant 时，提交时用 "
         "`--worker-variant base`，或推那个同名 variant）。\n"
-        f"警告：默认 worker 镜像 variant 指针（SSM /{prefix}backend/worker-default）读到的值不能用作 variant 名。"
-        "`latest` 是保留名，不能用作 variant 名，请换一个名字。\n"
+        f"警告：后端的默认 worker variant 指针（SSM /{prefix}backend/worker-default）读到的值不能用作 variant 名。"
+        "`latest` 是保留名，不能用作 variant 名，请换一个名字。这个参数由 `gherkai deploy` 初始化、由 `push-worker --set-default` 写入，"
+        "通常是被手工改过。\n"
         f"     部署不改动已有的默认设置，这个值照原样保留。要重设，用 {reset}。\n"
         f"读不到 novaact 的 worker task-def 模板（SSM /{prefix}backend/worker-template/novaact）：这个参数由 stack 随 `gherkai deploy` "
         "的 cdk 事务写入。\n"
@@ -881,6 +882,7 @@ _NAMED_NOT_GIVEN = [
     ("deploy_aws/gherkai_deploy_aws/workers.py", "之后 push-worker 或 gherkai deploy 末尾的清理会再去掉它", "fact"),
     ("deploy_aws/gherkai_deploy_aws/workers.py", "下次 push-worker 或 gherkai deploy 会再试", "fact"),
     ("deploy_aws/gherkai_deploy_aws/workers.py", "这个参数由 stack 随 `gherkai deploy` 的 cdk 事务写入", "fact"),
+    ("runtime/gherkai_runtime/compose.py", "这个参数由 `gherkai deploy` 初始化", "fact"),
 ]
 _NAMING = "gherkai deploy"
 

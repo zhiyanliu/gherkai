@@ -1873,34 +1873,42 @@ def test_missing_template_points_at_gherkai_deploy(aws):
     assert rc == 2 and "gherkai deploy" in text
 
 
-@pytest.mark.parametrize("bad, said", [("-bad", "variant 名不合法"), ("v" * 129, "variant 名不合法"),
-                                       ("latest", "保留名")])
-def test_bad_variant_name_exits_2_before_any_aws_access_or_container_probe(monkeypatch, bad, said):
-    """variant 名不合 tag 的字符集与长度、或是保留名 `latest` → 以退出码 2 结束，排在建 AWS client、读后端与容器引擎探活
-    之前（ADR 0037 决策 7「次序」：不读 AWS 的入参校验在前）：名字本身不合法时，不先把部署方引去升级后端或装容器引擎。
-    不注入 AWS 句柄，走生产时的建连路径，建连一次即算越过了这道校验。"""
-    connected: list[dict] = []
-    monkeypatch.setattr(workers, "make_aws", lambda **kw: connected.append(kw))
-    c = FakeContainer()
-    with mock_aws():   # 命令在建连之前结束；moto 只为让漏出去的请求到不了真实端点
-        rc, text = _push(None, c, variant=bad)
-    assert rc == 2 and said in text, text
-    assert connected == [] and c.calls == []
+_TAG_FORM = "variant 名就是 ECR 里的镜像 tag：以字母、数字或下划线开头，其后只含字母、数字、下划线、`.` 与 `-`，总长不超过 128 个字符。"
 
 
-@pytest.mark.parametrize("bad, said", [("latest", "保留名"), ("bad/name", "variant 名不合法"), ("-bad", "variant 名不合法")])
-def test_push_one_rejects_a_bad_variant_name_before_touching_the_container_or_aws(aws, bad, said):
-    """`_push_one` 自己核 variant 名、tag 取核过的返回值：基础镜像同步直接进入它、不经 `push_worker` 开头的那道校验。非法名在
-    读模板、inspect、打 tag 与推送之前以 `WorkerCommandError` 拒绝，容器引擎与 AWS 都没有被调用。"""
-    seed_backend(aws)
-    c = FakeContainer()
-    spies = workers.Aws(ssm=Spy(aws.ssm), ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=Spy(aws.ddb))
-    out, text = _out()
-    with pytest.raises(workers.WorkerCommandError, match=said):
-        workers._push_one("acme:img", engine="novaact", variant=bad, target=_target(), provider=PROVIDER, version=VERSION,
-                          compared=_matching_compared(), container=c, aws=spies, clock=_at(NOW), out=out)
-    assert c.calls == [] and text() == ""
-    assert (spies.ssm.calls, spies.ecs.calls, spies.ecr.calls, spies.ddb.calls) == ([], [], [], [])
+@pytest.mark.parametrize("variant, profile, expected", [
+    # 保留名 latest，profile 指向不存在的名字：报的是变体名，不是连不上 AWS
+    ("latest", "ghost", Exit(2, "", "`latest` 是保留名，不能用作 variant 名，请换一个名字。\n")),
+    # 不合 tag 字符集的名字，profile 也不给
+    ("-bad", None, Exit(2, "", f"variant 名不合法：'-bad'。{_TAG_FORM}\n")),
+    ("v" * 129, None, Exit(2, "", f"variant 名不合法：{'v' * 129!r}。{_TAG_FORM}\n")),
+    # 对照：变体名合法而 profile 不存在，仍是连不上 AWS 那一句
+    ("login", "ghost", Exit(2, "", "连不上 AWS：The config profile (ghost) could not be found\n需要可用的凭证与 region（--region / AWS_REGION / "
+                                    "--profile）。\n")),
+], ids=["latest-with-a-missing-profile", "bad-without-region", "too-long-without-region", "valid-name-with-a-missing-profile"])
+def test_push_worker_checks_the_variant_name_before_resolving_its_target(variant, profile, expected, capsys, monkeypatch, tmp_path):
+    """`gherkai deploy push-worker` 从命令行入口执行，不给 region（环境变量里也没有）：变体名是不读 AWS 的入参校验，排在选容器引擎、解析
+    前缀 / region / profile 与建任何 AWS 句柄之前（ADR 0037 决策 7「次序」）。名字不合法时以那一句说明、退出码 2 结束，没有建 AWS 句柄与
+    容器引擎、没有发请求，也没有读 AWS 的配置文件与凭证文件；对照的一格变体名合法、profile 不存在，解析 profile 时读了配置文件，报的是
+    连不上 AWS。整份比退出码与两条流，以及建句柄、建容器引擎、发出的请求与打开的文件的整份序列。"""
+    from _exits import FileOpen, opened_files
+
+    for var in ("AWS_REGION", "AWS_DEFAULT_REGION"):
+        monkeypatch.delenv(var)
+    aws_dir = tmp_path / "aws"
+    aws_dir.mkdir()
+    (aws_dir / "config").write_text("[default]\noutput = json\n", encoding="utf-8")
+    (aws_dir / "credentials").write_text("", encoding="utf-8")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(aws_dir / "config"))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(aws_dir / "credentials"))
+    rig = DeployRig(release=VERSION, entry_point=PROVIDER, container=FakeContainer())
+    with mock_aws(), opened_files(aws_dir) as opens:
+        requests = aws_requests(monkeypatch)
+        got = rig.run(capsys, ["deploy", "push-worker", "acme:img", "--engine", "novaact", f"--variant={variant}", "--prefix", PREFIX,
+                               *(["--profile", profile] if profile is not None else [])])
+        seen = list(requests)
+    read = [FileOpen("config", "r"), FileOpen("credentials", "r")] if variant == "login" else []
+    assert (got, rig.aws_built, rig.engines_built, seen, opens) == (expected, [], ["docker"] if variant == "login" else [], [], read)
 
 
 # 模板参数里不能当作 novaact 模板的几种值：只含空白、带首尾空白、末尾换行、另一个引擎的模板、本 family 不带编号的 ARN
@@ -3398,9 +3406,46 @@ def test_default_pointer_is_read_as_is_and_any_value_counts_as_present(aws, valu
     assert aws.ssm.get_parameter(Name=path)["Parameter"]["Value"] == value
     # 重设的命令带前端交来的 provider 名与这次 deploy 的定位的一段；照抄之后解析出的子命令与各选项由
     # cli/tests/test_copyable_deploy_commands.py 核。不说成保留了一个 variant：整份输出逐字比，没有「已保留」那一句
-    assert text() == (f"警告：默认 worker 镜像 variant 指针（SSM /{PREFIX}backend/worker-default）读到的值不能用作 variant 名。{reason}\n"
+    assert text() == (f"警告：后端的默认 worker variant 指针（SSM /{PREFIX}backend/worker-default）读到的值不能用作 variant 名。{reason}"
+                      "这个参数由 `gherkai deploy` 初始化、由 `push-worker --set-default` 写入，通常是被手工改过。\n"
                       f"     部署不改动已有的默认设置，这个值照原样保留。要重设，用 gherkai deploy --provider {PROVIDER} push-worker "
                       f"--prefix {PREFIX} --region {REGION} <镜像> --engine <e> --variant <名> --set-default。")
+
+
+# 默认指针读到不能用作 variant 名的值时，说明共用的事实部分（点名参数、读到的值与应有的形态、由谁写入）：取值是带前导空格的 base 与
+# 保留名 latest。前缀调用时现读（真实账户装置改写它之后同样生效）
+_POINTER_FORMS = {
+    " base": ("variant 名不合法：' base'。variant 名就是 ECR 里的镜像 tag：以字母、数字或下划线开头，其后只含字母、数字、下划线、`.` 与 "
+              "`-`，总长不超过 128 个字符。"),
+    "latest": "`latest` 是保留名，不能用作 variant 名，请换一个名字。",
+}
+
+
+def _pointer_facts(value: str) -> str:
+    return (f"后端的默认 worker variant 指针（SSM /{PREFIX}backend/worker-default）读到的值不能用作 variant 名。{_POINTER_FORMS[value]}"
+            "这个参数由 `gherkai deploy` 初始化、由 `push-worker --set-default` 写入，通常是被手工改过。")
+
+
+@pytest.mark.parametrize("value", list(_POINTER_FORMS))
+def test_deploy_step_three_says_who_writes_a_default_pointer_that_is_not_a_variant_name(aws, capsys, value):
+    """从命令行入口执行 `gherkai deploy --vpc default`，默认指针读到的是带前导空格的 base 或保留名 latest：第 3 步不改写它，警告点名参数、
+    写明读到的值与应有的形态与由谁写入，再给重设的命令；部署照常完成，退出码 0。整份出口比：标准输出是三步的说明，标准错误是找回项目
+    的那一句；默认指针读回仍是原值。"""
+    seed_backend(aws)
+    aws.ssm.put_parameter(Name=f"/{PREFIX}backend/vpc", Value="default", Type="String")
+    aws.ssm.put_parameter(Name=f"/{PREFIX}backend/worker-default", Value=value, Type="String")
+    c = FakeContainer(digests=["sha256:" + "1" * 64, "sha256:" + "2" * 64])
+    rig = DeployRig(release=VERSION, entry_point=PROVIDER, container=c, cdk=Cdk(0),
+                    stacks={REGION: [f"BackendStack-{PREFIX[:-1]}"]}, clock=fixed_clock(NOW), tz=AS_ARRANGED, shells=shells_of(aws))
+    got = rig.run(capsys, ["deploy", "--vpc", "default", "--prefix", PREFIX, "--region", REGION])
+    base = {e: f"ghcr.io/zhiyanliu/gherkai-worker-{e}:{VERSION}" for e in ("novaact", "midscene")}
+    assert got == Exit(0, (
+        f"\n== 基础镜像同步 novaact：{base['novaact']} ==\n\n== 基础镜像同步 midscene：{base['midscene']} ==\n"
+        f"警告：{_pointer_facts(value)}\n"
+        f"     部署不改动已有的默认设置，这个值照原样保留。要重设，用 gherkai deploy --provider {PROVIDER} push-worker --prefix {PREFIX} "
+        f"--region {REGION} <镜像> --engine <e> --variant <名> --set-default。\n"
+        "各 variant 的 worker 运行配置已是最新，无需更新\n"), f"沿用 Device Farm 里已有的同名项目 {PREFIX}devices：{DEVICE_FARM_PROJECT}\n")
+    assert aws.ssm.get_parameter(Name=f"/{PREFIX}backend/worker-default")["Parameter"]["Value"] == value
 
 
 def test_deploy_with_matching_data_versions_runs_cdk_and_then_the_worker_image_steps(aws, capsys, monkeypatch):
@@ -4340,6 +4385,37 @@ def test_list_workers_shows_a_default_pointer_that_is_not_a_valid_name_as_read(a
     out, text = _out()
     assert _list_workers(version=VERSION, aws=aws, out=out, as_json=True) == 0
     assert json.loads(text())["default_variant"] == value
+
+
+@pytest.mark.parametrize("value", list(_POINTER_FORMS))
+def test_list_workers_says_who_writes_a_default_pointer_that_is_not_a_variant_name(aws, capsys, value):
+    """从命令行入口执行 `gherkai deploy list-workers`，默认指针读到的是带前导空格的 base 或保留名 latest：表头带引号原样写出、标明不是
+    合法的 variant 名，紧接着一行写明参数、读到的值与应有的形态与由谁写入；名为 base 的 variant 不以 * 标出。整份出口比：退出码 0、
+    整个标准输出逐行与逐格、标准错误为空。后端记下的 worker 协议版本与 base 那条对应关系记录里的都按这里写出的 7 摆放（记录直接写入、
+    不经推送），表头与表格里的协议版本不取本机的值；记录里的能力对象不合约定（设备 tv），能力两列不论协议版本是否与本机相同都不解读、
+    写 -。"""
+    templates = seed_backend(aws, data_versions={**LOCAL_DV, names.WORKER_PROTOCOL_FIELD: 7})
+    _put_record(aws, "novaact", "base", {
+        "template_arn": templates["novaact"], "revision_arn": f"arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{PREFIX}novaact-worker:1",
+        "digest": "sha256:" + "6" * 64, "pushed_at": "2026-09-08T12:00:00+00:00", "worker_protocol_version": 7,
+        "capabilities": {"engine": "novaact", "targets": [{"device": "tv", "ui_kinds": ["web"]}]}})
+    aws.ssm.put_parameter(Name=f"/{PREFIX}backend/worker-default", Value=value, Type="String", Overwrite=True)
+    rig = DeployRig(release=VERSION, entry_point=PROVIDER, tz="Asia/Shanghai", shells=shells_of(aws))
+    got = rig.run(capsys, ["deploy", "list-workers", "--prefix", PREFIX, "--region", REGION])
+    deploy = f"gherkai deploy --provider {PROVIDER} --prefix {PREFIX} --region {REGION} …"
+    push = (f"gherkai deploy --provider {PROVIDER} push-worker --prefix {PREFIX} --region {REGION} <镜像> --engine midscene "
+            "--variant <名>")
+    assert (got.code, parse_output(got.out), got.err) == (0, [
+        f"prefix {PREFIX}    后端的 worker 协议版本 7    后端记下的发行版本：{VERSION}    默认 variant {value!r}（不是合法的 variant 名）",
+        _pointer_facts(value),
+        "",
+        f"== novaact（family {PREFIX}novaact-worker，ECR repo {PREFIX}novaact-worker）==",
+        Table(VARIANT_COLUMNS, [
+            ["base", "sha256:666666666666", "2026-09-08 20:00:00", "7", "-", "-", f"{PREFIX}novaact-worker:1"]]),
+        "",
+        f"== midscene（family {PREFIX}midscene-worker，ECR repo {PREFIX}midscene-worker）==",
+        f"  （还没有任何 variant——`{deploy}` 会同步基础镜像，或用 `{push}` 推一个）",
+    ], "")
 
 
 def test_list_workers_enumerates_ssm_once_for_all_engines(aws):

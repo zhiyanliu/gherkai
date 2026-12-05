@@ -305,7 +305,7 @@ step 级证据视图：判定树（**骨架是提交时的 job 定义**）与每
 |---|---|
 | `prefix` | 后端前缀 |
 | `backend_worker_protocol_version` | 后端记下的 worker 协议版本（正整数），取自这条命令开头读到的后端数据版本。后端记下的发行版本不在 `--json` 里，只在文本输出的表头 |
-| `default_variant` | 默认指针读到的值，原样给出、不去首尾空白，不一定是合法的 variant 名（不合法时文本输出的表头写明这一点，表中也不标出任何一行）；未初始化为 null |
+| `default_variant` | 默认指针读到的值，原样给出、不去首尾空白，不一定是合法的 variant 名（不合法时文本输出的表头写明这一点，并紧接一行写明参数、读到的值、应有的形态与由谁写入，表中也不标出任何一行）；未初始化为 null |
 | `engines` | 按引擎名分组的对象，每个引擎一项（下面各行是它的子键） |
 | `engines.<engine>.family` / `ecr_repo` | task-def family 与 ECR 仓库名 |
 | `engines.<engine>.variants[]` | 这个引擎的全部 variant，按名字排序：`variant`、`tag`（ECR 里的 tag，即 variant 名）、`digest`、`pushed_at`（记录里的原串；记录里没有记下或不是字符串时为空串）、`revision_arn`、`template_arn`、`worker_protocol_version`（这个镜像的 worker 协议版本，正整数，可能与 `backend_worker_protocol_version` 不同）、`capabilities`（这个镜像的能力对象）。后两项取自后端 SSM 参数 `/<prefix>backend/worker-variant/<engine>/<variant>` 里这个 variant 的记录，原样给出，不按本工具的契约解读或校验：能力对象的格式归它自己的 worker 协议版本，可能带本工具不认识的键，本页不列它的子键。记录读不懂的 variant 不列，判据与云端提交时读这条记录相同：记录不是 JSON 对象（记录的文本按标准 JSON 读，任何位置有 NaN、Infinity 这类字面量、超出双精度浮点数范围的数字、不成对的代理项或超出可读范围的整数的同样读不懂），或缺少必有的键、键的值形态不对（必有的键是 `revision_arn`、`digest`、`template_arn`、`worker_protocol_version` 与 `capabilities`，其中 `revision_arn` 须是这个引擎的 task-def family 的完整 revision ARN，协议版本须是正整数，能力须是 JSON 对象）；参数路径末段不是合法的 variant 名的同样不列 |

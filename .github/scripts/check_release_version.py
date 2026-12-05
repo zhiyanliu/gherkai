@@ -13,7 +13,7 @@ tag 必须看得全：浅克隆只带着取回的那几个提交上的 tag，看
     uv run --no-project python .github/scripts/check_release_version.py --tag vX.Y.Z
 
 退出码：0 可以发行；1 不能发行（说明写在 stderr 的 `::error::` 行里）；2 无法检查（tag 不是 `vX.Y.Z` 形态、仓库里没有这个 tag、
-浅克隆、git 执行失败）。只用标准库与 git。护栏：`cli/tests/test_check_release_version.py`。
+浅克隆、起不了 git 或 git 执行失败）。只用标准库与 git。护栏：`cli/tests/test_check_release_version.py`。
 """
 from __future__ import annotations
 
@@ -58,8 +58,14 @@ def not_lower_than(tag: str, tags: Iterable[str]) -> list[str]:
 
 # ---- git ------------------------------------------------------------------------------------------------------------
 def _git(cwd: Path, *args: str) -> str:
-    r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, encoding="utf-8",
-                       errors="surrogateescape", stdin=subprocess.DEVNULL)
+    try:
+        r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, encoding="utf-8",
+                           errors="surrogateescape", stdin=subprocess.DEVNULL)
+    except OSError:
+        # 起不了 git：与 git 执行失败同一个出口（无法检查、退出码 2），不带解释器的原话。说明不分是哪一种：PATH 上没有 git 与 PATH 上的
+        # git 是脚本而它的解释器不在，execve 报的同是 ENOENT（同为 FileNotFoundError），按异常的类型分会把后者说成没有 git
+        raise CannotCheck(f"无法执行 git {' '.join(args)}：PATH 上没有 git，或 PATH 上的 git 不能启动。装好 git、让一个能执行的 git 在 PATH 上"
+                          "之后重新执行") from None
     if r.returncode != 0:
         raise CannotCheck(f"执行 git {' '.join(args)} 失败：{r.stderr.strip()}。请在这个仓库的检出里执行（工作流里排在取代码之后），并确认 git 可用")
     return r.stdout

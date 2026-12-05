@@ -2457,13 +2457,40 @@ def _ssm_get(ssm, path: str) -> str | None:
 
 def read_worker_default(*, prefix: str, region=None, profile=None, ssm=None) -> str | None:
     """读部署级默认 variant 指针（SSM `worker-default`，ADR 0038）。缺失 → None（调用方决定怎么报）；读到的值原样返回、不去空白，
-    当作 variant 名之前整串经 `names.validate_variant` 核。
+    当作 variant 名之前整串经 `check_worker_default` 核。
 
     单独公开是因为有两个消费者：`resolve_worker_variant` 的 variant 缺省取值与 doctor 的默认 variant 标注。
     """
     if ssm is None:
         ssm = _make_ssm_client(region=region, profile=profile)
     return _ssm_get(ssm, _names.ssm_path(prefix, _names.WORKER_DEFAULT_KEY))
+
+
+class WorkerDefaultInvalid(ValueError):
+    """后端的默认指针读到的值不能用作 variant 名（`check_worker_default` 抛出）。
+
+    消息是给使用方看的事实：点名参数路径、读到的值与应有的形态（variant 名校验的原句），以及这个参数由谁写入（写者照 ADR 0038「SSM
+    参数与命名真源」节的参数表）；怎么办由调用方接在后面。写者只写校验过的值，这种值只会因手工改动出现，所以不给「重新部署」一类照做
+    未必成立的出路（同节「各参数的读法」段）。
+    """
+
+    def __init__(self, path: str, error: ValueError) -> None:
+        super().__init__(f"后端的默认 worker variant 指针（SSM {path}）读到的值不能用作 variant 名。{error}"
+                         "这个参数由 `gherkai deploy` 初始化、由 `push-worker --set-default` 写入，通常是被手工改过。")
+        self.path = path
+
+
+def check_worker_default(prefix: str, value: str) -> str:
+    """默认指针读到的原值在当作 variant 名之前的校验：整串经 `names.validate_variant` 核（不去空白），合格原样返回，否则抛
+    `WorkerDefaultInvalid`。
+
+    提交时的解析（`resolve_worker_variant`）、doctor 的默认 variant 一行、部署第 3 步与 `list-workers` 的表头都经这里（ADR 0038「各参数的
+    读法」段：这四处各核一次）：同一个值在这几处判定相同，说明的事实部分也是同一句。
+    """
+    try:
+        return _names.validate_variant(value)
+    except ValueError as e:
+        raise WorkerDefaultInvalid(_names.ssm_path(prefix, _names.WORKER_DEFAULT_KEY), e) from e
 
 
 def _no_default_pointer_error(prefix: str, region: str | None, profile: str | None) -> WorkerVariantError:
@@ -2519,8 +2546,8 @@ def resolve_worker_variant(
     没用到的引擎不该拦」：单引擎团队不必为另一个引擎凭空推镜像。
     `variant=None` → 取部署级默认指针（缺失即抛，提示运行 `gherkai deploy`）。variant 名经 `names.validate_variant`
     核过（不合即抛 `ValueError`，与推送方同一处）：显式给的名字在建任何 AWS client 之前核，它是不读 AWS 的入参校验；默认指针
-    读到的原值整串交给它核，不去空白。记录键由 `names.worker_variant_key` 拼；两者都不带发行版本，从源码直接执行、取不到本机发行
-    版本时照常解析（ADR 0038「概念模型」节）。
+    读到的原值整串经 `check_worker_default` 交给它核，不去空白，不合即抛它的子类 `WorkerDefaultInvalid`。记录键由
+    `names.worker_variant_key` 拼；两者都不带发行版本，从源码直接执行、取不到本机发行版本时照常解析（ADR 0038「概念模型」节）。
     **AWS 读失败按以下规则分流；其中 ECS 的「本次未确认可用」不等于确认资源不存在**。算 miss 的：SSM
     `ParameterNotFound`（见 `_ssm_get`）、ECS 描述报 `ClientException` 且本次列举该 family 的 ACTIVE revision 未发现它
     （见 `describe_revision_or_none_if_unlisted`；这个错误码分不出资源不在与其它客户端错误，故只在它出现时列举核对，
@@ -2538,7 +2565,9 @@ def resolve_worker_variant(
         variant = read_worker_default(prefix=prefix, ssm=ssm)
         if variant is None:
             raise _no_default_pointer_error(prefix, region, profile)
-    _names.validate_variant(variant)  # 非法 variant 名在此抛 ValueError（与推送方同一处校验）
+        check_worker_default(prefix, variant)  # 不合即抛 WorkerDefaultInvalid（点名参数与写者）
+    else:
+        _names.validate_variant(variant)  # 非法 variant 名在此抛 ValueError（与推送方同一处校验）
     if ssm is None:
         ssm = _make_ssm_client(region=region, profile=profile)
     if ecs is None:

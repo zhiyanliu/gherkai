@@ -50,7 +50,7 @@ gherkai doctor --backend local --json                                    # 机�
 | `provider.node`、`provider.cdk`、`provider.container-engine` | 查云端，部署 provider 可自检时 | Node ≥ 22、`cdk` 或 `npx`、容器引擎能否连上。三项都不是必修项：通过标 `✓`，缺失或连不上只标 `-`，不影响退出码；它们只影响 `gherkai deploy` 与 `gherkai deploy push-worker`，不影响提交与本机运行 |
 | `provider.aws` | 查云端，部署 provider 的自检本身出错时，或装上的部署 provider 不提供自检时（这时都不出现上一行的三项） | 自检出错时行内给出错误原因、只标 `-`；不提供自检时标 `·`。都不影响退出码 |
 
-云端各行中途早退不影响 `provider.*` 段，它照常查。查云端时 `--prefix`、`--region` 与 `--report-dir` 给部署这套后端、提交 run 时用的值，`--profile` 给能取到这个账号凭证的 profile。查云端时不解析 steps 目录：`--steps-dir`、`GHERKAI_STEPS_DIR` 或配置文件的 `steps-dir` 指向不存在的目录也不报错。查本机时给的 `--region` 与 `--profile` 用于 `aws.region` 一行。自检不查隧道前置。
+云端各行中途早退不影响 `provider.*` 段，它照常查。查云端时 `--prefix`、`--region` 与 `--report-dir` 给部署这套后端、提交 run 时用的值，`--profile` 给能取到这个账号凭证的 profile。查云端时不解析 steps 目录：`--steps-dir`、`GHERKAI_STEPS_DIR` 或配置文件的 `steps-dir` 指向不存在的目录、或写的路径本身不可用时也不报错。查本机时给的 `--region` 与 `--profile` 用于 `aws.region` 一行。自检不查隧道前置。
 
 ## 安装与版本
 

@@ -382,25 +382,11 @@ jobs:
 
       - name: 版本镜像已存在则跳过（版本 tag 不可变）
         id: exists
-        # 版本 tag `X.Y.Z` 不可变（ADR 0037 决策 5）：index 态构建的依赖在构建时才解析（上游基础镜像、pip / npm 的
-        # 传递依赖），重建出来的 digest 几乎必然不同，「Re-run all jobs」或重新运行已成功的镜像 job 就会覆盖已发行的
-        # 版本镜像。做法与 pypi（--check-url）、npm（npm view）两个 job 一致：已存在就跳过。只有确认不存在才往下构建，
-        # 网络或鉴权错误一律失败，避免查询失败时误入构建、照样覆盖。镜像缺失时照常构建，半发布态的修复语义不变。
-        # 这一步排在镜像构建 action 之前（那时还没有执行 setup-buildx），查询用 runner 上自带的 buildx；已存在时 digest 取自查询结果，
-        # 写进 step summary，构建时 digest 取自 action 的输出（下面「记 digest」）。
-        run: |
-          set -euo pipefail
-          if out="$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" 2>&1)"; then
-            digest="$(printf '%s\n' "$out" | awk '/^Digest:/ {print $2; exit}')"
-            echo "::notice::${IMAGE}:${VERSION} 已存在，跳过构建（版本 tag 不可变）"
-            echo "- \`${IMAGE}:${VERSION}\` 已存在 → \`${digest}\`（未重建）" >> "$GITHUB_STEP_SUMMARY"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          elif printf '%s' "$out" | grep -qiE 'not found|manifest unknown'; then
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "::error::查询 ${IMAGE}:${VERSION} 失败：$out"
-            exit 1
-          fi
+        # 版本 tag `X.Y.Z` 不可变（ADR 0037 决策 5）：已存在就跳过，与 pypi（--check-url）、npm（npm view）两个 job 一致。只有确认
+        # 不存在才往下构建，查询失败、取不到 digest 一律让本步失败，避免误入构建、覆盖已发行的版本镜像；认哪几种回答与完整理由在
+        # 脚本头注释里。已存在时 digest 取自查询结果、写进 step summary，构建时 digest 取自 action 的输出（下面「记 digest」）。
+        # 走 `bash <脚本>`，不靠可执行位（同「等索引可见」）。
+        run: bash .github/scripts/version_image_exists.sh "${IMAGE}" "${VERSION}"
         env:
           IMAGE: ${{ steps.meta.outputs.image }}
           VERSION: ${{ needs.build.outputs.version }}

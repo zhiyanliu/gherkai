@@ -752,9 +752,18 @@ class Provider:
 
     # ---- 命令面（worker 镜像族，ADR 0038「命令族」；前端经 args._deploy_verb 分派到 push_worker / list_workers / delete_worker）----
     def push_worker(self, args) -> int:
-        """`gherkai deploy push-worker <镜像> --engine … --variant …`（八步见 `workers.push_worker`）。"""
+        """`gherkai deploy push-worker <镜像> --engine … --variant …`（八步见 `workers.push_worker`）。
+
+        变体名先核：它是不读 AWS 的入参校验，排在选容器引擎、解析前缀 / region / profile（读 profile 的配置）、建任何 AWS 句柄与读后端
+        之前（ADR 0037 决策 7「次序」，ADR 0038「push-worker 流程」步 1 的解析目标；云端 `submit` 的 `--worker-variant` 同一个先后）：
+        名字本身不合法时，不先把部署方引去修凭证、升级后端或装容器引擎。说明是变体名校验的原句（`names.validate_variant`）。"""
         from gherkai_deploy_aws import workers
 
+        try:
+            names.validate_variant(args.variant)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return EXIT_PRECONDITION
         engine = self._container_engine(args)
         if engine is None:
             return EXIT_PRECONDITION

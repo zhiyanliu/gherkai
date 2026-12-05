@@ -42,9 +42,13 @@ if [ -z "$arch" ]; then
 fi
 check_label() { # $1 标注的键，$2 放着取值的构建参数名
   local actual
-  if ! actual="$(docker image inspect ${view[@]+"${view[@]}"} --format "{{index .Config.Labels \"${1}\"}}" "$image")"; then
+  # 逐字比，末尾的换行也算：命令替换会去掉末尾的全部换行，所以在 docker 的输出之后多写一个哨兵字符、读出之后去掉它，再去掉 docker
+  # 在模板输出之后补的那一个换行；构建参数一侧直接取环境变量，同样不去掉什么。
+  if ! actual="$(docker image inspect ${view[@]+"${view[@]}"} --format "{{index .Config.Labels \"${1}\"}}" "$image" && printf x)"; then
     unreadable
   fi
+  actual="${actual%x}"
+  actual="${actual%$'\n'}"
   if [ "$actual" != "${!2}" ]; then
     echo "::error::镜像 ${image} 上标注 ${1} 的取值与构建参数 ${2} 不同：镜像上是「${actual}」，构建参数是「${!2}」" >&2
     exit 1

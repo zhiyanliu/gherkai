@@ -293,7 +293,7 @@ def engine_mappings(params, *, prefix: str, engine: str) -> list[ImageMapping]:
 
 def read_default_variant(ssm, prefix: str) -> str | None:
     """默认指针（部署级一个；缺失 → None）。读到的值原样返回、不去空白（`_read_ssm`）：用作 variant 名的一方整串经
-    `names.validate_variant` 核，与提交时解析默认指针同一处校验。"""
+    `compose.check_worker_default` 核，与提交时解析默认指针同一处校验。"""
     return _read_ssm(ssm, names.ssm_path(prefix, names.WORKER_DEFAULT_KEY))
 
 
@@ -1014,21 +1014,19 @@ def _record_size_problem(image: str, *, path: str, template_arn: str, worker_pro
 
 def _push_one(image: str, *, engine: str, variant: str, target, provider: str, version: str,
               compared: "data_versions.DataVersionsComparison", container, aws: Aws, clock, out) -> PushOutcome:
-    """ADR 0038「push-worker 流程」步 2-8 的实现。步 1 的 variant 名校验与开头的数据版本比对在 `push_worker` 开头；deploy 的
-    基础镜像同步与重派生共用本函数 / `_register_revision`，开头那一项比对归 deploy 自己（ADR 0037 决策 7「各入口比什么」表
-    push-worker 一行），所以这里不读数据版本参数，`compared` 是调用方开头那一次比较的结果（比镜像的协议版本标注要用两侧的值）。
-    下面的 variant 名校验对 push-worker 是重复的一次，基础镜像同步直接进入本函数，tag 也取它的返回值。`version` 是执行这次推送的
-    gherkai 的发行版本（取不到时为 `names.UNKNOWN_RELEASE_VERSION`），只作血缘 tag 与说明里的事实。`target` 是发起推送的命令的
-    `compose.CloudTarget`，`provider` 是前端交来的 entry point 名（说明里给出的部署命令用它，`deploy_command`）。
+    """ADR 0038「push-worker 流程」步 2-8 的实现。步 1 的 variant 名校验在 push-worker 命令的入口（`cli.Provider.push_worker`），
+    开头的数据版本比对在 `push_worker` 开头；deploy 的基础镜像同步与重派生共用本函数 / `_register_revision`，开头那一项比对归 deploy
+    自己（ADR 0037 决策 7「各入口比什么」表 push-worker 一行），所以这里不读数据版本参数，`compared` 是调用方开头那一次比较的结果
+    （比镜像的协议版本标注要用两侧的值）。`variant` 是核过的名字（push-worker 的入口核过；基础镜像同步给的是常量 `BASE_VARIANT`），
+    ECR 里的 tag 即它，这里不再核。`version` 是执行这次推送的 gherkai 的发行版本（取不到时为 `names.UNKNOWN_RELEASE_VERSION`），
+    只作血缘 tag 与说明里的事实。`target` 是发起推送的命令的 `compose.CloudTarget`，`provider` 是前端交来的 entry point 名（说明里给出的
+    部署命令用它，`deploy_command`）。
 
     步 2 的次序：取仓库地址与登录凭据 → 把本地引用打成目标引用 → 对目标引用 inspect → 存在、架构、两个镜像标注 → 记录大小；这些都在
     推送与任何 ECS 调用之前，此前的远程调用只有 SSM 点读（数据版本参数在调用方、模板参数在这里）与取地址的那一次。步 3 再读原 digest、
     用同一份凭据登录，步 4 推送并从推送输出取 digest。"""
     prefix = target.prefix
-    try:
-        tag = names.validate_variant(variant)  # ECR 里的 tag 即 variant 名
-    except ValueError as exc:  # variant 名不合 docker/ECR 的 tag 字符集与长度，或是保留名
-        raise WorkerCommandError(str(exc)) from exc
+    tag = variant  # ECR 里的 tag 即 variant 名
     repo = names.ecr_repo_name(prefix, engine)
     template_arn = _template_arn(aws, target=target, provider=provider, engine=engine)
 
@@ -1132,16 +1130,11 @@ def push_worker(image: str, *, engine: str, variant: str, set_default: bool = Fa
     `cli_version` 为 None 时与前端取不到发行版本时交来的值同样处理（`_cli_release`）。`target` 是 provider 解析出的
     `compose.CloudTarget`：前缀、region 与 profile 都取自它，说明里给出的部署命令也按它带上定位的一段；`provider` 是前端交来的
     entry point 名，那些命令的 `--provider` 带它（`deploy_command`）。
+    `variant` 是命令的入口（`cli.Provider.push_worker`）核过的名字：那是不读 AWS 的入参校验，排在选容器引擎与解析 `target` 之前，
+    推送路径上只核这一处。
     """
     prefix = target.prefix
     cli_version = _cli_release(cli_version)
-    # variant 名是不读 AWS 的入参校验，排在建 client、读后端与容器引擎探活之前（ADR 0037 决策 7「次序」，ADR 0038
-    # 「push-worker 流程」步 1 的解析目标）：名字本身不合法时，不先把部署方引去升级后端、修凭证或装容器引擎
-    try:
-        names.validate_variant(variant)
-    except ValueError as exc:
-        out(str(exc))
-        return EXIT_PRECONDITION
     if aws is None:
         aws = _connect(region=target.region, profile=target.profile, out=out)
         if aws is None:
@@ -1337,18 +1330,19 @@ def base_image_precondition(*, engines, version: str, compared: "data_versions.D
 def init_default_pointer(*, target, provider: str, aws: Aws, out) -> str:
     """第 3 步：默认指针缺失 → `base`；**已存在则不动**（ADR 0038「默认指针不自动重置」——它记的是团队意图，
     升级时重置回 base 会抹掉它，被拒方案有专条）。缺失只指参数不存在：读到的任何值都算已存在（`read_default_variant` 不去空白）。
-    已存在的值整串经 `names.validate_variant` 核（与提交时解析默认指针、list-workers 表头同一处校验）：不合法时照样不改写，
-    说明写明它不能用作 variant 名与重设的命令，不称它为 variant；重设的命令带前端交来的 provider 名与这次 deploy 的定位的一段
-    （`deploy_command`）。"""
+    已存在的值整串经 `compose.check_worker_default` 核（与提交时解析默认指针、doctor 的默认 variant 一行、list-workers 表头同一处
+    校验，说明的事实部分也是同一句：点名参数、读到的值与应有的形态、由谁写入）：不合法时照样不改写，说明之后接重设的命令，不称它为
+    variant；重设的命令带前端交来的 provider 名与这次 deploy 的定位的一段（`deploy_command`）。"""
+    from gherkai_runtime import compose
+
     prefix = target.prefix
     current = read_default_variant(aws.ssm, prefix)
     if current is not None:
         try:
-            names.validate_variant(current)
-        except ValueError as exc:
+            compose.check_worker_default(prefix, current)
+        except compose.WorkerDefaultInvalid as exc:
             reset = deploy_command(target, "push-worker", "<镜像> --engine <e> --variant <名> --set-default", provider=provider)
-            out(f"警告：默认 worker 镜像 variant 指针（SSM {names.ssm_path(prefix, names.WORKER_DEFAULT_KEY)}）读到的值"
-                f"不能用作 variant 名。{exc}\n     部署不改动已有的默认设置，这个值照原样保留。要重设，用 {reset}。")
+            out(f"警告：{exc}\n     部署不改动已有的默认设置，这个值照原样保留。要重设，用 {reset}。")
             return current
         out(f"已保留默认 worker 镜像 variant `{current}`（部署不改动已有的默认设置）")
         return current
@@ -1553,8 +1547,10 @@ def list_workers(*, target, provider: str, cli_version: str | None, engines=None
         out(json.dumps(doc, ensure_ascii=False, indent=2))
         return EXIT_OK
     release = data_versions.backend_release_fact(_backend_release(prefix, aws.ssm))
-    out(f"prefix {prefix}    后端的 worker 协议版本 {backend_protocol}    {release}    "
-        f"默认 variant {_default_variant_text(default, target, provider=provider)}")
+    shown_default, default_note = _default_variant_text(default, target, provider=provider)
+    out(f"prefix {prefix}    后端的 worker 协议版本 {backend_protocol}    {release}    默认 variant {shown_default}")
+    if default_note is not None:
+        out(default_note)
     for engine, info in doc["engines"].items():
         out(f"\n== {engine}（family {info['family']}，ECR repo {info['ecr_repo']}）==")
         variants = info["variants"]
@@ -1623,16 +1619,20 @@ def _variant_row(engine: str, v: Mapping, *, default: str | None, backend_protoc
             labels.targets if labels else "-", labels.session_warmup if labels else "-", _short_arn(v["revision_arn"])]
 
 
-def _default_variant_text(default: str | None, target, *, provider: str) -> str:
-    """list-workers 表头里的默认 variant。读到的值整串经 `names.validate_variant` 核（与提交时解析默认指针同一处校验）：
-    不合法的值带引号原样写出、说明不是合法的 variant 名，表里也没有以 * 标出的行（标出按名字逐字相等）。指针缺失时请人执行的
-    部署命令带前端交来的 provider 名与这条 list-workers 的定位的一段（`deploy_command`）。"""
+def _default_variant_text(default: str | None, target, *, provider: str) -> tuple[str, str | None]:
+    """list-workers 表头里的默认 variant → （表头里的那一段，紧接表头另起一行的说明或 None）。读到的值整串经
+    `compose.check_worker_default` 核（与提交时解析默认指针、doctor 的默认 variant 一行、部署第 3 步同一处校验）：不合法的值在表头里
+    带引号原样写出、标明不是合法的 variant 名，另起的一行是那一处校验给出的事实（参数路径、读到的值与应有的形态、由谁写入），表里也
+    没有以 * 标出的行（标出按名字逐字相等）。指针缺失时请人执行的部署命令带前端交来的 provider 名与这条 list-workers 的定位的一段
+    （`deploy_command`）。"""
+    from gherkai_runtime import compose
+
     if default is None:
-        return f"（未初始化——运行一次 {deploy_command(target, rest='…', provider=provider)}）"
+        return f"（未初始化——运行一次 {deploy_command(target, rest='…', provider=provider)}）", None
     try:
-        names.validate_variant(default)
-    except ValueError:
-        return f"{default!r}（不是合法的 variant 名）"
-    return f"{default}（表中以 * 标出）"
+        compose.check_worker_default(target.prefix, default)
+    except compose.WorkerDefaultInvalid as exc:
+        return f"{default!r}（不是合法的 variant 名）", str(exc)
+    return f"{default}（表中以 * 标出）", None
 
 
