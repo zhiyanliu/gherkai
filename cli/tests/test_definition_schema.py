@@ -7,6 +7,7 @@ core 的 test_run_status.py）；云端只读 META 顶层三个属性。提交�
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -19,9 +20,11 @@ from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import detached
 
+from _exits import AwsRequest, Exit, aws_requests, cli_exit
 from _inline_children import inline_children  # noqa: F401 —— 夹具：本机 submit 启动的后台推进进程在线程里执行
 from test_backend_cloud import _patch_cloud_handles, _write_feature
 from test_main import _fake_schedule_factory, advanced  # noqa: F401 —— advanced 是夹具
+from test_settle_cloud import CLOUD, PAST, R5, _written_in_another_format, cloud  # noqa: F401 —— cloud 是夹具
 
 
 def _seed_local_run(tmp_path: Path, monkeypatch) -> tuple[Path, str]:
@@ -237,28 +240,39 @@ def test_background_advancer_advances_the_definition_it_generated_without_readin
     assert (state.status, state.message, state.ended_at) == (Status.PENDING, None, None)
 
 
-def test_cloud_status_and_explain_peek_meta_header_before_state(monkeypatch, capsys):
-    """云端只读 META 顶层三个属性（投影：记录格式版本、写出版本与期限），记录格式版本与本机不同即退出码 2，说明与本机同一句；之后
-    不再读 STATE。"""
-    reads: list = []
+# 云端查看与等待的六种入口（ADR 0037 决策 7「各入口比什么」表「查看」一行）
+_CLOUD_VIEWS = {"status": [], "status-json": ["--json"], "status-wait": ["--wait"], "status-wait-json": ["--wait", "--json"],
+                "explain": [], "explain-json": ["--json"]}
 
-    class _Table:
-        def get_item(self, **kw):
-            reads.append((kw["Key"]["item_type"], kw.get("ProjectionExpression")))
-            if kw["Key"]["item_type"] == "META":
-                return {"Item": {"run_id": "r1", "item_type": "META", "schema_version": RUN_RECORD_FORMAT_VERSION + 1, "cli_version": "9.9.0"}}
-            raise AssertionError("记录格式版本不同时不该再读运行态")
 
-    record: list = []
-    _patch_cloud_handles(monkeypatch, record)
-    monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _Table())
-    told = [_other_format_sentence("r1", RUN_RECORD_FORMAT_VERSION + 1, "9.9.0")]
-    assert m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1"]) == 2
-    assert capsys.readouterr().err.splitlines()[-1:] == told
-    assert reads == [("META", "#sv, #cv, #dl")]
-    reads.clear()
-    assert m.main(["explain", "r1", "--backend", "cloud", "--region", "us-east-1"]) == 2
-    assert capsys.readouterr().err.splitlines()[-1:] == told and reads == [("META", "#sv, #cv, #dl")]
+@pytest.mark.parametrize("view", list(_CLOUD_VIEWS))
+@pytest.mark.parametrize("version, found", [(3, 3), (1, 1), (None, 0)], ids=["higher", "lower", "missing"])
+def test_cloud_views_of_a_run_in_another_format_say_one_sentence_after_reading_only_the_header(cloud, monkeypatch, capsys, view,
+                                                                                            version, found):
+    """云端（moto）META 顶层与 meta_json 里的记录格式版本同为 3、同为 1 或都删去（读作 0），写出版本 9.9.0：status、status --json、
+    status --wait、status --wait --json、explain、explain --json 都以退出码 2 结束，标准输出为空，标准错误恰是那一句（与本机同式，期望照
+    ADR 手写，本机的发行版本定为 1.5.0）。发出的请求整份比对：开头读一次后端的数据版本，再读一次 META——status 与 explain 只取头里的
+    三项（记录格式版本、写出版本、期限），status --wait 读整个 META；没有对 STATE 与状态分组索引的读，没有对产物桶的请求，不进入等待，
+    记录不变。"""
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
+    cloud.run(R5, PAST)
+    _written_in_another_format(cloud, R5, version)
+    before = {kind: cloud.item(R5, kind) for kind in ("META", "STATE")}
+    monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("别的格式写出的 run 不进入等待"))
+    requests = aws_requests(monkeypatch)
+    cmd = view.split("-")[0]
+
+    assert cli_exit(capsys, [cmd, R5, *CLOUD, *_CLOUD_VIEWS[view]]) == Exit(
+        2, "", f"run {R5} 的记录格式版本是 {found}（由 gherkai 9.9.0 写出），本机 gherkai 1.5.0 读写的是 2，没有读取它的其余记录。"
+               "数据版本相同的两方才能一起使用。\n")
+    meta_read = {"TableName": "gherkai-runs", "Key": {"run_id": R5, "item_type": "META"}, "ConsistentRead": True}
+    if "wait" not in view:
+        meta_read.update(ProjectionExpression="#sv, #cv, #dl",
+                         ExpressionAttributeNames={"#sv": "schema_version", "#cv": "cli_version", "#dl": "deadline_at"})
+    assert list(requests) == [AwsRequest("ssm", "GetParameter", {"Name": "/gherkai-backend/data-versions"}),
+                              AwsRequest("dynamodb", "GetItem", meta_read)]
+    assert {kind: cloud.item(R5, kind) for kind in ("META", "STATE")} == before
+    assert cloud.lam.calls == []
 
 
 def test_schema_gate_runs_before_the_state_file_is_parsed(tmp_path, monkeypatch, capsys):

@@ -35,6 +35,10 @@ from gherkai_deploy_aws.cli import (
     vpc_spec_matches,
 )
 
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Exit, cli_exit  # noqa: E402
+
 VERSION = "1.4.0"
 STORED_ARN = "arn:aws:devicefarm:us-west-2:111122223333:project:stored-0001"     # SSM 里记着的项目
 CREATED_ARN = "arn:aws:devicefarm:us-west-2:111122223333:project:created-0002"   # 找回或建立得到的项目
@@ -171,11 +175,14 @@ def test_vpc_absent_parses_but_every_synthesizing_verb_exits_2(cdk, df, monkeypa
 
 
 def test_vpc_absent_hint_names_the_recorded_tier_for_an_existing_environment(cdk, monkeypatch, capsys):
-    """环境已存在且后端记着上次的取值 → 提示直接报出那个取值（用户最需要的那句），仍以退出码 2 结束、不起 cdk。"""
+    """环境已存在且后端记着上次的取值 → 提示直接报出那个取值（用户最需要的那句），仍以退出码 2 结束、不起 cdk。从命令行的入口进入
+    （`gherkai deploy` 经 CLI 的 main 加载本 provider），整份比对退出码与两个输出流。"""
     _stub_backend(monkeypatch, stack_exists=True, stored="default")
-    assert Provider().deploy(_parse("--prefix", "vfy-", "--region", "us-east-1")) == 2
-    err = capsys.readouterr().err
-    assert "上次部署用的是 `--vpc default`" in err and cdk.calls == []
+    assert cli_exit(capsys, ["deploy", "--prefix", "vfy-", "--region", "us-east-1"]) == Exit(
+        2, "", "缺 --vpc：部署要显式选网络——`--vpc default`（用账户的默认 VPC）/ `--vpc new`（新建一套）/ `--vpc vpc-<id>`（用现有的某个）。"
+               "不给默认值是有意的：漏选会被当成「新建网络」、悄悄换掉在用的那套。这个环境上次部署用的是 `--vpc default`，沿用即可。"
+               "（`--bootstrap` 不需要此项。）\n")
+    assert cdk.calls == []
 
 
 def test_vpc_absent_hint_for_existing_environment_without_record(cdk, monkeypatch, capsys):

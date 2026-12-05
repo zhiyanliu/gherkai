@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { MAX_JOB_NESTING, MAX_NUMBER_LITERAL_CHARS, precheckJob, precheckTarget, Refusal, targetLabel, type TargetEntry } from "../lib/precheck.mjs";
 import { JobSource, WORKER_PROTOCOL_VERSION } from "../lib/job-source.mjs";
 import { WORKER_TARGETS } from "./run-scope.mjs";
+import { midsceneWorkerExit } from "../../testing/worker-exit.mjs";
 
 const DEVICE_TARGETS = [{ device: "desktop", ui_kinds: ["web"] }, { device: "android", ui_kinds: ["web", "app"], max_session_s: 8000 }];
 // 只声明桌面网页的 worker（如 Nova Act，或不带设备目标的旧版本）：拒绝分支的消息形态与具体 worker 无关，用注入的 targets 测。
@@ -283,6 +284,17 @@ test("主入口在建会话之前自检：真子进程喂墙钟预算超过会�
   assert.equal(result.code, 0, result.err.slice(-800));
   assert.deepEqual(onlyStdoutLine(result.out, "android/web"), { type: "scope_done", scopeId: "aw", status: "error",
     errorType: "precheck_failed", message: caseNamed("timeout_over_session_limit").message });
+});
+
+test("主入口的 stdin 为空（接 /dev/null，或只送一个换行）：退出码 0，标准输出恰是一条 scope_done{precheck_failed}、scopeId 为 unknown，标准错误恰是一行诊断，没有别的输出（真子进程，不设 EVENTS_FD）", async () => {
+  const told = "交给这个 worker 的 job 不是 JSON 对象，读不出它的 worker 协议版本，这个 worker 是 2，没有执行这个 job。";
+  for (const stdin of [null, "\n"]) {
+    assert.deepStrictEqual(await midsceneWorkerExit([], { stdin }), {
+      code: 0, signal: null,
+      stdout: `{"type":"scope_done","scopeId":"unknown","status":"error","errorType":"precheck_failed","message":"${told}"}\n`,
+      stderr: `worker: precheck failed — ${told}\n`,
+    }, JSON.stringify(stdin));
+  }
 });
 
 test("主入口从 stdin 的原始字节读起：字面量 2.0 与 2e0、异版本且缺 scope、scope.id 含孤立的代理码元（异版本与同版本各一）、同版本但设备目标没有设备请求、顶层 null、不是 UTF-8 的字节（含读得出 scope.id 的合法 job 里的一个坏字节，不换成替换字符之后放行）、嵌套 33 层、65 个字符的数字，标准输出都恰是一行、读成唯一一条 scope_done{precheck_failed}，scopeId 是能按 UTF-8 编码的非空字符串，说明与夹具逐字相同，退出码 0，不建会话（真子进程）", async () => {

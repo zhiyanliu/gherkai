@@ -24,6 +24,8 @@ from gherkai_core.schedule import Execution
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose
 
+from _exits import Table, cli_exit, parse_output
+
 # 收集期取到的真实现：conftest 的 autouse 替身在用例运行时才装上
 _REAL_QUERY_CAPABILITIES = compose.query_capabilities
 _REAL_CHECK_ENGINE = compose.check_engine
@@ -709,29 +711,48 @@ def _table_rows(out: str) -> dict[str, list[str]]:
     return {cells[0]: cells for cells in found}
 
 
-@pytest.mark.parametrize("nova, mid", [("available", "mismatch"), ("mismatch", "missing")])
+# 没有定位到的引擎的处置指引（ADR 0041 决策三 list-engines 一条）：两条出路——安装的命令，与用环境变量显式指向 worker 的办法，变量名
+# 是这个引擎自己的。照现文手写，期望不取自生产代码
+_NOT_FOUND_HINTS = {
+    "novaact": "引擎 novaact 的 worker 运行时未找到。装法：uv tool install 'gherkai[local]'（worker 与 CLI 同一个 venv，离线可用）；"
+               "或用 env GHERKAI_WORKER_NOVAACT_CMD（+ 可选 GHERKAI_WORKER_NOVAACT_CWD）显式指向自建/仓库内 worker",
+    "midscene": "引擎 midscene 的 worker 运行时未找到。装法：npm i -g @gherkai/worker-midscene（需 Node ≥ 22）；"
+                "或用 env GHERKAI_WORKER_MIDSCENE_CMD（+ 可选 GHERKAI_WORKER_MIDSCENE_CWD）显式指向自建/仓库内 worker",
+}
+
+
+def _listed_engine(tmp_path: Path, engine: str, mode: str) -> dict:
+    """`worker_env` 按 mode 摆好的一个引擎在 list-engines --json 里应得的一项：拉起命令是那个假 worker（显式覆写），协议版本 1 的不可用、
+    写原因，没有定位到的写处置指引。"""
+    if mode == "missing":
+        return {"engine": engine, "available": False, "cmd": None, "cwd": None, "source": None, "hint": _NOT_FOUND_HINTS[engine],
+                "reason": None}
+    cmd = [sys.executable, str(tmp_path / "fake_worker.py"), "ok" if mode == "available" else mode, engine]
+    reason = None if mode == "available" else (
+        f"引擎 {engine} 的 worker（{' '.join(cmd)}）报出的 worker 协议版本是 1，本机 gherkai 1.5.0 是 2")
+    return {"engine": engine, "available": mode == "available", "cmd": cmd, "cwd": None,
+            "source": f"env GHERKAI_WORKER_{engine.upper()}_CMD", "hint": None, "reason": reason}
+
+
+@pytest.mark.parametrize("nova, mid", [("available", "mismatch"), ("mismatch", "missing"), ("missing", "available")])
 def test_list_engines_human_table_shows_each_state_with_its_reason_or_hint(nova, mid, tmp_path, monkeypatch, capsys, worker_env):
-    """人读形态：每个引擎一行三种状态之一；可用的说明列是「-」，不可用的写原因（与 --json 的 reason 同一句），未定位到的写处置指引；
-    退出码 0。按列取格比对：「可用」是「不可用」的子串，按整行包含核不出状态列。"""
+    """人读形态每个引擎恰好一行、三种状态之一：可用的说明列是「-」，不可用的写原因（与 --json 的 reason 同一句），没有定位到的写处置指引
+    （两个引擎各有一格：安装的命令，与用这个引擎自己的环境变量显式指向 worker）；退出码 0，标准错误为空。两种形态都整份比对：人读形态
+    是说明行与解析出的整张表，--json 是整份文档；期望按摆好的状态手写（拉起命令按假 worker 的路径拼出）。"""
     worker_env("novaact", nova)
     worker_env("midscene", mid)
     monkeypatch.chdir(tmp_path)
-    assert m.main(["list-engines", "--json"]) == 0
-    rows = {r["engine"]: r for r in json.loads(capsys.readouterr().out)}
-    assert m.main(["list-engines"]) == 0
-    table = _table_rows(capsys.readouterr().out)
-    assert set(table) == {"novaact", "midscene"}
-    for engine, mode in (("novaact", nova), ("midscene", mid)):
-        status, note = table[engine][1], table[engine][4]
-        if mode == "available":
-            assert (status, note) == ("可用", "-"), engine
-        elif mode == "missing":
-            # 说明格是处置指引（与 --json 的 hint 同一句），两条出路都在：安装的命令，与显式指定 worker 的办法
-            assert (status, note) == ("未定位到", rows[engine]["hint"]), engine
-            assert _install_command(note) == _INSTALL_COMMANDS[engine], engine
-            assert f"或用 env GHERKAI_WORKER_{engine.upper()}_CMD" in note and "显式指向" in note, engine
-        else:
-            assert (status, note) == ("不可用", rows[engine]["reason"]), engine
+    expected = [_listed_engine(tmp_path, "midscene", mid), _listed_engine(tmp_path, "novaact", nova)]
+
+    got = cli_exit(capsys, ["list-engines", "--json"])
+    assert (got.code, json.loads(got.out), got.err) == (0, expected, "")
+
+    rows = [[e["engine"], "可用" if e["available"] else ("未定位到" if e["cmd"] is None else "不可用"),
+             " ".join(e["cmd"]) if e["cmd"] else "-", e["source"] or "-", "-" if e["available"] else (e["reason"] or e["hint"])]
+            for e in expected]
+    got = cli_exit(capsys, ["list-engines"])
+    assert (got.code, parse_output(got.out), got.err) == (
+        0, ["本机各引擎能否使用（找到 worker 之后各问一次能力自述）：", Table(["引擎", "状态", "拉起命令", "来源", "说明"], rows)], "")
 
 
 def _mixed_feature(tmp_path: Path) -> Path:

@@ -12,9 +12,9 @@
     "semantic_hash": ""
   },
   "cli/tests/test_main.py": {
-    "mtime": 1796432070.4191594,
-    "seen": 1796432904.028409,
-    "ast_hash": "011263894a1e1ad9fb0eee1b094cc290",
+    "mtime": 1796443716.9283974,
+    "seen": 1796444423.628685,
+    "ast_hash": "39353a32853461100087ca8fda565e7d",
     "semantic_hash": ""
   },
   "cli/tests/test_render.py": {
@@ -900,9 +900,9 @@
     "semantic_hash": ""
   },
   "engines/midscene/src/worker/run-scope.test.mts": {
-    "mtime": 1796431856.8992336,
-    "seen": 1796432904.0285382,
-    "ast_hash": "a80803f1318bc347c73b7794571149fe",
+    "mtime": 1796443716.9341953,
+    "seen": 1796444423.628809,
+    "ast_hash": "14595bbbd0fe0ce843034bbef42332f1",
     "semantic_hash": ""
   },
   "engines/midscene/src/worker/user-steps.mts": {
@@ -1164,9 +1164,9 @@
     "semantic_hash": ""
   },
   "deploy_aws/tests/test_provider.py": {
-    "mtime": 1796441468.2187254,
-    "seen": 1796442364.3526459,
-    "ast_hash": "31f9c596f724777d461e4e5a7015d705",
+    "mtime": 1796443716.9323797,
+    "seen": 1796444423.628753,
+    "ast_hash": "047569256bc0a4671ef8228c2dc8cd8b",
     "semantic_hash": ""
   },
   "deploy_aws/tests/test_stack.py": {
@@ -1194,9 +1194,9 @@
     "semantic_hash": ""
   },
   "deploy_aws/tests/test_lambda_handlers.py": {
-    "mtime": 1796423887.2345302,
-    "seen": 1796424782.463966,
-    "ast_hash": "cd6595c732561b200eae30c54d5a2d9a",
+    "mtime": 1796443716.9292939,
+    "seen": 1796444423.628751,
+    "ast_hash": "87c639d084df83efa3fc0a820a3be8b7",
     "semantic_hash": ""
   },
   "deploy_aws/gherkai_deploy_aws/container.py": {
@@ -1398,9 +1398,9 @@
     "semantic_hash": ""
   },
   "cli/tests/_doc_rules.py": {
-    "mtime": 1795185655.2385685,
-    "seen": 1795187389.014828,
-    "ast_hash": "a6c5a3f8724296767fcab2e3eb257238",
+    "mtime": 1796443716.927646,
+    "seen": 1796444423.6286561,
+    "ast_hash": "51e90ba28363f1013630eb0018ed0000",
     "semantic_hash": ""
   },
   "cli/tests/test_skill.py": {
@@ -2340,9 +2340,9 @@
     "semantic_hash": ""
   },
   "engines/midscene/src/worker/precheck.test.mts": {
-    "mtime": 1796422640.047269,
-    "seen": 1796423684.4887612,
-    "ast_hash": "38d7b3b8d4f7bf5a3711af8c2017da18",
+    "mtime": 1796443716.9340932,
+    "seen": 1796444423.628808,
+    "ast_hash": "4b38b73c1d1e0f8e9b12edd4247d9cd7",
     "semantic_hash": ""
   },
   "engines/novaact/gherkai_worker_novaact/lib/precheck.py": {
@@ -2370,9 +2370,9 @@
     "semantic_hash": ""
   },
   "cli/tests/test_definition_schema.py": {
-    "mtime": 1796421968.2310824,
-    "seen": 1796423684.4886248,
-    "ast_hash": "6257b1a5046950ff990a03fad54b5a79",
+    "mtime": 1796443716.927944,
+    "seen": 1796444423.6286778,
+    "ast_hash": "36f9d9a0ad15bca6c135e155ec9e74a6",
     "semantic_hash": ""
   },
   "cli/gherkai_cli/device_selection.py": {
@@ -3336,9 +3336,9 @@
     "semantic_hash": ""
   },
   "cli/tests/test_engine_availability.py": {
-    "mtime": 1796435255.5082843,
-    "seen": 1796439647.351094,
-    "ast_hash": "b71d11faf625ea3180890d2adf88758d",
+    "mtime": 1796443716.9280744,
+    "seen": 1796444423.62868,
+    "ast_hash": "633bc277ecf495362071ddebff95ea5c",
     "semantic_hash": ""
   },
   "cli/tests/test_copyable_deploy_commands.py": {
@@ -3375,6 +3375,30 @@
     "mtime": 1796440103.3290935,
     "seen": 1796440893.596232,
     "ast_hash": "317c900abbc672b989945dca6e08ebfd",
+    "semantic_hash": ""
+  },
+  "cli/tests/_exits.py": {
+    "mtime": 1796443716.9277987,
+    "seen": 1796444423.6286578,
+    "ast_hash": "bbdc0639874ee309c3710f8dce1a3f24",
+    "semantic_hash": ""
+  },
+  "cli/tests/test_exits.py": {
+    "mtime": 1796443716.9282596,
+    "seen": 1796444423.628682,
+    "ast_hash": "8d5a00ead36e57fe4902eab217c18515",
+    "semantic_hash": ""
+  },
+  "engines/midscene/src/worker/worker-exit.test.mts": {
+    "mtime": 1796443716.9345343,
+    "seen": 1796444423.628813,
+    "ast_hash": "d8052099b4e35322545c7a2dafda97e7",
+    "semantic_hash": ""
+  },
+  "engines/midscene/testing/worker-exit.mts": {
+    "mtime": 1796443716.93471,
+    "seen": 1796444423.628814,
+    "ast_hash": "24220ce61dc492c4a9703aec546443f6",
     "semantic_hash": ""
   },
   "engines/midscene/package-lock.json": {

@@ -309,9 +309,9 @@ MACHINE_COORDINATE = re.compile(
 # features/ 收的是 steps/ 模板（用户文档让使用方复制它），.feature 不带 code 后缀、不进这一面。
 PY_ROOTS_FOR_COMMENTS = (
     "core", "runtime", "cli", "deploy_aws", "engines/novaact", "engines/midscene/src", "engines/midscene/spikes",
-    "tools", "skills/gherkai-evals", ".github", ".claude/hooks", "features",
+    "engines/midscene/testing", "tools", "skills/gherkai-evals", ".github", ".claude/hooks", "features",
 )
-# 不在上面任何根下、按路径单独收的 code 文件：各引擎包根目录的 Dockerfile（engines/midscene 只有 src/ 与 spikes/ 在根里）。
+# 不在上面任何根下、按路径单独收的 code 文件：各引擎包根目录的 Dockerfile（engines/midscene 只有 src/、spikes/ 与 testing/ 在根里）。
 CODE_COMMENT_GLOBS = ("engines/*/Dockerfile",)
 CODE_SUFFIXES = frozenset({".py", ".mts", ".ts", ".mjs", ".sh", ".yml"})
 CODE_FILENAMES = frozenset({"Dockerfile", "pre-commit"})  # 没有后缀、按文件名认的 code 文件（pre-commit 即 tools/git-hooks 里的 git hook）

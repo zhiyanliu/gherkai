@@ -25,6 +25,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gherkai_deploy_aws
 import exit_observer  # noqa: E402
 import reconciler  # noqa: E402
 
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import LambdaExit, lambda_exit  # noqa: E402
+
 
 # ---------- 退出观察者 _extract（从 STOPPED event detail 拿 run_id/scope_id/exit_code）----------
 
@@ -2808,21 +2812,21 @@ def _corrupt_state(cloud_env, run_id: str = "run-1", **attrs) -> dict:
 
 
 @pytest.mark.parametrize("entry", sorted(set(_GATE_ENTRIES) - {"overdue-timer"}))
-def test_a_run_whose_common_part_is_unreadable_is_left_alone(cloud_env, fake_ecs, monkeypatch, capsys, entry):
-    """运行态的公共部分读不出（ADR 0054 决策九「落实时」第一步）：只记一行日志，不写、不推进、不清扫，不读提交记录；不算这条记录的
-    失败，调用照常返回（被拒方案「运行态读不出时各入口一律清扫」：分不清 run 是否已结束，清扫可能停掉仍在执行的 task）。"""
+def test_a_run_whose_common_part_is_unreadable_is_left_alone(cloud_env, fake_ecs, capsys, entry, _advancer_calls):
+    """运行态的公共部分读不出（ADR 0054 决策九「落实时」第一步；这里 STATE 的 status 是 "unknown-status"）：只记一行日志，不写、不推进、
+    不清扫，不读提交记录；不算这条记录的失败，调用照常返回（被拒方案「运行态读不出时各入口一律清扫」：分不清 run 是否已结束，清扫可能
+    停掉仍在执行的 task）。这一次调用的出口整份比对：返回值、标准输出的每一行（恰一行，点名 run-1，接读端的原文）、标准错误与日志记录
+    都为空；handler 发出的调用整份比对，只有一次读 STATE（没有读 META，没有 ECS 的列举与停止）；STATE 条目不变。"""
     _seed_run(cloud_env["runs"])
     corrupted = _corrupt_state(cloud_env, status="unknown-status")
     fake_ecs.add("arn:task/1")
-    _forbid_advancing(monkeypatch)
-    monkeypatch.setattr(DynamoDBRunStore, "read_head", lambda self, rid: pytest.fail("运行态读不出时不读提交记录"))
 
-    assert _GATE_ENTRIES[entry]()["ok"] is True
-
-    assert fake_ecs.listed == [] and fake_ecs.stopped == []
+    assert lambda_exit(capsys, _GATE_ENTRIES[entry]) == LambdaExit({"ok": True, "runs": ["run-1"]}, [
+        "skip: run run-1 的运行状态记录读不出，不推进、不改写：读取运行状态表 gherkai-runs 里 run run-1 的状态记录时发现run 级状态缺失"
+        "或不是认得的状态值，记录读不出，这次没有改写它。"], [], [])
+    assert [(c.service, c.operation, c.params) for c in _advancer_calls] == [
+        ("dynamodb", "GetItem", {"TableName": "gherkai-runs", "Key": {"run_id": "run-1", "item_type": "STATE"}, "ConsistentRead": True})]
     assert cloud_env["runs"].get_item(Key={"run_id": "run-1", "item_type": "STATE"}, ConsistentRead=True)["Item"] == corrupted
-    [line] = _unreadable_lines(capsys.readouterr().out)
-    assert "run-1" in line
 
 
 def _unreadable_lines(out: str) -> list[str]:

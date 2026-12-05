@@ -23,6 +23,7 @@ from gherkai_cli import submission
 from gherkai_runtime import compose, detached, textui
 
 from _backend_data_versions import stub_backend_data_versions, with_interface
+from _exits import FileOpen, Tree, cli_exit, opened_files, parse_output
 from _inline_children import inline_children  # noqa: F401 —— 夹具：本机 submit 启动的后台推进进程在线程里执行
 from _fake_worker import FAKE_MIN_GRACE_S, FAKE_MODEL_ID  # 假 worker 自报的下限 / 模型 id（autouse 夹具注的那份）
 
@@ -5224,26 +5225,87 @@ def test_recovery_hint_constants_are_the_sentences_written_above():
     assert m._CLAIM_UNREADABLE == _CLAIM_TIME_UNREADABLE
 
 
+# _explain_job 两个 scenario 的 step（index、关键字、原文），照它的定义手写
+_EXPLAIN_JOB_SCENARIOS = (
+    ("features/login.feature:12", "密码错误时不放行", (("Given", '"https://app.example.com/login"'), ("When", "输入用户名「alice」与密码「wrong」"),
+                                                      ("Then", "页面显示「登录成功」"), ("When", "点击「退出」"))),
+    ("features/login.feature:20", "锁定账户提示", (("Given", '"https://app.example.com/login"'), ("Then", "页面提示「账户已锁定」"))),
+)
+
+
+def _unrecorded_scenarios_json() -> list[dict]:
+    """没有任何记录的 _explain_job 在 explain --json 里的 scenarios：每个 step 都没有记录、没有证据引用。"""
+    return [{"scenario_id": sid, "name": name, "status": None, "unfinished": False, "steps": [
+        {"index": i, "keyword": kw, "text": text, "status": None, "votes": None, "error_type": None, "message": None,
+         "shortcircuited": False, "duration_ms": None, "report_refs": [], "record_missing": True, "record_source": None,
+         "evidence": None, "evidence_missing": "no_ref"} for i, (kw, text) in enumerate(steps)]}
+        for sid, name, steps in _EXPLAIN_JOB_SCENARIOS]
+
+
+def _unrecorded_scenario_nodes(level: int) -> list[tuple[int, str]]:
+    """同上在文本形态的树里：每个 scenario 一个节点，其下每个 step 一个节点，都写「无记录」。"""
+    nodes = []
+    for sid, name, steps in _EXPLAIN_JOB_SCENARIOS:
+        nodes.append((level, f"scenario {sid}  {name}  无记录（未执行或未上报）"))
+        nodes += [(level + 1, f"step {i}  {kw} {text}  无记录（未执行或未上报）") for i, (kw, text) in enumerate(steps)]
+    return nodes
+
+
+@pytest.mark.parametrize("events", ["valid", "not-sqlite", "unreadable"])
 @pytest.mark.parametrize("recorded", [1, 3], ids=["lower", "higher"])
-def test_explain_says_what_it_did_not_recover_and_where_to_check_when_the_worker_protocol_differs(tmp_path, capsys, recorded):
-    """本机 run 的运行定义记下比本机（2）小的 1 或大的 3：执行中被结束、没有判定明细的设备 job d 与桌面 job w 的补取提示逐项说明——没有
-    补取的是 step 的记录、证据与会话记录，原因是两边的协议版本；d 之后接到设备控制台核对（设备 job 没有取到会话记录，ADR 0042 决策七
-    「explain 的用法」核对句的规则）。文本形态里到设备控制台核对的提示恰好出现一次（只有 d 一个设备 job）。"""
+def test_explain_says_what_it_did_not_recover_and_where_to_check_when_the_worker_protocol_differs(tmp_path, capsys, recorded,
+                                                                                                events):
+    """本机 run 的运行定义记下比本机（2）小的 1 或大的 3，事件库合法、写成不是 SQLite 的文件或设成不可读：执行中被结束、没有判定明细的
+    设备 job d 与桌面 job w 都不补取（ADR 0042 决策七「explain 的用法」）。explain 与 explain --json 都以退出码 0 结束、标准错误为空，
+    两种形态的标准输出整份比对：d 的补取提示是前半句（step 的记录、证据与会话记录）接协议版本那一句、再接到设备控制台核对的那一句，w 的
+    不接核对句；d 的会话为空、来源与两个计量键为 null，w 没有会话的键；判定与说明照常。每次调用打开的文件整份比对：报告目录、两次
+    run_meta.json（头与整份运行定义）、run_state.json，事件库一次都不打开。"""
     root, run_id = _run_ended_while_running(tmp_path, [_device_explain_job("d"), _explain_job(scope_id="w")],
                                             claimed={"d": _SESSION_ARN, "w": "bs-1"})
     _write_events(root, run_id, "d", [_device_opened(), *_ONE_STEP_DONE, _device_closed(300.5)])
     _write_events(root, run_id, "w", _ONE_STEP_DONE)
     _record_protocol(root, run_id, recorded)
-    rc, out, _err = _explain(capsys, root, run_id, "--json")
-    assert rc == 0
-    by = {sc["scope_id"]: sc for sc in json.loads(out)["scopes"]}
-    for sid in ("d", "w"):
-        hint = by[sid]["aborted_hint"]
-        assert hint.startswith(_NOT_RECOVERED_WITH_SESSIONS), sid  # 没有补取的对象：step 的记录、证据与会话记录
-        assert f"：这个 run 记下的 worker 协议版本是 {recorded}，本机是 2" in hint, sid  # 原因：两边的协议版本
-    assert by["d"]["aborted_hint"].endswith(f"；{_CHECK_ON_THE_DEVICE_CONSOLE}")  # 该去核对的地方：设备控制台
-    rc, out, _err = _explain(capsys, root, run_id)
-    assert rc == 0 and out.count("设备控制台") == 1
+    db = compose.events_db_path(root, run_id)
+    if events == "not-sqlite":
+        db.write_bytes(b"not a database")
+    elif events == "unreadable":
+        db.chmod(0)
+    ended = "执行这个 run 的 gherkai 进程已退出，job 没有结果（已记为已结束）"
+    not_recovered = f"无法从事件流补取本 job 已执行 step 的记录、证据与会话记录：这个 run 记下的 worker 协议版本是 {recorded}，本机是 2"
+    check = "无法据事件流确认这个 job 是否开启过远程访问会话、会话是否已经停止，需要时请在设备控制台核对"
+    opened = [FileOpen(".", "r"), FileOpen(f"{run_id}/run_meta.json", "r"), FileOpen(f"{run_id}/run_meta.json", "r"),
+              FileOpen(f"{run_id}/run_state.json", "r")]
+
+    with opened_files(root) as opens:
+        got = cli_exit(capsys, ["explain", run_id, "--json", "--report-dir", str(root)])
+    assert (got.code, json.loads(got.out), got.err) == (0, {"run_id": run_id, "status": "aborted", "scopes": [
+        {"scope_id": "d", "engine": "midscene", "status": "aborted", "error_type": None, "message": ended, "session_id": _SESSION_ARN,
+         "report_refs": [], "aborted_hint": f"{not_recovered}；{check}", "has_step_records": False, "recovered_steps": 0,
+         "sessions": [], "device_observed_s": None, "device_observed_missing": None, "sessions_source": None,
+         "console_url": _SESSION_CONSOLE, "scenarios": _unrecorded_scenarios_json()},
+        {"scope_id": "w", "engine": "novaact", "status": "aborted", "error_type": None, "message": ended, "session_id": "bs-1",
+         "report_refs": [], "aborted_hint": not_recovered, "has_step_records": False, "recovered_steps": 0,
+         "scenarios": _unrecorded_scenarios_json()}]}, "")
+    assert opens == opened
+
+    with opened_files(root) as opens:
+        got = cli_exit(capsys, ["explain", run_id, "--report-dir", str(root)])
+    assert (got.code, parse_output(got.out), got.err) == (0, [Tree([
+        (0, f"run {run_id}  status=aborted"),
+        (1, f"scope d  engine=midscene  status=aborted  session={_SESSION_ARN}"),
+        (2, f"console_url: {_SESSION_CONSOLE}"),
+        (2, "device_observed_s: null  device_observed_missing: null"),
+        (2, f"判定：aborted  ({ended})"),
+        (2, "诊断细节见 worker 日志"),
+        (2, f"{not_recovered}；{check}"),
+        *_unrecorded_scenario_nodes(2),
+        (1, "scope w  engine=novaact  status=aborted  session=bs-1"),
+        (2, f"判定：aborted  ({ended})"),
+        (2, "诊断细节见 worker 日志"),
+        (2, not_recovered),
+        *_unrecorded_scenario_nodes(2),
+    ])], "")
+    assert opens == opened
 
 
 def test_explain_does_not_recover_the_steps_of_a_job_with_detail_when_the_worker_protocol_differs(tmp_path, capsys):

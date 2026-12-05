@@ -16,6 +16,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { spawn } from "node:child_process";  // 自述入口的 stdout 完整性只能真实运行子进程验（见文件末那条）
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { midsceneWorkerExit, workerEnv } from "../../testing/worker-exit.mjs";
 import { StartBrowserSessionCommand, StopBrowserSessionCommand } from "@aws-sdk/client-bedrock-agentcore";  // 假控制面按命令类型应答
 
 const _events: any[] = [];
@@ -1024,22 +1025,14 @@ test("--capabilities: 一个 JSON 对象即以退出码 0 结束；七键含 tar
 // 行为，注 fake 的单测照不出（留个别名照样绿）。留了别名就等于保留第二个非 job 入口，run 前置每加一个自述项
 // 就多一次 spawn，正是那条被拒方案的坑。stdin 给 /dev/null（stdio ignore）：job 模式读到的空行不是 JSON 对象，
 // 建会话前的自检立刻拒绝、不挂在等 stdin 上。
-test("--list-deterministic 已删、不留别名：落进 job 模式，stdout 只有自检拒绝的那一条 scope_done、没有自述的载荷", async () => {
-  const proc = spawn(process.execPath, [
-    "--import", import.meta.resolve("tsx"), path.join(import.meta.dirname, "..", "bin.mts"), "--list-deterministic",
-  ], { stdio: ["ignore", "pipe", "pipe"] });
-  const out: Buffer[] = []; const err: Buffer[] = [];
-  proc.stdout.on("data", (c) => out.push(c));
-  proc.stderr.on("data", (c) => err.push(c));
-  const code: number = await new Promise((r) => proc.on("close", r));
-  const raw = Buffer.concat(out).toString("utf-8");
-  assert.equal(code, 0, `该 flag 不该被识别（应掉进 job 模式、被自检拒绝），stderr=${Buffer.concat(err).toString("utf-8")}`);
-  // 关键断言是「stdout 没有自述的载荷」：还认这个 flag 的 worker 会在这里吐出清单数组或自述对象；落进 job 模式的只写一条 scope_done。
-  assert.equal(/deterministic_steps|min_grace_s/.test(raw), false, `stdout 不该有自述的载荷：${raw}`);
-  const payloads = raw.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l));
-  assert.deepEqual(payloads.map((p) => [p.type, p.errorType]), [["scope_done", "precheck_failed"]], raw);
-  assert.match(String(payloads[0].message), /不是 JSON 对象/);
-  assert.ok(Buffer.concat(err).length > 0, "该有一行诊断说清为什么退出");
+test("--list-deterministic 已删、不留别名：落进 job 模式，stdin 为空时退出码 0，标准输出恰是自检拒绝的那一条 scope_done（没有自述的载荷），标准错误恰是一行诊断", async () => {
+  // 还认这个 flag 的 worker 会在标准输出上吐出清单数组或自述对象；落进 job 模式的只写这一条 scope_done
+  const told = "交给这个 worker 的 job 不是 JSON 对象，读不出它的 worker 协议版本，这个 worker 是 2，没有执行这个 job。";
+  assert.deepStrictEqual(await midsceneWorkerExit(["--list-deterministic"], { stdin: null }), {
+    code: 0, signal: null,
+    stdout: `{"type":"scope_done","scopeId":"unknown","status":"error","errorType":"precheck_failed","message":"${told}"}\n`,
+    stderr: `worker: precheck failed — ${told}\n`,
+  });
 });
 
 
@@ -2558,24 +2551,34 @@ test("让位·异常出口的释放进行中收到停止信号、异常随后原
   assert.ok(trace.indexOf("exit:0") < trace.indexOf("resolved:0"), trace.join(" "));
 });
 
-test("桌面缺本次运行的编号（RUN_ID）→ 构造期报错、点名该变量，不建会话、不发任何事件", async () => {
-  const { runScope } = await importMod();
-  const { createDesktopSurface } = await import("./surface-desktop.mjs");
-  const saved = process.env.RUN_ID;
-  delete process.env.RUN_ID;
+test("形态完整的桌面 job、不设 RUN_ID：真实入口在建会话之前以 1 退出，标准输出为空（不发事件），标准错误恰是点名缺这个变量与 worker 的两条启动途径的一行；AWS 端点指向不通的端口与指向记下请求的假端点都一样，假端点一个请求也没有收到（真子进程）", async () => {
+  const fixture = path.resolve(import.meta.dirname, "..", "..", "..", "fixtures", "job-lines.json");
+  const job = { ...JSON.parse(fs.readFileSync(fixture, "utf-8")).jobs.desktop, engine: "midscene" };
+  const requests: string[] = [];
+  const server = http.createServer((req, res) => {
+    requests.push(`${req.method} ${req.url} ${String(req.headers["x-amz-target"] ?? "")}`);
+    req.resume();
+    req.on("end", () => { res.writeHead(500, { "Content-Type": "application/json" }); res.end("{}"); });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-no-run-id-"));
   try {
-    const core = fakeAgentCore();
-    const { io, events } = scopeIo(async (deps) => createDesktopSurface({ ...deps, agentOpts: {} }, { client: core.client }));
-    // main 把这个报错原样交给入口、由入口写进标准错误：不引使用者去对齐版本，落在这个报错的整段文字上看（不只看 runIdFromEnv 给的那一句）
-    await assert.rejects(runScope(aJob([{ id: "f:1", steps: [] }]), io), (e: unknown) => {
-      assert.match(String(e), /RUN_ID/);
-      assert.doesNotMatch(String(e), /版本/);
-      return true;
-    });
-    assert.deepEqual(events, []);
-    assert.deepEqual(core.names, []);
+    for (const endpoint of ["http://127.0.0.1:9", `http://127.0.0.1:${port}`]) {
+      const env = workerEnv({
+        HOME: dir, AWS_CONFIG_FILE: path.join(dir, "absent"), AWS_SHARED_CREDENTIALS_FILE: path.join(dir, "absent"),
+        AWS_REGION: "us-east-1", AWS_ACCESS_KEY_ID: "test-access-key", AWS_SECRET_ACCESS_KEY: "test-secret-key", AWS_ENDPOINT_URL: endpoint,
+      });
+      assert.deepStrictEqual(await midsceneWorkerExit([], { stdin: JSON.stringify(job) + "\n", env, cwd: dir }), {
+        code: 1, signal: null, stdout: "",
+        stderr: "worker fatal: Error: 缺少环境变量 RUN_ID（本次运行的编号），无法为浏览器会话或远程访问会话命名。"
+          + "worker 应由 gherkai 命令行工具或云端后端启动，两者都会设置该变量。\n",
+      }, endpoint);
+    }
+    assert.deepStrictEqual(requests, []);
   } finally {
-    if (saved !== undefined) process.env.RUN_ID = saved;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
