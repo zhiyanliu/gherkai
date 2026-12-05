@@ -3924,6 +3924,52 @@ def test_doctor_cloud_devices_lists_open_sessions_with_console_link_and_stop_com
     assert [kw["profile"] for kw in calls["read"]] == [profile]  # 读 SSM 记录同样沿用 doctor 的 profile
 
 
+@pytest.mark.parametrize("zone, created", [
+    pytest.param("Asia/Shanghai", "2026-10-29 16:00:07", id="east8"),
+    pytest.param("UTC", "2026-10-29 08:00:07", id="utc"),
+])
+def test_doctor_cloud_devices_writes_the_session_creation_time_in_the_local_zone(monkeypatch, capsys, request, zone, created):
+    """`backend.devices.sessions` 里每个会话的「创建于 <时刻>」：服务返回的时刻换算到本机时区、写到秒（ADR 0047「渲染面单点」条），
+    不足一秒的部分舍去；不带时区的（无从知道是哪一刻）原样给出、不换算；服务没有返回时不写这一项。本机时区东八区与 UTC 各一组。
+    `--json` 里这一项整份与样例相同，文本形态的表里这一行是同一句说明；两种形态的标准错误都为空、退出码 0。"""
+    import time as _time
+    from datetime import datetime, timezone
+
+    from gherkai_runtime.devicefarm import OpenSession
+
+    monkeypatch.setenv("TZ", zone)
+    _time.tzset()
+    request.addfinalizer(lambda: (monkeypatch.undo(), _time.tzset()))
+    naive = "arn:aws:devicefarm:us-west-2:123456789012:session:proj-1/sess-3/00000"
+    sessions = [OpenSession(arn=_DF_SESSION_QUEUED, name="gherkai-r1-s1", status="PENDING",
+                            created=datetime(2026, 10, 29, 8, 0, 7, 961520, tzinfo=timezone.utc)),
+                OpenSession(arn=_DF_SESSION_RUNNING, name=None, status="RUNNING", created=None),
+                OpenSession(arn=naive, name=None, status="PENDING", created=datetime(2026, 10, 29, 8, 0, 7))]
+    _fake_locator(monkeypatch, available=())
+    _cloud_backend_ok(monkeypatch)
+    _stub_device_farm(monkeypatch, arn=_DF_PROJECT, sessions=sessions)
+    console = "https://us-west-2.console.aws.amazon.com/devicefarm/home?region=us-west-2#/mobile/projects/proj-1/sessions/"
+    stop = "停止命令 aws devicefarm stop-remote-access-session --region us-west-2 --arn "
+    detail = ("3 个远程访问会话未结束（排队中的也计在内）。正在执行的 run 也有会话，停止前请确认没有 run 在使用它；没有 run 使用的会话"
+              "会继续计费并占用设备，最长到 Device Farm 的 150 分钟上限。可在控制台查看，或用各条的停止命令停止（需要 "
+              "devicefarm:StopRemoteAccessSession 权限）："
+              f"{_DF_SESSION_QUEUED}（状态 PENDING，名称 gherkai-r1-s1，创建于 {created}），控制台 {console}sess-1，"
+              f"{stop}{_DF_SESSION_QUEUED}；"
+              f"{_DF_SESSION_RUNNING}（状态 RUNNING），控制台 {console}sess-2，{stop}{_DF_SESSION_RUNNING}；"
+              f"{naive}（状态 PENDING，创建于 2026-10-29T08:00:07），控制台 {console}sess-3，{stop}{naive}")
+    argv = ["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1"]
+    assert m.main([*argv, "--json"]) == 0
+    json_out, json_err = capsys.readouterr()
+    by = {(c["section"], c["name"]): c for c in json.loads(json_out)["checks"]}
+    assert by[("backend", "devices.sessions")] == {"section": "backend", "name": "devices.sessions", "ok": False,
+                                                   "required": False, "skipped": False, "detail": detail}
+    assert m.main(argv) == 0
+    text_out, text_err = capsys.readouterr()
+    [line] = [line for line in text_out.splitlines() if "backend.devices.sessions" in line]
+    assert [c.strip() for c in line.strip("│").split("│")] == ["-", "backend.devices.sessions", detail]
+    assert (json_err, text_err) == ("", "")
+
+
 @pytest.mark.parametrize("value", [_DF_PROJECT + "\n", f" {_DF_PROJECT} ", "   "])
 def test_doctor_cloud_devices_project_value_that_is_not_a_valid_arn_fails_the_row(monkeypatch, capsys, value):
     """项目参数读到的原值整串核（`compose.check_device_farm_project`，与提交侧、部署命令同一个校验）：带首尾空白或只含空白的值让
@@ -8172,6 +8218,46 @@ def test_list_runs_local_text_table_gives_an_out_of_range_time_as_is(tmp_path, m
     out = capsys.readouterr().out
     assert _table_row(out, "20261110T090000Z-f00001")[2:4] == [edge, "2026-11-10 16:05:00"]
     assert _table_row(out, "20261110T080000Z-f00002")[2] == "2026-11-10 16:00:00"
+
+
+@pytest.mark.parametrize("zone, started, ended, naive_started, until", [
+    pytest.param("Asia/Shanghai", "2026-11-10 16:00:00", "2026-11-10 16:05:09", "2026-11-10 15:00:00", "2026-01-01 09:00:00",
+                 id="east8"),
+    pytest.param("UTC", "2026-11-10 08:00:00", "2026-11-10 08:05:09", "2026-11-10 07:00:00", "2026-01-01 01:00:00", id="utc"),
+])
+def test_list_runs_writes_its_times_in_the_local_zone(tmp_path, monkeypatch, capsys, request, zone, started, ended,
+                                                      naive_started, until):
+    """list-runs 的「开始」「结束」「允许运行至」三列（ADR 0041 决策七「人读形态」，写法见 ADR 0047「渲染面单点」条）：运行态里的时刻与
+    提交记录里的期限换算到本机时区、写到秒，不足一秒的部分舍去；运行态里不带时区的时刻按 UTC 读。本机时区东八区与 UTC 各一组。整份
+    标准输出逐行比（表格比各格），标准错误为空、退出码 0；`--json` 保留记录里的原值。"""
+    import time as _time
+    from datetime import datetime, timezone
+
+    monkeypatch.setattr(m, "_installed_version", lambda: _LR_CLI)
+    monkeypatch.setenv("TZ", zone)
+    _time.tzset()
+    request.addfinalizer(lambda: (monkeypatch.undo(), _time.tzset()))
+    root = tmp_path / "reports"
+    passed, running = "20261110T080000Z-a00001", "20261110T070000Z-b00001"
+    _seed_run(root, passed, Status.PASSED, [Status.PASSED], started_at="2026-11-10T08:00:00Z",
+              ended_at="2026-11-10T16:05:09.750000+08:00")
+    _seed_run(root, running, Status.RUNNING, [Status.RUNNING], started_at="2026-11-10T07:00:00")
+    monkeypatch.setattr(m.compose, "now", lambda: datetime(2026, 11, 10, 12, tzinfo=timezone.utc))
+    assert m.main(["list-runs", "--report-dir", str(root)]) == 0
+    cap = capsys.readouterr()
+    shown = [[c.strip() for c in line.strip("│").split("│")] if line.startswith("│") else line
+             for line in cap.out.splitlines() if not line.startswith(("╭", "├", "╰"))]
+    assert shown == [
+        ["run_id", "状态", "开始（本地）", "结束（本地）", "已运行", "允许运行至（本地）", "job", "版本", "提示"],
+        [passed, "passed", started, ended, "5m09s", until, "1", "1.5.0", ""],
+        [running, "running", naive_started, "-", "5h00m（超过期限 313d11h）", until, "1", "1.5.0",
+         "已超过允许运行的时间（可用 settle-runs 或 status --wait 记为已结束）"],
+    ]
+    assert cap.err == ""
+    listed = {r["run_id"]: (r["started_at"], r.get("ended_at"), r["deadline_at"])
+              for r in _list_runs_json(capsys, "--report-dir", str(root))["runs"]}
+    assert listed == {passed: ("2026-11-10T08:00:00Z", "2026-11-10T16:05:09.750000+08:00", "2026-01-01T01:00:00+00:00"),
+                      running: ("2026-11-10T07:00:00", None, "2026-01-01T01:00:00+00:00")}
 
 
 def test_list_runs_local_empty_hints_name_the_directory_and_tell_missing_from_empty(tmp_path, monkeypatch, capsys):

@@ -39,7 +39,7 @@ variant 不会把运行中的 run 换掉镜像。
 from __future__ import annotations
 
 import base64
-from gherkai_runtime.textui import render_table  # 表格渲染单点（ADR 0047）
+from gherkai_runtime.textui import local_time_text, render_table  # 表格与人读时刻的渲染单点（ADR 0047）
 import json
 import re
 import sys
@@ -1552,12 +1552,20 @@ def list_workers(*, target, cli_version: str | None, engines=None,
         # 待清理条目分已退休与孤儿两类、字段不同，不构成同结构的清单，按 ADR 0047 保持逐行输出、不手工对齐列。
         for item in info["pending_cleanup"]:
             if item["reason"] == "retired":
-                out(f"  待清理 {_short_arn(item['revision_arn'])}  已退休 {item['retired_at']}"
+                out(f"  待清理 {_short_arn(item['revision_arn'])}  已退休 {_pending_time_text(item['retired_at'])}"
                     f"（variant {item['variant']}）")
             else:
+                registered = item["registered_at"]
                 out(f"  待清理 {_short_arn(item['revision_arn'])}  孤儿：没有任何对应关系记录引用"
-                    f"（variant {item['variant']}，注册于 {item['registered_at'] or '?'}）")
+                    f"（variant {item['variant']}，注册于 {'?' if registered is None else _pending_time_text(registered)}）")
     return EXIT_OK
+
+
+def _pending_time_text(recorded: str) -> str:
+    """待清理一行里的时刻（`--json` 那一项里的 ISO 串）：读得出带时区的时刻时换算到本机时区（`textui.local_time_text`，人读输出里的
+    时刻都是这一种写法），读不成时原样给出。读法与清理 pass 读 `gherkai:retired-at` 同一处（`_parse_ts`）。"""
+    instant = _parse_ts(recorded)
+    return (local_time_text(instant) if instant is not None else None) or recorded
 
 
 def _pending_cleanup(aws: Aws, *, family: str, mapped: set) -> list[dict]:
@@ -1585,7 +1593,7 @@ def _pending_cleanup(aws: Aws, *, family: str, mapped: set) -> list[dict]:
 
 # list-workers 人读表的列（ADR 0038「命令族」节 list-workers 条）。默认 variant 在 variant 列以 ` *` 标出（表头写明）；ECR 里的 tag 就是
 # variant 名，不另列。
-_VARIANT_COLUMNS = ("variant", "digest", "推送时间（UTC）", "worker 协议版本", "支持的测试目标", "会话预热", "revision")
+_VARIANT_COLUMNS = ("variant", "digest", "推送时间（本地）", "worker 协议版本", "支持的测试目标", "会话预热", "revision")
 
 
 def _variant_row(engine: str, v: Mapping, *, default: str | None, backend_protocol: int) -> list[str]:

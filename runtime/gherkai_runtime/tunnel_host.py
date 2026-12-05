@@ -29,6 +29,7 @@ from gherkai_core.serialize import instant_from_iso
 
 from gherkai_runtime import compose, handoff
 from gherkai_runtime import tunnel as _tunnel
+from gherkai_runtime.textui import local_time_text
 
 if TYPE_CHECKING:
     from gherkai_core.model import RunStateRead
@@ -280,7 +281,8 @@ def hold_tunnel_for_cloud_run(inp: handoff.WatchInput, *, report_fd: int, input_
             return 0
         run_id = _run_id_from_line(line)
         redirect_output(_open_watch_log(run_id))
-        note(f"隧道已建立，等待 run {run_id} 结束（最晚到 {inp.closes_at} 关闭）")
+        closes_text = local_time_text(closes_at) or inp.closes_at  # 日志里的到点时刻与别的人读输出同一种写法（本机时区）
+        note(f"隧道已建立，等待 run {run_id} 结束（最晚到 {closes_text} 关闭）")
         end = watch_cloud_run(
             run_id, runs_table=inp.runs_table, region=inp.region, profile=inp.profile, closes_at=closes_at,
             on_note=note, clock=read_clock, sleep=sleep, poll_interval_s=poll_interval_s, open_store=open_store)
@@ -289,7 +291,7 @@ def hold_tunnel_for_cloud_run(inp: handoff.WatchInput, *, report_fd: int, input_
             info.close()
     # 只有轮询正常结束才走到这里：上面的各个 return 与异常都不经过
     if end.reason == "past_closes_at":
-        note(f"已到 {inp.closes_at}，隧道已关闭（run {run_id}）")
+        note(f"已到 {closes_text}，隧道已关闭（run {run_id}）")
     else:
         note(f"run {run_id} 已结束（{Status(end.status).value}），隧道已关闭")
     return 0

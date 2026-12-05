@@ -5,7 +5,9 @@
   在格内折行；标准输出不是终端（管道、日志、CI）时整张表不折行，每行保持一行。树在任何情况下都不折行。
 - 颜色只作语义标记，映射沿用 ADR 0031 的视觉映射并翻译到终端基础 16 色：通过绿、失败红、出错紫红、中止亮红、跳过淡显、
   运行中青、待执行蓝；符号与文字仍是信息的主载体。标准输出不是终端、或 `NO_COLOR` 为非空值、或 `TERM=dumb` 时不发任何
-  ANSI 序列；`FORCE_COLOR` 为非空值时反之。机读形态（`--json`）不经过这里。
+  ANSI 序列；`FORCE_COLOR` 为非空值时反之。机读形态（`--json`）不经过这里的表格、树与颜色。
+- 表格与说明里的时刻一律换算到本机时区、同一种写法（`local_time_text`）；`--json` 里的说明（如 doctor 各项的 `detail`）与文本
+  形态是同一句，其中的时刻同样经它，`--json` 的时刻字段保留原值。
 - 已知限制：框线与引导线是东亚宽度歧义字符，把歧义字符设为双宽的终端会错位；老式 Windows 控制台未开 VT 时会显示原始转义码。
 """
 from __future__ import annotations
@@ -14,6 +16,7 @@ import io
 import os
 import shutil
 import sys
+from datetime import datetime
 
 from gherkai_core.termcolor import color_env_override
 from typing import Iterable, Sequence
@@ -25,7 +28,8 @@ from rich.table import Table
 from rich.text import Text
 from rich.tree import Tree
 
-__all__ = ["Text", "TreeNode", "render_table", "render_tree", "status_text", "styled", "plain", "use_color", "output_width"]
+__all__ = ["Text", "TreeNode", "render_table", "render_tree", "status_text", "styled", "plain", "use_color", "output_width",
+           "local_time_text"]
 
 # 判定 / 状态词 → 颜色（ADR 0031 决定二「视觉映射」在终端基础色上的翻译）。未列出的按默认色。
 STATUS_STYLE = {
@@ -74,6 +78,21 @@ def status_text(status: object) -> Text:
     """判定 / 状态词按语义上色；颜色关掉时就是原文。"""
     s = "-" if status is None else str(status)
     return Text(s, style=STATUS_STYLE.get(s, ""))
+
+
+def local_time_text(instant: datetime) -> str | None:
+    """人读输出里的一个时刻（表格的一格、说明里的一段，ADR 0047「渲染面单点」条）：按这个时刻在本机时区里的偏移换算（有夏令时的
+    时区里，冬、夏两个时刻的偏移不同），写成 `YYYY-MM-DD HH:MM:SS`，不足一秒的部分舍去。不带时区（无从知道是哪一刻），或换算之后
+    越出可表示的范围（年份在边界上）时为 None，调用方按读不成处理，原样给出记录里的值。照记录回显的键值行与 `--json` 的时刻字段
+    不经这里；`--json` 里的说明（如 doctor 各项的 `detail`）与文本形态是同一句，其中的时刻经这里。"""
+    if instant.tzinfo is None or instant.utcoffset() is None:
+        return None
+    try:
+        local = instant.astimezone()
+    except (OverflowError, ValueError, OSError):
+        return None
+    # isoformat 的年份恒为四位；strftime 的 %Y 在有的平台上不给一千年以前的年份补零
+    return local.replace(tzinfo=None).isoformat(sep=" ", timespec="seconds")
 
 
 def _as_text(label: object) -> Text:

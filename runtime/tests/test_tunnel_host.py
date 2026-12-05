@@ -30,6 +30,20 @@ WARMUP = gtunnel.warmup_url_for(PUBLIC, TOKEN)
 T0 = datetime(2001, 1, 1, 10, 0, 0, tzinfo=timezone.utc)
 CLOSES_AT = T0 + timedelta(hours=1)
 CLOSES_AT_ISO = instant_to_iso(CLOSES_AT)
+# 日志里到点时刻的写法：换算到本机时区、写到秒（ADR 0047「渲染面单点」条）。东八区与 UTC 各执行一组：只换算到 UTC、或固定加八小时的
+# 写法，总有一组对不上
+CLOSES_AT_SHOWN = [pytest.param("Asia/Shanghai", "2001-01-01 19:00:00", id="east8"),
+                   pytest.param("UTC", "2001-01-01 11:00:00", id="utc")]
+
+
+@pytest.fixture
+def local_zone(request):
+    """本机时区固定为参数给出的时区（`TZ` 加 `time.tzset`，间接参数化），结束时复原。"""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TZ", request.param)
+        time.tzset()
+        yield request.param
+    time.tzset()
 
 
 def _job(scope_id: str, timeout_s: float = 300.0) -> Job:
@@ -584,8 +598,10 @@ def test_hold_stops_waiting_for_the_run_id_after_closes_at(world):
         assert handoff.peer_closed(d.rep_r) is True
 
 
-def test_hold_polls_to_the_terminal_state_then_closes_and_notes(world, monkeypatch, tmp_path):
-    """收到 run 标识之后：先改接输出到这个 run 的日志，再记开头一句；轮询到终态，关闭会话之后才记「隧道已关闭」。全程不启动子进程。"""
+@pytest.mark.parametrize("local_zone, closes", CLOSES_AT_SHOWN, indirect=["local_zone"])
+def test_hold_polls_to_the_terminal_state_then_closes_and_notes(world, monkeypatch, tmp_path, local_zone, closes):
+    """收到 run 标识之后：先改接输出到这个 run 的日志，再记开头一句（到点时刻换算到本机时区）；轮询到终态，关闭会话之后才记「隧道已
+    关闭」。全程不启动子进程。"""
     spawned = []
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: spawned.append(a) or pytest.fail("启动了子进程"))
     monkeypatch.setattr(os, "fork", lambda: spawned.append("fork") or pytest.fail("启动了子进程"))
@@ -601,7 +617,7 @@ def test_hold_polls_to_the_terminal_state_then_closes_and_notes(world, monkeypat
     assert len(world.redirected) == 1 and os.path.samestat(world.redirected[0], os.stat(log))
     assert world.events == [
         "redirect",
-        ("note", f"隧道已建立，等待 run r1 结束（最晚到 {CLOSES_AT_ISO} 关闭）"),
+        ("note", f"隧道已建立，等待 run r1 结束（最晚到 {closes} 关闭）"),
         "close",
         ("note", "run r1 已结束（passed），隧道已关闭"),
     ]
@@ -609,17 +625,21 @@ def test_hold_polls_to_the_terminal_state_then_closes_and_notes(world, monkeypat
     assert spawned == []
 
 
-def test_hold_ends_at_closes_at_while_polling(world):
+@pytest.mark.parametrize("local_zone, closes", CLOSES_AT_SHOWN, indirect=["local_zone"])
+def test_hold_ends_at_closes_at_while_polling(world, local_zone, closes):
+    """轮询中过了到点时刻：关闭会话，记「已到 <到点时刻>，隧道已关闭」，到点时刻换算到本机时区。"""
     world.store = _Store([_state(Status.RUNNING)])
     world.clock.t = CLOSES_AT - timedelta(seconds=0.1)
     with _Daemon(_input(), **world.kw()) as d:
         assert d.channel(d.report()).hand_over("r1")
         outcome = d.wait()
     assert outcome == {"rc": 0}
-    assert world.events[-2:] == ["close", ("note", f"已到 {CLOSES_AT_ISO}，隧道已关闭（run r1）")]
+    assert world.events == ["redirect", ("note", f"隧道已建立，等待 run r1 结束（最晚到 {closes} 关闭）"), "close",
+                            ("note", f"已到 {closes}，隧道已关闭（run r1）")]
 
 
-def test_hold_takes_a_run_id_already_in_the_pipe_when_past_closes_at(world, tmp_path):
+@pytest.mark.parametrize("local_zone, closes", CLOSES_AT_SHOWN, indirect=["local_zone"])
+def test_hold_takes_a_run_id_already_in_the_pipe_when_past_closes_at(world, tmp_path, local_zone, closes):
     """过了到点时刻时 run 标识已经在管道里：照常收下、打开日志、记两句，轮询随即按到点时刻结束（不读 run 的状态）。"""
     clock = _Script(CLOSES_AT + timedelta(seconds=1))
     d = _Daemon(_input(), **world.kw(clock=clock))
@@ -629,7 +649,7 @@ def test_hold_takes_a_run_id_already_in_the_pipe_when_past_closes_at(world, tmp_
         outcome = d.wait()
     assert outcome == {"rc": 0}
     assert os.path.samestat(world.redirected[0], os.stat(tmp_path / "gherkai-tunnel-watch-r1.log"))
-    assert world.notes[-1] == f"已到 {CLOSES_AT_ISO}，隧道已关闭（run r1）"
+    assert world.notes == [f"隧道已建立，等待 run r1 结束（最晚到 {closes} 关闭）", f"已到 {closes}，隧道已关闭（run r1）"]
     assert world.store.reads == 0
 
 

@@ -29,20 +29,22 @@ from test_main import _cloud_backend_ok, _fake_locator, _stub_device_farm, _stub
 
 P = WORKER_PROTOCOL_VERSION
 FIXED = "数据版本相同的两方才能一起使用。"
-# 记录里的推送时刻（带微秒与东八区的偏移）与说明里它的写法：换算到 UTC、到分钟，与 list-workers 的推送时间一列相同
+# 记录里的推送时刻（带微秒与东八区的偏移）与说明里它的写法：换算到本机时区、写到秒，与 list-workers 的推送时间一列相同。东八区与记录里
+# 的偏移相同，写出的就是记录里的 08:09:14；UTC 下是 00:09:14。两个时区各执行一组：只换算到 UTC、照记录里的偏移不换算或固定加八小时的
+# 写法，总有一组对不上
 PUSHED = STUB_VARIANT_PUSHED_AT
 assert PUSHED == "2026-09-08T08:09:14.961520+08:00"
-PUSHED_SHOWN = "2026-09-08 00:09（UTC）"
+PUSHED_SHOWN = {"Asia/Shanghai": "2026-09-08 08:09:14", "UTC": "2026-09-08 00:09:14"}
+ZONES = ["Asia/Shanghai", "UTC"]
 
 
-@pytest.fixture(autouse=True)
-def _local_time_is_east8():
-    """本机时区固定为 UTC+8（`Asia/Shanghai`），与记录里的偏移相同：说明里的时刻若换算到本机时区就是记录里的 08:09，与换算到 UTC 的
-    00:09 不同，在任何执行测试的机器上都看得出是哪一种。"""
+@pytest.fixture
+def local_zone(request):
+    """本机时区固定为参数给出的时区（`TZ` 加 `time.tzset`，间接参数化），结束时复原。"""
     with pytest.MonkeyPatch.context() as mp:
-        mp.setenv("TZ", "Asia/Shanghai")
+        mp.setenv("TZ", request.param)
         time.tzset()
-        yield
+        yield request.param
     time.tzset()
 
 
@@ -116,8 +118,9 @@ def _submit(tmp_path, monkeypatch, capsys, *, records: dict, text: str = DESKTOP
 
 # ---- 镜像的 worker 协议版本与后端不同 ----
 
+@pytest.mark.parametrize("local_zone", ZONES, indirect=True)
 def test_submit_refuses_an_image_whose_protocol_differs_from_the_backend_before_writing_anything(tmp_path, monkeypatch,
-                                                                                                  capsys):
+                                                                                                  capsys, local_zone):
     """记录里的协议版本与命令开头那一次读到的后端值不同：退出码 2，标准输出为空；说明点名变体与引擎、两边的值、另读一次的后端发行版本
     与这个镜像推送的时刻，末尾「没有写下任何记录。」与固定话；没有打印解析到的 variant 与 digest（通过才打印），数据版本参数只读一次。"""
     overrides = dict(novaact={"worker_protocol_version": P + 1})
@@ -126,14 +129,15 @@ def test_submit_refuses_an_image_whose_protocol_differs_from_the_backend_before_
     assert rc == 2 and out == ""
     assert err == ("plan: 1 job(s)  (default_engine=novaact)\n"
                    f"变体 base 在 novaact 上的镜像的 worker 协议版本是 {P + 1}，后端记下的是 {P}"
-                   f"（后端记下的发行版本：1.5.0；这个镜像推送于 {PUSHED_SHOWN}）。没有写下任何记录。{FIXED}\n")
+                   f"（后端记下的发行版本：1.5.0；这个镜像推送于 {PUSHED_SHOWN[local_zone]}）。没有写下任何记录。{FIXED}\n")
     assert FIXED == DATA_VERSIONS_MUST_MATCH
     assert reads == [("data-versions", "stage-", "us-east-1", None), ("version", "stage-", "us-east-1", None)]
     _no_side_effects(calls, record)
 
 
+@pytest.mark.parametrize("local_zone", ZONES, indirect=True)
 def test_submit_compares_the_image_with_the_backend_value_read_at_the_start_not_the_constant(tmp_path, monkeypatch,
-                                                                                               capsys):
+                                                                                               capsys, local_zone):
     """本 CLI 与后端记下的协议版本都是一个与 core 的常量不同的值：镜像记下的是常量时被拒，说明里后端一侧是读到的那个值；镜像记下的是
     读到的值时照常提交。"""
     ours = {**_dv.local_data_versions(), _names.WORKER_PROTOCOL_FIELD: P + 5}
@@ -145,12 +149,14 @@ def test_submit_compares_the_image_with_the_backend_value_read_at_the_start_not_
     assert m.main(_argv(tmp_path)) == 2
     err = capsys.readouterr().err
     assert err.splitlines()[-1] == (f"变体 base 在 novaact 上的镜像的 worker 协议版本是 {P}，后端记下的是 {P + 5}"
-                                    f"（后端记下的发行版本：1.5.0；这个镜像推送于 {PUSHED_SHOWN}）。没有写下任何记录。{FIXED}")
+                                    f"（后端记下的发行版本：1.5.0；这个镜像推送于 {PUSHED_SHOWN[local_zone]}）。没有写下任何记录。"
+                                    f"{FIXED}")
     _no_side_effects(calls, record)
 
 
+@pytest.mark.parametrize("local_zone", ZONES, indirect=True)
 def test_submit_with_two_engines_gives_one_line_per_mismatched_engine_and_the_fixed_phrase_once(tmp_path, monkeypatch,
-                                                                                                  capsys):
+                                                                                                  capsys, local_zone):
     """两个用到的引擎的镜像都与后端不同：每个引擎一行（按引擎名排序），「没有写下任何记录。」与固定话只在最后一行末尾出现一次；不在第一个
     被拒的引擎处停下。没有记下推送时刻的记录照实说。"""
     overrides = dict(novaact={"worker_protocol_version": P + 1},
@@ -161,28 +167,37 @@ def test_submit_with_two_engines_gives_one_line_per_mismatched_engine_and_the_fi
                    f"变体 base 在 midscene 上的镜像的 worker 协议版本是 {P + 2}，后端记下的是 {P}"
                    "（后端记下的发行版本：1.5.0；没有记下这个镜像的推送时刻）。\n"
                    f"变体 base 在 novaact 上的镜像的 worker 协议版本是 {P + 1}，后端记下的是 {P}"
-                   f"（后端记下的发行版本：1.5.0；这个镜像推送于 {PUSHED_SHOWN}）。没有写下任何记录。{FIXED}\n")
+                   f"（后端记下的发行版本：1.5.0；这个镜像推送于 {PUSHED_SHOWN[local_zone]}）。没有写下任何记录。{FIXED}\n")
     _no_side_effects(calls, record)
 
 
-# 记录里的推送时刻与说明里那一段：没有记下（null、空串、只含空白）照实说；不是带时区的时刻的串原样引出，不换算、不标 UTC，其中的换行与
-# 控制字符写成转义，说明仍是一行。与 list-workers 的推送时间一列同一条规则（deploy_aws 的 test_workers 核那一侧）
+# 记录里的推送时刻与说明里那一段（东八区下，UTC 下）：带时区的时刻换算到本机时区、写到秒；没有记下（null、空串、只含空白）照实说；
+# 不是带时区的时刻、或换算之后越出可表示范围的串原样引出，不换算，其中的换行与控制字符写成转义，说明仍是一行。与 list-workers 的推送
+# 时间一列同一条规则（deploy_aws 的 test_workers 核那一侧）
+_EDGE = "9999-12-31T23:59:59+00:00"   # 换算到东八区之后越出可表示的范围，在 UTC 下换算得出
 PUSH_TIME_CLAUSES = [
-    pytest.param(None, "没有记下这个镜像的推送时刻", id="null"),
-    pytest.param("", "没有记下这个镜像的推送时刻", id="empty"),
-    pytest.param("   ", "没有记下这个镜像的推送时刻", id="blank"),
-    pytest.param("\t\u3000", "没有记下这个镜像的推送时刻", id="blank_tab_and_ideographic_space"),
-    pytest.param("2026-09-29T07:09:14", "记下的这个镜像的推送时刻是「2026-09-29T07:09:14」", id="naive"),
-    pytest.param("昨天", "记下的这个镜像的推送时刻是「昨天」", id="not_an_instant"),
-    pytest.param("a\nb\x1b[2J", "记下的这个镜像的推送时刻是「a\\nb\\x1b[2J」", id="control_characters"),
+    pytest.param("2026-09-29T07:09:59.999999+00:00", "这个镜像推送于 2026-09-29 15:09:59", "这个镜像推送于 2026-09-29 07:09:59",
+                 id="instant"),
+    pytest.param(_EDGE, f"记下的这个镜像的推送时刻是「{_EDGE}」", "这个镜像推送于 9999-12-31 23:59:59", id="out_of_range_in_east8"),
+    pytest.param(None, "没有记下这个镜像的推送时刻", "没有记下这个镜像的推送时刻", id="null"),
+    pytest.param("", "没有记下这个镜像的推送时刻", "没有记下这个镜像的推送时刻", id="empty"),
+    pytest.param("   ", "没有记下这个镜像的推送时刻", "没有记下这个镜像的推送时刻", id="blank"),
+    pytest.param("\t\u3000", "没有记下这个镜像的推送时刻", "没有记下这个镜像的推送时刻", id="blank_tab_and_ideographic_space"),
+    pytest.param("2026-09-29T07:09:14", "记下的这个镜像的推送时刻是「2026-09-29T07:09:14」",
+                 "记下的这个镜像的推送时刻是「2026-09-29T07:09:14」", id="naive"),
+    pytest.param("昨天", "记下的这个镜像的推送时刻是「昨天」", "记下的这个镜像的推送时刻是「昨天」", id="not_an_instant"),
+    pytest.param("a\nb\x1b[2J", "记下的这个镜像的推送时刻是「a\\nb\\x1b[2J」", "记下的这个镜像的推送时刻是「a\\nb\\x1b[2J」",
+                 id="control_characters"),
 ]
 
 
-@pytest.mark.parametrize("pushed_at, clause", PUSH_TIME_CLAUSES)
-def test_submit_states_a_push_time_that_is_missing_or_not_an_instant_as_recorded(tmp_path, monkeypatch, capsys, pushed_at,
-                                                                                    clause):
-    """镜像的协议版本与后端不同、记录里的推送时刻没有记下或不是带时区的时刻：说明里推送时刻那一段照记录陈述，整份标准错误与样例逐字
-    相同（只陈述事实，没有「（UTC）」，没有多出的行）；标准输出为空。"""
+@pytest.mark.parametrize("local_zone", ZONES, indirect=True)
+@pytest.mark.parametrize("pushed_at, east8, utc", PUSH_TIME_CLAUSES)
+def test_submit_states_the_push_time_in_the_local_zone_or_as_recorded(tmp_path, monkeypatch, capsys, local_zone, pushed_at,
+                                                                        east8, utc):
+    """镜像的协议版本与后端不同：说明里推送时刻那一段按记录陈述（换算到本机时区、没有记下、原样引出三种），整份标准错误与样例逐字
+    相同（只陈述事实，不标时区，没有多出的行）；标准输出为空。"""
+    clause = east8 if local_zone == "Asia/Shanghai" else utc
     overrides = dict(novaact={"worker_protocol_version": P + 1, "pushed_at": pushed_at})
     rc, out, err, record, calls = _submit(tmp_path, monkeypatch, capsys, records=overrides)
     assert rc == 2 and out == ""
@@ -192,7 +207,8 @@ def test_submit_states_a_push_time_that_is_missing_or_not_an_instant_as_recorded
     _no_side_effects(calls, record)
 
 
-def test_submit_reports_only_the_protocol_line_while_any_used_engine_differs(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("local_zone", ZONES, indirect=True)
+def test_submit_reports_only_the_protocol_line_while_any_used_engine_differs(tmp_path, monkeypatch, capsys, local_zone):
     """一个引擎的镜像协议版本不同、另一个引擎的记录里能力对象不合约定：只报协议版本那一行（能力两项以协议版本都相同为前提）；协议版本
     不同的那个引擎的能力对象不解读，即使它也不合约定。"""
     overrides = dict(novaact={"worker_protocol_version": P + 1, "capabilities": {"engine": "novaact"}},
@@ -201,7 +217,7 @@ def test_submit_reports_only_the_protocol_line_while_any_used_engine_differs(tmp
     assert rc == 2 and out == ""
     assert err.splitlines()[1:] == [
         f"变体 base 在 novaact 上的镜像的 worker 协议版本是 {P + 1}，后端记下的是 {P}"
-        f"（后端记下的发行版本：1.5.0；这个镜像推送于 {PUSHED_SHOWN}）。没有写下任何记录。{FIXED}"]
+        f"（后端记下的发行版本：1.5.0；这个镜像推送于 {PUSHED_SHOWN[local_zone]}）。没有写下任何记录。{FIXED}"]
     _no_side_effects(calls, record)
 
 
@@ -355,7 +371,8 @@ def _doctor_records(monkeypatch, **per_engine) -> None:
     monkeypatch.setattr(compose, "resolve_worker_variant", resolve)
 
 
-def test_doctor_marks_an_engine_whose_image_protocol_differs_as_unavailable(monkeypatch, capsys):
+@pytest.mark.parametrize("local_zone", ZONES, indirect=True)
+def test_doctor_marks_an_engine_whose_image_protocol_differs_as_unavailable(monkeypatch, capsys, local_zone):
     """默认变体在一个引擎上的镜像协议版本与后端不同：这一行查过、可选项失败，说明陈述两边的值与推送时刻，不加固定话；另一个引擎可用，
     说明带上镜像的 worker 协议版本；聚合项只计可用的引擎、通过；退出码 0。"""
     _fake_locator(monkeypatch, available=())
@@ -364,17 +381,21 @@ def test_doctor_marks_an_engine_whose_image_protocol_differs_as_unavailable(monk
     _doctor_records(monkeypatch, novaact={"worker_protocol_version": P + 1})
     by, out = _doctor(capsys, 0)
     assert by[("backend", "worker.novaact")] == _row(
-        "worker.novaact", False, f"变体 base 在 novaact 上的镜像的 worker 协议版本是 {P + 1}，后端记下的是 {P}（这个镜像推送于 {PUSHED_SHOWN}）")
+        "worker.novaact", False,
+        f"变体 base 在 novaact 上的镜像的 worker 协议版本是 {P + 1}，后端记下的是 {P}（这个镜像推送于 {PUSHED_SHOWN[local_zone]}）")
     assert by[("backend", "worker.midscene")] == _row(
         "worker.midscene", True, f"variant base → arn:midscene:7（镜像的 worker 协议版本 {P}）")
     assert by[("backend", "worker.any")] == _row("worker.any", True, "至少一个引擎的默认 variant 镜像可用", required=True)
     assert FIXED not in out
 
 
-@pytest.mark.parametrize("pushed_at, clause", PUSH_TIME_CLAUSES)
-def test_doctor_states_a_push_time_that_is_missing_or_not_an_instant_as_recorded(monkeypatch, capsys, pushed_at, clause):
-    """镜像的协议版本与后端不同、记录里的推送时刻没有记下或不是带时区的时刻：`--json` 里这个引擎一行的说明与样例逐字相同；文本形态的
-    表里这一行带着同一段说明，换行与控制字符写成转义、不把这一行折开。两种形态的标准错误都为空：说明只在这一行里。"""
+@pytest.mark.parametrize("local_zone", ZONES, indirect=True)
+@pytest.mark.parametrize("pushed_at, east8, utc", PUSH_TIME_CLAUSES)
+def test_doctor_states_the_push_time_in_the_local_zone_or_as_recorded(monkeypatch, capsys, local_zone, pushed_at, east8, utc):
+    """镜像的协议版本与后端不同：`--json` 里这个引擎一行的说明与样例逐字相同，推送时刻那一段按记录陈述（换算到本机时区、没有记下、
+    原样引出三种）；文本形态的表里这一行带着同一段说明，换行与控制字符写成转义、不把这一行折开。两种形态的标准错误都为空：说明只在
+    这一行里。"""
+    clause = east8 if local_zone == "Asia/Shanghai" else utc
     _fake_locator(monkeypatch, available=())
     _cloud_backend_ok(monkeypatch)
     _stub_stop_timeout(monkeypatch, 10_000)
@@ -392,7 +413,8 @@ def test_doctor_states_a_push_time_that_is_missing_or_not_an_instant_as_recorded
     assert (json_err, text_err) == ("", "")
 
 
-def test_doctor_compares_images_with_the_backend_value_of_the_data_versions_read(monkeypatch, capsys):
+@pytest.mark.parametrize("local_zone", ZONES, indirect=True)
+def test_doctor_compares_images_with_the_backend_value_of_the_data_versions_read(monkeypatch, capsys, local_zone):
     """本 CLI 与后端记下的协议版本都是一个与 core 的常量不同的值：逐引擎行拿的是 `backend.data_versions` 那一次读到的值，数据版本参数只读
     一次；记下这个值的镜像可用，记下常量的不可用。"""
     _fake_locator(monkeypatch, available=())
@@ -406,7 +428,8 @@ def test_doctor_compares_images_with_the_backend_value_of_the_data_versions_read
     by, _ = _doctor(capsys, 0)
     assert by[("backend", "worker.midscene")]["ok"] is True
     assert by[("backend", "worker.novaact")] == _row(
-        "worker.novaact", False, f"变体 base 在 novaact 上的镜像的 worker 协议版本是 {P}，后端记下的是 {P + 5}（这个镜像推送于 {PUSHED_SHOWN}）")
+        "worker.novaact", False,
+        f"变体 base 在 novaact 上的镜像的 worker 协议版本是 {P}，后端记下的是 {P + 5}（这个镜像推送于 {PUSHED_SHOWN[local_zone]}）")
     assert [r[0] for r in reads].count("data-versions") == 1
 
 

@@ -2899,32 +2899,39 @@ def test_fargate_engines_carry_session_warmup_url_in_extra_env_only_when_given(m
 
 
 @pytest.fixture
-def local_time_is_east8():
-    """本机时区固定为 UTC+8（`Asia/Shanghai`）：换算到 UTC 与换算到本机时区的结果在任何执行测试的机器上都不同，断言看得出是哪一种。"""
+def local_zone(request):
+    """本机时区固定为参数给出的时区（`TZ` 加 `time.tzset`，间接参数化），结束时复原。东八区与 UTC 各一组：只换算到 UTC、或固定加八小时
+    的写法，总有一组对不上。"""
     with pytest.MonkeyPatch.context() as mp:
-        mp.setenv("TZ", "Asia/Shanghai")
+        mp.setenv("TZ", request.param)
         time.tzset()
-        yield
+        yield request.param
     time.tzset()
 
 
-@pytest.mark.parametrize("recorded, shown", [
-    ("2026-09-29T07:09:14.961520+00:00", "2026-09-29 07:09"),
-    ("2026-09-08T08:09:14.961520+08:00", "2026-09-08 00:09"),   # 换算到 UTC
-    ("2026-09-29T07:09:59+00:00", "2026-09-29 07:09"),           # 到分钟，不进位
-    (None, "-"), ("", "-"),
-    pytest.param("   ", "-", id="blank"),                                   # 只含空白也是没有记下
-    pytest.param("\t\u3000", "-", id="blank_tab_and_ideographic_space"),  # 制表符、全角空格这类空白同样是没有记下
-    ("2026-09-29T07:09:14", "2026-09-29T07:09:14"),                         # 不带时区：不是推送写的，原样给出
-    ("昨天", "昨天"),
-    pytest.param("a\nb\x1b[2J", "a\\nb\\x1b[2J", id="control_characters"),  # 换行与控制字符写成转义，一格还是一行
-    pytest.param("0001-01-01T00:00:00+01:00", "0001-01-01T00:00:00+01:00",  # 换算到 UTC 之后超出可表示的年份：原样给出、不抛
-                 id="out_of_range_in_utc"),
-])
-def test_pushed_at_label_is_the_utc_minute_of_the_recorded_instant(local_time_is_east8, recorded, shown):
-    """对应关系记录里推送时刻的人读写法（list-workers 的推送时间一列与提交、doctor 说明里的时刻共用）：换算到 UTC、到分钟，不随本机
-    时区变；没有记下给 `-`；不带时区或读不懂的串原样给出、不抛。"""
-    assert compose.pushed_at_label(recorded) == shown
+# （记录里的推送时刻，东八区下的写法，UTC 下的写法）
+_PUSHED_AT_LABELS = [
+    pytest.param("2026-09-29T07:09:14.961520+00:00", "2026-09-29 15:09:14", "2026-09-29 07:09:14", id="utc_offset"),
+    pytest.param("2026-09-08T08:09:14.961520+08:00", "2026-09-08 08:09:14", "2026-09-08 00:09:14", id="east8_offset"),
+    pytest.param("2026-09-29T07:09:59.999999+00:00", "2026-09-29 15:09:59", "2026-09-29 07:09:59", id="to_the_second"),
+    pytest.param(None, "-", "-", id="none"), pytest.param("", "-", "-", id="empty"),
+    pytest.param("   ", "-", "-", id="blank"),                                   # 只含空白也是没有记下
+    pytest.param("\t　", "-", "-", id="blank_tab_and_ideographic_space"),  # 制表符、全角空格这类空白同样是没有记下
+    pytest.param("2026-09-29T07:09:14", "2026-09-29T07:09:14", "2026-09-29T07:09:14", id="naive"),  # 不是推送写的，原样给出
+    pytest.param("昨天", "昨天", "昨天", id="words"),
+    pytest.param("a\nb\x1b[2J", "a\\nb\\x1b[2J", "a\\nb\\x1b[2J", id="control_characters"),  # 换行与控制字符写成转义，一格还是一行
+    # 换算之后越出可表示的年份：原样给出、不抛。前一条只在东八区越界，后一条早于公元 1 年的 UTC 零点、在两个时区都越界
+    pytest.param("9999-12-31T23:59:59+00:00", "9999-12-31T23:59:59+00:00", "9999-12-31 23:59:59", id="out_of_range_in_east8"),
+    pytest.param("0001-01-01T00:00:00+01:00", "0001-01-01T00:00:00+01:00", "0001-01-01T00:00:00+01:00", id="before_year_1"),
+]
+
+
+@pytest.mark.parametrize("local_zone", ["Asia/Shanghai", "UTC"], indirect=True)
+@pytest.mark.parametrize("recorded, east8, utc", _PUSHED_AT_LABELS)
+def test_pushed_at_label_is_the_recorded_instant_in_the_local_zone(local_zone, recorded, east8, utc):
+    """对应关系记录里推送时刻的人读写法（list-workers 的推送时间一列与提交、doctor 说明里的时刻共用）：换算到本机时区、写到秒；没有记下
+    给 `-`；不带时区、读不懂或换算之后越出可表示范围的串原样给出、不抛。"""
+    assert compose.pushed_at_label(recorded) == (east8 if local_zone == "Asia/Shanghai" else utc)
 
 
 @pytest.mark.parametrize("requires, shown", [

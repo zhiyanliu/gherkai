@@ -2152,12 +2152,12 @@ class WorkerVariantRecord:
 
 @dataclass(frozen=True)
 class PushedAt:
-    """对应关系记录里记下的推送时刻在人读输出里的样子（`read_pushed_at` 给出）。`utc` 为真时 `text` 是换算到 UTC、到分钟的时刻，如
-    `2026-09-29 07:09`；为假时 `text` 是记录里的原串，没有换算，其中的控制字符与不显示的格式字符（Unicode 类别 Cc、Cf）写成转义
-    （`_visible`）。"""
+    """对应关系记录里记下的推送时刻在人读输出里的样子（`read_pushed_at` 给出）。`local` 为真时 `text` 是换算到本机时区的时刻
+    （`textui.local_time_text` 的写法，如 `2026-09-29 15:09:14`）；为假时 `text` 是记录里的原串，没有换算，其中的控制字符与不显示的
+    格式字符（Unicode 类别 Cc、Cf）写成转义（`_visible`）。"""
 
     text: str
-    utc: bool
+    local: bool
 
 
 def read_pushed_at(recorded: str | None) -> PushedAt | None:
@@ -2167,18 +2167,20 @@ def read_pushed_at(recorded: str | None) -> PushedAt | None:
     都按这里分成三种，同一条记录在各出口落在同一种（ADR 0037 决策 7「说明的要点」表「提交：镜像的协议版本不同」一行：时刻的写法与
     list-workers 的推送时间一列相同）：
     - 没有记下：记录里没有这个键、为 null 或不是字符串（解析给 None，见 `parse_worker_variant_record`），空串或只含空白；
-    - 带时区的时刻：换算到 UTC、到分钟，不进位，读者拿说明里的时刻在表里对得上是哪一次推送；
-    - 别的串（不带时区、不是时刻，或换算到 UTC 之后超出可表示的年份）：原样给出、不换算，不抛。推送写下的时刻出自带时区的时钟，
+    - 带时区的时刻：换算到本机时区（`textui.local_time_text`，人读输出里的时刻都是这一种写法），同一台机器上的读者拿说明里的时刻
+      在表里对得上是哪一次推送；
+    - 别的串（不带时区、不是时刻，或换算到本机时区之后越出可表示的范围）：原样给出、不换算，不抛。推送写下的时刻出自带时区的时钟，
       这样的串不是推送写的，读的一方只陈述记录里写的是什么。"""
     if recorded is None or not recorded.strip():
         return None
     from gherkai_core.serialize import instant_from_iso
+    from gherkai_runtime.textui import local_time_text
 
     try:
-        instant = instant_from_iso(recorded).astimezone(timezone.utc)
-    except (ValueError, OverflowError):
-        return PushedAt(text=_visible(recorded), utc=False)
-    return PushedAt(text=instant.strftime("%Y-%m-%d %H:%M"), utc=True)
+        text = local_time_text(instant_from_iso(recorded))
+    except ValueError:
+        text = None
+    return PushedAt(text=_visible(recorded), local=False) if text is None else PushedAt(text=text, local=True)
 
 
 def pushed_at_label(recorded: str | None) -> str:

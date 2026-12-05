@@ -101,7 +101,7 @@ def _stub_revision(engine: str) -> str:
     return f"arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-{engine}-worker:7"
 
 
-# `_patch_cloud_handles` 的假对应关系记录里的推送时刻：带微秒与东八区的偏移，说明里它换算到 UTC、到分钟
+# `_patch_cloud_handles` 的假对应关系记录里的推送时刻：带微秒与东八区的偏移，说明里它换算到本机时区、写到秒
 STUB_VARIANT_PUSHED_AT = "2026-09-08T08:09:14.961520+08:00"
 # `_patch_cloud_handles` 的假对应关系记录里的能力对象（`engine` 另按引擎补上）：全部合法的测试目标（设备目标的会话上限与真 worker
 # 算出的相同）与会话预热支持

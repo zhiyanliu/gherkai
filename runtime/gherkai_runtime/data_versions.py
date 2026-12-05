@@ -303,17 +303,17 @@ def push_image_mismatch_message(*, image: str, image_version: int, cli_version: 
 def variant_image_mismatch(resolution, *, backend: int, release: BackendRelease | None = None) -> str:
     """所选变体在一个引擎上的镜像的 worker 协议版本与后端不同时的那一段事实（不含句号）：哪个变体、哪个引擎、镜像与后端两边的值，括号里
     是后端记下的发行版本（给了 `release` 时）与这个镜像推送的时刻。`resolution` 是变体解析给出的 `compose.WorkerResolution`，推送时刻
-    取自同一次读到的对应关系记录：没有记下时照实说；记下的不是带时区的时刻时原样引出、不换算，也不标 UTC。云端提交的说明经
+    取自同一次读到的对应关系记录：带时区的时刻换算到本机时区；没有记下时照实说；记下的不是带时区的时刻时原样引出、不换算。云端提交的说明经
     `submit_image_mismatch_message` 用它；doctor 的逐引擎行照常往下，直接用它、不带发行版本（`backend.data_versions` 一行已列出两边的
     发行版本），也不加固定话（总则 4）。"""
-    # 记下的推送时刻分哪一种只在 `read_pushed_at` 判断，与 list-workers 的推送时间一列同一条规则、同一种写法（UTC、到分钟）
+    # 记下的推送时刻分哪一种只在 `read_pushed_at` 判断，与 list-workers 的推送时间一列同一条规则、同一种写法（本机时区）
     from gherkai_runtime.compose import read_pushed_at
 
     recorded = read_pushed_at(resolution.pushed_at)
     if recorded is None:
         pushed = "没有记下这个镜像的推送时刻"
-    elif recorded.utc:
-        pushed = f"这个镜像推送于 {recorded.text}（UTC）"
+    elif recorded.local:
+        pushed = f"这个镜像推送于 {recorded.text}"
     else:
         pushed = f"记下的这个镜像的推送时刻是「{recorded.text}」"
     clauses = [pushed] if release is None else [_release_clause(release), pushed]

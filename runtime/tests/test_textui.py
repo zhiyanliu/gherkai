@@ -1,6 +1,7 @@
 """人读呈现件（ADR 0047）的单测：对齐、不折断标识、无 ANSI、颜色开关、标记不解析。排版细节只在这里锁，其它测试只断言内容。"""
 import re
 import unicodedata
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -21,12 +22,12 @@ def _shown(line: str) -> int:
 
 
 def test_cjk_headers_and_ascii_cells_align_by_display_width():
-    text = render_table(["variant", "推送时间（UTC）", "revision"],
-                        [["base", "2026-09-29 06:26", "vfy-novaact-worker:27"], ["demo", "2026-09-29 07:09", "vfy-novaact-worker:28"]],
+    text = render_table(["variant", "推送时间", "revision"],
+                        [["base", "2026-09-29 14:26:03", "vfy-novaact-worker:27"], ["demo", "2026-09-29 15:09:14", "vfy-novaact-worker:28"]],
                         width=120)
     lines = text.splitlines()
     assert len({_shown(l) for l in lines}) == 1, lines   # 每行显示宽度相同：中文表头按两格计
-    assert "推送时间（UTC）" in text and "vfy-novaact-worker:28" in text
+    assert "推送时间" in text and "vfy-novaact-worker:28" in text
 
 
 def test_identifier_columns_never_fold_but_wrap_columns_do():
@@ -42,14 +43,14 @@ def test_identifier_columns_stay_whole_when_they_do_not_fit_the_width():
     """标识列加起来比给的宽度还宽时不截断：表按放得下它们的宽度输出（ADR 0047「表格」一条）。照 list-workers 的七列摆：80 列的终端里
     revision、digest、带标记的 variant、带括注的协议版本与表头都整条出现，折行的那一列在格内折成多行、每行至少留得下几个字，
     各行的显示宽度仍然相同（框线不乱）。"""
-    headers = ["variant", "digest", "推送时间（UTC）", "worker 协议版本", "支持的测试目标", "会话预热", "revision"]
+    headers = ["variant", "digest", "推送时间", "worker 协议版本", "支持的测试目标", "会话预热", "revision"]
     targets = "桌面网页、Android 网页（会话上限 148 分钟）、Android 应用（会话上限 148 分钟）"
-    rows = [["base *", "sha256:777777777777", "2026-09-08 12:00", "2", targets, "支持", "gherkai-novaact-worker:13"],
-            ["login", "sha256:666666666666", "2026-09-08 12:00", "2（与后端不同）", "桌面网页", "不支持", "gherkai-novaact-worker:7"]]
+    rows = [["base *", "sha256:777777777777", "2026-09-08 20:00:00", "2", targets, "支持", "gherkai-novaact-worker:13"],
+            ["login", "sha256:666666666666", "2026-09-08 20:00:00", "2（与后端不同）", "桌面网页", "不支持", "gherkai-novaact-worker:7"]]
     text = render_table(headers, rows, wrap=[4], width=80)
     lines = text.splitlines()
-    for whole in ("base *", "sha256:777777777777", "2026-09-08 12:00", "2（与后端不同）", "不支持", "gherkai-novaact-worker:13",
-                  "gherkai-novaact-worker:7", "推送时间（UTC）", "worker 协议版本", "支持的测试目标", "会话预热", "revision"):
+    for whole in ("base *", "sha256:777777777777", "2026-09-08 20:00:00", "2（与后端不同）", "不支持", "gherkai-novaact-worker:13",
+                  "gherkai-novaact-worker:7", "推送时间", "worker 协议版本", "支持的测试目标", "会话预热", "revision"):
         assert any(whole in l for l in lines), whole          # 每个标识与表头都整条在某一行里
     row_of_13 = next(l for l in lines if "gherkai-novaact-worker:13" in l)
     assert "base *" in row_of_13 and "sha256:777777777777" in row_of_13   # 同一行的几个标识仍在同一行
@@ -180,3 +181,44 @@ def test_tree_has_guide_lines_and_keeps_long_lines_unwrapped():
     assert "└── job 'a': passed" in text
     assert "原因: " + "很长的原因" * 60 in text      # 不折行：长行保持一行
     assert "\x1b[" not in text
+
+
+@pytest.fixture
+def local_zone(request):
+    """本机时区固定为参数给出的时区（`TZ` 加 `time.tzset`，间接参数化），结束时复原。"""
+    import time
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TZ", request.param)
+        time.tzset()
+        yield request.param
+    time.tzset()
+
+
+_EAST8 = timezone(timedelta(hours=8))
+# 有夏令时的本机时区，写成 POSIX 的规则串、不依赖系统里的时区数据库：美国太平洋时间，标准时 UTC-8，三月第二个周日到十一月第一个
+# 周日为夏令时 UTC-7
+_PACIFIC = "PST8PDT,M3.2.0,M11.1.0"
+
+
+@pytest.mark.parametrize("local_zone, instant, shown", [
+    pytest.param("Asia/Shanghai", datetime(2026, 9, 29, 7, 9, 14, 961520, tzinfo=timezone.utc), "2026-09-29 15:09:14",
+                 id="east8"),
+    pytest.param("UTC", datetime(2026, 9, 29, 7, 9, 14, 961520, tzinfo=timezone.utc), "2026-09-29 07:09:14", id="utc"),
+    # 换算的是本机时区，不是时刻自带的偏移；不足一秒的部分舍去、不进位
+    pytest.param("UTC", datetime(2026, 9, 29, 15, 9, 59, 999999, tzinfo=_EAST8), "2026-09-29 07:09:59", id="offset_to_utc"),
+    pytest.param("Asia/Shanghai", datetime(2026, 9, 29, 15, 9, 59, tzinfo=_EAST8), "2026-09-29 15:09:59", id="offset_to_east8"),
+    # 偏移取那个时刻在本机时区里的，不取现在的：冬、夏各一个时刻，整个时区只用一个偏移换算时总有一个对不上
+    pytest.param(_PACIFIC, datetime(2026, 1, 15, 12, 0, tzinfo=timezone.utc), "2026-01-15 04:00:00", id="pacific_winter"),
+    pytest.param(_PACIFIC, datetime(2026, 7, 15, 12, 0, tzinfo=timezone.utc), "2026-07-15 05:00:00", id="pacific_summer"),
+    pytest.param("UTC", datetime(1, 1, 1, 1, 0, tzinfo=timezone(timedelta(hours=1))), "0001-01-01 00:00:00",
+                 id="four_digit_year"),
+    # 换算之后越出可表示的范围：读不成，由调用方原样给出；同一时刻在 UTC 下换算得出
+    pytest.param("Asia/Shanghai", datetime(9999, 12, 31, 23, 0, tzinfo=timezone.utc), None, id="out_of_range_in_east8"),
+    pytest.param("UTC", datetime(9999, 12, 31, 23, 0, tzinfo=timezone.utc), "9999-12-31 23:00:00", id="in_range_in_utc"),
+    pytest.param("UTC", datetime(2026, 9, 29, 7, 9, 14), None, id="naive"),   # 不带时区：不知道是哪一刻
+], indirect=["local_zone"])
+def test_local_time_text_is_the_instant_in_the_local_zone_to_the_second(local_zone, instant, shown):
+    """人读输出里的时刻（ADR 0047「渲染面单点」条）：按那个时刻在本机时区里的偏移换算、写成 `YYYY-MM-DD HH:MM:SS`；不带时区或换算
+    之后越出可表示的范围为 None。"""
+    assert textui.local_time_text(instant) == shown

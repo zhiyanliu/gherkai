@@ -22,7 +22,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
-from gherkai_runtime.textui import DIM, render_table, styled
+from gherkai_runtime.textui import DIM, local_time_text, render_table, styled
 from gherkai_core.model import (
     DEFAULT_DESKTOP_JOB_TIMEOUT_S,
     DEFAULT_DEVICE_JOB_TIMEOUT_EXTRA_S,
@@ -1152,8 +1152,8 @@ def _doctor_devices(target, add) -> None:
         facts = [f"状态 {s.status or '未知'}"]
         if s.name:
             facts.append(f"名称 {s.name}")
-        if s.created is not None:
-            facts.append(f"创建于 {s.created.isoformat(timespec='seconds')}")
+        if s.created is not None:  # 服务返回的时刻换算到本机时区；换算不了时原样给出
+            facts.append(f"创建于 {local_time_text(s.created) or s.created.isoformat(timespec='seconds')}")
         url = console_url(s.arn)
         items.append(f"{s.arn}（{'，'.join(facts)}）"
                      + (f"，控制台 {url}" if url else "")

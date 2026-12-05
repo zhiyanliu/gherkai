@@ -339,11 +339,15 @@ class HookedSsm:
         return getattr(self._inner, item)
 
 
+NO_REGISTERED_AT = object()   # HookedEcs 的 `registered_at` 表里给某个 ARN：结果里没有 `registeredAt`（服务没有返回注册时刻）
+
+
 class HookedEcs:
     """ECS client 的钩子壳。
 
     - `registered_at`：给 `DescribeTaskDefinition` 的结果补上 `registeredAt`（moto 不返回这个字段；真实 ECS 返回）。
-      取值是一个时刻，或 `{arn: 时刻}`（不在表里的 ARN 不补）。
+      取值是一个时刻，或 `{arn: 时刻}`（不在表里的 ARN 不补）；表里的值为 `NO_REGISTERED_AT` 时从结果里去掉这个字段，
+      对真实账户执行时同样摆得出服务没有返回注册时刻。
     - `on_describe(kw, n)`：第 n 次 describe（按 ARN 分别计数，从 1 计）之前调用，可改动 moto 里的状态或抛错。
     - `on_register(arn, n)`：第 n 次注册成功之后调用。
     - `after_tag(arn)`：每次 `TagResource` 成功返回之后调用。
@@ -374,7 +378,9 @@ class HookedEcs:
             self.on_describe(kw, self.describes[arn])
         resp = self._inner.describe_task_definition(**kw)
         when = self.registered_at.get(arn) if isinstance(self.registered_at, dict) else self.registered_at
-        if when is not None:
+        if when is NO_REGISTERED_AT:
+            resp["taskDefinition"].pop("registeredAt", None)
+        elif when is not None:
             resp["taskDefinition"]["registeredAt"] = when
         return resp
 
@@ -3607,7 +3613,7 @@ def test_deploy_steps_are_idempotent(aws):
 
 # --------------------------------------------------------------------------- list-workers
 
-VARIANT_COLUMNS = ["variant", "digest", "推送时间（UTC）", "worker 协议版本", "支持的测试目标", "会话预热", "revision"]
+VARIANT_COLUMNS = ["variant", "digest", "推送时间（本地）", "worker 协议版本", "支持的测试目标", "会话预热", "revision"]
 
 
 def _variant_tables(body: str) -> dict[str, tuple[list[str], list[dict[str, str]]]]:
@@ -3642,10 +3648,11 @@ def _short_revision(aws, engine: str, variant: str) -> str:
     return _mapping(aws, engine, variant)["revision_arn"].rpartition("/")[2]
 
 
-def test_list_workers_output_shape(aws):
+def test_list_workers_output_shape(aws, local_time_is_east8):
     """人读形态（ADR 0038「命令族」节 list-workers 条）：表头依次是前缀、后端的 worker 协议版本、后端记下的发行版本与默认指针；每个
     （引擎，variant）恰好一行，列为 variant（默认的以 * 标出）、digest、推送时间、镜像的 worker 协议版本、支持的测试目标、是否支持会话
-    预热、revision，没有 tag 列；读不懂的记录不占一行；没有 variant 的引擎明说，不留空白。"""
+    预热、revision，没有 tag 列；读不懂的记录不占一行；没有 variant 的引擎明说，不留空白。推送时间是推送时的时钟读数换算到本机时区
+    （这里固定为东八区）。"""
     seed_backend(aws)
     _push(aws, FakeContainer(digests=["sha256:" + "6" * 64]), set_default=True)
     caps = capabilities_for("novaact", session_warmup=True, targets=[
@@ -3663,10 +3670,10 @@ def test_list_workers_output_shape(aws):
     columns, rows = tables["novaact"]
     assert columns == VARIANT_COLUMNS
     assert rows == [
-        {"variant": "base", "digest": "sha256:777777777777", "推送时间（UTC）": "2026-09-08 12:00", "worker 协议版本": str(P),
+        {"variant": "base", "digest": "sha256:777777777777", "推送时间（本地）": "2026-09-08 20:00:00", "worker 协议版本": str(P),
          "支持的测试目标": "桌面网页、Android 网页、Android 应用（会话上限 60 分钟）", "会话预热": "支持",
          "revision": _short_revision(aws, "novaact", "base")},
-        {"variant": "login *", "digest": "sha256:666666666666", "推送时间（UTC）": "2026-09-08 12:00", "worker 协议版本": str(P),
+        {"variant": "login *", "digest": "sha256:666666666666", "推送时间（本地）": "2026-09-08 20:00:00", "worker 协议版本": str(P),
          "支持的测试目标": "桌面网页", "会话预热": "不支持", "revision": _short_revision(aws, "novaact", "login")},
     ]
     assert f"== midscene（family {PREFIX}midscene-worker，ECR repo {PREFIX}midscene-worker）==" in body
@@ -3775,50 +3782,135 @@ def test_list_workers_interprets_capabilities_with_keys_it_does_not_know(aws, ca
 _ABSENT = object()   # 给记录的某个键：记录里没有这个键
 
 
-@pytest.fixture
-def local_time_is_east8():
-    """本机时区固定为 UTC+8（`Asia/Shanghai`）：换算到 UTC 与换算到本机时区的结果在任何执行测试的机器上都不同，断言看得出是哪一种。"""
+@contextlib.contextmanager
+def _local_zone(zone: str):
+    """本机时区在这段之内固定为 `zone`（`TZ` 加 `time.tzset`），之后复原。"""
     with pytest.MonkeyPatch.context() as mp:
-        mp.setenv("TZ", "Asia/Shanghai")
+        mp.setenv("TZ", zone)
         time.tzset()
         yield
     time.tzset()
 
 
-def test_list_workers_writes_the_push_time_in_utc_to_the_minute_or_as_recorded(aws, local_time_is_east8):
-    """推送时间一格与云端提交、doctor 说明里的推送时刻同一条规则（ADR 0037 决策 7「说明的要点」表「提交：镜像的协议版本不同」一行）：
-    带时区的时刻换算到 UTC、到分钟、不进位，不随本机时区变；没有记下（没有这个键、null、不是字符串、空串、只含空白）写 `-`；别的串
-    （不带时区、不是时刻）原样给出，其中的换行与控制字符写成转义、不把表打乱。这些记录都照常列出，退出码 0；记录里是字符串的，
-    `--json` 里的 `pushed_at` 仍是那个原串。"""
+@pytest.fixture
+def local_time_is_east8():
+    """本机时区固定为 UTC+8（`Asia/Shanghai`）：换算到 UTC 与换算到本机时区的结果在任何执行测试的机器上都不同，断言看得出是哪一种。"""
+    with _local_zone("Asia/Shanghai"):
+        yield
+
+
+@pytest.fixture
+def local_zone(request):
+    """本机时区固定为参数给出的时区（间接参数化）。东八区与 UTC 各执行一组：只换算到 UTC、或固定加八小时的写法，总有一组对不上；
+    推送时间一格另加一个有夏令时的时区，整个时区只用一个偏移换算的写法在冬、夏两个时刻里总有一个对不上。"""
+    with _local_zone(request.param):
+        yield request.param
+
+
+def _screen(body: str) -> list:
+    """人读输出 → 逐行的内容，整份比对用：表格的一行是它各格的文字（去掉两侧的空格），框线行不计，别的行原样。不比空格数与框线。"""
+    shown: list = []
+    for line in body.splitlines():
+        if line.startswith("│"):
+            shown.append([c.strip() for c in line.strip("│").split("│")])
+        elif not line.startswith(("╭", "├", "╰")):
+            shown.append(line)
+    return shown
+
+
+def _list_workers_entry(aws, monkeypatch, capsys, *argv: str, ecs=None) -> tuple[int, str, str]:
+    """从部署命令的入口执行 `gherkai deploy list-workers --prefix <PREFIX> --region <REGION> <argv>`：参数经 provider 自己的 parser 解析，
+    由它贴上的分派（`Provider.list_workers`）执行，前端交进来的版本是 VERSION。建 AWS 句柄的一步换成 moto 上的这一套（给出 `ecs` 时换成
+    它），其余照常。返回（退出码，标准输出，标准错误）。"""
+    import argparse
+
+    from gherkai_deploy_aws.cli import Provider
+
+    monkeypatch.setattr(workers, "make_aws", lambda **kw: workers.Aws(ssm=aws.ssm, ecs=ecs or aws.ecs, ecr=aws.ecr, ddb=aws.ddb))
+    parser = argparse.ArgumentParser(prog="gherkai deploy", conflict_handler="resolve")
+    Provider().add_arguments(parser)
+    args = parser.parse_args(["list-workers", "--prefix", PREFIX, "--region", REGION, *argv])
+    args.version = VERSION
+    rc = args._deploy_verb(args)
+    cap = capsys.readouterr()
+    return rc, cap.out, cap.err
+
+
+_NO_PUSHED_AT = object()   # 记录里没有 pushed_at 这个键
+def _list_workers_header() -> str:
+    """list-workers 人读输出的第一行：本模块摆出的后端（`seed_backend` 的缺省）没有初始化默认指针。前缀与区域现读本模块的值。"""
+    return (f"prefix {PREFIX}    后端的 worker 协议版本 {P}    后端记下的发行版本：{VERSION}    "
+            f"默认 variant （未初始化——运行一次 gherkai deploy --prefix {PREFIX} --region {REGION} …）")
+
+
+def _no_variant_lines(engine: str) -> list[str]:
+    """list-workers 人读输出里还没有任何 variant 的引擎那一段（前面空一行）的引擎行与提示行。"""
+    return [f"== {engine}（family {PREFIX}{engine}-worker，ECR repo {PREFIX}{engine}-worker）==",
+            f"  （还没有任何 variant——`gherkai deploy --prefix {PREFIX} --region {REGION} …` 会同步基础镜像，或用 "
+            f"`gherkai deploy push-worker --prefix {PREFIX} --region {REGION} <镜像> --engine {engine} --variant <名>` 推一个）"]
+
+
+# 有夏令时的本机时区，写成 POSIX 的规则串、不依赖系统里的时区数据库：美国太平洋时间，标准时 UTC-8，三月第二个周日到十一月第一个
+# 周日为夏令时 UTC-7
+_PACIFIC = "PST8PDT,M3.2.0,M11.1.0"
+
+# list-workers 推送时间一格的各种记录：（记录里的 pushed_at，东八区下那一格，UTC 下那一格，太平洋时间下那一格）
+PUSHED_AT_CELLS = {
+    "absent": (_NO_PUSHED_AT, "-", "-", "-"),
+    "blank": ("   ", "-", "-", "-"),
+    "control": ("a\nb\x1b[2J", "a\\nb\\x1b[2J", "a\\nb\\x1b[2J", "a\\nb\\x1b[2J"),   # 换行与控制字符写成转义，一格还是一行
+    "east8": ("2026-09-08T08:09:14.961520+08:00", "2026-09-08 08:09:14", "2026-09-08 00:09:14", "2026-09-07 17:09:14"),
+    # 换算到本机时区之后越出可表示的范围：东八区下原样给出，UTC 与太平洋时间下照常换算
+    "edge": ("9999-12-31T23:59:59+00:00", "9999-12-31T23:59:59+00:00", "9999-12-31 23:59:59", "9999-12-31 15:59:59"),
+    "empty": ("", "-", "-", "-"),
+    # 不带时区：不是推送写的，原样给出
+    "naive": ("2026-09-29T07:09:14", "2026-09-29T07:09:14", "2026-09-29T07:09:14", "2026-09-29T07:09:14"),
+    "null": (None, "-", "-", "-"),
+    "number": (5, "-", "-", "-"),
+    "other_blank": ("\t　", "-", "-", "-"),   # 制表符、全角空格这类空白同样是没有记下
+    # 冬、夏各一次推送：偏移取那个时刻在本机时区里的，太平洋时间下这两格与 UTC 差的不是同一个偏移
+    "summer": ("2026-07-15T12:00:00+00:00", "2026-07-15 20:00:00", "2026-07-15 12:00:00", "2026-07-15 05:00:00"),
+    # 到秒，不足一秒的部分舍去
+    "utc": ("2026-09-29T07:09:59.999999+00:00", "2026-09-29 15:09:59", "2026-09-29 07:09:59", "2026-09-29 00:09:59"),
+    "winter": ("2026-01-15T12:00:00+00:00", "2026-01-15 20:00:00", "2026-01-15 12:00:00", "2026-01-15 04:00:00"),
+    "words": ("昨天", "昨天", "昨天", "昨天"),
+}
+
+
+@pytest.mark.parametrize("local_zone", [pytest.param("Asia/Shanghai", id="east8"), pytest.param("UTC", id="utc"),
+                                        pytest.param(_PACIFIC, id="pacific")], indirect=True)
+def test_list_workers_writes_the_push_time_in_the_local_zone_or_as_recorded(aws, monkeypatch, capsys, local_zone):
+    """推送时间一格与云端提交、doctor 说明里的推送时刻同一条规则（ADR 0037 决策 7「说明的要点」表「提交：镜像的协议版本不同」一行，
+    写法见 ADR 0047「渲染面单点」条）：带时区的时刻按那个时刻在本机时区里的偏移换算、写到秒；没有记下（没有这个键、null、不是字符串、
+    空串、只含空白）写 `-`；别的串（不带时区、不是时刻、换算之后越出可表示的范围）原样给出，其中的换行与控制字符写成转义、不把表打乱。
+    表头一列写「推送时间（本地）」，与 list-runs 放时刻的表头同一种标法。本机时区东八区、UTC 与有夏令时的太平洋时间各一组。从部署命令的入口执行，整份标准输出逐行比（表格
+    比各格），标准错误为空，退出码 0；`--json` 里每个 variant 的 `pushed_at` 是记录里的原串（不是字符串的记为空串），不换算。"""
     seed_backend(aws)
-    cases = {
-        "east8": ("2026-09-08T08:09:14.961520+08:00", "2026-09-08 00:09"),
-        "utc": ("2026-09-29T07:09:59+00:00", "2026-09-29 07:09"),
-        "absent": (_ABSENT, "-"),
-        "null": (None, "-"),
-        "number": (5, "-"),
-        "empty": ("", "-"),
-        "blank": ("   ", "-"),
-        "other_blank": ("\t\u3000", "-"),   # 制表符、全角空格这类空白同样是没有记下
-        "naive": ("2026-09-29T07:09:14", "2026-09-29T07:09:14"),
-        "words": ("昨天", "昨天"),
-        "control": ("a\nb\x1b[2J", "a\\nb\\x1b[2J"),
-    }
-    for variant, (recorded, _) in cases.items():
+    for variant, (recorded, *_) in PUSHED_AT_CELLS.items():
         rec = {k: v for k, v in _record("novaact").items() if k != "pushed_at"}
-        if recorded is not _ABSENT:
+        if recorded is not _NO_PUSHED_AT:
             rec["pushed_at"] = recorded
         _put_record(aws, "novaact", variant, rec)
-    out, text = _out()
-    assert workers.list_workers(target=_target(), cli_version=VERSION, aws=aws, out=out) == 0, text()
-    rows = _variant_tables(text())["novaact"][1]
-    assert {row["variant"]: row["推送时间（UTC）"] for row in rows} == {v: shown for v, (_, shown) in cases.items()}
-    assert len(rows) == len(cases)
-    out, text = _out()
-    assert workers.list_workers(target=_target(), cli_version=VERSION, aws=aws, out=out, as_json=True) == 0
-    listed = {v["variant"]: v["pushed_at"] for v in json.loads(text())["engines"]["novaact"]["variants"]}
-    assert {v: listed[v] for v, (recorded, _) in cases.items() if isinstance(recorded, str)} == {
-        v: recorded for v, (recorded, _) in cases.items() if isinstance(recorded, str)}
+    rc, out, err = _list_workers_entry(aws, monkeypatch, capsys)
+    assert (rc, err) == (0, ""), out
+    column = {"Asia/Shanghai": 1, "UTC": 2, _PACIFIC: 3}[local_zone]
+    shown = {v: cells[column] for v, cells in PUSHED_AT_CELLS.items()}
+    assert _screen(out) == [
+        _list_workers_header(),
+        "",
+        f"== novaact（family {PREFIX}novaact-worker，ECR repo {PREFIX}novaact-worker）==",
+        ["variant", "digest", "推送时间（本地）", "worker 协议版本", "支持的测试目标", "会话预热", "revision"],
+        *[[v, "sha256:aaaaaaaaaaaa", shown[v], str(P), "桌面网页", "不支持", f"{PREFIX}novaact-worker:7"] for v in sorted(shown)],
+        "",
+        *_no_variant_lines("midscene"),
+    ]
+    rc, out, err = _list_workers_entry(aws, monkeypatch, capsys, "--json")
+    assert (rc, err) == (0, "")
+    listed = {v["variant"]: v["pushed_at"] for v in json.loads(out)["engines"]["novaact"]["variants"]}
+    assert listed == {"absent": "", "blank": "   ", "control": "a\nb\x1b[2J", "east8": "2026-09-08T08:09:14.961520+08:00",
+                      "edge": "9999-12-31T23:59:59+00:00", "empty": "", "naive": "2026-09-29T07:09:14", "null": "",
+                      "number": "", "other_blank": "\t　", "summer": "2026-07-15T12:00:00+00:00",
+                      "utc": "2026-09-29T07:09:59.999999+00:00", "winter": "2026-01-15T12:00:00+00:00", "words": "昨天"}
 
 
 @pytest.mark.parametrize("width", [80, 100, 111])
@@ -4030,7 +4122,7 @@ def test_list_workers_enumerates_ssm_once_for_all_engines(aws):
 def test_list_workers_json_shape(aws, local_time_is_east8):
     """list-workers --json（ADR 0041 决策三、ADR 0038「命令族」节 list-workers 条）：顶层是前缀、后端的 worker 协议版本（命令开头读到的
     那一次）、默认指针与各引擎，不带发行版本；每个 variant 带记录里的协议版本与能力对象的原样（不认识的键、不合命令行工具约定的取值、
-    与后端不同的协议版本都照样带出），推送时刻是记录里的原串（不换算到 UTC），读不懂的记录不列；标准错误为空。"""
+    与后端不同的协议版本都照样带出），推送时刻是记录里的原串（不换算），读不懂的记录不列；标准错误为空。"""
     seed_backend(aws, data_versions={**LOCAL_DV, names.WORKER_PROTOCOL_FIELD: 7})
     # family 名按「前缀 + 引擎 + -worker」在这里写出；前缀、区域与账号现读本模块的值（真实账户装置会改写它们）
     novaact_arn = f"arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{PREFIX}novaact-worker:{{}}".format
@@ -4038,7 +4130,7 @@ def test_list_workers_json_shape(aws, local_time_is_east8):
     caps_a = {"engine": "novaact", "targets": [{"device": "desktop", "ui_kinds": ["web"]}], "future_key": {"nested": [1, 2]}}
     caps_b = {"engine": "novaact", "targets": [{"device": "tv", "ui_kinds": ["web"]}], "session_warmup": "yes"}
     record = {"template_arn": "arn:tpl", "pushed_at": "2026-09-08T12:00:00+00:00", "note": "读方不认识的键"}
-    # a 的推送时刻不是 UTC：--json 原样带出这个串，不换算
+    # a 的推送时刻带东八区的偏移：--json 原样带出这个串，不换算
     _put_record(aws, "novaact", "a", {**record, "pushed_at": "2026-09-29T15:09:59.9+08:00", "revision_arn": novaact_arn(5),
                                       "digest": "sha256:" + "a" * 64, "worker_protocol_version": 7, "capabilities": caps_a})
     _put_record(aws, "novaact", "b", {**record, "revision_arn": novaact_arn(6), "digest": "sha256:" + "b" * 64,
@@ -4068,12 +4160,11 @@ def test_list_workers_json_shape(aws, local_time_is_east8):
                          "variants": [variant("m", midscene_arn, "sha256:" + "d" * 64, 7, {"engine": "midscene", "targets": []})]},
         },
     }
-    # 同一份记录的文本形态：推送时间一格是换算到 UTC、到分钟的时刻（a 是默认 variant，带标记）；本机时区固定为 UTC+8，换算到本机时区
-    # 会是 15:09
+    # 同一份记录的文本形态：推送时间一格是换算到本机时区（固定为东八区）、到秒的时刻（a 是默认 variant，带标记）
     out, text = _out()
     assert workers.list_workers(target=_target(), cli_version=VERSION, aws=aws, out=out) == 0, text()
     rows = {row["variant"]: row for row in _variant_tables(text())["novaact"][1]}
-    assert rows["a *"]["推送时间（UTC）"] == "2026-09-29 07:09"
+    assert rows["a *"]["推送时间（本地）"] == "2026-09-29 15:09:59"
 
 
 def test_list_workers_json_help_names_the_top_level_keys(aws):
@@ -4121,6 +4212,64 @@ def test_list_workers_lists_only_revisions_outside_every_mapping(aws):
     assert f"待清理 {workers._short_arn(mapped)} " not in body
     assert f"待清理 {workers._short_arn(retired)}  已退休 " in body
     assert f"待清理 {workers._short_arn(orphan)}  孤儿：没有任何对应关系记录引用" in body
+
+
+_WEST7 = timezone(timedelta(hours=-7))
+
+
+@pytest.mark.parametrize("local_zone, retired_shown, stray_registered, lost_registered", [
+    pytest.param("Asia/Shanghai", "2026-09-09 02:50:05", "2026-09-08 07:30:15", "2026-09-08 16:02:03", id="east8"),
+    pytest.param("UTC", "2026-09-08 18:50:05", "2026-09-07 23:30:15", "2026-09-08 08:02:03", id="utc"),
+], indirect=["local_zone"])
+def test_list_workers_writes_pending_cleanup_times_in_the_local_zone(aws, monkeypatch, capsys, local_zone, retired_shown,
+                                                                     stray_registered, lost_registered):
+    """待清理一行里的时刻（ADR 0038「命令族」节 list-workers 条；写法见 ADR 0047「渲染面单点」条）：「已退休 <时刻>」的
+    `gherkai:retired-at` 与「注册于 <时刻>」的注册时刻读得出带时区的时刻时换算到本机时区、写到秒；退休时刻读不成带时区的时刻时原样
+    给出；服务没有返回注册时刻时写「注册于 ?」。从部署命令的入口执行，整份标准输出逐行比，标准错误为空，退出码 0；`--json` 的
+    `retired_at` 是 tag 的原值，`registered_at` 是服务返回的时刻的 ISO 写法（没有返回时为 null），都不换算。注册时刻由钩子壳给出或
+    去掉（moto 不返回 `registeredAt`，真实 ECS 返回的是真实的注册时刻）。"""
+    templates = seed_backend(aws)
+    retired = _unmapped_retired(aws, templates, retired_at=datetime(2026, 9, 8, 11, 50, 5, tzinfo=_WEST7), variant="old",
+                                digest="sha256:" + "1" * 64)
+    naive = _register_unmapped(aws, templates, digest="sha256:" + "2" * 64, variant="odd")
+    aws.ecs.tag_resource(resourceArn=naive, tags=[{"key": names.TAG_RETIRED_AT, "value": "2026-09-08T11:50:00"}])
+    stray = _register_unmapped(aws, templates, digest="sha256:" + "3" * 64, variant="stray")
+    lost = _register_unmapped(aws, templates, digest="sha256:" + "4" * 64, variant="lost")
+    bare = _register_unmapped(aws, templates, digest="sha256:" + "5" * 64, variant="bare")
+    ecs = HookedEcs(aws.ecs, registered_at={
+        retired: datetime(2026, 9, 8, 4, 0, tzinfo=timezone.utc), naive: datetime(2026, 9, 8, 4, 10, tzinfo=timezone.utc),
+        stray: datetime(2026, 9, 7, 23, 30, 15, 961520, tzinfo=timezone.utc), lost: datetime(2026, 9, 8, 1, 2, 3, tzinfo=_WEST7),
+        bare: NO_REGISTERED_AT})
+    # 一行里的 revision 是 ARN 里 `task-definition/` 之后的 `<family>:<编号>`；编号由服务分配，取自注册返回的 ARN
+    short = {arn: arn.rpartition("/")[2] for arn in (retired, naive, stray, lost, bare)}
+
+    rc, out, err = _list_workers_entry(aws, monkeypatch, capsys, ecs=ecs)
+    assert (rc, err) == (0, ""), out
+    assert _screen(out) == [
+        _list_workers_header(),
+        "",
+        *_no_variant_lines("novaact"),
+        f"  待清理 {short[retired]}  已退休 {retired_shown}（variant old）",
+        f"  待清理 {short[naive]}  已退休 2026-09-08T11:50:00（variant odd）",
+        f"  待清理 {short[stray]}  孤儿：没有任何对应关系记录引用（variant stray，注册于 {stray_registered}）",
+        f"  待清理 {short[lost]}  孤儿：没有任何对应关系记录引用（variant lost，注册于 {lost_registered}）",
+        f"  待清理 {short[bare]}  孤儿：没有任何对应关系记录引用（variant bare，注册于 ?）",
+        "",
+        *_no_variant_lines("midscene"),
+    ]
+    rc, out, err = _list_workers_entry(aws, monkeypatch, capsys, "--json", ecs=ecs)
+    assert (rc, err) == (0, "")
+    assert json.loads(out)["engines"]["novaact"]["pending_cleanup"] == [
+        {"revision_arn": retired, "reason": "retired", "variant": "old", "retired_at": "2026-09-08T11:50:05-07:00",
+         "registered_at": "2026-09-08T04:00:00+00:00"},
+        {"revision_arn": naive, "reason": "retired", "variant": "odd", "retired_at": "2026-09-08T11:50:00",
+         "registered_at": "2026-09-08T04:10:00+00:00"},
+        {"revision_arn": stray, "reason": "orphan", "variant": "stray", "retired_at": None,
+         "registered_at": "2026-09-07T23:30:15.961520+00:00"},
+        {"revision_arn": lost, "reason": "orphan", "variant": "lost", "retired_at": None,
+         "registered_at": "2026-09-08T01:02:03-07:00"},
+        {"revision_arn": bare, "reason": "orphan", "variant": "bare", "retired_at": None, "registered_at": None},
+    ]
 
 
 def test_list_workers_counts_references_with_the_same_algorithm_as_the_cleanup_pass(aws):

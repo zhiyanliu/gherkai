@@ -135,7 +135,8 @@
   的句柄。只依赖标准库与 core，两端的入口在 cli
 - `textui.py` —— 人读输出的呈现件（ADR 0047）：`render_table` / `render_tree` / `TreeNode` / `status_text` / `styled` / `plain`
   与 re-export 的 `Text`；框线、宽度（终端宽度或不折行的名义宽度）、哪些列可折行、颜色开关（`use_color`：环境变量 `NO_COLOR` /
-  `FORCE_COLOR` / `TERM=dumb` 的判定取自 `gherkai_core.termcolor`、与 worker 日志前缀共用一份，本模块再看标准输出是否为终端）与状态色映射 `STATUS_STYLE` 都由本模块提供；cli 与部署 provider 只经本模块使用 rich
+  `FORCE_COLOR` / `TERM=dumb` 的判定取自 `gherkai_core.termcolor`、与 worker 日志前缀共用一份，本模块再看标准输出是否为终端）与状态色映射 `STATUS_STYLE` 都由本模块提供；cli 与部署 provider 只经本模块使用 rich。
+  人读输出（表格的格、说明的句子）里的时刻都经 `local_time_text` 按那个时刻在本机时区里的偏移换算、写成 `YYYY-MM-DD HH:MM:SS`；记录里的值怎样读成带时区的时刻由调用方定（`list-runs` 把运行态里不带时区的时刻按 UTC 读，别处不带时区的不换算），读不成时原样给出。照记录回显的键值行（`status` 文本形态的 `ended_at=`）与 `--json` 的时刻字段保留原值、不经它；`--json` 里的说明（如 `doctor` 各项的 `detail`）与文本形态是同一句，其中的时刻经它、随本机时区而不同
 
 ## 从 checkout 运行 / 测试
 

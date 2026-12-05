@@ -1071,10 +1071,19 @@ def test_status_wait_with_an_unavailable_lock_and_no_deadline_exits_2_without_wa
     assert _bytes(root, run_id) == before
 
 
+@pytest.mark.parametrize("zone, local", [pytest.param("Asia/Shanghai", "2030-01-01 09:05:00", id="east8"),
+                                         pytest.param("UTC", "2030-01-01 01:05:00", id="utc")])
 def test_status_wait_with_an_unavailable_lock_tells_when_it_will_settle_and_settles_past_the_deadline(
-        tmp_path, capsys, holders, monkeypatch):
-    """锁不可用、期限读得到：说明一次原因与本命令按期限处置的本地时刻；墙钟过了期限加 300 秒的那次轮询按期限处置。"""
+        tmp_path, capsys, holders, monkeypatch, request, zone, local):
+    """锁不可用、期限读得到：说明一次原因与本命令按期限处置的时刻；墙钟过了期限加 300 秒的那次轮询按期限处置。说明里点名的时刻是期限
+    加 300 秒换算到本机时区、写到秒（ADR 0047「渲染面单点」条），本机时区东八区与 UTC 各一组。整份标准错误与标准输出逐行比（表格比
+    各格），退出码 1。"""
     import fcntl
+    import time as _time
+
+    monkeypatch.setenv("TZ", zone)
+    _time.tzset()
+    request.addfinalizer(lambda: (monkeypatch.undo(), _time.tzset()))
 
     real_flock = fcntl.flock
 
@@ -1092,12 +1101,17 @@ def test_status_wait_with_an_unavailable_lock_tells_when_it_will_settle_and_sett
     monkeypatch.setattr(fcntl, "flock", flock)
     _polls(monkeypatch, lambda n: clock.update(now=deadline + timedelta(seconds=300, microseconds=1)) if n == 2 else None)
     rc, out, err = _status(capsys, run_id, "--report-dir", str(root), "--wait")
-    local = (deadline + timedelta(seconds=300)).astimezone().strftime("%Y-%m-%d %H:%M:%S")
     assert rc == 1
-    assert err.splitlines()[:2] == [
+    where = f"{(root / run_id).resolve().as_uri()}/"
+    assert err.splitlines() == [
         f"无法确认执行 run {run_id} 的 gherkai 进程是否还在（在 run 目录上加锁失败：{os.strerror(errno.ENOLCK)}）。到 {local} 仍没有"
         "结束时，本命令把它记为已超过允许运行的时间；可按 Ctrl-C 停止等待。",
-        f"本命令已把 run {run_id} 记为已结束：已超过允许运行的时间。"]
+        f"本命令已把 run {run_id} 记为已结束：已超过允许运行的时间。", "",
+        f"报告: {where}index.html", f"运行元信息: {where}run_meta.json、{where}run_state.json", f"判定明细: {where}jobs"]
+    assert [[c.strip() for c in line.strip("│").split("│")] if line.startswith("│") else line
+            for line in out.splitlines() if not line.startswith(("╭", "├", "╰"))] == [
+        f"run {run_id}: aborted", "message=已超过允许运行的时间（已记为已结束）", ["scope_id", "状态", "session"],
+        ["f.feature:0", "aborted", "-"], ["f.feature:1", "skipped", "-"], "ended_at=2030-01-01T01:05:00.000001+00:00"]
     assert _state(root, run_id).message == "已超过允许运行的时间（已记为已结束）"
 
 
@@ -1207,10 +1221,19 @@ def test_status_wait_interrupted_during_a_settle_whose_report_cannot_be_written_
     assert _state(root, run_id).status is Status.ABORTED and not (root / run_id / "index.html").exists()
 
 
-def test_status_wait_tells_again_when_the_lock_error_code_changes_and_once_per_code(tmp_path, capsys, holders, monkeypatch):
+@pytest.mark.parametrize("zone, local", [pytest.param("Asia/Shanghai", "2030-01-01 09:05:00", id="east8"),
+                                         pytest.param("UTC", "2030-01-01 01:05:00", id="utc")])
+def test_status_wait_tells_again_when_the_lock_error_code_changes_and_once_per_code(tmp_path, capsys, holders, monkeypatch,
+                                                                                    request, zone, local):
     """等待中的说明按结构化的原因与错误码去重：加锁失败的错误码不变时连续多轮只说明一次，错误码变了（ENOLCK 变为 EOPNOTSUPP）再说明
-    一次；期限读得出，墙钟过了期限加 300 秒的那一轮按期限处置。不阻塞的 flock 换成按轮次给出错误码的替身（错误的归类是我们的逻辑）。"""
+    一次；期限读得出，墙钟过了期限加 300 秒的那一轮按期限处置。不阻塞的 flock 换成按轮次给出错误码的替身（错误的归类是我们的逻辑）。
+    说明里点名的时刻是期限加 300 秒换算到本机时区、写到秒（ADR 0047「渲染面单点」条），本机时区东八区与 UTC 各一组。"""
     import fcntl
+    import time as _time
+
+    monkeypatch.setenv("TZ", zone)
+    _time.tzset()
+    request.addfinalizer(lambda: (monkeypatch.undo(), _time.tzset()))
 
     real_flock = fcntl.flock
     tries: list = []
@@ -1231,12 +1254,19 @@ def test_status_wait_tells_again_when_the_lock_error_code_changes_and_once_per_c
     monkeypatch.setattr(fcntl, "flock", flock)
     _polls(monkeypatch, lambda n: clock.update(now=deadline + timedelta(seconds=300, microseconds=1)) if n == 6 else None)
     rc, out, err = _status(capsys, run_id, "--report-dir", str(root), "--wait")
-    local = (deadline + timedelta(seconds=300)).astimezone().strftime("%Y-%m-%d %H:%M:%S")
     tail = f"）。到 {local} 仍没有结束时，本命令把它记为已超过允许运行的时间；可按 Ctrl-C 停止等待。"
     head = f"无法确认执行 run {run_id} 的 gherkai 进程是否还在（在 run 目录上加锁失败："
     assert rc == 1 and len(tries) == 7
-    assert err.splitlines()[:3] == [f"{head}{os.strerror(errno.ENOLCK)}{tail}", f"{head}{os.strerror(errno.EOPNOTSUPP)}{tail}",
-                                    f"本命令已把 run {run_id} 记为已结束：已超过允许运行的时间。"]
+    where = f"{(root / run_id).resolve().as_uri()}/"
+    assert err.splitlines() == [f"{head}{os.strerror(errno.ENOLCK)}{tail}", f"{head}{os.strerror(errno.EOPNOTSUPP)}{tail}",
+                                f"本命令已把 run {run_id} 记为已结束：已超过允许运行的时间。", "",
+                                f"报告: {where}index.html", f"运行元信息: {where}run_meta.json、{where}run_state.json",
+                                f"判定明细: {where}jobs"]
+    # 照记录回显的键值行保留记录里的 ISO 原值，不换算
+    assert [[c.strip() for c in line.strip("│").split("│")] if line.startswith("│") else line
+            for line in out.splitlines() if not line.startswith(("╭", "├", "╰"))] == [
+        f"run {run_id}: aborted", "message=已超过允许运行的时间（已记为已结束）", ["scope_id", "状态", "session"],
+        ["f.feature:0", "aborted", "-"], ["f.feature:1", "skipped", "-"], "ended_at=2030-01-01T01:05:00.000001+00:00"]
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root 不受目录权限限制")

@@ -17,7 +17,8 @@ from gherkai_core.redact import redact_deep
 from gherkai_core.run_deadline import overdue_at, past_overdue
 from gherkai_runtime import settle
 from gherkai_runtime.compose import requires_label  # 测试目标的产品语言名称在 runtime 一处（部署包的 list-workers 也用）
-from gherkai_runtime.textui import DIM, Text, TreeNode, render_table, render_tree, status_text, styled  # rich 只经 textui 进来（ADR 0047 渲染面单点）
+# rich 只经 textui 进来（ADR 0047 渲染面单点）；人读输出里的时刻同样经它给出写法
+from gherkai_runtime.textui import DIM, Text, TreeNode, local_time_text, render_table, render_tree, status_text, styled
 from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION, instant_to_iso, run_state_to_dict, to_dict  # 单一真理源（ADR 0027）：cli --json 与 manifest 共用
 # ReportRef → dict 与 jobs/*.json、run --json 同一份（单一序列化真源，ADR 0027）；explain 的 report_refs 原样搬。
 from gherkai_core.serialize import ref_to_dict
@@ -365,21 +366,14 @@ def _instant(ts: str | None) -> datetime | None:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
-def _local_label(dt: datetime) -> str | None:
-    """带时区的时刻 → 本机时区的 `YYYY-MM-DD HH:MM:SS`；换算后越出可表示范围（年份在边界上）为 None。"""
-    try:
-        return dt.astimezone().strftime("%Y-%m-%d %H:%M:%S")
-    except (OverflowError, ValueError, OSError):
-        return None
-
-
 def _local_time_label(ts: str | None) -> str | None:
-    """ISO 8601 时刻 → 本机时区的 `YYYY-MM-DD HH:MM:SS`（不带时区的按 UTC 读）；解析或换算不了时原样给出，None 仍为 None（表格显示 -），
-    不让一行坏值中断整张表。只用于人读表格：机读输出保留原始的 ISO 时刻；run_id 开头的时间戳是 UTC，与这两列差一个时区偏移。"""
+    """运行态里的 ISO 8601 时刻 → 本机时区的写法（`textui.local_time_text`；不带时区的按 UTC 读）；解析或换算不了时原样给出，None 仍为
+    None（表格显示 -），不让一行坏值中断整张表。只用于人读表格：机读输出保留原始的 ISO 时刻；run_id 开头的时间戳是 UTC，与这两列差一个
+    时区偏移。"""
     if ts is None:
         return None
     dt = _instant(ts)
-    return (_local_label(dt) if dt is not None else None) or ts
+    return (local_time_text(dt) if dt is not None else None) or ts
 
 
 def _span_text(seconds: float) -> str:
@@ -443,7 +437,7 @@ def render_run_list(items: list[RunListing], *, cli_version: str | None, now: da
         jobs = str(sum(counts.values()))
         if set(counts) - {st.status.value}:  # 有 job 的状态与 run 的状态不同才展开，否则只是把状态列再说一遍
             jobs += "（" + " · ".join(f"{k} {n}" for k, n in counts.items()) + "）"
-        until = _local_label(item.deadline_at) if item.deadline_at is not None else None
+        until = local_time_text(item.deadline_at) if item.deadline_at is not None else None
         rows.append([item.run_id, status_text(st.status.value), _local_time_label(st.started_at), _local_time_label(st.ended_at),
                      _elapsed_text(st, item.deadline_at, now), until, jobs, version, "；".join(notes)])
     headers = ["run_id", "状态", "开始（本地）", "结束（本地）", "已运行", "允许运行至（本地）", "job", "版本", "提示"]
@@ -467,8 +461,11 @@ def render_run_list(items: list[RunListing], *, cli_version: str | None, now: da
 
 
 def overdue_label(deadline: datetime) -> str:
-    """期限加 300 秒的时刻（`run_deadline.overdue_at`），换算到本机时区，供等待中的说明点名：到这个时刻仍没有结束就按期限处置。"""
-    return overdue_at(deadline).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    """期限加 300 秒的时刻（`run_deadline.overdue_at`），换算到本机时区（`textui.local_time_text`），供等待中的说明点名：到这个时刻仍没有
+    结束就按期限处置。读进来的期限离可表示范围的两端留有余量（`run_deadline.deadline_from_iso`），换算不会越界；越界时与别处读不成的
+    时刻一样原样给出（记录里的 ISO 写法）。"""
+    at = overdue_at(deadline)
+    return local_time_text(at) or instant_to_iso(at)
 
 
 def _not_yet_overdue() -> str:
