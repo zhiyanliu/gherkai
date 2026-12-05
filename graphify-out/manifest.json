@@ -432,9 +432,9 @@
     "semantic_hash": "01bc939adc6973eaad56c15f4fdbedb6"
   },
   "docs/adr/0024-worker-core-protocol.md": {
-    "mtime": 1796460855.293677,
-    "seen": 1796461744.095806,
-    "ast_hash": "a9bf5462cac22cb79ebefe4115a628a4",
+    "mtime": 1796509278.3191888,
+    "seen": 1796510226.629879,
+    "ast_hash": "37bf232b7de1558d32ba9cfa6013d174",
     "semantic_hash": ""
   },
   "docs/adr/0026-schedule-module.md": {
@@ -516,9 +516,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0037-distribution-and-packaging.md": {
-    "mtime": 1796499646.175376,
-    "seen": 1796500599.4618728,
-    "ast_hash": "9a08b75b6dcf38b88a4b192fe1fb2c6d",
+    "mtime": 1796509278.319542,
+    "seen": 1796510226.629886,
+    "ast_hash": "6e30098fb3f7fc04b82ea8e64a4d3d19",
     "semantic_hash": ""
   },
   "docs/adr/0038-worker-image-delivery.md": {
@@ -948,9 +948,9 @@
     "semantic_hash": ""
   },
   "engines/novaact/gherkai_worker_novaact/lib/__init__.py": {
-    "mtime": 1795600220.212239,
-    "seen": 1795602523.931958,
-    "ast_hash": "b14d1d5affef5d96cbec8953d6ac53c1",
+    "mtime": 1796509278.320147,
+    "seen": 1796510226.6297972,
+    "ast_hash": "20dc7af9beba15ee5a21d67c0ae970e2",
     "semantic_hash": ""
   },
   "engines/novaact/gherkai_worker_novaact/lib/artifact_upload.py": {
@@ -966,9 +966,9 @@
     "semantic_hash": ""
   },
   "engines/novaact/gherkai_worker_novaact/lib/event_sink.py": {
-    "mtime": 1795625044.8910244,
-    "seen": 1795630259.044297,
-    "ast_hash": "d2ab33249d9e6e3f2434acdba62fcea6",
+    "mtime": 1796509278.3202324,
+    "seen": 1796510226.629799,
+    "ast_hash": "0f608badfc53f0892f850a0795daa028",
     "semantic_hash": ""
   },
   "engines/novaact/gherkai_worker_novaact/lib/job_source.py": {
@@ -984,9 +984,9 @@
     "semantic_hash": ""
   },
   "engines/novaact/gherkai_worker_novaact/run_scope.py": {
-    "mtime": 1796412606.0942454,
-    "seen": 1796413226.5465238,
-    "ast_hash": "c54c58f3bf0e072a12df1f5e413e6d58",
+    "mtime": 1796509278.32047,
+    "seen": 1796510226.629803,
+    "ast_hash": "b03c120474855b7733fb847bed0a5802",
     "semantic_hash": ""
   },
   "engines/novaact/gherkai_worker_novaact/user_steps.py": {
@@ -1266,9 +1266,9 @@
     "semantic_hash": ""
   },
   "engines/novaact/DEVELOPMENT.md": {
-    "mtime": 1796480595.8199775,
-    "seen": 1796481509.486262,
-    "ast_hash": "0b240c1449665de72292e7394f7f6557",
+    "mtime": 1796509278.3199756,
+    "seen": 1796510226.629917,
+    "ast_hash": "6109b194e8fa130bf9aa28faad5f79ea",
     "semantic_hash": ""
   },
   "core/DEVELOPMENT.md": {
@@ -1578,9 +1578,9 @@
     "semantic_hash": ""
   },
   "CHANGELOG.md": {
-    "mtime": 1796491633.935002,
-    "seen": 1796492588.867477,
-    "ast_hash": "f4604efc95c302173ccadeda0f6742e0",
+    "mtime": 1796509278.3186362,
+    "seen": 1796510226.629857,
+    "ast_hash": "9a971dbc95181a76cd0e74feb6363785",
     "semantic_hash": ""
   },
   "CONTRIBUTING.md": {
@@ -2382,9 +2382,9 @@
     "semantic_hash": ""
   },
   "cli/gherkai_cli/console.py": {
-    "mtime": 1796467453.9572294,
-    "seen": 1796470102.6832168,
-    "ast_hash": "435884e8e732d9fb2db374d92006d17a",
+    "mtime": 1796509278.3189735,
+    "seen": 1796510226.629626,
+    "ast_hash": "6ec9f43517a46cf414408376c4f83ca6",
     "semantic_hash": ""
   },
   "cli/gherkai_cli/settings.py": {
@@ -2724,9 +2724,9 @@
     "semantic_hash": ""
   },
   "engines/novaact/tests/test_stderr_redaction.py": {
-    "mtime": 1793502923.7845926,
-    "seen": 1794647585.0746748,
-    "ast_hash": "400cf247a506591aefef76fb0fa93d99",
+    "mtime": 1796509278.3208985,
+    "seen": 1796510226.629817,
+    "ast_hash": "9ae1cd058c32e672d70cd4196e4b6f9f",
     "semantic_hash": ""
   },
   "engines/midscene/src/worker/stderr-outlets.test.mts": {
@@ -2982,9 +2982,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796505330.2628953,
-    "seen": 1796505340.843806,
-    "ast_hash": "bd7ca869f07d21b826a1b565052c925c",
+    "mtime": 1796509294.2346828,
+    "seen": 1796510226.629906,
+    "ast_hash": "f969878412425b66de8e520b1aa5b765",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {
@@ -3453,6 +3453,24 @@
     "mtime": 1796504289.9077916,
     "seen": 1796505340.843638,
     "ast_hash": "3267ca38ebfec91f6a0ade9a845eddaa",
+    "semantic_hash": ""
+  },
+  "cli/tests/test_novaact_output_encoding.py": {
+    "mtime": 1796509278.31907,
+    "seen": 1796510226.629656,
+    "ast_hash": "cb70568972d4b92959f5c5679f38794f",
+    "semantic_hash": ""
+  },
+  "engines/novaact/gherkai_worker_novaact/lib/output_encoding.py": {
+    "mtime": 1796509278.3203344,
+    "seen": 1796510226.6297998,
+    "ast_hash": "f6f461b205e5c7ebfb84bec4247d4d4b",
+    "semantic_hash": ""
+  },
+  "engines/novaact/tests/test_output_encoding.py": {
+    "mtime": 1796509278.3207505,
+    "seen": 1796510226.629814,
+    "ast_hash": "a8e06282bf793227b396b634dab87977",
     "semantic_hash": ""
   },
   "engines/midscene/package-lock.json": {

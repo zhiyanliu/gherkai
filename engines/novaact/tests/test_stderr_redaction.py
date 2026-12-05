@@ -168,7 +168,9 @@ def test_uploader_log_redacts_before_writing_stderr(raw, expected, capsys):
 #
 # 出口按「模块相对路径加类名与函数名的点分路径」标识，类里同名的方法、嵌套函数与 lambda 各是一个出口，逐一检查它自己的函数体
 # （不含嵌套定义）里有没有 redact_secrets 的调用。计入出口的写法：经 import 别名或模块属性取到的 sys.stderr 与 sys.__stderr__
-# （`import sys as s`、`from sys import stderr as e`、`getattr(sys, "stderr")` 都算）；带 file= 的 print（静态分析未必能确定目标流，
+# （`import sys as s`、`from sys import stderr as e`、`getattr(sys, "stderr")` 都算；直接调用它的 reconfigure 与只跟 None 比身份
+# （`sys.stderr is None`、`is not None`）不算，前者只改流的编码设置、后者只看流在不在，都不写出内容，见 lib/output_encoding.py；把
+# reconfigure 当作值使用、跟别的值比较照样算）；带 file= 的 print（静态分析未必能确定目标流，
 # 一律计入）；对文件描述符 2 的 os.write、os.writev、os.fdopen、io.FileIO 与 open（含 io.open）；调用 sys.excepthook 或
 # sys.__excepthook__。logging、traceback.print_*、warnings.warn 绕过这些出口直接写 stderr；星号导入、把 sys 模块当作值使用、
 # 动态导入（__import__、importlib.import_module 与 importlib.__import__，不论导入什么都算）、以常量键 "sys" 从 sys.modules 取 sys、
@@ -355,11 +357,24 @@ class _StderrScan(ast.NodeVisitor):
             key = call.args[0]
         return isinstance(key, ast.Constant) and key.value == "sys"
 
+    def _writes_nothing(self, node: ast.AST) -> bool:
+        """`sys.stderr.reconfigure(...)` 这样直接调用它的 reconfigure（只改流的编码设置），或 `sys.stderr is None` 一类只跟 None 比身份
+        （只看流在不在）：两种都不写出内容。"""
+        parent = self.parents.get(node)
+        if isinstance(parent, ast.Compare):
+            operands = [parent.left, *parent.comparators]
+            return (len(operands) == 2 and isinstance(parent.ops[0], (ast.Is, ast.IsNot))
+                    and all(isinstance(o, ast.Constant) and o.value is None for o in operands if o is not node))
+        call = self.parents.get(parent)
+        return (isinstance(parent, ast.Attribute) and parent.value is node and parent.attr == "reconfigure"
+                and isinstance(call, ast.Call) and call.func is parent)
+
     def _reference(self, node: ast.Name | ast.Attribute) -> None:
         q = _qualified(node, self.names)
         member = _sys_member(q)
         if member in _STDERR_ATTRS:
-            self._hit(node, q)
+            if not self._writes_nothing(node):
+                self._hit(node, q)
         elif member == "modules" and self._keyed_by_sys(node):
             self.bypasses.append(f"{node.lineno} 经 sys.modules 取 sys")
         elif member == "__dict__":
@@ -505,6 +520,14 @@ _NEW_OUTLETS = [
                  "        sys.stderr.write(redact_secrets(msg))\n", "_Probe._log", id="method-named-_log-redacting"),
     pytest.param("run_scope.py", "def _outer():\n    def log(msg):\n        sys.stderr.write(msg)\n    return log\n",
                  "_outer.log", id="nested-function-named-log"),
+    pytest.param("lib/output_encoding.py", "def _warn(msg):\n    sys.stderr.reconfigure(errors='strict')\n    sys.stderr.write(msg)\n",
+                 "_warn", id="reconfigure-then-write"),
+    pytest.param("lib/output_encoding.py", "def _warn():\n    return sys.stderr.reconfigure\n",
+                 "_warn", id="reconfigure-taken-as-value"),
+    pytest.param("lib/output_encoding.py", "def _warn(msg):\n    if sys.stderr is not None:\n        sys.stderr.write(msg)\n",
+                 "_warn", id="none-check-then-write"),
+    pytest.param("lib/output_encoding.py", "def _warn(out):\n    return sys.stderr is out\n",
+                 "_warn", id="compared-with-another-value"),
 ]
 
 

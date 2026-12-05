@@ -64,6 +64,7 @@ from gherkai_worker_novaact.lib.workflow_setup import ensure_workflow_definition
 from gherkai_worker_novaact.lib.constants import MODEL_ID, WORKFLOW_DEF, NOVA_GRACE_MARGIN_S, SESSION_STOP_BUDGET_S  # 共享常量（单一真理源）
 from gherkai_worker_novaact.lib.event_sink import EventSink  # 事件出口（ADR 0024 I/O 边缘可注入接口；fd 态 / DDB 态两态）
 from gherkai_worker_novaact.lib.event_bounds import bound_event, utf8_bytes  # 单条事件的大小（ADR 0024「字段语义」节）；会话名编码也用它的 UTF-8 编码
+from gherkai_worker_novaact.lib.output_encoding import write_utf8_output  # 写出的文本的编码（ADR 0037 决策 7「标准 JSON」条）
 from gherkai_worker_novaact.lib import tunnel_warmup as _warmup
 from gherkai_worker_novaact.lib.constants import (
     EXTRA_HTTP_HEADERS_ENV, INCOMPLETE_DEFINITION_MESSAGE, SESSION_WARMUP_KEY, SESSION_WARMUP_URL_ENV,
@@ -1195,7 +1196,10 @@ def _capabilities() -> dict[str, object]:
 
 
 def main() -> int:
-    # fatal 出口先于一切（ADR 0035 决策 5 的出口清单）：之后任何未捕获异常的 traceback 都经脱敏再写 stderr。装在这里而不是包入口，
+    # 写出的文本一律按 UTF-8、不随本机的编码（lib/output_encoding.py；ADR 0037 决策 7「标准 JSON」条）：三种模式共用的最早一处，先于
+    # 下面任何一条输出，含未捕获异常的出口与加载使用方 steps 时的诊断。在这之前只有模块导入期的失败，由解释器按缺省的写法写出。
+    write_utf8_output()
+    # fatal 出口先于下面的一切（ADR 0035 决策 5 的出口清单）：之后任何未捕获异常的 traceback 都经脱敏再写 stderr。装在这里而不是包入口，
     # 是因为 python -m、console script 与直接运行本模块三条入口都经 main()；与下面装信号处理一样，是本进程级的设置。
     sys.excepthook = _redacting_excepthook
     # 使用方确定性 step 目录（ADR 0037 决策 4）：内建脚手架已在模块顶 import 期注册完，这里把使用方的叠上去。

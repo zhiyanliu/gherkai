@@ -30,6 +30,7 @@ import time
 from typing import Callable, TextIO
 
 from gherkai_worker_novaact.lib.event_bounds import bound_event
+from gherkai_worker_novaact.lib.output_encoding import JSON_ESCAPE
 from gherkai_worker_novaact.lib.redact import redact_secrets
 
 # events 表 TTL（ADR 0033 / 0024）：每条 event item 写 expires_at=now+7d（epoch 秒），IaC 在该属性开 DDB TTL
@@ -81,8 +82,10 @@ class EventSink:
                     f"（起 worker 的一方须同时注入三者；RUN_ID={run_id!r} SCOPE_ID={scope_id!r}）")
             return cls(log=log, table_name=table_name, run_id=run_id, scope_id=scope_id)
         events_fd = os.environ.get("EVENTS_FD")
+        # 事件流与标准输出、标准错误同一种写法：按 UTF-8 写，代理项写成 JSON 的转义（lib/output_encoding.py）。编码要写明，不给时取的是
+        # 区域设置的编码（PYTHONIOENCODING 只管三个标准流）。回落到的标准输出已由 run_scope.main 开头设好
         try:
-            out = os.fdopen(int(events_fd), "w", encoding="utf-8") if events_fd else sys.stdout
+            out = os.fdopen(int(events_fd), "w", encoding="utf-8", errors=JSON_ESCAPE) if events_fd else sys.stdout
         except (OSError, ValueError):
             out = sys.stdout
         return cls(log=log, out=out)

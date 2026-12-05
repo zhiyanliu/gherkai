@@ -52,7 +52,10 @@ def escape_unencodable_output() -> None:
 
     命令行工具的入口（`__main__.main`）进门调用，一处设好两个流，各命令不逐个处理自己的输出：部署命令经同一个入口执行；submit 启动的
     两种后台进程同样经它启动，回报之后改接日志时只换流对象底下的描述符（`handoff.redirect_output`），写进日志的文字是同一种写法。
-    流对象没有 `reconfigure`（被换成了别的对象）时不动它。"""
+    流对象没有 `reconfigure`（被换成了别的对象）时不动它。
+
+    Nova Act 的 worker 一侧的同一种做法是 `engines/novaact/gherkai_worker_novaact/lib/output_encoding.py` 的 `write_utf8_output`（worker
+    包不依赖命令行工具，各写一份）。差别在编码：这里的输出给终端读，沿用终端的编码；worker 的输出给命令行工具与后端读，编码一并定成 UTF-8。"""
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is not None:
