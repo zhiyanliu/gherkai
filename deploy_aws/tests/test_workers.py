@@ -602,7 +602,10 @@ def test_push_worker_happy_path(aws):
 
     record = _mapping(aws, "novaact", "login")
     assert list(record) == ["template_arn", "revision_arn", "digest", "pushed_at", "worker_protocol_version", "capabilities"]
-    assert record == {"template_arn": templates["novaact"], "revision_arn": record["revision_arn"],
+    # 同一个 family 里，seed_backend 注册的模板是第 1 个 revision，这次推送注册的是第 2 个。前缀、region 与账号取本模块的
+    # PREFIX、REGION 与 ACCOUNT（真实账户装置改写这三个属性之后同样成立）
+    family = f"arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{PREFIX}novaact-worker"
+    assert record == {"template_arn": f"{family}:1", "revision_arn": f"{family}:2",
                       "digest": "sha256:" + "b" * 64, "pushed_at": NOW.isoformat(),
                       "worker_protocol_version": WORKER_PROTOCOL_VERSION, "capabilities": caps}
 
@@ -3354,8 +3357,11 @@ def test_rederive_registers_from_the_new_template_and_retires_the_old(aws):
                                         aws=aws, clock=_at(NOW + timedelta(days=3)), out=out)
     after = _mapping(aws, "novaact", "login")
     assert [r.variant for r in results] == ["login"]
-    assert after["revision_arn"] != before["revision_arn"]
-    assert after == {**before, "template_arn": new_templates["novaact"], "revision_arn": after["revision_arn"]}
+    # 同一个 family 里：第 1 个 revision 是原模板，第 2 个是推送注册的，第 3 个是新模板，重派生注册的是第 4 个（前缀、region 与账号
+    # 取本模块的 PREFIX、REGION 与 ACCOUNT）
+    family = f"arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{PREFIX}novaact-worker"
+    assert (before["revision_arn"], new_templates["novaact"]) == (f"{family}:2", f"{family}:3")
+    assert after == {**before, "template_arn": f"{family}:3", "revision_arn": f"{family}:4"}
     assert list(after) == list(before)
     td = aws.ecs.describe_task_definition(taskDefinition=after["revision_arn"])["taskDefinition"]
     assert td["cpu"] == "2048", "重派生的意义就在于让既有 variant 跟上模板的新配置"

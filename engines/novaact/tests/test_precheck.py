@@ -476,16 +476,34 @@ def test_main_entry_refuses_a_job_line_whose_shape_is_off_the_protocol(stdin, ex
     assert novaact_worker_exit(stdin=stdin) == expected
 
 
+# 读 job 行的一方忽略各层对象里本 worker 不认识的键（ADR 0037 决策 7「读的一方」），结果与不带它们的 job 相同。桌面 job 里就有的各层
+# （顶层、scope、target、scenario、step）各一个键，合在一份里；设备请求、应用条目（target.app）与 step 的多行参数（argument，docString
+# 与 dataTable 两种写法各读各的键）只在相应的 job 里出现，这几层各在以那种 job 为底的一行里另加一个键。Midscene 一侧的同名用例送同一组键
+_UNKNOWN_KEYS_AT_EVERY_LEVEL = {"futureKey": 1, "scope.futureKey": "x", "target.futureKey": {"k": 1}, "scenarios.0.futureKey": [1],
+                                "scenarios.0.steps.0.futureKey": None}
+_DOC_STRING = {"kind": "docString", "content": "多行\n文本"}
+_DATA_TABLE = {"kind": "dataTable", "rows": [["a", "b"], ["c", "d"]]}
+
+
 @pytest.mark.parametrize("stdin", [
     pytest.param(_desktop(), id="timeout_null"),
     pytest.param(_desktop(literal={"scenarios.0.steps.0.index": "-0"}), id="step_index_negative_zero"),
     pytest.param(_desktop(set={"futureKey": 1}), id="unknown_top_level_key"),
+    pytest.param(_desktop(set=_UNKNOWN_KEYS_AT_EVERY_LEVEL), id="unknown_keys_at_every_level"),
+    pytest.param(_desktop(set={"scenarios.0.steps.0.argument": _DOC_STRING}), id="argument_doc_string"),
+    pytest.param(_desktop(set={"scenarios.0.steps.0.argument": {**_DOC_STRING, "futureKey": 1}}),
+                 id="argument_doc_string_with_an_unknown_key"),
+    pytest.param(_desktop(set={"scenarios.0.steps.0.argument": _DATA_TABLE}), id="argument_data_table"),
+    pytest.param(_desktop(set={"scenarios.0.steps.0.argument": {**_DATA_TABLE, "futureKey": {"k": 1}}}),
+                 id="argument_data_table_with_an_unknown_key"),
     pytest.param(_desktop(literal={"scenarios.0.steps.0.index": "9007199254740992"}), id="step_index_9007199254740992"),
     pytest.param(_desktop(literal={"timeoutS": "9007199254740993.0"}), id="timeout_9007199254740993.0_reads_as_2_53"),
 ])
 def test_main_entry_lets_a_desktop_job_of_the_protocol_shape_through(stdin):
-    """形态合约定的桌面 job 放行：timeoutS 为 null，index 写成 -0 或恰为 2 的 53 次方，多出一个不认识的顶层键，timeoutS 写成
-    9007199254740993.0（解析得到 2 的 53 次方，过得了范围核对）。放行之后主流程因为没有 RUN_ID 以 1 退出、不发事件。"""
+    """形态合约定的桌面 job 放行：timeoutS 为 null，index 写成 -0 或恰为 2 的 53 次方，多出不认识的键（只在顶层，或顶层与各层嵌套的
+    对象里各一个，ADR 0037 决策 7「读的一方」），step 带 docString 或 dataTable 的多行参数、参数里多不多一个不认识的键，timeoutS 写成
+    9007199254740993.0（解析得到 2 的 53 次方，过得了范围核对）。放行之后主流程因为没有 RUN_ID 以 1 退出、不发事件，带那些键的 job
+    与不带的相同。"""
     assert novaact_worker_exit(stdin=stdin) == _PASSED_PRECHECK
 
 
@@ -494,12 +512,28 @@ def test_main_entry_lets_a_desktop_job_of_the_protocol_shape_through(stdin):
                  id="acquire_timeout_9007199254740993.0"),
     pytest.param(_job_line("android_web", literal={"timeoutS": "600.0"}), id="timeout_600.0"),
     pytest.param(_job_line("android_web"), id="android_web_as_written_in_the_golden"),
+    pytest.param(_job_line("android_web", set={**_UNKNOWN_KEYS_AT_EVERY_LEVEL, "deviceRequest.futureKey": {"k": [1]}}),
+                 id="android_web_with_unknown_keys_at_every_level"),
 ])
 def test_main_entry_takes_an_android_web_job_of_the_protocol_shape_to_the_target_check(stdin):
     """形态合约定的 Android 网页 job（acquireTimeoutS 写成 9007199254740993.0；timeoutS 写成 600.0；golden 原样，timeoutS 写作 1500.0、
-    acquireTimeoutS 写作 600.0）按解析得到的值过了形态核对，到了目标核对：本 worker 的 WORKER_TARGETS 只有桌面网页，给不支持那一句、
-    scopeId 为 aw，在建会话之前以 0 退出（ADR 0049 决策 7）。"""
+    acquireTimeoutS 写作 600.0；顶层与各层嵌套的对象里各多一个不认识的键）按解析得到的值过了形态核对，到了目标核对：本 worker 的
+    WORKER_TARGETS 只有桌面网页，给不支持那一句、scopeId 为 aw，在建会话之前以 0 退出（ADR 0049 决策 7）。"""
     assert novaact_worker_exit(stdin=stdin) == _refused("aw", _ANDROID_WEB_UNSUPPORTED)
+
+
+@pytest.mark.parametrize("stdin", [
+    pytest.param(_job_line("ios_app"), id="ios_app_as_written_in_the_golden"),
+    pytest.param(_job_line("ios_app", set={**_UNKNOWN_KEYS_AT_EVERY_LEVEL, "deviceRequest.futureKey": {"k": [1]},
+                                           "target.app.futureKey": "z"}),
+                 id="ios_app_with_unknown_keys_at_every_level"),
+])
+def test_main_entry_takes_an_ios_app_job_of_the_protocol_shape_to_the_target_check(stdin):
+    """形态合约定的 iOS 应用 job（golden 原样；顶层、各层嵌套的对象、设备请求与应用条目里各多一个不认识的键，ADR 0037 决策 7「读的
+    一方」）过了形态核对，到了目标核对：本 worker 的 WORKER_TARGETS 只有桌面网页，两行都给不支持 iOS 应用那一句、scopeId 为 ia，在建
+    会话之前以 0 退出（ADR 0049 决策 7）。"""
+    assert novaact_worker_exit(stdin=stdin) == _refused(
+        "ia", "这个 worker 不支持在 iOS 应用上执行测试（它支持：桌面网页）。请改用支持该目标的引擎。")
 
 
 @pytest.mark.parametrize("index", [pytest.param(_TWO_POW_53_PLUS_1, id="9007199254740993"),

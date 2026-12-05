@@ -1,6 +1,7 @@
 """SqliteEventLog 测试（ADR 0034）：持久事件通道往返 + 与 project 联通。
 
-存原始 JSON 行→读回解析成 Event、退出记录独立键空间、max_seq 续号；records() 喂 project() 得正确 RunState。
+存原始 JSON 行→读回解析成 Event、退出记录独立键空间、max_seq 续号；records() 喂 project() 得正确 RunState。两张表经三个写入口
+写下之后读回整份、与字面量比对，两个读方不理会多出的可为空的列（ADR 0037 决策 7「加号的纪律」与「机械护栏（暂不做）」的前提）。
 纯逻辑 + 本地 SQLite（无 AWS、无 mock 外真实行为）→ 绿即够。库文件路径的长度上限（`DB_PATH_MAX_BYTES`）是解释器自带的 SQLite
 的真实行为，用真实的长路径打开一次守住前提（ADR 0030 决定四「报告目录的路径长度」条）。
 """
@@ -36,6 +37,69 @@ def test_append_and_read_back_events(tmp_path):
     assert evs[0].seq == 1 and evs[0].emit_ts == 100.0
     assert evs[0].event.type == "scope_started" and evs[0].event.session_id == "s1"
     assert evs[1].event.type == "scope_done"
+
+
+_LINE_1 = '{"type":"scope_started","scopeId":"a","sessionId":"s1"}'
+_LINE_2 = '{"type":"scope_done","scopeId":"a"}'
+_CUT = "worker 异常：事件行不是 JSON"
+
+
+def _write_each_kind(log: SqliteEventLog) -> None:
+    """经事件库的三个写入口各写一次：两条事件、带全部退出信息的一条退出记录、只带截断的一条、只带退出码的一条，以及推进步骤起 worker
+    失败时补写的那种退出码未知、带原因与退出时刻的一条。"""
+    from datetime import datetime, timedelta, timezone
+
+    log.append_event("a", 1, _LINE_1, 100.0)
+    log.append_event("a", 2, _LINE_2, 101.5)
+    log.record_exit("a", 3, timed_out=True, reason="起 worker 失败：x",
+                    exited_at=datetime(2026, 7, 19, 8, 0, 1, tzinfo=timezone(timedelta(hours=8))))
+    log.record_truncation("b", _CUT)
+    log.record_exit("c", 0)
+    log.record_exit("d", None, reason="起 worker 失败：boom", exited_at=datetime(2026, 7, 19, 0, 0, 2, tzinfo=timezone.utc))
+
+
+def test_the_event_library_reads_back_whole_as_written(tmp_path):
+    """本机事件库经三个写入口写下之后读回整份（ADR 0037 决策 7「机械护栏（暂不做）」的前提；表结构归 run 记录格式版本管）：库里恰是
+    两张表，各表的列名与每一行的每一列，与逐项写出的字面量相等。"""
+    import contextlib
+    import sqlite3
+
+    _write_each_kind(_log(tmp_path))
+    with contextlib.closing(sqlite3.connect(tmp_path / "events.db")) as conn:
+        tables = [name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
+        whole = {}
+        for table in tables:
+            cursor = conn.execute(f"SELECT * FROM {table} ORDER BY 1, 2")  # 按前两列排序，行的次序不随写入的先后变
+            whole[table] = ([column[0] for column in cursor.description], cursor.fetchall())
+    assert whole == {
+        "events": (["scope_id", "seq", "line", "emit_ts"], [("a", 1, _LINE_1, 100.0), ("a", 2, _LINE_2, 101.5)]),
+        "exits": (["scope_id", "exit_code", "timed_out", "reason", "exited_at", "truncation"], [
+            ("a", 3, 1, "起 worker 失败：x", "2026-07-19T00:00:01+00:00", None),
+            ("b", None, 0, None, None, _CUT),
+            ("c", 0, 0, None, None, None),
+            ("d", None, 0, "起 worker 失败：boom", "2026-07-19T00:00:02+00:00", None)]),
+    }
+
+
+def test_nullable_columns_the_readers_do_not_know_leave_the_records_unchanged(tmp_path):
+    """本机事件库的两个读方（写方自己的读回与 explain 用的只读读方）不理会表里多出的列（ADR 0037 决策 7「加号的纪律」：加可为空的列
+    不用加号）：两张表各加一个可为空的列、并给已有的行填上值之后，读出的记录与加列之前相同。"""
+    import contextlib
+    import sqlite3
+
+    from gherkai_core.adapters.event_log.sqlite import SqliteEventReader
+
+    log = _log(tmp_path)
+    _write_each_kind(log)
+    before = (log.records(), SqliteEventReader(tmp_path / "events.db").records())
+    assert [r.kind for r in before[0]] == ["event", "event", "exit", "exit", "exit", "exit"], "前提：两条事件与四条退出记录都读出"
+    with contextlib.closing(sqlite3.connect(tmp_path / "events.db")) as conn, conn:
+        conn.execute("ALTER TABLE events ADD COLUMN written_by_a_later_release TEXT")
+        conn.execute("ALTER TABLE exits ADD COLUMN future_count INTEGER")
+        conn.execute("UPDATE events SET written_by_a_later_release = 'x'")
+        conn.execute("UPDATE exits SET future_count = 7")
+    assert (log.records(), SqliteEventReader(tmp_path / "events.db").records()) == before
+    assert before[0] == before[1]
 
 
 def test_exit_record_independent_keyspace(tmp_path):

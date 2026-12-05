@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import sys
 from pathlib import Path
 from typing import get_args, get_type_hints
 
@@ -33,6 +34,9 @@ from gherkai_core.model import (
 )
 from gherkai_core.wire import (EVENT_SPECS, SCOPE_DONE_STATUSES, WIRE_STATUSES, OneOf, _event_from_value, decode_event_line,
                                event_from_line, job_to_json)
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import outcome  # noqa: E402
 
 
 # ---- Job 序列化：形状符合 ADR 0024 输入示例 ----
@@ -1176,6 +1180,32 @@ def test_parsing_reads_only_the_keys_in_the_field_table():
         assert reads <= table[etype], reads - table[etype]
         union[etype] |= reads
     assert union == table
+
+
+def _with_unknown_keys(event: dict) -> dict:
+    """event 的一份副本：顶层，与字段表里给出了值的带子表的对象（votes、cost）和数组的每一项（reportRefs）各多一个不认识的键。不透明
+    对象（device、providerMinutes）里的键是数据，不在此列。"""
+    out = copy.deepcopy(event)
+    out["zz_written_by_a_later_release"] = {"deep": [1, {"x": None}]}
+    for spec in EVENT_SPECS[out["type"]].fields:
+        value = out.get(spec.key)
+        if spec.shape == "object" and isinstance(value, dict):
+            value["zz_later"] = 1
+        elif spec.shape == "array" and isinstance(value, list):
+            for item in value:
+                item["zz_later"] = "x"
+    return out
+
+
+@pytest.mark.parametrize("line", [line for _name, line in _BASES], ids=[name for name, _line in _BASES])
+def test_unknown_keys_at_the_top_and_inside_known_objects_leave_the_event_unchanged(line: str):
+    """读事件的一方忽略不认识的键（ADR 0037 决策 7「读的一方」、ADR 0024「事件的读法」条）：每种事件的最大写法与两个官方 worker 的
+    样本，顶层与认识的对象、数组项里各多一个不认识的键，读出的事件与不带这些键时相等。"""
+    event = json.loads(line)
+    unknown = _with_unknown_keys(event)
+    nested = [spec.key for spec in EVENT_SPECS[event["type"]].fields if spec.shape in ("object", "array") and event.get(spec.key)]
+    assert unknown != event and all(unknown[k] != event[k] for k in nested), "前提：每一层都多了一个键"
+    assert outcome(event_from_line, json.dumps(unknown, ensure_ascii=False)) == event_from_line(line)
 
 
 # ---- 退出码约定（out-of-band 协议通道，ADR 0024「退出码约定」/ 0028）----

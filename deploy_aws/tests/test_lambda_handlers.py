@@ -4539,8 +4539,8 @@ def _exit_item(cloud_env) -> dict:
 
 
 def test_late_observer_rewrites_the_exit_record_from_describe_tasks_unchanged(cloud_env):
-    """实测项 10 的本地一半（moto）：STOPPED 事件迟到时，超时处置先从 DescribeTasks 的 task 对象写下退出记录，观察者随后从事件写同一
-    条记录，写入前后内容相同（含退出时刻）。"""
+    """实测项 10 的本地一半（moto）：STOPPED 事件迟到时，超时处置先从 DescribeTasks 的 task 对象写下退出记录（读回整份与逐项写出的
+    字面量相等），观察者随后从事件写同一条记录，写入前后内容相同（含退出时刻）。"""
     _claimed_detached_run(cloud_env)
     detail = _detail_with_times(3)
     described = _described(detail)
@@ -4551,10 +4551,41 @@ def test_late_observer_rewrites_the_exit_record_from_describe_tasks_unchanged(cl
     assert reconciler._handle_timeout("run-1", "a", built, ecs_client=ecs, now_fn=clock.now,
                                       sleep_fn=clock.sleep) == "converged-from-describe"
     from_describe = _exit_item(cloud_env)
-    assert from_describe["exited_at"] == "2026-11-08T10:05:01.473000+00:00"
+    assert from_describe == {"pk": "run-1#a", "seq": 10 ** 18, "item_type": "exit", "exit_code": 3,
+                             "exited_at": "2026-11-08T10:05:01.473000+00:00"}
     out = exit_observer.handler({"detail": detail}, None)
     assert out["ok"] is True and out["exited_at"] == "2026-11-08T10:05:01.473000+00:00"
     assert _exit_item(cloud_env) == from_describe
+
+
+_OBSERVED_AT = "2026-11-08T10:05:01.473000+00:00"
+
+
+@pytest.mark.parametrize("detail, returned, printed, stored", [
+    pytest.param({**_detail_with_times(137),
+                  "stoppedReason": "gherkai-job-timeout: run deadline 2026-11-08T10:05:00+00:00 reached"},
+                 {"exit_code": 137, "timed_out": True, "reason": None, "exited_at": _OBSERVED_AT},
+                 f"exit=137 timed_out=True exited_at={_OBSERVED_AT}",
+                 {"exit_code": 137, "timed_out": True, "exited_at": _OBSERVED_AT}, id="timed-out"),
+    pytest.param({**_detail_with_times(137), "containers": [{"name": "novaact-worker"}], "stopCode": "TaskFailedToStart",
+                  "stoppedReason": "CannotPullContainerError: not found"},
+                 {"exit_code": 255, "timed_out": False, "reason": "TaskFailedToStart: CannotPullContainerError: not found",
+                  "exited_at": _OBSERVED_AT},
+                 f"exit=255 timed_out=False exited_at={_OBSERVED_AT} reason='TaskFailedToStart: CannotPullContainerError: not found'",
+                 {"exit_code": 255, "reason": "TaskFailedToStart: CannotPullContainerError: not found", "exited_at": _OBSERVED_AT},
+                 id="no-exit-code"),
+    pytest.param(_detail_with_times(3, execution_stopped=None, stopped=None),
+                 {"exit_code": 3, "timed_out": False, "reason": None, "exited_at": None},
+                 "exit=3 timed_out=False exited_at=None", {"exit_code": 3}, id="no-exit-time"),
+])
+def test_the_exit_observer_writes_the_whole_exit_record(cloud_env, capsys, detail, returned, printed, stored):
+    """退出观察者写下的退出记录读回整份（ADR 0037 决策 7「机械护栏（暂不做）」的前提；退出记录归 run 记录格式版本管）：handler 的整份
+    出口（返回值、打印的一行、日志）与退出键上的条目的全部属性，都与逐项写出的字面量相等。超时停止的 task 带退出码、超时标志与执行
+    停止时刻；没有退出码的 task 记平台哨兵 255 与归因串，不带超时标志；事件里没有停止时刻的 task 不带退出时刻。"""
+    assert (lambda_exit(capsys, exit_observer.handler, {"detail": detail}, None), _exit_item(cloud_env)) == (
+        LambdaExit({"ok": True, "run_id": "run-1", "scope_id": "a", **returned},
+                   [f"exit_observer: task_exited run=run-1 scope=a {printed}"], [], []),
+        {"pk": "run-1#a", "seq": 10 ** 18, "item_type": "exit", **stored})
 
 
 _JUDGED_TIMEOUT = ("error", "timeout", "job 超时（预算 300s，已中止）")

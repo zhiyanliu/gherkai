@@ -19,7 +19,8 @@
   逐项写出，起、描述、停止与列举 task 限定在本 cluster，对定义前缀与应用前缀下的对象显式拒绝写，见 _advancer_function）+ 一次性定时
   触发的 Scheduler 执行角色 {prefix}timeout-scheduler
 - VPC + worker 安全组 WorkerSg：子网与安全组 ID 经环境变量注给两个推进器 Lambda（起 worker task 的只有它们），不写进 SSM
-- SSM 部署戳（**stack 资源、非命令事后 put_parameter**——与部署事务同生死、回滚不留错值，ADR 0037 决策 6）：
+- SSM 部署戳（**stack 资源、非命令事后 put_parameter**——与部署事务同生死、回滚不留错值，ADR 0037 决策 6；每次部署整条写下，
+  属整条换新，同篇决策 7「写的一方」）：
   /{prefix}backend/version（版本戳：执行这次部署的 gherkai 的发行版本，只作事实，取不到时为 unknown）、
   /{prefix}backend/data-versions（数据版本参数：合成时取自已安装的三个数据版本常量，ADR 0037 决策 6、7；这两个参数在整次
   更新的末尾才变，见 _ssm_version_params）、

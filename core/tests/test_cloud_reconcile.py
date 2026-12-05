@@ -613,6 +613,53 @@ def test_the_exit_code_is_read_by_its_integer_value(events_table):
         assert str(exc.value) == f"退出记录的 exit_code 属性须为整数，实际类型为 {tag}"
 
 
+def test_the_timed_out_exit_record_reads_back_whole_as_written(events_table):
+    """补写的判为超时的未知退出读回整份（ADR 0037 决策 7「机械护栏（暂不做）」的前提）：退出键上的条目恰是这几个属性，不带退出码与
+    退出时刻。退出观察者与超时处置经 Lambda 写下的条目整份比对见 deploy_aws/tests/test_lambda_handlers.py 的
+    test_the_exit_observer_writes_the_whole_exit_record 与 test_late_observer_rewrites_the_exit_record_from_describe_tasks_unchanged。"""
+    assert _log(["lost"]).record_timed_out_if_absent("lost") is True
+    assert events_table.get_item(Key={"pk": events_pk("run-1", "lost"), "seq": EXIT_SK}, ConsistentRead=True)["Item"] == {
+        "pk": "run-1#lost", "seq": 10 ** 18, "item_type": "exit", "timed_out": True}
+
+
+def test_the_exit_record_written_when_a_job_cannot_start_reads_back_whole_as_written(events_table, ddb_run_store):
+    """推进步骤起 worker 失败时补写的退出记录读回整份（ADR 0037 决策 7「机械护栏（暂不做）」的前提）：tick 认领 a、经 CloudLauncher
+    起 task 时 start_scope 抛错，退出键上的条目恰是这几个属性：退出码未知，不带 exit_code 属性（不写成哨兵）；不带超时标志；原因是
+    「起 worker 失败：」接异常文本；退出时刻是失败时取的那一刻。"""
+    from gherkai_core.adapters.cloud_launcher import CloudLauncher
+    from gherkai_core.reconcile import tick
+
+    class RefusingEngine:
+        def start_scope(self, job):
+            raise RuntimeError("RunTask placement failure")
+
+    meta = _meta("a")
+    ddb_run_store.create_run(meta, RunState(run_id="run-1", status=Status.PENDING, jobs={"a": JobState("a", Status.PENDING)},
+                                            started_at="t0", high_water_mark=0))
+    tick("run-1", meta, _log(["a"]), ddb_run_store, CloudLauncher(lambda name: RefusingEngine(), run_id="run-1"), 1,
+         clock=lambda: datetime(2030, 1, 1, tzinfo=timezone.utc), result_store=_Results())
+    assert events_table.get_item(Key={"pk": "run-1#a", "seq": 10 ** 18}, ConsistentRead=True)["Item"] == {
+        "pk": "run-1#a", "seq": 10 ** 18, "item_type": "exit", "reason": "起 worker 失败：RunTask placement failure",
+        "exited_at": "2030-01-01T00:00:00+00:00"}
+
+
+def test_attributes_an_entry_does_not_know_leave_the_records_unchanged(events_table):
+    """读 events 表的一方忽略条目上不认识的属性（ADR 0037 决策 7「读的一方」）：同一个 scope 的 worker 条目与退出键上的条目在另一个
+    run 里各多两个属性（数值与 Map 各一个），全量读取交出的记录与不带这些属性的那个 run 相同，点查同样认到退出记录。条目的属性只有一层，
+    Map 属性里的键不被读取。"""
+    exit_attrs = {"seq": {"N": str(EXIT_SK)}, "item_type": {"S": "exit"}, "exit_code": {"N": "3"}, "timed_out": {"BOOL": True},
+                  "reason": {"S": "TaskFailedToStart: x"}, "exited_at": {"S": "2026-11-08T10:05:01+00:00"}}
+    extra = {"zz_written_by_a_later_release": {"M": {"k": {"N": "1"}}}, "zz_count": {"N": "7"}}
+    for run_id, more in (("run-plain", {}), ("run-unknown", extra)):
+        _put_raw("a", {**_raw_item("1", '{"type":"scope_started","scopeId":"a"}'), **more}, run_id=run_id)
+        _put_raw("a", {**_raw_item("2", _step_body(0)), **more}, run_id=run_id)
+        _put_raw("a", {**exit_attrs, **more}, run_id=run_id)
+    plain = _log(["a"], run_id="run-plain").records()
+    assert [r.kind for r in plain] == ["event", "event", "exit"], "前提：两条事件与一条退出记录都读出"
+    assert _log(["a"], run_id="run-unknown").records() == plain
+    assert _log(["a"], run_id="run-unknown").has_exit("a") is True
+
+
 # ---------- CloudLauncher ----------
 
 # tick 认领时算出的截止时刻（认领时刻加预算，以运行期限封顶），随 launch 交出；CloudLauncher 把它原样交给 arm。

@@ -1,18 +1,23 @@
 """FargateEngine adapter 单测（ADR 0034「Engine port 演进」节、ADR 0024「远程传输演进」节）。
 
 FargateEngine 只有 `start_scope`：上传 job 到 S3、发 RunTask、返回 task ARN。这里用 `fargate` fixture（moto）测 RunTask 的参数与
-env 注入、job 对象的键与 tag、放置失败的报错——moto 对这些编排调用忠实。task 能否真起来只有真部署之后的云端 submit 能证。
+env 注入、job 对象的键、tag 与读回的整份 job 行、放置失败的报错——moto 对这些编排调用忠实。task 能否真起来只有真部署之后的云端 submit 能证。
 读 events 表的一方是 `DdbEventLog`，其测试在 test_cloud_reconcile.py。
 """
 from __future__ import annotations
 
 import json
+import sys
+from pathlib import Path
 from urllib.parse import quote
 
 import pytest
 
 from gherkai_core.adapters.fargate_engine import FargateEngine, events_pk
 from gherkai_core.model import Job, Scenario, Step
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import json_lines  # noqa: E402
 
 
 _RUN_ID = "20260707T120000Z-abc123"
@@ -81,6 +86,47 @@ def test_start_scope_puts_job_to_s3_and_returns_task_arn(fargate):
     obj = fargate["s3"].get_object(Bucket=fargate["bucket"], Key=f"{_RUN_ID}/jobs-in/browse.json")
     body = obj["Body"].read().decode("utf-8").strip()
     assert json.loads(body)["scope"]["id"] == "browse"
+
+
+def _device_app_job() -> Job:
+    """iOS 应用目标、指定设备、step 带两种多行参数的 job：job 行里每一种可省的键都出现。"""
+    from gherkai_core.model import AppRef, DeviceFarmRequest, StepArgument, Target
+
+    return Job(scope_id="登录场景", scope_name="登录", engine="midscene", assertion_votes=3, timeout_s=900.0,
+               scenarios=(Scenario(id="features/login.feature:3", name="登录", steps=(
+                   Step(0, "Given", "打开应用"),
+                   Step(1, "When", "填表", StepArgument(kind="dataTable", rows=(("k", "v"), ("", "空")))),
+                   Step(2, "Then", "看到", StepArgument(kind="docString", content="第一行\n第二行")),
+               )),),
+               target=Target(device="ios", ui_kind="app", app=AppRef(alias="shop", app_id="com.example.Shop", bucket="b",
+                                                                    key="apps/ab/shop.ipa", sha256="ab" * 32)),
+               device_request=DeviceFarmRequest(project_arn="arn:aws:devicefarm:us-west-2:123456789012:project:p",
+                                                device_arn="arn:aws:devicefarm:us-west-2::device:D1", billing_method="UNMETERED",
+                                                acquire_timeout_s=900.0))
+
+
+# `_device_app_job()` 的 job 行（ADR 0024「worker 协议版本与 job 行的键」），逐键写出
+DEVICE_APP_JOB_LINE = {
+    "schemaVersion": 2, "scope": {"id": "登录场景", "name": "登录"}, "engine": "midscene",
+    "scenarios": [{"id": "features/login.feature:3", "name": "登录", "steps": [
+        {"index": 0, "keyword": "Given", "text": "打开应用"},
+        {"index": 1, "keyword": "When", "text": "填表", "argument": {"kind": "dataTable", "rows": [["k", "v"], ["", "空"]]}},
+        {"index": 2, "keyword": "Then", "text": "看到", "argument": {"kind": "docString", "content": "第一行\n第二行"}}]}],
+    "assertionVotes": 3, "timeoutS": 900.0,
+    "target": {"device": "ios", "uiKind": "app",
+               "app": {"alias": "shop", "bucket": "b", "key": "apps/ab/shop.ipa", "sha256": "ab" * 32, "appId": "com.example.Shop"}},
+    "deviceRequest": {"provider": "aws-device-farm", "billingMethod": "UNMETERED",
+                      "projectArn": "arn:aws:devicefarm:us-west-2:123456789012:project:p", "acquireTimeoutS": 900.0,
+                      "deviceArn": "arn:aws:devicefarm:us-west-2::device:D1"},
+}
+
+
+def test_the_job_object_reads_back_whole_as_one_job_line(fargate):
+    """推进器经 start_scope 写进 jobs-in/ 的对象读回整份：恰是一行以换行结尾的 JSON，内容与逐键写出的 job 行相等（ADR 0024「远程传输
+    演进」节通道表的 job 入口一行）。"""
+    _engine(fargate).start_scope(_device_app_job())
+    obj = fargate["s3"].get_object(Bucket=fargate["bucket"], Key=f"{_RUN_ID}/jobs-in/{quote('登录场景', safe='')}.json")
+    assert json_lines(obj["Body"].read().decode("utf-8")) == [DEVICE_APP_JOB_LINE]
 
 
 def test_start_scope_job_key_quotes_scope_id(fargate):

@@ -463,16 +463,35 @@ test("协议版本相同之后逐键核形态：必有键缺席、取值不合�
     cases.map(([name, , expected]) => [name, expected]));
 });
 
-test("形态合约定的 job 放行：桌面 job 的 timeoutS 为 null，index 写成 -0 或恰为 2 的 53 次方，多出一个不认识的顶层键，timeoutS 写成 9007199254740993.0（解析得到 2 的 53 次方，过得了范围核对）；Android 网页 job 的 acquireTimeoutS 写成 9007199254740993.0、timeoutS 写成 600.0，以及 golden 原样（timeoutS 写作 1500.0、acquireTimeoutS 写作 600.0），按解析得到的值判；主入口过了自检，因为没有 RUN_ID 以 1 退出，标准输出为空，标准错误恰是缺 RUN_ID 那一句（真子进程）", async () => {
+// 读 job 行的一方忽略各层对象里本 worker 不认识的键（ADR 0037 决策 7「读的一方」），结果与不带它们的 job 相同。桌面 job 里就有的各层
+// （顶层、scope、target、scenario、step）各一个键，合在一份里；设备请求、应用条目（target.app）与 step 的多行参数（argument，docString
+// 与 dataTable 两种写法各读各的键）只在相应的 job 里出现，这几层各在以那种 job 为底的一行里另加一个键。Nova Act 一侧的同名用例送同一组键
+const UNKNOWN_KEYS_AT_EVERY_LEVEL = { futureKey: 1, "scope.futureKey": "x", "target.futureKey": { k: 1 }, "scenarios.0.futureKey": [1],
+  "scenarios.0.steps.0.futureKey": null };
+const DOC_STRING = { kind: "docString", content: "多行\n文本" };
+const DATA_TABLE = { kind: "dataTable", rows: [["a", "b"], ["c", "d"]] };
+
+test("形态合约定的 job 放行：桌面 job 的 timeoutS 为 null，index 写成 -0 或恰为 2 的 53 次方，多出不认识的键（只在顶层，或顶层与各层嵌套的对象里各一个），step 带 docString 或 dataTable 的多行参数、参数里多不多一个不认识的键，timeoutS 写成 9007199254740993.0（解析得到 2 的 53 次方，过得了范围核对）；Android 网页 job 的 acquireTimeoutS 写成 9007199254740993.0、timeoutS 写成 600.0，golden 原样（timeoutS 写作 1500.0、acquireTimeoutS 写作 600.0），以及顶层与各层嵌套的对象里各多一个不认识的键；iOS 应用 job 的 golden 原样，以及顶层、各层嵌套的对象、设备请求与应用条目里各多一个不认识的键；都按解析得到的值判；主入口过了自检，因为没有 RUN_ID 以 1 退出，标准输出为空，标准错误恰是缺 RUN_ID 那一句，带那些键的 job 与不带的相同（真子进程）", async () => {
   const cases: Array<readonly [string, Buffer]> = [
     ["timeout_null", desktop()],
     ["step_index_negative_zero", desktop({ literal: { "scenarios.0.steps.0.index": "-0" } })],
     ["unknown_top_level_key", desktop({ set: { futureKey: 1 } })],
+    ["unknown_keys_at_every_level", desktop({ set: UNKNOWN_KEYS_AT_EVERY_LEVEL })],
+    ["argument_doc_string", desktop({ set: { "scenarios.0.steps.0.argument": DOC_STRING } })],
+    ["argument_doc_string_with_an_unknown_key", desktop({ set: { "scenarios.0.steps.0.argument": { ...DOC_STRING, futureKey: 1 } } })],
+    ["argument_data_table", desktop({ set: { "scenarios.0.steps.0.argument": DATA_TABLE } })],
+    ["argument_data_table_with_an_unknown_key",
+      desktop({ set: { "scenarios.0.steps.0.argument": { ...DATA_TABLE, futureKey: { k: 1 } } } })],
     ["step_index_9007199254740992", desktop({ literal: { "scenarios.0.steps.0.index": "9007199254740992" } })],
     ["timeout_9007199254740993.0_reads_as_2_53", desktop({ literal: { timeoutS: "9007199254740993.0" } })],
     ["acquire_timeout_9007199254740993.0", jobLine("android_web", { literal: { "deviceRequest.acquireTimeoutS": "9007199254740993.0" } })],
     ["timeout_600.0", jobLine("android_web", { literal: { timeoutS: "600.0" } })],
     ["android_web_as_written_in_the_golden", jobLine("android_web")],
+    ["android_web_with_unknown_keys_at_every_level",
+      jobLine("android_web", { set: { ...UNKNOWN_KEYS_AT_EVERY_LEVEL, "deviceRequest.futureKey": { k: [1] } } })],
+    ["ios_app_as_written_in_the_golden", jobLine("ios_app")],
+    ["ios_app_with_unknown_keys_at_every_level",
+      jobLine("ios_app", { set: { ...UNKNOWN_KEYS_AT_EVERY_LEVEL, "deviceRequest.futureKey": { k: [1] }, "target.app.futureKey": "z" } })],
   ];
   assert.deepStrictEqual(await exitsOf(cases, REGION_SET_ENV), cases.map(([name]) => [name, PASSED_PRECHECK]));
 });

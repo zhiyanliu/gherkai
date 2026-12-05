@@ -56,7 +56,11 @@ DB_PATH_MAX_BYTES: Final = 504
 
 
 class SqliteEventLog:
-    """本机 SQLite 事件日志（组合根注入路径；本机后台推进进程写、reconciler 读）。"""
+    """本机 SQLite 事件日志（组合根注入路径；本机后台推进进程写、reconciler 读）。
+
+    三个写入口不要求原样保留不认识的内容（ADR 0037 决策 7「写的一方」）：本库只由建 run 的那个发行版本的进程写（前台 `run` 与后台推进
+    进程），库里没有别的写方写下、本版本不认识的内容。`append_event` 在同一个 (scope, seq) 上整行替换；`record_exit` 与
+    `record_truncation` 按 scope 合并写入，各自只写自己那一组列。表结构加列时，新列必须可以为空或带缺省值。"""
 
     def __init__(self, db_path: str | Path) -> None:
         self._path = Path(db_path)

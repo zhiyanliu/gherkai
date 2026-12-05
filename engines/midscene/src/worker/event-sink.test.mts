@@ -105,6 +105,33 @@ test("DDB 态：注入 EVENTS_DDB_TABLE 后，每次 emit 执行一次 PutItem�
   }
 });
 
+test("DDB 态写给 events 表的条目整份：发出的 PutItem 请求依次记下，每一次的表名与条目的全部属性与逐项写出的字面量相等（ADR 0037 决策 7「机械护栏（暂不做）」的前提；条目形态见 ADR 0024「DynamoDB 作 events-out 传输」节「条目形态」条），body 是事件的 JSON 行，expires_at 是写入时刻加 7 天的整秒；写入时刻取自替换掉的时钟", async (t) => {
+  const saved = { t: process.env.EVENTS_DDB_TABLE, r: process.env.RUN_ID, s: process.env.SCOPE_ID };
+  process.env.EVENTS_DDB_TABLE = "ev";
+  process.env.RUN_ID = "run-1";
+  process.env.SCOPE_ID = "browse";
+  t.mock.method(Date, "now", () => 1_767_225_600_250);
+  const stepDone = { type: "step_done", scenarioId: "s:0", stepIndex: 0, status: "failed", votes: { yes: 1, total: 3 },
+    errorType: "assertion_failed", message: "断言未过" };
+  try {
+    const sink = EventSink.fromEnv(unusedLog);
+    const sent: any[] = [];
+    (sink as any).client = { send: async (cmd: any) => { sent.push(cmd.input); return {}; } };
+    await sink.emit({ type: "scope_started", scopeId: "browse" });
+    await sink.emit(stepDone);
+    const readable = sent.map((input) => ({ ...input, Item: { ...input.Item, body: { S: JSON.parse(input.Item.body.S) } } }));
+    assert.deepStrictEqual(readable, [
+      { TableName: "ev", Item: { pk: { S: "run-1#browse" }, seq: { N: "1" }, body: { S: { type: "scope_started", scopeId: "browse" } },
+        expires_at: { N: "1767830400" } } },
+      { TableName: "ev", Item: { pk: { S: "run-1#browse" }, seq: { N: "2" }, body: { S: stepDone }, expires_at: { N: "1767830400" } } },
+    ]);
+  } finally {
+    for (const [k, v] of [["EVENTS_DDB_TABLE", saved.t], ["RUN_ID", saved.r], ["SCOPE_ID", saved.s]] as const) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  }
+});
+
 test("空串 EVENTS_DDB_TABLE 当作未注入（|| undefined）→ 走 fd 态（回落 fd 1）", () => {
   const saved = process.env.EVENTS_DDB_TABLE;
   process.env.EVENTS_DDB_TABLE = "";

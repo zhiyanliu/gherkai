@@ -161,7 +161,10 @@ def _read_ssm(ssm, path: str) -> str | None:
 
 
 def _put_ssm(ssm, path: str, value: str) -> None:
-    """写一个 String 参数（覆盖语义——「最后写者赢」，孤儿由清理 pass 回收，ADR 0038 不变量）。"""
+    """写一个 String 参数（覆盖语义——「最后写者赢」，孤儿由清理 pass 回收，ADR 0038 不变量）。
+
+    整条换新：写下的是调用方给的整份值，不读原值。对应关系记录的重派生由调用方先读后写、自己带回不认识的键
+    （ADR 0037 决策 7「写的一方」）。"""
     ssm.put_parameter(Name=path, Value=value, Type="String", Overwrite=True)
 
 

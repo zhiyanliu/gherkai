@@ -100,6 +100,59 @@ def test_ddb_state_putitem(monkeypatch):
         assert now + ttl_7d - 60 <= it["expires_at"] <= now + ttl_7d + 60
 
 
+_STEP_DONE = {"type": "step_done", "scenarioId": "s:0", "stepIndex": 0, "status": "failed", "votes": {"yes": 1, "total": 3},
+              "errorType": "assertion_failed", "message": "断言未过"}
+
+
+def test_ddb_state_items_read_back_whole_from_the_events_table(monkeypatch):
+    """DDB 态写下的 events 条目读回整份（ADR 0037 决策 7「机械护栏（暂不做）」的前提；条目形态归 worker 协议版本管，ADR 0024「DynamoDB
+    作 events-out 传输」节「条目形态」条）：经 moto 上的真实 put_item 写进表、按键读回的全部属性与逐项写出的字面量相等，body 是事件的
+    JSON 行，expires_at 是写入时刻加 7 天的整秒。写入时刻取自替换掉的时钟。"""
+    import types
+
+    import boto3
+    from moto import mock_aws
+
+    from gherkai_worker_novaact.lib import event_sink
+
+    for name, value in (("AWS_ACCESS_KEY_ID", "testing"), ("AWS_SECRET_ACCESS_KEY", "testing"), ("AWS_REGION", "us-east-1"),
+                        ("EVENTS_DDB_TABLE", "ev"), ("RUN_ID", "run-1"), ("SCOPE_ID", "browse")):
+        monkeypatch.setenv(name, value)
+    for name in ("AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_ENDPOINT_URL", "EVENTS_FD"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(event_sink, "time", types.SimpleNamespace(time=lambda: 1_767_225_600.25))
+    with mock_aws():
+        table = boto3.resource("dynamodb", region_name="us-east-1").create_table(
+            TableName="ev", KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "seq", "KeyType": "RANGE"}],
+            AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "seq", "AttributeType": "N"}],
+            BillingMode="PAY_PER_REQUEST")
+        sink = EventSink.from_env(log=_unused_log)
+        sink.emit({"type": "scope_started", "scopeId": "browse"})
+        sink.emit(_STEP_DONE)
+        items = [table.get_item(Key={"pk": "run-1#browse", "seq": seq}, ConsistentRead=True)["Item"] for seq in (1, 2)]
+    assert [{**item, "body": json.loads(item["body"])} for item in items] == [
+        {"pk": "run-1#browse", "seq": 1, "body": {"type": "scope_started", "scopeId": "browse"}, "expires_at": 1_767_830_400},
+        {"pk": "run-1#browse", "seq": 2, "body": _STEP_DONE, "expires_at": 1_767_830_400},
+    ]
+
+
+def test_fd_state_lines_read_back_whole(tmp_path, monkeypatch):
+    """fd 态写出的事件行读回整份：每条事件恰是一行以换行结尾的 JSON，内容与写出的事件相等。"""
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cli" / "tests"))
+    from _exits import json_lines
+
+    f = tmp_path / "events.jsonl"
+    fd = os.open(str(f), os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+    monkeypatch.setenv("EVENTS_FD", str(fd))
+    sink = EventSink.from_env(log=_unused_log)
+    sink.emit({"type": "scope_started", "scopeId": "browse"})
+    sink.emit(_STEP_DONE)
+    assert json_lines(f.read_text(encoding="utf-8")) == [{"type": "scope_started", "scopeId": "browse"}, _STEP_DONE]
+
+
 def test_ddb_state_binds_target_table_name(monkeypatch):
     # env→目标表接线（对称 Midscene event-sink.test.ts 断言 TableName=='ev'）：EVENTS_DDB_TABLE 必须真被用作
     # .Table(name) 的目标。上一条测试绕过了 _ddb()（直塞 _client），故表名接线无覆盖——若 _ddb() 绑错表名/读错

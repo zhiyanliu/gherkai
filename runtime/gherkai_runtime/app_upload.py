@@ -139,6 +139,9 @@ def ensure_app_object(bucket: str, file: Path, *, managed: bool, s3, now: dateti
     if last_modified is not None and now - last_modified <= reuse_window():
         return AppLocation(bucket, key, sha, uploaded=False, refreshed=False, bucket_region=region)
     try:
+        # 同键刷新整套替换对象的元数据与 tag（两个 Directive 都取 REPLACE），属整条换新：对象上原有的、本版本不认识的 tag 不带回（ADR
+        # 0037 决策 7「写的一方」）。被产物桶的生命周期规则匹配的 tag 归云端后端接口版本，新增这样的 tag 要加号（同一决策「加号的纪律」
+        # 第 3 问）
         s3.copy_object(Bucket=bucket, Key=key, CopySource={"Bucket": bucket, "Key": key},
                        MetadataDirective="REPLACE", TaggingDirective="REPLACE", Tagging=_names.APP_OBJECT_TAG)
         return AppLocation(bucket, key, sha, uploaded=False, refreshed=True, bucket_region=region)

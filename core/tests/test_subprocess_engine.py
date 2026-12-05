@@ -19,6 +19,9 @@ from gherkai_core.schedule import Execution, schedule, ScheduleOpts
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.fake_engine import FAR_DEADLINE, CollectSink, scope_done_processed
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import json_lines  # noqa: E402
+
 _WORKER = str(Path(__file__).parent / "fixtures" / "echo_worker.py")
 
 
@@ -924,6 +927,22 @@ def _wrapper_engine(mode: str, wrapper: str, pid_file: str) -> SubprocessEngine:
 
 def _grandchild_pid(pid_file: str) -> int:
     return int(Path(pid_file).read_text(encoding="utf-8").split()[0])
+
+
+def test_the_job_line_reaches_the_worker_stdin_whole(tmp_path):
+    """本机起 worker 时写进它 stdin 的 job 行读回整份：worker 收到的字节恰是一行以换行结尾的 JSON，内容与逐键写出的 job 行相等，与
+    云端写进 jobs-in/ 对象的是同一行（ADR 0024「worker 协议版本与 job 行的键」）。这里的 worker 把 stdin 原样写进一个文件再退出。"""
+    import os
+
+    from tests.test_fargate_engine import DEVICE_APP_JOB_LINE, _device_app_job
+
+    received = tmp_path / "stdin.bin"
+    script = ("import os,sys; open(os.environ['STDIN_COPY'], 'wb').write(sys.stdin.buffer.read()); fd=int(os.environ['EVENTS_FD']); "
+              "os.write(fd, b'{\"type\": \"scope_done\", \"scopeId\": \"x\"}\\n')")
+    engine = SubprocessEngine(cmd=[sys.executable, "-c", script], env={**os.environ, "STDIN_COPY": str(received)})
+    _handle, events = engine.run_scope(_device_app_job())
+    assert [e.type for e in events] == ["scope_done"]
+    assert json_lines(received.read_bytes().decode("utf-8")) == [DEVICE_APP_JOB_LINE]
 
 
 def test_worker_env_carries_owner_pid():

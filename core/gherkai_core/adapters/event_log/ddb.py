@@ -172,7 +172,10 @@ class DdbEventLog:
         超时哨兵开头（ADR 0034「job timeout」节归因链），即发过超时的停止请求；reason：平台侧归因串（`stopCode: stoppedReason`），随
         退出码哨兵一起带。云端 tick 的 launch 失败补偿也经这里写 reason（「起 worker 失败：异常文本」，退出码未知，与前台起 worker 失败同一组
         输入）。exited_at：退出时刻（带时区）。观察者与超时处置写 task 对象里的执行停止时刻（同一个 task 两处取到同一个值，同键先后
-        写入内容不变），launch 失败补偿写失败的那一刻。写入方只记事实，是否已过截止时刻由投影判断。可选的三项都 omit-when-empty。"""
+        写入内容不变），launch 失败补偿写失败的那一刻。写入方只记事实，是否已过截止时刻由投影判断。可选的三项都 omit-when-empty。
+
+        整条换新（ADR 0037 决策 7「写的一方」）：一次不带条件的 PutItem 写下整条，键上原有条目的属性（含本版本不认识的）不带回。给
+        退出记录加属性时，要论证这样的覆盖写不会丢掉它（同一决策「加号的纪律」第 3 问）。"""
         item = {**self._exit_key(scope_id), ITEM_TYPE_ATTR: {"S": EXIT_ITEM_TYPE}}
         if exit_code is not None:
             item[EXIT_CODE_ATTR] = {"N": str(exit_code)}
@@ -188,7 +191,8 @@ class DdbEventLog:
         """补写判为超时的未知退出（不带退出码与退出时刻，带 `timed_out`），只在这个 scope 还没有退出记录时写入：PutItem 带
         `attribute_not_exists` 条件，「没有」的判断与写入是同一次条件写。条件不成立（退出记录已在）时不报错、返回 False；写成返回 True。
         云端超时处置找不到 task 时直接调它（不经 `reconcile.EventLog` 协议，推进步骤不补写）：观察者恰在超时处置查过之后、写入之前落下
-        真实的退出记录时，补写不成立，观察到的退出不被盖掉（ADR 0034「job timeout」节「`timed_out` 归因链」）。"""
+        真实的退出记录时，补写不成立，观察到的退出不被盖掉（ADR 0034「job timeout」节「`timed_out` 归因链」）。写成时写下的是整条，
+        与 `record_exit` 同属整条换新；已有条目时不改它。"""
         try:
             self._client.put_item(
                 TableName=self._table_name,

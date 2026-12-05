@@ -1,8 +1,10 @@
 """RunStore / ResultStore local adapter + serialize 单测（ADR 0016 三层切分）：definition、运行态与判定明细往返；run 的结果
-（RunResult）只有写端，核对 to_dict 的输出形态。"""
+（RunResult）只有写端，核对 to_dict 的输出形态。本机的提交记录与运行态经各写入口写下之后读回整份、与字面量比对，读的各入口忽略
+不认识的键（ADR 0037 决策 7「读的一方」与「机械护栏（暂不做）」的前提）。"""
 import copy
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -920,6 +922,104 @@ def test_run_meta_deadline_at_round_trip_through_dict_and_local_store(tmp_path: 
     assert store.load_run_meta("dl").deadline_at == r.run_meta.deadline_at
 
 
+# ---- 提交记录读回整份（ADR 0037 决策 7「机械护栏（暂不做）」的前提：记录由手写映射写出，读回的整份与字面量比对）----
+
+_ARN_MIDSCENE_TD = "arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-midscene-worker:3"
+_PROJECT_ARN = "arn:aws:devicefarm:us-west-2:123456789012:project:p"
+_DEVICE_ARN = "arn:aws:devicefarm:us-west-2::device:D1"
+_WARMUP_URL = "https://h.example/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=T"
+
+
+def _full_meta(run_id: str) -> RunMeta:
+    """run 级可省的各项都有值、两种 step 参数与设备应用目标都在的运行定义：读回整份比对用它，哪一个键漏写、改名或改了写法都照得出。
+    额外请求头已按写端规范化的次序给出（规范化另有用例），读回的运行定义因而与它相等。"""
+    from gherkai_core.model import AppRef, DeviceFarmRequest, StepArgument, Target
+
+    desktop = Job(scope_id="features/wiki.feature:6", scope_name="wiki", engine="midscene", assertion_votes=3, timeout_s=300.0,
+                  scenarios=(Scenario(id="features/wiki.feature:6", name="搜索", steps=(
+                      Step(0, "Given", '"https://x"'),
+                      Step(1, "When", "填表", StepArgument(kind="dataTable", rows=(("k", "v"), ("", "空")))),
+                      Step(2, "Then", "看到", StepArgument(kind="docString", content="第一行\n第二行")),
+                  )),))
+    device = Job(scope_id="登录场景", scope_name="登录", engine="midscene", timeout_s=1500.0,
+                 scenarios=(Scenario(id="features/login.feature:3", name="登录", steps=(Step(0, "Given", "打开应用"),)),),
+                 target=Target(device="ios", ui_kind="app", app=AppRef(alias="shop", app_id="com.example.Shop", bucket="b",
+                                                                      key="apps/ab/shop.ipa", sha256="ab" * 32)),
+                 device_request=DeviceFarmRequest(project_arn=_PROJECT_ARN, device_arn=_DEVICE_ARN, billing_method="UNMETERED",
+                                                  acquire_timeout_s=900.0))
+    return RunMeta(run_id=run_id, created_at="2026-06-29T00:00:00Z", jobs=(desktop, device), deadline_at="2026-06-29T02:15:00+00:00",
+                   worker_protocol_version=2, extra_http_headers=(("ngrok-skip-browser-warning", "1"), ("x-tunnel", "b")),
+                   max_concurrency=2, steps_dir="/abs/project/steps", worker_variant="login",
+                   worker_task_defs={"midscene": _ARN_MIDSCENE_TD}, cli_version="1.5.0", session_warmup_url=_WARMUP_URL)
+
+
+def _full_meta_record(run_id: str) -> dict:
+    """`_full_meta(run_id)` 写出的提交记录（本机 run_meta.json 的内容），逐键写出。"""
+    return {
+        "schema_version": 2, "cli_version": "1.5.0", "worker_protocol_version": 2, "run_id": run_id,
+        "created_at": "2026-06-29T00:00:00Z", "deadline_at": "2026-06-29T02:15:00+00:00",
+        "jobs": [
+            {"scope_id": "features/wiki.feature:6", "scope_name": "wiki", "engine": "midscene",
+             "scenarios": [{"id": "features/wiki.feature:6", "name": "搜索", "steps": [
+                 {"index": 0, "keyword": "Given", "text": '"https://x"'},
+                 {"index": 1, "keyword": "When", "text": "填表", "argument": {"kind": "dataTable", "rows": [["k", "v"], ["", "空"]]}},
+                 {"index": 2, "keyword": "Then", "text": "看到", "argument": {"kind": "docString", "content": "第一行\n第二行"}},
+             ]}],
+             "assertion_votes": 3, "timeout_s": 300.0, "target": {"device": "desktop", "ui_kind": "web"}, "device_request": None},
+            {"scope_id": "登录场景", "scope_name": "登录", "engine": "midscene",
+             "scenarios": [{"id": "features/login.feature:3", "name": "登录", "steps": [
+                 {"index": 0, "keyword": "Given", "text": "打开应用"}]}],
+             "assertion_votes": 1, "timeout_s": 1500.0,
+             "target": {"device": "ios", "ui_kind": "app", "app": {"alias": "shop", "app_id": "com.example.Shop", "bucket": "b",
+                                                                   "key": "apps/ab/shop.ipa", "sha256": "ab" * 32}},
+             "device_request": {"provider": "aws-device-farm", "billing_method": "UNMETERED", "project_arn": _PROJECT_ARN,
+                                "acquire_timeout_s": 900.0, "device_arn": _DEVICE_ARN}},
+        ],
+        "extra_http_headers": {"ngrok-skip-browser-warning": "1", "x-tunnel": "b"},
+        "max_concurrency": 2, "steps_dir": "/abs/project/steps", "worker_variant": "login",
+        "worker_task_defs": {"midscene": _ARN_MIDSCENE_TD}, "session_warmup_url": _WARMUP_URL,
+    }
+
+
+def _with_unknown_definition_keys(record: dict) -> dict:
+    """提交记录的一份副本，顶层与嵌套的各层（job、scenario、step、step 参数、测试目标、应用条目、设备请求）各多一个本读端不认识的键。"""
+    d = copy.deepcopy(record)
+    d["written_by_a_later_release"] = {"x": [1, 2]}
+    desktop, device = d["jobs"]
+    desktop["future_job_key"] = 1
+    desktop["scenarios"][0]["future_scenario_key"] = "y"
+    desktop["scenarios"][0]["steps"][1]["future_step_key"] = None
+    desktop["scenarios"][0]["steps"][1]["argument"]["future_argument_key"] = [True]
+    device["target"]["future_target_key"] = {"nested": {"deeper": 1}}
+    device["target"]["app"]["future_app_key"] = "z"
+    device["device_request"]["future_request_key"] = 0.5
+    return d
+
+
+def test_a_local_commit_record_reads_back_whole_as_written(tmp_path: Path, lock_holder):
+    """本机建 run 写下的 run_meta.json 读回整份，与逐键写出的字面量相等：每个必有键都在，不适用的写 null，额外请求头写成对象，设备
+    请求在 deviceArn 与 osVersion 之间只写给出的那一个。"""
+    LocalRunStore(tmp_path, lock_holder=lock_holder).create_run(
+        _full_meta("run-w"), RunState(run_id="run-w", status=Status.PENDING, jobs={
+            "features/wiki.feature:6": JobState("features/wiki.feature:6", Status.PENDING), "登录场景": JobState("登录场景", Status.PENDING)}))
+    assert json.loads((tmp_path / "run-w" / "run_meta.json").read_bytes()) == _full_meta_record("run-w")
+
+
+def test_reading_a_local_commit_record_ignores_keys_it_does_not_know(tmp_path: Path, lock_holder):
+    """本机读提交记录的两个入口（读整份运行定义、读头）对顶层与嵌套各层多出的不认识的键都忽略（ADR 0037 决策 7「读的一方」）：读出的
+    与同一份不带这些键的记录相同，也与写出它的运行定义相同。"""
+    store = LocalRunStore(tmp_path, lock_holder=lock_holder)
+    path = tmp_path / "run-w" / "run_meta.json"
+    store.create_run(_full_meta("run-w"), RunState(run_id="run-w", status=Status.PENDING, jobs={
+        "features/wiki.feature:6": JobState("features/wiki.feature:6", Status.PENDING), "登录场景": JobState("登录场景", Status.PENDING)}))
+    reads = {}
+    for name, record in (("plain", _full_meta_record("run-w")), ("with-unknown", _with_unknown_definition_keys(_full_meta_record("run-w")))):
+        path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        reads[name] = (outcome(store.load_run_meta, "run-w"), outcome(store.peek_definition_header, "run-w"))
+    assert reads["with-unknown"] == reads["plain"] == (
+        _full_meta("run-w"), (2, "1.5.0", datetime(2026, 6, 29, 2, 15, tzinfo=timezone.utc)))
+
+
 
 @pytest.mark.parametrize("bad", [None, "", "not-a-time", "2026-06-29T02:15:00", 1767229200, ["2026-06-29T02:15:00+00:00"]])
 def test_run_meta_deadline_at_must_be_a_timezone_aware_iso_time(bad):
@@ -1185,6 +1285,151 @@ def test_run_state_jobs_map_round_trip(tmp_path: Path, lock_holder):
     got = store.load_run_state("map-run")
     assert got is not None and got == state
     assert isinstance(got.jobs, dict)
+
+
+# ---- 运行态读回整份（ADR 0037 决策 7「机械护栏（暂不做）」的前提）：经每个写入口写下之后，读回的整份记录与字面量比对 ----
+
+_T0, _T1, _T2, _T3 = "2026-07-01T00:00:00Z", "2026-07-01T00:00:01Z", "2026-07-01T00:04:00Z", "2026-07-01T00:10:00Z"
+_RID = "0123456789abcdef"
+_ADVANCER_EXITED = "执行这个 run 的 gherkai 进程已退出"
+
+
+def _abc_meta(run_id: str) -> RunMeta:
+    """三个 job（a、b、c）的运行定义；记下的 worker 修订供云端运行态摊成顶层属性。"""
+    return RunMeta(run_id=run_id, created_at=_T0, jobs=tuple(_job_def(s, s, "novaact") for s in ("a", "b", "c")),
+                   deadline_at="2026-07-01T02:00:00+00:00", worker_protocol_version=2,
+                   worker_task_defs={"novaact": "arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-novaact-worker:7"})
+
+
+def _create_abc(store, run_id: str) -> None:
+    store.create_run(_abc_meta(run_id), RunState(run_id=run_id, status=Status.PENDING, started_at=_T0,
+                                                 jobs={s: JobState(s, Status.PENDING) for s in ("a", "b", "c")}))
+
+
+# 运行态的各写入口依次写同一个 run：建 run，认领 a、b，执行中的写给 a 记下会话，投影推进水位、给 b 记下会话，终态写记下 a 的终态与
+# 点名的标识，结束写结束 b 与 c。每一步给出（名字, 调用, 调用的返回值）；两个 run store 的用例都按这个次序写，各自比对读回的整份记录。
+_STATE_WRITES = [
+    ("create_run", lambda store: _create_abc(store, "run-s"), None),
+    ("try_claim_job a", lambda store: store.try_claim_job("run-s", "a", claimed_at=_T1), True),
+    ("try_claim_job b", lambda store: store.try_claim_job("run-s", "b", claimed_at=_T1), True),
+    ("update_job_state", lambda store: store.update_job_state("run-s", JobState("a", Status.RUNNING, session_id="sess-a",
+                                                                                claimed_at=_T1)), True),
+    ("project_state", lambda store: store.project_state("run-s", RunState(
+        run_id="run-s", status=Status.RUNNING, high_water_mark=3,
+        jobs={"a": JobState("a", Status.RUNNING, session_id="sess-a"), "b": JobState("b", Status.RUNNING, session_id="sess-b"),
+              "c": JobState("c", Status.PENDING)})), True),
+    ("commit_job_states", lambda store: store.commit_job_states("run-s", [
+        JobState("a", Status.PASSED, session_id="sess-a", claimed_at=_T1, result_id=_RID)], ended_at=_T2), CommitOutcome.OPEN),
+    ("end_run", lambda store: store.end_run("run-s", RUN_ENDINGS["settle-advancer-exited"], ended_at=_T3), True),
+]
+
+# 本机 run_state.json 在上面每一步之后的整份内容（建 run 的实例带后台执行标记）。本机 job 条目的会话键恒在、没有会话时为 null（ADR
+# 0030 决定四里 run_state.json 的落盘形态），云端条目没有会话时省去这个属性
+_LOCAL_STATE_AFTER = {
+    "create_run": {"detached": True, "run_id": "run-s", "status": "pending", "started_at": _T0, "claim_count": 0, "jobs": [
+        {"scope_id": "a", "status": "pending", "session_id": None},
+        {"scope_id": "b", "status": "pending", "session_id": None},
+        {"scope_id": "c", "status": "pending", "session_id": None}]},
+    "try_claim_job a": {"detached": True, "run_id": "run-s", "status": "running", "started_at": _T0, "claim_count": 1, "jobs": [
+        {"scope_id": "a", "status": "running", "session_id": None, "claimed_at": _T1},
+        {"scope_id": "b", "status": "pending", "session_id": None},
+        {"scope_id": "c", "status": "pending", "session_id": None}]},
+    "try_claim_job b": {"detached": True, "run_id": "run-s", "status": "running", "started_at": _T0, "claim_count": 2, "jobs": [
+        {"scope_id": "a", "status": "running", "session_id": None, "claimed_at": _T1},
+        {"scope_id": "b", "status": "running", "session_id": None, "claimed_at": _T1},
+        {"scope_id": "c", "status": "pending", "session_id": None}]},
+    "update_job_state": {"detached": True, "run_id": "run-s", "status": "running", "started_at": _T0, "claim_count": 2, "jobs": [
+        {"scope_id": "a", "status": "running", "session_id": "sess-a", "claimed_at": _T1},
+        {"scope_id": "b", "status": "running", "session_id": None, "claimed_at": _T1},
+        {"scope_id": "c", "status": "pending", "session_id": None}]},
+    "project_state": {"detached": True, "run_id": "run-s", "status": "running", "started_at": _T0, "high_water_mark": 3,
+                      "claim_count": 2, "jobs": [
+        {"scope_id": "a", "status": "running", "session_id": "sess-a", "claimed_at": _T1},
+        {"scope_id": "b", "status": "running", "session_id": "sess-b", "claimed_at": _T1},
+        {"scope_id": "c", "status": "pending", "session_id": None}]},
+    "commit_job_states": {"detached": True, "run_id": "run-s", "status": "running", "started_at": _T0, "high_water_mark": 3,
+                          "claim_count": 2, "jobs": [
+        {"scope_id": "a", "status": "passed", "session_id": "sess-a", "claimed_at": _T1, "result_id": _RID},
+        {"scope_id": "b", "status": "running", "session_id": "sess-b", "claimed_at": _T1},
+        {"scope_id": "c", "status": "pending", "session_id": None}]},
+    "end_run": {"detached": True, "run_id": "run-s", "status": "aborted", "started_at": _T0, "ended_at": _T3, "high_water_mark": 3,
+                "message": f"{_ADVANCER_EXITED}（已记为已结束）", "claim_count": 2, "jobs": [
+        {"scope_id": "a", "status": "passed", "session_id": "sess-a", "claimed_at": _T1, "result_id": _RID},
+        {"scope_id": "b", "status": "aborted", "session_id": "sess-b", "claimed_at": _T1,
+         "message": f"{_ADVANCER_EXITED}，job 没有结果（已记为已结束）"},
+        {"scope_id": "c", "status": "skipped", "session_id": None, "message": f"{_ADVANCER_EXITED}，job 没有启动（已记为已结束）"}]},
+}
+
+
+def test_each_local_write_entry_leaves_the_whole_run_state_as_written(tmp_path: Path, lock_holder):
+    """本机运行态的每个写入口写下之后，读回 run_state.json 的整份内容，与逐键写出的字面量相等：可省的键（起止时刻、水位、run 级与
+    job 级说明、认领时刻、点名的标识）只在有值时出现；job 条目的会话键恒在，没有会话时为 null；认领计数恒在；后台执行标记由建 run
+    写下、之后的写都带回。"""
+    store = LocalRunStore(tmp_path, detached=True, lock_holder=lock_holder)
+    path = tmp_path / "run-s" / "run_state.json"
+    written = []
+    for name, write, returned in _STATE_WRITES:
+        written.append((name, write(store), json.loads(path.read_bytes())))
+    assert written == [(name, returned, _LOCAL_STATE_AFTER[name]) for name, _write, returned in _STATE_WRITES]
+
+
+# 别的写方写下、本版本不认识的键：运行态顶层一个，每个 job 条目各一个（键名或值各不相同，带回到别的条目或顶层时照得出）
+_UNKNOWN_TOP_LEVEL = {"launcher": {"pid_namespace": "ns-1", "pid": 4242, "start_time": "123456", "host": "dev-box"}}
+_UNKNOWN_IN_ENTRY = {"a": {"future_note": {"origin": "future-writer", "n": 1}}, "b": {"future_note": {"origin": "future-writer", "n": 2}},
+                     "c": {"future_flag": True}}
+
+
+def _with_unknown_local_keys(record: dict) -> dict:
+    """本机运行态 record 的一份副本：顶层与按 scope_id 的各 job 条目里加上上面那些不认识的键。"""
+    return {**record, **_UNKNOWN_TOP_LEVEL,
+            "jobs": [{**entry, **_UNKNOWN_IN_ENTRY[entry["scope_id"]]} for entry in record["jobs"]]}
+
+
+def test_each_local_write_entry_carries_back_keys_it_does_not_know(tmp_path: Path, lock_holder):
+    """本机运行态的改写入口原样保留不认识的部分（ADR 0037 决策 7「写的一方」本机运行态一条）：建 run 之后把 run_state.json 换成同一份
+    内容、顶层与每个 job 条目里各多一个不认识的键，之后按上一条的次序经每个改写入口写一次，读回的整份内容与上一条的字面量加上这些键
+    相等：键在原位、值不变，不被并进别的条目或顶层，模型键取这次写算出的值。"""
+    store = LocalRunStore(tmp_path, detached=True, lock_holder=lock_holder)
+    path = tmp_path / "run-s" / "run_state.json"
+    (_create, create, _created), *rewrites = _STATE_WRITES
+    create(store)
+    path.write_text(json.dumps(_with_unknown_local_keys(_LOCAL_STATE_AFTER["create_run"])), encoding="utf-8")
+    written = []
+    for name, write, _returned in rewrites:
+        written.append((name, write(store), json.loads(path.read_bytes())))
+    assert written == [(name, returned, _with_unknown_local_keys(_LOCAL_STATE_AFTER[name])) for name, _write, returned in rewrites]
+
+
+def _running_state_record(run_id: str) -> dict:
+    """一份执行中的本机运行态（run_state.json 的内容）：a 已认领、带会话，b 还没有启动。"""
+    return {"run_id": run_id, "status": "running", "started_at": _T0, "high_water_mark": 3, "claim_count": 1, "jobs": [
+        {"scope_id": "a", "status": "running", "session_id": "sess-a", "claimed_at": _T1}, {"scope_id": "b", "status": "pending"}]}
+
+
+def test_reading_a_local_run_state_ignores_keys_it_does_not_know(tmp_path: Path, lock_holder):
+    """本机读运行态的三个入口（读整份、先判断是否已结束的读、列举）对顶层与 job 条目里多出的不认识的键都忽略（ADR 0037 决策 7「读的
+    一方」）：读出的与同一份不带这些键的记录相同。"""
+    store = LocalRunStore(tmp_path, lock_holder=lock_holder)
+    store.create_run(_abc_meta("run-u"), RunState(run_id="run-u", status=Status.PENDING,
+                                                 jobs={s: JobState(s, Status.PENDING) for s in ("a", "b", "c")}))
+    path = tmp_path / "run-u" / "run_state.json"
+    plain = _running_state_record("run-u")
+    unknown = copy.deepcopy(plain)
+    unknown["written_by_a_later_release"] = {"x": [1]}
+    unknown["jobs"][0]["future_note"] = {"origin": "future-writer", "n": 3}
+    unknown["jobs"][1]["future_flag"] = True
+    reads = {}
+    for name, record in (("plain", plain), ("with-unknown", unknown)):
+        path.write_text(json.dumps(record), encoding="utf-8")
+        reads[name] = (outcome(store.load_run_state, "run-u"), outcome(store.load_run_state_unless_finished, "run-u"),
+                       outcome(store.list_runs, [Status.RUNNING], limit=None))
+    from gherkai_core.model import RunListing, RunStateRead
+
+    state = RunState(run_id="run-u", status=Status.RUNNING, started_at=_T0, high_water_mark=3, claim_count=1, jobs={
+        "a": JobState("a", Status.RUNNING, session_id="sess-a", claimed_at=_T1), "b": JobState("b", Status.PENDING)})
+    assert reads["with-unknown"] == reads["plain"] == (state, RunStateRead(status=Status.RUNNING, state=state), [
+        RunListing(run_id="run-u", status=Status.RUNNING, state=state, detached=False, header=(2, None),
+                   deadline_at=datetime(2026, 7, 1, 2, 0, tzinfo=timezone.utc))])
 
 
 def test_step_message_survives_round_trip_and_missing_key_is_none():
