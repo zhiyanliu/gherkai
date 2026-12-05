@@ -70,6 +70,7 @@ RETIRED_TERMS_WORDS = (
     "本批", "这一批", "整批",
     "深层链接", "深链", "隧道预热", "设备会话", "真机会话",
     "CAS 抢占", "CAS claim", "CAS 认领",
+    "per-run 进程", "per-run 推进进程", "per-run 推进器",
 )
 RETIRED_TERMS = re.compile("|".join(re.escape(w) for w in RETIRED_TERMS_WORDS))
 # 注释与 docstring 用的退役表去掉「批」义三词：Lambda 与 Stream 侧的注释里「本批 / 整批」指 DynamoDB Stream 一次投递的

@@ -8,7 +8,7 @@ worker 事件（原始 ADR 0024 JSON 行 + worker 段单调 seq）+ 平台侧退
 
 **表结构镜像 DDB events 表**（[0024]/[0034]）：
 - events 表：(scope_id, seq) 复合主键，line 存原始 JSON 行，emit_ts 存 worker emit 墙钟（reduce_event 的 now）。
-  worker 段单调数值 seq——per-run 进程读 fd3 时按到达顺序 1,2,3… 赋（worker 一个 scope 串行 emit）。
+  worker 段单调数值 seq——本机后台推进进程读 fd3 时按到达顺序 1,2,3… 赋（worker 一个 scope 串行 emit）。
 - exits 表：(scope_id) 主键，exit_code（NULL 表示退出码未知：tick 的 launch 失败补偿、启动器因事件流截断而停掉 worker、wait 取不到退出码时出现；
   投影判 ERROR、非宽限）+ timed_out（超时标志：发过超时的停止请求，来源见 record_exit 与 [0034]「job timeout」节）+
   reason（退出原因的归因串：本机由 tick 的 launch 失败补偿写「起 worker 失败：异常文本」；观察到真实退出码的记录不带）+ exited_at（退出时刻，UTC 的 ISO 串，经 `serialize.instant_to_iso` 写、`instant_from_iso` 读；NULL 表示没有可观察的
@@ -56,7 +56,7 @@ DB_PATH_MAX_BYTES: Final = 504
 
 
 class SqliteEventLog:
-    """本机 SQLite 事件日志（组合根注入路径；per-run 进程写、reconciler 读）。"""
+    """本机 SQLite 事件日志（组合根注入路径；本机后台推进进程写、reconciler 读）。"""
 
     def __init__(self, db_path: str | Path) -> None:
         self._path = Path(db_path)
@@ -77,7 +77,7 @@ class SqliteEventLog:
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
-            # 多读单写并发（reconciler 读 + per-run 写）；WAL 是库文件级的持久设置，建库时设一次即可，不必每次连接都设
+            # 多读单写并发（reconciler 读 + 后台推进进程写）；WAL 是库文件级的持久设置，建库时设一次即可，不必每次连接都设
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS events ("
@@ -112,7 +112,7 @@ class SqliteEventLog:
 
     def record_exit(self, scope_id: str, exit_code: int | None, *, timed_out: bool = False,
                     reason: str | None = None, exited_at: datetime | None = None, truncation: str | None = None) -> None:
-        """写平台侧退出记录的退出信息一组（per-run 进程 proc.wait() 拿到 exitcode 后调，机制二）。按 scope_id 合并写入：退出信息
+        """写平台侧退出记录的退出信息一组（本机后台推进进程 proc.wait() 拿到 exitcode 后调，机制二）。按 scope_id 合并写入：退出信息
         覆盖同键已有的那一组，「事件流截断」一项只在传入时写下，已有的不被清除（见模块头 exits 表一段）。
 
         timed_out：发过超时的停止请求（本机启动器的检查线程到点停过 worker，ADR 0034「job timeout」节归因链），或事件流截断时启动器
@@ -160,7 +160,7 @@ class SqliteEventLog:
         return _records_from_rows(rows, exits)
 
     def max_seq(self, scope_id: str) -> int:
-        """某 scope 当前 events 的 max seq（per-run 进程读 fd3 时续号用；空 → 0）。"""
+        """某 scope 当前 events 的 max seq（本机后台推进进程读 fd3 时续号用；空 → 0）。"""
         with self._connect() as conn:
             row = conn.execute("SELECT MAX(seq) FROM events WHERE scope_id = ?", (scope_id,)).fetchone()
             return row[0] or 0 if row else 0

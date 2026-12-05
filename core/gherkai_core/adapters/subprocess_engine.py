@@ -109,7 +109,7 @@ class SubprocessWorkerHandle:
     def wait(self, timeout: float | None = None) -> int:
         """阻塞等 worker 退出、返回 returncode（ADR 0034：local 无状态批量运行的退出观察者用）。
 
-        per-run 进程的 SubprocessLauncher 消费完 fd3 事件流后调此拿 exitcode 写 task_exited——扮演
+        本机后台推进进程的 SubprocessLauncher 消费完 fd3 事件流后调此拿 exitcode 写 task_exited——扮演
         「平台侧退出观察者」（cloud 对位是 ECS STOPPED 事件 payload 的 exitCode）。同步 run 的事件迭代路径不用（那条走
         schedule 迭代事件流、_read_events 内部 proc.wait）；同步 run 的事件记录器在 stop 之后带 timeout 调它取退出码
         （ADR 0042 决策七）：stop 发出 SIGKILL 之后只有界等组长被回收（`_reap_after_kill`），到点时 poll 仍可能看不到码。timeout 到期抛

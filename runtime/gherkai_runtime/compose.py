@@ -155,7 +155,7 @@ def now_iso() -> str:
     """`now()` 的记录写法：RunState/RunMeta 的一切时间戳走它（写法本身是 `serialize.instant_to_iso`，落库服务写认领时刻也用它，
     同一份运行态里的时刻只有一种写法）。
 
-    三个宿主（cli 前台 run / local per-run 进程 / 推进器 Lambda）全调本函数——曾各写一份 `_now_iso`、
+    三个宿主（cli 前台 run / 本机后台推进进程 / 推进器 Lambda）全调本函数——曾各写一份 `_now_iso`、
     两种 ISO 格式（`isoformat()` 带微秒+`+00:00` vs `strftime` 的 `…Z`），同一份 RunState 内 started_at 与
     claimed_at/ended_at 格式不同，`status --json` 的机读消费者要兼容两种（ADR 0016「组合根取时钟」）。
     """

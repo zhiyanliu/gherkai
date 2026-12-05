@@ -35,7 +35,7 @@
 | worker 侧的 step 执行、证据抽取、收尾排空、确定性 step 注册表 | **worker 镜像** | 云端执行的仍是旧行为（例如没有 `kind=evidence` 的证据），本机 `run --backend local` 已是新行为 |
 | 使用方自写的确定性 step | **worker 镜像**（构建进镜像；云端不读提交侧 `--steps-dir`，传入该参数只警告、不拦截） | 云端执行的仍是镜像里那套旧 step |
 | 资源形态：cpu/memory、`stopTimeout`、日志保留、GSI、Stream filter、IAM | **stack** | 资源未变更；且已有 variant 的 revision 仍由旧模板派生（见 §4「重派生」条） |
-| 部署侧 per-run 并发 cap、产物前缀 `REPORT_DIR`、子网/安全组 | **stack**（两个推进器 Lambda 的 env；cap 常量是 `BackendStack.DEPLOY_SIDE_MAX_CONCURRENCY`） | 提交侧 preflight 即时提示：超 cap 只警告，`REPORT_DIR` 不一致则以退出码 2 结束 |
+| 部署侧对单个 run 的并发上限、产物前缀 `REPORT_DIR`、子网/安全组 | **stack**（两个推进器 Lambda 的 env；cap 常量是 `BackendStack.DEPLOY_SIDE_MAX_CONCURRENCY`） | 提交侧 preflight 即时提示：超 cap 只警告，`REPORT_DIR` 不一致则以退出码 2 结束 |
 | 后端版本戳、默认 variant 指针 | **SSM** | 提交侧 skew 判定失真 / 默认 variant 解析不到（见 §4） |
 
 > 权威：[ADR 0042](../adr/0042-step-evidence-and-explain.md)「交付链」条（同一个改动的两条交付路径：Lambda asset vs worker 镜像）、[ADR 0037](../adr/0037-distribution-and-packaging.md) 决策 4（steps 目录约定）、[ADR 0034](../adr/0034-detached-batch-reconciler.md) 机制四（cap 归部署方）；step 集如何被发现与命中见 [`deterministic-step-lifecycle.md`](./deterministic-step-lifecycle.md)，证据落点见 [`artifacts-and-evidence.md`](./artifacts-and-evidence.md)，`--json` 字段清单见 [`cli-json-contract.md`](./cli-json-contract.md)。

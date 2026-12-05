@@ -70,7 +70,6 @@
 | 0021 线索图里云端块已过时的线索（写入序号、`update_job_state` 对已结束的 run 仍会写、若干行号）核销，云端块吸收完即删 | 云端一批收尾 | [0021](./0021-run-ownership-implementation-clue-map.md) |
 | 各实装批改到的文件里其余 ADR 指针的全文件核对 | 收尾一批 | 「实装」一节「收尾」块；[0019](./0019-comment-pointers-removed-pending-implementation.md) 文末 |
 | 文字与命名的小处：几个测试名还带着「finalized」的旧说法（其中两个被 ADR 0034 的 K1 名单引用，改名要同步）；ADR 0034 K1 到 K3「现有用例」的括注已经过时；提交记录版本不合的那句说明在写出版本未知时多一个空格 | 下一次文档健康复盘，或收尾一批 | 本表 |
-| 「per-run 进程」这一旧称的文字清扫：core、runtime 的注释与 `docs/internals/execution-and-reconciliation.md`、运行流程的图里仍用它指本机后台推进进程，词表里没有它。owner 2026-12-05 定退役并修 internals 文档：词表 Avoid、注释与 `docs/internals/execution-and-reconciliation.md` 传播、退役词表 | ADR 差集清理提交之后即做 | 本表 |
 | 图 `deterministic-steps-truth-sources` 里横向流的标签压在阶段的虚线边框上（布局清单第 5 条，校验器不报），要缩短标签或改版面 | 下一次改这张图时 | 本表 |
 | 测试夹具只在测试进程里挡真实隧道，挡不住子进程：现在没有会走到隧道的子进程用例，将来加这类用例时先在子进程的模块搜索路径上放一个假的 SDK | 加这类用例时 | 本表 |
 | 方法上的一条教训，要不要写进 `docs/ai-eng/` 等 owner 定：做变异核对时，替换前后的源码长度相同、又在同一秒内写入的话，解释器会沿用旧的字节码缓存，用例照旧的 code 执行而误报「没有变红」；每次核对换一个字节码缓存目录，或用长度不同的替换 | 停顿点问 owner | 本表 |

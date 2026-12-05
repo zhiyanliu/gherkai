@@ -1,7 +1,7 @@
 """纯归约投影（ADR 0034）：events → JobResult/RunState，无 I/O、无执行编排、不 import boto3。
 
 无状态批量运行（[0034](../../docs/adr/0034-detached-batch-reconciler.md)）的 core 侧纯函数层：reconciler
-（cloud Lambda / local per-run 进程两宿主）从 events 表全量重放某 run 的事件，经这里纯推演出 RunState +
+（cloud Lambda / 本机后台推进进程两宿主）从 events 表全量重放某 run 的事件，经这里纯推演出 RunState +
 各 JobResult，再由 adapter 侧条件写落库、CAS 推进。**副作用（CAS/RunTask/PutItem/落库）全在 adapter/
 组合根，本模块只吐「当前状态」与「建议动作」**（ADR 0034 core 拆分节；守 0026 纯 reducer 红线）。
 
@@ -246,7 +246,7 @@ class TaskExited:
 
     **不是 worker 的 wire 事件**（不在 model.Event union、不进 wire.py 的 worker↔core 协议）——它
     主要由平台侧退出观察者产生：云端后端下是 ECS Task STOPPED 事件的极薄 Lambda（从事件 payload 读 exitCode），
-    本机后端下是 per-run 进程 `proc.wait()`，本机同步 `run` 由 `EventRecordingEngine` 代写；另有 tick 的 launch
+    本机后端下是后台推进进程 `proc.wait()`，本机同步 `run` 由 `EventRecordingEngine` 代写；另有 tick 的 launch
     失败补偿（退出码未知，带启动失败的原因），以及云端推进器在超时处置中的补写（两个 task 列表都无踪时，补写判为超时的未知
     退出；遇到已停止却无退出记录的 task 时，按观察者同一提取函数补写）。
     走独立键空间（云端后端下是保留高位数值 SK 加属性 `item_type='exit'`——events 表 SK 是 NUMBER、字符串前缀结构上
@@ -260,7 +260,7 @@ class TaskExited:
     观察者只有一次机会看到 STOPPED，缺码时它应落 `PLATFORM_FAILED_EXIT` 哨兵 + reason。None 还来自 tick 的 launch 失败补偿
     （worker 没有启动，带 reason 与失败的时刻）、本机后台因事件流截断（事件写不进事件库、事件行解析不出）而停掉 worker（带
     truncation、当场落定的超时标志与决定停止的时刻，ADR 0042 决策七第 1 条）、补写的未知退出（带 timed_out，终结函数按超时判
-    ERROR）、per-run 进程的 `proc.wait()` 抛异常、同步 run 记录器停止后未取到码，以及老版本观察者或未知写者；终结函数
+    ERROR）、本机后台推进进程的 `proc.wait()` 抛异常、同步 run 记录器停止后未取到码，以及老版本观察者或未知写者；终结函数
     `finalize_job` 对不按超时处理的 None 判 ERROR，绝不判 RUNNING（否则 run 永久 wedge）。
     reason：退出的归因，投影进 job message 给使用方看。两种来源：观察者缺退出码、落 `PLATFORM_FAILED_EXIT` 哨兵时带平台侧归因
     （云端后端下是 `stopCode: stoppedReason`，云端 tick 按同一提取函数补写时也带）；tick 的 launch 失败补偿带「起 worker 失败：

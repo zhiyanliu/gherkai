@@ -300,9 +300,9 @@
     "semantic_hash": ""
   },
   "CONTEXT.md": {
-    "mtime": 1796058499.3055594,
-    "seen": 1796059347.8037078,
-    "ast_hash": "f2344e85065ff56f9d174b58ae45cf3a",
+    "mtime": 1796461990.508922,
+    "seen": 1796462094.0831418,
+    "ast_hash": "3d45c9cac24d39c0785ecffbe7f4bae4",
     "semantic_hash": ""
   },
   "README.md": {
@@ -408,9 +408,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0016-execution-architecture-core-lib-run-model.md": {
-    "mtime": 1796460855.2907584,
-    "seen": 1796461744.095802,
-    "ast_hash": "900e8f8291d5315eba777e3c3186ca28",
+    "mtime": 1796462015.6469135,
+    "seen": 1796462094.083159,
+    "ast_hash": "630d39050295da8d8b2f8307be1b29fc",
     "semantic_hash": ""
   },
   "docs/adr/0021-local-cucumber-patch-step-keyword-disambiguation.md": {
@@ -480,9 +480,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0034-detached-batch-reconciler.md": {
-    "mtime": 1796359906.8434765,
-    "seen": 1796359937.575998,
-    "ast_hash": "ad257823109fbe58b3ff55f648ae6790",
+    "mtime": 1796461990.5115986,
+    "seen": 1796462094.083168,
+    "ast_hash": "fd3596b229a08b49e5943616edafb073",
     "semantic_hash": ""
   },
   "engines/midscene/README.md": {
@@ -564,9 +564,9 @@
     "semantic_hash": ""
   },
   "core/gherkai_core/adapters/cloud_launcher.py": {
-    "mtime": 1795646729.033192,
-    "seen": 1795648231.612459,
-    "ast_hash": "3ec6d3ffcca919357ea2b1c137c63636",
+    "mtime": 1796461990.5093844,
+    "seen": 1796462094.082953,
+    "ast_hash": "ec1326e0f794737703f68c6d1007fcac",
     "semantic_hash": ""
   },
   "core/gherkai_core/adapters/event_log/__init__.py": {
@@ -582,9 +582,9 @@
     "semantic_hash": ""
   },
   "core/gherkai_core/adapters/event_log/sqlite.py": {
-    "mtime": 1796333800.9573178,
-    "seen": 1796334406.7639139,
-    "ast_hash": "acf42c5dc22b401bf0c122999aa5631e",
+    "mtime": 1796461990.5099149,
+    "seen": 1796462094.082956,
+    "ast_hash": "5055d527e7b13e27343ef1cf74df5eca",
     "semantic_hash": ""
   },
   "core/gherkai_core/adapters/fargate_engine.py": {
@@ -648,9 +648,9 @@
     "semantic_hash": ""
   },
   "core/gherkai_core/adapters/subprocess_engine.py": {
-    "mtime": 1796396691.2314327,
-    "seen": 1796397571.095724,
-    "ast_hash": "d97025d5e5591738af0bf4f740883ac1",
+    "mtime": 1796461990.50965,
+    "seen": 1796462094.082964,
+    "ast_hash": "4985ab8b51cbae628ca3711943b4d0ae",
     "semantic_hash": ""
   },
   "core/gherkai_core/errors.py": {
@@ -684,9 +684,9 @@
     "semantic_hash": ""
   },
   "core/gherkai_core/project.py": {
-    "mtime": 1796178417.3868973,
-    "seen": 1796178922.558082,
-    "ast_hash": "59d0d7f07e8fa5c32c53eab3454fb1c9",
+    "mtime": 1796461990.5102706,
+    "seen": 1796462094.0829692,
+    "ast_hash": "8dfd9a9942635370515cbe52499cd7d1",
     "semantic_hash": ""
   },
   "core/gherkai_core/reconcile.py": {
@@ -732,9 +732,9 @@
     "semantic_hash": ""
   },
   "runtime/gherkai_runtime/compose.py": {
-    "mtime": 1796449769.8462608,
-    "seen": 1796450646.479064,
-    "ast_hash": "e231970f05014a13f6956bcb4b1c3b63",
+    "mtime": 1796461990.5108426,
+    "seen": 1796462094.083106,
+    "ast_hash": "90c4c5591bbad4cd1920743fa8d86285",
     "semantic_hash": ""
   },
   "runtime/gherkai_runtime/detached.py": {
@@ -744,9 +744,9 @@
     "semantic_hash": ""
   },
   "runtime/gherkai_runtime/names.py": {
-    "mtime": 1796405363.4241834,
-    "seen": 1796407535.964423,
-    "ast_hash": "373d2ccf7895581e5143c579d18e4b7f",
+    "mtime": 1796461990.5110826,
+    "seen": 1796462094.0831091,
+    "ast_hash": "5306b636f06060c362b1df86bf336fbb",
     "semantic_hash": ""
   },
   "runtime/gherkai_runtime/tunnel.py": {
@@ -1398,9 +1398,9 @@
     "semantic_hash": ""
   },
   "cli/tests/_doc_rules.py": {
-    "mtime": 1796443716.927646,
-    "seen": 1796444423.6286561,
-    "ast_hash": "51e90ba28363f1013630eb0018ed0000",
+    "mtime": 1796461990.5091321,
+    "seen": 1796462094.082919,
+    "ast_hash": "847b61e857d761c782e78e34c9ceb42a",
     "semantic_hash": ""
   },
   "cli/tests/test_skill.py": {
@@ -1584,9 +1584,9 @@
     "semantic_hash": ""
   },
   "CONTRIBUTING.md": {
-    "mtime": 1796420854.2462878,
-    "seen": 1796420940.185127,
-    "ast_hash": "7f5cc3af1e9203e553dcc976d5cf3674",
+    "mtime": 1796462015.6473455,
+    "seen": 1796462094.0831418,
+    "ast_hash": "268b0c044d05a49674d72b30937ec7d1",
     "semantic_hash": ""
   },
   "docs/README.md": {
@@ -1650,9 +1650,9 @@
     "semantic_hash": ""
   },
   "docs/internals/cloud-backend-carriers.md": {
-    "mtime": 1796441468.227542,
-    "seen": 1796442364.352803,
-    "ast_hash": "3ee86ff14454d17db4cadac350d832d8",
+    "mtime": 1796462015.6477797,
+    "seen": 1796462094.083193,
+    "ast_hash": "d20cb343047829c65a523e2aeeff6845",
     "semantic_hash": ""
   },
   "docs/internals/deterministic-step-lifecycle.md": {
@@ -1662,9 +1662,9 @@
     "semantic_hash": ""
   },
   "docs/internals/execution-and-reconciliation.md": {
-    "mtime": 1796364247.7295923,
-    "seen": 1796365035.260154,
-    "ast_hash": "5244d1367fbfc74b0a218d131b7f72c3",
+    "mtime": 1796461990.5124235,
+    "seen": 1796462094.083194,
+    "ast_hash": "dabb15328a65302080f27b5b2d83e245",
     "semantic_hash": ""
   },
   "docs/internals/verdict-model.md": {
@@ -2232,9 +2232,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0051-device-session-lifecycle-and-app-distribution.md": {
-    "mtime": 1796460855.2911882,
-    "seen": 1796461744.095819,
-    "ast_hash": "f1d104c9df6abd2cca35bcb5354e7f52",
+    "mtime": 1796461990.5120044,
+    "seen": 1796462094.0831769,
+    "ast_hash": "23e9ee7c099f1920a807840ad26a4588",
     "semantic_hash": ""
   },
   "docs/adr/0052-appium-interface-adapter-and-platform-differences.md": {
@@ -2994,9 +2994,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796461213.3171787,
-    "seen": 1796461744.09583,
-    "ast_hash": "1ca373333ab5b40ff9fd4b2835430cdd",
+    "mtime": 1796462040.2251415,
+    "seen": 1796462094.083196,
+    "ast_hash": "202903f6b20a8c2834cddbe6cc95cf4a",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {

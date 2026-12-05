@@ -102,7 +102,7 @@ _DEVICE_FARM_PROJECT_ARN_RE = re.compile(
     rf"arn:aws:devicefarm:{re.escape(DEVICE_FARM_REGION)}:(?P<account>[0-9]{{12}}):project:"
     r"(?P<project_id>[A-Za-z0-9-]+)")
 
-# 引擎原生产物在 run 树下的子目录名（ADR 0029「S3 key 镜像本地 run 树」的前提）：同步 run / local per-run / cloud 容器内
+# 引擎原生产物在 run 树下的子目录名（ADR 0029「S3 key 镜像本地 run 树」的前提）：同步 run / 本机后台推进进程 / cloud 容器内
 # 三宿主拼的必须是同一个名字，故单点；键为引擎名（ENGINES）。改名即改 S3 key 布局，须同时考虑已落产物的可读性。
 ARTIFACT_SUBDIR = {"novaact": "nova-trajectories", "midscene": "midscene-run"}
 
