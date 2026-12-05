@@ -121,10 +121,12 @@ def convert_config_value(action, raw, *, section: str, key: str, path):
 
 
 def uses_cloud_backend(args) -> bool:
-    """这条命令是否按云端后端处理：给出了云端后端（命令行或 [common] backend 合成之后的 `args.backend`），或 `doctor` 给了 `--prefix`
-    （它给了 `--backend cloud` 或 `--prefix` 才查云端，ADR 0041 决策四）。按这一个判据的有：[cloud] 节是否生效、report-dir 是否按
-    云端的键前缀原样保留（不相对配置文件绝对化）、云端报告前缀的保留前缀检查，与 doctor 是否查云端各项。几处分开判断，任一处改了
-    而别处没改，同一个 report-dir 就会先被绝对化、再被当成键前缀检查。"""
+    """这条命令是否按云端后端处理：给出了云端后端（命令行或 [common] backend 合成之后的 `args.backend`），或 `doctor` 在命令行上给了
+    `--prefix`（ADR 0041 决策四「查哪一边由参数定」：两者等同）。`doctor` 的命令行同时显式给了 `--backend local` 与 `--prefix` 时两者相抵，
+    入口在合成配置文件之前就以退出码 2 结束（`__main__._doctor_sides_gate`），不走到这里；配置文件里的 `backend = "local"` 加命令行的
+    `--prefix` 不算相抵，命令行优先，按云端处理。按这一个判据的有：[cloud] 节是否生效、report-dir 是否按云端的键前缀原样保留（不相对
+    配置文件绝对化）、云端报告前缀的保留前缀检查，与 doctor 查哪一边。几处分开判断，任一处改了而别处没改，同一个 report-dir 就会先被
+    绝对化、再被当成键前缀检查。"""
     return getattr(args, "backend", None) == "cloud" or (
         getattr(args, "command", None) == "doctor" and getattr(args, "prefix", None) is not None)
 
@@ -161,7 +163,7 @@ def apply_project_config(args, parser: argparse.ArgumentParser) -> int | None:
             args.config_filled.add("backend")
         if "backend" in actions and args.backend is None:
             args.backend = BUILTIN_DEFAULTS["backend"]
-        # doctor 只给 --prefix 也做云端检查，[cloud] 节与「report-dir 是键前缀、不绝对化」同样按云端处理（判据单点在 uses_cloud_backend）
+        # doctor 只给 --prefix 也查云端，[cloud] 节与「report-dir 是键前缀、不绝对化」同样按云端处理（判据单点在 uses_cloud_backend）
         use_cloud = uses_cloud_backend(args)
         for dest, action in actions.items():
             if dest == "backend" or dest in PER_CALL_OPTIONS or dest in DEVICE_OPTIONS:

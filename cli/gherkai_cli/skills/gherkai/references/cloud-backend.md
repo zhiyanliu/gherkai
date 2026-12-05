@@ -7,7 +7,7 @@ https://github.com/zhiyanliu/gherkai/blob/HEAD/docs/user-guide/cloud-backend.md 
 
 | 谁 | 做什么 | agent 的角色 |
 |---|---|---|
-| 部署方 | `gherkai deploy` 建 / 改后端，`gherkai deploy push-worker` 推送并注册 worker 镜像，`gherkai destroy` 拆，管 IAM 与网络 | `deploy` / `destroy` **不自己运行**：用 `doctor` 判缺什么，把命令与前置清单交给人；`push-worker` 不改 IAM，可以运行 |
+| 部署方 | `gherkai deploy` 建 / 改后端，`gherkai deploy push-worker` 推送并注册 worker 镜像，`gherkai destroy` 拆，管 IAM 与网络 | `deploy` / `destroy` **不自己运行**：用 `doctor --backend cloud --prefix P` 判缺什么，把命令与前置清单交给人；`push-worker` 不改 IAM，可以运行 |
 | 测试开发 | 写确定性 step，构建定制 worker 镜像，交部署方推送；一人兼任两个角色时自己用 `push-worker` 推送 | 可以运行 |
 | QA / CI | 依次执行 `submit --backend cloud`、`status --wait`、`explain` | 直接运行 |
 
@@ -33,7 +33,7 @@ gherkai destroy --vpc default --prefix gherkai- --yes       # 拆栈；表 / 桶
 ## 3 使用方一条线
 
 ```bash
-gherkai doctor --backend cloud --prefix gherkai-                    # 凭证、后端版本、资源、variant 能否解析、设备支持
+gherkai doctor --backend cloud --prefix gherkai-                    # 只查云端，不列本机引擎：凭证、后端版本、资源、variant 能否解析、设备支持
 gherkai plan features/x.feature                                     # 本机用例预检；确定性标注只代表本机 steps
 RUN_ID=$(gherkai submit features/x.feature --backend cloud --prefix gherkai-)
 gherkai status "$RUN_ID" --backend cloud --prefix gherkai- --wait   # 退出码即判定

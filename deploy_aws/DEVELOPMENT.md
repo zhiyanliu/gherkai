@@ -12,7 +12,7 @@
 
 | 文件 | 职责 |
 |---|---|
-| `cli.py` | `Provider`：命令面 flag、context 拼装、`cdk.json` 生成、cdk CLI 调用（`deploy` / `destroy` / `diff` / `--synth-only` / `--bootstrap`）、VPC 取值比对（四种判定）、数据版本检查（`deploy` 与 `--diff` 在 cdk 之前，见下「数据版本检查」）与 `deploy` 在 worker 协议版本要变时核基础镜像同步的前提（同见那里）、Device Farm 项目（`deploy` 在 VPC 取值比对、数据版本检查与这项前提之后、cdk 之前经 `gherkai_runtime.devicefarm` 找回或建立，ARN 作为 context `device_farm_project` 交给 stack；`diff` / `--synth-only` / `destroy` 只读 SSM 现值、不建立，`diff` 另用 GetProject 核对记录的项目是否还在，ADR 0051 决策 10）、工具链前置检查（Node ≥ 22 + cdk 可定位）、`gherkai doctor` 的部署方段（node / cdk / 容器引擎三项只读自检，全 `required=False`）、worker 镜像子动词分派 |
+| `cli.py` | `Provider`：命令面 flag、context 拼装、`cdk.json` 生成、cdk CLI 调用（`deploy` / `destroy` / `diff` / `--synth-only` / `--bootstrap`）、VPC 取值比对（四种判定）、数据版本检查（`deploy` 与 `--diff` 在 cdk 之前，见下「数据版本检查」）与 `deploy` 在 worker 协议版本要变时核基础镜像同步的前提（同见那里）、Device Farm 项目（`deploy` 在 VPC 取值比对、数据版本检查与这项前提之后、cdk 之前经 `gherkai_runtime.devicefarm` 找回或建立，ARN 作为 context `device_farm_project` 交给 stack；`diff` / `--synth-only` / `destroy` 只读 SSM 现值、不建立，`diff` 另用 GetProject 核对记录的项目是否还在，ADR 0051 决策 10）、工具链前置检查（Node ≥ 22 + cdk 可定位）、`gherkai doctor` 的部署方段（只在 doctor 查云端时出现；node / cdk / 容器引擎三项只读自检，全 `required=False`）、worker 镜像子动词分派 |
 | `stack.py` | `BackendStack`：全部云资源（含 `_reconcile_lambdas` 事件链、`_build_lambda_asset`、`_worker_subnet_ids`） |
 | `app.py` | cdk app 入口（`cdk.json` 的 `app` 指向它），按 context 建 stack |
 | `names.py` | 命名契约：**直接 re-export** `runtime/gherkai_runtime/names.py`（见下「命名真源」）+ provider 特有的 `stack_name`、`ssm_*` 路径 helper、`LAMBDA_ASSET_DIR_ENV`（命令进程 → cdk 起的 app 进程之间传 asset 落点的 env） |

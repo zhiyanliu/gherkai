@@ -549,9 +549,12 @@ def _build_parser(*, provider: object | None = None, provider_error: str | None 
                     help="输出机器可读 JSON（每个引擎 engine/available/cmd/cwd/source/hint/reason）")
     _add_config_flag(le)
 
-    dr = sub.add_parser("doctor", help="自检环境（只读）：引擎 worker、steps 目录、凭证、后端资源与数据版本、部署工具链；必修项全过则退出码为 0，任一必修项失败则退出码为 2（可选能力缺失只标 -）")
+    dr = sub.add_parser("doctor", help="自检环境（只读），按参数只查一边：查本机列引擎 worker、steps 目录与 region，查云端列 region、"
+                                        "凭证、后端资源与数据版本、部署工具链；必修项全过则退出码为 0，任一必修项失败则退出码为 2"
+                                        "（可选能力缺失只标 -）")
     dr.add_argument("--backend", choices=["local", "cloud"], default=None,
-                    help="cloud（或给了 --prefix）时连带查凭证与后端；local 只查本机")
+                    help="查哪一边：local 查本机（引擎 worker、steps 目录，也核 region），cloud 查云端（region、凭证、后端与部署工具链）；"
+                         "给了 --prefix 也查云端；两者都没有给时取配置文件的 backend，再没有时查本机。选 local 时不能同时给 --prefix")
     dr.add_argument("--prefix", default=None, metavar="P", help="[cloud] 资源名前缀（须与部署一致）")
     dr.add_argument("--region", default=None, metavar="R")
     dr.add_argument("--profile", default=None, metavar="NAME")
@@ -838,11 +841,17 @@ def _cmd_list_engines(args) -> int:
 
 def _cmd_doctor(args) -> int:
     """只读自检（ADR 0041 决策四）：一个入口、按组件分组；每项 {section, name, ok, required, skipped, detail}。
-    **退出码只看 required 项**：全过则退出码为 0，任一 required 项 fail 则退出码为 2；required=False 的项失败只作能力展示（另一个引擎
-    没定位到或不可用、容器引擎 daemon 没起）。不给 --backend cloud / --prefix 时只查本机。
+
+    **查哪一边由参数定**：命令行与项目配置文件合成之后给出云端后端（`--backend cloud`，或配置文件 `[common] backend = "cloud"`），或给了
+    `--prefix`，即查云端（判据 `settings.uses_cloud_backend`），否则查本机。查本机列 cli、config、engines、steps 与只有 `aws.region` 一行的
+    aws；查云端列 cli、config、aws（`aws.region`、`aws.identity`）、backend 与 provider。另一边的各组不出现，也没有它们的未查占位行；查云端
+    时不解析 steps 目录（给了也不核目录在不在）。命令行上同时显式给了 `--backend local` 与 `--prefix` 的，入口已以退出码 2 结束
+    （`_doctor_sides_gate`）。`aws.region` 两边同一条规则、必修（`_doctor_aws_region`）。
+    **退出码只看 required 项**：全过则退出码为 0，任一 required 项 fail 则退出码为 2；required=False 的项失败只作能力展示（查本机时另一个
+    引擎没定位到或不可用，查云端时容器引擎 daemon 没起、部署 provider 加载失败）。
     一行检查没有执行时记未查（skipped=True，恒 ok=True、required=False，原因在 detail）；哪些行算未查见 ADR 0041 决策四
     「未查是单独一种结果」条，各调用点只在那些情形下传 skipped=True。
-    provider 段经 deploy 接缝调 provider 可选的 `doctor(args) -> list[dict]`（部署方工具链归 provider 自查，入口只编排）。"""
+    provider 段（查云端）经 deploy 接缝调 provider 可选的 `doctor(args) -> list[dict]`（部署方工具链归 provider 自查，入口只编排）。"""
     checks: list[dict] = []
 
     def add(section: str, name: str, ok: bool, detail: str, *, required: bool = True, skipped: bool = False,
@@ -859,10 +868,142 @@ def _cmd_doctor(args) -> int:
         str(cfg.path) if cfg.path is not None
         else "未使用配置文件（按 --config、环境变量 GHERKAI_CONFIG、当前目录的 gherkai.toml 查找）", required=False)
 
+    # aws.region 先判：查本机时 engines.any 失败的说明要带这次解析出的 region 与 profile；这一行在查本机时排在 engines 与 steps 两组之后
+    region_check = compose.check_aws_region(args.region, args.profile, **_identity_layers(args))
+    region_ok, region_detail = _doctor_aws_region(region_check, args)
+    engine_checks: "list[compose.EngineCheck]" = []
+    if _uses_cloud_backend(args):
+        add("aws", "region", region_ok, region_detail)
+        if region_ok:
+            # 云端目标交的是这一行解析出的 region：不再读一次 profile 配置；profile 照原样交给同一条解析链，来源层随之记下
+            target = compose.resolve_cloud_target(prefix=args.prefix, region=region_check.identity.region, profile=args.profile,
+                                                  **_config_layers(args))
+            _doctor_cloud(args, target, add)
+        else:
+            add("backend", "reachability", True, "未查：region 检查未通过", skipped=True)  # 失败本身由上一行必修项报
+        _doctor_provider(args, add)
+    else:
+        engine_checks = _doctor_local(args, add, region_check.identity)
+        add("aws", "region", region_ok, region_detail)
+
+    ok_all = all(c["ok"] or not c["required"] for c in checks)
+    if args.json:
+        print(json.dumps({"ok": ok_all, "checks": checks}, ensure_ascii=False, indent=2))
+    else:
+        # 表格渲染（ADR 0047）：结果列 ✓ 查过且通过、✗ 必修项没过、- 查过而可选能力缺失、· 未查（淡显）；说明列由表格折行
+        rows = []
+        for c in checks:
+            if c["skipped"]:
+                mark, style = "·", DIM
+            elif c["ok"]:
+                mark, style = "✓", "green"
+            elif c["required"]:
+                mark, style = "✗", "red"
+            else:
+                mark, style = "-", "yellow"
+            rows.append([styled(mark, style), f"{c['section']}.{c['name']}", c["detail"]])
+        print(render_table(["结果", "检查项", "说明"], rows, wrap=[2]))  # 说明列可折，结果与检查项不折
+        # provider 段只在查云端时出，这一句随之只在查云端时出
+        if any(c["section"] == "provider" and not c["ok"] for c in checks):
+            print("\n部署工具链有缺口（provider 段）：只影响 gherkai deploy / push-worker，不影响提交与本机运行")
+        # 退出码 0 不说明每个引擎都可用：点名定位到却不可用的引擎与显式覆写的拉起命令解析不了的引擎，指向它们的引擎行；四级全 miss 的
+        # 不点名（没装是寻常的状态，引擎行已给出处置指引）。--json 不为此另加键（ADR 0041 决策四 `engines` 一条）。engines 组只在查本机
+        # 时出，这一句随之只在查本机时出；后半句只说本机执行：本机 worker 只由本机后端的执行前预检查
+        named = [c.engine for c in engine_checks if (c.worker is not None and c.judged and not c.available)
+                 or isinstance(c.not_found, compose.WorkerOverrideUnparsableError)]
+        if ok_all and named:
+            print(f"\n不可用的引擎：{'、'.join(named)}（原因见 {'、'.join(f'engines.{n}' for n in named)} 一行），"
+                  f"用到{'它' if len(named) == 1 else '它们'}的 run 与本机后端的 submit 会在执行之前被拒绝")
+        # 尾行括注符号的含义：有失败时注 ✗ 与 -，有未查行时注 ·（ADR 0041 决策四）
+        legend = [] if ok_all else ["✗ 为必修", "- 为可选能力缺失"]
+        if any(c["skipped"] for c in checks):
+            legend.append("· 为未查，原因见说明列")
+        print(("\n自检通过" if ok_all else "\n自检有失败项") + (f"（{'；'.join(legend)}）" if legend else ""))
+    return 0 if ok_all else 2
+
+
+def _doctor_sides_gate(args) -> int | None:
+    """doctor 的命令行上同时显式给了 `--backend local` 与 `--prefix`：两者相抵，在入口以退出码 2 结束、不出检查项，与入参校验同一处理
+    （ADR 0041 决策四「参数与所查那一边对不上时」）。按其中哪一个查都是替使用者选了一边。
+
+    `main` 在合成项目配置文件之前调用：这时 `args.backend` 只是命令行上的值（argparse 的缺省为 None），配置文件里的 `backend = "local"`
+    与命令行的 `--prefix` 不算相抵（命令行优先，查云端，ADR 0053 决策 2）。通过返回 None。"""
+    if getattr(args, "command", None) == "doctor" and args.backend == "local" and args.prefix is not None:
+        # 两个参数各指定了一边：只说发生了什么与两种改法
+        _progress("--backend local 与 --prefix 不能同时给：--backend local 指定查本机，--prefix 指定查云端。"
+                  "要查云端，去掉 --backend local；要查本机，去掉 --prefix。")
+        return 2
+    return None
+
+
+# aws.region 一行里各层的说法（层次与顺序见 ADR 0053 决策 2）：region 取自哪一层、profile 取自哪一层
+_REGION_ORIGINS = {compose.RegionSource.OPTION: "--region",
+                   compose.RegionSource.AWS_REGION: "环境变量 AWS_REGION",
+                   compose.RegionSource.AWS_DEFAULT_REGION: "环境变量 AWS_DEFAULT_REGION"}
+_PROFILE_ORIGINS = {compose.ProfileSource.OPTION: "--profile", compose.ProfileSource.ENVIRONMENT: "环境变量 AWS_PROFILE"}
+_NO_REGION = ("没解析出 region：给 --region，或设 AWS_REGION / AWS_DEFAULT_REGION，或在配置文件 [common] 里给 region，"
+              "或让 --profile 指的 profile 配置里带 region")
+_PROFILE_NOT_CHECKED = "；没有核 profile：本机没有装 AWS 的依赖，读不了 profile 的配置"
+
+
+def _doctor_aws_region(check: "compose.RegionCheck", args) -> "tuple[bool, str]":
+    """doctor 的必修行 `aws.region`，查本机与查云端同一条规则（ADR 0041 决策四 `aws` 一条）：(是否通过, 说明)。判断在
+    `compose.check_aws_region`（先在本机核所用的 profile 存在，再解析 region；不取凭证、不发服务请求），这里只写说明：通过时写解析出的
+    region 与它取自哪一层；profile 不存在、读本机的 AWS 配置出错、region 解析不出各一句。gherkai 没有解析出 profile 而 SDK 缺省所用的
+    profile 不存在时（SDK 取到的名字来自环境变量 AWS_DEFAULT_PROFILE 或 AWS_PROFILE，含设为空值的情形，取法见 `compose.ProfileCheck`），
+    说明点名这两个变量、不写那个名字：它不是 gherkai 解析出的值。"""
+    cfg_path = getattr(getattr(args, "project_config", None), "path", None)
+    ident = check.identity
+    if check.profile_check is compose.ProfileCheck.NOT_FOUND:
+        if ident.profile is None:
+            return False, ("本机的 AWS 配置文件与凭证文件里都没有 AWS SDK 缺省所用的 profile（取自环境变量 AWS_DEFAULT_PROFILE 或 "
+                           "AWS_PROFILE，设为空值的也算）：请改正或取消其中设了的那一个，或用 --profile 指定一个存在的 profile")
+        origin = _PROFILE_ORIGINS.get(ident.profile_source, f"配置文件 {cfg_path} 的 [common] profile")
+        return False, (f"本机的 AWS 配置文件与凭证文件里都没有 profile {ident.profile}（{_taken_from(origin)}）："
+                       "请改正这个名字，或在 AWS 配置里加上这个 profile")
+    if check.profile_check is compose.ProfileCheck.UNREADABLE:
+        return False, f"读本机的 AWS 配置出错：{check.error}。请修正这份配置之后重新运行 doctor"
+    note = _PROFILE_NOT_CHECKED if check.profile_check is compose.ProfileCheck.NOT_CHECKED else ""
+    if ident.region is None:
+        return False, _NO_REGION + note
+    source = check.region_source
+    if source in _REGION_ORIGINS:
+        origin = _REGION_ORIGINS[source]
+    elif source is compose.RegionSource.CONFIG_FILE:
+        origin = f"配置文件 {cfg_path} 的 [common] region"
+    elif ident.profile is not None:
+        origin = f"AWS 配置里 profile {ident.profile} 的 region"
+    else:
+        origin = "AWS 配置里缺省 profile 的 region"
+    return True, f"{ident.region}（{_taken_from(origin)}）{note}"
+
+
+def _taken_from(origin: str) -> str:
+    """「取自某一层」：中文与紧接的选项名之间留一个空格（「取自 --region」「取自环境变量 AWS_REGION」）。"""
+    return f"取自 {origin}" if origin[:1].isascii() else f"取自{origin}"
+
+
+def _cloud_doctor_cmd(ident: "compose.AwsIdentity") -> str:
+    """查本机的 doctor 在 `engines.any` 失败时请人查云端的那条命令（ADR 0041 决策四 `engines` 一条）：`gherkai doctor --backend cloud
+    --prefix <前缀>`，前缀写占位（查本机不知道前缀）；这次解析出的 region 与 profile 按照抄的云端命令的同一条规则带上
+    （`AwsIdentity.echoed_profile`，与 `_cloud_locator` 用的 `CloudTarget.echoed_profile` 是同一个判断），先 region 后 profile，与
+    `compose.backend_locator` 的次序相同，每一项经 `compose.copyable_option` 拼出。查本机不核凭证、region 也可能没有解析出，不保证照着
+    执行落在哪个账号与 region。"""
+    parts = ["gherkai", "doctor", "--backend", "cloud", "--prefix", "<前缀>"]
+    if ident.region is not None:
+        parts.append(compose.copyable_option("--region", ident.region))
+    if ident.echoed_profile is not None:
+        parts.append(compose.copyable_option("--profile", ident.echoed_profile))
+    return " ".join(parts)
+
+
+def _doctor_local(args, add, ident: "compose.AwsIdentity") -> "list[compose.EngineCheck]":
+    """doctor 查本机的 engines 与 steps 两组（拆出来只为 `_cmd_doctor` 读得下去），返回各引擎的判断（人读尾行据它点名不可用的引擎）。
+
+    每个引擎可用与否与 list-engines、执行前预检同一处判断（ADR 0037 决策 7「各入口比什么」的 doctor 一段本机一条）；判定它可用的那一次
+    自述同时给出模型、目标与 step 加载三行。steps 目录有误时两组都不问自述：只定位，定位到的引擎行与聚合项记未查（ADR 0041 决策四）。
+    先完成全部判断、再按段 add：文本视图的表格行按 add 的插入顺序排列，模型行若紧邻自身的加载行插入，engines / steps 两段会交错。"""
     steps_dir, steps_err = _steps_dir_or_error(args)
-    # 每个引擎可用与否与 list-engines、执行前预检同一处判断（ADR 0037 决策 7「各入口比什么」的 doctor 一段本机一条）；判定它可用的那一次
-    # 自述同时给出模型、目标与 step 加载三行。steps 目录有误时两组都不问自述：只定位，定位到的引擎行与聚合项记未查（ADR 0041 决策四）。
-    # 先完成全部判断、再按段 add：文本视图的表格行按 add 的插入顺序排列，模型行若紧邻自身的加载行插入，engines / steps 两段会交错。
     engine_checks = _engine_checks(steps_dir, ask=not steps_err)
     unchecked = "未查：steps 目录有误（见 steps.dir 一行），没有问能力自述"
     for c in engine_checks:
@@ -875,15 +1016,16 @@ def _cmd_doctor(args) -> int:
         else:
             add("engines", c.engine, False, f"{_located_text(c.worker)}；{c.reason}", required=False)
     usable = [c for c in engine_checks if c.available]
-    # 聚合项由各引擎行推出：有一行可用即通过；没有可用的而有未查的即未查；都不可用即失败。本机后端时必修，云端后端时可选（ADR 0041 决策四）
+    # 聚合项由各引擎行推出：有一行可用即通过；没有可用的而有未查的即未查；都不可用即失败。恒必修：两个都不可用时本机后端一个 job 也起
+    # 不来（ADR 0041 决策四）；只用云端后端的提交者由说明末尾那一句知道该查哪一边
     if usable:
-        add("engines", "any", True, "至少一个引擎可用", required=(args.backend != "cloud"))
+        add("engines", "any", True, "至少一个引擎可用")
     elif not all(c.judged for c in engine_checks):
         add("engines", "any", True, unchecked, skipped=True)
     else:
         add("engines", "any", False,
-            "两个引擎都不可用（见上两行），用到它们的 run 与本机后端的 submit 在执行之前同样会被拒绝：本机后端一个 job 也起不来"
-            "（只提交云端后端的人可忽略本项）", required=(args.backend != "cloud"))
+            "两个引擎都不可用（见上两行），用到它们的 run 与本机后端的 submit 在执行之前同样会被拒绝：本机后端一个 job 也起不来；"
+            f"只用云端后端时，用 {_cloud_doctor_cmd(ident)} 查云端")
     # 模型行：worker 自报「它起 job 时实际会用哪个模型」，让 env 覆盖过的机器一眼可见（ADR 0004「模型版本选择策略」）。目标行（ADR 0049
     # 决策 6）：该引擎 worker 支持的测试目标，带会话上限的目标附分钟数；不展示 requires、不支持设备不算失败。两行与下面的加载行都是纯展示，
     # 只对可用的引擎出、取自判定它可用的那一次自述；不可用的引擎不出，原因在它的引擎行（模型未知就别拿占位符冒充事实）。
@@ -906,76 +1048,27 @@ def _cmd_doctor(args) -> int:
         add("steps", f"load.{c.engine}", True,
             f"{len(c.capabilities['deterministic_steps'])} 条确定性 step（含内建）" + ("" if steps_dir else "；无 steps/ 目录，仅内建"),
             required=False)
-
-    if not _uses_cloud_backend(args):
-        add("aws", "identity", True, "未查（给 --backend cloud 或 --prefix 才查云端）", skipped=True)
-        add("backend", "reachability", True, "未查（同上）", skipped=True)
-    else:
-        cred_fail = "凭证/region 不可用（--region / AWS_REGION / AWS_DEFAULT_REGION / 配置文件 [common] region、--profile / AWS_PROFILE / 配置文件 [common] profile）：{e}"
-        try:
-            # region 落实要读 profile config：profile 名不存在时在这里就抛异常，与探针失败共用一句诊断（对 agent 是同一件事）
-            target = compose.resolve_cloud_target(prefix=args.prefix, region=args.region, profile=args.profile,
-                                                  **_config_layers(args))
-        except Exception as e:
-            add("aws", "identity", False, cred_fail.format(e=e))
-            add("backend", "reachability", True, "未查：AWS 身份检查未通过", skipped=True)  # 失败本身由上一行必修项报
-        else:
-            _doctor_cloud(args, target, add, cred_fail)
-
-    _doctor_provider(args, add)
-
-    ok_all = all(c["ok"] or not c["required"] for c in checks)
-    if args.json:
-        print(json.dumps({"ok": ok_all, "checks": checks}, ensure_ascii=False, indent=2))
-    else:
-        # 表格渲染（ADR 0047）：结果列 ✓ 查过且通过、✗ 必修项没过、- 查过而可选能力缺失、· 未查（淡显）；说明列由表格折行
-        rows = []
-        for c in checks:
-            if c["skipped"]:
-                mark, style = "·", DIM
-            elif c["ok"]:
-                mark, style = "✓", "green"
-            elif c["required"]:
-                mark, style = "✗", "red"
-            else:
-                mark, style = "-", "yellow"
-            rows.append([styled(mark, style), f"{c['section']}.{c['name']}", c["detail"]])
-        print(render_table(["结果", "检查项", "说明"], rows, wrap=[2]))  # 说明列可折，结果与检查项不折
-        if any(c["section"] == "provider" and not c["ok"] for c in checks):
-            print("\n部署工具链有缺口（provider 段）：只影响 gherkai deploy / push-worker，不影响提交与本机运行")
-        # 退出码 0 不说明每个引擎都可用：点名定位到却不可用的引擎与显式覆写的拉起命令解析不了的引擎，指向它们的引擎行；四级全 miss 的
-        # 不点名（没装是寻常的状态，引擎行已给出处置指引）。--json 不为此另加键（ADR 0041 决策四 `engines` 一条）。后半句只说本机执行：
-        # 本机 worker 只由本机后端的执行前预检查，云端后端的 submit 不查它，所以这一句不随 --backend 变
-        named = [c.engine for c in engine_checks if (c.worker is not None and c.judged and not c.available)
-                 or isinstance(c.not_found, compose.WorkerOverrideUnparsableError)]
-        if ok_all and named:
-            print(f"\n不可用的引擎：{'、'.join(named)}（原因见 {'、'.join(f'engines.{n}' for n in named)} 一行），"
-                  f"用到{'它' if len(named) == 1 else '它们'}的 run 与本机后端的 submit 会在执行之前被拒绝")
-        # 尾行括注符号的含义：有失败时注 ✗ 与 -，有未查行时注 ·（ADR 0041 决策四）
-        legend = [] if ok_all else ["✗ 为必修", "- 为可选能力缺失"]
-        if any(c["skipped"] for c in checks):
-            legend.append("· 为未查，原因见说明列")
-        print(("\n自检通过" if ok_all else "\n自检有失败项") + (f"（{'；'.join(legend)}）" if legend else ""))
-    return 0 if ok_all else 2
+    return engine_checks
 
 
-def _doctor_cloud(args, target, add, cred_fail: str) -> None:
-    """doctor 的 aws / backend 两段（拆出来只为 `_cmd_doctor` 读得下去）：region → 身份 → 数据版本 → 资源 → 默认 worker variant →
+# aws.identity 失败时的一句：region 已由上一行核过，这一行只报取凭证与身份探针的失败（ADR 0041 决策四 `aws` 一条）；说明发生了什么、
+# 凭证取自哪里与怎么办（ADR 0039）
+_AWS_CREDENTIALS_UNAVAILABLE = ("AWS 凭证不可用：{e}（凭证取自 --profile、环境变量 AWS_PROFILE 或配置文件 [common] profile 指定的 profile，"
+                                "都没有给时取 AWS SDK 缺省的凭证来源）。请在这一来源配置可用的凭证（已过期的先刷新），再重新运行 doctor")
+
+
+def _doctor_cloud(args, target, add) -> None:
+    """doctor 查云端时 `aws.region` 通过之后的各行（拆出来只为 `_cmd_doctor` 读得下去）：身份 → 数据版本 → 资源 → 默认 worker variant →
     设备支持。
 
-    region 与身份是后面各项的前提，任一失败即结束。数据版本一行没有通过（未通过或失败）时，其后的云端各行不读、记为未查（ADR 0037
-    决策 7「各入口比什么」的 doctor 一段，ADR 0041 决策四「哪些行算未查」）：只出资源、默认 variant 与设备支持三组的头一行，三组之下
-    各行的出现条件不变（默认 variant 指针与项目 ARN 都没有读，它们之下的行不出现）。数据版本通过之后，三组之间前一组失败不拦后一组。
+    身份是后面各项的前提，失败即结束（`backend.reachability` 记未查）。数据版本一行没有通过（未通过或失败）时，其后的云端各行不读、记为
+    未查（ADR 0037 决策 7「各入口比什么」的 doctor 一段，ADR 0041 决策四「哪些行算未查」）：只出资源、默认 variant 与设备支持三组的头一行，
+    三组之下各行的出现条件不变（默认 variant 指针与项目 ARN 都没有读，它们之下的行不出现）。数据版本通过之后，三组之间前一组失败不拦后一组。
     """
-    if target.region is None:
-        add("aws", "region", False, "没解析出 region：给 --region，或设 AWS_REGION / AWS_DEFAULT_REGION，或在配置文件 [common] 里给 region，或让 --profile 指的 profile 配置里带 region")
-        add("backend", "reachability", True, "未查：region 未能解析", skipped=True)  # 失败本身由上一行必修项报
-        return
-    add("aws", "region", True, target.region)
     try:
         ident = compose.probe_aws_identity(region=target.region, profile=target.profile)
     except Exception as e:
-        add("aws", "identity", False, cred_fail.format(e=e))
+        add("aws", "identity", False, _AWS_CREDENTIALS_UNAVAILABLE.format(e=e))
         add("backend", "reachability", True, "未查：AWS 身份检查未通过", skipped=True)  # 失败本身由上一行必修项报
         return
     add("aws", "identity", True, f"身份 {ident['arn']}")
@@ -1178,11 +1271,13 @@ def _doctor_worker_grace(target, add, revisions: dict) -> None:
     结构性不满足是 ADR 0032 真容器校准结论 4 的**既定接受**（最坏情形：SIGTERM 落在一次会耗尽上界的 act 早期
     → 收尾被 SIGKILL 截断、会话靠 AgentCore 会话 TTL 兜底），故按**可选能力缺失**口径报（`-`、required=False），
     不是必修失败：它不挡任何一次正常的批量运行，只是把「这台后端的宽限够不够最坏情形」变成看得见的一行。
-    比对面两侧各有前置：**只比已解析到 revision 的引擎**（没解析到的，上面 worker.<engine> 行已报）；
-    **本机没定位到该引擎 worker、或它的 worker 协议版本与本机不同就跳过**（下限是 worker 自报的，没 worker 就问不出来，协议版本
-    不同的自述不按本版本解读——只用云端后端的提交者不必为这一行装运行时，同 engines.any 在云端后端降为可选的判据）。一个引擎都
-    没比到时整行记未查（没有解析到镜像的引擎，或解析到的引擎本机都没有可用的 worker）；只要有一个引擎完成了比对、或探测本身
-    出错，就按已做的部分给结果，跳过的引擎写进说明（ADR 0041 决策四）。
+    比对面两侧各有前置：**只比已解析到 revision 的引擎**（没解析到的，上面 `backend.worker.<引擎>` 行已报）；
+    **本机取不到这个引擎的最短收尾宽限就不比**：`compose.engine_min_grace` 的一切失败——显式覆写的拉起命令解析不了、没有定位到 worker、
+    协议版本不同（它自报的值不按本版本解读）、其余的不可用——都按取不到处理，说明里写是哪一种原因（`_grace_skip_reason`，与
+    `engines.<引擎>` 行同一句原因，协议版本不同时不加固定话）。
+    查云端不列 engines 组，所以原因写在这一行；只用云端后端的提交者不必为这一行装运行时。一个引擎都没比到时整行记未查（没有解析到
+    镜像的引擎，或解析到的引擎本机都取不到）；只要有一个引擎完成了比对、或读 task-def 本身出错，就按已做的部分给结果，没有比的引擎写进
+    说明（ADR 0041 决策四）。
     文案不能只给「抬高」一条路：`stopTimeout` 的部署缺省就是 Fargate 平台硬顶（deploy_aws 的 DEFAULT_STOP_TIMEOUT_S
     取的就是 FARGATE_STOP_TIMEOUT_MAX_S），Nova 自报下限恒大于它 → 部署正常的后端上这一行对 Nova **恒为 `-`**；cli 不依赖
     deploy_aws，这一行也不按平台上限挑出其中一支，故文案分「未顶满可抬 / 顶满即接受」两支，别让部署方追一个 ADR 0032 已记录接受的残余。
@@ -1190,22 +1285,17 @@ def _doctor_worker_grace(target, add, revisions: dict) -> None:
     容器内恒按缺省算——宿主覆盖过 margin 时这行偏保守（不会漏报）。
     """
     if not revisions:
-        add("backend", "worker.grace", True, "未查：没有解析到镜像的引擎（见上各引擎那行）", skipped=True)
+        add("backend", "worker.grace", True, "未查：没有解析到镜像的引擎（见上 backend.worker.<引擎> 各行）", skipped=True)
         return
     details: list[str] = []
-    skipped: list[str] = []
+    not_compared: list[str] = []
     ok_all = True
     for eng, revision_arn in sorted(revisions.items()):
         try:
             need = compose.engine_min_grace(eng, cli_version=_installed_version())
-        except (compose.WorkerNotFoundError, compose.WorkerProtocolMismatchError):
-            # 本机没装该引擎 worker，或装的 worker 协议版本与本机不同（engines 段那一行已报，它自报的值不按本版本解读）：
-            # 取不到它需要的收尾宽限，跳过（不是故障）
-            skipped.append(eng)
-            continue
         except Exception as e:
-            ok_all = False
-            details.append(f"{eng}: 未能从本机 worker 取得收尾宽限（{e}）")
+            # 取不到它需要的收尾宽限：这个引擎不比（不是这一行的检查失败），原因写进说明
+            not_compared.append(f"{eng}: 没有比，本机取不到它的最短收尾宽限：{_grace_skip_reason(eng, e)}")
             continue
         try:
             stop_timeout = compose.read_task_def_stop_timeout(
@@ -1234,19 +1324,33 @@ def _doctor_worker_grace(target, add, revisions: dict) -> None:
                 f"云端宽限尚未达到平台上限时，可让部署方运行一次 {_deploy_cmd(target, '--stop-timeout <秒数> …')} 提高超时配置；"
                 f"已达平台上限时则无法再提高——这条差距来自平台限制，属已知并接受的代价，不必处理"
             )
-    if len(skipped) == len(revisions):  # 解析到的引擎本机都没有 worker：一项比对都没做
-        add("backend", "worker.grace", True,
-            f"未查：本机没有 {'/'.join(skipped)} 可用的 worker，无从取得所需的收尾宽限（只提交、不在本机运行不需要它）", skipped=True)
+    note = "。只提交、不在本机执行时不需要本机 worker"
+    if len(not_compared) == len(revisions):  # 解析到的引擎本机都取不到：一项比对都没做
+        add("backend", "worker.grace", True, "未查：" + "；".join(not_compared) + note, skipped=True)
         return
-    if skipped:
-        details.append(f"本机没有 {'/'.join(skipped)} 可用的 worker，跳过（只提交、不在本机运行不需要它）")
-    add("backend", "worker.grace", ok_all, "；".join(details), required=False)
+    add("backend", "worker.grace", ok_all, "；".join(details + not_compared) + (note if not_compared else ""), required=False)
+
+
+def _grace_skip_reason(engine: str, error: Exception) -> str:
+    """停止宽限比对取不到某个引擎的最短收尾宽限时，说明里写的那一种原因：显式覆写的拉起命令解析不了、没有定位到 worker、协议版本不同、
+    其余的不可用。第一种写定位链给的那一句处置指引，与 `engines.<引擎>` 行同一句：使用方明确指了一个 worker 而它没有生效，报成没有定位到
+    会把人引向重装（ADR 0037 决策 3「miss 语义」条）。后两种的原因句与 `engines.<引擎>` 行写的是同一句（`compose.EngineCheck.reason`：
+    只陈述事实，协议版本不同时写两边的值、不加固定话）。"""
+    if isinstance(error, compose.WorkerOverrideUnparsableError):
+        return f"它的拉起命令没有生效（{error}）"
+    if isinstance(error, compose.WorkerNotFoundError):
+        return "本机没有定位到它的 worker"
+    reason = compose.EngineCheck(engine, failure=error).reason
+    if isinstance(error, compose.WorkerProtocolMismatchError):
+        return f"它的 worker 协议版本不同（{reason}）"
+    return f"它的 worker 不可用（{reason}）"
 
 
 def _doctor_provider(args, add) -> None:
-    """doctor 的 provider 段：按 entry point 结构化判「没装 / 装了多个 / 装了但坏 / 装了且可自检」，别靠匹配错误文案。
-    provider 段是**部署能力清单**：装了但加载失败算必修（明确装了的东西坏了）；provider 自报的工具链缺项按它给的 required
-    （缺省可选），入口在人读尾行单独点出。没装、装了多个而未指名、装上的不提供自检三种情形记未查：有没有装已经查到，
+    """doctor 的 provider 段（只在查云端时出：部署工具链只用于部署云端后端）：按 entry point 结构化判「没装 / 装了多个 / 装了但坏 /
+    装了且可自检」，别靠匹配错误文案。provider 段是**部署能力清单**，doctor 不知道这台机器要不要部署：装了但加载失败是可选项失败（云端
+    提交用不到部署 provider，部署时 `gherkai deploy` 在入口点名加载失败的 entry point、以退出码 2 结束）；provider 自报的工具链缺项按它给的
+    required（缺省可选），入口在人读尾行单独点出。没装、装了多个而未指名、装上的不提供自检三种情形记未查：有没有装已经查到，
     没有执行的是部署工具链的自检（ADR 0041 决策四）。"""
     eps = _deploy.provider_entry_points()
     if not eps:
@@ -1257,7 +1361,7 @@ def _doctor_provider(args, add) -> None:
         add("provider", "deploy-aws", True, perr or "装了多个部署 provider：本项未查", skipped=True)  # 不是故障，doctor 不替部署方猜哪个云
         return
     if provider is None:
-        add("provider", "deploy-aws", False, perr or "provider 不可用")
+        add("provider", "deploy-aws", False, perr or "provider 不可用", required=False)
         return
     if not hasattr(provider, "doctor"):
         add("provider", getattr(provider, "name", "provider"), True, "provider 未提供自检", skipped=True)
@@ -5095,6 +5199,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if unknown:
         args = parser.parse_args(argv)  # 由 argparse 报出不认识的参数，并以退出码 2 结束
+    # doctor 的 --backend local 与 --prefix 相抵：入参校验，在合成配置文件之前判（这时 args.backend 只是命令行上的值）
+    bad = _doctor_sides_gate(args)
+    if bad is not None:
+        return bad
     bad = _apply_project_config(args, parser)  # 项目配置文件合成进取值顺序（ADR 0053）；不可用即以退出码 2 结束
     if bad is not None:
         return bad

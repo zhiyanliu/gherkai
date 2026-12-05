@@ -17,7 +17,7 @@ CLI 前端负责：
   **没装任何 provider** 时也列得出这三个动作选项；
 - 把 CLI 自身的发行版本放进 `args.version`；取不到时（未装成包）这一项可以为空或缺席，provider 不自报、按取不到传
   `unknown`，任何动作都不因此拒绝（ADR 0037 决策 6「版本戳」，见 `_cli_version`）；
-- `gherkai doctor` 时若 provider 提供**可选**的 `doctor(args) -> list[dict]`（每项 `{name, ok, detail}` + 可选 `required`
+- 查云端的 `gherkai doctor` 时若 provider 提供**可选**的 `doctor(args) -> list[dict]`（每项 `{name, ok, detail}` + 可选 `required`
   与可选 `skipped`，两者都缺省 False；`skipped` 为 True 表示这一项没有执行检查，同时报 ok=False 的按失败输出，不被未查的
   标记盖住；只读、不返退出码），把它并进自检输出的 provider 段（ADR 0041 决策四；契约见 ADR 0037 决策 6）。
 

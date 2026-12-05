@@ -200,32 +200,24 @@ _STATES = ["missing", "override", "unstartable", "nonzero", "notjson", "nonobjec
            "wrongengine", "steps_broken", "available"]
 _CASES = (
     # 每类状态各在一个引擎上出现一次，另一个引擎没有装
-    [(state, "missing", "none", "local") for state in _STATES + ["timeout_bad"]]
-    + [("missing", state, "none", "local") for state in _STATES]
+    [(state, "missing", "none") for state in _STATES + ["timeout_bad"]]
+    + [("missing", state, "none") for state in _STATES]
     # 两个引擎都定位到时，一个不可用而另一个可用：聚合项通过、退出码 0，尾行点名不可用的那个
-    + [("mismatch", "available", "none", "local"), ("available", "nonzero", "none", "local"),
-       ("override", "available", "none", "local"), ("badkeys", "notjson", "none", "local")]
+    + [("mismatch", "available", "none"), ("available", "nonzero", "none"),
+       ("override", "available", "none"), ("badkeys", "notjson", "none")]
     # 有 steps 目录：使用方 step 加载失败让这个引擎不可用，不单独成为必修项失败
-    + [("steps_broken", "available", "ok", "local"), ("available", "steps_broken", "ok", "local"),
-       ("steps_broken", "steps_broken", "ok", "local"), ("available", "available", "ok", "local"),
-       ("mismatch", "missing", "ok", "local")]
+    + [("steps_broken", "available", "ok"), ("available", "steps_broken", "ok"),
+       ("steps_broken", "steps_broken", "ok"), ("available", "available", "ok"),
+       ("mismatch", "missing", "ok")]
     # steps 目录有误：不问自述，定位到的引擎与聚合项记未查；没有定位到的照常判出
-    + [("available", "missing", "bad", "local"), ("mismatch", "override", "bad", "local"), ("missing", "missing", "bad", "local"),
-       ("missing", "missing", "bad", "cloud"), ("steps_broken", "available", "bad", "cloud")]
-    # 云端后端：聚合项降为可选。两个引擎都定位到而都不可用时以退出码 0 结束，尾行点名两个（本机后端下这个状态以退出码 2 结束、没有尾行）
-    + [("nonzero", "missing", "none", "cloud"), ("missing", "missing", "none", "cloud"), ("available", "mismatch", "none", "cloud"),
-       ("steps_broken", "missing", "ok", "cloud"), ("nonzero", "badkeys", "none", "cloud")]
+    + [("available", "missing", "bad"), ("mismatch", "override", "bad"), ("missing", "missing", "bad")]
 )
+# 查云端的 doctor 不列 engines 与 steps 两组（ADR 0041 决策四「查哪一边由参数定」），这两组的各状态只在查本机时出现；查云端的
+# 各格在 test_doctor_sides.py
 
 
-def _stub_cloud(monkeypatch) -> None:
-    """云端各段与本组无关：解析云端目标与其后的各行换成通过的身份一行，不连 AWS。"""
-    monkeypatch.setattr(m.compose, "resolve_cloud_target", lambda **kw: object())
-    monkeypatch.setattr(m, "_doctor_cloud", lambda args, target, add, cred_fail: add("aws", "identity", True, "身份 stub"))
-
-
-@pytest.mark.parametrize("nova, mid, steps, backend", _CASES)
-def test_doctor_list_engines_and_run_preflight_agree_on_every_engine_state(nova, mid, steps, backend, tmp_path, monkeypatch, capsys,
+@pytest.mark.parametrize("nova, mid, steps", _CASES)
+def test_doctor_list_engines_and_run_preflight_agree_on_every_engine_state(nova, mid, steps, tmp_path, monkeypatch, capsys,
                                                                             worker_env):
     worker_env("novaact", nova)
     worker_env("midscene", mid)
@@ -236,10 +228,6 @@ def test_doctor_list_engines_and_run_preflight_agree_on_every_engine_state(nova,
         steps_args = ["--steps-dir", str(tmp_path / "proj-steps")]
     elif steps == "bad":
         steps_args = ["--steps-dir", str(tmp_path / "nope")]
-    cloud_args = []
-    if backend == "cloud":
-        _stub_cloud(monkeypatch)
-        cloud_args = ["--backend", "cloud", "--prefix", "p-", "--region", "us-east-1"]
     modes = {"novaact": nova, "midscene": mid}
     expected = {e: _expected(mode, steps) for e, mode in modes.items()}
     # 在问能力自述的调用边界上记录每一次询问：定位到的引擎各问一次、带着这次解析到的 steps 目录；没有定位到的不问；steps 目录有误时都不问
@@ -255,11 +243,11 @@ def test_doctor_list_engines_and_run_preflight_agree_on_every_engine_state(nova,
     want_asked = [] if steps == "bad" else sorted((e, resolved_steps) for e, want in expected.items() if want != "not_found")
 
     # ---- doctor --json ----
-    rc = m.main(["doctor", "--json", *cloud_args, *steps_args])
+    rc = m.main(["doctor", "--json", *steps_args])
     doctor_json = capsys.readouterr()
     doc = json.loads(doctor_json.out)
     # 不为区分「没有定位到」与「定位到而不可用」加键（要区分的调用方读 list-engines --json）：顶层只有这两个键，每一行（引擎行、
-    # engines.any 与其余各行，三种结果都一样）只带契约页写的六个公共键。云端各段换成了替身，带结构化字段的 backend.data_versions 不出现
+    # engines.any 与其余各行，三种结果都一样）只带契约页写的六个公共键
     assert set(doc) == {"ok", "checks"}
     assert [c for c in doc["checks"] if set(c) != {"section", "name", "ok", "required", "skipped", "detail"}] == []
     by = {(c["section"], c["name"]): c for c in doc["checks"]}
@@ -336,31 +324,32 @@ def test_doctor_list_engines_and_run_preflight_agree_on_every_engine_state(nova,
             assert by[("steps", f"load.{engine}")]["detail"] == (
                 "2 条确定性 step（含内建）" if steps == "ok" else "1 条确定性 step（含内建）；无 steps/ 目录，仅内建")
 
-    # 聚合项由引擎行推出；本机后端必修，云端可选
+    # 聚合项由引擎行推出，恒必修
     any_row = by[("engines", "any")]
     wants = set(expected.values())
     if "available" in wants:
-        assert (any_row["ok"], any_row["required"], any_row["skipped"]) == (True, backend == "local", False)
+        assert (any_row["ok"], any_row["required"], any_row["skipped"]) == (True, True, False)
     elif "unchecked" in wants:
         assert (any_row["ok"], any_row["required"], any_row["skipped"]) == (True, False, True)
     else:
-        assert (any_row["ok"], any_row["required"], any_row["skipped"]) == (False, backend == "local", False)
-        # 指向两个引擎行；被拒绝的只说本机执行（云端后端的 submit 不查本机 worker），两种后端同一句
+        assert (any_row["ok"], any_row["required"], any_row["skipped"]) == (False, True, False)
+        # 指向两个引擎行；被拒绝的只说本机执行（云端后端的 submit 不查本机 worker）；末尾那一句指向查云端的 doctor
         assert any_row["detail"] == ("两个引擎都不可用（见上两行），用到它们的 run 与本机后端的 submit 在执行之前同样会被拒绝："
-                                     "本机后端一个 job 也起不来（只提交云端后端的人可忽略本项）")
+                                     "本机后端一个 job 也起不来；只用云端后端时，用 gherkai doctor --backend cloud --prefix <前缀> "
+                                     "--region us-east-1 查云端")
     steps_row = by[("steps", "dir")]
     assert (steps_row["ok"], steps_row["required"]) == ((False, True) if steps == "bad" else (True, False))
-    want_rc = 2 if steps == "bad" or (backend == "local" and "available" not in wants) else 0
+    want_rc = 2 if steps == "bad" or "available" not in wants else 0
     assert rc == want_rc
 
     # ---- 人读形态的尾行：以退出码 0 结束时点名定位到却不可用的与显式覆写解析不了的引擎 ----
-    assert m.main(["doctor", *cloud_args, *steps_args]) == want_rc
+    assert m.main(["doctor", *steps_args]) == want_rc
     human = capsys.readouterr()
     out = human.out
     assert "没有用它执行" not in out + human.err and "数据版本相同的两方才能一起使用" not in out + human.err
     named = [e for e in ("midscene", "novaact") if expected[e] == "unavailable" or modes[e] == "override"]
     if want_rc == 0 and named:
-        # 整句相等：点名的引擎、指向的引擎行，以及被拒绝的只是本机执行（云端后端那几格同样是这一句，云端的 submit 不查本机 worker）
+        # 整句相等：点名的引擎、指向的引擎行，以及被拒绝的只是本机执行（云端的 submit 不查本机 worker）
         assert [line for line in out.splitlines() if "不可用的引擎" in line] == [
             f"不可用的引擎：{'、'.join(named)}（原因见 {'、'.join(f'engines.{e}' for e in named)} 一行），"
             f"用到{'它' if len(named) == 1 else '它们'}的 run 与本机后端的 submit 会在执行之前被拒绝"]
@@ -1336,7 +1325,7 @@ def test_preflight_gives_each_engine_its_own_target_rejection(tmp_path, monkeypa
                     '  @engine:novaact\n  Scenario: c\n    When "做点啥"\n', encoding="utf-8")
     spawned = _record_spawns(monkeypatch)
     got = cli_exit(capsys, ["run", str(feat), "--no-report"])
-    tail = "（它支持：桌面网页）。请在这个 scope 的任一场景上加 @engine:<支持该目标的引擎>，或用 --default-engine 更改默认引擎；各引擎支持的目标见 gherkai doctor。"
+    tail = "（它支持：桌面网页）。请在这个 scope 的任一场景上加 @engine:<支持该目标的引擎>，或用 --default-engine 更改默认引擎；各引擎支持的目标见 gherkai doctor --backend local。"
     # 计划的进度行（总数一行、每个 scope 一行）之后就是拒绝的说明；起的子进程只有两个引擎各一次 --capabilities，没有以 job 模式拉起
     # worker
     assert (got, spawned) == (Exit(2, "", (

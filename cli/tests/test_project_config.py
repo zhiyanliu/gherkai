@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -18,6 +19,9 @@ from gherkai_runtime import compose
 
 from _inline_children import inline_children  # noqa: F401 —— 夹具：submit 启动的后台进程在线程里执行
 from test_main import _fake_locator, _fake_schedule_factory, _no_provider
+from test_doctor_sides import _LOCAL_ENGINES, _NO_CONFIG, _NO_CREDENTIALS, _REGION_FROM_ENV
+from _doctor_rows import doc as _doctor_doc
+from _exits import cli_exit
 
 FEATURE = 'Feature: F\n  Scenario: a\n    When "做事"\n'
 DEVICE_FEATURE = '@device:android\nFeature: F\n  Scenario: a\n    When "做事"\n'
@@ -472,17 +476,30 @@ def test_submit_local_hands_the_config_region_to_the_background_advancer(tmp_pat
 
 # ---- doctor（决策 1）----
 
-def test_doctor_shows_loaded_config_file_or_none(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("side", [[], ["--backend", "cloud"]], ids=["local", "cloud"])
+def test_doctor_shows_loaded_config_file_or_none(side, tmp_path, monkeypatch, capsys):
+    """config.file 一行两边都出（ADR 0041 决策四「组件与归属」`config` 一条）：本次加载的配置文件路径，或「未使用配置文件」，可选、
+    只作展示。比整份文档：其余各行不因有没有配置文件而变。查云端时凭证链为空，身份一行必修失败。"""
     _fake_locator(monkeypatch)
     _no_provider(monkeypatch)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
     monkeypatch.chdir(tmp_path)
-    assert m.main(["doctor", "--json"]) == 0
-    by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
-    assert "未使用配置文件" in by[("config", "file")]["detail"] and by[("config", "file")]["required"] is False
+
+    def rows(config_file: str) -> list:
+        head = [("✓", "cli.version", False, f"gherkai 1.5.0，Python {platform.python_version()}"),
+                ("✓", "config.file", False, config_file)]
+        if not side:
+            return [*head, *_LOCAL_ENGINES, _REGION_FROM_ENV]
+        return [*head, _REGION_FROM_ENV, ("✗", "aws.identity", True, _NO_CREDENTIALS),
+                ("·", "backend.reachability", False, "未查：AWS 身份检查未通过"),
+                ("·", "provider.deploy-aws", False, "未装 [deploy-aws] extra（只有部署方需要）")]
+
+    ok = not side
+    got = cli_exit(capsys, ["doctor", "--json", *side])
+    assert (got.code, json.loads(got.out), got.err) == (0 if ok else 2, _doctor_doc(rows(_NO_CONFIG), ok), "")
     cfg = _toml(tmp_path, "[common]\ndefault-engine = 'novaact'\n")
-    assert m.main(["doctor", "--json"]) == 0
-    by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
-    assert by[("config", "file")]["detail"] == str(cfg.resolve())
+    got = cli_exit(capsys, ["doctor", "--json", *side])
+    assert (got.code, json.loads(got.out), got.err) == (0 if ok else 2, _doctor_doc(rows(str(cfg.resolve())), ok), "")
 
 
 # ---- [devices] / [apps] 的形态（决策 3、6）----
@@ -965,7 +982,7 @@ def test_cloud_submit_puts_installer_in_artifacts_bucket_with_tag(tmp_path, monk
 
 # ---- 复核处置：配置层对没有对应选项的命令同样生效、doctor 只给 --prefix、消息按来源指路、次序 ----
 
-def test_cloud_config_reaches_every_cloud_command_and_resource_names_follow_the_prefix(tmp_path, monkeypatch):
+def test_cloud_config_reaches_every_cloud_command_and_resource_names_follow_the_prefix(tmp_path, monkeypatch, capsys):
     """[cloud] prefix 与 [common] region / profile 对各云端命令同样生效，表名与桶名只由 prefix 推出（ADR 0033「命名」一节）：同一份
     文件让 submit 与 status、explain、doctor 落到同一个后端。"""
     monkeypatch.chdir(tmp_path)
@@ -983,18 +1000,30 @@ def test_cloud_config_reaches_every_cloud_command_and_resource_names_follow_the_
     assert m.main(["status", "r"]) == 2
     assert m.main(["explain", "r"]) == 2
     assert seen == [("p-", "p-runs", "p-artifacts", "eu-west-1", "team")] * 2
-    captured: dict = {}
+    captured: list = []
+    real_target = compose.resolve_cloud_target
 
     def spy(**kw):
-        captured.update(kw)
-        raise RuntimeError("stop here")
+        captured.append(kw)
+        return real_target(**kw)
 
     monkeypatch.setattr(compose, "resolve_cloud_target", spy)
     _fake_locator(monkeypatch)
     _no_provider(monkeypatch)
-    assert m.main(["doctor", "--json", "--prefix", "stage-"]) == 2
-    assert captured == {"prefix": "stage-", "region": None, "profile": None, "config_prefix": "p-",
-                        "config_region": "eu-west-1", "config_profile": "team"}
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
+    # doctor 先在本机核配置文件给的 profile 存在（aws.region 一行），云端目标交的是这一行解析出的 region，不再读一次 profile 配置；
+    # 凭证链为空，身份一行失败
+    (tmp_path / "aws-config").write_text("[profile team]\n", encoding="utf-8")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "aws-config"))
+    cfg = str((tmp_path / "gherkai.toml").resolve())
+    rows = [("✓", "cli.version", False, f"gherkai 1.5.0，Python {platform.python_version()}"), ("✓", "config.file", False, cfg),
+            ("✓", "aws.region", True, f"eu-west-1（取自配置文件 {cfg} 的 [common] region）"),
+            ("✗", "aws.identity", True, _NO_CREDENTIALS), ("·", "backend.reachability", False, "未查：AWS 身份检查未通过"),
+            ("·", "provider.deploy-aws", False, "未装 [deploy-aws] extra（只有部署方需要）")]
+    got = cli_exit(capsys, ["doctor", "--json", "--prefix", "stage-"])
+    assert (got.code, json.loads(got.out), got.err) == (2, _doctor_doc(rows, False), "")
+    assert captured == [{"prefix": "stage-", "region": "eu-west-1", "profile": None, "config_prefix": "p-",
+                         "config_region": "eu-west-1", "config_profile": "team"}]
 
 
 @pytest.mark.parametrize("key", ["ddb-table", "s3-bucket"])

@@ -108,7 +108,7 @@ def _no_real_tunnel_sdk(monkeypatch):
 _AWS_CREDENTIAL_SOURCES = (
     "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN",
     "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_AUTHORIZATION_TOKEN",
-    "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME", "AWS_ENDPOINT_URL")
+    "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME", "AWS_ENDPOINT_URL", "AWS_CREDENTIAL_FILE")
 
 
 @pytest.fixture(scope="session")
@@ -126,13 +126,20 @@ def _no_real_aws_credentials(request, monkeypatch, _empty_aws_file):
     code 因此在发请求之前就以「没有凭证」失败，不会连到 AWS。
 
     要凭证的用例自己设（moto 的用例在它的夹具里盖上假凭证，晚于这里执行、覆盖这里的设置）；带 `integration` 标记、连真实 AWS 的用例
-    不替换。"""
+    不替换。
+
+    region 同样不取执行测试那台机器的设置：环境变量 AWS_REGION 固定为 us-east-1、AWS_DEFAULT_REGION 去掉。查本机的 doctor 也核 region
+    （必修，ADR 0041 决策四 `aws` 一条），不固定的话它的退出码随机器有没有设 region 而变。要别的 region 或要没有 region 的用例自己设或
+    去掉。"""
     if request.node.get_closest_marker("integration") is not None:
         return
     for name in _AWS_CREDENTIAL_SOURCES:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
     monkeypatch.setenv("AWS_CONFIG_FILE", str(_empty_aws_file))
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(_empty_aws_file))
+    monkeypatch.setenv("BOTO_CONFIG", str(_empty_aws_file))  # 不设时 SDK 读 ~/.boto，那里的凭证同样取得到
     monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
 
 

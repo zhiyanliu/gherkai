@@ -8,6 +8,7 @@ import json
 
 import pytest
 import re
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -24,6 +25,8 @@ from gherkai_runtime import compose, detached, textui
 
 from _backend_data_versions import stub_backend_data_versions, with_interface
 from _exits import cli_exit, Exit, FileOpen, opened_files, outcome, parse_output, Raised, Table, Tree
+from _exits import aws_requests
+from _doctor_rows import FAILED_TAIL, doc as _doctor_doc, human as _doctor_human
 from _inline_children import inline_children  # noqa: F401 —— 夹具：本机 submit 启动的后台推进进程在线程里执行
 from _fake_worker import FAKE_MIN_GRACE_S, FAKE_MODEL_ID  # 假 worker 自报的下限 / 模型 id（autouse 夹具注的那份）
 
@@ -3242,90 +3245,72 @@ def test_local_entries_launch_the_worker_of_the_cli_release_when_only_the_fourth
 
 
 def test_doctor_local_json_checks_and_exit_codes(tmp_path, monkeypatch, capsys):
-    """local 自检：引擎（一缺一在→any ok）、steps 目录加载、云端两项与未装的 provider 标未查；全 required ok → 0；
-    唯一定位到的引擎 steps 加载失败 → 它不可用、聚合项失败 → 2（agent 据退出码分流）。"""
+    """查本机：引擎（一缺一在→聚合项通过）、steps 目录加载与 aws.region；必修项全过 → 0；唯一定位到的引擎带着 steps 目录问自述失败 →
+    它不可用、聚合项失败 → 2（agent 据退出码分流），说明末尾指向查云端的 doctor。查本机没有 backend 与 provider 两组，不发 AWS 请求：
+    本机后端即使配置了项目 ARN，也不读 SSM、不列会话（ADR 0051 决策 10 被拒方案的护栏）。"""
     _fake_locator(monkeypatch)
     _no_provider(monkeypatch)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
     steps = tmp_path / "steps"; steps.mkdir()
     monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, *, cli_version, steps_dir=None, timeout_s=60.0: {
         "schema_version": 2, "engine": engine, "min_grace_s": 150.0, "model_id": "nova-act-v1.0",
         "targets": [{"device": "desktop", "ui_kinds": ["web"]}],
         "deterministic_steps": [{"pattern": "a"}, {"pattern": "b"}]})  # 计数取自述对象的清单键（ADR 0036「5.」）
-    # 被拒方案的护栏（ADR 0051 决策 10）：本机后端即使配置了项目 ARN，doctor 也不读 SSM、不列会话——不带云端参数的 doctor 不做 AWS 调用。
-    # 两个替身抛的异常会被设备两行的 except 吞成可选行，所以真正的断言是「设备两行不存在」。
     from gherkai_runtime import devicefarm
     monkeypatch.setenv("GHERKAI_DEVICE_FARM_PROJECT_ARN", _DF_PROJECT)
-
-    def _no_ssm_read(**kw):
-        raise AssertionError("本机 doctor 不该读 SSM")
-
-    def _no_list(*a, **kw):
-        raise AssertionError("本机 doctor 不该列举会话")
-
-    monkeypatch.setattr(m.compose, "read_device_farm_project", _no_ssm_read)
-    monkeypatch.setattr(devicefarm, "list_open_sessions", _no_list)
-    assert m.main(["doctor", "--json", "--steps-dir", str(steps)]) == 0
-    doc = json.loads(capsys.readouterr().out)
-    by = {(c["section"], c["name"]): c for c in doc["checks"]}
-    assert doc["ok"] is True
-    assert not any(c["name"].startswith("devices.") for c in doc["checks"])
-    assert by[("engines", "novaact")]["ok"] and not by[("engines", "midscene")]["ok"] and by[("engines", "midscene")]["required"] is False
-    assert by[("engines", "any")]["ok"] and by[("engines", "any")]["required"] is True
-    assert by[("steps", "load.novaact")]["ok"] and "2 条" in by[("steps", "load.novaact")]["detail"]
-    assert ("steps", "load.midscene") not in by  # 没装的引擎不探自述
-    assert "未查" in by[("aws", "identity")]["detail"]
-    # 未查是单独一种结果（ADR 0041 决策四）：每一行都带 skipped 键；未查的行恒 ok=true、required=false，其余行 skipped=false
-    assert all(isinstance(c.get("skipped"), bool) for c in doc["checks"])
-    unchecked = {key for key, c in by.items() if c["skipped"]}
-    assert unchecked == {("aws", "identity"), ("backend", "reachability"), ("provider", "deploy-aws")}
-    assert all(by[key]["ok"] is True and by[key]["required"] is False for key in unchecked)
-    assert "只有部署方需要" in by[("provider", "deploy-aws")]["detail"]  # 没装部署 provider：有没有装已查到，未查的是工具链自检
-    # 人读形态：未查的行结果列为 ·，查过且通过的仍为 ✓；尾行点明 · 的含义
-    assert m.main(["doctor", "--steps-dir", str(steps)]) == 0
-    out = capsys.readouterr().out
-    for row in ("aws.identity", "backend.reachability", "provider.deploy-aws"):
-        assert re.search(r"·\s*│\s*" + re.escape(row) + r"\s", out), row
-    assert re.search(r"✓\s*│\s*engines\.novaact\s", out)
-    assert "自检通过（· 为未查，原因见说明列）" in out
+    monkeypatch.setattr(m.compose, "read_device_farm_project", lambda **kw: pytest.fail("查本机的 doctor 不该读 SSM"))
+    monkeypatch.setattr(devicefarm, "list_open_sessions", lambda *a, **kw: pytest.fail("查本机的 doctor 不该列举会话"))
+    requests = aws_requests(monkeypatch)
+    head = [("✓", "cli.version", False, f"gherkai 1.5.0，Python {sys.version.split()[0]}"),
+            ("✓", "config.file", False, "未使用配置文件（按 --config、环境变量 GHERKAI_CONFIG、当前目录的 gherkai.toml 查找）"),
+            ("-", "engines.midscene", False, "引擎 midscene 的 worker 运行时未找到。装法略")]
+    region = ("✓", "aws.region", True, "us-east-1（取自环境变量 AWS_REGION）")
+    rows = [*head,
+            ("✓", "engines.novaact", False, "python -m gherkai_worker_novaact（同 venv 模块 gherkai_worker_novaact）"),
+            ("✓", "engines.any", True, "至少一个引擎可用"),
+            ("✓", "engines.model.novaact", False, "模型 nova-act-v1.0（本机 worker 自报）"),
+            ("✓", "engines.targets.novaact", False, "支持的测试目标：桌面网页（本机 worker 自报）"),
+            ("✓", "steps.dir", False, str(steps.resolve())),
+            ("✓", "steps.load.novaact", False, "2 条确定性 step（含内建）"),
+            region]
+    got = cli_exit(capsys, ["doctor", "--json", "--steps-dir", str(steps)])
+    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
+    got = cli_exit(capsys, ["doctor", "--steps-dir", str(steps)])
+    assert (got.code, parse_output(got.out), got.err) == (0, _doctor_human(rows, "自检通过"), "")
 
     def boom(engine, *, cli_version, steps_dir=None, timeout_s=60.0):
         raise RuntimeError("worker 自述以退出码 1 结束：steps/login.py 第 3 行 SyntaxError")  # doctor 对任何加载异常都原样转述
     monkeypatch.setattr(m.compose, "query_capabilities", boom)
-    # 唯一定位到的引擎带着 steps 目录问自述失败：它不可用、原因在引擎行，本机后端的聚合项因此失败
-    assert m.main(["doctor", "--json", "--steps-dir", str(steps)]) == 2
-    doc = json.loads(capsys.readouterr().out)
-    by = {(c["section"], c["name"]): c for c in doc["checks"]}
-    assert doc["ok"] is False and by[("engines", "novaact")]["ok"] is False and "SyntaxError" in by[("engines", "novaact")]["detail"]
-    assert ("steps", "load.novaact") not in by and by[("engines", "any")]["ok"] is False
+    # 唯一定位到的引擎带着 steps 目录问自述失败：它不可用、原因在引擎行，聚合项因此失败
+    rows = [*head,
+            ("-", "engines.novaact", False, "python -m gherkai_worker_novaact（同 venv 模块 gherkai_worker_novaact）；"
+                                            "worker 自述以退出码 1 结束：steps/login.py 第 3 行 SyntaxError"),
+            ("✗", "engines.any", True, "两个引擎都不可用（见上两行），用到它们的 run 与本机后端的 submit 在执行之前同样会被拒绝："
+                                        "本机后端一个 job 也起不来；只用云端后端时，用 gherkai doctor --backend cloud --prefix <前缀> "
+                                        "--region us-east-1 查云端"),
+            ("✓", "steps.dir", False, str(steps.resolve())),
+            region]
+    got = cli_exit(capsys, ["doctor", "--json", "--steps-dir", str(steps)])
+    assert (got.code, json.loads(got.out), got.err) == (2, _doctor_doc(rows, False), "")
+    assert requests == []
 
 
-def test_doctor_no_engine_at_all_fails_locally_but_not_for_cloud(monkeypatch, capsys):
+def test_cloud_doctor_lists_no_engines_group_and_passes_without_local_engines(monkeypatch, capsys):
+    """本机一个引擎都没有：查本机时聚合项必修失败（见上一条用例）；查云端不出 engines 组，本机没有引擎不影响退出码，云端各项通过即为 0。
+    资源行不探测产物桶（ADR 0041 决策四、ADR 0033 preflight 节「preflight 探哪些资源」条）：交给提交前检查的参数里没有桶。"""
     _fake_locator(monkeypatch, available=())
-    _no_provider(monkeypatch)
-    assert m.main(["doctor", "--json"]) == 2
-    assert json.loads(capsys.readouterr().out)["ok"] is False
-    # 云端后端不需要本机 worker：engines.any 降为可选，其余云端项被 fake 成 ok
-    monkeypatch.setattr(m.compose, "probe_aws_identity", lambda *, region, profile: {"account": "x", "arn": "arn:aws:sts::x:assumed-role/r", "region": region})
-    stub_backend_data_versions(monkeypatch)
+    _cloud_backend_ok(monkeypatch)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
     preflights: list[dict] = []
     monkeypatch.setattr(m.compose, "preflight_cloud_resources", lambda **kw: preflights.append(kw))
-    monkeypatch.setattr(m.compose, "read_worker_default", lambda **kw: "base")
-    monkeypatch.setattr(m.compose, "resolve_worker_variant", lambda **kw: {
-        e: _resolution(e, kw["variant"]) for e in kw["engines"]})
-    _stub_device_farm(monkeypatch)
-    assert m.main(["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"]) == 0
-    doc = json.loads(capsys.readouterr().out)
-    by = {(c["section"], c["name"]): c for c in doc["checks"]}
-    # 资源行不探测产物桶（ADR 0041 决策四、ADR 0033 preflight 节「preflight 探哪些资源」条）：不传桶、说明里也不说桶
-    [pf] = preflights
-    assert "bucket" not in pf and pf["runs_table"] == "vfy-runs" and "桶" not in by[("backend", "resources")]["detail"]
-    assert by[("engines", "any")]["required"] is False
-    assert by[("aws", "region")]["ok"] and by[("aws", "region")]["detail"] == "us-east-1"
-    assert by[("aws", "identity")]["ok"] and "assumed-role" in by[("aws", "identity")]["detail"]
-    assert by[("backend", "data_versions")]["ok"] and by[("backend", "resources")]["ok"]
-    assert by[("backend", "worker.default")]["ok"] and by[("backend", "worker.default")]["required"] is False
-    assert by[("backend", "worker.novaact")]["ok"] and "arn:novaact:7" in by[("backend", "worker.novaact")]["detail"]
-    assert by[("backend", "worker.novaact")]["required"] is False and by[("backend", "worker.any")]["ok"] and by[("backend", "worker.any")]["required"] is True
+    _stub_stop_timeout(monkeypatch, 120)
+    got = cli_exit(capsys, ["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
+    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(_cloud_ok_rows(_GRACE_NO_LOCAL_WORKER), True), "")
+    assert preflights == [{"prefix": "vfy-", "events_table": "vfy-events", "cluster": "vfy-cluster", "runs_table": "vfy-runs",
+                           "task_defs": ["vfy-midscene-worker", "vfy-novaact-worker"],
+                           "lambda_fns": ["vfy-kicker", "vfy-reconciler", "vfy-exit-observer"], "report_dir": "reports",
+                           "region": "us-east-1", "profile": None}]
 
 
 def test_doctor_cloud_reports_backend_failures_and_exits_2(monkeypatch, capsys):
@@ -3382,6 +3367,45 @@ def _doctor_cloud_json(capsys, expect_rc=0):
     return {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
 
 
+_DOCTOR_DV = {"run_record_format": 2, "worker_protocol": 2, "backend_interface": 1}
+
+
+def _cloud_ok_rows(grace, *, provider=None) -> list:
+    """`_cloud_backend_ok` 摆好的查云端（前缀 vfy-、--region us-east-1、本机发行版本 1.5.0）在 doctor 里出的各行：grace 是停止宽限
+    一行，给 None 时只取到身份之前；provider 缺省是没装部署 provider 的那一行。"""
+    rows = [("✓", "cli.version", False, f"gherkai 1.5.0，Python {sys.version.split()[0]}"),
+            ("✓", "config.file", False, "未使用配置文件（按 --config、环境变量 GHERKAI_CONFIG、当前目录的 gherkai.toml 查找）"),
+            ("✓", "aws.region", True, "us-east-1（取自 --region）")]
+    if grace is None:
+        return rows
+    return [*rows,
+            ("✓", "aws.identity", True, "身份 arn"),
+            ("✓", "backend.data_versions", True,
+             "本机与后端的数据版本都相同。run 记录格式版本 后端 2、本机 2；worker 协议版本 后端 2、本机 2；云端后端接口版本 后端 1、"
+             "本机 1（后端记下的发行版本：1.5.0；本机 gherkai 1.5.0）", {"data_versions": {"cli": _DOCTOR_DV, "backend": _DOCTOR_DV}}),
+            ("✓", "backend.resources", True, "运行状态表、events 表、cluster、两引擎 task-def、三个 Lambda 都在；报告前缀与 --report-dir 一致"),
+            ("✓", "backend.worker.default", False, "默认 variant base"),
+            ("✓", "backend.worker.midscene", False, "variant base → arn:midscene:7（镜像的 worker 协议版本 2）"),
+            ("✓", "backend.worker.novaact", False, "variant base → arn:novaact:7（镜像的 worker 协议版本 2）"),
+            ("✓", "backend.worker.any", True, "至少一个引擎的默认 variant 镜像可用"),
+            grace,
+            ("-", "backend.devices.project", False,
+             "部署未启用设备支持：这个后端部署时没有建立 Device Farm 项目（部署方没有 Device Farm 权限时如此），带设备目标的云端 run "
+             "会在提交前被拒。需要时请部署方用有 Device Farm 权限的凭证重新执行 gherkai deploy --prefix vfy- --region us-east-1 …"),
+            *(provider if provider is not None else [("·", "provider.deploy-aws", False, "未装 [deploy-aws] extra（只有部署方需要）")])]
+
+
+# 本机两个引擎的 worker 都没有定位到时的停止宽限一行：一项比对都没做，记未查
+_GRACE_NO_LOCAL_WORKER = ("·", "backend.worker.grace", False,
+                          "未查：midscene: 没有比，本机取不到它的最短收尾宽限：本机没有定位到它的 worker；novaact: 没有比，本机取不到它的"
+                          "最短收尾宽限：本机没有定位到它的 worker。只提交、不在本机执行时不需要本机 worker")
+
+# 本机只有 midscene 的 worker、云端停止宽限 120 秒时的停止宽限一行
+_GRACE_MIDSCENE_ONLY = ("✓", "backend.worker.grace", False,
+                        "midscene: 收尾需 31s ≤ 云端停止宽限 120s；novaact: 没有比，本机取不到它的最短收尾宽限：本机没有定位到它的 "
+                        "worker。只提交、不在本机执行时不需要本机 worker")
+
+
 def test_doctor_cloud_variant_resolution_passes_no_release_version(monkeypatch, capsys):
     """doctor 逐引擎解析默认 variant 时与 submit 一样不取发行版本（variant 名与记录键都不带它，ADR 0038「概念模型」节）：
     交给解析的只有前缀、variant、这一个引擎与 region/profile，每个引擎各问一次；前缀与 region 传的是已解析值。"""
@@ -3417,29 +3441,29 @@ def test_doctor_cloud_worker_grace_hands_the_cli_release_to_the_lookup(monkeypat
 
 
 def test_doctor_cloud_worker_grace_ok_and_skips_engine_without_local_worker(monkeypatch, capsys):
-    """两态一测：本机装了的引擎（midscene）下限 ≤ 云端停止宽限 → ✓；本机没装的（novaact）**跳过**。
+    """两态一测：本机装了的引擎（midscene）下限 ≤ 云端停止宽限 → ✓；本机没装的（novaact）不比，说明写原因。
 
-    跳过而非失败：下限是 worker 自报的，本机没这个 worker 就问不出来——只提交、不在本机执行的人不该为这一行装运行时。
+    不比而非失败：下限是 worker 自报的，本机没这个 worker 就取不到——只提交、不在本机执行的人不该为这一行装运行时。
     比对只对**已解析到 revision** 的引擎做一次 describe（不去猜没解析到的那个引擎）。
     """
     _fake_locator(monkeypatch, available=("midscene",))
     _cloud_backend_ok(monkeypatch)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
     asked: list[tuple] = []
     _stub_stop_timeout(monkeypatch, 120, asked)
-    by = _doctor_cloud_json(capsys)
-    row = by[("backend", "worker.grace")]
-    assert row["ok"] and row["required"] is False
-    assert row["skipped"] is False  # 比了一个引擎：按已做的部分给结果，跳过的那个写在说明里，不记未查
-    assert f"收尾需 {FAKE_MIN_GRACE_S['midscene']:g}s ≤ 云端停止宽限 120s" in row["detail"]
-    assert "本机没有 novaact 可用的 worker，跳过" in row["detail"]
-    assert asked == [("midscene", "arn:midscene:7")]  # 跳过的引擎不 describe
+    grace = ("✓", "backend.worker.grace", False, "midscene: 收尾需 31s ≤ 云端停止宽限 120s；novaact: 没有比，本机取不到它的最短收尾"
+             "宽限：本机没有定位到它的 worker。只提交、不在本机执行时不需要本机 worker")
+    got = cli_exit(capsys, ["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
+    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(_cloud_ok_rows(grace), True), "")
+    assert asked == [("midscene", "arn:midscene:7")]  # 不比的引擎不 describe
 
 
 def test_doctor_cloud_worker_grace_skips_engine_whose_local_worker_has_another_protocol_version(monkeypatch, capsys):
-    """本机 worker 的协议版本与本机不同：它自报的停止宽限下限不按本版本解读，与没装同样跳过（引擎行已报协议版本不同）；说明里不出现
-    协议版本那一句与固定话。"""
+    """本机 worker 的协议版本与本机不同：它自报的停止宽限下限不按本版本解读，这个引擎不比；查云端不列 engines 组，原因写在这一行，写两边
+    的值、不加固定话。"""
     _fake_locator(monkeypatch, available=("novaact", "midscene"))
     _cloud_backend_ok(monkeypatch)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
     real = m.compose.query_capabilities
 
     def caps(engine, **kw):
@@ -3450,33 +3474,39 @@ def test_doctor_cloud_worker_grace_skips_engine_whose_local_worker_has_another_p
     monkeypatch.setattr(m.compose, "query_capabilities", caps)
     asked: list[tuple] = []
     _stub_stop_timeout(monkeypatch, 120, asked)
-    by = _doctor_cloud_json(capsys)
-    row = by[("backend", "worker.grace")]
-    assert row["ok"] and "本机没有 novaact 可用的 worker，跳过" in row["detail"]
-    assert "协议版本" not in row["detail"] and asked == [("midscene", "arn:midscene:7")]
-    assert not by[("engines", "novaact")]["ok"]
+    grace = ("✓", "backend.worker.grace", False,
+             "midscene: 收尾需 31s ≤ 云端停止宽限 120s；novaact: 没有比，本机取不到它的最短收尾宽限：它的 worker 协议版本不同（引擎 "
+             "novaact 的 worker（python -m gherkai_worker_novaact）报出的 worker 协议版本是 1，本机 gherkai 1.5.0 是 2）。"
+             "只提交、不在本机执行时不需要本机 worker")
+    got = cli_exit(capsys, ["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
+    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(_cloud_ok_rows(grace), True), "")
+    assert asked == [("midscene", "arn:midscene:7")]
 
 
 def test_doctor_cloud_worker_grace_without_any_local_worker_is_unchecked(monkeypatch, capsys):
     """两个引擎都解析到了镜像、但本机一个对应的 worker 都没有 → 一项比对都没做，整行记未查（ADR 0041 决策四），
-    不再以 ok=true 的「跳过」冒充查过；说明列点名缺的 worker，也不去 describe 任何 task-def。人读结果列为 ·。"""
+    不以 ok=true 的「跳过」冒充查过；说明列逐个引擎写原因，也不去 describe 任何 task-def。人读结果列为 ·。"""
     _fake_locator(monkeypatch, available=())
     _cloud_backend_ok(monkeypatch)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
     asked: list[tuple] = []
     _stub_stop_timeout(monkeypatch, 120, asked)
-    row = _doctor_cloud_json(capsys)[("backend", "worker.grace")]
-    assert row["skipped"] is True and row["ok"] is True and row["required"] is False
-    assert row["detail"].startswith("未查：") and "midscene/novaact" in row["detail"]
+    grace = ("·", "backend.worker.grace", False, "未查：midscene: 没有比，本机取不到它的最短收尾宽限：本机没有定位到它的 worker；"
+             "novaact: 没有比，本机取不到它的最短收尾宽限：本机没有定位到它的 worker。只提交、不在本机执行时不需要本机 worker")
+    rows = _cloud_ok_rows(grace)
+    got = cli_exit(capsys, ["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
+    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
+    got = cli_exit(capsys, ["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1"])
+    assert (got.code, parse_output(got.out), got.err) == (0, _doctor_human(rows, "自检通过（· 为未查，原因见说明列）"), "")
     assert asked == []
-    assert m.main(["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1"]) == 0
-    assert re.search(r"·\s*│\s*backend\.worker\.grace\s", capsys.readouterr().out)
 
 
 def test_doctor_cloud_worker_grace_single_revision_without_its_local_worker_is_unchecked(monkeypatch, capsys):
-    """只解析到 midscene 的镜像、本机只有 novaact 的 worker 时，解析到的引擎本机都没有 worker：一项比对都没做，整行记未查。
+    """只解析到 midscene 的镜像、本机只有 novaact 的 worker 时，解析到的引擎本机都取不到：一项比对都没做，整行记未查。
     判据是「解析到的引擎」而不是全部引擎：本机有另一个引擎的 worker 不算做了比对，也不去读任何 task definition。"""
     _fake_locator(monkeypatch, available=("novaact",))
     _cloud_backend_ok(monkeypatch)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
 
     def resolve(**kw):
         eng = kw["engines"][0]
@@ -3486,22 +3516,26 @@ def test_doctor_cloud_worker_grace_single_revision_without_its_local_worker_is_u
     monkeypatch.setattr(m.compose, "resolve_worker_variant", resolve)
     asked: list[tuple] = []
     _stub_stop_timeout(monkeypatch, 120, asked)
-    by = _doctor_cloud_json(capsys)
-    assert by[("backend", "worker.midscene")]["ok"] and not by[("backend", "worker.novaact")]["ok"]
-    row = by[("backend", "worker.grace")]
-    assert row["skipped"] is True and row["ok"] is True and row["required"] is False
-    assert row["detail"].startswith("未查：") and "本机没有 midscene 可用的 worker" in row["detail"]
+    grace = ("·", "backend.worker.grace", False,
+             "未查：midscene: 没有比，本机取不到它的最短收尾宽限：本机没有定位到它的 worker。只提交、不在本机执行时不需要本机 worker")
+    rows = [("-", "backend.worker.novaact", False, "没有映射") if key == "backend.worker.novaact" else row
+            for row in _cloud_ok_rows(grace) for key in (row[1],)]
+    got = cli_exit(capsys, ["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
+    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
     assert asked == []
 
 
 def test_doctor_cloud_worker_grace_probe_error_with_other_engine_skipped_is_a_result(monkeypatch, capsys):
-    """一个引擎探测出错、另一个本机没有 worker：探测出错是检查失败、不是未查，整行按已做的部分给结果（ok=false、skipped=false）。"""
+    """一个引擎读 task-def 出错、另一个本机没有 worker：读 task-def 出错是检查失败、不是未查，整行按已做的部分给结果（可选项失败、
+    skipped=false），不比的引擎写原因。"""
     _fake_locator(monkeypatch, available=("midscene",))
     _cloud_backend_ok(monkeypatch)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
     _stub_stop_timeout(monkeypatch, lambda engine: (_ for _ in ()).throw(RuntimeError("ThrottlingException")))
-    row = _doctor_cloud_json(capsys)[("backend", "worker.grace")]
-    assert row["skipped"] is False and row["ok"] is False and row["required"] is False
-    assert "读不到云端为它设的停止宽限" in row["detail"] and "本机没有 novaact 可用的 worker，跳过" in row["detail"]
+    grace = ("-", "backend.worker.grace", False, "midscene: 读不到云端为它设的停止宽限（ThrottlingException）；novaact: 没有比，本机取"
+             "不到它的最短收尾宽限：本机没有定位到它的 worker。只提交、不在本机执行时不需要本机 worker")
+    got = cli_exit(capsys, ["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
+    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(_cloud_ok_rows(grace), True), "")
 
 
 def test_doctor_cloud_worker_grace_shortfall_is_optional_gap_not_failure(monkeypatch, capsys):
@@ -3549,17 +3583,27 @@ def test_doctor_cloud_worker_grace_unset_stop_timeout_is_reported(monkeypatch, c
     assert row["ok"] is False and "云端没为它设停止宽限" in row["detail"]
 
 
-def test_doctor_cloud_worker_grace_query_failure_lands_in_detail(monkeypatch, capsys):
-    """取不到本机 worker 的下限（worker 不认能力自述这个入口 / 起不来）→ 转述诊断、不静默按「够用」放过；
-    doctor 是只读自检，一行报到底，不像 run 那样以退出码 2 结束。"""
+def test_doctor_cloud_worker_grace_skips_an_engine_whose_local_worker_is_unavailable(monkeypatch, capsys):
+    """取不到本机 worker 的下限（worker 不认能力自述这个入口 / 起不来）：这个引擎不比、说明写原因（与引擎行同一句），不按「够用」放过、
+    也不去 describe；解析到的引擎本机都取不到时整行记未查。doctor 是只读自检，一行报到底，不像 run 那样以退出码 2 结束。"""
     _fake_locator(monkeypatch, available=("midscene",))
     _cloud_backend_ok(monkeypatch)
-    monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, **kw: (_ for _ in ()).throw(
-        compose.WorkerSelfDescribeError(engine, 2, "unrecognized arguments: --capabilities", "能力自述")))
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
+
+    def caps(engine, *, cli_version, **kw):
+        m.compose.resolve_worker_cmd(engine, version=cli_version)  # 同真实的查询：先定位，没有定位到即抛出
+        raise compose.WorkerSelfDescribeError(engine, 2, "unrecognized arguments: --capabilities", "能力自述")
+
+    monkeypatch.setattr(m.compose, "query_capabilities", caps)
     monkeypatch.setattr(m.compose, "read_task_def_stop_timeout",
-                        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("下限都没问到，不该去 describe")))
-    row = _doctor_cloud_json(capsys)[("backend", "worker.grace")]
-    assert row["ok"] is False and "未能从本机 worker 取得收尾宽限" in row["detail"]
+                        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("下限都没取到，不该去 describe")))
+    grace = ("·", "backend.worker.grace", False,
+             "未查：midscene: 没有比，本机取不到它的最短收尾宽限：它的 worker 不可用（引擎 midscene 的 能力自述失败（退出码 2）："
+             "unrecognized arguments: --capabilities（以 worker 自己的报错为准；若它只报了一句解析错误、没说原因，常见成因是 steps/ "
+             "目录里的文件加载失败，或这个 worker 不认能力自述这个入口））；novaact: 没有比，本机取不到它的最短收尾宽限：本机没有定位到"
+             "它的 worker。只提交、不在本机执行时不需要本机 worker")
+    got = cli_exit(capsys, ["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
+    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(_cloud_ok_rows(grace), True), "")
 
 
 # ---- doctor 的必修行 backend.data_versions（ADR 0041 决策四、ADR 0037 决策 7「各入口比什么」的 doctor 一段）----
@@ -3741,28 +3785,23 @@ def test_doctor_and_cloud_commands_read_the_same_result_but_doctor_has_its_own_s
 
 
 def test_doctor_provider_section_comes_from_provider_doctor(monkeypatch, capsys):
-    """装了 deploy-aws extra → 经 provider 接缝调它的 doctor(args)，required 项失败让整体以退出码 2 结束。"""
-    _fake_locator(monkeypatch)
-
-    class _Prov:
-        name = "aws"
-        def doctor(self, args):
-            return [{"name": "node", "ok": False, "required": True, "detail": "找不到 node：需要 Node ≥ 22"},
-                    {"name": "container-engine", "ok": False, "required": False, "detail": "docker 未装"}]
-    monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [object()])
-    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (_Prov(), None))
-    assert m.main(["doctor", "--json"]) == 2
-    doc = json.loads(capsys.readouterr().out)
-    by = {(c["section"], c["name"]): c for c in doc["checks"]}
-    assert by[("provider", "node")]["required"] is True and not by[("provider", "node")]["ok"]
-    assert by[("provider", "container-engine")]["required"] is False
-    assert by[("provider", "node")]["skipped"] is False and by[("provider", "container-engine")]["skipped"] is False  # provider 不给 skipped 即 false
-    # 人读形态：✗ 标必修、- 标可选缺失
-    assert m.main(["doctor"]) == 2
-    out = capsys.readouterr().out
-    assert re.search(r"✗\s*│\s*provider\.node", out) and re.search(r"-\s*│\s*provider\.container-engine", out)
-    assert "自检有失败项（✗ 为必修；- 为可选能力缺失；· 为未查，原因见说明列）" in out  # 本机 doctor 有云端两行未查
-    assert "部署工具链有缺口" in out  # provider 段缺项单独点出，别混在通用的可选缺失里
+    """查云端、装了 deploy-aws extra → 经 provider 接缝调它的 doctor(args)，provider 报的必修项失败让整体以退出码 2 结束；人读尾行单独
+    点出部署工具链有缺口。"""
+    _fake_locator(monkeypatch, available=("midscene",))
+    _cloud_backend_ok(monkeypatch)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
+    _stub_stop_timeout(monkeypatch, 120)
+    _provider_with_doctor(monkeypatch, [
+        {"name": "node", "ok": False, "required": True, "detail": "找不到 node：需要 Node ≥ 22"},
+        {"name": "container-engine", "ok": False, "required": False, "detail": "docker 未装"}])
+    rows = _cloud_ok_rows(_GRACE_MIDSCENE_ONLY, provider=[("✗", "provider.node", True, "找不到 node：需要 Node ≥ 22"),
+                                                          ("-", "provider.container-engine", False, "docker 未装")])
+    got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
+    assert (got.code, json.loads(got.out), got.err) == (2, _doctor_doc(rows, False), "")  # provider 不给 skipped 即 false
+    got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", "--region", "us-east-1"])
+    assert (got.code, parse_output(got.out), got.err) == (2, _doctor_human(
+        rows, "部署工具链有缺口（provider 段）：只影响 gherkai deploy / push-worker，不影响提交与本机运行",
+        "自检有失败项（✗ 为必修；- 为可选能力缺失）"), "")
 
 
 def _provider_with_doctor(monkeypatch, checks):
@@ -3778,35 +3817,39 @@ def _provider_with_doctor(monkeypatch, checks):
 def test_doctor_provider_reported_skipped_is_kept_but_never_masks_a_failure(monkeypatch, capsys):
     """provider 自检项可带可选的 skipped（ADR 0037 决策 6 的契约）：给 true 且 ok=true 的记未查（required 一并落为 false）；
     同时给 skipped=true 与 ok=false 的按它报告的问题输出——skipped 记 false，ok 与 required 照它给的，免得标记盖住失败。"""
-    _fake_locator(monkeypatch)
+    _fake_locator(monkeypatch, available=("midscene",))
+    _cloud_backend_ok(monkeypatch)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
+    _stub_stop_timeout(monkeypatch, 120)
     _provider_with_doctor(monkeypatch, [
         {"name": "node", "ok": True, "required": True, "skipped": True, "detail": "未查：本机不部署"},
         {"name": "cdk", "ok": False, "required": True, "skipped": True, "detail": "找不到 cdk"},
         {"name": "container-engine", "ok": True, "detail": "docker 可用"}])
-    assert m.main(["doctor", "--json"]) == 2  # cdk 那行仍是必修失败
-    by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
-    assert by[("provider", "node")] == {"section": "provider", "name": "node", "ok": True, "required": False,
-                                        "skipped": True, "detail": "未查：本机不部署"}
-    assert by[("provider", "cdk")]["skipped"] is False and by[("provider", "cdk")]["ok"] is False
-    assert by[("provider", "cdk")]["required"] is True
-    assert by[("provider", "container-engine")]["skipped"] is False  # 不给即 false，入口补齐键
-    assert m.main(["doctor"]) == 2
-    out = capsys.readouterr().out
-    assert re.search(r"·\s*│\s*provider\.node\s", out) and re.search(r"✗\s*│\s*provider\.cdk\s", out)
+    rows = _cloud_ok_rows(_GRACE_MIDSCENE_ONLY, provider=[("·", "provider.node", False, "未查：本机不部署"),
+                                                          ("✗", "provider.cdk", True, "找不到 cdk"),
+                                                          ("✓", "provider.container-engine", False, "docker 可用")])
+    got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
+    assert (got.code, json.loads(got.out), got.err) == (2, _doctor_doc(rows, False), "")  # cdk 那行仍是必修失败
+    got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", "--region", "us-east-1"])
+    assert (got.code, parse_output(got.out), got.err) == (2, _doctor_human(
+        rows, "部署工具链有缺口（provider 段）：只影响 gherkai deploy / push-worker，不影响提交与本机运行", FAILED_TAIL), "")
 
 
 def test_doctor_provider_without_self_check_is_unchecked(monkeypatch, capsys):
-    """装上的 provider 不提供自检 → 以 provider 名作项名的一行记未查（有没有装已查到，未查的是部署工具链自检）；
-    自检本身抛错则是检查失败、不是未查。"""
-    _fake_locator(monkeypatch)
+    """查云端、装上的 provider 不提供自检 → 以 provider 名作项名的一行记未查（有没有装已查到，未查的是部署工具链自检）；
+    自检本身抛错则是检查失败（可选）、不是未查。"""
+    _fake_locator(monkeypatch, available=("midscene",))
+    _cloud_backend_ok(monkeypatch)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
+    _stub_stop_timeout(monkeypatch, 120)
 
     class _NoDoctor:
         name = "aws"
     monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [object()])
     monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (_NoDoctor(), None))
-    assert m.main(["doctor", "--json"]) == 0
-    row = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}[("provider", "aws")]
-    assert row["skipped"] is True and row["ok"] is True and row["required"] is False and "未提供自检" in row["detail"]
+    got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
+    rows = _cloud_ok_rows(_GRACE_MIDSCENE_ONLY, provider=[("·", "provider.aws", False, "provider 未提供自检")])
+    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
 
     class _Boom:
         name = "aws"
@@ -3814,9 +3857,9 @@ def test_doctor_provider_without_self_check_is_unchecked(monkeypatch, capsys):
         def doctor(self, args):
             raise RuntimeError("node 版本解析失败")
     monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (_Boom(), None))
-    assert m.main(["doctor", "--json"]) == 0
-    row = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}[("provider", "aws")]
-    assert row["skipped"] is False and row["ok"] is False and "自检出错" in row["detail"]
+    got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
+    rows = _cloud_ok_rows(_GRACE_MIDSCENE_ONLY, provider=[("-", "provider.aws", False, "provider 自检出错：node 版本解析失败")])
+    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
 
 
 def _every_row_checked(monkeypatch):
@@ -3853,88 +3896,57 @@ def test_doctor_tail_line_on_failure_without_unchecked_rows_omits_unchecked_mark
 _REAL_USE_COLOR = textui.use_color  # 导入本模块时取真实的颜色策略：autouse 夹具在每条用例里把它换成固定关色
 
 
+# 结果列各符号上色时的 SGR 参数：✓ 绿、✗ 红、- 黄、· 淡显
+_MARK_SGR = {"✓": "32", "✗": "31", "-": "33", "·": "2"}
+
+
 def test_doctor_colors_unchecked_mark_dim_and_honours_no_color(monkeypatch, capsys):
-    """颜色开着时（FORCE_COLOR）结果列按语义上色：· 淡显、✓ 绿；NO_COLOR 为非空值时（与 FORCE_COLOR 同时设也一样）不发
-    任何 ANSI 序列，符号与文字照旧；颜色开着时 --json 也不带 ANSI、整段可解析。颜色策略用真实的那份。"""
-    _fake_locator(monkeypatch)
-    _no_provider(monkeypatch)
+    """颜色开着时（FORCE_COLOR）结果列按语义上色：· 淡显、✓ 绿、- 黄，表里别处不带 ANSI 序列；NO_COLOR 为非空值时（与 FORCE_COLOR
+    同时设也一样）不发任何 ANSI 序列，符号与文字照旧；颜色开着时 --json 也不带 ANSI、整段可解析。颜色策略用真实的那份。表里有未查行的
+    情形取查云端：本机没有对应的 worker 时停止宽限一行与没装部署 provider 时的 provider 一行都记未查。三种都比整份出口：上色的那一次
+    按先后取出每段「SGR 序列、文字、复位」的（参数, 文字）整份比对，再把这些段换回文字、按格比整份输出，余下的 ANSI 序列会让解析失败。"""
+    _fake_locator(monkeypatch, available=())
+    _cloud_backend_ok(monkeypatch)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
+    _stub_stop_timeout(monkeypatch, 120)
     monkeypatch.setattr(textui, "use_color", _REAL_USE_COLOR)
     monkeypatch.delenv("NO_COLOR", raising=False)
     monkeypatch.delenv("TERM", raising=False)
     monkeypatch.setenv("FORCE_COLOR", "1")
-    unchecked = ("aws.identity", "backend.reachability", "provider.deploy-aws")
-    assert m.main(["doctor"]) == 0
-    out = capsys.readouterr().out
-
-    def sgr(mark: str, row: str) -> str | None:
-        """检查项为 row 的那一行里，结果列符号 mark 的 SGR 参数（如淡显为 2、绿为 32）。"""
-        line = next(l for l in out.splitlines() if re.search(re.escape(row) + r"\s", l))
-        hit = re.search(r"\x1b\[([0-9;]*)m" + re.escape(mark) + r"\x1b\[0m", line)
-        return hit.group(1) if hit else None
-
-    for row in unchecked:
-        assert sgr("·", row) == "2", row
-    assert sgr("✓", "engines.novaact") == "32"
+    cloud = ["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1"]
+    rows = _cloud_ok_rows(_GRACE_NO_LOCAL_WORKER)
+    tail = "自检通过（· 为未查，原因见说明列）"
+    got = cli_exit(capsys, cloud)
+    styled = re.compile(r"\x1b\[([0-9;]*)m([^\x1b]*)\x1b\[0m")
+    assert (got.code, styled.findall(got.out), parse_output(styled.sub(r"\2", got.out)), got.err) == (
+        0, [(_MARK_SGR[mark], mark) for mark, *_ in rows], _doctor_human(rows, tail), "")
     monkeypatch.setenv("NO_COLOR", "1")
-    assert m.main(["doctor"]) == 0
-    out = capsys.readouterr().out
-    assert "\x1b[" not in out
-    for row in unchecked:
-        assert re.search(r"·\s*│\s*" + re.escape(row) + r"\s", out), row
-    assert re.search(r"✓\s*│\s*engines\.novaact\s", out) and "自检通过（· 为未查，原因见说明列）" in out
+    got = cli_exit(capsys, cloud)
+    assert (got.code, parse_output(got.out), got.err) == (0, _doctor_human(rows, tail), "")
     monkeypatch.delenv("NO_COLOR")
-    assert m.main(["doctor", "--json"]) == 0
-    raw = capsys.readouterr().out
-    assert "\x1b[" not in raw
-    doc = json.loads(raw)
-    assert {f"{c['section']}.{c['name']}" for c in doc["checks"] if c["skipped"]} == set(unchecked)
+    got = cli_exit(capsys, [*cloud, "--json"])
+    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
 
 
 def test_doctor_cloud_credential_failure_is_required_and_exits_2(monkeypatch, capsys):
     """凭证探针抛 → aws.identity 必修失败、占位行 backend.reachability 记未查（ok=true、required=false：失败由上一行报，
     这一行不重复报问题）、以退出码 2 结束；不去碰后端。人读形态：上一行 ✗、占位行 ·。"""
     _fake_locator(monkeypatch); _no_provider(monkeypatch)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
     monkeypatch.setattr(m.compose, "probe_aws_identity", lambda **kw: (_ for _ in ()).throw(RuntimeError("Unable to locate credentials")))
     touched: list = []
     stub_backend_data_versions(monkeypatch, reads=touched)
-    assert m.main(["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"]) == 2
-    doc = json.loads(capsys.readouterr().out)
-    by = {(c["section"], c["name"]): c for c in doc["checks"]}
-    assert doc["ok"] is False
-    identity, reach = by[("aws", "identity")], by[("backend", "reachability")]
-    assert not identity["ok"] and identity["required"] is True and identity["skipped"] is False
-    assert "Unable to locate credentials" in identity["detail"]
-    assert reach["skipped"] is True and reach["ok"] is True and reach["required"] is False
-    assert reach["detail"] == "未查：AWS 身份检查未通过"
+    rows = [*_cloud_ok_rows(None)[:3],
+            ("✗", "aws.identity", True, "AWS 凭证不可用：Unable to locate credentials（凭证取自 --profile、环境变量 AWS_PROFILE 或配置"
+                                        "文件 [common] profile 指定的 profile，都没有给时取 AWS SDK 缺省的凭证来源）。请在这一来源配置"
+                                        "可用的凭证（已过期的先刷新），再重新运行 doctor"),
+            ("·", "backend.reachability", False, "未查：AWS 身份检查未通过"),
+            ("·", "provider.deploy-aws", False, "未装 [deploy-aws] extra（只有部署方需要）")]
+    got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
+    assert (got.code, json.loads(got.out), got.err) == (2, _doctor_doc(rows, False), "")
     assert touched == []
-    assert m.main(["doctor", "--prefix", "vfy-", "--region", "us-east-1"]) == 2
-    out = capsys.readouterr().out
-    assert re.search(r"✗\s*│\s*aws\.identity\s", out) and re.search(r"·\s*│\s*backend\.reachability\s", out)
-
-
-def test_doctor_cloud_without_region_fails_region_check_first(monkeypatch, capsys):
-    """region 解析不出 → aws.region 必修失败、后端标未查，不会把 NoRegionError 误诊成「prefix 配错」。"""
-    _fake_locator(monkeypatch); _no_provider(monkeypatch)
-    monkeypatch.setattr(m.compose, "resolve_region", lambda r, p, **kw: None)
-    monkeypatch.setattr(m.compose, "probe_aws_identity", lambda **kw: (_ for _ in ()).throw(AssertionError("不该被调")))
-    assert m.main(["doctor", "--backend", "cloud", "--json"]) == 2
-    by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
-    assert not by[("aws", "region")]["ok"] and "AWS_REGION" in by[("aws", "region")]["detail"]
-    assert by[("aws", "region")]["required"] is True and by[("aws", "region")]["skipped"] is False
-    reach = by[("backend", "reachability")]
-    assert ("aws", "identity") not in by and reach["detail"] == "未查：region 未能解析"
-    assert reach["skipped"] is True and reach["ok"] is True and reach["required"] is False
-
-
-def test_doctor_cloud_profile_error_at_target_resolution_is_a_credential_failure(monkeypatch, capsys):
-    """--profile 打错时 resolve_cloud_target 就抛异常（读 profile config）→ 与探针失败同一句诊断、以退出码 2 结束，不冒 traceback。"""
-    _fake_locator(monkeypatch); _no_provider(monkeypatch)
-    monkeypatch.setattr(m.compose, "resolve_cloud_target", lambda **kw: (_ for _ in ()).throw(RuntimeError("The config profile (nope) could not be found")))
-    assert m.main(["doctor", "--prefix", "vfy-", "--profile", "nope", "--json"]) == 2
-    by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
-    assert not by[("aws", "identity")]["ok"] and "凭证/region 不可用" in by[("aws", "identity")]["detail"]
-    reach = by[("backend", "reachability")]
-    assert reach["skipped"] is True and reach["ok"] is True and reach["required"] is False
+    got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", "--region", "us-east-1"])
+    assert (got.code, parse_output(got.out), got.err) == (2, _doctor_human(rows, FAILED_TAIL), "")
 
 
 def test_doctor_cloud_missing_default_pointer_is_required_failure(monkeypatch, capsys):
@@ -4187,21 +4199,26 @@ def test_cli_help_does_not_load_device_farm_module_or_aws_sdk():
     assert proc.returncode == 0, proc.stderr
 
 
-def test_doctor_provider_installed_but_broken_is_required_failure(monkeypatch, capsys):
-    """装了 deploy-aws extra 却加载失败（半装/版本不匹配）→ 必修失败：明确装了的东西坏了；靠 entry point 结构判、不靠文案前缀。"""
-    _fake_locator(monkeypatch)
+def test_doctor_provider_installed_but_broken_is_an_optional_failure(monkeypatch, capsys):
+    """查云端、装了 deploy-aws extra 却加载失败（半装/版本不匹配）→ 可选项失败、退出码不变：云端提交用不到部署 provider，部署时
+    `gherkai deploy` 自己在入口拦下；靠 entry point 结构判、不靠文案前缀。装了多个未指名：不是故障，只是不替用户猜哪个云——部署工具链
+    的自检没有执行，记未查。"""
+    _fake_locator(monkeypatch, available=("midscene",))
+    _cloud_backend_ok(monkeypatch)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
+    _stub_stop_timeout(monkeypatch, 120)
     monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [object()])
     monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (None, "部署 provider 'aws' 加载失败（entry point x）：ImportError"))
-    assert m.main(["doctor", "--json"]) == 2
-    by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
-    assert not by[("provider", "deploy-aws")]["ok"] and by[("provider", "deploy-aws")]["required"] is True
-    assert by[("provider", "deploy-aws")]["skipped"] is False  # 装了却坏了是查过的失败，不是未查
-    # 装了多个未指名：不是故障，只是不替用户猜哪个云——部署工具链的自检没有执行，记未查
+    got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
+    rows = _cloud_ok_rows(_GRACE_MIDSCENE_ONLY,
+                          provider=[("-", "provider.deploy-aws", False, "部署 provider 'aws' 加载失败（entry point x）：ImportError")])
+    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
     monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [object(), object()])
     monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (None, "装了多个部署 provider（aws, gcp）：用 --provider <名> 指定其一。"))
-    assert m.main(["doctor", "--json"]) == 0
-    row = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}[("provider", "deploy-aws")]
-    assert row["skipped"] is True and row["ok"] is True and row["required"] is False and "多个部署 provider" in row["detail"]
+    got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
+    rows = _cloud_ok_rows(_GRACE_MIDSCENE_ONLY,
+                          provider=[("·", "provider.deploy-aws", False, "装了多个部署 provider（aws, gcp）：用 --provider <名> 指定其一。")])
+    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
 
 
 def test_doctor_runs_worker_self_describe_even_without_steps_dir(tmp_path, monkeypatch, capsys):

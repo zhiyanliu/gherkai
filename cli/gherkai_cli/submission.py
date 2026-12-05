@@ -46,7 +46,8 @@ def target_rejections(jobs, caps: dict, *, variant: str | None = None) -> list[s
 
     本机与云端是同一个判断（ADR 0038「运行时与 preflight」能力一项），只是能力对象的来源不同：本机是 worker 的能力自述（`variant` 为
     None），云端是所选变体在这个引擎上的对应关系记录（`variant` 是变体名）。云端的消息点名引擎与变体，改法另加换用变体
-    （`--worker-variant`）；不指向 doctor：doctor 显示的是本机 worker 支持的目标，不是这个变体的。caps 须已过契约校验
+    （`--worker-variant`）；不指向 doctor：doctor 显示的是本机 worker 支持的目标，不是这个变体的。本机的消息请读者去看 doctor 的本机各行，
+    命令写出 `--backend local`（项目配置文件把后端设为 cloud 时，不带参数的 doctor 只查云端，ADR 0041 决策四）。caps 须已过契约校验
     （`compose.worker_targets`）。能力不满足不是数据版本不合，消息不提发行版本、不加固定话。"""
     supported = compose.worker_targets(caps)
     out: list[str] = []
@@ -56,7 +57,7 @@ def target_rejections(jobs, caps: dict, *, variant: str | None = None) -> list[s
         who = f"引擎 {j.engine}" if variant is None else f"引擎 {j.engine} 的变体 {variant}"
         if not compose.target_supported(supported, t.device, t.ui_kind):
             first = j.scenarios[0].id if j.scenarios else j.scope_id
-            fix = ("或用 --default-engine 更改默认引擎；各引擎支持的目标见 gherkai doctor。" if variant is None
+            fix = ("或用 --default-engine 更改默认引擎；各引擎支持的目标见 gherkai doctor --backend local。" if variant is None
                    else "或用 --default-engine 更改默认引擎，或用 --worker-variant 换用支持这个目标的变体。")
             out.append(
                 f"场景 {first} 所在的 scope 要求在{label}上执行，但它使用的{who} 不支持这个目标"

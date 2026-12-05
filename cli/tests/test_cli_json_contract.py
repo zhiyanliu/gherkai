@@ -447,33 +447,23 @@ def _stub_local_doctor(monkeypatch):
         "model_id": "nova-act-v1.0"})  # 自述六键齐（doctor 的模型行取 model_id、目标行取 targets，ADR 0036「5.」、0049 决策 6）
 
 
-def _assert_check_names_documented(doc) -> None:
-    """项名是 `name` 的**值**，键名护栏照不出它：把按引擎后缀的项名归一成 `<engine>` 形态后逐个核对契约页 doctor 一节里写了。"""
-    page = _sections()["doctor"]
-    for name in {c["name"] for c in doc["checks"]}:
-        generic = re.sub(r"\.(novaact|midscene)$", ".<engine>", name)
-        assert f"`{generic}`" in page, f"[doctor] 项名 {name}（{generic}）没写进 docs/internals/cli-json-contract.md 的 doctor 一节"
-
-
-def test_doctor_json_keys_are_documented(monkeypatch, capsys):
-    _stub_local_doctor(monkeypatch)
-    assert m.main(["doctor", "--json"]) == 0
-    doc = json.loads(capsys.readouterr().out)
-    # 正向断言：每一行都带 skipped（未查的与查过的都有），这个键才确实进了差集
-    assert all("skipped" in c for c in doc["checks"]) and {c["skipped"] for c in doc["checks"]} == {True, False}
-    _assert_documented(doc, section="doctor")
-    _assert_check_names_documented(doc)
-
-
-def test_doctor_cloud_json_keys_are_documented(monkeypatch, capsys):
-    """云端变体：AWS 调用全部打桩（身份、数据版本参数与版本戳、资源、默认 variant 与解析、停止宽限、Device Farm 项目参数与会话列举），
-    让 `_doctor_cloud` 一路走到设备支持两行：项目已部署、有一个未结束的会话，`backend.devices.sessions` 才会出现。
-    本机变体只走到云端未查的占位，aws / backend 两段的真实项名要靠这一条进差集。"""
+def _doctor_samples(monkeypatch, capsys) -> "dict[str, list[dict]]":
+    """doctor --json 的真实输出，查本机与查云端各取几种状态，合起来出现全部项名：查本机取两个引擎都可用与 steps 目录有误（引擎行记
+    未查）；查云端取各行都通过（AWS 调用全部打桩：身份、数据版本参数与版本戳、资源、默认 variant 与解析、停止宽限、Device Farm 项目
+    参数与会话列举，项目已部署、有一个未结束的会话，`backend.devices.sessions` 才会出现）、身份一行失败（`backend.reachability` 才会
+    出现），以及部署 provider 报出工具链各项、provider 不提供自检两种（provider 名作项名）。返回 {"local": [文档…], "cloud": [文档…]}。"""
     from datetime import datetime, timezone
 
     from gherkai_runtime import devicefarm
 
+    def run(argv: list[str], rc: int) -> dict:
+        assert m.main([*argv, "--json"]) == rc
+        return json.loads(capsys.readouterr().out)
+
     _stub_local_doctor(monkeypatch)
+    local = [run(["doctor"], 0), run(["doctor", "--steps-dir", "/nonexistent-steps"], 2)]
+    cloud_argv = ["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1"]
+    cloud = [run(cloud_argv, 2)]  # 凭证链为空：身份一行失败，其后只有占位行
     monkeypatch.setattr(m.compose, "probe_aws_identity", lambda *, region, profile: {
         "account": "123456789012", "arn": "arn:aws:sts::123456789012:assumed-role/r/s", "region": region})
     stub_backend_data_versions(monkeypatch)
@@ -488,16 +478,94 @@ def test_doctor_cloud_json_keys_are_documented(monkeypatch, capsys):
     monkeypatch.setattr(devicefarm, "list_open_sessions", lambda project_arn, *, profile: [
         devicefarm.OpenSession(arn=_DF_ARN, name="gherkai-r-s", status="RUNNING",
                                created=datetime(2026, 10, 29, 8, 0, tzinfo=timezone.utc))])
-    assert m.main(["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"]) == 0
-    doc = json.loads(capsys.readouterr().out)
-    by = {(c["section"], c["name"]): c for c in doc["checks"]}
-    # 正向断言：打桩确实让 doctor 走到了云端各项与设备两行（少一个替身就会提前结束，差集在缺项上直接变绿）
-    assert {("aws", "region"), ("aws", "identity"), ("backend", "data_versions"), ("backend", "resources"),
-            ("backend", "worker.default"), ("backend", "worker.any"), ("backend", "worker.grace"),
-            ("backend", "devices.project"), ("backend", "devices.sessions")} <= set(by)
-    assert _DF_ARN in by[("backend", "devices.sessions")]["detail"]
-    _assert_documented(doc, section="doctor")
-    _assert_check_names_documented(doc)
+    cloud.append(run(cloud_argv, 0))
+
+    class _Toolchain:
+        name = "aws"
+
+        def doctor(self, args):
+            return [{"name": n, "ok": True, "detail": "可用"} for n in ("node", "cdk", "container-engine")]
+
+    class _NoSelfCheck:
+        name = "aws"
+
+    monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [object()])
+    for provider in (_Toolchain(), _NoSelfCheck()):
+        monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None, provider=provider: (provider, None))
+        cloud.append(run(cloud_argv, 0))
+    return {"local": local, "cloud": cloud}
+
+
+def _check_name(c: dict) -> str:
+    """项名归一成契约页的写法：按引擎后缀的写成 `<engine>`；provider 不提供自检时以它自己的 `name` 作项名，契约页写作 `name`。"""
+    if c["section"] == "provider" and c["name"] == "aws":
+        return "name"
+    return re.sub(r"\.(novaact|midscene)$", ".<engine>", c["name"])
+
+
+def _without_notes(text: str) -> str:
+    """去掉全角括号里的说明（可嵌套），只留下项名与组名的骨架。"""
+    while True:
+        stripped = re.sub(r"（[^（）]*）", "", text)
+        if stripped == text:
+            return text
+        text = stripped
+
+
+def _doctor_page_cell(key: str) -> str:
+    """契约页 doctor 一节表格里 `key` 那一行的说明格。"""
+    [cell] = [line[len(f"| `{key}` | "):-len(" |")] for line in _sections()["doctor"].splitlines()
+              if line.startswith(f"| `{key}` | ")]
+    return cell
+
+
+def _page_sections() -> "tuple[set[str], set[str], set[str]]":
+    """`section` 一格写出的组：全部（第一句）、查本机出的、查云端出的。"""
+    cell = _without_notes(_doctor_page_cell("section"))
+    every, rest = cell.split("。", 1)
+    local = re.search(r"查本机出(.*?)；", rest).group(1)
+    cloud = re.search(r"查云端出(.*?)。", rest).group(1)
+    return tuple(set(re.findall(r"`([a-z_]+)`", part)) for part in (every, local, cloud))
+
+
+def _page_aws_rows() -> "tuple[set[str], set[str]]":
+    """`section` 一格括注的 aws 组在查本机与查云端各有哪几行。"""
+    cell = _doctor_page_cell("section")
+    local = re.search(r"查本机出.*?`aws`（(.*?)）", cell).group(1)
+    cloud = re.search(r"查云端出.*?`aws`（(.*?)）", cell).group(1)
+    return tuple(set(re.findall(r"`([a-z_]+)`", part)) for part in (local, cloud))
+
+
+def _page_check_names() -> "set[tuple[str, str]]":
+    """`name` 一格写出的（组, 项名）：去掉括号里的说明之后按「；」分组，每组是「`组`：`项名` / `项名`…」。"""
+    cell = _without_notes(_doctor_page_cell("name")).removeprefix("项名：")
+    pairs = set()
+    for part in cell.split("；"):
+        section, names = re.fullmatch(r"`([a-z_]+)`：(.*)", part.strip()).groups()
+        pairs |= {(section, name) for name in re.findall(r"`([^`]+)`", names)}
+    return pairs
+
+
+def test_doctor_json_keys_are_documented(monkeypatch, capsys):
+    """查本机与查云端两边的真实输出：每个键都写进了契约页 doctor 一节，每一行都带 skipped（未查的与查过的都有，这个键才确实进了差集）。"""
+    samples = _doctor_samples(monkeypatch, capsys)
+    for side, docs in samples.items():
+        rows = [c for d in docs for c in d["checks"]]
+        assert all("skipped" in c for c in rows) and {c["skipped"] for c in rows} == {True, False}, side
+        for doc in docs:
+            _assert_documented(doc, section="doctor")
+
+
+def test_doctor_sections_and_check_names_match_the_contract_page_both_ways(monkeypatch, capsys):
+    """项名是 `name` 的**值**，键名护栏照不出它：契约页 doctor 一节写出的组与（组, 项名）跟两边真实输出里出现的逐项相同，两个方向都核
+    （漏写与多写都失败）；查本机与查云端各出哪几组与页上那一句相同。"""
+    samples = _doctor_samples(monkeypatch, capsys)
+    seen = {side: {(c["section"], _check_name(c)) for d in docs for c in d["checks"]} for side, docs in samples.items()}
+    every, local, cloud = _page_sections()
+    assert ({s for s, _ in seen["local"]}, {s for s, _ in seen["cloud"]}) == (local, cloud)
+    assert local | cloud == every
+    assert seen["local"] | seen["cloud"] == _page_check_names()
+    assert tuple({n for s, n in seen[side] if s == "aws"} for side in ("local", "cloud")) == _page_aws_rows()
 
 
 def _sample_evidence() -> dict:

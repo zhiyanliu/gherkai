@@ -98,7 +98,7 @@ deterministic(
 
 ## 7 设备目标（Android / iOS 真机）
 
-只有 Midscene 支持设备目标，落到 Nova Act 的设备 scope 在 `plan` 与执行前被拒；本机 worker 实际支持什么，以 `gherkai doctor` 的 `engines.targets.<引擎>` 行为准（设备目标后附会话上限的分钟数）。
+只有 Midscene 支持设备目标，落到 Nova Act 的设备 scope 在 `plan` 与执行前被拒；本机 worker 实际支持什么，以 `gherkai doctor --backend local` 的 `engines.targets.<引擎>` 行为准（设备目标后附会话上限的分钟数）。
 
 - **声明**：scope 标 `@device:android` 或 `@device:ios` 并标 `@engine:midscene`，测设备上的浏览器（Android 的 Chrome、iOS 的 Safari）；再标 `@app:<别名>` 测原生应用，别名在 `gherkai.toml` 的 `[apps.<别名>.<平台>]` 绑定安装包与包名或 bundle id。`@device` 与 `@app` 对整个 scope 生效（scope 里任一 scenario 标了即全体生效，`plan` 不会为此报错），所以设备上的网页用例与应用用例要分成不同的 scope；写在 Feature 行的 tag 会传给文件里每条 scenario，两类用例同在一个文件时在各自的 scenario 或 Rule 上标。
 - **设备选择**：必须配置设备 ARN 或系统版本，没有配置时不会自动任选一台。按平台用 `--android-device-arn` / `--ios-device-arn`，或 `gherkai.toml` 的 `[devices.android]` / `[devices.ios]` 给设备 ARN（键 arn）或系统版本（键 `os-version`）；没有任何来源时 `run` / `submit` 以退出码 2 结束、`plan` 只警告。本机后端另要 Device Farm 项目（`--device-farm-project-arn` 或 `[devices]` 的 `project-arn`），应用目标还要放安装包的桶（`--app-bucket` 或 `[devices]` 的 `app-bucket`）；云端后端用部署时建立的项目。一份本机后端、Android 应用目标的最小配置（键名以 `gherkai.toml` 的 `[devices]` / `[devices.<平台>]` / `[apps.<别名>.<平台>]` 三节为准，`os-version` 要写成字符串）：

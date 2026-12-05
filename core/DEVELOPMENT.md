@@ -87,7 +87,7 @@ uv run gherkai run features/wikipedia_generic.feature      # 仓库根
 
 这条 feature 首步是内建导航、后两步是 AI step、默认引擎是 `novaact`：实际运行需要 AWS 凭证与 region 就位、账户已开通引擎所需服务；
 Midscene 引擎另需先在 `engines/midscene` 下 `npm ci && npm run build`。前置清单见根
-[`CONTRIBUTING.md`](../CONTRIBUTING.md)「开发环境」，执行前用 `uv run gherkai doctor` 自检。
+[`CONTRIBUTING.md`](../CONTRIBUTING.md)「开发环境」，执行前用 `uv run gherkai doctor --backend local` 自检。
 
 contributor 视角的 CLI 细节（模块布局、退出码分层、preflight 次序）见 [`cli/DEVELOPMENT.md`](../cli/DEVELOPMENT.md)；
 参与开发的总入口（环境、测试、发布链、文档地图）见根 [`CONTRIBUTING.md`](../CONTRIBUTING.md)，执行与归集的机理解读见

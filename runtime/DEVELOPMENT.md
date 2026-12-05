@@ -57,8 +57,9 @@
     取自哪一层（`ProfileSource`：命令行选项、环境变量、项目配置文件或都没有），命令行入口据这个来源决定照抄的云端命令带不带 `--profile`，ADR 0041
     决策六「照抄的云端命令」一条；`resolve_cloud_target` 经它）·`resolve_aws_identity`（同一次解析的 (region, profile) 两项，本机后台宿主与不关心来源的
     调用方用它）/
-    `resolve_region` / `read_device_farm_project`（读 SSM 记录的云端 Device Farm 项目 ARN，参数不存在时返回
-    None）/ `preflight_cloud_resources`（提交前的资源存在性检查：两张表、cluster、本 run 用到的 task-def、三个 Lambda，不探测产物桶）/ `reserved_prefix_of`（云端的报告前缀落进的保留前缀，`names.RESERVED_BUCKET_PREFIXES`；命令行入口据此在读任何云端资源之前拒绝，ADR 0033「资源清单」3.）/ `report_prefix_mismatch`·`check_advancer_report_prefix`（命令行一侧的报告前缀与两个推进 Lambda 的 `REPORT_DIR` 比对：前者是比法与说明，`submit` 的提交前检查与云端两个处置入口三处共用；后者是处置入口读两个推进 Lambda 的配置再比，ADR 0054 决策八「云端处置方的报告前缀」）/ `missing_resource`·`unreadable_resource`·`table_probe_failure`·`lambda_probe_failure`·`runs_table_probe_failure`（探测一项后端资源失败时的一句：不存在与读不到分开说、点名名字怎样由前缀拼出；提交前检查的各项、处置入口读两个推进 Lambda、核对 runs 表索引共用这一套，ADR 0033 preflight 节）/ `probe_aws_identity`（供 doctor 使用）/ `is_botocore_error`（入口据此把云端故障归到
+    `resolve_region` / `check_aws_region`（doctor 的 `aws.region` 一行：先在本机核所用的 profile 存在，再按同一条解析链解析 region，交出
+    region 取自哪一层；不取凭证、不发服务请求，结果为 `RegionCheck`）/ `read_device_farm_project`（读 SSM 记录的云端 Device Farm 项目 ARN，参数不存在时返回
+    None）/ `preflight_cloud_resources`（提交前的资源存在性检查：两张表、cluster、本 run 用到的 task-def、三个 Lambda，不探测产物桶）/ `reserved_prefix_of`（云端的报告前缀落进的保留前缀，`names.RESERVED_BUCKET_PREFIXES`；命令行入口据此在读任何云端资源之前拒绝，ADR 0033「资源清单」3.）/ `report_prefix_mismatch`·`check_advancer_report_prefix`（命令行一侧的报告前缀与两个推进 Lambda 的 `REPORT_DIR` 比对：前者是比法与说明，`submit` 的提交前检查与云端两个处置入口三处共用；后者是处置入口读两个推进 Lambda 的配置再比，ADR 0054 决策八「云端处置方的报告前缀」）/ `missing_resource`·`unreadable_resource`·`table_probe_failure`·`lambda_probe_failure`·`runs_table_probe_failure`（探测一项后端资源失败时的一句：不存在与读不到分开说、点名名字怎样由前缀拼出；提交前检查的各项、处置入口读两个推进 Lambda、核对 runs 表索引共用这一套，ADR 0033 preflight 节）/ `probe_aws_identity`（查云端的 doctor 的 `aws.identity` 一行）/ `is_botocore_error`（入口据此把云端故障归到
     自己的退出码层）/ `read_resource`（`file://` 与 `s3://` 同一读入口）/ `local_artifact_locations`·`cloud_artifact_locations`（产物落点清单）/
     `events_db_path`·`build_local_event_log`·`build_cloud_event_log`（一个 run 的事件流落点与两个后端的读取入口）/
     `report_dir_too_long`（本机后端报告目录的路径长度检查，通过为 None，不打印、什么都不建：总长超出 `REPORT_DIR_MAX_BYTES` 为
@@ -155,8 +156,9 @@ uv run pytest -q runtime/tests   # 仓库根：只运行本包单测（`uv run p
 传入它，它在用例结束时关闭收下的描述符（生产用的持有者没有放开锁的方法）；自动夹具把边界检查取文件系统类型的一步换成本平台清单的
 第一项，结论不依赖宿主的文件系统，带 `real_filesystem` 标记的用例不替换、用宿主真实的取法。规则与 core 的测试夹具相同。
 
-`build_cloud_stores` 与云端各入口（提交前检查、variant 解析、数据版本参数与版本戳的读取等）的 boto3 import 惰性收敛在 `_make_*` 钩子内：**纯 local 路径绝不
-触发该 import**（ADR 0016 窄腰 / 0030）。`build_fargate_engines` 不建句柄：`ecs` / `s3` 由推进器 Lambda 建好传入。修改这些函数时须保持 `import boto3` 不上移到模块顶层。`devicefarm.py` 同理：boto3 只在 `_make_devicefarm_client` 内 import，CLI 与 deploy 的 `--help` 不为它拉起 AWS SDK。
+`build_cloud_stores` 与云端各入口（提交前检查、variant 解析、数据版本参数与版本戳的读取等）的 boto3 import 惰性收敛在 `_make_*` 钩子内：**local 路径不硬依赖
+boto3，靠惰性导入**（ADR 0037 决策 2c）；local 路径上用到它的 `resolve_region`（region 回落到 profile 配置）与 `check_aws_region`（doctor 的
+`aws.region` 一行）同样在函数体内导入，没有它时各按自己的 docstring 处理。`build_fargate_engines` 不建句柄：`ecs` / `s3` 由推进器 Lambda 建好传入。修改这些函数时须保持 `import boto3` 不上移到模块顶层。`devicefarm.py` 同理：boto3 只在 `_make_devicefarm_client` 内 import，CLI 与 deploy 的 `--help` 不为它拉起 AWS SDK。
 
 worker 定位链第四级（`uvx`）与 fd 传递的相互作用是实际运行得出的约束：`uvx` 穿透 fd3，`npx -y` 会替换 fd
 并导致事件全部丢失（因此 midscene 无第四级）。细节与实测证据见 `resolve_worker_cmd` 的 docstring 与 ADR 0037 决策 3。

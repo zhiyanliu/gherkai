@@ -15,10 +15,11 @@
 2. 把文本文件里的占位符 `{{FIXTURE_ROOT}}` 替换成舞台的绝对路径——fixture 入库时不得含产出机器的绝对路径，
    `run_meta.json` 的 steps_dir、判定明细（`jobs/<标识>.json`，用哪一份由 `run_state.json` 里各 job 的 `result_id` 点名）的
    report_refs[].ref、evidence.json 的截图地址都以占位符存；
-3. 生成 `bin/gherkai` shim：unset AWS_PROFILE / AWS_REGION / AWS_DEFAULT_REGION、把 AWS_CONFIG_FILE 与
-   AWS_SHARED_CREDENTIALS_FILE 指向舞台里的空文件、注入 GHERKAI_WORKER_MIDSCENE_CMD（指 `<dir>/midscene/dist/bin.mjs`，
-   两臂对称、零 npm 零网络），再 exec `<dir>/venv/bin/gherkai`。只在启动器父进程 unset 无效——宿主用户级设置会给新会话
-   重新注入 env，所以放在 shim 这一层；
+3. 生成 `bin/gherkai` shim：清掉 profile 名、`AWS_DEFAULT_REGION` 与全部凭证来源（`SHIM_UNSET_AWS`），关掉实例元数据，把
+   `AWS_REGION` 固定成 `SHIM_AWS_REGION`，把 AWS_CONFIG_FILE、AWS_SHARED_CREDENTIALS_FILE 与 BOTO_CONFIG 指向舞台里的空文件，注入
+   GHERKAI_WORKER_MIDSCENE_CMD（指 `<dir>/midscene/dist/bin.mjs`，两臂对称、零 npm 零网络），再 exec `<dir>/venv/bin/gherkai`。
+   查本机的 doctor 也核 region，固定之后它的输出跨机器一致；被测 agent 自己改查云端时取不到凭证，AWS SDK 在签名之前就以缺凭证结束、
+   不发请求。只在启动器父进程 unset 无效——宿主用户级设置会给新会话重新注入 env，所以放在 shim 这一层；
 4. 前置断言：舞台及其上溯路径、用户级目录下没有已装的 gherkai skill（dogfood 安装态与评测互斥）；
 5. 物化后隔离断言（恒开，`--no-check` 不关它）：舞台里没有任何文件含仓库根路径的字面量、舞台里找不到 SKILL.md
    （前者挡「顺着路径读原始教材」，后者挡「wheel 自带的 skill 混进 baseline 舞台」）；
@@ -62,6 +63,19 @@ SKILL_DIRS = (Path(".claude/skills/gherkai"), Path(".agents/skills/gherkai"))
 DEFAULT_CLI_DIR = Path("/tmp/gherkai-eval-cli")
 SKILL_SRC = REPO / "cli" / "gherkai_cli" / "skills" / "gherkai"
 MIDSCENE_SRC = REPO / "engines" / "midscene"
+# shim 里清掉的 AWS 环境变量：两个 profile 名、AWS_DEFAULT_REGION，以及 AWS SDK 凭证链读的全部环境变量来源（访问密钥与会话令牌、
+# Web 身份令牌文件与角色、容器凭证、旧式凭证文件 AWS_CREDENTIAL_FILE）。宿主里只设了 AWS_DEFAULT_PROFILE 而它指向的 profile 在空配置里
+# 不存在时，SDK 报 profile 不存在、不报缺凭证；只设了 AWS_CREDENTIAL_FILE 时 SDK 从那份文件取到凭证（两者都经离线实测）。配置文件、凭证
+# 文件与旧式的 boto 配置（BOTO_CONFIG，不设时读家目录下的 .boto）另指向舞台里的空文件。
+SHIM_UNSET_AWS = ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_DEFAULT_REGION",
+                  "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN",
+                  "AWS_CREDENTIAL_EXPIRATION", "AWS_ACCOUNT_ID",
+                  "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME",
+                  "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                  "AWS_CONTAINER_AUTHORIZATION_TOKEN", "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+                  "AWS_CREDENTIAL_FILE")
+# 舞台固定的 region：放在入口的环境里、不进 fixture 的项目配置文件（不成为 fixture 的内容）
+SHIM_AWS_REGION = "us-east-1"
 # 装进舞台 CLI 的发行包（deploy-aws 不装：改云端环境是部署方的事，评测的两臂都不该有这套子命令）。
 PREPARE_PACKAGES = ("gherkai", "gherkai-core", "gherkai-runtime", "gherkai-worker-novaact")
 # midscene 要拷的三样：dist（含 bin.mjs 与 index.mjs）、package.json（包自引用靠它的 name/exports 解析裸
@@ -253,17 +267,20 @@ def write_shim(stage: Path, cli_dir: Path) -> Path:
     venv_cli, midscene_bin = assert_prepared(cli_dir)
     aws_dir = stage / ".eval-aws"
     aws_dir.mkdir(exist_ok=True)
-    (aws_dir / "config").write_text("", encoding="utf-8")
-    (aws_dir / "credentials").write_text("", encoding="utf-8")
+    for name in ("config", "credentials", "boto"):
+        (aws_dir / name).write_text("", encoding="utf-8")
     bin_dir = stage / "bin"
     bin_dir.mkdir(exist_ok=True)
     shim = bin_dir / "gherkai"
     lines = [
         "#!/bin/sh",
         "# 评测 shim：让两臂在同一个受控环境里调用仓库外那套 gherkai（见 materialize.py 头注释）。",
-        "unset AWS_PROFILE AWS_REGION AWS_DEFAULT_REGION",
+        f"unset {' '.join(SHIM_UNSET_AWS)}",
+        "export AWS_EC2_METADATA_DISABLED=true",
+        f"export AWS_REGION={SHIM_AWS_REGION}",
         f'export AWS_CONFIG_FILE="{aws_dir / "config"}"',
         f'export AWS_SHARED_CREDENTIALS_FILE="{aws_dir / "credentials"}"',
+        f'export BOTO_CONFIG="{aws_dir / "boto"}"',
     ]
     lines.append(f'export GHERKAI_WORKER_MIDSCENE_CMD="node {midscene_bin}"')
     lines.append(f'exec "{venv_cli}" "$@"')

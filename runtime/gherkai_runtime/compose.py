@@ -1505,6 +1505,28 @@ def build_local_stores(*, report_dir: str | Path, detached: bool = False,
     return run_store, result_store, report_store, make_artifacts
 
 
+class RegionSource(Enum):
+    """region 取自解析链的哪一层（层次与顺序见 ADR 0053 决策 2）：doctor 的 `aws.region` 一行据它写出来源（ADR 0041 决策四 `aws` 一条）。"""
+
+    OPTION = "option"                          # 命令行选项 --region
+    AWS_REGION = "aws_region"                  # 环境变量 AWS_REGION
+    AWS_DEFAULT_REGION = "aws_default_region"  # 环境变量 AWS_DEFAULT_REGION
+    CONFIG_FILE = "config_file"                # 项目配置文件的 [common] region
+    PROFILE_CONFIG = "profile_config"          # 所用 profile 在 AWS 配置里的 region（没有解析出 profile 时是 SDK 缺省的 profile）
+
+
+def _region_from_layers(explicit_region: str | None, *, config_region: str | None) -> "tuple[str, RegionSource] | None":
+    """解析链前四层（选项、两个环境变量、项目配置文件）里第一个给出的 region 与它的来源层；四层都没有给时为 None。顺序只写在这里，
+    `resolve_region` 与 `check_aws_region` 都经它。空字符串与没有给同样处理。"""
+    for value, source in ((explicit_region, RegionSource.OPTION),
+                          (os.environ.get("AWS_REGION"), RegionSource.AWS_REGION),
+                          (os.environ.get("AWS_DEFAULT_REGION"), RegionSource.AWS_DEFAULT_REGION),
+                          (config_region, RegionSource.CONFIG_FILE)):
+        if value:
+            return value, source
+    return None
+
+
 def resolve_region(explicit_region: str | None, profile: str | None, *, config_region: str | None = None) -> str | None:
     """把 region 解析成**具体字符串**（ADR 0016 决策 C）：--region > AWS_REGION > AWS_DEFAULT_REGION > 配置文件 region > profile config。
 
@@ -1513,18 +1535,18 @@ def resolve_region(explicit_region: str | None, profile: str | None, *, config_r
     **profile config 回落是关键**：Nova worker 的 AgentCore `validate_region` 要求显式合法 region 字符串、不查 boto
     默认链/profile config——若不在此把 profile 里的 region 落实成字符串，只在 profile 里配了 region 的使用方下 worker region=None 会
     `InvalidRegionError` 崩。用 `boto3.Session(profile).region_name` 读 profile config 的 region（探针证实：有则返回、
-    无则 None）。boto3 惰性 import（仅前四级都 miss 时才触发）——**缺 boto3（纯 local 未装 aws extra）也不硬依赖**：
-    catch ImportError → 返回 None（等价于「无 region」，与真无 region 同走 fail-loud），保住「纯 local 路径绝不
-    依赖 boto3」不变量（否则纯 local + 无 region env 的使用方执行时会撞未捕获 ImportError，而非优雅 fail-loud）。
+    无则 None）。boto3 惰性 import（仅前四级都 miss 时才触发）：local 路径不硬依赖 boto3、靠惰性导入（ADR 0037 决策 2c），
+    缺 boto3 时 catch ImportError → 返回 None（等价于「无 region」，与真无 region 同走 fail-loud；不然没有 boto3、也没有 region 环境变量的
+    本机执行会撞未捕获的 ImportError，而非优雅 fail-loud）。
     真无 region（全 miss / 或缺 boto3 读不到 profile config）→ 返回 None，即 fail-loud（worker 报错、不硬编码 east，对齐 store 宽容边界）。
     profile 名不存在时 boto3 在构造 Session 时就抛 `ProfileNotFound`（`BotoCoreError` 子类）：本函数原样上抛、不翻译，
-    由入口前端按 `is_botocore_error` 归口诊断并以退出码 2 结束（doctor 与 deploy 已有同样的处理）。
+    由入口前端按 `is_botocore_error` 归口诊断并以退出码 2 结束（deploy 有同样的处理；doctor 不经本函数，见 `check_aws_region`）。
     """
-    r = explicit_region or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or config_region
-    if r:
-        return r
+    found = _region_from_layers(explicit_region, config_region=config_region)
+    if found is not None:
+        return found[0]
     # 前四级 miss：回落 profile config（--profile 或 AWS_PROFILE 指向的 profile 的 region 字段）。
-    # 缺 boto3（纯 local 未装 aws extra）→ 当作读不到 → None fail-loud（不让纯 local 硬依赖 boto3）。
+    # 缺 boto3 → 当作读不到 → None fail-loud（local 路径不硬依赖 boto3）。
     try:
         import boto3
     except ImportError:
@@ -1597,6 +1619,12 @@ def settle_runs_command(run_id: "str | None" = None, *, report_dir) -> str:
     return " ".join(parts)
 
 
+def _echoed_profile(profile: str | None, source: ProfileSource) -> str | None:
+    """照抄的命令里带的 profile 名（ADR 0041 决策六「照抄的云端命令」一条）的唯一判断：`CloudTarget.echoed_profile` 与
+    `AwsIdentity.echoed_profile` 都经这里。按解析时记下的来源判断，不比较字符串。"""
+    return profile if source in (ProfileSource.OPTION, ProfileSource.CONFIG_FILE) else None
+
+
 @dataclass(frozen=True)
 class AwsIdentity:
     """一次 AWS 身份解析的结果：region（已落实成具体字符串，解析不出为 None）、profile（没有给为 None）与 profile 取自哪一层。"""
@@ -1605,11 +1633,29 @@ class AwsIdentity:
     profile: str | None
     profile_source: ProfileSource
 
+    @property
+    def echoed_profile(self) -> str | None:
+        """照抄的云端命令里带的 profile 名，与 `CloudTarget.echoed_profile` 同一个判断（`_echoed_profile`）：查本机的 doctor 请人查云端的
+        那条命令用它，那时没有解析云端目标。"""
+        return _echoed_profile(self.profile, self.profile_source)
+
+
+def _resolve_profile(profile: str | None, config_profile: str | None) -> "tuple[str | None, ProfileSource]":
+    """profile 一层的解析：取 flag，缺则取 `AWS_PROFILE`，再缺取配置文件的 profile（ADR 0053 决策 2），并记下取自哪一层。顺序只写在
+    这里，`resolve_aws_identity_with_source` 与 `check_aws_region` 都经它。空字符串与没有给同样处理。"""
+    if profile:
+        return profile, ProfileSource.OPTION
+    if os.environ.get("AWS_PROFILE"):
+        return os.environ["AWS_PROFILE"], ProfileSource.ENVIRONMENT
+    if config_profile:
+        return config_profile, ProfileSource.CONFIG_FILE
+    return None, ProfileSource.NONE
+
 
 def resolve_aws_identity_with_source(region: str | None, profile: str | None, *, config_region: str | None = None,
                                      config_profile: str | None = None) -> AwsIdentity:
-    """AWS 身份解析链的唯一实现：profile 取 flag，缺则取 `AWS_PROFILE`，再缺取配置文件的 profile（ADR 0053 决策 2），并记下取自哪一层；
-    region 经 `resolve_region` 落实成具体字符串（配置文件层同样排在环境变量之后）。
+    """AWS 身份解析链的唯一实现：profile 经 `_resolve_profile`（取自哪一层一并记下），region 经 `resolve_region` 落实成具体字符串
+    （配置文件层同样排在环境变量之后）。
 
     `resolve_cloud_target` 与 `detached.assemble_local_run` 都经此（后者经 `resolve_aws_identity`）、不各写一份——两份就会漂移，
     而漂移的后果是同一个 run 在提交进程与后台宿主下拿到不同的 region/profile。来源与取值在同一处按同一个顺序判断：另写一份判断来源，
@@ -1617,14 +1663,7 @@ def resolve_aws_identity_with_source(region: str | None, profile: str | None, *,
     region 可为 None（全 miss 即真无 region，按 `resolve_region` 的 fail-loud 口径原样透出、不在此兜）。
     空字符串与没有给同样处理（各层都按「有值才算给了」取）。
     """
-    if profile:
-        source = ProfileSource.OPTION
-    elif os.environ.get("AWS_PROFILE"):
-        profile, source = os.environ["AWS_PROFILE"], ProfileSource.ENVIRONMENT
-    elif config_profile:
-        profile, source = config_profile, ProfileSource.CONFIG_FILE
-    else:
-        profile, source = None, ProfileSource.NONE
+    profile, source = _resolve_profile(profile, config_profile)
     return AwsIdentity(region=resolve_region(region, profile, config_region=config_region), profile=profile,
                        profile_source=source)
 
@@ -1634,6 +1673,63 @@ def resolve_aws_identity(region: str | None, profile: str | None, *, config_regi
     """`resolve_aws_identity_with_source` 的 (region, profile) 两项：只要用这两个值建会话、不关心 profile 来源的调用方用它。"""
     ident = resolve_aws_identity_with_source(region, profile, config_region=config_region, config_profile=config_profile)
     return ident.region, ident.profile
+
+
+class ProfileCheck(Enum):
+    """在本机核所用 profile 的结果（`check_aws_region`）。没有解析出 profile 时核的是 SDK 缺省所用的那一个：SDK 依次取环境变量
+    `AWS_DEFAULT_PROFILE`、`AWS_PROFILE`，变量在环境里即取用、设为空值的也取（gherkai 把空值当作没有给），两者都不在环境里时是 default。"""
+
+    FOUND = "found"              # 本机的 AWS 配置（配置文件与凭证文件）里有这个 profile
+    NOT_FOUND = "not_found"      # 没有这个 profile
+    UNREADABLE = "unreadable"    # 读本机的 AWS 配置出错（如配置文件读不懂），错误在 `RegionCheck.error`
+    NOT_CHECKED = "not_checked"  # 机器上没有装 AWS SDK，读不了 profile 的配置
+
+
+@dataclass(frozen=True)
+class RegionCheck:
+    """doctor 的 `aws.region` 一行要的事实（ADR 0041 决策四 `aws` 一条）：核过 profile 之后解析出的 region 与它的来源层。
+
+    identity：region（解析不出时为 None）、profile 与 profile 的来源层；profile 不存在或读不了配置时只取前四层（选项、两个环境变量、
+    项目配置文件）给出的 region，profile 配置里的那一层读不到，前四层都没有给时为 None。查本机的 doctor 请人查云端的那条命令带上这个
+    region（ADR 0041 决策四 `engines` 一条：解析出了就带），`aws.region` 一行的判断与说明只看 profile_check。region_source：region
+    取自哪一层，region 为 None 时为 None。"""
+
+    identity: AwsIdentity
+    region_source: RegionSource | None
+    profile_check: ProfileCheck
+    error: Exception | None = None
+
+
+def check_aws_region(region: str | None, profile: str | None, *, config_region: str | None = None,
+                     config_profile: str | None = None) -> RegionCheck:
+    """doctor 的 `aws.region` 一行，查本机与查云端同一条规则（ADR 0041 决策四 `aws` 一条）：先在本机核所用的 profile 存在，再按本机执行
+    与云端命令共用的那条解析链（`_resolve_profile` 与 `_region_from_layers`，末级是 profile 配置里的 region）解析 region。
+
+    核 profile 是构造一次 boto3 Session：它当场读本机的 AWS 配置文件与凭证文件，profile 不存在时抛 `ProfileNotFound`（gherkai 没有解析出
+    profile 时 SDK 取它自己的缺省，`ProfileCheck` 写了它怎样取，取到不存在的名字时同样抛出），配置文件读不懂时抛别的 `BotoCoreError`；不取凭证、
+    不发服务请求。region 取自前四层时同样核（否则同一个写错的 profile 名，随 region 的来源不同有时在这一行报出、有时要到执行时才报出）；
+    前四层都没有给时 region 取这一次 Session 读到的 profile 配置，不另建会话。机器上没有 boto3 时不核 profile，region 只按前四层判。
+    不是 botocore 的异常照常上抛。这一行的结果只约束 doctor，本机执行照旧经 `resolve_region`。"""
+    profile, source = _resolve_profile(profile, config_profile)
+
+    def result(check: ProfileCheck, resolved: "tuple[str, RegionSource] | None", error: Exception | None = None) -> RegionCheck:
+        return RegionCheck(identity=AwsIdentity(region=resolved[0] if resolved else None, profile=profile, profile_source=source),
+                           region_source=resolved[1] if resolved else None, profile_check=check, error=error)
+
+    found = _region_from_layers(region, config_region=config_region)
+    try:
+        import boto3
+        from botocore.exceptions import BotoCoreError, ProfileNotFound
+    except ImportError:
+        return result(ProfileCheck.NOT_CHECKED, found)
+    try:
+        session = boto3.session.Session(profile_name=profile)
+        from_profile = session.region_name if found is None else None
+    except ProfileNotFound:
+        return result(ProfileCheck.NOT_FOUND, found)
+    except BotoCoreError as e:
+        return result(ProfileCheck.UNREADABLE, found, e)
+    return result(ProfileCheck.FOUND, found or ((from_profile, RegionSource.PROFILE_CONFIG) if from_profile else None))
 
 
 @dataclass(frozen=True)
@@ -1663,8 +1759,8 @@ class CloudTarget:
     def echoed_profile(self) -> str | None:
         """照抄的命令里带的 profile 名（ADR 0041 决策六「照抄的云端命令」一条）：只回显使用者在命令行或项目配置文件里给过的，取自环境
         变量或交给 SDK 缺省时为 None，照抄的命令里不带取自环境的 profile 名。按解析时记下的来源判断，不比较字符串；照抄的 gherkai 命令、
-        doctor 与部署命令给出的 aws 命令都经这里。"""
-        return self.profile if self.profile_source in (ProfileSource.OPTION, ProfileSource.CONFIG_FILE) else None
+        doctor 与部署命令给出的 aws 命令都经这里，判断本身在 `_echoed_profile`。"""
+        return _echoed_profile(self.profile, self.profile_source)
 
     @property
     def detached_chain_lambdas(self) -> list[str]:
@@ -1738,7 +1834,7 @@ def build_cloud_stores(*, table: str, bucket: str, prefix: str = "",
     一项）：本函数的调用方（`submit`、`explain`、两个推进 Lambda、命令行一侧的云端处置）都要建 run 或读整份运行定义；它用同一个产物桶、键在定义前缀
     `names.DEFINITIONS_PREFIX` 之下，不用报告前缀。只读头的命令（不带 `--wait` 的 `status`、`list-runs`）不经本函数，自己装配不带
     这项存取的 `DynamoDBRunStore`。
-    `import boto3` 惰性在 _make_* 钩子里（**纯 local 路径绝不触发 import**；「cli 主依赖不含 boto3，走
+    `import boto3` 惰性在 _make_* 钩子里（local 路径不硬依赖 boto3、靠惰性导入，ADR 0037 决策 2c；「cli 主依赖不含 boto3，走
     cli[aws]→core[aws] extra」已被 ADR 0037 决策 2c 反转：CLI 发行包 gherkai 硬依赖 `gherkai-runtime[aws]`、
     自带 boto3，库层 `gherkai-core[aws]`/`gherkai-runtime[aws]` extra 保留给库消费者；缺 boto3 抛 ImportError
     由 cli 归到退出码 2）。报告前缀的分隔符规范化避粘连 key。
@@ -1931,7 +2027,7 @@ def read_resource(uri: str, *, s3=None, region: str | None = None, profile: str 
     之前是桶名、之后原样是对象键（取法同 `jobs_object._parse_ref`），走 boto `get_object`；client 经与 `build_cloud_stores` 同一个
     `_make_s3_client` 钩子拿（测试可 monkeypatch）。**`s3` 参数优先**：调用方读多个对象时建一次复用，别逐次建 session。其余的交给
     report_store 的 `local_path_from_uri`（与报告链接的相对化共用一处，不写第三份），它认出本机文件即读那个路径。boto3 仍只惰性
-    import（本机文件零 boto 依赖，对齐「纯 local 路径绝不 import boto3」）。
+    import（本机文件不用 boto3：local 路径不硬依赖 boto3、靠惰性导入，ADR 0037 决策 2c）。
     读不到/解不开一律抛（缺桶名或对象键、不是本机文件也不是 s3 引用时 ValueError，否则是底层 OSError/botocore 异常），best-effort
     由调用方裹 try 决定（0042 决策二）。
     """
@@ -1969,8 +2065,8 @@ def _make_ssm_client(*, region, profile):
 
 
 def probe_aws_identity(*, region, profile) -> dict:
-    """凭证/region 可用性探针（`gherkai doctor`，ADR 0041 决策四）：STS GetCallerIdentity，返 {account, arn, region}。
-    只读、零资源；异常原样抛给调用方翻成一句诊断。"""
+    """凭证可用性探针（查云端的 `gherkai doctor` 的 `aws.identity` 一行，ADR 0041 决策四；region 与 profile 已由 `check_aws_region` 核过）：
+    STS GetCallerIdentity，返 {account, arn, region}。只读、零资源；异常原样抛给调用方翻成一句诊断。"""
     import boto3
     sts = boto3.session.Session(profile_name=profile, region_name=region).client("sts")
     ident = sts.get_caller_identity()
@@ -2770,8 +2866,8 @@ def is_botocore_error(exc: BaseException) -> bool:
     """是否 botocore 异常（云端不可达/权限/凭证/region 等）——入口前端据此把云端故障归到自己的退出码层。
 
     惰性 import botocore（boto3 只在 gherkai-runtime 的 `[aws]` extra 里：CLI 发行包硬依赖 `gherkai-runtime[aws]`，
-    但库消费者可以不带该 extra 安装，顶层 import 会让这类纯 local 环境 import 失败；且只在 cloud 路径才会调到这里，
-    纯 local 路径绝不触发 import）。缺 botocore（不该发生，能走到 cloud 就装了 boto3）时保守返回 False。
+    但库消费者可以不带该 extra 安装，顶层 import 会让这类环境 import 失败；local 路径不硬依赖 boto3、靠惰性导入，ADR 0037
+    决策 2c）。缺 botocore 时它抛不出 botocore 的异常，保守返回 False。
 
     读整份运行定义时取 jobs 对象失败抛的 `JobsObjectUnreadable` 不是 botocore 的异常，本函数认不出它：调 `load_run_meta` 的入口另行
     接住它（理由见它的 docstring）。

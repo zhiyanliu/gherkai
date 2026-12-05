@@ -23,26 +23,28 @@
 
 ## 3 `gherkai doctor` 怎么读
 
-只读自检，不建会话、不调模型、不花钱。输出是一张表，每项一行（终端过窄时说明列在格内折行；要机读用 `--json`），第一列是结果：`✓` 查过且通过、`✗` 必修项没过、`-` 查过而可选能力缺失（如另一个引擎没装或不可用）、`·` 未查（原因在说明列，如没给云端参数、前面的凭证检查已失败、没装部署 extra；不影响退出码，也不表示那一部分没有问题）。检查项按段分组：
+只读自检，不建会话、不调模型、不花钱。输出是一张表，每项一行（终端过窄时说明列在格内折行；要机读用 `--json`），第一列是结果：`✓` 查过且通过、`✗` 必修项没过、`-` 查过而可选能力缺失（如另一个引擎没装或不可用）、`·` 未查（原因在说明列，如前面的 region 或凭证检查已失败、没装部署 extra；不影响退出码，也不表示那一部分没有问题）。
 
-| 段 | 查什么 | 何时查 |
+**一次只查一边**：给了 `--backend cloud` 或 `--prefix`、或 `gherkai.toml` 把后端设为 cloud 时查云端，否则查本机；另一边的各段不出现（不是标 `·`，是没有这些行）。`gherkai.toml` 写 `backend = "local"` 而命令行给了 `--prefix` 时查云端。`--backend local` 与 `--prefix` 同时给时以退出码 2 结束、不出检查项，说明给出两种改法。项目配置把后端设为 cloud 时，要看本机各行（引擎、模型、测试目标、step 条数）须加 `--backend local`。只用云端后端时，改过 steps、或 `plan` 报本机 worker 不可用，可以再执行一次查本机的 doctor，不是必做的一步。检查项按段分组：
+
+| 段 | 查什么 | 哪一边出现 |
 |---|---|---|
-| `cli.*` | CLI 版本与 Python | 总是 |
-| `config.*` | 本次加载的项目配置文件；没有使用时列出查找顺序 | 总是 |
-| `engines.*` | 每个引擎能否使用（与 `list-engines` 的 `available` 同一个判断，不可用时说明列在拉起命令之后写原因）、至少一个可用（本机后端必修）、可用引擎的 worker 自报的模型与支持的测试目标 | 总是 |
-| `steps.*` | steps 目录是否存在（显式给的目录不存在即必修失败，这时不启动 worker，找到了 worker 的引擎行标 `·`）、每个可用引擎加载了几条 step。某个引擎的 steps 加载失败时它不可用，原因在它的 `engines.<引擎>` 行，不单独让 doctor 失败 | 总是（`--steps-dir` 可改目录） |
-| `aws.*` | region、凭证身份 | 给了 `--backend cloud` 或 `--prefix` |
-| `backend.*` | 后端版本与 CLI 比对、资源齐全、报告前缀一致、默认 variant 与逐引擎镜像能否解析、本机 worker 自报的收尾宽限与云端为它设的停止宽限的对比、设备支持是否已部署（`devices.project`）与项目里未结束的远程访问会话（`devices.sessions`，有残留时逐条给控制台链接与停止命令，停止前须确认没有 run 在使用它）。宽限比对与设备两行（`worker.grace`、`devices.project`、`devices.sessions`）没过时只标 `-`、不影响退出码 | 同上 |
-| `provider.*` | Node、cdk、容器引擎（部署方工具链） | 装了部署 extra 时 |
+| `cli.*` | CLI 版本与 Python | 两边 |
+| `config.*` | 本次加载的项目配置文件；没有使用时列出查找顺序 | 两边 |
+| `engines.*` | 每个引擎能否使用（与 `list-engines` 的 `available` 同一个判断，不可用时说明列在拉起命令之后写原因）、至少一个可用（必修；都不可用时说明末尾给出查云端的 doctor 命令，只用云端后端时照它改查云端）、可用引擎的 worker 自报的模型与支持的测试目标 | 查本机 |
+| `steps.*` | steps 目录是否存在（显式给的目录不存在即必修失败，这时不启动 worker，找到了 worker 的引擎行标 `·`）、每个可用引擎加载了几条 step。某个引擎的 steps 加载失败时它不可用，原因在它的 `engines.<引擎>` 行，不单独让 doctor 失败 | 查本机（`--steps-dir` 可改目录；查云端不看 steps 目录） |
+| `aws.*` | `aws.region`：region 解析得出、所用的 profile 在本机的 AWS 配置里存在（必修；说明写 region 取自哪一层，profile 不存在、AWS 配置读不懂、region 解析不出时失败）。`aws.identity`：凭证身份（必修） | `aws.region` 两边；`aws.identity` 只在查云端、且 `aws.region` 通过之后 |
+| `backend.*` | 后端版本与 CLI 比对、资源齐全、报告前缀一致、默认 variant 与逐引擎镜像能否解析（`backend.worker.<引擎>`）、本机 worker 自报的收尾宽限与云端为它设的停止宽限的对比（本机取不到的引擎不比，说明写原因）、设备支持是否已部署（`devices.project`）与项目里未结束的远程访问会话（`devices.sessions`，有残留时逐条给控制台链接与停止命令，停止前须确认没有 run 在使用它）。宽限比对与设备两行（`worker.grace`、`devices.project`、`devices.sessions`）没过时只标 `-`、不影响退出码；`aws.*` 有一行没过时这一段只有未查的 `backend.reachability` | 查云端 |
+| `provider.*` | Node、cdk、容器引擎（部署方工具链）；装了部署 extra 而加载失败时只标 `-`，不影响退出码 | 查云端、装了部署 extra 时 |
 
-退出码：全部通过为 0；有**必修项**失败为 2（非必修项失败只标出不影响退出码）。`--json` 每项给 `section` / `name` / `ok` / `required` / `skipped` / `detail`，脚本按 `required && !ok` 找阻塞项；`skipped` 为 true 的行没有检查（这时 `ok` 恒为 true），确认某一行查过且通过要看 `ok && !skipped`。退出码 0 不代表两个引擎都能用：只要有一个可用，doctor 就以 0 结束，人读输出的末尾另有一句点名不可用的引擎；本次要用哪个引擎，就看它的 `engines.<引擎>` 行（`--json` 下看它的 `ok`），要区分没装与装了却不可用，读 `list-engines --json`。
+退出码：全部通过为 0；有**必修项**失败为 2（非必修项失败只标出不影响退出码）。`--json` 每项给 `section` / `name` / `ok` / `required` / `skipped` / `detail`，脚本按 `required && !ok` 找阻塞项；`skipped` 为 true 的行没有检查（这时 `ok` 恒为 true），确认某一行查过且通过要看 `ok && !skipped`。`--json` 不另给这次查的是哪一边：脚本要确定查的是哪一边，就显式给出 `--backend` 或 `--prefix`。判断这次要用的引擎能不能用：查云端看默认镜像那一行 `backend.worker.<引擎>`；本机 `plan` 与 `run` 用的是本机 worker，看查本机时它的 `engines.<引擎>` 行（`--json` 下看它的 `ok`）。查本机时退出码 0 不代表两个引擎都能用：只要有一个可用，doctor 就以 0 结束，人读输出的末尾另有一句点名不可用的引擎；要区分没装与装了却不可用，读 `list-engines --json`。
 
 ## 4 凭证与 region
 
 - 走本机 AWS 默认凭证链：profile / 环境变量 / 实例角色皆可，`--profile` 或 `AWS_PROFILE` 选 profile。**不需要任何 API key**。
 - **必须能解析出 region**，按序解析：`--region` > `AWS_REGION` > `AWS_DEFAULT_REGION` > `gherkai.toml` 里 `[common]` 的 `region` > `--profile`（或 `AWS_PROFILE`、或配置文件 `[common]` 里设的 profile）指的那个 profile 配置里的 region。五处都没有才报错；缺失时不会改用任何默认 region。
-- 该 region 下账号要能用这些服务：Nova Act 引擎需要 Nova Act 服务与模型 nova-act-v1.0（默认锁定；环境变量 NOVA_MODEL_ID 可换，`doctor` 会显示实际模型）；Midscene 引擎需要 Bedrock 模型 us.openai.gpt-5.6-terra（默认；环境变量 MIDSCENE_MODEL_ID 可换，`doctor` 会显示实际模型）；两者都要 AgentCore Browser。`AccessDenied` / 模型不可用多半是 region 未开通模型或凭证缺这些权限。
-- 本机 `run` / `submit` 也要 AWS 凭证（浏览器与模型在云端）；只有 `plan` / `list-engines` / `list-deterministic` / `doctor`（不带 cloud 参数）纯本地。
+- 该 region 下账号要能用这些服务：Nova Act 引擎需要 Nova Act 服务与模型 nova-act-v1.0（默认锁定；环境变量 NOVA_MODEL_ID 可换，`doctor --backend local` 会显示实际模型）；Midscene 引擎需要 Bedrock 模型 us.openai.gpt-5.6-terra（默认；环境变量 MIDSCENE_MODEL_ID 可换，`doctor --backend local` 会显示实际模型）；两者都要 AgentCore Browser。`AccessDenied` / 模型不可用多半是 region 未开通模型或凭证缺这些权限。
+- 本机 `run` / `submit` 也要 AWS 凭证（浏览器与模型在云端）；只有 `plan` / `list-engines` / `list-deterministic` 与查本机的 `doctor` 纯本地：查本机的 `doctor` 只读本机的 AWS 配置核 region 与 profile，不取凭证、不发 AWS 请求，所以凭证过期或不可用时它照样通过，问题到执行时才报出。
 - 本机后端上测设备目标时凭证还要有 Device Farm 的动作（含对固定资源 `arn:aws:devicefarm:us-west-2:<账号>:project:session` 的 `devicefarm:GetRemoteAccessSession`，缺它时远程访问会话能建立、Appium 会话却被拒）与应用桶的读写；按场合分的完整清单见 https://github.com/zhiyanliu/gherkai/blob/HEAD/docs/user-guide/running-and-results.md 「本机后端的凭证需要什么权限」一节。
 
 ## 5 隧道（`--expose-local`）：前置、写法、排障
@@ -89,7 +91,7 @@
 |---|---|---|
 | 以退出码 2 结束，说某引擎 worker 未找到 | 没装或不在 PATH | 照打印的装法装；或设 `GHERKAI_WORKER_<ENGINE>_CMD` |
 | 以退出码 2 结束、说「引擎 X 的 worker 自述失败，拒绝运行」（`plan` 说「plan 拒绝出结果」）并提到版本不一致，如「能力自述格式版本是 1，这个命令行工具认的是 2：命令行工具与 worker 的版本不一致，请把两者装成同一版本」；或 job 记 `precheck_failed`、消息说命令行工具与 worker 的版本不一致（或「这个 job 没有带测试目标」）；或 `plan` 以退出码 2 结束、转述 worker 的「收到的确定性 step 查询不是这个 worker 认的格式：命令行工具与 worker 的版本不一致」（1.4 的命令行工具把它冠以「使用方 steps 加载失败」） | worker 与 CLI 不是同一版本 | 重装到同版本（第 1 节）；云端请部署方运行 `gherkai deploy`，用与 CLI 同版本的 worker 镜像 |
-| `release_failed`，说明里说会话未能确认停止并列出会话名 | worker 停止会话时失败或超时，或建立会话的请求结果未知、收尾前也没能核实（收到停止信号时请求还没有返回；设备目标上还包括请求没有得到完整的回应、服务返回服务端错误（HTTP 5xx）或回应里没有会话 ARN，之后按会话名也没有找到）；会话可能仍在计费 | 把会话名与说明里的核对位置原样转告用户：桌面目标的浏览器会话在 Amazon Bedrock AgentCore 控制台，设备目标的远程访问会话在 Device Farm 控制台（云端后端也可看 `doctor --backend cloud` 的 `devices.sessions` 行）；停止前须确认没有 run 在使用它。已报出的 scenario 结果照常可读，别靠重新运行掩盖残留会话 |
+| `release_failed`，说明里说会话未能确认停止并列出会话名 | worker 停止会话时失败或超时，或建立会话的请求结果未知、收尾前也没能核实（收到停止信号时请求还没有返回；设备目标上还包括请求没有得到完整的回应、服务返回服务端错误（HTTP 5xx）或回应里没有会话 ARN，之后按会话名也没有找到）；会话可能仍在计费 | 把会话名与说明里的核对位置原样转告用户：桌面目标的浏览器会话在 Amazon Bedrock AgentCore 控制台，设备目标的远程访问会话在 Device Farm 控制台（云端后端也可看 `doctor --backend cloud --prefix P` 的 `devices.sessions` 行）；停止前须确认没有 run 在使用它。已报出的 scenario 结果照常可读，别靠重新运行掩盖残留会话 |
 | `precheck_failed`，设备 scope 一条 step 都没执行 | 没有符合条件的设备、指定的设备 ARN 被拒、安装包不在或不可读、应用启动后立即自行退出、设备拒绝安装驱动辅助程序；重新运行不会变 | 按消息改设备选择、换测试包或换设备；应用启动即自退多半是应用带运行环境检测，要人提供关闭检测的测试包 |
 | `acquire_timeout` | 在获取设备的等待时间内没拿到可用设备；消息以「准备安装包时」开头的，是应用目标在准备安装包（检查存储桶里的安装包、生成安装包的下载地址）时到期，多半是网络或 AWS 凭证来源没有响应 | 稍后重新运行，或请人在 `gherkai.toml` 的 `[devices]` 调大 `acquire-timeout-s`；准备安装包时到期的，先请人确认网络连接与 AWS 凭证正常再重新运行；等待期间可能已产生设备分钟，别连续重试 |
 | `session_lost` | 远程访问会话在执行中途结束（被人手动停止，或到达会话上限），本 scope 余下的 scenario 未执行 | 判定不完整，别当用例失败汇报；缩短 scope 后重新运行，或请人核对是否有人停止了会话；会话也可能在准备设备时就已结束（获取设备、启动应用或会话预热期间），这时本 scope 的 step 都没有执行，不必缩短 scope，请人核对是否有人停止了会话后重新运行 |

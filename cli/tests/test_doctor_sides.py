@@ -1,0 +1,560 @@
+"""doctor 按参数只查一边（ADR 0041 决策四「查哪一边由参数定」「参数与所查那一边对不上时」，「组件与归属」的 `engines`、`aws`、`backend`、
+`provider` 各条）。
+
+各用例从命令行的 main 进入，比整份出口：人读形态比退出码、整个标准输出（表格按格比）与整个标准错误；`--json` 比整份文档。另在 botocore
+的边界上记下发出的 AWS 请求（`aws_requests`）：查本机的整份序列为空。
+
+夹具把输入摆成「另一边的行若被列出就会出现」的样子：两边都装着一个带自检的部署 provider、novaact 的 worker 定位得到、本机后端配置了
+Device Farm 项目 ARN；查本机不出 backend 与 provider 两组、查云端不出 engines 与 steps 两组，才说明它们是按所查的一边被排除的。
+AWS 的配置文件与凭证文件指向用例自己写的文件（凭证文件为空、实例元数据关掉），`aws.region` 一行按真实的 boto3 读这两份文件。
+"""
+from __future__ import annotations
+
+import json
+import platform
+import sys
+from pathlib import Path
+
+import pytest
+
+from gherkai_cli import __main__ as m
+from gherkai_runtime import compose
+from gherkai_runtime import devicefarm
+
+from _backend_data_versions import stub_backend_data_versions
+from _doctor_rows import FAILED_TAIL, doc as _doc, human as _human
+from _exits import AwsRequest, Exit, aws_requests, cli_exit, parse_output
+
+PY = platform.python_version()
+_AWS_CONFIG = "[default]\nregion = eu-west-1\n[profile dev]\nregion = ap-south-1\n[profile bare]\noutput = json\n"
+_DF_PROJECT = "arn:aws:devicefarm:us-west-2:123456789012:project:proj-1"
+_NO_CONFIG = "未使用配置文件（按 --config、环境变量 GHERKAI_CONFIG、当前目录的 gherkai.toml 查找）"
+_CREDENTIALS_ORIGIN = ("（凭证取自 --profile、环境变量 AWS_PROFILE 或配置文件 [common] profile 指定的 profile，都没有给时取 AWS SDK 缺省的"
+                       "凭证来源）。请在这一来源配置可用的凭证（已过期的先刷新），再重新运行 doctor")
+_NO_CREDENTIALS = f"AWS 凭证不可用：Unable to locate credentials{_CREDENTIALS_ORIGIN}"
+_REAL_RESOLVE_WORKER_CMD = compose.resolve_worker_cmd  # 导入本模块时取到的真实定位链：夹具在每条用例里把它换成替身
+_NO_REGION = ("没解析出 region：给 --region，或设 AWS_REGION / AWS_DEFAULT_REGION，或在配置文件 [common] 里给 region，"
+              "或让 --profile 指的 profile 配置里带 region")
+_CONFLICT = ("--backend local 与 --prefix 不能同时给：--backend local 指定查本机，--prefix 指定查云端。"
+             "要查云端，去掉 --backend local；要查本机，去掉 --prefix。\n")
+
+
+class _Provider:
+    """装上的部署 provider：自检报一项通过的工具链。查本机的输出里出现它，就说明 provider 组没有按所查的一边排除。"""
+
+    name = "aws"
+
+    def doctor(self, args):
+        return [{"name": "node", "ok": True, "detail": "node v22.1.0"}]
+
+
+@pytest.fixture
+def doctor_env(tmp_path, monkeypatch):
+    """两边共用的输入：novaact 的 worker 定位得到（能力自述取 conftest 的替身）、midscene 的没有；装着部署 provider；本机后端配置了项目
+    ARN；AWS_REGION 为 us-east-1，AWS 配置文件里有 default、dev、bare 三个 profile，凭证文件为空。当前目录里没有 steps/。"""
+    monkeypatch.chdir(tmp_path)
+    for name in ("GHERKAI_STEPS_DIR", "AWS_DEFAULT_REGION"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    (tmp_path / "aws-config").write_text(_AWS_CONFIG, encoding="utf-8")
+    (tmp_path / "aws-credentials").write_text("", encoding="utf-8")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "aws-config"))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "aws-credentials"))
+    monkeypatch.setenv("GHERKAI_DEVICE_FARM_PROJECT_ARN", _DF_PROJECT)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
+
+    def locate(name, *, version):
+        if name == "novaact":
+            return compose.WorkerCmd(cmd=["python", "-m", "gherkai_worker_novaact"], cwd=None,
+                                     source="同 venv 模块 gherkai_worker_novaact")
+        raise compose.WorkerNotFoundError(name, f"引擎 {name} 的 worker 运行时未找到。装法略")
+
+    monkeypatch.setattr(compose, "resolve_worker_cmd", locate)
+    monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [object()])
+    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (_Provider(), None))
+    return tmp_path
+
+
+def _head(config_file: str = _NO_CONFIG) -> list:
+    return [("✓", "cli.version", False, f"gherkai 1.5.0，Python {PY}"), ("✓", "config.file", False, config_file)]
+
+
+_LOCAL_ENGINES = [
+    ("-", "engines.midscene", False, "引擎 midscene 的 worker 运行时未找到。装法略"),
+    ("✓", "engines.novaact", False, "python -m gherkai_worker_novaact（同 venv 模块 gherkai_worker_novaact）"),
+    ("✓", "engines.any", True, "至少一个引擎可用"),
+    ("✓", "engines.model.novaact", False, "模型 nova-act-v1.0（本机 worker 自报）"),
+    ("✓", "engines.targets.novaact", False, "支持的测试目标：桌面网页（本机 worker 自报）"),
+    ("✓", "steps.dir", False, "无 steps/ 目录：只有内建确定性 step"),
+    ("✓", "steps.load.novaact", False, "2 条确定性 step（含内建）；无 steps/ 目录，仅内建"),
+]
+_REGION_FROM_ENV = ("✓", "aws.region", True, "us-east-1（取自环境变量 AWS_REGION）")
+_PROVIDER = ("✓", "provider.node", False, "node v22.1.0")
+
+
+def _local(config_file: str = _NO_CONFIG, region=_REGION_FROM_ENV) -> list:
+    return [*_head(config_file), *_LOCAL_ENGINES, region]
+
+
+def _cloud_without_credentials(config_file: str = _NO_CONFIG, region=_REGION_FROM_ENV) -> list:
+    """查云端、region 通过而凭证链为空：身份一行必修失败，后端只出未查的占位行，provider 组照列。"""
+    return [*_head(config_file), region, ("✗", "aws.identity", True, _NO_CREDENTIALS),
+            ("·", "backend.reachability", False, "未查：AWS 身份检查未通过"), _PROVIDER]
+
+
+def _cloud_region_failed(region, config_file: str = _NO_CONFIG) -> list:
+    """查云端而 aws.region 没有通过：不出身份一行，后端只出未查的占位行。"""
+    return [*_head(config_file), region, ("·", "backend.reachability", False, "未查：region 检查未通过"), _PROVIDER]
+
+
+_STS = [AwsRequest("sts", "GetCallerIdentity", {})]
+
+
+# ---- 点名的输入 × 两种出口 ----
+
+_LOCAL_FILE = '[common]\nbackend = "local"\n'
+_CLOUD_FILE = '[common]\nbackend = "cloud"\n'
+_INPUTS = {
+    # 名字: (命令行参数, 项目配置文件的内容, 查哪一边)
+    "no-arguments": ([], None, "local"),
+    "backend-local": (["--backend", "local"], None, "local"),
+    "backend-cloud": (["--backend", "cloud"], None, "cloud"),
+    "prefix-only": (["--prefix", "vfy-"], None, "cloud"),
+    "config-backend-cloud": ([], _CLOUD_FILE, "cloud"),
+    "config-backend-local-with-prefix": (["--prefix", "vfy-"], _LOCAL_FILE, "cloud"),
+    "backend-local-with-prefix": (["--backend", "local", "--prefix", "vfy-"], None, "conflict"),
+}
+
+
+@pytest.mark.parametrize("form", ["json", "human"])
+@pytest.mark.parametrize("given", list(_INPUTS))
+def test_doctor_checks_only_the_side_its_arguments_select(given, form, doctor_env, capsys, monkeypatch):
+    """查哪一边按命令行与项目配置文件合成之后的结果定：`--backend cloud`、只给 `--prefix`、配置文件把后端设为 cloud 时查云端，配置文件
+    写 `backend = "local"` 而命令行给了 `--prefix` 时同样查云端（命令行优先）；其余查本机。命令行上同时给了 `--backend local` 与
+    `--prefix` 时两者相抵，入口以退出码 2 结束、不出检查项、不发 AWS 请求。查本机不发 AWS 请求。"""
+    argv, config_text, side = _INPUTS[given]
+    config_file = _NO_CONFIG
+    if config_text is not None:
+        (doctor_env / "gherkai.toml").write_text(config_text, encoding="utf-8")
+        config_file = str((doctor_env / "gherkai.toml").resolve())
+    requests = aws_requests(monkeypatch)
+    got = cli_exit(capsys, ["doctor", *argv, *(["--json"] if form == "json" else [])])
+    seen = list(requests)
+    if side == "conflict":
+        assert (got, seen) == (Exit(2, "", _CONFLICT), [])
+        return
+    if side == "local":
+        rows, ok, tail, want_requests = _local(config_file), True, ["自检通过"], []
+    else:
+        rows, ok, tail, want_requests = _cloud_without_credentials(config_file), False, [FAILED_TAIL], _STS
+    if form == "json":
+        assert (got.code, json.loads(got.out), got.err, seen) == (0 if ok else 2, _doc(rows, ok), "", want_requests)
+    else:
+        assert (got.code, parse_output(got.out), got.err, seen) == (0 if ok else 2, _human(rows, *tail), "", want_requests)
+
+
+def test_backend_local_with_prefix_is_rejected_whatever_the_config_file_says(doctor_env, capsys, monkeypatch):
+    """相抵只看命令行上显式给出的两个参数：配置文件把后端设为 cloud、并在 [cloud] 里给了前缀，命令行的 `--backend local --prefix`
+    照样以退出码 2 结束、不出检查项。"""
+    (doctor_env / "gherkai.toml").write_text('[common]\nbackend = "cloud"\n[cloud]\nprefix = "p-"\n', encoding="utf-8")
+    requests = aws_requests(monkeypatch)
+    assert cli_exit(capsys, ["doctor", "--backend", "local", "--prefix", "vfy-", "--json"]) == Exit(2, "", _CONFLICT)
+    assert requests == []
+
+
+# ---- aws.region：两边同一条规则（核 profile 存在，再解析 region） ----
+
+def _config_file_path(tmp_path: Path) -> str:
+    return str((tmp_path / "gherkai.toml").resolve())
+
+
+_MISSING_SDK_PROFILE = ("✗", "aws.region", True,
+                        "本机的 AWS 配置文件与凭证文件里都没有 AWS SDK 缺省所用的 profile（取自环境变量 AWS_DEFAULT_PROFILE 或 AWS_PROFILE，"
+                        "设为空值的也算）：请改正或取消其中设了的那一个，或用 --profile 指定一个存在的 profile")
+# 名字: (命令行参数, 环境变量（值为 None 即去掉）, 项目配置文件的内容, 期望的 aws.region 一行)
+_REGION_CASES = {
+    "from-option": (["--region", "eu-north-1"], {}, None, ("✓", "aws.region", True, "eu-north-1（取自 --region）")),
+    "from-aws-region": ([], {}, None, _REGION_FROM_ENV),
+    "from-aws-default-region": ([], {"AWS_REGION": None, "AWS_DEFAULT_REGION": "ca-central-1"}, None,
+                                ("✓", "aws.region", True, "ca-central-1（取自环境变量 AWS_DEFAULT_REGION）")),
+    "from-config-file": ([], {"AWS_REGION": None}, '[common]\nregion = "sa-east-1"\n',
+                         ("✓", "aws.region", True, "sa-east-1（取自配置文件 {config} 的 [common] region）")),
+    "from-named-profile": (["--profile", "dev"], {"AWS_REGION": None}, None,
+                           ("✓", "aws.region", True, "ap-south-1（取自 AWS 配置里 profile dev 的 region）")),
+    "from-default-profile": ([], {"AWS_REGION": None}, None,
+                             ("✓", "aws.region", True, "eu-west-1（取自 AWS 配置里缺省 profile 的 region）")),
+    "unresolved": (["--profile", "bare"], {"AWS_REGION": None}, None, ("✗", "aws.region", True, _NO_REGION)),
+    "missing-profile-from-option": (
+        ["--profile", "ghost"], {}, None,
+        ("✗", "aws.region", True, "本机的 AWS 配置文件与凭证文件里都没有 profile ghost（取自 --profile）："
+                                  "请改正这个名字，或在 AWS 配置里加上这个 profile")),
+    "missing-profile-from-environment": (
+        [], {"AWS_PROFILE": "ghost"}, None,
+        ("✗", "aws.region", True, "本机的 AWS 配置文件与凭证文件里都没有 profile ghost（取自环境变量 AWS_PROFILE）："
+                                  "请改正这个名字，或在 AWS 配置里加上这个 profile")),
+    "missing-profile-from-config-file": (
+        [], {}, '[common]\nprofile = "ghost"\n',
+        ("✗", "aws.region", True, "本机的 AWS 配置文件与凭证文件里都没有 profile ghost（取自配置文件 {config} 的 [common] profile）："
+                                  "请改正这个名字，或在 AWS 配置里加上这个 profile")),
+    "missing-sdk-default-profile": ([], {"AWS_DEFAULT_PROFILE": "ghost-default"}, None, _MISSING_SDK_PROFILE),
+    # gherkai 把空值当作没有给，SDK 仍把它当作 profile 名取用
+    "empty-aws-profile": ([], {"AWS_PROFILE": ""}, None, _MISSING_SDK_PROFILE),
+    "empty-aws-default-profile": ([], {"AWS_DEFAULT_PROFILE": ""}, None, _MISSING_SDK_PROFILE),
+}
+
+
+@pytest.mark.parametrize("side", ["local", "cloud"])
+@pytest.mark.parametrize("case", list(_REGION_CASES))
+def test_aws_region_row_follows_the_same_rule_on_both_sides(case, side, doctor_env, capsys, monkeypatch):
+    """`aws.region` 必修、两边同一条规则：通过时说明写解析出的 region 与它取自哪一层；region 解析不出、profile 名不存在（取自命令行、
+    环境变量 AWS_PROFILE、项目配置文件，或 gherkai 没有解析出 profile 而 SDK 缺省所用的那个不存在：AWS_DEFAULT_PROFILE 指向不存在的名字，
+    或 AWS_PROFILE、AWS_DEFAULT_PROFILE 设为空值）都是这一行失败。
+    region 取自命令行或环境变量时同样核 profile。SDK 缺省所用的那个名字不写进说明。查云端时 aws.region 没有通过即不出 aws.identity、不发
+    请求；查本机不发任何 AWS 请求。"""
+    argv, env, config_text, region = _REGION_CASES[case]
+    for name, value in env.items():
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    config_file = _NO_CONFIG
+    if config_text is not None:
+        (doctor_env / "gherkai.toml").write_text(config_text, encoding="utf-8")
+        config_file = _config_file_path(doctor_env)
+        region = (*region[:3], region[3].format(config=config_file))
+    passed = region[0] == "✓"
+    if side == "local":
+        rows, want_requests = _local(config_file, region), []
+    elif passed:
+        rows, want_requests = _cloud_without_credentials(config_file, region), _STS
+    else:
+        rows, want_requests = _cloud_region_failed(region, config_file), []
+    ok = passed and side == "local"
+    requests = aws_requests(monkeypatch)
+    got = cli_exit(capsys, ["doctor", *argv, *(["--backend", "cloud"] if side == "cloud" else []), "--json"])
+    assert (got.code, json.loads(got.out), got.err, list(requests)) == (0 if ok else 2, _doc(rows, ok), "", want_requests)
+
+
+def test_aws_region_row_reports_an_unreadable_aws_config_with_the_original_error(doctor_env, capsys, monkeypatch):
+    """本机的 AWS 配置文件读不懂：`aws.region` 一行失败，说明带原错误与怎么办；两边相同，查本机不发请求。"""
+    broken = doctor_env / "aws-config"
+    broken.write_text("[profile broken\nregion = x\n", encoding="utf-8")
+    region = ("✗", "aws.region", True,
+              f"读本机的 AWS 配置出错：Unable to parse config file: {broken}。请修正这份配置之后重新运行 doctor")
+    requests = aws_requests(monkeypatch)
+    got = cli_exit(capsys, ["doctor", "--json"])
+    assert (got.code, json.loads(got.out), got.err) == (2, _doc(_local(region=region), False), "")
+    got = cli_exit(capsys, ["doctor", "--backend", "cloud", "--json"])
+    assert (got.code, json.loads(got.out), got.err) == (2, _doc(_cloud_region_failed(region), False), "")
+    assert requests == []
+
+
+# credential_process 指向的命令：被执行时写下标记文件，然后以「没有凭证」失败
+_CREDENTIAL_PROCESS = ("import pathlib, sys\npathlib.Path(sys.argv[1]).write_text('asked', encoding='utf-8')\n"
+                       "sys.stderr.write('no credentials')\nsys.exit(1)\n")
+
+
+@pytest.mark.parametrize("side", ["local", "cloud"])
+def test_aws_region_row_does_not_fetch_credentials(side, doctor_env, capsys, monkeypatch):
+    """`aws.region` 一行只读本机的 AWS 配置、不取凭证：所用的 profile 经 credential_process 取凭证时，查本机的 doctor 不执行那条命令、
+    不发 AWS 请求。对照：查云端的 aws.identity 一行取凭证，执行了那条命令，它失败的原话进说明。"""
+    script = doctor_env / "credential_process.py"
+    script.write_text(_CREDENTIAL_PROCESS, encoding="utf-8")
+    marker = doctor_env / "credential-process-ran"
+    (doctor_env / "aws-config").write_text(f"{_AWS_CONFIG}[profile proc]\ncredential_process = {sys.executable} {script} {marker}\n",
+                                           encoding="utf-8")
+    requests = aws_requests(monkeypatch)
+    got = cli_exit(capsys, ["doctor", "--profile", "proc", *(["--backend", "cloud"] if side == "cloud" else []), "--json"])
+    if side == "local":
+        assert (got.code, json.loads(got.out), got.err, list(requests), marker.exists()) == (0, _doc(_local(), True), "", [], False)
+        return
+    rows = [*_head(), _REGION_FROM_ENV,
+            ("✗", "aws.identity", True, f"AWS 凭证不可用：Error when retrieving credentials from custom-process: no credentials"
+                                        f"{_CREDENTIALS_ORIGIN}"),
+            ("·", "backend.reachability", False, "未查：AWS 身份检查未通过"), _PROVIDER]
+    assert (got.code, json.loads(got.out), got.err, list(requests), marker.read_text(encoding="utf-8")) == (
+        2, _doc(rows, False), "", [], "asked")
+
+
+# ---- 查云端不解析 steps 目录；配置文件里类型不对的取值照旧在分派之前结束 ----
+
+@pytest.mark.parametrize("source", ["option", "environment", "config-file"])
+def test_cloud_doctor_does_not_resolve_a_steps_dir_that_does_not_exist(source, doctor_env, capsys, monkeypatch):
+    """查云端时给了不存在的 steps 目录（命令行、环境变量 GHERKAI_STEPS_DIR 与项目配置文件三种来源各一格，每格只给这一种）：不解析、
+    不报错，输出与没给时相同。对照：同一格的输入在查本机时是必修的 steps.dir 一行失败、说明点名这个来源，定位到的引擎行与聚合项记未查。"""
+    missing = doctor_env / "nope"
+    argv: list[str] = []
+    config_file = _NO_CONFIG
+    if source == "option":
+        argv, origin = ["--steps-dir", str(missing)], "--steps-dir"
+    elif source == "environment":
+        monkeypatch.setenv("GHERKAI_STEPS_DIR", str(missing))
+        origin = "env GHERKAI_STEPS_DIR"
+    else:
+        (doctor_env / "gherkai.toml").write_text(f'[common]\nsteps-dir = "{missing}"\n', encoding="utf-8")
+        config_file = _config_file_path(doctor_env)
+        origin = f"配置文件 {config_file} 的 steps-dir"
+    got = cli_exit(capsys, ["doctor", "--backend", "cloud", *argv, "--json"])
+    assert (got.code, json.loads(got.out), got.err) == (2, _doc(_cloud_without_credentials(config_file), False), "")
+
+    unchecked = "未查：steps 目录有误（见 steps.dir 一行），没有问能力自述"
+    local = [*_head(config_file),
+             ("-", "engines.midscene", False, "引擎 midscene 的 worker 运行时未找到。装法略"),
+             ("·", "engines.novaact", False, f"python -m gherkai_worker_novaact（同 venv 模块 gherkai_worker_novaact）；{unchecked}"),
+             ("·", "engines.any", False, unchecked),
+             ("✗", "steps.dir", True, f"{origin}={str(missing)!r} 不是目录：其中的确定性 step 一条都加载不了。"
+                                       "静默跳过等于把这些 step 悄悄换成 AI 判定（可能假绿），故拒绝运行"),
+             _REGION_FROM_ENV]
+    got = cli_exit(capsys, ["doctor", *argv, "--json"])
+    assert (got.code, json.loads(got.out), got.err) == (2, _doc(local, False), "")
+
+
+def test_cloud_doctor_still_rejects_a_steps_dir_of_the_wrong_type_in_the_config_file(doctor_env, capsys, monkeypatch):
+    """配置文件里类型不对的取值是配置文件不可用（ADR 0053）：查云端时照旧在分派之前以退出码 2 结束、不出检查项、不发请求；「不解析」
+    只指不核目录在不在。"""
+    (doctor_env / "gherkai.toml").write_text('[common]\nbackend = "cloud"\nsteps-dir = 7\n', encoding="utf-8")
+    requests = aws_requests(monkeypatch)
+    assert cli_exit(capsys, ["doctor", "--json"]) == Exit(
+        2, "", f"配置文件 {_config_file_path(doctor_env)} 的 [common] steps-dir 取值 7 无效：应为文本（要求与命令行选项 --steps-dir 相同）\n")
+    assert requests == []
+
+
+# ---- engines.any：恒必修；失败时说明末尾指向查云端的 doctor ----
+
+_ENGINES_NONE = "两个引擎都不可用（见上两行），用到它们的 run 与本机后端的 submit 在执行之前同样会被拒绝：本机后端一个 job 也起不来；"
+
+
+_PROFILE_NOT_FOUND_GHOST = ("✗", "aws.region", True, "本机的 AWS 配置文件与凭证文件里都没有 profile ghost（取自 --profile）："
+                                                    "请改正这个名字，或在 AWS 配置里加上这个 profile")
+
+
+@pytest.mark.parametrize("form", ["json", "human"])
+@pytest.mark.parametrize("argv, env, aws_config, cmd, region", [
+    # profile 由命令行选项给出：命令里带 --profile
+    (["--profile", "dev"], {}, None, "gherkai doctor --backend cloud --prefix <前缀> --region us-east-1 --profile dev",
+     _REGION_FROM_ENV),
+    # 没有给 profile：不带
+    ([], {}, None, "gherkai doctor --backend cloud --prefix <前缀> --region us-east-1", _REGION_FROM_ENV),
+    # region 也没有解析出：命令里只有占位的前缀
+    (["--profile", "bare"], {"AWS_REGION": None}, None, "gherkai doctor --backend cloud --prefix <前缀> --profile bare",
+     ("✗", "aws.region", True, _NO_REGION)),
+    # profile 名不存在：aws.region 一行失败，命令行上给的 region 照样带上
+    (["--region", "eu-north-1", "--profile", "ghost"], {}, None,
+     "gherkai doctor --backend cloud --prefix <前缀> --region eu-north-1 --profile ghost", _PROFILE_NOT_FOUND_GHOST),
+    # 本机的 AWS 配置读不懂：同上
+    (["--region", "eu-north-1"], {}, "[profile broken\nregion = x\n", "gherkai doctor --backend cloud --prefix <前缀> --region eu-north-1",
+     ("✗", "aws.region", True, "读本机的 AWS 配置出错：Unable to parse config file: {aws_config}。请修正这份配置之后重新运行 doctor")),
+    # 值以连字符开头写成 --选项=值，要 shell 转义的值经转义
+    (["--profile=-qa"], {}, _AWS_CONFIG + "[profile -qa]\n", "gherkai doctor --backend cloud --prefix <前缀> --region us-east-1 --profile=-qa",
+     _REGION_FROM_ENV),
+    (["--profile", "qa&dev"], {}, _AWS_CONFIG + "[profile qa&dev]\n",
+     "gherkai doctor --backend cloud --prefix <前缀> --region us-east-1 --profile 'qa&dev'", _REGION_FROM_ENV),
+], ids=["profile-from-option", "no-profile", "no-region", "profile-not-found", "unreadable-aws-config", "hyphen-value",
+        "quoted-value"])
+def test_engines_any_failure_ends_with_the_command_that_checks_the_cloud(argv, env, aws_config, cmd, region, form, doctor_env,
+                                                                          capsys, monkeypatch):
+    """查本机、两个引擎都没有定位到：聚合项必修失败、退出码 2；说明末尾那一句给出查云端的命令，前缀写占位，这次解析出的 region 与
+    profile 按照抄的云端命令的规则带上：profile 不存在或本机的 AWS 配置读不懂时，命令行、环境变量与项目配置文件给出的 region 照样带上；
+    每个值经 shell 转义，以连字符开头的写成 `--选项=值`。本机没有引擎只在查本机时让 doctor 失败（查云端不出 engines 组，见上面各格）。"""
+    for name, value in env.items():
+        monkeypatch.delenv(name, raising=False) if value is None else monkeypatch.setenv(name, value)
+    if aws_config is not None:
+        (doctor_env / "aws-config").write_text(aws_config, encoding="utf-8")
+        region = (*region[:3], region[3].format(aws_config=doctor_env / "aws-config"))
+
+    def nothing(name, *, version):
+        raise compose.WorkerNotFoundError(name, f"引擎 {name} 的 worker 运行时未找到。装法略")
+
+    monkeypatch.setattr(compose, "resolve_worker_cmd", nothing)
+    rows = [*_head(),
+            ("-", "engines.midscene", False, "引擎 midscene 的 worker 运行时未找到。装法略"),
+            ("-", "engines.novaact", False, "引擎 novaact 的 worker 运行时未找到。装法略"),
+            ("✗", "engines.any", True, f"{_ENGINES_NONE}只用云端后端时，用 {cmd} 查云端"),
+            ("✓", "steps.dir", False, "无 steps/ 目录：只有内建确定性 step"),
+            region]
+    got = cli_exit(capsys, ["doctor", *argv, *(["--json"] if form == "json" else [])])
+    if form == "json":
+        assert (got.code, json.loads(got.out), got.err) == (2, _doc(rows, False), "")
+    else:
+        assert (got.code, parse_output(got.out), got.err) == (
+            2, _human(rows, "自检有失败项（✗ 为必修；- 为可选能力缺失）"), "")
+
+
+# ---- 查云端各行都通过时：provider 加载失败是可选项、停止宽限比对按引擎跳过 ----
+
+_DV = {"run_record_format": 2, "worker_protocol": 2, "backend_interface": 1}
+_DV_DETAIL = ("本机与后端的数据版本都相同。run 记录格式版本 后端 2、本机 2；worker 协议版本 后端 2、本机 2；云端后端接口版本 后端 1、本机 1"
+              "（后端记下的发行版本：1.5.0；本机 gherkai 1.5.0）")
+
+
+def _cloud_backend_passes(monkeypatch) -> None:
+    """云端后端的读取换成替身，各行摆成通过：身份、数据版本与本机相同、资源齐、默认 variant 两个引擎都解析得到、停止宽限 600 秒、
+    没有部署设备支持。"""
+    monkeypatch.setattr(compose, "probe_aws_identity", lambda *, region, profile: {
+        "account": "123456789012", "arn": "arn:aws:sts::123456789012:assumed-role/r/s", "region": region})
+    stub_backend_data_versions(monkeypatch)
+    monkeypatch.setattr(compose, "preflight_cloud_resources", lambda **kw: None)
+    monkeypatch.setattr(compose, "read_worker_default", lambda **kw: "base")
+    monkeypatch.setattr(compose, "resolve_worker_variant", lambda **kw: {e: compose.WorkerResolution(
+        engine=e, variant=kw["variant"], revision_arn=f"arn:{e}:7", digest="sha256:0", worker_protocol_version=2,
+        capabilities={"engine": e, "targets": [{"device": "desktop", "ui_kinds": ["web"]}]},
+        pushed_at="2026-09-08T00:00:00+00:00") for e in kw["engines"]})
+    monkeypatch.setattr(compose, "read_task_def_stop_timeout", lambda revision_arn, *, engine, region=None, profile=None, ecs=None: 600)
+    monkeypatch.setattr(compose, "read_device_farm_project", lambda **kw: None)
+    monkeypatch.setattr(devicefarm, "list_open_sessions", lambda *a, **kw: pytest.fail("没有项目 ARN 时不该列举会话"))
+
+
+def _cloud_passing(grace, provider) -> list:
+    return [*_head(),
+            ("✓", "aws.region", True, "us-east-1（取自环境变量 AWS_REGION）"),
+            ("✓", "aws.identity", True, "身份 arn:aws:sts::123456789012:assumed-role/r/s"),
+            ("✓", "backend.data_versions", True, _DV_DETAIL, {"data_versions": {"cli": _DV, "backend": _DV}}),
+            ("✓", "backend.resources", True, "运行状态表、events 表、cluster、两引擎 task-def、三个 Lambda 都在；报告前缀与 --report-dir 一致"),
+            ("✓", "backend.worker.default", False, "默认 variant base"),
+            ("✓", "backend.worker.midscene", False, "variant base → arn:midscene:7（镜像的 worker 协议版本 2）"),
+            ("✓", "backend.worker.novaact", False, "variant base → arn:novaact:7（镜像的 worker 协议版本 2）"),
+            ("✓", "backend.worker.any", True, "至少一个引擎的默认 variant 镜像可用"),
+            grace,
+            ("-", "backend.devices.project", False,
+             "部署未启用设备支持：这个后端部署时没有建立 Device Farm 项目（部署方没有 Device Farm 权限时如此），带设备目标的云端 run "
+             "会在提交前被拒。需要时请部署方用有 Device Farm 权限的凭证重新执行 gherkai deploy --prefix vfy- --region us-east-1 …"),
+            provider]
+
+
+_NOVA_ONLY_GRACE = ("✓", "backend.worker.grace", False,
+                    "novaact: 收尾需 150s ≤ 云端停止宽限 600s；midscene: 没有比，本机取不到它的最短收尾宽限：本机没有定位到它的 worker。"
+                    "只提交、不在本机执行时不需要本机 worker")
+
+
+@pytest.mark.parametrize("form", ["json", "human"])
+def test_cloud_doctor_reports_a_provider_that_fails_to_load_as_optional(form, doctor_env, capsys, monkeypatch):
+    """查云端、云端后端各行都通过：部署 provider 装了而加载失败是可选项失败，退出码仍为 0（云端提交用不到它）；人读尾行点出部署工具链
+    有缺口。查云端时 engines 与 steps 两组不出现（novaact 的 worker 定位得到也一样）；本机有不可用的引擎时也没有「不可用的引擎」
+    一句，见下面停止宽限比对那一条的人读各格。"""
+    _cloud_backend_passes(monkeypatch)
+    broken = "部署 provider 'aws' 加载失败（entry point gherkai.deploy:aws）：ImportError: No module named 'aws_cdk'"
+    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (None, broken))
+    rows = _cloud_passing(_NOVA_ONLY_GRACE, ("-", "provider.deploy-aws", False, broken))
+    got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", *(["--json"] if form == "json" else [])])
+    if form == "json":
+        assert (got.code, json.loads(got.out), got.err) == (0, _doc(rows, True), "")
+    else:
+        assert (got.code, parse_output(got.out), got.err) == (0, _human(
+            rows, "部署工具链有缺口（provider 段）：只影响 gherkai deploy / push-worker，不影响提交与本机运行", "自检通过"), "")
+
+
+_MISMATCH = ("它的 worker 协议版本不同（引擎 midscene 的 worker（node mid.mjs）报出的 worker 协议版本是 3，本机 gherkai 1.5.0 是 2）")
+
+
+@pytest.mark.parametrize("form", ["json", "human"])
+@pytest.mark.parametrize("midscene, grace", [
+    ("mismatch", ("✓", "backend.worker.grace", False,
+                  f"novaact: 收尾需 150s ≤ 云端停止宽限 600s；midscene: 没有比，本机取不到它的最短收尾宽限：{_MISMATCH}。"
+                  "只提交、不在本机执行时不需要本机 worker")),
+    ("unavailable", ("✓", "backend.worker.grace", False,
+                     "novaact: 收尾需 150s ≤ 云端停止宽限 600s；midscene: 没有比，本机取不到它的最短收尾宽限：它的 worker 不可用"
+                     "（引擎 midscene 的 worker 起不来：[Errno 13] Permission denied）。只提交、不在本机执行时不需要本机 worker")),
+    ("override-unparsable", ("✓", "backend.worker.grace", False,
+                             "novaact: 收尾需 150s ≤ 云端停止宽限 600s；midscene: 没有比，本机取不到它的最短收尾宽限：它的拉起命令没有生效"
+                             "（env GHERKAI_WORKER_MIDSCENE_CMD 的值无法解析（No closing quotation）：'node \"unterminated'——修正引号，"
+                             "或 unset 它改用已安装的 worker）。只提交、不在本机执行时不需要本机 worker")),
+    ("not-found", _NOVA_ONLY_GRACE),
+], ids=["mismatch", "unavailable", "override-unparsable", "not-found"])
+def test_cloud_grace_comparison_skips_an_engine_whose_local_worker_cannot_answer(midscene, grace, form, doctor_env, capsys,
+                                                                                  monkeypatch):
+    """停止宽限比对问本机 worker 的最短收尾宽限：没有定位到、显式覆写的拉起命令解析不了、协议版本不同、其余的不可用，这个引擎都不比，
+    说明写是哪一种原因（拉起命令解析不了时写定位链给的那一句处置指引，不说成没有定位到；协议版本不同时写两边的值、不加固定话）；比到了
+    另一个引擎，这一行按比了的那部分给结果。人读形态的尾行只有「自检通过」：查本机才点名不可用的引擎，前三格的 midscene 若在查本机时就会被
+    点名。"""
+    _cloud_backend_passes(monkeypatch)
+    fixture_locate = compose.resolve_worker_cmd
+    real_caps = compose.query_capabilities
+    if midscene == "override-unparsable":
+        monkeypatch.setenv("GHERKAI_WORKER_MIDSCENE_CMD", 'node "unterminated')
+
+    def locate(name, *, version):
+        if name == "midscene" and midscene == "override-unparsable":
+            return _REAL_RESOLVE_WORKER_CMD(name, version=version)  # 真实的定位链：第 1 级的覆写解析不了
+        if name == "midscene" and midscene != "not-found":
+            return compose.WorkerCmd(cmd=["node", "mid.mjs"], cwd=None, source="env GHERKAI_WORKER_MIDSCENE_CMD")
+        return fixture_locate(name, version=version)
+
+    def caps(engine, **kw):
+        if engine == "midscene" and midscene == "mismatch":
+            raise compose.WorkerProtocolMismatchError(engine, worker_cmd=["node", "mid.mjs"], reported_protocol_version=3,
+                                                      cli_protocol_version=2, cli_version="1.5.0")
+        if engine == "midscene" and midscene == "unavailable":
+            raise compose.WorkerUnavailableError(engine, "引擎 midscene 的 worker 起不来：[Errno 13] Permission denied")
+        return real_caps(engine, **kw)
+
+    monkeypatch.setattr(compose, "resolve_worker_cmd", locate)
+    monkeypatch.setattr(compose, "query_capabilities", caps)
+    rows = _cloud_passing(grace, _PROVIDER)
+    got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", *(["--json"] if form == "json" else [])])
+    if form == "json":
+        assert (got.code, json.loads(got.out), got.err) == (0, _doc(rows, True), "")
+    else:
+        assert (got.code, parse_output(got.out), got.err) == (0, _human(rows, "自检通过"), "")
+
+
+def test_cloud_grace_comparison_is_unchecked_when_no_resolved_engine_can_answer(doctor_env, capsys, monkeypatch):
+    """解析到镜像的两个引擎本机都取不到最短收尾宽限：一项比对都没做，这一行记未查，说明逐个引擎写原因。"""
+    _cloud_backend_passes(monkeypatch)
+
+    def caps(engine, *, cli_version, **kw):
+        compose.resolve_worker_cmd(engine, version=cli_version)  # 同真实的查询：先定位，没有定位到即抛出
+        raise compose.WorkerSelfDescribeError(engine, 1, "boom", "能力自述")
+
+    monkeypatch.setattr(compose, "query_capabilities", caps)
+    reason = ("它的 worker 不可用（引擎 novaact 的 能力自述失败（退出码 1）：boom（以 worker 自己的报错为准；若它只报了一句解析错误、"
+              "没说原因，常见成因是 steps/ 目录里的文件加载失败，或这个 worker 不认能力自述这个入口））")
+    grace = ("·", "backend.worker.grace", False,
+             "未查：midscene: 没有比，本机取不到它的最短收尾宽限：本机没有定位到它的 worker；"
+             f"novaact: 没有比，本机取不到它的最短收尾宽限：{reason}。只提交、不在本机执行时不需要本机 worker")
+    got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", "--json"])
+    assert (got.code, json.loads(got.out), got.err) == (0, _doc(_cloud_passing(grace, _PROVIDER), True), "")
+
+
+@pytest.mark.parametrize("env, region", [
+    ({}, ("✓", "aws.region", True, "us-east-1（取自环境变量 AWS_REGION）；没有核 profile：本机没有装 AWS 的依赖，读不了 profile 的配置")),
+    ({"AWS_REGION": None}, ("✗", "aws.region", True, f"{_NO_REGION}；没有核 profile：本机没有装 AWS 的依赖，读不了 profile 的配置")),
+], ids=["region-from-environment", "no-region"])
+def test_aws_region_row_without_the_aws_sdk_judges_by_the_resolved_region(env, region, doctor_env, capsys, monkeypatch):
+    """机器上没有 AWS 的依赖、读不了 profile 配置：这一行按前四层解析出的 region 判，说明写明没有核 profile；profile 配置里的 region
+    读不到，前四层都没有给时这一行失败。"""
+    for name in env:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setitem(sys.modules, "boto3", None)  # import boto3 即失败，同没有装
+    got = cli_exit(capsys, ["doctor", "--profile", "ghost", "--json"])
+    ok = region[0] == "✓"
+    assert (got.code, json.loads(got.out), got.err) == (0 if ok else 2, _doc(_local(region=region), ok), "")
+
+
+_DOCTOR_HELP = """\
+usage: gherkai doctor [-h] [--backend {local,cloud}] [--prefix P] [--region R] [--profile NAME] [--report-dir DIR] [--steps-dir DIR] [--json] [--config FILE]
+
+options:
+  -h, --help            show this help message and exit
+  --backend {local,cloud}
+                        查哪一边：local 查本机（引擎 worker、steps 目录，也核 region），cloud 查云端（region、凭证、后端与部署工具链）；给了 --prefix 也查云端；两者都没有给时取配置文件的 backend，再没有时查本机。选 local 时不能同时给 --prefix
+  --prefix P            [cloud] 资源名前缀（须与部署一致）
+  --region R
+  --profile NAME
+  --report-dir DIR      [cloud] 与后端报告前缀比对（须与 submit 用的一致）
+  --steps-dir DIR       你自己的确定性 step 目录（不给时依次取环境变量 GHERKAI_STEPS_DIR、配置文件的 steps-dir，都没有则 ./steps 存在即用）：worker 启动时按路径排序递归加载其中的 step 定义文件，注册进它的确定性 step 注册表
+  --json                输出机器可读 JSON（{ok, checks[]}）
+  --config FILE         项目配置文件 gherkai.toml 的路径（不给时依次找环境变量 GHERKAI_CONFIG、当前目录的 gherkai.toml；都没有就不用配置文件）。取值顺序：命令行选项 > 环境变量 > 配置文件 > 内建默认
+"""
+_DOCTOR_LISTING = ("    doctor              自检环境（只读），按参数只查一边：查本机列引擎 worker、steps 目录与 region，查云端列 region、凭证、"
+                   "后端资源与数据版本、部署工具链；必修项全过则退出码为 0，任一必修项失败则退出码为 2（可选能力缺失只标 -）")
+
+
+def test_doctor_help_says_it_checks_the_one_side_its_arguments_select(capsys, monkeypatch):
+    """`gherkai doctor --help` 整份输出：`--backend` 的说明写按参数只查一边、查本机也核 region、两个参数不能相抵。`gherkai --help` 的
+    命令清单里 doctor 那一项写同样的意思；顶层帮助的其余各项属别的命令，这里只比 doctor 那一行整行，其余由各命令自己的用例守。终端宽度
+    固定，让说明各占一行。"""
+    monkeypatch.setenv("COLUMNS", "200")
+    assert cli_exit(capsys, ["doctor", "--help"]) == Exit(0, _DOCTOR_HELP, "")
+    got = cli_exit(capsys, ["--help"])
+    listing = [line for line in got.out.splitlines() if line.startswith("    doctor ")]
+    assert (got.code, listing, got.err) == (0, [_DOCTOR_LISTING], "")

@@ -33,8 +33,8 @@ Midscene 对被测 UI 的语言不限。Nova Act 的支持范围是英文 UI：�
 
 - `run`：前台同步，CLI 全程在线，正常结束的退出码即判定。人在等结果、批量不大时用它。只有本机后端，给 `--backend cloud` 即以退出码 2 结束，云端只经 `submit`。
 - `submit`：提交即返回，stdout 只打一个 `run_id`，退出码 0 只表示提交成功；判定看 `status <run_id> --wait`。local 后端由本机一个脱离 CLI 的后台进程推进（本机需开机）；cloud 后端由云端推进，提交后关机也会运行到结束。
-- **cloud 一条线**：依次执行 `doctor --backend cloud --prefix P`、`plan`、`submit --backend cloud --prefix P`、`status --backend cloud --prefix P --wait`、`explain --backend cloud --prefix P`。`plan` 不依赖后端、两个后端都要先执行一次；但它的确定性标注问的是**本机** steps，云端实际运行用的是 worker 镜像里那份（第 10 节）。`status` / `list-runs` / `explain` 的 `--backend` / `--report-dir` / `--prefix` 必须与**产生这个 run 的那条命令**（`run` 或 `submit`）逐字一致（云端 `list-runs` 不看 `--report-dir`）——本机 `run --report-dir out/` 之后也得 `explain <run_id> --report-dir out/`；不一致时 `status` / `explain` 以退出码 2 结束、说找不到这个 run，`list-runs` 列出的是另一处的 run（常见为空清单）。
-- **部署云端后端是部署方的事，你不自己运行 `gherkai deploy`**（改 AWS 资源与 IAM）。用 `doctor` 判缺什么，把该运行的命令与前置交给人；推定制 variant 镜像的 `gherkai deploy push-worker` 不改 IAM，你可以运行。细节见 `references/cloud-backend.md`。
+- **cloud 一条线**：依次执行 `doctor --backend cloud --prefix P`（只查云端）、`plan`、`submit --backend cloud --prefix P`、`status --backend cloud --prefix P --wait`、`explain --backend cloud --prefix P`。`plan` 不依赖后端、两个后端都要先执行一次；但它的确定性标注问的是**本机** steps，云端实际运行用的是 worker 镜像里那份（第 10 节）。`status` / `list-runs` / `explain` 的 `--backend` / `--report-dir` / `--prefix` 必须与**产生这个 run 的那条命令**（`run` 或 `submit`）逐字一致（云端 `list-runs` 不看 `--report-dir`）——本机 `run --report-dir out/` 之后也得 `explain <run_id> --report-dir out/`；不一致时 `status` / `explain` 以退出码 2 结束、说找不到这个 run，`list-runs` 列出的是另一处的 run（常见为空清单）。
+- **部署云端后端是部署方的事，你不自己运行 `gherkai deploy`**（改 AWS 资源与 IAM）。用上一条的 `doctor` 判缺什么，把命令与前置交给人；推定制 variant 镜像的 `gherkai deploy push-worker` 不改 IAM，你可以运行。细节见 `references/cloud-backend.md`。
 - **被测应用在本机 / 内网时**：浏览器在云端，`http://localhost:3000` 不可达。唯一做法是 `--expose-local <feature 里书写的原始 origin>`，feature 照写原始地址，提交时替换成隧道公网地址；选项值须与 feature 书写逐字一致（localhost 与 `127.0.0.1` 不互认）。`run` / `submit` / `plan` 都收（`plan` 只标注，不起隧道、不校验地址匹配）。前置是安装带 tunnel 组件的 gherkai，并设置 NGROK_AUTHTOKEN，`doctor` 不查、缺了在开始执行之前以退出码 2 结束；写法细则、Host 放行与排障见 `references/setup-and-diagnosis.md` 第 5 节。隧道随持有它的 gherkai 进程退出而关闭（`submit` 时是本机的后台进程）；`submit` 后本机须保持开机联网到 run 终态，这是「提交后关机也会运行到结束」的唯一例外。
 
 ## 4 编写 feature 与 steps
@@ -51,7 +51,7 @@ Midscene 对被测 UI 的语言不限。Nova Act 的支持范围是英文 UI：�
 
 ## 5 工作循环
 
-1. `gherkai doctor`（首次或环境变过；cloud 后端加 `--backend cloud --prefix P`）。
+1. `gherkai doctor`（首次或环境变过；cloud 后端加 `--backend cloud --prefix P`，只查云端、不列本机引擎）。
 2. `gherkai plan <feature…>`：看分组、引擎路由、派发标注、筛选结果。纯本地、零费用。**plan 打出的 job 数就是这个 run 要开几个云端浏览器会话**，费用随 job 数与步数走。首次在这个项目实际运行、或 job 数明显超出人交代的范围（人只说一条、plan 列出一屏）时，先把分组与规模报给人再执行；只想验证刚写的那条就按第 6 条收窄到一条。
 3. `gherkai run <feature…>` 或 `gherkai submit <feature…>` + `gherkai status <run_id> --wait`。实际运行会产生 AWS 费用，先 `plan` 后运行。找不回 run_id 时用 `gherkai list-runs`（定位参数同 `status`）列出这个后端里的 run；停住的 run 用 `gherkai settle-runs <run_id>` 记为已结束（条件同 `status --wait`）。
 4. 有用例没过，**第一个命令是 `gherkai explain <run_id>`**（即使能直接读 evidence.json 也先用它：它把判定、原因、模型所见与截图位置拼成一份可复现的证据，手翻 JSON 容易漏）：按书写顺序列每一步，失败 / 出错 / 跳过的步展开成：每次 AI 调用的票值与错误、它看见与想了什么、截图在哪；判定里已看出哪个 job 红了就直接 `gherkai explain <run_id> <scope_id>`（位置参数，值与重新运行时用的 `--scope` 同一个）；再往细走 `--scenario SEL` / `--step N`（0 起，与文本步号一致，须与 `--scenario` 同给）缩到一步，`--all` 连通过的步也展开，`--full` 逐帧全文，`--json` 拿完整证据。要更多再读 `--json`（禁忌见第 10 节）。

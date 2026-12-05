@@ -30,7 +30,7 @@ Changelog = "https://github.com/zhiyanliu/gherkai/blob/HEAD/CHANGELOG.md"
 # （直接 import 就直接声明、不靠 runtime 传递，ADR 0037 决策 2c）；引擎不在此声明——引擎是被 spawn 的子进程，
 # 装配 cmd 的知识在 runtime（ADR 0016「演进」节/0026）。
 # 硬依赖 `[aws]`：裸装 `gherkai` 即可 `--backend cloud`（ADR 0037 决策 2c 反转了「cli 主依赖不含 boto3」）；
-# local 路径仍绝不 import boto3（懒加载在 compose 的 _make_* 钩子里），与安装期是否装了 boto3 无关。
+# local 路径仍不硬依赖 boto3，靠惰性导入（import 收在用到它的函数体内，如 compose 的 _make_* 钩子），与安装期是否装了 boto3 无关。
 dependencies = [
     "gherkai-runtime[aws]=={{ version }}",
     "gherkai-core[aws]=={{ version }}",

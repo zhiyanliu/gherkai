@@ -973,10 +973,14 @@ def test_copyable_commands_are_assembled_only_by_the_shared_helpers():
     `_cloud_locator` 拼出，定位本机后端的一段（`--backend local` 与报告目录）只由 `compose.local_locator` 拼出（ADR 0041 决策六「照抄的
     云端命令」一条：判断只有一处，各条说明共用）。别处另写一份拼法，就可能与共用的这一处对不上：漏带后端、region、profile 或报告前缀，
     值没有转义，而那条提示的用例用的值恰好照不出来。命令行入口之外，本机后台推进进程的日志也给照抄的 settle-runs 命令，所以 runtime
-    包的源码一并查。唯一的例外是 run 给出云端后端时那一句，它给的是带占位的写法（`<run_id>`），不是照抄即可执行的命令。"""
+    包的源码一并查。例外有三处，都不是定位一个 run 的命令：run 给出云端后端时那一句，它给的是带占位的写法（`<run_id>`），不是照抄即可
+    执行的命令；查本机的 doctor 在 engines.any 失败时请人查云端的那条 doctor 命令（`_cloud_doctor_cmd`），前缀是占位，region 与 profile
+    经 `compose.copyable_option` 与 `echoed_profile` 同一个判断带上；doctor 的 `--backend local` 与 `--prefix` 相抵时那一句与目标不支持时
+    指向 `doctor --backend local` 的那一句，只点名选项，不定位 run。"""
     assert _command_literals_by_function() == {
         ("_status_cmd", "status"), ("_list_runs_cmd", "list-runs"), ("settle_runs_command", "settle-runs"),
         ("_cloud_locator", "cloud locator"), ("local_locator", "local locator"), ("_run_cloud_backend_message", "text"),
+        ("_cloud_doctor_cmd", "cloud locator"), ("_doctor_sides_gate", "text"), ("target_rejections", "text"),
     }
     import types
 
