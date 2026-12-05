@@ -1,0 +1,543 @@
+"""部署命令入口装置（`_deploy_exits.py`）自己的用例：每一项替身换在模块头写的那一层，记下的调用与固定的输入是用例拿去比对的那些。
+
+每条用例从命令行的 main 进入（经 `DeployRig.run`），比对整份出口与这一项替身记下的整份调用或读回的整份记录。AWS 在 moto 上。
+"""
+from __future__ import annotations
+
+import json
+import shlex
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import boto3
+import pytest
+from moto import mock_aws
+
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
+from gherkai_runtime import data_versions as dv
+from gherkai_runtime import devicefarm
+
+from gherkai_deploy_aws.container import ImageInfo
+
+import _deploy_exits
+from _deploy_exits import (
+    DEVICE_FARM_PROJECT,
+    FIXED_NOW,
+    WORK_DIR,
+    Cdk,
+    CdkCall,
+    DeployRig,
+    DeviceFarm,
+    cdk_executable,
+    fixed_clock,
+    shells_of,
+)
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import AwsRequest, Exit, Table, aws_requests, parse_output  # noqa: E402
+
+REGION = "us-east-1"
+ACCOUNT = "123456789012"   # moto 的固定账号
+APP = f"{shlex.quote(sys.executable)} -m gherkai_deploy_aws.app"   # 生成的 cdk.json 里的 app：当前解释器执行本包的 CDK app
+DIGEST = "sha256:" + "d" * 64
+LOCAL_DV = json.dumps(dv.local_data_versions())
+# 生成的 cdk.json 的整份内容：app 与本包固定的那一组 CDK 特性开关（逐字写出，取值见 cli.CDK_FEATURE_FLAGS 的注释）
+CDK_JSON = json.dumps({"app": APP, "context": {
+    "@aws-cdk/aws-lambda:recognizeLayerVersion": True,
+    "@aws-cdk/core:checkSecretUsage": True,
+    "@aws-cdk/aws-iam:minimizePolicies": True,
+    "@aws-cdk/core:validateSnapshotRemovalPolicy": True,
+    "@aws-cdk/aws-ecs:disableExplicitDeploymentControllerForCircuitBreaker": True,
+    "@aws-cdk/core:target-partitions": ["aws", "aws-cn"],
+}}, indent=2) + "\n"
+WHERE = ["--prefix", "dx-", "--region", REGION]
+
+
+@pytest.fixture(autouse=True)
+def _aws_env(monkeypatch):
+    for var, value in (("AWS_ACCESS_KEY_ID", "t"), ("AWS_SECRET_ACCESS_KEY", "t"), ("AWS_DEFAULT_REGION", REGION),
+                       ("AWS_REGION", REGION)):
+        monkeypatch.setenv(var, value)
+    for var in ("AWS_PROFILE", "AWS_RESOURCE_PREFIX"):
+        monkeypatch.delenv(var, raising=False)
+
+
+class _Engine:
+    """容器引擎替身：探活可用；打过 tag 的目标引用 inspect 得到 linux/amd64 与 novaact 的两个镜像标注；推送给出 DIGEST。调用按先后记进
+    `calls`。"""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+        self.tagged: set[str] = set()
+
+    def probe(self):
+        self.calls.append(("probe",))
+        return None
+
+    def tag(self, src, dst):
+        self.calls.append(("tag", src, dst))
+        self.tagged.add(dst)
+
+    def inspect(self, ref):
+        self.calls.append(("inspect", ref))
+        caps = {"engine": "novaact", "targets": [{"device": "desktop", "ui_kinds": ["web"]}]}
+        return ImageInfo(exists=ref in self.tagged, os="linux", architecture="amd64",
+                         labels={"gherkai.worker-protocol-version": str(WORKER_PROTOCOL_VERSION),
+                                 "gherkai.worker-capabilities": json.dumps(caps)})
+
+    def login(self, registry, username, password):
+        self.calls.append(("login", registry, username))
+
+    def push(self, ref):
+        self.calls.append(("push", ref))
+        return DIGEST
+
+    def pull(self, ref, *, platform=None):
+        self.calls.append(("pull", ref, platform))
+
+
+def _seed(*, engines=("novaact",), data_versions: bool = True) -> dict[str, str]:
+    """前缀 dx- 下各引擎的后端：ECR 仓库、模板 revision 与模板参数，`data_versions` 为真时另写与本机相同的数据版本 → {引擎: 模板 ARN}。"""
+    ssm, ecs = boto3.client("ssm", region_name=REGION), boto3.client("ecs", region_name=REGION)
+    if data_versions:
+        ssm.put_parameter(Name="/dx-backend/data-versions", Value=LOCAL_DV, Type="String")
+    templates = {}
+    for engine in engines:
+        boto3.client("ecr", region_name=REGION).create_repository(repositoryName=f"dx-{engine}-worker")
+        templates[engine] = ecs.register_task_definition(
+            family=f"dx-{engine}-worker", requiresCompatibilities=["FARGATE"], networkMode="awsvpc", cpu="1024", memory="2048",
+            containerDefinitions=[{"name": f"{engine}-worker", "memory": 2048,
+                                   "image": f"{ACCOUNT}.dkr.ecr.{REGION}.amazonaws.com/dx-{engine}-worker:latest"}],
+        )["taskDefinition"]["taskDefinitionArn"]
+        ssm.put_parameter(Name=f"/dx-backend/worker-template/{engine}", Value=templates[engine], Type="String")
+    return templates
+
+
+def _seed_novaact() -> str:
+    return _seed()["novaact"]
+
+
+def _pushed(revision: str) -> str:
+    """push-worker 推送成功时的整份标准输出（没有设默认指针、也没有可清理的 revision）。"""
+    return (f"\n✓ novaact / variant login\n  tag       login\n  digest    {DIGEST}\n  revision  {revision}\n"
+            "提交时用 --worker-variant login\n")
+
+
+PUSH = ["deploy", "push-worker", "acme:img", "--engine", "novaact", "--variant", "login", *WHERE]
+TARGET = f"{ACCOUNT}.dkr.ecr.{REGION}.amazonaws.com/dx-novaact-worker:login"
+
+
+# ---- cdk ----
+
+def test_cdk_records_the_whole_argv_the_env_and_the_work_dir_files_and_its_returncode_is_the_exit_code(capsys):
+    """`deploy --diff` 在第一次部署的前缀上：cdk 以 5 结束，命令以 5 退出；`Cdk` 记下的是整份 argv（工作目录写成 WORK_DIR）、交给它的
+    区域与 Lambda asset 目录，以及调用那一刻工作目录里只有生成的 cdk.json。标准错误是没有项目记录时的那一句。"""
+    rig = DeployRig(release="1.4.0", cdk=Cdk(5))
+    with mock_aws():
+        got = rig.run(capsys, ["deploy", "--diff", "--vpc", "vpc-0abc", *WHERE])
+    assert got == Exit(5, "", (
+        "提示：后端没有 Device Farm 项目记录（SSM 参数 /dx-backend/device-farm-project），用于计算变更集的模板按未启用设备支持生成、不含设备"
+        "支持相关的授权与项目 ARN 参数；用有 Device Farm 权限的凭证执行 `gherkai deploy` 时会先按名称 dx-devices 找回或建立项目，实际变更"
+        "会比这里多出这两部分。\n"))
+    assert rig.cdk.calls == [CdkCall(
+        [cdk_executable(), "diff", "--app", APP, "--output", f"{WORK_DIR}/cdk.out", "-c", "prefix=dx-", "-c", "version=1.4.0",
+         "-c", "vpc_id=vpc-0abc", "-c", "device_farm_project=pending"],
+        {"AWS_REGION": REGION, "AWS_DEFAULT_REGION": REGION, "GHERKAI_LAMBDA_ASSET_DIR": WORK_DIR})]
+    assert rig.cdk.files == [{"cdk.json": CDK_JSON}]
+
+
+def test_a_cdk_that_is_not_expected_fails_the_test_when_the_command_invokes_it(capsys):
+    """不给 `cdk` 时这条命令不该调用 cdk：destroy 调到它即让用例失败（pytest 的失败，被测代码宽泛的 except 接不住）。"""
+    rig = DeployRig(release="1.4.0")
+    with mock_aws(), pytest.raises(pytest.fail.Exception) as failed:
+        rig.run(capsys, ["destroy", "--vpc", "new", "--yes", *WHERE])
+    assert str(failed.value) == "这条命令不该调用 cdk：" + repr([
+        cdk_executable(), "destroy", "--app", APP, "--output", f"{WORK_DIR}/cdk.out", "-c", "prefix=dx-", "-c", "version=1.4.0",
+        "-c", "device_farm_project=pending", "--force"])
+
+
+_DEV = "1.6.0.dev2"
+_DEV_SKIP = (f"警告：CLI 版本 {_DEV} 不是纯发行版（含 .dev/.post/本地段）——GHCR 上不存在对应基础镜像，跳过基础镜像同步。\n"
+             "     dev 版要能运行：本地 build 一份镜像后 `gherkai deploy --provider aws push-worker --prefix dx- --region us-east-1 "
+             "<镜像> --engine <e> --variant base`（默认指针缺失时会初始化为 base；已设为别的 variant 时，提交时用 "
+             "`--worker-variant base`，或推那个同名 variant）。\n")
+
+
+@pytest.mark.parametrize("writes, code, out, params", [
+    (True, 0, f"{_DEV_SKIP}已保留默认 worker 镜像 variant `base`（部署不改动已有的默认设置）\n各 variant 的 worker 运行配置已是最新，无需更新\n",
+     {"/dx-backend/data-versions": json.dumps(dv.local_data_versions(), separators=(",", ":")), "/dx-backend/version": _DEV}),
+    (False, 1, None, {}),
+], ids=["writes_params", "no_writes"])
+def test_writes_params_puts_the_stamp_and_the_data_versions_after_a_successful_deploy(capsys, writes, code, out, params):
+    """`writes_params` 为真时，以 0 结束的 `deploy` 像 stack 那样写下版本戳与数据版本参数（数据版本按 stack 的写法：本机三个值、键按
+    约定的次序、不带空白），cdk 之后的各步重读数据版本比得上、照常做完（开发版本跳过基础镜像同步）；为假时什么都不写，各步开头的重读
+    读不到数据版本、以 1 结束。前缀下的参数读回整份。"""
+    rig = DeployRig(release=_DEV, cdk=Cdk(0, writes_params=writes))
+    with mock_aws():
+        templates = _seed(engines=("novaact", "midscene"), data_versions=False)
+        ssm = boto3.client("ssm", region_name=REGION)
+        ssm.put_parameter(Name="/dx-backend/worker-default", Value="base", Type="String")
+        got = rig.run(capsys, ["deploy", "--vpc", "new", *WHERE])
+        stored = ssm.get_parameters_by_path(Path="/dx-backend/", Recursive=True)["Parameters"]
+    if out is None:
+        local = dv.local_data_versions()
+        out = ("本次部署的 stack 已生效，在区域 us-east-1 的 /dx-backend/data-versions 读不到后端现在记下的数据版本："
+               f"run 记录格式版本 后端未记下 · 本次 {local['run_record_format']}；"
+               f"worker 协议版本 后端未记下 · 本次 {local['worker_protocol']}；"
+               f"云端后端接口版本 后端未记下 · 本次 {local['backend_interface']}"
+               f"（后端没有记下发行版本，本次是 gherkai {_DEV}）。本次没有同步基础镜像、没有初始化默认指针、没有重派生既有变体。"
+               "数据版本相同的两方才能一起使用。\n")
+    assert got == Exit(code, out, f"沿用 Device Farm 里已有的同名项目 dx-devices：{DEVICE_FARM_PROJECT}\n")
+    assert {p["Name"]: p["Value"] for p in stored} == {
+        "/dx-backend/worker-default": "base", "/dx-backend/worker-template/novaact": templates["novaact"],
+        "/dx-backend/worker-template/midscene": templates["midscene"], **params}
+
+
+_BOOTSTRAP_HINT = ("提示：cdk deploy 失败原因见上方 cdk 输出。首次在某账户/region 部署最常见的一种是环境未 bootstrap——若报错提到 bootstrap，"
+                   "先运行 `gherkai deploy --provider aws --prefix dx- --region us-east-1 --bootstrap`。\n")
+
+
+@pytest.mark.parametrize("argv, rc, err, verb, project", [
+    (["deploy", "--vpc", "new", *WHERE], 1,
+     f"沿用 Device Farm 里已有的同名项目 dx-devices：{DEVICE_FARM_PROJECT}\n{_BOOTSTRAP_HINT}", "deploy", DEVICE_FARM_PROJECT),
+    (["deploy", "--diff", "--vpc", "new", *WHERE], 0,
+     "提示：后端没有 Device Farm 项目记录（SSM 参数 /dx-backend/device-farm-project），用于计算变更集的模板按未启用设备支持生成、不含设备"
+     "支持相关的授权与项目 ARN 参数；用有 Device Farm 权限的凭证执行 `gherkai deploy` 时会先按名称 dx-devices 找回或建立项目，实际变更"
+     "会比这里多出这两部分。\n", "diff", "pending"),
+], ids=["deploy_ends_with_1", "diff_ends_with_0"])
+def test_writes_params_writes_nothing_unless_a_deploy_ends_with_0(capsys, argv, rc, err, verb, project):
+    """`writes_params` 只在以 0 结束的 `deploy` 之后写：cdk deploy 以 1 结束时、`deploy --diff` 以 0 结束时都不写，命令照常以 cdk 的
+    退出码结束（cdk 之后的各步没有执行，标准输出为空）。cdk 的整份调用只有那一次；前缀下的参数读回整份，只有用例摆下的模板参数。"""
+    rig = DeployRig(release=_DEV, cdk=Cdk(rc, writes_params=True))
+    with mock_aws():
+        templates = _seed(engines=("novaact",), data_versions=False)
+        got = rig.run(capsys, argv)
+        stored = boto3.client("ssm", region_name=REGION).get_parameters_by_path(Path="/dx-backend/", Recursive=True)["Parameters"]
+    assert got == Exit(rc, "", err)
+    assert rig.cdk.calls == [CdkCall(
+        [cdk_executable(), verb, "--app", APP, "--output", f"{WORK_DIR}/cdk.out", "-c", "prefix=dx-", "-c", f"version={_DEV}",
+         "-c", f"device_farm_project={project}"],
+        {"AWS_REGION": REGION, "AWS_DEFAULT_REGION": REGION, "GHERKAI_LAMBDA_ASSET_DIR": WORK_DIR})]
+    assert {p["Name"]: p["Value"] for p in stored} == {"/dx-backend/worker-template/novaact": templates["novaact"]}
+
+
+# ---- 容器引擎 ----
+
+@pytest.mark.parametrize("ambient", [None, "podman"], ids=["unset", "set_where_the_tests_run"])
+def test_the_container_engine_object_is_the_given_one_and_the_name_it_was_built_with_is_recorded(capsys, monkeypatch, ambient):
+    """push-worker 拿到的容器引擎就是给定的那一个（它记下整份调用序列），构造时收到的名字是选项、环境变量都没给时的缺省 docker。执行
+    测试的环境里设了 GHERKAI_CONTAINER_ENGINE（这里是 podman）时结果相同：装置在执行期间去掉它。"""
+    if ambient is not None:
+        monkeypatch.setenv("GHERKAI_CONTAINER_ENGINE", ambient)
+    engine = _Engine()
+    rig = DeployRig(release="1.4.0", container=engine)
+    with mock_aws():
+        template = _seed_novaact()
+        got = rig.run(capsys, PUSH)
+    revision = template.rpartition(":")[0] + ":2"
+    assert got == Exit(0, _pushed(revision), "")
+    assert engine.calls == [("probe",), ("tag", "acme:img", TARGET), ("inspect", TARGET),
+                            ("login", f"{ACCOUNT}.dkr.ecr.{REGION}.amazonaws.com", "AWS"), ("push", TARGET)]
+    assert rig.engines_built == ["docker"]
+
+
+def test_an_unimplemented_container_engine_is_still_refused_by_the_real_resolution(capsys):
+    """名字的选取与拒绝不在替身之内：环境变量给 podman 时（`container_engine_env`）push-worker 照常以 2 结束、说明是解析那一处给的整句，
+    引擎对象没有构造。"""
+    engine = _Engine()
+    rig = DeployRig(release="1.4.0", container=engine, container_engine_env="podman")
+    with mock_aws():
+        got = rig.run(capsys, PUSH)
+    assert got == Exit(2, "", "容器引擎 `podman` 未实装，当前支持：docker。podman 等 docker 兼容引擎尚未支持；需要的话请提 issue。\n")
+    assert (rig.engines_built, engine.calls) == ([], [])
+
+
+def test_without_a_container_any_use_of_the_engine_fails_the_test(capsys):
+    """不给 `container` 时用到容器引擎即让用例失败：push-worker 在数据版本比对之后探活。"""
+    rig = DeployRig(release="1.4.0")
+    with mock_aws(), pytest.raises(pytest.fail.Exception) as failed:
+        _seed_novaact()
+        rig.run(capsys, PUSH)
+    assert str(failed.value) == "这条命令不该用到容器引擎（probe）"
+
+
+# ---- 本机发行版本与时钟 ----
+
+@pytest.mark.parametrize("release, stamp", [("1.4.0", "1.4.0"), ("1.6.0.dev2", "1.6.0.dev2"), (None, "unknown")])
+def test_the_release_is_what_the_front_hands_to_the_provider(capsys, release, stamp):
+    """本机发行版本取 `release`，经前端交给 provider：destroy 交给 cdk 的版本戳是它，取不到（None）时是 unknown。"""
+    rig = DeployRig(release=release, cdk=Cdk(0))
+    with mock_aws():
+        assert rig.run(capsys, ["destroy", "--vpc", "default", "--yes", *WHERE]) == Exit(0, "", "")
+    assert rig.cdk.calls == [CdkCall(
+        [cdk_executable(), "destroy", "--app", APP, "--output", f"{WORK_DIR}/cdk.out", "-c", "prefix=dx-", "-c", f"version={stamp}",
+         "-c", "use_default_vpc=true", "-c", "device_farm_project=pending", "--force"],
+        {"AWS_REGION": REGION, "AWS_DEFAULT_REGION": REGION, "GHERKAI_LAMBDA_ASSET_DIR": WORK_DIR})]
+
+
+@pytest.mark.parametrize("clock, pushed_at", [
+    (None, "2026-09-08T12:00:00+00:00"),
+    (fixed_clock(datetime(2027, 1, 2, 3, 4, 5, tzinfo=timezone.utc)), "2027-01-02T03:04:05+00:00"),
+], ids=["default", "given"])
+def test_the_clock_is_the_given_one_or_stops_at_the_fixed_instant(capsys, clock, pushed_at):
+    """时钟取 `clock`，不给时停在 FIXED_NOW：push-worker 写下的对应关系记录里推送时间是它，记录读回整份。"""
+    assert FIXED_NOW.isoformat() == "2026-09-08T12:00:00+00:00"
+    rig = DeployRig(release="1.4.0", container=_Engine(), clock=clock)
+    with mock_aws():
+        template = _seed_novaact()
+        got = rig.run(capsys, PUSH)
+        record = boto3.client("ssm", region_name=REGION).get_parameter(Name="/dx-backend/worker-variant/novaact/login")
+    family = template.rpartition(":")[0]
+    assert got == Exit(0, _pushed(f"{family}:2"), "")
+    assert json.loads(record["Parameter"]["Value"]) == {
+        "template_arn": f"{family}:1", "revision_arn": f"{family}:2", "digest": DIGEST, "pushed_at": pushed_at,
+        "worker_protocol_version": WORKER_PROTOCOL_VERSION,
+        "capabilities": {"engine": "novaact", "targets": [{"device": "desktop", "ui_kinds": ["web"]}]}}
+
+
+# ---- moto 没有生效时 ----
+
+def test_a_run_outside_mock_aws_fails_before_the_command_executes_unless_on_a_real_account(capsys, monkeypatch):
+    """没有摆 mock_aws 时 `run` 让用例失败，命令没有执行：没有建任何 AWS 句柄，两条流为空。`REAL_ACCOUNT` 置真（在真实账户上执行
+    这批用例的装置这样做）之后这项核对不做，命令照常执行；这里用一条不读 AWS 的命令核后一半。"""
+    rig = DeployRig(release="1.4.0")
+    with pytest.raises(pytest.fail.Exception) as failed:
+        rig.run(capsys, ["deploy", "delete-worker", *WHERE])
+    assert str(failed.value) == ("这条用例没有摆 mock_aws：部署命令建的是真实的 boto3 句柄，请求会发往真实的 AWS 端点。请在 mock_aws 之内调用 "
+                                 "DeployRig.run")
+    assert (rig.aws_built, tuple(capsys.readouterr())) == ([], ("", ""))
+    monkeypatch.setattr(_deploy_exits, "REAL_ACCOUNT", True)
+    assert rig.run(capsys, ["deploy", "delete-worker", *WHERE]).code == 2
+
+
+# ---- 前端、CloudFormation、AWS 句柄与 Device Farm ----
+
+@pytest.mark.parametrize("entry_point", ["aws", "aws-front"])
+def test_the_entry_point_name_is_the_one_the_front_hands_over(capsys, entry_point):
+    """部署 provider 经 entry point 发现与加载；给出别的名字时前端交下的是它：delete-worker 的出路里的 `--provider` 带这个名字。"""
+    rig = DeployRig(release="1.4.0", entry_point=entry_point)
+    with mock_aws():
+        got = rig.run(capsys, ["deploy", "delete-worker", *WHERE])
+    assert got == Exit(2, "", (
+        "`delete-worker` 尚未提供。\n"
+        "将来提供时会沿用 push-worker 的同一套清理规则（revision 退休满一段时间、且没有未结束的 run 仍在使用时才实际删除），"
+        "并一并回收被删 variant 的 ECR 标签、重推时被替换下来的旧镜像层与 worker 镜像映射。\n"
+        f"当前可用的命令：`gherkai deploy --provider {entry_point} list-workers --prefix dx- --region {REGION}` 查看现有 variant 与"
+        "待清理的 revision；重推同名 variant 会直接覆盖，无需先删除。\n"))
+
+
+@pytest.mark.parametrize("stacks, stderr", [
+    ({}, None),
+    ({REGION: ["BackendStack-dx"]}, "stack BackendStack-dx 已存在，但 /dx-backend/vpc 没有 VPC 取值记录——这个部署早于 VPC 取值登记机制，"
+     "本次 deploy 无从核对 `--vpc new` 是否与当初一致。这恰是最危险的那一次 deploy：取值给错会被当成新建一套网络、把在用的整套换掉。\n"
+     "出路：① 先 `gherkai deploy --provider aws --prefix dx- --region us-east-1 --diff …`（带同一组 flag）核对变更集；"
+     "② 确认无误后带 `--allow-vpc-change` 放行这一次。\n"),
+    ({"eu-west-1": ["BackendStack-dx"]}, None),
+], ids=["absent", "present", "only_in_another_region"])
+def test_describe_stacks_is_answered_from_the_given_stacks_at_the_sdk_boundary(capsys, monkeypatch, stacks, stderr):
+    """CloudFormation 的 DescribeStacks 按 `stacks` 里命令所在区域的那一组作答、请求照样经过 SDK 的调用边界：stack 不在时（另一个区域
+    里有同名的 stack 也算不在）deploy 当第一次部署往下走（这里 cdk 以 1 结束，只看 cdk 之前），在时读 VPC 取值记录、没有记录即以 2
+    结束。整份请求序列逐个比。"""
+    rig = DeployRig(release="1.6.0.dev2", cdk=Cdk(1), stacks=stacks)
+    with mock_aws():
+        requests = aws_requests(monkeypatch)
+        got = rig.run(capsys, ["deploy", "--vpc", "new", *WHERE])
+        seen = list(requests)
+    describe = AwsRequest("cloudformation", "DescribeStacks", {"StackName": "BackendStack-dx"})
+    vpc = AwsRequest("ssm", "GetParameter", {"Name": "/dx-backend/vpc"})
+    project = AwsRequest("ssm", "GetParameter", {"Name": "/dx-backend/device-farm-project"})
+    if stderr is not None:
+        assert (got, seen) == (Exit(2, "", stderr), [describe, vpc])
+    else:
+        assert seen == [describe, project]
+        assert got == Exit(1, "", f"沿用 Device Farm 里已有的同名项目 dx-devices：{DEVICE_FARM_PROJECT}\n{_BOOTSTRAP_HINT}")
+
+
+def test_describe_stacks_is_signed_before_it_is_answered(capsys, monkeypatch, tmp_path):
+    """DescribeStacks 作答之前照真实路径签名：环境里取不到任何凭证时（没有访问密钥，配置文件与凭证文件都不存在，不查实例元数据），
+    deploy 停在读 stack 那一步、以 2 结束，说明是读不到 stack 的那一句；stack 在不在都一样。请求只有那一次 DescribeStacks，cdk 与
+    Device Farm 都没有碰。"""
+    rig = DeployRig(release=_DEV, stacks={REGION: ["BackendStack-dx"]})
+    with mock_aws():
+        for var in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN"):
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "no-config"))
+        monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-credentials"))
+        monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+        requests = aws_requests(monkeypatch)
+        got = rig.run(capsys, ["deploy", "--vpc", "new", *WHERE])
+        seen = list(requests)
+    assert got == Exit(2, "", (
+        "读不到后端 stack BackendStack-dx：Unable to locate credentials\n需要 cloudformation:DescribeStacks 权限，以及可用的凭证/region。\n"))
+    assert (seen, rig.device_farm.calls) == ([AwsRequest("cloudformation", "DescribeStacks", {"StackName": "BackendStack-dx"})], [])
+
+
+def test_any_other_cloudformation_operation_fails_the_test(capsys):
+    """CloudFormation 只有 DescribeStacks 一项替身：执行期间新建的会话上发出别的 CloudFormation 操作（这里由容器引擎替身在探活时发出
+    ListStacks）即让用例失败，是 pytest 的失败，被测代码宽泛的 except 接不住。"""
+    class Probing(_Engine):
+        def probe(self):
+            super().probe()
+            boto3.session.Session(region_name=REGION).client("cloudformation").list_stacks()
+
+    rig = DeployRig(release="1.4.0", container=Probing())
+    with mock_aws(), pytest.raises(pytest.fail.Exception) as failed:
+        _seed_novaact()
+        rig.run(capsys, PUSH)
+    assert str(failed.value) == "测试装置没有这个 CloudFormation 操作的替身：before-call.cloudformation.ListStacks"
+
+
+def test_shells_take_the_place_of_the_clients_make_aws_builds_and_the_asked_target_is_recorded(capsys):
+    """`shells` 里的壳换进 `workers.make_aws` 建出的那一组，裸的 client 用生产建的；`aws_built` 记下被要的 (region, profile)。这里的壳
+    让读数据版本参数失败：list-workers 以 2 结束、说明是读取失败的那一句。"""
+    from botocore.exceptions import ClientError
+
+    from gherkai_deploy_aws import workers
+
+    class Denied:
+        """读参数一律被拒的 SSM 壳，其余照旧交给里面的 client。"""
+
+        def __init__(self, inner):
+            self._inner = inner
+
+        def get_parameter(self, **kw):
+            raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "GetParameter")
+
+        def __getattr__(self, item):
+            return getattr(self._inner, item)
+
+    with mock_aws():
+        shell = Denied(boto3.client("ssm", region_name=REGION))
+        assert shells_of(workers.Aws(ssm=shell, ecs=boto3.client("ecs", region_name=REGION), ecr=None, ddb=None)) == {
+            "ssm": shell, "ecr": None, "ddb": None}
+        rig = DeployRig(release="1.4.0", shells={"ssm": shell})
+        got = rig.run(capsys, ["deploy", "list-workers", *WHERE])
+    assert got == Exit(2, (
+        f"在区域 {REGION} 读取 /dx-backend/data-versions（这个后端记下的数据版本）失败：An error occurred (AccessDeniedException) when "
+        "calling the GetParameter operation: no。请核对前缀、凭证、权限与区域后重新执行。\n"), "")
+    assert rig.aws_built == [(REGION, None)]
+
+
+def test_the_device_farm_stand_in_answers_the_resolution_and_records_the_call(capsys):
+    """deploy 在 cdk 之前找回或建立项目：替身按给定的结果作答（这里是新建），记下前缀、profile 与 SSM 里读到的记录；交给 cdk 的
+    context 里是这个 ARN。"""
+    created = "arn:aws:devicefarm:us-west-2:123456789012:project:created-1"
+    farm = DeviceFarm(resolution=devicefarm.ProjectResolution(arn=created, source="created"))
+    rig = DeployRig(release="1.6.0.dev2", cdk=Cdk(1), device_farm=farm)
+    with mock_aws():
+        got = rig.run(capsys, ["deploy", "--vpc", "new", *WHERE])
+    assert got == Exit(1, "", (
+        f"已在 Device Farm（us-west-2）建立项目 dx-devices：{created}\n"
+        "提示：cdk deploy 失败原因见上方 cdk 输出。首次在某账户/region 部署最常见的一种是环境未 bootstrap——若报错提到 bootstrap，"
+        "先运行 `gherkai deploy --provider aws --prefix dx- --region us-east-1 --bootstrap`。\n"))
+    assert farm.calls == [("resolve_or_create_project", "dx-", None, None)]
+    assert rig.cdk.calls == [CdkCall(
+        [cdk_executable(), "deploy", "--app", APP, "--output", f"{WORK_DIR}/cdk.out", "-c", "prefix=dx-", "-c", f"version={_DEV}",
+         "-c", f"device_farm_project={created}"],
+        {"AWS_REGION": REGION, "AWS_DEFAULT_REGION": REGION, "GHERKAI_LAMBDA_ASSET_DIR": WORK_DIR})]
+
+
+def test_the_cdk_context_cache_of_the_user_is_neither_read_nor_written(capsys, monkeypatch, tmp_path):
+    """CDK 环境查询缓存的位置指向这一次执行自己的临时目录：使用者的缓存目录里已有这个前缀的缓存时，cdk 的工作目录里没有它（没有被
+    复制进去），执行之后它原样未变、缓存目录里也没有多出别的文件。"""
+    user_cache = tmp_path / "user-cache"
+    cached = user_cache / "gherkai" / "cdk-context" / "dx-cdk.context.json"
+    cached.parent.mkdir(parents=True)
+    cached.write_text('{"vpc-provider:account=1": "使用者的缓存"}\n', encoding="utf-8")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(user_cache))
+    rig = DeployRig(release="1.4.0", cdk=Cdk(0))
+    with mock_aws():
+        assert rig.run(capsys, ["destroy", "--vpc", "new", *WHERE]) == Exit(0, "", "")
+    assert rig.cdk.files == [{"cdk.json": CDK_JSON}]
+    assert sorted(p.relative_to(user_cache).as_posix() for p in user_cache.rglob("*")) == [
+        "gherkai", "gherkai/cdk-context", "gherkai/cdk-context/dx-cdk.context.json"]
+    assert cached.read_text(encoding="utf-8") == '{"vpc-provider:account=1": "使用者的缓存"}\n'
+
+
+_DESKTOP_WEB = [{"device": "desktop", "ui_kinds": ["web"]}]
+
+
+def _listed_once(capsys, rig: DeployRig, targets=_DESKTOP_WEB) -> Exit:
+    """前缀 dx- 的后端上只有 novaact 的一条记录（推送时刻 2026-09-08T12:00:00+00:00，能力里的测试目标是 `targets`），从命令行入口执行
+    一次 list-workers。"""
+    with mock_aws():
+        family = _seed_novaact().rpartition(":")[0]
+        record = {"template_arn": f"{family}:1", "revision_arn": f"{family}:2", "digest": DIGEST,
+                  "pushed_at": "2026-09-08T12:00:00+00:00", "worker_protocol_version": WORKER_PROTOCOL_VERSION,
+                  "capabilities": {"engine": "novaact", "targets": targets}}
+        boto3.client("ssm", region_name=REGION).put_parameter(
+            Name="/dx-backend/worker-variant/novaact/login", Value=json.dumps(record), Type="String")
+        return rig.run(capsys, ["deploy", "list-workers", *WHERE])
+
+
+def _listing(shown_at: str, targets_cell: str = "桌面网页") -> list:
+    """`_listed_once` 那一套后端上 list-workers 的整份人读输出（`parse_output` 的结果），推送时间一格是 `shown_at`，支持的测试目标一格
+    是 `targets_cell`（折了行的格以换行连接各行）。"""
+    deploy = "gherkai deploy --provider aws --prefix dx- --region us-east-1 …"
+    push = "gherkai deploy --provider aws push-worker --prefix dx- --region us-east-1 <镜像> --engine midscene --variant <名>"
+    return [
+        f"prefix dx-    后端的 worker 协议版本 {WORKER_PROTOCOL_VERSION}    后端没有记下发行版本    默认 variant （未初始化——运行一次 {deploy}）",
+        "",
+        "== novaact（family dx-novaact-worker，ECR repo dx-novaact-worker）==",
+        Table(["variant", "digest", "推送时间（本地）", "worker 协议版本", "支持的测试目标", "会话预热", "revision"],
+              [["login", "sha256:dddddddddddd", shown_at, str(WORKER_PROTOCOL_VERSION), targets_cell, "不支持", "dx-novaact-worker:2"]]),
+        "",
+        "== midscene（family dx-midscene-worker，ECR repo dx-midscene-worker）==",
+        f"  （还没有任何 variant——`{deploy}` 会同步基础镜像，或用 `{push}` 推一个）",
+    ]
+
+
+@pytest.mark.parametrize("tz, shown_at", [
+    ("UTC", "2026-09-08 12:00:00"), ("Asia/Shanghai", "2026-09-08 20:00:00"), ("America/Los_Angeles", "2026-09-08 05:00:00"),
+])
+def test_the_local_zone_is_the_given_one(capsys, tz, shown_at):
+    """本机时区取 `tz`：list-workers 把推送时刻换算到它（三个时区里至少两个与执行测试的机器不同），整份人读输出逐行逐格比。"""
+    got = _listed_once(capsys, DeployRig(release="1.4.0", tz=tz))
+    assert (got.code, parse_output(got.out), got.err) == (0, _listing(shown_at), "")
+
+
+def test_the_local_zone_of_the_test_process_is_restored_after_the_run(capsys):
+    """执行之后本机时区复原：执行测试的进程在 UTC，装置按 Asia/Shanghai 执行一次 list-workers（推送时间按东八区写出），之后 time
+    模块记着的本机时区（与 UTC 的差、时区名）回到 UTC，不留给后面的用例。C 库换算本机时间时会重读 TZ，环境变量撤回即生效；time 模块的
+    这几项只在 tzset 时更新，所以比的是它们。"""
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setenv("TZ", "UTC")
+            time.tzset()
+            got = _listed_once(capsys, DeployRig(release="1.4.0", tz="Asia/Shanghai"))
+            after = (time.timezone, time.altzone, time.daylight, time.tzname)
+    finally:
+        time.tzset()
+    assert (got.code, parse_output(got.out), got.err, after) == (
+        0, _listing("2026-09-08 20:00:00"), "", (0, 0, 0, ("UTC", "UTC")))
+
+
+def test_a_stand_in_the_path_lookup_does_not_choose_fails_the_test_before_the_command_runs(capsys, monkeypatch, tmp_path):
+    """PATH 查找没有选中 cdk 的替身时（这里把替身改成不可执行，与放在不允许执行文件的文件系统上时相同；PATH 上别的目录里也没有 cdk
+    与 npx），装置在执行命令之前让用例失败，cdk 一次都没有调用。"""
+    monkeypatch.setenv("PATH", str(tmp_path))
+    stand_in = Path(cdk_executable())
+    rig = DeployRig(release="1.4.0", cdk=Cdk(0))
+    stand_in.chmod(0o644)
+    try:
+        with mock_aws(), pytest.raises(pytest.fail.Exception) as failed:
+            rig.run(capsys, ["deploy", "--diff", "--vpc", "new", *WHERE])
+    finally:
+        stand_in.chmod(0o755)
+    assert (str(failed.value), rig.cdk.calls) == (
+        f"PATH 查找没有选中测试装置的 cdk 与 node 替身（cdk 的调用前缀是 []，node 是 {stand_in.with_name('node')}），放替身的临时"
+        "目录可能不允许执行文件。装置没有执行这条命令，免得调用到机器上真实的 cdk。", [])
+
+
+@pytest.mark.parametrize("width, cell", [
+    (None, "桌面网页、Android 网页、Android 应用（会话上限 60 分钟）"),
+    (60, "桌面网页、Androi\nd 网页、Android\n应用（会话上限\n60 分钟）"),
+], ids=["not_a_terminal", "width_60"])
+def test_the_table_width_is_the_given_one_and_otherwise_does_not_wrap(capsys, width, cell):
+    """表格的宽度：不给 `width` 时照常由标准输出是不是终端决定，捕获输出时不折行；给出 60 时表按放得下标识列的最小宽度输出，支持的
+    测试目标一格在格内折行。整份人读输出逐行逐格比（折了行的格以换行连接各行）。"""
+    targets = [*_DESKTOP_WEB, {"device": "android", "ui_kinds": ["web", "app"], "max_session_s": 3600}]
+    got = _listed_once(capsys, DeployRig(release="1.4.0", width=width), targets=targets)
+    assert (got.code, parse_output(got.out), got.err) == (0, _listing("2026-09-08 12:00:00", cell), "")

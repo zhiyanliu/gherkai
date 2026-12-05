@@ -488,9 +488,15 @@ def _gkp_session():
 
 @pytest.fixture(autouse=True)
 def _aws_env(monkeypatch):
+    if REAL_PATHS:
+        # 经命令行入口执行的用例由产品自己建 SSM、ECR 与 CloudFormation 的句柄：重试设定经环境变量给到它们，与 `_client_config` 相同
+        monkeypatch.setenv("AWS_RETRY_MODE", "adaptive")
+        monkeypatch.setenv("AWS_MAX_ATTEMPTS", "10")
     if REAL:
         for var in ("AWS_DEFAULT_REGION", "AWS_REGION"):
             monkeypatch.setenv(var, REGION_)
+        # 部署命令的装置在 moto 没有生效时让用例失败；真实账户上请求本来就要发往真实端点
+        monkeypatch.setattr(sys.modules[orig.DeployRig.__module__], "REAL_ACCOUNT", True)
         return
     for var, value in (("AWS_ACCESS_KEY_ID", "t"), ("AWS_SECRET_ACCESS_KEY", "t"),
                        ("AWS_DEFAULT_REGION", REGION_), ("AWS_REGION", REGION_)):

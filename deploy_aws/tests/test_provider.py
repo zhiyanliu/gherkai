@@ -2,8 +2,13 @@
 deploy 与 --diff 在 cdk 之前的数据版本检查（ADR 0037 决策 7「`deploy` 入口的检查」；cdk 之后的重读在 `test_workers.py`），
 以及 Device Farm 项目在 cdk 之前的找回或建立与只读取值（ADR 0051 决策 10）。
 
+**入口**：deploy、`--diff`、`--synth-only` 与 destroy 的用例从命令行的 main 进入（`_run`、`_deploy`、`_verb_call`，经
+`_deploy_exits.deploy_main`：前端发现并加载本 provider、贴选项、分派，交下的 entry point 名是 FRONT_NAME、版本是 VERSION）；别的前端交来的
+args（少了某一项）命令行给不出，那几条直接调用 Provider 的方法。
+
 **全部不碰 AWS、不起 cdk**：boto3 句柄、`gherkai_runtime.devicefarm` 的三个入口与 `subprocess.run` 都打桩（Device Farm 那一层
-由 autouse 夹具 `df` 默认打桩，漏桩的用例会在构造 Device Farm 客户端时失败，而不是直连真账户）。故这里的证据边界是「拼出来的
+由 autouse 夹具 `df` 默认打桩，漏桩的用例会在构造 Device Farm 客户端时失败，而不是直连真账户）。示范用例（`_production_backend`）
+例外：后端在 moto 上，cdk、容器引擎与 Device Farm 的替身由 `_deploy_exits.DeployRig` 换在它的模块头写的那一层。故这里的证据边界是「拼出来的
 东西对不对、编排的先后与分支对不对」——cdk 实际运行（synth/deploy）、真 CloudFormation/SSM/Device Farm 的错误码形态，是另一层
 （实际运行 synth 见提交记录；deploy 与部署方无 Device Farm 权限时的真实错误码需真账号）。数未结束的 run 的请求形态另经 moto 核一遍；
 真实表上的读量、计数的滞后与索引建立中的表现要部署之后核。
@@ -13,11 +18,14 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import shlex
 import sys
 from pathlib import Path
 
+import boto3
 import pytest
 from gherkai_runtime import data_versions as dv
+from moto import mock_aws
 from gherkai_runtime import devicefarm
 
 from gherkai_deploy_aws import cli as provider_cli
@@ -35,9 +43,11 @@ from gherkai_deploy_aws.cli import (
     vpc_spec_matches,
 )
 
-# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）；部署命令从命令行入口进入的装置在本目录
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import Exit, cli_exit  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _deploy_exits import WORK_DIR, Cdk, CdkCall, DeployRig, DeviceFarm, cdk_executable, deploy_main  # noqa: E402
+from _exits import AwsRequest, Exit, aws_requests, cli_exit  # noqa: E402
 
 VERSION = "1.4.0"
 # 前端交给 provider 的 entry point 名（`args.provider`，接缝契约）：故意与 provider 自述的 `name`（aws）不同，说明里给出的部署命令带的
@@ -57,6 +67,10 @@ _REAL_RESOLVE_OR_CREATE_PROJECT = devicefarm.resolve_or_create_project
 # 夹具替换之前的 cdk 之后的镜像步骤：只有核它收到前端交来的 entry point 名的那条用例换回它
 # （见 test_deploy_image_steps_name_the_entry_point_the_front_handed_over）
 _REAL_WORKER_IMAGE_STEPS = Provider.__dict__["_worker_image_steps"]
+# 夹具替换之前读后端的几个钩子与读项目记录：示范用例的后端在 moto 与部署命令入口装置的替身上，换回它们（见 `_production_backend`）
+_REAL_MAKE_CFN_CLIENT = provider_cli._make_cfn_client
+_REAL_MAKE_DDB_CLIENT = provider_cli._make_ddb_client
+_REAL_READ_PROJECT_ARN = devicefarm.read_project_arn
 
 # 部署命令解析出 profile 的几种给法（部署命令不读项目配置文件）：（命令行另给的选项，另设的环境变量，照抄的 aws 命令里 region 之后的那一段）。
 # 只设 AWS_DEFAULT_PROFILE 时 profile 交给 SDK 的缺省，命令里不带；给它一个值，命令若带了 SDK 缺省的 profile 名就照得出
@@ -156,6 +170,28 @@ def _context_pairs(argv: list[str]) -> dict[str, str]:
     return dict(argv[i + 1].split("=", 1) for i, a in enumerate(argv) if a == "-c")
 
 
+_CAPTURE: list = []   # 这条用例的 capsys（autouse 夹具 `_command_line` 放进来），`_run` 用它取两条输出流
+
+
+@pytest.fixture(autouse=True)
+def _command_line(capsys):
+    _CAPTURE.append(capsys)
+    yield
+    _CAPTURE.remove(capsys)
+
+
+def _run(*argv: str, release: str | None = VERSION) -> int:
+    """从命令行入口执行 `gherkai <argv>`（`deploy_main`：本机发行版本是 `release`，部署 provider 的 entry point 名是 FRONT_NAME），返回
+    退出码。各边界由本模块的夹具摆好（`cdk`、`df`、`_backend_reads`、`_stub_backend` 等），装置不另换。这次执行的两条输出流写回标准输出
+    与标准错误，用例照旧从 capsys 读；调用之前还没有读走的输出排在它们前面。"""
+    capsys = _CAPTURE[-1]
+    pending = capsys.readouterr()
+    got = deploy_main(capsys, argv, release=release, entry_point=FRONT_NAME)
+    sys.stdout.write(pending.out + got.out)
+    sys.stderr.write(pending.err + got.err)
+    return got.code
+
+
 def _parse(*argv: str) -> argparse.Namespace:
     """走**真 parser**、按真实接线顺序拼（前端先声明命令面 flag，provider 再贴自己的选项）——不用
     SimpleNamespace 手捏 args，那会让 flag 面与消费侧各自漂移（默认值/dest 名笔误在手捏的 namespace 里测不出来）。"""
@@ -181,10 +217,8 @@ def test_vpc_absent_parses_but_every_synthesizing_verb_exits_2(cdk, df, monkeypa
     args = _parse("--prefix", "gherkai-", "--region", "us-east-1")
     assert args.vpc is None
     _stub_backend(monkeypatch, stack_exists=False, stored=None)  # 提示里的「怎么办」半句要读后端；这里钉首次部署那一格
-    p = Provider()
-    args.synth_only = "out"
-    for verb in (p.deploy, p.diff, p.destroy, p.synth_only):
-        assert verb(args) == 2, verb.__name__
+    for command in (["deploy"], ["deploy", "--diff"], ["destroy"], ["deploy", "--synth-only", "out"]):
+        assert _run(*command, "--prefix", "gherkai-", "--region", "us-east-1") == 2, command
         err = capsys.readouterr().err
         assert "--vpc default" in err and "--vpc new" in err and "vpc-<id>" in err  # 三种取值各是什么
         assert "首次部署" in err
@@ -207,7 +241,7 @@ def test_vpc_absent_hint_names_the_recorded_tier_for_an_existing_environment(cdk
 def test_vpc_absent_hint_for_existing_environment_without_record(cdk, monkeypatch, capsys):
     """环境已存在但没有取值记录（早于登记机制的部署）→ 说明要给当初那个取值，不臆造。"""
     _stub_backend(monkeypatch, stack_exists=True, stored=None)
-    assert Provider().deploy(_parse("--prefix", "vfy-", "--region", "us-east-1")) == 2
+    assert _run("deploy", "--prefix", "vfy-", "--region", "us-east-1") == 2
     err = capsys.readouterr().err
     assert "没有网络取值记录" in err and "上次部署用的是" not in err
 
@@ -217,7 +251,7 @@ def test_vpc_absent_hint_is_best_effort_when_backend_unreadable(cdk, monkeypatch
     def boom(**kw):
         raise RuntimeError("no credentials")
     monkeypatch.setattr(provider_cli, "_make_hint_clients", boom)
-    assert Provider().deploy(_parse("--prefix", "vfy-", "--region", "us-east-1")) == 2
+    assert _run("deploy", "--prefix", "vfy-", "--region", "us-east-1") == 2
     err = capsys.readouterr().err
     assert "缺 --vpc" in err and "上次部署用的是" not in err and "首次部署" not in err and "Traceback" not in err
 
@@ -499,7 +533,7 @@ def test_deploy_image_steps_name_the_entry_point_the_front_handed_over(cdk, df, 
     _stub_backend(monkeypatch, stack_exists=False, stored=None)
     monkeypatch.setattr(Provider, "_worker_image_steps", _REAL_WORKER_IMAGE_STEPS)
     monkeypatch.setattr(workers, "make_aws", no_clients)
-    rc = Provider().deploy(_parse("--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-"))
+    rc = _run("deploy", "--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-")
     cap = capsys.readouterr()
     assert (rc, cap.out, cap.err) == (EXIT_FAILED, (
         "连不上 AWS：凭证读不出\n需要可用的凭证与 region（--region / AWS_REGION / --profile）。\n"
@@ -645,11 +679,15 @@ def test_missing_cli_version_writes_unknown_into_the_stamp(cdk, df, verb, how, t
     不因取不到而拒绝，也不自报本包的版本）；deploy 交给 worker 镜像步骤的也是这个值，那里按非纯发行版本跳过基础镜像同步。"""
     monkeypatch.chdir(tmp_path)
     _stub_backend(monkeypatch, stack_exists=False, stored=None)
-    if verb == "deploy":
-        method, args = Provider().deploy, _parse("--vpc", "default", "--region", "us-east-1")
-    else:
-        method, args = _verb_call(verb, "--vpc", "default", "--region", "us-east-1")
-    assert method(_drop_cli_version(args, how)) == 0
+    if how == "none":   # 命令行工具未装成包：前端交给 provider 的就是 None，从命令行入口执行
+        command = ["deploy"] if verb == "deploy" else _verb_call(verb)[1]
+        assert _run(*command, "--vpc", "default", "--region", "us-east-1", release=None) == 0
+    else:               # 别的前端给空串或不设这一项：命令行入口给不出，直接交给 provider 的方法
+        if verb == "deploy":
+            method, args = Provider().deploy, _parse("--vpc", "default", "--region", "us-east-1")
+        else:
+            method, args = _provider_call(verb, "--vpc", "default", "--region", "us-east-1")
+        assert method(_drop_cli_version(args, how)) == 0
     assert _context_pairs(_argv(cdk))["version"] == "unknown"
     if verb == "deploy":
         assert [step["version"] for step in cdk.worker_steps] == ["unknown"]
@@ -1003,7 +1041,7 @@ def test_guard_unrecorded_blocks_and_points_at_diff(cdk, df, monkeypatch, capsys
     # ② 参数缺失 + stack 已存在即本机制之前部署的环境（最危险的那一次）→ 以退出码 2 结束，指路 --diff；从 Provider 的 deploy 入口
     # 进入，cdk 与 Device Farm 项目都没有碰
     _stub_backend(monkeypatch, stack_exists=True, stored=None)
-    rc = Provider().deploy(_parse("--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-"))
+    rc = _run("deploy", "--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-")
     assert cdk.calls == [] and df.resolves == []
     # 核对变更集的命令带前端交来的 provider 名与这次部署的定位的一段（ADR 0041 决策六「照抄的部署命令」一条）
     assert (rc, *capsys.readouterr()) == (EXIT_PRECONDITION, "", (
@@ -1067,11 +1105,11 @@ def test_a_bad_profile_exits_2_at_the_entry_not_a_traceback(cdk, df, capsys):
     rc = Provider().list_workers(_parse("list-workers", "--profile", "definitely-not-a-profile"))
     assert rc == EXIT_PRECONDITION
     assert "连不上 AWS" in capsys.readouterr().err
-    rc = Provider().deploy(_parse("--vpc", "default", "--profile", "definitely-not-a-profile"))
+    rc = _run("deploy", "--vpc", "default", "--profile", "definitely-not-a-profile")
     assert rc == EXIT_PRECONDITION
     err = capsys.readouterr().err
     assert "连不上 AWS" in err and "Traceback" not in err
-    rc = Provider().deploy(_parse("--profile", "definitely-not-a-profile"))
+    rc = _run("deploy", "--profile", "definitely-not-a-profile")
     assert rc == EXIT_PRECONDITION
     err = capsys.readouterr().err
     assert "缺 --vpc" in err and "连不上 AWS" not in err
@@ -1091,6 +1129,20 @@ def test_stack_not_found_detection_needs_both_code_and_text():
 
 
 # ---------------------------------------------------------------- cdk 调用
+
+APP = f"{shlex.quote(sys.executable)} -m gherkai_deploy_aws.app"   # 生成的 cdk.json 里的 app：当前解释器执行本包的 CDK app
+
+
+def _production_backend(monkeypatch) -> None:
+    """示范用例的后端在 moto 与部署命令入口装置（`DeployRig`）的替身上：换回本模块 autouse 夹具换掉的读后端钩子与读项目记录，用固定的
+    凭证与区域（moto 接受任何凭证）。Device Farm 的找回、核对与客户端由装置另换。"""
+    monkeypatch.setattr(provider_cli, "_make_cfn_client", _REAL_MAKE_CFN_CLIENT)
+    monkeypatch.setattr(provider_cli, "_make_ssm_client", _REAL_MAKE_SSM_CLIENT)
+    monkeypatch.setattr(provider_cli, "_make_ddb_client", _REAL_MAKE_DDB_CLIENT)
+    monkeypatch.setattr(devicefarm, "read_project_arn", _REAL_READ_PROJECT_ARN)
+    for var, value in (("AWS_ACCESS_KEY_ID", "t"), ("AWS_SECRET_ACCESS_KEY", "t")):
+        monkeypatch.setenv(var, value)
+
 
 class _Recorder:
     """`subprocess.run` 替身：记下 argv/cwd/env，返回给定 returncode。"""
@@ -1205,21 +1257,32 @@ def _argv(rec: _Recorder) -> list[str]:
     return rec.calls[0]["argv"]
 
 
-def test_diff_invokes_cdk_with_app_output_and_context(cdk):
-    rc = Provider().diff(_parse("--vpc", "default", "--region", "us-east-1", "--prefix", "prod-"))
-    assert rc == 0
-    argv = _argv(cdk)
-    assert argv[0] == "cdk-stub" and argv[1] == "diff"
-    assert "--app" in argv and argv[argv.index("--app") + 1] == Provider().app_command()
-    out = argv[argv.index("--output") + 1]
-    assert Path(out).name == "cdk.out"
-    # context 逐项经 -c 传（值形态 k=v）；SSM 没有项目记录 → 项目取「待建立」占位
-    pairs = {argv[i + 1] for i, a in enumerate(argv) if a == "-c"}
-    assert pairs == {"prefix=prod-", f"version={VERSION}", "use_default_vpc=true", f"device_farm_project={PENDING}"}
+def test_diff_hands_cdk_the_app_the_output_and_the_context_of_this_backend(monkeypatch, capsys):
+    """示范：从命令行入口执行 `gherkai deploy --diff --vpc default --region us-east-1 --prefix prod-`，前缀 prod- 的 stack 还不在、没有
+    Device Farm 项目记录。cdk diff 拿到整份命令行：app 是当前解释器执行本包的 CDK app，输出目录在这次的工作目录里，context 逐项经 `-c`
+    传（`--vpc default` 摊成 use_default_vpc，没有项目记录即「待建立」占位）；区域经环境变量交给它。出口整份比对：退出码是 cdk 的 0、
+    标准输出为空、标准错误是没有项目记录的那一句；cdk 的整份调用；整份请求序列只有读 stack 与读项目记录（stack 不在：不读数据版本）。"""
+    _production_backend(monkeypatch)
+    rig = DeployRig(release=VERSION, entry_point=FRONT_NAME, cdk=Cdk(0))
+    with mock_aws():
+        requests = aws_requests(monkeypatch)
+        got = rig.run(capsys, ["deploy", "--diff", "--vpc", "default", "--region", "us-east-1", "--prefix", "prod-"])
+        seen = list(requests)
+    assert got == Exit(0, "", (
+        "提示：后端没有 Device Farm 项目记录（SSM 参数 /prod-backend/device-farm-project），用于计算变更集的模板按未启用设备支持生成、"
+        "不含设备支持相关的授权与项目 ARN 参数；用有 Device Farm 权限的凭证执行 `gherkai deploy` 时会先按名称 prod-devices 找回或建立"
+        "项目，实际变更会比这里多出这两部分。\n"))
+    assert rig.cdk.calls == [CdkCall(
+        [cdk_executable(), "diff", "--app", APP, "--output", f"{WORK_DIR}/cdk.out", "-c", "prefix=prod-", "-c", f"version={VERSION}",
+         "-c", "use_default_vpc=true", "-c", "device_farm_project=pending"],
+        {"AWS_REGION": "us-east-1", "AWS_DEFAULT_REGION": "us-east-1", "GHERKAI_LAMBDA_ASSET_DIR": WORK_DIR})]
+    assert seen == [AwsRequest("cloudformation", "DescribeStacks", {"StackName": "BackendStack-prod"}),
+                    AwsRequest("ssm", "GetParameter", {"Name": "/prod-backend/device-farm-project"})]
+    assert (rig.engines_built, rig.aws_built, rig.device_farm.calls) == ([], [], [])
 
 
 def test_cdk_runs_in_the_work_dir_which_holds_the_generated_cdk_json(cdk):
-    Provider().diff(_parse("--vpc", "new", "--region", "us-east-1"))
+    _run("deploy", "--diff", "--vpc", "new", "--region", "us-east-1")
     cwd = Path(cdk.calls[0]["cwd"])
     # cdk 在工作目录里运行（生成的 cdk.json 在那儿，特性开关才生效）
     assert cwd.name.startswith("gherkai-deploy-")
@@ -1228,13 +1291,13 @@ def test_cdk_runs_in_the_work_dir_which_holds_the_generated_cdk_json(cdk):
 
 
 def test_asset_dir_env_points_into_the_work_dir(cdk):
-    Provider().diff(_parse("--vpc", "new", "--region", "us-east-1"))
+    _run("deploy", "--diff", "--vpc", "new", "--region", "us-east-1")
     call = cdk.calls[0]
     assert call["env"][names.LAMBDA_ASSET_DIR_ENV] == call["cwd"]
 
 
 def test_region_goes_through_env_and_profile_through_cdk_flag(cdk):
-    Provider().diff(_parse("--vpc", "new", "--region", "eu-west-1", "--profile", "acme"))
+    _run("deploy", "--diff", "--vpc", "new", "--region", "eu-west-1", "--profile", "acme")
     call = cdk.calls[0]
     assert call["env"]["AWS_REGION"] == "eu-west-1"       # cdk 无 --region，只能经 env
     assert call["env"]["AWS_DEFAULT_REGION"] == "eu-west-1"
@@ -1244,7 +1307,7 @@ def test_region_goes_through_env_and_profile_through_cdk_flag(cdk):
 
 def test_deploy_passes_require_approval_through(cdk, monkeypatch):
     _stub_backend(monkeypatch, stack_exists=False, stored=None)
-    Provider().deploy(_parse("--vpc", "new", "--region", "us-east-1", "--require-approval", "never"))
+    _run("deploy", "--vpc", "new", "--region", "us-east-1", "--require-approval", "never")
     argv = _argv(cdk)
     assert argv[1] == "deploy"
     assert argv[argv.index("--require-approval") + 1] == "never"
@@ -1252,14 +1315,14 @@ def test_deploy_passes_require_approval_through(cdk, monkeypatch):
 
 def test_deploy_without_require_approval_leaves_it_to_cdk(cdk, monkeypatch):
     _stub_backend(monkeypatch, stack_exists=False, stored=None)
-    Provider().deploy(_parse("--vpc", "new", "--region", "us-east-1"))
+    _run("deploy", "--vpc", "new", "--region", "us-east-1")
     assert "--require-approval" not in _argv(cdk)
 
 
 def test_deploy_blocked_by_vpc_guard_never_invokes_cdk(cdk, df, monkeypatch, capsys):
     """被 VPC 取值三态拦下 → 不调 cdk，也不碰 Device Farm：找回或建立排在三态之后，被拦的部署不该先在账户里建出项目。"""
     _stub_backend(monkeypatch, stack_exists=True, stored="vpc-0abc")
-    rc = Provider().deploy(_parse("--vpc", "default", "--region", "us-east-1"))
+    rc = _run("deploy", "--vpc", "default", "--region", "us-east-1")
     assert rc == EXIT_PRECONDITION
     assert cdk.calls == [], "被三态拦下时绝不能已经调过 cdk"
     assert df.reads == [] and df.resolves == []
@@ -1268,21 +1331,42 @@ def test_deploy_blocked_by_vpc_guard_never_invokes_cdk(cdk, df, monkeypatch, cap
 def test_deploy_runs_the_worker_image_steps_after_a_successful_cdk(cdk, monkeypatch):
     """cdk 成功 → 接着执行 worker 镜像第 2/3/4 步（第 1 步随 cdk 事务，ADR 0038）。"""
     _stub_backend(monkeypatch, stack_exists=False, stored=None)
-    assert Provider().deploy(_parse("--vpc", "default", "--region", "us-east-1")) == 0
+    assert _run("deploy", "--vpc", "default", "--region", "us-east-1") == 0
     assert len(cdk.worker_steps) == 1
 
 
-def test_deploy_skips_the_worker_image_steps_when_cdk_fails(cdk, monkeypatch, capsys):
-    """cdk 失败 → 不碰镜像（stack 没生效，推上去的 revision 会指着不存在的模板）。退出码透传 cdk 自己的。提示里 bootstrap 的命令带
-    这次部署的定位的一段（ADR 0041 决策六「照抄的部署命令」一条）：profile 取自选项时一并带上。"""
-    cdk.returncode = 7
-    _stub_backend(monkeypatch, stack_exists=False, stored=None)
-    rc = Provider().deploy(_parse("--vpc", "default", "--region", "eu-west-1", "--prefix", "vfy-", "--profile", "ops"))
-    assert cdk.worker_steps == []
-    assert (rc, *capsys.readouterr()) == (7, "", (
+def test_deploy_ends_with_the_cdk_exit_code_and_skips_the_worker_image_steps_when_cdk_fails(monkeypatch, capsys, tmp_path):
+    """示范：从命令行入口执行 `gherkai deploy --vpc default --region eu-west-1 --prefix vfy- --profile ops`，stack 还不在（第一次部署），
+    cdk 以 7 结束。cdk 之前读 stack 与项目记录、探活一次容器引擎（纯发行版本、第一次部署：可用，不输出）、建立 Device Farm 项目；cdk
+    失败即不碰镜像（stack 没生效，推上去的 revision 会指着不存在的模板），退出码透传 cdk 自己的。提示里 bootstrap 的命令带这次部署的
+    定位的一段与前端交来的 entry point 名（ADR 0041 决策六「照抄的部署命令」一条）：profile 取自选项时一并带上，cdk 也带同一个
+    profile。出口整份比对：退出码 7、标准输出为空、标准错误是建立项目与 cdk 失败的两句；cdk 与容器引擎的整份调用，整份请求序列；cdk 之后
+    的镜像步骤没有建任何 AWS 句柄。"""
+    _production_backend(monkeypatch)
+    config = tmp_path / "aws-config"
+    config.write_text("[profile ops]\naws_access_key_id = t\naws_secret_access_key = t\n", encoding="utf-8")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-credentials"))
+    engine = _FakeEngine()
+    farm = DeviceFarm(resolution=devicefarm.ProjectResolution(arn=CREATED_ARN, source="created"))
+    rig = DeployRig(release=VERSION, entry_point=FRONT_NAME, container=engine, cdk=Cdk(7), device_farm=farm)
+    with mock_aws():
+        requests = aws_requests(monkeypatch)
+        got = rig.run(capsys, ["deploy", "--vpc", "default", "--region", "eu-west-1", "--prefix", "vfy-", "--profile", "ops"])
+        seen = list(requests)
+    assert got == Exit(7, "", (
         f"已在 Device Farm（us-west-2）建立项目 vfy-devices：{CREATED_ARN}\n"
         "提示：cdk deploy 失败原因见上方 cdk 输出。首次在某账户/region 部署最常见的一种是环境未 bootstrap——若报错提到 bootstrap，先运行 "
         "`gherkai deploy --provider aws-front --prefix vfy- --region eu-west-1 --profile ops --bootstrap`。\n"))
+    assert rig.cdk.calls == [CdkCall(
+        [cdk_executable(), "deploy", "--app", APP, "--output", f"{WORK_DIR}/cdk.out", "-c", "prefix=vfy-", "-c", f"version={VERSION}",
+         "-c", "use_default_vpc=true", "-c", f"device_farm_project={CREATED_ARN}", "--profile", "ops"],
+        {"AWS_REGION": "eu-west-1", "AWS_DEFAULT_REGION": "eu-west-1", "GHERKAI_LAMBDA_ASSET_DIR": WORK_DIR})]
+    assert (engine.calls, rig.engines_built) == ([("probe",)], ["docker"])
+    assert farm.calls == [("resolve_or_create_project", "vfy-", "ops", None)]
+    assert seen == [AwsRequest("cloudformation", "DescribeStacks", {"StackName": "BackendStack-vfy"}),
+                    AwsRequest("ssm", "GetParameter", {"Name": "/vfy-backend/device-farm-project"})]
+    assert rig.aws_built == []
 
 
 def test_deploy_rejects_an_unimplemented_container_engine_before_touching_the_account(monkeypatch, capsys):
@@ -1297,25 +1381,36 @@ def test_deploy_rejects_an_unimplemented_container_engine_before_touching_the_ac
     monkeypatch.setattr(provider_cli, "cdk_command", lambda: ["cdk-stub"])
     monkeypatch.setattr(provider_cli.subprocess, "run", rec)
     monkeypatch.setenv("GHERKAI_CONTAINER_ENGINE", "podman")
-    assert Provider().deploy(_parse("--vpc", "default", "--region", "us-east-1")) == EXIT_PRECONDITION
+    assert _run("deploy", "--vpc", "default", "--region", "us-east-1") == EXIT_PRECONDITION
     assert rec.calls == []
     assert "podman" in capsys.readouterr().err
 
 
-def test_destroy_invokes_cdk_destroy_with_same_context(cdk):
-    Provider().destroy(_parse("--vpc", "default", "--region", "us-east-1"))
-    argv = _argv(cdk)
-    assert argv[1] == "destroy"
-    assert "use_default_vpc=true" in {argv[i + 1] for i, a in enumerate(argv) if a == "-c"}
+def test_destroy_hands_cdk_destroy_the_same_context(monkeypatch, capsys):
+    """示范：从命令行入口执行 `gherkai destroy --vpc default --region us-east-1`（前缀取缺省的 gherkai-），后端没有 Device Farm 项目记录。
+    destroy 不读 stack、不做 VPC 取值比对与数据版本检查，只读项目记录、不核对它，交给 cdk destroy 的 context 与 deploy 同一套（`--vpc
+    default` 摊成 use_default_vpc，没有项目记录即「待建立」占位）；没有给 `--yes` 即不带 `--force`。出口整份比对：退出码是 cdk 的 0、两条流
+    都为空；cdk 的整份调用；整份请求序列只有读项目记录；容器引擎、Device Farm 与 cdk 之后的镜像步骤都没有碰。"""
+    _production_backend(monkeypatch)
+    rig = DeployRig(release=VERSION, entry_point=FRONT_NAME, cdk=Cdk(0))
+    with mock_aws():
+        requests = aws_requests(monkeypatch)
+        got = rig.run(capsys, ["destroy", "--vpc", "default", "--region", "us-east-1"])
+        seen = list(requests)
+    assert got == Exit(0, "", "")
+    assert rig.cdk.calls == [CdkCall(
+        [cdk_executable(), "destroy", "--app", APP, "--output", f"{WORK_DIR}/cdk.out", "-c", "prefix=gherkai-",
+         "-c", f"version={VERSION}", "-c", "use_default_vpc=true", "-c", "device_farm_project=pending"],
+        {"AWS_REGION": "us-east-1", "AWS_DEFAULT_REGION": "us-east-1", "GHERKAI_LAMBDA_ASSET_DIR": WORK_DIR})]
+    assert seen == [AwsRequest("ssm", "GetParameter", {"Name": "/gherkai-backend/device-farm-project"})]
+    assert (rig.engines_built, rig.aws_built, rig.device_farm.calls) == ([], [], [])
 
 
 def test_synth_only_pins_a_relative_dir_to_the_callers_cwd(cdk, tmp_path, monkeypatch):
     """用户给**相对** DIR：必须钉成绝对路径再交 cdk——cdk 子进程 cwd 是随后被删的临时工作目录，相对路径
     原样传会让导出物落进那里、随之消失而命令以退出码 0 结束（实际运行中遇到过的假成功；早先的测试用绝对 tmp_path、照不出来）。"""
     monkeypatch.chdir(tmp_path)
-    args = _parse("--vpc", "new", "--region", "us-east-1")
-    args.synth_only = "exported"  # CLI 前端的 --synth-only DIR（接缝契约），相对用户 cwd
-    Provider().synth_only(args)
+    _run("deploy", "--synth-only", "exported", "--vpc", "new", "--region", "us-east-1")  # DIR 相对用户 cwd
     argv = _argv(cdk)
     assert argv[1] == "synth"
     out = Path(argv[argv.index("--output") + 1])
@@ -1334,13 +1429,13 @@ def test_cdk_returncode_is_passed_through(monkeypatch):
     monkeypatch.setattr(provider_cli, "cdk_command", lambda: ["cdk-stub"])
     monkeypatch.setattr(provider_cli.subprocess, "run", rec)
     # cdk 自己的失败码原样透传（别压成自己的 1/2——排障要能分辨是谁失败）
-    assert Provider().diff(_parse("--vpc", "new", "--region", "us-east-1")) == 7
+    assert _run("deploy", "--diff", "--vpc", "new", "--region", "us-east-1") == 7
 
 
 # ---------------------------------------------------------------- Device Farm 项目：deploy 找回或建立（ADR 0051 决策 10）
 
 def _deploy(*extra: str) -> int:
-    return Provider().deploy(_parse("--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-", *extra))
+    return _run("deploy", "--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-", *extra)
 
 
 def test_deploy_resolves_the_project_after_the_vpc_guard_and_before_cdk(cdk, df, monkeypatch):
@@ -1354,11 +1449,11 @@ def test_deploy_resolves_the_project_after_the_vpc_guard_and_before_cdk(cdk, df,
     monkeypatch.setattr(Provider, "_guard_vpc_spec",
                         staticmethod(lambda a, t, **kw: (events.append("vpc"), guard(a, t, **kw))[1]))
 
-    def _run(argv, **kw):
+    def _cdk_run(argv, **kw):
         events.append("cdk")
         return cdk(argv, **kw)
 
-    monkeypatch.setattr(provider_cli.subprocess, "run", _run)
+    monkeypatch.setattr(provider_cli.subprocess, "run", _cdk_run)
     assert _deploy("--profile", "acme") == 0
     assert events == ["vpc", "devicefarm", "cdk"]
     assert df.reads == ["vfy-"]
@@ -1569,7 +1664,7 @@ def test_malformed_project_record_command_carries_the_profile_the_command_resolv
         monkeypatch.setenv(name, value)
     _stub_backend(monkeypatch, stack_exists=True, stored="default")
     df.stored = "not-an-arn"
-    rc = Provider().diff(_parse("--vpc", "new", "--region", "us-east-1", "--prefix", "vfy-", *options))
+    rc = _run("deploy", "--diff", "--vpc", "new", "--region", "us-east-1", "--prefix", "vfy-", *options)
     assert (rc, *capsys.readouterr()) == (EXIT_PRECONDITION, "", (
         "后端记录的 Device Farm 项目 ARN 不合法（SSM 参数 /vfy-backend/device-farm-project）：Device Farm 项目 ARN 形态不对："
         "须形如 arn:aws:devicefarm:us-west-2:<12 位账号>:project:<项目 id>，现在是 'not-an-arn'\n"
@@ -1582,7 +1677,15 @@ def test_malformed_project_record_command_carries_the_profile_the_command_resolv
 # ---------------------------------------------------------------- Device Farm 项目：diff / --synth-only / destroy 只读
 
 def _verb_call(verb: str, *argv: str):
-    """按动作取 Provider 方法与 args（destroy 走真 destroy parser；synth 给导出目录）。"""
+    """按动作取从命令行入口执行它的函数与命令行（`method, args = _verb_call(...)` 之后 `method(args)`）：diff 是 `deploy --diff`，
+    destroy 是 `gherkai destroy`，synth 是 `deploy --synth-only exported`（导出目录相对当前目录）。"""
+    command = {"diff": ["deploy", "--diff"], "destroy": ["destroy"], "synth": ["deploy", "--synth-only", "exported"]}[verb]
+    return (lambda argv: _run(*argv)), [*command, *argv]
+
+
+def _provider_call(verb: str, *argv: str):
+    """按动作取 Provider 方法与 args（destroy 走真 destroy parser；synth 给导出目录）：只给命令行入口给不出的输入用（别的前端交来的
+    args 少了某一项）。"""
     if verb == "destroy":
         return Provider().destroy, _parse_destroy(*argv)
     args = _parse(*argv)
@@ -1693,7 +1796,7 @@ def test_diff_shows_pending_and_warns_when_the_recorded_project_is_gone(cdk, df,
     它一次都没被调用（Device Farm 客户端的构造点也已换成直接失败）。"""
     df.stored = STORED_ARN
     df.project_exists = False
-    assert Provider().diff(_parse("--vpc", "new", "--region", "us-east-1", "--prefix", "vfy-")) == 0
+    assert _run("deploy", "--diff", "--vpc", "new", "--region", "us-east-1", "--prefix", "vfy-") == 0
     assert _context_pairs(_argv(cdk))["device_farm_project"] == PENDING
     err = capsys.readouterr().err
     assert "警告" in err and STORED_ARN in err and "已不存在" in err
@@ -1719,7 +1822,7 @@ def test_diff_without_get_project_permission_keeps_the_record_and_warns(cdk, df,
     devicefarm:GetProject 权限，不以退出码 2 结束（允许无权限部署方降级部署，就不能让他不能预览变更集）。仍不找回、不建立。"""
     df.stored = STORED_ARN
     df.verify_error = devicefarm.DeviceFarmAccessDenied("GetProject", "AccessDeniedException")
-    assert Provider().diff(_parse("--vpc", "new", "--region", "us-east-1", "--prefix", "vfy-")) == 0
+    assert _run("deploy", "--diff", "--vpc", "new", "--region", "us-east-1", "--prefix", "vfy-") == 0
     assert _context_pairs(_argv(cdk))["device_farm_project"] == STORED_ARN
     err = capsys.readouterr().err
     assert "警告" in err and STORED_ARN in err and "devicefarm:GetProject" in err and "Traceback" not in err
@@ -1736,7 +1839,7 @@ def test_diff_exits_2_when_verifying_the_recorded_project_fails_otherwise(cdk, d
     不把它说成缺权限。不回落占位，也不沿用未核对的记录：两者都可能与下一次部署不一致。"""
     df.stored = STORED_ARN
     df.verify_error = error
-    assert Provider().diff(_parse("--vpc", "new", "--region", "us-east-1", "--prefix", "vfy-")) == EXIT_PRECONDITION
+    assert _run("deploy", "--diff", "--vpc", "new", "--region", "us-east-1", "--prefix", "vfy-") == EXIT_PRECONDITION
     err = capsys.readouterr().err
     assert names.ssm_device_farm_project_path("vfy-") in err and STORED_ARN in err and str(error) in err
     assert "权限" not in err and "Traceback" not in err
@@ -1813,7 +1916,7 @@ def test_missing_node_reports_cleanly_and_skips_cdk(monkeypatch, capsys):
     ran = _Recorder()
     monkeypatch.setattr(provider_cli.subprocess, "run", ran)
     _stub_backend(monkeypatch, stack_exists=False, stored=None)
-    rc = Provider().deploy(_parse("--vpc", "new", "--region", "us-east-1"))
+    rc = _run("deploy", "--vpc", "new", "--region", "us-east-1")
     assert rc == EXIT_PRECONDITION
     err = capsys.readouterr().err
     assert "node" in err and "22" in err  # 点名 Node 与下限，不是一段 jsii 堆栈
@@ -1843,7 +1946,7 @@ def test_missing_cdk_stops_deploy_before_any_aws_read(df, monkeypatch, capsys):
     monkeypatch.setattr(provider_cli, "_make_hint_clients", _no_aws)  # 建句柄的入口有四个，漏一个就留洞
     monkeypatch.setattr(provider_cli, "_make_ddb_client", _no_aws)
 
-    rc = Provider().deploy(_parse("--vpc", "default", "--region", "us-east-1"))
+    rc = _run("deploy", "--vpc", "default", "--region", "us-east-1")
     assert rc == EXIT_PRECONDITION
     err = capsys.readouterr().err
     assert "找不到 cdk" in err and "bootstrap" not in err
@@ -1875,7 +1978,7 @@ def test_missing_node_stops_read_only_verbs_before_the_vpc_hint_reads_aws(df, ve
     monkeypatch.setattr(provider_cli, "_make_ddb_client", _no_aws)
 
     method, args = _verb_call(verb, "--region", "us-east-1")
-    assert args.vpc is None
+    assert "--vpc" not in args
     assert method(args) == EXIT_PRECONDITION
     err = capsys.readouterr().err
     assert "找不到 node" in err and "缺 --vpc" not in err
@@ -1991,10 +2094,10 @@ def test_context_cache_is_saved_after_the_run_and_seeded_into_the_next_fresh_wor
     rec = _CdkWritingContext()
     monkeypatch.setattr(provider_cli.subprocess, "run", rec)
     assert not cache.exists()
-    assert Provider().diff(_parse("--vpc", "default", "--region", "us-east-1")) == 0
+    assert _run("deploy", "--diff", "--vpc", "default", "--region", "us-east-1") == 0
     assert rec.seeded_with == [None]                      # 首次：无缓存可放
     assert cache.exists() and "vpc-cached" in cache.read_text()  # 运行结束存回
-    assert Provider().diff(_parse("--vpc", "default", "--region", "us-east-1")) == 0
+    assert _run("deploy", "--diff", "--vpc", "default", "--region", "us-east-1") == 0
     assert rec.seeded_with[1] == rec.content              # 第二次：全新工作目录里已被放进缓存
 
 
@@ -2003,7 +2106,7 @@ def test_context_cache_survives_a_failed_cdk_run(monkeypatch, tmp_path):
     cache = _cache_env(monkeypatch, tmp_path)
     rec = _CdkWritingContext(); rec.returncode = 1
     monkeypatch.setattr(provider_cli.subprocess, "run", rec)
-    assert Provider().diff(_parse("--vpc", "default", "--region", "us-east-1")) == 1
+    assert _run("deploy", "--diff", "--vpc", "default", "--region", "us-east-1") == 1
     assert cache.exists()
 
 
@@ -2013,7 +2116,7 @@ def test_refresh_context_discards_the_cache_before_running(monkeypatch, tmp_path
     cache.write_text("stale")
     rec = _CdkWritingContext()
     monkeypatch.setattr(provider_cli.subprocess, "run", rec)
-    assert Provider().diff(_parse("--vpc", "default", "--region", "us-east-1", "--refresh-context")) == 0
+    assert _run("deploy", "--diff", "--vpc", "default", "--region", "us-east-1", "--refresh-context") == 0
     assert rec.seeded_with == [None]                      # 旧缓存没被放进工作目录
     assert cache.read_text() == rec.content               # 新查到的存回
     assert "丢弃" in capsys.readouterr().err
@@ -2040,10 +2143,10 @@ def _parse_destroy(*argv: str) -> argparse.Namespace:
 
 def test_destroy_yes_passes_force_to_cdk_and_is_off_by_default(cdk):
     """cdk destroy 在非 TTY 下拒绝无确认的销毁（实际运行撞到）；`--yes` 等同于 `--force`，不给则让 cdk 自己问。"""
-    Provider().destroy(_parse_destroy("--vpc", "default", "--region", "us-east-1"))
+    _run("destroy", "--vpc", "default", "--region", "us-east-1")
     assert "--force" not in _argv(cdk)
     cdk.calls.clear()
-    Provider().destroy(_parse_destroy("--vpc", "default", "--region", "us-east-1", "--yes"))
+    _run("destroy", "--vpc", "default", "--region", "us-east-1", "--yes")
     argv = _argv(cdk)
     assert argv[1] == "destroy" and "--force" in argv
 
@@ -2094,9 +2197,7 @@ def test_non_pure_release_versions_never_touch_the_container_engine_before_cdk(c
         _stub_backend(monkeypatch, stack_exists=True, stored="default", data_versions=data_versions, stamp="1.5.2",
                       ddb=_Ddb(table=_index("ACTIVE"), pages=[0]))
     cdk.engine.probe_error = _ENGINE_ABSENT
-    args = _parse("--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-")
-    args.version = version
-    assert Provider().deploy(args) == 0
+    assert _run("deploy", "--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-", release=version) == 0
     err = capsys.readouterr().err
     assert _ENGINE_ABSENT not in err and "核对基础镜像" not in err
     assert cdk.engine.calls == []
@@ -2170,11 +2271,11 @@ def _deploy_with(monkeypatch, cdk, df, *extra, data_versions=_dv_json(**{_RF: _b
     calls = _stub_backend(monkeypatch, stack_exists=True, stored="default", data_versions=data_versions, stamp=stamp, ddb=ddb)
     df.events = calls
 
-    def _run(argv, **kw):
+    def _cdk_run(argv, **kw):
         calls.append(("cdk",))
         return cdk(argv, **kw)
 
-    monkeypatch.setattr(provider_cli.subprocess, "run", _run)
+    monkeypatch.setattr(provider_cli.subprocess, "run", _cdk_run)
     return _deploy(*extra), calls
 
 
@@ -2190,21 +2291,10 @@ def test_first_deploy_and_its_diff_read_no_data_versions_and_print_nothing_about
     calls = _stub_backend(monkeypatch, stack_exists=False, stored=None)
     assert _deploy() == 0
     assert calls == [("describe_stacks", _STACK)]
-    assert Provider().diff(_parse("--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-")) == 0
+    assert _run("deploy", "--diff", "--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-") == 0
     assert calls == [("describe_stacks", _STACK)] * 2
     assert "数据版本" not in capsys.readouterr().err
     assert [c["argv"][1] for c in cdk.calls] == ["deploy", "diff"]
-
-
-def test_matching_data_versions_deploy_quietly_without_reading_the_stamp_or_counting(cdk, df, monkeypatch, capsys):
-    """三个号都与本次相同：照常部署、不输出；不另读版本戳、不数 run（数未结束的 run 的句柄一建即失败）。stack 只读一次，VPC 取值
-    三态与数据版本检查共用它。"""
-    rc, calls = _deploy_with(monkeypatch, cdk, df, data_versions=_dv_json())
-    assert rc == 0
-    assert calls == [("describe_stacks", _STACK), ("get_parameter", names.VPC_KEY),
-                     ("get_parameter", names.DATA_VERSIONS_KEY), "devicefarm", ("cdk",)]
-    assert "数据版本" not in capsys.readouterr().err
-    assert len(cdk.worker_steps) == 1
 
 
 def test_the_check_runs_after_the_vpc_guard_and_before_the_project_and_cdk(cdk, df, monkeypatch):
@@ -2233,7 +2323,7 @@ def test_reading_the_stack_fails_exits_2_before_any_other_read(cdk, df, monkeypa
         raise _ClientError("AccessDenied", "User is not authorized")
 
     monkeypatch.setattr(provider_cli, "_make_cfn_client", denied)
-    for run in (_deploy, lambda: Provider().diff(_parse("--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-"))):
+    for run in (_deploy, lambda: _run("deploy", "--diff", "--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-")):
         assert run() == EXIT_PRECONDITION
         err = capsys.readouterr().err
         assert f"读不到后端 stack {_STACK}" in err and "User is not authorized" in err
@@ -2327,8 +2417,8 @@ def test_the_check_opens_every_client_in_the_region_and_profile_of_the_resolved_
     opened: list = []
     _stub_backend(monkeypatch, stack_exists=True, stored="default", data_versions=_dv_json(**{_RF: _bumped(_RF)}),
                   stamp="1.5.2", ddb=_Ddb(table=_index("ACTIVE"), pages=[0]), opened=opened)
-    args = _parse("--vpc", "default", "--region", "eu-west-1", "--profile", "acme", "--prefix", "vfy-")
-    assert (Provider().deploy if verb == "deploy" else Provider().diff)(args) == 0
+    assert _run("deploy", *(["--diff"] if verb == "diff" else []),
+                "--vpc", "default", "--region", "eu-west-1", "--profile", "acme", "--prefix", "vfy-") == 0
     assert {service for service, _ in opened} == {"cloudformation", "ssm", "dynamodb"}
     assert all(kw == {"region": "eu-west-1", "profile": "acme"} for _, kw in opened), opened
 
@@ -2454,9 +2544,7 @@ def test_the_header_states_both_release_versions_and_the_conclusion_does_not_fol
     （这里读到 0 个，照常部署）。"""
     calls = _stub_backend(monkeypatch, stack_exists=True, stored="default", data_versions=_dv_json(**{_WP: _bumped(_WP)}),
                           stamp=stamp, ddb=_Ddb(table=_index("ACTIVE"), pages=[0]))
-    args = _parse("--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-")
-    args.version = version
-    assert Provider().deploy(args) == 0
+    assert _run("deploy", "--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-", release=version) == 0
     header = capsys.readouterr().err.splitlines()[0]
     assert header.startswith(f"后端记下的数据版本与本次的不同（{clause}") and header.endswith(f"，本次是 {shown}）：")
     assert calls.count(("get_parameter", names.BACKEND_VERSION_KEY)) == 1
@@ -2469,12 +2557,12 @@ def _diff_with(monkeypatch, cdk, df, *, data_versions=_dv_json(**{_RF: _bumped(_
     monkeypatch.setattr(devicefarm, "read_project_arn", lambda ssm, prefix: (calls.append("project"), read(ssm, prefix))[1])
     cdk.returncode = returncode
 
-    def _run(argv, **kw):
+    def _cdk_run(argv, **kw):
         calls.append(("cdk",))
         return cdk(argv, **kw)
 
-    monkeypatch.setattr(provider_cli.subprocess, "run", _run)
-    return Provider().diff(_parse("--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-")), calls
+    monkeypatch.setattr(provider_cli.subprocess, "run", _cdk_run)
+    return _run("deploy", "--diff", "--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-"), calls
 
 
 @pytest.mark.parametrize("ddb, data_versions, last", [
@@ -2613,7 +2701,7 @@ def _deploy_over(monkeypatch, cdk, df, *extra, data_versions=_WP_BUMPED) -> tupl
         calls.append("devicefarm")
         return resolve(*a, **kw)
 
-    def _run(argv, **kw):
+    def _cdk_run(argv, **kw):
         seen["cdk"] = list(calls)
         calls.append(("cdk",))
         return cdk(argv, **kw)
@@ -2622,7 +2710,7 @@ def _deploy_over(monkeypatch, cdk, df, *extra, data_versions=_WP_BUMPED) -> tupl
         pytest.fail("cdk 之前不该建 ECS、ECR 客户端")
 
     monkeypatch.setattr(devicefarm, "resolve_or_create_project", _resolve)
-    monkeypatch.setattr(provider_cli.subprocess, "run", _run)
+    monkeypatch.setattr(provider_cli.subprocess, "run", _cdk_run)
     monkeypatch.setattr(workers, "make_aws", _no_aws)
     return _deploy(*extra), calls, seen
 
@@ -2830,10 +2918,7 @@ def test_diff_synth_only_and_destroy_never_check_the_base_image_precondition(cdk
     cdk.engine.probe_error = _ENGINE_ABSENT
     _stub_backend(monkeypatch, stack_exists=True, stored="default", data_versions=_WP_BUMPED, stamp="1.5.2",
                   ddb=_Ddb(table=_index("ACTIVE"), pages=[0]))
-    if verb == "diff":
-        method, args = Provider().diff, _parse("--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-")
-    else:
-        method, args = _verb_call(verb, "--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-")
+    method, args = _verb_call(verb, "--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-")
     assert method(args) == 0
     err = capsys.readouterr().err
     assert cdk.engine.calls == [] and _ENGINE_ABSENT not in err and "基础镜像" not in err

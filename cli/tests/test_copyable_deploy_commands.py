@@ -20,10 +20,11 @@ import json
 import platform
 import re
 import shlex
+import sys
+from pathlib import Path
 
 import boto3
 import pytest
-from botocore.exceptions import ClientError
 from moto import mock_aws
 
 from gherkai_cli import __main__ as m
@@ -36,6 +37,10 @@ from gherkai_runtime import data_versions as dv
 
 from _doctor_rows import doc as _doc
 from _exits import Exit, Raised, cli_exit, outcome
+
+# 部署命令从命令行入口进入的装置在部署包的测试目录里（同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy_aws" / "tests"))
+from _deploy_exits import Cdk, DeployRig, DeviceFarm  # noqa: E402
 
 OTHER_PREFIX, OTHER_REGION = "other-", "us-east-1"   # 环境变量所指的另一套后端
 IMAGE = "acme:img"
@@ -87,13 +92,14 @@ _STACK = {"stage-": "BackendStack-stage", "my stage-": "BackendStack-my stage", 
 
 @pytest.fixture(autouse=True)
 def _other_backend_in_env(monkeypatch, tmp_path):
-    """环境变量指向另一套后端；AWS 配置文件是一份临时文件，只含用例用到的几个 profile（`envprof`、`team dev` 与 `-ops`），各自
-    写着另一套后端的 region 并带访问密钥：按这些 profile 建的 boto3 客户端在 moto 里也能签名，照抄的命令少带 region 时解析出的是另一套
-    后端的 region。命令行工具的发行版本固定为纯发行版本 RELEASE（个别用例改成开发版本）。"""
+    """环境变量指向另一套后端；AWS 配置文件是一份临时文件，只含用例用到的几个 profile（`envprof`、`team dev`、`-ops`、`ops` 与
+    `-odd`），各自写着另一套后端的 region 并带访问密钥：部署命令按这些 profile 建的 boto3 客户端在 moto 里也能签名，照抄的命令少带
+    region 时解析出的是另一套后端的 region。运行侧命令的发行版本固定为纯发行版本 RELEASE；部署命令的发行版本由装置
+    （`DeployRig(release=...)`）给出。"""
     config = tmp_path / "aws-config"
     # 名字里带空格的 profile 在配置文件里要加引号（botocore 按 shell 的分词读节名）
     config.write_text("".join(f"[profile {name}]\nregion = {OTHER_REGION}\naws_access_key_id = t\naws_secret_access_key = t\n"
-                              for name in ("envprof", '"team dev"', "-ops")), encoding="utf-8")
+                              for name in ("envprof", '"team dev"', "-ops", "ops", "-odd")), encoding="utf-8")
     for var, value in (("AWS_ACCESS_KEY_ID", "t"), ("AWS_SECRET_ACCESS_KEY", "t"), ("AWS_RESOURCE_PREFIX", OTHER_PREFIX),
                        ("AWS_REGION", OTHER_REGION), ("AWS_DEFAULT_REGION", OTHER_REGION), ("AWS_CONFIG_FILE", str(config)),
                        ("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "aws-credentials-absent"))):
@@ -213,18 +219,15 @@ class _Engine:
         pytest.fail(f"这条用例不该拉取镜像：{ref}")
 
 
-def _moto_backend(monkeypatch, where: tuple, *, engine: _Engine) -> tuple[workers.Aws, list]:
-    """在 moto 里摆出 `where` 那一套后端的 AWS 一侧（在 mock_aws 之内调用）：数据版本参数记着与本方相同的值，其余由用例另摆。部署
-    命令建 AWS 客户端（`workers.make_aws`）拿到的是这里的客户端，所要的 region 与 profile 依次记进返回的列表；容器引擎是 `engine`。
-    客户端在设产生说明的命令的环境变量之前建好，不随那些环境变量去读本机的 AWS 配置。"""
+def _seed(where: tuple) -> workers.Aws:
+    """在 moto 里摆出 `where` 那一套后端的 AWS 一侧（在 mock_aws 之内调用）：数据版本参数记着与本方相同的值，其余由用例另摆；返回这一
+    region 的客户端，用例用它另摆记录。客户端在设产生说明的命令的环境变量之前建好，不随那些环境变量去读本机的 AWS 配置；部署命令自己
+    建的客户端照常经它的解析链，`DeployRig.aws_built` 记下它要的 region 与 profile。"""
     prefix, region, _profile = where
     clients = {svc: boto3.client(svc, region_name=region) for svc in ("ssm", "ecs", "ecr", "dynamodb")}
     aws = workers.Aws(ssm=clients["ssm"], ecs=clients["ecs"], ecr=clients["ecr"], ddb=clients["dynamodb"])
     aws.ssm.put_parameter(Name=f"/{prefix}backend/data-versions", Value=json.dumps(dv.local_data_versions()), Type="String")
-    asked: list = []
-    monkeypatch.setattr(workers, "make_aws", lambda *, region, profile: (asked.append((region, profile)), aws)[1])
-    monkeypatch.setattr(Provider, "_container_engine", staticmethod(lambda args: engine))
-    return aws, asked
+    return aws
 
 
 def _template(aws: workers.Aws, prefix: str, engine: str, *, container: str) -> str:
@@ -247,12 +250,13 @@ def test_set_default_warning_gives_a_push_command_for_the_other_engine_on_the_sa
     另一个引擎上的同名 variant、不再设默认指针，带 `--provider aws` 与这条 push-worker 解析出的前缀、region 与 profile（命令里没有给
     `--provider`）。variant 取 smoke，与 `_fill` 给占位 `<名>` 填的值不同：命令里的变体若是占位，解析出的就不是 smoke。整份输出逐字比。"""
     prefix, region, _profile = where
+    rig = DeployRig(release=RELEASE, container=_Engine())
     with mock_aws():
-        aws, asked = _moto_backend(monkeypatch, where, engine=_Engine())
+        aws = _seed(where)
         aws.ecr.create_repository(repositoryName=f"{prefix}novaact-worker")
         _template(aws, prefix, "novaact", container="novaact-worker")
         _set_env(monkeypatch, env)
-        got = cli_exit(capsys, shlex.split(f"deploy push-worker {IMAGE} --engine novaact --variant smoke --set-default {locator}"))
+        got = rig.run(capsys, shlex.split(f"deploy push-worker {IMAGE} --engine novaact --variant smoke --set-default {locator}"))
     command = f"gherkai deploy --provider aws push-worker {shown} <镜像> --engine midscene --variant smoke"
     assert got == Exit(0, (
         "默认指针已设为 smoke（提交时不给 --worker-variant 即用它）\n"
@@ -264,7 +268,7 @@ def test_set_default_warning_gives_a_push_command_for_the_other_engine_on_the_sa
         f"  digest    {DIGEST}\n"
         f"  revision  arn:aws:ecs:{region}:{ACCOUNT}:task-definition/{prefix}novaact-worker:2\n"
         "提交时用 --worker-variant smoke\n"), "")
-    assert asked == [where[1:]]
+    assert rig.aws_built == [where[1:]]
     _assert_push(command, where, fills=[{"<镜像>": "acme-midscene:smoke"}],
                  expect=[("acme-midscene:smoke", "midscene", "smoke", False)])
 
@@ -275,13 +279,14 @@ def test_push_into_a_template_without_the_container_gives_a_deploy_command_on_th
     """push-worker 推送之后从模板注册 revision，模板里没有本引擎的 container：以退出码 2 结束，请部署方重新运行的是真部署，带
     `--provider aws` 与这条 push-worker 解析出的前缀、region 与 profile。整份输出逐字比。"""
     prefix, _region, _profile = where
+    rig = DeployRig(release=RELEASE, container=_Engine())
     with mock_aws():
-        aws, asked = _moto_backend(monkeypatch, where, engine=_Engine())
+        aws = _seed(where)
         aws.ecr.create_repository(repositoryName=f"{prefix}novaact-worker")
         arn = _template(aws, prefix, "novaact", container="renamed")
         _set_env(monkeypatch, env)
-        got = cli_exit(capsys, shlex.split(f"deploy push-worker {IMAGE} --engine novaact --variant smoke {locator}"))
-    assert asked == [where[1:]]
+        got = rig.run(capsys, shlex.split(f"deploy push-worker {IMAGE} --engine novaact --variant smoke {locator}"))
+    assert rig.aws_built == [where[1:]]
     command = f"gherkai deploy --provider aws {shown} …"
     assert got == Exit(2, (
         f"模板 revision {arn} 里没有名为 'novaact-worker' 的 container——container 名是 RunTask 逐字匹配的硬契约。模板不该被手工改过；"
@@ -296,7 +301,9 @@ def test_delete_worker_placeholder_gives_a_list_workers_command_on_the_same_back
     逐字比。"""
     _set_env(monkeypatch, env)
     command = f"gherkai deploy --provider aws list-workers {shown}"
-    assert cli_exit(capsys, shlex.split(f"deploy delete-worker {locator}")) == Exit(2, "", (
+    with mock_aws():
+        got = DeployRig(release=RELEASE).run(capsys, shlex.split(f"deploy delete-worker {locator}"))
+    assert got == Exit(2, "", (
         "`delete-worker` 尚未提供。\n"
         "将来提供时会沿用 push-worker 的同一套清理规则（revision 退休满一段时间、且没有未结束的 run 仍在使用时才实际删除），"
         "并一并回收被删 variant 的 ECR 标签、重推时被替换下来的旧镜像层与 worker 镜像映射。\n"
@@ -313,11 +320,12 @@ def test_list_workers_without_variants_gives_deploy_and_push_commands_on_the_sam
     这个引擎的命令（变体是读者填入的值，两组不同的填值各解析一次）。命令都带 `--provider aws` 与这条 list-workers 解析出的前缀、region
     与 profile。整份输出逐字比。"""
     prefix, _region, _profile = where
+    rig = DeployRig(release=RELEASE)
     with mock_aws():
-        _aws, asked = _moto_backend(monkeypatch, where, engine=_Engine())
+        _seed(where)
         _set_env(monkeypatch, env)
-        got = cli_exit(capsys, shlex.split(f"deploy list-workers {locator}"))
-    assert asked == [where[1:]]
+        got = rig.run(capsys, shlex.split(f"deploy list-workers {locator}"))
+    assert rig.aws_built == [where[1:]]
     deploy = f"gherkai deploy --provider aws {shown} …"
     pushes = {engine: f"gherkai deploy --provider aws push-worker {shown} <镜像> --engine {engine} --variant <名>"
               for engine in ("novaact", "midscene")}
@@ -338,59 +346,24 @@ def test_list_workers_without_variants_gives_deploy_and_push_commands_on_the_sam
 
 # ---- deploy 给出的命令：从命令行入口经 Provider.deploy ----
 
-class _Stacks:
-    """CloudFormation 客户端替身：stack 在或不在（不在时是 CloudFormation 的 ValidationError 与「does not exist」）。"""
-
-    def __init__(self, exists: bool):
-        self._exists = exists
-
-    def describe_stacks(self, StackName):  # noqa: N803（boto3 参数名）
-        if self._exists:
-            return {"Stacks": [{"StackName": StackName}]}
-        raise ClientError({"Error": {"Code": "ValidationError", "Message": f"Stack with id {StackName} does not exist"}},
-                          "DescribeStacks")
-
-
-class _VpcRecord:
-    """SSM 客户端替身：后端记下的 VPC 取值（None 即参数不存在）。"""
-
-    def __init__(self, value: str | None):
-        self._value = value
-
-    def get_parameter(self, Name):  # noqa: N803
-        if self._value is None:
-            raise ClientError({"Error": {"Code": "ParameterNotFound", "Message": Name}}, "GetParameter")
-        return {"Parameter": {"Name": Name, "Value": self._value}}
-
-
-def _deploy_front(monkeypatch, *, cdk_rc=0, stack_exists=False, recorded_vpc=None, stored_project=None,
-                  project_error=None, image_steps=True, probe=None) -> None:
-    """Provider.deploy 碰到的外部边界换成替身：Node 与 cdk 前置通过，容器引擎探活报 `probe`（None 即可用），cdk 以 `cdk_rc` 结束；
-    后端读到的 stack 与 VPC 取值记录、Device Farm 项目记录与找回或建立的结果由各参数给出。`image_steps` 为真时 cdk 之后的镜像四步换成
-    直接成功，为假时照常执行（建 AWS 客户端那一步由用例另换）。"""
-    from gherkai_deploy_aws import cli as provider_cli
+def _front_rig(where: tuple, *, release: str = RELEASE, cdk_rc: int = 0, stack_exists: bool = False,
+               recorded_vpc: str | None = None, stored_project: str | None = None, project_error: BaseException | None = None,
+               probe: str | None = None) -> DeployRig:
+    """deploy 的一套装置（在 mock_aws 之内调用，摆在 `where` 那一套后端上）：cdk 以 `cdk_rc` 结束；后端的 stack 在不在（在即在 `where` 的
+    区域里）、记下的 VPC 取值与 Device Farm 项目记录（None 即参数不存在）摆进 moto；按名称找回项目得到 _DF_PROJECT，`project_error` 给出时
+    改为抛出它；容器引擎探活报 `probe`（None 即可用）。cdk 之后的镜像步骤照常执行，各用例另摆它们要的记录。"""
     from gherkai_runtime import devicefarm
 
-    def resolve(prefix, *, profile, stored_arn, warn=None):
-        if project_error is not None:
-            raise project_error
-        return devicefarm.ProjectResolution(arn=_DF_PROJECT, source="found")
-
-    def no_client(**kw):
-        pytest.fail("不该构造 Device Farm 客户端")
-
-    monkeypatch.setattr(provider_cli, "check_node", lambda: None)
-    monkeypatch.setattr(provider_cli, "check_cdk", lambda: None)
-    monkeypatch.setattr(Provider, "_container_engine", staticmethod(lambda args: _Engine(probe=probe)))
-    monkeypatch.setattr(Provider, "_invoke_cdk", lambda self, verb, args, **kw: cdk_rc)
-    if image_steps:
-        monkeypatch.setattr(Provider, "_worker_image_steps",
-                            staticmethod(lambda target, version, engine, *, provider: workers.EXIT_OK))
-    monkeypatch.setattr(provider_cli, "_make_cfn_client", lambda **kw: _Stacks(stack_exists))
-    monkeypatch.setattr(provider_cli, "_make_ssm_client", lambda **kw: _VpcRecord(recorded_vpc))
-    monkeypatch.setattr(devicefarm, "read_project_arn", lambda ssm, prefix: stored_project)
-    monkeypatch.setattr(devicefarm, "resolve_or_create_project", resolve)
-    monkeypatch.setattr(devicefarm, "_make_devicefarm_client", no_client)
+    prefix, region, _profile = where
+    ssm = boto3.client("ssm", region_name=region)
+    if recorded_vpc is not None:
+        ssm.put_parameter(Name=f"/{prefix}backend/vpc", Value=recorded_vpc, Type="String")
+    if stored_project is not None:
+        ssm.put_parameter(Name=f"/{prefix}backend/device-farm-project", Value=stored_project, Type="String")
+    found = devicefarm.ProjectResolution(arn=_DF_PROJECT, source="found")
+    return DeployRig(release=release, container=_Engine(probe=probe), cdk=Cdk(cdk_rc),
+                     device_farm=DeviceFarm(resolution=found if project_error is None else project_error),
+                     stacks={region: [_STACK[prefix]]} if stack_exists else {})
 
 
 def _found(prefix: str) -> str:
@@ -410,14 +383,13 @@ def test_dev_deploy_steps_give_push_reset_and_deploy_commands_on_the_same_backen
     收尾句里请部署方运行的是真部署。命令都带 `--provider aws` 与这次 deploy 解析出的前缀、region 与 profile，填值的各组各解析一次。
     整份输出逐字比：三步的说明在标准输出，cdk 之前的说明在标准错误。"""
     prefix, _region, _profile = where
-    monkeypatch.setattr(m, "_installed_version", lambda: DEV)
-    _deploy_front(monkeypatch, image_steps=False)
     with mock_aws():
-        aws, asked = _moto_backend(monkeypatch, where, engine=_Engine())
+        aws = _seed(where)
+        rig = _front_rig(where, release=DEV)
         aws.ssm.put_parameter(Name=f"/{prefix}backend/worker-default", Value="latest", Type="String")
         _set_env(monkeypatch, env)
-        got = cli_exit(capsys, shlex.split(f"deploy --vpc default {locator}"))
-    assert asked == [where[1:]]
+        got = rig.run(capsys, shlex.split(f"deploy --vpc default {locator}"))
+    assert rig.aws_built == [where[1:]]
     base = f"gherkai deploy --provider aws push-worker {shown} <镜像> --engine <e> --variant base"
     reset = f"gherkai deploy --provider aws push-worker {shown} <镜像> --engine <e> --variant <名> --set-default"
     deploy = f"gherkai deploy --provider aws {shown} …"
@@ -447,10 +419,9 @@ def test_rederive_from_a_template_without_the_container_gives_a_deploy_command_o
     """开发版本的 deploy 重派生一个记录着旧模板的 variant，当前模板里没有本引擎的 container、取不到 ECR 仓库：说明与收尾句里请部署方
     重新运行的是真部署，带 `--provider aws` 与这次 deploy 解析出的前缀、region 与 profile。整份输出逐字比。"""
     prefix, region, _profile = where
-    monkeypatch.setattr(m, "_installed_version", lambda: DEV)
-    _deploy_front(monkeypatch, image_steps=False)
     with mock_aws():
-        aws, asked = _moto_backend(monkeypatch, where, engine=_Engine())
+        aws = _seed(where)
+        rig = _front_rig(where, release=DEV)
         aws.ssm.put_parameter(Name=f"/{prefix}backend/worker-default", Value="base", Type="String")
         arn = _template(aws, prefix, "novaact", container="renamed")
         old = f"arn:aws:ecs:{region}:{ACCOUNT}:task-definition/{prefix}novaact-worker:9"
@@ -459,8 +430,8 @@ def test_rederive_from_a_template_without_the_container_gives_a_deploy_command_o
                   "capabilities": {"engine": "novaact", "targets": [{"device": "desktop", "ui_kinds": ["web"]}]}}
         aws.ssm.put_parameter(Name=f"/{prefix}backend/worker-variant/novaact/login", Value=json.dumps(record), Type="String")
         _set_env(monkeypatch, env)
-        got = cli_exit(capsys, shlex.split(f"deploy --vpc default {locator}"))
-    assert asked == [where[1:]]
+        got = rig.run(capsys, shlex.split(f"deploy --vpc default {locator}"))
+    assert rig.aws_built == [where[1:]]
     base = f"gherkai deploy --provider aws push-worker {shown} <镜像> --engine <e> --variant base"
     deploy = f"gherkai deploy --provider aws {shown} …"
     assert got == Exit(1, (
@@ -479,12 +450,12 @@ def test_release_deploy_without_a_container_engine_gives_the_closing_command_on_
     """纯发行版本的 deploy，机器上的容器引擎不可用：cdk 之前只警告，cdk 之后同步基础镜像要用它，以退出码 1 结束，收尾句里请部署方
     重新执行的是真部署，带 `--provider aws` 与这次 deploy 解析出的前缀、region 与 profile。整份输出逐字比。"""
     prefix, _region, _profile = where
-    _deploy_front(monkeypatch, image_steps=False, probe="docker 不可用")
     with mock_aws():
-        _aws, asked = _moto_backend(monkeypatch, where, engine=_Engine(probe="docker 不可用"))
+        _seed(where)
+        rig = _front_rig(where, probe="docker 不可用")
         _set_env(monkeypatch, env)
-        got = cli_exit(capsys, shlex.split(f"deploy --vpc default {locator}"))
-    assert asked == [where[1:]]
+        got = rig.run(capsys, shlex.split(f"deploy --vpc default {locator}"))
+    assert rig.aws_built == [where[1:]]
     deploy = f"gherkai deploy --provider aws {shown} …"
     assert got == Exit(1, f"docker 不可用\n同步基础镜像要 pull/push，deploy 的机器需要容器引擎。\n{_closing(deploy)}", (
         "警告：docker 不可用\n     stack 照常部署；部署之后同步基础镜像要用容器引擎。\n"
@@ -498,15 +469,17 @@ def test_deploy_steps_unfinished_sentence_names_the_provider_and_the_backend(mon
     部署解析出的前缀、region 与 profile（命令里没有给 `--provider`）。整份输出逐字比：镜像步骤的说明在标准输出，deploy 在 cdk 之前的
     说明在标准错误。"""
     prefix, _region, _profile = where
-    _deploy_front(monkeypatch, image_steps=False)
 
     def no_clients(*, region, profile):
         raise RuntimeError("凭证读不出")
 
     monkeypatch.setattr(workers, "make_aws", no_clients)
-    _set_env(monkeypatch, env)
     deploy = f"gherkai deploy --provider aws {shown} …"
-    assert cli_exit(capsys, shlex.split(f"deploy --vpc default {locator}")) == Exit(1, (
+    with mock_aws():
+        rig = _front_rig(where)
+        _set_env(monkeypatch, env)
+        got = rig.run(capsys, shlex.split(f"deploy --vpc default {locator}"))
+    assert got == Exit(1, (
         "连不上 AWS：凭证读不出\n需要可用的凭证与 region（--region / AWS_REGION / --profile）。\n"
         f"{_closing(deploy)}"), _found(prefix))
     _assert_deploy(deploy, where)
@@ -521,12 +494,15 @@ def _denied(**kw):
 _PERMS = "us-west-2 上的 devicefarm:GetProject、devicefarm:ListProjects 与 devicefarm:CreateProject 权限"
 _DENIED = "当前凭证没有 Device Farm 的 devicefarm:ListProjects 权限（AccessDeniedException）"
 
-# （替身的设定，deploy 的退出码，这种情形下标准错误的整份文字（`{p}` 是前缀，`{stack}` 是 stack 名，`{cmd}` 是给出的命令），
-# 照抄的命令执行的动作）。cdk 之前的几句与 cdk 失败时那一句都在标准错误，标准输出为空
+# cdk 以非零结束时补在 cdk 之前各句之后的提示（`{bootstrap}` 是它给出的 `--bootstrap` 命令）
+_BOOTSTRAP_HINT = ("提示：cdk deploy 失败原因见上方 cdk 输出。首次在某账户/region 部署最常见的一种是环境未 bootstrap——若报错提到 bootstrap，"
+                   "先运行 `{bootstrap}`。\n")
+
+# （装置的设定，deploy 的退出码，这种情形下标准错误的整份文字（`{p}` 是前缀，`{stack}` 是 stack 名，`{cmd}` 是给出的命令），
+# 照抄的命令执行的动作）。cdk 之前的几句与 cdk 失败时那一句都在标准错误，标准输出为空。两种无权限警告之后 deploy 照常调用 cdk：
+# 那两格让 cdk 以 1 结束，命令停在 cdk 之后的镜像步骤之前，警告之后接 cdk 失败的提示
 _FRONT = [
-    pytest.param(dict(cdk_rc=1), 1, (
-        "{found}提示：cdk deploy 失败原因见上方 cdk 输出。首次在某账户/region 部署最常见的一种是环境未 bootstrap——若报错提到 bootstrap，"
-        "先运行 `{cmd}`。\n"), "bootstrap", id="bootstrap_hint"),
+    pytest.param(dict(cdk_rc=1), 1, "{found}" + _BOOTSTRAP_HINT, "bootstrap", id="bootstrap_hint"),
     pytest.param(dict(stack_exists=True), 2, (
         "stack {stack} 已存在，但 /{p}backend/vpc 没有 VPC 取值记录——这个部署早于 VPC 取值登记机制，本次 deploy 无从核对 "
         "`--vpc default` 是否与当初一致。这恰是最危险的那一次 deploy：取值给错会被当成新建一套网络、把在用的整套换掉。\n"
@@ -540,13 +516,14 @@ _FRONT = [
         "没能在 Device Farm 找回或建立项目 {p}devices：network\n"
         "这类错误不按权限不足处理（多为限流、网络或服务端故障），为免误改设备授权，本次没有部署 stack。稍后重新运行 `{cmd}` 即可；"
         "项目若已建立，会按名称找回、不会重复建立。\n"), "deploy", id="device_farm_unavailable"),
-    pytest.param(dict(project_error=_denied()), 0, (
+    pytest.param(dict(project_error=_denied(), cdk_rc=1), 1, (
         f"警告：{_DENIED}，无法找回或建立 Device Farm 项目。本次部署不启用设备支持，提交带设备目标的云端 run 会被拒绝。\n"
-        f"     要启用，请给部署用的凭证加上 {_PERMS}，再重新运行 `{{cmd}}`。\n"), "deploy", id="denied_without_record"),
-    pytest.param(dict(stored_project=_DF_PROJECT, project_error=_denied(stored_project_missing=True)), 0, (
+        f"     要启用，请给部署用的凭证加上 {_PERMS}，再重新运行 `{{cmd}}`。\n{_BOOTSTRAP_HINT}"), "deploy",
+                 id="denied_without_record"),
+    pytest.param(dict(stored_project=_DF_PROJECT, project_error=_denied(stored_project_missing=True), cdk_rc=1), 1, (
         f"警告：{_DENIED}，无法按名称找回或新建 Device Farm 项目。本次按未启用设备支持部署：后端不再记录项目 {_DF_PROJECT}、"
         "Midscene worker 的设备授权随之撤掉，提交带设备目标的云端 run 会被拒绝。\n"
-        f"     要恢复，请给部署用的凭证加上 {_PERMS}，再重新运行 `{{cmd}}`。\n"), "deploy",
+        f"     要恢复，请给部署用的凭证加上 {_PERMS}，再重新运行 `{{cmd}}`。\n{_BOOTSTRAP_HINT}"), "deploy",
                  id="denied_after_project_vanished"),
 ]
 
@@ -561,13 +538,15 @@ def test_deploy_front_sentences_name_deploy_commands_on_the_same_backend(monkeyp
     `--provider aws` 与这次部署解析出的前缀、region 与 profile；退出码是这种情形自己的。容器引擎不可用时的警告与 cdk 之前基础镜像
     前提不成时的说明不给命令。"""
     prefix, _region, _profile = where
-    _deploy_front(monkeypatch, **backend)
-    _set_env(monkeypatch, env)
+    with mock_aws():
+        rig = _front_rig(where, **backend)
+        _set_env(monkeypatch, env)
+        got = rig.run(capsys, shlex.split(f"deploy --vpc default {locator}"))
     rest = {"bootstrap": " --bootstrap", "diff": " --diff …", "deploy": " …"}[action]
     command = f"gherkai deploy --provider aws {shown}{rest}"
     found = _found(prefix) if action == "bootstrap" else ""
-    assert cli_exit(capsys, shlex.split(f"deploy --vpc default {locator}")) == Exit(
-        rc, "", said.format(p=prefix, stack=_STACK[prefix], cmd=command, found=found))
+    assert got == Exit(rc, "", said.format(p=prefix, stack=_STACK[prefix], cmd=command, found=found,
+                                           bootstrap=f"gherkai deploy --provider aws {shown} --bootstrap"))
     ns = _parse(_fill(command))
     assert (ns.command, _action(ns)) == ("deploy", action), command
     if action in ("deploy", "diff"):
