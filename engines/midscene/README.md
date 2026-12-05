@@ -5,7 +5,7 @@ gherkai 的 Midscene 执行引擎 worker：在云端浏览器（Amazon Bedrock A
 ## 安装
 
 ```bash
-npm i -g @gherkai/worker-midscene@<版本号>   # 需 Node ≥ 22；版本号须与命令行一致，用 gherkai --version 查
+npm i -g @gherkai/worker-midscene@<版本号>   # 需 Node ≥ 22；版本号与命令行相同，worker 协议版本即与它相同，用 gherkai --version 查
 ```
 
 本 worker 由命令行 `gherkai` 拉起。请先安装命令行、配置 AWS 凭证与 region，并开通 Amazon Bedrock 上默认模型与 AgentCore Browser 的访问：https://github.com/zhiyanliu/gherkai/blob/HEAD/docs/user-guide/getting-started.md 。在真机上执行另需 us-west-2 的 AWS Device Farm 访问（设备资源固定在 us-west-2，与所配 region 无关），所需权限见 https://github.com/zhiyanliu/gherkai/blob/HEAD/docs/user-guide/running-and-results.md#本机后端的凭证需要什么权限

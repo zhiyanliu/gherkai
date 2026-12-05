@@ -133,7 +133,7 @@ core/gherkai_core/
 - **`--backend local`** = subprocess 执行 + 本地盘存储（`Local*Store`）——**「本机」只指 worker 进程与本次运行的状态、产物落在本机、不等于全程在本机**：AgentCore 浏览器会话与引擎模型都在云端，故本机后端同样需要云端凭证；本机后端的报告目录及其中的 run 目录要在本机文件系统上（[0054](./0054-run-deadline-lifetime-lock-and-settling.md) 决策四）；
 - **`--backend cloud`** = Fargate 执行（`FargateEngine`）+ 云存储（DDB/S3），执行只经 `submit`（见下条）。
 
-**云端后端只支持 `submit`**：执行方式与执行后端有三种组合，即本机前台（`run`）、本机后台（`submit --backend local`）、云端后台（`submit --backend cloud`），云端后端只有后台。命令行给出 `run --backend cloud` 时以退出码 2 结束并指向 `submit`；配置文件把后端设为云端时与命令行给出时相同（[0053](./0053-project-config-file.md) 决策 3）。前台才有的几样（逐步的进度、`--fail-fast`、使用方中断、网络故障时整个 job 重试）云端暂时没有，后台取消是之后要补的第一项。理由：前台云端执行是唯一由本机进程推进、执行在云端的组合，后端无从知道推进它的进程是否还在；不支持它，云端的推进器只有后端自己（[0034](./0034-detached-batch-reconciler.md)「推进器与触发源」）。
+**云端后端只支持 `submit`**：执行方式与执行后端有三种组合，即本机前台（`run`）、本机后台（`submit --backend local`）、云端后台（`submit --backend cloud`），云端后端只有后台。命令行给出 `run --backend cloud` 时以退出码 2 结束并指向 `submit`；配置文件把后端设为云端时与命令行给出时相同（[0053](./0053-project-config-file.md) 决策 3）。这一句请人用 `submit --backend cloud` 提交（按要提交到的后端给出前缀、region 与 profile），再用提交成功时给出的 `status` 命令查看，句里不另给一条 `status` 示例：查看的命令要带提交之后才有的 run 标识与那次提交解析出的定位，这时拼不出一条照抄能用的（[0041](./0041-agent-facing-cli-affordances.md) 决策六「照抄的云端命令」）。前台才有的几样（逐步的进度、`--fail-fast`、使用方中断、网络故障时整个 job 重试）云端暂时没有，后台取消是之后要补的第一项。理由：前台云端执行是唯一由本机进程推进、执行在云端的组合，后端无从知道推进它的进程是否还在；不支持它，云端的推进器只有后端自己（[0034](./0034-detached-batch-reconciler.md)「推进器与触发源」）。
 
 **为何不暴露正交**：技术上执行环境与存储确实正交（组合根内部/e2e 能任意拼，见上 store⊥worker 与下决策 B），但把四象限（subprocess/fargate × local/cloud）全摆给用户会**参数爆炸、增加理解负担**，且用户实际只需要「本地跑 / 云上跑」两种心智模型。故 CLI 只暴露 `--backend` 这一个选项，`cloud ⇒ Fargate 执行 + 云存储`绑定。
 

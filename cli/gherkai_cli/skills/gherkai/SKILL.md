@@ -14,7 +14,7 @@ gherkai 把 Gherkin `.feature` 里的每一步交给云端浏览器里的 AI 引
 | 写用例、运行、判定、读证据、收窄后重新运行（最高频） | 本文正文全部 |
 | 选引擎、被测 UI 不是英文、确定性 step 的最小模板与契约、证据字段两引擎为何填得不一样、设备目标（Android / iOS 真机） | `references/engines.md` |
 | 写好确定性 step 的代码：该不该写、等待与判定、失败消息、判定逻辑与注册分离、本地单测、改一条在用的 step | `references/deterministic-steps.md` |
-| 装不上、`doctor` 有红、凭证 / region、ngrok、版本不一致导致退出码 2、超过允许运行的时间 | `references/setup-and-diagnosis.md` |
+| 装不上、`doctor` 有红、凭证 / region、ngrok、数据版本不一致导致退出码 2、超过允许运行的时间 | `references/setup-and-diagnosis.md` |
 | 云端后端：部署交人、variant 镜像、`push-worker`、升级顺序、多环境、清理 | `references/cloud-backend.md` |
 | CI 接 `--json` 与退出码、字段含义、产物落点 | `references/cli-json-contract.md` |
 
@@ -52,17 +52,17 @@ Midscene 对被测 UI 的语言不限。Nova Act 的支持范围是英文 UI：�
 
 ## 5 工作循环
 
-1. `gherkai doctor`（首次或环境变过；cloud 后端加 `--backend cloud --prefix P`，只查云端、不列本机的引擎与 steps；改过 steps 或 `plan` 报本机 worker 不可用时可再查本机，项目配置把后端设为 cloud 时加 `--backend local`）。
+1. `gherkai doctor`（首次或环境变过；cloud 后端加 `--backend cloud --prefix P`；改过 steps 或 `plan` 报本机 worker 不可用时可再查本机，项目配置把后端设为 cloud 时加 `--backend local`）。
 2. `gherkai plan <feature…>`：看分组、引擎路由、派发标注、筛选结果。纯本地、零费用。**plan 打出的 job 数就是这个 run 要开几个云端浏览器会话**，费用随 job 数与步数走。首次在这个项目实际运行、或 job 数明显超出人交代的范围（人只说一条、plan 列出一屏）时，先把分组与规模报给人再执行；只想验证刚写的那条就按第 6 条收窄到一条。
-3. `gherkai run <feature…>` 或 `gherkai submit <feature…>` + `gherkai status <run_id> --wait`。找不回 run_id 时用 `gherkai list-runs`（定位参数同 `status`）列出这个后端里的 run；停住的 run 用 `gherkai settle-runs <run_id>` 记为已结束（条件同 `status --wait`）。
+3. `gherkai run <feature…>` 或 `gherkai submit <feature…>` + `gherkai status <run_id> --wait`。找不回 run_id 时用 `gherkai list-runs`（定位参数同 `status`）列出这个后端里的 run；停住的 run 用 `gherkai settle-runs <run_id>` 记为已结束（条件同 `status --wait`；先带 `--dry-run` 看，再不带它执行）。
 4. 有用例没过，**第一个命令是 `gherkai explain <run_id>`**（即使能直接读 evidence.json 也先用它：它把判定、原因、模型所见与截图位置拼成一份可复现的证据，手翻 JSON 容易漏）：按书写顺序列每一步，失败 / 出错 / 跳过的步展开成：每次 AI 调用的票值与错误、它看见与想了什么、截图在哪；判定里已看出哪个 job 红了就直接 `gherkai explain <run_id> <scope_id>`（位置参数，值与重新运行时用的 `--scope` 同一个）；再往细走 `--scenario SEL` / `--step N`（0 起，与文本步号一致，须与 `--scenario` 同给）缩到一步，`--all` 连通过的步也展开，`--full` 逐帧全文，`--json` 拿完整证据（禁忌见第 10 节）。
 5. 修：断言写法问题改 feature（只动要改的那一步、别增删其它行——未标 scope 的 scenario 用行号当 id，行号一漂，旧报告与 `--scope` 的值就都指不到了）；精确检查改成确定性 step；语言面问题换引擎；确是被测应用的 bug 就交给人定夺。**要说「是被测应用的 bug」之前先重新投票复核**：AI 断言默认只判一次（`explain` 里那步打 `votes 0/1` 就是只判了一次），判否也可能是模型这一次没看准——收窄到那一条再多投几票：`gherkai run <feature> --scope <scope_id> --assertion-votes 3`（票数作用于本 run 每条 AI 断言、费用随票数涨，所以务必先收窄）。三票一致判否才报 bug；出现分歧票就是抖动或断言措辞歧义，改成直白的语义陈述或落到确定性 step。**例外：Nova Act 引擎下非英文页面的词匹配判否是系统性的，重新投票只会增加费用、不要给 `--assertion-votes`，直接走第 2 节的三条出路。** **四种处置都按第 9 节汇报**——人要知道的不只「哪条是产品 bug」，还有「你替他改了什么、为什么」：改断言写法、换引擎都动了验收口径，不报等于悄悄放宽了这条用例。
 6. **收窄后重新运行**（`run` / `submit` / `plan` 同一套）：`--scope ID` 的值就是判定明细里的 `scope_id`，重新运行失败的 job 最直接；`--scenario SEL`（完整 scenario id、行号、或标题片段，区分大小写；Outline 声明行见第 4 节）；`--tags TAG[,TAG]`（一个值内的逗号表示任一命中，重复给表示都要命中，@ 可省）。`--scope` / `--scenario` 可重复、任一命中；不同类同给时都要满足。筛成空集时以退出码 2 结束并列出全部候选，照着改。
-7. `steps/` 里任一文件加载失败，`plan` / `run` / `submit` 都会在起第一个 job 前整个 run 拒绝运行并以退出码 2 结束，错误点名文件与异常。先修那个文件，不是怀疑 feature。显式给的 `--steps-dir` 不存在同样以退出码 2 结束；缺省 `./steps` 不存在不算错。
+7. `steps/` 里任一文件加载失败，`plan`、`run` 与本机后端的 `submit` 都会在起第一个 job 前整个 run 拒绝运行并以退出码 2 结束，错误点名文件与异常。先修那个文件，不是怀疑 feature。显式给的 `--steps-dir` 不存在同样以退出码 2 结束；缺省 `./steps` 不存在不算错。
 
 ## 6 机读读法
 
-字段表与每个字段的读法在 `references/cli-json-contract.md`。三条容易误读的规则：`message` 恒为「为何不是 passed」，job 级与 step 级同义，通过时为 null；判一步「有没有记录」只看 `record_missing`（`evidence_missing` 的 `no_ref` 分不开「本就不产证据」「抽取失败」「没有记录」三种；`unreadable` 是指针在但读不到，`unsupported_schema` 是格式版本不认）；终态只看同层 `status`，`aborted_hint` 与 `status --json` 里 `artifacts` 路径的存在都不是终态判据。
+字段表与各字段的读法在 `references/cli-json-contract.md`。三条容易误读的规则：`message` 恒为「为何不是 passed」，job 级与 step 级同义，通过时为 null；判一步「有没有记录」只看 `record_missing`（`evidence_missing` 的 `no_ref` 分不开「本就不产证据」「抽取失败」「没有记录」三种；`unreadable` 是指针在但读不到，`unsupported_schema` 是格式版本不认）；终态只看同层 `status`，`aborted_hint` 与 `status --json` 里 `artifacts` 路径的存在都不是终态判据。
 
 ## 7 选项按「谁有这个 flag」分组
 
@@ -76,7 +76,7 @@ Midscene 对被测 UI 的语言不限。Nova Act 的支持范围是英文 UI：�
 ## 8 退出码分流
 
 - `run`：正常结束的退出码即判定。0 全通过；1 已运行但不是全部通过；2 无法运行（feature 读不到、参数不合法、worker 没装、steps 加载失败、给了云端后端）。处理了中断时以 130 / 143 结束，不表示判定。
-- `status`：**只有读到终态才表判定**（通过时退出码 0、其余终态 1）；未到终态一律以退出码 0 结束、只表示查到了。要判定必须 `status --wait`：执行这个 run 的进程已不在（本机后端）、或过了允许运行的时间之后再过 5 分钟时，它把 run 记为已结束、照常给退出码；它不推进 run。以退出码 2 结束时按标准错误里的那一句处理，常见的有查不到这个 run、提交记录格式与本机 CLI 不一致、cloud 后端读不到或版本不匹配（见 `references/setup-and-diagnosis.md` 第 7 节）。
+- `status`：**只有读到终态才表判定**（通过时退出码 0、其余终态 1）；未到终态一律以退出码 0 结束、只表示查到了。要判定必须 `status --wait`：执行这个 run 的进程已不在（本机后端）、或过了允许运行的时间之后再过 5 分钟时，它把 run 记为已结束、照常给退出码；它不推进 run。以退出码 2 结束时按标准错误里的那一句处理，常见的有查不到这个 run、run 的记录格式版本与本机不同、云端后端读不到或云端后端接口版本不同（见 `references/setup-and-diagnosis.md` 第 7 节）。
 - `submit` / `plan` / `list-runs` / `explain` / `doctor`：只表做成没做成（退出码 0 或 2）。`explain` 哪怕用例全红也以退出码 0 结束，`list-runs` 清单为空也是 0。
 - CI 接 `run` 的退出码，或 `submit` 之后接 `status --wait` 的退出码；别接 `submit`、`explain` 的。
 
@@ -101,7 +101,7 @@ job 级：
 ```
 用例：<scope_id>（整个 job，判否不落在某一步）  引擎：<engine>
 判定：<error(<error_type>)|aborted|skipped>  原因：<message 原文>
-建议：<把这个 scope 拆小 | 给它加 @timeout:<秒>（或调 --default-job-timeout） | 被 fail-fast 中止的：根因在先失败的那个 job，先汇报那条 | 被中断信号中止的：结果不完整，重新运行 | 环境或引擎的问题：<一句说清是哪一样，如 worker 版本与 CLI 不一致、region 或凭证缺失、隧道断开>>
+建议：<把这个 scope 拆小 | 给它加 @timeout:<秒>（或调 --default-job-timeout） | 被 fail-fast 中止的：根因在先失败的那个 job，先汇报那条 | 被中断信号中止的：结果不完整，重新运行 | 环境或引擎的问题：<一句说清是哪一样，如 worker 协议版本不同、region 或凭证缺失、隧道断开>>
 重新运行：gherkai run <feature> --scope <scope_id>
 ```
 

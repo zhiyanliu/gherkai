@@ -393,7 +393,7 @@ gherkai doctor --backend local --steps-dir ./steps                 # 目录与�
 | 启动即报错并点名某条模式，消息提到 `keywords` | `keywords` 声明为空、有重复，或取值不在 `Given` / `When` / `Then` 之内 | 改成这三个关键字的非空子集，或去掉声明 |
 | Midscene 报某个文件一条确定性 step 都没注册 | 该文件没在顶层调用 `deterministic(...)`，或按文件路径导入了另一处安装的同名包 | 确认顶层有注册调用，且导入写的是包名 `@gherkai/worker-midscene` |
 | 命令以退出码 2 结束，说 `--steps-dir`、`GHERKAI_STEPS_DIR` 或配置文件的 `steps-dir` 指的目录不存在 | 路径写错或目录被移走 | 改成正确路径 |
-| `list-deterministic`、`plan` 或执行前预检以退出码 2 结束，只有一句解析错误、没点名文件 | worker 与命令行工具版本不一致 | 把两侧装成同版本后重试 |
+| `list-deterministic`、`plan` 或执行前预检以退出码 2 结束，只有一句解析错误、没点名文件 | 常见成因有两种：`steps/` 里有文件加载失败，或这个 worker 不认能力自述这个入口 | 先排查 `steps/`：执行 `gherkai list-deterministic --engine <引擎> --steps-dir <一个空目录>`，能列出清单就是 `steps/` 里有文件加载失败，把文件逐个放进那个空目录重试、找出是哪一个；仍报同一句时，换用 worker 协议版本与命令行工具相同的 worker（按 `gherkai --version` 显示的发行版本安装）后重试，见[排错](./troubleshooting.md)「安装与版本」 |
 | 写了 `steps/` 却全部走 AI，或少了几条 | 目录没被读到；Midscene 侧文件用了 `.mts` / `.mjs` 以外的扩展名（被跳过，不报错）；或正则与 step 文本不匹配 | 确认 `--steps-dir` 指对，扩展名改成 `.mts` 或 `.mjs`，再用 `list-deterministic` 核对清单条数，对照 `example` 改 step 文本 |
 
 写法问题不会让加载失败，只在判定结果上露出来：

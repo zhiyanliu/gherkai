@@ -86,12 +86,12 @@ deterministic(
 |---|---|---|
 | 注册时缺 `description` / `example` | 启动即报错退出：给了空串（Midscene 上也包括第三个参数里没写）时点名文件与那条 pattern、说「注册缺 description/example」；Nova 上漏写 `description=` / `example=` 时是 Python 的 `TypeError: deterministic() missing 1 required keyword-only argument: 'description'`，只点名文件 | 补齐元数据 |
 | 注册时 pattern、`description` 或 `example` 不是字符串 | 启动即报错退出，点名文件与那条 pattern，说「… 的 pattern 不是字符串：模式要写成字符串形式的正则表达式，不传正则对象」或「… 的 description 不是字符串：description 与 example 都要写成字符串」（`example` 同理） | pattern 改成字符串形式的正则（Python 写 `r'…'`，TypeScript 写 `'…'`），`description` / `example` 写成字符串 |
-| `steps/` 下某个文件 import 失败（语法错、缺依赖） | `plan` / `run` / `submit` 在起第一个 job 前整个 run 以退出码 2 结束，点名文件与异常，**不跳过** | 先修那个文件，不是怀疑 feature |
+| `steps/` 下某个文件 import 失败（语法错、缺依赖） | `plan`、`run` 与本机后端的 `submit` 在起第一个 job 前整个 run 以退出码 2 结束，点名文件与异常，**不跳过**（云端 `submit` 不用本机的 steps 目录） | 先修那个文件，不是怀疑 feature |
 | Midscene 某个 step 文件一条都没注册 | 非 0 退出并点名 | 多半 import 到了第二份 `@gherkai/worker-midscene`，检查项目里有没有另一份 |
 | `--steps-dir`（或 `GHERKAI_STEPS_DIR`、配置文件的 `steps-dir`）指的目录不存在 | 直接以退出码 2 结束：明确指了一个地方而那里没东西 | 改路径；缺省 `./steps` 不存在不算错 |
 | 一个 step 文本命中多条 pattern | 该步记 error 并列出同时命中的 pattern；`plan` 会提前暴露 | 收窄其中一条正则 |
 | 明明写了 `steps/` 却全走 AI | 目录没被读到、或正则与 step 文本不匹配 | 确认 `--steps-dir` 指对；`list-deterministic --steps-dir …` 看清单里有没有你那条；对照 `example` 改 step 文本 |
-| worker 没装，或 worker 与 CLI 版本不一致 | 以退出码 2 结束：没装时说 worker 运行时未找到并给出装法，版本不一致时说「worker 自述失败，拒绝运行」；也可能是 job 记 `precheck_failed`、消息说命令行工具与 worker 的版本不一致 | 见 `references/setup-and-diagnosis.md` |
+| worker 没装，或 worker 与 CLI 的 worker 协议版本不同 | 以退出码 2 结束：没装时说 worker 运行时未找到并给出装法，协议版本不同时说「引擎 X 的 worker（<拉起命令>）报出的 worker 协议版本是 A，本机 gherkai V 是 B，没有用它执行。」；也可能是 job 记 `precheck_failed`、说「交给这个 worker 的 job 是 worker 协议版本 A，这个 worker 是 B，没有执行这个 job。」 | 见 `references/setup-and-diagnosis.md` 第 6 节 |
 
 ## 6 把 steps 带到云端
 

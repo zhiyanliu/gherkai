@@ -31,7 +31,7 @@ Nova Act 的 worker 随 `[local]` extra 装进同一个 Python 环境，Midscene
 
 tunnel 组件只在用 `--expose-local` 时需要，安装时要与已经装的其它组件一并列出（只往云端提交的人写 `'gherkai[tunnel]'`）；它是 ngrok 官方的 Python SDK，机器上不需要 ngrok 可执行文件，另需在环境变量 `NGROK_AUTHTOKEN` 里给出 ngrok 账号的令牌，见[测本机应用](./local-app-testing.md)。
 
-升级：`uv tool upgrade gherkai`（安装时带的 extra 会沿用）；Midscene worker 另外执行 `npm i -g @gherkai/worker-midscene@<CLI 版本>`。CLI 与 worker 要求同版本，CLI 与已部署的云端后端也要求同版本，不一致时的处置见[排错](./troubleshooting.md)。
+升级：`uv tool upgrade gherkai`（安装时带的 extra 会沿用）；Midscene worker 另外执行 `npm i -g @gherkai/worker-midscene@<CLI 版本>`。本机 worker 的 worker 协议版本要与 CLI 的相同，按 CLI 的发行版本安装 worker 即是；使用云端后端时，CLI 与后端记下的数据版本要相同（见[云端后端](./cloud-backend.md)「版本与升级」）。不一致时的处置见[排错](./troubleshooting.md)。
 
 刚发布的版本若在升级时提示找不到，多半是 uv 复用了缓存的软件包索引：给命令加 `--refresh`（如 `uv tool install --force --refresh 'gherkai[local]'`）即可。
 

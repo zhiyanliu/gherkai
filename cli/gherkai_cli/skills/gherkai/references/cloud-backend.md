@@ -26,9 +26,9 @@ gherkai destroy --vpc default --prefix gherkai- --yes       # 拆栈；表 / 桶
 - `--vpc` **必给、无隐式默认**（只有 `--bootstrap` 不需要）：`default`（账户默认 VPC）/ `new`（新建，2 可用区、零 NAT）/ `vpc-<id>`。生效的取值记在后端，下次给错会以退出码 2 结束；确认要换网络时加 `--allow-vpc-change` 放行一次。
 - `--prefix`（默认 `gherkai-`）是全部云资源的命名空间，**必须与 `submit` / `status` / `list-runs` / `explain` 的 `--prefix` 一致**。换 prefix 就是换一套独立环境（`prod-` / `stage-`），闲置成本近零。
 - 其它：`--require-approval never|any-change|broadening`（IAM 变更要不要人过目）、`--stop-timeout N`（worker 容器停止宽限秒；默认值与上限见 `--help`，上限是平台限制、更大的值在命令期就被拒；云端对应本机 `run --grace`）、`--container-engine 名`（默认 docker）、`--refresh-context`、`--region` / `--profile`。
-- 退出码：0 成功；2 前置 / 校验失败（Node 缺失、VPC 取值不符、容器引擎名不认、`push-worker` 架构或版本不符；读不到后端记录的 Device Farm 项目、记录不是合法的项目 ARN、Device Farm 里有不止一个名为 `<prefix>devices` 的项目，这几种都在动账户之前拦下；`--diff` 核对记录的项目时遇到限流、网络或服务端故障也以 2 结束、不输出变更集）；1 账户可能已被改动，三种来源——cdk 自身失败（它自己的退出码多为 1、原样透传，处置看 cdk 输出），cdk 已成功而 worker 镜像步骤失败（重新运行 `gherkai deploy` 幂等收敛），或部署 stack 之前找回或建立 Device Farm 项目时遇到权限以外的错误（限流、网络、服务端故障；stack 没有改动、项目可能已建立，重新运行 `gherkai deploy` 会按名称找回、不会重复建立）；`destroy` 没有镜像步骤，它的 1 只来自 cdk；其余原样透传 cdk。
+- 退出码：0 成功；2 前置 / 校验失败（Node 缺失、VPC 取值不符、容器引擎名不认、`push-worker` 的镜像架构不符、缺镜像标注或 worker 协议版本不同；`deploy` 要改变后端记下的数据版本而后端里读到未结束的 run 或数不出、又没有带 `--allow-data-version-change`；读后端记下的数据版本或数未结束的 run 失败（含 run 清单索引正在建立），或 worker 协议版本要变、本次会同步基础镜像，而容器引擎不可用、基础镜像拉不到或标注不合约定（这几种带 `--allow-data-version-change` 也不放行）；读不到后端记录的 Device Farm 项目、记录不是合法的项目 ARN、Device Farm 里有不止一个名为 `<prefix>devices` 的项目，这几种都在动账户之前拦下；`--diff` 核对记录的项目时遇到限流、网络或服务端故障也以 2 结束、不输出变更集）；1 账户可能已被改动，三种来源——cdk 自身失败（它自己的退出码多为 1、原样透传，处置看 cdk 输出），cdk 已成功而 worker 镜像步骤失败（重新运行 `gherkai deploy` 幂等收敛；但说明以「本次部署的 stack 已生效」开头时不要重新运行：多半是另一位部署方在这期间部署了别的版本，重新运行会覆盖它，交人先与那位部署方确认后端该用哪个版本），或部署 stack 之前找回或建立 Device Farm 项目时遇到权限以外的错误（限流、网络、服务端故障；stack 没有改动、项目可能已建立，重新运行 `gherkai deploy` 会按名称找回、不会重复建立）；`destroy` 没有镜像步骤，它的 1 只来自 cdk；其余原样透传 cdk。
 
-建出来的东西：DynamoDB 两张表（run 状态、事件）、S3 桶（判定结果、报告、引擎产物）、ECS 集群与每引擎一个 Fargate task 定义、每引擎一个 ECR 仓库、三个 Lambda 与调度规则（让 `submit` 的 run 在云上自我推进）、按 `--vpc` 取值的子网与安全组、每引擎最小权限角色、SSM 参数（版本戳、VPC 取值、worker 镜像映射与默认指针、启用设备支持时的 Device Farm 项目 ARN）。stack 之外，deploy 还会在部署 stack 之前在 us-west-2 找回或新建 Device Farm 项目 `<prefix>devices`，供带设备目标的云端 run 建立远程访问会话；它不属于 stack，destroy 时保留（见第 6 节）。`submit --backend cloud` 提交的一个 run，并行 job 数为 min(提交时 `--max-concurrency`, 部署侧上限 20)：超过上限时 `submit` 打印一行提示、本 run 按上限并行。云端后端只有 `submit` 这一种执行方式，`run` 给 `--backend cloud` 以退出码 2 结束。
+建出来的东西：DynamoDB 两张表（run 状态、事件）、S3 桶（判定结果、报告、引擎产物）、ECS 集群与每引擎一个 Fargate task 定义、每引擎一个 ECR 仓库、三个 Lambda 与调度规则（让 `submit` 的 run 在云上自我推进）、按 `--vpc` 取值的子网与安全组、每引擎最小权限角色、SSM 参数（三项数据版本、部署它的发行版本、VPC 取值、worker 镜像映射与默认指针、启用设备支持时的 Device Farm 项目 ARN）。stack 之外，deploy 还会在部署 stack 之前在 us-west-2 找回或新建 Device Farm 项目 `<prefix>devices`，供带设备目标的云端 run 建立远程访问会话；它不属于 stack，destroy 时保留（见第 6 节）。`submit --backend cloud` 提交的一个 run，并行 job 数为 min(提交时 `--max-concurrency`, 部署侧上限 20)：超过上限时 `submit` 打印一行提示、本 run 按上限并行。云端后端只有 `submit` 这一种执行方式，`run` 给 `--backend cloud` 以退出码 2 结束。
 
 ## 3 使用方一条线
 
@@ -48,14 +48,14 @@ gherkai explain "$RUN_ID" --backend cloud --prefix gherkai-         # 失败证�
 
 | 概念 | 是什么 | 谁写 |
 |---|---|---|
-| 基础镜像 | 官方镜像 `ghcr.io/zhiyanliu/gherkai-worker-<engine>:X.Y.Z`，零使用方内容 | 官方发布；`gherkai deploy` 同步成 `<版本>-base` |
-| variant | 一套具名的确定性 step 集就是一个定制镜像，ECR tag `<CLI 版本>-<variant 名>`，对应一个 task 定义 revision（按 digest 引用） | 你的 `push-worker` |
+| 基础镜像 | 官方镜像 `ghcr.io/zhiyanliu/gherkai-worker-<engine>:X.Y.Z`，零使用方内容 | 官方发布；`gherkai deploy` 把执行它的那个发行版本的基础镜像同步成 variant `base` |
+| variant | 一套具名的确定性 step 集就是一个定制镜像，ECR 里的 tag 就是 variant 名（不带版本），对应一个 task 定义 revision（按 digest 引用） | 你的 `push-worker` |
 | 默认指针 | 提交时不给 `--worker-variant` 用哪个（部署级一个） | `deploy` 初始化为 base；`push-worker --set-default` 改指 |
 
 云端 worker 读不到本机 `steps/`，`--steps-dir` 在 `--backend cloud` 下只警告不生效。步骤要构建进镜像（构建不归 gherkai，三行 Dockerfile）：
 
 ```dockerfile
-FROM ghcr.io/zhiyanliu/gherkai-worker-novaact:<你的 CLI 版本>   # 版本须与 gherkai --version 一致
+FROM ghcr.io/zhiyanliu/gherkai-worker-novaact:<后端记下的发行版本>   # doctor --backend cloud 与 deploy list-workers 显示它
 COPY steps/ /app/steps
 ENV GHERKAI_STEPS_DIR=/app/steps
 ```
@@ -69,20 +69,20 @@ gherkai deploy list-workers --prefix gherkai-                      # 看有哪�
 gherkai submit features/x.feature --backend cloud --prefix gherkai- --worker-variant login
 ```
 
-- arm Mac 上不带 `--platform linux/amd64` 会 build 出 arm64，容器启动期才报 exec format error；`push-worker` 会在推之前查架构与版本，不符则以退出码 2 结束。
-- 提交时 `--worker-variant` 被解析成本 run 各引擎的精确 revision 写进提交记录：一个 run 内镜像固定，别人重推同名 variant 不影响正在运行的 run。某引擎缺该 variant 即以退出码 2 结束、不回落默认。
+- arm Mac 上不带 `--platform linux/amd64` 会 build 出 arm64，容器启动期才报 exec format error；`push-worker` 在推之前查架构与两个镜像标注（worker 协议版本与能力，经 FROM 从基础镜像继承，自定义层不要改写它们），架构不符、缺标注，或 CLI、镜像与后端三方的 worker 协议版本不全相同，都以退出码 2 结束、不推送。架构不符就带上 `--platform linux/amd64` 重新构建；说镜像没有 worker 协议版本标注或能力标注、标注不合约定时，以 gherkai 的基础镜像为 FROM 重新构建，不在 Dockerfile 里手写或改写这两个标注；说能力标注写的引擎与这次推送给的不同时，改正 `--engine` 或换成那个引擎的镜像；协议版本不同的处置见 `references/setup-and-diagnosis.md` 第 6 节。
+- 提交时 `--worker-variant` 被解析成本 run 各引擎的精确 revision 写进提交记录：一个 run 内镜像固定，别人重推同名 variant 不影响正在运行的 run。某引擎缺该 variant 即以退出码 2 结束、不回落默认；所选 variant 在某个用到的引擎上的镜像与后端的 worker 协议版本不同，同样以退出码 2 结束（每个引擎一句）。
 - **测试开发到 QA / CI 的交接**：本机新写或改了确定性 step，`plan` 的标注会变，但云端不会，直到重新 build + `push-worker`。cloud 后端「改了 steps 不推镜像等于没改」，且没有任何显式失败提醒。
 - `gherkai deploy delete-worker` 尚未提供（命令存在、会说明）。
 
-## 5 升级顺序
+## 5 版本与升级
 
-后端记一个版本戳，cloud 命令动资源前比对：CLI 比后端新就以退出码 2 结束、无放行开关；比后端旧只警告。所以升级是三步，顺序不能反：
+部署时后端记下三项数据版本（云端后端接口版本、run 记录格式版本、worker 协议版本）与部署它的发行版本。云端命令开头拿 CLI 的云端后端接口版本与后端记下的比，云端 `submit` 另比 run 记录格式版本与 worker 协议版本；只比是否相等、不看哪一边更新，比不上即以退出码 2 结束、说明写两边的值（处置见 `references/setup-and-diagnosis.md` 第 6 节）；发行版本只写在说明里，不参与判断。升级按这一版的数据版本变不变分两种：
 
-1. 部署方 `uv tool upgrade gherkai`。
-2. 立刻 `gherkai deploy --vpc <同一取值> --prefix <同前缀>`：新模板 + 新版本基础镜像进 ECR + 已有 variant 按新模板重派生。中间窗口里提交会以退出码 2 结束，这是预期。
-3. 有自定义 variant 的：从新版本基础镜像重新 build、`push-worker`。其他人再升自己的 CLI。
+- **数据版本没变**：各成员何时升级 CLI、按什么次序都可以，不要求与后端同一发行版本。部署方照常执行 `gherkai deploy --vpc <同一取值> --prefix <同前缀>`：新模板、把这一版的基础镜像同步成 `base`、已有 variant 按新模板重派生；自定义 variant 不必重建。
+- **数据版本要变**（该版的升级须知写明影响与做法）：数据版本与新后端不同的 CLI 不能再向它提交，接口版本变了时连查看与列出也不能；记录格式版本变了时，新的 CLI 看不了升级之前的 run 的细节。部署之前通知团队暂停提交。部署方的 `gherkai deploy` 读到后端里有未结束的 run、或无法确认有几个时，默认以退出码 2 结束、不改动账户，带 `--allow-data-version-change` 再执行才部署（`--diff` 列出两边的值与读到的个数）；要不要带它由部署方决定，你不替他加、也不自己运行。worker 协议版本变了时，自定义 variant 在部署之后用新的基础镜像重建、用新的 CLI `push-worker`（三方协议版本相同才推得进），在那之前选它的提交以退出码 2 结束，可以临时用 `--worker-variant base`。
+- 与 1.4 的命令行工具、worker、后端或记录混用不受支持、不作保证：升级时命令行工具、worker 与后端一起换成 1.5。
 
-不想动本机安装的部署方可用 `uvx --from 'gherkai[deploy-aws]==X.Y.Z' gherkai deploy` 先升后端。
+部署方要用某个发行版本部署、又不想改动本机安装时，可用 `uvx --from 'gherkai[deploy-aws]==X.Y.Z' gherkai deploy …`。
 
 ## 6 多环境与清理
 
