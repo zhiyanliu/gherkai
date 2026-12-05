@@ -432,9 +432,9 @@
     "semantic_hash": "01bc939adc6973eaad56c15f4fdbedb6"
   },
   "docs/adr/0024-worker-core-protocol.md": {
-    "mtime": 1796456396.8562436,
-    "seen": 1796456465.546906,
-    "ast_hash": "a870489742ef25e4c4ee764dcd1a1f60",
+    "mtime": 1796457211.0477853,
+    "seen": 1796457275.5309591,
+    "ast_hash": "803727a0cc6d9e67e94debafb1f9b097",
     "semantic_hash": ""
   },
   "docs/adr/0026-schedule-module.md": {
@@ -516,15 +516,15 @@
     "semantic_hash": ""
   },
   "docs/adr/0037-distribution-and-packaging.md": {
-    "mtime": 1796456396.8574848,
-    "seen": 1796456465.546913,
-    "ast_hash": "fee6b2ef620739ed2017f19980d854b0",
+    "mtime": 1796457211.0474885,
+    "seen": 1796457275.530965,
+    "ast_hash": "0ad63fb77ce34873f100bebf57298a15",
     "semantic_hash": ""
   },
   "docs/adr/0038-worker-image-delivery.md": {
-    "mtime": 1796456396.8628983,
-    "seen": 1796456465.546913,
-    "ast_hash": "d269eafe607df6dff4743ead5375803a",
+    "mtime": 1796457211.044768,
+    "seen": 1796457275.530966,
+    "ast_hash": "462fdfd990d4bc8b5cc3b10f5b66507e",
     "semantic_hash": ""
   },
   "cli/gherkai_cli/__init__.py": {
@@ -1326,9 +1326,9 @@
     "semantic_hash": "b0a2b5dd030bc0c16720a0326bb04f58"
   },
   "docs/adr/0041-agent-facing-cli-affordances.md": {
-    "mtime": 1796456396.8651597,
-    "seen": 1796456465.546915,
-    "ast_hash": "c57c8bcfa96990038f2694d5a8e5d5cc",
+    "mtime": 1796457211.0437262,
+    "seen": 1796457275.530967,
+    "ast_hash": "73fa29667271f34ec7342392389282b4",
     "semantic_hash": ""
   },
   "cli/tests/test_cli_json_contract.py": {
@@ -1386,9 +1386,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0043-agent-skill-for-driving-gherkai.md": {
-    "mtime": 1796456396.8659546,
-    "seen": 1796456465.546916,
-    "ast_hash": "64c725217121bfbc07891bebe5e6beeb",
+    "mtime": 1796457211.04349,
+    "seen": 1796457275.530968,
+    "ast_hash": "2e0729655ed1f1fce65fa03cbb0b77e6",
     "semantic_hash": ""
   },
   "cli/gherkai_cli/skill_install.py": {
@@ -2232,9 +2232,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0051-device-session-lifecycle-and-app-distribution.md": {
-    "mtime": 1796330850.3180377,
-    "seen": 1796331441.969934,
-    "ast_hash": "7cca0031ebc8f4e218aa1ef8c99d6c56",
+    "mtime": 1796457211.0427573,
+    "seen": 1796457275.530972,
+    "ast_hash": "83bd2c778738524fd43c39c765515327",
     "semantic_hash": ""
   },
   "docs/adr/0052-appium-interface-adapter-and-platform-differences.md": {
