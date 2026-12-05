@@ -3,11 +3,12 @@
 
 脚本只用标准库与 git。纯函数直接 import 来测；判定连同 git 的读法在临时 git 仓库里造 tag 的正反例、以真实子进程执行脚本，比对退出码与
 两个输出流的整份（gate 靠的就是非零退出）：annotated 与轻量 tag 都有，另核浅克隆拒绝检查。真实 GitHub Actions 的 checkout 取回哪些 tag
-不在这里：工作流一侧只核调用方的 checkout 是 `fetch-depth: 0`、检查排在构建之前。
+不在这里：工作流一侧核的是哪些 job 执行检查，以及调用方的 checkout 是 `fetch-depth: 0`、检查排在构建之前、失败时所在的 job 失败。
 """
 from __future__ import annotations
 
 import importlib.util
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -185,10 +186,16 @@ def test_a_tag_that_is_not_in_the_repo_cannot_be_checked(repo, tmp_path):
         2, "", "::error::仓库里没有 tag v1.5.1，无法检查。先打下这个 tag 再执行\n")
 
 
-def test_a_tag_of_another_form_cannot_be_checked(repo, tmp_path):
-    _tags_on_commits(repo, ["v1.5.1rc1"], annotated=False)
-    assert _check(repo, "v1.5.1rc1", tmp_path) == WorkerExit(
-        2, "", "::error::tag v1.5.1rc1 不是 vX.Y.Z 形态，无法按版本号检查：只有正式发行的 tag 才能发行\n")
+@pytest.mark.parametrize("tag", [
+    "v1.5.1rc1", "v1.4.0rc1", "v1.4", "1.4.0", "v1.4.0-rc.1", "v1.4.0.1", "V1.4.0", "release/v1.4.0", "nightly", "v１.4.0",
+], ids=["v1.5.1rc1", "v1.4.0rc1", "v1.4", "1.4.0", "v1.4.0-rc.1", "v1.4.0.1", "V1.4.0", "release_v1.4.0", "nightly",
+        "v1.4.0-fullwidth-one"])
+def test_a_tag_of_another_form_cannot_be_checked(repo, tmp_path, tag):
+    """只认整串 `v<ASCII 数字>.<ASCII 数字>.<ASCII 数字>`，最后一种形态里的「１」是全角数字。每种形态各在一个仓库里打成同名的轻量 tag。"""
+    _tags_on_commits(repo, [tag], annotated=False)
+    assert _git(repo, "tag", "--list").splitlines() == [tag], "前提：仓库里只有这一个 tag"
+    assert _check(repo, tag, tmp_path) == WorkerExit(
+        2, "", f"::error::tag {tag} 不是 vX.Y.Z 形态，无法按版本号检查：只有正式发行的 tag 才能发行，改用 vX.Y.Z 形态的 tag 再执行\n")
 
 
 def test_a_directory_outside_any_repo_cannot_be_checked(tmp_path):
@@ -199,7 +206,7 @@ def test_a_directory_outside_any_repo_cannot_be_checked(tmp_path):
                          capture_output=True, text=True, stdin=subprocess.DEVNULL)
     assert git.returncode != 0 and git.stderr.strip(), "前提：tmp_path 之下不是仓库"
     assert _check(outside, "v1.5.0", tmp_path) == WorkerExit(
-        2, "", f"::error::执行 git rev-parse --show-toplevel 失败：{git.stderr.strip()}\n")
+        2, "", f"::error::执行 git rev-parse --show-toplevel 失败：{git.stderr.strip()}。请在这个仓库的检出里执行（工作流里排在取代码之后），并确认 git 可用\n")
 
 
 # ---- 两条工作流 -----------------------------------------------------------------------------------------------------
@@ -211,62 +218,118 @@ def _calls_check(step: dict) -> bool:
     return "check_release_version.py" in step.get("run", "")
 
 
-def _index(steps: list[dict], pred, what: str) -> int:
-    found = [i for i, s in enumerate(steps) if pred(s)]
-    assert len(found) == 1, f"应恰有一步{what}，实际 {len(found)} 步"
-    return found[0]
+def _typed(value):
+    """解析出的 YAML 连同每个标量的类型：Python 的相等里 0 == False、1 == True，`fetch-depth: false` 与 `fetch-depth: 0` 要比得出不同。"""
+    if isinstance(value, dict):
+        return {k: _typed(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_typed(v) for v in value]
+    return (type(value).__name__, value)
 
 
-def test_check_runs_in_the_release_build_job_and_the_ci_gate_rehearsal_with_full_history():
-    """调用方恰是这两个 job；两处的 checkout 都取回全部 tag（浅克隆时脚本拒绝检查，这里在配置上先挡住）、执行之前装了 uv。"""
+def test_only_the_release_build_job_and_the_ci_build_smoke_job_run_the_check():
+    """读 .github/workflows 下全部工作流文件，列出有一步执行检查的 job。"""
+    files = sorted(p.name for p in WORKFLOWS.iterdir() if p.suffix in (".yml", ".yaml"))
     users: dict[str, list[str]] = {}
-    for workflow in ("ci.yml", "release.yml"):
+    for workflow in files:
         for job_id, job in _jobs(workflow).items():
-            steps = job.get("steps", [])
-            if not any(_calls_check(s) for s in steps):
-                continue
-            users.setdefault(workflow, []).append(job_id)
-            checkout = steps[_index(steps, lambda s: str(s.get("uses", "")).startswith("actions/checkout@"), "checkout")]
-            assert checkout.get("with", {}).get("fetch-depth") == 0, f"{workflow} 的 {job_id} 要整仓 checkout，否则看不全 tag"
-            uv = _index(steps, lambda s: str(s.get("uses", "")).startswith("astral-sh/setup-uv@"), "装 uv")
-            assert uv < _index(steps, _calls_check, "执行检查")
-    assert users == {"ci.yml": ["build-smoke"], "release.yml": ["build"]}
+            if any(_calls_check(s) for s in job.get("steps", [])):
+                users.setdefault(workflow, []).append(job_id)
+    assert (files, users) == (["ci.yml", "pages.yml", "release.yml"], {"ci.yml": ["build-smoke"], "release.yml": ["build"]})
 
 
-def _assert_failure_stops_the_job(job: dict, step: dict, where: str) -> None:
-    """检查失败即停：执行检查的那一步无条件执行、失败不放行，所在的 job 也不把失败当成功。"""
-    assert "if" not in step, f"{where}：执行检查的那一步不带条件，每次都执行"
-    assert "continue-on-error" not in step, f"{where}：执行检查的那一步失败时 job 要停下"
-    assert "continue-on-error" not in job, f"{where}：所在的 job 失败时不放行下游"
+# shell 里两个词之间是空白或行尾的续行符。uv 的子命令之前可以有全局选项（`uv --quiet build`、`uv --directory <目录> build`）：
+# 以 - 开头的一个词，可以跟一个不以 - 开头的取值或一段引号括起的取值。
+_SEP = r"(?:\s|\\\n)+"
+_OPTIONS = rf"(?:{_SEP}-\S+(?:{_SEP}(?:\"[^\"]*\"|'[^']*'|[^\s\"'-]\S*))?)*"
+_CHECK_OR_BUILD = re.compile(rf"(?P<check>check_release_version\.py)|(?P<build>\buv{_OPTIONS}{_SEP}build\b)")
+_ROLE_OF_ACTION = (("actions/checkout@", "checkout"), ("astral-sh/setup-uv@", "setup-uv"))
+_NOT_COMPARED = "<不在这里比>"
+_MASKED_KEY = {"setup-uv": "with", "tag": "run"}
 
 
-def test_release_build_job_checks_this_tag_after_the_shape_check_and_before_building():
-    job = _jobs("release.yml")["build"]
-    steps = job["steps"]
-    shape = _index(steps, lambda s: s.get("id") == "tag", "tag 形态检查")
-    check = _index(steps, _calls_check, "执行检查")
-    build = _index(steps, lambda s: s.get("run", "").lstrip().startswith("uv build"), "uv build")
-    assert shape < check < build
-    assert steps[check] == {"name": "gate：版本号大于已有的正式发行 tag", "run": (
-        'uv run --no-project python .github/scripts/check_release_version.py --tag "${GITHUB_REF_NAME}"')}
-    _assert_failure_stops_the_job(job, steps[check], "release.yml 的 build")
+def _roles(step: dict) -> list[str]:
+    """这一步在检查前后的角色：取代码与装 uv（按 uses 指向的 action）、tag 形态检查（id 为 tag）、执行检查与执行 `uv build`（按两者在
+    run 里出现的先后，演练一步两样都有）。"""
+    uses = str(step.get("uses", ""))
+    roles = [role for prefix, role in _ROLE_OF_ACTION if uses.startswith(prefix)]
+    if step.get("id") == "tag":
+        roles.append("tag")
+    return roles + [m.lastgroup for m in _CHECK_OR_BUILD.finditer(step.get("run", ""))]
 
 
-def test_ci_gate_rehearsal_checks_the_local_tag_after_tagging_and_before_building():
-    """演练那一步整份与字面量比：工作树干净才往下；打下本地 tag 之后、构建之前执行检查；`set -euo pipefail` 使检查失败时这一步停下，
-    演练里不关掉失败即停；用完删去本地 tag。"""
-    job = _jobs("ci.yml")["build-smoke"]
-    steps = job["steps"]
-    step = steps[_index(steps, _calls_check, "执行检查")]
-    assert step == {"name": "发布 gate 演练（本地临时 tag，不 push）", "run": (
-        "set -euo pipefail\n"
-        'if [ -n "$(git status --porcelain)" ]; then\n'
-        '  echo "::error::工作树不干净，gate 演练无意义："; git status --porcelain; exit 1\n'
-        "fi\n"
-        'git -c user.email=ci@localhost -c user.name=ci tag -a v99.0.0 -m "ci gate rehearsal (local only)"\n'
-        "uv run --no-project python .github/scripts/check_release_version.py --tag v99.0.0\n"
-        "uv build --all-packages --out-dir /tmp/dist-rehearsal\n"
-        "uv run --no-project python .github/scripts/check_dist_metadata.py \\\n"
-        "  --dist /tmp/dist-rehearsal --expect-version 99.0.0\n"
-        "git tag -d v99.0.0\n")}
-    _assert_failure_stops_the_job(job, step, "ci.yml 的 build-smoke")
+@pytest.mark.parametrize("run, roles", [
+    ("uv build --all-packages --out-dir dist", ["build"]),
+    ("uv --quiet build --all-packages --out-dir dist", ["build"]),
+    ("uv -q build", ["build"]),
+    ("uv --directory engines/novaact build", ["build"]),
+    ('uv --directory "my dir" --no-cache build', ["build"]),
+    ("uv --color=never build", ["build"]),
+    ("set -e\nuv \\\n  build --out-dir dist", ["build"]),
+    ("UV_NO_CACHE=1 /usr/local/bin/uv  build", ["build"]),
+    ('uv run --no-project python .github/scripts/check_release_version.py --tag "${GITHUB_REF_NAME}"', ["check"]),
+    ("uv run --no-project python .github/scripts/check_release_version.py --tag v99.0.0\n"
+     "uv build --all-packages --out-dir /tmp/dist-rehearsal\n", ["check", "build"]),
+    ("uv run --no-project python .github/scripts/check_dist_metadata.py --dist dist", []),
+    ("uv sync --locked", []),
+    ("uv publish --index testpypi", []),
+    ("# 用 uv 带的 3.13 运行脚本\nuv run --no-project python x.py", []),
+], ids=["uv-build", "uv-quiet-build", "uv-q-build", "uv-directory-build", "uv-quoted-directory-no-cache-build",
+        "uv-color-equals-build", "uv-continued-line-build", "env-and-path-uv-build", "check", "check-then-build",
+        "uv-run-other-script", "uv-sync", "uv-publish", "uv-in-a-comment"])
+def test_the_roles_around_the_check_recognize_these_runs(run, roles):
+    """下一条用例按这里认出的角色挑出要比的各步：执行 `uv build` 的各种写法（子命令之前带全局选项、续行）都认得出，uv 的别的子命令不误认。"""
+    assert _roles({"run": run}) == roles
+
+
+def _around_the_check(job: dict) -> list[tuple[list[str], dict]]:
+    """job 的 steps 里有角色的各步按先后给出（角色, 这一步）；别的步骤不在其中，要比的是这几步的相对先后。装 uv 一步的 with（工具链设置）
+    与 tag 形态检查的 run（它的判定不属这里）换成占位，其余键原样保留。"""
+    around = []
+    for step in job["steps"]:
+        roles = _roles(step)
+        if roles:
+            masked = {_MASKED_KEY[r] for r in roles if r in _MASKED_KEY}
+            around.append((roles, {k: (_NOT_COMPARED if k in masked else v) for k, v in step.items()}))
+    return around
+
+
+_CHECKOUT = {"uses": "actions/checkout@v7.0.1", "with": {"fetch-depth": 0}}
+_SETUP_UV = {"uses": "astral-sh/setup-uv@v10.0.1", "with": _NOT_COMPARED}
+_REHEARSAL_RUN = (
+    "set -euo pipefail\n"
+    'if [ -n "$(git status --porcelain)" ]; then\n'
+    '  echo "::error::工作树不干净，gate 演练无意义："; git status --porcelain; exit 1\n'
+    "fi\n"
+    'git -c user.email=ci@localhost -c user.name=ci tag -a v99.0.0 -m "ci gate rehearsal (local only)"\n'
+    "uv run --no-project python .github/scripts/check_release_version.py --tag v99.0.0\n"
+    "uv build --all-packages --out-dir /tmp/dist-rehearsal\n"
+    "uv run --no-project python .github/scripts/check_dist_metadata.py \\\n"
+    "  --dist /tmp/dist-rehearsal --expect-version 99.0.0\n"
+    "git tag -d v99.0.0\n")
+
+
+@pytest.mark.parametrize("workflow, job_id, keys, around", [
+    ("release.yml", "build", ["name", "runs-on", "permissions", "outputs", "steps"], [
+        (["checkout"], _CHECKOUT),
+        (["setup-uv"], _SETUP_UV),
+        (["tag"], {"name": "tag 形态检查（最前面 fail fast）", "id": "tag", "run": _NOT_COMPARED}),
+        (["check"], {"name": "gate：版本号大于已有的正式发行 tag",
+                     "run": 'uv run --no-project python .github/scripts/check_release_version.py --tag "${GITHUB_REF_NAME}"'}),
+        (["build"], {"name": "uv build --all-packages", "run": "uv build --all-packages --out-dir dist"}),
+    ]),
+    ("ci.yml", "build-smoke", ["name", "runs-on", "outputs", "steps"], [
+        (["checkout"], _CHECKOUT),
+        (["setup-uv"], _SETUP_UV),
+        (["build"], {"run": "uv build --all-packages --out-dir dist"}),
+        (["check", "build"], {"name": "发布 gate 演练（本地临时 tag，不 push）", "run": _REHEARSAL_RUN}),
+    ]),
+], ids=["release-build", "ci-build-smoke"])
+def test_the_check_runs_after_a_full_checkout_and_uv_before_the_build_it_guards_and_its_failure_fails_the_job(
+        workflow, job_id, keys, around):
+    """发布链在 tag 形态检查之后、构建之前以本次 tag 执行检查。日常 CI 在日常构建之后另做演练：工作树干净才往下，打下本地 v99.0.0 之后、
+    演练自己的构建之前执行检查，用完删去本地 tag；首行 `set -euo pipefail` 使检查失败时这一步以同一个退出码停下。两处的 checkout 都取回
+    全部 tag（浅克隆时脚本拒绝检查，这里在配置上先挡住）。执行检查的一步与所在的 job 按整份的键比，都没有 if 与 continue-on-error：
+    检查每次都执行，失败时这一步与 job 都失败。"""
+    job = _jobs(workflow)[job_id]
+    assert _typed((list(job), _around_the_check(job))) == _typed((keys, around))

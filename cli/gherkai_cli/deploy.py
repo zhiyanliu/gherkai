@@ -172,7 +172,7 @@ def add_parsers(sub, *, provider: object | None = None, provider_name: str | Non
     dp.add_argument(
         "--allow-data-version-change", action="store_true",
         help="放行数据版本变更：本次部署的数据版本与后端记下的不同，而后端里读到未结束的 run、或无法确认有几个时，"
-             "deploy 以退出码 2 结束、不改动账户；带本选项即继续部署。读取数据版本或数未结束的 run 失败时本选项不起作用",
+             "deploy 以退出码 2 结束、不改动账户；带本选项放行这一种情形。另有本选项不起作用的情形，见装上部署 provider 之后这一项的帮助",
     )
 
     # 说明按原样分行输出（RawDescriptionHelpFormatter）：默认的自动折行会在连字符处断开，把里面的删除命令拆成

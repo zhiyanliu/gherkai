@@ -516,15 +516,15 @@
     "semantic_hash": ""
   },
   "docs/adr/0037-distribution-and-packaging.md": {
-    "mtime": 1796492684.9167001,
-    "seen": 1796498881.5543308,
-    "ast_hash": "bd3a83e79009ddd48abed962482330e8",
+    "mtime": 1796499646.175376,
+    "seen": 1796500599.4618728,
+    "ast_hash": "9a08b75b6dcf38b88a4b192fe1fb2c6d",
     "semantic_hash": ""
   },
   "docs/adr/0038-worker-image-delivery.md": {
-    "mtime": 1796492860.2175848,
-    "seen": 1796498881.5543308,
-    "ast_hash": "bcc455d8eb75df4a5d6c417a76ddad3d",
+    "mtime": 1796498993.068689,
+    "seen": 1796500599.4618728,
+    "ast_hash": "e76b37c1ca489066bad5e0b2ccf7090e",
     "semantic_hash": ""
   },
   "cli/gherkai_cli/__init__.py": {
@@ -1104,9 +1104,9 @@
     "semantic_hash": ""
   },
   "cli/gherkai_cli/deploy.py": {
-    "mtime": 1796492684.9154162,
-    "seen": 1796498881.55407,
-    "ast_hash": "4b5f34b863990c11636c8be4361abb97",
+    "mtime": 1796499646.1748593,
+    "seen": 1796500599.461618,
+    "ast_hash": "f6002d926a78197c87c9ae51aeef9b32",
     "semantic_hash": ""
   },
   "cli/tests/test_deploy_cmd.py": {
@@ -1326,9 +1326,9 @@
     "semantic_hash": "b0a2b5dd030bc0c16720a0326bb04f58"
   },
   "docs/adr/0041-agent-facing-cli-affordances.md": {
-    "mtime": 1796492684.9171376,
-    "seen": 1796498881.554333,
-    "ast_hash": "ca126225ba9132225ecd37bce65a67f1",
+    "mtime": 1796499646.1758049,
+    "seen": 1796500599.461875,
+    "ast_hash": "84afc5a88d3ca047c2b8cb0303bf60ae",
     "semantic_hash": ""
   },
   "cli/tests/test_cli_json_contract.py": {
@@ -3342,9 +3342,9 @@
     "semantic_hash": ""
   },
   "cli/tests/test_image_labels.py": {
-    "mtime": 1796471181.4247801,
-    "seen": 1796472401.725686,
-    "ast_hash": "484911e378120c379bc0b91817d62c38",
+    "mtime": 1796499646.1751313,
+    "seen": 1796500599.461647,
+    "ast_hash": "10b2ca2c19ff39401691e623fd565788",
     "semantic_hash": ""
   },
   "cli/tests/test_cloud_worker_image.py": {
@@ -3408,9 +3408,9 @@
     "semantic_hash": ""
   },
   ".github/scripts/check_release_version.py": {
-    "mtime": 1796492684.9150307,
-    "seen": 1796498881.554058,
-    "ast_hash": "e76985d16dc939ad61692abc9ee26455",
+    "mtime": 1796499659.295445,
+    "seen": 1796500599.461605,
+    "ast_hash": "6118bddc013925023180f05d9bc35366",
     "semantic_hash": ""
   },
   ".github/scripts/stage_artifact.sh": {
@@ -3420,9 +3420,9 @@
     "semantic_hash": ""
   },
   "cli/tests/test_check_release_version.py": {
-    "mtime": 1796492684.9157503,
-    "seen": 1796498881.554084,
-    "ast_hash": "87c47ae1c5df9ce4ffe074eb83d4a3b1",
+    "mtime": 1796499659.295636,
+    "seen": 1796500599.461632,
+    "ast_hash": "07dfc765dae8fbb95eac03a3e7d9bd8c",
     "semantic_hash": ""
   },
   "cli/tests/_doctor_rows.py": {

@@ -61,7 +61,7 @@ def _git(cwd: Path, *args: str) -> str:
     r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, encoding="utf-8",
                        errors="surrogateescape", stdin=subprocess.DEVNULL)
     if r.returncode != 0:
-        raise CannotCheck(f"执行 git {' '.join(args)} 失败：{r.stderr.strip()}")
+        raise CannotCheck(f"执行 git {' '.join(args)} 失败：{r.stderr.strip()}。请在这个仓库的检出里执行（工作流里排在取代码之后），并确认 git 可用")
     return r.stdout
 
 
@@ -89,7 +89,7 @@ class Outcome:
 
 def evaluate(cwd: Path, tag: str) -> Outcome:
     if release_version(tag) is None:
-        raise CannotCheck(f"tag {tag} 不是 vX.Y.Z 形态，无法按版本号检查：只有正式发行的 tag 才能发行")
+        raise CannotCheck(f"tag {tag} 不是 vX.Y.Z 形态，无法按版本号检查：只有正式发行的 tag 才能发行，改用 vX.Y.Z 形态的 tag 再执行")
     tags = repo_tags(repo_root(cwd))
     if tag not in tags:
         raise CannotCheck(f"仓库里没有 tag {tag}，无法检查。先打下这个 tag 再执行")
