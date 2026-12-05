@@ -229,7 +229,7 @@ class WorkerSelfDescribeError(RuntimeError):
 
     def __init__(self, engine: str, returncode: int, stderr_tail: str, what: str):
         self.engine, self.returncode, self.stderr_tail = engine, returncode, stderr_tail
-        super().__init__(f"引擎 {engine} 的 {what}失败（退出码 {returncode}）：{stderr_tail}")
+        super().__init__(f"引擎 {engine} 的{what}失败（退出码 {returncode}）：{stderr_tail}")
 
 
 class WorkerIncompatibleError(RuntimeError):
@@ -377,9 +377,10 @@ def resolve_worker_cmd(engine: str, *, version: str | None) -> WorkerCmd:
             argv = shlex.split(raw)
         except ValueError as e:
             # 引号不配对之类：**不静默落到下一级**——使用方明确指了一个 worker，悄悄换成别的（或报「没装」）
-            # 是最难查的那种错。点名 env 让他修（miss 语义走同一条分叉：调用点退出码为 2 / plan 降级）。
+            # 是最难查的那种错。点名 env 让他修（miss 语义走同一条分叉：调用点退出码为 2 / plan 降级）。括号里的原因是这里写的
+            # 一句，覆盖分词失败的两种成因，不带分词器的原话（ADR 0039）。
             raise WorkerOverrideUnparsableError(
-                engine, f"env {env_key} 的值无法解析（{e}）：{raw!r}——修正引号，"
+                engine, f"env {env_key} 的值无法解析（引号没有配对，或末尾的反斜杠后面没有字符）：{raw!r}——修正它的写法，"
                         f"或 unset 它改用已安装的 worker") from e
         # 工作目录的覆写与拉起命令的覆写同一种读法：空或只含空白按没有给（继承当前进程 CWD），不把空串当作工作目录交给 worker
         raw_cwd = os.environ.get(f"GHERKAI_WORKER_{engine.upper()}_CWD")
@@ -641,7 +642,7 @@ def _ask_worker(engine: str, wc: WorkerCmd, flag: str, *, what: str, steps_dir: 
             engine, f"引擎 {engine} 的 worker 起不来（{e}）——用的是「{wc.source}」，该命令不可执行或工作目录不可用？"
         ) from e
     except subprocess.TimeoutExpired as e:
-        raise WorkerUnavailableError(engine, f"引擎 {engine} 的 {what}超时（{timeout_s:.0f}s）") from e
+        raise WorkerUnavailableError(engine, f"引擎 {engine} 的{what}超时（{timeout_s:.0f}s）") from e
     if proc.returncode != 0:
         # 报错的尾部不带末尾的换行：worker 的报错多以换行结尾，转述它的各处或在它之后另起一行写成因（能力自述这一步的 run、submit、
         # plan 与 list-deterministic；doctor 与 list-engines 把成因接在同一句里），或以它结束那一行（plan 的匹配查询），留着它就多出
@@ -653,18 +654,18 @@ def _ask_worker(engine: str, wc: WorkerCmd, flag: str, *, what: str, steps_dir: 
     except UnicodeDecodeError as e:
         # 解码与解析分开：不是 UTF-8 的输出谈不上是不是 JSON，照实说是编码不对；附带的开头里解不了的字节换成替换符（`_output_head`）
         raise WorkerUnavailableError(
-            engine, f"引擎 {engine} 的 {what}输出不是 UTF-8 编码的文本：{_output_head(proc.stdout)}") from e
+            engine, f"引擎 {engine} 的{what}输出不是 UTF-8 编码的文本：{_output_head(proc.stdout)}") from e
     try:
         return read_display_json(text)
     except NonStandardJsonConstant as e:
         # 说明点名是哪一个字面量：它多在不认识的键里、排在输出的末尾，截取的开头那一段看上去是合法的 JSON
         raise WorkerUnavailableError(
-            engine, f"引擎 {engine} 的 {what}输出非 JSON（其中的 {e.literal} 不属标准 JSON）：{_output_head(proc.stdout)}") from e
+            engine, f"引擎 {engine} 的{what}输出非 JSON（其中的 {e.literal} 不属标准 JSON）：{_output_head(proc.stdout)}") from e
     except UnreadableJsonValue as e:
         # 文本合 JSON 的文法，照实说是哪一种（「有超出双精度浮点数范围的数字」「有位数超出可读范围的整数」），不说成非 JSON
-        raise WorkerUnavailableError(engine, f"引擎 {engine} 的 {what}输出里{e}：{_output_head(proc.stdout)}") from e
+        raise WorkerUnavailableError(engine, f"引擎 {engine} 的{what}输出里{e}：{_output_head(proc.stdout)}") from e
     except ValueError as e:  # 文法不对：解码之后的文本不是合法的 JSON
-        raise WorkerUnavailableError(engine, f"引擎 {engine} 的 {what}输出非 JSON：{_output_head(proc.stdout)}") from e
+        raise WorkerUnavailableError(engine, f"引擎 {engine} 的{what}输出非 JSON：{_output_head(proc.stdout)}") from e
 
 
 def _output_head(stdout: bytes) -> str:
@@ -1157,13 +1158,13 @@ def match_deterministic(engine: str, items: list[dict], *, cli_version: str | No
     probes = _ask_worker(engine, wc, "--match-steps", what=what, steps_dir=steps_dir,
                          timeout_s=timeout_s, payload=json.dumps(items, ensure_ascii=False).encode("utf-8"))
     if not isinstance(probes, list):
-        raise WorkerAnswerError(engine, f"引擎 {engine} 的 {what}输出不是 JSON 数组")
+        raise WorkerAnswerError(engine, f"引擎 {engine} 的{what}输出不是 JSON 数组")
     if len(probes) != len(items):
-        raise WorkerAnswerError(engine, f"引擎 {engine} 的 {what}给出 {len(probes)} 条回答，查询的 step 有 {len(items)} 条")
+        raise WorkerAnswerError(engine, f"引擎 {engine} 的{what}给出 {len(probes)} 条回答，查询的 step 有 {len(items)} 条")
     for i, probe in enumerate(probes, start=1):
         problem = _match_answer_problem(probe)
         if problem:
-            raise WorkerAnswerError(engine, f"引擎 {engine} 的 {what}的第 {i} 条回答{problem}")
+            raise WorkerAnswerError(engine, f"引擎 {engine} 的{what}的第 {i} 条回答{problem}")
     return [_match_answer_known_part(probe) for probe in probes]
 
 

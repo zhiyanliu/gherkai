@@ -158,7 +158,7 @@ def test_ascii_stderr_writes_json_escapes_for_every_character_it_cannot_write(cl
     assert rc == 0
     assert err.decode("ascii") == (
         "\\uff08\\u6807\\u6ce8\\u964d\\u7ea7\\uff09\\u5f15\\u64ce novaact \\u7684\\u786e\\u5b9a\\u6027\\u547d\\u4e2d\\u67e5\\u8be2"
-        "\\u5931\\u8d25\\uff0c\\u8be5\\u5f15\\u64ce step \\u65e0\\u6d3e\\u53d1\\u6807\\u6ce8\\uff1a\\u5f15\\u64ce novaact \\u7684 "
+        "\\u5931\\u8d25\\uff0c\\u8be5\\u5f15\\u64ce step \\u65e0\\u6d3e\\u53d1\\u6807\\u6ce8\\uff1a\\u5f15\\u64ce novaact \\u7684"
         "\\u786e\\u5b9a\\u6027 step \\u67e5\\u8be2\\u8f93\\u51fa\\u975e JSON\\uff1a\\u300ccaf\\u00e9 \\ud83d\\ude00 "
         "\\u4e0d\\u662f JSON\\u300d\n")
     assert out.decode("ascii") == _on_ascii(_PLAN.replace("  ← 确定性: 说明\\udc00", ""))  # 那一步没有标注

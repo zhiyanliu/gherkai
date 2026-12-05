@@ -466,19 +466,15 @@ def test_every_entry_judges_engines_through_the_one_check(tmp_path, monkeypatch,
 def test_override_that_cannot_be_parsed_and_bad_timeout_keep_each_entry_order(tmp_path, monkeypatch, capsys, worker_env):
     """Nova 的显式拉起命令是 'unterminated（引号不配对）、同时 NOVA_ACT_TIMEOUT_S 是 abc：run 先报定位失败、不提超时配置，plan 与
     list-deterministic 先报超时配置不合法（plan 对定位不到降级，先定位会让它降级之后以 0 结束），三者都以退出码 2 结束、标准输出为空，
-    标准错误整份比对，一个子进程也没有起；list-engines 按定位在先记没有定位到，指引点名这个环境变量，并给出两条出路：修正引号，或取消
+    标准错误整份比对，一个子进程也没有起；list-engines 按定位在先记没有定位到，指引点名这个环境变量，并给出两条出路：修正它的写法，或取消
     它改用已安装的 worker。"""
     worker_env("novaact", "override")
     monkeypatch.setenv("NOVA_ACT_TIMEOUT_S", "abc")
     monkeypatch.chdir(tmp_path)
     feat = tmp_path / "n.feature"
     feat.write_text('Feature: f\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
-    try:  # 引号不配对时 shlex 给的原因，照它的原文转述
-        shlex.split("'unterminated")
-    except ValueError as e:
-        unparsable = str(e)
-    override = (f"env GHERKAI_WORKER_NOVAACT_CMD 的值无法解析（{unparsable}）：\"'unterminated\"——修正引号，或 unset 它改用已安装的 "
-                "worker")
+    override = ("env GHERKAI_WORKER_NOVAACT_CMD 的值无法解析（引号没有配对，或末尾的反斜杠后面没有字符）：\"'unterminated\"——修正它的写法，"
+                "或 unset 它改用已安装的 worker")
     timeout = "环境变量 NOVA_ACT_TIMEOUT_S 须是正整数秒（单个 AI 操作的时间上界），当前值：'abc'。改成整数秒（如 120），或删掉它使用默认值 120。"
     spawned = _record_spawns(monkeypatch)
     got = {argv[0]: cli_exit(capsys, argv) for argv in (["run", str(feat), "--no-report"], ["plan", str(feat)],
@@ -540,9 +536,9 @@ def test_stopping_entries_keep_their_own_wording_for_each_kind_of_failure(state,
         "missing": _NOT_FOUND_HINTS["novaact"],
         "unstartable": (f"引擎 novaact 的 worker 起不来（[Errno 13] Permission denied: '{tmp_path / 'notexec-novaact'}'）——用的是"
                         "「env GHERKAI_WORKER_NOVAACT_CMD」，该命令不可执行或工作目录不可用？"),
-        "notjson": "引擎 novaact 的 能力自述输出非 JSON：「hello, not json」",
-        "nonzero": "引擎 novaact 的 能力自述失败（退出码 3）：unrecognized arguments: --capabilities",
-        "steps_broken": "引擎 novaact 的 能力自述失败（退出码 1）：SyntaxError: steps/broken.py 加载失败",
+        "notjson": "引擎 novaact 的能力自述输出非 JSON：「hello, not json」",
+        "nonzero": "引擎 novaact 的能力自述失败（退出码 3）：unrecognized arguments: --capabilities",
+        "steps_broken": "引擎 novaact 的能力自述失败（退出码 1）：SyntaxError: steps/broken.py 加载失败",
     }[state]
     stopped = f"引擎运行时缺失，拒绝运行：{failure}" if state == "missing" else f"引擎 novaact 的 worker 自述失败，拒绝运行：{failure}"
     if state in ("nonzero", "steps_broken"):
@@ -630,7 +626,7 @@ def _relaying_worker(tmp_path: Path, monkeypatch, *, capabilities: _Answer | Non
     return calls
 
 
-_NOT_JSON = "引擎 novaact 的 能力自述输出非 JSON：「hello」"
+_NOT_JSON = "引擎 novaact 的能力自述输出非 JSON：「hello」"
 
 
 @pytest.mark.parametrize("entry, code, out, err, calls", [
@@ -665,7 +661,7 @@ def _shorten_the_wait_for(monkeypatch, flag: str) -> None:
     monkeypatch.setattr(subprocess, "run", run)
 
 
-_CAPABILITIES_TIMED_OUT = "引擎 novaact 的 能力自述超时（60s）"
+_CAPABILITIES_TIMED_OUT = "引擎 novaact 的能力自述超时（60s）"
 
 
 @pytest.mark.parametrize("hang, entry, code, out, err, calls", [
@@ -675,7 +671,7 @@ _CAPABILITIES_TIMED_OUT = "引擎 novaact 的 能力自述超时（60s）"
     ("capabilities", "submit", 2, [], f"{_SUBMIT_PROGRESS}引擎 novaact 的 worker 自述失败，拒绝运行：{_CAPABILITIES_TIMED_OUT}\n",
      [["--capabilities"]]),
     ("capabilities", "list-deterministic", 2, [], f"list-deterministic 失败：{_CAPABILITIES_TIMED_OUT}\n", [["--capabilities"]]),
-    ("match-steps", "plan", 0, _plan_tree(_NAVIGATION_STEP), f"{_MATCH_DEGRADED}引擎 novaact 的 确定性 step 查询超时（60s）\n",
+    ("match-steps", "plan", 0, _plan_tree(_NAVIGATION_STEP), f"{_MATCH_DEGRADED}引擎 novaact 的确定性 step 查询超时（60s）\n",
      [["--capabilities"], ["--match-steps"]]),
 ], ids=["capabilities-plan", "capabilities-run", "capabilities-submit", "capabilities-list_deterministic", "match_steps-plan"])
 def test_worker_that_does_not_answer_in_time_is_handled_like_one_that_cannot_be_had(hang, entry, code, out, err, calls, tmp_path,
@@ -699,7 +695,7 @@ _NO_SUCH_WORKER = ("引擎 novaact 的 worker 起不来（[Errno 2] No such file
 
 @pytest.mark.parametrize("worker, entry, code, out, err", [
     ("match_hello", "plan", 0, _plan_tree(_NAVIGATION_STEP),
-     f"{_MATCH_DEGRADED}引擎 novaact 的 确定性 step 查询输出非 JSON：「hello」\n"),
+     f"{_MATCH_DEGRADED}引擎 novaact 的确定性 step 查询输出非 JSON：「hello」\n"),
     ("no_such_file", "plan", 0, _plan_tree(_NAVIGATION_STEP), f"{_MATCH_DEGRADED}{_NO_SUCH_WORKER}\n"),
     ("no_such_file", "run", 2, [], f"{_RUN_PROGRESS}引擎 novaact 的 worker 自述失败，拒绝运行：{_NO_SUCH_WORKER}\n"),
     ("no_such_file", "list-deterministic", 2, [], f"list-deterministic 失败：{_NO_SUCH_WORKER}\n"),
@@ -723,7 +719,7 @@ def test_match_query_that_cannot_be_had_leaves_the_engine_unannotated(worker, en
     assert (got.code, parse_output(got.out), got.err, asked()) == (code, out, err, calls)
 
 
-_BOOM = "引擎 novaact 的 能力自述失败（退出码 3）：boom"
+_BOOM = "引擎 novaact 的能力自述失败（退出码 3）：boom"
 
 
 @pytest.mark.parametrize("entry, err", [
@@ -759,7 +755,7 @@ def test_self_description_with_a_non_json_constant_is_unavailable_at_every_entry
     line = _CAPABILITIES_WITH_FUTURE_KEY % literal
     assert len(line.encode()) < 200
     asked = _relaying_worker(tmp_path, monkeypatch, capabilities=(f"{line}\n".encode(), b"", 0))
-    unavailable = f"引擎 novaact 的 能力自述输出非 JSON（其中的 {literal} 不属标准 JSON）：「{line}」"
+    unavailable = f"引擎 novaact 的能力自述输出非 JSON（其中的 {literal} 不属标准 JSON）：「{line}」"
     got = []
     for entry in ("list-deterministic", "run", "submit", "plan"):
         e = cli_exit(capsys, _STOPPING_ENTRIES[entry])
@@ -792,12 +788,12 @@ _P_TEXT = str(WORKER_PROTOCOL_VERSION)
 _CAPS_LONG_HEAD = '{"schema_version": ' + _P_TEXT + ', "engine": "novaact", "min_grace_s": '
 _TARGETS_TEXT = '"targets": [{"device": "desktop", "ui_kinds": ["web"]}]'
 _UNREADABLE_CAPS = {
-    "caps_long_integer": ("引擎 novaact 的 能力自述输出里有位数超出可读范围的整数："
+    "caps_long_integer": ("引擎 novaact 的能力自述输出里有位数超出可读范围的整数："
                           "「" + _CAPS_LONG_HEAD + "1" * (200 - len(_CAPS_LONG_HEAD)) + "」"),
-    "caps_infinite_grace": ("引擎 novaact 的 能力自述输出里有超出双精度浮点数范围的数字："
+    "caps_infinite_grace": ("引擎 novaact 的能力自述输出里有超出双精度浮点数范围的数字："
                             '「{"schema_version": ' + _P_TEXT + ', "engine": "novaact", "min_grace_s": 1e400, ' + _TARGETS_TEXT
                             + ', "deterministic_steps": [], "model_id": "m"}」'),
-    "caps_infinite_in_a_step": ("引擎 novaact 的 能力自述输出里有超出双精度浮点数范围的数字："
+    "caps_infinite_in_a_step": ("引擎 novaact 的能力自述输出里有超出双精度浮点数范围的数字："
                                 '「{"schema_version": ' + _P_TEXT + ', "engine": "novaact", "min_grace_s": 31, ' + _TARGETS_TEXT
                                 + ', "deterministic_steps": [{"pattern": "^x$", "weight": 1e400}], "model_id": "m"}」'),
 }
@@ -989,7 +985,7 @@ def test_step_file_with_a_badly_typed_registration_stops_the_entry_at_loading_th
     monkeypatch.setenv("GHERKAI_WORKER_NOVAACT_CMD", f"{shlex.quote(sys.executable)} -m gherkai_worker_novaact")
     monkeypatch.chdir(tmp_path)
     (tmp_path / "n.feature").write_text(_NAVIGATION_FEATURE, encoding="utf-8")
-    failure = (f"引擎 novaact 的 能力自述失败（退出码 2）：worker: steps 文件加载失败：{tmp_path.resolve() / 'steps' / 'bad.py'}：ValueError: "
+    failure = (f"引擎 novaact 的能力自述失败（退出码 2）：worker: steps 文件加载失败：{tmp_path.resolve() / 'steps' / 'bad.py'}：ValueError: "
                f"{sentence}")
     prefix = {"plan": "引擎 novaact 的 worker 自述失败，plan 拒绝出结果：", "list-deterministic": "list-deterministic 失败："}[entry]
     assert cli_exit(capsys, [*_STOPPING_ENTRIES[entry], "--steps-dir", str(steps)]) == Exit(2, "", f"{prefix}{failure}\n{_CAUSES_LINE}\n")
@@ -1008,7 +1004,7 @@ def test_match_answer_with_a_number_that_cannot_be_read_degrades_plan(state, sai
     feat.write_text('@engine:novaact\nFeature: f\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
     rc = m.main(["plan", str(feat)])
     cap = capsys.readouterr()
-    assert (rc, cap.err) == (0, "（标注降级）引擎 novaact 的确定性命中查询失败，该引擎 step 无派发标注：引擎 novaact 的 确定性 step 查询输出里"
+    assert (rc, cap.err) == (0, "（标注降级）引擎 novaact 的确定性命中查询失败，该引擎 step 无派发标注：引擎 novaact 的确定性 step 查询输出里"
                                 f"{said}\n")
     assert _plan_tree_nodes(cap.out) == _plan_nodes_of_the_one_step(feat)  # 那一步不带标注
 
@@ -1040,7 +1036,7 @@ def test_match_answer_that_is_not_standard_json_degrades_plan(literal, tmp_path,
     got = cli_exit(capsys, ["plan", "n.feature"])
     assert (got.code, parse_output(got.out), got.err, asked()) == (
         0, _plan_tree(_NAVIGATION_STEP),
-        f"{_MATCH_DEGRADED}引擎 novaact 的 确定性 step 查询输出非 JSON（其中的 {literal} 不属标准 JSON）：「{literal}」\n",
+        f"{_MATCH_DEGRADED}引擎 novaact 的确定性 step 查询输出非 JSON（其中的 {literal} 不属标准 JSON）：「{literal}」\n",
         [["--capabilities"], ["--match-steps"]])
 
 
@@ -1058,14 +1054,14 @@ def test_listing_quotes_the_head_of_a_self_description_that_is_not_json_as_one_l
     第 67 个整个不显示）；末尾的换行不进括号。输出不是 UTF-8 的情形见 test_worker_output_that_is_not_utf8_is_said_to_be_not_utf8_text。"""
     asked = _relaying_worker(tmp_path, monkeypatch, capabilities=(output, b"", 0))
     got = cli_exit(capsys, ["list-deterministic", "--engine", "novaact"])
-    assert (got, asked()) == (Exit(2, "", f"list-deterministic 失败：引擎 novaact 的 能力自述输出非 JSON：「{head}」\n"),
+    assert (got, asked()) == (Exit(2, "", f"list-deterministic 失败：引擎 novaact 的能力自述输出非 JSON：「{head}」\n"),
                               [["--capabilities"]])
 
 
 # 替身 worker 写出的一段不是 UTF-8 的输出（0xff、0xfe 两个字节之后接「 not utf-8」与换行），与取不到的那一句里附带的开头：解不了的字节换成
 # 替换符，末尾的换行不进括号
 _NOT_UTF8_OUTPUT = b"\xff\xfe not utf-8\n"
-_CAPABILITIES_NOT_UTF8 = "引擎 novaact 的 能力自述输出不是 UTF-8 编码的文本：「\ufffd\ufffd not utf-8」"
+_CAPABILITIES_NOT_UTF8 = "引擎 novaact 的能力自述输出不是 UTF-8 编码的文本：「\ufffd\ufffd not utf-8」"
 
 
 @pytest.mark.parametrize("answering, entry", [
@@ -1096,7 +1092,7 @@ def test_worker_output_that_is_not_utf8_is_said_to_be_not_utf8_text(answering, e
              "hint": None, "reason": _CAPABILITIES_NOT_UTF8}], "", [["--capabilities"]]),
         ("capabilities", "list-deterministic"): (2, [], f"list-deterministic 失败：{_CAPABILITIES_NOT_UTF8}\n", [["--capabilities"]]),
         ("match-steps", "plan"): (0, _plan_tree(_NAVIGATION_STEP),
-                                  f"{_MATCH_DEGRADED}引擎 novaact 的 确定性 step 查询输出不是 UTF-8 编码的文本：「\ufffd\ufffd not utf-8」\n",
+                                  f"{_MATCH_DEGRADED}引擎 novaact 的确定性 step 查询输出不是 UTF-8 编码的文本：「\ufffd\ufffd not utf-8」\n",
                                   caps_then_match),
     }[(answering, entry)]
     out = json.loads(got.out) if entry == "list-engines --json" else parse_output(got.out)
@@ -1111,7 +1107,7 @@ def test_plan_quotes_the_head_of_a_match_answer_that_is_not_json_as_one_line_of_
     got = cli_exit(capsys, ["plan", "n.feature"])
     assert (got.code, parse_output(got.out), got.err, asked()) == (
         0, _plan_tree(_NAVIGATION_STEP),
-        f"{_MATCH_DEGRADED}引擎 novaact 的 确定性 step 查询输出非 JSON：「first\\u2028second\\u2029third\\x85fourth」\n",
+        f"{_MATCH_DEGRADED}引擎 novaact 的确定性 step 查询输出非 JSON：「first\\u2028second\\u2029third\\x85fourth」\n",
         [["--capabilities"], ["--match-steps"]])
 
 
@@ -1133,7 +1129,7 @@ def test_match_answer_out_of_contract_ends_plan_with_exit_2(state, problem, as_j
     feat.write_text('@engine:novaact\nFeature: f\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
     assert m.main(["plan", str(feat), *(["--json"] if as_json else [])]) == 2
     cap = capsys.readouterr()
-    assert (cap.out, cap.err) == ("", f"向引擎 worker 查询确定性 step 失败，plan 拒绝出结果：引擎 novaact 的 确定性 step 查询{problem}\n")
+    assert (cap.out, cap.err) == ("", f"向引擎 worker 查询确定性 step 失败，plan 拒绝出结果：引擎 novaact 的确定性 step 查询{problem}\n")
 
 
 @pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
@@ -1167,7 +1163,7 @@ def test_plan_relays_the_match_query_refusal_without_a_trailing_blank_line(tmp_p
     cap = capsys.readouterr()
     sentence = f"worker: 匹配查询的输入不合这个 worker 的 worker 协议版本 {WORKER_PROTOCOL_VERSION} 的形态，没有回答。"
     assert (cap.out, cap.err) == ("", "向引擎 worker 查询确定性 step 失败，plan 拒绝出结果（否则标注静默缺失，即定制 step 被悄悄换成 AI）："
-                                      f"引擎 novaact 的 确定性 step 查询失败（退出码 2）：{sentence}\n")
+                                      f"引擎 novaact 的确定性 step 查询失败（退出码 2）：{sentence}\n")
 
 
 def test_doctor_tail_line_follows_the_kind_of_miss_not_its_wording(tmp_path, monkeypatch, capsys, worker_env):
@@ -1331,7 +1327,7 @@ def _mixed_refusals(tmp_path: Path, nova: str, mid: str | None, *, outcome: str)
     elif mid == "missing":
         text += f"引擎运行时缺失，拒绝运行：{_NOT_FOUND_HINTS['midscene']}\n"
     if nova == "nonzero":
-        text += (f"引擎 novaact 的 worker 自述失败，{outcome}：引擎 novaact 的 能力自述失败（退出码 3）：unrecognized arguments: --capabilities\n"
+        text += (f"引擎 novaact 的 worker 自述失败，{outcome}：引擎 novaact 的能力自述失败（退出码 3）：unrecognized arguments: --capabilities\n"
                  f"{_CAUSES_LINE}\n")
     return text
 

@@ -488,14 +488,14 @@ def test_doctor_device_support_row_says_only_that_no_project_was_created(monkeyp
 def test_plan_degrade_note_says_the_cloud_backend_checks_targets_at_submission(tmp_path, monkeypatch, capsys):
     """plan 取不到能力自述、跳过目标核对时，提示里说云端后端在提交时按所选变体的登记拒绝不受支持的目标。"""
     def unavailable(engine, *a, **kw):
-        raise compose.WorkerUnavailableError(engine, f"引擎 {engine} 的 能力自述超时（60s）")  # compose 给超时的写法
+        raise compose.WorkerUnavailableError(engine, f"引擎 {engine} 的能力自述超时（60s）")  # compose 给超时的写法
 
     monkeypatch.setattr(compose, "query_capabilities", unavailable)
     monkeypatch.setattr(compose, "match_deterministic", unavailable)
     assert m.main(["plan", _feature(tmp_path, ANDROID)]) == 0
     [note] = [line for line in capsys.readouterr().err.splitlines() if line.startswith("（目标核对降级）")]
     assert note == ("（目标核对降级）引擎 novaact 的能力自述取不到，该引擎 job 的测试目标未核对——不受支持的目标仍会在执行前被拒绝："
-                    "本机后端由执行前预检拒绝，云端后端在提交时按所选变体的登记拒绝：引擎 novaact 的 能力自述超时（60s）")
+                    "本机后端由执行前预检拒绝，云端后端在提交时按所选变体的登记拒绝：引擎 novaact 的能力自述超时（60s）")
 
 
 # ---- 能力满足这个 run：每个引擎只拿自己的 job 核对，次序与本机执行前预检相同 ----

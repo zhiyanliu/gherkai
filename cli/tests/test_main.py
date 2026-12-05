@@ -826,7 +826,7 @@ def test_run_engine_self_describe_failure_refuses_to_run(tmp_path, monkeypatch, 
     spawned = _record_spawns(monkeypatch)
     got = cli_exit(capsys, ["run", str(feat), "--no-report"])
     assert (got, spawned) == (
-        Exit(2, "", f"{_plan_progress(feat, 'run')}引擎 novaact 的 worker 自述失败，拒绝运行：引擎 novaact 的 能力自述失败（退出码 2）："
+        Exit(2, "", f"{_plan_progress(feat, 'run')}引擎 novaact 的 worker 自述失败，拒绝运行：引擎 novaact 的能力自述失败（退出码 2）："
                     f"unrecognized arguments: --capabilities\n{_CAUSES_LINE}\n"),
         [[sys.executable, str(script), "--capabilities"]])
 
@@ -926,7 +926,7 @@ def test_local_submit_exits_2_when_engine_grace_cannot_be_read(tmp_path, monkeyp
     got = cli_exit(capsys, ["submit", str(feat), "--report-dir", "reports"])
     # 前缀与执行前预检、run 的宽限查询遇到同一种失败时相同（「拒绝运行」）：同一条命令里同一种失败不出两种说法
     assert got == Exit(2, "", "plan: 1 job(s)  (default_engine=novaact)\n"
-                              "引擎 novaact 的 worker 自述失败，拒绝运行：引擎 novaact 的 能力自述失败（退出码 3）：boom\n"
+                              "引擎 novaact 的 worker 自述失败，拒绝运行：引擎 novaact 的能力自述失败（退出码 3）：boom\n"
                               "（以 worker 自己的报错为准；若它只报了一句解析错误、没说原因，常见成因是 steps/ 目录里的文件加载失败，"
                               "或这个 worker 不认能力自述这个入口）\n")
     assert spawned == [[sys.executable, str(script), "--capabilities"]] * 2
@@ -2590,7 +2590,7 @@ def _steps_dir_with_file(tmp_path: Path) -> Path:
 
 # 匹配查询那一步 worker 以非零退出时 plan 停下的那一句在 worker 的报错之前的部分
 _MATCH_QUERY_REFUSED = ("向引擎 worker 查询确定性 step 失败，plan 拒绝出结果（否则标注静默缺失，即定制 step 被悄悄换成 AI）："
-                        "引擎 novaact 的 确定性 step 查询失败（退出码 2）：")
+                        "引擎 novaact 的确定性 step 查询失败（退出码 2）：")
 
 
 def test_plan_exits_2_when_user_steps_fail_to_load(tmp_path, monkeypatch, capsys):
@@ -2928,7 +2928,7 @@ def test_doctor_engine_whose_self_description_fails_or_has_no_protocol_version_i
     assert m.main(["doctor", "--json"]) == 2
     by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
     located = {e: f"python -m gherkai_worker_{e}（同 venv 模块 gherkai_worker_{e}）" for e in failures}
-    assert by[("engines", "novaact")]["detail"] == (f"{located['novaact']}；引擎 novaact 的 能力自述失败（退出码 2）：boom"
+    assert by[("engines", "novaact")]["detail"] == (f"{located['novaact']}；引擎 novaact 的能力自述失败（退出码 2）：boom"
                                                     f"{compose.SELF_DESCRIBE_CAUSES}")
     assert by[("engines", "midscene")]["detail"] == (f"{located['midscene']}；引擎 midscene 的 worker 的能力自述输出不是 JSON 对象，"
                                                      "读不出它的 worker 协议版本")
@@ -3617,7 +3617,7 @@ def test_doctor_cloud_worker_grace_skips_an_engine_whose_local_worker_is_unavail
     monkeypatch.setattr(m.compose, "read_task_def_stop_timeout",
                         lambda *a, **kw: (_ for _ in ()).throw(AssertionError("下限都没取到，不该去 describe")))
     grace = ("·", "backend.worker.grace", False,
-             "未查：midscene: 没有比，本机取不到它的最短收尾宽限：它的 worker 不可用（引擎 midscene 的 能力自述失败（退出码 2）："
+             "未查：midscene: 没有比，本机取不到它的最短收尾宽限：它的 worker 不可用（引擎 midscene 的能力自述失败（退出码 2）："
              "unrecognized arguments: --capabilities（以 worker 自己的报错为准；若它只报了一句解析错误、没说原因，常见成因是 steps/ "
              "目录里的文件加载失败，或这个 worker 不认能力自述这个入口））；novaact: 没有比，本机取不到它的最短收尾宽限：本机没有定位到"
              "它的 worker。只提交、不在本机执行时不需要本机 worker")
@@ -8052,7 +8052,7 @@ def test_plan_degrades_target_check_with_a_note_when_capabilities_unavailable(tm
 
     def boom(engine, *, steps_dir=None, **kw):
         asked.append(engine)
-        raise compose.WorkerUnavailableError(engine, f"引擎 {engine} 的 能力自述超时（60s）")  # compose 给超时的写法
+        raise compose.WorkerUnavailableError(engine, f"引擎 {engine} 的能力自述超时（60s）")  # compose 给超时的写法
 
     monkeypatch.setattr(m.compose, "query_capabilities", boom)
     feat = _det_feature(tmp_path)
@@ -8061,7 +8061,7 @@ def test_plan_degrades_target_check_with_a_note_when_capabilities_unavailable(tm
                  (1, f"job scope='{feat}:2' (name='s') engine=novaact target=desktop/web"), (2, f"scenario '{feat}:2'  (2 step)"),
                  (3, '[0] When "做点啥"'), (3, '[1] Then 页面地址匹配 "x"  ← 确定性: URL 断言')])
     assert (got.code, parse_output(got.out), got.err, asked) == (
-        0, [tree], "（标注降级）引擎 novaact 的能力自述取不到，命中的确定性 step 不按 scope 目标核对、一律标为确定性：引擎 novaact 的 能力自述"
+        0, [tree], "（标注降级）引擎 novaact 的能力自述取不到，命中的确定性 step 不按 scope 目标核对、一律标为确定性：引擎 novaact 的能力自述"
                    "超时（60s）\n", ["novaact"])
 
 

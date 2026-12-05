@@ -461,7 +461,8 @@ _MISMATCH = ("它的 worker 协议版本不同（引擎 midscene 的 worker（no
                      "（引擎 midscene 的 worker 起不来：[Errno 13] Permission denied）。只提交、不在本机执行时不需要本机 worker")),
     ("override-unparsable", ("✓", "backend.worker.grace", False,
                              "novaact: 收尾需 150s ≤ 云端停止宽限 600s；midscene: 没有比，本机取不到它的最短收尾宽限：它的拉起命令没有生效"
-                             "（env GHERKAI_WORKER_MIDSCENE_CMD 的值无法解析（No closing quotation）：'node \"unterminated'——修正引号，"
+                             "（env GHERKAI_WORKER_MIDSCENE_CMD 的值无法解析（引号没有配对，或末尾的反斜杠后面没有字符）：'node \"unterminated'"
+                             "——修正它的写法，"
                              "或 unset 它改用已安装的 worker）。只提交、不在本机执行时不需要本机 worker")),
     ("not-found", _NOVA_ONLY_GRACE),
 ], ids=["mismatch", "unavailable", "override-unparsable", "not-found"])
@@ -511,7 +512,7 @@ def test_cloud_grace_comparison_is_unchecked_when_no_resolved_engine_can_answer(
         raise compose.WorkerSelfDescribeError(engine, 1, "boom", "能力自述")
 
     monkeypatch.setattr(compose, "query_capabilities", caps)
-    reason = ("它的 worker 不可用（引擎 novaact 的 能力自述失败（退出码 1）：boom（以 worker 自己的报错为准；若它只报了一句解析错误、"
+    reason = ("它的 worker 不可用（引擎 novaact 的能力自述失败（退出码 1）：boom（以 worker 自己的报错为准；若它只报了一句解析错误、"
               "没说原因，常见成因是 steps/ 目录里的文件加载失败，或这个 worker 不认能力自述这个入口））")
     grace = ("·", "backend.worker.grace", False,
              "未查：midscene: 没有比，本机取不到它的最短收尾宽限：本机没有定位到它的 worker；"

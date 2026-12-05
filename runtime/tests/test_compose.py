@@ -108,8 +108,8 @@ def test_chain_miss_kind_is_structured_not_in_the_hint_wording(monkeypatch):
                                      reported_protocol_version=2),
      "引擎 novaact 的 worker 的能力自述不合 worker 协议版本 2 的约定：缺 targets（支持的测试目标）"),
     (compose.WorkerSelfDescribeError("novaact", 3, "boom\n", "能力自述"),
-     f"引擎 novaact 的 能力自述失败（退出码 3）：boom\n{compose.SELF_DESCRIBE_CAUSES}"),
-    (compose.WorkerUnavailableError("novaact", "引擎 novaact 的 能力自述超时（60s）"), "引擎 novaact 的 能力自述超时（60s）"),
+     f"引擎 novaact 的能力自述失败（退出码 3）：boom\n{compose.SELF_DESCRIBE_CAUSES}"),
+    (compose.WorkerUnavailableError("novaact", "引擎 novaact 的能力自述超时（60s）"), "引擎 novaact 的能力自述超时（60s）"),
     (ValueError("环境变量 NOVA_ACT_TIMEOUT_S 须是正整数秒"), "环境变量 NOVA_ACT_TIMEOUT_S 须是正整数秒"),
 ])
 def test_check_engine_located_but_unavailable_gives_the_fact_without_why_the_command_stopped(monkeypatch, failure, reason):
@@ -1046,7 +1046,7 @@ def test_a_known_number_read_as_infinite_is_unavailable(monkeypatch, novaact_env
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(payload))
     with pytest.raises(compose.WorkerUnavailableError) as ei:
         compose.query_capabilities("novaact", cli_version=_CLI)
-    assert str(ei.value) == f"引擎 novaact 的 能力自述输出里有超出双精度浮点数范围的数字：「{payload[:200].decode()}」"
+    assert str(ei.value) == f"引擎 novaact 的能力自述输出里有超出双精度浮点数范围的数字：「{payload[:200].decode()}」"
     assert compose._CAPABILITIES_CACHE == {}
 
 
@@ -1218,13 +1218,13 @@ def test_ask_worker_timeout_and_non_json_are_unavailable(monkeypatch, novaact_en
     monkeypatch.setattr(subprocess, "run", timeout)
     assert (outcome(compose.query_capabilities, "novaact", cli_version=_CLI),
             outcome(compose.match_deterministic, "novaact", query, cli_version=_CLI)) == (
-        Raised(compose.WorkerUnavailableError, "引擎 novaact 的 能力自述超时（60s）"),
-        Raised(compose.WorkerUnavailableError, "引擎 novaact 的 确定性 step 查询超时（60s）"))
+        Raised(compose.WorkerUnavailableError, "引擎 novaact 的能力自述超时（60s）"),
+        Raised(compose.WorkerUnavailableError, "引擎 novaact 的确定性 step 查询超时（60s）"))
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(b"Traceback (most recent call last):"))
     assert (outcome(compose.query_capabilities, "novaact", cli_version=_CLI),
             outcome(compose.match_deterministic, "novaact", query, cli_version=_CLI)) == (
-        Raised(compose.WorkerUnavailableError, "引擎 novaact 的 能力自述输出非 JSON：「Traceback (most recent call last):」"),
-        Raised(compose.WorkerUnavailableError, "引擎 novaact 的 确定性 step 查询输出非 JSON：「Traceback (most recent call last):」"))
+        Raised(compose.WorkerUnavailableError, "引擎 novaact 的能力自述输出非 JSON：「Traceback (most recent call last):」"),
+        Raised(compose.WorkerUnavailableError, "引擎 novaact 的确定性 step 查询输出非 JSON：「Traceback (most recent call last):」"))
     assert compose._CAPABILITIES_CACHE == {}
 
 
@@ -1242,7 +1242,7 @@ def test_non_standard_json_constants_in_worker_output_are_unavailable(monkeypatc
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(caps))
     with pytest.raises(compose.WorkerUnavailableError) as ei:
         compose.query_capabilities("novaact", cli_version=_CLI)
-    assert str(ei.value).startswith("引擎 novaact 的 能力自述输出非 JSON"), str(ei.value)
+    assert str(ei.value).startswith("引擎 novaact 的能力自述输出非 JSON"), str(ei.value)
     assert named in str(ei.value)
     assert str(ei.value).endswith(f"：「{caps[:200].decode()}」"), str(ei.value)
     assert compose._CAPABILITIES_CACHE == {}
@@ -1250,7 +1250,7 @@ def test_non_standard_json_constants_in_worker_output_are_unavailable(monkeypatc
         monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(answer))
         with pytest.raises(compose.WorkerUnavailableError) as ei:
             compose.match_deterministic("novaact", [{"keyword": None, "text": "x"}], cli_version=_CLI)
-        assert str(ei.value).startswith("引擎 novaact 的 确定性 step 查询输出非 JSON"), str(ei.value)
+        assert str(ei.value).startswith("引擎 novaact 的确定性 step 查询输出非 JSON"), str(ei.value)
         assert named in str(ei.value), answer
 
 
@@ -1262,7 +1262,7 @@ def test_output_that_is_not_json_for_other_reasons_does_not_name_a_literal(monke
         monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(out))
         with pytest.raises(compose.WorkerUnavailableError) as ei:
             compose.query_capabilities("novaact", cli_version=_CLI)
-        assert str(ei.value) == f"引擎 novaact 的 能力自述输出非 JSON：「{out.decode()}」"
+        assert str(ei.value) == f"引擎 novaact 的能力自述输出非 JSON：「{out.decode()}」"
 
 
 # 输出读不成时的两种说法（ADR 0037 决策 7「标准 JSON」条：说明照实写是哪一种）：解码不成的说不是 UTF-8 编码的文本，解码之后文法不对的说非 JSON
@@ -1300,18 +1300,18 @@ def test_output_head_is_shown_as_decoded_text_in_corner_brackets(monkeypatch, no
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(out))
     assert (outcome(compose.query_capabilities, "novaact", cli_version=_CLI),
             outcome(compose.match_deterministic, "novaact", [{"keyword": None, "text": "x"}], cli_version=_CLI)) == (
-        Raised(compose.WorkerUnavailableError, f"引擎 novaact 的 能力自述{said}：「{shown}」"),
-        Raised(compose.WorkerUnavailableError, f"引擎 novaact 的 确定性 step 查询{said}：「{shown}」"))
+        Raised(compose.WorkerUnavailableError, f"引擎 novaact 的能力自述{said}：「{shown}」"),
+        Raised(compose.WorkerUnavailableError, f"引擎 novaact 的确定性 step 查询{said}：「{shown}」"))
 
 
 @pytest.mark.parametrize("answer, items, message", [
-    (b"{}", 1, "引擎 novaact 的 确定性 step 查询输出不是 JSON 数组"),
-    (b'"x"', 1, "引擎 novaact 的 确定性 step 查询输出不是 JSON 数组"),
-    (b"[]", 1, "引擎 novaact 的 确定性 step 查询给出 0 条回答，查询的 step 有 1 条"),
-    (b"[null, null, null]", 2, "引擎 novaact 的 确定性 step 查询给出 3 条回答，查询的 step 有 2 条"),
-    (b'[null, "x"]', 2, "引擎 novaact 的 确定性 step 查询的第 2 条回答不是 JSON 对象或 null"),
-    (b"[1]", 1, "引擎 novaact 的 确定性 step 查询的第 1 条回答不是 JSON 对象或 null"),
-    (b"[[]]", 1, "引擎 novaact 的 确定性 step 查询的第 1 条回答不是 JSON 对象或 null"),
+    (b"{}", 1, "引擎 novaact 的确定性 step 查询输出不是 JSON 数组"),
+    (b'"x"', 1, "引擎 novaact 的确定性 step 查询输出不是 JSON 数组"),
+    (b"[]", 1, "引擎 novaact 的确定性 step 查询给出 0 条回答，查询的 step 有 1 条"),
+    (b"[null, null, null]", 2, "引擎 novaact 的确定性 step 查询给出 3 条回答，查询的 step 有 2 条"),
+    (b'[null, "x"]', 2, "引擎 novaact 的确定性 step 查询的第 2 条回答不是 JSON 对象或 null"),
+    (b"[1]", 1, "引擎 novaact 的确定性 step 查询的第 1 条回答不是 JSON 对象或 null"),
+    (b"[[]]", 1, "引擎 novaact 的确定性 step 查询的第 1 条回答不是 JSON 对象或 null"),
 ])
 def test_match_answer_not_one_object_or_null_per_step_is_out_of_contract(monkeypatch, novaact_env_cmd, answer, items, message):
     """匹配查询的回答解析得出而不是与查询的 step 逐条对应的数组（不是数组、条数不同、有一条既不是对象也不是 null）：回答取到了而不合
@@ -1353,7 +1353,7 @@ def test_match_answer_entry_that_is_none_of_the_three_results_is_out_of_contract
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(answer))
     with pytest.raises(compose.WorkerAnswerError) as ei:
         compose.match_deterministic("novaact", [{"keyword": None, "text": "a"}, {"keyword": None, "text": "b"}], cli_version=_CLI)
-    assert str(ei.value) == f"引擎 novaact 的 确定性 step 查询的第 2 条回答{problem}"
+    assert str(ei.value) == f"引擎 novaact 的确定性 step 查询的第 2 条回答{problem}"
 
 
 def test_match_answer_of_one_object_or_null_per_step_is_returned(monkeypatch, novaact_env_cmd):
@@ -1390,11 +1390,11 @@ def test_self_describe_failure_quotes_the_worker_error_without_its_trailing_newl
     with pytest.raises(compose.WorkerSelfDescribeError) as ei:
         compose.query_capabilities("novaact", cli_version=_CLI)
     assert ei.value.stderr_tail == tail
-    assert str(ei.value) == f"引擎 novaact 的 能力自述失败（退出码 3）：{tail}"
+    assert str(ei.value) == f"引擎 novaact 的能力自述失败（退出码 3）：{tail}"
     with pytest.raises(compose.WorkerSelfDescribeError) as ei:
         compose.match_deterministic("novaact", [{"keyword": None, "text": "x"}], cli_version=_CLI)
     assert ei.value.stderr_tail == tail
-    assert str(ei.value) == f"引擎 novaact 的 确定性 step 查询失败（退出码 3）：{tail}"
+    assert str(ei.value) == f"引擎 novaact 的确定性 step 查询失败（退出码 3）：{tail}"
 
 
 def test_self_describe_failure_tail_keeps_the_last_characters_of_the_error_itself(monkeypatch, novaact_env_cmd, fresh_caps_cache):
