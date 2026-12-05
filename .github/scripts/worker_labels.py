@@ -91,20 +91,30 @@ def build_args(self_description: object, engine: str) -> list[tuple[str, str]]:
 def read_self_description(engine: str, image: str) -> object:
     """在镜像里执行 worker 的能力自述（不需要 AWS，不挂 steps 目录），返回解析出的 JSON。worker 的 stderr 原样留在构建日志里。
 
-    与命令行工具读能力自述同一种读法（ADR 0036「5.」）：输出按 UTF-8 严格解码之后按标准 JSON 解析。解码不了、开头带 BOM 的都按不是
-    JSON 失败：字节串直接交给 json.loads 时，它会自行认出 BOM 与 UTF-16、UTF-32 并照常读出，命令行工具对同一份输出却读不出。NaN、
-    Infinity、-Infinity 不属标准 JSON，出现在任何位置（含不认识的键里）同样按不是 JSON 失败，说明点名读到的是哪一个。"""
+    输出按 UTF-8 严格解码之后按会被写回记录的内容的标准 JSON 读法读（`wire.read_record_json`，ADR 0037 决策 7「读的一方」的「标准 JSON」
+    条）：算出的能力标注要记进对应关系记录。与两个引擎 Dockerfile 里 final stage 的构建核对同一条规则（Midscene 一侧的数字按双精度读，见
+    那份 Dockerfile 的注释）。命令行工具读能力自述用的是只供显示的内容的读法（ADR 0036「4.」「回答的读法」条），照收不成对的代理项，这里
+    不收。读不成时说明照实写是哪一种，不带解码器或解析器的原话（原错误留在异常链上）：解码不了的说不是 UTF-8 编码的文本；开头带 BOM 的
+    与文法不对的一样说不是合法的 JSON（字节串直接交给 json.loads 时，它会自行认出 BOM 与 UTF-16、UTF-32 并照常读出，命令行工具对同一份
+    输出却读不出）；NaN、Infinity、-Infinity 不属标准 JSON，出现在任何位置（含不认识的键里）同样按不是 JSON 失败，说明点名读到的是
+    哪一个；文法合法而读不成的三种（读成无穷的数字、不成对的代理项、超出可读范围的整数）各说各的，不说成不是 JSON。"""
     cmd = ["docker", "run", "--rm", "--platform", "linux/amd64", image, *WORKER_COMMAND[engine], "--capabilities"]
     proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=False)
     if proc.returncode != 0:
         raise LabelError(f"在镜像 {image} 里执行 {engine} worker 的能力自述失败，退出码 {proc.returncode}")
     wire = _wire()
     try:
-        return json.loads(proc.stdout.decode("utf-8"), parse_constant=wire.reject_non_json_constant)
+        text = proc.stdout.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise LabelError(f"镜像 {image} 里 {engine} worker 的能力自述不是 UTF-8 编码的文本") from e
+    try:
+        return wire.read_record_json(text)
     except wire.NonStandardJsonConstant as e:
-        raise LabelError(f"镜像 {image} 里 {engine} worker 的能力自述不是 JSON：其中的 {e.literal} 不属标准 JSON") from None
-    except ValueError as e:  # UnicodeDecodeError 也是 ValueError 的子类
-        raise LabelError(f"镜像 {image} 里 {engine} worker 的能力自述不是 JSON：{e}") from None
+        raise LabelError(f"镜像 {image} 里 {engine} worker 的能力自述不是 JSON：其中的 {e.literal} 不属标准 JSON") from e
+    except wire.UnreadableJsonValue as e:  # 文字是陈述哪一种的半句（「有……」）
+        raise LabelError(f"镜像 {image} 里 {engine} worker 的能力自述里{e}") from e
+    except ValueError as e:
+        raise LabelError(f"镜像 {image} 里 {engine} worker 的能力自述不是合法的 JSON") from e
 
 
 def main(argv: list[str] | None = None) -> int:

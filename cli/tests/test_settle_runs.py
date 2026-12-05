@@ -89,6 +89,28 @@ def _create(root: Path, run_id: str, holders: list, *, deadline: datetime = FUTU
     return holder
 
 
+# 按标准 JSON 读不成的运行态（ADR 0037 决策 7「读的一方」的「标准 JSON」条）：id →（在合法的运行态末尾的 `}` 之前接上的一段原样 JSON
+# 文本，读不出的那一句里括号中的说明）。接上的是一个不认识的顶层键，run 级状态与各 job 照旧读得出；NaN 一类字面量说成不是合法的 JSON，
+# 文法合法而读不成的三种（读成无穷的数字、不成对的代理项、超出可读范围的整数）照实说是哪一种
+NON_STANDARD_STATE = {
+    "nan": (', "later_key": NaN', "运行态不是合法的 JSON"),
+    "infinity": (', "later_key": [Infinity]', "运行态不是合法的 JSON"),
+    "negative-infinity": (', "later_key": -Infinity', "运行态不是合法的 JSON"),
+    "nan-overridden-by-a-later-key": (', "later_key": NaN, "later_key": 1', "运行态不是合法的 JSON"),
+    "overflowing-number": (', "later_key": 1e400', "运行态里有超出双精度浮点数范围的数字"),
+    "lone-surrogate": (', "later_key": "\\ud800"', "运行态里有不成对的代理项"),
+    "long-integer": (', "later_key": ' + "1" * 4301, "运行态里有位数超出可读范围的整数"),
+}
+
+
+def _append_to_state(root: Path, run_id: str, extra: str) -> None:
+    """在这个 run 的 run_state.json 末尾的 `}` 之前接上 extra（原样的一段 JSON 文本）。"""
+    path = root / run_id / "run_state.json"
+    text = path.read_text(encoding="utf-8").rstrip()
+    assert text.endswith("}")
+    path.write_text(text[:-1] + extra + "}", encoding="utf-8")
+
+
 def _bytes(root: Path, run_id: str) -> dict[str, bytes]:
     d = root / run_id
     return {name: (d / name).read_bytes() for name in sorted(os.listdir(d)) if (d / name).is_file()}
@@ -102,6 +124,13 @@ def _row(out: str, key: str) -> list[str]:
     """人读表格里含 key 的那一行的各格（去掉框线与两侧空白）。"""
     line = next(ln for ln in out.splitlines() if key in ln)
     return [c.strip() for c in line.split("│")[1:-1]]
+
+
+def _one_table(out: str) -> list[list[str]]:
+    """整份人读输出恰是一张表时，逐格读出它的表头与各行（去掉框线与两侧空白，不比排版）；表格之外只有上、中、下三条框线、没有别的行。"""
+    lines = out.splitlines()
+    assert [ln[:1] for ln in lines if "│" not in ln] == ["╭", "├", "╰"], out
+    return [[c.strip() for c in ln.split("│")[1:-1]] for ln in lines if "│" in ln]
 
 
 def _lock_state(path: Path) -> run_dir.LockState:
@@ -204,6 +233,26 @@ def test_settle_runs_lists_every_local_reason_in_the_table_and_in_json(tmp_path,
             "staging_dirs": [{"name": busy.name, "outcome": "skipped", "reason": "held"}]}
     finally:
         os.close(busy_fd)
+
+
+@pytest.mark.parametrize("case", list(NON_STANDARD_STATE))
+def test_settle_runs_skips_a_run_whose_state_is_not_standard_json(case, tmp_path, capsys, holders):
+    """运行态按标准 JSON 读不成（执行它的进程已退出，其余照常时本该被处置）：与运行态损坏同一支，跳过、不处置，人读表格的原因列与
+    --json 的 reason 都与损坏的运行态相同，退出码 0、标准错误为空，记录字节不变。人读输出恰是表头与这一行，--json 比整份文档。"""
+    root = tmp_path / "reports"
+    run_id = "20300101T000000Z-aaaaaa"
+    _create(root, run_id, holders, deadline=PAST).release()
+    extra, why = NON_STANDARD_STATE[case]
+    _append_to_state(root, run_id, extra)
+    before = _bytes(root, run_id)
+    rc, out, err = _settle(capsys, "--report-dir", str(root))
+    assert (rc, err) == (0, "")
+    assert _one_table(out) == [["run_id", "处置", "原因"], [run_id, "跳过", f"运行状态记录读不出（{why}）：{UNREADABLE_REMEDY}"]]
+    rc, out, err = _settle(capsys, "--report-dir", str(root), "--json")
+    assert (rc, err) == (0, "")
+    assert json.loads(out) == {"backend": "local", "report_dir": str(root.resolve()), "dry_run": False,
+                               "runs": [{"run_id": run_id, "outcome": "skipped", "reason": "unreadable"}], "staging_dirs": []}
+    assert _bytes(root, run_id) == before
 
 
 def _in_another_format(root: Path, run_id: str, header: str) -> None:
@@ -327,6 +376,52 @@ def test_settle_runs_json_reports_settled_runs_with_report_written(tmp_path, cap
     assert _state(root, "20300101T000000Z-aaaaaa").status is Status.ABORTED
 
 
+# 读不成的判定明细（ADR 0037 决策 7「读的一方」的「标准 JSON」条）：id →（由一份合约定的明细文本（以 `}` 结束）得出存下的字节，报告没有
+# 生成时说明里的那一句）。不是 UTF-8 编码的文本、文法不对或带 NaN 一类字面量的，都不带解码器与解析器的原话；文法合法而读不成的三种照实说
+# 是哪一种。本机与云端（`test_settle_cloud`）用同一张表
+_NON_STANDARD_DETAIL_SAID = {
+    "not-utf-8": (lambda text: b"\xff\xfe" + text.encode("utf-8"), "判定明细不是 UTF-8 编码的文本"),
+    "broken": (lambda text: text[:-1].encode("utf-8"), "判定明细不是合法的 JSON"),
+    "nan": (lambda text: (text[:-1] + ', "later_key": NaN}').encode("utf-8"), "判定明细不是合法的 JSON"),
+    "overflowing-number": (lambda text: (text[:-1] + ', "later_key": 1e400}').encode("utf-8"),
+                           "判定明细里有超出双精度浮点数范围的数字"),
+    "lone-surrogate": (lambda text: (text[:-1] + ', "later_key": "\\ud800"}').encode("utf-8"), "判定明细里有不成对的代理项"),
+    "long-integer": (lambda text: (text[:-1] + ', "later_key": ' + "1" * 4301 + "}").encode("utf-8"),
+                     "判定明细里有位数超出可读范围的整数"),
+}
+
+
+@pytest.mark.parametrize("case", list(_NON_STANDARD_DETAIL_SAID))
+def test_settle_runs_says_which_kind_when_a_named_detail_cannot_be_read(tmp_path, capsys, holders, case):
+    """执行它的进程已退出的 run，一个 job 已结束、点名的那一份判定明细读不成（不是 UTF-8 编码的文本，或按标准 JSON 读不成）：处置照样
+    写成，报告没有生成，说明照实写是哪一种（ADR 0037 决策 7「读的一方」的「标准 JSON」条）。--json 的标准错误恰是那一句，结果里
+    report_written 为 false。"""
+    from gherkai_core.model import JobResult
+    from gherkai_core.serialize import job_result_to_dict
+
+    root = tmp_path / "reports"
+    run_id = "20300101T000000Z-aaaaaa"
+    holder = Holder()
+    holders.append(holder)
+    jobs = _jobs(2)
+    meta = RunMeta(run_id=run_id, created_at="2030-01-01T00:00:00+00:00", jobs=jobs, deadline_at=instant_to_iso(FUTURE),
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
+    state = RunState(run_id=run_id, status=Status.RUNNING, started_at="2030-01-01T00:00:00+00:00", jobs={
+        jobs[0].scope_id: JobState(jobs[0].scope_id, Status.PASSED, claimed_at="2030-01-01T00:00:01+00:00",
+                                   result_id="0123456789abcdef"),
+        jobs[1].scope_id: JobState(jobs[1].scope_id, Status.RUNNING, claimed_at="2030-01-01T00:00:01+00:00")})
+    LocalRunStore(root, lock_holder=holder).create_run(meta, state)
+    holder.release()
+    write, said = _NON_STANDARD_DETAIL_SAID[case]
+    detail = root / run_id / "jobs" / "0123456789abcdef.json"
+    detail.parent.mkdir()
+    detail.write_bytes(write(json.dumps(job_result_to_dict(JobResult(job=jobs[0], status=Status.PASSED)))))
+    rc, out, err = _settle(capsys, run_id, "--report-dir", str(root), "--json")
+    assert (rc, err) == (0, f"本命令已把 run {run_id} 记为已结束，报告没有生成：这个 run 的记录读不出：{said}。\n")
+    assert json.loads(out)["runs"] == [
+        {"run_id": run_id, "outcome": "settled", "reason": "advancer_exited", "report_written": False}]
+
+
 def test_settle_runs_without_a_report_says_so_in_the_outcome_column(tmp_path, capsys, holders):
     root = tmp_path / "reports"
     run_id = "20300101T000000Z-aaaaaa"
@@ -395,6 +490,36 @@ def test_settle_runs_lock_held_without_a_readable_definition(tmp_path, capsys, h
     rc, out, _ = _settle(capsys, run_id, "--report-dir", str(root))
     assert rc == 0
     assert _row(out, run_id) == [run_id, "跳过", f"{HELD_BY_SOMEONE}；提交记录不完整或形态不对，不知道它允许运行到什么时候"]
+
+
+# 按标准 JSON 读不成的提交记录（run_meta.json）：id → 在末尾的 `}` 之前接上的一段原样 JSON 文本，接上的是一个不认识的顶层键
+NON_STANDARD_DEFINITION = {
+    "nan": ', "later_key": NaN',
+    "lone-surrogate": ', "later_key": "\\ud800"',
+    "long-integer": ', "later_key": ' + "1" * 4301,
+}
+
+
+@pytest.mark.parametrize("case", list(NON_STANDARD_DEFINITION))
+def test_a_definition_that_is_not_standard_json_is_read_as_malformed_by_settle_runs_and_status(case, tmp_path, capsys, holders):
+    """提交记录按标准 JSON 读不成（ADR 0037 决策 7「读的一方」的「标准 JSON」条）：与提交记录形态不对同一支。持有者还在时 settle-runs
+    跳过它（退出码 0、标准错误为空，人读输出恰是表头与这一行），原因列说不知道它允许运行到什么时候；status 与 status --json 以退出码 2
+    结束、标准输出为空、标准错误恰是不能显示它的那一句。记录字节不变。"""
+    root = tmp_path / "reports"
+    run_id = "20300101T000000Z-aaaaaa"
+    _create(root, run_id, holders)
+    path = root / run_id / "run_meta.json"
+    text = path.read_text(encoding="utf-8").rstrip()
+    path.write_text(text[:-1] + NON_STANDARD_DEFINITION[case] + "}", encoding="utf-8")
+    before = _bytes(root, run_id)
+    rc, out, err = _settle(capsys, run_id, "--report-dir", str(root))
+    assert (rc, err) == (0, "")
+    assert _one_table(out) == [["run_id", "处置", "原因"],
+                               [run_id, "跳过", f"{HELD_BY_SOMEONE}；提交记录不完整或形态不对，不知道它允许运行到什么时候"]]
+    for flags in ((), ("--json",)):
+        assert _status(capsys, run_id, "--report-dir", str(root), *flags) == (
+            2, "", f"run {run_id} 的提交记录不完整或形态不对，本命令不能显示它。\n"), flags
+    assert _bytes(root, run_id) == before
 
 
 def test_settle_runs_leaves_out_a_run_removed_after_listing_and_goes_on(tmp_path, capsys, holders, monkeypatch):
@@ -1181,6 +1306,25 @@ def test_status_wait_on_an_unreadable_state_exits_2_like_status_without_waiting(
     assert _bytes(root, run_id) == before
 
 
+@pytest.mark.parametrize("case", list(NON_STANDARD_STATE))
+def test_status_on_a_state_that_is_not_standard_json_exits_2_in_all_four_forms(case, tmp_path, capsys, holders, monkeypatch):
+    """运行态里一个不认识的键按标准 JSON 读不成，run 级状态与 job 都是 passed：status、status --json、status --wait、status --wait --json
+    都落到运行态读不出的那一支，以退出码 2 结束、标准输出为空、标准错误恰是那一句（括号里是产品语言的说明，不带解释器的原话），不等待，
+    记录字节不变。"""
+    root = tmp_path / "reports"
+    run_id = "20300101T000000Z-aaaaaa"
+    _create(root, run_id, holders, statuses=(Status.PASSED,)).release()
+    extra, why = NON_STANDARD_STATE[case]
+    _append_to_state(root, run_id, extra)
+    before = _bytes(root, run_id)
+    monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("运行态读不出时不等待"))
+    told = (f"run {run_id} 的运行状态记录读不出（{why}），本命令不能显示它：settle-runs 与 status --wait 不改动这个 run 的记录，"
+            f"确认不需要之后可以手工移走 run 目录 {root.resolve() / run_id}。\n")
+    for flags in ((), ("--json",), ("--wait",), ("--wait", "--json")):
+        assert _status(capsys, run_id, "--report-dir", str(root), *flags) == (2, "", told), flags
+    assert _bytes(root, run_id) == before
+
+
 @pytest.mark.parametrize("machine", [False, True], ids=["text", "json"])
 def test_status_wait_with_an_unavailable_lock_and_no_deadline_exits_2_without_waiting(machine, tmp_path, capsys, holders,
                                                                                        monkeypatch):
@@ -1959,6 +2103,25 @@ def test_explain_on_an_unreadable_state_exits_2_with_the_same_sentence_as_status
     before = _bytes(root, run_id)
     why = "运行态不是合法的 JSON"  # 解析器的报错原文不进说明
     assert cli_exit(capsys, ["explain", run_id, "--report-dir", str(root)]) == Exit(2, "", _cannot_show(root, run_id, why))
+    assert _bytes(root, run_id) == before
+
+
+@pytest.mark.parametrize("case", list(NON_STANDARD_STATE))
+def test_explain_on_a_state_that_is_not_standard_json_exits_2_with_the_same_sentence_as_status(case, tmp_path, capsys, holders):
+    """本机 explain 与 explain --json 遇到按标准 JSON 读不成的运行态（run 已结束、job 是 passed）：与本机 status 同一句、退出码 2、
+    标准输出为空，记录字节不变。"""
+    root = tmp_path / "reports"
+    run_id = "20300101T000000Z-aaaaaa"
+    _create(root, run_id, holders, statuses=(Status.PASSED,)).release()
+    extra, why = NON_STANDARD_STATE[case]
+    _append_to_state(root, run_id, extra)
+    before = _bytes(root, run_id)
+    told = (f"run {run_id} 的运行状态记录读不出（{why}），本命令不能显示它：settle-runs 与 status --wait 不改动这个 run 的记录，"
+            f"确认不需要之后可以手工移走 run 目录 {root.resolve() / run_id}。\n")
+    for flags in ((), ("--json",)):
+        rc = m.main(["explain", run_id, "--report-dir", str(root), *flags])
+        cap = capsys.readouterr()
+        assert (rc, cap.out, cap.err) == (2, "", told), flags
     assert _bytes(root, run_id) == before
 
 

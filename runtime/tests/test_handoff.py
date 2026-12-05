@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from gherkai_core.model import AppRef, DeviceFarmRequest, Job, Scenario, Step, StepArgument, Target
+from gherkai_core.wire import IntegerTooLong, NonStandardJsonConstant, UnwritableJson
 from gherkai_runtime import handoff
 
 _SECRET = "tok-3f9c1a"
@@ -158,16 +159,64 @@ def _without_app_location(line: bytes) -> bytes:
     (lambda: b"not json\n", handoff.decode_watch_input),
     (lambda: b"[1, 2]\n", handoff.decode_watch_input),
     (lambda: b'{"run_id": "\x80"}\n', handoff.decode_advancer_report),
+    # 按 UTF-8 严格解码：开头的 BOM 留在文本里，读不成
+    (lambda: b"\xef\xbb\xbf" + handoff.encode_watch_input(_watch_input()), handoff.decode_watch_input),
     (lambda: json.dumps({k: v for k, v in json.loads(handoff.encode_watch_input(_watch_input())).items()
                          if k != "runs_table"}).encode(), handoff.decode_watch_input),
     (lambda: json.dumps({**json.loads(handoff.encode_watch_input(_watch_input())), "ttl": 60}).encode(),
      handoff.decode_watch_input),
     (lambda: handoff.encode_watch_report(handoff.WatchReport("https://x", "https://x/w")), handoff.decode_advancer_report),
     (lambda: _without_app_location(handoff.encode_advancer_input(_advancer_input())), handoff.decode_advancer_input),
-], ids=["not-json", "not-object", "not-utf8", "missing-key", "extra-key", "other-message", "plan-form-job"])
+], ids=["not-json", "not-object", "not-utf8", "byte-order-mark", "missing-key", "extra-key", "other-message", "plan-form-job"])
 def test_decoders_reject_malformed_lines_with_value_error(make_line, decode):
     with pytest.raises(ValueError):
         decode(make_line())
+
+
+# 四种交接消息：消息名 →（合约定的一行，换掉一个数值字段时找的那一段，换掉一个字符串字段时找的那一段）。WatchInput 没有数值字段，换的是
+# 一个取值为 null 的字段
+_HANDOFF_LINES = {
+    "AdvancerInput": (lambda: handoff.encode_advancer_input(_advancer_input()), handoff.decode_advancer_input,
+                      '"max_concurrency":4', '"region":"us-west-2"'),
+    "AdvancerReport": (lambda: handoff.encode_advancer_report(
+                           handoff.AdvancerReport(run_id="r", public_url=None, exit_code=0, message=None)),
+                       handoff.decode_advancer_report, '"exit_code":0', '"message":null'),
+    "WatchInput": (lambda: handoff.encode_watch_input(_watch_input()), handoff.decode_watch_input,
+                   '"region":null', '"profile":"dev"'),
+    "WatchReport": (lambda: handoff.encode_watch_report(handoff.WatchReport(public_url="https://x", warmup_url=None)),
+                    handoff.decode_watch_report, '"exit_code":0', '"message":null'),
+}
+
+# 换上的取值：id →（换的是数值字段还是字符串字段，换上的原文的字节，说明里消息名之后的部分，异常链上原错误的类型）
+_NON_STANDARD_VALUES = {
+    "not-utf-8": ("string", b'"\xff\xfe"', "不是 UTF-8 编码的文本", UnicodeDecodeError),
+    "not-json": ("number", b"nan", "不是合法的 JSON", json.JSONDecodeError),
+    "nan": ("number", b"NaN", "不是合法的 JSON", NonStandardJsonConstant),
+    "negative-infinity": ("number", b"-Infinity", "不是合法的 JSON", NonStandardJsonConstant),
+    "overflowing-number": ("number", b"1e400", "里有超出双精度浮点数范围的数字", UnwritableJson),
+    "lone-surrogate": ("string", b'"\\ud800"', "里有不成对的代理项", UnwritableJson),
+    "long-integer": ("number", b"1" * 4301, "里有位数超出可读范围的整数", IntegerTooLong),
+}
+
+
+@pytest.mark.parametrize("message", list(_HANDOFF_LINES))
+@pytest.mark.parametrize("case", list(_NON_STANDARD_VALUES))
+def test_decoders_read_lines_as_standard_json(message, case, capsys):
+    """四种交接消息都按 UTF-8 严格解码、按标准 JSON 读（ADR 0037 决策 7「读的一方」的「标准 JSON」条）：一个已知字段的取值换成不是 UTF-8
+    的字节、文法不对的写法、NaN 一类字面量、读成无穷的数字、不成对的代理项或超出可读范围的整数时，解码函数以 ValueError 拒绝，异常的说明
+    恰是点名这种消息与这一种的一句，不带解码器或解析器的原话（原错误留在异常链上）；文法合法而读不成的后三种照实说是哪一种，不说成不是
+    合法的 JSON。解码函数自己不向标准输出与标准错误写任何东西。"""
+    encode, decode, number_field, string_field = _HANDOFF_LINES[message]
+    kind, written, said, cause = _NON_STANDARD_VALUES[case]
+    field = number_field if kind == "number" else string_field
+    line = encode()
+    assert line.count(field.encode()) == 1
+    tampered = line.replace(field.encode(), field.split(":", 1)[0].encode() + b":" + written)
+    with pytest.raises(ValueError) as e:
+        decode(tampered)
+    assert str(e.value) == f"交接消息 {message} {said}"
+    assert type(e.value.__cause__) is cause
+    assert capsys.readouterr() == ("", "")
 
 
 # ── read_line ───────────────────────────────────────────────────────────────

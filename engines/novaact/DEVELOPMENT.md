@@ -18,7 +18,7 @@ gherkai_worker_novaact/
 ├── deterministic.py        ← 确定性 step 注册表：`@deterministic` 登记、单条匹配与批量 match
 ├── deterministic_steps.py  ← 包内建脚手架：只有内建导航一条（Given / When 后整句是一个地址；判定类示范进 features/steps/ 模板）
 ├── user_steps.py           ← 使用方 `steps/` 目录的加载（fail-loud，退出码 `EX_STEPS_LOAD = 2`）
-├── evidence.py             ← step 级机读证据：Nova trajectory 裁成自有 schema 的 `evidence.json`（[ADR 0042](../../docs/adr/0042-step-evidence-and-explain.md)）
+├── evidence.py             ← step 级机读证据：Nova trajectory 裁成自有 schema 的 `evidence.json`，写出的是 UTF-8 的标准 JSON（取自轨迹的非有限数换成 null，不成对的代理项写成 JSON 的转义）（[ADR 0042](../../docs/adr/0042-step-evidence-and-explain.md)「产什么」）
 └── lib/                    ← I/O 边缘与常量：`job_source.py`（job 入口）· `event_sink.py`（事件出口）· `event_bounds.py`（发出事件之前把说明截到 8192 字节、设备型号与系统版本各截到 255 字节之内，先脱敏再按 UTF-8 字节截断，截断前的完整说明写进 worker 日志；与 Midscene 的 `lib/event-bounds.mts` 共用跨语言夹具 `engines/fixtures/event-truncation-cases.json`，[ADR 0024](../../docs/adr/0024-worker-core-protocol.md)「字段语义」节「单条事件的大小」条）· `artifact_upload.py`（产物上传）· `redact.py`（凭据脱敏，事件、evidence 与 stderr 出口共用）· `precheck.py`（建会话前的自检，也是读 job 行的唯一一处：`job_source.py` 交来原始字节，这里解码之后先做文本预检（嵌套至多 32 层、数字字面量至多 64 个字符，与 core 读事件行的文本预检同一条规则；两个上限远低于两个 worker 的 JSON 解析器自身的上限，那些上限随版本、设置与调用栈的余量变，碰得到时两个 worker 对同一行的结论可能不同），再解成 JSON 对象，先核 `schemaVersion`，再核 job 行的形态（必有键、取值、整数按字面量，数值的绝对值不超过 2 的 53 次方，与 core 读事件行同一条范围），最后按自己的 targets 核对 job 的目标与墙钟预算；同一行 job 与 Midscene 的 `lib/precheck.mts` 给出同一个放行或拒绝、拒绝说明逐字相同，由跨语言夹具 `engines/fixtures/worker-refusals.json` 对拍；匹配查询（`--match-steps`）的输入也经这里的解码、文本预检与解析（UTF-8 严格解码，上限与 job 行相同，`NaN`、`Infinity` 一类不属 JSON 的字面量不收），不是 UTF-8 文本、超出文本预检的上限、不是标准 JSON 的输入在两个 worker 上同样整批拒绝；worker 协议版本常量 `WORKER_PROTOCOL_VERSION` 也在这里，能力自述的 `schema_version` 与匹配查询的拒绝说明都取自它）· `workflow_setup.py`（workflow definition 的 create-if-not-exists）· `tunnel_warmup.py`（隧道会话预热：第一个 scenario 之前对预热地址导航一次，并按页面的可见结果归因，ADR 0051 决策 13）· `constants.py`（`MODEL_ID` / `WORKFLOW_DEF` / `NOVA_GRACE_MARGIN_S` / `SESSION_STOP_BUDGET_S`，以及隧道会话预热的常量，与组合根同值）；`__init__.py` 说明这组为何单独成子包
 ```
 
@@ -150,7 +150,7 @@ uv build --package gherkai-worker-novaact --out-dir dist/image
 bash .github/scripts/image_gate.sh novaact dist/image   # 只把匹配的 wheel 拷进临时 context；镜像 tag 为 gherkai-worker-novaact:gate
 ```
 
-基础镜像带两个镜像标注（worker 协议版本与能力，[ADR 0038](../../docs/adr/0038-worker-image-delivery.md)「概念模型」节下「镜像标注」段），取值以构建参数传入，没给或与 worker 的能力自述不一致时 final stage 的冒烟让构建失败，所以不直接 `docker build` 整份 Dockerfile：脚本先只构建安装阶段、在里面执行能力自述算出两个取值，再构建整份文件（做法与 index 态的手动构建见 `.github/workflows/README.md`「两态基础镜像 Dockerfile 的本地态 build」节）。
+基础镜像带两个镜像标注（worker 协议版本与能力，[ADR 0038](../../docs/adr/0038-worker-image-delivery.md)「概念模型」节下「镜像标注」段），取值以构建参数传入，没给、与 worker 的能力自述不一致或能力自述不是标准 JSON（读出的值还须写得回标准 JSON 的 UTF-8 文本，与 `.github/scripts/worker_labels.py` 同一条规则；命令行工具读能力自述照收不成对的代理项、这里不收）时 final stage 的冒烟让构建失败，所以不直接 `docker build` 整份 Dockerfile：脚本先只构建安装阶段、在里面执行能力自述算出两个取值，再构建整份文件（做法与 index 态的手动构建见 `.github/workflows/README.md`「两态基础镜像 Dockerfile 的本地态 build」节）。
 
 实际构建已验证的三条约束：
 

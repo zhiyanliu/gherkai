@@ -74,8 +74,12 @@ def test_a_valid_value_gives_the_three_values_in_the_parameter_key_order():
     json.dumps({"run_record_format": None, "worker_protocol": 2, "backend_interface": 1}),
     "[" * 100_000,                                                                                # 嵌套过深：读不懂，不抛
     "\x0c" + json.dumps({"run_record_format": 2, "worker_protocol": 2, "backend_interface": 1}) + "\x0c",  # 原值原样判读，不先去空白
+    # 按标准 JSON 读（ADR 0037 决策 7「读的一方」的「标准 JSON」条）：被后一个重复键盖掉的值里有 NaN 一类字面量同样读不懂；某个值是超出
+    # 可读范围的整数同样读不懂
+    '{"run_record_format": NaN, "run_record_format": 2, "worker_protocol": 2, "backend_interface": 1}',
+    '{"run_record_format": 2, "worker_protocol": 2, "backend_interface": ' + "1" * 4301 + "}",
 ], ids=["not-json", "array", "string", "number", "null", "missing-key", "extra-key", "zero", "negative", "bool",
-        "float", "string-value", "null-value", "deep-nesting", "form-feed-wrapped"])
+        "float", "string-value", "null-value", "deep-nesting", "form-feed-wrapped", "nan-overridden-by-a-later-key", "long-integer"])
 def test_contents_that_cannot_be_read(raw):
     assert dv.parse_data_versions(raw) is None
 
@@ -379,7 +383,7 @@ def test_push_protocol_sentence():
 def test_push_image_protocol_sentence(backend, side):
     """镜像的协议版本标注与命令行工具的不同（「说明的要点」表「推送：协议版本不同」一行的后一句）：后端与命令行工具相同时写「也是」，
     不同时（deploy 在 cdk 之前核基础镜像）照写后端的值，后端没有记下或读不懂数据版本、没有值时不写后端一侧。"""
-    assert dv.push_image_mismatch_message(image="acme:img", image_version=4, cli_version="1.6.0", local=3,
+    assert dv.push_image_mismatch_message(image="acme:img", image_version="4", cli_version="1.6.0", local=3,
                                           backend=backend) == (
         f"镜像 acme:img 的 worker 协议版本是 4，本机 gherkai 1.6.0 是 3{side}。没有推送这个镜像。{DATA_VERSIONS_MUST_MATCH}")
 

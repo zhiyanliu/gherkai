@@ -47,7 +47,6 @@ run 同一读法，ADR 0041 决策七）。不先查是否存在再打开：查�
 """
 from __future__ import annotations
 
-import json
 import os
 import stat
 from collections.abc import Iterator, Sequence
@@ -99,6 +98,7 @@ from gherkai_core.serialize import (
     run_state_read,
     run_state_to_dict,
 )
+from gherkai_core.wire import UnreadableJsonValue, read_record_json
 
 _STATE_FILE = "run_state.json"
 _META_FILE = "run_meta.json"
@@ -189,7 +189,8 @@ class LocalRunStore:
     def _read_definition_text(path: Path | None) -> str | None:
         """直接读 run_meta.json 的文本；path 为 None（标识不合名字规则）或打开得到「不存在」（文件不在、run 目录不在、同名的不是目录）
         时返回 None。内容不是合法的 UTF-8 是读到了内容而解析不了，与不是 JSON 同属定义违约（抛 DefinitionContractError），读端按同一个
-        出口说明，不让解码错误的回溯到用户终端；别的读取失败原样抛出。"""
+        出口说明，不让解码错误的回溯到用户终端；说明是产品语言的一句，解码器的报错原文留在异常链上、不进说明（ADR 0037 决策 7「读的
+        一方」的「标准 JSON」条）。别的读取失败原样抛出。"""
         if path is None:
             return None
         try:
@@ -197,15 +198,15 @@ class LocalRunStore:
         except (FileNotFoundError, NotADirectoryError):
             return None
         except UnicodeDecodeError as e:
-            raise DefinitionContractError(f"definition 不是合法的 UTF-8 文本（{e}）") from e
+            raise DefinitionContractError("definition 不是 UTF-8 编码的文本") from e
 
     @staticmethod
     def _read_state_text(path: Path) -> str | None:
         """读 run_state.json 的文本；文件不存在（含 run 目录不在、同名的不是目录）返回 None，只有这一种读作不存在。内容不是 UTF-8
         编码的文本时抛 ValueError（属读不出的口径）。调用方经 `_state_json` 解码之后交给公共部分的解析：文件在而内容不是对象（含 JSON
         的 null）是读不出、不是不存在，与 `list_runs` 同一口径。写路径不吞错：读不出就不写，不会把损坏的文件当成「没有附加键」覆盖掉。
-        编码不对与不是合法 JSON 两种的说明都是产品语言的一句：它们经处置与显示整份运行态的命令到使用方终端，解码器与解析器的报错原文
-        留在异常链上、不进说明。"""
+        编码不对、不是合法 JSON 与文法合法而读不成的几种的说明都是产品语言的一句：它们经处置与显示整份运行态的命令到使用方终端，解码器与
+        解析器的报错原文留在异常链上、不进说明。"""
         try:
             return path.read_text(encoding="utf-8")
         except (FileNotFoundError, NotADirectoryError):
@@ -215,9 +216,13 @@ class LocalRunStore:
 
     @staticmethod
     def _state_json(text: str):
-        """run_state.json 的文本 → 解码出的 JSON 值；不是合法的 JSON 时抛 ValueError（说明的写法见 `_read_state_text`）。"""
+        """run_state.json 的文本 → 解码出的 JSON 值，按标准 JSON 读（`wire.read_record_json`，ADR 0037 决策 7「读的一方」的「标准 JSON」
+        条）。读不成时抛 ValueError（说明的写法见 `_read_state_text`）：文法不对或有 NaN 一类字面量的说不是合法的 JSON；文法合法而读不成的
+        三种（读成无穷的数字、不成对的代理项、超出可读范围的整数）照实说是哪一种。读改写、两种读法与列举都经这里，同一份文件得出同一个结论。"""
         try:
-            return json.loads(text)
+            return read_record_json(text)
+        except UnreadableJsonValue as e:
+            raise ValueError(f"运行态里{e}") from e
         except ValueError as e:
             raise ValueError("运行态不是合法的 JSON") from e
 
@@ -416,8 +421,8 @@ class LocalRunStore:
             except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
                 continue  # 不在（含列出之后整个目录被删去、或换成了文件），或同名的不是文件：不是 run 目录
             try:
-                d = json.loads(raw.decode("utf-8"))  # 解码放在这里：编码不对也是内容损坏，不是访问失败
-            except UNREADABLE_RECORD_ERRORS:  # JSON 损坏、编码不对：公共部分同样读不出
+                d = self._state_json(raw.decode("utf-8"))  # 解码放在这里：编码不对也是内容损坏，不是访问失败
+            except UNREADABLE_RECORD_ERRORS:  # JSON 损坏（含按标准 JSON 读不成）、编码不对：公共部分同样读不出
                 d = None
             status = listed_status(d, cloud=False)
             if status is None:

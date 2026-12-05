@@ -2632,8 +2632,12 @@ def _with_capabilities_text(engine: str, extra: str) -> dict:
                  f"镜像 {_base_ref('novaact')} 的能力标注（gherkai.worker-capabilities）里有超出双精度浮点数范围的数字。没有推送这个镜像。",
                  id="capabilities-with-an-overflowing-number"),
     pytest.param("midscene", _with_capabilities_text("midscene", ', "note": "\\ud800"'),
-                 f"镜像 {_base_ref('midscene')} 的能力标注（gherkai.worker-capabilities）的字符串里有不成对的代理项。没有推送这个镜像。",
+                 f"镜像 {_base_ref('midscene')} 的能力标注（gherkai.worker-capabilities）里有不成对的代理项。没有推送这个镜像。",
                  id="capabilities-with-a-lone-surrogate"),
+    # 超出可读范围的整数字面量：文法合法，照实说是哪一种，不说成不是 JSON 对象
+    pytest.param("novaact", _with_capabilities_text("novaact", ', "later_key": ' + "1" * 4301),
+                 f"镜像 {_base_ref('novaact')} 的能力标注（gherkai.worker-capabilities）里有位数超出可读范围的整数。没有推送这个镜像。",
+                 id="capabilities-with-a-long-integer"),
 ])
 def test_a_base_image_with_labels_out_of_contract_ends_with_exit_2_and_says_where(
         cdk, df, monkeypatch, capsys, data_versions, last, flag, unmet, engine, labels, said):
@@ -2652,15 +2656,20 @@ def test_a_base_image_with_labels_out_of_contract_ends_with_exit_2_and_says_wher
     pytest.param(None, "无法确认后端里有几个未结束的 run。", (_FLAG,), _UNMET_NO_VALUE, "", id="not-recorded"),
     pytest.param("not json", "无法确认后端里有几个未结束的 run。", (_FLAG,), _UNMET_NO_VALUE, "", id="unreadable"),
 ])
+@pytest.mark.parametrize("label, shown", [
+    (str(_P + 5), str(_P + 5)),
+    # 位数超过解释器整数位数的上限：同样是一个不同的协议版本，镜像一侧引出原值的前 200 个字节、不做整数转换，不以回溯结束
+    ("1" * 4301, "1" * 200),
+], ids=["higher", "more-digits-than-the-interpreter-converts"])
 def test_a_base_image_whose_protocol_label_differs_from_the_cli_states_the_values_it_has(
-        cdk, df, monkeypatch, capsys, data_versions, last, flag, unmet, backend_side):
+        cdk, df, monkeypatch, capsys, data_versions, last, flag, unmet, backend_side, label, shown):
     """拉下来的基础镜像的协议版本标注与本命令行工具的不同：写镜像与本机的值，后端有值时照写后端的值，后端没有记下或读不懂时不写后端
     一侧（后端的情形已由上面的数据版本表陈述），末尾是固定话与两句，以退出码 2 结束、账户没有改动。"""
-    cdk.engine.labels[_base_ref("novaact")] = {**_base_labels("novaact"), "gherkai.worker-protocol-version": str(_P + 5)}
+    cdk.engine.labels[_base_ref("novaact")] = {**_base_labels("novaact"), "gherkai.worker-protocol-version": label}
     rc, calls, _ = _deploy_over(monkeypatch, cdk, df, *flag, data_versions=data_versions)
     assert rc == 2
     assert _after_the_check(capsys.readouterr().err, last) == (
-        f"{_heading('novaact')}\n镜像 {_base_ref('novaact')} 的 worker 协议版本是 {_P + 5}，本机 gherkai {VERSION} 是 {_P}"
+        f"{_heading('novaact')}\n镜像 {_base_ref('novaact')} 的 worker 协议版本是 {shown}，本机 gherkai {VERSION} 是 {_P}"
         f"{backend_side}。没有推送这个镜像。数据版本相同的两方才能一起使用。\n{unmet}\n")
     _assert_account_untouched(calls, cdk, df)
 

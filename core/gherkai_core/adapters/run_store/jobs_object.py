@@ -24,6 +24,7 @@ import secrets
 
 from gherkai_core.adapters._boto import require_boto3
 from gherkai_core.errors import DefinitionContractError, RunAlreadyExists
+from gherkai_core.wire import UnreadableJsonValue, read_record_json
 
 _REF_SCHEME = "s3://"
 
@@ -129,8 +130,11 @@ class S3JobsObjects:
     def get(self, run_id: str, ref) -> list:
         """按头里的地址取回 jobs 数组（一次 GetObject，不列举）。地址按它自己写明的桶与键取，不按本实例的配置重算。
 
-        取回失败（含读响应正文时的失败）抛 `JobsObjectUnreadable`；地址形态不对、内容不是 JSON 数组抛 `DefinitionContractError`。
-        S3 之外的异常（如注入的句柄不对）原样抛出：那是装配错误，不是这次读的结果。"""
+        取回失败（含读响应正文时的失败）抛 `JobsObjectUnreadable`；地址形态不对、内容不是 JSON 数组抛 `DefinitionContractError`。正文按
+        UTF-8 严格解码、按标准 JSON 读（`wire.read_record_json`，ADR 0037 决策 7「读的一方」的「标准 JSON」条），读不成同样是定义违约，
+        说明照实写是哪一种：不是 UTF-8 编码的文本；文法不对或有 NaN 一类字面量的说不是合法的 JSON；文法合法而读不成的三种（读成无穷的
+        数字、不成对的代理项、超出可读范围的整数）各说各的。这句说明经推进器的拒绝那一行到日志，解码器与解析器的报错原文留在异常链上、
+        不进说明。S3 之外的异常（如注入的句柄不对）原样抛出：那是装配错误，不是这次读的结果。"""
         from botocore.exceptions import BotoCoreError, ClientError
 
         bucket, key = _parse_ref(ref)
@@ -140,9 +144,15 @@ class S3JobsObjects:
             failure, code = _classify(e)
             raise JobsObjectUnreadable(run_id, ref, failure, code, str(e)) from e
         try:
-            jobs = json.loads(body)
-        except ValueError as e:  # 含正文不是 UTF-8
-            raise DefinitionContractError(f"提交记录里的 job 列表不是合法的 JSON（{e}）") from e
+            text = body.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise DefinitionContractError("提交记录里的 job 列表不是 UTF-8 编码的文本") from e
+        try:
+            jobs = read_record_json(text)
+        except UnreadableJsonValue as e:
+            raise DefinitionContractError(f"提交记录里的 job 列表中{e}") from e
+        except ValueError as e:
+            raise DefinitionContractError("提交记录里的 job 列表不是合法的 JSON") from e
         if not isinstance(jobs, list):
             raise DefinitionContractError(f"提交记录里的 job 列表须为 JSON 数组，现为 {type(jobs).__name__}")
         return jobs

@@ -180,8 +180,8 @@ npm provenance（以 tarball 发布时是否照常附带）、GHCR 推送与包�
 见各 `engines/*/Dockerfile` 头注释（`uv build --package gherkai-worker-novaact` 出 wheel、`npm pack` 出 tarball）。
 
 基础镜像带两个镜像标注（worker 协议版本与能力；键与取值见 [ADR 0038](../../docs/adr/0038-worker-image-delivery.md)「概念模型」节下「镜像标注」段），取值以构建参数
-`WORKER_PROTOCOL_VERSION` 与 `WORKER_CAPABILITIES` 传入；没给、或与镜像里 worker 的能力自述不一致时，final stage 的冒烟让构建失败，所以只给
-`WORKER_SOURCE` 等参数直接 `docker build` 整份 Dockerfile 会失败。`image_gate.sh` 与 `images` job 都分两遍构建：先只构建安装阶段
+`WORKER_PROTOCOL_VERSION` 与 `WORKER_CAPABILITIES` 传入；没给、与镜像里 worker 的能力自述不一致、或能力自述不是标准 JSON 时，final stage 的
+冒烟让构建失败，所以只给 `WORKER_SOURCE` 等参数直接 `docker build` 整份 Dockerfile 会失败。`image_gate.sh` 与 `images` job 都分两遍构建：先只构建安装阶段
 （`--target worker-local` / `worker-index`），由 `.github/scripts/worker_labels.py` 在这份镜像里执行能力自述、算出两个取值（协议版本取自
 检出的 core 的常量），再带着它们构建整份 Dockerfile，第二遍复用第一遍的层缓存。两个取值都设成环境变量、`--build-arg` 只给名字：能力标注的
 取值是 JSON，含逗号与引号，不内联进 build-push-action 要逐条解析的 build-args 输入。`image_gate.sh` 在第二遍之后读回镜像上的两个标注，

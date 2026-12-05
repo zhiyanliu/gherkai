@@ -32,14 +32,32 @@ _REAL_QUERY_CAPABILITIES = compose.query_capabilities
 _REAL_CHECK_ENGINE = compose.check_engine
 
 # 假 worker：argv = <模式> <引擎> <旗标>。steps_broken 只在带着 steps 目录时以非零退出（使用方 step 加载失败），先于一切输出，
-# 与真 worker 先加载 steps 目录一致；自述里的确定性 step 条数是内建一条，带 steps 目录时另加一条，extra_step 模式再多报一条。match_
-# 开头的几种模式自述合约定，匹配查询的回答换成 MATCH_ANSWERS 里的那一份，match_rejects 像真 worker 拒绝匹配查询的输入那样向 stderr 写
-# 一句（以换行结尾）、以 2 退出
+# 与真 worker 先加载 steps 目录一致；自述里的确定性 step 条数是内建一条，带 steps 目录时另加一条，extra_step 模式再多报一条。CAPS_TEXTS
+# 里的几种原样输出一段短自述：caps_long_integer 有超出可读范围的整数，另两种合约定、只有一个数字按双精度读成无穷（caps_infinite_grace 是
+# min_grace_s，caps_infinite_in_a_step 是唯一一条确定性 step 里不认识的键）；caps_astral_pattern 的自述合约定，唯一一条确定性 step 的模式
+# 用代理项区间匹配一个基本平面之外的字符（不带 u 标志的 JS 正则的写法），匹配查询对每条 step 都答命中这一条；entry_ 开头的几种模式让唯一
+# 一条确定性 step 缺 pattern、pattern 或 description 是数字（ENTRIES），其余合约定；match_ 开头的几种模式自述合约定，匹配查询的回答换成
+# MATCH_ANSWERS 里的那一份，match_rejects 像真 worker 拒绝匹配查询的输入那样向 stderr 写一句（以换行结尾）、以 2 退出
 _FAKE_WORKER = r'''
 import json, os, sys
 mode, engine, flag = sys.argv[1], sys.argv[2], sys.argv[-1]
 steps = os.environ.get("GHERKAI_STEPS_DIR")
+ASTRAL = {"pattern": "^输入表情 (?<e>[\ud800-\udbff][\udc00-\udfff])$", "description": "输入一个表情", "example": "When 输入表情 x"}
+TARGETS = '"targets": [{"device": "desktop", "ui_kinds": ["web"]}]'
+CAPS_TEXTS = {
+    "caps_long_integer": '{"schema_version": %(protocol)d, "engine": "' + engine + '", "min_grace_s": ' + "1" * 4301 + "}",
+    "caps_infinite_grace": '{"schema_version": %(protocol)d, "engine": "' + engine + '", "min_grace_s": 1e400, ' + TARGETS
+                           + ', "deterministic_steps": [], "model_id": "m"}',
+    "caps_infinite_in_a_step": '{"schema_version": %(protocol)d, "engine": "' + engine + '", "min_grace_s": 31, ' + TARGETS
+                               + ', "deterministic_steps": [{"pattern": "^x$", "weight": 1e400}], "model_id": "m"}',
+}
+ENTRIES = {"entry_no_pattern": {"description": "d", "example": "Given x"},
+           "entry_numeric_pattern": {"pattern": 5, "description": "d", "example": "Given x"},
+           "entry_numeric_description": {"pattern": "^x$", "description": 5, "example": "Given x"}}
 if flag == "--capabilities":
+    if mode in CAPS_TEXTS:
+        print(CAPS_TEXTS[mode])
+        sys.exit(0)
     if mode == "steps_broken" and steps:
         sys.stderr.write("SyntaxError: steps/broken.py 加载失败\n")
         sys.exit(1)
@@ -67,6 +85,10 @@ if flag == "--capabilities":
         del caps["targets"]
     elif mode == "wrongengine":
         caps["engine"] = "midscene" if engine == "novaact" else "novaact"
+    elif mode == "caps_astral_pattern":
+        caps["deterministic_steps"] = [ASTRAL]
+    elif mode in ENTRIES:
+        caps["deterministic_steps"] = [ENTRIES[mode]]
     print(json.dumps(caps))
     sys.exit(0)
 if flag == "--match-steps":
@@ -74,7 +96,11 @@ if flag == "--match-steps":
     if mode == "match_rejects":
         sys.stderr.write("worker: 匹配查询的输入不合这个 worker 的 worker 协议版本 %(protocol)d 的形态，没有回答。\n")
         sys.exit(2)
-    MATCH_ANSWERS = {"match_object": "{}", "match_too_few": "[]", "match_string_item": json.dumps(["x" for _ in items]),
+    MATCH_ANSWERS = {"match_lone_surrogate": json.dumps([{"pattern": "^x$", "description": "\udc00 结尾"} for _ in items]),
+                     "match_overflowing_number": "[1e400]", "match_long_integer": "[" + "1" * 4301 + "]",
+                     "caps_astral_pattern": json.dumps([{"pattern": ASTRAL["pattern"], "description": ASTRAL["description"]}
+                                                        for _ in items]),
+                     "match_object": "{}", "match_too_few": "[]", "match_string_item": json.dumps(["x" for _ in items]),
                      "match_pattern_list": json.dumps([{"pattern": ["p"], "description": "d"} for _ in items]),
                      "match_keywords_string": json.dumps([{"keyword_mismatch": "p", "keywords": "Given"} for _ in items]),
                      "match_unknown_shape": json.dumps([{"x": 1} for _ in items]),
@@ -756,6 +782,226 @@ def test_self_description_with_a_non_json_constant_is_unavailable_at_every_entry
         ("plan", 0, _plan_tree(_NAVIGATION_HIT), f"{_TARGET_CHECK_DEGRADED}{unavailable}\n", [["--capabilities"], ["--match-steps"]]),
     ]
     assert compose._CAPABILITIES_CACHE == {}
+
+
+def _plan_tree_nodes(out: str) -> list[str]:
+    """plan 人读输出的整棵树逐个节点的内容：去掉每行开头的树形符号与缩进，不比排版。"""
+    return [ln.lstrip("│├└─ ") for ln in out.splitlines()]
+
+
+def _plan_nodes_of_the_one_step(feat) -> list[str]:
+    """`n.feature` 里那一条 scenario 的 plan 整棵树（那一步不带确定性标注）。"""
+    return ["plan（用例预检，未执行）  1 job(scope)  ·  1 scenario  ·  远程访问会话 0  ·  default_engine=novaact",
+            f"job scope='{feat}:3' (name='s') engine=novaact target=desktop/web",
+            f"scenario '{feat}:3'  (1 step)",
+            '[0] When "做点啥"']
+
+
+# 读不成的几份短自述（假 worker 的 CAPS_TEXTS）与取不到的那一句：caps_long_integer 那一份长于 200 个字节，括号里是它的前 200 个字节；另两份
+# 不长于 200 个字节，括号里是整份
+_P_TEXT = str(WORKER_PROTOCOL_VERSION)
+_CAPS_LONG_HEAD = '{"schema_version": ' + _P_TEXT + ', "engine": "novaact", "min_grace_s": '
+_TARGETS_TEXT = '"targets": [{"device": "desktop", "ui_kinds": ["web"]}]'
+_UNREADABLE_CAPS = {
+    "caps_long_integer": ("引擎 novaact 的 能力自述输出里有位数超出可读范围的整数："
+                          "「" + _CAPS_LONG_HEAD + "1" * (200 - len(_CAPS_LONG_HEAD)) + "」"),
+    "caps_infinite_grace": ("引擎 novaact 的 能力自述输出里有超出双精度浮点数范围的数字："
+                            '「{"schema_version": ' + _P_TEXT + ', "engine": "novaact", "min_grace_s": 1e400, ' + _TARGETS_TEXT
+                            + ', "deterministic_steps": [], "model_id": "m"}」'),
+    "caps_infinite_in_a_step": ("引擎 novaact 的 能力自述输出里有超出双精度浮点数范围的数字："
+                                '「{"schema_version": ' + _P_TEXT + ', "engine": "novaact", "min_grace_s": 31, ' + _TARGETS_TEXT
+                                + ', "deterministic_steps": [{"pattern": "^x$", "weight": 1e400}], "model_id": "m"}」'),
+}
+
+
+@pytest.mark.parametrize("state", list(_UNREADABLE_CAPS))
+def test_self_description_with_a_number_that_cannot_be_read_is_unavailable_at_every_entry(state, tmp_path, monkeypatch, capsys,
+                                                                                          worker_env):
+    """能力自述里有位数超出可读范围的整数，或有按双精度读成无穷的数字（已知的数值键 min_grace_s，或一条确定性 step 里不认识的键；ADR 0036
+    「4.」「回答的读法」条）：读不成、与 NaN 一类字面量同归取不到，说明照实写是哪一种、不说成非 JSON，不带解释器的原话。list-deterministic
+    （人读与 --json）、run 与本机 submit 以退出码 2 结束、不起 job，--json 的标准输出为空；plan 降级、以 0 结束，标准错误只有降级那一句；
+    list-engines --json 与 doctor --json 把它记为不可用、原因是同一句；这份自述不进缓存。"""
+    worker_env("novaact", state)
+    worker_env("midscene", "available")
+    monkeypatch.chdir(tmp_path)
+    feat = tmp_path / "n.feature"
+    feat.write_text('@engine:novaact\nFeature: f\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
+    monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("执行前预检拒绝时不应起 job"))
+    monkeypatch.setattr(m, "_start_background", lambda *a, **k: pytest.fail("执行前预检拒绝时不应起后台推进进程"))
+    reason = _UNREADABLE_CAPS[state]
+
+    def outcome(argv):
+        rc = m.main(argv)
+        cap = capsys.readouterr()
+        return rc, cap.out, cap.err
+
+    for flags in ((), ("--json",)):
+        assert outcome(["list-deterministic", "--engine", "novaact", *flags]) == (2, "", f"list-deterministic 失败：{reason}\n"), flags
+    # run 与 submit 先打出本次的 job 数（run 另逐个列出），再打拒绝运行的那一句
+    planned = "plan: 1 job(s)  (default_engine=novaact)\n"
+    refused = f"引擎 novaact 的 worker 自述失败，拒绝运行：{reason}\n"
+    assert outcome(["run", str(feat), "--no-report"]) == (
+        2, "", f"{planned}  - scope='{feat}:3' engine=novaact target=desktop/web scenarios=1\n{refused}")
+    assert outcome(["submit", str(feat), "--report-dir", str(tmp_path / "r")]) == (2, "", f"{planned}{refused}")
+    rc, out, err = outcome(["plan", str(feat)])
+    assert (rc, err) == (0, "（标注降级）引擎 novaact 的能力自述取不到，命中的确定性 step 不按 scope 目标核对、一律标为确定性："
+                            f"{reason}\n")
+    assert _plan_tree_nodes(out) == _plan_nodes_of_the_one_step(feat)
+    rc, out, err = outcome(["list-engines", "--json"])
+    assert (rc, err) == (0, "")
+    script = str(tmp_path / "fake_worker.py")
+    assert json.loads(out) == [
+        {"engine": "midscene", "available": True, "cmd": [sys.executable, script, "ok", "midscene"], "cwd": None,
+         "source": "env GHERKAI_WORKER_MIDSCENE_CMD", "hint": None, "reason": None},
+        {"engine": "novaact", "available": False, "cmd": [sys.executable, script, state, "novaact"], "cwd": None,
+         "source": "env GHERKAI_WORKER_NOVAACT_CMD", "hint": None, "reason": reason}]
+    rc, out, err = outcome(["doctor", "--json"])
+    assert (rc, err) == (0, "")
+    row = {(c["section"], c["name"]): c for c in json.loads(out)["checks"]}[("engines", "novaact")]
+    launch = " ".join([sys.executable, script, state, "novaact"])
+    assert (row["ok"], row["detail"]) == (False, f"{launch}（env GHERKAI_WORKER_NOVAACT_CMD）；{reason}")
+    assert [engine for engine, _ in compose._CAPABILITIES_CACHE] == ["midscene"]
+
+
+# 假 worker 的 caps_astral_pattern 那条确定性 step：模式用代理项区间匹配一个基本平面之外的字符，四个代理项各不成对
+_ASTRAL_PATTERN = "^输入表情 (?<e>[\ud800-\udbff][\udc00-\udfff])$"
+
+
+def test_self_description_whose_pattern_has_lone_surrogates_is_used_at_every_entry(tmp_path, monkeypatch, capsys, worker_env):
+    """能力自述合约定，唯一一条确定性 step 的模式里有不成对的代理项（ADR 0036「4.」「回答的读法」条：照常读出，不归取不到）：run 与本机
+    submit 的执行前预检通过（run 交给调度、submit 走到启动后台推进进程那一步），plan 照出这条 step 的确定性标注，list-engines 把这个引擎
+    记为可用，list-deterministic --json 读回的模式与自述里的相同。整份出口比对。"""
+    worker_env("novaact", "caps_astral_pattern")
+    worker_env("midscene", "available")
+    monkeypatch.chdir(tmp_path)
+    feat = tmp_path / "n.feature"
+    feat.write_text("@engine:novaact\nFeature: f\n  Scenario: s\n    When 输入表情 x\n", encoding="utf-8")
+    scheduled: list[str] = []
+
+    def fake_schedule(run_meta, engines, sink, opts=None, on_job_complete=None, on_event=None):
+        scheduled.extend(j.scope_id for j in run_meta.jobs)
+        return Execution(run_meta=run_meta, results=tuple(JobResult(job=j, status=Status.PASSED) for j in run_meta.jobs),
+                         stopped_by=None, duration_ms=0.0)
+
+    def no_background(entry, *, owned):
+        raise OSError("测试里不启动后台进程")
+
+    monkeypatch.setattr(m, "schedule", fake_schedule)
+    monkeypatch.setattr(m, "_start_background", no_background)
+
+    def outcome(argv):
+        rc = m.main(argv)
+        cap = capsys.readouterr()
+        return rc, cap.out, cap.err
+
+    planned = "plan: 1 job(s)  (default_engine=novaact)\n"
+    rc, out, err = outcome(["run", str(feat), "--no-report"])
+    assert (rc, scheduled) == (0, [f"{feat}:3"]), err
+    run_id = re.search(r"run_id=(\S+)", err)[1]  # 每次执行新生成
+    assert err == (f"{planned}  - scope='{feat}:3' engine=novaact target=desktop/web scenarios=1\n"
+                   f"run_id={run_id}  开始运行：启动 worker 建立AgentCore 云端浏览器会话（将产生 AWS 费用）  max_concurrency=4 "
+                   "default_job_timeout=按目标缺省 ...\n")
+    assert out == f"\n运行结果  总状态: passed\n├── 总墙钟时长: 0.0s\n└── job '{feat}:3': passed\n"
+    assert outcome(["submit", str(feat), "--report-dir", str(tmp_path / "r")]) == (
+        2, "", f"{planned}无法启动后台推进进程：测试里不启动后台进程。没有提交。\n")
+    rc, out, err = outcome(["plan", str(feat)])
+    assert (rc, err) == (0, "")
+    assert _plan_tree_nodes(out) == [*_plan_nodes_of_the_one_step(feat)[:3], "[0] When 输入表情 x  ← 确定性: 输入一个表情"]
+    rc, out, err = outcome(["list-engines", "--json"])
+    assert (rc, err) == (0, "")
+    script = str(tmp_path / "fake_worker.py")
+    assert json.loads(out) == [
+        {"engine": "midscene", "available": True, "cmd": [sys.executable, script, "ok", "midscene"], "cwd": None,
+         "source": "env GHERKAI_WORKER_MIDSCENE_CMD", "hint": None, "reason": None},
+        {"engine": "novaact", "available": True, "cmd": [sys.executable, script, "caps_astral_pattern", "novaact"], "cwd": None,
+         "source": "env GHERKAI_WORKER_NOVAACT_CMD", "hint": None, "reason": None}]
+    rc, out, err = outcome(["list-deterministic", "--engine", "novaact", "--json"])
+    assert (rc, err) == (0, "")
+    assert json.loads(out) == {"engine": "novaact", "deterministic_steps": [
+        {"pattern": _ASTRAL_PATTERN, "description": "输入一个表情", "example": "When 输入表情 x",
+         "available_targets": [{"device": "desktop", "ui_kinds": ["web"]}]}]}
+
+
+# 确定性 step 条目形态不对的几份自述（假 worker 的 ENTRIES）：唯一一条条目哪个键、不合哪一条
+_ENTRY_PROBLEMS = {
+    "entry_no_pattern": "缺 deterministic_steps 第 1 项的 pattern（模式）",
+    "entry_numeric_pattern": "deterministic_steps 第 1 项的 pattern（模式）不是字符串",
+    "entry_numeric_description": "deterministic_steps 第 1 项的 description（说明）不是字符串",
+}
+
+
+@pytest.mark.parametrize("state", list(_ENTRY_PROBLEMS))
+def test_self_description_whose_step_entry_is_malformed_is_out_of_contract(state, tmp_path, monkeypatch, capsys, worker_env):
+    """能力自述里一条确定性 step 缺 pattern、pattern 或 description 不是字符串（ADR 0036「5.」`deterministic_steps` 一条）：取到了而不合
+    约定、不归取不到，说明点名第几条的哪个键。run、本机 submit、plan（人读与 --json）、list-deterministic（人读与 --json）都以退出码 2
+    结束、标准输出为空、不起 job，没有解释器的回溯；list-engines --json 把这个引擎记为不可用、原因是同一句；这份自述不进缓存。"""
+    worker_env("novaact", state)
+    worker_env("midscene", "available")
+    monkeypatch.chdir(tmp_path)
+    feat = tmp_path / "n.feature"
+    feat.write_text('@engine:novaact\nFeature: f\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
+    monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("执行前预检拒绝时不应起 job"))
+    monkeypatch.setattr(m, "_start_background", lambda *a, **k: pytest.fail("执行前预检拒绝时不应起后台推进进程"))
+    reason = f"引擎 novaact 的 worker 的能力自述不合 worker 协议版本 {WORKER_PROTOCOL_VERSION} 的约定：{_ENTRY_PROBLEMS[state]}"
+    stopped = f"{reason}。没有用它执行。\n"
+
+    def outcome(argv):
+        rc = m.main(argv)
+        cap = capsys.readouterr()
+        return rc, cap.out, cap.err
+
+    planned = "plan: 1 job(s)  (default_engine=novaact)\n"
+    assert outcome(["run", str(feat), "--no-report"]) == (
+        2, "", f"{planned}  - scope='{feat}:3' engine=novaact target=desktop/web scenarios=1\n{stopped}")
+    assert outcome(["submit", str(feat), "--report-dir", str(tmp_path / "r")]) == (2, "", f"{planned}{stopped}")
+    for flags in ((), ("--json",)):
+        assert outcome(["plan", str(feat), *flags]) == (2, "", stopped), flags
+        assert outcome(["list-deterministic", "--engine", "novaact", *flags]) == (2, "", stopped), flags
+    rc, out, err = outcome(["list-engines", "--json"])
+    assert (rc, err) == (0, "")
+    script = str(tmp_path / "fake_worker.py")
+    assert json.loads(out) == [
+        {"engine": "midscene", "available": True, "cmd": [sys.executable, script, "ok", "midscene"], "cwd": None,
+         "source": "env GHERKAI_WORKER_MIDSCENE_CMD", "hint": None, "reason": None},
+        {"engine": "novaact", "available": False, "cmd": [sys.executable, script, state, "novaact"], "cwd": None,
+         "source": "env GHERKAI_WORKER_NOVAACT_CMD", "hint": None, "reason": reason}]
+    assert [engine for engine, _ in compose._CAPABILITIES_CACHE] == ["midscene"]
+
+
+@pytest.mark.parametrize("state, said", [
+    ("match_long_integer", "有位数超出可读范围的整数：「[" + "1" * 199 + "」"),
+    ("match_overflowing_number", "有超出双精度浮点数范围的数字：「[1e400]」"),
+])
+def test_match_answer_with_a_number_that_cannot_be_read_degrades_plan(state, said, tmp_path, monkeypatch, capsys, worker_env):
+    """能力自述合约定，匹配查询的回答里有位数超出可读范围的整数，或有按双精度读成无穷的数字（ADR 0036「4.」「回答的读法」）：读不成，与 NaN
+    一类字面量同归取不到，plan 以 0 结束、这个引擎的 step 没有标注，标准错误恰是那一句降级警告、照实写是哪一种，不说成非 JSON。"""
+    worker_env("novaact", state)
+    monkeypatch.chdir(tmp_path)
+    feat = tmp_path / "n.feature"
+    feat.write_text('@engine:novaact\nFeature: f\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
+    rc = m.main(["plan", str(feat)])
+    cap = capsys.readouterr()
+    assert (rc, cap.err) == (0, "（标注降级）引擎 novaact 的确定性命中查询失败，该引擎 step 无派发标注：引擎 novaact 的 确定性 step 查询输出里"
+                                f"{said}\n")
+    assert _plan_tree_nodes(cap.out) == _plan_nodes_of_the_one_step(feat)  # 那一步不带标注
+
+
+def test_match_answer_whose_description_has_a_lone_surrogate_is_annotated(tmp_path, monkeypatch, capsys, worker_env):
+    """匹配查询的回答里命中的 description 有不成对的代理项（ADR 0036「4.」「回答的读法」：照常读出）：plan 以 0 结束、照出这一步的确定性
+    标注，那个字符写成 `\\udc00` 这样的转义（ADR 0041 决策三「写不出的字符」条）；--json 的输出读回的 description 与回答里的相同。"""
+    worker_env("novaact", "match_lone_surrogate")
+    monkeypatch.chdir(tmp_path)
+    feat = tmp_path / "n.feature"
+    feat.write_text('@engine:novaact\nFeature: f\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
+    assert m.main(["plan", str(feat)]) == 0
+    cap = capsys.readouterr()
+    assert cap.err == ""
+    assert _plan_tree_nodes(cap.out) == [*_plan_nodes_of_the_one_step(feat)[:3], '[0] When "做点啥"  ← 确定性: \\udc00 结尾']
+    assert m.main(["plan", str(feat), "--json"]) == 0
+    cap = capsys.readouterr()
+    assert cap.err == ""
+    step = json.loads(cap.out)["jobs"][0]["scenarios"][0]["steps"][0]
+    assert step["deterministic"] == {"pattern": "^x$", "description": "\udc00 结尾"}
 
 
 @pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity"])

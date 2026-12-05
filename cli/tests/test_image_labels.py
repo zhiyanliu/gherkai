@@ -299,6 +299,33 @@ def test_check_requires_an_object_with_engine_and_targets(tmp_path, engine, caps
     assert r.stderr == "构建参数 WORKER_CAPABILITIES 应是带 engine 与 targets 的 JSON 对象，收到的是 " + caps % {"e": engine} + "\n"
 
 
+# 不是标准 JSON 的能力自述（按会被写回记录的内容的读法，与 worker_labels.py 同一条规则；命令行工具读能力自述用只供显示的内容的读法，
+# 后几种里不成对的代理项照收，ADR 0036「4.」「回答的读法」条）：id → 由一份合约定的自述得出原文的写法
+_NON_STANDARD_SELF_DESCRIPTIONS = {
+    "nan": lambda text: text[:-1] + ', "future_key": NaN}',
+    "infinity": lambda text: text[:-1] + ', "future_key": [Infinity]}',
+    "negative-infinity": lambda text: text[:-1] + ', "future_key": -Infinity}',
+    "nan-overridden-by-a-later-key": lambda text: text[:-1] + ', "future_key": NaN, "future_key": 1}',
+    "overflowing-number": lambda text: text[:-1] + ', "future_key": 1e400}',
+    "lone-surrogate": lambda text: text[:-1] + ', "deterministic_steps": [{"pattern": "^x$", "description": "\\ud800"}]}',
+    "lone-surrogate-in-a-key": lambda text: text[:-1] + ', "\\udc00": 1}',
+    "long-integer": lambda text: text[:-1] + ', "future_key": ' + "1" * 4301 + "}",
+    "byte-order-mark": lambda text: "\ufeff" + text,
+    "not-json": lambda text: "not json",
+}
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("case", list(_NON_STANDARD_SELF_DESCRIPTIONS))
+def test_check_fails_with_one_sentence_when_the_self_description_is_not_standard_json(tmp_path, engine, case):
+    """worker 的能力自述不是标准 JSON（NaN 一类字面量在任何位置、读成无穷的数字、值里与键里不成对的代理项、超出可读范围的整数、开头带
+    BOM、不是 JSON）：两个引擎都以非零退出、构建失败，标准错误恰是同一句，不是解释器的栈；两个标注的取值本身合约定。"""
+    sd = _self_description(engine)
+    raw = _NON_STANDARD_SELF_DESCRIPTIONS[case](json.dumps(sd))
+    r = _run_check(tmp_path, engine, _good_labels(sd), raw_self_description=raw)
+    assert (r.returncode, r.stdout, r.stderr) == (1, "", "worker 的能力自述不是标准 JSON\n")
+
+
 @pytest.mark.parametrize("engine", ENGINES)
 def test_check_fails_when_the_worker_cannot_describe_itself(tmp_path, engine):
     sd = _self_description(engine)
@@ -380,7 +407,8 @@ def test_build_args_names_and_values():
 
 
 def _fake_docker(tmp_path: Path) -> tuple[dict[str, str], Path]:
-    """PATH 上的 docker 替身：每次调用记一行（参数与两个标注参数的环境变量）；`run` 打印 FAKE_SELF_DESCRIPTION、以 FAKE_DOCKER_RUN_EXIT 退出。
+    """PATH 上的 docker 替身：每次调用记一行（参数与两个标注参数的环境变量）；`run` 打印 FAKE_SELF_DESCRIPTION（给了 FAKE_SELF_DESCRIPTION_HEX
+    时改为原样写出它的十六进制所表示的字节）、以 FAKE_DOCKER_RUN_EXIT 退出。
 
     `image inspect` 认两种 `--format`：`{{.Architecture}}` 打印 FAKE_ARCH（缺省 amd64）；`{{index .Config.Labels "键"}}` 打印 FAKE_LABELS
     （JSON 对象）里这个键的取值，没有的键打印空串。FAKE_ARCH 为空串时按 containerd 镜像存储里本机平台不是 amd64 的情形：顶层视图是空的，
@@ -393,7 +421,10 @@ import json, os, re, sys
 with open({str(log)!r}, "a", encoding="utf-8") as f:
     f.write(json.dumps({{"argv": sys.argv[1:], "env": {{k: os.environ.get(k) for k in {LABEL_ENV!r}}}}}) + "\\n")
 if sys.argv[1] == "run":
-    sys.stdout.write(os.environ.get("FAKE_SELF_DESCRIPTION", ""))
+    if "FAKE_SELF_DESCRIPTION_HEX" in os.environ:
+        sys.stdout.buffer.write(bytes.fromhex(os.environ["FAKE_SELF_DESCRIPTION_HEX"]))
+    else:
+        sys.stdout.write(os.environ.get("FAKE_SELF_DESCRIPTION", ""))
     sys.exit(int(os.environ.get("FAKE_DOCKER_RUN_EXIT", "0")))
 if sys.argv[1:3] == ["image", "inspect"]:
     args = sys.argv[3:]
@@ -439,7 +470,7 @@ def test_cli_prints_two_assignments_from_the_image_self_description(tmp_path):
 
 @pytest.mark.parametrize("output, exit_code, expected", [
     (json.dumps(_self_description("novaact")), 5, "退出码 5"),
-    ("not json", 0, "不是 JSON"),
+    ("not json", 0, "不是合法的 JSON"),
     (json.dumps(_self_description("midscene")), 0, "写的引擎却是"),
 ])
 def test_cli_fails_without_printing_assignments(tmp_path, output, exit_code, expected):
@@ -453,7 +484,7 @@ def test_cli_fails_without_printing_assignments(tmp_path, output, exit_code, exp
 
 @pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity"])
 def test_cli_reads_the_self_description_as_standard_json(tmp_path, literal):
-    """能力自述按标准 JSON 读，与命令行工具读它同一种读法：不认识的键里有 NaN、Infinity 或 -Infinity 时整份不是 JSON，算不出标注，
+    """能力自述按标准 JSON 读（ADR 0037 决策 7「读的一方」的「标准 JSON」条）：不认识的键里有 NaN、Infinity 或 -Infinity 时整份不是 JSON，算不出标注，
     以 1 退出、不输出两行赋值，说明点名读到的是哪一个。"""
     env, _ = _fake_docker(tmp_path)
     sd = json.dumps(_self_description("novaact"))
@@ -464,25 +495,42 @@ def test_cli_reads_the_self_description_as_standard_json(tmp_path, literal):
     assert r.stderr == f"::error::镜像 img:install 里 novaact worker 的能力自述不是 JSON：其中的 {literal} 不属标准 JSON\n"
 
 
-@pytest.mark.parametrize("encode", [
-    lambda text: b"\xef\xbb\xbf" + text.encode("utf-8"),
-    lambda text: text.encode("utf-16"),
-], ids=["utf-8-with-bom", "utf-16"])
-def test_cli_decodes_the_self_description_as_utf_8_before_parsing(monkeypatch, capsys, encode):
-    """能力自述先按 UTF-8 严格解码、再按标准 JSON 解析，与命令行工具读它同一种读法：同一份合法的自述带 BOM 或按 UTF-16 写出时，命令行
-    工具读不出，这里同样算不出标注，以 1 退出、不输出两行赋值。字节串直接交给 json.loads 时它自行认出这两种编码、照常读出。"""
-    from types import SimpleNamespace
+@pytest.mark.parametrize("extra, said", [
+    (', "future_key": 1e400', "里有超出双精度浮点数范围的数字"),
+    (', "future_key": "\\ud800"', "里有不成对的代理项"),
+    (', "future_key": ' + "1" * 4301, "里有位数超出可读范围的整数"),
+], ids=["overflowing-number", "lone-surrogate", "long-integer"])
+def test_cli_reads_the_self_description_so_that_it_can_be_written_back(tmp_path, extra, said):
+    """能力自述按会被写回记录的内容的读法读（算出的能力标注要记进对应关系记录；命令行工具读能力自述照收不成对的代理项，这里与构建核对
+    同一条规则）：不认识的键里有读成无穷的数字或不成对的代理项时算不出标注；连同超出可读范围的整数，这三种文法合法而读不成，说明照实写
+    是哪一种，不说成不是 JSON。都以 1 退出、不输出两行赋值，不带解释器的原话。"""
+    env, _ = _fake_docker(tmp_path)
+    sd = json.dumps(_self_description("novaact"))
+    env.update(FAKE_SELF_DESCRIPTION=sd[:-1] + extra + "}", FAKE_DOCKER_RUN_EXIT="0")
+    r = subprocess.run([sys.executable, str(SCRIPT), "novaact", "img:install"], env=env, capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL, timeout=60)
+    assert (r.returncode, r.stdout, r.stderr) == (1, "", f"::error::镜像 img:install 里 novaact worker 的能力自述{said}\n")
 
+
+@pytest.mark.parametrize("encode, said, bytes_read_by_json_loads", [
+    (lambda text: b"\xef\xbb\xbf" + text.encode("utf-8"), "不是合法的 JSON", True),
+    (lambda text: text.encode("utf-16"), "不是 UTF-8 编码的文本", True),
+    (lambda text: text[:-1].encode("utf-8"), "不是合法的 JSON", False),
+], ids=["utf-8-with-bom", "utf-16", "cut-short"])
+def test_cli_decodes_the_self_description_as_utf_8_before_parsing(tmp_path, encode, said, bytes_read_by_json_loads):
+    """能力自述先按 UTF-8 严格解码、再按标准 JSON 解析，解码与命令行工具读它相同：同一份合法的自述带 BOM 或按 UTF-16 写出时，命令行
+    工具读不出，这里同样算不出标注（字节串直接交给 json.loads 时它自行认出这两种编码、照常读出）；少了末尾的括号同样读不出。都以 1
+    退出、标准输出为空，CI 日志（标准错误）里恰是照实说是哪一种的一句，不带解码器或解析器的原话。"""
+    env, _ = _fake_docker(tmp_path)
     sd = _self_description("novaact")
     raw = encode(json.dumps(sd))
-    assert json.loads(raw) == sd  # 前提：字节串直接交给 json.loads 时读得出
-    mod = _labels_mod()
-    monkeypatch.setattr(mod, "subprocess", SimpleNamespace(
-        run=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=raw), DEVNULL=subprocess.DEVNULL, PIPE=subprocess.PIPE))
-    assert mod.main(["novaact", "img:install"]) == 1
-    with pytest.raises(ValueError) as cause:  # 原样转述的解码或解析错误：现场调用同一个库函数得到
-        json.loads(raw.decode("utf-8"))
-    assert capsys.readouterr() == ("", f"::error::镜像 img:install 里 novaact worker 的能力自述不是 JSON：{cause.value}\n")
+    if bytes_read_by_json_loads:
+        assert json.loads(raw) == sd  # 前提：字节串直接交给 json.loads 时读得出
+    env.update(FAKE_SELF_DESCRIPTION_HEX=raw.hex(), FAKE_DOCKER_RUN_EXIT="0")
+    r = subprocess.run([sys.executable, str(SCRIPT), "novaact", "img:install"], env=env, capture_output=True,
+                       stdin=subprocess.DEVNULL, timeout=60)
+    assert (r.returncode, r.stdout, r.stderr.decode("utf-8")) == (
+        1, b"", f"::error::镜像 img:install 里 novaact worker 的能力自述{said}\n")
 
 
 # ---- image_gate.sh 的两遍构建 ---------------------------------------------------------------------------------------

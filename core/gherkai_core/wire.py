@@ -143,12 +143,21 @@ def job_to_line(job: Job) -> str:
 # 标准 JSON 的读法
 # ============================================================================
 #
-# NaN、Infinity、-Infinity 三个字面量不属标准 JSON。下面几处读 worker 输出的 JSON 时共用这里的解析器钩子 `reject_non_json_constant`，
-# 这三个字面量出现在任何位置（含不认识的键里、被后一个重复键盖掉的值里）都按不是 JSON 处理：本文件读事件行（ADR 0024「事件的读法」条）、
-# `gherkai_runtime.compose` 读 worker 的能力自述与匹配查询的回答（ADR 0036「4.」「回答的读法」条）、`.github/scripts/worker_labels.py`
-# 读镜像里的能力自述。镜像的能力标注与对应关系记录经 `read_standard_json` 读，在钩子之外另核读出的值写得回标准 JSON 的 UTF-8 文本：读出的
-# 能力对象原样记进对应关系记录，记录由 `list-workers --json` 原样带出（ADR 0038「概念模型」节下「镜像标注」段校验规则末项、「SSM 参数与
-# 命名真源」节「对应关系记录的读写」段）。
+# 命令行工具与后端读别处写下的内容一律按标准 JSON 读，读法按内容的去向分两种（ADR 0037 决策 7「加号的纪律」里「读的一方」的「标准 JSON」
+# 条），各读入口把它们抛出的 ValueError 归进自己已有的「读不出」一类：
+# - `read_record_json`：会被原样写回记录的内容——各种记录（任何后端、任何版本的命令行工具或后端写下的）、交接行、要记进对应关系记录的
+#   能力标注，以及 CI 脚本 `.github/scripts/worker_labels.py` 读镜像里的能力自述（它从中算出能力标注）；
+# - `read_display_json`：只供显示的内容——证据文件，命令行工具读 worker 的能力自述与匹配查询的回答（ADR 0036「4.」「回答的读法」条）。
+# 两种读法共用同一套文法与数值规则（`_parse`）：NaN、Infinity、-Infinity 三个字面量不属标准 JSON，解析器钩子 `reject_non_json_constant`
+# 让它们出现在任何位置（含不认识的键里、被后一个重复键盖掉的值里）都按不是 JSON 处理；数值须是有限数，按双精度读成无穷的数字读不成；
+# 位数超出解释器可读范围的整数字面量读不成。`read_record_json` 在此之上只多核字符串（含键）里没有不成对的代理项：这样的值要到写回记录的
+# 那一刻才以编码错误冒出来；只供显示的内容里它有正当的来源（使用方 step 的模式、模型输出里的字符串），照常读出，写到标准输出与标准错误
+# 时由命令行工具的入口写成转义（ADR 0041 决策三「写不出的字符」条）。文法合法而读不成的三种（读成无穷的数字、不成对的代理项、超出解释器
+# 可读范围的整数）都是 `UnreadableJsonValue`，读入口照实说是哪一种，不说成不是合法的 JSON。
+# 不经这两处的几处各有自己的读法：事件行按 ADR 0024「事件的读法」条读（文本预检之后直接用下面的钩子解析，不认识的键不遍历，认识的键由
+# 字段表逐项核类型、能否按 UTF-8 编码与取值范围）；两个 worker 读 job 行与匹配查询的输入在各自的包里实现（ADR 0024「worker 协议版本与
+# job 行的键」条）；两个引擎的 Dockerfile 里读能力自述的构建核对在镜像里另行实现；清理对账取 revision ARN 时宽松读（ADR 0038「SSM 参数
+# 与命名真源」节「对应关系记录的读写」段）。
 
 # `UnwritableJson.problem` 的两种取值：读出的值里有超出双精度浮点数范围、读成无穷的数字；字符串（含键）里有不成对的代理项
 NON_FINITE_NUMBER = "non_finite_number"
@@ -164,13 +173,34 @@ class NonStandardJsonConstant(ValueError):
         super().__init__(f"{literal} 不属标准 JSON")
 
 
-class UnwritableJson(ValueError):
-    """按标准 JSON 读出的值写不回标准 JSON 的 UTF-8 文本（`read_standard_json`）：`problem` 是 `NON_FINITE_NUMBER` 或
-    `LONE_SURROGATE`。"""
+class UnreadableJsonValue(ValueError):
+    """文本合 JSON 的文法，读不成的是其中的值：`UnwritableJson` 的两种与 `IntegerTooLong`。`str()` 是陈述是哪一种的半句，写法是
+    「有……」，读入口接在自己的主语之后拼成说明（如「运行态里有不成对的代理项」）。这三种不说成不是合法的 JSON：使用者拿别的工具一查
+    读得出（ADR 0037 决策 7「读的一方」的「标准 JSON」条）。"""
+
+
+# `UnwritableJson` 的说明文字：陈述是哪一种的半句
+_UNWRITABLE_TEXT = {
+    NON_FINITE_NUMBER: "有超出双精度浮点数范围的数字",
+    LONE_SURROGATE: "有不成对的代理项",
+}
+
+
+class UnwritableJson(UnreadableJsonValue):
+    """文本里的值写不回标准 JSON 的 UTF-8 文本：`problem` 是 `NON_FINITE_NUMBER`（两种读法都抛：数字按双精度读成无穷，标准 JSON 没有它的
+    写法）或 `LONE_SURROGATE`（只有 `read_record_json` 抛），`str()` 是陈述这一种的半句（`_UNWRITABLE_TEXT`）。"""
 
     def __init__(self, problem: str) -> None:
         self.problem = problem
-        super().__init__(problem)
+        super().__init__(_UNWRITABLE_TEXT[problem])
+
+
+class IntegerTooLong(UnreadableJsonValue):
+    """JSON 文本里有位数超过解释器整数位数上限（`sys.get_int_max_str_digits()`）的整数字面量（两种读法都抛）：文本是合法的 JSON，这个数
+    读不出。"""
+
+    def __init__(self) -> None:
+        super().__init__("有位数超出可读范围的整数")
 
 
 def reject_non_json_constant(name: str) -> object:
@@ -178,25 +208,54 @@ def reject_non_json_constant(name: str) -> object:
     raise NonStandardJsonConstant(name)
 
 
-def read_standard_json(text: str) -> object:
-    """按标准 JSON 读一段文本，读出的值须写得回标准 JSON 的 UTF-8 文本。
+def _read_integer(literal: str) -> int:
+    """交给 `json.loads` 的 `parse_int`：位数超过解释器整数位数上限时 `int` 抛 ValueError，换成 `IntegerTooLong`。"""
+    try:
+        return int(literal)
+    except ValueError as e:
+        raise IntegerTooLong() from e
 
-    读不成一律抛 ValueError：文本不是 JSON（`json.JSONDecodeError`）、有 NaN 一类字面量（`NonStandardJsonConstant`）、嵌套深到解析器
-    读不了；读出的值写不回时抛 `UnwritableJson`，两种情形都有时报 `NON_FINITE_NUMBER`。「写得回」按写记录与输出 JSON 时的序列化判定：
-    `json.dumps` 不收非有限数（`1e400` 这样的字面量读成无穷），写出的文本按 UTF-8 编码时不收不成对的代理项（`"\\ud800"` 这样的转义读出来
-    就是它）。"""
+
+def _read_float(literal: str) -> float:
+    """交给 `json.loads` 的 `parse_float`：带小数部分或指数的数字字面量按双精度读，读成无穷（超出双精度浮点数范围，如 `1e400`）时抛
+    `UnwritableJson(NON_FINITE_NUMBER)`。"""
+    value = float(literal)
+    if math.isinf(value):
+        raise UnwritableJson(NON_FINITE_NUMBER)
+    return value
+
+
+def _parse(text: str) -> object:
+    """两种读法共用的文法与数值规则（见本节开头）。读不成一律抛 ValueError：文本不是 JSON（`json.JSONDecodeError`）、有 NaN 一类字面量
+    （`NonStandardJsonConstant`）、有读成无穷的数字（`UnwritableJson`）、有超出解释器可读范围的整数字面量（`IntegerTooLong`）、嵌套深到
+    解析器读不了。三个钩子在解析的当下核，所以这几种出现在任何位置都读不成。"""
     try:
-        value = json.loads(text, parse_constant=reject_non_json_constant)
+        return json.loads(text, parse_constant=reject_non_json_constant, parse_int=_read_integer, parse_float=_read_float)
     except RecursionError as e:
         raise ValueError("JSON 的嵌套超出解析器能读的层数") from e
+
+
+def read_display_json(text: str) -> object:
+    """按标准 JSON 读只供显示的内容：证据文件，命令行工具读 worker 的能力自述与匹配查询的回答（ADR 0036「4.」「回答的读法」条）。
+
+    文法与数值规则见 `_parse`，读不成时抛的也是它抛的那几种。字符串里不成对的代理项照常读出：使用方 step 的模式与描述、模型输出里的
+    字符串可以带它，读入时拒绝会让能执行的 step 不能用、让整步证据看不到；这样的字符到了标准输出与标准错误由命令行工具的入口写成转义
+    （ADR 0041 决策三「写不出的字符」条）。调用方手里是字节时先按 UTF-8 严格解码再交给它：字节串直接交给 `json.loads` 时它会自行认出
+    BOM 与 UTF-16、UTF-32。"""
+    return _parse(text)
+
+
+def read_record_json(text: str) -> object:
+    """按标准 JSON 读会被原样写回记录的内容：各种记录、交接行、要记进对应关系记录的能力标注，以及 CI 脚本算能力标注时读的能力自述。
+
+    在 `read_display_json` 之上只多核一项：字符串（含键）里有不成对的代理项时抛 `UnwritableJson(LONE_SURROGATE)`（`"\\ud800"` 这样的
+    转义读出来就是它）。这样的值写回记录时按 UTF-8 编码不了，要到写出的那一刻才以编码错误冒出来；判定用的是写记录时的序列化。读不成的
+    其余情形与 `read_display_json` 相同；代理项在解析之后才核，同一段文本另有别的读不成的情形时报那一种。"""
+    value = _parse(text)
     try:
-        written = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        json.dumps(value, ensure_ascii=False).encode("utf-8")
     except RecursionError as e:
         raise ValueError("JSON 的嵌套超出解析器能读的层数") from e
-    except ValueError as e:  # 读出的值里有非有限数
-        raise UnwritableJson(NON_FINITE_NUMBER) from e
-    try:
-        written.encode("utf-8")
     except UnicodeEncodeError as e:
         raise UnwritableJson(LONE_SURROGATE) from e
     return value

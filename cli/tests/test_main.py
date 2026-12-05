@@ -4623,6 +4623,253 @@ def test_explain_long_thought_is_truncated_with_pointer(tmp_path, capsys):
     assert "已截断" not in out and out.count("推") == 1000
 
 
+# 按标准 JSON 读不成的判定明细（会被写回的记录，ADR 0037 决策 7「读的一方」的「标准 JSON」条）：id → 由一份合约定的 JSON 文本（以 `}` 结束）
+# 得出原文的写法。前三种在末尾的 `}` 之前接上一个不认识的顶层键；开头带 BOM 的那一种按 UTF-8 严格解码之后 BOM 留在文本里，同样读不成
+NON_STANDARD_DETAIL = {
+    "nan": lambda text: text[:-1] + ', "later_key": NaN}',
+    "lone-surrogate": lambda text: text[:-1] + ', "later_key": "\\ud800"}',
+    "long-integer": lambda text: text[:-1] + ', "later_key": ' + "1" * 4301 + "}",
+    "byte-order-mark": lambda text: "\ufeff" + text,
+}
+# 按标准 JSON 读不成的证据文件（只供显示的内容，同一条）：写法同上。不成对的代理项不在此列，照常显示（见下面
+# test_explain_shows_evidence_whose_thought_has_a_lone_surrogate）
+NON_STANDARD_EVIDENCE = {
+    "nan": NON_STANDARD_DETAIL["nan"],
+    "overflowing-number": lambda text: text[:-1] + ', "later_key": 1e400}',
+    "long-integer": NON_STANDARD_DETAIL["long-integer"],
+    "byte-order-mark": NON_STANDARD_DETAIL["byte-order-mark"],
+}
+
+
+def _explain_json_step(index, keyword, text, status, **over) -> dict:
+    """explain --json 里一个 step 的整份期望：没有给出的字段取一条有判定记录、没有证据指针的 step 的取值。"""
+    return {"index": index, "keyword": keyword, "text": text, "status": status, "votes": None, "error_type": None,
+            "message": None, "shortcircuited": False, "duration_ms": None, "report_refs": [], "record_missing": False,
+            "record_source": "verdict", "evidence": None, "evidence_missing": "no_ref", **over}
+
+
+def _explain_json_doc(run_id: str, evidence_ref: str, **step_two) -> dict:
+    """`_explain_run` 搭的那个 run 的 explain --json 整份期望：step_two 是带证据指针的那一步（第一个 scenario 的 step 2）与无证据时不同的字段。"""
+    login = '"https://app.example.com/login"'
+    return {"run_id": run_id, "status": "failed", "scopes": [{
+        "scope_id": "features/login.feature:6", "engine": "novaact", "status": "failed", "error_type": None, "message": None,
+        "session_id": "01a0deadbeef", "report_refs": [{"kind": "summary", "ref": "file:///tmp/summary.json", "label": "summary"}],
+        "aborted_hint": None, "has_step_records": True, "recovered_steps": 0,
+        "scenarios": [
+            {"scenario_id": "features/login.feature:12", "name": "密码错误时不放行", "status": "failed", "unfinished": False,
+             "steps": [
+                 _explain_json_step(0, "Given", login, "passed", duration_ms=1100.0),
+                 _explain_json_step(1, "When", "输入用户名「alice」与密码「wrong」", "passed", duration_ms=9400.0),
+                 _explain_json_step(2, "Then", "页面显示「登录成功」", "failed", votes={"yes": 0, "total": 1},
+                                    error_type="assertion_failed", message="AI 断言未过多数票（0/1）：页面显示「登录成功」",
+                                    duration_ms=12100.0,
+                                    report_refs=[{"kind": "evidence", "ref": evidence_ref, "label": "evidence"},
+                                                 {"kind": "trajectory", "ref": "file:///tmp/act-0.html", "label": "act 0"}],
+                                    **step_two),
+                 _explain_json_step(3, "When", "点击「退出」", None, record_missing=True, record_source=None),
+             ]},
+            {"scenario_id": "features/login.feature:20", "name": "锁定账户提示", "status": "error", "unfinished": False,
+             "steps": [
+                 _explain_json_step(0, "Given", login, "error", error_type="network_error",
+                                    message="建连失败（网络/SSL 瞬时故障）：timed out",
+                                    report_refs=[{"kind": "trajectory", "ref": "file:///tmp/act-1.html", "label": "act 0"}]),
+                 _explain_json_step(1, "Then", "页面提示「账户已锁定」", "skipped", shortcircuited=True),
+             ]},
+        ]}]}
+
+
+@pytest.mark.parametrize("case", list(NON_STANDARD_EVIDENCE))
+def test_explain_reads_the_evidence_as_standard_json(tmp_path, capsys, case):
+    """证据文件按标准 JSON 读不成（由一份合约定的证据按 `NON_STANDARD_EVIDENCE` 得出：末尾接上一个不认识的键，值是 NaN 字面量、按双精度
+    读成无穷的数字或位数超出可读范围的整数，或开头带 BOM；ADR 0037 决策 7「读的一方」的「标准 JSON」条）：与不是 JSON 的证据同归读不到。
+    两种形态都以 0 结束、标准错误为空；`--json` 的整份文档里只有这一步的 `evidence_missing` 是 unreadable、`evidence` 为 null；人读形态的
+    整棵树里这一步写 AI 证据读不到，其后是它的两个链接，没有别的行。"""
+    good = json.dumps(_evidence_fixture(), ensure_ascii=False)
+    root, run_id = _explain_run(tmp_path, evidence_text=NON_STANDARD_EVIDENCE[case](good))
+    evidence_ref = f"file://{(root / run_id / 'evidence' / 'evidence.json').resolve()}"
+    rc, out, err = _explain(capsys, root, run_id, "--json")
+    assert (rc, err) == (0, "")
+    assert json.loads(out) == _explain_json_doc(run_id, evidence_ref, evidence_missing="unreadable")
+    login = '"https://app.example.com/login"'
+    rc, out, err = _explain(capsys, root, run_id)
+    assert (rc, err) == (0, "")
+    # 树逐个节点比内容（去掉每行开头的树形符号与缩进），不比排版
+    assert [ln.lstrip("│├└─ ") for ln in out.splitlines()] == [
+        f"run {run_id}  status=failed",
+        "scope features/login.feature:6  engine=novaact  status=failed  session=01a0deadbeef",
+        "report（summary）: file:///tmp/summary.json",
+        "scenario features/login.feature:12  密码错误时不放行  failed",
+        f"step 0  Given {login}  passed  (1.1s)",
+        "step 1  When 输入用户名「alice」与密码「wrong」  passed  (9.4s)",
+        "step 2  Then 页面显示「登录成功」  failed  votes 0/1  (12.1s)",
+        "message: AI 断言未过多数票（0/1）：页面显示「登录成功」",
+        "AI 证据读不到（文件不在或内容已损坏）",
+        f"report（evidence）: {evidence_ref}",
+        "report（act 0）: file:///tmp/act-0.html",
+        "step 3  When 点击「退出」  无记录（未执行或未上报）",
+        "scenario features/login.feature:20  锁定账户提示  error",
+        f"step 0  Given {login}  error  (network_error)",
+        "message: 建连失败（网络/SSL 瞬时故障）：timed out",
+        "无 AI 证据",
+        "report（act 0）: file:///tmp/act-1.html",
+        "step 1  Then 页面提示「账户已锁定」  skipped  ⚠ 因前置 step error 被跳过（未执行）",
+    ]
+
+
+def test_explain_shows_nova_evidence_written_from_a_trajectory_with_non_finite_numbers(tmp_path, capsys):
+    """Nova 的 worker 从带 NaN、Infinity、-Infinity 的 SDK 轨迹写出的证据（ADR 0042「产什么」：写出之前把它们换成 null）：explain 的
+    文本与 --json 两种形态都照常给出这一步的证据，以 0 结束、标准错误为空；--json 里这一步的 evidence 是写出的那一份，三个位置是 null。"""
+    from gherkai_worker_novaact import evidence as nova_evidence
+
+    traj = tmp_path / "act_0_trajectory.json"
+    traj.write_text(json.dumps({"steps": [{"active_url": "https://app.example.com/login", "program": {"calls": [
+        {"name": "think", "kwargs": {"value": "看到「密码错误」。"}},
+        {"name": "agentScroll", "kwargs": {"value": float("nan"), "deltas": [1, float("inf")],
+                                           "box": {"origin": {"x": float("-inf")}}}},
+        {"name": "return", "kwargs": {"value": "false"}}]}}]}), encoding="utf-8")
+    written = nova_evidence.write_step_evidence(
+        base_dir=tmp_path / "nova", scope_id="features/login.feature:6", scenario_id="features/login.feature:12", step_index=2,
+        keyword="Then", text="页面显示「登录成功」", status="failed", message="AI 断言未过多数票（0/1）：页面显示「登录成功」",
+        acts=[nova_evidence.ActRecord(index=0, prompt="页面显示「登录成功」", vote=False, time_worked_s=9.8,
+                                      trajectory_path=str(traj))],
+        ref_for=lambda p: f"file://{p}")
+    evidence = json.loads(Path(written.json_path).read_text(encoding="utf-8"))
+    root, run_id = _explain_run(tmp_path, evidence_text=Path(written.json_path).read_text(encoding="utf-8"))
+    evidence_ref = f"file://{(root / run_id / 'evidence' / 'evidence.json').resolve()}"
+    rc, out, err = _explain(capsys, root, run_id, "--json")
+    assert (rc, err) == (0, "")
+    assert json.loads(out) == _explain_json_doc(run_id, evidence_ref, evidence_missing=None, evidence=evidence)
+    assert evidence["acts"][0]["frames"][0]["actions"] == [
+        {"name": "agentScroll", "args": {"value": None, "deltas": [1, None], "box": {"origin": {"x": None}}}}]
+    rc, out, err = _explain(capsys, root, run_id)
+    assert (rc, err) == (0, "")
+    # 树逐个节点比内容（去掉每行开头的树形符号与缩进），不比排版；这一步给出 act 与推理，证据读得到时不另列链接
+    login = '"https://app.example.com/login"'
+    assert [ln.lstrip("│├└─ ") for ln in out.splitlines()] == [
+        f"run {run_id}  status=failed",
+        "scope features/login.feature:6  engine=novaact  status=failed  session=01a0deadbeef",
+        "report（summary）: file:///tmp/summary.json",
+        "scenario features/login.feature:12  密码错误时不放行  failed",
+        f"step 0  Given {login}  passed  (1.1s)",
+        "step 1  When 输入用户名「alice」与密码「wrong」  passed  (9.4s)",
+        "step 2  Then 页面显示「登录成功」  failed  votes 0/1  (12.1s)",
+        "message: AI 断言未过多数票（0/1）：页面显示「登录成功」",
+        "act 0  vote=false  url=https://app.example.com/login",
+        "thought: 看到「密码错误」。",
+        "step 3  When 点击「退出」  无记录（未执行或未上报）",
+        "scenario features/login.feature:20  锁定账户提示  error",
+        f"step 0  Given {login}  error  (network_error)",
+        "message: 建连失败（网络/SSL 瞬时故障）：timed out",
+        "无 AI 证据",
+        "report（act 0）: file:///tmp/act-1.html",
+        "step 1  Then 页面提示「账户已锁定」  skipped  ⚠ 因前置 step error 被跳过（未执行）",
+    ]
+
+
+def _with_lone_surrogates_escaped(text: str) -> str:
+    """一段 JSON 文本里不成对的代理项写成 `\\udXXX` 这样的转义、别的字符原样：Midscene 的 worker 写证据文件时 `JSON.stringify` 的写法。"""
+    return re.sub("[\ud800-\udfff]", lambda mo: f"\\u{ord(mo.group()):04x}", text)
+
+
+# 带不成对代理项的那份证据在 explain 人读形态里的整份输出（`_explain_run` 搭的 run，第一个 scenario 的 step 2 带这份证据）：那个字符写成
+# 转义，其余照常
+_EXPLAIN_TEXT_WITH_A_LONE_SURROGATE = (
+    "run 20260910T080630Z-9fa261  status=failed\n"
+    "└── scope features/login.feature:6  engine=novaact  status=failed  session=01a0deadbeef\n"
+    "    ├── report（summary）: file:///tmp/summary.json\n"
+    "    ├── scenario features/login.feature:12  密码错误时不放行  failed\n"
+    '    │   ├── step 0  Given "https://app.example.com/login"  passed  (1.1s)\n'
+    "    │   ├── step 1  When 输入用户名「alice」与密码「wrong」  passed  (9.4s)\n"
+    "    │   ├── step 2  Then 页面显示「登录成功」  failed  votes 0/1  (12.1s)\n"
+    "    │   │   ├── message: AI 断言未过多数票（0/1）：页面显示「登录成功」\n"
+    "    │   │   └── act 0  vote=false  url=https://app.example.com/login\n"
+    "    │   │       ├── thought: 看到「密码错误」\\ud83d\n"
+    "    │   │       ├── screenshot: file:///tmp/act-0-frame-4.jpg\n"
+    "    │   │       └── 其余 1 个 frame 已省略（--full 查看）\n"
+    "    │   └── step 3  When 点击「退出」  无记录（未执行或未上报）\n"
+    "    └── scenario features/login.feature:20  锁定账户提示  error\n"
+    '        ├── step 0  Given "https://app.example.com/login"  error  (network_error)\n'
+    "        │   ├── message: 建连失败（网络/SSL 瞬时故障）：timed out\n"
+    "        │   ├── 无 AI 证据\n"
+    "        │   └── report（act 0）: file:///tmp/act-1.html\n"
+    "        └── step 1  Then 页面提示「账户已锁定」  skipped  ⚠ 因前置 step error 被跳过（未执行）\n")
+
+
+def _evidence_with_a_lone_surrogate() -> dict:
+    """Midscene 的 worker 写出的一份证据：推理以半个代理对结束（按 UTF-16 码元截断表情时切开的）。"""
+    return {**_evidence_fixture(thought="看到「密码错误」\ud83d"), "engine": "midscene"}
+
+
+def test_explain_shows_evidence_whose_thought_has_a_lone_surrogate(tmp_path, capsys):
+    """证据文件里的字符串带不成对的代理项（Midscene 的写法：文件里是 `\\ud83d` 这样的转义；ADR 0037 决策 7「读的一方」的「标准 JSON」条：
+    证据只供显示，照收）：explain 照常给出这一步的证据，两种形态都以 0 结束、标准错误为空。人读形态的整份输出里那个字符写成转义
+    （ADR 0041 决策三「写不出的字符」条）；--json 里它是 JSON 的转义，整份文档读得回，这一步的 evidence 与文件里的相同。"""
+    evidence = _evidence_with_a_lone_surrogate()
+    root, run_id = _explain_run(tmp_path, evidence_text=_with_lone_surrogates_escaped(json.dumps(evidence, ensure_ascii=False)))
+    evidence_ref = f"file://{(root / run_id / 'evidence' / 'evidence.json').resolve()}"
+    assert (_explain(capsys, root, run_id)) == (0, _EXPLAIN_TEXT_WITH_A_LONE_SURROGATE, "")
+    rc, out, err = _explain(capsys, root, run_id, "--json")
+    assert (rc, err) == (0, "")
+    assert '"thought": "看到「密码错误」\\ud83d"' in out  # 写不出的那个字符是 JSON 的转义，中文照原样
+    assert json.loads(out) == _explain_json_doc(run_id, evidence_ref, evidence_missing=None, evidence=evidence)
+
+
+def test_explain_shows_nova_evidence_written_from_a_trajectory_with_lone_surrogates(tmp_path, capsys):
+    """Nova 的 worker 从带不成对代理项的 SDK 轨迹（推理的值里一处、动作参数的键名里一处）写出的证据（ADR 0042「产什么」：写成 JSON 的
+    转义）：文件按只供显示的读法读得回、值与轨迹里的相同；explain --json 以 0 结束、标准错误为空，这一步的 evidence 是写出的那一份；人读
+    形态以 0 结束，这一步的推理照常给出、那个字符写成转义。"""
+    from gherkai_core.wire import read_display_json
+    from gherkai_worker_novaact import evidence as nova_evidence
+
+    traj = tmp_path / "act_0_trajectory.json"
+    traj.write_text(json.dumps({"steps": [{"active_url": "https://app.example.com/login", "program": {"calls": [
+        {"name": "think", "kwargs": {"value": "看到「密码错误」\ud83d"}},
+        {"name": "agentType", "kwargs": {"\udc00键": "wrong"}},
+        {"name": "return", "kwargs": {"value": "false"}}]}}]}), encoding="utf-8")
+    written = nova_evidence.write_step_evidence(
+        base_dir=tmp_path / "nova", scope_id="features/login.feature:6", scenario_id="features/login.feature:12", step_index=2,
+        keyword="Then", text="页面显示「登录成功」", status="failed", message="AI 断言未过多数票（0/1）：页面显示「登录成功」",
+        acts=[nova_evidence.ActRecord(index=0, prompt="页面显示「登录成功」", vote=False, time_worked_s=9.8,
+                                      trajectory_path=str(traj))],
+        ref_for=lambda p: f"file://{p}")
+    text = Path(written.json_path).read_bytes().decode("utf-8")
+    evidence = {"schema_version": 1, "engine": "novaact", "scope_id": "features/login.feature:6",
+                "scenario_id": "features/login.feature:12", "step_index": 2, "step": {"keyword": "Then", "text": "页面显示「登录成功」"},
+                "status": "failed", "message": "AI 断言未过多数票（0/1）：页面显示「登录成功」",
+                "acts": [{"index": 0, "prompt": "页面显示「登录成功」", "vote": False, "url": "https://app.example.com/login",
+                          "frames": [{"url": "https://app.example.com/login", "thought": "看到「密码错误」\ud83d",
+                                      "actions": [{"name": "agentType", "args": {"\udc00键": "wrong"}}], "screenshot": None}],
+                          "result": {"value": "false"}, "error": None, "time_worked_s": 9.8}]}
+    assert read_display_json(text) == evidence
+    root, run_id = _explain_run(tmp_path, evidence_text=text)
+    evidence_ref = f"file://{(root / run_id / 'evidence' / 'evidence.json').resolve()}"
+    rc, out, err = _explain(capsys, root, run_id, "--json")
+    assert (rc, err) == (0, "")
+    assert json.loads(out) == _explain_json_doc(run_id, evidence_ref, evidence_missing=None, evidence=evidence)
+    rc, out, err = _explain(capsys, root, run_id)
+    assert (rc, err) == (0, "")
+    login = '"https://app.example.com/login"'
+    assert [ln.lstrip("│├└─ ") for ln in out.splitlines()] == [
+        f"run {run_id}  status=failed",
+        "scope features/login.feature:6  engine=novaact  status=failed  session=01a0deadbeef",
+        "report（summary）: file:///tmp/summary.json",
+        "scenario features/login.feature:12  密码错误时不放行  failed",
+        f"step 0  Given {login}  passed  (1.1s)",
+        "step 1  When 输入用户名「alice」与密码「wrong」  passed  (9.4s)",
+        "step 2  Then 页面显示「登录成功」  failed  votes 0/1  (12.1s)",
+        "message: AI 断言未过多数票（0/1）：页面显示「登录成功」",
+        "act 0  vote=false  url=https://app.example.com/login",
+        "thought: 看到「密码错误」\\ud83d",
+        "step 3  When 点击「退出」  无记录（未执行或未上报）",
+        "scenario features/login.feature:20  锁定账户提示  error",
+        f"step 0  Given {login}  error  (network_error)",
+        "message: 建连失败（网络/SSL 瞬时故障）：timed out",
+        "无 AI 证据",
+        "report（act 0）: file:///tmp/act-1.html",
+        "step 1  Then 页面提示「账户已锁定」  skipped  ⚠ 因前置 step error 被跳过（未执行）",
+    ]
+
+
 def test_explain_unreadable_and_unsupported_evidence(tmp_path, capsys):
     """读不到/解不开 → unreadable；schema_version 不认识 → unsupported_schema。两者都不影响退出码（0）。"""
     root, run_id = _explain_run(tmp_path, evidence_text="{ 不是 JSON")
@@ -6379,11 +6626,11 @@ def _first_step_failed_scenarios_json() -> list[dict]:
     return scenarios
 
 
-@pytest.mark.parametrize("tamper", [*_DETAIL_TAMPERS, "not-json", "not-utf-8"],
+@pytest.mark.parametrize("tamper", [*_DETAIL_TAMPERS, "not-json", "not-utf-8", *NON_STANDARD_DETAIL],
                          ids=lambda t: t if isinstance(t, str) else t.__name__.removeprefix("_tamper_"))
 def test_explain_exits_2_with_one_sentence_when_the_named_detail_cannot_be_parsed(tmp_path, capsys, tamper):
-    """被点名的那一份读得到而解析不了（被改坏、或不合约定）：点名与不点名 scope、人读与 `--json` 都以退出码 2 结束，stderr 只有点名
-    这个 job 的一句，stdout 为空、不打回溯（ADR 0041 决策七「不合约定的记录」①）；没受影响的 job 照常可读。"""
+    """被点名的那一份读得到而解析不了（被改坏、不合约定、或按标准 JSON 读不成）：点名与不点名 scope、人读与 `--json` 都以退出码 2 结束，
+    stderr 只有点名这个 job 的一句，stdout 为空、不打回溯（ADR 0041 决策七「不合约定的记录」①）；没受影响的 job 照常可读。"""
     run_id = "20260910T080630Z-9fa26b"
     root, run_store, result_store, jobs = _explain_two_job_run(tmp_path, run_id)
     ra, rb = (_save_detail(result_store, run_id, _failed_detail(jobs[sid])) for sid in ("a", "b"))
@@ -6394,6 +6641,8 @@ def test_explain_exits_2_with_one_sentence_when_the_named_detail_cannot_be_parse
         path.write_text("{", encoding="utf-8")
     elif tamper == "not-utf-8":
         path.write_bytes(b"\xff\xfe")
+    elif tamper in NON_STANDARD_DETAIL:
+        path.write_text(NON_STANDARD_DETAIL[tamper](path.read_text(encoding="utf-8").rstrip()), encoding="utf-8")
     else:
         d = json.loads(path.read_text(encoding="utf-8"))
         tamper(d)
@@ -7106,6 +7355,22 @@ def test_background_advancer_exits_1_with_one_sentence_when_saving_the_detail_ke
     _assert_left_running(reports, run_id)
 
 
+def _append_to_state(path: Path, extra: str) -> None:
+    """在 run_state.json 末尾的 `}` 之前接上 extra（原样的一段 JSON 文本）。"""
+    text = path.read_text(encoding="utf-8").rstrip()
+    assert text.endswith("}")
+    path.write_text(text[:-1] + extra + "}", encoding="utf-8")
+
+
+# 按标准 JSON 读不成的运行态（ADR 0037 决策 7「读的一方」的「标准 JSON」条）：id →（在末尾的 `}` 之前接上的一段原样 JSON 文本，读不出的
+# 那一句里括号中的说明）。接上的是一个不认识的顶层键，run 级状态照旧未结束
+_NON_STANDARD_STATE = {
+    "nan": (', "later_key": NaN', "运行态不是合法的 JSON"),
+    "lone-surrogate": (', "later_key": "\\ud800"', "运行态里有不成对的代理项"),
+    "long-integer": (', "later_key": ' + "1" * 4301, "运行态里有位数超出可读范围的整数"),
+}
+
+
 def test_background_advancer_exits_1_with_one_sentence_when_the_record_breaks_while_advancing(
         tmp_path, monkeypatch, capsys, inline_children):
     """推进中事件库不再是 SQLite 库（读事件得到 sqlite3.DatabaseError，不是 OSError），后台推进进程同样只打一句说明（写进 reconcile.log）、
@@ -7163,14 +7428,16 @@ def _session_id_a_number(path: Path) -> None:
     path.write_text(json.dumps(d), encoding="utf-8")
 
 
-# 把未结束的 run 的运行态改成解析不了的两种改法（JSON 损坏；某个 job 的会话标识是数字），run 级状态照旧未结束
+# 把未结束的 run 的运行态改成解析不了的几种改法（JSON 损坏；按标准 JSON 读不成的几种；某个 job 的会话标识是数字），run 级状态照旧未结束
 _BREAK_THE_STATE = {
     "json": lambda path: path.write_text("{broken", encoding="utf-8"),
+    **{case: (lambda path, extra=extra: _append_to_state(path, extra)) for case, (extra, _) in _NON_STANDARD_STATE.items()},
     "wrongly-typed": _session_id_a_number,
 }
-# 两种改法下说明里的原错误；scope_id 是那个 job 的 scope
+# 每种改法下说明里的原错误；scope_id 是那个 job 的 scope
 _UNREADABLE_WHY = {
     "json": lambda scope_id: "运行态不是合法的 JSON",  # 解析器的报错原文不进说明
+    **{case: (lambda scope_id, why=why: why) for case, (_, why) in _NON_STANDARD_STATE.items()},
     "wrongly-typed": lambda scope_id: f"运行态里 job {scope_id} 的 session_id 须为字符串",
 }
 _FIXED_RUN_ID = "20300102T030405Z-abcdef"
@@ -7222,7 +7489,7 @@ def test_run_stops_with_the_background_sentence_when_the_state_becomes_unreadabl
     """前台 run 在执行中（落库回调写终态时）或收尾时（结束写）读到 run 未结束而解析不了的运行态：执行中的 worker 由 schedule 停下（它对
     落库回调抛出的任何异常都先停 worker 再冒泡，core 的 schedule 测试核这一点），stdout 不输出，stderr 在 plan 与开始执行的进度行之后
     只有一句说明、不打回溯，退出码 1；记录不被改写，run 停在未结束，没有报告。本机后台推进进程推进中遇到同一情形时以退出码 1 结束，
-    reconcile.log 里只有那一句。两句只有停下的那一方不同（「执行已停止」对「后台推进已停止」），其余逐字相同（报告目录各自不同），
+    reconcile.log 里只有那一句，提交进程照常收到回报、它的输出里没有多出的行。两句只有停下的那一方不同（「执行已停止」对「后台推进已停止」），其余逐字相同（报告目录各自不同），
     怎么办都是 settle-runs 对读不出的 run 的那一句，不说可以记为已结束。"""
     real_advance = detached.advance_local_run
 
@@ -7235,8 +7502,10 @@ def test_run_stops_with_the_background_sentence_when_the_state_becomes_unreadabl
     bg_reports, run_id, returncode = _submit_one_job(tmp_path, monkeypatch, inline_children)
     feat = tmp_path / "demo.feature"
     why = _UNREADABLE_WHY[damage](f"{feat}:2")
-    assert (returncode, (bg_reports / _FIXED_RUN_ID / "reconcile.log").read_text(encoding="utf-8")) == (
-        1, _unreadable_stop_line(why, stopped="后台推进", reports=bg_reports))
+    assert (returncode, (bg_reports / _FIXED_RUN_ID / "reconcile.log").read_text(encoding="utf-8"), capsys.readouterr()) == (
+        1, _unreadable_stop_line(why, stopped="后台推进", reports=bg_reports),
+        (f"{_FIXED_RUN_ID}\n", "plan: 1 job(s)  (default_engine=novaact)\n已提交（本机后台推进中）。查进度："
+                               f"gherkai status {_FIXED_RUN_ID} --backend local --report-dir {bg_reports}\n"))
     for when in ("schedule", "wrap-up"):
         got, fg_reports, broken = _foreground_run_breaking_the_state(tmp_path, monkeypatch, capsys, when=when, damage=damage)
         assert got == Exit(1, "", _plan_progress(feat, "run") + _run_started_line(_FIXED_RUN_ID)
@@ -8173,6 +8442,35 @@ def test_list_runs_local_text_table_marks_version_and_unreadable(tmp_path, monke
         ["20261110T050000Z-c00001", "无法读取（记录格式未知）", "-", "-", "-", "-", "-", "未知（记录格式未知）", ""],
         ["20261110T040000Z-c00002", "无法读取（记录格式未知）", "-", "-", "-", "-", "-", "未知（记录格式未知）", ""],
     ])], "")
+
+
+@pytest.mark.parametrize("case", list(_NON_STANDARD_STATE))
+def test_list_runs_lists_a_run_whose_state_is_not_standard_json_as_unreadable(case, tmp_path, monkeypatch, capsys):
+    """一个已结束（passed）的 run 的运行态里一个不认识的键按标准 JSON 读不成：list-runs 与运行态损坏同一种列法，两种形态都以 0 结束、
+    标准错误为空。--json 的整份文档里那一项只有 run_id、unreadable 与两个版本键（提交记录读得出，版本取自它）；人读表格恰是表头与这一行，
+    状态列写无法读取、其余各格为 -，表格之外没有别的行。"""
+    monkeypatch.setattr(m, "_installed_version", lambda: _LR_CLI)
+    root = tmp_path / "reports"
+    rid = "20261110T080000Z-a00001"
+    _seed_run(root, rid, Status.PASSED, [Status.PASSED], ended_at="2026-11-10T08:05:00+00:00")
+    _append_to_state(root / rid / "run_state.json", _NON_STANDARD_STATE[case][0])
+    rc = m.main(["list-runs", "--report-dir", str(root), "--json"])
+    cap = capsys.readouterr()
+    assert (rc, cap.err) == (0, "")
+    assert json.loads(cap.out) == {
+        "backend": "local", "report_dir": str(root.resolve()), "cli_version": _LR_CLI,
+        "run_record_format_version": RUN_RECORD_FORMAT_VERSION,
+        "runs": [{"run_id": rid, "unreadable": True, "cli_version": _LR_CLI, "run_record_format_version": RUN_RECORD_FORMAT_VERSION}]}
+    rc = m.main(["list-runs", "--report-dir", str(root)])
+    cap = capsys.readouterr()
+    assert (rc, cap.err) == (0, "")
+    lines = cap.out.splitlines()
+    # 表格逐格比内容，不比排版：带竖线的是表头与各行，其余只有上、中、下三条框线
+    assert [[c.strip() for c in ln.split("│")[1:-1]] for ln in lines if "│" in ln] == [
+        ["run_id", "状态", "开始（本地）", "结束（本地）", "已运行", "允许运行至（本地）", "job", "版本"],
+        [rid, "无法读取（记录可能已损坏）", "-", "-", "-", "-", "-", _LR_CLI],
+    ]
+    assert [ln[:1] for ln in lines if "│" not in ln] == ["╭", "├", "╰"]
 
 
 # ---- 期限提示（ADR 0041 决策七「人读形态」）：list-runs 的提示列与不带 --wait 的 status 同一句、同一个判断，只给人读输出 ----

@@ -240,6 +240,83 @@ def test_undecodable_image_leaves_screenshot_null(tmp_path):
     assert written.screenshots == []   # 没写下的图不入队（队列里不许有幻影文件）
 
 
+# SDK 轨迹里的非有限数：动作参数里标量、数组里、嵌套对象里各一，act 的返回值与元数据里的耗时各一。json.dumps 的缺省写法把它们写成 NaN、
+# Infinity、-Infinity 字面量，与 SDK 写出的那种轨迹文件相同
+NON_FINITE_TRAJECTORY = {
+    "steps": [{"active_url": "https://app.example/", "program": {"calls": [
+        {"name": "think", "kwargs": {"value": "看一眼"}},
+        {"name": "agentScroll", "kwargs": {"value": float("nan"), "deltas": [1, float("inf")],
+                                           "box": {"origin": {"x": float("-inf"), "y": 2.5}}}},
+        {"name": "return", "kwargs": {"value": float("nan"), "label": "ok"}},
+    ]}}],
+    "metadata": {"time_worked_s": float("inf")},
+}
+
+
+def _strict_json(text: str):
+    """按标准 JSON 读：NaN、Infinity、-Infinity 字面量读不成。"""
+    def reject(literal):
+        raise ValueError(f"{literal} 不属标准 JSON")
+    return json.loads(text, parse_constant=reject)
+
+
+def test_written_evidence_is_standard_json_with_non_finite_numbers_from_the_trajectory_as_null(tmp_path):
+    """轨迹里有 NaN、Infinity、-Infinity（ADR 0042「产什么」）：写出的 evidence.json 按标准 JSON 读得回，动作参数、act 的返回值与
+    耗时（act 记录里没有耗时，取轨迹元数据里的那一项）里的这几处是 null，其余内容与轨迹里的相同；读 SDK 轨迹的那一处照常宽松读，读得出
+    这份轨迹。"""
+    traj_path = tmp_path / "act_0_trajectory.json"
+    traj_path.write_text(json.dumps(NON_FINITE_TRAJECTORY), encoding="utf-8")
+    raw = traj_path.read_text(encoding="utf-8")
+    # 前提：轨迹里是这几个字面量
+    assert (raw.count('"value": NaN'), "[1, Infinity]" in raw, '"x": -Infinity' in raw,
+            '"time_worked_s": Infinity' in raw) == (2, True, True, True)
+    written = ev.write_step_evidence(
+        base_dir=tmp_path, scope_id="s", scenario_id="sc:1", step_index=0, keyword="When", text="向下滚动",
+        status="passed", message=None, acts=[ev.ActRecord(index=0, prompt="向下滚动", trajectory_path=str(traj_path))],
+        ref_for=lambda p: f"file://{p}")
+    assert _strict_json(Path(written.json_path).read_text(encoding="utf-8")) == {
+        "schema_version": 1, "engine": "novaact", "scope_id": "s", "scenario_id": "sc:1", "step_index": 0,
+        "step": {"keyword": "When", "text": "向下滚动"}, "status": "passed", "message": None,
+        "acts": [{"index": 0, "prompt": "向下滚动", "vote": None, "url": "https://app.example/",
+                  "frames": [{"url": "https://app.example/", "thought": "看一眼",
+                              "actions": [{"name": "agentScroll",
+                                           "args": {"value": None, "deltas": [1, None], "box": {"origin": {"x": None, "y": 2.5}}}}],
+                              "screenshot": None}],
+                  "result": {"value": None, "label": "ok"}, "error": None, "time_worked_s": None}]}
+
+
+# SDK 轨迹里不成对的代理项：推理里一处（按 UTF-16 码元截断表情时切开的半个代理对），动作参数的键名里一处。SDK 按 json 的缺省写法把它们
+# 写成 `\ud83d` 这样的转义，读轨迹的 json.load 读出来就是不成对的代理项
+LONE_SURROGATE_TRAJECTORY = {
+    "steps": [{"active_url": "https://app.example/", "program": {"calls": [
+        {"name": "think", "kwargs": {"value": "看到😀和\ud83d"}},
+        {"name": "agentType", "kwargs": {"\udc00键": "输入"}},
+        {"name": "return", "kwargs": {"value": "ok"}},
+    ]}}],
+}
+
+
+def test_written_evidence_writes_lone_surrogates_from_the_trajectory_as_json_escapes(tmp_path):
+    """轨迹里的字符串值与键名里有不成对的代理项（ADR 0042「产什么」）：写出的 evidence.json 是合法的 UTF-8，按 UTF-8 严格解码成功；那两个
+    字符在文件里是 `\\ud83d`、`\\udc00` 这样的 JSON 转义，其余非 ASCII 字符（中文、基本平面之外的表情）照原样写；按标准 JSON 读得回，
+    读出的值与轨迹里的相同。"""
+    traj_path = tmp_path / "act_0_trajectory.json"
+    traj_path.write_text(json.dumps(LONE_SURROGATE_TRAJECTORY), encoding="utf-8")
+    written = ev.write_step_evidence(
+        base_dir=tmp_path, scope_id="s", scenario_id="sc:1", step_index=0, keyword="When", text="输入",
+        status="passed", message=None, acts=[ev.ActRecord(index=0, prompt="输入", trajectory_path=str(traj_path))],
+        ref_for=lambda p: f"file://{p}")
+    text = Path(written.json_path).read_bytes().decode("utf-8")  # 严格解码：不是 UTF-8 时抛 UnicodeDecodeError
+    assert ('"thought": "看到😀和\\ud83d"' in text, '"\\udc00键": "输入"' in text) == (True, True)
+    assert _strict_json(text) == {
+        "schema_version": 1, "engine": "novaact", "scope_id": "s", "scenario_id": "sc:1", "step_index": 0,
+        "step": {"keyword": "When", "text": "输入"}, "status": "passed", "message": None,
+        "acts": [{"index": 0, "prompt": "输入", "vote": None, "url": "https://app.example/",
+                  "frames": [{"url": "https://app.example/", "thought": "看到😀和\ud83d",
+                              "actions": [{"name": "agentType", "args": {"\udc00键": "输入"}}], "screenshot": None}],
+                  "result": {"value": "ok"}, "error": None, "time_worked_s": None}]}
+
+
 def test_write_step_evidence_masks_tunnel_credentials(tmp_path):
     """隧道凭据不进 evidence（ADR 0035 决策 5）：step 文本、act 指令、frame 地址、thought、消息里的 userinfo 都换成 ***，
     写出的仍是合法 JSON。"""
@@ -266,6 +343,37 @@ def test_write_step_evidence_masks_tunnel_credentials(tmp_path):
     assert act["url"] == "https://***@h.example/home"
     assert act["frames"][0]["url"] == "https://***@h.example/login"
     assert act["frames"][1]["thought"] == "已打开 https://***@h.example/home"
+
+
+# 凭据的取值里夹着不成对的代理项（令牌本身是 ASCII，这样的取值只能是人为构造的）：frame 地址是 Device Farm Appium 端点，路径令牌里夹着
+# 一个；推理复述的隧道地址里，查询参数形态的令牌夹着一个
+SURROGATE_IN_CREDENTIAL_TRAJECTORY = {
+    "steps": [{"active_url": "https://h.example/remote-endpoint/tok\udc00en/wd/hub", "program": {"calls": [
+        {"name": "think", "kwargs": {"value": "已打开 https://t.example/x?gherkai_tunnel_token=ab\ud800cd&y=1"}},
+        {"name": "return", "kwargs": {"value": "ok"}},
+    ]}}],
+}
+
+
+def test_credentials_with_lone_surrogates_are_masked_whole_in_written_evidence(tmp_path):
+    """凭据的取值里夹着不成对的代理项（ADR 0035 决策 5、ADR 0042「产什么」）：脱敏作用在代理项还是原样字符的文本上，令牌整段换成
+    `***`，代理项前后的两段都不留在文件里；写出的文件按 UTF-8 严格解码成功，按标准 JSON 读得回。代理项先写成转义再脱敏时，两条规则的
+    取值都在转义的反斜杠处停下，代理项之后的那一段以明文留下。"""
+    traj_path = tmp_path / "act_0_trajectory.json"
+    traj_path.write_text(json.dumps(SURROGATE_IN_CREDENTIAL_TRAJECTORY), encoding="utf-8")
+    written = ev.write_step_evidence(
+        base_dir=tmp_path, scope_id="s", scenario_id="sc:1", step_index=0, keyword="When", text="打开",
+        status="passed", message=None, acts=[ev.ActRecord(index=0, prompt="打开", trajectory_path=str(traj_path))],
+        ref_for=lambda p: f"file://{p}")
+    text = Path(written.json_path).read_bytes().decode("utf-8")  # 严格解码：不是 UTF-8 时抛 UnicodeDecodeError
+    assert _strict_json(text) == {
+        "schema_version": 1, "engine": "novaact", "scope_id": "s", "scenario_id": "sc:1", "step_index": 0,
+        "step": {"keyword": "When", "text": "打开"}, "status": "passed", "message": None,
+        "acts": [{"index": 0, "prompt": "打开", "vote": None, "url": "https://h.example/remote-endpoint/***/wd/hub",
+                  "frames": [{"url": "https://h.example/remote-endpoint/***/wd/hub",
+                              "thought": "已打开 https://t.example/x?gherkai_tunnel_token=***&y=1",
+                              "actions": [], "screenshot": None}],
+                  "result": {"value": "ok"}, "error": None, "time_worked_s": None}]}
 
 
 # ---- _run_step 钩子（ADR 0042 决策一「怎么挂」/ 决策二 best-effort）----

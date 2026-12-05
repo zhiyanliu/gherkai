@@ -17,7 +17,7 @@ from urllib.parse import quote
 
 from gherkai_core.adapters._boto import require_boto3
 from gherkai_core.model import JobResult
-from gherkai_core.serialize import job_result_from_dict, job_result_to_dict
+from gherkai_core.serialize import job_result_from_json, job_result_to_dict
 
 
 class S3ResultStore:
@@ -47,9 +47,11 @@ class S3ResultStore:
     def load_job_result(self, run_id: str, result_id: str) -> JobResult | None:
         """按标识取那一份（一次 GetObject，不查询、不列举）；这个标识下没有对象（NoSuchKey）时返回 None。
 
-        没有 `s3:ListBucket` 权限时，S3 对不存在的键回 AccessDenied 而不是 NoSuchKey：那时照常抛出，与别的读取失败一样，不读作 None。"""
+        没有 `s3:ListBucket` 权限时，S3 对不存在的键回 AccessDenied 而不是 NoSuchKey：那时照常抛出，与别的读取失败一样，不读作 None。
+        正文的字节原样交给 `serialize.job_result_from_json`（按 UTF-8 严格解码、按标准 JSON 读，与 `LocalResultStore` 同一种读法），
+        读不成的 ValueError 照常抛出。"""
         try:
             resp = self._s3.get_object(Bucket=self._bucket, Key=self._key(run_id, result_id))
         except self._s3.exceptions.NoSuchKey:
             return None
-        return job_result_from_dict(json.loads(resp["Body"].read()))
+        return job_result_from_json(resp["Body"].read())

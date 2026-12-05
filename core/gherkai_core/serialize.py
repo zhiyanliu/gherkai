@@ -116,14 +116,18 @@ RUN_RECORD_FORMAT_VERSION = 2
 
 def definition_from_json(text: str) -> dict:
     """存下的 definition 文本 → dict。读得到内容而它不是一个 JSON 对象，与缺键、形态不对同属定义违约（抛 DefinitionContractError），
-    读端与推进器按同一种情形处理；读取本身的失败（文件或网络）不在这里，由调用方原样抛出。"""
-    import json
-
+    读端与推进器按同一种情形处理；读取本身的失败（文件或网络）不在这里，由调用方原样抛出。文本按标准 JSON 读（`wire.read_record_json`，
+    ADR 0037 决策 7「读的一方」的「标准 JSON」条），读不成的同属定义违约，说明照实写是哪一种：文法不对或有 NaN 一类字面量的说不是合法的
+    JSON；文法合法而读不成的三种（读成无穷的数字、不成对的代理项、超出可读范围的整数）各说各的。这句说明经推进器的拒绝那一行到日志，
+    解析器的报错原文留在异常链上、不进说明。"""
     from gherkai_core.errors import DefinitionContractError
+    from gherkai_core.wire import UnreadableJsonValue, read_record_json
     try:
-        d = json.loads(text)
+        d = read_record_json(text)
+    except UnreadableJsonValue as e:
+        raise DefinitionContractError(f"definition 里{e}") from e
     except ValueError as e:
-        raise DefinitionContractError(f"definition 不是合法的 JSON（{e}）") from e
+        raise DefinitionContractError("definition 不是合法的 JSON") from e
     if not isinstance(d, dict):
         raise DefinitionContractError(f"definition 须为 JSON 对象，现为 {type(d).__name__}")
     return d
@@ -424,6 +428,28 @@ def job_result_from_dict(d: dict, *, job: Job | None = None) -> JobResult:
         device_observed_s=d.get("device_observed_s"),
         device_observed_missing=d.get("device_observed_missing"),
     )
+
+
+def job_result_from_json(data: bytes) -> JobResult:
+    """存下的一份判定明细的字节 → JobResult（两个判定存储读单 job 用，自包含形态，见 `job_result_from_dict`）。
+
+    两个判定存储都把读到的字节原样交来，解码与解析都在这里：先按 UTF-8 严格解码，再按标准 JSON 读（`wire.read_record_json`，ADR 0037
+    决策 7「读的一方」的「标准 JSON」条）。读不成抛 ValueError，说明照实写是哪一种：不是 UTF-8 编码的文本；文法不对或有 NaN 一类
+    字面量的说判定明细不是合法的 JSON；文法合法而读不成的三种（读成无穷的数字、不成对的代理项、超出可读范围的整数）各说各的。这句说明
+    经处置（settle-runs 说明报告为什么没有生成）到使用方终端，解码器与解析器的报错原文留在异常链上、不进说明。形态不对时的异常照
+    `job_result_from_dict`。"""
+    from gherkai_core.wire import UnreadableJsonValue, read_record_json
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise ValueError("判定明细不是 UTF-8 编码的文本") from e
+    try:
+        d = read_record_json(text)
+    except UnreadableJsonValue as e:
+        raise ValueError(f"判定明细里{e}") from e
+    except ValueError as e:
+        raise ValueError("判定明细不是合法的 JSON") from e
+    return job_result_from_dict(d)
 
 
 def _job_outcome_to_dict(o: JobOutcome) -> dict:

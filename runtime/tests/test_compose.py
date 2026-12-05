@@ -878,7 +878,6 @@ _OK_TAIL = _OK_STEPS + _OK_MODEL  # 两个合法的尾键：拿它填「缺陷�
     b'{' + _OK_HEAD + b', "min_grace_s": "150"' + _OK_TAIL + b'}',       # 字符串
     b'{' + _OK_HEAD + b', "min_grace_s": true' + _OK_TAIL + b'}',        # bool（是 int 子类，须单独挡）
     b'{' + _OK_HEAD + b', "min_grace_s": -1' + _OK_TAIL + b'}',          # 负数
-    b'{' + _OK_HEAD + b', "min_grace_s": 1e999' + _OK_TAIL + b'}',       # 非有限（合法的数字字面量、解析成无穷；Infinity 字面量不属 JSON，归取不到）
     b'{' + _OK_HEAD + b', "min_grace_s": 150' + _OK_MODEL + b'}',        # 缺清单键
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": {}' + _OK_MODEL + b'}',  # 清单不是数组
     b'{' + _OK_HEAD + b', "min_grace_s": 150' + _OK_STEPS + b'}',                   # 缺模型 id 键
@@ -891,6 +890,11 @@ _OK_TAIL = _OK_STEPS + _OK_MODEL  # 两个合法的尾键：拿它填「缺陷�
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "keywords": "Given"}]' + _OK_MODEL + b'}',  # keywords 不是数组
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "keywords": [["Given"]]}]' + _OK_MODEL + b'}',  # 元素不是字符串（进 set 会 TypeError，须先核类型）
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": ["p"]' + _OK_MODEL + b'}',  # 清单项不是对象（消费者 e.get 会崩在无关处）
+    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"description": "d", "example": "e"}]' + _OK_MODEL + b'}',  # 条目缺 pattern（读的一方拿它作映射的键）
+    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": ["p"], "description": "d"}]' + _OK_MODEL + b'}',  # pattern 不是字符串
+    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": null}]' + _OK_MODEL + b'}',                     # pattern 显式 null
+    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": 5}]' + _OK_MODEL + b'}',    # description 不是字符串
+    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "example": null}]' + _OK_MODEL + b'}',     # example 有则须是字符串
     # ---- 测试目标相关键（ADR 0049 决策 1）：顶层 targets ----
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": {}' + _OK_TAIL + b'}',                                                  # targets 不是数组
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": ["android"], "ui_kinds": ["web"]}]' + _OK_TAIL + b'}',       # device 是数组（查合法组合要取哈希，须先核类型）
@@ -899,7 +903,6 @@ _OK_TAIL = _OK_STEPS + _OK_MODEL  # 两个合法的尾键：拿它填「缺陷�
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["tv"]}]' + _OK_TAIL + b'}',          # 未知 ui_kind
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": -1}]' + _OK_TAIL + b'}',       # 负数
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": "8880"}]' + _OK_TAIL + b'}',   # 字符串
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": 1e999}]' + _OK_TAIL + b'}',    # Infinity
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "requires": ["web_context"]}]' + _OK_TAIL + b'}',  # 顶层条目不带 requires
     # ---- step 级 targets ----
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": "desktop"}]' + _OK_MODEL + b'}',  # 不是数组
@@ -1024,7 +1027,8 @@ def test_self_description_names_every_violation_in_one_sentence(monkeypatch, nov
     import subprocess
 
     payload = (b'{"schema_version": 2, "engine": "novaact", "session_warmup": 1, "min_grace_s": -1, '
-               b'"deterministic_steps": [{"pattern": "p", "keywords": []}, "q"], "model_id": ""}')
+               b'"deterministic_steps": [{"pattern": "p", "keywords": []}, "q", {"description": 1, "example": "e", "keywords": []}], '
+               b'"model_id": ""}')
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(payload))
     with pytest.raises(compose.WorkerIncompatibleError) as ei:
         compose.query_capabilities("novaact", cli_version=_CLI)
@@ -1032,7 +1036,26 @@ def test_self_description_names_every_violation_in_one_sentence(monkeypatch, nov
         f"引擎 novaact 的 worker 的能力自述不合 worker 协议版本 {compose.WORKER_PROTOCOL_VERSION} 的约定："
         "缺 targets（支持的测试目标）；session_warmup（是否支持会话预热）不是布尔值；min_grace_s（最短停止宽限）不是非负的有限数；"
         "deterministic_steps 第 1 项的 keywords（接受的关键字）不是 Given、When、Then 里不重复的非空子集；"
-        "deterministic_steps 第 2 项不是对象；model_id（所用的模型）不是非空字符串。没有用它执行。")
+        "deterministic_steps 第 2 项不是对象；缺 deterministic_steps 第 3 项的 pattern（模式）；"
+        "deterministic_steps 第 3 项的 description（说明）不是字符串；"
+        "deterministic_steps 第 3 项的 keywords（接受的关键字）不是 Given、When、Then 里不重复的非空子集；"
+        "model_id（所用的模型）不是非空字符串。没有用它执行。")
+
+
+@pytest.mark.parametrize("payload", [
+    b'{' + _OK_HEAD + b', "min_grace_s": 1e999' + _OK_TAIL + b'}',
+    b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": 1e999}]' + _OK_TAIL + b'}',
+], ids=["min-grace", "max-session"])
+def test_a_known_number_read_as_infinite_is_unavailable(monkeypatch, novaact_env_cmd, fresh_caps_cache, payload):
+    """已知数值键的取值按双精度读成无穷（ADR 0036「4.」「回答的读法」条）：读不成、归取不到（`WorkerUnavailableError`），不当作取到了的
+    自述去核契约；说明照实写是哪一种、附上输出的开头，不写缓存。"""
+    import subprocess
+
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(payload))
+    with pytest.raises(compose.WorkerUnavailableError) as ei:
+        compose.query_capabilities("novaact", cli_version=_CLI)
+    assert str(ei.value) == f"引擎 novaact 的 能力自述输出里有超出双精度浮点数范围的数字：「{payload[:200].decode()}」"
+    assert compose._CAPABILITIES_CACHE == {}
 
 
 @pytest.mark.parametrize("worker_value", [1, 3, 0])

@@ -54,7 +54,7 @@ from gherkai_core.project import claimed_without_detail
 from gherkai_core.run_status import format_mismatch_view_message, protocol_mismatch_explain_reason
 from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION, UNREADABLE_RECORD_ERRORS
 from gherkai_core.schedule import ScheduleOpts, schedule
-from gherkai_core.wire import WORKER_PROTOCOL_VERSION
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION, read_display_json
 
 from gherkai_runtime import compose
 from gherkai_runtime import data_versions as _data_versions
@@ -66,6 +66,7 @@ from gherkai_cli import device_selection as _devsel
 from gherkai_cli import deploy as _deploy
 from gherkai_cli import render
 from gherkai_cli import skill_install as _skill_install
+from gherkai_cli.console import escape_unencodable_output
 from gherkai_cli.console import progress as _progress
 from gherkai_cli.settings import (
     BUILTIN_DEFAULTS,
@@ -773,7 +774,7 @@ def _cmd_list_deterministic(args) -> int:
     # 表格渲染（ADR 0047）：示例列是 feature 作者的复制源，放最前；关键字列只在条目有声明时有内容（缺省接受全部）；
     # 目标列列交集目标，带前提的条目附前提，不按目标过滤（ADR 0049 决策 6）
     print(render_table(["示例", "说明", "模式", "关键字", "目标"],
-                       [[e.get("example", ""), e.get("description", "（无描述）"), e.get("pattern", ""),
+                       [[e.get("example", ""), e.get("description", "（无描述）"), e["pattern"],
                          " / ".join(e["keywords"]) if e.get("keywords") and len(e["keywords"]) < 3 else "任意",
                          target_cell(declared)]
                         for e, declared in rows],
@@ -1466,7 +1467,7 @@ def _plan_capabilities(jobs, steps_dir: str | None) -> "dict[str, dict | compose
     恒探一次，与 `run` / `submit` 的执行前预检相同）：worker 非零退出（使用方 steps 加载失败，或这个 worker 不认能力自述这个入口）、自述与命令行工具不兼容
     （读不出协议版本、协议版本不同、其余部分不合约定，都原样输出 compose 给的那一句；在 job 模式先自检的 worker 不认这个入口时
     归读不出协议版本）、`NOVA_ACT_TIMEOUT_S` 取值不合法——plan 不比 `run` 宽。只有取不到（定位不到 worker、起不来、超时、输出不是
-    合法 JSON）降级：那是环境问题，只让该引擎的目标不核对，匹配查询照发。
+    合法 JSON，或输出里有按双精度读成无穷的数字、超出可读范围的整数）降级：那是环境问题，只让该引擎的目标不核对，匹配查询照发。
     """
     out: dict = {}
     refused = False
@@ -3681,16 +3682,17 @@ def _explain_read_evidence(refs, read_bytes) -> "tuple[dict | None, str | None]"
     只解引用 kind 为 `EVIDENCE_REF_KIND` 的 ref（gherkai 自有 schema，解引用的 kind 只有它，见 model 的 DEREFERENCED_REF_KINDS），
     引擎原生产物（report/trajectory/summary）仍只当链接、永不解析（ADR 0042 决策五按层收窄 0027 的消费端规则）。每 step 至多一份，
     多了取首条。
-    三种缺口分开表达：`no_ref`（本就不产 / 抽取失败，结果树分不出来）、`unreadable`（读不到或不是 JSON）、
-    `unsupported_schema`（版本不认识）。**读失败不打提示行**：证据是 best-effort 的注释（0042 决策二），
+    三种缺口分开表达：`no_ref`（本就不产 / 抽取失败，结果树分不出来）、`unreadable`（读不到，或按 UTF-8 严格解码、按只供显示的内容的
+    标准 JSON 读法读不成：`wire.read_display_json`，ADR 0037 决策 7「读的一方」的「标准 JSON」条；字符串里不成对的代理项照常读出，写到
+    标准输出时由入口写成转义）、`unsupported_schema`（版本不认识）。**读失败不打提示行**：证据是 best-effort 的注释（0042 决策二），
     缺口已由 evidence_missing 自述，而 `--json` 要求 stdout 只有一个文档、人读视图也不该被逐 step 的噪声淹。
     """
     ev_refs = [r for r in refs if r.kind == EVIDENCE_REF_KIND]
     if not ev_refs:
         return None, "no_ref"
     try:
-        doc = json.loads(read_bytes(ev_refs[0].ref))
-    except Exception:  # 文件或对象不在（如产物被手动清理）/ 无权限 / 不是 JSON：一律归「读不到」
+        doc = read_display_json(read_bytes(ev_refs[0].ref).decode("utf-8"))
+    except Exception:  # 文件或对象不在（如产物被手动清理）/ 无权限 / 不是标准 JSON：一律归「读不到」
         # （evidence.json 先上传、再随 step_done 发出 ref，worker 被杀不会留下指向未上传文件的 ref）
         return None, "unreadable"
     if not isinstance(doc, dict) or doc.get("schema_version") != 1:
@@ -5071,6 +5073,9 @@ def _cmd_skill_install(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # 两个输出流先设好写不出的字符怎样写（ADR 0041 决策三「写不出的字符」条）：在任何输出之前，各子命令、部署命令与经这里启动的两种
+    # 后台进程都在其内
+    escape_unencodable_output()
     # argv 落实成具体 list：要先窥一眼才知道该不该为它加载部署 provider（见 _peek_deploy_provider）。
     argv = list(sys.argv[1:] if argv is None else argv)
     provider, provider_err = _peek_deploy_provider(argv)

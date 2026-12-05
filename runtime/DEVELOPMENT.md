@@ -33,8 +33,9 @@
     不接成因）；自述取到了、与命令行工具不兼容抛 `WorkerIncompatibleError`（读不出协议版本、或协议版本相同而其余部分不合约定；
     `reported_protocol_version` 是自述报出的协议版本，读不出时为 None），其中协议版本不同是子类 `WorkerProtocolMismatchError`（带引擎、worker 的
     拉起命令、两边的协议版本与命令行工具的发行版本）；`reason` 只陈述不合的是什么，消息（`str(e)`）是停下的入口原样输出的整句，在原因之后
-    接「没有用它执行。」，协议版本不同时另接数据版本的固定话；取不到（起不来、超时、输出不是合法 JSON：按标准 JSON 解析，NaN、Infinity、
-    -Infinity 不收，说明点名读到的是哪一个）抛 `WorkerUnavailableError`；匹配查询的回答取到了而不合约定（不是与查询的 step 逐条对应的数组，
+    接「没有用它执行。」，协议版本不同时另接数据版本的固定话；取不到（起不来、超时、输出不是合法 JSON：按只供显示的内容的标准 JSON 读法读
+    （`wire.read_display_json`），NaN、Infinity、-Infinity 不收，说明点名是哪一个；按双精度读成无穷的数字与超出可读范围的整数也读不成，说明照实
+    写是哪一种、不说成非 JSON；不成对的代理项照常读出）抛 `WorkerUnavailableError`；匹配查询的回答取到了而不合约定（不是与查询的 step 逐条对应的数组，
     或一条回答既不是 null、也不是三种命中结果之一）抛 `WorkerAnswerError`，与自述不兼容同一类，`plan` 不降级。定位不到的
     `WorkerNotFoundError` 是它的子类（定位链第 1 级的值解析不了是再下一层的子类 `WorkerOverrideUnparsableError`，调用方据类区分没装与覆写无效，
     不解析指引的文字）。前两类在各调用点都不降级（命令以退出码 2 结束），只有 `plan` 对取不到降级。能力对象的契约校验是纯函数

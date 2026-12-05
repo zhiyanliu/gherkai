@@ -53,14 +53,23 @@ ARG WORKER_CAPABILITIES
 # 协议版本标注对自述的 schema_version，能力标注（须是带 engine 与 targets 的 JSON 对象）的每个键对自述里的同名键，JSON 取值逐个
 # 相等（对象不计键的次序）；自述里别的键不比。漏 build-arg（选了 index 却没给版本 / 选了 local 却没给 tarball / 没给两个标注的
 # 取值，说明只点名没给的那几个）或取值与自述不一致都在此 fail-loud，不拖到推送或 Fargate 启动期。写成一行的 `node -e`：经典
-# builder 不认 RUN 的 heredoc；能力标注参数不是 JSON 时取 undefined、落到「应是 JSON 对象」那句。
+# builder 不认 RUN 的 heredoc；能力标注参数不是 JSON 时取 undefined、落到「应是 JSON 对象」那句。worker 的能力自述按 UTF-8 严格解码（不去掉
+# BOM）、按标准 JSON 读，读出的值须写得回标准 JSON 的 UTF-8 文本（ADR 0037 决策 7「读的一方」的「标准 JSON」条；与 novaact 的构建核对、
+# .github/scripts/worker_labels.py 算标注时同一条规则）：NaN 一类字面量、非有限数（超出双精度浮点数范围的数字读成无穷）、字符串与键里
+# 不成对的代理项都算不是，这几种输入两个引擎给同一句说明、构建失败。命令行工具读能力自述照收不成对的代理项（只供显示的内容的读法，
+# ADR 0036「4.」「回答的读法」条），这里不收。只有一处与那两处不同：数字按双精度读，超出双精度浮点数范围的整数在这里同样读成无穷、算不是，
+# novaact 的构建核对与 worker_labels.py 对不超过解释器整数位数上限的整数照原值读出。
 # 两条 ARG 排在这条 RUN 与 LABEL 之前：stage 里先引用、后声明的构建参数展开成空串。cli/tests/test_image_labels.py 离线执行这一步。
 RUN node --input-type=module -e "import { execFileSync } from 'node:child_process'; \
 const v = process.env.WORKER_PROTOCOL_VERSION ?? '', c = process.env.WORKER_CAPABILITIES ?? ''; \
 const fail = (msg) => { console.error(msg); process.exit(1); }; \
 const miss = [['WORKER_PROTOCOL_VERSION', v], ['WORKER_CAPABILITIES', c]].filter(([, x]) => !x).map(([n]) => n); \
 if (miss.length) fail('没有给构建参数 ' + miss.join(' 与 ') + '。两个镜像标注的取值都以构建参数传入：在仓库根目录下用 .github/scripts/image_gate.sh 构建；或先只构建安装阶段，用 .github/scripts/worker_labels.py 从这份镜像算出两个取值再传入，步骤见 .github/workflows/README.md'); \
-const s = JSON.parse(execFileSync('gherkai-worker-midscene', ['--capabilities'], { encoding: 'utf8' })); \
+const out = execFileSync('gherkai-worker-midscene', ['--capabilities']); \
+const ok = (x) => typeof x === 'number' ? Number.isFinite(x) : typeof x === 'string' ? x.isWellFormed() : x === null || typeof x !== 'object' || Object.entries(x).every(([k, y]) => k.isWellFormed() && ok(y)); \
+const r = (() => { try { const v = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(out)); return ok(v) ? [v] : []; } catch { return []; } })(); \
+if (!r.length) fail('worker 的能力自述不是标准 JSON'); \
+const s = r[0]; \
 const caps = (() => { try { return JSON.parse(c); } catch { return undefined; } })(); \
 if (caps === null || typeof caps !== 'object' || Array.isArray(caps) || !('engine' in caps) || !('targets' in caps)) fail('构建参数 WORKER_CAPABILITIES 应是带 engine 与 targets 的 JSON 对象，收到的是 ' + c); \
 const canon = (x) => Array.isArray(x) ? '[' + x.map(canon).join(',') + ']' : x !== null && typeof x === 'object' ? '{' + Object.keys(x).sort().map((k) => JSON.stringify(k) + ':' + canon(x[k])).join(',') + '}' : JSON.stringify(x); \

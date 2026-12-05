@@ -28,6 +28,7 @@ import base64
 import binascii
 import hashlib
 import json
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -318,6 +319,38 @@ def write_step_evidence(
         doc["acts"][i]["frames"][j]["screenshot"] = ref_for(str(shot))
         shots.append(str(shot))
     path = out / "evidence.json"
-    # 隧道凭据不进 evidence（ADR 0035 决策 5）：对整份序列化结果脱敏，url / prompt / thought / message 一并盖住
-    path.write_text(redact_secrets(json.dumps(doc, ensure_ascii=False, indent=2)), encoding="utf-8")
+    # 写出的是 UTF-8 的标准 JSON（ADR 0042「产什么」）：取自 SDK 轨迹的非有限数换成 null，allow_nan=False 保证不写出 NaN、Infinity 字面量；
+    # 隧道凭据不进 evidence（ADR 0035 决策 5）：对整份序列化结果脱敏，url / prompt / thought / message 一并盖住；不成对的代理项在脱敏之后
+    # 写成 JSON 的转义，其余非 ASCII 字符照原样
+    text = json.dumps(_finite_or_null(doc), ensure_ascii=False, indent=2, allow_nan=False)
+    path.write_text(_escape_lone_surrogates(redact_secrets(text)), encoding="utf-8")
     return WrittenEvidence(json_path=str(path), screenshots=shots)
+
+
+# Python 的 str 按 UTF-8 编码失败只有一种来路：含不成对的代理项，查这一段码点即可
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _escape_lone_surrogates(text: str) -> str:
+    """序列化好的 evidence 文本里不成对的代理项写成 `\\udXXX` 这样的 JSON 转义，别的字符原样。
+
+    轨迹里的字符串（模型的推理、页面文字）可以带不成对的代理项（按 UTF-16 码元截断时切开的半个代理对；`json.load` 读 `\\ud83d`
+    这样的转义得到的就是它），`ensure_ascii=False` 的序列化把它原样留在文本里，按 UTF-8 写文件时以编码错误结束、整份证据都写不下。
+    序列化只把它放在字符串（含键）里，而字符串里的反斜杠都已写成 `\\\\`，所以换成转义之后文本仍是标准 JSON，读回的值与原值相同；写法与
+    Midscene 一侧 `JSON.stringify` 的相同。不把整份改成只含 ASCII：其余非 ASCII 字符照原样写，文件在编辑器里读得懂。"""
+    return _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
+
+
+def _finite_or_null(value: Any) -> Any:
+    """把一份 evidence 文档里任何一层的非有限数（NaN、正负无穷）换成 None，别的取值原样，返回新的一份（不改传入的对象）。
+
+    文档里的数取自 SDK：轨迹文件（`read_trajectory` 按第三方的输出宽松读，`NaN`、`Infinity` 字面量与 `1e400` 这样的数字都照收）与
+    act 结果的元数据。非有限数原样写出时读的一方（`explain`）按标准 JSON 读不成，整一步的证据都看不到；换成 null 与 Midscene 一侧
+    `JSON.stringify` 的写法相同。"""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _finite_or_null(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_finite_or_null(v) for v in value]
+    return value

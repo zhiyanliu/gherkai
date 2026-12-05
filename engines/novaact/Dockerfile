@@ -58,15 +58,22 @@ ARG WORKER_CAPABILITIES
 # 协议版本标注对自述的 schema_version，能力标注（须是带 engine 与 targets 的 JSON 对象）的每个键对自述里的同名键，JSON 取值逐个
 # 相等（对象不计键的次序）；自述里别的键不比。漏 build-arg（选了 index 却没给版本 / 选了 local 却没给 wheel / 没给两个标注的
 # 取值，说明只点名没给的那几个）或取值与自述不一致都在此 fail-loud，不拖到推送或 Fargate 启动期。写成一行的 `python -c`：经典
-# builder 不认 RUN 的 heredoc；一行里写不了 try 语句，能力标注参数的解析经 exec 执行，不是 JSON 时取 None、落到「应是 JSON 对象」那句。
-# 能力标注参数按标准 JSON 读：NaN、Infinity、-Infinity 经解析器的钩子同样算不是 JSON，与 midscene 的 JSON.parse 结论相同。
+# builder 不认 RUN 的 heredoc；一行里写不了 try 语句，两处解析经 exec 定义的函数执行。能力标注参数不是 JSON 时取 None、落到「应是 JSON
+# 对象」那句；能力标注参数按标准 JSON 读：NaN、Infinity、-Infinity 经解析器的钩子同样算不是 JSON，与 midscene 的 JSON.parse 结论相同。
+# worker 的能力自述按 UTF-8 严格解码、按标准 JSON 读，读出的值须写得回标准 JSON 的 UTF-8 文本（ADR 0037 决策 7「读的一方」的「标准 JSON」
+# 条；与 .github/scripts/worker_labels.py 算标注时读它同一条规则）：NaN 一类字面量、非有限数、不成对的代理项与超出可读范围的整数都算
+# 不是，这几种输入两个引擎给同一句说明、构建失败。命令行工具读能力自述照收不成对的代理项（只供显示的内容的读法，ADR 0036「4.」「回答的
+# 读法」条），这里不收。超出双精度浮点数范围而不超过解释器整数位数上限的整数这里照原值读出，midscene 的构建核对按双精度读、算不是
+# （见那份 Dockerfile）。
 # 两条 ARG 排在这条 RUN 与 LABEL 之前：stage 里先引用、后声明的构建参数展开成空串。cli/tests/test_image_labels.py 离线执行这一步。
 RUN python -c "import json, os, subprocess, sys; \
 v = os.environ.get('WORKER_PROTOCOL_VERSION', ''); c = os.environ.get('WORKER_CAPABILITIES', ''); \
 miss = [n for n, x in (('WORKER_PROTOCOL_VERSION', v), ('WORKER_CAPABILITIES', c)) if not x]; \
 miss and sys.exit('没有给构建参数 ' + ' 与 '.join(miss) + '。两个镜像标注的取值都以构建参数传入：在仓库根目录下用 .github/scripts/image_gate.sh 构建；或先只构建安装阶段，用 .github/scripts/worker_labels.py 从这份镜像算出两个取值再传入，步骤见 .github/workflows/README.md'); \
-s = json.loads(subprocess.run([sys.executable, '-m', 'gherkai_worker_novaact', '--capabilities'], check=True, stdout=subprocess.PIPE).stdout); \
-exec('def nan(n):\n raise ValueError(n)\ntry: caps = json.loads(c, parse_constant=nan)\nexcept ValueError: caps = None'); \
+exec('def nan(n):\n raise ValueError(n)\ndef std(b):\n try:\n  v = json.loads(b.decode(), parse_constant=nan)\n  json.dumps(v, ensure_ascii=False, allow_nan=False).encode()\n  return [v]\n except (ValueError, RecursionError):\n  return []\ntry: caps = json.loads(c, parse_constant=nan)\nexcept ValueError: caps = None'); \
+r = std(subprocess.run([sys.executable, '-m', 'gherkai_worker_novaact', '--capabilities'], check=True, stdout=subprocess.PIPE).stdout); \
+r or sys.exit('worker 的能力自述不是标准 JSON'); \
+s = r[0]; \
 isinstance(caps, dict) and 'engine' in caps and 'targets' in caps or sys.exit('构建参数 WORKER_CAPABILITIES 应是带 engine 与 targets 的 JSON 对象，收到的是 ' + c); \
 same = lambda a, b: json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True); \
 bad = ([] if v == str(s.get('schema_version')) else ['协议版本标注是 ' + v + '，自述的 schema_version 是 ' + json.dumps(s.get('schema_version'))]) \

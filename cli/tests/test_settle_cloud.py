@@ -27,8 +27,8 @@ from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose, data_versions, names, settle
 
 from _exits import aws_requests, AwsRequest, cli_exit, Exit, parse_output, Table
-from test_main import _DETAIL_TAMPERS, _failed_detail
-from test_settle_runs import OTHER_FORMAT_REASONS
+from test_main import _DETAIL_TAMPERS, NON_STANDARD_DETAIL, _failed_detail
+from test_settle_runs import _NON_STANDARD_DETAIL_SAID, OTHER_FORMAT_REASONS
 
 NOW = datetime(2030, 1, 1, 12, 0, tzinfo=timezone.utc)
 PAST = NOW - timedelta(seconds=301)      # 已过期限加 300 秒
@@ -210,6 +210,29 @@ def test_cloud_settle_runs_settles_past_the_overdue_time_and_skips_the_rest(clou
     assert state.message == RUN_ENDINGS["settle-past-deadline"].run_message
     assert f"reports/{R5}/index.html" in cloud.reports(R5)
     assert {rid: cloud.item(rid) for rid in skipped_before} == skipped_before
+
+
+@pytest.mark.parametrize("case", list(_NON_STANDARD_DETAIL_SAID))
+def test_cloud_settle_runs_says_which_kind_when_a_named_detail_cannot_be_read(case, cloud, capsys):
+    """已过期限加 300 秒的 run，job a 已结束、点名的那一份判定明细在产物桶里读不成（不是 UTF-8 编码的文本，或按标准 JSON 读不成）：
+    处置照样写成，报告没有生成，说明与本机同一句、照实写是哪一种（ADR 0037 决策 7「读的一方」的「标准 JSON」条）。明细经生产的
+    `S3ResultStore` 从 moto 的桶里读。--json 的标准错误恰是那一句，结果里 report_written 为 false。"""
+    from gherkai_core.adapters.result_store.s3 import S3ResultStore
+    from gherkai_core.run_status import CommitOutcome
+
+    cloud.run(R5, PAST, claim=("a", "b"))
+    result_id = "a0123456789abcde"
+    S3ResultStore(cloud.s3, BUCKET, "reports/").save_job_result(R5, result_id, _failed_detail(_job("a")))
+    assert cloud.writer.commit_job_states(R5, [JobState("a", Status.FAILED, result_id=result_id)],
+                                          ended_at="t9") == CommitOutcome.OPEN
+    key = f"reports/{R5}/jobs/{result_id}.json"
+    text = cloud.s3.get_object(Bucket=BUCKET, Key=key)["Body"].read().decode("utf-8").rstrip()
+    write, said = _NON_STANDARD_DETAIL_SAID[case]
+    cloud.s3.put_object(Bucket=BUCKET, Key=key, Body=write(text))
+    rc, out, err = _main(capsys, "settle-runs", R5, *CLOUD, "--json")
+    assert (rc, err) == (0, f"本命令已把 run {R5} 记为已结束，报告没有生成：这个 run 的记录读不出：{said}。\n")
+    assert json.loads(out)["runs"] == [
+        {"run_id": R5, "outcome": "settled", "reason": "past_deadline", "report_written": False}]
 
 
 def test_cloud_settle_runs_human_output_says_what_to_do_with_an_unreadable_record(cloud, capsys):
@@ -892,20 +915,32 @@ def test_cloud_status_wait_on_a_finished_run_shows_it_without_comparing(cloud, c
     assert rc == 1 and out.splitlines()[0] == f"run {R5}: aborted" and cloud.lam.calls == []
 
 
-@pytest.mark.parametrize("damage", ["missing", "malformed"])
+# 按标准 JSON 读不成的提交记录头里的 meta_json（ADR 0037 决策 7「读的一方」的「标准 JSON」条）：id → 在 meta_json 末尾的 `}` 之前接上的
+# 一段原样 JSON 文本，接上的是一个不认识的键
+NON_STANDARD_META_JSON = {
+    "nan": ', "later_key": NaN',
+    "lone-surrogate": ', "later_key": "\\ud800"',
+    "long-integer": ', "later_key": ' + "1" * 4301,
+}
+
+
+@pytest.mark.parametrize("damage", ["missing", "malformed", *NON_STANDARD_META_JSON])
 def test_cloud_status_wait_with_an_unreadable_deadline_does_not_wait(damage, cloud, capsys, monkeypatch):
-    """期限读不出（提交记录不存在而运行态在、提交记录内容不合法）：云端只能按期限处置，所以不等待、不改动记录、不比对，以退出码 2 结束，
-    说明读不到允许运行到什么时候，并给出只查看它的 status 命令（带 --backend cloud --prefix、解析出的 --region 与报告前缀）。"""
+    """期限读不出（提交记录不存在而运行态在、提交记录内容不合法，含 meta_json 按标准 JSON 读不成）：云端只能按期限处置，所以不等待、
+    不改动记录、不比对，以退出码 2 结束，说明读不到允许运行到什么时候，并给出只查看它的 status 命令（带 --backend cloud --prefix、解析出的
+    --region 与报告前缀）。"""
     cloud.run(R5, PAST)
     if damage == "missing":
         cloud.table.delete_item(Key={"run_id": R5, "item_type": "META"})
     else:
+        meta_json = cloud.item(R5, "META")["meta_json"]
+        value = "{" if damage == "malformed" else meta_json.rstrip()[:-1] + NON_STANDARD_META_JSON[damage] + "}"
         cloud.table.update_item(Key={"run_id": R5, "item_type": "META"}, UpdateExpression="SET meta_json = :v",
-                                ExpressionAttributeValues={":v": "{"})
+                                ExpressionAttributeValues={":v": value})
     before = cloud.item(R5)
     monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("期限读不出时不等待"))
     rc, out, err = _main(capsys, "status", R5, *CLOUD, "--wait", "--json")
-    problem = {"missing": "不存在", "malformed": "不完整或形态不对"}[damage]
+    problem = "不存在" if damage == "missing" else "不完整或形态不对"
     assert (rc, out) == (2, "")
     assert err.splitlines() == [
         f"run {R5} 的提交记录{problem}，读不到它允许运行到什么时候。云端后端的 run 只能按这个时刻记为已结束，所以本命令不等待，"
@@ -1570,6 +1605,52 @@ def test_cloud_explain_exits_2_without_the_jobs_object(how, cloud, capsys, monke
     assert (rc, out) == (2, "") and err.splitlines() == [
         f"读取 run {R5} 的记录失败：取不到这个 run 的提交记录里的 job 列表（s3://{BUCKET}/{key}）。本命令不能显示它；"
         "请检查凭证、权限与 region 后重新执行；权限无误时，可能是这个 run 的提交记录已不完整。"]
+
+
+@pytest.mark.parametrize("case", [*NON_STANDARD_META_JSON, "byte-order-mark"])
+def test_cloud_explain_of_a_jobs_object_that_is_not_standard_json_says_the_record_is_malformed(case, cloud, capsys):
+    """提交记录的 jobs 对象在产物桶里、正文按标准 JSON 读不成（在不认识的位置接上一段，job 列表本身完好；或正文开头带 BOM，按 UTF-8 严格
+    解码之后 BOM 留在文本里）：explain 与 explain --json 经生产的读法从 moto 的桶里取到它，与提交记录形态不对同一句，以退出码 2 结束、
+    标准输出为空；记录不变。"""
+    cloud.run(R5, PAST, claim=())
+    assert cloud.writer.end_run(R5, RUN_ENDINGS["interrupt"], ended_at="t") is True
+    key = cloud.jobs_key(R5)
+    body = cloud.s3.get_object(Bucket=BUCKET, Key=key)["Body"].read().decode("utf-8").rstrip()
+    assert body.endswith("}]")
+    # job 列表是数组：接成一个新元素会让读出的列表多一项，所以接在最后一个 job 对象里（不认识的键，读法忽略它）
+    tampered = "\ufeff" + body if case == "byte-order-mark" else body[:-2] + NON_STANDARD_META_JSON[case] + "}]"
+    cloud.s3.put_object(Bucket=BUCKET, Key=key, Body=tampered.encode("utf-8"))
+    before = {kind: cloud.item(R5, kind) for kind in ("META", "STATE")}
+    for flags in ((), ("--json",)):
+        assert _main(capsys, "explain", R5, *CLOUD, *flags) == (
+            2, "", f"run {R5} 的提交记录不完整或形态不对，本命令不能显示它。\n"), flags
+    assert {kind: cloud.item(R5, kind) for kind in ("META", "STATE")} == before
+
+
+@pytest.mark.parametrize("case", list(NON_STANDARD_DETAIL))
+def test_cloud_explain_of_a_detail_that_is_not_standard_json_says_so_through_the_real_result_store(case, cloud, capsys):
+    """被点名的判定明细在产物桶里、正文按标准 JSON 读不成（在末尾接上一个不认识的键；或开头带 BOM，与本机同一份输入、同一个结论）：explain
+    经生产的 `S3ResultStore` 从 moto 的桶里取到这一份，与解析不了的明细同一句；人读与 --json 都以退出码 2 结束、标准输出为空。没受影响的 b
+    照常可读。"""
+    from gherkai_core.adapters.result_store.s3 import S3ResultStore
+    from gherkai_core.run_status import CommitOutcome
+
+    cloud.run(R5, FUTURE, claim=("a", "b"))
+    store = S3ResultStore(cloud.s3, BUCKET, "reports/")
+    ids = {sid: f"{sid}0123456789abcde" for sid in ("a", "b")}
+    for sid, rid in ids.items():
+        store.save_job_result(R5, rid, _failed_detail(_job(sid)))
+    assert cloud.writer.commit_job_states(R5, [JobState(sid, Status.FAILED, result_id=rid) for sid, rid in ids.items()],
+                                          ended_at="t9") == CommitOutcome.ENDED_RUN
+    key = f"reports/{R5}/jobs/{ids['a']}.json"
+    text = cloud.s3.get_object(Bucket=BUCKET, Key=key)["Body"].read().decode("utf-8").rstrip()
+    cloud.s3.put_object(Bucket=BUCKET, Key=key, Body=NON_STANDARD_DETAIL[case](text).encode("utf-8"))
+    told = (f"run {R5} 中 job a 的判定明细读不出：内容不完整或形态不对。"
+            "这个 job 的状态仍可用 status 查看；要看它的判定明细，需要重新执行。\n")
+    for flags in ((), ("a",), ("--json",), ("a", "--json")):
+        assert _main(capsys, "explain", R5, *flags, *CLOUD) == (2, "", told), flags
+    rc, out, err = _main(capsys, "explain", R5, "b", *CLOUD, "--json")
+    assert (rc, err) == (0, "") and [sc["scope_id"] for sc in json.loads(out)["scopes"]] == ["b"]
 
 
 @pytest.mark.parametrize("tamper", _DETAIL_TAMPERS, ids=lambda t: t.__name__.removeprefix("_tamper_"))

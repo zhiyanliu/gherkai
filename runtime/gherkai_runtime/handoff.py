@@ -33,6 +33,7 @@ from pathlib import Path
 
 from gherkai_core.model import Job
 from gherkai_core.serialize import job_from_dict, job_to_dict
+from gherkai_core.wire import UnreadableJsonValue, read_record_json
 
 _READ_CHUNK = 65536
 
@@ -105,11 +106,21 @@ def _encode(d: dict) -> bytes:
 
 
 def _decode(line: bytes, cls: type) -> dict:
+    """一行交接消息 → 键恰为 cls 各字段的 dict。按 UTF-8 严格解码、按标准 JSON 读（`wire.read_record_json`，ADR 0037 决策 7「读的
+    一方」的「标准 JSON」条），读不成与形态不对都抛 ValueError。读不成时说明照实写是哪一种：不是 UTF-8 编码的文本；文法不对或有 NaN
+    一类字面量的说不是合法的 JSON；文法合法而读不成的三种（读成无穷的数字、不成对的代理项、超出可读范围的整数）各说各的。解码器与
+    解析器的报错原文留在异常链上、不进说明。"""
     what = cls.__name__
     try:
-        d = json.loads(line)
-    except ValueError as e:   # 含 JSONDecodeError 与 UnicodeDecodeError
-        raise ValueError(f"交接消息 {what} 不是一行 JSON：{e}") from e
+        text = line.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise ValueError(f"交接消息 {what} 不是 UTF-8 编码的文本") from e
+    try:
+        d = read_record_json(text)
+    except UnreadableJsonValue as e:
+        raise ValueError(f"交接消息 {what} 里{e}") from e
+    except ValueError as e:
+        raise ValueError(f"交接消息 {what} 不是合法的 JSON") from e
     if not isinstance(d, dict):
         raise ValueError(f"交接消息 {what} 须为 JSON 对象，现为 {type(d).__name__}")
     want = {f.name for f in fields(cls)}

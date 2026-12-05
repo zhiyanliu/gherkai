@@ -3205,8 +3205,7 @@ _UNUSABLE_RECORDS = {
     "version-absent": (_format_reason(0), None, False),
     # 顶层是后端的、meta_json 里的副本不是：两处本该恒同，按形态不对
     "copy-disagrees": (_DEFINITION_REASON, "提交记录 meta_json 里的记录格式版本与头的顶层不同", False),
-    "meta-json-broken": (_DEFINITION_REASON, "definition 不是合法的 JSON"
-                         f"（{_third_party_text(lambda: json.loads('{不是 JSON'))}）", False),
+    "meta-json-broken": (_DEFINITION_REASON, "definition 不是合法的 JSON", False),
     # 定义违约，取回 jobs 对象之后拼回运行定义时才认出：不漏成读取失败、一再重试
     "headers-a-list": (_DEFINITION_REASON, "提交记录里的运行定义形态不对"
                        f"（AttributeError：{_third_party_text(lambda: ['x'].items)}）", True),
@@ -3313,6 +3312,71 @@ def test_an_unusable_submission_record_ends_the_run_with_the_error_ending_and_sw
     assert _state_item(cloud_env) == _ended_as_error(reason)
     listed = boto3.client("s3", region_name="us-east-1").list_objects_v2(Bucket=_BUCKET, Prefix="reports/run-1/")
     assert listed.get("Contents", []) == []  # error 变体之后不生成报告
+
+
+@pytest.mark.parametrize("extra, diagnosis", [
+    (', "later_key": nan', "definition 不是合法的 JSON"),
+    (', "later_key": NaN', "definition 不是合法的 JSON"),
+    (', "later_key": 1e400', "definition 里有超出双精度浮点数范围的数字"),
+    (', "later_key": "\\ud800"', "definition 里有不成对的代理项"),
+    (', "later_key": ' + "1" * 4301, "definition 里有位数超出可读范围的整数"),
+], ids=["not-json", "nan", "overflowing-number", "lone-surrogate", "long-integer"])
+def test_a_meta_json_that_is_not_standard_json_ends_the_run_as_a_contract_violation(cloud_env, fake_ecs, monkeypatch, capsys,
+                                                                                    extra, diagnosis):
+    """提交记录头里的 meta_json 按标准 JSON 读不成（在末尾接上一个不认识的键，值的写法文法不对或是下面几种之一；ADR 0037 决策 7「读的一方」
+    的「标准 JSON」条）：与运行定义违约同一支，推进 Lambda 以结束写的 error 变体结束这个 run、清扫，原因是定义违约那一句；拒绝那一行的
+    诊断照实陈述读不成的是哪一种，文法合法而读不成的三种不说成不是合法的 JSON，诊断不进运行态，日志里没有解析器的原话。"""
+
+    store = _seed_run(cloud_env["runs"])
+    head = _head(cloud_env)
+    head["meta_json"] = head["meta_json"].rstrip()[:-1] + extra + "}"
+    cloud_env["runs"].put_item(Item=head)
+    fake_ecs.add("arn:task/1")
+    _forbid_advancing(monkeypatch)
+
+    assert reconciler.handler({"Records": [_stream_record("run-1#a")]}, None) == {"ok": True, "runs": ["run-1"]}
+
+    state = store.load_run_state("run-1")
+    assert (state.status, state.message) == (Status.ERROR, _DEFINITION_REASON)
+    # 这次调用的整份日志：拒绝那一行与清扫那一行，没有别的输出
+    assert capsys.readouterr() == (f"reject: run run-1 不推进、标为 error——{_DEFINITION_REASON}；诊断：{diagnosis}\n"
+                                   "sweep: run run-1：停掉仍在执行的 1 个 task\n", "")
+    _assert_swept_once(fake_ecs, stopped=["arn:task/1"])
+
+
+@pytest.mark.parametrize("extra, diagnosis", [
+    (b', "later_key": "\xff\xfe"', "提交记录里的 job 列表不是 UTF-8 编码的文本"),
+    (b', "later_key": nan', "提交记录里的 job 列表不是合法的 JSON"),
+    (b', "later_key": NaN', "提交记录里的 job 列表不是合法的 JSON"),
+    (b', "later_key": 1e400', "提交记录里的 job 列表中有超出双精度浮点数范围的数字"),
+    (b', "later_key": "\\ud800"', "提交记录里的 job 列表中有不成对的代理项"),
+    (b', "later_key": ' + b"1" * 4301, "提交记录里的 job 列表中有位数超出可读范围的整数"),
+], ids=["not-utf-8", "not-json", "nan", "overflowing-number", "lone-surrogate", "long-integer"])
+def test_a_jobs_object_that_is_not_standard_json_ends_the_run_as_a_contract_violation(cloud_env, fake_ecs, monkeypatch, capsys,
+                                                                                      extra, diagnosis):
+    """提交记录的 jobs 对象（头里 jobs_ref 所指的产物桶对象）按 UTF-8 严格解码、按标准 JSON 读不成（在最后一个 job 对象里接上一个不认识的
+    键，值是不是 UTF-8 的字节、文法不对的写法或下面几种之一，job 列表本身完好；ADR 0037 决策 7「读的一方」的「标准 JSON」条）：推进 Lambda
+    经生产的读法从 moto 的桶里取到它，与运行定义违约同一支，以结束写的 error 变体结束这个 run、清扫，原因是定义违约那一句；拒绝那一行的
+    诊断照实陈述读不成的是哪一种，文法合法而读不成的三种不说成不是合法的 JSON，诊断不进运行态，日志里没有解码器或解析器的原话。"""
+    import boto3
+
+    store = _seed_run(cloud_env["runs"])
+    bucket, key = _head(cloud_env)["jobs_ref"].removeprefix("s3://").split("/", 1)
+    s3 = boto3.client("s3", region_name="us-east-1")
+    body = s3.get_object(Bucket=bucket, Key=key)["Body"].read().rstrip()
+    assert body.endswith(b"}]")
+    s3.put_object(Bucket=bucket, Key=key, Body=body[:-2] + extra + b"}]")
+    fake_ecs.add("arn:task/1")
+    _forbid_advancing(monkeypatch)
+
+    assert reconciler.handler({"Records": [_stream_record("run-1#a")]}, None) == {"ok": True, "runs": ["run-1"]}
+
+    state = store.load_run_state("run-1")
+    assert (state.status, state.message) == (Status.ERROR, _DEFINITION_REASON)
+    # 这次调用的整份日志：拒绝那一行与清扫那一行，没有别的输出
+    assert capsys.readouterr() == (f"reject: run run-1 不推进、标为 error——{_DEFINITION_REASON}；诊断：{diagnosis}\n"
+                                   "sweep: run run-1：停掉仍在执行的 1 个 task\n", "")
+    _assert_swept_once(fake_ecs, stopped=["arn:task/1"])
 
 
 # 记录格式版本不合的 run 以 error 变体结束时写下的原因（头里的号为 3、写出版本为 `_WRITER_VERSION`，后端的号为 2），与这一次写下的结束

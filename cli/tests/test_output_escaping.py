@@ -1,0 +1,269 @@
+"""命令行工具的标准输出与标准错误遇到当前编码写不出的字符时写成转义（ADR 0041 决策三「写不出的字符」条）。
+
+进程内的 capsys 换掉了两个输出流，照不出真实的流在编码时出错：这里的用例起真实的子进程（`python -m gherkai_cli`，与当前进程同一个
+解释器、继承同一组模块搜索路径），按字节核两个输出流。worker 由打印给定输出的假 worker 子进程充当，经定位链第 1 级的显式覆写
+（`GHERKAI_WORKER_<引擎>_CMD`）指向它。子进程的输出流编码由 `PYTHONIOENCODING` 定下：设成 `utf-8` 时与 UTF-8 终端相同，不成对的
+代理项写不出；设成 `ascii` 时与非 UTF-8 终端相同，中文同样写不出。
+
+submit 启动的两种后台进程（`_tunnel_watch` 与 `_reconcile` 入口）同样起真实的子进程，由一段驱动按 `python -m gherkai_cli` 的方式执行
+入口，只把接触外部的几处（隧道服务、轮询云端 run、推进 run）换成替身（见 `_BACKGROUND_DRIVER`），核回报之后写进日志的字节。
+"""
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+
+import pytest
+
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION
+
+# 假 worker：argv = <模式> <引擎> <旗标>。能力自述合约定，唯一一条确定性 step 的模式用代理项区间匹配一个基本平面之外的字符（不带 u
+# 标志的 JS 正则的写法，四个代理项各不成对），描述里也有一个不成对的代理项；匹配查询对每条 step 都答命中这一条。match_not_json 模式的
+# 匹配查询输出一段不是 JSON 的文字（UTF-8），里面有拉丁字母扩展区与基本平面之外的字符；JSON 的输出按 json.dumps 的缺省写法只用 ASCII。
+# 标准输入按字节读：子进程继承的 PYTHONIOENCODING 只管命令行工具这一侧的输出流
+_FAKE_WORKER = r'''
+import json, sys
+mode, engine, flag = sys.argv[1], sys.argv[2], sys.argv[-1]
+STEP = {"pattern": "^输入表情 (?<e>[\ud800-\udbff][\udc00-\udfff])$", "description": "说明\udc00", "example": "When 输入表情 x"}
+if flag == "--capabilities":
+    print(json.dumps({"schema_version": %(protocol)d, "engine": engine, "min_grace_s": 31,
+                      "targets": [{"device": "desktop", "ui_kinds": ["web"]}], "deterministic_steps": [STEP],
+                      "model_id": "model-" + engine}))
+    sys.exit(0)
+if flag == "--match-steps":
+    items = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+    if mode == "match_not_json":
+        sys.stdout.buffer.write("café 😀 不是 JSON\n".encode("utf-8"))
+        sys.exit(0)
+    print(json.dumps([{"pattern": STEP["pattern"], "description": STEP["description"]} for _ in items]))
+    sys.exit(0)
+sys.exit(1)
+''' % {"protocol": WORKER_PROTOCOL_VERSION}
+
+_PATTERN = "^输入表情 (?<e>[\ud800-\udbff][\udc00-\udfff])$"
+_DESCRIPTION = "说明\udc00"
+
+
+@pytest.fixture
+def cli(tmp_path):
+    """在 tmp_path 下执行 `python -m gherkai_cli <参数…>` 的函数：返回 (退出码, 标准输出的字节, 标准错误的字节)。两个引擎都指向假
+    worker；不继承宿主的 gherkai 配置与输出流编码的设置，输出流编码只由调用时给的 `encoding` 定。"""
+    script = tmp_path / "fake_worker.py"
+    script.write_text(_FAKE_WORKER, encoding="utf-8")
+    (tmp_path / "n.feature").write_text("@engine:novaact\nFeature: f\n  Scenario: s\n    When 输入表情 x\n", encoding="utf-8")
+    base = {k: v for k, v in os.environ.items()
+            if not k.startswith("GHERKAI_") and k not in ("PYTHONIOENCODING", "PYTHONUTF8", "NOVA_ACT_TIMEOUT_S")}
+
+    def run(*argv: str, encoding: str = "utf-8", novaact_mode: str = "ok") -> tuple[int, bytes, bytes]:
+        env = dict(base, PYTHONIOENCODING=encoding)
+        for engine, mode in (("novaact", novaact_mode), ("midscene", "ok")):
+            env[f"GHERKAI_WORKER_{engine.upper()}_CMD"] = shlex.join([sys.executable, str(script), mode, engine])
+        proc = subprocess.run([sys.executable, "-P", "-m", "gherkai_cli", *argv], cwd=tmp_path, env=env, capture_output=True,
+                              stdin=subprocess.DEVNULL, timeout=120)
+        return proc.returncode, proc.stdout, proc.stderr
+
+    run.script = str(script)
+    return run
+
+
+def _listed_step() -> dict:
+    """list-deterministic --json 里那一条 step：取值与假 worker 自述里的相同（模式与描述都带着不成对的代理项）。"""
+    return {"pattern": _PATTERN, "description": _DESCRIPTION, "example": "When 输入表情 x",
+            "available_targets": [{"device": "desktop", "ui_kinds": ["web"]}]}
+
+
+def test_list_deterministic_json_writes_lone_surrogates_as_json_escapes(cli):
+    """`list-deterministic --json`：以 0 结束、标准错误为空；不成对的代理项在标准输出的字节里是 `\\udc00` 这样的转义，整份输出按 UTF-8
+    解码、交给 json.loads 读得回，值与自述里的相同。"""
+    rc, out, err = cli("list-deterministic", "--engine", "novaact", "--json")
+    assert (rc, err) == (0, b"")
+    assert b"\\ud800-\\udbff][\\udc00-\\udfff]" in out and b"\\u8bf4" not in out  # 写不出的转义，写得出的中文照原样
+    assert json.loads(out.decode("utf-8")) == {"engine": "novaact", "deterministic_steps": [_listed_step()]}
+
+
+# list-deterministic 的人读输出（UTF-8 输出流上逐字如此）：列宽按写出之前的字符算，代理项写成转义之后那一格比列宽长
+_TABLE = (
+    "引擎 novaact 的确定性 step（1 条；由该引擎 worker 的注册表维护）：\n"
+    "╭─────────────────┬───────┬─────────────────────────────┬────────┬──────────╮\n"
+    "│ 示例            │ 说明  │ 模式                        │ 关键字 │ 目标     │\n"
+    "├─────────────────┼───────┼─────────────────────────────┼────────┼──────────┤\n"
+    "│ When 输入表情 x │ 说明\\udc00 │ ^输入表情 (?<e>[\\ud800-\\udbff][\\udc00-\\udfff])$ │ 任意   │ 桌面网页 │\n"
+    "╰─────────────────┴───────┴─────────────────────────────┴────────┴──────────╯\n")
+# plan 的人读输出（UTF-8 输出流上逐字如此）
+_PLAN = ("plan（用例预检，未执行）  1 job(scope)  ·  1 scenario  ·  远程访问会话 0  ·  default_engine=novaact\n"
+         "└── job scope='n.feature:3' (name='s') engine=novaact target=desktop/web\n"
+         "    └── scenario 'n.feature:3'  (1 step)\n"
+         "        └── [0] When 输入表情 x  ← 确定性: 说明\\udc00\n")
+
+
+def _on_ascii(text: str) -> str:
+    """一段只含基本平面字符的文字在 ASCII 输出流上的写法：非 ASCII 的每个码点写成 `\\uXXXX`。"""
+    assert all(ord(ch) <= 0xFFFF for ch in text)
+    return "".join(ch if ord(ch) < 0x80 else f"\\u{ord(ch):04x}" for ch in text)
+
+
+def test_list_deterministic_table_writes_lone_surrogates_as_escapes(cli):
+    """`list-deterministic`（人读的表）：以 0 结束、标准错误为空，表里的模式与说明里不成对的代理项写成转义。"""
+    rc, out, err = cli("list-deterministic", "--engine", "novaact")
+    assert (rc, out.decode("utf-8"), err) == (0, _TABLE, b"")
+
+
+def test_plan_writes_the_annotation_with_a_lone_surrogate_as_an_escape(cli):
+    """`plan`（人读）：以 0 结束、标准错误为空，那一步的确定性标注照出，描述里不成对的代理项写成转义。"""
+    rc, out, err = cli("plan", "n.feature")
+    assert (rc, out.decode("utf-8"), err) == (0, _PLAN, b"")
+
+
+def test_list_engines_json_reads_back_with_both_engines_available(cli):
+    """`list-engines --json`：能力自述里有不成对的代理项的引擎照常判为可用，以 0 结束、标准错误为空，输出读得回。"""
+    rc, out, err = cli("list-engines", "--json")
+    assert (rc, err) == (0, b"")
+    assert json.loads(out.decode("utf-8")) == [
+        {"engine": engine, "available": True, "cmd": [sys.executable, cli.script, "ok", engine], "cwd": None,
+         "source": f"env GHERKAI_WORKER_{engine.upper()}_CMD", "hint": None, "reason": None}
+        for engine in ("midscene", "novaact")]
+
+
+def test_ascii_output_writes_chinese_as_escapes_without_a_traceback(cli):
+    """输出流的编码是 ASCII（非 UTF-8 终端）：中文与不成对的代理项都写成 `\\uXXXX` 转义，不以编码错误的回溯结束。人读的表与 plan 的树
+    逐字是这样写出的；`--json` 的输出全是 ASCII，交给 json.loads 读得回、值与自述里的相同。"""
+    rc, out, err = cli("list-deterministic", "--engine", "novaact", encoding="ascii")
+    assert (rc, out.decode("ascii"), err) == (0, _on_ascii(_TABLE), b"")
+    rc, out, err = cli("plan", "n.feature", encoding="ascii")
+    assert (rc, out.decode("ascii"), err) == (0, _on_ascii(_PLAN), b"")
+    rc, out, err = cli("list-deterministic", "--engine", "novaact", "--json", encoding="ascii")
+    assert (rc, err) == (0, b"")
+    assert json.loads(out.decode("ascii")) == {"engine": "novaact", "deterministic_steps": [_listed_step()]}
+
+
+@pytest.mark.parametrize("argv", [("--help",), ("plan", "--help")])
+def test_ascii_output_writes_help_as_escapes_without_a_traceback(cli, argv):
+    """帮助在参数解析时就写出：输出流的编码是 ASCII 时，帮助里的中文同样写成 `\\uXXXX` 转义，以 0 结束、标准错误为空，不以编码错误的
+    回溯结束。写出的是同一份帮助在 UTF-8 输出流上的文字逐个码点转义之后的样子。"""
+    rc, out, err = cli(*argv)
+    assert (rc, err) == (0, b"")
+    help_text = out.decode("utf-8")
+    assert "确定性" in help_text  # 前提：帮助里有 ASCII 写不出的字
+    rc, out, err = cli(*argv, encoding="ascii")
+    assert (rc, out.decode("ascii"), err) == (0, _on_ascii(help_text), b"")
+
+
+def test_ascii_stderr_writes_json_escapes_for_every_character_it_cannot_write(cli):
+    """标准错误与标准输出是同一种写法：编码是 ASCII 时，worker 输出里的拉丁字母扩展区字符与基本平面之外的字符同样写成 `\\uXXXX`（后者
+    写成一对代理项的转义），不是解释器缺省的 `\\xNN` 与 `\\UNNNNNNNN`。这里是 plan 降级那一句：匹配查询的输出不是 JSON，句末引出它的开头。"""
+    rc, out, err = cli("plan", "n.feature", encoding="ascii", novaact_mode="match_not_json")
+    assert rc == 0
+    assert err.decode("ascii") == (
+        "\\uff08\\u6807\\u6ce8\\u964d\\u7ea7\\uff09\\u5f15\\u64ce novaact \\u7684\\u786e\\u5b9a\\u6027\\u547d\\u4e2d\\u67e5\\u8be2"
+        "\\u5931\\u8d25\\uff0c\\u8be5\\u5f15\\u64ce step \\u65e0\\u6d3e\\u53d1\\u6807\\u6ce8\\uff1a\\u5f15\\u64ce novaact \\u7684 "
+        "\\u786e\\u5b9a\\u6027 step \\u67e5\\u8be2\\u8f93\\u51fa\\u975e JSON\\uff1a\\u300ccaf\\u00e9 \\ud83d\\ude00 "
+        "\\u4e0d\\u662f JSON\\u300d\n")
+    assert out.decode("ascii") == _on_ascii(_PLAN.replace("  ← 确定性: 说明\\udc00", ""))  # 那一步没有标注
+
+
+def test_explain_writes_a_lone_surrogate_in_the_evidence_as_an_escape(cli, tmp_path):
+    """证据文件里的推理带不成对的代理项（Midscene 的写法，文件里是 `\\ud83d` 这样的转义；证据只供显示，照收）：`explain` 的人读形态以 0
+    结束、标准错误为空，标准输出的字节按 UTF-8 解码是整份那一棵树，那个字符写成 `\\ud83d`、中文照原样。"""
+    from test_main import (_EXPLAIN_TEXT_WITH_A_LONE_SURROGATE, _evidence_with_a_lone_surrogate, _explain_run,
+                           _with_lone_surrogates_escaped)
+
+    evidence = _with_lone_surrogates_escaped(json.dumps(_evidence_with_a_lone_surrogate(), ensure_ascii=False))
+    root, run_id = _explain_run(tmp_path / "explain", evidence_text=evidence)
+    assert cli("explain", run_id, "--report-dir", str(root)) == (0, _EXPLAIN_TEXT_WITH_A_LONE_SURROGATE.encode("utf-8"), b"")
+
+
+# ---- submit 启动的两种后台进程：回报之后写进日志的文字同一种写法 ----
+
+# 后台进程的驱动：在真实进程里按 `python -m gherkai_cli <入口> --report-fd N` 的方式执行命令行工具的入口（argv 即入口与参数），只把
+# 接触外部的几处换掉。隧道服务换成不联网的假服务；守护进程轮询云端 run 的那一步换成立即读到 run 已结束（passed）；后台推进进程推进 run
+# 的那一步换成往标准错误写一句（推进期间的进度与说明都写在那里），句子里有拉丁字母扩展区、基本平面之外的字符与一个不成对的代理项
+_BACKGROUND_DRIVER = r'''
+import runpy, sys
+from gherkai_core.model import Status
+from gherkai_runtime import detached, tunnel as gtunnel, tunnel_host
+from gherkai_cli.console import progress
+
+class FakeTunnel:
+    def start(self, local_origin, *, closes_at, timeout_s=None):
+        return gtunnel.TunnelInfo(url="https://t.example", local_origin=gtunnel.normalize_origin(local_origin),
+                                  warmup_url="https://t.example/warmup", closer=lambda: None)
+
+gtunnel.PROVIDERS["ngrok"] = FakeTunnel
+tunnel_host.watch_cloud_run = lambda run_id, **kw: tunnel_host.WatchEnd(reason="run_ended", status=Status.PASSED)
+detached.advance_local_run = lambda advancer, meta, **kw: progress("后台推进：café 😀 \udc00")
+runpy.run_module("gherkai_cli", run_name="__main__", alter_sys=True)
+'''
+
+
+def _start_background(entry: str, env: dict) -> tuple[subprocess.Popen, int, int]:
+    """以 `entry` 启动一个后台进程（经驱动），返回 (进程, 它标准输入的写端, 回报管道的读端)；输出流的编码是 ASCII。"""
+    stdin_r, stdin_w = os.pipe()
+    report_r, report_w = os.pipe()
+    try:
+        proc = subprocess.Popen([sys.executable, "-P", "-c", _BACKGROUND_DRIVER, entry, "--report-fd", str(report_w)],
+                                stdin=stdin_r, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(report_w,),
+                                env=dict(env, PYTHONIOENCODING="ascii"))
+    finally:
+        os.close(stdin_r)
+        os.close(report_w)
+    return proc, stdin_w, report_r
+
+
+def _background_env(tmp_path) -> dict:
+    """后台进程的环境：不继承宿主的 gherkai 配置与输出流编码的设置，系统临时目录指到 tmp_path（守护进程的日志落在那里），时区固定
+    （日志里的时刻按本机时间写）。"""
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("GHERKAI_") and k not in ("PYTHONIOENCODING", "PYTHONUTF8", "NGROK_AUTHTOKEN")}
+    return dict(env, TMPDIR=str(tmp_path), TZ="Asia/Shanghai")
+
+
+def test_tunnel_watch_daemon_writes_its_log_with_escapes_on_an_ascii_stream(tmp_path):
+    """隧道守护进程（`_tunnel_watch` 入口）的输出流编码是 ASCII：收到 run 的标识之后写进日志的两句里，中文写成 `\\uXXXX` 转义，不以
+    编码错误结束；以 0 结束，回报之前标准输出与标准错误都没有写字。"""
+    from gherkai_runtime import handoff
+
+    run_id, closes_at = "20300101T000000Z-aaaaaa", "2099-01-01T00:00:00+00:00"
+    proc, stdin_w, report_r = _start_background("_tunnel_watch", _background_env(tmp_path))
+    try:
+        assert handoff.write_all(stdin_w, handoff.encode_watch_input(handoff.WatchInput(
+            local_origin="http://localhost:3000", tunnel_provider="ngrok", closes_at=closes_at, runs_table="T",
+            region="us-east-1", profile=None)))
+        report = handoff.decode_watch_report(handoff.read_line(report_r))
+        assert handoff.write_all(stdin_w, f"{run_id}\n".encode("ascii"))
+    finally:
+        os.close(stdin_w)
+        os.close(report_r)
+    out, err = proc.communicate(timeout=60)
+    assert (proc.returncode, report.exit_code, out, err) == (0, 0, b"", b"")
+    log = (tmp_path / f"gherkai-tunnel-watch-{run_id}.log").read_bytes().decode("ascii")
+    assert log == _on_ascii(f"tunnel-watch: 隧道已建立，等待 run {run_id} 结束（最晚到 2099-01-01 08:00:00 关闭）\n"
+                            f"tunnel-watch: run {run_id} 已结束（passed），隧道已关闭\n")
+
+
+@pytest.mark.real_filesystem
+def test_reconcile_writes_its_log_with_json_escapes_on_an_ascii_stream(tmp_path):
+    """本机后台推进进程（`_reconcile` 入口）的输出流编码是 ASCII：建成 run、回报之后写进 reconcile.log 的一句里，写不出的字符逐个写成
+    `\\uXXXX`（基本平面之外的写成一对代理项的转义），不是解释器缺省的 `\\xNN` 与 `\\UNNNNNNNN`；以 0 结束，回报之前标准输出与标准错误
+    都没有写字。"""
+    from gherkai_core.model import Job, Scenario, Step
+    from gherkai_runtime import handoff
+
+    job = Job(scope_id="s", scope_name="s", engine="novaact", timeout_s=300.0,
+              scenarios=(Scenario(id="t.feature:2", name="s", steps=(Step(0, "When", "x"),)),))
+    reports = tmp_path / "reports"
+    proc, stdin_w, report_r = _start_background("_reconcile", _background_env(tmp_path))
+    try:
+        assert handoff.write_all(stdin_w, handoff.encode_advancer_input(handoff.AdvancerInput(
+            jobs=(job,), steps_dir=None, max_concurrency=1, per_job_tail_s=310.0, expose_local=None,
+            tunnel_provider="ngrok", region="us-east-1", profile=None, report_dir=str(reports))))
+        report = handoff.decode_advancer_report(handoff.read_line(report_r))
+    finally:
+        os.close(stdin_w)
+        os.close(report_r)
+    out, err = proc.communicate(timeout=60)
+    assert (proc.returncode, report.exit_code, report.message, out, err) == (0, 0, None, b"", b"")
+    log = (reports / report.run_id / "reconcile.log").read_bytes().decode("ascii")
+    assert log == "\\u540e\\u53f0\\u63a8\\u8fdb\\uff1acaf\\u00e9 \\ud83d\\ude00 \\udc00\n"

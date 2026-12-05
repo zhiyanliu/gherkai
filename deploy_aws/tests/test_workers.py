@@ -874,6 +874,14 @@ def test_a_long_ascii_protocol_label_is_quoted_up_to_exactly_200_bytes(aws):
                     f"没有推送这个镜像。")
 
 
+def test_a_protocol_label_with_more_digits_than_the_interpreter_converts_is_a_different_protocol_version(aws):
+    """协议版本标注是十进制正整数、位数超过解释器整数位数的上限（`sys.get_int_max_str_digits()`，缺省 4300）：它是一个与本机不同的协议
+    版本，以协议版本不同的那一句结束，镜像一侧引出原值的前 200 个字节、不做整数转换；不归为 AWS 调用失败，不带解释器的原话。"""
+    text = _rejected_before_pushing(aws, {**image_labels("novaact"), _LABEL_P: "1" * 4301})
+    assert text == (f"镜像 acme:img 的 worker 协议版本是 {'1' * 200}，本机 gherkai {VERSION} 是 {P}，这个后端记下的也是 {P}。"
+                    f"没有推送这个镜像。{DATA_VERSIONS_MUST_MATCH}")
+
+
 @pytest.mark.parametrize("version, shown", [("1.6.0", "gherkai 1.6.0 是"), (names.UNKNOWN_RELEASE_VERSION, "gherkai 未知是")])
 def test_protocol_label_differing_from_the_cli_states_the_three_values_and_the_fixed_sentence(aws, version, shown):
     """协议版本标注与命令行工具的不同：写镜像、本机与后端三方的值，末尾加固定话（ADR 0037 决策 7「说明的要点」表「推送：协议版本
@@ -915,13 +923,14 @@ def test_capability_label_that_is_not_a_json_object_is_rejected_before_pushing(a
 @pytest.mark.parametrize("extra, said", [
     (', "later_key": 1e400', "里有超出双精度浮点数范围的数字"),
     (', "later_key": [-1e400]', "里有超出双精度浮点数范围的数字"),
-    (', "note": "\\ud800"', "的字符串里有不成对的代理项"),
-    (', "\\udc00": 1', "的字符串里有不成对的代理项"),
-], ids=["overflow", "negative-overflow", "lone-surrogate-in-a-value", "lone-surrogate-in-a-key"])
+    (', "note": "\\ud800"', "里有不成对的代理项"),
+    (', "\\udc00": 1', "里有不成对的代理项"),
+    (', "later_key": ' + "1" * 4301, "里有位数超出可读范围的整数"),
+], ids=["overflow", "negative-overflow", "lone-surrogate-in-a-value", "lone-surrogate-in-a-key", "long-integer"])
 def test_capability_label_that_cannot_be_written_back_as_standard_json_is_rejected_before_pushing(aws, extra, said):
-    """能力标注读得出、读出的对象写不回标准 JSON 的 UTF-8 文本（超出双精度浮点数范围、读成无穷的数字，不成对的代理项）：在标注校验这一步
-    拒绝，说明点名能力标注、陈述是哪一种；不带解释器的报错原话，也不归为 AWS 调用失败。这样的对象记进对应关系记录，记录与
-    list-workers --json 的输出就不是标准 JSON，或在算记录大小、写记录时以编码错误失败。"""
+    """能力标注读得出、读出的对象写不回标准 JSON 的 UTF-8 文本（超出双精度浮点数范围、读成无穷的数字，不成对的代理项），或其中有超出可读
+    范围的整数字面量：这三种文法合法，不说成不是 JSON 对象，在标注校验这一步拒绝，说明点名能力标注、陈述是哪一种；不带解释器的报错原话，也不归为 AWS
+    调用失败。这样的对象记进对应关系记录，记录与 list-workers --json 的输出就不是标准 JSON，或在算记录大小、写记录时以编码错误失败。"""
     text = _rejected_before_pushing(aws, image_labels("novaact", capabilities=_caps_text("novaact", extra)))
     assert text == f"镜像 acme:img 的能力标注（{_LABEL_C}）{said}。没有推送这个镜像。"
 
@@ -1103,6 +1112,20 @@ def test_push_without_recorded_data_versions_names_the_full_path_and_the_region_
     assert text.startswith(f"在区域 {REGION} 的 /{PREFIX}backend/data-versions 读不到这个后端记下的数据版本"
                            "（这个前缀与区域下也没有记下发行版本）。")
     assert text.endswith(DATA_VERSIONS_MUST_MATCH)
+
+
+def test_push_reads_the_data_versions_parameter_as_standard_json(aws, capsys):
+    """数据版本参数的内容按标准 JSON 读（ADR 0037 决策 7「读的一方」的「标准 JSON」条）：三个键都在、取值合约定，只是被后一个重复键盖掉的
+    那个值是 NaN，同样读不懂；以退出码 2 结束、不碰容器引擎，说明是读不懂的那一句、引出原值，此外不向标准输出与标准错误写任何东西。"""
+    seed_backend(aws)
+    raw = '{"run_record_format": NaN, ' + json.dumps(LOCAL_DV)[1:]
+    aws.ssm.put_parameter(Name=names.ssm_path(PREFIX, names.DATA_VERSIONS_KEY), Value=raw, Type="String", Overwrite=True)
+    c = FakeContainer()
+    rc, text = _push(aws, c)
+    assert (rc, c.calls) == (2, [])
+    assert text == (f"/{PREFIX}backend/data-versions 的内容读不懂：{raw}（后端记下的发行版本：{VERSION}；本机 gherkai {VERSION}）。"
+                    f"{DATA_VERSIONS_MUST_MATCH}")
+    assert capsys.readouterr() == ("", "")
 
 
 def test_push_with_matching_data_versions_reads_the_parameter_once_and_not_the_stamp(aws):
@@ -3254,9 +3277,10 @@ def test_sync_base_rejects_a_base_image_whose_capability_label_names_another_eng
 
 
 @pytest.mark.parametrize("extra, said", [
-    (', "note": "\\ud800"', "的字符串里有不成对的代理项"),
+    (', "note": "\\ud800"', "里有不成对的代理项"),
     (', "later_key": 1e400', "里有超出双精度浮点数范围的数字"),
-], ids=["lone-surrogate", "overflow"])
+    (', "later_key": ' + "1" * 4301, "里有位数超出可读范围的整数"),
+], ids=["lone-surrogate", "overflow", "long-integer"])
 def test_sync_base_rejects_a_capability_label_that_cannot_be_written_back_with_exit_1_and_the_closing_sentence(aws, extra, said):
     """同步的基础镜像的能力标注写不回标准 JSON 的 UTF-8 文本：在推送与任何 ECS 调用之前，按标注校验那一句拒绝，部署以退出码 1 结束、
     接四步共用的收尾句；不经兜底的 AWS 调用失败，也不带解释器的报错原话。整份输出与样例逐字相等。"""
@@ -3275,20 +3299,26 @@ def test_sync_base_rejects_a_capability_label_that_cannot_be_written_back_with_e
     assert "put_parameter" not in spies.ssm.calls
 
 
-def test_sync_base_rejects_a_base_image_of_another_protocol_version_with_the_three_values_and_exit_1(aws):
+@pytest.mark.parametrize("label, shown", [
+    (str(WORKER_PROTOCOL_VERSION + 1), str(WORKER_PROTOCOL_VERSION + 1)),
+    # 位数超过解释器整数位数的上限：同样是一个不同的协议版本，镜像一侧引出原值的前 200 个字节、不做整数转换
+    ("1" * 4301, "1" * 200),
+], ids=["higher", "more-digits-than-the-interpreter-converts"])
+def test_sync_base_rejects_a_base_image_of_another_protocol_version_with_the_three_values_and_exit_1(aws, label, shown):
     """同步的基础镜像的协议版本标注与这次部署的命令行工具不同：写镜像、本机与后端三方的值（后端一侧取自部署四步开头那一次读到的），
     末尾加固定话；在推送与任何 ECS 调用之前结束，部署以退出码 1 结束、接四步共用的收尾句（ADR 0038「gherkai deploy 的 worker 镜像
     四步」第 2 步、ADR 0037 决策 7「说明的要点」表「推送：协议版本不同」一行）。"""
     seed_backend(aws)
-    c = FakeContainer(labels=image_labels("novaact", protocol=WORKER_PROTOCOL_VERSION + 1))
+    c = FakeContainer(labels={**image_labels("novaact"), names.IMAGE_LABEL_WORKER_PROTOCOL_VERSION: label})
     spies = workers.Aws(ssm=Spy(aws.ssm), ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=aws.ddb)
     out, text = _out()
     rc = workers.run_deploy_steps(target=_target(), version=VERSION, container=c, aws=spies, clock=_at(NOW), out=out)
     assert rc == 1
     ref = "ghcr.io/zhiyanliu/gherkai-worker-novaact:1.4.0"
     p = WORKER_PROTOCOL_VERSION
-    assert text().endswith(f"镜像 {ref} 的 worker 协议版本是 {p + 1}，本机 gherkai {VERSION} 是 {p}，这个后端记下的也是 {p}。"
-                           f"没有推送这个镜像。{DATA_VERSIONS_MUST_MATCH}\n{workers._steps_unfinished(_target())}")
+    assert text() == (f"\n== 基础镜像同步 novaact：{ref} ==\n"
+                      f"镜像 {ref} 的 worker 协议版本是 {shown}，本机 gherkai {VERSION} 是 {p}，这个后端记下的也是 {p}。"
+                      f"没有推送这个镜像。{DATA_VERSIONS_MUST_MATCH}\n{workers._steps_unfinished(_target())}")
     assert not any(call[0] in ("login", "push") for call in c.calls)
     assert spies.ecs.calls == [] and spies.ecr.calls == ["get_authorization_token"]
     assert "put_parameter" not in spies.ssm.calls

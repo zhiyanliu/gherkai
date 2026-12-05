@@ -1,7 +1,7 @@
 # gherkai CLI 的 `--json` 字段契约
 
 通则：`--json` 下 **stdout 只有一个 JSON 文档**，诊断与进度一律输出到 stderr；`null` 表示「无此值」（如无成本、未落值），
-省略键表示「此形态下不存在」（各节注明）。退出码非 0 的前置 / 读取失败路径 stdout 可为空、诊断输出在 stderr；`run` 以非零退出码结束时 stdout 也可能为空（见下方 `run` 一节末段）。因此**须先按退出码分流，stdout 非空时再解析**。
+省略键表示「此形态下不存在」（各节注明）。输出流的编码写不出的字符（不成对的代理项；非 UTF-8 终端上的非 ASCII 字符）写成 `\uXXXX` 转义，这样的字符只出现在字符串里，文档仍是标准 JSON，读回的值不变。退出码非 0 的前置 / 读取失败路径 stdout 可为空、诊断输出在 stderr；`run` 以非零退出码结束时 stdout 也可能为空（见下方 `run` 一节末段）。因此**须先按退出码分流，stdout 非空时再解析**。
 退出码含义见 `SKILL.md` 的退出码一节，或 https://github.com/zhiyanliu/gherkai/blob/HEAD/docs/user-guide/running-and-results.md 「退出码」。
 
 ## `gherkai run … --json`
@@ -90,7 +90,7 @@
 
 `steps[].deterministic` 四态：至少一个引擎的确定性命中查询成功时，该键在**每个** step 上都出现。`null` 表示该 step 交由 AI 执行；带 `pattern` 与 `description`
 表示命中该确定性 step（命中条目在该 scope 目标上的交集条目带前提时另带 `requires`（字符串数组，当前取值只有 `web_context`：设备不提供时这一步会记 error、不转 AI），无前提时省略该键；命中的模式在该 scope 的目标上没有实现时同样为 `null`，stderr 说明走 AI 的原因）；带 `conflict`（命中的模式列表）表示多条模式同时命中，实际执行该 step 会记 error（需先调整模式或 step 措辞）；带 `keyword_mismatch`（命中的模式）与 `keywords`（该 step 接受的关键字）表示这条写法在当前关键字下无意义，实际执行会记 error（如 Then 后只写一个地址）。
-**全部引擎的确定性命中查询都取不到结果时该键在每个 step 上一律省略**（不是 null；stderr 有「标注降级」提示；取不到指该引擎的 worker 未能定位、起不来、超时或输出不是合法 JSON；回答读得出而不合约定时 `plan` 以退出码 2 结束，不属这一类）。部分引擎的命中查询取不到结果时，该引擎的 step 同样是
+**全部引擎的确定性命中查询都取不到结果时该键在每个 step 上一律省略**（不是 null；stderr 有「标注降级」提示；取不到指该引擎的 worker 未能定位、起不来、超时、输出不是合法 JSON，或输出里有按双精度读成无穷的数字、超出可读范围的整数；回答读得出而不合约定时 `plan` 以退出码 2 结束，不属这一类）。部分引擎的命中查询取不到结果时，该引擎的 step 同样是
 `null`、机读层与「交由 AI」不可区分；降级的引擎名见 stderr 的提示行。命中查询成功而能力自述取不到的引擎，命中的 step 不按 scope 目标核对、一律带 `pattern` 与 `description`（stderr 同样有「标注降级」提示）。
 其余失败不降级：worker 起来了但非零退出（如使用方 steps 加载失败）、能力自述与命令行工具不兼容（读不出它的 worker 协议版本、两者的 worker 协议版本不同，或其余部分不合约定）时，`plan` 以退出码 2 结束、stdout 没有输出。
 
@@ -217,7 +217,7 @@ step 级证据视图：判定树（**骨架是提交时的 job 定义**）与每
 | `record_missing` | bool | true 表示骨架里有这一步，判定明细里没有它、从事件流也没补到（未执行、被中止时还没上报完成记录，或事件流读不到——这种情形所属 scope 的 `aborted_hint` 带原因） |
 | `record_source` | `verdict` / `events` \| null | 这一步记录的来源：`verdict` 来自判定明细；`events` 是 job 被中止后从事件流补取的（这条 scenario 不在判定明细里，这一步已执行完并上报），字段与判定明细里的相同；`record_missing` 为 true 时为 null |
 | `evidence` | object \| null | 这一步的机读证据全文（固定键见下）；为 null 时原因见 `evidence_missing`；`record_missing` 为 true 时恒为 null |
-| `evidence_missing` | `no_ref` / `unreadable` / `unsupported_schema` \| null | null 表示证据已读取。`no_ref` 表示这一步没有证据指针，三种情形在此字段上无法区分：确定性步 / 导航步本不产出证据（设备目标上只有 passed 的确定性步 / 导航步如此）、AI 已执行但抽取失败、或这一步没有判定记录（`record_missing` 为 true）；区分「未执行」与「已执行但未产出证据」一律以 `record_missing` 为准；`unreadable` 表示指针存在但读不到，或内容不是 JSON；`unsupported_schema` 表示证据的格式版本当前 CLI 不识别 |
+| `evidence_missing` | `no_ref` / `unreadable` / `unsupported_schema` \| null | null 表示证据已读取。`no_ref` 表示这一步没有证据指针，三种情形在此字段上无法区分：确定性步 / 导航步本不产出证据（设备目标上只有 passed 的确定性步 / 导航步如此）、AI 已执行但抽取失败、或这一步没有判定记录（`record_missing` 为 true）；区分「未执行」与「已执行但未产出证据」一律以 `record_missing` 为准；`unreadable` 表示指针存在但读不到，或内容按标准 JSON 读不成（不是 JSON，或任何位置有 NaN、Infinity 这类字面量、超出双精度浮点数范围的数字或超出可读范围的整数；字符串里不成对的代理项照常读出，在本文档里写成 `\uXXXX` 转义）；`unsupported_schema` 表示证据的格式版本当前 CLI 不识别 |
 
 ### `evidence` 的固定键
 
@@ -306,5 +306,5 @@ step 级证据视图：判定树（**骨架是提交时的 job 定义**）与每
 | `default_variant` | 默认指针读到的值，原样给出、不去首尾空白，不一定是合法的 variant 名（不合法时文本输出的表头写明这一点，表中也不标出任何一行）；未初始化为 null |
 | `engines` | 按引擎名分组的对象，每个引擎一项（下面各行是它的子键） |
 | `engines.<engine>.family` / `ecr_repo` | task-def family 与 ECR 仓库名 |
-| `engines.<engine>.variants[]` | 这个引擎的全部 variant，按名字排序：`variant`、`tag`（ECR 里的 tag，即 variant 名）、`digest`、`pushed_at`（记录里的原串；记录里没有记下或不是字符串时为空串）、`revision_arn`、`template_arn`、`worker_protocol_version`（这个镜像的 worker 协议版本，正整数，可能与 `backend_worker_protocol_version` 不同）、`capabilities`（这个镜像的能力对象）。后两项取自后端 SSM 参数 `/<prefix>backend/worker-variant/<engine>/<variant>` 里这个 variant 的记录，原样给出，不按本工具的契约解读或校验：能力对象的格式归它自己的 worker 协议版本，可能带本工具不认识的键，本页不列它的子键。记录读不懂的 variant 不列，判据与云端提交时读这条记录相同：记录不是 JSON 对象（记录的文本按标准 JSON 读，任何位置有 NaN、Infinity 这类字面量、超出双精度浮点数范围的数字或不成对的代理项的同样读不懂），或缺少必有的键、键的值形态不对（必有的键是 `revision_arn`、`digest`、`template_arn`、`worker_protocol_version` 与 `capabilities`，其中 `revision_arn` 须是这个引擎的 task-def family 的完整 revision ARN，协议版本须是正整数，能力须是 JSON 对象）；参数路径末段不是合法的 variant 名的同样不列 |
+| `engines.<engine>.variants[]` | 这个引擎的全部 variant，按名字排序：`variant`、`tag`（ECR 里的 tag，即 variant 名）、`digest`、`pushed_at`（记录里的原串；记录里没有记下或不是字符串时为空串）、`revision_arn`、`template_arn`、`worker_protocol_version`（这个镜像的 worker 协议版本，正整数，可能与 `backend_worker_protocol_version` 不同）、`capabilities`（这个镜像的能力对象）。后两项取自后端 SSM 参数 `/<prefix>backend/worker-variant/<engine>/<variant>` 里这个 variant 的记录，原样给出，不按本工具的契约解读或校验：能力对象的格式归它自己的 worker 协议版本，可能带本工具不认识的键，本页不列它的子键。记录读不懂的 variant 不列，判据与云端提交时读这条记录相同：记录不是 JSON 对象（记录的文本按标准 JSON 读，任何位置有 NaN、Infinity 这类字面量、超出双精度浮点数范围的数字、不成对的代理项或超出可读范围的整数的同样读不懂），或缺少必有的键、键的值形态不对（必有的键是 `revision_arn`、`digest`、`template_arn`、`worker_protocol_version` 与 `capabilities`，其中 `revision_arn` 须是这个引擎的 task-def family 的完整 revision ARN，协议版本须是正整数，能力须是 JSON 对象）；参数路径末段不是合法的 variant 名的同样不列 |
 | `engines.<engine>.pending_cleanup[]` | 待清理 revision，只列没有被引用的那些：后端 SSM 参数 `/<prefix>backend/worker-variant/` 下任一参数的值是 JSON 对象、其中的 `revision_arn` 是非空字符串，它所指的 revision 就算被引用，不论参数路径的形态，也不论这个值能不能读成一条对应关系记录（被引用的 revision 不是清理的候选，不列）：`revision_arn`、`reason`、`variant`、`retired_at`、`registered_at`。`reason` 取 `retired` 或 `orphan`：`retired` 表示已记下退休时刻，`retired_at` 即这个时刻，从它起满静默期、且没有未到终态的 run 引用之后，清理回收它；`orphan` 表示还没有记下退休时刻（`retired_at` 为 null），后续清理在满足条件时（它的注册时刻早于那一次清理开始读取映射的时刻）补记，此后列为 `retired`。`registered_at` 是注册时刻，取不到时为 null |

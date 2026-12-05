@@ -93,8 +93,8 @@ from gherkai_runtime import names as _names  # noqa: E402
 # 注入的 NOVA_ACT_TIMEOUT_S 与那个目录的内容都不会变，而调用点按 job / 按引擎逐个问（run 里 N 个 job 同一引擎）。
 _CAPABILITIES_CACHE: dict[tuple[str, str | None], dict] = {}
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION  # worker 协议版本一个数、两个方向各带（ADR 0024）：能力自述的 schema_version 核它
-# 读 worker 的输出时不收 NaN 一类字面量的解析器钩子，与对应关系记录的读法（见 wire 的「标准 JSON 的读法」一节）
-from gherkai_core.wire import NonStandardJsonConstant, read_standard_json, reject_non_json_constant
+# worker 的输出（只供显示）与对应关系记录（会被写回）的两种读法，与读不成时的几种异常（见 wire 的「标准 JSON 的读法」一节）
+from gherkai_core.wire import NonStandardJsonConstant, UnreadableJsonValue, read_display_json, read_record_json
 from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH, gherkai_release  # 协议版本不同的那一句（ADR 0037 决策 7）
 
 
@@ -280,9 +280,9 @@ class WorkerAnswerError(RuntimeError):
 
 
 class WorkerUnavailableError(RuntimeError):
-    """非 job 入口**取不到结果**：worker 起不来（命令不可执行、工作目录不可用）、超时、stdout 不是合法 JSON（含 NaN、Infinity、
-    -Infinity），以及定位不到 worker（子类 WorkerNotFoundError）。属环境问题：`plan` 只对这一类降级（ADR 0036 决策 4），
-    其余调用点以退出码 2 结束。"""
+    """非 job 入口**取不到结果**：worker 起不来（命令不可执行、工作目录不可用）、超时、stdout 按标准 JSON 读不成（不是合法 JSON，含
+    NaN、Infinity、-Infinity；有读成无穷的数字或超出可读范围的整数），以及定位不到 worker（子类 WorkerNotFoundError）。属环境问题：
+    `plan` 只对这一类降级（ADR 0036 决策 4），其余调用点以退出码 2 结束。"""
 
     def __init__(self, engine: str, message: str) -> None:
         self.engine = engine
@@ -603,8 +603,10 @@ def _ask_worker(engine: str, wc: WorkerCmd, flag: str, *, what: str, steps_dir: 
     - extra_env：该入口特有的注入（能力自述给 Nova 注 `NOVA_ACT_TIMEOUT_S`，见 `query_capabilities`）——
       叠在 scrub 后的继承 env 上，与 steps_dir 同一份 env。
     worker 非 0 退出 → WorkerSelfDescribeError（如 steps 加载失败，调用点以退出码 2 结束、不降级）；
-    起不来/超时/输出非 JSON → WorkerUnavailableError 带诊断（取不到，只有 `plan` 据此降级）。输出按标准 JSON 解析：NaN、Infinity、
-    -Infinity 不收，与输出非 JSON 同一类。
+    起不来/超时/输出非 JSON → WorkerUnavailableError 带诊断（取不到，只有 `plan` 据此降级）。输出按 UTF-8 严格解码、按只供显示的内容的
+    标准 JSON 读法读（`wire.read_display_json`，ADR 0036「4.」「回答的读法」条）：NaN、Infinity、-Infinity 不收，与输出非 JSON 同一类；
+    按双精度读成无穷的数字与超出可读范围的整数字面量同样读不成、归取不到，说明照实写是哪一种，不说成非 JSON。字符串里不成对的代理项
+    照常读出：它是使用方 step 的模式可以带的，写到终端时由命令行工具的入口转义（ADR 0041 决策三「写不出的字符」条）。
     """
     import subprocess
 
@@ -646,11 +648,14 @@ def _ask_worker(engine: str, wc: WorkerCmd, flag: str, *, what: str, steps_dir: 
         tail = proc.stderr.decode("utf-8", errors="replace").rstrip("\r\n")[-400:]
         raise WorkerSelfDescribeError(engine, proc.returncode, tail, what)
     try:
-        return json.loads(proc.stdout.decode("utf-8"), parse_constant=reject_non_json_constant)
+        return read_display_json(proc.stdout.decode("utf-8"))
     except NonStandardJsonConstant as e:
         # 说明点名是哪一个字面量：它多在不认识的键里、排在输出的末尾，截取的开头那一段看上去是合法的 JSON
         raise WorkerUnavailableError(
             engine, f"引擎 {engine} 的 {what}输出非 JSON（其中的 {e.literal} 不属标准 JSON）：{_output_head(proc.stdout)}") from e
+    except UnreadableJsonValue as e:
+        # 文本合 JSON 的文法，照实说是哪一种（「有超出双精度浮点数范围的数字」「有位数超出可读范围的整数」），不说成非 JSON
+        raise WorkerUnavailableError(engine, f"引擎 {engine} 的 {what}输出里{e}：{_output_head(proc.stdout)}") from e
     except ValueError as e:  # UnicodeDecodeError 也是 ValueError 子类，一并归入取不到
         raise WorkerUnavailableError(engine, f"引擎 {engine} 的 {what}输出非 JSON：{_output_head(proc.stdout)}") from e
 
@@ -842,6 +847,7 @@ class CapabilityRule(Enum):
     MISSING = "missing"                                # 必有键缺席
     WRONG_ENGINE = "wrong_engine"                      # 身份位 engine 不是所期望的引擎
     NOT_BOOLEAN = "not_boolean"
+    NOT_STRING = "not_string"
     NOT_NONEMPTY_STRING = "not_nonempty_string"
     NOT_NONNEGATIVE_FINITE = "not_nonnegative_finite"
     NOT_ARRAY = "not_array"
@@ -856,9 +862,11 @@ _TOP_KEY_LABELS: Final = {
     "engine": "所属的引擎", "targets": "支持的测试目标", SESSION_WARMUP_KEY: "是否支持会话预热",
     "min_grace_s": "最短停止宽限", "deterministic_steps": "确定性 step 清单", "model_id": "所用的模型",
 }
-_STEP_KEY_LABELS: Final = {"keywords": "接受的关键字", "targets": "有实现的测试目标"}
+_STEP_KEY_LABELS: Final = {"pattern": "模式", "description": "说明", "example": "示例", "keywords": "接受的关键字",
+                           "targets": "有实现的测试目标"}
 _RULE_TEXT: Final = {
     CapabilityRule.NOT_BOOLEAN: "不是布尔值",
+    CapabilityRule.NOT_STRING: "不是字符串",
     CapabilityRule.NOT_NONEMPTY_STRING: "不是非空字符串",
     CapabilityRule.NOT_NONNEGATIVE_FINITE: "不是非负的有限数",
     CapabilityRule.NOT_ARRAY: "不是数组",
@@ -926,9 +934,11 @@ def _self_description_violations(caps: Mapping, *, engine: str) -> list[Capabili
     """能力自述的契约校验（纯函数）：`capability_violations` 加上只属于自述的三个必有键（ADR 0036「5.」）。
 
     - `min_grace_s`：非负有限数（bool 是 int 子类、单独挡）。把不合契约的值当 0 会让 core 的 grace 护栏形同废除。
-    - `deterministic_steps`：数组，每项是对象；条目的 `keywords` 可缺（未声明即接受 Given / When / Then 全部，ADR 0050 决策 1），
-      有则须是封闭集合里不重复的非空字符串数组（显式 null 也不合）；条目的 `targets` 可缺（只在桌面网页上有实现，见 `step_targets`），
-      有则形态见 `_targets_conform`（step 级条目）。不是数组时消费者（list-deterministic / doctor 计数）会拿 len() 崩在无关处。
+    - `deterministic_steps`：数组，每项是对象；条目的 `pattern` 必有、是字符串，`description` 与 `example` 可缺、有则是字符串（ADR 0036
+      「5.」：读的一方拿 `pattern` 作映射的键、把这几项拼进输出，不合时不留到用它的地方以解释器的报错结束）；条目的 `keywords` 可缺
+      （未声明即接受 Given / When / Then 全部，ADR 0050 决策 1），有则须是封闭集合里不重复的非空字符串数组（显式 null 也不合）；条目的
+      `targets` 可缺（只在桌面网页上有实现，见 `step_targets`），有则形态见 `_targets_conform`（step 级条目）。不是数组时消费者
+      （list-deterministic / doctor 计数）会拿 len() 崩在无关处。
     - `model_id`：非空字符串。doctor 据它显示这台机器实际会用的模型（ADR 0004「模型版本选择策略」的 env 覆盖因此可见），
       缺键或空串会把「不知道」伪装成「知道了」。"""
     out = capability_violations(caps, engine=engine)
@@ -946,6 +956,11 @@ def _self_description_violations(caps: Mapping, *, engine: str) -> list[Capabili
             if not isinstance(entry, dict):
                 out.append(CapabilityViolation(("deterministic_steps", i), CapabilityRule.NOT_OBJECT))
                 continue
+            if "pattern" not in entry:
+                out.append(CapabilityViolation(("deterministic_steps", i, "pattern"), CapabilityRule.MISSING))
+            for key in ("pattern", "description", "example"):
+                if key in entry and not isinstance(entry[key], str):
+                    out.append(CapabilityViolation(("deterministic_steps", i, key), CapabilityRule.NOT_STRING))
             # 先核元素类型再去重：非字符串元素进 set() 会抛 TypeError
             kws = entry.get("keywords")
             if "keywords" in entry and (not isinstance(kws, list) or not kws or not all(isinstance(k, str) for k in kws)
@@ -2194,16 +2209,16 @@ def parse_worker_variant_record(raw: str, *, prefix: str, engine: str) -> Worker
     """对应关系记录的原值 → `WorkerVariantRecord`；读不懂时为 None（不抛：一条坏参数不该让列出或清理整个失败）。
 
     读得懂的判据只在这一处，提交时的解析、doctor、推送时的查重、重派生与 list-workers 都经这里（ADR 0038「SSM 参数与命名真源」节
-    「对应关系记录的读写」段）。读不懂的情形：不是 JSON 对象（文本与能力标注同一种读法，经 `wire.read_standard_json`：有 NaN 一类字面量、
-    超出双精度浮点数范围的数字或不成对的代理项的，同样读不懂）；`revision_arn` 不是这个引擎 family（`names.task_def_name(prefix,
-    engine)`）的完整任务定义 revision ARN（形态判断与描述 revision 时同一处，`_task_def_family_of`；只写 `<family>:<编号>` 或裸的
+    「对应关系记录的读写」段）。读不懂的情形：不是 JSON 对象（文本与能力标注同一种读法，经 `wire.read_record_json`：有 NaN 一类字面量、
+    超出双精度浮点数范围的数字、不成对的代理项或超出可读范围的整数的，同样读不懂）；`revision_arn` 不是这个引擎 family
+    （`names.task_def_name(prefix, engine)`）的完整任务定义 revision ARN（形态判断与描述 revision 时同一处，`_task_def_family_of`；只写 `<family>:<编号>` 或裸的
     family 名的，交给 ECS 时会被解析成那个编号或这个 family 最新的 ACTIVE revision，不是这条记录登记的那一个）；`digest` 不是非空
     字符串（它拼进镜像引用与血缘 tag）；`template_arn` 缺席或为空（空串、空数组、空对象、false、0、null）；`worker_protocol_version`
     缺席或不是正整数（布尔值不算）；`capabilities` 缺席或不是 JSON 对象。不认识的键忽略。读数之外的核对（revision 是否仍为 ACTIVE、
     镜像是否还在、协议版本与谁比、能力对象合不合约定）由各调用方各自做。清理对账不经这里：它只看取不取得到 `revision_arn` 这个非空
     字符串，读不懂的记录也算引用（宁滞留不早删）。"""
     try:
-        data = read_standard_json(raw)
+        data = read_record_json(raw)
     except ValueError:
         return None
     if not isinstance(data, dict):

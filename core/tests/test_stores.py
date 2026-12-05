@@ -1071,18 +1071,25 @@ def test_local_run_store_peeks_definition_header_without_full_read(tmp_path: Pat
     with pytest.raises(UnsupportedDefinitionSchema):
         store.load_run_meta("pk")
     # 内容不是合法的 UTF-8：读到了内容而解析不了，读头与读整份定义都按定义违约抛出，类型恰为 DefinitionContractError，不漏出解码错误。
-    # 写进去的是一份完整的本格式定义，只有写出版本的值里是两个非法字节，所以抛出只能来自解码。说明括号里是解码器对这份字节的原文，期望
-    # 由测试一侧对同一份字节解码取得
+    # 写进去的是一份完整的本格式定义，只有写出版本的值里是两个非法字节，所以抛出只能来自解码。说明是产品语言的一句，解码器的原话只在
+    # 异常链上（ADR 0037 决策 7「读的一方」的「标准 JSON」条）
     d.update(schema_version=2, cli_version="@@")
     raw = json.dumps(d).encode("utf-8")
     path.write_bytes(raw)
     assert store.load_run_meta("pk").cli_version == "@@"  # 换进非法字节之前，这份定义照常读回
     bad = raw.replace(b'"@@"', b'"\xff\xfe"')
     path.write_bytes(bad)
-    with pytest.raises(UnicodeDecodeError) as decoding:
-        bad.decode("utf-8")
     for read in (store.peek_definition_header, store.load_run_meta):
-        assert outcome(read, "pk") == Raised(DefinitionContractError, f"definition 不是合法的 UTF-8 文本（{decoding.value}）"), read
+        assert outcome(read, "pk") == Raised(DefinitionContractError, "definition 不是 UTF-8 编码的文本"), read
+        with pytest.raises(DefinitionContractError) as e:
+            read("pk")
+        assert type(e.value.__cause__) is UnicodeDecodeError, read
+    # 文法不对：同一个读入口说不是合法的 JSON，解析器的原话同样只在异常链上
+    path.write_bytes(b'{"schema_version": 2, "cli_version": "1.5.0"')
+    assert outcome(store.load_run_meta, "pk") == Raised(DefinitionContractError, "definition 不是合法的 JSON")
+    with pytest.raises(DefinitionContractError) as e:
+        store.load_run_meta("pk")
+    assert type(e.value.__cause__) is json.JSONDecodeError
 
 
 def test_job_state_claimed_at_round_trip(tmp_path: Path, lock_holder):

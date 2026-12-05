@@ -9,7 +9,7 @@ scope_id 无关，长度因此有界，含中文的长 scope_id 不会使保存�
 后台 `reconcile.tick` 从这一轮的同一份事件快照为每个已有结果的 job 各存一份。两者都不等整个 run 结束。本机推进器的组合根在本类外面套
 保存失败的退避重试（同包 `retrying.py`），本类自身不重试。
 
-**克制（ADR 0016）**：只忠实落已成形的 `JobResult`（复用 serialize.job_result_to_dict / job_result_from_dict），
+**克制（ADR 0016）**：只忠实落已成形的 `JobResult`（复用 serialize.job_result_to_dict / job_result_from_json），
 不发明 ADR 有意 defer 的数据面新字段；标识不写进文件内容，文件名本身就是标识。
 
 标识按不透明标识符的惯例编码成文件名里的一段（`quote(safe="")`，把 `/` 等也编码）：生成的十六进制标识编码后不变，被手改过的运行态
@@ -17,13 +17,12 @@ scope_id 无关，长度因此有界，含中文的长 scope_id 不会使保存�
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from urllib.parse import quote
 
 from gherkai_core.adapters._atomic import atomic_write_json
 from gherkai_core.model import JobResult
-from gherkai_core.serialize import job_result_from_dict, job_result_to_dict
+from gherkai_core.serialize import job_result_from_json, job_result_to_dict
 
 
 class LocalResultStore:
@@ -50,12 +49,14 @@ class LocalResultStore:
         """按标识读回那一份；这个标识下没有文件时返回 None。
 
         直接打开文件、接住 FileNotFoundError，不先探测存在再读：两步之间文件被删会冒出未归类的异常。别的读取失败（权限等 OSError）
-        照常抛出；内容损坏不兜（`JSONDecodeError` 原样抛出，写面原子写，读到的只会是完整文件，ADR 0042 决策四「数据来源」段）。"""
+        照常抛出；内容损坏不兜（写面原子写，读到的只会是完整文件，ADR 0042 决策四「数据来源」段）：读到的字节原样交给
+        `serialize.job_result_from_json`（按 UTF-8 严格解码、按标准 JSON 读，ADR 0037 决策 7「读的一方」的「标准 JSON」条），读不成的
+        ValueError 照常抛出。"""
         try:
-            text = self._path(run_id, result_id).read_text(encoding="utf-8")
+            data = self._path(run_id, result_id).read_bytes()
         except FileNotFoundError:
             return None
-        return job_result_from_dict(json.loads(text))
+        return job_result_from_json(data)
 
     def preflight(self) -> None:
         """探活 no-op（`ports.Preflight`，不在端口上，ADR 0030 决定七）：本地文件后端无「桶不存在」问题，目录随写随建。"""

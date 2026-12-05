@@ -16,14 +16,13 @@
 """
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 
 from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH, UNKNOWN_RELEASE_TEXT, gherkai_release
 from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
-from gherkai_core.wire import WORKER_PROTOCOL_VERSION
+from gherkai_core.wire import WORKER_PROTOCOL_VERSION, read_record_json
 
 from gherkai_runtime import names
 
@@ -81,11 +80,12 @@ class DataVersionsReadError(Exception):
 def parse_data_versions(raw: str) -> dict[str, int] | None:
     """数据版本参数的原值 → 三个值，键按 `names.DATA_VERSIONS_FIELDS` 的次序；读不懂时为 None。
 
-    读不懂：不是 JSON 对象；键集不恰为那三个（多一个或少一个都算：以后加一个维度时，持旧版本的读方按读不懂结束，不忽略新键照判三项
-    相同）；某个值不是正整数（布尔值、带小数点的数都不算）。"""
+    读不懂：不是 JSON 对象（文本按标准 JSON 读，`wire.read_record_json`：有 NaN 一类字面量的，含在被后一个重复键盖掉的值里，同样
+    读不懂）；键集不恰为那三个（多一个或少一个都算：以后加一个维度时，持旧版本的读方按读不懂结束，不忽略新键照判三项相同）；某个值
+    不是正整数（布尔值、带小数点的数都不算）。"""
     try:
-        doc = json.loads(raw)
-    except (ValueError, RecursionError):
+        doc = read_record_json(raw)
+    except ValueError:
         return None
     if not isinstance(doc, dict) or set(doc) != set(names.DATA_VERSIONS_FIELDS):
         return None
@@ -287,14 +287,14 @@ def push_mismatch_message(mismatch: DataVersionMismatch, *, cli_version: str | N
     return _cli_side_message(mismatch, cli_version=cli_version, release=release, outcome="没有推送这个镜像。")
 
 
-def push_image_mismatch_message(*, image: str, image_version: int, cli_version: str | None, local: int,
+def push_image_mismatch_message(*, image: str, image_version: str, cli_version: str | None, local: int,
                                 backend: int | None) -> str:
     """镜像的协议版本标注与命令行工具的不同时的一句（「说明的要点」表「推送：协议版本不同」一行的后一句）：推送与部署的基础镜像同步
     读的是打好 tag 的目标引用，deploy 在 cdk 之前核基础镜像同步的前提时读的是拉下来的基础镜像。写镜像、命令行工具与后端三方的值，
-    末尾加固定话。`image` 是使用者给的本地引用（部署同步时是拉下来的
-    基础镜像），`local` 是命令行工具自己的值，`backend` 是这条命令开头那一次读到的后端的值；推送与 cdk 之后的同步走到这里时开头已比过
-    命令行工具与后端，两者相同，后端一侧写「也是」。deploy 在 cdk 之前核基础镜像时后端的值与本次的不同；后端没有记下或读不懂数据版本
-    时没有值（None），不写后端一侧，后端的情形由同一次输出里的数据版本表陈述。"""
+    末尾加固定话。`image` 是使用者给的本地引用（部署同步时是拉下来的基础镜像），`image_version` 是镜像的协议版本标注的十进制写法
+    （调用方截取原值的前一段，不做整数转换），`local` 是命令行工具自己的值，`backend` 是这条命令开头那一次读到的后端的值；推送与 cdk
+    之后的同步走到这里时开头已比过命令行工具与后端，两者相同，后端一侧写「也是」。deploy 在 cdk 之前核基础镜像时后端的值与本次的不同；
+    后端没有记下或读不懂数据版本时没有值（None），不写后端一侧，后端的情形由同一次输出里的数据版本表陈述。"""
     side = "" if backend is None else f"，这个后端记下的{'也' if backend == local else ''}是 {backend}"
     return (f"镜像 {image} 的 worker 协议版本是 {image_version}，本机 {gherkai_release(cli_version, '是')} {local}{side}。"
             f"没有推送这个镜像。{DATA_VERSIONS_MUST_MATCH}")
