@@ -1326,9 +1326,9 @@
     "semantic_hash": "b0a2b5dd030bc0c16720a0326bb04f58"
   },
   "docs/adr/0041-agent-facing-cli-affordances.md": {
-    "mtime": 1796465111.4870586,
-    "seen": 1796465142.081822,
-    "ast_hash": "ef0f3f6c060fa39bec1163c48136ed91",
+    "mtime": 1796465539.7997398,
+    "seen": 1796465571.0104802,
+    "ast_hash": "5068e3d66b1e0ee101b4f70b1ef7cf52",
     "semantic_hash": ""
   },
   "cli/tests/test_cli_json_contract.py": {
@@ -1338,9 +1338,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0042-step-evidence-and-explain.md": {
-    "mtime": 1796463930.989113,
-    "seen": 1796465142.081822,
-    "ast_hash": "83782afb786bbf4459b189978c3bed33",
+    "mtime": 1796465539.7994065,
+    "seen": 1796465571.0104809,
+    "ast_hash": "72068090a79ad521a8f05879b6e5a447",
     "semantic_hash": ""
   },
   "engines/midscene/src/worker/evidence.mts": {
@@ -1386,9 +1386,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0043-agent-skill-for-driving-gherkai.md": {
-    "mtime": 1796465111.487218,
-    "seen": 1796465142.0818229,
-    "ast_hash": "8d01988a55551f7c3e140110e0fa8764",
+    "mtime": 1796465539.8000321,
+    "seen": 1796465571.0104818,
+    "ast_hash": "53c5e75ae580031d093603cabfbdf7b1",
     "semantic_hash": ""
   },
   "cli/gherkai_cli/skill_install.py": {
@@ -2994,9 +2994,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796464244.0973814,
-    "seen": 1796465142.081839,
-    "ast_hash": "c4b25f16d8e262ffcf7cff686476301d",
+    "mtime": 1796465565.5430486,
+    "seen": 1796465571.010499,
+    "ast_hash": "33f298c6cbcbb424477a8ba0ce1903c9",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {
