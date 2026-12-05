@@ -1265,40 +1265,43 @@ def test_output_that_is_not_json_for_other_reasons_does_not_name_a_literal(monke
         assert str(ei.value) == f"引擎 novaact 的 能力自述输出非 JSON：「{out.decode()}」"
 
 
-@pytest.mark.parametrize("out, shown", [
+# 输出读不成时的两种说法（ADR 0037 决策 7「标准 JSON」条：说明照实写是哪一种）：解码不成的说不是 UTF-8 编码的文本，解码之后文法不对的说非 JSON
+_NOT_UTF8 = "输出不是 UTF-8 编码的文本"
+_NOT_JSON_SAID = "输出非 JSON"
+
+
+@pytest.mark.parametrize("out, said, shown", [
     # 不是 UTF-8 的字节换成替换符；末尾的换行不进括号
-    (b"\xff\xfe not utf-8\n", "�� not utf-8"),
+    (b"\xff\xfe not utf-8\n", _NOT_UTF8, "\ufffd\ufffd not utf-8"),
     # 截取前 200 个字节、截在字符边界上：66 个三字节的汉字之后，第 67 个只截到两个字节，整个不显示，不换成替换符
-    ("错".encode() * 67 + b"tail", "错" * 66),
+    ("错".encode() * 67 + b"tail", _NOT_JSON_SAID, "错" * 66),
     # 截断处那个字节本身解不了（不是被切开的字符）：照样换成替换符
-    (b"x" * 199 + b"\xff" + b"tail", "x" * 199 + "�"),
+    (b"x" * 199 + b"\xff" + b"tail", _NOT_UTF8, "x" * 199 + "\ufffd"),
     # 输出本身在一个字符中间结束（没有截断）：末尾的字节解不了，换成替换符
-    (b"ab\xe9\x94", "ab�"),
+    (b"ab\xe9\x94", _NOT_UTF8, "ab\ufffd"),
     # 括号里始终是一行：中间的换行与制表符写成看得见的转义
-    (b"Traceback (most recent call last):\n\tboom\n", "Traceback (most recent call last):\\n\\tboom"),
+    (b"Traceback (most recent call last):\n\tboom\n", _NOT_JSON_SAID, "Traceback (most recent call last):\\n\\tboom"),
     # 只去末尾的换行：开头的空白与末尾的空格原样保留
-    (b"  x \n", "  x "),
+    (b"  x \n", _NOT_JSON_SAID, "  x "),
     # 回车与终端控制序列不原样给出：原样给出会改写终端上已有的文字
-    (b"abc\rxyz\x1b[31mred\n", "abc\\rxyz\\x1b[31mred"),
+    (b"abc\rxyz\x1b[31mred\n", _NOT_JSON_SAID, "abc\\rxyz\\x1b[31mred"),
     # 开头的 U+FEFF 看不见：写成转义，读的人看得出这份输出为什么不是合法 JSON
-    (b"\xef\xbb\xbf{}\n", "\\ufeff{}"),
-    ("first\u2028second\u2029third\x85fourth".encode("utf-8"), "first\\u2028second\\u2029third\\x85fourth"),
+    (b"\xef\xbb\xbf{}\n", _NOT_JSON_SAID, "\\ufeff{}"),
+    ("first\u2028second\u2029third\x85fourth".encode("utf-8"), _NOT_JSON_SAID, "first\\u2028second\\u2029third\\x85fourth"),
 ], ids=["not-utf-8", "cut-inside-a-character", "undecodable-byte-at-the-cut", "ends-inside-a-character", "several-lines",
         "surrounding-spaces", "carriage-return-and-escape-sequence", "byte-order-mark", "unicode-line-separators"])
-def test_output_head_is_shown_as_decoded_text_in_corner_brackets(monkeypatch, novaact_env_cmd, fresh_caps_cache, out, shown):
-    """输出不是合法 JSON 时说明里附带的开头是解码之后的文字，前后用「」括起，不是解释器的字节串写法（这一句会到使用方终端）：截取前
-    200 个字节、截在字符边界上，按 UTF-8 解码，worker 输出里解不了的字节换成替换符；括号里始终是一行，换行、制表符、别的控制字符与
-    不显示的格式字符写成看得见的转义；两个非 job 入口相同，整句各是一行。"""
+def test_output_head_is_shown_as_decoded_text_in_corner_brackets(monkeypatch, novaact_env_cmd, fresh_caps_cache, out, said, shown):
+    """输出读不成时说明里附带的开头是解码之后的文字，前后用「」括起，不是解释器的字节串写法（这一句会到使用方终端）：截取前 200 个字节、
+    截在字符边界上，按 UTF-8 解码，worker 输出里解不了的字节换成替换符；括号里始终是一行，换行、制表符、别的控制字符与不显示的格式字符
+    写成看得见的转义。输出不是 UTF-8 时说的是这一点、不说成非 JSON，是 UTF-8 而文法不对时说非 JSON；两种都归取不到。两个非 job 入口
+    相同，异常的确切类型与整句都比对。"""
     import subprocess
 
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(out))
-    with pytest.raises(compose.WorkerUnavailableError) as ei:
-        compose.query_capabilities("novaact", cli_version=_CLI)
-    assert str(ei.value) == f"引擎 novaact 的 能力自述输出非 JSON：「{shown}」" and "b'" not in str(ei.value)
-    with pytest.raises(compose.WorkerUnavailableError) as ei:
-        compose.match_deterministic("novaact", [{"keyword": None, "text": "x"}], cli_version=_CLI)
-    assert str(ei.value) == f"引擎 novaact 的 确定性 step 查询输出非 JSON：「{shown}」"
-    assert "b'" not in str(ei.value) and len(str(ei.value).splitlines()) == 1
+    assert (outcome(compose.query_capabilities, "novaact", cli_version=_CLI),
+            outcome(compose.match_deterministic, "novaact", [{"keyword": None, "text": "x"}], cli_version=_CLI)) == (
+        Raised(compose.WorkerUnavailableError, f"引擎 novaact 的 能力自述{said}：「{shown}」"),
+        Raised(compose.WorkerUnavailableError, f"引擎 novaact 的 确定性 step 查询{said}：「{shown}」"))
 
 
 @pytest.mark.parametrize("answer, items, message", [

@@ -957,6 +957,44 @@ def test_self_description_whose_step_entry_is_malformed_is_out_of_contract(state
     assert [engine for engine, _ in compose._CAPABILITIES_CACHE] == ["midscene"]
 
 
+# 使用方 steps 目录里一个文件的唯一一条确定性 step 类型不对的四种写法（description 是数字、example 是列表、pattern 是编译好的正则或数字），
+# 与本仓库的 Nova worker 加载这个文件时报出的那一句（ValueError 之后的部分）。照现文手写，不取自 worker 一侧的用例
+_BADLY_TYPED_REGISTRATIONS = {
+    "numeric_description": ('@deterministic(r"^数字说明$", description=5, example="When 数字说明")',
+                            "deterministic('^数字说明$') 的 description 不是字符串：description 与 example 都要写成字符串"),
+    "list_example": ('@deterministic(r"^列表示例$", description="d", example=["When 列表示例"])',
+                     "deterministic('^列表示例$') 的 example 不是字符串：description 与 example 都要写成字符串"),
+    "compiled_pattern": ('@deterministic(re.compile(r"^编译好的$"), description="d", example="When 编译好的")',
+                         "deterministic(re.compile('^编译好的$')) 的 pattern 不是字符串：模式要写成字符串形式的正则表达式，不传正则对象"),
+    "numeric_pattern": ('@deterministic(5, description="d", example="When 5")',
+                        "deterministic(5) 的 pattern 不是字符串：模式要写成字符串形式的正则表达式，不传正则对象"),
+}
+
+
+@pytest.mark.parametrize("entry", ["plan", "list-deterministic"])
+@pytest.mark.parametrize("registration", list(_BADLY_TYPED_REGISTRATIONS))
+def test_step_file_with_a_badly_typed_registration_stops_the_entry_at_loading_the_steps_directory(registration, entry, tmp_path,
+                                                                                                  monkeypatch, capsys, worker_env):
+    """使用方 steps 目录里一条确定性 step 的 description 写成了数字、example 写成了列表、pattern 写成了编译好的正则或数字（ADR 0036「边界与
+    互链」节的注册契约一条）：本仓库的 Nova worker 在加载 steps 目录时就拒绝这条注册、以 2 退出，说明点名文件、这条模式（pattern 本身类型
+    不对时是它的写法）与不合的那一项，plan 与 list-deterministic 都以退出码 2 结束、标准输出为空，标准错误是各自的前缀接转述 worker 那一句
+    的消息，下一行是两种常见成因：拒绝出在加载 steps 目录这一步，不在读能力自述时按条目不合约定拒掉整个引擎，编译好的正则也不让能力自述
+    以回溯结束。
+    GHERKAI_WORKER_NOVAACT_CMD 直接指向本仓库的 Nova worker 入口（python -m gherkai_worker_novaact），steps 目录在 tmp_path 里。"""
+    line, sentence = _BADLY_TYPED_REGISTRATIONS[registration]
+    steps = tmp_path / "steps"
+    steps.mkdir()
+    (steps / "bad.py").write_text(
+        f"import re\nfrom gherkai_worker_novaact.deterministic import deterministic\n{line}\ndef h(ctx):\n    pass\n", encoding="utf-8")
+    monkeypatch.setenv("GHERKAI_WORKER_NOVAACT_CMD", f"{shlex.quote(sys.executable)} -m gherkai_worker_novaact")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "n.feature").write_text(_NAVIGATION_FEATURE, encoding="utf-8")
+    failure = (f"引擎 novaact 的 能力自述失败（退出码 2）：worker: steps 文件加载失败：{tmp_path.resolve() / 'steps' / 'bad.py'}：ValueError: "
+               f"{sentence}")
+    prefix = {"plan": "引擎 novaact 的 worker 自述失败，plan 拒绝出结果：", "list-deterministic": "list-deterministic 失败："}[entry]
+    assert cli_exit(capsys, [*_STOPPING_ENTRIES[entry], "--steps-dir", str(steps)]) == Exit(2, "", f"{prefix}{failure}\n{_CAUSES_LINE}\n")
+
+
 @pytest.mark.parametrize("state, said", [
     ("match_long_integer", "有位数超出可读范围的整数：「[" + "1" * 199 + "」"),
     ("match_overflowing_number", "有超出双精度浮点数范围的数字：「[1e400]」"),
@@ -1011,18 +1049,58 @@ def test_match_answer_that_is_not_standard_json_degrades_plan(literal, tmp_path,
     ("first\u2028second\u2029third\x85fourth".encode(), "first\\u2028second\\u2029third\\x85fourth"),
     ("错".encode() * 67 + b"tail", "错" * 66),
     (b"x" * 200 + b"tail", "x" * 200),
-    (b"\xff\xfe not utf-8\n", "\ufffd\ufffd not utf-8"),
-], ids=["several-lines", "unicode-line-separators", "cut-inside-a-character", "cut-after-200-bytes", "not-utf-8"])
+], ids=["several-lines", "unicode-line-separators", "cut-inside-a-character", "cut-after-200-bytes"])
 def test_listing_quotes_the_head_of_a_self_description_that_is_not_json_as_one_line_of_text(output, head, tmp_path, monkeypatch, capsys,
                                                                                             worker_env):
-    """替身 worker 的 --capabilities 输出不是合法 JSON（ADR 0036「5.」末段）：list-deterministic 以退出码 2 结束、标准输出为空，标准错误
-    恰是一行，附带的输出开头是解码之后的文字、前后用「」括起：中间的换行与制表符、Unicode 的行分隔符与段落分隔符、别的控制字符写成
-    看得见的转义；截取前 200 个字节（200 个 x 之后接 tail 时恰是 200 个 x）、截在字符边界上（67 个三字节的汉字共 201 个字节，第 67 个
-    整个不显示）；不是 UTF-8 的字节换成替换符，不是解释器的字节串写法；末尾的换行不进括号。"""
+    """替身 worker 的 --capabilities 输出是 UTF-8 文本而不是合法 JSON（ADR 0036「5.」末段）：list-deterministic 以退出码 2 结束、标准输出
+    为空，标准错误恰是一行，附带的输出开头是解码之后的文字、前后用「」括起：中间的换行与制表符、Unicode 的行分隔符与段落分隔符、别的
+    控制字符写成看得见的转义；截取前 200 个字节（200 个 x 之后接 tail 时恰是 200 个 x）、截在字符边界上（67 个三字节的汉字共 201 个字节，
+    第 67 个整个不显示）；末尾的换行不进括号。输出不是 UTF-8 的情形见 test_worker_output_that_is_not_utf8_is_said_to_be_not_utf8_text。"""
     asked = _relaying_worker(tmp_path, monkeypatch, capabilities=(output, b"", 0))
     got = cli_exit(capsys, ["list-deterministic", "--engine", "novaact"])
     assert (got, asked()) == (Exit(2, "", f"list-deterministic 失败：引擎 novaact 的 能力自述输出非 JSON：「{head}」\n"),
                               [["--capabilities"]])
+
+
+# 替身 worker 写出的一段不是 UTF-8 的输出（0xff、0xfe 两个字节之后接「 not utf-8」与换行），与取不到的那一句里附带的开头：解不了的字节换成
+# 替换符，末尾的换行不进括号
+_NOT_UTF8_OUTPUT = b"\xff\xfe not utf-8\n"
+_CAPABILITIES_NOT_UTF8 = "引擎 novaact 的 能力自述输出不是 UTF-8 编码的文本：「\ufffd\ufffd not utf-8」"
+
+
+@pytest.mark.parametrize("answering, entry", [
+    ("capabilities", "run"), ("capabilities", "plan"), ("capabilities", "list-engines --json"), ("capabilities", "list-deterministic"),
+    ("match-steps", "plan"),
+], ids=["capabilities-run", "capabilities-plan", "capabilities-list_engines_json", "capabilities-list_deterministic", "match_steps-plan"])
+def test_worker_output_that_is_not_utf8_is_said_to_be_not_utf8_text(answering, entry, tmp_path, monkeypatch, capsys, worker_env):
+    """替身 worker 的一个入口以 0 退出、标准输出是一段不是 UTF-8 的字节，另一个入口由本仓库的 Nova worker 回答（ADR 0037 决策 7「标准 JSON」
+    条：说明照实写是哪一种）：说明说输出不是 UTF-8 编码的文本、附带解码之后的开头，不说成非 JSON，不带解码器的原话；仍归取不到。
+    --capabilities 这样回答时：run 与 list-deterministic 以退出码 2 结束、标准输出为空，标准错误是各自的前缀接这一句（run 之前是 plan 的
+    进度行）；plan 只降级按 scope 目标核对这一步，以退出码 0 结束、那一步仍带「← 确定性」标注，标准错误恰是一句降级警告；list-engines
+    --json 以 0 结束，把 novaact 记为不可用、原因是这一句（midscene 没有定位到）。--match-steps 这样回答时 plan 以 0 结束、那一步没有
+    标注，标准错误恰是匹配查询取不到的那一句降级警告。替身收到的调用序列整份比对。"""
+    answer = (_NOT_UTF8_OUTPUT, b"", 0)
+    asked = _relaying_worker(tmp_path, monkeypatch, **{answering.replace("-", "_"): answer})
+    script = str(tmp_path / "relaying-worker" / "worker.py")
+    argv = ["list-engines", "--json"] if entry == "list-engines --json" else _STOPPING_ENTRIES[entry]
+    got = cli_exit(capsys, argv)
+    caps_then_match = [["--capabilities"], ["--match-steps"]]
+    expected = {
+        ("capabilities", "run"): (2, [], f"{_RUN_PROGRESS}引擎 novaact 的 worker 自述失败，拒绝运行：{_CAPABILITIES_NOT_UTF8}\n",
+                                  [["--capabilities"]]),
+        ("capabilities", "plan"): (0, _plan_tree(_NAVIGATION_HIT), f"{_TARGET_CHECK_DEGRADED}{_CAPABILITIES_NOT_UTF8}\n", caps_then_match),
+        ("capabilities", "list-engines --json"): (0, [
+            {"engine": "midscene", "available": False, "cmd": None, "cwd": None, "source": None, "hint": _NOT_FOUND_HINTS["midscene"],
+             "reason": None},
+            {"engine": "novaact", "available": False, "cmd": [sys.executable, script], "cwd": None, "source": "env GHERKAI_WORKER_NOVAACT_CMD",
+             "hint": None, "reason": _CAPABILITIES_NOT_UTF8}], "", [["--capabilities"]]),
+        ("capabilities", "list-deterministic"): (2, [], f"list-deterministic 失败：{_CAPABILITIES_NOT_UTF8}\n", [["--capabilities"]]),
+        ("match-steps", "plan"): (0, _plan_tree(_NAVIGATION_STEP),
+                                  f"{_MATCH_DEGRADED}引擎 novaact 的 确定性 step 查询输出不是 UTF-8 编码的文本：「\ufffd\ufffd not utf-8」\n",
+                                  caps_then_match),
+    }[(answering, entry)]
+    out = json.loads(got.out) if entry == "list-engines --json" else parse_output(got.out)
+    assert (got.code, out, got.err, asked()) == expected
 
 
 def test_plan_quotes_the_head_of_a_match_answer_that_is_not_json_as_one_line_of_text(tmp_path, monkeypatch, capsys, worker_env):

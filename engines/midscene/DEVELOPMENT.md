@@ -102,7 +102,7 @@ GHERKAI_WORKER_MIDSCENE_CMD="node $(pwd)/src/bin.mts"     # 需 Node ≥ 22.18�
 
 约定解析（`--steps-dir` > env > 项目配置文件的 `steps-dir` > `./steps`）在组合根，worker 只认 env `GHERKAI_STEPS_DIR`，不重解析（ADR 0037 决策 4、[ADR 0053](../../docs/adr/0053-project-config-file.md) 决策 2；[ADR 0016](../../docs/adr/0016-execution-architecture-core-lib-run-model.md) 分层）。`src/worker/user-steps.mts` 排序递归遍历 `.mts` / `.mjs`（排除 `_*` 与 `*.test.*`；`_` 的判定作用于路径任一段，`_*` 目录整棵跳过，与 Nova 侧同规则）逐个 `await import`，三条 fail-loud：
 
-- import 失败 → 立即抛出，带文件名与原异常；
+- import 失败 → 立即抛出，带文件名与原异常。注册入口（`worker/deterministic.mts` 的 `register`）的校验在 step 文件顶层执行，失败同样落在这一条：description 与 example 必填（省略、`null` 或空串算缺；别的不是字符串的值说类型不对，不按真假值区分，两种语言里哪些值为假不同）；pattern、description、example 都须是字符串，说明点名这条模式与不合的那一项，与 Nova 侧逐字相同（[ADR 0036](../../docs/adr/0036-deterministic-capability-discovery.md)「边界与互链」节）；句柄形态的校验见 [ADR 0050](../../docs/adr/0050-deterministic-step-handles-and-testing.md) 决策 1。签名上 pattern 已是 `string`，但使用方的 step 文件（`.mts` 与 `.mjs`）由 tsx 加载、不经类型检查，所以类型在运行时核：正则对象与数字的模式能通过 `new RegExp`，不是字符串的 description、example 会原样进能力自述，命令行工具核对条目时拒掉整个引擎，说明里没有文件与模式；
 - **零注册检查**：某文件加载后注册表条数未增加 → 抛出（双实例守卫；症状与两道防线的全景见 [`docs/internals/deterministic-step-lifecycle.md`](../../docs/internals/deterministic-step-lifecycle.md)）。实现约束：`index.mts` 与 worker 自身 import 的必须是同一个 `worker/deterministic.mjs` URL，靠 bin 注册的 resolve hook 保证（见 `resolve-hook.mts` 头注释）。
 - **目录本身**：env 已设但目录不存在 / 不是目录 → 在进入遍历之前抛出。组合根只在目录存在时才注入，因此执行到这里说明提交后目录被移走或路径写错：显式指定的目录不存在属于配置错误，而非「未定制」（Nova 侧同处理）。
 

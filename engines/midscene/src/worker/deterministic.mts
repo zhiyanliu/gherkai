@@ -34,6 +34,7 @@
 //   - 不投票（确定性即无抖动，与 AI 断言的 votes 区分）。
 //   - meta.keywords 可声明这条 step 接受的 Gherkin 关键字（ADR 0050 决策 1）：缺省 Given / When / Then 全部；
 //     step 文本命中模式但关键字不在集合内时 step 记 error、不转 AI、不顺延到别的模式。
+import { inspect } from "node:util";
 import type { Page } from "playwright";
 import type { Browser } from "webdriverio";
 import { WORKER_PROTOCOL_VERSION } from "../lib/job-source.mjs";
@@ -252,7 +253,7 @@ function normalizeHandlers(pattern: string, handlers: DeterministicHandler | Det
 
 /** 注册：把句柄集合按正则 pattern 登记进注册表。pattern 用具名组 (?<name>...) 提取参数。
  * handlers 传单个函数等价于只有 playwright（ADR 0050 决策 1）。
- * meta 必填（ADR 0036：注册契约含供 feature 作者阅读的元数据——description/example 缺失即 fail-loud）。 */
+ * meta 必填（ADR 0036：注册契约含供 feature 作者阅读的元数据——description/example 缺失即 fail-loud，怎样算缺见 isAbsent）。 */
 export function deterministic(pattern: string, handlers: DeterministicHandler | DeterministicHandlers, meta: DeterministicMeta): void {
   register(pattern, handlers, meta, null);
 }
@@ -267,12 +268,42 @@ export function registerBuiltin(builtin: BuiltinKind, pattern: string, handlers:
   register(pattern, handlers, meta, builtin);
 }
 
+/** 注册入口核类型时各项要的写法，与 Nova 侧 deterministic.py 的 _STRING_RULES 逐字相同。 */
+const STRING_RULES = {
+  pattern: "模式要写成字符串形式的正则表达式，不传正则对象",
+  description: "description 与 example 都要写成字符串",
+  example: "description 与 example 都要写成字符串",
+} as const;
+
+/** 注册入口的类型核对（ADR 0036「边界与互链」节的注册契约一条）：value 不是字符串即抛，与缺元数据那一句同一条加载失败的出口
+ *  （ADR 0037 决策 4）。签名上已是 string，但使用方的 step 文件（.mts 与 .mjs）由 tsx 加载、不经类型检查，所以在运行时核：正则对象与
+ *  数字的模式能通过 new RegExp，不是字符串的 description 与 example 会原样进能力自述，命令行工具核对条目时按不合约定拒掉整个引擎、说不出
+ *  是哪个文件的哪一条。说明以 deterministic(<模式的写法>) 开头：模式是字符串时与别的注册期报错一样写成 JSON 字符串，不是字符串时写成
+ *  使用方传入的那个值的字面写法（如 /^x$/、5、[ '^a$', '^b$' ]）。字面写法用 inspect：它对任何值都不抛（String() 遇到无原型对象会抛），
+ *  数组与对象写出各项而不是 a,b 或 [object Object]；两个选项让它始终写在一行之内，与 Python 的 repr 一样，标准错误上这一句不折行。 */
+function requireString(pattern: unknown, field: keyof typeof STRING_RULES, value: unknown): void {
+  if (typeof value === "string") return;
+  const shown = typeof pattern === "string" ? JSON.stringify(pattern) : inspect(pattern, { breakLength: Infinity, compact: true });
+  throw new Error(`deterministic(${shown}) 的 ${field} 不是字符串：${STRING_RULES[field]}`);
+}
+
+/** description 或 example 算缺：没有给出（undefined、null）或是空串；与 Nova 侧 deterministic.py 的 _absent 同一条规则。别的不是字符串
+ *  的值（0、false、空数组、NaN）不算缺，由 requireString 说类型不对。不按真假值判定：两种语言里哪些值为假不同（空数组与空对象在
+ *  JavaScript 里为真、在 Python 里为假，NaN 反之），按真假值判定会让同一种写错在两个引擎上报出不同的句子。 */
+function isAbsent(value: unknown): boolean {
+  return value === undefined || value === null || value === "";
+}
+
 function register(pattern: string, handlers: DeterministicHandler | DeterministicHandlers, meta: DeterministicMeta,
                   builtin: BuiltinKind | null): void {
-  if (!meta?.description || !meta?.example) {
+  // 次序：模式先核（后面每一句报错都引用它），再核缺元数据，最后核 description 与 example 的类型；与 Nova 侧相同
+  requireString(pattern, "pattern", pattern);
+  if (isAbsent(meta?.description) || isAbsent(meta?.example)) {
     throw new Error(`deterministic(${JSON.stringify(pattern)}) 注册缺 description/example：`
       + `两者必填——缺了这条 step 不会出现在能力清单里，feature 作者发现不了它`);
   }
+  requireString(pattern, "description", meta.description);
+  requireString(pattern, "example", meta.example);
   const keywords = normalizeKeywords(pattern, meta.keywords);
   const handles = normalizeHandlers(pattern, handlers);
   REGISTRY.push({ pattern: new RegExp(pattern), raw: pattern, meta, keywords, handles, builtin });

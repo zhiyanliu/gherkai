@@ -2957,6 +2957,21 @@ def test_plan_rejects_a_directory_as_feature(tmp_path, capsys):
     assert "读 feature 失败" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("argv", [["plan", "link/cut.feature"], ["run", "link/cut.feature", "--no-report"]], ids=["plan", "run"])
+def test_feature_that_is_not_utf8_is_named_with_the_first_byte_that_cannot_be_decoded(argv, tmp_path, monkeypatch, capsys):
+    """feature 文件里有一个被截断的汉字：「中」的 UTF-8 编码（e4 b8 ad）只留前两个字节、后面紧接 ASCII 的引号，不是 UTF-8；文件经指向它
+    所在目录的符号链接、以相对路径给出。plan 与 run 都以退出码 2 结束、标准输出为空，标准错误恰是一句：点名这个文件（解析之后的绝对路径：
+    符号链接解析到它指向的目录，不回显相对路径，也不只补成绝对路径）、说它不是 UTF-8 编码的文本、第一个无法解码的字节是第几个（从 1 数起：
+    无法解码的那一段有两个字节，取它的第一个字节，即第 36 个），不带解码器的原话。"""
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "cut.feature").write_bytes(b'Feature: f\n  Scenario: s\n    When "' + b"\xe4\xb8" + b'"\n')
+    (tmp_path / "link").symlink_to(real, target_is_directory=True)
+    monkeypatch.chdir(tmp_path)
+    assert cli_exit(capsys, argv) == Exit(
+        2, "", f"读 feature 失败：{tmp_path.resolve() / 'real' / 'cut.feature'} 不是 UTF-8 编码的文本，第 36 个字节无法按 UTF-8 解码\n")
+
+
 def test_same_feature_given_twice_is_deduped_not_rejected(tmp_path, capsys):
     """同一个 .feature 传两遍：CLI 按一次算 + 打一行提示，不再撞 core 窄腰的 uri 互异违约而以退出码 2 结束
     （收集去重是调用方的责任，ADR 0025）。"""

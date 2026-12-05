@@ -1447,10 +1447,14 @@ def _load_and_plan(args) -> "list | int":
                 continue
             seen_uris.add(src.uri)
             features.append(src)
-    except (OSError, UnicodeDecodeError) as e:
-        # 不止「文件不存在」：给了目录（IsADirectoryError）/ 无读权限 / 非 UTF-8 编码同属「没开始执行就被拒」
-        # 的输入问题，一律以退出码 2 结束（退出码分层见 ADR 0030 决定七「失败退出码分层」），
-        # 不让它们以 traceback 形态逃出。
+    except UnicodeDecodeError as e:
+        # 不是 UTF-8 编码：说明点名这个文件（解析之后的绝对路径，ADR 0041 决策六「输出里的本机路径」条）与第一个无法解码的字节的
+        # 位置（从 1 数起），不带解码器的原话；与项目配置文件不是 UTF-8 时的说法一致。退出码 2，与 OSError 那一支相同
+        _progress(f"读 feature 失败：{Path(f).resolve()} 不是 UTF-8 编码的文本，第 {e.start + 1} 个字节无法按 UTF-8 解码")
+        return 2
+    except OSError as e:
+        # 不止「文件不存在」：给了目录（IsADirectoryError）/ 无读权限同属「没开始执行就被拒」的输入问题，一律以退出码 2 结束
+        # （退出码分层见 ADR 0030 决定七「失败退出码分层」），不让它们以 traceback 形态逃出。
         _progress(f"读 feature 失败：{e}")
         return 2
     if dup_paths:

@@ -167,6 +167,31 @@ def _normalize_handlers(pattern: str, handlers) -> Handles:
     return Handles(playwright=playwright, webdriver=tuple(entries))
 
 
+# 注册入口核类型时各项要的写法，与 Midscene 侧 deterministic.mts 的 STRING_RULES 逐字相同
+_STRING_RULES: dict[str, str] = {
+    "pattern": "模式要写成字符串形式的正则表达式，不传正则对象",
+    "description": "description 与 example 都要写成字符串",
+    "example": "description 与 example 都要写成字符串",
+}
+
+
+def _require_string(pattern, field: str, value) -> None:
+    """注册入口的类型核对（ADR 0036「边界与互链」节的注册契约一条）：value 不是字符串即抛 ValueError，与缺元数据那一句同一种异常、
+    同一条加载失败的出口（ADR 0037 决策 4）。在这里拒绝，是因为别处接不住：编译好的正则对象能通过 `re.compile`，却让能力自述在序列化时
+    以回溯结束；数字的模式在 `re.compile` 处以解释器的报错结束；不是字符串的 description 与 example 会原样进能力自述，命令行工具核对
+    条目时按不合约定拒掉整个引擎、说不出是哪个文件的哪一条。说明以 `deterministic(<模式的写法>)` 开头，模式本身不是字符串时，写法是
+    使用方传入的那个值的 repr（如 `re.compile('^x$')`、`5`）。"""
+    if not isinstance(value, str):
+        raise ValueError(f"deterministic({pattern!r}) 的 {field} 不是字符串：{_STRING_RULES[field]}")
+
+
+def _absent(value) -> bool:
+    """description 或 example 算缺：没有给出（None）或是空串；与 Midscene 侧 deterministic.mts 的 isAbsent 同一条规则。别的不是字符串
+    的值（0、False、空列表、NaN）不算缺，由 `_require_string` 说类型不对。不按真假值判定：两种语言里哪些值为假不同（空列表与空对象在
+    Python 里为假、在 JavaScript 里为真，NaN 反之），按真假值判定会让同一种写错在两个引擎上报出不同的句子。"""
+    return value is None or (isinstance(value, str) and not value)
+
+
 def deterministic(pattern: str, handlers=None, *, description: str, example: str,
                   keywords: Iterable[str] | None = None):
     """注册一条确定性 step。两种写法：
@@ -184,12 +209,17 @@ def deterministic(pattern: str, handlers=None, *, description: str, example: str
                              "webdriver": [{"ui_kinds": ["web"], "requires": ["web_context"], "handler": url_matches_on_device}]},
                       description="…", example="…")
 
-    description/example 必填（ADR 0036：注册即暴露——缺元数据的能力不可被 feature 作者发现，fail-loud）。
+    description/example 必填（ADR 0036：注册即暴露——缺元数据的能力不可被 feature 作者发现，fail-loud），怎样算缺见 `_absent`。
+    pattern、description、example 都须是字符串（ADR 0036「边界与互链」节的注册契约一条），见 `_require_string`。
     keywords 可选（ADR 0050 决策 1）：这条 step 接受的 Gherkin 关键字子集，缺省全部。
     """
-    if not description or not example:
+    # 次序：模式先核（后面每一句报错都引用它），再核缺元数据，最后核 description 与 example 的类型；与 Midscene 侧相同
+    _require_string(pattern, "pattern", pattern)
+    if _absent(description) or _absent(example):
         raise ValueError(f"deterministic({pattern!r}) 注册缺 description/example："
                          f"两者必填——缺了这条 step 不会出现在能力清单里，feature 作者发现不了它")
+    _require_string(pattern, "description", description)
+    _require_string(pattern, "example", example)
     compiled = re.compile(pattern)
     kws = _normalize_keywords(pattern, keywords)
 

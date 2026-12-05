@@ -327,3 +327,59 @@ def test_registration_validation_failure_makes_loader_exit_nonzero_naming_file(t
     err = proc.stderr.decode("utf-8")
     assert "overlap.py" in err and "覆盖同一个" in err
     assert proc.stdout.decode("utf-8").strip() == ""
+
+
+# 使用方 step 文件里一条注册的写法，与 worker 加载这个文件时报出的那一句（ValueError 之后的部分）。类型不对的几种（ADR 0036「边界与
+# 互链」节的注册契约一条）：description 是数字（含 0 与 NaN）、example 是列表（含空列表）、pattern 是编译好的正则、数字或列表，以及
+# 模式与 description 都不对；缺 description 的对照：空串与 None。0 与空列表在 Python 里为假、NaN 在 JavaScript 里为假，这几格说的仍是
+# 类型那一句：缺只指没有给出或是空串。与 Midscene 侧 user-steps.test.mts 的同一组用例逐字相同，只差模式的写法（这里是 Python 的 repr）
+# 与没有给出的写法（这里是 None，那边是省略这个键或 null）
+_REGISTRATIONS = {
+    "numeric_description": ('@deterministic(r"^数字说明$", description=5, example="When 数字说明")',
+                            "deterministic('^数字说明$') 的 description 不是字符串：description 与 example 都要写成字符串"),
+    "zero_description": ('@deterministic(r"^零说明$", description=0, example="When 零说明")',
+                         "deterministic('^零说明$') 的 description 不是字符串：description 与 example 都要写成字符串"),
+    "nan_description": ('@deterministic(r"^非数说明$", description=float("nan"), example="When 非数说明")',
+                        "deterministic('^非数说明$') 的 description 不是字符串：description 与 example 都要写成字符串"),
+    "list_example": ('@deterministic(r"^列表示例$", description="d", example=["When 列表示例"])',
+                     "deterministic('^列表示例$') 的 example 不是字符串：description 与 example 都要写成字符串"),
+    "empty_list_example": ('@deterministic(r"^空列表示例$", description="d", example=[])',
+                           "deterministic('^空列表示例$') 的 example 不是字符串：description 与 example 都要写成字符串"),
+    "compiled_pattern": ('@deterministic(re.compile(r"^编译好的$"), description="d", example="When 编译好的")',
+                         "deterministic(re.compile('^编译好的$')) 的 pattern 不是字符串：模式要写成字符串形式的正则表达式，不传正则对象"),
+    "numeric_pattern": ('@deterministic(5, description="d", example="When 5")',
+                        "deterministic(5) 的 pattern 不是字符串：模式要写成字符串形式的正则表达式，不传正则对象"),
+    "list_pattern": ('@deterministic(["^a$", "^b$", "^c$", "^d$", "^e$", "^f$", "^g$", "^h$", "^i$", "^j$", "^k$", "^l$", "^m$", "^n$", '
+                     '"^o$", "^p$"], description="d", example="When a")',
+                     "deterministic(['^a$', '^b$', '^c$', '^d$', '^e$', '^f$', '^g$', '^h$', '^i$', '^j$', '^k$', '^l$', '^m$', '^n$', "
+                     "'^o$', '^p$']) 的 pattern 不是字符串：模式要写成字符串形式的正则表达式，不传正则对象"),
+    # 模式先核：模式不是字符串、description 又是空的时，说的是模式那一句（缺元数据那一句要引用模式）
+    "compiled_pattern_and_empty_description": ('@deterministic(re.compile(r"^编译好的$"), description="", example="When 编译好的")',
+                                               "deterministic(re.compile('^编译好的$')) 的 pattern 不是字符串：模式要写成字符串形式的"
+                                               "正则表达式，不传正则对象"),
+    "empty_description": ('@deterministic(r"^缺说明$", description="", example="When 缺说明")',
+                          "deterministic('^缺说明$') 注册缺 description/example：两者必填——缺了这条 step 不会出现在能力清单里，"
+                          "feature 作者发现不了它"),
+    # 缺先于类型核：None 不是字符串，说的仍是缺的那一句
+    "none_description": ('@deterministic(r"^无说明$", description=None, example="When 无说明")',
+                         "deterministic('^无说明$') 注册缺 description/example：两者必填——缺了这条 step 不会出现在能力清单里，"
+                         "feature 作者发现不了它"),
+}
+# worker 的三个入口：参数与标准输入（job 模式接 /dev/null；匹配查询给一份合形态的输入，见得到拒绝出在加载 steps 目录、不在读输入）
+_ENTRIES = {"capabilities": (["--capabilities"], None), "match_steps": (["--match-steps"], '[{"keyword": "Given", "text": "x"}]'),
+            "job": ([], None)}
+
+
+@pytest.mark.parametrize("entry", list(_ENTRIES))
+@pytest.mark.parametrize("registration", list(_REGISTRATIONS))
+def test_badly_typed_registration_stops_every_entry_at_loading_the_steps_directory(registration, entry, tmp_path):
+    """使用方 step 文件里一条注册的 description 是数字、example 是列表、pattern 是编译好的正则、数字或列表：worker 在加载 steps 目录时就
+    拒绝，与缺 description 的注册走同一条出口（ADR 0036「边界与互链」节；ADR 0037 决策 4）。能力自述、匹配查询与 job 模式三个入口都以
+    退出码 2 结束、标准输出为空，标准错误恰是一行：点名这个文件、这条模式（pattern 本身类型不对时是它的写法）、哪一项与要的类型，没有
+    回溯与解释器的报错；值为假而不是没有给出的（0、空列表）说类型不对，没有给出或是空串的说缺。"""
+    line, sentence = _REGISTRATIONS[registration]
+    (tmp_path / "bad.py").write_text(
+        f"import re\nfrom gherkai_worker_novaact.deterministic import deterministic\n{line}\ndef h(ctx):\n    pass\n", encoding="utf-8")
+    args, stdin = _ENTRIES[entry]
+    got = novaact_worker_exit(*args, stdin=stdin, env=worker_env(GHERKAI_STEPS_DIR=str(tmp_path)))
+    assert got == WorkerExit(2, "", f"worker: steps 文件加载失败：{tmp_path.resolve() / 'bad.py'}：ValueError: {sentence}\n")

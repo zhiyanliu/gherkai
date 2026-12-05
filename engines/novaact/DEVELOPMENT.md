@@ -104,7 +104,7 @@ GHERKAI_STEPS_DIR=$PWD/steps uv run gherkai-worker-novaact --capabilities   # de
 加载实现（`gherkai_worker_novaact/user_steps.py`）的两条不变量，各有实测依据：
 
 - **steps 根不进 `sys.path`**：否则使用方目录里的一个 `json.py` / `re.py` 即遮蔽标准库，且症状与原因相距极远。故按文件路径 `spec_from_file_location` 加载，模块名置于合成命名空间 `gherkai_user_steps.*` 下；合成包的 `__path__` 指向 steps 目录本身，使 step 文件间的**相对** import（`from . import _helpers`、`from ._pages import selectors`）可用；被排除在自动加载之外的 `_` 前缀文件 / 目录正是这类辅助模块。
-- **加载失败 fail-loud**：任一文件 import 失败或目录不存在 → 非 0 退出（`EX_STEPS_LOAD = 2`）并指名文件。绝不静默跳过：跳过等同于把确定性 step 替换为 AI catch-all，且 run 仍可能判为「通过」。
+- **加载失败 fail-loud**：任一文件 import 失败或目录不存在 → 非 0 退出（`EX_STEPS_LOAD = 2`）并指名文件。绝不静默跳过：跳过等同于把确定性 step 替换为 AI catch-all，且 run 仍可能判为「通过」。注册入口（`deterministic.py` 的 `deterministic()`）的校验在 step 文件顶层执行，失败同样落在这一条：description 与 example 必填（`None` 或空串算缺；别的不是字符串的值说类型不对，不按真假值区分，两种语言里哪些值为假不同）；pattern、description、example 都须是字符串，说明点名这条模式与不合的那一项，与 Midscene 侧逐字相同（[ADR 0036](../../docs/adr/0036-deterministic-capability-discovery.md)「边界与互链」节）；句柄形态的校验见 [ADR 0050](../../docs/adr/0050-deterministic-step-handles-and-testing.md) 决策 1。类型在注册入口核，是因为别处接不住：编译好的正则对象能通过 `re.compile`，要到能力自述序列化时才以回溯结束；不是字符串的 description、example 会原样进能力自述，命令行工具核对条目时拒掉整个引擎，说明里没有文件与模式。
 
 Nova 侧**不需要** midscene 那条「加载完某文件若零注册即报错」的校验：同进程 + 绝对包 import 恒命中同一 module 对象，不存在 midscene 的「模块双实例导致注册写入一张不会被读取的表」风险。
 

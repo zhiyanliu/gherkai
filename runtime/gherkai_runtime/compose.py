@@ -280,9 +280,9 @@ class WorkerAnswerError(RuntimeError):
 
 
 class WorkerUnavailableError(RuntimeError):
-    """非 job 入口**取不到结果**：worker 起不来（命令不可执行、工作目录不可用）、超时、stdout 按标准 JSON 读不成（不是合法 JSON，含
-    NaN、Infinity、-Infinity；有读成无穷的数字或超出可读范围的整数），以及定位不到 worker（子类 WorkerNotFoundError）。属环境问题：
-    `plan` 只对这一类降级（ADR 0036 决策 4），其余调用点以退出码 2 结束。"""
+    """非 job 入口**取不到结果**：worker 起不来（命令不可执行、工作目录不可用）、超时、stdout 读不成（不是 UTF-8 编码的文本；按标准
+    JSON 读不成：不是合法 JSON，含 NaN、Infinity、-Infinity；有读成无穷的数字或超出可读范围的整数），以及定位不到 worker（子类
+    WorkerNotFoundError）。属环境问题：`plan` 只对这一类降级（ADR 0036 决策 4），其余调用点以退出码 2 结束。"""
 
     def __init__(self, engine: str, message: str) -> None:
         self.engine = engine
@@ -603,10 +603,11 @@ def _ask_worker(engine: str, wc: WorkerCmd, flag: str, *, what: str, steps_dir: 
     - extra_env：该入口特有的注入（能力自述给 Nova 注 `NOVA_ACT_TIMEOUT_S`，见 `query_capabilities`）——
       叠在 scrub 后的继承 env 上，与 steps_dir 同一份 env。
     worker 非 0 退出 → WorkerSelfDescribeError（如 steps 加载失败，调用点以退出码 2 结束、不降级）；
-    起不来/超时/输出非 JSON → WorkerUnavailableError 带诊断（取不到，只有 `plan` 据此降级）。输出按 UTF-8 严格解码、按只供显示的内容的
-    标准 JSON 读法读（`wire.read_display_json`，ADR 0036「4.」「回答的读法」条）：NaN、Infinity、-Infinity 不收，与输出非 JSON 同一类；
-    按双精度读成无穷的数字与超出可读范围的整数字面量同样读不成、归取不到，说明照实写是哪一种，不说成非 JSON。字符串里不成对的代理项
-    照常读出：它是使用方 step 的模式可以带的，写到终端时由命令行工具的入口转义（ADR 0041 决策三「写不出的字符」条）。
+    起不来/超时/输出读不成 → WorkerUnavailableError 带诊断（取不到，只有 `plan` 据此降级）。输出先按 UTF-8 严格解码，再按只供显示的
+    内容的标准 JSON 读法读（`wire.read_display_json`，ADR 0036「4.」「回答的读法」条），读不成的几种都归取不到，说明照实写是哪一种
+    （ADR 0037 决策 7「标准 JSON」条）：不是 UTF-8 的说输出不是 UTF-8 编码的文本，不说成非 JSON；文法不对的与带 NaN、Infinity、
+    -Infinity 的说输出非 JSON（后者点名是哪一个字面量）；按双精度读成无穷的数字与超出可读范围的整数字面量各说各的。字符串里不成对的
+    代理项照常读出：它是使用方 step 的模式可以带的，写到终端时由命令行工具的入口转义（ADR 0041 决策三「写不出的字符」条）。
     """
     import subprocess
 
@@ -648,7 +649,13 @@ def _ask_worker(engine: str, wc: WorkerCmd, flag: str, *, what: str, steps_dir: 
         tail = proc.stderr.decode("utf-8", errors="replace").rstrip("\r\n")[-400:]
         raise WorkerSelfDescribeError(engine, proc.returncode, tail, what)
     try:
-        return read_display_json(proc.stdout.decode("utf-8"))
+        text = proc.stdout.decode("utf-8")
+    except UnicodeDecodeError as e:
+        # 解码与解析分开：不是 UTF-8 的输出谈不上是不是 JSON，照实说是编码不对；附带的开头里解不了的字节换成替换符（`_output_head`）
+        raise WorkerUnavailableError(
+            engine, f"引擎 {engine} 的 {what}输出不是 UTF-8 编码的文本：{_output_head(proc.stdout)}") from e
+    try:
+        return read_display_json(text)
     except NonStandardJsonConstant as e:
         # 说明点名是哪一个字面量：它多在不认识的键里、排在输出的末尾，截取的开头那一段看上去是合法的 JSON
         raise WorkerUnavailableError(
@@ -656,17 +663,18 @@ def _ask_worker(engine: str, wc: WorkerCmd, flag: str, *, what: str, steps_dir: 
     except UnreadableJsonValue as e:
         # 文本合 JSON 的文法，照实说是哪一种（「有超出双精度浮点数范围的数字」「有位数超出可读范围的整数」），不说成非 JSON
         raise WorkerUnavailableError(engine, f"引擎 {engine} 的 {what}输出里{e}：{_output_head(proc.stdout)}") from e
-    except ValueError as e:  # UnicodeDecodeError 也是 ValueError 子类，一并归入取不到
+    except ValueError as e:  # 文法不对：解码之后的文本不是合法的 JSON
         raise WorkerUnavailableError(engine, f"引擎 {engine} 的 {what}输出非 JSON：{_output_head(proc.stdout)}") from e
 
 
 def _output_head(stdout: bytes) -> str:
-    """输出不是合法 JSON 时说明里附带的 worker 输出开头：截取前 200 个字节、截在字符边界上，按 UTF-8 解码，前后用「」括起。这一句会到
-    使用方终端，不用解释器的字节串写法。worker 输出里解不了的字节换成替换符；截断处切开的那个字符整个不显示、不换成替换符，免得读来
-    像 worker 输出了不是 UTF-8 的字节（说明里截取原值的别处同样截在字符边界上，如 `data_versions._excerpt`）。末尾的换行不进括号，
-    与转述 worker 报错的尾部同一种处理（见 `_ask_worker` 非零退出那一支）。括号里的文字始终是一行：中间的换行、制表符、别的控制字符与
-    不显示的格式字符写成看得见的转义（`_visible`）。这段开头是放进一句说明里的旁证，折成几行会让按行读这一句的人只拿到半句；回车与
-    终端控制序列原样给出会改写终端上已有的文字；开头的 U+FEFF 这类零宽字符原样给出时括号里看上去是合法的 JSON，看不出成因。"""
+    """输出读不成时（不是 UTF-8、不是合法 JSON、有读不成的数）说明里附带的 worker 输出开头：截取前 200 个字节、截在字符边界上，按 UTF-8
+    解码，前后用「」括起。这一句会到使用方终端，不用解释器的字节串写法。worker 输出里解不了的字节换成替换符；截断处切开的那个字符整个
+    不显示、不换成替换符，免得读来像 worker 输出了不是 UTF-8 的字节（说明里截取原值的别处同样截在字符边界上，如
+    `data_versions._excerpt`）。末尾的换行不进括号，与转述 worker 报错的尾部同一种处理（见 `_ask_worker` 非零退出那一支）。括号里的
+    文字始终是一行：中间的换行、制表符、别的控制字符与不显示的格式字符写成看得见的转义（`_visible`）。这段开头是放进一句说明里的旁证，
+    折成几行会让按行读这一句的人只拿到半句；回车与终端控制序列原样给出会改写终端上已有的文字；开头的 U+FEFF 这类零宽字符原样给出时
+    括号里看上去是合法的 JSON，看不出成因。"""
     # 输出超过 200 个字节时截下的不是最后一段（final 为假）：末尾不完整的那个字符留在解码器里、不输出。输出本身到此为止时，末尾不完整
     # 的字节确实解不了，同样换成替换符
     head = codecs.getincrementaldecoder("utf-8")("replace").decode(stdout[:200], final=len(stdout) <= 200).rstrip("\r\n")

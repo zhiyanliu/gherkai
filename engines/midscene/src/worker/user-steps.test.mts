@@ -14,6 +14,7 @@ import * as path from "node:path";
 import { spawn } from "node:child_process";
 import { collectStepFiles, loadUserSteps } from "./user-steps.mjs";
 import { ADDRESS_PATTERN } from "./deterministic.steps.mjs";  // 内建导航条目的模式（真实运行层核对它仍在清单里）
+import { midsceneWorkerExit, workerEnv } from "../../testing/worker-exit.mjs";  // 真实入口的整份出口
 
 function tmpSteps(files: Record<string, string>): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-steps-test-"));
@@ -278,3 +279,58 @@ deterministic("重叠", { webdriver: [{ devices: ["android"], handler: () => {} 
   assert.match(err, /覆盖同一个/);
   assert.equal(out, "");
 });
+
+// 使用方 step 文件里一条注册的写法，与 worker 加载这个文件时报出的那一句。类型不对的几种（ADR 0036「边界与互链」节的注册契约一条）：
+// description 是数字（含 0 与 NaN）、example 是列表（含空列表）、pattern 是正则对象、数字或数组，以及模式与 description 都不对；缺
+// description 的对照：空串、省略这个键与 null。0 与空列表在 Python 里为假、NaN 在 JavaScript 里为假，这几格说的仍是类型那一句：缺只指
+// 没有给出或是空串。与 Nova 侧 test_user_steps.py 的同一组用例逐字相同，只差模式的写法（这里是 JSON 字符串或使用方传入的那个值的字面
+// 写法）与没有给出的写法（这里是省略这个键或 null，那边是 None）。数组的模式有 16 项、写成一行超过 80 个字符：字面写法仍在一行之内
+const REGISTRATIONS: Record<string, [string, string]> = {
+  numeric_description: ['deterministic("^数字说明$", () => {}, { description: 5, example: "When 数字说明" });',
+    'deterministic("^数字说明$") 的 description 不是字符串：description 与 example 都要写成字符串'],
+  zero_description: ['deterministic("^零说明$", () => {}, { description: 0, example: "When 零说明" });',
+    'deterministic("^零说明$") 的 description 不是字符串：description 与 example 都要写成字符串'],
+  nan_description: ['deterministic("^非数说明$", () => {}, { description: NaN, example: "When 非数说明" });',
+    'deterministic("^非数说明$") 的 description 不是字符串：description 与 example 都要写成字符串'],
+  list_example: ['deterministic("^列表示例$", () => {}, { description: "d", example: ["When 列表示例"] });',
+    'deterministic("^列表示例$") 的 example 不是字符串：description 与 example 都要写成字符串'],
+  empty_list_example: ['deterministic("^空列表示例$", () => {}, { description: "d", example: [] });',
+    'deterministic("^空列表示例$") 的 example 不是字符串：description 与 example 都要写成字符串'],
+  regexp_pattern: ['deterministic(/^编译好的$/, () => {}, { description: "d", example: "When 编译好的" });',
+    "deterministic(/^编译好的$/) 的 pattern 不是字符串：模式要写成字符串形式的正则表达式，不传正则对象"],
+  numeric_pattern: ['deterministic(5, () => {}, { description: "d", example: "When 5" });',
+    "deterministic(5) 的 pattern 不是字符串：模式要写成字符串形式的正则表达式，不传正则对象"],
+  list_pattern: ['deterministic(["^a$", "^b$", "^c$", "^d$", "^e$", "^f$", "^g$", "^h$", "^i$", "^j$", "^k$", "^l$", "^m$", "^n$", "^o$", '
+    + '"^p$"], () => {}, { description: "d", example: "When a" });',
+    "deterministic([ '^a$', '^b$', '^c$', '^d$', '^e$', '^f$', '^g$', '^h$', '^i$', '^j$', '^k$', '^l$', '^m$', '^n$', '^o$', '^p$' ]) "
+    + "的 pattern 不是字符串：模式要写成字符串形式的正则表达式，不传正则对象"],
+  // 模式先核：模式不是字符串、description 又是空的时，说的是模式那一句（缺元数据那一句要引用模式）
+  regexp_pattern_and_empty_description: ['deterministic(/^编译好的$/, () => {}, { description: "", example: "When 编译好的" });',
+    "deterministic(/^编译好的$/) 的 pattern 不是字符串：模式要写成字符串形式的正则表达式，不传正则对象"],
+  empty_description: ['deterministic("^缺说明$", () => {}, { description: "", example: "When 缺说明" });',
+    'deterministic("^缺说明$") 注册缺 description/example：两者必填——缺了这条 step 不会出现在能力清单里，feature 作者发现不了它'],
+  // 缺先于类型核：省略的键与 null 都不是字符串，说的仍是缺的那一句
+  omitted_description: ['deterministic("^无说明$", () => {}, { example: "When 无说明" });',
+    'deterministic("^无说明$") 注册缺 description/example：两者必填——缺了这条 step 不会出现在能力清单里，feature 作者发现不了它'],
+  null_description: ['deterministic("^空值说明$", () => {}, { description: null, example: "When 空值说明" });',
+    'deterministic("^空值说明$") 注册缺 description/example：两者必填——缺了这条 step 不会出现在能力清单里，feature 作者发现不了它'],
+};
+// worker 的三个入口：参数与标准输入（job 模式接 /dev/null；匹配查询给一份合形态的输入，见得到拒绝出在加载 steps 目录、不在读输入）
+const ENTRIES: Record<string, [string[], string | null]> = {
+  capabilities: [["--capabilities"], null],
+  match_steps: [["--match-steps"], '[{"keyword":"Given","text":"x"}]'],
+  job: [[], null],
+};
+
+for (const [registration, [line, sentence]] of Object.entries(REGISTRATIONS)) {
+  for (const [entry, [args, stdin]] of Object.entries(ENTRIES)) {
+    test(`实际运行: 注册写法 ${registration} 的 steps 文件 → ${entry} 入口在加载 steps 目录时就以 1 结束，标准错误恰是点名文件与模式的一行`, async () => {
+      // description 是数字、example 是列表、pattern 是正则对象、数字或数组（使用方的 step 文件加载时不经类型检查）：worker 在加载 steps
+      // 目录时就拒绝，与缺 description 的注册走同一条出口（ADR 0036「边界与互链」节；ADR 0037 决策 4），标准输出为空、没有能力自述。
+      const root = tmpSteps({ "bad.mjs": `import { deterministic } from "@gherkai/worker-midscene";\n${line}\n` });
+      assert.deepStrictEqual(
+        await midsceneWorkerExit(args, { stdin, env: workerEnv({ GHERKAI_STEPS_DIR: root }), cwd: os.tmpdir() }),
+        { code: 1, signal: null, stdout: "", stderr: `worker fatal: Error: steps 文件加载失败 ${path.join(root, "bad.mjs")}：${sentence}\n` });
+    });
+  }
+}
