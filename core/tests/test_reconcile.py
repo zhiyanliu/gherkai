@@ -21,9 +21,11 @@ from __future__ import annotations
 
 import errno
 import logging
+import sys
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -33,11 +35,15 @@ from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.errors import NamedDetailMissing
 from gherkai_core.model import Job, JobResult, JobState, RunMeta, RunState, Scenario, Status, Step
 from gherkai_core.project import DEADLINE_TIMEOUT_MESSAGE
-from gherkai_core.reconcile import TickOutcome, generate_report_from_record, tick, write_report_from_record
+from gherkai_core.reconcile import TickOutcome, TickResult, generate_report_from_record, tick, write_report_from_record
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
-from gherkai_core.serialize import UNREADABLE_RECORD_ERRORS, CommonPartUnreadable, instant_to_iso
+from gherkai_core.serialize import CommonPartUnreadable, instant_to_iso
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.fake_engine import FAR_DEADLINE
+
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import AwsRequest, FileOpen, Raised, aws_requests, opened_files, outcome  # noqa: E402
 
 T0 = datetime(2030, 1, 1, tzinfo=timezone.utc)  # 假墙钟的零点（远早于 FAR_DEADLINE）
 
@@ -1506,26 +1512,10 @@ def _damage_the_rest_of_an_ended_run(inner) -> object:
     return lambda: inner._table.get_item(Key=key, ConsistentRead=True)["Item"]
 
 
-def test_a_round_on_a_run_ended_with_a_damaged_rest_ends_without_reading_events_or_writing(any_store, tmp_path):
-    """每一轮的第一次读按 run 级状态判断是否已结束：已是终态而其余部分解析不了的记录读作已结束，返回 ENDED，不读事件、不发任何写，记录
-    原样不动；不当作读不出的记录抛出。两个 RunStore 一样。"""
-    meta, log, store = _setup(tmp_path, "a", "b", store=any_store)
-    raw = _damage_the_rest_of_an_ended_run(store.inner)
-    before = raw()
-    event_reads: list[None] = []
-    real_records = log.records
-    log.records = lambda: event_reads.append(None) or real_records()
-
-    done = tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(0, 1),
-                result_store=_RecordingResultStore())
-
-    assert done.outcome is TickOutcome.ENDED and done.truncated_running == ()
-    assert event_reads == [] and store.writes == [] and raw() == before
-
-
 def test_an_expiry_end_write_that_finds_a_run_ended_with_a_damaged_rest_returns_ended(any_store, tmp_path):
     """到期的结束写之前（这一轮读运行态之后）别处结束了这个 run、记录随后被改坏：结束写按已结束写不成、不改记录，重读按 run 级状态读出
-    已结束，返回 ENDED，不当作读不出的记录抛出。交错用钩子固定在结束写之前。两个 RunStore 一样。"""
+    已结束，tick 返回 ENDED、不带事件流截断的 job，不当作读不出的记录抛出；记录原样不动。交错用钩子固定在结束写之前。两个 RunStore
+    一样。"""
     meta, log, store = _setup(tmp_path, "a", deadline_at=_NEAR, store=any_store)
     damaged: list = []
 
@@ -1535,13 +1525,11 @@ def test_an_expiry_end_write_that_finds_a_run_ended_with_a_damaged_rest_returns_
 
     store.before["end_run"] = damage
 
-    done = tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(41),
-                result_store=_RecordingResultStore())
+    got = outcome(tick, "run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(41),
+                  result_store=_RecordingResultStore())
 
-    assert done.outcome is TickOutcome.ENDED
-    assert store.writes == ["project_state", "end_run"]
     [(raw, before)] = damaged
-    assert raw() == before
+    assert (got, store.writes, raw()) == (TickResult(TickOutcome.ENDED, ()), ["project_state", "end_run"], before)
 
 
 def _damage_the_jobs_of_an_unfinished_run(inner) -> None:
@@ -1568,44 +1556,64 @@ def _set_the_claim_count_of_an_unfinished_run(inner) -> None:
                              ExpressionAttributeValues={":v": "many"})
 
 
-@pytest.mark.parametrize("damage, raised_type, named", [
-    (_damage_the_jobs_of_an_unfinished_run, CommonPartUnreadable, ("job 清单", "形态不对")),
-    (_set_the_claim_count_of_an_unfinished_run, ValueError, ("claim_count", "须为整数")),
+@pytest.mark.parametrize("damage, raised", [
+    (_damage_the_jobs_of_an_unfinished_run, Raised(CommonPartUnreadable, "job 清单缺失或形态不对")),
+    (_set_the_claim_count_of_an_unfinished_run, Raised(ValueError, "运行态的 claim_count 须为整数")),
 ], ids=["common-part-unreadable", "rest-unreadable"])
 def test_an_expiry_end_write_refused_then_an_unfinished_run_that_cannot_be_read_raises_the_parse_error(any_store, tmp_path, damage,
-                                                                                                     raised_type, named):
+                                                                                                     raised):
     """到期的结束写没有写成（写下时有执行中的 job：读取之后有了新的认领），随后的重读读到 run 未结束而运行态读不出（公共部分读不出，或
-    公共部分读得出、其余部分按本格式解析不了）：抛解析的原异常，类型确切、说明说到读不出的那一项与规则；不按继续推进返回、也不按已结束
-    返回。交错用钩子固定：结束写之前另一方认领 a，结束写之后记录被改坏。两个 RunStore 一样。"""
+    公共部分读得出、其余部分按本格式解析不了）：抛解析的原异常，类型确切、整句是读端的说明；不按继续推进返回、也不按已结束返回。交错用
+    钩子固定：结束写之前另一方认领 a，结束写之后记录被改坏。两个 RunStore 一样。"""
     meta, log, store = _setup(tmp_path, "a", deadline_at=_NEAR, store=any_store)
     store.before["end_run"] = lambda: store.inner.try_claim_job("run-1", "a", claimed_at=_iso(40))
     store.after["end_run"] = lambda: damage(store.inner)
 
-    with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
-        tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(41),
-             result_store=_RecordingResultStore())
-    assert type(raised.value) is raised_type
-    for part in named:
-        assert part in str(raised.value), (part, raised.value)
-    assert store.writes == ["project_state", "end_run"]
+    got = outcome(tick, "run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(41),
+                  result_store=_RecordingResultStore())
+
+    assert (got, store.writes) == (raised, ["project_state", "end_run"])
 
 
-@pytest.mark.parametrize("damage", [_damage_the_jobs_of_an_unfinished_run, _set_the_claim_count_of_an_unfinished_run],
-                         ids=["common-part-unreadable", "rest-unreadable"])
-def test_a_round_on_an_unfinished_run_that_cannot_be_read_raises_the_parse_error(any_store, tmp_path, damage):
-    """每一轮的第一次读读到 run 未结束而运行态读不出（公共部分读不出，或公共部分读得出而其余部分解析不了）：抛解析的原异常，与
-    `load_run_state` 对同一条记录抛出的类型与说明相同；不按继续推进返回，不读事件、不发任何写。两个 RunStore 一样。"""
+def _raw_state(inner):
+    """run-1 的运行态记录原样：本机是文件的字节，云端是 STATE 条目。"""
+    if isinstance(inner, LocalRunStore):
+        return (inner._root / "run-1" / "run_state.json").read_bytes()
+    return inner._table.get_item(Key={"run_id": "run-1", "item_type": "STATE"}, ConsistentRead=True)["Item"]
+
+
+# 每一轮第一次读运行态时三种记录各自的出口（tick 的返回值或异常）：run 级状态已是终态而其余部分解析不了，读作已结束；run 未结束而运行态
+# 读不出的两种（公共部分读不出，或公共部分读得出、其余部分按本格式解析不了），抛解析的原异常
+_FIRST_READ = {
+    "ended-rest-damaged": (_damage_the_rest_of_an_ended_run, TickResult(TickOutcome.ENDED, ())),
+    "common-part-unreadable": (_damage_the_jobs_of_an_unfinished_run, Raised(CommonPartUnreadable, "job 清单缺失或形态不对")),
+    "rest-unreadable": (_set_the_claim_count_of_an_unfinished_run, Raised(ValueError, "运行态的 claim_count 须为整数")),
+}
+# 这一次读在最低一层留下的痕迹，两个 RunStore 各一份：本机打开一次运行态文件、只读；云端对 STATE 条目发一次强一致 GetItem。事件库
+# 是同一个目录下的 SQLite 文件，它被连接即会在打开文件的那一份里出现
+_FIRST_READ_OPENS = {"local": [FileOpen("run-1/run_state.json", "r")], "ddb": []}
+_FIRST_READ_REQUESTS = {"local": [], "ddb": [AwsRequest("dynamodb", "GetItem", {
+    "TableName": "gherkai-runs", "Key": {"run_id": "run-1", "item_type": "STATE"}, "ConsistentRead": True})]}
+
+
+@pytest.mark.parametrize("record", list(_FIRST_READ))
+def test_the_first_read_of_a_round_judges_the_run_by_its_run_status_and_reads_no_event_or_writes(any_store, tmp_path, monkeypatch,
+                                                                                                  record):
+    """每一轮的第一次读按 run 级状态判断是否已结束：已是终态而其余部分解析不了的记录读作已结束，返回 ENDED，不当作读不出的记录抛出；run
+    未结束而运行态读不出的，抛解析的原异常（确切类型与整句），不按继续推进返回。三种都不读事件、不发任何写：运行状态存储只收到那一次读，
+    事件库一次也没有连接，判定存储没有存也没有读，启动器没有启动任何 job；记录原样不动。两个 RunStore 一样。"""
     meta, log, store = _setup(tmp_path, "a", "b", store=any_store)
+    damage, expected = _FIRST_READ[record]
     damage(store.inner)
-    with pytest.raises(UNREADABLE_RECORD_ERRORS) as loaded:
-        store.inner.load_run_state("run-1")
-    event_reads: list[None] = []
-    real_records = log.records
-    log.records = lambda: event_reads.append(None) or real_records()
+    before = _raw_state(store.inner)
+    launcher, rs = FakeLauncher(), _RecordingResultStore()
+    kind = "local" if isinstance(store.inner, LocalRunStore) else "ddb"
+    requests = aws_requests(monkeypatch)
 
-    with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
-        tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(0, 1),
-             result_store=_RecordingResultStore())
+    with opened_files(tmp_path) as opens:
+        got = outcome(tick, "run-1", meta, log, store, launcher, max_concurrency=1, clock=Clock(0, 1), result_store=rs)
+    seen = list(requests)
 
-    assert (type(raised.value), str(raised.value)) == (type(loaded.value), str(loaded.value))
-    assert event_reads == [] and store.writes == []
+    assert (got, opens, seen, rs.saved, rs.loads, launcher.launched) == (
+        expected, _FIRST_READ_OPENS[kind], _FIRST_READ_REQUESTS[kind], [], [], [])
+    assert _raw_state(store.inner) == before

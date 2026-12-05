@@ -41,6 +41,7 @@ from gherkai_runtime import compose, detached, handoff
 from gherkai_runtime import tunnel as gtunnel
 
 from _backend_data_versions import stub_backend_data_versions, with_interface
+from _exits import Exit, Raised, cli_exit, outcome
 from _inline_children import inline_children  # noqa: F401 —— 夹具：后台进程在线程里执行
 from test_backend_cloud import (
     _PROFILE_CASES, _TERMINAL_REMINDER, _arrange_profile_case, _backend_with_report_prefix, _definition, _isolate_project_config,
@@ -599,10 +600,30 @@ def test_end_write_failure_after_an_interrupt_before_execution_is_reported_witho
     assert LocalRunStore(reports).load_run_state(FIXED_RUN_ID).status == Status.PENDING
 
 
+def _cli_exit(capsys, argv: list[str]) -> Exit:
+    """cli_exit，但 KeyboardInterrupt 漏出来即判失败（否则它会中止整个测试会话）。"""
+    try:
+        return cli_exit(capsys, argv)
+    except KeyboardInterrupt:
+        pytest.fail("Ctrl-C 没有被命令接住")
+
+
+def _plan_lines(feat: Path) -> str:
+    """`_write_feature` 写的 feature 在前台 run 开始执行之前输出的 plan 进度行（一个 job、缺省引擎）。"""
+    return f"plan: 1 job(s)  (default_engine=novaact)\n  - scope='{feat}:2' engine=novaact target=desktop/web scenarios=1\n"
+
+
+def _unreadable_before_execution_line(why: str, reports: Path) -> str:
+    """建 run 之后、开始执行之前被中断，做那次结束写时读到未结束而解析不了的运行态的那一句（含行尾）：与执行期间读到同一情形同一句。"""
+    return (f"run {FIXED_RUN_ID} 的运行状态记录读不出，执行已停止：{why}。settle-runs 与 status --wait 不改动这个 run 的记录，"
+            f"确认不需要之后可以手工移走 run 目录 {(reports / FIXED_RUN_ID).resolve()}。\n")
+
+
 def test_unreadable_state_at_the_end_write_after_an_interrupt_before_execution_is_said_like_during_execution(
         tmp_path, monkeypatch, capsys):
-    """建 run 之后被中断、做那次结束写时运行态已解析不了（run 未结束）：与执行期间读到同一情形同一句（执行已停止、settle-runs 对它的那句
-    怎么办），不打回溯，标准输出为空，退出码仍按信号取 130；记录不被改写。"""
+    """建 run 之后被中断（建事件库时收到 SIGINT）、做那次结束写时运行态已是 JSON 损坏（run 未结束）：与执行期间读到同一情形同一句（执行
+    已停止、settle-runs 对它的那句怎么办），stderr 在 plan 的进度行之后只有这一句、不打回溯，标准输出为空，退出码仍按信号取 130；记录
+    不被改写。"""
     _fix_run_id(monkeypatch)
     _raise_signal_at("after-the-call", monkeypatch)
     real_end_run = LocalRunStore.end_run
@@ -614,21 +635,18 @@ def test_unreadable_state_at_the_end_write_after_an_interrupt_before_execution_i
     monkeypatch.setattr(LocalRunStore, "end_run", end_run)
     monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("启动第一个 job 之前已收到中断时不该调用 schedule"))
     reports = tmp_path / "reports"
-    rc = _main(["run", str(_write_feature(tmp_path)), "--report-dir", str(reports)])
-    cap = capsys.readouterr()
-    why = "运行态不是合法的 JSON"  # 解析器的报错原文不进说明
-    assert rc == 130 and cap.out == "" and "Traceback" not in cap.err
-    assert cap.err.splitlines()[-1] == (
-        f"run {FIXED_RUN_ID} 的运行状态记录读不出，执行已停止：{why}。settle-runs 与 status --wait 不改动这个 run 的记录，"
-        f"确认不需要之后可以手工移走 run 目录 {(reports / FIXED_RUN_ID).resolve()}。")
+    feat = _write_feature(tmp_path)
+    got = _cli_exit(capsys, ["run", str(feat), "--report-dir", str(reports)])
+    # 解析器的报错原文不进说明
+    assert got == Exit(130, "", _plan_lines(feat) + _unreadable_before_execution_line("运行态不是合法的 JSON", reports))
     assert (reports / FIXED_RUN_ID / "run_state.json").read_text(encoding="utf-8") == "{broken"
 
 
 def test_two_faults_at_the_end_write_after_an_interrupt_before_execution_name_the_broken_field_of_the_record(
         tmp_path, monkeypatch, capsys):
     """建 run 之后被中断、做那次结束写时同时有两个故障：运行态里某个 job 的会话标识已是数字（run 未结束而读不出），结束写又抛出一个与记录
-    无关的值错误。说明里的原错误取确认读不出的那一次读给出的解析错误：末行点名记录里坏的那个字段（所属的 job、字段名与规则），不说另一个
-    故障；退出码仍按信号取 130，不打回溯，记录不被改写。"""
+    无关的值错误。说明里的原错误取确认读不出的那一次读给出的解析错误：那一句点名记录里坏的那个字段（所属的 job、字段名与规则），不说另一个
+    故障；stderr 在 plan 的进度行之后只有这一句，标准输出为空，退出码仍按信号取 130，不打回溯，记录不被改写。"""
     _fix_run_id(monkeypatch)
     _raise_signal_at("after-the-call", monkeypatch)
     broken: list = []
@@ -638,31 +656,27 @@ def test_two_faults_at_the_end_write_after_an_interrupt_before_execution_name_th
         d = json.loads(path.read_text(encoding="utf-8"))
         d["jobs"][0]["session_id"] = 7
         path.write_text(json.dumps(d), encoding="utf-8")
-        broken.append((d["jobs"][0]["scope_id"], path.read_bytes()))
+        broken.append(path.read_bytes())
         raise ValueError("not about the record")
 
     monkeypatch.setattr(LocalRunStore, "end_run", end_run)
     monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("启动第一个 job 之前已收到中断时不该调用 schedule"))
     reports = tmp_path / "reports"
-    rc = _main(["run", str(_write_feature(tmp_path)), "--report-dir", str(reports)])
-    cap = capsys.readouterr()
-    [(scope_id, written)] = broken
-    assert (rc, cap.out) == (130, "")
-    assert "Traceback" not in cap.err
-    line = cap.err.splitlines()[-1]
-    assert line.startswith(f"run {FIXED_RUN_ID} 的运行状态记录读不出，执行已停止：")
-    assert f"job {scope_id} " in line
-    assert "session_id" in line
-    assert "须为字符串" in line
-    assert "not about the record" not in line
+    feat = _write_feature(tmp_path)
+    got = _cli_exit(capsys, ["run", str(feat), "--report-dir", str(reports)])
+    [written] = broken
+    assert got == Exit(130, "", _plan_lines(feat) + _unreadable_before_execution_line(
+        f"运行态里 job {feat}:2 的 session_id 须为字符串", reports))
     assert (reports / FIXED_RUN_ID / "run_state.json").read_bytes() == written
 
 
 def test_a_value_error_at_the_end_write_after_an_interrupt_before_execution_that_is_not_about_the_record_goes_through(
         tmp_path, monkeypatch, capsys):
-    """建 run 之后被中断、那次结束写抛出值错误，而运行态照样读得出（run 停在 pending）：不是「运行态读不出」，原样抛出，不打那一句；
-    是不是这一种按记录里的事实判断，不按异常的类型猜。"""
+    """建 run 之后被中断、那次结束写抛出值错误，而运行态照样读得出（run 停在 pending）：不是「运行态读不出」，main 原样抛出它，stderr 在
+    plan 的进度行之后不打那一句，标准输出为空；是不是这一种按记录里的事实判断，不按异常的类型猜。记录是建 run 时写下的样子：run 与
+    唯一的 job 都是 pending，没有认领、没有会话。"""
     _fix_run_id(monkeypatch)
+    monkeypatch.setattr(compose, "now", lambda: T0)
     _raise_signal_at("after-the-call", monkeypatch)
 
     def end_run(self, run_id, ending, *, ended_at):
@@ -671,10 +685,13 @@ def test_a_value_error_at_the_end_write_after_an_interrupt_before_execution_that
     monkeypatch.setattr(LocalRunStore, "end_run", end_run)
     monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("启动第一个 job 之前已收到中断时不该调用 schedule"))
     reports = tmp_path / "reports"
-    with pytest.raises(ValueError, match="not about the record"):
-        _main(["run", str(_write_feature(tmp_path)), "--report-dir", str(reports)])
-    assert "运行状态记录读不出" not in capsys.readouterr().err
-    assert LocalRunStore(reports).load_run_state(FIXED_RUN_ID).status == Status.PENDING
+    feat = _write_feature(tmp_path)
+    raised = outcome(_cli_exit, capsys, ["run", str(feat), "--report-dir", str(reports)])
+    cap = capsys.readouterr()
+    assert (raised, cap.out, cap.err) == (Raised(ValueError, "not about the record"), "", _plan_lines(feat))
+    assert json.loads((reports / FIXED_RUN_ID / "run_state.json").read_text(encoding="utf-8")) == {
+        "run_id": FIXED_RUN_ID, "status": "pending", "started_at": "2030-01-02T03:04:05+00:00", "claim_count": 0,
+        "jobs": [{"scope_id": f"{feat}:2", "status": "pending", "session_id": None}]}
 
 
 def test_run_json_masks_tunnel_credentials_but_run_meta_keeps_them(tmp_path, monkeypatch, capsys, tunnel_service):

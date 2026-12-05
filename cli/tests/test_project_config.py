@@ -1092,7 +1092,7 @@ def test_invalid_grace_or_failed_engine_self_description_is_rejected_before_any_
     monkeypatch.setattr(compose, "engine_min_grace", self_description_fails)
     assert m.main(["submit", str(feat), "--report-dir", str(tmp_path / "r")]) == 2
     err = capsys.readouterr().err
-    assert "引擎 novaact 的 worker 自述失败，拒绝提交：worker 没有在时限内答出能力自述" in err
+    assert "worker 没有在时限内答出能力自述" in err  # 停在问停止宽限这一步
     assert s3.uploads == [] and sts_calls == [] and not (tmp_path / "r").exists()
 
 

@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
 
@@ -22,6 +24,9 @@ from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
 from gherkai_core.serialize import instant_from_iso
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.test_stores import _initial_state, _sample_run
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import AwsRequest, Raised, aws_requests, outcome  # noqa: E402
 
 
 # ---- create/load round-trip（对拍 test_run_store_create_load）----
@@ -375,23 +380,61 @@ def test_state_from_common_reads_the_rest_from_the_same_item_and_reports_it_unre
         ddb_run_store.state_from_common(ddb_run_store.read_state_common("r"))
 
 
-def test_a_state_item_without_jobs_is_unreadable_and_not_ended_as_passed(ddb_run_store):
-    """STATE 缺 jobs 读不出，不读成空（ADR 0037 决策 7「读的一方」，与本机 run_state.json 同一规则）：按本格式读运行态的
-    各处（读运行态、闸的第二步、按本格式的模型算出的结束写）都得到读不出，结束写不把它写成 passed，条目原样不动。"""
+def test_the_gate_reads_a_pending_state_item_without_jobs_as_unreadable(ddb_run_store):
+    """STATE 缺 jobs、run 未结束：闸的第一步同样读不出（公共部分要求 jobs 是 Map），抛 RunStateUnreadable，条目原样不动。按标识读运行态
+    与结束写见下一条。"""
     from gherkai_core.adapters.run_store.ddb import RunStateUnreadable
-    from gherkai_core.serialize import UNREADABLE_RECORD_ERRORS
 
     meta, state = _pending_run("nojobs")
     ddb_run_store.create_run(meta, state)
     item = {k: v for k, v in _state_item(ddb_run_store, "nojobs").items() if k != "jobs"}
     ddb_run_store._table.put_item(Item=item)
-    with pytest.raises(UNREADABLE_RECORD_ERRORS):
-        ddb_run_store.load_run_state("nojobs")
-    with pytest.raises(UNREADABLE_RECORD_ERRORS):
-        ddb_run_store.end_run("nojobs", RUN_ENDINGS["settle-past-deadline"], ended_at="2026-11-20T02:00:00Z")
-    assert _state_item(ddb_run_store, "nojobs") == item
-    with pytest.raises(RunStateUnreadable):  # 公共部分同样要求 jobs 是 Map（闸的第一步）
+    with pytest.raises(RunStateUnreadable):
         ddb_run_store.read_state_common("nojobs")
+    assert _state_item(ddb_run_store, "nojobs") == item
+
+
+def _advance_cloud_run(store, run_id: str, status: str) -> None:
+    """经写入口把 `_pending_run(run_id)` 的 run 推到 run 级状态 status：pending 是刚建好；running 是它的 job 已认领、执行中；passed 是
+    这个 job 以 passed 结束、run 随之结束（状态分组随之换成已结束的那一组）。"""
+    meta, state = _pending_run(run_id)
+    store.create_run(meta, state)
+    if status == "pending":
+        return
+    assert store.try_claim_job(run_id, "s", claimed_at="2026-07-01T00:00:01Z") is True
+    if status == "passed":
+        assert store.commit_job_states(run_id, [JobState("s", Status.PASSED)], ended_at="2026-07-01T00:01:00Z") == CommitOutcome.ENDED_RUN
+
+
+@pytest.mark.parametrize("call", ["load_run_state", "end_run"])
+@pytest.mark.parametrize("status", ["pending", "running", "passed"])
+def test_a_state_item_without_jobs_is_unreadable_until_finished_and_never_ended_as_passed(ddb_run_store, monkeypatch, status, call):
+    """云端 STATE 经写入口写成之后删去 jobs（其余不变），run 级状态为 pending 或 running：`load_run_state` 与结束写
+    （settle-past-deadline）都抛 CommonPartUnreadable（ValueError 的子类），说明是「job 清单缺失或形态不对」，不读成空、不把这个 run
+    写成 passed；run 级状态为 passed（已结束）：`load_run_state` 抛的类型恰为 ValueError、说明是同一句，结束写返回 False。各情形下整个
+    STATE 条目读回都不变（ADR 0037 决策 7「读的一方」里「缺席的键」，与本机 run_state.json 同一规则）。结束写没有写在 botocore 一层
+    观察：调用发出的请求整份比对，每一格都只有一次强一致读 STATE 的 GetItem，没有 PutItem、UpdateItem 或别的写请求。"""
+    from gherkai_core.serialize import CommonPartUnreadable
+
+    _advance_cloud_run(ddb_run_store, "nojobs", status)
+    item = {k: v for k, v in _state_item(ddb_run_store, "nojobs").items() if k != "jobs"}
+    assert item["status"] == status  # 构造的前提
+    ddb_run_store._table.put_item(Item=item)
+    calls = {"load_run_state": lambda: ddb_run_store.load_run_state("nojobs"),
+             "end_run": lambda: ddb_run_store.end_run("nojobs", RUN_ENDINGS["settle-past-deadline"],
+                                                      ended_at="2026-11-20T02:00:00Z")}
+    expected = {("pending", "load_run_state"): Raised(CommonPartUnreadable, "job 清单缺失或形态不对"),
+                ("pending", "end_run"): Raised(CommonPartUnreadable, "job 清单缺失或形态不对"),
+                ("running", "load_run_state"): Raised(CommonPartUnreadable, "job 清单缺失或形态不对"),
+                ("running", "end_run"): Raised(CommonPartUnreadable, "job 清单缺失或形态不对"),
+                ("passed", "load_run_state"): Raised(ValueError, "job 清单缺失或形态不对"),
+                ("passed", "end_run"): False}
+    requests = aws_requests(monkeypatch)
+    got = outcome(calls[call])
+    seen = list(requests)
+    assert (got, seen) == (expected[(status, call)], [AwsRequest("dynamodb", "GetItem", {
+        "TableName": "gherkai-runs", "Key": {"run_id": "nojobs", "item_type": "STATE"}, "ConsistentRead": True})])
+    assert _state_item(ddb_run_store, "nojobs") == item
 
 
 def test_read_head_reads_the_head_once_without_the_jobs_object(aws, ddb_run_store, monkeypatch):
@@ -518,52 +561,79 @@ def _recording_get_object(aws, monkeypatch) -> list[dict]:
     return calls
 
 
+def _meta_get_item(aws, run_id: str) -> AwsRequest:
+    """读整份运行定义时读头的那一次请求：强一致地读这个 run 的整个 META 条目。"""
+    return AwsRequest("dynamodb", "GetItem", {"TableName": aws["table_name"], "Key": {"run_id": run_id, "item_type": "META"},
+                                              "ConsistentRead": True})
+
+
 def test_load_run_meta_checks_the_schema_before_fetching_the_jobs_object(aws, ddb_run_store, monkeypatch):
-    """头顶层的记录格式版本不是本读端的：抛 UnsupportedDefinitionSchema，不取 jobs 对象。同一条记录换回本版本的号即照常取（一次
-    GetObject），说明前面没有取是因为版本、不是因为替身没接上。"""
+    """头顶层的记录格式版本为 3、顶层的写出版本为 9.9.0，meta_json 里的副本同为 3、写出版本写 1.0.0：抛的类型恰为
+    UnsupportedDefinitionSchema，说明是「提交记录的 run 记录格式版本是 3，本读端读写的是 2」，found 为 3，写出版本取顶层的 9.9.0；发出的
+    请求整份比对，只有读头的那一次 GetItem，不取 jobs 对象。同一条记录把顶层与副本都换回 2 即照常读出，请求是读头之后取一次这个 run
+    的 jobs 对象，说明前面没有取是因为版本。"""
     from gherkai_core.errors import UnsupportedDefinitionSchema
 
     meta, state = _deep_meta("future")
     ddb_run_store.create_run(meta, state)
     head = _head(aws, "future")
-    later = json.loads(head["meta_json"]) | {"schema_version": 3}
-    ddb_run_store._table.put_item(Item={**head, "schema_version": 3, "meta_json": json.dumps(later)})
-    fetched = _recording_get_object(aws, monkeypatch)
+    later = json.loads(head["meta_json"]) | {"schema_version": 3, "cli_version": "1.0.0"}
+    ddb_run_store._table.put_item(Item={**head, "schema_version": 3, "cli_version": "9.9.0", "meta_json": json.dumps(later)})
+    requests = aws_requests(monkeypatch)
 
-    with pytest.raises(UnsupportedDefinitionSchema):
+    raised = None
+    try:
         ddb_run_store.load_run_meta("future")
-    assert fetched == []
+    except Exception as exc:  # noqa: BLE001 —— 异常本身就是要比对的出口
+        raised = exc
+    seen = list(requests)
+    assert (type(raised), str(raised), raised.found, raised.cli_version) == (
+        UnsupportedDefinitionSchema, "提交记录的 run 记录格式版本是 3，本读端读写的是 2", 3, "9.9.0")
+    assert seen == [_meta_get_item(aws, "future")]
     ddb_run_store._table.put_item(Item=head)
+    requests.clear()
     assert ddb_run_store.load_run_meta("future") == meta
-    assert [c["Key"] for c in fetched] == _jobs_object_keys(aws, "future")
+    seen = list(requests)
+    [key] = _jobs_object_keys(aws, "future")
+    assert seen == [_meta_get_item(aws, "future"), AwsRequest("s3", "GetObject", {"Bucket": aws["bucket"], "Key": key})]
 
 
-@pytest.mark.parametrize("meta_json", ["{不是 JSON", None], ids=["broken", "absent"])
+@pytest.mark.parametrize("meta_json", ["a-copy-of-3", "{不是 JSON", None], ids=["copy", "broken", "absent"])
 def test_load_run_meta_compares_the_top_level_version_before_reading_meta_json(aws, ddb_run_store, monkeypatch, meta_json):
-    """读整份运行定义先比头顶层的记录格式版本（与闸读的是同一个属性，ADR 0030 决定六「云端提交记录」条）：不是本读端的即抛
-    UnsupportedDefinitionSchema，号与写出版本都取自顶层（顶层的写出版本原样带出，不是字符串也不核），不解析 meta_json：meta_json 写坏或
-    缺席时同样给出别的格式，而不是定义违约；也不取 jobs 对象。"""
+    """读整份运行定义先比头顶层的记录格式版本（与闸读的是同一个属性，ADR 0030 决定六「云端提交记录」条）：顶层为 3、顶层的写出版本是
+    数值 17，meta_json 是副本为 3 的一份、写成「{不是 JSON」或缺席，都抛类型恰为 UnsupportedDefinitionSchema、说明为「提交记录的 run
+    记录格式版本是 3，本读端读写的是 2」的异常，found 为 3，写出版本原样带出 17（不是字符串也不核）；不解析 meta_json，写坏或缺席时
+    同样给出别的格式，而不是定义违约。发出的请求整份比对，只有读头的那一次 GetItem，不取 jobs 对象。"""
     from gherkai_core.errors import UnsupportedDefinitionSchema
 
     meta, state = _deep_meta("other")
     ddb_run_store.create_run(meta, state)
-    head = {**_head(aws, "other"), "schema_version": 7, "cli_version": 17}
+    head = {**_head(aws, "other"), "schema_version": 3, "cli_version": 17}
     if meta_json is None:
         del head["meta_json"]
+    elif meta_json == "a-copy-of-3":
+        head["meta_json"] = json.dumps(json.loads(head["meta_json"]) | {"schema_version": 3})
     else:
         head["meta_json"] = meta_json
     ddb_run_store._table.put_item(Item=head)
-    fetched = _recording_get_object(aws, monkeypatch)
+    requests = aws_requests(monkeypatch)
 
-    with pytest.raises(UnsupportedDefinitionSchema) as ei:
+    raised = None
+    try:
         ddb_run_store.load_run_meta("other")
-    assert (ei.value.found, ei.value.cli_version) == (7, 17)
-    assert fetched == []
+    except Exception as exc:  # noqa: BLE001 —— 异常本身就是要比对的出口
+        raised = exc
+    seen = list(requests)
+    assert (type(raised), str(raised), raised.found, raised.cli_version) == (
+        UnsupportedDefinitionSchema, "提交记录的 run 记录格式版本是 3，本读端读写的是 2", 3, 17)
+    assert seen == [_meta_get_item(aws, "other")]
 
 
-@pytest.mark.parametrize("copy", [3, None], ids=["another-number", "absent"])
+@pytest.mark.parametrize("copy", [3, 1, None], ids=["higher", "lower", "absent"])
 def test_load_run_meta_treats_a_disagreeing_copy_in_meta_json_as_a_contract_error(aws, ddb_run_store, monkeypatch, copy):
-    """头顶层是本格式、meta_json 里的副本不是（或缺席，读作 0）：两处本该恒同而不同，是定义违约，不是别的格式写出；不取 jobs 对象。"""
+    """头顶层是本格式（2）、meta_json 里的副本为 3、1 或缺这个键（读作 0）：两处本该恒同而不同，抛的类型恰为 DefinitionContractError，
+    说明为「提交记录 meta_json 里的记录格式版本与头的顶层不同」，不是别的格式写出；发出的请求整份比对，只有读头的那一次 GetItem，不取
+    jobs 对象（换回 2 时照常取，见上面第一条）。"""
     from gherkai_core.errors import DefinitionContractError
 
     meta, state = _deep_meta("copy")
@@ -575,11 +645,12 @@ def test_load_run_meta_treats_a_disagreeing_copy_in_meta_json_as_a_contract_erro
     else:
         inner["schema_version"] = copy
     ddb_run_store._table.put_item(Item={**head, "meta_json": json.dumps(inner)})
-    fetched = _recording_get_object(aws, monkeypatch)
+    requests = aws_requests(monkeypatch)
 
-    with pytest.raises(DefinitionContractError, match="记录格式版本与头的顶层不同"):
-        ddb_run_store.load_run_meta("copy")
-    assert fetched == []
+    got = outcome(ddb_run_store.load_run_meta, "copy")
+    seen = list(requests)
+    assert got == Raised(DefinitionContractError, "提交记录 meta_json 里的记录格式版本与头的顶层不同")
+    assert seen == [_meta_get_item(aws, "copy")]
 
 
 @pytest.mark.parametrize("corrupt", ["no_ref", "ref_not_s3", "ref_without_key", "ref_not_text", "jobs_in_head",

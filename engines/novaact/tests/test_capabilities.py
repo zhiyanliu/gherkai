@@ -12,8 +12,12 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 from gherkai_worker_novaact.lib.constants import NOVA_GRACE_MARGIN_S
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cli" / "tests"))
+from _exits import WorkerExit, novaact_worker_exit, worker_env  # noqa: E402
 
 _CMD = [sys.executable, "-m", "gherkai_worker_novaact", "--capabilities"]
 
@@ -32,34 +36,36 @@ def _clean_env(**extra: str) -> dict:
 
 
 def test_capabilities_shape_and_min_grace_from_injected_act_timeout():
-    """键集恰六个，且 `min_grace_s` 是注入的 `NOVA_ACT_TIMEOUT_S` 加 worker 侧 margin（组合根查它当 grace 下限）。
+    """注入 `NOVA_ACT_TIMEOUT_S=7` 以 `--capabilities` 启动：退出码 0、标准错误为空、标准输出恰是一行自述对象，整份与下面写出的对象相等。
 
-    键集**全等**断言（非「至少含」）：ADR 0036「5.」的自述对象是消费侧按键取的契约面，多一个未声明的键
-    或少一个键都要连 `schema_version` 一起议——「至少含」照不出多出来的键。
+    - 键集恰为这七个：ADR 0036「5.」的自述对象是消费侧按键取的契约面，多一个未声明的键或少一个键都要连 `schema_version` 一起议。
+    - `schema_version` 是本 worker 的 worker 协议版本 2，写成整数字面量（ADR 0024：match 查询条目改为对象而递增；本对象上增键本身
+      不升版，0049 决策 1）。
+    - `min_grace_s` 是注入的 act 上界 7 加 worker 侧的 margin 30（组合根查它当 grace 下限；margin 须大于 0，ADR 0024：act 有界返回之后
+      还要释放会话、排空截图）。
+    - `targets` 显式写出、只有桌面网页、不带 `max_session_s`（ADR 0049 决策 1、2、9：浏览器会话不施加会话级上限）；键是协议面的
+      snake_case，与 Midscene 侧逐字相同（CLI 的契约校验对两侧同一道）。
+    - `deterministic_steps` 是注册表清单（ADR 0036「2.」），脚手架只有内建导航一条（ADR 0020 第 2、3 条）；条目的目标由句柄推出，只有
+      playwright 句柄即桌面网页，worker 原样报出、不与顶层求交（ADR 0050 决策 1；0049 决策 3）。
+    - `model_id` 是锁定的 GA 版本（ADR 0004「模型版本选择策略」），`session_warmup` 为 true（ADR 0051 决策 13）。
     """
-    proc = subprocess.run(_CMD, capture_output=True, timeout=60,
-                          env=_clean_env(NOVA_ACT_TIMEOUT_S="7"))
-    assert proc.returncode == 0, proc.stderr.decode()[-500:]
-    out = proc.stdout.decode("utf-8")
-    assert len(out.strip().splitlines()) == 1, out  # stdout 只此一个 JSON 对象（消费侧整段 json.loads）
-    caps = json.loads(out)
-    assert set(caps) == {"schema_version", "engine", "min_grace_s", "targets", "deterministic_steps", "model_id", "session_warmup"}, caps
-    assert caps["session_warmup"] is True  # 支持隧道会话预热（ADR 0051 决策 13；0049 决策 1）
-    assert caps["schema_version"] == 2  # 协议版本 2：match 查询条目改为对象而递增（ADR 0024）；本对象上增键本身不升版（0049 决策 1）
-    # 测试目标（ADR 0049 决策 1、2、9）：显式写出、只有桌面网页、不带 max_session_s（浏览器会话不施加会话级上限）；
-    # 键是协议面的 snake_case，与 Midscene 侧逐字相同（CLI 的契约校验对两侧同一道）
-    assert caps["targets"] == [{"device": "desktop", "ui_kinds": ["web"]}], caps
-    assert caps["engine"] == "novaact"
-    assert caps["min_grace_s"] == 7 + NOVA_GRACE_MARGIN_S
-    assert NOVA_GRACE_MARGIN_S > 0  # margin 须 > 0（ADR 0024：act 有界返回之后还要会话释放 + 截图排空）
-    steps = caps["deterministic_steps"]  # 注册表清单（ADR 0036「2.」），内建脚手架至少一条
-    assert isinstance(steps, list) and steps, caps
-    assert all(set(e) == {"pattern", "description", "example", "keywords", "targets"} for e in steps), steps
-    assert all(e["pattern"] and e["description"] and e["example"] for e in steps), steps
-    assert [e["keywords"] for e in steps] == [["Given", "When"]], steps  # 脚手架只有内建导航一条（ADR 0020 第 2、3 条）
-    # 条目的目标由句柄推出（ADR 0050 决策 1）：只有 playwright 句柄 → 桌面网页；worker 原样报出、不与顶层求交（ADR 0049 决策 3）
-    assert [e["targets"] for e in steps] == [[{"device": "desktop", "ui_kinds": ["web"]}]], steps
-    assert isinstance(caps["model_id"], str) and caps["model_id"], caps  # 组合根按「非空字符串」校验这一位
+    expected = {
+        "schema_version": 2, "engine": "novaact", "min_grace_s": 37,
+        "targets": [{"device": "desktop", "ui_kinds": ["web"]}],
+        "deterministic_steps": [{
+            "pattern": (r'^[ \t\r\n\f\v\u00a0\u3000]*'
+                        r'(?![^" \t\r\n\f\v\u00a0\u3000]*[.,;:!?)\]}。，、；：！？）】」』〉》］｝〕．…”’〗][ \t\r\n\f\v\u00a0\u3000]*$)'
+                        r'(?P<q1>"?)(?P<url>[A-Za-z][A-Za-z0-9+.\-]*://[^" \t\r\n\f\v\u00a0\u3000]+)(?P<q2>")?'
+                        r'[ \t\r\n\f\v\u00a0\u3000]*$'),
+            "description": "内建导航：整句只是一个地址时直接打开它（网页目标只接受 http(s) 地址）",
+            "example": 'Given "https://www.wikipedia.org/"',
+            "keywords": ["Given", "When"],
+            "targets": [{"device": "desktop", "ui_kinds": ["web"]}],
+        }],
+        "model_id": "nova-act-v1.0", "session_warmup": True,
+    }
+    assert novaact_worker_exit("--capabilities", env=worker_env(NOVA_ACT_TIMEOUT_S="7")) == WorkerExit(
+        0, json.dumps(expected, ensure_ascii=False) + "\n", "")
 
 
 def test_model_id_defaults_to_pinned_ga_version():
@@ -141,14 +147,11 @@ def test_broken_steps_dir_makes_capabilities_exit_nonzero(tmp_path):
 def test_list_deterministic_flag_no_longer_recognized():
     """`--list-deterministic` 已删、**不留别名**（ADR 0036 被拒方案末条「每个自述项一个独立 flag」）。
 
-    只有真 argv 证得到：这个 flag 认不出 → 落进 job 模式去读 stdin，stdin 给 DEVNULL（空的 job 行不是 JSON 对象）→
-    建会话前的自检拒绝、stdout 只有那一条 scope_done 事件，没有自述的载荷；若哪天有人为兼容偷偷把它接回自述，这条即红。
+    只有真 argv 证得到：这个 flag 认不出，worker 落进 job 模式去读 stdin；stdin 接 /dev/null，空的 job 行不是 JSON 对象，建会话前的
+    自检拒绝。退出码 0，标准输出恰是那一条 scope_done，没有自述的载荷（还认这个 flag 的 worker 会写出清单或自述对象），标准错误恰是
+    一行诊断。
     """
-    proc = subprocess.run([sys.executable, "-m", "gherkai_worker_novaact", "--list-deterministic"],
-                          stdin=subprocess.DEVNULL, capture_output=True, timeout=60, env=_clean_env())
-    out = proc.stdout.decode("utf-8")
-    assert proc.returncode == 0, proc.stderr.decode("utf-8")[-500:]
-    assert "deterministic_steps" not in out and "min_grace_s" not in out, out
-    payloads = [json.loads(ln) for ln in out.splitlines() if ln.strip().startswith("{")]
-    assert [(p.get("type"), p.get("errorType")) for p in payloads] == [("scope_done", "precheck_failed")], out  # 落进了 job 模式
-    assert "不是 JSON 对象" in payloads[0]["message"]
+    told = "交给这个 worker 的 job 不是 JSON 对象，读不出它的 worker 协议版本，这个 worker 是 2，没有执行这个 job。"
+    assert novaact_worker_exit("--list-deterministic") == WorkerExit(
+        0, f'{{"type": "scope_done", "scopeId": "unknown", "status": "error", "errorType": "precheck_failed", "message": "{told}"}}\n',
+        f"worker: precheck failed — {told}\n")

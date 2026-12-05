@@ -2,9 +2,13 @@
 （RunResult）只有写端，核对 to_dict 的输出形态。"""
 import copy
 import json
+import sys
 from pathlib import Path
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, outcome  # noqa: E402
 
 from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.adapters.result_store.local import LocalResultStore
@@ -29,6 +33,9 @@ from gherkai_core.model import (
 from gherkai_core.project import assemble_run_result
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import FileOpen, Raised, opened_files, outcome  # noqa: E402
 
 
 def _job_def(scope_id: str, scope_name: str, engine: str) -> Job:
@@ -750,11 +757,12 @@ def test_definition_schema_version_is_written_and_read_end_accepts_only_its_own(
         run_meta_from_dict({"schema_version": 3})  # 版本不符先于缺键
 
 
-@pytest.mark.parametrize("key", ["cli_version", "worker_protocol_version", "run_id", "created_at", "deadline_at", "jobs",
+@pytest.mark.parametrize("key", ["cli_version", "run_id", "created_at", "deadline_at", "jobs",
                                  "extra_http_headers", "max_concurrency", "steps_dir", "worker_variant", "worker_task_defs",
                                  "session_warmup_url"])
 def test_definition_run_level_keys_are_all_required(key):
-    """run 级各键都是必有键：任一键缺失都是定义违约（不用缺省值兜），不适用的值写 null（worker_protocol_version 没有不适用的情形）。"""
+    """run 级各键都是必有键：任一键缺失都是定义违约（不用缺省值兜），不适用的值写 null。worker_protocol_version 缺键的整句见
+    `test_a_worker_protocol_version_that_is_absent_or_not_an_integer_is_a_definition_contract_error`。"""
     from gherkai_core.errors import DefinitionContractError
     from gherkai_core.serialize import run_meta_from_dict, run_meta_to_dict
 
@@ -779,8 +787,9 @@ def test_definition_job_level_keys_are_all_required(key):
 
 @pytest.mark.parametrize("engine", ["selenium", "", None, "NovaAct"])
 def test_definition_job_engine_outside_the_closed_set_is_a_contract_error(engine):
-    """job 的 engine 是封闭集合（`model.ENGINES`）：集合外的值（含空串、null、大小写不同）读运行定义时按定义违约拒绝（ADR 0037 决策 7
-    「读的一方」封闭集合的新值拒绝）；集合里的每个值照常读出。"""
+    """job 的 engine 是封闭集合（`model.ENGINES`）：集合外的值（selenium，以及空串、null、大小写不同）读运行定义时按定义违约拒绝（ADR
+    0037 决策 7「读的一方」封闭集合的新值拒绝）：抛的类型恰为 DefinitionContractError，说明点名现值与可取的两个引擎名。集合里的每个值
+    照常读出。"""
     from gherkai_core.errors import DefinitionContractError
     from gherkai_core.model import ENGINES
     from gherkai_core.serialize import run_meta_from_dict, run_meta_to_dict
@@ -790,8 +799,8 @@ def test_definition_job_engine_outside_the_closed_set_is_a_contract_error(engine
         d["jobs"][0]["engine"] = known
         assert run_meta_from_dict(d).jobs[0].engine == known
     d["jobs"][0]["engine"] = engine
-    with pytest.raises(DefinitionContractError, match="engine 不是认得的引擎名"):
-        run_meta_from_dict(d)
+    assert outcome(run_meta_from_dict, d) == Raised(
+        DefinitionContractError, f"definition 里 job 的 engine 不是认得的引擎名（现为 {engine!r}，可取 ['novaact', 'midscene']）")
 
 
 def test_definition_target_must_be_an_object_even_for_desktop():
@@ -818,40 +827,83 @@ def test_run_meta_cli_version_and_session_warmup_url_round_trip():
     assert run_meta_from_dict(d2) == meta2
 
 
-def test_run_meta_worker_protocol_version_has_no_default():
+def test_a_run_meta_built_without_a_worker_protocol_version_is_a_type_error():
     """运行定义记下的 worker 协议版本是必有字段、没有缺省值（ADR 0037 决策 7「运行定义记下 worker_protocol_version」）：漏给即构造失败，
-    不会静默写出一个别的值。"""
-    with pytest.raises(TypeError, match="worker_protocol_version"):
-        RunMeta(run_id="r", created_at="t", jobs=(), deadline_at="2026-06-29T02:15:00+00:00")
+    抛 TypeError，整句是解释器对缺一个位置参数的原话，不会静默写出一个别的值。"""
+    assert outcome(RunMeta, run_id="r", created_at="t", jobs=(), deadline_at="2026-06-29T02:15:00+00:00") == Raised(
+        TypeError, "RunMeta.__init__() missing 1 required positional argument: 'worker_protocol_version'")
+
+
+def _protocol_meta(version: int) -> RunMeta:
+    """没有 job、run 级可选项都不给的运行定义，记下的 worker 协议版本为 version。"""
+    return RunMeta(run_id="r", created_at="t", jobs=(), deadline_at="2026-06-29T02:15:00+00:00", worker_protocol_version=version)
+
+
+@pytest.mark.parametrize("version", [2, 7])
+def test_a_worker_protocol_version_is_written_and_read_back_as_it_is(version):
+    """`worker_protocol_version` 原样写出、原样读回：run_meta_to_dict 写出的 dict 整份带着这个键；读端只核它是整数、不与本方比，本方的 2
+    与别的整数 7 一样读出（比值的是后端的闸与 explain，ADR 0037 决策 7「运行定义记下 worker_protocol_version」）。run_meta_from_dict
+    读回与原对象相等，先写成 JSON 文本、再经 definition_from_json 读回也相等。"""
+    from gherkai_core.serialize import definition_from_json, run_meta_to_dict
+
+    meta = _protocol_meta(version)
+    d = run_meta_to_dict(meta)
+    assert d == {"schema_version": 2, "cli_version": None, "worker_protocol_version": version, "run_id": "r", "created_at": "t",
+                 "deadline_at": "2026-06-29T02:15:00+00:00", "jobs": [], "extra_http_headers": None, "max_concurrency": None,
+                 "steps_dir": None, "worker_variant": None, "worker_task_defs": None, "session_warmup_url": None}
+    assert outcome(run_meta_from_dict, d) == meta
+    assert outcome(run_meta_from_dict, definition_from_json(json.dumps(d))) == meta
+
+
+def _without_protocol(d: dict) -> dict:
+    return {k: v for k, v in d.items() if k != "worker_protocol_version"}
+
+
+_NOT_AN_INTEGER = "definition 里 run_meta 的 worker_protocol_version 须为整数（现为 {}）"
+
+
+@pytest.mark.parametrize("damage, message", [
+    ("absent", "definition 里的 run_meta 缺键 worker_protocol_version（必有键恒写，不适用的值写 null）；已有键 "
+               "['cli_version', 'created_at', 'deadline_at', 'extra_http_headers', 'jobs', 'max_concurrency', 'run_id', "
+               "'schema_version', 'session_warmup_url', 'steps_dir', 'worker_task_defs', 'worker_variant']"),
+    (None, _NOT_AN_INTEGER.format("None")),
+    (True, _NOT_AN_INTEGER.format("True")),
+    (False, _NOT_AN_INTEGER.format("False")),
+    ("2", _NOT_AN_INTEGER.format("'2'")),
+    ("json 2.0", _NOT_AN_INTEGER.format("2.0")),
+    ("json 2e0", _NOT_AN_INTEGER.format("2.0")),
+], ids=["absent", "null", "true", "false", "a-string", "json-2.0", "json-2e0"])
+def test_a_worker_protocol_version_that_is_absent_or_not_an_integer_is_a_definition_contract_error(damage, message):
+    """以 `_protocol_meta(2)` 写出的 dict 为底：worker_protocol_version 缺键、为 null、true、false、字符串 "2"，或 JSON 原文写成 2.0 与 2e0
+    （经 definition_from_json 读入，两者读回都是小数）：run_meta_from_dict 抛 DefinitionContractError，不读作 0（ADR 0037 决策 7 总则 1）。
+    异常的整句只进日志：缺键时说清缺了哪个键与已有的键，不是整数时带上现值。"""
+    from gherkai_core.errors import DefinitionContractError
+    from gherkai_core.serialize import definition_from_json, run_meta_to_dict
+
+    d = run_meta_to_dict(_protocol_meta(2))
+    if damage == "absent":
+        read = _without_protocol(d)
+    elif isinstance(damage, str) and damage.startswith("json "):
+        text = json.dumps(_without_protocol(d))[:-1] + f', "worker_protocol_version": {damage.removeprefix("json ")}}}'
+        read = definition_from_json(text)
+    else:
+        read = {**d, "worker_protocol_version": damage}
+    assert outcome(run_meta_from_dict, read) == Raised(DefinitionContractError, message)
 
 
 def test_run_meta_worker_protocol_version_round_trips_and_must_be_an_integer(tmp_path: Path, lock_holder):
-    """`worker_protocol_version` 原样写出、原样读回（本机落盘的 run_meta.json 里同样带着它）；读端只核它是整数、不与本方比：别的整数照常
-    读出，比值的是后端的闸与 explain。null、带小数点的数（JSON 里的 `2.0` 与 `2e0` 读回都是小数）、字符串、布尔值都是定义违约，不读作 0。"""
-    import dataclasses
-
+    """本机落盘的 run_meta.json 里同样带着 `worker_protocol_version`、经 LocalRunStore 原样读回；它是一个列表时同样是定义违约。"""
     from gherkai_core.errors import DefinitionContractError
-    from gherkai_core.serialize import definition_from_json, run_meta_from_dict, run_meta_to_dict
+    from gherkai_core.serialize import run_meta_to_dict
 
     r = _sample_run("pv")
-    d = run_meta_to_dict(r.run_meta)
-    assert d["worker_protocol_version"] == WORKER_PROTOCOL_VERSION and run_meta_from_dict(d) == r.run_meta
-    other = dataclasses.replace(r.run_meta, worker_protocol_version=WORKER_PROTOCOL_VERSION + 7)
-    assert run_meta_from_dict(run_meta_to_dict(other)).worker_protocol_version == WORKER_PROTOCOL_VERSION + 7
     store = LocalRunStore(tmp_path, lock_holder=lock_holder)
     store.create_run(r.run_meta, r.state)
     on_disk = json.loads((tmp_path / "pv" / "run_meta.json").read_text(encoding="utf-8"))
     assert on_disk["worker_protocol_version"] == WORKER_PROTOCOL_VERSION
     assert store.load_run_meta("pv").worker_protocol_version == WORKER_PROTOCOL_VERSION
-    for bad in (None, "2", True, False, [2]):
-        with pytest.raises(DefinitionContractError, match="worker_protocol_version 须为整数"):
-            run_meta_from_dict({**d, "worker_protocol_version": bad})
-    text = json.dumps(d)
-    for raw in (f"{WORKER_PROTOCOL_VERSION}.0", f"{WORKER_PROTOCOL_VERSION}e0"):
-        spelled = text.replace(f'"worker_protocol_version": {WORKER_PROTOCOL_VERSION}', f'"worker_protocol_version": {raw}')
-        assert spelled != text
-        with pytest.raises(DefinitionContractError, match="worker_protocol_version 须为整数"):
-            run_meta_from_dict(definition_from_json(spelled))
+    assert outcome(run_meta_from_dict, {**run_meta_to_dict(r.run_meta), "worker_protocol_version": [2]}) == Raised(
+        DefinitionContractError, _NOT_AN_INTEGER.format("[2]"))
 
 
 def test_run_meta_deadline_at_round_trip_through_dict_and_local_store(tmp_path: Path, lock_holder):
@@ -918,16 +970,19 @@ def test_local_run_store_peeks_definition_header_without_full_read(tmp_path: Pat
     assert store.peek_definition_header("pk") == (3, "1.5.0", None)  # 只读头、不按本版本解释正文；别的格式不读期限
     with pytest.raises(UnsupportedDefinitionSchema):
         store.load_run_meta("pk")
-    # 内容不是合法的 UTF-8：读到了内容而解析不了，读头与读整份定义都按定义违约抛出，不漏出解码错误。写进去的是一份完整的本格式定义，
-    # 只有写出版本的值里是两个非法字节，所以抛出只能来自解码
+    # 内容不是合法的 UTF-8：读到了内容而解析不了，读头与读整份定义都按定义违约抛出，类型恰为 DefinitionContractError，不漏出解码错误。
+    # 写进去的是一份完整的本格式定义，只有写出版本的值里是两个非法字节，所以抛出只能来自解码。说明括号里是解码器对这份字节的原文，期望
+    # 由测试一侧对同一份字节解码取得
     d.update(schema_version=2, cli_version="@@")
     raw = json.dumps(d).encode("utf-8")
     path.write_bytes(raw)
     assert store.load_run_meta("pk").cli_version == "@@"  # 换进非法字节之前，这份定义照常读回
-    path.write_bytes(raw.replace(b'"@@"', b'"\xff\xfe"'))
+    bad = raw.replace(b'"@@"', b'"\xff\xfe"')
+    path.write_bytes(bad)
+    with pytest.raises(UnicodeDecodeError) as decoding:
+        bad.decode("utf-8")
     for read in (store.peek_definition_header, store.load_run_meta):
-        with pytest.raises(DefinitionContractError):
-            read("pk")
+        assert outcome(read, "pk") == Raised(DefinitionContractError, f"definition 不是合法的 UTF-8 文本（{decoding.value}）"), read
 
 
 def test_job_state_claimed_at_round_trip(tmp_path: Path, lock_holder):
@@ -967,11 +1022,10 @@ def test_job_state_message_round_trips_and_is_omitted_when_none(tmp_path: Path, 
     assert store.load_run_state("msg-run") == state
 
 
-def test_a_run_state_without_jobs_is_unreadable_and_not_ended_as_passed(tmp_path: Path, lock_holder):
-    """运行态的 jobs 是判定轴上的键：缺键读不出（ValueError，`UNREADABLE_RECORD_ERRORS` 里的一类，说明与公共部分的同一句），不读成空
-    （ADR 0037 决策 7「读的一方」）。读成空的话，按本格式的模型算出的结束写会把这个 run 记成 passed；所以本机的结束写读到它即抛出，文件
-    原样不动。jobs 为空列表照常读出。"""
-    from gherkai_core.serialize import UNREADABLE_RECORD_ERRORS, run_state_from_dict, run_state_to_dict
+def test_run_state_from_dict_reads_a_missing_jobs_key_as_unreadable_and_an_empty_list_as_no_jobs():
+    """运行态的 jobs 是判定轴上的键：缺键读不出（ValueError，说明与公共部分的同一句），不读成空（ADR 0037 决策 7「读的一方」）；jobs 为
+    空列表照常读出、没有 job。两个 run store 的读法与结束写见下一条。"""
+    from gherkai_core.serialize import run_state_from_dict, run_state_to_dict
 
     meta = _sample_run("nojobs").run_meta
     state = RunState(run_id="nojobs", status=Status.RUNNING, jobs={j.scope_id: JobState(j.scope_id, Status.PENDING) for j in meta.jobs})
@@ -982,30 +1036,72 @@ def test_a_run_state_without_jobs_is_unreadable_and_not_ended_as_passed(tmp_path
     assert str(raised.value) == "job 清单缺失或形态不对"
     assert run_state_from_dict({**d, "jobs": []}).jobs == {}
 
+
+def _advance_local_run(store: LocalRunStore, run_id: str, status: str) -> None:
+    """经写入口把 `_sample_run(run_id)` 的 run 推到 run 级状态 status：pending 是刚建好；running 是两个 job 都已认领、执行中；passed
+    是两个 job 都以 passed 结束、run 随之结束。"""
+    meta = _sample_run(run_id).run_meta
+    scope_ids = [j.scope_id for j in meta.jobs]
+    store.create_run(meta, _initial_state(run_id, scope_ids))
+    if status == "pending":
+        return
+    for sid in scope_ids:
+        assert store.try_claim_job(run_id, sid, claimed_at="2026-07-01T00:00:01Z") is True
+    if status == "passed":
+        assert store.commit_job_states(run_id, [JobState(sid, Status.PASSED) for sid in scope_ids],
+                                       ended_at="2026-07-01T00:01:00Z") == CommitOutcome.ENDED_RUN
+
+
+@pytest.mark.parametrize("call", ["load_run_state", "end_run"])
+@pytest.mark.parametrize("status", ["pending", "running", "passed"])
+def test_a_local_run_state_without_jobs_is_unreadable_until_finished_and_never_ended_as_passed(tmp_path: Path, lock_holder,
+                                                                                               status, call):
+    """本机 run_state.json 经写入口写成之后删去 jobs（其余不变），run 级状态为 pending 或 running：`load_run_state` 与结束写
+    （settle-past-deadline）都抛 CommonPartUnreadable（ValueError 的子类），说明是「job 清单缺失或形态不对」，不读成空、不把这个 run
+    记成 passed；run 级状态为 passed（已结束）：`load_run_state` 抛的类型恰为 ValueError、说明是同一句，结束写返回 False。各情形下
+    run_state.json 的字节都不变（ADR 0037 决策 7「读的一方」里「缺席的键」）。结束写没有写在最低一层观察：run 目录之下的文件打开
+    整份比对，`load_run_state` 只以读方式打开 run_state.json 一次，结束写只打开锁文件与以读方式打开 run_state.json 一次，都不以写方式
+    打开 run_state.json，也不建临时文件。"""
+    from gherkai_core.serialize import CommonPartUnreadable
+
+    assert issubclass(CommonPartUnreadable, ValueError)
     store = LocalRunStore(tmp_path / "runs", lock_holder=lock_holder)
-    store.create_run(meta, state)
+    _advance_local_run(store, "nojobs", status)
     path = tmp_path / "runs" / "nojobs" / "run_state.json"
     raw = json.loads(path.read_text("utf-8"))
+    assert raw["status"] == status  # 构造的前提
     del raw["jobs"]
     path.write_text(json.dumps(raw), encoding="utf-8")
     before = path.read_bytes()
-    with pytest.raises(UNREADABLE_RECORD_ERRORS):
-        store.load_run_state("nojobs")
-    with pytest.raises(UNREADABLE_RECORD_ERRORS):
-        store.end_run("nojobs", RUN_ENDINGS["settle-past-deadline"], ended_at="2026-11-20T02:00:00Z")
+    calls = {"load_run_state": lambda: store.load_run_state("nojobs"),
+             "end_run": lambda: store.end_run("nojobs", RUN_ENDINGS["settle-past-deadline"], ended_at="2026-11-20T02:00:00Z")}
+    expected = {("pending", "load_run_state"): Raised(CommonPartUnreadable, "job 清单缺失或形态不对"),
+                ("pending", "end_run"): Raised(CommonPartUnreadable, "job 清单缺失或形态不对"),
+                ("running", "load_run_state"): Raised(CommonPartUnreadable, "job 清单缺失或形态不对"),
+                ("running", "end_run"): Raised(CommonPartUnreadable, "job 清单缺失或形态不对"),
+                ("passed", "load_run_state"): Raised(ValueError, "job 清单缺失或形态不对"),
+                ("passed", "end_run"): False}
+    opened = {"load_run_state": [FileOpen("nojobs/run_state.json", "r")],
+              "end_run": [FileOpen("nojobs/.runstate.lock", "w"), FileOpen("nojobs/run_state.json", "r")]}
+    with opened_files(tmp_path / "runs") as opens:
+        got = outcome(calls[call])
+    assert (got, opens) == (expected[(status, call)], opened[call])
     assert path.read_bytes() == before
 
 
 def test_a_verdict_detail_without_scenarios_is_unreadable():
     """判定明细缺 scenarios 是违约（ADR 0037 决策 7「读的一方」：判定轴上的键不拿空兜底），读不出（KeyError）；scenarios 为空列表照常
-    读出。两种形态（自包含与聚合）同一规则。"""
+    读出：读回的判定明细与原明细除 scenarios 为空列表之外逐项相同。两种形态（自包含与聚合）同一规则。"""
+    import dataclasses
+
     jr = _sample_run("nosc").details[0]
+    assert jr.scenarios  # 构造的前提：原明细里有 scenario
     for d in (job_result_to_dict(jr), job_result_to_dict(jr, include_job=False)):
         kw = {} if "job" in d else {"job": jr.job}
         del d["scenarios"]
         with pytest.raises(KeyError):
             job_result_from_dict(d, **kw)
-        assert job_result_from_dict({**d, "scenarios": []}, **kw).scenarios == []
+        assert job_result_from_dict({**d, "scenarios": []}, **kw) == dataclasses.replace(jr, scenarios=[])
 
 
 @pytest.mark.parametrize("level", ["scenario", "step"])

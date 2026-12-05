@@ -4,8 +4,8 @@ import { test, beforeEach } from "node:test";
 import assert from "node:assert";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { spawn } from "node:child_process";  // 匹配查询的真入口（真子进程）
 import { fileURLToPath } from "node:url";
+import { midsceneWorkerExit } from "../../testing/worker-exit.mjs";  // 匹配查询的真入口（真子进程）
 import { ADDRESS_PATTERN, injectDeviceNavigate } from "./deterministic.steps.mjs";  // 内建导航条目的模式（import 副作用注册的条目被 beforeEach 清掉）
 import type { Keyword } from "./deterministic.mjs";
 import {
@@ -176,26 +176,35 @@ test("匹配查询入口的读法：原始字节按 UTF-8 严格解码，过与 
   }
 });
 
-test("--match-steps 真入口（真子进程）：跨语言夹具里的每一份输入交给真入口。整批拒绝的（含嵌套 33 层、65 个字符的数字、5000 位的数字与十万层的嵌套）以 2 退出、stdout 为空，stderr 恰是输入不合形态那一行、不带堆栈；照常回答的（含恰在上限之内的输入与命令行工具写出的输入）以 0 退出、stderr 为空，stdout 是一行 JSON，与对内建注册表直接核形态、逐条匹配的结果相同；Nova 侧 test_deterministic.py 在它的真入口上对同一份夹具做同样的核对（ADR 0036 决策 4）", async () => {
-  _restore(BUILTIN);  // 子进程里只有内建条目（不设 GHERKAI_STEPS_DIR）
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "GHERKAI_STEPS_DIR"));
+/** 匹配查询的输入整批被拒时 worker 写到标准错误的整份内容（这个 worker 的协议版本是 2） */
+const MATCH_REFUSAL_STDERR = "worker: 匹配查询的输入不合这个 worker 的 worker 协议版本 2 的形态，没有回答。\n";
+
+// 内建导航条目在 Midscene 一侧的模式（命名组写作 (?<…>)）与说明，照 worker 写出的原文抄录
+const NAVIGATION_PATTERN = String.raw`^[ \t\r\n\f\v\u00a0\u3000]*(?![^" \t\r\n\f\v\u00a0\u3000]*[.,;:!?)\]}。，、；：！？）】」』〉》］｝〕．…”’〗]`
+  + String.raw`[ \t\r\n\f\v\u00a0\u3000]*$)(?<q1>"?)(?<url>[A-Za-z][A-Za-z0-9+.\-]*://[^" \t\r\n\f\v\u00a0\u3000]+)(?<q2>")?`
+  + String.raw`[ \t\r\n\f\v\u00a0\u3000]*$`;
+const NAVIGATION_DESCRIPTION = "内建导航：整句只是一个地址时直接打开它（网页目标只接受 http(s) 地址；应用目标上经 DeepLink 交给被测应用）";
+
+/** 夹具里照常回答的每一份输入，真入口写到标准输出的整份内容（紧凑写法）：只有内建条目时，带引号的地址那一条命中内建导航，其余都没有命中 */
+const ANSWERED_STDOUT: Record<string, string> = {
+  written_by_the_cli: "[null,null]\n",
+  written_by_the_cli_with_quotes_backslashes_brackets_and_digits_in_text:
+    `[{"pattern":"${NAVIGATION_PATTERN.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}","description":"${NAVIGATION_DESCRIPTION}"},null,null,null,null]\n`,
+  trailing_newline: "[null]\n",
+  escaped_surrogate_pair: "[null]\n",
+  nesting_32_levels_in_unknown_key: "[null]\n",
+  number_64_chars_integer_in_unknown_key: "[null]\n",
+  number_64_chars_fraction_exponent_in_unknown_key: "[null]\n",
+};
+
+test("--match-steps 真入口（真子进程）：跨语言夹具里的每一份输入交给真入口。整批拒绝的（含嵌套 33 层、65 个字符的数字、5000 位的数字与十万层的嵌套）以 2 退出、stdout 为空，stderr 恰是输入不合形态那一行、不带堆栈；照常回答的（含恰在上限之内的输入与命令行工具写出的输入）以 0 退出、stderr 为空，stdout 恰是 ANSWERED_STDOUT 里写出的那一行；Nova 侧 test_deterministic.py 在它的真入口上对同一份夹具做同样的核对（ADR 0036 决策 4）", async () => {
+  // 不设 GHERKAI_STEPS_DIR（workerEnv 不继承它）：子进程里只有内建条目
   for (const c of MATCH_CASES) {
-    const raw = matchInput(c);
-    const proc = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), path.join(import.meta.dirname, "..", "bin.mts"), "--match-steps"],
-      { stdio: ["pipe", "pipe", "pipe"], env });
-    proc.stdin.end(raw);
-    const out: Buffer[] = []; const err: Buffer[] = [];
-    proc.stdout.on("data", (d: Buffer) => out.push(d)); proc.stderr.on("data", (d: Buffer) => err.push(d));
-    const code: number | null = await new Promise((r) => proc.on("close", r));
-    const stdout = Buffer.concat(out).toString("utf-8");
-    const stderr = Buffer.concat(err).toString("utf-8");
-    if (!c.accepted) {
-      assert.deepEqual({ code, stdout, stderr }, { code: 2, stdout: "", stderr: `worker: ${MATCH_INPUT_MISMATCH}\n` }, c.name);
-      continue;
-    }
-    assert.deepEqual({ code, stderr }, { code: 0, stderr: "" }, c.name);
-    assert.ok(stdout.endsWith("\n") && stdout.indexOf("\n") === stdout.length - 1, `${c.name}：${stdout.slice(-300)}`);
-    assert.deepEqual(JSON.parse(stdout), matchBatch(JSON.parse(raw.toString("utf-8"))), c.name);
+    const expected = c.accepted
+      ? { code: 0, signal: null, stdout: ANSWERED_STDOUT[c.name], stderr: "" }
+      : { code: 2, signal: null, stdout: "", stderr: MATCH_REFUSAL_STDERR };
+    assert.ok(expected.stdout !== undefined, `${c.name}：照常回答的输入要在 ANSWERED_STDOUT 里写出期望`);
+    assert.deepStrictEqual(await midsceneWorkerExit(["--match-steps"], { stdin: matchInput(c) }), expected, c.name);
   }
 });
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -16,6 +17,10 @@ import pytest
 from gherkai_worker_novaact import run_scope as rs
 from gherkai_worker_novaact.lib import constants as C
 from gherkai_worker_novaact.lib import tunnel_warmup as W
+from gherkai_worker_novaact.lib.event_sink import EventSink
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cli" / "tests"))
+from _exits import WorkerExit, novaact_worker_exit, worker_env  # noqa: E402
 
 FIXTURE = Path(__file__).resolve().parents[2] / "fixtures" / "tunnel-warmup.json"
 WARMUP_URL = "https://t.ngrok-free.app/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=" + "a" * 32
@@ -34,20 +39,25 @@ def test_edge_contract_constants_match_the_cross_language_fixture():
     assert not [m for m in fx["messages"].values() if "版本" in m]
 
 
-def test_official_event_sample_carries_the_actual_warmup_message(driven, monkeypatch):
-    """core 的官方事件样本里会话预热失败那一条取本 worker 主流程实际发出的事件：以预热被拒（会话 cookie 没有通过校验）驱动 main()，
-    发出的 scope_done 除 scopeId 与 sessionId 两个标识之外与样本逐键相等。预热的说明改了而样本没跟上、或主流程写进事件的不是那一句时
-    这条失败，core 的协议核对与 CLI 的字段变异护栏才不会读着 worker 早已不再写出的句子。"""
+def test_official_event_sample_carries_the_actual_warmup_message(driven, monkeypatch, capsys):
+    """core 的官方事件样本里会话预热失败那一条取本 worker 主流程实际发出的事件：以预热页标题 DENIED（会话 cookie 没有通过校验）驱动
+    main()，事件经真实的事件出口写到标准输出，整份标准输出与样本的三行（session_opened、session_closed、scope_done）逐行相同，只有
+    scopeId 与会话 id 换成这一次的值。预热的说明改了而样本没跟上、或主流程写进事件的不是那一句时这条失败，core 的协议核对与 CLI 的字段
+    变异护栏才不会读着 worker 早已不再写出的句子。"""
     trace, sink, box = driven
+    _events_to_stdout(monkeypatch)
     box["page"] = _FakePage([200], [C.WARMUP_TITLES["denied"]])
     monkeypatch.setenv(C.EXTRA_HTTP_HEADERS_ENV, '{"ngrok-skip-browser-warning": "1"}')
     monkeypatch.setenv(C.SESSION_WARMUP_URL_ENV, WARMUP_URL)
-    assert rs.main() == 0
+    rc = rs.main()
+    cap = capsys.readouterr()
     samples = json.loads((Path(__file__).resolve().parents[3] / "core" / "tests" / "fixtures" / "official_worker_events.json")
                          .read_text(encoding="utf-8"))
     seq = next(s for s in samples["sequences"] if s["name"] == "novaact-warmup-failed")
-    sampled = json.loads(seq["lines"][-1]["line"])
-    assert sink.events[-1] == {**sampled, "scopeId": "x", "sessionId": "sess-fake"}
+    # 样本的 job 是 scope tunnel、会话 01JD3V9H8G7F6D5S4A3Q2W1E0R；这一次的 job 是 scope x、假会话 sess-fake
+    expected = "".join(entry["line"].replace('"scopeId": "tunnel"', '"scopeId": "x"').replace("01JD3V9H8G7F6D5S4A3Q2W1E0R", "sess-fake") + "\n"
+                       for entry in seq["lines"])
+    assert (rc, cap.out) == (0, expected)
 
 
 class _Resp:
@@ -307,37 +317,46 @@ def driven(monkeypatch, tmp_path):
 PAIR = ["session_opened", "session_closed"]
 
 
-def test_headers_without_warmup_url_is_precheck_failed_before_any_session(driven, monkeypatch):
-    trace, sink, _ = driven
+def _desktop_job() -> dict:
+    """engines/fixtures/job-lines.json 里的桌面 job（引擎就是 novaact）。"""
+    return json.loads((Path(__file__).resolve().parents[2] / "fixtures" / "job-lines.json").read_text(encoding="utf-8"))["jobs"]["desktop"]
+
+
+def _events_to_stdout(monkeypatch) -> None:
+    """main() 用真实的事件出口：不设 EVENTS_FD 与 EVENTS_DDB_TABLE，事件与真实进程里一样逐行写到标准输出，由 capsys 整份取回。"""
+    monkeypatch.setattr(rs, "EventSink", EventSink)
+    monkeypatch.delenv("EVENTS_FD", raising=False)
+    monkeypatch.delenv("EVENTS_DDB_TABLE", raising=False)
+
+
+_INCOMPLETE_DEFINITION_EVENT = ('{"type": "scope_done", "scopeId": "web", "status": "error", "errorType": "precheck_failed", '
+                                '"message": "后端没有传来会话预热地址，没有执行这个 job。"}\n')
+_INCOMPLETE_DEFINITION_STDERR = "worker: precheck failed — 后端没有传来会话预热地址，没有执行这个 job。\n"
+
+
+def test_headers_without_warmup_url_is_precheck_failed_before_any_session(driven, monkeypatch, capsys):
+    """夹具里的桌面 job，有额外请求头、没有预热地址：main() 以 0 结束，标准输出恰是那一条 scope_done{precheck_failed}，标准错误恰是一行
+    说明；SDK 的调用边界（BrowserClient 与 NovaAct）上一次调用也没有，即没有建会话、零会话费用。"""
+    trace, _, _ = driven
+    _events_to_stdout(monkeypatch)
+    monkeypatch.setattr(rs.sys, "stdin", _stdin(_desktop_job()))
     monkeypatch.setenv(C.EXTRA_HTTP_HEADERS_ENV, '{"ngrok-skip-browser-warning": "1"}')
-    assert rs.main() == 0
-    assert [e["type"] for e in sink.events] == ["scope_done"]
-    assert sink.events[0]["status"] == "error" and sink.events[0]["errorType"] == "precheck_failed"
-    assert sink.events[0]["message"] == C.INCOMPLETE_DEFINITION_MESSAGE
-    assert trace.count(("session_start",)) == 0  # 建会话的调用（BrowserClient.start）一次也没有：零会话费用
+    rc = rs.main()
+    cap = capsys.readouterr()
+    assert (rc, cap.out, cap.err, trace) == (0, _INCOMPLETE_DEFINITION_EVENT, _INCOMPLETE_DEFINITION_STDERR, [])
 
 
-def test_headers_without_warmup_url_main_entry_writes_only_the_refusal_event_to_stdout():
-    """真子进程（不设 EVENTS_FD，事件回落到 stdout）：有额外请求头、没有预热地址的桌面 job，原始标准输出恰是一行，即那一条
-    scope_done{precheck_failed}，退出码 0——多出的任何一行（诊断文字、空行）交给 core 都是协议违约。不给 AWS 凭证、关掉实例元数据：
-    判据若排到了建会话之后，会话建不起来，标准输出也不是这一行。Midscene 侧 tunnel-warmup.test.mts 在它的真入口上做同样的核对。"""
-    import os
-    import subprocess
-    import sys
-
-    job = json.loads((Path(__file__).resolve().parents[2] / "fixtures" / "job-lines.json").read_text(encoding="utf-8"))["jobs"]["desktop"]
-    assert job["engine"] == "novaact" and job["target"] == {"device": "desktop", "uiKind": "web"}
-    keep = ("PATH", "PYTHONPATH", "PYTHONHOME", "HOME", "TMPDIR", "LANG", "LC_ALL", "SYSTEMROOT", "VIRTUAL_ENV")
-    env = {k: v for k, v in os.environ.items() if k in keep}
-    env.update({"AWS_EC2_METADATA_DISABLED": "true", "RUN_ID": "20260629T141207Z-a3f9c1",
-                C.EXTRA_HTTP_HEADERS_ENV: '{"ngrok-skip-browser-warning": "1"}'})
-    proc = subprocess.run([sys.executable, "-m", "gherkai_worker_novaact"], input=json.dumps(job, ensure_ascii=False).encode("utf-8") + b"\n",
-                          capture_output=True, timeout=120, env=env)
-    out = proc.stdout.decode("utf-8")
-    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")[-800:]
-    assert out.endswith("\n") and out.count("\n") == 1, out[:800]
-    assert json.loads(out) == {"type": "scope_done", "scopeId": job["scope"]["id"], "status": "error", "errorType": "precheck_failed",
-                               "message": C.INCOMPLETE_DEFINITION_MESSAGE}
+def test_headers_without_warmup_url_main_entry_writes_only_the_refusal_event_to_stdout(tmp_path):
+    """真子进程（不设 EVENTS_FD，事件回落到 stdout）：夹具里的桌面 job，有额外请求头、没有预热地址，以 0 退出，标准输出恰是那一条
+    scope_done{precheck_failed}（多出的任何一行交给 core 都是协议违约），标准错误恰是一行说明。凭证给假值、AWS 端点指向本机一个不通的
+    端口：判据若排到了建会话之后，请求只会在本机被拒绝，标准输出也不再是这一行。Midscene 侧 tunnel-warmup.test.mts 在它的真入口上做
+    同样的核对。"""
+    env = worker_env(HOME=str(tmp_path), AWS_CONFIG_FILE=str(tmp_path / "absent"), AWS_SHARED_CREDENTIALS_FILE=str(tmp_path / "absent"),
+                     AWS_REGION="us-east-1", AWS_ACCESS_KEY_ID="test-access-key", AWS_SECRET_ACCESS_KEY="test-secret-key",
+                     AWS_ENDPOINT_URL="http://127.0.0.1:9", RUN_ID="20260629T141207Z-a3f9c1",
+                     GHERKAI_EXTRA_HTTP_HEADERS='{"ngrok-skip-browser-warning": "1"}')
+    got = novaact_worker_exit(stdin=json.dumps(_desktop_job(), ensure_ascii=False) + "\n", env=env, cwd=tmp_path)
+    assert got == WorkerExit(0, _INCOMPLETE_DEFINITION_EVENT, _INCOMPLETE_DEFINITION_STDERR)
 
 
 def test_warmup_ready_navigates_once_before_scope_started(driven, monkeypatch):
@@ -360,6 +379,35 @@ def test_warmup_rejected_releases_session_then_reports_scope_level_error(driven,
     ev = sink.events[-1]
     assert ev["status"] == "error" and ev["errorType"] == "precheck_failed" and ev["sessionId"] == "sess-fake"
     assert trace.index(("nova_exit",)) < trace.index(("emit", "session_closed")) < trace.index(("emit", "scope_done"))  # 先释放会话再发事件（ADR 0051 决策 5）
+
+
+@pytest.mark.parametrize("statuses, titles", [
+    ([401], [""]),                                  # 令牌错：预热导航直接得到 401
+    ([200], ["gherkai-tunnel-auth-required"]),      # 预热页标题是 AUTH REQUIRED 标记
+], ids=["status_401", "auth_required_title"])
+def test_rejected_warmup_token_reports_the_fixed_sentence_after_releasing_the_session(driven, monkeypatch, capsys, statuses, titles):
+    """夹具里的桌面 job 带额外请求头与预热地址，会话建起之后预热的令牌被拒：main() 以 0 结束，标准输出依次是 session_opened、
+    session_closed、scope_done 三行，scope_done 带 precheck_failed 与令牌被拒那一句（与 engines/fixtures/tunnel-warmup.json 的
+    messages.auth_required 相同，不提版本）；标准错误恰是会话建起的两行与预热失败的一行。"""
+    trace, sink, box = driven
+    _events_to_stdout(monkeypatch)
+    monkeypatch.setattr(rs.sys, "stdin", _stdin(_desktop_job()))
+    box["page"] = _FakePage(statuses, titles)
+    monkeypatch.setenv(C.EXTRA_HTTP_HEADERS_ENV, '{"ngrok-skip-browser-warning": "1"}')
+    monkeypatch.setenv(C.SESSION_WARMUP_URL_ENV, WARMUP_URL)
+    rc = rs.main()
+    cap = capsys.readouterr()
+    rejected = ("隧道会话预热被拒绝：访问令牌或会话 cookie 不被边缘节点接受——后端与命令行工具的隧道配置不一致，或隧道已重建；"
+                "请核对隧道配置后重新提交这次运行")
+    assert (rc, cap.out, cap.err) == (
+        0,
+        '{"type": "session_opened", "scopeId": "web", "sessionId": "sess-fake", "name": "sess-fake", "origin": "created"}\n'
+        '{"type": "session_closed", "scopeId": "web", "sessionId": "sess-fake", "name": "sess-fake", "release": "confirmed"}\n'
+        '{"type": "scope_done", "scopeId": "web", "sessionId": "sess-fake", "status": "error", "errorType": "precheck_failed", '
+        f'"message": "{rejected}"}}\n',
+        "worker: AgentCore browser session started: sess-fake\n"
+        "worker: AgentCore session sess-fake uses Nova Act session nova-sess-fake (trajectory directory name)\n"
+        f"worker: tunnel warmup failed — precheck_failed: {rejected}\n")
 
 
 def test_warmup_navigation_failures_end_as_engine_error_with_exit_0(driven, monkeypatch):

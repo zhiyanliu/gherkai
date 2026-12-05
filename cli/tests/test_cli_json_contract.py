@@ -393,20 +393,12 @@ def test_list_runs_json_keys_are_documented(tmp_path, monkeypatch, capsys):
     # 正向断言：条件出现的键确实出现了（少一个 run，差集在缺键上直接变绿）
     assert {"started_at", "ended_at", "message", "cli_version", "run_record_format_version", "job_counts", "deadline_at",
             "detached"} <= set(by["20261110T080000Z-a00001"])
-    assert doc["cli_version"] == "1.5.0" and doc["run_record_format_version"] == RUN_RECORD_FORMAT_VERSION
     assert by["20261110T080000Z-a00001"]["cli_version"] == "1.5.1"
-    # 写出版本不是字符串：机读为 null，记录格式版本照旧，按本格式读（带后台执行标记）
-    assert by["20261110T091000Z-b00002"]["cli_version"] is None
-    assert by["20261110T091000Z-b00002"]["run_record_format_version"] == RUN_RECORD_FORMAT_VERSION
-    assert by["20261110T091000Z-b00002"]["detached"] is False
-    # 标出记录格式的两项：只带由运行态里各个记录格式共有的部分推出的键与两个版本键
+    # 记录格式 1 写出的项：只带由运行态里各个记录格式共有的部分推出的键与两个版本键（各种头的整份项见 test_list_runs_record_formats）
     assert by["20261110T092000Z-o00001"] == {
         "run_id": "20261110T092000Z-o00001", "status": "failed", "started_at": "2026-11-10T08:00:00+00:00",
         "ended_at": "2026-11-10T09:25:00+00:00", "message": "m", "job_counts": {"failed": 1}, "cli_version": "1.4.9",
         "run_record_format_version": 1}
-    assert by["20261110T093000Z-u00001"] == {
-        "run_id": "20261110T093000Z-u00001", "status": "running", "started_at": "2026-11-10T09:30:00+00:00",
-        "job_counts": {"running": 1}, "cli_version": None, "run_record_format_version": None}
     assert by["20261110T100000Z-c00001"]["unreadable"] is True
     _assert_documented(doc, section="list-runs")
     _assert_list_runs_layers_documented(doc)

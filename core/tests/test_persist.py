@@ -10,8 +10,10 @@
 """
 from __future__ import annotations
 
+import sys
 from dataclasses import replace
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -36,6 +38,10 @@ from gherkai_core.schedule import Execution
 from gherkai_core.serialize import CommonPartUnreadable, instant_to_iso
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.fake_engine import FAR_DEADLINE
+
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, outcome  # noqa: E402
 
 _CLAIMED = datetime(2030, 1, 1, 8, 0, 0, tzinfo=timezone.utc)
 _NOW = datetime(2030, 1, 1, 9, 0, 0, tzinfo=timezone.utc)  # 注入落库服务的墙钟：终态写与结束写的结束时刻、报告的生成时刻
@@ -534,69 +540,54 @@ def _claim_count_not_an_integer(d: dict) -> None:
     d["claim_count"] = "many"
 
 
-# 把未结束的 run 的运行态改成读不出的两种改法，与各自抛出的异常类型、说明要说到的各项：公共部分读不出（某个 job 的 scope_id 不是字符串），
+# 把未结束的 run 的运行态改成读不出的两种改法，与各自抛出的异常（确切类型与整句）：公共部分读不出（某个 job 的 scope_id 不是字符串），
 # 与公共部分读得出、按本格式解析不了（认领计数不是整数，run 级状态照样读得出）
 _UNREADABLE_WHILE_UNFINISHED = {
-    "common-part-unreadable": (_scope_id_a_number, CommonPartUnreadable, ("job 清单", "形态不对")),
-    "rest-unreadable": (_claim_count_not_an_integer, ValueError, ("claim_count", "须为整数")),
+    "common-part-unreadable": (_scope_id_a_number, Raised(CommonPartUnreadable, "job 清单缺失或形态不对")),
+    "rest-unreadable": (_claim_count_not_an_integer, Raised(ValueError, "运行态的 claim_count 须为整数")),
 }
-
-
-def _assert_the_parse_error(raised: BaseException, damage: str) -> None:
-    """raised 是 damage 那种改法下解析的原异常：类型确切，说明说到读不出的那一项与规则。"""
-    _change, raised_type, named = _UNREADABLE_WHILE_UNFINISHED[damage]
-    assert type(raised) is raised_type, raised
-    for part in named:
-        assert part in str(raised), (part, raised)
 
 
 @pytest.mark.parametrize("damage", list(_UNREADABLE_WHILE_UNFINISHED))
 def test_still_open_on_an_unfinished_run_whose_state_cannot_be_read_raises_the_parse_error(tmp_path, lock_holder, damage):
-    """run 未结束而运行态读不出（公共部分读不出，或公共部分读得出、其余部分按本格式解析不了）：照常按读不出抛出解析的原异常，不当作
-    已结束、不返回可以重试，不发停手信号。"""
+    """run 未结束而运行态读不出（公共部分读不出，或公共部分读得出、其余部分按本格式解析不了）：照常按读不出抛出解析的原异常（确切类型与
+    整句），不当作已结束、不返回可以重试，不发停手信号。"""
     import json
-
-    from gherkai_core.serialize import UNREADABLE_RECORD_ERRORS
 
     p, _run_store, _rs, _meta_ = _local(tmp_path, lock_holder=lock_holder)
     path = tmp_path / "r" / "run_state.json"
     d = json.loads(path.read_text(encoding="utf-8"))
-    _UNREADABLE_WHILE_UNFINISHED[damage][0](d)
+    change, raised = _UNREADABLE_WHILE_UNFINISHED[damage]
+    change(d)
     path.write_text(json.dumps(d), encoding="utf-8")
-    with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
-        p.still_open()
-    _assert_the_parse_error(raised.value, damage)
-    assert p.ended_elsewhere() is False
+    assert (outcome(p.still_open), p.ended_elsewhere()) == (raised, False)
 
 
 @pytest.mark.parametrize("damage", list(_UNREADABLE_WHILE_UNFINISHED))
 def test_finalize_end_write_refused_then_an_unfinished_run_that_cannot_be_read_raises_the_parse_error(tmp_path, lock_holder,
                                                                                                     damage):
     """收尾的结束写没有写成（另一方认领的 b 仍在执行，fail-fast 这条来路不结束执行中的 job），随后的重读读到 run 未结束而运行态读不出
-    （结束写之后记录被改坏，交错用钩子固定在结束写之后；公共部分读不出，或公共部分读得出、其余部分解析不了）：抛解析的原异常，不说成
-    仍有执行中的 job（RuntimeError），也不说成已被别处结束；停手信号不成立，本进程也没有使 run 成为终态。"""
+    （结束写之后记录被改坏，交错用钩子固定在结束写之后；公共部分读不出，或公共部分读得出、其余部分解析不了）：抛解析的原异常（确切类型
+    与整句），不说成仍有执行中的 job（RuntimeError），也不说成已被别处结束；停手信号不成立，本进程也没有使 run 成为终态。"""
     import json
-
-    from gherkai_core.serialize import UNREADABLE_RECORD_ERRORS
 
     p, run_store, _rs, meta = _local(tmp_path, ("a", "b"), lock_holder=lock_holder)
     p.on_job_complete(_jr("a", Status.PASSED))
     assert run_store.try_claim_job("r", "b", claimed_at="t1") is True
     path = tmp_path / "r" / "run_state.json"
     real_end_run = run_store.end_run
+    change, raised = _UNREADABLE_WHILE_UNFINISHED[damage]
 
     def end_run(run_id, ending, *, ended_at):
         written = real_end_run(run_id, ending, ended_at=ended_at)
         d = json.loads(path.read_text(encoding="utf-8"))
-        _UNREADABLE_WHILE_UNFINISHED[damage][0](d)
+        change(d)
         path.write_text(json.dumps(d), encoding="utf-8")
         return written
 
     run_store.end_run = end_run
-    with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
-        p.finalize(_execution(meta, [_jr("a")], stopped_by="fail-fast"))
-    _assert_the_parse_error(raised.value, damage)
-    assert p.ended_elsewhere() is False and p.ended_run is False
+    assert (outcome(p.finalize, _execution(meta, [_jr("a")], stopped_by="fail-fast")), p.ended_elsewhere(), p.ended_run) == (
+        raised, False, False)
 
 
 def test_finalize_after_the_last_terminal_write_ended_the_run_does_not_use_the_stop_source():

@@ -154,7 +154,7 @@ def test_grace_query_failure_never_spawns_a_worker(tmp_path, lock_holder):
             return real_engine.run_scope(job, **kw)
 
     def _old_worker(_engine: str) -> float:
-        raise RuntimeError("引擎 novaact 的能力自述超时")  # 旧 worker 不认 --capabilities 的真实形态之一
+        raise RuntimeError("引擎 novaact 的 能力自述超时（60s）")  # 旧 worker 不认 --capabilities 的真实形态之一，照 compose 的写法
 
     launcher = SubprocessLauncher(lambda _name: _Spy(), log, min_grace_fn=_old_worker, clock=_now,
                                   run_id="run-1", report_dir=tmp_path)
@@ -165,7 +165,7 @@ def test_grace_query_failure_never_spawns_a_worker(tmp_path, lock_holder):
     assert state.status == Status.ERROR
     exits = [r for r in log.records() if r.kind == "exit"]
     assert len(exits) == 1 and exits[0].exited.exit_code is None
-    assert exits[0].exited.reason == "起 worker 失败：引擎 novaact 的能力自述超时"
+    assert exits[0].exited.reason == "起 worker 失败：引擎 novaact 的 能力自述超时（60s）"
 
 
 def test_crash_worker_finalizes_error(tmp_path, lock_holder):

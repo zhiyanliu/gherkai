@@ -9,22 +9,77 @@ test_ddb_error_ending.py。
 """
 from __future__ import annotations
 
+import dataclasses
 import json
+import sys
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
-from gherkai_core.model import Status
+from gherkai_core.model import JobState, RunState, Status
+from gherkai_core.run_status import RUN_ENDINGS
 from gherkai_core.serialize import (
     COMMON_STATUS_VALUES,
     UNFINISHED_STATUS_VALUES,
     UNREADABLE_RECORD_ERRORS,
     CommonPartUnreadable,
     common_run_status,
+    listed_status,
     state_integer,
     write_seq_of,
 )
+
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, aws_requests, opened_files  # noqa: E402
+
+
+def _typed(value):
+    """返回值展开成带确切类型的嵌套元组：数据类逐字段、映射逐项，其余的值连同它的类型。这样比较时 Status 与它的字符串值、云端读回的
+    Decimal 与 int 不相等（两者在 Python 里按值相等，数据类的相等照不出这种差别）。"""
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return type(value), tuple((f.name, _typed(getattr(value, f.name))) for f in dataclasses.fields(value))
+    if isinstance(value, dict):
+        return dict, tuple((key, _typed(item)) for key, item in value.items())
+    return type(value), value
+
+
+def _exit(call, *args, **kwargs):
+    """调用一次，给出整份出口：返回值按 `_typed` 展开；抛出时是确切类型与整句（`Raised`），公共部分读不出的另带它的 `what`。"""
+    try:
+        value = call(*args, **kwargs)
+    except CommonPartUnreadable as exc:
+        return Raised(type(exc), str(exc)), exc.what
+    except Exception as exc:  # noqa: BLE001 —— 异常本身就是要比对的出口
+        return Raised(type(exc), str(exc))
+    return _typed(value)
+
+
+def _unreadable(what: str) -> tuple:
+    """公共部分读不出时 `_exit` 给出的出口：抛 CommonPartUnreadable，整句与 `what` 同为这一句。"""
+    return Raised(CommonPartUnreadable, what), what
+
+
+def _expected_state(status: Status, jobs: dict, *, text=None, claim_count: int = 0) -> RunState:
+    """期望读出的 run r 的运行态，每个字段都写出：jobs 给成 {scope_id: 状态}；run 级的起止时刻与说明、各 job 的会话标识、认领时刻、点名
+    明细的标识与说明这七项同为 text；高水位为 None。"""
+    return RunState(run_id="r", status=status,
+                    jobs={sid: JobState(scope_id=sid, status=job_status, session_id=text, claimed_at=text, result_id=text,
+                                        message=text) for sid, job_status in jobs.items()},
+                    started_at=text, ended_at=text, high_water_mark=None, message=text, claim_count=claim_count)
+
+
+def _stored(tmp_path: Path, ddb_run_store, raw: dict, *, cloud: bool):
+    """把一份运行态写进一个 run store（本机写 r/run_state.json，云端写 STATE 条目），返回这个 run store。"""
+    from gherkai_core.adapters.run_store.local import LocalRunStore
+
+    if cloud:
+        ddb_run_store._table.put_item(Item={**raw, "item_type": "STATE"})
+        return ddb_run_store
+    (tmp_path / "r").mkdir()
+    (tmp_path / "r" / "run_state.json").write_text(json.dumps(raw), encoding="utf-8")
+    return LocalRunStore(tmp_path)
 
 
 def test_the_status_values_of_the_common_part_are_the_seven_fixed_ones():
@@ -47,7 +102,8 @@ def test_it_returns_the_run_status_and_ignores_attributes_outside_the_common_par
     属性、本格式读不了的认领计数）不理会；云端的状态分组缺席或取值与状态不符都不核。"""
     jobs = {"a": {"status": "running", "claim_token": "0123456789abcdef", "future": {"n": Decimal(1)}},
             "b": {"status": "pending", "message": 3}}
-    raw = _state("running", jobs, cloud=cloud, started_at=17, message={"x": 1}, claim_count="many", status_group="passed")
+    raw = _state("running", jobs, cloud=cloud, started_at=Decimal(17) if cloud else 17, message={"x": 1}, claim_count="many",
+                 status_group="passed")
     assert common_run_status(raw, cloud=cloud) is Status.RUNNING
     raw["status_group"] = "bogus"  # 不是认得的分组值
     assert common_run_status(raw, cloud=cloud) is Status.RUNNING
@@ -58,91 +114,114 @@ def test_it_returns_the_run_status_and_ignores_attributes_outside_the_common_par
 @pytest.mark.parametrize("cloud", [False, True], ids=["local", "cloud"])
 @pytest.mark.parametrize("status", sorted(COMMON_STATUS_VALUES - UNFINISHED_STATUS_VALUES))
 def test_an_ended_run_status_is_read_without_checking_jobs_or_the_write_seq(cloud, status):
-    """先读 run 级状态：已是终态的到此为止，jobs 的容器形态、各 job 的状态与写入序号坏了都一样读得出（run 是否结束只看 run 级状态）。"""
-    for broken in ({"jobs": "不是容器"}, {"jobs": None}, {"write_seq": "x"}):
+    """先读 run 级状态：已是终态的到此为止，jobs 的容器形态、各 job 的状态与写入序号坏了都一样读得出（run 是否结束只看 run 级状态）。
+    jobs 是列表时，本机条目的 scope_id 是整数，云端的是另一种形态的容器（列表不是 Map）。"""
+    as_a_list = [{"scope_id": "a" if cloud else 3, "status": status}]
+    for broken in ({"jobs": "broken"}, {"jobs": None}, {"jobs": as_a_list}, {"write_seq": "x"}):
         raw = {**_state(status, {"a": {"status": "queued"}}, cloud=cloud), **broken}
-        assert common_run_status(raw, cloud=cloud) is Status(status)
+        assert common_run_status(raw, cloud=cloud) is Status(status), broken
 
 
+_ABSENT = object()  # 改动里的这个值表示去掉那一项
+
+# (编号, 对一份 pending 记录的改动：本机与云端各自写下的值, 公共部分读不出时的那一句)；云端的数值读回是 Decimal
 _UNREADABLE_ANY_FORM = [
-    ({"status": "PENDING"}, "run 级状态", "不是认得的状态值"),
-    ({"status": "cancelled"}, "run 级状态", "不是认得的状态值"),
-    ({"status": 1}, "run 级状态", "不是认得的状态值"),
-    ({"status": None}, "run 级状态", "缺失"),
+    ("status-uppercase", {"status": "PENDING"}, {"status": "PENDING"}, "run 级状态缺失或不是认得的状态值"),
+    ("status-cancelled", {"status": "cancelled"}, {"status": "cancelled"}, "run 级状态缺失或不是认得的状态值"),
+    ("status-number", {"status": 1}, {"status": Decimal(1)}, "run 级状态缺失或不是认得的状态值"),
+    ("status-null", {"status": None}, {"status": None}, "run 级状态缺失或不是认得的状态值"),
+    ("status-absent", {"status": _ABSENT}, {"status": _ABSENT}, "run 级状态缺失或不是认得的状态值"),
+    ("jobs-null", {"jobs": None}, {"jobs": None}, "job 清单缺失或形态不对"),
+    ("jobs-string", {"jobs": "x"}, {"jobs": "x"}, "job 清单缺失或形态不对"),
 ]
 
 
 @pytest.mark.parametrize("cloud", [False, True], ids=["local", "cloud"])
-@pytest.mark.parametrize("change, what, case", _UNREADABLE_ANY_FORM + [
-    ({"jobs": None}, "job 清单", "缺失"),
-    ({"jobs": "x"}, "job 清单", "形态不对"),
-], ids=["status-uppercase", "status-cancelled", "status-number", "status-null", "jobs-null", "jobs-string"])
-def test_an_unreadable_common_part_names_what_cannot_be_read(cloud, change, what, case):
-    """run 级状态读不出，或 run 未结束而 jobs 读不出：抛 CommonPartUnreadable（落在「读不出」的口径之内），`what` 点名读不出的那一项，
-    并涵盖实际的情形：值在而不是认得的状态值、jobs 在而形态不对的，不只说缺失。"""
-    raw = {**_state("pending", {"a": {"status": "pending"}}, cloud=cloud), **change}
-    with pytest.raises(CommonPartUnreadable) as raised:
-        common_run_status(raw, cloud=cloud)
-    assert isinstance(raised.value, UNREADABLE_RECORD_ERRORS)
-    assert what in raised.value.what
-    assert case in raised.value.what
-    if what == "job 清单" and not cloud:  # 本机的 jobs 不是列表：整句
-        assert raised.value.what == "job 清单缺失或形态不对"
+@pytest.mark.parametrize("entry", ["common_run_status", "listed_status"])
+@pytest.mark.parametrize("local_change, cloud_change, what", [r[1:] for r in _UNREADABLE_ANY_FORM],
+                         ids=[r[0] for r in _UNREADABLE_ANY_FORM])
+def test_an_unreadable_common_part_says_which_part_in_one_sentence_and_is_listed_without_a_status(
+        cloud, entry, local_change, cloud_change, what):
+    """run 级状态读不出（值在而不是认得的状态值、为 null 或缺席），或 run 未结束而 jobs 读不出：公共部分的解析抛 CommonPartUnreadable
+    （落在「读不出」的口径之内），整句与 `what` 点名读不出的那一项并涵盖实际的情形，不只说缺失；列举时这一行的 run 级状态为 None。"""
+    raw = _state("pending", {"a": {"status": "pending"}}, cloud=cloud)
+    for key, value in (cloud_change if cloud else local_change).items():
+        if value is _ABSENT:
+            raw.pop(key)
+        else:
+            raw[key] = value
+    if entry == "common_run_status":
+        assert _exit(common_run_status, raw, cloud=cloud) == _unreadable(what)
+        assert issubclass(CommonPartUnreadable, UNREADABLE_RECORD_ERRORS)
+    else:
+        assert _exit(listed_status, raw, cloud=cloud) == (type(None), None)
 
 
 @pytest.mark.parametrize("cloud", [False, True], ids=["local", "cloud"])
-@pytest.mark.parametrize("entry, case", [({"status": "queued"}, "不是认得的状态值"), ({"status": None}, "缺失"),
-                                         ({"message": "没有状态"}, "缺失")], ids=["queued", "null", "absent"])
-def test_an_unfinished_run_with_an_unreadable_job_status_is_unreadable(cloud, entry, case):
-    """未结束的 run 里某个 job 的状态缺失或不是认得的取值：公共部分读不出，`what` 点名读不出的是某个 job 的状态，并涵盖实际的情形。"""
+@pytest.mark.parametrize("entry", [{"status": "queued"}, {"status": None}, {"message": "没有状态"}], ids=["queued", "null", "absent"])
+def test_an_unfinished_run_with_an_unreadable_job_status_is_unreadable(cloud, entry):
+    """未结束的 run 里 job b 的状态缺失或不是认得的取值（job a 照常为 running）：公共部分读不出，整句与 `what` 点名读不出的是某个 job
+    的状态，并涵盖实际的情形。"""
     raw = _state("running", {"a": {"status": "running"}, "b": entry}, cloud=cloud)
-    with pytest.raises(CommonPartUnreadable) as raised:
-        common_run_status(raw, cloud=cloud)
-    assert "某个 job 的状态" in raised.value.what
-    assert case in raised.value.what
+    assert _exit(common_run_status, raw, cloud=cloud) == _unreadable("某个 job 的状态缺失或不是认得的状态值")
 
 
 def test_the_local_jobs_must_be_a_list_of_objects_with_a_scope_id():
-    """本机未结束的 run：jobs 不是列表、条目不是对象或没有字符串的 scope_id，公共部分读不出；jobs 不是列表或某个条目的 scope_id 是整数
-    时，`what` 是「job 清单缺失或形态不对」。"""
+    """本机未结束的 run：jobs 不是列表、条目不是对象或没有字符串的 scope_id（含 scope_id 是整数），公共部分读不出，整句与 `what` 都是
+    「job 清单缺失或形态不对」。"""
     for status in ("pending", "running"):
-        for jobs, named in (({"a": {"status": "pending"}}, True), (["a"], False), ([{"status": "pending"}], False),
-                            ([{"scope_id": 3, "status": "pending"}], True)):
-            with pytest.raises(CommonPartUnreadable, match="job 清单") as raised:
-                common_run_status({"status": status, "jobs": jobs}, cloud=False)
-            if named:
-                assert raised.value.what == "job 清单缺失或形态不对", (status, jobs)
+        for jobs in ({"a": {"status": "pending"}}, ["a"], [{"status": "pending"}], [{"scope_id": 3, "status": "pending"}]):
+            got = _exit(common_run_status, {"status": status, "jobs": jobs}, cloud=False)
+            assert got == _unreadable("job 清单缺失或形态不对"), (status, jobs)
     assert common_run_status({"status": "pending", "jobs": []}, cloud=False) is Status.PENDING
 
 
-def test_the_cloud_jobs_must_be_a_map_of_objects_and_the_write_seq_an_integer():
-    with pytest.raises(CommonPartUnreadable, match="job 清单"):
-        common_run_status({"status": "pending", "jobs": [{"scope_id": "a", "status": "pending"}]}, cloud=True)
-    with pytest.raises(CommonPartUnreadable, match="某个 job 的状态"):
-        common_run_status({"status": "pending", "jobs": {"a": "pending"}}, cloud=True)
-    for seq in ("7", Decimal("1.5"), None, True, Decimal("NaN")):
-        with pytest.raises(CommonPartUnreadable, match="写入序号"):
-            common_run_status({"status": "pending", "jobs": {}, "write_seq": seq}, cloud=True)
-    # 写入序号缺席不算读不出（条件取「仍没有这个属性」）；本机的运行态没有写入序号，不核
-    assert common_run_status({"status": "pending", "jobs": {}}, cloud=True) is Status.PENDING
-    assert common_run_status({"status": "pending", "jobs": [], "write_seq": "x"}, cloud=False) is Status.PENDING
+@pytest.mark.parametrize("cloud, raw, expected", [
+    pytest.param(True, {"run_id": "r", "status": "running", "jobs": [{"scope_id": "a", "status": "running"}]},
+                 _unreadable("job 清单缺失或形态不对"), id="running-jobs-a-list"),
+    pytest.param(True, {"status": "pending", "jobs": [{"scope_id": "a", "status": "pending"}]},
+                 _unreadable("job 清单缺失或形态不对"), id="pending-jobs-a-list"),
+    pytest.param(True, {"status": "pending", "jobs": {"a": "pending"}},
+                 _unreadable("某个 job 的状态缺失或不是认得的状态值"), id="pending-an-entry-not-an-object"),
+    *(pytest.param(True, {"run_id": "r", "status": "running", "jobs": {"a": {"status": "running"}}, "write_seq": seq},
+                   _unreadable("写入序号不是整数"), id=f"running-write-seq-{name}")
+      for name, seq in (("x", "x"), ("2.5", Decimal("2.5")), ("null", None))),
+    *(pytest.param(True, {"status": "pending", "jobs": {}, "write_seq": seq}, _unreadable("写入序号不是整数"),
+                   id=f"pending-write-seq-{name}")
+      for name, seq in (("7", "7"), ("1.5", Decimal("1.5")), ("null", None), ("true", True), ("nan", Decimal("NaN")))),
+    # 写入序号缺席不算读不出（条件取「仍没有这个属性」）
+    pytest.param(True, {"run_id": "r", "status": "running", "jobs": {"a": {"status": "running"}}},
+                 _typed(Status.RUNNING), id="running-write-seq-absent"),
+    pytest.param(True, {"run_id": "r", "status": "running", "jobs": {"a": {"status": "running"}}, "write_seq": Decimal(3)},
+                 _typed(Status.RUNNING), id="running-write-seq-3"),
+    pytest.param(True, {"status": "pending", "jobs": {}}, _typed(Status.PENDING), id="pending-write-seq-absent"),
+    # 已结束的不核 jobs 与写入序号
+    pytest.param(True, {"run_id": "r", "status": "passed", "jobs": {"a": {"status": "passed"}}, "write_seq": "x"},
+                 _typed(Status.PASSED), id="passed-write-seq-x"),
+    pytest.param(True, {"run_id": "r", "status": "passed", "jobs": [{"scope_id": "a", "status": "passed"}]},
+                 _typed(Status.PASSED), id="passed-jobs-a-list"),
+    # 本机的运行态没有写入序号，不核
+    pytest.param(False, {"status": "pending", "jobs": [], "write_seq": "x"}, _typed(Status.PENDING), id="local-write-seq-x"),
+])
+def test_the_cloud_jobs_must_be_a_map_of_objects_and_the_write_seq_an_integer(cloud, raw, expected):
+    """云端未结束的条目：jobs 须为 Map、每项须为对象，写入序号在时须为整数，不合即公共部分读不出，整句与 `what` 点名那一项；写入序号
+    缺席与整数都读出 run 级状态。已结束的条目不核这两项，照常读出。"""
+    assert _exit(common_run_status, raw, cloud=cloud) == expected
 
 
 @pytest.mark.parametrize("cloud", [False, True], ids=["local", "cloud"])
-def test_a_record_that_is_not_an_object_is_unreadable(cloud):
-    """运行态本身不是对象：公共部分读不出；是 JSON 的 null 或列表时，`what` 是「运行态不是对象」。"""
-    for raw in (None, [], "pending", 3):
-        with pytest.raises(CommonPartUnreadable) as raised:
-            common_run_status(raw, cloud=cloud)
-        if raw is None or raw == []:
-            assert raised.value.what == "运行态不是对象", raw
+@pytest.mark.parametrize("raw", [None, [], "pending", 3], ids=["json-null", "a-list", "a-string", "a-number"])
+def test_a_record_that_is_not_an_object_is_unreadable(cloud, raw):
+    """运行态本身不是对象（JSON 的 null、列表、字符串或数）：公共部分的解析抛 CommonPartUnreadable（恰是这一类），整句与 `what` 都是
+    「运行态不是对象」；列举时这一行的 run 级状态为 None。"""
+    assert _exit(common_run_status, raw, cloud=cloud) == _unreadable("运行态不是对象")
+    assert _exit(listed_status, raw, cloud=cloud) == (type(None), None)
 
 
 def test_write_seq_of_reads_integers_and_tells_a_null_from_a_missing_attribute():
     assert write_seq_of({}) is None
     assert write_seq_of({"write_seq": Decimal(7)}) == 7 and write_seq_of({"write_seq": 0}) == 0
-    with pytest.raises(CommonPartUnreadable):
-        write_seq_of({"write_seq": None})
+    assert _exit(write_seq_of, {"write_seq": None}) == _unreadable("写入序号不是整数")
 
 
 # ---- 两端都写的计数属性：同一处读法 ----
@@ -160,7 +239,7 @@ def test_state_integer_takes_integers_from_either_store_and_rejects_the_rest():
 
 
 @pytest.mark.parametrize("attrs, readable", [
-    ({"claim_count": "3"}, False),
+    ({"claim_count": "2"}, False),
     ({"claim_count": True}, False),
     ({"claim_count": None}, False),
     ({"high_water_mark": "x"}, False),
@@ -179,9 +258,9 @@ def test_both_run_stores_read_the_counters_alike(tmp_path: Path, ddb_run_store, 
                                         "jobs": {"a": {"status": "running"}}, "write_seq": 0, **attrs})
     stores = (LocalRunStore(tmp_path), ddb_run_store)
     if readable:
-        got = [store.load_run_state("r") for store in stores]
-        assert got[0] == got[1] and (got[0].claim_count, got[0].high_water_mark) == (3, 5)
-        assert type(got[1].claim_count) is int and type(got[1].high_water_mark) is int
+        expected = dataclasses.replace(_expected_state(Status.RUNNING, {"a": Status.RUNNING}, claim_count=3), high_water_mark=5)
+        for store in stores:
+            assert _exit(store.load_run_state, "r") == _typed(expected), type(store).__name__
     else:
         [key] = attrs
         for store in stores:
@@ -189,6 +268,25 @@ def test_both_run_stores_read_the_counters_alike(tmp_path: Path, ddb_run_store, 
                 store.load_run_state("r")
             assert type(raised.value) is ValueError  # 两端同一类，只按约定捕获 ValueError 的调用方两端都接得住
             assert str(raised.value) == f"运行态的 {key} 须为整数"  # 两端同一句，不写读到的值
+
+
+@pytest.mark.parametrize("cloud", [False, True], ids=["local", "cloud"])
+@pytest.mark.parametrize("local_value, cloud_value, expected", [
+    pytest.param(2.5, Decimal("2.5"), Raised(ValueError, "运行态的 claim_count 须为整数"), id="a-fraction"),
+    pytest.param(_ABSENT, _ABSENT, _typed(_expected_state(Status.RUNNING, {"a": Status.RUNNING}, claim_count=0)),
+                 id="absent"),
+    pytest.param(3, Decimal(3), _typed(_expected_state(Status.RUNNING, {"a": Status.RUNNING}, claim_count=3)), id="three"),
+])
+def test_both_run_stores_read_a_claim_count_that_is_absent_as_zero_and_an_integer_as_an_int(tmp_path: Path, ddb_run_store,
+                                                                                            cloud, local_value, cloud_value,
+                                                                                            expected):
+    """未结束的 run 的认领计数：带小数的值两端都抛 ValueError，说明点名字段与规则；缺席读作 0，整数（云端读回是 Decimal）读作 int，
+    其余字段照常读出。"""
+    jobs = {"a": {"status": "running"}} if cloud else [{"scope_id": "a", "status": "running"}]
+    value = cloud_value if cloud else local_value
+    raw = {"run_id": "r", "status": "running", "jobs": jobs, **({} if value is _ABSENT else {"claim_count": value})}
+    store = _stored(tmp_path, ddb_run_store, raw, cloud=cloud)
+    assert _exit(store.load_run_state, "r") == expected
 
 
 # ---- 先按 run 级状态判断是否已结束的读法（`RunStore.load_run_state_unless_finished`）：两个 run store 同一组记录 ----
@@ -274,21 +372,35 @@ def test_a_run_that_does_not_exist_reads_as_none_on_both_run_stores(tmp_path: Pa
     assert ddb_run_store.load_run_state_unless_finished("r") is None
 
 
-@pytest.mark.parametrize("content", [b"{broken", b"\xff\xfe", b"[]", b"null"],
-                         ids=["json", "encoding", "not-an-object", "json-null"])
-def test_a_local_state_file_that_cannot_be_decoded_is_unreadable_with_the_same_error(tmp_path: Path, content):
+# 本机解码不了或不是对象的 run_state.json 内容，与按标识读它时 `_exit` 给出的出口（异常的确切类型与整句）
+_UNDECODABLE_LOCAL_STATE = {
+    "json": (b"{broken", Raised(ValueError, "运行态不是合法的 JSON")),
+    "encoding": (b"\xff\xfe", Raised(ValueError, "运行态不是 UTF-8 编码的文本")),
+    "not-an-object": (b"[]", _unreadable("运行态不是对象")),
+    "json-null": (b"null", _unreadable("运行态不是对象")),
+}
+
+
+def _raise(error: Exception):
+    """抛出给定的异常：让一个结果里带着的异常对象经 `_exit` 写成与抛出时同一种出口。"""
+    raise error
+
+
+@pytest.mark.parametrize("case", list(_UNDECODABLE_LOCAL_STATE))
+def test_a_local_state_file_that_cannot_be_decoded_is_unreadable_with_the_same_error(tmp_path: Path, case):
     """本机 run_state.json 编码不对、JSON 损坏或不是对象（含 JSON 的 null：文件在而内容不是对象即读不出，只有文件不在才算不存在，与
-    列举同一口径）：公共部分读不出，结果带的原异常与 `load_run_state` 抛出的相同，不抛出。"""
+    列举同一口径）：`load_run_state` 抛出产品语言的一句；`load_run_state_unless_finished` 不抛出，结果是读不出、没有状态，带的原异常
+    与前者抛出的类型、整句相同。"""
     from gherkai_core.adapters.run_store.local import LocalRunStore
 
+    content, expected = _UNDECODABLE_LOCAL_STATE[case]
     (tmp_path / "r").mkdir()
     (tmp_path / "r" / "run_state.json").write_bytes(content)
     store = LocalRunStore(tmp_path)
     read = store.load_run_state_unless_finished("r")
-    with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
-        store.load_run_state("r")
-    assert (read.status, read.state, read.unreadable) == (None, None, True)
-    assert type(read.error) is type(raised.value) and str(read.error) == str(raised.value)
+    assert (read.status, read.state, read.unreadable, read.finished) == (None, None, True, False)
+    assert _exit(_raise, read.error) == expected
+    assert _exit(store.load_run_state, "r") == expected
 
 
 def test_a_rest_that_parses_but_a_common_part_that_does_not_is_unreadable_on_both_reads(tmp_path: Path, ddb_run_store):
@@ -301,13 +413,12 @@ def test_a_rest_that_parses_but_a_common_part_that_does_not_is_unreadable_on_bot
         json.dumps({"run_id": "r", "status": "running", "jobs": [{"scope_id": 3, "status": "running"}]}), encoding="utf-8")
     ddb_run_store._table.put_item(Item={"run_id": "r", "item_type": "STATE", "status": "running",
                                         "jobs": {"a": {"status": "running"}}, "write_seq": "x"})
-    for store, what in ((LocalRunStore(tmp_path), "job 清单"), (ddb_run_store, "写入序号")):
+    for store, what in ((LocalRunStore(tmp_path), "job 清单缺失或形态不对"), (ddb_run_store, "写入序号不是整数")):
+        assert _exit(store.load_run_state, "r") == _unreadable(what)
         read = store.load_run_state_unless_finished("r")
-        assert (read.status, read.state) == (None, None)
-        assert isinstance(read.error, CommonPartUnreadable) and what in read.error.what
-        with pytest.raises(CommonPartUnreadable) as raised:
-            store.load_run_state("r")
-        assert str(raised.value) == str(read.error)
+        error = read.error
+        assert (read.status, read.state, Raised(type(error), str(error)), getattr(error, "what", None)) == (
+            None, None, *_unreadable(what))
 
 
 def test_a_finished_run_whose_rest_parses_is_read_whole_without_checking_the_write_seq(ddb_run_store):
@@ -375,7 +486,8 @@ def test_a_wrongly_typed_field_makes_the_whole_state_unreadable_on_both_run_stor
         with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
             store.load_run_state("r")
         if (backend, status, key) == ("local", "running", "scope_id"):
-            assert isinstance(raised.value, CommonPartUnreadable) and "job 清单" in raised.value.what
+            assert (type(raised.value), str(raised.value), raised.value.what) == (
+                CommonPartUnreadable, "job 清单缺失或形态不对", "job 清单缺失或形态不对")
         else:
             # 整句逐字比：只点名字段与所属的 job（本机条目的 scope_id 不是字符串时那个 job 没有可点的名字）；只比结尾照不出插在前面的
             # 类型名
@@ -407,13 +519,13 @@ def test_a_required_field_absent_or_null_makes_a_local_state_unreadable(tmp_path
     (tmp_path / "r").mkdir()
     (tmp_path / "r" / "run_state.json").write_text(json.dumps(raw), encoding="utf-8")
     store = LocalRunStore(tmp_path)
-    with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
-        store.load_run_state("r")
-    assert isinstance(raised.value, CommonPartUnreadable) is (status == "running" and key == "scope_id"), raised.value
-    if not isinstance(raised.value, CommonPartUnreadable):
+    if status == "running" and key == "scope_id":
+        expected = _unreadable("job 清单缺失或形态不对")  # 未结束的 run 的条目缺 scope_id 由公共部分先挡下
+    else:
         # 完整解析的说明点名字段，缺席与为 null 各一句；不是 KeyError 的原文（这一句经 `status`、`explain` 到使用方终端）
         owner = "运行态" if where == "run" else "运行态里 job 条目"
-        assert (type(raised.value), str(raised.value)) == (ValueError, f"{owner}的 {key} {'缺失' if absent else '须为字符串'}")
+        expected = Raised(ValueError, f"{owner}的 {key} {'缺失' if absent else '须为字符串'}")
+    assert _exit(store.load_run_state, "r") == expected
     read = store.load_run_state_unless_finished("r")
     assert (read.finished, read.unreadable) == ((True, False) if status == "failed" else (False, True))
 
@@ -467,16 +579,12 @@ def test_local_jobs_that_are_an_empty_map_or_an_empty_string_are_not_read_as_no_
     assert str(raised.value) == "job 清单缺失或形态不对"
 
 
-@pytest.mark.parametrize("status", ["failed", "running"], ids=["finished", "unfinished"])
-def test_local_jobs_that_are_an_empty_list_read_as_no_jobs(tmp_path: Path, status):
-    """本机运行态的 jobs 是空列表：合乎约定，照常读出，没有 job。"""
-    from gherkai_core.adapters.run_store.local import LocalRunStore
-
-    (tmp_path / "r").mkdir()
-    (tmp_path / "r" / "run_state.json").write_text(json.dumps({"run_id": "r", "status": status, "jobs": []}),
-                                                    encoding="utf-8")
-    state = LocalRunStore(tmp_path).load_run_state("r")
-    assert (state.run_id, state.status, state.jobs) == ("r", Status(status), {})
+@pytest.mark.parametrize("status, read_status", [("failed", Status.FAILED), ("running", Status.RUNNING)],
+                         ids=["finished", "unfinished"])
+def test_local_jobs_that_are_an_empty_list_read_as_no_jobs(tmp_path: Path, status, read_status):
+    """本机运行态的 jobs 是空列表：合乎约定，照常读出整份运行态，没有 job，没有写下的可省字段读作 None、认领计数读作 0。"""
+    store = _stored(tmp_path, None, {"run_id": "r", "status": status, "jobs": []}, cloud=False)
+    assert _exit(store.load_run_state, "r") == _typed(_expected_state(read_status, {}))
 
 
 def _drop_job_status(raw: dict) -> None:
@@ -512,16 +620,10 @@ def test_a_full_parse_given_an_unreadable_run_status_says_the_common_part_senten
     from gherkai_core.serialize import run_state_from_raw
 
     for cloud in (False, True):
-        for change, case in ((_set(status="cancelled"), "不是认得的状态值"), (lambda raw: raw.pop("status"), "缺失")):
+        for change in (_set(status="cancelled"), lambda raw: raw.pop("status")):
             raw = _state("failed", {"a": {"status": "failed"}}, cloud=cloud)
             change(raw)
-            with pytest.raises(ValueError) as raised:
-                run_state_from_raw(raw, cloud=cloud)
-            with pytest.raises(CommonPartUnreadable) as common:
-                common_run_status(raw, cloud=cloud)
-            assert (type(raised.value), str(raised.value)) == (ValueError, common.value.what)
-            assert "run 级状态" in str(raised.value)
-            assert case in str(raised.value)
+            assert _exit(run_state_from_raw, raw, cloud=cloud) == Raised(ValueError, "run 级状态缺失或不是认得的状态值"), raw
 
 
 def test_mixed_scope_id_types_in_a_finished_local_state_are_unreadable():
@@ -529,43 +631,27 @@ def test_mixed_scope_id_types_in_a_finished_local_state_are_unreadable():
     交给排序与组装（那里会以 TypeError 出现在终端上）。"""
     from gherkai_core.serialize import run_state_from_dict
 
-    with pytest.raises(ValueError, match="scope_id 须为字符串"):
-        run_state_from_dict({"run_id": "r", "status": "passed",
-                             "jobs": [{"scope_id": "a", "status": "passed"}, {"scope_id": 1, "status": "passed"}]})
+    raw = {"run_id": "r", "status": "passed",
+           "jobs": [{"scope_id": "a", "status": "passed"}, {"scope_id": 1, "status": "passed"}]}
+    assert _exit(run_state_from_dict, raw) == Raised(ValueError, "运行态里 job 条目的 scope_id 须为字符串")
 
 
-def test_optional_string_fields_absent_or_null_read_as_none_on_both_run_stores(tmp_path: Path, ddb_run_store):
-    """可省的字符串字段缺席或为 null 都读作 None（本机写端把没有会话的 job 写成 null），两端读出的运行态相同。"""
-    from gherkai_core.adapters.run_store.local import LocalRunStore
-
-    nulls = {"session_id": None, "claimed_at": None, "result_id": None, "message": None}
-    jobs = {"a": {"status": "running", **nulls}, "b": {"status": "pending"}}
-    local_raw = _state("running", jobs, cloud=False, started_at=None, message=None)
-    cloud_raw = _state("running", jobs, cloud=True, started_at=None, message=None)
-    (tmp_path / "r").mkdir()
-    (tmp_path / "r" / "run_state.json").write_text(json.dumps(local_raw), encoding="utf-8")
-    ddb_run_store._table.put_item(Item={**cloud_raw, "item_type": "STATE"})
-    got = [store.load_run_state("r") for store in (LocalRunStore(tmp_path), ddb_run_store)]
-    assert got[0] == got[1]
-    assert (got[0].started_at, got[0].ended_at, got[0].message) == (None, None, None)
-    assert all((js.session_id, js.claimed_at, js.result_id, js.message) == (None, None, None, None) for js in got[0].jobs.values())
+# 可省的七项字符串字段：run 级的起止时刻与说明，job 条目的会话标识、认领时刻、点名明细的标识与说明
+_OPTIONAL_RUN_STRINGS = ("started_at", "ended_at", "message")
+_OPTIONAL_JOB_STRINGS = ("session_id", "claimed_at", "result_id", "message")
 
 
-def test_an_empty_optional_string_reads_back_as_itself_on_both_run_stores(tmp_path: Path, ddb_run_store):
-    """可省的字符串字段是空串时两端都原样读回空串，不当作缺席：读作 None 的只有缺席与 null。"""
-    from gherkai_core.adapters.run_store.local import LocalRunStore
-
-    jobs = {"a": {"status": "running", "session_id": "", "claimed_at": "", "result_id": "", "message": ""}}
-    (tmp_path / "r").mkdir()
-    (tmp_path / "r" / "run_state.json").write_text(
-        json.dumps(_state("running", jobs, cloud=False, started_at="", ended_at="", message="")), encoding="utf-8")
-    ddb_run_store._table.put_item(Item={**_state("running", jobs, cloud=True, started_at="", ended_at="", message=""),
-                                        "item_type": "STATE"})
-    got = [store.load_run_state("r") for store in (LocalRunStore(tmp_path), ddb_run_store)]
-    assert got[0] == got[1]
-    assert (got[0].started_at, got[0].ended_at, got[0].message) == ("", "", "")
-    js = got[0].jobs["a"]
-    assert (js.session_id, js.claimed_at, js.result_id, js.message) == ("", "", "", "")
+@pytest.mark.parametrize("cloud", [False, True], ids=["local", "cloud"])
+@pytest.mark.parametrize("written, read_back", [(_ABSENT, None), (None, None), ("", "")], ids=["absent", "null", "empty"])
+def test_optional_string_fields_absent_or_null_read_as_none_and_empty_reads_back_as_itself_on_both_run_stores(
+        tmp_path: Path, ddb_run_store, cloud, written, read_back):
+    """可省的七项字符串字段全部缺席或全部为 null（本机写端把没有会话的 job 写成 null）：两端都读作 None；全部为空串：两端都原样读回
+    空串，不当作缺席。其余字段照常读出，两端读出的整份运行态相同。"""
+    run_fields = {} if written is _ABSENT else dict.fromkeys(_OPTIONAL_RUN_STRINGS, written)
+    job = {"status": "running", **({} if written is _ABSENT else dict.fromkeys(_OPTIONAL_JOB_STRINGS, written))}
+    jobs = {"a": job} if cloud else [{"scope_id": "a", **job}]
+    store = _stored(tmp_path, ddb_run_store, {"run_id": "r", "status": "running", "jobs": jobs, **run_fields}, cloud=cloud)
+    assert _exit(store.load_run_state, "r") == _typed(_expected_state(Status.RUNNING, {"a": Status.RUNNING}, text=read_back))
 
 
 # ---- 各条件写入口判断 run 是否已结束只看 run 级状态：两个 run store 同一组记录 ----
@@ -614,147 +700,93 @@ def test_every_conditional_write_reads_a_finished_run_by_its_run_status_on_both_
         assert raw() == before
 
 
-def _count_file_reads(monkeypatch, path: Path) -> list:
-    """记下以读的方式打开 path 的每一次，打开照常执行：经 `io.open` 与内建的 `open` 的（pathlib 的 read_text 与 read_bytes 都经前者）
-    记下 mode；经 `os.open` 以只读方式打开、得到的描述符与 path 是同一个文件的（含相对于目录描述符打开的）记 "os.open"。"""
-    import builtins
-    import io
-    import os
-
-    reads: list = []
-    real_open, real_os_open, target = io.open, os.open, os.path.realpath(path)
-
-    def counting_open(file, mode="r", *args, **kw):
-        if (isinstance(file, (str, bytes, os.PathLike)) and not any(c in mode for c in "wax+")
-                and os.path.realpath(os.fsdecode(file)) == target):
-            reads.append(mode)
-        return real_open(file, mode, *args, **kw)
-
-    def counting_os_open(file, flags, *args, **kw):
-        fd = real_os_open(file, flags, *args, **kw)
-        if not flags & (os.O_WRONLY | os.O_RDWR):
-            try:
-                same = os.path.samestat(os.fstat(fd), os.stat(target))
-            except OSError:
-                same = False
-            if same:
-                reads.append("os.open")
-        return fd
-
-    monkeypatch.setattr(io, "open", counting_open)
-    monkeypatch.setattr(builtins, "open", counting_open)
-    monkeypatch.setattr(os, "open", counting_os_open)
-    return reads
+# 终态写的三种参数错误与说明：不依赖运行态，在读运行态之前就核
+_BAD_COMMITS = [
+    ("empty", [], "终态写至少要给出一个 job"),
+    ("scope-id-twice", [JobState("a", Status.PASSED), JobState("a", Status.FAILED)], "终态写里 job a 出现了不止一次"),
+    ("not-terminal", [JobState("a", Status.RUNNING)], "终态写只记终态，job a 的状态是 running"),
+]
 
 
-def _count_get_items(ddb_run_store) -> tuple[list, object]:
-    """记下这个 DynamoDBRunStore 的表发出的每一次 GetItem（记下请求的键，在组装请求之前记），返回（记录, 停止记录的函数）。"""
-    calls: list = []
-    events = ddb_run_store._table.meta.client.meta.events
-
-    def record(params, **_):
-        calls.append(params["Key"])
-
-    events.register("before-parameter-build.dynamodb.GetItem", record)
-    return calls, lambda: events.unregister("before-parameter-build.dynamodb.GetItem", record)
-
-
-def test_a_commit_with_bad_arguments_is_rejected_before_the_run_is_found_finished(tmp_path: Path, ddb_run_store):
-    """终态写不依赖运行态的参数校验先于读运行态（`run_status.check_commit_write`）：run 已结束、其余部分坏了时，空的、重复的与不是终态的
-    参数照样抛 ValueError，不因 run 已结束而按已结束放过；运行态一次也不读（本机不打开 run_state.json，云端不发 GetItem），读取本身会
-    失败时调用方收到的也是参数错误；记录不动。"""
-    from gherkai_core.model import JobState
-
-    bad_arguments = ([], [JobState("a", Status.PASSED), JobState("a", Status.FAILED)], [JobState("a", Status.RUNNING)])
-    for store, raw in _ended_with_a_damaged_rest(tmp_path, ddb_run_store, "without-jobs"):
-        before = raw()
-        for bad in bad_arguments:
-            with pytest.MonkeyPatch.context() as mp:
-                if store is ddb_run_store:
-                    reads, stop = _count_get_items(ddb_run_store)
-                else:
-                    reads, stop = _count_file_reads(mp, tmp_path / "r" / "run_state.json"), lambda: None
-                try:
-                    with pytest.raises(ValueError) as raised:
-                        store.commit_job_states("r", bad, ended_at="t")
-                finally:
-                    stop()
-            assert type(raised.value) is ValueError, (type(store).__name__, bad)
-            assert reads == [], (type(store).__name__, bad)
-        assert raw() == before
+@pytest.mark.parametrize("bad, message", [r[1:] for r in _BAD_COMMITS], ids=[r[0] for r in _BAD_COMMITS])
+@pytest.mark.parametrize("cloud", [False, True], ids=["local", "cloud"])
+def test_a_commit_with_bad_arguments_is_rejected_before_the_run_is_found_finished(tmp_path: Path, ddb_run_store, monkeypatch,
+                                                                                 cloud, bad, message):
+    """终态写不依赖运行态的参数校验先于读运行态（`run_status.check_commit_write`）：run 已结束（aborted）而没有 jobs 时，空的、同一个
+    scope_id 出现两次的与不是终态的参数照样抛 ValueError（类型恰为它），说明点名错在哪里，不因 run 已结束而返回 ALREADY_ENDED；运行态
+    一次也不读（本机不打开 run_state.json，云端不发任何请求），读取本身会失败时调用方收到的也是参数错误；记录不动。"""
+    local, remote = _ended_with_a_damaged_rest(tmp_path, ddb_run_store, "without-jobs")
+    store, raw = remote if cloud else local
+    before = raw()
+    requests = aws_requests(monkeypatch)
+    with opened_files(tmp_path) as opens:
+        got = _exit(store.commit_job_states, "r", bad, ended_at="t")
+    assert (got, list(requests), opens) == (Raised(ValueError, message), [], [])
+    assert raw() == before
 
 
+def _unfinished_record(tmp_path: Path, ddb_run_store, backend: str, raw: dict) -> tuple:
+    """把一份未结束的运行态按 backend 写进 run store，返回（run store, 读原始记录的函数：本机读文件字节，云端读整个 STATE 条目）。"""
+    store = _stored(tmp_path, ddb_run_store, raw, cloud=backend == "cloud")
+    if backend == "cloud":
+        return store, lambda: _cloud_state(ddb_run_store)
+    return store, lambda: (tmp_path / "r" / "run_state.json").read_bytes()
+
+
+# 读记录的条件写入口：(编号, 后端, 调用)。云端执行中的写对不在 Map 里的 job c 条件不成立，据带回的条目判断 run 是否已结束
+_WRITES_THAT_READ = {
+    "local-end_run": ("local", lambda s: s.end_run("r", RUN_ENDINGS["settle-past-deadline"], ended_at="t")),
+    "local-commit_job_states": ("local", lambda s: s.commit_job_states("r", [JobState("b", Status.PASSED)], ended_at="t")),
+    "local-update_job_state": ("local", lambda s: s.update_job_state("r", JobState("b", Status.RUNNING))),
+    "local-try_claim_job": ("local", lambda s: s.try_claim_job("r", "b", claimed_at="t2")),
+    "local-project_state": ("local", lambda s: s.project_state("r", _projection_of_b())),
+    "cloud-end_run": ("cloud", lambda s: s.end_run("r", RUN_ENDINGS["settle-past-deadline"], ended_at="t")),
+    "cloud-commit_job_states": ("cloud", lambda s: s.commit_job_states("r", [JobState("b", Status.PASSED)], ended_at="t")),
+    "cloud-update_job_state": ("cloud", lambda s: s.update_job_state("r", JobState("c", Status.RUNNING))),
+}
+# 未结束而公共部分读不出的两份记录与那一句：本机 job 的 scope_id 是整数，云端写入序号不是整数
+_UNREADABLE_COMMON_PART = {
+    "local": ({"run_id": "r", "status": "running",
+               "jobs": [{"scope_id": 3, "status": "running"}, {"scope_id": "b", "status": "pending"}]},
+              "job 清单缺失或形态不对"),
+    "cloud": ({"run_id": "r", "status": "running", "write_seq": "x",
+               "jobs": {"a": {"status": "running"}, "b": {"status": "pending"}}},
+              "写入序号不是整数"),
+}
+
+
+@pytest.mark.parametrize("entry", list(_WRITES_THAT_READ))
 def test_an_unfinished_run_whose_state_cannot_be_read_is_unreadable_on_every_conditional_write_that_reads_it(tmp_path: Path,
-                                                                                                         ddb_run_store):
-    """run 未结束而公共部分读不出（本机 job 的 scope_id 不是字符串，云端写入序号不是整数）：读记录的条件写入口（两个 adapter 的结束写与
-    终态写、云端条件不成立的执行中的写，本机的每个写入口）照常按读不出抛出，抛的与 `load_run_state` 对同一条记录抛出的相同（公共部分的
-    `CommonPartUnreadable`、同一句），处置与显示完整运行态的命令因而说同一句；不按已结束返回；记录不动。"""
-    from gherkai_core.adapters.run_store.local import LocalRunStore
-    from gherkai_core.model import JobState
-    from gherkai_core.run_status import RUN_ENDINGS
-
-    (tmp_path / "r").mkdir()
-    local_path = tmp_path / "r" / "run_state.json"
-    local_path.write_text(json.dumps({"run_id": "r", "status": "running",
-                                      "jobs": [{"scope_id": 3, "status": "running"}, {"scope_id": "b", "status": "pending"}]}),
-                          encoding="utf-8")
-    ddb_run_store._table.put_item(Item={"run_id": "r", "item_type": "STATE", "status": "running", "write_seq": "x",
-                                        "jobs": {"a": {"status": "running"}, "b": {"status": "pending"}}})
-    local = LocalRunStore(tmp_path)
-    before = {"local": local_path.read_bytes(), "cloud": _cloud_state(ddb_run_store)}
-
-    def raises_what_load_run_state_raises(store, write) -> None:
-        with pytest.raises(CommonPartUnreadable) as loaded:
-            store.load_run_state("r")
-        with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
-            write()
-        assert (type(raised.value), str(raised.value)) == (CommonPartUnreadable, str(loaded.value))
-
-    for store in (local, ddb_run_store):
-        raises_what_load_run_state_raises(store, lambda: store.end_run("r", RUN_ENDINGS["settle-past-deadline"], ended_at="t"))
-        raises_what_load_run_state_raises(
-            store, lambda: store.commit_job_states("r", [JobState("b", Status.PASSED)], ended_at="t"))
-    # 云端执行中的写对不在 Map 里的 job 条件不成立，据带回的条目判断 run 是否已结束
-    raises_what_load_run_state_raises(ddb_run_store, lambda: ddb_run_store.update_job_state("r", JobState("c", Status.RUNNING)))
-    for write in (lambda: local.update_job_state("r", JobState("b", Status.RUNNING)),
-                  lambda: local.try_claim_job("r", "b", claimed_at="t2"),
-                  lambda: local.project_state("r", _projection_of_b())):
-        raises_what_load_run_state_raises(local, write)
-    assert {"local": local_path.read_bytes(), "cloud": _cloud_state(ddb_run_store)} == before
+                                                                                                         ddb_run_store,
+                                                                                                         entry):
+    """run 未结束而公共部分读不出（本机 job 的 scope_id 是整数 3，云端写入序号是 "x"）：读记录的条件写入口（两个 adapter 的结束写与
+    终态写、云端条件不成立的执行中的写，本机的每个写入口）照常按读不出抛 CommonPartUnreadable，整句与 `what` 都点名读不出的那一项
+    （本机「job 清单缺失或形态不对」，云端「写入序号不是整数」），与 `load_run_state` 对同一条记录抛出的相同，处置与显示完整运行态的
+    命令因而说同一句；不按已结束返回；记录不动。"""
+    backend, write = _WRITES_THAT_READ[entry]
+    record, what = _UNREADABLE_COMMON_PART[backend]
+    store, raw = _unfinished_record(tmp_path, ddb_run_store, backend, record)
+    before = raw()
+    assert _exit(write, store) == _unreadable(what)
+    assert _exit(store.load_run_state, "r") == _unreadable(what)
+    assert raw() == before
 
 
+@pytest.mark.parametrize("entry", [e for e in _WRITES_THAT_READ if e != "cloud-update_job_state"])
 def test_an_unfinished_run_whose_rest_cannot_be_parsed_is_unreadable_on_every_conditional_write_that_reads_it(tmp_path: Path,
-                                                                                                           ddb_run_store):
-    """run 未结束、公共部分读得出而其余部分按本格式解析不了（认领计数不是整数）：读记录的条件写入口（本机的五个写入口，云端的结束写与
-    终态写）都抛 ValueError，说明点名认领计数与规则，与 `load_run_state` 对同一条记录抛出的相同；不按已结束返回；记录不动。"""
-    from gherkai_core.adapters.run_store.local import LocalRunStore
-    from gherkai_core.model import JobState
-    from gherkai_core.run_status import RUN_ENDINGS
-
+                                                                                                           ddb_run_store,
+                                                                                                           entry):
+    """run 未结束、公共部分读得出而其余部分按本格式解析不了（认领计数是 "many"）：读记录的条件写入口（本机的五个写入口，云端的结束写与
+    终态写）都抛 ValueError（类型恰为它），说明是「运行态的 claim_count 须为整数」，与 `load_run_state` 对同一条记录抛出的相同；不按
+    已结束返回；记录不动。"""
+    backend, write = _WRITES_THAT_READ[entry]
     jobs = {"a": {"status": "running", "claimed_at": "t1"}, "b": {"status": "pending"}}
-    (tmp_path / "r").mkdir()
-    local_path = tmp_path / "r" / "run_state.json"
-    local_path.write_text(json.dumps(_state("running", jobs, cloud=False, claim_count="many")), encoding="utf-8")
-    ddb_run_store._table.put_item(Item={**_state("running", jobs, cloud=True, claim_count="many"), "item_type": "STATE"})
-    local = LocalRunStore(tmp_path)
-    before = {"local": local_path.read_bytes(), "cloud": _cloud_state(ddb_run_store)}
-    writes = [(local, lambda: local.end_run("r", RUN_ENDINGS["settle-past-deadline"], ended_at="t")),
-              (local, lambda: local.commit_job_states("r", [JobState("b", Status.PASSED)], ended_at="t")),
-              (local, lambda: local.update_job_state("r", JobState("b", Status.RUNNING))),
-              (local, lambda: local.try_claim_job("r", "b", claimed_at="t2")),
-              (local, lambda: local.project_state("r", _projection_of_b())),
-              (ddb_run_store, lambda: ddb_run_store.end_run("r", RUN_ENDINGS["settle-past-deadline"], ended_at="t")),
-              (ddb_run_store, lambda: ddb_run_store.commit_job_states("r", [JobState("b", Status.PASSED)], ended_at="t"))]
-    for store, write in writes:
-        with pytest.raises(ValueError) as raised:
-            write()
-        assert type(raised.value) is ValueError
-        assert "claim_count" in str(raised.value)
-        assert "须为整数" in str(raised.value)
-        with pytest.raises(ValueError) as loaded:
-            store.load_run_state("r")
-        assert str(raised.value) == str(loaded.value)
-    assert {"local": local_path.read_bytes(), "cloud": _cloud_state(ddb_run_store)} == before
+    store, raw = _unfinished_record(tmp_path, ddb_run_store, backend,
+                                    _state("running", jobs, cloud=backend == "cloud", claim_count="many"))
+    before = raw()
+    assert _exit(write, store) == Raised(ValueError, "运行态的 claim_count 须为整数")
+    assert _exit(store.load_run_state, "r") == Raised(ValueError, "运行态的 claim_count 须为整数")
+    assert raw() == before
 
 
 def _cloud_state(ddb_run_store) -> dict:
@@ -771,8 +803,8 @@ def _projection_of_b():
 
 @pytest.mark.parametrize("content", [b"null", b"[]"], ids=["json-null", "not-an-object"])
 def test_a_local_state_file_that_is_not_an_object_is_unreadable_on_every_write(tmp_path: Path, content):
-    """本机 run_state.json 在而内容不是对象（含 JSON 的 null）：各写入口按读不出抛出，不当作运行态不存在（不抛 FileNotFoundError、不按
-    写不成返回 False）；文件不动。只有文件不在才算不存在。"""
+    """本机 run_state.json 在而内容不是对象（含 JSON 的 null）：各写入口按读不出抛出 CommonPartUnreadable（恰是这一类），整句是「运行态
+    不是对象」，不当作运行态不存在（不抛 FileNotFoundError、不按写不成返回 False）；文件不动。只有文件不在才算不存在。"""
     from gherkai_core.adapters.run_store.local import LocalRunStore
     from gherkai_core.model import JobState
     from gherkai_core.run_status import RUN_ENDINGS
@@ -785,6 +817,5 @@ def test_a_local_state_file_that_is_not_an_object_is_unreadable_on_every_write(t
                   lambda: store.update_job_state("r", JobState("a", Status.RUNNING)),
                   lambda: store.try_claim_job("r", "a", claimed_at="t2"),
                   lambda: store.project_state("r", _projection_of_b())):
-        with pytest.raises(CommonPartUnreadable):
-            write()
+        assert _exit(write) == _unreadable("运行态不是对象")
     assert (tmp_path / "r" / "run_state.json").read_bytes() == content

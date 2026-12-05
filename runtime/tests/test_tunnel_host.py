@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -229,13 +230,19 @@ def test_watch_notes_once_per_change_of_kind_not_per_message():
 
 def test_watch_reads_whether_the_run_ended_by_its_run_status_on_a_real_runs_table(monkeypatch):
     """经生产的 DynamoDBRunStore（moto）读：run 级状态已是终态而其余部分坏了（没有 jobs）的记录读作已结束，按记录里的状态结束轮询
-    （ADR 0054 决策六末条：run 是否结束只看 run 级状态）；未结束而公共部分读不出（写入序号不是整数）的按读失败记一句、继续轮询到到点
-    时刻。"""
+    （ADR 0054 决策六末条：run 是否结束只看 run 级状态）；未结束而公共部分读不出（写入序号不是整数）的按读失败记一句、继续轮询：一直读不出
+    时到点之前每一轮各读一次、到点结束，之后读到终态时按它结束。读失败的那一句只记一次。对 runs 表发出的请求整份比对。"""
     import boto3
     from moto import mock_aws
 
     from gherkai_core.adapters.run_store.ddb import DynamoDBRunStore
 
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+    from _exits import AwsRequest, aws_requests
+
+    unreadable = {"run_id": "r1", "item_type": "STATE", "status": "running", "write_seq": "x", "jobs": {"a": {"status": "running"}}}
+    state_read = AwsRequest("dynamodb", "GetItem", {"TableName": "tbl", "Key": {"run_id": "r1", "item_type": "STATE"},
+                                                    "ConsistentRead": True})
     for k, v in {"AWS_ACCESS_KEY_ID": "testing", "AWS_SECRET_ACCESS_KEY": "testing", "AWS_SESSION_TOKEN": "testing",
                  "AWS_DEFAULT_REGION": "us-east-1"}.items():
         monkeypatch.setenv(k, v)
@@ -250,11 +257,31 @@ def test_watch_reads_whether_the_run_ended_by_its_run_status_on_a_real_runs_tabl
         clock, notes = _Clock(T0), []
         assert _watch(store, clock, notes) == tunnel_host.WatchEnd(reason="run_ended", status=Status.ABORTED)
         assert notes == []
-        table.put_item(Item={"run_id": "r1", "item_type": "STATE", "status": "running", "write_seq": "x",
-                             "jobs": {"a": {"status": "running"}}})
+
+        table.put_item(Item=unreadable)
         clock, notes = _Clock(CLOSES_AT - timedelta(seconds=7)), []
-        assert _watch(store, clock, notes) == tunnel_host.WatchEnd(reason="past_closes_at", status=None)
-        assert notes == ["读 run 的状态失败（写入序号不是整数），继续轮询"]
+        requests = aws_requests(monkeypatch)
+        got = _watch(store, clock, notes)
+        assert (got, notes, list(requests)) == (tunnel_host.WatchEnd(reason="past_closes_at", status=None),
+                                                ["读 run 的状态失败（写入序号不是整数），继续轮询"], [state_read] * 3)
+
+        table.put_item(Item=unreadable)
+        ended = {"run_id": "r1", "item_type": "STATE", "status": "aborted", "write_seq": 4}
+        clock, notes = _Clock(CLOSES_AT - timedelta(seconds=7)), []
+        real_sleep = clock.sleep
+
+        def sleep_then_end_once(s: float) -> None:
+            real_sleep(s)
+            if len(clock.sleeps) == 1:
+                table.put_item(Item=ended)
+
+        clock.sleep = sleep_then_end_once
+        requests.clear()
+        got = _watch(store, clock, notes)
+        # 两次读之间的那一次写是用例在第一次等待里改写的记录
+        assert (got, notes, list(requests)) == (
+            tunnel_host.WatchEnd(reason="run_ended", status=Status.ABORTED), ["读 run 的状态失败（写入序号不是整数），继续轮询"],
+            [state_read, AwsRequest("dynamodb", "PutItem", {"TableName": "tbl", "Item": ended}), state_read])
 
 
 def test_watch_retries_store_assembly_on_the_next_round():

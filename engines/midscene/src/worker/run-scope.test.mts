@@ -921,22 +921,15 @@ test("--match-steps: 真入口按 {keyword, text} 回答四态——Then 后只�
   assert.equal(got[4], null);
 });
 
-test("--match-steps: 输入不合契约（裸字符串数组、缺 keyword 键、不是 JSON、不属 JSON 的字面量、不是 UTF-8 的字节）时真入口以 2 退出、stdout 不出结果，stderr 只有输入不合形态那一句、没有 fatal 行或堆栈（ADR 0036 决策 4）", async () => {
-  const { MATCH_INPUT_MISMATCH } = await import("./deterministic.mjs");
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "GHERKAI_STEPS_DIR"));  // stderr 里没有加载 steps 的那一行
-  for (const payload of [Buffer.from('["https://bare.example/"]'), Buffer.from('[{"text": "https://bare.example/"}]'), Buffer.from("not json"),
-    Buffer.from('[{"keyword": "Given", "text": "x", "note": NaN}]'),
+test("--match-steps: 输入不合契约（裸字符串数组、缺 keyword 键、不是数组、不是 JSON、不属 JSON 的字面量、不是 UTF-8 的字节）时真入口以 2 退出、stdout 为空，stderr 恰是输入不合形态那一句、没有 fatal 行或堆栈（ADR 0036 决策 4）", async () => {
+  // 不设 GHERKAI_STEPS_DIR（workerEnv 不继承它）：stderr 里没有加载 steps 的那一行
+  for (const payload of [Buffer.from('["x"]'), Buffer.from('["https://bare.example/"]'),
+    Buffer.from('[{"text": "x"}]'), Buffer.from('[{"text": "https://bare.example/"}]'), Buffer.from("{}"),
+    Buffer.from("hello"), Buffer.from("not json"), Buffer.from('[{"keyword": "Given", "text": "x", "note": NaN}]'),
     Buffer.concat([Buffer.from('[{"keyword": "Given", "text": "x'), Buffer.from([0xff]), Buffer.from('"}]')])]) {
-    const proc = spawn(process.execPath, [path.join(import.meta.dirname, "..", "bin.mts"), "--match-steps"],
-      { stdio: ["pipe", "pipe", "pipe"], env });
-    proc.stdin.end(payload);
-    const out: Buffer[] = []; const err: Buffer[] = [];
-    proc.stdout.on("data", (c) => out.push(c)); proc.stderr.on("data", (c) => err.push(c));
-    const code: number = await new Promise((r) => proc.on("close", r));
-    const stderr = Buffer.concat(err).toString("utf-8");
-    assert.equal(code, 2, `${payload}：stderr=${stderr}`);
-    assert.equal(Buffer.concat(out).length, 0, `${payload}：stdout 不该有结果`);
-    assert.equal(stderr, `worker: ${MATCH_INPUT_MISMATCH}\n`, `${payload}`);
+    assert.deepStrictEqual(await midsceneWorkerExit(["--match-steps"], { stdin: payload }),
+      { code: 2, signal: null, stdout: "", stderr: "worker: 匹配查询的输入不合这个 worker 的 worker 协议版本 2 的形态，没有回答。\n" },
+      payload.toString("latin1"));
   }
 });
 
@@ -946,77 +939,53 @@ test("--match-steps: 输入不合契约（裸字符串数组、缺 keyword 键�
 // 且「不建会话、不读 stdin、零费用」只有真实运行才看得见——本测试不喂 stdin、不给 AWS 凭证，照样该以退出码 0 结束。
 // 起源码形态的 bin 要有 TS 转译能力：`--import tsx` 传绝对 URL（与 cwd 无关），不靠 Node 原生 type stripping
 // （那要 Node ≥22.18，而包只声明 >=22——同 user-steps.test.mts 的真实运行层）。
-test("--capabilities: 一个 JSON 对象即以退出码 0 结束；七键含 targets/deterministic_steps/model_id/session_warmup；min_grace_s 是两条收尾路径各自之和的较大者、当前为 63.5s", async () => {
+test("--capabilities: 退出码 0、标准错误为空，标准输出恰是一行自述对象：schema_version 为 2，七键含 targets/deterministic_steps/model_id/session_warmup，min_grace_s 是两条收尾路径各自之和的较大者、当前为 63.5s", async () => {
+  // 整份自述与下面写出的对象逐字相等（环境只继承 workerEnv 的几项：不设 MIDSCENE_MODEL_ID 与 GHERKAI_STEPS_DIR，model_id 是缺省的
+  // 模型，清单只有脚手架自身的条目，与 Nova 侧对齐）。
+  // - 键集恰为七个（ADR 0036「5.」、0049 决策 1、0051 决策 13）：多一个键就意味着自述契约变了（组合根核 schema_version 的前提），
+  //   少一个则消费侧读到 undefined；清单并入本对象后不再有独立的清单 flag（同 ADR 被拒方案「每个自述项一个独立 flag」）。
+  // - schema_version 是 worker 协议版本 2：match 查询条目改为对象而递增（ADR 0024）；本对象上增键本身不升版（0049 决策 1）。
+  // - 测试目标（ADR 0049 决策 1、2）：桌面网页，加 Android 与 iOS 的网页与应用；设备条目带 max_session_s，桌面条目不带。键是协议面的
+  //   snake_case（ui_kinds / max_session_s，不是注册面的 uiKinds），与 Nova 侧形状相同，CLI 的契约校验对两侧同一道。
+  // - deterministic_steps 是注册表清单（ADR 0036「2.」），内建脚手架的注册副作用只在真进程里发生；脚手架只有内建导航一条（ADR 0020
+  //   第 2、3 条）：整句为地址、只接 Given / When。条目的目标由句柄推出（ADR 0050 决策 1）：内建导航有 playwright 句柄与两个
+  //   webdriver 条目（网页、应用），即桌面网页加两种设备的网页与应用；原样报出、不与顶层求交（ADR 0049 决策 3）。
+  // - model_id 是起 job 时交给 Midscene SDK 的那个模型名（ADR 0036「5.」：doctor 据此显示当前模型；覆盖时跟着变由下面
+  //   MIDSCENE_MODEL_ID 那一条核）；session_warmup 为 true（ADR 0051 决策 13）。
+  const webAndApp = ["web", "app"];
+  const expected = {
+    schema_version: 2, engine: "midscene", min_grace_s: 63.5,
+    targets: [
+      { device: "desktop", ui_kinds: ["web"] },
+      { device: "android", ui_kinds: webAndApp, max_session_s: 8880 },
+      { device: "ios", ui_kinds: webAndApp, max_session_s: 8880 },
+    ],
+    deterministic_steps: [{
+      pattern: String.raw`^[ \t\r\n\f\v\u00a0\u3000]*(?![^" \t\r\n\f\v\u00a0\u3000]*[.,;:!?)\]}。，、；：！？）】」』〉》］｝〕．…”’〗][ \t\r\n\f\v\u00a0\u3000]*$)(?<q1>"?)(?<url>[A-Za-z][A-Za-z0-9+.\-]*://[^" \t\r\n\f\v\u00a0\u3000]+)(?<q2>")?[ \t\r\n\f\v\u00a0\u3000]*$`,
+      description: "内建导航：整句只是一个地址时直接打开它（网页目标只接受 http(s) 地址；应用目标上经 DeepLink 交给被测应用）",
+      example: `Given "https://www.wikipedia.org/"`,
+      keywords: ["Given", "When"],
+      targets: [{ device: "desktop", ui_kinds: ["web"] }, { device: "android", ui_kinds: webAndApp }, { device: "ios", ui_kinds: webAndApp }],
+    }],
+    model_id: "us.openai.gpt-5.6-terra", session_warmup: true,
+  };
+  assert.deepStrictEqual(await midsceneWorkerExit(["--capabilities"]),
+    { code: 0, signal: null, stdout: JSON.stringify(expected) + "\n", stderr: "" });
+  // 自报的两个数由常量算出（改某段预算、下限自动跟着走；见 run-scope.mts minGraceSeconds 注释）：两条收尾路径各自求和、取较大者
+  // （ADR 0049 决策 5、ADR 0051 决策 5：一个 job 只走其中一条，不相加）；设备目标的单次会话上限是远程访问会话的硬上限 9000 减 120
+  // （ADR 0049 决策 4）。这几句挡的是常量的漂移：某段预算改了而上面写出的 63.5 没有跟着改即失败。63.5 变了意味着 grace 下限变了
+  // （ADR 0024 grace 硬约束的红线，且组合根与 task-def stopTimeout 侧的比对结论随之变），要有意识地改；它低于 Fargate 停止宽限的硬上限
+  // 120 秒（ADR 0049 决策 5）。
   const { QUEUE_DRAIN_EXIT_MS, MIN_GRACE_MARGIN_MS } = await importMod();
   const { INFLIGHT_SETTLE_MS, STOP_SESSION_BUDGET_MS, BROWSER_CLOSE_BUDGET_MS } = await import("./surface-desktop.mjs");
   const { MAX_SESSION_S, FINALIZE_AWAIT_CREATE_MS, FINALIZE_RECONCILE_MS, FINALIZE_RELEASE_MS } = await import("../device/limits.mjs");
   const { UPLOAD_TIMEOUT_MS } = await import("../lib/artifact-upload.mjs");
-  // 自报的 model_id 得与实际运行中喂给 SDK 的模型名同源（modelConfig() 的 MIDSCENE_MODEL_NAME），故从那个模块取真值比对、
-  // 不在测试里写第二份字面量——写死了就只能证明「自述没变」，证不了「自述就是实际用的模型」。
-  const { MODEL } = await import("../lib/agentcore-sigv4.mjs");
-  const proc = spawn(process.execPath, [
-    "--import", import.meta.resolve("tsx"), path.join(import.meta.dirname, "..", "bin.mts"), "--capabilities",
-  ], { stdio: ["ignore", "pipe", "pipe"],
-       env: Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "GHERKAI_STEPS_DIR")) });  // 只看脚手架自身的条目（对齐 Nova 侧）
-  const out: Buffer[] = []; const err: Buffer[] = [];
-  proc.stdout.on("data", (c) => out.push(c));
-  proc.stderr.on("data", (c) => err.push(c));
-  const code: number = await new Promise((r) => proc.on("close", r));
-  const raw = Buffer.concat(out).toString("utf-8");
-  assert.equal(code, 0, `应以退出码 0 结束，stderr=${Buffer.concat(err).toString("utf-8")}`);
-  const got = JSON.parse(raw);
-  // 键集恰为七个（ADR 0036「5.」、0049 决策 1、0051 决策 13）：多一个键就意味着自述契约变了（组合根核 schema_version 的前提），少一个则
-  // 消费侧读到 undefined；清单并入本对象后不再有独立的清单 flag（同 ADR 被拒方案「每个自述项一个独立 flag」）。
-  assert.deepEqual(Object.keys(got).sort(),
-    ["deterministic_steps", "engine", "min_grace_s", "model_id", "schema_version", "session_warmup", "targets"], `键集：${raw}`);
-  assert.equal(got.schema_version, 2);  // 协议版本 2：match 查询条目改为对象而递增（ADR 0024）；本对象上增键本身不升版（0049 决策 1）
-  assert.equal(got.session_warmup, true);  // 支持隧道会话预热（ADR 0051 决策 13）
-  // 测试目标（ADR 0049 决策 1、2）：桌面网页，加 Android 与 iOS 的网页与应用；设备条目带由设备常量算出的 max_session_s，桌面
-  // 条目不带。键是协议面的 snake_case（ui_kinds / max_session_s，不是注册面的 uiKinds），与 Nova 侧形状相同——CLI 的契约校验
-  // 对两侧同一道，驼峰会被判不合契约
-  const targets = [
-    { device: "desktop", ui_kinds: ["web"] },
-    { device: "android", ui_kinds: ["web", "app"], max_session_s: MAX_SESSION_S },
-    { device: "ios", ui_kinds: ["web", "app"], max_session_s: MAX_SESSION_S },
-  ];
-  assert.deepEqual(got.targets, targets, raw);
-  assert.equal(MAX_SESSION_S, 8880, "设备会话上限是 9000 减 120（ADR 0049 决策 4）");
-  assert.equal(got.engine, "midscene");
-  // model_id 是起 job 时交给 Midscene SDK 的那个模型名（ADR 0036「5.」：doctor 据此显示当前模型）。
-  assert.equal(typeof got.model_id, "string", `model_id 该是串：${raw}`);
-  assert.ok(got.model_id.length > 0, `model_id 不该空：${raw}`);
-  assert.equal(got.model_id, MODEL, "自报的模型得就是真交给 SDK 的那个，不是另写的字面量");
-  // deterministic_steps 是注册表清单（ADR 0036「2.」，每项 pattern/description/example）。实际运行才照得出「清单
-  // 与 min_grace_s 同一份自述里一起给」——内建脚手架的注册副作用只在真进程里发生。
-  assert.ok(Array.isArray(got.deterministic_steps) && got.deterministic_steps.length > 0,
-    `清单该非空（内建脚手架至少一条）：${raw}`);
-  for (const e of got.deterministic_steps) {
-    assert.deepEqual(Object.keys(e).sort(), ["description", "example", "keywords", "pattern", "targets"], `清单项形状：${JSON.stringify(e)}`);
-    // 条目的目标由句柄推出（ADR 0050 决策 1）：内建导航有 playwright 句柄与两个 webdriver 条目（网页、应用）→ 桌面网页加两种设备
-    // 的网页与应用；原样报出、不与顶层求交（ADR 0049 决策 3）
-    assert.deepEqual(e.targets, targets.map(({ device, ui_kinds }) => ({ device, ui_kinds })), JSON.stringify(e));
-    for (const k of ["pattern", "description", "example"]) {
-      assert.equal(typeof e[k], "string", `${k} 该是串：${JSON.stringify(e)}`);
-      assert.ok(e[k].length > 0, `${k} 不该空：${JSON.stringify(e)}`);
-    }
-  }
-  // 脚手架只有内建导航一条（ADR 0020 第 2、3 条）：整句为地址、只接 Given / When；曾内置的「页面地址匹配」已退役。
-  assert.deepEqual(got.deterministic_steps.map((e: any) => e.keywords), [["Given", "When"]], raw);
-  assert.ok(got.deterministic_steps.every((e: any) => !e.pattern.includes("页面地址")), raw);
-  // 自报值必须**由收尾预算常量算出**（改某段预算、下限自动跟着走；见 run-scope.mts minGraceSeconds 注释）——
-  // 故这里复算而不是照抄一个数：两条收尾路径各自求和、取较大者（ADR 0049 决策 5、ADR 0051 决策 5：一个 job 只走其中一条，
-  // 不相加）。**它挡的是漂移、不是写法**：某段预算改了而出口没跟着走即红；改成与今值相等的字面量仍然绿（那一格靠下面的
-  // 绝对值断言 + code review 挡）。
   const desktop = (INFLIGHT_SETTLE_MS + STOP_SESSION_BUDGET_MS + BROWSER_CLOSE_BUDGET_MS
     + UPLOAD_TIMEOUT_MS + QUEUE_DRAIN_EXIT_MS + MIN_GRACE_MARGIN_MS) / 1000;
   const device = (FINALIZE_AWAIT_CREATE_MS + FINALIZE_RECONCILE_MS + FINALIZE_RELEASE_MS
     + UPLOAD_TIMEOUT_MS + QUEUE_DRAIN_EXIT_MS + MIN_GRACE_MARGIN_MS) / 1000;
-  assert.equal(got.min_grace_s, Math.max(desktop, device), "自报的下限得是两条收尾路径各自之和的较大者，不是另写的字面量");
-  // 再固定一次绝对值：桌面路径 31s、设备路径 63.5s，取 63.5s（不取整）。它变了意味着 grace 下限变了（ADR 0024 grace 硬约束的
-  // 红线，且组合根/task-def stopTimeout 侧的比对结论随之变），要有意识地改、不该被某段预算的顺手调整带偏。
-  assert.equal(desktop, 31, `桌面收尾之和当前是 31s，实际 ${desktop}s`);
-  assert.equal(got.min_grace_s, 63.5, `当前行为是 63.5s，实际 ${got.min_grace_s}s`);
-  assert.ok(got.min_grace_s < 120, "低于 Fargate 停止宽限的硬上限 120 秒（ADR 0049 决策 5）");
+  assert.deepStrictEqual({ desktop, device, max: Math.max(desktop, device), maxSessionS: MAX_SESSION_S },
+    { desktop: 31, device: 63.5, max: 63.5, maxSessionS: 8880 });
 });
 
 
@@ -1994,20 +1963,88 @@ test("job 的 assertionVotes 为 3：runScope 把它交给 AI 断言，Then 投�
   assert.deepEqual(events.find((e) => e.type === "scenario_done"), { type: "scenario_done", scenarioId: "f:1", status: "passed" });
 });
 
+// 加载钩子在 tsx 转译之前改写 worker/surface-desktop.mts 的源码：createDesktopSurface 的 hooks 参数缺省时取 globalThis 上的替身，
+// 主流程、自检、事件出口与桌面实现都照真实的执行，只有 AgentCore 控制面、CDP 建连与 Agent 换成替身。参数的写法不是恰好一处时钩子抛错，
+// 子进程以非零退出码结束。
+const DESKTOP_STAND_IN_HOOK = `
+let target;
+export function initialize(data) { target = data.target; }
+export async function load(url, context, next) {
+  const result = await next(url, context);
+  if (url.split("?")[0] !== target) return result;
+  const source = typeof result.source === "string" ? result.source : Buffer.from(result.source).toString("utf8");
+  const declared = "hooks: DesktopSurfaceHooks = {}";
+  if (source.split(declared).length !== 2) throw new Error("expected exactly one " + declared);
+  return { ...result, source: source.replace(declared, "hooks: DesktopSurfaceHooks = (globalThis as any).gherkaiDesktopStandIns ?? {}") };
+}
+`;
+
+/** 主线程一侧：注册上面的钩子，并在 globalThis 上放好桌面实现的替身。Start 给 sess-1、Stop 成功；Agent 的 aiBoolean 每次投「是」，
+ *  每次调用往 calls 文件追加一行。 */
+function desktopStandInRegister(hookHref: string, target: string, calls: string): string {
+  return `
+import { register } from "node:module";
+import * as fs from "node:fs";
+register(${JSON.stringify(hookHref)}, { data: { target: ${JSON.stringify(target)} } });
+const page = { evaluate: async () => undefined, title: async () => "", url: () => "about:blank", goto: async () => null };
+const context = { pages: () => [page], newPage: async () => page, addInitScript: async () => {}, setExtraHTTPHeaders: async () => {} };
+const record = (name) => fs.appendFileSync(${JSON.stringify(calls)}, name + "\\n");
+globalThis.gherkaiDesktopStandIns = {
+  client: { send: async (cmd) => {
+    if (cmd.constructor.name === "StartBrowserSessionCommand") {
+      return { sessionId: "sess-1", streams: { automationStream: { streamEndpoint: "wss://agentcore.test/1" } } };
+    }
+    if (cmd.constructor.name === "StopBrowserSessionCommand") return {};
+    throw new Error("unexpected command " + cmd.constructor.name);
+  } },
+  signCdpUpgrade: async () => ({}),
+  connectOverCDP: async () => ({ contexts: () => [context], newContext: async () => context, close: async () => {} }),
+  createAgent: () => ({
+    reportFile: undefined,
+    aiAct: async () => { record("aiAct"); },
+    aiBoolean: async () => { record("aiBoolean"); return true; },
+    destroy: async () => {},
+  }),
+};
+`;
+}
+
 for (const votes of ["null", "absent"] as const) {
-  test(`job 的 assertionVotes 缺省（${votes === "null" ? "为 null" : "键不在"}）：runScope 读作 1，Then 只投一票、step_done 的票数总数为 1`, async () => {
-    const { runScope } = await importMod();
-    const calls: string[] = [];
-    const agent = { ...scopeAgent(), aiBoolean: async () => { calls.push("aiBoolean"); return true; } };
-    const { createSurface } = desktopFactory(agent);
-    const { io, events } = scopeIo(createSurface);
-    const job = aJob([{ id: "f:1", steps: [step("Then", '"设置页已打开"', 0)] }]);
-    if (votes === "null") job.assertionVotes = null; else delete job.assertionVotes;
-    assert.equal(await runScope(job, io), 0);
-    assert.deepEqual(calls, ["aiBoolean"]);
-    assert.deepEqual(events.filter((e) => e.type === "step_done"), [
-      { type: "step_done", scenarioId: "f:1", stepIndex: 0, status: "passed", votes: { yes: 1, total: 1 } },
-    ]);
+  test(`job 的 assertionVotes 缺省（${votes === "null" ? "为 null" : "键不在"}）：只有一个 Then 步的桌面 job 过了真实入口的自检，主流程读作 1，这一步只发一次 AI 断言调用；退出码 0，标准输出是整份事件、其中 step_done 带 votes {yes: 1, total: 1}（真子进程，只把建会话与 Agent 换成替身）`, async () => {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-votes-main-")));
+    try {
+      const hook = path.join(dir, "desktop-stand-in-hook.mjs");
+      fs.writeFileSync(hook, DESKTOP_STAND_IN_HOOK);
+      const calls = path.join(dir, "calls.txt");
+      fs.writeFileSync(calls, "");
+      const target = pathToFileURL(fs.realpathSync(fileURLToPath(new URL("./surface-desktop.mts", import.meta.url)))).href;
+      const reg = path.join(dir, "desktop-stand-in-register.mjs");
+      fs.writeFileSync(reg, desktopStandInRegister(pathToFileURL(hook).href, target, calls));
+      // golden 里桌面那份 job 只留一个 Then 步，按 core 写 job 行的写法（Python json.dumps 的缺省分隔，非 ASCII 字符原样）写出；
+      // assertionVotes 写成 null 或整个键不写。与 Nova 一侧的同名用例送同一份字节。
+      const votesKey = votes === "null" ? `"assertionVotes": null, ` : "";
+      const line = `{"schemaVersion": 2, "scope": {"id": "web", "name": "web"}, "engine": "novaact", "scenarios": [{"id": "f.feature:3", "name": "s", `
+        + `"steps": [{"index": 0, "keyword": "Then", "text": "看到标题"}]}], ${votesKey}"timeoutS": null, "target": {"device": "desktop", "uiKind": "web"}, `
+        + `"deviceRequest": null}\n`;
+      const got = await midsceneWorkerExit([], {
+        nodeArgs: ["--import", pathToFileURL(reg).href], stdin: line,
+        env: workerEnv({ HOME: dir, TMPDIR: dir, AWS_REGION: "us-east-1", AWS_ENDPOINT_URL: "http://127.0.0.1:9",
+                         RUN_ID: "20260629T141207Z-a3f9c1", GHERKAI_NO_ARTIFACTS: "1" }),
+      });
+      const stdout = [
+        '{"type":"session_opened","scopeId":"web","sessionId":"sess-1","name":"sess-1","origin":"created"}',
+        '{"type":"scope_started","scopeId":"web","sessionId":"sess-1"}',
+        '{"type":"scenario_started","scenarioId":"f.feature:3"}',
+        '{"type":"step_started","scenarioId":"f.feature:3","stepIndex":0}',
+        '{"type":"step_done","scenarioId":"f.feature:3","stepIndex":0,"status":"passed","votes":{"yes":1,"total":1}}',
+        '{"type":"scenario_done","scenarioId":"f.feature:3","status":"passed"}',
+        '{"type":"session_closed","scopeId":"web","sessionId":"sess-1","name":"sess-1","release":"confirmed"}',
+        '{"type":"scope_done","scopeId":"web","sessionId":"sess-1","reportRefs":[]}',
+      ].map((line) => `${line}\n`).join("");
+      assert.deepStrictEqual([got, fs.readFileSync(calls, "utf-8")], [{ code: 0, signal: null, stdout, stderr: "" }, "aiBoolean\n"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 }
 
@@ -2598,8 +2635,7 @@ test("exitAfterFailure：ScopeTerminationError（会话预热失败）同样先�
   assert.equal("reportRefs" in events3[0], false, "空链接不带这个键（桌面的这条事件逐字节不变）");
 });
 
-test("主入口的完整性判据对设备 job 同样成立：有额外请求头、没有预热地址 → 标准输出恰是一行、读成唯一事件 scope_done{precheck_failed}，退出码 0；建会话的请求一次也没有发出（真子进程，AWS 端点是本机回环上记下全部请求的假端点，不联网）", async () => {
-  const W = await import("../lib/tunnel-warmup.mjs");
+test("主入口的完整性判据对设备 job 同样成立：夹具里的 Android 网页 job 有额外请求头、没有预热地址 → 以 0 退出，标准输出恰是那一条 scope_done{precheck_failed}，标准错误恰是一行说明；建会话的请求一次也没有发出（真子进程，AWS 端点是本机回环上记下全部请求的假端点，不联网）", async () => {
   const fixture = path.resolve(import.meta.dirname, "..", "..", "..", "fixtures", "job-lines.json");
   const job = { ...JSON.parse(fs.readFileSync(fixture, "utf-8")).jobs.android_web, engine: "midscene" };
   assert.equal(job.target.device, "android");
@@ -2615,29 +2651,56 @@ test("主入口的完整性判据对设备 job 同样成立：有额外请求头
   const { port } = server.address() as AddressInfo;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-warmup-incomplete-device-"));
   try {
-    const env: Record<string, string> = {};
-    for (const k of ["PATH", "TMPDIR", "LANG", "LC_ALL", "NODE_OPTIONS"]) if (process.env[k] !== undefined) env[k] = process.env[k]!;
-    Object.assign(env, {
+    const env = workerEnv({
       HOME: dir, AWS_CONFIG_FILE: path.join(dir, "absent"), AWS_SHARED_CREDENTIALS_FILE: path.join(dir, "absent"),
-      AWS_EC2_METADATA_DISABLED: "true", AWS_REGION: "us-east-1", AWS_ACCESS_KEY_ID: "test-access-key",
-      AWS_SECRET_ACCESS_KEY: "test-secret-key", AWS_ENDPOINT_URL: `http://127.0.0.1:${port}`, RUN_ID: "20260629T141207Z-a3f9c1",
-      [W.EXTRA_HTTP_HEADERS_ENV]: '{"ngrok-skip-browser-warning": "1"}',
+      AWS_REGION: "us-east-1", AWS_ACCESS_KEY_ID: "test-access-key", AWS_SECRET_ACCESS_KEY: "test-secret-key",
+      AWS_ENDPOINT_URL: `http://127.0.0.1:${port}`, RUN_ID: "20260629T141207Z-a3f9c1",
+      GHERKAI_EXTRA_HTTP_HEADERS: '{"ngrok-skip-browser-warning": "1"}',
     });
-    const result = await new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
-      const proc = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), path.join(import.meta.dirname, "..", "bin.mts")],
-        { env, cwd: dir, stdio: ["pipe", "pipe", "pipe"], timeout: 60_000 });
-      let out = ""; let err = "";
-      proc.stdout.on("data", (d) => { out += d.toString(); });
-      proc.stderr.on("data", (d) => { err += d.toString(); });
-      proc.on("close", (code) => resolve({ code, out, err }));
-      proc.stdin.end(JSON.stringify(job) + "\n");
+    // 不设 EVENTS_FD，事件回落到标准输出：多出的任何一行（诊断文字、空行）交给 core 都是协议违约
+    assert.deepStrictEqual(await midsceneWorkerExit([], { stdin: JSON.stringify(job) + "\n", env, cwd: dir }), {
+      code: 0, signal: null,
+      stdout: '{"type":"scope_done","scopeId":"aw","status":"error","errorType":"precheck_failed","message":"后端没有传来会话预热地址，没有执行这个 job。"}\n',
+      stderr: "worker: precheck failed — 后端没有传来会话预热地址，没有执行这个 job。\n",
     });
-    assert.deepEqual(requests, [], result.err.slice(-800));
-    assert.equal(result.code, 0, result.err.slice(-800));
-    // 不设 EVENTS_FD，事件回落到标准输出：原始标准输出恰是这一行事件，多出的任何一行（诊断文字、空行）交给 core 都是协议违约
-    assert.ok(result.out.endsWith("\n") && result.out.indexOf("\n") === result.out.length - 1,
-      `标准输出应恰是一行：${JSON.stringify(result.out.slice(0, 800))}`);
-    assert.deepEqual(JSON.parse(result.out), { type: "scope_done", scopeId: job.scope.id, status: "error", errorType: "precheck_failed", message: W.INCOMPLETE_DEFINITION_MESSAGE });
+    assert.deepStrictEqual(requests, []);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("应用目标的 job、读安装包的 HeadObject 回 403：真实入口以 0 退出，标准输出恰是那一条 scope_done{precheck_failed}、说明是没有读取权限那一句（不提版本），标准错误恰是一行；发出的请求整份只有那一次 HeadObject，Device Farm 一次也没有调用（真子进程，AWS 端点是本机回环上记下全部请求的假端点，不联网）", async () => {
+  const fixture = path.resolve(import.meta.dirname, "..", "..", "..", "fixtures", "job-lines.json");
+  const job = { ...JSON.parse(fs.readFileSync(fixture, "utf-8")).jobs.ios_app, engine: "midscene" };
+  assert.deepStrictEqual([job.target.uiKind, job.target.app.bucket, job.target.app.key], ["app", "b", "apps/sha/shop.ipa"]);
+  // 假端点对 HEAD 一律回 403（存储桶拒绝读取），其余请求回 500；Device Farm 的请求带 x-amz-target，一旦发出就记在这里
+  const requests: string[] = [];
+  const server = http.createServer((req, res) => {
+    requests.push(`${req.method} ${req.url} ${String(req.headers["x-amz-target"] ?? "")}`);
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(req.method === "HEAD" ? 403 : 500, { "Content-Type": "application/x-amz-json-1.1" });
+      res.end(req.method === "HEAD" ? undefined : "{}");
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-app-forbidden-"));
+  try {
+    const env = workerEnv({
+      HOME: dir, AWS_CONFIG_FILE: path.join(dir, "absent"), AWS_SHARED_CREDENTIALS_FILE: path.join(dir, "absent"),
+      AWS_REGION: "us-east-1", AWS_ACCESS_KEY_ID: "test-access-key", AWS_SECRET_ACCESS_KEY: "test-secret-key",
+      AWS_ENDPOINT_URL: `http://127.0.0.1:${port}`, RUN_ID: "20260629T141207Z-a3f9c1",
+    });
+    const forbidden = "没有读取安装包的权限，存储桶拒绝了读取请求：使用云端后端时，读取安装包的是部署建立的 worker 任务角色，"
+      + "请部署方确认它能读取产物桶里的这个安装包；使用本机后端时请确认当前凭证以及应用桶的访问策略和加密密钥允许读取这个安装包。核对后重新提交";
+    assert.deepStrictEqual(await midsceneWorkerExit([], { stdin: JSON.stringify(job) + "\n", env, cwd: dir }), {
+      code: 0, signal: null,
+      stdout: `{"type":"scope_done","scopeId":"ia","sessionId":null,"status":"error","errorType":"precheck_failed","message":"${forbidden}","reportRefs":[]}\n`,
+      stderr: `worker: target not ready — precheck_failed: ${forbidden}\n`,
+    });
+    assert.deepStrictEqual(requests, ["HEAD /b/apps/sha/shop.ipa "]);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(dir, { recursive: true, force: true });

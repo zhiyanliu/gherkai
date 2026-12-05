@@ -3,9 +3,15 @@
 运行（从 repo 根）：uv run pytest -q engines/novaact/tests/test_deterministic.py
 """
 import re
+import sys
+from pathlib import Path
+
 import pytest
 
 from gherkai_worker_novaact import deterministic as d
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cli" / "tests"))
+from _exits import WorkerExit, novaact_worker_exit  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -327,57 +333,56 @@ def test_worker_match_steps_mode_real_subprocess():
     assert got[3] is not None and got[3]["pattern"] == got[0]["pattern"]  # keyword 为 null：不核对关键字
 
 
+# 匹配查询的输入整批被拒时 worker 写到标准错误的整份内容（这个 worker 的协议版本是 2）
+_MATCH_REFUSAL_STDERR = "worker: 匹配查询的输入不合这个 worker 的 worker 协议版本 2 的形态，没有回答。\n"
+
+# 内建导航条目在 Nova 一侧的模式（命名组写作 (?P<…>)）与说明，照 worker 写出的原文抄录
+_NAVIGATION_PATTERN = (
+    r'^[ \t\r\n\f\v\u00a0\u3000]*(?![^" \t\r\n\f\v\u00a0\u3000]*[.,;:!?)\]}。，、；：！？）】」』〉》］｝〕．…”’〗]'
+    r'[ \t\r\n\f\v\u00a0\u3000]*$)(?P<q1>"?)(?P<url>[A-Za-z][A-Za-z0-9+.\-]*://[^" \t\r\n\f\v\u00a0\u3000]+)(?P<q2>")?'
+    r'[ \t\r\n\f\v\u00a0\u3000]*$')
+_NAVIGATION_DESCRIPTION = "内建导航：整句只是一个地址时直接打开它（网页目标只接受 http(s) 地址）"
+
+# 夹具里照常回答的每一份输入，真入口写到标准输出的整份内容：只有内建条目时，带引号的地址那一条命中内建导航，其余都没有命中
+_ANSWERED_STDOUT = {
+    "written_by_the_cli": "[null, null]\n",
+    "written_by_the_cli_with_quotes_backslashes_brackets_and_digits_in_text": (
+        '[{"pattern": "' + _NAVIGATION_PATTERN.replace("\\", "\\\\").replace('"', '\\"') + '", "description": "'
+        + _NAVIGATION_DESCRIPTION + '"}, null, null, null, null]\n'),
+    "trailing_newline": "[null]\n",
+    "escaped_surrogate_pair": "[null]\n",
+    "nesting_32_levels_in_unknown_key": "[null]\n",
+    "number_64_chars_integer_in_unknown_key": "[null]\n",
+    "number_64_chars_fraction_exponent_in_unknown_key": "[null]\n",
+}
+
+
 @pytest.mark.parametrize("case", _refusals_fixture()["match_input_cases"], ids=lambda c: c["name"])
-def test_worker_match_steps_entry_answers_the_fixture_inputs_like_the_in_process_reading(case):
+def test_worker_match_steps_entry_refuses_or_answers_each_fixture_input_as_written_out(case):
     """--match-steps 真子进程（ADR 0036 决策 4）：跨语言夹具里的每一份输入交给真入口。整批拒绝的（含嵌套 33 层、65 个字符的数字、5000 位
     的数字与十万层的嵌套）以 2 退出、stdout 为空，stderr 恰是输入不合形态那一行、不带回溯；照常回答的（含恰在上限之内的输入与命令行
-    工具写出的输入）以 0 退出、stderr 为空，stdout 是一行 JSON，与对内建注册表直接核形态、逐条匹配的结果相同。Midscene 侧的
-    deterministic.test.mts 在它的真入口上对同一份夹具做同样的核对。不设 GHERKAI_STEPS_DIR，子进程里只有内建条目。"""
-    import importlib
-    import json as _json
-    import os as _os
-    import subprocess
-    import sys as _sys
-
-    from gherkai_worker_novaact import deterministic_steps
-
-    raw = _match_input(case)
-    env = {k: v for k, v in _os.environ.items() if k != "GHERKAI_STEPS_DIR"}
-    proc = subprocess.run([_sys.executable, "-m", "gherkai_worker_novaact", "--match-steps"],
-                          input=raw, capture_output=True, timeout=60, env=env)
-    err = proc.stderr.decode("utf-8", errors="replace")
+    工具写出的输入）以 0 退出、stderr 为空，stdout 恰是 _ANSWERED_STDOUT 里写出的那一行。Midscene 侧的 deterministic.test.mts 在它的
+    真入口上对同一份夹具做同样的核对。不设 GHERKAI_STEPS_DIR，子进程里只有内建条目。"""
+    got = novaact_worker_exit("--match-steps", stdin=_match_input(case))
     if not case["accepted"]:
-        assert (proc.returncode, proc.stdout, err) == (2, b"", f"worker: {d.MATCH_INPUT_MISMATCH}\n")
+        assert got == WorkerExit(2, "", _MATCH_REFUSAL_STDERR)
         return
-    importlib.reload(deterministic_steps)  # 本文件的用例从空表起：重新注册内建条目，与子进程里的注册表相同
-    out = proc.stdout.decode("utf-8")
-    assert (proc.returncode, err) == (0, ""), err[-800:]
-    assert out.endswith("\n") and out.count("\n") == 1, out[-300:]
-    assert _json.loads(out) == d.match_batch(_json.loads(raw.decode("utf-8")))
+    assert got == WorkerExit(0, _ANSWERED_STDOUT[case["name"]], "")
 
 
 @pytest.mark.parametrize("payload", [
-    b'["https://bare.example/"]',                     # 1.4 命令行工具发的裸字符串数组
-    b'[{"text": "https://bare.example/"}]',           # 缺 keyword 键
+    b'["x"]', b'["https://bare.example/"]',          # 裸字符串数组（1.4 命令行工具的形态）
+    b'[{"text": "x"}]', b'[{"text": "https://bare.example/"}]',  # 缺 keyword 键
     b"{}", b'"x"', b"null",                            # 不是数组
-    b"not json",                                      # 不是 JSON
+    b"hello", b"not json",                            # 不是 JSON
     b'[{"keyword": "Given", "text": "x", "note": NaN}]',  # 不属 JSON 的字面量
     b'\xff\xfe',                                      # 不是 UTF-8
     b'[{"keyword": "Given", "text": "x\xff"}]',        # 条目的 text 里有一个不是 UTF-8 的字节
 ])
 def test_worker_match_steps_rejects_bad_input_without_traceback(payload):
-    """--match-steps 真子进程（ADR 0036 决策 4）：输入不合契约时以 2 退出、stdout 不出结果，stderr 只有输入不合形态那一句，不带回溯
+    """--match-steps 真子进程（ADR 0036 决策 4）：输入不合契约时以 2 退出、stdout 不出结果，stderr 恰是输入不合形态那一句，不带回溯
     （worker 装了脱敏 excepthook，未捕获的异常会写出回溯，故入口须显式捕获）。不设 GHERKAI_STEPS_DIR，stderr 里没有加载 steps 的那一行。"""
-    import os as _os
-    import subprocess
-    import sys as _sys
-
-    env = {k: v for k, v in _os.environ.items() if k != "GHERKAI_STEPS_DIR"}
-    proc = subprocess.run([_sys.executable, "-m", "gherkai_worker_novaact", "--match-steps"],
-                          input=payload, capture_output=True, timeout=60, env=env)
-    err = proc.stderr.decode("utf-8", errors="replace")
-    assert proc.returncode == 2 and proc.stdout == b"", (proc.returncode, proc.stdout, err)
-    assert err == f"worker: {d.MATCH_INPUT_MISMATCH}\n", err
+    assert novaact_worker_exit("--match-steps", stdin=payload) == WorkerExit(2, "", _MATCH_REFUSAL_STDERR)
 
 
 # ---- 多句柄注册面（ADR 0050 决策 1）：跨语言 fixture、单函数兼容、按目标选句柄、不顺延 ----

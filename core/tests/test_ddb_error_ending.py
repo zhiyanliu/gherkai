@@ -16,7 +16,9 @@ ADR 0054 实测项 21、23。
 """
 from __future__ import annotations
 
+import sys
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
@@ -24,6 +26,10 @@ from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Statu
 from gherkai_core.run_status import DEFINITION_CONTRACT_REASON, RUN_ENDINGS, CommitOutcome
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.conftest import jobs_objects_for
+
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import AwsRequest, Raised, aws_requests, outcome  # noqa: E402
 
 _T0 = "2026-11-25T00:00:00Z"
 _CLAIMED = "2026-11-25T00:01:00Z"
@@ -71,6 +77,11 @@ def _key(run_id="run-1") -> dict:
 
 def _raw(table, run_id="run-1") -> dict:
     return table.get_item(Key=_key(run_id), ConsistentRead=True)["Item"]
+
+
+def _state_read(run_id="run-1") -> AwsRequest:
+    """读 STATE 的那一次 GetItem 请求（强一致读）。"""
+    return AwsRequest("dynamodb", "GetItem", {"TableName": "gherkai-runs", "Key": _key(run_id), "ConsistentRead": True})
 
 
 def _set(table, expression: str, values: dict, names: dict | None = None) -> None:
@@ -225,38 +236,47 @@ def test_an_ended_run_returns_false_and_keeps_its_record(table, store, monkeypat
 ], ids=["jobs-not-a-map", "job-status-unknown", "write-seq-not-a-number"])
 def test_an_ended_run_with_an_unreadable_remainder_returns_false_and_keeps_its_record(table, store, monkeypatch,
                                                                                       expression, values):
-    """run 级状态已是终态、其余部分坏了：run 是否结束只看 run 级状态，已结束即返回 False、不写，不按读不出抛出（ADR 0054 决策六末条）。"""
+    """run 级状态已是终态（error）、其余部分坏了（jobs 是字符串、job a 的状态为 queued、写入序号为 "seven"）：run 是否结束只看 run 级
+    状态，已结束即返回 False，不按读不出抛出（ADR 0054 决策六末条）；发出的请求只有读 STATE 的那一次，没有写，记录不变。"""
     _create(store, ("a",))
     assert store.end_run_as_error("run-1", "第一句", ended_at="t1") is True
     table.update_item(Key=_key(), UpdateExpression=expression, ExpressionAttributeValues=values)
     before = _raw(table)
-    log = _record(table, monkeypatch)
+    requests = aws_requests(monkeypatch)
 
-    assert store.end_run_as_error("run-1", _REASON, ended_at=_ENDED) is False
+    got = outcome(store.end_run_as_error, "run-1", _REASON, ended_at=_ENDED)
 
-    assert log == ["read"]
+    assert (got is False, list(requests)) == (True, [_state_read()]), got
     assert _raw(table) == before
 
 
-@pytest.mark.parametrize("expression, values, names", [
-    ("REMOVE #st", {}, {"#st": "status"}),
-    ("SET #st = :v", {":v": "PENDING"}, {"#st": "status"}),
-    ("SET #st = :v", {":v": 1}, {"#st": "status"}),
-    ("SET jobs = :v", {":v": ["a"]}, None),
-    ("REMOVE jobs", {}, None),
-    ("SET jobs.a.#st = :v", {":v": "queued"}, {"#st": "status"}),
-    ("REMOVE jobs.a.#st", {}, {"#st": "status"}),
-    ("SET jobs.b = :v", {":v": "not-a-map"}, None),
-    ("SET write_seq = :v", {":v": "seven"}, None),
-    ("SET write_seq = :v", {":v": Decimal("1.5")}, None),
-    ("SET write_seq = :v", {":v": None}, None),
+# 公共部分读不出的说明里点名的那一项
+_RUN_STATUS = "run 级状态缺失或不是认得的状态值"
+_JOBS = "job 清单缺失或形态不对"
+_JOB_STATUS = "某个 job 的状态缺失或不是认得的状态值"
+_WRITE_SEQ = "写入序号不是整数"
+
+
+@pytest.mark.parametrize("expression, values, names, what", [
+    ("REMOVE #st", {}, {"#st": "status"}, _RUN_STATUS),
+    ("SET #st = :v", {":v": "PENDING"}, {"#st": "status"}, _RUN_STATUS),
+    ("SET #st = :v", {":v": 1}, {"#st": "status"}, _RUN_STATUS),
+    ("SET jobs = :v", {":v": ["a"]}, None, _JOBS),
+    ("REMOVE jobs", {}, None, _JOBS),
+    ("SET jobs.a.#st = :v", {":v": "queued"}, {"#st": "status"}, _JOB_STATUS),
+    ("REMOVE jobs.a.#st", {}, {"#st": "status"}, _JOB_STATUS),
+    ("SET jobs.b = :v", {":v": "not-a-map"}, None, _JOB_STATUS),
+    ("SET write_seq = :v", {":v": "seven"}, None, _WRITE_SEQ),
+    ("SET write_seq = :v", {":v": Decimal("1.5")}, None, _WRITE_SEQ),
+    ("SET write_seq = :v", {":v": None}, None, _WRITE_SEQ),
 ], ids=["run-status-missing", "run-status-unknown", "run-status-not-a-string", "jobs-not-a-map", "jobs-missing",
         "job-status-unknown", "job-status-missing", "entry-not-a-map", "write-seq-not-a-number", "write-seq-fraction",
         "write-seq-null"])
-def test_an_unreadable_common_part_raises_without_writing(table, store, monkeypatch, expression, values, names):
+def test_an_unreadable_common_part_raises_without_writing(table, store, monkeypatch, expression, values, names, what):
     """公共部分读不出（run 级状态缺失或不是七个取值之一、jobs 不是 Map、条目不是 Map 或它的状态读不出、写入序号不是整数，含属性在而
-    值为 null：它不按缺属性处理，否则「仍没有这个属性」的条件永不成立、重读到次数用尽）：抛 RunStateUnreadable（ValueError 的子类，
-    调用方按闸里的读不出处理），只读一次、不发写，记录不变。"""
+    值为 null：它不按缺属性处理，否则「仍没有这个属性」的条件永不成立、重读到次数用尽）：抛 RunStateUnreadable（类型恰为它；它是
+    ValueError 的子类，调用方按闸里的读不出处理），说明点名运行状态表、run 与读不出的那一项，带着 run 标识；发出的请求只有读 STATE 的
+    那一次，没有写，记录不变。"""
     from gherkai_core.adapters.run_store.ddb import RunStateUnreadable
     from gherkai_core.serialize import UNREADABLE_RECORD_ERRORS
 
@@ -265,14 +285,15 @@ def test_an_unreadable_common_part_raises_without_writing(table, store, monkeypa
                       **({"ExpressionAttributeValues": values} if values else {}),
                       **({"ExpressionAttributeNames": names} if names else {}))
     before = _raw(table)
-    log = _record(table, monkeypatch)
+    requests = aws_requests(monkeypatch)
 
-    with pytest.raises(RunStateUnreadable) as raised:
+    with pytest.raises(Exception) as raised:
         store.end_run_as_error("run-1", _REASON, ended_at=_ENDED)
 
-    assert isinstance(raised.value, UNREADABLE_RECORD_ERRORS)
-    assert raised.value.run_id == "run-1"
-    assert log == ["read"]
+    got = (Raised(type(raised.value), str(raised.value)), getattr(raised.value, "run_id", None), list(requests))
+    assert got == (Raised(RunStateUnreadable, f"读取运行状态表 gherkai-runs 里 run run-1 的状态记录时发现{what}，记录读不出，"
+                                              f"这次没有改写它。"), "run-1", [_state_read()])
+    assert issubclass(RunStateUnreadable, UNREADABLE_RECORD_ERRORS)
     assert _raw(table) == before
 
 

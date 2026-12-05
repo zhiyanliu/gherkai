@@ -14,6 +14,7 @@
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -23,6 +24,9 @@ from gherkai_worker_novaact.user_steps import (
     UserStepsError,
     load_user_steps,
 )
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cli" / "tests"))
+from _exits import WorkerExit, json_lines, novaact_worker_exit, worker_env  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -261,26 +265,24 @@ def test_broken_steps_dir_makes_capabilities_exit_nonzero(tmp_path):
 
 
 def test_loaded_count_line_on_stderr_subprocess(tmp_path):
-    """加载成功也留一行 stderr（文件数 + 目录）：使用方据它分清「目录没被读到」与「pattern 没命中」。"""
+    """加载成功也留一行 stderr（文件数 + 目录）：使用方据它分清「目录没被读到」与「pattern 没命中」。steps 目录里有 mine.py 与
+    sub/other.py 两个文件（各注册一条）时，两个非 job 入口的标准错误都恰是这一行：--match-steps 对 P-x 与 nothing 两步以 0 退出、
+    标准输出恰是逐条的回答；--capabilities 以 0 退出、标准输出是一个 JSON 对象（其中的清单见上面含使用方 step 的那条用例）。"""
     _step_file(tmp_path / "mine.py", "P-x")
     _step_file(tmp_path / "sub" / "other.py", "P-y")
-    proc = subprocess.run(
-        [sys.executable, "-m", "gherkai_worker_novaact", "--capabilities"],
-        capture_output=True, timeout=60, env={**_clean_env(), "GHERKAI_STEPS_DIR": str(tmp_path)},
-    )
-    assert proc.returncode == 0, proc.stderr.decode()[-500:]
-    err = proc.stderr.decode("utf-8")
-    assert "已加载使用方 steps 2 个文件" in err and str(tmp_path) in err
+    env = worker_env(GHERKAI_STEPS_DIR=str(tmp_path))
+    loaded = f"worker: 已加载使用方 steps 2 个文件（{tmp_path}）\n"
+    query = '[{"keyword": "Given", "text": "P-x"}, {"keyword": "When", "text": "nothing"}]'
+    assert novaact_worker_exit("--match-steps", stdin=query, env=env) == WorkerExit(
+        0, '[{"pattern": "P-x", "description": "d"}, null]\n', loaded)
+    got = novaact_worker_exit("--capabilities", env=env)
+    assert (got.code, len(json_lines(got.out)), got.err) == (0, 1, loaded)
 
 
 def test_no_loaded_line_when_nothing_injected(tmp_path):
-    """未注入目录表示使用方没定制，正常路径不打这行（诊断行不许变成人人都看见的噪声）。"""
-    proc = subprocess.run(
-        [sys.executable, "-m", "gherkai_worker_novaact", "--capabilities"],
-        capture_output=True, timeout=60, env=_clean_env(),
-    )
-    assert proc.returncode == 0, proc.stderr.decode()[-500:]
-    assert "已加载使用方 steps" not in proc.stderr.decode("utf-8")
+    """未注入目录表示使用方没定制，正常路径不打这行（诊断行不许变成人人都看见的噪声）：--capabilities 以 0 退出，标准错误为空。"""
+    got = novaact_worker_exit("--capabilities", env=worker_env(GHERKAI_STEPS_DIR=None))
+    assert (got.code, got.err) == (0, "")
 
 
 def _clean_env() -> dict:

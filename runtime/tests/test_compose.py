@@ -19,6 +19,10 @@ from gherkai_runtime import names
 from gherkai_core.scope import FeatureSource
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, outcome  # noqa: E402
+
 
 # 命令行工具的发行版本：由调用点传给定位链与能力自述查询（ADR 0037 决策 7 开头一段），用例里取一个纯发行版本
 _CLI = "1.5.0"
@@ -889,19 +893,13 @@ _OK_TAIL = _OK_STEPS + _OK_MODEL  # 两个合法的尾键：拿它填「缺陷�
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": ["p"]' + _OK_MODEL + b'}',  # 清单项不是对象（消费者 e.get 会崩在无关处）
     # ---- 测试目标相关键（ADR 0049 决策 1）：顶层 targets ----
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": {}' + _OK_TAIL + b'}',                                                  # targets 不是数组
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "tv", "ui_kinds": ["web"]}]' + _OK_TAIL + b'}',              # 未知 device
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": ["android"], "ui_kinds": ["web"]}]' + _OK_TAIL + b'}',       # device 是数组（查合法组合要取哈希，须先核类型）
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": {"a": 1}, "ui_kinds": ["web"]}]' + _OK_TAIL + b'}',          # device 是对象
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": []}]' + _OK_TAIL + b'}',              # ui_kinds 空
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web", "web"]}]' + _OK_TAIL + b'}',  # ui_kinds 重复
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["tv"]}]' + _OK_TAIL + b'}',          # 未知 ui_kind
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "desktop", "ui_kinds": ["web", "app"]}]' + _OK_TAIL + b'}',  # desktop 带 app
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": 0}]' + _OK_TAIL + b'}',        # max_session_s 为 0
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": -1}]' + _OK_TAIL + b'}',       # 负数
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": "8880"}]' + _OK_TAIL + b'}',   # 字符串
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": true}]' + _OK_TAIL + b'}',     # bool
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": 1e999}]' + _OK_TAIL + b'}',    # Infinity
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"]}, {"device": "android", "ui_kinds": ["app"], "max_session_s": 10}]' + _OK_TAIL + b'}',  # 顶层 device 重复
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "requires": ["web_context"]}]' + _OK_TAIL + b'}',  # 顶层条目不带 requires
     # ---- step 级 targets ----
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": "desktop"}]' + _OK_MODEL + b'}',  # 不是数组
@@ -909,8 +907,6 @@ _OK_TAIL = _OK_STEPS + _OK_MODEL  # 两个合法的尾键：拿它填「缺陷�
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "android", "ui_kinds": ["web"], "requires": ["web_context", "web_context"]}]}]' + _OK_MODEL + b'}',  # requires 重复
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": 10}]}]' + _OK_MODEL + b'}',  # step 级条目不带 max_session_s
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "android", "ui_kinds": ["web"]}, {"device": "android", "ui_kinds": ["web"]}]}]' + _OK_MODEL + b'}',  # 完全重复的 step 级条目
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": null' + _OK_TAIL + b'}',  # 顶层 targets 显式 null（必有且须为数组）
-    b'{"schema_version": 2, "engine": "novaact", "min_grace_s": 150' + _OK_TAIL + b'}',  # 顶层缺 targets：不合约定、不兜缺省
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web", 1]}]' + _OK_TAIL + b'}',  # ui_kinds 元素不是字符串
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": 10}, {"device": "android", "ui_kinds": ["app"], "max_session_s": 20}]' + _OK_TAIL + b'}',  # 同 device 两条都带 max_session_s
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": 1' + b"0" * 400 + b'}]' + _OK_TAIL + b'}',  # 超出 float 范围的整数
@@ -947,6 +943,80 @@ def test_query_capabilities_rejects_off_contract_answer(monkeypatch, novaact_env
     assert msg.startswith(f"引擎 novaact 的 worker 的能力自述不合 worker 协议版本 {compose.WORKER_PROTOCOL_VERSION} 的约定：")
     assert msg.endswith("。没有用它执行。") and DATA_VERSIONS_MUST_MATCH not in msg and _CLI not in msg
     assert compose._CAPABILITIES_CACHE == {}
+
+
+# 协议版本 2、其余各键都合约定的一份能力自述，与删去 targets 的同一份；用例在它们上面改掉或添上一项
+_VALID_SELF_DESCRIPTION = {"schema_version": 2, "engine": "novaact", "min_grace_s": 150,
+                           "targets": [{"device": "desktop", "ui_kinds": ["web"]}], "deterministic_steps": [], "model_id": "nova-act-v1.0"}
+_SELF_DESCRIPTION_WITHOUT_TARGETS = {k: v for k, v in _VALID_SELF_DESCRIPTION.items() if k != "targets"}
+_TARGETS_OFF_CONTRACT = "targets（支持的测试目标）不合测试目标的约定"
+
+
+@pytest.mark.parametrize("answer, items", [
+    (_SELF_DESCRIPTION_WITHOUT_TARGETS, "缺 targets（支持的测试目标）"),
+    ({**_SELF_DESCRIPTION_WITHOUT_TARGETS, "session_warmup": "yes"},
+     "缺 targets（支持的测试目标）；session_warmup（是否支持会话预热）不是布尔值"),
+    ({**_VALID_SELF_DESCRIPTION, "targets": [{"device": "desktop", "ui_kinds": ["web", "app"]}]}, _TARGETS_OFF_CONTRACT),
+    ({**_VALID_SELF_DESCRIPTION, "targets": [{"device": "android", "ui_kinds": ["web"]}, {"device": "android", "ui_kinds": ["app"]}]},
+     _TARGETS_OFF_CONTRACT),
+    ({**_VALID_SELF_DESCRIPTION, "targets": [{"device": "android", "ui_kinds": ["web"]},
+                                             {"device": "android", "ui_kinds": ["app"], "max_session_s": 10}]}, _TARGETS_OFF_CONTRACT),
+    ({**_VALID_SELF_DESCRIPTION, "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": 0}]}, _TARGETS_OFF_CONTRACT),
+    ({**_VALID_SELF_DESCRIPTION, "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": True}]}, _TARGETS_OFF_CONTRACT),
+    ({**_VALID_SELF_DESCRIPTION, "targets": [{"device": "tv", "ui_kinds": ["web"]}]}, _TARGETS_OFF_CONTRACT),
+    ({**_VALID_SELF_DESCRIPTION, "targets": [{"device": "android", "ui_kinds": []}]}, _TARGETS_OFF_CONTRACT),
+    ({**_VALID_SELF_DESCRIPTION, "targets": None}, _TARGETS_OFF_CONTRACT),
+], ids=["targets_missing", "targets_missing_and_session_warmup_not_bool", "desktop_with_app", "device_repeated",
+        "device_repeated_with_session_limit", "max_session_s_zero", "max_session_s_true", "device_tv", "ui_kinds_empty", "targets_null"])
+def test_off_contract_self_description_is_refused_in_one_sentence_naming_each_item(monkeypatch, novaact_env_cmd, fresh_caps_cache,
+                                                                                    answer, items):
+    """协议版本 2 的能力自述缺 targets（同时 session_warmup 为 "yes" 时两项写在同一句里、以「；」相连），或顶层 targets 不合测试目标的
+    约定（desktop 带 app、device 重复、max_session_s 为 0 或 true、device 为 tv、ui_kinds 为空、targets 为 null），本机发行版本 1.5.0：
+    query_capabilities 抛 WorkerIncompatibleError（不是协议版本不同那一类），整句点名协议版本与每一个不合的项、以「没有用它执行。」
+    结尾，不带固定话与发行版本（ADR 0037 决策 7「说明的要点」表「本机 worker 的自述不合约定」一行、ADR 0036「5.」、ADR 0049 决策 1）。"""
+    import subprocess
+
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(json.dumps(answer).encode()))
+    assert outcome(compose.query_capabilities, "novaact", cli_version=_CLI) == Raised(
+        compose.WorkerIncompatibleError, f"引擎 novaact 的 worker 的能力自述不合 worker 协议版本 2 的约定：{items}。没有用它执行。")
+
+
+@pytest.mark.parametrize("answer", [
+    {**_VALID_SELF_DESCRIPTION, "future_key": 1},
+    {**_VALID_SELF_DESCRIPTION, "targets": [{"device": "desktop", "ui_kinds": ["web"], "note": "x"}]},
+], ids=["top_level", "in_a_targets_entry"])
+def test_self_description_with_unknown_keys_is_returned_whole(monkeypatch, novaact_env_cmd, fresh_caps_cache, answer):
+    """合约定的能力自述多出一个不认识的键，在顶层或在顶层 targets 的条目里：不算不合约定，query_capabilities 返回的对象与 worker 输出的
+    那一份整份相等、含这个键（ADR 0049 决策 1「契约校验只核已知键」、ADR 0037 决策 7「读的一方」）。"""
+    import subprocess
+
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(json.dumps(answer).encode()))
+    assert outcome(compose.query_capabilities, "novaact", cli_version=_CLI) == answer
+
+
+def test_off_contract_answers_are_not_kept_and_the_next_valid_answer_is(monkeypatch, novaact_env_cmd, fresh_caps_cache, tmp_path):
+    """同一进程里对引擎 novaact、同一 steps 目录先后问四次，worker 依次回答缺 targets、协议版本 1、合约定：第一次抛
+    WorkerIncompatibleError（缺 targets 那一句），第二次抛 WorkerProtocolMismatchError（协议版本不同那一句），第三次与第四次都返回与
+    第三次回答整份相等的对象。worker 一共被拉起三次，每次的命令行都是拉起命令之后只接 --capabilities：不合约定的回答不进缓存，合约定的
+    那一份进缓存（ADR 0036「5.」「任一不合即 fail-loud 且不写缓存」）。"""
+    import subprocess
+
+    answers = [_SELF_DESCRIPTION_WITHOUT_TARGETS, {**_VALID_SELF_DESCRIPTION, "schema_version": 1}, _VALID_SELF_DESCRIPTION]
+    spawned: list[list[str]] = []
+
+    def run(cmd, **kw):
+        spawned.append(list(cmd))
+        return _fake_caps_proc(json.dumps(answers[min(len(spawned), len(answers)) - 1]).encode())
+
+    monkeypatch.setattr(subprocess, "run", run)
+    got = [outcome(compose.query_capabilities, "novaact", cli_version=_CLI, steps_dir=tmp_path / "steps") for _ in range(4)]
+    assert (got, spawned) == ([
+        Raised(compose.WorkerIncompatibleError,
+               "引擎 novaact 的 worker 的能力自述不合 worker 协议版本 2 的约定：缺 targets（支持的测试目标）。没有用它执行。"),
+        Raised(compose.WorkerProtocolMismatchError,
+               "引擎 novaact 的 worker（/fake/novaact-worker）报出的 worker 协议版本是 1，本机 gherkai 1.5.0 是 2，没有用它执行。"
+               "数据版本相同的两方才能一起使用。"),
+        _VALID_SELF_DESCRIPTION, _VALID_SELF_DESCRIPTION], [["/fake/novaact-worker", "--capabilities"]] * 3)
 
 
 def test_self_description_names_every_violation_in_one_sentence(monkeypatch, novaact_env_cmd, fresh_caps_cache):
@@ -1122,22 +1192,24 @@ def test_record_capability_labels_does_not_interpret_an_object_outside_the_contr
 
 def test_ask_worker_timeout_and_non_json_are_unavailable(monkeypatch, novaact_env_cmd, fresh_caps_cache):
     """超时与 stdout 不是合法 JSON 归入「取不到」（WorkerUnavailableError）：plan 只对这一类降级，与「取到了、不兼容」分开
-    （ADR 0036「5.」末段的三类）；两个非 job 入口同一机制。"""
+    （ADR 0036「5.」末段的三类）；两个非 job 入口同一机制，说明点名是哪个入口、超时写出时限（缺省 60 秒），输出不是 JSON 时附输出的
+    开头。异常的确切类型与整句都比对。"""
     import subprocess
 
     def timeout(cmd, **kw):
         raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
 
+    query = [{"keyword": None, "text": "x"}]
     monkeypatch.setattr(subprocess, "run", timeout)
-    with pytest.raises(compose.WorkerUnavailableError, match="能力自述超时"):
-        compose.query_capabilities("novaact", cli_version=_CLI)
-    with pytest.raises(compose.WorkerUnavailableError, match="确定性 step 查询超时"):
-        compose.match_deterministic("novaact", [{"keyword": None, "text": "x"}], cli_version=_CLI)
+    assert (outcome(compose.query_capabilities, "novaact", cli_version=_CLI),
+            outcome(compose.match_deterministic, "novaact", query, cli_version=_CLI)) == (
+        Raised(compose.WorkerUnavailableError, "引擎 novaact 的 能力自述超时（60s）"),
+        Raised(compose.WorkerUnavailableError, "引擎 novaact 的 确定性 step 查询超时（60s）"))
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(b"Traceback (most recent call last):"))
-    with pytest.raises(compose.WorkerUnavailableError, match="输出非 JSON"):
-        compose.query_capabilities("novaact", cli_version=_CLI)
-    with pytest.raises(compose.WorkerUnavailableError, match="输出非 JSON"):
-        compose.match_deterministic("novaact", [{"keyword": None, "text": "x"}], cli_version=_CLI)
+    assert (outcome(compose.query_capabilities, "novaact", cli_version=_CLI),
+            outcome(compose.match_deterministic, "novaact", query, cli_version=_CLI)) == (
+        Raised(compose.WorkerUnavailableError, "引擎 novaact 的 能力自述输出非 JSON：「Traceback (most recent call last):」"),
+        Raised(compose.WorkerUnavailableError, "引擎 novaact 的 确定性 step 查询输出非 JSON：「Traceback (most recent call last):」"))
     assert compose._CAPABILITIES_CACHE == {}
 
 
@@ -1334,19 +1406,17 @@ def test_query_capabilities_accepts_keywords_declaration_and_missing_key(monkeyp
 def test_query_capabilities_accepts_target_keys_and_keeps_unknown_requires(monkeypatch, novaact_env_cmd, fresh_caps_cache):
     """测试目标相关键合契约的形态都放行（ADR 0049 决策 1）：顶层多 device、设备条目带 max_session_s、step 级条目带 requires
     （取值不核：未知字符串如 "foo" 原样保留，取值集合归 worker 注册期校验）、预热键为 bool；同一 device 与 ui_kind 只是
-    requires 不同的两个 step 级条目不算重复；不认识的键照旧忽略，顶层与顶层 targets 的条目里都一样（ADR 0049 决策 1「契约校验只核
-    已知键」、ADR 0037 决策 7「读的一方」：结构字段的每一层都忽略不认识的键）。"""
+    requires 不同的两个 step 级条目不算重复（不认识的键怎样处置见 test_self_description_with_unknown_keys_is_returned_whole）。"""
     import subprocess
 
-    payload = (b'{' + _OK_HEAD + b', "min_grace_s": 150, "session_warmup": true, "future_key": 1, "targets": ['
-               b'{"device": "desktop", "ui_kinds": ["web"], "note": "x"}, {"device": "android", "ui_kinds": ["web", "app"], "max_session_s": 8880}], '
+    payload = (b'{' + _OK_HEAD + b', "min_grace_s": 150, "session_warmup": true, "targets": ['
+               b'{"device": "desktop", "ui_kinds": ["web"]}, {"device": "android", "ui_kinds": ["web", "app"], "max_session_s": 8880}], '
                b'"deterministic_steps": [{"pattern": "a", "description": "d", "example": "e", "targets": ['
                b'{"device": "desktop", "ui_kinds": ["web"]}, {"device": "android", "ui_kinds": ["web"], "requires": ["web_context"]}, '
                b'{"device": "android", "ui_kinds": ["web"], "requires": ["foo"]}]}]' + _OK_MODEL + b'}')
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(payload))
     caps = compose.query_capabilities("novaact", cli_version=_CLI)
     assert caps["targets"][1]["max_session_s"] == 8880
-    assert caps["targets"][0] == {"device": "desktop", "ui_kinds": ["web"], "note": "x"}  # 带不认识的键的条目照样取到
     assert caps["deterministic_steps"][0]["targets"][2]["requires"] == ["foo"]  # 原样保留
     assert compose._CAPABILITIES_CACHE != {}
 
@@ -1376,16 +1446,18 @@ def _off_contract_targets() -> list[tuple[str, str]]:
 @pytest.mark.parametrize("device, ui_kind", _off_contract_targets())
 def test_capability_targets_reject_every_combination_outside_valid_targets(monkeypatch, novaact_env_cmd, fresh_caps_cache,
                                                                           device, ui_kind):
-    """不在 VALID_TARGETS 里的组合（含两个维度之外的取值）不论出现在顶层还是 step 级条目里都不合契约，且不写缓存。"""
+    """不在 VALID_TARGETS 里的组合（含两个维度之外的取值）不论出现在顶层还是 step 级条目里都不合契约：query_capabilities 抛
+    WorkerIncompatibleError，整句点名不合的那一层 targets；不写缓存。"""
     import subprocess
 
     entry = [{"device": device, "ui_kinds": [ui_kind]}]
     step_level = (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", '
                   b'"example": "e", "targets": ' + json.dumps(entry).encode() + b'}]' + _OK_MODEL + b'}')
-    for payload in (_targets_payload(entry), step_level):
+    for payload, item in ((_targets_payload(entry), "targets（支持的测试目标）不合测试目标的约定"),
+                          (step_level, "deterministic_steps 第 1 项的 targets（有实现的测试目标）不合测试目标的约定")):
         monkeypatch.setattr(subprocess, "run", lambda cmd, payload=payload, **kw: _fake_caps_proc(payload))
-        with pytest.raises(compose.WorkerIncompatibleError, match="targets"):
-            compose.query_capabilities("novaact", cli_version=_CLI)
+        assert outcome(compose.query_capabilities, "novaact", cli_version=_CLI) == Raised(
+            compose.WorkerIncompatibleError, f"引擎 novaact 的 worker 的能力自述不合 worker 协议版本 2 的约定：{item}。没有用它执行。")
         assert compose._CAPABILITIES_CACHE == {}
 
 

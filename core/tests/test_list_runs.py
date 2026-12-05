@@ -12,6 +12,7 @@ import dataclasses
 import errno
 import json
 import os
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +25,10 @@ from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.model import Job, JobState, RunListing, RunMeta, RunState, Scenario, Status, Step
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.test_stores import _initial_state
+
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import AwsRequest, FileOpen, aws_requests, opened_files  # noqa: E402
 
 _LIST_INDEX = "status_group-run_id-index"
 _TABLE = "gherkai-runs-listing"
@@ -648,34 +653,87 @@ def _ended_records() -> list:
     ]
 
 
-@pytest.mark.parametrize("limit, listed", [
-    (1, ["r9", "r8", "r7"]),                      # r6 排在第 1 条可读的 r7 之后：不读、不列
-    (2, ["r9", "r8", "r7", "r6", "r5"]),          # r4 排在第 2 条可读的 r5 之后：不读、不列
-    (3, ["r9", "r8", "r7", "r6", "r5", "r4", "r3"]),  # r2 排在第 3 条可读的 r3 之后：不读、不列
-    (None, ["r9", "r8", "r7", "r6", "r5", "r4", "r3", "r2"]),
-])
+def _listed_state(run_id: str, status: Status, **ended) -> RunState:
+    """列举项里读回的运行态：状态、起始时刻、可选的结束时刻与说明，唯一的 job「a」与 run 同状态，认领计数为 0、其余取缺省。这几组记录里
+    可读的行在公共部分之外没有有值的属性要读，所以只经公共部分读出的与按本格式完整解析的，都是这个值。"""
+    return RunState(run_id=run_id, status=status, jobs={"a": JobState("a", status)}, started_at="2026-07-01T00:00:00Z", **ended)
+
+
+_ENDED_LISTINGS = {  # `_ended_records` 的每个 run 在两端列出的那一项
+    "r9": RunListing("r9", None, None, None, (2, "1.5.0"), None),
+    "r8": RunListing("r8", Status.PASSED, None, None, (2, "1.5.0"), None),
+    "r7": RunListing("r7", Status.PASSED, _listed_state("r7", Status.PASSED, ended_at="2026-07-01T00:05:00Z",
+                                                      message="后端写下的说明"), None, (1, "1.4.9"), None),
+    "r6": RunListing("r6", Status.PASSED, None, None, (2, "1.5.0"), None),
+    "r5": RunListing("r5", Status.PASSED, _listed_state("r5", Status.PASSED, ended_at="2026-07-01T00:05:00Z",
+                                                      message="后端写下的说明"), None, None, None),
+    "r4": RunListing("r4", Status.PASSED, None, None, (1, "1.4.9"), None),
+    # 本格式按本格式完整解析：结束时刻与说明取它自己写下的，带后台执行标记
+    "r3": RunListing("r3", Status.PASSED, _listed_state("r3", Status.PASSED, ended_at="2026-07-01T00:09:00Z",
+                                                      message="本格式的说明"), True, (2, "1.5.0"), None),
+    "r2": RunListing("r2", Status.PASSED, None, None, (1, "1.4.9"), None),
+}
+
+# 云端列举读回 STATE 与 META 的那一批读：强一致，只取运行态、后台执行标记、写入序号、头部与运行期限要用的属性
+_LISTING_READ = {
+    "ConsistentRead": True,
+    "ProjectionExpression": "#a0, #a1, #a2, #a3, #a4, #a5, #a6, #a7, #a8, #a9, #a10, #a11, #a12, #a13",
+    "ExpressionAttributeNames": {
+        "#a0": "run_id", "#a1": "item_type", "#a2": "status", "#a3": "started_at", "#a4": "ended_at", "#a5": "high_water_mark",
+        "#a6": "message", "#a7": "claim_count", "#a8": "jobs", "#a9": "detached", "#a10": "write_seq",
+        "#a11": "schema_version", "#a12": "cli_version", "#a13": "deadline_at"},
+}
+
+
+def _group_query(group: str, limit: int | None, after: str | None = None) -> AwsRequest:
+    """经状态分组索引查一个分组的一页：按 run_id 降序，limit 为 None 时不限条数，after 是上一页最后一条的 run_id。"""
+    params = {"TableName": _TABLE, "IndexName": _LIST_INDEX, "KeyConditionExpression": "#sg = :g",
+              "ExpressionAttributeNames": {"#sg": "status_group"}, "ExpressionAttributeValues": {":g": group},
+              "ScanIndexForward": False}
+    if limit is not None:
+        params["Limit"] = limit
+    if after is not None:
+        params["ExclusiveStartKey"] = {"run_id": after, "item_type": "STATE", "status_group": group}
+    return AwsRequest("dynamodb", "Query", params)
+
+
+def _listing_read(run_ids: list[str]) -> AwsRequest:
+    keys = [key for run_id in run_ids for key in ({"run_id": run_id, "item_type": "STATE"}, {"run_id": run_id, "item_type": "META"})]
+    return AwsRequest("dynamodb", "BatchGetItem", {"RequestItems": {_TABLE: {"Keys": keys, **_LISTING_READ}}})
+
+
+@pytest.mark.parametrize("limit, listed, pages", [
+    # r6 排在第 1 条可读的 r7 之后：不读、不列
+    (1, ["r9", "r8", "r7"], [(1, None, ["r9"]), (1, "r9", ["r8"]), (1, "r8", ["r7"])]),
+    # r4 排在第 2 条可读的 r5 之后：不读、不列
+    (2, ["r9", "r8", "r7", "r6", "r5"], [(2, None, ["r9", "r8"]), (2, "r8", ["r7", "r6"]), (1, "r6", ["r5"])]),
+    # r2 排在第 3 条可读的 r3 之后：不读、不列
+    (3, ["r9", "r8", "r7", "r6", "r5", "r4", "r3"],
+     [(3, None, ["r9", "r8", "r7"]), (2, "r7", ["r6", "r5"]), (1, "r5", ["r4"]), (1, "r4", ["r3"])]),
+    (None, ["r9", "r8", "r7", "r6", "r5", "r4", "r3", "r2"], [(None, None, ["r9", "r8", "r7", "r6", "r5", "r4", "r3", "r2"])]),
+], ids=["limit-1", "limit-2", "limit-3", "no-limit"])
 def test_both_run_stores_give_the_same_rows_and_read_heads_only_until_the_limit_is_met(
-        request, tmp_path: Path, monkeypatch, limit, listed):
+        request, tmp_path: Path, monkeypatch, limit, listed, pages):
     """同一组记录两端列出相同的行：成员与名额按公共部分读出的 run 级状态，显示不了的行不占名额、排在第 limit 条可读的之后的不读头、
-    不列出；公共部分读不出的这一条在凑满之前读到、两端都列出。本机读了头的与云端读回的是同一组 run，正是列出的那些。"""
-    local, cloud, local_heads, cloud_reads = _seed_both(request, tmp_path, monkeypatch, _ended_records())
-    rows, heads, reads = _list_on_both(local, cloud, local_heads, cloud_reads, [Status.PASSED], limit)
-    assert _ids(rows) == listed and heads == reads == set(listed)
-    by_id = {r.run_id: r for r in rows}
-    assert by_id["r9"].status is None and by_id["r9"].state is None
-    for run_id in {"r8", "r6", "r4", "r2"} & set(listed):
-        assert (by_id[run_id].status, by_id[run_id].state, by_id[run_id].detached) == (Status.PASSED, None, None)
-    # 标出记录格式的行只经公共部分读：状态、起止时刻、说明与各 job 的状态，没有后台执行标记；本格式的行按本格式完整解析
-    common = RunState(run_id="r7", status=Status.PASSED, started_at="2026-07-01T00:00:00Z",
-                      jobs={"a": JobState("a", Status.PASSED)}, **_ENDED)
-    assert (by_id["r7"].state, by_id["r7"].detached, by_id["r7"].header) == (common, None, _OTHER)
-    if "r5" in by_id:
-        assert (by_id["r5"].state, by_id["r5"].detached, by_id["r5"].header) == (
-            dataclasses.replace(common, run_id="r5"), None, None)
-    if "r3" in by_id:
-        assert by_id["r3"].state == local.load_run_state("r3") == cloud.load_run_state("r3")
-        assert (by_id["r3"].state.ended_at, by_id["r3"].state.message) == ("2026-07-01T00:09:00Z", "本格式的说明")
-        assert by_id["r3"].detached is True
+    不列出；公共部分读不出的这一条在凑满之前读到、两端都列出。标出记录格式的行只经公共部分读，没有后台执行标记，本格式的行按本格式
+    完整解析。本机打开过提交记录的与云端读回的是同一组 run，正是列出的那些；云端每页按还差的条数取键。"""
+    local, cloud, _heads, _reads = _seed_both(request, tmp_path, monkeypatch, _ended_records())
+    expected = [_ENDED_LISTINGS[run_id] for run_id in listed]
+
+    with opened_files(tmp_path) as opens:
+        on_local = local.list_runs([Status.PASSED], limit=limit)
+    requests = aws_requests(monkeypatch)
+    on_cloud = cloud.list_runs([Status.PASSED], limit=limit)
+    sent = list(requests)
+
+    assert on_local == expected
+    assert on_cloud == expected
+    # 各 run 目录的列举先后由文件系统定，所以按打开的集合（含次数）比：八份运行态各一次，列出的 run 的提交记录各一次（r5 没有提交记录，
+    # 打开那一次同样记下）
+    assert sorted(opens) == sorted([FileOpen(f"r{i}/run_state.json", "r") for i in range(2, 10)]
+                                   + [FileOpen(f"{run_id}/run_meta.json", "r") for run_id in listed])
+    assert sent == [call for page_limit, after, run_ids in pages
+                    for call in (_group_query("passed", page_limit, after), _listing_read(run_ids))]
 
 
 def _live_records() -> list:
@@ -691,6 +749,16 @@ def _live_records() -> list:
     ]
 
 
+_LIVE_LISTINGS = {  # `_live_records` 的每个 run 在两端列出的那一项
+    "p5": RunListing("p5", None, None, None, (2, "1.5.0"), None),
+    "p4": RunListing("p4", Status.RUNNING, _listed_state("p4", Status.RUNNING), False, (2, "1.5.0"), None),
+    "p3": RunListing("p3", Status.RUNNING, None, None, (2, "1.5.0"), None),
+    "p2": RunListing("p2", Status.PENDING, None, None, (2, "1.5.0"), None),
+    "p1": RunListing("p1", Status.PENDING, _listed_state("p1", Status.PENDING), None, (1, "1.4.9"), None),
+    "p0": RunListing("p0", Status.PENDING, None, None, None, None),
+}
+
+
 @pytest.mark.parametrize("statuses, limit, listed", [
     # 只请求 pending：显示不了的 running（p3）不因显示不了而列出，它的状态是未被请求的非终态
     ([Status.PENDING], None, ["p5", "p2", "p1", "p0"]),
@@ -701,11 +769,13 @@ def _live_records() -> list:
 ])
 def test_both_run_stores_decide_membership_of_undisplayable_rows_by_the_run_status(
         request, tmp_path: Path, monkeypatch, statuses, limit, listed):
-    """显示不了的行与可读的行同一条成员规则：按 run 级状态判断属不属于所请求的状态（ADR 0041 决策七「本机与云端的不对称」）。"""
-    local, cloud, local_heads, cloud_reads = _seed_both(request, tmp_path, monkeypatch, _live_records())
-    rows, heads, _reads = _list_on_both(local, cloud, local_heads, cloud_reads, statuses, limit)
-    assert _ids(rows) == listed and heads == set(listed)
-    assert [r.run_id for r in rows if r.status is None] == ["p5"]
+    """显示不了的行与可读的行同一条成员规则：按 run 级状态判断属不属于所请求的状态（ADR 0041 决策七「本机与云端的不对称」）。云端的
+    这几条都经 live 分组找到。"""
+    local, cloud, local_heads, _reads = _seed_both(request, tmp_path, monkeypatch, _live_records())
+    expected = [_LIVE_LISTINGS[run_id] for run_id in listed]
+    assert local.list_runs(statuses, limit=limit) == expected
+    assert cloud.list_runs(statuses, limit=limit) == expected
+    assert set(local_heads) == set(listed)
 
 
 def test_the_two_run_stores_find_rows_without_a_run_status_by_different_paths(request, tmp_path: Path, monkeypatch):
@@ -715,10 +785,12 @@ def test_the_two_run_stores_find_rows_without_a_run_status_by_different_paths(re
                (_raw_state("q1", 7), _THIS, None),              # 没有分组
                (_raw_state("q0", "pending"), _THIS, None)]
     local, cloud, _heads, _reads = _seed_both(request, tmp_path, monkeypatch, records)
-    assert _ids(local.list_runs([Status.PENDING], limit=None)) == ["q2", "q1", "q0"]
-    assert _ids(cloud.list_runs([Status.PENDING], limit=None)) == ["q0"]
-    assert _ids(local.list_runs([Status.PASSED], limit=None)) == ["q2", "q1"]
-    assert _ids(cloud.list_runs([Status.PASSED], limit=None)) == ["q2"]
+    q2, q1 = (RunListing(run_id, None, None, None, (2, "1.5.0"), None) for run_id in ("q2", "q1"))
+    q0 = RunListing("q0", Status.PENDING, _listed_state("q0", Status.PENDING), False, (2, "1.5.0"), None)
+    assert local.list_runs([Status.PENDING], limit=None) == [q2, q1, q0]
+    assert cloud.list_runs([Status.PENDING], limit=None) == [q0]
+    assert local.list_runs([Status.PASSED], limit=None) == [q2, q1]
+    assert cloud.list_runs([Status.PASSED], limit=None) == [q2]
 
 
 @pytest.mark.parametrize("status", ["passed", "running"], ids=["finished", "unfinished"])

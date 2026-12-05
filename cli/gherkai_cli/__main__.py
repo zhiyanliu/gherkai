@@ -1924,7 +1924,7 @@ def _local_submit_grace(jobs) -> "float | int":
         try:
             grace = max(grace, compose.engine_min_grace(engine, cli_version=_installed_version()))
         except (ValueError, RuntimeError) as e:  # 非零退出 / 起不来 / 不兼容：写法与运行前检查相同（_self_describe_failure）
-            _progress(_self_describe_failure(engine, e, outcome="拒绝提交"))
+            _progress(_self_describe_failure(engine, e, outcome="拒绝运行"))
             return 2
     return grace
 

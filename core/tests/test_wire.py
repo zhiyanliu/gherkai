@@ -177,6 +177,60 @@ def test_core_reads_the_refusal_event_both_workers_emit(scope_id, message):
         assert event_from_line(line) == ScopeDone(scope_id=scope_id, status=Status.ERROR, error_type="precheck_failed", message=message)
 
 
+def _refusal_stdout(worker: str, scope_id: str, message: str) -> bytes:
+    """worker 拒绝 job、不设 EVENTS_FD 时写到标准输出的全部字节：恰是一条 scope_done 加一个换行。Nova 写 json.dumps 的缺省写法，
+    Midscene 写紧凑写法；两个 worker 的测试把真实子进程的整个标准输出与按同样写法拼出的这一行比对。"""
+    if worker == "novaact":
+        line = (f'{{"type": "scope_done", "scopeId": "{scope_id}", "status": "error", "errorType": "precheck_failed", '
+                f'"message": "{message}"}}')
+    else:
+        line = f'{{"type":"scope_done","scopeId":"{scope_id}","status":"error","errorType":"precheck_failed","message":"{message}"}}'
+    return (line + "\n").encode("utf-8")
+
+
+_OFF_CONTRACT = "交给这个 worker 的 job 不合 worker 协议版本 2 的约定：{}。没有执行这个 job。"
+_VERSION_3 = "交给这个 worker 的 job 是 worker 协议版本 3，这个 worker 是 2，没有执行这个 job。"
+_NOT_AN_OBJECT = "交给这个 worker 的 job 不是 JSON 对象，读不出它的 worker 协议版本，这个 worker 是 2，没有执行这个 job。"
+_ANDROID_WEB_UNSUPPORTED = "这个 worker 不支持在 Android 网页上执行测试（它支持：桌面网页）。请改用支持该目标的引擎。"
+_OVER_THE_SESSION_LIMIT = "这个 job 的墙钟预算 9000 秒超过了 Android 网页的会话上限 8880 秒。请调低这个 scope 的 @timeout 或 --default-job-timeout。"
+# 两个 worker 对同一个输入写出同一个 scopeId 与同一句说明：(输入, scopeId, 说明)
+_REFUSALS_BOTH_WORKERS_WRITE = [
+    ("scope_id_lone_surrogate", "unknown", _OFF_CONTRACT.format("scope.id 含不能按 UTF-8 编码的字符")),
+    ("version_3_with_lone_surrogate_scope_id", "unknown", _VERSION_3),
+    ("scenario_id_empty", "web", _OFF_CONTRACT.format("scenarios[0].id 不是非空字符串")),
+    ("scenario_id_lone_surrogate", "web", _OFF_CONTRACT.format("scenarios[0].id 含不能按 UTF-8 编码的字符")),
+    ("stdin_from_devnull", "unknown", _NOT_AN_OBJECT),
+    ("stdin_one_line_feed", "unknown", _NOT_AN_OBJECT),
+    ("version_3_with_scope_id_s1", "s1", _VERSION_3),
+    ("nesting_33_levels_of_arrays", "unknown",
+     "交给这个 worker 的 job 嵌套超过 32 层，读不出它的 worker 协议版本，这个 worker 是 2，没有执行这个 job。"),
+    ("headers_without_warmup_url", "web", "后端没有传来会话预热地址，没有执行这个 job。"),
+]
+
+
+@pytest.mark.parametrize("stdout, scope_id, message", [
+    *(pytest.param(_refusal_stdout(worker, scope_id, message), scope_id, message, id=f"{worker}-{name}")
+      for name, scope_id, message in _REFUSALS_BOTH_WORKERS_WRITE for worker in ("novaact", "midscene")),
+    pytest.param(_refusal_stdout("novaact", "aw", _ANDROID_WEB_UNSUPPORTED), "aw", _ANDROID_WEB_UNSUPPORTED, id="novaact-android_web_job"),
+    pytest.param(_refusal_stdout("midscene", "aw", _OVER_THE_SESSION_LIMIT), "aw", _OVER_THE_SESSION_LIMIT,
+                 id="midscene-android_web_timeout_9000"),
+])
+def test_core_reads_the_whole_stdout_a_worker_writes_when_it_refuses_a_job(stdout, scope_id, message):
+    """worker 在建会话之前拒绝、不设 EVENTS_FD 时，标准输出的全部字节是这一条 scope_done 一行（ADR 0024「事件的读法」第 1、2、13 项；
+    ADR 0051 决策 4）。这里照 core 前台读事件通道的做法读这份字节：按字节逐行迭代，每一行交给读端逐行调用的那一个公开函数
+    line_to_event（严格解码、去掉行尾的换行、解析；不落原始行），得到的恰是一条 ScopeDone，其余字段取缺省值，没有一行被当成协议违约。
+    点名的输入：同版本 job 的 scope.id 含孤立的代理码元，异版本 job 的 scope.id 含孤立的代理码元或为 s1，scenarios[0].id 为空串或含孤立的
+    代理码元，stdin 为零字节或只有一个换行，嵌套 33 层，有额外请求头而缺会话预热地址，以及 Nova 收到 Android 网页 job、Midscene 收到
+    预算超过会话上限的 Android 网页 job。两个 worker 的测试比对的真实标准输出与这里拼出的字节相同；worker 包不依赖 core，所以 core 一侧的
+    读法在这里核。"""
+    from io import BytesIO
+
+    from gherkai_core.adapters.subprocess_engine import line_to_event
+
+    read = [line_to_event(raw, None, scope_id=scope_id) for raw in BytesIO(stdout)]
+    assert read == [ScopeDone(scope_id=scope_id, status=Status.ERROR, error_type="precheck_failed", message=message)]
+
+
 def test_job_to_json_assertion_votes_passthrough():
     # assertionVotes 原样透传进协议（组合根设的非默认值，worker 据此执行 N 次取多数票）
     job = Job(scope_id="s", scope_name="s", engine="midscene", scenarios=(), assertion_votes=5, timeout_s=300.0)

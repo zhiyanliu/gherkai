@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { MAX_JOB_NESTING, MAX_NUMBER_LITERAL_CHARS, precheckJob, precheckTarget, Refusal, targetLabel, type TargetEntry } from "../lib/precheck.mjs";
 import { JobSource, WORKER_PROTOCOL_VERSION } from "../lib/job-source.mjs";
 import { WORKER_TARGETS } from "./run-scope.mjs";
-import { midsceneWorkerExit } from "../../testing/worker-exit.mjs";
+import { midsceneWorkerExit, workerEnv } from "../../testing/worker-exit.mjs";
 
 const DEVICE_TARGETS = [{ device: "desktop", ui_kinds: ["web"] }, { device: "android", ui_kinds: ["web", "app"], max_session_s: 8000 }];
 // 只声明桌面网页的 worker（如 Nova Act，或不带设备目标的旧版本）：拒绝分支的消息形态与具体 worker 无关，用注入的 targets 测。
@@ -179,8 +179,9 @@ test("运行时不提供 JSON 解析的源文本时，worker 在任何入口之�
 test("桌面 job 对真实 WORKER_TARGETS 通过", () => {
   assert.equal(precheckTarget({ target: { device: "desktop", uiKind: "web" }, timeoutS: 300 }, WORKER_TARGETS), null);
   assert.equal(precheckTarget({ target: { device: "desktop", uiKind: "web" }, timeoutS: null }, WORKER_TARGETS), null);  // 预算为空：协议允许，core 不再产出
+  // golden 照原样写出（1500.0 不写成 1500）：core 写出的就是这份字节
   for (const name of ["desktop", "android_web", "ios_app"]) {
-    assert.deepEqual(precheckJob(Buffer.from(JSON.stringify(GOLDEN[name])), WORKER_TARGETS), GOLDEN[name], name);
+    assert.deepEqual(precheckJob(caseLine({ name, base: name, message: null }), WORKER_TARGETS), GOLDEN[name], name);
   }
 });
 
@@ -191,7 +192,8 @@ test("core 的官方事件样本里执行前失败那一条取本 worker 的实�
   const seq = samples.sequences.find((s) => s.name === "midscene-device-precheck");
   assert.ok(seq);
   const sampled = JSON.parse(seq.lines[seq.lines.length - 1].line);
-  const got = precheckJob(Buffer.from(JSON.stringify({ ...GOLDEN.android_web, timeoutS: 99999 })), WORKER_TARGETS);
+  // golden 里 Android 网页那份 job 照原样写出（acquireTimeoutS 是 600.0），只把 timeoutS 改成样本里的 99999
+  const got = precheckJob(caseLine({ name: "android_web", base: "android_web", message: null, set: { timeoutS: 99999 } }), WORKER_TARGETS);
   assert.ok(got instanceof Refusal);
   assert.equal(sampled.message, got.message);
 });
@@ -258,32 +260,15 @@ function baseEnv(): Record<string, string> {
   return env;
 }
 
-async function runWorker(stdin: Buffer | null, env: Record<string, string>): Promise<{ code: number | null; out: string; err: string }> {
-  return await new Promise((resolve) => {
-    const proc = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), BIN],
-      { env, stdio: [stdin === null ? "ignore" : "pipe", "pipe", "pipe"] });
-    let out = ""; let err = "";
-    proc.stdout!.on("data", (d) => { out += d.toString(); });
-    proc.stderr!.on("data", (d) => { err += d.toString(); });
-    proc.on("close", (code) => resolve({ code, out, err }));
-    if (stdin !== null) proc.stdin!.end(stdin);
-  });
-}
-
-/** 不设 EVENTS_FD 时事件回落到标准输出，标准输出上的每一行都交给 core 按事件读：拒绝时它恰是一行（那一条事件，没有别的文字行），
- *  交回这一行读成的事件。 */
-function onlyStdoutLine(out: string, label: string): Record<string, unknown> {
-  assert.ok(out.endsWith("\n") && out.indexOf("\n") === out.length - 1, `${label}：标准输出应恰是一行：${JSON.stringify(out.slice(0, 800))}`);
-  return JSON.parse(out);
-}
-
-test("主入口在建会话之前自检：真子进程喂墙钟预算超过会话上限的 android/web job，标准输出恰是一行、读成唯一事件 scope_done{error, precheck_failed}，退出码 0", async () => {
-  // 9000 秒（服务商的会话硬上限）大于本 worker 自述的 max_session_s 8880：自检在建会话之前拒绝，不发 scope_started、零会话费用
-  const job = { ...GOLDEN.android_web, engine: "midscene", timeoutS: 9000 };
-  const result = await runWorker(Buffer.from(JSON.stringify(job) + "\n"), baseEnv());
-  assert.equal(result.code, 0, result.err.slice(-800));
-  assert.deepEqual(onlyStdoutLine(result.out, "android/web"), { type: "scope_done", scopeId: "aw", status: "error",
-    errorType: "precheck_failed", message: caseNamed("timeout_over_session_limit").message });
+test("主入口在建会话之前自检：真子进程收到墙钟预算 9000 秒的 android/web job（超过本 worker 自述的会话上限 8880 秒；timeoutS 写成 9000，或 core 写出的 9000.0），退出码 0，标准输出恰是预算超过会话上限那一条 scope_done、scopeId 为 aw，标准错误恰是一行诊断", async () => {
+  // 9000 秒（服务商的会话硬上限）大于本 worker 自述的 max_session_s 8880：自检在建会话之前拒绝，不发 scope_started、零会话费用。
+  // 以 golden 里 Android 网页那份 job 为底，其余各键照原样写出（acquireTimeoutS 是 600.0），与 core 交给 worker 的字节同一写法。
+  const cases = [
+    ["timeout_9000", jobLine("android_web", { set: { timeoutS: 9000 } })],
+    ["timeout_9000.0", jobLine("android_web", { literal: { timeoutS: "9000.0" } })],
+  ] as const;
+  const told = "这个 job 的墙钟预算 9000 秒超过了 Android 网页的会话上限 8880 秒。请调低这个 scope 的 @timeout 或 --default-job-timeout。";
+  assert.deepStrictEqual(await exitsOf(cases), cases.map(([name]) => [name, refused("aw", told)]));
 });
 
 test("主入口的 stdin 为空（接 /dev/null，或只送一个换行）：退出码 0，标准输出恰是一条 scope_done{precheck_failed}、scopeId 为 unknown，标准错误恰是一行诊断，没有别的输出（真子进程，不设 EVENTS_FD）", async () => {
@@ -297,31 +282,290 @@ test("主入口的 stdin 为空（接 /dev/null，或只送一个换行）：退
   }
 });
 
-test("主入口从 stdin 的原始字节读起：字面量 2.0 与 2e0、异版本且缺 scope、scope.id 含孤立的代理码元（异版本与同版本各一）、同版本但设备目标没有设备请求、顶层 null、不是 UTF-8 的字节（含读得出 scope.id 的合法 job 里的一个坏字节，不换成替换字符之后放行）、嵌套 33 层、65 个字符的数字，标准输出都恰是一行、读成唯一一条 scope_done{precheck_failed}，scopeId 是能按 UTF-8 编码的非空字符串，说明与夹具逐字相同，退出码 0，不建会话（真子进程）", async () => {
-  for (const name of ["version_decimal_point", "version_exponent", "version_checked_before_missing_scope",
-    "version_checked_before_lone_surrogate_scope_id", "scope_id_lone_surrogate",
-    "device_target_without_device_request", "json_null", "not_utf8", "not_utf8_in_otherwise_valid_job", "nesting_33_levels_of_arrays",
-    "number_65_chars_integer"]) {
-    const c = caseNamed(name);
-    const result = await runWorker(Buffer.concat([caseLine(c), Buffer.from("\n")]), baseEnv());
-    assert.equal(result.code, 0, `${name}：${result.err.slice(-800)}`);
-    assert.deepEqual(onlyStdoutLine(result.out, name),
-      { type: "scope_done", scopeId: expectedScopeId(c), status: "error", errorType: "precheck_failed", message: c.message }, name);
+// ---- 主入口的整份出口：真实子进程（不设 EVENTS_FD、RUN_ID 与 AWS_REGION），比退出码、整个标准输出与整个标准错误 ----
+// 期望的说明都写在这里，不取生产代码的常量；输入以 golden 里桌面那份 job 为底，写法与夹具相同（caseLine），与 Nova 一侧的同名用例送
+// 同一份字节。各输入的子进程同时起，结果按输入整份比对。
+
+const NOT_AN_OBJECT = "交给这个 worker 的 job 不是 JSON 对象，读不出它的 worker 协议版本，这个 worker 是 2，没有执行这个 job。";
+const NOT_RECORDED = "交给这个 worker 的 job 没有记下 worker 协议版本，这个 worker 是 2，没有执行这个 job。";
+const NOT_AN_INTEGER = "交给这个 worker 的 job 记下的 worker 协议版本不是整数，这个 worker 是 2，没有执行这个 job。";
+const anotherVersion = (found: string) => `交给这个 worker 的 job 是 worker 协议版本 ${found}，这个 worker 是 2，没有执行这个 job。`;
+
+/** 自检拒绝时的整份出口：退出码 0，标准输出恰是这一条 scope_done（事件写到标准输出），标准错误恰是一行诊断。 */
+function refused(scopeId: string, message: string) {
+  return {
+    code: 0, signal: null,
+    stdout: `{"type":"scope_done","scopeId":"${scopeId}","status":"error","errorType":"precheck_failed","message":"${message}"}\n`,
+    stderr: `worker: precheck failed — ${message}\n`,
+  };
+}
+
+/** 以 golden 里桌面那份 job 为底、按夹具的写法（unset、set、literal）改过的一行 job，后面接 tail（缺省是一个换行）。 */
+function desktop(spec: Pick<JobCase, "unset" | "set" | "literal"> = {}, tail = "\n"): Buffer {
+  return Buffer.concat([caseLine({ name: "desktop", base: "desktop", message: null, ...spec }), Buffer.from(tail)]);
+}
+
+/** 夹具里名为 name 的那一行 job，带换行。 */
+function fixtureLine(name: string): Buffer {
+  return Buffer.concat([caseLine(caseNamed(name)), Buffer.from("\n")]);
+}
+
+/** 各输入同时起真实子进程（环境缺省为 workerEnv()），交回 [输入的名字, 整份出口] 的列表，与期望的列表整份比对。 */
+async function exitsOf(stdins: ReadonlyArray<readonly [string, Buffer]>, env?: Record<string, string>) {
+  return await Promise.all(stdins.map(async ([name, stdin]) => [name, await midsceneWorkerExit([], { stdin, env })] as const));
+}
+
+test("主入口按 job 行的 worker 协议版本拒绝、先于别的核对：与本 worker 的 2 不同时给版本不同那一句、写 job 一侧字面量的精确值（job 一侧较高与较低两种；9007199254740993 照写，不说成超过 2 的 53 次方），缺键或为 null 时给没有记下那一句，记下的不是整数字面量（2.0、2e0、2E0、true、\"2\"）时给不是整数那一句，2.0 不读成 2 放行；版本不同且缺 scope 时 scopeId 为 unknown，重复键取后一个；退出码 0，标准输出恰是这一条 scope_done，标准错误恰是一行诊断（真子进程）", async () => {
+  const cases: Array<readonly [string, Buffer, ReturnType<typeof refused>]> = [
+    ["version_3", desktop({ set: { schemaVersion: 3 } }), refused("web", anotherVersion("3"))],
+    ["version_1", desktop({ set: { schemaVersion: 1 } }), refused("web", anotherVersion("1"))],
+    ["version_missing_with_scenarios_missing",
+      Buffer.from(JSON.stringify({ scope: { id: "old", name: "old" }, engine: "midscene", assertionVotes: 1 }) + "\n"),
+      refused("old", NOT_RECORDED)],
+    ["version_null", desktop({ set: { schemaVersion: null } }), refused("web", NOT_RECORDED)],
+    ["version_2.0", desktop({ literal: { schemaVersion: "2.0" } }), refused("web", NOT_AN_INTEGER)],
+    ["version_2e0", desktop({ literal: { schemaVersion: "2e0" } }), refused("web", NOT_AN_INTEGER)],
+    ["version_2E0", desktop({ literal: { schemaVersion: "2E0" } }), refused("web", NOT_AN_INTEGER)],
+    ["version_true", desktop({ set: { schemaVersion: true } }), refused("web", NOT_AN_INTEGER)],
+    ["version_string_2", desktop({ set: { schemaVersion: "2" } }), refused("web", NOT_AN_INTEGER)],
+    ["version_3_without_scope", desktop({ unset: ["scope"], set: { schemaVersion: 3 } }), refused("unknown", anotherVersion("3"))],
+    ["version_9007199254740993", desktop({ literal: { schemaVersion: "9007199254740993" } }),
+      refused("web", anotherVersion("9007199254740993"))],
+    ["duplicate_key_2_then_3", fixtureLine("version_duplicate_key_takes_the_later"), refused("web", anotherVersion("3"))],
+  ];
+  assert.deepStrictEqual(await exitsOf(cases.map(([name, stdin]) => [name, stdin] as const)),
+    cases.map(([name, , expected]) => [name, expected]));
+});
+
+test("主入口拒绝读不成 JSON 对象的 job 行：读得出 scope.id 的 job 里有一个 0xff 字节（不换成替换字符之后放行）、顶层是 [1,2] 或 null、不认识的键写成 Infinity、timeoutS 写成 NaN（不当作数去核取值范围）、前面带 BOM、后面接文本，都给同一句、scopeId 为 unknown；退出码 0，标准输出恰是这一条 scope_done，标准错误恰是一行诊断，没有回溯（真子进程）", async () => {
+  const cases: Array<readonly [string, Buffer]> = [
+    ["byte_0xff_in_a_readable_job", fixtureLine("not_utf8_in_otherwise_valid_job")],
+    ["top_level_array", Buffer.from("[1,2]\n")],
+    ["top_level_null", Buffer.from("null\n")],
+    ["infinity_in_unknown_key", desktop({ literal: { futureKey: "Infinity" } })],
+    ["timeout_nan", desktop({ literal: { timeoutS: "NaN" } })],
+    ["byte_order_mark_before_job", Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), desktop()])],
+    ["text_after_job", desktop({}, " x\n")],
+  ];
+  assert.deepStrictEqual(await exitsOf(cases), cases.map(([name]) => [name, refused("unknown", NOT_AN_OBJECT)]));
+});
+
+test("自检放行的两种写法（重复键先写 2.0、后写 2，取后一个、按它的字面量判断；合法 job 后面只接一个空格、制表符或 \\r）：主入口过了自检，在建界面那一步因为没有 AWS_REGION 以 1 退出，标准输出为空，标准错误恰是缺 AWS_REGION 那一句（真子进程）", async () => {
+  const cases: Array<readonly [string, Buffer]> = [
+    ["duplicate_key_2.0_then_2", fixtureLine("passes_version_duplicate_key_later_is_integer")],
+    ["space_after_job", desktop({}, " \n")],
+    ["tab_after_job", desktop({}, "\t\n")],
+    ["carriage_return_after_job", desktop({}, "\r\n")],
+  ];
+  const passed = { code: 1, signal: null, stdout: "", stderr: "worker fatal: Error: Midscene worker: AWS_REGION 未设——连 AgentCore/Bedrock 需显式 region\n" };
+  assert.deepStrictEqual(await exitsOf(cases), cases.map(([name]) => [name, passed]));
+});
+
+// ---- 解析之前的文本预检与逐键的形态核对：真实子进程的整份出口 ----
+// 每一行照写成具体的输入：以 golden 里的 job（desktop、android_web、ios_app）为底、按夹具的写法改过，或整行写出，与 Nova 一侧的同名用例
+// 送同一份字节。子进程的环境设了 AWS_REGION（AWS 端点指向本机一个不通的端口），不设 RUN_ID：放行之后主流程在建界面那一步因为没有
+// RUN_ID 以 1 退出、不发事件。
+
+const TOO_DEEP = "交给这个 worker 的 job 嵌套超过 32 层，读不出它的 worker 协议版本，这个 worker 是 2，没有执行这个 job。";
+const TOO_LONG = "交给这个 worker 的 job 里有超过 64 个字符的数字，读不出它的 worker 协议版本，这个 worker 是 2，没有执行这个 job。";
+const TWO_POW_53_PLUS_1 = "9007199254740993";
+const SIXTY_FOUR_ONES = "1".repeat(64);
+const REGION_SET_ENV = workerEnv({ AWS_REGION: "us-east-1", AWS_ENDPOINT_URL: "http://127.0.0.1:9" });
+const PASSED_PRECHECK = {
+  code: 1, signal: null, stdout: "",
+  stderr: "worker fatal: Error: 缺少环境变量 RUN_ID（本次运行的编号），无法为浏览器会话或远程访问会话命名。worker 应由 gherkai 命令行工具或云端后端启动，两者都会设置该变量。\n",
+};
+
+/** 协议版本相同、形态不合约定时的那一句：what 是冒号之后点名的那一项。 */
+const offContract = (what: string) => `交给这个 worker 的 job 不合 worker 协议版本 2 的约定：${what}。没有执行这个 job。`;
+
+/** depth 层嵌套的空数组（最外层的数组算第 1 层）。 */
+const nested = (depth: number) => "[".repeat(depth) + "]".repeat(depth);
+
+/** 以 golden 里名为 base 的 job 为底、按夹具的写法（unset、set、literal）改过的一行 job，带换行。 */
+function jobLine(base: string, spec: Pick<JobCase, "unset" | "set" | "literal"> = {}): Buffer {
+  return Buffer.concat([caseLine({ name: base, base, message: null, ...spec }), Buffer.from("\n")]);
+}
+
+/** golden 里桌面那份 job 的原文，在末尾的 } 之前接上 keys 这段原始文本（重复键这类按对象写不出的写法），带换行。 */
+function desktopWithKeys(keys: string): Buffer {
+  const text = caseLine({ name: "desktop", base: "desktop", message: null }).toString("utf-8");
+  assert.ok(text.endsWith("}"));
+  return Buffer.from(`${text.slice(0, -1)}${keys}}\n`, "utf-8");
+}
+
+test("主入口在解析之前做文本预检：字符串之外的括号超过 32 层（连顶层对象）或数字字面量超过 64 个字符，按文本从前往后报先遇到的那一种；不认识的键与被后一个同名键盖掉的值都在范围之内，5000 位的 schemaVersion 与 5000 层嵌套同样在解析之前拒绝；1 后面接 64 个加号不算超长的数字、归不是 JSON 对象；scopeId 都为 unknown，退出码 0，标准输出恰是这一条 scope_done，标准错误恰是一行诊断（真子进程）", async () => {
+  const cases: Array<readonly [string, Buffer, ReturnType<typeof refused>]> = [
+    ["nesting_33_levels_under_x", desktop({ literal: { x: nested(32) } }), refused("unknown", TOO_DEEP)],
+    ["number_65_chars_integer", desktop({ literal: { futureKey: "1".repeat(65) } }), refused("unknown", TOO_LONG)],
+    ["number_65_chars_overridden_by_a_later_duplicate_key", desktopWithKeys(`, "futureKey": ${"1".repeat(65)}, "futureKey": 1`),
+      refused("unknown", TOO_LONG)],
+    ["long_number_before_deep_nesting", Buffer.from(`{"schemaVersion": 2, "y": ${"1".repeat(65)}, "x": ${nested(32)}}\n`),
+      refused("unknown", TOO_LONG)],
+    ["deep_nesting_before_long_number", Buffer.from(`{"schemaVersion": 2, "x": ${nested(32)}, "y": ${"1".repeat(65)}}\n`),
+      refused("unknown", TOO_DEEP)],
+    ["schema_version_of_5000_digits", desktop({ literal: { schemaVersion: "1".repeat(5000) } }), refused("unknown", TOO_LONG)],
+    ["nesting_5000_levels", desktop({ literal: { futureKey: nested(5000) } }), refused("unknown", TOO_DEEP)],
+    ["plus_signs_after_number", desktop({ literal: { futureKey: `1${"+".repeat(64)}` } }), refused("unknown", NOT_AN_OBJECT)],
+  ];
+  assert.deepStrictEqual(await exitsOf(cases.map(([name, stdin]) => [name, stdin] as const), REGION_SET_ENV),
+    cases.map(([name, , expected]) => [name, expected]));
+});
+
+test("恰好 32 层、恰好 64 个字符的数字放行，字符串里的数字与括号（80 个 1、40 个 [、40 个 {）不计入：主入口过了自检，因为没有 RUN_ID 以 1 退出，标准输出为空，标准错误恰是缺 RUN_ID 那一句（真子进程）", async () => {
+  const cases: Array<readonly [string, Buffer]> = [
+    ["nesting_32_levels_under_x", desktop({ literal: { x: nested(31) } })],
+    ["number_64_chars_integer", desktop({ literal: { futureKey: SIXTY_FOUR_ONES } })],
+    ["digits_and_brackets_inside_a_string", desktop({ set: { futureKey: `${"1".repeat(80)}${"[".repeat(40)}${"{".repeat(40)}` } })],
+  ];
+  assert.deepStrictEqual(await exitsOf(cases, REGION_SET_ENV), cases.map(([name]) => [name, PASSED_PRECHECK]));
+});
+
+test("协议版本相同之后逐键核形态：必有键缺席、取值不合、整数键的字面量不是整数、按整数或数核的键过了类型核对之后超过 2 的 53 次方（整数字面量按精确值，其余写法按解析得到的值），都点名第一处不合的键；9007199254740993.0 与 1e16 写成的 index 先过不了类型核对；同时缺 scope 与 target 时只报缺 scope、scopeId 为 unknown；退出码 0，标准输出恰是这一条 scope_done，标准错误恰是一行诊断（真子进程）", async () => {
+  const votes = offContract("assertionVotes（AI 断言的投票次数）不是 1 到 5 的整数");
+  const indexType = offContract("scenarios[0].steps[0].index 不是非负整数");
+  const timeoutType = offContract("timeoutS（job 墙钟预算）不是正数或 null");
+  const timeoutRange = offContract("timeoutS（job 墙钟预算）超过 2 的 53 次方");
+  const noSelection = offContract("缺 deviceRequest.deviceArn 或 deviceRequest.osVersion");
+  const cases: Array<readonly [string, Buffer, ReturnType<typeof refused>]> = [
+    ["target_missing", desktop({ unset: ["target"] }), refused("web", offContract("缺 target（测试目标）"))],
+    ["timeout_missing", desktop({ unset: ["timeoutS"] }), refused("web", offContract("缺 timeoutS（job 墙钟预算）"))],
+    ["device_request_missing", desktop({ unset: ["deviceRequest"] }), refused("web", offContract("缺 deviceRequest（设备请求）"))],
+    ["timeout_1e400", desktop({ literal: { timeoutS: "1e400" } }), refused("web", timeoutType)],
+    ["timeout_string", desktop({ set: { timeoutS: "300" } }), refused("web", timeoutType)],
+    ["device_target_without_device_request", jobLine("android_web", { set: { deviceRequest: null } }),
+      refused("aw", offContract("设备目标的 deviceRequest（设备请求）不是对象"))],
+    ["desktop_with_device_request", desktop({ set: { deviceRequest: {} } }),
+      refused("web", offContract("桌面目标的 deviceRequest（设备请求）不是 null"))],
+    ["device_request_without_selection", jobLine("android_web", { unset: ["deviceRequest.osVersion"] }), refused("aw", noSelection)],
+    ["device_request_with_both_selections_null",
+      jobLine("android_web", { set: { "deviceRequest.osVersion": null, "deviceRequest.deviceArn": null } }), refused("aw", noSelection)],
+    ["device_request_with_both_selections",
+      jobLine("android_web", { set: { "deviceRequest.deviceArn": "arn:aws:devicefarm:us-west-2::device:D1" } }),
+      refused("aw", offContract("deviceRequest.deviceArn 与 deviceRequest.osVersion 只能给出其中一项"))],
+    ["app_missing", jobLine("ios_app", { unset: ["target.app"] }), refused("ia", offContract("应用目标缺 target.app（应用条目）"))],
+    ["app_key_empty", jobLine("ios_app", { set: { "target.app.key": "" } }), refused("ia", offContract("target.app.key 不是非空字符串"))],
+    ["assertion_votes_2.0", desktop({ literal: { assertionVotes: "2.0" } }), refused("web", votes)],
+    ["assertion_votes_6", desktop({ set: { assertionVotes: 6 } }), refused("web", votes)],
+    ["assertion_votes_true", desktop({ set: { assertionVotes: true } }), refused("web", votes)],
+    ["step_index_1.0", desktop({ literal: { "scenarios.0.steps.0.index": "1.0" } }), refused("web", indexType)],
+    ["step_index_true", desktop({ set: { "scenarios.0.steps.0.index": true } }), refused("web", indexType)],
+    ["scope_and_target_missing", desktop({ unset: ["scope", "target"] }), refused("unknown", offContract("缺 scope"))],
+    ["step_index_9007199254740993.0", desktop({ literal: { "scenarios.0.steps.0.index": "9007199254740993.0" } }), refused("web", indexType)],
+    ["step_index_1e16", desktop({ literal: { "scenarios.0.steps.0.index": "1e16" } }), refused("web", indexType)],
+    ["timeout_9007199254740993", desktop({ literal: { timeoutS: TWO_POW_53_PLUS_1 } }), refused("web", timeoutRange)],
+    ["timeout_9007199254740994.0", desktop({ literal: { timeoutS: "9007199254740994.0" } }), refused("web", timeoutRange)],
+    ["timeout_1e16", desktop({ literal: { timeoutS: "1e16" } }), refused("web", timeoutRange)],
+    ["acquire_timeout_9007199254740993", jobLine("android_web", { literal: { "deviceRequest.acquireTimeoutS": TWO_POW_53_PLUS_1 } }),
+      refused("aw", offContract("deviceRequest.acquireTimeoutS（获取预算）超过 2 的 53 次方"))],
+  ];
+  assert.deepStrictEqual(await exitsOf(cases.map(([name, stdin]) => [name, stdin] as const), REGION_SET_ENV),
+    cases.map(([name, , expected]) => [name, expected]));
+});
+
+test("形态合约定的 job 放行：桌面 job 的 timeoutS 为 null，index 写成 -0 或恰为 2 的 53 次方，多出一个不认识的顶层键，timeoutS 写成 9007199254740993.0（解析得到 2 的 53 次方，过得了范围核对）；Android 网页 job 的 acquireTimeoutS 写成 9007199254740993.0、timeoutS 写成 600.0，以及 golden 原样（timeoutS 写作 1500.0、acquireTimeoutS 写作 600.0），按解析得到的值判；主入口过了自检，因为没有 RUN_ID 以 1 退出，标准输出为空，标准错误恰是缺 RUN_ID 那一句（真子进程）", async () => {
+  const cases: Array<readonly [string, Buffer]> = [
+    ["timeout_null", desktop()],
+    ["step_index_negative_zero", desktop({ literal: { "scenarios.0.steps.0.index": "-0" } })],
+    ["unknown_top_level_key", desktop({ set: { futureKey: 1 } })],
+    ["step_index_9007199254740992", desktop({ literal: { "scenarios.0.steps.0.index": "9007199254740992" } })],
+    ["timeout_9007199254740993.0_reads_as_2_53", desktop({ literal: { timeoutS: "9007199254740993.0" } })],
+    ["acquire_timeout_9007199254740993.0", jobLine("android_web", { literal: { "deviceRequest.acquireTimeoutS": "9007199254740993.0" } })],
+    ["timeout_600.0", jobLine("android_web", { literal: { timeoutS: "600.0" } })],
+    ["android_web_as_written_in_the_golden", jobLine("android_web")],
+  ];
+  assert.deepStrictEqual(await exitsOf(cases, REGION_SET_ENV), cases.map(([name]) => [name, PASSED_PRECHECK]));
+});
+
+test("index 写成整数字面量 9007199254740993 或 64 位整数：设了 RUN_ID、假凭证与区域、AWS 端点指向本机回环上记下全部请求的假端点（建会话的请求发得出去的环境），退出码 0，标准输出恰是超过 2 的 53 次方那一条 scope_done，标准错误恰是一行诊断，假端点一个请求也没有收到（真子进程）", async () => {
+  const requests: string[] = [];
+  const server = http.createServer((req, res) => {
+    requests.push(`${req.method} ${req.url}`);
+    req.resume();
+    req.on("end", () => { res.writeHead(500, { "Content-Length": "2" }); res.end("{}"); });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as import("node:net").AddressInfo;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-precheck-no-session-"));
+  try {
+    const env = workerEnv({
+      HOME: dir, AWS_CONFIG_FILE: path.join(dir, "absent"), AWS_SHARED_CREDENTIALS_FILE: path.join(dir, "absent"),
+      AWS_REGION: "us-east-1", AWS_ACCESS_KEY_ID: "test-access-key", AWS_SECRET_ACCESS_KEY: "test-secret-key",
+      AWS_ENDPOINT_URL: `http://127.0.0.1:${port}`, RUN_ID: "20260629T141207Z-a3f9c1",
+    });
+    const got = await exitsOf([
+      ["9007199254740993", desktop({ literal: { "scenarios.0.steps.0.index": TWO_POW_53_PLUS_1 } })],
+      ["64_digits", desktop({ literal: { "scenarios.0.steps.0.index": SIXTY_FOUR_ONES } })],
+    ], env);
+    const beyond = refused("web", offContract("scenarios[0].steps[0].index 超过 2 的 53 次方"));
+    assert.deepStrictEqual([got, requests], [[["9007199254740993", beyond], ["64_digits", beyond]], []]);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("主入口的版本核对先于读 job 行的任何别的键：缺 schemaVersion 的 job（scenarios 也缺）标准输出恰是一行、读成唯一一条 precheck_failed", async () => {
-  const job = { scope: { id: "old", name: "old" }, engine: "midscene", assertionVotes: 1 };
-  const result = await runWorker(Buffer.from(JSON.stringify(job) + "\n"), baseEnv());
-  assert.equal(result.code, 0, result.err.slice(-800));
-  assert.deepEqual(onlyStdoutLine(result.out, "缺 schemaVersion"), { type: "scope_done", scopeId: "old", status: "error",
-    errorType: "precheck_failed",
-    message: `交给这个 worker 的 job 没有记下 worker 协议版本，这个 worker 是 ${WORKER_PROTOCOL_VERSION}，没有执行这个 job。` });
+// ---- 目标与墙钟预算：与夹具同一份 targets（桌面网页，与会话上限 8880 秒的 Android 网页），自检的返回值 ----
+
+/** 墙钟预算超过 Android 网页会话上限 8880 秒时的那一句：budget 是说明里写出的预算秒数。 */
+const overTheAndroidWebSessionLimit = (budget: string) =>
+  `这个 job 的墙钟预算 ${budget} 秒超过了 Android 网页的会话上限 8880 秒。请调低这个 scope 的 @timeout 或 --default-job-timeout。`;
+
+test("以 golden 里 Android 网页那份 job 为底、timeoutS 写成下列字面量，交给自检：9e15 与 9007199254740993.0 超过会话上限，说明里的预算按解析得到的值写成整数（9000000000000000、9007199254740992），与 Nova 一侧逐字相同；1e21 同样大于会话上限，但先由形态核对按超过 2 的 53 次方拒绝，不给超过会话上限那一句；等于上限的 8880 与 null 放行，交回解析出的 job；scopeId 都为 aw", () => {
+  const cases: Array<readonly [string, unknown]> = [
+    ["9e15", new Refusal(overTheAndroidWebSessionLimit("9000000000000000"), "aw")],
+    ["9007199254740993.0", new Refusal(overTheAndroidWebSessionLimit("9007199254740992"), "aw")],
+    ["1e21", new Refusal(offContract("timeoutS（job 墙钟预算）超过 2 的 53 次方"), "aw")],
+    ["8880", { ...GOLDEN.android_web, timeoutS: 8880 }],
+    ["null", { ...GOLDEN.android_web, timeoutS: null }],
+  ];
+  const lineOf = (timeout: string) => caseLine({ name: timeout, base: "android_web", literal: { timeoutS: timeout }, message: null });
+  assert.deepStrictEqual(cases.map(([timeout]) => [timeout, precheckJob(lineOf(timeout), REFUSALS.targets)]), cases);
 });
 
-test("云端的两个边缘：job 行从对象存储读（JOB_S3_URI）、事件直写 events 表（EVENTS_DDB_TABLE）；对象里的 schemaVersion 写成 2e0，或异版本且 scope.id 含孤立的代理码元，或嵌套 33 层、有 65 个字符的数字，建会话之前拒绝，events 表里恰有一条 scope_done{precheck_failed}，正文与夹具逐字相同；假端点收到的请求恰是读这个对象的一次 GetObject 与写这条事件的一次 PutItem，没有别的（不建会话）（真子进程，AWS 的两个端点是本机回环上的假端点，不联网）", async () => {
+// ---- 拒绝事件的形态：scopeId 的取法，回写的标识在建会话之前核过（真实子进程的整份出口）----
+
+test("主入口从 stdin 的原始字节读起：scope.id 写成 \\ud800 或 a\\ud800（同版本），或异版本 job 的 scope.id 写成 \\ud800 时，scopeId 为 unknown；异版本 job 的 scope.id 读得出（s1）时取它；scenarios[0].id 为空串或含孤立的代理码元时在建会话之前点名这个标识；不认识的键下嵌套 33 层、steps[1].index 超过 2 的 53 次方、不是 UTF-8 的字节各给自己那一句；退出码 0，标准输出恰是这一条 scope_done，标准错误恰是一行诊断；自检放过这一行时 worker 在建界面那一步因为没有 AWS_REGION 以 1 退出，出口与此不同（真子进程）", async () => {
+  const scopeIdNotUtf8 = offContract("scope.id 含不能按 UTF-8 编码的字符");
+  const cases: Array<readonly [string, Buffer, ReturnType<typeof refused>]> = [
+    ["scope_id_lone_surrogate", desktop({ literal: { "scope.id": '"\\ud800"' } }), refused("unknown", scopeIdNotUtf8)],
+    ["scope_id_lone_surrogate_after_a_letter", fixtureLine("scope_id_lone_surrogate"), refused("unknown", scopeIdNotUtf8)],
+    ["version_3_with_lone_surrogate_scope_id", fixtureLine("version_checked_before_lone_surrogate_scope_id"),
+      refused("unknown", anotherVersion("3"))],
+    ["version_3_with_scope_id_s1", Buffer.from('{"schemaVersion": 3, "scope": {"id": "s1"}}\n'), refused("s1", anotherVersion("3"))],
+    ["scenario_id_empty", desktop({ set: { "scenarios.0.id": "" } }), refused("web", offContract("scenarios[0].id 不是非空字符串"))],
+    ["scenario_id_lone_surrogate", desktop({ literal: { "scenarios.0.id": '"a\\udc00"' } }),
+      refused("web", offContract("scenarios[0].id 含不能按 UTF-8 编码的字符"))],
+    ["nesting_33_levels_of_arrays", fixtureLine("nesting_33_levels_of_arrays"), refused("unknown", TOO_DEEP)],
+    ["step_index_beyond_2_53", fixtureLine("step_index_beyond_2_53"),
+      refused("web", offContract("scenarios[0].steps[1].index 超过 2 的 53 次方"))],
+    ["not_utf8", fixtureLine("not_utf8"), refused("unknown", NOT_AN_OBJECT)],
+  ];
+  assert.deepStrictEqual(await exitsOf(cases.map(([name, stdin]) => [name, stdin] as const)),
+    cases.map(([name, , expected]) => [name, expected]));
+});
+
+const SEVEN_DAYS_S = 7 * 24 * 60 * 60;
+// 整份比对时换下 expires_at 的值：它是写入时刻加 7 天，写入时刻不受控
+const WRITTEN_PLUS_SEVEN_DAYS = "写入时刻加 7 天";
+
+/** PutItem 的请求体，其中 Item 的 expires_at 恰是 {N: 十进制整数}、落在执行前后两个时刻（秒）各加 7 天之间时换成
+ *  WRITTEN_PLUS_SEVEN_DAYS，其余照原样；不合时保持原值，整份比对因此失败并显出它。 */
+function expiryInRange(putItems: unknown[], before: number, after: number): unknown[] {
+  return putItems.map((body) => {
+    const copy = structuredClone(body) as { Item?: Record<string, unknown> } | null;
+    const expiry = copy?.Item?.expires_at as Record<string, unknown> | undefined;
+    if (expiry !== null && typeof expiry === "object" && Object.keys(expiry).join() === "N" && typeof expiry.N === "string"
+      && /^\d+$/.test(expiry.N) && before + SEVEN_DAYS_S <= Number(expiry.N) && Number(expiry.N) <= after + SEVEN_DAYS_S) {
+      copy!.Item!.expires_at = WRITTEN_PLUS_SEVEN_DAYS;
+    }
+    return copy;
+  });
+}
+
+test("云端的两个边缘：job 行从对象存储读（JOB_S3_URI）、事件直写 events 表（EVENTS_DDB_TABLE）。对象的内容与本文件 stdin 入口的用例送的字节相同（schemaVersion 写成 2e0、异版本且 scope.id 含孤立的代理码元、不认识的键下嵌套 33 层、65 个字符的数字、steps[1].index 超过 2 的 53 次方、设备选择两项都为 null，后接一个换行）：退出码 0，标准输出为空，标准错误恰是 stdin 入口的那一行诊断；假端点依次恰好收到读这个对象的 GET 与一次 PutItem，没有建会话的请求；PutItem 整份比对：表是 events，pk 取 RUN_ID 与 SCOPE_ID（chan，与 job 的 scope.id 都不同），seq 为 1，body 与 stdin 入口写到标准输出的那一行逐字相同（scopeId 取自 job），expires_at 按执行前后的时刻比范围（真子进程，AWS 的两个端点是本机回环上的假端点，不联网）", async () => {
   const objects = new Map<string, Buffer>();
-  const putItems: Array<{ Item: Record<string, { S?: string; N?: string }> }> = [];
+  const putItems: unknown[] = [];
   // 收到的每一个请求：带 x-amz-target 的记操作名，别的记方法与不带查询串的路径
   const requests: string[] = [];
   const server = http.createServer((req, res) => {
@@ -345,27 +589,38 @@ test("云端的两个边缘：job 行从对象存储读（JOB_S3_URI）、事件
   const { port } = server.address() as import("node:net").AddressInfo;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-precheck-cloud-"));
   try {
-    const env = {
-      ...baseEnv(), HOME: dir,
-      AWS_CONFIG_FILE: path.join(dir, "absent"), AWS_SHARED_CREDENTIALS_FILE: path.join(dir, "absent"),
+    const env = workerEnv({
+      HOME: dir, AWS_CONFIG_FILE: path.join(dir, "absent"), AWS_SHARED_CREDENTIALS_FILE: path.join(dir, "absent"),
       AWS_REGION: "us-east-1", AWS_ACCESS_KEY_ID: "test-access-key", AWS_SECRET_ACCESS_KEY: "test-secret-key",
       AWS_ENDPOINT_URL: `http://127.0.0.1:${port}`,
-      JOB_S3_URI: "s3://bkt/run-1/jobs/web.json", EVENTS_DDB_TABLE: "events", RUN_ID: "run-1", SCOPE_ID: "web",
-    };
-    for (const name of ["version_exponent", "version_checked_before_lone_surrogate_scope_id", "nesting_33_levels_of_arrays",
-      "number_65_chars_integer"]) {
-      const c = caseNamed(name);
-      objects.set("/bkt/run-1/jobs/web.json", Buffer.concat([caseLine(c), Buffer.from("\n")]));
+      JOB_S3_URI: "s3://bkt/run-1/jobs/web.json", EVENTS_DDB_TABLE: "events", RUN_ID: "run-1", SCOPE_ID: "chan",
+    });
+    const cases: Array<readonly [string, Buffer, string, string]> = [
+      ["version_exponent", fixtureLine("version_exponent"), "web", NOT_AN_INTEGER],
+      ["version_checked_before_lone_surrogate_scope_id", fixtureLine("version_checked_before_lone_surrogate_scope_id"), "unknown",
+        anotherVersion("3")],
+      ["nesting_33_levels_of_arrays", fixtureLine("nesting_33_levels_of_arrays"), "unknown", TOO_DEEP],
+      ["number_65_chars_integer", fixtureLine("number_65_chars_integer"), "unknown", TOO_LONG],
+      ["step_index_beyond_2_53", fixtureLine("step_index_beyond_2_53"), "web", offContract("scenarios[0].steps[1].index 超过 2 的 53 次方")],
+      ["device_request_with_both_selections_null", fixtureLine("device_request_with_both_selections_null"), "aw",
+        offContract("缺 deviceRequest.deviceArn 或 deviceRequest.osVersion")],
+    ];
+    const got: unknown[] = [];
+    for (const [name, line] of cases) {
+      objects.set("/bkt/run-1/jobs/web.json", line);
       putItems.length = 0;
       requests.length = 0;
-      const result = await runWorker(null, env);
-      assert.equal(result.code, 0, `${name}：${result.err.slice(-800)}`);
-      assert.deepEqual([...requests].sort(), ["GET /bkt/run-1/jobs/web.json", "PutItem"].sort(), name);
-      assert.equal(putItems.length, 1, `${name}：${JSON.stringify(putItems)}`);
-      assert.deepEqual(putItems[0].Item.pk, { S: "run-1#web" }, name);
-      assert.deepEqual(JSON.parse(putItems[0].Item.body.S!),
-        { type: "scope_done", scopeId: c.scope_id, status: "error", errorType: "precheck_failed", message: c.message }, name);
+      const before = Math.floor(Date.now() / 1000);
+      const exit = await midsceneWorkerExit([], { env });
+      const after = Math.floor(Date.now() / 1000);
+      got.push([name, exit, [...requests], expiryInRange(putItems, before, after)]);
     }
+    assert.deepStrictEqual(got, cases.map(([name, , scopeId, message]) => {
+      const fromStdin = refused(scopeId, message);
+      return [name, { code: 0, signal: null, stdout: "", stderr: fromStdin.stderr }, ["GET /bkt/run-1/jobs/web.json", "PutItem"],
+        [{ TableName: "events", Item: { pk: { S: "run-1#chan" }, seq: { N: "1" }, body: { S: fromStdin.stdout.slice(0, -1) },
+          expires_at: WRITTEN_PLUS_SEVEN_DAYS } }]];
+    }));
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(dir, { recursive: true, force: true });

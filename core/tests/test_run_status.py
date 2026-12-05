@@ -110,8 +110,9 @@ def test_the_four_backend_reasons_state_the_facts_and_end_alike():
     assert protocol_mismatch_reason(_W + 1) == f"这个 run 记下的 worker 协议版本是 {_W + 1}，后端是 {_W}，后端不再执行它。"
     assert DEFINITION_CONTRACT_REASON == "提交记录不完整或形态不对，后端不再执行它。"
     assert NO_WORKER_IMAGES_REASON == "提交记录没有记下 worker 镜像，后端不再执行它。"
-    lower = [format_mismatch_reason(0, "1.5.3"), protocol_mismatch_reason(_W - 1)]
-    assert lower == [f"这个 run 的记录格式版本是 0（由 gherkai 1.5.3 写出），后端执行的是 {_R}，后端不再执行它。",
+    lower = [format_mismatch_reason(1, "1.5.3"), format_mismatch_reason(0, "1.5.3"), protocol_mismatch_reason(_W - 1)]
+    assert lower == [f"这个 run 的记录格式版本是 1（由 gherkai 1.5.3 写出），后端执行的是 {_R}，后端不再执行它。",
+                     f"这个 run 的记录格式版本是 0（由 gherkai 1.5.3 写出），后端执行的是 {_R}，后端不再执行它。",
                      f"这个 run 记下的 worker 协议版本是 {_W - 1}，后端是 {_W}，后端不再执行它。"]  # 不论大小，同一句式
     for reason in [format_mismatch_reason(_R + 1, "1.5.3"), protocol_mismatch_reason(_W + 1), DEFINITION_CONTRACT_REASON,
                    NO_WORKER_IMAGES_REASON, *lower]:
@@ -120,18 +121,18 @@ def test_the_four_backend_reasons_state_the_facts_and_end_alike():
         assert not any(word in reason for word in ("升级", "重新提交", "更新版本", "更早版本", "uvx"))
 
 
-def test_the_command_line_sentences_for_a_run_in_another_format():
+@pytest.mark.parametrize("found", [_R + 1, 1, 0], ids=["higher", "lower-recorded", "missing-read-as-0"])
+def test_the_command_line_sentences_for_a_run_in_another_format(found):
     """命令行按 run 比记录格式版本的两句（ADR 0037 决策 7「说明的要点」表）：查看与等待时以退出码 2 结束的那一句带两边的号、写出版本与
-    本机的发行版本，末尾加一次固定话；settle-runs 的原因列不加固定话。不分方向：号比本机大或小是同一句式。"""
-    assert format_mismatch_view_message("r1", _R + 1, "1.5.3", cli_release="1.6.0") == (
-        f"run r1 的记录格式版本是 {_R + 1}（由 gherkai 1.5.3 写出），本机 gherkai 1.6.0 读写的是 {_R}，没有读取它的其余记录。"
+    本机的发行版本，末尾加一次固定话；settle-runs 的原因列不加固定话。不分方向：号比本机大、比本机小（明确记下的 1）或缺号读作 0 是同一
+    句式，比本机小的不给升级或重新提交的建议。期望是整句。"""
+    assert format_mismatch_view_message("r1", found, "1.5.3", cli_release="1.6.0") == (
+        f"run r1 的记录格式版本是 {found}（由 gherkai 1.5.3 写出），本机 gherkai 1.6.0 读写的是 {_R}，没有读取它的其余记录。"
         f"{DATA_VERSIONS_MUST_MATCH}")
-    assert format_mismatch_view_message("r1", 0, "1.5.3", cli_release="1.6.0") == (
-        f"run r1 的记录格式版本是 0（由 gherkai 1.5.3 写出），本机 gherkai 1.6.0 读写的是 {_R}，没有读取它的其余记录。"
+    assert format_mismatch_view_message("r1", found, "1.5.3", cli_release=None) == (
+        f"run r1 的记录格式版本是 {found}（由 gherkai 1.5.3 写出），本机 gherkai 未知读写的是 {_R}，没有读取它的其余记录。"
         f"{DATA_VERSIONS_MUST_MATCH}")
-    assert format_mismatch_view_message("r1", 0, "1.5.3", cli_release=None).count(DATA_VERSIONS_MUST_MATCH) == 1
-    assert format_mismatch_settle_reason(_R + 1, "1.5.3") == f"记录格式版本 {_R + 1}（由 gherkai 1.5.3 写出），本机是 {_R}；没有改动它"
-    assert format_mismatch_settle_reason(0, "1.5.3") == f"记录格式版本 0（由 gherkai 1.5.3 写出），本机是 {_R}；没有改动它"
+    assert format_mismatch_settle_reason(found, "1.5.3") == f"记录格式版本 {found}（由 gherkai 1.5.3 写出），本机是 {_R}；没有改动它"
 
 
 def test_the_explain_reason_for_another_worker_protocol_states_both_values_only():
@@ -190,11 +191,19 @@ def test_a_long_version_number_is_clipped_by_bytes(value, shown):
     assert _recorded(format_mismatch_view_message("r1", value, "1.5.3", cli_release=None), "记录格式版本是 ", "（") == shown
 
 
-def test_a_writer_version_with_an_unencodable_character_still_gives_an_encodable_sentence():
-    """JSON 里转义出来的孤立代理项编码不了：换成「?」再计数，句子总能按 UTF-8 编码（写进记录与终端都不出错）。"""
-    reason = format_mismatch_reason(0, "1.5\ud800")
-    assert "（由 gherkai 1.5?写出）" in reason
-    reason.encode("utf-8")
+@pytest.mark.parametrize("reason, args, expected", [
+    (format_mismatch_reason, (0, "a" * 100),
+     "这个 run 的记录格式版本是 0（由 gherkai " + "a" * 61 + "…写出），后端执行的是 2，后端不再执行它。"),
+    (format_mismatch_reason, (10 ** 30, "1.5.3"),
+     "这个 run 的记录格式版本是 100000000000000000000…（由 gherkai 1.5.3 写出），后端执行的是 2，后端不再执行它。"),
+    (protocol_mismatch_reason, (10 ** 30,), "这个 run 记下的 worker 协议版本是 100000000000000000000…，后端是 2，后端不再执行它。"),
+    (format_mismatch_reason, (0, "1.5\ud800"), "这个 run 的记录格式版本是 0（由 gherkai 1.5?写出），后端执行的是 2，后端不再执行它。"),
+], ids=["writer-of-100-letters", "format-version-of-31-digits", "protocol-version-of-31-digits", "writer-with-a-lone-surrogate"])
+def test_a_recorded_value_beyond_its_bound_is_clipped_in_the_backend_reason(reason, args, expected):
+    """后端原因句里取自记录的值按 UTF-8 字节截断（ADR 0031 决定三说明表下一段）：100 个字母的写出版本截成 61 个字母加「…」（这一段恰
+    64 字节，「…」与「写出」之间不留空格），10**30 这个版本数截成 21 位数字加「…」（恰 24 字节）；JSON 里转义出来的孤立代理项编码不了，
+    换成「?」，整句能按 UTF-8 编码、写进记录与终端都不出错。期望是整句。"""
+    assert reason(*args) == expected
 
 
 # 后端写进运行态的原因句的字节上界（ADR 0034 机制三②「条目大小」）：取自记录的各值取满截断上限时最长的一句的 UTF-8 字节数。真实的表上
@@ -209,12 +218,12 @@ _WIDEST_WRITERS = ["a" * lead + "\U0001d7d7" * 40 for lead in range(4)] + ["a" *
 
 
 def test_the_backend_reasons_have_a_byte_bound():
-    """四句原因的最终 UTF-8 字节数有上界：写出版本取满 64 字节的两类值（`_WIDEST_WRITERS`），版本数取远超截断上限的值（正负两种），
+    """四句原因的最终 UTF-8 字节数有上界：写出版本取满 64 字节的两类值（`_WIDEST_WRITERS`），版本数取远超截断上限的值（±10**125 与 ±10**200），
     最长的一句恰为 `_WIDEST_REASON_BYTES`。命令行的 settle-runs 原因列用同一截断，同样有上界；查看那一句另含使用者给的 run 标识，
     上界随它而定。"""
     writers = _WIDEST_WRITERS
     assert all(len(w.encode()) == 64 for w in writers[4:])  # 构造的前提：不截断的几个恰为上限
-    numbers = [10 ** 125, -(10 ** 125)]
+    numbers = [10 ** 125, -(10 ** 125), 10 ** 200, -(10 ** 200)]
     reasons = [DEFINITION_CONTRACT_REASON, NO_WORKER_IMAGES_REASON,
                *(format_mismatch_reason(n, w) for n in numbers for w in writers), *(protocol_mismatch_reason(n) for n in numbers)]
     assert max(len(r.encode()) for r in reasons) == _WIDEST_REASON_BYTES

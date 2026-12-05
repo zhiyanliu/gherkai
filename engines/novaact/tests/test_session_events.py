@@ -11,20 +11,28 @@ observedS 与 providerMinutes。停止信号到达时 Start 仍在途、等待�
 不 import core。下面的假 SDK 只覆盖 worker 自己的次序与配对逻辑；Start 与 Stop 在真实 AgentCore 上的返回时机不在 mock 之内，
 桌面真实执行核对见 tools/e2e_harness.py。
 
-文件末尾两例借同一套 main 级替身，核 job 的 assertionVotes（给出时，以及缺省时读作 1）经 main 与真实的 step 派发交到 AI 断言这一步。
+文件末尾两例核 job 的 assertionVotes 经主入口与真实的 step 派发交到 AI 断言这一步：给出时借同一套 main 级替身；缺省时读作 1，那一例
+起真实的 worker 子进程，只把会话与 SDK 换成替身，比它的整份出口。
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import os
+import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
 from gherkai_worker_novaact import run_scope as rs
 from gherkai_worker_novaact.lib import constants as C
 from gherkai_worker_novaact.lib import tunnel_warmup as W
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cli" / "tests"))
+from _exits import WorkerExit, novaact_worker_exit, worker_env  # noqa: E402
 
 RUN = "20260629T141207Z-a3f9c1"
 CHECKOUT_HASH = "c7761e58969f7edd"  # sha256("checkout") 的前 16 位，另算后写死（与 Midscene 侧会话名单测同一组期望值）
@@ -608,27 +616,31 @@ def test_start_raising_after_the_stop_signal_is_a_plain_connect_failure(world, m
     assert world.sink.events == []
 
 
+# 缺 RUN_ID 时 worker 写到标准错误的整份内容：点名缺的变量与 worker 的两条启动途径，不提版本
+_MISSING_RUN_ID_STDERR = ("worker: 缺少环境变量 RUN_ID（本次运行的编号），无法为浏览器会话命名。worker 应由 gherkai 命令行工具或云端后端启动，"
+                          "两者都会设置该变量。\n")
+
+
 def test_missing_run_id_fails_before_any_session_with_a_product_message(world, monkeypatch, capsys):
+    """RUN_ID 缺失或为空：main() 以 1 结束，标准输出为空、不发事件，标准错误恰是那一行；BrowserClient.start 一次也没有调用。"""
     for value in (None, ""):
         if value is None:
             monkeypatch.delenv("RUN_ID", raising=False)
         else:
             monkeypatch.setenv("RUN_ID", value)
-        assert rs.main() == 1
-        assert world.start_kwargs == [] and world.sink.events == []
+        rc = rs.main()
         cap = capsys.readouterr()
-        err = cap.err
-        assert "RUN_ID" in err and "命名" in err
-        # worker 应由谁启动：两条启动途径各是一项事实
-        assert "gherkai 命令行工具" in err, err
-        assert "云端后端" in err, err
-        # 装配错误与版本无关，不引使用者去对齐版本：落在整份输出（标准输出加标准错误）上看
-        assert "版本" not in cap.out + err, err
-        for internal in ("ADR", "决策", "session_request_name", "run_scope"):
-            assert internal not in err, err
-    # 这一句是固定的常量句：整句的现文另钉一处
-    assert rs.MISSING_RUN_ID_MESSAGE == ("缺少环境变量 RUN_ID（本次运行的编号），无法为浏览器会话命名。worker 应由 gherkai 命令行工具或"
-                                         "云端后端启动，两者都会设置该变量。")
+        assert (rc, cap.out, cap.err, world.start_kwargs, world.sink.events) == (1, "", _MISSING_RUN_ID_STDERR, [], []), value
+
+
+def test_missing_run_id_main_entry_exits_1_with_one_sentence_before_any_session(tmp_path):
+    """真子进程：夹具里的桌面 job、不设 RUN_ID，以 1 退出，标准输出为空（不发事件），标准错误恰是那一行。HOME 指向临时目录、不给凭证、
+    关掉实例元数据：这一步若排到了建会话之后，会话也建不起来。Midscene 侧 run-scope.test.mts 在它的真入口上做同样的核对。"""
+    job = json.loads((Path(__file__).resolve().parents[2] / "fixtures" / "job-lines.json").read_text(encoding="utf-8"))["jobs"]["desktop"]
+    env = worker_env(HOME=str(tmp_path), AWS_CONFIG_FILE=str(tmp_path / "absent"), AWS_SHARED_CREDENTIALS_FILE=str(tmp_path / "absent"),
+                     RUN_ID=None)
+    got = novaact_worker_exit(stdin=json.dumps(job, ensure_ascii=False) + "\n", env=env, cwd=tmp_path)
+    assert got == WorkerExit(1, "", _MISSING_RUN_ID_STDERR)
 
 
 def test_precheck_rejection_does_not_need_run_id(world, monkeypatch):
@@ -687,28 +699,119 @@ def test_job_assertion_votes_reach_the_ai_assertion_through_main(world, monkeypa
     assert {"type": "scenario_done", "scenarioId": sc_id, "status": "passed"} in world.sink.events
 
 
+# worker 子进程的模块搜索路径最前面放的 sitecustomize：解释器启动时导入 run_scope，把会话与 SDK 的四个入口换成替身（工作流定义、
+# Workflow、AgentCore 的 BrowserClient、NovaAct）。python -m 入口、从 stdin 的原始字节读 job、自检、step 派发与写到标准输出的事件出口
+# 都照真实的执行。Start 给 sess-1、Stop 成功；每次 AI 断言投「是」，并往 GHERKAI_TEST_CALLS_FILE 追加一行调用名。要换的名字不在模块上时
+# 启动即抛错，子进程以非零退出码结束。只用 ASCII。
+_NOVA_STAND_INS = r'''
+import os
+from gherkai_worker_novaact import run_scope as rs
+
+for _name in ("ensure_workflow_definition", "Workflow", "BrowserClient", "NovaAct"):
+    if not hasattr(rs, _name):
+        raise RuntimeError("run_scope has no " + _name)
+
+
+def _record(name):
+    with open(os.environ["GHERKAI_TEST_CALLS_FILE"], "a", encoding="utf-8") as f:
+        f.write(name + "\n")
+
+
+class _Workflow:
+    def __init__(self, **kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+
+class _BrowserClient:
+    def __init__(self, region=None):
+        self.session_id = self.identifier = None
+
+    def start(self, **kwargs):
+        self.identifier, self.session_id = "aws.browser.v1", "sess-1"
+        return self.session_id
+
+    def generate_ws_headers(self):
+        return ("ws://stand-in", {})
+
+    def stop(self):
+        self.session_id = self.identifier = None
+        return True
+
+
+class _Answer:
+    matches_schema = True
+    parsed_response = True
+    metadata = None
+
+
+class _NovaAct:
+    def __init__(self, **kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def get_session_id(self):
+        return "nova-sess"
+
+    def act(self, instruction, **kwargs):
+        _record("act")
+        return _Answer()
+
+    def act_get(self, instruction, schema, **kwargs):
+        _record("act_get")
+        return _Answer()
+
+
+rs.ensure_workflow_definition = lambda *args, **kwargs: None
+rs.Workflow = _Workflow
+rs.BrowserClient = _BrowserClient
+rs.NovaAct = _NovaAct
+'''
+
+_GOLDEN_DESKTOP = json.loads((Path(__file__).resolve().parents[2] / "fixtures" / "job-lines.json").read_text(encoding="utf-8"))["jobs"]["desktop"]
+
+
 @pytest.mark.parametrize("votes", ["null", "absent"])
-def test_job_without_assertion_votes_reaches_the_ai_assertion_as_a_single_vote(world, monkeypatch, votes):
-    """assertionVotes 是可省键：缺省（为 null 或键不在）时 main 读作 1，Then 只投一票、step_done 的票数总数为 1，不在读它时抛错。"""
-    calls: list[str] = []
-
-    class _VotingNova(_Nova):
-        def act_get(self, instr, schema, timeout=None):
-            calls.append("act_get")
-            return _Answer(True)
-
-    monkeypatch.setattr(rs, "NovaAct", lambda **k: _VotingNova(world))
-    monkeypatch.setattr(rs, "_run_scenario", _REAL_RUN_SCENARIO)
-    monkeypatch.setenv("GHERKAI_NO_ARTIFACTS", "1")
-    job = json.loads(_job())
+def test_job_without_assertion_votes_reaches_the_ai_assertion_as_a_single_vote(tmp_path, votes):
+    """assertionVotes 是可省键：golden 里桌面那份 job 只留一个 Then 步、缺省它（为 null 或键不在）时，真实子进程过了自检，主流程读作 1，
+    这一步只发一次 AI 断言调用，step_done 带 votes {yes: 1, total: 1}。job 行按 core 写 job 行的写法（json.dumps，非 ASCII 字符原样）
+    写出，与 Midscene 一侧的同名用例送同一份字节；退出码、整个标准输出（不设 EVENTS_FD，事件写到标准输出）、整个标准错误与 AI 断言的
+    调用序列整份比对，标准输出按原文比，1 写成 1.0 或 true 都不相等。子进程里只有会话与 SDK 换成替身（见 _NOVA_STAND_INS）。"""
+    hook = tmp_path / "hook"
+    hook.mkdir()
+    (hook / "sitecustomize.py").write_text(_NOVA_STAND_INS, encoding="utf-8")
+    calls = tmp_path / "calls.txt"
+    calls.write_text("", encoding="utf-8")
+    job = copy.deepcopy(_GOLDEN_DESKTOP)
+    job["scenarios"] = [{"id": "f.feature:3", "name": "s", "steps": [{"index": 0, "keyword": "Then", "text": "看到标题"}]}]
     if votes == "null":
         job["assertionVotes"] = None
     else:
         del job["assertionVotes"]
-    job["scenarios"][0]["steps"] = [{"index": 0, "keyword": "Then", "text": "设置页已打开"}]
-    world.job = json.dumps(job)
-    assert rs.main() == 0
-    assert calls == ["act_get"]
-    assert [e for e in world.sink.events if e["type"] == "step_done"] == [
-        {"type": "step_done", "scenarioId": f"{SCOPE_ID}:0", "stepIndex": 0, "status": "passed", "votes": {"yes": 1, "total": 1}},
-    ]
+    env = worker_env(PYTHONPATH=os.pathsep.join(p for p in (str(hook), os.environ.get("PYTHONPATH")) if p),
+                     HOME=str(tmp_path), TMPDIR=str(tmp_path), RUN_ID=RUN, AWS_REGION="us-east-1",
+                     AWS_ENDPOINT_URL="http://127.0.0.1:9", GHERKAI_NO_ARTIFACTS="1", GHERKAI_TEST_CALLS_FILE=str(calls))
+    got = novaact_worker_exit(stdin=json.dumps(job, ensure_ascii=False) + "\n", env=env)
+    stdout = "".join(f"{line}\n" for line in [
+        '{"type": "session_opened", "scopeId": "web", "sessionId": "sess-1", "name": "sess-1", "origin": "created"}',
+        '{"type": "scope_started", "scopeId": "web", "sessionId": "sess-1"}',
+        '{"type": "scenario_started", "scenarioId": "f.feature:3"}',
+        '{"type": "step_started", "scenarioId": "f.feature:3", "stepIndex": 0}',
+        '{"type": "step_done", "scenarioId": "f.feature:3", "stepIndex": 0, "status": "passed", "votes": {"yes": 1, "total": 1}}',
+        '{"type": "scenario_done", "scenarioId": "f.feature:3", "status": "passed"}',
+        '{"type": "session_closed", "scopeId": "web", "sessionId": "sess-1", "name": "sess-1", "release": "confirmed"}',
+        '{"type": "scope_done", "scopeId": "web", "sessionId": "sess-1"}',
+    ])
+    stderr = ("worker: AgentCore browser session started: sess-1\n"
+              "worker: AgentCore session sess-1 uses Nova Act session nova-sess (trajectory directory name)\n")
+    assert (got, calls.read_text(encoding="utf-8")) == (WorkerExit(0, stdout, stderr), "act_get\n")

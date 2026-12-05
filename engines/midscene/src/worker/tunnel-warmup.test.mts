@@ -8,8 +8,8 @@ import * as http from "node:http";
 import type { AddressInfo } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { midsceneWorkerExit, workerEnv } from "../../testing/worker-exit.mjs";
 import * as W from "../lib/tunnel-warmup.mjs";
 
 const FIXTURE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../fixtures/tunnel-warmup.json");
@@ -123,7 +123,7 @@ test("预算内没有任何标记 → engine_error，消息说明", async () => 
   assert.doesNotMatch(f2!.message, /null|undefined|""/);
 });
 
-test("主入口的完整性判据：有额外请求头、没有预热地址 → 标准输出恰是一行、读成唯一事件 scope_done{precheck_failed}，退出码 0；建会话的请求一次也没有发出（真子进程，AWS 端点是本机回环上记下全部请求的假端点，不联网）", async () => {
+test("主入口的完整性判据：夹具里的桌面 job 有额外请求头、没有预热地址 → 以 0 退出，标准输出恰是那一条 scope_done{precheck_failed}，标准错误恰是一行说明；建会话的请求一次也没有发出（真子进程，AWS 端点是本机回环上记下全部请求的假端点，不联网）", async () => {
   // 建会话这一步的边界是发往 AgentCore 的 StartBrowserSession 请求：凭证、区域与 RUN_ID 都给齐、AWS 端点指向假端点，worker 一旦去建
   // 会话，请求就落到这里（同一个 job 带上预热地址时，假端点收到的正是 StartBrowserSession）
   const requests: string[] = [];
@@ -136,35 +136,98 @@ test("主入口的完整性判据：有额外请求头、没有预热地址 → 
   const { port } = server.address() as AddressInfo;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-warmup-incomplete-"));
   try {
-    const env: Record<string, string> = {};
-    for (const k of ["PATH", "TMPDIR", "LANG", "LC_ALL", "NODE_OPTIONS"]) if (process.env[k] !== undefined) env[k] = process.env[k]!;
-    Object.assign(env, {
+    const env = workerEnv({
       HOME: dir, AWS_CONFIG_FILE: path.join(dir, "absent"), AWS_SHARED_CREDENTIALS_FILE: path.join(dir, "absent"),
-      AWS_EC2_METADATA_DISABLED: "true", AWS_REGION: "us-east-1", AWS_ACCESS_KEY_ID: "test-access-key",
-      AWS_SECRET_ACCESS_KEY: "test-secret-key", AWS_ENDPOINT_URL: `http://127.0.0.1:${port}`, RUN_ID: "20260629T141207Z-a3f9c1",
-      [W.EXTRA_HTTP_HEADERS_ENV]: '{"ngrok-skip-browser-warning": "1"}',
+      AWS_REGION: "us-east-1", AWS_ACCESS_KEY_ID: "test-access-key", AWS_SECRET_ACCESS_KEY: "test-secret-key",
+      AWS_ENDPOINT_URL: `http://127.0.0.1:${port}`, RUN_ID: "20260629T141207Z-a3f9c1",
+      GHERKAI_EXTRA_HTTP_HEADERS: '{"ngrok-skip-browser-warning": "1"}',
     });
-    const job = { schemaVersion: 2, scope: { id: "s", name: "s" }, engine: "midscene", assertionVotes: 1, timeoutS: null,
-      target: { device: "desktop", uiKind: "web" }, deviceRequest: null,
-      scenarios: [{ id: "f:3", name: "s", steps: [{ index: 0, keyword: "Given", text: "https://x/" }] }] };
-    const result = await new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
-      const proc = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), path.join(import.meta.dirname, "..", "bin.mts")],
-        { env, cwd: dir, stdio: ["pipe", "pipe", "pipe"], timeout: 60_000 });
-      let out = ""; let err = "";
-      proc.stdout.on("data", (d) => { out += d.toString(); });
-      proc.stderr.on("data", (d) => { err += d.toString(); });
-      proc.on("close", (code) => resolve({ code, out, err }));
-      proc.stdin.end(JSON.stringify(job) + "\n");
+    const fixture = path.resolve(import.meta.dirname, "..", "..", "..", "fixtures", "job-lines.json");
+    const job = { ...JSON.parse(fs.readFileSync(fixture, "utf-8")).jobs.desktop, engine: "midscene" };
+    // 不设 EVENTS_FD，事件回落到标准输出：多出的任何一行（诊断文字、空行）交给 core 都是协议违约
+    assert.deepStrictEqual(await midsceneWorkerExit([], { stdin: JSON.stringify(job) + "\n", env, cwd: dir }), {
+      code: 0, signal: null,
+      stdout: '{"type":"scope_done","scopeId":"web","status":"error","errorType":"precheck_failed","message":"后端没有传来会话预热地址，没有执行这个 job。"}\n',
+      stderr: "worker: precheck failed — 后端没有传来会话预热地址，没有执行这个 job。\n",
     });
-    assert.deepEqual(requests, [], result.err.slice(-800));
-    assert.equal(result.code, 0, result.err.slice(-800));
-    // 不设 EVENTS_FD，事件回落到标准输出：原始标准输出恰是这一行事件，多出的任何一行（诊断文字、空行）交给 core 都是协议违约
-    assert.ok(result.out.endsWith("\n") && result.out.indexOf("\n") === result.out.length - 1,
-      `标准输出应恰是一行：${JSON.stringify(result.out.slice(0, 800))}`);
-    assert.deepEqual(JSON.parse(result.out), { type: "scope_done", scopeId: "s", status: "error", errorType: "precheck_failed",
-      message: W.INCOMPLETE_DEFINITION_MESSAGE });
+    assert.deepStrictEqual(requests, []);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** 在 dir 里写好加载钩子：真实入口加载桌面实现（worker/surface-desktop.mts）时，它导入的 playwright 与 @midscene/web/playwright 换成
+ *  假的浏览器与假的 Agent——这两个 SDK 是建连之后的外部边界，与 Nova 侧用例把 NovaAct 换成替身同一层。假页面导航预热地址时给出
+ *  status 状态码，标题一直是 title。返回交给 node 的 --import 参数。 */
+function fakeBrowserHook(dir: string, status: number, title: string): string[] {
+  fs.writeFileSync(path.join(dir, "fake-playwright.mjs"), [
+    "export const chromium = { connectOverCDP: async () => {",
+    `  const page = { goto: async (url) => (url === "about:blank" ? null : { status: () => ${status} }), title: async () => ${JSON.stringify(title)},`,
+    '    evaluate: async () => undefined, url: () => "about:blank", on: () => {}, close: async () => {} };',
+    "  const ctx = { setExtraHTTPHeaders: async () => {}, pages: () => [page], newPage: async () => page, addInitScript: async () => {} };",
+    "  return { contexts: () => [ctx], newContext: async () => ctx, close: async () => {} };",
+    "} };",
+  ].join("\n"));
+  fs.writeFileSync(path.join(dir, "fake-agent.mjs"), "export class PlaywrightAgent { constructor(page) { this.page = page; } async destroy() {} }\n");
+  // 子进程按真实路径加载模块（/tmp 这类经符号链接的目录在 URL 里是解析之后的路径），钩子按同一写法比对
+  const desktop = pathToFileURL(fs.realpathSync(fileURLToPath(new URL("./surface-desktop.mts", import.meta.url)))).href;
+  const substitutes = { "playwright": pathToFileURL(path.join(dir, "fake-playwright.mjs")).href,
+    "@midscene/web/playwright": pathToFileURL(path.join(dir, "fake-agent.mjs")).href };
+  fs.writeFileSync(path.join(dir, "hook.mjs"), [
+    `const substitutes = ${JSON.stringify(substitutes)};`,
+    "export async function resolve(specifier, context, next) {",
+    `  if (context.parentURL === ${JSON.stringify(desktop)} && substitutes[specifier]) return { url: substitutes[specifier], shortCircuit: true };`,
+    "  return next(specifier, context);",
+    "}",
+  ].join("\n"));
+  fs.writeFileSync(path.join(dir, "register.mjs"),
+    `import { register } from "node:module";\nregister(${JSON.stringify(pathToFileURL(path.join(dir, "hook.mjs")).href)});\n`);
+  return ["--import", pathToFileURL(path.join(dir, "register.mjs")).href];
+}
+
+test("预热的令牌被拒（预热导航得到 401，或预热页标题是 AUTH REQUIRED 标记）：真实入口以 0 退出，标准输出依次是 session_opened、session_closed、scope_done 三行，scope_done 带 precheck_failed 与令牌被拒那一句（与 Nova worker 同一句、不提版本），标准错误恰是一行；AgentCore 控制面上整份请求是一次 Start、一次 Stop（真子进程，AgentCore 端点是本机回环上的假端点，浏览器与 Agent 由加载钩子换成假的，不联网）", async () => {
+  const requests: string[] = [];
+  const server = http.createServer((req, res) => {
+    requests.push(`${req.method} ${req.url}`);
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(req.url === "/browsers/aws.browser.v1/sessions/start"
+        ? { browserIdentifier: "aws.browser.v1", sessionId: "sess-1", streams: { automationStream: { streamEndpoint: "wss://agentcore.test/sess-1" } } }
+        : { browserIdentifier: "aws.browser.v1", sessionId: "sess-1" }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const fixture = path.resolve(import.meta.dirname, "..", "..", "..", "fixtures", "job-lines.json");
+  const job = { ...JSON.parse(fs.readFileSync(fixture, "utf-8")).jobs.desktop, engine: "midscene" };
+  const rejected = "隧道会话预热被拒绝：访问令牌或会话 cookie 不被边缘节点接受——后端与命令行工具的隧道配置不一致，或隧道已重建；请核对隧道配置后重新提交这次运行";
+  try {
+    for (const [status, title] of [[401, ""], [200, "gherkai-tunnel-auth-required"]] as const) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-warmup-rejected-"));
+      requests.length = 0;
+      try {
+        const env = workerEnv({
+          HOME: dir, AWS_CONFIG_FILE: path.join(dir, "absent"), AWS_SHARED_CREDENTIALS_FILE: path.join(dir, "absent"),
+          AWS_REGION: "us-east-1", AWS_ACCESS_KEY_ID: "test-access-key", AWS_SECRET_ACCESS_KEY: "test-secret-key",
+          AWS_ENDPOINT_URL: `http://127.0.0.1:${port}`, RUN_ID: "20260629T141207Z-a3f9c1",
+          GHERKAI_EXTRA_HTTP_HEADERS: '{"ngrok-skip-browser-warning": "1"}', GHERKAI_SESSION_WARMUP_URL: WARMUP_URL,
+        });
+        const got = await midsceneWorkerExit([], { stdin: JSON.stringify(job) + "\n", env, cwd: dir, nodeArgs: fakeBrowserHook(dir, status, title) });
+        assert.deepStrictEqual(got, {
+          code: 0, signal: null,
+          stdout: '{"type":"session_opened","scopeId":"web","sessionId":"sess-1","name":"sess-1","origin":"created"}\n'
+            + '{"type":"session_closed","scopeId":"web","sessionId":"sess-1","name":"sess-1","release":"confirmed"}\n'
+            + `{"type":"scope_done","scopeId":"web","sessionId":"sess-1","status":"error","errorType":"precheck_failed","message":"${rejected}"}\n`,
+          stderr: `worker: tunnel warmup failed — precheck_failed: ${rejected}\n`,
+        }, `${status} ${title}`);
+        assert.deepStrictEqual(requests, ["PUT /browsers/aws.browser.v1/sessions/start", "PUT /browsers/aws.browser.v1/sessions/stop?sessionId=sess-1"]);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });

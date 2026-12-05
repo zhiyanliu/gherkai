@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import os
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -15,6 +17,9 @@ from gherkai_core.adapters.event_log.sqlite import DB_PATH_MAX_BYTES
 from gherkai_core.model import Job, RunMeta, Scenario, Status, Step
 from gherkai_core.project import project
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import FileOpen, opened_files  # noqa: E402
 
 
 def _log(tmp_path) -> SqliteEventLog:
@@ -395,11 +400,44 @@ def _written(tmp_path):
     return path
 
 
-def test_the_reader_reads_what_the_writer_reads(tmp_path):
+def _written_records() -> list:
+    """`_written` 写下的三条记录读回时的样子，照写入的内容写出（不取写方的读法）：a 的 scope_started（会话 s1，到达时刻 100.0）、
+    scope_done（101.0）与退出码 0 的退出记录。"""
+    from gherkai_core.model import ScopeDone, ScopeStarted
+    from gherkai_core.project import EventRecord, TaskExited
+
+    return [EventRecord(scope_id="a", kind="event", seq=1, event=ScopeStarted(scope_id="a", session_id="s1"), emit_ts=100.0),
+            EventRecord(scope_id="a", kind="event", seq=2, event=ScopeDone(scope_id="a"), emit_ts=101.0),
+            EventRecord(scope_id="a", kind="exit", exited=TaskExited(scope_id="a", exit_code=0))]
+
+
+def _files_of(directory) -> dict:
+    """目录里每个文件的内容与修改时间（文件名 → (字节, st_mtime_ns)）。"""
+    return {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in directory.iterdir()}
+
+
+def _raised_by(call):
+    """调用一次，返回它抛出的异常对象本身（用例据它核类型、整句，以及是不是替身抛出的那一个）；没有抛出时用例失败。"""
+    try:
+        call()
+    except Exception as exc:  # noqa: BLE001 —— 异常本身就是要比对的出口
+        return exc
+    pytest.fail("没有抛出异常")
+
+
+def test_the_reader_reads_the_records_written_without_changing_the_database_file(tmp_path):
+    """可写的 run 目录、写方的连接都已关闭（目录里只有 events.db）：读方读出 a 的两条事件与退出记录；库文件的内容与修改时间不变。读完
+    之后目录里多出 SQLite 以只读方式打开 WAL 库时建出、关闭时留下的 events.db-wal（0 字节）与 events.db-shm，它们不是记录的一部分
+    （ADR 0037 决策 7「读的一方」末条）。"""
     from gherkai_core.adapters.event_log import SqliteEventReader
 
     path = _written(tmp_path)
-    assert SqliteEventReader(path).records() == SqliteEventLog(path).records()
+    assert sorted(p.name for p in path.parent.iterdir()) == ["events.db"]  # 构造的前提：写方的连接都已关闭
+    before = (path.read_bytes(), path.stat().st_mtime_ns)
+    assert SqliteEventReader(path).records() == _written_records()
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    assert (sorted(p.name for p in path.parent.iterdir()), path.with_name("events.db-wal").stat().st_size) == (
+        ["events.db", "events.db-shm", "events.db-wal"], 0)
 
 
 def test_the_reader_neither_creates_tables_nor_changes_the_journal_mode(tmp_path):
@@ -446,35 +484,31 @@ def test_the_reader_reads_a_database_with_only_one_of_the_two_tables(tmp_path):
 
 
 def test_the_reader_reads_a_database_in_a_read_only_directory_without_touching_it(tmp_path):
-    """run 目录不可写、写方的连接都已关闭（目录里没有 -wal 与 -shm）：读方照常读出全部记录，不因只读报错；库文件的修改时间不变，目录里
-    不多出 -wal 与 -shm（SQLite 在这种目录里以只读方式打开 WAL 库会拒绝，读方改用 immutable 打开）。"""
-    import pytest
-
+    """run 目录不可写、写方的连接都已关闭（目录里没有 -wal 与 -shm）：读方照常读出 a 的两条事件与退出记录，不因只读报错。真实的 SQLite
+    在这种目录里以只读方式打开 WAL 库会拒绝，读方改用 immutable 再连接一次：两次连接整份比对。目录里的各个文件，内容与修改时间都不变，
+    不多出 -wal 与 -shm。"""
     from gherkai_core.adapters.event_log import SqliteEventReader
 
-    if hasattr(os, "geteuid") and os.geteuid() == 0:
-        pytest.skip("root 不受目录权限限制")
     path = _written(tmp_path)
-    expected = SqliteEventLog(path).records()
-    assert sorted(p.name for p in path.parent.iterdir()) == ["events.db"]
-    before = path.stat().st_mtime_ns
-    path.parent.chmod(0o555)
-    try:
-        assert SqliteEventReader(path).records() == expected
-        assert sorted(p.name for p in path.parent.iterdir()) == ["events.db"]
-        assert path.stat().st_mtime_ns == before
-    finally:
-        path.parent.chmod(0o755)
+    assert sorted(p.name for p in path.parent.iterdir()) == ["events.db"]  # 构造的前提
+    before = _files_of(path.parent)
+    with _read_only_dir(path), opened_files(path.parent) as opens:
+        got = SqliteEventReader(path).records()
+    assert (got, opens) == (_written_records(), [FileOpen("events.db", "sqlite?mode=ro"),
+                                                 FileOpen("events.db", "sqlite?mode=ro&immutable=1")])
+    assert _files_of(path.parent) == before
 
 
 def test_the_reader_sees_what_a_writer_still_connected_has_committed_in_a_read_only_directory(tmp_path):
-    """写方的连接还开着（目录里有 -wal 与 -shm）时目录变成不可写：读方以只读方式打开、读到写方已提交、还在 WAL 里的事件，不改用
-    immutable（那会跳过 WAL 里的内容）。"""
+    """写方的连接还开着（目录里有 -wal 与 -shm，写方已提交 b 的一条事件、还在 -wal 里）时目录变成不可写：读方读出 a 的两条事件、b 的
+    那一条与 a 的退出记录；只以只读方式连接一次（mode=ro），不改用 immutable（那会跳过 -wal 里的内容）。"""
     import sqlite3
 
     import pytest
 
     from gherkai_core.adapters.event_log import SqliteEventReader
+    from gherkai_core.model import ScopeStarted
+    from gherkai_core.project import EventRecord
 
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         pytest.skip("root 不受目录权限限制")
@@ -483,23 +517,25 @@ def test_the_reader_sees_what_a_writer_still_connected_has_committed_in_a_read_o
     try:
         with held:
             held.execute("INSERT INTO events VALUES ('b', 1, '{\"type\":\"scope_started\",\"scopeId\":\"b\"}', 1.0)")
-        assert {"events.db-wal", "events.db-shm"} <= {p.name for p in path.parent.iterdir()}
-        path.parent.chmod(0o555)
-        try:
-            recs = SqliteEventReader(path).records()
-        finally:
-            path.parent.chmod(0o755)
-        assert ("b", 1) in {(r.scope_id, r.seq) for r in recs if r.kind == "event"}
+        assert sorted(p.name for p in path.parent.iterdir()) == ["events.db", "events.db-shm", "events.db-wal"]
+        assert path.with_name("events.db-wal").stat().st_size > 0  # 构造的前提：b 的那一条还在 -wal 里
+        with _read_only_dir(path), opened_files(path.parent) as opens:
+            got = SqliteEventReader(path).records()
     finally:
         held.close()
+    a1, a2, a_exit = _written_records()
+    assert got == [a1, a2, EventRecord(scope_id="b", kind="event", seq=1, event=ScopeStarted(scope_id="b"), emit_ts=1.0), a_exit]
+    assert opens == [FileOpen("events.db", "sqlite?mode=ro")]
 
 
 # 只读的文件系统上以只读方式打开 WAL 库以 SQLITE_CANTOPEN 失败，-wal 与 -shm 在不在都一样（macOS 上的只读磁盘映像实测，见
-# `SqliteEventReader` 的类说明）。测试里没有常驻的只读挂载：这一次失败由替身给出，目录不可写由目录权限给出，库与两个文件是真实的。
+# `SqliteEventReader` 的类说明）。测试里没有常驻的只读挂载：这一次失败由替身给出，目录不可写由目录权限给出，库文件与它旁边的文件都是
+# 真实的 SQLite 写成的。
 
-def _failing_read_only_open(monkeypatch, code: int, message: str, raised: "list | None" = None) -> list[str]:
-    """读方以只读方式打开（不带 immutable）的那一次连接抛错误码为 code 的 OperationalError，其余连接照常。返回读方各次连接的 URI；
-    给出 raised 时把抛出的每个错误对象依次记进去（用例据它核读方抛出的是不是这一个）。"""
+def _failing_read_only_open(monkeypatch, code_name: str, message: str, raised: "list | None" = None) -> list[str]:
+    """读方以只读方式打开（不带 immutable）的那一次连接抛 OperationalError，其余连接照常。错误对象照真实 SQLite 的同一种失败造出：
+    说明为 message，sqlite_errorcode 为 code_name 这个常量的值，sqlite_errorname 为 code_name。返回读方各次连接的 URI；给出 raised
+    时把抛出的每个错误对象依次记进去（用例据它核读方抛出的是不是这一个）。"""
     import sqlite3
 
     from gherkai_core.adapters.event_log import sqlite as sqlite_module
@@ -512,11 +548,51 @@ def _failing_read_only_open(monkeypatch, code: int, message: str, raised: "list 
             uris.append(str(database))
             if str(database).endswith("?mode=ro"):
                 error = sqlite3.OperationalError(message)
-                error.sqlite_errorcode = code
+                error.sqlite_errorcode = getattr(sqlite3, code_name)
+                error.sqlite_errorname = code_name
                 if raised is not None:
                     raised.append(error)
                 raise error
         return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite_module.sqlite3, "connect", connect)
+    return uris
+
+
+def _recorded_open(monkeypatch, raised: list) -> list[str]:
+    """读方的各次连接都交给真实的 SQLite。返回各次连接的 URI；真实连接执行语句时抛出的每个错误对象依次记进 raised（真实的 SQLite 在
+    这类拓扑上打开时不报错，读第一条语句时才报）。"""
+    import sqlite3
+
+    from gherkai_core.adapters.event_log import sqlite as sqlite_module
+
+    uris: list[str] = []
+    real_connect = sqlite3.connect
+
+    class _Recording:
+        def __init__(self, conn) -> None:
+            self._conn = conn
+
+        def __enter__(self):
+            self._conn.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._conn.__exit__(*exc)
+
+        def execute(self, *args):
+            try:
+                return self._conn.execute(*args)
+            except sqlite3.Error as error:
+                raised.append(error)
+                raise
+
+        def close(self) -> None:
+            self._conn.close()
+
+    def connect(database, *args, **kwargs):
+        uris.append(str(database))
+        return _Recording(real_connect(database, *args, **kwargs))
 
     monkeypatch.setattr(sqlite_module.sqlite3, "connect", connect)
     return uris
@@ -542,50 +618,28 @@ def _read_only_dir(path):
     return held()
 
 
-def test_the_reader_reads_a_database_on_a_read_only_file_system(tmp_path, monkeypatch):
+@pytest.mark.parametrize("beside, names", [
+    ("nothing", ["events.db"]),
+    ("an-empty-wal-and-shm", ["events.db", "events.db-shm", "events.db-wal"]),
+], ids=["nothing", "an-empty-wal-and-shm"])
+def test_the_reader_reads_a_database_on_a_read_only_file_system(tmp_path, monkeypatch, beside, names):
     """只读打开以 SQLITE_CANTOPEN 失败、目录不可写：-wal 不在，或为空（之前在可写的目录里读过一次，留下空的 -wal 与 -shm）时，已提交的
-    内容都在库文件里，读方改用 immutable 读出全部记录。"""
-    import sqlite3
-
-    from gherkai_core.adapters.event_log import SqliteEventReader
-
-    clean = _written(tmp_path / "clean")
-    leftover = _written(tmp_path / "leftover")
-    # 写方的连接最后一个关闭时删去 -wal 与 -shm，所以先由写方读出预期，再由读方读一次留下两个文件
-    expected = {path: SqliteEventLog(path).records() for path in (clean, leftover)}
-    SqliteEventReader(leftover).records()
-    assert (leftover.parent / "events.db-wal").stat().st_size == 0 and (leftover.parent / "events.db-shm").exists()
-    assert sorted(p.name for p in clean.parent.iterdir()) == ["events.db"]
-    uris = _failing_read_only_open(monkeypatch, sqlite3.SQLITE_CANTOPEN, "unable to open database file")
-    for path in (clean, leftover):
-        uris.clear()
-        with _read_only_dir(path):
-            assert SqliteEventReader(path).records() == expected[path]
-        assert [u.rsplit("?", 1)[1] for u in uris] == ["mode=ro", "mode=ro&immutable=1"]
-
-
-def test_the_reader_does_not_skip_committed_wal_content_on_a_read_only_file_system(tmp_path, monkeypatch):
-    """只读打开以 SQLITE_CANTOPEN 失败、目录不可写，-wal 里有已提交而还没写回库文件的内容：原样抛出，不改用 immutable（那会漏掉这些
-    内容，把对应的 step 显示成没有执行过）。"""
-    import sqlite3
-
-    import pytest
-
+    内容都在库文件里，读方改用 immutable 再连接一次，读出 a 的两条事件与退出记录。两次连接的 URI 整份比对；目录里的各个文件，内容与
+    修改时间都不变。"""
     from gherkai_core.adapters.event_log import SqliteEventReader
 
     path = _written(tmp_path)
-    held = sqlite3.connect(path)  # 开着的写方连接：最后一个连接关闭之前，提交的内容留在 -wal 里
-    try:
-        with held:
-            held.execute("INSERT INTO events VALUES ('b', 1, '{\"type\":\"scope_started\",\"scopeId\":\"b\"}', 1.0)")
-        assert (path.parent / "events.db-wal").stat().st_size > 0
-        uris = _failing_read_only_open(monkeypatch, sqlite3.SQLITE_CANTOPEN, "unable to open database file")
-        with _read_only_dir(path), pytest.raises(sqlite3.OperationalError) as caught:
-            SqliteEventReader(path).records()
-    finally:
-        held.close()
-    assert caught.value.sqlite_errorcode == sqlite3.SQLITE_CANTOPEN
-    assert [u.rsplit("?", 1)[1] for u in uris] == ["mode=ro"]
+    if beside == "an-empty-wal-and-shm":
+        SqliteEventReader(path).records()  # 在可写的目录里读一次：SQLite 留下空的 -wal 与 -shm
+        assert path.with_name("events.db-wal").stat().st_size == 0
+    assert sorted(p.name for p in path.parent.iterdir()) == names  # 构造的前提
+    before = _files_of(path.parent)
+    uris = _failing_read_only_open(monkeypatch, "SQLITE_CANTOPEN", "unable to open database file")
+    with _read_only_dir(path):
+        got = SqliteEventReader(path).records()
+    assert got == _written_records()
+    assert uris == [f"{path.absolute().as_uri()}?mode=ro", f"{path.absolute().as_uri()}?mode=ro&immutable=1"]
+    assert _files_of(path.parent) == before
 
 
 def _snapshot_with_a_non_empty_wal(tmp_path, name: str):
@@ -622,29 +676,39 @@ def _seen(records) -> list[tuple]:
     return [(r.kind, r.scope_id, r.seq if r.kind == "event" else None) for r in records]
 
 
-@pytest.mark.parametrize("code_name", ["SQLITE_CANTOPEN", "SQLITE_READONLY_DIRECTORY"])
-def test_the_reader_does_not_read_the_file_alone_when_a_non_empty_wal_has_no_shm_beside_it(tmp_path, monkeypatch, code_name):
-    """目录不可写、库文件旁边是非空的 -wal 而没有 -shm（把库与非空的 -wal 复制到只读目录时就是这样），只读打开以 SQLITE_CANTOPEN 或
-    SQLITE_READONLY_DIRECTORY 失败：-wal 里有已提交的内容，读方把第一次打开的那个错误原样抛出，只连接这一次，不改用 immutable（ADR 0037
-    决策 7「读的一方」末条）。缺的是 -shm 而 -wal 非空，同样不算「只读库文件本身就读得全」。
+@pytest.mark.parametrize("where, injected, code_name, message", [
+    ("copied-into-a-read-only-directory", False, "SQLITE_CANTOPEN", "unable to open database file"),
+    ("on-a-read-only-mount", True, "SQLITE_CANTOPEN", "unable to open database file"),
+    ("refused-as-a-read-only-directory", True, "SQLITE_READONLY_DIRECTORY", "attempt to write a readonly database"),
+], ids=["copied-into-a-read-only-directory", "on-a-read-only-mount", "refused-as-a-read-only-directory"])
+def test_the_reader_does_not_read_the_file_alone_when_a_non_empty_wal_has_no_shm_beside_it(tmp_path, monkeypatch, where, injected,
+                                                                                            code_name, message):
+    """目录不可写、库文件旁边是非空的 -wal 而没有 -shm，-wal 里有已提交而还没写回库文件的内容（a 的末尾事件与退出记录）：读方把第一次
+    打开的那个错误原样抛出，只以只读方式连接这一次（mode=ro），不改用 immutable（那会漏掉这些内容，把对应的 step 显示成没有执行过；
+    ADR 0037 决策 7「读的一方」末条）；目录里的各个文件，内容与修改时间都不变。三种输入用同一份快照（`_snapshot_with_a_non_empty_wal`，
+    库文件与非空的 -wal 由真实的 SQLite 写成，-shm 确实不在），目录不可写都由目录权限给出：
 
-    注入的位置与方式：库文件与非空的 -wal 由真实的 SQLite 写成（`_snapshot_with_a_non_empty_wal`），-shm 确实不在（快照里没有复制它）；
-    目录不可写由目录权限给出；第一次打开的报错在读取边界给出，替身换掉读方模块里的 `sqlite3.connect`，URI 以 `?mode=ro` 结尾的那一次
-    抛出错误码为 code_name 的 OperationalError（`_failing_read_only_open`），带 immutable 的连接照常交给真实的 SQLite。这份快照放在
-    只读目录或只读挂载上时，真实的 SQLite 报的都是 SQLITE_CANTOPEN；SQLITE_READONLY_DIRECTORY 是 -wal 与 -shm 都不在时才报的，这里
-    同样由替身给出，核的是读方对这两种失败用同一个判断：-wal 里有内容就不只读库文件。"""
+    - 把库与非空的 -wal 复制进不可写的目录：真实的 SQLite 读第一条语句时以 SQLITE_CANTOPEN「unable to open database file」失败，
+      没有替身，连接交给真实的 SQLite、只记下 URI 与它抛出的错误（`_recorded_open`）；
+    - 同样的库在只读挂载的映像上：真实的 SQLite 同样以 SQLITE_CANTOPEN 失败（macOS 上的只读磁盘映像实测）。测试里没有常驻的只读挂载，
+      这一次失败由替身给出（`_failing_read_only_open`）；
+    - 只读打开以 SQLITE_READONLY_DIRECTORY「attempt to write a readonly database」失败：真实的 SQLite 在 -wal 与 -shm 都不在时才这样报，
+      这里由替身给出，核的是读方对这两种失败用同一个判断：-wal 里有内容就不只读库文件。"""
     import sqlite3
 
     from gherkai_core.adapters.event_log import SqliteEventReader
 
     path = _snapshot_with_a_non_empty_wal(tmp_path, "snapshot")
+    before = _files_of(path.parent)
     raised: list = []
-    uris = _failing_read_only_open(monkeypatch, getattr(sqlite3, code_name), "unable to open database file", raised)
-    with _read_only_dir(path), pytest.raises(sqlite3.OperationalError) as caught:
-        SqliteEventReader(path).records()
-    assert len(raised) == 1 and caught.value is raised[0]  # 抛出的是第一次打开的那个错误本身
-    assert [u.rsplit("?", 1)[1] for u in uris] == ["mode=ro"]  # 只连接了这一次
-    assert sorted(p.name for p in path.parent.iterdir()) == ["events.db", "events.db-wal"]
+    uris = (_failing_read_only_open(monkeypatch, code_name, message, raised) if injected
+            else _recorded_open(monkeypatch, raised))
+    with _read_only_dir(path):
+        error = _raised_by(SqliteEventReader(path).records)
+        after = _files_of(path.parent)
+    assert (type(error), str(error), error.sqlite_errorname, raised) == (sqlite3.OperationalError, message, code_name, [error])
+    assert uris == [f"{path.absolute().as_uri()}?mode=ro"]
+    assert after == before
 
 
 def test_a_snapshot_with_a_non_empty_wal_holds_more_than_its_database_file_alone(tmp_path):
@@ -666,35 +730,35 @@ def test_a_snapshot_with_a_non_empty_wal_holds_more_than_its_database_file_alone
 
 
 def test_the_reader_reads_the_database_file_alone_only_when_it_cannot_write_the_directory(tmp_path, monkeypatch):
-    """只读打开以 SQLITE_CANTOPEN 失败而目录可写（失败另有原因）：原样抛出，不改用 immutable。"""
+    """只读打开以 SQLITE_CANTOPEN「unable to open database file」失败而目录可写（失败另有原因）：读方把第一次打开的那个错误原样抛出，
+    只连接这一次，不改用 immutable。"""
     import sqlite3
-
-    import pytest
 
     from gherkai_core.adapters.event_log import SqliteEventReader
 
     path = _written(tmp_path)
-    uris = _failing_read_only_open(monkeypatch, sqlite3.SQLITE_CANTOPEN, "unable to open database file")
-    with pytest.raises(sqlite3.OperationalError):
-        SqliteEventReader(path).records()
-    assert [u.rsplit("?", 1)[1] for u in uris] == ["mode=ro"]
+    raised: list = []
+    uris = _failing_read_only_open(monkeypatch, "SQLITE_CANTOPEN", "unable to open database file", raised)
+    error = _raised_by(SqliteEventReader(path).records)
+    assert (type(error), str(error), raised) == (sqlite3.OperationalError, "unable to open database file", [error])
+    assert uris == [f"{path.absolute().as_uri()}?mode=ro"]
 
 
 def test_the_reader_raises_other_failures_of_the_read_only_open(tmp_path, monkeypatch):
-    """只读打开以别的错误失败（如写方正在写时的 SQLITE_BUSY）：即使目录不可写、-wal 不在，也原样抛出，不改用 immutable（不加锁地读
-    正在写的库可能读到不一致的页）。"""
+    """只读打开以别的错误失败（如写方正在写时的 SQLITE_BUSY「database is locked」）：即使目录不可写、-wal 不在，读方也把第一次打开的
+    那个错误原样抛出，只连接这一次，不改用 immutable（不加锁地读正在写的库可能读到不一致的页）。"""
     import sqlite3
-
-    import pytest
 
     from gherkai_core.adapters.event_log import SqliteEventReader
 
     path = _written(tmp_path)
-    uris = _failing_read_only_open(monkeypatch, sqlite3.SQLITE_BUSY, "database is locked")
-    with _read_only_dir(path), pytest.raises(sqlite3.OperationalError) as caught:
-        SqliteEventReader(path).records()
-    assert caught.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
-    assert [u.rsplit("?", 1)[1] for u in uris] == ["mode=ro"]
+    assert sorted(p.name for p in path.parent.iterdir()) == ["events.db"]  # 构造的前提：-wal 不在
+    raised: list = []
+    uris = _failing_read_only_open(monkeypatch, "SQLITE_BUSY", "database is locked", raised)
+    with _read_only_dir(path):
+        error = _raised_by(SqliteEventReader(path).records)
+    assert (type(error), str(error), raised) == (sqlite3.OperationalError, "database is locked", [error])
+    assert uris == [f"{path.absolute().as_uri()}?mode=ro"]
 
 
 def test_the_reader_reads_events_and_exits_from_one_snapshot(tmp_path, monkeypatch):
