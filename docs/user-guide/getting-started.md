@@ -64,7 +64,7 @@ tunnel 组件只在用 `--expose-local` 时需要，安装时要与已经装的�
 | 桌面网页目标（两个引擎）              | AgentCore Browser（`bedrock-agentcore`）                     | 每个桌面 scope 一个浏览器会话                                                                                                                                                                                                                                                                      |
 | Android / iOS 真机目标（仅 Midscene） | AWS Device Farm（只在 us-west-2 提供，与你选的 region 无关） | 每个设备 scope 一个远程访问会话，按设备分钟计费。本机后端要自己指定 Device Farm 项目（可用 `aws devicefarm create-project --region us-west-2 --name <项目名>` 新建；应用目标另需一个放安装包的 S3 桶），见[配置](./configuration.md)；云端后端用部署时建立的项目，见[云端后端](./cloud-backend.md) |
 
-- 在本机运行（`--backend local`）同样需要 AWS 凭证：浏览器会话、真机与模型都在云端，本机只运行 worker 进程。纯本地、不需要凭证的命令：`plan`、`list-engines`、`list-deterministic`、`skill install`，不带云端参数的 `doctor`，以及本机后端下只用本地报告目录的 `explain`、`list-runs`、`status`（含 `--wait`）与 `settle-runs`。
+- 在本机运行（`--backend local`）同样需要 AWS 凭证：浏览器会话、真机与模型都在云端，本机只运行 worker 进程。纯本地、不需要凭证的命令：`plan`、`list-engines`、`list-deterministic`、`skill install`，查本机的 `doctor`（`gherkai doctor --backend local`），以及本机后端下只用本地报告目录的 `explain`、`list-runs`、`status`（含 `--wait`）与 `settle-runs`。
 - 实际运行产生 AWS 费用（模型调用 + 云端浏览器会话；设备目标为 Device Farm 远程访问会话的设备分钟），以 AWS 账单为准。费用量级、以及哪种组合记到谁的账户，见[运行测试与查看结果](./running-and-results.md)。
 - 用 `--backend cloud` 之前，需要有人先用 `gherkai deploy` 把云端后端建好，见[云端后端](./cloud-backend.md)。
 
@@ -73,40 +73,36 @@ tunnel 组件只在用 `--expose-local` 时需要，安装时要与已经装的�
 `gherkai doctor` 是只读自检：不建浏览器会话、不调模型，不产生模型费用。
 
 ```bash
-gherkai doctor                                      # 只查本机
-gherkai doctor --backend cloud --prefix gherkai-    # 连带查凭证、region 与云端后端（前缀与部署时一致）
+gherkai doctor --backend local                      # 只查本机：引擎 worker、steps 目录与 region
+gherkai doctor --backend cloud --prefix gherkai-    # 只查云端：region、凭证、云端后端与部署工具链（前缀与部署时一致）
 ```
+
+查哪一边由参数定：给了 `--backend cloud` 或 `--prefix` 只查云端，不列本机的引擎与 steps；给了 `--backend local` 只查本机，不列云端各项；两者都不给时按项目配置文件 `gherkai.toml` 里的 `backend` 定，没有配置时查本机。`--backend local` 与 `--prefix` 不能同时给，同时给时以退出码 2 结束、不出检查项。查本机时只读本机的 AWS 配置文件核对 region 与 profile，不取凭证、不发 AWS 请求。
 
 输出是一张表，每个检查项一行，说明过长时在终端内折行。全部必修项通过时退出码为 0，任一必修项未通过时退出码为 2。加 `--json` 输出 `{ok, checks[]}`，每项含 `section` / `name` / `ok` / `required` / `skipped` / `detail`，脚本按 `required && !ok` 挑出阻塞项；`skipped` 为 true 表示这一行没有检查（这时 `ok` 恒为 true），要确认某一行查过且通过，看 `ok && !skipped`。
 
-只查本机时的输出示例（示例机器未安装 Midscene worker，容器引擎的 daemon 未启动）：
+`gherkai doctor --backend local` 的输出示例（示例机器未安装 Midscene worker，region 由环境变量 `AWS_REGION` 给出）：
 
 ```text
-╭──────┬───────────────────────────┬─────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ 结果 │ 检查项                    │ 说明                                                                                            │
-├──────┼───────────────────────────┼─────────────────────────────────────────────────────────────────────────────────────────────────┤
-│ ✓    │ cli.version               │ gherkai <版本>，Python 3.13.14                                                                  │
-│ ✓    │ config.file               │ 未使用配置文件（按 --config、环境变量 GHERKAI_CONFIG、当前目录的 gherkai.toml 查找）            │
-│ -    │ engines.midscene          │ 引擎 midscene 的 worker 运行时未找到。装法：npm i -g @gherkai/worker-midscene（需 Node ≥ 22）…… │
-│ ✓    │ engines.novaact           │ /path/to/python3 -m gherkai_worker_novaact（同 venv 模块 gherkai_worker_novaact）               │
-│ ✓    │ engines.any               │ 至少一个引擎可用                                                                                │
-│ ✓    │ engines.model.novaact     │ 模型 nova-act-v1.0（本机 worker 自报）                                                          │
-│ ✓    │ engines.targets.novaact   │ 支持的测试目标：桌面网页（本机 worker 自报）                                                    │
-│ ✓    │ steps.dir                 │ 无 steps/ 目录：只有内建确定性 step                                                             │
-│ ✓    │ steps.load.novaact        │ 1 条确定性 step（含内建）；无 steps/ 目录，仅内建                                               │
-│ ·    │ aws.identity              │ 未查（给 --backend cloud 或 --prefix 才查云端）                                                 │
-│ ·    │ backend.reachability      │ 未查（同上）                                                                                    │
-│ ✓    │ provider.node             │ node /path/to/node                                                                              │
-│ ✓    │ provider.cdk              │ /path/to/cdk                                                                                    │
-│ -    │ provider.container-engine │ `docker` 在 PATH 上但连不上 daemon……                                                            │
-╰──────┴───────────────────────────┴─────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭──────┬─────────────────────────┬─────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ 结果 │ 检查项                  │ 说明                                                                                            │
+├──────┼─────────────────────────┼─────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ ✓    │ cli.version             │ gherkai <版本>，Python 3.13.14                                                                  │
+│ ✓    │ config.file             │ 未使用配置文件（按 --config、环境变量 GHERKAI_CONFIG、当前目录的 gherkai.toml 查找）            │
+│ -    │ engines.midscene        │ 引擎 midscene 的 worker 运行时未找到。装法：npm i -g @gherkai/worker-midscene（需 Node ≥ 22）…… │
+│ ✓    │ engines.novaact         │ /path/to/python3 -m gherkai_worker_novaact（同 venv 模块 gherkai_worker_novaact）               │
+│ ✓    │ engines.any             │ 至少一个引擎可用                                                                                │
+│ ✓    │ engines.model.novaact   │ 模型 nova-act-v1.0（本机 worker 自报）                                                          │
+│ ✓    │ engines.targets.novaact │ 支持的测试目标：桌面网页（本机 worker 自报）                                                    │
+│ ✓    │ steps.dir               │ 无 steps/ 目录：只有内建确定性 step                                                             │
+│ ✓    │ steps.load.novaact      │ 1 条确定性 step（含内建）；无 steps/ 目录，仅内建                                               │
+│ ✓    │ aws.region              │ us-east-1（取自环境变量 AWS_REGION）                                                            │
+╰──────┴─────────────────────────┴─────────────────────────────────────────────────────────────────────────────────────────────────╯
 
-部署工具链有缺口（provider 段）：只影响 gherkai deploy / push-worker，不影响提交与本机运行
-
-自检通过（· 为未查，原因见说明列）
+自检通过
 ```
 
-`steps.load.*` 的条数含引擎自带的那一条，所以没有 `steps/` 目录时它也不为零。结果列的 `·` 表示这一行这次没有检查，原因写在说明列：示例只查本机，云端的两行就标 `·`，这不表示云端那部分没有问题。每一项查什么、`✗` 与 `-` 分别怎么处置，见[排错](./troubleshooting.md)。
+`steps.load.*` 的条数含引擎自带的那一条，所以没有 `steps/` 目录时它也不为零。`aws.region` 一行写解析出的 region 与它取自哪一处；profile 名不存在或 region 解析不出时这一行是必修失败。结果列的 `·` 表示这一行这次没有检查，原因写在说明列，这不表示那一部分没有问题：例如查云端而凭证检查没有通过时，`backend.reachability` 一行标 `·`，表示云端后端这次没有查。每一项查什么、`✗` 与 `-` 分别怎么处置，见[排错](./troubleshooting.md)。
 
 ## 上手路径一：交给 AI agent
 

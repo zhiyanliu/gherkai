@@ -21,7 +21,7 @@ uv tool install 'gherkai[deploy-aws]'      # 部署包随 CLI 的 extra 一起�
 | AWS 凭证与 region | 凭证走 `--profile` / `AWS_PROFILE`；region 取 `--region` > `AWS_REGION` > `AWS_DEFAULT_REGION` > profile 配置 |
 | 每个 account + region 初始化一次 | `gherkai deploy --bootstrap`（账户级动作，不需要 `--vpc`）。未初始化就部署会报错并指回这个选项 |
 
-部署机的凭证要能做云端写操作，范围比只提交 run 的成员大得多：CloudFormation 建改删并读取本 stack；建改删 DynamoDB 表、S3 桶、ECS 集群与任务定义、ECR 仓库、Lambda 与其事件源、EventBridge 规则、EventBridge Scheduler 的 schedule group、VPC / 子网 / 安全组、CloudWatch 日志组；IAM 建角色与策略并 `PassRole`；SSM 读写 `/<prefix>backend/*`；ECR 登录与推送、列出、查看、注册、注销与删除任务定义 revision 并打上与去掉标签、读取运行记录表的状态并查询它的 `status_group-run_id-index` 索引；Device Farm 在 us-west-2 的 `ListProjects`、`GetProject` 与 `CreateProject`（找到已有的设备项目或新建一个）；`sts:GetCallerIdentity`（`--bootstrap` 取账户号）。缺 Device Farm 这三项权限时部署照常完成并给出警告（`--diff` 同样只警告）：后端仍记录着项目 ARN 且未确认项目已被删除时沿用该记录；没有记录，或已确认项目被删除且无法找回或新建时，这套后端不启用设备支持，带设备目标的云端 run 在提交前以退出码 2 结束。用 `gherkai doctor` 可先检查 Node、cdk 与容器引擎三项。
+部署机的凭证要能做云端写操作，范围比只提交 run 的成员大得多：CloudFormation 建改删并读取本 stack；建改删 DynamoDB 表、S3 桶、ECS 集群与任务定义、ECR 仓库、Lambda 与其事件源、EventBridge 规则、EventBridge Scheduler 的 schedule group、VPC / 子网 / 安全组、CloudWatch 日志组；IAM 建角色与策略并 `PassRole`；SSM 读写 `/<prefix>backend/*`；ECR 登录与推送、列出、查看、注册、注销与删除任务定义 revision 并打上与去掉标签、读取运行记录表的状态并查询它的 `status_group-run_id-index` 索引；Device Farm 在 us-west-2 的 `ListProjects`、`GetProject` 与 `CreateProject`（找到已有的设备项目或新建一个）；`sts:GetCallerIdentity`（`--bootstrap` 取账户号）。缺 Device Farm 这三项权限时部署照常完成并给出警告（`--diff` 同样只警告）：后端仍记录着项目 ARN 且未确认项目已被删除时沿用该记录；没有记录，或已确认项目被删除且无法找回或新建时，这套后端不启用设备支持，带设备目标的云端 run 在提交前以退出码 2 结束。用 `gherkai doctor --backend cloud --prefix <前缀>` 可先检查 Node、cdk 与容器引擎三项（`provider.*` 各行；部署之前这个前缀下还没有后端，`backend.data_versions` 一行失败、其后的几行未查，自检以退出码 2 结束，看 `provider.*` 这三行即可）。
 
 ## 后端包含什么
 
@@ -38,7 +38,7 @@ stack 之外，`gherkai deploy` 还会在部署 stack 之前找到已有的或�
 
 前缀原样接在每个资源名前面，分隔符要写进前缀里：`--prefix prod-` 得到 `prod-runs`，`--prefix prod` 得到 `prodruns`。前缀至多 47 个字符，更长的前缀在生成部署模板时即被拒绝，原因见下文「deploy 与 destroy 的选项」。团队成员的命令同样只按前缀找这些资源，没有单独给运行状态表或产物桶起名字的选项、配置键或环境变量。
 
-团队成员查结果时同样按前缀找到这套后端：`status`、`list-runs`、`explain` 与 `settle-runs` 的 `--backend`、`--report-dir`、`--prefix` 必须与提交这个 run 的 `submit` 一致，`--region` 也要指向同一个 region、所用的 profile（或凭证）也要是同一份，否则查不到这个 run。`submit` 与这几条命令在提示里给出的整条命令已带上解析出来的 `--region`，你在命令行或 `gherkai.toml` 里给过的 `--profile` 也一并带上，其中的 `status` 另带这条命令的 `--report-dir`；profile 取自环境变量 `AWS_PROFILE` 时命令里不带它。命令里没有 `--profile` 时，用哪份凭证取决于终端里的 AWS 环境变量与执行时读到的项目配置文件，在环境变量与原来那条命令相同的终端里、同一个项目目录下照抄执行（原来那条命令给过 `--config` 的照样带上）。云端后端的 `list-runs` 不读报告，不看 `--report-dir`。查询命令的用法见 [`running-and-results.md`](./running-and-results.md)。
+团队成员查结果时同样按前缀找到这套后端：`status`、`list-runs`、`explain` 与 `settle-runs` 读的是 `--backend cloud`、`--prefix` 与 region 所指、所用凭证所在账号里的那套后端，要查到一个 run，带上提交它的 `submit` 所用的 `--prefix`、region 与 profile；`--report-dir` 不影响能否查到 run，另要与 `submit` 所用的一致，`status` 给出的报告位置与 `status --wait`、`settle-runs`、`explain` 读的判定明细才对。那里有后端而读不到这个 run 时，`status`、`explain` 与给了 run_id 的 `settle-runs` 以退出码 2 结束并说未找到 run；那里没有部署后端时（常见原因是前缀或 region 与部署或提交时不同、所用的 profile 取到的是另一个账号的凭证），这几条命令与 `list-runs` 在读 run 之前即以退出码 2 结束，说读不到这个后端记下的数据版本。`submit` 与这几条命令在提示里给出的整条命令已带上解析出来的 `--region` 与 `--profile`（profile 取自命令行、环境变量 `AWS_PROFILE` 还是 `gherkai.toml` 都带上，三处都没有给时不带），其中的 `status` 另带这条命令的 `--report-dir`。命令里没有 `--profile` 时，在环境变量与原来那条命令相同的终端里、同一个项目目录下照抄执行（原来那条命令给过 `--config` 的照样带上）。云端后端的 `list-runs` 不读报告，不看 `--report-dir`。查询命令的用法见 [`running-and-results.md`](./running-and-results.md)。
 
 云端后端只有后台运行一种执行方式：用 `submit --backend cloud` 提交，worker 任务由后端拉起，提交者的机器不必在线（用 `--expose-local` 时除外）。`run` 只在本机后端执行，给出 `--backend cloud` 时以退出码 2 结束。下面的并发上限与[团队成员的最小权限](#团队成员需要的最小云端权限)两处都由「任务由后端拉起」这一点决定。
 
@@ -156,7 +156,7 @@ CDK 成功完成资源部署之后，命令继续执行 worker 镜像的三步�
 
 - **`submit` + `status`**：运行记录表读写、提交前对两张表、集群、任务定义与后端 Lambda 的只读检查、读 `/<prefix>backend/*` 参数、产物桶 `definitions/` 前缀上的 `s3:PutObject`（资源 `arn:aws:s3:::<prefix>artifacts/definitions/*`，每次提交都写这个 run 的 job 列表，缺它时提交以退出码 2 结束、说明点名产物桶），以及 variant 解析要的只读 `ecr:DescribeImages`、`ecs:DescribeTaskDefinition` 与 `ecs:ListTaskDefinitions`；后两项只能授在全部资源（`"Resource": "*"`）上，可用 `aws:RequestedRegion` 条件限定到后端所在的区域。`ecs:ListTaskDefinitions` 只在读取任务定义返回 `ClientException`、需要核对它是否仍可用时用到。提交前的检查不包括产物桶：桶名与表名由同一个前缀推出，而检查桶是否存在要用桶的列举权限 `s3:ListBucket`，团队成员因此不需要这一项。**不需要任何 ECS 写权限**，worker 任务由后端的 Lambda 拉起。
 
-云端命令开头先读这个前缀下的后端参数（`/<prefix>backend/*`），读不到时先核对 `--prefix` 与 region 是否与部署这套后端时一致，再核对这项读权限。云端的 `--report-dir` 是产物桶内的键前缀，不能等于 `definitions` 或 `apps`、也不能落在它们之下（这两个前缀存放提交记录与安装包，各有专门的权限），否则 `submit`、`status`、`explain`、`settle-runs` 与 `doctor` 在读任何云端资源之前即以退出码 2 结束。
+云端命令开头先读这个前缀下的后端参数（`/<prefix>backend/*`），读不到时先核对 `--prefix` 与 region 是否与部署这套后端时一致、所用的 profile 是否指向部署这套后端的账号，再核对这项读权限。云端的 `--report-dir` 是产物桶内的键前缀，不能等于 `definitions` 或 `apps`、也不能落在它们之下（这两个前缀存放提交记录与安装包，各有专门的权限），否则 `submit`、`status`、`explain`、`settle-runs` 与 `doctor` 在读任何云端资源之前即以退出码 2 结束。
 
 用 `gherkai status --wait` 等待云端的 run、或用 `gherkai settle-runs --backend cloud` 时，这两条命令会把已过允许运行的时间之后再过 5 分钟仍没有结束的 run 记为已结束，另需：产物桶 `definitions/` 前缀上的 `s3:GetObject`（资源 `arn:aws:s3:::<prefix>artifacts/definitions/*`：读这个 run 的 job 列表，每次判断都要，缺它时对还没结束的 run 以退出码 2 结束、不改动它，已结束的 run 照常显示或跳过）；两个推进 Lambda（`<prefix>kicker`、`<prefix>reconciler`）上的 `lambda:GetFunction`（读它们的报告前缀、与 `--report-dir` 比对）；运行记录表上的条件写已含在上面的读写里。生成报告另需报告前缀（默认 `reports/`）下对象的 `s3:GetObject` 与 `s3:PutObject`，缺这两项时 run 照样被记为已结束，只是没有报告，说明写出原因。不给 run_id 的 `settle-runs` 另需下面 `list-runs` 的两项。这两条命令都不需要 `lambda:InvokeFunction`（它们不推进 run），也不需要桶的列举权限 `s3:ListBucket`：没有列举权限时，取一个不存在的对象得到的是拒绝访问，说明里照实写出。
 
@@ -166,7 +166,7 @@ CDK 成功完成资源部署之后，命令继续执行 worker 镜像的三步�
 
 用 `gherkai list-runs --backend cloud` 列出 run 时，另需运行记录表索引上的 `dynamodb:Query`，资源要写成索引 ARN `arn:aws:dynamodb:<区域>:<账号>:table/<prefix>runs/index/status_group-run_id-index`（表 ARN 上的 `Query` 授权覆盖不到索引），以及表 ARN 上的 `dynamodb:BatchGetItem`（按 run_id 读回运行状态）；它读表结构用的 `dynamodb:DescribeTable` 与读版本戳用的参数读权限已含在上面这一级里。`list-runs` 只读、不需要任何写权限，不用这个命令的成员可以不给这两项。
 
-用 `gherkai doctor --backend cloud` 自检设备支持时，另需 us-west-2 上的 `devicefarm:ListRemoteAccessSessions`，资源为部署建立的 Device Farm 项目 ARN（即 `/<prefix>backend/device-farm-project` 参数的值），用来列出项目里还没结束的远程访问会话；缺这一项时 doctor 的 `backend.devices.sessions` 行只说明缺什么、不影响退出码，不测设备的团队可以不给。停止会话需要的 `devicefarm:StopRemoteAccessSession` 不在上面这一级里，请有这项权限的人执行。
+用 `gherkai doctor --backend cloud --prefix <前缀>` 自检设备支持时，另需 us-west-2 上的 `devicefarm:ListRemoteAccessSessions`，资源为部署建立的 Device Farm 项目 ARN（即 `/<prefix>backend/device-farm-project` 参数的值），用来列出项目里还没结束的远程访问会话；缺这一项时 doctor 的 `backend.devices.sessions` 行只说明缺什么、不影响退出码，不测设备的团队可以不给。停止会话需要的 `devicefarm:StopRemoteAccessSession` 不在上面这一级里，请有这项权限的人执行。
 
 ## 拆除与清理
 
@@ -227,7 +227,7 @@ Device Farm 只在 us-west-2 提供，这两条命令的区域与后端所在区
 | cdk deploy 失败且报错提到 bootstrap | 先 `gherkai deploy --bootstrap`（同 `--profile` / `--region`） |
 | 找不到容器引擎或连不上其守护进程 | 装好 docker 并让守护进程运行。stack 仍会照常部署，随后的基础镜像同步以退出码 1 结束，带同一组选项重新运行 `gherkai deploy` 幂等收敛 |
 | `push-worker` 说架构不对 | 带 `--platform linux/amd64` 重新构建 |
-| `deploy` 以退出码 2 结束，提示 Device Farm 里有多个名为 `<prefix>devices` 的项目 | 部署不替你选用其中哪一个，消息里列出了命中的全部项目 ARN，本次没有改动后端。用 `aws devicefarm delete-project --region us-west-2 --arn <项目 ARN>` 删掉多余的、只留一个（删除会一并删掉其中的会话记录与录像），再重新运行 `gherkai deploy` |
+| `deploy` 以退出码 2 结束，提示 Device Farm 里有多个名为 `<prefix>devices` 的项目 | 部署不替你选用其中哪一个，消息里列出了命中的全部项目 ARN，本次没有改动后端。用消息里给出的删除命令 `aws devicefarm delete-project --region us-west-2 --arn <项目 ARN>` 删掉多余的、只留一个（部署命令解析出了 profile 时，即给了 `--profile` 或设了环境变量 `AWS_PROFILE`，命令里带同一个 `--profile`；删除会一并删掉其中的会话记录与录像），再重新运行 `gherkai deploy` |
 | `deploy` 或 `deploy --diff` 警告当前凭证没有 Device Farm 权限 | 命令照常完成：之前的部署记录过项目就沿用它，设备支持保持不变（`--diff` 按记录的项目计算变更集，项目若恰好已被手动删除，变更集会与下一次部署不同）；记录的项目已被手动删除而又无法找回或新建时，本次按未启用设备支持部署、撤掉设备授权；没有记录就跳过设备支持。后两种情形下带设备目标的云端 run 在提交时以退出码 2 结束并提示「部署未启用设备支持」。要启用，给部署用的凭证加上 us-west-2 的 `devicefarm:ListProjects`、`GetProject` 与 `CreateProject`（见[前置要求](#前置要求)），再重新运行 `gherkai deploy`；不测设备的团队可以忽略这条警告 |
 
 提交侧遇到的症状（CLI 与后端版本不一致、variant 解析不到、后端没有默认 variant 指针、读不到后端版本戳、云端 job 判 `error`）以及更多按症状分类的处置见 [`troubleshooting.md`](./troubleshooting.md)。`gherkai deploy --help` 与 `gherkai deploy push-worker --help` 列出全部选项。

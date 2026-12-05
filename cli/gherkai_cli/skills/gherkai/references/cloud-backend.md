@@ -33,16 +33,16 @@ gherkai destroy --vpc default --prefix gherkai- --yes       # 拆栈；表 / 桶
 ## 3 使用方一条线
 
 ```bash
-gherkai doctor --backend cloud --prefix gherkai-                    # 只查云端，不列本机引擎：凭证、后端版本、资源、variant 能否解析、设备支持
+gherkai doctor --backend cloud --prefix gherkai-                    # 只查云端，不列本机的引擎与 steps：凭证、数据版本、资源、variant 能否解析、设备支持
 gherkai plan features/x.feature                                     # 本机用例预检；确定性标注只代表本机 steps
-RUN_ID=$(gherkai submit features/x.feature --backend cloud --prefix gherkai-)
-gherkai status "$RUN_ID" --backend cloud --prefix gherkai- --wait   # 退出码即判定
-gherkai explain "$RUN_ID" --backend cloud --prefix gherkai-         # 失败证据；截图是 S3 地址
+RUN_ID=$(gherkai submit features/x.feature --backend cloud --prefix gherkai-)   # 标准错误给出查进度的整条 status 命令
+gherkai status "$RUN_ID" --backend cloud --prefix gherkai- --wait   # 退出码即判定；--region、--report-dir 等照 submit 给出的那条命令带上
+gherkai explain "$RUN_ID" --backend cloud --prefix gherkai-         # 失败证据；截图是 S3 地址；--report-dir 同上
 ```
 
-`status` / `explain` 的 `--backend` / `--report-dir` / `--prefix` 与 `submit` 逐字一致，否则以退出码 2 结束、说找不到 run（`--report-dir` 在 cloud 后端下是云端的报告前缀，默认 `reports`）。`--region` / `--profile` 与本机命令同名同义。`submit` 等在提示里给出的整条 cloud 命令带着解析出的 `--region`，命令行或 `gherkai.toml` 里给过的 `--profile` 也在其中，`status` 命令另带这条命令的 `--report-dir`，照抄即可；值以连字符开头时写成 `--选项=值`（如 `--profile=-qa`）。命令里没有 `--profile` 时（取自环境变量 `AWS_PROFILE`，或都没有给），用哪份凭证取决于终端里的 AWS 环境变量与执行时读到的项目配置文件，要在环境变量与提交时相同的终端里、同一个项目目录下执行，提交时给过 `--config` 的照样带上。云端的表名与桶名都由 `--prefix` 推出，没有单独给表或桶起名的选项。云端的 `--report-dir` 不能取 `definitions`、`apps` 或它们下面的前缀（产物桶里存放提交记录与安装包的位置）：`submit` / `status` / `explain` / `settle-runs` / `doctor` 遇到这样的值在读任何云端资源之前以退出码 2 结束，换回 `reports` 或与后端一致的别的前缀即可。`explain` 读这个 run 的整份提交记录，以其中的 job 定义列出每个 job（没有判定明细的 job 也列出，状态与说明取自运行记录），所以要产物桶 `definitions/` 前缀上的 `s3:GetObject`；缺它时以退出码 2 结束、说读不到这个 run 的 job 列表，缺了交人补。
+`status` / `explain` 读的是 `--backend cloud`、`--prefix` 连同 `--region` 与所用的 profile 选定的后端，带上 `submit` 所用的值；那里有后端而没有这个 run 时以退出码 2 结束、说未找到 run；那里没有部署后端时（`--prefix`、`--region` 与部署或提交时不同、profile 取到的是另一个账号的凭证，或还没有部署），这两条与 `submit`、`list-runs`、`settle-runs` 都在读 run 之前以退出码 2 结束、说读不到这个后端记下的数据版本，不说未找到 run（处置见 `references/setup-and-diagnosis.md` 第 7 节）。`--report-dir` 在 cloud 后端下是云端的报告前缀（默认 `reports`），不影响能否查到 run：`status` 据它给出报告的位置，`status --wait` 与 `explain` 据它读判定明细。`--region` / `--profile` 与本机命令同名同义。`submit` 等在说明里给出的整条 cloud 命令带着这次解析出的 `--prefix`、`--region` 与 `--report-dir`，解析出了 profile 就带 `--profile`（不论取自 `--profile`、环境变量 `AWS_PROFILE` 还是 `gherkai.toml`；只设了 `AWS_DEFAULT_PROFILE` 算没有给），照抄即可，`submit` 给出的 `status` 命令要判定时再加 `--wait`；值以连字符开头时写成 `--选项=值`（如 `--profile=-qa`）。三处都没有给 profile 时命令里不带它；这时 `submit` 说不确定 run 有没有建成、或提交在建 run 时被中断，命令之后另有一句提醒，照提醒做：在环境变量与这次提交时相同的终端里、同一个项目目录下执行，提交时给过 `--config` 的照样带上。查询时漏了 `--report-dir`、而后端的报告前缀与这次取到的（`gherkai.toml` 里的值，没有时为 `reports`）不同时：未结束的 run 上 `status --wait` 以退出码 2 结束，说 `--report-dir` 与云端后端所用的报告前缀不一致、给出后端的值；`status` 与已结束的 run 上的 `status --wait` 照常给出状态，报告位置却指在这次取到的前缀之下；有判定明细的 job，`explain` 以退出码 2 结束、说它的判定明细读不到、可能已被删除。这几种都先补上 `submit` 所用的 `--report-dir` 再查，别据此重新运行。云端的表名与桶名都由 `--prefix` 推出，没有单独给表或桶起名的选项。云端的 `--report-dir` 不能取 `definitions`、`apps` 或它们下面的前缀（产物桶里存放提交记录与安装包的位置）：`submit` / `status` / `explain` / `settle-runs` / `doctor` 遇到这样的值在读任何云端资源之前以退出码 2 结束，换回 `reports` 或与后端一致的别的前缀即可。`explain` 读这个 run 的整份提交记录，以其中的 job 定义列出每个 job（没有判定明细的 job 也列出，状态与说明取自运行记录），所以要产物桶 `definitions/` 前缀上的 `s3:GetObject`；缺它时以退出码 2 结束、说读不到这个 run 的 job 列表，缺了交人补。
 
-没记下 run_id 时，`gherkai list-runs --backend cloud --prefix gherkai-` 列出这个后端里的 run（不读报告，不看 `--report-dir`）：只读，机器只需读权限，另要运行记录表索引上的 `dynamodb:Query` 与表上的 `dynamodb:BatchGetItem`，缺了交人补。清单为空多半是 `--prefix` / `--region` 或所用的 profile 与提交时不一致（命令里没有 `--profile` 时，终端里的 AWS 环境变量与读到的项目配置文件也要与提交时相同），提示行点名了它查的前缀、region 与表名。
+没记下 run_id 时，`gherkai list-runs --backend cloud --prefix gherkai-` 列出这个后端里的 run（不读报告，不看 `--report-dir`）：只读，机器只需读权限，另要运行记录表索引上的 `dynamodb:Query` 与表上的 `dynamodb:BatchGetItem`，缺了交人补。它列出的是 `--prefix`、`--region` 与所用的 profile 选定的那个后端里的 run：那里有后端而清单为空时，提示行点名它查的前缀、region 与表名，多半是这几项与提交时不同，带上提交所用的值再列（提交时 profile 取自环境变量或 `gherkai.toml` 的，在同样的终端与项目目录下执行，或显式给出 `--profile`）；那里没有部署后端时不出清单，以退出码 2 结束、说读不到这个后端记下的数据版本（同上）。
 
 ## 4 variant 与 `push-worker`：本机 steps 怎么进云端
 

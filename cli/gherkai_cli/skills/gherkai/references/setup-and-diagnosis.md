@@ -23,7 +23,7 @@
 
 ## 3 `gherkai doctor` 怎么读
 
-只读自检，不建会话、不调模型、不花钱。输出是一张表，每项一行（终端过窄时说明列在格内折行；要机读用 `--json`），第一列是结果：`✓` 查过且通过、`✗` 必修项没过、`-` 查过而可选能力缺失（如另一个引擎没装或不可用）、`·` 未查（原因在说明列，如前面的 region 或凭证检查已失败、没装部署 extra；不影响退出码，也不表示那一部分没有问题）。
+只读自检，不建会话、不调模型、不花钱。输出是一张表，每项一行（终端过窄时说明列在格内折行；要机读用 `--json`），第一列是结果：`✓` 查过且通过、`✗` 必修项没过、`-` 查过而可选能力缺失（如另一个引擎没装或不可用）、`·` 未查（原因在说明列，如前面的 region 或凭证检查已失败、后端的数据版本没有通过、没装部署 extra；不影响退出码，也不表示那一部分没有问题）。
 
 **一次只查一边**：给了 `--backend cloud` 或 `--prefix`、或 `gherkai.toml` 把后端设为 cloud 时查云端，否则查本机；另一边的各段不出现（不是标 `·`，是没有这些行）。`gherkai.toml` 写 `backend = "local"` 而命令行给了 `--prefix` 时查云端。`--backend local` 与 `--prefix` 同时给时以退出码 2 结束、不出检查项，说明给出两种改法。项目配置把后端设为 cloud 时，要看本机各行（引擎、模型、测试目标、step 条数）须加 `--backend local`。只用云端后端时，改过 steps、或 `plan` 报本机 worker 不可用，可以再执行一次查本机的 doctor，不是必做的一步。检查项按段分组：
 
@@ -32,10 +32,10 @@
 | `cli.*` | CLI 版本与 Python | 两边 |
 | `config.*` | 本次加载的项目配置文件；没有使用时列出查找顺序 | 两边 |
 | `engines.*` | 每个引擎能否使用（与 `list-engines` 的 `available` 同一个判断，不可用时说明列在拉起命令之后写原因）、至少一个可用（必修；都不可用时说明末尾给出查云端的 doctor 命令，只用云端后端时照它改查云端）、可用引擎的 worker 自报的模型与支持的测试目标 | 查本机 |
-| `steps.*` | steps 目录是否存在（显式给的目录不存在即必修失败，这时不启动 worker，找到了 worker 的引擎行标 `·`）、每个可用引擎加载了几条 step。某个引擎的 steps 加载失败时它不可用，原因在它的 `engines.<引擎>` 行，不单独让 doctor 失败 | 查本机（`--steps-dir` 可改目录；查云端不看 steps 目录） |
+| `steps.*` | steps 目录是否存在（显式给的目录不存在即必修失败，这时不启动 worker，找到了 worker 的引擎行与 `engines.any` 标 `·`）、每个可用引擎加载了几条 step。某个引擎的 steps 加载失败时它不可用，原因在它的 `engines.<引擎>` 行，不单独让 doctor 失败 | 查本机（`--steps-dir` 可改目录；查云端不看 steps 目录） |
 | `aws.*` | `aws.region`：region 解析得出、所用的 profile 在本机的 AWS 配置里存在（必修；说明写 region 取自哪一层，profile 不存在、AWS 配置读不懂、region 解析不出时失败）。`aws.identity`：凭证身份（必修） | `aws.region` 两边；`aws.identity` 只在查云端、且 `aws.region` 通过之后 |
-| `backend.*` | 后端版本与 CLI 比对、资源齐全、报告前缀一致、默认 variant 与逐引擎镜像能否解析（`backend.worker.<引擎>`）、本机 worker 自报的收尾宽限与云端为它设的停止宽限的对比（本机取不到的引擎不比，说明写原因）、设备支持是否已部署（`devices.project`）与项目里未结束的远程访问会话（`devices.sessions`，有残留时逐条给控制台链接与停止命令，停止前须确认没有 run 在使用它）。宽限比对与设备两行（`worker.grace`、`devices.project`、`devices.sessions`）没过时只标 `-`、不影响退出码；`aws.*` 有一行没过时这一段只有未查的 `backend.reachability` | 查云端 |
-| `provider.*` | Node、cdk、容器引擎（部署方工具链）；装了部署 extra 而加载失败时只标 `-`，不影响退出码 | 查云端、装了部署 extra 时 |
+| `backend.*` | 后端的数据版本与 CLI 比对（`backend.data_versions`）、资源齐全、报告前缀一致、默认 variant 与逐引擎镜像能否解析（`backend.worker.<引擎>`，至少一个可用的 `backend.worker.any` 必修）、本机 worker 自报的收尾宽限与云端为它设的停止宽限的对比（本机取不到的引擎不比，说明写原因）、设备支持是否已部署（`devices.project`）与项目里未结束的远程访问会话（`devices.sessions`，有残留时逐条给控制台链接与停止命令，停止前须确认没有 run 在使用它）。宽限比对与设备两行（`worker.grace`、`devices.project`、`devices.sessions`）没过时只标 `-`、不影响退出码；`aws.*` 有一行没过时这一段只有未查的 `backend.reachability`；数据版本没有通过时，其后的 `backend.resources`、`backend.worker.default`、`backend.devices.project` 标 `·` | 查云端 |
+| `provider.*` | Node、cdk、容器引擎（部署方工具链）；装了部署 extra 而加载失败时只标 `-`，不影响退出码 | 查云端（没装部署 extra 时只有一行 `·`） |
 
 退出码：全部通过为 0；有**必修项**失败为 2（非必修项失败只标出不影响退出码）。`--json` 每项给 `section` / `name` / `ok` / `required` / `skipped` / `detail`，脚本按 `required && !ok` 找阻塞项；`skipped` 为 true 的行没有检查（这时 `ok` 恒为 true），确认某一行查过且通过要看 `ok && !skipped`。`--json` 不另给这次查的是哪一边：脚本要确定查的是哪一边，就显式给出 `--backend` 或 `--prefix`。判断这次要用的引擎能不能用：查云端看默认镜像那一行 `backend.worker.<引擎>`；本机 `plan` 与 `run` 用的是本机 worker，看查本机时它的 `engines.<引擎>` 行（`--json` 下看它的 `ok`）。查本机时退出码 0 不代表两个引擎都能用：只要有一个可用，doctor 就以 0 结束，人读输出的末尾另有一句点名不可用的引擎；要区分没装与装了却不可用，读 `list-engines --json`。
 
@@ -65,7 +65,7 @@
   gherkai plan features/<x>.feature --expose-local http://127.0.0.1:3000   # 「注：」行回显你给的值；把它与打印出的 step 文本逐字对照
   ```
 
-  `plan` 不检查 feature 里有没有这个地址，地址不匹配它照样以退出码 0 结束，所以对照只能靠眼睛：大小写、端口、localhost 与 127.0.0.1 都要一致。
+  `plan` 只标注、不起隧道，也不检查 feature 里有没有这个地址：地址不匹配它照样以退出码 0 结束，所以对照只能靠眼睛：大小写、端口、localhost 与 127.0.0.1 都要一致。
 - **一个 run 只能暴露一个地址**：重复给 `--expose-local` 不报错，只有最后一个生效，前面的地址不被替换。多个本机地址先收敛到同一个入口。
 - **被测应用收到的 Host 头是隧道分配的 ngrok 域名**，不是 localhost。校验 Host 的开发服务器会在框架层拒绝：Vite 的 `server.allowedHosts`、Django 的 `ALLOWED_HOSTS`、Rails 的 host authorization 都要放行隧道域名；域名以「隧道已建立」那行给出的公网地址为准：ngrok 给每个账号分配一个固定的开发域名，后缀视账号是 `.ngrok-free.dev` 或 `.ngrok-free.app`；放行这个域名，或用与它后缀一致的通配写法（如 `.ngrok-free.dev`）。症状是请求到了应用却返回 400 或「Blocked request / host not allowed」，本机直连正常。
 
@@ -103,7 +103,10 @@
 | Midscene 侧某个 step 文件里的 step 全走了 AI、`list-deterministic` 清单里也没有它，且没有任何报错 | 扩展名用了 `.ts` / `.js`（收集阶段按扩展名过滤，静默跳过、不 import） | 改成 `.mts` / `.mjs` |
 | `plan` / `run` 以退出码 2 结束并点名某个 steps 文件 | 该文件加载失败 | 修那个文件，不是 feature |
 | 明明写了 `steps/` 却全走 AI | 目录没被读到或正则不匹配 | `list-deterministic --steps-dir …` 核对；对照 `example` 改 step 文本 |
-| `status` / `explain` 以退出码 2 结束、说「未找到 run」；或 `list-runs` 的清单为空 | 那里确实没有 run、`--status` 筛选没有匹配，或三个参数与**产生这个 run 的那条命令**（`run` 或 `submit`）不一致（云端 `list-runs` 不看 `--report-dir`） | 照那条命令逐字对齐 `--backend` / `--report-dir` / `--prefix`（云端另有 `--region` / `--profile`；那条命令没有给 `--profile` 时，终端里的 AWS 环境变量与读到的项目配置文件也要与那时相同）；`list-runs` 的提示点名了它查的落点（本机的目录，或云端的前缀、region 与表名），拿它与那条命令对照 |
+| `status` / `explain` 以退出码 2 结束、说「未找到 run」；或 `list-runs` 的清单为空 | 查询读的是 `--backend` 与 `--report-dir`（本机）或 `--prefix`（云端，连同 `--region` 与所用的 profile）选定的落点，那里（云端是那里的后端）没有这个 run：这几项与**产生这个 run 的那条命令**（`run` 或 `submit`）所用的值不同，或那里确实没有、`--status` 筛选没有匹配（云端 `list-runs` 不看 `--report-dir`）。云端那里连后端都没有时是下一行 | 带上那条命令所用的值：本机是同一个报告目录（`run --report-dir out/` 之后也得 `explain <run_id> --report-dir out/`），云端照 `submit` 给出的 `status` 命令带 `--prefix` / `--region` / `--profile`（命令里没有 `--profile` 时，在环境变量与提交时相同的终端里、同一个项目目录下执行；换成另一个取到同一账号凭证的 profile 不影响）；`list-runs` 的提示点名了它查的落点（本机的目录，或云端的前缀、region 与表名），拿它与那条命令对照 |
+| 云端的 `submit` / `status` / `list-runs` / `explain` / `settle-runs` 以退出码 2 结束、说「在区域 … 的 /<前缀>backend/data-versions 读不到这个后端记下的数据版本」 | 这个前缀、region 与所用凭证所在的账号下没有部署后端：多半是 `--prefix`、`--region` 与部署或提交时不同，或 profile 取到的是另一个账号的凭证，也可能后端还没有部署；这时不会说「未找到 run」，`list-runs` 也不出清单 | 先照 `submit` 给出的 `status` 命令（或部署方给的值）核对 `--prefix` / `--region` / `--profile`，profile 取自 `AWS_PROFILE` 或 `gherkai.toml` 时核对这次取到的是哪一个；都对仍这样，交部署方确认这个前缀与 region 下已部署后端（你不自己运行 `gherkai deploy`）。别当成版本不一致去升级或换 CLI |
+| 云端 `status --wait` 以退出码 2 结束、说「--report-dir 与云端后端所用的报告前缀不一致」 | 后端用的报告前缀不是命令里的 `--report-dir`（没有给时取 `reports` 或 `gherkai.toml` 里的值） | 照说明给出的值改 `--report-dir` 重新执行，之后的 `status` / `explain` 带同一个值；`submit` 给出的 `status` 命令里带着它 |
+| 云端 `explain` 以退出码 2 结束、说某个 job 的判定明细读不到、「可能已被删除」 | 多半是 `--report-dir` 不是后端所用的报告前缀，明细在后端的前缀之下；带对了仍这样，才是明细确实不在 | 先带上 `submit` 所用的 `--report-dir` 再执行 `explain`，别据这句说明重新运行；带对之后仍读不到，再按说明处理 |
 | 本机后端的 `run` / `submit` 以退出码 2 结束、说报告目录所在的文件系统「本机后端不支持」，或「无法判断报告目录 … 所在的文件系统」；没有建立 run | 报告目录不在受支持的本机文件系统上。你在容器里执行、项目目录是从宿主经虚拟机共享进来的（如 macOS 上的 Docker Desktop 挂载进容器的目录）时最常见；报告目录在网络文件系统或 FUSE 挂载上也是这样 | 把 `--report-dir` 换到说明里列出的本机文件系统上的目录：在容器里就用容器自己的文件系统里的目录，不放在共享进来的目录之下（报告随之只在容器里，给人汇报时写明位置）；之后的 `status` / `explain` / `list-runs` 带同一个 `--report-dir`。报告目录也不要放在文件同步服务的文件夹里（如 iCloud Drive、Dropbox）。要在多台机器之间共用运行记录时，或说明是「无法判断」、换了目录仍然判断不了时（原因在这台机器本身，如读不到挂载信息），交人决定改用云端后端 |
 | `status` / `explain` 以退出码 2 结束、说提交记录由更新或更早版本写出 | 记录格式与本机 CLI 不一致 | 更新版本写出的就升级本机 CLI；更早版本写出的就按消息换用那个版本查看，或用当前版本重新提交；同一个报告目录不要混用 1.4 与 1.5 的 CLI |
 | `list-runs` 某行状态列是「无法读取（可能由其它版本写出），用 status 查看」 | 这个 run 的运行状态记录无法解析，可能由另一个版本写出，也可能已损坏 | 照提示对这个 run_id 用 `status`；格式不一致时，按上方「提交记录由更新或更早版本写出」一行处理 |
@@ -111,7 +114,7 @@
 | `list-runs --backend cloud` 以退出码 2 结束、说 run 清单索引「还在建立」 | AWS 还在为运行状态表建立清单所用的索引 | 稍后重试；长时间仍是这样时，请部署方检查索引的建立进度 |
 | `list-runs --backend cloud` 以退出码 2 结束、说「还没有 run 清单索引」或索引「正在被删除」 | 后端还没有用当前版本部署，或索引被删 | 交部署方用当前版本的 `gherkai deploy` 重新部署（你不自己运行） |
 | `list-runs --backend cloud` 以退出码 2 结束、说重试后仍有 run 没有读回 | 读取被限流 | 稍后重试 |
-| `list-runs --backend cloud` 以退出码 2 结束、说读不到运行状态表 | 前缀、表名或 region 不对，或凭证缺索引上的 `dynamodb:Query`、表上的 `dynamodb:BatchGetItem` | 先核对 `--prefix` / `--region`；缺权限就交人补（清单见 https://github.com/zhiyanliu/gherkai/blob/HEAD/docs/user-guide/cloud-backend.md 「团队成员需要的最小云端权限」一节） |
+| `list-runs --backend cloud` 以退出码 2 结束、说读不到运行状态表 | 这个前缀下有后端（前缀或 region 写错时先出的是上面读不到数据版本那一句），而读运行状态表出错，多为凭证缺索引上的 `dynamodb:Query`、表上的 `dynamodb:BatchGetItem` | 先核对 `--prefix` / `--region`；缺权限就交人补（清单见 https://github.com/zhiyanliu/gherkai/blob/HEAD/docs/user-guide/cloud-backend.md 「团队成员需要的最小云端权限」一节） |
 | `--expose-local` 以退出码 2 结束，说隧道组件没有安装、没有令牌或隧道没有建成 | 没装带 tunnel 组件的 gherkai、或没设 `NGROK_AUTHTOKEN`、或填的是 API key、或本机没外网 | 第 5 节 |
 | 以退出码 2 结束、说 `--expose-local` 的取值「不是 origin」 | 取值带了路径、查询串、片段或用户信息，或不以 `http://` / `https://` 开头 | 只写到端口为止（如 `http://localhost:3000`），路径留在 step 文本里（第 5 节） |
 | 隧道已建立，每条 scenario 第一步导航就失败，应用日志里没有请求 | 选项值与 feature 书写的地址不一致（localhost 对 `127.0.0.1`、端口、大小写），地址没被替换 | 第 5 节：`plan --expose-local` 回显与 step 文本逐字对照，改成一致 |
@@ -121,4 +124,4 @@
 | cloud 命令以退出码 2 结束、说 CLI 新于后端 | 版本不一致 | 第 6 节 |
 | cloud 提交以退出码 2 结束、说 variant 没推过 | 某引擎缺该 `--worker-variant` | `gherkai deploy list-workers` 看有哪些；推它或换名（`references/cloud-backend.md`） |
 | Nova Act 引擎下非英文页面断言判否 | 引擎语言面 | `references/engines.md` 第 1 节 |
-| `plan` 打「标注降级」 | 某引擎 worker 不可用（没装、起不来或没有及时回应），只影响标注；版本不一致不会降级，`plan` 以退出码 2 结束（见上） | 不阻塞 plan；要标注就把那个 worker 装上 |
+| `plan` 打「标注降级」 | 某引擎 worker 取不到结果（没装、起不来、没有及时回应，或输出读不成：不是 UTF-8 编码的文本、不是合法的 JSON、有超出可读范围的数字），只影响标注；版本不一致不会降级，`plan` 以退出码 2 结束（见上） | 不阻塞 plan；要标注就把那个 worker 装上 |

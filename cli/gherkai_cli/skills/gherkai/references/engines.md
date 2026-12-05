@@ -68,7 +68,7 @@ deterministic(
 
 - webdriver 句柄（设备目标）的 ctx 有七个字段：`driver`（WebdriverIO 客户端，step 结束后不可再用）、`device`（platform / osVersion / scale）、`uiKind`、`appId` 与 `app`（只在应用目标上有值，`app.restart()` 重启被测应用）、`log`、`withWebContext(fn)`（切进被测对象的网页上下文执行、结束后切回）；step 结束时会话须处在原生上下文。Nova Act 没有设备路径，Python 侧的 webdriver 条目只进清单、不被调用。
 - 签名为 `(ctx, 具名组…)`：Nova 是 `handler(ctx, **groups)`，Midscene 是 `(ctx, groups) => …`；`ctx.page` 都是 Playwright 的 Page，具名组 Python 写 `(?P<name>…)`、JS 写 `(?<name>…)`。**Nova 的 handler 必须是同步函数**（不能 `async def`——写成 async 的那一步直接记 error，不会静默通过）；Midscene 的可以是 async 箭头函数（上面示例就是）。要写异步判定，只能落在 Midscene 侧。
-- `description` / `example` **必填**：它们就是 `gherkai list-deterministic` 的「示例」「说明」两列与 `gherkai plan` 命中标注里的那句说明，缺了启动即报错、点名 pattern。
+- `description` / `example` **必填**：它们就是 `gherkai list-deterministic` 的「示例」「说明」两列与 `gherkai plan` 命中标注里的那句说明，缺了（没写或空串）启动即报错、点名文件（报错的读法见第 5 节）。pattern、`description`、`example` 三者都写成字符串：pattern 是字符串形式的正则表达式，不传编译好的正则（Python 的 `re.compile(...)`、TypeScript 的 `/…/`），不是字符串时同样在加载时报错。
 - 判定映射：Nova 抛 `AssertionError`、Midscene 抛 `DeterministicAssertion`（或 node:assert 的 AssertionError）时该步判 **failed**；抛其它异常时判 **error**。
 - 遍历：目录排序递归。两引擎都跳过**以 `_` 开头的文件或目录**（`_selectors.py` / `_pages/` 都算，整棵目录都不加载）——不注册 step 的辅助模块（页面对象、选择器常量、共享 helper）放那里，step 文件相对 import 它照样可用。Nova 只认 `*.py`、另跳过 `test_*.py`；Midscene 只认 `.mts` / `.mjs`（恒为 ESM，与项目 package.json 无关；`.ts` / `.js` 在收集阶段就被跳过——不 import、不报错、清单里没有）、另跳过 `*.test.*`。
 - 可选 `keywords` 声明这条 step 接受的关键字（Nova `keywords=("Then",)`、Midscene `keywords: ["Then"]`，缺省三个都接受）；命中了模式而关键字不符的步记 error、不转 AI。断言类 step 声明只接受 `Then`。
@@ -84,7 +84,8 @@ deterministic(
 
 | 情况 | 表现 | 怎么办 |
 |---|---|---|
-| 注册时缺 `description` / `example` | 启动即报错退出，点名那条 pattern | 补齐元数据 |
+| 注册时缺 `description` / `example` | 启动即报错退出：给了空串（Midscene 上也包括第三个参数里没写）时点名文件与那条 pattern、说「注册缺 description/example」；Nova 上漏写 `description=` / `example=` 时是 Python 的 `TypeError: deterministic() missing 1 required keyword-only argument: 'description'`，只点名文件 | 补齐元数据 |
+| 注册时 pattern、`description` 或 `example` 不是字符串 | 启动即报错退出，点名文件与那条 pattern，说「… 的 pattern 不是字符串：模式要写成字符串形式的正则表达式，不传正则对象」或「… 的 description 不是字符串：description 与 example 都要写成字符串」（`example` 同理） | pattern 改成字符串形式的正则（Python 写 `r'…'`，TypeScript 写 `'…'`），`description` / `example` 写成字符串 |
 | `steps/` 下某个文件 import 失败（语法错、缺依赖） | `plan` / `run` / `submit` 在起第一个 job 前整个 run 以退出码 2 结束，点名文件与异常，**不跳过** | 先修那个文件，不是怀疑 feature |
 | Midscene 某个 step 文件一条都没注册 | 非 0 退出并点名 | 多半 import 到了第二份 `@gherkai/worker-midscene`，检查项目里有没有另一份 |
 | `--steps-dir`（或 `GHERKAI_STEPS_DIR`、配置文件的 `steps-dir`）指的目录不存在 | 直接以退出码 2 结束：明确指了一个地方而那里没东西 | 改路径；缺省 `./steps` 不存在不算错 |

@@ -5,10 +5,12 @@
 ## 先运行 gherkai doctor
 
 ```bash
-gherkai doctor                    # 只查本机
-gherkai doctor --backend cloud --prefix gherkai- --report-dir reports/   # 连带查凭证与云端后端
-gherkai doctor --json             # 机读 {ok, checks[]}
+gherkai doctor --backend local                                           # 只查本机：引擎 worker、steps 目录与 region
+gherkai doctor --backend cloud --prefix gherkai- --report-dir reports/   # 只查云端：region、凭证、云端后端与部署工具链
+gherkai doctor --backend local --json                                    # 机读 {ok, checks[]}；查云端同样加 --json
 ```
+
+查哪一边由参数定：给了 `--backend cloud`（命令行，或配置文件 `[common]` 的 `backend`）或 `--prefix` 即查云端，否则查本机。查本机只列 `cli`、`config`、`engines`、`steps` 各项与 `aws.region`；查云端只列 `cli`、`config`、`aws`、`backend` 与 `provider` 各项，不列本机的引擎与 steps。命令行上同时给了 `--backend local` 与 `--prefix` 时以退出码 2 结束、不出检查项。
 
 自检只做读操作：不建浏览器会话、不调模型，不产生模型费用。输出是一张表，每个检查项一行，「结果」列有四种标记：
 
@@ -17,7 +19,7 @@ gherkai doctor --json             # 机读 {ok, checks[]}
 | `✓` | 查过且通过 |
 | `✗` | **必修项**没通过 |
 | `-` | 查过、可选项没通过，不影响退出码（例如另一个引擎没装或不可用、部署工具链不全、项目里还有未结束的远程访问会话） |
-| `·` | 未查：这一行这次没有检查，说明列写着原因（例如没给云端参数、前面的凭证检查已失败、没装部署 extra）。不影响退出码，也不表示那一部分没有问题 |
+| `·` | 未查：这一行这次没有检查，说明列写着原因（例如查云端时前面的凭证检查已失败、后端的数据版本检查没有通过、没装部署 extra）。不影响退出码，也不表示那一部分没有问题 |
 
 有未查的行时，表格下方的结论行会点明 `·` 的含义。退出码规则与 `--json` 每项的字段见[开始使用](./getting-started.md)的「用 doctor 自检」。下表说明每一行在查什么、判 `✗` 时怎么办。
 
@@ -25,30 +27,30 @@ gherkai doctor --json             # 机读 {ok, checks[]}
 
 | 行 | 何时出现 | 内容与判据 |
 |---|---|---|
-| `cli.version` | 总是 | CLI 版本与 Python 版本。展示项 |
-| `config.file` | 总是 | 本次加载的项目配置文件路径；没有加载时注明按 `--config`、环境变量 `GHERKAI_CONFIG`、当前目录的 `gherkai.toml` 依次查找。展示项 |
-| `engines.novaact`、`engines.midscene` | 总是 | 该引擎在本机能否使用：找到 worker 之后，带着解析到的 steps 目录启动它一次、读取它报告的能力，worker 正常回答且与这个版本的 gherkai 兼容才算可用，与 `run`、`submit --backend local` 在执行之前做的检查相同。说明列先写 worker 的拉起命令与来源；不可用时接着写原因，例如 worker 以非零退出码结束时的退出码与它的报错（`steps/` 里有文件加载失败也是这种情形）、两边的 worker 协议版本；找不到 worker 时这一行是该引擎的安装指引。都是可选项，不可用只标 `-`：用到这个引擎的 `run` 与 `submit --backend local` 在执行之前以同一个原因、退出码 2 结束（`submit --backend cloud` 不用本机 worker，不受影响）。`steps.dir` 判 `✗` 时不启动 worker，找到了 worker 的引擎这一行标 `·` |
-| `engines.any` | 总是 | 至少一个引擎可用（本机运行的前提），由两个引擎行推出：有一个可用即通过，两个都不可用时失败；`steps.dir` 判 `✗` 而有引擎行标 `·` 时这一行也标 `·`。必修；`--backend cloud` 下降为可选，因为云端 worker 在容器里运行。这一行通过时仍可能有一个引擎不可用：自检以退出码 0 结束时，表格下方另有一句点名找到了 worker 却不可用的引擎，以及 `GHERKAI_WORKER_<引擎>_CMD` 给出的拉起命令无法解析的引擎（没装的引擎不点名） |
-| `engines.model.<引擎>` | 该引擎可用时 | 这台机器起 job 时**实际会用**的模型 id，由 worker 自报。展示项 |
-| `engines.targets.<引擎>` | 该引擎可用时 | 该引擎 worker 支持的测试目标（桌面网页、Android 网页这类名称），带会话上限的目标附分钟数；由 worker 自报，不支持设备不算失败。展示项；两引擎的能力矩阵见 [`engines.md`](./engines.md) |
-| `steps.dir` | 总是 | 解析到的确定性 step 目录。没有 `steps/` 目录是多数项目的常态；`--steps-dir`、`GHERKAI_STEPS_DIR` 或配置文件的 `steps-dir` 指的路径不是目录时是必修失败 |
-| `steps.load.<引擎>` | 该引擎可用时 | 该引擎加载到多少条确定性 step（含内建的；没有 steps 目录时只有内建的）。展示项。`steps/` 里有文件加载失败时这个引擎不可用，这一行不出现，原因写在它的 `engines.<引擎>` 行 |
-| `aws.region` | 云端（region 只剩 profile 配置这一处可取时——`--profile` / `AWS_PROFILE` / 配置文件 `[common]` 的 `profile` 指的 profile 读不出来，这一行不出现，失败报在 `aws.identity` 那行） | 落实到的 region。五处都没有 region 时必修失败 |
-| `aws.identity` | 总是（云端而 `aws.region` 判 `✗` 时不出现） | 调用者身份。凭证不可用或 profile 名不存在时必修失败；未给云端参数时这一行标 `·`，说明为「未查（给 --backend cloud 或 --prefix 才查云端）」 |
-| `backend.reachability` | 未给云端参数时，或给了云端参数而 `aws.region`、`aws.identity` 先失败时（两者都通过就没有这一行，下面几行即实际探测结果） | 这一行只交代云端为什么没查，总是标 `·`：三种情形的说明依次为「未查（同上）」/「未查：region 未能解析」/「未查：AWS 身份检查未通过」。后两种情形下真正的失败在它上面那一行（标 `✗`），`backend.*` 其余各行都不出现 |
-| `backend.version` | 云端 | 后端版本戳与 CLI 版本比对。本机 CLI 新于后端时必修失败（提交也会被拒）；读版本戳本身失败（凭证、权限、网络）时同样必修失败。后端没有版本戳只提示、不拦，按提示请部署方运行一次 `gherkai deploy` 写入版本戳。两侧任一不是正式发行版本（含本机从源码直接运行、取不到自身版本）时跳过比对，只提示、标 `✓` |
-| `backend.resources` | 云端 | 两张表、cluster、两个引擎的 task 定义、三个 Lambda 是否都在，报告前缀与 `--report-dir` 是否一致；不检查产物桶（桶名与表名由同一个前缀推出）。必修 |
-| `backend.worker.default` | 云端 | 部署级默认 worker 镜像 variant 指针。缺失或读不到时必修失败，下面三行 `backend.worker.*` 都不出现；设备支持的两行照常检查 |
-| `backend.worker.<引擎>` | 云端，且 `backend.worker.default` 通过后 | 该引擎在默认 variant 下解析到的 task 定义 revision。单引擎解析不到只标 `-` |
-| `backend.worker.any` | 云端，且 `backend.worker.default` 通过后 | 至少一个引擎解析到 worker 镜像。两个都解析不到时必修失败 |
-| `backend.worker.grace` | 云端，且 `backend.worker.default` 通过后 | 本机 worker 自报的收尾宽限与云端为它设的停止宽限比对，只比解析到镜像、且本机装了 worker 的引擎：一个引擎都没解析到镜像，或解析到的引擎本机都没装对应 worker 时，整行标 `·`（未查）；只比了一部分时按比了的引擎给结果，本机没装 worker 的引擎被跳过并在行内说明。差距只标 `-`、不影响退出码；行内给出两种情形的处置：云端宽限还没到平台上限时，可以请部署方用 `gherkai deploy --stop-timeout` 调高；已到上限时，这条差距来自平台限制，不必处理（按默认值部署的后端上停止宽限已是平台上限，Nova Act 这一项通常就是这种情形） |
-| `backend.devices.project` | 云端 | 这套后端是否启用了设备支持，即部署时建立的 Device Farm 项目 ARN 是否记在 SSM 里。没有时标 `-` 并提示「部署未启用设备支持」：不测设备的团队可以忽略；要测设备时，请部署方用有 Device Farm 权限的凭证重新运行 `gherkai deploy`。读这个参数本身失败时同样只标 `-`，行内给出原因。不影响退出码 |
-| `backend.devices.sessions` | 云端，且 `backend.devices.project` 读到项目后 | 项目里还没结束的远程访问会话（含排队中的），每条带控制台链接与停止命令 `aws devicefarm stop-remote-access-session --region us-west-2 --arn <会话 ARN>`；doctor 的 profile 来自 `--profile` 或配置文件 `[common]` 的 `profile` 时，命令末尾还带同一个 `--profile <名称>`（名称以连字符开头时写成 `--profile=<名称>`）；来自环境变量 `AWS_PROFILE` 时不带（命令里不带取自环境的 profile 名），在同一个终端里执行这条命令，`aws` 读到的是同一个 `AWS_PROFILE`，但这个终端里另设了访问密钥的环境变量（`AWS_ACCESS_KEY_ID` 等）时，`aws` 用的是那份密钥而不是这个 profile，这时在命令末尾自己加上 `--profile <名称>`。没有时标 `✓`；有时标 `-`：正在执行的 run 也有会话，停止前先确认没有 run 在使用它，没有 run 使用的会话会继续计费并占用设备，最长到 Device Farm 的 150 分钟上限。列举需要 us-west-2 上对这个项目的 `devicefarm:ListRemoteAccessSessions` 权限，缺这项权限时这一行说明缺什么，遇到限流、网络等其他错误时同样只标 `-`、行内给出原因与下一步；停止需要 `devicefarm:StopRemoteAccessSession`，只提交 run 的成员的最小权限里没有这一项，请有该权限的人停止。表格在窄终端里会把长链接与命令折成多行，`doctor --json` 的 `detail` 里是完整的一行。不影响退出码 |
-| `provider.deploy-aws` | 未装部署 extra、装了多个部署 provider、或装了却加载失败时 | 前两种标 `·`（部署工具链没有检查；部署 extra 只有部署方需要）；**装了却加载失败**是必修失败 |
-| `provider.node`、`provider.cdk`、`provider.container-engine` | 部署 provider 可自检时 | Node ≥ 22、`cdk` 或 `npx`、容器引擎能否连上。三项都不是必修项：通过标 `✓`，缺失或连不上只标 `-`，不影响退出码；它们只影响 `gherkai deploy` 与 `gherkai deploy push-worker`，不影响提交与本机运行 |
-| `provider.aws` | 部署 provider 的自检本身出错时，或装上的部署 provider 不提供自检时（这时都不出现上一行的三项） | 自检出错时行内给出错误原因、只标 `-`；不提供自检时标 `·`。都不影响退出码 |
+| `cli.version` | 两边都列 | CLI 版本与 Python 版本。展示项 |
+| `config.file` | 两边都列 | 本次加载的项目配置文件路径；没有加载时注明按 `--config`、环境变量 `GHERKAI_CONFIG`、当前目录的 `gherkai.toml` 依次查找。展示项 |
+| `engines.novaact`、`engines.midscene` | 查本机 | 该引擎在本机能否使用：找到 worker 之后，带着解析到的 steps 目录启动它一次、读取它报告的能力，worker 正常回答且与这个版本的 gherkai 兼容才算可用，与 `run`、`submit --backend local` 在执行之前做的检查相同。说明列先写 worker 的拉起命令与来源；不可用时接着写原因，例如 worker 以非零退出码结束时的退出码与它的报错（`steps/` 里有文件加载失败也是这种情形）、两边的 worker 协议版本；找不到 worker 时这一行是该引擎的安装指引。都是可选项，不可用只标 `-`：用到这个引擎的 `run` 与 `submit --backend local` 在执行之前以同一个原因、退出码 2 结束（`submit --backend cloud` 不用本机 worker，不受影响）。`steps.dir` 判 `✗` 时不启动 worker，找到了 worker 的引擎这一行标 `·` |
+| `engines.any` | 查本机 | 至少一个引擎可用（本机运行的前提），由两个引擎行推出：有一个可用即通过，两个都不可用时失败；`steps.dir` 判 `✗` 而有引擎行标 `·` 时这一行也标 `·`。必修。失败时说明末尾给出查云端的命令 `gherkai doctor --backend cloud --prefix <前缀>`，带着这次解析出的 `--region` 与 `--profile`：只用云端后端、本机没有装 worker 时，把 `<前缀>` 换成部署时的前缀，照它查云端。这一行通过时仍可能有一个引擎不可用：自检以退出码 0 结束时，表格下方另有一句点名找到了 worker 却不可用的引擎，以及 `GHERKAI_WORKER_<引擎>_CMD` 给出的拉起命令无法解析的引擎（没装的引擎不点名） |
+| `engines.model.<引擎>` | 查本机，该引擎可用时 | 这台机器起 job 时**实际会用**的模型 id，由 worker 自报。展示项 |
+| `engines.targets.<引擎>` | 查本机，该引擎可用时 | 该引擎 worker 支持的测试目标（桌面网页、Android 网页这类名称），带会话上限的目标附分钟数；由 worker 自报，不支持设备不算失败。展示项；两引擎的能力矩阵见 [`engines.md`](./engines.md) |
+| `steps.dir` | 查本机 | 解析到的确定性 step 目录。没有 `steps/` 目录是多数项目的常态；`--steps-dir`、`GHERKAI_STEPS_DIR` 或配置文件的 `steps-dir` 指的路径不是目录时是必修失败 |
+| `steps.load.<引擎>` | 查本机，该引擎可用时 | 该引擎加载到多少条确定性 step（含内建的；没有 steps 目录时只有内建的）。展示项。`steps/` 里有文件加载失败时这个引擎不可用，这一行不出现，原因写在它的 `engines.<引擎>` 行 |
+| `aws.region` | 两边都列（查本机时排在最后，查云端时排在 `aws.identity` 之前） | region 与 profile 在本机的解析：先在本机的 AWS 配置文件与凭证文件里核对所用的 profile 存在，再按 `--region`、`AWS_REGION`、`AWS_DEFAULT_REGION`、配置文件 `[common]` 的 `region`、profile 配置里的 region 依次解析 region；只读这两份文件，不取凭证、不发 AWS 请求。通过时说明写解析出的 region 与它取自哪一处。必修：profile 名不存在（取自 `--profile`、`AWS_PROFILE` 或配置文件 `[common]` 的 `profile`；三处都没有给而设了 `AWS_DEFAULT_PROFILE`、或把 `AWS_PROFILE` 设成空值时，核对的是 AWS SDK 由此取到的 profile）、AWS 配置文件无法解析、五处都没有 region，都是这一行失败，说明写出原因或怎样给。机器上没有装 AWS 的依赖时只按前四处判 region，说明注明没有核对 profile |
+| `aws.identity` | 查云端，且 `aws.region` 通过之后 | 调用者身份，向 AWS 查询一次。取不到凭证或查询失败时必修失败，说明写出原错误与凭证取自哪里 |
+| `backend.reachability` | 查云端，且 `aws.region` 或 `aws.identity` 没有通过时 | 这一行只交代云端后端为什么没查，总是标 `·`：说明为「未查：region 检查未通过」或「未查：AWS 身份检查未通过」。真正的失败在它上面那一行（标 `✗`），`backend.*` 其余各行都不出现 |
+| `backend.data_versions` | 查云端，且 `aws.identity` 通过之后 | 本机与这个后端的数据版本比对：run 记录格式版本、worker 协议版本、云端后端接口版本三项都相同才通过。说明列出三项在后端与本机的值，括号里是两边的发行版本（只作参考，不参与判断）；`--json` 里另有 `data_versions` 字段给出两边的三个值。必修：有一项不同、这个前缀、region 与凭证所在账号下读不到后端记下的数据版本（处置见下「云端后端」一节）、记下的内容读不懂、读取本身失败（凭证、权限、网络），都是这一行失败，说明点出是哪一种。没有通过时其后的 `backend.resources`、`backend.worker.default`、`backend.devices.project` 三行标 `·`（未查），它们之下的各行不出现 |
+| `backend.resources` | 查云端，且 `aws.identity` 通过之后（`backend.data_versions` 没有通过时标 `·`） | 两张表、cluster、两个引擎的 task 定义、三个 Lambda 是否都在，报告前缀与 `--report-dir` 是否一致；不检查产物桶（桶名与表名由同一个前缀推出）。必修 |
+| `backend.worker.default` | 查云端，且 `aws.identity` 通过之后（`backend.data_versions` 没有通过时标 `·`） | 部署级默认 worker 镜像 variant 指针。缺失、读不到或读到的值不能用作 variant 名时必修失败，下面三类 `backend.worker.*` 行都不出现；设备支持的两行照常检查 |
+| `backend.worker.<引擎>` | 查云端，且 `backend.worker.default` 通过后 | 该引擎在默认 variant 下解析到的 task 定义 revision，连同镜像的 worker 协议版本。解析不到、镜像的 worker 协议版本与后端不同、或镜像记下的能力不合这个版本的 gherkai 时，这个引擎不可用，只标 `-` |
+| `backend.worker.any` | 查云端，且 `backend.worker.default` 通过后 | 至少一个引擎的默认 variant 镜像可用。两个都不可用时必修失败 |
+| `backend.worker.grace` | 查云端，且 `backend.worker.default` 通过后 | 本机 worker 自报的最短收尾宽限与云端为它设的停止宽限比对，只比解析到镜像的引擎。本机取不到某个引擎的最短收尾宽限时（本机没有找到它的 worker、它的拉起命令无法解析、worker 不可用或 worker 协议版本不同），这个引擎不比，行内写出原因；只提交、不在本机执行时不需要本机 worker。一个引擎都没解析到镜像，或解析到的引擎本机都取不到最短收尾宽限时，整行标 `·`（未查）；只比了一部分时按比了的引擎给结果。差距只标 `-`、不影响退出码；行内给出两种情形的处置：云端宽限还没到平台上限时，可以请部署方用 `gherkai deploy --stop-timeout` 调高；已到上限时，这条差距来自平台限制，不必处理（按默认值部署的后端上停止宽限已是平台上限，Nova Act 这一项通常就是这种情形） |
+| `backend.devices.project` | 查云端，且 `aws.identity` 通过之后（`backend.data_versions` 没有通过时标 `·`） | 这套后端是否启用了设备支持，即部署时建立的 Device Farm 项目 ARN 是否记在 SSM 里。没有时标 `-` 并提示「部署未启用设备支持」：不测设备的团队可以忽略；要测设备时，请部署方用有 Device Farm 权限的凭证重新运行 `gherkai deploy`。读这个参数本身失败、或读到的值不是合法的项目 ARN 时同样只标 `-`，行内给出原因。不影响退出码 |
+| `backend.devices.sessions` | 查云端，且 `backend.devices.project` 读到项目后 | 项目里还没结束的远程访问会话（含排队中的），每条带控制台链接与停止命令 `aws devicefarm stop-remote-access-session --region us-west-2 --arn <会话 ARN>`；doctor 解析出了 profile 时（取自 `--profile`、环境变量 `AWS_PROFILE` 或配置文件 `[common]` 的 `profile`），命令末尾带同一个 `--profile <名称>`（名称以连字符开头时写成 `--profile=<名称>`），三处都没有给时不带。没有时标 `✓`；有时标 `-`：正在执行的 run 也有会话，停止前先确认没有 run 在使用它，没有 run 使用的会话会继续计费并占用设备，最长到 Device Farm 的 150 分钟上限。列举需要 us-west-2 上对这个项目的 `devicefarm:ListRemoteAccessSessions` 权限，缺这项权限时这一行说明缺什么，遇到限流、网络等其他错误时同样只标 `-`、行内给出原因与下一步；停止需要 `devicefarm:StopRemoteAccessSession`，只提交 run 的成员的最小权限里没有这一项，请有该权限的人停止。表格在窄终端里会把长链接与命令折成多行，`doctor --json` 的 `detail` 里是完整的一行。不影响退出码 |
+| `provider.deploy-aws` | 查云端，且未装部署 extra、装了多个部署 provider、或装了却加载失败时 | 前两种标 `·`（部署工具链没有检查；部署 extra 只有部署方需要）；装了却加载失败标 `-`，行内给出原因，不影响退出码：提交与查询不用部署工具链，要部署时先修好它 |
+| `provider.node`、`provider.cdk`、`provider.container-engine` | 查云端，部署 provider 可自检时 | Node ≥ 22、`cdk` 或 `npx`、容器引擎能否连上。三项都不是必修项：通过标 `✓`，缺失或连不上只标 `-`，不影响退出码；它们只影响 `gherkai deploy` 与 `gherkai deploy push-worker`，不影响提交与本机运行 |
+| `provider.aws` | 查云端，部署 provider 的自检本身出错时，或装上的部署 provider 不提供自检时（这时都不出现上一行的三项） | 自检出错时行内给出错误原因、只标 `-`；不提供自检时标 `·`。都不影响退出码 |
 
-给 `--backend cloud` 或 `--prefix` 才会查 `aws.*` 与 `backend.*` 两段；`--prefix` 与 `--report-dir` 都要与提交时用的值一致，否则查的是另一套资源。云端两段中途早退不影响 `provider.*` 段，它照常查。自检不查隧道前置。
+云端各行中途早退不影响 `provider.*` 段，它照常查。查云端时 `--prefix`、`--region` 与 `--report-dir` 给部署这套后端、提交 run 时用的值，`--profile` 给能取到这个账号凭证的 profile。查云端时不解析 steps 目录：`--steps-dir`、`GHERKAI_STEPS_DIR` 或配置文件的 `steps-dir` 指向不存在的目录也不报错。查本机时给的 `--region` 与 `--profile` 用于 `aws.region` 一行。自检不查隧道前置。
 
 ## 安装与版本
 
@@ -60,7 +62,7 @@ gherkai doctor --json             # 机读 {ok, checks[]}
 | `plan` 以退出码 2 结束，worker 的报错是「收到的确定性 step 查询不是这个 worker 认的格式：命令行工具与 worker 的版本不一致」 | 同上：查询确定性 step 时暴露的版本不一致（1.4 的命令行工具把它冠以「使用方 steps 加载失败」） | 同上 |
 | `要问的是引擎 X 的 worker，回答的却自称 Y` | `GHERKAI_WORKER_*_CMD` 指到了另一个引擎的 worker | 改正该环境变量，或取消设置改用已安装的 worker |
 | Midscene worker 无法启动，且 `node --version` 低于 22 | `@gherkai/worker-midscene` 要求 Node ≥ 22 | 把 Node 升到 22 或更高，再重装该包 |
-| `plan` 输出以「（标注降级）」开头的提示 | 某个引擎的 worker 不可用（没装、起不来或没有及时回应），只影响命中标注；worker 与命令行工具版本不一致不在此列，`plan` 以退出码 2 结束（见上） | 不阻塞 `plan`；需要标注时把那个 worker 装上 |
+| `plan` 输出以「（标注降级）」开头的提示 | 某个引擎的 worker 取不到结果（没装、起不来、没有及时回应，或输出读不成：不是 UTF-8 编码的文本、不是合法的 JSON、有超出可读范围的数字），只影响命中标注；worker 与命令行工具版本不一致不在此列，`plan` 以退出码 2 结束（见上） | 不阻塞 `plan`；需要标注时把那个 worker 装上 |
 
 只提交云端 run 的人不必装任何 worker：`submit --backend cloud` 不查本机 worker。
 
@@ -69,7 +71,8 @@ gherkai doctor --json             # 机读 {ok, checks[]}
 | 症状 | 原因 | 处置 |
 |---|---|---|
 | `没解析出 region`（自检的 `aws.region` 行），或 worker 启动即报 `AWS_REGION 未设` | `--region`、`AWS_REGION`、`AWS_DEFAULT_REGION`、配置文件 `[common]` 的 `region`、`--profile` / `AWS_PROFILE`（或配置文件的 `profile`）指的 profile 配置，五处都没有 region | 任选一处设上。缺失时不会替你选一个 region |
-| `凭证/region 不可用（--region / AWS_REGION / AWS_DEFAULT_REGION / 配置文件 [common] region、--profile / AWS_PROFILE / 配置文件 [common] profile）` | 本机凭证链取不到可用凭证，或 `--profile` / `AWS_PROFILE` / 配置文件 `[common]` 的 `profile` 给的 profile 名不存在 | 配好 AWS 凭证（profile、环境变量、实例角色皆可），或改正 profile 名。两个引擎都用 IAM 鉴权，不需要 API key |
+| `本机的 AWS 配置文件与凭证文件里都没有 profile …（取自 …）：请改正这个名字，或在 AWS 配置里加上这个 profile`（自检的 `aws.region` 行，查本机与查云端都会出现）；三处都没有给 profile 时是 `本机的 AWS 配置文件与凭证文件里都没有 AWS SDK 缺省所用的 profile（取自环境变量 AWS_DEFAULT_PROFILE 或 AWS_PROFILE，设为空值的也算）…` | `--profile`、`AWS_PROFILE` 或配置文件 `[common]` 的 `profile` 给的 profile 名，在本机的 AWS 配置文件（默认 `~/.aws/config`）与凭证文件（默认 `~/.aws/credentials`）里都没有；后一种是环境变量 `AWS_DEFAULT_PROFILE` 或设为空值的 `AWS_PROFILE` 让 AWS SDK 取到的 profile 不存在 | 改正这个名字，或在 AWS 配置里加上这个 profile；后一种改正或取消设了的那个环境变量，或用 `--profile` 指定一个存在的 profile |
+| `AWS 凭证不可用：…（凭证取自 --profile、环境变量 AWS_PROFILE 或配置文件 [common] profile 指定的 profile，都没有给时取 AWS SDK 缺省的凭证来源）…`（自检的 `aws.identity` 行，只在查云端时出现） | 从说明点名的来源取不到可用的凭证，或凭证已过期 | 在这一来源配好 AWS 凭证（profile、环境变量、实例角色皆可），已过期的先刷新。两个引擎都用 IAM 鉴权，不需要 API key |
 | 以退出码 2 结束，`AWS 身份不可用：--profile / AWS_PROFILE / 配置文件 [common] profile 指定的 profile 读不出来，或凭证链不可用：…` | `--profile`、`AWS_PROFILE` 或配置文件 `[common]` 的 `profile` 给的 profile 名不存在（拼错，或指向已删除的 profile），而 region 没有从 `--region`、`AWS_REGION`、`AWS_DEFAULT_REGION` 或配置文件 `[common]` 的 `region` 给出、只能从这个 profile 的配置里读；也可能是 AWS 的配置文件（默认 `~/.aws/config`）本身无法解析 | 改成本机已配置的 profile 名，或去掉它改用默认凭证链；AWS 配置文件无法解析时按报错里的路径修正。提示末尾附有 AWS SDK 的原始报错，写明是哪个 profile 读不出来，或哪个文件无法解析 |
 | 本机运行也报凭证错 | 浏览器与模型都在云端，本机 `run` / `submit` 同样要凭证 | 配好凭证。不需要 AWS 凭证的命令只有几条，清单见[开始使用](./getting-started.md#aws-前置) |
 
@@ -77,7 +80,7 @@ gherkai doctor --json             # 机读 {ok, checks[]}
 
 | 症状 | 原因 | 处置 |
 |---|---|---|
-| worker 日志或 `explain` 里出现 AWS 的权限被拒、模型不可用一类报错 | 该 region 未开通所用模型，或凭证缺 Bedrock、AgentCore Browser、Nova Act 的权限；本机后端的设备 run 还要 Device Farm 与应用桶的权限 | 在该 region 开通模型或补权限，本机后端所需的动作与资源见[运行测试与查看结果](./running-and-results.md#本机后端的凭证需要什么权限)。`gherkai doctor` 的 `engines.model.<引擎>` 行显示这台机器实际会用哪个模型 |
+| worker 日志或 `explain` 里出现 AWS 的权限被拒、模型不可用一类报错 | 该 region 未开通所用模型，或凭证缺 Bedrock、AgentCore Browser、Nova Act 的权限；本机后端的设备 run 还要 Device Farm 与应用桶的权限 | 在该 region 开通模型或补权限，本机后端所需的动作与资源见[运行测试与查看结果](./running-and-results.md#本机后端的凭证需要什么权限)。`gherkai doctor --backend local` 的 `engines.model.<引擎>` 行显示这台机器实际会用哪个模型 |
 | Midscene worker 启动即退，`模型 … 不在已知家族里——无法确定该按哪种模型去驱动浏览器` | `MIDSCENE_MODEL_ID` 换成了识别不出家族的模型 | 设 `MIDSCENE_MODEL_FAMILY` 指明家族（取值见 https://midscenejs.com/model-api-setup ），或把 `MIDSCENE_MODEL_ID` 换回受支持的模型；默认值是 `us.openai.gpt-5.6-terra` |
 | Nova Act 侧报模型不存在或不可用 | `NOVA_MODEL_ID` 覆盖成了该 region 没有的模型 | 取消该环境变量，回到默认的 `nova-act-v1.0` |
 
@@ -101,7 +104,7 @@ gherkai doctor --json             # 机读 {ok, checks[]}
 | `network_error` | 网络瞬时故障（建连失败，或中途断网）。原样重新运行通常就能过 |
 | `engine_error` | worker 无法启动、运行中途崩溃，或干净退出却没交完结果。先看 worker 日志，再用 `gherkai explain <run_id>` 看已有的证据 |
 | `guardrail` | Nova Act 的安全护栏拦下了这一步的操作。改写这一步的措辞，或把这条 scenario 标 `@engine:midscene` |
-| `release_failed` | 有会话没能确认停止，可能仍在计费：worker 停止会话时失败或超时，或者某次建立会话的请求结果未知、收尾前也没能核实（说明里记为「结果未知的创建尝试」）。结果未知的情形是收到停止信号时建立请求还没有返回；设备目标上还包括建立请求超时、连接中断、服务返回服务端错误（HTTP 5xx），以及回应里没有会话 ARN，之后按会话名也没有找到这个会话。说明里追加一句按目标给出的提示（接在原有的失败原因之后），桌面目标为「AgentCore 浏览器会话未能确认停止，可能仍在计费，请在 Amazon Bedrock AgentCore 控制台核对并手动停止」，设备目标为「远程访问会话未能确认停止，可能仍在计费，请在设备控制台核对并手动停止」，提示之后列出未确认停止的会话名与结果未知的创建尝试。桌面目标到 Amazon Bedrock AgentCore 控制台按会话名核对这些浏览器会话、手动停止仍在运行的；设备目标到 Device Farm 控制台核对远程访问会话，云端后端也可以用 `gherkai doctor --backend cloud` 的 `backend.devices.sessions` 行列出未结束的会话与停止命令。已报出的 scenario 结果照常保留 |
+| `release_failed` | 有会话没能确认停止，可能仍在计费：worker 停止会话时失败或超时，或者某次建立会话的请求结果未知、收尾前也没能核实（说明里记为「结果未知的创建尝试」）。结果未知的情形是收到停止信号时建立请求还没有返回；设备目标上还包括建立请求超时、连接中断、服务返回服务端错误（HTTP 5xx），以及回应里没有会话 ARN，之后按会话名也没有找到这个会话。说明里追加一句按目标给出的提示（接在原有的失败原因之后），桌面目标为「AgentCore 浏览器会话未能确认停止，可能仍在计费，请在 Amazon Bedrock AgentCore 控制台核对并手动停止」，设备目标为「远程访问会话未能确认停止，可能仍在计费，请在设备控制台核对并手动停止」，提示之后列出未确认停止的会话名与结果未知的创建尝试。桌面目标到 Amazon Bedrock AgentCore 控制台按会话名核对这些浏览器会话、手动停止仍在运行的；设备目标到 Device Farm 控制台核对远程访问会话，云端后端也可以用 `gherkai doctor --backend cloud --prefix <前缀>` 的 `backend.devices.sessions` 行列出未结束的会话与停止命令。已报出的 scenario 结果照常保留 |
 | `precheck_failed` | 测试还没有开始，重新运行结果也不会变，scope 里一条 step 都没有执行。设备目标上常见的形态：没有符合条件的设备（消息带最接近的可用系统版本）、指定的设备 ARN 被拒、安装包已不在存储桶里或没有读取权限、应用启动后立即自行退出（多半带运行环境检测，要提供关闭检测的测试包）、设备拒绝安装驱动辅助程序、服务商没有安排设备就结束了会话（消息带服务商的说明，常见于不计量方式而账号没有不计量设备槽位：改回按量或先购买槽位）。按消息改设备选择、换测试包或换设备；会话预热被拒、命令行工具与 worker 版本不一致也归这一类，见下文对应各节 |
 | `acquire_timeout` | 在获取设备的等待时间内没有拿到可用设备（排队、设备繁忙或准备时间过长）。稍后重试，或在 `gherkai.toml` 的 `[devices]` 调大 `acquire-timeout-s`。应用目标在准备安装包（检查存储桶里的安装包、生成安装包的下载地址）时到期也归这一类，消息以「准备安装包时超过了获取设备的等待时间」开头：这几步正常很快就完成，到期多半是网络或 AWS 凭证来源没有响应，先确认网络连接与 AWS 凭证正常再重新运行 |
 | `session_lost` | 设备的远程访问会话在执行中途结束（被人手动停止，或到达会话上限），当前 step 记 `error`、本 scope 余下的 scenario 未执行，判定不完整。缩短 scope，或核对是否有人在控制台停止了会话。会话也可能在准备设备时就已结束（获取设备、启动应用或会话预热期间），这时本 scope 的 step 都没有执行；核对是否有人在控制台停止了会话，然后重新运行 |
@@ -122,7 +125,7 @@ gherkai doctor --json             # 机读 {ok, checks[]}
 
 | 症状 | 原因 | 处置 |
 |---|---|---|
-| `run` 以退出码 2 结束，`gherkai run 只在本机执行，不支持云端后端（… 给出的是 cloud）：要在云端后端执行，请用 gherkai submit --backend cloud 提交 …` | `run` 只在本机后端执行：命令行给了 `--backend cloud`，或项目配置文件 `[common]` 的 `backend` 设为 `cloud` | 云端后端用 `gherkai submit --backend cloud --prefix <前缀>` 提交、`gherkai status <run_id> --backend cloud --prefix <前缀> --wait` 等结果；要在本机前台运行，去掉 `--backend cloud`，配置文件里设了 `cloud` 时在命令行上给 `--backend local` |
+| `run` 以退出码 2 结束，`gherkai run 只在本机执行，不支持云端后端（… 给出的是 cloud）：要在云端后端执行，请用 gherkai submit --backend cloud 提交 …` | `run` 只在本机后端执行：命令行给了 `--backend cloud`，或项目配置文件 `[common]` 的 `backend` 设为 `cloud` | 云端后端用 `gherkai submit --backend cloud` 提交（按要提交到的后端给出 `--prefix`、`--region` 与 `--profile`），再用提交成功时给出的 `gherkai status` 命令查看进度，等结果时在它后面加 `--wait`；要在本机前台运行，去掉 `--backend cloud`，配置文件里设了 `cloud` 时在命令行上给 `--backend local` |
 | `run` 以退出码 2 结束，`unrecognized arguments: --prefix …`（或 `--worker-variant`） | 这几个选项只用于云端后端，`run` 只在本机后端执行、不收它们 | 要在云端后端执行，改用 `gherkai submit --backend cloud`，这几个选项照原样写在 `submit` 上；要在本机前台运行，去掉它们 |
 | 云端命令以退出码 2 结束，`unrecognized arguments: --ddb-table …`（或 `--s3-bucket`），或配置文件的 `[cloud]` 里写了 `ddb-table`、`s3-bucket` 而以退出码 2 结束 | 云端后端的表名与桶名只由 `--prefix` 推出，没有单独给表或桶起名字的选项、配置键或环境变量（环境变量 `AWS_DDB_TABLE`、`AWS_S3_BUCKET` 设了也不起作用） | 去掉这两个选项或配置键；要用另一套后端，改 `--prefix`，与部署这套后端时给 `gherkai deploy` 的值一致 |
 | 云端命令以退出码 2 结束，`--report-dir 给出的报告前缀 … 与产物桶的保留前缀 definitions/ 重叠（等于它或在它之下）。…`（或 `apps/`；`submit`、`status`、`explain`、`settle-runs`、`doctor`，在读任何云端资源之前） | 云端的 `--report-dir` 是产物桶内的键前缀，`definitions/` 与 `apps/` 分别存放提交记录与安装包，报告前缀不能等于它们、也不能落在它们之下 | 换一个报告前缀（默认 `reports`），与后端所用的一致；值来自配置文件时说明里点名文件、节与键 |
@@ -130,17 +133,17 @@ gherkai doctor --json             # 机读 {ok, checks[]}
 | 提交以退出码 2 结束，`引擎 X 的 worker variant '…' 解析失败` | 当前 CLI 版本下，该引擎没有这个 variant 的镜像 | 临时改用 `--worker-variant base` 提交（部署方运行过本版本的 `gherkai deploy` 即有）；请部署方补推该 variant 的步骤见[云端后端](./cloud-backend.md)的「worker 镜像 variant」。报错说的是本机 CLI 旧于后端时，先升级 CLI，不要照旧版本推镜像 |
 | 提交以退出码 2 结束，提示后端没有默认 worker 镜像 variant 指针 | 这个 prefix 下的后端还没完成过本版本的初始化，或默认指针被清掉 | 请部署方运行一次 `gherkai deploy` 完成初始化；急用时提交者用 `--worker-variant base` 显式指定 |
 | `submit --backend cloud` 以退出码 2 结束，`--backend cloud 的后端缺少一项资源：用 --prefix=… 拼出的<资源> … 不存在。`，或 `--backend cloud 读不到<资源> …（用 --prefix=… 拼出）：…`；或自检的 `backend.resources` 标 `✗` | 不存在：这个前缀下部署过后端（开头的版本比对已通过），但缺了说明里点名的那一项（运行状态表、events 表、集群、某个引擎的任务定义或某个 Lambda 函数）。读不到：检查这项资源时被拒绝、被限流或网络不通 | 不存在时先核对 `--prefix` 与 region 是否与部署方给的一致；一致时请部署方核对这项资源，必要时重新运行 `gherkai deploy`。读不到时按说明里的原错误检查凭证、权限与 region；`--report-dir` 同样要与提交时一致 |
-| `submit --backend cloud 写入 run … 的运行状态记录时出错（…），不确定这个 run 有没有建成。请先用 gherkai status … 查看；过几秒仍查不到这个 run 再重新提交。`（命令里没有 profile 时，「查看」之后另有一句括号里的提醒，见处置一列） | 建立 run 的最后一步出错，多为网络中断或限流：云端可能已经建成这个 run、开始执行，也可能没有 | 照抄说明里的 `gherkai status` 命令查看，它带着这次提交的前缀、region 与报告前缀，在命令行或 `gherkai.toml` 里给过的 profile 也在其中；命令里没有 profile 时（取自环境变量 `AWS_PROFILE`，或都没有给），命令之后另有一句「（这条命令没有带 profile，请在环境变量与这次提交时相同的终端里、同一个项目目录下执行，提交时给过 --config 的照样带上）」，换了这些环境变量或换了目录可能查到别的账号。查得到就照常等它的结果（加 `--wait`），不要重新提交，否则会多出一个 run；查不到（`未找到 run`）时过几秒再查一次，仍查不到再重新提交：刚出错时最后一次写入可能还在途中、稍后才生效，立刻查一次查不到还不足以重新提交。带 `--expose-local` 提交时隧道已随之关闭，句末会说明这一点，这个 run 如果已经建成，其中要访问被测应用的 job 会失败，需要时重新提交 |
+| `submit --backend cloud 写入 run … 的运行状态记录时出错（…），不确定这个 run 有没有建成。请先用 gherkai status … 查看；过几秒仍查不到这个 run 再重新提交。`（命令里没有 profile 时，「查看」之后另有一句括号里的提醒，见处置一列） | 建立 run 的最后一步出错，多为网络中断或限流：云端可能已经建成这个 run、开始执行，也可能没有 | 照抄说明里的 `gherkai status` 命令查看，它带着这次提交的前缀、region 与报告前缀，这次提交解析出了 profile 时（取自 `--profile`、环境变量 `AWS_PROFILE` 或 `gherkai.toml`）也带着它；三处都没有给 profile 时，命令之后另有一句「（这条命令没有带 profile，请在环境变量与这次提交时相同的终端里、同一个项目目录下执行，提交时给过 --config 的照样带上）」，照这句在同样的终端与目录里执行。查得到就照常等它的结果（加 `--wait`），不要重新提交，否则会多出一个 run；查不到（`未找到 run`）时过几秒再查一次，仍查不到再重新提交：刚出错时最后一次写入可能还在途中、稍后才生效，立刻查一次查不到还不足以重新提交。带 `--expose-local` 提交时隧道已随之关闭，句末会说明这一点，这个 run 如果已经建成，其中要访问被测应用的 job 会失败，需要时重新提交 |
 | `submit --backend cloud 写提交记录失败（产物桶 …，用 --prefix=… 拼出）：…。没有建立 run，处理好原因之后请重新提交。`（括号里也可能是运行状态表，或两者都点名） | 写提交记录的前几步出错，这时 run 确定没有建立。点名产物桶的，是写这个 run 的 job 列表失败：提交前的检查不检查产物桶，桶不在、或凭证没有桶内 `definitions/` 前缀上的写权限时在这一步报出；点名运行状态表的，是写运行状态表失败；网络不通时分不出是哪一项，两项都点名 | 按冒号之后的原错误处理（核对桶与表在不在、凭证的写权限、region 与网络），再重新提交 |
-| 自检的 `backend.version` 标 `✗`，`读不到后端版本戳（prefix 配错或后端未部署？）` | 读这个参数本身失败：凭证、权限或网络不通 | 先按上一行核对 prefix 与 region，再确认当前凭证有读 SSM 参数的权限 |
+| 云端命令（`submit`、`status`、`list-runs`、`explain`、`settle-runs`）在读写 run 之前以退出码 2 结束，或自检的 `backend.data_versions` 标 `✗`，说明是 `在区域 … 的 /<前缀>backend/data-versions 读不到这个后端记下的数据版本…`，或 `在区域 … 读取 /<前缀>backend/data-versions（这个后端记下的数据版本）失败：…` | 读不到：这个前缀、region 与所用凭证所在的账号下没有部署后端，常见原因是前缀或 region 与部署时不同、所用的 profile 取到的是另一个账号的凭证，或后端还没有部署；这时查询命令不说未找到 run，`list-runs` 也不列出清单。读取失败：凭证、权限或网络不通 | 先照 `submit` 给出的 `status` 命令或部署方给的值，核对 `--prefix`、region 与 `--profile`（profile 取自环境变量 `AWS_PROFILE` 或 `gherkai.toml` 时，核对这次取到的是哪一个）；都对时再确认当前凭证有读这个 SSM 参数的权限，后端还没有部署时交部署方部署 |
 | 云端 job 判 `error`，报告里看不出原因 | 失败发生在容器里 | 用 `gherkai explain <run_id> --backend cloud` 看 job 的 `message` 与证据；worker 容器日志在 CloudWatch 日志组 `/<prefix>worker/<引擎>`，默认前缀下即 `/gherkai-worker/novaact` 与 `/gherkai-worker/midscene` |
 | `submit --backend cloud` 以退出码 2 结束，`后端没有版本戳 … 带设备目标或使用 --expose-local 的 run 不能提交到它` | 这个后端在 1.4.0 之前部署（那时的部署不写版本戳），之后没有升级过；它会丢掉这类 run 的设备目标或会话预热设置，结果可能被误判为通过 | 请部署方运行 `gherkai deploy` 升级后端；没有使用 `--expose-local` 的桌面 run 不受影响 |
-| 提交以退出码 2 结束，`部署未启用设备支持` | 部署时没有建立 Device Farm 项目：部署版本早于本功能，或部署方没有 Device Farm 权限 | 请部署方用有 Device Farm 权限的凭证重新运行 `gherkai deploy`；之后 `doctor --backend cloud` 的 `backend.devices.project` 行应显示项目 ARN |
+| 提交以退出码 2 结束，`部署未启用设备支持` | 部署时没有建立 Device Farm 项目：部署版本早于本功能，或部署方没有 Device Farm 权限 | 请部署方用有 Device Farm 权限的凭证重新运行 `gherkai deploy`；之后 `gherkai doctor --backend cloud --prefix <前缀>` 的 `backend.devices.project` 行应显示项目 ARN |
 | `list-runs --backend cloud` 以退出码 2 结束，`云端后端的 run 清单索引还在建立，暂时不能列出 run。…` | AWS 还在为运行记录表建立清单所用的索引 | 稍后重试；`submit` 与 `status` 不因清单索引尚未就绪而被拦截。长时间仍是这样时，请部署方检查索引的建立进度。 |
 | `list-runs --backend cloud` 以退出码 2 结束，`云端后端还没有 run 清单索引，不能列出 run。…`，或说索引 `正在被删除` | 这个后端还没有用当前版本部署，或索引被删除了 | 请部署方用当前版本的 `gherkai deploy` 重新部署后端 |
 | `list-runs --backend cloud` 以退出码 2 结束，`读取运行状态表 … 时重试 … 次后仍有 … 个 run 没有读回（通常是读取被限流）` | 读回运行状态时被限流，为免给出缺行的清单，这次没有列出 | 稍后重试 |
 | `list-runs --backend cloud 读不到运行状态表 …（表、索引、凭证、region 或权限）：…` | 运行状态表与它的索引已核对过，列出 run 时的读取出错：多为凭证缺列出 run 所需的权限，也可能是网络不通。运行状态表不存在或核对它时就读不到，是另一句（见下「其它以退出码 2 结束的错误」里运行状态表的那一行） | 权限缺的是索引上的 `dynamodb:Query` 与表上的 `dynamodb:BatchGetItem`，见[云端后端](./cloud-backend.md)「团队成员需要的最小云端权限」；其余按说明里的原错误检查网络与 region |
-| 以退出码 2 结束，`--grace 在云端不生效` | 云端的停止宽限由部署方在部署时用 `gherkai deploy --stop-timeout` 设定，运行时给这个选项不生效 | 去掉 `--grace`。`doctor --backend cloud` 的 `backend.worker.grace` 行会比对部署侧设的宽限够不够 |
+| 以退出码 2 结束，`--grace 在云端不生效` | 云端的停止宽限由部署方在部署时用 `gherkai deploy --stop-timeout` 设定，运行时给这个选项不生效 | 去掉 `--grace`。`gherkai doctor --backend cloud --prefix <前缀>` 的 `backend.worker.grace` 行会比对部署侧设的宽限够不够 |
 
 ## run 一直停在 pending 或 running
 
@@ -196,7 +199,8 @@ gherkai doctor --json             # 机读 {ok, checks[]}
 
 | 症状 | 原因 | 处置 |
 |---|---|---|
-| `未找到 run：<run_id>（--report-dir 是否与产生这个 run 的 run 或 submit 一致？）`，云端后端为 `（--prefix、--region 与所用的 profile 是否与提交这个 run 的 submit 一致？）` | 定位参数与产生这个 run 的那条命令不一致 | 照那条命令逐字对齐 `--backend`、`--report-dir`、`--prefix`（云端另有 `--region`、`--profile`，没有给 `--profile` 时 AWS 环境变量与项目配置文件也要与那时相同）；不知道 run_id 或想确认它在不在这个后端里，用同一组定位参数执行 `gherkai list-runs` |
+| `未找到 run：<run_id>（--report-dir 是否与产生这个 run 的 run 或 submit 一致？）`，云端后端为 `（--prefix、--region 与所用的 profile 是否与提交这个 run 的 submit 一致？）` | 查询命令读的是定位参数选定的那一处：本机后端是 `--report-dir` 指的报告目录，云端后端是 `--prefix` 与 region 所指、所用凭证所在账号里的那套后端。那一处读不到这个 run | 带上产生这个 run 的那条命令所用的值：`--backend`，本机另有 `--report-dir`，云端另有 `--prefix`、region 与 profile（云端的 `--report-dir` 不影响能否查到 run；那条命令的 profile 取自环境变量或项目配置文件时，在命令行上给出同一个 `--profile`，或在环境变量相同的终端里、同一个项目目录下执行）；提示里给出的整条命令已带着这些值。不知道 run_id 或想确认它在不在这个后端里，用同一组定位参数执行 `gherkai list-runs` |
+| 命令行上同时给了 `--backend local` 与 `--prefix` 的 `doctor` 以退出码 2 结束，`--backend local 与 --prefix 不能同时给：--backend local 指定查本机，--prefix 指定查云端。要查云端，去掉 --backend local；要查本机，去掉 --prefix。` | `--backend local` 指定查本机，`--prefix` 指定查云端，两者相抵；这时不出检查项 | 要查云端，去掉 `--backend local`；要查本机，去掉 `--prefix`。项目配置文件里的 `backend = "local"` 与命令行的 `--prefix` 不相抵，按命令行查云端 |
 | `无法读取本机后端的报告目录 …（请检查目录权限，或 --report-dir 是否正确）：…` | 本机后端的 `list-runs` 无法读取报告目录或其中的运行状态文件 | 核对 `--report-dir` 与目录权限 |
 | `没有 scenario 匹配 …`，随后列出这个 run 的全部候选 | `--scope` / `--tags` / `--scenario` 把范围筛成了空集 | 从列出的候选里挑正确的值 |
 | `没有可执行的 scenario：<文件> 里一个 scenario 都没有（常见原因：只有 Feature 头，或 Scenario Outline 的 Examples 没有数据行）` | 没有加筛选，给定的 `.feature` 里也没有任何可执行的 scenario：文件为空、只有 Feature 头、只有 Background 或不含 scenario 的 Rule，或 Scenario Outline 的 Examples 没有数据行 | 补写 scenario，或给 Examples 补上数据行；同时核对传入的路径是否是要测的那批文件 |

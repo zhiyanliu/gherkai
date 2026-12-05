@@ -16,7 +16,7 @@ CLI 按以下顺序确定目录，命中即用：
 
 | 顺序 | 来源 | 说明 |
 |---|---|---|
-| 1 | `--steps-dir DIR` | `run` / `plan` / `submit` / `doctor` / `list-engines` / `list-deterministic` 六个子命令都有此选项 |
+| 1 | `--steps-dir DIR` | `run` / `plan` / `submit` / `doctor` / `list-engines` / `list-deterministic` 六个子命令都有此选项；查云端的 `doctor` 不解析 steps 目录，给了也不检查 |
 | 2 | 环境变量 `GHERKAI_STEPS_DIR` | 与上一条同义，适合固定在 shell 或 CI 环境里 |
 | 3 | 项目配置文件（默认 `gherkai.toml`）的 `steps-dir` | 相对配置文件所在目录解析，见 [`configuration.md`](./configuration.md) |
 | 4 | `./steps` | 相对当前工作目录，存在即用 |
@@ -108,7 +108,7 @@ deterministic(r'页面地址匹配 "(?P<pattern>[^"]+)"',
 
 `requires` 声明这个条目在设备上执行的前提，目前只有一个取值 `web_context`：条目要在网页上下文里读写页面（例如读地址）。带这个前提的条目 `uiKinds` 只能是 `["web"]`。设备不提供网页上下文时，这一步记 `error`、不交给 AI。
 
-以下写法在注册时就被拒绝，worker 不启动并点名文件：不认识的句柄种类；对象里一个句柄都没有；`webdriver` 给了空列表；条目缺 `handler`；条目含不认识的字段（Midscene 侧只认 `uiKinds` / `devices` / `requires` / `handler`，Nova Act 侧只认 `ui_kinds` / `devices` / `requires` / `handler`）；`uiKinds` / `devices` / `requires` 出现取值范围之外的值或重复，`uiKinds` / `devices` 给了空列表（`requires` 给空列表等于不写），或三者之一显式写成 `null`（缺省就不要给这个字段）；带 `web_context` 的条目 `uiKinds` 不是恰好 `["web"]`；两个条目覆盖了同一个（设备, 界面类型）组合——不论它们的 `requires` 是否相同，一个 step 在一个目标上只能有一份实现，没有「带前提的一份加兜底的一份」。
+以下写法在注册时就被拒绝，worker 不启动并点名文件：模式、`description` 或 `example` 不是字符串（例如模式写成 Python 的 `re.compile(...)` 或 TypeScript 的 `/…/` 正则字面量）；不认识的句柄种类；对象里一个句柄都没有；`webdriver` 给了空列表；条目缺 `handler`；条目含不认识的字段（Midscene 侧只认 `uiKinds` / `devices` / `requires` / `handler`，Nova Act 侧只认 `ui_kinds` / `devices` / `requires` / `handler`）；`uiKinds` / `devices` / `requires` 出现取值范围之外的值或重复，`uiKinds` / `devices` 给了空列表（`requires` 给空列表等于不写），或三者之一显式写成 `null`（缺省就不要给这个字段）；带 `web_context` 的条目 `uiKinds` 不是恰好 `["web"]`；两个条目覆盖了同一个（设备, 界面类型）组合——不论它们的 `requires` 是否相同，一个 step 在一个目标上只能有一份实现，没有「带前提的一份加兜底的一份」。
 
 ## handler 拿到什么
 
@@ -154,7 +154,7 @@ handler 只拿到上下文与具名组。多行参数只对 AI step 有效：命
 
 ## `description` 与 `example` 的作用
 
-两个字段都**必填**，缺一个则注册时报错、点名那条模式，worker 无法启动。它们是 feature 作者唯一能看到的接口：
+两个字段都**必填**，都要写成字符串；模式同样要写成字符串形式的正则表达式，不传编译好的正则对象。缺一个（没有给出或给了空串）或类型不对，注册时即报错、点名文件，worker 无法启动：多数情形同时点名那条模式；Nova Act 上漏写 `description=` 或 `example=` 这个参数时，报错是 Python 的 `TypeError: deterministic() missing 1 required keyword-only argument: 'description'`（或 `'example'`），只点名文件（见下「加载失败的表现」）。它们是 feature 作者唯一能看到的接口：
 
 - `description`：一句话说明这一步做什么。`gherkai list-deterministic` 的「说明」列就是它，`gherkai plan` 的命中标注 `← 确定性: <说明>` 也用它。
 - `example`：一条可以直接抄进 `.feature` 的 step 文本，出现在 `gherkai list-deterministic` 的「示例」列。
@@ -371,12 +371,12 @@ node --test steps/*.test.mts          # Node 22.18 起原生执行 .mts；更早
 gherkai list-deterministic --engine novaact --steps-dir ./steps   # 人读清单
 gherkai list-deterministic --engine midscene --json               # 机器可读
 gherkai plan features/*.feature --steps-dir ./steps                # 每个 step 走确定性还是 AI
-gherkai doctor --steps-dir ./steps                                 # 目录与加载结果
+gherkai doctor --backend local --steps-dir ./steps                 # 目录与加载结果
 ```
 
 - `list-deterministic`：一张五列表格——示例、说明、模式、关键字（没有声明的显示「任意」）、目标（这条 step 在该引擎上实际可用的测试目标；声明了该引擎不支持的目标时单独注明，含义见 [`engines.md`](./engines.md)），每条一行；`--engine` 缺省 `novaact`；清单含内建与你注册的全部条目。该引擎的 worker 没装时命令以退出码 2 结束，并原地给出安装命令。
 - `plan`：命中的 step 后面标 `← 确定性: <说明>`，冲突与写法同关键字不符的都标 `← ⚠`（后者写出这条 step 接受的关键字），走 AI 的不标（减少噪声）。某个引擎的 worker 不可用时 `plan` 不会失败，但该引擎的 step 一个标注都没有，stderr 会说明标注已降级——这种情况下不要把「没有标注」读成「都走 AI」。示例 `.feature` 在仓库的 [`features/`](../../features/) 目录。
-- `doctor`：`steps.dir` 显示解析到的目录（没有目录时说明只有内建 step），`steps.load.<引擎>` 显示该引擎加载后共有多少条。有文件加载失败的引擎不可用：这一行不出现，`engines.<引擎>` 行写出 worker 的报错，用到这个引擎的 `run` 与 `submit --backend local` 在执行之前以退出码 2 结束。
+- `doctor --backend local`：只查本机；项目配置文件把后端设为 `cloud` 时，不加 `--backend local` 就只查云端、不列 `engines.*` 与 `steps.*` 各行。`steps.dir` 显示解析到的目录（没有目录时说明只有内建 step），`steps.load.<引擎>` 显示该引擎加载后共有多少条。有文件加载失败的引擎不可用：这一行不出现，`engines.<引擎>` 行写出 worker 的报错，用到这个引擎的 `run` 与 `submit --backend local` 在执行之前以退出码 2 结束。
 
 这些命令都不建浏览器会话、不调模型，不产生模型费用。
 
@@ -387,7 +387,9 @@ gherkai doctor --steps-dir ./steps                                 # 目录与�
 | 症状 | 原因 | 怎么办 |
 |---|---|---|
 | `plan` / `run` / `submit` 在起第一个 job 前以退出码 2 结束，点名某个文件与异常 | 该文件有语法错误或缺依赖 | 先修那个文件 |
-| 启动即报错并点名某条模式 | 注册时缺 `description` 或 `example` | 补齐两个字段 |
+| 启动即报错并点名文件与那条模式，消息为 `deterministic(…) 注册缺 description/example：两者必填…` | 注册时 `description` 或 `example` 给了空串；Midscene 上还包括第三个参数里没有写这个字段 | 补齐两个字段 |
+| Nova Act 上启动即报错，只点名文件，消息为 `TypeError: deterministic() missing 1 required keyword-only argument: 'description'`（或 `'example'`） | Nova Act 的注册漏写了 `description=` 或 `example=` 这个参数 | 补齐两个字段 |
+| 启动即报错并点名文件与那条模式，消息为 `… 的 pattern 不是字符串：模式要写成字符串形式的正则表达式，不传正则对象`，或 `… 的 description 不是字符串：description 与 example 都要写成字符串`（`example` 同理） | 注册时模式、`description` 或 `example` 不是字符串：模式传了编译好的正则（Python 的 `re.compile(...)`、TypeScript 的 `/…/` 字面量），或说明、示例传了数字等别的值 | 模式改成字符串形式的正则表达式（Python 写 `r'…'`，TypeScript 写 `'…'`），说明与示例写成字符串 |
 | 启动即报错并点名某条模式，消息提到 `keywords` | `keywords` 声明为空、有重复，或取值不在 `Given` / `When` / `Then` 之内 | 改成这三个关键字的非空子集，或去掉声明 |
 | Midscene 报某个文件一条确定性 step 都没注册 | 该文件没在顶层调用 `deterministic(...)`，或按文件路径导入了另一处安装的同名包 | 确认顶层有注册调用，且导入写的是包名 `@gherkai/worker-midscene` |
 | 命令以退出码 2 结束，说 `--steps-dir`、`GHERKAI_STEPS_DIR` 或配置文件的 `steps-dir` 指的目录不存在 | 路径写错或目录被移走 | 改成正确路径 |
