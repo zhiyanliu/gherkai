@@ -47,6 +47,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
+from gherkai_core.wire import LONE_SURROGATE, NON_FINITE_NUMBER, UnwritableJson, read_standard_json
 from gherkai_runtime import data_versions
 
 from gherkai_deploy_aws import names
@@ -759,7 +760,9 @@ def _try_untag(ecs, arn: str) -> None:
 
 def _mapped_arn(raw: str):
     """一个参数的值 → 它引用的 revision ARN：值是 JSON 对象且 `revision_arn` 是非空字符串即产出，不看别的键与参数路径；
-    不是 JSON、不是对象，或 `revision_arn` 缺失、为空、不是字符串（数组、对象、数字、布尔、null）→ 不产出。
+    不是 JSON、不是对象，或 `revision_arn` 缺失、为空、不是字符串（数组、对象、数字、布尔、null）→ 不产出。这里不用记录的标准 JSON
+    读法（`wire.read_standard_json`）：带 NaN 一类字面量、超出双精度浮点数范围的数字或不成对的代理项的参数，取得到 `revision_arn` 照样
+    产出，同样是宁滞留不早删（ADR 0038「SSM 参数与命名真源」节「对应关系记录的读写」段）。
 
     **不产出** 有安全含义：那个参数保护不了任何 revision，它原本所指的会被判成孤儿。可接受——
     映射由本模块写、坏到连字符串形态的 `revision_arn` 都取不出说明有人手改过 SSM；而静默期 + 运行中 run 引用检查仍然拦着。
@@ -901,6 +904,12 @@ SSM_STANDARD_VALUE_MAX_CHARS = 4096
 # 说明里引用标注原值时至多带这么多个字节，截在字符边界
 _LABEL_EXCERPT_BYTES = 200
 _DECIMAL_POSITIVE = re.compile(r"[1-9][0-9]*")
+# 能力标注按标准 JSON 读得出、读出的对象却写不回标准 JSON 的 UTF-8 文本时，说明里陈述的是哪一种（ADR 0038「概念模型」节下「镜像标注」段
+# 校验规则末项）：这样的对象原样记进对应关系记录，记录与 list-workers --json 的输出就不是标准 JSON，或在算记录大小、写记录时以编码错误失败
+_UNWRITABLE_CAPABILITIES = {
+    NON_FINITE_NUMBER: "里有超出双精度浮点数范围的数字",
+    LONE_SURROGATE: "的字符串里有不成对的代理项",
+}
 
 
 def _local_image_missing(image: str) -> str:
@@ -921,6 +930,8 @@ def _image_labels(image: str, labels: Mapping[str, str], *, engine: str, cli_rel
     协议版本标注的三项排在能力标注各项之前：协议版本标注的名字跨版本不变，能力标注的名字不在约定之内，协议版本不同的一方可能读不到
     能力标注，那时报的应是协议版本不同。能力对象的取值经与本机读能力自述同一处的契约校验（`compose.capability_violations`），说明在
     这里按推送的情形拼：缺必有键在前，其次是引擎与推送给的不同（ADR 写定的那一句，不是数据版本不合、不加固定话），再次是已知键的取值。
+    能力标注的文本按标准 JSON 读（`wire.read_standard_json`，与对应关系记录同一种读法）：NaN 一类字面量按不是 JSON 对象处理；读出的值写
+    不回标准 JSON 的 UTF-8 文本时说明陈述是哪一种，这一项排在契约校验之前，契约校验的说明里回显的取值因此不会带着不成对的代理项。
     `image` 是使用者给的本地引用（部署同步时是拉下来的基础镜像），说明里引用它；`engine` 是推送给的引擎（部署同步时是所同步的引擎）；
     `compared` 是这条命令开头那一次数据版本比较，命令行工具与后端两侧的协议版本都取自它。deploy 在 cdk 之前核基础镜像时
     （`base_image_precondition`）后端可能没有记下或读不懂数据版本，那时后端一侧没有值，说明里不写它。"""
@@ -950,8 +961,11 @@ def _image_labels(image: str, labels: Mapping[str, str], *, engine: str, cli_rel
             f"镜像 {image} 的元数据里没有能力标注（{caps_key}），读不出镜像的能力。gherkai 发布的基础镜像带这个标注，以它为 FROM"
             f" 构建的镜像会继承。没有推送这个镜像。")
     try:
-        caps = json.loads(raw_caps)
-    except (ValueError, RecursionError):
+        caps = read_standard_json(raw_caps)
+    except UnwritableJson as exc:
+        raise WorkerCommandError(
+            f"镜像 {image} 的能力标注（{caps_key}）{_UNWRITABLE_CAPABILITIES[exc.problem]}。没有推送这个镜像。") from exc
+    except ValueError:
         caps = None
     if not isinstance(caps, dict):
         raise WorkerCommandError(f"镜像 {image} 的能力标注（{caps_key}）不是 JSON 对象。没有推送这个镜像。")

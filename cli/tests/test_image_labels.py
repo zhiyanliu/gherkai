@@ -207,10 +207,14 @@ def test_check_fails_without_label_args(tmp_path, engine, given, missing):
               "both_empty": {"WORKER_PROTOCOL_VERSION": "", "WORKER_CAPABILITIES": ""}}[given]
     r = _run_check(tmp_path, engine, labels, self_description=sd)
     assert r.returncode != 0
-    assert f"没有给构建参数 {' 与 '.join(missing)}。" in r.stderr, r.stderr
+    assert r.stderr == (f"没有给构建参数 {' 与 '.join(missing)}。两个镜像标注的取值都以构建参数传入：在仓库根目录下用"
+                        " .github/scripts/image_gate.sh 构建；或先只构建安装阶段，用 .github/scripts/worker_labels.py 从这份镜像算出"
+                        "两个取值再传入，步骤见 .github/workflows/README.md\n"), r.stderr
     for name in set(LABEL_ENV) - set(missing):
         assert name not in r.stderr, f"给了 {name}，说明却点名了它：{r.stderr}"
-    assert "在仓库根目录下用 .github/scripts/image_gate.sh 构建" in r.stderr, r.stderr
+    # 说明里给出的两个脚本与那份步骤说明在仓库里都在（照着说明找得到）
+    for path in (".github/scripts/image_gate.sh", ".github/scripts/worker_labels.py", ".github/workflows/README.md"):
+        assert (REPO / path).is_file(), path
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -230,50 +234,69 @@ def test_check_ignores_key_order_inside_objects(tmp_path, engine):
     assert r.returncode == 0, r.stderr
 
 
+def _as_written(engine: str, value) -> str:
+    """核对冒烟在说明里写出一个取值的写法：novaact 用 Python 的 json.dumps 缺省写法，midscene 用 JSON.stringify（紧凑写法）。"""
+    return json.dumps(value) if engine == "novaact" else json.dumps(value, separators=(",", ":"))
+
+
 def _mismatch_cases(engine: str):
-    """（自述, 协议版本标注, 能力标注的对象, stderr 里应有的一段）。"""
+    """（自述, 协议版本标注, 能力标注的对象, 说明里「不一致：」之后的整段）：每种情形只有一项不一致，说明写出那一项两边的取值。"""
     sd = _self_description(engine)
     caps = json.loads(_caps_label(sd))
     ver = str(WORKER_PROTOCOL_VERSION)
     other_engine = "midscene" if engine == "novaact" else "novaact"
+
+    def w(value) -> str:
+        return _as_written(engine, value)
+
+    other_targets = caps["targets"][:1] + [{"device": "ios", "ui_kinds": ["web"]}]
     return {
-        "protocol_other": (sd, str(WORKER_PROTOCOL_VERSION + 1), caps, f"协议版本标注是 {WORKER_PROTOCOL_VERSION + 1}"),
-        "protocol_leading_zero": (sd, "0" + ver, caps, "协议版本标注是 0"),
+        "protocol_other": (sd, str(WORKER_PROTOCOL_VERSION + 1), caps,
+                           f"协议版本标注是 {WORKER_PROTOCOL_VERSION + 1}，自述的 schema_version 是 {WORKER_PROTOCOL_VERSION}"),
+        "protocol_leading_zero": (sd, "0" + ver, caps, f"协议版本标注是 0{ver}，自述的 schema_version 是 {ver}"),
         "worker_protocol_other": (_self_description(engine, schema_version=WORKER_PROTOCOL_VERSION + 1), ver, caps,
-                                  f"自述的 schema_version 是 {WORKER_PROTOCOL_VERSION + 1}"),
-        "targets_differ": (sd, ver, {**caps, "targets": caps["targets"][:1] + [{"device": "ios", "ui_kinds": ["web"]}]},
-                           "targets 在能力标注里是"),
-        "session_warmup_false": (sd, ver, {**caps, "session_warmup": False}, "session_warmup 在能力标注里是 false"),
-        "session_warmup_number": (sd, ver, {**caps, "session_warmup": 1}, "session_warmup 在能力标注里是 1"),
-        "engine_other": (sd, ver, {**caps, "engine": other_engine}, "engine 在能力标注里是"),
-        "key_absent_in_self": (_self_description(engine, session_warmup=_ABSENT), ver, caps, "自述里没有这个键"),
-        "environment_key_differs": (sd, ver, {**caps, "model_id": "another-model"}, "model_id 在能力标注里是"),
+                                  f"协议版本标注是 {ver}，自述的 schema_version 是 {WORKER_PROTOCOL_VERSION + 1}"),
+        "targets_differ": (sd, ver, {**caps, "targets": other_targets},
+                           f"targets 在能力标注里是 {w(other_targets)}，自述里是 {w(sd['targets'])}"),
+        "targets_empty": (sd, ver, {**caps, "targets": []}, f"targets 在能力标注里是 []，自述里是 {w(sd['targets'])}"),
+        "session_warmup_false": (sd, ver, {**caps, "session_warmup": False}, "session_warmup 在能力标注里是 false，自述里是 true"),
+        "session_warmup_number": (sd, ver, {**caps, "session_warmup": 1}, "session_warmup 在能力标注里是 1，自述里是 true"),
+        "engine_other": (sd, ver, {**caps, "engine": other_engine},
+                         f'engine 在能力标注里是 "{other_engine}"，自述里是 "{engine}"'),
+        "key_absent_in_self": (_self_description(engine, session_warmup=_ABSENT), ver, caps,
+                               "session_warmup 在能力标注里是 true，自述里没有这个键"),
+        "environment_key_differs": (sd, ver, {**caps, "model_id": "another-model"},
+                                    'model_id 在能力标注里是 "another-model"，自述里是 "some-model"'),
     }
 
 
 @pytest.mark.parametrize("engine", ENGINES)
 @pytest.mark.parametrize("case", list(_mismatch_cases("novaact")))
 def test_check_fails_when_a_label_differs_from_self_description(tmp_path, engine, case):
-    """能力标注的每个键都与自述里的同名键比（取值按 JSON 比，`1` 与 `true` 不同），协议版本标注与自述的 schema_version 比。"""
+    """能力标注的每个键都与自述里的同名键比（取值按 JSON 比，`1` 与 `true` 不同），协议版本标注与自述的 schema_version 比；说明写出不一致
+    的那一项与两边的取值（键不在自述里时写自述里没有这个键）。"""
     sd, ver, caps, expected = _mismatch_cases(engine)[case]
     r = _run_check(tmp_path, engine, {"WORKER_PROTOCOL_VERSION": ver, "WORKER_CAPABILITIES": json.dumps(caps)},
                    self_description=sd)
     assert r.returncode != 0
-    assert "镜像标注与 worker 的能力自述不一致" in r.stderr and expected in r.stderr, r.stderr
+    assert r.stderr == f"镜像标注与 worker 的能力自述不一致：{expected}\n", r.stderr
 
 
 @pytest.mark.parametrize("engine", ENGINES)
 @pytest.mark.parametrize("caps", ['[]', '"x"', "null", "{}", '{"engine": "%(e)s"}', '{"targets": []}',
                                   # 不是 JSON：手敲 --build-arg 时 shell 去掉了双引号，或取值被截断
-                                  "{engine:%(e)s,targets:[]}", '{"engine": "%(e)s", "targets": ['])
+                                  "{engine:%(e)s,targets:[]}", '{"engine": "%(e)s", "targets": [',
+                                  # NaN、Infinity、-Infinity 不属标准 JSON：在任何位置都按不是 JSON，两个引擎结论相同
+                                  '{"engine": "%(e)s", "targets": [], "later": NaN}',
+                                  '{"engine": "%(e)s", "targets": [], "later": [Infinity]}',
+                                  '{"engine": "%(e)s", "targets": [], "session_warmup": -Infinity, "session_warmup": true}'])
 def test_check_requires_an_object_with_engine_and_targets(tmp_path, engine, caps):
-    """取值不是带两个必有键的 JSON 对象（含不是 JSON）时给同一句说明，不是解释器的栈。"""
+    """取值不是带两个必有键的 JSON 对象（含不是 JSON、不是标准 JSON）时给同一句说明，点名构建参数，不是解释器的栈。"""
     sd = _self_description(engine)
     r = _run_check(tmp_path, engine, {"WORKER_PROTOCOL_VERSION": str(WORKER_PROTOCOL_VERSION),
                                       "WORKER_CAPABILITIES": caps % {"e": engine}}, self_description=sd)
     assert r.returncode != 0
-    assert "应是带 engine 与 targets 的 JSON 对象，收到的是 " + caps % {"e": engine} in r.stderr, r.stderr
-    assert "Traceback" not in r.stderr and "SyntaxError" not in r.stderr, r.stderr
+    assert r.stderr == "构建参数 WORKER_CAPABILITIES 应是带 engine 与 targets 的 JSON 对象，收到的是 " + caps % {"e": engine} + "\n"
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -556,7 +579,7 @@ def _label_cases(engine: str) -> dict[str, dict[str, str]]:
 @pytest.mark.parametrize("case", list(_label_cases("novaact")))
 def test_image_gate_fails_when_a_label_on_the_image_differs_from_its_build_arg(tmp_path, engine, case):
     r, _ = _run_gate(tmp_path, engine, _self_description(engine), labels_on_image=_label_cases(engine)[case])
-    assert r.returncode != 0
+    assert r.returncode == 1
     assert "::error::" in r.stderr and "的取值与构建参数" in r.stderr, r.stderr
 
 

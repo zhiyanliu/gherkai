@@ -93,6 +93,8 @@ from gherkai_runtime import names as _names  # noqa: E402
 # 注入的 NOVA_ACT_TIMEOUT_S 与那个目录的内容都不会变，而调用点按 job / 按引擎逐个问（run 里 N 个 job 同一引擎）。
 _CAPABILITIES_CACHE: dict[tuple[str, str | None], dict] = {}
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION  # worker 协议版本一个数、两个方向各带（ADR 0024）：能力自述的 schema_version 核它
+# 读 worker 的输出时不收 NaN 一类字面量的解析器钩子，与对应关系记录的读法（见 wire 的「标准 JSON 的读法」一节）
+from gherkai_core.wire import NonStandardJsonConstant, read_standard_json, reject_non_json_constant
 from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH, gherkai_release  # 协议版本不同的那一句（ADR 0037 决策 7）
 
 
@@ -644,8 +646,8 @@ def _ask_worker(engine: str, wc: WorkerCmd, flag: str, *, what: str, steps_dir: 
         tail = proc.stderr.decode("utf-8", errors="replace").rstrip("\r\n")[-400:]
         raise WorkerSelfDescribeError(engine, proc.returncode, tail, what)
     try:
-        return json.loads(proc.stdout.decode("utf-8"), parse_constant=_reject_non_json_constant)
-    except _NonJsonConstant as e:
+        return json.loads(proc.stdout.decode("utf-8"), parse_constant=reject_non_json_constant)
+    except NonStandardJsonConstant as e:
         # 说明点名是哪一个字面量：它多在不认识的键里、排在输出的末尾，截取的开头那一段看上去是合法的 JSON
         raise WorkerUnavailableError(
             engine, f"引擎 {engine} 的 {what}输出非 JSON（其中的 {e.literal} 不属标准 JSON）：{_output_head(proc.stdout)}") from e
@@ -682,20 +684,6 @@ def _visible(text: str) -> str:
         else:
             out.append(ch)
     return "".join(out)
-
-
-class _NonJsonConstant(ValueError):
-    """worker 的输出里有 NaN、Infinity 或 -Infinity（literal 是读到的那一个）：这三个字面量不属标准 JSON（worker 读 job 行与匹配查询的
-    输入、core 读事件行同一口径），输出即不是合法 JSON，归取不到。"""
-
-    def __init__(self, literal: str) -> None:
-        self.literal = literal
-        super().__init__(f"{literal} 不属标准 JSON")
-
-
-def _reject_non_json_constant(name: str) -> object:
-    """JSON 解析器遇到 NaN、Infinity、-Infinity 时的钩子（不认识的键里的同样触发）：抛 `_NonJsonConstant`，解析器原样向外传出。"""
-    raise _NonJsonConstant(name)
 
 
 def query_capabilities(engine: str, *, cli_version: str | None, steps_dir: str | Path | None = None,
@@ -2204,7 +2192,8 @@ def parse_worker_variant_record(raw: str, *, prefix: str, engine: str) -> Worker
     """对应关系记录的原值 → `WorkerVariantRecord`；读不懂时为 None（不抛：一条坏参数不该让列出或清理整个失败）。
 
     读得懂的判据只在这一处，提交时的解析、doctor、推送时的查重、重派生与 list-workers 都经这里（ADR 0038「SSM 参数与命名真源」节
-    「对应关系记录的读写」段）。读不懂的情形：不是 JSON 对象；`revision_arn` 不是这个引擎 family（`names.task_def_name(prefix,
+    「对应关系记录的读写」段）。读不懂的情形：不是 JSON 对象（文本与能力标注同一种读法，经 `wire.read_standard_json`：有 NaN 一类字面量、
+    超出双精度浮点数范围的数字或不成对的代理项的，同样读不懂）；`revision_arn` 不是这个引擎 family（`names.task_def_name(prefix,
     engine)`）的完整任务定义 revision ARN（形态判断与描述 revision 时同一处，`_task_def_family_of`；只写 `<family>:<编号>` 或裸的
     family 名的，交给 ECS 时会被解析成那个编号或这个 family 最新的 ACTIVE revision，不是这条记录登记的那一个）；`digest` 不是非空
     字符串（它拼进镜像引用与血缘 tag）；`template_arn` 缺席或为空（空串、空数组、空对象、false、0、null）；`worker_protocol_version`
@@ -2212,8 +2201,8 @@ def parse_worker_variant_record(raw: str, *, prefix: str, engine: str) -> Worker
     镜像是否还在、协议版本与谁比、能力对象合不合约定）由各调用方各自做。清理对账不经这里：它只看取不取得到 `revision_arn` 这个非空
     字符串，读不懂的记录也算引用（宁滞留不早删）。"""
     try:
-        data = json.loads(raw)
-    except (ValueError, RecursionError):
+        data = read_standard_json(raw)
+    except ValueError:
         return None
     if not isinstance(data, dict):
         return None

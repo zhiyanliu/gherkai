@@ -140,6 +140,69 @@ def job_to_line(job: Job) -> str:
 
 
 # ============================================================================
+# 标准 JSON 的读法
+# ============================================================================
+#
+# NaN、Infinity、-Infinity 三个字面量不属标准 JSON。下面几处读 worker 输出的 JSON 时共用这里的解析器钩子 `reject_non_json_constant`，
+# 这三个字面量出现在任何位置（含不认识的键里、被后一个重复键盖掉的值里）都按不是 JSON 处理：本文件读事件行（ADR 0024「事件的读法」条）、
+# `gherkai_runtime.compose` 读 worker 的能力自述与匹配查询的回答（ADR 0036「4.」「回答的读法」条）、`.github/scripts/worker_labels.py`
+# 读镜像里的能力自述。镜像的能力标注与对应关系记录经 `read_standard_json` 读，在钩子之外另核读出的值写得回标准 JSON 的 UTF-8 文本：读出的
+# 能力对象原样记进对应关系记录，记录由 `list-workers --json` 原样带出（ADR 0038「概念模型」节下「镜像标注」段校验规则末项、「SSM 参数与
+# 命名真源」节「对应关系记录的读写」段）。
+
+# `UnwritableJson.problem` 的两种取值：读出的值里有超出双精度浮点数范围、读成无穷的数字；字符串（含键）里有不成对的代理项
+NON_FINITE_NUMBER = "non_finite_number"
+LONE_SURROGATE = "lone_surrogate"
+
+
+class NonStandardJsonConstant(ValueError):
+    """JSON 文本里有 NaN、Infinity 或 -Infinity（`literal` 是读到的那一个）：由 `reject_non_json_constant` 在解析器里抛出，解析器原样
+    向外传出。"""
+
+    def __init__(self, literal: str) -> None:
+        self.literal = literal
+        super().__init__(f"{literal} 不属标准 JSON")
+
+
+class UnwritableJson(ValueError):
+    """按标准 JSON 读出的值写不回标准 JSON 的 UTF-8 文本（`read_standard_json`）：`problem` 是 `NON_FINITE_NUMBER` 或
+    `LONE_SURROGATE`。"""
+
+    def __init__(self, problem: str) -> None:
+        self.problem = problem
+        super().__init__(problem)
+
+
+def reject_non_json_constant(name: str) -> object:
+    """交给 `json.loads` 的 `parse_constant`：解析器读到 NaN、Infinity、-Infinity 时调用它，抛 `NonStandardJsonConstant`。"""
+    raise NonStandardJsonConstant(name)
+
+
+def read_standard_json(text: str) -> object:
+    """按标准 JSON 读一段文本，读出的值须写得回标准 JSON 的 UTF-8 文本。
+
+    读不成一律抛 ValueError：文本不是 JSON（`json.JSONDecodeError`）、有 NaN 一类字面量（`NonStandardJsonConstant`）、嵌套深到解析器
+    读不了；读出的值写不回时抛 `UnwritableJson`，两种情形都有时报 `NON_FINITE_NUMBER`。「写得回」按写记录与输出 JSON 时的序列化判定：
+    `json.dumps` 不收非有限数（`1e400` 这样的字面量读成无穷），写出的文本按 UTF-8 编码时不收不成对的代理项（`"\\ud800"` 这样的转义读出来
+    就是它）。"""
+    try:
+        value = json.loads(text, parse_constant=reject_non_json_constant)
+    except RecursionError as e:
+        raise ValueError("JSON 的嵌套超出解析器能读的层数") from e
+    try:
+        written = json.dumps(value, ensure_ascii=False, allow_nan=False)
+    except RecursionError as e:
+        raise ValueError("JSON 的嵌套超出解析器能读的层数") from e
+    except ValueError as e:  # 读出的值里有非有限数
+        raise UnwritableJson(NON_FINITE_NUMBER) from e
+    try:
+        written.encode("utf-8")
+    except UnicodeEncodeError as e:
+        raise UnwritableJson(LONE_SURROGATE) from e
+    return value
+
+
+# ============================================================================
 # worker → core：事件行的解析与协议核对（ADR 0024「事件的读法」条）
 # ============================================================================
 #
@@ -206,8 +269,8 @@ def event_from_line(line: str) -> Event:
     """
     _precheck_text(line)
     try:
-        value = json.loads(line, parse_constant=_reject_constant)
-    except json.JSONDecodeError as e:
+        value = json.loads(line, parse_constant=reject_non_json_constant)
+    except (json.JSONDecodeError, NonStandardJsonConstant) as e:
         raise EventProtocolViolation(_NOT_JSON) from e
     return _event_from_value(value)
 
@@ -228,11 +291,6 @@ def _precheck_text(line: str) -> None:
             depth -= 1
         elif (number := _JSON_NUMBER.match(line, m.start(), m.end())) and number.end() - number.start() > MAX_NUMBER_LITERAL_CHARS:
             raise EventProtocolViolation(_NUMBER_TOO_LONG)
-
-
-def _reject_constant(_name: str) -> object:
-    """JSON 解析器遇到 NaN、Infinity、-Infinity 时的钩子：这三个字面量不属 JSON（第 1 项），被盖掉的值与不认识的键里的同样触发。"""
-    raise EventProtocolViolation(_NOT_JSON)
 
 
 # ---- 违约句 ----

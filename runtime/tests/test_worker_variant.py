@@ -142,7 +142,8 @@ _ABSENT = object()   # 记录里没有 pushed_at 这个键
 
 @pytest.mark.parametrize("pushed_at", [_ABSENT, None, 5, ["x"]], ids=["absent", "null", "number", "array"])
 def test_a_push_time_that_is_not_a_string_is_carried_as_none(aws, pushed_at):
-    """推送时刻只用于说明：没有这个键或不是字符串时解析照常、带出 None，不使记录读不懂；协议版本不同时的说明因此写没有记下推送时刻。"""
+    """推送时刻只用于说明：没有这个键或不是字符串时解析照常、带出 None，不使记录读不懂，其余五个键齐全的记录照常解析到它登记的
+    revision；协议版本不同时的说明因此写没有记下推送时刻。"""
     from gherkai_runtime import data_versions
 
     recs = _seed(aws, variant="base")
@@ -152,7 +153,7 @@ def test_a_push_time_that_is_not_a_string_is_carried_as_none(aws, pushed_at):
     aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.worker_variant_key("novaact", "base")),
                              Value=json.dumps(rec), Type="String", Overwrite=True)
     r = _resolve(aws)["novaact"]
-    assert r.pushed_at is None
+    assert r.pushed_at is None and r.revision_arn == recs["novaact"]["revision_arn"]
     assert data_versions.variant_image_mismatch(r, backend=3) == (
         "变体 base 在 novaact 上的镜像的 worker 协议版本是 2，后端记下的是 3（没有记下这个镜像的推送时刻）")
 
@@ -555,7 +556,11 @@ def _unreadable(kind: str, rec: dict) -> str:
     raw = {"not_json": "{不是 JSON", "array": json.dumps([rec]), "deep": "[" * 100000}.get(kind)
     if raw is not None:
         return raw
+    if kind in _NON_STANDARD_TEXT:
+        return json.dumps(rec)[:-1] + _NON_STANDARD_TEXT[kind] + "}"
     rec = dict(rec)
+    if kind == "template_null":
+        return json.dumps({**rec, "template_arn": None})
     key, value = {
         "no_protocol": ("worker_protocol_version", None), "protocol_zero": ("worker_protocol_version", 0),
         "protocol_true": ("worker_protocol_version", True), "protocol_string": ("worker_protocol_version", "2"),
@@ -576,18 +581,29 @@ def _unreadable(kind: str, rec: dict) -> str:
     return json.dumps(rec)
 
 
+# 记录的文本按标准 JSON 读不成的几种（与能力标注同一种读法，ADR 0038「SSM 参数与命名真源」节「对应关系记录的读写」段）：在一条读得懂的
+# 记录的 JSON 文本上，末尾的 `}` 之前接上的那一段
+_NON_STANDARD_TEXT = {
+    "nan_in_an_unknown_key": ', "later": NaN', "infinity_nested": ', "later": [1, {"k": Infinity}]',
+    "negative_infinity": ', "later": -Infinity', "nan_overridden_by_a_later_key": ', "later": NaN, "later": 1',
+    "overflowing_number": ', "later": 1e400', "lone_surrogate_in_a_value": ', "later": "\\ud800"',
+    "lone_surrogate_in_a_key": ', "\\udc00": 1',
+}
+
 UNREADABLE = ("not_json", "array", "deep", "no_protocol", "protocol_zero", "protocol_true", "protocol_string", "protocol_float",
               "no_capabilities", "capabilities_array", "capabilities_string", "revision_family_and_number",
               "revision_family_only", "revision_of_another_engine", "revision_without_number", "revision_list",
-              "revision_empty", "digest_number", "digest_empty", "no_digest", "no_template", "template_empty")
+              "revision_empty", "digest_number", "digest_empty", "no_digest", "no_template", "template_empty", "template_null",
+              *_NON_STANDARD_TEXT)
 
 
 @pytest.mark.parametrize("kind", UNREADABLE)
 def test_an_unreadable_record_is_the_same_miss_as_a_missing_one(aws, kind):
     """记录读不懂（不是 JSON 对象；`revision_arn` 不是本引擎 family 的完整 revision ARN——只写 `<family>:<编号>` 或裸的 family 名的，
-    交给 ECS 会被解析成那个编号或最新的 ACTIVE revision；`digest` 不是非空字符串；`template_arn` 缺席或为空；协议版本缺席或不是正整数；
-    能力缺席或不是对象）：提交时按这个引擎没有可用的镜像处理，与记录缺失同一句说明（ADR 0038「运行时与 preflight」节存在性一项）；
-    读不懂的值不交给 ECS 与 ECR 的请求。"""
+    交给 ECS 会被解析成那个编号或最新的 ACTIVE revision；`digest` 不是非空字符串；`template_arn` 缺席、为空或为 null；协议版本缺席或
+    不是正整数；能力缺席或不是对象；文本按标准 JSON 读不成：任何位置有 NaN 一类字面量、超出双精度浮点数范围的数字或不成对的代理项）：
+    提交时按这个引擎没有可用的镜像处理，与记录缺失同一句说明（ADR 0038「运行时与 preflight」节存在性一项）；读不懂的值不交给 ECS 与
+    ECR 的请求。"""
     recs = _seed(aws, variant="base")
     path = names.ssm_path(_PREFIX, names.worker_variant_key("novaact", "base"))
     aws["ssm"].put_parameter(Name=path, Value=_unreadable(kind, recs["novaact"]), Type="String", Overwrite=True)

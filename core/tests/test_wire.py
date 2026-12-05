@@ -1164,3 +1164,60 @@ def test_raise_for_worker_exit_label_names_the_transport_field():
     assert not isinstance(sub.value, WorkerNetworkError)  # 非 80 不进 network_error 分类
     with pytest.raises(RuntimeError, match=r"exitCode=137\b"):
         raise_for_worker_exit(137, code_label="exitCode")
+
+
+# ---- 标准 JSON 的读法（read_standard_json：镜像的能力标注与对应关系记录共用，ADR 0038「概念模型」节下「镜像标注」段校验规则末项）----
+_OBJECT = '{"engine": "novaact", "targets": [{"device": "desktop", "ui_kinds": ["web"]}]'   # 一个对象去掉末尾的 }
+
+
+def test_standard_json_is_read_as_written():
+    """标准 JSON 照常读出；`\\ud83d\\ude00` 这样成对的代理项读成一个字符，写得回 UTF-8；整数的位数在解析器的上限之内照常读出。"""
+    from gherkai_core.wire import read_standard_json
+
+    assert read_standard_json(_OBJECT + ', "later": [1.5, null, true, "\\ud83d\\ude00", 123456789012345678901234567890]}') == {
+        "engine": "novaact", "targets": [{"device": "desktop", "ui_kinds": ["web"]}],
+        "later": [1.5, None, True, "\U0001F600", 123456789012345678901234567890]}
+
+
+@pytest.mark.parametrize("text", [
+    _OBJECT + ', "later": NaN}', _OBJECT + ', "later": Infinity}', _OBJECT + ', "later": [-Infinity]}',
+    _OBJECT + ', "later": NaN, "later": 1}',
+], ids=["nan", "infinity", "negative-infinity-nested", "nan-overridden-by-a-later-key"])
+def test_non_json_literals_anywhere_are_not_json(text):
+    """NaN、Infinity、-Infinity 出现在任何位置（不认识的键里、嵌套里、被后一个重复键盖掉的值里）都按不是 JSON：抛
+    `NonStandardJsonConstant`，点名读到的那一个；它是 ValueError，不是 `UnwritableJson`。"""
+    from gherkai_core.wire import NonStandardJsonConstant, UnwritableJson, read_standard_json
+
+    with pytest.raises(NonStandardJsonConstant) as e:
+        read_standard_json(text)
+    assert e.value.literal in ("NaN", "Infinity", "-Infinity") and e.value.literal in text
+    assert isinstance(e.value, ValueError) and not isinstance(e.value, UnwritableJson)
+
+
+@pytest.mark.parametrize("text, problem", [
+    (_OBJECT + ', "later": 1e400}', "non_finite_number"),
+    (_OBJECT + ', "later": [-1e400]}', "non_finite_number"),
+    (_OBJECT + ', "note": "\\ud800"}', "lone_surrogate"),
+    (_OBJECT + ', "\\udc00": 1}', "lone_surrogate"),
+    (_OBJECT + ', "note": "a\\ude00b"}', "lone_surrogate"),
+    (_OBJECT + ', "note": "\\ud800", "n": 1e400}', "non_finite_number"),
+], ids=["overflow", "negative-overflow-nested", "lone-high-surrogate", "lone-low-surrogate-in-a-key",
+        "lone-low-surrogate-inside", "both-reports-the-number"])
+def test_values_that_cannot_be_written_back_as_standard_json_utf8_text_are_rejected(text, problem):
+    """读得出、写不回标准 JSON 的 UTF-8 文本：超出双精度浮点数范围、读成无穷的数字字面量，字符串或键里不成对的代理项。抛
+    `UnwritableJson`，`problem` 是哪一种，两种都有时报数字那一种。"""
+    from gherkai_core.wire import UnwritableJson, read_standard_json
+
+    with pytest.raises(UnwritableJson) as e:
+        read_standard_json(text)
+    assert e.value.problem == problem
+
+
+def test_text_that_is_not_json_or_nested_too_deep_raises_value_error():
+    """不是 JSON 与嵌套深到解析器读不了，都抛 ValueError（调用方只接一种异常），不是 RecursionError。"""
+    from gherkai_core.wire import UnwritableJson, read_standard_json
+
+    for text in ("{不是 JSON", "[" * 100000 + "]" * 100000, "1" * 5000):
+        with pytest.raises(ValueError) as e:
+            read_standard_json(text)
+        assert not isinstance(e.value, UnwritableJson), text

@@ -52,14 +52,19 @@ class LabelError(Exception):
     """算不出两个标注的取值；消息写给执行构建的人看。"""
 
 
-def protocol_version() -> int:
-    """core 的 worker 协议版本常量，从本仓库的 core 源码目录 import。"""
+def _wire():
+    """core 的 wire 模块，从本仓库的 core 源码目录 import：协议版本常量与标准 JSON 的读法都取自它。"""
     core = str(REPO / "core")
     if core not in sys.path:
         sys.path.insert(0, core)
-    from gherkai_core.wire import WORKER_PROTOCOL_VERSION
+    from gherkai_core import wire
 
-    return WORKER_PROTOCOL_VERSION
+    return wire
+
+
+def protocol_version() -> int:
+    """core 的 worker 协议版本常量。"""
+    return _wire().WORKER_PROTOCOL_VERSION
 
 
 def capabilities_label(self_description: object, engine: str) -> dict:
@@ -93,15 +98,13 @@ def read_self_description(engine: str, image: str) -> object:
     proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=False)
     if proc.returncode != 0:
         raise LabelError(f"在镜像 {image} 里执行 {engine} worker 的能力自述失败，退出码 {proc.returncode}")
+    wire = _wire()
     try:
-        return json.loads(proc.stdout.decode("utf-8"), parse_constant=_reject_non_json_constant)
+        return json.loads(proc.stdout.decode("utf-8"), parse_constant=wire.reject_non_json_constant)
+    except wire.NonStandardJsonConstant as e:
+        raise LabelError(f"镜像 {image} 里 {engine} worker 的能力自述不是 JSON：其中的 {e.literal} 不属标准 JSON") from None
     except ValueError as e:  # UnicodeDecodeError 也是 ValueError 的子类
         raise LabelError(f"镜像 {image} 里 {engine} worker 的能力自述不是 JSON：{e}") from None
-
-
-def _reject_non_json_constant(name: str) -> object:
-    """JSON 解析器遇到 NaN、Infinity、-Infinity 时的钩子：抛 ValueError，句子点名是哪一个，解析器原样向外传出。"""
-    raise ValueError(f"其中的 {name} 不属标准 JSON")
 
 
 def main(argv: list[str] | None = None) -> int:

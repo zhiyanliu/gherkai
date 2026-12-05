@@ -59,13 +59,14 @@ ARG WORKER_CAPABILITIES
 # 相等（对象不计键的次序）；自述里别的键不比。漏 build-arg（选了 index 却没给版本 / 选了 local 却没给 wheel / 没给两个标注的
 # 取值，说明只点名没给的那几个）或取值与自述不一致都在此 fail-loud，不拖到推送或 Fargate 启动期。写成一行的 `python -c`：经典
 # builder 不认 RUN 的 heredoc；一行里写不了 try 语句，能力标注参数的解析经 exec 执行，不是 JSON 时取 None、落到「应是 JSON 对象」那句。
+# 能力标注参数按标准 JSON 读：NaN、Infinity、-Infinity 经解析器的钩子同样算不是 JSON，与 midscene 的 JSON.parse 结论相同。
 # 两条 ARG 排在这条 RUN 与 LABEL 之前：stage 里先引用、后声明的构建参数展开成空串。cli/tests/test_image_labels.py 离线执行这一步。
 RUN python -c "import json, os, subprocess, sys; \
 v = os.environ.get('WORKER_PROTOCOL_VERSION', ''); c = os.environ.get('WORKER_CAPABILITIES', ''); \
 miss = [n for n, x in (('WORKER_PROTOCOL_VERSION', v), ('WORKER_CAPABILITIES', c)) if not x]; \
 miss and sys.exit('没有给构建参数 ' + ' 与 '.join(miss) + '。两个镜像标注的取值都以构建参数传入：在仓库根目录下用 .github/scripts/image_gate.sh 构建；或先只构建安装阶段，用 .github/scripts/worker_labels.py 从这份镜像算出两个取值再传入，步骤见 .github/workflows/README.md'); \
 s = json.loads(subprocess.run([sys.executable, '-m', 'gherkai_worker_novaact', '--capabilities'], check=True, stdout=subprocess.PIPE).stdout); \
-exec('try: caps = json.loads(c)\nexcept ValueError: caps = None'); \
+exec('def nan(n):\n raise ValueError(n)\ntry: caps = json.loads(c, parse_constant=nan)\nexcept ValueError: caps = None'); \
 isinstance(caps, dict) and 'engine' in caps and 'targets' in caps or sys.exit('构建参数 WORKER_CAPABILITIES 应是带 engine 与 targets 的 JSON 对象，收到的是 ' + c); \
 same = lambda a, b: json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True); \
 bad = ([] if v == str(s.get('schema_version')) else ['协议版本标注是 ' + v + '，自述的 schema_version 是 ' + json.dumps(s.get('schema_version'))]) \

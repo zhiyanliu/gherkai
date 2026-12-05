@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import io
 import json
 import shutil
 import subprocess
@@ -264,28 +265,44 @@ def test_push_returns_the_digest_of_the_result_line_and_still_shows_the_output(t
     pytest.param(_push_stdout(tag="other"), id="another_tag"),
 ])
 def test_push_without_exactly_one_result_line_raises(tmp_path, monkeypatch, stdout):
-    """以 0 退出、输出里没有恰好一行这次推送的推送结果 → `PushDigestNotFound`，说明写明没有从推送输出里取到摘要。"""
+    """以 0 退出、输出里没有恰好一行这次推送的推送结果 → `PushDigestNotFound`，说明写明执行了哪条命令、要找的是哪种形态的一行、没有
+    从推送输出里取到摘要，以这一句结束（push-worker 在它之后接上没有注册、没有写记录）。"""
     fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": stdout}})
-    with pytest.raises(PushDigestNotFound, match="没有从推送输出里取到这次推上去的镜像的摘要"):
+    with pytest.raises(PushDigestNotFound) as exc:
         fake.engine.push(f"{ECR_REPO}:login")
+    assert str(exc.value) == _digest_not_found(fake, f"{ECR_REPO}:login", "login")
 
 
-def _terminal_push_output(*, tag: str = "login", digest: str) -> str:
+def _digest_not_found(fake: "_Fake", ref: str, tag: str) -> str:
+    """推送输出里取不到摘要时 `PushDigestNotFound` 的整句（写出样例，不取自被测的代码）。"""
+    return (f"`{fake.engine.binary} push {ref}` 以 0 结束，但输出里没有恰好一行「{tag}: digest: sha256:<64 位十六进制> size: <字节数>」"
+            f"形态的推送结果，没有从推送输出里取到这次推上去的镜像的摘要。")
+
+
+def _terminal_push_output(*, tag: str = "login", digest: str, result_lead: str = "") -> str:
     """容器引擎在终端里推送时写出的内容（照 Docker 29 在伪终端上的真实形态摆）：各层的状态与进度行靠光标上移、清行在原地改写；结果行在
-    最后。它写的是换行，伪终端把换行转成回车加换行交给读的一方。"""
+    最后，`result_lead` 是同一行里排在它前面的内容。它写的是换行，伪终端把换行转成回车加换行交给读的一方。"""
     up, clear = "\x1b[1A", "\x1b[2K"
     return ("The push refers to repository [r]\n"
             "5f70bf18a086: Preparing \n"
             f"{up}{clear}\r5f70bf18a086: Pushing [=====>     ]  1.2MB/3MB\n"
             f"{up}{clear}\r5f70bf18a086: Pushing [==========>]    3MB/3MB\n"
             f"{up}{clear}\r5f70bf18a086: Pushed \n"
-            f"{tag}: digest: {digest} size: 741\n")
+            f"{result_lead}{tag}: digest: {digest} size: 741\n")
 
 
-def test_push_on_a_terminal_shows_what_the_engine_shows_there_and_takes_the_digest_from_it(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("result_lead", [
+    pytest.param("", id="result_line_on_its_own"),
+    # 结果行前面紧跟一个清行的控制序列，同一行、没有回车：去掉控制序列之后才是结果行
+    pytest.param("\x1b[2K", id="clear_line_sequence_before_it"),
+    # 结果行与前面的进度文字在同一个换行段里、以回车隔开（原地改写）：按回车与换行切开之后才是结果行
+    pytest.param("进度文字\r", id="carriage_return_inside_the_line"),
+])
+def test_push_on_a_terminal_shows_what_the_engine_shows_there_and_takes_the_digest_from_it(tmp_path, monkeypatch, capsys,
+                                                                                           result_lead):
     """使用者的标准输出是终端时，容器引擎的标准输出接在伪终端上（它照在终端里那样输出进度）：转给使用者的是它输出的原样，连同控制
-    序列；摘要取自同一份输出，去掉控制序列之后的结果行。标准错误照旧转出去。"""
-    shown_on_terminal = _terminal_push_output(digest=D2)
+    序列；摘要取自同一份输出：去掉控制序列、按回车与换行切开之后的结果行。标准错误照旧转出去。"""
+    shown_on_terminal = _terminal_push_output(digest=D2, result_lead=result_lead)
     fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": "容器引擎没有看到终端\n", "stderr": "a warning\n",
                                                   "stdout_on_terminal": shown_on_terminal}})
     monkeypatch.setattr(container, "_output_goes_to_a_terminal", lambda: True)
@@ -309,11 +326,40 @@ def test_push_not_on_a_terminal_gives_the_engine_a_pipe(tmp_path, monkeypatch, c
     pytest.param(_terminal_push_output(tag="other", digest=D1), id="another_tag"),
 ])
 def test_push_on_a_terminal_without_exactly_one_result_line_raises(tmp_path, monkeypatch, output):
-    """伪终端下同一条规则：以 0 退出而去掉控制序列之后没有恰好一行这次推送的结果 → `PushDigestNotFound`。"""
+    """伪终端下同一条规则：以 0 退出而去掉控制序列之后没有恰好一行这次推送的结果 → `PushDigestNotFound`，与接管道时同一句。"""
     fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout_on_terminal": output}})
     monkeypatch.setattr(container, "_output_goes_to_a_terminal", lambda: True)
-    with pytest.raises(PushDigestNotFound, match="没有从推送输出里取到这次推上去的镜像的摘要"):
+    with pytest.raises(PushDigestNotFound) as exc:
         fake.engine.push(f"{ECR_REPO}:login")
+    assert str(exc.value) == _digest_not_found(fake, f"{ECR_REPO}:login", "login")
+
+
+class _TerminalStdout(io.StringIO):
+    """使用者的标准输出是终端：`isatty()` 为真，写进来的内容留着读回。"""
+
+    def isatty(self) -> bool:
+        return True
+
+
+class _PipedStdin(io.StringIO):
+    """使用者的标准输入不是终端。"""
+
+    def isatty(self) -> bool:
+        return False
+
+
+def test_a_terminal_on_the_users_standard_output_puts_the_engines_standard_output_on_a_pseudo_terminal(tmp_path, monkeypatch):
+    """判断看的是使用者的标准输出：它是终端（标准输入不是）时 `push` 把容器引擎的标准输出接在伪终端上，容器引擎看到的是终端、给出它在
+    终端里的那一份输出；这一份原样转给使用者，摘要取自其中。不替换这一判断，从使用者的标准输出起核到容器引擎拿到的是什么。"""
+    pytest.importorskip("pty", reason="这个平台没有伪终端（pty 模块导入不了），推送输出只接管道")
+    fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": _push_stdout(digest=D1),
+                                                  "stdout_on_terminal": _terminal_push_output(digest=D2)}})
+    shown = _TerminalStdout()
+    monkeypatch.setattr(container.sys, "stdout", shown)
+    monkeypatch.setattr(container.sys, "stdin", _PipedStdin())
+    assert container._output_goes_to_a_terminal() is True
+    assert fake.engine.push(f"{ECR_REPO}:login") == D2
+    assert shown.getvalue() == _terminal_push_output(digest=D2).replace("\n", "\r\n")
 
 
 def test_push_failure_on_a_terminal_raises_container_error_with_the_engines_words(tmp_path, monkeypatch):

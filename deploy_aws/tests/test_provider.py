@@ -2599,6 +2599,12 @@ def _without(labels: dict, key: str) -> dict:
     return {k: v for k, v in labels.items() if k != key}
 
 
+def _with_capabilities_text(engine: str, extra: str) -> dict:
+    """发布的基础镜像带的两个标注，能力标注的 JSON 文本在末尾的 `}` 之前接上 `extra`（原样的一段 JSON 文本）。"""
+    labels = _base_labels(engine)
+    return {**labels, "gherkai.worker-capabilities": labels["gherkai.worker-capabilities"][:-1] + extra + "}"}
+
+
 @pytest.mark.parametrize("data_versions, last, flag, unmet", _PROTOCOL_CHANGES[:2])
 @pytest.mark.parametrize("engine, labels, said", [
     pytest.param("novaact", _without(_base_labels("novaact"), "gherkai.worker-protocol-version"),
@@ -2611,6 +2617,16 @@ def _without(labels: dict, key: str) -> dict:
     pytest.param("midscene", _without(_base_labels("midscene"), "gherkai.worker-capabilities"),
                  f"镜像 {_base_ref('midscene')} 的元数据里没有能力标注（gherkai.worker-capabilities），读不出镜像的能力。"
                  f"gherkai 发布的基础镜像带这个标注，以它为 FROM 构建的镜像会继承。没有推送这个镜像。", id="no-capability-label"),
+    # 能力标注按标准 JSON 读，读出的对象须写得回标准 JSON 的 UTF-8 文本（与推送同一处规则）：在 cdk 之前就拒绝
+    pytest.param("novaact", _with_capabilities_text("novaact", ', "later_key": NaN'),
+                 f"镜像 {_base_ref('novaact')} 的能力标注（gherkai.worker-capabilities）不是 JSON 对象。没有推送这个镜像。",
+                 id="capabilities-with-nan"),
+    pytest.param("novaact", _with_capabilities_text("novaact", ', "later_key": 1e400'),
+                 f"镜像 {_base_ref('novaact')} 的能力标注（gherkai.worker-capabilities）里有超出双精度浮点数范围的数字。没有推送这个镜像。",
+                 id="capabilities-with-an-overflowing-number"),
+    pytest.param("midscene", _with_capabilities_text("midscene", ', "note": "\\ud800"'),
+                 f"镜像 {_base_ref('midscene')} 的能力标注（gherkai.worker-capabilities）的字符串里有不成对的代理项。没有推送这个镜像。",
+                 id="capabilities-with-a-lone-surrogate"),
 ])
 def test_a_base_image_with_labels_out_of_contract_ends_with_exit_2_and_says_where(
         cdk, df, monkeypatch, capsys, data_versions, last, flag, unmet, engine, labels, said):
