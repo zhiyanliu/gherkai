@@ -670,13 +670,14 @@ _VISIBLE_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
 
 
 def _visible(text: str) -> str:
-    """把一段文字里的控制字符与不显示的格式字符（Unicode 类别 Cc、Cf）写成看得见的转义，其余照原样：换行、回车、制表符写成 `\\n`、
-    `\\r`、`\\t`，别的写成 `\\xNN` 或 `\\uNNNN`。"""
+    """把一段文字里的控制字符、不显示的格式字符与 Unicode 的行分隔符、段落分隔符（类别 Cc、Cf、Zl、Zp）写成看得见的转义，其余照
+    原样：换行、回车、制表符写成 `\\n`、`\\r`、`\\t`，别的写成 `\\xNN` 或 `\\uNNNN`。按行读的一方把 U+2028、U+2029 也当作换行，
+    留着它们一句说明就被读成两行。"""
     out: list[str] = []
     for ch in text:
         if ch in _VISIBLE_ESCAPES:
             out.append(_VISIBLE_ESCAPES[ch])
-        elif unicodedata.category(ch) in ("Cc", "Cf"):
+        elif unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
             out.append(f"\\x{ord(ch):02x}" if ord(ch) < 0x100 else f"\\u{ord(ch):04x}")
         else:
             out.append(ch)
@@ -1152,7 +1153,7 @@ def match_deterministic(engine: str, items: list[dict], *, cli_version: str | No
         problem = _match_answer_problem(probe)
         if problem:
             raise WorkerAnswerError(engine, f"引擎 {engine} 的 {what}的第 {i} 条回答{problem}")
-    return probes
+    return [_match_answer_known_part(probe) for probe in probes]
 
 
 def _is_string_list(value) -> bool:
@@ -1160,25 +1161,45 @@ def _is_string_list(value) -> bool:
 
 
 def _match_answer_problem(probe) -> str | None:
-    """匹配查询的一条回答哪一处不合约定（接在「第 N 条回答」之后的半句）；是 null 或三种命中结果之一时为 None。三种结果按读的一方
-    分辨它们的次序核：命中多条（`conflict` 是字符串数组）、命中而关键字不符（`keyword_mismatch` 是字符串、`keywords` 是字符串数组）、
-    命中（`pattern` 与 `description` 都是字符串）。"""
+    """匹配查询的一条回答哪一处不合约定（接在「第 N 条回答」之后的半句）；是 null 或三种命中结果之一时为 None。先核出现了的每个
+    已知键的类型（`pattern`、`description`、`keyword_mismatch` 是字符串，`conflict`、`keywords` 是字符串数组），不看这条回答属哪一种
+    结果：读的一方拿这些键作映射的键、拼进说明，哪一个类型不对都会以解释器的报错结束。再按读的一方分辨三种结果的次序核该有的键：
+    命中多条（`conflict`）、命中而关键字不符（`keyword_mismatch` 加 `keywords`）、命中（`pattern` 加 `description`）。"""
     if probe is None:
         return None
     if not isinstance(probe, dict):
         return "不是 JSON 对象或 null"
+    for key in _MATCH_ANSWER_STRING_KEYS:
+        if key in probe and not isinstance(probe[key], str):
+            return f"的 {key} 不是字符串"
+    for key in _MATCH_ANSWER_STRING_LIST_KEYS:
+        if key in probe and not _is_string_list(probe[key]):
+            return f"的 {key} 不是字符串数组"
     if "conflict" in probe:
-        return None if _is_string_list(probe["conflict"]) else "的 conflict 不是字符串数组"
-    if "keyword_mismatch" in probe:
-        if not isinstance(probe["keyword_mismatch"], str):
-            return "的 keyword_mismatch 不是字符串"
-        return None if _is_string_list(probe.get("keywords")) else "的 keywords 不是字符串数组"
-    if "pattern" in probe:
-        for key in ("pattern", "description"):
-            if not isinstance(probe.get(key), str):
-                return f"的 {key} 不是字符串"
         return None
+    if "keyword_mismatch" in probe:
+        return None if "keywords" in probe else "的 keywords 不是字符串数组"
+    if "pattern" in probe:
+        return None if "description" in probe else "的 description 不是字符串"
     return "不带 pattern、conflict、keyword_mismatch 中的任何一个键"
+
+
+_MATCH_ANSWER_STRING_KEYS = ("pattern", "description", "keyword_mismatch")
+_MATCH_ANSWER_STRING_LIST_KEYS = ("conflict", "keywords")
+# 三种命中结果各自的键，次序是读的一方分辨它们的次序
+_MATCH_ANSWER_KINDS = (("conflict",), ("keyword_mismatch", "keywords"), ("pattern", "description"))
+
+
+def _match_answer_known_part(probe: dict | None) -> dict | None:
+    """一条已核过的回答里属于它那一种结果的键，别的键不带出去（不认识的键忽略，ADR 0036「4.」「回答的读法」）。worker 多给的键
+    留在结果里，会被读的一方当成自己的键：`requires` 是命令行工具按 scope 的目标补上的，不取自 worker 的回答；带着 `conflict` 的
+    回答里另有 `pattern` 时，读的一方会把它当成一次命中去查目标。"""
+    if probe is None:
+        return None
+    for keys in _MATCH_ANSWER_KINDS:
+        if keys[0] in probe:
+            return {key: probe[key] for key in keys}
+    raise AssertionError("先经 _match_answer_problem 核过的回答必属三种结果之一")
 
 
 def make_resolver(engines: dict[str, Engine]):

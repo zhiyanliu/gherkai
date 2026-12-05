@@ -79,7 +79,10 @@ if flag == "--match-steps":
                      "match_object": "{}", "match_too_few": "[]", "match_string_item": json.dumps(["x" for _ in items]),
                      "match_pattern_list": json.dumps([{"pattern": ["p"], "description": "d"} for _ in items]),
                      "match_keywords_string": json.dumps([{"keyword_mismatch": "p", "keywords": "Given"} for _ in items]),
-                     "match_unknown_shape": json.dumps([{"x": 1} for _ in items])}
+                     "match_unknown_shape": json.dumps([{"x": 1} for _ in items]),
+                     "match_conflict_and_pattern_list": json.dumps([{"conflict": ["a", "b"], "pattern": ["p"]} for _ in items]),
+                     "match_hit_with_extra_keys": json.dumps([{"pattern": "^x$", "description": "d", "requires": 1,
+                                                               "a_key_this_cli_does_not_know": [1]} for _ in items])}
     print(MATCH_ANSWERS.get(mode, json.dumps([None for _ in items])))
     sys.exit(0)
 sys.exit(1)
@@ -582,6 +585,7 @@ def test_match_answer_that_is_not_standard_json_degrades_plan(state, why, tmp_pa
     ("match_pattern_list", "的第 1 条回答的 pattern 不是字符串"),
     ("match_keywords_string", "的第 1 条回答的 keywords 不是字符串数组"),
     ("match_unknown_shape", "的第 1 条回答不带 pattern、conflict、keyword_mismatch 中的任何一个键"),
+    ("match_conflict_and_pattern_list", "的第 1 条回答的 pattern 不是字符串"),
 ])
 @pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
 def test_match_answer_out_of_contract_ends_plan_with_exit_2(state, problem, as_json, tmp_path, monkeypatch, capsys, worker_env):
@@ -594,6 +598,26 @@ def test_match_answer_out_of_contract_ends_plan_with_exit_2(state, problem, as_j
     assert m.main(["plan", str(feat), *(["--json"] if as_json else [])]) == 2
     cap = capsys.readouterr()
     assert (cap.out, cap.err) == ("", f"向引擎 worker 查询确定性 step 失败，plan 拒绝出结果：引擎 novaact 的 确定性 step 查询{problem}\n")
+
+
+@pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+def test_plan_takes_only_the_keys_of_a_hit_from_the_match_answer(as_json, tmp_path, monkeypatch, capsys, worker_env):
+    """一条命中的回答里多出的键不带进 plan 的结果（不认识的键忽略，ADR 0036「4.」「回答的读法」）：worker 多给了 `requires`（这个键由
+    命令行工具按 scope 的目标补上，不取自回答）与一个不认识的键，plan 照常以退出码 0 结束；--json 里这条 step 的 deterministic 只有
+    命中的两个键，人读形态的标注不带运行期前提的半句。"""
+    worker_env("novaact", "match_hit_with_extra_keys")
+    monkeypatch.chdir(tmp_path)
+    feat = tmp_path / "n.feature"
+    feat.write_text('@engine:novaact\nFeature: f\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
+    assert m.main(["plan", str(feat), *(["--json"] if as_json else [])]) == 0
+    cap = capsys.readouterr()
+    assert cap.err == ""
+    if as_json:
+        step = json.loads(cap.out)["jobs"][0]["scenarios"][0]["steps"][0]
+        assert step["deterministic"] == {"pattern": "^x$", "description": "d"}
+    else:
+        marked = [line for line in cap.out.splitlines() if "← 确定性" in line]
+        assert len(marked) == 1 and marked[0].endswith("← 确定性: d"), cap.out
 
 
 def test_plan_relays_the_match_query_refusal_without_a_trailing_blank_line(tmp_path, monkeypatch, capsys, worker_env):

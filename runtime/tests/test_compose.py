@@ -1194,8 +1194,9 @@ def test_output_that_is_not_json_for_other_reasons_does_not_name_a_literal(monke
     (b"abc\rxyz\x1b[31mred\n", "abc\\rxyz\\x1b[31mred"),
     # 开头的 U+FEFF 看不见：写成转义，读的人看得出这份输出为什么不是合法 JSON
     (b"\xef\xbb\xbf{}\n", "\\ufeff{}"),
+    ("first\u2028second\u2029third\x85fourth".encode("utf-8"), "first\\u2028second\\u2029third\\x85fourth"),
 ], ids=["not-utf-8", "cut-inside-a-character", "undecodable-byte-at-the-cut", "ends-inside-a-character", "several-lines",
-        "surrounding-spaces", "carriage-return-and-escape-sequence", "byte-order-mark"])
+        "surrounding-spaces", "carriage-return-and-escape-sequence", "byte-order-mark", "unicode-line-separators"])
 def test_output_head_is_shown_as_decoded_text_in_corner_brackets(monkeypatch, novaact_env_cmd, fresh_caps_cache, out, shown):
     """输出不是合法 JSON 时说明里附带的开头是解码之后的文字，前后用「」括起，不是解释器的字节串写法（这一句会到使用方终端）：截取前
     200 个字节、截在字符边界上，按 UTF-8 解码，worker 输出里解不了的字节换成替换符；括号里始终是一行，换行、制表符、别的控制字符与
@@ -1244,6 +1245,13 @@ def test_match_answer_not_one_object_or_null_per_step_is_out_of_contract(monkeyp
     ({"keyword_mismatch": "p", "keywords": "Given"}, "的 keywords 不是字符串数组"),
     ({"x": 1}, "不带 pattern、conflict、keyword_mismatch 中的任何一个键"),
     ({}, "不带 pattern、conflict、keyword_mismatch 中的任何一个键"),
+    # 已知键的类型不看这条回答属哪一种结果：带着合约定的 conflict，另一个已知键类型不对同样不合
+    ({"conflict": ["a", "b"], "pattern": ["p"]}, "的 pattern 不是字符串"),
+    ({"conflict": ["a", "b"], "description": 1}, "的 description 不是字符串"),
+    ({"conflict": ["a", "b"], "keywords": "Given"}, "的 keywords 不是字符串数组"),
+    ({"keyword_mismatch": "p", "keywords": ["Given"], "pattern": 7}, "的 pattern 不是字符串"),
+    ({"pattern": "p", "description": "d", "conflict": "a"}, "的 conflict 不是字符串数组"),
+    ({"pattern": "p", "description": "d", "keyword_mismatch": None}, "的 keyword_mismatch 不是字符串"),
 ])
 def test_match_answer_entry_that_is_none_of_the_three_results_is_out_of_contract(monkeypatch, novaact_env_cmd, entry, problem):
     """一条回答是对象而不是三种命中结果之一（ADR 0036「4.」：命中是 pattern 与 description 两个字符串，命中多条是 conflict 字符串数组，
@@ -1262,9 +1270,16 @@ def test_match_answer_of_one_object_or_null_per_step_is_returned(monkeypatch, no
 
     answer = [None, {"pattern": "p", "description": "d"}, {"conflict": ["a", "b"]},
               {"keyword_mismatch": "p", "keywords": ["Given", "When"]},
-              {"pattern": "p", "description": "d", "a_key_this_cli_does_not_know": [1]}]   # 不认识的键忽略
+              {"pattern": "p", "description": "d", "a_key_this_cli_does_not_know": [1]},   # 不认识的键忽略：不带出去
+              {"pattern": "p", "description": "d", "requires": 1},              # requires 由命令行工具补，不取自回答
+              {"conflict": ["a", "b"], "pattern": "p", "description": "d"},     # 命中多条排在前：别的结果的键不带出去
+              {"keyword_mismatch": "p", "keywords": ["Given"], "pattern": "q", "description": "d"}]
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(json.dumps(answer).encode("utf-8")))
-    assert compose.match_deterministic("novaact", [{"keyword": None, "text": f"s{i}"} for i in range(5)], cli_version=_CLI) == answer
+    got = compose.match_deterministic("novaact", [{"keyword": None, "text": f"s{i}"} for i in range(8)], cli_version=_CLI)
+    assert got == [None, {"pattern": "p", "description": "d"}, {"conflict": ["a", "b"]},
+                   {"keyword_mismatch": "p", "keywords": ["Given", "When"]},
+                   {"pattern": "p", "description": "d"}, {"pattern": "p", "description": "d"}, {"conflict": ["a", "b"]},
+                   {"keyword_mismatch": "p", "keywords": ["Given"]}]
 
 
 @pytest.mark.parametrize("stderr, tail", [
