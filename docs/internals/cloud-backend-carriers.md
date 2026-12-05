@@ -56,7 +56,7 @@
 
 **③ 不能提前到 ② 之前**：`push-worker` / `list-workers` 各自带同一道 skew 闸（`workers._skew_gate`）拦截此情形：CLI 新于后端时以退出码 2 结束，并输出一行以「不提供放行选项的原因：」开头的说明。`gherkai deploy` 的后三步不经 `push-worker` 的前置：开头另读一次数据版本参数、与本次部署的三个常量比，比不上或读取失败即后三步都不做（`workers.run_deploy_steps`，退出码与提示见下段；理由见 [ADR 0038](../adr/0038-worker-image-delivery.md)「命令族」节 `push-worker` 与 `list-workers` 的前置条）。
 
-**② 内部的顺序同样固定**：第 1 步（把模板 revision ARN 登记进 SSM）是 **stack 资源**、随 cdk 事务；第 2/3/4 步在 cdk 之后执行。故 cdk 成功而后三步失败 → 以退出码 **1** 结束，且提示「stack 已生效；worker 镜像步骤未完成。排除上面的原因之后可以重新执行 `gherkai deploy --prefix P --region R …`。」（P、R 是这次部署的前缀与 region，部署时给过 `--profile` 的另带它）——归并为 2（语义是「什么都没发生」）会误导。例外是后三步开头重读数据版本比不上：退出码同样是 **1**，说明陈述 stack 已生效、后端现在记下的值与本次部署的值、后三步都没有做，**不给**重新执行的提示；这次读取本身失败时照上面那句提示。权威与理由：[ADR 0038](../adr/0038-worker-image-delivery.md)「四步的失败语义」。
+**② 内部的顺序同样固定**：第 1 步（把模板 revision ARN 登记进 SSM）是 **stack 资源**、随 cdk 事务；第 2/3/4 步在 cdk 之后执行。故 cdk 成功而后三步失败 → 以退出码 **1** 结束，且提示「stack 已生效；worker 镜像步骤未完成。排除上面的原因之后可以重新执行 `gherkai deploy --provider N --prefix P --region R …`。」（N 是选中部署 provider 的 entry point 名，如 `aws`；P、R 是这次部署的前缀与 region；这次部署解析出了 profile（命令行选项或环境变量 `AWS_PROFILE`）时另带 `--profile`）——归并为 2（语义是「什么都没发生」）会误导。例外是后三步开头重读数据版本比不上：退出码同样是 **1**，说明陈述 stack 已生效、后端现在记下的值与本次部署的值、后三步都没有做，**不给**重新执行的提示；这次读取本身失败时照上面那句提示。权威与理由：[ADR 0038](../adr/0038-worker-image-delivery.md)「四步的失败语义」。
 
 操作步骤与命令样例不在本文重复，见 [`docs/user-guide/cloud-backend.md`](../user-guide/cloud-backend.md)（版本与升级、worker 镜像 variant 两节）。
 

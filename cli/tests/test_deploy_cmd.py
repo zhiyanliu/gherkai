@@ -117,15 +117,82 @@ def test_provider_load_failure_is_named_not_traceback(monkeypatch, capsys):
 
 
 def test_entry_point_class_gets_instantiated(monkeypatch):
-    """entry point 指向**类**（真 provider 就是 `…cli:Provider`）→ 前端实例化它；指向现成对象则原样用。"""
+    """entry point 指向**类**（真 provider 就是 `…cli:Provider`）→ 前端实例化它；指向现成对象则原样用。两种都交回选中的 entry point
+    名。"""
     _patch_eps(monkeypatch, _FakeEP("aws", _StubProvider))
-    prov, err = dp.resolve_provider(None)
-    assert err is None and isinstance(prov, _StubProvider)
+    prov, name, err = dp.resolve_provider(None)
+    assert (type(prov), name, err) == (_StubProvider, "aws", None)
 
     ready = _StubProvider()
     _patch_eps(monkeypatch, _FakeEP("aws", ready))
-    prov2, err2 = dp.resolve_provider(None)
-    assert err2 is None and prov2 is ready
+    assert dp.resolve_provider(None) == (ready, "aws", None)
+
+
+# ---- 交给 provider 的 Namespace 带选中它的 entry point 名（ADR 0037 决策 6 的 provider 契约）----
+
+class _NamedVerbs(_StubProvider):
+    """自述名（`name = "stub"`）与登记的 entry point 名不同的 provider：贴 push-worker 子命令，带 doctor 自检；每个动作与自检记下拿到的
+    `args.provider`。"""
+
+    def __init__(self):
+        super().__init__()
+        self.seen: list[tuple[str, object]] = []
+
+    def add_arguments(self, parser):
+        super().add_arguments(parser)
+        verbs = parser.add_subparsers(dest="worker_verb")
+        pw = verbs.add_parser("push-worker")
+        pw.add_argument("image")
+        pw.set_defaults(_deploy_verb=lambda args: (self.seen.append(("push-worker", args.provider)), 0)[1])
+
+    def _record(self, verb, args):
+        self.seen.append((verb, args.provider))
+        return super()._record(verb, args)
+
+    def doctor(self, args):
+        self.seen.append(("doctor", args.provider))
+        return []
+
+
+@pytest.mark.parametrize("argv, verb", [
+    (["deploy"], "deploy"),
+    (["deploy", "--diff"], "diff"),
+    (["deploy", "--synth-only", "/tmp/out"], "synth_only"),
+    (["deploy", "--bootstrap"], "bootstrap"),
+    (["destroy"], "destroy"),
+    (["deploy", "push-worker", "img:tag"], "push-worker"),
+])
+def test_the_only_provider_receives_its_entry_point_name_without_the_provider_option(monkeypatch, argv, verb):
+    """只装了一个 provider、命令里没有给 `--provider`：每个动作（含 provider 的子命令）收到的 `args.provider` 都是选中它的 entry point
+    名，不是 provider 自述的 `name`。"""
+    prov = _NamedVerbs()
+    _patch_eps(monkeypatch, _FakeEP("solo", prov))
+    assert m.main(argv) == 0
+    assert prov.seen == [(verb, "solo")]
+
+
+def test_the_named_provider_receives_the_name_given_with_the_provider_option(monkeypatch):
+    """装了多个、用 `--provider` 选中其中一个：它收到的 `args.provider` 就是这个名字，另一个没有被调用。"""
+    a, b = _NamedVerbs(), _NamedVerbs()
+    _patch_eps(monkeypatch, _FakeEP("aws", a), _FakeEP("zzz", b))
+    assert m.main(["deploy", "--provider", "zzz", "push-worker", "img:tag"]) == 0
+    assert (a.seen, b.seen) == ([], [("push-worker", "zzz")])
+
+
+def test_doctor_hands_the_only_provider_its_entry_point_name(monkeypatch, capsys):
+    """`gherkai doctor` 没有 `--provider` 选项：查云端、调唯一装上的 provider 的自检时，交出的 Namespace 同样带选中它的 entry point 名。
+    取不到 AWS 凭证（身份一行失败、后端各行不查）时 doctor 照常调 provider 的自检。"""
+    from gherkai_runtime import compose
+
+    def no_credentials(**kw):
+        raise RuntimeError("Unable to locate credentials")
+
+    monkeypatch.setattr(compose, "probe_aws_identity", no_credentials)
+    prov = _NamedVerbs()
+    _patch_eps(monkeypatch, _FakeEP("solo", prov))
+    m.main(["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
+    capsys.readouterr()
+    assert prov.seen == [("doctor", "solo")]
 
 
 # ---- flag 贡献与分派 ----

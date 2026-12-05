@@ -17,11 +17,13 @@ _PREFIX = "t-"
 _REGION = "eu-west-1"  # 调用方解析出的 region：与环境变量里的不同，说明里的部署命令带的是调用方给的这个
 
 
-def _miss(engine: str, variant: str) -> str:
+def _miss(engine: str, variant: str, profile: str = "") -> str:
     """存在性一项任一环缺失时的整句说明（ADR 0037 决策 7「说明的要点」表「提交：变体缺失」一行）：几种缺失是同一句。推送的命令带
-    调用方解析出的前缀与 region，与参数路径里的前缀同一个（ADR 0041 决策六「照抄的部署命令」一条）。"""
+    部署 provider 名与调用方解析出的前缀、region 与 profile（`profile` 是命令里 region 之后的那一段，没有解析出 profile 时为空），前缀与
+    参数路径里的同一个；引擎与变体填这次的值，镜像留作占位（ADR 0041 决策六「照抄的部署命令」一条）。"""
     return (f"没有读到变体 {variant} 在 {engine} 上的有效登记（/{_PREFIX}backend/worker-variant/{engine}/{variant}）。"
-            f"请部署方用 gherkai deploy push-worker --prefix {_PREFIX} --region {_REGION} 推送这个变体，或改用另一个已推送的变体提交。")
+            f"请部署方用 gherkai deploy --provider aws push-worker --prefix {_PREFIX} --region {_REGION}{profile} <镜像> "
+            f"--engine {engine} --variant {variant} 推送这个变体，或改用另一个已推送的变体提交。")
 
 
 @pytest.fixture(autouse=True)
@@ -188,10 +190,27 @@ def test_missing_default_pointer_hints_deploy(aws):
     _seed(aws, variant="base", set_default=False)
     with pytest.raises(compose.WorkerVariantError) as e:
         _resolve(aws)
-    msg = str(e.value)
-    # 请部署方执行的部署命令带调用方解析出的前缀与 region，落在同一个后端（ADR 0041 决策六「照抄的部署命令」一条）
-    assert f"请部署方运行一次 `gherkai deploy --prefix {_PREFIX} --region {_REGION} …`" in msg and names.WORKER_DEFAULT_KEY in msg
+    # 请部署方执行的部署命令带部署 provider 名与调用方解析出的前缀与 region（ADR 0041 决策六「照抄的部署命令」一条）
+    assert str(e.value) == (
+        f"后端没有 worker 默认 variant 指针（SSM /{_PREFIX}backend/worker-default）——这个部署还没走过 worker 镜像交付的初始化。"
+        f"请部署方运行一次 `gherkai deploy --provider aws --prefix {_PREFIX} --region {_REGION} …`（会把基础镜像同步成 `base` 并把"
+        f"默认指针初始化为它），或提交时用 `--worker-variant <名>` 显式指定。")
     assert e.value.variant is None and e.value.engine is None  # 还没轮到任何引擎
+
+
+def test_missing_default_pointer_hint_carries_the_resolved_profile(aws):
+    """调用方解析出了 profile 时，默认指针缺失与变体缺失两句里的部署命令都带上它；以连字符开头的写成 `--profile=值`（ADR 0041
+    决策六「照抄的部署命令」一条：解析出了就带）。"""
+    _seed(aws, variant="base", set_default=False)
+    with pytest.raises(compose.WorkerVariantError) as pointer:
+        _resolve(aws, profile="-ops")
+    assert str(pointer.value) == (
+        f"后端没有 worker 默认 variant 指针（SSM /{_PREFIX}backend/worker-default）——这个部署还没走过 worker 镜像交付的初始化。"
+        f"请部署方运行一次 `gherkai deploy --provider aws --prefix {_PREFIX} --region {_REGION} --profile=-ops …`（会把基础镜像同步成"
+        f" `base` 并把默认指针初始化为它），或提交时用 `--worker-variant <名>` 显式指定。")
+    with pytest.raises(compose.WorkerVariantError) as miss:
+        _resolve(aws, variant="login", profile="-ops")
+    assert str(miss.value) == _miss("novaact", "login", " --profile=-ops")
 
 
 def test_missing_record_states_the_unregistered_variant_and_two_ways_out(aws):

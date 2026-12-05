@@ -17,6 +17,10 @@ CLI 前端负责：
   **没装任何 provider** 时也列得出这三个动作选项；
 - 把 CLI 自身的发行版本放进 `args.version`；取不到时（未装成包）这一项可以为空或缺席，provider 不自报、按取不到传
   `unknown`，任何动作都不因此拒绝（ADR 0037 决策 6「版本戳」，见 `_cli_version`）；
+- 把选中这个 provider 的 entry point 名放进 `args.provider`（即 `--provider` 接受的取值）：只装了一个、命令里没有给
+  `--provider` 时也放，`gherkai doctor` 调自检时交出的 Namespace 同样带它。本类在说明里给出的 `gherkai deploy` 命令带
+  `--provider <这个名字>`，不取自述的 `name`：`name` 不保证与登记的 entry point 名相同（ADR 0037 决策 6 的 provider 契约，
+  ADR 0041 决策六「照抄的部署命令」一条）；
 - 查云端的 `gherkai doctor` 时若 provider 提供**可选**的 `doctor(args) -> list[dict]`（每项 `{name, ok, detail}` + 可选 `required`
   与可选 `skipped`，两者都缺省 False；`skipped` 为 True 表示这一项没有执行检查，同时报 ok=False 的按失败输出，不被未查的
   标记盖住；只读、不返退出码），把它并进自检输出的 provider 段（ADR 0041 决策四；契约见 ADR 0037 决策 6）。
@@ -111,8 +115,8 @@ DELETE_WORKER_PLACEHOLDER = (
     "将来提供时会沿用 push-worker 的同一套清理规则（revision 退休满一段时间、且没有未结束的 run 仍在使用时才实际删除），"
     "并一并回收被删 variant 的 ECR 标签、重推时被替换下来的旧镜像层与 worker 镜像映射。"
 )
-# 执行时的出路：帮助里由别的子命令自陈，不放进 description。`{list_workers}` 是带这条命令定位的一段的 list-workers
-# （`workers.deploy_command`，ADR 0041 决策六「照抄的部署命令」一条）。
+# 执行时的出路：帮助里由别的子命令自陈，不放进 description。`{list_workers}` 是带前端交来的 provider 名与这条命令定位的一段的
+# list-workers（`workers.deploy_command`，ADR 0041 决策六「照抄的部署命令」一条）。
 DELETE_WORKER_OUTLET = "当前可用的命令：`{list_workers}` 查看现有 variant 与待清理的 revision；重推同名 variant 会直接覆盖，无需先删除。"
 
 
@@ -580,8 +584,8 @@ class Provider:
             return missing
         # 目标只在这里解析一次，排在上面几道本地前置之后：不存在的 `--profile` 与漏给的 `--vpc` 同时出现时，报的仍是
         # 缺 `--vpc`。target 依次传给读 stack、VPC 取值比对、数据版本检查、项目找回或建立、cdk 与 worker 镜像步骤，数据版本检查、
-        # 基础镜像同步的前提、cdk 与 worker 镜像步骤还带上入口处取得的 version，各步用的是同一组值；说明里给出的部署命令按它带上定位的一段
-        # （`workers.deploy_command`）。
+        # 基础镜像同步的前提、cdk 与 worker 镜像步骤还带上入口处取得的 version，各步用的是同一组值；说明里给出的部署命令按它带上定位的一段，
+        # `--provider` 带前端交来的 `args.provider`（`workers.deploy_command`）。
         from gherkai_deploy_aws import workers
         from gherkai_runtime import compose
 
@@ -619,7 +623,7 @@ class Provider:
                 probe = engine.probe()
                 if probe:
                     print(f"警告：{probe}\n     stack 照常部署；部署之后同步基础镜像要用容器引擎。", file=sys.stderr)
-        blocked, project = self._resolve_device_farm_project_for_deploy(target)
+        blocked, project = self._resolve_device_farm_project_for_deploy(target, provider=args.provider)
         if blocked is not None:
             return blocked
         extra = ["--require-approval", args.require_approval] if getattr(args, "require_approval", None) else []
@@ -628,11 +632,11 @@ class Provider:
             # cdk 自己的报错已在上面原样打出；只补一条**中性**提示、不改写也不猜它的诊断（失败原因很多：
             # 权限、变更集被拒、模板错……）。未 bootstrap 是首次部署最常见的一种（ADR 0037 决策 6）。
             print("提示：cdk deploy 失败原因见上方 cdk 输出。首次在某账户/region 部署最常见的一种是环境未 bootstrap"
-                  f"——若报错提到 bootstrap，先运行 `{workers.deploy_command(target, rest='--bootstrap')}`。",
+                  f"——若报错提到 bootstrap，先运行 `{workers.deploy_command(target, rest='--bootstrap', provider=args.provider)}`。",
                   file=sys.stderr)
             return rc
         # cdk 成功 → worker 镜像四步（ADR 0038）。第 1 步（登记模板）已随 cdk 事务落地。
-        return self._worker_image_steps(target, version, engine)
+        return self._worker_image_steps(target, version, engine, provider=args.provider)
 
     def destroy(self, args) -> int:
         """销毁 stack。**表/桶/ECR 是 `RETAIN`、不随之删**（防误删，ADR 0033）——残留资源清单与手动清理步骤见
@@ -762,7 +766,7 @@ class Provider:
             set_default=bool(getattr(args, "set_default", False)),
             # CLI 自身版本：只作事实（血缘 tag `gherkai:version` 与数据版本比不上时的说明），ECR tag 即 variant 名、不带它
             cli_version=self._cli_version(args),
-            target=target, container=engine,
+            target=target, provider=args.provider, container=engine,
         )
 
     def list_workers(self, args) -> int:
@@ -772,7 +776,7 @@ class Provider:
         target = self._resolve_target_or_report(args)
         if target is None:
             return EXIT_PRECONDITION
-        return workers.list_workers(target=target, cli_version=self._cli_version(args),
+        return workers.list_workers(target=target, provider=args.provider, cli_version=self._cli_version(args),
                                     as_json=getattr(args, "json", False))
 
     # ---- 命令面（doctor 的 provider 段，ADR 0041 决策四；由 `gherkai doctor` 入口直调，不属 worker 镜像族、不经 _deploy_verb）----
@@ -815,7 +819,8 @@ class Provider:
         print(DELETE_WORKER_PLACEHOLDER, file=sys.stderr)
         target = self._resolve_target_or_report(args)
         if target is not None:
-            print(DELETE_WORKER_OUTLET.format(list_workers=workers.deploy_command(target, "list-workers")), file=sys.stderr)
+            print(DELETE_WORKER_OUTLET.format(list_workers=workers.deploy_command(target, "list-workers", provider=args.provider)),
+                  file=sys.stderr)
         return EXIT_PRECONDITION
 
     # ---- 内部：容器引擎（ADR 0038「容器引擎口子」）----
@@ -837,10 +842,11 @@ class Provider:
             return None
 
     @staticmethod
-    def _worker_image_steps(target, version: str, engine) -> int:
+    def _worker_image_steps(target, version: str, engine, *, provider: str) -> int:
         """cdk 成功之后的 worker 镜像第 2/3/4 步 + 清理 pass（第 1 步是 stack 资源、随 cdk 事务）。
 
-        `target`、`version`、`engine` 都由 `deploy` 在 cdk 之前取得并传入，其中 `target` 与 `version` 和 cdk 用的是同一组值。
+        `target`、`version`、`engine` 都由 `deploy` 在 cdk 之前取得并传入，其中 `target` 与 `version` 和 cdk 用的是同一组值；
+        `provider` 是前端交来的 `args.provider`，说明里给出的部署命令用它（`workers.deploy_command`）。
         引擎名字不认在 cdk 之前就以退出码 2 结束了（ADR 0038「容器引擎口子」），到这里必是已实装的引擎；「装了但不可用」归
         `workers.run_deploy_steps`（退出码 1）。
 
@@ -850,7 +856,7 @@ class Provider:
         """
         from gherkai_deploy_aws import workers
 
-        return workers.run_deploy_steps(target=target, version=version, container=engine)
+        return workers.run_deploy_steps(target=target, provider=provider, version=version, container=engine)
 
     # ---- 内部：部署工具链前置（Node / cdk；ADR 0037 决策 6）——与下面的容器引擎口子无关 ----
     @staticmethod
@@ -1087,7 +1093,7 @@ class Provider:
             return None
         from gherkai_deploy_aws import workers
 
-        print(f"{message}\n出路：① 先 `{workers.deploy_command(target, rest='--diff …')}`（带同一组 flag）核对变更集；"
+        print(f"{message}\n出路：① 先 `{workers.deploy_command(target, rest='--diff …', provider=args.provider)}`（带同一组 flag）核对变更集；"
               f"② 确认无误后带 `--allow-vpc-change` 放行这一次。", file=sys.stderr)
         return EXIT_PRECONDITION
 
@@ -1136,7 +1142,7 @@ class Provider:
         return EXIT_PRECONDITION if held else None, compared
 
     # ---- 内部：Device Farm 项目（ADR 0051 决策 10「项目」与无权限降级；ADR 0037 决策 6 的 context 闭集）----
-    def _resolve_device_farm_project_for_deploy(self, target) -> tuple[int | None, str | None]:
+    def _resolve_device_farm_project_for_deploy(self, target, *, provider: str) -> tuple[int | None, str | None]:
         """deploy 在 cdk 之前找回或建立项目 `{prefix}devices`。返回 (退出码, ARN)：退出码不为 None 即就此结束、不调 cdk；
         否则把 ARN 交给 cdk（None 表示本次不启用设备支持，context 里是「待建立」占位）。
 
@@ -1149,7 +1155,8 @@ class Provider:
           又被拒，就警告并按未启用设备支持部署（不把已不存在的 ARN 写回 SSM、不给不存在的项目授权）。
         - 其余错误（限流、网络、服务端故障）→ 退出码 1，不猜测：当成「没有项目」会多建一个，当成无权限会撤掉设备授权，
           而这只有到设备 run 执行时才会暴露。stack 未改动；CreateProject 若已在服务端生效，重新运行会按名称找回它。
-        `target` 由 `deploy` 解析好传入，与 VPC 取值比对、cdk 用的是同一个。
+        `target` 由 `deploy` 解析好传入，与 VPC 取值比对、cdk 用的是同一个；`provider` 是前端交来的 `args.provider`，说明里给出的
+        部署命令用它（`workers.deploy_command`）。
         runtime.devicefarm 在函数内导入：`--help` 不为它拉起 AWS SDK。
         """
         from gherkai_deploy_aws import workers
@@ -1177,12 +1184,13 @@ class Provider:
             print(f"{exc}\n本次没有改动后端。", file=sys.stderr)
             return EXIT_PRECONDITION, None
         except devicefarm.DeviceFarmAccessDenied as exc:
-            print(self._device_farm_denied_warning(exc, stored, target), file=sys.stderr)
+            print(self._device_farm_denied_warning(exc, stored, target, provider=provider), file=sys.stderr)
             return None, None if exc.stored_project_missing else stored
         except Exception as exc:
             print(f"没能在 Device Farm 找回或建立项目 {name}：{exc}\n"
                   f"这类错误不按权限不足处理（多为限流、网络或服务端故障），为免误改设备授权，本次没有部署 stack。"
-                  f"稍后重新运行 `{workers.deploy_command(target, rest='…')}` 即可；项目若已建立，会按名称找回、不会重复建立。",
+                  f"稍后重新运行 `{workers.deploy_command(target, rest='…', provider=provider)}` 即可；"
+                  "项目若已建立，会按名称找回、不会重复建立。",
                   file=sys.stderr)
             return EXIT_FAILED, None
         if resolution.source == "created":
@@ -1192,16 +1200,17 @@ class Provider:
         return None, resolution.arn
 
     @staticmethod
-    def _device_farm_denied_warning(exc, stored: str | None, target) -> str:
+    def _device_farm_denied_warning(exc, stored: str | None, target, *, provider: str) -> str:
         """部署方没有 Device Farm 权限时的警告，按「有没有记录、记录的项目还在不在」分三种说法（ADR 0051 决策 10 的无权限降级）。
 
         记录的项目已不存在而又无法找回或新建时（`exc.stored_project_missing`），本次按未启用设备支持部署：沿用一个已不存在的
         ARN 只是不撤授权，带设备目标的 run 仍会失败、且推迟到执行时才暴露。项目已不存在由找回或建立时经 warn 回调发出的前一条
-        警告说明，这里只说授权撤了、怎么恢复。重新运行的部署命令带这次 deploy 的定位的一段（`workers.deploy_command`）。
+        警告说明，这里只说授权撤了、怎么恢复。重新运行的部署命令带前端交来的 provider 名与这次 deploy 的定位的一段
+        （`workers.deploy_command`）。
         """
         from gherkai_deploy_aws import workers
 
-        redeploy = workers.deploy_command(target, rest="…")
+        redeploy = workers.deploy_command(target, rest="…", provider=provider)
         perms = f"{names.DEVICE_FARM_REGION} 上的 devicefarm:GetProject、devicefarm:ListProjects 与 devicefarm:CreateProject"
         if stored is None:
             return (f"警告：{exc}，无法找回或建立 Device Farm 项目。本次部署不启用设备支持，提交带设备目标的云端 run 会被拒绝。\n"
@@ -1294,16 +1303,16 @@ class Provider:
         这种值只会因手工改动出现（stack 只写校验过的值）。不当作「没有记录」继续：那会在无权限降级时撤掉已部署的授权；也不建议
         删除参数：它归 stack 管理，删掉后只要找回的 ARN 与上次相同，CloudFormation 不会重建它；不给写回参数的命令：参数归 stack
         管理，给了等于默许手工写回。stack 合成期的形态校验保留，作接线错误的兜底（ADR 0037 决策 6）。查项目的命令里的 `--profile`
-        与 doctor 的停止会话命令同一个判断（`CloudTarget.echoed_profile`，ADR 0041 决策六「照抄的云端命令」一条）：本次的 profile 取自
-        命令行选项时带上，照抄不会落到另一套凭证；取自环境变量 AWS_PROFILE 或交给 SDK 缺省时不带，在同一个终端里照抄时 aws 读到的是同一个
-        环境变量。部署命令不读项目配置文件，没有那一种来源。选项与值经 `compose.copyable_option` 拼出。
+        与 doctor 的停止会话命令同一条规则（ADR 0041 决策六「照抄的云端命令」一条）：本次解析出了 profile（取自命令行选项或环境变量
+        AWS_PROFILE；部署命令不读项目配置文件，没有那一种来源）就带上同一个名字，交给 SDK 缺省时不带。选项与值经
+        `compose.copyable_option` 拼出。
         """
         from gherkai_runtime import compose, devicefarm
 
         try:
             compose.check_device_farm_project(target.prefix, stored)
         except compose.DeviceFarmProjectInvalid as exc:
-            profile = target.echoed_profile
+            profile = target.profile
             profile_flag = f" {compose.copyable_option('--profile', profile)}" if profile is not None else ""
             print(f"{exc}\n"
                   f"这个参数由 `gherkai deploy` 写入，通常是被手工改过。请查到名为 {devicefarm.project_name(target.prefix)} 的项目 ARN：\n"

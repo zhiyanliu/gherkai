@@ -3155,7 +3155,7 @@ def _fake_locator(monkeypatch, available=("novaact",)):
 
 def _no_provider(monkeypatch):
     monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [])
-    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (None, "没有可用的部署 provider：装 `gherkai[deploy-aws]`"))
+    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (None, None, "没有可用的部署 provider：装 `gherkai[deploy-aws]`"))
 
 
 def _stub_device_farm(monkeypatch, *, arn=None, sessions=(), list_error=None, read_error=None):
@@ -3370,11 +3370,13 @@ def _doctor_cloud_json(capsys, expect_rc=0):
 _DOCTOR_DV = {"run_record_format": 2, "worker_protocol": 2, "backend_interface": 1}
 
 
-def _cloud_ok_rows(grace, *, provider=None) -> list:
+def _cloud_ok_rows(grace, *, config_file=None, devices=None, provider=None) -> list:
     """`_cloud_backend_ok` 摆好的查云端（前缀 vfy-、--region us-east-1、本机发行版本 1.5.0）在 doctor 里出的各行：grace 是停止宽限
-    一行，给 None 时只取到身份之前；provider 缺省是没装部署 provider 的那一行。"""
+    一行，给 None 时只取到身份之前；config_file 是加载的项目配置文件路径，缺省是没有使用配置文件；devices 缺省是部署未启用设备支持的
+    那一行；provider 缺省是没装部署 provider 的那一行。"""
     rows = [("✓", "cli.version", False, f"gherkai 1.5.0，Python {sys.version.split()[0]}"),
-            ("✓", "config.file", False, "未使用配置文件（按 --config、环境变量 GHERKAI_CONFIG、当前目录的 gherkai.toml 查找）"),
+            ("✓", "config.file", False,
+             config_file or "未使用配置文件（按 --config、环境变量 GHERKAI_CONFIG、当前目录的 gherkai.toml 查找）"),
             ("✓", "aws.region", True, "us-east-1（取自 --region）")]
     if grace is None:
         return rows
@@ -3389,9 +3391,11 @@ def _cloud_ok_rows(grace, *, provider=None) -> list:
             ("✓", "backend.worker.novaact", False, "variant base → arn:novaact:7（镜像的 worker 协议版本 2）"),
             ("✓", "backend.worker.any", True, "至少一个引擎的默认 variant 镜像可用"),
             grace,
-            ("-", "backend.devices.project", False,
-             "部署未启用设备支持：这个后端部署时没有建立 Device Farm 项目（部署方没有 Device Farm 权限时如此），带设备目标的云端 run "
-             "会在提交前被拒。需要时请部署方用有 Device Farm 权限的凭证重新执行 gherkai deploy --prefix vfy- --region us-east-1 …"),
+            *(devices if devices is not None else [(
+                "-", "backend.devices.project", False,
+                "部署未启用设备支持：这个后端部署时没有建立 Device Farm 项目（部署方没有 Device Farm 权限时如此），带设备目标的云端 run "
+                "会在提交前被拒。需要时请部署方用有 Device Farm 权限的凭证重新执行 gherkai deploy --provider aws --prefix vfy- --region "
+                "us-east-1 …")]),
             *(provider if provider is not None else [("·", "provider.deploy-aws", False, "未装 [deploy-aws] extra（只有部署方需要）")])]
 
 
@@ -3551,7 +3555,7 @@ def test_doctor_cloud_worker_grace_shortfall_is_optional_gap_not_failure(monkeyp
     assert row["ok"] is False and row["required"] is False  # 可选缺失：退出码 0（上面的 expect_rc）
     assert f"novaact: 收尾需 {FAKE_MIN_GRACE_S['novaact']:g}s > 云端停止宽限 120s" in row["detail"]
     # 请部署方执行的命令带 doctor 解析出的前缀与 region（ADR 0041 决策六「照抄的部署命令」一条）
-    assert "gherkai deploy --prefix vfy- --region us-east-1 --stop-timeout <秒数> … 提高超时配置" in row["detail"]
+    assert "gherkai deploy --provider aws --prefix vfy- --region us-east-1 --stop-timeout <秒数> … 提高超时配置" in row["detail"]
     assert "已知并接受" in row["detail"]  # 顶满平台上限的那支处置也在（Nova 在部署缺省下恒落此格）
     assert f"midscene: 收尾需 {FAKE_MIN_GRACE_S['midscene']:g}s ≤" in row["detail"]  # 另一个引擎照过
     # 人读形态：- 标可选缺失（同 provider 段可选项）
@@ -3571,7 +3575,7 @@ def test_doctor_cloud_worker_grace_shortfall_consequence_follows_engine(monkeypa
     assert "AI 操作" in nova and "云端会话超时回收" in nova
     assert "AI 操作" not in mids and "浏览器会话" not in mids
     assert "可能在释放会话或保存产物之前被强制终止" in mids
-    assert "gherkai deploy --prefix vfy- --region us-east-1 --stop-timeout <秒数> …" in mids  # 处置照给
+    assert "gherkai deploy --provider aws --prefix vfy- --region us-east-1 --stop-timeout <秒数> …" in mids  # 处置照给
 
 
 def test_doctor_cloud_worker_grace_unset_stop_timeout_is_reported(monkeypatch, capsys):
@@ -3811,7 +3815,7 @@ def _provider_with_doctor(monkeypatch, checks):
         def doctor(self, args):
             return checks
     monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [object()])
-    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (_Prov(), None))
+    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (_Prov(), "aws", None))
 
 
 def test_doctor_provider_reported_skipped_is_kept_but_never_masks_a_failure(monkeypatch, capsys):
@@ -3846,7 +3850,7 @@ def test_doctor_provider_without_self_check_is_unchecked(monkeypatch, capsys):
     class _NoDoctor:
         name = "aws"
     monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [object()])
-    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (_NoDoctor(), None))
+    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (_NoDoctor(), "aws", None))
     got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
     rows = _cloud_ok_rows(_GRACE_MIDSCENE_ONLY, provider=[("·", "provider.aws", False, "provider 未提供自检")])
     assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
@@ -3856,7 +3860,7 @@ def test_doctor_provider_without_self_check_is_unchecked(monkeypatch, capsys):
 
         def doctor(self, args):
             raise RuntimeError("node 版本解析失败")
-    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (_Boom(), None))
+    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (_Boom(), "aws", None))
     got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
     rows = _cloud_ok_rows(_GRACE_MIDSCENE_ONLY, provider=[("-", "provider.aws", False, "provider 自检出错：node 版本解析失败")])
     assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
@@ -4016,45 +4020,61 @@ def test_doctor_cloud_devices_not_enabled_is_one_optional_row(monkeypatch, capsy
     assert re.search(r"-\s*│\s*backend\.devices\.project", out) and "自检通过" in out
 
 
-@pytest.mark.parametrize("source, profile, shown", [
-    ("OPTION", "team dev", " --profile 'team dev'"), ("CONFIG_FILE", "team dev", " --profile 'team dev'"),
-    ("OPTION", "-qa", " --profile=-qa"), ("ENVIRONMENT", "team dev", ""), ("NONE", "team dev", "")])
-def test_doctor_cloud_devices_lists_open_sessions_with_console_link_and_stop_command(monkeypatch, capsys, source, profile, shown):
+# doctor 解析出 profile 的几种给法：（命令行另给的选项，另设的环境变量，项目配置文件 [common] 里的 profile，doctor 解析出的 profile，
+# 停止命令末尾那一段）。只设 AWS_DEFAULT_PROFILE 时 profile 交给 SDK 的缺省、命令里不带；给它一个值，命令若带了 SDK 缺省的 profile 名就
+# 照得出
+_DOCTOR_PROFILE_CASES = [
+    pytest.param(["--profile", "team dev"], {}, None, "team dev", " --profile 'team dev'", id="option"),
+    pytest.param(["--profile=-qa"], {}, None, "-qa", " --profile=-qa", id="option-leading-dash"),
+    pytest.param([], {}, "team dev", "team dev", " --profile 'team dev'", id="config-file"),
+    pytest.param([], {"AWS_PROFILE": "env prof"}, None, "env prof", " --profile 'env prof'", id="AWS_PROFILE"),
+    pytest.param([], {"AWS_DEFAULT_PROFILE": "sdk prof"}, None, None, "", id="AWS_DEFAULT_PROFILE-only"),
+]
+
+
+@pytest.mark.parametrize("options, env, config_profile, profile, shown", _DOCTOR_PROFILE_CASES)
+def test_doctor_cloud_devices_lists_open_sessions_with_console_link_and_stop_command(tmp_path, monkeypatch, capsys, options, env,
+                                                                                    config_profile, profile, shown):
     """有未到 COMPLETED 的会话（含排队中）→ `backend.devices.sessions` 逐条给会话 ARN、状态、控制台链接与 us-west-2 的停止命令；
     有残留只标 `-`（正在执行的 run 也有会话，doctor 判断不了是否仍在使用），退出码不变。控制台链接与 explain 同一份拼法。
-    停止命令里的 profile 与云端 gherkai 命令同一条判断（ADR 0041 决策六「照抄的云端命令」一条）：取自命令行选项或项目配置文件的带上、
-    值带空格时加引号、以连字符开头时写成 `--profile=值`（aws 才把它当作这个选项的值），放在每条停止命令的末尾；取自环境变量
-    AWS_PROFILE 的不带；doctor 自己的读与列举照常用这个 profile。"""
-    from datetime import datetime, timezone
-
-    from gherkai_core.device_session import console_url
+    停止命令里的 profile 与云端 gherkai 命令同一条规则（ADR 0041 决策六「照抄的云端命令」一条）：doctor 解析出了 profile 就带上同一个
+    名字，不论取自命令行选项、环境变量 AWS_PROFILE 还是项目配置文件；值带空格时加引号、以连字符开头时写成 `--profile=值`（aws 才把它
+    当作这个选项的值），放在每条停止命令的末尾；交给 SDK 缺省时不带。doctor 自己的读与列举用的是同一个解析出的 profile。"""
     from gherkai_runtime.devicefarm import OpenSession
 
-    sessions = [OpenSession(arn=_DF_SESSION_QUEUED, name="gherkai-r1-s1", status="PENDING",
-                            created=datetime(2026, 10, 29, 8, 0, tzinfo=timezone.utc)),
+    # 用到的几个 profile 都在临时的 AWS 配置文件里（名字带空格的加引号，botocore 按 shell 的分词读节名），不读本机的配置
+    aws_config = tmp_path / "aws-config"
+    aws_config.write_text("".join(f"[profile {name}]\nregion = us-east-1\n"
+                                  for name in ('"team dev"', "-qa", '"env prof"', '"sdk prof"')), encoding="utf-8")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(aws_config))
+    monkeypatch.delenv("GHERKAI_CONFIG", raising=False)
+    monkeypatch.chdir(tmp_path)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    if config_profile is not None:
+        (tmp_path / "gherkai.toml").write_text(f'[common]\nprofile = "{config_profile}"\n', encoding="utf-8")
+    sessions = [OpenSession(arn=_DF_SESSION_QUEUED, name="gherkai-r1-s1", status="PENDING", created=None),
                 OpenSession(arn=_DF_SESSION_RUNNING, name=None, status="RUNNING", created=None)]
-    from dataclasses import replace
-    real_resolve = m.compose.resolve_cloud_target
-    monkeypatch.setattr(m.compose, "resolve_cloud_target", lambda **kw: replace(
-        real_resolve(**kw), profile=profile, profile_source=compose.ProfileSource[source]))
-    by, calls = _doctor_devices_cloud(monkeypatch, capsys, arn=_DF_PROJECT, sessions=sessions)
-    project = by[("backend", "devices.project")]
-    assert project["ok"] is True and project["required"] is False and _DF_PROJECT in project["detail"]
-    row = by[("backend", "devices.sessions")]
-    assert row["ok"] is False and row["required"] is False
-    detail = row["detail"]
-    assert "2 个" in detail and "PENDING" in detail and "RUNNING" in detail and "gherkai-r1-s1" in detail
-    # 各条会话以「；」隔开，每条以它的停止命令结束：使用者给过的 profile 在命令末尾，照抄执行时不落到另一套默认凭证；取自环境变量的不回显
-    items = detail.split("权限）：", 1)[1].split("；")
-    assert len(items) == 2
-    for item, arn in zip(items, (_DF_SESSION_QUEUED, _DF_SESSION_RUNNING)):
-        assert item.endswith(f"，停止命令 aws devicefarm stop-remote-access-session --region us-west-2 --arn {arn}{shown}"), item
-        url = console_url(arn)
-        assert url is not None and url in item
-    assert ("--profile" in detail) is bool(shown)
-    assert "https://us-west-2.console.aws.amazon.com/devicefarm/" in detail
-    assert calls["list"] == [(_DF_PROJECT, profile)]  # 列举用 SSM 读到的项目 ARN，凭证沿用 doctor 的 profile
-    assert [kw["profile"] for kw in calls["read"]] == [profile]  # 读 SSM 记录同样沿用 doctor 的 profile
+    _fake_locator(monkeypatch, available=())
+    _cloud_backend_ok(monkeypatch)
+    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
+    calls = _stub_device_farm(monkeypatch, arn=_DF_PROJECT, sessions=sessions)
+    got = cli_exit(capsys, ["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", *options, "--json"])
+    console = "https://us-west-2.console.aws.amazon.com/devicefarm/home?region=us-west-2#/mobile/projects/proj-1/sessions/"
+    stop = "停止命令 aws devicefarm stop-remote-access-session --region us-west-2 --arn "
+    config_file = None if config_profile is None else str((tmp_path / "gherkai.toml").resolve())
+    rows = _cloud_ok_rows(_GRACE_NO_LOCAL_WORKER, config_file=config_file, devices=[
+        ("✓", "backend.devices.project", False, f"Device Farm 项目 {_DF_PROJECT}（us-west-2）"),
+        ("-", "backend.devices.sessions", False,
+         "2 个远程访问会话未结束（排队中的也计在内）。正在执行的 run 也有会话，停止前请确认没有 run 在使用它；没有 run 使用的"
+         "会话会继续计费并占用设备，最长到 Device Farm 的 150 分钟上限。可在控制台查看，或用各条的停止命令停止（需要 "
+         "devicefarm:StopRemoteAccessSession 权限）："
+         f"{_DF_SESSION_QUEUED}（状态 PENDING，名称 gherkai-r1-s1），控制台 {console}sess-1，{stop}{_DF_SESSION_QUEUED}{shown}；"
+         f"{_DF_SESSION_RUNNING}（状态 RUNNING），控制台 {console}sess-2，{stop}{_DF_SESSION_RUNNING}{shown}")])
+    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
+    # 列举用 SSM 读到的项目 ARN；读 SSM 记录与列举的凭证都用 doctor 解析出的 profile
+    assert calls["list"] == [(_DF_PROJECT, profile)]
+    assert [kw["profile"] for kw in calls["read"]] == [profile]
 
 
 @pytest.mark.parametrize("zone, created", [
@@ -4208,13 +4228,13 @@ def test_doctor_provider_installed_but_broken_is_an_optional_failure(monkeypatch
     monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
     _stub_stop_timeout(monkeypatch, 120)
     monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [object()])
-    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (None, "部署 provider 'aws' 加载失败（entry point x）：ImportError"))
+    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (None, None, "部署 provider 'aws' 加载失败（entry point x）：ImportError"))
     got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
     rows = _cloud_ok_rows(_GRACE_MIDSCENE_ONLY,
                           provider=[("-", "provider.deploy-aws", False, "部署 provider 'aws' 加载失败（entry point x）：ImportError")])
     assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
     monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [object(), object()])
-    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (None, "装了多个部署 provider（aws, gcp）：用 --provider <名> 指定其一。"))
+    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (None, None, "装了多个部署 provider（aws, gcp）：用 --provider <名> 指定其一。"))
     got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
     rows = _cloud_ok_rows(_GRACE_MIDSCENE_ONLY,
                           provider=[("·", "provider.deploy-aws", False, "装了多个部署 provider（aws, gcp）：用 --provider <名> 指定其一。")])
@@ -8964,8 +8984,8 @@ def test_list_runs_cloud_limit_does_not_cut_ongoing_runs(tmp_path, monkeypatch, 
         "20261110T120000Z-a", "20261110T110000Z-b", "20261110T100000Z-c", "20261110T090000Z-d"]
 
 
-# 请部署方重新部署的那一句：部署命令带这条 list-runs 解析出的前缀与 region
-_REDEPLOY_VFY_RUN_LIST_INDEX = "请部署方重新执行 gherkai deploy --prefix vfy- --region us-east-1 …。"
+# 请部署方重新部署的那一句：部署命令带部署 provider 名与这条 list-runs 解析出的前缀与 region（没有解析出 profile）
+_REDEPLOY_VFY_RUN_LIST_INDEX = "请部署方重新执行 gherkai deploy --provider aws --prefix vfy- --region us-east-1 …。"
 
 
 @pytest.mark.parametrize("index_status, index_list, said", [

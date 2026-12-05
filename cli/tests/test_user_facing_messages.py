@@ -734,7 +734,7 @@ def _deploy_data_version_sentences(monkeypatch, capsys) -> list[str]:
             release=data_versions.BackendRelease(data_versions.ReleaseRecord.RECORDED, value="1.5.2")))
     failed = data_versions.DataVersionsReadError(path="/p-backend/data-versions", region="us-east-1",
                                                  error=error("AccessDeniedException"))
-    out.append(f"{failed.fact}\n{workers._steps_unfinished(target)}")
+    out.append(f"{failed.fact}\n{workers._steps_unfinished(target, provider='aws')}")
     return out
 
 

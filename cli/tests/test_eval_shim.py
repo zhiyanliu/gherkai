@@ -58,7 +58,7 @@ if check.profile_check is compose.ProfileCheck.FOUND:
         creds = boto3.session.Session().get_credentials()
     except Exception as e:
         error = type(e).__name__
-print(json.dumps({"region": check.identity.region, "profile": check.profile_check.value,
+print(json.dumps({"region": check.region, "profile": check.profile_check.value,
                   "access_key": None if creds is None else creds.access_key, "error": error}))
 """
 

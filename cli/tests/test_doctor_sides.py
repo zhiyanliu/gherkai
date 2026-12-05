@@ -71,7 +71,7 @@ def doctor_env(tmp_path, monkeypatch):
 
     monkeypatch.setattr(compose, "resolve_worker_cmd", locate)
     monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [object()])
-    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (_Provider(), None))
+    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (_Provider(), "aws", None))
     return tmp_path
 
 
@@ -333,6 +333,9 @@ _PROFILE_NOT_FOUND_GHOST = ("✗", "aws.region", True, "本机的 AWS 配置文�
     # profile 由命令行选项给出：命令里带 --profile
     (["--profile", "dev"], {}, None, "gherkai doctor --backend cloud --prefix <前缀> --region us-east-1 --profile dev",
      _REGION_FROM_ENV),
+    # profile 取自环境变量 AWS_PROFILE：同样带 --profile
+    ([], {"AWS_PROFILE": "dev"}, None, "gherkai doctor --backend cloud --prefix <前缀> --region us-east-1 --profile dev",
+     _REGION_FROM_ENV),
     # 没有给 profile：不带
     ([], {}, None, "gherkai doctor --backend cloud --prefix <前缀> --region us-east-1", _REGION_FROM_ENV),
     # region 也没有解析出：命令里只有占位的前缀
@@ -349,13 +352,14 @@ _PROFILE_NOT_FOUND_GHOST = ("✗", "aws.region", True, "本机的 AWS 配置文�
      _REGION_FROM_ENV),
     (["--profile", "qa&dev"], {}, _AWS_CONFIG + "[profile qa&dev]\n",
      "gherkai doctor --backend cloud --prefix <前缀> --region us-east-1 --profile 'qa&dev'", _REGION_FROM_ENV),
-], ids=["profile-from-option", "no-profile", "no-region", "profile-not-found", "unreadable-aws-config", "hyphen-value",
-        "quoted-value"])
+], ids=["profile-from-option", "profile-from-AWS_PROFILE", "no-profile", "no-region", "profile-not-found", "unreadable-aws-config",
+        "hyphen-value", "quoted-value"])
 def test_engines_any_failure_ends_with_the_command_that_checks_the_cloud(argv, env, aws_config, cmd, region, form, doctor_env,
                                                                           capsys, monkeypatch):
     """查本机、两个引擎都没有定位到：聚合项必修失败、退出码 2；说明末尾那一句给出查云端的命令，前缀写占位，这次解析出的 region 与
-    profile 按照抄的云端命令的规则带上：profile 不存在或本机的 AWS 配置读不懂时，命令行、环境变量与项目配置文件给出的 region 照样带上；
-    每个值经 shell 转义，以连字符开头的写成 `--选项=值`。本机没有引擎只在查本机时让 doctor 失败（查云端不出 engines 组，见上面各格）。"""
+    profile 按照抄的云端命令的规则带上（解析出了就带，profile 取自命令行选项与取自环境变量 AWS_PROFILE 一样）：profile 不存在或本机的
+    AWS 配置读不懂时，命令行、环境变量与项目配置文件给出的 region 照样带上；每个值经 shell 转义，以连字符开头的写成 `--选项=值`。本机
+    没有引擎只在查本机时让 doctor 失败（查云端不出 engines 组，见上面各格）。"""
     for name, value in env.items():
         monkeypatch.delenv(name, raising=False) if value is None else monkeypatch.setenv(name, value)
     if aws_config is not None:
@@ -417,7 +421,8 @@ def _cloud_passing(grace, provider) -> list:
             grace,
             ("-", "backend.devices.project", False,
              "部署未启用设备支持：这个后端部署时没有建立 Device Farm 项目（部署方没有 Device Farm 权限时如此），带设备目标的云端 run "
-             "会在提交前被拒。需要时请部署方用有 Device Farm 权限的凭证重新执行 gherkai deploy --prefix vfy- --region us-east-1 …"),
+             "会在提交前被拒。需要时请部署方用有 Device Farm 权限的凭证重新执行 gherkai deploy --provider aws --prefix vfy- --region "
+             "us-east-1 …"),
             provider]
 
 
@@ -433,7 +438,7 @@ def test_cloud_doctor_reports_a_provider_that_fails_to_load_as_optional(form, do
     一句，见下面停止宽限比对那一条的人读各格。"""
     _cloud_backend_passes(monkeypatch)
     broken = "部署 provider 'aws' 加载失败（entry point gherkai.deploy:aws）：ImportError: No module named 'aws_cdk'"
-    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (None, broken))
+    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (None, None, broken))
     rows = _cloud_passing(_NOVA_ONLY_GRACE, ("-", "provider.deploy-aws", False, broken))
     got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", *(["--json"] if form == "json" else [])])
     if form == "json":

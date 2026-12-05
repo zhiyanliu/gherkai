@@ -1259,7 +1259,7 @@ def cloud_artifact_locations(*, bucket: str, report_prefix: str, table: str, run
 # ============================================================================
 # 清单落点单点（ADR 0041 决策七「机读形态」）：`list-runs` 所查的是哪一处，按后端各一份。`--json` 的顶层键与人读的
 # 空清单提示都从这里取，CLI 不另拼：空清单时读者凭它们分清「这里没有 run」与「查错了地方」。
-# 不带 profile（它决定用哪份凭证、不决定落点），不带云端报告前缀（清单不读报告）。
+# 不带 profile（它是执行这条命令的环境里 AWS 配置中的名字，不是所查后端的位置），不带云端报告前缀（清单不读报告）。
 # ============================================================================
 
 
@@ -1515,6 +1515,15 @@ class RegionSource(Enum):
     PROFILE_CONFIG = "profile_config"          # 所用 profile 在 AWS 配置里的 region（没有解析出 profile 时是 SDK 缺省的 profile）
 
 
+class ProfileSource(Enum):
+    """profile 取自解析链的哪一层（层次与顺序见 ADR 0053 决策 2）：doctor 的 `aws.region` 一行在 profile 不存在时据它点名这个名字取自
+    哪里（ADR 0041 决策四 `aws` 一条）。照抄的命令带不带 `--profile` 不看它，只看解析出了没有（ADR 0041 决策六「照抄的云端命令」一条）。"""
+
+    OPTION = "option"            # 命令行选项 --profile
+    ENVIRONMENT = "environment"  # 环境变量 AWS_PROFILE
+    CONFIG_FILE = "config_file"  # 项目配置文件的 [common] profile
+
+
 def _region_from_layers(explicit_region: str | None, *, config_region: str | None) -> "tuple[str, RegionSource] | None":
     """解析链前四层（选项、两个环境变量、项目配置文件）里第一个给出的 region 与它的来源层；四层都没有给时为 None。顺序只写在这里，
     `resolve_region` 与 `check_aws_region` 都经它。空字符串与没有给同样处理。"""
@@ -1554,32 +1563,25 @@ def resolve_region(explicit_region: str | None, profile: str | None, *, config_r
     return boto3.session.Session(profile_name=profile).region_name
 
 
-class ProfileSource(Enum):
-    """AWS profile 取自解析链的哪一层（`resolve_aws_identity_with_source` 在解析时记下，层次与顺序见 ADR 0053 决策 2）。给使用者照抄的
-    云端命令据它决定带不带 `--profile`（ADR 0041 决策六「照抄的云端命令」一条）：判断按这个结构化的事实，不比较取值的字符串。"""
-
-    OPTION = "option"            # 命令行选项 --profile
-    ENVIRONMENT = "environment"  # 环境变量 AWS_PROFILE
-    CONFIG_FILE = "config_file"  # 项目配置文件的 [common] profile
-    NONE = "none"                # 三层都没有给：交给 SDK 自己的缺省
-
-
 def copyable_option(name: str, value: object) -> str:
     """给使用者照抄执行的命令里的一个「选项加值」（ADR 0041 决策六「照抄的云端命令」一条）：值经 shell 转义；值以连字符开头时写成
     `选项=值`，否则命令行解析器（gherkai 的与 aws 的同样）把它当作下一个选项、报这个选项缺少值，其余的值写成「选项 值」。照抄的
-    gherkai 命令里定位后端的三项与报告目录（报告前缀），以及 doctor 与部署命令给出的 aws 命令里的 `--profile`，都经这里拼出。"""
+    gherkai 命令里定位后端的三项与报告目录（报告前缀）、部署命令的 `--provider`，以及说明里在运行时给出的 aws 命令（doctor 的停止
+    会话命令、部署命令的查项目与删除项目命令）里的 `--profile`，都经这里拼出。"""
     text = str(value)
     quoted = shlex.quote(text)
     return f"{name}={quoted}" if text.startswith("-") else f"{name} {quoted}"
 
 
-def backend_locator(*, prefix: str, region: str | None, profile: str | None = None) -> list[str]:
-    """照抄的命令里定位一套云端后端的一段：`--prefix P --region R`，再给 profile 时带 `--profile NAME`（ADR 0041 决策六「照抄的云端
-    命令」与「照抄的部署命令」两条）。P 与 R 是给出这句说明的那条命令解析之后的值；region 解析不出时没有可带的值，不带。带哪个
-    profile 由调用方按这两条的判断给出（云端 gherkai 命令与部署命令给 `CloudTarget.echoed_profile`，运行侧给出的部署命令不带），这里
-    不另做判断。每一项经 `copyable_option` 拼出。云端 gherkai 命令的定位段（命令行入口的 `_cloud_locator`）与照抄的部署命令
-    （`deploy_command`）都经这里，拼法只有一处。"""
-    parts = [copyable_option("--prefix", prefix)]
+def backend_locator(*, prefix: str | None, region: str | None, profile: str | None) -> list[str]:
+    """照抄的命令里定位一套云端后端的一段：`--prefix P --region R --profile NAME`（ADR 0041 决策六「照抄的云端命令」与「照抄的部署
+    命令」两条）。三项都是给出这句说明的那条命令解析之后的值（`CloudTarget` 的 prefix、region 与 profile），解析出了就带、不论
+    取自哪一层；region 解析不出、profile 交给 SDK 自己的缺省（两者为 None）时没有可带的值，不带。每个值经 `copyable_option` 拼出。
+    prefix 为 None 是给出说明的那条命令不解析前缀（查本机的 doctor 请人查云端的那条命令，ADR 0041 决策四 `engines` 一条）：前缀不能
+    不带（不带就落到环境变量或内建缺省所指的那套后端），写占位 `<前缀>` 由读者填；占位不是值，不转义。
+    云端 gherkai 命令的定位段（命令行入口的 `_cloud_locator`）与照抄的部署命令（`deploy_command`）都经这里，拼法与带不带的判断只有
+    这一处。"""
+    parts = ["--prefix <前缀>" if prefix is None else copyable_option("--prefix", prefix)]
     if region is not None:
         parts.append(copyable_option("--region", region))
     if profile is not None:
@@ -1587,14 +1589,17 @@ def backend_locator(*, prefix: str, region: str | None, profile: str | None = No
     return parts
 
 
-def deploy_command(verb: str | None = None, rest: str | None = None, *, prefix: str, region: str | None,
-                   profile: str | None = None) -> str:
-    """说明里给出的 `gherkai deploy` 一族命令（ADR 0041 决策六「照抄的部署命令」一条）：`gherkai deploy [verb] --prefix P --region R
-    [--profile NAME] [rest]`，定位的一段紧跟在子命令之后、经 `backend_locator` 拼出。`verb` 是 `push-worker` / `list-workers`，给
-    None 即 `deploy` 本身；`rest` 是其余部分的原文，要由读者填的部分写占位（`<镜像>`、`<名>`），`deploy` 本身的其余选项写省略号，
-    这里不再转义（占位与省略号不是值）。部署命令不读项目配置文件，命令里不带前缀时落到环境变量或内建缺省所指的另一套后端，所以
-    运行侧请部署方去做的与部署命令自己给出的都经这里。"""
-    parts = ["gherkai", "deploy", *([verb] if verb else []), *backend_locator(prefix=prefix, region=region, profile=profile)]
+def deploy_command(verb: str | None = None, rest: str | None = None, *, provider: str, prefix: str, region: str | None,
+                   profile: str | None) -> str:
+    """说明里给出的 `gherkai deploy` 一族命令（ADR 0041 决策六「照抄的部署命令」一条）：`gherkai deploy --provider NAME [verb]
+    --prefix P [--region R] [--profile NAME] [rest]`。`--provider` 写在子命令之前，因为它是 `deploy` 自己的选项；定位的一段紧跟在
+    子命令之后、经 `backend_locator` 拼出。`provider` 是 `--provider` 接受的取值，即选中部署 provider 的 entry point 名：部署侧传前端
+    交给 provider 的 `args.provider`，运行侧传 `names.CLOUD_DEPLOY_PROVIDER`（ADR 0037 决策 6 的 provider 契约）。`verb` 是
+    `push-worker` / `list-workers`，给 None 即 `deploy` 本身；`rest` 是其余部分的原文，要由读者填的部分写占位（`<镜像>`、`<名>`），
+    `deploy` 本身的其余选项写省略号，这里不再转义（占位与省略号不是值）。部署命令不读项目配置文件，命令里不带前缀时落到环境变量或
+    内建缺省所指的另一套后端，所以运行侧请部署方去做的与部署命令自己给出的都经这里。"""
+    parts = ["gherkai", "deploy", copyable_option("--provider", provider), *([verb] if verb else []),
+             *backend_locator(prefix=prefix, region=region, profile=profile)]
     if rest:
         parts.append(rest)
     return " ".join(parts)
@@ -1619,60 +1624,30 @@ def settle_runs_command(run_id: "str | None" = None, *, report_dir) -> str:
     return " ".join(parts)
 
 
-def _echoed_profile(profile: str | None, source: ProfileSource) -> str | None:
-    """照抄的命令里带的 profile 名（ADR 0041 决策六「照抄的云端命令」一条）的唯一判断：`CloudTarget.echoed_profile` 与
-    `AwsIdentity.echoed_profile` 都经这里。按解析时记下的来源判断，不比较字符串。"""
-    return profile if source in (ProfileSource.OPTION, ProfileSource.CONFIG_FILE) else None
-
-
-@dataclass(frozen=True)
-class AwsIdentity:
-    """一次 AWS 身份解析的结果：region（已落实成具体字符串，解析不出为 None）、profile（没有给为 None）与 profile 取自哪一层。"""
-
-    region: str | None
-    profile: str | None
-    profile_source: ProfileSource
-
-    @property
-    def echoed_profile(self) -> str | None:
-        """照抄的云端命令里带的 profile 名，与 `CloudTarget.echoed_profile` 同一个判断（`_echoed_profile`）：查本机的 doctor 请人查云端的
-        那条命令用它，那时没有解析云端目标。"""
-        return _echoed_profile(self.profile, self.profile_source)
-
-
-def _resolve_profile(profile: str | None, config_profile: str | None) -> "tuple[str | None, ProfileSource]":
-    """profile 一层的解析：取 flag，缺则取 `AWS_PROFILE`，再缺取配置文件的 profile（ADR 0053 决策 2），并记下取自哪一层。顺序只写在
-    这里，`resolve_aws_identity_with_source` 与 `check_aws_region` 都经它。空字符串与没有给同样处理。"""
+def _resolve_profile(profile: str | None, config_profile: str | None) -> "tuple[str | None, ProfileSource | None]":
+    """profile 一层的解析：取 flag，缺则取 `AWS_PROFILE`，再缺取配置文件的 profile（ADR 0053 决策 2），连同取自哪一层；三层都没有给时为
+    (None, None)，交给 SDK 自己的缺省。顺序只写在这里，`resolve_aws_identity` 与 `check_aws_region` 都经它。空字符串与没有给同样处理。"""
     if profile:
         return profile, ProfileSource.OPTION
     if os.environ.get("AWS_PROFILE"):
         return os.environ["AWS_PROFILE"], ProfileSource.ENVIRONMENT
     if config_profile:
         return config_profile, ProfileSource.CONFIG_FILE
-    return None, ProfileSource.NONE
-
-
-def resolve_aws_identity_with_source(region: str | None, profile: str | None, *, config_region: str | None = None,
-                                     config_profile: str | None = None) -> AwsIdentity:
-    """AWS 身份解析链的唯一实现：profile 经 `_resolve_profile`（取自哪一层一并记下），region 经 `resolve_region` 落实成具体字符串
-    （配置文件层同样排在环境变量之后）。
-
-    `resolve_cloud_target` 与 `detached.assemble_local_run` 都经此（后者经 `resolve_aws_identity`）、不各写一份——两份就会漂移，
-    而漂移的后果是同一个 run 在提交进程与后台宿主下拿到不同的 region/profile。来源与取值在同一处按同一个顺序判断：另写一份判断来源，
-    它与取值的顺序就可能对不上。解析顺序有依赖：profile 先定，region 的末级回落（profile config）要用它。
-    region 可为 None（全 miss 即真无 region，按 `resolve_region` 的 fail-loud 口径原样透出、不在此兜）。
-    空字符串与没有给同样处理（各层都按「有值才算给了」取）。
-    """
-    profile, source = _resolve_profile(profile, config_profile)
-    return AwsIdentity(region=resolve_region(region, profile, config_region=config_region), profile=profile,
-                       profile_source=source)
+    return None, None
 
 
 def resolve_aws_identity(region: str | None, profile: str | None, *, config_region: str | None = None,
                          config_profile: str | None = None) -> tuple[str | None, str | None]:
-    """`resolve_aws_identity_with_source` 的 (region, profile) 两项：只要用这两个值建会话、不关心 profile 来源的调用方用它。"""
-    ident = resolve_aws_identity_with_source(region, profile, config_region=config_region, config_profile=config_profile)
-    return ident.region, ident.profile
+    """AWS 身份解析链的唯一实现，返回 (region, profile)：profile 经 `_resolve_profile`，三层都没有给时为 None（交给 SDK 自己的缺省）；
+    region 经 `resolve_region` 落实成具体字符串（配置文件层同样排在环境变量之后）。
+
+    `resolve_cloud_target` 与 `detached.assemble_local_run` 都经此、不各写一份——两份就会漂移，而漂移的后果是同一个 run 在提交进程与
+    后台宿主下拿到不同的 region/profile。解析顺序有依赖：profile 先定，region 的末级回落（profile config）要用它。
+    region 可为 None（全 miss 即真无 region，按 `resolve_region` 的 fail-loud 口径原样透出、不在此兜）。
+    空字符串与没有给同样处理（各层都按「有值才算给了」取）。
+    """
+    profile, _source = _resolve_profile(profile, config_profile)
+    return resolve_region(region, profile, config_region=config_region), profile
 
 
 class ProfileCheck(Enum):
@@ -1687,15 +1662,17 @@ class ProfileCheck(Enum):
 
 @dataclass(frozen=True)
 class RegionCheck:
-    """doctor 的 `aws.region` 一行要的事实（ADR 0041 决策四 `aws` 一条）：核过 profile 之后解析出的 region 与它的来源层。
+    """doctor 的 `aws.region` 一行要的事实（ADR 0041 决策四 `aws` 一条）：核过 profile 之后解析出的 region、profile 与各自的来源层。
 
-    identity：region（解析不出时为 None）、profile 与 profile 的来源层；profile 不存在或读不了配置时只取前四层（选项、两个环境变量、
-    项目配置文件）给出的 region，profile 配置里的那一层读不到，前四层都没有给时为 None。查本机的 doctor 请人查云端的那条命令带上这个
-    region（ADR 0041 决策四 `engines` 一条：解析出了就带），`aws.region` 一行的判断与说明只看 profile_check。region_source：region
-    取自哪一层，region 为 None 时为 None。"""
+    region：解析不出时为 None；profile 不存在或读不了配置时只取前四层（选项、两个环境变量、项目配置文件）给出的 region，profile 配置里
+    的那一层读不到，前四层都没有给时为 None。profile：三层都没有给时为 None（交给 SDK 自己的缺省）。查本机的 doctor 请人查云端的那条
+    命令带上这里的 region 与 profile（ADR 0041 决策四 `engines` 一条：解析出了就带），`aws.region` 一行的判断与说明只看 profile_check。
+    region_source、profile_source：各自取自哪一层，值为 None 时为 None。"""
 
-    identity: AwsIdentity
+    region: str | None
     region_source: RegionSource | None
+    profile: str | None
+    profile_source: ProfileSource | None
     profile_check: ProfileCheck
     error: Exception | None = None
 
@@ -1713,8 +1690,8 @@ def check_aws_region(region: str | None, profile: str | None, *, config_region: 
     profile, source = _resolve_profile(profile, config_profile)
 
     def result(check: ProfileCheck, resolved: "tuple[str, RegionSource] | None", error: Exception | None = None) -> RegionCheck:
-        return RegionCheck(identity=AwsIdentity(region=resolved[0] if resolved else None, profile=profile, profile_source=source),
-                           region_source=resolved[1] if resolved else None, profile_check=check, error=error)
+        return RegionCheck(region=resolved[0] if resolved else None, region_source=resolved[1] if resolved else None,
+                           profile=profile, profile_source=source, profile_check=check, error=error)
 
     found = _region_from_layers(region, config_region=config_region)
     try:
@@ -1739,14 +1716,13 @@ class CloudTarget:
 
     产品本体知识（`gherkai` 知道云资源，ADR 0016「演进」节）：入口前端只把已解析的 flag 值交进来，
     「prefix 怎样推出各资源名、region 怎么落实成字符串」全在 `resolve_cloud_target`。
-    名字类字段一律是完整的名字（已叠 prefix），消费者直接用、不再拼。`profile_source` 是 profile 取自解析链的哪一层，给使用者照抄的
-    命令据它决定带不带 `--profile`（ADR 0041 决策六「照抄的云端命令」一条）。
+    名字类字段一律是完整的名字（已叠 prefix），消费者直接用、不再拼。`profile` 是解析出的 profile 名，三层都没有给时为 None；给使用者
+    照抄的命令里带不带 `--profile` 只看它是否为 None（ADR 0041 决策六「照抄的云端命令」一条）。
     """
 
     prefix: str
     region: str | None
     profile: str | None
-    profile_source: ProfileSource
     runs_table: str
     events_table: str
     bucket: str
@@ -1754,13 +1730,6 @@ class CloudTarget:
     kicker_lambda: str
     reconciler_lambda: str
     exit_observer_lambda: str
-
-    @property
-    def echoed_profile(self) -> str | None:
-        """照抄的命令里带的 profile 名（ADR 0041 决策六「照抄的云端命令」一条）：只回显使用者在命令行或项目配置文件里给过的，取自环境
-        变量或交给 SDK 缺省时为 None，照抄的命令里不带取自环境的 profile 名。按解析时记下的来源判断，不比较字符串；照抄的 gherkai 命令、
-        doctor 与部署命令给出的 aws 命令都经这里，判断本身在 `_echoed_profile`。"""
-        return _echoed_profile(self.profile, self.profile_source)
 
     @property
     def detached_chain_lambdas(self) -> list[str]:
@@ -1779,17 +1748,16 @@ def resolve_cloud_target(
     - 各资源名（runs 表、events 表、产物桶、cluster、三个 Lambda）：只由 prefix 推出。没有给单个资源另起名字的参数、环境变量或配置键
       （ADR 0033「命名」一节；被拒方案是同一节末的「给表与桶单独起名的覆盖层」）：后端由 `deploy` 按一个前缀建全套，另指一张表或一个桶，
       指到的不是这个前缀对应的后端。推进器用的值由 IaC 注入它的环境变量（ADR 0016 决策 C）；
-    - profile / region：经 `resolve_aws_identity_with_source`（取值顺序见其 docstring；region 落实成具体字符串），profile 的来源一并记下。
+    - profile / region：经 `resolve_aws_identity`（取值顺序见其 docstring；region 落实成具体字符串）。
     """
-    ident = resolve_aws_identity_with_source(region, profile, config_region=config_region, config_profile=config_profile)
+    region, profile = resolve_aws_identity(region, profile, config_region=config_region, config_profile=config_profile)
     prefix = prefix or os.environ.get("AWS_RESOURCE_PREFIX") or config_prefix or _names.DEFAULT_PREFIX
     # 两个推进 Lambda 的名字与处置方比对报告前缀所读的是同一份（`advancer_lambdas`），名字只由一处推出
     kicker_lambda, reconciler_lambda = advancer_lambdas(prefix)
     return CloudTarget(
         prefix=prefix,
-        region=ident.region,
-        profile=ident.profile,
-        profile_source=ident.profile_source,
+        region=region,
+        profile=profile,
         runs_table=_names.default_name(prefix, _names.BASE_RUNS_TABLE),
         events_table=_names.default_name(prefix, _names.BASE_EVENTS_TABLE),
         bucket=_names.default_name(prefix, _names.BASE_BUCKET),
@@ -1877,9 +1845,9 @@ def build_cloud_stores(*, table: str, bucket: str, prefix: str = "",
 
 class RunListIndexUnavailable(RuntimeError):
     """runs 表上列举 run 用的索引缺失或还不能查询（ADR 0041 决策七「索引就绪判据」）。带的是事实：索引的状态（缺失为 None）、表名与
-    索引名。给使用方的整句由 `message` 按给出说明的那条命令解析出的前缀与 region 拼出，调用方打印它并以退出码 2 结束；句里请部署方
-    执行的部署命令带定位的一段（ADR 0041 决策六「照抄的部署命令」），所以整句不在抛出的地方拼：就绪检查手里没有前缀。异常自身的
-    文本只陈述事实，供日志与断言用。"""
+    索引名。给使用方的整句由 `message` 按给出说明的那条命令解析出的前缀、region 与 profile 拼出，调用方打印它并以退出码 2 结束；句里
+    请部署方执行的部署命令带与这套云端后端对应的部署 provider 名与定位的一段（ADR 0041 决策六「照抄的部署命令」），所以整句不在抛出的
+    地方拼：就绪检查手里没有前缀。异常自身的文本只陈述事实，供日志与断言用。"""
 
     def __init__(self, *, status: str | None, table: str, index: str) -> None:
         self.status = status
@@ -1887,11 +1855,13 @@ class RunListIndexUnavailable(RuntimeError):
         self.index = index
         super().__init__(f"runs 表 {table} 的索引 {index} 不能查询（{'不存在' if status is None else f'状态 {status}'}）")
 
-    def message(self, *, prefix: str, region: str | None) -> str:
-        """给使用方的整句（产品语言）：发生了什么、怎么办。`prefix` 与 `region` 是给出说明的那条命令解析出的值。"""
+    def message(self, *, prefix: str, region: str | None, profile: str | None) -> str:
+        """给使用方的整句（产品语言）：发生了什么、怎么办。`prefix`、`region` 与 `profile` 是给出说明的那条命令解析出的值，请部署方执行
+        的部署命令带上它们与这套云端后端对应的部署 provider 名（`names.CLOUD_DEPLOY_PROVIDER`）。"""
         template = _RUN_LIST_INDEX_NOT_READY.get(self.status, _RUN_LIST_INDEX_OTHER)
         return template.format(table=self.table, index=self.index, status=self.status,
-                               deploy=deploy_command(rest="…", prefix=prefix, region=region))
+                               deploy=deploy_command(rest="…", provider=_names.CLOUD_DEPLOY_PROVIDER, prefix=prefix,
+                                                     region=region, profile=profile))
 
 
 # 索引状态 → 给使用方的整句的模板（`RunListIndexUnavailable.message` 填入表名、索引名与请部署方执行的部署命令）。放行的状态
@@ -2487,12 +2457,13 @@ def read_worker_default(*, prefix: str, region=None, profile=None, ssm=None) -> 
     return _ssm_get(ssm, _names.ssm_path(prefix, _names.WORKER_DEFAULT_KEY))
 
 
-def _no_default_pointer_error(prefix: str, region: str | None) -> WorkerVariantError:
-    """默认指针缺失时的说明。请部署方执行的 `gherkai deploy` 带这次解析出的前缀与 region（`deploy_command`），不带提交者的
-    profile（ADR 0041 决策六「照抄的部署命令」一条）。"""
+def _no_default_pointer_error(prefix: str, region: str | None, profile: str | None) -> WorkerVariantError:
+    """默认指针缺失时的说明。请部署方执行的 `gherkai deploy` 带这次解析出的前缀、region 与 profile，以及与这套云端后端对应的部署
+    provider 名（`deploy_command`，ADR 0041 决策六「照抄的部署命令」一条）。"""
+    deploy = deploy_command(rest="…", provider=_names.CLOUD_DEPLOY_PROVIDER, prefix=prefix, region=region, profile=profile)
     return WorkerVariantError(
         f"后端没有 worker 默认 variant 指针（SSM {_names.ssm_path(prefix, _names.WORKER_DEFAULT_KEY)}）——"
-        f"这个部署还没走过 worker 镜像交付的初始化。请部署方运行一次 `{deploy_command(rest='…', prefix=prefix, region=region)}`"
+        f"这个部署还没走过 worker 镜像交付的初始化。请部署方运行一次 `{deploy}`"
         f"（会把基础镜像同步成 `base` 并把默认指针初始化为它），或提交时用 `--worker-variant <名>` 显式指定。"
     )
 
@@ -2507,16 +2478,18 @@ def _read_worker_variant_record(ssm, *, prefix: str, engine: str, variant: str) 
     return parse_worker_variant_record(raw, prefix=prefix, engine=engine)
 
 
-def _variant_miss_message(*, prefix: str, region: str | None, engine: str, variant: str) -> str:
+def _variant_miss_message(*, prefix: str, region: str | None, profile: str | None, engine: str, variant: str) -> str:
     """存在性一项任一环缺失时的整句说明（ADR 0038「运行时与 preflight」节存在性一项；写法见 ADR 0037 决策 7「说明的要点」表
-    「提交：变体缺失」一行）：几种缺失是同一句，点名这条记录的参数路径，给出推送与改用另一个已推送的变体两条出路。推送的命令带这次
-    解析出的前缀与 region（`deploy_command`，ADR 0041 决策六「照抄的部署命令」一条），与参数路径里的前缀同一个。
+    「提交：变体缺失」一行）：几种缺失是同一句，点名这条记录的参数路径，给出推送与改用另一个已推送的变体两条出路。推送的命令带与这套
+    云端后端对应的部署 provider 名与这次解析出的前缀、region 与 profile（`deploy_command`，ADR 0041 决策六「照抄的部署命令」一条），
+    前缀与参数路径里的同一个；引擎与变体填这次的值，镜像留作占位，照抄之后只差镜像一项。
 
     不点名 `base`（没有读它的记录），不按发行版本分叉，不是数据版本不合、末尾不加固定话。"""
     path = _names.ssm_path(prefix, _names.worker_variant_key(engine, variant))
+    push = deploy_command("push-worker", f"<镜像> --engine {engine} --variant {variant}", provider=_names.CLOUD_DEPLOY_PROVIDER,
+                          prefix=prefix, region=region, profile=profile)
     return (f"没有读到变体 {variant} 在 {engine} 上的有效登记（{path}）。"
-            f"请部署方用 {deploy_command('push-worker', prefix=prefix, region=region)} 推送这个变体，"
-            f"或改用另一个已推送的变体提交。")
+            f"请部署方用 {push} 推送这个变体，或改用另一个已推送的变体提交。")
 
 
 def resolve_worker_variant(
@@ -2547,15 +2520,15 @@ def resolve_worker_variant(
     `RepositoryNotFoundException`。权限不足、限流、网络等其余 botocore 异常原样抛，由入口前端按「凭证 / region / 权限」
     诊断——翻成 miss 会把缺只读权限（ADR 0038 提交者的 `ecr:DescribeImages` / `ecs:DescribeTaskDefinition` /
     `ecs:ListTaskDefinitions`）的提交者引去重推镜像、原地绕圈。
-    句柄可注入（测试/复用同一 session）；未注入则惰性建。`prefix` 与 `region` 是调用方解析之后的值，缺失时说明里请部署方执行的
-    部署命令带的也是它们。
+    句柄可注入（测试/复用同一 session）；未注入则惰性建。`prefix`、`region` 与 `profile` 是调用方解析之后的值，缺失时说明里请部署方
+    执行的部署命令带的也是它们。
     """
     if variant is None:
         if ssm is None:
             ssm = _make_ssm_client(region=region, profile=profile)
         variant = read_worker_default(prefix=prefix, ssm=ssm)
         if variant is None:
-            raise _no_default_pointer_error(prefix, region)
+            raise _no_default_pointer_error(prefix, region, profile)
     _names.validate_variant(variant)  # 非法 variant 名在此抛 ValueError（与推送方同一处校验）
     if ssm is None:
         ssm = _make_ssm_client(region=region, profile=profile)
@@ -2565,7 +2538,8 @@ def resolve_worker_variant(
         ecr = _make_ecr_client(region=region, profile=profile)
 
     def _miss(engine: str) -> WorkerVariantError:
-        return WorkerVariantError(_variant_miss_message(prefix=prefix, region=region, engine=engine, variant=variant),
+        return WorkerVariantError(_variant_miss_message(prefix=prefix, region=region, profile=profile, engine=engine,
+                                                        variant=variant),
                                   engine=engine, variant=variant)
 
     out: dict[str, WorkerResolution] = {}

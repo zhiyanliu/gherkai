@@ -14,6 +14,12 @@ import re
 
 DEFAULT_PREFIX = "gherkai-"
 
+# 与这套云端后端对应的部署 provider 名（ADR 0037 决策 6 的 provider 契约，ADR 0041 决策六「照抄的部署命令」一条）：运行侧的命令
+# （submit、doctor、list-runs、settle-runs）请部署方执行的 `gherkai deploy` 带 `--provider <这个名字>`。它是部署包在 entry point
+# group `gherkai.deploy` 下登记的名字，即 `--provider` 接受的取值；本模块零依赖、不读部署包的元数据，字面量与登记的名字相同由
+# `deploy_aws/tests/test_names.py` 读 `deploy_aws/pyproject.toml` 核对。
+CLOUD_DEPLOY_PROVIDER = "aws"
+
 # 各资源的「基名」（prefix 之后的固定部分）——CDK 与 cli 共享的约定（CDK 侧须用同名，否则 preflight 报 prefix 不一致）。
 BASE_RUNS_TABLE = "runs"
 BASE_EVENTS_TABLE = "events"

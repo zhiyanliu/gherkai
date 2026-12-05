@@ -40,6 +40,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
 from _exits import Exit, cli_exit  # noqa: E402
 
 VERSION = "1.4.0"
+# 前端交给 provider 的 entry point 名（`args.provider`，接缝契约）：故意与 provider 自述的 `name`（aws）不同，说明里给出的部署命令带的
+# 是它，才说明 `--provider` 的名字取自前端交来的这一项（ADR 0037 决策 6 的 provider 契约）
+FRONT_NAME = "aws-front"
 STORED_ARN = "arn:aws:devicefarm:us-west-2:111122223333:project:stored-0001"     # SSM 里记着的项目
 CREATED_ARN = "arn:aws:devicefarm:us-west-2:111122223333:project:created-0002"   # 找回或建立得到的项目
 PENDING = names.DEVICE_FARM_PROJECT_PENDING
@@ -48,6 +51,21 @@ _REAL_HAS_AWS_CREDENTIALS = provider_cli._has_aws_credentials
 # 夹具替换之前的 SSM 钩子：只有核「没有建任何 AWS 客户端」的那条用例换回它
 # （见 test_push_worker_rejects_a_bad_variant_before_building_clients_or_probing_the_engine）
 _REAL_MAKE_SSM_CLIENT = provider_cli._make_ssm_client
+# 夹具替换之前的找回或建立项目：同名项目不止一个时的删除命令由它拼出，那条用例换回它、只替换 Device Farm 客户端
+# （见 test_deploy_with_several_same_named_projects_exits_2_without_cdk）
+_REAL_RESOLVE_OR_CREATE_PROJECT = devicefarm.resolve_or_create_project
+# 夹具替换之前的 cdk 之后的镜像步骤：只有核它收到前端交来的 entry point 名的那条用例换回它
+# （见 test_deploy_image_steps_name_the_entry_point_the_front_handed_over）
+_REAL_WORKER_IMAGE_STEPS = Provider.__dict__["_worker_image_steps"]
+
+# 部署命令解析出 profile 的几种给法（部署命令不读项目配置文件）：（命令行另给的选项，另设的环境变量，照抄的 aws 命令里 region 之后的那一段）。
+# 只设 AWS_DEFAULT_PROFILE 时 profile 交给 SDK 的缺省，命令里不带；给它一个值，命令若带了 SDK 缺省的 profile 名就照得出
+_DEPLOY_SIDE_PROFILES = [
+    pytest.param(["--profile", "acme"], {}, " --profile acme", id="option"),
+    pytest.param(["--profile=-qa"], {}, " --profile=-qa", id="option-leading-dash"),
+    pytest.param([], {"AWS_PROFILE": "env-prof"}, " --profile env-prof", id="AWS_PROFILE"),
+    pytest.param([], {"AWS_DEFAULT_PROFILE": "default-prof"}, "", id="AWS_DEFAULT_PROFILE-only"),
+]
 
 
 @pytest.fixture(autouse=True)
@@ -149,7 +167,8 @@ def _parse(*argv: str) -> argparse.Namespace:
     parser.add_argument("--require-approval", default=None, metavar="MODE")
     Provider().add_arguments(parser)
     args = parser.parse_args(argv)
-    args.version = VERSION  # CLI 前端交进来的版本（接缝契约，见 cli 模块头）
+    # CLI 前端交进来的版本与选中这个 provider 的 entry point 名（接缝契约，见 cli 模块头与 gherkai_cli/deploy.py 的 Provider 契约）
+    args.version, args.provider = VERSION, FRONT_NAME
     return args
 
 
@@ -426,7 +445,7 @@ def test_list_and_delete_worker_bind_their_verbs():
 
 def test_delete_worker_is_a_documented_placeholder(capsys):
     """留口子：以退出码 2 结束并说清「押后的是回收策略」，而不是让人只看到 argparse 的 invalid choice。帮助里的说明就是执行时
-    先输出的两句。出路里照抄的命令落在哪一套后端由 test_copyable_deploy_commands 核。"""
+    先输出的两句。出路里照抄的命令带的 provider 名与定位的一段由 test_copyable_deploy_commands 核。"""
     rc = Provider().delete_worker(_parse("delete-worker"))
     assert rc == EXIT_PRECONDITION
     err = capsys.readouterr().err
@@ -455,6 +474,66 @@ def test_delete_worker_says_it_is_not_provided_even_when_the_profile_does_not_ex
     reason = ProfileNotFound(profile="definitely-not-a-profile")  # 转述的原错误：现场构造 botocore 的同一个异常取它的文字
     assert (cap.out, cap.err) == ("", f"{_DELETE_WORKER_NOT_PROVIDED}\n连不上 AWS：{reason}\n"
                                       "需要可用的凭证与 region（--region / AWS_REGION / --profile）。\n")
+
+
+def test_deploy_commands_given_by_the_provider_name_the_entry_point_the_front_handed_over(capsys):
+    """说明里给出的部署命令里 `--provider` 的名字取前端交来的 `args.provider`（选中这个 provider 的 entry point 名），不取 provider
+    自述的 `name`（ADR 0037 决策 6 的 provider 契约）：前端交来的名字与自述名不同时，命令里是前者。整份输出逐字比。"""
+    assert Provider.name != FRONT_NAME
+    rc = Provider().delete_worker(_parse("delete-worker", "--prefix", "vfy-", "--region", "us-east-1"))
+    cap = capsys.readouterr()
+    assert (rc, cap.out, cap.err) == (EXIT_PRECONDITION, "", (
+        f"{_DELETE_WORKER_NOT_PROVIDED}\n"
+        "当前可用的命令：`gherkai deploy --provider aws-front list-workers --prefix vfy- --region us-east-1` 查看现有 variant 与待清理的 "
+        "revision；重推同名 variant 会直接覆盖，无需先删除。\n"))
+
+
+def test_deploy_image_steps_name_the_entry_point_the_front_handed_over(cdk, df, monkeypatch, capsys):
+    """cdk 成功之后镜像步骤建 AWS 客户端失败：收尾句里重新执行的命令带前端交来的 `args.provider`（与自述名不同时是前者），镜像步骤
+    拿到的是 deploy 交下去的那一个名字。整份输出逐字比：镜像步骤的说明在标准输出，cdk 之前的说明在标准错误。"""
+    from gherkai_deploy_aws import workers
+
+    def no_clients(**kw):
+        raise RuntimeError("凭证读不出")
+
+    _stub_backend(monkeypatch, stack_exists=False, stored=None)
+    monkeypatch.setattr(Provider, "_worker_image_steps", _REAL_WORKER_IMAGE_STEPS)
+    monkeypatch.setattr(workers, "make_aws", no_clients)
+    rc = Provider().deploy(_parse("--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-"))
+    cap = capsys.readouterr()
+    assert (rc, cap.out, cap.err) == (EXIT_FAILED, (
+        "连不上 AWS：凭证读不出\n需要可用的凭证与 region（--region / AWS_REGION / --profile）。\n"
+        "stack 已生效；worker 镜像步骤未完成。排除上面的原因之后可以重新执行 "
+        "`gherkai deploy --provider aws-front --prefix vfy- --region us-east-1 …`。\n"),
+        f"已在 Device Farm（us-west-2）建立项目 vfy-devices：{CREATED_ARN}\n")
+
+
+def test_push_worker_names_the_entry_point_the_front_handed_over(cdk, monkeypatch, capsys):
+    """push-worker 从 Provider 的命令入口执行，后端（moto）记下了与本方相同的数据版本、还没有 worker 模板：以退出码 2 结束，说明里请
+    部署方先运行的部署命令带前端交来的 `args.provider`（与自述名不同时是前者）与这条命令的定位的一段。客户端按这条命令解析出的 region 与
+    profile 建立；容器引擎只做过探活。整份输出逐字比。"""
+    import boto3
+    from moto import mock_aws
+
+    from gherkai_deploy_aws import workers
+
+    built: list = []
+    with mock_aws():
+        clients = {svc: boto3.client(svc, region_name="eu-west-1", aws_access_key_id="t", aws_secret_access_key="t")
+                   for svc in ("ssm", "ecs", "ecr", "dynamodb")}
+        clients["ssm"].put_parameter(Name="/vfy-backend/data-versions", Value=json.dumps(dv.local_data_versions()),
+                                     Type="String")
+        aws = workers.Aws(ssm=clients["ssm"], ecs=clients["ecs"], ecr=clients["ecr"], ddb=clients["dynamodb"])
+        monkeypatch.setattr(workers, "make_aws", lambda *, region, profile: (built.append((region, profile)), aws)[1])
+        rc = Provider().push_worker(_parse("push-worker", "acme:img", "--engine", "novaact", "--variant", "login",
+                                           "--set-default", "--prefix", "vfy-", "--region", "eu-west-1", "--profile", "ops"))
+    assert (rc, *capsys.readouterr()) == (EXIT_PRECONDITION, (
+        "读不到 novaact 的 worker task-def 模板（SSM /vfy-backend/worker-template/novaact）：这个参数由 stack 随 `gherkai deploy` 的 cdk "
+        "事务写入。\n"
+        "出路：先运行 `gherkai deploy --provider aws-front --prefix vfy- --region eu-west-1 --profile ops …`（本 prefix 的后端可能还没部署，"
+        "或上次部署用的 CLI 版本还没有 worker 镜像机制）。\n"), "")
+    assert built == [("eu-west-1", "ops")]
+    assert cdk.engine.calls == [("probe",)]
 
 
 def test_worker_verb_texts_do_not_tie_variants_to_a_release_version():
@@ -920,15 +999,18 @@ def test_guard_first_deploy_proceeds(monkeypatch):
     assert _guard(_parse("--vpc", "new", "--region", "us-east-1")) is None
 
 
-def test_guard_unrecorded_blocks_and_points_at_diff(monkeypatch, capsys):
-    # ② 参数缺失 + stack 已存在即本机制之前部署的环境（最危险的那一次）→ 以退出码 2 结束，指路 --diff
+def test_guard_unrecorded_blocks_and_points_at_diff(cdk, df, monkeypatch, capsys):
+    # ② 参数缺失 + stack 已存在即本机制之前部署的环境（最危险的那一次）→ 以退出码 2 结束，指路 --diff；从 Provider 的 deploy 入口
+    # 进入，cdk 与 Device Farm 项目都没有碰
     _stub_backend(monkeypatch, stack_exists=True, stored=None)
-    rc = _guard(_parse("--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-"))
-    assert rc == EXIT_PRECONDITION
-    err = capsys.readouterr().err
-    # 核对变更集的命令带这次部署的定位的一段（ADR 0041 决策六「照抄的部署命令」一条）
-    assert "先 `gherkai deploy --prefix vfy- --region us-east-1 --diff …`（带同一组 flag）核对变更集" in err
-    assert "--allow-vpc-change" in err
+    rc = Provider().deploy(_parse("--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-"))
+    assert cdk.calls == [] and df.resolves == []
+    # 核对变更集的命令带前端交来的 provider 名与这次部署的定位的一段（ADR 0041 决策六「照抄的部署命令」一条）
+    assert (rc, *capsys.readouterr()) == (EXIT_PRECONDITION, "", (
+        "stack BackendStack-vfy 已存在，但 /vfy-backend/vpc 没有 VPC 取值记录——这个部署早于 VPC 取值登记机制，本次 deploy 无从核对 "
+        "`--vpc default` 是否与当初一致。这恰是最危险的那一次 deploy：取值给错会被当成新建一套网络、把在用的整套换掉。\n"
+        "出路：① 先 `gherkai deploy --provider aws-front --prefix vfy- --region us-east-1 --diff …`（带同一组 flag）核对变更集；"
+        "② 确认无误后带 `--allow-vpc-change` 放行这一次。\n"))
 
 
 def test_guard_unrecorded_allowed_once(monkeypatch, capsys):
@@ -1110,8 +1192,8 @@ def cdk(monkeypatch) -> _Recorder:
     monkeypatch.setattr(provider_cli.subprocess, "run", rec)
     monkeypatch.setattr(Provider, "_container_engine", staticmethod(lambda args: rec.engine))
 
-    def _steps(target, version, engine):
-        rec.worker_steps.append({"target": target, "version": version})
+    def _steps(target, version, engine, *, provider):
+        rec.worker_steps.append({"target": target, "version": version, "provider": provider})
         return 0
 
     monkeypatch.setattr(Provider, "_worker_image_steps", staticmethod(_steps))
@@ -1195,9 +1277,12 @@ def test_deploy_skips_the_worker_image_steps_when_cdk_fails(cdk, monkeypatch, ca
     这次部署的定位的一段（ADR 0041 决策六「照抄的部署命令」一条）：profile 取自选项时一并带上。"""
     cdk.returncode = 7
     _stub_backend(monkeypatch, stack_exists=False, stored=None)
-    assert Provider().deploy(_parse("--vpc", "default", "--region", "eu-west-1", "--prefix", "vfy-", "--profile", "ops")) == 7
+    rc = Provider().deploy(_parse("--vpc", "default", "--region", "eu-west-1", "--prefix", "vfy-", "--profile", "ops"))
     assert cdk.worker_steps == []
-    assert "先运行 `gherkai deploy --prefix vfy- --region eu-west-1 --profile ops --bootstrap`。" in capsys.readouterr().err
+    assert (rc, *capsys.readouterr()) == (7, "", (
+        f"已在 Device Farm（us-west-2）建立项目 vfy-devices：{CREATED_ARN}\n"
+        "提示：cdk deploy 失败原因见上方 cdk 输出。首次在某账户/region 部署最常见的一种是环境未 bootstrap——若报错提到 bootstrap，先运行 "
+        "`gherkai deploy --provider aws-front --prefix vfy- --region eu-west-1 --profile ops --bootstrap`。\n"))
 
 
 def test_deploy_rejects_an_unimplemented_container_engine_before_touching_the_account(monkeypatch, capsys):
@@ -1316,13 +1401,35 @@ def test_deploy_relays_the_not_found_warning_even_when_resolution_then_fails(cdk
     assert cdk.calls == []
 
 
-def test_deploy_with_several_same_named_projects_exits_2_without_cdk(cdk, df, monkeypatch, capsys):
-    """同名项目不止一个 → 以退出码 2 结束、点名命中的 ARN，不替部署方挑选，cdk 与镜像步骤一个都不执行。"""
+@pytest.mark.parametrize("options, env, shown", _DEPLOY_SIDE_PROFILES)
+def test_deploy_with_several_same_named_projects_exits_2_without_cdk(cdk, df, monkeypatch, capsys, options, env, shown):
+    """同名项目不止一个 → 以退出码 2 结束、点名命中的 ARN，不替部署方挑选，cdk 与镜像步骤一个都不执行。说明里删除项目的命令与 doctor 的
+    停止会话命令同一条规则（ADR 0041 决策六「照抄的云端命令」一条）：部署命令解析出了 profile（命令行选项或环境变量 AWS_PROFILE）就带上
+    同一个名字，以连字符开头的写成 `--profile=值`；交给 SDK 缺省时不带。找回或建立是真实现，只替换 Device Farm 客户端：按名称列举的
+    两页里有两个同名项目，客户端按部署命令解析出的 profile 建立。"""
+    import boto3
+    from botocore.stub import Stubber
+
+    # 客户端在设环境变量之前建好：它的 profile 由替换的工厂记下，不随这里的环境变量去读本机的 AWS 配置
+    client = boto3.client("devicefarm", region_name=names.DEVICE_FARM_REGION, aws_access_key_id="t", aws_secret_access_key="t")
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
     _stub_backend(monkeypatch, stack_exists=False, stored=None)
-    df.resolve_error = devicefarm.AmbiguousProject("vfy-devices", [STORED_ARN, CREATED_ARN])
-    assert _deploy() == EXIT_PRECONDITION
-    err = capsys.readouterr().err
-    assert STORED_ARN in err and CREATED_ARN in err
+    monkeypatch.setattr(devicefarm, "resolve_or_create_project", _REAL_RESOLVE_OR_CREATE_PROJECT)
+    stubber = Stubber(client)
+    stubber.add_response("list_projects", {"projects": [{"arn": STORED_ARN, "name": "vfy-devices"}], "nextToken": "page-2"}, {})
+    stubber.add_response("list_projects", {"projects": [{"arn": CREATED_ARN, "name": "vfy-devices"}]}, {"nextToken": "page-2"})
+    built: list = []
+    monkeypatch.setattr(devicefarm, "_make_devicefarm_client", lambda *, profile: (built.append(profile), client)[1])
+    with stubber:
+        rc = _deploy(*options)
+        stubber.assert_no_pending_responses()
+    assert (rc, *capsys.readouterr()) == (EXIT_PRECONDITION, "", (
+        f"Device Farm（us-west-2）里有 2 个名为 vfy-devices 的项目，无法确定该用哪一个：{STORED_ARN}、{CREATED_ARN}。"
+        "请只保留一个同名项目后重试；删除项目会一并删除其中的会话记录与录像，命令为 "
+        f"aws devicefarm delete-project --region us-west-2{shown} --arn <项目 ARN>\n"
+        "本次没有改动后端。\n"))
+    assert built == [shown.removeprefix(" --profile").lstrip(" =") or None]
     assert cdk.calls == [] and cdk.worker_steps == []
 
 
@@ -1347,12 +1454,13 @@ def test_deploy_without_permission_after_the_recorded_project_vanished_skips_dev
     df.stored = STORED_ARN
     df.warn_text = f"部署记录的 Device Farm 项目 {STORED_ARN} 已不存在"   # 真实路径上找回或建立时先发出的那条警告
     df.resolve_error = devicefarm.DeviceFarmAccessDenied("ListProjects", "AccessDeniedException", stored_project_missing=True)
-    assert _deploy() == 0
-    err = capsys.readouterr().err
-    assert err.count("已不存在") == 1  # 同一事实只说一遍：前一条警告已说明项目没了，无权限那条只说授权撤了、怎么恢复
-    assert STORED_ARN in err and "未启用设备支持" in err and "保持不变" not in err
-    assert "devicefarm:ListProjects" in err and "devicefarm:CreateProject" in err
-    assert "再重新运行 `gherkai deploy --prefix vfy- --region us-east-1 …`。" in err   # 带这次部署的定位的一段
+    # 同一事实只说一遍：前一条警告已说明项目没了，无权限那条只说授权撤了、怎么恢复；重新运行的命令带 provider 名与这次部署的定位的一段
+    assert (_deploy(), *capsys.readouterr()) == (0, "", (
+        f"警告：部署记录的 Device Farm 项目 {STORED_ARN} 已不存在\n"
+        "警告：当前凭证没有 Device Farm 的 devicefarm:ListProjects 权限（AccessDeniedException），无法按名称找回或新建 Device Farm 项目。"
+        f"本次按未启用设备支持部署：后端不再记录项目 {STORED_ARN}、Midscene worker 的设备授权随之撤掉，提交带设备目标的云端 run 会被拒绝。\n"
+        "     要恢复，请给部署用的凭证加上 us-west-2 上的 devicefarm:GetProject、devicefarm:ListProjects 与 devicefarm:CreateProject 权限，"
+        "再重新运行 `gherkai deploy --provider aws-front --prefix vfy- --region us-east-1 …`。\n"))
     assert _context_pairs(_argv(cdk))["device_farm_project"] == PENDING
     assert len(cdk.worker_steps) == 1  # 降级不影响 cdk 之后的镜像步骤
 
@@ -1361,29 +1469,31 @@ def test_deploy_without_permission_and_without_record_skips_device_support_and_w
     """没有权限、SSM 也没有记录 → 警告后跳过：context 不带 ARN（传「待建立」占位），stack 照常部署、不启用设备支持。"""
     _stub_backend(monkeypatch, stack_exists=False, stored=None)
     df.resolve_error = devicefarm.DeviceFarmAccessDenied("ListProjects", "AccessDeniedException")
-    assert _deploy() == 0
-    err = capsys.readouterr().err
-    assert "警告" in err and "不启用设备支持" in err
-    assert "devicefarm:ListProjects" in err and "devicefarm:CreateProject" in err  # 怎么办：要补的权限点名
-    assert "再重新运行 `gherkai deploy --prefix vfy- --region us-east-1 …`。" in err   # 带这次部署的定位的一段
+    # 怎么办：要补的权限点名；重新运行的命令带 provider 名与这次部署的定位的一段
+    assert (_deploy(), *capsys.readouterr()) == (0, "", (
+        "警告：当前凭证没有 Device Farm 的 devicefarm:ListProjects 权限（AccessDeniedException），无法找回或建立 Device Farm 项目。"
+        "本次部署不启用设备支持，提交带设备目标的云端 run 会被拒绝。\n"
+        "     要启用，请给部署用的凭证加上 us-west-2 上的 devicefarm:GetProject、devicefarm:ListProjects 与 devicefarm:CreateProject 权限，"
+        "再重新运行 `gherkai deploy --provider aws-front --prefix vfy- --region us-east-1 …`。\n"))
     assert _context_pairs(_argv(cdk))["device_farm_project"] == PENDING
 
 
-@pytest.mark.parametrize("error", [
-    _ClientError("ThrottlingException", "Rate exceeded"),
-    _ClientError("ServiceAccountException", "internal"),
-    ConnectionError("Could not connect to the endpoint URL"),
+@pytest.mark.parametrize("error, said", [
+    (_ClientError("ThrottlingException", "Rate exceeded"), "An error occurred (ThrottlingException): Rate exceeded"),
+    (_ClientError("ServiceAccountException", "internal"), "An error occurred (ServiceAccountException): internal"),
+    (ConnectionError("Could not connect to the endpoint URL"), "Could not connect to the endpoint URL"),
 ], ids=["throttling", "service", "network"])
-def test_deploy_other_device_farm_errors_exit_1_without_guessing(cdk, df, monkeypatch, capsys, error):
+def test_deploy_other_device_farm_errors_exit_1_without_guessing(cdk, df, monkeypatch, capsys, error, said):
     """权限以外的错误（限流、服务端、网络）以退出码 1 结束、不调 cdk：当成「没有项目」会多建一个，当成无权限降级会让
     stack 撤掉设备授权，而这只有到设备 run 执行时才暴露。"""
     _stub_backend(monkeypatch, stack_exists=True, stored="default")
     df.stored = STORED_ARN
     df.resolve_error = error
-    assert _deploy() == EXIT_FAILED
-    err = capsys.readouterr().err
-    assert "vfy-devices" in err and "Traceback" not in err
-    assert "稍后重新运行 `gherkai deploy --prefix vfy- --region us-east-1 …` 即可" in err   # 带这次部署的定位的一段
+    # 重新运行的命令带 provider 名与这次部署的定位的一段
+    assert (_deploy(), *capsys.readouterr()) == (EXIT_FAILED, "", (
+        f"没能在 Device Farm 找回或建立项目 vfy-devices：{said}\n"
+        "这类错误不按权限不足处理（多为限流、网络或服务端故障），为免误改设备授权，本次没有部署 stack。稍后重新运行 "
+        "`gherkai deploy --provider aws-front --prefix vfy- --region us-east-1 …` 即可；项目若已建立，会按名称找回、不会重复建立。\n"))
     assert cdk.calls == [] and cdk.worker_steps == []
 
 
@@ -1450,23 +1560,22 @@ def test_malformed_project_record_broken_output_is_verbatim(cdk, df, monkeypatch
     assert cdk.calls == [] and df.resolves == []
 
 
-@pytest.mark.parametrize(("options", "env", "shown"), [
-    (["--profile", "acme"], {}, " --profile acme"),
-    (["--profile=-qa"], {}, " --profile=-qa"),
-    ([], {"AWS_PROFILE": "env-prof"}, ""),
-], ids=["option", "option-leading-dash", "environment"])
-def test_malformed_project_record_command_carries_only_a_profile_the_user_gave(cdk, df, monkeypatch, capsys, options, env, shown):
-    """查项目 ARN 的命令里的 --profile 与 doctor 的停止会话命令同一个判断（ADR 0041 决策六「照抄的云端命令」一条）：用了 --profile
-    时带同一个，照抄不会落到另一套凭证；值以连字符开头时写成 `--profile=值`，aws 才把它当作这个选项的值；取自环境变量 AWS_PROFILE 时
-    不带，照抄的命令里没有取自环境的 profile 名。"""
+@pytest.mark.parametrize("options, env, shown", _DEPLOY_SIDE_PROFILES)
+def test_malformed_project_record_command_carries_the_profile_the_command_resolved(cdk, df, monkeypatch, capsys, options, env, shown):
+    """查项目 ARN 的命令里的 --profile 与 doctor 的停止会话命令同一条规则（ADR 0041 决策六「照抄的云端命令」一条）：部署命令解析出了
+    profile（命令行选项或环境变量 AWS_PROFILE）就带上同一个名字；值以连字符开头时写成 `--profile=值`，aws 才把它当作这个选项的值；
+    profile 交给 SDK 缺省时（只设了 AWS_DEFAULT_PROFILE）不带。"""
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     _stub_backend(monkeypatch, stack_exists=True, stored="default")
     df.stored = "not-an-arn"
-    assert Provider().diff(_parse("--vpc", "new", "--region", "us-east-1", "--prefix", "vfy-", *options)) == EXIT_PRECONDITION
-    err = capsys.readouterr().err
-    assert f"  aws devicefarm list-projects --region {names.DEVICE_FARM_REGION}{shown}\n" in err
-    assert "env-prof" not in err
+    rc = Provider().diff(_parse("--vpc", "new", "--region", "us-east-1", "--prefix", "vfy-", *options))
+    assert (rc, *capsys.readouterr()) == (EXIT_PRECONDITION, "", (
+        "后端记录的 Device Farm 项目 ARN 不合法（SSM 参数 /vfy-backend/device-farm-project）：Device Farm 项目 ARN 形态不对："
+        "须形如 arn:aws:devicefarm:us-west-2:<12 位账号>:project:<项目 id>，现在是 'not-an-arn'\n"
+        "这个参数由 `gherkai deploy` 写入，通常是被手工改过。请查到名为 vfy-devices 的项目 ARN：\n"
+        f"  aws devicefarm list-projects --region us-west-2{shown}\n"
+        "把参数改回这个值后重新执行原命令；本次没有改动后端。\n"))
     assert cdk.calls == []
 
 
@@ -1514,7 +1623,7 @@ def test_deploy_resolves_the_target_once_and_hands_the_same_values_to_every_step
     assert len(resolved) == 1
     assert guarded == resolved
     assert df.resolves == [{"prefix": "vfy-", "profile": None, "stored_arn": None}]
-    assert cdk.worker_steps == [{"target": resolved[0], "version": VERSION}]
+    assert cdk.worker_steps == [{"target": resolved[0], "version": VERSION, "provider": FRONT_NAME}]
     pairs = _context_pairs(_argv(cdk))
     assert pairs["prefix"] == "vfy-" and pairs["version"] == VERSION
 
@@ -1844,7 +1953,7 @@ def test_tolerates_a_shell_that_declares_neither_command_face_flag(monkeypatch, 
     parser = argparse.ArgumentParser(prog="other-shell")
     Provider().add_arguments(parser)
     args = parser.parse_args(["--vpc", "default", "--region", "us-east-1"])
-    args.version = VERSION
+    args.version, args.provider = VERSION, FRONT_NAME  # 接缝契约里前端必交的两项
     del args.allow_vpc_change, args.require_approval  # 模拟「前端压根没这两个 flag」
     _stub_backend(monkeypatch, stack_exists=True, stored="vpc-0abc")
     assert Provider()._guard_vpc_spec(args, _target(args), stack_exists=True) == EXIT_PRECONDITION

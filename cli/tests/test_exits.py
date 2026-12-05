@@ -99,7 +99,7 @@ def test_cli_exit_enters_the_real_main(capsys):
     """从真实的 main 进入：run 在命令行上给出云端后端时以退出码 2 结束、只在标准错误说一句。"""
     assert cli_exit(capsys, ["run", "x.feature", "--backend", "cloud"]) == Exit(
         2, "", "gherkai run 只在本机执行，不支持云端后端（--backend 给出的是 cloud）：要在云端后端执行，请用 gherkai submit --backend cloud "
-               "提交，再用 gherkai status <run_id> --backend cloud --wait 等待结果。\n")
+               "提交（按要提交到的后端给出 --prefix、--region 与 --profile），再用提交成功时给出的 status 命令查看进度。\n")
 
 
 # ── 公开函数与 Lambda ────────────────────────────────────────────────────────

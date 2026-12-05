@@ -44,8 +44,8 @@ from _backend_data_versions import stub_backend_data_versions, with_interface
 from _exits import Exit, Raised, cli_exit, outcome
 from _inline_children import inline_children  # noqa: F401 —— 夹具：后台进程在线程里执行
 from test_backend_cloud import (
-    _PROFILE_CASES, _TERMINAL_REMINDER, _arrange_profile_case, _backend_with_report_prefix, _definition, _isolate_project_config,
-    _patch_cloud_handles,
+    _PROFILE_CASES, _SUBMIT_PLAN_LINES, _TERMINAL_REMINDER, _arrange_profile_case, _backend_with_report_prefix, _definition,
+    _isolate_project_config, _patch_cloud_handles,
 )
 
 ORIGIN = "http://localhost:3000"
@@ -1740,22 +1740,22 @@ def test_cloud_submit_with_tunnel_maps_the_definition_and_hands_the_run_id_to_th
 
 
 @pytest.mark.parametrize("case", list(_PROFILE_CASES))
-def test_cloud_submit_with_tunnel_progress_command_carries_the_region_and_only_a_profile_the_user_gave(
+def test_cloud_submit_with_tunnel_progress_command_carries_the_region_and_the_profile_the_command_resolved(
         case, tmp_path, monkeypatch, capsys, inline_children, tunnel_service):
     """带隧道建成时给的查进度命令与不带隧道时同一种拼法（ADR 0041 决策六「照抄的云端命令」一条）：带这次解析出的 region 与报告前缀，
-    profile 取自命令行选项或项目配置文件时带上、值带空格时加引号，取自环境变量 AWS_PROFILE 或都没有给时不带，环境变量里的 profile 名
-    不出现在给出的命令里。"""
+    解析出了 profile 就带上（取自命令行选项、环境变量 AWS_PROFILE 或项目配置文件都一样），值带空格时加引号；三层都没有给时不带。"""
     _patch_cloud_handles(monkeypatch, [])
+    _fix_run_id(monkeypatch)
     options, shown = _arrange_profile_case(tmp_path, monkeypatch, case)
     rc = m.main(_cloud_submit_argv(tmp_path, "--expose-local", ORIGIN, *options))
     inline_children.settle()
     cap = capsys.readouterr()
-    run_id = cap.out.strip()
-    assert rc == 0 and run_id, cap.err
-    assert [ln for ln in cap.err.splitlines() if ln.startswith("已提交到云端")] == [
-        f"已提交到云端（提交记录已落库，云端已接管推进）。查进度：gherkai status {run_id} --backend cloud --prefix gherkai- "
-        f"--region us-east-1{shown} --report-dir reports"]
-    assert "env prof" not in cap.err
+    assert (rc, cap.out, cap.err) == (0, f"{FIXED_RUN_ID}\n", _SUBMIT_PLAN_LINES + (
+        f"{ESTABLISHED}\n"
+        f"隧道由本机的后台进程持有（日志 {tmp_path / f'gherkai-tunnel-watch-{FIXED_RUN_ID}.log'}），它在 run 结束时关闭隧道。"
+        "注意：本机需保持开机联网直到 run 终态——关机或断网会断开隧道，之后要访问被测应用的 job 将以导航失败告终。\n"
+        f"已提交到云端（提交记录已落库，云端已接管推进）。查进度：gherkai status {FIXED_RUN_ID} --backend cloud --prefix gherkai- "
+        f"--region us-east-1{shown} --report-dir reports\n"))
     assert inline_children.only().returncode == 0 and tunnel_service.closed
 
 
@@ -1979,12 +1979,11 @@ def test_ctrl_c_inside_create_run_says_the_run_may_exist(expose, tmp_path, monke
     rc = _main(_cloud_submit_argv(tmp_path, *extra))
     inline_children.settle()
     cap = capsys.readouterr()
-    assert rc == 130 and cap.out == ""
-    assert (f"提交被中断。run {FIXED_RUN_ID} 可能已经写入云端，请先用 gherkai status {FIXED_RUN_ID} --backend cloud "
-            f"--prefix gherkai- --region us-east-1 --report-dir reports 查看{_TERMINAL_REMINDER}；过几秒仍查不到这个 run 再重新提交。") in cap.err
-    assert "list-runs" not in cap.err
-    tunnel_clause = "隧道已不再可用，这个 run 如果已经写入，其中要访问被测应用的 job 会失败。"
-    assert (tunnel_clause in cap.err) is expose
+    tunnel_clause = "隧道已不再可用，这个 run 如果已经写入，其中要访问被测应用的 job 会失败。" if expose else ""
+    assert (rc, cap.out, cap.err) == (130, "", _SUBMIT_PLAN_LINES + (
+        f"提交被中断。run {FIXED_RUN_ID} 可能已经写入云端，请先用 gherkai status {FIXED_RUN_ID} --backend cloud "
+        f"--prefix gherkai- --region us-east-1 --report-dir reports 查看{_TERMINAL_REMINDER}；过几秒仍查不到这个 run 再重新提交。"
+        f"{tunnel_clause}\n"))
     if expose:
         assert inline_children.only().returncode == 0 and tunnel_service.closed
 
@@ -1993,21 +1992,18 @@ def test_ctrl_c_inside_create_run_says_the_run_may_exist(expose, tmp_path, monke
 def test_ctrl_c_inside_create_run_reminds_to_use_the_same_terminal_when_the_command_has_no_profile(
         case, tmp_path, monkeypatch, capsys, inline_children):
     """中断落在建 run 里面与建 run 结果不确定是同一种不确定，同一条命令、同一种结构：按这个 run 标识查看的 status 命令带这次解析出的
-    region 与报告前缀，profile 取自命令行选项或项目配置文件时带上；命令里没有 profile 时（取自环境变量 AWS_PROFILE，或都没有给），命令
-    之后给出与结果不确定那一句同一句提醒，带着 profile 时没有（ADR 0041 决策六「照抄的云端命令」一条）。照抄的命令里不带取自环境变量的
-    profile 名。"""
+    region 与报告前缀，解析出了 profile 就带上（取自命令行选项、环境变量 AWS_PROFILE 或项目配置文件都一样）；命令里没有 profile 时（三层
+    都没有给，交给 SDK 的缺省），命令之后给出与结果不确定那一句同一句提醒，带着 profile 时没有（ADR 0041 决策六「照抄的云端命令」一条）。"""
     _patch_cloud_handles(monkeypatch, [])
     _fix_run_id(monkeypatch)
     monkeypatch.setattr(m.compose, "build_cloud_stores", lambda **kw: (_InterruptedCreate(), object(), object()))
     options, shown = _arrange_profile_case(tmp_path, monkeypatch, case)
     rc = _main(_cloud_submit_argv(tmp_path, *options))
     cap = capsys.readouterr()
-    assert rc == 130 and cap.out == ""
     reminder = _TERMINAL_REMINDER if shown == "" else ""
-    assert [ln for ln in cap.err.splitlines() if ln.startswith("提交被中断")] == [
+    assert (rc, cap.out, cap.err) == (130, "", _SUBMIT_PLAN_LINES + (
         f"提交被中断。run {FIXED_RUN_ID} 可能已经写入云端，请先用 gherkai status {FIXED_RUN_ID} --backend cloud --prefix gherkai- "
-        f"--region us-east-1{shown} --report-dir reports 查看{reminder}；过几秒仍查不到这个 run 再重新提交。"]
-    assert "env prof" not in cap.err
+        f"--region us-east-1{shown} --report-dir reports 查看{reminder}；过几秒仍查不到这个 run 再重新提交。\n"))
 
 
 @pytest.mark.parametrize("expose", [False, True], ids=["plain", "tunneled"])

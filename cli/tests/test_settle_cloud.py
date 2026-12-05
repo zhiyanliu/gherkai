@@ -335,9 +335,9 @@ def test_cloud_settle_runs_checks_the_index_before_listing(cloud, capsys, monkey
 
     monkeypatch.setattr(compose, "check_run_list_index", not_ready)
     rc, out, err = _main(capsys, "settle-runs", *CLOUD, "--json")
-    # 整句按这条命令解析出的前缀与 region 拼出：请部署方执行的部署命令落在同一个后端
-    assert (rc, out, err) == (2, "", missing.message(prefix=PREFIX, region="us-east-1") + "\n")
-    assert f"重新执行 gherkai deploy --prefix {PREFIX} --region us-east-1 …。" in err
+    # 请部署方执行的部署命令带部署 provider 名与这条命令解析出的前缀与 region（这里没有解析出 profile）
+    assert (rc, out, err) == (2, "", (f"云端后端还没有 run 清单索引，不能列出 run。请部署方重新执行 gherkai deploy --provider aws "
+                                      f"--prefix {PREFIX} --region us-east-1 …。（表 {TABLE}，索引 status_group-run_id-index）\n"))
 
     def denied(t):
         raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no DescribeTable"}}, "DescribeTable")
@@ -949,31 +949,33 @@ def test_cloud_status_wait_with_an_unreadable_deadline_does_not_wait(damage, clo
     assert cloud.item(R5) == before and cloud.lam.calls == []
 
 
-# 处置方说明里给的查看命令里的 profile：每项是（命令行另给的选项、环境变量 AWS_PROFILE、项目配置文件 [common] 的 profile、命令里
-# region 之后应出现的那一段）
+# 处置方说明里给的查看命令里的 profile：每项是（命令行另给的选项、另设的环境变量、项目配置文件 [common] 的 profile、命令里 region 之后
+# 应出现的那一段）。只设 AWS_DEFAULT_PROFILE 时 profile 交给 SDK 的缺省、命令里不带；它指向凭证文件里的同一个名字，命令若带了 SDK 缺省的
+# profile 名就照得出
 _SETTLE_PROFILE_CASES = {
-    "option": (["--profile", "team dev"], None, None, " --profile 'team dev'"),
-    "config-file": ([], None, "team dev", " --profile 'team dev'"),
-    "environment": ([], "team dev", None, ""),
-    "none": ([], None, None, ""),
+    "option": (["--profile", "team dev"], {}, None, " --profile 'team dev'"),
+    "config-file": ([], {}, "team dev", " --profile 'team dev'"),
+    "environment": ([], {"AWS_PROFILE": "team dev"}, None, " --profile 'team dev'"),
+    "none": ([], {}, None, ""),
+    "AWS_DEFAULT_PROFILE-only": ([], {"AWS_DEFAULT_PROFILE": "team dev"}, None, ""),
 }
 
 
 @pytest.mark.parametrize("sentence", ["status-wait-undecidable", "settle-runs-listing-failure"])
 @pytest.mark.parametrize("given", list(_SETTLE_PROFILE_CASES))
-def test_cloud_settle_notice_commands_carry_only_a_profile_the_user_gave(given, sentence, cloud, capsys, monkeypatch, tmp_path):
-    """处置方说明里给的查看命令与提交时给的经同一处拼出（ADR 0041 决策六「照抄的云端命令」一条）：命令行选项或项目配置文件给的 profile
-    随命令给出，值带空格时加引号；只在环境变量 AWS_PROFILE 里的不带，给出的命令里没有它的名字；都没有给时也不带。两句：等待中的
-    status --wait 读不出期限（不等待，给出只查看它的命令），与不给 run 标识的 settle-runs 在结束写失败时给出的查看命令。这个 profile 写在
-    临时的凭证文件里，请求照常由 moto 接住；项目配置文件只取用例自己写的。"""
-    options, env_profile, config_profile, shown = _SETTLE_PROFILE_CASES[given]
+def test_cloud_settle_notice_commands_carry_the_profile_the_command_resolved(given, sentence, cloud, capsys, monkeypatch, tmp_path):
+    """处置方说明里给的查看命令与提交时给的经同一处拼出（ADR 0041 决策六「照抄的云端命令」一条）：这条命令解析出了 profile 就随命令
+    给出，不论取自命令行选项、环境变量 AWS_PROFILE 还是项目配置文件，值带空格时加引号；三层都没有给（只设了 AWS_DEFAULT_PROFILE 也是）
+    时不带。两句：等待中的 status --wait 读不出期限（不等待，给出只查看它的命令），与不给 run 标识的 settle-runs 在结束写失败时给出的
+    查看命令。这个 profile 写在临时的凭证文件里，请求照常由 moto 接住；项目配置文件只取用例自己写的。"""
+    options, env, config_profile, shown = _SETTLE_PROFILE_CASES[given]
     credentials = tmp_path / "credentials"
     credentials.write_text("[team dev]\naws_access_key_id = testing\naws_secret_access_key = testing\n", encoding="utf-8")
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(credentials))
     monkeypatch.delenv("GHERKAI_CONFIG", raising=False)
     monkeypatch.chdir(tmp_path)
-    if env_profile is not None:
-        monkeypatch.setenv("AWS_PROFILE", env_profile)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
     if config_profile is not None:
         config = tmp_path / "gherkai.toml"
         config.write_text(f'[common]\nprofile = "{config_profile}"\n', encoding="utf-8")
@@ -982,21 +984,24 @@ def test_cloud_settle_notice_commands_carry_only_a_profile_the_user_gave(given, 
         cloud.run(R5, PAST)
         cloud.table.delete_item(Key={"run_id": R5, "item_type": "META"})  # 期限读不出：不等待，给出只查看它的命令
         rc, out, err = _main(capsys, "status", R5, *CLOUD, *options, "--wait")
-        assert (rc, out) == (2, "")
-        assert err.splitlines()[-1].endswith(
-            f"只查看它现在的状态可用 gherkai status {R5} --backend cloud --prefix {PREFIX} --region us-east-1{shown} "
-            "--report-dir reports。")
+        assert (rc, out, err) == (2, "", (
+            f"run {R5} 的提交记录不存在，读不到它允许运行到什么时候。云端后端的 run 只能按这个时刻记为已结束，所以本命令不等待，"
+            f"也没有改动它的记录；只查看它现在的状态可用 gherkai status {R5} --backend cloud --prefix {PREFIX} --region us-east-1{shown} "
+            "--report-dir reports。\n"))
     else:
         cloud.run(R5, FUTURE)
         cloud.run(R4, PAST)
         error = _end_write_error("throttled")
         monkeypatch.setattr(compose, "_make_ddb_table", _table_failing_the_end_write(error, run_id=R4))
         rc, out, err = _main(capsys, "settle-runs", *CLOUD, *options, "--json")
-        assert rc == 2
-        assert _one_line(err) == (f"读写 run {R4} 的记录失败：{error}。上面列出的已处理完，不确定出错的那个有没有被记为已结束"
-                                  f"（可用 gherkai status {R4} --backend cloud --prefix {PREFIX} --region us-east-1{shown} "
-                                  "--report-dir reports 查看），其余的没有改动；读写被限流，请稍后重新执行同一条命令。")
-    assert ("team dev" in err) is bool(shown)
+        # 标准输出是已处理完的那部分（R5 在期限之内、跳过），出错的 R4 不在其中
+        assert (rc, json.loads(out), err) == (2, {
+            "backend": "cloud", "prefix": PREFIX, "region": "us-east-1", "ddb_table": TABLE,
+            "report_dir": f"s3://{BUCKET}/reports/", "dry_run": False,
+            "runs": [{"run_id": R5, "outcome": "skipped", "reason": "within_deadline"}]}, (
+            f"读写 run {R4} 的记录失败：{error}。上面列出的已处理完，不确定出错的那个有没有被记为已结束"
+            f"（可用 gherkai status {R4} --backend cloud --prefix {PREFIX} --region us-east-1{shown} "
+            "--report-dir reports 查看），其余的没有改动；读写被限流，请稍后重新执行同一条命令。\n"))
 
 
 def test_cloud_explain_wait_command_runs_as_given_with_a_non_default_report_prefix(cloud, capsys, monkeypatch, tmp_path):
@@ -1845,3 +1850,42 @@ def test_cloud_status_wait_read_failure_midway_is_said_by_its_category(code, rem
     [line] = err.splitlines()
     assert line.startswith(f"读写 run {R5} 的记录失败：") and code in line
     assert line.endswith(f"本命令没有把它记为已结束；{remedy}。")
+
+
+def test_cloud_status_reads_the_same_run_under_another_profile_name_for_the_same_credentials(cloud, capsys, monkeypatch, tmp_path):
+    """`status` 查的是选定的落点（前缀、region 与这次取到的凭证所在的账号），不取得、也不比对产生这个 run 的那条命令所用的参数（ADR 0041
+    决策六「规则」条）：两个 profile 名指向同一份凭证，用其中一个建 run，换另一个执行 `status --json`，两次都以 0 结束、给出同一个 run，
+    发出的请求也相同。凭证与 profile 写在临时文件里，请求由 moto 接住。"""
+    import boto3
+
+    from gherkai_core.adapters.run_store.ddb import DynamoDBRunStore
+    from gherkai_core.adapters.run_store.jobs_object import S3JobsObjects
+
+    keys = "aws_access_key_id = testing\naws_secret_access_key = testing\n"
+    (tmp_path / "credentials").write_text(f"[team-a]\n{keys}[team-b]\n{keys}", encoding="utf-8")
+    (tmp_path / "config").write_text("[profile team-a]\nregion = us-east-1\n[profile team-b]\nregion = us-east-1\n", encoding="utf-8")
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "credentials"))
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
+    session = boto3.session.Session(profile_name="team-a", region_name="us-east-1")
+    writer = DynamoDBRunStore(session.resource("dynamodb").Table(TABLE),
+                              jobs_objects=S3JobsObjects(session.client("s3"), BUCKET, names.DEFINITIONS_PREFIX))
+    meta = RunMeta(run_id=R5, created_at="t0", jobs=(_job("a"), _job("b")), deadline_at=instant_to_iso(FUTURE),
+                   worker_protocol_version=WORKER_PROTOCOL_VERSION)
+    writer.create_run(meta, initial_run_state(meta, started_at="t0"))
+    jobs = [{"scope_id": sid, "status": "pending", "session_id": None} for sid in ("a", "b")]
+    shown = {"run_id": R5, "status": "pending", "started_at": "t0", "claim_count": 0, "jobs": jobs,
+             "deadline_at": instant_to_iso(FUTURE),
+             "artifacts": {"run_meta": f"ddb://{TABLE}/{R5}#META", "run_state": f"ddb://{TABLE}/{R5}#STATE",
+                           "jobs_dir": f"s3://{BUCKET}/reports/{R5}/jobs/", "report_index": f"s3://{BUCKET}/reports/{R5}/index.html"}}
+    sent = [AwsRequest("ssm", "GetParameter", {"Name": names.ssm_path(PREFIX, names.DATA_VERSIONS_KEY)}),
+            AwsRequest("dynamodb", "GetItem", {
+                "TableName": TABLE, "Key": {"run_id": R5, "item_type": "META"}, "ConsistentRead": True,
+                "ProjectionExpression": "#sv, #cv, #dl",
+                "ExpressionAttributeNames": {"#sv": "schema_version", "#cv": "cli_version", "#dl": "deadline_at"}}),
+            AwsRequest("dynamodb", "GetItem", {"TableName": TABLE, "Key": {"run_id": R5, "item_type": "STATE"},
+                                               "ConsistentRead": True})]
+    requests = aws_requests(monkeypatch)
+    for profile in ("team-a", "team-b"):
+        got = cli_exit(capsys, ["status", R5, *CLOUD, "--profile", profile, "--json"])
+        assert (got.code, json.loads(got.out), got.err, list(requests)) == (0, shown, "", sent), profile
+        requests.clear()

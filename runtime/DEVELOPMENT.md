@@ -53,12 +53,13 @@
     持有者，返回 core 的 `run_dir.HoldUntilExit`：收下的描述符不关闭也不交出，锁随进程退出释放；「从建 run 起持锁到进程退出」是组合根对进程的
     装配决定，所以由这里给出，ADR 0054 决策三「持锁的描述符」、ADR 0030 决定四；每次调用新建一个，调用方不依赖是不是同一个实例）/
     `build_cloud_stores` / `local_result_store`（本机推进器用的判定存储：本地文件存储外面套 core 的 `RetryingResultStore`，保存失败按 1、2、4 秒退避重试；`build_local_stores` 与 `detached.assemble_local_run` 都经它装配，云端的组合根不套，ADR 0030 决定三「保存明细失败」条）/ `resolve_cloud_target`（返回 `CloudTarget`：由前缀推出的云资源完整名称 +
-    region/profile 一处解析与 profile 的来源，没有单个资源的覆盖）/ `resolve_aws_identity_with_source`（profile 与 region 解析链的唯一实现，连同 profile
-    取自哪一层（`ProfileSource`：命令行选项、环境变量、项目配置文件或都没有），命令行入口据这个来源决定照抄的云端命令带不带 `--profile`，ADR 0041
-    决策六「照抄的云端命令」一条；`resolve_cloud_target` 经它）·`resolve_aws_identity`（同一次解析的 (region, profile) 两项，本机后台宿主与不关心来源的
-    调用方用它）/
+    region/profile 一处解析，没有单个资源的覆盖）/ `resolve_aws_identity`（profile 与 region 解析链的唯一实现，返回 (region, profile)，三层都没有给 profile
+    时为 None；`resolve_cloud_target` 与本机后台宿主都经它）/ `copyable_option`·`backend_locator`·`deploy_command`（给人照抄的命令里的「选项加值」、
+    定位一套云端后端的一段与 `gherkai deploy` 一族命令：解析出的 profile 不论来源都带、为 None 时不带，`backend_locator` 的前缀为 None 时写占位 `<前缀>`；`deploy_command` 的 `provider` 形参是
+    `--provider` 的取值，运行侧传 `names.CLOUD_DEPLOY_PROVIDER`，部署侧传前端交来的 entry point 名，ADR 0041 决策六「照抄的云端命令」「照抄的部署命令」
+    两条）/
     `resolve_region` / `check_aws_region`（doctor 的 `aws.region` 一行：先在本机核所用的 profile 存在，再按同一条解析链解析 region，交出
-    region 取自哪一层；不取凭证、不发服务请求，结果为 `RegionCheck`）/ `read_device_farm_project`（读 SSM 记录的云端 Device Farm 项目 ARN，参数不存在时返回
+    region 与 profile 各自取自哪一层（`RegionSource`·`ProfileSource`）；不取凭证、不发服务请求，结果为 `RegionCheck`）/ `read_device_farm_project`（读 SSM 记录的云端 Device Farm 项目 ARN，参数不存在时返回
     None）/ `preflight_cloud_resources`（提交前的资源存在性检查：两张表、cluster、本 run 用到的 task-def、三个 Lambda，不探测产物桶）/ `reserved_prefix_of`（云端的报告前缀落进的保留前缀，`names.RESERVED_BUCKET_PREFIXES`；命令行入口据此在读任何云端资源之前拒绝，ADR 0033「资源清单」3.）/ `report_prefix_mismatch`·`check_advancer_report_prefix`（命令行一侧的报告前缀与两个推进 Lambda 的 `REPORT_DIR` 比对：前者是比法与说明，`submit` 的提交前检查与云端两个处置入口三处共用；后者是处置入口读两个推进 Lambda 的配置再比，ADR 0054 决策八「云端处置方的报告前缀」）/ `missing_resource`·`unreadable_resource`·`table_probe_failure`·`lambda_probe_failure`·`runs_table_probe_failure`（探测一项后端资源失败时的一句：不存在与读不到分开说、点名名字怎样由前缀拼出；提交前检查的各项、处置入口读两个推进 Lambda、核对 runs 表索引共用这一套，ADR 0033 preflight 节）/ `probe_aws_identity`（查云端的 doctor 的 `aws.identity` 一行）/ `is_botocore_error`（入口据此把云端故障归到
     自己的退出码层）/ `read_resource`（`file://` 与 `s3://` 同一读入口）/ `local_artifact_locations`·`cloud_artifact_locations`（产物落点清单）/
     `events_db_path`·`build_local_event_log`·`build_cloud_event_log`（一个 run 的事件流落点与两个后端的读取入口）/

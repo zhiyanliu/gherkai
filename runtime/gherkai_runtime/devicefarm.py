@@ -52,16 +52,20 @@ class DeviceFarmAccessDenied(Exception):
 
 
 class AmbiguousProject(Exception):
-    """Device Farm 里有不止一个与部署同名的项目，无从判断该用哪一个。"""
+    """Device Farm 里有不止一个与部署同名的项目，无从判断该用哪一个。
 
-    def __init__(self, name: str, arns: list[str]):
+    说明里给出的删除项目命令带 `--profile`，当且仅当部署命令解析出了 profile（`profile` 不为 None，ADR 0041 决策六「照抄的云端命令」
+    一条里运行时给出的 aws 命令）；选项与值经 `compose.copyable_option` 拼出。"""
+
+    def __init__(self, name: str, arns: list[str], *, profile: str | None):
         self.name = name
         self.arns = list(arns)
         listed = "、".join(self.arns)
+        profile_flag = f" {_compose.copyable_option('--profile', profile)}" if profile is not None else ""
         super().__init__(
             f"Device Farm（{_names.DEVICE_FARM_REGION}）里有 {len(self.arns)} 个名为 {name} 的项目，无法确定该用哪一个：{listed}。"
             f"请只保留一个同名项目后重试；删除项目会一并删除其中的会话记录与录像，命令为 "
-            f"aws devicefarm delete-project --region {_names.DEVICE_FARM_REGION} --arn <项目 ARN>"
+            f"aws devicefarm delete-project --region {_names.DEVICE_FARM_REGION}{profile_flag} --arn <项目 ARN>"
         )
 
 
@@ -124,7 +128,7 @@ def resolve_or_create_project(prefix: str, *, profile: str | None, stored_arn: s
     except Exception as e:
         _raise_classified(e, stored_project_missing=stored_missing)
     if len(matches) > 1:
-        raise AmbiguousProject(name, matches)
+        raise AmbiguousProject(name, matches, profile=profile)
     if matches:
         return ProjectResolution(arn=matches[0], source="found")
 

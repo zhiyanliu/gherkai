@@ -440,7 +440,7 @@ def _stub_local_doctor(monkeypatch):
     monkeypatch.setattr(m.compose, "resolve_worker_cmd",
                         lambda name, *, version: compose.WorkerCmd(cmd=["x"], cwd=None, source="s"))
     monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [])
-    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (None, "没有可用的部署 provider"))
+    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (None, None, "没有可用的部署 provider"))
     monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, *, cli_version, steps_dir=None, timeout_s=60.0: {
         "schema_version": 2, "engine": engine, "min_grace_s": 150.0, "deterministic_steps": [],
         "targets": [{"device": "desktop", "ui_kinds": ["web"]}, {"device": "android", "ui_kinds": ["web"], "max_session_s": 8880}],
@@ -491,7 +491,7 @@ def _doctor_samples(monkeypatch, capsys) -> "dict[str, list[dict]]":
 
     monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [object()])
     for provider in (_Toolchain(), _NoSelfCheck()):
-        monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None, provider=provider: (provider, None))
+        monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None, provider=provider: (provider, "aws", None))
         cloud.append(run(cloud_argv, 0))
     return {"local": local, "cloud": cloud}
 

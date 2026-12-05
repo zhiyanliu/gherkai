@@ -275,8 +275,10 @@ def cloud_device_requests(args, target, prepared: "Prepared", jobs) -> "list | i
         progress(f"注：云端后端使用部署时建立的 Device Farm 项目，{_devsel.PROJECT_ARN_FLAG}、环境变量 {_devsel.PROJECT_ARN_ENV} 与"
                   "配置文件里的 project-arn 不生效")
     path = _names.ssm_path(target.prefix, _names.DEVICE_FARM_PROJECT_KEY)
-    # 请部署方执行的部署命令带这次提交解析出的前缀与 region，不带提交者的 profile（ADR 0041 决策六「照抄的部署命令」一条）
-    redeploy = compose.deploy_command(rest="…", prefix=target.prefix, region=target.region)
+    # 请部署方执行的部署命令带与这套云端后端对应的部署 provider 名与这次提交解析出的前缀、region 与 profile（ADR 0041 决策六
+    # 「照抄的部署命令」一条）
+    redeploy = compose.deploy_command(rest="…", provider=_names.CLOUD_DEPLOY_PROVIDER, prefix=target.prefix,
+                                      region=target.region, profile=target.profile)
     try:
         arn = compose.read_device_farm_project(prefix=target.prefix, region=target.region, profile=target.profile)
     except ImportError as e:

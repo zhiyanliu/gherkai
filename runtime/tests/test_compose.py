@@ -693,41 +693,33 @@ def test_resolve_aws_identity_flag_wins_over_env(monkeypatch):
 
 
 def test_resolve_cloud_target_goes_through_resolve_aws_identity(monkeypatch):
-    """cloud 目标解析不自写一份身份解析链——换掉唯一实现即整条链改变（单一事实源锁定），profile 的来源也取自它。"""
+    """cloud 目标解析不自写一份身份解析链——换掉唯一实现即整条链改变（单一事实源锁定）。"""
     monkeypatch.delenv("AWS_PROFILE", raising=False)
-    monkeypatch.setattr(compose, "resolve_aws_identity_with_source", lambda r, p, **kw: compose.AwsIdentity(
-        "region-x", "profile-x", compose.ProfileSource.CONFIG_FILE))
+    monkeypatch.setattr(compose, "resolve_aws_identity", lambda r, p, **kw: ("region-x", "profile-x"))
     t = compose.resolve_cloud_target(prefix="p-")
-    assert (t.region, t.profile, t.profile_source) == ("region-x", "profile-x", compose.ProfileSource.CONFIG_FILE)
-
-
-def test_resolve_aws_identity_keeps_its_pair_from_the_same_resolution(monkeypatch):
-    """只要 (region, profile) 的调用方经同一个实现：两个函数对同一组输入给出同样的取值。"""
-    monkeypatch.setenv("AWS_PROFILE", "env-prof")
-    monkeypatch.setattr(compose, "resolve_region", lambda r, p, **kw: f"region-of-{p}")
-    ident = compose.resolve_aws_identity_with_source(None, None, config_profile="cfg-p")
-    assert compose.resolve_aws_identity(None, None, config_profile="cfg-p") == (ident.region, ident.profile)
+    assert (t.region, t.profile) == ("region-x", "profile-x")
 
 
 @pytest.mark.parametrize("flag, env, config, expected", [
-    ("flag-p", "env-p", "cfg-p", ("flag-p", "OPTION")),
-    (None, "env-p", "cfg-p", ("env-p", "ENVIRONMENT")),
-    (None, None, "cfg-p", ("cfg-p", "CONFIG_FILE")),
-    (None, None, None, (None, "NONE")),
-    ("", "", "cfg-p", ("cfg-p", "CONFIG_FILE")),  # 空字符串与没有给同样处理
-], ids=["option", "environment", "config-file", "none", "empty-counts-as-not-given"])
-def test_resolve_aws_identity_records_which_layer_gave_the_profile(monkeypatch, flag, env, config, expected):
-    """profile 取自哪一层与取值在同一处按同一个顺序判断（ADR 0053 决策 2：选项、环境变量、配置文件）；照抄的云端命令据这个来源决定
-    带不带 `--profile`（ADR 0041 决策六「照抄的云端命令」一条），所以来源要与取到的值对得上。"""
+    ("flag-p", "env-p", "cfg-p", "flag-p"),
+    (None, "env-p", "cfg-p", "env-p"),
+    (None, None, "cfg-p", "cfg-p"),
+    (None, None, None, None),
+    ("", "", "cfg-p", "cfg-p"),  # 空字符串与没有给同样处理
+    ("", "", "", None),
+], ids=["option", "environment", "config-file", "none", "empty-counts-as-not-given", "all-empty"])
+def test_resolve_aws_identity_takes_the_profile_layers_in_order(monkeypatch, flag, env, config, expected):
+    """profile 按选项、环境变量 AWS_PROFILE、项目配置文件的顺序取（ADR 0053 决策 2），三层都没有给时为 None（交给 SDK 的缺省）；
+    取到的 profile 交给 region 解析。cloud 目标拿到的是同一个值，照抄的命令据它带不带 `--profile`（ADR 0041 决策六「照抄的云端命令」
+    一条：解析出了就带）。"""
     if env is None:
         monkeypatch.delenv("AWS_PROFILE", raising=False)
     else:
         monkeypatch.setenv("AWS_PROFILE", env)
-    monkeypatch.setattr(compose, "resolve_region", lambda r, p, **kw: "us-east-1")
-    ident = compose.resolve_aws_identity_with_source(None, flag, config_profile=config)
-    assert (ident.profile, ident.profile_source.name) == expected
+    monkeypatch.setattr(compose, "resolve_region", lambda r, p, **kw: f"region-of-{p}")
+    assert compose.resolve_aws_identity(None, flag, config_profile=config) == (f"region-of-{expected}", expected)
     t = compose.resolve_cloud_target(prefix="p-", profile=flag, config_profile=config)
-    assert (t.profile, t.profile_source.name) == expected
+    assert (t.region, t.profile) == (f"region-of-{expected}", expected)
 
 
 # ---- query_capabilities：整份自述对象 + 契约校验 + 按（引擎, steps 目录）缓存（ADR 0036「5.」）----
@@ -2274,23 +2266,29 @@ def test_check_run_list_index_reports_missing_index_even_when_another_index_is_a
     assert names.RUNS_STATUS_GROUP_GSI in str(exc.value)
 
 
-# 请部署方重新部署的那一句：命令带给出说明的那条命令解析出的前缀与 region，值里有空格时加引号
-_REDEPLOY_RUN_LIST_INDEX = "请部署方重新执行 gherkai deploy --prefix 'my stage-' --region eu-west-1 …。"
+# 请部署方重新部署的那一句：命令带与这套云端后端对应的部署 provider 名，与给出说明的那条命令解析出的前缀、region 与 profile，值里有空格时
+# 加引号、以连字符开头时写成 `--选项=值`。每项是（解析出的 profile，句中的部署命令）
+_REDEPLOY_COMMANDS = {
+    "with-profile": ("-ops", "gherkai deploy --provider aws --prefix 'my stage-' --region eu-west-1 --profile=-ops …"),
+    "without-profile": (None, "gherkai deploy --provider aws --prefix 'my stage-' --region eu-west-1 …"),
+}
 
 
+@pytest.mark.parametrize("profile_case", list(_REDEPLOY_COMMANDS))
 @pytest.mark.parametrize("status, expected", [
-    (None, f"云端后端还没有 run 清单索引，不能列出 run。{_REDEPLOY_RUN_LIST_INDEX}"),
+    (None, "云端后端还没有 run 清单索引，不能列出 run。请部署方重新执行 {deploy}。"),
     ("CREATING", "云端后端的 run 清单索引还在建立，暂时不能列出 run。请稍后重试；长时间仍是这样时，请部署方检查索引的建立进度。"),
-    ("DELETING", f"云端后端的 run 清单索引正在被删除，不能列出 run。{_REDEPLOY_RUN_LIST_INDEX}"),
-    ("BACKFILLING", f"云端后端的 run 清单索引当前不能查询（状态 BACKFILLING）。请稍后重试；若重试后仍无法查询，{_REDEPLOY_RUN_LIST_INDEX}"),
+    ("DELETING", "云端后端的 run 清单索引正在被删除，不能列出 run。请部署方重新执行 {deploy}。"),
+    ("BACKFILLING", "云端后端的 run 清单索引当前不能查询（状态 BACKFILLING）。请稍后重试；若重试后仍无法查询，请部署方重新执行 {deploy}。"),
 ], ids=["missing", "creating", "deleting", "other"])
-def test_run_list_index_message_names_the_table_and_the_deploy_command_for_this_backend(status, expected):
-    """索引缺失或不能查询时给使用方的整句：说明发生了什么，点名表与索引；请部署方重新部署的三种状态里，给出的部署命令带给出说明的
-    那条命令解析出的前缀与 region（ADR 0041 决策六「照抄的部署命令」），值里有空格时加引号；索引还在建立的不请人重新部署。整句逐字比：
-    只比开头、结尾与关键词，照不出插在中间、换了说法的重新部署。异常自身的文本只陈述事实，不带出路。"""
+def test_run_list_index_message_names_the_table_and_the_deploy_command_for_this_backend(status, expected, profile_case):
+    """索引缺失或不能查询时给使用方的整句：说明发生了什么，点名表与索引；请部署方重新部署的三种状态里，给出的部署命令带部署 provider
+    名与给出说明的那条命令解析出的前缀、region 与 profile（ADR 0041 决策六「照抄的部署命令」），没有解析出 profile 时不带；索引还在
+    建立的不请人重新部署。整句逐字比：只比开头、结尾与关键词，照不出插在中间、换了说法的重新部署。异常自身的文本只陈述事实，不带出路。"""
+    profile, deploy = _REDEPLOY_COMMANDS[profile_case]
     error = compose.RunListIndexUnavailable(status=status, table="my stage-runs", index=names.RUNS_STATUS_GROUP_GSI)
-    said = error.message(prefix="my stage-", region="eu-west-1")
-    assert said == f"{expected}（表 my stage-runs，索引 {names.RUNS_STATUS_GROUP_GSI}）"
+    said = error.message(prefix="my stage-", region="eu-west-1", profile=profile)
+    assert said == f"{expected.format(deploy=deploy)}（表 my stage-runs，索引 {names.RUNS_STATUS_GROUP_GSI}）"
     assert "gherkai deploy" not in str(error)
 
 

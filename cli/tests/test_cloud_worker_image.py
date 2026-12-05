@@ -343,10 +343,15 @@ def test_cloud_submit_without_device_support_says_only_that_no_project_was_creat
     record: list = []
     _patch_cloud_handles(monkeypatch, record)
     monkeypatch.setattr(compose, "read_device_farm_project", lambda **kw: None)
-    assert m.main(_argv(tmp_path, ANDROID)) == 2
-    assert capsys.readouterr().err.splitlines()[-1] == (
+    rc = m.main(_argv(tmp_path, ANDROID))
+    cap = capsys.readouterr()
+    assert (rc, cap.out, cap.err) == (2, "", (
+        "plan: 1 job(s)  (default_engine=novaact)\n"
+        "novaact: variant base · digest sha256:abababababab · revision "
+        "arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-novaact-worker:7\n"
         "部署未启用设备支持：这个后端部署时没有建立 Device Farm 项目（部署方没有 Device Farm 权限时如此）。"
-        "请部署方用有 Device Farm 权限的凭证重新执行 gherkai deploy --prefix stage- --region us-east-1 …，再提交设备 scope。")
+        "请部署方用有 Device Farm 权限的凭证重新执行 gherkai deploy --provider aws --prefix stage- --region us-east-1 …，"
+        "再提交设备 scope。\n"))
     assert not any(r[:2] == ("ddb", "put_item") for r in record)
 
 
@@ -477,7 +482,7 @@ def test_doctor_device_support_row_says_only_that_no_project_was_created(monkeyp
     assert by[("backend", "devices.project")] == _row(
         "devices.project", False,
         "部署未启用设备支持：这个后端部署时没有建立 Device Farm 项目（部署方没有 Device Farm 权限时如此），带设备目标的云端 run 会在"
-        "提交前被拒。需要时请部署方用有 Device Farm 权限的凭证重新执行 gherkai deploy --prefix vfy- --region us-east-1 …")
+        "提交前被拒。需要时请部署方用有 Device Farm 权限的凭证重新执行 gherkai deploy --provider aws --prefix vfy- --region us-east-1 …")
 
 
 def test_plan_degrade_note_says_the_cloud_backend_checks_targets_at_submission(tmp_path, monkeypatch, capsys):

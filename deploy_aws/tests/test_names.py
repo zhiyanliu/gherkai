@@ -96,3 +96,12 @@ def test_ssm_data_versions_path_is_the_shared_key():
     for prefix in ("gherkai-", "prod-"):
         assert names.ssm_data_versions_path(prefix) == runtime_names.ssm_path(prefix, runtime_names.DATA_VERSIONS_KEY)
     assert names.ssm_data_versions_path("gherkai-") == "/gherkai-backend/data-versions"
+
+
+def test_the_runtime_deploy_provider_name_is_the_entry_point_this_package_registers():
+    """运行侧给出的部署命令里 `--provider` 的名字取 runtime 的常量（runtime 不依赖本包，ADR 0037 决策 6 的 provider 契约）：它与本包在
+    entry point group `gherkai.deploy` 下登记的名字相同，照抄的命令才选得中本包。按发行包的元数据源读，不经已安装的元数据。"""
+    import tomllib
+
+    pyproject = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
+    assert list(pyproject["project"]["entry-points"]["gherkai.deploy"]) == [runtime_names.CLOUD_DEPLOY_PROVIDER] == ["aws"]

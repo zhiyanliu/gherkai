@@ -163,7 +163,7 @@ def worker_env(tmp_path, monkeypatch):
     monkeypatch.delenv("NOVA_ACT_TIMEOUT_S", raising=False)
     monkeypatch.delenv("GHERKAI_STEPS_DIR", raising=False)
     monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [])
-    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (None, "没有部署 provider"))
+    monkeypatch.setattr(m._deploy, "resolve_provider", lambda name=None: (None, None, "没有部署 provider"))
 
     def place(engine: str, mode: str) -> None:
         key = f"GHERKAI_WORKER_{engine.upper()}_CMD"

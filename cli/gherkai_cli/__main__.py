@@ -175,24 +175,25 @@ _ASSERTION_VOTES_RANGE_HELP = f"取 {MIN_ASSERTION_VOTES} 到 {MAX_ASSERTION_VOT
 _DEPLOY_COMMANDS = ("deploy", "destroy")
 
 
-def _peek_deploy_provider(argv: list[str] | None) -> "tuple[object | None, str | None]":
-    """从 argv 窥出「是不是 deploy/destroy、有没有 --provider」，据此解析部署 provider（ADR 0037 决策 6）。
+def _peek_deploy_provider(argv: list[str] | None) -> "tuple[object | None, str | None, str | None]":
+    """从 argv 窥出「是不是 deploy/destroy、有没有 --provider」，据此解析部署 provider（ADR 0037 决策 6），返回
+    `_deploy.resolve_provider` 的三项（provider、选中的 entry point 名、人读的错误）。
 
     用一个极小的预解析器（不带 help、不认缩写、`parse_known_args`）——它只认「子命令 + --provider」两件事，
     其余全落 unknown 交给真 parser。**故意不在此报任何错**：argv 不成形（子命令拼错、`--provider` 缺值等）
-    一律返回 `(None, None)`，让真 parser 出它自己那套完整帮助/诊断，不在预解析层复刻一遍 argparse 的报错。
+    一律返回 `(None, None, None)`，让真 parser 出它自己那套完整帮助/诊断，不在预解析层复刻一遍 argparse 的报错。
     """
     if not argv:
-        return None, None
+        return None, None, None
     pre = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     pre.add_argument("command", nargs="?")
     pre.add_argument("--provider", default=None)
     try:
         ns, _rest = pre.parse_known_args(argv)
     except SystemExit:  # 预解析器自己的 error（如 --provider 缺值）：留给真 parser 报
-        return None, None
+        return None, None, None
     if ns.command not in _DEPLOY_COMMANDS:
-        return None, None
+        return None, None, None
     return _deploy.resolve_provider(ns.provider)
 
 
@@ -268,8 +269,10 @@ def _selection_label(args) -> str:
     return " ".join(bits)
 
 
-def _build_parser(*, provider: object | None = None, provider_error: str | None = None) -> argparse.ArgumentParser:
-    """建主 parser。`provider`（部署 provider，由 `main` 先窥 argv 解析出来）给了就让它贴自己的 flag。
+def _build_parser(*, provider: object | None = None, provider_name: str | None = None,
+                  provider_error: str | None = None) -> argparse.ArgumentParser:
+    """建主 parser。`provider`（部署 provider，由 `main` 先窥 argv 解析出来）给了就让它贴自己的 flag；`provider_name` 是选中它的
+    entry point 名，分派时放进交给 provider 的 Namespace（`_deploy_provider`）。
 
     **为何 provider 由 `main` 先解析、而不是在这里按需解析**：贴 flag 必须先加载 provider，而加载即 import 一个
     带 CDK 的包（jsii，import 即起 node 子进程）——不能让 `gherkai run` 也付这个代价，故只在实际运行 deploy/destroy
@@ -602,7 +605,7 @@ def _build_parser(*, provider: object | None = None, provider_error: str | None 
 
     # [部署方] 云端后端的供给面（ADR 0037 决策 6）：命令面在前端、IaC 在 provider 包（`gherkai[deploy-aws]`）。
     # 前端绝不 import aws_cdk——只发现 provider、贴它的 flag、分派动作（契约见 gherkai_cli/deploy.py 顶部）。
-    _deploy.add_parsers(sub, provider=provider, provider_error=provider_error,
+    _deploy.add_parsers(sub, provider=provider, provider_name=provider_name, provider_error=provider_error,
                         cli_version=_installed_version())
     # --help 的命令集只列公开命令：以 _ 开头的是 submit 在后台启动的子进程入口，不供直接使用（帮助条目已靠不传 help 隐藏，
     # 这里再把 usage 与列表首行的花括号收窄；错误提示「invalid choice … choose from」仍会列全，那是 argparse 的形态、可接受）。
@@ -875,15 +878,15 @@ def _cmd_doctor(args) -> int:
     if _uses_cloud_backend(args):
         add("aws", "region", region_ok, region_detail)
         if region_ok:
-            # 云端目标交的是这一行解析出的 region：不再读一次 profile 配置；profile 照原样交给同一条解析链，来源层随之记下
-            target = compose.resolve_cloud_target(prefix=args.prefix, region=region_check.identity.region, profile=args.profile,
+            # 云端目标交的是这一行解析出的 region：不再读一次 profile 配置；profile 照原样交给同一条解析链
+            target = compose.resolve_cloud_target(prefix=args.prefix, region=region_check.region, profile=args.profile,
                                                   **_config_layers(args))
             _doctor_cloud(args, target, add)
         else:
             add("backend", "reachability", True, "未查：region 检查未通过", skipped=True)  # 失败本身由上一行必修项报
         _doctor_provider(args, add)
     else:
-        engine_checks = _doctor_local(args, add, region_check.identity)
+        engine_checks = _doctor_local(args, add, region_check)
         add("aws", "region", region_ok, region_detail)
 
     ok_all = all(c["ok"] or not c["required"] for c in checks)
@@ -953,29 +956,28 @@ def _doctor_aws_region(check: "compose.RegionCheck", args) -> "tuple[bool, str]"
     profile 不存在时（SDK 取到的名字来自环境变量 AWS_DEFAULT_PROFILE 或 AWS_PROFILE，含设为空值的情形，取法见 `compose.ProfileCheck`），
     说明点名这两个变量、不写那个名字：它不是 gherkai 解析出的值。"""
     cfg_path = getattr(getattr(args, "project_config", None), "path", None)
-    ident = check.identity
     if check.profile_check is compose.ProfileCheck.NOT_FOUND:
-        if ident.profile is None:
+        if check.profile is None:
             return False, ("本机的 AWS 配置文件与凭证文件里都没有 AWS SDK 缺省所用的 profile（取自环境变量 AWS_DEFAULT_PROFILE 或 "
                            "AWS_PROFILE，设为空值的也算）：请改正或取消其中设了的那一个，或用 --profile 指定一个存在的 profile")
-        origin = _PROFILE_ORIGINS.get(ident.profile_source, f"配置文件 {cfg_path} 的 [common] profile")
-        return False, (f"本机的 AWS 配置文件与凭证文件里都没有 profile {ident.profile}（{_taken_from(origin)}）："
+        origin = _PROFILE_ORIGINS.get(check.profile_source, f"配置文件 {cfg_path} 的 [common] profile")
+        return False, (f"本机的 AWS 配置文件与凭证文件里都没有 profile {check.profile}（{_taken_from(origin)}）："
                        "请改正这个名字，或在 AWS 配置里加上这个 profile")
     if check.profile_check is compose.ProfileCheck.UNREADABLE:
         return False, f"读本机的 AWS 配置出错：{check.error}。请修正这份配置之后重新运行 doctor"
     note = _PROFILE_NOT_CHECKED if check.profile_check is compose.ProfileCheck.NOT_CHECKED else ""
-    if ident.region is None:
+    if check.region is None:
         return False, _NO_REGION + note
     source = check.region_source
     if source in _REGION_ORIGINS:
         origin = _REGION_ORIGINS[source]
     elif source is compose.RegionSource.CONFIG_FILE:
         origin = f"配置文件 {cfg_path} 的 [common] region"
-    elif ident.profile is not None:
-        origin = f"AWS 配置里 profile {ident.profile} 的 region"
+    elif check.profile is not None:
+        origin = f"AWS 配置里 profile {check.profile} 的 region"
     else:
         origin = "AWS 配置里缺省 profile 的 region"
-    return True, f"{ident.region}（{_taken_from(origin)}）{note}"
+    return True, f"{check.region}（{_taken_from(origin)}）{note}"
 
 
 def _taken_from(origin: str) -> str:
@@ -983,21 +985,14 @@ def _taken_from(origin: str) -> str:
     return f"取自 {origin}" if origin[:1].isascii() else f"取自{origin}"
 
 
-def _cloud_doctor_cmd(ident: "compose.AwsIdentity") -> str:
+def _cloud_doctor_cmd(check: "compose.RegionCheck") -> str:
     """查本机的 doctor 在 `engines.any` 失败时请人查云端的那条命令（ADR 0041 决策四 `engines` 一条）：`gherkai doctor --backend cloud
-    --prefix <前缀>`，前缀写占位（查本机不知道前缀）；这次解析出的 region 与 profile 按照抄的云端命令的同一条规则带上
-    （`AwsIdentity.echoed_profile`，与 `_cloud_locator` 用的 `CloudTarget.echoed_profile` 是同一个判断），先 region 后 profile，与
-    `compose.backend_locator` 的次序相同，每一项经 `compose.copyable_option` 拼出。查本机不核凭证、region 也可能没有解析出，不保证照着
-    执行落在哪个账号与 region。"""
-    parts = ["gherkai", "doctor", "--backend", "cloud", "--prefix", "<前缀>"]
-    if ident.region is not None:
-        parts.append(compose.copyable_option("--region", ident.region))
-    if ident.echoed_profile is not None:
-        parts.append(compose.copyable_option("--profile", ident.echoed_profile))
-    return " ".join(parts)
+    --prefix <前缀> [--region R] [--profile NAME]`。查本机不解析前缀，前缀写占位；region 与 profile 是 `aws.region` 一行解析出的值，
+    按照抄的云端命令的同一条规则带上（解析出了就带）。定位的一段由 `_cloud_locator` 拼出，与别的照抄命令同一处拼法。"""
+    return " ".join(["gherkai", "doctor", *_cloud_locator(prefix=None, region=check.region, profile=check.profile)])
 
 
-def _doctor_local(args, add, ident: "compose.AwsIdentity") -> "list[compose.EngineCheck]":
+def _doctor_local(args, add, region_check: "compose.RegionCheck") -> "list[compose.EngineCheck]":
     """doctor 查本机的 engines 与 steps 两组（拆出来只为 `_cmd_doctor` 读得下去），返回各引擎的判断（人读尾行据它点名不可用的引擎）。
 
     每个引擎可用与否与 list-engines、执行前预检同一处判断（ADR 0037 决策 7「各入口比什么」的 doctor 一段本机一条）；判定它可用的那一次
@@ -1025,7 +1020,7 @@ def _doctor_local(args, add, ident: "compose.AwsIdentity") -> "list[compose.Engi
     else:
         add("engines", "any", False,
             "两个引擎都不可用（见上两行），用到它们的 run 与本机后端的 submit 在执行之前同样会被拒绝：本机后端一个 job 也起不来；"
-            f"只用云端后端时，用 {_cloud_doctor_cmd(ident)} 查云端")
+            f"只用云端后端时，用 {_cloud_doctor_cmd(region_check)} 查云端")
     # 模型行：worker 自报「它起 job 时实际会用哪个模型」，让 env 覆盖过的机器一眼可见（ADR 0004「模型版本选择策略」）。目标行（ADR 0049
     # 决策 6）：该引擎 worker 支持的测试目标，带会话上限的目标附分钟数；不展示 requires、不支持设备不算失败。两行与下面的加载行都是纯展示，
     # 只对可用的引擎出、取自判定它可用的那一次自述；不可用的引擎不出，原因在它的引擎行（模型未知就别拿占位符冒充事实）。
@@ -1123,9 +1118,10 @@ def _doctor_data_versions(target, add) -> "_data_versions.DataVersionsComparison
 
 
 def _deploy_cmd(target: "compose.CloudTarget", rest: str = "…") -> str:
-    """doctor 请部署方执行的 `gherkai deploy`：带这条命令解析出的前缀与 region，不带这里的 profile（提交者与 doctor 的 profile 不是
-    部署方的凭证，ADR 0041 决策六「照抄的部署命令」一条）。`rest` 是 deploy 其余的选项，缺省写省略号。"""
-    return compose.deploy_command(rest=rest, prefix=target.prefix, region=target.region)
+    """doctor 请部署方执行的 `gherkai deploy`：带与这套云端后端对应的部署 provider 名（`names.CLOUD_DEPLOY_PROVIDER`）与这条命令解析
+    出的前缀、region 与 profile（ADR 0041 决策六「照抄的部署命令」一条）。`rest` 是 deploy 其余的选项，缺省写省略号。"""
+    return compose.deploy_command(rest=rest, provider=_names.CLOUD_DEPLOY_PROVIDER, prefix=target.prefix, region=target.region,
+                                  profile=target.profile)
 
 
 def _doctor_worker_variants(target, add, *, backend_protocol_version: int) -> None:
@@ -1252,11 +1248,10 @@ def _doctor_devices(target, add) -> None:
         items.append(f"{s.arn}（{'，'.join(facts)}）"
                      + (f"，控制台 {url}" if url else "")
                      + f"，停止命令 aws devicefarm stop-remote-access-session --region {_names.DEVICE_FARM_REGION} --arn {s.arn}"
-                     # profile 与云端 gherkai 命令同一判断（`CloudTarget.echoed_profile`）：取自环境变量的不回显。aws 命令在同一个终端里读到
-                     # 同一个 AWS_PROFILE，但只把它当缺省：终端里另设了访问密钥的环境变量时它用那份密钥；doctor 显式按这个 profile 建会话，
-                     # 不受影响。选项与值经 `compose.copyable_option` 拼出，值以连字符开头时 aws 同样要 `--profile=值` 的写法
-                     + (f" {compose.copyable_option('--profile', target.echoed_profile)}"
-                        if target.echoed_profile is not None else ""))
+                     # profile 与云端 gherkai 命令同一条规则（ADR 0041 决策六「照抄的云端命令」一条）：doctor 解析出了 profile 就带上
+                     # 同一个名字，交给 SDK 缺省时不带。选项与值经 `compose.copyable_option` 拼出，值以连字符开头时 aws 同样要
+                     # `--profile=值` 的写法
+                     + (f" {compose.copyable_option('--profile', target.profile)}" if target.profile is not None else ""))
     add("backend", "devices.sessions", False,
         f"{len(sessions)} 个远程访问会话未结束（排队中的也计在内）。正在执行的 run 也有会话，停止前请确认没有 run 在使用它；没有 run 使用的会话"
         "会继续计费并占用设备，最长到 Device Farm 的 150 分钟上限。可在控制台查看，或用各条的停止命令停止（需要 "
@@ -1356,7 +1351,7 @@ def _doctor_provider(args, add) -> None:
     if not eps:
         add("provider", "deploy-aws", True, "未装 [deploy-aws] extra（只有部署方需要）", skipped=True)
         return
-    provider, perr = _deploy.resolve_provider(None)
+    provider, provider_name, perr = _deploy.resolve_provider(None)
     if provider is None and len(eps) > 1:
         add("provider", "deploy-aws", True, perr or "装了多个部署 provider：本项未查", skipped=True)  # 不是故障，doctor 不替部署方猜哪个云
         return
@@ -1366,6 +1361,7 @@ def _doctor_provider(args, add) -> None:
     if not hasattr(provider, "doctor"):
         add("provider", getattr(provider, "name", "provider"), True, "provider 未提供自检", skipped=True)
         return
+    args.provider = provider_name  # 交给 provider 的 Namespace 都带选中它的 entry point 名（ADR 0037 决策 6 的 provider 契约）
     try:
         for c in provider.doctor(args):
             # 可选的 skipped（ADR 0037 决策 6 的契约）：同时报了 ok=False 的按它报告的问题输出，不让未查的标记盖住失败
@@ -2353,15 +2349,14 @@ def _reserved_report_prefix_message(args, reserved: str) -> str:
             f"它们，也不能落在它们之下。请换一个报告前缀（默认 {BUILTIN_DEFAULTS['report_dir']}）后重新执行。")
 
 
-def _cloud_locator(target: "compose.CloudTarget") -> list[str]:
-    """照抄的云端 gherkai 命令里定位后端的一段（ADR 0041 决策六「照抄的云端命令」一条）：`--backend cloud --prefix P --region R`，
-    profile 由使用者给过时再带 `--profile NAME`（`CloudTarget.echoed_profile`）。P 与 R 都是这条命令解析之后的值，R 就是这条命令交给
-    SDK 的那一个，照抄的命令因此落在同一个后端上；region 解析不出时没有可带的值，不带。每一项经 `compose.copyable_option` 拼出：值经
-    shell 转义，以连字符开头的值写成 `--选项=值`。各条提示里的云端命令都由 `_status_cmd` 经这里拼出，判断只在这一处；`status` 另带的
-    报告前缀由 `_status_cmd` 加上，不属于定位后端的这一段。`--backend cloud` 之后的三项与照抄的部署命令同经
-    `compose.backend_locator` 拼出。"""
-    return ["--backend", "cloud",
-            *compose.backend_locator(prefix=target.prefix, region=target.region, profile=target.echoed_profile)]
+def _cloud_locator(*, prefix: str | None, region: str | None, profile: str | None) -> list[str]:
+    """照抄的云端 gherkai 命令里定位后端的一段（ADR 0041 决策六「照抄的云端命令」一条）：`--backend cloud --prefix P --region R
+    --profile NAME`。三项都是这条命令解析之后、交给 SDK 的值，解析出了就带、不论取自命令行选项、环境变量还是项目配置文件；region
+    解析不出、profile 交给 SDK 自己的缺省时没有可带的值，不带。每个值经 `compose.copyable_option` 拼出：值经 shell 转义，以连字符开头
+    的值写成 `--选项=值`。各条提示里的云端 status 由 `_status_cmd` 经这里拼出，`status` 另带的报告前缀由 `_status_cmd` 加上，不属于
+    定位后端的这一段；查本机的 doctor 请人查云端的那条命令（`_cloud_doctor_cmd`）也经这里，它不解析前缀，prefix 给 None、写成占位。
+    `--backend cloud` 之后的三项与照抄的部署命令同经 `compose.backend_locator` 拼出，带不带的判断只在那里。"""
+    return ["--backend", "cloud", *compose.backend_locator(prefix=prefix, region=region, profile=profile)]
 
 
 def _status_cmd(run_id: str, *, report_dir, cloud: "compose.CloudTarget | None" = None, wait: bool = False) -> str:
@@ -2375,7 +2370,7 @@ def _status_cmd(run_id: str, *, report_dir, cloud: "compose.CloudTarget | None" 
     `compose.copyable_option` 拼出：云端的报告前缀是原样的值，以连字符开头时写成 `--report-dir=值`，照抄的命令才解析得出它。"""
     parts = ["gherkai", "status", shlex.quote(run_id)]
     if cloud is not None:
-        parts += _cloud_locator(cloud)
+        parts += _cloud_locator(prefix=cloud.prefix, region=cloud.region, profile=cloud.profile)
         parts.append(compose.copyable_option("--report-dir", report_dir))
     else:
         parts += compose.local_locator(report_dir)
@@ -2584,13 +2579,12 @@ def _cloud_submit_interrupted(stage: str, run_id: "str | None", *, target: "comp
     return f"run {run_id} 已经提交，提交命令随后被中断。{tail}查进度：{_status_cmd(run_id, cloud=target, report_dir=report_dir)}"
 
 
-# 照抄的云端命令里没有 profile 时（取自环境变量或交给 SDK 的缺省），run 可能已经写入的两句（建 run 结果不确定、中断落在建 run 中间）
-# 在命令之后另作的提醒。这时照抄的命令用哪份凭证取决于两处：执行它的终端里的 AWS 环境变量，与执行时读到的项目配置文件（它的 profile
-# 排在 SDK 缺省之前，文件按当前目录、`--config` 与 GHERKAI_CONFIG 选定），提醒点名这两处（ADR 0041 决策六「照抄的云端命令」一条，
+# 照抄的云端命令里没有 profile 时（profile 交给了 SDK 的缺省），run 可能已经写入的两句（建 run 结果不确定、中断落在建 run 中间）在
+# 命令之后另作的提醒。这时 gherkai 一侧决定 profile 的两项输入不在命令里：执行它的终端里的环境变量 AWS_PROFILE，与执行时读到的项目
+# 配置文件（文件按当前目录、`--config` 与 GHERKAI_CONFIG 选定），提醒请使用者复现这两项（ADR 0041 决策六「照抄的云端命令」一条，
 # ADR 0030 决定六「建 run 的次序与失败时留下的」一项）
-_PROFILE_FROM_TERMINAL_REMINDER = ("（命令里没有带 profile，所用的凭证取决于终端里的 AWS 环境变量（如 AWS_PROFILE）与执行时读到的"
-                                   "项目配置文件，请在环境变量与这次提交时相同的终端里、同一个项目目录下执行，提交时给过 --config 的"
-                                   "照样带上）")
+_PROFILE_FROM_TERMINAL_REMINDER = ("（这条命令没有带 profile，请在环境变量与这次提交时相同的终端里、同一个项目目录下执行，"
+                                   "提交时给过 --config 的照样带上）")
 # 同两句在提醒之后的「怎么办」：最后一次写的请求可能还在路上、稍后才在服务端生效，刚出错或刚中断时立刻查一次查不到还不足以重新提交，
 # 所以请使用者过几秒仍查不到再重新提交（ADR 0030 决定六「建 run 的次序与失败时留下的」一项）
 _RESUBMIT_IF_STILL_ABSENT = "过几秒仍查不到这个 run 再重新提交。"
@@ -2598,9 +2592,9 @@ _RESUBMIT_IF_STILL_ABSENT = "过几秒仍查不到这个 run 再重新提交。"
 
 def _reminder_without_profile(target: "compose.CloudTarget") -> str:
     """run 可能已经写入、请使用者照抄命令查看、过几秒仍查不到再重新提交的两句（`_cloud_create_uncertain` 与 `_cloud_submit_interrupted` 的
-    `creating`）在命令之后的提醒：命令里没有 profile 时（`CloudTarget.echoed_profile` 为 None）给出 `_PROFILE_FROM_TERMINAL_REMINDER`，
-    带着 profile 时为空。两句经这里取，带不带提醒与命令里带不带 profile 是同一个判断。"""
-    return "" if target.echoed_profile is not None else _PROFILE_FROM_TERMINAL_REMINDER
+    `creating`）在命令之后的提醒：命令里没有 profile 时（`CloudTarget.profile` 为 None，交给了 SDK 的缺省）给出
+    `_PROFILE_FROM_TERMINAL_REMINDER`，带着 profile 时为空。两句经这里取，带不带提醒与命令里带不带 profile 是同一个判断。"""
+    return "" if target.profile is not None else _PROFILE_FROM_TERMINAL_REMINDER
 
 
 def _cloud_create_uncertain(run_id: str, cause: "BaseException | None", *, target: "compose.CloudTarget", report_dir: str,
@@ -2609,11 +2603,11 @@ def _cloud_create_uncertain(run_id: str, cause: "BaseException | None", *, targe
     过几秒仍查不到再重新提交（`_RESUBMIT_IF_STILL_ABSENT`，ADR 0030 决定六「建 run 的次序与失败时留下的」一项）。没有建成的 run 没有
     运行状态记录，`status` 按标识查不到它；最后一次写的请求可能稍后才生效，刚出错时立刻查一次查不到还不足以重新提交。
 
-    查看的命令与提交成功时给的同一条（`_status_cmd`），带这次提交的前缀、region 与报告前缀，profile 由使用者给过时也在命令里（ADR 0041
-    决策六「照抄的云端命令」一条）。「过几秒仍查不到再重新提交」要成立，查看就得落在这次提交写入的后端上：命令里没有 profile 时
-    （`CloudTarget.echoed_profile` 为 None：取自环境变量，或交给 SDK 的缺省），用哪份凭证取决于执行它的终端里的 AWS 环境变量（profile
-    名、访问密钥）与执行时读到的项目配置文件，所以命令之后提醒点名这两处（`_reminder_without_profile`，与中断落在建 run 中间时那一句
-    共用），只说变量名，不说取值。
+    查看的命令与提交成功时给的同一条（`_status_cmd`），带这次提交的前缀、region 与报告前缀，解析出了 profile 时也在命令里（ADR 0041
+    决策六「照抄的云端命令」一条）。命令里没有 profile 时（`CloudTarget.profile` 为 None，交给了 SDK 的缺省），gherkai 一侧决定
+    profile 的两项输入不在命令里：执行它的终端里的环境变量 AWS_PROFILE，与执行时读到的项目配置文件，所以命令之后提醒使用者在环境
+    变量相同的终端里、同一个项目目录下执行（`_reminder_without_profile`，与中断落在建 run 中间时那一句共用）。照抄的命令最终取到
+    什么身份由执行环境定，不在 gherkai 能说的范围内（ADR 0041 决策六「照抄的云端命令」的边界）。
     `tunneled`：带隧道，守护进程已随失败关闭，run 如果已经建成，其中要访问被测应用的 job 会失败。"""
     tail = "隧道已不再可用，这个 run 如果已经建成，其中要访问被测应用的 job 会失败。" if tunneled else ""
     return (f"submit --backend cloud 写入 run {run_id} 的运行状态记录时出错（{cause}），不确定这个 run 有没有建成。"
@@ -3083,7 +3077,7 @@ def _settle_target(args, *, listing: bool):
         target = settle.cloud_target(table=cloud.runs_table, bucket=cloud.bucket, report_dir=args.report_dir,
                                      region=cloud.region, profile=cloud.profile, listing=listing)
     except compose.RunListIndexUnavailable as e:
-        _progress(e.message(prefix=cloud.prefix, region=cloud.region))
+        _progress(e.message(prefix=cloud.prefix, region=cloud.region, profile=cloud.profile))
         return 2
     except ImportError as e:
         _progress(f"--backend cloud 需要 boto3：{e}")
@@ -3495,7 +3489,7 @@ def _list_runs_cloud(args, wanted: frozenset) -> int:
     try:
         run_store = compose.build_cloud_run_list_store(table=target.runs_table, region=target.region, profile=target.profile)
     except compose.RunListIndexUnavailable as e:
-        _progress(e.message(prefix=target.prefix, region=target.region))
+        _progress(e.message(prefix=target.prefix, region=target.region, profile=target.profile))
         return 2
     except ImportError as e:
         _progress(f"--backend cloud 需要 boto3：{e}")
@@ -5009,12 +5003,16 @@ def _interrupt_prompt(level: int, *, grace: float) -> str:
 
 def _run_cloud_backend_message(args) -> str:
     """`run` 给出云端后端时的一句（ADR 0016 决策 A「云端后端只支持 submit」；配置文件给出时与命令行相同，ADR 0053 决策 3）：
-    说明 run 只在本机执行、云端后端经 submit 提交；后端由配置文件给出时另说怎样在本机执行（选项优先于配置文件）。
+    说明 run 只在本机执行、云端后端经 submit 提交；后端由配置文件给出时另说怎样在本机执行（选项优先于配置文件）。查看结果的命令不在
+    这里写出：照抄的云端 status 要带上提交解析出的定位参数与报告前缀（ADR 0041 决策六「照抄的云端命令」一条），这里还没有解析它们，
+    所以请使用者按要提交到的后端给出 `--prefix`、`--region` 与 `--profile` 提交、再用 submit 成功时给出的那条 status 命令。不请使用者
+    沿用 run 的参数：run 没有 `--prefix`，它的 `--report-dir` 是本机目录，而云端 submit 的 `--report-dir` 是报告前缀。
     两处调用：`main` 在参数解析之后（命令行给出云端后端时；那时还没有合成配置文件，来源恒为命令行），以及 `_cmd_run` 入口
     （配置文件给出云端后端时）。"""
     origin = _option_origin(args, "backend")
     msg = (f"gherkai run 只在本机执行，不支持云端后端（{origin} 给出的是 cloud）：要在云端后端执行，"
-           "请用 gherkai submit --backend cloud 提交，再用 gherkai status <run_id> --backend cloud --wait 等待结果")
+           "请用 gherkai submit --backend cloud 提交（按要提交到的后端给出 --prefix、--region 与 --profile），"
+           "再用提交成功时给出的 status 命令查看进度")
     if "backend" in getattr(args, "config_filled", set()):
         msg += "；要在本机执行，给 --backend local（命令行选项优先于配置文件）"
     return msg + "。"
@@ -5120,30 +5118,24 @@ class _InterruptState:
             cls.restore(previous)
 
 
-def _deploy_provider(args) -> "object | None":
-    """取已解析的 provider（`main` 窥 argv 时解析、经 `set_defaults` 落在 args 上）。
+def _deploy_provider(args) -> object:
+    """取已解析的 provider（`main` 窥 argv 时解析、经 `set_defaults` 落在 args 上），并把选中它的 entry point 名放进 `args.provider`：
+    交给 provider 的 Namespace 都带这一项，命令里没有给 `--provider` 时也带（ADR 0037 决策 6 的 provider 契约，`deploy` 模块头
+    Provider 契约）。`deploy` 与 `destroy` 的各个动作（含 provider 的子命令）都经这里取 provider。
 
-    两个 None 分支是**保险分支**：走 `main` 时 provider 恒已解析、失败也已在那里以退出码 2 结束（早于 argparse，见 main），
-    但 parser 也可能被别的调用方不带 provider 构出来——那时就地补一次解析，而不是拿 None 去调方法。
+    分派到这里时 provider 恒已解析：解析失败的在 `main` 里早于 argparse 以退出码 2 结束，带 `-h`/`--help` 的由 argparse 输出帮助后结束。
     """
-    provider = getattr(args, "_provider_obj", None)
-    err = getattr(args, "_provider_error", None)
-    if provider is None and err is None:
-        provider, err = _deploy.resolve_provider(getattr(args, "provider", None))
-    if provider is None:
-        _progress(err or "没有可用的部署 provider。")
-    return provider
+    args.provider = args._provider_name
+    return args._provider_obj
 
 
 def _cmd_deploy(args) -> int:
     """[部署方] 分派给 provider（ADR 0037 决策 6）：三个「不真部署」动作互斥，其余走真部署。前端零 IaC 知识。
 
-    退出码即 provider 的返回值——前端只在「provider 不可用」时自己以退出码 2 结束（VPC 取值不一致/未 bootstrap 这类
-    诊断与退出码归 provider，它才知道自己的账户状态）。
+    退出码即 provider 的返回值——前端只在「provider 不可用」时自己以退出码 2 结束（在 `main` 里，早于参数解析）；VPC 取值不一致/
+    未 bootstrap 这类诊断与退出码归 provider，它才知道自己的账户状态。
     """
     provider = _deploy_provider(args)
-    if provider is None:
-        return 2
     # provider 贴的子动词（worker 镜像族 push-worker/list-workers，ADR 0038）优先——接缝见 deploy.py 契约块。
     verb = getattr(args, "_deploy_verb", None)
     if verb is not None:
@@ -5163,8 +5155,7 @@ def _cmd_deploy(args) -> int:
 
 def _cmd_destroy(args) -> int:
     """[部署方] 拆栈：分派给 provider（哪些资源 RETAIN 是 IaC 侧的事，ADR 0033）。"""
-    provider = _deploy_provider(args)
-    return 2 if provider is None else provider.destroy(args)
+    return _deploy_provider(args).destroy(args)
 
 
 def _cmd_skill_install(args) -> int:
@@ -5182,8 +5173,8 @@ def main(argv: list[str] | None = None) -> int:
     escape_unencodable_output()
     # argv 落实成具体 list：要先窥一眼才知道该不该为它加载部署 provider（见 _peek_deploy_provider）。
     argv = list(sys.argv[1:] if argv is None else argv)
-    provider, provider_err = _peek_deploy_provider(argv)
-    parser = _build_parser(provider=provider, provider_error=provider_err)
+    provider, provider_name, provider_err = _peek_deploy_provider(argv)
+    parser = _build_parser(provider=provider, provider_name=provider_name, provider_error=provider_err)
     # provider 不可用时抢在 argparse 之前报它：它的选项没贴上，部署方敲的 `--vpc default` 会被报成
     # 「unrecognized arguments」、把真因（没装 / 装坏了）盖掉。**-h/--help 例外**——帮助恒可用，
     # 降级的帮助自己在 epilog 里交代原因（provider_err 只在子命令是 deploy/destroy 时才非 None）。

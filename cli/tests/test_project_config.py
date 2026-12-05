@@ -17,6 +17,7 @@ from gherkai_cli import settings
 from gherkai_cli import device_selection as devsel
 from gherkai_runtime import compose
 
+from _exits import Exit, cli_exit
 from _inline_children import inline_children  # noqa: F401 —— 夹具：submit 启动的后台进程在线程里执行
 from test_main import _fake_locator, _fake_schedule_factory, _no_provider
 from test_doctor_sides import _LOCAL_ENGINES, _NO_CONFIG, _NO_CREDENTIALS, _REGION_FROM_ENV
@@ -403,11 +404,11 @@ def test_config_backend_cloud_makes_run_exit_2_and_leaves_cloud_submit_unblocked
     monkeypatch.setattr(m, "schedule", lambda *a, **k: called.append(1))
     feat = str(_feature(tmp_path))
     reports = tmp_path / "reports"
-    assert m.main(["run", feat, "--report-dir", str(reports)]) == 2
-    err = capsys.readouterr().err
-    assert "gherkai run 只在本机执行" in err and "gherkai submit --backend cloud" in err
-    assert f"配置文件 {cfg.resolve()} 的 [common] backend" in err and "--backend local" in err
-    assert _GRACE_NOTICE not in err
+    # 整份比对：句子点名配置文件与键，接着说怎样在本机执行；文件里的 grace 不为 run 提示
+    assert cli_exit(capsys, ["run", feat, "--report-dir", str(reports)]) == Exit(2, "", (
+        f"gherkai run 只在本机执行，不支持云端后端（配置文件 {cfg.resolve()} 的 [common] backend 给出的是 cloud）：要在云端后端执行，"
+        "请用 gherkai submit --backend cloud 提交（按要提交到的后端给出 --prefix、--region 与 --profile），再用提交成功时给出的 status "
+        "命令查看进度；要在本机执行，给 --backend local（命令行选项优先于配置文件）。\n"))
     assert called == [] and record == [] and preflight_calls == [] and not reports.exists()
 
     monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
@@ -734,12 +735,16 @@ def test_cloud_submit_reads_project_arn_from_ssm_after_preflight_and_rejects_whe
     assert d["jobs"][0]["device_request"]["project_arn"].endswith(":project:cloud") and d["jobs"][0]["device_request"]["device_arn"] == DEV_ARN
     tables_before = len(made["ddb_tables"])
     monkeypatch.setattr(compose, "read_device_farm_project", lambda **kw: None)
-    assert m.main(["submit", str(feat), "--backend", "cloud", "--region", "us-east-1", "--prefix", "p-",
-                   "--profile", "submitter"]) == 2
-    err = capsys.readouterr().err
-    # 请部署方执行的部署命令带这次提交解析出的前缀与 region，不带提交者的 profile（ADR 0041 决策六「照抄的部署命令」一条）
-    assert "部署未启用设备支持" in err
-    assert "请部署方用有 Device Farm 权限的凭证重新执行 gherkai deploy --prefix p- --region us-east-1 …，再提交设备 scope。" in err
+    # 请部署方执行的部署命令带部署 provider 名与这次提交解析出的前缀、region 与 profile（ADR 0041 决策六「照抄的部署命令」一条）
+    assert cli_exit(capsys, ["submit", str(feat), "--backend", "cloud", "--region", "us-east-1", "--prefix", "p-",
+                             "--profile", "submitter"]) == Exit(2, "", (
+        "plan: 1 job(s)  (default_engine=novaact)\n"
+        "novaact: variant base · digest sha256:abababababab · revision "
+        "arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-novaact-worker:7\n"
+        "注：云端后端使用部署时建立的 Device Farm 项目，--device-farm-project-arn、环境变量 GHERKAI_DEVICE_FARM_PROJECT_ARN 与配置文件里的 "
+        "project-arn 不生效\n"
+        "部署未启用设备支持：这个后端部署时没有建立 Device Farm 项目（部署方没有 Device Farm 权限时如此）。请部署方用有 Device Farm 权限的"
+        "凭证重新执行 gherkai deploy --provider aws --prefix p- --region us-east-1 --profile submitter …，再提交设备 scope。\n"))
     assert len(made["ddb_tables"]) == tables_before   # 没落库
 
 
@@ -772,13 +777,20 @@ def test_cloud_submit_rejects_a_project_parameter_that_is_not_a_valid_arn(tmp_pa
 
     monkeypatch.setattr(compose, "_make_ssm_client", lambda *, region, profile: _Ssm())
     feat = _feature(tmp_path, "@device:android @app:wiki\nFeature: F\n  Scenario: a\n    When \"做事\"\n")
-    assert m.main(["submit", str(feat), "--backend", "cloud", "--region", "us-east-1", "--prefix", "p-"]) == 2
-    err = capsys.readouterr().err
-    with pytest.raises(compose.DeviceFarmProjectInvalid) as fact:
-        compose.check_device_farm_project("p-", value)
-    assert f"{fact.value}\n" in err and path in err and repr(value) in err
-    # 请部署方执行的部署命令带这次提交解析出的前缀与 region（ADR 0041 决策六「照抄的部署命令」一条）
-    assert "请部署方重新运行 gherkai deploy --prefix p- --region us-east-1 …，照它给出的办法把参数改回" in err
+    rc = m.main(["submit", str(feat), "--backend", "cloud", "--region", "us-east-1", "--prefix", "p-"])
+    cap = capsys.readouterr()
+    # 第一句与部署命令拒绝它时相同（同一处校验给出）；请部署方执行的部署命令带部署 provider 名与这次提交解析出的前缀与 region（ADR 0041
+    # 决策六「照抄的部署命令」一条）
+    assert (rc, cap.out, cap.err) == (2, "", (
+        "plan: 1 job(s)  (default_engine=novaact)\n"
+        "novaact: variant base · digest sha256:abababababab · revision "
+        "arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-novaact-worker:7\n"
+        "注：云端后端使用部署时建立的 Device Farm 项目，--device-farm-project-arn、环境变量 GHERKAI_DEVICE_FARM_PROJECT_ARN 与配置文件里的 "
+        "project-arn 不生效\n"
+        f"后端记录的 Device Farm 项目 ARN 不合法（SSM 参数 {path}）：Device Farm 项目 ARN 形态不对：须形如 "
+        f"arn:aws:devicefarm:us-west-2:<12 位账号>:project:<项目 id>，现在是 {value!r}\n"
+        "这个参数由 gherkai deploy 写入，通常是被手工改过。请部署方重新运行 gherkai deploy --provider aws --prefix p- --region us-east-1 …，"
+        "照它给出的办法把参数改回，再提交设备 scope。\n"))
     assert reads == [path]
     assert made["ddb_tables"] == [] and s3.puts == [] and s3.uploads == []   # 没落库，也没往桶里写、没上传安装包
 

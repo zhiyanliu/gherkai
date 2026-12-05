@@ -5,7 +5,7 @@
 ## 包定位与发现面
 
 - 发行名 `gherkai-deploy-aws` · import 名 `gherkai_deploy_aws`（ADR [0037](../docs/adr/0037-distribution-and-packaging.md) 决策 2a/6）；随 CLI 的 `[deploy-aws]` extra 装，只有部署方需要（决策 2c）。
-- 经 entry point group `gherkai.deploy` 的 `aws` 项被 CLI 发现（`gherkai_deploy_aws.cli:Provider`）：装了一个 provider 时无需 `--provider`。
+- 经 entry point group `gherkai.deploy` 的 `aws` 项被 CLI 发现（`gherkai_deploy_aws.cli:Provider`）：装了一个 provider 时无需 `--provider`。前端把选中这个 provider 的 entry point 名放在交给它的 Namespace 上（`args.provider`，只装了一个、命令里没有给 `--provider` 时也交，`gherkai doctor` 调自检时同样交），说明里给出的 `gherkai deploy` 一族命令带 `--provider <这个名字>`，不取 `Provider.name`（`workers.deploy_command`，ADR 0037 决策 6 的 provider 契约、ADR 0041 决策六「照抄的部署命令」一条）。运行侧给出的部署命令取 runtime 的常量 `names.CLOUD_DEPLOY_PROVIDER`，它与本包登记的 entry point 名相同由 `tests/test_names.py` 核对。
 - **「clone repo + 直接 `cdk deploy`」不再是部署形态**（ADR 0037 决策 6）：该形态要求本地持有源码树、以相对路径拼装 Lambda asset，且把 vpc context 的易错点外露给每个部署方。现在 IaC 随 wheel 分发，`gherkai deploy` 在临时工作目录生成 `cdk.json`（`app` 指向 `<当前解释器> -m gherkai_deploy_aws.app`，取 `sys.executable`、而非写死 `python`）后调 cdk CLI。查看模板用 `gherkai deploy --synth-only DIR`；**不经 `gherkai deploy` 生成的 `cdk.json` 手工运行 `python -m gherkai_deploy_aws.app` 不是支持的用法**，它缺 `-c version=` 会 fail-fast，这是有意的。
 
 ## 模块布局

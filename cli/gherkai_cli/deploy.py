@@ -37,6 +37,10 @@ PROVIDER_GROUP = "gherkai.deploy"
 #                               只读、不返退出码（ADR 0041 决策四）。缺席则入口在 doctor 结果中给出一项「provider 未提供自检」，记未查。
 # 全部收**已解析的 argparse.Namespace**、返回**进程退出码**：provider 自己声明的 flag 自己读，前端声明的命令面
 # flag（`--require-approval` / `--allow-vpc-change` / `--allow-data-version-change`）也在同一个 Namespace 上，provider 按需取。
+# 前端交给 provider 的每个 Namespace（含 `gherkai doctor` 调自检时交出的那一份）都带 `args.provider`：选中这个 provider 的 entry
+# point 名，即 `--provider` 接受的取值；只装了一个、命令里没有给 `--provider` 时由前端填上（`doctor` 没有这个选项，同样由前端填上）。
+# provider 在说明里给出的 `gherkai deploy` 命令带 `--provider <这个名字>`，不取自述的 `name`：`name` 不保证与登记的 entry point
+# 名相同（ADR 0037 决策 6 的 provider 契约，ADR 0041 决策六「照抄的部署命令」一条）。
 # 前端**不代 provider 做**：VPC 取值的 SSM 三态比对、数据版本检查、版本戳写入、Node 前置检查、cdk 调用——全在 provider 内
 # （它们要连 AWS / 起 node，是被 `[deploy-aws]` extra 隔离的那半边）。
 #
@@ -55,11 +59,13 @@ def provider_entry_points() -> list[EntryPoint]:
     return sorted(entry_points(group=PROVIDER_GROUP), key=lambda ep: ep.name)
 
 
-def resolve_provider(name: str | None) -> tuple[object | None, str | None]:
-    """按 `--provider` 值（或唯一性）选出 provider 并加载 → `(provider, None)`；失败 → `(None, 人读的一句)`。
+def resolve_provider(name: str | None) -> tuple[object | None, str | None, str | None]:
+    """按 `--provider` 值（或唯一性）选出 provider 并加载 → `(provider, 选中的 entry point 名, None)`；失败 → `(None, None, 人读的一句)`。
 
     三分叉（ADR 0037 决策 6）：**零个** → 提示装 `gherkai[deploy-aws]`；**一个** → 直接用、无需 `--provider`；
     **多个** → 必须 `--provider <名>`，否则列出名字让人选（前端不替部署方猜「哪个云」）。全部失败情形由调用点以退出码 2 结束。
+    选中的名字是这个 provider 的 entry point 名（只装了一个、没有给 `--provider` 时即那一个的名字），调用点把它放进交给 provider 的
+    Namespace（`args.provider`，见上 Provider 契约）。
 
     加载即 `ep.load()`：拿到**类**则实例化（entry point 惯例指向 `Provider` 类），拿到现成对象/单例则原样用。
     加载失败（provider 包半装 / 版本不匹配 / 它自己的 import 链抛异常）不直接输出 traceback——翻成点名 entry point
@@ -67,29 +73,29 @@ def resolve_provider(name: str | None) -> tuple[object | None, str | None]:
     """
     eps = provider_entry_points()
     if not eps:
-        return None, (
+        return None, None, (
             "没有可用的部署 provider：装 `gherkai[deploy-aws]`（AWS 后端；带 Python CDK，另需 Node ≥22 在 PATH）。"
             "只有部署方需要装它——只提交 run 的人不必。"
         )
     names = ", ".join(ep.name for ep in eps)
     if name is None:
         if len(eps) > 1:
-            return None, f"装了多个部署 provider（{names}）：用 --provider <名> 指定其一。"
+            return None, None, f"装了多个部署 provider（{names}）：用 --provider <名> 指定其一。"
         ep = eps[0]
     else:
         match = [ep for ep in eps if ep.name == name]
         if not match:
-            return None, f"未知 provider {name!r}（已装：{names}）。"
+            return None, None, f"未知 provider {name!r}（已装：{names}）。"
         ep = match[0]
     try:
         loaded = ep.load()
         obj = loaded() if isinstance(loaded, type) else loaded  # 实例化也算「加载」：__init__ 抛异常同属装了但不可用
     except Exception as e:  # 半装 / 版本不匹配 / provider 自己的 import 链或 __init__ 抛异常
-        return None, (
+        return None, None, (
             f"部署 provider {ep.name!r} 加载失败（entry point {ep.value}）：{type(e).__name__}: {e}"
             f"——装了但不可用（版本不匹配？半装？），重装 `gherkai[deploy-aws]` 或 --provider 换一个。"
         )
-    return obj, None
+    return obj, ep.name, None
 
 
 def readonly_flag_conflict(args) -> str | None:
@@ -109,12 +115,12 @@ def readonly_flag_conflict(args) -> str | None:
             "去掉它再运行子命令；要先做这个只读/准备动作，就不带子命令单独执行它。")
 
 
-def add_parsers(sub, *, provider: object | None = None, provider_error: str | None = None,
+def add_parsers(sub, *, provider: object | None = None, provider_name: str | None = None, provider_error: str | None = None,
                 cli_version: str | None = None) -> None:
     """把 `deploy` / `destroy` 两个子命令贴到主 parser 上；`provider` 已解析则让它贴自己的 flag。
 
-    解析结果经 `set_defaults` 落到两个 subparser 上（`_provider_obj` / `_provider_error`），分派侧直接取——
-    provider 只加载一次，不在「贴 flag」与「执行动作」之间解析两遍。
+    解析结果经 `set_defaults` 落到两个 subparser 上（`_provider_obj` / `_provider_name`，`_provider_name` 是
+    选中它的 entry point 名），分派侧直接取——provider 只加载一次，不在「贴 flag」与「执行动作」之间解析两遍。
 
     `provider=None`（未解析或解析失败）时只有前端自己的命令面 flag——保住 `gherkai --help` / `gherkai deploy --help`
     **恒可用**（帮助不该因为没装 provider 而失败），真动作时再由调用点报 `provider_error` 并以退出码 2 结束。
@@ -195,7 +201,7 @@ def add_parsers(sub, *, provider: object | None = None, provider_error: str | No
         # `version` 是 **CLI 自己的**发行版本，交给 provider 写进后端的版本戳（ADR 0037 决策 6「版本戳」），只作事实；
         # 未装成包时为 None（不给 `--version` 显示用的占位串），provider 按取不到写 unknown。发行态下五个包经 `==` pin
         # 恒同版本，但 editable 的开发树里各包版本会各自漂（各自按 git 状态算），故显式传、不让 provider 自报。
-        p.set_defaults(_provider_obj=provider, _provider_error=provider_error, version=cli_version)
+        p.set_defaults(_provider_obj=provider, _provider_name=provider_name, version=cli_version)
 
 
 def _add_provider_flag(p: argparse.ArgumentParser) -> None:
