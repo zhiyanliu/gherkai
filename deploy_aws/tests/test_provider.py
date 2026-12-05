@@ -470,16 +470,18 @@ def test_worker_verb_texts_do_not_tie_variants_to_a_release_version():
 
 
 def test_list_workers_help_and_description_name_what_it_shows():
-    """list-workers 的帮助与说明写出它列出的事实（ADR 0038「命令族」节 list-workers 条）：说明逐项写出每个 variant 一行的各项、
-    表头的三项与表后的待清理 revision；一行的帮助至少点名镜像的 worker 协议版本与能力。"""
+    """list-workers 的帮助与说明写出它列出的事实（ADR 0038「命令族」节 list-workers 条）：说明以「；」分成三段，依次逐项写出每个
+    variant 一行的各项、表头的三项与表后的待清理 revision，每一项在它那一段里；一行的帮助至少点名镜像的 worker 协议版本与能力。"""
     parser = argparse.ArgumentParser(prog="gherkai deploy")
     Provider().add_arguments(parser)
     [subs] = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
     description = subs.choices["list-workers"].description
-    row = ("digest", "推送时间", "镜像的 worker 协议版本", "支持的测试目标", "是否支持会话预热", "revision")
-    header = ("后端的 worker 协议版本", "后端记下的发行版本", "默认指针")
-    after = ("已退休待清理与孤儿 revision",)
-    missing = [fact for fact in row + header + after if fact not in description]
+    expected = (("digest", "推送时间", "镜像的 worker 协议版本", "支持的测试目标", "是否支持会话预热", "revision"),
+                ("后端的 worker 协议版本", "后端记下的发行版本", "默认指针"),
+                ("已退休待清理与孤儿 revision",))
+    parts = description.split("；")
+    assert len(parts) == len(expected), description
+    missing = [fact for part, facts in zip(parts, expected) for fact in facts if fact not in part]
     assert not missing, f"list-workers 的说明缺 {missing}：{description}"
     help_text = next(a.help for a in subs._choices_actions if a.dest == "list-workers")
     assert "worker 协议版本与能力" in help_text, help_text

@@ -3555,6 +3555,104 @@ def test_list_workers_marks_protocol_versions_and_interprets_capabilities_only_u
     assert [rows["backend-side"][c] for c in ("worker 协议版本", "支持的测试目标", "会话预热")] == [str(P + 1), "-", "-"]
 
 
+def test_list_workers_marks_a_record_newer_than_the_backend_as_different(aws):
+    """镜像的协议版本比后端的新（后端 P、记录 P+5）：这一格同样标出与后端不同；它与命令行工具也不同，能力各列不解读。"""
+    seed_backend(aws)
+    _put_record(aws, "novaact", "newer", _record("novaact", worker_protocol_version=P + 5))
+    out, text = _out()
+    assert workers.list_workers(target=_target(), cli_version=VERSION, aws=aws, out=out) == 0, text()
+    [row] = _variant_tables(text())["novaact"][1]
+    assert [row[c] for c in ("variant", "worker 协议版本", "支持的测试目标", "会话预热")] == [
+        "newer", f"{P + 5}（与后端不同）", "-", "-"]
+
+
+@pytest.mark.parametrize("caps", [
+    pytest.param(capabilities_for("novaact", later={"x": 1}), id="unknown_top_level_key"),
+    pytest.param(capabilities_for("novaact", targets=[{"device": "desktop", "ui_kinds": ["web"], "note": "x"}]),
+                 id="unknown_key_in_a_target"),
+])
+def test_list_workers_interprets_capabilities_with_keys_it_does_not_know(aws, caps):
+    """协议版本相同、能力对象合约定而带着命令行工具不认识的键（顶层的，或目标条目里的）：照常解读，不显示 `-`（读的一方忽略不认识的键，
+    ADR 0038「镜像标注」段「读出」）。"""
+    seed_backend(aws)
+    _put_record(aws, "novaact", "later", _record("novaact", capabilities=caps))
+    out, text = _out()
+    assert workers.list_workers(target=_target(), cli_version=VERSION, aws=aws, out=out) == 0, text()
+    [row] = _variant_tables(text())["novaact"][1]
+    assert [row[c] for c in ("worker 协议版本", "支持的测试目标", "会话预热")] == [str(P), "桌面网页", "不支持"]
+
+
+_ABSENT = object()   # 给记录的某个键：记录里没有这个键
+
+
+@pytest.fixture
+def local_time_is_east8():
+    """本机时区固定为 UTC+8（`Asia/Shanghai`）：换算到 UTC 与换算到本机时区的结果在任何执行测试的机器上都不同，断言看得出是哪一种。"""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TZ", "Asia/Shanghai")
+        time.tzset()
+        yield
+    time.tzset()
+
+
+def test_list_workers_writes_the_push_time_in_utc_to_the_minute_or_as_recorded(aws, local_time_is_east8):
+    """推送时间一格与云端提交、doctor 说明里的推送时刻同一条规则（ADR 0037 决策 7「说明的要点」表「提交：镜像的协议版本不同」一行）：
+    带时区的时刻换算到 UTC、到分钟、不进位，不随本机时区变；没有记下（没有这个键、null、不是字符串、空串、只含空白）写 `-`；别的串
+    （不带时区、不是时刻）原样给出，其中的换行与控制字符写成转义、不把表打乱。这些记录都照常列出，退出码 0；记录里是字符串的，
+    `--json` 里的 `pushed_at` 仍是那个原串。"""
+    seed_backend(aws)
+    cases = {
+        "east8": ("2026-09-08T08:09:14.961520+08:00", "2026-09-08 00:09"),
+        "utc": ("2026-09-29T07:09:59+00:00", "2026-09-29 07:09"),
+        "absent": (_ABSENT, "-"),
+        "null": (None, "-"),
+        "number": (5, "-"),
+        "empty": ("", "-"),
+        "blank": ("   ", "-"),
+        "other_blank": ("\t\u3000", "-"),   # 制表符、全角空格这类空白同样是没有记下
+        "naive": ("2026-09-29T07:09:14", "2026-09-29T07:09:14"),
+        "words": ("昨天", "昨天"),
+        "control": ("a\nb\x1b[2J", "a\\nb\\x1b[2J"),
+    }
+    for variant, (recorded, _) in cases.items():
+        rec = {k: v for k, v in _record("novaact").items() if k != "pushed_at"}
+        if recorded is not _ABSENT:
+            rec["pushed_at"] = recorded
+        _put_record(aws, "novaact", variant, rec)
+    out, text = _out()
+    assert workers.list_workers(target=_target(), cli_version=VERSION, aws=aws, out=out) == 0, text()
+    rows = _variant_tables(text())["novaact"][1]
+    assert {row["variant"]: row["推送时间（UTC）"] for row in rows} == {v: shown for v, (_, shown) in cases.items()}
+    assert len(rows) == len(cases)
+    out, text = _out()
+    assert workers.list_workers(target=_target(), cli_version=VERSION, aws=aws, out=out, as_json=True) == 0
+    listed = {v["variant"]: v["pushed_at"] for v in json.loads(text())["engines"]["novaact"]["variants"]}
+    assert {v: listed[v] for v, (recorded, _) in cases.items() if isinstance(recorded, str)} == {
+        v: recorded for v, (recorded, _) in cases.items() if isinstance(recorded, str)}
+
+
+@pytest.mark.parametrize("width", [80, 100, 111])
+def test_list_workers_keeps_every_identifier_whole_in_a_narrow_terminal(aws, monkeypatch, width):
+    """终端比表窄（ADR 0047「表格里的标识列不折断、也不截断」）：表按放得下标识列的宽度输出，revision 一格整条是映射里的那一个（编号是
+    两位数，截掉末位就成了别的 revision），与带标记的默认 variant 同在一行；支持的测试目标一列在，表头与内容都不丢字。"""
+    from gherkai_runtime import textui
+
+    seed_backend(aws)
+    container = FakeContainer()   # 一个替身推送 12 次：每次的 digest 不同，各注册一个 revision
+    for i in range(12):
+        assert _push(aws, container, set_default=i == 0)[0] == 0
+    number = _mapping(aws, "novaact", "login")["revision_arn"].rpartition(":")[2]
+    assert int(number) >= 10, number   # 在 moto 上是 13：模板占第 1 个，12 次推送占第 2 到 13 个
+    monkeypatch.setattr(textui, "output_width", lambda: width)
+    out, text = _out()
+    assert workers.list_workers(target=_target(), cli_version=VERSION, aws=aws, out=out) == 0, text()
+    table = text().partition("== novaact")[2].partition("== midscene")[0]
+    cells = [[c.strip() for c in line.strip("│").split("│")] for line in table.splitlines() if line.startswith("│")]
+    [row] = [c for c in cells if c[0] == "login *"]
+    assert row[6] == f"{PREFIX}novaact-worker:{number}", row
+    assert "".join(c[4] for c in cells) == "支持的测试目标桌面网页", cells
+
+
 @pytest.mark.parametrize("caps", [
     pytest.param({"targets": [{"device": "desktop", "ui_kinds": ["web"]}]}, id="no_engine"),
     pytest.param(capabilities_for("midscene"), id="engine_of_another_record"),
@@ -3739,10 +3837,10 @@ def test_list_workers_enumerates_ssm_once_for_all_engines(aws):
     assert body.count("login *") == 2, f"枚举一次不等于少列东西：两个引擎的 variant 都该在\n{body}"
 
 
-def test_list_workers_json_shape(aws):
+def test_list_workers_json_shape(aws, local_time_is_east8):
     """list-workers --json（ADR 0041 决策三、ADR 0038「命令族」节 list-workers 条）：顶层是前缀、后端的 worker 协议版本（命令开头读到的
     那一次）、默认指针与各引擎，不带发行版本；每个 variant 带记录里的协议版本与能力对象的原样（不认识的键、不合命令行工具约定的取值、
-    与后端不同的协议版本都照样带出），读不懂的记录不列；标准错误为空。"""
+    与后端不同的协议版本都照样带出），推送时刻是记录里的原串（不换算到 UTC），读不懂的记录不列；标准错误为空。"""
     seed_backend(aws, data_versions={**LOCAL_DV, names.WORKER_PROTOCOL_FIELD: 7})
     # family 名按「前缀 + 引擎 + -worker」在这里写出；前缀、区域与账号现读本模块的值（真实账户装置会改写它们）
     novaact_arn = f"arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{PREFIX}novaact-worker:{{}}".format
@@ -3750,8 +3848,9 @@ def test_list_workers_json_shape(aws):
     caps_a = {"engine": "novaact", "targets": [{"device": "desktop", "ui_kinds": ["web"]}], "future_key": {"nested": [1, 2]}}
     caps_b = {"engine": "novaact", "targets": [{"device": "tv", "ui_kinds": ["web"]}], "session_warmup": "yes"}
     record = {"template_arn": "arn:tpl", "pushed_at": "2026-09-08T12:00:00+00:00", "note": "读方不认识的键"}
-    _put_record(aws, "novaact", "a", {**record, "revision_arn": novaact_arn(5), "digest": "sha256:" + "a" * 64,
-                                      "worker_protocol_version": 7, "capabilities": caps_a})
+    # a 的推送时刻不是 UTC：--json 原样带出这个串，不换算
+    _put_record(aws, "novaact", "a", {**record, "pushed_at": "2026-09-29T15:09:59.9+08:00", "revision_arn": novaact_arn(5),
+                                      "digest": "sha256:" + "a" * 64, "worker_protocol_version": 7, "capabilities": caps_a})
     _put_record(aws, "novaact", "b", {**record, "revision_arn": novaact_arn(6), "digest": "sha256:" + "b" * 64,
                                       "worker_protocol_version": 9, "capabilities": caps_b})
     _put_record(aws, "novaact", "c", {**record, "revision_arn": novaact_arn(7), "digest": "sha256:" + "c" * 64,
@@ -3764,20 +3863,27 @@ def test_list_workers_json_shape(aws):
     assert workers.list_workers(target=_target(), cli_version=VERSION, aws=aws, out=out, err=errs.append, as_json=True) == 0
     assert errs == []
 
-    def variant(name, arn, digest, protocol, caps):
-        return {"variant": name, "tag": name, "digest": digest, "pushed_at": "2026-09-08T12:00:00+00:00", "revision_arn": arn,
+    def variant(name, arn, digest, protocol, caps, pushed_at="2026-09-08T12:00:00+00:00"):
+        return {"variant": name, "tag": name, "digest": digest, "pushed_at": pushed_at, "revision_arn": arn,
                 "template_arn": "arn:tpl", "worker_protocol_version": protocol, "capabilities": caps}
 
     assert json.loads(text()) == {
         "prefix": PREFIX, "backend_worker_protocol_version": 7, "default_variant": "a",
         "engines": {
             "novaact": {"family": f"{PREFIX}novaact-worker", "ecr_repo": f"{PREFIX}novaact-worker", "pending_cleanup": [],
-                        "variants": [variant("a", novaact_arn(5), "sha256:" + "a" * 64, 7, caps_a),
+                        "variants": [variant("a", novaact_arn(5), "sha256:" + "a" * 64, 7, caps_a,
+                                             pushed_at="2026-09-29T15:09:59.9+08:00"),
                                      variant("b", novaact_arn(6), "sha256:" + "b" * 64, 9, caps_b)]},
             "midscene": {"family": f"{PREFIX}midscene-worker", "ecr_repo": f"{PREFIX}midscene-worker", "pending_cleanup": [],
                          "variants": [variant("m", midscene_arn, "sha256:" + "d" * 64, 7, {"engine": "midscene", "targets": []})]},
         },
     }
+    # 同一份记录的文本形态：推送时间一格是换算到 UTC、到分钟的时刻（a 是默认 variant，带标记）；本机时区固定为 UTC+8，换算到本机时区
+    # 会是 15:09
+    out, text = _out()
+    assert workers.list_workers(target=_target(), cli_version=VERSION, aws=aws, out=out) == 0, text()
+    rows = {row["variant"]: row for row in _variant_tables(text())["novaact"][1]}
+    assert rows["a *"]["推送时间（UTC）"] == "2026-09-29 07:09"
 
 
 def test_list_workers_json_help_names_the_top_level_keys(aws):
@@ -4171,11 +4277,17 @@ def test_pending_cleanup_is_json_serializable_with_real_registered_at(monkeypatc
 
 
 def test_list_workers_json_sends_diagnostics_to_err_sink(aws):
-    """--json 下 stdout 只留一个 JSON 文档：数据版本比不上的说明 / 读失败诊断走 err（stderr），stdout 为空。"""
+    """--json 下 stdout 只留一个 JSON 文档：数据版本比不上的说明 / 读失败诊断走 err（stderr），stdout 为空。比不上时在读别的资源之前结束：
+    SSM 只读了数据版本参数与放进说明的版本戳各一次（没有枚举对应关系记录），ECS、ECR 与 DynamoDB 一次都没有调用。"""
     seed_backend(aws, data_versions=_interface_plus_one())
+    reading = ReadingSsm(aws.ssm)
+    spies = workers.Aws(ssm=Spy(reading), ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=Spy(aws.ddb))
     out, text = _out()
     errs: list[str] = []
-    rc = workers.list_workers(target=_target(), cli_version=VERSION, aws=aws, out=out,
+    rc = workers.list_workers(target=_target(), cli_version=VERSION, aws=spies, out=out,
                               err=lambda *a: errs.append(" ".join(str(x) for x in a)), as_json=True)
     assert rc == 2 and text() == ""
     assert len(errs) == 1 and "云端后端接口版本不同" in errs[0]
+    assert spies.ssm.calls == ["get_parameter", "get_parameter"]
+    assert reading.reads == [f"/{PREFIX}backend/data-versions", f"/{PREFIX}backend/version"]
+    assert (spies.ecs.calls, spies.ecr.calls, spies.ddb.calls) == ([], [], [])

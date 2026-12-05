@@ -67,6 +67,67 @@ def test_a_table_that_fits_keeps_the_given_width():
     assert sum(1 for l in lines if "说明说明" in l) > 1
 
 
+@pytest.mark.parametrize("width", [60, 61])
+@pytest.mark.parametrize("note", ["description " * 20, "说明" * 40], ids=["ascii", "wide"])
+def test_a_table_that_fits_but_has_more_text_than_the_width_uses_all_of_it(note, width):
+    """放得下、而说明比给的宽度长时，表用满给的宽度（终端里表格宽度取终端的实际列数，说明列在宽度不够时才折行，ADR 0047「渲染面
+    单点」）：每一行的显示宽度恰是给的宽度，不按标识列加折行列下限的最小宽度输出。宽字符按两格计，给的宽度是奇数时也恰好用满。"""
+    lines = render_table(["scope_id", "说明"], [["a.feature:3", note]], wrap=[1], width=width).splitlines()
+    assert [_shown(l) for l in lines] == [width] * len(lines), lines
+
+
+def _cells_by_line(lines: list[str]) -> list[list[str]]:
+    """表里带竖线的各行 → 每行各格去掉留白之后的文字。"""
+    return [[c.strip() for c in l.strip("│").split("│")] for l in lines if l.startswith("│")]
+
+
+# list-engines 的形态（拉起命令与说明两列折行）与 list-runs 的形态（状态与提示两列折行，折行列在头一个标识之后；有表头比各格宽的
+# 标识列）。末项是放得下标识列的宽度：标识列取表头与各格里最宽的，折行列取 16，每列加两侧留白 2，再加列数加一条竖线
+_ENGINES = (["引擎", "状态", "拉起命令", "来源", "说明"],
+            [["midscene", "不可用", "x" * 50, "PATH", "安装指引" * 20],
+             ["novaact", "可用", "python -m gherkai_worker_novaact", "venv", "-"]],
+            [2, 4], (8 + 2) + (6 + 2) + (16 + 2) + (4 + 2) + (16 + 2) + 6)
+_RUNS = (["run_id", "状态", "开始（本地）", "结束（本地）", "已运行", "允许运行至（本地）", "job", "版本", "提示"],
+         [["20260908T120000Z-0123456789ab", "running", "2026-09-08 20:00", "-", "1 分钟", "2026-09-08 22:00",
+           "3（running 2 · passed 1）", "1.5.0", "已超过允许运行至的时刻" * 4],
+          ["20260908T110000Z-ba9876543210", "无法读取（记录格式版本 9）", "-", "-", "-", "-", "-", "未知", ""]],
+         [1, 8], (29 + 2) + (16 + 2) + (16 + 2) + (12 + 2) + (6 + 2) + (18 + 2) + (25 + 2) + (5 + 2) + (16 + 2) + 10)
+
+
+@pytest.mark.parametrize("width", [20, 40, 60])
+@pytest.mark.parametrize("shape", [_ENGINES, _RUNS], ids=["list_engines", "list_runs"])
+def test_identifier_columns_stay_whole_beside_two_wrap_columns(shape, width):
+    """两个折行列的表在给的宽度里放不下时（ADR 0047「表格里的标识列不折断、也不截断」）：每个标识格整条出现在它那一行里，同一行的标识
+    仍在同一行；两个折行列在格内折行、不丢字；各行等宽，宽度是放得下标识列的那个宽度。"""
+    headers, rows, wrap, fitting = shape
+    lines = render_table(headers, rows, wrap=wrap, width=width).splitlines()
+    cells = _cells_by_line(lines)
+    for row in rows:
+        identifiers = [cell for i, cell in enumerate(row) if i not in wrap]
+        [line] = [c for c in cells if c[0] == row[0]]               # 头一个标识整条、恰好出现一次
+        assert [line[i] for i in range(len(row)) if i not in wrap] == identifiers, line
+    for i in wrap:   # 折行列各行接起来是表头加各格原文（折行处的空格不计）
+        assert "".join(c[i] for c in cells).replace(" ", "") == "".join([headers[i]] + [r[i] for r in rows]).replace(" ", "")
+    assert [_shown(l) for l in lines] == [fitting] * len(lines), lines
+
+
+@pytest.mark.parametrize("width", [40, 80, 106])
+def test_a_table_without_wrap_columns_that_does_not_fit_keeps_its_natural_width(width):
+    """没有折行列（`status` 的 job 表的形态）、在给的宽度里放不下：两格整条出现在同一行，表按自然宽度输出，每行的显示宽度恰为
+    2×(50+2)+3 = 107（每列两侧各一格留白，三条竖线）。给的宽度只差一格时同样如此。"""
+    lines = render_table(["x", "y"], [["a" * 50, "b" * 50]], width=width).splitlines()
+    assert ["a" * 50, "b" * 50] in _cells_by_line(lines), lines
+    assert [_shown(l) for l in lines] == [107] * len(lines), lines
+
+
+@pytest.mark.parametrize("width", [10, 20, 28])
+def test_wide_headers_of_a_table_without_wrap_columns_stay_whole(width):
+    """没有折行列、表头比各格宽、带汉字：表头与各格都整条出现，表宽按显示宽度算（汉字两格）、算进表头：(8+2)+(14+2)+3 = 29。"""
+    lines = render_table(["会话预热", "数据版本"], [["是", "运行记录的格式"]], width=width).splitlines()
+    assert _cells_by_line(lines) == [["会话预热", "数据版本"], ["是", "运行记录的格式"]], lines
+    assert [_shown(l) for l in lines] == [29] * len(lines), lines
+
+
 def test_no_ansi_when_stdout_is_not_a_tty_and_none_shows_dash():
     text = render_table(["a", "b"], [["x", None]], width=80)
     assert "\x1b[" not in text

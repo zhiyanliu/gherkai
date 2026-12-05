@@ -2162,20 +2162,42 @@ class WorkerVariantRecord:
     capabilities: Mapping
 
 
-def pushed_at_label(iso: str | None) -> str:
-    """对应关系记录里推送时刻的人读写法：`2026-09-29T07:09:14.961520+00:00` → `2026-09-29 07:09`（换算到 UTC、到分钟）。list-workers
-    的推送时间一列、云端提交与 doctor 说明里「这个镜像推送于……」用同一种写法，读者拿说明里的时刻就能在表里对上是哪一次推送。缺值给
-    `-`；不带时区或读不懂的串原样返回、不抛（记录里的时刻出自带时区的时钟，这样的串不是推送写的）。机读形态（`--json`）不经这里，
-    仍是记录里的原串。"""
-    if not iso:
-        return "-"
+@dataclass(frozen=True)
+class PushedAt:
+    """对应关系记录里记下的推送时刻在人读输出里的样子（`read_pushed_at` 给出）。`utc` 为真时 `text` 是换算到 UTC、到分钟的时刻，如
+    `2026-09-29 07:09`；为假时 `text` 是记录里的原串，没有换算，其中的控制字符与不显示的格式字符（Unicode 类别 Cc、Cf）写成转义
+    （`_visible`）。"""
+
+    text: str
+    utc: bool
+
+
+def read_pushed_at(recorded: str | None) -> PushedAt | None:
+    """对应关系记录里的推送时刻 → 人读的样子；没有记下时为 None。
+
+    list-workers 的推送时间一列（`pushed_at_label`）与云端提交、doctor 说明里推送时刻的那一段（`data_versions.variant_image_mismatch`）
+    都按这里分成三种，同一条记录在各出口落在同一种（ADR 0037 决策 7「说明的要点」表「提交：镜像的协议版本不同」一行：时刻的写法与
+    list-workers 的推送时间一列相同）：
+    - 没有记下：记录里没有这个键、为 null 或不是字符串（解析给 None，见 `parse_worker_variant_record`），空串或只含空白；
+    - 带时区的时刻：换算到 UTC、到分钟，不进位，读者拿说明里的时刻在表里对得上是哪一次推送；
+    - 别的串（不带时区、不是时刻，或换算到 UTC 之后超出可表示的年份）：原样给出、不换算，不抛。推送写下的时刻出自带时区的时钟，
+      这样的串不是推送写的，读的一方只陈述记录里写的是什么。"""
+    if recorded is None or not recorded.strip():
+        return None
     from gherkai_core.serialize import instant_from_iso
 
     try:
-        instant = instant_from_iso(str(iso))
-    except ValueError:
-        return str(iso)
-    return instant.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M")
+        instant = instant_from_iso(recorded).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return PushedAt(text=_visible(recorded), utc=False)
+    return PushedAt(text=instant.strftime("%Y-%m-%d %H:%M"), utc=True)
+
+
+def pushed_at_label(recorded: str | None) -> str:
+    """list-workers 推送时间一列的一格：没有记下写 `-`，其余是 `read_pushed_at` 给出的写法。机读形态（`--json`）不经这里，它的
+    `pushed_at` 取自 `gherkai_deploy_aws.workers.ImageMapping`。"""
+    pushed = read_pushed_at(recorded)
+    return "-" if pushed is None else pushed.text
 
 
 def parse_worker_variant_record(raw: str, *, prefix: str, engine: str) -> WorkerVariantRecord | None:

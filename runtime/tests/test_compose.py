@@ -1086,9 +1086,10 @@ _DESKTOP_AND_ANDROID = [{"device": "desktop", "ui_kinds": ["web"]},
 @pytest.mark.parametrize("warmup, shown", [(True, "支持"), (False, "不支持"), (None, "不支持")],
                          ids=["true", "false", "absent"])
 def test_record_capability_labels_renders_targets_and_session_warmup(warmup, shown):
-    """协议版本与本命令行工具相同、能力对象合约定时给出两格：支持的测试目标（带会话上限的附分钟数，不认识的键不影响），是否支持会话
-    预热（缺键即不支持，ADR 0049 决策 1）。"""
-    caps = {"engine": "novaact", "targets": _DESKTOP_AND_ANDROID, "later": {"x": 1}}
+    """协议版本与本命令行工具相同、能力对象合约定时给出两格：支持的测试目标（带会话上限的附分钟数；顶层与目标条目里不认识的键都不影响），
+    是否支持会话预热（缺键即不支持，ADR 0049 决策 1）。"""
+    targets = [{**_DESKTOP_AND_ANDROID[0], "note": "读方不认识的键"}, *_DESKTOP_AND_ANDROID[1:]]
+    caps = {"engine": "novaact", "targets": targets, "later": {"x": 1}}
     if warmup is not None:
         caps["session_warmup"] = warmup
     assert compose.record_capability_labels(WORKER_PROTOCOL_VERSION, caps, engine="novaact") == compose.RecordCapabilityLabels(
@@ -2897,15 +2898,40 @@ def test_fargate_engines_carry_session_warmup_url_in_extra_env_only_when_given(m
     assert all("GHERKAI_SESSION_WARMUP_URL" not in k["extra_env"] for k in captured)
 
 
+@pytest.fixture
+def local_time_is_east8():
+    """本机时区固定为 UTC+8（`Asia/Shanghai`）：换算到 UTC 与换算到本机时区的结果在任何执行测试的机器上都不同，断言看得出是哪一种。"""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TZ", "Asia/Shanghai")
+        time.tzset()
+        yield
+    time.tzset()
+
+
 @pytest.mark.parametrize("recorded, shown", [
     ("2026-09-29T07:09:14.961520+00:00", "2026-09-29 07:09"),
     ("2026-09-08T08:09:14.961520+08:00", "2026-09-08 00:09"),   # 换算到 UTC
     ("2026-09-29T07:09:59+00:00", "2026-09-29 07:09"),           # 到分钟，不进位
     (None, "-"), ("", "-"),
-    ("2026-09-29T07:09:14", "2026-09-29T07:09:14"),              # 不带时区：不是推送写的，原样给出
+    pytest.param("   ", "-", id="blank"),                                   # 只含空白也是没有记下
+    pytest.param("\t\u3000", "-", id="blank_tab_and_ideographic_space"),  # 制表符、全角空格这类空白同样是没有记下
+    ("2026-09-29T07:09:14", "2026-09-29T07:09:14"),                         # 不带时区：不是推送写的，原样给出
     ("昨天", "昨天"),
+    pytest.param("a\nb\x1b[2J", "a\\nb\\x1b[2J", id="control_characters"),  # 换行与控制字符写成转义，一格还是一行
+    pytest.param("0001-01-01T00:00:00+01:00", "0001-01-01T00:00:00+01:00",  # 换算到 UTC 之后超出可表示的年份：原样给出、不抛
+                 id="out_of_range_in_utc"),
 ])
-def test_pushed_at_label_is_the_utc_minute_of_the_recorded_instant(recorded, shown):
-    """对应关系记录里推送时刻的人读写法（list-workers 的推送时间一列与提交、doctor 说明里的时刻共用）：换算到 UTC、到分钟；缺值给 `-`；
-    不带时区或读不懂的串原样给出、不抛。"""
+def test_pushed_at_label_is_the_utc_minute_of_the_recorded_instant(local_time_is_east8, recorded, shown):
+    """对应关系记录里推送时刻的人读写法（list-workers 的推送时间一列与提交、doctor 说明里的时刻共用）：换算到 UTC、到分钟，不随本机
+    时区变；没有记下给 `-`；不带时区或读不懂的串原样给出、不抛。"""
     assert compose.pushed_at_label(recorded) == shown
+
+
+@pytest.mark.parametrize("requires, shown", [
+    pytest.param(["web_context"], "需要网页上下文", id="one"),
+    pytest.param(["web_context", "x"], "需要网页上下文、需要 x", id="two"),
+    pytest.param(["web_context", "foo", "bar"], "需要网页上下文、需要 foo、需要 bar", id="three"),
+])
+def test_requires_label_joins_every_prerequisite_with_a_list_separator(requires, shown):
+    """测试目标的前提的产品语言写法（ADR 0049 决策 6）：认得的前提写名称，不认得的照原名写「需要 <名>」，多个前提之间用「、」。"""
+    assert compose.requires_label(requires) == shown

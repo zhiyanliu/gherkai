@@ -137,13 +137,24 @@ def test_resolution_carries_the_protocol_version_capabilities_and_push_time_of_t
     assert (r.worker_protocol_version, r.capabilities, r.pushed_at) == (9, rec["capabilities"], "2026-10-01T08:00:00+00:00")
 
 
-@pytest.mark.parametrize("pushed_at", [None, 5, ["x"]], ids=["null", "number", "array"])
+_ABSENT = object()   # 记录里没有 pushed_at 这个键
+
+
+@pytest.mark.parametrize("pushed_at", [_ABSENT, None, 5, ["x"]], ids=["absent", "null", "number", "array"])
 def test_a_push_time_that_is_not_a_string_is_carried_as_none(aws, pushed_at):
-    """推送时刻只用于说明：不是字符串时解析照常、带出 None，不使记录读不懂。"""
+    """推送时刻只用于说明：没有这个键或不是字符串时解析照常、带出 None，不使记录读不懂；协议版本不同时的说明因此写没有记下推送时刻。"""
+    from gherkai_runtime import data_versions
+
     recs = _seed(aws, variant="base")
+    rec = {k: v for k, v in recs["novaact"].items() if k != "pushed_at"}
+    if pushed_at is not _ABSENT:
+        rec["pushed_at"] = pushed_at
     aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.worker_variant_key("novaact", "base")),
-                             Value=json.dumps({**recs["novaact"], "pushed_at": pushed_at}), Type="String", Overwrite=True)
-    assert _resolve(aws)["novaact"].pushed_at is None
+                             Value=json.dumps(rec), Type="String", Overwrite=True)
+    r = _resolve(aws)["novaact"]
+    assert r.pushed_at is None
+    assert data_versions.variant_image_mismatch(r, backend=3) == (
+        "变体 base 在 novaact 上的镜像的 worker 协议版本是 2，后端记下的是 3（没有记下这个镜像的推送时刻）")
 
 
 def test_explicit_variant_ignores_default_pointer(aws):

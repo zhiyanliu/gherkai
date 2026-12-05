@@ -9,6 +9,7 @@ ADR 0051 决策 13「能力与拒绝点」）。
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -32,6 +33,18 @@ FIXED = "数据版本相同的两方才能一起使用。"
 PUSHED = STUB_VARIANT_PUSHED_AT
 assert PUSHED == "2026-09-08T08:09:14.961520+08:00"
 PUSHED_SHOWN = "2026-09-08 00:09（UTC）"
+
+
+@pytest.fixture(autouse=True)
+def _local_time_is_east8():
+    """本机时区固定为 UTC+8（`Asia/Shanghai`），与记录里的偏移相同：说明里的时刻若换算到本机时区就是记录里的 08:09，与换算到 UTC 的
+    00:09 不同，在任何执行测试的机器上都看得出是哪一种。"""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TZ", "Asia/Shanghai")
+        time.tzset()
+        yield
+    time.tzset()
+
 
 DESKTOP = 'Feature: demo\n  Scenario: s\n    When "做点啥"\n'
 ANDROID = '@device:android\nFeature: F\n  Scenario: a\n    When "做事"\n'
@@ -149,6 +162,33 @@ def test_submit_with_two_engines_gives_one_line_per_mismatched_engine_and_the_fi
                    "（后端记下的发行版本：1.5.0；没有记下这个镜像的推送时刻）。\n"
                    f"变体 base 在 novaact 上的镜像的 worker 协议版本是 {P + 1}，后端记下的是 {P}"
                    f"（后端记下的发行版本：1.5.0；这个镜像推送于 {PUSHED_SHOWN}）。没有写下任何记录。{FIXED}\n")
+    _no_side_effects(calls, record)
+
+
+# 记录里的推送时刻与说明里那一段：没有记下（null、空串、只含空白）照实说；不是带时区的时刻的串原样引出，不换算、不标 UTC，其中的换行与
+# 控制字符写成转义，说明仍是一行。与 list-workers 的推送时间一列同一条规则（deploy_aws 的 test_workers 核那一侧）
+PUSH_TIME_CLAUSES = [
+    pytest.param(None, "没有记下这个镜像的推送时刻", id="null"),
+    pytest.param("", "没有记下这个镜像的推送时刻", id="empty"),
+    pytest.param("   ", "没有记下这个镜像的推送时刻", id="blank"),
+    pytest.param("\t\u3000", "没有记下这个镜像的推送时刻", id="blank_tab_and_ideographic_space"),
+    pytest.param("2026-09-29T07:09:14", "记下的这个镜像的推送时刻是「2026-09-29T07:09:14」", id="naive"),
+    pytest.param("昨天", "记下的这个镜像的推送时刻是「昨天」", id="not_an_instant"),
+    pytest.param("a\nb\x1b[2J", "记下的这个镜像的推送时刻是「a\\nb\\x1b[2J」", id="control_characters"),
+]
+
+
+@pytest.mark.parametrize("pushed_at, clause", PUSH_TIME_CLAUSES)
+def test_submit_states_a_push_time_that_is_missing_or_not_an_instant_as_recorded(tmp_path, monkeypatch, capsys, pushed_at,
+                                                                                    clause):
+    """镜像的协议版本与后端不同、记录里的推送时刻没有记下或不是带时区的时刻：说明里推送时刻那一段照记录陈述，整份标准错误与样例逐字
+    相同（只陈述事实，没有「（UTC）」，没有多出的行）；标准输出为空。"""
+    overrides = dict(novaact={"worker_protocol_version": P + 1, "pushed_at": pushed_at})
+    rc, out, err, record, calls = _submit(tmp_path, monkeypatch, capsys, records=overrides)
+    assert rc == 2 and out == ""
+    assert err == ("plan: 1 job(s)  (default_engine=novaact)\n"
+                   f"变体 base 在 novaact 上的镜像的 worker 协议版本是 {P + 1}，后端记下的是 {P}"
+                   f"（后端记下的发行版本：1.5.0；{clause}）。没有写下任何记录。{FIXED}\n")
     _no_side_effects(calls, record)
 
 
@@ -329,6 +369,27 @@ def test_doctor_marks_an_engine_whose_image_protocol_differs_as_unavailable(monk
         "worker.midscene", True, f"variant base → arn:midscene:7（镜像的 worker 协议版本 {P}）")
     assert by[("backend", "worker.any")] == _row("worker.any", True, "至少一个引擎的默认 variant 镜像可用", required=True)
     assert FIXED not in out
+
+
+@pytest.mark.parametrize("pushed_at, clause", PUSH_TIME_CLAUSES)
+def test_doctor_states_a_push_time_that_is_missing_or_not_an_instant_as_recorded(monkeypatch, capsys, pushed_at, clause):
+    """镜像的协议版本与后端不同、记录里的推送时刻没有记下或不是带时区的时刻：`--json` 里这个引擎一行的说明与样例逐字相同；文本形态的
+    表里这一行带着同一段说明，换行与控制字符写成转义、不把这一行折开。两种形态的标准错误都为空：说明只在这一行里。"""
+    _fake_locator(monkeypatch, available=())
+    _cloud_backend_ok(monkeypatch)
+    _stub_stop_timeout(monkeypatch, 10_000)
+    _doctor_records(monkeypatch, novaact={"worker_protocol_version": P + 1, "pushed_at": pushed_at})
+    argv = ["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1"]
+    assert m.main([*argv, "--json"]) == 0
+    json_out, json_err = capsys.readouterr()
+    by = {(c["section"], c["name"]): c for c in json.loads(json_out)["checks"]}
+    detail = f"变体 base 在 novaact 上的镜像的 worker 协议版本是 {P + 1}，后端记下的是 {P}（{clause}）"
+    assert by[("backend", "worker.novaact")] == _row("worker.novaact", False, detail)
+    assert m.main(argv) == 0
+    text_out, text_err = capsys.readouterr()
+    [line] = [line for line in text_out.splitlines() if "backend.worker.novaact" in line]
+    assert [c.strip() for c in line.strip("│").split("│")] == ["-", "backend.worker.novaact", detail]
+    assert (json_err, text_err) == ("", "")
 
 
 def test_doctor_compares_images_with_the_backend_value_of_the_data_versions_read(monkeypatch, capsys):
