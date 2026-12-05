@@ -1,4 +1,5 @@
-"""worker 镜像交付的云端半边（ADR 0038）：`push-worker` 八步 / `list-workers` / `gherkai deploy` 的四步 + 清理 pass。
+"""worker 镜像交付的云端半边（ADR 0038）：`push-worker` 八步 / `list-workers` / `gherkai deploy` 的四步 + 清理 pass，以及协议版本
+要变的部署在 cdk 之前对基础镜像同步的前提核对（`base_image_precondition`）。
 
 **归属**：全部云端写操作（推 ECR、注册 task-def revision、写 SSM 指针）都是**部署变更**，故住
 `gherkai-deploy-aws`、不住 CLI 本体（ADR 0038「命令族」）。镜像**构建**不在这里、也不在任何 gherkai 命令里
@@ -32,7 +33,8 @@ variant 不会把运行中的 run 换掉镜像。
 `push-worker` / `list-workers` 的部署方可修的失败 → **2**（对齐 provider 既有前置口径）。
 `gherkai deploy` 的四步失败 → **1** 且提示 stack 已生效、排除原因后可以重新执行 `gherkai deploy`（`_steps_unfinished`；ADR 0038
 「四步的失败语义」：不预告重新执行的结果）——cdk 已经改了账户，压成 2 会让人以为什么都没发生。后三步开头重读数据版本、与本次比不上
-时同样是 **1**，说明是这一句的例外：陈述两边的值与后三步都没有做，不给重新执行的提示（`run_deploy_steps`）。
+时同样是 **1**，说明是这一句的例外：陈述两边的值与后三步都没有做，不给重新执行的提示（`run_deploy_steps`）。cdk 之前的基础镜像
+前提核对不定退出码，只给出不成的那一项的说明，由 deploy 的 provider 以退出码 2 结束（这时账户没有改动）。
 """
 from __future__ import annotations
 
@@ -48,7 +50,7 @@ from datetime import datetime, timedelta, timezone
 from gherkai_runtime import data_versions
 
 from gherkai_deploy_aws import names
-from gherkai_deploy_aws.container import ContainerError, LocalImageNotFound, PushDigestNotFound
+from gherkai_deploy_aws.container import TARGET_PLATFORM, ContainerError, LocalImageNotFound, PushDigestNotFound
 
 EXIT_OK = 0
 EXIT_FAILED = 1        # cdk 成功、四步失败（账户已被改动，见模块头「退出码」）
@@ -912,14 +914,16 @@ def _label_excerpt(value: str) -> str:
 
 def _image_labels(image: str, labels: Mapping[str, str], *, engine: str, cli_release: str | None,
                   compared: "data_versions.DataVersionsComparison") -> tuple[int, dict]:
-    """从目标引用读到的标注里取出镜像的 worker 协议版本与能力对象，按 ADR 0038「镜像标注」段「读出」一段的次序校验，任一项不合即抛
+    """从将要校验的那个引用读到的标注里取出镜像的 worker 协议版本与能力对象（推送与 deploy 在 cdk 之后的同步读目标引用，deploy 在
+    cdk 之前核前提时读拉下来的基础镜像，`base_image_precondition`），按 ADR 0038「镜像标注」段「读出」一段的次序校验，任一项不合即抛
     `WorkerCommandError`（说明只陈述事实，结尾是「没有推送这个镜像」）。
 
     协议版本标注的三项排在能力标注各项之前：协议版本标注的名字跨版本不变，能力标注的名字不在约定之内，协议版本不同的一方可能读不到
     能力标注，那时报的应是协议版本不同。能力对象的取值经与本机读能力自述同一处的契约校验（`compose.capability_violations`），说明在
     这里按推送的情形拼：缺必有键在前，其次是引擎与推送给的不同（ADR 写定的那一句，不是数据版本不合、不加固定话），再次是已知键的取值。
     `image` 是使用者给的本地引用（部署同步时是拉下来的基础镜像），说明里引用它；`engine` 是推送给的引擎（部署同步时是所同步的引擎）；
-    `compared` 是这条命令开头那一次数据版本比较，命令行工具与后端两侧的协议版本都取自它。"""
+    `compared` 是这条命令开头那一次数据版本比较，命令行工具与后端两侧的协议版本都取自它。deploy 在 cdk 之前核基础镜像时
+    （`base_image_precondition`）后端可能没有记下或读不懂数据版本，那时后端一侧没有值，说明里不写它。"""
     from gherkai_core.data_versions import gherkai_release
     from gherkai_runtime import compose
 
@@ -936,9 +940,10 @@ def _image_labels(image: str, labels: Mapping[str, str], *, engine: str, cli_rel
     image_version = int(raw_version)
     local = compared.local[names.WORKER_PROTOCOL_FIELD]
     if image_version != local:
+        backend = compared.backend.values
         raise WorkerCommandError(data_versions.push_image_mismatch_message(
             image=image, image_version=image_version, cli_version=cli_release, local=local,
-            backend=compared.backend.values[names.WORKER_PROTOCOL_FIELD]))
+            backend=None if backend is None else backend[names.WORKER_PROTOCOL_FIELD]))
     raw_caps = labels.get(caps_key)
     if raw_caps is None:
         raise WorkerCommandError(
@@ -1228,6 +1233,7 @@ def sync_base(*, target, engines, version: str, compared: "data_versions.DataVer
     同一条路径即推送之前在目标引用上读出并校验两个镜像标注（能力标注里的引擎须是所同步的那个引擎）、digest 取自推送输出、记录里记下
     协议版本与能力（`_push_one`）；不做 push-worker 开头那一项比对，`compared` 是部署后三步开头那一次比较的结果（ADR 0038「gherkai
     deploy 的 worker 镜像四步」第 2 步）。标注不合、拉取失败都抛出，由 `run_deploy_steps` 按「四步的失败语义」以退出码 1 结束。
+    协议版本要变的部署在 cdk 之前已核过一次拉取与标注（`base_image_precondition`），这里照旧拉取、在目标引用上校验。
 
     **非纯发行版（`.dev`/`.post`/本地段）没有 GHCR 基础镜像**——那些版本由 tag 之后的 commit 派生、不可能发布
     （ADR 0037 决策 2b），拉必然失败；取不到发行版本时（`version` 为 `names.UNKNOWN_RELEASE_VERSION`，例如直接从源码执行）
@@ -1250,17 +1256,57 @@ def sync_base(*, target, engines, version: str, compared: "data_versions.DataVer
         return []
     results = []
     for engine in engines:
-        ref = f"{GHCR_BASE_IMAGE.format(engine=engine)}:{version}"
+        ref = _base_image_ref(engine, version)
         out(f"\n== 基础镜像同步 {engine}：{ref} ==")
-        try:
-            container.pull(ref, platform="linux/amd64")
-        except ContainerError as exc:
-            # 只给出拉的是哪一份与容器引擎的原话，不断定原因：可能是这个版本的基础镜像还没有发布，也可能是出网、限流或鉴权，
-            # 命令分不清；也不预告重新执行的结果（ADR 0038「四步的失败语义」）
-            raise WorkerCommandError(f"拉不到 {engine} 的基础镜像 {ref}：{exc}") from exc
+        _pull_base_image(container, engine=engine, ref=ref)
         results.append(_push_one(ref, engine=engine, variant=BASE_VARIANT, target=target, version=version,
                                  compared=compared, container=container, aws=aws, clock=clock, out=out))
     return results
+
+
+def _base_image_ref(engine: str, version: str) -> str:
+    """这次部署的发行版本在 GHCR 上的那一份基础镜像（发行版本在这里是取哪一份的缺省，ADR 0038「`gherkai deploy` 的 worker 镜像
+    四步」第 2 步）。"""
+    return f"{GHCR_BASE_IMAGE.format(engine=engine)}:{version}"
+
+
+def _pull_base_image(container, *, engine: str, ref: str) -> None:
+    """拉基础镜像的 linux/amd64 那一份（cdk 之前的前提核对与 cdk 之后的同步共用）。失败抛 `WorkerCommandError`，说明只给出拉的是哪一份
+    与容器引擎的原话，不断定原因：可能是这个版本的基础镜像还没有发布，也可能是出网、限流或鉴权，命令分不清；也不预告重新执行的结果
+    （ADR 0038「四步的失败语义」）。"""
+    try:
+        container.pull(ref, platform=TARGET_PLATFORM)
+    except ContainerError as exc:
+        raise WorkerCommandError(f"拉不到 {engine} 的基础镜像 {ref}：{exc}") from exc
+
+
+def base_image_precondition(*, engines, version: str, compared: "data_versions.DataVersionsComparison", container,
+                            out) -> str | None:
+    """deploy 在调用 cdk 之前核基础镜像同步的两项前提（ADR 0038「`gherkai deploy` 的 worker 镜像四步」第 2 步，ADR 0037 决策 7
+    「`deploy` 入口的检查」）：容器引擎可用；每个引擎的基础镜像拉得到，拉下来之后对这个引用 `inspect`，按推送同一处规则校验两个镜像
+    标注（`_image_labels`，能力标注里的引擎须是所同步的那个引擎）。都成立给 None；按先后有一项不成即停，给出那一项的说明：容器引擎或
+    拉取的原话，或标注哪里不合，不断定原因。只用容器引擎拉取与读取，不调用 AWS、不打 tag、不登录、不推送，不改动账户。
+
+    读的是拉下来的那个引用：打成目标引用要先取仓库地址，那是一次 AWS 调用，这里不需要它。这里核的是前提，推成 `base` 的那一份由
+    cdk 之后的同步照旧经推送流程再拉一次、在目标引用上再校验一次（`sync_base`），不依赖两次拉到同一份内容：已发行版本的基础镜像可以
+    重新构建、推到同一个 tag 上（ADR 0037 决策 8「tag 触发全链」③）。部署对镜像做的事不因这项核对而变（ADR 0038「与版本升级的
+    交互」）。`compared` 是 deploy 入口检查的那一次比较（后端的协议版本与本次的不同，或没有记下、读不懂），比镜像的协议版本标注要用
+    它；`version` 是这次部署的纯发行版本。拉取每个引擎的基础镜像之前经 `out` 给一行标题。"""
+    probe = container.probe()
+    if probe:
+        return probe
+    for engine in engines:
+        ref = _base_image_ref(engine, version)
+        out(f"\n== 核对基础镜像 {engine}：{ref} ==")
+        try:
+            _pull_base_image(container, engine=engine, ref=ref)
+            info = container.inspect(ref)
+            if not info.exists:
+                return f"拉下 {engine} 的基础镜像 {ref} 之后，本机读不到这个镜像。"
+            _image_labels(ref, info.labels, engine=engine, cli_release=_shown_release(version), compared=compared)
+        except (WorkerCommandError, ContainerError) as exc:
+            return str(exc)
+    return None
 
 
 def init_default_pointer(*, target, aws: Aws, out) -> str:

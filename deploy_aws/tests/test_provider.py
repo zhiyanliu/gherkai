@@ -317,7 +317,8 @@ def test_the_three_action_knobs_are_only_on_deploy():
 def test_allow_data_version_change_help_states_the_rules_after_deploying():
     """`--allow-data-version-change` 的帮助按规则陈述部署之后的后果（ADR 0037 决策 7「输出只陈述事实」末项：这些后果由帮助文字按规则
     陈述，不由命令套到它读到的数上）：默认拦下的条件、后端遇到别的格式写出、尚未结束的 run 时把它结束、数据版本不同的 gherkai 不能
-    提交、接口版本不同的云端命令即结束、镜像协议版本不同的变体不能用于提交，以及读取或计数失败时它不起作用。结束别的格式的 run 写成
+    提交、接口版本不同的云端命令即结束、镜像协议版本不同的变体不能用于提交，以及读取或计数失败时、协议版本要变而 cdk 之前确认不了
+    基础镜像同步的前提时它不起作用（同一决策「基础镜像同步的前提」）。结束别的格式的 run 写成
     后端遇到它时怎样做，不写成部署之后这些 run 一定被结束：后端要被带到这个 run 才结束它，降级与回滚的方向不保证做到（同一决策
     「后端遇到别的格式写出的 run」里「保证的范围」）。"""
     parser = argparse.ArgumentParser(prog="gherkai deploy", conflict_handler="resolve")
@@ -326,7 +327,9 @@ def test_allow_data_version_change_help_states_the_rules_after_deploying():
     for fact in ("以退出码 2 结束、不改动账户", "后端遇到记录格式版本或 worker 协议版本与它不同、尚未结束的 run 时把这个 run 结束",
                  "数据版本与后端不同的 gherkai 不能向它提交",
                  "云端后端接口版本不同的执行云端命令时即结束", "镜像的 worker 协议版本与后端不同的变体不能用于提交",
-                 "读取数据版本或数未结束的 run 失败时本选项不起作用"):
+                 "读取数据版本或数未结束的 run 失败时本选项不起作用",
+                 "本次的 worker 协议版本与后端记下的不同（含后端没有记下或读不懂数据版本）时，调用 cdk 之前要确认容器引擎可用、"
+                 "两个引擎的基础镜像拉得到并且镜像标注合约定，确认不了即以退出码 2 结束、不改动账户，本选项同样不起作用"):
         assert fact in action.help, fact
     assert "会被后端结束" not in action.help
     assert action.default is False and getattr(_parse("--vpc", "new"), "allow_data_version_change") is False
@@ -1011,13 +1014,75 @@ class _Recorder:
         return type("R", (), {"returncode": self.returncode})()
 
 
+def _base_ref(engine: str, version: str = VERSION) -> str:
+    """GHCR 上这个发行版本的基础镜像（发布方的仓库名写在这里，不取自被测的常量）。"""
+    return f"ghcr.io/zhiyanliu/gherkai-worker-{engine}:{version}"
+
+
+def _base_labels(engine: str) -> dict[str, str]:
+    """发布的基础镜像带的两个镜像标注：协议版本与本命令行工具相同，能力里的引擎是它自己（`engine` 与 `targets` 两个必有键）。"""
+    from gherkai_core.wire import WORKER_PROTOCOL_VERSION
+
+    return {"gherkai.worker-protocol-version": str(WORKER_PROTOCOL_VERSION),
+            "gherkai.worker-capabilities": json.dumps({"engine": engine, "targets": [{"device": "desktop", "ui_kinds": ["web"]}]})}
+
+
 class _FakeEngine:
-    """容器引擎替身（`probe()` 说「可用」）——deploy 前的容器引擎前置不该在单测里真实运行 docker。"""
+    """容器引擎替身——deploy 前的容器引擎处置不该在单测里真实运行 docker。缺省时探活说「可用」，`pull` 拉得到，对拉下来的引用
+    `inspect` 给出 linux/amd64 与发布的基础镜像带的两个标注（`_base_labels`）。用例改属性即可换分支：`probe_error` 是探活不可用时
+    的那一句，`pull_errors` 按引用给出拉取失败时容器引擎的原话，`labels` 按引用换掉标注，`missing` 里的引用拉下之后读作不存在，
+    `inspect_error` 给了即 `inspect` 抛出它。每次调用连同参数记进 `calls`；`tag`、`login`、`push` 也照记，账户不该被改动的用例断言
+    它们一次都没有发生。`timeline` 给了列表时另按先后记一个字符串（如 `pull <引用>`），与 AWS 替身、Device Farm 与 cdk 的调用记在同一份
+    记录里，看得出先后（字符串不算 AWS 调用，`_assert_untouched` 只看元组）。"""
 
     name = "docker"
 
+    def __init__(self) -> None:
+        self.probe_error: str | None = None
+        self.pull_errors: dict[str, str] = {}
+        self.labels: dict[str, dict] = {}
+        self.missing: set[str] = set()
+        self.inspect_error: Exception | None = None
+        self.calls: list = []
+        self.timeline: list | None = None
+
+    def _record(self, *call) -> None:
+        self.calls.append(call)
+        if self.timeline is not None:
+            self.timeline.append(" ".join(str(part) for part in call[:2]))
+
     def probe(self):
-        return None
+        self._record("probe")
+        return self.probe_error
+
+    def pull(self, ref, *, platform=None):
+        from gherkai_deploy_aws.container import ContainerError
+
+        self._record("pull", ref, platform)
+        if ref in self.pull_errors:
+            raise ContainerError(self.pull_errors[ref])
+
+    def inspect(self, ref):
+        from gherkai_deploy_aws.container import ImageInfo
+
+        self._record("inspect", ref)
+        if self.inspect_error is not None:
+            raise self.inspect_error
+        if ref in self.missing:
+            return ImageInfo(exists=False)
+        engine = ref.rpartition(":")[0].rpartition("-")[2]
+        labels = self.labels.get(ref, _base_labels(engine))
+        return ImageInfo(exists=True, os="linux", architecture="amd64", labels=labels)
+
+    def tag(self, src, dst):
+        self._record("tag", src, dst)
+
+    def login(self, registry, username, password):
+        self._record("login", registry)
+
+    def push(self, ref):
+        self._record("push", ref)
+        return "sha256:" + "0" * 64
 
 
 @pytest.fixture
@@ -1026,14 +1091,15 @@ def cdk(monkeypatch) -> _Recorder:
 
     **四步必须打桩**：`deploy` 在 cdk 成功后会去连真 SSM/ECR/ECS 并 `docker pull` 基础镜像（ADR 0038）——单测里
     那是「不碰 AWS」这条底线的破口（实际运行过一次：测试直奔 NoCredentialsError 且真拉了一次 GHCR 镜像）。
-    调用次数记在 `rec.worker_steps` 上，供「cdk 成功才执行四步」那两条断言。cdk 之前的 Device Farm 项目找回或建立与项目记录
-    读取由 autouse 夹具 `df` 打桩，本夹具不重复。
+    调用次数记在 `rec.worker_steps` 上，供「cdk 成功才执行四步」那两条断言。容器引擎替身是 `rec.engine`（同一条用例里各次 deploy
+    共用它）。cdk 之前的 Device Farm 项目找回或建立与项目记录读取由 autouse 夹具 `df` 打桩，本夹具不重复。
     """
     rec = _Recorder()
+    rec.engine = _FakeEngine()
     monkeypatch.setattr(provider_cli, "check_node", lambda: None)
     monkeypatch.setattr(provider_cli, "cdk_command", lambda: ["cdk-stub"])
     monkeypatch.setattr(provider_cli.subprocess, "run", rec)
-    monkeypatch.setattr(Provider, "_container_engine", staticmethod(lambda args: _FakeEngine()))
+    monkeypatch.setattr(Provider, "_container_engine", staticmethod(lambda args: rec.engine))
 
     def _steps(target, version, engine):
         rec.worker_steps.append({"target": target, "version": version})
@@ -1870,38 +1936,53 @@ def test_yes_is_destroy_only():
     assert "--yes" not in {o for a in deploy._actions for o in a.option_strings}
 
 
-class _AbsentEngine:
-    """容器引擎替身：`probe()` 说「docker 没装」。"""
-
-    name = "docker"
-
-    def probe(self):
-        return "docker 未安装或 daemon 未起"
+_ENGINE_ABSENT = "docker 未安装或 daemon 未起"   # 替身探活报不可用时的那一句
+_CREATED_PROJECT = f"已在 Device Farm（us-west-2）建立项目 vfy-devices：{CREATED_ARN}"
 
 
-def test_deploy_warns_about_missing_container_engine_only_for_pure_release_versions(cdk, monkeypatch, capsys):
-    """容器引擎缺失的前置警告只对**纯发行版**成立：dev/post/本地段版本与取不到的版本的 worker 镜像步骤本就走不到「基础镜像同步」
-    （ADR 0038 定位链第四级门槛是 is_pure_release），那时警告「之后的镜像步骤会失败」是假警报。"""
-    _stub_backend(monkeypatch, stack_exists=False, stored=None)
-    monkeypatch.setattr(Provider, "_container_engine", staticmethod(lambda args: _AbsentEngine()))
+@pytest.mark.parametrize("data_versions", [
+    pytest.param("first-deploy", id="first-deploy"),
+    pytest.param(_dv_json(**{names.RUN_RECORD_FORMAT_FIELD: _LOCAL_DV[names.RUN_RECORD_FORMAT_FIELD] + 1}),
+                 id="protocol-unchanged"),
+])
+def test_engine_unavailable_only_warns_when_the_protocol_version_does_not_change(cdk, df, monkeypatch, capsys, data_versions):
+    """第一次部署、或已有后端的 worker 协议版本这次不变（这里只有记录格式版本要变、读到 0 个未结束的 run）：容器引擎不可用只警告，
+    照常找回或建立项目、调 cdk、执行后三步（ADR 0038「容器引擎口子」）。警告只陈述事实，不给重新执行的命令、不预告重新执行的结果：
+    数据版本检查之后的输出与写出的样例逐字相等。不拉基础镜像。"""
+    if data_versions == "first-deploy":
+        _stub_backend(monkeypatch, stack_exists=False, stored=None)
+    else:
+        _stub_backend(monkeypatch, stack_exists=True, stored="default", data_versions=data_versions, stamp="1.5.2",
+                      ddb=_Ddb(table=_index("ACTIVE"), pages=[0]))
+    cdk.engine.probe_error = _ENGINE_ABSENT
+    assert _deploy() == 0
+    err = capsys.readouterr().err
+    tail = err.split("后端里读到 0 个未结束的 run。\n", 1)[-1]
+    assert tail == f"警告：{_ENGINE_ABSENT}\n     stack 照常部署；部署之后同步基础镜像要用容器引擎。\n{_CREATED_PROJECT}\n"
+    assert [c[0] for c in cdk.engine.calls] == ["probe"]
+    assert len(cdk.calls) == 1 and len(cdk.worker_steps) == 1 and len(df.resolves) == 1
 
+
+@pytest.mark.parametrize("version", ["1.4.0.dev3+g0123abc", None], ids=["dev", "unknown"])
+@pytest.mark.parametrize("data_versions", [None, _dv_json(**{names.WORKER_PROTOCOL_FIELD: _LOCAL_DV[names.WORKER_PROTOCOL_FIELD] + 1})],
+                         ids=["first-deploy", "protocol-changes"])
+def test_non_pure_release_versions_never_touch_the_container_engine_before_cdk(cdk, df, monkeypatch, capsys, version,
+                                                                              data_versions):
+    """非纯发行版本（dev/post/本地段）与取不到的版本不同步基础镜像（ADR 0038「`gherkai deploy` 的 worker 镜像四步」第 2 步跳过
+    本步），cdk 之前不探活、不拉、不警告，协议版本要变时也不核基础镜像同步的前提：照常部署。取不到发行版本时按非纯发行版本处理。"""
+    if data_versions is None:
+        _stub_backend(monkeypatch, stack_exists=False, stored=None)
+    else:
+        _stub_backend(monkeypatch, stack_exists=True, stored="default", data_versions=data_versions, stamp="1.5.2",
+                      ddb=_Ddb(table=_index("ACTIVE"), pages=[0]))
+    cdk.engine.probe_error = _ENGINE_ABSENT
     args = _parse("--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-")
-    args.version = "1.4.0"
+    args.version = version
     assert Provider().deploy(args) == 0
     err = capsys.readouterr().err
-    # 重新运行的命令带这次部署的定位的一段（ADR 0041 决策六「照抄的部署命令」一条）
-    assert "docker 未安装" in err and "装好容器引擎后重新运行 `gherkai deploy --prefix vfy- --region us-east-1 …` 幂等收敛" in err
-
-    args = _parse("--vpc", "default", "--region", "us-east-1")
-    args.version = "1.4.0.dev3+g0123abc"
-    assert Provider().deploy(args) == 0
-    assert "docker 未安装" not in capsys.readouterr().err
-
-    # 取不到发行版本时按非纯发行版本处理（ADR 0037 决策 7「发行版本作为取哪一份的缺省」），同样不警告
-    args = _parse("--vpc", "default", "--region", "us-east-1")
-    args.version = None
-    assert Provider().deploy(args) == 0
-    assert "docker 未安装" not in capsys.readouterr().err
+    assert _ENGINE_ABSENT not in err and "核对基础镜像" not in err
+    assert cdk.engine.calls == []
+    assert len(cdk.calls) == 1 and len(cdk.worker_steps) == 1
 
 
 def test_provider_doctor_reports_toolchain(monkeypatch):
@@ -2370,3 +2451,247 @@ def test_the_count_against_a_real_runs_table_shape_counts_only_the_live_group(mo
         ddb.delete_table(TableName=target.runs_table)
         create(target.runs_table, with_index=False)
         assert provider_cli._count_live_runs(target).count is None
+
+
+# ---------------------------------------------------------------- 基础镜像同步的前提（ADR 0037 决策 7「`deploy` 入口的检查」里
+# 「基础镜像同步的前提」一条，ADR 0038「`gherkai deploy` 的 worker 镜像四步」第 2 步）
+
+_WP_BUMPED = _dv_json(**{_WP: _bumped(_WP)})   # 后端记下的 worker 协议版本与本次的不同，另两个号相同
+# 前提不成时接在那一项的说明之后的两句（写出样例，不取自被测的常量）：后端记下了协议版本时说改变它；没有记下或读不懂时后端一侧没有值，
+# 说写下它
+_UNMET = ("这次部署要改变后端的 worker 协议版本，调用 cdk 之前要确认容器引擎可用、两个引擎的基础镜像拉得到并且镜像标注合约定。"
+          "本次没有改动账户。")
+_UNMET_NO_VALUE = ("这次部署要写下后端的 worker 协议版本，调用 cdk 之前要确认容器引擎可用、两个引擎的基础镜像拉得到并且镜像标注合"
+                   "约定。本次没有改动账户。")
+_FLAG = "--allow-data-version-change"
+# 协议版本要变的三种后端：（数据版本参数，数据版本检查输出的最后一句，放行要不要带旗标，前提不成时的那两句）。后端有值、读到 0 个未结束的
+# run 时不带旗标即放行；没有记下与读不懂时数不出，带旗标才放行
+_PROTOCOL_CHANGES = [
+    pytest.param(_WP_BUMPED, "后端里读到 0 个未结束的 run。", (), _UNMET, id="recorded"),
+    pytest.param(None, "无法确认后端里有几个未结束的 run。", (_FLAG,), _UNMET_NO_VALUE, id="not-recorded"),
+    pytest.param("not json", "无法确认后端里有几个未结束的 run。", (_FLAG,), _UNMET_NO_VALUE, id="unreadable"),
+]
+
+
+def _heading(engine: str) -> str:
+    """拉一个引擎的基础镜像之前的那一行标题（前面空一行）。"""
+    return f"\n== 核对基础镜像 {engine}：{_base_ref(engine)} =="
+
+
+def _deploy_over(monkeypatch, cdk, df, *extra, data_versions=_WP_BUMPED) -> tuple[int, list, dict]:
+    """stack 已在、VPC 取值相同的后端上执行一次纯发行版本的 deploy：返回 (退出码, 调用记录, 两个时刻看到的调用记录)。调用记录里按先后
+    记下 AWS 读、容器引擎替身的调用（字符串，如 `pull <引用>`）、Device Farm 的找回或建立与 cdk；找回或建立与调用 cdk 那一刻各留一份
+    当时的调用记录（键 `devicefarm`、`cdk`），先后在后一步发生的那一刻看。建 ECS、ECR 客户端（`workers.make_aws`）即用例失败。"""
+    from gherkai_deploy_aws import workers
+
+    calls = _stub_backend(monkeypatch, stack_exists=True, stored="default", data_versions=data_versions, stamp="1.5.2",
+                          ddb=_Ddb(table=_index("ACTIVE"), pages=[0]))
+    cdk.engine.timeline = calls
+    seen: dict[str, list] = {}
+    resolve = devicefarm.resolve_or_create_project
+
+    def _resolve(*a, **kw):
+        seen["devicefarm"] = list(calls)
+        calls.append("devicefarm")
+        return resolve(*a, **kw)
+
+    def _run(argv, **kw):
+        seen["cdk"] = list(calls)
+        calls.append(("cdk",))
+        return cdk(argv, **kw)
+
+    def _no_aws(**kw):
+        pytest.fail("cdk 之前不该建 ECS、ECR 客户端")
+
+    monkeypatch.setattr(devicefarm, "resolve_or_create_project", _resolve)
+    monkeypatch.setattr(provider_cli.subprocess, "run", _run)
+    monkeypatch.setattr(workers, "make_aws", _no_aws)
+    return _deploy(*extra), calls, seen
+
+
+def _after_the_check(err: str, last: str) -> str:
+    """数据版本检查那部分输出之后的部分。检查那部分（表头、三行、表后那一句与未结束 run 那一句）的写法由上面各条用例核，这里只核它以
+    `last` 那一句结束、表头在第一行。"""
+    head, sep, tail = err.partition(f"\n{last}\n")
+    assert sep, err
+    assert head.splitlines()[0].endswith(f"（后端记下的发行版本：1.5.2，本次是 gherkai {VERSION}）："), head
+    return tail
+
+
+def _assert_account_untouched(calls: list, cdk, df) -> None:
+    """没有改动账户：AWS 调用都是读（SSM 替身只有读方法，写即失败），没有找回或建立 Device Farm 项目、没有调 cdk、没有执行 worker 镜像
+    步骤（ECS 注册与 SSM 记录都在那里），容器引擎没有打 tag、登录或推送。"""
+    _assert_untouched(calls, cdk, df)
+    assert not [c for c in cdk.engine.calls if c[0] in ("tag", "login", "push")], cdk.engine.calls
+
+
+@pytest.mark.parametrize("data_versions, last, flag, unmet", _PROTOCOL_CHANGES)
+def test_a_protocol_change_pulls_and_checks_both_base_images_after_the_check_and_before_the_project_and_cdk(
+        cdk, df, monkeypatch, capsys, data_versions, last, flag, unmet):
+    """worker 协议版本要变（含后端没有记下与读不懂）、纯发行版本：数据版本检查放行之后（不带旗标放行或带了旗标），探活，再对两个引擎
+    依次拉 GHCR 上这个发行版本的 linux/amd64 基础镜像、对拉下来的引用读标注；都成立才找回或建立 Device Farm 项目、调 cdk、执行后三步。
+    先后在后一步发生的那一刻看：第一次拉取时检查的读已经做完，找回或建立项目与调 cdk 时两个引擎都已拉取并读过标注。只拉取与读取，
+    不打 tag、不登录、不推送（推送留在 cdk 之后的同步）。检查之后的输出只有两行标题。"""
+    rc, calls, seen = _deploy_over(monkeypatch, cdk, df, *flag, data_versions=data_versions)
+    assert rc == 0
+    checked = ["probe", f"pull {_base_ref('novaact')}", f"inspect {_base_ref('novaact')}",
+               f"pull {_base_ref('midscene')}", f"inspect {_base_ref('midscene')}"]
+    for moment in ("devicefarm", "cdk"):
+        assert [c for c in seen[moment] if isinstance(c, str) and c != "devicefarm"] == checked, moment
+    first_pull = calls.index(checked[1])
+    assert ("get_parameter", names.DATA_VERSIONS_KEY) in calls[:first_pull]
+    if data_versions == _WP_BUMPED:
+        assert "query" in {c[0] for c in calls[:first_pull] if isinstance(c, tuple)}
+    assert [c for c in cdk.engine.calls if c[0] == "pull"] == [
+        ("pull", _base_ref("novaact"), "linux/amd64"), ("pull", _base_ref("midscene"), "linux/amd64")]
+    assert not [c for c in cdk.engine.calls if c[0] in ("tag", "login", "push")]
+    assert len(cdk.calls) == 1 and len(cdk.worker_steps) == 1
+    assert _after_the_check(capsys.readouterr().err, last) == (
+        f"{_heading('novaact')}\n{_heading('midscene')}\n{_CREATED_PROJECT}\n")
+
+
+@pytest.mark.parametrize("data_versions, last, flag, unmet", _PROTOCOL_CHANGES)
+@pytest.mark.parametrize("extra_flag", [(), (_FLAG,)], ids=["as-needed", "flag"])
+def test_an_unavailable_engine_ends_a_protocol_change_with_exit_2_before_touching_the_account(
+        cdk, df, monkeypatch, capsys, data_versions, last, flag, unmet, extra_flag):
+    """协议版本要变时容器引擎不可用：以退出码 2 结束，不拉取，不找回或建立项目、不调 cdk，账户没有改动；`--allow-data-version-change`
+    不放行。检查之后的整份输出与样例逐字相等：容器引擎的原话与末尾两句，不是警告、不给出路、不预告重新执行的结果；后端没有记下或读不懂
+    时末尾那句说写下协议版本、不说改变它。"""
+    cdk.engine.probe_error = _ENGINE_ABSENT
+    rc, calls, _ = _deploy_over(monkeypatch, cdk, df, *sorted(set(flag + extra_flag)), data_versions=data_versions)
+    assert rc == 2
+    assert _after_the_check(capsys.readouterr().err, last) == f"{_ENGINE_ABSENT}\n{unmet}\n"
+    assert [c[0] for c in cdk.engine.calls] == ["probe"]
+    _assert_account_untouched(calls, cdk, df)
+
+
+_ENGINE_WORDS = "Error response from daemon: manifest unknown"   # 替身拉取失败时容器引擎的原话
+
+
+@pytest.mark.parametrize("failing", ["novaact", "midscene"])
+@pytest.mark.parametrize("data_versions, last, flag, unmet", _PROTOCOL_CHANGES)
+@pytest.mark.parametrize("extra_flag", [(), (_FLAG,)], ids=["as-needed", "flag"])
+def test_a_base_image_that_cannot_be_pulled_ends_with_exit_2_and_the_engines_words(
+        cdk, df, monkeypatch, capsys, failing, data_versions, last, flag, unmet, extra_flag):
+    """协议版本要变时有一个引擎的基础镜像拉不到：以退出码 2 结束，说明给出拉的是哪一份与容器引擎的原话，不断定原因；排在它之后的引擎
+    不再拉，旗标不放行，账户没有改动。检查之后的整份输出与样例逐字相等。"""
+    ref = _base_ref(failing)
+    cdk.engine.pull_errors[ref] = f"`docker pull --platform linux/amd64 {ref}` 失败（退出码 1）：{_ENGINE_WORDS}"
+    rc, calls, _ = _deploy_over(monkeypatch, cdk, df, *sorted(set(flag + extra_flag)), data_versions=data_versions)
+    assert rc == 2
+    before = "" if failing == "novaact" else f"{_heading('novaact')}\n"
+    assert _after_the_check(capsys.readouterr().err, last) == (
+        f"{before}{_heading(failing)}\n"
+        f"拉不到 {failing} 的基础镜像 {ref}：`docker pull --platform linux/amd64 {ref}` 失败（退出码 1）：{_ENGINE_WORDS}\n"
+        f"{unmet}\n")
+    pulled = [c[1] for c in cdk.engine.calls if c[0] == "pull"]
+    assert pulled == ([ref] if failing == "novaact" else [_base_ref("novaact"), ref])
+    _assert_account_untouched(calls, cdk, df)
+
+
+_P = _LOCAL_DV[_WP]   # 本命令行工具的 worker 协议版本
+_INHERIT = "gherkai 发布的基础镜像带这个标注，以它为 FROM 构建的镜像会继承。没有推送这个镜像。"
+
+
+def _without(labels: dict, key: str) -> dict:
+    return {k: v for k, v in labels.items() if k != key}
+
+
+@pytest.mark.parametrize("data_versions, last, flag, unmet", _PROTOCOL_CHANGES[:2])
+@pytest.mark.parametrize("engine, labels, said", [
+    pytest.param("novaact", _without(_base_labels("novaact"), "gherkai.worker-protocol-version"),
+                 f"镜像 {_base_ref('novaact')} 的元数据里没有 worker 协议版本标注（gherkai.worker-protocol-version），读不出镜像的 "
+                 f"worker 协议版本。{_INHERIT}", id="no-protocol-label"),
+    pytest.param("midscene", {**_base_labels("midscene"), "gherkai.worker-capabilities": json.dumps(
+        {"engine": "novaact", "targets": [{"device": "desktop", "ui_kinds": ["web"]}]})},
+                 f"镜像 {_base_ref('midscene')} 的能力标注写的引擎是 novaact，这次推送给的是 midscene。没有推送这个镜像。",
+                 id="capabilities-of-another-engine"),
+    pytest.param("midscene", _without(_base_labels("midscene"), "gherkai.worker-capabilities"),
+                 f"镜像 {_base_ref('midscene')} 的元数据里没有能力标注（gherkai.worker-capabilities），读不出镜像的能力。"
+                 f"gherkai 发布的基础镜像带这个标注，以它为 FROM 构建的镜像会继承。没有推送这个镜像。", id="no-capability-label"),
+])
+def test_a_base_image_with_labels_out_of_contract_ends_with_exit_2_and_says_where(
+        cdk, df, monkeypatch, capsys, data_versions, last, flag, unmet, engine, labels, said):
+    """协议版本要变时拉下来的基础镜像的标注不合约定（与推送同一处规则）：以退出码 2 结束，说明陈述哪个标注缺失或不合哪一条，账户没有
+    改动、不推送。检查之后的整份输出与样例逐字相等。"""
+    cdk.engine.labels[_base_ref(engine)] = labels
+    rc, calls, _ = _deploy_over(monkeypatch, cdk, df, *flag, data_versions=data_versions)
+    assert rc == 2
+    before = "" if engine == "novaact" else f"{_heading('novaact')}\n"
+    assert _after_the_check(capsys.readouterr().err, last) == f"{before}{_heading(engine)}\n{said}\n{unmet}\n"
+    _assert_account_untouched(calls, cdk, df)
+
+
+@pytest.mark.parametrize("data_versions, last, flag, unmet, backend_side", [
+    pytest.param(_WP_BUMPED, "后端里读到 0 个未结束的 run。", (), _UNMET, f"，这个后端记下的是 {_P + 1}", id="recorded"),
+    pytest.param(None, "无法确认后端里有几个未结束的 run。", (_FLAG,), _UNMET_NO_VALUE, "", id="not-recorded"),
+    pytest.param("not json", "无法确认后端里有几个未结束的 run。", (_FLAG,), _UNMET_NO_VALUE, "", id="unreadable"),
+])
+def test_a_base_image_whose_protocol_label_differs_from_the_cli_states_the_values_it_has(
+        cdk, df, monkeypatch, capsys, data_versions, last, flag, unmet, backend_side):
+    """拉下来的基础镜像的协议版本标注与本命令行工具的不同：写镜像与本机的值，后端有值时照写后端的值，后端没有记下或读不懂时不写后端
+    一侧（后端的情形已由上面的数据版本表陈述），末尾是固定话与两句，以退出码 2 结束、账户没有改动。"""
+    cdk.engine.labels[_base_ref("novaact")] = {**_base_labels("novaact"), "gherkai.worker-protocol-version": str(_P + 5)}
+    rc, calls, _ = _deploy_over(monkeypatch, cdk, df, *flag, data_versions=data_versions)
+    assert rc == 2
+    assert _after_the_check(capsys.readouterr().err, last) == (
+        f"{_heading('novaact')}\n镜像 {_base_ref('novaact')} 的 worker 协议版本是 {_P + 5}，本机 gherkai {VERSION} 是 {_P}"
+        f"{backend_side}。没有推送这个镜像。数据版本相同的两方才能一起使用。\n{unmet}\n")
+    _assert_account_untouched(calls, cdk, df)
+
+
+@pytest.mark.parametrize("case, said", [
+    ("missing", f"拉下 novaact 的基础镜像 {_base_ref('novaact')} 之后，本机读不到这个镜像。"),
+    ("inspect-fails", f"`docker image inspect {_base_ref('novaact')}` 失败（退出码 1）：Cannot connect to the Docker daemon"),
+])
+def test_reading_a_pulled_base_image_that_fails_ends_with_exit_2(cdk, df, monkeypatch, capsys, case, said):
+    """拉下之后读不到这个镜像、或读的时候容器引擎出错：同样以退出码 2 结束，说明陈述所见的事实或容器引擎的原话，账户没有改动。"""
+    from gherkai_deploy_aws.container import ContainerError
+
+    if case == "missing":
+        cdk.engine.missing.add(_base_ref("novaact"))
+    else:
+        cdk.engine.inspect_error = ContainerError(said)
+    rc, calls, _ = _deploy_over(monkeypatch, cdk, df)
+    assert rc == 2
+    assert _after_the_check(capsys.readouterr().err, "后端里读到 0 个未结束的 run。") == (
+        f"{_heading('novaact')}\n{said}\n{_UNMET}\n")
+    _assert_account_untouched(calls, cdk, df)
+
+
+def test_a_deploy_held_by_the_entry_check_never_touches_the_container_engine(cdk, df, monkeypatch, capsys):
+    """前提核对排在入口检查放行之后：协议版本要变而读到未结束的 run、没带旗标时，检查以退出码 2 与它固定的结尾结束，不探活、不拉取，
+    输出里没有基础镜像的内容；带上旗标再执行，检查放行，才探活与拉取。"""
+    cdk.engine.probe_error = _ENGINE_ABSENT
+    calls = _stub_backend(monkeypatch, stack_exists=True, stored="default", data_versions=_WP_BUMPED, stamp="1.5.2",
+                          ddb=_Ddb(table=_index("ACTIVE"), pages=[2]))
+    assert _deploy() == 2
+    err = capsys.readouterr().err
+    assert err.rstrip("\n").splitlines()[-2:] == ["后端里读到 2 个未结束的 run。",
+                                                  "本次没有改动账户。要继续部署，带 --allow-data-version-change 再执行。"]
+    assert cdk.engine.calls == [] and _ENGINE_ABSENT not in err
+    _assert_untouched(calls, cdk, df)
+
+    _stub_backend(monkeypatch, stack_exists=True, stored="default", data_versions=_WP_BUMPED, stamp="1.5.2",
+                  ddb=_Ddb(table=_index("ACTIVE"), pages=[2]))
+    assert _deploy(_FLAG) == 2
+    assert _after_the_check(capsys.readouterr().err, "后端里读到 2 个未结束的 run。") == f"{_ENGINE_ABSENT}\n{_UNMET}\n"
+    assert [c[0] for c in cdk.engine.calls] == ["probe"]
+
+
+@pytest.mark.parametrize("verb", ("diff", "synth", "destroy"))
+def test_diff_synth_only_and_destroy_never_check_the_base_image_precondition(cdk, df, verb, tmp_path, monkeypatch, capsys):
+    """--diff、--synth-only 与 destroy 不同步基础镜像，也不核这项前提：协议版本要变、容器引擎不可用时照常调 cdk，不探活、不拉取，
+    输出里没有基础镜像的内容（ADR 0037 决策 7「`deploy --diff`」一项）。"""
+    monkeypatch.chdir(tmp_path)
+    cdk.engine.probe_error = _ENGINE_ABSENT
+    _stub_backend(monkeypatch, stack_exists=True, stored="default", data_versions=_WP_BUMPED, stamp="1.5.2",
+                  ddb=_Ddb(table=_index("ACTIVE"), pages=[0]))
+    if verb == "diff":
+        method, args = Provider().diff, _parse("--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-")
+    else:
+        method, args = _verb_call(verb, "--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-")
+    assert method(args) == 0
+    err = capsys.readouterr().err
+    assert cdk.engine.calls == [] and _ENGINE_ABSENT not in err and "基础镜像" not in err
+    assert len(cdk.calls) == 1 and cdk.worker_steps == []

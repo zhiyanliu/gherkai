@@ -25,8 +25,10 @@ Provider 负责（CLI 一概不懂）：`--prefix`/`--vpc`/`--stop-timeout` 三�
 `--region`/`--profile`（CLI 前端不在 deploy/destroy 子命令上声明这五个）、context 拼装、`cdk.json` 生成、
 cdk CLI 调用、VPC 取值三态比对、数据版本检查（deploy 与 --diff 在 cdk 之前读后端记下的数据版本、有不同时数未结束的 run，见
 `_check_data_versions`；cdk 之后的三步开头的重读在 `workers.run_deploy_steps`，ADR 0037 决策 7「`deploy` 入口的检查」）、
+deploy 在 worker 协议版本要变时于 cdk 之前核基础镜像同步的前提（`workers.base_image_precondition`，ADR 0038「`gherkai deploy` 的
+worker 镜像四步」第 2 步）、
 工具链前置检查（Node ≥ 22 与 cdk CLI 可定位，见 `_toolchain_gate`），以及云端 Device Farm
-项目 `{prefix}devices`：deploy 在 VPC 取值三态与数据版本检查之后、cdk 之前找回或建立它（经 `gherkai_runtime.devicefarm`），ARN 作为命令
+项目 `{prefix}devices`：deploy 在 VPC 取值三态、数据版本检查与基础镜像同步的前提之后、cdk 之前找回或建立它（经 `gherkai_runtime.devicefarm`），ARN 作为命令
 派生的 context `device_farm_project` 交给 stack；diff / --synth-only / destroy 不建立项目，只读 SSM 现值，diff 另用 GetProject
 核对记录的项目是否还在（ADR 0051 决策 10，见 `_resolve_device_farm_project_for_deploy` 与 `_stored_device_farm_project`）。
 
@@ -51,7 +53,8 @@ cdk CLI 调用、VPC 取值三态比对、数据版本检查（deploy 与 --diff
 `0` 成功；`2` **前置/校验失败**（Node 缺失或 cdk CLI 定位不到、VPC 取值不符或无记录、prefix/region/profile 解析不出
 （`--profile` 名不存在等，见 `_resolve_target_or_report`）、读后端失败（含读不到 stack、读不到 SSM 里的 Device Farm 项目记录、记录不是合法的项目 ARN、diff 核对记录里的项目时
 遇到权限以外的错误）、同名 Device Farm 项目不止一个、容器引擎名不认、deploy 与 --diff 读数据版本参数或数未结束的 run 失败、deploy 的
-数据版本要变而读到未结束的 run 或数不出且没带 `--allow-data-version-change`、push-worker 与 list-workers 的数据版本拦截与
+数据版本要变而读到未结束的 run 或数不出且没带 `--allow-data-version-change`、deploy 的 worker 协议版本要变而 cdk 之前核基础镜像
+同步的前提不成（容器引擎不可用、拉不到基础镜像、镜像标注不合；带不带旗标都一样）、push-worker 与 list-workers 的数据版本拦截与
 push-worker 推送之前的架构、镜像标注与记录大小拦截——部署方可修，对齐 CLI 既有 preflight 退出码 2 的口径；这些都在 cdk 之前，账户没有改动）；**`1`** 表示
 cdk 已成功而 worker 镜像四步失败（账户已被改动；含后三步开头重读数据版本时比不上或读取失败，ADR 0038「四步的失败语义」），或
 deploy 在 cdk 之前找回或建立 Device Farm 项目时遇到权限以外的错误（限流、网络、服务端故障；不猜测，
@@ -281,6 +284,18 @@ def _read_stored_vpc_spec(ssm, prefix: str) -> str | None:
 DATA_VERSION_HOLD = "本次没有改动账户。要继续部署，带 --allow-data-version-change 再执行。"
 # deploy 在检查里以退出码 2 结束、旗标不起作用时（读参数失败、计数失败）补在说明之后的一句；--diff 本来就不改动账户，不补
 _ACCOUNT_UNTOUCHED = "本次没有改动账户。"
+
+
+def _base_image_precondition_unmet(compared) -> str:
+    """协议版本要变、会同步基础镜像的部署，cdk 之前的两项前提有一项不成时接在那一项的说明之后的一句（ADR 0037 决策 7「`deploy` 入口的
+    检查」里「基础镜像同步的前提」一条，ADR 0038「`gherkai deploy` 的 worker 镜像四步」第 2 步）：为什么在部署之前核对，与没有改动
+    账户。旗标不放行，所以不提它；不断定原因，不预告重新执行的结果。`compared` 是入口检查的那一次比较：后端没有记下或读不懂数据版本时
+    后端一侧没有值，这次部署是写下协议版本、不是改变它（同表头在后端无值时不说后端记下了数据版本，同一处「输出只陈述事实」一条）。"""
+    change = "改变" if compared.backend.values is not None else "写下"
+    return (f"这次部署要{change}后端的 worker 协议版本，调用 cdk 之前要确认容器引擎可用、两个引擎的基础镜像拉得到并且镜像标注合约定。"
+            f"{_ACCOUNT_UNTOUCHED}")
+
+
 # 计数前核索引时，数不出、带旗标可以继续的只有这一种索引状态（另两种是表不存在与索引不存在）；其余不能查询的状态归计数失败
 _INDEX_DELETING = "DELETING"
 # 计数失败里唯一给出等待提示的状态：索引正在建立，等它就绪就数得出
@@ -424,7 +439,9 @@ class Provider:
                      "以退出码 2 结束、不改动账户；--diff 列出两边的值与读到的个数）。部署之后，后端遇到记录格式版本或 worker "
                      "协议版本与它不同、尚未结束的 run 时把这个 run 结束；数据版本与后端不同的 gherkai 不能向它提交，云端后端接口版本不同的"
                      "执行云端命令时即结束；镜像的 worker 协议版本与后端不同的变体不能用于提交。读取数据版本或数未结束的 run 失败时"
-                     "本选项不起作用",
+                     "本选项不起作用。本次的 worker 协议版本与后端记下的不同（含后端没有记下或读不懂数据版本）时，调用 cdk 之前要"
+                     "确认容器引擎可用、两个引擎的基础镜像拉得到并且镜像标注合约定，确认不了即以退出码 2 结束、不改动账户，本选项"
+                     "同样不起作用",
             )
             parser.add_argument(
                 "--require-approval", default=None,
@@ -541,9 +558,11 @@ class Provider:
     # ---- 命令面（CLI 前端据它自己的 flag 选调；每个方法自成一次完整调用）----
     def deploy(self, args) -> int:
         """供给/更新后端。读一次 stack 在不在，**先过 VPC 取值三态**（ADR 0037 决策 6），再过数据版本检查（ADR 0037 决策 7「`deploy`
-        入口的检查」），然后找回或建立 Device Farm 项目（ADR 0051 决策 10），过了才调 `cdk deploy`；cdk 成功之后执行 worker 镜像
-        后三步，它们开头另读一次数据版本（`workers.run_deploy_steps`）。项目排在两项检查之后：被拦下的部署不该先在账户里建出项目；
-        两项检查都只读，拦下时账户没有改动。"""
+        入口的检查」）；检查放行之后，纯发行版本的部署处置容器引擎：已有后端的 worker 协议版本这次要变时核基础镜像同步的两项前提、
+        不成即以退出码 2 结束（`workers.base_image_precondition`，ADR 0038「`gherkai deploy` 的 worker 镜像四步」第 2 步），其余情形
+        容器引擎不可用只警告。然后找回或建立 Device Farm 项目（ADR 0051 决策 10），过了才调 `cdk deploy`；cdk 成功之后执行 worker
+        镜像后三步，它们开头另读一次数据版本（`workers.run_deploy_steps`）。项目排在这几项之后：被拦下的部署不该先在账户里建出项目；
+        这几项都不改动账户，拦下时账户没有改动。"""
         # 工具链前置（Node + cdk CLI）先于 VPC 取值比对，理由见 `_toolchain_gate`。**cdk 可定位性必须也在这一关**：
         # 若只在调起 cdk 的 `_invoke_cdk` 里拦，就要等读过后端、比对过 VPC 取值之后才以退出码 2 结束，而那条路径上 cdk
         # 一行输出都没有——底下「失败原因见上方 cdk 输出」的提示会变成误导（它建议的 `--bootstrap` 也会以同样的原因失败）。
@@ -551,11 +570,8 @@ class Provider:
         if toolchain is not None:
             return toolchain
         version = self._cli_version(args)
-        # 容器引擎的两类问题也在这一关处置（本地、不花网络、不要凭证——deploy 机器需要容器引擎，
-        # 同步基础镜像要 pull/push，ADR 0038「容器引擎口子」）：
-        # - **名字不认**（env/flag 给了 podman）→ 纯参数问题，以退出码 2 结束、绝不动账户；
-        # - **装了但不可用 / 没装** → 只警告：退出码语义归 cdk 之后的四步（账户已改 → 退出码 1，排除原因后可以重新执行）。
-        #   仍要提前说一声——cdk deploy 是分钟级动作，让人等到运行结束才知道「还差个 docker」是白等。
+        # 容器引擎名字不认（env/flag 给了 podman）在这一关处置：纯参数问题，本地、不花网络、不要凭证，以退出码 2 结束、绝不动账户。
+        # 装了但不可用或没装的处置排在数据版本检查之后（见下），ADR 0038「容器引擎口子」。
         engine = self._container_engine(args)
         if engine is None:
             return EXIT_PRECONDITION
@@ -564,7 +580,7 @@ class Provider:
             return missing
         # 目标只在这里解析一次，排在上面几道本地前置之后：不存在的 `--profile` 与漏给的 `--vpc` 同时出现时，报的仍是
         # 缺 `--vpc`。target 依次传给读 stack、VPC 取值比对、数据版本检查、项目找回或建立、cdk 与 worker 镜像步骤，数据版本检查、
-        # cdk 与 worker 镜像步骤还带上入口处取得的 version，各步用的是同一组值；说明里给出的部署命令按它带上定位的一段
+        # 基础镜像同步的前提、cdk 与 worker 镜像步骤还带上入口处取得的 version，各步用的是同一组值；说明里给出的部署命令按它带上定位的一段
         # （`workers.deploy_command`）。
         from gherkai_deploy_aws import workers
         from gherkai_runtime import compose
@@ -572,17 +588,6 @@ class Provider:
         target = self._resolve_target_or_report(args)
         if target is None:
             return EXIT_PRECONDITION
-        # 探活警告放在 `--vpc` 校验与解析目标之后：缺 `--vpc` 或目标解析不出会直接以退出码 2 结束，先打两行 docker 警告只会
-        # 盖住真因；警告里重新运行的命令也要用解析出的目标。
-        # **只对纯发行版探**：非纯发行版（.dev/.post/本地段，以及取不到版本时的 unknown）第 2 步整步跳过、根本不碰容器引擎（判据与
-        # `workers.run_deploy_steps` 共用同一个 `compose.is_pure_release`，ADR 0038「容器引擎口子」），对它们预告
-        # 「之后会失败（退出码 1）」是假警告，还会与 `sync_base` 的「跳过基础镜像同步」自相矛盾。
-        if compose.is_pure_release(version):
-            probe = engine.probe()
-            if probe:
-                print(f"警告：{probe}\n     stack 会照常部署，但之后的 worker 镜像步骤（同步基础镜像）会失败"
-                      f"（退出码 1）；装好容器引擎后重新运行 `{workers.deploy_command(target, rest='…')}` 幂等收敛。",
-                      file=sys.stderr)
         # stack 在不在只读这一次，交给 VPC 取值三态与数据版本检查（ADR 0037 决策 7「`deploy` 入口的检查」「位置」条）
         stack_exists = self._read_stack_exists(target)
         if stack_exists is None:
@@ -590,9 +595,30 @@ class Provider:
         blocked = self._guard_vpc_spec(args, target, stack_exists=stack_exists)
         if blocked is not None:
             return blocked
-        blocked = self._check_data_versions(args, target, version=version, stack_exists=stack_exists, preview=False)
+        blocked, compared = self._check_data_versions(args, target, version=version, stack_exists=stack_exists, preview=False)
         if blocked is not None:
             return blocked
+        # 容器引擎只有 cdk 之后的第 2 步（同步基础镜像）用，那一步只对纯发行版本做：非纯发行版本（.dev/.post/本地段，以及取不到版本时的
+        # unknown）整步跳过、不碰容器引擎（判据与 `workers.sync_base` 共用同一个 `compose.is_pure_release`），这里也不探。处置排在数据
+        # 版本检查放行之后：被检查拦下的部署方要处理的是版本，不该先看到容器引擎的说明。
+        # - 已有后端的 worker 协议版本这次要变（stack 在、后端记下的与本次的不同，含没有记下与读不懂：那时三个号都算比不上）：cdk 之前
+        #   核两项不改动账户的前提，不成以退出码 2 结束，`--allow-data-version-change` 不放行（ADR 0038「`gherkai deploy` 的 worker
+        #   镜像四步」第 2 步，ADR 0037 决策 7「基础镜像同步的前提」）。cdk 把协议版本改成新值之后，记录里还是旧协议镜像的 variant 都不能
+        #   提交，前提不成时后端的协议版本不变。
+        # - 其余情形（协议版本不变、第一次部署）容器引擎不可用只警告，cdk 之后的第 2 步按四步的失败语义以退出码 1 结束；cdk 是分钟级
+        #   动作，提前说一声。警告只陈述事实，不预告重新执行的结果。
+        if compose.is_pure_release(version):
+            if compared is not None and compared.mismatch(names.WORKER_PROTOCOL_FIELD) is not None:
+                problem = workers.base_image_precondition(
+                    engines=names.ENGINES, version=version, compared=compared, container=engine,
+                    out=lambda text: print(text, file=sys.stderr))
+                if problem is not None:
+                    print(f"{problem}\n{_base_image_precondition_unmet(compared)}", file=sys.stderr)
+                    return EXIT_PRECONDITION
+            else:
+                probe = engine.probe()
+                if probe:
+                    print(f"警告：{probe}\n     stack 照常部署；部署之后同步基础镜像要用容器引擎。", file=sys.stderr)
         blocked, project = self._resolve_device_farm_project_for_deploy(target)
         if blocked is not None:
             return blocked
@@ -652,7 +678,8 @@ class Provider:
         stack_exists = self._read_stack_exists(target)
         if stack_exists is None:
             return EXIT_PRECONDITION
-        blocked = self._check_data_versions(args, target, version=version, stack_exists=stack_exists, preview=True)
+        # 不核基础镜像同步的前提、不碰容器引擎：--diff 不同步基础镜像（ADR 0038「`gherkai deploy` 的 worker 镜像四步」第 2 步）
+        blocked, _ = self._check_data_versions(args, target, version=version, stack_exists=stack_exists, preview=True)
         if blocked is not None:
             return blocked
         blocked, project = self._stored_device_farm_project("diff", target)
@@ -797,8 +824,9 @@ class Provider:
         """解析 `--container-engine` / env → 引擎对象；本期未实装的名字 → 打诊断并返回 None（调用点以退出码 2 结束）。
 
         **只解析、不探活**：探活（`probe()`）归真要用它的那一步——push-worker 在开头的数据版本比对之后探（数据版本比不上的
-        人不该先被要求装 docker）；deploy 对纯发行版在 cdk 之前探一次、只警告（见 `deploy`），cdk 之后由
-        `workers.run_deploy_steps` 再探并决定退出码 1。
+        人不该先被要求装 docker）；deploy 对纯发行版在数据版本检查放行之后、cdk 之前探一次：已有后端的 worker 协议版本要变时不可用即
+        以退出码 2 结束（`workers.base_image_precondition`），其余情形只警告（见 `deploy`），cdk 之后由 `workers.run_deploy_steps`
+        再探并决定退出码 1。
         """
         from gherkai_deploy_aws.container import UnsupportedContainerEngine, resolve_container_engine
 
@@ -1064,9 +1092,13 @@ class Provider:
         return EXIT_PRECONDITION
 
     @staticmethod
-    def _check_data_versions(args, target, *, version: str, stack_exists: bool, preview: bool) -> int | None:
-        """deploy（`preview` 为假）与 --diff（为真）在 cdk 之前的数据版本检查（ADR 0037 决策 7「`deploy` 入口的检查」）。放行 →
-        None；结束 → 退出码 2。只读，不改动账户；说明写到标准错误（ADR 0041 决策三）。
+    def _check_data_versions(args, target, *, version: str, stack_exists: bool,
+                             preview: bool) -> tuple[int | None, "data_versions.DataVersionsComparison | None"]:
+        """deploy（`preview` 为假）与 --diff（为真）在 cdk 之前的数据版本检查（ADR 0037 决策 7「`deploy` 入口的检查」）。返回
+        (退出码, 比较结果)：退出码不为 None 即就此结束（退出码 2）；比较结果是这一次读数与本次三个常量的比较，stack 不在、没有读时为
+        None。deploy 据它判断已有后端的 worker 协议版本这次要不要变（后端没有记下或读不懂时三个号都算比不上，也是要变），决定 cdk 之前
+        要不要核基础镜像同步的前提，那里比镜像的协议版本标注也用它（`workers.base_image_precondition`）。只读，不改动账户；说明写到标准
+        错误（ADR 0041 决策三）。
 
         stack 不在即第一次部署，不检查、不输出。否则读一次数据版本参数（读取失败以退出码 2 结束，旗标不起作用），与本次的三个常量比
         （`version` 是入口处取得的本次发行版本，只进说明）：三个都相同不输出；有不同时另读版本戳，输出表头、三行与事实句，并在后端
@@ -1075,7 +1107,7 @@ class Provider:
         `--allow-data-version-change` 时以退出码 2 结束并给固定的结尾；--diff 不带结尾、不拦。旗标经 getattr 读，缺席按没给处理。
         """
         if not stack_exists:
-            return None
+            return None, None
         from gherkai_runtime import data_versions
 
         shown = None if version == names.UNKNOWN_RELEASE_VERSION else version
@@ -1086,9 +1118,9 @@ class Provider:
             compared = data_versions.compare_with_backend(prefix=target.prefix, region=region, ssm=ssm)
         except data_versions.DataVersionsReadError as exc:
             print(f"{exc}{untouched}", file=sys.stderr)
-            return EXIT_PRECONDITION
+            return EXIT_PRECONDITION, None
         if not compared.mismatches:
-            return None
+            return None, compared
         release = data_versions.read_backend_release(prefix=target.prefix, region=region, ssm=ssm)
         report = data_versions.deploy_report(compared, cli_version=shown, release=release)
         if compared.backend.values is None or compared.mismatch(names.BACKEND_INTERFACE_FIELD) is not None:
@@ -1098,10 +1130,10 @@ class Provider:
                 live = _count_live_runs(target)
             except LiveRunsCountFailed as exc:
                 print(f"{report}\n{exc}{untouched}", file=sys.stderr)
-                return EXIT_PRECONDITION
+                return EXIT_PRECONDITION, compared
         held = not preview and live.count != 0 and not getattr(args, "allow_data_version_change", False)
         print("\n".join([report, live.sentence, *([DATA_VERSION_HOLD] if held else [])]), file=sys.stderr)
-        return EXIT_PRECONDITION if held else None
+        return EXIT_PRECONDITION if held else None, compared
 
     # ---- 内部：Device Farm 项目（ADR 0051 决策 10「项目」与无权限降级；ADR 0037 决策 6 的 context 闭集）----
     def _resolve_device_farm_project_for_deploy(self, target) -> tuple[int | None, str | None]:

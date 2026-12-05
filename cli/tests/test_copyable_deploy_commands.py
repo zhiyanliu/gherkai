@@ -195,8 +195,8 @@ def test_delete_worker_placeholder_gives_a_list_workers_command_on_the_same_back
 
 # ---- 只点名部署命令的各句：补全占位与省略号之后同样落在这一套后端 ----
 
-class _NoContainerYet:
-    """容器引擎替身：探活报不可用。"""
+class _ProbeOnlyEngine:
+    """容器引擎替身：只有探活，探活报 `probe`（给 None 即可用）。"""
 
     def __init__(self, *, probe):
         self._probe = probe
@@ -230,7 +230,7 @@ def _deploy_side_sentences(target) -> list[str]:
         aws.ssm.put_parameter(Name=names.ssm_path(target.prefix, names.DATA_VERSIONS_KEY),
                               Value=json.dumps(dv.local_data_versions()), Type="String")
         lines: list[str] = []
-        assert workers.run_deploy_steps(target=target, version="1.5.0", container=_NoContainerYet(probe="docker 不可用"),
+        assert workers.run_deploy_steps(target=target, version="1.5.0", container=_ProbeOnlyEngine(probe="docker 不可用"),
                                         aws=aws, out=lines.append) == workers.EXIT_FAILED
         assert workers.list_workers(target=target, cli_version="1.5.0", aws=aws, out=lines.append) == workers.EXIT_OK
         sentences += lines
@@ -290,9 +290,9 @@ class _VpcRecord:
         return {"Parameter": {"Name": Name, "Value": self._value}}
 
 
-def _deploy_front(monkeypatch, *, probe=None, cdk_rc=0, stack_exists=False, recorded_vpc=None, stored_project=None,
+def _deploy_front(monkeypatch, *, cdk_rc=0, stack_exists=False, recorded_vpc=None, stored_project=None,
                   project_error=None) -> None:
-    """Provider.deploy 碰到的外部边界换成替身：Node 与 cdk 前置通过，容器引擎探活报 `probe`，cdk 以 `cdk_rc` 结束，cdk 之后的镜像
+    """Provider.deploy 碰到的外部边界换成替身：Node 与 cdk 前置通过，容器引擎探活报可用，cdk 以 `cdk_rc` 结束，cdk 之后的镜像
     四步成功；后端读到的 stack 与 VPC 取值记录、Device Farm 项目记录与找回或建立的结果由各参数给出。"""
     from gherkai_deploy_aws import cli as provider_cli
     from gherkai_runtime import devicefarm
@@ -307,7 +307,7 @@ def _deploy_front(monkeypatch, *, probe=None, cdk_rc=0, stack_exists=False, reco
 
     monkeypatch.setattr(provider_cli, "check_node", lambda: None)
     monkeypatch.setattr(provider_cli, "check_cdk", lambda: None)
-    monkeypatch.setattr(Provider, "_container_engine", staticmethod(lambda args: _NoContainerYet(probe=probe)))
+    monkeypatch.setattr(Provider, "_container_engine", staticmethod(lambda args: _ProbeOnlyEngine(probe=None)))
     monkeypatch.setattr(Provider, "_invoke_cdk", lambda self, verb, args, **kw: cdk_rc)
     monkeypatch.setattr(Provider, "_worker_image_steps", staticmethod(lambda target, version, engine: workers.EXIT_OK))
     monkeypatch.setattr(provider_cli, "_make_cfn_client", lambda **kw: _Stacks(stack_exists))
@@ -325,7 +325,6 @@ def _denied(**kw):
 
 # （替身的设定，deploy 的退出码，句中紧接在命令之前的几个字，照抄的命令执行的动作）
 _FRONT = [
-    pytest.param(dict(probe="docker 未安装或 daemon 未起"), 0, "装好容器引擎后重新运行", "deploy", id="engine_probe_warning"),
     pytest.param(dict(cdk_rc=1), 1, "先运行", "bootstrap", id="bootstrap_hint"),
     pytest.param(dict(stack_exists=True), 2, "先", "diff", id="vpc_unrecorded"),
     pytest.param(dict(stack_exists=True, recorded_vpc="new"), 2, "先", "diff", id="vpc_mismatch"),
@@ -340,12 +339,13 @@ _FRONT = [
 @pytest.mark.parametrize("backend, rc, lead, action", _FRONT)
 def test_deploy_front_sentences_name_deploy_commands_on_the_same_backend(monkeypatch, capsys, locator, env, backend, rc, lead,
                                                                          action):
-    """deploy 在 cdk 之前与 cdk 失败时给出的几句：容器引擎探活的警告、需要先 bootstrap 的提示、stack 已存在而 VPC 取值没有记录或与
-    记录不一致时的 `--diff`、Device Farm 其它错误与两种无权限警告里请部署方重新运行的命令。命令补全之后解析为说明所指的那个动作
-    （请部署方重新运行的是真部署，不是只读或准备动作），落在这次部署的那一套后端；退出码是这种情形自己的。"""
+    """deploy 在 cdk 之前与 cdk 失败时给出的几句：需要先 bootstrap 的提示、stack 已存在而 VPC 取值没有记录或与记录不一致时的
+    `--diff`、Device Farm 其它错误与两种无权限警告里请部署方重新运行的命令。命令补全之后解析为说明所指的那个动作（请部署方重新运行
+    的是真部署，不是只读或准备动作），落在这次部署的那一套后端；退出码是这种情形自己的。容器引擎不可用时的警告与 cdk 之前基础镜像
+    前提不成时的说明不给命令。"""
     _deploy_front(monkeypatch, **backend)
     args, target = _producing(monkeypatch, f"gherkai deploy --vpc default {locator}", env)
-    args.version = "1.5.0"  # 纯发行版本：探活只对它做
+    args.version = "1.5.0"
     assert Provider().deploy(args) == rc
     [command] = re.findall(rf"{lead} `(gherkai deploy[^`]*)`", capsys.readouterr().err)
     ns = _parse(_fill(command))

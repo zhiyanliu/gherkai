@@ -371,6 +371,19 @@ def test_push_protocol_sentence():
                                  cli_version="1.6.0", release=RELEASE)
 
 
+@pytest.mark.parametrize("backend, side", [
+    (3, "，这个后端记下的也是 3"),
+    (2, "，这个后端记下的是 2"),
+    (None, ""),
+], ids=["backend-same-as-cli", "backend-differs", "backend-without-a-value"])
+def test_push_image_protocol_sentence(backend, side):
+    """镜像的协议版本标注与命令行工具的不同（「说明的要点」表「推送：协议版本不同」一行的后一句）：后端与命令行工具相同时写「也是」，
+    不同时（deploy 在 cdk 之前核基础镜像）照写后端的值，后端没有记下或读不懂数据版本、没有值时不写后端一侧。"""
+    assert dv.push_image_mismatch_message(image="acme:img", image_version=4, cli_version="1.6.0", local=3,
+                                          backend=backend) == (
+        f"镜像 acme:img 的 worker 协议版本是 4，本机 gherkai 1.6.0 是 3{side}。没有推送这个镜像。{DATA_VERSIONS_MUST_MATCH}")
+
+
 @pytest.mark.parametrize("message", [
     dv.interface_problem_message(_interface_differs(), cli_version="1.6.0", release=RELEASE),
     dv.submit_mismatch_message(dv.DataVersionMismatch(names.WORKER_PROTOCOL_FIELD, 3, 2), cli_version="1.6.0",

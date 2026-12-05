@@ -288,14 +288,16 @@ def push_mismatch_message(mismatch: DataVersionMismatch, *, cli_version: str | N
 
 
 def push_image_mismatch_message(*, image: str, image_version: int, cli_version: str | None, local: int,
-                                backend: int) -> str:
-    """推送（含部署的基础镜像同步）时，打好 tag 的目标引用上的协议版本标注与命令行工具的不同时的一句（「说明的要点」表「推送：协议
-    版本不同」一行的后一句）：写镜像、命令行工具与后端三方的值，末尾加固定话。`image` 是使用者给的本地引用（部署同步时是拉下来的
-    基础镜像），`local` 是命令行工具自己的值，`backend` 是这条命令开头那一次读到的后端的值；走到这里时开头已比过命令行工具与后端，
-    两者相同，后端一侧写「也是」。"""
-    also = "也" if backend == local else ""
-    return (f"镜像 {image} 的 worker 协议版本是 {image_version}，本机 {gherkai_release(cli_version, '是')} {local}，"
-            f"这个后端记下的{also}是 {backend}。没有推送这个镜像。{DATA_VERSIONS_MUST_MATCH}")
+                                backend: int | None) -> str:
+    """镜像的协议版本标注与命令行工具的不同时的一句（「说明的要点」表「推送：协议版本不同」一行的后一句）：推送与部署的基础镜像同步
+    读的是打好 tag 的目标引用，deploy 在 cdk 之前核基础镜像同步的前提时读的是拉下来的基础镜像。写镜像、命令行工具与后端三方的值，
+    末尾加固定话。`image` 是使用者给的本地引用（部署同步时是拉下来的
+    基础镜像），`local` 是命令行工具自己的值，`backend` 是这条命令开头那一次读到的后端的值；推送与 cdk 之后的同步走到这里时开头已比过
+    命令行工具与后端，两者相同，后端一侧写「也是」。deploy 在 cdk 之前核基础镜像时后端的值与本次的不同；后端没有记下或读不懂数据版本
+    时没有值（None），不写后端一侧，后端的情形由同一次输出里的数据版本表陈述。"""
+    side = "" if backend is None else f"，这个后端记下的{'也' if backend == local else ''}是 {backend}"
+    return (f"镜像 {image} 的 worker 协议版本是 {image_version}，本机 {gherkai_release(cli_version, '是')} {local}{side}。"
+            f"没有推送这个镜像。{DATA_VERSIONS_MUST_MATCH}")
 
 
 def variant_image_mismatch(resolution, *, backend: int, release: BackendRelease | None = None) -> str:
