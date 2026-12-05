@@ -516,9 +516,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0037-distribution-and-packaging.md": {
-    "mtime": 1796471290.4073193,
-    "seen": 1796472401.7259362,
-    "ast_hash": "ceb0a1c4c2a32d6f09b7fbab03e566bb",
+    "mtime": 1796473632.1988218,
+    "seen": 1796475876.467987,
+    "ast_hash": "bd3a83e79009ddd48abed962482330e8",
     "semantic_hash": ""
   },
   "docs/adr/0038-worker-image-delivery.md": {
