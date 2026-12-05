@@ -109,7 +109,7 @@ evidence 的抽取、落盘、上传任一环失败 → worker 日志一行、�
 
 ### 三、`StepResult` 补 `message`，进 `jobs/*.json`
 
-`StepResult.message: str | None`；`project.py` 从 `StepDone.message` 原样搬入；`serialize` **写读两端同批改**——`job_result_to_dict` 的 step dict 写 `message`，`job_result_from_dict` 重建 `StepResult` 时 `.get("message")`、缺键回 `None`（step 的 `message` 是登记了缺席含义的可省键，缺席即没有值；这条缺省的依据与边界见 [0031](./0031-job-lifecycle-states-and-severity.md) 决定六「判定结果读端对三个明细键的缺省」条，与 `shortcircuited` 同一读法）。读端是 `explain` 的唯一入口（两个 ResultStore 的 `load_job_result` 按点名的标识读回一份明细时都经它，[0030](./0030-realtime-persistence-seam.md) 决定三「点名」条），漏读端则 message 一落盘即丢。`run --json` 走同一份 serialize 自动带上。文本输出（`render.py`）与报告页（`report_store/local.py` 的 step 行，local / S3 共用）在 failed / error step 行下附原因，沿用 job 级 message 的展示方式。零协议改动（`StepDone.message` 早在 [0024](./0024-worker-core-protocol.md) 里）。
+`StepResult.message: str | None`；`project.py` 从 `StepDone.message` 原样搬入；`serialize` **写读两端同批改**——`job_result_to_dict` 的 step dict 写 `message`，`job_result_from_dict` 重建 `StepResult` 时 `.get("message")`、缺键回 `None`（step 的 `message` 是可省键，缺席即没有值；这条缺省的依据与边界见 [0031](./0031-job-lifecycle-states-and-severity.md) 决定六「判定结果读端对三个明细键的缺省」条，与 `shortcircuited` 同一读法）。读端是 `explain` 的唯一入口（两个 ResultStore 的 `load_job_result` 按点名的标识读回一份明细时都经它，[0030](./0030-realtime-persistence-seam.md) 决定三「点名」条），漏读端则 message 一落盘即丢。`run --json` 走同一份 serialize 自动带上。文本输出（`render.py`）与报告页（`report_store/local.py` 的 step 行，local / S3 共用）在 failed / error step 行下附原因，沿用 job 级 message 的展示方式。零协议改动（`StepDone.message` 早在 [0024](./0024-worker-core-protocol.md) 里）。
 
 护栏盲区两处，手工补：契约页 `run --json` 的 `steps[]` 表加 `message` 行（护栏按裸键名比对、`message` 已在 job 级出现过，step 级漏写不会变红）；round-trip 测试样例须带一个**非默认**的 step message（样例全 None 时 `to_dict(from_dict(to_dict(r))) == to_dict(r)` 照不出漏读端）。
 

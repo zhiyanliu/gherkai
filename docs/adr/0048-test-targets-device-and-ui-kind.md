@@ -62,7 +62,7 @@ job 墙钟预算的语义沿用 [0034](./0034-detached-batch-reconciler.md)：�
 
 - 引擎是否支持某目标，core 不内置任何引擎名到目标的对照，只看能力自述。Nova Act 的 worker 不声明设备目标（能力自述的 `targets` 只列 `desktop/web`，[0049](./0049-worker-capabilities-targets-keys.md)），因而「标了 `@device` 却没标 `@engine`」会落到缺省引擎 novaact 并被拒绝。这是 1.5 最常见的写法错误，消息必须直接给出两种改法，示意：
 
-  > 场景 `features/checkout.feature:3` 所在的 scope 要求在 Android 网页上执行，但它使用的引擎 novaact 不支持这个目标（它支持：桌面网页）。请在这个 scope 的任一场景上加 `@engine:<支持该目标的引擎>`，或用 `--default-engine` 更改默认引擎；各引擎支持的目标见 gherkai doctor。
+  > 场景 `features/checkout.feature:3` 所在的 scope 要求在 Android 网页上执行，但它使用的引擎 novaact 不支持这个目标（它支持：桌面网页）。请在这个 scope 的任一场景上加 `@engine:<支持该目标的引擎>`，或用 `--default-engine` 更改默认引擎；各引擎支持的目标见 gherkai doctor --backend local。
 
 - 本机后端上，该拒绝在 plan 与执行前预检两处出现，归类为 FeatureContractError：是用例声明的目标与所选引擎矛盾，改法在用例或命令行上，不在环境上。plan 按 [0036](./0036-deterministic-capability-discovery.md) 决策 4 的规则查询能力自述，只在自述取不到（定位不到 worker、worker 起不来一类，哪几种算取不到见 0036「5.」末段）时降级：该引擎的 job 只给警告、不核对目标，最终由执行前预检拒绝。worker 取得到而自述与命令行工具不兼容（协议版本不同，或自述不合约定，含读不出它的协议版本）时不降级，plan 以退出码 2 结束、不发匹配查询：那不是环境没装，降级成只给警告会把不兼容藏起来。
 - cloud 后端上，提交时按所选 variant 在对应关系记录里记下的能力做同一个判断（[0038](./0038-worker-image-delivery.md)「运行时与 preflight」节），目标不受支持即在写任何记录之前以退出码 2 结束。说明点名哪个引擎的哪个 variant 不支持这个目标、它支持哪些，改法是换用支持它的引擎或 variant（换引擎的两种写法同上，换 variant 用 `--worker-variant`）。能力不满足不是数据版本不合：照产品文案的通例给出怎么办，不适用 [0037](./0037-distribution-and-packaging.md) 决策 7 总则 4「比不上时只陈述事实」，不提发行版本，也不加那句固定话；会话预热不受支持时的说明用同一种写法（[0051](./0051-device-session-lifecycle-and-app-distribution.md) 决策 13「能力与拒绝点」）。worker 自检是最后一道，目标不受支持记 `precheck_failed`、零会话费用退出（[0049](./0049-worker-capabilities-targets-keys.md) 决策 7、[0051](./0051-device-session-lifecycle-and-app-distribution.md)），消息形态归 [0049](./0049-worker-capabilities-targets-keys.md) 决策 7：改用支持该目标的引擎。
