@@ -2,10 +2,11 @@ name: release
 
 # 推 tag `vX.Y.Z` 即触发发布全链（ADR 0037 决策 8）：一个 git tag 派生五个 wheel 的版本、npm 包版本、
 # 基础镜像 tag、GitHub Release——版本真源（ADR 0037 决策 2b/7）。
-# 顺序与失败语义按 ADR 0037 决策 8：gate（tag 形态 + 版本号递增、已发行的数据版本文件没有改动 + CHANGELOG.md 有本版节、
-# README 的 skill 安装命令钉本版 tag + 产物校验，断言清单见 .github/scripts/check_dist_metadata.py）与产物定稿（wheel + npm tarball）
+# 顺序与失败语义按 ADR 0037 决策 8：gate（tag 形态 + 版本号递增 + CHANGELOG.md 有本版节、README 的 skill 安装命令钉本版 tag
+# + 产物校验，断言清单见 .github/scripts/check_dist_metadata.py）与产物定稿（wheel + npm tarball）
 # → 镜像 gate（用这份产物按 local 态构建两个基础镜像，不推送）→ ① PyPI（attest → publish）→ ② npm（发布定稿的 tarball）
 # → ③ GHCR 基础镜像（index 态，依赖 ①② 索引可见）→ ④ GitHub Release。
+# 镜像 gate 与 ③ 调同一个镜像构建 action（.github/actions/build-worker-image），ci.yml 的镜像 gate 也调它。
 # 一次性人工前置（PyPI trusted publisher / npm trusted publisher / GHCR 包可见性）见 .github/workflows/README.md。
 on:
   push:
@@ -70,12 +71,11 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: gate：版本号大于已有的正式发行 tag、已发行的数据版本文件没有改动
-        # 两步（ADR 0037 决策 7「加号的纪律」护栏的「簿记」一项）：本 tag 的版本号大于仓库里其它每一个 vX.Y.Z tag；
-        # 版本号排在本 tag 之前的最近一个 vX.Y.Z tag 里 core/tests/data_versions/ 下的文件，本 tag 所在的提交里都在、逐字节相同。
-        # 放在构建之前：已发行的基线是同一个数据版本之下后续改动的判据，改了它就不该发出任何产物。
+      - name: gate：版本号大于已有的正式发行 tag
+        # 本 tag 的版本号大于仓库里其它每一个 vX.Y.Z tag（ADR 0037 决策 8「tag 触发全链」）：产品只有一条发行线、按版本号递增发行，
+        # 给较旧的发行线补发在这一步被拒。放在构建之前：不能发行的 tag 不该发出任何产物。
         # 依赖上面 checkout 的 fetch-depth: 0 取回全部 tag；浅克隆时脚本拒绝检查（见脚本头）。
-        run: uv run --no-project python .github/scripts/check_released_data_versions.py --tag "${GITHUB_REF_NAME}"
+        run: uv run --no-project python .github/scripts/check_release_version.py --tag "${GITHUB_REF_NAME}"
 
       - name: gate：CHANGELOG.md 有本版节、README 的 skill 安装命令钉本版 tag
         # 每版说明「不写发不出」（ADR 0045 决策五）：Release 正文为该节正文 + 固定装法块（.github/release_body_footer.md）。
@@ -170,10 +170,9 @@ jobs:
   image-gate:
     # 发布前镜像 gate（ADR 0037 决策 8「发布前镜像 gate」条）：PyPI 与 npm 的同一版本号都不能重发，而 ③ 排在两者之后；
     # Dockerfile、冒烟或包内容的回归若到 ③ 才暴露，重新运行 ③ 修不好、只能另发新版本。故在 ①② 之前，用 build job
-    # 定稿的 wheel 与 tarball 按 local 态构建两个基础镜像（不推送），任一引擎失败则 ①② 都不运行。
-    # 覆盖不到 index 态安装分支、索引可见性与 GHCR 推送，这几类失败仍在 ③ 暴露（边界见同一条 ADR）；③ 经 build-push-action
-    # 把两个镜像标注的取值交给 buildx 的那一环也只在 ③ 执行（gate 由 docker 直接从环境变量取值，不经过 build-push-action）。
-    # 构建逻辑在 .github/scripts/image_gate.sh，与 ci.yml 的 image-gate 共用。
+    # 定稿的 wheel 与 tarball 按 local 态构建两个基础镜像（不推送），读回镜像上的两个标注比对，任一引擎失败则 ①② 都不运行。
+    # 与 ③ 调同一个镜像构建 action，只差安装来源、推不推送与 tags，③ 要执行的构建路径在这里先执行一遍；ci.yml 的 image-gate
+    # 是同一道 gate。覆盖不到 index 态安装分支、索引可见性与 GHCR 推送，这几类失败仍在 ③ 暴露（边界见同一条 ADR）。
     name: image gate ${{ matrix.engine }}
     needs: build
     runs-on: ubuntu-latest
@@ -197,16 +196,16 @@ jobs:
           name: ${{ matrix.artifact }}
           path: ${{ runner.temp }}/gate-input
 
-      # image_gate.sh 用 uv 执行 worker_labels.py，算出两个镜像标注的取值（协议版本取自 core 的常量）。
-      - uses: astral-sh/setup-uv@v10.0.1
+      - name: local 态构建 + 冒烟 + 读回两个镜像标注（不推送）
+        uses: ./.github/actions/build-worker-image
         with:
-          version: ${{ env.UV_VERSION }}
-          python-version: ${{ env.PYTHON_VERSION }}
-
-      - name: local 态构建 + 冒烟（不推送）
-        run: bash .github/scripts/image_gate.sh "${ENGINE}" "${RUNNER_TEMP}/gate-input"
-        env:
-          ENGINE: ${{ matrix.engine }}
+          engine: ${{ matrix.engine }}
+          source: local
+          artifact-dir: ${{ runner.temp }}/gate-input
+          push: false
+          tags: gherkai-worker-${{ matrix.engine }}:gate
+          oci-version: ${{ needs.build.outputs.version }}
+          oci-revision: ${{ github.sha }}
 
   pypi:
     # ① PyPI：attest（生成 PEP 740 attestation）→ uv publish（trusted publishing，OIDC 免密）。
@@ -317,6 +316,8 @@ jobs:
     # 依赖 ①② 已发行**且索引可见**：推往 GHCR 的构建用 Dockerfile 的 index 态，按版本装已发行的 worker 包
     # （ADR 0037 决策 5「两态」），索引传播窗口内 build 会随机失败，故先等（下面 wait_for_index.sh 里写了完整理由）。
     # Dockerfile 结构、冒烟与包内容的回归已由 image-gate 挡在 ①② 之前；本 job 单独重新运行修的是索引传播与推送这类失败。
+    # 构建与推送经镜像构建 action（index 态、推送）；留在本 job 里的是只属 ③ 的几步：等索引可见、算镜像 tag、登录、
+    # 版本镜像已存在则跳过、记 digest。
     name: base image ${{ matrix.engine }}
     needs: [build, pypi, npm]
     runs-on: ubuntu-latest
@@ -328,11 +329,9 @@ jobs:
       matrix:
         include:
           - engine: novaact
-            context: engines/novaact
             index: pypi
             package: gherkai-worker-novaact
           - engine: midscene
-            context: engines/midscene
             index: npm
             package: "@gherkai/worker-midscene"
     steps:
@@ -375,8 +374,6 @@ jobs:
           ENGINE: ${{ matrix.engine }}
           VERSION: ${{ needs.build.outputs.version }}
 
-      - uses: docker/setup-buildx-action@v4.3.0
-
       - uses: docker/login-action@v4.6.0
         with:
           registry: ghcr.io
@@ -389,6 +386,8 @@ jobs:
         # 传递依赖），重建出来的 digest 几乎必然不同，「Re-run all jobs」或重新运行已成功的镜像 job 就会覆盖已发行的
         # 版本镜像。做法与 pypi（--check-url）、npm（npm view）两个 job 一致：已存在就跳过。只有确认不存在才往下构建，
         # 网络或鉴权错误一律失败，避免查询失败时误入构建、照样覆盖。镜像缺失时照常构建，半发布态的修复语义不变。
+        # 这一步排在镜像构建 action 之前（那时还没有执行 setup-buildx），查询用 runner 上自带的 buildx；已存在时 digest 取自查询结果，
+        # 写进 step summary，构建时 digest 取自 action 的输出（下面「记 digest」）。
         run: |
           set -euo pipefail
           if out="$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" 2>&1)"; then
@@ -406,81 +405,35 @@ jobs:
           IMAGE: ${{ steps.meta.outputs.image }}
           VERSION: ${{ needs.build.outputs.version }}
 
-      # 两个镜像标注的取值（ADR 0037 决策 5「两个镜像标注」条）：final stage 要它们作构建参数，能力标注的取值要在装好 worker 的
-      # 镜像里执行能力自述才有。所以先只构建安装阶段（worker-index）并载入本机，由 worker_labels.py 在里面读自述、算出两个构建参数
-      # （协议版本取自 core 的常量），再由下面推送的那次构建带上它们；两次构建在同一个 builder 上，第二次复用这一次的层缓存，
-      # 装进去的是同一份 worker。与 image_gate.sh 是同一种两遍构建，只是这里装的是索引上已发行的包。
-      - name: 构建安装阶段（读能力自述用，不推送）
-        uses: docker/build-push-action@v7.3.0
+      - name: index 态构建并推送
+        id: build
         if: steps.exists.outputs.skip != 'true'
+        uses: ./.github/actions/build-worker-image
         with:
-          context: ${{ matrix.context }}
-          file: ${{ matrix.context }}/Dockerfile
-          platforms: linux/amd64
-          target: worker-index
-          load: true
-          push: false
-          tags: gherkai-worker-${{ matrix.engine }}:install
-          build-args: |
-            WORKER_SOURCE=index
-            WORKER_VERSION=${{ needs.build.outputs.version }}
-          provenance: false
-          sbom: false
-
-      - uses: astral-sh/setup-uv@v10.0.1
-        if: steps.exists.outputs.skip != 'true'
-        with:
-          version: ${{ env.UV_VERSION }}
-          python-version: ${{ env.PYTHON_VERSION }}
-
-      - name: 两个镜像标注的取值
-        if: steps.exists.outputs.skip != 'true'
-        # 两行「名字=取值」追加进 GITHUB_ENV，下一步的 build-args 只给名字，取值留在环境变量里：能力标注的取值是 JSON，含逗号
-        # 与引号，不内联进 build-push-action 要逐条解析的 build-args。image_gate.sh 用同一种传法，但那里由 docker 直接从环境变量
-        # 取值；build-push-action 把只给名字的条目交给 buildx、buildx 从步骤环境取值这一环，gate 不经过，只在这里执行。
-        run: uv run --no-project python .github/scripts/worker_labels.py "${ENGINE}" "gherkai-worker-${ENGINE}:install" >> "$GITHUB_ENV"
-        env:
-          ENGINE: ${{ matrix.engine }}
-
-      - uses: docker/build-push-action@v7.3.0
-        id: push
-        if: steps.exists.outputs.skip != 'true'
-        with:
-          context: ${{ matrix.context }}
-          file: ${{ matrix.context }}/Dockerfile
-          platforms: linux/amd64
+          engine: ${{ matrix.engine }}
+          # 两态 Dockerfile 的 index 态（ADR 0037 决策 5，推往 GHCR 的构建用此态）：按 tag 版本从 PyPI/npm 装已发行的 worker 包——
+          # 这就是上面「等索引可见」一步存在的原因（本 job 真消费索引）。
+          source: index
+          worker-version: ${{ needs.build.outputs.version }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
-          # 两态 Dockerfile 的 index 态（ADR 0037 决策 5，推往 GHCR 的构建用此态）：按 tag 版本从 PyPI/npm 装已发行的 worker 包——
-          # 这就是上面「等索引可见」一步存在的原因（本 job 真消费索引）。末两项是两个镜像标注的取值，只给名字（见上一步）。
-          build-args: |
-            WORKER_SOURCE=index
-            WORKER_VERSION=${{ needs.build.outputs.version }}
-            WORKER_PROTOCOL_VERSION
-            WORKER_CAPABILITIES
-          # 关掉 provenance/sbom attestation：开着会把推上去的东西变成带 unknown/unknown 附属 manifest
-          # 的 image index，而基础镜像下游要被 `gherkai deploy` 拉下来、重推进使用方 ECR，推送之前对目标引用做本机
-          # inspect，核架构必须是 linux/amd64 并读出两个镜像标注，digest 取自推送输出（ADR 0038「`push-worker` 流程」）——
-          # 那条同步路径已验的是单 manifest 单架构的形态，带构建证明的索引重推后的 digest 一致性没有核过，
-          # 所以这份发布物保持单 manifest（ADR 0037 决策 8）。
-          provenance: false
-          sbom: false
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.version=${{ needs.build.outputs.version }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.licenses=MIT
+          oci-version: ${{ needs.build.outputs.version }}
+          oci-revision: ${{ github.sha }}
 
       - name: 记 digest
         if: steps.exists.outputs.skip != 'true'
         run: |
-          {
-            echo "- \`${IMAGE}:${VERSION}\` → \`${DIGEST}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          # digest 取自镜像构建 action 的输出：它是推出去的那一份，核对推上去的镜像按它查（ADR 0037 实测项 10）。
+          if [ -z "${DIGEST}" ]; then
+            echo "::error::镜像构建 action 没有交回 ${IMAGE}:${VERSION} 的 digest，记不下推出的是哪一份。查看上一步「index 态构建并推送」的日志，再单独重新运行这个 job：镜像已推送时，重新运行在「版本镜像已存在则跳过」一步跳过构建、从查询结果记下 digest；没有推送时重新构建并推送"
+            exit 1
+          fi
+          echo "- \`${IMAGE}:${VERSION}\` → \`${DIGEST}\`" >> "$GITHUB_STEP_SUMMARY"
         env:
           IMAGE: ${{ steps.meta.outputs.image }}
           VERSION: ${{ needs.build.outputs.version }}
-          DIGEST: ${{ steps.push.outputs.digest }}
+          DIGEST: ${{ steps.build.outputs.digest }}
 
   release:
     # ④ GitHub Release：正文为 CHANGELOG.md 本版节 + 固定装法 / 升级块，块里的文档链接锁定到 blob/vX.Y.Z/

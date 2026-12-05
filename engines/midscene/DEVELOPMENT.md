@@ -201,14 +201,14 @@ npx tsc --ignoreConfig --noEmit --module nodenext --moduleResolution nodenext --
 同一份 Dockerfile 有**两态**，由 `--build-arg WORKER_SOURCE=` 选择（ADR 0037 决策 5）：
 
 - `index`（默认；发布链推往 GHCR 的构建用此态）：以 `--build-arg WORKER_VERSION=X.Y.Z` 从 npm 安装已发行包（`npm install -g`）；本态不 COPY，build context 任意。
-- `local`（发行前本地验证镜像；CI 与发布链的镜像 gate 也用此态，见 [`.github/workflows/README.md`](../../.github/workflows/README.md)）：安装 build context 里 `npm pack` 产出的 tarball，用镜像 gate 的脚本构建（下面两条命令**从 repo 根执行**，要 docker 与 uv）：
+- `local`（发行前本地验证镜像；CI 与发布链的镜像 gate 也用此态，经镜像构建 action `.github/actions/build-worker-image` 构建，见 [`.github/workflows/README.md`](../../.github/workflows/README.md)）：安装 build context 里 `npm pack` 产出的 tarball，用本机构建的脚本 `image_gate.sh` 构建（它与 action 共用挑产物与读回标注的脚本；下面两条命令**从 repo 根执行**，要 docker 与 uv）：
 
 ```bash
 (cd engines/midscene && npm ci && npm run build && npm pack --pack-destination ../../dist)
 bash .github/scripts/image_gate.sh midscene dist   # 只把匹配的 tarball 拷进临时 context；镜像 tag 为 gherkai-worker-midscene:gate
 ```
 
-基础镜像带两个镜像标注（worker 协议版本与能力，[ADR 0038](../../docs/adr/0038-worker-image-delivery.md)「概念模型」节下「镜像标注」段），取值以构建参数传入，没给、与 worker 的能力自述不一致或能力自述不是标准 JSON（读出的值还须写得回标准 JSON 的 UTF-8 文本，与 novaact 的构建核对、`.github/scripts/worker_labels.py` 同一条规则，只有一处不同：数字按双精度读，超出双精度浮点数范围的整数在这里读成无穷、算不是，那两处对不超过解释器整数位数上限的整数照原值读出；命令行工具读能力自述照收不成对的代理项、这里不收）时 final stage 的冒烟让构建失败，所以不直接 `docker build` 整份 Dockerfile：脚本先只构建安装阶段、在里面执行能力自述算出两个取值，再构建整份文件（做法与 index 态的手动构建见 `.github/workflows/README.md`「两态基础镜像 Dockerfile 的本地态 build」节）。
+基础镜像带两个镜像标注（worker 协议版本与能力，[ADR 0038](../../docs/adr/0038-worker-image-delivery.md)「概念模型」节下「镜像标注」段），取值以构建参数传入，没给、与 worker 的能力自述不一致或能力自述不是标准 JSON（读出的值还须写得回标准 JSON 的 UTF-8 文本，与 novaact 的构建核对、`.github/scripts/worker_labels.py` 同一条规则，只有一处不同：数字按双精度读，超出双精度浮点数范围的整数在这里读成无穷、算不是，那两处对不超过解释器整数位数上限的整数照原值读出；命令行工具读能力自述照收不成对的代理项、这里不收）时 final stage 的冒烟让构建失败，所以不直接 `docker build` 整份 Dockerfile：脚本先只构建安装阶段、在里面执行能力自述算出两个取值，再构建整份文件，之后读回镜像上的两个标注与传入的取值比对（做法与 index 态的手动构建见 `.github/workflows/README.md`「两态基础镜像 Dockerfile 的本地态 build」节）。
 
 实际构建镜像时验证过的两条约束：
 

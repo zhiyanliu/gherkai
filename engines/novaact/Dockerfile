@@ -12,8 +12,9 @@
 #       wheel 时脚本拒绝构建，它要求恰有一个）：
 #     rm -rf dist/image && uv build --package gherkai-worker-novaact --out-dir dist/image
 #     bash .github/scripts/image_gate.sh novaact dist/image   # 只把匹配的 wheel 拷进临时 context；镜像 tag 为 gherkai-worker-novaact:gate
-# 两态都另要两个镜像标注的取值作构建参数（见 final stage），没给即构建失败：镜像 gate 的脚本与 release.yml 的 images job 先只构建
-# 安装阶段、在里面执行能力自述算出取值，再构建整份文件。
+# 两态都另要两个镜像标注的取值作构建参数（见 final stage），没给即构建失败。CI 与发布链经镜像构建 action
+# （.github/actions/build-worker-image），本机经 .github/scripts/image_gate.sh，两边都先只构建安装阶段、在里面执行能力自述算出取值，
+# 再构建整份文件。
 # **必须 `--platform linux/amd64`**：Fargate task-def 固定 X86_64（ARM64 是被拒方案，ADR 0038）；arm Mac 不加则 build 出
 # arm64、Fargate 启动期 exec format error 挂死（ADR 0033）。
 #
@@ -54,8 +55,8 @@ FROM worker-${WORKER_SOURCE} AS final
 # 协议版本取自 core 的常量，能力是能力自述里构建时就确定的键，由 .github/scripts/worker_labels.py 算出、以构建参数传入。
 ARG WORKER_PROTOCOL_VERSION
 ARG WORKER_CAPABILITIES
-# 两态共同的诚实校验 + 冒烟：worker 必须真装上、入口必须真能启动（`--capabilities` 自述不需要 AWS），两个标注的取值与自述一致：
-# 协议版本标注对自述的 schema_version，能力标注（须是带 engine 与 targets 的 JSON 对象）的每个键对自述里的同名键，JSON 取值逐个
+# 两态共同的诚实校验 + 冒烟：worker 必须真装上、入口必须真能启动（`--capabilities` 自述不需要 AWS），传入的两个构建参数与自述一致：
+# 协议版本参数对自述的 schema_version，能力参数（须是带 engine 与 targets 的 JSON 对象）的每个键对自述里的同名键，JSON 取值逐个
 # 相等（对象不计键的次序）；自述里别的键不比。漏 build-arg（选了 index 却没给版本 / 选了 local 却没给 wheel / 没给两个标注的
 # 取值，说明只点名没给的那几个）或取值与自述不一致都在此 fail-loud，不拖到推送或 Fargate 启动期。写成一行的 `python -c`：经典
 # builder 不认 RUN 的 heredoc；一行里写不了 try 语句，两处解析经 exec 定义的函数执行。能力标注参数不是 JSON 时取 None、落到「应是 JSON
@@ -65,6 +66,8 @@ ARG WORKER_CAPABILITIES
 # 不是，这几种输入两个引擎给同一句说明、构建失败。命令行工具读能力自述照收不成对的代理项（只供显示的内容的读法，ADR 0036「4.」「回答的
 # 读法」条），这里不收。超出双精度浮点数范围而不超过解释器整数位数上限的整数这里照原值读出，midscene 的构建核对按双精度读、算不是
 # （见那份 Dockerfile）。
+# 冒烟读的是构建参数，核不到镜像上实际写成的标注：不推送的构建（两处镜像 gate 与本机构建）在构建之后读回两个标注、与传入的逐字比对
+# （.github/scripts/check_image_labels.sh），正式推送的一支不读回。
 # 两条 ARG 排在这条 RUN 与 LABEL 之前：stage 里先引用、后声明的构建参数展开成空串。cli/tests/test_image_labels.py 离线执行这一步。
 RUN python -c "import json, os, subprocess, sys; \
 v = os.environ.get('WORKER_PROTOCOL_VERSION', ''); c = os.environ.get('WORKER_CAPABILITIES', ''); \

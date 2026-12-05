@@ -1,17 +1,22 @@
-"""基础镜像两个镜像标注的写入（ADR 0037 决策 5「两个镜像标注」条；键、取值与放哪些键见 ADR 0038「概念模型」节下「镜像标注」段）。
+"""基础镜像两个镜像标注的写入与镜像构建的路径（ADR 0037 决策 5「两个镜像标注」条、决策 8「发布前镜像 gate」；键、取值与放哪些键见
+ADR 0038「概念模型」节下「镜像标注」段）。
 
-四处一起决定发出去的基础镜像带什么标注：两个引擎 Dockerfile 的 final stage（ARG、核对冒烟与 LABEL）、`.github/scripts/worker_labels.py`
-（算出两个构建参数）、`.github/scripts/image_gate.sh`（CI 与发布链镜像 gate 的两遍构建）与 release.yml 的 images job（推往 GHCR 的那次
-构建）。真实构建要容器引擎，不在这里；这里离线核得了的是：
+几处一起决定发出去的基础镜像带什么标注：两个引擎 Dockerfile 的 final stage（ARG、核对冒烟与 LABEL）、`.github/scripts/worker_labels.py`
+（算出两个构建参数）、镜像构建 action `.github/actions/build-worker-image`（日常 CI 的镜像 gate、发布链的镜像 gate 与推往 GHCR 的构建
+三处都调它）、本机构建的 `.github/scripts/image_gate.sh`，以及两边共用的 `stage_artifact.sh`（挑产物放进 context）与
+`check_image_labels.sh`（读回两个标注比对）。真实构建要容器引擎，复合 action 的执行要 GitHub Actions，都不在这里；这里离线核得了的是：
 
 - Dockerfile 里两个标注的键名与 `gherkai_runtime.names` 的常量相同，取值绑在 worker_labels.py 输出的两个构建参数上，两条 ARG 排在
   核对冒烟与 LABEL 之前；
 - final stage 的核对冒烟：从 Dockerfile 取出那一条 RUN、交给 /bin/sh 执行（RUN 的 shell 形式由 shell 展开变量，Docker 不改写它），
   worker 换成打印给定自述的替身，另有一条用真实的 worker；覆盖没给参数、取值与自述不一致与一致三类；
 - worker_labels.py 取哪些键、协议版本取自哪里、自述不合时怎样失败；
-- image_gate.sh 的两遍构建、传参与构建之后读回两个标注，docker 与 uv 换成替身；
-- 两条工作流里算两个参数的 job 都先装 uv；release.yml 的 images job 两次构建的来源参数相同、带着两个参数推送、版本镜像已存在时
-  整段跳过：那一段排在不可逆的发布之后，回归到那时才暴露就只能另发新版本。
+- 两个共用脚本与 image_gate.sh 以真实子进程执行，docker 与 uv 换成替身，比对退出码、两个输出流与发给 docker 的整份调用；
+- 镜像构建 action 与调用它的 job 的结构（解析之后的 YAML 按整份步骤与整份 job 与写出的期望相比，只有另由执行用例核对、或不在本文件
+  之内的几步脚本换成占位）：三处调用只差安装来源、推不推送与 tags，两遍构建的来源参数相同、build-args 只给名字、执行
+  worker_labels.py 之前已装 uv、只在不推送时读回，gate 与 action 的各步不带 continue-on-error，PyPI 与 npm 依赖 gate；action 里的
+  shell 步骤取出来以子进程执行；action 与 image_gate.sh 构建那一步的安装阶段名、构建参数名与平台相同；images job 在版本镜像已存在时
+  跳过 action；各条工作流里没有别的步骤构建镜像。
 """
 from __future__ import annotations
 
@@ -28,12 +33,16 @@ from pathlib import Path
 import pytest
 import yaml
 
+from _exits import WorkerExit, process_exit, worker_env
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose, names
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / ".github/scripts/worker_labels.py"
 GATE = REPO / ".github/scripts/image_gate.sh"
+STAGE = REPO / ".github/scripts/stage_artifact.sh"
+READBACK = REPO / ".github/scripts/check_image_labels.sh"
+ACTION = REPO / ".github/actions/build-worker-image/action.yml"
 WORKFLOWS = REPO / ".github/workflows"
 MIDSCENE = REPO / "engines/midscene"
 NODE = shutil.which("node")
@@ -533,108 +542,582 @@ def test_cli_decodes_the_self_description_as_utf_8_before_parsing(tmp_path, enco
         1, b"", f"::error::镜像 img:install 里 novaact worker 的能力自述{said}\n")
 
 
-# ---- image_gate.sh 的两遍构建 ---------------------------------------------------------------------------------------
+# ---- 共用脚本与 image_gate.sh：真实子进程，docker 与 uv 换成替身 ----------------------------------------------------
 _ARTIFACT = {"novaact": ("gherkai_worker_novaact-1.2.3-py3-none-any.whl", "WORKER_WHEEL"),
              "midscene": ("gherkai-worker-midscene-1.2.3.tgz", "WORKER_TARBALL")}
+# _self_description(engine) 的能力标注取值，按 worker_labels.py 输出的紧凑 JSON 写出
+_CAPS_WRITTEN = {
+    "novaact": '{"engine":"novaact","targets":[{"device":"desktop","ui_kinds":["web"]}],"session_warmup":true}',
+    "midscene": ('{"engine":"midscene","targets":[{"device":"desktop","ui_kinds":["web"]},'
+                 '{"device":"android","ui_kinds":["web","app"],"max_session_s":8880}],"session_warmup":true}'),
+}
+_PV = str(WORKER_PROTOCOL_VERSION)  # core 的这个常量另有字面量断言（core/tests/test_wire.py）
+_PROTOCOL_KEY = "gherkai.worker-protocol-version"
+_CAPS_KEY = "gherkai.worker-capabilities"
+_COMMAND = {"novaact": ["python", "-m", "gherkai_worker_novaact"], "midscene": ["gherkai-worker-midscene"]}
+_NO_LABEL_ENV = {"WORKER_PROTOCOL_VERSION": None, "WORKER_CAPABILITIES": None}
 
 
-def _labels_written(self_description: dict, engine: str) -> dict[str, str]:
+def _given(engine: str) -> dict[str, str]:
+    """传入第二遍构建的两个构建参数（也是读回比对时的期望）。"""
+    return {"WORKER_PROTOCOL_VERSION": _PV, "WORKER_CAPABILITIES": _CAPS_WRITTEN[engine]}
+
+
+def _labels_written(engine: str) -> dict[str, str]:
     """LABEL 照传入的构建参数写下时，镜像上两个标注的取值。"""
-    pv, caps = (value for _, value in _labels_mod().build_args(self_description, engine))
-    return {names.IMAGE_LABEL_WORKER_PROTOCOL_VERSION: pv, names.IMAGE_LABEL_WORKER_CAPABILITIES: caps}
+    return {_PROTOCOL_KEY: _PV, _CAPS_KEY: _CAPS_WRITTEN[engine]}
 
 
-def _run_gate(tmp_path: Path, engine: str, self_description: dict, *, labels_on_image: dict[str, str] | None = None,
-              arch: str = "amd64") -> tuple[subprocess.CompletedProcess, list[dict]]:
-    """labels_on_image 是构建出的镜像上读得到的两个标注，缺省为照传入的构建参数写下的取值。"""
+def _label_cases(engine: str) -> dict[str, tuple[dict[str, str], str, str, str, str]]:
+    """镜像上的标注与传入的不同：（镜像上读得到的标注，第一处不同的键，那个构建参数名，镜像上的取值，传入的取值）。"""
+    caps = _CAPS_WRITTEN[engine]
+    return {
+        # LABEL 排到 ARG 之前：两个标注都展开成空串。
+        "both_empty": ({_PROTOCOL_KEY: "", _CAPS_KEY: ""}, _PROTOCOL_KEY, "WORKER_PROTOCOL_VERSION", "", _PV),
+        # 含引号的 JSON 取值在 LABEL 里被改写（引号被去掉）。
+        "capabilities_rewritten": ({_PROTOCOL_KEY: _PV, _CAPS_KEY: caps.replace('"', "")}, _CAPS_KEY, "WORKER_CAPABILITIES",
+                                   caps.replace('"', ""), caps),
+        "protocol_absent": ({_CAPS_KEY: caps}, _PROTOCOL_KEY, "WORKER_PROTOCOL_VERSION", "", _PV),
+    }
+
+
+def _mismatch_line(image: str, key: str, arg: str, actual: str, given: str) -> str:
+    return f"::error::镜像 {image} 上标注 {key} 的取值与构建参数 {arg} 不同：镜像上是「{actual}」，构建参数是「{given}」\n"
+
+
+def _inspects(image: str, *, view: tuple[str, ...] = (), upto: str = _CAPS_KEY) -> list[list[str]]:
+    """读回两个标注时发给 docker 的调用：先读顶层视图的平台，再按次序读两个标注，读到第一处不同（upto）为止。"""
+    reads = [["image", "inspect", "--format", "{{.Architecture}}", image]]
+    for key in (_PROTOCOL_KEY, _CAPS_KEY):
+        reads.append(["image", "inspect", *view, "--format", '{{index .Config.Labels "%s"}}' % key, image])
+        if key == upto:
+            break
+    return reads
+
+
+def _fake_docker_seeing_contexts(tmp_path: Path) -> tuple[dict[str, str], Path, Path]:
+    """_fake_docker 外再包一层：每次 `docker build` 先另记一行这次的 build context（最后一个参数）与其中每个文件的内容，再交给
+    _fake_docker 的替身。照得出两遍构建时临时 context 还在、里面只有挑出的那一个产物。"""
     env, log = _fake_docker(tmp_path)
-    env["FAKE_SELF_DESCRIPTION"] = json.dumps(self_description)
-    env["FAKE_LABELS"] = json.dumps(_labels_written(self_description, engine) if labels_on_image is None else labels_on_image)
-    env["FAKE_ARCH"] = arch
+    bindir = tmp_path / "bin"
+    inner = bindir / "docker-calls"
+    (bindir / "docker").rename(inner)
+    contexts = tmp_path / "contexts.log"
+    _write_exec(bindir / "docker", f"""#!{sys.executable}
+import json, os, sys
+if sys.argv[1] == "build":
+    ctx = sys.argv[-1]
+    files = {{n: open(os.path.join(ctx, n), encoding="utf-8").read() for n in sorted(os.listdir(ctx))}}
+    with open({str(contexts)!r}, "a", encoding="utf-8") as f:
+        f.write(json.dumps({{"context": ctx, "files": files}}) + "\\n")
+os.execv({str(inner)!r}, [{str(inner)!r}, *sys.argv[1:]])
+""")
+    return env, log, contexts
+
+
+def _dist(tmp_path: Path, names: list[str]) -> Path:
+    """产物目录：给定的产物（内容都是 artifact）加一个无关的文件。"""
     src = tmp_path / "dist"
     src.mkdir()
-    (src / _ARTIFACT[engine][0]).write_bytes(b"artifact")
-    (src / "unrelated-0.0.0.tar.gz").write_bytes(b"other")
-    r = subprocess.run(["bash", str(GATE), engine, str(src)], env=env, capture_output=True, text=True,
-                       stdin=subprocess.DEVNULL, timeout=60)
-    return r, _calls(log)
+    for name in names:
+        (src / name).write_text("artifact", encoding="utf-8")
+    (src / "unrelated-0.0.0.tar.gz").write_text("other", encoding="utf-8")
+    return src
+
+
+def _tree(directory: Path) -> dict[str, str]:
+    return {p.name: p.read_text(encoding="utf-8") for p in sorted(directory.iterdir())}
 
 
 def _build_arg_values(argv: list[str]) -> list[str]:
     return [argv[i + 1] for i, a in enumerate(argv) if a == "--build-arg"]
 
 
+# ---- stage_artifact.sh -----------------------------------------------------------------------------------------
+@pytest.mark.parametrize("engine", ["novaact", "midscene"])
+def test_stage_artifact_puts_the_one_artifact_into_the_context_under_its_name(tmp_path, engine):
+    """只把这个引擎的那一个产物以原文件名拷进 context（产物目录里另一个引擎的产物与无关的文件都不拷），输出 local 态的两个构建参数。"""
+    name, arg = _ARTIFACT[engine]
+    other = _ARTIFACT["midscene" if engine == "novaact" else "novaact"][0]
+    src = _dist(tmp_path, [name, other])
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    got = process_exit(["bash", str(STAGE), engine, str(src), str(ctx)], env=worker_env(), timeout=60)
+    assert got == WorkerExit(0, f"WORKER_SOURCE=local\n{arg}={name}\n", "")
+    assert _tree(ctx) == {name: "artifact"}
+    assert _tree(src) == {name: "artifact", other: "artifact", "unrelated-0.0.0.tar.gz": "other"}, "产物目录不动"
+
+
+@pytest.mark.parametrize("found", [[], ["gherkai_worker_novaact-1.2.3-py3-none-any.whl",
+                                        "gherkai_worker_novaact-1.2.4-py3-none-any.whl"]], ids=["none", "two"])
+def test_stage_artifact_refuses_unless_there_is_exactly_one_artifact(tmp_path, found):
+    """零个说明上游没产出，多个则判断不了哪一个是将要发布的那一份：以 1 退出，context 里不放任何东西。"""
+    src = _dist(tmp_path, found)
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    listed = " ".join(f"{src}/{n}" for n in found) or "（无）"
+    assert process_exit(["bash", str(STAGE), "novaact", str(src), str(ctx)], env=worker_env(), timeout=60) == WorkerExit(
+        1, "", f"::error::{src} 里应恰有一个 gherkai_worker_novaact-*.whl，实际 {len(found)} 个：{listed}\n")
+    assert _tree(ctx) == {}
+
+
+@pytest.mark.parametrize("case", ["engine", "no_source_dir", "no_context_dir", "context_not_empty"])
+def test_stage_artifact_refuses_bad_arguments(tmp_path, case):
+    name = _ARTIFACT["novaact"][0]
+    src = _dist(tmp_path, [name])
+    ctx = tmp_path / "ctx"
+    engine = "nova" if case == "engine" else "novaact"
+    if case == "no_source_dir":
+        src = tmp_path / "missing-dist"
+    if case != "no_context_dir":
+        ctx.mkdir()
+    if case == "context_not_empty":
+        (ctx / "leftover.txt").write_text("x", encoding="utf-8")
+    bad_context = (f"::error::context 目录不存在或不是空的：{ctx}。local 态把整个 context 拷进镜像，这里只放挑出的那一个产物，"
+                   "所以要给一个已存在的空目录\n")
+    expected = {
+        "engine": "::error::第一个参数只能是 novaact 或 midscene，收到：nova\n",
+        "no_source_dir": f"::error::产物目录不存在：{src}\n",
+        "no_context_dir": bad_context,
+        "context_not_empty": bad_context,
+    }[case]
+    assert process_exit(["bash", str(STAGE), engine, str(src), str(ctx)], env=worker_env(), timeout=60) == WorkerExit(
+        2, "", expected)
+    assert (_tree(ctx) if ctx.exists() else None) == {"no_context_dir": None, "context_not_empty": {"leftover.txt": "x"}}.get(case, {})
+
+
+_STAGE_USAGE = ("::error::参数不对：应恰好给出三个非空的参数。用法：stage_artifact.sh <novaact|midscene> <产物目录> <context 目录>\n")
+
+
+@pytest.mark.parametrize("argv", [
+    lambda src, ctx: [],
+    lambda src, ctx: ["novaact"],
+    lambda src, ctx: ["novaact", src],
+    lambda src, ctx: ["novaact", src, ctx, "extra"],
+    lambda src, ctx: ["", src, ctx],
+    lambda src, ctx: ["novaact", "", ctx],
+    lambda src, ctx: ["novaact", src, ""],
+], ids=["none", "one", "two", "four", "empty-engine", "empty-source", "empty-context"])
+def test_stage_artifact_refuses_unless_given_three_non_empty_arguments(tmp_path, argv):
+    """参数个数不对或有空的参数时以 2 退出（与「产物不是恰好一个」的 1 分开），说明里带用法，context 里不放任何东西。"""
+    name = _ARTIFACT["novaact"][0]
+    src = _dist(tmp_path, [name])
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    assert process_exit(["bash", str(STAGE), *argv(str(src), str(ctx))], env=worker_env(), timeout=60) == WorkerExit(
+        2, "", _STAGE_USAGE)
+    assert (_tree(ctx), _tree(src)) == ({}, {name: "artifact", "unrelated-0.0.0.tar.gz": "other"})
+
+
+# ---- check_image_labels.sh -------------------------------------------------------------------------------------
+def _fake_docker_failing_at(tmp_path: Path, call: int, stderr: str) -> tuple[dict[str, str], Path]:
+    """_fake_docker 外再包一层：第 call 次调用（从 1 数起）照样记下，然后在 stderr 写下 stderr、以 1 退出，不交给 _fake_docker 的替身；
+    其余调用照常交给它。照得出 docker 读不出镜像时脚本怎样结束。"""
+    env, log = _fake_docker(tmp_path)
+    bindir = tmp_path / "bin"
+    inner = bindir / "docker-calls"
+    (bindir / "docker").rename(inner)
+    counter = tmp_path / "docker.count"
+    _write_exec(bindir / "docker", f"""#!{sys.executable}
+import json, os, sys
+counter = {str(counter)!r}
+n = int(open(counter, encoding="utf-8").read()) + 1 if os.path.exists(counter) else 1
+open(counter, "w", encoding="utf-8").write(str(n))
+if n == {call}:
+    with open({str(log)!r}, "a", encoding="utf-8") as f:
+        f.write(json.dumps({{"argv": sys.argv[1:], "env": {{k: os.environ.get(k) for k in {LABEL_ENV!r}}}}}) + "\\n")
+    sys.stderr.write({stderr!r})
+    sys.exit(1)
+os.execv({str(inner)!r}, [{str(inner)!r}, *sys.argv[1:]])
+""")
+    return env, log
+
+
+def _run_readback(tmp_path: Path, labels_on_image: dict[str, str], *, given: dict[str, str], arch: str = "amd64",
+                  argv: tuple[str, ...] = ("img:gate",), docker_fails_at: tuple[int, str] | None = None):
+    """docker_fails_at 是（第几次调用 docker 时失败，docker 写到 stderr 的报错）；缺省时 docker 每次都读得出镜像。"""
+    env, log = _fake_docker(tmp_path) if docker_fails_at is None else _fake_docker_failing_at(tmp_path, *docker_fails_at)
+    env.update(FAKE_LABELS=json.dumps(labels_on_image), FAKE_ARCH=arch, **given)
+    got = process_exit(["bash", str(READBACK), *argv], env=env, timeout=60)
+    return got, [c["argv"] for c in _calls(log)]
+
+
+@pytest.mark.parametrize("arch, view", [("amd64", ()), ("", ("--platform", "linux/amd64"))], ids=["amd64", "top-level-view-empty"])
+def test_check_image_labels_passes_when_both_labels_equal_the_build_args(tmp_path, arch, view):
+    """containerd 镜像存储里本机平台不是 amd64 时（如 arm Mac），顶层视图是空的，标注从 linux/amd64 的视图读。"""
+    got, calls = _run_readback(tmp_path, _labels_written("novaact"), given=_given("novaact"), arch=arch)
+    assert got == WorkerExit(0, "::notice::镜像 img:gate 上的两个镜像标注与构建参数相同\n", "")
+    assert calls == _inspects("img:gate", view=view)
+
+
+@pytest.mark.parametrize("case", list(_label_cases("novaact")))
+def test_check_image_labels_fails_at_the_first_label_that_differs_from_its_build_arg(tmp_path, case):
+    on_image, key, arg, actual, given = _label_cases("novaact")[case]
+    got, calls = _run_readback(tmp_path, on_image, given=_given("novaact"))
+    assert got == WorkerExit(1, "", _mismatch_line("img:gate", key, arg, actual, given))
+    assert calls == _inspects("img:gate", upto=key)
+
+
+@pytest.mark.parametrize("unset", ["WORKER_PROTOCOL_VERSION", "WORKER_CAPABILITIES"])
+def test_check_image_labels_refuses_without_the_build_args_in_the_environment(tmp_path, unset):
+    """传入的取值没有放进环境变量时不读镜像，以 2 退出（设了两个变量时照常读，见上一条）。"""
+    given = {k: v for k, v in _given("novaact").items() if k != unset}
+    got, calls = _run_readback(tmp_path, _labels_written("novaact"), given=given)
+    assert got == WorkerExit(2, "", (
+        f"::error::没有设环境变量 {unset}：读回的标注要与传入构建的同名构建参数比对，取值从这个环境变量读。先用"
+        " .github/scripts/worker_labels.py 算出两个取值、设成环境变量再执行本脚本，或改用 image_gate.sh 构建并读回\n"))
+    assert calls == []
+
+
+@pytest.mark.parametrize("argv", [(), ("",), ("img:gate", "img:other")], ids=["none", "empty", "two"])
+def test_check_image_labels_refuses_unless_given_one_non_empty_image(tmp_path, argv):
+    """不是恰好一个非空的镜像引用时不读镜像，以 2 退出（与「有不同」的 1 分开），说明里带用法。"""
+    got, calls = _run_readback(tmp_path, _labels_written("novaact"), given=_given("novaact"), argv=argv)
+    assert got == WorkerExit(2, "", "::error::参数不对：应恰好给出一个非空的镜像引用。用法：check_image_labels.sh <镜像>\n")
+    assert calls == []
+
+
+_NO_SUCH_IMAGE = "Error: No such image: img:gate\n"
+_UNREADABLE = ("::error::docker 读不出镜像 img:gate（报错见上），无法比对两个镜像标注。确认 docker 可用、这个镜像已构建并载入本机\n")
+
+
+@pytest.mark.parametrize("fails_at, arch, view, reads", [
+    (1, "amd64", (), 1),
+    (2, "amd64", (), 2),
+    (2, "", ("--platform", "linux/amd64"), 2),
+], ids=["reading-the-platform", "reading-a-label", "reading-a-label-from-the-amd64-view"])
+def test_check_image_labels_cannot_compare_when_docker_cannot_read_the_image(tmp_path, fails_at, arch, view, reads):
+    """docker 读不出镜像时（本机没有这个镜像、docker 不可用）以 2 退出，不与「有不同」的 1 混同：docker 自己的报错之后补一行说明，
+    读到失败的那一次为止。"""
+    got, calls = _run_readback(tmp_path, _labels_written("novaact"), given=_given("novaact"), arch=arch,
+                               docker_fails_at=(fails_at, _NO_SUCH_IMAGE))
+    assert got == WorkerExit(2, "", _NO_SUCH_IMAGE + _UNREADABLE)
+    assert calls == _inspects("img:gate", view=view)[:reads]
+
+
+# ---- image_gate.sh：本机构建 -----------------------------------------------------------------------------------
+def _run_gate(tmp_path: Path, engine: str, self_description: dict, *, labels_on_image: dict[str, str] | None = None,
+              arch: str = "amd64", artifacts: list[str] | None = None):
+    """labels_on_image 是构建出的镜像上读得到的两个标注，缺省为照传入的构建参数写下的取值。返回整份出口、发给 docker 的调用与每次
+    `docker build` 时 context 里的文件。"""
+    env, log, contexts = _fake_docker_seeing_contexts(tmp_path)
+    env["FAKE_SELF_DESCRIPTION"] = json.dumps(self_description)
+    env["FAKE_LABELS"] = json.dumps(_labels_written(engine) if labels_on_image is None else labels_on_image)
+    env["FAKE_ARCH"] = arch
+    src = _dist(tmp_path, [_ARTIFACT[engine][0]] if artifacts is None else artifacts)
+    got = process_exit(["bash", str(GATE), engine, str(src)], env=env, timeout=60)
+    seen = [json.loads(line) for line in contexts.read_text(encoding="utf-8").splitlines()] if contexts.exists() else []
+    return got, _calls(log), seen, src
+
+
+def _gate_builds(engine: str, ctx: str) -> tuple[list[str], list[str]]:
+    """image_gate.sh 的两遍 `docker build` 的整份参数。"""
+    name, arg = _ARTIFACT[engine]
+    source = ["--platform", "linux/amd64", "-f", str(REPO / "engines" / engine / "Dockerfile"),
+              "--build-arg", "WORKER_SOURCE=local", "--build-arg", f"{arg}={name}"]
+    return (["build", *source, "--target", "worker-local", "-t", f"gherkai-worker-{engine}:gate-install", ctx],
+            ["build", *source, "--build-arg", "WORKER_PROTOCOL_VERSION", "--build-arg", "WORKER_CAPABILITIES",
+             "-t", f"gherkai-worker-{engine}:gate", ctx])
+
+
+def _gate_out(engine: str, *, labels: bool = True, done: bool = True) -> str:
+    out = f"::notice::本机构建：{engine} 按 local 态构建，产物 {_ARTIFACT[engine][0]}\n"
+    if labels:
+        out += f"::notice::本机构建：{engine} 的两个镜像标注取值\nWORKER_PROTOCOL_VERSION={_PV}\nWORKER_CAPABILITIES={_CAPS_WRITTEN[engine]}\n"
+    if done:
+        out += f"::notice::镜像 gherkai-worker-{engine}:gate 上的两个镜像标注与构建参数相同\n"
+    return out
+
+
+def _gate_calls(engine: str, ctx: str, *, final: bool = True, view: tuple[str, ...] = (), upto: str = _CAPS_KEY) -> list[dict]:
+    """image_gate.sh 发给 docker 的整份调用（参数连同两个标注参数的环境变量）：构建安装阶段、在里面读自述；final 时再构建整份文件，
+    之后读回两个标注，读到第一处不同（upto）为止。"""
+    first, last = _gate_builds(engine, ctx)
+    calls = [
+        {"argv": first, "env": _NO_LABEL_ENV},
+        {"argv": ["run", "--rm", "--platform", "linux/amd64", f"gherkai-worker-{engine}:gate-install", *_COMMAND[engine],
+                  "--capabilities"], "env": _NO_LABEL_ENV},
+    ]
+    if final:
+        calls.append({"argv": last, "env": _given(engine)})
+        calls.extend({"argv": argv, "env": _given(engine)}
+                     for argv in _inspects(f"gherkai-worker-{engine}:gate", view=view, upto=upto))
+    return calls
+
+
 @pytest.mark.parametrize("engine", ["novaact", "midscene"])
 def test_image_gate_builds_the_install_stage_first_then_the_whole_file_with_both_label_args(tmp_path, engine):
-    m = _labels_mod()
-    sd = _self_description(engine)
-    r, calls = _run_gate(tmp_path, engine, sd)
-    assert r.returncode == 0, r.stderr
-    assert [c["argv"][0] for c in calls] == ["build", "run", "build", "image", "image", "image"]
-    first, probe, final = (c["argv"] for c in calls[:3])
-    name, arg = _ARTIFACT[engine]
-    source = ["WORKER_SOURCE=local", f"{arg}={name}"]
-
-    # 两遍都只构建 Fargate 执行的平台：第二遍才用得上第一遍的层缓存，从第一遍算出的标注也才对得上第二遍的镜像。
-    for argv in (first, final):
-        assert argv[argv.index("--platform") + 1] == "linux/amd64"
-    assert _build_arg_values(first) == source
-    assert first[first.index("--target") + 1] == "worker-local"
-    assert first[first.index("-t") + 1] == f"gherkai-worker-{engine}:gate-install"
-
-    assert probe == ["run", "--rm", "--platform", "linux/amd64", f"gherkai-worker-{engine}:gate-install",
-                     *m.WORKER_COMMAND[engine], "--capabilities"]
-
-    # 第二遍：同样的来源参数加两个只给名字的标注参数，取值经环境变量交给构建工具。
-    assert "--target" not in final
-    assert _build_arg_values(final) == source + [m.PROTOCOL_VERSION_ARG, m.CAPABILITIES_ARG]
-    assert final[final.index("-t") + 1] == f"gherkai-worker-{engine}:gate"
-    assert final[final.index("-f") + 1] == first[first.index("-f") + 1] == str(REPO / "engines" / engine / "Dockerfile")
-    assert calls[2]["env"]["WORKER_PROTOCOL_VERSION"] == str(WORKER_PROTOCOL_VERSION)
-    assert json.loads(calls[2]["env"]["WORKER_CAPABILITIES"]) == m.capabilities_label(sd, engine)
-    assert calls[0]["env"] == {k: None for k in LABEL_ENV}, "第一遍不带标注参数"
-
-    # 第二遍之后读回镜像上的两个标注（键是 names 的常量）。
-    image = f"gherkai-worker-{engine}:gate"
-    assert [c["argv"] for c in calls[3:]] == [
-        ["image", "inspect", "--format", "{{.Architecture}}", image],
-        ["image", "inspect", "--format", '{{index .Config.Labels "%s"}}' % names.IMAGE_LABEL_WORKER_PROTOCOL_VERSION, image],
-        ["image", "inspect", "--format", '{{index .Config.Labels "%s"}}' % names.IMAGE_LABEL_WORKER_CAPABILITIES, image],
-    ]
+    """两遍都只构建 Fargate 执行的平台、用同一份 Dockerfile 与同样的来源参数；第二遍加两个只给名字的标注参数，取值经环境变量交给
+    docker，构建之后读回两个标注。临时 context 活到第二遍构建结束、里面只有挑出的那一个产物，脚本退出时删去。"""
+    got, calls, seen, _ = _run_gate(tmp_path, engine, _self_description(engine))
+    assert got == WorkerExit(0, _gate_out(engine), "")
+    ctx = seen[0]["context"]
+    assert calls == _gate_calls(engine, ctx)
+    assert seen == [{"context": ctx, "files": {_ARTIFACT[engine][0]: "artifact"}}] * 2
+    assert not Path(ctx).exists(), "临时 context 在脚本退出时删去"
 
 
 def test_image_gate_reads_the_labels_from_the_amd64_view_when_the_top_level_view_is_empty(tmp_path):
-    """containerd 镜像存储里本机平台不是 amd64 时（如 arm Mac），顶层视图是空的，标注从 linux/amd64 的视图读。"""
-    r, calls = _run_gate(tmp_path, "novaact", _self_description("novaact"), arch="")
-    assert r.returncode == 0, r.stderr
-    reads = [c["argv"] for c in calls[4:]]
-    assert len(reads) == 2 and all(argv[2:4] == ["--platform", "linux/amd64"] for argv in reads), reads
-
-
-def _label_cases(engine: str) -> dict[str, dict[str, str]]:
-    written = _labels_written(_self_description(engine), engine)
-    caps_key = names.IMAGE_LABEL_WORKER_CAPABILITIES
-    return {
-        # LABEL 排到 ARG 之前：两个标注都展开成空串。
-        "both_empty": {k: "" for k in written},
-        # 含引号的 JSON 取值在 LABEL 里被改写（引号被去掉）。
-        "capabilities_rewritten": {**written, caps_key: written[caps_key].replace('"', "")},
-        "protocol_absent": {caps_key: written[caps_key]},
-    }
+    got, calls, seen, _ = _run_gate(tmp_path, "novaact", _self_description("novaact"), arch="")
+    assert got == WorkerExit(0, _gate_out("novaact"), "")
+    assert calls == _gate_calls("novaact", seen[0]["context"], view=("--platform", "linux/amd64"))
 
 
 @pytest.mark.parametrize("engine", ["novaact", "midscene"])
 @pytest.mark.parametrize("case", list(_label_cases("novaact")))
 def test_image_gate_fails_when_a_label_on_the_image_differs_from_its_build_arg(tmp_path, engine, case):
-    r, _ = _run_gate(tmp_path, engine, _self_description(engine), labels_on_image=_label_cases(engine)[case])
-    assert r.returncode == 1
-    assert "::error::" in r.stderr and "的取值与构建参数" in r.stderr, r.stderr
+    on_image, key, arg, actual, given = _label_cases(engine)[case]
+    got, calls, seen, _ = _run_gate(tmp_path, engine, _self_description(engine), labels_on_image=on_image)
+    assert got == WorkerExit(1, _gate_out(engine, done=False),
+                             _mismatch_line(f"gherkai-worker-{engine}:gate", key, arg, actual, given))
+    assert calls == _gate_calls(engine, seen[0]["context"], upto=key)
 
 
 def test_image_gate_stops_before_the_final_build_when_labels_cannot_be_computed(tmp_path):
-    r, calls = _run_gate(tmp_path, "novaact", _self_description("midscene"), labels_on_image={})
-    assert r.returncode != 0
-    assert [c["argv"][0] for c in calls] == ["build", "run"]
+    got, calls, seen, _ = _run_gate(tmp_path, "novaact", _self_description("midscene"), labels_on_image={})
+    assert got == WorkerExit(1, _gate_out("novaact", labels=False, done=False),
+                             "::error::构建的是 novaact 的基础镜像，镜像里 worker 的能力自述写的引擎却是 'midscene'\n")
+    assert calls == _gate_calls("novaact", seen[0]["context"], final=False)
+
+
+@pytest.mark.parametrize("found", [[], ["gherkai_worker_novaact-1.2.3-py3-none-any.whl",
+                                        "gherkai_worker_novaact-1.2.4-py3-none-any.whl"]], ids=["none", "two"])
+def test_image_gate_builds_nothing_when_the_artifact_is_not_exactly_one(tmp_path, found):
+    got, calls, _, src = _run_gate(tmp_path, "novaact", _self_description("novaact"), artifacts=found)
+    listed = " ".join(f"{src}/{n}" for n in found) or "（无）"
+    assert got == WorkerExit(1, "", f"::error::{src} 里应恰有一个 gherkai_worker_novaact-*.whl，实际 {len(found)} 个：{listed}\n")
+    assert calls == []
+
+
+@pytest.mark.parametrize("argv", [
+    lambda src: [],
+    lambda src: ["novaact"],
+    lambda src: ["novaact", src, "extra"],
+    lambda src: ["", src],
+    lambda src: ["novaact", ""],
+], ids=["none", "one", "three", "empty-engine", "empty-source"])
+def test_image_gate_refuses_unless_given_two_non_empty_arguments(tmp_path, argv):
+    """参数个数不对或有空的参数时以 2 退出，说明里带用法，不调用 docker。"""
+    env, log, _ = _fake_docker_seeing_contexts(tmp_path)
+    src = _dist(tmp_path, [_ARTIFACT["novaact"][0]])
+    assert process_exit(["bash", str(GATE), *argv(str(src))], env=env, timeout=60) == WorkerExit(
+        2, "", "::error::参数不对：应恰好给出两个非空的参数。用法：image_gate.sh <novaact|midscene> <产物目录>\n")
+    assert _calls(log) == []
+
+
+# ---- 镜像构建 action ---------------------------------------------------------------------------------------------
+_ACTION_REF = "./.github/actions/build-worker-image"
+
+
+def _action() -> dict:
+    return yaml.safe_load(ACTION.read_text(encoding="utf-8"))
+
+
+def _action_step(step_id: str) -> dict:
+    [step] = [s for s in _action()["runs"]["steps"] if s.get("id") == step_id]
+    return step
+
+
+def _run_shell_step(step: dict, env: dict[str, str], tmp_path: Path) -> tuple[WorkerExit, str]:
+    """把 shell 步骤的脚本取出来，按 GitHub Actions 执行 `shell: bash` 的方式（`bash --noprofile --norc -eo pipefail`）在仓库根目录下
+    执行；返回整份出口与写进 GITHUB_OUTPUT 的内容。步骤的 env 映射另由结构用例核对，这里直接给出映射之后的取值。"""
+    out = tmp_path / "github_output"
+    out.write_text("", encoding="utf-8")
+    got = process_exit(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+                       env=worker_env(GITHUB_OUTPUT=str(out), **env), cwd=REPO, timeout=60)
+    return got, out.read_text(encoding="utf-8")
+
+
+_SCRIPT_NOT_COMPARED = "<脚本不在这里比>"
+
+
+def _scripts_masked(steps: list[dict], masked: set[str]) -> list[dict]:
+    """把 masked 里点名的步骤（按 id，没有 id 的按 name）的 run 换成占位 _SCRIPT_NOT_COMPARED，其余键原样保留：那几步的脚本另由执行它的
+    用例核对，或不在本文件之内，结构用例只比其余的键。"""
+    return [{k: (_SCRIPT_NOT_COMPARED if k == "run" and (s.get("id") or s.get("name")) in masked else v) for k, v in s.items()}
+            for s in steps]
+
+
+def test_the_action_takes_these_inputs_and_outputs_the_digest_of_the_second_build():
+    """各项输入与输出按说明之外的全部键比。"""
+    a = _action()
+    assert list(a) == ["name", "description", "inputs", "outputs", "runs"]
+    without_description = {k: {kk: vv for kk, vv in v.items() if kk != "description"} for k, v in a["inputs"].items()}
+    assert without_description == {
+        "engine": {"required": True}, "source": {"required": True}, "artifact-dir": {"required": False, "default": ""},
+        "worker-version": {"required": False, "default": ""}, "push": {"required": True}, "tags": {"required": True},
+        "oci-version": {"required": True}, "oci-revision": {"required": True}}
+    assert {k: {kk: vv for kk, vv in v.items() if kk != "description"} for k, v in a["outputs"].items()} == {
+        "digest": {"value": "${{ steps.build.outputs.digest }}"}}
+
+
+_INPUT_ENV = {"ENGINE": "${{ inputs.engine }}", "SOURCE": "${{ inputs.source }}", "ARTIFACT_DIR": "${{ inputs.artifact-dir }}",
+              "WORKER_VERSION": "${{ inputs.worker-version }}"}
+_SOURCE_ARGS_IN_ACTION = "${{ steps.source.outputs.build-args }}"
+_ACTION_RUNS = {"using": "composite", "steps": [
+    {"name": "核对输入", "id": "inputs", "shell": "bash", "run": _SCRIPT_NOT_COMPARED,
+     "env": {**_INPUT_ENV, "PUSH": "${{ inputs.push }}", "TAGS": "${{ inputs.tags }}",
+             "OCI_VERSION": "${{ inputs.oci-version }}", "OCI_REVISION": "${{ inputs.oci-revision }}"}},
+    {"id": "buildx", "uses": "docker/setup-buildx-action@v4.3.0"},
+    {"name": "安装来源与 build context", "id": "source", "shell": "bash", "run": _SCRIPT_NOT_COMPARED, "env": _INPUT_ENV},
+    {"name": "构建安装阶段（读能力自述用，载入本机）", "id": "install", "uses": "docker/build-push-action@v7.3.0", "with": {
+        "context": "${{ steps.source.outputs.context }}", "file": "engines/${{ inputs.engine }}/Dockerfile",
+        "platforms": "linux/amd64", "target": "worker-${{ inputs.source }}", "load": True, "push": False,
+        "tags": "gherkai-worker-${{ inputs.engine }}:install", "build-args": _SOURCE_ARGS_IN_ACTION,
+        "provenance": False, "sbom": False}},
+    {"id": "uv", "uses": "astral-sh/setup-uv@v10.0.1",
+     "with": {"version": "${{ env.UV_VERSION }}", "python-version": "${{ env.PYTHON_VERSION }}"}},
+    {"name": "两个镜像标注的取值", "id": "labels", "shell": "bash",
+     "run": ('uv run --no-project python .github/scripts/worker_labels.py "${ENGINE}" "gherkai-worker-${ENGINE}:install"'
+             ' >> "$GITHUB_ENV"'),
+     "env": {"ENGINE": "${{ inputs.engine }}"}},
+    {"name": "构建整份 Dockerfile", "id": "build", "uses": "docker/build-push-action@v7.3.0", "with": {
+        "context": "${{ steps.source.outputs.context }}", "file": "engines/${{ inputs.engine }}/Dockerfile",
+        "platforms": "linux/amd64", "load": "${{ inputs.push != 'true' }}", "push": "${{ inputs.push == 'true' }}",
+        "tags": "${{ inputs.tags }}",
+        "build-args": f"{_SOURCE_ARGS_IN_ACTION}\nWORKER_PROTOCOL_VERSION\nWORKER_CAPABILITIES\n",
+        "provenance": False, "sbom": False,
+        "labels": ("org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}\n"
+                   "org.opencontainers.image.version=${{ inputs.oci-version }}\n"
+                   "org.opencontainers.image.revision=${{ inputs.oci-revision }}\n"
+                   "org.opencontainers.image.licenses=MIT\n")}},
+    {"name": "读回两个镜像标注（不推送时）", "id": "readback", "if": "inputs.push != 'true'", "shell": "bash",
+     "run": 'bash .github/scripts/check_image_labels.sh "${IMAGE}"', "env": {"IMAGE": "${{ steps.inputs.outputs.image }}"}},
+]}
+
+
+def test_the_action_runs_these_steps_and_only_the_readback_has_a_condition():
+    """各步按整份键比。先装好 buildx，三处用同一种 builder；执行 worker_labels.py 之前已经装了 uv，它算出的两行写进步骤环境；读回在
+    第二遍构建之后，只在不推送时执行。别的步骤都不带条件，没有一步带 continue-on-error：输入不对、构建或冒烟失败、读回不符时 action
+    失败，调用它的 job 跟着失败。inputs 与 source 两步的脚本由下面执行它们的用例核对，这两步只比其余的键。"""
+    a = _action()
+    assert {**a["runs"], "steps": _scripts_masked(a["runs"]["steps"], {"inputs", "source"})} == _ACTION_RUNS
+
+
+def test_the_action_builds_twice_with_the_same_source_and_gives_the_two_label_args_by_name_only():
+    """两遍的 context、Dockerfile、平台与来源参数相同（标注是从第一遍的镜像里算出的，推出去的 worker 要是算标注的那一份）；第二遍的
+    build-args 末两项只给名字，取值由上一步写进步骤环境；两遍的 provenance 与 sbom 都关掉，发布物保持单 manifest。各键的取值由
+    _ACTION_RUNS 整份比对，这里核两遍之间的关系。"""
+    install, build = _action_step("install")["with"], _action_step("build")["with"]
+    for key in ("context", "file", "platforms", "provenance", "sbom"):
+        assert install[key] == build[key], key
+    assert build["build-args"].splitlines() == [install["build-args"], "WORKER_PROTOCOL_VERSION", "WORKER_CAPABILITIES"]
+
+
+_GOOD_INPUTS = {"ENGINE": "novaact", "SOURCE": "local", "ARTIFACT_DIR": "/runner/temp/gate-input", "WORKER_VERSION": "",
+                "PUSH": "false", "TAGS": "gherkai-worker-novaact:gate", "OCI_VERSION": "1.5.0.dev3+gabc",
+                "OCI_REVISION": "0123abcd", "UV_VERSION": "0.12.3", "PYTHON_VERSION": "3.13"}
+_PUSH_INPUTS = {**_GOOD_INPUTS, "SOURCE": "index", "ARTIFACT_DIR": "", "WORKER_VERSION": "1.5.0", "PUSH": "true",
+                "TAGS": "ghcr.io/o/gherkai-worker-novaact:1.5.0\nghcr.io/o/gherkai-worker-novaact:latest"}
+
+
+@pytest.mark.parametrize("given, output", [
+    (_GOOD_INPUTS, "image=gherkai-worker-novaact:gate\n"),
+    ({**_GOOD_INPUTS, "TAGS": "\n  gherkai-worker-novaact:gate  \n"}, "image=gherkai-worker-novaact:gate\n"),
+    (_PUSH_INPUTS, ""),
+], ids=["gate", "gate-tag-with-blank-lines", "push"])
+def test_the_action_accepts_the_inputs_of_its_callers(tmp_path, given, output):
+    """不推送时交出读回的那一个镜像引用；推送时不读回、不交出。"""
+    assert _run_shell_step(_action_step("inputs"), given, tmp_path) == (WorkerExit(0, "", ""), output)
+
+
+@pytest.mark.parametrize("change, problem", [
+    ({"ENGINE": "nova"}, "engine 只能是 novaact 或 midscene，收到「nova」"),
+    ({"SOURCE": "pypi"}, "source 只能是 local 或 index，收到「pypi」"),
+    ({"ARTIFACT_DIR": ""}, "source 为 local 时要给 artifact-dir"),
+    ({"SOURCE": "index", "WORKER_VERSION": ""}, "source 为 index 时要给 worker-version"),
+    ({"PUSH": "yes"}, "push 只能是 true 或 false，收到「yes」"),
+    ({"TAGS": " \n"}, "tags 至少要有一个镜像引用"),
+    ({"TAGS": "a:gate\nb:gate"}, "不推送时 tags 恰好一个（读回的就是它），收到 2 个"),
+    ({"OCI_VERSION": ""}, "oci-version 与 oci-revision 都不能为空"),
+    ({"OCI_REVISION": ""}, "oci-version 与 oci-revision 都不能为空"),
+    ({"UV_VERSION": None}, "调用方工作流的 env 里要有 UV_VERSION 与 PYTHON_VERSION（执行 worker_labels.py 的工具链版本）"),
+    ({"PYTHON_VERSION": None}, "调用方工作流的 env 里要有 UV_VERSION 与 PYTHON_VERSION（执行 worker_labels.py 的工具链版本）"),
+], ids=lambda v: "-".join(v) if isinstance(v, dict) else None)
+def test_the_action_refuses_inputs_it_cannot_build_from(tmp_path, change, problem):
+    given = {k: v for k, v in {**_GOOD_INPUTS, **change}.items() if v is not None}
+    assert _run_shell_step(_action_step("inputs"), given, tmp_path) == (
+        WorkerExit(1, "", f"::error::镜像构建 action 的输入不对：{problem}\n"), "")
+
+
+def test_the_action_puts_the_local_artifact_into_a_context_under_runner_temp(tmp_path):
+    """local 态：经共用脚本挑出产物，放进 RUNNER_TEMP 下新建的临时目录（随 job 结束清空，活得过第二遍构建），交出它与来源参数。"""
+    name = _ARTIFACT["novaact"][0]
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    got, output = _run_shell_step(_action_step("source"), {
+        "ENGINE": "novaact", "SOURCE": "local", "ARTIFACT_DIR": str(_dist(tmp_path, [name])), "WORKER_VERSION": "",
+        "RUNNER_TEMP": str(runner_temp)}, tmp_path)
+    [ctx] = list(runner_temp.iterdir())
+    assert re.fullmatch(r"worker-context\.[A-Za-z0-9]{6}", ctx.name), ctx.name
+    assert (got, output) == (WorkerExit(0, "", ""), (
+        f"context={ctx}\nbuild-args<<__BUILD_ARGS__\nWORKER_SOURCE=local\nWORKER_WHEEL={name}\n__BUILD_ARGS__\n"))
+    assert _tree(ctx) == {name: "artifact"}
+
+
+def test_the_action_builds_the_index_source_from_the_engine_directory(tmp_path):
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    got, output = _run_shell_step(_action_step("source"), {
+        "ENGINE": "midscene", "SOURCE": "index", "ARTIFACT_DIR": "", "WORKER_VERSION": "1.5.0",
+        "RUNNER_TEMP": str(runner_temp)}, tmp_path)
+    assert (got, output) == (WorkerExit(0, "", ""), (
+        "context=engines/midscene\nbuild-args<<__BUILD_ARGS__\nWORKER_SOURCE=index\nWORKER_VERSION=1.5.0\n__BUILD_ARGS__\n"))
+    assert list(runner_temp.iterdir()) == []
+
+
+def test_the_action_stops_when_the_local_artifact_is_not_exactly_one(tmp_path):
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    src = _dist(tmp_path, [])
+    got, output = _run_shell_step(_action_step("source"), {
+        "ENGINE": "novaact", "SOURCE": "local", "ARTIFACT_DIR": str(src), "WORKER_VERSION": "",
+        "RUNNER_TEMP": str(runner_temp)}, tmp_path)
+    assert (got, output) == (
+        WorkerExit(1, "", f"::error::{src} 里应恰有一个 gherkai_worker_novaact-*.whl，实际 0 个：（无）\n"), "")
+
+
+def _render(value: str, values: dict[str, str]) -> str:
+    """把 `${{ 表达式 }}` 换成给定的取值；遇到没有给出取值的表达式即失败。"""
+    def one(m: re.Match) -> str:
+        assert m.group(1) in values, f"没有给出 {m.group(1)} 的取值"
+        return values[m.group(1)]
+    return re.sub(r"\$\{\{\s*(.*?)\s*\}\}", one, value)
+
+
+@pytest.mark.parametrize("engine", ["novaact", "midscene"])
+def test_the_action_and_image_gate_build_the_same_stages_with_the_same_build_args_and_platform(tmp_path, engine):
+    """构建那一步两边用的工具不同（build-push-action 与 docker build）、共用不了，这里对照它的参数：安装阶段名、构建参数（来源参数连同
+    取值，两个标注参数只给名字）、平台与 Dockerfile。action 一侧执行 source 步骤得到来源参数，再代入两遍 build-push-action 的输入。"""
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    (tmp_path / "action").mkdir()
+    staged, output = _run_shell_step(_action_step("source"), {
+        "ENGINE": engine, "SOURCE": "local", "ARTIFACT_DIR": str(_dist(tmp_path / "action", [_ARTIFACT[engine][0]])),
+        "WORKER_VERSION": "", "RUNNER_TEMP": str(runner_temp)}, tmp_path)
+    assert staged == WorkerExit(0, "", "")
+    source_args = output.split("build-args<<__BUILD_ARGS__\n", 1)[1].removesuffix("__BUILD_ARGS__\n").rstrip("\n")
+    values = {"inputs.engine": engine, "inputs.source": "local", "steps.source.outputs.build-args": source_args}
+    action_side = []
+    for step_id in ("install", "build"):
+        w = _action_step(step_id)["with"]
+        action_side.append((_render(w["target"], values) if "target" in w else None,
+                            [ln for ln in _render(w["build-args"], values).splitlines() if ln],
+                            w["platforms"], _render(w["file"], values)))
+
+    built, calls, _, _ = _run_gate(tmp_path, engine, _self_description(engine))
+    assert built == WorkerExit(0, _gate_out(engine), "")
+    gate_side = []
+    for argv in (c["argv"] for c in calls if c["argv"][0] == "build"):
+        gate_side.append((argv[argv.index("--target") + 1] if "--target" in argv else None, _build_arg_values(argv),
+                          argv[argv.index("--platform") + 1], str(Path(argv[argv.index("-f") + 1]).relative_to(REPO))))
+
+    name, arg = _ARTIFACT[engine]
+    source = ["WORKER_SOURCE=local", f"{arg}={name}"]
+    expected = [("worker-local", source, "linux/amd64", f"engines/{engine}/Dockerfile"),
+                (None, [*source, "WORKER_PROTOCOL_VERSION", "WORKER_CAPABILITIES"], "linux/amd64", f"engines/{engine}/Dockerfile")]
+    assert action_side == expected
+    assert gate_side == expected
 
 
 # ---- 两条工作流 ---------------------------------------------------------------------------------------------------
@@ -645,67 +1128,239 @@ def _jobs(workflow: str) -> dict:
     return yaml.safe_load((WORKFLOWS / workflow).read_text(encoding="utf-8"))["jobs"]
 
 
-def _step_at(steps: list[dict], what: str, pred) -> int:
-    found = [i for i, s in enumerate(steps) if pred(s)]
-    assert len(found) == 1, f"images job 里应恰有一步{what}，实际 {len(found)} 步"
-    return found[0]
+def _gate_call(version: str) -> dict:
+    """两处镜像 gate 调 action 的那一步：local 态、不推送，只差 version 的来源。"""
+    return {"name": "local 态构建 + 冒烟 + 读回两个镜像标注（不推送）", "uses": _ACTION_REF, "with": {
+        "engine": "${{ matrix.engine }}", "source": "local", "artifact-dir": "${{ runner.temp }}/gate-input", "push": False,
+        "tags": "gherkai-worker-${{ matrix.engine }}:gate", "oci-version": version, "oci-revision": "${{ github.sha }}"}}
 
 
-def _is_setup_uv(step: dict) -> bool:
-    return str(step.get("uses", "")).startswith("astral-sh/setup-uv@")
+_PUSH_CALL = {"name": "index 态构建并推送", "id": "build", "if": _SKIP_IF, "uses": _ACTION_REF, "with": {
+    "engine": "${{ matrix.engine }}", "source": "index", "worker-version": "${{ needs.build.outputs.version }}",
+    "push": True, "tags": "${{ steps.meta.outputs.tags }}", "oci-version": "${{ needs.build.outputs.version }}",
+    "oci-revision": "${{ github.sha }}"}}
+_WORKFLOW_FILES = sorted(p.name for p in WORKFLOWS.iterdir() if p.suffix in (".yml", ".yaml"))
 
 
-def _list_input(text: str) -> list[str]:
-    return [ln.strip() for ln in text.splitlines() if ln.strip()]
+def test_the_three_image_builds_call_the_action_and_differ_only_in_source_push_and_tags():
+    """日常 CI 的镜像 gate、发布链的镜像 gate 与正式推送三处都调镜像构建 action，调用的那一步按整份键比；两处 gate 只差 version 的来源
+    （日常构建算出的版本与发布的版本），gate 与正式推送只差安装来源（连带产物目录或版本）、推不推送与 tags。两处 gate 的调用不带条件、
+    不带 continue-on-error：gate 失败时 job 失败；正式推送只在版本镜像不存在时执行。"""
+    calls = {(workflow, job_id): step
+             for workflow in _WORKFLOW_FILES for job_id, job in _jobs(workflow).items()
+             for step in job.get("steps", []) if step.get("uses") == _ACTION_REF}
+    assert calls == {
+        ("ci.yml", "image-gate"): _gate_call("${{ needs.build-smoke.outputs.version }}"),
+        ("release.yml", "image-gate"): _gate_call("${{ needs.build.outputs.version }}"),
+        ("release.yml", "images"): _PUSH_CALL,
+    }
 
 
-def test_every_job_that_computes_the_label_args_sets_up_uv_first():
-    """image_gate.sh 与 images job 都用 uv 执行 worker_labels.py：没有 uv 时 gate 在发布之前失败，images job 在发布之后失败。"""
-    users: dict[str, list[str]] = {}
-    for workflow in ("ci.yml", "release.yml"):
-        for job_id, job in _jobs(workflow).items():
-            steps = job.get("steps", [])
-            at = [i for i, s in enumerate(steps) if "image_gate.sh" in s.get("run", "") or "worker_labels.py" in s.get("run", "")]
-            if not at:
-                continue
-            users.setdefault(workflow, []).append(job_id)
-            uv = [i for i, s in enumerate(steps) if _is_setup_uv(s)]
-            assert uv and min(uv) < min(at), f"{workflow} 的 {job_id} 要在算两个标注参数之前装 uv"
-    assert users == {"ci.yml": ["image-gate"], "release.yml": ["image-gate", "images"]}
+_BUILD_ACTIONS = ("docker/build-push-action@", "docker/bake-action@", "docker/setup-buildx-action@")
+_BUILD_SCRIPTS = ("image_gate.sh", "worker_labels.py", "stage_artifact.sh", "check_image_labels.sh")
+# docker CLI 构建镜像的各种写法：`docker build`、`docker image build`、`docker builder build`、`docker buildx build`（及其别名
+# `docker buildx b`）、`docker buildx bake`、`docker compose build`；`docker buildx imagetools …` 只查询、不构建。
+_DOCKER_BUILD = re.compile(r"\bdocker\s+(?:(?:buildx|image|builder|compose)\s+)?(?:build|bake|b)\b")
 
 
-def test_release_images_job_computes_both_label_args_before_pushing_with_them():
-    steps = _jobs("release.yml")["images"]["steps"]
-    install = _step_at(steps, "构建安装阶段", lambda s: s.get("with", {}).get("target") == "worker-index")
-    uv = _step_at(steps, "装 uv", _is_setup_uv)
-    labels = _step_at(steps, "算两个标注的取值", lambda s: "worker_labels.py" in s.get("run", ""))
-    push = _step_at(steps, "推送", lambda s: s.get("id") == "push")
-    assert install < uv < labels < push
-    iw, pw = steps[install]["with"], steps[push]["with"]
-    assert steps[install]["uses"] == steps[push]["uses"]
-    assert iw["load"] is True and iw["push"] is False, "安装阶段的镜像要载入本机，docker run 才找得到"
-    assert iw["tags"].startswith("gherkai-worker-${{ matrix.engine }}:"), "安装阶段的构建要打一个本地 tag，worker_labels.py 在它里面执行能力自述"
-    probe_ref = iw["tags"].replace("${{ matrix.engine }}", "${ENGINE}")
-    assert steps[labels]["env"] == {"ENGINE": "${{ matrix.engine }}"}
-    assert steps[labels]["run"].strip() == (
-        f'uv run --no-project python .github/scripts/worker_labels.py "${{ENGINE}}" "{probe_ref}" >> "$GITHUB_ENV"')
-
-    m = _labels_mod()
-    pushed = _list_input(pw["build-args"])
-    assert pushed[-2:] == [m.PROTOCOL_VERSION_ARG, m.CAPABILITIES_ARG], (
-        "推送那次构建的 build-args 要带两个标注参数、只给名字（取值由上一步写进环境变量）")
-    # 标注是从安装阶段那次构建出的镜像里算出的：两次的来源参数与构建输入不同，推出去的 worker 就不是算标注的那一份，
-    # 或者安装阶段装不上 worker、这一段在发布之后失败。
-    assert _list_input(iw["build-args"]) == pushed[:-2]
-    for key in ("context", "file", "platforms"):
-        assert iw[key] == pw[key], key
+def _builds_an_image(step: dict) -> bool:
+    run = step.get("run", "")
+    return (str(step.get("uses", "")).startswith(_BUILD_ACTIONS) or any(s in run for s in _BUILD_SCRIPTS)
+            or _DOCKER_BUILD.search(run) is not None)
 
 
-def test_release_images_job_skips_every_build_step_when_the_version_image_exists():
-    """版本镜像已存在时，查询那一步之后的各步都跳过：否则算标注那一步找不到安装阶段的镜像，重新运行的 images job 失败。"""
-    steps = _jobs("release.yml")["images"]["steps"]
-    exists = _step_at(steps, "查版本镜像在不在", lambda s: s.get("id") == "exists")
-    after = steps[exists + 1:]
-    assert after
-    for s in after:
-        assert s.get("if") == _SKIP_IF, f"{s.get('name') or s.get('uses')} 没有带版本镜像已存在时跳过的条件"
+@pytest.mark.parametrize("step, builds", [
+    ({"run": "docker build -t x ."}, True),
+    ({"run": "docker image build -t x ."}, True),
+    ({"run": "docker builder build -t x ."}, True),
+    ({"run": "docker buildx build --platform linux/amd64 -f engines/novaact/Dockerfile --load -t x dist"}, True),
+    ({"run": "docker buildx b -t x ."}, True),
+    ({"run": "docker buildx bake worker"}, True),
+    ({"run": "docker compose build"}, True),
+    ({"run": "set -euo pipefail\ndocker  buildx\tbuild ."}, True),
+    ({"uses": "docker/build-push-action@v7.3.0"}, True),
+    ({"uses": "docker/bake-action@v6.0.0"}, True),
+    ({"uses": "docker/setup-buildx-action@v4.3.0"}, True),
+    ({"run": 'bash .github/scripts/image_gate.sh novaact "${RUNNER_TEMP}/gate-input"'}, True),
+    ({"run": "uv run --no-project python .github/scripts/worker_labels.py novaact img"}, True),
+    ({"run": "bash .github/scripts/stage_artifact.sh novaact dist ctx"}, True),
+    ({"run": "bash .github/scripts/check_image_labels.sh img"}, True),
+    ({"run": 'docker buildx imagetools inspect "${IMAGE}:${VERSION}"'}, False),
+    ({"run": "docker image inspect --format '{{json .Config.Labels}}' img"}, False),
+    ({"run": "docker run --rm img --capabilities"}, False),
+    ({"run": "docker buildx ls"}, False),
+    ({"uses": "docker/login-action@v4.6.0"}, False),
+], ids=lambda v: None if isinstance(v, bool) else (v.get("run") or v.get("uses")))
+def test_the_check_for_image_builds_recognizes_these_steps(step, builds):
+    """下一条用例认构建步的判断：各种构建镜像的写法都认得出，只查询镜像的写法不误认。"""
+    assert _builds_an_image(step) is builds
+
+
+def test_no_workflow_builds_a_worker_image_outside_the_action():
+    """镜像构建只有一条路径：各条工作流里没有别的步骤构建镜像、装 buildx、算两个标注的取值或执行本机构建与两个共用脚本。images job
+    查询版本镜像那一步（`docker buildx imagetools inspect`）不算构建。"""
+    assert not _builds_an_image(_images_step("版本镜像已存在则跳过（版本 tag 不可变）"))
+    found = [(workflow, job_id, step.get("name") or step.get("uses"))
+             for workflow in _WORKFLOW_FILES for job_id, job in _jobs(workflow).items()
+             for step in job.get("steps", []) if _builds_an_image(step)]
+    assert found == []
+
+
+_GATE_STRATEGY = {"fail-fast": False, "matrix": {"include": [{"engine": "novaact", "artifact": "dist"},
+                                                             {"engine": "midscene", "artifact": "npm-tarball"}]}}
+_GATE_DOWNLOAD = {"uses": "actions/download-artifact@v8.0.1",
+                  "with": {"name": "${{ matrix.artifact }}", "path": "${{ runner.temp }}/gate-input"}}
+
+
+@pytest.mark.parametrize("workflow, expected", [
+    ("ci.yml", {"name": "image gate ${{ matrix.engine }}（local 态，不推送）", "needs": ["node", "build-smoke"],
+                "runs-on": "ubuntu-latest", "strategy": _GATE_STRATEGY,
+                "steps": [{"uses": "actions/checkout@v7.0.1"}, _GATE_DOWNLOAD,
+                          _gate_call("${{ needs.build-smoke.outputs.version }}")]}),
+    ("release.yml", {"name": "image gate ${{ matrix.engine }}", "needs": "build", "runs-on": "ubuntu-latest",
+                     "permissions": {"contents": "read"}, "strategy": _GATE_STRATEGY,
+                     "steps": [{"uses": "actions/checkout@v7.0.1", "with": {"persist-credentials": False}}, _GATE_DOWNLOAD,
+                               _gate_call("${{ needs.build.outputs.version }}")]}),
+])
+def test_the_image_gate_jobs_check_out_download_the_artifact_and_call_the_action(workflow, expected):
+    """整份 job 比。action 从检出的工作区读脚本与 Dockerfile：调用之前先 checkout；产物下载到的目录就是交给 action 的产物目录；两个引擎
+    各自给出结果、互不取消。job 与各步都不带条件、不带 continue-on-error：任一引擎的 gate 失败，job 即失败。"""
+    assert _jobs(workflow)["image-gate"] == expected
+
+
+def test_publishing_to_pypi_and_npm_waits_for_the_image_gate():
+    """① PyPI 与 ② npm 都依赖 image-gate，条件只看仓库：任一引擎的 gate 失败，两个发布 job 都不执行（条件里没有 always() 这类在依赖
+    失败之后照样执行的写法）。"""
+    jobs = _jobs("release.yml")
+    assert {job: {key: jobs[job].get(key) for key in ("needs", "if")} for job in ("pypi", "npm")} == {
+        "pypi": {"needs": ["build", "image-gate"], "if": "github.repository == 'zhiyanliu/gherkai'"},
+        "npm": {"needs": ["build", "image-gate"], "if": "github.repository == 'zhiyanliu/gherkai'"},
+    }
+
+
+def test_the_ci_image_gate_takes_the_version_computed_by_the_daily_build():
+    """版本取自已核过的产物：算版本那一步排在产物校验之后，经 build-smoke 的输出交给 image-gate。算版本那一步的脚本由下一条用例执行，
+    这里只比它的其余键。"""
+    jobs = _jobs("ci.yml")
+    assert jobs["build-smoke"]["outputs"] == {"version": "${{ steps.version.outputs.version }}"}
+    assert jobs["image-gate"]["needs"] == ["node", "build-smoke"]
+    steps = jobs["build-smoke"]["steps"]
+    [check] = [i for i, s in enumerate(steps) if "check_dist_metadata.py --dist dist" in s.get("run", "")]
+    [version] = [i for i, s in enumerate(steps) if s.get("id") == "version"]
+    assert check < version, "版本取自已核过的产物"
+    assert _scripts_masked([steps[version]], {"version"}) == [{
+        "name": "日常构建算出的版本（镜像 gate 写进 OCI 标注 org.opencontainers.image.version）", "id": "version",
+        "run": _SCRIPT_NOT_COMPARED}]
+
+
+def test_the_ci_version_step_reads_the_version_from_the_novaact_wheel_name(tmp_path):
+    """日常提交上算出的版本带开发段与本地段：原样取出 wheel 文件名里的版本段。"""
+    [step] = [s for s in _jobs("ci.yml")["build-smoke"]["steps"] if s.get("id") == "version"]
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    for name in ("gherkai_worker_novaact-1.4.9.post16.dev0+g1a2b3c4-py3-none-any.whl",
+                 "gherkai_worker_novaact-1.4.9.post16.dev0+g1a2b3c4.tar.gz",
+                 "gherkai_core-1.4.9.post16.dev0+g1a2b3c4-py3-none-any.whl"):
+        (dist / name).write_text("x", encoding="utf-8")
+    out = tmp_path / "github_output"
+    out.write_text("", encoding="utf-8")
+    got = process_exit(["bash", "-e", "-c", step["run"]], env=worker_env(GITHUB_OUTPUT=str(out)), cwd=tmp_path, timeout=60)
+    assert (got, out.read_text(encoding="utf-8")) == (WorkerExit(0, "", ""), "version=1.4.9.post16.dev0+g1a2b3c4\n")
+
+
+def test_release_images_job_keeps_only_its_own_steps_around_the_action_and_skips_it_when_the_version_image_exists():
+    """整份 job 比。留在 images job 里的是只属 ③ 的五步（等索引可见、算镜像 tag、登录、版本镜像已存在则跳过、记 digest）；版本镜像已存在
+    时 action 与记 digest 都跳过，digest 取自查询结果，构建时取自 action 的输出。除这两步之外没有一步带条件，没有一步带
+    continue-on-error：查询失败时 job 停下，不误入构建、覆盖不可变的版本 tag。查询与记 digest 两步的脚本由下面执行它们的用例核对，
+    算镜像 tag 的脚本（latest 的判定）不在本文件之内，这三步只比其余的键。"""
+    job = _jobs("release.yml")["images"]
+    assert {**job, "steps": _scripts_masked(job["steps"], {"meta", "exists", "记 digest"})} == {
+        "name": "base image ${{ matrix.engine }}", "needs": ["build", "pypi", "npm"], "runs-on": "ubuntu-latest",
+        "permissions": {"contents": "read", "packages": "write"},
+        "strategy": {"fail-fast": False, "matrix": {"include": [
+            {"engine": "novaact", "index": "pypi", "package": "gherkai-worker-novaact"},
+            {"engine": "midscene", "index": "npm", "package": "@gherkai/worker-midscene"}]}},
+        "steps": [
+            {"uses": "actions/checkout@v7.0.1", "with": {"persist-credentials": False}},
+            {"name": "等索引可见",
+             "run": 'bash .github/scripts/wait_for_index.sh "${{ matrix.index }}" "${{ matrix.package }}" "${VERSION}"',
+             "env": {"VERSION": "${{ needs.build.outputs.version }}"}},
+            {"name": "算镜像 tag", "id": "meta", "run": _SCRIPT_NOT_COMPARED,
+             "env": {"ENGINE": "${{ matrix.engine }}", "VERSION": "${{ needs.build.outputs.version }}"}},
+            {"uses": "docker/login-action@v4.6.0",
+             "with": {"registry": "ghcr.io", "username": "${{ github.actor }}", "password": "${{ secrets.GITHUB_TOKEN }}"}},
+            {"name": "版本镜像已存在则跳过（版本 tag 不可变）", "id": "exists", "run": _SCRIPT_NOT_COMPARED,
+             "env": {"IMAGE": "${{ steps.meta.outputs.image }}", "VERSION": "${{ needs.build.outputs.version }}"}},
+            _PUSH_CALL,
+            {"name": "记 digest", "if": _SKIP_IF, "run": _SCRIPT_NOT_COMPARED,
+             "env": {"IMAGE": "${{ steps.meta.outputs.image }}", "VERSION": "${{ needs.build.outputs.version }}",
+                     "DIGEST": "${{ steps.build.outputs.digest }}"}},
+        ]}
+
+
+def _images_step(name: str) -> dict:
+    [step] = [s for s in _jobs("release.yml")["images"]["steps"] if s.get("name") == name]
+    return step
+
+
+def _run_images_step(name: str, tmp_path: Path, env: dict[str, str]) -> tuple[WorkerExit, str, str]:
+    out, summary = tmp_path / "github_output", tmp_path / "step_summary"
+    out.write_text("", encoding="utf-8")
+    summary.write_text("", encoding="utf-8")
+    got = process_exit(["bash", "-e", "-c", _images_step(name)["run"]],
+                       env=worker_env(GITHUB_OUTPUT=str(out), GITHUB_STEP_SUMMARY=str(summary), **env), cwd=tmp_path, timeout=60)
+    return got, out.read_text(encoding="utf-8"), summary.read_text(encoding="utf-8")
+
+
+def _fake_imagetools(tmp_path: Path, *, stdout: str, stderr: str, code: int) -> str:
+    """PATH 上的 docker 替身：只认 `buildx imagetools inspect <引用>`，打印给定的输出并以给定的退出码结束。返回新的 PATH。"""
+    bindir = tmp_path / "imagetools-bin"
+    bindir.mkdir()
+    _write_exec(bindir / "docker", f"""#!{sys.executable}
+import sys
+assert sys.argv[1:4] == ["buildx", "imagetools", "inspect"] and len(sys.argv) == 5, sys.argv
+sys.stdout.write({stdout!r})
+sys.stderr.write({stderr!r})
+sys.exit({code})
+""")
+    return f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}"
+
+
+_IMAGE_ENV = {"IMAGE": "ghcr.io/o/gherkai-worker-novaact", "VERSION": "1.5.0"}
+
+
+def test_an_existing_version_image_is_skipped_and_its_digest_taken_from_the_query(tmp_path):
+    path = _fake_imagetools(tmp_path, code=0, stderr="", stdout=(
+        "Name:      ghcr.io/o/gherkai-worker-novaact:1.5.0\n"
+        "MediaType: application/vnd.oci.image.manifest.v1+json\n"
+        "Digest:    sha256:1111\n"))
+    assert _run_images_step("版本镜像已存在则跳过（版本 tag 不可变）", tmp_path, {**_IMAGE_ENV, "PATH": path}) == (
+        WorkerExit(0, "::notice::ghcr.io/o/gherkai-worker-novaact:1.5.0 已存在，跳过构建（版本 tag 不可变）\n", ""),
+        "skip=true\n", "- `ghcr.io/o/gherkai-worker-novaact:1.5.0` 已存在 → `sha256:1111`（未重建）\n")
+
+
+def test_a_missing_version_image_goes_on_to_the_build(tmp_path):
+    path = _fake_imagetools(tmp_path, code=1, stdout="",
+                            stderr="ERROR: ghcr.io/o/gherkai-worker-novaact:1.5.0: not found\n")
+    assert _run_images_step("版本镜像已存在则跳过（版本 tag 不可变）", tmp_path, {**_IMAGE_ENV, "PATH": path}) == (
+        WorkerExit(0, "", ""), "skip=false\n", "")
+
+
+def test_a_failed_query_for_the_version_image_stops_the_job(tmp_path):
+    """网络或鉴权错误不当作「不存在」：否则查询失败时误入构建、覆盖已发行的版本镜像。"""
+    path = _fake_imagetools(tmp_path, code=1, stdout="", stderr="ERROR: unauthorized\n")
+    assert _run_images_step("版本镜像已存在则跳过（版本 tag 不可变）", tmp_path, {**_IMAGE_ENV, "PATH": path}) == (
+        WorkerExit(1, "::error::查询 ghcr.io/o/gherkai-worker-novaact:1.5.0 失败：ERROR: unauthorized\n", ""), "", "")
+
+
+@pytest.mark.parametrize("digest, expected", [
+    ("sha256:2222", (WorkerExit(0, "", ""), "", "- `ghcr.io/o/gherkai-worker-novaact:1.5.0` → `sha256:2222`\n")),
+    ("", (WorkerExit(1, (
+        "::error::镜像构建 action 没有交回 ghcr.io/o/gherkai-worker-novaact:1.5.0 的 digest，记不下推出的是哪一份。查看上一步"
+        "「index 态构建并推送」的日志，再单独重新运行这个 job：镜像已推送时，重新运行在「版本镜像已存在则跳过」一步跳过构建、从查询结果"
+        "记下 digest；没有推送时重新构建并推送\n"), ""), "", "")),
+], ids=["from-the-action", "action-gave-none"])
+def test_the_built_image_digest_is_taken_from_the_action_output(tmp_path, digest, expected):
+    """digest 缺失时说明怎样补救：单独重新运行这个 job，已推送的版本镜像在查询那一步被认出、从查询结果记下 digest
+    （test_an_existing_version_image_is_skipped_and_its_digest_taken_from_the_query）。"""
+    assert _run_images_step("记 digest", tmp_path, {**_IMAGE_ENV, "DIGEST": digest}) == expected

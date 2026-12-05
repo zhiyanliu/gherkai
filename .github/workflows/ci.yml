@@ -1,10 +1,10 @@
 name: ci
 
 # push/PR 的常规检查。与 release.yml 的关系：这里运行的 `uv build --all-packages` smoke 用的是
-# **同一份**产物校验脚本（.github/scripts/check_dist_metadata.py），发布 gate 演练执行同一份版本号与已发行数据版本文件的检查
-# （.github/scripts/check_released_data_versions.py），镜像 gate 用的是同一份构建脚本（.github/scripts/image_gate.sh），
-# 发布链上这几道 gate 因此都不会是「第一次运行」——打包元数据 / metadata hook、已发行数据版本文件的改动、
-# Dockerfile 与冒烟的回归在日常提交就暴露，不必等推 tag（ADR 0037 决策 8）。
+# **同一份**产物校验脚本（.github/scripts/check_dist_metadata.py），发布 gate 演练执行同一份版本号递增的检查
+# （.github/scripts/check_release_version.py），镜像 gate 调的是同一个镜像构建 action（.github/actions/build-worker-image，
+# release.yml 的镜像 gate 与正式推送也调它），发布链上这几道 gate 因此都不会是「第一次运行」——打包元数据 / metadata hook、
+# Dockerfile、冒烟与镜像构建 action 的回归在日常提交就暴露，不必等推 tag（ADR 0037 决策 8）。
 on:
   push:
     branches: ['**'] # 任何分支的 push 都会运行（本仓库开发在 feat/* 分支上、无常驻 main）；tag push 不进这里（branches 过滤已排除），发布链见 release.yml
@@ -98,6 +98,8 @@ jobs:
   build-smoke:
     name: uv build --all-packages（打包元数据 smoke）
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -117,6 +119,17 @@ jobs:
         # （ADR 0037 决策 2b：非 tag commit / 脏树带 `+` 本地段），与 tag 无从比对；这里只校内部一致性。
         run: uv run --no-project python .github/scripts/check_dist_metadata.py --dist dist
 
+      - name: 日常构建算出的版本（镜像 gate 写进 OCI 标注 org.opencontainers.image.version）
+        id: version
+        # 上一步已核过全部产物同一个版本、每个成员恰有一份：取 novaact 的 wheel，文件名里的版本段就是它（wheel 文件名的各段以 `-`
+        # 分隔，版本里没有 `-`）。
+        run: |
+          set -euo pipefail
+          wheels=(dist/gherkai_worker_novaact-*.whl)
+          name="$(basename "${wheels[0]}")"
+          version="${name#gherkai_worker_novaact-}"
+          echo "version=${version%%-*}" >> "$GITHUB_OUTPUT"
+
       # 镜像 gate 只取其中 novaact 的 wheel；仍上传整个 dist/，与 release.yml 的 dist artifact 结构一致，两边的 image-gate job 因此写法相同。
       - uses: actions/upload-artifact@v7.0.1
         with:
@@ -130,17 +143,16 @@ jobs:
         # release.yml 的 gate。日常 CI 由此照出「干净 tag commit 也算出带 +local 版本」这类回归（曾因 pyproject
         # 显式 `metadata = true` 埋下、只有推送正式版本 tag 时才会失败，ADR 0037 决策 2b），不必等到发布日。
         # 产物落 /tmp：dist/ 里已有上一步构建出的非纯净版本产物，与本步的 99.0.0 混放会被产物校验判成「同一成员多个版本」。
-        # 打下 tag 之后、构建之前，执行与 release.yml 相同的版本号与已发行数据版本文件的检查（ADR 0037 决策 7 护栏的「簿记」一项）：
-        # v99.0.0 大于任何已发行的 tag，第一步总是通过；第二步拿本提交对照版本号最大的已发行 tag，已发行的数据版本文件被改在日常
-        # 提交上就失败。分支还没有合入最新一次发行时，那次发行新增的文件本提交里没有，这一步同样失败，先合入那次发行。
-        # 上面 checkout 的 fetch-depth: 0 取回远端的全部 tag，这一步看得到每一个已发行的 tag。
+        # 打下 tag 之后、构建之前，执行与 release.yml 相同的版本号递增检查（ADR 0037 决策 8「tag 触发全链」）：v99.0.0 大于任何
+        # 已发行的 tag，这一步总是通过，演练的是它在日常提交上照常执行；上面 checkout 的 fetch-depth: 0 取回远端的全部 tag。
+        # v99.0.0 合乎正式 tag 的形态，只打在本地检出里、用完即删、不推送：推到远端会挡住之后每一个较小的版本号。
         run: |
           set -euo pipefail
           if [ -n "$(git status --porcelain)" ]; then
             echo "::error::工作树不干净，gate 演练无意义："; git status --porcelain; exit 1
           fi
           git -c user.email=ci@localhost -c user.name=ci tag -a v99.0.0 -m "ci gate rehearsal (local only)"
-          uv run --no-project python .github/scripts/check_released_data_versions.py --tag v99.0.0
+          uv run --no-project python .github/scripts/check_release_version.py --tag v99.0.0
           uv build --all-packages --out-dir /tmp/dist-rehearsal
           uv run --no-project python .github/scripts/check_dist_metadata.py \
             --dist /tmp/dist-rehearsal --expect-version 99.0.0
@@ -148,9 +160,10 @@ jobs:
 
   image-gate:
     # 与 release.yml 的 image-gate 同一道 gate（ADR 0037 决策 8「发布前镜像 gate」条）：用日常构建的产物（build-smoke 的
-    # wheel、node job 打出的 tarball）按 local 态构建两个基础镜像，不推送；构建逻辑在 .github/scripts/image_gate.sh，两边共用。
-    # 每次都运行、不按路径过滤：输入不止 engines/（根 pyproject 的 workspace 配置、.github/scripts/、workflow 本身也是），
-    # 上游基础镜像的移动 tag 与第三方传递依赖的新版本也不随任何提交出现，路径过滤看不到（理由与重议条件见同一条 ADR）。
+    # wheel、node job 打出的 tarball）按 local 态构建两个基础镜像，不推送，读回镜像上的两个标注比对；与 release.yml 的镜像 gate
+    # 与正式推送调同一个镜像构建 action（.github/actions/build-worker-image），三处只差安装来源、推不推送与 tags。
+    # 每次都运行、不按路径过滤：输入不止 engines/（根 pyproject 的 workspace 配置、.github/scripts/、.github/actions/、workflow
+    # 本身也是），上游基础镜像的移动 tag 与第三方传递依赖的新版本也不随任何提交出现，路径过滤看不到（理由见同一条 ADR）。
     name: image gate ${{ matrix.engine }}（local 态，不推送）
     needs: [node, build-smoke]
     runs-on: ubuntu-latest
@@ -170,13 +183,13 @@ jobs:
           name: ${{ matrix.artifact }}
           path: ${{ runner.temp }}/gate-input
 
-      # image_gate.sh 用 uv 执行 worker_labels.py，算出两个镜像标注的取值（协议版本取自 core 的常量）。
-      - uses: astral-sh/setup-uv@v10.0.1
+      - name: local 态构建 + 冒烟 + 读回两个镜像标注（不推送）
+        uses: ./.github/actions/build-worker-image
         with:
-          version: ${{ env.UV_VERSION }}
-          python-version: ${{ env.PYTHON_VERSION }}
-
-      - name: local 态构建 + 冒烟（不推送）
-        run: bash .github/scripts/image_gate.sh "${ENGINE}" "${RUNNER_TEMP}/gate-input"
-        env:
-          ENGINE: ${{ matrix.engine }}
+          engine: ${{ matrix.engine }}
+          source: local
+          artifact-dir: ${{ runner.temp }}/gate-input
+          push: false
+          tags: gherkai-worker-${{ matrix.engine }}:gate
+          oci-version: ${{ needs.build-smoke.outputs.version }}
+          oci-revision: ${{ github.sha }}

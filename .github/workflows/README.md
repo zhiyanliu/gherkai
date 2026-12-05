@@ -9,8 +9,8 @@
 
 | 文件 | 触发 | 作用 |
 |---|---|---|
-| `ci.yml` | push 任意分支 / 所有 PR / 手动 | ① `uv sync --locked` + 根 `pytest`（全 workspace 成员，含 deploy_aws 的 CDK synth 测试）；② midscene `npm ci && npm run build && npm test`，再 `npm pack` 出 tarball；③ `uv build --all-packages` smoke + 产物校验 + 发布 gate 演练（打本地临时 tag `v99.0.0`、不 push：先执行版本号与已发行数据版本文件的检查，再构建，版本必须逐字等于 tag）；④ 镜像 gate：用 ② 的 tarball 与 ③ 的 wheel 按 local 态构建两个基础镜像（不推送），每次都运行、不按路径过滤 |
-| `release.yml` | push tag `v*` | gate（tag 形态 + 版本号大于已有的正式发行 tag、已发行的数据版本文件没有改动 + CHANGELOG.md 有本版节 + 根 README 的 skill 安装命令钉本版 tag + 产物校验：算出的版本与 tag 一致等，断言清单见 `.github/scripts/check_dist_metadata.py` 的文件头）→ 镜像 gate（用将要发布的 wheel 与 tarball 按 local 态构建两个基础镜像，不推送）→ ① PyPI → ② npm → ③ GHCR 基础镜像 → ④ GitHub Release（正文由 `.github/scripts/release_notes.py` 从 CHANGELOG.md 渲染） |
+| `ci.yml` | push 任意分支 / 所有 PR / 手动 | ① `uv sync --locked` + 根 `pytest`（全 workspace 成员，含 deploy_aws 的 CDK synth 测试）；② midscene `npm ci && npm run build && npm test`，再 `npm pack` 出 tarball；③ `uv build --all-packages` smoke + 产物校验 + 发布 gate 演练（打本地临时 tag `v99.0.0`、不 push：先执行版本号递增的检查，再构建，版本必须逐字等于 tag）；④ 镜像 gate：用 ② 的 tarball 与 ③ 的 wheel 经镜像构建 action 按 local 态构建两个基础镜像（不推送），每次都运行、不按路径过滤 |
+| `release.yml` | push tag `v*` | gate（tag 形态 + 版本号大于已有的正式发行 tag + CHANGELOG.md 有本版节 + 根 README 的 skill 安装命令钉本版 tag + 产物校验：算出的版本与 tag 一致等，断言清单见 `.github/scripts/check_dist_metadata.py` 的文件头）→ 镜像 gate（用将要发布的 wheel 与 tarball 按 local 态构建两个基础镜像，不推送）→ ① PyPI → ② npm → ③ GHCR 基础镜像 → ④ GitHub Release（正文由 `.github/scripts/release_notes.py` 从 CHANGELOG.md 渲染） |
 | `pages.yml` | push 改动 `docs/diagrams/**` 或 `pages.yml` 自身（只在默认分支部署）/ 手动 | 只把 `docs/diagrams/` 原样上传 GitHub Pages（`index.html` + 已入库的可交互 HTML + SVG，不做任何构建）；Pages 的 build type 已切为 workflow，不再从分支根目录做 Jekyll 构建（ADR 0045 决策七） |
 
 发布是**一个动作**：`git tag vX.Y.Z && git push origin vX.Y.Z`。版本真源只有 git tag
@@ -20,33 +20,37 @@
 ### `release.yml` 的 job 图与重新运行语义
 
 ```
-build（gate：tag 形态 → 版本号递增与已发行数据版本文件 → CHANGELOG 与 README；uv build --all-packages + 产物校验 + npm version <tag> → npm ci → build → npm pack；Python 产物与 tarball 各上传一个 artifact）
- └─▶ image-gate（matrix novaact/midscene：local 态构建 + 冒烟（含两个镜像标注与能力自述的核对），不推送）
+build（gate：tag 形态 → 版本号递增 → CHANGELOG 与 README；uv build --all-packages + 产物校验 + npm version <tag> → npm ci → build → npm pack；Python 产物与 tarball 各上传一个 artifact）
+ └─▶ image-gate（matrix novaact/midscene：经镜像构建 action 以 local 态构建 + 冒烟（构建参数与能力自述的核对），读回两个镜像标注比对，不推送）
       ├─▶ pypi   （needs: build + image-gate；download artifact → attest-action 生成 PEP 740 → uv publish，OIDC 免密）
       ├─▶ npm    （needs: build + image-gate；npm publish <build 定稿的 tarball>，trusted publishing、provenance 自动）
       │
-      └─▶ images （needs: build + pypi + npm；matrix novaact/midscene，index 态：先构建安装阶段算出两个镜像标注的取值，再构建并推送 → GHCR）
+      └─▶ images （needs: build + pypi + npm；matrix novaact/midscene：经镜像构建 action 以 index 态构建并推送 → GHCR）
            └─▶ release（GitHub Release：正文 = CHANGELOG.md 本版节 + 装法块，文档链接固定到 tag）
 ```
 
-- **版本号递增与已发行数据版本文件的检查排在构建之前**（`.github/scripts/check_released_data_versions.py`；规则见 ADR 0037 决策 7
-  「加号的纪律」护栏的「簿记」一项）：本 tag 的版本号必须大于仓库里其它每一个 `vX.Y.Z` tag；版本号排在本 tag 之前的最近一个
-  `vX.Y.Z` tag 里 `core/tests/data_versions/` 下的文件，本 tag 所在的提交里必须都在、逐字节相同（新增文件不受限）。任一步不满足，
-  build job 在构建之前失败，下游各 job 都不运行。它要看到全部 tag，依赖 build job 的 `fetch-depth: 0`；浅克隆时脚本以退出码 2 拒绝检查。
-  `ci.yml` 的发布 gate 演练在打下本地 tag `v99.0.0` 之后执行同一项检查，第二步拿本提交对照版本号最大的已发行 tag。
-  分支还没有合入最新一次发行时（起点早于那次发行），那次发行新增的文件本提交里没有，演练同样失败，说明里列出的是这些文件：
-  先合入那次发行，不要把文件逐个 checkout 进来。
+- **版本号递增的检查排在构建之前**（`.github/scripts/check_release_version.py`；规则见 ADR 0037 决策 8「tag 触发全链」）：
+  本 tag 的版本号必须大于仓库里其它每一个 `vX.Y.Z` tag，否则 build job 在构建之前失败，下游各 job 都不运行；给较旧的发行线补发
+  不支持。它要看到全部 tag，依赖 build job 的 `fetch-depth: 0`；浅克隆时脚本以退出码 2 拒绝检查。
+  `ci.yml` 的发布 gate 演练在打下本地 tag `v99.0.0` 之后执行同一项检查：`v99.0.0` 大于任何已发行的 tag，这一步总是通过，演练的是它在
+  日常提交上照常执行。这个 tag 只打在 CI 的本地检出里、用完即删；万一推到远端，它会挡住之后每一个较小的版本号，要先删掉它。
 - **发版次序**：按版本号递增、一次只发一个版本，上一个 tag 的发布链结束之后再打下一个。打了而没有发出任何产物的 tag
   （gate 失败，要改提交或换版本号重发）先从远端与本地删去（`git push --delete origin vX.Y.Z && git tag -d vX.Y.Z`）再重发：
-  留着它，同号打不上 tag，换版本号时它又成了下一次检查对照的「上一个发行」。
+  留着它，同号打不上 tag。版本号递增的检查只证明数值递增，不证明 tag 打在哪个分支上。
 - **`image-gate` 排在不可逆发布之前**（ADR 0037 决策 8「发布前镜像 gate」）：PyPI 与 npm 的同一版本号都不能重发，
   而 `images` 排在两者之后，Dockerfile、冒烟或 worker 包内容的回归若到 `images` 才暴露，重新运行用的仍是同一份
   Dockerfile 与同一份已发行包，只能另发新版本。gate 装的是将要发布的同一份产物：novaact 用 build job 产出、`pypi` 将上传的 wheel，
   midscene 用 build job 打出、`npm` 将发布的 tarball（`npm` job 不重新构建）。任一引擎失败，`pypi` / `npm` 都不运行，
   PyPI、npm、GHCR 上都还没有这个版本。
-- **`image-gate` 覆盖不到的**：Dockerfile 的 index 态安装分支、「等索引可见」、GHCR 推送，以及 `images` 里经
-  build-push-action 把两个镜像标注的取值交给 buildx 的那一环（两边都把取值设成环境变量、`--build-arg` 只给名字；gate 由 docker
-  直接从环境变量取值，不经过 build-push-action）；第三方传递依赖在
+- **三处走同一个镜像构建 action**（`.github/actions/build-worker-image/action.yml`，ADR 0037 决策 8「三处走同一条构建路径」）：
+  `ci.yml` 的 `image-gate`、`release.yml` 的 `image-gate` 与 `images` 都调它，差别只在输入——安装来源（local 装产物目录里的
+  wheel 或 tarball，build context 是只放那一个产物的临时目录；index 按版本装索引上已发行的包，build context 是引擎目录）、推不推送、
+  推到哪些 tag；OCI 标注的 version 与 revision 由调用方给（日常 CI 是日常构建算出的版本，发布链是 tag 的版本；revision 都是
+  `github.sha`）。action 依次装 buildx、准备 build context、只构建安装阶段并载入本机、装 uv、在这份镜像里执行
+  `.github/scripts/worker_labels.py` 算出两个镜像标注的取值、带着它们构建整份 Dockerfile；不推送时再读回镜像上的两个标注、与传入的
+  取值逐字比对，推送时不读回，把推出的 digest 作为输出交回。`images` job 里只留只属发布链 ③ 的五步：等索引可见、算镜像 tag、
+  登录 GHCR、版本镜像已存在则跳过、记 digest（取自 action 的输出；版本镜像已存在时 digest 取自查询结果）。
+- **`image-gate` 覆盖不到的**：Dockerfile 的 index 态安装分支、「等索引可见」、GHCR 推送；第三方传递依赖在
   gate 与 `images` 各解析一次，不保证结果相同。这几类失败仍在 `images` 才暴露。GHCR 包可见性不由任何 job 检查，
   见下文「一次性人工前置」第 4 步。
 - **build job 里 npm 的版本改写与打包（`npm version` 到 `npm pack`）排在 `uv build` 与产物校验之后**：`npm version`
@@ -164,10 +168,10 @@ uv run --no-project python .github/scripts/check_dist_metadata.py --dist dist
 WAIT_ATTEMPTS=1 bash .github/scripts/wait_for_index.sh pypi packaging 24.2
 WAIT_ATTEMPTS=1 bash .github/scripts/wait_for_index.sh npm @midscene/web 1.9.8
 
-# 4) 版本号与已发行数据版本文件的检查（与 ci.yml 的演练相同：先取回远端的全部 tag，在 HEAD 上打本地 tag，查完删掉；
-#    查的是已提交的内容，不含工作区里未提交的改动；整条命令的退出码就是检查的退出码：0 可以发行、1 不能发行、2 无法检查）
+# 4) 版本号递增的检查（与 ci.yml 的演练相同：先取回远端的全部 tag，在 HEAD 上打本地 tag，查完删掉；
+#    整条命令的退出码就是检查的退出码：0 可以发行、1 不能发行、2 无法检查）
 git fetch --tags origin
-git tag v99.0.0 && (uv run --no-project python .github/scripts/check_released_data_versions.py --tag v99.0.0; rc=$?; git tag -d v99.0.0; exit $rc)
+git tag v99.0.0 && (uv run --no-project python .github/scripts/check_release_version.py --tag v99.0.0; rc=$?; git tag -d v99.0.0; exit $rc)
 ```
 
 **只有向本仓库推送正式 tag 才能验证的**：trusted publishing 的 OIDC 交换、attestation 真的落到 PyPI 上、
@@ -176,23 +180,27 @@ npm provenance（以 tarball 发布时是否照常附带）、GHCR 推送与包�
 ## 两态基础镜像 Dockerfile 的本地态 build（不发行也能验镜像）
 
 `release.yml` 的 `images` job 用 index 态（按 tag 版本装已发行包）；两个工作流的 `image-gate` 用 local 态，装的是同一次构建出的 wheel 与 tarball，
-构建逻辑共用 `.github/scripts/image_gate.sh <novaact|midscene> <产物目录>`（只把目录里匹配的那一个产物拷进临时 build context），本地复现 gate 用同一条命令。在发行前验证镜像内容，同样用这条命令以 local 态装入本地构建的产物（要 docker 与 uv）——产物的构建命令
-见各 `engines/*/Dockerfile` 头注释（`uv build --package gherkai-worker-novaact` 出 wheel、`npm pack` 出 tarball）。
+三处都经镜像构建 action。本机构建用 `.github/scripts/image_gate.sh <novaact|midscene> <产物目录>`：复现 gate、在发行前验证镜像内容，都用这条命令以
+local 态装入本地构建的产物（要 docker 与 uv）——产物的构建命令见各 `engines/*/Dockerfile` 头注释（`uv build --package gherkai-worker-novaact`
+出 wheel、`npm pack` 出 tarball）。`image_gate.sh` 与 action 共用 `.github/scripts/` 下的三个脚本：`stage_artifact.sh` 只把产物目录里匹配的那一个产物
+以原文件名拷进临时 build context，`worker_labels.py` 算两个镜像标注的取值，`check_image_labels.sh` 读回两个标注比对；两边只差构建那一步
+（action 经 `docker/build-push-action`，`image_gate.sh` 由 `docker build` 直接构建），它的安装阶段名、构建参数名与平台由
+`cli/tests/test_image_labels.py` 对照。本机构建不写 OCI 标注的 version 与 revision。
 
 基础镜像带两个镜像标注（worker 协议版本与能力；键与取值见 [ADR 0038](../../docs/adr/0038-worker-image-delivery.md)「概念模型」节下「镜像标注」段），取值以构建参数
 `WORKER_PROTOCOL_VERSION` 与 `WORKER_CAPABILITIES` 传入；没给、与镜像里 worker 的能力自述不一致、或能力自述不是标准 JSON 时，final stage 的
-冒烟让构建失败，所以只给 `WORKER_SOURCE` 等参数直接 `docker build` 整份 Dockerfile 会失败。`image_gate.sh` 与 `images` job 都分两遍构建：先只构建安装阶段
+冒烟让构建失败，所以只给 `WORKER_SOURCE` 等参数直接 `docker build` 整份 Dockerfile 会失败。`image_gate.sh` 与镜像构建 action 都分两遍构建：先只构建安装阶段
 （`--target worker-local` / `worker-index`），由 `.github/scripts/worker_labels.py` 在这份镜像里执行能力自述、算出两个取值（协议版本取自
 检出的 core 的常量），再带着它们构建整份 Dockerfile，第二遍复用第一遍的层缓存。两个取值都设成环境变量、`--build-arg` 只给名字：能力标注的
-取值是 JSON，含逗号与引号，不内联进 build-push-action 要逐条解析的 build-args 输入。`image_gate.sh` 在第二遍之后读回镜像上的两个标注，
-与传入的取值逐字比对，不同即以非零退出：冒烟比的是构建参数，标注实际写成什么只有读镜像才知道。
+取值是 JSON，含逗号与引号，不内联进 build-push-action 要逐条解析的 build-args 输入。不推送的构建（两处 gate 与 `image_gate.sh`）在第二遍之后
+经 `check_image_labels.sh` 读回镜像上的两个标注，与传入的取值逐字比对，不同即以非零退出：冒烟比的是构建参数，标注实际写成什么只有读镜像才知道。
 
 `image_gate.sh` 构建出的镜像打本地 tag `gherkai-worker-<引擎>:gate`。读两个标注：
 `docker image inspect --format '{{json .Config.Labels}}' gherkai-worker-novaact:gate`（containerd 镜像存储下本机平台不是 amd64 时，
 如 arm Mac，顶层视图是空的，加 `--platform linux/amd64`）。冒烟（不需要 AWS）：`docker run --rm --platform linux/amd64 <镜像> python -m gherkai_worker_novaact --capabilities` /
 `… <镜像> gherkai-worker-midscene --capabilities`（要给完整命令：上游 `node:22-slim` 镜像的 entrypoint 会把以 `-` 开头的首参当 node 选项）。
 index 态在已发行版本的 tag 上验证（协议版本标注取自检出的 core，与装进去的 worker 的不同时冒烟失败；占位版本 `0.0.0` 是空包，不含 worker），
-在仓库根目录下按 `images` job 的两遍构建执行：
+在仓库根目录下按镜像构建 action 的两遍构建执行：
 
 ```bash
 v=<已发行的 X.Y.Z>; e=novaact   # 或 midscene
@@ -207,10 +215,11 @@ docker build --platform linux/amd64 -f engines/$e/Dockerfile --build-arg WORKER_
 ## 维护
 
 - **工具链版本**在 `ci.yml` 与 `release.yml` 的 `env:` 里（`UV_VERSION` / `PYTHON_VERSION` / `NODE_VERSION`），
-  两边保持同值——发布路径与 CI 路径分叉了，CI 绿就不再代表发布链能运行。
+  两边保持同值——发布路径与 CI 路径分叉了，CI 绿就不再代表发布链能运行。镜像构建 action 从调用方工作流的 env 读
+  `UV_VERSION` 与 `PYTHON_VERSION`，不另写一份。
   `UV_VERSION` 还有个下限：`uv publish` 上传 PEP 740 attestation 需 ≥ 0.9.12。
 - **action 一律锁定到精确 tag**（`astral-sh/setup-uv@v10.0.1` 这种），不用浮动大版本：
   `setup-uv` 从 v8 起就没再发浮动 `v8`/`v9`/`v10` tag，浮动写法在它身上直接解析失败；
   其余 action 有浮动 tag 也照样锁定，升级是有意动作。
-- **`.github/scripts/` 是长期资产**（与 `tools/` 同性质）：改它守 CLAUDE.md 的代码/文档纪律，
+- **`.github/scripts/` 与 `.github/actions/` 是长期资产**（与 `tools/` 同性质）：改它们守 CLAUDE.md 的代码/文档纪律，
   注释引 ADR 与稳定符号。

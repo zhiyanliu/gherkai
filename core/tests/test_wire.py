@@ -814,8 +814,8 @@ def _one_of_fields(fields, at: str = "") -> dict[str, OneOf]:
 
 
 def test_every_closed_set_in_the_field_table_is_its_named_constant():
-    """字段表里每个封闭集合的取值就是那个集合的具名常量本身，不另抄一份（ADR 0037 决策 7「读的一方」：封闭集合是具名常量，解析与
-    基线生成都引用它）；session_opened 按 origin 定 sessionId 带不带的两组恰好分完 SESSION_ORIGINS，给 origin 加值时必须同时归组。"""
+    """字段表里每个封闭集合的取值就是那个集合的具名常量本身，不另抄一份（ADR 0037 决策 7「读的一方」：封闭集合在 code 里都是具名常量，
+    解析引用它）；session_opened 按 origin 定 sessionId 带不带的两组恰好分完 SESSION_ORIGINS，给 origin 加值时必须同时归组。"""
     found = {(etype, where): one.choices for etype, spec in EVENT_SPECS.items()
              for where, one in _one_of_fields(spec.fields).items()}
     expected = {("step_done", "status"): WIRE_STATUSES, ("scenario_done", "status"): WIRE_STATUSES,

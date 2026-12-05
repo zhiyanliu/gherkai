@@ -238,9 +238,10 @@ _RESERVED_VARIANT = "latest"
 WORKER_DEFAULT_KEY = "worker-default"
 
 # 基础镜像的两个镜像标注的键（ADR 0038「概念模型」节下「镜像标注」段）：构建基础镜像时写入（两个引擎的 Dockerfile 与读回标注的
-# `.github/scripts/image_gate.sh` 里各有同样的字面量，`cli/tests/test_image_labels.py` 钉住它们与这里相同），推送与部署同步基础镜像时
-# 从目标引用读出。协议版本标注的键名属跨版本不变的
-# 约定（ADR 0037 决策 7「跨版本不变的约定」约定六），能力标注的键名不在约定之内。
+# `.github/scripts/check_image_labels.sh` 里各有同样的字面量，`cli/tests/test_image_labels.py` 钉住它们与这里相同；CI 与发布链的三处
+# 构建都经同一个镜像构建 action；调这个读回脚本的是不推送的构建，即经 action 的两处镜像 gate 与本机构建的 `image_gate.sh`，正式推送的
+# 一支不读回），推送与部署同步基础镜像时从目标引用读出。协议版本标注的键名属跨版本不变的约定（ADR 0037 决策 7「跨版本不变的约定」
+# 约定六），能力标注的键名不在约定之内。
 IMAGE_LABEL_WORKER_PROTOCOL_VERSION = "gherkai.worker-protocol-version"
 IMAGE_LABEL_WORKER_CAPABILITIES = "gherkai.worker-capabilities"
 

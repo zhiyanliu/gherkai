@@ -1,0 +1,184 @@
+# 基础镜像的镜像构建 action（ADR 0037 决策 8「发布前镜像 gate」里「三处走同一条构建路径」）：日常 CI 的镜像 gate、发布链的镜像 gate
+# 与发布链 ③ 的正式推送三处都调它，差别只在输入：安装来源（连带 build context）、推不推送、推到哪些 tag。gate 由此每次都先执行 ③ 将要
+# 执行的那条路径，含两个构建参数只给名字、取值经步骤环境交给 buildx 的那一环。
+#
+# 两遍构建（ADR 0037 决策 5「两个镜像标注」条）：final stage 要两个镜像标注的取值作构建参数，能力标注的取值要在装好 worker 的镜像里执行
+# 能力自述才有。所以先只构建安装阶段并载入本机，由 .github/scripts/worker_labels.py 在里面读自述、算出两个构建参数（协议版本取自 core 的
+# 常量），再带着它们构建整份 Dockerfile；两遍在同一个 builder 上，第二遍复用第一遍的层缓存，装进去的是同一份 worker。不推送时读回第二遍
+# 镜像上的两个标注、与传入的取值逐字比对；推送的一支不读回（推出之后才发现不符也收不回，版本 tag 不可变）。
+#
+# 本机构建用 .github/scripts/image_gate.sh：两边共用挑产物（stage_artifact.sh）、算标注取值（worker_labels.py）与读回标注比对
+# （check_image_labels.sh）三个脚本，只差构建那一步（这里经 docker/build-push-action，那里由 docker build 直接构建）；两边构建那一步的
+# 安装阶段名、构建参数名与平台由 cli/tests/test_image_labels.py 对照。
+#
+# 调用方的 job 要先 checkout 本仓库：脚本与 Dockerfile 都从检出的工作区读。执行 worker_labels.py 的工具链版本取自调用方工作流 env 里的
+# UV_VERSION 与 PYTHON_VERSION（ci.yml 与 release.yml 的同一组配置项）。
+name: build worker image
+description: 两遍构建 worker 基础镜像（linux/amd64）；不推送时读回两个镜像标注比对，推送时交回推出的 digest。
+inputs:
+  engine:
+    description: 所构建的引擎，novaact 或 midscene。
+    required: true
+  source:
+    description: >-
+      安装来源。local 装 artifact-dir 里的产物，build context 是只放那一个产物的临时目录（local 态的安装阶段把整个 context 拷进镜像）；
+      index 按 worker-version 装索引上已发行的包，build context 是引擎目录。
+    required: true
+  artifact-dir:
+    description: local 态：放产物的目录，里面恰有一个这个引擎的产物（novaact 的 wheel 或 midscene 的 tarball），可以有别的文件。
+    required: false
+    default: ""
+  worker-version:
+    description: index 态：要装的已发行版本 X.Y.Z。
+    required: false
+    default: ""
+  push:
+    description: true 推送到 tags；false 载入本机，并读回镜像上的两个标注与传入的取值比对。
+    required: true
+  tags:
+    description: 镜像引用，每行一个；不推送时恰好一个，读回的就是它。
+    required: true
+  oci-version:
+    description: OCI 标注 org.opencontainers.image.version 的取值。
+    required: true
+  oci-revision:
+    description: OCI 标注 org.opencontainers.image.revision 的取值（构建所用提交的 SHA）。
+    required: true
+outputs:
+  digest:
+    description: 第二遍构建出的镜像的 digest；推送时就是推出去的那一份。
+    value: ${{ steps.build.outputs.digest }}
+runs:
+  using: composite
+  steps:
+    - name: 核对输入
+      id: inputs
+      shell: bash
+      run: |
+        set -euo pipefail
+        fail() { echo "::error::镜像构建 action 的输入不对：$1" >&2; exit 1; }
+        case "${ENGINE}" in novaact | midscene) ;; *) fail "engine 只能是 novaact 或 midscene，收到「${ENGINE}」" ;; esac
+        case "${SOURCE}" in
+          local) [ -n "${ARTIFACT_DIR}" ] || fail "source 为 local 时要给 artifact-dir" ;;
+          index) [ -n "${WORKER_VERSION}" ] || fail "source 为 index 时要给 worker-version" ;;
+          *) fail "source 只能是 local 或 index，收到「${SOURCE}」" ;;
+        esac
+        case "${PUSH}" in true | false) ;; *) fail "push 只能是 true 或 false，收到「${PUSH}」" ;; esac
+        tags=()
+        while IFS= read -r line; do
+          line="${line//[[:space:]]/}"
+          if [ -n "$line" ]; then tags+=("$line"); fi
+        done <<<"${TAGS}"
+        if [ "${#tags[@]}" -eq 0 ]; then fail "tags 至少要有一个镜像引用"; fi
+        if [ "${PUSH}" = false ] && [ "${#tags[@]}" -ne 1 ]; then fail "不推送时 tags 恰好一个（读回的就是它），收到 ${#tags[@]} 个"; fi
+        if [ -z "${OCI_VERSION}" ] || [ -z "${OCI_REVISION}" ]; then fail "oci-version 与 oci-revision 都不能为空"; fi
+        if [ -z "${UV_VERSION:-}" ] || [ -z "${PYTHON_VERSION:-}" ]; then
+          fail "调用方工作流的 env 里要有 UV_VERSION 与 PYTHON_VERSION（执行 worker_labels.py 的工具链版本）"
+        fi
+        # 都核过之后才交出读回的那一个镜像引用（只在不推送时有）。
+        if [ "${PUSH}" = false ]; then echo "image=${tags[0]}" >> "$GITHUB_OUTPUT"; fi
+      env:
+        ENGINE: ${{ inputs.engine }}
+        SOURCE: ${{ inputs.source }}
+        ARTIFACT_DIR: ${{ inputs.artifact-dir }}
+        WORKER_VERSION: ${{ inputs.worker-version }}
+        PUSH: ${{ inputs.push }}
+        TAGS: ${{ inputs.tags }}
+        OCI_VERSION: ${{ inputs.oci-version }}
+        OCI_REVISION: ${{ inputs.oci-revision }}
+
+    # 三处用同一种 builder（docker-container 驱动），第二遍才复用得上第一遍的层缓存。
+    - id: buildx
+      uses: docker/setup-buildx-action@v4.3.0
+
+    - name: 安装来源与 build context
+      id: source
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "${SOURCE}" = local ]; then
+          # 临时 context 建在 RUNNER_TEMP 下：它要活到第二遍构建结束，RUNNER_TEMP 随 job 结束清空。
+          context="$(mktemp -d "${RUNNER_TEMP}/worker-context.XXXXXX")"
+          build_args="$(bash .github/scripts/stage_artifact.sh "${ENGINE}" "${ARTIFACT_DIR}" "${context}")"
+        else
+          # index 态不 COPY context，按版本装索引上已发行的包（ADR 0037 决策 5「两态」）。
+          context="engines/${ENGINE}"
+          build_args="WORKER_SOURCE=index"$'\n'"WORKER_VERSION=${WORKER_VERSION}"
+        fi
+        {
+          echo "context=${context}"
+          echo "build-args<<__BUILD_ARGS__"
+          printf '%s\n' "${build_args}"
+          echo "__BUILD_ARGS__"
+        } >> "$GITHUB_OUTPUT"
+      env:
+        ENGINE: ${{ inputs.engine }}
+        SOURCE: ${{ inputs.source }}
+        ARTIFACT_DIR: ${{ inputs.artifact-dir }}
+        WORKER_VERSION: ${{ inputs.worker-version }}
+
+    - name: 构建安装阶段（读能力自述用，载入本机）
+      id: install
+      uses: docker/build-push-action@v7.3.0
+      with:
+        context: ${{ steps.source.outputs.context }}
+        file: engines/${{ inputs.engine }}/Dockerfile
+        platforms: linux/amd64
+        target: worker-${{ inputs.source }}
+        load: true
+        push: false
+        tags: gherkai-worker-${{ inputs.engine }}:install
+        build-args: ${{ steps.source.outputs.build-args }}
+        provenance: false
+        sbom: false
+
+    - id: uv
+      uses: astral-sh/setup-uv@v10.0.1
+      with:
+        version: ${{ env.UV_VERSION }}
+        python-version: ${{ env.PYTHON_VERSION }}
+
+    - name: 两个镜像标注的取值
+      id: labels
+      # 两行「名字=取值」追加进 GITHUB_ENV，下一步的 build-args 只给名字，由 buildx 从步骤环境取值：能力标注的取值是 JSON，含逗号
+      # 与引号，不内联进 build-push-action 要逐条解析的 build-args。读回比对的脚本也从这两个环境变量取传入的取值。
+      shell: bash
+      run: uv run --no-project python .github/scripts/worker_labels.py "${ENGINE}" "gherkai-worker-${ENGINE}:install" >> "$GITHUB_ENV"
+      env:
+        ENGINE: ${{ inputs.engine }}
+
+    - name: 构建整份 Dockerfile
+      id: build
+      uses: docker/build-push-action@v7.3.0
+      with:
+        context: ${{ steps.source.outputs.context }}
+        file: engines/${{ inputs.engine }}/Dockerfile
+        platforms: linux/amd64
+        load: ${{ inputs.push != 'true' }}
+        push: ${{ inputs.push == 'true' }}
+        tags: ${{ inputs.tags }}
+        # 来源参数与第一遍相同，末两项是两个镜像标注的取值，只给名字（见上一步）。
+        build-args: |
+          ${{ steps.source.outputs.build-args }}
+          WORKER_PROTOCOL_VERSION
+          WORKER_CAPABILITIES
+        # 关掉 provenance/sbom attestation：开着会把推上去的东西变成带 unknown/unknown 附属 manifest 的 image index，而基础镜像下游要被
+        # `gherkai deploy` 拉下来、重推进使用方 ECR，推送之前对目标引用做本机 inspect，核架构必须是 linux/amd64 并读出两个镜像标注，
+        # digest 取自推送输出（ADR 0038「`push-worker` 流程」）——那条同步路径已验的是单 manifest 单架构的形态，带构建证明的索引重推后的
+        # digest 一致性没有核过，所以这份发布物保持单 manifest（ADR 0037 决策 8）。gate 的镜像不推送，同样关掉，三处构建的是同一种形态。
+        provenance: false
+        sbom: false
+        # source 与 licenses 是仓库的固定事实，写在这里；version 与 revision 由调用方给。
+        labels: |
+          org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          org.opencontainers.image.version=${{ inputs.oci-version }}
+          org.opencontainers.image.revision=${{ inputs.oci-revision }}
+          org.opencontainers.image.licenses=MIT
+
+    - name: 读回两个镜像标注（不推送时）
+      id: readback
+      if: inputs.push != 'true'
+      shell: bash
+      run: bash .github/scripts/check_image_labels.sh "${IMAGE}"
+      env:
+        IMAGE: ${{ steps.inputs.outputs.image }}

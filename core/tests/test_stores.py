@@ -1547,8 +1547,9 @@ def test_run_state_keys_is_the_key_set_of_the_model_and_its_serialization():
     assert set(_job_state_to_item(job)) == _JOB_ITEM_KEYS == JOB_STATE_KEYS - {"scope_id"}
 
 
-# 运行态的键集按 run 记录格式版本登记（ADR 0037 决策 7「三个号各管什么」：它管这个 run 的整套记录）：键集变了要给它加号
-# （serialize.RUN_RECORD_FORMAT_VERSION），并在这里为新版本加一份清单。只改了键集、没有升版本时，下面的用例失败。
+# 运行态的键集按 run 记录格式版本列出（ADR 0037 决策 7「三个号各管什么」：它管这个 run 的整套记录）。键集变了：改这里的清单，按
+# ADR 0037 决策 7「加号的纪律」判断要不要给 serialize.RUN_RECORD_FORMAT_VERSION 加号；加了号就为新的号另列一份。键集变了而清单没跟着改时，
+# 下面的用例失败。
 _RUN_STATE_KEYS_BY_SCHEMA = {
     2: {
         "run": {"run_id", "status", "started_at", "ended_at", "high_water_mark", "message", "claim_count", "jobs"},
@@ -1580,7 +1581,7 @@ def _every_field_filled(cls, **given):
 
 
 def test_the_run_state_key_set_is_bound_to_the_schema_version(tmp_path: Path, lock_holder):
-    """运行态的键集与上面为当前记录格式版本登记的清单相等：RunState 与 JobState 的
+    """运行态的键集与上面为当前记录格式版本列出的清单相等：RunState 与 JobState 的
     字段名集合各自等于清单；每个字段都填上非空值时写出的 run 级的键与每个 job 条目的键也等于清单，含 omit-when-None、只在某些状态下才出现
     的那些（起止时刻、水位、run 级与 job 级说明、认领时刻、点名的标识）；以及本机 run_state.json 里建 run 时另写的顶层键。给 run 级或
     job 条目加一个字段（含可选字段）、改名或多写一个键而不改清单时，这里失败。"""
@@ -1588,15 +1589,16 @@ def test_the_run_state_key_set_is_bound_to_the_schema_version(tmp_path: Path, lo
 
     from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION, run_state_to_dict
 
-    assert RUN_RECORD_FORMAT_VERSION in _RUN_STATE_KEYS_BY_SCHEMA, "记录格式版本加了号：为新的号登记运行态的键集"
+    assert RUN_RECORD_FORMAT_VERSION in _RUN_STATE_KEYS_BY_SCHEMA, "记录格式版本加了号：为新的号列出运行态的键集"
     expected = _RUN_STATE_KEYS_BY_SCHEMA[RUN_RECORD_FORMAT_VERSION]
-    assert {f.name for f in dataclasses.fields(RunState)} == expected["run"]
-    assert {f.name for f in dataclasses.fields(JobState)} == expected["job"]
+    changed = "键集变了：改这里的清单，按 ADR 0037 决策 7「加号的纪律」判断要不要加号"
+    assert {f.name for f in dataclasses.fields(RunState)} == expected["run"], changed
+    assert {f.name for f in dataclasses.fields(JobState)} == expected["job"], changed
     job = _every_field_filled(JobState, scope_id="a", status=Status.ERROR)
     full = _every_field_filled(RunState, run_id="r", status=Status.ERROR, jobs={"a": job})
     written = run_state_to_dict(full)
-    assert set(written) == expected["run"]
-    assert [set(entry) for entry in written["jobs"]] == [expected["job"]]
+    assert set(written) == expected["run"], changed
+    assert [set(entry) for entry in written["jobs"]] == [expected["job"]], changed
 
     r = _sample_run("run-k")
     LocalRunStore(tmp_path / "runs", detached=True, lock_holder=lock_holder).create_run(

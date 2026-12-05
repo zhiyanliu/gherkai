@@ -9,15 +9,16 @@
   那个 worker 的自述，仓库里不另存一份。随执行环境变化的键（停止宽限下限、所用模型）与随定制层变化的确定性 step 清单不放。
 
 镜像是 Dockerfile 的安装阶段（`worker-local` 或 `worker-index`）构建出的那一份：final stage 没有这两个参数就构建失败，所以先只构建
-安装阶段、在它里面读自述，再带着两个参数构建整份 Dockerfile，第二遍复用第一遍的层缓存。两个调用方是 `image_gate.sh`（CI 与发布链
-的镜像 gate）与 release.yml 的 images job（推往 GHCR 的构建），两边都按上面这样两遍构建。
+安装阶段、在它里面读自述，再带着两个参数构建整份 Dockerfile，第二遍复用第一遍的层缓存。两个调用方是镜像构建 action
+`.github/actions/build-worker-image`（CI 与发布链：日常 CI 的镜像 gate、发布链的镜像 gate 与推往 GHCR 的构建）与 `image_gate.sh`
+（本机构建），两边都按上面这样两遍构建。
 
 用法（在仓库根目录下执行）：
     uv run --no-project python .github/scripts/worker_labels.py <novaact|midscene> <镜像>
 
 stdout 是两行 `名字=取值`。两个调用方都把它们设成环境变量、`--build-arg` 只给名字：能力标注的取值是 JSON，含逗号与引号，不内联进
-build-push-action 要逐条解析的 build-args 输入。image_gate.sh 里由 docker 从环境变量取值，在发布之前的 gate 里执行；images job 里
-多经 build-push-action 把只给名字的条目交给 buildx 这一环，gate 不经过它。
+build-push-action 要逐条解析的 build-args 输入。action 里两行写进 `$GITHUB_ENV`，build-push-action 把只给名字的条目交给 buildx、由
+buildx 从步骤环境取值；image_gate.sh 里由 docker 从环境变量取值。
 
 只用标准库。core 从本仓库的源码目录 import（wire 模块只依赖标准库），不要求装好工作区；要 Python 3.13（core 的下限）。
 护栏：`cli/tests/test_image_labels.py`。

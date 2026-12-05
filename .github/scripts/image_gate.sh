@@ -1,84 +1,59 @@
 #!/usr/bin/env bash
-# 发布前镜像 gate 的构建（ADR 0037 决策 8「发布前镜像 gate」）：用一份已经构建好的 worker 产物，按 Dockerfile 的
-# local 态（ADR 0037 决策 5「两态」）以 linux/amd64 构建基础镜像，不推送。final stage 的冒烟（`--capabilities` 并核对两个镜像标注，
-# midscene 另有设备接缝模块的 import）在构建中执行，冒烟失败即构建失败、本脚本以非零退出。
-# release.yml 与 ci.yml 的 image-gate job 调用的都是本脚本，两条工作流的 gate 由此共用同一份构建逻辑；
-# 本地复现 gate、发行前在本地构建基础镜像也用同一条命令。
+# 在本机构建 worker 基础镜像（ADR 0037 决策 8「发布前镜像 gate」里「本机构建与 action 一致」）：用一份已经构建好的 worker 产物，按
+# Dockerfile 的 local 态（ADR 0037 决策 5「两态」）以 linux/amd64 构建，不推送。复现 CI 的镜像 gate、发行前在本机验证基础镜像都用它；
+# Dockerfile 缺构建参数时的提示也指向它。
+# CI 与发布链不经本脚本：日常 CI 的镜像 gate、发布链的镜像 gate 与正式推送都经镜像构建 action（.github/actions/build-worker-image）。
+# 两边共用 .github/scripts/ 下挑产物（stage_artifact.sh）、算两个镜像标注的取值（worker_labels.py）与读回标注比对（check_image_labels.sh）
+# 三个脚本，只差构建那一步：这里由 docker build 直接构建，action 经 docker/build-push-action；两边构建那一步的安装阶段名、构建参数名与
+# 平台由 cli/tests/test_image_labels.py 对照。本机构建不写 OCI 标注的 version 与 revision（它们由 action 的调用方给）。
 #
 # 两遍构建（ADR 0037 决策 5「两个镜像标注」条）：final stage 要两个镜像标注的取值作构建参数，能力标注的取值要在装好 worker 的镜像里
 # 执行能力自述才有。所以先只构建安装阶段（worker-local），由 worker_labels.py 在这份镜像里读自述、算出两个构建参数（协议版本取自
-# core 的常量），再构建整份 Dockerfile；第二遍复用第一遍的层缓存，装进去的是同一份 worker。release.yml 的 images job 按同样的两遍构建。
-# 第二遍之后读回镜像上的两个标注，与传入的取值逐字比对。
+# core 的常量），再构建整份 Dockerfile；第二遍复用第一遍的层缓存，装进去的是同一份 worker。final stage 的冒烟执行 `--capabilities`，
+# 核对传入的两个构建参数与能力自述一致（midscene 另有设备接缝模块的 import），冒烟失败即构建失败、本脚本以非零退出；镜像上实际写成的
+# 两个标注在第二遍之后读回、与传入的取值逐字比对。
 #
 # 用法：
 #   image_gate.sh novaact  <产物目录>   # 目录里恰有一个 gherkai_worker_novaact-*.whl（uv build 的产物）
 #   image_gate.sh midscene <产物目录>   # 目录里恰有一个 gherkai-worker-midscene-*.tgz（npm pack 的产物）
-# 产物目录里可以有别的文件（发布链的 dist/ 里还有其它包的 wheel 与 sdist）：本脚本只把匹配的那一个产物拷进一个
-# 临时目录作 build context，因为 local stage 会把整个 context COPY 进镜像构建。
+# 产物目录里可以有别的文件：只有匹配的那一个产物拷进临时 build context。
 # 要 docker 与 uv（worker_labels.py 用仓库的 Python 执行）。
-# 镜像打本地 tag `gherkai-worker-<引擎>:gate`（安装阶段那一份是 `:gate-install`），便于本地复现后再 `docker run` 或
-# `docker image inspect` 查看；CI 上不使用它们。
+# 镜像打本地 tag `gherkai-worker-<引擎>:gate`（安装阶段那一份是 `:gate-install`），构建之后可以再 `docker run` 或
+# `docker image inspect` 查看。
+# 退出码：0 构建完成、读回的两个标注与传入的相同；参数不是恰好两个非空的参数时为 2；其余失败的退出码取自失败的那一步（挑产物与读回
+# 比对两步的退出码见 stage_artifact.sh 与 check_image_labels.sh 的头注释，引擎不认识、产物目录不存在同样为 2）。
 
 set -euo pipefail
 
-usage='用法: image_gate.sh <novaact|midscene> <产物目录>'
-engine="${1:?$usage}"
-src="${2:?$usage}"
-
-case "$engine" in
-  novaact)
-    pattern='gherkai_worker_novaact-*.whl'
-    build_arg='WORKER_WHEEL'
-    ;;
-  midscene)
-    pattern='gherkai-worker-midscene-*.tgz'
-    build_arg='WORKER_TARBALL'
-    ;;
-  *)
-    echo "::error::第一个参数只能是 novaact 或 midscene，收到：${engine}" >&2
-    exit 2
-    ;;
-esac
-
-if [ ! -d "$src" ]; then
-  echo "::error::产物目录不存在：${src}" >&2
+usage='用法：image_gate.sh <novaact|midscene> <产物目录>'
+if [ $# -ne 2 ] || [ -z "$1" ] || [ -z "$2" ]; then
+  echo "::error::参数不对：应恰好给出两个非空的参数。${usage}" >&2
   exit 2
 fi
+engine="$1"
+src="$2"
 
-# 恰好一个匹配才往下构建：零个说明上游没产出，多个则无法判断哪一个是将要发布的那一份。
-# 变量紧挨中文标点时一律加花括号：bash 会把多字节字符的字节并进变量名。
-shopt -s nullglob
-matches=("$src"/$pattern)
-shopt -u nullglob
-if [ "${#matches[@]}" -ne 1 ]; then
-  echo "::error::${src} 里应恰有一个 ${pattern}，实际 ${#matches[@]} 个：${matches[*]:-（无）}" >&2
-  exit 1
-fi
-artifact="${matches[0]}"
-name="$(basename "$artifact")"
-
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+scripts="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd "$scripts/../.." && pwd)"
+# 临时 context 要活到第二遍构建结束：本脚本建、本脚本退出时删。
 ctx="$(mktemp -d)"
 trap 'rm -rf "$ctx"' EXIT
-# 保留原文件名：pip 从 wheel 文件名解析发行名与版本，改名会被拒（见 engines/novaact/Dockerfile 的 local stage）。
-cp "$artifact" "$ctx/$name"
+source_lines="$(bash "$scripts/stage_artifact.sh" "$engine" "$src" "$ctx")"
 
-source_args=(
-  --platform linux/amd64
-  -f "$repo_root/engines/$engine/Dockerfile"
-  --build-arg WORKER_SOURCE=local
-  --build-arg "$build_arg=$name"
-)
+source_args=(--platform linux/amd64 -f "$repo_root/engines/$engine/Dockerfile")
+while IFS= read -r assignment; do
+  source_args+=(--build-arg "$assignment")
+done <<<"$source_lines"
 
-echo "::notice::镜像 gate：${engine} 按 local 态构建，产物 ${name}"
+echo "::notice::本机构建：${engine} 按 local 态构建，产物 ${source_lines##*=}"
 docker build "${source_args[@]}" --target worker-local -t "gherkai-worker-$engine:gate-install" "$ctx"
 
 labels="$(cd "$repo_root" && uv run --no-project python .github/scripts/worker_labels.py "$engine" "gherkai-worker-$engine:gate-install")"
-echo "::notice::镜像 gate：${engine} 的两个镜像标注取值"
+echo "::notice::本机构建：${engine} 的两个镜像标注取值"
 printf '%s\n' "$labels"
 
-# 两个构建参数设成环境变量、`--build-arg` 只给名字，与 release.yml 的 images job 同一种传法（能力标注的取值是 JSON，含逗号与引号，
-# 那里不内联进 build-args）。这里由 docker 从环境变量取值；那里多经 build-push-action 一层，本脚本不经过它。
+# 两个构建参数设成环境变量、`--build-arg` 只给名字，与镜像构建 action 同一种传法（能力标注的取值是 JSON，含逗号与引号，那里不内联进
+# build-args）。这里由 docker 从环境变量取值；读回比对的脚本也从同名的环境变量取传入的取值。
 label_args=()
 while IFS= read -r assignment; do
   export "$assignment"
@@ -87,24 +62,4 @@ done <<<"$labels"
 
 image="gherkai-worker-$engine:gate"
 docker build "${source_args[@]}" "${label_args[@]}" -t "$image" "$ctx"
-
-# 读回镜像上的两个标注，与传入的构建参数逐字比对：final stage 的冒烟比的是构建参数与自述，标注实际写成什么只有读镜像才知道
-# （LABEL 排到 ARG 之前时两个标注是空串；含引号的 JSON 取值在 LABEL 里被改写时与传入的不同）。标注的键与
-# gherkai_runtime.names 的 IMAGE_LABEL_* 常量相同（cli/tests/test_image_labels.py 钉住）。
-# containerd 镜像存储下本机平台不是 amd64 时（如 arm Mac），镜像是多平台索引，顶层视图是空的，标注要从 linux/amd64 的视图读
-# （同 deploy_aws/gherkai_deploy_aws/container.py 的 inspect）。
-view=()
-if [ -z "$(docker image inspect --format '{{.Architecture}}' "$image")" ]; then
-  view=(--platform linux/amd64)
-fi
-check_label() { # $1 标注的键，$2 放着取值的构建参数名
-  local actual
-  actual="$(docker image inspect ${view[@]+"${view[@]}"} --format "{{index .Config.Labels \"${1}\"}}" "$image")"
-  if [ "$actual" != "${!2}" ]; then
-    echo "::error::镜像 ${image} 上标注 ${1} 的取值与构建参数 ${2} 不同：镜像上是「${actual}」，构建参数是「${!2}」" >&2
-    exit 1
-  fi
-}
-check_label gherkai.worker-protocol-version WORKER_PROTOCOL_VERSION
-check_label gherkai.worker-capabilities WORKER_CAPABILITIES
-echo "::notice::镜像 gate：${image} 上的两个镜像标注与构建参数相同"
+bash "$scripts/check_image_labels.sh" "$image"
