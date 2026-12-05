@@ -1,17 +1,17 @@
 # Graph Report - yaozhou  (2026-12-05)
 
 ## Corpus Check
-- 547 files · ~1,323,673 words
+- 547 files · ~1,323,725 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 31 file(s) not represented in the graph (top: (none) 17, .feature 7, .xml 6)
 
 ## Summary
-- 20345 nodes · 50209 edges · 566 communities (421 shown, 145 thin omitted)
-- Extraction: 92% EXTRACTED · 8% INFERRED · 0% AMBIGUOUS · INFERRED: 4038 edges (avg confidence: 0.88)
+- 20345 nodes · 50210 edges · 566 communities (421 shown, 145 thin omitted)
+- Extraction: 92% EXTRACTED · 8% INFERRED · 0% AMBIGUOUS · INFERRED: 4039 edges (avg confidence: 0.88)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `186fca1b`
+- Built from commit: `52b3c33f`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -583,16 +583,16 @@
 10. `_job()` - 153 edges
 
 ## Surprising Connections (you probably didn't know these)
-- `查看-6（mixed，S）` --references--> `check_report_dir()`  [INFERRED]
-  docs/journey/0021-run-ownership-implementation-clue-map.md → core/gherkai_core/adapters/run_store/run_dir.py
 - `5. 收尾顺序、终结四阶段与退出码` --references--> `stop_reason()`  [INFERRED]
   docs/adr/0051-device-session-lifecycle-and-app-distribution.md → core/tests/test_project.py
 - `13. 隧道鉴权：令牌换 cookie，worker 预热一次，桌面、Android、iOS 一条路` --references--> `overdue_at()`  [INFERRED]
   docs/adr/0051-device-session-lifecycle-and-app-distribution.md → core/gherkai_core/run_deadline.py
-- `查看-4（code，M）` --references--> `past_overdue()`  [INFERRED]
-  docs/journey/0021-run-ownership-implementation-clue-map.md → core/gherkai_core/run_deadline.py
 - `实测依据` --references--> `console_url()`  [INFERRED]
   docs/adr/0051-device-session-lifecycle-and-app-distribution.md → core/gherkai_core/device_session.py
+- `查看-6（mixed，S）` --references--> `check_report_dir()`  [INFERRED]
+  docs/journey/0021-run-ownership-implementation-clue-map.md → core/gherkai_core/adapters/run_store/run_dir.py
+- `补-2（code，S）` --references--> `_submit_cloud()`  [INFERRED]
+  docs/journey/0021-run-ownership-implementation-clue-map.md → cli/gherkai_cli/__main__.py
 
 ## Import Cycles
 - None detected.
@@ -1059,7 +1059,7 @@ Nodes (27): _brief(), _case_insensitive(), _record(), _run(), _stdin_for(), test
 
 ### Community 106 - "决策"
 Cohesion: 0.10
-Nodes (19): 0049. worker 能力自述增键：`targets`、step 级 `targets` 与 `max_session_s`, 1. 增键不给 worker 协议版本加号，在既有版本上增键, 2. 顶层 `targets` 必有；step 级缺键即「只在 desktop / web 上有实现」, 3. step 实际可用目标是句柄声明与 worker `targets` 的交集, 4. `max_session_s`：目标的单次会话上限，由 worker 从自己的常量算出, 5. `min_grace_s` 保持顶层单值, 6. 各消费点的呈现, 7. 云端提交时按镜像的能力核对，worker 在建会话前按自己的 `targets` 再自检 (+11 more)
+Nodes (19): 0049. worker 能力自述增键：`targets`、step 级 `targets` 与 `max_session_s`, 1. 增键随 1.5 的 worker 协议版本第一次发行，不另加号, 2. 顶层 `targets` 必有；step 级缺键即「只在 desktop / web 上有实现」, 3. step 实际可用目标是句柄声明与 worker `targets` 的交集, 4. `max_session_s`：目标的单次会话上限，由 worker 从自己的常量算出, 5. `min_grace_s` 保持顶层单值, 6. 各消费点的呈现, 7. 云端提交时按镜像的能力核对，worker 在建会话前按自己的 `targets` 再自检 (+11 more)
 
 ### Community 107 - "决策"
 Cohesion: 0.12
@@ -2348,7 +2348,7 @@ Nodes (108): cli/DEVELOPMENT.md, cli 包 contributor 文档, gherkai 命令行�
   docs/diagrams/run-execution.svg · relation: references
 
 ## Knowledge Gaps
-- **497 isolated node(s):** `AdapterRegistry`, `AddressAttempt`, `AgentFactory`, `AppiumConnector`, `CapabilityProbe` (+492 more)
+- **497 isolated node(s):** `DeviceWarmup`, `AdapterRegistry`, `AppiumConnector`, `CapabilityProbe`, `DeviceFinalizer` (+492 more)
   These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 9265 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
 - **145 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
@@ -2356,15 +2356,15 @@ Nodes (108): cli/DEVELOPMENT.md, cli 包 contributor 文档, gherkai 命令行�
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `实装` connect `schedule.py` to `run-scope.mts`, `workers.py`, `DynamoDBRunStore`, `gherkai_cli/__main__.py`, `Status`, `test_terminal.py`, `test_status_group.py`, `serialize.py`, `RunState`, `test_stores.py`, `RunResult`, `_handle_timeout`, `DdbEventLog`, `ports.py`, `settle.py`, `_Backend`, `RetryingResultStore`, `test_reconcile.py`, `initial_run_state`, `_render_status`, `推进权与状态投影：ADR 写回的结果与实装线索`, `build_engines`, `test_subprocess_engine.py`, `test_ddb_error_ending.py`, `test_cli_json_contract.py`, `test_ddb_run_store.py`, `model.py`, `load_named_details`, `check_advancer_report_prefix`, `resolve_worker_cmd`, `compose.py`, `LocalResultStore`, `ScenarioStarted`, `test_persist.py`, `_advance`, `test_fargate_engine.py`, `RunListIndexUnavailable`?**
-  _High betweenness centrality (0.120) - this node is a cross-community bridge._
+  _High betweenness centrality (0.160) - this node is a cross-community bridge._
 - **Are the 428 inferred relationships involving `Status` (e.g. with `_cmd_list_runs()` and `_cli_docs()`) actually correct?**
   _`Status` has 428 INFERRED edges - model-reasoned connections that need verification._
-- **What connects `AdapterRegistry`, `AddressAttempt`, `AgentFactory` to the rest of the system?**
+- **What connects `DeviceWarmup`, `AdapterRegistry`, `AppiumConnector` to the rest of the system?**
   _497 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `guard.mts` be split into smaller, more focused modules?**
   _Cohesion score 0.06685633001422475 - nodes in this community are weakly interconnected._
 - **Why does `runStep()` connect `run-scope.mts` to `schedule.py`?**
-  _High betweenness centrality (0.117) - this node is a cross-community bridge._
+  _High betweenness centrality (0.157) - this node is a cross-community bridge._
 
 ### Low-confidence Hints
 _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._

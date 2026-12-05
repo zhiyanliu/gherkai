@@ -14,7 +14,7 @@
 
 ## 决策
 
-### 1. 增键不给 worker 协议版本加号，在既有版本上增键
+### 1. 增键随 1.5 的 worker 协议版本第一次发行，不另加号
 
 自述对象的增量（未列出的键照旧）：
 
@@ -41,7 +41,7 @@
 
 - **step 级 `requires`**：`deterministic_steps[*].targets` 的条目可带可选的 `requires`（字符串数组），声明该句柄在这个目标上执行的运行期前提。1.5 只有一个取值 `web_context`（远程访问会话提供可用的网页上下文，探测规则归 [0052](./0052-appium-interface-adapter-and-platform-differences.md) 决策 5）。worker 在注册期按封闭集合校验取值；CLI 只核形态（字符串数组），未知取值不拒绝、在各视图中原样显示，以免 CLI 与 worker 的取值集合形成第二事实源。`requires` 不同的条目拆开列出、不聚合进同一条目，因为聚合后无法表达「同一 step 在桌面无前提、在设备上需要网页上下文」。
 - **会话预热支持键**：顶层加布尔键 `session_warmup`，语义为「该 worker 支持隧道会话预热」（两个 worker 的键名常量由 engines/fixtures/tunnel-warmup.json 的 `capability_key` 对照钉住）；预热的流程与拒绝点归 [0051](./0051-device-session-lifecycle-and-app-distribution.md) 决策 13。
-- **为什么不加号**：`schema_version` 是 worker 协议版本（与 job 行的 `schemaVersion` 同一个数，[0024](./0024-worker-core-protocol.md)），是否加号按 [0037](./0037-distribution-and-packaging.md) 决策 7 的七问。上述各键都是新增，既有键 `min_grace_s`、`deterministic_steps` 的条目字段、`model_id` 的含义一律不变，缺席各有明确含义（决策 2），按七问是不用加号的新增；顶层 `targets` 是必有键，随 1.5 的 worker 协议版本这个值第一次随发行出现，1.5 之前的 worker 不在支持范围内（1.5 的协议版本与 1.4 的值不同，原因是匹配查询条目形状的变化，见 [0024](./0024-worker-core-protocol.md)）。契约校验只核已知键、忽略不认识的键，所以同一协议版本下再新增能力键不影响已有的读方；新 CLI 读缺 `targets` 的 worker 按不合自述契约拒绝（决策 2）。同一协议版本下新增的可省能力键在云端同样成立：提交时按对应关系记录里取自镜像标注的能力核对，核对之前按提交方自己的契约校验它（决策 7、[0038](./0038-worker-image-delivery.md)「镜像标注」段：推送方与提交方认识的可省键可以不同，推送时的校验只为提前拒绝），旧镜像的标注没有这个键、读作不支持。
+- **为什么不加号**：`schema_version` 是 worker 协议版本（与 job 行的 `schemaVersion` 同一个数，[0024](./0024-worker-core-protocol.md)），是否加号按 [0037](./0037-distribution-and-packaging.md) 决策 7 的七问。上述各键（含必有的顶层 `targets`）都随 1.5 的 worker 协议版本这个值第一次随发行出现，属这个值的起点形态（[0037](./0037-distribution-and-packaging.md) 决策 7「常量与持久化的键」末项）；1.5 之前的 worker 不在支持范围内（1.5 的协议版本与 1.4 的值不同，原因是匹配查询条目形状的变化，见 [0024](./0024-worker-core-protocol.md)）。契约校验只核已知键、忽略不认识的键；新 CLI 读缺 `targets` 的 worker 按不合自述契约拒绝（决策 2）。
 - **校验位置不变**：新键与旧键一样，在 CLI 侧唯一的自述契约校验处核形态（device 取值属于 desktop / android / ios，`ui_kinds` 非空且属于 web / app，desktop 只允许 web，`max_session_s` 为正有限数，`requires` 为字符串数组，预热键为布尔；唯一性：顶层 `targets` 的 device 不重复（`max_session_s` 按 device 只能有一个值，取最小或取第一条之类的容忍规则会让 CLI 预检与 worker 自检各写一套消歧逻辑），任何位置的 `ui_kinds` 与 `requires` 元素不重复，step 级条目不出现 device、`ui_kinds`、`requires` 三项完全相同的重复），不合契约照旧 fail-loud、不写缓存，不散到 plan、doctor、`list-deterministic` 各自校验。
 - **不做**：不新增自述入口，不为目标另开 flag；不把「目标到句柄种类」的映射放进协议（desktop 对应 playwright 句柄、设备对应 webdriver 句柄是 [0050](./0050-deterministic-step-handles-and-testing.md) 的注册规则，消费方不需要据此做判断）。
 
@@ -115,7 +115,7 @@ Nova Act SDK 驱动的是 Playwright 浏览器（本机或 AgentCore 浏览器�
 
 ## 被拒方案（护栏）
 
-- **为这些键给 worker 协议版本加号**：各键都是新增，1.5 之前的 worker 不在支持范围内，加号没有要区分的对象、只会迫使 CLI 维护两套解析分支；按 [0037](./0037-distribution-and-packaging.md) 决策 7 的七问这是不用加号的新增（缺席有明确含义）。缺 `targets` 的 worker 由契约校验按不合自述契约拒绝，不需要版本号来识别。1.5 的协议版本与 1.4 的值不同，依据是探测条目的形状从裸字符串改为对象（[0024](./0024-worker-core-protocol.md)），与这里「增键不加号」的判断不冲突。
+- **为这些键给 worker 协议版本加号**：1.5 之前的 worker 不在支持范围内，加号没有要区分的对象；这些键随 1.5 的值第一次随发行出现，属这个值的起点形态（决策 1「为什么不加号」条）。缺 `targets` 的 worker 由契约校验按不合自述契约拒绝，不需要版本号来识别。1.5 的协议版本与 1.4 的值不同，依据是探测条目的形状从裸字符串改为对象（[0024](./0024-worker-core-protocol.md)）。
 - **`min_grace_s` 取各目标最大值或立即拆成按设备的对象**：按终结四阶段推导的设备收尾 63.5 秒，仍低于 120 秒硬上限，拆分只增加协议面而不改变任何下限的结论；拆分的条件写在决策 5 的重议条件里。
 - **worker 只报交集后的 step 目标**：声明了但不受支持的句柄在所有视图中消失，测试开发得不到「这条句柄永远不会被调用」的信号（决策 3）。
 - **CLI 按引擎名硬编码目标支持表**（如「novaact 只有桌面」）：形成自述之外的第二事实源，worker 增减目标时 CLI 静默漂移；与 [0036](./0036-deterministic-capability-discovery.md) 拒绝外置清单文件同理。

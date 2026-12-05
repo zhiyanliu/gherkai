@@ -54,7 +54,7 @@ worker argv 带 `--capabilities` 时：**不建会话、不读 stdin、零费用
 {"schema_version": 2, "engine": "<name>", "min_grace_s": <number>, "deterministic_steps": [{"pattern": "...", "description": "...", "example": "...", "keywords": ["Given", "When"]}], "model_id": "<该 worker 实际会用的模型 id>"}
 ```
 
-- 顶层 `targets`（必有）、条目级 `targets` 与会话预热支持键由 [0049](./0049-worker-capabilities-targets-keys.md) 决策 1、2 在本对象上增设（按 [0037](./0037-distribution-and-packaging.md) 决策 7 的七问，增设本身不用加号），键形态与缺键语义归该篇；1.5 的 worker 协议版本与 1.4 的值不同，原因是 match 查询条目形状的变化（见「4.」与 [0024](./0024-worker-core-protocol.md)「worker 协议版本与 job 行的键」条）。
+- 顶层 `targets`（必有）、条目级 `targets` 与会话预热支持键由 [0049](./0049-worker-capabilities-targets-keys.md) 决策 1、2 在本对象上增设，键形态、缺键语义归该篇，不另加号的依据见该篇决策 1「为什么不加号」条；1.5 的 worker 协议版本与 1.4 的值不同，原因是 match 查询条目形状的变化（见「4.」与 [0024](./0024-worker-core-protocol.md)「worker 协议版本与 job 行的键」条）。
 - `min_grace_s` 是 [0024](./0024-worker-core-protocol.md) grace 硬约束的下限——Nova = `NOVA_ACT_TIMEOUT_S`（组合根注入的 env，缺省 120）+ margin（worker 常量，可 env 覆盖）；Midscene = 桌面与设备两条 SIGTERM 收尾路径各自的超时预算之和 + 余量、取较大者（一个 worker 进程只走其中一条，推导见 [0049](./0049-worker-capabilities-targets-keys.md) 决策 5），由 worker 里那些预算常量算出、不另写字面量。
 - `deterministic_steps` 是注册表清单（「2.」）。该入口与 job 模式、match 查询一样**先加载 steps 目录**（[0037](./0037-distribution-and-packaging.md) 决策 4），故清单 = 内建导航条目 + 使用方定制，加载失败在这里就 fail-loud——`run` 的执行前预检因此只需 spawn 一次：同一份自述同时给出「steps 加载成功、清单、grace 下限、目标、模型」。
 - `model_id` 是该 worker 起 job 时会用的模型 id——两引擎规则一致：「默认锁定一个具体 id + worker 一侧 env 覆盖」，各自的默认值与覆盖 env 见 [0044](./0044-engine-model-selection-and-override.md) 决策 1/2；`doctor` 据此显示当前模型——覆盖过 env 的机器一眼可见。
