@@ -1,7 +1,7 @@
 # Graph Report - yaozhou  (2026-12-05)
 
 ## Corpus Check
-- 547 files · ~1,323,673 words
+- 547 files · ~1,323,678 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 31 file(s) not represented in the graph (top: (none) 17, .feature 7, .xml 6)
 
@@ -11,7 +11,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `631750e0`
+- Built from commit: `3f5d1433`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -595,16 +595,16 @@
 10. `_job()` - 153 edges
 
 ## Surprising Connections (you probably didn't know these)
-- `documenting 清单（ADR 0048 到 0053 第 7 类内容的汇总）` --references--> `check_run_list_index()`  [INFERRED]
-  docs/journey/0013-mobile-devices-implementation.md → runtime/gherkai_runtime/compose.py
-- `5. 收尾顺序、终结四阶段与退出码` --references--> `stop_reason()`  [INFERRED]
-  docs/adr/0051-device-session-lifecycle-and-app-distribution.md → core/tests/test_project.py
-- `实测依据` --references--> `console_url()`  [INFERRED]
-  docs/adr/0051-device-session-lifecycle-and-app-distribution.md → core/gherkai_core/device_session.py
 - `词表与退役词` --references--> `test_each_write_entry_keeps_top_level_extras()`  [INFERRED]
   docs/journey/0018-run-ownership-adr-writeback-plan.md → core/tests/test_conditional_writes.py
 - `测试` --references--> `test_create_derives_group_from_the_initial_status()`  [INFERRED]
   docs/journey/0018-run-ownership-adr-writeback-plan.md → core/tests/test_status_group.py
+- `查看-6（mixed，S）` --references--> `check_report_dir()`  [INFERRED]
+  docs/journey/0021-run-ownership-implementation-clue-map.md → core/gherkai_core/adapters/run_store/run_dir.py
+- `锁-2（mixed，M）` --references--> `_cmd_doctor()`  [INFERRED]
+  docs/journey/0021-run-ownership-implementation-clue-map.md → cli/gherkai_cli/__main__.py
+- `实测项（实装时逐项核，结果内联回这里）` --references--> `past_deadline()`  [INFERRED]
+  docs/adr/0054-run-deadline-lifetime-lock-and-settling.md → core/gherkai_core/run_deadline.py
 
 ## Import Cycles
 - None detected.
@@ -2412,7 +2412,7 @@ Nodes (127): cli/DEVELOPMENT.md, core 包 contributor 文档, core 测试说明�
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `实装` connect `RunMeta` to `test_sqlite_event_log.py`, `run-scope.mts`, `workers.py`, `DynamoDBRunStore`, `Status`, `_handle_timeout`, `recover_from_events`, `_explain_emit`, `ports.py`, `settle.py`, `RetryingResultStore`, `JobResult`, `_Backend`, `_submit_cloud`, `_status_cloud`, `test_the_first_read_of_a_round_judges_the_run_by_its_run_status_and_reads_no_event_or_writes`, `build_engines`, `test_run_status.py`, `test_subprocess_engine.py`, `推进权与状态投影：ADR 写回的结果与实装线索`, `resolve_worker_cmd`, `compose.py`, `write_report_from_record`, `LocalResultStore`, `reconciler.py`, `ScenarioStarted`, `tick`, `test_persist.py`, `test_fargate_engine.py`, `RunListIndexUnavailable`, `test_cloud_reconcile.py`?**
-  _High betweenness centrality (0.150) - this node is a cross-community bridge._
+  _High betweenness centrality (0.182) - this node is a cross-community bridge._
 - **Are the 428 inferred relationships involving `Status` (e.g. with `_cmd_list_runs()` and `_cli_docs()`) actually correct?**
   _`Status` has 428 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `DeviceWarmup`, `AdapterRegistry`, `AppiumConnector` to the rest of the system?**
@@ -2420,7 +2420,7 @@ _Questions this graph is uniquely positioned to answer:_
 - **Should `guard.mts` be split into smaller, more focused modules?**
   _Cohesion score 0.0539906103286385 - nodes in this community are weakly interconnected._
 - **Why does `runStep()` connect `run-scope.mts` to `RunMeta`?**
-  _High betweenness centrality (0.149) - this node is a cross-community bridge._
+  _High betweenness centrality (0.180) - this node is a cross-community bridge._
 
 ### Low-confidence Hints
 _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._
