@@ -36,6 +36,7 @@ from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose, handoff
 
 from _exits import cli_exit, Exit, FileOpen, opened_files, parse_output, Table
+from _exits import json_doc
 
 FUTURE = datetime(2100, 1, 1, tzinfo=timezone.utc)
 PAST = datetime(2001, 1, 1, tzinfo=timezone.utc)
@@ -283,22 +284,30 @@ def _files(root: Path, run_id: str) -> dict[str, bytes]:
     return {p.relative_to(d).as_posix(): p.read_bytes() for p in sorted(d.rglob("*")) if p.is_file()}
 
 
+def _typed(value):
+    """JSON 值连同每一个标量的类型：对象逐键展开、数组逐项展开，标量写成 (类型, 值)。按它比，true 与 1、false 与 0、2 与 2.0 都不相等。"""
+    if isinstance(value, dict):
+        return {key: _typed(v) for key, v in value.items()}
+    if isinstance(value, list):
+        return [_typed(v) for v in value]
+    return type(value), value
+
+
 @pytest.mark.parametrize("dry_run", [False, True], ids=["settle", "dry-run"])
 def test_settle_runs_given_a_local_run_written_in_another_format_skips_it(dry_run, tmp_path, capsys, holders):
     """报告目录里一个记录格式版本为 3、写出版本为 9.9.0、执行它的进程已退出的未结束 run（按本格式读本该被处置；ADR 0037 决策 7「各入口比
     什么」表 settle-runs 一行）。给出它的标识：settle-runs <run> --json 以退出码 0 结束、标准错误为空，标准输出整份是本机后端的落点与一项
     skipped、other_version，这一项不另加键（同一决策「--json 下」一段），给了 run 标识所以没有暂存目录一项；带 --dry-run 时只有 dry_run
-    为真。run 目录里的文件一个字节都不变。期望值照 ADR 手写。"""
+    为真。文档按值连同类型比（dry_run 是布尔值）。run 目录里的文件一个字节都不变。期望值照 ADR 手写。"""
     root = tmp_path / "reports"
     rid = "20300101T000001Z-aaaaaa"
     _create(root, rid, holders).release()
     _in_another_format(root, rid, "format-3")
     before = _files(root, rid)
     got = cli_exit(capsys, ["settle-runs", rid, "--report-dir", str(root), "--json", *(["--dry-run"] if dry_run else [])])
-    assert (got.code, json.loads(got.out), got.err) == (0, {
+    assert (got.code, _typed(json_doc(got.out)), got.err, _files(root, rid)) == (0, _typed({
         "backend": "local", "report_dir": str(root.resolve()), "dry_run": dry_run,
-        "runs": [{"run_id": rid, "outcome": "skipped", "reason": "other_version"}]}, "")
-    assert _files(root, rid) == before
+        "runs": [{"run_id": rid, "outcome": "skipped", "reason": "other_version"}]}), "", before)
 
 
 @pytest.mark.parametrize("dry_run", [False, True], ids=["settle", "dry-run"])
@@ -330,8 +339,8 @@ def test_settle_runs_settles_a_same_format_run_beside_one_written_in_another_for
     """报告目录里两个未结束、执行它的进程都已退出的 run：A 由本格式写出，B 的记录格式版本为 3、写出版本为 9.9.0；列举按 run_id 降序，
     两种次序都核（B 在 A 之后、B 在 A 之前：别的格式那一行之后的 run 同样照常处置）。不给 run 标识（ADR 0054 决策八「settle-runs」一条）：
     退出码 0、标准错误为空。--json 的标准输出整份里 A 给 would_settle（--dry-run）或 settled 并带 report_written 为真，reason 都是
-    advancer_exited，B 给 skipped、other_version，另有空的暂存目录一项；人读的标准输出恰是一张表，按列举次序 A 一行是处置与「执行它的
-    gherkai 进程已退出」，B 一行是跳过与陈述两边的号的那一句。B 的 run 目录里的文件一个字节都不变。期望值照 ADR 手写。"""
+    advancer_exited，B 给 skipped、other_version，另有空的暂存目录一项，按值连同类型比；人读的标准输出恰是一张表，按列举次序 A 一行是
+    处置与「执行它的 gherkai 进程已退出」，B 一行是跳过与陈述两边的号的那一句。B 的 run 目录里的文件一个字节都不变。期望值照 ADR 手写。"""
     root = tmp_path / "reports"
     high, low = "20300102T000000Z-aaaaaa", "20300101T000000Z-aaaaaa"
     a, b = (high, low) if order == "other-listed-last" else (low, high)
@@ -345,9 +354,9 @@ def test_settle_runs_settles_a_same_format_run_beside_one_written_in_another_for
         items = {a: {"run_id": a, "outcome": "would_settle", "reason": "advancer_exited"} if dry_run else
                     {"run_id": a, "outcome": "settled", "reason": "advancer_exited", "report_written": True},
                  b: {"run_id": b, "outcome": "skipped", "reason": "other_version"}}
-        assert (got.code, json.loads(got.out), got.err) == (0, {
+        assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({
             "backend": "local", "report_dir": str(root.resolve()), "dry_run": dry_run,
-            "runs": [items[high], items[low]], "staging_dirs": []}, "")
+            "runs": [items[high], items[low]], "staging_dirs": []}), "")
     else:
         rows = {a: [a, "会记为已结束（--dry-run，没有改动）" if dry_run else "已记为已结束", "执行它的 gherkai 进程已退出"],
                 b: [b, "跳过", OTHER_FORMAT_REASONS["format-3"]]}
@@ -633,6 +642,12 @@ def _local_settle_document(root: Path, runs: list, *, dry_run: bool = False, lis
     return {**doc, "staging_dirs": []} if listed else doc
 
 
+def _json_stdout(doc: dict) -> str:
+    """--json 的整个标准输出：doc 按两格缩进写出、非 ASCII 字符原样，末尾一个换行。原文相等连同取值的类型一起比（读回之后再比时，
+    false 与 0、true 与 1 相等，照不出差别）。"""
+    return json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+
+
 def _given_run_opens(run_id: str) -> list:
     """给出 run 标识的一次处置在报告目录之下的全部打开：报告目录本身两次，再各读一次提交记录与运行态；run 目录本身没有打开，即没有做
     边界检查与试拿。"""
@@ -655,8 +670,7 @@ def test_settle_runs_given_a_finished_run_whose_rest_cannot_be_parsed_skips_it_a
         got = cli_exit(capsys, ["settle-runs", run_id, "--report-dir", str(root), *flags])
     if "--json" in flags:
         runs = [{"run_id": run_id, "outcome": "skipped", "reason": "already_finished"}]
-        assert (got.code, json.loads(got.out), got.err) == (
-            0, _local_settle_document(root, runs, dry_run="--dry-run" in flags), "")
+        assert got == Exit(0, _json_stdout(_local_settle_document(root, runs, dry_run="--dry-run" in flags)), "")
     else:
         assert (got.code, parse_output(got.out), got.err) == (
             0, [Table(["run_id", "处置", "原因"], [[run_id, "跳过", "已结束"]])], "")
@@ -672,7 +686,7 @@ def test_settle_runs_without_a_run_id_leaves_out_a_finished_run_whose_rest_canno
     run_id = _ended_with_a_damaged_rest(root, holders, damage)
     before = _bytes(root, run_id)
     got = cli_exit(capsys, ["settle-runs", "--report-dir", str(root), "--json"])
-    assert (got.code, json.loads(got.out), got.err) == (0, _local_settle_document(root, [], listed=True), "")
+    assert got == Exit(0, _json_stdout(_local_settle_document(root, [], listed=True)), "")
     assert _bytes(root, run_id) == before
 
 
@@ -698,7 +712,7 @@ def test_settle_runs_without_a_run_id_lists_a_run_it_cannot_read_as_unreadable(d
     before = _bytes(root, run_id)
     got = cli_exit(capsys, ["settle-runs", "--report-dir", str(root), "--json"])
     runs = [{"run_id": run_id, "outcome": "skipped", "reason": "unreadable"}]
-    assert (got.code, json.loads(got.out), got.err) == (0, _local_settle_document(root, runs, listed=True), "")
+    assert got == Exit(0, _json_stdout(_local_settle_document(root, runs, listed=True)), "")
     assert _bytes(root, run_id) == before
 
 
@@ -732,7 +746,7 @@ def test_settle_runs_whose_definition_cannot_be_read_decides_a_damaged_run_by_it
         meta.chmod(0o644)
     if finished:
         runs = [{"run_id": run_id, "outcome": "skipped", "reason": "already_finished"}]
-        assert (got.code, json.loads(got.out), got.err) == (0, _local_settle_document(root, runs), "")
+        assert got == Exit(0, _json_stdout(_local_settle_document(root, runs)), "")
     else:
         assert got == Exit(2, "", f"读写 run {run_id} 的记录失败：{denied.value}。没有改动任何记录；请检查报告目录 {root.resolve()} 的"
                                   f"读写权限后重新执行。\n")
@@ -1169,10 +1183,9 @@ def test_a_record_failure_that_comes_with_an_interrupt_ends_as_the_failure(tmp_p
 
 # ---- 等待中的 status --wait（本机） ----
 
-def _status(capsys, *argv) -> tuple[int, str, str]:
-    rc = m.main(["status", *argv])
-    cap = capsys.readouterr()
-    return rc, cap.out, cap.err
+def _status(capsys, *argv) -> Exit:
+    """从命令行的 main 执行一次 `gherkai status <argv>`，取回整份出口（`cli_exit`：含真实进程里会写到标准错误的 WARNING 日志）。"""
+    return cli_exit(capsys, ["status", *argv])
 
 
 def _polls(monkeypatch, on_poll) -> list:
@@ -1286,13 +1299,14 @@ def test_status_wait_on_a_malformed_definition_tells_once_then_settles_and_shows
 @pytest.mark.parametrize("content, why", [
     (b"{broken", "运行态不是合法的 JSON"),
     (b"\xff\xfe{}", "运行态不是 UTF-8 编码的文本"),
-], ids=["not-json", "not-utf-8"])
+    (b"NaN", "运行态不是合法的 JSON"),
+], ids=["not-json", "not-utf-8", "nan"])
 @pytest.mark.parametrize("machine", [False, True], ids=["text", "json"])
 def test_status_wait_on_an_unreadable_state_exits_2_like_status_without_waiting(machine, content, why, tmp_path, capsys, holders,
                                                                                  monkeypatch):
     """运行态读不出：本命令不处置它，也不等待（读不出是持续的状态，等不出结果），以退出码 2 结束；说明与不带 --wait 的 status 是同一句
-    （--json 下同样给出，它是以 2 结束的原因），记录字节不变。状态文件不是合法的 JSON、或不是 UTF-8 编码的文本时，括号里是产品语言的
-    一句，解析器与解码器的报错原文不进说明（整份标准错误与样例逐字相等）。"""
+    （--json 下同样给出，它是以 2 结束的原因），记录字节不变。状态文件不是合法的 JSON（文法不对，或整份只有 NaN 这个字面量，按标准 JSON
+    不读作一个值）、或不是 UTF-8 编码的文本时，括号里是产品语言的一句，解析器与解码器的报错原文不进说明（整份标准错误与样例逐字相等）。"""
     root = tmp_path / "reports"
     run_id = "20300101T000000Z-aaaaaa"
     _create(root, run_id, holders).release()
@@ -1321,7 +1335,7 @@ def test_status_on_a_state_that_is_not_standard_json_exits_2_in_all_four_forms(c
     told = (f"run {run_id} 的运行状态记录读不出（{why}），本命令不能显示它：settle-runs 与 status --wait 不改动这个 run 的记录，"
             f"确认不需要之后可以手工移走 run 目录 {root.resolve() / run_id}。\n")
     for flags in ((), ("--json",), ("--wait",), ("--wait", "--json")):
-        assert _status(capsys, run_id, "--report-dir", str(root), *flags) == (2, "", told), flags
+        assert _status(capsys, run_id, "--report-dir", str(root), *flags) == Exit(2, "", told), flags
     assert _bytes(root, run_id) == before
 
 
@@ -1779,8 +1793,9 @@ def _cannot_show(root: Path, run_id: str, why: str) -> str:
             f"确认不需要之后可以手工移走 run 目录 {root.resolve() / run_id}。\n")
 
 
+@pytest.mark.parametrize("command", _DISPLAY_COMMANDS, ids=_DISPLAY_IDS)
 @pytest.mark.parametrize("jobs", [{}, ""], ids=["an-empty-map", "an-empty-string"])
-def test_jobs_that_are_an_empty_map_or_an_empty_string_are_unreadable_for_every_display_command(jobs, tmp_path, capsys,
+def test_jobs_that_are_an_empty_map_or_an_empty_string_are_unreadable_for_every_display_command(jobs, command, tmp_path, capsys,
                                                                                                 holders, monkeypatch):
     """已结束（failed）的 run 的 jobs 是空映射或空串（不是列表，迭代起来却是空的）：不读成没有 job。不带 --wait 的 status（人读与
     --json）、等待中的 status --wait（人读与 --json）与 explain 都以退出码 2 结束，标准输出为空，标准错误是运行态读不出的那一句，括号里
@@ -1794,16 +1809,16 @@ def test_jobs_that_are_an_empty_map_or_an_empty_string_are_unreadable_for_every_
     monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("已结束的 run 不等待"))
     expected_err = (f"run {run_id} 的运行状态记录读不出（job 清单缺失或形态不对），本命令不能显示它：settle-runs 与 status --wait "
                     f"不改动这个 run 的记录，确认不需要之后可以手工移走 run 目录 {root.resolve() / run_id}。\n")
-    for command in _DISPLAY_COMMANDS:
-        argv = [command[0], run_id, *command[1:], "--report-dir", str(root)]
-        rc = m.main(argv)
-        cap = capsys.readouterr()
-        assert (rc, cap.out, cap.err) == (2, "", expected_err), argv
+    argv = [command[0], run_id, *command[1:], "--report-dir", str(root)]
+    assert cli_exit(capsys, argv) == Exit(2, "", expected_err)
     assert _bytes(root, run_id) == before
 
 
-def test_jobs_that_are_an_empty_list_are_shown_as_no_jobs_by_every_display_command(tmp_path, capsys, holders, monkeypatch):
-    """已结束（failed）的 run 的 jobs 是空列表：合乎约定，五种显示调用照常显示这个 run，没有 job：status 按终态以 1 结束，explain 以 0
+@pytest.mark.parametrize("command", _DISPLAY_COMMANDS, ids=_DISPLAY_IDS)
+def test_jobs_that_are_an_empty_list_are_shown_as_no_jobs_by_every_display_command(command, tmp_path, capsys, holders,
+                                                                                   monkeypatch):
+    """已结束（failed）的 run 的 jobs 是空列表：合乎约定，五种显示调用照常显示这个 run，没有 job：status 按终态以 1 结束，人读形态的
+    标准错误是空行之后的三行指针，--json 的标准输出与整份文档的原文逐字相等（认领计数写成整数 0，不是 0.0 或 false）；explain 以 0
     结束；记录字节不变。"""
     root = tmp_path / "reports"
     run_id = "20300101T000000Z-aaaaaa"
@@ -1818,16 +1833,14 @@ def test_jobs_that_are_an_empty_list_are_shown_as_no_jobs_by_every_display_comma
                 "deadline_at": "2100-01-01T00:00:00+00:00",
                 "artifacts": {"run_meta": f"{uri}/run_meta.json", "run_state": f"{uri}/run_state.json", "jobs_dir": f"{uri}/jobs",
                               "report_index": f"{uri}/index.html"}}
-    for command in _DISPLAY_COMMANDS:
-        argv = [command[0], run_id, *command[1:], "--report-dir", str(root)]
-        rc = m.main(argv)
-        cap = capsys.readouterr()
-        if command == ["explain"]:
-            assert (rc, cap.out, cap.err) == (0, f"run {run_id}  status=failed\n", ""), argv
-        elif "--json" in command:
-            assert (rc, json.loads(cap.out), cap.err) == (1, document, ""), argv
-        else:
-            assert (rc, cap.out, cap.err) == (1, f"run {run_id}: failed\n", human_err), argv
+    if command == ["explain"]:
+        expected = Exit(0, f"run {run_id}  status=failed\n", "")
+    elif "--json" in command:
+        expected = Exit(1, json.dumps(document, ensure_ascii=False, indent=2) + "\n", "")
+    else:
+        expected = Exit(1, f"run {run_id}: failed\n", human_err)
+    argv = [command[0], run_id, *command[1:], "--report-dir", str(root)]
+    assert cli_exit(capsys, argv) == expected
     assert _bytes(root, run_id) == before
 
 
@@ -1865,7 +1878,7 @@ def test_settle_runs_finds_a_run_ended_with_a_damaged_rest_before_its_end_write_
     damaged = _damaged_just_before_the_end_write(monkeypatch, root, run_id)
     got = cli_exit(capsys, ["settle-runs", run_id, "--report-dir", str(root), "--json"])
     runs = [{"run_id": run_id, "outcome": "skipped", "reason": "already_finished"}]
-    assert (got.code, json.loads(got.out), got.err) == (0, _local_settle_document(root, runs), "")
+    assert got == Exit(0, _json_stdout(_local_settle_document(root, runs)), "")
     # 结束写第一次用到时建出的短锁的锁文件是空文件，不是记录
     assert len(damaged) == 1 and _bytes(root, run_id) == {**before, "run_state.json": damaged[0], ".runstate.lock": b""}
 
@@ -1921,7 +1934,7 @@ def test_settle_runs_whose_end_write_found_no_state_and_then_an_unreadable_one_s
     monkeypatch.setattr(LocalRunStore, "end_run", end_run)
     got = cli_exit(capsys, ["settle-runs", run_id, "--report-dir", str(root), "--json"])
     runs = [{"run_id": run_id, "outcome": "skipped", "reason": "unreadable"}]
-    assert (got.code, json.loads(got.out), got.err) == (0, _local_settle_document(root, runs), "")
+    assert got == Exit(0, _json_stdout(_local_settle_document(root, runs)), "")
     assert _bytes(root, run_id) == {**before, "run_state.json": unreadable, ".runstate.lock": b""}
 
 
@@ -1969,13 +1982,13 @@ def test_a_run_made_unreadable_just_before_its_end_write_is_said_alike_by_status
     assert waited == Exit(2, "", _cannot_show(root, waiting, "job 清单缺失或形态不对"))
     got = cli_exit(capsys, ["settle-runs", settling, "--report-dir", str(root), "--json"])
     runs = [{"run_id": settling, "outcome": "skipped", "reason": "unreadable"}]
-    assert (got.code, json.loads(got.out), got.err) == (0, _local_settle_document(root, runs), "")
+    assert got == Exit(0, _json_stdout(_local_settle_document(root, runs)), "")
     assert {rid: (root / rid / "run_state.json").read_bytes() for rid in damaged} == damaged
     assert set(damaged) == {waiting, settling}
 
 
-# 未结束的 run 的几种不合约定的运行态：公共部分读不出，而按本格式解析得了（scope_id 不是字符串），或文件在而内容不是对象（JSON 的
-# null，只有文件不在才算不存在）
+# 未结束的 run 的几种不合约定的运行态：job 条目的 scope_id 不是字符串（公共部分读不出；按本格式完整解析同样读不出，说明是公共部分先给出
+# 的那一句），或文件在而内容不是对象（JSON 的 null，只有文件不在才算不存在）
 _UNREADABLE_UNFINISHED = {
     "scope-id-not-a-string": lambda path: path.write_text(json.dumps(
         {**json.loads(path.read_text(encoding="utf-8")),
@@ -1989,10 +2002,10 @@ _UNREADABLE_UNFINISHED_WHY = {"scope-id-not-a-string": "job 清单缺失或形�
 @pytest.mark.parametrize("damage", list(_UNREADABLE_UNFINISHED))
 def test_every_command_says_the_same_about_an_unfinished_run_whose_common_part_cannot_be_read(damage, tmp_path, capsys,
                                                                                             holders, monkeypatch):
-    """未结束的 run 的运行态公共部分读不出（本格式解析得了也一样）：不带 --wait 的 status、等待中的 --wait 与 explain 都以退出码 2 结束、
-    标准输出为空，标准错误是运行态读不出的那一句，括号里说读不出的是什么（ADR 0054 决策八「等待中的 status --wait」：说明与不带 --wait
-    的 status 相同）；settle-runs <id> --json 以退出码 0 结束、标准错误为空，给出 unreadable，不打开 run 目录（不进入锁与期限的判断）；
-    都不改动记录。"""
+    """未结束的 run 的运行态公共部分读不出（job 条目的 scope_id 不是字符串，按本格式完整解析同样读不出，说明是公共部分先给出的那一句；
+    或内容是 JSON 的 null）：不带 --wait 的 status、等待中的 --wait 与 explain 都以退出码 2 结束、标准输出为空，标准错误是运行态读不出
+    的那一句，括号里说读不出的是什么（ADR 0054 决策八「等待中的 status --wait」：说明与不带 --wait 的 status 相同）；settle-runs <id>
+    --json 以退出码 0 结束、标准错误为空，给出 unreadable，不打开 run 目录（不进入锁与期限的判断）；都不改动记录。"""
     root = tmp_path / "reports"
     run_id = "20300101T000000Z-aaaaaa"
     _create(root, run_id, holders, deadline=PAST).release()
@@ -2005,9 +2018,20 @@ def test_every_command_says_the_same_about_an_unfinished_run_whose_common_part_c
     with opened_files(root) as opens:
         got = cli_exit(capsys, ["settle-runs", run_id, "--report-dir", str(root), "--json"])
     runs = [{"run_id": run_id, "outcome": "skipped", "reason": "unreadable"}]
-    assert (got.code, json.loads(got.out), got.err, opens) == (0, _local_settle_document(root, runs), "",
-                                                               _given_run_opens(run_id))
+    assert (got, opens) == (Exit(0, _json_stdout(_local_settle_document(root, runs)), ""), _given_run_opens(run_id))
     assert _bytes(root, run_id) == before
+
+
+def test_status_on_a_run_whose_state_file_is_absent_says_the_run_is_not_found(tmp_path, capsys, holders):
+    """未结束的 run 目录与提交记录都在、run_state.json 不在：status 以退出码 2 结束、标准输出为空，标准错误是找不到这个 run 的那一句。
+    只有文件不在读作不存在；文件在而内容是 JSON 的 null 读作运行态读不出（`json-null` 一种，见
+    test_every_command_says_the_same_about_an_unfinished_run_whose_common_part_cannot_be_read）。"""
+    root = tmp_path / "reports"
+    run_id = "20300101T000000Z-aaaaaa"
+    _create(root, run_id, holders, deadline=PAST).release()
+    (root / run_id / "run_state.json").unlink()
+    assert cli_exit(capsys, ["status", run_id, "--report-dir", str(root)]) == Exit(
+        2, "", f"未找到 run：{run_id}（--report-dir 是否与产生这个 run 的 run 或 submit 一致？）\n")
 
 
 def test_well_formed_runs_read_alike_on_every_command(tmp_path, capsys, holders):
@@ -2027,7 +2051,7 @@ def test_well_formed_runs_read_alike_on_every_command(tmp_path, capsys, holders)
     assert _status(capsys, failed, "--report-dir", str(root), "--wait") == plain
     got = cli_exit(capsys, ["settle-runs", failed, "--report-dir", str(root), "--json"])
     runs = [{"run_id": failed, "outcome": "skipped", "reason": "already_finished"}]
-    assert (got.code, json.loads(got.out), got.err) == (0, _local_settle_document(root, runs), "")
+    assert got == Exit(0, _json_stdout(_local_settle_document(root, runs)), "")
 
 
 def test_status_wait_refuses_a_run_dir_outside_the_supported_filesystems(tmp_path, capsys, holders, monkeypatch):
@@ -2119,9 +2143,7 @@ def test_explain_on_a_state_that_is_not_standard_json_exits_2_with_the_same_sent
     told = (f"run {run_id} 的运行状态记录读不出（{why}），本命令不能显示它：settle-runs 与 status --wait 不改动这个 run 的记录，"
             f"确认不需要之后可以手工移走 run 目录 {root.resolve() / run_id}。\n")
     for flags in ((), ("--json",)):
-        rc = m.main(["explain", run_id, "--report-dir", str(root), *flags])
-        cap = capsys.readouterr()
-        assert (rc, cap.out, cap.err) == (2, "", told), flags
+        assert cli_exit(capsys, ["explain", run_id, "--report-dir", str(root), *flags]) == Exit(2, "", told), flags
     assert _bytes(root, run_id) == before
 
 
@@ -2167,11 +2189,10 @@ def test_a_wrongly_typed_state_field_is_unreadable_alike_for_status_and_explain(
     given = [{"run_id": run_id, "outcome": "skipped", "reason": "already_finished" if finished else "unreadable"}]
     with opened_files(root) as opens:
         got = cli_exit(capsys, ["settle-runs", run_id, "--report-dir", str(root), "--json"])
-    assert (got.code, json.loads(got.out), got.err, opens) == (0, _local_settle_document(root, given), "",
-                                                               _given_run_opens(run_id))
+    assert (got, opens) == (Exit(0, _json_stdout(_local_settle_document(root, given)), ""), _given_run_opens(run_id))
     listed = [] if finished else [{"run_id": run_id, "outcome": "skipped", "reason": "unreadable"}]
     got = cli_exit(capsys, ["settle-runs", "--report-dir", str(root), "--json"])
-    assert (got.code, json.loads(got.out), got.err) == (0, _local_settle_document(root, listed, listed=True), "")
+    assert got == Exit(0, _json_stdout(_local_settle_document(root, listed, listed=True)), "")
     assert _bytes(root, run_id) == before
 
 

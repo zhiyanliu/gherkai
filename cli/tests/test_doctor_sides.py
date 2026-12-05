@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import platform
+import shlex
 import sys
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from gherkai_runtime import devicefarm
 from _backend_data_versions import stub_backend_data_versions
 from _doctor_rows import FAILED_TAIL, doc as _doc, human as _human
 from _exits import AwsRequest, Exit, aws_requests, cli_exit, parse_output
+from test_engine_availability import _json_document
 
 PY = platform.python_version()
 _AWS_CONFIG = "[default]\nregion = eu-west-1\n[profile dev]\nregion = ap-south-1\n[profile bare]\noutput = json\n"
@@ -281,7 +283,8 @@ def test_aws_region_row_does_not_fetch_credentials(side, doctor_env, capsys, mon
 @pytest.mark.parametrize("source", ["option", "environment", "config-file"])
 def test_cloud_doctor_does_not_resolve_a_steps_dir_that_does_not_exist(source, doctor_env, capsys, monkeypatch):
     """查云端时给了不存在的 steps 目录（命令行、环境变量 GHERKAI_STEPS_DIR 与项目配置文件三种来源各一格，每格只给这一种）：不解析、
-    不报错，输出与没给时相同。对照：同一格的输入在查本机时是必修的 steps.dir 一行失败、说明点名这个来源，定位到的引擎行与聚合项记未查。"""
+    不报错，输出与没给时相同。对照：同一格的输入在查本机时是必修的 steps.dir 一行失败、说明点名这个来源，定位到的引擎行与聚合项记未查。
+    两次都比退出码、整个标准输出的原文（缩进两格、中文不转义的一份文档，布尔与字符串各按自己的写法比）与整个标准错误。"""
     missing = doctor_env / "nope"
     argv: list[str] = []
     config_file = _NO_CONFIG
@@ -295,7 +298,7 @@ def test_cloud_doctor_does_not_resolve_a_steps_dir_that_does_not_exist(source, d
         config_file = _config_file_path(doctor_env)
         origin = f"配置文件 {config_file} 的 steps-dir"
     got = cli_exit(capsys, ["doctor", "--backend", "cloud", *argv, "--json"])
-    assert (got.code, json.loads(got.out), got.err) == (2, _doc(_cloud_without_credentials(config_file), False), "")
+    assert got == Exit(2, json.dumps(_doc(_cloud_without_credentials(config_file), False), ensure_ascii=False, indent=2) + "\n", "")
 
     unchecked = "未查：steps 目录有误（见 steps.dir 一行），没有问能力自述"
     local = [*_head(config_file),
@@ -306,7 +309,7 @@ def test_cloud_doctor_does_not_resolve_a_steps_dir_that_does_not_exist(source, d
                                        "静默跳过等于把这些 step 悄悄换成 AI 判定（可能假绿），故拒绝运行"),
              _REGION_FROM_ENV]
     got = cli_exit(capsys, ["doctor", *argv, "--json"])
-    assert (got.code, json.loads(got.out), got.err) == (2, _doc(local, False), "")
+    assert got == Exit(2, json.dumps(_doc(local, False), ensure_ascii=False, indent=2) + "\n", "")
 
 
 def test_cloud_doctor_still_rejects_a_steps_dir_of_the_wrong_type_in_the_config_file(doctor_env, capsys, monkeypatch):
@@ -378,7 +381,8 @@ def test_engines_any_failure_ends_with_the_command_that_checks_the_cloud(argv, e
             region]
     got = cli_exit(capsys, ["doctor", *argv, *(["--json"] if form == "json" else [])])
     if form == "json":
-        assert (got.code, json.loads(got.out), got.err) == (2, _doc(rows, False), "")
+        # 整个标准输出的原文：缩进两格、中文不转义的一份文档，布尔与字符串各按自己的写法比
+        assert got == Exit(2, json.dumps(_doc(rows, False), ensure_ascii=False, indent=2) + "\n", "")
     else:
         assert (got.code, parse_output(got.out), got.err) == (
             2, _human(rows, "自检有失败项（✗ 为必修；- 为可选能力缺失）"), "")
@@ -448,7 +452,11 @@ def test_cloud_doctor_reports_a_provider_that_fails_to_load_as_optional(form, do
             rows, "部署工具链有缺口（provider 段）：只影响 gherkai deploy / push-worker，不影响提交与本机运行", "自检通过"), "")
 
 
-_MISMATCH = ("它的 worker 协议版本不同（引擎 midscene 的 worker（node mid.mjs）报出的 worker 协议版本是 3，本机 gherkai 1.5.0 是 2）")
+# 协议版本不同的那一格：midscene 的拉起命令经 GHERKAI_WORKER_MIDSCENE_CMD 指向这个假 worker，它的能力自述报协议版本 3（本机是 2），由
+# 真实的定位链与能力自述查询起子进程问到；说明里的 <假 worker> 换成它的拉起命令
+_PROTOCOL_3_WORKER = 'import json\nprint(json.dumps({"schema_version": 3, "engine": "midscene"}))\n'
+_REAL_QUERY_CAPABILITIES = compose.query_capabilities  # 导入本模块时取到的真实查询：conftest 在每条用例里把它换成替身
+_MISMATCH = "它的 worker 协议版本不同（引擎 midscene 的 worker（<假 worker>）报出的 worker 协议版本是 3，本机 gherkai 1.5.0 是 2）"
 
 
 @pytest.mark.parametrize("form", ["json", "human"])
@@ -471,24 +479,28 @@ def test_cloud_grace_comparison_skips_an_engine_whose_local_worker_cannot_answer
     """停止宽限比对问本机 worker 的最短收尾宽限：没有定位到、显式覆写的拉起命令解析不了、协议版本不同、其余的不可用，这个引擎都不比，
     说明写是哪一种原因（拉起命令解析不了时写定位链给的那一句处置指引，不说成没有定位到；协议版本不同时写两边的值、不加固定话）；比到了
     另一个引擎，这一行按比了的那部分给结果。人读形态的尾行只有「自检通过」：查本机才点名不可用的引擎，前三格的 midscene 若在查本机时就会被
-    点名。"""
+    点名。--json 比退出码、整份文档、文档之后剩下的文字（恰为一个换行）与整个标准错误。"""
     _cloud_backend_passes(monkeypatch)
     fixture_locate = compose.resolve_worker_cmd
     real_caps = compose.query_capabilities
     if midscene == "override-unparsable":
         monkeypatch.setenv("GHERKAI_WORKER_MIDSCENE_CMD", 'node "unterminated')
+    elif midscene == "mismatch":
+        worker = doctor_env / "protocol_3_worker.py"
+        worker.write_text(_PROTOCOL_3_WORKER, encoding="utf-8")
+        monkeypatch.setenv("GHERKAI_WORKER_MIDSCENE_CMD", f"{shlex.quote(sys.executable)} {shlex.quote(str(worker))}")
+        grace = (*grace[:3], grace[3].replace("<假 worker>", f"{sys.executable} {worker}"))
 
     def locate(name, *, version):
-        if name == "midscene" and midscene == "override-unparsable":
-            return _REAL_RESOLVE_WORKER_CMD(name, version=version)  # 真实的定位链：第 1 级的覆写解析不了
-        if name == "midscene" and midscene != "not-found":
+        if name == "midscene" and midscene in ("override-unparsable", "mismatch"):
+            return _REAL_RESOLVE_WORKER_CMD(name, version=version)  # 真实的定位链：第 1 级的覆写
+        if name == "midscene" and midscene == "unavailable":
             return compose.WorkerCmd(cmd=["node", "mid.mjs"], cwd=None, source="env GHERKAI_WORKER_MIDSCENE_CMD")
         return fixture_locate(name, version=version)
 
     def caps(engine, **kw):
         if engine == "midscene" and midscene == "mismatch":
-            raise compose.WorkerProtocolMismatchError(engine, worker_cmd=["node", "mid.mjs"], reported_protocol_version=3,
-                                                      cli_protocol_version=2, cli_version="1.5.0")
+            return _REAL_QUERY_CAPABILITIES(engine, **kw)  # 真实的查询：起假 worker 的子进程问能力自述
         if engine == "midscene" and midscene == "unavailable":
             raise compose.WorkerUnavailableError(engine, "引擎 midscene 的 worker 起不来：[Errno 13] Permission denied")
         return real_caps(engine, **kw)
@@ -498,7 +510,7 @@ def test_cloud_grace_comparison_skips_an_engine_whose_local_worker_cannot_answer
     rows = _cloud_passing(grace, _PROVIDER)
     got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", *(["--json"] if form == "json" else [])])
     if form == "json":
-        assert (got.code, json.loads(got.out), got.err) == (0, _doc(rows, True), "")
+        assert (got.code, *_json_document(got.out), got.err) == (0, _doc(rows, True), "\n", "")
     else:
         assert (got.code, parse_output(got.out), got.err) == (0, _human(rows, "自检通过"), "")
 

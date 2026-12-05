@@ -79,6 +79,16 @@ def _raw(table, run_id="run-1") -> dict:
     return table.get_item(Key=_key(run_id), ConsistentRead=True)["Item"]
 
 
+def _typed(value):
+    """值连同每一个标量的类型，记录按它严格比：字典逐键、列表与元组逐项展开并带上自己的类型，标量写成 (类型, 值)。runs 表读回的数都是
+    Decimal，按它比，Decimal(1) 与 True、Decimal(0) 与 False 不相等（按值相等时相等，取值的类型被改写照不出）。"""
+    if isinstance(value, dict):
+        return {key: _typed(v) for key, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value), [_typed(v) for v in value]
+    return type(value), value
+
+
 def _state_read(run_id="run-1") -> AwsRequest:
     """读 STATE 的那一次 GetItem 请求（强一致读）。"""
     return AwsRequest("dynamodb", "GetItem", {"TableName": "gherkai-runs", "Key": _key(run_id), "ConsistentRead": True})
@@ -226,7 +236,7 @@ def test_an_ended_run_returns_false_and_keeps_its_record(table, store, monkeypat
     assert store.end_run_as_error("run-1", _REASON, ended_at=_ENDED) is False
 
     assert log == ["read"]
-    assert _raw(table) == before
+    assert _typed(_raw(table)) == _typed(before)
 
 
 @pytest.mark.parametrize("expression, values", [
@@ -247,7 +257,7 @@ def test_an_ended_run_with_an_unreadable_remainder_returns_false_and_keeps_its_r
     got = outcome(store.end_run_as_error, "run-1", _REASON, ended_at=_ENDED)
 
     assert (got is False, list(requests)) == (True, [_state_read()]), got
-    assert _raw(table) == before
+    assert _typed(_raw(table)) == _typed(before)
 
 
 # 公共部分读不出的说明里点名的那一项
@@ -294,7 +304,7 @@ def test_an_unreadable_common_part_raises_without_writing(table, store, monkeypa
     assert got == (Raised(RunStateUnreadable, f"读取运行状态表 gherkai-runs 里 run run-1 的状态记录时发现{what}，记录读不出，"
                                               f"这次没有改写它。"), "run-1", [_state_read()])
     assert issubclass(RunStateUnreadable, UNREADABLE_RECORD_ERRORS)
-    assert _raw(table) == before
+    assert _typed(_raw(table)) == _typed(before)
 
 
 # ---------- 读与写之间插入另一方的写 ----------

@@ -6,6 +6,8 @@ from __future__ import annotations
 import json
 import os
 import platform
+import shlex
+import sys
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -17,9 +19,9 @@ from gherkai_cli import settings
 from gherkai_cli import device_selection as devsel
 from gherkai_runtime import compose
 
-from _exits import Exit, cli_exit
+from _exits import Exit, WorkerExit, cli_exit, json_lines, process_exit
 from _inline_children import inline_children  # noqa: F401 —— 夹具：submit 启动的后台进程在线程里执行
-from test_main import _fake_locator, _fake_schedule_factory, _no_provider
+from test_main import _fake_locator, _fake_schedule_factory, _no_provider, _record_spawns
 from test_doctor_sides import _LOCAL_ENGINES, _NO_CONFIG, _NO_CREDENTIALS, _REGION_FROM_ENV
 from _doctor_rows import doc as _doctor_doc
 from _exits import cli_exit
@@ -169,51 +171,96 @@ def test_argv_table_covers_every_command_that_reads_the_config_file():
     assert set(_ARGV_PER_CONFIG_COMMAND) == set(settings.CONFIG_COMMANDS)
 
 
-@pytest.mark.parametrize("given", ["flag", "cwd"])
-@pytest.mark.parametrize("command", sorted(_ARGV_PER_CONFIG_COMMAND))
+# 收集期取到的真实现：conftest 的 autouse 替身在用例运行时才把它换掉
+_REAL_QUERY_CAPABILITIES = compose.query_capabilities
+# 记下拉起的假 worker：每次被拉起都先往 argv[1] 指的记录文件追加一行（其余参数的 JSON），然后什么也不输出、以 1 退出
+_RECORDING_WORKER = r'''
+import json, sys
+with open(sys.argv[1], "a", encoding="utf-8") as log:
+    log.write(json.dumps(sys.argv[2:]) + "\n")
+sys.exit(1)
+'''
+# 不是 UTF-8 的配置文件里那一句在路径之后的部分（含末尾的换行），n 处填第一个无法解码的字节的位置。照现文手写，期望不取自生产代码
+_NOT_UTF8 = " 不是合法的 TOML：TOML 文件须是 UTF-8 编码的文本，第 {n} 个字节无法按 UTF-8 解码\n"
+# 会问 worker 的六个读配置命令（_ARGV_PER_CONFIG_COMMAND 里的键）
+_WORKER_ASKING_COMMANDS = ("run", "plan", "submit", "doctor", "list-engines", "list-deterministic")
+
+
+def _recording_workers(tmp_path: Path, monkeypatch) -> Path:
+    """两个引擎的显式拉起命令（定位链第 1 级）都指向 `_RECORDING_WORKER`，能力自述照真实现起子进程问；返回记录文件的路径（没有被拉起过
+    时这个文件不存在）。"""
+    script = tmp_path / "recording_worker.py"
+    script.write_text(_RECORDING_WORKER, encoding="utf-8")
+    log = tmp_path / "spawned.jsonl"
+    for engine in ("novaact", "midscene"):
+        monkeypatch.setenv(f"GHERKAI_WORKER_{engine.upper()}_CMD",
+                           f"{shlex.quote(sys.executable)} {shlex.quote(str(script))} {shlex.quote(str(log))} {engine}")
+        monkeypatch.delenv(f"GHERKAI_WORKER_{engine.upper()}_CWD", raising=False)
+    monkeypatch.setattr(compose, "query_capabilities", _REAL_QUERY_CAPABILITIES)
+    return log
+
+
+@pytest.mark.parametrize("command, given", [*((c, g) for c in sorted(_ARGV_PER_CONFIG_COMMAND) for g in ("flag", "cwd")),
+                                            ("doctor --json", "flag")],
+                         ids=[*(f"{c}-{g}" for c in sorted(_ARGV_PER_CONFIG_COMMAND) for g in ("flag", "cwd")), "doctor_json-flag"])
 def test_config_file_that_is_not_utf8_is_rejected_at_the_entry_like_invalid_toml(tmp_path, monkeypatch, capsys, command, given):
-    """配置文件不是合法的 UTF-8 文本：与不是合法 TOML 同样处理，读配置文件的每个命令都在入口以退出码 2 结束，标准输出为空，一句点名文件的
-    说明、没有回溯（ADR 0053 决策 1）。经 --config 显式给出与当前目录的缺省位置同一结果。"""
+    """配置文件的前 9 个字节是「[common]」与换行，第 10 个字节是 0xff：与不是合法 TOML 同样处理（ADR 0053 决策 1），读配置文件的十个命令
+    与 doctor --json 都在入口以退出码 2 结束，标准输出为空，标准错误恰为一行、点名这个文件解析之后的绝对路径与第 10 个字节，没有回溯。
+    经 --config 显式给出与放在当前目录、命名为 gherkai.toml 同一结果。两个引擎的拉起命令都指向记下每次拉起的假 worker：一个也没有被
+    拉起（测试进程没有起任何子进程，记录文件没有建出）；配置文件合法时同一摆法下会问 worker 的命令都拉起它，见
+    test_commands_that_ask_the_worker_spawn_the_recording_worker_when_the_config_file_is_valid。"""
     monkeypatch.chdir(tmp_path)
     _feature(tmp_path)
     cfg = tmp_path / ("bin.toml" if given == "flag" else "gherkai.toml")
     cfg.write_bytes(b"[common]\n\xff\xfe\x00 = 1\n")
-    argv = _ARGV_PER_CONFIG_COMMAND[command] + (["--config", str(cfg)] if given == "flag" else [])
-    monkeypatch.setattr(m.compose, "query_capabilities", lambda *a, **k: pytest.fail("配置文件不可用时不应问 worker"))
-    assert m.main(argv) == 2
-    cap = capsys.readouterr()
-    assert cap.out == ""
-    assert cap.err.strip() == f"配置文件 {cfg.resolve()} 不是合法的 TOML：TOML 文件须是 UTF-8 编码的文本，第 10 个字节无法按 UTF-8 解码"
-    assert "Traceback" not in cap.err and "UnicodeDecodeError" not in cap.err
+    argv = (["doctor", "--json"] if command == "doctor --json" else _ARGV_PER_CONFIG_COMMAND[command]) + (
+        ["--config", str(cfg)] if given == "flag" else [])
+    log = _recording_workers(tmp_path, monkeypatch)
+    spawned = _record_spawns(monkeypatch)
+    got = cli_exit(capsys, argv)
+    assert (got, spawned, log.exists()) == (Exit(2, "", f"配置文件 {cfg.resolve()}{_NOT_UTF8.format(n=10)}"), [], False)
+
+
+@pytest.mark.parametrize("command", _WORKER_ASKING_COMMANDS)
+def test_commands_that_ask_the_worker_spawn_the_recording_worker_when_the_config_file_is_valid(tmp_path, monkeypatch, capsys,
+                                                                                              command):
+    """上一条用例的对照：同一摆法、--config 给的文件只有「[common]」一行（合法）时，run、plan、submit、list-deterministic 各拉起 novaact
+    一次问能力自述，doctor 与 list-engines 各拉起两个引擎各一次（假 worker 以 1 退出，命令随之停下，不再拉起）。测试进程起的子进程与
+    记录文件里的各行都整份比对：不是 UTF-8 时两者都是空的，说明的是这些命令没有走到问 worker 的那一步。"""
+    monkeypatch.chdir(tmp_path)
+    _feature(tmp_path)
+    cfg = _toml(tmp_path, "[common]\n", name="ok.toml")
+    log = _recording_workers(tmp_path, monkeypatch)
+    spawned = _record_spawns(monkeypatch)
+    cli_exit(capsys, _ARGV_PER_CONFIG_COMMAND[command] + ["--config", str(cfg)])
+    engines = ("midscene", "novaact") if command in ("doctor", "list-engines") else ("novaact",)
+    script = str(tmp_path / "recording_worker.py")
+    assert (spawned, json_lines(log.read_text(encoding="utf-8"))) == (
+        [[sys.executable, script, str(log), engine, "--capabilities"] for engine in engines],
+        [[engine, "--capabilities"] for engine in engines])
 
 
 @pytest.mark.parametrize("command", sorted(_ARGV_PER_CONFIG_COMMAND))
 def test_config_file_that_is_not_utf8_names_the_byte_position_after_multibyte_text(tmp_path, monkeypatch, capsys, command):
     """无法解码的字节之前有中文时，说明里的位置按字节数（从 1 数起），不按已解码的字符数：「[common]\\n# 中文\\n」是 18 个字节、14 个字符，
-    其后的 0xff 是第 19 个字节。"""
+    其后的 0xff 是第 19 个字节（按字符计会写成第 15 个）。读配置文件的十个命令经 --config 给出这个文件，都以退出码 2 结束，标准输出为空，
+    标准错误恰为点名这个文件与第 19 个字节的一行。"""
     monkeypatch.chdir(tmp_path)
     _feature(tmp_path)
     cfg = tmp_path / "bin.toml"
     cfg.write_bytes("[common]\n# 中文\n".encode("utf-8") + b"\xff = 1\n")
-    monkeypatch.setattr(m.compose, "query_capabilities", lambda *a, **k: pytest.fail("配置文件不可用时不应问 worker"))
-    assert m.main(_ARGV_PER_CONFIG_COMMAND[command] + ["--config", str(cfg)]) == 2
-    cap = capsys.readouterr()
-    assert cap.out == ""
-    assert cap.err.strip() == f"配置文件 {cfg.resolve()} 不是合法的 TOML：TOML 文件须是 UTF-8 编码的文本，第 19 个字节无法按 UTF-8 解码"
+    got = cli_exit(capsys, _ARGV_PER_CONFIG_COMMAND[command] + ["--config", str(cfg)])
+    assert got == Exit(2, "", f"配置文件 {cfg.resolve()}{_NOT_UTF8.format(n=19)}")
 
 
 def test_config_file_that_is_not_utf8_ends_the_real_process_without_a_traceback(tmp_path):
-    """同上，在独立进程里执行真实的入口：退出码 2、标准输出为空、标准错误只有那一句（不靠测试进程替它接住异常）。"""
-    import subprocess
-    import sys
-
+    """在独立进程里执行真实的入口 python -m gherkai_cli doctor --json --config <文件>，文件的第 1 个字节就是 0xff：进程以退出码 2 结束，
+    标准输出为空，标准错误恰为点名这个文件与第 1 个字节的一行（没有回溯，不靠测试进程替它接住异常）。"""
     cfg = tmp_path / "bin.toml"
     cfg.write_bytes(b"\xff\xfe\x00bad")
     env = {k: v for k, v in os.environ.items() if not k.startswith("GHERKAI_")}
-    proc = subprocess.run([sys.executable, "-m", "gherkai_cli", "doctor", "--json", "--config", str(cfg)], cwd=tmp_path, env=env,
-                          capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
-    assert (proc.returncode, proc.stdout) == (2, "")
-    assert proc.stderr.strip() == f"配置文件 {cfg.resolve()} 不是合法的 TOML：TOML 文件须是 UTF-8 编码的文本，第 1 个字节无法按 UTF-8 解码"
+    got = process_exit([sys.executable, "-m", "gherkai_cli", "doctor", "--json", "--config", str(cfg)], env=env, cwd=tmp_path)
+    assert got == WorkerExit(2, "", f"配置文件 {cfg.resolve()}{_NOT_UTF8.format(n=1)}")
 
 
 def test_removed_tunnel_ttl_is_unknown_on_the_command_line_and_in_the_config_file(tmp_path, monkeypatch, capsys):

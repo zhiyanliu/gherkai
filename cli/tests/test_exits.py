@@ -13,8 +13,8 @@ from gherkai_runtime import textui
 from gherkai_runtime.textui import TreeNode, render_table, render_tree
 
 from _exits import (AwsRequest, Exit, FileOpen, LambdaExit, Logged, Raised, Table, Tree, WorkerExit, aws_requests, cli_exit,
-                    json_lines, lambda_exit, novaact_worker_exit, opened_files, outcome, parse_output, parse_table, parse_tree,
-                    process_exit, worker_env)
+                    installed_as, json_doc, json_lines, lambda_exit, novaact_worker_exit, opened_files, outcome, parse_output,
+                    parse_table, parse_tree, process_exit, worker_env)
 
 
 # ── 导入 ──────────────────────────────────────────────────────────────────────
@@ -93,6 +93,18 @@ def test_cli_exit_writes_warning_records_to_stderr_as_a_real_cli_process_does(mo
 
     _fake_main(monkeypatch, main)
     assert cli_exit(capsys, []) == Exit(0, "结果\n", "重试第 1 次\n")
+
+
+def test_installed_as_sets_the_release_in_the_package_metadata_and_leaves_other_packages_alone(monkeypatch):
+    """定下的发行版本在包元数据这一层生效：查 gherkai 得到它，为 None 时查 gherkai 抛出 PackageNotFoundError；查别的包仍是真实的版本。"""
+    import importlib.metadata as metadata
+
+    real_pytest = metadata.version("pytest")
+    installed_as(monkeypatch, "1.5.0")
+    assert (metadata.version("gherkai"), metadata.version("pytest")) == ("1.5.0", real_pytest)
+    installed_as(monkeypatch, None)
+    assert (outcome(metadata.version, "gherkai"), metadata.version("pytest")) == (
+        Raised(metadata.PackageNotFoundError, "No package metadata was found for gherkai"), real_pytest)
 
 
 def test_cli_exit_enters_the_real_main(capsys):
@@ -204,9 +216,33 @@ def test_novaact_worker_exit_runs_the_real_worker():
 def test_json_lines_reads_every_line_and_rejects_what_is_not_one_json_value_per_line():
     assert json_lines("") == []
     assert json_lines('{"a": 1}\n[2]\n') == [{"a": 1}, [2]]
-    for text in ('{"a": 1}\n\n[2]\n', '{"a": 1}\nhello\n', '{"a": 1}', '{"a": NaN}\n'):
+    for text in ('{"a": 1}\n\n[2]\n', '{"a": 1}\nhello\n', '{"a": 1}', '{"a": NaN}\n', '{"a": 1, "b": {"c": 2, "c": 3}}\n'):
         with pytest.raises(ValueError):
             json_lines(text)
+
+
+_DOC = {"run_id": "r1", "说明": "一句\n第二行", "n": [1, 2.5, None, True, {}], "空": []}
+_DOC_TEXT = ('{\n  "run_id": "r1",\n  "说明": "一句\\n第二行",\n  "n": [\n    1,\n    2.5,\n    null,\n    true,\n    {}\n  ],\n'
+             '  "空": []\n}\n')
+
+
+@pytest.mark.parametrize("text", [
+    _DOC_TEXT + "\n", "\n" + _DOC_TEXT, _DOC_TEXT[:-1], " " + _DOC_TEXT, _DOC_TEXT + _DOC_TEXT,
+    _DOC_TEXT.replace("  ", "    "), _DOC_TEXT.replace("说明", "\\u8bf4\\u660e"), _DOC_TEXT.replace("\n", "\r\n"),
+    '{\n  "run_id": "bogus",\n' + _DOC_TEXT[2:], _DOC_TEXT.replace("2.5", "NaN"),
+], ids=["blank-line-after", "blank-line-before", "no-final-newline", "space-before", "two-documents", "four-space-indent",
+        "escaped-non-ascii", "crlf", "repeated-key", "nan"])
+def test_json_doc_rejects_any_other_writing_of_the_document(text):
+    """--json 的标准输出须恰是一份标准 JSON 文档、按 CLI 的写法写出：前后多一个空行或空格、少了末尾的换行、两份相接、另一种缩进、把非
+    ASCII 字符写成转义、换行写成 CRLF、同一个对象里重复的键、NaN，都抛出 ValueError。"""
+    with pytest.raises(ValueError):
+        json_doc(text)
+
+
+def test_json_doc_reads_the_document_written_as_the_cli_writes_it():
+    """按 CLI 的写法写出的文档读回原值；对象里键的先后不在比较之内，另一种键序按同样写法写出时读出的值与期望相等。"""
+    assert json_doc(_DOC_TEXT) == _DOC
+    assert json_doc('{\n  "b": 1,\n  "a": 2\n}\n') == {"a": 2, "b": 1}
 
 
 # ── 调用的边界 ────────────────────────────────────────────────────────────────

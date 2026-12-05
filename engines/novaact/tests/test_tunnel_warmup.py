@@ -40,13 +40,14 @@ def test_edge_contract_constants_match_the_cross_language_fixture():
 
 
 def test_official_event_sample_carries_the_actual_warmup_message(driven, monkeypatch, capsys):
-    """core 的官方事件样本里会话预热失败那一条取本 worker 主流程实际发出的事件：以预热页标题 DENIED（会话 cookie 没有通过校验）驱动
-    main()，事件经真实的事件出口写到标准输出，整份标准输出与样本的三行（session_opened、session_closed、scope_done）逐行相同，只有
-    scopeId 与会话 id 换成这一次的值。预热的说明改了而样本没跟上、或主流程写进事件的不是那一句时这条失败，core 的协议核对与 CLI 的字段
-    变异护栏才不会读着 worker 早已不再写出的句子。"""
+    """core 的官方事件样本里会话预热失败那一条取本 worker 主流程实际发出的事件：以预热页标题 DENIED 标记（会话 cookie 没有通过校验）
+    驱动 main()，事件经真实的事件出口写到标准输出。main() 以 0 结束，整份标准输出与样本的三行（session_opened、session_closed、
+    scope_done）逐行相同，只有 scopeId 与会话 id 换成这一次的值；标准错误恰是会话建起的两行与预热失败的一行，DENIED 那一句在测试里写出。
+    预热的说明改了而样本没跟上、或主流程写进事件的不是那一句时这条失败，core 的协议核对与 CLI 的字段变异护栏才不会读着 worker 早已不再
+    写出的句子。"""
     trace, sink, box = driven
     _events_to_stdout(monkeypatch)
-    box["page"] = _FakePage([200], [C.WARMUP_TITLES["denied"]])
+    box["page"] = _FakePage([200], ["gherkai-tunnel-denied"])
     monkeypatch.setenv(C.EXTRA_HTTP_HEADERS_ENV, '{"ngrok-skip-browser-warning": "1"}')
     monkeypatch.setenv(C.SESSION_WARMUP_URL_ENV, WARMUP_URL)
     rc = rs.main()
@@ -57,7 +58,13 @@ def test_official_event_sample_carries_the_actual_warmup_message(driven, monkeyp
     # 样本的 job 是 scope tunnel、会话 01JD3V9H8G7F6D5S4A3Q2W1E0R；这一次的 job 是 scope x、假会话 sess-fake
     expected = "".join(entry["line"].replace('"scopeId": "tunnel"', '"scopeId": "x"').replace("01JD3V9H8G7F6D5S4A3Q2W1E0R", "sess-fake") + "\n"
                        for entry in seq["lines"])
-    assert (rc, cap.out) == (0, expected)
+    denied = ("隧道会话预热被拒绝：边缘节点没有收到有效的隧道会话 cookie——浏览器可能没有保存或没有带上它，或隧道在预热期间重建；"
+              "请确认隧道仍在、浏览器允许安全 cookie，必要时换浏览器或设备后重新提交")
+    assert (rc, cap.out, cap.err) == (
+        0, expected,
+        "worker: AgentCore browser session started: sess-fake\n"
+        "worker: AgentCore session sess-fake uses Nova Act session nova-sess-fake (trajectory directory name)\n"
+        f"worker: tunnel warmup failed — precheck_failed: {denied}\n")
 
 
 class _Resp:

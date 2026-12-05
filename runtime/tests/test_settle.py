@@ -534,18 +534,32 @@ def _report_keys(cloud, run_id: str = _CLOUD_RID) -> list[str]:
     return [o["Key"] for o in listed.get("Contents", [])]
 
 
+def _typed(value):
+    """值连同每一个标量的类型：映射逐键展开，列表、元组与数据类（按字段）逐层展开并带上自己的类型，标量写成 (类型, 值)。按它比，True 与
+    1、False 与 0、Decimal(1) 与 True、枚举成员与同值的字符串都不相等；处置结果（先经 `_fields` 展开）、runs 表的条目与读回的运行态都按
+    它比。"""
+    if hasattr(value, "__dataclass_fields__") and not isinstance(value, type):
+        return type(value), {name: _typed(getattr(value, name)) for name in value.__dataclass_fields__}
+    if isinstance(value, dict):
+        return {key: _typed(v) for key, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value), [_typed(v) for v in value]
+    return type(value), value
+
+
 @pytest.mark.parametrize("dry_run", [True, False], ids=["preview", "settle"])
 def test_a_null_worker_protocol_makes_the_deadline_unreadable_on_the_cloud(cloud, dry_run):
     """处置读整份运行定义（ADR 0054 决策六）：云端 run（两个 job，a 执行中）的运行定义里 worker_protocol_version 为 null 是定义违约，
     期限读不出；云端没有锁，即使记下的期限已过加 300 秒，预览与实际处置都给 skipped、undetermined（ADR 0054 决策八），结果里 definition
-    为 malformed、deadline 为 None、definition_error 是读端的原异常，其余字段为 None。不写：运行态条目不变，报告前缀下这个 run 没有对象。"""
+    为 malformed、deadline 为 None、definition_error 是读端的原异常，其余字段为 None。不写：运行态条目不变，报告前缀下这个 run 没有对象。
+    结果与条目都按值连同类型比（`_typed`）。"""
     cloud.run(deadline=_PAST)
     _record_protocol_in_the_head(cloud, None)
     before = cloud.state_item()
     r = settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=dry_run)
-    assert _fields(r) == _result(_SKIPPED, Reason.UNDETERMINED, DefinitionRead.MALFORMED, run_id=_CLOUD_RID,
-                                 definition_error=_NULL_PROTOCOL_ERROR)
-    assert (cloud.state_item(), _report_keys(cloud)) == (before, [])
+    assert _typed(_fields(r)) == _typed(_result(_SKIPPED, Reason.UNDETERMINED, DefinitionRead.MALFORMED, run_id=_CLOUD_RID,
+                                                definition_error=_NULL_PROTOCOL_ERROR))
+    assert (_typed(cloud.state_item()), _report_keys(cloud)) == (_typed(before), [])
 
 
 @pytest.mark.parametrize("dry_run", [True, False], ids=["preview", "settle"])
@@ -557,7 +571,8 @@ def test_a_null_worker_protocol_leaves_a_local_run_to_its_lock(tmp_path, monkeyp
     的那一份（run 与 a 记 aborted、b 记 skipped，说明取结束写说明表里进程已退出的那一行，结束时刻是判定那一次的墙钟读数），报告没有生成
     （report_written 为 false，原因是提交记录读不出），run 目录里没有 index.html。锁被持有时预览与实际处置都给 skipped、lock_held；锁
     不可用（不阻塞的取锁得到 ENOLCK）时都给 skipped、undetermined，lock_error 是取锁的原错误；这两种都不写，期限已过加 300 秒也一样。
-    边界检查都是对 run 目录这一次打开的、在清单里的那一种文件系统。期望值照 ADR 0031 决定三「结束写」小节手写（`_EXITED`）。"""
+    边界检查都是对 run 目录这一次打开的、在清单里的那一种文件系统。结果与读回的运行态都按值连同类型比（`_typed`）。期望值照 ADR 0031
+    决定三「结束写」小节手写（`_EXITED`）。"""
     root = tmp_path / "reports"
     _make_run(root, lock_holder, deadline=_PAST)
     _record_protocol_in_the_run_meta(root, None)
@@ -586,16 +601,16 @@ def test_a_null_worker_protocol_leaves_a_local_run_to_its_lock(tmp_path, monkeyp
                            report_missing={"kind": ReportMissing.DEFINITION_UNREADABLE,
                                            "detail": "这个 run 的提交记录不完整或形态不对，报告要按提交记录列出各个 job",
                                            "error": _NULL_PROTOCOL_ERROR}, **common)
-    assert _fields(r) == expected
+    assert _typed(_fields(r)) == _typed(expected)
     assert not (root / _RID / "index.html").exists()
     if expected["outcome"] is not _SETTLED:
         assert _state_bytes(root) == before
         return
-    assert LocalRunStore(root).load_run_state(_RID) == RunState(
+    assert _typed(LocalRunStore(root).load_run_state(_RID)) == _typed(RunState(
         run_id=_RID, status=Status.ABORTED, started_at="2026-11-21T10:00:00+00:00", ended_at="2026-11-21T12:00:00+00:00",
         message=_EXITED["run"], claim_count=1,
         jobs={"a": JobState("a", Status.ABORTED, claimed_at="2026-11-21T10:00:00+00:00", message=_EXITED["aborted"]),
-              "b": JobState("b", Status.SKIPPED, message=_EXITED["skipped"])})
+              "b": JobState("b", Status.SKIPPED, message=_EXITED["skipped"])}))
 
 
 @pytest.mark.parametrize("recorded", [1, 3], ids=["lower", "higher"])
@@ -604,39 +619,40 @@ def test_a_worker_protocol_other_than_this_cli_one_still_lets_the_cloud_settle_p
     决策 7「运行定义记下 worker_protocol_version」、ADR 0054 决策六），已过期限加 300 秒的云端 run 照常按期限处置。预览给 would_settle、
     past_deadline，期限读得出、是记下的那一个，其余字段为 None，运行态条目不变；实际处置给 settled、past_deadline，报告生成，读回的运行态
     整份是按期限结束的那一份：run 与执行中的 a 记 aborted，没有启动的 b 记 skipped，说明取结束写说明表里按期限的那一行，结束时刻是判定
-    那一次的墙钟读数。期望值照 ADR 0031 决定三「结束写」小节手写。"""
+    那一次的墙钟读数。结果、条目与读回的运行态都按值连同类型比（`_typed`）。期望值照 ADR 0031 决定三「结束写」小节手写。"""
     cloud.run(deadline=_PAST)
     _record_protocol_in_the_head(cloud, recorded)
     before = cloud.state_item()
 
     preview = settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=True)
-    assert _fields(preview) == _result(_WOULD, Reason.PAST_DEADLINE, DefinitionRead.READABLE, run_id=_CLOUD_RID, deadline=_PAST)
-    assert (cloud.state_item(), _report_keys(cloud)) == (before, [])
+    assert _typed(_fields(preview)) == _typed(_result(_WOULD, Reason.PAST_DEADLINE, DefinitionRead.READABLE, run_id=_CLOUD_RID,
+                                                      deadline=_PAST))
+    assert (_typed(cloud.state_item()), _report_keys(cloud)) == (_typed(before), [])
 
     r = settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW, _NOW), dry_run=False)
-    assert _fields(r) == _result(_SETTLED, Reason.PAST_DEADLINE, DefinitionRead.READABLE, run_id=_CLOUD_RID, deadline=_PAST,
-                                 report_written=True)
-    assert cloud.writer.load_run_state(_CLOUD_RID) == RunState(
+    assert _typed(_fields(r)) == _typed(_result(_SETTLED, Reason.PAST_DEADLINE, DefinitionRead.READABLE, run_id=_CLOUD_RID,
+                                                deadline=_PAST, report_written=True))
+    assert _typed(cloud.writer.load_run_state(_CLOUD_RID)) == _typed(RunState(
         run_id=_CLOUD_RID, status=Status.ABORTED, started_at="t0", ended_at="2026-11-21T12:00:00+00:00",
         message="已超过允许运行的时间（已记为已结束）", claim_count=1,
         jobs={"a": JobState("a", Status.ABORTED, claimed_at="2026-11-21T12:00:00+00:00",
                             message="这个 run 已超过允许运行的时间，job 没有结果（已记为已结束）"),
-              "b": JobState("b", Status.SKIPPED, message="这个 run 已超过允许运行的时间，job 没有启动（已记为已结束）")})
+              "b": JobState("b", Status.SKIPPED, message="这个 run 已超过允许运行的时间，job 没有启动（已记为已结束）")}))
 
 
 @pytest.mark.parametrize("recorded", [1, 3], ids=["lower", "higher"])
 def test_a_worker_protocol_other_than_this_cli_one_leaves_a_cloud_run_within_the_overdue_time_untouched(cloud, recorded):
     """运行定义记下比本方（2）小的 1 或大的 3、已过期限而还没过期限加 300 秒的云端 run：处置不比协议版本，照常按期限判定（ADR 0054
     决策八），预览与实际处置都给 skipped、within_deadline，期限读得出、是记下的那一个，其余字段为 None；不写，运行态条目不变、报告前缀下
-    没有对象。"""
+    没有对象。结果与条目都按值连同类型比（`_typed`）。"""
     cloud.run(deadline=_WITHIN)
     _record_protocol_in_the_head(cloud, recorded)
     before = cloud.state_item()
     for dry_run in (True, False):
         r = settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=dry_run)
-        assert _fields(r) == _result(_SKIPPED, Reason.WITHIN_DEADLINE, DefinitionRead.READABLE, run_id=_CLOUD_RID,
-                                     deadline=_WITHIN), dry_run
-        assert cloud.state_item() == before, dry_run
+        assert _typed(_fields(r)) == _typed(_result(_SKIPPED, Reason.WITHIN_DEADLINE, DefinitionRead.READABLE, run_id=_CLOUD_RID,
+                                                    deadline=_WITHIN)), dry_run
+        assert _typed(cloud.state_item()) == _typed(before), dry_run
     listed = cloud.s3.list_objects_v2(Bucket="gherkai-artifacts", Prefix="reports/")
     assert [o["Key"] for o in listed.get("Contents", [])] == []
 
@@ -655,8 +671,8 @@ def test_a_worker_protocol_other_than_this_cli_one_still_lets_a_local_run_be_set
     处置（ADR 0037 决策 7「运行定义记下 worker_protocol_version」、ADR 0054 决策八）。预览给 would_settle、advancer_exited，期限读得出、
     锁拿到了，其余字段为 None，run_state.json 逐字节不变、不生成报告；实际处置给 settled、advancer_exited，提交记录读得出，报告照常生成
     （report_written 为真，run 目录里有 index.html 与按这个 run 写的 manifest.json）；读回的运行态整份是执行进程已退出的那一份：run 与
-    执行中的 a 记 aborted，没有启动的 b 记 skipped，说明取结束写说明表里进程已退出的那一行，结束时刻是判定那一次的墙钟读数。期望值照
-    ADR 0031 决定三「结束写」小节手写（`_EXITED`）。"""
+    执行中的 a 记 aborted，没有启动的 b 记 skipped，说明取结束写说明表里进程已退出的那一行，结束时刻是判定那一次的墙钟读数。结果与读回
+    的运行态都按值连同类型比（`_typed`）。期望值照 ADR 0031 决定三「结束写」小节手写（`_EXITED`）。"""
     root = tmp_path / "reports"
     _make_run(root, lock_holder)
     _record_protocol_in_the_run_meta(root, recorded)
@@ -669,19 +685,20 @@ def test_a_worker_protocol_other_than_this_cli_one_still_lets_a_local_run_be_set
                            "fs_type": run_dir.ALLOWED_FILESYSTEMS[sys.platform][0], "unknown_reason": None}}
 
     preview = settle.settle_run(settle.local_target(root), _RID, clock=_fixed_clock(_NOW), dry_run=True)
-    assert _fields(preview) == _result(_WOULD, Reason.ADVANCER_EXITED, DefinitionRead.READABLE, **common)
+    assert _typed(_fields(preview)) == _typed(_result(_WOULD, Reason.ADVANCER_EXITED, DefinitionRead.READABLE, **common))
     assert _state_bytes(root) == before
     assert not (root / _RID / "index.html").exists() and not (root / _RID / "manifest.json").exists()
 
     r = settle.settle_run(settle.local_target(root), _RID, clock=_fixed_clock(_NOW, _NOW), dry_run=False)
-    assert _fields(r) == _result(_SETTLED, Reason.ADVANCER_EXITED, DefinitionRead.READABLE, report_written=True, **common)
+    assert _typed(_fields(r)) == _typed(_result(_SETTLED, Reason.ADVANCER_EXITED, DefinitionRead.READABLE, report_written=True,
+                                                **common))
     assert (root / _RID / "index.html").is_file()
     assert json.loads((root / _RID / "manifest.json").read_text(encoding="utf-8"))["run_id"] == _RID
-    assert LocalRunStore(root).load_run_state(_RID) == RunState(
+    assert _typed(LocalRunStore(root).load_run_state(_RID)) == _typed(RunState(
         run_id=_RID, status=Status.ABORTED, started_at="2026-11-21T10:00:00+00:00", ended_at="2026-11-21T12:00:00+00:00",
         message=_EXITED["run"], claim_count=1,
         jobs={"a": JobState("a", Status.ABORTED, claimed_at="2026-11-21T10:00:00+00:00", message=_EXITED["aborted"]),
-              "b": JobState("b", Status.SKIPPED, message=_EXITED["skipped"])})
+              "b": JobState("b", Status.SKIPPED, message=_EXITED["skipped"])}))
 
 
 @pytest.mark.parametrize("how", ["deleted", "access-denied"])

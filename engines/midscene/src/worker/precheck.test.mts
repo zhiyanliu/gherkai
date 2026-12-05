@@ -7,7 +7,6 @@ import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
-import { spawn } from "node:child_process";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { MAX_JOB_NESTING, MAX_NUMBER_LITERAL_CHARS, precheckJob, precheckTarget, Refusal, targetLabel, type TargetEntry } from "../lib/precheck.mjs";
@@ -33,7 +32,6 @@ const REFUSALS = JSON.parse(fs.readFileSync(path.join(FIXTURES, "worker-refusals
 };
 const GOLDEN_TEXT = fs.readFileSync(path.join(FIXTURES, "job-lines.json"), "utf-8");
 const GOLDEN = JSON.parse(GOLDEN_TEXT).jobs as Record<string, Record<string, unknown>>;
-const BIN = path.join(import.meta.dirname, "..", "bin.mts");
 
 /** job-lines.json 里一个数的原始写法（1500.0 与 1500 是两种写法），生成 job 行时原样写回。 */
 class AsWritten {
@@ -122,12 +120,10 @@ test("同一行 job 交给两个 worker 得到同一个放行或拒绝、拒绝�
     const line = caseLine(c);
     const got = precheckJob(line, REFUSALS.targets);
     if (c.message === null) {
-      assert.ok(!(got instanceof Refusal), `${c.name}：${got instanceof Refusal ? got.message : ""}`);
-      assert.deepEqual(got, JSON.parse(line.toString("utf-8")), c.name);  // 通过时交回解析出的 job，主流程读的就是它
+      // 通过时交回解析出的 job，主流程读的就是它；按类型严格比：assert.deepEqual 按 == 比，1 与 "1"、1 与 true 照样相等
+      assert.deepStrictEqual(got, JSON.parse(line.toString("utf-8")), c.name);
     } else {
-      assert.ok(got instanceof Refusal, c.name);
-      assert.equal(got.message, c.message, c.name);
-      assert.equal(got.scopeId, expectedScopeId(c), c.name);
+      assert.deepStrictEqual(got, new Refusal(c.message, expectedScopeId(c)), c.name);
       // 事件核对要求能按 UTF-8 编码的非空字符串
       assert.ok(typeof got.scopeId === "string" && got.scopeId.length > 0 && !/\p{Cs}/u.test(got.scopeId), c.name);
     }
@@ -158,22 +154,17 @@ test("job 行解出的字符数超过运行时的字符串长度上限时读不�
 });
 
 test("运行时不提供 JSON 解析的源文本时，worker 在任何入口之前以 1 退出并说明需要的 Node.js 版本，不把每个 job 说成协议版本不是整数（真子进程，用 V8 的开关关掉这项功能；能力自述、匹配查询与 job 模式三个入口都核）", async () => {
-  // 这项功能关掉之后，自检读不出数字的原始写法：拒绝必须发生在入口之前，否则形态完整的 job 会被说成「记下的 worker 协议版本不是整数」
-  for (const [args, stdin] of [[["--capabilities"], null], [["--match-steps"], Buffer.from("[]\n")],
-    [[], Buffer.from(JSON.stringify(GOLDEN.desktop) + "\n")]] as const) {
-    const result = await new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
-      const proc = spawn(process.execPath, ["--no-harmony-json-parse-with-source", "--import", import.meta.resolve("tsx"), BIN, ...args],
-        { env: baseEnv(), stdio: [stdin === null ? "ignore" : "pipe", "pipe", "pipe"] });
-      let out = ""; let err = "";
-      proc.stdout!.on("data", (d) => { out += d.toString(); });
-      proc.stderr!.on("data", (d) => { err += d.toString(); });
-      proc.on("close", (code) => resolve({ code, out, err }));
-      if (stdin !== null) proc.stdin!.end(stdin);
-    });
-    assert.equal(result.code, 1, `${args.join(" ")}：${result.err.slice(-800)}`);
-    assert.equal(result.out, "", args.join(" "));
-    assert.equal(result.err, `这个 worker 需要 Node.js 22 或更新的版本，当前的 Node.js（${process.version}）在解析 JSON 时不提供数字的原始写法。\n`);
+  // 这项功能关掉之后，自检读不出数字的原始写法：拒绝必须发生在入口之前，否则形态完整的 job 会被说成「记下的 worker 协议版本不是整数」。
+  // 三个入口的整份出口一起比：退出码 1、没有被信号结束、标准输出为空（不发任何事件）、标准错误恰是那一句；版本号是执行这个测试的 Node
+  const entries = { capabilities: [["--capabilities"], null], matchSteps: [["--match-steps"], "[]\n"],
+    job: [[], JSON.stringify(GOLDEN.desktop) + "\n"] } as const;
+  const got: Record<string, unknown> = {};
+  for (const [name, [args, stdin]] of Object.entries(entries)) {
+    got[name] = await midsceneWorkerExit([...args], { stdin, nodeArgs: ["--no-harmony-json-parse-with-source"] });
   }
+  const refused = { code: 1, signal: null, stdout: "",
+    stderr: `这个 worker 需要 Node.js 22 或更新的版本，当前的 Node.js（${process.version}）在解析 JSON 时不提供数字的原始写法。\n` };
+  assert.deepStrictEqual(got, { capabilities: refused, matchSteps: refused, job: refused });
 });
 
 test("桌面 job 对真实 WORKER_TARGETS 通过", () => {
@@ -181,7 +172,7 @@ test("桌面 job 对真实 WORKER_TARGETS 通过", () => {
   assert.equal(precheckTarget({ target: { device: "desktop", uiKind: "web" }, timeoutS: null }, WORKER_TARGETS), null);  // 预算为空：协议允许，core 不再产出
   // golden 照原样写出（1500.0 不写成 1500）：core 写出的就是这份字节
   for (const name of ["desktop", "android_web", "ios_app"]) {
-    assert.deepEqual(precheckJob(caseLine({ name, base: name, message: null }), WORKER_TARGETS), GOLDEN[name], name);
+    assert.deepStrictEqual(precheckJob(caseLine({ name, base: name, message: null }), WORKER_TARGETS), GOLDEN[name], name);
   }
 });
 
@@ -194,14 +185,18 @@ test("core 的官方事件样本里执行前失败那一条取本 worker 的实�
   const sampled = JSON.parse(seq.lines[seq.lines.length - 1].line);
   // golden 里 Android 网页那份 job 照原样写出（acquireTimeoutS 是 600.0），只把 timeoutS 改成样本里的 99999
   const got = precheckJob(caseLine({ name: "android_web", base: "android_web", message: null, set: { timeoutS: 99999 } }), WORKER_TARGETS);
-  assert.ok(got instanceof Refusal);
-  assert.equal(sampled.message, got.message);
+  // 返回值整份比（deepStrictEqual 连原型一起比）：说明取样本里那一行的，scopeId 是这份 job 的 aw
+  assert.deepStrictEqual(got, new Refusal(sampled.message, "aw"));
 });
 
 test("本 worker 的协议版本常量与跨语言 golden、拒绝说明的夹具一致；文本预检的两个上限与夹具一致", () => {
-  assert.equal(REFUSALS.worker_protocol_version, WORKER_PROTOCOL_VERSION);
-  assert.deepEqual([REFUSALS.max_job_nesting, REFUSALS.max_number_literal_chars], [MAX_JOB_NESTING, MAX_NUMBER_LITERAL_CHARS]);
-  for (const job of Object.values(GOLDEN)) assert.equal(job.schemaVersion, WORKER_PROTOCOL_VERSION);
+  // 协议版本与文本预检的两个上限（32 层、64 个字符）都按类型严格比：assert.equal 按 == 比，常量写成 "2" 时 "2" == 2 照样成立
+  assert.strictEqual(WORKER_PROTOCOL_VERSION, 2);
+  assert.strictEqual(REFUSALS.worker_protocol_version, 2);
+  assert.deepStrictEqual([MAX_JOB_NESTING, MAX_NUMBER_LITERAL_CHARS, REFUSALS.max_job_nesting, REFUSALS.max_number_literal_chars],
+    [32, 64, 32, 64]);
+  assert.deepStrictEqual(Object.fromEntries(Object.entries(GOLDEN).map(([name, job]) => [name, job.schemaVersion])),
+    { desktop: 2, android_web: 2, ios_app: 2 });
 });
 
 test("设备 job 被只声明桌面网页的 worker 拒绝，消息是产品语言；本 worker 的真实 targets 接受同一个 job", () => {
@@ -236,29 +231,27 @@ test("目标名称与命令行工具同一口径", () => {
 test("JobSource 的两个入口都交出首行的原始字节、不解析：2.0 这类写法留给自检判断，不是 UTF-8 的字节也原样交出、由自检拒绝；单独的 \\r 不算换行；首行之后的内容不交出（两个入口读同一份多行内容，与 Nova 侧同一条）", async () => {
   const raw = Buffer.concat([Buffer.from('{"schemaVersion": 2.0,\r "x": "'), Buffer.from([0xff]), Buffer.from('"}')]);
   const content = Buffer.concat([raw, Buffer.from("\n{}\n")]);
+  // 交回的值连类型一起比：先核它是字节数组，再按字节整份比。只比 Buffer.from(交回的值) 时，交回字符串或数的数组也会被换成字节
+  const asBytes = (got: unknown) => [got instanceof Uint8Array, got instanceof Uint8Array ? Buffer.from(got) : got];
   const saved = Object.getOwnPropertyDescriptor(process, "stdin");
-  Object.defineProperty(process, "stdin", { value: Readable.from([content]), configurable: true });
-  try {
-    assert.deepEqual(Buffer.from(await JobSource.fromEnv().read()), raw);
-  } finally {
-    if (saved) Object.defineProperty(process, "stdin", saved);
-  }
   const savedUri = process.env.JOB_S3_URI;
-  process.env.JOB_S3_URI = "s3://bkt/run-1/jobs/web.json";
   try {
+    // 不设 JOB_S3_URI：从 stdin 读
+    delete process.env.JOB_S3_URI;
+    Object.defineProperty(process, "stdin", { value: Readable.from([content]), configurable: true });
+    try {
+      assert.deepStrictEqual(asBytes(await JobSource.fromEnv().read()), [true, raw]);
+    } finally {
+      if (saved) Object.defineProperty(process, "stdin", saved);
+    }
+    // 设了 JOB_S3_URI：从 GetObject 读同一份内容
+    process.env.JOB_S3_URI = "s3://bkt/run-1/jobs/web.json";
     const client = { send: async () => ({ Body: { transformToByteArray: async () => new Uint8Array(content) } }) };
-    assert.deepEqual(Buffer.from(await JobSource.fromEnv().read(client)), raw);
+    assert.deepStrictEqual(asBytes(await JobSource.fromEnv().read(client)), [true, raw]);
   } finally {
     if (savedUri === undefined) delete process.env.JOB_S3_URI; else process.env.JOB_S3_URI = savedUri;
   }
 });
-
-function baseEnv(): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const k of ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "NODE_OPTIONS"]) if (process.env[k] !== undefined) env[k] = process.env[k]!;
-  env["AWS_EC2_METADATA_DISABLED"] = "true";
-  return env;
-}
 
 test("主入口在建会话之前自检：真子进程收到墙钟预算 9000 秒的 android/web job（超过本 worker 自述的会话上限 8880 秒；timeoutS 写成 9000，或 core 写出的 9000.0），退出码 0，标准输出恰是预算超过会话上限那一条 scope_done、scopeId 为 aw，标准错误恰是一行诊断", async () => {
   // 9000 秒（服务商的会话硬上限）大于本 worker 自述的 max_session_s 8880：自检在建会话之前拒绝，不发 scope_started、零会话费用。
@@ -496,12 +489,13 @@ test("形态合约定的 job 放行：桌面 job 的 timeoutS 为 null，index �
   assert.deepStrictEqual(await exitsOf(cases, REGION_SET_ENV), cases.map(([name]) => [name, PASSED_PRECHECK]));
 });
 
-test("index 写成整数字面量 9007199254740993 或 64 位整数：设了 RUN_ID、假凭证与区域、AWS 端点指向本机回环上记下全部请求的假端点（建会话的请求发得出去的环境），退出码 0，标准输出恰是超过 2 的 53 次方那一条 scope_done，标准错误恰是一行诊断，假端点一个请求也没有收到（真子进程）", async () => {
+test("index 写成整数字面量 9007199254740993 或 64 位整数：设了 RUN_ID、假凭证与区域、AWS 端点指向本机回环上记下全部请求的假端点（建会话的请求发得出去的环境），退出码 0，标准输出恰是超过 2 的 53 次方那一条 scope_done，标准错误恰是一行诊断，假端点一个请求也没有收到；同一环境下 golden 原样的桌面 job（index 为 0）过了自检，假端点恰好收到一次建会话的请求（真子进程）", async () => {
+  // 假端点对每个请求答 404：SDK 对 404 不重试，正对照收到的请求个数因此不随重试的设置变化
   const requests: string[] = [];
   const server = http.createServer((req, res) => {
     requests.push(`${req.method} ${req.url}`);
     req.resume();
-    req.on("end", () => { res.writeHead(500, { "Content-Length": "2" }); res.end("{}"); });
+    req.on("end", () => { res.writeHead(404, { "Content-Length": "2" }); res.end("{}"); });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as import("node:net").AddressInfo;
@@ -516,8 +510,13 @@ test("index 写成整数字面量 9007199254740993 或 64 位整数：设了 RUN
       ["9007199254740993", desktop({ literal: { "scenarios.0.steps.0.index": TWO_POW_53_PLUS_1 } })],
       ["64_digits", desktop({ literal: { "scenarios.0.steps.0.index": SIXTY_FOUR_ONES } })],
     ], env);
+    const afterRefusals = [...requests];
+    // 正对照：拒绝的两行结束之后才起，它的请求不混进上面那份应为空的序列；空序列因此出自自检的拒绝，不出自这个环境发不出请求。
+    // 这一行在请求失败之后的退出码与输出不属这一条用例
+    await midsceneWorkerExit([], { stdin: desktop(), env });
     const beyond = refused("web", offContract("scenarios[0].steps[0].index 超过 2 的 53 次方"));
-    assert.deepStrictEqual([got, requests], [[["9007199254740993", beyond], ["64_digits", beyond]], []]);
+    assert.deepStrictEqual([got, afterRefusals, requests],
+      [[["9007199254740993", beyond], ["64_digits", beyond]], [], ["PUT /browsers/aws.browser.v1/sessions/start"]]);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(dir, { recursive: true, force: true });

@@ -3,7 +3,8 @@
 点名情形的用例要从使用者所用的入口进入，把出口整份与测试里写出的期望相比（docs/ai-eng/peer-review.md 第一节「代码关口」条）。这里给出
 各种入口的取法，使一条用例写成一次整份相等：
 
-- 命令行（部署命令同此）：`cli_exit(capsys, argv) == Exit(退出码, 标准输出, 标准错误)`。
+- 命令行（部署命令同此）：`cli_exit(capsys, argv) == Exit(退出码, 标准输出, 标准错误)`；--json 的标准输出经 `json_doc` 读成值再比。
+  本机的发行版本由 `installed_as` 定在包元数据这一层。
 - Lambda：`lambda_exit(capsys, handler, event, None) == LambdaExit(返回值或 Raised, 标准输出各行, 标准错误各行, 日志记录)`。
 - 公开函数：`outcome(fn, *args) == 返回值`，或 `== Raised(异常类型, 整句)`。
 - Nova Act 的 worker 子进程：`novaact_worker_exit(*args, stdin=..., env=...) == WorkerExit(退出码, 标准输出, 标准错误)`；Midscene 的
@@ -35,9 +36,9 @@ from typing import Any, Callable, Mapping, NamedTuple, Sequence
 from urllib.parse import unquote, urlsplit
 
 __all__ = [
-    "Exit", "cli_exit", "Raised", "outcome", "Logged", "LambdaExit", "lambda_exit", "WorkerExit", "worker_env", "process_exit",
-    "novaact_worker_exit", "json_lines", "AwsRequest", "aws_requests", "FileOpen", "opened_files", "Table", "Tree", "FoldedCell",
-    "parse_table", "parse_tree", "parse_output",
+    "Exit", "cli_exit", "installed_as", "Raised", "outcome", "Logged", "LambdaExit", "lambda_exit", "WorkerExit", "worker_env",
+    "process_exit", "novaact_worker_exit", "json_lines", "json_doc", "AwsRequest", "aws_requests", "FileOpen", "opened_files", "Table",
+    "Tree", "FoldedCell", "parse_table", "parse_tree", "parse_output",
 ]
 
 
@@ -109,6 +110,27 @@ def cli_exit(capture, argv: Sequence[str]) -> Exit:
     code, extra = _exit_status(returned)
     cap = capture.readouterr()
     return Exit(code, cap.out, cap.err + extra)
+
+
+def installed_as(monkeypatch, release: str | None) -> None:
+    """把本机 gherkai 的发行版本定为 release，定在包元数据这一层：`importlib.metadata.version("gherkai")` 返回 release；release 为 None
+    时它抛出 PackageNotFoundError，即 gherkai 没有装成包。CLI 读自身版本的那一层（`_installed_version`）照常执行，取不到时显示什么、写下
+    什么由它决定，用例因此观察得到；别的包的版本照旧取真实的值。
+
+    例：`installed_as(monkeypatch, None)` 之后 `cli_exit(capsys, ["list-runs", "--json"])` 的顶层 cli_version 是 null。
+    """
+    import importlib.metadata as metadata
+
+    real = metadata.version
+
+    def version(name: str) -> str:
+        if name != "gherkai":
+            return real(name)
+        if release is None:
+            raise metadata.PackageNotFoundError(name)
+        return release
+
+    monkeypatch.setattr(metadata, "version", version)
 
 
 # ── 公开函数与 Lambda ────────────────────────────────────────────────────────
@@ -237,9 +259,22 @@ def _reject_constant(name: str) -> None:
     raise ValueError(f"标准 JSON 里没有 {name}")
 
 
+def _without_repeated_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """读 JSON 对象时拒绝重复的键：`json.loads` 对重复的键取后一个值，别的读法可能取前一个，同一份文本读出的值就不唯一。"""
+    keys = [key for key, _ in pairs]
+    repeated = sorted({key for key in keys if keys.count(key) > 1})
+    if repeated:
+        raise ValueError(f"同一个对象里的键重复出现：{repeated}")
+    return dict(pairs)
+
+
+def _strict_json(text: str) -> Any:
+    return json.loads(text, object_pairs_hook=_without_repeated_keys, parse_constant=_reject_constant)
+
+
 def json_lines(text: str) -> list[Any]:
-    """把一段逐行写 JSON 的输出（事件、自述）读成值的列表：每一行都要是一个完整的标准 JSON 值，空行、不是 JSON 的行与没有以换行结尾的
-    末行都抛出 ValueError（不跳过）。
+    """把一段逐行写 JSON 的输出（事件、自述）读成值的列表：每一行都要是一个完整的标准 JSON 值，空行、不是 JSON 的行、对象里重复的键与
+    没有以换行结尾的末行都抛出 ValueError（不跳过）。
 
     例：`assert json_lines(exit.out) == [{"type": "scope_done", "scopeId": "unknown", ...}]`
     """
@@ -248,10 +283,35 @@ def json_lines(text: str) -> list[Any]:
     values = []
     for i, line in enumerate(_lines(text), 1):
         try:
-            values.append(json.loads(line, parse_constant=_reject_constant))
+            values.append(_strict_json(line))
         except ValueError as exc:
             raise ValueError(f"第 {i} 行不是一个完整的 JSON 值（{exc}）：{line!r}") from None
     return values
+
+
+# ── 命令 --json 的标准输出 ────────────────────────────────────────────────────
+
+def json_doc(text: str) -> Any:
+    """把命令 --json 的整个标准输出读成一个值，并核对这份输出恰是这个值按 CLI 的写法写出的文本：CLI 以
+    `print(json.dumps(文档, ensure_ascii=False, indent=2))` 写出，即两格缩进、非 ASCII 字符原样、末尾一个换行。不是恰好一个标准 JSON
+    文档（两份文档相接、含 NaN 一类字面量、同一个对象里重复的键），或与这样写出的文本不逐字相等（文档前后多出的空白或空行、另一种缩进
+    或转义），都抛出 ValueError。
+
+    返回的值交给用例与写出的期望相比（要连同类型比的再经各文件的 `_typed`）。对象里键的先后不在比较之内：JSON 对象的成员没有先后之分，
+    读 --json 的一方按键取值；其余每一个字符都由读出的值与上面的写法确定，所以整份标准输出除键序之外都在比较之内。
+
+    例：`assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": "r1", ...}, "")`
+    """
+    try:
+        value = _strict_json(text)
+    except ValueError as exc:
+        raise ValueError(f"标准输出不是一个标准 JSON 文档（{exc}）：{text[:200]!r}") from None
+    written = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+    if text != written:
+        at = next((i for i, (a, b) in enumerate(zip(text, written)) if a != b), min(len(text), len(written)))
+        raise ValueError(f"标准输出与读出的文档按 CLI 的写法写出的文本在第 {at} 个字符处开始不同："
+                         f"{text[max(0, at - 40):at + 40]!r} 对 {written[max(0, at - 40):at + 40]!r}")
+    return value
 
 
 # ── 调用的边界：发出的请求与文件的打开 ────────────────────────────────────────

@@ -17,15 +17,15 @@ const WARMUP_URL = "https://t.ngrok-free.app/.well-known/gherkai-tunnel-auth?ghe
 
 test("worker 持有的预热常量与跨语言 fixture 一致（标题、正文标记、env 名、能力键与四句消息）", () => {
   const fx = JSON.parse(fs.readFileSync(FIXTURE, "utf8"));
-  assert.deepEqual({ ...W.WARMUP_TITLES }, fx.titles);
-  assert.deepEqual({ ...W.WARMUP_MARKERS }, fx.markers);
-  assert.deepEqual([W.SESSION_WARMUP_URL_ENV, W.EXTRA_HTTP_HEADERS_ENV, W.SESSION_WARMUP_KEY], [fx.env.warmup_url, fx.env.extra_http_headers, fx.capability_key]);
+  assert.deepStrictEqual({ ...W.WARMUP_TITLES }, fx.titles);
+  assert.deepStrictEqual({ ...W.WARMUP_MARKERS }, fx.markers);
+  assert.deepStrictEqual([W.SESSION_WARMUP_URL_ENV, W.EXTRA_HTTP_HEADERS_ENV, W.SESSION_WARMUP_KEY], [fx.env.warmup_url, fx.env.extra_http_headers, fx.capability_key]);
   // 四条产品语言的消息也同源：两个 worker 对同一种失败给同一句话（排障文档只写一遍）
-  assert.equal(Object.keys(fx.messages).length, 4);  // fixture 多出一句而 worker 没跟上时这条断言失败
-  assert.equal(W.INCOMPLETE_DEFINITION_MESSAGE, fx.messages.incomplete_definition);
-  assert.equal(W.WARMUP_AUTH_REQUIRED_MESSAGE, fx.messages.auth_required);
-  assert.equal(W.WARMUP_DENIED_MESSAGE, fx.messages.denied);
-  assert.equal(W.warmupErrorMessage(3, "原因"), fx.messages.error_template.replace("{attempts}", "3").replace("{reason}", "原因"));
+  assert.strictEqual(Object.keys(fx.messages).length, 4);  // fixture 多出一句而 worker 没跟上时这条断言失败
+  assert.strictEqual(W.INCOMPLETE_DEFINITION_MESSAGE, fx.messages.incomplete_definition);
+  assert.strictEqual(W.WARMUP_AUTH_REQUIRED_MESSAGE, fx.messages.auth_required);
+  assert.strictEqual(W.WARMUP_DENIED_MESSAGE, fx.messages.denied);
+  assert.strictEqual(W.warmupErrorMessage(3, "原因"), fx.messages.error_template.replace("{attempts}", "3").replace("{reason}", "原因"));
 });
 
 test("预热失败消息里的原因：Error 只取 message、不带类型前缀，其余抛出物按 String() 取值，再压成一行、封顶 WARMUP_REASON_MAX 个码点", async () => {

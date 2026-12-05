@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import dataclasses
 import os
 import subprocess
 import sys
@@ -228,10 +229,23 @@ def test_watch_notes_once_per_change_of_kind_not_per_message():
     assert store.reads == 8
 
 
+def _typed(value):
+    """值连同每一个标量的类型，出口按它严格比：数据类按字段、字典逐键、列表与元组（含命名元组）逐项展开并带上自己的类型，标量写成
+    (类型, 值)。按它比，WatchEnd 里的 Status.ABORTED 与 "aborted"、True 与 1 都不相等。"""
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return type(value), {f.name: _typed(getattr(value, f.name)) for f in dataclasses.fields(value)}
+    if isinstance(value, dict):
+        return {key: _typed(v) for key, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value), [_typed(v) for v in value]
+    return type(value), value
+
+
 def test_watch_reads_whether_the_run_ended_by_its_run_status_on_a_real_runs_table(monkeypatch):
     """经生产的 DynamoDBRunStore（moto）读：run 级状态已是终态而其余部分坏了（没有 jobs）的记录读作已结束，按记录里的状态结束轮询
-    （ADR 0054 决策六末条：run 是否结束只看 run 级状态）；未结束而公共部分读不出（写入序号不是整数）的按读失败记一句、继续轮询：一直读不出
-    时到点之前每一轮各读一次、到点结束，之后读到终态时按它结束。读失败的那一句只记一次。对 runs 表发出的请求整份比对。"""
+    （ADR 0054 决策六末条：run 是否结束只看 run 级状态）；未结束而读不出的，公共部分读不出（写入序号不是整数）与公共部分读得出、其余部分
+    读不出（认领计数不是整数）都按读失败记一句、继续轮询：一直读不出时到点之前每一轮各读一次、到点结束，之后读到终态时按它结束。读失败的
+    那一句只记一次。对 runs 表发出的请求整份比对。"""
     import boto3
     from moto import mock_aws
 
@@ -255,15 +269,25 @@ def test_watch_reads_whether_the_run_ended_by_its_run_status_on_a_real_runs_tabl
         store = DynamoDBRunStore(table)
         table.put_item(Item={"run_id": "r1", "item_type": "STATE", "status": "aborted", "write_seq": 3})
         clock, notes = _Clock(T0), []
-        assert _watch(store, clock, notes) == tunnel_host.WatchEnd(reason="run_ended", status=Status.ABORTED)
-        assert notes == []
+        assert _typed((_watch(store, clock, notes), notes)) == _typed((
+            tunnel_host.WatchEnd(reason="run_ended", status=Status.ABORTED), []))
 
         table.put_item(Item=unreadable)
         clock, notes = _Clock(CLOSES_AT - timedelta(seconds=7)), []
         requests = aws_requests(monkeypatch)
         got = _watch(store, clock, notes)
-        assert (got, notes, list(requests)) == (tunnel_host.WatchEnd(reason="past_closes_at", status=None),
-                                                ["读 run 的状态失败（写入序号不是整数），继续轮询"], [state_read] * 3)
+        assert _typed((got, notes, list(requests))) == _typed((tunnel_host.WatchEnd(reason="past_closes_at", status=None),
+                                                              ["读 run 的状态失败（写入序号不是整数），继续轮询"], [state_read] * 3))
+
+        # 公共部分读得出（run 级状态未结束）、其余部分按本格式读不出：读出的结果里有 run 级状态，同样按读失败记那一句
+        table.put_item(Item={"run_id": "r1", "item_type": "STATE", "status": "running", "write_seq": 0,
+                             "claim_count": "many", "jobs": {"a": {"status": "running"}}})
+        clock, notes = _Clock(CLOSES_AT - timedelta(seconds=7)), []
+        requests.clear()
+        got = _watch(store, clock, notes)
+        assert _typed((got, notes, list(requests))) == _typed((
+            tunnel_host.WatchEnd(reason="past_closes_at", status=None), ["读 run 的状态失败（运行态的 claim_count 须为整数），继续轮询"],
+            [state_read] * 3))
 
         table.put_item(Item=unreadable)
         ended = {"run_id": "r1", "item_type": "STATE", "status": "aborted", "write_seq": 4}
@@ -279,9 +303,9 @@ def test_watch_reads_whether_the_run_ended_by_its_run_status_on_a_real_runs_tabl
         requests.clear()
         got = _watch(store, clock, notes)
         # 两次读之间的那一次写是用例在第一次等待里改写的记录
-        assert (got, notes, list(requests)) == (
+        assert _typed((got, notes, list(requests))) == _typed((
             tunnel_host.WatchEnd(reason="run_ended", status=Status.ABORTED), ["读 run 的状态失败（写入序号不是整数），继续轮询"],
-            [state_read, AwsRequest("dynamodb", "PutItem", {"TableName": "tbl", "Item": ended}), state_read])
+            [state_read, AwsRequest("dynamodb", "PutItem", {"TableName": "tbl", "Item": ended}), state_read]))
 
 
 def test_watch_retries_store_assembly_on_the_next_round():

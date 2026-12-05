@@ -79,19 +79,28 @@ def expected_scope_id(case: dict) -> str:
     return case["scope_id"] if "scope_id" in case else GOLDEN[case["base"]]["scope"]["id"]
 
 
+def _typed(value):
+    """把值换成各层都带上类型的同一个值，用来连类型一起比：Python 里 1 == 1.0 == True，dict 与 list 的相等只比值，分不出整数、小数与
+    布尔。"""
+    if isinstance(value, dict):
+        return dict, {k: _typed(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return list, [_typed(v) for v in value]
+    return type(value), value
+
+
 @pytest.mark.parametrize("case", REFUSALS["job_cases"], ids=[c["name"] for c in REFUSALS["job_cases"]])
 def test_refusal_messages_match_the_cross_language_fixture(case):
     """同一行 job 交给两个 worker 得到同一个放行或拒绝、拒绝时同一句（ADR 0037 决策 7「说明的要点」表；ADR 0024「worker 协议版本与
     job 行的键」）：解析之前的文本预检按文本从前往后报先遇到的嵌套过深或数字过长，各一句；不是 JSON 对象一句；版本不同只在两边都有值时
     说，没有记下与不是整数各是一句；先核协议版本、再核形态、最后核目标与预算；整数按字面量判断（2.0、2e0、true、"2" 都不是整数）；
-    形态违约点名缺了哪个键或不合哪一条；各句只陈述事实。"""
+    形态违约点名缺了哪个键或不合哪一条；各句只陈述事实。放行时交回的 job 连各层的类型一起比：1500.0 交回成 1500、1 交回成 true 都不相等。"""
     line = case_line(case)
-    got = precheck_job(line, REFUSALS["targets"])
+    got = outcome(precheck_job, line, REFUSALS["targets"])
     if case["message"] is None:
-        assert got == json.loads(line.decode("utf-8"))  # 通过时交回解析出的 job，主流程读的就是它
+        assert _typed(got) == _typed(json.loads(line.decode("utf-8")))  # 通过时交回解析出的 job，主流程读的就是它
     else:
-        assert isinstance(got, Refusal) and got.message == case["message"]
-        assert got.scope_id == expected_scope_id(case)
+        assert got == Refusal(case["message"], expected_scope_id(case))
 
 
 def test_fixture_literals_reach_the_raw_bytes():
@@ -171,7 +180,7 @@ def test_a_refused_job_reports_a_non_empty_scope_id():
 def test_desktop_job_passes_against_real_targets():
     assert precheck_target({"target": {"device": "desktop", "uiKind": "web"}, "timeoutS": 300}, rs.WORKER_TARGETS) is None
     assert precheck_target({"target": {"device": "desktop", "uiKind": "web"}, "timeoutS": None}, rs.WORKER_TARGETS) is None  # 预算为空：协议允许，core 不再产出
-    assert precheck_job(_line(GOLDEN["desktop"]), rs.WORKER_TARGETS) == GOLDEN["desktop"]
+    assert _typed(precheck_job(_line(GOLDEN["desktop"]), rs.WORKER_TARGETS)) == _typed(GOLDEN["desktop"])
 
 
 def test_official_event_sample_carries_the_actual_refusal():
@@ -181,16 +190,24 @@ def test_official_event_sample_carries_the_actual_refusal():
                          .read_text(encoding="utf-8"))
     seq = next(s for s in samples["sequences"] if s["name"] == "novaact-precheck-unknown-scope")
     sampled = json.loads(seq["lines"][-1]["line"])
-    got = precheck_job(b'{"schemaVersion": 3}', rs.WORKER_TARGETS)
-    assert isinstance(got, Refusal) and (sampled["message"], sampled["scopeId"]) == (got.message, got.scope_id)
+    # 返回值整份比（Refusal 是 dataclass，相等要求类型相同），样本那一行的 message 与 scopeId 比同一份手写的期望
+    told = "交给这个 worker 的 job 是 worker 协议版本 3，这个 worker 是 2，没有执行这个 job。"
+    assert (outcome(precheck_job, b'{"schemaVersion": 3}', rs.WORKER_TARGETS), sampled["message"], sampled["scopeId"]) == (
+        Refusal(told, "unknown"), told, "unknown")
 
 
 def test_worker_protocol_version_is_pinned_by_fixtures_and_capabilities():
-    """本 worker 的协议版本常量与跨语言 golden、拒绝说明的夹具一致，能力自述写的是同一个数；文本预检的两个上限与夹具一致。"""
-    assert REFUSALS["worker_protocol_version"] == WORKER_PROTOCOL_VERSION
-    assert (REFUSALS["max_job_nesting"], REFUSALS["max_number_literal_chars"]) == (MAX_JOB_NESTING, MAX_NUMBER_LITERAL_CHARS)
-    assert {j["schemaVersion"] for j in GOLDEN.values()} == {WORKER_PROTOCOL_VERSION}
-    assert rs._capabilities()["schema_version"] == WORKER_PROTOCOL_VERSION
+    """本 worker 的协议版本常量是整数 2（不是 2.0、True 或 "2"），与跨语言 golden、拒绝说明的夹具一致，能力自述写的是同一个数；文本
+    预检的两个上限是整数 32 与 64，夹具里的两个上限与它们相同。协议版本与两个上限都连类型一起比：Python 里 2.0 == 2 成立，只比值时
+    写成 2.0 的常量也能通过。"""
+    assert (type(WORKER_PROTOCOL_VERSION), WORKER_PROTOCOL_VERSION) == (int, 2)
+    assert (type(REFUSALS["worker_protocol_version"]), REFUSALS["worker_protocol_version"]) == (int, 2)
+    assert [_typed(v) for v in (MAX_JOB_NESTING, MAX_NUMBER_LITERAL_CHARS, REFUSALS["max_job_nesting"],
+                                REFUSALS["max_number_literal_chars"])] == [(int, 32), (int, 64), (int, 32), (int, 64)]
+    assert {name: (type(j["schemaVersion"]), j["schemaVersion"]) for name, j in GOLDEN.items()} == {
+        "desktop": (int, 2), "android_web": (int, 2), "ios_app": (int, 2)}
+    schema_version = rs._capabilities()["schema_version"]
+    assert (type(schema_version), schema_version) == (int, 2)
 
 
 def test_capabilities_schema_version_follows_the_protocol_constant(monkeypatch):
@@ -238,19 +255,24 @@ def test_target_label_matches_cli_wording():
 # ---- 两个入口：stdin 与对象存储都交出原始字节，经同一处自检 ----
 
 def test_job_source_hands_over_the_raw_first_line_from_both_entries(monkeypatch):
-    """两个入口都交出首行的原始字节、不解析：2.0 这类写法留给自检判断，不是 UTF-8 的字节也原样交出、由自检拒绝；单独的 \\r 不算换行。"""
+    """两个入口都交出首行的原始字节、不解析：2.0 这类写法留给自检判断，不是 UTF-8 的字节也原样交出、由自检拒绝；单独的 \\r 不算换行。
+    两个入口读同一份多行内容：不设 JOB_S3_URI 时从 stdin 读，设了时从 GetObject 读。交回的值连类型一起比：bytes 与内容相同的
+    bytearray、memoryview 也相等，只比值时交回的类型变了照样通过。"""
     import io
     from unittest.mock import MagicMock
     import boto3
 
     raw = b'{"schemaVersion": 2.0,\r "x": "\xff"}'
+    monkeypatch.delenv("JOB_S3_URI", raising=False)
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(raw + b"\n{}\n")))
-    assert JobSource.from_env().read() == raw
+    from_stdin = JobSource.from_env().read()
+    assert (type(from_stdin), from_stdin) == (bytes, raw)
     fake_s3 = MagicMock()
     fake_s3.get_object.side_effect = lambda Bucket, Key: {"Body": io.BytesIO(raw + b"\n{}\n")}
     monkeypatch.setattr(boto3, "client", lambda *a, **k: fake_s3)
     monkeypatch.setenv("JOB_S3_URI", "s3://bkt/run-1/jobs/web.json")
-    assert JobSource.from_env().read() == raw
+    from_object = JobSource.from_env().read()
+    assert (type(from_object), from_object) == (bytes, raw)
 
 
 @pytest.mark.parametrize("scope_id", [[1], True], ids=["list", "bool"])
@@ -536,11 +558,9 @@ def test_main_entry_takes_an_ios_app_job_of_the_protocol_shape_to_the_target_che
         "ia", "这个 worker 不支持在 iOS 应用上执行测试（它支持：桌面网页）。请改用支持该目标的引擎。")
 
 
-@pytest.mark.parametrize("index", [pytest.param(_TWO_POW_53_PLUS_1, id="9007199254740993"),
-                                   pytest.param(_SIXTY_FOUR_ONES, id="64_digits")])
-def test_main_entry_refuses_a_step_index_beyond_2_53_without_starting_a_session(tmp_path, index):
-    """index 写成整数字面量 9007199254740993 或 64 位整数：设了 RUN_ID、假凭证与区域、AWS 端点指向本机回环上记下全部请求的假端点
-    （建会话的请求发得出去的环境），worker 只发这一条 scope_done、以 0 退出，假端点一个请求也没有收到。"""
+def _exit_and_requests_at_a_recording_endpoint(tmp_path, stdin: bytes) -> tuple[WorkerExit, list]:
+    """设了 RUN_ID、假凭证与区域、AWS 端点指向本机回环上的 _FakeAws（没有对象：每个 GET 都答 404，SDK 对 404 不重试，收到的请求个数
+    因此不随重试的设置变化）的环境里，把 stdin 交给真实子进程，交回整份出口与假端点收到的整份请求序列。"""
     _FakeAws.objects = {}
     _FakeAws.put_items = []
     _FakeAws.requests = []
@@ -551,11 +571,29 @@ def test_main_entry_refuses_a_step_index_beyond_2_53_without_starting_a_session(
                          AWS_SHARED_CREDENTIALS_FILE=str(tmp_path / "absent"), AWS_REGION="us-east-1",
                          AWS_ACCESS_KEY_ID="test-access-key", AWS_SECRET_ACCESS_KEY="test-secret-key",
                          AWS_ENDPOINT_URL=f"http://127.0.0.1:{server.server_address[1]}", RUN_ID="20260629T141207Z-a3f9c1")
-        got = novaact_worker_exit(stdin=_desktop(literal={"scenarios.0.steps.0.index": index}), env=env)
+        got = novaact_worker_exit(stdin=stdin, env=env)
     finally:
         server.shutdown()
         server.server_close()
-    assert (got, _FakeAws.requests) == (_refused("web", _off_contract("scenarios[0].steps[0].index 超过 2 的 53 次方")), [])
+    return got, list(_FakeAws.requests)
+
+
+@pytest.mark.parametrize("index", [pytest.param(_TWO_POW_53_PLUS_1, id="9007199254740993"),
+                                   pytest.param(_SIXTY_FOUR_ONES, id="64_digits")])
+def test_main_entry_refuses_a_step_index_beyond_2_53_without_starting_a_session(tmp_path, index):
+    """index 写成整数字面量 9007199254740993 或 64 位整数：设了 RUN_ID、假凭证与区域、AWS 端点指向本机回环上记下全部请求的假端点
+    （建会话的请求发得出去的环境，见 test_main_entry_sends_the_session_request_to_the_recording_endpoint_once_a_desktop_job_passes_the_precheck），
+    worker 只发这一条 scope_done、以 0 退出，假端点一个请求也没有收到。"""
+    assert _exit_and_requests_at_a_recording_endpoint(tmp_path, _desktop(literal={"scenarios.0.steps.0.index": index})) == (
+        _refused("web", _off_contract("scenarios[0].steps[0].index 超过 2 的 53 次方")), [])
+
+
+def test_main_entry_sends_the_session_request_to_the_recording_endpoint_once_a_desktop_job_passes_the_precheck(tmp_path):
+    """与 test_main_entry_refuses_a_step_index_beyond_2_53_without_starting_a_session 同一环境，送 golden 原样的桌面 job（index 为 0）：
+    过了自检，建会话的第一个请求（读 workflow 定义）发到假端点，假端点答 404，请求序列恰是这一项。那条用例里假端点收到的空序列因此出自
+    自检的拒绝，不出自这个环境发不出请求。这一行在请求失败之后的退出码与输出不属这一条用例。"""
+    _, requests = _exit_and_requests_at_a_recording_endpoint(tmp_path, _desktop())
+    assert requests == ["GET /workflow-definitions/gherkai-worker"]
 
 
 # ---- 目标与墙钟预算：与夹具同一份 targets（桌面网页，与会话上限 8880 秒的 Android 网页），自检的返回值 ----
@@ -575,9 +613,9 @@ def _over_the_android_web_session_limit(budget: str) -> str:
 def test_android_web_budget_is_checked_against_the_session_limit_of_the_same_targets(timeout, expected):
     """以 golden 里 Android 网页那份 job 为底、timeoutS 写成下列字面量，交给自检（ADR 0049 决策 7）：9e15 与 9007199254740993.0 超过
     会话上限，说明里的预算按解析得到的值写成整数，与 Midscene 一侧逐字相同；1e21 同样大于会话上限，但先由形态核对按超过 2 的 53 次方
-    拒绝，不给超过会话上限那一句；等于上限的 8880 与 null 放行，交回解析出的 job。scopeId 都为 aw。"""
+    拒绝，不给超过会话上限那一句；等于上限的 8880 与 null 放行，交回解析出的 job（连各层的类型一起比）。scopeId 都为 aw。"""
     line = case_line({"base": "android_web", "literal": {"timeoutS": timeout}})
-    assert outcome(precheck_job, line, REFUSALS["targets"]) == expected
+    assert _typed(outcome(precheck_job, line, REFUSALS["targets"])) == _typed(expected)
 
 
 # ---- 拒绝事件的形态：scopeId 的取法，回写的标识在建会话之前核过（真实子进程的整份出口）----

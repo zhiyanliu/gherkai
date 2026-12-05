@@ -622,7 +622,16 @@ _MISSING_RUN_ID_STDERR = ("worker: 缺少环境变量 RUN_ID（本次运行的�
 
 
 def test_missing_run_id_fails_before_any_session_with_a_product_message(world, monkeypatch, capsys):
-    """RUN_ID 缺失或为空：main() 以 1 结束，标准输出为空、不发事件，标准错误恰是那一行；BrowserClient.start 一次也没有调用。"""
+    """夹具里的桌面 job（engines/fixtures/job-lines.json 的 jobs.desktop），RUN_ID 缺失或为空：main() 以 1 结束；事件用真实的事件出口
+    （不设 EVENTS_FD 时写到标准输出），标准输出为空即一条事件也没有发；标准错误恰是那一行；SDK 的调用边界（BrowserClient 与 NovaAct）
+    上整份调用序列为空，即没有建会话。"""
+    from gherkai_worker_novaact.lib.event_sink import EventSink
+
+    job = json.loads((Path(__file__).resolve().parents[2] / "fixtures" / "job-lines.json").read_text(encoding="utf-8"))["jobs"]["desktop"]
+    world.job = json.dumps(job, ensure_ascii=False)
+    monkeypatch.setattr(rs, "EventSink", EventSink)
+    monkeypatch.delenv("EVENTS_FD", raising=False)
+    monkeypatch.delenv("EVENTS_DDB_TABLE", raising=False)
     for value in (None, ""):
         if value is None:
             monkeypatch.delenv("RUN_ID", raising=False)
@@ -630,7 +639,7 @@ def test_missing_run_id_fails_before_any_session_with_a_product_message(world, m
             monkeypatch.setenv("RUN_ID", value)
         rc = rs.main()
         cap = capsys.readouterr()
-        assert (rc, cap.out, cap.err, world.start_kwargs, world.sink.events) == (1, "", _MISSING_RUN_ID_STDERR, [], []), value
+        assert (rc, cap.out, cap.err, world.trace) == (1, "", _MISSING_RUN_ID_STDERR, []), value
 
 
 def test_missing_run_id_main_entry_exits_1_with_one_sentence_before_any_session(tmp_path):

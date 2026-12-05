@@ -19,6 +19,7 @@ DynamoDBRunStore：本机一个 run 任何时刻至多一个推进器，ADR 0034
 """
 from __future__ import annotations
 
+import dataclasses
 import errno
 import logging
 import sys
@@ -1529,7 +1530,7 @@ def test_an_expiry_end_write_that_finds_a_run_ended_with_a_damaged_rest_returns_
                   result_store=_RecordingResultStore())
 
     [(raw, before)] = damaged
-    assert (got, store.writes, raw()) == (TickResult(TickOutcome.ENDED, ()), ["project_state", "end_run"], before)
+    assert _typed((got, store.writes, raw())) == _typed((TickResult(TickOutcome.ENDED, ()), ["project_state", "end_run"], before))
 
 
 def _damage_the_jobs_of_an_unfinished_run(inner) -> None:
@@ -1572,7 +1573,7 @@ def test_an_expiry_end_write_refused_then_an_unfinished_run_that_cannot_be_read_
     got = outcome(tick, "run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(41),
                   result_store=_RecordingResultStore())
 
-    assert (got, store.writes) == (raised, ["project_state", "end_run"])
+    assert _typed((got, store.writes)) == _typed((raised, ["project_state", "end_run"]))
 
 
 def _raw_state(inner):
@@ -1596,6 +1597,18 @@ _FIRST_READ_REQUESTS = {"local": [], "ddb": [AwsRequest("dynamodb", "GetItem", {
     "TableName": "gherkai-runs", "Key": {"run_id": "run-1", "item_type": "STATE"}, "ConsistentRead": True})]}
 
 
+def _typed(value):
+    """值连同每一个标量的类型，出口按它严格比：数据类按字段、字典逐键、列表与元组（含命名元组）逐项展开并带上自己的类型，标量写成
+    (类型, 值)。按它比，True 与 1、False 与 0、Decimal(1) 与 1、命名元组与各项相同的元组都不相等。"""
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return type(value), {f.name: _typed(getattr(value, f.name)) for f in dataclasses.fields(value)}
+    if isinstance(value, dict):
+        return {key: _typed(v) for key, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value), [_typed(v) for v in value]
+    return type(value), value
+
+
 @pytest.mark.parametrize("record", list(_FIRST_READ))
 def test_the_first_read_of_a_round_judges_the_run_by_its_run_status_and_reads_no_event_or_writes(any_store, tmp_path, monkeypatch,
                                                                                                   record):
@@ -1614,6 +1627,5 @@ def test_the_first_read_of_a_round_judges_the_run_by_its_run_status_and_reads_no
         got = outcome(tick, "run-1", meta, log, store, launcher, max_concurrency=1, clock=Clock(0, 1), result_store=rs)
     seen = list(requests)
 
-    assert (got, opens, seen, rs.saved, rs.loads, launcher.launched) == (
-        expected, _FIRST_READ_OPENS[kind], _FIRST_READ_REQUESTS[kind], [], [], [])
-    assert _raw_state(store.inner) == before
+    assert _typed((got, opens, seen, rs.saved, rs.loads, launcher.launched, _raw_state(store.inner))) == _typed((
+        expected, _FIRST_READ_OPENS[kind], _FIRST_READ_REQUESTS[kind], [], [], [], before))

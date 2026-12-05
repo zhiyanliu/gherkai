@@ -841,20 +841,34 @@ def _protocol_meta(version: int) -> RunMeta:
     return RunMeta(run_id="r", created_at="t", jobs=(), deadline_at="2026-06-29T02:15:00+00:00", worker_protocol_version=version)
 
 
+def _typed(value):
+    """值连同每一个标量的类型：映射逐键展开，列表、元组与数据类（按字段）逐层展开并带上自己的类型，标量写成 (类型, 值)。按它比，2 与
+    2.0、1 与 True 都不相等。"""
+    if hasattr(value, "__dataclass_fields__") and not isinstance(value, type):
+        return type(value), {name: _typed(getattr(value, name)) for name in value.__dataclass_fields__}
+    if isinstance(value, dict):
+        return {key: _typed(v) for key, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value), [_typed(v) for v in value]
+    return type(value), value
+
+
 @pytest.mark.parametrize("version", [2, 7])
 def test_a_worker_protocol_version_is_written_and_read_back_as_it_is(version):
     """`worker_protocol_version` 原样写出、原样读回：run_meta_to_dict 写出的 dict 整份带着这个键；读端只核它是整数、不与本方比，本方的 2
     与别的整数 7 一样读出（比值的是后端的闸与 explain，ADR 0037 决策 7「运行定义记下 worker_protocol_version」）。run_meta_from_dict
-    读回与原对象相等，先写成 JSON 文本、再经 definition_from_json 读回也相等。"""
+    读回与原对象相等，先写成 JSON 文本、再经 definition_from_json 读回也相等。dict 与读回的对象都按值连同类型比（`_typed`：记下的号是
+    整数，不是 2.0 或 True）。"""
     from gherkai_core.serialize import definition_from_json, run_meta_to_dict
 
     meta = _protocol_meta(version)
     d = run_meta_to_dict(meta)
-    assert d == {"schema_version": 2, "cli_version": None, "worker_protocol_version": version, "run_id": "r", "created_at": "t",
-                 "deadline_at": "2026-06-29T02:15:00+00:00", "jobs": [], "extra_http_headers": None, "max_concurrency": None,
-                 "steps_dir": None, "worker_variant": None, "worker_task_defs": None, "session_warmup_url": None}
-    assert outcome(run_meta_from_dict, d) == meta
-    assert outcome(run_meta_from_dict, definition_from_json(json.dumps(d))) == meta
+    assert _typed(d) == _typed({
+        "schema_version": 2, "cli_version": None, "worker_protocol_version": version, "run_id": "r", "created_at": "t",
+        "deadline_at": "2026-06-29T02:15:00+00:00", "jobs": [], "extra_http_headers": None, "max_concurrency": None,
+        "steps_dir": None, "worker_variant": None, "worker_task_defs": None, "session_warmup_url": None})
+    assert _typed(outcome(run_meta_from_dict, d)) == _typed(meta)
+    assert _typed(outcome(run_meta_from_dict, definition_from_json(json.dumps(d)))) == _typed(meta)
 
 
 def _without_protocol(d: dict) -> dict:
@@ -1168,7 +1182,7 @@ def test_a_local_run_state_without_jobs_is_unreadable_until_finished_and_never_e
     记成 passed；run 级状态为 passed（已结束）：`load_run_state` 抛的类型恰为 ValueError、说明是同一句，结束写返回 False。各情形下
     run_state.json 的字节都不变（ADR 0037 决策 7「读的一方」里「缺席的键」）。结束写没有写在最低一层观察：run 目录之下的文件打开
     整份比对，`load_run_state` 只以读方式打开 run_state.json 一次，结束写只打开锁文件与以读方式打开 run_state.json 一次，都不以写方式
-    打开 run_state.json，也不建临时文件。"""
+    打开 run_state.json，也不建临时文件。返回值与异常按值连同类型比（结束写返回的是 False，不是 0 或 None）。"""
     from gherkai_core.serialize import CommonPartUnreadable
 
     assert issubclass(CommonPartUnreadable, ValueError)
@@ -1192,13 +1206,13 @@ def test_a_local_run_state_without_jobs_is_unreadable_until_finished_and_never_e
               "end_run": [FileOpen("nojobs/.runstate.lock", "w"), FileOpen("nojobs/run_state.json", "r")]}
     with opened_files(tmp_path / "runs") as opens:
         got = outcome(calls[call])
-    assert (got, opens) == (expected[(status, call)], opened[call])
+    assert (_typed(got), opens) == (_typed(expected[(status, call)]), opened[call])
     assert path.read_bytes() == before
 
 
 def test_a_verdict_detail_without_scenarios_is_unreadable():
     """判定明细缺 scenarios 是违约（ADR 0037 决策 7「读的一方」：判定轴上的键不拿空兜底），读不出（KeyError）；scenarios 为空列表照常
-    读出：读回的判定明细与原明细除 scenarios 为空列表之外逐项相同。两种形态（自包含与聚合）同一规则。"""
+    读出：读回的判定明细与原明细除 scenarios 为空列表之外逐项相同（按值连同类型比）。两种形态（自包含与聚合）同一规则。"""
     import dataclasses
 
     jr = _sample_run("nosc").details[0]
@@ -1208,7 +1222,7 @@ def test_a_verdict_detail_without_scenarios_is_unreadable():
         del d["scenarios"]
         with pytest.raises(KeyError):
             job_result_from_dict(d, **kw)
-        assert job_result_from_dict({**d, "scenarios": []}, **kw) == dataclasses.replace(jr, scenarios=[])
+        assert _typed(job_result_from_dict({**d, "scenarios": []}, **kw)) == _typed(dataclasses.replace(jr, scenarios=[]))
 
 
 @pytest.mark.parametrize("level", ["scenario", "step"])

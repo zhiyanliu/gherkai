@@ -3,7 +3,7 @@
 
 记录经真实的运行存储写下（本机的 `LocalRunStore`，云端取 `test_settle_cloud` 的 `cloud` 夹具：moto 上带状态分组索引的 runs 表与写着
 本方三个数据版本的参数），再按用例改写运行态或提交记录头里的个别键。每条用例从 `main` 进入，比对退出码、整个标准输出与整个标准错误；
---json 的标准输出按 JSON 解析之后与测试里写出的整份文档相等，人读形态比解析出的各行与表格各格。
+--json 的标准输出与测试里写出的整份文档按两格缩进写出的原文相等（连同每个取值的类型），人读形态比解析出的各行与表格各格。
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Statu
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose
 
-from _exits import FileOpen, Table, cli_exit, opened_files, parse_output
+from _exits import Exit, FileOpen, Table, cli_exit, opened_files, parse_output
 from test_settle_cloud import CLOUD, cloud  # noqa: F401 —— cloud 是夹具
 
 _RELEASE = "1.5.0"  # 本机的发行版本，也是各提交记录头里的写出版本
@@ -86,6 +86,12 @@ _CLOUD_TOP = {"backend": "cloud", "prefix": "gherkai-", "region": "us-east-1", "
               "cli_version": _RELEASE, "run_record_format_version": 2}
 
 
+def _json_stdout(doc: dict) -> str:
+    """--json 的整个标准输出：doc 按两格缩进写出、非 ASCII 字符原样，末尾一个换行。原文相等连同取值的类型一起比（读回之后再比时，
+    false 与 0、true 与 1 相等，照不出差别）。"""
+    return json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+
+
 # ---- 名额只给可读的 run：凑满之前遇到的无法读取的行照常列出，凑满之后的不读头 ----
 
 A1, A2, A3 = "20261110T080000Z-a00001", "20261110T090000Z-a00002", "20261110T100000Z-a00003"
@@ -103,7 +109,7 @@ def test_list_runs_lists_an_unreadable_row_met_before_the_limit_is_filled_and_op
     with opened_files(root) as opens:
         got = cli_exit(capsys, ["list-runs", "--report-dir", str(root), "--status", "passed", "--limit", "1", "--json"])
 
-    assert (got.code, json.loads(got.out), got.err) == (0, _local_doc(root, [_unreadable(A3), _readable(A2)]), "")
+    assert got == Exit(0, _json_stdout(_local_doc(root, [_unreadable(A3), _readable(A2)])), "")
     # 各 run 目录的列举先后由文件系统定，所以按打开的集合（含次数）比：报告目录一次、三份运行态各一次、两份提交记录各一次
     assert sorted(opens) == sorted([
         FileOpen(".", "r"),
@@ -145,7 +151,7 @@ def test_list_runs_decides_membership_by_the_run_status_and_lists_a_row_without_
 
     got = cli_exit(capsys, ["list-runs", "--report-dir", str(root), *argv, "--json"])
 
-    assert (got.code, json.loads(got.out), got.err) == (0, _local_doc(root, [_MEMBERSHIP_ITEMS[k] for k in listed]), "")
+    assert got == Exit(0, _json_stdout(_local_doc(root, [_MEMBERSHIP_ITEMS[k] for k in listed])), "")
 
 
 # ---- 本格式的行按本格式完整解析、另核 detached ----
@@ -190,7 +196,7 @@ def test_list_runs_json_lists_a_wrongly_typed_row_of_this_format_as_unreadable_a
 
     runs = [_unreadable(K2), _readable(K1)]
     expected = _local_doc(root, runs) if backend == "local" else {**_CLOUD_TOP, "runs": runs}
-    assert (got.code, json.loads(got.out), got.err) == (0, expected, "")
+    assert got == Exit(0, _json_stdout(expected), "")
 
 
 def _status_artifacts(backend: str, root: Path) -> tuple[str, str, str, str]:
@@ -220,10 +226,10 @@ def test_status_shows_the_terminal_state_of_a_passed_run_whose_detached_mark_is_
             f"\n报告: {index}\n运行元信息: {run_meta}、{run_state}\n判定明细: {jobs_dir}\n")
     else:
         got = cli_exit(capsys, ["status", K2, *where, "--json"])
-        assert (got.code, json.loads(got.out), got.err) == (0, {
+        assert got == Exit(0, _json_stdout({
             "run_id": K2, "status": "passed", "started_at": _STARTED, "ended_at": _ENDED, "claim_count": 0,
             "jobs": [{"scope_id": _SCOPE, "status": "passed", "session_id": None}], "deadline_at": _DEADLINE,
-            "artifacts": {"run_meta": run_meta, "run_state": run_state, "jobs_dir": jobs_dir, "report_index": index}}, "")
+            "artifacts": {"run_meta": run_meta, "run_state": run_state, "jobs_dir": jobs_dir, "report_index": index}}), "")
 
 
 # ---- 标出记录格式的行只经公共部分读 ----
@@ -249,7 +255,7 @@ def test_list_runs_json_reads_a_row_of_another_record_format_through_the_common_
 
     got = cli_exit(capsys, ["list-runs", "--report-dir", str(root), "--status", "passed", "--json"])
 
-    assert (got.code, json.loads(got.out), got.err) == (0, _local_doc(root, [
+    assert got == Exit(0, _json_stdout(_local_doc(root, [
         {"run_id": F1, "status": "passed", "started_at": _STARTED, "ended_at": _ENDED, "job_counts": {"passed": 1},
          "cli_version": _RELEASE, "run_record_format_version": 1},
-        _unreadable(F2, _RELEASE, 1)]), "")
+        _unreadable(F2, _RELEASE, 1)])), "")

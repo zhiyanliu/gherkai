@@ -210,8 +210,10 @@ test("--match-steps 真入口（真子进程）：跨语言夹具里的每一份
 
 test("输入不合形态的那一句只陈述这个 worker 一边的协议版本、不说该升级哪一边，与 Nova worker 逐字相同（跨语言夹具）", () => {
   const fx = JSON.parse(fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../fixtures/worker-refusals.json"), "utf-8"));
-  assert.equal(MATCH_INPUT_MISMATCH, fx.match_input_mismatch);
-  assert.equal(fx.worker_protocol_version, WORKER_PROTOCOL_VERSION);
+  assert.strictEqual(MATCH_INPUT_MISMATCH, fx.match_input_mismatch);
+  // 协议版本按类型严格比：assert.equal 按 == 比，常量写成 "2" 时 "2" == 2 照样成立
+  assert.strictEqual(WORKER_PROTOCOL_VERSION, 2);
+  assert.strictEqual(fx.worker_protocol_version, 2);
 });
 
 

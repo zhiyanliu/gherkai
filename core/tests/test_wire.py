@@ -70,13 +70,16 @@ def test_job_to_json_shape():
 
 
 def test_job_to_json_key_set_is_fixed_and_carries_schema_version():
-    """协议（ADR 0024「worker 协议版本与 job 行的键」、0048 决策 3）：键集与 job 形态无关、恒为八键；无值写 null；schemaVersion 恒为 2。"""
+    """协议（ADR 0024「worker 协议版本与 job 行的键」、0048 决策 3）：键集与 job 形态无关、恒为八键；无值写 null；schemaVersion 恒为 2。
+    协议版本常量与写出的 schemaVersion 都是整数 2，连类型一起比：常量写成 2.0 时 2.0 == 2 照样成立，job 行里却写出 2.0，两个 worker
+    都会以协议版本不是整数拒绝。"""
     from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
     fixed = {"schemaVersion", "scope", "engine", "scenarios", "assertionVotes", "timeoutS", "target", "deviceRequest"}
     # 协议仍允许预算为空（协议不升版，ADR 0054 决策十）：core 不再产出空值，这里显式构造一个来核协议形态
     d = job_to_json(Job(scope_id="s", scope_name="s", engine="novaact", scenarios=(), timeout_s=None))
-    assert set(d) == fixed and d["schemaVersion"] == WORKER_PROTOCOL_VERSION == 2
+    assert set(d) == fixed
+    assert [(type(v), v) for v in (WORKER_PROTOCOL_VERSION, d["schemaVersion"])] == [(int, 2), (int, 2)]
     assert d["timeoutS"] is None and d["target"] == {"device": "desktop", "uiKind": "web"} and d["deviceRequest"] is None
     assert job_to_json(Job(scope_id="s", scope_name="s", engine="novaact", scenarios=(), timeout_s=300.0))["timeoutS"] == 300.0
 
@@ -170,15 +173,26 @@ def _worker_refusals() -> list:
             for c in fixture["job_cases"] if c["message"] is not None]
 
 
+def _with_field_types(event) -> tuple:
+    """事件连同它自己与各字段的类型：Status 是 str 的子类，Status.ERROR == "error" 成立，只比值时读端把 status 留成字符串照样相等；
+    int 与 float、bool 与 int 同理。不是数据类的值（如抛出时的 Raised）只带上它自己的类型。"""
+    import dataclasses
+
+    if not dataclasses.is_dataclass(event):
+        return type(event), event
+    return type(event), [(f.name, type(getattr(event, f.name)), getattr(event, f.name)) for f in dataclasses.fields(event)]
+
+
 @pytest.mark.parametrize("scope_id, message", _worker_refusals())
 def test_core_reads_the_refusal_event_both_workers_emit(scope_id, message):
     """worker 拒绝 job 时只发一条 scope_done{status: error, errorType: precheck_failed, message}（ADR 0051 决策 4 的执行前失败；ADR 0024
     「worker 协议版本与 job 行的键」）。两个 worker 的测试核它们发出的正是这条事件、说明与夹具逐字相同，但 worker 包不依赖 core；这里核
     core 读得进夹具里的每一句：读不出 scope.id 时的 unknown 过得了 scopeId 的核对，最长的说明过得了 message 的核对。两种分隔写法
-    （Nova 侧 json.dumps 的缺省写法、Midscene 侧 JSON.stringify 的紧凑写法）各读一次。"""
+    （Nova 侧 json.dumps 的缺省写法、Midscene 侧 JSON.stringify 的紧凑写法）各读一次。读出的事件连各字段的类型一起比。"""
     event = {"type": "scope_done", "scopeId": scope_id, "status": "error", "errorType": "precheck_failed", "message": message}
+    expected = _with_field_types(ScopeDone(scope_id=scope_id, status=Status.ERROR, error_type="precheck_failed", message=message))
     for line in (json.dumps(event, ensure_ascii=False), json.dumps(event, ensure_ascii=False, separators=(",", ":"))):
-        assert event_from_line(line) == ScopeDone(scope_id=scope_id, status=Status.ERROR, error_type="precheck_failed", message=message)
+        assert _with_field_types(outcome(event_from_line, line)) == expected
 
 
 def _refusal_stdout(worker: str, scope_id: str, message: str) -> bytes:
@@ -226,13 +240,13 @@ def test_core_reads_the_whole_stdout_a_worker_writes_when_it_refuses_a_job(stdou
     点名的输入：同版本 job 的 scope.id 含孤立的代理码元，异版本 job 的 scope.id 含孤立的代理码元或为 s1，scenarios[0].id 为空串或含孤立的
     代理码元，stdin 为零字节或只有一个换行，嵌套 33 层，有额外请求头而缺会话预热地址，以及 Nova 收到 Android 网页 job、Midscene 收到
     预算超过会话上限的 Android 网页 job。两个 worker 的测试比对的真实标准输出与这里拼出的字节相同；worker 包不依赖 core，所以 core 一侧的
-    读法在这里核。"""
+    读法在这里核。每一行的结果连各字段的类型一起比，抛出时记成异常的类型与整句。"""
     from io import BytesIO
 
     from gherkai_core.adapters.subprocess_engine import line_to_event
 
-    read = [line_to_event(raw, None, scope_id=scope_id) for raw in BytesIO(stdout)]
-    assert read == [ScopeDone(scope_id=scope_id, status=Status.ERROR, error_type="precheck_failed", message=message)]
+    read = [_with_field_types(outcome(line_to_event, raw, None, scope_id=scope_id)) for raw in BytesIO(stdout)]
+    assert read == [_with_field_types(ScopeDone(scope_id=scope_id, status=Status.ERROR, error_type="precheck_failed", message=message))]
 
 
 def test_job_to_json_assertion_votes_passthrough():

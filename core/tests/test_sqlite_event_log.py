@@ -489,16 +489,30 @@ def _raised_by(call):
     pytest.fail("没有抛出异常")
 
 
+def _typed(value):
+    """值连同每一个标量的类型：数据类按字段、映射逐键展开，列表与元组逐层展开并带上自己的类型，标量写成 (类型, 值)。按它比，到达时刻
+    100.0 与 100、退出码 0 与 False、序号 1 与 True 都不相等；读方读出的记录按它比。"""
+    import dataclasses
+
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return type(value), {f.name: _typed(getattr(value, f.name)) for f in dataclasses.fields(value)}
+    if isinstance(value, dict):
+        return {key: _typed(v) for key, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value), [_typed(v) for v in value]
+    return type(value), value
+
+
 def test_the_reader_reads_the_records_written_without_changing_the_database_file(tmp_path):
     """可写的 run 目录、写方的连接都已关闭（目录里只有 events.db）：读方读出 a 的两条事件与退出记录；库文件的内容与修改时间不变。读完
     之后目录里多出 SQLite 以只读方式打开 WAL 库时建出、关闭时留下的 events.db-wal（0 字节）与 events.db-shm，它们不是记录的一部分
-    （ADR 0037 决策 7「读的一方」末条）。"""
+    （ADR 0037 决策 7「读的一方」末条）。读出的记录按值连同类型比。"""
     from gherkai_core.adapters.event_log import SqliteEventReader
 
     path = _written(tmp_path)
     assert sorted(p.name for p in path.parent.iterdir()) == ["events.db"]  # 构造的前提：写方的连接都已关闭
     before = (path.read_bytes(), path.stat().st_mtime_ns)
-    assert SqliteEventReader(path).records() == _written_records()
+    assert _typed(SqliteEventReader(path).records()) == _typed(_written_records())
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
     assert (sorted(p.name for p in path.parent.iterdir()), path.with_name("events.db-wal").stat().st_size) == (
         ["events.db", "events.db-shm", "events.db-wal"], 0)
@@ -550,7 +564,7 @@ def test_the_reader_reads_a_database_with_only_one_of_the_two_tables(tmp_path):
 def test_the_reader_reads_a_database_in_a_read_only_directory_without_touching_it(tmp_path):
     """run 目录不可写、写方的连接都已关闭（目录里没有 -wal 与 -shm）：读方照常读出 a 的两条事件与退出记录，不因只读报错。真实的 SQLite
     在这种目录里以只读方式打开 WAL 库会拒绝，读方改用 immutable 再连接一次：两次连接整份比对。目录里的各个文件，内容与修改时间都不变，
-    不多出 -wal 与 -shm。"""
+    不多出 -wal 与 -shm。读出的记录按值连同类型比。"""
     from gherkai_core.adapters.event_log import SqliteEventReader
 
     path = _written(tmp_path)
@@ -558,14 +572,14 @@ def test_the_reader_reads_a_database_in_a_read_only_directory_without_touching_i
     before = _files_of(path.parent)
     with _read_only_dir(path), opened_files(path.parent) as opens:
         got = SqliteEventReader(path).records()
-    assert (got, opens) == (_written_records(), [FileOpen("events.db", "sqlite?mode=ro"),
-                                                 FileOpen("events.db", "sqlite?mode=ro&immutable=1")])
+    assert (_typed(got), opens) == (_typed(_written_records()), [FileOpen("events.db", "sqlite?mode=ro"),
+                                                                 FileOpen("events.db", "sqlite?mode=ro&immutable=1")])
     assert _files_of(path.parent) == before
 
 
 def test_the_reader_sees_what_a_writer_still_connected_has_committed_in_a_read_only_directory(tmp_path):
     """写方的连接还开着（目录里有 -wal 与 -shm，写方已提交 b 的一条事件、还在 -wal 里）时目录变成不可写：读方读出 a 的两条事件、b 的
-    那一条与 a 的退出记录；只以只读方式连接一次（mode=ro），不改用 immutable（那会跳过 -wal 里的内容）。"""
+    那一条与 a 的退出记录（按值连同类型比）；只以只读方式连接一次（mode=ro），不改用 immutable（那会跳过 -wal 里的内容）。"""
     import sqlite3
 
     import pytest
@@ -588,7 +602,8 @@ def test_the_reader_sees_what_a_writer_still_connected_has_committed_in_a_read_o
     finally:
         held.close()
     a1, a2, a_exit = _written_records()
-    assert got == [a1, a2, EventRecord(scope_id="b", kind="event", seq=1, event=ScopeStarted(scope_id="b"), emit_ts=1.0), a_exit]
+    assert _typed(got) == _typed([a1, a2, EventRecord(scope_id="b", kind="event", seq=1, event=ScopeStarted(scope_id="b"), emit_ts=1.0),
+                                  a_exit])
     assert opens == [FileOpen("events.db", "sqlite?mode=ro")]
 
 
@@ -689,7 +704,7 @@ def _read_only_dir(path):
 def test_the_reader_reads_a_database_on_a_read_only_file_system(tmp_path, monkeypatch, beside, names):
     """只读打开以 SQLITE_CANTOPEN 失败、目录不可写：-wal 不在，或为空（之前在可写的目录里读过一次，留下空的 -wal 与 -shm）时，已提交的
     内容都在库文件里，读方改用 immutable 再连接一次，读出 a 的两条事件与退出记录。两次连接的 URI 整份比对；目录里的各个文件，内容与
-    修改时间都不变。"""
+    修改时间都不变。读出的记录按值连同类型比。"""
     from gherkai_core.adapters.event_log import SqliteEventReader
 
     path = _written(tmp_path)
@@ -701,7 +716,7 @@ def test_the_reader_reads_a_database_on_a_read_only_file_system(tmp_path, monkey
     uris = _failing_read_only_open(monkeypatch, "SQLITE_CANTOPEN", "unable to open database file")
     with _read_only_dir(path):
         got = SqliteEventReader(path).records()
-    assert got == _written_records()
+    assert _typed(got) == _typed(_written_records())
     assert uris == [f"{path.absolute().as_uri()}?mode=ro", f"{path.absolute().as_uri()}?mode=ro&immutable=1"]
     assert _files_of(path.parent) == before
 

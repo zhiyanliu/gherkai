@@ -689,9 +689,19 @@ def test_a_value_error_at_the_end_write_after_an_interrupt_before_execution_that
     raised = outcome(_cli_exit, capsys, ["run", str(feat), "--report-dir", str(reports)])
     cap = capsys.readouterr()
     assert (raised, cap.out, cap.err) == (Raised(ValueError, "not about the record"), "", _plan_lines(feat))
-    assert json.loads((reports / FIXED_RUN_ID / "run_state.json").read_text(encoding="utf-8")) == {
+    assert _typed_json(json.loads((reports / FIXED_RUN_ID / "run_state.json").read_bytes())) == _typed_json({
         "run_id": FIXED_RUN_ID, "status": "pending", "started_at": "2030-01-02T03:04:05+00:00", "claim_count": 0,
-        "jobs": [{"scope_id": f"{feat}:2", "status": "pending", "session_id": None}]}
+        "jobs": [{"scope_id": f"{feat}:2", "status": "pending", "session_id": None}]})
+
+
+def _typed_json(value):
+    """解码出的 JSON 值连同每一个标量的类型，记录按它严格比：对象逐键、数组逐项展开，标量写成 (类型, 值)。按它比，0 与 0.0、0 与 False
+    都不相等。"""
+    if isinstance(value, dict):
+        return {key: _typed_json(v) for key, v in value.items()}
+    if isinstance(value, list):
+        return [_typed_json(v) for v in value]
+    return type(value), value
 
 
 def test_run_json_masks_tunnel_credentials_but_run_meta_keeps_them(tmp_path, monkeypatch, capsys, tunnel_service):

@@ -1148,14 +1148,10 @@ test("--capabilities: schema_version 取自 lib/job-source 的 WORKER_PROTOCOL_V
 });
 
 test("--match-steps: 拒绝那一句里的协议版本取自 lib/job-source 的 WORKER_PROTOCOL_VERSION——常量换成哨兵值，拒绝句里的号跟着变", async () => {
-  // 只在现值下比相等，拒绝句写的是常量还是字面量都一样通过；常量升号之后，写成字面量的那一句会说错这个 worker 的协议版本
-  const { WORKER_PROTOCOL_VERSION } = await import("../lib/job-source.mjs");
-  const sentinel = WORKER_PROTOCOL_VERSION + 5;
-  const fx = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, "..", "..", "..", "fixtures", "worker-refusals.json"), "utf-8"));
-  const expected = (fx.match_input_mismatch as string).replace(`协议版本 ${fx.worker_protocol_version} 的`, `协议版本 ${sentinel} 的`);
-  assert.notEqual(expected, fx.match_input_mismatch);
-  const { code, out, err } = await spawnWithProtocolSentinel(sentinel, ["--match-steps"], Buffer.from("{}"));
-  assert.deepEqual({ code, out, err }, { code: 2, out: "", err: `worker: ${expected}\n` });
+  // 常量换成 7、stdin 是 {}：以 2 退出，标准输出为空，标准错误恰是写着协议版本 7 的那一句。只在现值下比相等，拒绝句写的是常量还是
+  // 字面量都一样通过；常量升号之后，写成字面量的那一句会说错这个 worker 的协议版本
+  assert.deepStrictEqual(await spawnWithProtocolSentinel(7, ["--match-steps"], Buffer.from("{}")),
+    { code: 2, out: "", err: "worker: 匹配查询的输入不合这个 worker 的 worker 协议版本 7 的形态，没有回答。\n" });
 });
 
 test("模型家族推不出 → worker 启动期即非零退出，连自述入口都被挡下（不等到建了云端浏览器会话才失败）", async () => {
@@ -2638,7 +2634,7 @@ test("exitAfterFailure：ScopeTerminationError（会话预热失败）同样先�
 test("主入口的完整性判据对设备 job 同样成立：夹具里的 Android 网页 job 有额外请求头、没有预热地址 → 以 0 退出，标准输出恰是那一条 scope_done{precheck_failed}，标准错误恰是一行说明；建会话的请求一次也没有发出（真子进程，AWS 端点是本机回环上记下全部请求的假端点，不联网）", async () => {
   const fixture = path.resolve(import.meta.dirname, "..", "..", "..", "fixtures", "job-lines.json");
   const job = { ...JSON.parse(fs.readFileSync(fixture, "utf-8")).jobs.android_web, engine: "midscene" };
-  assert.equal(job.target.device, "android");
+  assert.strictEqual(job.target.device, "android");
   // 建会话这一步的边界是发往 Device Farm 的请求（先列举设备、再建远程访问会话）：凭证、区域与 RUN_ID 都给齐、AWS 端点指向假端点，
   // worker 一旦去建会话，请求就落到这里（同一个 job 带上预热地址时，假端点先收到 ListDevices）
   const requests: string[] = [];
