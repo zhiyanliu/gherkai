@@ -6,9 +6,9 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { MASK, SECRET_MASK, redactSecrets } from "../lib/redact.mjs";
+import { captureStderr, midsceneWorkerExit, readText, workerEnv } from "../../testing/worker-exit.mjs";
 
 const FIXTURE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../fixtures/redaction-cases.json");
 const CASES = (JSON.parse(fs.readFileSync(FIXTURE, "utf8")) as { cases: Array<[string, string]> }).cases;
@@ -55,21 +55,6 @@ test("redactSecrets：匹配停在引号处，不跨字段吞掉内容", () => {
 // （即带凭据的输入）：出口写出的文字要含期望的脱敏结果、不含原始输入。事件行与 evidence 写盘两处出口由 event-sink 与 evidence
 // 各自的测试守。
 const SECRET_CASES = CASES.filter(([input, expected]) => input !== expected);
-
-async function captureStderr(fn: () => unknown): Promise<string> {
-  const chunks: string[] = [];
-  const original = process.stderr.write;
-  process.stderr.write = ((chunk: string | Uint8Array) => {
-    chunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf-8"));
-    return true;
-  }) as typeof process.stderr.write;
-  try {
-    await fn();
-  } finally {
-    process.stderr.write = original;
-  }
-  return chunks.join("");
-}
 
 function assertRedactedOutput(out: string, input: string, expected: string): void {
   assert.ok(out.includes(expected), `应写出脱敏后的 ${JSON.stringify(expected)}，实际 ${JSON.stringify(out)}`);
@@ -133,18 +118,10 @@ test("出口：bin 的 worker fatal 行经 redactSecrets（真入口子进程，
   const raw = SECRET_CASES.map(([i]) => i).join("\n");
   const want = SECRET_CASES.map(([, e]) => e).join("\n");
   assert.equal(redactSecrets(raw), want);
-  const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin.mts");
-  const proc = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), bin], {
-    stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GHERKAI_STEPS_DIR: raw },
-  });
-  const err: Buffer[] = [];
-  proc.stderr.on("data", (c) => err.push(c));
-  const code: number = await new Promise((r) => proc.on("close", r));
-  const out = Buffer.concat(err).toString("utf-8");
-  assert.equal(code, 1, out);
-  assert.ok(out.includes("worker fatal: "), out);
-  assert.ok(out.includes(want), `fatal 行该含脱敏后的样本：${JSON.stringify(out)}`);
-  for (const [input] of SECRET_CASES) assert.ok(!out.includes(input), `不应写出原始输入 ${JSON.stringify(input)}`);
+  // 以 1 退出、标准输出为空，标准错误恰是 fatal 那一条：bin 把异常文字原样写出，设置值里的换行也在其中，所以它占多行、每个样本
+  // 一行；说的是脱敏之后的样本，原始输入一个字也不在其中
+  assert.deepStrictEqual(await midsceneWorkerExit([], { env: workerEnv({ GHERKAI_STEPS_DIR: raw }) }),
+    { code: 1, signal: null, stdout: "", stderr: `worker fatal: Error: GHERKAI_STEPS_DIR 不是目录：${want}\n` });
 });
 
 test("出口：原始控件树写盘经 redactSecrets，写出的内容即脱敏结果", async () => {
@@ -154,7 +131,7 @@ test("出口：原始控件树写盘经 redactSecrets，写出的内容即脱敏
     SECRET_CASES.forEach(([input, expected], i) => {
       const file = path.join(dir, `step-${i}.xml`);
       assert.deepEqual(writePageSourceFile(file, input), { truncated: false });
-      assert.equal(fs.readFileSync(file, "utf-8"), expected, `输入 ${JSON.stringify(input)}`);
+      assert.strictEqual(readText(file), expected, `输入 ${JSON.stringify(input)}`);
     });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -171,18 +148,16 @@ test("出口：原始控件树先脱敏再按 1 MiB 截断，截断点上的凭�
     const head = "<a>" + "x".repeat(PAGE_SOURCE_MAX_BYTES - 3 - 20);
     const boundary = path.join(dir, "boundary.xml");
     assert.deepEqual(writePageSourceFile(boundary, `${head}${secret}"/></a>`), { truncated: true });
-    const written = fs.readFileSync(boundary);
-    assert.ok(written.length <= PAGE_SOURCE_MAX_BYTES, String(written.length));
-    const text = written.toString("utf-8");
+    const text = readText(boundary);
+    assert.ok(Buffer.byteLength(text) <= PAGE_SOURCE_MAX_BYTES, String(Buffer.byteLength(text)));
     assert.ok(!text.includes("user:") && !text.includes("supersec"), text.slice(-40));
     assert.ok(text.endsWith(redactSecrets(secret).slice(0, 20)), text.slice(-40));
 
-    // 截断点落在三字节字符中间：退到字符起点，不写出半个字符
+    // 截断点落在三字节字符中间：退到字符起点，不写出半个字符（写出半个字符时 readText 的严格解码抛出）
     const wide = path.join(dir, "wide.xml");
     assert.deepEqual(writePageSourceFile(wide, "<a>" + "控".repeat(PAGE_SOURCE_MAX_BYTES / 3 + 10) + "</a>"), { truncated: true });
-    const bytes = fs.readFileSync(wide);
-    assert.ok(bytes.length <= PAGE_SOURCE_MAX_BYTES && bytes.length > PAGE_SOURCE_MAX_BYTES - 3, String(bytes.length));
-    assert.ok(!bytes.toString("utf-8").includes("\ufffd"));
+    const size = Buffer.byteLength(readText(wide));
+    assert.ok(size <= PAGE_SOURCE_MAX_BYTES && size > PAGE_SOURCE_MAX_BYTES - 3, String(size));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -206,8 +181,7 @@ test("出口：device-session.json 整份经 redactSecrets（换台原因与执�
         acquire_failure: { error_type: "precheck_failed", message: input },
         release_failed: false,
       });
-      const text = fs.readFileSync(file, "utf-8");
-      const doc = JSON.parse(text);
+      const doc = JSON.parse(readText(file));
       assert.equal(doc.acquire_failure.message, expected, `输入 ${JSON.stringify(input)}`);
       assert.equal(doc.replaced_sessions[0].reason, expected, `输入 ${JSON.stringify(input)}`);
     }

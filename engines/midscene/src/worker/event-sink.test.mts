@@ -6,6 +6,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { EventSink } from "../lib/event-sink.mjs";
+import { jsonLines, readText } from "../../testing/worker-exit.mjs";
 
 // 这些用例的说明都在上限之内，sink 不该写日志；写了即失败（截断与日志的用例在 event-bounds.test.mts）。
 function unusedLog(msg: string): void {
@@ -17,24 +18,22 @@ function fdSink(): { sink: EventSink; read: () => string } {
   const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "evsink-")), "events.jsonl");
   const fd = fs.openSync(f, "w+");
   process.env.EVENTS_FD = String(fd);
-  return { sink: EventSink.fromEnv(unusedLog), read: () => fs.readFileSync(f, "utf-8") };
+  return { sink: EventSink.fromEnv(unusedLog), read: () => readText(f) };
 }
 
 test("emit writes JSON lines to injected EVENTS_FD, order preserved", async () => {
   const { sink, read } = fdSink();
   await sink.emit({ type: "scope_started", scopeId: "s:0" });
   await sink.emit({ type: "scope_done", scopeId: "s:0" });
-  const types = read().trim().split("\n").map((l) => JSON.parse(l).type);
-  assert.deepEqual(types, ["scope_started", "scope_done"]);  // 两行、顺序保持（同步 writeSync 保序）
+  // 两行、顺序保持（同步 writeSync 保序）
+  assert.deepStrictEqual(jsonLines(read()), [{ type: "scope_started", scopeId: "s:0" }, { type: "scope_done", scopeId: "s:0" }]);
   delete process.env.EVENTS_FD;
 });
 
 test("emit is one JSON object per line (JSON Lines)", async () => {
   const { sink, read } = fdSink();
   await sink.emit({ type: "step_done", votes: { yes: 2, total: 3 } });
-  const lines = read().trim().split("\n");
-  assert.equal(lines.length, 1);
-  assert.deepEqual(JSON.parse(lines[0]).votes, { yes: 2, total: 3 });
+  assert.deepStrictEqual(jsonLines(read()), [{ type: "step_done", votes: { yes: 2, total: 3 } }]);
   delete process.env.EVENTS_FD;
 });
 
@@ -42,10 +41,7 @@ test("emit 写出的整行里隧道凭据已脱敏（ADR 0035 决策 5），仍�
   // 确定性 step 的失败消息带 page.url()：userinfo 段换成 ***，凭据不出 worker。
   const { sink, read } = fdSink();
   await sink.emit({ type: "step_done", status: "failed", message: "页面停在 https://u1:p1@h.example/ 未跳转" });
-  const raw = read();
-  assert.ok(!raw.includes("u1:p1@"), "凭据不该出现在事件行里");
-  assert.ok(raw.includes("https://***@h.example/"));
-  assert.equal(JSON.parse(raw.trim()).message, "页面停在 https://***@h.example/ 未跳转");
+  assert.strictEqual(read(), '{"type":"step_done","status":"failed","message":"页面停在 https://***@h.example/ 未跳转"}\n');
   delete process.env.EVENTS_FD;
 });
 

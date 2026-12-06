@@ -14,9 +14,8 @@ import * as http from "node:http";
 import type { AddressInfo } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { spawn } from "node:child_process";  // 自述入口的 stdout 完整性只能真实运行子进程验（见文件末那条）
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { midsceneWorkerExit, workerEnv } from "../../testing/worker-exit.mjs";
+import { captureStderr, jsonLines, midsceneWorkerExit, readText, workerEnv, type WorkerExit } from "../../testing/worker-exit.mjs";
 import { StartBrowserSessionCommand, StopBrowserSessionCommand } from "@aws-sdk/client-bedrock-agentcore";  // 假控制面按命令类型应答
 
 const _events: any[] = [];
@@ -875,50 +874,45 @@ test("makeGuardedCleanup: reset() 忘掉在途记忆 → 可再清一次（建�
 });
 
 
+// 内建导航（脚手架里唯一的条目，ADR 0020 第 2、3 条）的模式与说明：匹配查询命中它时回答这两项，能力自述的清单里是它的整个条目
+const NAVIGATION_PATTERN = String.raw`^[ \t\r\n\f\v\u00a0\u3000]*(?![^" \t\r\n\f\v\u00a0\u3000]*[.,;:!?)\]}。，、；：！？）】」』〉》］｝〕．…”’〗][ \t\r\n\f\v\u00a0\u3000]*$)(?<q1>"?)(?<url>[A-Za-z][A-Za-z0-9+.\-]*://[^" \t\r\n\f\v\u00a0\u3000]+)(?<q2>")?[ \t\r\n\f\v\u00a0\u3000]*$`;
+const NAVIGATION_HIT = {
+  pattern: NAVIGATION_PATTERN,
+  description: "内建导航：整句只是一个地址时直接打开它（网页目标只接受 http(s) 地址；应用目标上经 DeepLink 交给被测应用）",
+};
+
 // ---- 自述入口（ADR 0036）的 stdout payload 完整性：真实运行子进程 + 真 pipe ----
 // **必须真实运行**：截断只发生在「真 pipe + 真 process.exit + 真 tsx 非阻塞 fd 1」的组合里，注 fake sink 的单测
-// 看不见它（写法看着都对、绿也照绿）。故这条 spawn 真 worker、喂超 64KB（pipe 缓冲）的 payload，断言 stdout
-// 是完整可解析 JSON——护住「写完再退」的机制（见 run-scope.mts writeStdoutFlushed 注释里两种失败写法）。
+// 看不见它（写法看着都对、绿也照绿）。故这条起真 worker、喂超 64KB（pipe 缓冲）的 payload，把整个标准输出与写出的期望相比——
+// 护住「写完再退」的机制（见 run-scope.mts writeStdoutFlushed 注释里两种失败写法）。起的是**真入口** bin.mts（ADR 0037 决策 3：
+// 进程即 worker、bin 装 loader 后调 main），启动形态与别处相同（`--import tsx`，不靠 Node 22.18 起的原生类型剥离）：bin 在进程内
+// 注册 tsx，fd 1 同样被置成非阻塞，把 writeStdoutFlushed 换成那两种失败写法时这条照样失败（实测）。
 test("--match-steps: 超 64KB payload 经 pipe 完整送出（ADR 0036，不被 exit 截断）", async () => {
-  const items = new Array(2000).fill({ keyword: "Given", text: '"https://en.wikipedia.org/wiki/OpenAI"' });  // 命中内建导航，输出 ≈300KB > 64KB
-  // spawn 的是**真入口** bin.mts（ADR 0037 决策 3：进程即 worker、bin 装 loader 后调 main）——
-  // 截断只发生在「真 pipe + 真 process.exit + 真 tsx 非阻塞 fd 1」的组合里，故必须走入口那条路。
-  const proc = spawn(process.execPath, [path.join(import.meta.dirname, "..", "bin.mts"), "--match-steps"],
-    { stdio: ["pipe", "pipe", "pipe"] });
-  proc.stdin.end(JSON.stringify(items));
-  const out: Buffer[] = [];
-  proc.stdout.on("data", (c) => out.push(c));
-  const code: number = await new Promise((r) => proc.on("close", r));
-  const raw = Buffer.concat(out).toString("utf-8");
-  assert.equal(code, 0, `worker 应以退出码 0 结束，stdout ${raw.length} 字符`);
-  assert.ok(Buffer.byteLength(raw) > 65536, `payload 须超 pipe 缓冲才有意义，实际 ${Buffer.byteLength(raw)} 字节`);
-  const got = JSON.parse(raw);  // 截断时这里抛（rc 仍 0，故只靠退出码守不住）
-  assert.equal(got.length, items.length, "逐条命中结果不该丢");
+  const items = new Array(2000).fill({ keyword: "Given", text: '"https://en.wikipedia.org/wiki/OpenAI"' });  // 每条都命中内建导航
+  const stdout = JSON.stringify(new Array(2000).fill(NAVIGATION_HIT)) + "\n";
+  assert.ok(Buffer.byteLength(stdout) > 65536, `payload 须超 pipe 缓冲才有意义，实际 ${Buffer.byteLength(stdout)} 字节`);
+  // 截断时标准输出缺了尾部、退出码仍是 0，所以只靠退出码守不住
+  assert.deepStrictEqual(await midsceneWorkerExit(["--match-steps"], { stdin: JSON.stringify(items) }),
+    { code: 0, signal: null, stdout, stderr: "" });
 });
 
 test("--match-steps: 真入口按 {keyword, text} 回答四态——Then 后只有地址是 keyword_mismatch、Given 命中内建导航、使用方宽模式与内建导航同时命中是 conflict、keyword 为 null 不核关键字、未命中是 null（ADR 0036、0050 决策 1）", async () => {
-  const { ADDRESS_PATTERN } = await import("./deterministic.steps.mjs");
   // 使用方 steps 目录里一条与内建导航撞车的宽模式（经真入口的 GHERKAI_STEPS_DIR 加载，ADR 0037 决策 4）
   const stepsDir = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-match-conflict-"));
-  const wide = String.raw`https?://conflict\.example(?<rest>[^"]*)`;
-  fs.writeFileSync(path.join(stepsDir, "wide.mts"),
-    `import { deterministic } from "@gherkai/worker-midscene";\ndeterministic(String.raw\`${wide}\`, () => {}, { description: "d", example: "Given https://conflict.example/" });\n`);
-  const items = [{ keyword: "Then", text: '"https://x.example/"' }, { keyword: "Given", text: '"https://x.example/"' },
-                 { keyword: "Given", text: "https://conflict.example/a" }, { keyword: null, text: '"https://x.example/"' }, { keyword: "When", text: "没有这条" }];
-  const proc = spawn(process.execPath, [path.join(import.meta.dirname, "..", "bin.mts"), "--match-steps"],
-    { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, GHERKAI_STEPS_DIR: stepsDir } });
-  proc.stdin.end(JSON.stringify(items));
-  const out: Buffer[] = []; const err: Buffer[] = [];
-  proc.stdout.on("data", (c) => out.push(c)); proc.stderr.on("data", (c) => err.push(c));
-  const code: number = await new Promise((r) => proc.on("close", r));
-  fs.rmSync(stepsDir, { recursive: true, force: true });
-  assert.equal(code, 0, Buffer.concat(err).toString("utf-8"));
-  const got = JSON.parse(Buffer.concat(out).toString("utf-8"));
-  assert.deepEqual(got[0], { keyword_mismatch: ADDRESS_PATTERN, keywords: ["Given", "When"] });
-  assert.equal(got[1].pattern, ADDRESS_PATTERN); assert.equal(typeof got[1].description, "string");
-  assert.deepEqual(got[2], { conflict: [ADDRESS_PATTERN, wide] });
-  assert.equal(got[3].pattern, ADDRESS_PATTERN);
-  assert.equal(got[4], null);
+  try {
+    const wide = String.raw`https?://conflict\.example(?<rest>[^"]*)`;
+    fs.writeFileSync(path.join(stepsDir, "wide.mts"),
+      `import { deterministic } from "@gherkai/worker-midscene";\ndeterministic(String.raw\`${wide}\`, () => {}, { description: "d", example: "Given https://conflict.example/" });\n`);
+    const items = [{ keyword: "Then", text: '"https://x.example/"' }, { keyword: "Given", text: '"https://x.example/"' },
+                   { keyword: "Given", text: "https://conflict.example/a" }, { keyword: null, text: '"https://x.example/"' }, { keyword: "When", text: "没有这条" }];
+    const answers = [{ keyword_mismatch: NAVIGATION_PATTERN, keywords: ["Given", "When"] }, NAVIGATION_HIT,
+                     { conflict: [NAVIGATION_PATTERN, wide] }, NAVIGATION_HIT, null];
+    assert.deepStrictEqual(
+      await midsceneWorkerExit(["--match-steps"], { stdin: JSON.stringify(items), env: workerEnv({ GHERKAI_STEPS_DIR: stepsDir }) }),
+      { code: 0, signal: null, stdout: JSON.stringify(answers) + "\n", stderr: `worker: 已加载使用方 steps 1 个文件（${stepsDir}）\n` });
+  } finally {
+    fs.rmSync(stepsDir, { recursive: true, force: true });
+  }
 });
 
 test("--match-steps: 输入不合契约（裸字符串数组、缺 keyword 键、不是数组、不是 JSON、不属 JSON 的字面量、不是 UTF-8 的字节）时真入口以 2 退出、stdout 为空，stderr 恰是输入不合形态那一句、没有 fatal 行或堆栈（ADR 0036 决策 4）", async () => {
@@ -935,13 +929,30 @@ test("--match-steps: 输入不合契约（裸字符串数组、缺 keyword 键�
 
 
 // ---- 能力自述 --capabilities（ADR 0036「5.」）：JSON 形状 + min_grace_s 的来路（ADR 0024「引擎自报下限」）----
+// 无覆盖时的整份自述（环境只有 workerEnv 的几项：不设 MIDSCENE_MODEL_ID 与 GHERKAI_STEPS_DIR）；下面几条子进程用例在它上面换一个键
+const WEB_AND_APP = ["web", "app"];
+const CAPABILITIES = {
+  schema_version: 2, engine: "midscene", min_grace_s: 63.5,
+  targets: [
+    { device: "desktop", ui_kinds: ["web"] },
+    { device: "android", ui_kinds: WEB_AND_APP, max_session_s: 8880 },
+    { device: "ios", ui_kinds: WEB_AND_APP, max_session_s: 8880 },
+  ],
+  deterministic_steps: [{
+    ...NAVIGATION_HIT,
+    example: `Given "https://www.wikipedia.org/"`,
+    keywords: ["Given", "When"],
+    targets: [{ device: "desktop", ui_kinds: ["web"] }, { device: "android", ui_kinds: WEB_AND_APP }, { device: "ios", ui_kinds: WEB_AND_APP }],
+  }],
+  model_id: "us.openai.gpt-5.6-terra", session_warmup: true,
+};
 // **真实运行入口**：组合根消费的就是这条路（spawn worker → 读 stdout 一行 JSON → 拿 min_grace_s 当 grace 下限），
 // 且「不建会话、不读 stdin、零费用」只有真实运行才看得见——本测试不喂 stdin、不给 AWS 凭证，照样该以退出码 0 结束。
 // 起源码形态的 bin 要有 TS 转译能力：`--import tsx` 传绝对 URL（与 cwd 无关），不靠 Node 原生 type stripping
 // （那要 Node ≥22.18，而包只声明 >=22——同 user-steps.test.mts 的真实运行层）。
 test("--capabilities: 退出码 0、标准错误为空，标准输出恰是一行自述对象：schema_version 为 2，七键含 targets/deterministic_steps/model_id/session_warmup，min_grace_s 是两条收尾路径各自之和的较大者、当前为 63.5s", async () => {
-  // 整份自述与下面写出的对象逐字相等（环境只继承 workerEnv 的几项：不设 MIDSCENE_MODEL_ID 与 GHERKAI_STEPS_DIR，model_id 是缺省的
-  // 模型，清单只有脚手架自身的条目，与 Nova 侧对齐）。
+  // 整份自述与上面写出的 CAPABILITIES 逐字相等（环境只继承 workerEnv 的几项：不设 MIDSCENE_MODEL_ID 与 GHERKAI_STEPS_DIR，model_id
+  // 是缺省的模型，清单只有脚手架自身的条目，与 Nova 侧对齐）。
   // - 键集恰为七个（ADR 0036「5.」、0049 决策 1、0051 决策 13）：多一个键就意味着自述契约变了（组合根核 schema_version 的前提），
   //   少一个则消费侧读到 undefined；清单并入本对象后不再有独立的清单 flag（同 ADR 被拒方案「每个自述项一个独立 flag」）。
   // - schema_version 是 worker 协议版本 2：match 查询条目改为对象而递增（ADR 0024）；本对象上增键本身不升版（0049 决策 1）。
@@ -952,25 +963,8 @@ test("--capabilities: 退出码 0、标准错误为空，标准输出恰是一�
   //   webdriver 条目（网页、应用），即桌面网页加两种设备的网页与应用；原样报出、不与顶层求交（ADR 0049 决策 3）。
   // - model_id 是起 job 时交给 Midscene SDK 的那个模型名（ADR 0036「5.」：doctor 据此显示当前模型；覆盖时跟着变由下面
   //   MIDSCENE_MODEL_ID 那一条核）；session_warmup 为 true（ADR 0051 决策 13）。
-  const webAndApp = ["web", "app"];
-  const expected = {
-    schema_version: 2, engine: "midscene", min_grace_s: 63.5,
-    targets: [
-      { device: "desktop", ui_kinds: ["web"] },
-      { device: "android", ui_kinds: webAndApp, max_session_s: 8880 },
-      { device: "ios", ui_kinds: webAndApp, max_session_s: 8880 },
-    ],
-    deterministic_steps: [{
-      pattern: String.raw`^[ \t\r\n\f\v\u00a0\u3000]*(?![^" \t\r\n\f\v\u00a0\u3000]*[.,;:!?)\]}。，、；：！？）】」』〉》］｝〕．…”’〗][ \t\r\n\f\v\u00a0\u3000]*$)(?<q1>"?)(?<url>[A-Za-z][A-Za-z0-9+.\-]*://[^" \t\r\n\f\v\u00a0\u3000]+)(?<q2>")?[ \t\r\n\f\v\u00a0\u3000]*$`,
-      description: "内建导航：整句只是一个地址时直接打开它（网页目标只接受 http(s) 地址；应用目标上经 DeepLink 交给被测应用）",
-      example: `Given "https://www.wikipedia.org/"`,
-      keywords: ["Given", "When"],
-      targets: [{ device: "desktop", ui_kinds: ["web"] }, { device: "android", ui_kinds: webAndApp }, { device: "ios", ui_kinds: webAndApp }],
-    }],
-    model_id: "us.openai.gpt-5.6-terra", session_warmup: true,
-  };
   assert.deepStrictEqual(await midsceneWorkerExit(["--capabilities"]),
-    { code: 0, signal: null, stdout: JSON.stringify(expected) + "\n", stderr: "" });
+    { code: 0, signal: null, stdout: JSON.stringify(CAPABILITIES) + "\n", stderr: "" });
   // 自报的两个数由常量算出（改某段预算、下限自动跟着走；见 run-scope.mts minGraceSeconds 注释）：两条收尾路径各自求和、取较大者
   // （ADR 0049 决策 5、ADR 0051 决策 5：一个 job 只走其中一条，不相加）；设备目标的单次会话上限是远程访问会话的硬上限 9000 减 120
   // （ADR 0049 决策 4）。这几句挡的是常量的漂移：某段预算改了而上面写出的 63.5 没有跟着改即失败。63.5 变了意味着 grace 下限变了
@@ -1067,30 +1061,13 @@ test("sharedAgentOpts: modelConfig 喂 SDK 的是 MIDSCENE_MODEL_FAMILY（旧的
   }
 });
 
-/** 实际运行 bin.mts 的入口，带定制 env（继承当前 env、但把模型那两个键按本条测试的意思显式置好，
- *  免得运行测试的 shell 里已有的覆盖把结论污染）。 */
-async function spawnWorker(args: string[], modelEnv: Record<string, string | undefined>) {
-  const env: Record<string, string | undefined> = { ...process.env, ...modelEnv };
-  for (const [k, v] of Object.entries(modelEnv)) if (v === undefined) delete env[k];
-  const proc = spawn(process.execPath, [
-    "--import", import.meta.resolve("tsx"), path.join(import.meta.dirname, "..", "bin.mts"), ...args,
-  ], { stdio: ["ignore", "pipe", "pipe"], env: env as NodeJS.ProcessEnv });
-  const out: Buffer[] = []; const err: Buffer[] = [];
-  proc.stdout.on("data", (c) => out.push(c));
-  proc.stderr.on("data", (c) => err.push(c));
-  const code: number = await new Promise((r) => proc.on("close", r));
-  return { code, out: Buffer.concat(out).toString("utf-8"), err: Buffer.concat(err).toString("utf-8") };
-}
-
+// 下面两条起 worker 子进程时只给模型那一个键（workerEnv 不继承 MIDSCENE_MODEL_ID 与 MIDSCENE_MODEL_FAMILY，执行测试的 shell 里已有的
+// 覆盖不会污染结论）
 test("--capabilities: MIDSCENE_MODEL_ID 覆盖时自报的 model_id 跟着变（ADR 0044 决策 2 的覆盖项真生效）", async () => {
-  const { DEFAULT_MODEL } = await import("../lib/agentcore-sigv4.mjs");
-  const override = "us.openai.gpt-6-astra";  // inference profile 形态，且家族推得出（否则会被启动期校验挡下）
-  const { code, out, err } = await spawnWorker(["--capabilities"],
-    { MIDSCENE_MODEL_ID: override, MIDSCENE_MODEL_FAMILY: undefined });
-  assert.equal(code, 0, `应以退出码 0 结束，stderr=${err}`);
-  const got = JSON.parse(out);
-  assert.equal(got.model_id, override, "自报得反映 env 覆盖——doctor 正是拿这个键显示当前用哪个模型");
-  assert.notEqual(got.model_id, DEFAULT_MODEL, "覆盖了还等于默认，说明这个覆盖项其实没接上");
+  // inference profile 形态，且家族推得出（否则会被启动期校验挡下）；与缺省模型不同，覆盖没接上时 model_id 仍是缺省的那个
+  const override = "us.openai.gpt-6-astra";
+  assert.deepStrictEqual(await midsceneWorkerExit(["--capabilities"], { env: workerEnv({ MIDSCENE_MODEL_ID: override }) }),
+    { code: 0, signal: null, stdout: JSON.stringify({ ...CAPABILITIES, model_id: override }) + "\n", stderr: "" });
 });
 
 // 加载钩子在 tsx 转译之前改写 lib/job-source.mts 的源码，把协议版本常量换成哨兵值：钩子先于 tsx 注册，链上排在 tsx 之后，
@@ -1110,8 +1087,8 @@ export async function load(url, context, next) {
 }
 `;
 
-/** 协议版本常量换成哨兵值之后，以 args 启动真实的 worker 子进程（stdin 为 null 时不接）。 */
-async function spawnWithProtocolSentinel(sentinel: number, args: string[], stdin: Buffer | null): Promise<{ code: number | null; out: string; err: string }> {
+/** 协议版本常量换成哨兵值之后，以 args 启动真实的 worker 子进程（stdin 为 null 时接 /dev/null），取回整份出口。 */
+async function spawnWithProtocolSentinel(sentinel: number, args: string[], stdin: Buffer | null): Promise<WorkerExit> {
   // 子进程按真实路径加载模块（/tmp 这类经符号链接的目录在 URL 里是解析之后的路径），钩子按同一写法比对
   const target = pathToFileURL(fs.realpathSync(fileURLToPath(new URL("../lib/job-source.mts", import.meta.url)))).href;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-protocol-sentinel-"));
@@ -1123,17 +1100,7 @@ async function spawnWithProtocolSentinel(sentinel: number, args: string[], stdin
       'import { register } from "node:module";',
       `register(${JSON.stringify(pathToFileURL(hook).href)}, { data: { target: ${JSON.stringify(target)}, value: ${sentinel} } });`,
     ].join("\n"));
-    const proc = spawn(process.execPath, [
-      "--import", pathToFileURL(reg).href, "--import", import.meta.resolve("tsx"),
-      path.join(import.meta.dirname, "..", "bin.mts"), ...args,
-    ], { stdio: [stdin === null ? "ignore" : "pipe", "pipe", "pipe"],
-         env: Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "GHERKAI_STEPS_DIR")) });
-    const out: Buffer[] = []; const err: Buffer[] = [];
-    proc.stdout!.on("data", (c) => out.push(c));
-    proc.stderr!.on("data", (c) => err.push(c));
-    if (stdin !== null) proc.stdin!.end(stdin);
-    const code: number | null = await new Promise((r) => proc.on("close", r));
-    return { code, out: Buffer.concat(out).toString("utf-8"), err: Buffer.concat(err).toString("utf-8") };
+    return await midsceneWorkerExit(args, { nodeArgs: ["--import", pathToFileURL(reg).href], stdin });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1142,31 +1109,32 @@ async function spawnWithProtocolSentinel(sentinel: number, args: string[], stdin
 test("--capabilities: schema_version 取自 lib/job-source 的 WORKER_PROTOCOL_VERSION——常量换成哨兵值，自述跟着变", async () => {
   const { WORKER_PROTOCOL_VERSION } = await import("../lib/job-source.mjs");
   const sentinel = WORKER_PROTOCOL_VERSION + 5;
-  const { code, out, err } = await spawnWithProtocolSentinel(sentinel, ["--capabilities"], null);
-  assert.equal(code, 0, `应以退出码 0 结束，stderr=${err}`);
-  assert.equal(JSON.parse(out).schema_version, sentinel);
+  assert.deepStrictEqual(await spawnWithProtocolSentinel(sentinel, ["--capabilities"], null),
+    { code: 0, signal: null, stdout: JSON.stringify({ ...CAPABILITIES, schema_version: sentinel }) + "\n", stderr: "" });
 });
 
 test("--match-steps: 拒绝那一句里的协议版本取自 lib/job-source 的 WORKER_PROTOCOL_VERSION——常量换成哨兵值，拒绝句里的号跟着变", async () => {
   // 常量换成 7、stdin 是 {}：以 2 退出，标准输出为空，标准错误恰是写着协议版本 7 的那一句。只在现值下比相等，拒绝句写的是常量还是
   // 字面量都一样通过；常量升号之后，写成字面量的那一句会说错这个 worker 的协议版本
   assert.deepStrictEqual(await spawnWithProtocolSentinel(7, ["--match-steps"], Buffer.from("{}")),
-    { code: 2, out: "", err: "worker: 匹配查询的输入不合这个 worker 的 worker 协议版本 7 的形态，没有回答。\n" });
+    { code: 2, signal: null, stdout: "", stderr: "worker: 匹配查询的输入不合这个 worker 的 worker 协议版本 7 的形态，没有回答。\n" });
 });
 
 test("模型家族推不出 → worker 启动期即非零退出，连自述入口都被挡下（不等到建了云端浏览器会话才失败）", async () => {
-  const { code, out, err } = await spawnWorker(["--capabilities"],
-    { MIDSCENE_MODEL_ID: "nonexistent.model-x", MIDSCENE_MODEL_FAMILY: undefined });
-  assert.notEqual(code, 0, `坏配置该被拒，stdout=${out}`);
-  assert.match(err, /MIDSCENE_MODEL_FAMILY/, `诊断得点名怎么办：${err}`);
-  // stdout 无 JSON 载荷，说明校验真的排在入口分派之前（挪到建连时这里会照出一个完整自述对象、rc 也回 0）。
-  assert.equal(/[{[]/.test(out), false, `stdout 不该有 JSON 载荷：${out}`);
+  // 以 1 退出、标准输出为空，说明校验真的排在入口分派之前（挪到建连时这里会照出一个完整自述对象、退出码也回 0）；标准错误恰是
+  // 点名怎么办的那一行
+  assert.deepStrictEqual(await midsceneWorkerExit(["--capabilities"], { env: workerEnv({ MIDSCENE_MODEL_ID: "nonexistent.model-x" }) }), {
+    code: 1, signal: null, stdout: "",
+    stderr: "worker fatal: Error: Midscene worker: 模型 nonexistent.model-x 不在已知家族里——无法确定该按哪种模型去驱动浏览器。"
+      + "请设 MIDSCENE_MODEL_FAMILY 指明它属于哪个家族（可取值见 Midscene 文档 https://midscenejs.com/model-api-setup），"
+      + "或把 MIDSCENE_MODEL_ID 换回已支持的模型。\n",
+  });
 });
 
 // 重规划上限覆盖键的启动期校验（ADR 0044 决策 2）：非法值在读 job 之后、建界面接缝之前即报错，桌面 job 同样校验（只有设备把
 // 取值经构造项传给 SDK）。子进程与宿主隔离：不继承宿主的 AWS 凭证与配置，凭证给假值、AWS 端点指向本机一个已关闭的端口——
 // 校验若排到了建会话之后，请求也只会在本机被拒绝（按建连重试耗尽以退出码 80 结束），不产生任何 AWS 调用。
-test("MIDSCENE_REPLANNING_CYCLE_LIMIT 非法 → 读 job 之后、建会话之前即以退出码 1 结束并点名该键，不发任何事件（桌面 job 同样校验）", { timeout: 120_000 }, async () => {
+test("MIDSCENE_REPLANNING_CYCLE_LIMIT 非法 → 读 job 之后、建会话之前即以退出码 1 结束并点名该键，不发任何事件（桌面 job 同样校验）", async () => {
   const net = await import("node:net");
   const server = net.createServer();
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -1177,13 +1145,10 @@ test("MIDSCENE_REPLANNING_CYCLE_LIMIT 非法 → 读 job 之后、建会话之�
   assert.equal(job.target.device, "desktop");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-replanning-limit-"));
   try {
-    const env: Record<string, string> = {};
-    for (const k of ["PATH", "TMPDIR", "LANG", "LC_ALL"]) if (process.env[k] !== undefined) env[k] = process.env[k]!;
-    Object.assign(env, {
+    const env = workerEnv({
       HOME: dir,
       AWS_CONFIG_FILE: path.join(dir, "aws-config-absent"),
       AWS_SHARED_CREDENTIALS_FILE: path.join(dir, "aws-credentials-absent"),
-      AWS_EC2_METADATA_DISABLED: "true",
       AWS_REGION: "us-east-1",
       AWS_ACCESS_KEY_ID: "test-access-key",
       AWS_SECRET_ACCESS_KEY: "test-secret-key",
@@ -1192,22 +1157,13 @@ test("MIDSCENE_REPLANNING_CYCLE_LIMIT 非法 → 读 job 之后、建会话之�
       RUN_ID: "20260629T141207Z-a3f9c1",  // 缺了它桌面接缝在构造期就会报错，这条断言就分不清是哪一项挡下的
       MIDSCENE_REPLANNING_CYCLE_LIMIT: "0",
     });
-    const proc = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), path.join(import.meta.dirname, "..", "bin.mts")],
-      { env, cwd: dir, stdio: ["pipe", "pipe", "pipe"] });
-    const out: Buffer[] = []; const err: Buffer[] = [];
-    proc.stdout.on("data", (c) => out.push(c));
-    proc.stderr.on("data", (c) => err.push(c));
-    const code: number = await new Promise((resolve) => {
-      proc.on("close", resolve);
-      proc.stdin.end(JSON.stringify(job) + "\n");
+    // 1 是启动失败的退出码，标准错误恰是点名该键的那一行；校验没有生效时 job 会走进桌面建连，在本机被拒后以 80 结束。没有 EVENTS_FD
+    // 时事件写标准输出：标准输出为空，说明 scope_started 与会话事件都还没发生
+    assert.deepStrictEqual(await midsceneWorkerExit([], { stdin: JSON.stringify(job) + "\n", env, cwd: dir }), {
+      code: 1, signal: null, stdout: "",
+      stderr: 'worker fatal: Error: 环境变量 MIDSCENE_REPLANNING_CYCLE_LIMIT 的值 "0" 不是正整数；请改为正整数（设备目标上缺省为 12），'
+        + "或删除这个环境变量\n",
     });
-    const stdout = Buffer.concat(out).toString("utf-8");
-    const stderr = Buffer.concat(err).toString("utf-8");
-    // 1 是启动失败的退出码；校验没有生效时 job 会走进桌面建连，在本机被拒后以 80 结束
-    assert.equal(code, 1, stderr.slice(-1500));
-    assert.match(stderr, /MIDSCENE_REPLANNING_CYCLE_LIMIT/, `诊断得点名该键：${stderr}`);
-    // 没有 EVENTS_FD 时事件写 stdout：一条事件都没有，说明 scope_started 与会话事件都还没发生
-    assert.equal(/"type"\s*:/.test(stdout), false, `不该发出任何协议事件：${stdout}`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1445,7 +1401,6 @@ test("进入终结之后的 evidence 产出（ADR 0051 决策 5「进入终结�
 
 test("AI 断言未过的说明超出事件的上限（ADR 0024「单条事件的大小」）：产 evidence 之前截断，evidence.json 的说明与 step_done 的一致；完整说明只写一行日志", async () => {
   const { runStep } = await importMod();
-  const { MESSAGE_MAX_BYTES } = await import("../lib/event-bounds.mjs");
   const { EventSink } = await import("../lib/event-sink.mjs");
   const trace: string[] = [];
   const { seam } = deviceSeam(trace, {}, { ...scopeAgent(), aiBoolean: async () => false });
@@ -1455,30 +1410,35 @@ test("AI 断言未过的说明超出事件的上限（ADR 0024「单条事件的
   const sinkLines: string[] = [];
   const real = EventSink.fromEnv((m) => { sinkLines.push(m); });
   const text = '"页面显示' + "很长的断言".repeat(1000) + '"';
-  const lines: string[] = [];
-  const write = process.stderr.write;
-  (process.stderr as any).write = (chunk: unknown) => { lines.push(String(chunk)); return true; };
+  const hook = evidenceHook(trace);
+  let status: string | undefined;
+  let stderr: string;
   try {
     const sink = { emit: (e: unknown) => real.emit(e as Record<string, unknown>) };
-    assert.equal(await runStep(seam, "sc:0", step("Then", text), 1, sink, evidenceHook(trace)), "failed");
+    stderr = await captureStderr(async () => { status = await runStep(seam, "sc:0", step("Then", text), 1, sink, hook); });
   } finally {
-    process.stderr.write = write;
     if (saved === undefined) delete process.env.EVENTS_FD; else process.env.EVENTS_FD = saved;
   }
-  const done = fs.readFileSync(file, "utf-8").trim().split("\n").map((l) => JSON.parse(l)).find((e) => e.type === "step_done");
-  assert.ok(Buffer.byteLength(done.message, "utf-8") <= MESSAGE_MAX_BYTES, String(Buffer.byteLength(done.message, "utf-8")));
-  assert.ok(done.message.startsWith("AI 断言未过多数票（0/1）："));
-  const ref = done.reportRefs.find((r: any) => r.kind === "evidence").ref as string;
-  assert.equal(JSON.parse(fs.readFileSync(ref.slice("file://".length), "utf-8")).message, done.message);
-  const full = lines.filter((l) => l.includes("完整说明："));
-  assert.equal(full.length, 1, "runStep 截断时写一行");
-  assert.ok(full[0].trimEnd().endsWith(text));
-  assert.deepEqual(sinkLines, [], "事件出口收到的说明已在上限之内，不重复写");
+  // 上报的说明截到 8191 字节：前缀 49 字节，之后每个汉字 3 字节，第 2715 个汉字放不下
+  const message = 'AI 断言未过多数票（0/1）："页面显示' + "很长的断言".repeat(542) + "很长的断";
+  const evidence = `${hook.runDir}/evidence/sc_0-7821bed3/step-0/evidence.json`;
+  assert.deepStrictEqual({ status, events: jsonLines(readText(file)), stderr, sinkLines }, {
+    status: "failed",
+    events: [
+      { type: "step_started", scenarioId: "sc:0", stepIndex: 0 },
+      { type: "step_done", scenarioId: "sc:0", stepIndex: 0, status: "failed", votes: { yes: 0, total: 1 }, errorType: "assertion_failed",
+        message, reportRefs: [{ kind: "evidence", ref: `file://${evidence}`, label: "evidence" }] },
+    ],
+    // runStep 截断时写一行完整说明；事件出口收到的说明已在上限之内，不重复写
+    stderr: "worker: scenario sc:0 的 step 0 的说明长 15050 字节，超过 8192 字节的上限，上报的说明只保留开头部分；"
+      + `完整说明：AI 断言未过多数票（0/1）：${text}\n`,
+    sinkLines: [],
+  });
+  assert.strictEqual(JSON.parse(readText(evidence)).message, message);
 });
 
 test("复原失败时接缝把超长的原说明拼进新说明：截断排在复原的改判之后，evidence.json 的说明与 step_done 的一致，完整说明只写一次日志", async () => {
   const { runStep } = await importMod();
-  const { MESSAGE_MAX_BYTES } = await import("../lib/event-bounds.mjs");
   const { EventSink } = await import("../lib/event-sink.mjs");
   const { restoreFailedMessage } = await import("../device/surface.mjs");
   const trace: string[] = [];
@@ -1492,25 +1452,33 @@ test("复原失败时接缝把超长的原说明拼进新说明：截断排在�
   const real = EventSink.fromEnv((m) => { sinkLines.push(m); });
   // 确定性 step（内建导航）带多行参数即记 error，说明里带整句 step 原文
   const withArg = { ...step("Given", '"https://example.com/' + "a".repeat(9000) + '"'), argument: { kind: "docString", content: "x" } };
-  const lines: string[] = [];
-  const write = process.stderr.write;
-  (process.stderr as any).write = (chunk: unknown) => { lines.push(String(chunk)); return true; };
+  const hook = evidenceHook(trace);
+  let status: string | undefined;
+  let stderr: string;
   try {
     const sink = { emit: (e: unknown) => real.emit(e as Record<string, unknown>) };
-    assert.equal(await runStep(seam, "sc:0", withArg, 1, sink, evidenceHook(trace)), "error");
+    stderr = await captureStderr(async () => { status = await runStep(seam, "sc:0", withArg, 1, sink, hook); });
   } finally {
-    process.stderr.write = write;
     if (saved === undefined) delete process.env.EVENTS_FD; else process.env.EVENTS_FD = saved;
   }
-  assert.ok(trace.includes("restore:error"), trace.join(" "));
-  const done = fs.readFileSync(file, "utf-8").trim().split("\n").map((l) => JSON.parse(l)).find((e) => e.type === "step_done");
-  assert.match(done.message, /^确定性 step 不接受多行参数/);
-  assert.ok(Buffer.byteLength(done.message, "utf-8") <= MESSAGE_MAX_BYTES, String(Buffer.byteLength(done.message, "utf-8")));
-  const ref = done.reportRefs.find((r: any) => r.kind === "evidence").ref as string;
-  assert.equal(JSON.parse(fs.readFileSync(ref.slice("file://".length), "utf-8")).message, done.message);
-  const full = [...lines, ...sinkLines].filter((l) => l.includes("完整说明："));
-  assert.equal(full.length, 1, "完整说明只写一次");
-  assert.ok(full[0].trimEnd().endsWith("之后未能切回原生界面，后续 step 的截图坐标会错位"), "写下的是复原改判之后的完整说明");
+  assert.deepStrictEqual(trace, ["preStep", "readAddress:navigation:error", "restore:error", "snapshot:navigation:error"]);
+  // 上报的说明恰好截到 8192 字节：前缀 87 字节，之后是 8105 个 a；复原改判之后补上的那半句只在完整说明里
+  const said = '确定性 step 不接受多行参数（DataTable / DocString）："https://example.com/';
+  const message = said + "a".repeat(8105);
+  const evidence = `${hook.runDir}/evidence/sc_0-7821bed3/step-0/evidence.json`;
+  assert.deepStrictEqual({ status, events: jsonLines(readText(file)), stderr, sinkLines }, {
+    status: "error",
+    events: [
+      { type: "step_started", scenarioId: "sc:0", stepIndex: 0 },
+      { type: "step_done", scenarioId: "sc:0", stepIndex: 0, status: "error", errorType: "engine_error",
+        message, reportRefs: [{ kind: "evidence", ref: `file://${evidence}`, label: "evidence" }] },
+    ],
+    // 完整说明只写一次，写下的是复原改判之后的那一句
+    stderr: "worker: scenario sc:0 的 step 0 的说明长 9160 字节，超过 8192 字节的上限，上报的说明只保留开头部分；"
+      + `完整说明：${said}${"a".repeat(9000)}"；之后未能切回原生界面，后续 step 的截图坐标会错位\n`,
+    sinkLines: [],
+  });
+  assert.strictEqual(JSON.parse(readText(evidence)).message, message);
 });
 
 test("step 顺序：没有 evidence 落点时不读地址、不采快照（只有核对、执行与复原）", async () => {
@@ -1541,7 +1509,7 @@ test("step 前核对失败（AI step）→ 本 step 记 error（类别与消息�
   assert.equal(done.errorType, "engine_error"); assert.equal(done.message, "未能切回原生界面");
   // 设备上 AI step 一律产 evidence（ADR 0052 决策 2 第 4 步），没调 AI 时 acts 为空数组
   assert.equal(done.reportRefs?.[0]?.kind, "evidence", "设备 AI step 在 step 前核对失败时同样产 evidence");
-  const doc = JSON.parse(fs.readFileSync(new URL(done.reportRefs[0].ref), "utf-8"));
+  const doc = JSON.parse(readText(new URL(done.reportRefs[0].ref)));
   assert.equal(doc.step_kind, "ai"); assert.equal(doc.status, "error"); assert.deepEqual(doc.acts, []);
   assert.equal(doc.page_source, `file://${pageSource}`, "已写盘的原始控件树被 evidence 引用");
 });
@@ -1697,7 +1665,7 @@ test("设备上确定性 step 的 failed / error 产 evidence（acts 为空数�
       const done = events.find((e) => e.type === "step_done");
       assert.equal(done.reportRefs !== undefined, produced, text);
       if (produced) {
-        const doc = JSON.parse(fs.readFileSync(new URL(done.reportRefs[0].ref), "utf-8"));
+        const doc = JSON.parse(readText(new URL(done.reportRefs[0].ref)));
         assert.equal(doc.step_kind, "deterministic"); assert.deepEqual(doc.acts, []); assert.equal(doc.status, "failed");
       }
     }
@@ -2040,7 +2008,7 @@ for (const votes of ["null", "absent"] as const) {
         '{"type":"session_closed","scopeId":"web","sessionId":"sess-1","name":"sess-1","release":"confirmed"}',
         '{"type":"scope_done","scopeId":"web","sessionId":"sess-1","reportRefs":[]}',
       ].map((line) => `${line}\n`).join("");
-      assert.deepStrictEqual([got, fs.readFileSync(calls, "utf-8")], [{ code: 0, signal: null, stdout, stderr: "" }, "aiBoolean\n"]);
+      assert.deepStrictEqual([got, readText(calls)], [{ code: 0, signal: null, stdout, stderr: "" }, "aiBoolean\n"]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -2104,7 +2072,7 @@ for (const [name, [snapshot, cost]] of Object.entries(TOKENS_SNAPSHOTS)) {
         '{"type":"session_closed","scopeId":"网页","sessionId":"sess-1","name":"sess-1","release":"confirmed"}',
         '{"type":"scope_done","scopeId":"网页","sessionId":"sess-1","reportRefs":[]}',
       ].map((l) => `${l}\n`).join("");
-      assert.deepStrictEqual([got, fs.readFileSync(calls, "utf-8")],
+      assert.deepStrictEqual([got, readText(calls)],
         [{ code: 0, signal: null, stdout, stderr: "" }, "aiAct\naiBoolean\naiAct\n"]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -2536,23 +2504,20 @@ test("让位·scope 末的排空在途时收到停止信号：排空返回之后
       if (ms === 30_000) { await drainGate; return false; }  // 正常收尾的排空：在途、最终没排完
       return true;
     };
-    const lines: string[] = [];
-    const write = process.stderr.write;
-    (process.stderr as any).write = (chunk: unknown) => { lines.push(String(chunk)); return true; };
-    try {
+    let code: number | undefined;
+    const stderr = await captureStderr(async () => {
       const running = traced(runScope(aJob([{ id: "f:1", steps: [step("When", '"做事"')] }]), io), trace);
       await until(() => trace.includes("drain:30000"));
       signal();
       await until(() => exited() !== undefined);
       finishDrain();
-      assert.equal(await running, 0);
-    } finally {
-      process.stderr.write = write;
-    }
+      code = await running;
+    });
+    assert.strictEqual(code, 0);
     assert.ok(!trace.includes("flush"), trace.join(" "));
-    const drained = lines.filter((l) => l.includes("部分证据截图未能在收尾预算内传完"));
-    assert.equal(drained.length, 1, lines.join(""));
-    assert.ok(drained[0].includes("已放弃") && !drained[0].includes("改由收尾"), `让位之后不再 flush，不许承诺收尾再传：${drained[0]}`);
+    // 让位之后不再 flush：排不完的那一句说截图已放弃，不承诺收尾再传
+    assert.strictEqual(stderr, "worker: signal received, releasing session(s)\nworker: session shutdown complete after signal\n"
+      + "worker: 部分证据截图未能在收尾预算内传完（已放弃，不影响判定结果；仍可看引擎原生报告）\n");
   });
 });
 
@@ -2771,44 +2736,38 @@ test("应用目标的 job、读安装包的 HeadObject 回 403：真实入口以
   }
 });
 
-// 诊断流写错误不致命（ADR 0024 终止契约「诊断流写错误不致命」条）：父进程这端先关掉 stderr 的读端再喂 job，worker 的第一行诊断
-// （预检失败那行）就撞上 EPIPE。没有错误监听时它变成 uncaughtException、worker 以非零退出且发不出 scope_done；有监听时丢弃这一行、
-// 事件照常写到 EVENTS_FD、以 0 退出。job 记下的协议版本不是整数，以此触发预检失败：不建会话、不需要凭证；凭证与端点仍按上一条测试的方式隔离。
-test("stderr 管道断开后诊断写失败只丢弃这一行：预检失败的 job 仍发 scope_done 并以 0 退出", { timeout: 120_000 }, async () => {
+// 诊断流写错误不致命（ADR 0024 终止契约「诊断流写错误不致命」条）：父进程这端先关掉 stderr 的读端再喂 job，worker 之后写的每一行诊断
+// 都撞上 EPIPE。写入错误要等事件循环再转一轮才以 error 事件报出，写完诊断立即退出的路径（例如预检失败）走不到它，所以入口选一条写完
+// 诊断还要继续执行的路径：桌面 job 的建连指向本机一个已关闭的端口，每次被拒写一行诊断、等过退避再重试。没有错误监听时第一行诊断的
+// EPIPE 变成 uncaughtException，worker 以 1 退出；有监听时只丢弃这几行，worker 照常走完重试、以网络专用的 80 退出。子进程与宿主隔离：
+// 不继承宿主的 AWS 凭证与配置，凭证给假值，不产生任何 AWS 调用。
+test("stderr 管道断开后诊断写失败只丢弃那几行：桌面 job 照常走完建连重试，以 80 退出", async () => {
   const fixture = path.resolve(import.meta.dirname, "..", "..", "..", "fixtures", "job-lines.json");
-  const job = { ...JSON.parse(fs.readFileSync(fixture, "utf-8")).jobs.desktop, engine: "midscene", schemaVersion: "0" };
+  const job = { ...JSON.parse(fs.readFileSync(fixture, "utf-8")).jobs.desktop, engine: "midscene" };
+  const net = await import("node:net");
+  const server = net.createServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as import("node:net").AddressInfo;
+  await new Promise<void>((resolve) => server.close(() => resolve()));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-stderr-epipe-"));
   const eventsPath = path.join(dir, "events.jsonl");
   const eventsFd = fs.openSync(eventsPath, "w");
   try {
-    const env: Record<string, string> = {};
-    for (const k of ["PATH", "TMPDIR", "LANG", "LC_ALL"]) if (process.env[k] !== undefined) env[k] = process.env[k]!;
-    Object.assign(env, {
+    const env = workerEnv({
       HOME: dir,
       AWS_CONFIG_FILE: path.join(dir, "aws-config-absent"),
       AWS_SHARED_CREDENTIALS_FILE: path.join(dir, "aws-credentials-absent"),
-      AWS_EC2_METADATA_DISABLED: "true",
       AWS_REGION: "us-east-1",
       AWS_ACCESS_KEY_ID: "test-access-key",
       AWS_SECRET_ACCESS_KEY: "test-secret-key",
-      AWS_ENDPOINT_URL: "http://127.0.0.1:9",
-      RUN_ID: "20260629T141207Z-a3f9c1",
+      AWS_ENDPOINT_URL: `http://127.0.0.1:${port}`,
+      MIDSCENE_RUN_DIR: path.join(dir, "midscene-run"),
+      RUN_ID: "20260629T141207Z-a3f9c1",  // 缺了它桌面接缝在构造期就会报错，走不到建连
       EVENTS_FD: "3",
     });
-    const proc = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), path.join(import.meta.dirname, "..", "bin.mts")],
-      { env, cwd: dir, stdio: ["pipe", "pipe", "pipe", eventsFd] });
-    const out: Buffer[] = [];
-    proc.stdout.on("data", (c) => out.push(c));
-    proc.stderr.destroy();  // 父进程这端关掉读端：worker 之后每次写 stderr 都是 EPIPE
-    const code: number = await new Promise((resolve) => {
-      proc.on("close", resolve);
-      proc.stdin.end(JSON.stringify(job) + "\n");
-    });
-    const events = fs.readFileSync(eventsPath, "utf-8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
-    assert.equal(code, 0, `应以 0 结束，stdout=${Buffer.concat(out).toString("utf-8")}`);
-    assert.deepEqual(events.map((e) => e.type), ["scope_done"]);
-    assert.equal(events[0].status, "error");
-    assert.equal(events[0].errorType, "precheck_failed");
+    // 事件文件交给子进程作 3 号描述符，设了 EVENTS_FD 时标准输出不写事件；网络专用退出码之前不发事件，所以标准输出与事件文件都为空
+    const exit = await midsceneWorkerExit([], { stdin: JSON.stringify(job) + "\n", env, cwd: dir, fds: [eventsFd], closeStderr: true });
+    assert.deepStrictEqual({ exit, events: readText(eventsPath) }, { exit: { code: 80, signal: null, stdout: "", stderr: "" }, events: "" });
   } finally {
     fs.closeSync(eventsFd);
     fs.rmSync(dir, { recursive: true, force: true });

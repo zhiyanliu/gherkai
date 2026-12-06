@@ -8,7 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { spawn } from "node:child_process";
+import { jsonLines, midsceneWorkerExit } from "../../testing/worker-exit.mjs";
 
 const MATRIX = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../../../docs/user-guide/engines.md");
 const HANDLE_BY_DEVICE: Record<string, string> = { desktop: "playwright", android: "webdriver", ios: "webdriver" };
@@ -36,20 +36,16 @@ function matrixRows(): Row[] {
 }
 
 test("engines.md 的 Midscene 行与 worker 无覆盖时的自述逐行一致（多一行、少一行、值不符都失败，ADR 0049 决策 8）", async () => {
-  // 剥掉模型覆盖与 steps 目录：矩阵写的是发行版默认值
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
-    !k.startsWith("MIDSCENE_") && !k.startsWith("GHERKAI_") && !k.startsWith("AWS_")));
-  const proc = spawn(process.execPath, [
-    "--import", import.meta.resolve("tsx"), path.join(import.meta.dirname, "..", "bin.mts"), "--capabilities",
-  ], { stdio: ["ignore", "pipe", "pipe"], env });
-  const out: Buffer[] = []; const err: Buffer[] = [];
-  proc.stdout.on("data", (c) => out.push(c)); proc.stderr.on("data", (c) => err.push(c));
-  const code: number = await new Promise((r) => proc.on("close", r));
-  assert.equal(code, 0, Buffer.concat(err).toString("utf-8"));
-  const caps = JSON.parse(Buffer.concat(out).toString("utf-8"));
-  assert.equal(caps.engine, "midscene");
+  // 环境只有 workerEnv 的几项，不带模型覆盖与 steps 目录：矩阵写的是发行版默认值。这条比的是文档与自述的差集：退出码、信号与
+  // 标准错误整份相比，标准输出恰是一行自述对象（整份自述由 run-scope.test.mts 里 --capabilities 那一条与写出的对象相比）
+  const { stdout, ...rest } = await midsceneWorkerExit(["--capabilities"]);
+  assert.deepStrictEqual(rest, { code: 0, signal: null, stderr: "" });
+  const lines = jsonLines(stdout) as Array<{ engine: string; targets: Array<{ device: string; ui_kinds: string[] }>; model_id: string }>;
+  assert.strictEqual(lines.length, 1, stdout);
+  const caps = lines[0];
+  assert.strictEqual(caps.engine, "midscene");
   const expected: Row[] = [];
-  for (const t of caps.targets as Array<{ device: string; ui_kinds: string[] }>) {
+  for (const t of caps.targets) {
     for (const k of t.ui_kinds) {
       expected.push({ engine: "midscene", target: targetLabel(t.device, k), handle: HANDLE_BY_DEVICE[t.device], model: caps.model_id });
     }

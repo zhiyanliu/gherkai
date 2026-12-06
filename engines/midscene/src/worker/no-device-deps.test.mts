@@ -15,7 +15,6 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   deviceGraceSeconds, busyBackoffMs, MAX_SESSION_S, SESSION_CAP_S, FARGATE_STOP_TIMEOUT_CAP_S, DEVICE_WARMUP_ATTEMPTS,
@@ -23,6 +22,7 @@ import {
 import { WARMUP_ATTEMPTS } from "../lib/tunnel-warmup.mjs";
 import { UPLOAD_TIMEOUT_MS } from "../lib/artifact-upload.mjs";
 import { MIN_GRACE_MARGIN_MS, QUEUE_DRAIN_EXIT_MS, WORKER_TARGETS, minGraceSeconds } from "./run-scope.mjs";
+import { jsonLines, processExit, readText, workerEnv, type WorkerExit } from "../../testing/worker-exit.mjs";
 
 const PKG_DIR = path.resolve(import.meta.dirname, "..", "..");
 const BIN = path.join(PKG_DIR, "src", "bin.mts");
@@ -66,10 +66,11 @@ process.on("exit", () => {
 `;
 }
 
-/** 在记录钩子下起一个子进程，返回退出码、输出与全部解析记录。 */
+/** 在记录钩子下起一个子进程（node --import 记录钩子 --import tsx [args]），返回整份出口与全部解析记录。记录文件按 jsonLines 逐行读：
+ *  钩子每次解析与进程退出时各追加一行，空行或半行即是钩子没有按形态写出。 */
 async function runRecorded(
   args: string[], opts: { env?: Record<string, string>; stdin?: string; cwd?: string } = {},
-): Promise<{ code: number | null; out: string; err: string; records: Resolved[] }> {
+): Promise<{ exit: WorkerExit; records: Resolved[] }> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-no-device-deps-"));
   try {
     const out = path.join(dir, "resolved.jsonl");
@@ -78,33 +79,24 @@ async function runRecorded(
     fs.writeFileSync(hook, HOOK_SOURCE);
     const reg = path.join(dir, "record-register.mjs");
     fs.writeFileSync(reg, registerSource(pathToFileURL(hook).href, out));
-    const env = opts.env ?? sandboxEnv(dir);
-    const proc = spawn(process.execPath, ["--import", pathToFileURL(reg).href, "--import", import.meta.resolve("tsx"), ...args],
-      { env, cwd: opts.cwd ?? dir, stdio: ["pipe", "pipe", "pipe"] });
-    let stdout = ""; let stderr = "";
-    proc.stdout.on("data", (d) => { stdout += d.toString(); });
-    proc.stderr.on("data", (d) => { stderr += d.toString(); });
-    const code: number | null = await new Promise((resolve) => {
-      proc.on("close", resolve);
-      proc.stdin.end(opts.stdin ?? "");
-    });
-    const records = fs.readFileSync(out, "utf-8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Resolved);
-    return { code, out: stdout, err: stderr, records };
+    const exit = await processExit([process.execPath, "--import", pathToFileURL(reg).href, "--import", import.meta.resolve("tsx"), ...args],
+      { env: opts.env ?? sandboxEnv(dir), cwd: opts.cwd ?? dir, stdin: opts.stdin ?? null });
+    return { exit, records: jsonLines(readText(out)) as Resolved[] };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
-/** 与宿主隔离的环境：不继承宿主的 AWS 凭证、配置文件与 HOME，模型与 steps 覆盖也一律不带。 */
+/** 与宿主隔离的环境：workerEnv 的几项之外，HOME 与两个 AWS 配置文件指向临时目录里不存在的位置，SDK 的 run 目录也在临时目录里；
+ *  宿主的 AWS 凭证与配置、模型与 steps 覆盖一律不带。 */
 function sandboxEnv(dir: string, extra: Record<string, string> = {}): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const k of ["PATH", "TMPDIR", "LANG", "LC_ALL"]) if (process.env[k] !== undefined) env[k] = process.env[k]!;
-  env["HOME"] = dir;
-  env["AWS_CONFIG_FILE"] = path.join(dir, "aws-config-absent");
-  env["AWS_SHARED_CREDENTIALS_FILE"] = path.join(dir, "aws-credentials-absent");
-  env["AWS_EC2_METADATA_DISABLED"] = "true";
-  env["MIDSCENE_RUN_DIR"] = path.join(dir, "midscene-run");
-  return { ...env, ...extra };
+  return workerEnv({
+    HOME: dir,
+    AWS_CONFIG_FILE: path.join(dir, "aws-config-absent"),
+    AWS_SHARED_CREDENTIALS_FILE: path.join(dir, "aws-credentials-absent"),
+    MIDSCENE_RUN_DIR: path.join(dir, "midscene-run"),
+    ...extra,
+  });
 }
 
 function filePath(url: string): string | null {
@@ -171,21 +163,24 @@ async function closedPort(): Promise<number> {
 }
 
 test("--capabilities 不加载 WebdriverIO（含 webdriver 与 @wdio/ 下的包）、Device Farm SDK，以及 limits 与 session-name 之外的设备模块（ADR 0052 决策 3）", async () => {
-  const { code, out, err, records } = await runRecorded([BIN, "--capabilities"]);
-  assert.equal(code, 0, err.slice(-800));
-  const caps = JSON.parse(out);
-  assert.equal(caps.engine, "midscene");
+  const { exit: { stdout, ...rest }, records } = await runRecorded([BIN, "--capabilities"]);
+  // 退出码、信号与标准错误整份相比，标准输出恰是一行自述对象（整份自述由 run-scope.test.mts 里 --capabilities 那一条与写出的对象相比）
+  assert.deepStrictEqual(rest, { code: 0, signal: null, stderr: "" });
+  const lines = jsonLines(stdout) as Array<{ engine: string; targets: Array<{ device: string; max_session_s?: number }> }>;
+  assert.strictEqual(lines.length, 1, stdout);
+  const caps = lines[0];
+  assert.strictEqual(caps.engine, "midscene");
   // 正向对照：自述路径必经 run-scope 与 Midscene 网页 SDK，记录里没有它们说明钩子没生效
   assert.ok(loaded(records, isRunScope) && loaded(records, isMidsceneWeb), `记录钩子没有记到自述路径的模块（共 ${records.length} 条）`);
   assert.deepEqual(deviceLoads(records), []);
   // 设备目标的会话上限只能来自 limits（ADR 0049 决策 4）；桌面条目不带这个键
-  for (const t of caps.targets as Array<{ device: string; max_session_s?: number }>) {
+  for (const t of caps.targets) {
     if (t.device === "desktop") assert.equal(t.max_session_s, undefined);
     else assert.equal(t.max_session_s, MAX_SESSION_S, `${t.device} 的 max_session_s 应由设备限值常量推出`);
   }
 });
 
-test("桌面 job 走到建连也不加载设备依赖：建连在本机被拒、按重试耗尽以 80 退出（ADR 0052 决策 3、ADR 0028）", { timeout: 120_000 }, async () => {
+test("桌面 job 走到建连也不加载设备依赖：建连在本机被拒、按重试耗尽以 80 退出（ADR 0052 决策 3、ADR 0028）", async () => {
   const fixture = path.resolve(PKG_DIR, "..", "fixtures", "job-lines.json");
   const job = { ...JSON.parse(fs.readFileSync(fixture, "utf-8")).jobs.desktop, engine: "midscene" };
   assert.equal(job.target.device, "desktop");
@@ -199,10 +194,15 @@ test("桌面 job 走到建连也不加载设备依赖：建连在本机被拒、
       AWS_ENDPOINT_URL: `http://127.0.0.1:${port}`,
       RUN_ID: "20260629T141207Z-a3f9c1",  // 桌面请求的会话名带本次运行的编号（ADR 0051 决策 4），缺失即构造期报错
     });
-    const { code, err, records } = await runRecorded([BIN], { env, stdin: JSON.stringify(job) + "\n", cwd: dir });
-    // 80 只在建连重试耗尽时出现：证明请求打到了本机关闭的端口（没有去 AWS），也证明 job 进入了桌面建连路径
-    assert.equal(code, 80, err.slice(-1500));
-    assert.match(err, new RegExp(`ECONNREFUSED 127\\.0\\.0\\.1:${port}`), err.slice(-1500));
+    const { exit, records } = await runRecorded([BIN], { env, stdin: JSON.stringify(job) + "\n", cwd: dir });
+    // 80 只在建连重试耗尽时出现：证明请求打到了本机关闭的端口（没有去 AWS），也证明 job 进入了桌面建连路径。网络专用退出码之前不发
+    // 事件（标准输出为空），标准错误恰是四次建连失败与退出那几行
+    const refused = `connect ECONNREFUSED 127.0.0.1:${port}`;
+    assert.deepStrictEqual(exit, {
+      code: 80, signal: null, stdout: "",
+      stderr: [1, 2, 3].map((n) => `worker: 建连失败（attempt ${n}, session=—），重试：${refused}\n`).join("")
+        + `worker: 建连重试耗尽（4 次）：${refused}\nworker: connect retries exhausted, exiting with network code\n`,
+    });
     assert.ok(loaded(records, isRunScope) && loaded(records, isMidsceneWeb), `记录钩子没有记到桌面路径的模块（共 ${records.length} 条）`);
     assert.deepEqual(deviceLoads(records), []);
   } finally {
@@ -216,8 +216,8 @@ for (const [name, file, why] of [
   ["session-name", SESSION_NAME, "桌面路径在每次建会话前调用它"],
 ] as const) test(`${name} 自身的加载闭包只含本包源码，不含任何 node_modules 里的包（${why}）`, async () => {
   const moduleUrl = pathToFileURL(file).href;
-  const { code, err, records } = await runRecorded(["--input-type=module", "-e", `await import(${JSON.stringify(moduleUrl)});`]);
-  assert.equal(code, 0, err.slice(-800));
+  const { exit, records } = await runRecorded(["--input-type=module", "-e", `await import(${JSON.stringify(moduleUrl)});`]);
+  assert.deepStrictEqual(exit, { code: 0, signal: null, stdout: "", stderr: "" });
   // 从该模块出发沿「父模块到被解析模块」的边求闭包；钩子与 tsx 自身的加载不在其中
   const edges = new Map<string, Set<string>>();
   for (const r of records) {

@@ -14,6 +14,7 @@ import {
 } from "../lib/event-bounds.mjs";
 import { EventSink } from "../lib/event-sink.mjs";
 import { redactSecrets } from "../lib/redact.mjs";
+import { jsonLines, readText } from "../../testing/worker-exit.mjs";
 
 const FIXTURE = JSON.parse(fs.readFileSync(
   path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../fixtures/event-truncation-cases.json"), "utf-8")) as {
@@ -140,7 +141,8 @@ test("设备的型号与系统版本各截到 255 字节，unit 等别的字段�
 test("truncateUtf8: 退到字符起始字节；孤立的代理码元按 U+FFFD 计", () => {
   assert.deepEqual(truncateUtf8("ab汉", 4), { bytes: Buffer.from("ab"), truncated: true });
   assert.deepEqual(truncateUtf8("ab汉", 5), { bytes: Buffer.from("ab汉"), truncated: false });
-  assert.equal(truncateUtf8("a\ud800", 4).bytes.toString("utf-8"), "a�");
+  // 比字节：先解码再比时，写出的是 U+FFFD 的三个字节还是一个坏字节都显示成同一个 U+FFFD
+  assert.deepStrictEqual(truncateUtf8("a\ud800", 4), { bytes: Buffer.from([0x61, 0xef, 0xbf, 0xbd]), truncated: false });
 });
 
 // ---- 事件出口：两种通道同一规则 ----
@@ -158,14 +160,17 @@ test("fd 态：发出的 message 不超上限、其余字段不变，完整文�
     const { lines, log } = logs();
     const ev = longStepDone();
     await EventSink.fromEnv(log).emit(ev);
-    const sent = JSON.parse(fs.readFileSync(file, "utf-8").trim());
-    assert.ok(size(sent.message) <= MESSAGE_MAX_BYTES && sent.message.startsWith("断言未过：长长"));
-    const { message: _m, ...rest } = sent;
-    const { message: _o, ...restIn } = ev;
-    assert.deepEqual(rest, restIn);
-    assert.ok(size(ev.message as string) > MESSAGE_MAX_BYTES, "传入的事件不被改动");
-    assert.equal(lines.length, 1);
-    assert.ok(lines[0].endsWith(ev.message as string));
+    // 事件文件恰是一行：说明截到 8190 字节（前缀 15 字节，之后每个汉字 3 字节，第 2726 个放不下），其余字段与传入的相同
+    assert.deepStrictEqual(jsonLines(readText(file)), [{
+      type: "step_done", scenarioId: "f:1", stepIndex: 0, status: "failed", errorType: "assertion_failed", votes: { yes: 0, total: 1 },
+      message: "断言未过：" + "长".repeat(2725),
+    }]);
+    // 日志恰是一行完整说明（12015 字节，即前缀 15 字节加 4000 个汉字）；传入的事件不变
+    assert.deepStrictEqual({ lines, ev }, {
+      lines: ["worker: scenario f:1 的 step 0 的说明长 12015 字节，超过 8192 字节的上限，上报的说明只保留开头部分；"
+        + `完整说明：断言未过：${"长".repeat(4000)}`],
+      ev: longStepDone(),
+    });
   } finally {
     if (saved === undefined) delete process.env.EVENTS_FD; else process.env.EVENTS_FD = saved;
   }
@@ -202,7 +207,8 @@ test("出口对整行的脱敏在截断之后执行：截在 `=` 之后时它会
   try {
     const head = "x".repeat(MESSAGE_MAX_BYTES - "?X-Amz-Signature=".length);
     await EventSink.fromEnv(() => {}).emit({ type: "step_done", message: `${head}?X-Amz-Signature=sig` });
-    assert.ok(size(JSON.parse(fs.readFileSync(file, "utf-8").trim()).message) <= MESSAGE_MAX_BYTES);
+    // 写出的说明是 8191 字节，截在参数名之后、`=` 之前：脱敏规则认不出不带 `=` 的参数，也就不补 `***`
+    assert.deepStrictEqual(jsonLines(readText(file)), [{ type: "step_done", message: `${head}?X-Amz-Signature` }]);
   } finally {
     if (saved === undefined) delete process.env.EVENTS_FD; else process.env.EVENTS_FD = saved;
   }
@@ -220,9 +226,10 @@ test("会话事件：设备型号超长的 session_opened 经事件出口发出�
       sessionId: "arn:aws:devicefarm:us-west-2:1:session:p/r/1", name: "gherkai:r:s:1:x", origin: "created",
       device: { platform: "ios", model: "iPhone ".repeat(60), osVersion: "18", unit: null },
     });
-    const sent = JSON.parse(fs.readFileSync(file, "utf-8").trim());
-    assert.equal(sent.device.model, "iPhone ".repeat(60).slice(0, DEVICE_FIELD_MAX_BYTES));
-    assert.equal(sent.device.osVersion, "18");
+    assert.deepStrictEqual(jsonLines(readText(file)), [{
+      type: "session_opened", scopeId: "s", sessionId: "arn:aws:devicefarm:us-west-2:1:session:p/r/1", name: "gherkai:r:s:1:x", origin: "created",
+      device: { platform: "ios", model: "iPhone ".repeat(36) + "iPh", osVersion: "18", unit: null },
+    }]);
   } finally {
     if (saved === undefined) delete process.env.EVENTS_FD; else process.env.EVENTS_FD = saved;
   }

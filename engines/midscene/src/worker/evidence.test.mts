@@ -23,6 +23,7 @@ import {
   type EvidenceDoc, type EvidenceUploader,
 } from "./evidence.mjs";
 import type { Snapshot } from "./surface.mjs";
+import { captureStderr, readText } from "../../testing/worker-exit.mjs";
 
 // ---- 夹具与工具 ----
 
@@ -368,7 +369,7 @@ test("stepEvidenceRef：落盘到落点 + 经 toReportRef 即时上传拿 ref；
   // 不入队（那是 emit 之后的事），但「json 里引用了谁」必须原样交出去，否则调用方无从入队、URI 就悬空。
   assert.deepEqual(produced?.screenshots, refs);
   assert.deepEqual(queued, [], "stepEvidenceRef 自己绝不入队（入队排在 step_done emit 之后）");
-  const doc = JSON.parse(fs.readFileSync(file, "utf-8")) as EvidenceDoc;
+  const doc = JSON.parse(readText(file)) as EvidenceDoc;
   assert.equal(doc.acts.length, 1, "execFrom=1 只切出本 step 新增的那个 execution");
   assert.equal(doc.acts[0].vote, false);
   assert.equal(doc.acts[0].url, "https://shop.example.com/cart");
@@ -412,7 +413,7 @@ test("stepEvidenceRef：落盘的 evidence.json 里隧道凭据已脱敏（ADR 0
     prompt: `确认 ${cred}home 已加载`, votes: [false], error: null,
   });
   assert.notEqual(produced, null);
-  const raw = fs.readFileSync(evidenceFile(runDir, "s:1", 0), "utf-8");
+  const raw = readText(evidenceFile(runDir, "s:1", 0));
   assert.ok(!raw.includes("u1:p1@"), "凭据不该出现在 evidence.json 里");
   assert.ok(raw.includes("***@"));
   const doc = JSON.parse(raw) as EvidenceDoc;
@@ -459,21 +460,6 @@ const REDACTION_CASES = (JSON.parse(
   fs.readFileSync(new URL("../../../fixtures/redaction-cases.json", import.meta.url), "utf-8"),
 ) as { cases: Array<[string, string]> }).cases.filter(([input, expected]) => input !== expected);
 
-async function captureStderr(fn: () => Promise<unknown>): Promise<string> {
-  const chunks: string[] = [];
-  const original = process.stderr.write;
-  process.stderr.write = ((chunk: string | Uint8Array) => {
-    chunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf-8"));
-    return true;
-  }) as typeof process.stderr.write;
-  try {
-    await fn();
-  } finally {
-    process.stderr.write = original;
-  }
-  return chunks.join("");
-}
-
 test("stepEvidenceRef：不传 logFn 时缺省写 stderr，失败日志里的凭据在写出前脱敏", async () => {
   assert.ok(REDACTION_CASES.length > 5, "用例表里带凭据的样本不该被筛空");
   for (const [secret, masked] of REDACTION_CASES) {
@@ -491,9 +477,8 @@ test("stepEvidenceRef：不传 logFn 时缺省写 stderr，失败日志里的凭
       });
     });
     assert.equal(produced, null);
-    assert.equal(out.split("\n").filter((l) => l !== "").length, 1, "失败只一行日志");
-    assert.ok(out.includes("证据") && out.includes(masked), `应写出脱敏后的 ${JSON.stringify(masked)}，实际 ${JSON.stringify(out)}`);
-    assert.ok(!out.includes(secret), `不应写出原始输入 ${JSON.stringify(secret)}，实际 ${JSON.stringify(out)}`);
+    // 失败只写一行日志，说的是脱敏之后的异常文本，原始输入一个字也不在其中
+    assert.strictEqual(out, `worker: 本步证据没能产出（已忽略，不影响本步判定结果；仍可看引擎原生报告）：上传 ${masked} 失败\n`);
   }
 });
 
@@ -563,7 +548,7 @@ test("runStep：AI 断言 step 的 step_done 带 kind=evidence 的 step 级 ref�
   // 判定字段一个不少
   assert.deepEqual(done.votes, { yes: 0, total: 1 });
   assert.equal(done.errorType, "assertion_failed");
-  const doc = JSON.parse(fs.readFileSync(evidenceFile(runDir, "features/order.feature:12", 2), "utf-8")) as EvidenceDoc;
+  const doc = JSON.parse(readText(evidenceFile(runDir, "features/order.feature:12", 2))) as EvidenceDoc;
   assert.equal(doc.status, "failed");
   assert.equal(doc.message, done.message);
   assert.equal(doc.acts.length, 1, "只切本 step 新增的 execution（历史那条不算）");
@@ -581,7 +566,7 @@ test("runStep：N 票断言 → N 个 act，逐票 vote 落在各自 act 上", a
   assert.equal(status, "failed");
   const done = events.find((e) => e.type === "step_done");
   assert.deepEqual(done.votes, { yes: 1, total: 3 });
-  const doc = JSON.parse(fs.readFileSync(evidenceFile(runDir, "s:1", 0), "utf-8")) as EvidenceDoc;
+  const doc = JSON.parse(readText(evidenceFile(runDir, "s:1", 0))) as EvidenceDoc;
   assert.deepEqual(doc.acts.map((a) => a.vote), [true, false, false]);
 });
 
@@ -596,7 +581,7 @@ test("runStep：AI 动作 step（aiAct）也产 evidence，vote 恒 null", async
   const done = events.find((e) => e.type === "step_done");
   assert.equal(done.status, "passed");
   assert.equal(done.reportRefs[0].kind, "evidence");
-  const doc = JSON.parse(fs.readFileSync(evidenceFile(runDir, "s:1", 1), "utf-8")) as EvidenceDoc;
+  const doc = JSON.parse(readText(evidenceFile(runDir, "s:1", 1))) as EvidenceDoc;
   assert.deepEqual(doc.acts.map((a) => a.vote), [null]);
   assert.equal(doc.status, "passed");
 });
@@ -620,7 +605,7 @@ test("runStep：act 抛错 → error/engine_error 照常，evidence 带上 error
   const done = events.find((e) => e.type === "step_done");
   assert.equal(done.errorType, "engine_error");
   assert.equal(done.reportRefs[0].kind, "evidence");
-  const doc = JSON.parse(fs.readFileSync(evidenceFile(runDir, "s:1", 0), "utf-8")) as EvidenceDoc;
+  const doc = JSON.parse(readText(evidenceFile(runDir, "s:1", 0))) as EvidenceDoc;
   assert.equal(doc.status, "error");
   assert.equal(doc.acts[0].error, "Element not found", "task 自带的 errorMessage 优先于抛出的异常文本");
   assert.equal(doc.acts[0].frames.length, 2);
@@ -694,7 +679,7 @@ test("runStep：截图字节在 step_done emit **之后**才入队，且入的�
     "emit:step_started", "上传 evidence.json", "emit:step_done", "截图入队",
   ], "evidence.json 即时传拿 ref → 发 step_done → 才把截图交后台队列");
   // 入队的与 json 里写的 URI 同一批（否则 json 里的 URI 悬空、或传了没人引用的字节）
-  const doc = JSON.parse(fs.readFileSync(evidenceFile(runDir, "s:1", 0), "utf-8")) as EvidenceDoc;
+  const doc = JSON.parse(readText(evidenceFile(runDir, "s:1", 0))) as EvidenceDoc;
   const inDoc = doc.acts.flatMap((a) => a.frames.map((f) => f.screenshot)).filter((u) => u !== null);
   assert.ok(inDoc.length > 0, "本 step 的 evidence 确实引用了截图");
   assert.deepEqual(queued.map(fileRef), inDoc);
@@ -740,7 +725,7 @@ test("runStep：AI step 末页面已关（page.url() 抛）→ evidence 的 url 
   const done = events.find((e) => e.type === "step_done");
   assert.equal(done.errorType, "assertion_failed");
   assert.equal(done.reportRefs[0].kind, "evidence");
-  const doc = JSON.parse(fs.readFileSync(evidenceFile(runDir, "s:1", 2), "utf-8")) as EvidenceDoc;
+  const doc = JSON.parse(readText(evidenceFile(runDir, "s:1", 2))) as EvidenceDoc;
   assert.equal(doc.acts[0].url, null);
   assert.ok(doc.acts[0].frames.length > 0, "地址缺了不影响其余证据");
 });
@@ -824,7 +809,7 @@ async function goldenBytes(over: { snapshot?: Snapshot }): Promise<string> {
   const { uploader } = spyUploader();
   const produced = await stepEvidenceRef({ runDir, scopeId: "features/order.feature:6", uploader, logFn: () => {} }, goldenInput(over));
   assert.notEqual(produced, null);
-  return fs.readFileSync(evidenceFile(runDir, "features/order.feature:12", 2), "utf-8").split(runDir).join("<RUN_DIR>");
+  return readText(evidenceFile(runDir, "features/order.feature:12", 2)).split(runDir).join("<RUN_DIR>");
 }
 
 test("桌面不变：桌面快照写出的 evidence.json 与引入快照之前逐字节一致", async () => {
@@ -961,7 +946,7 @@ test("stepEvidenceRef（设备）：确定性与导航 step 在 failed / error �
       snapshot: failedDeviceSnap({ step_kind: c.kind }), prompt: null, votes: [], error: c.status === "error" ? "E: x" : null,
     });
     assert.notEqual(produced, null, `${c.kind} ${c.status} 要产 evidence`);
-    const doc = JSON.parse(fs.readFileSync(evidenceFile(runDir, "s:1", c.index), "utf-8")) as EvidenceDoc;
+    const doc = JSON.parse(readText(evidenceFile(runDir, "s:1", c.index))) as EvidenceDoc;
     assert.equal(doc.step_kind, c.kind);
     assert.equal(doc.status, c.status);
     assert.equal(doc.message, "原因");
@@ -990,7 +975,7 @@ test("stepEvidenceRef（设备）：AI step 各状态都产并带 step_kind", as
       prompt: "对吗", votes: [status === "passed"], error: status === "error" ? "E: x" : null,
     });
     assert.notEqual(produced, null);
-    const doc = JSON.parse(fs.readFileSync(evidenceFile(runDir, "s:1", i), "utf-8")) as EvidenceDoc;
+    const doc = JSON.parse(readText(evidenceFile(runDir, "s:1", i))) as EvidenceDoc;
     assert.equal(doc.step_kind, "ai");
     assert.equal(doc.acts.length, 1);
   }
@@ -1009,7 +994,7 @@ test("stepEvidenceRef（设备）：AI step 在 step 前核对失败、没调 AI
   assert.equal(uploaded.length, 1);
   assert.deepEqual(produced?.screenshots, [pageSource], "没有截图，只有原始控件树随 evidence 回传入队");
   assert.deepEqual(refs, [pageSource]);
-  const doc = JSON.parse(fs.readFileSync(evidenceFile(runDir, "s:1", 4), "utf-8")) as EvidenceDoc;
+  const doc = JSON.parse(readText(evidenceFile(runDir, "s:1", 4))) as EvidenceDoc;
   assert.equal(doc.step_kind, "ai");
   assert.equal(doc.status, "error");
   assert.equal(doc.message, "未能切回原生界面");
@@ -1030,7 +1015,7 @@ test("stepEvidenceRef（设备）：原始控件树的文件随截图一起回�
   assert.equal(produced?.screenshots[produced.screenshots.length - 1], pageSource);
   assert.ok(produced!.screenshots.length > 1, "截图在前、原始控件树在后");
   assert.deepEqual(queued, [], "入队排在 step_done emit 之后，由调用方做");
-  const doc = JSON.parse(fs.readFileSync(evidenceFile(runDir, "s:1", 2), "utf-8")) as EvidenceDoc;
+  const doc = JSON.parse(readText(evidenceFile(runDir, "s:1", 2))) as EvidenceDoc;
   assert.equal(doc.page_source, fileRef(pageSource));
 });
 
@@ -1048,7 +1033,7 @@ test("stepEvidenceRef（设备）：控件文本与地址里的签名与令牌�
     }),
   });
   assert.notEqual(produced, null);
-  const raw = fs.readFileSync(evidenceFile(runDir, "s:1", 0), "utf-8");
+  const raw = readText(evidenceFile(runDir, "s:1", 0));
   assert.ok(!raw.includes("abc") && !raw.includes("tok123"), "签名与令牌不进 evidence.json");
   const doc = JSON.parse(raw) as EvidenceDoc;
   assert.equal(doc.url, "https://h.example/x?a=1&gherkai_tunnel_token=***&b=2");

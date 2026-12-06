@@ -19,7 +19,6 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import type { Browser } from "webdriverio";
 import { createAppiumConnector } from "./appium.mjs";
@@ -30,6 +29,7 @@ import {
 } from "./guard.mjs";
 import { SESSION_LOST_MESSAGE, type CommandGuard, type DriverAdapter, type WindowOutcome } from "./surface.mjs";
 import { attachClassification, readClassification, type StepFailure } from "../worker/surface.mjs";
+import { processExit } from "../../testing/worker-exit.mjs";
 
 // ---- 假执行实例 ----
 
@@ -913,13 +913,8 @@ test("装配设备部件的模块被 surface.mts 静态导入、构成循环引�
       'if (globalThis.surfaceEvaluations !== 1) throw new Error("surface.mts evaluated " + globalThis.surfaceEvaluations + " times");',
       'process.stdout.write("loaded");',
     ].join("\n"));
-    const proc = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), entry], { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = ""; let stderr = "";
-    proc.stdout.on("data", (chunk) => { stdout += chunk; });
-    proc.stderr.on("data", (chunk) => { stderr += chunk; });
-    const code = await new Promise<number | null>((resolve) => { proc.on("close", resolve); });
-    assert.equal(code, 0, stderr);
-    assert.equal(stdout, "loaded", stderr);
+    assert.deepStrictEqual(await processExit([process.execPath, "--import", import.meta.resolve("tsx"), entry], { cwd: dir }),
+      { code: 0, signal: null, stdout: "loaded", stderr: "" });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -19,24 +19,10 @@ import { ENDPOINT_TOKEN, QUERY_SECRET, redactSecrets } from "../lib/redact.mjs";
 import {
   WDIO_LOG_LEVEL, WDIO_LOGGER, WDIO_MASKING_PATTERNS, installWdioLogMasking, sameLoggerAsWebdriver, wdioLogMaskingInstalled,
 } from "./wdio-log.mjs";
+import { captureStderr } from "../../testing/worker-exit.mjs";
 
 const FIXTURE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../fixtures/redaction-cases.json");
 const CASES = (JSON.parse(fs.readFileSync(FIXTURE, "utf8")) as { cases: Array<[string, string]> }).cases;
-
-async function captureStderr(fn: () => unknown): Promise<string> {
-  const chunks: string[] = [];
-  const original = process.stderr.write;
-  process.stderr.write = ((chunk: string | Uint8Array) => {
-    chunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf-8"));
-    return true;
-  }) as typeof process.stderr.write;
-  try {
-    await fn();
-  } finally {
-    process.stderr.write = original;
-  }
-  return chunks.join("");
-}
 
 // webdriver logger 的一行是「时间 级别 名字: 正文」，颜色码在非终端下没有，仍按需剥掉
 function logBody(line: string): string {

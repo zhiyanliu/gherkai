@@ -52,6 +52,7 @@ import { runScope } from "../worker/run-scope.mjs";
 import { DeterministicAssertion, match, selectHandler, type SelectedHandler, type WebdriverCtx } from "../worker/deterministic.mjs";
 import "../worker/deterministic.steps.mjs";
 import type { Job } from "../lib/job-source.mjs";
+import { readText } from "../../testing/worker-exit.mjs";
 
 // ---- 假部件 ----
 
@@ -489,7 +490,7 @@ for (const variant of HANGING_VARIANTS) {
     assert.deepEqual(h.emitted, []);
     assert.equal(h.surface.sessionId(), null);
     await h.surface.release("normal");
-    const doc = JSON.parse(fs.readFileSync(path.join(h.deviceDir!, DEVICE_SESSION_FILE), "utf-8"));
+    const doc = JSON.parse(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)));
     assert.deepEqual(doc.acquire_failure, { error_type: "acquire_timeout", message: APP_PREPARE_TIMEOUT_MESSAGE });
   });
 }
@@ -508,7 +509,7 @@ test("存在性检查停止等待之后迟到的结果一律丢弃：晚到的 4
       await settle();
       assert.deepEqual(h.calls, ["appStore.head:apps/9f2c/shop.apk"], late);
       await h.surface.release("normal");
-      const doc = JSON.parse(fs.readFileSync(path.join(h.deviceDir!, DEVICE_SESSION_FILE), "utf-8"));
+      const doc = JSON.parse(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)));
       assert.deepEqual(doc.acquire_failure, { error_type: "acquire_timeout", message: APP_PREPARE_TIMEOUT_MESSAGE }, late);
     }
     await settle();
@@ -562,7 +563,7 @@ for (const variant of HANGING_VARIANTS) {
     assert.ok(farm.slice(3).includes(`stop:${ARN1}`), farm.join(", "));
     const closed = h.emitted.filter((e) => e.type === "session_closed");
     assert.deepEqual(closed.map((e) => [e.sessionId, e.release]), [[ARN1, "confirmed"]]);
-    const doc = JSON.parse(fs.readFileSync(path.join(h.deviceDir!, DEVICE_SESSION_FILE), "utf-8"));
+    const doc = JSON.parse(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)));
     assert.deepEqual(doc.acquire_failure, { error_type: "acquire_timeout", message: APP_PREPARE_TIMEOUT_MESSAGE });
   });
 }
@@ -764,7 +765,7 @@ test("等到 RUNNING 期间会话已结束（会话块给出准备阶段的 sess
     await h.surface.release("normal");
     assert.deepEqual(h.finalizations.map((f) => f.mode), ["normal"], what);
     assert.equal(h.finalizations[0].hooks.deleteAppiumSession, null, what);  // Appium 会话没有建成，不调 deleteSession
-    const doc = JSON.parse(fs.readFileSync(path.join(h.deviceDir!, DEVICE_SESSION_FILE), "utf-8"));
+    const doc = JSON.parse(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)));
     assert.deepEqual(doc.acquire_failure, { error_type: "session_lost", message: SESSION_LOST_BEFORE_START_MESSAGE }, what);
     assert.equal(doc.timings.session_running_at, null, what);
   }
@@ -904,7 +905,7 @@ test("预热返回之后统一核获取预算：预热成功但预算已用尽�
   assert.deepEqual(await h.surface.warmup("https://tunnel.example/w"),
     { errorType: "acquire_timeout", message: ACQUIRE_TIMEOUT_MESSAGE });
   await h.surface.release("normal");
-  const doc = JSON.parse(fs.readFileSync(path.join(h.deviceDir!, DEVICE_SESSION_FILE), "utf-8"));
+  const doc = JSON.parse(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)));
   assert.deepEqual(doc.acquire_failure, { error_type: "acquire_timeout", message: ACQUIRE_TIMEOUT_MESSAGE });
 
   const denied = { errorType: "precheck_failed" as const, message: "预热被拒绝" };
@@ -1259,7 +1260,7 @@ test("快照：passed 只有地址与 step_kind；failed / error 采控件摘要
   assert.deepEqual(s.controls, { items: [{ type: "node", id: null, text: "ok", a11y_id: null }], total: 1, truncated: false });
   assert.equal(s.controls_missing, null);
   assert.equal(s.page_source_truncated, false);
-  const written = fs.readFileSync(s.page_source_path!, "utf-8");
+  const written = readText(s.page_source_path!);
   assert.ok(!written.includes("SECRETTOKEN") && !written.includes("deadbeef"), written);
   assert.ok(s.page_source_path!.startsWith(path.join(h.deviceDir!, "page-source") + path.sep), s.page_source_path!);
 });
@@ -1271,9 +1272,8 @@ test("原始控件树超过 1 MiB 时按字节截断、不切断多字节字符�
   h.appiumSession.pageSourceText = "<a>" + "控".repeat(PAGE_SOURCE_MAX_BYTES / 3 + 10) + "</a>";
   const { snapshot } = await h.surface.snapshot({ kind: "ai", status: "error" }, { url: null, url_missing: "timeout" });
   assert.equal(snapshot.page_source_truncated, true);
-  const bytes = fs.readFileSync(snapshot.page_source_path!);
-  assert.ok(bytes.length <= PAGE_SOURCE_MAX_BYTES);
-  assert.ok(!bytes.toString("utf-8").includes("�"));
+  // 写出半个字符时 readText 的严格解码抛出
+  assert.ok(Buffer.byteLength(readText(snapshot.page_source_path!)) <= PAGE_SOURCE_MAX_BYTES);
   assert.equal(snapshot.url_missing, "timeout");
 });
 
@@ -1411,7 +1411,7 @@ test("正常释放：交终结块处理（带 deleteSession 钩子），写 devi
   assert.ok(h.calls.indexOf("guard.shutdown") < h.calls.indexOf("finalizer.finalize:normal"));
   assert.ok(h.calls.includes("appium.deleteSession"));
   assert.deepEqual(h.emitted.map((e) => e.type), ["session_opened", "session_closed"]);
-  const doc = JSON.parse(fs.readFileSync(path.join(h.deviceDir!, DEVICE_SESSION_FILE), "utf-8"));
+  const doc = JSON.parse(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)));
   assert.equal(doc.session.arn, ARN1);
   assert.deepEqual(doc.session.device, { platform: "android", model: "Pixel 8", osVersion: "14.0", unit: "arn:aws:devicefarm:us-west-2::deviceinstance:U1" });
   assert.deepEqual(doc.probe, {
@@ -1423,7 +1423,7 @@ test("正常释放：交终结块处理（带 deleteSession 钩子），写 devi
   for (const k of ["acquire_started_at", "session_created_at", "session_running_at", "appium_connected_at", "probe_done_at", "ready_at", "warmup_done_at", "released_at"]) {
     assert.equal(typeof doc.timings[k], "string", k);
   }
-  const raw = fs.readFileSync(path.join(h.deviceDir!, DEVICE_SESSION_FILE), "utf-8");
+  const raw = readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE));
   assert.ok(!raw.includes("remote-endpoint") && !raw.includes("T0K3N"));
 });
 
@@ -1568,7 +1568,7 @@ test("执行前失败在 Appium 会话建成之前：正常释放不给 deleteSe
   const out = await h.surface.release("normal");
   assert.equal(out.releaseFailed, true);
   assert.equal(h.finalizations[0].hooks.deleteAppiumSession, null);
-  const doc = JSON.parse(fs.readFileSync(path.join(h.deviceDir!, DEVICE_SESSION_FILE), "utf-8"));
+  const doc = JSON.parse(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)));
   assert.deepEqual(doc.acquire_failure, { error_type: "precheck_failed", message: "x" });
   assert.equal(doc.release_failed, true);
 });
@@ -1587,7 +1587,7 @@ test("有会话事件没能写出：release 给出 releaseFailed（退出码 1�
       h.setFinalizeResult(result);
       const out = await h.surface.release(mode);
       assert.equal(out.releaseFailed, exitFailed, `${what} ${mode}`);
-      const doc = JSON.parse(fs.readFileSync(path.join(h.deviceDir!, DEVICE_SESSION_FILE), "utf-8"));
+      const doc = JSON.parse(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)));
       assert.equal(doc.release_failed, result.releaseFailed, `${what} ${mode}`);
     }
   }
@@ -1698,7 +1698,7 @@ async function runScopeWithRealSessions(failTypes: readonly string[], exit: Scop
     exit: (code) => { exitCode = code; },
   });
   const docFile = path.join(artifactRoot, "device", scenarioKey(SCOPE_ID), DEVICE_SESSION_FILE);
-  const doc = JSON.parse(fs.readFileSync(docFile, "utf-8"));
+  const doc = JSON.parse(readText(docFile));
   return { rc, exitCode, stored, failed, logs, stops: farm.filter((f) => f === "stop").length, doc };
 }
 

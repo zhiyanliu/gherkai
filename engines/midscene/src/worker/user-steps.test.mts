@@ -11,10 +11,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { spawn } from "node:child_process";
 import { collectStepFiles, loadUserSteps } from "./user-steps.mjs";
-import { ADDRESS_PATTERN } from "./deterministic.steps.mjs";  // 内建导航条目的模式（真实运行层核对它仍在清单里）
-import { midsceneWorkerExit, workerEnv } from "../../testing/worker-exit.mjs";  // 真实入口的整份出口
+import { midsceneWorkerExit, workerEnv, type WorkerExit } from "../../testing/worker-exit.mjs";  // 真实入口的整份出口
 
 function tmpSteps(files: Record<string, string>): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-steps-test-"));
@@ -138,27 +136,49 @@ test("loadUserSteps: 每个文件都注册 → 返回加载清单（逐文件比
   assert.deepEqual(files.map((f) => path.basename(f)), ["a.mts", "b.mts"]);
 });
 
-// ---- 真实运行层：spawn 真入口，验 resolve hook + 同一注册表实例 + fail-loud 真触发 ----
+// ---- 真实运行层：起真入口的子进程，验 resolve hook + 同一注册表实例 + fail-loud 真触发 ----
 // steps 目录建在 os.tmpdir()（**repo 外**）：目录里没有 node_modules、没有 package.json，
 // 裸 specifier 只能靠 bin 注册的 resolve hook 解析——这正是「全局装 / npx」形态下使用方的真实处境。
-const BIN = path.join(import.meta.dirname, "..", "bin.mts");
-// 起源码形态的 bin 要有 TS 转译能力。`--import tsx` 的裸 specifier 会按 **cwd** 上溯 node_modules 解析
-// （ADR 0037 决策 3 实测过的坑），而本测试刻意把 cwd 放在 repo 外 → 故把 tsx 的 loader 解析成**绝对 URL**
-// 再传（从本文件解析，与 cwd 无关）。也不靠 Node 的原生 type stripping（那要 Node ≥22.18，而包只声明 >=22）。
-const TSX_LOADER = import.meta.resolve("tsx");
-// 缺省 flag 是自述入口 `--capabilities`（ADR 0036「5.」）：本文件的真实运行层要看的是「注册进了同一张表」，
-// 而表的清单是自述对象的 `deterministic_steps` 键（没有独立的清单 flag）。
-function runBin(stepsDir: string, flag = "--capabilities"): Promise<{ code: number; out: string; err: string }> {
-  const proc = spawn(process.execPath, ["--import", TSX_LOADER, BIN, flag], {
-    cwd: os.tmpdir(),  // cwd 也在 repo 外：任何靠 cwd 上溯 node_modules 的解析都会现形
-    env: { ...process.env, GHERKAI_STEPS_DIR: stepsDir },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  const out: Buffer[] = []; const err: Buffer[] = [];
-  proc.stdout.on("data", (c) => out.push(c));
-  proc.stderr.on("data", (c) => err.push(c));
-  return new Promise((r) => proc.on("close", (code) =>
-    r({ code: code ?? -1, out: Buffer.concat(out).toString(), err: Buffer.concat(err).toString() })));
+// 子进程经 midsceneWorkerExit 起：`--import tsx` 传的是从测试文件解析出的**绝对 URL**，与 cwd 无关（`--import tsx` 的裸 specifier
+// 会按 cwd 上溯 node_modules 解析，ADR 0037 决策 3 实测过的坑，而本测试刻意把 cwd 放在 repo 外）；也不靠 Node 的原生 type
+// stripping（那要 Node ≥22.18，而包只声明 >=22）。环境只有 workerEnv 的几项加 GHERKAI_STEPS_DIR。
+// 入口是自述入口 `--capabilities`（ADR 0036「5.」）：本文件的真实运行层要看的是「注册进了同一张表」，而表的清单是自述对象的
+// `deterministic_steps` 键（没有独立的清单 flag）。
+function runBin(stepsDir: string): Promise<WorkerExit> {
+  // cwd 也在 repo 外：任何靠 cwd 上溯 node_modules 的解析都会现形
+  return midsceneWorkerExit(["--capabilities"], { env: workerEnv({ GHERKAI_STEPS_DIR: stepsDir }), cwd: os.tmpdir() });
+}
+
+// 自述对象里与 steps 目录无关的部分（同 run-scope.test.mts 里整份自述那一条）：清单的第一项是内建导航，使用方的条目排在它之后
+const WEB_AND_APP = ["web", "app"];
+const BUILTIN_NAVIGATION = {
+  pattern: String.raw`^[ \t\r\n\f\v\u00a0\u3000]*(?![^" \t\r\n\f\v\u00a0\u3000]*[.,;:!?)\]}。，、；：！？）】」』〉》］｝〕．…”’〗][ \t\r\n\f\v\u00a0\u3000]*$)(?<q1>"?)(?<url>[A-Za-z][A-Za-z0-9+.\-]*://[^" \t\r\n\f\v\u00a0\u3000]+)(?<q2>")?[ \t\r\n\f\v\u00a0\u3000]*$`,
+  description: "内建导航：整句只是一个地址时直接打开它（网页目标只接受 http(s) 地址；应用目标上经 DeepLink 交给被测应用）",
+  example: `Given "https://www.wikipedia.org/"`,
+  keywords: ["Given", "When"],
+  targets: [{ device: "desktop", ui_kinds: ["web"] }, { device: "android", ui_kinds: WEB_AND_APP }, { device: "ios", ui_kinds: WEB_AND_APP }],
+};
+/** 加载了 steps 目录之后的整份出口：以 0 退出，标准输出恰是一行自述对象（清单是内建导航加 userSteps），标准错误恰是加载那一行。 */
+function loadedExit(stepsDir: string, files: number, userSteps: object[]): WorkerExit {
+  const capabilities = {
+    schema_version: 2, engine: "midscene", min_grace_s: 63.5,
+    targets: [
+      { device: "desktop", ui_kinds: ["web"] },
+      { device: "android", ui_kinds: WEB_AND_APP, max_session_s: 8880 },
+      { device: "ios", ui_kinds: WEB_AND_APP, max_session_s: 8880 },
+    ],
+    deterministic_steps: [BUILTIN_NAVIGATION, ...userSteps],
+    model_id: "us.openai.gpt-5.6-terra", session_warmup: true,
+  };
+  return { code: 0, signal: null, stdout: JSON.stringify(capabilities) + "\n", stderr: `worker: 已加载使用方 steps ${files} 个文件（${stepsDir}）\n` };
+}
+/** 只有 playwright 句柄、没有写 keywords 的使用方条目：三种关键字都接，目标只有桌面网页。 */
+function desktopStep(pattern: string, description: string, example: string): object {
+  return { pattern, description, example, keywords: ["Given", "When", "Then"], targets: [{ device: "desktop", ui_kinds: ["web"] }] };
+}
+/** 加载 steps 目录失败的整份出口：以 1 退出，标准输出为空（没有半份能力声明），标准错误恰是 bin 的那一行 fatal。 */
+function refusedExit(sentence: string): WorkerExit {
+  return { code: 1, signal: null, stdout: "", stderr: `worker fatal: Error: ${sentence}\n` };
 }
 
 test("实际运行: repo 外 steps 目录里的 .mts/.mjs 注册进**同一张**注册表（裸 specifier 经 resolve hook）", async () => {
@@ -168,13 +188,10 @@ deterministic('自定义 step "(?<x>[^"]+)"', () => {}, { description: "d", exam
     "sub/nested.mjs": `import { deterministic } from "@gherkai/worker-midscene";
 deterministic('嵌套 step', () => {}, { description: "d2", example: "e2" });\n`,
   });
-  const { code, out, err } = await runBin(root);
-  assert.equal(code, 0, `应以退出码 0 结束，stderr=${err}`);
-  const patterns = JSON.parse(out).deterministic_steps.map((e: { pattern: string }) => e.pattern);
-  // 内建脚手架 + 两个使用方 step 同在一张表里（ADR 0036「真值单一」：注册表是内建加使用方）。
-  assert.ok(patterns.includes(ADDRESS_PATTERN), `内建导航该在：${patterns}`);
-  assert.ok(patterns.includes('自定义 step "(?<x>[^"]+)"'), `使用方 .mts 该在：${patterns}`);
-  assert.ok(patterns.includes("嵌套 step"), `使用方 .mjs 该在：${patterns}`);
+  // 内建脚手架 + 两个使用方 step 同在一张表里（ADR 0036「真值单一」：注册表是内建加使用方）
+  assert.deepStrictEqual(await runBin(root), loadedExit(root, 2, [
+    desktopStep('自定义 step "(?<x>[^"]+)"', "d", "e"), desktopStep("嵌套 step", "d2", "e2"),
+  ]));
 });
 
 test("实际运行: _* 辅助模块由 step 文件 import 后注册照样算（ESM 缓存不让零注册守卫误报）", async () => {
@@ -187,10 +204,8 @@ deterministic('共享 step "(?<x>[^"]+)"', () => {}, { description: "d", example
     "a.mts": `import { SUBMIT } from "./_shared.mts";
 export const used = SUBMIT;\n`,
   });
-  const { code, out, err } = await runBin(root);
-  assert.equal(code, 0, `应以退出码 0 结束（辅助模块不自动加载、注册经 import 链完成），stderr=${err}`);
-  const patterns = JSON.parse(out).deterministic_steps.map((e: { pattern: string }) => e.pattern);
-  assert.ok(patterns.includes('共享 step "(?<x>[^"]+)"'), `经 import 链的注册该在表里：${patterns}`);
+  // 辅助模块不自动加载、注册经 import 链完成：加载清单只有 a.mts 一个文件
+  assert.deepStrictEqual(await runBin(root), loadedExit(root, 1, [desktopStep('共享 step "(?<x>[^"]+)"', "d", "e")]));
 });
 
 test("实际运行: `_*` 目录里的辅助模块不自动加载（不撞零注册守卫），step 文件相对 import 它照样可用", async () => {
@@ -203,10 +218,7 @@ test("实际运行: `_*` 目录里的辅助模块不自动加载（不撞零注�
 import { SUBMIT } from "./_pages/selectors.mts";
 deterministic('目录辅助模块 step "(?<x>[^"]+)"', () => { void SUBMIT; }, { description: "d", example: "e" });\n`,
   });
-  const { code, out, err } = await runBin(root);
-  assert.equal(code, 0, `应以退出码 0 结束（辅助模块目录整棵不自动加载），stderr=${err}`);
-  const patterns = JSON.parse(out).deterministic_steps.map((e: { pattern: string }) => e.pattern);
-  assert.ok(patterns.includes('目录辅助模块 step "(?<x>[^"]+)"'), `使用方 step 该在表里：${patterns}`);
+  assert.deepStrictEqual(await runBin(root), loadedExit(root, 1, [desktopStep('目录辅助模块 step "(?<x>[^"]+)"', "d", "e")]));
 });
 
 test("实际运行: 经符号链接放进 steps 目录的 .mts（目标在 steps 之外）注册进同一张注册表", async () => {
@@ -217,34 +229,32 @@ test("实际运行: 经符号链接放进 steps 目录的 .mts（目标在 steps
 deterministic('链接 step "(?<x>[^"]+)"', () => {}, { description: "d", example: "e" });\n`,
   });
   fs.symlinkSync(path.join(shared, "login.mts"), path.join(steps, "login.mts"));
-  const { code, out, err } = await runBin(steps);
-  assert.equal(code, 0, `应以退出码 0 结束，stderr=${err}`);
-  const patterns = JSON.parse(out).deterministic_steps.map((e: { pattern: string }) => e.pattern);
-  assert.ok(patterns.includes('链接 step "(?<x>[^"]+)"'), `经链接的使用方 step 该在表里：${patterns}`);
+  assert.deepStrictEqual(await runBin(steps), loadedExit(steps, 1, [desktopStep('链接 step "(?<x>[^"]+)"', "d", "e")]));
 });
+
+// 语法错的 steps 文件：说明的后半是 tsx 转译器的原话，点名的是文件按真实路径（/tmp 这类经符号链接的目录在这里是解析之后的路径）
+// 改成 .ts 扩展名之后的名字
+function syntaxErrorSentence(root: string): string {
+  return `steps 文件加载失败 ${path.join(root, "broken.mts")}：Transform failed with 1 error: | `
+    + `${path.join(fs.realpathSync(root), "broken.ts")}:2:0: ERROR: Unexpected end of file`;
+}
 
 test("实际运行: 语法错的 steps 文件 → 非零退出 + stderr 点名该文件（绝不静默跳过）", async () => {
   const root = tmpSteps({ "broken.mts": `import { deterministic } from "@gherkai/worker-midscene"; deterministic(\n` });
-  const { code, err } = await runBin(root);
-  assert.notEqual(code, 0, "加载失败必须非零退出");
-  assert.match(err, /broken\.mts/);
+  assert.deepStrictEqual(await runBin(root), refusedExit(syntaxErrorSentence(root)));
 });
 
 test("实际运行: --capabilities 同样先加载 steps：语法错的目录 → 非零退出 + 点名 + stdout 不吐半份能力声明", async () => {
   // 两个非 job 入口对称（ADR 0037 决策 4）：能力自述本身不需要 steps，「反正用不上、把分支挪到加载之前」是很自然的
   // 想法——但那会让坏 steps 目录在 run 的下限查询这一步静默通过、到实际运行时才失败。Nova 侧有同样的用例，这里锁住位置契约。
   const root = tmpSteps({ "broken.mts": `import { deterministic } from "@gherkai/worker-midscene"; deterministic(\n` });
-  const { code, out, err } = await runBin(root, "--capabilities");
-  assert.notEqual(code, 0, "加载失败必须非零退出");
-  assert.match(err, /broken\.mts/);
-  assert.equal(out, "", `stdout 不该有能力声明：${out}`);
+  assert.deepStrictEqual(await runBin(root), refusedExit(syntaxErrorSentence(root)));
 });
 
 test("实际运行: 一条都不注册的 steps 文件 → 非零退出 + 点名（双实例守卫的显式失败）", async () => {
   const root = tmpSteps({ "noop.mts": "export const nothing = 1;\n" });
-  const { code, err } = await runBin(root);
-  assert.notEqual(code, 0);
-  assert.match(err, /noop\.mts 一条确定性 step 都没注册/);
+  assert.deepStrictEqual(await runBin(root), refusedExit(`steps 文件 ${path.join(root, "noop.mts")} 一条确定性 step 都没注册——`
+    + `请确认它 import 的是 "@gherkai/worker-midscene" 并在顶层调用了 deterministic(...)`));
 });
 
 test("实际运行: 使用方 steps 文件用多句柄形态注册 → --capabilities 的 targets 带设备条目（ADR 0050 决策 1；0037 决策 4）", async () => {
@@ -257,14 +267,14 @@ deterministic('页面地址匹配 "(?<pattern>[^"]+)"', {
     ctx.withWebContext(async () => { if (!new RegExp(pattern).test(await ctx.driver.getUrl())) throw new DeterministicAssertion("x"); }) }],
 }, { description: "d", example: 'Then 页面地址匹配 "/x"', keywords: ["Then"] });\n`,
   });
-  const { code, out, err } = await runBin(root);
-  assert.equal(code, 0, `应以退出码 0 结束，stderr=${err}`);
-  const entry = JSON.parse(out).deterministic_steps.find((e: { pattern: string }) => e.pattern === '页面地址匹配 "(?<pattern>[^"]+)"');
-  assert.deepEqual(entry.targets, [
-    { device: "desktop", ui_kinds: ["web"] },
-    { device: "android", ui_kinds: ["web"], requires: ["web_context"] },
-    { device: "ios", ui_kinds: ["web"], requires: ["web_context"] },
-  ]);
+  assert.deepStrictEqual(await runBin(root), loadedExit(root, 1, [{
+    pattern: '页面地址匹配 "(?<pattern>[^"]+)"', description: "d", example: 'Then 页面地址匹配 "/x"', keywords: ["Then"],
+    targets: [
+      { device: "desktop", ui_kinds: ["web"] },
+      { device: "android", ui_kinds: ["web"], requires: ["web_context"] },
+      { device: "ios", ui_kinds: ["web"], requires: ["web_context"] },
+    ],
+  }]));
 });
 
 test("实际运行: 注册期校验失败的 steps 文件（两个条目覆盖同一组合）→ 非零退出 + 点名该文件（ADR 0050 决策 1；0037 决策 4）", async () => {
@@ -273,11 +283,9 @@ test("实际运行: 注册期校验失败的 steps 文件（两个条目覆盖�
 deterministic("重叠", { webdriver: [{ devices: ["android"], handler: () => {} }, { uiKinds: ["web"], devices: ["android"], handler: () => {} }] },
   { description: "d", example: "When 重叠" });\n`,
   });
-  const { code, out, err } = await runBin(root);
-  assert.notEqual(code, 0, "注册期校验失败必须非零退出");
-  assert.match(err, /overlap\.mts/);
-  assert.match(err, /覆盖同一个/);
-  assert.equal(out, "");
+  assert.deepStrictEqual(await runBin(root), refusedExit(`steps 文件加载失败 ${path.join(root, "overlap.mts")}：`
+    + 'deterministic("重叠") 的两个 webdriver 条目覆盖同一个（设备, 界面类型）组合 android/web：一个 step 在一个目标上只能有一份实现，'
+    + "不论 requires 是否相同"));
 });
 
 // 使用方 step 文件里一条注册的写法，与 worker 加载这个文件时报出的那一句。类型不对的几种（ADR 0036「边界与互链」节的注册契约一条）：
