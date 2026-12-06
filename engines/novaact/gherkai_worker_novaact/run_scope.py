@@ -246,13 +246,21 @@ def _start_parent_watchdog() -> None:
     threading.Thread(target=_watch_parent, args=(int(raw),), name="parent-watchdog", daemon=True).start()
 
 
+_MAX_EVENT_NUMBER = 2 ** 53   # core 读事件里的数字时的上限（ADR 0024「事件的读法」条第 1 项）
+
+
 def _cost_from_result(r) -> dict | None:
-    """报 Nova SDK 原生量 time_worked_s（ADR 0024：engine 只报原生量，core 不算美元）。"""
+    """报 Nova SDK 原生量 time_worked_s（ADR 0024：engine 只报原生量，core 不算美元）；取不到为 None。
+
+    SDK 给出的值不是 core 读事件时收的取值（非负的有限数，不超过 2 的 53 次方；ADR 0024「事件的读法」条第 1、6 项）时按没有取到处理：
+    无穷与非数写出来是 `Infinity`、`NaN`，这一行不是标准 JSON；负数、超出范围的数、布尔或字符串写得出，core 同样拒收这一行（ADR 0037
+    决策 7「标准 JSON」条的写的一方：不写出自己读不回的内容）。step_done 的三个出口（AI 断言逐票累加、AI 动作、失败的 act）都经这里取，
+    没有取到的那一次不计入 cost，与 SDK 没有给出这个量相同。"""
     md = getattr(r, "metadata", None)
     if md is None:
         return None
     tw = getattr(md, "time_worked_s", None)
-    if tw is None:
+    if isinstance(tw, bool) or not isinstance(tw, (int, float)) or not math.isfinite(tw) or not 0 <= tw <= _MAX_EVENT_NUMBER:
         return None
     return {"time_worked_s": tw}
 

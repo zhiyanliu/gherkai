@@ -132,8 +132,10 @@
   等它的结果，一次读不返回时照样在到点时刻结束；读法是 `RunStore.load_run_state_unless_finished`，是否已结束只看 run 级状态；读不到与读失败
   （含未结束而运行态读不出）按情形的种类记一句）
 - `handoff.py` —— `submit` 与它启动的两种后台进程（本机后台推进进程、云端隧道守护进程）之间的交接协议（ADR 0035 决策 3）：四种消息
-  （`AdvancerInput` / `AdvancerReport` / `WatchInput` / `WatchReport`，各为一行 JSON）与编解码；原始描述符的读写（`read_line` / `write_all` /
-  `wait_readable` / `close_quietly`，以及对端还在不在的判据 `peer_closed`：对一条由对端独占写端的管道的读端做一次非阻塞读）；回报之后把输出
+  （`AdvancerInput` / `AdvancerReport` / `WatchInput` / `WatchReport`，各为一行 JSON）与编解码，读不出的一行（不是 UTF-8 编码的文本、
+  按标准 JSON 读不成、不是对象或键不符、`jobs` 不是数组或其中的 job 过不了 definition 的结构校验、一行之后还有字节；其余字段的取值不核）
+  抛 `HandoffUnreadable`，它的 `said` 是给使用者那一句里陈述是哪一种的半句，cli 的四个读入口据它以一句说明与退出码 2 结束；原始描述符的读写
+  （`read_line` / `write_all` / `wait_readable` / `close_quietly`，以及对端还在不在的判据 `peer_closed`：对一条由对端独占写端的管道的读端做一次非阻塞读）；回报之后把输出
   改接日志（`open_log` / `redirect_output`）与守护进程日志的落点 `watch_log_path`；`WatchChannel` 是云端 `submit` 一侧持有守护进程两个描述符
   的句柄。只依赖标准库与 core，两端的入口在 cli
 - `textui.py` —— 人读输出的呈现件（ADR 0047）：`render_table` / `render_tree` / `TreeNode` / `status_text` / `styled` / `plain`

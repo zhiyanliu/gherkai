@@ -84,7 +84,7 @@ deterministic(
 
 | 情况 | 表现 | 怎么办 |
 |---|---|---|
-| 注册时缺 `description` / `example` | 启动即报错退出：给了空串（Midscene 上也包括第三个参数里没写）时点名文件与那条 pattern、说「注册缺 description/example」；Nova 上漏写 `description=` / `example=` 时是 Python 的 `TypeError: deterministic() missing 1 required keyword-only argument: 'description'`，只点名文件 | 补齐元数据 |
+| 注册时缺 `description` / `example` | 启动即报错退出：没有给出（省略，或写成 `None` / `null`）或给了空串时，两个引擎都点名文件与那条 pattern、说「注册缺 description/example」 | 补齐元数据 |
 | 注册时 pattern、`description` 或 `example` 不是字符串 | 启动即报错退出，点名文件与那条 pattern，说「… 的 pattern 不是字符串：模式要写成字符串形式的正则表达式，不传正则对象」或「… 的 description 不是字符串：description 与 example 都要写成字符串」（`example` 同理） | pattern 改成字符串形式的正则（Python 写 `r'…'`，TypeScript 写 `'…'`），`description` / `example` 写成字符串 |
 | `steps/` 下某个文件 import 失败（语法错、缺依赖） | `plan`、`run` 与本机后端的 `submit` 在起第一个 job 前整个 run 以退出码 2 结束，点名文件与异常，**不跳过**（云端 `submit` 不用本机的 steps 目录） | 先修那个文件，不是怀疑 feature |
 | Midscene 某个 step 文件一条都没注册 | 非 0 退出并点名 | 多半 import 到了第二份 `@gherkai/worker-midscene`，检查项目里有没有另一份 |

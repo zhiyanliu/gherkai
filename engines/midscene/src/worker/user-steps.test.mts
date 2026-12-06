@@ -334,3 +334,27 @@ for (const [registration, [line, sentence]] of Object.entries(REGISTRATIONS)) {
     });
   }
 }
+
+// 没有给出元数据的四种写法（ADR 0036「边界与互链」节的注册契约一条：「缺」指没有给出或是空串，两个引擎同一条规则）：第三个参数里省略
+// example、省略 description、两项都省略、example 给空串。四种说的是同一句缺的那一句。与 Nova 侧 test_user_steps.py 的同一组用例对照：
+// 模式里带单引号，那边 Python 的 repr 因此也写成双引号，前缀之后的这一句两边逐字相同
+const MISSING_METADATA: Record<string, string> = {
+  omitted_example: `deterministic("^打开'设置'页$", () => {}, { description: "打开设置页" });`,
+  omitted_description: `deterministic("^打开'设置'页$", () => {}, { example: "Given 打开'设置'页" });`,
+  omitted_both: `deterministic("^打开'设置'页$", () => {}, {});`,
+  empty_example: `deterministic("^打开'设置'页$", () => {}, { description: "打开设置页", example: "" });`,
+};
+const MISSING_METADATA_SAID = `deterministic("^打开'设置'页$") 注册缺 description/example：两者必填——缺了这条 step 不会出现在能力清单里，`
+  + "feature 作者发现不了它";
+
+for (const [registration, line] of Object.entries(MISSING_METADATA)) {
+  for (const [entry, [args, stdin]] of Object.entries(ENTRIES)) {
+    test(`实际运行: 注册写法 ${registration}（没有给出元数据）的 steps 文件 → ${entry} 入口以 1 结束，标准错误恰是缺元数据的那一句`, async () => {
+      const root = tmpSteps({ "bad.mjs": `import { deterministic } from "@gherkai/worker-midscene";\n${line}\n` });
+      assert.deepStrictEqual(
+        await midsceneWorkerExit(args, { stdin, env: workerEnv({ GHERKAI_STEPS_DIR: root }), cwd: os.tmpdir() }),
+        { code: 1, signal: null, stdout: "",
+          stderr: `worker fatal: Error: steps 文件加载失败 ${path.join(root, "bad.mjs")}：${MISSING_METADATA_SAID}\n` });
+    });
+  }
+}

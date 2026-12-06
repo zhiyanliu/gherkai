@@ -1975,9 +1975,17 @@ export async function load(url, context, next) {
 }
 `;
 
-/** 主线程一侧：注册上面的钩子，并在 globalThis 上放好桌面实现的替身。Start 给 sess-1、Stop 成功；Agent 的 aiBoolean 每次投「是」，
- *  每次调用往 calls 文件追加一行。 */
-function desktopStandInRegister(hookHref: string, target: string, calls: string): string {
+// 桌面实现替身里缺省的 Agent（一段 JS 表达式）：aiAct 照常返回，aiBoolean 每次投「是」，每次调用往 calls 文件追加一行（record）
+const STAND_IN_AGENT = `({
+    reportFile: undefined,
+    aiAct: async () => { record("aiAct"); },
+    aiBoolean: async () => { record("aiBoolean"); return true; },
+    destroy: async () => {},
+  })`;
+
+/** 主线程一侧：注册上面的钩子，并在 globalThis 上放好桌面实现的替身。Start 给 sess-1、Stop 成功；每次建 Agent 求一次 `agent`
+ *  （一段 JS 表达式，缺省为 STAND_IN_AGENT，里面可以用 record 往 calls 文件追加一行）。 */
+function desktopStandInRegister(hookHref: string, target: string, calls: string, agent: string = STAND_IN_AGENT): string {
   return `
 import { register } from "node:module";
 import * as fs from "node:fs";
@@ -1995,12 +2003,7 @@ globalThis.gherkaiDesktopStandIns = {
   } },
   signCdpUpgrade: async () => ({}),
   connectOverCDP: async () => ({ contexts: () => [context], newContext: async () => context, close: async () => {} }),
-  createAgent: () => ({
-    reportFile: undefined,
-    aiAct: async () => { record("aiAct"); },
-    aiBoolean: async () => { record("aiBoolean"); return true; },
-    destroy: async () => {},
-  }),
+  createAgent: () => ${agent},
 };
 `;
 }
@@ -2038,6 +2041,71 @@ for (const votes of ["null", "absent"] as const) {
         '{"type":"scope_done","scopeId":"web","sessionId":"sess-1","reportRefs":[]}',
       ].map((line) => `${line}\n`).join("");
       assert.deepStrictEqual([got, fs.readFileSync(calls, "utf-8")], [{ code: 0, signal: null, stdout, stderr: "" }, "aiBoolean\n"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+// SDK 的累计用量给出非有限数（与 Nova 侧 test_output_encoding.py 里「time_worked_s 只在是有限数时进 cost」那组用例对照，送同一份 job
+// 行）：累计快照一直是 Infinity 或 NaN 时，前后之差是 NaN、不大于 0，按没有新增用量处理，三处 step_done（AI 动作、AI 断言、失败的 act）
+// 都不带 cost，事件行是标准 JSON（ADR 0037 决策 7「标准 JSON」条的写的一方；ADR 0024「事件的读法」条第 1、6 项）。对照的一格：累计快照
+// 是有限数、每次 AI 调用加 100（失败的 act 在抛出之前加），三处 step_done 都带 cost.tokens 100
+const TOKENS_SNAPSHOTS: Record<string, [string, string]> = {
+  inf: ["Infinity", ""],
+  nan: ["NaN", ""],
+  finite: ["tokens", ',"cost":{"tokens":100}'],
+};
+for (const [name, [snapshot, cost]] of Object.entries(TOKENS_SNAPSHOTS)) {
+  test(`SDK 的累计 token 快照是 ${name}：三处 step_done ${cost === "" ? "都不带 cost" : "都带 cost.tokens 100"}；退出码 0，标准输出是整份事件、标准错误为空（真子进程，只把建会话与 Agent 换成替身）`, async () => {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-tokens-main-")));
+    try {
+      const hook = path.join(dir, "desktop-stand-in-hook.mjs");
+      fs.writeFileSync(hook, DESKTOP_STAND_IN_HOOK);
+      const calls = path.join(dir, "calls.txt");
+      fs.writeFileSync(calls, "");
+      const target = pathToFileURL(fs.realpathSync(fileURLToPath(new URL("./surface-desktop.mts", import.meta.url)))).href;
+      const reg = path.join(dir, "desktop-stand-in-register.mjs");
+      const agent = `(() => {
+    let tokens = 0;
+    return {
+      reportFile: undefined,
+      get metrics() { return { totalTokens: ${snapshot} }; },
+      aiAct: async (prompt) => { record("aiAct"); tokens += 100; if (prompt === "这一步失败") throw new Error("替身的 aiAct 失败"); },
+      aiBoolean: async () => { record("aiBoolean"); tokens += 100; return true; },
+      destroy: async () => {},
+    };
+  })()`;
+      fs.writeFileSync(reg, desktopStandInRegister(pathToFileURL(hook).href, target, calls, agent));
+      // 与 Nova 一侧那组用例同一份 job 行：两个 scenario，第一个是 AI 动作接 AI 断言（单票），第二个只有一步、它的 act 失败
+      const line = '{"schemaVersion": 2, "scope": {"id": "网页", "name": "网页"}, "engine": "novaact", "scenarios": ['
+        + '{"id": "f.feature:3", "name": "s", "steps": [{"index": 0, "keyword": "When", "text": "点一下"}, '
+        + '{"index": 1, "keyword": "Then", "text": "看到标题"}]}, '
+        + '{"id": "f.feature:7", "name": "t", "steps": [{"index": 0, "keyword": "When", "text": "这一步失败"}]}], '
+        + '"assertionVotes": 1, "timeoutS": null, "target": {"device": "desktop", "uiKind": "web"}, "deviceRequest": null}\n';
+      const got = await midsceneWorkerExit([], {
+        nodeArgs: ["--import", pathToFileURL(reg).href], stdin: line,
+        env: workerEnv({ HOME: dir, TMPDIR: dir, AWS_REGION: "us-east-1", AWS_ENDPOINT_URL: "http://127.0.0.1:9",
+                         RUN_ID: "20260629T141207Z-a3f9c1", GHERKAI_NO_ARTIFACTS: "1" }),
+      });
+      const stdout = [
+        '{"type":"session_opened","scopeId":"网页","sessionId":"sess-1","name":"sess-1","origin":"created"}',
+        '{"type":"scope_started","scopeId":"网页","sessionId":"sess-1"}',
+        '{"type":"scenario_started","scenarioId":"f.feature:3"}',
+        '{"type":"step_started","scenarioId":"f.feature:3","stepIndex":0}',
+        `{"type":"step_done","scenarioId":"f.feature:3","stepIndex":0,"status":"passed"${cost}}`,
+        '{"type":"step_started","scenarioId":"f.feature:3","stepIndex":1}',
+        `{"type":"step_done","scenarioId":"f.feature:3","stepIndex":1,"status":"passed","votes":{"yes":1,"total":1}${cost}}`,
+        '{"type":"scenario_done","scenarioId":"f.feature:3","status":"passed"}',
+        '{"type":"scenario_started","scenarioId":"f.feature:7"}',
+        '{"type":"step_started","scenarioId":"f.feature:7","stepIndex":0}',
+        `{"type":"step_done","scenarioId":"f.feature:7","stepIndex":0,"status":"error","errorType":"engine_error","message":"Error: 替身的 aiAct 失败"${cost}}`,
+        '{"type":"scenario_done","scenarioId":"f.feature:7","status":"error"}',
+        '{"type":"session_closed","scopeId":"网页","sessionId":"sess-1","name":"sess-1","release":"confirmed"}',
+        '{"type":"scope_done","scopeId":"网页","sessionId":"sess-1","reportRefs":[]}',
+      ].map((l) => `${l}\n`).join("");
+      assert.deepStrictEqual([got, fs.readFileSync(calls, "utf-8")],
+        [{ code: 0, signal: null, stdout, stderr: "" }, "aiAct\naiBoolean\naiAct\n"]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

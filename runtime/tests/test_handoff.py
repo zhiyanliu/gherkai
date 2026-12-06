@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from gherkai_core.errors import DefinitionContractError
 from gherkai_core.model import AppRef, DeviceFarmRequest, Job, Scenario, Step, StepArgument, Target
 from gherkai_core.wire import IntegerTooLong, NonStandardJsonConstant, UnwritableJson
 from gherkai_runtime import handoff
@@ -155,22 +156,39 @@ def _without_app_location(line: bytes) -> bytes:
     return json.dumps(d).encode()
 
 
-@pytest.mark.parametrize("make_line, decode", [
-    (lambda: b"not json\n", handoff.decode_watch_input),
-    (lambda: b"[1, 2]\n", handoff.decode_watch_input),
-    (lambda: b'{"run_id": "\x80"}\n', handoff.decode_advancer_report),
+@pytest.mark.parametrize("make_line, decode, message, said, cause", [
+    (lambda: b"not json\n", handoff.decode_watch_input, "交接消息 WatchInput 不是合法的 JSON", "不是合法的 JSON",
+     json.JSONDecodeError),
+    (lambda: b"[" * 100000 + b"]" * 100000 + b"\n", handoff.decode_watch_report, "交接消息 WatchReport 不是合法的 JSON",
+     "不是合法的 JSON", ValueError),
+    (lambda: b"[1, 2]\n", handoff.decode_watch_input, "交接消息 WatchInput 须为 JSON 对象，现为 list", "不完整或形态不对", None),
+    (lambda: b'{"run_id": "\x80"}\n', handoff.decode_advancer_report, "交接消息 AdvancerReport 不是 UTF-8 编码的文本",
+     "不是 UTF-8 编码的文本", UnicodeDecodeError),
     # 按 UTF-8 严格解码：开头的 BOM 留在文本里，读不成
-    (lambda: b"\xef\xbb\xbf" + handoff.encode_watch_input(_watch_input()), handoff.decode_watch_input),
+    (lambda: b"\xef\xbb\xbf" + handoff.encode_watch_input(_watch_input()), handoff.decode_watch_input,
+     "交接消息 WatchInput 不是合法的 JSON", "不是合法的 JSON", json.JSONDecodeError),
     (lambda: json.dumps({k: v for k, v in json.loads(handoff.encode_watch_input(_watch_input())).items()
-                         if k != "runs_table"}).encode(), handoff.decode_watch_input),
+                         if k != "runs_table"}).encode(), handoff.decode_watch_input,
+     "交接消息 WatchInput 的键不符：缺 ['runs_table']，多 []", "不完整或形态不对", None),
     (lambda: json.dumps({**json.loads(handoff.encode_watch_input(_watch_input())), "ttl": 60}).encode(),
-     handoff.decode_watch_input),
-    (lambda: handoff.encode_watch_report(handoff.WatchReport("https://x", "https://x/w")), handoff.decode_advancer_report),
-    (lambda: _without_app_location(handoff.encode_advancer_input(_advancer_input())), handoff.decode_advancer_input),
-], ids=["not-json", "not-object", "not-utf8", "byte-order-mark", "missing-key", "extra-key", "other-message", "plan-form-job"])
-def test_decoders_reject_malformed_lines_with_value_error(make_line, decode):
-    with pytest.raises(ValueError):
+     handoff.decode_watch_input, "交接消息 WatchInput 的键不符：缺 []，多 ['ttl']", "不完整或形态不对", None),
+    (lambda: handoff.encode_watch_report(handoff.WatchReport("https://x", "https://x/w")), handoff.decode_advancer_report,
+     "交接消息 AdvancerReport 的键不符：缺 ['run_id']，多 ['warmup_url']", "不完整或形态不对", None),
+    (lambda: json.dumps({**json.loads(handoff.encode_advancer_input(_advancer_input())), "jobs": {}}).encode(),
+     handoff.decode_advancer_input, "交接消息 AdvancerInput 的 jobs 须为数组，现为 dict", "不完整或形态不对", None),
+    (lambda: _without_app_location(handoff.encode_advancer_input(_advancer_input())), handoff.decode_advancer_input,
+     "交接消息 AdvancerInput 的 job 形态不对：job 'ia' 的应用条目缺 bucket（definition 里的应用条目须五项齐全且为非空文本：别名、"
+     "包名或 bundle id、安装包的 bucket、key、sha256）", "不完整或形态不对", DefinitionContractError),
+], ids=["not-json", "nested-too-deep", "not-object", "not-utf8", "byte-order-mark", "missing-key", "extra-key", "other-message",
+        "jobs-not-array", "plan-form-job"])
+def test_decoders_reject_malformed_lines_saying_which_kind(make_line, decode, message, said, cause):
+    """读不出的一行（不是 UTF-8 编码的文本、按标准 JSON 读不成、不是对象、键不符、jobs 不是数组、job 过不了 definition 的结构校验）
+    一律抛 `HandoffUnreadable`：`said` 是读入口拼进给使用者那一句的半句（是哪一种），`str()` 另带消息名，形态不对时还带键名与取值、只供
+    诊断；嵌套超出解析器能读的层数归不是合法的 JSON（ADR 0037 决策 7「标准 JSON」条）。原错误留在异常链上。"""
+    with pytest.raises(Exception) as e:
         decode(make_line())
+    assert (type(e.value), str(e.value), e.value.said, type(e.value.__cause__) if cause else e.value.__cause__) == (
+        handoff.HandoffUnreadable, message, said, cause)
 
 
 # 四种交接消息：消息名 →（合约定的一行，换掉一个数值字段时找的那一段，换掉一个字符串字段时找的那一段）。WatchInput 没有数值字段，换的是
@@ -203,8 +221,8 @@ _NON_STANDARD_VALUES = {
 @pytest.mark.parametrize("case", list(_NON_STANDARD_VALUES))
 def test_decoders_read_lines_as_standard_json(message, case, capsys):
     """四种交接消息都按 UTF-8 严格解码、按标准 JSON 读（ADR 0037 决策 7「读的一方」的「标准 JSON」条）：一个已知字段的取值换成不是 UTF-8
-    的字节、文法不对的写法、NaN 一类字面量、读成无穷的数字、不成对的代理项或超出可读范围的整数时，解码函数以 ValueError 拒绝，异常的说明
-    恰是点名这种消息与这一种的一句，不带解码器或解析器的原话（原错误留在异常链上）；文法合法而读不成的后三种照实说是哪一种，不说成不是
+    的字节、文法不对的写法、NaN 一类字面量、读成无穷的数字、不成对的代理项或超出可读范围的整数时，解码函数抛 `HandoffUnreadable`，异常
+    的说明恰是点名这种消息与这一种的一句，`said` 恰是读入口拼进给使用者那一句的半句，都不带解码器或解析器的原话（原错误留在异常链上）；文法合法而读不成的后三种照实说是哪一种，不说成不是
     合法的 JSON。解码函数自己不向标准输出与标准错误写任何东西。"""
     encode, decode, number_field, string_field = _HANDOFF_LINES[message]
     kind, written, said, cause = _NON_STANDARD_VALUES[case]
@@ -212,10 +230,10 @@ def test_decoders_read_lines_as_standard_json(message, case, capsys):
     line = encode()
     assert line.count(field.encode()) == 1
     tampered = line.replace(field.encode(), field.split(":", 1)[0].encode() + b":" + written)
-    with pytest.raises(ValueError) as e:
+    with pytest.raises(Exception) as e:
         decode(tampered)
-    assert str(e.value) == f"交接消息 {message} {said}"
-    assert type(e.value.__cause__) is cause
+    assert (type(e.value), str(e.value), e.value.said, type(e.value.__cause__)) == (
+        handoff.HandoffUnreadable, f"交接消息 {message} {said}", said, cause)
     assert capsys.readouterr() == ("", "")
 
 
@@ -250,9 +268,12 @@ def test_read_line_returns_empty_bytes_on_immediate_eof(pipe):
 
 
 def test_read_line_rejects_bytes_after_the_newline(pipe):
+    """一行之后还有字节：与读不出的一行同一种异常、说形态不对，读入口同样以一句说明结束。"""
     os.write(pipe["w"], b"first\nsecond")   # 一次写入，读端一次读到两段
-    with pytest.raises(ValueError):
+    with pytest.raises(Exception) as e:
         handoff.read_line(pipe["r"])
+    assert (type(e.value), str(e.value), e.value.said) == (
+        handoff.HandoffUnreadable, "交接消息之后还有 6 个字节：一方读到一行之前另一方不应再写", "不完整或形态不对")
 
 
 def test_read_line_leaves_a_later_line_for_the_next_read(pipe):

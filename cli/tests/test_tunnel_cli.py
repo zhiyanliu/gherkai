@@ -1510,6 +1510,173 @@ def test_background_entry_exits_2_silently_when_submit_left_before_handing_the_i
     assert (proc.returncode, proc.stdout, proc.stderr, reported) == (2, b"", b"", b"")
 
 
+# 交接的一行读不出的几种（ADR 0037 决策 7「标准 JSON」条：读不成的归这个读入口已有的「读不出」一类，说明照实写是哪一种；文法合法而读不成
+# 的三种各说各的，解码所核的形态不对与一行之后还有字节说同一句）：id →（那一行的字节，说明里陈述是哪一种的半句）
+_UNREADABLE_HANDOFF_LINES = {
+    "not-utf-8": (b'{"x": "\xff\xfe"}\n', "不是 UTF-8 编码的文本"),
+    "not-json": (b'{"local_origin": \n', "不是合法的 JSON"),
+    "lone-surrogate": (b'{"x": "\\ud800"}\n', "里有不成对的代理项"),
+    "overflowing-number": (b'{"x": 1e400}\n', "里有超出双精度浮点数范围的数字"),
+    "long-integer": (b'{"x": ' + b"1" * 4301 + b'}\n', "里有位数超出可读范围的整数"),
+    "wrong-keys": (b'{"a": 1}\n', "不完整或形态不对"),
+    "bytes-after-the-line": (b'{}\nx', "不完整或形态不对"),
+}
+# 后台进程读不出 submit 交来的输入时经回报管道交回的整行：退出码 2 与 submit 原样输出的那一句
+_UNREADABLE_INPUT_REPORTS = {
+    "_reconcile": ('{{"run_id":null,"public_url":null,"exit_code":2,"message":"后台推进进程读不出提交命令交给它的输入：输入{said}。'
+                   '没有提交；请重新提交，仍然如此时请重新安装 gherkai 之后再提交。"}}\n'),
+    "_tunnel_watch": ('{{"public_url":null,"warmup_url":null,"exit_code":2,"message":"持有隧道的本机后台进程读不出提交命令交给它的输入：'
+                      '输入{said}。没有提交；请重新提交，仍然如此时请重新安装 gherkai 之后再提交。"}}\n'),
+}
+
+
+def _read_to_eof(fd: int) -> bytes:
+    """读一个描述符直到文件结束，返回读到的全部字节。"""
+    chunks = []
+    while chunk := os.read(fd, 65536):
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+@pytest.mark.parametrize("line", list(_UNREADABLE_HANDOFF_LINES))
+@pytest.mark.parametrize("entry", ["_reconcile", "_tunnel_watch"])
+def test_background_entry_reports_why_when_the_input_from_submit_cannot_be_read(entry, line):
+    """后台进程读到 submit 交来的一行而读不出（`_UNREADABLE_HANDOFF_LINES` 的各种）：不以回溯结束，以退出码 2 结束（与这个入口
+    别的起不来的情形相同），标准输出与标准错误都为空（回报之前不往标准错误写字），经回报管道交回退出码 2 与一句说明：哪一方读不出、是哪
+    一种、没有提交、怎么办，不带解码器或解析器的原话。真的以 `-P` 启动子进程。"""
+    data, said = _UNREADABLE_HANDOFF_LINES[line]
+    report_r, report_w = os.pipe()
+    try:
+        proc = subprocess.run([sys.executable, "-P", "-m", "gherkai_cli", entry, "--report-fd", str(report_w)],
+                              input=data, capture_output=True, pass_fds=(report_w,), timeout=120)
+    finally:
+        os.close(report_w)
+    try:
+        reported = _read_to_eof(report_r)
+    finally:
+        os.close(report_r)
+    assert (proc.returncode, proc.stdout, proc.stderr, reported) == (
+        2, b"", b"", _UNREADABLE_INPUT_REPORTS[entry].format(said=said).encode("utf-8"))
+
+
+# 替身的后台进程：真实子进程，读完 submit 经标准输入交来的那一行，把 argv[2]（十六进制）这些字节写进回报管道（argv[1] 是它的描述符号）。
+# 之后与真实的守护进程一样，一直读标准输入到文件结束（submit 关闭写端）才关闭会话、退出：这里读到文件结束之后过 0.5 秒在 argv[3] 写下
+# 一个空文件、退出。argv[4] 为 linger 时不读标准输入，睡 30 秒才退出，模仿关闭会话迟迟不返回的守护进程
+_HAND_BACK = r'''
+import os, sys, time
+fd, data, marker, mode = int(sys.argv[1]), bytes.fromhex(sys.argv[2]), sys.argv[3], sys.argv[4]
+line = b""
+while not line.endswith(b"\n"):
+    chunk = os.read(0, 65536)
+    if not chunk:
+        break
+    line += chunk
+os.write(fd, data)
+if mode == "linger":
+    time.sleep(30)
+else:
+    while os.read(0, 65536):
+        pass
+    time.sleep(0.5)
+open(marker, "wb").close()
+'''
+
+
+def _hand_back(monkeypatch, data: bytes, marker: Path, *, linger: bool = False) -> tuple[list, list]:
+    """把 submit 启动后台进程的 `subprocess.Popen` 换成启动替身的后台进程（`_HAND_BACK`，经回报管道交回 `data`，退出之前写下 `marker`）：
+    标准输入、两个输出流、交给子进程的描述符与新会话照 submit 交来的原样传下。返回 (按先后记下的 (argv, kwargs)，启动的替身进程)。"""
+    calls: list = []
+    procs: list = []
+    real = subprocess.Popen
+
+    def popen(argv, **kwargs):
+        calls.append((list(argv), dict(kwargs)))
+        fd = argv[argv.index("--report-fd") + 1]
+        proc = real([sys.executable, "-c", _HAND_BACK, fd, data.hex(), str(marker), "linger" if linger else "exit"], **kwargs)
+        procs.append(proc)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    return calls, procs
+
+
+def _reap(procs: list) -> None:
+    """结束并回收替身进程：用例断言完之后调用，不让它在临时目录删掉之后还写文件。"""
+    for proc in procs:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=30)
+
+
+def _background_call(entry: str, calls: list) -> list:
+    """submit 启动 `entry` 那一种后台进程的那一次 Popen 应有的 (argv, kwargs)：回报管道写端的号与标准输入读端的号取自这次调用本身。"""
+    [(argv, kwargs)] = calls
+    return [([sys.executable, "-P", "-m", "gherkai_cli", entry, "--report-fd", argv[6]],
+             {"stdin": kwargs["stdin"], "stdout": 2, "stderr": 2, "pass_fds": (int(argv[6]),), "start_new_session": True})]
+
+
+@pytest.mark.parametrize("line", list(_UNREADABLE_HANDOFF_LINES))
+def test_local_submit_says_the_result_cannot_be_read_when_the_advancer_hands_back_an_unreadable_line(line, tmp_path, monkeypatch,
+                                                                                                    capsys):
+    """本机 submit 读到后台推进进程交回的一行而读不出（`_UNREADABLE_HANDOFF_LINES` 的各种）：不以回溯结束，以退出码 2 结束（与它在
+    回报之前退出时相同），标准输出为空；标准错误在 plan 的进度行之后是一句：读不出提交结果、是哪一种，这次提交可能已经建立了 run 并在
+    执行，请先用 list-runs 确认再决定是否重新提交。后台推进进程是替身（真实子进程），submit 启动它的那一次 Popen 整份记下。"""
+    data, said = _UNREADABLE_HANDOFF_LINES[line]
+    calls, procs = _hand_back(monkeypatch, data, tmp_path / "exited")
+    reports = tmp_path / "reports"
+    try:
+        assert cli_exit(capsys, _local_submit_argv(tmp_path)) == Exit(
+            2, "", "plan: 1 job(s)  (default_engine=novaact)\n"
+                   f"提交命令读不出后台推进进程交回的提交结果：提交结果{said}。这次提交可能已经建立了 run 并在执行，请先用 "
+                   f"gherkai list-runs --backend local --report-dir {reports} 确认，再决定是否重新提交；重新提交仍然如此时，请重新安装 gherkai。\n")
+        assert calls == _background_call("_reconcile", calls)
+    finally:
+        _reap(procs)
+
+
+@pytest.mark.parametrize("line", list(_UNREADABLE_HANDOFF_LINES))
+def test_cloud_submit_says_nothing_was_submitted_when_the_daemon_hands_back_an_unreadable_line(line, tmp_path, monkeypatch, capsys,
+                                                                                              tunnel_service):
+    """云端 submit（带 --expose-local）读到隧道守护进程交回的一行而读不出（`_UNREADABLE_HANDOFF_LINES` 的各种）：不以回溯结束，
+    以退出码 2 结束（与守护进程在回报之前退出、起隧道失败时相同），标准输出为空；标准错误在 plan 的两行进度之后是一句：读不出结果、是哪
+    一种、没有提交、怎么办。守护进程是替身（真实子进程），submit 启动它的那一次 Popen 整份记下；没有建任何表或桶的句柄。
+
+    守护进程这时可能已经起了隧道：submit 先关闭它的标准输入、等它关闭会话退出，再给出那一句。替身读到标准输入的文件结束之后 0.5 秒才写下
+    标记文件、退出，所以 submit 返回时标记文件已在，说明它先关了标准输入（不关则替身一直等、submit 等到时限才关，返回时标记文件还没有
+    写下），并且等到了替身退出。"""
+    data, said = _UNREADABLE_HANDOFF_LINES[line]
+    record: list = []
+    _patch_cloud_handles(monkeypatch, record)
+    marker = tmp_path / "exited"
+    calls, procs = _hand_back(monkeypatch, data, marker)
+    try:
+        assert cli_exit(capsys, _cloud_submit_argv(tmp_path, "--expose-local", ORIGIN)) == Exit(
+            2, "", _SUBMIT_PLAN_LINES + f"提交命令读不出持有隧道的本机后台进程交回的结果：结果{said}。没有提交；请重新提交，仍然如此时请"
+                                        "重新安装 gherkai 之后再提交。\n")
+        assert (calls, record, marker.exists()) == (_background_call("_tunnel_watch", calls), [], True)
+    finally:
+        _reap(procs)
+
+
+def test_cloud_submit_stops_waiting_for_a_daemon_that_does_not_exit_after_an_unreadable_line(tmp_path, monkeypatch, capsys,
+                                                                                            tunnel_service):
+    """同上，守护进程交回读不出的一行之后迟迟不退出（替身不读标准输入、睡 30 秒）：submit 等关闭会话的时限加 1 秒之后不再等，照样以
+    退出码 2 结束、给出同一句；返回时替身还在。关闭会话的时限在这里换成 0.5 秒，等待因此是 1.5 秒。"""
+    data, said = _UNREADABLE_HANDOFF_LINES["not-json"]
+    record: list = []
+    _patch_cloud_handles(monkeypatch, record)
+    monkeypatch.setattr(gtunnel, "CLOSE_TIMEOUT_S", 0.5)
+    calls, procs = _hand_back(monkeypatch, data, tmp_path / "exited", linger=True)
+    try:
+        started = time.monotonic()
+        got = cli_exit(capsys, _cloud_submit_argv(tmp_path, "--expose-local", ORIGIN))
+        waited = time.monotonic() - started
+        assert got == Exit(2, "", _SUBMIT_PLAN_LINES + f"提交命令读不出持有隧道的本机后台进程交回的结果：结果{said}。没有提交；请重新"
+                                                       "提交，仍然如此时请重新安装 gherkai 之后再提交。\n")
+        assert (calls, record, procs[0].poll(), waited >= 1.5) == (_background_call("_tunnel_watch", calls), [], None, True)
+    finally:
+        _reap(procs)
+
 @pytest.mark.parametrize("inherited", ["ignored", "blocked"])
 @pytest.mark.parametrize("signum", [signal.SIGHUP, signal.SIGTERM, signal.SIGINT], ids=["SIGHUP", "SIGTERM", "SIGINT"])
 @pytest.mark.parametrize("entry", ["_reconcile", "_tunnel_watch"])

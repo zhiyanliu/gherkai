@@ -66,7 +66,7 @@ from gherkai_cli import device_selection as _devsel
 from gherkai_cli import deploy as _deploy
 from gherkai_cli import render
 from gherkai_cli import skill_install as _skill_install
-from gherkai_cli.console import escape_unencodable_output
+from gherkai_cli.console import escape_unencodable_output, write_json_output_as_ascii_unless_utf8
 from gherkai_cli.console import progress as _progress
 from gherkai_cli.settings import (
     BUILTIN_DEFAULTS,
@@ -2215,8 +2215,9 @@ def _submit_local(args, prepped: Prepared, jobs, *, identity: "tuple[str | None,
 
     交出的是补全之后、隧道映射之前的 jobs，连同解析后的 region / profile、steps 目录、并发上限与每 job 尾段：后台推进进程不读配置
     文件（ADR 0053 决策 1），凡来自配置的值都按解析之后的值交出。标准输入的写端一直开到收到回报：后台推进进程在建 run 之前查这一端，
-    读到文件结束即不建 run。从启动到开始写出 run 标识之间被 Ctrl-C 打断时以 130 结束并说明（后台推进进程在另一个会话里，收不到
-    终端的信号），标准输出不输出；关闭标准输入在说明之前。中断落在收到「建成」的回报之后时，说明 run 已经提交、给出查进度的命令，
+    读到文件结束即不建 run。回报读不出（`handoff.HandoffUnreadable`）时以退出码 2 结束，说明是哪一种、run 可能已经建立，请先确认再决定
+    是否重新提交（ADR 0037 决策 7「标准 JSON」条）。从启动到开始写出 run 标识之间被 Ctrl-C 打断时以 130 结束并说明（后台推进进程在另一个
+    会话里，收不到终端的信号），标准输出不输出；关闭标准输入在说明之前。中断落在收到「建成」的回报之后时，说明 run 已经提交、给出查进度的命令，
     与云端 submit 建 run 之后被中断的说法同型。开始写出 run 标识之后到达的 Ctrl-C 不改变结果（`_ignore_interrupts_from_here`）。
     """
     region, profile = identity
@@ -2234,9 +2235,17 @@ def _submit_local(args, prepped: Prepared, jobs, *, identity: "tuple[str | None,
             _progress(f"无法启动后台推进进程：{e}。没有提交。")
             return 2
         handoff.write_all(stdin_w, payload)  # 后台推进进程已不在时写不进，下面随即读到文件结束
-        line = handoff.read_line(report_r)
+        try:
+            line = handoff.read_line(report_r)
+            report = handoff.decode_advancer_report(line) if line else None
+        except handoff.HandoffUnreadable as e:
+            # 回报读不出：它交回的可能是「建成」，这时 run 已经建立并在执行（之后不再查提交命令在不在），所以先确认再决定是否重新提交
+            _close_owned(owned)
+            _progress(f"提交命令读不出{_ADVANCER_PROCESS}交回的提交结果：提交结果{e.said}。这次提交可能已经建立了 run 并在执行，"
+                      f"请先用 {list_cmd} 确认，再决定是否重新提交；重新提交仍然如此时，请重新安装 gherkai。")
+            return 2
         _close_owned(owned)
-        if not line:
+        if report is None:
             # 被信号结束的后台推进进程不留输出，所以「原因在上面」只在它有输出时成立
             # 这时 run 可能已经建成而没有推进器、提交命令不知道它的标识：给不带 run 标识的 settle-runs 整条命令，它同时清理建 run 中途
             # 留下的暂存目录（ADR 0054 决策八「管它的进程退出而 run 未结束的出口」）
@@ -2244,7 +2253,6 @@ def _submit_local(args, prepped: Prepared, jobs, *, identity: "tuple[str | None,
                       f"建立了这个 run：可以用 {compose.settle_runs_command(report_dir=prepped.report_root)} 把执行它的进程已不在的 run "
                       "记为已结束，同时清理建立 run 时中断留下的暂存目录。处理好原因之后请重新提交。")
             return 2
-        report = handoff.decode_advancer_report(line)
         if report.exit_code != 0:
             _progress(report.message)  # 后台推进进程给出的整句（起隧道失败、建 run 失败），原样输出
             return report.exit_code
@@ -2637,8 +2645,9 @@ def _start_tunnel_watch(args, target, times: "deadline.RunTimes") -> "handoff.Wa
 
     建成即返回持有两个描述符（守护进程标准输入的写端、回报管道的读端）的 `handoff.WatchChannel`，由调用方 `release`；守护进程保持
     回报管道的写端打开，调用方在建 run 之前据此查它还在不在。没有建成返回退出码：起不来守护进程、它在回报之前退出、回报里是起隧道
-    失败都是 2，等待期间被 Ctrl-C 打断是 130。没有建成的出口都先关闭两个描述符再说明：守护进程还在起隧道或已经建成时，读到标准
-    输入关闭即关闭会话、退出。"""
+    失败、回报读不出（`handoff.HandoffUnreadable`，说明是哪一种，ADR 0037 决策 7「标准 JSON」条）都是 2，等待期间被 Ctrl-C 打断是
+    130。没有建成的出口都先关闭两个描述符再说明：守护进程还在起隧道或已经建成时，读到标准输入关闭即关闭会话、退出；回报读不出时它可能
+    已经起了隧道，先关标准输入、等它退出（有时限）再关回报管道并说明。"""
     from gherkai_core.serialize import instant_to_iso
 
     payload = handoff.encode_watch_input(handoff.WatchInput(
@@ -2654,12 +2663,25 @@ def _start_tunnel_watch(args, target, times: "deadline.RunTimes") -> "handoff.Wa
             _progress(f"无法启动持有隧道的本机后台进程：{e}。没有提交。")
             return 2
         handoff.write_all(stdin_w, payload)  # 守护进程已不在时写不进，下面随即读到文件结束
-        line = handoff.read_line(report_r)
-        if not line:
+        try:
+            line = handoff.read_line(report_r)
+            report = handoff.decode_watch_report(line) if line else None
+        except handoff.HandoffUnreadable as e:
+            # 回报读不出：守护进程可能已经起了隧道。与建 run 失败的出口相同，先关闭它的标准输入、等它关闭会话退出（有时限）再说明
+            # （`_release_after_the_daemon_exits` 的理由：说明请使用者重新提交，立刻重试时上一条会话还在线会占用同一个地址）
+            from gherkai_runtime import tunnel as _tunnel
+
+            owned.remove(stdin_w)
+            handoff.close_quietly(stdin_w)
+            handoff.wait_readable(report_r, _tunnel.CLOSE_TIMEOUT_S + 1)
+            _close_owned(owned)
+            _progress(f"提交命令读不出{_TUNNEL_DAEMON}交回的结果：结果{e.said}。没有提交；请重新提交，仍然如此时请重新安装 "
+                      "gherkai 之后再提交。")
+            return 2
+        if report is None:
             _close_owned(owned)
             _progress(_DAEMON_GONE_BEFORE_SUBMIT)
             return 2
-        report = handoff.decode_watch_report(line)
         if report.exit_code != 0:
             _close_owned(owned)
             _progress(report.message)  # 守护进程给出的整句（起隧道失败），原样输出
@@ -4406,7 +4428,7 @@ def _cmd_reconcile(args) -> int:
     """本机后台推进进程的入口（本机 submit 以新会话启动它，非使用方直接调，ADR 0035 决策 3「本机 `submit`」）。
 
     进门先把 SIGTERM、SIGHUP 与 SIGINT 设成缺省处置（`_restore_default_termination_signals`）。回报描述符随即设为不可继承（之后起的
-    worker 拿不到它）；从标准输入读一行输入，读到文件结束（submit 在交完输入之前已不在）即以退出码 2 结束、不输出、不建 run；否则交给
+    worker 拿不到它）；从标准输入读一行输入（`_read_advancer_input`），读到文件结束或读不出即以退出码 2 结束、不建 run；否则交给
     `_advance_submitted`，返回它的退出码。两个描述符随进程退出关闭。
 
     **无 `--steps-dir` 等选项**：使用方 step 目录、并发上限、region / profile 都由 submit 按解析之后的值经标准输入交来，随运行定义
@@ -4414,10 +4436,46 @@ def _cmd_reconcile(args) -> int:
     """
     _restore_default_termination_signals()
     os.set_inheritable(args.report_fd, False)
-    line = handoff.read_line(0)
-    if not line:
+    inp = _read_advancer_input(0, report_fd=args.report_fd)
+    if inp is None:
         return 2
-    return _advance_submitted(handoff.decode_advancer_input(line), report_fd=args.report_fd, input_fd=0)
+    return _advance_submitted(inp, report_fd=args.report_fd, input_fd=0)
+
+
+# 两种后台进程在给使用者的说明里的称呼（submit 原样输出它们交回的那一句）
+_ADVANCER_PROCESS = "后台推进进程"
+_TUNNEL_DAEMON = "持有隧道的本机后台进程"
+
+
+def _handed_input_unreadable(peer: str, error: "handoff.HandoffUnreadable") -> str:
+    """后台进程读不出 submit 交来的输入时经回报交回、由 submit 原样输出的那一句：哪一方读不出、是哪一种（`error.said`，ADR 0037 决策 7
+    「标准 JSON」条），没有提交、怎么办。两端出自同一个安装，交来的输入本应读得出：先请重新提交，仍然如此再请重新安装。"""
+    return (f"{peer}读不出提交命令交给它的输入：输入{error.said}。没有提交；请重新提交，仍然如此时请重新安装 gherkai 之后再提交。")
+
+
+def _read_advancer_input(fd: int, *, report_fd: int) -> "handoff.AdvancerInput | None":
+    """本机后台推进进程读 submit 交来的那一行输入（ADR 0035 决策 3「本机 `submit`」）。读到文件结束（submit 在交完输入之前已不在）返回
+    None，不输出、不回报；读不出（`handoff.HandoffUnreadable`）时经回报管道交回退出码 2 与 `_handed_input_unreadable` 那一句、返回
+    None，submit 原样输出它。说明经回报交给 submit、不写到标准错误：回报之前后台进程不往标准错误写字（同一决策「输出」）。"""
+    try:
+        line = handoff.read_line(fd)
+        return handoff.decode_advancer_input(line) if line else None
+    except handoff.HandoffUnreadable as e:
+        handoff.write_all(report_fd, handoff.encode_advancer_report(handoff.AdvancerReport(
+            run_id=None, public_url=None, exit_code=2, message=_handed_input_unreadable(_ADVANCER_PROCESS, e))))
+        return None
+
+
+def _read_watch_input(fd: int, *, report_fd: int) -> "handoff.WatchInput | None":
+    """隧道守护进程读 submit 交来的那一行输入（ADR 0035 决策 3「云端 `submit`」），出口与 `_read_advancer_input` 相同：读到文件结束返回
+    None、不输出不回报；读不出时经回报管道交回退出码 2 与 `_handed_input_unreadable` 那一句、返回 None，没有起隧道。"""
+    try:
+        line = handoff.read_line(fd)
+        return handoff.decode_watch_input(line) if line else None
+    except handoff.HandoffUnreadable as e:
+        handoff.write_all(report_fd, handoff.encode_watch_report(handoff.WatchReport(
+            public_url=None, warmup_url=None, exit_code=2, message=_handed_input_unreadable(_TUNNEL_DAEMON, e))))
+        return None
 
 
 def _advance_submitted(inp: "handoff.AdvancerInput", *, report_fd: int, input_fd: int,
@@ -4554,19 +4612,18 @@ def _cmd_tunnel_watch(args) -> int:
     """云端 submit 的隧道守护进程入口（submit 以新会话启动它，非使用方直接调，ADR 0035 决策 3「云端 `submit`」）。
 
     进门先把 SIGTERM、SIGHUP 与 SIGINT 设成缺省处置（`_restore_default_termination_signals`），不装信号处理器：收到这三个信号时进程
-    结束，隧道随之消失（ADR 0035 决策 3「寿命」）。回报描述符随即设为不可继承；从标准输入读一行输入，读到文件结束（submit 在交完输入之前
-    已不在）即以退出码 2 结束、不输出；否则交给守护进程的主体 `tunnel_host.hold_tunnel_for_cloud_run`，返回它的退出码。主体收到
+    结束，隧道随之消失（ADR 0035 决策 3「寿命」）。回报描述符随即设为不可继承；从标准输入读一行输入（`_read_watch_input`），读到文件
+    结束或读不出即以退出码 2 结束、不起隧道；否则交给守护进程的主体 `tunnel_host.hold_tunnel_for_cloud_run`，返回它的退出码。主体收到
     run 的标识之后把输出改接守护进程的日志，各句经 `note` 以 `tunnel-watch:` 开头写进去（标准输出这时已是日志）。
     """
     _restore_default_termination_signals()
     from gherkai_runtime import tunnel_host
 
     os.set_inheritable(args.report_fd, False)
-    line = handoff.read_line(0)
-    if not line:
+    inp = _read_watch_input(0, report_fd=args.report_fd)
+    if inp is None:
         return 2
-    return tunnel_host.hold_tunnel_for_cloud_run(
-        handoff.decode_watch_input(line), report_fd=args.report_fd, input_fd=0, note=_tunnel_watch_note)
+    return tunnel_host.hold_tunnel_for_cloud_run(inp, report_fd=args.report_fd, input_fd=0, note=_tunnel_watch_note)
 
 
 def _tunnel_watch_note(text: str) -> None:
@@ -5184,6 +5241,10 @@ def main(argv: list[str] | None = None) -> int:
         _progress(provider_err)
         return 2
     args, unknown = parser.parse_known_args(argv)
+    # 带 --json 的命令：标准输出的编码不是 UTF-8 时只写 ASCII（ADR 0041 决策三「写不出的字符」条）。判断取参数解析得到的值（部署命令
+    # 的 list-workers 不给 --json 时没有这一项），不另行扫描命令行；在这条命令的任何输出之前
+    if getattr(args, "json", False):
+        write_json_output_as_ascii_unless_utf8()
     # run 在命令行上给出 cloud：先说明 run 只在本机执行、云端后端经 submit 提交（ADR 0016 决策 A「云端后端只支持 submit」），排在
     # 「不认识的参数」与「缺少 features」之前：照 submit 的写法在 run 上带着云端参数、或还没有给 feature 时，看到的也是这一句。
     # 后端取参数解析得到的值，这里不另行扫描命令行。

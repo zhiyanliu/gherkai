@@ -357,6 +357,9 @@ _REGISTRATIONS = {
     "compiled_pattern_and_empty_description": ('@deterministic(re.compile(r"^编译好的$"), description="", example="When 编译好的")',
                                                "deterministic(re.compile('^编译好的$')) 的 pattern 不是字符串：模式要写成字符串形式的"
                                                "正则表达式，不传正则对象"),
+    # 省略模式：与传 None 同一句，不是解释器报缺参数的原话
+    "omitted_pattern": ('@deterministic(description="说明", example="When 无模式")',
+                        "deterministic(None) 的 pattern 不是字符串：模式要写成字符串形式的正则表达式，不传正则对象"),
     "empty_description": ('@deterministic(r"^缺说明$", description="", example="When 缺说明")',
                           "deterministic('^缺说明$') 注册缺 description/example：两者必填——缺了这条 step 不会出现在能力清单里，"
                           "feature 作者发现不了它"),
@@ -383,3 +386,30 @@ def test_badly_typed_registration_stops_every_entry_at_loading_the_steps_directo
     args, stdin = _ENTRIES[entry]
     got = novaact_worker_exit(*args, stdin=stdin, env=worker_env(GHERKAI_STEPS_DIR=str(tmp_path)))
     assert got == WorkerExit(2, "", f"worker: steps 文件加载失败：{tmp_path.resolve() / 'bad.py'}：ValueError: {sentence}\n")
+
+
+# 没有给出元数据的四种写法（ADR 0036「边界与互链」节的注册契约一条：「缺」指没有给出或是空串，两个引擎同一条规则）：省略 example 这个
+# 参数、省略 description、两项都省略、example 给空串。四种说的是同一句缺的那一句，不是解释器报缺参数的原话。模式里带单引号，Python 的
+# repr 因此写成双引号，这一句与 Midscene 侧 user-steps.test.mts 的同一组用例逐字相同
+_MISSING_METADATA = {
+    "omitted_example": "@deterministic(r\"^打开'设置'页$\", description=\"打开设置页\")",
+    "omitted_description": "@deterministic(r\"^打开'设置'页$\", example=\"Given 打开'设置'页\")",
+    "omitted_both": "@deterministic(r\"^打开'设置'页$\")",
+    "empty_example": "@deterministic(r\"^打开'设置'页$\", description=\"打开设置页\", example=\"\")",
+}
+_MISSING_METADATA_SAID = ("deterministic(\"^打开'设置'页$\") 注册缺 description/example：两者必填——缺了这条 step 不会出现在能力清单里，"
+                          "feature 作者发现不了它")
+
+
+@pytest.mark.parametrize("entry", list(_ENTRIES))
+@pytest.mark.parametrize("registration", list(_MISSING_METADATA))
+def test_registration_without_description_or_example_says_the_same_sentence_on_every_entry(registration, entry, tmp_path):
+    """使用方 step 文件里一条注册省略了 example、省略了 description、两项都省略，或 example 给了空串：能力自述、匹配查询与 job 模式三个
+    入口都在加载 steps 目录时以退出码 2 结束、标准输出为空，标准错误恰是点名文件的一行，接的是缺元数据的那一句，四种写法逐字相同，不带
+    解释器报缺参数的原话（ADR 0036「边界与互链」节；ADR 0037 决策 4）。"""
+    (tmp_path / "bad.py").write_text("from gherkai_worker_novaact.deterministic import deterministic\n"
+                                     f"{_MISSING_METADATA[registration]}\ndef h(ctx):\n    pass\n", encoding="utf-8")
+    args, stdin = _ENTRIES[entry]
+    got = novaact_worker_exit(*args, stdin=stdin, env=worker_env(GHERKAI_STEPS_DIR=str(tmp_path)))
+    assert got == WorkerExit(
+        2, "", f"worker: steps 文件加载失败：{tmp_path.resolve() / 'bad.py'}：ValueError: {_MISSING_METADATA_SAID}\n")

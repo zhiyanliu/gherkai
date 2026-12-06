@@ -770,16 +770,27 @@ def _mapped_arn(raw: str):
     读法（`wire.read_record_json`）：带 NaN 一类字面量、超出双精度浮点数范围的数字或不成对的代理项的参数，取得到 `revision_arn` 照样
     产出，同样是宁滞留不早删（ADR 0038「SSM 参数与命名真源」节「对应关系记录的读写」段）。
 
+    整数字面量不转成数（`_integer_not_read`）：位数超出解释器整数位数上限的整数同样不妨碍取 `revision_arn`。嵌套层数超出解析器可读
+    范围的参数取不到 `revision_arn`、不产出（同一段：取不到的不算引用）。
+
     **不产出** 有安全含义：那个参数保护不了任何 revision，它原本所指的会被判成孤儿。可接受——
     映射由本模块写、坏到连字符串形态的 `revision_arn` 都取不出说明有人手改过 SSM；而静默期 + 运行中 run 引用检查仍然拦着。
-    这样的参数也不让清理整趟放弃或让 list-workers 失败：引用集合只收字符串（`_referenced_arns`）。
+    这样的参数也不让清理整趟放弃或让 list-workers 失败：读不成的各种情形（含嵌套过深时解析器的递归上限）都在这里接住、不产出，
+    引用集合只收字符串（`_referenced_arns`）。
     """
     try:
-        data = json.loads(raw)
-    except ValueError:
+        data = json.loads(raw, parse_int=_integer_not_read)
+    except (ValueError, RecursionError):
         return
     if isinstance(data, dict) and isinstance(data.get("revision_arn"), str) and data["revision_arn"]:
         yield data["revision_arn"]
+
+
+def _integer_not_read(_literal: str) -> None:
+    """交给 `_mapped_arn` 里 `json.loads` 的 `parse_int`：整数字面量读成 None、不转成数。对账只取 `revision_arn` 这个字符串，整数的值
+    用不到；转成数时位数超出解释器整数位数上限的整数让整个参数读不成，它指着的 revision 会被判成孤儿。读成 None 而不是原文：取值是整数的
+    `revision_arn` 仍不是字符串，照样不产出。"""
+    return None
 
 
 def _failure_text(failures) -> str:

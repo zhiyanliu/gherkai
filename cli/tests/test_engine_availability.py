@@ -1439,6 +1439,38 @@ def test_step_file_with_a_badly_typed_registration_stops_the_entry_at_loading_th
     assert cli_exit(capsys, [*_STOPPING_ENTRIES[entry], "--steps-dir", str(steps)]) == Exit(2, "", f"{prefix}{failure}\n{_CAUSES_LINE}\n")
 
 
+# 使用方 steps 目录里一条注册没有给出元数据的四种写法：省略 example、省略 description、两项都省略、example 给空串（ADR 0036「边界与
+# 互链」节的注册契约一条：「缺」指没有给出或是空串）。四种在本仓库的 Nova worker 上说的是同一句（ValueError 之后的部分），照现文手写
+_MISSING_METADATA_REGISTRATIONS = {
+    "omitted_example": "@deterministic(r\"^打开'设置'页$\", description=\"打开设置页\")",
+    "omitted_description": "@deterministic(r\"^打开'设置'页$\", example=\"Given 打开'设置'页\")",
+    "omitted_both": "@deterministic(r\"^打开'设置'页$\")",
+    "empty_example": "@deterministic(r\"^打开'设置'页$\", description=\"打开设置页\", example=\"\")",
+}
+
+
+@pytest.mark.parametrize("entry", ["plan", "list-deterministic"])
+@pytest.mark.parametrize("registration", list(_MISSING_METADATA_REGISTRATIONS))
+def test_step_file_with_a_registration_missing_its_metadata_stops_the_entry_with_the_missing_sentence(registration, entry, tmp_path,
+                                                                                                    monkeypatch, capsys, worker_env):
+    """使用方 steps 目录里一条确定性 step 省略了 example、省略了 description、两项都省略，或 example 给了空串：本仓库的 Nova worker 在
+    加载 steps 目录时以 2 退出，说的是缺元数据的那一句（点名文件与这条模式），四种写法逐字相同、不带解释器报缺参数的原话；plan 与
+    list-deterministic 都以退出码 2 结束、标准输出为空，标准错误是各自的前缀接转述 worker 那一句的消息，下一行是两种常见成因。
+    GHERKAI_WORKER_NOVAACT_CMD 直接指向本仓库的 Nova worker 入口（python -m gherkai_worker_novaact），steps 目录在 tmp_path 里。"""
+    steps = tmp_path / "steps"
+    steps.mkdir()
+    (steps / "bad.py").write_text("from gherkai_worker_novaact.deterministic import deterministic\n"
+                                  f"{_MISSING_METADATA_REGISTRATIONS[registration]}\ndef h(ctx):\n    pass\n", encoding="utf-8")
+    monkeypatch.setenv("GHERKAI_WORKER_NOVAACT_CMD", f"{shlex.quote(sys.executable)} -m gherkai_worker_novaact")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "n.feature").write_text(_NAVIGATION_FEATURE, encoding="utf-8")
+    failure = (f"引擎 novaact 的能力自述失败（退出码 2）：worker: steps 文件加载失败：{tmp_path.resolve() / 'steps' / 'bad.py'}：ValueError: "
+               "deterministic(\"^打开'设置'页$\") 注册缺 description/example：两者必填——缺了这条 step 不会出现在能力清单里，"
+               "feature 作者发现不了它")
+    prefix = {"plan": "引擎 novaact 的 worker 自述失败，plan 拒绝出结果：", "list-deterministic": "list-deterministic 失败："}[entry]
+    assert cli_exit(capsys, [*_STOPPING_ENTRIES[entry], "--steps-dir", str(steps)]) == Exit(2, "", f"{prefix}{failure}\n{_CAUSES_LINE}\n")
+
+
 @pytest.mark.parametrize("state, said", [
     ("match_long_integer", "有位数超出可读范围的整数：「[" + "1" * 199 + "」"),
     ("match_overflowing_number", "有超出双精度浮点数范围的数字：「[1e400]」"),

@@ -13,16 +13,27 @@
 结束，不改变它不合协议这一点。
 
 命令行工具一侧的同一种做法是 `cli/gherkai_cli/console.py` 的 `escape_unencodable_output`（worker 包不依赖命令行工具与 core，各写一份）。
-两处的差别：命令行工具的输出给终端读，沿用终端的编码、只换写不出时的写法，终端的编码不是 UTF-8 时写不出的不只代理项，所以它另有自己的
-处理函数；worker 的输出给命令行工具与后端读，编码一并定成 UTF-8，解释器自带的处理办法就够。
+两处的差别：命令行工具的人读输出与标准错误给终端读，沿用终端的编码、只换写不出时的写法，终端的编码不是 UTF-8 时写不出的不只代理项，所以
+它另有自己的处理函数；带 `--json` 的命令在不是 UTF-8 的终端上，标准输出只写 ASCII（`write_json_output_as_ascii_unless_utf8`，同一个
+文件）。worker 的输出给命令行工具与后端读，编码一并定成 UTF-8，解释器自带的处理办法就够。
 """
 from __future__ import annotations
 
 import sys
 
-# 写不出的字符怎样写：标准输出、标准错误（`write_utf8_output`）与事件流（`event_sink.EventSink.from_env`）都用它。解释器自带的
-# `backslashreplace` 在按 UTF-8 编码的流上只会遇到代理项，写出的 `\udXXX`（四位小写十六进制，逐个码点）正是 JSON 的转义
+# 写不出的字符怎样写：标准输出、标准错误（`write_utf8_output`）与事件行（`utf8_writable`）都用它。解释器自带的 `backslashreplace` 在按
+# UTF-8 编码时只会遇到代理项，写出的 `\udXXX`（四位小写十六进制，逐个码点）正是 JSON 的转义
 JSON_ESCAPE = "backslashreplace"
+
+
+def utf8_writable(text: str) -> str:
+    """`text` 里 UTF-8 写不出的字符（只有代理项）逐个写成 JSON 的转义，其余照原样：结果按 UTF-8 编码不会出错，写出的字节与把 `text`
+    写到按 UTF-8、`JSON_ESCAPE` 写的流上相同。
+
+    事件行在两种事件通道上都先经它（`event_sink.EventSink.emit`）：写到事件描述符的那一行与写进云端事件表的 body 是同一段文本，代理项
+    在两处都写成转义；不经它时，写进事件表的请求在序列化时按 UTF-8 编码失败，worker 以编码错误结束、这一条没有写下（ADR 0037 决策 7
+    「标准 JSON」条的写的一方）。"""
+    return text.encode("utf-8", JSON_ESCAPE).decode("utf-8")
 
 
 def write_utf8_output() -> None:

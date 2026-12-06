@@ -22,6 +22,10 @@
 的会话 id，它不经截断，进 session_opened、scope_started、session_closed 与 scope_done。
 
 标准输出或标准错误在启动时关着的几格：用不到那个流的入口照常执行，与不设编码时相同。
+
+云端的事件通道（`EVENTS_DDB_TABLE`）写下的 body 与事件描述符上的那一行逐字相同：进程内从 `EventSink.from_env` 进入的一格（moto）与
+真实子进程的一格（子进程里的 sitecustomize 启用 moto，退出时把表里的条目写进一个文件），都读回表里的整份条目。取自 SDK 的 time_worked_s
+是无穷或非数时不写进 cost、有限值照常写进：真实子进程加替身，比对事件流的整份字节，再把每一行交给 core 的事件读法。
 """
 from __future__ import annotations
 
@@ -319,3 +323,213 @@ def test_events_descriptor_writes_lone_surrogates_as_json_escapes(tmp_path, monk
 
     EventSink.from_env(log=unused_log).emit({"type": "scope_started", "scopeId": "网页", "sessionId": "s-\ud800-\udc80\udc81"})
     assert f.read_bytes() == '{"type": "scope_started", "scopeId": "网页", "sessionId": "s-\\ud800-\\udc80\\udc81"}\n'.encode("utf-8")
+
+
+# ---- 云端的事件通道（EVENTS_DDB_TABLE）写下的 body 与本机事件描述符上的那一行逐字相同（ADR 0037 决策 7「标准 JSON」条的写的一方）----
+
+_EVENTS_TABLE = "gherkai-events"
+_FIXED_NOW = 1_800_000_000  # 事件条目的 expires_at 取 worker 读到的时刻加 7 天：用例把 event_sink 读的钟停在这一刻
+_EXPIRES_AT = str(_FIXED_NOW + 7 * 24 * 60 * 60)
+
+
+def _create_events_table(region: str) -> None:
+    """建云端事件表，键与部署建的 events 表相同：分区键 pk 是字符串、排序键 seq 是数。"""
+    import boto3
+
+    boto3.client("dynamodb", region_name=region).create_table(
+        TableName=_EVENTS_TABLE, BillingMode="PAY_PER_REQUEST",
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "seq", "KeyType": "RANGE"}],
+        AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "seq", "AttributeType": "N"}])
+
+
+def test_events_table_body_is_the_line_written_to_the_events_descriptor(monkeypatch):
+    """云端的事件通道（`EventSink.from_env` 读到 `EVENTS_DDB_TABLE`）：与上一条同一个事件（不截断的 sessionId 带一个不成对的高代理项与
+    相邻的两个低代理项），写下一个条目、不以编码错误结束；读回表里的整份条目，body 与本机事件描述符上的那一行逐字相同（不含行尾的换行），
+    代理项都写成转义。"""
+    import boto3
+    from types import SimpleNamespace
+
+    from moto import mock_aws
+
+    from gherkai_worker_novaact.lib import event_sink
+
+    def unused_log(msg: str) -> None:
+        raise AssertionError(f"意外的日志：{msg}")
+
+    for name, value in (("EVENTS_DDB_TABLE", _EVENTS_TABLE), ("RUN_ID", "r1"), ("SCOPE_ID", "网页"), ("AWS_REGION", "us-east-1"),
+                        ("AWS_ACCESS_KEY_ID", "testing"), ("AWS_SECRET_ACCESS_KEY", "testing")):
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("EVENTS_FD", raising=False)
+    monkeypatch.setattr(event_sink, "time", SimpleNamespace(time=lambda: float(_FIXED_NOW)))
+    with mock_aws():
+        _create_events_table("us-east-1")
+        EventSink.from_env(log=unused_log).emit({"type": "scope_started", "scopeId": "网页", "sessionId": "s-\ud800-\udc80\udc81"})
+        items = boto3.client("dynamodb", region_name="us-east-1").scan(TableName=_EVENTS_TABLE)["Items"]
+    assert items == [{"pk": {"S": "r1#网页"}, "seq": {"N": "1"}, "expires_at": {"N": _EXPIRES_AT},
+                      "body": {"S": '{"type": "scope_started", "scopeId": "网页", "sessionId": "s-\\ud800-\\udc80\\udc81"}'}}]
+
+
+# 云端事件通道那一格的子进程里另加的一段 sitecustomize（接在 _STAND_INS 之后）：启用 moto、建云端事件表，把 event_sink 读的钟停在
+# _FIXED_NOW；进程退出时把表里的全部条目按 seq 排好写进 EVENTS_TABLE_DUMP 指的文件（UTF-8 的 JSON），用例读回它
+_CLOUD_EVENTS_TABLE = r'''
+import atexit, json, os, types
+
+import boto3
+from moto import mock_aws
+
+from gherkai_worker_novaact.lib import event_sink as _event_sink
+
+_event_sink.time = types.SimpleNamespace(time=lambda: float(%(now)d))
+mock_aws().start()
+_events_ddb = boto3.client("dynamodb", region_name=os.environ["AWS_REGION"])
+_events_ddb.create_table(
+    TableName=os.environ["EVENTS_DDB_TABLE"], BillingMode="PAY_PER_REQUEST",
+    KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "seq", "KeyType": "RANGE"}],
+    AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "seq", "AttributeType": "N"}])
+
+
+def _dump_events_table():
+    items = sorted(_events_ddb.scan(TableName=os.environ["EVENTS_DDB_TABLE"])["Items"], key=lambda item: int(item["seq"]["N"]))
+    with open(os.environ["EVENTS_TABLE_DUMP"], "wb") as f:
+        f.write(json.dumps(items, ensure_ascii=False).encode("utf-8"))
+
+
+atexit.register(_dump_events_table)
+''' % {"now": _FIXED_NOW}
+
+
+@pytest.mark.parametrize("launcher", list(_LAUNCHERS))
+def test_events_of_a_session_written_to_the_events_table_are_the_lines_of_the_events_descriptor(launcher, tmp_path):
+    """云端的事件通道、真实子进程：与上面建了会话的那一格同一份 job 与替身（会话 id 带一个不成对的高代理项与相邻的两个低代理项），只是
+    事件写进云端事件表（`EVENTS_DDB_TABLE`，子进程里是 moto）。进程以 0 退出、标准输出为空，标准错误是两行会话日志；表里恰是这个 job
+    的全部事件，按 seq 读回的每一条 body 与写到事件描述符的那一行逐字相同，会话 id 里的每个代理项写成一个转义。"""
+    hook = tmp_path / "hook"
+    hook.mkdir()
+    (hook / "sitecustomize.py").write_text(_STAND_INS + _CLOUD_EVENTS_TABLE, encoding="utf-8")
+    dump = tmp_path / "events-table.json"
+    env = worker_env(HOME=str(tmp_path), TMPDIR=str(tmp_path), RUN_ID=_RUN_ID, SCOPE_ID="网页", EVENTS_DDB_TABLE=_EVENTS_TABLE,
+                     EVENTS_TABLE_DUMP=str(dump), AWS_REGION="us-east-1", AWS_ACCESS_KEY_ID="testing",
+                     AWS_SECRET_ACCESS_KEY="testing", GHERKAI_NO_ARTIFACTS="1",
+                     PYTHONPATH=os.pathsep.join(p for p in (str(hook), os.environ.get("PYTHONPATH")) if p))
+    got = _worker(launcher, stdin=_JOB_RUN, env=env)
+    sid = "sess-\\ud800-\\udc80\\udc81"
+    bodies = [
+        f'{{"type": "session_opened", "scopeId": "网页", "sessionId": "{sid}", "name": "{sid}", "origin": "created"}}',
+        f'{{"type": "scope_started", "scopeId": "网页", "sessionId": "{sid}"}}',
+        '{"type": "scenario_started", "scenarioId": "f.feature:3"}',
+        '{"type": "step_started", "scenarioId": "f.feature:3", "stepIndex": 0}',
+        '{"type": "step_done", "scenarioId": "f.feature:3", "stepIndex": 0, "status": "passed", "votes": {"yes": 1, "total": 1}}',
+        '{"type": "scenario_done", "scenarioId": "f.feature:3", "status": "passed"}',
+        f'{{"type": "session_closed", "scopeId": "网页", "sessionId": "{sid}", "name": "{sid}", "release": "confirmed"}}',
+        f'{{"type": "scope_done", "scopeId": "网页", "sessionId": "{sid}"}}',
+    ]
+    stderr = (f"worker: AgentCore browser session started: {sid}\n"
+              f"worker: AgentCore session {sid} uses Nova Act session nova-sess (trajectory directory name)\n")
+    assert (got, json.loads(dump.read_bytes().decode("utf-8"))) == (
+        (0, b"", stderr.encode("utf-8")),
+        [{"pk": {"S": f"{_RUN_ID}#网页"}, "seq": {"N": str(n)}, "body": {"S": body}, "expires_at": {"N": _EXPIRES_AT}}
+         for n, body in enumerate(bodies, start=1)])
+
+
+# ---- 取自 SDK 的非有限数按没有取到处理，不写进事件行（ADR 0037 决策 7「标准 JSON」条的写的一方）----
+
+# 接在 _STAND_INS 之后的一段 sitecustomize：act 与 act_get 交回的结果的元数据里 time_worked_s 取环境变量 STAND_IN_TIME_WORKED_S（inf、
+# nan 或有限的 2.5），没有轨迹文件；指令是「这一步失败」的 act 以带同样元数据的异常结束。会话 id 换成不带代理项的 sess-1：这几格要把每一行交给 core
+# 的事件读法，带代理项的会话 id 由 core 按协议拒收（ADR 0024「事件的读法」条第 13 项）
+_NON_FINITE_TIME_WORKED = r'''
+import os
+
+
+def _start(self, **kwargs):
+    self.identifier, self.session_id = "aws.browser.v1", "sess-1"
+    return self.session_id
+
+
+class _Metadata:
+    time_worked_s = float(os.environ["STAND_IN_TIME_WORKED_S"])
+    trajectory_file_path = None
+
+
+class _ActFailed(Exception):
+    metadata = _Metadata()
+
+
+def _act(self, instruction, **kwargs):
+    if instruction == "这一步失败":
+        raise _ActFailed("替身的 act 失败")
+    return _Answer()
+
+
+_BrowserClient.start = _start
+_Answer.metadata = _Metadata()
+_NovaAct.act = _act
+'''
+
+# 两个 scenario：第一个是 AI 动作接 AI 断言（单票），第二个只有一步、它的 act 失败
+_JOB_COSTED = ('{"schemaVersion": 2, "scope": {"id": "网页", "name": "网页"}, "engine": "novaact", "scenarios": ['
+               '{"id": "f.feature:3", "name": "s", "steps": [{"index": 0, "keyword": "When", "text": "点一下"}, '
+               '{"index": 1, "keyword": "Then", "text": "看到标题"}]}, '
+               '{"id": "f.feature:7", "name": "t", "steps": [{"index": 0, "keyword": "When", "text": "这一步失败"}]}], '
+               '"assertionVotes": 1, "timeoutS": null, "target": {"device": "desktop", "uiKind": "web"}, "deviceRequest": null}\n'
+               ).encode("utf-8")
+
+
+# time_worked_s 的几种取值 →（三条 step_done 末尾接上的 cost 一段，core 读出的 cost 里的 time_worked_s，没有 cost 为 None）：core 读事件时
+# 不收的取值（非有限数、负数、超过 2 的 53 次方的数）按没有取到处理；收的取值照常写进三处
+_TIME_WORKED_COSTS = {
+    "inf": ("", None),
+    "nan": ("", None),
+    "-1.0": ("", None),                  # 负数
+    "9007199254740994.0": ("", None),    # 超过 2 的 53 次方
+    "2.5": (', "cost": {"time_worked_s": 2.5}', 2.5),
+}
+
+
+@pytest.mark.parametrize("time_worked", list(_TIME_WORKED_COSTS))
+def test_time_worked_from_the_sdk_enters_the_cost_only_when_the_reader_takes_it(time_worked, tmp_path, events_pipe):
+    """SDK 替身的元数据给出 `inf`、`nan`、负数或超过 2 的 53 次方的 time_worked_s（core 读事件时不收的取值）：AI 动作、AI 断言与失败的 act 三处 step_done 都按没有取到处理、不带 cost，
+    事件行里没有 `Infinity`、`NaN`；给出有限的 2.5 时三处都照常带 `cost.time_worked_s` 2.5（被排除的 cost 在同一入口出现的那一格）。
+    进程以 0 退出、标准输出为空；事件流的整份字节与字面量相等，每一行交给 core 的事件读法都读得成，三条 step_done 读出的 cost 在不收的几种
+    下都是 None、在 2.5 下都是 time_worked_s 为 2.5 的成本。Midscene 一侧同样输入的事件行（run-scope.test.mts「SDK 的累计 token 快照是」
+    那组，同一份 job 行）同样不带 cost。"""
+    from gherkai_core import wire
+    from gherkai_core.model import Cost
+
+    hook = tmp_path / "hook"
+    hook.mkdir()
+    (hook / "sitecustomize.py").write_text(_STAND_INS + _NON_FINITE_TIME_WORKED, encoding="utf-8")
+    env = worker_env(EVENTS_FD=str(events_pipe.fd), HOME=str(tmp_path), TMPDIR=str(tmp_path), RUN_ID=_RUN_ID,
+                     STAND_IN_TIME_WORKED_S=time_worked, AWS_REGION="us-east-1", AWS_ENDPOINT_URL="http://127.0.0.1:9",
+                     GHERKAI_NO_ARTIFACTS="1", PYTHONPATH=os.pathsep.join(p for p in (str(hook), os.environ.get("PYTHONPATH")) if p))
+    got = _worker("module", stdin=_JOB_COSTED, env=env, pass_fds=(events_pipe.fd,))
+    cost, read_time_worked = _TIME_WORKED_COSTS[time_worked]
+    read_cost = None if read_time_worked is None else Cost(time_worked_s=read_time_worked)
+    sid = "sess-1"
+    lines = [
+        f'{{"type": "session_opened", "scopeId": "网页", "sessionId": "{sid}", "name": "{sid}", "origin": "created"}}',
+        f'{{"type": "scope_started", "scopeId": "网页", "sessionId": "{sid}"}}',
+        '{"type": "scenario_started", "scenarioId": "f.feature:3"}',
+        '{"type": "step_started", "scenarioId": "f.feature:3", "stepIndex": 0}',
+        '{"type": "step_done", "scenarioId": "f.feature:3", "stepIndex": 0, "status": "passed"' + cost + '}',
+        '{"type": "step_started", "scenarioId": "f.feature:3", "stepIndex": 1}',
+        '{"type": "step_done", "scenarioId": "f.feature:3", "stepIndex": 1, "status": "passed", "votes": {"yes": 1, "total": 1}'
+        + cost + '}',
+        '{"type": "scenario_done", "scenarioId": "f.feature:3", "status": "passed"}',
+        '{"type": "scenario_started", "scenarioId": "f.feature:7"}',
+        '{"type": "step_started", "scenarioId": "f.feature:7", "stepIndex": 0}',
+        '{"type": "step_done", "scenarioId": "f.feature:7", "stepIndex": 0, "status": "error", "errorType": "engine_error", '
+        '"message": "_ActFailed: 替身的 act 失败"' + cost + '}',
+        '{"type": "scenario_done", "scenarioId": "f.feature:7", "status": "error"}',
+        f'{{"type": "session_closed", "scopeId": "网页", "sessionId": "{sid}", "name": "{sid}", "release": "confirmed"}}',
+        f'{{"type": "scope_done", "scopeId": "网页", "sessionId": "{sid}"}}',
+    ]
+    written = events_pipe.read_all()
+    stderr = (f"worker: AgentCore browser session started: {sid}\n"
+              f"worker: AgentCore session {sid} uses Nova Act session nova-sess (trajectory directory name)\n")
+    assert (got, written) == ((0, b"", stderr.encode("utf-8")), "".join(f"{line}\n" for line in lines).encode("utf-8"))
+    read = [wire.event_from_line(wire.decode_event_line(raw)) for raw in written.split(b"\n")[:-1]]
+    assert [(e.type, getattr(e, "cost", None)) for e in read] == [
+        ("session_opened", None), ("scope_started", None), ("scenario_started", None), ("step_started", None),
+        ("step_done", read_cost), ("step_started", None), ("step_done", read_cost), ("scenario_done", None),
+        ("scenario_started", None), ("step_started", None), ("step_done", read_cost), ("scenario_done", None),
+        ("session_closed", None), ("scope_done", None)]

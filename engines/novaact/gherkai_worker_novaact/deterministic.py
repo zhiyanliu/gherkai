@@ -192,7 +192,7 @@ def _absent(value) -> bool:
     return value is None or (isinstance(value, str) and not value)
 
 
-def deterministic(pattern: str, handlers=None, *, description: str, example: str,
+def deterministic(pattern: str | None = None, handlers=None, *, description: str | None = None, example: str | None = None,
                   keywords: Iterable[str] | None = None):
     """注册一条确定性 step。两种写法：
 
@@ -209,8 +209,11 @@ def deterministic(pattern: str, handlers=None, *, description: str, example: str
                              "webdriver": [{"ui_kinds": ["web"], "requires": ["web_context"], "handler": url_matches_on_device}]},
                       description="…", example="…")
 
-    description/example 必填（ADR 0036：注册即暴露——缺元数据的能力不可被 feature 作者发现，fail-loud），怎样算缺见 `_absent`。
-    pattern、description、example 都须是字符串（ADR 0036「边界与互链」节的注册契约一条），见 `_require_string`。
+    description/example 必填（ADR 0036：注册即暴露——缺元数据的能力不可被 feature 作者发现，fail-loud），怎样算缺见 `_absent`。两者在
+    签名上缺省为 None：省略这个参数与传 None、传空串同样算缺，说的是缺的那一句、走同一条加载失败的出口（ADR 0036「边界与互链」节的注册
+    契约一条：「缺」指没有给出或是空串，两个引擎同一条规则），不让省略的写法以解释器报缺参数的那一句结束。
+    pattern、description、example 都须是字符串（ADR 0036「边界与互链」节的注册契约一条），见 `_require_string`。pattern 在签名上同样缺省
+    为 None：省略它与传 None 说的是 pattern 不是字符串的那一句，不以解释器报缺参数的那一句结束。
     keywords 可选（ADR 0050 决策 1）：这条 step 接受的 Gherkin 关键字子集，缺省全部。
     """
     # 次序：模式先核（后面每一句报错都引用它），再核缺元数据，最后核 description 与 example 的类型；与 Midscene 侧相同

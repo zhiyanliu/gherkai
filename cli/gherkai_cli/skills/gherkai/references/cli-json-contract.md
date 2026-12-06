@@ -1,7 +1,7 @@
 # gherkai CLI 的 `--json` 字段契约
 
 通则：`--json` 下 **stdout 只有一个 JSON 文档**，诊断与进度一律输出到 stderr；`null` 表示「无此值」（如无成本、未落值），
-省略键表示「此形态下不存在」（各节注明）。输出流的编码写不出的字符（不成对的代理项；非 UTF-8 终端上的非 ASCII 字符）写成 `\uXXXX` 转义，这样的字符只出现在字符串里，文档仍是标准 JSON，读回的值不变。退出码非 0 的前置 / 读取失败路径 stdout 可为空、诊断输出在 stderr；`run` 以非零退出码结束时 stdout 也可能为空（见下方 `run` 一节末段）。因此**须先按退出码分流，stdout 非空时再解析**。
+省略键表示「此形态下不存在」（各节注明）。标准输出的编码是 UTF-8 时，写不出的字符（不成对的代理项）写成 `\uXXXX` 转义；编码不是 UTF-8 时（如 latin-1 或 ASCII 终端），输出只写 ASCII，非 ASCII 字符一律写成 `\uXXXX` 转义，基本平面之外的字符写成一对代理项的转义。这样的字符只出现在字符串里，文档仍是标准 JSON，按 UTF-8 读回的值不变。退出码非 0 的前置 / 读取失败路径 stdout 可为空、诊断输出在 stderr；`run` 以非零退出码结束时 stdout 也可能为空（见下方 `run` 一节末段）。因此**须先按退出码分流，stdout 非空时再解析**。
 退出码含义见 `SKILL.md` 的退出码一节，或 https://github.com/zhiyanliu/gherkai/blob/HEAD/docs/user-guide/running-and-results.md 「退出码」。
 
 ## `gherkai run … --json`

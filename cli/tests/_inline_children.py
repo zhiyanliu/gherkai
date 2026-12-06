@@ -185,17 +185,18 @@ class InlineChildren:
         try:
             if self.before_child is not None:
                 self.before_child(child)
-            line = handoff.read_line(child.input_fd)  # 同进程入口：读到文件结束即以 2 结束、不输出
-            if not line:
+            # 同进程入口读输入的那一步：读到文件结束即以 2 结束、不输出；读不出时经回报管道交回那一句、以 2 结束
+            read = m._read_advancer_input if child.entry == "_reconcile" else m._read_watch_input
+            inp = read(child.input_fd, report_fd=child.report_fd)
+            if inp is None:
                 child.returncode = 2
                 return
             if child.entry == "_reconcile":
                 child.returncode = m._advance_submitted(
-                    handoff.decode_advancer_input(line), report_fd=child.report_fd, input_fd=child.input_fd,
-                    redirect_output=self._redirector(child))
+                    inp, report_fd=child.report_fd, input_fd=child.input_fd, redirect_output=self._redirector(child))
             else:
                 child.returncode = tunnel_host.hold_tunnel_for_cloud_run(
-                    handoff.decode_watch_input(line), report_fd=child.report_fd, input_fd=child.input_fd,
+                    inp, report_fd=child.report_fd, input_fd=child.input_fd,
                     note=child.note, redirect_output=self._redirector(child), **self.watch_kwargs)
         except BaseException as e:  # noqa: BLE001 —— 进程里它会打出回溯、进程退出；这里记下，由用例认领
             child.error = e

@@ -1,5 +1,5 @@
 """命令行的进度与诊断输出（ADR 0047）：一个函数，供 `__main__` 与各编排模块共用；以及两个输出流遇到写不出的字符时的写法（ADR 0041
-决策三「写不出的字符」条），由命令行工具的入口进门设好一次。"""
+决策三「写不出的字符」条），由命令行工具的入口进门设好一次，带 `--json` 的命令在解析完参数之后另设一次标准输出。"""
 from __future__ import annotations
 
 import codecs
@@ -55,8 +55,26 @@ def escape_unencodable_output() -> None:
     流对象没有 `reconfigure`（被换成了别的对象）时不动它。
 
     Nova Act 的 worker 一侧的同一种做法是 `engines/novaact/gherkai_worker_novaact/lib/output_encoding.py` 的 `write_utf8_output`（worker
-    包不依赖命令行工具，各写一份）。差别在编码：这里的输出给终端读，沿用终端的编码；worker 的输出给命令行工具与后端读，编码一并定成 UTF-8。"""
+    包不依赖命令行工具，各写一份）。差别在编码：这里的人读输出与标准错误给终端读，沿用终端的编码（带 `--json` 的命令在不是 UTF-8 的
+    终端上，标准输出只写 ASCII，见 `write_json_output_as_ascii_unless_utf8`）；worker 的输出给命令行工具与后端读，编码一并定成 UTF-8。"""
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is not None:
             reconfigure(errors=_JSON_ESCAPE)
+
+
+def write_json_output_as_ascii_unless_utf8() -> None:
+    """带 `--json` 的命令在标准输出的编码不是 UTF-8 时，把标准输出改成只写 ASCII：非 ASCII 字符一律写成转义（`_json_escape`，基本平面
+    之外的写成一对代理项的转义），这个编码写得出的那部分同样如此（ADR 0041 决策三「写不出的字符」条）。
+
+    依据：只转义写不出的字符时，latin-1 一类编码写得出的 `é` 按那个编码的字节写出，整份文档按 UTF-8 读不回；全是 ASCII 的文档按 UTF-8
+    读与按终端的编码读是同一份标准 JSON。`--json` 里非 ASCII 字符只出现在字符串里，写成转义之后读回的值不变。输出编码本来就是 UTF-8
+    时不动它，写出的字节不变。标准错误不动：上面的诊断给人读，与人读输出一样沿用终端的编码、只转义写不出的字符。
+
+    命令行工具的入口（`__main__.main`）解析完参数、看到这条命令带 `--json` 时调用一次，在这条命令的任何输出之前；各命令不逐个改序列化
+    的写法。在 `escape_unencodable_output` 之后调用，流对象没有 `reconfigure` 时同样不动它。"""
+    stream = sys.stdout
+    reconfigure = getattr(stream, "reconfigure", None)
+    if reconfigure is None or codecs.lookup(stream.encoding).name == "utf-8":
+        return
+    reconfigure(encoding="ascii", errors=_JSON_ESCAPE)

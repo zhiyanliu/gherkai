@@ -30,7 +30,7 @@ import time
 from typing import Callable, TextIO
 
 from gherkai_worker_novaact.lib.event_bounds import bound_event
-from gherkai_worker_novaact.lib.output_encoding import JSON_ESCAPE
+from gherkai_worker_novaact.lib.output_encoding import utf8_writable
 from gherkai_worker_novaact.lib.redact import redact_secrets
 
 # events 表 TTL（ADR 0033 / 0024）：每条 event item 写 expires_at=now+7d（epoch 秒），IaC 在该属性开 DDB TTL
@@ -82,10 +82,10 @@ class EventSink:
                     f"（起 worker 的一方须同时注入三者；RUN_ID={run_id!r} SCOPE_ID={scope_id!r}）")
             return cls(log=log, table_name=table_name, run_id=run_id, scope_id=scope_id)
         events_fd = os.environ.get("EVENTS_FD")
-        # 事件流与标准输出、标准错误同一种写法：按 UTF-8 写，代理项写成 JSON 的转义（lib/output_encoding.py）。编码要写明，不给时取的是
-        # 区域设置的编码（PYTHONIOENCODING 只管三个标准流）。回落到的标准输出已由 run_scope.main 开头设好
+        # 事件流与标准输出、标准错误同一种写法：按 UTF-8 写（lib/output_encoding.py）；代理项在 emit 里已写成 JSON 的转义。编码要写明，
+        # 不给时取的是区域设置的编码（PYTHONIOENCODING 只管三个标准流）。回落到的标准输出已由 run_scope.main 开头设好
         try:
-            out = os.fdopen(int(events_fd), "w", encoding="utf-8", errors=JSON_ESCAPE) if events_fd else sys.stdout
+            out = os.fdopen(int(events_fd), "w", encoding="utf-8") if events_fd else sys.stdout
         except (OSError, ValueError):
             out = sys.stdout
         return cls(log=log, out=out)
@@ -106,10 +106,12 @@ class EventSink:
 
         fd 态：write+flush（每条 flush 保序、ensure_ascii=False 保中文，与旧内联逐字节一致）。
         DDB 态：`PutItem(PK=run_id#scope_id, SK=自增 seq, body=JSON line)`——SK 单调自增（scope 内串行、无需协调）。
+        两态写出的是同一行：代理项写成 JSON 的转义（`utf8_writable`，ADR 0037 决策 7「标准 JSON」条的写的一方）。
         写出的是 `bound_event` 截断之后的拷贝，传入的字典不变。
         """
         bounded = bound_event(event, self._log)  # 单条事件的大小（ADR 0024「字段语义」节），两态共用
-        line = redact_secrets(json.dumps(bounded, ensure_ascii=False))  # 隧道凭据不出 worker（ADR 0035 决策 5）
+        # 隧道凭据不出 worker（ADR 0035 决策 5）；代理项写成转义之后，这一行按 UTF-8 编码不会出错，两态逐字相同
+        line = utf8_writable(redact_secrets(json.dumps(bounded, ensure_ascii=False)))
         if self._table_name is not None:
             self._seq += 1
             self._ddb().put_item(Item={

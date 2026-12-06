@@ -19,7 +19,7 @@ cli/gherkai_cli/
 ├── config.py     ← 项目配置文件 gherkai.toml 的定位、读取与形态校验（ADR 0053）；不知道命令与 argparse
 ├── settings.py   ← 配置文件合成进命令行选项（选项 > 环境变量 > 配置文件 > 内建默认，ADR 0053 决策 2、3、6）；argparse 的私有访问集中于此；「这条命令按云端后端处理」的判据也只在这里（`uses_cloud_backend`：[cloud] 节是否生效、report-dir 是否绝对化、保留前缀检查与 doctor 查哪一边共用）；doctor 命令行上 `--backend local` 与 `--prefix` 相抵在合成之前判（`__main__._doctor_sides_gate`，这时 `args.backend` 只是命令行上的值，argparse 缺省为 None）
 ├── submission.py ← 提交准备（`Prepared`）与 definition 填完的两个入口（本机 / 云端），次序在此成契约：本机为账号比对 → 设备请求 → 安装包上传 → 写前校验，云端为读 SSM 取项目并填设备请求 → 安装包进产物桶 → 写前校验（ADR 0048 决策 3、0051 决策 9、0053）
-├── console.py    ← 进度与诊断输出到 stderr（`__main__` 与编排模块共用）；两个输出流遇到写不出的字符时写成 JSON 的 `\uXXXX` 转义（`escape_unencodable_output`，`main` 进门调用一次，部署命令与 submit 启动的两种后台进程都经这个入口，ADR 0041 决策三「写不出的字符」条）
+├── console.py    ← 进度与诊断输出到 stderr（`__main__` 与编排模块共用）；两个输出流遇到写不出的字符时写成 JSON 的 `\uXXXX` 转义（`escape_unencodable_output`，`main` 进门调用一次，部署命令与 submit 启动的两种后台进程都经这个入口，ADR 0041 决策三「写不出的字符」条）；带 `--json` 的命令在标准输出的编码不是 UTF-8 时只写 ASCII，非 ASCII 字符一律写成转义（`write_json_output_as_ascii_unless_utf8`，`main` 解析完参数、看到这条命令带 `--json` 时调用一次，同一条）
 ├── device_selection.py ← 设备选择与设备请求的解析，以及本机后端项目 ARN 与应用桶的取值（选项 > 环境变量 > 配置文件，三处来源的顺序只写在这里；ARN 只核服务与资源类型段；ADR 0053 决策 2、3、4、0048 决策 3），纯函数、不连 AWS
 ├── deploy.py     ← deploy/destroy 的命令面 + 部署 provider 发现（entry point group `gherkai.deploy`）；**零 IaC 知识**、不 import aws_cdk（ADR 0037 决策 6）
 ├── render.py     ← 表层渲染：0024 事件 → 进度行；plan 的 scope/job 分组 → 文本 / JSON；RunResult → 树形汇总 / JSON；RunState → status 视图（表格与树经 `gherkai_runtime.textui` 渲染）；

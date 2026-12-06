@@ -3,7 +3,8 @@
 进程内的 capsys 换掉了两个输出流，照不出真实的流在编码时出错：这里的用例起真实的子进程（`python -m gherkai_cli`，与当前进程同一个
 解释器、继承同一组模块搜索路径），按字节核两个输出流。worker 由打印给定输出的假 worker 子进程充当，经定位链第 1 级的显式覆写
 （`GHERKAI_WORKER_<引擎>_CMD`）指向它。子进程的输出流编码由 `PYTHONIOENCODING` 定下：设成 `utf-8` 时与 UTF-8 终端相同，不成对的
-代理项写不出；设成 `ascii` 时与非 UTF-8 终端相同，中文同样写不出。
+代理项写不出；设成 `ascii` 时与非 UTF-8 终端相同，中文同样写不出；设成 `latin-1` 时与写得出一部分非 ASCII 字符（如 `é`、`·`）的
+非 UTF-8 终端相同，带 `--json` 的命令在这样的流上同样只写 ASCII。
 
 submit 启动的两种后台进程（`_tunnel_watch` 与 `_reconcile` 入口）同样起真实的子进程，由一段驱动按 `python -m gherkai_cli` 的方式执行
 入口，只把接触外部的几处（隧道服务、轮询云端 run、推进 run）换成替身（见 `_BACKGROUND_DRIVER`），核回报之后写进日志的字节。
@@ -23,11 +24,14 @@ from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 # 假 worker：argv = <模式> <引擎> <旗标>。能力自述合约定，唯一一条确定性 step 的模式用代理项区间匹配一个基本平面之外的字符（不带 u
 # 标志的 JS 正则的写法，四个代理项各不成对），描述里也有一个不成对的代理项；匹配查询对每条 step 都答命中这一条。match_not_json 模式的
 # 匹配查询输出一段不是 JSON 的文字（UTF-8），里面有拉丁字母扩展区与基本平面之外的字符；JSON 的输出按 json.dumps 的缺省写法只用 ASCII。
+# emoji 模式的那条 step 不带代理项，description 是「表情😀 é」（中文、基本平面之外的字符与 latin-1 写得出的 é）。
 # 标准输入按字节读：子进程继承的 PYTHONIOENCODING 只管命令行工具这一侧的输出流
 _FAKE_WORKER = r'''
 import json, sys
 mode, engine, flag = sys.argv[1], sys.argv[2], sys.argv[-1]
 STEP = {"pattern": "^输入表情 (?<e>[\ud800-\udbff][\udc00-\udfff])$", "description": "说明\udc00", "example": "When 输入表情 x"}
+if mode == "emoji":
+    STEP = {"pattern": "^输入表情 x$", "description": "表情😀 é", "example": "When 输入表情 x"}
 if flag == "--capabilities":
     print(json.dumps({"schema_version": %(protocol)d, "engine": engine, "min_grace_s": 31,
                       "targets": [{"device": "desktop", "ui_kinds": ["web"]}], "deterministic_steps": [STEP],
@@ -173,6 +177,118 @@ def test_explain_writes_a_lone_surrogate_in_the_evidence_as_an_escape(cli, tmp_p
     evidence = _with_lone_surrogates_escaped(json.dumps(_evidence_with_a_lone_surrogate(), ensure_ascii=False))
     root, run_id = _explain_run(tmp_path / "explain", evidence_text=evidence)
     assert cli("explain", run_id, "--report-dir", str(root)) == (0, _EXPLAIN_TEXT_WITH_A_LONE_SURROGATE.encode("utf-8"), b"")
+
+
+# ---- 带 --json 的命令在不是 UTF-8 的输出流上只写 ASCII（ADR 0041 决策三「写不出的字符」条）----
+
+# emoji 模式的假 worker 自述里那一条 step 读回的值（description 里有中文、基本平面之外的字符与 latin-1 写得出的 é）
+_EMOJI_LISTING = {"engine": "novaact", "deterministic_steps": [
+    {"pattern": "^输入表情 x$", "description": "表情😀 é", "example": "When 输入表情 x",
+     "available_targets": [{"device": "desktop", "ui_kinds": ["web"]}]}]}
+# list-deterministic --json 在 UTF-8 输出流上的整份字节：非 ASCII 字符照原样按 UTF-8 写出
+_EMOJI_JSON_IN_UTF8 = ('{\n  "engine": "novaact",\n  "deterministic_steps": [\n    {\n'
+                       '      "pattern": "^输入表情 x$",\n'
+                       '      "description": "表情😀 é",\n'
+                       '      "example": "When 输入表情 x",\n'
+                       '      "available_targets": [\n        {\n          "device": "desktop",\n          "ui_kinds": [\n'
+                       '            "web"\n          ]\n        }\n      ]\n    }\n  ]\n}\n').encode("utf-8")
+# 同一份文档在 latin-1 与 ASCII 输出流上的整份字节：只有 ASCII，é 与 latin-1 写不出的字符一样写成转义，😀 写成一对代理项的转义
+_EMOJI_JSON_IN_ASCII = (b'{\n  "engine": "novaact",\n  "deterministic_steps": [\n    {\n'
+                        b'      "pattern": "^\\u8f93\\u5165\\u8868\\u60c5 x$",\n'
+                        b'      "description": "\\u8868\\u60c5\\ud83d\\ude00 \\u00e9",\n'
+                        b'      "example": "When \\u8f93\\u5165\\u8868\\u60c5 x",\n'
+                        b'      "available_targets": [\n        {\n          "device": "desktop",\n          "ui_kinds": [\n'
+                        b'            "web"\n          ]\n        }\n      ]\n    }\n  ]\n}\n')
+
+
+@pytest.mark.parametrize("encoding, written", [("latin-1", _EMOJI_JSON_IN_ASCII), ("ascii", _EMOJI_JSON_IN_ASCII),
+                                               ("utf-8", _EMOJI_JSON_IN_UTF8)], ids=["latin-1", "ascii", "utf-8"])
+def test_list_deterministic_json_is_utf8_text_on_every_output_encoding(cli, encoding, written):
+    """`list-deterministic --engine novaact --json`，自述里那条 step 的 description 是「表情😀 é」：以 0 结束、标准错误为空。输出编码不是
+    UTF-8（latin-1、ASCII）时标准输出只有 ASCII，latin-1 写得出的 é 同样写成转义；UTF-8 时照原样写出。三种编码下的整份字节各与字面量
+    相等，各按 UTF-8 严格解码、读回的是同一份文档。"""
+    rc, out, err = cli("list-deterministic", "--engine", "novaact", "--json", encoding=encoding, novaact_mode="emoji")
+    assert (rc, out, err) == (0, written, b"")
+    assert json.loads(out.decode("utf-8")) == _EMOJI_LISTING
+
+
+# plan 的人读输出（emoji 模式）在三种输出编码上的整份字节：人读输出沿用终端的编码，只转义写不出的字符。latin-1 写得出的 · 与 é 是
+# 那个编码的字节 0xB7 与 0xE9，中文、框线、箭头与 😀 写成转义；ASCII 上全部非 ASCII 字符写成转义
+_EMOJI_PLAN_IN_UTF8 = ("plan（用例预检，未执行）  1 job(scope)  ·  1 scenario  ·  远程访问会话 0  ·  default_engine=novaact\n"
+                       "└── job scope='n.feature:3' (name='s') engine=novaact target=desktop/web\n"
+                       "    └── scenario 'n.feature:3'  (1 step)\n"
+                       "        └── [0] When 输入表情 x  ← 确定性: 表情😀 é\n").encode("utf-8")
+_EMOJI_PLAN_IN_LATIN1 = (b"plan\\uff08\\u7528\\u4f8b\\u9884\\u68c0\\uff0c\\u672a\\u6267\\u884c\\uff09  1 job(scope)  \xb7  1 scenario  \xb7  "
+                         b"\\u8fdc\\u7a0b\\u8bbf\\u95ee\\u4f1a\\u8bdd 0  \xb7  default_engine=novaact\n"
+                         b"\\u2514\\u2500\\u2500 job scope='n.feature:3' (name='s') engine=novaact target=desktop/web\n"
+                         b"    \\u2514\\u2500\\u2500 scenario 'n.feature:3'  (1 step)\n"
+                         b"        \\u2514\\u2500\\u2500 [0] When \\u8f93\\u5165\\u8868\\u60c5 x  \\u2190 \\u786e\\u5b9a\\u6027: "
+                         b"\\u8868\\u60c5\\ud83d\\ude00 \xe9\n")
+_EMOJI_PLAN_IN_ASCII = (b"plan\\uff08\\u7528\\u4f8b\\u9884\\u68c0\\uff0c\\u672a\\u6267\\u884c\\uff09  1 job(scope)  \\u00b7  1 scenario  "
+                        b"\\u00b7  \\u8fdc\\u7a0b\\u8bbf\\u95ee\\u4f1a\\u8bdd 0  \\u00b7  default_engine=novaact\n"
+                        b"\\u2514\\u2500\\u2500 job scope='n.feature:3' (name='s') engine=novaact target=desktop/web\n"
+                        b"    \\u2514\\u2500\\u2500 scenario 'n.feature:3'  (1 step)\n"
+                        b"        \\u2514\\u2500\\u2500 [0] When \\u8f93\\u5165\\u8868\\u60c5 x  \\u2190 \\u786e\\u5b9a\\u6027: "
+                        b"\\u8868\\u60c5\\ud83d\\ude00 \\u00e9\n")
+
+
+@pytest.mark.parametrize("encoding, written", [("latin-1", _EMOJI_PLAN_IN_LATIN1), ("ascii", _EMOJI_PLAN_IN_ASCII),
+                                               ("utf-8", _EMOJI_PLAN_IN_UTF8)], ids=["latin-1", "ascii", "utf-8"])
+def test_human_output_keeps_the_terminal_encoding_and_escapes_only_what_it_cannot_write(cli, encoding, written):
+    """不带 `--json` 的人读命令（`plan`，emoji 模式的标注带「表情😀 é」）：以 0 结束、标准错误为空，标准输出沿用终端的编码，只把这个编码
+    写不出的字符写成转义。latin-1 上 · 与 é 按 latin-1 的字节写出；只有带 `--json` 的命令在不是 UTF-8 的输出流上才只写 ASCII。"""
+    assert cli("plan", "n.feature", encoding=encoding, novaact_mode="emoji") == (0, written, b"")
+
+
+# plan --json 的整份文档（场景名是 latin-1 写得出的「café」）：name 与 text 两处按输出编码换写法
+_CAFE_PLAN_JSON = ('{\n  "default_engine": "novaact",\n  "job_count": 1,\n  "scenario_count": 1,\n  "device_session_count": 0,\n'
+                   '  "devices": {},\n  "jobs": [\n    {\n      "scope_id": "e.feature:3",\n      "scope_name": "%(name)s",\n'
+                   '      "engine": "novaact",\n      "scenarios": [\n        {\n          "id": "e.feature:3",\n'
+                   '          "name": "%(name)s",\n          "steps": [\n            {\n              "index": 0,\n'
+                   '              "keyword": "When",\n              "text": "%(text)s"\n            }\n          ]\n        }\n'
+                   '      ],\n      "assertion_votes": 1,\n      "timeout_s": 300.0,\n      "target": {\n        "device": "desktop",\n'
+                   '        "ui_kind": "web"\n      },\n      "device_request": null\n    }\n  ]\n}\n')
+_CAFE_PLAN_IN_UTF8 = (_CAFE_PLAN_JSON % {"name": "café", "text": "输入表情 x"}).encode("utf-8")
+_CAFE_PLAN_IN_ASCII = (_CAFE_PLAN_JSON % {"name": "caf\\u00e9", "text": "\\u8f93\\u5165\\u8868\\u60c5 x"}).encode("ascii")
+# 同一次 plan 在标准错误上的降级那一句（匹配查询的输出不是 JSON，句末引出它的开头「café 😀 不是 JSON」）：标准错误沿用终端的编码，
+# latin-1 上 é 是那个编码的字节 0xE9
+_CAFE_DEGRADED_IN_UTF8 = ("（标注降级）引擎 novaact 的确定性命中查询失败，该引擎 step 无派发标注：引擎 novaact 的确定性 step 查询输出非 "
+                          "JSON：「café 😀 不是 JSON」\n").encode("utf-8")
+_CAFE_DEGRADED_ESCAPED = (b"\\uff08\\u6807\\u6ce8\\u964d\\u7ea7\\uff09\\u5f15\\u64ce novaact \\u7684\\u786e\\u5b9a\\u6027\\u547d\\u4e2d"
+                          b"\\u67e5\\u8be2\\u5931\\u8d25\\uff0c\\u8be5\\u5f15\\u64ce step \\u65e0\\u6d3e\\u53d1\\u6807\\u6ce8\\uff1a"
+                          b"\\u5f15\\u64ce novaact \\u7684\\u786e\\u5b9a\\u6027 step \\u67e5\\u8be2\\u8f93\\u51fa\\u975e JSON\\uff1a"
+                          b"\\u300ccaf%s \\ud83d\\ude00 \\u4e0d\\u662f JSON\\u300d\n")
+_CAFE_DEGRADED_IN_LATIN1 = _CAFE_DEGRADED_ESCAPED % b"\xe9"
+_CAFE_DEGRADED_IN_ASCII = _CAFE_DEGRADED_ESCAPED % b"\\u00e9"
+# 那份文档读回的值
+_CAFE_PLAN = {
+    "default_engine": "novaact", "job_count": 1, "scenario_count": 1, "device_session_count": 0, "devices": {},
+    "jobs": [{"scope_id": "e.feature:3", "scope_name": "café", "engine": "novaact",
+              "scenarios": [{"id": "e.feature:3", "name": "café", "steps": [{"index": 0, "keyword": "When", "text": "输入表情 x"}]}],
+              "assertion_votes": 1, "timeout_s": 300.0, "target": {"device": "desktop", "ui_kind": "web"}, "device_request": None}]}
+
+
+def _typed(value):
+    """解码出的 JSON 值连同每一个标量的类型：对象逐键、数组逐项展开，标量写成 (类型, 值)。按它比，0 与 0.0、0 与 False 都不相等。"""
+    if isinstance(value, dict):
+        return {key: _typed(v) for key, v in value.items()}
+    if isinstance(value, list):
+        return [_typed(v) for v in value]
+    return type(value), value
+
+
+@pytest.mark.parametrize("encoding, out_written, err_written", [
+    ("latin-1", _CAFE_PLAN_IN_ASCII, _CAFE_DEGRADED_IN_LATIN1), ("ascii", _CAFE_PLAN_IN_ASCII, _CAFE_DEGRADED_IN_ASCII),
+    ("utf-8", _CAFE_PLAN_IN_UTF8, _CAFE_DEGRADED_IN_UTF8)], ids=["latin-1", "ascii", "utf-8"])
+def test_plan_json_is_utf8_text_while_its_stderr_keeps_the_terminal_encoding(cli, tmp_path, encoding, out_written, err_written):
+    """另一条带 `--json` 的命令（`plan e.feature --json`，场景名「café」；匹配查询的输出不是 JSON，标准错误上有降级那一句，句里有
+    「café 😀」）：以 0 结束。标准输出与 `list-deterministic --json` 同一种写法：不是 UTF-8 的输出流上只有 ASCII，latin-1 写得出的
+    é 同样写成转义；三种编码下的整份字节各与字面量相等，各按 UTF-8 严格解码、读回的是同一份文档。标准错误不跟着改：沿用终端的编码，
+    latin-1 上 é 照那个编码的字节写出，只转义写不出的字符。"""
+    (tmp_path / "e.feature").write_text("@engine:novaact\nFeature: f\n  Scenario: café\n    When 输入表情 x\n", encoding="utf-8")
+    rc, out, err = cli("plan", "e.feature", "--json", encoding=encoding, novaact_mode="match_not_json")
+    assert (rc, out, err) == (0, out_written, err_written)
+    assert _typed(json.loads(out.decode("utf-8"))) == _typed(_CAFE_PLAN)
 
 
 # ---- submit 启动的两种后台进程：回报之后写进日志的文字同一种写法 ----

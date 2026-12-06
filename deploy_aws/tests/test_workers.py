@@ -43,6 +43,7 @@ from gherkai_deploy_aws.container import ContainerError, ImageInfo, LocalImageNo
 
 # 部署命令从命令行入口进入的装置在同一个目录里；tools/workers_real_aws/ 按路径载入本文件，这一目录不一定已在 sys.path 上
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _deploy_exits  # noqa: E402
 from _deploy_exits import (  # noqa: E402
     AS_ARRANGED,
     DEVICE_FARM_PROJECT,
@@ -2468,6 +2469,112 @@ def test_cleanup_counts_a_record_that_is_not_standard_json_as_a_reference_when_i
     outcome, _ = _cleanup(aws, NOW)
     assert outcome.deleted == () and arn in _revisions(aws, "novaact")
     assert names.TAG_RETIRED_AT not in _tags(aws, arn)
+
+
+# 对应关系记录合约定、只在末尾多一个键的三种参数（多出的那一段）：NaN 与 4301 位的整数取得到 `revision_arn`、算引用；嵌套十万层的数组
+# 超出解析器可读的层数，取不到、不算引用（ADR 0038「SSM 参数与命名真源」节「对应关系记录的读写」段）。4301 位超出解释器整数位数的
+# 缺省上限（4300 位）。参数按高级层写下：带 4301 位整数的记录超出标准参数的 4096 个字符；嵌套十万层的那一份超出任何一层的上限，只摆得
+# 进 moto
+_ODD_RECORD_TAILS = {"nan": ', "later": NaN', "long-integer": ', "later": ' + "1" * 4301,
+                     "deep-nesting": ', "later": ' + "[" * 100000 + "]" * 100000}
+
+
+def _retired_revision_under_an_odd_record(aws, tail: str, *, data_versions: dict = LOCAL_DV) -> str:
+    """已退休满静默期（3 小时前）、只被 `novaact/login` 那一个参数指着的 revision：参数是一条合约定的记录在末尾的 `}` 之前接上 `tail`。
+    后端的数据版本参数取 `data_versions`（缺省与本方相同）。返回这个 revision 的 ARN（family 里的第 2 个 revision，第 1 个是模板）。"""
+    templates = seed_backend(aws, data_versions=data_versions)
+    arn = _unmapped_retired(aws, templates, retired_at=NOW - timedelta(hours=3))
+    raw = json.dumps(_record("novaact", revision=arn, template=templates["novaact"]))[:-1] + tail + "}"
+    aws.ssm.put_parameter(Name=names.ssm_path(PREFIX, names.worker_variant_key("novaact", "login")), Type="String",
+                          Tier="Advanced", Value=raw)
+    return arn
+
+
+def _skip_on_a_real_account(case: str) -> None:
+    """嵌套十万层的那一份参数超出 SSM 参数任何一层的大小上限，只摆得进 moto：在真实账户上执行这批用例时（`_deploy_exits.REAL_ACCOUNT`）
+    跳过这一格。"""
+    if case == "deep-nesting" and _deploy_exits.REAL_ACCOUNT:
+        pytest.skip("嵌套十万层的参数超出 SSM 参数的大小上限，真实账户上摆不出")
+
+
+def _novaact_revision(number: int) -> str:
+    """本模块的前缀与区域下 novaact family 第 `number` 个 revision 的 ARN（前缀、区域与账号现读本模块的值）。"""
+    return f"arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{PREFIX}novaact-worker:{number}"
+
+
+# 推送另一个 variant（base）的整份标准输出：末尾的清理在前，推送成功的几行在后；只有嵌套过深的那一份让被指着的 revision 不算引用、
+# 满静默期而被回收
+_PUSHED_BASE = ("\n✓ novaact / variant base\n  tag       base\n  digest    sha256:" + "5" * 64 + "\n"
+                "  revision  {revision}\n提交时用 --worker-variant base\n")
+_PUSH_OUTPUT_AFTER_THE_CLEANUP = {
+    "nan": _PUSHED_BASE,
+    "long-integer": _PUSHED_BASE,
+    "deep-nesting": "清理：回收 1 个 revision（{family}:2）\n" + _PUSHED_BASE,
+}
+
+
+@pytest.mark.parametrize("case", list(_ODD_RECORD_TAILS))
+def test_push_worker_cleanup_counts_an_odd_record_as_a_reference_only_when_it_yields_a_revision_arn(aws, case):
+    """`gherkai deploy push-worker acme:img --engine novaact --variant base` 末尾的清理：NaN 与 4301 位整数的那两份取得到 `revision_arn`，
+    被指着的 revision 算引用、不回收，清理不说话；嵌套十万层的那一份取不到，清理照常进行、回收那个满静默期的 revision，不整趟放弃、
+    不带解释器的原话。出口整份比对：退出码 0、标准输出整份、标准错误为空。"""
+    _skip_on_a_real_account(case)
+    _retired_revision_under_an_odd_record(aws, _ODD_RECORD_TAILS[case])
+    got, _rig = _command(["deploy", "push-worker", "acme:img", "--engine", "novaact", "--variant", "base", "--prefix", PREFIX,
+                          "--region", REGION], aws=aws, container=FakeContainer(digests=["sha256:" + "5" * 64]))
+    assert got == Exit(0, _PUSH_OUTPUT_AFTER_THE_CLEANUP[case].format(revision=_novaact_revision(3),
+                                                                     family=f"{PREFIX}novaact-worker"), "")
+
+
+@pytest.mark.parametrize("case", list(_ODD_RECORD_TAILS))
+def test_push_worker_cleanup_keeps_the_revision_an_odd_record_points_at_unless_it_cannot_be_read(aws, case):
+    """同一次推送之后读回 ECS：NaN 与 4301 位整数的那两份所指的 revision 仍为 ACTIVE，退休 tag 已摘掉、血缘 tags 照旧；嵌套十万层的
+    那一份所指的已被回收，ACTIVE 的只剩模板与这次推送注册的那一个。"""
+    _skip_on_a_real_account(case)
+    arn = _retired_revision_under_an_odd_record(aws, _ODD_RECORD_TAILS[case])
+    got, _rig = _command(["deploy", "push-worker", "acme:img", "--engine", "novaact", "--variant", "base", "--prefix", PREFIX,
+                          "--region", REGION], aws=aws, container=FakeContainer(digests=["sha256:" + "5" * 64]))
+    assert got.code == 0, got
+    if case == "deep-nesting":
+        assert _revisions(aws, "novaact") == [_novaact_revision(1), _novaact_revision(3)]
+        return
+    assert _revisions(aws, "novaact") == [_novaact_revision(1), arn, _novaact_revision(3)]
+    assert _tags(aws, arn) == {"gherkai:variant": "login", "gherkai:version": VERSION, "gherkai:digest": "sha256:" + "b" * 64,
+                               "gherkai:template": _novaact_revision(1)}
+
+
+@pytest.mark.parametrize("case", list(_ODD_RECORD_TAILS))
+def test_list_workers_json_lists_the_revision_of_an_odd_record_as_pending_only_when_it_cannot_be_read(aws, case):
+    """`gherkai deploy list-workers --json`：三份记录按记录读都读不懂、不列为 variant；NaN 与 4301 位整数的那两份所指的 revision 算引用、
+    不列为待清理，嵌套十万层的那一份所指的列为已退休待清理。三种都以 0 结束、标准错误为空，整个标准输出是一个文档。注册时刻经钩子壳去掉
+    （moto 本来就不返回它），真实账户上同样摆得出。"""
+    _skip_on_a_real_account(case)
+    # 后端的 worker 协议版本写成 7：文档里的那一项是命令开头读到的值（list-workers 开头只比云端后端接口版本）
+    arn = _retired_revision_under_an_odd_record(aws, _ODD_RECORD_TAILS[case],
+                                                data_versions={**LOCAL_DV, names.WORKER_PROTOCOL_FIELD: 7})
+    ecs = HookedEcs(aws.ecs, registered_at={arn: NO_REGISTERED_AT})
+    got, _rig = _command(["deploy", "list-workers", "--json", "--prefix", PREFIX, "--region", REGION],
+                         aws=workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb))
+    pending = ([{"revision_arn": arn, "reason": "retired", "variant": "login", "retired_at": "2026-09-08T09:00:00+00:00",
+                 "registered_at": None}] if case == "deep-nesting" else [])
+    assert (got.code, _typed(json.loads(got.out)), got.err) == (0, _typed({
+        "prefix": PREFIX, "backend_worker_protocol_version": 7, "default_variant": None,
+        "engines": {
+            "novaact": {"family": f"{PREFIX}novaact-worker", "ecr_repo": f"{PREFIX}novaact-worker", "variants": [],
+                        "pending_cleanup": pending},
+            "midscene": {"family": f"{PREFIX}midscene-worker", "ecr_repo": f"{PREFIX}midscene-worker", "variants": [],
+                         "pending_cleanup": []},
+        },
+    }), "")
+
+
+def _typed(value):
+    """解码出的 JSON 值连同每一个标量的类型：对象逐键、数组逐项展开，标量写成 (类型, 值)。按它比，7 与 7.0、1 与 True 都不相等。"""
+    if isinstance(value, dict):
+        return {key: _typed(v) for key, v in value.items()}
+    if isinstance(value, list):
+        return [_typed(v) for v in value]
+    return type(value), value
 
 
 @pytest.mark.parametrize("key", STRAY_RECORD_KEYS)

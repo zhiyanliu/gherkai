@@ -16,7 +16,11 @@
 按 PEP 446 本来不可继承。
 
 消息一律是一行 JSON：以换行结束，正文里的换行都已转义。协议严格一问一答，一方读到一行之前另一方不会再写，所以读一行时换行之后
-不会有别的字节。两端是同一个安装包、同一个解释器，消息不带版本号；解码只认各自固定的键集，形态不对抛 ValueError。
+不会有别的字节。两端是同一个安装包、同一个解释器，消息不带版本号。解码核这一行能不能读、形态对不对：按 UTF-8 严格解码、按标准 JSON
+读，是 JSON 对象、键恰为这种消息的键集，`AdvancerInput` 的 `jobs` 是数组、其中每个 job 过得了 definition 的结构校验；其余字段的取值
+（类型、时刻的写法）不在这里核，两端由同一组编码函数写出。上面几条有一条不成立、或一行之后还有字节，抛 `HandoffUnreadable`，四个读入口
+（两种后台进程读输入、submit 读两种回报）据它以一句说明结束，不以回溯结束（ADR 0037 决策 7「标准 JSON」条：读不成的归这个读入口已有的
+「读不出」一类）。
 
 本模块只依赖标准库与 core：两端的入口在 cli，起隧道与轮询在 `tunnel` 与 `tunnel_host`，这里只管消息与描述符。
 """
@@ -31,6 +35,7 @@ import tempfile
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
+from gherkai_core.errors import DefinitionContractError
 from gherkai_core.model import Job
 from gherkai_core.serialize import job_from_dict, job_to_dict
 from gherkai_core.wire import UnreadableJsonValue, read_record_json
@@ -105,27 +110,44 @@ def _encode(d: dict) -> bytes:
     return (json.dumps(d, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
 
 
+# 解码所核的形态不对（不是对象、键不符、jobs 不是数组、job 过不了 definition 的结构校验）与一行之后还有字节，给使用者的同一句：键名与
+# 取值只在异常文字里
+FORM_UNREADABLE = "不完整或形态不对"
+
+
+class HandoffUnreadable(ValueError):
+    """一行交接消息读不出：不是 UTF-8 编码的文本、按标准 JSON 读不成、不合解码所核的形态（见模块头），或一行之后还有字节。
+
+    `said` 是陈述是哪一种的半句，读入口把它接在自己的主语之后拼成给使用者的那一句（如「输入不是 UTF-8 编码的文本」「提交结果里有不成对的
+    代理项」）：文法不对或有 NaN 一类字面量、嵌套超出解析器能读的层数的说不是合法的 JSON；文法合法而读不成的三种（读成无穷的数字、不成对的
+    代理项、超出可读范围的整数）各说各的；形态不对的都是 `FORM_UNREADABLE`。`str()` 另带消息名，形态不对时还带键名与取值，只供诊断、
+    不进说明；解码器与解析器的报错原文留在异常链上。"""
+
+    def __init__(self, message: str, said: str) -> None:
+        super().__init__(message)
+        self.said = said
+
+
 def _decode(line: bytes, cls: type) -> dict:
     """一行交接消息 → 键恰为 cls 各字段的 dict。按 UTF-8 严格解码、按标准 JSON 读（`wire.read_record_json`，ADR 0037 决策 7「读的
-    一方」的「标准 JSON」条），读不成与形态不对都抛 ValueError。读不成时说明照实写是哪一种：不是 UTF-8 编码的文本；文法不对或有 NaN
-    一类字面量的说不是合法的 JSON；文法合法而读不成的三种（读成无穷的数字、不成对的代理项、超出可读范围的整数）各说各的。解码器与
-    解析器的报错原文留在异常链上、不进说明。"""
+    一方」的「标准 JSON」条），读不成与形态不对都抛 `HandoffUnreadable`，说明照实写是哪一种（见它的说明）。"""
     what = cls.__name__
     try:
         text = line.decode("utf-8")
     except UnicodeDecodeError as e:
-        raise ValueError(f"交接消息 {what} 不是 UTF-8 编码的文本") from e
+        raise HandoffUnreadable(f"交接消息 {what} 不是 UTF-8 编码的文本", "不是 UTF-8 编码的文本") from e
     try:
         d = read_record_json(text)
     except UnreadableJsonValue as e:
-        raise ValueError(f"交接消息 {what} 里{e}") from e
+        raise HandoffUnreadable(f"交接消息 {what} 里{e}", f"里{e}") from e
     except ValueError as e:
-        raise ValueError(f"交接消息 {what} 不是合法的 JSON") from e
+        raise HandoffUnreadable(f"交接消息 {what} 不是合法的 JSON", "不是合法的 JSON") from e
     if not isinstance(d, dict):
-        raise ValueError(f"交接消息 {what} 须为 JSON 对象，现为 {type(d).__name__}")
+        raise HandoffUnreadable(f"交接消息 {what} 须为 JSON 对象，现为 {type(d).__name__}", FORM_UNREADABLE)
     want = {f.name for f in fields(cls)}
     if set(d) != want:
-        raise ValueError(f"交接消息 {what} 的键不符：缺 {sorted(want - set(d))}，多 {sorted(set(d) - want)}")
+        raise HandoffUnreadable(f"交接消息 {what} 的键不符：缺 {sorted(want - set(d))}，多 {sorted(set(d) - want)}",
+                                FORM_UNREADABLE)
     return d
 
 
@@ -138,12 +160,17 @@ def encode_advancer_input(x: AdvancerInput) -> bytes:
 
 
 def decode_advancer_input(line: bytes) -> AdvancerInput:
-    """job 经 `job_from_dict` 读回，读时恒做 definition 的结构校验：形态不对抛 DefinitionContractError（ValueError 的子类）。"""
+    """job 经 `job_from_dict` 读回，读时恒做 definition 的结构校验：形态不对（DefinitionContractError）同样抛 `HandoffUnreadable`，
+    原错误留在异常链上。"""
     d = _decode(line, AdvancerInput)
     jobs = d["jobs"]
     if not isinstance(jobs, list):
-        raise ValueError(f"交接消息 AdvancerInput 的 jobs 须为数组，现为 {type(jobs).__name__}")
-    return AdvancerInput(**{**d, "jobs": tuple(job_from_dict(j) for j in jobs)})
+        raise HandoffUnreadable(f"交接消息 AdvancerInput 的 jobs 须为数组，现为 {type(jobs).__name__}", FORM_UNREADABLE)
+    try:
+        decoded = tuple(job_from_dict(j) for j in jobs)
+    except DefinitionContractError as e:
+        raise HandoffUnreadable(f"交接消息 AdvancerInput 的 job 形态不对：{e}", FORM_UNREADABLE) from e
+    return AdvancerInput(**{**d, "jobs": decoded})
 
 
 def encode_advancer_report(r: AdvancerReport) -> bytes:
@@ -178,9 +205,9 @@ def decode_watch_report(line: bytes) -> WatchReport:
 def read_line(fd: int) -> bytes:
     """从原始描述符分块读到第一个换行，返回含结尾换行的这一行；换行之前读到文件结束（对端没交完就关了写端）返回 b""。
 
-    返回值保留换行，空字节串因此只表示文件结束。读到的块里换行之后还有字节即抛 ValueError：协议一问一答，
-    出现了说明协议被破坏。同一条管道上先后交来的两行（云端守护进程的标准输入：先是输入，收到回报之后才有 run 的标识）
-    各读一次，前一次不会读走后一行。"""
+    返回值保留换行，空字节串因此只表示文件结束。读到的块里换行之后还有字节即抛 `HandoffUnreadable`（形态不对）：协议一问一答，
+    出现了说明协议被破坏，读入口与读到读不出的一行同样处理。同一条管道上先后交来的两行（云端守护进程的标准输入：先是输入，收到回报
+    之后才有 run 的标识）各读一次，前一次不会读走后一行。"""
     buf = bytearray()
     while True:
         chunk = os.read(fd, _READ_CHUNK)
@@ -192,7 +219,7 @@ def read_line(fd: int) -> bytes:
         if i < 0:
             continue
         if i != len(buf) - 1:
-            raise ValueError(f"交接消息之后还有 {len(buf) - i - 1} 个字节：一方读到一行之前另一方不应再写")
+            raise HandoffUnreadable(f"交接消息之后还有 {len(buf) - i - 1} 个字节：一方读到一行之前另一方不应再写", FORM_UNREADABLE)
         return bytes(buf)
 
 

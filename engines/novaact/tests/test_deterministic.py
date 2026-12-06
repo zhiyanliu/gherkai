@@ -72,11 +72,13 @@ def test_no_named_groups_empty_dict():
 
 
 def test_missing_metadata_fails_loud():
-    """description/example 必填（ADR 0036：注册即暴露，缺元数据意味着能力不可发现，fail-loud）。"""
-    with pytest.raises(TypeError):
-        d.deterministic(r"x")  # 旧签名（无元数据）直接不成立
-    with pytest.raises(ValueError, match="description/example"):
-        d.deterministic(r"x", description="", example="y")
+    """description/example 必填（ADR 0036：注册即暴露，缺元数据意味着能力不可发现，fail-loud）。「缺」指没有给出或是空串：两项都省略
+    与给空串抛的是同一种异常、同一句。"""
+    said = "deterministic('x') 注册缺 description/example：两者必填——缺了这条 step 不会出现在能力清单里，feature 作者发现不了它"
+    for kwargs in ({}, {"description": "", "example": "y"}):
+        with pytest.raises(ValueError) as e:
+            d.deterministic(r"x", **kwargs)
+        assert (type(e.value), str(e.value)) == (ValueError, said), kwargs
 
 
 def test_list_registry_reflects_registrations():
