@@ -1584,9 +1584,9 @@
     "semantic_hash": ""
   },
   "CONTRIBUTING.md": {
-    "mtime": 1796589405.7647524,
-    "seen": 1796590404.804874,
-    "ast_hash": "3fbaf092c9f40afb2c4bcad5499ff06f",
+    "mtime": 1796595503.8379066,
+    "seen": 1796596709.4733598,
+    "ast_hash": "e45c0655343c9a39805069d4820d0f19",
     "semantic_hash": ""
   },
   "docs/README.md": {
@@ -3444,9 +3444,9 @@
     "semantic_hash": ""
   },
   "deploy_aws/tests/_deploy_exits.py": {
-    "mtime": 1796589405.7723308,
-    "seen": 1796590404.804723,
-    "ast_hash": "2323b32eff4da0b1adb82004b33eb5e8",
+    "mtime": 1796595481.1703546,
+    "seen": 1796596709.4732108,
+    "ast_hash": "a71b2b64b9ae293593127037c061e246",
     "semantic_hash": ""
   },
   "deploy_aws/tests/test_deploy_exits.py": {
@@ -3525,6 +3525,24 @@
     "mtime": 1796593986.6922522,
     "seen": 1796594109.0081012,
     "ast_hash": "ae849d6689c8bb48a3c85eab83a22497",
+    "semantic_hash": ""
+  },
+  "cli/tests/_case_forms.py": {
+    "mtime": 1796595481.169859,
+    "seen": 1796596709.47311,
+    "ast_hash": "ece0c44204e94e8a28aef0ff7f87b6dc",
+    "semantic_hash": ""
+  },
+  "cli/tests/test_case_forms.py": {
+    "mtime": 1796595481.1701849,
+    "seen": 1796596709.4731221,
+    "ast_hash": "63a39715696a68a39f903c8610502a98",
+    "semantic_hash": ""
+  },
+  "cli/tests/case_forms_pending.txt": {
+    "mtime": 1796595481.170079,
+    "seen": 1796596709.473366,
+    "ast_hash": "f753fbaf06601c0d7d774d9c60a12f95",
     "semantic_hash": ""
   },
   "engines/midscene/package-lock.json": {

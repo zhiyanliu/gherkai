@@ -332,7 +332,12 @@ def deploy_main(argv: Sequence[str], *, release: str | None, entry_point: str = 
     部署 provider 的 entry point 名取 `entry_point`。不装任何边界上的替身：给自己的夹具已经摆好 AWS、cdk、容器引擎与 Device Farm 的
     测试文件用，新写的用例用 `DeployRig.run`。返回值同 `cli_exit`。
 
-    例：`assert deploy_main(["deploy", "--diff", "--vpc", "new"], release="1.4.0", entry_point="aws-front").code == 0`
+    例（在 test_provider.py 摆好的夹具里执行，后端没有 Device Farm 项目记录）：
+
+        got = deploy_main(["deploy", "--diff", "--vpc", "new"], release="1.4.0", entry_point="aws-front")
+        assert got == Exit(0, "", "提示：后端没有 Device Farm 项目记录（SSM 参数 /gherkai-backend/device-farm-project），用于计算变更集的"
+                                  "模板按未启用设备支持生成、不含设备支持相关的授权与项目 ARN 参数；用有 Device Farm 权限的凭证执行 "
+                                  "`gherkai deploy` 时会先按名称 gherkai-devices 找回或建立项目，实际变更会比这里多出这两部分。\\n")
     """
     import gherkai_cli.__main__ as cli_main
     from gherkai_cli import deploy as front
@@ -406,7 +411,12 @@ class DeployRig:
     def run(self, argv: Sequence[str]) -> Exit:
         """装上替身，从命令行的 main 执行一次 `gherkai <argv>`，撤回替身，返回整份出口（`_exits.Exit`）。
 
-        例：`assert rig.run(["deploy", "list-workers", "--json", "--prefix", P, "--region", R]).code == 0`
+        例（`rig = DeployRig(release="1.4.0")`，`mock_aws` 里还没有部署这个前缀的后端）：
+
+            with mock_aws():
+                got = rig.run(["deploy", "list-workers", "--json", "--prefix", "dx-", "--region", "us-east-1"])
+            assert got == Exit(2, "", "在区域 us-east-1 的 /dx-backend/data-versions 读不到这个后端记下的数据版本（这个前缀与区域下也"
+                                      "没有记下发行版本）。本机 gherkai 1.4.0 的云端后端接口版本是 1。数据版本相同的两方才能一起使用。\\n")
         """
         _require_moto()
         try:
