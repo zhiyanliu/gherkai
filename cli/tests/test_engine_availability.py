@@ -28,7 +28,7 @@ from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose
 
 from _doctor_rows import doc as _doc, human as _human
-from _exits import Exit, Table, Tree, WorkerExit, cli_exit, json_lines, parse_output, process_exit, written_so_far
+from _exits import Exit, Table, Tree, WorkerExit, cli_exit, json_doc, json_lines, parse_output, process_exit, written_so_far
 from _inline_children import inline_children  # noqa: F401 —— 夹具：本机 submit 启动的后台推进进程在线程里执行
 
 # 收集期取到的真实现：conftest 的 autouse 替身在用例运行时才装上
@@ -424,21 +424,20 @@ def test_working_directory_from_the_locator_is_reported_by_both_entries_whether_
     reason = None if wd_exists else (f"引擎 novaact 的 worker 起不来（[Errno 2] No such file or directory: '{wd}'）——用的是"
                                      "「env GHERKAI_WORKER_NOVAACT_CMD」，该命令不可执行或工作目录不可用？")
     want = {
-        "list-engines --json": Exit(0, _json_text([_midscene_not_listed(), {
+        "list-engines --json": (0, [_midscene_not_listed(), {
             "engine": "novaact", "available": wd_exists, "cmd": launch, "cwd": str(wd), "source": "env GHERKAI_WORKER_NOVAACT_CMD",
-            "hint": None, "reason": reason}]), ""),
+            "hint": None, "reason": reason}], ""),
         "list-engines": (0, [_LISTING_HEAD, Table(_LISTING_COLUMNS, [
             ["midscene", "未定位到", "-", "-", _NOT_FOUND_HINTS["midscene"]],
             ["novaact", "可用" if wd_exists else "不可用", f"{' '.join(launch)}（工作目录 {wd}）", "env GHERKAI_WORKER_NOVAACT_CMD",
              "-" if wd_exists else reason]])], ""),
-        "doctor --json": Exit(0 if wd_exists else 2, _json_text(
-            _novaact_doctor(f"{' '.join(launch)}（env GHERKAI_WORKER_NOVAACT_CMD；工作目录 {wd}）", reason)), ""),
+        "doctor --json": (0 if wd_exists else 2,
+                          _novaact_doctor(f"{' '.join(launch)}（env GHERKAI_WORKER_NOVAACT_CMD；工作目录 {wd}）", reason), ""),
     }[command]
     spawned = _record_spawns(monkeypatch)
     got = cli_exit(command.split())
-    if command == "list-engines":
-        got = (got.code, parse_output(got.out), got.err)
-    assert (got, spawned) == (want, [(launch + ["--capabilities"], None)])
+    shown = parse_output(got.out) if command == "list-engines" else json_doc(got.out)
+    assert ((got.code, shown, got.err), spawned) == (want, [(launch + ["--capabilities"], None)])
 
 
 def test_every_entry_judges_engines_through_the_one_check(tmp_path, monkeypatch, worker_env):
@@ -505,9 +504,9 @@ def test_override_that_cannot_be_parsed_and_bad_timeout_keep_each_entry_order(tm
         "list-deterministic": Exit(2, "", f"list-deterministic 失败：{timeout}\n"),
     }, [])
     got = cli_exit(["list-engines", "--json"])
-    assert (got.code, *_json_document(got.out), got.err) == (0, [
+    assert (got.code, json_doc(got.out), got.err) == (0, [
         _listed_engine(tmp_path, "midscene", "available"),
-        {"engine": "novaact", "available": False, "cmd": None, "cwd": None, "source": None, "hint": override, "reason": None}], "\n", "")
+        {"engine": "novaact", "available": False, "cmd": None, "cwd": None, "source": None, "hint": override, "reason": None}], "")
 
 
 # 停下的入口转述 worker 非零退出之后另起一行写的两种成因（ADR 0036「5.」末段）。照现文手写，期望不取自生产代码
@@ -904,12 +903,6 @@ def _novaact_asked(tmp_path: Path, state: str) -> list:
     return [] if state == "timeout_bad" else [(_novaact_launch(tmp_path, state) + ["--capabilities"], None)]
 
 
-def _json_text(value) -> str:
-    """--json 的整个标准输出：缩进两格、中文不转义的一份文档，末尾一个换行。由测试一侧的标准库排版，与实际输出逐字比，布尔、整数与
-    null 各按自己的写法比。"""
-    return json.dumps(value, ensure_ascii=False, indent=2) + "\n"
-
-
 def _with_duration_as_shape(out: str) -> str:
     """run 的人读结果第三行是调度器以单调时钟量出的总墙钟时长，用例固定不了：核它是「├── 总墙钟时长: <数字>.<一位数字>s」，换成
     「├── 总墙钟时长: <时长>」之后与期望逐字比，其余各行不动。"""
@@ -946,7 +939,7 @@ def test_local_doctor_reports_the_only_located_engine_as_usable_or_gives_its_rea
     monkeypatch.chdir(tmp_path)
     spawned = _record_spawns(monkeypatch)
     got = cli_exit(["doctor", "--json"])
-    assert (got, spawned) == (Exit(0 if state == "available" else 2, _json_text(_single_engine_doctor(tmp_path, state)), ""),
+    assert (got.code, json_doc(got.out), got.err, spawned) == (0 if state == "available" else 2, _single_engine_doctor(tmp_path, state), "",
                               _novaact_asked(tmp_path, state))
 
 
@@ -967,7 +960,7 @@ def test_list_engines_json_gives_the_same_reason_for_each_state_of_the_only_loca
               {"engine": "novaact", "available": state == "available", "cmd": _novaact_launch(tmp_path, state), "cwd": None,
                "source": "env GHERKAI_WORKER_NOVAACT_CMD", "hint": None,
                "reason": None if state == "available" else _novaact_reason(tmp_path, state)}]
-    assert (got, spawned) == (Exit(0, _json_text(listed), ""), _novaact_asked(tmp_path, state))
+    assert (got.code, json_doc(got.out), got.err, spawned) == (0, listed, "", _novaact_asked(tmp_path, state))
 
 
 @pytest.mark.parametrize("state", ["available", "timeout_bad", "nonobject", "noschema", "badkeys"])
@@ -1040,7 +1033,7 @@ def test_doctor_and_list_engines_ask_each_located_engine_once_with_the_given_ste
                 {"engine": "midscene", "available": False, "cmd": None, "cwd": None, "source": None,
                  "hint": _NOT_FOUND_HINTS["midscene"], "reason": None},
                 found["novaact"]]
-    assert (got, spawned) == (Exit(0, _json_text(want), ""),
+    assert (got.code, json_doc(got.out), got.err, spawned) == (0, want, "",
                               [(_fake_launch(tmp_path, e) + ["--capabilities"], resolved) for e in engines])
 
 
@@ -1116,14 +1109,14 @@ def test_engine_not_located_is_reported_with_the_locator_hint_and_is_not_asked(n
     monkeypatch.chdir(tmp_path)
     hint = _NOT_FOUND_HINTS["novaact"] if nova == "missing" else _override_unparsable("novaact")
     if command == "list-engines":
-        want = Exit(0, _json_text([_midscene_not_listed(), {"engine": "novaact", "available": False, "cmd": None, "cwd": None,
-                                                            "source": None, "hint": hint, "reason": None}]), "")
+        want = (0, [_midscene_not_listed(), {"engine": "novaact", "available": False, "cmd": None, "cwd": None, "source": None,
+                                             "hint": hint, "reason": None}], "")
     else:
-        want = Exit(2, _json_text(_doc([*_DOCTOR_LEADING_ROWS, ("-", "engines.midscene", False, _NOT_FOUND_HINTS["midscene"]),
-                                        ("-", "engines.novaact", False, hint), _NO_ENGINE_USABLE_ROW, _NO_STEPS_DIR_ROW, _REGION_ROW],
-                                       False)), "")
+        want = (2, _doc([*_DOCTOR_LEADING_ROWS, ("-", "engines.midscene", False, _NOT_FOUND_HINTS["midscene"]),
+                         ("-", "engines.novaact", False, hint), _NO_ENGINE_USABLE_ROW, _NO_STEPS_DIR_ROW, _REGION_ROW], False), "")
     spawned = _record_spawns(monkeypatch)
-    assert (cli_exit([command, "--json"]), spawned) == (want, [])
+    got = cli_exit([command, "--json"])
+    assert ((got.code, json_doc(got.out), got.err), spawned) == (want, [])
 
 
 # ---- 聚合项 engines.any 由各引擎行推出，决定查本机的 doctor 的退出码（ADR 0041 决策四 engines 一条）----
@@ -1178,7 +1171,7 @@ def test_local_doctor_aggregate_row_is_derived_from_the_engine_rows_and_sets_the
     asked = [(_capabilities_spawn(tmp_path, engine, mode), None) for engine, mode in (("midscene", mid), ("novaact", nova))
              if mode != "missing"]
     if form == "json":
-        assert (got, spawned) == (Exit(0 if ok else 2, _json_text(_doc(rows, ok)), ""), asked)
+        assert (got.code, json_doc(got.out), got.err, spawned) == (0 if ok else 2, _doc(rows, ok), "", asked)
     else:
         assert ((got.code, parse_output(got.out), got.err), spawned) == (
             (2, _human(rows, "自检有失败项（✗ 为必修；- 为可选能力缺失）"), ""), asked)
@@ -1280,7 +1273,7 @@ def test_self_description_with_a_number_that_cannot_be_read_is_unavailable_at_ev
     rc, out, err = outcome(["list-engines", "--json"])
     assert (rc, err) == (0, "")
     script = str(tmp_path / "fake_worker.py")
-    assert json.loads(out) == [
+    assert json_doc(out) == [
         {"engine": "midscene", "available": True, "cmd": [sys.executable, script, "ok", "midscene"], "cwd": None,
          "source": "env GHERKAI_WORKER_MIDSCENE_CMD", "hint": None, "reason": None},
         {"engine": "novaact", "available": False, "cmd": [sys.executable, script, state, "novaact"], "cwd": None,
@@ -1340,14 +1333,14 @@ def test_self_description_whose_pattern_has_lone_surrogates_is_used_at_every_ent
     rc, out, err = outcome(["list-engines", "--json"])
     assert (rc, err) == (0, "")
     script = str(tmp_path / "fake_worker.py")
-    assert json.loads(out) == [
+    assert json_doc(out) == [
         {"engine": "midscene", "available": True, "cmd": [sys.executable, script, "ok", "midscene"], "cwd": None,
          "source": "env GHERKAI_WORKER_MIDSCENE_CMD", "hint": None, "reason": None},
         {"engine": "novaact", "available": True, "cmd": [sys.executable, script, "caps_astral_pattern", "novaact"], "cwd": None,
          "source": "env GHERKAI_WORKER_NOVAACT_CMD", "hint": None, "reason": None}]
     rc, out, err = outcome(["list-deterministic", "--engine", "novaact", "--json"])
     assert (rc, err) == (0, "")
-    assert json.loads(out) == {"engine": "novaact", "deterministic_steps": [
+    assert json_doc(out) == {"engine": "novaact", "deterministic_steps": [
         {"pattern": _ASTRAL_PATTERN, "description": "输入一个表情", "example": "When 输入表情 x",
          "available_targets": [{"device": "desktop", "ui_kinds": ["web"]}]}]}
 
@@ -1390,7 +1383,7 @@ def test_self_description_whose_step_entry_is_malformed_is_out_of_contract(state
     rc, out, err = outcome(["list-engines", "--json"])
     assert (rc, err) == (0, "")
     script = str(tmp_path / "fake_worker.py")
-    assert json.loads(out) == [
+    assert json_doc(out) == [
         {"engine": "midscene", "available": True, "cmd": [sys.executable, script, "ok", "midscene"], "cwd": None,
          "source": "env GHERKAI_WORKER_MIDSCENE_CMD", "hint": None, "reason": None},
         {"engine": "novaact", "available": False, "cmd": [sys.executable, script, state, "novaact"], "cwd": None,
@@ -1662,7 +1655,7 @@ def test_doctor_tail_line_follows_the_kind_of_miss_not_its_wording(kind, form, t
     rows = _rows_with_midscene_available(tmp_path, ("-", "engines.novaact", False, hint))
     if form == "json":
         got = cli_exit(["doctor", "--json"])
-        assert (got.code, *_json_document(got.out), got.err) == (0, _doc(rows, True), "\n", "")
+        assert (got.code, json_doc(got.out), got.err) == (0, _doc(rows, True), "")
     else:
         got = cli_exit(["doctor"])
         assert (got.code, parse_output(got.out), got.err) == (0, _human(rows, *tail), "")
@@ -1690,7 +1683,7 @@ def test_list_engines_reads_the_project_config_and_steps_dir(given, tmp_path, mo
       --capabilities 一次，带的 GHERKAI_STEPS_DIR 是按取值顺序选中的那个目录解析之后的绝对路径；
     - 配置文件给的 steps-dir 不是目录（--json 与人读两种形态）、配置文件有不认识的键、--config 指向的文件不存在：在入口以退出码 2 结束，
       标准输出为空，标准错误是点名配置文件（或 --config 给的路径）解析之后的绝对路径的一句，一个子进程也没有起。
-    退出码、标准输出（--json 是文档与它之后剩下的文字）、标准错误与起的子进程都整份比对，期望照输入手写。"""
+    退出码、标准输出（--json 恰是一份文档加一个换行，按值连同类型比）、标准错误与起的子进程都整份比对，期望照输入手写。"""
     worker_env("novaact", "available")
     proj = tmp_path / "proj"
     (proj / "my-steps").mkdir(parents=True)
@@ -1703,8 +1696,8 @@ def test_list_engines_reads_the_project_config_and_steps_dir(given, tmp_path, mo
     got = cli_exit(["list-engines", *(a.format(tmp=tmp_path) for a in args)])
     if given in ("config-steps-dir", "option-over-config"):
         steps = proj / "my-steps" if given == "config-steps-dir" else tmp_path / "other-steps"
-        assert (got.code, *_json_document(got.out), got.err, spawned) == (
-            0, [_listed_engine(tmp_path, "midscene", "missing"), _listed_engine(tmp_path, "novaact", "available")], "\n", "",
+        assert (got.code, json_doc(got.out), got.err, spawned) == (
+            0, [_listed_engine(tmp_path, "midscene", "missing"), _listed_engine(tmp_path, "novaact", "available")], "",
             [(_capabilities_spawn(tmp_path, "novaact", "available"), str(steps.resolve()))])
         return
     toml = (proj / "gherkai.toml").resolve()
@@ -1745,15 +1738,16 @@ def _listed_engine(tmp_path: Path, engine: str, mode: str) -> dict:
 def test_list_engines_human_table_shows_each_state_with_its_reason_or_hint(nova, mid, tmp_path, monkeypatch, worker_env):
     """人读形态每个引擎恰好一行、三种状态之一：可用的说明列是「-」，不可用的写原因（与 --json 的 reason 同一句：协议版本不同，或 worker
     被问能力自述时以退出码 3 结束），没有定位到的写处置指引（两个引擎各有一格，两个都没装时两格同在：安装的命令，与用这个引擎自己的
-    环境变量显式指向 worker）；退出码 0，标准错误为空。两种形态都整份比对：人读形态是说明行与解析出的整张表，--json 是整个标准输出的
-    原文（布尔与 null 按各自的写法比，文档之后只有一个换行）；期望按摆好的状态手写（拉起命令按假 worker 的路径拼出）。"""
+    环境变量显式指向 worker）；退出码 0，标准错误为空。两种形态都整份比对：人读形态是说明行与解析出的整张表，--json 是整个标准输出
+    读出的那一份文档（文档之后只有一个换行，按值连同类型比，布尔与 null 分得开）；期望按摆好的状态手写（拉起命令按假 worker 的
+    路径拼出）。"""
     worker_env("novaact", nova)
     worker_env("midscene", mid)
     monkeypatch.chdir(tmp_path)
     expected = [_listed_engine(tmp_path, "midscene", mid), _listed_engine(tmp_path, "novaact", nova)]
 
     got = cli_exit(["list-engines", "--json"])
-    assert got == Exit(0, _json_text(expected), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, expected, "")
 
     rows = [[e["engine"], "可用" if e["available"] else ("未定位到" if e["cmd"] is None else "不可用"),
              " ".join(e["cmd"]) if e["cmd"] else "-", e["source"] or "-", "-" if e["available"] else (e["reason"] or e["hint"])]
@@ -1982,13 +1976,14 @@ def test_blank_working_directory_override_counts_as_not_given(blank, command, tm
     monkeypatch.chdir(tmp_path)
     launch = [sys.executable, str(tmp_path / "fake_worker.py"), "ok", "novaact"]
     want = {
-        "list-engines --json": Exit(0, _json_text([_midscene_not_listed(), {
+        "list-engines --json": (0, [_midscene_not_listed(), {
             "engine": "novaact", "available": True, "cmd": launch, "cwd": None, "source": "env GHERKAI_WORKER_NOVAACT_CMD", "hint": None,
-            "reason": None}]), ""),
-        "doctor --json": Exit(0, _json_text(_novaact_doctor(f"{' '.join(launch)}（env GHERKAI_WORKER_NOVAACT_CMD）", None)), ""),
+            "reason": None}], ""),
+        "doctor --json": (0, _novaact_doctor(f"{' '.join(launch)}（env GHERKAI_WORKER_NOVAACT_CMD）", None), ""),
     }[command]
     spawned = _record_spawns(monkeypatch)
-    assert (cli_exit(command.split()), spawned) == (want, [(launch + ["--capabilities"], None)])
+    got = cli_exit(command.split())
+    assert ((got.code, json_doc(got.out), got.err), spawned) == (want, [(launch + ["--capabilities"], None)])
 
 
 # ---- steps 组与 steps 目录有误（ADR 0041 决策四「未查是单独一种结果」条与「组件与归属」的 steps、engines 两条，决策三 list-engines
@@ -2025,7 +2020,7 @@ def test_local_doctor_with_a_steps_dir_that_does_not_exist_asks_no_engine(nova, 
     rows = [*_DOCTOR_LEADING_ROWS, *engines, ("✗", "steps.dir", True, f"--steps-dir='{given}' {_STEPS_DIR_NOT_A_DIRECTORY}"), _REGION_ROW]
     spawned = _record_spawns(monkeypatch)
     got = cli_exit(["doctor", "--json", "--steps-dir", str(given)])
-    assert (got, spawned) == (Exit(2, _json_text(_doc(rows, False)), ""), [])
+    assert (got.code, json_doc(got.out), got.err, spawned) == (2, _doc(rows, False), "", [])
 
 
 def _broken_steps_state(tmp_path: Path, worker_env) -> str:
@@ -2056,7 +2051,7 @@ def test_local_doctor_reports_an_engine_whose_steps_fail_to_load_as_unavailable_
             ("✓", "steps.load.midscene", False, "2 条确定性 step（含内建）"), _REGION_ROW]
     spawned = _record_spawns(monkeypatch)
     got = cli_exit(["doctor", "--json", "--steps-dir", str(tmp_path / "proj-steps")])
-    assert (got, spawned) == (Exit(0, _json_text(_doc(rows, True)), ""),
+    assert (got.code, json_doc(got.out), got.err, spawned) == (0, _doc(rows, True), "",
                               [(_capabilities_spawn(tmp_path, "midscene", "available"), steps),
                                (_capabilities_spawn(tmp_path, "novaact", "steps_broken"), steps)])
 
@@ -2105,7 +2100,8 @@ def test_doctor_rejects_a_steps_dir_that_is_an_existing_regular_file(given, tmp_
             ("·", "engines.any", False, _UNCHECKED),
             ("✗", "steps.dir", True, f"{origin}='{value}' {_STEPS_DIR_NOT_A_DIRECTORY}"), _REGION_ROW]
     spawned = _record_spawns(monkeypatch)
-    assert (cli_exit(argv), spawned) == (Exit(2, _json_text(_doc(rows, False)), ""), [])
+    got = cli_exit(argv)
+    assert (got.code, json_doc(got.out), got.err, spawned) == (2, _doc(rows, False), "", [])
 
 
 def test_install_hint_on_every_exit_is_the_install_command(tmp_path, monkeypatch, capsys, worker_env):
@@ -2152,8 +2148,9 @@ def test_doctor_load_rows_give_each_available_engine_its_own_step_count(tmp_path
             ("✓", "steps.load.midscene", False, "2 条确定性 step（含内建）；无 steps/ 目录，仅内建"),
             ("✓", "steps.load.novaact", False, "1 条确定性 step（含内建）；无 steps/ 目录，仅内建"), _REGION_ROW]
     spawned = _record_spawns(monkeypatch)
-    assert (cli_exit(["doctor", "--json"]), spawned) == (
-        Exit(0, _json_text(_doc(rows, True)), ""),
+    got = cli_exit(["doctor", "--json"])
+    assert (got.code, json_doc(got.out), got.err, spawned) == (
+        0, _doc(rows, True), "",
         [(_capabilities_spawn(tmp_path, "midscene", "extra_step"), None), (_capabilities_spawn(tmp_path, "novaact", "available"), None)])
 
 
@@ -2197,12 +2194,6 @@ def _rows_with_midscene_available(tmp_path: Path, novaact: tuple) -> list:
             ("✓", "steps.dir", False, "无 steps/ 目录：只有内建确定性 step"),
             ("✓", "steps.load.midscene", False, "1 条确定性 step（含内建）；无 steps/ 目录，仅内建"),
             _REGION_ROW]
-
-
-def _json_document(out: str) -> tuple[object, str]:
-    """`--json` 的标准输出读成（开头的那一个 JSON 文档, 它之后剩下的文字）：剩下的应当只有一个换行，文档前后多出的空行也看得见。"""
-    document, end = json.JSONDecoder().raw_decode(out)
-    return document, out[end:]
 
 
 def _naming_expectation(tmp_path: Path, nova: str, mid: str, steps: str) -> tuple[int, list, list[str], list]:
@@ -2255,8 +2246,9 @@ def test_local_doctor_names_unusable_engines_after_the_table_only_in_a_passing_h
     """查本机的 doctor 以人读形态、退出码 0 结束，而有定位到却不可用的引擎（协议版本不同）或显式覆写解析不了的引擎时，检查表之后、总评
     一行之前恰有一行点名它、指向它的引擎行；四级全 miss 的不点名；以退出码 2 结束时没有这一行（两个引擎都不可用）。--json 下没有这一行，
     也不为区分「没有定位到」与「定位到而不可用」加键：每一行恰为六个公共键（steps 目录有误、引擎行与聚合项未查时同样如此）。
-    人读形态比退出码、解析出的整份标准输出与整个标准错误；--json 比退出码、整份文档、文档之后剩下的文字与整个标准错误。测试进程起的子进程
-    也整份比对：定位到的引擎各被问一次能力自述；steps 目录有误时一个也不起，与引擎行说明里的「没有问能力自述」相符。"""
+    人读形态比退出码、解析出的整份标准输出与整个标准错误；--json 比退出码、整个标准输出（恰是一份文档加一个换行，按值连同类型比）与整个
+    标准错误。测试进程起的子进程也整份比对：定位到的引擎各被问一次能力自述；steps 目录有误时一个也不起，与引擎行说明里的「没有问能力
+    自述」相符。"""
     worker_env("novaact", nova)
     worker_env("midscene", mid)
     monkeypatch.chdir(tmp_path)  # 当前目录下没有 steps/
@@ -2265,7 +2257,7 @@ def test_local_doctor_names_unusable_engines_after_the_table_only_in_a_passing_h
     spawned = _record_spawns(monkeypatch)
     if form == "json":
         got = cli_exit(["doctor", "--json", *steps_args])
-        assert (got.code, *_json_document(got.out), got.err, spawned) == (code, _doc(rows, code == 0), "\n", "", asked)
+        assert (got.code, json_doc(got.out), got.err, spawned) == (code, _doc(rows, code == 0), "", asked)
     else:
         got = cli_exit(["doctor", *steps_args])
         assert (got.code, parse_output(got.out), got.err, spawned) == (code, _human(rows, *tail), "", asked)

@@ -28,7 +28,7 @@ from tests.test_stores import _initial_state
 
 # 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import AwsRequest, FileOpen, aws_requests, opened_files  # noqa: E402
+from _exits import AwsRequest, FileOpen, aws_requests, opened_files, typed  # noqa: E402
 
 _LIST_INDEX = "status_group-run_id-index"
 _TABLE = "gherkai-runs-listing"
@@ -622,18 +622,6 @@ def _rows(rows: list[RunListing]) -> list[tuple]:
     return [(r.run_id, r.status, r.state, r.detached, r.header) for r in rows]
 
 
-def _typed(value):
-    """值连同每一个标量的类型，出口按它严格比：数据类按字段、字典逐键、列表与元组（含命名元组）逐项展开并带上自己的类型，标量写成
-    (类型, 值)。按它比，True 与 1、2.0 与 2、Status.PASSED 与字符串 "passed" 都不相等。"""
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return type(value), {f.name: _typed(getattr(value, f.name)) for f in dataclasses.fields(value)}
-    if isinstance(value, dict):
-        return {key: _typed(v) for key, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return type(value), [_typed(v) for v in value]
-    return type(value), value
-
-
 def _list_on_both(local, cloud, local_heads, cloud_reads, statuses, limit):
     """两端各列一次：返回两端相同的列举结果（不同即失败）与两端各读了哪些 run。"""
     local_heads.clear()
@@ -738,13 +726,13 @@ def test_both_run_stores_give_the_same_rows_and_read_heads_only_until_the_limit_
     on_cloud = cloud.list_runs([Status.PASSED], limit=limit)
     sent = list(requests)
 
-    assert _typed(on_local) == _typed(expected)
-    assert _typed(on_cloud) == _typed(expected)
+    assert typed(on_local) == typed(expected)
+    assert typed(on_cloud) == typed(expected)
     # 各 run 目录的列举先后由文件系统定，所以按打开的集合（含次数）比：八份运行态各一次，列出的 run 的提交记录各一次（r5 没有提交记录，
     # 打开那一次同样记下）
     assert sorted(opens) == sorted([FileOpen(f"r{i}/run_state.json", "r") for i in range(2, 10)]
                                    + [FileOpen(f"{run_id}/run_meta.json", "r") for run_id in listed])
-    assert _typed(sent) == _typed([call for page_limit, after, run_ids in pages
+    assert typed(sent) == typed([call for page_limit, after, run_ids in pages
                                    for call in (_group_query("passed", page_limit, after), _listing_read(run_ids))])
 
 
@@ -787,8 +775,8 @@ def test_both_run_stores_decide_membership_of_undisplayable_rows_by_the_run_stat
     expected = [_LIVE_LISTINGS[run_id] for run_id in listed]
     with opened_files(tmp_path) as opens:
         on_local = local.list_runs(statuses, limit=limit)
-    assert _typed(on_local) == _typed(expected)
-    assert _typed(cloud.list_runs(statuses, limit=limit)) == _typed(expected)
+    assert typed(on_local) == typed(expected)
+    assert typed(cloud.list_runs(statuses, limit=limit)) == typed(expected)
     # 各 run 目录的列举先后由文件系统定，所以按打开的集合（含次数）比：六份运行态各一次，列出的 run 的提交记录各一次（p0 没有提交记录，
     # 打开那一次同样记下）
     assert sorted(opens) == sorted([FileOpen(f"p{i}/run_state.json", "r") for i in range(6)]
@@ -804,10 +792,10 @@ def test_the_two_run_stores_find_rows_without_a_run_status_by_different_paths(re
     local, cloud, _heads, _reads = _seed_both(request, tmp_path, monkeypatch, records)
     q2, q1 = (RunListing(run_id, None, None, None, (2, "1.5.0"), None) for run_id in ("q2", "q1"))
     q0 = RunListing("q0", Status.PENDING, _listed_state("q0", Status.PENDING), False, (2, "1.5.0"), None)
-    assert _typed(local.list_runs([Status.PENDING], limit=None)) == _typed([q2, q1, q0])
-    assert _typed(cloud.list_runs([Status.PENDING], limit=None)) == _typed([q0])
-    assert _typed(local.list_runs([Status.PASSED], limit=None)) == _typed([q2, q1])
-    assert _typed(cloud.list_runs([Status.PASSED], limit=None)) == _typed([q2])
+    assert typed(local.list_runs([Status.PENDING], limit=None)) == typed([q2, q1, q0])
+    assert typed(cloud.list_runs([Status.PENDING], limit=None)) == typed([q0])
+    assert typed(local.list_runs([Status.PASSED], limit=None)) == typed([q2, q1])
+    assert typed(cloud.list_runs([Status.PASSED], limit=None)) == typed([q2])
 
 
 @pytest.mark.parametrize("status", ["passed", "running"], ids=["finished", "unfinished"])

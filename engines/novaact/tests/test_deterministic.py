@@ -11,7 +11,7 @@ import pytest
 from gherkai_worker_novaact import deterministic as d
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cli" / "tests"))
-from _exits import WorkerExit, novaact_worker_exit  # noqa: E402
+from _exits import WorkerExit, novaact_worker_exit, typed  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -285,7 +285,7 @@ def test_match_input_mismatch_sentence_matches_the_cross_language_fixture():
     fx = _json.loads((Path(__file__).resolve().parents[2] / "fixtures" / "worker-refusals.json").read_text(encoding="utf-8"))
     assert d.MATCH_INPUT_MISMATCH == fx["match_input_mismatch"]
     # 协议版本连类型一起比：Python 里 2.0 == 2 成立，只比值时写成 2.0 的常量也能通过
-    assert [(type(v), v) for v in (fx["worker_protocol_version"], WORKER_PROTOCOL_VERSION)] == [(int, 2), (int, 2)]
+    assert typed([fx["worker_protocol_version"], WORKER_PROTOCOL_VERSION]) == [2, 2]
 
 
 def test_match_input_mismatch_sentence_follows_the_protocol_constant():

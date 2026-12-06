@@ -6,6 +6,9 @@ handler），一种输出途径一条用例；对照用例挑不需要替身的�
 from __future__ import annotations
 
 import contextlib
+import dataclasses
+import enum
+import json
 import logging
 import os
 import shlex
@@ -13,6 +16,9 @@ import subprocess
 import sys
 import threading
 import warnings
+from collections import OrderedDict
+from decimal import Decimal
+from typing import NamedTuple
 
 import pytest
 
@@ -23,7 +29,7 @@ from gherkai_runtime.textui import TreeNode, render_table, render_tree
 from _inline_children import inline_children  # noqa: F401 —— 夹具：本机 submit 启动的后台推进进程在线程里执行
 from _exits import (AwsRequest, Exit, FileOpen, LambdaExit, Logged, Raised, StreamLayer, Table, Tree, WorkerExit, aws_requests,
                     cli_exit, installed_as, json_doc, json_lines, lambda_exit, logging_without_test_handlers, novaact_worker_exit,
-                    opened_files, outcome, parse_output, parse_table, parse_tree, process_exit, worker_env, written_so_far)
+                    opened_files, outcome, parse_output, parse_table, parse_tree, process_exit, typed, worker_env, written_so_far)
 
 
 # ── 导入 ──────────────────────────────────────────────────────────────────────
@@ -1009,12 +1015,80 @@ def test_novaact_worker_exit_runs_the_real_worker():
         2, "", "worker: 匹配查询的输入不合这个 worker 的 worker 协议版本 2 的形态，没有回答。\n")
 
 
-def test_json_lines_reads_every_line_and_rejects_what_is_not_one_json_value_per_line():
-    assert json_lines("") == []
-    assert json_lines('{"a": 1}\n[2]\n') == [{"a": 1}, [2]]
-    for text in ('{"a": 1}\n\n[2]\n', '{"a": 1}\nhello\n', '{"a": 1}', '{"a": NaN}\n', '{"a": 1, "b": {"c": 2, "c": 3}}\n'):
-        with pytest.raises(ValueError):
-            json_lines(text)
+# ── 比较：按确切类型的相等与 JSON 的读法 ──────────────────────────────────────
+
+class _Kind(str, enum.Enum):
+    PASSED = "passed"
+
+
+class _Pair(NamedTuple):
+    first: object
+
+
+class _Items(list):
+    pass
+
+
+@dataclasses.dataclass
+class _Box:
+    content: object
+
+
+@dataclasses.dataclass
+class _Crate:
+    content: object
+
+
+@dataclasses.dataclass
+class _Noted:
+    content: object
+    note: object = dataclasses.field(compare=False)
+
+
+@pytest.mark.parametrize("a, b", [
+    (False, 0), (True, 1), (None, False), (2, 2.0), (_Kind.PASSED, "passed"), (Decimal(1), 1), (Decimal(1), True), (-0.0, 0.0),
+    (OrderedDict(a=1), {"a": 1}), ([1], (1,)), (_Pair(1), (1,)), (_Items([1]), [1]), (_Box(1), _Crate(1)), (_Box(True), _Box(1)),
+    (_Noted(1, "x"), _Noted(1, "y")), ({Decimal(1)}, {1}), ({1}, frozenset({1})), ({1: "x"}, {True: "x"}),
+    ({"a": [{"b": 0}]}, {"a": [{"b": False}]}),
+], ids=["false-and-0", "true-and-1", "none-and-false", "int-and-float", "enum-member-and-its-string", "decimal-and-int",
+        "decimal-and-bool", "negative-zero", "dict-subclass", "list-and-tuple", "named-tuple-and-tuple", "list-subclass",
+        "dataclasses-with-the-same-fields", "dataclass-field", "dataclass-field-left-out-of-equality", "set-members",
+        "set-and-frozenset", "dict-key-type", "nested"])
+def test_typed_tells_apart_values_that_python_equality_takes_as_equal(a, b):
+    """按确切类型比：Python 的普通相等算相等的两个值（或类型不同、内容相同的两个容器；数据类里声明为不参与相等的字段也比），包成
+    `typed` 之后两个方向都不相等。"""
+    assert [typed(a) == typed(b), typed(b) == typed(a), typed(a) != typed(b)] == [False, False, True]
+
+
+@pytest.mark.parametrize("a, b", [
+    ({"a": 1}, {"a": 1, "b": 2}), ([1, 2], [1]), ({1}, {1, 2}), ([1, 2], [2, 1]), ((1, "x"), ("x", 1)),
+], ids=["extra-key", "extra-item", "extra-set-member", "list-order", "tuple-order"])
+def test_typed_tells_apart_containers_whose_contents_differ(a, b):
+    """容器多一个键、一项或一个元素，列表与元组里的项次序不同：两个方向都不相等。"""
+    assert [typed(a) == typed(b), typed(b) == typed(a), typed(a) != typed(b)] == [False, False, True]
+
+
+def test_typed_does_not_compare_the_order_of_dict_keys():
+    assert typed({"a": 1, "b": [2.5, None]}) == typed({"b": [2.5, None], "a": 1})
+
+
+def test_typed_takes_equal_values_of_the_same_types_as_equal():
+    value = {"n": [1, 2.5, -0.0, Decimal("1.5"), None, True], "kind": _Kind.PASSED, "pair": _Pair((1, "x")), "box": _Box({1, 2}),
+             "frozen": frozenset({"a"}), "ordered": OrderedDict(b=1, a=2)}
+    copy = {"ordered": OrderedDict(a=2, b=1), "frozen": frozenset({"a"}), "box": _Box({2, 1}), "pair": _Pair((1, "x")),
+            "kind": _Kind.PASSED, "n": [1, 2.5, -0.0, Decimal("1.5"), None, True]}
+    assert typed(value) == typed(copy)
+
+
+def test_typed_compares_by_the_same_layer_when_the_other_side_is_not_wrapped():
+    assert [typed({"a": False}) == {"a": False}, typed({"a": False}) == {"a": 0}, {"a": 0} == typed({"a": False})] == [True, False, False]
+
+
+def test_typed_lets_a_comparison_object_inside_compare_by_its_own_rule():
+    """嵌在里面的比较对象（如 `json_doc` 读出的值）按它自己的规则比：同值同类型相等，类型不同不相等，期望里出现 JSON 没有的类型照样抛出。"""
+    inner = json_doc('{"a": 1}\n')
+    assert [typed([inner]) == [{"a": 1}], typed([inner]) == [{"a": True}], outcome(lambda: typed([inner]) == [{"a": (1,)}])] == [
+        True, False, Raised(TypeError, "期望['a'] 是 tuple：(1,)；JSON 读出的值只有 dict、list、str、int、float、bool 与 None 七种类型")]
 
 
 _DOC = {"run_id": "r1", "说明": "一句\n第二行", "n": [1, 2.5, None, True, {}], "空": []}
@@ -1022,23 +1096,114 @@ _DOC_TEXT = ('{\n  "run_id": "r1",\n  "说明": "一句\\n第二行",\n  "n": [\
              '  "空": []\n}\n')
 
 
+@pytest.mark.parametrize("text, message", [
+    (_DOC_TEXT + "\n", f"不是恰好一个标准 JSON 值加 '\\n'（值之后有空白）：{_DOC_TEXT + chr(10)!r}"),
+    ("\n" + _DOC_TEXT, f"不是恰好一个标准 JSON 值加 '\\n'（开头有空白）：{chr(10) + _DOC_TEXT!r}"),
+    (" " + _DOC_TEXT, f"不是恰好一个标准 JSON 值加 '\\n'（开头有空白）：{' ' + _DOC_TEXT!r}"),
+    (_DOC_TEXT[:-1], f"末尾不是 '\\n'：{_DOC_TEXT[:-1]!r}"),
+    ("", "末尾不是 '\\n'：''"),
+    ('{"a": 1}\n{"a": 2}\n', "不是恰好一个标准 JSON 值加 '\\n'（Extra data: line 2 column 1 (char 9)）：'{\"a\": 1}\\n{\"a\": 2}\\n'"),
+    ('{"a": 1}\r\n', "不是恰好一个标准 JSON 值加 '\\n'（值之后有空白）：'{\"a\": 1}\\r\\n'"),
+    ('{"a": 1, "b": {"c": 2, "c": 3}}\n',
+     "不是恰好一个标准 JSON 值加 '\\n'（同一个对象里的键重复出现：['c']）：'{\"a\": 1, \"b\": {\"c\": 2, \"c\": 3}}\\n'"),
+    ('[NaN]\n', "不是恰好一个标准 JSON 值加 '\\n'（标准 JSON 里没有 NaN）：'[NaN]\\n'"),
+    ('[Infinity]\n', "不是恰好一个标准 JSON 值加 '\\n'（标准 JSON 里没有 Infinity）：'[Infinity]\\n'"),
+    ('[-Infinity]\n', "不是恰好一个标准 JSON 值加 '\\n'（标准 JSON 里没有 -Infinity）：'[-Infinity]\\n'"),
+    ("hello\n", "不是恰好一个标准 JSON 值加 '\\n'（Expecting value: line 1 column 1 (char 0)）：'hello\\n'"),
+], ids=["blank-line-after", "blank-line-before", "space-before", "no-final-newline", "empty", "two-documents", "crlf-at-the-end",
+        "repeated-key", "nan", "infinity", "negative-infinity", "not-json"])
+def test_json_doc_rejects_text_that_is_not_exactly_one_json_value_and_a_newline(text, message):
+    """--json 的标准输出须恰是一个标准 JSON 值加一个换行：前后多一个空行或空格、少了末尾的换行、两份相接、末尾写成 CRLF、同一个对象里
+    重复的键、NaN 一类字面量、不是 JSON，都抛出 ValueError，说明里带着那段文字。"""
+    assert outcome(json_doc, text) == Raised(ValueError, message)
+
+
 @pytest.mark.parametrize("text", [
-    _DOC_TEXT + "\n", "\n" + _DOC_TEXT, _DOC_TEXT[:-1], " " + _DOC_TEXT, _DOC_TEXT + _DOC_TEXT,
-    _DOC_TEXT.replace("  ", "    "), _DOC_TEXT.replace("说明", "\\u8bf4\\u660e"), _DOC_TEXT.replace("\n", "\r\n"),
-    '{\n  "run_id": "bogus",\n' + _DOC_TEXT[2:], _DOC_TEXT.replace("2.5", "NaN"),
-], ids=["blank-line-after", "blank-line-before", "no-final-newline", "space-before", "two-documents", "four-space-indent",
-        "escaped-non-ascii", "crlf", "repeated-key", "nan"])
-def test_json_doc_rejects_any_other_writing_of_the_document(text):
-    """--json 的标准输出须恰是一份标准 JSON 文档、按 CLI 的写法写出：前后多一个空行或空格、少了末尾的换行、两份相接、另一种缩进、把非
-    ASCII 字符写成转义、换行写成 CRLF、同一个对象里重复的键、NaN，都抛出 ValueError。"""
-    with pytest.raises(ValueError):
-        json_doc(text)
+    _DOC_TEXT, _DOC_TEXT.replace("  ", "    "), json.dumps(_DOC, ensure_ascii=False) + "\n",
+    _DOC_TEXT.replace("\n  ", "\r\n  "), _DOC_TEXT.replace("说明", "\\u8bf4\\u660e").replace("空", "\\u7a7a"),
+    _DOC_TEXT.replace("2.5", "25e-1"), _DOC_TEXT.replace('"r1"', '"\\u0072\\u0031"'),
+    '{\n  "空": [],\n  "n": [1, 2.50, null, true, {}],\n  "说明": "一句\\n第二行",\n  "run_id": "r1"\n}\n',
+], ids=["as-the-cli-writes-it", "four-space-indent", "compact", "crlf-inside", "escaped-non-ascii", "number-writings",
+        "string-escapes", "keys-in-another-order"])
+def test_json_doc_reads_any_writing_of_the_same_value_back_to_it(text):
+    """值内部的空白（缩进、换行）、键的先后、字符串的转义写法与同一个数的不同写法都不在比较之内：读回的值与原值相等。"""
+    assert json_doc(text) == _DOC
 
 
-def test_json_doc_reads_the_document_written_as_the_cli_writes_it():
-    """按 CLI 的写法写出的文档读回原值；对象里键的先后不在比较之内，另一种键序按同样写法写出时读出的值与期望相等。"""
-    assert json_doc(_DOC_TEXT) == _DOC
-    assert json_doc('{\n  "b": 1,\n  "a": 2\n}\n') == {"a": 2, "b": 1}
+def test_json_doc_reads_a_lone_surrogate_written_as_an_escape():
+    """不成对的代理项按 CLI 的写法写成 `\\ud800` 这样的转义（不是 UTF-8 的输出流上整份只有 ASCII），读回的字符串里就是那个代理项。"""
+    assert json_doc('{\n  "a": "x\\ud800",\n  "b": "\\u4e2d"\n}\n') == {"a": "x\ud800", "b": "中"}
+
+
+def test_json_doc_reads_a_record_file_without_a_final_newline_when_told_so():
+    """被测代码写下的 JSON 记录文件末尾没有换行：给 `end=""` 时同一读法读得回；末尾多一个换行即抛出。"""
+    text = json.dumps(_DOC, ensure_ascii=False, indent=2)
+    assert [json_doc(text, end="") == _DOC, outcome(json_doc, text + "\n", end="")] == [
+        True, Raised(ValueError, f"不是恰好一个标准 JSON 值（值之后有空白）：{text + chr(10)!r}")]
+
+
+@pytest.mark.parametrize("text, expected", [
+    ('{"a": false}\n', {"a": 0}), ('[2]\n', [2.0]), ('[2.0]\n', [2]), ('[-0.0]\n', [0.0]), ('["1"]\n', [1]), ('[1, 2]\n', [2, 1]),
+], ids=["false-and-0", "int-and-float", "float-and-int", "negative-zero", "string-and-number", "array-order"])
+def test_json_doc_compares_with_the_expectation_by_exact_type_and_array_order(text, expected):
+    """读出的值与期望按 `typed` 那一层比：类型不同、数组的项次序不同，两个方向都不相等。"""
+    assert [json_doc(text) == expected, expected == json_doc(text), json_doc(text) != expected] == [False, False, True]
+
+
+def test_json_doc_compares_with_another_comparison_object_by_the_value_it_holds():
+    """另一边也是读出的值或 `typed` 包着的值时，取它包着的值来比：两份写法不同的同一个文档相等，类型不同的不相等。"""
+    doc = json_doc('{"a": 1}\n')
+    assert [doc == json_doc('{\n    "a": 1\n}\n'), doc == typed({"a": 1}), doc == json_doc('{"a": true}\n'), doc == typed({"a": 1.0})] == [
+        True, True, False, False]
+
+
+@pytest.mark.parametrize("expected, message", [
+    ({"a": (1, 2)}, "期望['a'] 是 tuple：(1, 2)"), ({"a": [_Pair(1)]}, "期望['a'][0] 是 _Pair：_Pair(first=1)"),
+    ({"a": _Box(1)}, "期望['a'] 是 _Box：_Box(content=1)"), ({"a": _Kind.PASSED}, "期望['a'] 是 _Kind：<_Kind.PASSED: 'passed'>"),
+    ({"a": Decimal(1)}, "期望['a'] 是 Decimal：Decimal('1')"), ({"a": OrderedDict(b=1)}, "期望['a'] 是 OrderedDict：OrderedDict({'b': 1})"),
+    ({"a": _Items([1])}, "期望['a'] 是 _Items：[1]"), ({"a": {1}}, "期望['a'] 是 set：{1}"),
+    ({"a": frozenset({1})}, "期望['a'] 是 frozenset：frozenset({1})"), ((1,), "期望 是 tuple：(1,)"),
+], ids=["tuple", "named-tuple", "dataclass", "enum-member", "decimal", "dict-subclass", "list-subclass", "set", "frozenset",
+        "at-the-top"])
+def test_json_doc_rejects_an_expectation_with_a_type_json_does_not_have(expected, message):
+    """读出的一侧只可能是 JSON 的七种类型：期望里出现别的类型，比较即抛出 TypeError，说明里给出它在期望里的位置。"""
+    assert outcome(lambda: json_doc('{"a": [1]}\n') == expected) == Raised(
+        TypeError, message + "；JSON 读出的值只有 dict、list、str、int、float、bool 与 None 七种类型")
+
+
+@pytest.mark.parametrize("expected, message", [
+    ({"a": [float("nan")]}, "期望['a'][0] 是 nan；标准 JSON 里没有非有限的数"),
+    ({"a": [float("inf")]}, "期望['a'][0] 是 inf；标准 JSON 里没有非有限的数"),
+    ({"a": {1: "x"}}, "期望['a']里的键 1 是 int；JSON 对象的键只有 str"),
+    ({"a": {_Kind.PASSED: "x"}}, "期望['a']里的键 <_Kind.PASSED: 'passed'> 是 _Kind；JSON 对象的键只有 str"),
+], ids=["nan", "infinity", "key-not-a-string", "key-a-string-subclass"])
+def test_json_doc_rejects_an_expectation_json_cannot_write(expected, message):
+    assert outcome(lambda: json_doc('{"a": [1]}\n') == expected) == Raised(TypeError, message)
+
+
+def test_json_lines_reads_every_line_into_values_compared_by_exact_type():
+    assert [json_lines(""), json_lines('{"a": 1}\n[2]\n') == [{"a": 1}, [2]], json_lines('{"a": 1}\n') == [{"a": True}]] == [
+        [], True, False]
+
+
+@pytest.mark.parametrize("text, message", [
+    (' {"a": 1}\n', "第 1 行不是一个完整的 JSON 值（开头有空白）：' {\"a\": 1}'"),
+    ('{"a": 1}\r\n', "第 1 行不是一个完整的 JSON 值（值之后有空白）：'{\"a\": 1}\\r'"),
+    ('{"a": 1}\t\n', "第 1 行不是一个完整的 JSON 值（值之后有空白）：'{\"a\": 1}\\t'"),
+    ('{"a": 1}\n\n[2]\n', "第 2 行不是一个完整的 JSON 值（Expecting value: line 1 column 1 (char 0)）：''"),
+    ('{"a": 1}\n{"b": {"c": 2, "c": 3}}\n', "第 2 行不是一个完整的 JSON 值（同一个对象里的键重复出现：['c']）：'{\"b\": {\"c\": 2, \"c\": 3}}'"),
+    ('{"a": 1}\n[2]', "输出的末行没有以换行结尾：'{\"a\": 1}\\n[2]'"),
+    ('{"a": 1}\nhello\n', "第 2 行不是一个完整的 JSON 值（Expecting value: line 1 column 1 (char 0)）：'hello'"),
+    ('{"a": NaN}\n', "第 1 行不是一个完整的 JSON 值（标准 JSON 里没有 NaN）：'{\"a\": NaN}'"),
+], ids=["leading-space", "trailing-carriage-return", "trailing-tab", "blank-line", "repeated-key", "no-final-newline", "not-json",
+        "nan"])
+def test_json_lines_rejects_what_is_not_one_json_value_per_line(text, message):
+    assert outcome(json_lines, text) == Raised(ValueError, message)
+
+
+def test_json_lines_rejects_an_expectation_with_a_type_json_does_not_have():
+    assert outcome(lambda: json_lines('{"a": 1}\n') == [{"a": (1,)}]) == Raised(
+        TypeError, "期望['a'] 是 tuple：(1,)；JSON 读出的值只有 dict、list、str、int、float、bool 与 None 七种类型")
 
 
 # ── 调用的边界 ────────────────────────────────────────────────────────────────

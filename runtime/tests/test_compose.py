@@ -21,7 +21,7 @@ from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 # 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import Raised, outcome  # noqa: E402
+from _exits import Raised, outcome, typed  # noqa: E402
 
 
 # 命令行工具的发行版本：由调用点传给定位链与能力自述查询（ADR 0037 决策 7 开头一段），用例里取一个纯发行版本
@@ -967,16 +967,6 @@ _SELF_DESCRIPTION_WITHOUT_TARGETS = {k: v for k, v in _VALID_SELF_DESCRIPTION.it
 _TARGETS_OFF_CONTRACT = "targets（支持的测试目标）不合测试目标的约定"
 
 
-def _typed(value):
-    """把值换成各层都带上类型的同一个值，用来连类型一起比：Python 里 2 == 2.0、1 == True，dict 与 list 的相等只比值，分不出整数、小数与
-    布尔。"""
-    if isinstance(value, dict):
-        return type(value), {key: _typed(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return type(value), [_typed(item) for item in value]
-    return type(value), value
-
-
 @pytest.mark.parametrize("answer, items", [
     (_SELF_DESCRIPTION_WITHOUT_TARGETS, "缺 targets（支持的测试目标）"),
     ({**_SELF_DESCRIPTION_WITHOUT_TARGETS, "session_warmup": "yes"},
@@ -1017,7 +1007,7 @@ def test_self_description_with_unknown_keys_is_returned_whole(monkeypatch, novaa
     import subprocess
 
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(json.dumps(answer).encode()))
-    assert _typed(outcome(compose.query_capabilities, "novaact", cli_version=_CLI)) == _typed(answer)
+    assert typed(outcome(compose.query_capabilities, "novaact", cli_version=_CLI)) == typed(answer)
 
 
 def test_off_contract_answers_are_not_kept_and_the_next_valid_answer_is(monkeypatch, novaact_env_cmd, fresh_caps_cache, tmp_path):
@@ -1037,7 +1027,7 @@ def test_off_contract_answers_are_not_kept_and_the_next_valid_answer_is(monkeypa
 
     monkeypatch.setattr(subprocess, "run", run)
     got = [outcome(compose.query_capabilities, "novaact", cli_version=_CLI, steps_dir=tmp_path / "steps") for _ in range(4)]
-    assert (_typed(got), spawned) == (_typed([
+    assert (typed(got), spawned) == (typed([
         Raised(compose.WorkerIncompatibleError,
                "引擎 novaact 的 worker 的能力自述不合 worker 协议版本 2 的约定：缺 targets（支持的测试目标）。没有用它执行。"),
         Raised(compose.WorkerProtocolMismatchError,

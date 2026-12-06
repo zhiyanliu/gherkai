@@ -37,7 +37,7 @@ from tests.test_stores import (
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import AwsRequest, Raised, aws_requests, outcome  # noqa: E402
+from _exits import AwsRequest, Raised, aws_requests, outcome, typed  # noqa: E402
 
 
 # ---- create/load round-trip（对拍 test_run_store_create_load）----
@@ -630,20 +630,6 @@ def _advance_cloud_run(store, run_id: str, status: str) -> None:
         assert store.commit_job_states(run_id, [JobState("s", Status.PASSED)], ended_at="2026-07-01T00:01:00Z") == CommitOutcome.ENDED_RUN
 
 
-def _typed(value):
-    """值连同每一个标量的类型：数据类按字段、映射逐键展开，列表与元组逐层展开并带上自己的类型，标量写成 (类型, 值)。按它比，False 与
-    0、Decimal(17) 与 17、2 与 2.0 都不相等；返回值、异常、发出的请求（`AwsRequest` 是元组）与读回的条目都按它比。"""
-    import dataclasses
-
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return type(value), {f.name: _typed(getattr(value, f.name)) for f in dataclasses.fields(value)}
-    if isinstance(value, dict):
-        return {key: _typed(v) for key, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return type(value), [_typed(v) for v in value]
-    return type(value), value
-
-
 @pytest.mark.parametrize("call", ["load_run_state", "end_run"])
 @pytest.mark.parametrize("status", ["pending", "running", "passed"])
 def test_a_state_item_without_jobs_is_unreadable_until_finished_and_never_ended_as_passed(ddb_run_store, monkeypatch, status, call):
@@ -671,9 +657,9 @@ def test_a_state_item_without_jobs_is_unreadable_until_finished_and_never_ended_
     requests = aws_requests(monkeypatch)
     got = outcome(calls[call])
     seen = list(requests)
-    assert _typed((got, seen)) == _typed((expected[(status, call)], [AwsRequest("dynamodb", "GetItem", {
+    assert typed((got, seen)) == typed((expected[(status, call)], [AwsRequest("dynamodb", "GetItem", {
         "TableName": "gherkai-runs", "Key": {"run_id": "nojobs", "item_type": "STATE"}, "ConsistentRead": True})]))
-    assert _typed(_state_item(ddb_run_store, "nojobs")) == _typed(item)
+    assert typed(_state_item(ddb_run_store, "nojobs")) == typed(item)
 
 
 def test_read_head_reads_the_head_once_without_the_jobs_object(aws, ddb_run_store, monkeypatch):
@@ -826,15 +812,15 @@ def test_load_run_meta_checks_the_schema_before_fetching_the_jobs_object(aws, dd
     except Exception as exc:  # noqa: BLE001 —— 异常本身就是要比对的出口
         raised = exc
     seen = list(requests)
-    assert _typed((type(raised), str(raised), raised.found, raised.cli_version)) == _typed((
+    assert typed((type(raised), str(raised), raised.found, raised.cli_version)) == typed((
         UnsupportedDefinitionSchema, "提交记录的 run 记录格式版本是 3，本读端读写的是 2", 3, "9.9.0"))
-    assert _typed(seen) == _typed([_meta_get_item(aws, "future")])
+    assert typed(seen) == typed([_meta_get_item(aws, "future")])
     ddb_run_store._table.put_item(Item=head)
     requests.clear()
-    assert _typed(ddb_run_store.load_run_meta("future")) == _typed(meta)
+    assert typed(ddb_run_store.load_run_meta("future")) == typed(meta)
     seen = list(requests)
     [key] = _jobs_object_keys(aws, "future")
-    assert _typed(seen) == _typed([_meta_get_item(aws, "future"),
+    assert typed(seen) == typed([_meta_get_item(aws, "future"),
                                    AwsRequest("s3", "GetObject", {"Bucket": aws["bucket"], "Key": key})])
 
 
@@ -867,9 +853,9 @@ def test_load_run_meta_compares_the_top_level_version_before_reading_meta_json(a
     except Exception as exc:  # noqa: BLE001 —— 异常本身就是要比对的出口
         raised = exc
     seen = list(requests)
-    assert _typed((type(raised), str(raised), raised.found, raised.cli_version)) == _typed((
+    assert typed((type(raised), str(raised), raised.found, raised.cli_version)) == typed((
         UnsupportedDefinitionSchema, "提交记录的 run 记录格式版本是 3，本读端读写的是 2", 3, Decimal("17")))
-    assert _typed(seen) == _typed([_meta_get_item(aws, "other")])
+    assert typed(seen) == typed([_meta_get_item(aws, "other")])
 
 
 @pytest.mark.parametrize("copy", [3, 1, None], ids=["higher", "lower", "absent"])
@@ -892,7 +878,7 @@ def test_load_run_meta_treats_a_disagreeing_copy_in_meta_json_as_a_contract_erro
 
     got = outcome(ddb_run_store.load_run_meta, "copy")
     seen = list(requests)
-    assert _typed((got, seen)) == _typed((Raised(DefinitionContractError, "提交记录 meta_json 里的记录格式版本与头的顶层不同"),
+    assert typed((got, seen)) == typed((Raised(DefinitionContractError, "提交记录 meta_json 里的记录格式版本与头的顶层不同"),
                                           [_meta_get_item(aws, "copy")]))
 
 

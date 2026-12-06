@@ -9,12 +9,16 @@ from __future__ import annotations
 import base64
 import io
 import json
+import sys
 from pathlib import Path
 
 import pytest
 
 from gherkai_worker_novaact import evidence as ev
 from gherkai_worker_novaact import run_scope as rs
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cli" / "tests"))
+from _exits import json_doc  # noqa: E402
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -253,13 +257,6 @@ NON_FINITE_TRAJECTORY = {
 }
 
 
-def _strict_json(text: str):
-    """按标准 JSON 读：NaN、Infinity、-Infinity 字面量读不成。"""
-    def reject(literal):
-        raise ValueError(f"{literal} 不属标准 JSON")
-    return json.loads(text, parse_constant=reject)
-
-
 def test_written_evidence_is_standard_json_with_non_finite_numbers_from_the_trajectory_as_null(tmp_path):
     """轨迹里有 NaN、Infinity、-Infinity（ADR 0042「产什么」）：写出的 evidence.json 按标准 JSON 读得回，动作参数、act 的返回值与
     耗时（act 记录里没有耗时，取轨迹元数据里的那一项）里的这几处是 null，其余内容与轨迹里的相同；读 SDK 轨迹的那一处照常宽松读，读得出
@@ -274,7 +271,7 @@ def test_written_evidence_is_standard_json_with_non_finite_numbers_from_the_traj
         base_dir=tmp_path, scope_id="s", scenario_id="sc:1", step_index=0, keyword="When", text="向下滚动",
         status="passed", message=None, acts=[ev.ActRecord(index=0, prompt="向下滚动", trajectory_path=str(traj_path))],
         ref_for=lambda p: f"file://{p}")
-    assert _strict_json(Path(written.json_path).read_text(encoding="utf-8")) == {
+    assert json_doc(Path(written.json_path).read_text(encoding="utf-8"), end="") == {
         "schema_version": 1, "engine": "novaact", "scope_id": "s", "scenario_id": "sc:1", "step_index": 0,
         "step": {"keyword": "When", "text": "向下滚动"}, "status": "passed", "message": None,
         "acts": [{"index": 0, "prompt": "向下滚动", "vote": None, "url": "https://app.example/",
@@ -308,7 +305,7 @@ def test_written_evidence_writes_lone_surrogates_from_the_trajectory_as_json_esc
         ref_for=lambda p: f"file://{p}")
     text = Path(written.json_path).read_bytes().decode("utf-8")  # 严格解码：不是 UTF-8 时抛 UnicodeDecodeError
     assert ('"thought": "看到😀和\\ud83d"' in text, '"\\udc00键": "输入"' in text) == (True, True)
-    assert _strict_json(text) == {
+    assert json_doc(text, end="") == {
         "schema_version": 1, "engine": "novaact", "scope_id": "s", "scenario_id": "sc:1", "step_index": 0,
         "step": {"keyword": "When", "text": "输入"}, "status": "passed", "message": None,
         "acts": [{"index": 0, "prompt": "输入", "vote": None, "url": "https://app.example/",
@@ -366,7 +363,7 @@ def test_credentials_with_lone_surrogates_are_masked_whole_in_written_evidence(t
         status="passed", message=None, acts=[ev.ActRecord(index=0, prompt="打开", trajectory_path=str(traj_path))],
         ref_for=lambda p: f"file://{p}")
     text = Path(written.json_path).read_bytes().decode("utf-8")  # 严格解码：不是 UTF-8 时抛 UnicodeDecodeError
-    assert _strict_json(text) == {
+    assert json_doc(text, end="") == {
         "schema_version": 1, "engine": "novaact", "scope_id": "s", "scenario_id": "sc:1", "step_index": 0,
         "step": {"keyword": "When", "text": "打开"}, "status": "passed", "message": None,
         "acts": [{"index": 0, "prompt": "打开", "vote": None, "url": "https://h.example/remote-endpoint/***/wd/hub",

@@ -2,8 +2,7 @@
 
 同一组原始记录分别写进本机的报告目录与 moto 上的 runs 表（取 `test_settle_cloud` 的 `cloud` 夹具：带状态分组索引的表、写着本方三个
 数据版本的参数、可调的墙钟），两边各从命令行的 main 列出，退出码、整个标准输出与整个标准错误都与这里写出的期望相比：人读形态比解析出的
-表格上方各行与整份单元格，机读形态先由 `json_doc` 核对标准输出恰是一份按 CLI 的写法写出的文档，再比读出的整份文档，每个值连同类型
-（`_typed`）。记录覆盖版本列与状态列的各种写法：与本机同格式、写出版本是数字或头里没有这个键、别的记录格式写出、头里没有记录格式版本
+表格上方各行与整份单元格，机读形态由 `json_doc` 读出标准输出里恰好的那一份文档，与期望整份相比，每个值连同类型。记录覆盖版本列与状态列的各种写法：与本机同格式、写出版本是数字或头里没有这个键、别的记录格式写出、头里没有记录格式版本
 （读作 0）、没有提交记录、头里的记录格式版本是字符串（头读不到），以及三种无法读取的行。只有本机才有的两种（提交记录的内容不是 JSON、
 运行态的内容不是 JSON）另在本机上列出。云端 --json 的顶层另在 moto 上建的前缀 vfy- 的 runs 表上列出。
 """
@@ -114,16 +113,6 @@ def _local(root: Path) -> list[str]:
     return ["--backend", "local", "--report-dir", str(root)]
 
 
-def _typed(value):
-    """值连同每一个标量的类型：映射逐键展开，列表逐层展开并带上自己的类型，标量写成 (类型, 值)。--json 的文档按它比，true 与 1、2 与 2.0
-    都不相等。"""
-    if isinstance(value, dict):
-        return {key: _typed(v) for key, v in value.items()}
-    if isinstance(value, list):
-        return list, [_typed(v) for v in value]
-    return type(value), value
-
-
 _NOTE_OTHER = "本机 gherkai 1.5.0 读写的 run 记录格式版本是 2；记录格式版本与之不同的 run，本机的 gherkai 不能查看细节或处置。"
 _NOTE_UNKNOWN = "标为记录格式未知的 run，它的提交记录不存在或读不出，能否查看与处置以 status 与 settle-runs 给出的为准。"
 _HEADER = ["run_id", "状态", "开始（本地）", "结束（本地）", "已运行", "允许运行至（本地）", "job", "版本"]  # 没有任何提示时提示列不出现
@@ -166,12 +155,12 @@ def test_list_runs_json_gives_the_same_items_on_both_backends(both):
     ]
     local_got = cli_exit(["list-runs", *_local(both), "--json"])
     cloud_got = cli_exit(["list-runs", *CLOUD, "--json"])
-    assert (local_got.code, _typed(json_doc(local_got.out)), local_got.err) == (0, _typed({
+    assert (local_got.code, json_doc(local_got.out), local_got.err) == (0, {
         "backend": "local", "report_dir": str(both.resolve()), "cli_version": "1.5.0", "run_record_format_version": 2,
-        "runs": runs}), "")
-    assert (cloud_got.code, _typed(json_doc(cloud_got.out)), cloud_got.err) == (0, _typed({
+        "runs": runs}, "")
+    assert (cloud_got.code, json_doc(cloud_got.out), cloud_got.err) == (0, {
         "backend": "cloud", "prefix": "gherkai-", "region": "us-east-1", "ddb_table": "gherkai-runs", "cli_version": "1.5.0",
-        "run_record_format_version": 2, "runs": runs}), "")
+        "run_record_format_version": 2, "runs": runs}, "")
 
 
 def test_list_runs_table_marks_record_formats_the_same_way_on_both_backends(both):
@@ -239,12 +228,12 @@ def test_list_runs_marks_local_records_that_are_not_json_as_unknown_format(local
         [broken_state, "无法读取（记录格式未知）", "-", "-", "-", "-", "-", "未知（记录格式未知）"],
     ])], "")
     got = cli_exit(["list-runs", *_local(local), "--json"])
-    assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({
+    assert (got.code, json_doc(got.out), got.err) == (0, {
         "backend": "local", "report_dir": str(local.resolve()), "cli_version": "1.5.0", "run_record_format_version": 2, "runs": [
             {"run_id": broken_head, "status": "running", "started_at": _STARTED, "job_counts": {"running": 1}, "cli_version": None,
              "run_record_format_version": None},
             {"run_id": broken_state, "unreadable": True, "cli_version": None, "run_record_format_version": None},
-        ]}), "")
+        ]}, "")
 
 
 def test_list_runs_json_on_the_cloud_names_the_prefix_region_and_table_it_listed(cloud, monkeypatch, request):
@@ -268,10 +257,10 @@ def test_list_runs_json_on_the_cloud_names_the_prefix_region_and_table_it_listed
         Name=names.ssm_path("vfy-", names.DATA_VERSIONS_KEY), Value=json.dumps(data_versions.local_data_versions()), Type="String")
     _seed_cloud(table, _records("20300101T000009Z-t00001"))
     got = cli_exit(["list-runs", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
-    assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({
+    assert (got.code, json_doc(got.out), got.err) == (0, {
         "backend": "cloud", "prefix": "vfy-", "region": "us-east-1", "ddb_table": "vfy-runs", "cli_version": "1.5.0",
         "run_record_format_version": 2, "runs": [
             {"run_id": "20300101T000009Z-t00001", "status": "passed", "started_at": _STARTED, "ended_at": "2030-01-01T10:05:00+00:00",
              "job_counts": {"passed": 1}, "deadline_at": "2030-01-02T00:00:00+00:00", "detached": True, "cli_version": "1.5.0",
              "run_record_format_version": 2},
-        ]}), "")
+        ]}, "")

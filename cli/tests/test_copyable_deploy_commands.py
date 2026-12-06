@@ -2,7 +2,7 @@
 部署命令」一条）。
 
 产生说明的命令从使用者的入口执行（命令行入口 `main`，部署命令经它加载 AWS provider；运行侧另有 submit、doctor、list-runs、settle-runs），整份
-输出与测试里写出的期望逐字比。期望里的命令取出之后，占位换成样例值（`<镜像>`、`<e>`、`<名>`、`<秒数>`；deploy 本身的省略号换成它必给的
+输出与测试里写出的期望相比：人读的文字逐字比，`--json` 的文档读成值、连同类型比。期望里的命令取出之后，占位换成样例值（`<镜像>`、`<e>`、`<名>`、`<秒数>`；deploy 本身的省略号换成它必给的
 `--vpc`），交给真实的命令行解析器（命令行入口的主 parser 加 AWS provider），核 `--provider` 解析为部署包登记的 entry point 名、解析出的
 子命令与各选项（执行的动作按 deploy 前端的分派取：deploy 本身的命令是真部署，不是 `--diff`、`--bootstrap` 这类只读或准备动作），再按
 部署命令自己的解析链（provider 的 `_resolve_target`）解析一次，核前缀、region 与 profile 与测试里写出的、产生它的命令该解析出的值相同。
@@ -36,7 +36,7 @@ from gherkai_runtime import compose
 from gherkai_runtime import data_versions as dv
 
 from _doctor_rows import doc as _doc
-from _exits import Exit, Raised, cli_exit, outcome
+from _exits import Exit, Raised, cli_exit, json_doc, outcome
 
 # 部署命令从命令行入口进入的装置在部署包的测试目录里（同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy_aws" / "tests"))
@@ -732,9 +732,9 @@ def _doctor_cloud(monkeypatch, locator: list) -> Exit:
 @pytest.mark.parametrize("locator, config, env, where, shown", RUNTIME_LOCATORS)
 def test_doctor_rows_name_deploy_commands_on_the_same_backend(tmp_path, monkeypatch, locator, config, env, where, shown):
     """查云端的 doctor 请部署方执行的部署命令带 `--provider aws` 与 doctor 解析出的前缀、region 与 profile。从命令行入口执行三次，整份
-    `--json` 文档逐字比，再把各行里的命令交给解析器。六处：默认指针缺失；默认指针所指的变体在引擎上没有有效登记（`worker.<引擎>` 一行
-    转述变体缺失的那一句，命令是推送，后端是 moto 里的空后端）；未启用设备支持；项目参数不合法；项目已被删除；提高停止宽限（解析出的
-    `--stop-timeout` 是填入的值）。"""
+    `--json` 文档读成值、连同类型比，再把各行里的命令交给解析器。六处：默认指针缺失；默认指针所指的变体在引擎上没有有效登记
+    （`worker.<引擎>` 一行转述变体缺失的那一句，命令是推送，后端是 moto 里的空后端）；未启用设备支持；项目参数不合法；项目已被删除；
+    提高停止宽限（解析出的 `--stop-timeout` 是填入的值）。"""
     from gherkai_runtime import devicefarm
 
     _runtime_locator(monkeypatch, tmp_path, config, env)
@@ -748,17 +748,17 @@ def test_doctor_rows_name_deploy_commands_on_the_same_backend(tmp_path, monkeypa
     monkeypatch.setattr(compose, "read_worker_default", lambda **kw: None)
     monkeypatch.setattr(compose, "read_device_farm_project", lambda **kw: None)
     first = _doctor_cloud(monkeypatch, locator)
-    assert first == Exit(2, json.dumps(_doc(_doctor_cloud_rows(tmp_path, config, [
+    assert (first.code, json_doc(first.out), first.err) == (2, _doc(_doctor_cloud_rows(tmp_path, config, [
         ("✗", "backend.worker.default", True,
          f"后端没有默认 worker variant 指针——请部署方运行一次 {deploy} 初始化；或提交时用 --worker-variant 显式指定"),
-        no_devices]), False), ensure_ascii=False, indent=2) + "\n", "")
+        no_devices]), False), "")
 
     # 默认指针是 smoke，两个引擎上都没有它的登记（moto 里的空后端）；记录的项目参数不合法
     monkeypatch.setattr(compose, "read_worker_default", lambda **kw: "smoke")
     monkeypatch.setattr(compose, "read_device_farm_project", lambda **kw: "broken")
     push = {e: f"gherkai deploy --provider aws push-worker {shown} <镜像> --engine {e} --variant smoke" for e in ("midscene", "novaact")}
     second = _doctor_cloud(monkeypatch, locator)
-    assert second == Exit(2, json.dumps(_doc(_doctor_cloud_rows(tmp_path, config, [
+    assert (second.code, json_doc(second.out), second.err) == (2, _doc(_doctor_cloud_rows(tmp_path, config, [
         ("✓", "backend.worker.default", False, "默认 variant smoke"),
         *[("-", f"backend.worker.{e}", False,
            f"没有读到变体 smoke 在 {e} 上的有效登记（/{where[0]}backend/worker-variant/{e}/smoke）。请部署方用 {push[e]} 推送这个变体，"
@@ -768,8 +768,7 @@ def test_doctor_rows_name_deploy_commands_on_the_same_backend(tmp_path, monkeypa
         ("-", "backend.devices.project", False,
          f"后端记录的 Device Farm 项目 ARN 不合法（SSM 参数 /{where[0]}backend/device-farm-project）：Device Farm 项目 ARN 形态不对："
          "须形如 arn:aws:devicefarm:us-west-2:<12 位账号>:project:<项目 id>，现在是 'broken'。带设备目标的云端 run 会在提交前被拒；"
-         f"这个参数由 gherkai deploy 写入，通常是被手工改过，请部署方重新运行 {deploy}，照它给出的办法把参数改回")]), False),
-        ensure_ascii=False, indent=2) + "\n", "")
+         f"这个参数由 gherkai deploy 写入，通常是被手工改过，请部署方重新运行 {deploy}，照它给出的办法把参数改回")]), False), "")
 
     # 两个引擎都解析到镜像，本机 worker 自报的收尾宽限大于云端的停止宽限；记录的项目已被删除
     revision = {e: f"arn:aws:ecs:eu-west-1:{ACCOUNT}:task-definition/{where[0]}{e}-worker:1" for e in ("midscene", "novaact")}
@@ -787,7 +786,7 @@ def test_doctor_rows_name_deploy_commands_on_the_same_backend(tmp_path, monkeypa
     monkeypatch.setattr(devicefarm, "list_open_sessions", no_project)
     raise_timeout = f"gherkai deploy --provider aws {shown} --stop-timeout <秒数> …"
     third = _doctor_cloud(monkeypatch, locator)
-    assert third == Exit(0, json.dumps(_doc(_doctor_cloud_rows(tmp_path, config, [
+    assert (third.code, json_doc(third.out), third.err) == (0, _doc(_doctor_cloud_rows(tmp_path, config, [
         ("✓", "backend.worker.default", False, "默认 variant smoke"),
         *[("✓", f"backend.worker.{e}", False, f"variant smoke → {revision[e]}（镜像的 worker 协议版本 {WORKER_PROTOCOL_VERSION}）")
           for e in ("midscene", "novaact")],
@@ -802,8 +801,7 @@ def test_doctor_rows_name_deploy_commands_on_the_same_backend(tmp_path, monkeypa
         ("✓", "backend.devices.project", False, f"Device Farm 项目 {_DF_PROJECT}（us-west-2）"),
         ("-", "backend.devices.sessions", False,
          "列举远程访问会话失败，无法检查是否有未结束的会话：NotFoundException: project not found。请排除凭证与网络问题后重新运行 "
-         f"doctor；错误为项目不存在时，部署记录的 Device Farm 项目已被删除，请部署方重新执行 {deploy}")]), True),
-        ensure_ascii=False, indent=2) + "\n", "")
+         f"doctor；错误为项目不存在时，部署记录的 Device Farm 项目已被删除，请部署方重新执行 {deploy}")]), True), "")
 
     # 各行里的命令交给解析器：都落在 doctor 解析出的那一套后端上
     commands: dict[str, list[str]] = {}

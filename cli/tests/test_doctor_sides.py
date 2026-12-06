@@ -10,7 +10,6 @@ AWS 的配置文件与凭证文件指向用例自己写的文件（凭证文件�
 """
 from __future__ import annotations
 
-import json
 import os
 import platform
 import shlex
@@ -25,8 +24,7 @@ from gherkai_runtime import devicefarm
 
 from _backend_data_versions import stub_backend_data_versions
 from _doctor_rows import FAILED_TAIL, doc as _doc, human as _human
-from _exits import AwsRequest, Exit, aws_requests, cli_exit, parse_output
-from test_engine_availability import _json_document
+from _exits import AwsRequest, Exit, aws_requests, cli_exit, json_doc, parse_output
 
 PY = platform.python_version()
 _AWS_CONFIG = "[default]\nregion = eu-west-1\n[profile dev]\nregion = ap-south-1\n[profile bare]\noutput = json\n"
@@ -154,7 +152,7 @@ def test_doctor_checks_only_the_side_its_arguments_select(given, form, doctor_en
     else:
         rows, ok, tail, want_requests = _cloud_without_credentials(config_file), False, [FAILED_TAIL], _STS
     if form == "json":
-        assert (got.code, json.loads(got.out), got.err, seen) == (0 if ok else 2, _doc(rows, ok), "", want_requests)
+        assert (got.code, json_doc(got.out), got.err, seen) == (0 if ok else 2, _doc(rows, ok), "", want_requests)
     else:
         assert (got.code, parse_output(got.out), got.err, seen) == (0 if ok else 2, _human(rows, *tail), "", want_requests)
 
@@ -238,7 +236,7 @@ def test_aws_region_row_follows_the_same_rule_on_both_sides(case, side, doctor_e
     ok = passed and side == "local"
     requests = aws_requests(monkeypatch)
     got = cli_exit(["doctor", *argv, *(["--backend", "cloud"] if side == "cloud" else []), "--json"])
-    assert (got.code, json.loads(got.out), got.err, list(requests)) == (0 if ok else 2, _doc(rows, ok), "", want_requests)
+    assert (got.code, json_doc(got.out), got.err, list(requests)) == (0 if ok else 2, _doc(rows, ok), "", want_requests)
 
 
 def test_aws_region_row_reports_an_unreadable_aws_config_with_the_original_error(doctor_env, monkeypatch):
@@ -249,9 +247,9 @@ def test_aws_region_row_reports_an_unreadable_aws_config_with_the_original_error
               f"读本机的 AWS 配置出错：Unable to parse config file: {broken}。请修正这份配置之后重新运行 doctor")
     requests = aws_requests(monkeypatch)
     got = cli_exit(["doctor", "--json"])
-    assert (got.code, json.loads(got.out), got.err) == (2, _doc(_local(region=region), False), "")
+    assert (got.code, json_doc(got.out), got.err) == (2, _doc(_local(region=region), False), "")
     got = cli_exit(["doctor", "--backend", "cloud", "--json"])
-    assert (got.code, json.loads(got.out), got.err) == (2, _doc(_cloud_region_failed(region), False), "")
+    assert (got.code, json_doc(got.out), got.err) == (2, _doc(_cloud_region_failed(region), False), "")
     assert requests == []
 
 
@@ -272,13 +270,13 @@ def test_aws_region_row_does_not_fetch_credentials(side, doctor_env, monkeypatch
     requests = aws_requests(monkeypatch)
     got = cli_exit(["doctor", "--profile", "proc", *(["--backend", "cloud"] if side == "cloud" else []), "--json"])
     if side == "local":
-        assert (got.code, json.loads(got.out), got.err, list(requests), marker.exists()) == (0, _doc(_local(), True), "", [], False)
+        assert (got.code, json_doc(got.out), got.err, list(requests), marker.exists()) == (0, _doc(_local(), True), "", [], False)
         return
     rows = [*_head(), _REGION_FROM_ENV,
             ("✗", "aws.identity", True, f"AWS 凭证不可用：Error when retrieving credentials from custom-process: no credentials"
                                         f"{_CREDENTIALS_ORIGIN}"),
             ("·", "backend.reachability", False, "未查：AWS 身份检查未通过"), _PROVIDER]
-    assert (got.code, json.loads(got.out), got.err, list(requests), marker.read_text(encoding="utf-8")) == (
+    assert (got.code, json_doc(got.out), got.err, list(requests), marker.read_text(encoding="utf-8")) == (
         2, _doc(rows, False), "", [], "asked")
 
 
@@ -288,7 +286,7 @@ def test_aws_region_row_does_not_fetch_credentials(side, doctor_env, monkeypatch
 def test_cloud_doctor_does_not_resolve_a_steps_dir_that_does_not_exist(source, doctor_env, monkeypatch):
     """查云端时给了不存在的 steps 目录（命令行、环境变量 GHERKAI_STEPS_DIR 与项目配置文件三种来源各一格，每格只给这一种）：不解析、
     不报错，输出与没给时相同。对照：同一格的输入在查本机时是必修的 steps.dir 一行失败、说明点名这个来源，定位到的引擎行与聚合项记未查。
-    两次都比退出码、整个标准输出的原文（缩进两格、中文不转义的一份文档，布尔与字符串各按自己的写法比）与整个标准错误。"""
+    两次都比退出码、整个标准输出与整个标准错误；标准输出恰是一份文档加一个换行，读出的值与期望按值连同类型整份相比（`json_doc`）。"""
     missing = doctor_env / "nope"
     argv: list[str] = []
     config_file = _NO_CONFIG
@@ -302,7 +300,7 @@ def test_cloud_doctor_does_not_resolve_a_steps_dir_that_does_not_exist(source, d
         config_file = _config_file_path(doctor_env)
         origin = f"配置文件 {config_file} 的 steps-dir"
     got = cli_exit(["doctor", "--backend", "cloud", *argv, "--json"])
-    assert got == Exit(2, json.dumps(_doc(_cloud_without_credentials(config_file), False), ensure_ascii=False, indent=2) + "\n", "")
+    assert (got.code, json_doc(got.out), got.err) == (2, _doc(_cloud_without_credentials(config_file), False), "")
 
     unchecked = "未查：steps 目录有误（见 steps.dir 一行），没有问能力自述"
     local = [*_head(config_file),
@@ -313,7 +311,7 @@ def test_cloud_doctor_does_not_resolve_a_steps_dir_that_does_not_exist(source, d
                                        "静默跳过等于把这些 step 悄悄换成 AI 判定（可能假绿），故拒绝运行"),
              _REGION_FROM_ENV]
     got = cli_exit(["doctor", *argv, "--json"])
-    assert got == Exit(2, json.dumps(_doc(local, False), ensure_ascii=False, indent=2) + "\n", "")
+    assert (got.code, json_doc(got.out), got.err) == (2, _doc(local, False), "")
 
 
 def test_cloud_doctor_still_rejects_a_steps_dir_of_the_wrong_type_in_the_config_file(doctor_env, monkeypatch):
@@ -385,8 +383,8 @@ def test_cloud_doctor_does_not_resolve_the_steps_dir_from_the_config_file(value,
     with monkeypatch.context() as mp:
         calls = _steps_fs_calls(mp)
         got = cli_exit(argv)
-    expected = Exit(2, json.dumps(_doc(_cloud_without_credentials(str(config_file)), False), ensure_ascii=False, indent=2) + "\n", "")
-    assert (got, without, calls) == (expected, expected, [])
+    expected = (2, _doc(_cloud_without_credentials(str(config_file)), False), "")
+    assert ((got.code, json_doc(got.out), got.err), (without.code, json_doc(without.out), without.err), calls) == (expected, expected, [])
 
 
 _NOT_A_DIR = "不是目录：其中的确定性 step 一条都加载不了。静默跳过等于把这些 step 悄悄换成 AI 判定（可能假绿），故拒绝运行"
@@ -415,7 +413,7 @@ def test_local_doctor_resolves_the_steps_dir_from_the_config_file(value, doctor_
             _REGION_FROM_ENV]
     expected_calls = {"missing": [("lstat", target), ("stat", target)],
                       "self-symlink": [("lstat", target), ("readlink", target), ("lstat", target), ("stat", target)]}[value]
-    assert (got, calls) == (Exit(2, json.dumps(_doc(rows, False), ensure_ascii=False, indent=2) + "\n", ""), expected_calls)
+    assert (got.code, json_doc(got.out), got.err, calls) == (2, _doc(rows, False), "", expected_calls)
 
 
 # ---- engines.any：恒必修；失败时说明末尾指向查云端的 doctor ----
@@ -477,8 +475,8 @@ def test_engines_any_failure_ends_with_the_command_that_checks_the_cloud(argv, e
             region]
     got = cli_exit(["doctor", *argv, *(["--json"] if form == "json" else [])])
     if form == "json":
-        # 整个标准输出的原文：缩进两格、中文不转义的一份文档，布尔与字符串各按自己的写法比
-        assert got == Exit(2, json.dumps(_doc(rows, False), ensure_ascii=False, indent=2) + "\n", "")
+        # 整个标准输出恰是一份文档加一个换行，读出的值与期望按值连同类型整份相比
+        assert (got.code, json_doc(got.out), got.err) == (2, _doc(rows, False), "")
     else:
         assert (got.code, parse_output(got.out), got.err) == (
             2, _human(rows, "自检有失败项（✗ 为必修；- 为可选能力缺失）"), "")
@@ -554,8 +552,8 @@ def test_cloud_doctor_gives_only_the_way_out_doctor_can_take_when_the_provider_f
     rows = [*_head(), _REGION_FROM_ENV, ("✗", "aws.identity", True, _NO_CREDENTIALS),
             ("·", "backend.reachability", False, "未查：AWS 身份检查未通过"),
             ("-", "provider.deploy-aws", False, _PROVIDER_FAILS_TO_LOAD)]
-    assert cli_exit(["doctor", "--json", "--backend", "cloud"]) == Exit(
-        2, json.dumps(_doc(rows, False), ensure_ascii=False, indent=2) + "\n", "")
+    got = cli_exit(["doctor", "--json", "--backend", "cloud"])
+    assert (got.code, json_doc(got.out), got.err) == (2, _doc(rows, False), "")
 
 
 def test_cloud_doctor_names_no_option_it_does_not_take_when_several_providers_are_installed(doctor_env, monkeypatch):
@@ -571,8 +569,8 @@ def test_cloud_doctor_names_no_option_it_does_not_take_when_several_providers_ar
     rows = [*_head(), _REGION_FROM_ENV, ("✗", "aws.identity", True, _NO_CREDENTIALS),
             ("·", "backend.reachability", False, "未查：AWS 身份检查未通过"),
             ("·", "provider.deploy-aws", False, "装了多个部署 provider（aws, gcp）；部署时用部署命令的 --provider <名> 指定其一。")]
-    assert cli_exit(["doctor", "--json", "--backend", "cloud"]) == Exit(
-        2, json.dumps(_doc(rows, False), ensure_ascii=False, indent=2) + "\n", "")
+    got = cli_exit(["doctor", "--json", "--backend", "cloud"])
+    assert (got.code, json_doc(got.out), got.err) == (2, _doc(rows, False), "")
 
 
 @pytest.mark.parametrize("form", ["json", "human"])
@@ -585,7 +583,7 @@ def test_cloud_doctor_reports_a_provider_that_fails_to_load_as_optional(form, do
     rows = _cloud_passing(_NOVA_ONLY_GRACE, ("-", "provider.deploy-aws", False, _PROVIDER_FAILS_TO_LOAD))
     got = cli_exit(["doctor", "--prefix", "vfy-", *(["--json"] if form == "json" else [])])
     if form == "json":
-        assert got == Exit(0, json.dumps(_doc(rows, True), ensure_ascii=False, indent=2) + "\n", "")
+        assert (got.code, json_doc(got.out), got.err) == (0, _doc(rows, True), "")
     else:
         assert (got.code, parse_output(got.out), got.err) == (0, _human(
             rows, "部署工具链有缺口（provider 段）：只影响 gherkai deploy / push-worker，不影响提交与本机运行", "自检通过"), "")
@@ -615,8 +613,8 @@ def test_cloud_doctor_says_who_writes_a_default_pointer_that_is_not_a_variant_na
             *passing[-2:]]
     assert [r[1] for r in rows] == ["cli.version", "config.file", "aws.region", "aws.identity", "backend.data_versions", "backend.resources",
                                     "backend.worker.default", "backend.devices.project", "provider.node"], "前提：取出的是这几行"
-    assert cli_exit(["doctor", "--json", "--backend", "cloud", "--prefix", "vfy-"]) == Exit(
-        2, json.dumps(_doc(rows, False), ensure_ascii=False, indent=2) + "\n", "")
+    got = cli_exit(["doctor", "--json", "--backend", "cloud", "--prefix", "vfy-"])
+    assert (got.code, json_doc(got.out), got.err) == (2, _doc(rows, False), "")
 
 
 # 协议版本不同的那一格：midscene 的拉起命令经 GHERKAI_WORKER_MIDSCENE_CMD 指向这个假 worker，它的能力自述报协议版本 3（本机是 2），由
@@ -646,7 +644,7 @@ def test_cloud_grace_comparison_skips_an_engine_whose_local_worker_cannot_answer
     """停止宽限比对问本机 worker 的最短收尾宽限：没有定位到、显式覆写的拉起命令解析不了、协议版本不同、其余的不可用，这个引擎都不比，
     说明写是哪一种原因（拉起命令解析不了时写定位链给的那一句处置指引，不说成没有定位到；协议版本不同时写两边的值、不加固定话）；比到了
     另一个引擎，这一行按比了的那部分给结果。人读形态的尾行只有「自检通过」：查本机才点名不可用的引擎，前三格的 midscene 若在查本机时就会被
-    点名。--json 比退出码、整份文档、文档之后剩下的文字（恰为一个换行）与整个标准错误。"""
+    点名。--json 比退出码、整个标准输出（恰是一份文档加一个换行，按值连同类型比）与整个标准错误。"""
     _cloud_backend_passes(monkeypatch)
     fixture_locate = compose.resolve_worker_cmd
     real_caps = compose.query_capabilities
@@ -677,7 +675,7 @@ def test_cloud_grace_comparison_skips_an_engine_whose_local_worker_cannot_answer
     rows = _cloud_passing(grace, _PROVIDER)
     got = cli_exit(["doctor", "--prefix", "vfy-", *(["--json"] if form == "json" else [])])
     if form == "json":
-        assert (got.code, *_json_document(got.out), got.err) == (0, _doc(rows, True), "\n", "")
+        assert (got.code, json_doc(got.out), got.err) == (0, _doc(rows, True), "")
     else:
         assert (got.code, parse_output(got.out), got.err) == (0, _human(rows, "自检通过"), "")
 
@@ -697,7 +695,7 @@ def test_cloud_grace_comparison_is_unchecked_when_no_resolved_engine_can_answer(
              "未查：midscene: 没有比，本机取不到它的最短收尾宽限：本机没有定位到它的 worker；"
              f"novaact: 没有比，本机取不到它的最短收尾宽限：{reason}。只提交、不在本机执行时不需要本机 worker")
     got = cli_exit(["doctor", "--prefix", "vfy-", "--json"])
-    assert (got.code, json.loads(got.out), got.err) == (0, _doc(_cloud_passing(grace, _PROVIDER), True), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _doc(_cloud_passing(grace, _PROVIDER), True), "")
 
 
 @pytest.mark.parametrize("env, region", [
@@ -712,7 +710,7 @@ def test_aws_region_row_without_the_aws_sdk_judges_by_the_resolved_region(env, r
     monkeypatch.setitem(sys.modules, "boto3", None)  # import boto3 即失败，同没有装
     got = cli_exit(["doctor", "--profile", "ghost", "--json"])
     ok = region[0] == "✓"
-    assert (got.code, json.loads(got.out), got.err) == (0 if ok else 2, _doc(_local(region=region), ok), "")
+    assert (got.code, json_doc(got.out), got.err) == (0 if ok else 2, _doc(_local(region=region), ok), "")
 
 
 _DOCTOR_HELP = """\

@@ -15,7 +15,6 @@
 """
 from __future__ import annotations
 
-import json
 import shlex
 import sys
 
@@ -24,7 +23,7 @@ import pytest
 from gherkai_cli import __main__ as m
 from gherkai_runtime import compose
 
-from _exits import Table, cli_exit, parse_output, parse_table
+from _exits import Table, cli_exit, json_doc, parse_output, parse_table
 
 # 收集期取到的真实现：conftest 的 autouse 替身在用例运行时才装上
 _REAL_QUERY_CAPABILITIES = compose.query_capabilities
@@ -91,7 +90,7 @@ def test_list_engines_reports_novaact_available(name, real_novaact):
     覆写的那一条，没有原因）。"""
     steps_args = real_novaact(name)
     got = cli_exit(["list-engines", "--json", *steps_args])
-    assert (got.code, json.loads(got.out), got.err) == (0, [
+    assert (got.code, json_doc(got.out), got.err) == (0, [
         {"engine": "midscene", "available": False, "cmd": None, "cwd": None, "source": None, "hint": _MIDSCENE_NOT_FOUND, "reason": None},
         {"engine": "novaact", "available": True, "cmd": [sys.executable, "-m", "gherkai_worker_novaact"], "cwd": None,
          "source": "env GHERKAI_WORKER_NOVAACT_CMD", "hint": None, "reason": None},
@@ -105,7 +104,7 @@ def test_list_deterministic_lists_the_steps_of_novaact(name, real_novaact):
     steps_args = real_novaact(name)
     steps = [_BUILTIN_STEP, _SURROGATE_STEP] if steps_args else [_BUILTIN_STEP]
     got = cli_exit(["list-deterministic", "--engine", "novaact", "--json", *steps_args])
-    assert (got.code, json.loads(got.out), got.err) == (0, {"engine": "novaact", "deterministic_steps": steps}, "")
+    assert (got.code, json_doc(got.out), got.err) == (0, {"engine": "novaact", "deterministic_steps": steps}, "")
 
 
 @pytest.mark.parametrize("name", ["latin1", "c_locale"])

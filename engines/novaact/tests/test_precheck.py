@@ -21,7 +21,7 @@ from gherkai_worker_novaact.lib.precheck import (MAX_JOB_NESTING, MAX_NUMBER_LIT
                                                  precheck_job, precheck_target, target_label)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cli" / "tests"))
-from _exits import WorkerExit, novaact_worker_exit, outcome, worker_env  # noqa: E402
+from _exits import WorkerExit, novaact_worker_exit, outcome, typed, worker_env  # noqa: E402
 
 DEVICE_TARGETS = [{"device": "desktop", "ui_kinds": ["web"]}, {"device": "android", "ui_kinds": ["web", "app"], "max_session_s": 8000}]
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures"
@@ -79,16 +79,6 @@ def expected_scope_id(case: dict) -> str:
     return case["scope_id"] if "scope_id" in case else GOLDEN[case["base"]]["scope"]["id"]
 
 
-def _typed(value):
-    """把值换成各层都带上类型的同一个值，用来连类型一起比：Python 里 1 == 1.0 == True，dict 与 list 的相等只比值，分不出整数、小数与
-    布尔。"""
-    if isinstance(value, dict):
-        return dict, {k: _typed(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return list, [_typed(v) for v in value]
-    return type(value), value
-
-
 @pytest.mark.parametrize("case", REFUSALS["job_cases"], ids=[c["name"] for c in REFUSALS["job_cases"]])
 def test_refusal_messages_match_the_cross_language_fixture(case):
     """同一行 job 交给两个 worker 得到同一个放行或拒绝、拒绝时同一句（ADR 0037 决策 7「说明的要点」表；ADR 0024「worker 协议版本与
@@ -98,7 +88,7 @@ def test_refusal_messages_match_the_cross_language_fixture(case):
     line = case_line(case)
     got = outcome(precheck_job, line, REFUSALS["targets"])
     if case["message"] is None:
-        assert _typed(got) == _typed(json.loads(line.decode("utf-8")))  # 通过时交回解析出的 job，主流程读的就是它
+        assert typed(got) == typed(json.loads(line.decode("utf-8")))  # 通过时交回解析出的 job，主流程读的就是它
     else:
         assert got == Refusal(case["message"], expected_scope_id(case))
 
@@ -180,7 +170,7 @@ def test_a_refused_job_reports_a_non_empty_scope_id():
 def test_desktop_job_passes_against_real_targets():
     assert precheck_target({"target": {"device": "desktop", "uiKind": "web"}, "timeoutS": 300}, rs.WORKER_TARGETS) is None
     assert precheck_target({"target": {"device": "desktop", "uiKind": "web"}, "timeoutS": None}, rs.WORKER_TARGETS) is None  # 预算为空：协议允许，core 不再产出
-    assert _typed(precheck_job(_line(GOLDEN["desktop"]), rs.WORKER_TARGETS)) == _typed(GOLDEN["desktop"])
+    assert typed(precheck_job(_line(GOLDEN["desktop"]), rs.WORKER_TARGETS)) == typed(GOLDEN["desktop"])
 
 
 def test_official_event_sample_carries_the_actual_refusal():
@@ -200,14 +190,11 @@ def test_worker_protocol_version_is_pinned_by_fixtures_and_capabilities():
     """本 worker 的协议版本常量是整数 2（不是 2.0、True 或 "2"），与跨语言 golden、拒绝说明的夹具一致，能力自述写的是同一个数；文本
     预检的两个上限是整数 32 与 64，夹具里的两个上限与它们相同。协议版本与两个上限都连类型一起比：Python 里 2.0 == 2 成立，只比值时
     写成 2.0 的常量也能通过。"""
-    assert (type(WORKER_PROTOCOL_VERSION), WORKER_PROTOCOL_VERSION) == (int, 2)
-    assert (type(REFUSALS["worker_protocol_version"]), REFUSALS["worker_protocol_version"]) == (int, 2)
-    assert [_typed(v) for v in (MAX_JOB_NESTING, MAX_NUMBER_LITERAL_CHARS, REFUSALS["max_job_nesting"],
-                                REFUSALS["max_number_literal_chars"])] == [(int, 32), (int, 64), (int, 32), (int, 64)]
-    assert {name: (type(j["schemaVersion"]), j["schemaVersion"]) for name, j in GOLDEN.items()} == {
-        "desktop": (int, 2), "android_web": (int, 2), "ios_app": (int, 2)}
-    schema_version = rs._capabilities()["schema_version"]
-    assert (type(schema_version), schema_version) == (int, 2)
+    assert typed([WORKER_PROTOCOL_VERSION, REFUSALS["worker_protocol_version"]]) == [2, 2]
+    assert typed([MAX_JOB_NESTING, MAX_NUMBER_LITERAL_CHARS, REFUSALS["max_job_nesting"], REFUSALS["max_number_literal_chars"]]) == [
+        32, 64, 32, 64]
+    assert typed({name: j["schemaVersion"] for name, j in GOLDEN.items()}) == {"desktop": 2, "android_web": 2, "ios_app": 2}
+    assert typed(rs._capabilities()["schema_version"]) == 2
 
 
 def test_capabilities_schema_version_follows_the_protocol_constant(monkeypatch):
@@ -266,13 +253,13 @@ def test_job_source_hands_over_the_raw_first_line_from_both_entries(monkeypatch)
     monkeypatch.delenv("JOB_S3_URI", raising=False)
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(raw + b"\n{}\n")))
     from_stdin = JobSource.from_env().read()
-    assert (type(from_stdin), from_stdin) == (bytes, raw)
+    assert typed(from_stdin) == raw
     fake_s3 = MagicMock()
     fake_s3.get_object.side_effect = lambda Bucket, Key: {"Body": io.BytesIO(raw + b"\n{}\n")}
     monkeypatch.setattr(boto3, "client", lambda *a, **k: fake_s3)
     monkeypatch.setenv("JOB_S3_URI", "s3://bkt/run-1/jobs/web.json")
     from_object = JobSource.from_env().read()
-    assert (type(from_object), from_object) == (bytes, raw)
+    assert typed(from_object) == raw
 
 
 @pytest.mark.parametrize("scope_id", [[1], True], ids=["list", "bool"])
@@ -615,7 +602,7 @@ def test_android_web_budget_is_checked_against_the_session_limit_of_the_same_tar
     会话上限，说明里的预算按解析得到的值写成整数，与 Midscene 一侧逐字相同；1e21 同样大于会话上限，但先由形态核对按超过 2 的 53 次方
     拒绝，不给超过会话上限那一句；等于上限的 8880 与 null 放行，交回解析出的 job（连各层的类型一起比）。scopeId 都为 aw。"""
     line = case_line({"base": "android_web", "literal": {"timeoutS": timeout}})
-    assert _typed(outcome(precheck_job, line, REFUSALS["targets"])) == _typed(expected)
+    assert typed(outcome(precheck_job, line, REFUSALS["targets"])) == typed(expected)
 
 
 # ---- 拒绝事件的形态：scopeId 的取法，回写的标识在建会话之前核过（真实子进程的整份出口）----

@@ -19,7 +19,7 @@ from gherkai_cli import settings
 from gherkai_cli import device_selection as devsel
 from gherkai_runtime import compose
 
-from _exits import Exit, WorkerExit, cli_exit, json_lines, process_exit
+from _exits import Exit, WorkerExit, cli_exit, json_doc, json_lines, process_exit
 from _inline_children import inline_children  # noqa: F401 —— 夹具：submit 启动的后台进程在线程里执行
 from test_main import _fake_locator, _fake_schedule_factory, _no_provider, _record_spawns
 from test_doctor_sides import _LOCAL_ENGINES, _NO_CONFIG, _NO_CREDENTIALS, _REGION_FROM_ENV
@@ -544,10 +544,10 @@ def test_doctor_shows_loaded_config_file_or_none(side, tmp_path, monkeypatch):
 
     ok = not side
     got = cli_exit(["doctor", "--json", *side])
-    assert (got.code, json.loads(got.out), got.err) == (0 if ok else 2, _doctor_doc(rows(_NO_CONFIG), ok), "")
+    assert (got.code, json_doc(got.out), got.err) == (0 if ok else 2, _doctor_doc(rows(_NO_CONFIG), ok), "")
     cfg = _toml(tmp_path, "[common]\ndefault-engine = 'novaact'\n")
     got = cli_exit(["doctor", "--json", *side])
-    assert (got.code, json.loads(got.out), got.err) == (0 if ok else 2, _doctor_doc(rows(str(cfg.resolve())), ok), "")
+    assert (got.code, json_doc(got.out), got.err) == (0 if ok else 2, _doctor_doc(rows(str(cfg.resolve())), ok), "")
 
 
 # ---- [devices] / [apps] 的形态（决策 3、6）----
@@ -1080,7 +1080,7 @@ def test_cloud_config_reaches_every_cloud_command_and_resource_names_follow_the_
             ("✗", "aws.identity", True, _NO_CREDENTIALS), ("·", "backend.reachability", False, "未查：AWS 身份检查未通过"),
             ("·", "provider.deploy-aws", False, "未装 [deploy-aws] extra（只有部署方需要）")]
     got = cli_exit(["doctor", "--json", "--prefix", "stage-"])
-    assert (got.code, json.loads(got.out), got.err) == (2, _doctor_doc(rows, False), "")
+    assert (got.code, json_doc(got.out), got.err) == (2, _doctor_doc(rows, False), "")
     assert captured == [{"prefix": "stage-", "region": "eu-west-1", "profile": None, "config_prefix": "p-",
                          "config_region": "eu-west-1", "config_profile": "team"}]
 

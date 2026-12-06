@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 
 from _doctor_rows import doc
-from _exits import WorkerExit, process_exit
+from _exits import WorkerExit, json_doc, process_exit
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -166,5 +166,5 @@ def test_eval_shim_hands_the_cli_a_fixed_region_and_no_credentials(given, staged
     }[given]
     host = {"PATH": os.environ["PATH"], "HOME": str(home), "LANG": "C.UTF-8", "PYTHONPATH": _pythonpath(), **host_extra}
     got = process_exit([str(shim), "doctor", "--backend", "cloud", "--prefix", "vfy-", "--json"], env=host, cwd=stage)
-    assert (got.code, json.loads(got.out), got.err) == (2, _CLEAN_DOCTOR, "")
+    assert (got.code, json_doc(got.out), got.err) == (2, _CLEAN_DOCTOR, "")
     assert process_exit([str(probe)], env={**host, "AWS_EC2_METADATA_DISABLED": "true", **control_extra}) == WorkerExit(0, control, "")

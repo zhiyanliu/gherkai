@@ -20,9 +20,9 @@ from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
 from gherkai_core.serialize import instant_to_iso
 from gherkai_runtime import compose
 
-from _exits import AwsRequest, Tree, aws_requests, cli_exit, json_doc, parse_output
+from _exits import AwsRequest, Tree, aws_requests, cli_exit, json_doc, parse_output, typed
 from test_main import (_ONE_STEP_DONE, _SESSION_ARN, _SESSION_CONSOLE, _device_closed, _device_explain_job, _device_opened,
-                       _first_step_recovered_scenarios_json, _save_detail, _typed, _unrecorded_scenario_nodes,
+                       _first_step_recovered_scenarios_json, _save_detail, _unrecorded_scenario_nodes,
                        _unrecorded_scenarios_json)
 from test_settle_cloud import BUCKET, CLOUD, NOW, TABLE, cloud  # noqa: F401 —— cloud 是夹具
 
@@ -126,24 +126,24 @@ def test_explain_cloud_does_not_query_the_events_table_for_a_run_that_records_an
     接，确知已过保留期的 e 不接。会话为空，来源与两个计量键为 null，判定与说明照常。两次调用发出的请求整份比对：只有读这个 run 的那几次，
     没有对 events 表的查询，也没有任何写；运行记录不变。"""
     jobs_key = _three_device_jobs_ended_while_running(cloud, recorded=recorded, written=written)
-    before = _typed({kind: cloud.item(_RUN, kind) for kind in ("META", "STATE")})
+    before = typed({kind: cloud.item(_RUN, kind) for kind in ("META", "STATE")})
     not_recovered = f"无法从事件流补取本 job 已执行 step 的记录、证据与会话记录：这个 run 记下的 worker 协议版本是 {recorded}，本机是 2"
     hints = {"e": not_recovered, "i": f"{not_recovered}；{_CHECK}", "u": f"{not_recovered}；{_CHECK}"}
     requests = aws_requests(monkeypatch)
 
     got = cli_exit(["explain", _RUN, *CLOUD, "--json"])
     seen = list(requests)
-    assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({"run_id": _RUN, "status": "aborted", "scopes": [
-        _not_recovered_scope(sid, hints[sid]) for sid in ("e", "i", "u")]}), "")
-    assert _typed(seen) == _typed(_reads_of_the_run(jobs_key))
+    assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": _RUN, "status": "aborted", "scopes": [
+        _not_recovered_scope(sid, hints[sid]) for sid in ("e", "i", "u")]}, "")
+    assert typed(seen) == typed(_reads_of_the_run(jobs_key))
 
     requests.clear()
     got = cli_exit(["explain", _RUN, *CLOUD])
     seen = list(requests)
     assert (got.code, parse_output(got.out), got.err) == (0, [Tree([
         (0, f"run {_RUN}  status=aborted"), *(node for sid in ("e", "i", "u") for node in _not_recovered_nodes(sid, hints[sid]))])], "")
-    assert _typed(seen) == _typed(_reads_of_the_run(jobs_key))
-    assert _typed({kind: cloud.item(_RUN, kind) for kind in ("META", "STATE")}) == before
+    assert typed(seen) == typed(_reads_of_the_run(jobs_key))
+    assert typed({kind: cloud.item(_RUN, kind) for kind in ("META", "STATE")}) == before
     assert cloud.lam.calls == []  # 推进 Lambda 的替身不经 botocore，另看它没有被调用
 
 
@@ -153,7 +153,7 @@ def test_explain_cloud_with_the_same_worker_protocol_reads_only_the_job_within_t
     events），没有补取提示；e 给保留期那一句、不接核对句；u 给认领时刻读不出那一句、接核对句。两次调用发出的请求整份比对：读这个 run
     的那几次之后，对 events 表只查询 i 的分区一次，没有任何写；运行记录不变。"""
     jobs_key = _three_device_jobs_ended_while_running(cloud, recorded=2)
-    before = _typed({kind: cloud.item(_RUN, kind) for kind in ("META", "STATE")})
+    before = typed({kind: cloud.item(_RUN, kind) for kind in ("META", "STATE")})
     past = ("无法从事件流补取本 job 已执行 step 的记录、证据与会话记录：这个 job 开始执行已超过 7 天，云端 events 表的记录只保留 7 天、"
             "按写入时刻逐条过期，可能已不完整")
     unreadable = ("无法从事件流补取本 job 已执行 step 的记录、证据与会话记录：运行状态记录里这个 job 开始执行的时刻（claimed_at）缺失或"
@@ -165,7 +165,7 @@ def test_explain_cloud_with_the_same_worker_protocol_reads_only_the_job_within_t
 
     got = cli_exit(["explain", _RUN, *CLOUD, "--json"])
     seen = list(requests)
-    assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({"run_id": _RUN, "status": "aborted", "scopes": [
+    assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": _RUN, "status": "aborted", "scopes": [
         _not_recovered_scope("e", past),
         {"scope_id": "i", "engine": "midscene", "status": "aborted", "error_type": None, "message": _ENDED_PAST_DEADLINE,
          "session_id": _SESSION_ARN, "report_refs": [], "aborted_hint": None, "has_step_records": False, "recovered_steps": 1,
@@ -173,8 +173,8 @@ def test_explain_cloud_with_the_same_worker_protocol_reads_only_the_job_within_t
                        "observed_s": 300.5, "provider_minutes": None, "device": {"platform": "android", "model": "Pixel 8"}}],
          "device_observed_s": 300.5, "device_observed_missing": 0, "sessions_source": "events", "console_url": _SESSION_CONSOLE,
          "scenarios": _first_step_recovered_scenarios_json()},
-        _not_recovered_scope("u", unreadable)]}), "")
-    assert _typed(seen) == _typed(_reads_of_the_run(jobs_key, _events_query("i")))
+        _not_recovered_scope("u", unreadable)]}, "")
+    assert typed(seen) == typed(_reads_of_the_run(jobs_key, _events_query("i")))
 
     requests.clear()
     got = cli_exit(["explain", _RUN, *CLOUD])
@@ -191,8 +191,8 @@ def test_explain_cloud_with_the_same_worker_protocol_reads_only_the_job_within_t
         (2, f"判定：aborted  ({_ENDED_PAST_DEADLINE})"),
         *i_nodes,
         *_not_recovered_nodes("u", unreadable)])], "")
-    assert _typed(seen) == _typed(_reads_of_the_run(jobs_key, _events_query("i")))
-    assert _typed({kind: cloud.item(_RUN, kind) for kind in ("META", "STATE")}) == before
+    assert typed(seen) == typed(_reads_of_the_run(jobs_key, _events_query("i")))
+    assert typed({kind: cloud.item(_RUN, kind) for kind in ("META", "STATE")}) == before
     assert cloud.lam.calls == []  # 推进 Lambda 的替身不经 botocore，另看它没有被调用
 
 
@@ -225,7 +225,7 @@ def test_explain_cloud_keeps_the_verdict_sessions_of_a_job_with_detail_when_the_
 
     got = cli_exit(["explain", _RUN, *CLOUD, "--json"])
     seen = list(requests)
-    assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({"run_id": _RUN, "status": "aborted", "scopes": [
+    assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": _RUN, "status": "aborted", "scopes": [
         {"scope_id": "v", "engine": "midscene", "status": "aborted", "error_type": None, "message": "收到中断信号",
          "session_id": "arn:n-v", "report_refs": [],
          "aborted_hint": f"无法从事件流补取本 job 已执行 step 的记录与证据：这个 run 记下的 worker 协议版本是 {recorded}，本机是 2",
@@ -233,7 +233,7 @@ def test_explain_cloud_keeps_the_verdict_sessions_of_a_job_with_detail_when_the_
          "sessions": [{"session_id": "arn:n-v", "name": "n-v", "origin": "created", "release": "confirmed", "observed_s": 120.0,
                        "provider_minutes": None, "device": None}],
          "device_observed_s": 120.0, "device_observed_missing": 0, "sessions_source": "verdict",
-         "scenarios": _unrecorded_scenarios_json()}]}), "")
-    assert _typed(seen) == _typed(_reads_of_the_run(jobs_key, AwsRequest("s3", "GetObject", {
+         "scenarios": _unrecorded_scenarios_json()}]}, "")
+    assert typed(seen) == typed(_reads_of_the_run(jobs_key, AwsRequest("s3", "GetObject", {
         "Bucket": BUCKET, "Key": f"reports/{_RUN}/jobs/{result_id}.json"})))
     assert cloud.lam.calls == []

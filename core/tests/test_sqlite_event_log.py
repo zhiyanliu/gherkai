@@ -20,7 +20,7 @@ from gherkai_core.project import project
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import FileOpen, opened_files  # noqa: E402
+from _exits import FileOpen, opened_files, typed  # noqa: E402
 
 
 def _log(tmp_path) -> SqliteEventLog:
@@ -489,20 +489,6 @@ def _raised_by(call):
     pytest.fail("没有抛出异常")
 
 
-def _typed(value):
-    """值连同每一个标量的类型：数据类按字段、映射逐键展开，列表与元组逐层展开并带上自己的类型，标量写成 (类型, 值)。按它比，到达时刻
-    100.0 与 100、退出码 0 与 False、序号 1 与 True 都不相等；读方读出的记录按它比。"""
-    import dataclasses
-
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return type(value), {f.name: _typed(getattr(value, f.name)) for f in dataclasses.fields(value)}
-    if isinstance(value, dict):
-        return {key: _typed(v) for key, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return type(value), [_typed(v) for v in value]
-    return type(value), value
-
-
 def test_the_reader_reads_the_records_written_without_changing_the_database_file(tmp_path):
     """可写的 run 目录、写方的连接都已关闭（目录里只有 events.db）：读方读出 a 的两条事件与退出记录；库文件的内容与修改时间不变。读完
     之后目录里多出 SQLite 以只读方式打开 WAL 库时建出、关闭时留下的 events.db-wal（0 字节）与 events.db-shm，它们不是记录的一部分
@@ -512,7 +498,7 @@ def test_the_reader_reads_the_records_written_without_changing_the_database_file
     path = _written(tmp_path)
     assert sorted(p.name for p in path.parent.iterdir()) == ["events.db"]  # 构造的前提：写方的连接都已关闭
     before = (path.read_bytes(), path.stat().st_mtime_ns)
-    assert _typed(SqliteEventReader(path).records()) == _typed(_written_records())
+    assert typed(SqliteEventReader(path).records()) == typed(_written_records())
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
     assert (sorted(p.name for p in path.parent.iterdir()), path.with_name("events.db-wal").stat().st_size) == (
         ["events.db", "events.db-shm", "events.db-wal"], 0)
@@ -572,7 +558,7 @@ def test_the_reader_reads_a_database_in_a_read_only_directory_without_touching_i
     before = _files_of(path.parent)
     with _read_only_dir(path), opened_files(path.parent) as opens:
         got = SqliteEventReader(path).records()
-    assert (_typed(got), opens) == (_typed(_written_records()), [FileOpen("events.db", "sqlite?mode=ro"),
+    assert (typed(got), opens) == (typed(_written_records()), [FileOpen("events.db", "sqlite?mode=ro"),
                                                                  FileOpen("events.db", "sqlite?mode=ro&immutable=1")])
     assert _files_of(path.parent) == before
 
@@ -602,7 +588,7 @@ def test_the_reader_sees_what_a_writer_still_connected_has_committed_in_a_read_o
     finally:
         held.close()
     a1, a2, a_exit = _written_records()
-    assert _typed(got) == _typed([a1, a2, EventRecord(scope_id="b", kind="event", seq=1, event=ScopeStarted(scope_id="b"), emit_ts=1.0),
+    assert typed(got) == typed([a1, a2, EventRecord(scope_id="b", kind="event", seq=1, event=ScopeStarted(scope_id="b"), emit_ts=1.0),
                                   a_exit])
     assert opens == [FileOpen("events.db", "sqlite?mode=ro")]
 
@@ -716,7 +702,7 @@ def test_the_reader_reads_a_database_on_a_read_only_file_system(tmp_path, monkey
     uris = _failing_read_only_open(monkeypatch, "SQLITE_CANTOPEN", "unable to open database file")
     with _read_only_dir(path):
         got = SqliteEventReader(path).records()
-    assert _typed(got) == _typed(_written_records())
+    assert typed(got) == typed(_written_records())
     assert uris == [f"{path.absolute().as_uri()}?mode=ro", f"{path.absolute().as_uri()}?mode=ro&immutable=1"]
     assert _files_of(path.parent) == before
 

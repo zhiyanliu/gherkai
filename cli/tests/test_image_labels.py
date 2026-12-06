@@ -34,7 +34,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from _exits import WorkerExit, process_exit, worker_env
+from _exits import WorkerExit, process_exit, typed, worker_env
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose, names
 
@@ -984,15 +984,6 @@ def _scripts_masked(steps: list[dict], masked: set[str]) -> list[dict]:
             for s in steps]
 
 
-def _typed(value):
-    """解析出的 YAML 连同每个标量的类型：Python 的相等里 1 == True、0 == False，`required: 1` 与 `required: true` 要比得出不同。"""
-    if isinstance(value, dict):
-        return {k: _typed(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_typed(v) for v in value]
-    return (type(value).__name__, value)
-
-
 def _without_description(entries: dict) -> dict:
     return {k: {kk: vv for kk, vv in v.items() if kk != "description"} for k, v in entries.items()}
 
@@ -1000,7 +991,7 @@ def _without_description(entries: dict) -> dict:
 def test_the_action_takes_these_inputs_and_outputs_the_digest_of_the_second_build():
     """各项输入与输出按说明之外的全部键比，连同取值的类型。"""
     a = _action()
-    assert _typed((list(a), _without_description(a["inputs"]), _without_description(a["outputs"]))) == _typed((
+    assert typed((list(a), _without_description(a["inputs"]), _without_description(a["outputs"]))) == typed((
         ["name", "description", "inputs", "outputs", "runs"],
         {"engine": {"required": True}, "source": {"required": True}, "artifact-dir": {"required": False, "default": ""},
          "worker-version": {"required": False, "default": ""}, "push": {"required": True}, "tags": {"required": True},
@@ -1051,7 +1042,7 @@ def test_the_action_runs_these_steps_and_only_the_readback_has_a_condition():
     continue-on-error：输入不对、构建或冒烟失败、读回不符时 action 失败，调用它的 job 跟着失败。inputs 与 source 两步的脚本由下面
     执行它们的用例核对，这两步只比其余的键。"""
     a = _action()
-    assert _typed({**a["runs"], "steps": _scripts_masked(a["runs"]["steps"], {"inputs", "source"})}) == _typed(_ACTION_RUNS)
+    assert typed({**a["runs"], "steps": _scripts_masked(a["runs"]["steps"], {"inputs", "source"})}) == typed(_ACTION_RUNS)
 
 
 _GOOD_INPUTS = {"ENGINE": "novaact", "SOURCE": "local", "ARTIFACT_DIR": "/runner/temp/gate-input", "WORKER_VERSION": "",
@@ -1228,7 +1219,7 @@ def test_the_three_image_builds_call_the_action_and_differ_only_in_source_push_a
     calls = [(workflow, job_id, step)
              for workflow in _WORKFLOW_FILES for job_id, job in _jobs(workflow).items()
              for step in job.get("steps", []) if _calls_the_action(step)]
-    assert _typed((_WORKFLOW_FILES, calls)) == _typed((["ci.yml", "pages.yml", "release.yml"], [
+    assert typed((_WORKFLOW_FILES, calls)) == typed((["ci.yml", "pages.yml", "release.yml"], [
         ("ci.yml", "image-gate", _gate_call("${{ needs.build-smoke.outputs.version }}")),
         ("release.yml", "image-gate", _gate_call("${{ needs.build.outputs.version }}")),
         ("release.yml", "images", _PUSH_CALL),
@@ -1317,7 +1308,7 @@ def test_the_image_gate_jobs_check_out_download_the_artifact_and_call_the_action
     """整份 job 比，连同取值的类型（fail-fast、persist-credentials 与 push 是布尔值）。action 从检出的工作区读脚本与 Dockerfile：调用
     之前先 checkout；产物下载到的目录就是交给 action 的产物目录；两个引擎各自给出结果、互不取消。job 与各步都不带条件、不带
     continue-on-error：任一引擎的 gate 失败，job 即失败。"""
-    assert _typed(_jobs(workflow)["image-gate"]) == _typed(expected)
+    assert typed(_jobs(workflow)["image-gate"]) == typed(expected)
 
 
 def test_publishing_to_pypi_and_npm_waits_for_the_image_gate():
@@ -1337,7 +1328,7 @@ def test_the_ci_image_gate_takes_the_version_computed_by_the_daily_build():
     test_the_check_runs_after_a_full_checkout_and_uv_before_the_build_it_guards_and_its_failure_fails_the_job 整份比。"""
     job = _jobs("ci.yml")["build-smoke"]
     masked = {"version", "发布 gate 演练（本地临时 tag，不 push）"}
-    assert _typed({**job, "steps": _scripts_masked(job["steps"], masked)}) == _typed({
+    assert typed({**job, "steps": _scripts_masked(job["steps"], masked)}) == typed({
         "name": "uv build --all-packages（打包元数据 smoke）", "runs-on": "ubuntu-latest",
         "outputs": {"version": "${{ steps.version.outputs.version }}"},
         "steps": [
@@ -1363,7 +1354,7 @@ def test_the_ci_image_gate_runs_on_every_push_and_pull_request():
     workflow = yaml.safe_load((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
     jobs = workflow["jobs"]
     got = (workflow[True], workflow.get("concurrency"), {job: list(jobs[job]) for job in ("node", "build-smoke")})
-    assert _typed(got) == _typed((
+    assert typed(got) == typed((
         {"push": {"branches": ["**"]}, "pull_request": None, "workflow_dispatch": None},
         {"group": "ci-${{ github.ref }}", "cancel-in-progress": True},
         {"node": ["name", "runs-on", "defaults", "steps"], "build-smoke": ["name", "runs-on", "outputs", "steps"]}))
@@ -1392,7 +1383,7 @@ def test_release_images_job_keeps_only_its_own_steps_around_the_action_and_skips
     算镜像 tag 的脚本（latest 的判定）不在本文件之内，这两步只比其余的键。连同取值的类型比（fail-fast、persist-credentials 与 push
     是布尔值）。"""
     job = _jobs("release.yml")["images"]
-    assert _typed({**job, "steps": _scripts_masked(job["steps"], {"meta", "记 digest"})}) == _typed({
+    assert typed({**job, "steps": _scripts_masked(job["steps"], {"meta", "记 digest"})}) == typed({
         "name": "base image ${{ matrix.engine }}", "needs": ["build", "pypi", "npm"], "runs-on": "ubuntu-latest",
         "permissions": {"contents": "read", "packages": "write"},
         "strategy": {"fail-fast": False, "matrix": {"include": [

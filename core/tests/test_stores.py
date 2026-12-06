@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import Raised, outcome  # noqa: E402
+from _exits import Raised, json_doc, outcome, typed  # noqa: E402
 
 from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.adapters.result_store.local import LocalResultStore
@@ -841,34 +841,22 @@ def _protocol_meta(version: int) -> RunMeta:
     return RunMeta(run_id="r", created_at="t", jobs=(), deadline_at="2026-06-29T02:15:00+00:00", worker_protocol_version=version)
 
 
-def _typed(value):
-    """值连同每一个标量的类型：映射逐键展开，列表、元组与数据类（按字段）逐层展开并带上自己的类型，标量写成 (类型, 值)。按它比，2 与
-    2.0、1 与 True 都不相等。"""
-    if hasattr(value, "__dataclass_fields__") and not isinstance(value, type):
-        return type(value), {name: _typed(getattr(value, name)) for name in value.__dataclass_fields__}
-    if isinstance(value, dict):
-        return {key: _typed(v) for key, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return type(value), [_typed(v) for v in value]
-    return type(value), value
-
-
 @pytest.mark.parametrize("version", [2, 7])
 def test_a_worker_protocol_version_is_written_and_read_back_as_it_is(version):
     """`worker_protocol_version` 原样写出、原样读回：run_meta_to_dict 写出的 dict 整份带着这个键；读端只核它是整数、不与本方比，本方的 2
     与别的整数 7 一样读出（比值的是后端的闸与 explain，ADR 0037 决策 7「运行定义记下 worker_protocol_version」）。run_meta_from_dict
-    读回与原对象相等，先写成 JSON 文本、再经 definition_from_json 读回也相等。dict 与读回的对象都按值连同类型比（`_typed`：记下的号是
+    读回与原对象相等，先写成 JSON 文本、再经 definition_from_json 读回也相等。dict 与读回的对象都按值连同类型比（`typed`：记下的号是
     整数，不是 2.0 或 True）。"""
     from gherkai_core.serialize import definition_from_json, run_meta_to_dict
 
     meta = _protocol_meta(version)
     d = run_meta_to_dict(meta)
-    assert _typed(d) == _typed({
+    assert typed(d) == typed({
         "schema_version": 2, "cli_version": None, "worker_protocol_version": version, "run_id": "r", "created_at": "t",
         "deadline_at": "2026-06-29T02:15:00+00:00", "jobs": [], "extra_http_headers": None, "max_concurrency": None,
         "steps_dir": None, "worker_variant": None, "worker_task_defs": None, "session_warmup_url": None})
-    assert _typed(outcome(run_meta_from_dict, d)) == _typed(meta)
-    assert _typed(outcome(run_meta_from_dict, definition_from_json(json.dumps(d)))) == _typed(meta)
+    assert typed(outcome(run_meta_from_dict, d)) == typed(meta)
+    assert typed(outcome(run_meta_from_dict, definition_from_json(json.dumps(d)))) == typed(meta)
 
 
 def _without_protocol(d: dict) -> dict:
@@ -1016,7 +1004,7 @@ def test_a_local_commit_record_reads_back_whole_as_written(tmp_path: Path, lock_
     LocalRunStore(tmp_path, lock_holder=lock_holder).create_run(
         _full_meta("run-w"), RunState(run_id="run-w", status=Status.PENDING, jobs={
             "features/wiki.feature:6": JobState("features/wiki.feature:6", Status.PENDING), "登录场景": JobState("登录场景", Status.PENDING)}))
-    assert json.loads((tmp_path / "run-w" / "run_meta.json").read_bytes()) == _full_meta_record("run-w")
+    assert json_doc((tmp_path / "run-w" / "run_meta.json").read_bytes().decode("utf-8"), end="") == _full_meta_record("run-w")
 
 
 def test_reading_a_local_commit_record_ignores_keys_it_does_not_know(tmp_path: Path, lock_holder):
@@ -1206,7 +1194,7 @@ def test_a_local_run_state_without_jobs_is_unreadable_until_finished_and_never_e
               "end_run": [FileOpen("nojobs/.runstate.lock", "w"), FileOpen("nojobs/run_state.json", "r")]}
     with opened_files(tmp_path / "runs") as opens:
         got = outcome(calls[call])
-    assert (_typed(got), opens) == (_typed(expected[(status, call)]), opened[call])
+    assert (typed(got), opens) == (typed(expected[(status, call)]), opened[call])
     assert path.read_bytes() == before
 
 
@@ -1222,7 +1210,7 @@ def test_a_verdict_detail_without_scenarios_is_unreadable():
         del d["scenarios"]
         with pytest.raises(KeyError):
             job_result_from_dict(d, **kw)
-        assert _typed(job_result_from_dict({**d, "scenarios": []}, **kw)) == _typed(dataclasses.replace(jr, scenarios=[]))
+        assert typed(job_result_from_dict({**d, "scenarios": []}, **kw)) == typed(dataclasses.replace(jr, scenarios=[]))
 
 
 @pytest.mark.parametrize("level", ["scenario", "step"])

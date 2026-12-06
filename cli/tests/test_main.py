@@ -2190,7 +2190,7 @@ def test_list_deterministic_text_and_json(monkeypatch, capsys):
     assert "目标" in out and out.count("桌面网页") == 3  # 条目都没声明 targets → step 级按缺键语义为桌面网页，与 worker 声明的桌面网页取交集后都是桌面网页（ADR 0049 决策 2、3）
     assert "^nav$" in out  # 模式列是复制源、不折行（ADR 0047 标识列）
     assert m.main(["list-deterministic", "--json"]) == 0  # 默认 novaact（对齐 run 缺省）
-    doc = json.loads(capsys.readouterr().out)
+    doc = json_doc(capsys.readouterr().out)
     desktop = [{"device": "desktop", "ui_kinds": ["web"]}]
     # 每项是 worker 原样条目加 CLI 算出的 available_targets（ADR 0049 决策 6）；不带 min_grace_s 等自述项
     assert doc == {"engine": "novaact", "deterministic_steps": [dict(e, available_targets=desktop) for e in entries]}
@@ -3291,7 +3291,7 @@ def test_doctor_local_json_checks_and_exit_codes(tmp_path, monkeypatch):
             ("✓", "steps.load.novaact", False, "2 条确定性 step（含内建）"),
             region]
     got = cli_exit(["doctor", "--json", "--steps-dir", str(steps)])
-    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _doctor_doc(rows, True), "")
     got = cli_exit(["doctor", "--steps-dir", str(steps)])
     assert (got.code, parse_output(got.out), got.err) == (0, _doctor_human(rows, "自检通过"), "")
 
@@ -3308,7 +3308,7 @@ def test_doctor_local_json_checks_and_exit_codes(tmp_path, monkeypatch):
             ("✓", "steps.dir", False, str(steps.resolve())),
             region]
     got = cli_exit(["doctor", "--json", "--steps-dir", str(steps)])
-    assert (got.code, json.loads(got.out), got.err) == (2, _doctor_doc(rows, False), "")
+    assert (got.code, json_doc(got.out), got.err) == (2, _doctor_doc(rows, False), "")
     assert requests == []
 
 
@@ -3322,7 +3322,7 @@ def test_cloud_doctor_lists_no_engines_group_and_passes_without_local_engines(mo
     monkeypatch.setattr(m.compose, "preflight_cloud_resources", lambda **kw: preflights.append(kw))
     _stub_stop_timeout(monkeypatch, 120)
     got = cli_exit(["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
-    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(_cloud_ok_rows(_GRACE_NO_LOCAL_WORKER), True), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _doctor_doc(_cloud_ok_rows(_GRACE_NO_LOCAL_WORKER), True), "")
     assert preflights == [{"prefix": "vfy-", "events_table": "vfy-events", "cluster": "vfy-cluster", "runs_table": "vfy-runs",
                            "task_defs": ["vfy-midscene-worker", "vfy-novaact-worker"],
                            "lambda_fns": ["vfy-kicker", "vfy-reconciler", "vfy-exit-observer"], "report_dir": "reports",
@@ -3474,7 +3474,7 @@ def test_doctor_cloud_worker_grace_ok_and_skips_engine_without_local_worker(monk
     grace = ("✓", "backend.worker.grace", False, "midscene: 收尾需 31s ≤ 云端停止宽限 120s；novaact: 没有比，本机取不到它的最短收尾"
              "宽限：本机没有定位到它的 worker。只提交、不在本机执行时不需要本机 worker")
     got = cli_exit(["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
-    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(_cloud_ok_rows(grace), True), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _doctor_doc(_cloud_ok_rows(grace), True), "")
     assert asked == [("midscene", "arn:midscene:7")]  # 不比的引擎不 describe
 
 
@@ -3499,7 +3499,7 @@ def test_doctor_cloud_worker_grace_skips_engine_whose_local_worker_has_another_p
              "novaact 的 worker（python -m gherkai_worker_novaact）报出的 worker 协议版本是 1，本机 gherkai 1.5.0 是 2）。"
              "只提交、不在本机执行时不需要本机 worker")
     got = cli_exit(["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
-    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(_cloud_ok_rows(grace), True), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _doctor_doc(_cloud_ok_rows(grace), True), "")
     assert asked == [("midscene", "arn:midscene:7")]
 
 
@@ -3515,7 +3515,7 @@ def test_doctor_cloud_worker_grace_without_any_local_worker_is_unchecked(monkeyp
              "novaact: 没有比，本机取不到它的最短收尾宽限：本机没有定位到它的 worker。只提交、不在本机执行时不需要本机 worker")
     rows = _cloud_ok_rows(grace)
     got = cli_exit(["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
-    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _doctor_doc(rows, True), "")
     got = cli_exit(["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1"])
     assert (got.code, parse_output(got.out), got.err) == (0, _doctor_human(rows, "自检通过（· 为未查，原因见说明列）"), "")
     assert asked == []
@@ -3541,7 +3541,7 @@ def test_doctor_cloud_worker_grace_single_revision_without_its_local_worker_is_u
     rows = [("-", "backend.worker.novaact", False, "没有映射") if key == "backend.worker.novaact" else row
             for row in _cloud_ok_rows(grace) for key in (row[1],)]
     got = cli_exit(["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
-    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _doctor_doc(rows, True), "")
     assert asked == []
 
 
@@ -3555,7 +3555,7 @@ def test_doctor_cloud_worker_grace_probe_error_with_other_engine_skipped_is_a_re
     grace = ("-", "backend.worker.grace", False, "midscene: 读不到云端为它设的停止宽限（ThrottlingException）；novaact: 没有比，本机取"
              "不到它的最短收尾宽限：本机没有定位到它的 worker。只提交、不在本机执行时不需要本机 worker")
     got = cli_exit(["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
-    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(_cloud_ok_rows(grace), True), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _doctor_doc(_cloud_ok_rows(grace), True), "")
 
 
 def test_doctor_cloud_worker_grace_shortfall_is_optional_gap_not_failure(monkeypatch, capsys):
@@ -3623,7 +3623,7 @@ def test_doctor_cloud_worker_grace_skips_an_engine_whose_local_worker_is_unavail
              "目录里的文件加载失败，或这个 worker 不认能力自述这个入口））；novaact: 没有比，本机取不到它的最短收尾宽限：本机没有定位到"
              "它的 worker。只提交、不在本机执行时不需要本机 worker")
     got = cli_exit(["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
-    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(_cloud_ok_rows(grace), True), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _doctor_doc(_cloud_ok_rows(grace), True), "")
 
 
 # ---- doctor 的必修行 backend.data_versions（ADR 0041 决策四、ADR 0037 决策 7「各入口比什么」的 doctor 一段）----
@@ -3817,7 +3817,7 @@ def test_doctor_provider_section_comes_from_provider_doctor(monkeypatch):
     rows = _cloud_ok_rows(_GRACE_MIDSCENE_ONLY, provider=[("✗", "provider.node", True, "找不到 node：需要 Node ≥ 22"),
                                                           ("-", "provider.container-engine", False, "docker 未装")])
     got = cli_exit(["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
-    assert (got.code, json.loads(got.out), got.err) == (2, _doctor_doc(rows, False), "")  # provider 不给 skipped 即 false
+    assert (got.code, json_doc(got.out), got.err) == (2, _doctor_doc(rows, False), "")  # provider 不给 skipped 即 false
     got = cli_exit(["doctor", "--prefix", "vfy-", "--region", "us-east-1"])
     assert (got.code, parse_output(got.out), got.err) == (2, _doctor_human(
         rows, "部署工具链有缺口（provider 段）：只影响 gherkai deploy / push-worker，不影响提交与本机运行",
@@ -3849,7 +3849,7 @@ def test_doctor_provider_reported_skipped_is_kept_but_never_masks_a_failure(monk
                                                           ("✗", "provider.cdk", True, "找不到 cdk"),
                                                           ("✓", "provider.container-engine", False, "docker 可用")])
     got = cli_exit(["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
-    assert (got.code, json.loads(got.out), got.err) == (2, _doctor_doc(rows, False), "")  # cdk 那行仍是必修失败
+    assert (got.code, json_doc(got.out), got.err) == (2, _doctor_doc(rows, False), "")  # cdk 那行仍是必修失败
     got = cli_exit(["doctor", "--prefix", "vfy-", "--region", "us-east-1"])
     assert (got.code, parse_output(got.out), got.err) == (2, _doctor_human(
         rows, "部署工具链有缺口（provider 段）：只影响 gherkai deploy / push-worker，不影响提交与本机运行", FAILED_TAIL), "")
@@ -3869,7 +3869,7 @@ def test_doctor_provider_without_self_check_is_unchecked(monkeypatch):
     monkeypatch.setattr(m._deploy, "resolve_provider", lambda name, *, accepts_provider_option: (_NoDoctor(), "aws", None))
     got = cli_exit(["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
     rows = _cloud_ok_rows(_GRACE_MIDSCENE_ONLY, provider=[("·", "provider.aws", False, "provider 未提供自检")])
-    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _doctor_doc(rows, True), "")
 
     class _Boom:
         name = "aws"
@@ -3879,7 +3879,7 @@ def test_doctor_provider_without_self_check_is_unchecked(monkeypatch):
     monkeypatch.setattr(m._deploy, "resolve_provider", lambda name, *, accepts_provider_option: (_Boom(), "aws", None))
     got = cli_exit(["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
     rows = _cloud_ok_rows(_GRACE_MIDSCENE_ONLY, provider=[("-", "provider.aws", False, "provider 自检出错：node 版本解析失败")])
-    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _doctor_doc(rows, True), "")
 
 
 def _every_row_checked(monkeypatch):
@@ -3945,7 +3945,7 @@ def test_doctor_colors_unchecked_mark_dim_and_honours_no_color(monkeypatch):
     assert (got.code, parse_output(got.out), got.err) == (0, _doctor_human(rows, tail), "")
     monkeypatch.delenv("NO_COLOR")
     got = cli_exit([*cloud, "--json"])
-    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _doctor_doc(rows, True), "")
 
 
 def test_doctor_cloud_credential_failure_is_required_and_exits_2(monkeypatch):
@@ -3963,7 +3963,7 @@ def test_doctor_cloud_credential_failure_is_required_and_exits_2(monkeypatch):
             ("·", "backend.reachability", False, "未查：AWS 身份检查未通过"),
             ("·", "provider.deploy-aws", False, "未装 [deploy-aws] extra（只有部署方需要）")]
     got = cli_exit(["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
-    assert (got.code, json.loads(got.out), got.err) == (2, _doctor_doc(rows, False), "")
+    assert (got.code, json_doc(got.out), got.err) == (2, _doctor_doc(rows, False), "")
     assert touched == []
     got = cli_exit(["doctor", "--prefix", "vfy-", "--region", "us-east-1"])
     assert (got.code, parse_output(got.out), got.err) == (2, _doctor_human(rows, FAILED_TAIL), "")
@@ -4087,7 +4087,7 @@ def test_doctor_cloud_devices_lists_open_sessions_with_console_link_and_stop_com
          "devicefarm:StopRemoteAccessSession 权限）："
          f"{_DF_SESSION_QUEUED}（状态 PENDING，名称 gherkai-r1-s1），控制台 {console}sess-1，{stop}{_DF_SESSION_QUEUED}{shown}；"
          f"{_DF_SESSION_RUNNING}（状态 RUNNING），控制台 {console}sess-2，{stop}{_DF_SESSION_RUNNING}{shown}")])
-    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _doctor_doc(rows, True), "")
     # 列举用 SSM 读到的项目 ARN；读 SSM 记录与列举的凭证都用 doctor 解析出的 profile
     assert calls["list"] == [(_DF_PROJECT, profile)]
     assert [kw["profile"] for kw in calls["read"]] == [profile]
@@ -4248,13 +4248,13 @@ def test_doctor_provider_installed_but_broken_is_an_optional_failure(monkeypatch
     got = cli_exit(["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
     rows = _cloud_ok_rows(_GRACE_MIDSCENE_ONLY,
                           provider=[("-", "provider.deploy-aws", False, "部署 provider 'aws' 加载失败（entry point x）：ImportError")])
-    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _doctor_doc(rows, True), "")
     monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [object(), object()])
     monkeypatch.setattr(m._deploy, "resolve_provider", lambda name, *, accepts_provider_option: (None, None, "装了多个部署 provider（aws, gcp）；部署时用部署命令的 --provider <名> 指定其一。"))
     got = cli_exit(["doctor", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
     rows = _cloud_ok_rows(_GRACE_MIDSCENE_ONLY,
                           provider=[("·", "provider.deploy-aws", False, "装了多个部署 provider（aws, gcp）；部署时用部署命令的 --provider <名> 指定其一。")])
-    assert (got.code, json.loads(got.out), got.err) == (0, _doctor_doc(rows, True), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _doctor_doc(rows, True), "")
 
 
 def test_doctor_runs_worker_self_describe_even_without_steps_dir(tmp_path, monkeypatch, capsys):
@@ -4742,7 +4742,7 @@ def test_explain_reads_the_evidence_as_standard_json(tmp_path, capsys, case):
     evidence_ref = f"file://{(root / run_id / 'evidence' / 'evidence.json').resolve()}"
     rc, out, err = _explain(capsys, root, run_id, "--json")
     assert (rc, err) == (0, "")
-    assert json.loads(out) == _explain_json_doc(run_id, evidence_ref, evidence_missing="unreadable")
+    assert json_doc(out) == _explain_json_doc(run_id, evidence_ref, evidence_missing="unreadable")
     login = '"https://app.example.com/login"'
     rc, out, err = _explain(capsys, root, run_id)
     assert (rc, err) == (0, "")
@@ -4791,7 +4791,7 @@ def test_explain_shows_nova_evidence_written_from_a_trajectory_with_non_finite_n
     evidence_ref = f"file://{(root / run_id / 'evidence' / 'evidence.json').resolve()}"
     rc, out, err = _explain(capsys, root, run_id, "--json")
     assert (rc, err) == (0, "")
-    assert json.loads(out) == _explain_json_doc(run_id, evidence_ref, evidence_missing=None, evidence=evidence)
+    assert json_doc(out) == _explain_json_doc(run_id, evidence_ref, evidence_missing=None, evidence=evidence)
     assert evidence["acts"][0]["frames"][0]["actions"] == [
         {"name": "agentScroll", "args": {"value": None, "deltas": [1, None], "box": {"origin": {"x": None}}}}]
     rc, out, err = _explain(capsys, root, run_id)
@@ -4864,7 +4864,7 @@ def test_explain_shows_evidence_whose_thought_has_a_lone_surrogate(tmp_path, cap
     rc, out, err = _explain(capsys, root, run_id, "--json")
     assert (rc, err) == (0, "")
     assert '"thought": "看到「密码错误」\\ud83d"' in out  # 写不出的那个字符是 JSON 的转义，中文照原样
-    assert json.loads(out) == _explain_json_doc(run_id, evidence_ref, evidence_missing=None, evidence=evidence)
+    assert json_doc(out) == _explain_json_doc(run_id, evidence_ref, evidence_missing=None, evidence=evidence)
 
 
 def test_explain_shows_nova_evidence_written_from_a_trajectory_with_lone_surrogates(tmp_path, capsys):
@@ -4898,7 +4898,7 @@ def test_explain_shows_nova_evidence_written_from_a_trajectory_with_lone_surroga
     evidence_ref = f"file://{(root / run_id / 'evidence' / 'evidence.json').resolve()}"
     rc, out, err = _explain(capsys, root, run_id, "--json")
     assert (rc, err) == (0, "")
-    assert json.loads(out) == _explain_json_doc(run_id, evidence_ref, evidence_missing=None, evidence=evidence)
+    assert json_doc(out) == _explain_json_doc(run_id, evidence_ref, evidence_missing=None, evidence=evidence)
     rc, out, err = _explain(capsys, root, run_id)
     assert (rc, err) == (0, "")
     login = '"https://app.example.com/login"'
@@ -5648,8 +5648,8 @@ def test_explain_gives_null_metering_and_the_reason_when_the_sessions_cannot_be_
         w = {"scope_id": "w", "engine": "novaact", "status": "aborted", "error_type": None, "message": ended, "session_id": "bs-1",
              "report_refs": [], "aborted_hint": w_hint, "has_step_records": False, "recovered_steps": w_recovered,
              "scenarios": w_scenarios}
-        assert (got.code, _typed(json_doc(got.out)), got.err) == (
-            0, _typed({"run_id": run_id, "status": "aborted", "scopes": [d] if named else [d, w]}), "")
+        assert (got.code, json_doc(got.out), got.err) == (
+            0, {"run_id": run_id, "status": "aborted", "scopes": [d] if named else [d, w]}, "")
     else:
         d = [(1, f"scope d  engine=midscene  status=aborted  session={_SESSION_ARN}"),
              (2, f"console_url: {_SESSION_CONSOLE}"),
@@ -5740,16 +5740,6 @@ def _first_step_recovered_scenario_nodes(level: int) -> list[tuple[int, str]]:
     return nodes
 
 
-def _typed(value):
-    """值连同每一个标量的类型：映射逐键展开，列表与元组逐层展开并带上自己的类型，标量写成 (类型, 值)。按它比，true 与 1、false 与 0、
-    120 与 120.0 都不相等；explain --json 的文档、发出的请求（`AwsRequest` 是元组）与 runs 表的条目都按它比。"""
-    if isinstance(value, dict):
-        return {key: _typed(v) for key, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return type(value), [_typed(v) for v in value]
-    return type(value), value
-
-
 def _ended_run_with_session_events(tmp_path, *, recorded: int, written: "str | None" = None):
     """本机 run 执行中被结束：设备 job d（会话标识为远程访问会话的 ARN）与桌面 job w（会话标识 bs-1）都认领过、都没有判定明细。事件库里
     d 有远程访问会话的开启与关闭（observedS 300.5）和 :12 第 0 步的 step_done，w 有浏览器会话 bs-1 的开启与关闭（release confirmed）和
@@ -5797,14 +5787,14 @@ def test_explain_says_what_it_did_not_recover_and_where_to_check_when_the_worker
 
     with opened_files(root) as opens:
         got = cli_exit(["explain", run_id, "--json", "--report-dir", str(root)])
-    assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({"run_id": run_id, "status": "aborted", "scopes": [
+    assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": run_id, "status": "aborted", "scopes": [
         {"scope_id": "d", "engine": "midscene", "status": "aborted", "error_type": None, "message": ended, "session_id": _SESSION_ARN,
          "report_refs": [], "aborted_hint": f"{not_recovered}；{check}", "has_step_records": False, "recovered_steps": 0,
          "sessions": [], "device_observed_s": None, "device_observed_missing": None, "sessions_source": None,
          "console_url": _SESSION_CONSOLE, "scenarios": _unrecorded_scenarios_json()},
         {"scope_id": "w", "engine": "novaact", "status": "aborted", "error_type": None, "message": ended, "session_id": "bs-1",
          "report_refs": [], "aborted_hint": not_recovered, "has_step_records": False, "recovered_steps": 0,
-         "scenarios": _unrecorded_scenarios_json()}]}), "")
+         "scenarios": _unrecorded_scenarios_json()}]}, "")
     assert opens == opened
 
     with opened_files(root) as opens:
@@ -5837,7 +5827,7 @@ def test_explain_of_a_run_recording_this_worker_protocol_recovers_both_jobs_from
 
     with opened_files(root) as opens:
         got = cli_exit(["explain", run_id, "--json", "--report-dir", str(root)])
-    assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({"run_id": run_id, "status": "aborted", "scopes": [
+    assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": run_id, "status": "aborted", "scopes": [
         {"scope_id": "d", "engine": "midscene", "status": "aborted", "error_type": None, "message": ended, "session_id": _SESSION_ARN,
          "report_refs": [], "aborted_hint": None, "has_step_records": False, "recovered_steps": 1,
          "sessions": [{"session_id": _SESSION_ARN, "name": "gherkai-r-d", "origin": "created", "release": "confirmed",
@@ -5848,7 +5838,7 @@ def test_explain_of_a_run_recording_this_worker_protocol_recovers_both_jobs_from
          "report_refs": [], "aborted_hint": None, "has_step_records": False, "recovered_steps": 1,
          "sessions": [{"session_id": "bs-1", "name": "bs-1", "origin": "created", "release": "confirmed", "observed_s": None,
                        "provider_minutes": None, "device": None}],
-         "sessions_source": "events", "scenarios": _first_step_recovered_scenarios_json()}]}), "")
+         "sessions_source": "events", "scenarios": _first_step_recovered_scenarios_json()}]}, "")
     assert opens == [FileOpen(".", "r"), FileOpen(f"{run_id}/run_meta.json", "r"), FileOpen(f"{run_id}/run_meta.json", "r"),
                      FileOpen(f"{run_id}/run_state.json", "r"), FileOpen(f"{run_id}/events.db", "sqlite?mode=ro")]
 
@@ -5869,11 +5859,11 @@ def test_explain_does_not_recover_the_steps_of_a_job_with_detail_when_the_worker
 
     with opened_files(root) as opens:
         got = cli_exit(["explain", run_id, "--json", "--report-dir", str(root)])
-    assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({"run_id": run_id, "status": "aborted", "scopes": [
+    assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": run_id, "status": "aborted", "scopes": [
         {"scope_id": scope, "engine": "novaact", "status": "aborted", "error_type": "timeout", "message": "job 墙钟预算用尽被停",
          "session_id": "01a0deadbeef", "report_refs": [{"kind": "summary", "ref": "file:///tmp/summary.json", "label": "summary"}],
          "aborted_hint": f"无法从事件流补取本 job 已执行 step 的记录与证据：这个 run 记下的 worker 协议版本是 {recorded}，本机是 2",
-         "has_step_records": False, "recovered_steps": 0, "scenarios": _unrecorded_scenarios_json()}]}), "")
+         "has_step_records": False, "recovered_steps": 0, "scenarios": _unrecorded_scenarios_json()}]}, "")
     assert opens == [FileOpen(".", "r"), FileOpen(f"{run_id}/run_meta.json", "r"), FileOpen(f"{run_id}/run_meta.json", "r"),
                      FileOpen(f"{run_id}/run_state.json", "r"), FileOpen(f"{run_id}/jobs/{named}.json", "r")]
 
@@ -5904,13 +5894,13 @@ def test_explain_reads_a_run_in_a_read_only_directory_without_touching_its_event
         root.chmod(0o755)
         run_dir.chmod(0o755)
     ended = "执行这个 run 的 gherkai 进程已退出，job 没有结果（已记为已结束）"
-    assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({"run_id": run_id, "status": "aborted", "scopes": [
+    assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": run_id, "status": "aborted", "scopes": [
         {"scope_id": "d", "engine": "midscene", "status": "aborted", "error_type": None, "message": ended, "session_id": _SESSION_ARN,
          "report_refs": [], "aborted_hint": None, "has_step_records": False, "recovered_steps": 1,
          "sessions": [{"session_id": _SESSION_ARN, "name": "gherkai-r-d", "origin": "created", "release": "confirmed",
                        "observed_s": 300.5, "provider_minutes": None, "device": {"platform": "android", "model": "Pixel 8"}}],
          "device_observed_s": 300.5, "device_observed_missing": 0, "sessions_source": "events", "console_url": _SESSION_CONSOLE,
-         "scenarios": _first_step_recovered_scenarios_json()}]}), "")
+         "scenarios": _first_step_recovered_scenarios_json()}]}, "")
     assert listed == names
     assert (db.read_bytes(), db.stat().st_mtime_ns) == before
 
@@ -5988,11 +5978,11 @@ def test_explain_gives_the_read_failure_when_a_non_empty_wal_cannot_be_read_in_a
     hint = ("无法从事件流补取本 job 已执行 step 的记录、证据与会话记录：事件流记录读取失败：unable to open database file。"
             "处理好原因之后重新执行 explain；无法据事件流确认这个 job 是否开启过远程访问会话、会话是否已经停止，需要时请在设备控制台核对")
     if form == "json":
-        assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({"run_id": run_id, "status": "aborted", "scopes": [
+        assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": run_id, "status": "aborted", "scopes": [
             {"scope_id": "d", "engine": "midscene", "status": "aborted", "error_type": None, "message": ended,
              "session_id": _SESSION_ARN, "report_refs": [], "aborted_hint": hint, "has_step_records": False, "recovered_steps": 0,
              "sessions": [], "device_observed_s": None, "device_observed_missing": None, "sessions_source": None,
-             "console_url": _SESSION_CONSOLE, "scenarios": _unrecorded_scenarios_json()}]}), "")
+             "console_url": _SESSION_CONSOLE, "scenarios": _unrecorded_scenarios_json()}]}, "")
     else:
         assert (got.code, parse_output(got.out), got.err) == (0, [Tree([
             (0, f"run {run_id}  status=aborted"),
@@ -6569,7 +6559,7 @@ def test_explain_does_not_show_a_detail_left_by_a_job_the_ending_write_ended(tmp
     rc, out, _err = _explain(capsys, root, run_id, "--json")
     assert rc == 0 and [sc["scope_id"] for sc in json.loads(out)["scopes"]] == ["a", "b"]
     got = cli_exit(["explain", run_id, "a", "--json", "--report-dir", str(root)])
-    assert (got.code, json.loads(got.out), got.err) == (0, {"run_id": run_id, "status": "aborted", "scopes": [
+    assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": run_id, "status": "aborted", "scopes": [
         {"scope_id": "a", "engine": "novaact", "status": "aborted", "error_type": None,
          "message": "执行这个 run 的 gherkai 进程已退出，job 没有结果（已记为已结束）", "session_id": None, "report_refs": [],
          "aborted_hint": "无法从事件流补取本 job 已执行 step 的记录、证据与会话记录：本机没有这个 run 的事件流记录（run 目录里没有 events.db）",
@@ -6717,10 +6707,10 @@ def test_explain_exits_2_with_one_sentence_when_the_named_detail_cannot_be_parse
     # 没受影响的 b 照常可读：两种形态都以退出码 0 结束、标准错误为空，标准输出是只含 b 的整份结果，取自 b 的那一份明细；--json 的
     # 文档按值连同类型比
     got = cli_exit(["explain", run_id, "b", "--json", "--report-dir", str(root)])
-    assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({"run_id": run_id, "status": "failed", "scopes": [
+    assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": run_id, "status": "failed", "scopes": [
         {"scope_id": "b", "engine": "novaact", "status": "failed", "error_type": None, "message": None, "session_id": None,
          "report_refs": [], "aborted_hint": None, "has_step_records": True, "recovered_steps": 0,
-         "scenarios": _first_step_failed_scenarios_json()}]}), "")
+         "scenarios": _first_step_failed_scenarios_json()}]}, "")
     got = cli_exit(["explain", run_id, "b", "--report-dir", str(root)])
     assert (got.code, parse_output(got.out), got.err) == (0, [Tree([
         (0, f"run {run_id}  status=failed"),
@@ -6847,7 +6837,7 @@ def test_explain_job_without_step_records_gets_a_job_block(tmp_path, capsys):
     # 被中止且有无记录 step → 要从事件流补取；这个 run 目录里没有 events.db → 提示写明读不到的原因（ADR 0042 决策七）。有判定明细的
     # job：会话取自明细，前半句只说 step 的记录与证据
     got = cli_exit(["explain", run_id, "--json", "--report-dir", str(root)])
-    assert (got.code, json.loads(got.out), got.err) == (0, {"run_id": run_id, "status": "aborted", "scopes": [
+    assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": run_id, "status": "aborted", "scopes": [
         {"scope_id": "features/login.feature:6", "engine": "novaact", "status": "aborted", "error_type": "timeout",
          "message": "job 墙钟预算用尽被停", "session_id": "01a0deadbeef",
          "report_refs": [{"kind": "summary", "ref": "file:///tmp/summary.json", "label": "summary"}],
@@ -6997,12 +6987,12 @@ def test_explain_unreadable_event_db_degrades_to_the_hint(tmp_path, monkeypatch,
 
         monkeypatch.setattr(SqliteEventReader, "records", records_failing_on_the_file_system)
     got = cli_exit(["explain", run_id, "--json", "--report-dir", str(root)])
-    assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({"run_id": run_id, "status": "aborted", "scopes": [
+    assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": run_id, "status": "aborted", "scopes": [
         {"scope_id": "features/login.feature:6", "engine": "novaact", "status": "aborted", "error_type": "timeout",
          "message": "job 墙钟预算用尽被停", "session_id": "01a0deadbeef",
          "report_refs": [{"kind": "summary", "ref": "file:///tmp/summary.json", "label": "summary"}],
          "aborted_hint": f"无法从事件流补取本 job 已执行 step 的记录与证据：事件流记录读取失败：{told}。处理好原因之后重新执行 explain",
-         "has_step_records": False, "recovered_steps": 0, "scenarios": _unrecorded_scenarios_json()}]}), "")
+         "has_step_records": False, "recovered_steps": 0, "scenarios": _unrecorded_scenarios_json()}]}, "")
 
 
 def test_explain_local_event_line_that_breaks_the_protocol_truncates_only_that_job(tmp_path):
@@ -7023,7 +7013,7 @@ def test_explain_local_event_line_that_breaks_the_protocol_truncates_only_that_j
     log.append_event("w", len(_ONE_STEP_DONE) + 1, json.dumps({"type": "brand_new_event", "scopeId": "w"}), 2000.0)
     got = cli_exit(["explain", run_id, "--json", "--report-dir", str(root)])
     ended = "执行这个 run 的 gherkai 进程已退出，job 没有结果（已记为已结束）"
-    assert (got.code, json.loads(got.out), got.err) == (0, {"run_id": run_id, "status": "aborted", "scopes": [
+    assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": run_id, "status": "aborted", "scopes": [
         {"scope_id": "d", "engine": "midscene", "status": "aborted", "error_type": None, "message": ended, "session_id": _SESSION_ARN,
          "report_refs": [], "aborted_hint": None, "has_step_records": False, "recovered_steps": 1,
          "sessions": [{"session_id": _SESSION_ARN, "name": "gherkai-r-d", "origin": "created", "release": "confirmed",
@@ -8468,7 +8458,7 @@ def test_list_runs_local_json_shape_and_version_keys(release, tmp_path, monkeypa
     _seed_listing_fixture(tmp_path / "reports")
     got = cli_exit(["list-runs", "--report-dir", "reports", "--json"])
     started, deadline = "2026-11-10T08:00:00+00:00", "2026-01-01T01:00:00+00:00"  # 期限取自提交记录
-    assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({
+    assert (got.code, json_doc(got.out), got.err) == (0, {
         "backend": "local", "report_dir": str((tmp_path / "reports").resolve()), "cli_version": release,
         "run_record_format_version": 2, "runs": [
             {"run_id": "20261110T100000Z-a00003", "status": "error", "started_at": started, "ended_at": "2026-11-10T10:00:05+00:00",
@@ -8488,7 +8478,7 @@ def test_list_runs_local_json_shape_and_version_keys(release, tmp_path, monkeypa
             # 运行态解析不了的项只有 run_id、unreadable 与两个版本键（没有 run_meta.json：两者都读不到）
             {"run_id": "20261110T050000Z-c00001", "unreadable": True, "cli_version": None, "run_record_format_version": None},
             {"run_id": "20261110T040000Z-c00002", "unreadable": True, "cli_version": None, "run_record_format_version": None},
-        ]}), "")
+        ]}, "")
 
 
 def test_list_runs_local_wrongly_typed_fields_are_unreadable_rows_and_unknown_versions(tmp_path, monkeypatch, request):
@@ -8512,12 +8502,12 @@ def test_list_runs_local_wrongly_typed_fields_are_unreadable_rows_and_unknown_ve
     bad_ids = ["20261110T080000Z-e00003", "20261110T080000Z-e00002", "20261110T080000Z-e00001"]
 
     got = cli_exit(["list-runs", "--report-dir", str(root), "--json"])
-    assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({
+    assert (got.code, json_doc(got.out), got.err) == (0, {
         "backend": "local", "report_dir": str(root.resolve()), "cli_version": "1.5.0", "run_record_format_version": 2, "runs": [
             {"run_id": numeric_other, "status": "passed", "started_at": "2026-11-10T08:00:00+00:00",
              "ended_at": "2026-11-10T09:05:00+00:00", "job_counts": {"passed": 1}, "cli_version": None, "run_record_format_version": 1},
             *({"run_id": run_id, "unreadable": True, "cli_version": None, "run_record_format_version": None} for run_id in bad_ids),
-        ]}), "")
+        ]}, "")
     got = cli_exit(["list-runs", "--report-dir", str(root)])
     # 没有提交记录的行标为记录格式未知；没有任何提示：提示列不出现
     assert (got.code, parse_output(got.out), got.err) == (0, [_LR_NOTE_OTHER, _LR_NOTE_UNKNOWN, Table(_LR_HEADER, [
@@ -8573,7 +8563,7 @@ def test_list_runs_lists_a_run_whose_state_is_not_standard_json_as_unreadable(ca
     rc = m.main(["list-runs", "--report-dir", str(root), "--json"])
     cap = capsys.readouterr()
     assert (rc, cap.err) == (0, "")
-    assert json.loads(cap.out) == {
+    assert json_doc(cap.out) == {
         "backend": "local", "report_dir": str(root.resolve()), "cli_version": _LR_CLI,
         "run_record_format_version": RUN_RECORD_FORMAT_VERSION,
         "runs": [{"run_id": rid, "unreadable": True, "cli_version": _LR_CLI, "run_record_format_version": RUN_RECORD_FORMAT_VERSION}]}
@@ -8779,12 +8769,12 @@ def test_list_runs_local_unreadable_rows_say_why_and_still_carry_both_versions(t
     for run_id in (mine, older, other):
         (root / run_id / "run_state.json").write_text("{broken", encoding="utf-8")
     got = cli_exit(["list-runs", "--report-dir", str(root), "--json"])
-    assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({
+    assert (got.code, json_doc(got.out), got.err) == (0, {
         "backend": "local", "report_dir": str(root.resolve()), "cli_version": "1.5.0", "run_record_format_version": 2, "runs": [
             {"run_id": mine, "unreadable": True, "cli_version": "1.5.0", "run_record_format_version": 2},
             {"run_id": older, "unreadable": True, "cli_version": "1.4.0", "run_record_format_version": 2},
             {"run_id": other, "unreadable": True, "cli_version": "1.4.9", "run_record_format_version": 1},
-        ]}), "")
+        ]}, "")
     got = cli_exit(["list-runs", "--report-dir", str(root)])
     assert (got.code, parse_output(got.out), got.err) == (0, [_LR_NOTE_OTHER, Table(_LR_HEADER, [
         [mine, "无法读取（记录可能已损坏）", "-", "-", "-", "-", "-", "1.5.0"],
@@ -8867,9 +8857,9 @@ def test_list_runs_local_empty_hints_name_the_directory_and_tell_missing_from_em
     assert cli_exit(["list-runs", "--report-dir", str(empty), "--status", "failed", "--status", "error"]) == Exit(
         0, f"本机后端的报告目录 {empty.resolve()} 下没有状态为 failed、error 的 run。{check}\n", "")
     got = cli_exit(["list-runs", "--report-dir", str(missing), "--json"])
-    assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({
+    assert (got.code, json_doc(got.out), got.err) == (0, {
         "backend": "local", "report_dir": str(missing.resolve()), "cli_version": "1.5.0", "run_record_format_version": 2,
-        "runs": []}), "")
+        "runs": []}, "")
 
 
 def test_list_runs_local_unreadable_report_dir_exits_2(tmp_path, capsys):
@@ -8988,9 +8978,9 @@ def test_list_runs_cloud_checks_data_versions_then_index_then_lists_ongoing_befo
     assert calls == [("data-versions", "vfy-", "us-east-1", None), ("describe", table), ("store", table, _nm.RUNS_STATUS_GROUP_GSI),
                      ("list", ["pending", "running"], None), ("list", _TERMINAL_VALUES, 20)]
     # 给了 --report-dir 时，整份文档里同样没有它的值
-    assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({
+    assert (got.code, json_doc(got.out), got.err) == (0, {
         "backend": "cloud", "prefix": "vfy-", "region": "us-east-1", "ddb_table": "vfy-runs", "cli_version": "1.5.0",
-        "run_record_format_version": 2, "runs": []}), "")
+        "run_record_format_version": 2, "runs": []}, "")
 
 
 def test_list_runs_cloud_merge_keeps_the_later_read_filters_by_read_back_status_and_cuts_finished(tmp_path, monkeypatch, capsys):

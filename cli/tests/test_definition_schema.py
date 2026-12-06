@@ -13,7 +13,6 @@ submit 读回整份 run_meta.json，云端 submit 在 moto 上执行全程（数
 闸怎样写下它由 deploy_aws 的 test_lambda_handlers.py 核对。"""
 from __future__ import annotations
 
-import dataclasses
 import json
 import time
 from datetime import datetime, timezone
@@ -29,7 +28,7 @@ from gherkai_runtime import data_versions as _dv
 from gherkai_runtime import detached
 
 from _exits import (AwsRequest, Exit, FileOpen, Table, Tree, aws_requests, cli_exit, installed_as, json_doc, opened_files,
-                    parse_output)
+                    parse_output, typed)
 from _inline_children import inline_children  # noqa: F401 —— 夹具：本机 submit 启动的后台推进进程在线程里执行
 from test_backend_cloud import _write_feature
 from test_main import _fake_schedule_factory, advanced  # noqa: F401 —— advanced 是夹具
@@ -118,8 +117,8 @@ def test_fresh_run_writes_current_schema_and_status_explain_read_it(tmp_path, mo
     与 explain 照常读它，出口整份是已结束为 passed 的那个 run 的显示。"""
     _fixed_clock_and_tokens(monkeypatch)
     reports, run_id = _seed_local_run(tmp_path, monkeypatch)
-    written = json.loads((reports / run_id / "run_meta.json").read_text(encoding="utf-8"))
-    assert (run_id, _Json(written)) == (_FIXED_RUN_ID, _demo_definition(tmp_path / "demo.feature"))
+    written = json_doc((reports / run_id / "run_meta.json").read_text(encoding="utf-8"), end="")
+    assert (run_id, written) == (_FIXED_RUN_ID, _demo_definition(tmp_path / "demo.feature"))
     for view in ("status", "explain"):
         got = cli_exit([view, run_id, "--report-dir", str(reports)])
         assert _as_shown(view, got) == _the_passed_run_shown(view, tmp_path, run_id), view
@@ -137,9 +136,9 @@ def test_local_submit_records_this_cli_worker_protocol_in_the_definition(tmp_pat
     assert got == Exit(0, f"{_FIXED_RUN_ID}\n", "plan: 1 job(s)  (default_engine=novaact)\n"
                                                 f"已提交（本机后台推进中）。查进度：gherkai status {_FIXED_RUN_ID} --backend local "
                                                 f"--report-dir {reports.resolve()}\n")
-    assert _Json(json.loads((reports / _FIXED_RUN_ID / "run_meta.json").read_text(encoding="utf-8"))) == _demo_definition(feature)
+    assert json_doc((reports / _FIXED_RUN_ID / "run_meta.json").read_text(encoding="utf-8"), end="") == _demo_definition(feature)
     scope = f"{feature}:2"
-    assert _typed(advanced) == _typed([RunMeta(
+    assert typed(advanced) == typed([RunMeta(
         run_id=_FIXED_RUN_ID, created_at="2030-01-01T00:00:00+00:00", deadline_at="2030-01-01T00:25:10+00:00",
         jobs=(Job(scope_id=scope, scope_name="s", engine="novaact",
                   scenarios=(Scenario(id=scope, name="s", steps=(Step(index=0, keyword="When", text='"做点啥"'),)),),
@@ -252,7 +251,7 @@ def test_cloud_submit_records_the_backend_worker_protocol_read_at_the_start(clou
                        f"novaact: variant base · digest {digest[:19]} · revision {revision}\n"
                        f"已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度：gherkai status {rid} --backend cloud "
                        "--prefix gherkai- --region us-east-1 --report-dir reports\n")
-    assert _typed([_decoded(r) for r in seen]) == _typed([
+    assert typed([_decoded(r) for r in seen]) == typed([
         AwsRequest("ssm", "GetParameter", {"Name": "/gherkai-backend/data-versions"}),
         AwsRequest("dynamodb", "DescribeTable", {"TableName": "gherkai-runs"}),
         AwsRequest("dynamodb", "DescribeTable", {"TableName": "gherkai-events"}),
@@ -280,7 +279,7 @@ def test_cloud_submit_records_the_backend_worker_protocol_read_at_the_start(clou
                                                     "status_group": "live", "started_at": "2030-01-01T12:00:00+00:00",
                                                     "claim_count": 0, "write_seq": 0, "jobs": {scope: {"status": "pending"}}}}),
     ])
-    assert _typed({**head, "meta_json": json.loads(head["meta_json"])}) == _typed({**meta_item, "schema_version": Decimal(2)})
+    assert typed({**head, "meta_json": json.loads(head["meta_json"])}) == typed({**meta_item, "schema_version": Decimal(2)})
 
 
 @pytest.mark.parametrize("view", ["explain", "explain-json", "status", "status-json"])
@@ -310,35 +309,10 @@ def test_a_worker_protocol_version_that_is_absent_or_not_an_integer_is_a_malform
         assert _as_shown(view, got) == _the_passed_run_shown(view, tmp_path, run_id)
 
 
-def _typed(value):
-    """值连同每一个标量的类型：对象逐键展开，数组、元组与数据类（按字段）逐层展开并带上自己的类型，标量写成 (类型, 值)。按它比，2 与
-    2.0、1 与 true、0 与 false、Decimal(2) 与 2 都不相等；JSON 文档、发出的请求（`AwsRequest` 是元组）、读回的条目与运行定义都按它比。"""
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return type(value), {f.name: _typed(getattr(value, f.name)) for f in dataclasses.fields(value)}
-    if isinstance(value, dict):
-        return {key: _typed(v) for key, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return type(value), [_typed(v) for v in value]
-    return type(value), value
-
-
-class _Json:
-    """读成的 JSON 值（--json 的标准输出、读回的记录）：与期望相等要求每一个标量的类型也相同（`_typed`），对象里键的先后不在比较之内。"""
-
-    def __init__(self, value) -> None:
-        self.value = value
-
-    def __eq__(self, other: object) -> bool:
-        return _typed(self.value) == _typed(other.value if isinstance(other, _Json) else other)
-
-    def __repr__(self) -> str:
-        return repr(self.value)
-
-
 def _as_shown(view: str, got: Exit) -> tuple:
-    """一次查看的出口，按形态读成可比的值：(退出码, 标准输出, 标准错误)；--json 的标准输出经 `json_doc` 核对写法、读成值（按类型严格比，
-    见 `_Json`），人读的解析成表格、树与其余各行。"""
-    return got.code, _Json(json_doc(got.out)) if view.endswith("-json") else parse_output(got.out), got.err
+    """一次查看的出口，按形态读成可比的值：(退出码, 标准输出, 标准错误)；--json 的标准输出经 `json_doc` 读成值（与期望按确切类型比），
+    人读的解析成表格、树与其余各行。"""
+    return got.code, json_doc(got.out) if view.endswith("-json") else parse_output(got.out), got.err
 
 
 def _the_passed_run_shown(view: str, tmp_path: Path, run_id: str) -> tuple:

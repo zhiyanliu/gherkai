@@ -224,8 +224,7 @@ def test_settle_runs_lists_every_local_reason_in_the_table_and_in_json(tmp_path,
         # 同一个报告目录再执行一次 --json：已处置的两个不再出现（不再是未结束的 run），跳过的照旧跳过
         rc, out, err = _settle(capsys, "--report-dir", str(root), "--json")
         assert (rc, err) == (0, "")
-        doc = json.loads(out)
-        assert doc == {
+        assert json_doc(out) == {
             "backend": "local", "report_dir": str(root.resolve()), "dry_run": False,
             "runs": [{"run_id": alive, "outcome": "skipped", "reason": "lock_held"},
                      {"run_id": broken, "outcome": "skipped", "reason": "unreadable"},
@@ -251,7 +250,7 @@ def test_settle_runs_skips_a_run_whose_state_is_not_standard_json(case, tmp_path
     assert _one_table(out) == [["run_id", "处置", "原因"], [run_id, "跳过", f"运行状态记录读不出（{why}）：{UNREADABLE_REMEDY}"]]
     rc, out, err = _settle(capsys, "--report-dir", str(root), "--json")
     assert (rc, err) == (0, "")
-    assert json.loads(out) == {"backend": "local", "report_dir": str(root.resolve()), "dry_run": False,
+    assert json_doc(out) == {"backend": "local", "report_dir": str(root.resolve()), "dry_run": False,
                                "runs": [{"run_id": run_id, "outcome": "skipped", "reason": "unreadable"}], "staging_dirs": []}
     assert _bytes(root, run_id) == before
 
@@ -284,15 +283,6 @@ def _files(root: Path, run_id: str) -> dict[str, bytes]:
     return {p.relative_to(d).as_posix(): p.read_bytes() for p in sorted(d.rglob("*")) if p.is_file()}
 
 
-def _typed(value):
-    """JSON 值连同每一个标量的类型：对象逐键展开、数组逐项展开，标量写成 (类型, 值)。按它比，true 与 1、false 与 0、2 与 2.0 都不相等。"""
-    if isinstance(value, dict):
-        return {key: _typed(v) for key, v in value.items()}
-    if isinstance(value, list):
-        return [_typed(v) for v in value]
-    return type(value), value
-
-
 @pytest.mark.parametrize("dry_run", [False, True], ids=["settle", "dry-run"])
 def test_settle_runs_given_a_local_run_written_in_another_format_skips_it(dry_run, tmp_path, holders):
     """报告目录里一个记录格式版本为 3、写出版本为 9.9.0、执行它的进程已退出的未结束 run（按本格式读本该被处置；ADR 0037 决策 7「各入口比
@@ -305,9 +295,9 @@ def test_settle_runs_given_a_local_run_written_in_another_format_skips_it(dry_ru
     _in_another_format(root, rid, "format-3")
     before = _files(root, rid)
     got = cli_exit(["settle-runs", rid, "--report-dir", str(root), "--json", *(["--dry-run"] if dry_run else [])])
-    assert (got.code, _typed(json_doc(got.out)), got.err, _files(root, rid)) == (0, _typed({
+    assert (got.code, json_doc(got.out), got.err, _files(root, rid)) == (0, {
         "backend": "local", "report_dir": str(root.resolve()), "dry_run": dry_run,
-        "runs": [{"run_id": rid, "outcome": "skipped", "reason": "other_version"}]}), "", before)
+        "runs": [{"run_id": rid, "outcome": "skipped", "reason": "other_version"}]}, "", before)
 
 
 @pytest.mark.parametrize("dry_run", [False, True], ids=["settle", "dry-run"])
@@ -354,9 +344,9 @@ def test_settle_runs_settles_a_same_format_run_beside_one_written_in_another_for
         items = {a: {"run_id": a, "outcome": "would_settle", "reason": "advancer_exited"} if dry_run else
                     {"run_id": a, "outcome": "settled", "reason": "advancer_exited", "report_written": True},
                  b: {"run_id": b, "outcome": "skipped", "reason": "other_version"}}
-        assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({
+        assert (got.code, json_doc(got.out), got.err) == (0, {
             "backend": "local", "report_dir": str(root.resolve()), "dry_run": dry_run,
-            "runs": [items[high], items[low]], "staging_dirs": []}), "")
+            "runs": [items[high], items[low]], "staging_dirs": []}, "")
     else:
         rows = {a: [a, "会记为已结束（--dry-run，没有改动）" if dry_run else "已记为已结束", "执行它的 gherkai 进程已退出"],
                 b: [b, "跳过", OTHER_FORMAT_REASONS["format-3"]]}
@@ -588,8 +578,8 @@ def test_settle_runs_given_a_finished_run_skips_it_as_already_finished(tmp_path,
     _create(root, run_id, holders, statuses=(Status.PASSED,)).release()
     before = _bytes(root, run_id)
     rc, out, _ = _settle(capsys, run_id, "--report-dir", str(root), "--json")
-    assert rc == 0 and json.loads(out) == {"backend": "local", "report_dir": str(root.resolve()), "dry_run": False,
-                                           "runs": [{"run_id": run_id, "outcome": "skipped", "reason": "already_finished"}]}
+    assert rc == 0 and json_doc(out) == {"backend": "local", "report_dir": str(root.resolve()), "dry_run": False,
+                                         "runs": [{"run_id": run_id, "outcome": "skipped", "reason": "already_finished"}]}
     rc, out, _ = _settle(capsys, run_id, "--report-dir", str(root))
     assert _row(out, run_id) == [run_id, "跳过", "已结束"] and STAGING_HEADER not in out  # 给了标识不清理暂存目录
     assert _bytes(root, run_id) == before
@@ -642,12 +632,6 @@ def _local_settle_document(root: Path, runs: list, *, dry_run: bool = False, lis
     return {**doc, "staging_dirs": []} if listed else doc
 
 
-def _json_stdout(doc: dict) -> str:
-    """--json 的整个标准输出：doc 按两格缩进写出、非 ASCII 字符原样，末尾一个换行。原文相等连同取值的类型一起比（读回之后再比时，
-    false 与 0、true 与 1 相等，照不出差别）。"""
-    return json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
-
-
 def _given_run_opens(run_id: str) -> list:
     """给出 run 标识的一次处置在报告目录之下的全部打开：报告目录本身两次，再各读一次提交记录与运行态；run 目录本身没有打开，即没有做
     边界检查与试拿。"""
@@ -670,7 +654,7 @@ def test_settle_runs_given_a_finished_run_whose_rest_cannot_be_parsed_skips_it_a
         got = cli_exit(["settle-runs", run_id, "--report-dir", str(root), *flags])
     if "--json" in flags:
         runs = [{"run_id": run_id, "outcome": "skipped", "reason": "already_finished"}]
-        assert got == Exit(0, _json_stdout(_local_settle_document(root, runs, dry_run="--dry-run" in flags)), "")
+        assert (got.code, json_doc(got.out), got.err) == (0, _local_settle_document(root, runs, dry_run="--dry-run" in flags), "")
     else:
         assert (got.code, parse_output(got.out), got.err) == (
             0, [Table(["run_id", "处置", "原因"], [[run_id, "跳过", "已结束"]])], "")
@@ -686,7 +670,7 @@ def test_settle_runs_without_a_run_id_leaves_out_a_finished_run_whose_rest_canno
     run_id = _ended_with_a_damaged_rest(root, holders, damage)
     before = _bytes(root, run_id)
     got = cli_exit(["settle-runs", "--report-dir", str(root), "--json"])
-    assert got == Exit(0, _json_stdout(_local_settle_document(root, [], listed=True)), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _local_settle_document(root, [], listed=True), "")
     assert _bytes(root, run_id) == before
 
 
@@ -712,7 +696,7 @@ def test_settle_runs_without_a_run_id_lists_a_run_it_cannot_read_as_unreadable(d
     before = _bytes(root, run_id)
     got = cli_exit(["settle-runs", "--report-dir", str(root), "--json"])
     runs = [{"run_id": run_id, "outcome": "skipped", "reason": "unreadable"}]
-    assert got == Exit(0, _json_stdout(_local_settle_document(root, runs, listed=True)), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _local_settle_document(root, runs, listed=True), "")
     assert _bytes(root, run_id) == before
 
 
@@ -746,7 +730,7 @@ def test_settle_runs_whose_definition_cannot_be_read_decides_a_damaged_run_by_it
         meta.chmod(0o644)
     if finished:
         runs = [{"run_id": run_id, "outcome": "skipped", "reason": "already_finished"}]
-        assert got == Exit(0, _json_stdout(_local_settle_document(root, runs)), "")
+        assert (got.code, json_doc(got.out), got.err) == (0, _local_settle_document(root, runs), "")
     else:
         assert got == Exit(2, "", f"读写 run {run_id} 的记录失败：{denied.value}。没有改动任何记录；请检查报告目录 {root.resolve()} 的"
                                   f"读写权限后重新执行。\n")
@@ -805,8 +789,8 @@ def test_settle_runs_on_a_report_dir_that_does_not_exist(tmp_path, capsys):
     rc, out, err = _settle(capsys, "--report-dir", str(root))
     assert (rc, out, err) == (0, f"报告目录 {root} 不存在，这里还没有 run。\n", "")
     rc, out, _ = _settle(capsys, "--report-dir", str(root), "--json")
-    assert rc == 0 and json.loads(out) == {"backend": "local", "report_dir": str(root), "dry_run": False, "runs": [],
-                                           "staging_dirs": []}
+    assert rc == 0 and json_doc(out) == {"backend": "local", "report_dir": str(root), "dry_run": False, "runs": [],
+                                         "staging_dirs": []}
     rc, out, err = _settle(capsys, "20300101T000000Z-aaaaaa", "--report-dir", str(root))
     assert (rc, out) == (2, "") and err.startswith("未找到 run：20300101T000000Z-aaaaaa")
     assert not (tmp_path / "nowhere").exists()
@@ -962,7 +946,7 @@ def test_ctrl_c_during_a_settle_is_handled_after_it_and_the_rest_is_left(machine
     assert rc == 130 and calls == [first] and "Traceback" not in err
     assert err.splitlines() == ["已停止：上面列出的已处理完，其余的没有处理；可以再执行同一条命令。"]
     if machine:
-        assert json.loads(out) == {
+        assert json_doc(out) == {
             "backend": "local", "report_dir": str(root.resolve()), "dry_run": False, "staging_dirs": [],
             "runs": [{"run_id": first, "outcome": "settled", "reason": "advancer_exited", "report_written": True}]}
     else:
@@ -1040,7 +1024,7 @@ def test_ctrl_c_before_the_settle_of_a_given_run_changes_nothing(machine, tmp_pa
     assert rc == 130 and settles == [] and "Traceback" not in err
     assert err.splitlines() == ["已停止，没有改动任何记录；可以再执行同一条命令。"]
     if machine:
-        assert json.loads(out) == {"backend": "local", "report_dir": str(root.resolve()), "dry_run": False, "runs": []}
+        assert json_doc(out) == {"backend": "local", "report_dir": str(root.resolve()), "dry_run": False, "runs": []}
     else:
         assert out == ""
     assert _bytes(root, run_id) == before
@@ -1818,7 +1802,7 @@ def test_jobs_that_are_an_empty_map_or_an_empty_string_are_unreadable_for_every_
 def test_jobs_that_are_an_empty_list_are_shown_as_no_jobs_by_every_display_command(command, tmp_path, holders,
                                                                                    monkeypatch):
     """已结束（failed）的 run 的 jobs 是空列表：合乎约定，五种显示调用照常显示这个 run，没有 job：status 按终态以 1 结束，人读形态的
-    标准错误是空行之后的三行指针，--json 的标准输出与整份文档的原文逐字相等（认领计数写成整数 0，不是 0.0 或 false）；explain 以 0
+    标准错误是空行之后的三行指针，--json 的标准输出读成的值与整份文档相等，每个值连同类型（认领计数是整数 0，不是 0.0 或 false）；explain 以 0
     结束；记录字节不变。"""
     root = tmp_path / "reports"
     run_id = "20300101T000000Z-aaaaaa"
@@ -1834,13 +1818,14 @@ def test_jobs_that_are_an_empty_list_are_shown_as_no_jobs_by_every_display_comma
                 "artifacts": {"run_meta": f"{uri}/run_meta.json", "run_state": f"{uri}/run_state.json", "jobs_dir": f"{uri}/jobs",
                               "report_index": f"{uri}/index.html"}}
     if command == ["explain"]:
-        expected = Exit(0, f"run {run_id}  status=failed\n", "")
+        expected = (0, f"run {run_id}  status=failed\n", "")
     elif "--json" in command:
-        expected = Exit(1, json.dumps(document, ensure_ascii=False, indent=2) + "\n", "")
+        expected = (1, document, "")
     else:
-        expected = Exit(1, f"run {run_id}: failed\n", human_err)
+        expected = (1, f"run {run_id}: failed\n", human_err)
     argv = [command[0], run_id, *command[1:], "--report-dir", str(root)]
-    assert cli_exit(argv) == expected
+    got = cli_exit(argv)
+    assert (got.code, json_doc(got.out) if "--json" in command else got.out, got.err) == expected
     assert _bytes(root, run_id) == before
 
 
@@ -1878,7 +1863,7 @@ def test_settle_runs_finds_a_run_ended_with_a_damaged_rest_before_its_end_write_
     damaged = _damaged_just_before_the_end_write(monkeypatch, root, run_id)
     got = cli_exit(["settle-runs", run_id, "--report-dir", str(root), "--json"])
     runs = [{"run_id": run_id, "outcome": "skipped", "reason": "already_finished"}]
-    assert got == Exit(0, _json_stdout(_local_settle_document(root, runs)), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _local_settle_document(root, runs), "")
     # 结束写第一次用到时建出的短锁的锁文件是空文件，不是记录
     assert len(damaged) == 1 and _bytes(root, run_id) == {**before, "run_state.json": damaged[0], ".runstate.lock": b""}
 
@@ -1934,7 +1919,7 @@ def test_settle_runs_whose_end_write_found_no_state_and_then_an_unreadable_one_s
     monkeypatch.setattr(LocalRunStore, "end_run", end_run)
     got = cli_exit(["settle-runs", run_id, "--report-dir", str(root), "--json"])
     runs = [{"run_id": run_id, "outcome": "skipped", "reason": "unreadable"}]
-    assert got == Exit(0, _json_stdout(_local_settle_document(root, runs)), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _local_settle_document(root, runs), "")
     assert _bytes(root, run_id) == {**before, "run_state.json": unreadable, ".runstate.lock": b""}
 
 
@@ -1982,7 +1967,7 @@ def test_a_run_made_unreadable_just_before_its_end_write_is_said_alike_by_status
     assert waited == Exit(2, "", _cannot_show(root, waiting, "job 清单缺失或形态不对"))
     got = cli_exit(["settle-runs", settling, "--report-dir", str(root), "--json"])
     runs = [{"run_id": settling, "outcome": "skipped", "reason": "unreadable"}]
-    assert got == Exit(0, _json_stdout(_local_settle_document(root, runs)), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _local_settle_document(root, runs), "")
     assert {rid: (root / rid / "run_state.json").read_bytes() for rid in damaged} == damaged
     assert set(damaged) == {waiting, settling}
 
@@ -2018,7 +2003,7 @@ def test_every_command_says_the_same_about_an_unfinished_run_whose_common_part_c
     with opened_files(root) as opens:
         got = cli_exit(["settle-runs", run_id, "--report-dir", str(root), "--json"])
     runs = [{"run_id": run_id, "outcome": "skipped", "reason": "unreadable"}]
-    assert (got, opens) == (Exit(0, _json_stdout(_local_settle_document(root, runs)), ""), _given_run_opens(run_id))
+    assert (got.code, json_doc(got.out), got.err, opens) == (0, _local_settle_document(root, runs), "", _given_run_opens(run_id))
     assert _bytes(root, run_id) == before
 
 
@@ -2051,7 +2036,7 @@ def test_well_formed_runs_read_alike_on_every_command(tmp_path, capsys, holders)
     assert _status(failed, "--report-dir", str(root), "--wait") == plain
     got = cli_exit(["settle-runs", failed, "--report-dir", str(root), "--json"])
     runs = [{"run_id": failed, "outcome": "skipped", "reason": "already_finished"}]
-    assert got == Exit(0, _json_stdout(_local_settle_document(root, runs)), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _local_settle_document(root, runs), "")
 
 
 def test_status_wait_refuses_a_run_dir_outside_the_supported_filesystems(tmp_path, holders, monkeypatch):
@@ -2189,10 +2174,10 @@ def test_a_wrongly_typed_state_field_is_unreadable_alike_for_status_and_explain(
     given = [{"run_id": run_id, "outcome": "skipped", "reason": "already_finished" if finished else "unreadable"}]
     with opened_files(root) as opens:
         got = cli_exit(["settle-runs", run_id, "--report-dir", str(root), "--json"])
-    assert (got, opens) == (Exit(0, _json_stdout(_local_settle_document(root, given)), ""), _given_run_opens(run_id))
+    assert (got.code, json_doc(got.out), got.err, opens) == (0, _local_settle_document(root, given), "", _given_run_opens(run_id))
     listed = [] if finished else [{"run_id": run_id, "outcome": "skipped", "reason": "unreadable"}]
     got = cli_exit(["settle-runs", "--report-dir", str(root), "--json"])
-    assert got == Exit(0, _json_stdout(_local_settle_document(root, listed, listed=True)), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _local_settle_document(root, listed, listed=True), "")
     assert _bytes(root, run_id) == before
 
 

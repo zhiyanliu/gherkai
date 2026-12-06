@@ -41,7 +41,7 @@ from gherkai_runtime import compose, detached, handoff
 from gherkai_runtime import tunnel as gtunnel
 
 from _backend_data_versions import stub_backend_data_versions, with_interface
-from _exits import Exit, Raised, cli_exit, outcome
+from _exits import Exit, Raised, cli_exit, json_doc, outcome
 from _inline_children import inline_children  # noqa: F401 —— 夹具：后台进程在线程里执行
 from test_backend_cloud import (
     _PROFILE_CASES, _SUBMIT_PLAN_LINES, _TERMINAL_REMINDER, _arrange_profile_case, _backend_with_report_prefix, _definition,
@@ -681,19 +681,9 @@ def test_a_value_error_at_the_end_write_after_an_interrupt_before_execution_that
     raised = outcome(cli_exit, ["run", str(feat), "--report-dir", str(reports)])
     cap = capsys.readouterr()
     assert (raised, cap.out, cap.err) == (Raised(ValueError, "not about the record"), "", _plan_lines(feat))
-    assert _typed_json(json.loads((reports / FIXED_RUN_ID / "run_state.json").read_bytes())) == _typed_json({
+    assert json_doc((reports / FIXED_RUN_ID / "run_state.json").read_bytes().decode("utf-8"), end="") == {
         "run_id": FIXED_RUN_ID, "status": "pending", "started_at": "2030-01-02T03:04:05+00:00", "claim_count": 0,
-        "jobs": [{"scope_id": f"{feat}:2", "status": "pending", "session_id": None}]})
-
-
-def _typed_json(value):
-    """解码出的 JSON 值连同每一个标量的类型，记录按它严格比：对象逐键、数组逐项展开，标量写成 (类型, 值)。按它比，0 与 0.0、0 与 False
-    都不相等。"""
-    if isinstance(value, dict):
-        return {key: _typed_json(v) for key, v in value.items()}
-    if isinstance(value, list):
-        return [_typed_json(v) for v in value]
-    return type(value), value
+        "jobs": [{"scope_id": f"{feat}:2", "status": "pending", "session_id": None}]}
 
 
 def test_run_json_masks_tunnel_credentials_but_run_meta_keeps_them(tmp_path, monkeypatch, capsys, tunnel_service):

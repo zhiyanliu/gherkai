@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from _exits import WorkerExit, process_exit, worker_env
+from _exits import WorkerExit, process_exit, typed, worker_env
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / ".github/scripts/check_release_version.py"
@@ -241,15 +241,6 @@ def _calls_check(step: dict) -> bool:
     return "check_release_version.py" in step.get("run", "")
 
 
-def _typed(value):
-    """解析出的 YAML 连同每个标量的类型：Python 的相等里 0 == False、1 == True，`fetch-depth: false` 与 `fetch-depth: 0` 要比得出不同。"""
-    if isinstance(value, dict):
-        return {k: _typed(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_typed(v) for v in value]
-    return (type(value).__name__, value)
-
-
 def test_only_the_release_build_job_and_the_ci_build_smoke_job_run_the_check():
     """读 .github/workflows 下全部工作流文件，列出有一步执行检查的 job。"""
     files = sorted(p.name for p in WORKFLOWS.iterdir() if p.suffix in (".yml", ".yaml"))
@@ -355,4 +346,4 @@ def test_the_check_runs_after_a_full_checkout_and_uv_before_the_build_it_guards_
     全部 tag（浅克隆时脚本拒绝检查，这里在配置上先挡住）。执行检查的一步与所在的 job 按整份的键比，都没有 if 与 continue-on-error：
     检查每次都执行，失败时这一步与 job 都失败。"""
     job = _jobs(workflow)[job_id]
-    assert _typed((list(job), _around_the_check(job))) == _typed((keys, around))
+    assert typed((list(job), _around_the_check(job))) == typed((keys, around))

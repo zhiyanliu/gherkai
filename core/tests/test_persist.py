@@ -10,7 +10,6 @@
 """
 from __future__ import annotations
 
-import dataclasses
 import sys
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -42,7 +41,7 @@ from tests.fake_engine import FAR_DEADLINE
 
 # 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import Raised, outcome  # noqa: E402
+from _exits import Raised, outcome, typed  # noqa: E402
 
 _CLAIMED = datetime(2030, 1, 1, 8, 0, 0, tzinfo=timezone.utc)
 _NOW = datetime(2030, 1, 1, 9, 0, 0, tzinfo=timezone.utc)  # 注入落库服务的墙钟：终态写与结束写的结束时刻、报告的生成时刻
@@ -549,18 +548,6 @@ _UNREADABLE_WHILE_UNFINISHED = {
 }
 
 
-def _typed(value):
-    """值连同每一个标量的类型，出口按它严格比：数据类按字段、字典逐键、列表与元组（含命名元组）逐项展开并带上自己的类型，标量写成
-    (类型, 值)。按它比，True 与 1、False 与 0 都不相等：停手信号与 ended_run 都要是布尔值。"""
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return type(value), {f.name: _typed(getattr(value, f.name)) for f in dataclasses.fields(value)}
-    if isinstance(value, dict):
-        return {key: _typed(v) for key, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return type(value), [_typed(v) for v in value]
-    return type(value), value
-
-
 @pytest.mark.parametrize("damage", list(_UNREADABLE_WHILE_UNFINISHED))
 def test_still_open_on_an_unfinished_run_whose_state_cannot_be_read_raises_the_parse_error(tmp_path, lock_holder, damage):
     """run 未结束而运行态读不出（公共部分读不出，或公共部分读得出、其余部分按本格式解析不了）：照常按读不出抛出解析的原异常（确切类型与
@@ -573,7 +560,7 @@ def test_still_open_on_an_unfinished_run_whose_state_cannot_be_read_raises_the_p
     change, raised = _UNREADABLE_WHILE_UNFINISHED[damage]
     change(d)
     path.write_text(json.dumps(d), encoding="utf-8")
-    assert _typed((outcome(p.still_open), p.ended_elsewhere())) == _typed((raised, False))
+    assert typed((outcome(p.still_open), p.ended_elsewhere())) == typed((raised, False))
 
 
 @pytest.mark.parametrize("damage", list(_UNREADABLE_WHILE_UNFINISHED))
@@ -599,8 +586,8 @@ def test_finalize_end_write_refused_then_an_unfinished_run_that_cannot_be_read_r
         return written
 
     run_store.end_run = end_run
-    assert _typed((outcome(p.finalize, _execution(meta, [_jr("a")], stopped_by="fail-fast")), p.ended_elsewhere(),
-                   p.ended_run)) == _typed((raised, False, False))
+    assert typed((outcome(p.finalize, _execution(meta, [_jr("a")], stopped_by="fail-fast")), p.ended_elsewhere(),
+                   p.ended_run)) == typed((raised, False, False))
 
 
 def test_finalize_after_the_last_terminal_write_ended_the_run_does_not_use_the_stop_source():

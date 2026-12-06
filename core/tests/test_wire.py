@@ -36,7 +36,7 @@ from gherkai_core.wire import (EVENT_SPECS, SCOPE_DONE_STATUSES, WIRE_STATUSES, 
                                event_from_line, job_to_json)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import outcome  # noqa: E402
+from _exits import outcome, typed  # noqa: E402
 
 
 # ---- Job 序列化：形状符合 ADR 0024 输入示例 ----
@@ -79,7 +79,7 @@ def test_job_to_json_key_set_is_fixed_and_carries_schema_version():
     # 协议仍允许预算为空（协议不升版，ADR 0054 决策十）：core 不再产出空值，这里显式构造一个来核协议形态
     d = job_to_json(Job(scope_id="s", scope_name="s", engine="novaact", scenarios=(), timeout_s=None))
     assert set(d) == fixed
-    assert [(type(v), v) for v in (WORKER_PROTOCOL_VERSION, d["schemaVersion"])] == [(int, 2), (int, 2)]
+    assert typed([WORKER_PROTOCOL_VERSION, d["schemaVersion"]]) == [2, 2]
     assert d["timeoutS"] is None and d["target"] == {"device": "desktop", "uiKind": "web"} and d["deviceRequest"] is None
     assert job_to_json(Job(scope_id="s", scope_name="s", engine="novaact", scenarios=(), timeout_s=300.0))["timeoutS"] == 300.0
 
@@ -173,16 +173,6 @@ def _worker_refusals() -> list:
             for c in fixture["job_cases"] if c["message"] is not None]
 
 
-def _with_field_types(event) -> tuple:
-    """事件连同它自己与各字段的类型：Status 是 str 的子类，Status.ERROR == "error" 成立，只比值时读端把 status 留成字符串照样相等；
-    int 与 float、bool 与 int 同理。不是数据类的值（如抛出时的 Raised）只带上它自己的类型。"""
-    import dataclasses
-
-    if not dataclasses.is_dataclass(event):
-        return type(event), event
-    return type(event), [(f.name, type(getattr(event, f.name)), getattr(event, f.name)) for f in dataclasses.fields(event)]
-
-
 @pytest.mark.parametrize("scope_id, message", _worker_refusals())
 def test_core_reads_the_refusal_event_both_workers_emit(scope_id, message):
     """worker 拒绝 job 时只发一条 scope_done{status: error, errorType: precheck_failed, message}（ADR 0051 决策 4 的执行前失败；ADR 0024
@@ -190,9 +180,9 @@ def test_core_reads_the_refusal_event_both_workers_emit(scope_id, message):
     core 读得进夹具里的每一句：读不出 scope.id 时的 unknown 过得了 scopeId 的核对，最长的说明过得了 message 的核对。两种分隔写法
     （Nova 侧 json.dumps 的缺省写法、Midscene 侧 JSON.stringify 的紧凑写法）各读一次。读出的事件连各字段的类型一起比。"""
     event = {"type": "scope_done", "scopeId": scope_id, "status": "error", "errorType": "precheck_failed", "message": message}
-    expected = _with_field_types(ScopeDone(scope_id=scope_id, status=Status.ERROR, error_type="precheck_failed", message=message))
+    expected = ScopeDone(scope_id=scope_id, status=Status.ERROR, error_type="precheck_failed", message=message)
     for line in (json.dumps(event, ensure_ascii=False), json.dumps(event, ensure_ascii=False, separators=(",", ":"))):
-        assert _with_field_types(outcome(event_from_line, line)) == expected
+        assert typed(outcome(event_from_line, line)) == typed(expected)
 
 
 def _refusal_stdout(worker: str, scope_id: str, message: str) -> bytes:
@@ -245,8 +235,8 @@ def test_core_reads_the_whole_stdout_a_worker_writes_when_it_refuses_a_job(stdou
 
     from gherkai_core.adapters.subprocess_engine import line_to_event
 
-    read = [_with_field_types(outcome(line_to_event, raw, None, scope_id=scope_id)) for raw in BytesIO(stdout)]
-    assert read == [_with_field_types(ScopeDone(scope_id=scope_id, status=Status.ERROR, error_type="precheck_failed", message=message))]
+    read = [outcome(line_to_event, raw, None, scope_id=scope_id) for raw in BytesIO(stdout)]
+    assert typed(read) == typed([ScopeDone(scope_id=scope_id, status=Status.ERROR, error_type="precheck_failed", message=message)])
 
 
 def test_job_to_json_assertion_votes_passthrough():

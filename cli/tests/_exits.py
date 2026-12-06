@@ -4,7 +4,7 @@
 各种入口的取法，使一条用例写成一次整份相等：
 
 - 命令行（部署命令同此）：`cli_exit(argv) == Exit(退出码, 标准输出, 标准错误)`，要给标准输入时 `cli_exit(argv, stdin=字节)`；--json 的
-  标准输出经 `json_doc` 读成值再比。本机的发行版本由 `installed_as` 定在包元数据这一层。
+  标准输出经 `json_doc` 读成值再比（见下「比较」条）。本机的发行版本由 `installed_as` 定在包元数据这一层。
 - Lambda：`lambda_exit(handler, event, None) == LambdaExit(返回值或 Raised, 标准输出各行, 标准错误各行, 日志记录)`。
 - 公开函数：`outcome(fn, *args) == 返回值`，或 `== Raised(异常类型, 整句)`。
 - Nova Act 的 worker 子进程：`novaact_worker_exit(*args, stdin=..., env=...) == WorkerExit(退出码, 标准输出, 标准错误)`；Midscene 的
@@ -13,6 +13,11 @@
   用例把整份序列与写出的期望相比。
 - 人读输出里的表格与树：`parse_output(out) == [行, Table(表头, 各行), Tree(节点), …]`；只比单元格与节点的文字，不比空格数、框线与
   引导线字符（ADR 0047 的测试约定）。
+- 比较：取回的值与期望按确切类型相等，比较函数只有这一份。Python 的值用 `typed(实际) == typed(期望)`：`False` 与 `0`、`2` 与 `2.0`、
+  枚举成员与它的字符串值、元组与列表、子类与基类都分得开，-0.0 与 0.0 也分得开，字典不比键的先后。读 JSON 用 `json_doc`（--json 的
+  整个标准输出，读回被测代码写下的 JSON 记录文件时给 `end=""`）与 `json_lines`（逐行写出的 JSON）：文本须恰是标准 JSON 值，首尾与行首
+  行尾多出的空白、重复的键、NaN 一类字面量都抛出；读出的对象直接与写出的期望相比（`json_doc(got.out) == {...}`），同样按确切类型，
+  值内部的空白、键的先后与转义的写法不比；期望里出现 JSON 没有的类型时比较抛出 TypeError 并指出位置。
 
 命令行与 Lambda 的入口在测试进程里执行（`cli_exit` 调命令行的 `main`，`lambda_exit` 调 handler），两者取出口的办法相同：
 
@@ -58,9 +63,11 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -73,7 +80,7 @@ from urllib.parse import unquote, urlsplit
 
 __all__ = [
     "Exit", "cli_exit", "installed_as", "Raised", "outcome", "Logged", "LambdaExit", "lambda_exit", "StreamLayer", "written_so_far",
-    "logging_without_test_handlers", "WorkerExit", "worker_env", "process_exit", "novaact_worker_exit", "json_lines", "json_doc",
+    "logging_without_test_handlers", "WorkerExit", "worker_env", "process_exit", "novaact_worker_exit", "typed", "json_lines", "json_doc",
     "AwsRequest", "aws_requests", "FileOpen", "opened_files", "Table", "Tree", "FoldedCell", "parse_table", "parse_tree",
     "parse_output",
 ]
@@ -582,6 +589,97 @@ def novaact_worker_exit(*args: str, stdin: bytes | str | None = None, env: Mappi
     return process_exit([sys.executable, "-m", "gherkai_worker_novaact", *args], stdin=stdin, env=env, cwd=cwd, timeout=timeout)
 
 
+# ── 比较：按确切类型的相等，--json 的标准输出与逐行 JSON 的读法 ──────────────
+
+def _same(a: Any, b: Any) -> bool:
+    """`typed` 的那一层相等：两边的确切类型相同（子类不认）且各部分按同一规则相等。数据类比全部字段（声明为不参与相等的也比）；字典比
+    键的集合与各值，键也按确切类型比，不比键的先后；列表、元组与具名元组按序比；集合的元素按确切类型配对；浮点数比 repr（同一个值只有
+    一种 repr，-0.0 与 0.0 的不同）；其余的值类型相同之后按 `==` 比。嵌在里面的比较对象按它自己的规则比。"""
+    if isinstance(a, _Typed):
+        return a == b
+    if isinstance(b, _Typed):
+        return b == a
+    if type(a) is not type(b):
+        return False
+    if dataclasses.is_dataclass(a) and not isinstance(a, type):
+        return all(_same(getattr(a, f.name), getattr(b, f.name)) for f in dataclasses.fields(a))
+    if isinstance(a, dict):
+        keys_of_b = {key: key for key in b}  # 先按 `==` 找到 b 里对应的键，再按确切类型核它
+        return len(a) == len(b) and all(
+            key in keys_of_b and _same(key, keys_of_b[key]) and _same(item, b[keys_of_b[key]]) for key, item in a.items())
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
+    if isinstance(a, (set, frozenset)):
+        members_of_b = {member: member for member in b}
+        return len(a) == len(b) and all(member in members_of_b and _same(member, members_of_b[member]) for member in a)
+    if isinstance(a, float):
+        return repr(a) == repr(b)
+    return bool(a == b)
+
+
+def _unwrapped(value: Any) -> Any:
+    return value.value if isinstance(value, _Typed) else value
+
+
+class _Typed:
+    """`typed` 给出的比较对象：与另一个值相等，当且仅当两者按 `_same` 相等（另一边也是比较对象时按它的规则比）。显示的是包着的值。"""
+    __slots__ = ("value",)
+    __hash__ = None  # type: ignore[assignment]
+
+    def __init__(self, value: Any) -> None:
+        self.value = value
+
+    def __eq__(self, other: object) -> bool:
+        return _same(self.value, other)
+
+    def __repr__(self) -> str:
+        return repr(self.value)
+
+
+def typed(value: Any) -> _Typed:
+    """包成按确切类型比的对象：`None`、`bool`、`int`、`float`、`str`、`Decimal`、枚举成员各不相等（`False` 与 `0`、`2` 与 `2.0`、
+    `Status.PASSED` 与 `"passed"` 都分得开），浮点数按值比并分出 -0.0；字典、列表、元组、具名元组、集合与数据类逐层比，每一层取确切的
+    类型，子类不认；字典不比键的先后。Python 的普通相等把前面这些都算相等，读回的记录被改写了类型时照不出。
+
+    例：`assert typed(store.load_run_state(run_id)) == typed(RunState(...))`。另一边不包时同样按这一层比：`typed(实际) == 期望`。
+    """
+    return _Typed(value)
+
+
+_JSON_SCALARS = (str, int, float, bool, type(None))
+
+
+def _check_json(value: Any, path: str) -> None:
+    """期望里只许出现 JSON 读得出的类型（各取确切的类型），出现别的即抛出 TypeError，说明里给出它在期望里的位置。"""
+    kind = type(value)
+    if kind is dict:
+        for key, item in value.items():
+            if type(key) is not str:
+                raise TypeError(f"{path}里的键 {key!r} 是 {type(key).__qualname__}；JSON 对象的键只有 str")
+            _check_json(item, f"{path}[{key!r}]")
+    elif kind is list:
+        for i, item in enumerate(value):
+            _check_json(item, f"{path}[{i}]")
+    elif kind is float and not math.isfinite(value):
+        raise TypeError(f"{path} 是 {value!r}；标准 JSON 里没有非有限的数")
+    elif kind not in _JSON_SCALARS:
+        raise TypeError(f"{path} 是 {kind.__qualname__}：{value!r}；JSON 读出的值只有 dict、list、str、int、float、bool 与 None 七种类型")
+
+
+class _JsonValue(_Typed):
+    """`json_doc` 与 `json_lines` 读出的值：与期望按 `typed` 那一层相等。读出的一侧只可能是 JSON 的七种类型，期望里出现别的类型就是期望
+    写错了：按内容算相等会让它冒充 JSON 值，按类型算不等会显示两份看起来一样的值，所以比较时抛出 TypeError、指出它在期望里的位置。"""
+    __slots__ = ()
+
+    def __eq__(self, other: object) -> bool:
+        expected = _unwrapped(other)
+        _check_json(expected, "期望")
+        return _same(self.value, expected)
+
+
+_JSON_WHITESPACE = " \t\n\r"
+
+
 def _reject_constant(name: str) -> None:
     raise ValueError(f"标准 JSON 里没有 {name}")
 
@@ -595,13 +693,24 @@ def _without_repeated_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return dict(pairs)
 
 
-def _strict_json(text: str) -> Any:
-    return json.loads(text, object_pairs_hook=_without_repeated_keys, parse_constant=_reject_constant)
+def _one_value(text: str) -> _JsonValue:
+    """text 恰是一个标准 JSON 值：开头与末尾不是 JSON 的空白（空格、制表符、换行、回车），值之后没有别的文字，没有 NaN 一类字面量，同一个
+    对象里没有重复的键；不是时抛出 ValueError。值内部的空白、键的先后、字符串的转义写法与同一个数的不同写法读出的是同一个值。"""
+    if text[:1] and text[0] in _JSON_WHITESPACE:
+        raise ValueError("开头有空白")
+    if text[-1:] and text[-1] in _JSON_WHITESPACE:
+        raise ValueError("值之后有空白")
+    return _JsonValue(json.loads(text, object_pairs_hook=_without_repeated_keys, parse_constant=_reject_constant))
 
 
-def json_lines(text: str) -> list[Any]:
-    """把一段逐行写 JSON 的输出（事件、自述）读成值的列表：每一行都要是一个完整的标准 JSON 值，空行、不是 JSON 的行、对象里重复的键与
-    没有以换行结尾的末行都抛出 ValueError（不跳过）。
+def _shown(text: str) -> str:
+    return repr(text) if len(text) <= 400 else f"{text[:200]!r} …… {text[-200:]!r}"
+
+
+def json_lines(text: str) -> list[_JsonValue]:
+    """把一段逐行写 JSON 的输出（事件、自述、记录）读成值的列表：每一行恰是一个完整的标准 JSON 值，行首与行尾不许有空白（回车也算）；
+    空行、不是 JSON 的行、NaN 一类字面量、对象里重复的键与没有以换行结尾的末行都抛出 ValueError（不跳过）。列表的每一项与写出的期望
+    按确切类型比，同 `json_doc`。Midscene 一侧的 `jsonLines`（engines/midscene/testing/worker-exit.mts）是同一种读法。
 
     例：`assert json_lines(exit.out) == [{"type": "scope_done", "scopeId": "unknown", ...}]`
     """
@@ -610,35 +719,32 @@ def json_lines(text: str) -> list[Any]:
     values = []
     for i, line in enumerate(_lines(text), 1):
         try:
-            values.append(_strict_json(line))
+            values.append(_one_value(line))
         except ValueError as exc:
             raise ValueError(f"第 {i} 行不是一个完整的 JSON 值（{exc}）：{line!r}") from None
     return values
 
 
-# ── 命令 --json 的标准输出 ────────────────────────────────────────────────────
+def json_doc(text: str, *, end: str = "\n") -> _JsonValue:
+    """把命令 --json 的整个标准输出读成一个值。输出须恰是一个标准 JSON 值加一个换行：开头没有空白，值之后只有这一个换行；多出的空行、
+    第二份文档、末尾的 `\\r\\n`、末尾缺换行、NaN 一类字面量与同一个对象里重复的键都抛出 ValueError。值内部的空白（缩进、换行）、键的
+    先后、字符串的转义写法（不成对的代理项写成的 `\\ud800`，不是 UTF-8 的输出流上只写 ASCII 时的转义）与同一个数的不同写法都不在比较
+    之内：读 --json 的一方拿到的是值。读回被测代码写下的 JSON 记录文件（`run_meta.json`、`run_state.json`、`jobs/*.json`、
+    `evidence.json`）用同一读法，这些文件末尾没有换行，给 `end=""`。
 
-def json_doc(text: str) -> Any:
-    """把命令 --json 的整个标准输出读成一个值，并核对这份输出恰是这个值按 CLI 的写法写出的文本：CLI 以
-    `print(json.dumps(文档, ensure_ascii=False, indent=2))` 写出，即两格缩进、非 ASCII 字符原样、末尾一个换行。不是恰好一个标准 JSON
-    文档（两份文档相接、含 NaN 一类字面量、同一个对象里重复的键），或与这样写出的文本不逐字相等（文档前后多出的空白或空行、另一种缩进
-    或转义），都抛出 ValueError。
+    返回的对象与写出的期望直接相比，按 `typed` 那一层的确切类型：`false` 与 `0`、`2` 与 `2.0` 都分得开。期望里出现 JSON 没有的类型
+    （元组、具名元组、数据类、枚举成员、`Decimal`、字典或列表的子类、集合、非有限的数、不是字符串的键）时比较抛出 TypeError，说明里
+    给出它在期望里的位置。
 
-    返回的值交给用例与写出的期望相比（要连同类型比的再经各文件的 `_typed`）。对象里键的先后不在比较之内：JSON 对象的成员没有先后之分，
-    读 --json 的一方按键取值；其余每一个字符都由读出的值与上面的写法确定，所以整份标准输出除键序之外都在比较之内。
-
-    例：`assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": "r1", ...}, "")`
+    例：`assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": "r1", ...}, "")`；
+    `assert json_doc((run_dir / "run_meta.json").read_text(encoding="utf-8"), end="") == {...}`
     """
+    if not text.endswith(end):
+        raise ValueError(f"末尾不是 {end!r}：{_shown(text)}")
     try:
-        value = _strict_json(text)
+        return _one_value(text[:len(text) - len(end)])
     except ValueError as exc:
-        raise ValueError(f"标准输出不是一个标准 JSON 文档（{exc}）：{text[:200]!r}") from None
-    written = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
-    if text != written:
-        at = next((i for i, (a, b) in enumerate(zip(text, written)) if a != b), min(len(text), len(written)))
-        raise ValueError(f"标准输出与读出的文档按 CLI 的写法写出的文本在第 {at} 个字符处开始不同："
-                         f"{text[max(0, at - 40):at + 40]!r} 对 {written[max(0, at - 40):at + 40]!r}")
-    return value
+        raise ValueError(f"不是恰好一个标准 JSON 值{f'加 {end!r}' if end else ''}（{exc}）：{_shown(text)}") from None
 
 
 # ── 调用的边界：发出的请求与文件的打开 ────────────────────────────────────────

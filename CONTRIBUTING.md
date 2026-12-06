@@ -136,7 +136,7 @@ uv run pytest                                    # 全部 workspace 成员的单
 uv run pytest core/tests -m integration          # 集成测试：假定真表/桶已预建（见 core/tests/README.md）
 ```
 
-**用例从哪里进入、出口由哪个辅助取**：点名情形的用例从使用者所用的入口进入，把出口整份与写出的期望相比（[`docs/ai-eng/peer-review.md`](./docs/ai-eng/peer-review.md) 第一节「代码关口」条）。命令行（含部署命令）与 Lambda 的入口在测试进程里执行，出口由 `cli/tests/_exits.py` 的 `cli_exit` 与 `lambda_exit` 取回；部署命令另经 `deploy_aws/tests/_deploy_exits.py` 的 `DeployRig` 摆好各边界的替身。两条输出流在文件描述符一层取，命令起的子进程继承描述符写出的也在内；执行期间出现警告、线程里没有处理的异常或无处可抛的异常，用例失败。怎样取、取不到什么写在 `_exits.py` 的模块头。与之配套，生产代码往终端写字只用名单上的四种办法：`print`、写的那一刻取的 `sys.stdout` 与 `sys.stderr`、`logging`、子进程继承的标准流（[ADR 0041](./docs/adr/0041-agent-facing-cli-affordances.md) 决策三）；护栏 `cli/tests/test_output_channels.py` 扫命令行工具、core、runtime 与部署 provider 的生产代码，出现名单之外的写法即失败。
+**用例从哪里进入、出口由哪个辅助取**：点名情形的用例从使用者所用的入口进入，把出口整份与写出的期望相比（[`docs/ai-eng/peer-review.md`](./docs/ai-eng/peer-review.md) 第一节「代码关口」条）。命令行（含部署命令）与 Lambda 的入口在测试进程里执行，出口由 `cli/tests/_exits.py` 的 `cli_exit` 与 `lambda_exit` 取回；部署命令另经 `deploy_aws/tests/_deploy_exits.py` 的 `DeployRig` 摆好各边界的替身。两条输出流在文件描述符一层取，命令起的子进程继承描述符写出的也在内；执行期间出现警告、线程里没有处理的异常或无处可抛的异常，用例失败。取回的值与期望怎样比也只有一份，同在 `_exits.py`：Python 的值用 `typed(实际) == typed(期望)` 按确切类型比（`False` 与 `0`、`2` 与 `2.0`、枚举成员与它的字符串值、元组与列表都分得开，字典不比键的先后）；`--json` 的标准输出、逐行写出的 JSON 与被测代码写下的 JSON 记录文件经 `json_doc`、`json_lines` 严格读出，读出的对象直接与写出的期望相比，按同一层相等；各测试文件不另写比较函数。怎样取、取不到什么、怎样比写在 `_exits.py` 的模块头。与之配套，生产代码往终端写字只用名单上的四种办法：`print`、写的那一刻取的 `sys.stdout` 与 `sys.stderr`、`logging`、子进程继承的标准流（[ADR 0041](./docs/adr/0041-agent-facing-cli-affordances.md) 决策三）；护栏 `cli/tests/test_output_channels.py` 扫命令行工具、core、runtime 与部署 provider 的生产代码，出现名单之外的写法即失败。
 
 文档与文案护栏同样在单测里（修改文档、CLI 文案或 agent skill 之后一并运行）：
 

@@ -55,7 +55,7 @@ from _deploy_exits import (  # noqa: E402
     fixed_clock,
     shells_of,
 )
-from _exits import AwsRequest, Exit, Table, aws_requests, parse_output  # noqa: E402
+from _exits import AwsRequest, Exit, Table, aws_requests, json_doc, parse_output  # noqa: E402
 
 PREFIX = "gherkai-"
 VERSION = "1.4.0"
@@ -2546,7 +2546,7 @@ def test_list_workers_json_lists_the_revision_of_an_odd_record_as_pending_only_w
                          aws=workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb))
     pending = ([{"revision_arn": arn, "reason": "retired", "variant": "login", "retired_at": "2026-09-08T09:00:00+00:00",
                  "registered_at": None}] if case == "deep-nesting" else [])
-    assert (got.code, _typed(json.loads(got.out)), got.err) == (0, _typed({
+    assert (got.code, json_doc(got.out), got.err) == (0, {
         "prefix": PREFIX, "backend_worker_protocol_version": 7, "default_variant": None,
         "engines": {
             "novaact": {"family": f"{PREFIX}novaact-worker", "ecr_repo": f"{PREFIX}novaact-worker", "variants": [],
@@ -2554,16 +2554,7 @@ def test_list_workers_json_lists_the_revision_of_an_odd_record_as_pending_only_w
             "midscene": {"family": f"{PREFIX}midscene-worker", "ecr_repo": f"{PREFIX}midscene-worker", "variants": [],
                          "pending_cleanup": []},
         },
-    }), "")
-
-
-def _typed(value):
-    """解码出的 JSON 值连同每一个标量的类型：对象逐键、数组逐项展开，标量写成 (类型, 值)。按它比，7 与 7.0、1 与 True 都不相等。"""
-    if isinstance(value, dict):
-        return {key: _typed(v) for key, v in value.items()}
-    if isinstance(value, list):
-        return [_typed(v) for v in value]
-    return type(value), value
+    }, "")
 
 
 @pytest.mark.parametrize("key", STRAY_RECORD_KEYS)
@@ -4575,8 +4566,7 @@ def test_list_workers_json_is_one_document_with_each_record_as_read(aws, monkeyp
         return {"variant": name, "tag": name, "digest": digest, "pushed_at": pushed_at, "revision_arn": arn,
                 "template_arn": "arn:tpl", "worker_protocol_version": protocol, "capabilities": caps}
 
-    doc = json.loads(got.out)
-    assert (got.code, doc, got.err) == (0, {
+    assert (got.code, json_doc(got.out), got.err) == (0, {
         "prefix": PREFIX, "backend_worker_protocol_version": 7, "default_variant": "a",
         "engines": {
             "novaact": {"family": f"{PREFIX}novaact-worker", "ecr_repo": f"{PREFIX}novaact-worker", "pending_cleanup": [],
@@ -4587,9 +4577,6 @@ def test_list_workers_json_is_one_document_with_each_record_as_read(aws, monkeyp
                          "variants": [variant("m", midscene_arn, "sha256:" + "d" * 64, 7, {"engine": "midscene", "targets": []})]},
         },
     }, "")
-    versions = [doc["backend_worker_protocol_version"],
-                *(v["worker_protocol_version"] for e in doc["engines"].values() for v in e["variants"])]
-    assert [type(v) for v in versions] == [int, int, int, int]
     midscene_template = f"arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{PREFIX}midscene-worker:1"
     assert seen == [_ssm_get("data-versions"), _ssm_get("worker-default"), _enumerate_variants(),
                     _list_td("novaact"), _describe_td(novaact_arn(1)), _list_td("midscene"), _describe_td(midscene_template)]

@@ -32,31 +32,19 @@ from gherkai_core.serialize import (
 
 # 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import Raised, aws_requests, opened_files  # noqa: E402
-
-
-def _typed(value):
-    """值展开成带确切类型的嵌套元组：数据类逐字段、映射逐项、列表与元组逐项，其余的值连同它的类型。这样比较时 Status 与它的字符串值、
-    云端读回的 Decimal 与 int、Decimal(1) 与 True 不相等（它们在 Python 里按值相等，数据类与条目的相等照不出这种差别）。返回值与读回的
-    整份记录都按它比。"""
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return type(value), tuple((f.name, _typed(getattr(value, f.name))) for f in dataclasses.fields(value))
-    if isinstance(value, dict):
-        return dict, tuple((key, _typed(item)) for key, item in value.items())
-    if isinstance(value, (list, tuple)):
-        return type(value), tuple(_typed(item) for item in value)
-    return type(value), value
+from _exits import Raised, aws_requests, opened_files, typed  # noqa: E402
 
 
 def _exit(call, *args, **kwargs):
-    """调用一次，给出整份出口：返回值按 `_typed` 展开；抛出时是确切类型与整句（`Raised`），公共部分读不出的另带它的 `what`。"""
+    """调用一次，给出整份出口，按确切类型与期望相比（`typed`）：返回值；抛出时是确切类型与整句（`Raised`），公共部分读不出的另带它的
+    `what`。"""
     try:
         value = call(*args, **kwargs)
     except CommonPartUnreadable as exc:
-        return Raised(type(exc), str(exc)), exc.what
+        return typed((Raised(type(exc), str(exc)), exc.what))
     except Exception as exc:  # noqa: BLE001 —— 异常本身就是要比对的出口
-        return Raised(type(exc), str(exc))
-    return _typed(value)
+        return typed(Raised(type(exc), str(exc)))
+    return typed(value)
 
 
 def _unreadable(what: str) -> tuple:
@@ -159,7 +147,7 @@ def test_an_unreadable_common_part_says_which_part_in_one_sentence_and_is_listed
         assert _exit(common_run_status, raw, cloud=cloud) == _unreadable(what)
         assert issubclass(CommonPartUnreadable, UNREADABLE_RECORD_ERRORS)
     else:
-        assert _exit(listed_status, raw, cloud=cloud) == (type(None), None)
+        assert _exit(listed_status, raw, cloud=cloud) == typed(None)
 
 
 @pytest.mark.parametrize("cloud", [False, True], ids=["local", "cloud"])
@@ -196,17 +184,17 @@ def test_the_local_jobs_must_be_a_list_of_objects_with_a_scope_id():
       for name, seq in (("7", "7"), ("1.5", Decimal("1.5")), ("null", None), ("true", True), ("nan", Decimal("NaN")))),
     # 写入序号缺席不算读不出（条件取「仍没有这个属性」）
     pytest.param(True, {"run_id": "r", "status": "running", "jobs": {"a": {"status": "running"}}},
-                 _typed(Status.RUNNING), id="running-write-seq-absent"),
+                 typed(Status.RUNNING), id="running-write-seq-absent"),
     pytest.param(True, {"run_id": "r", "status": "running", "jobs": {"a": {"status": "running"}}, "write_seq": Decimal(3)},
-                 _typed(Status.RUNNING), id="running-write-seq-3"),
-    pytest.param(True, {"status": "pending", "jobs": {}}, _typed(Status.PENDING), id="pending-write-seq-absent"),
+                 typed(Status.RUNNING), id="running-write-seq-3"),
+    pytest.param(True, {"status": "pending", "jobs": {}}, typed(Status.PENDING), id="pending-write-seq-absent"),
     # 已结束的不核 jobs 与写入序号
     pytest.param(True, {"run_id": "r", "status": "passed", "jobs": {"a": {"status": "passed"}}, "write_seq": "x"},
-                 _typed(Status.PASSED), id="passed-write-seq-x"),
+                 typed(Status.PASSED), id="passed-write-seq-x"),
     pytest.param(True, {"run_id": "r", "status": "passed", "jobs": [{"scope_id": "a", "status": "passed"}]},
-                 _typed(Status.PASSED), id="passed-jobs-a-list"),
+                 typed(Status.PASSED), id="passed-jobs-a-list"),
     # 本机的运行态没有写入序号，不核
-    pytest.param(False, {"status": "pending", "jobs": [], "write_seq": "x"}, _typed(Status.PENDING), id="local-write-seq-x"),
+    pytest.param(False, {"status": "pending", "jobs": [], "write_seq": "x"}, typed(Status.PENDING), id="local-write-seq-x"),
 ])
 def test_the_cloud_jobs_must_be_a_map_of_objects_and_the_write_seq_an_integer(cloud, raw, expected):
     """云端未结束的条目：jobs 须为 Map、每项须为对象，写入序号在时须为整数，不合即公共部分读不出，整句与 `what` 点名那一项；写入序号
@@ -220,14 +208,14 @@ def test_a_record_that_is_not_an_object_is_unreadable(cloud, raw):
     """运行态本身不是对象（JSON 的 null、列表、字符串或数）：公共部分的解析抛 CommonPartUnreadable（恰是这一类），整句与 `what` 都是
     「运行态不是对象」；列举时这一行的 run 级状态为 None。"""
     assert _exit(common_run_status, raw, cloud=cloud) == _unreadable("运行态不是对象")
-    assert _exit(listed_status, raw, cloud=cloud) == (type(None), None)
+    assert _exit(listed_status, raw, cloud=cloud) == typed(None)
 
 
 def test_write_seq_of_reads_integers_and_tells_a_null_from_a_missing_attribute():
     """云端读回的 Decimal 读作 int（连同类型比，Decimal 与 int 按值相等照不出差别）。"""
-    assert _exit(write_seq_of, {}) == (type(None), None)
-    assert _exit(write_seq_of, {"write_seq": Decimal(7)}) == (int, 7)
-    assert _exit(write_seq_of, {"write_seq": 0}) == (int, 0)
+    assert _exit(write_seq_of, {}) == typed(None)
+    assert _exit(write_seq_of, {"write_seq": Decimal(7)}) == 7
+    assert _exit(write_seq_of, {"write_seq": 0}) == 0
     assert _exit(write_seq_of, {"write_seq": None}) == _unreadable("写入序号不是整数")
 
 
@@ -235,10 +223,10 @@ def test_write_seq_of_reads_integers_and_tells_a_null_from_a_missing_attribute()
 
 def test_state_integer_takes_integers_from_either_store_and_rejects_the_rest():
     """说明只点名字段与规则，不写读到的值（云端的 Decimal 照写会带出解释器内部的写法，这一句会到使用方终端）。"""
-    assert _exit(state_integer, {}, "claim_count", missing=0) == (int, 0)
-    assert _exit(state_integer, {}, "high_water_mark", missing=None) == (type(None), None)
-    assert _exit(state_integer, {"claim_count": 3}, "claim_count", missing=0) == (int, 3)
-    assert _exit(state_integer, {"claim_count": Decimal("3")}, "claim_count", missing=0) == (int, 3)  # 读作 int，不是 Decimal
+    assert _exit(state_integer, {}, "claim_count", missing=0) == 0
+    assert _exit(state_integer, {}, "high_water_mark", missing=None) == typed(None)
+    assert _exit(state_integer, {"claim_count": 3}, "claim_count", missing=0) == 3
+    assert _exit(state_integer, {"claim_count": Decimal("3")}, "claim_count", missing=0) == 3  # 读作 int，不是 Decimal
     for bad in ("3", 3.0, True, None, Decimal("2.5"), [3]):
         assert _exit(state_integer, {"claim_count": bad}, "claim_count", missing=0) == Raised(
             ValueError, "运行态的 claim_count 须为整数"), bad
@@ -266,7 +254,7 @@ def test_both_run_stores_read_the_counters_alike(tmp_path: Path, ddb_run_store, 
     if readable:
         expected = dataclasses.replace(_expected_state(Status.RUNNING, {"a": Status.RUNNING}, claim_count=3), high_water_mark=5)
         for store in stores:
-            assert _exit(store.load_run_state, "r") == _typed(expected), type(store).__name__
+            assert _exit(store.load_run_state, "r") == typed(expected), type(store).__name__
     else:
         [key] = attrs
         for store in stores:
@@ -279,9 +267,9 @@ def test_both_run_stores_read_the_counters_alike(tmp_path: Path, ddb_run_store, 
 @pytest.mark.parametrize("cloud", [False, True], ids=["local", "cloud"])
 @pytest.mark.parametrize("local_value, cloud_value, expected", [
     pytest.param(2.5, Decimal("2.5"), Raised(ValueError, "运行态的 claim_count 须为整数"), id="a-fraction"),
-    pytest.param(_ABSENT, _ABSENT, _typed(_expected_state(Status.RUNNING, {"a": Status.RUNNING}, claim_count=0)),
+    pytest.param(_ABSENT, _ABSENT, typed(_expected_state(Status.RUNNING, {"a": Status.RUNNING}, claim_count=0)),
                  id="absent"),
-    pytest.param(3, Decimal(3), _typed(_expected_state(Status.RUNNING, {"a": Status.RUNNING}, claim_count=3)), id="three"),
+    pytest.param(3, Decimal(3), typed(_expected_state(Status.RUNNING, {"a": Status.RUNNING}, claim_count=3)), id="three"),
 ])
 def test_both_run_stores_read_a_claim_count_that_is_absent_as_zero_and_an_integer_as_an_int(tmp_path: Path, ddb_run_store,
                                                                                             cloud, local_value, cloud_value,
@@ -592,7 +580,7 @@ def test_local_jobs_that_are_an_empty_map_or_an_empty_string_are_not_read_as_no_
 def test_local_jobs_that_are_an_empty_list_read_as_no_jobs(tmp_path: Path, status, read_status):
     """本机运行态的 jobs 是空列表：合乎约定，照常读出整份运行态，没有 job，没有写下的可省字段读作 None、认领计数读作 0。"""
     store = _stored(tmp_path, None, {"run_id": "r", "status": status, "jobs": []}, cloud=False)
-    assert _exit(store.load_run_state, "r") == _typed(_expected_state(read_status, {}))
+    assert _exit(store.load_run_state, "r") == typed(_expected_state(read_status, {}))
 
 
 def _drop_job_status(raw: dict) -> None:
@@ -659,7 +647,7 @@ def test_optional_string_fields_absent_or_null_read_as_none_and_empty_reads_back
     job = {"status": "running", **({} if written is _ABSENT else dict.fromkeys(_OPTIONAL_JOB_STRINGS, written))}
     jobs = {"a": job} if cloud else [{"scope_id": "a", **job}]
     store = _stored(tmp_path, ddb_run_store, {"run_id": "r", "status": "running", "jobs": jobs, **run_fields}, cloud=cloud)
-    assert _exit(store.load_run_state, "r") == _typed(_expected_state(Status.RUNNING, {"a": Status.RUNNING}, text=read_back))
+    assert _exit(store.load_run_state, "r") == typed(_expected_state(Status.RUNNING, {"a": Status.RUNNING}, text=read_back))
 
 
 # ---- 各条件写入口判断 run 是否已结束只看 run 级状态：两个 run store 同一组记录 ----
@@ -705,7 +693,7 @@ def test_every_conditional_write_reads_a_finished_run_by_its_run_status_on_both_
         assert store.update_job_state("r", JobState("a", Status.RUNNING, session_id="s")) is False
         assert store.try_claim_job("r", "b", claimed_at="t2") is False
         assert store.project_state("r", projected) is False
-        assert _typed(raw()) == _typed(before)
+        assert typed(raw()) == typed(before)
 
 
 # 终态写的三种参数错误与说明：不依赖运行态，在读运行态之前就核
@@ -730,7 +718,7 @@ def test_a_commit_with_bad_arguments_is_rejected_before_the_run_is_found_finishe
     with opened_files(tmp_path) as opens:
         got = _exit(store.commit_job_states, "r", bad, ended_at="t")
     assert (got, list(requests), opens) == (Raised(ValueError, message), [], [])
-    assert _typed(raw()) == _typed(before)
+    assert typed(raw()) == typed(before)
 
 
 def _unfinished_record(tmp_path: Path, ddb_run_store, backend: str, raw: dict) -> tuple:
@@ -777,7 +765,7 @@ def test_an_unfinished_run_whose_state_cannot_be_read_is_unreadable_on_every_con
     before = raw()
     assert _exit(write, store) == _unreadable(what)
     assert _exit(store.load_run_state, "r") == _unreadable(what)
-    assert _typed(raw()) == _typed(before)
+    assert typed(raw()) == typed(before)
 
 
 @pytest.mark.parametrize("entry", [e for e in _WRITES_THAT_READ if e != "cloud-update_job_state"])
@@ -794,7 +782,7 @@ def test_an_unfinished_run_whose_rest_cannot_be_parsed_is_unreadable_on_every_co
     before = raw()
     assert _exit(write, store) == Raised(ValueError, "运行态的 claim_count 须为整数")
     assert _exit(store.load_run_state, "r") == Raised(ValueError, "运行态的 claim_count 须为整数")
-    assert _typed(raw()) == _typed(before)
+    assert typed(raw()) == typed(before)
 
 
 def _cloud_state(ddb_run_store) -> dict:

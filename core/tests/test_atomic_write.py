@@ -12,10 +12,15 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 from gherkai_core.adapters._atomic import atomic_write_json, atomic_write_text
+
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import json_doc  # noqa: E402
 
 _HTML_READER = r"""
 import json, sys, pathlib
@@ -67,7 +72,7 @@ def test_json_round_trip_and_default_mode_readable_by_others(tmp_path):
     而 tmp 文件本身是 0600——不显式 chmod 就会静默变 owner-only。"""
     path = tmp_path / "manifest.json"
     atomic_write_json(path, {"schema_version": 1, "中文": ["a", 2]})
-    assert json.loads(path.read_text(encoding="utf-8")) == {"schema_version": 1, "中文": ["a", 2]}
+    assert json_doc(path.read_text(encoding="utf-8"), end="") == {"schema_version": 1, "中文": ["a", 2]}
     assert path.read_text(encoding="utf-8").startswith("{\n  ")  # indent=2，与全仓落盘口径一致
     assert "中文" in path.read_text(encoding="utf-8")            # ensure_ascii=False
     assert path.stat().st_mode & 0o044, oct(path.stat().st_mode & 0o777)
@@ -91,7 +96,7 @@ def test_target_name_at_name_max_still_writable(tmp_path):
     path = tmp_path / ("x" * (name_max - len(".json")) + ".json")
     assert len(path.name) == name_max, len(path.name)
     atomic_write_json(path, {"scope_id": "顶到上限的落点名"})
-    assert json.loads(path.read_text(encoding="utf-8")) == {"scope_id": "顶到上限的落点名"}
+    assert json_doc(path.read_text(encoding="utf-8"), end="") == {"scope_id": "顶到上限的落点名"}
     assert not list(tmp_path.glob("*.tmp"))
 
 

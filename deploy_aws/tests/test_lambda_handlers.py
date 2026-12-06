@@ -27,7 +27,7 @@ import reconciler  # noqa: E402
 
 # 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import LambdaExit, Raised, lambda_exit  # noqa: E402
+from _exits import LambdaExit, Raised, lambda_exit, typed  # noqa: E402
 
 
 # ---------- 退出观察者 _extract（从 STOPPED event detail 拿 run_id/scope_id/exit_code）----------
@@ -2737,19 +2737,6 @@ import dataclasses  # noqa: E402
 from decimal import Decimal  # noqa: E402
 
 
-def _typed(value):
-    """值连同每一个标量的类型，出口按它严格比：数据类按字段、字典逐键、列表与元组（含命名元组）逐项展开并带上自己的类型，标量写成
-    (类型, 值)。按它比，True 与 1、False 与 0、30 与 30.0、Decimal(1) 与 1、Decimal(1) 与 True 都不相等，返回值 {"ok": 1} 与
-    {"ok": True} 也不相等。runs 表读回的数都是 Decimal，期望里照写。Lambda 的出口、handler 发出的调用与读回的 runs 表条目都按它比。"""
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return type(value), {f.name: _typed(getattr(value, f.name)) for f in dataclasses.fields(value)}
-    if isinstance(value, dict):
-        return {key: _typed(v) for key, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return type(value), [_typed(v) for v in value]
-    return type(value), value
-
-
 @pytest.mark.parametrize("entry", sorted(set(_GATE_ENTRIES) - {"overdue-timer"}))
 def test_a_run_whose_common_part_is_unreadable_is_left_alone(cloud_env, fake_ecs, entry, _advancer_calls):
     """运行态的公共部分读不出（ADR 0054 决策九「落实时」第一步；这里 STATE 的 status 是 "unknown-status"）：只记一行日志，不写、不推进、
@@ -2760,12 +2747,12 @@ def test_a_run_whose_common_part_is_unreadable_is_left_alone(cloud_env, fake_ecs
     corrupted = _corrupt_state(cloud_env, status="unknown-status")
     fake_ecs.add("arn:task/1")
 
-    assert _typed(lambda_exit(_GATE_ENTRIES[entry])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
+    assert typed(lambda_exit(_GATE_ENTRIES[entry])) == typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
         "skip: run run-1 的运行状态记录读不出，不推进、不改写：读取运行状态表 gherkai-runs 里 run run-1 的状态记录时发现run 级状态缺失"
         "或不是认得的状态值，记录读不出，这次没有改写它。"], [], []))
-    assert _typed([(c.service, c.operation, c.params) for c in _advancer_calls]) == _typed([
+    assert typed([(c.service, c.operation, c.params) for c in _advancer_calls]) == typed([
         ("dynamodb", "GetItem", {"TableName": "gherkai-runs", "Key": {"run_id": "run-1", "item_type": "STATE"}, "ConsistentRead": True})])
-    assert _typed(cloud_env["runs"].get_item(Key={"run_id": "run-1", "item_type": "STATE"}, ConsistentRead=True)["Item"]) == _typed(
+    assert typed(cloud_env["runs"].get_item(Key={"run_id": "run-1", "item_type": "STATE"}, ConsistentRead=True)["Item"]) == typed(
         corrupted)
 
 
@@ -2804,10 +2791,10 @@ def test_an_ended_run_whose_remainder_is_unreadable_is_only_swept(cloud_env, fak
     corrupted = _corrupt_state(cloud_env, **broken)
     fake_ecs.add("arn:task/started-after-the-end")
 
-    assert _typed(lambda_exit(_GATE_ENTRIES[entry])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
+    assert typed(lambda_exit(_GATE_ENTRIES[entry])) == typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
         "skip: run run-1 已结束，不再改写它的结果", "sweep: run run-1：停掉仍在执行的 1 个 task"], [], []))
-    assert _typed(_calls(_advancer_calls)) == _typed([_state_read(), _SWEEP_LIST, _sweep_stop("arn:task/started-after-the-end")])
-    assert _typed(cloud_env["runs"].get_item(Key={"run_id": "run-1", "item_type": "STATE"}, ConsistentRead=True)["Item"]) == _typed(
+    assert typed(_calls(_advancer_calls)) == typed([_state_read(), _SWEEP_LIST, _sweep_stop("arn:task/started-after-the-end")])
+    assert typed(cloud_env["runs"].get_item(Key={"run_id": "run-1", "item_type": "STATE"}, ConsistentRead=True)["Item"]) == typed(
         corrupted)
 
 
@@ -2830,12 +2817,12 @@ def test_an_unreadable_run_does_not_hold_up_the_rest_of_the_batch(cloud_env, fak
     _seed_run(cloud_env["runs"], run_id="run-2")
     corrupted = _corrupt_state(cloud_env, "run-1", jobs="不是 Map")
 
-    assert _typed(lambda_exit(reconciler.handler, {"Records": [_stream_record("run-1#a"), _stream_record("run-2#a")]},
-                              None)) == _typed(LambdaExit({"ok": True, "runs": ["run-1", "run-2"]}, [
+    assert typed(lambda_exit(reconciler.handler, {"Records": [_stream_record("run-1#a"), _stream_record("run-2#a")]},
+                              None)) == typed(LambdaExit({"ok": True, "runs": ["run-1", "run-2"]}, [
         "skip: run run-1 的运行状态记录读不出，不推进、不改写：读取运行状态表 gherkai-runs 里 run run-1 的状态记录时发现job 清单缺失"
         "或形态不对，记录读不出，这次没有改写它。",
         "reconciler: run run-2 advanced (not done)"], [], []))
-    assert _typed(_calls(_advancer_calls)) == _typed([
+    assert typed(_calls(_advancer_calls)) == typed([
         _state_read("run-1"),
         _state_read("run-2"), _head_read("run-2"),
         ("s3", "GetObject", {"Bucket": "gherkai-artifacts", "Key": f"definitions/run-2/{_JOBS_SEGMENT}.json"}),
@@ -2885,9 +2872,9 @@ def test_an_unreadable_run_does_not_hold_up_the_rest_of_the_batch(cloud_env, fak
                 {"name": "AWS_REGION", "value": "us-east-1"}]}]}}),
         _state_read("run-2"),
     ])
-    assert _typed(cloud_env["runs"].get_item(Key={"run_id": "run-1", "item_type": "STATE"}, ConsistentRead=True)["Item"]) == _typed(
+    assert typed(cloud_env["runs"].get_item(Key={"run_id": "run-1", "item_type": "STATE"}, ConsistentRead=True)["Item"]) == typed(
         corrupted)
-    assert _typed(cloud_env["runs"].get_item(Key={"run_id": "run-2", "item_type": "STATE"}, ConsistentRead=True)["Item"]) == _typed({
+    assert typed(cloud_env["runs"].get_item(Key={"run_id": "run-2", "item_type": "STATE"}, ConsistentRead=True)["Item"]) == typed({
         "run_id": "run-2", "item_type": "STATE", "status": "running", "status_group": "live", "started_at": "t0", "detached": True,
         "claim_count": Decimal(1), "high_water_mark": Decimal(0), "write_seq": Decimal(1), "worker_task_def_arns": [_WORKER_REV],
         "jobs": {"a": {"status": "running", "claimed_at": "2026-11-08T10:10:00+00:00", "claim_token": "c1a1c1a1c1a1c1a1"}}})
@@ -2903,11 +2890,11 @@ def test_a_run_whose_remaining_attributes_are_unreadable_is_left_alone(cloud_env
     corrupted = _corrupt_state(cloud_env, claim_count="许多")  # 公共部分之外的属性，本格式按整数读
     fake_ecs.add("arn:task/1")
 
-    assert _typed(lambda_exit(_GATE_ENTRIES[entry])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
+    assert typed(lambda_exit(_GATE_ENTRIES[entry])) == typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
         "skip: run run-1 的运行状态记录读不出，不推进、不改写：读取运行状态表 gherkai-runs 里 run run-1 的状态记录时发现其中的内容按"
         "本版本的格式读不出，记录读不出，这次没有改写它。"], [], []))
-    assert _typed(_calls(_advancer_calls)) == _typed([_state_read(), _head_read()])
-    assert _typed(cloud_env["runs"].get_item(Key={"run_id": "run-1", "item_type": "STATE"}, ConsistentRead=True)["Item"]) == _typed(
+    assert typed(_calls(_advancer_calls)) == typed([_state_read(), _head_read()])
+    assert typed(cloud_env["runs"].get_item(Key={"run_id": "run-1", "item_type": "STATE"}, ConsistentRead=True)["Item"]) == typed(
         corrupted)
 
 
@@ -2919,15 +2906,15 @@ def test_each_unreadable_run_of_a_batch_is_named_in_its_own_log_line(cloud_env, 
     _seed_run(cloud_env["runs"], run_id="run-2")
     corrupted = [_corrupt_state(cloud_env, "run-1", status="unknown-status"), _corrupt_state(cloud_env, "run-2", claim_count="许多")]
 
-    assert _typed(lambda_exit(reconciler.handler, {"Records": [_stream_record("run-1#a"), _stream_record("run-2#a")]},
-                              None)) == _typed(LambdaExit({"ok": True, "runs": ["run-1", "run-2"]}, [
+    assert typed(lambda_exit(reconciler.handler, {"Records": [_stream_record("run-1#a"), _stream_record("run-2#a")]},
+                              None)) == typed(LambdaExit({"ok": True, "runs": ["run-1", "run-2"]}, [
         "skip: run run-1 的运行状态记录读不出，不推进、不改写：读取运行状态表 gherkai-runs 里 run run-1 的状态记录时发现run 级状态缺失"
         "或不是认得的状态值，记录读不出，这次没有改写它。",
         "skip: run run-2 的运行状态记录读不出，不推进、不改写：读取运行状态表 gherkai-runs 里 run run-2 的状态记录时发现其中的内容按"
         "本版本的格式读不出，记录读不出，这次没有改写它。"], [], []))
-    assert _typed(_calls(_advancer_calls)) == _typed([_state_read("run-1"), _state_read("run-2"), _head_read("run-2")])
-    assert _typed([cloud_env["runs"].get_item(Key={"run_id": rid, "item_type": "STATE"}, ConsistentRead=True)["Item"]
-                   for rid in ("run-1", "run-2")]) == _typed(corrupted)
+    assert typed(_calls(_advancer_calls)) == typed([_state_read("run-1"), _state_read("run-2"), _head_read("run-2")])
+    assert typed([cloud_env["runs"].get_item(Key={"run_id": rid, "item_type": "STATE"}, ConsistentRead=True)["Item"]
+                   for rid in ("run-1", "run-2")]) == typed(corrupted)
 
 
 # ---------- 闸放行之后的两处复查经入口进入：job 到点停止的复查与防御性超时扫描的第一次读（ADR 0054 决策五、决策六末条）----------
@@ -3042,9 +3029,9 @@ def test_the_job_timeout_recheck_judges_the_run_by_its_run_status(cloud_env, fak
 
     got = lambda_exit(reconciler.kicker_handler, {"run_id": "run-1", "timeout_scope": "a"}, None)
 
-    assert _typed(got._replace(out=_frames_elided(got.out))) == _typed(_JOB_TIMEOUT_RECHECK[change])
+    assert typed(got._replace(out=_frames_elided(got.out))) == typed(_JOB_TIMEOUT_RECHECK[change])
     swept = [_SWEEP_LIST, _sweep_stop("arn:task/a")] if change == "ended-rest-damaged" else []
-    assert _typed(_calls(_advancer_calls)) == _typed([_state_read(), _head_read(), _JOBS_OBJECT_READ, _state_read(), *swept])
+    assert typed(_calls(_advancer_calls)) == typed([_state_read(), _head_read(), _JOBS_OBJECT_READ, _state_read(), *swept])
 
 
 def test_the_job_timeout_recheck_after_the_wait_reports_a_run_ended_with_a_damaged_rest(cloud_env, fake_ecs, monkeypatch,
@@ -3060,16 +3047,16 @@ def test_the_job_timeout_recheck_after_the_wait_reports_a_run_ended_with_a_damag
     monkeypatch.setattr(compose, "now", clock.now)
     monkeypatch.setattr(reconciler, "time", types.SimpleNamespace(sleep=clock.sleep))
 
-    assert _typed(lambda_exit(reconciler.kicker_handler, {"run_id": "run-1", "timeout_scope": "a"}, None)) == _typed(LambdaExit(
+    assert typed(lambda_exit(reconciler.kicker_handler, {"run_id": "run-1", "timeout_scope": "a"}, None)) == typed(LambdaExit(
         {"ok": True, "runs": ["run-1"]}, ["timeout-wait: run=run-1 scope=a 定时触发早于截止时刻 30.0 秒，等到那时再处理",
                                           "kicker: run run-1 已结束或运行状态记录已不在，只停它仍在执行的 task",
                                           "sweep: run run-1：停掉仍在执行的 1 个 task"], [], []))
-    assert _typed(_calls(_advancer_calls)) == _typed([
+    assert typed(_calls(_advancer_calls)) == typed([
         _state_read(), _head_read(), _JOBS_OBJECT_READ, _state_read(),
         ("dynamodb", "GetItem", {"TableName": "gherkai-events", "Key": {"pk": {"S": "run-1#a"}, "seq": {"N": "1000000000000000000"}},
                                  "ConsistentRead": True}),
         _state_read(), _SWEEP_LIST, _sweep_stop("arn:task/a")])
-    assert _typed(clock.slept) == _typed([30.0])
+    assert typed(clock.slept) == typed([30.0])
 
 
 # 推进一步（events 表流记录带来的那一次）读 run-1、读 a 的事件流、投影 a 仍在执行：防御性超时扫描第一次读 STATE 之前 handler 的调用
@@ -3118,9 +3105,9 @@ def test_the_defensive_scan_judges_the_run_by_its_run_status_at_its_first_read(c
     _before_the_nth_state_read(monkeypatch, 3, lambda: _change_the_running_run(cloud_env, change))
 
     out, swept = _SCAN_FIRST_READ[change]
-    assert _typed(lambda_exit(reconciler.handler, {"Records": [_stream_record("run-1#a")]}, None)) == _typed(LambdaExit(
+    assert typed(lambda_exit(reconciler.handler, {"Records": [_stream_record("run-1#a")]}, None)) == typed(LambdaExit(
         {"ok": True, "runs": ["run-1"]}, out, [], []))
-    assert _typed(_calls(_advancer_calls)) == _typed([*_ROUND_ON_RUNNING_A, _state_read(), *swept])
+    assert typed(_calls(_advancer_calls)) == typed([*_ROUND_ON_RUNNING_A, _state_read(), *swept])
 
 
 def _head(cloud_env, run_id="run-1") -> dict:
@@ -3313,7 +3300,7 @@ def test_an_unusable_submission_record_ends_the_run_with_the_error_ending_and_sw
     """闸的第二步（ADR 0054 决策九「落实时」一段）：头不在、头里的记录格式版本不是整数或不是后端的、运行定义违约、运行定义记下的 worker
     协议版本不是后端的，都以结束写的 error 变体结束这个 run，之后清扫，不推进、不生成报告；各入口相同。
 
-    以下各项都按值连同类型比（`_typed`）。这一次调用的出口整份比对：返回值；日志恰是两行，拒绝那一行点名 run-1、接原因与读端的诊断原文，
+    以下各项都按值连同类型比（`typed`）。这一次调用的出口整份比对：返回值；日志恰是两行，拒绝那一行点名 run-1、接原因与读端的诊断原文，
     清扫那一行停掉一个 task；标准错误与日志记录为空。handler 发出的调用整份比对：记录格式版本不合与头的形态问题不取 jobs 对象，其余恰取一次；没有认领、起 task、建定时
     触发与写报告的调用，也不读数据版本参数（后端比的是自己代码里的号）。读回的 STATE 整份比对：run 与 job a 记 error 与同一句原因
     （ADR 0031 决定三「结束写」小节说明表下），诊断原文不进运行态，结束时刻是固定时钟的那一刻，其余属性不变。"""
@@ -3326,11 +3313,11 @@ def test_an_unusable_submission_record_ends_the_run_with_the_error_ending_and_sw
     _change_head(cloud_env, case)
     fake_ecs.add("arn:task/1")
 
-    assert _typed(lambda_exit(_GATE_ENTRIES[entry])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
+    assert typed(lambda_exit(_GATE_ENTRIES[entry])) == typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
         _reject_line(reason, diagnosis), "sweep: run run-1：停掉仍在执行的 1 个 task"], [], []))
-    assert _typed([(c.service, c.operation, c.params) for c in _advancer_calls]) == _typed(_error_ending_calls(
+    assert typed([(c.service, c.operation, c.params) for c in _advancer_calls]) == typed(_error_ending_calls(
         reason, jobs_key if reads_jobs else None))
-    assert _typed(_state_item(cloud_env)) == _typed(_ended_as_error(reason))
+    assert typed(_state_item(cloud_env)) == typed(_ended_as_error(reason))
     listed = boto3.client("s3", region_name="us-east-1").list_objects_v2(Bucket=_BUCKET, Prefix="reports/run-1/")
     assert listed.get("Contents", []) == []  # error 变体之后不生成报告
 
@@ -3432,7 +3419,7 @@ def test_a_run_written_in_another_format_is_ended_without_reading_the_rest_of_it
                                                                                          _advancer_calls, entry):
     """头里的记录格式版本不是后端的：不按后端的格式读运行态的其余部分（同一段第二步）——这里其余部分按后端的格式读不出（认领计数是
     「许多」），run 照样以 error 变体结束、被清扫，各入口相同；error 变体只写公共部分，公共部分之外的属性原样留下。出口整份比对，按值连同
-    类型（`_typed`）：返回值与日志的两行、handler 发出的调用（不取 jobs 对象，清扫列一次 task、停掉 arn:task/1）、读回的整份 STATE（认领
+    类型（`typed`）：返回值与日志的两行、handler 发出的调用（不取 jobs 对象，清扫列一次 task、停掉 arn:task/1）、读回的整份 STATE（认领
     计数仍是「许多」）。"""
     reason = "这个 run 的记录格式版本是 3（由 gherkai 9.9.0 写出），后端执行的是 2，后端不再执行它。"
     _fix_the_clock(monkeypatch)
@@ -3441,10 +3428,10 @@ def test_a_run_written_in_another_format_is_ended_without_reading_the_rest_of_it
     _corrupt_state(cloud_env, claim_count="许多")
     fake_ecs.add("arn:task/1")
 
-    assert _typed(lambda_exit(_GATE_ENTRIES[entry])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
+    assert typed(lambda_exit(_GATE_ENTRIES[entry])) == typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
         _reject_line(reason), "sweep: run run-1：停掉仍在执行的 1 个 task"], [], []))
-    assert _typed([(c.service, c.operation, c.params) for c in _advancer_calls]) == _typed(_error_ending_calls(reason, None))
-    assert _typed(_state_item(cloud_env)) == _typed({
+    assert typed([(c.service, c.operation, c.params) for c in _advancer_calls]) == typed(_error_ending_calls(reason, None))
+    assert typed(_state_item(cloud_env)) == typed({
         "run_id": "run-1", "item_type": "STATE", "status": "error", "status_group": "error", "message": reason,
         "jobs": {"a": {"status": "error", "message": reason}}, "claim_count": "许多", "write_seq": Decimal(1),
         "ended_at": "2026-11-08T10:00:00+00:00", "detached": True, "worker_task_def_arns": [_WORKER_REV], "started_at": "t0"})
@@ -3465,14 +3452,14 @@ def test_an_unfinished_run_without_status_group_or_write_seq_in_another_format_i
     fake_ecs.add("arn:task/1")
     monkeypatch.setattr(compose, "now", lambda: _dt.datetime.fromisoformat(_ERROR_ENDED_AT))
 
-    assert _typed(lambda_exit(_GATE_ENTRIES[entry])) == _typed(LambdaExit(
+    assert typed(lambda_exit(_GATE_ENTRIES[entry])) == typed(LambdaExit(
         {"ok": True, "runs": ["run-1"]}, [f"reject: run run-1 不推进、标为 error——{_OTHER_FORMAT_REASON}",
                                           "sweep: run run-1：停掉仍在执行的 1 个 task"], [], []))
-    assert _typed(_calls(_advancer_calls)) == _typed([
+    assert typed(_calls(_advancer_calls)) == typed([
         _state_read(), _head_read(), _state_read(),
         _error_end_write("#st IN (:pending, :running) AND attribute_not_exists(#ws)", {}),
         _SWEEP_LIST, _sweep_stop("arn:task/1")])
-    assert _typed(cloud_env["runs"].get_item(Key=key, ConsistentRead=True)["Item"]) == _typed(_error_ended_state(claim_count=Decimal(0)))
+    assert typed(cloud_env["runs"].get_item(Key=key, ConsistentRead=True)["Item"]) == typed(_error_ended_state(claim_count=Decimal(0)))
 
 
 def test_a_run_that_records_another_worker_protocol_is_ended_and_its_running_task_stopped(cloud_env, fake_ecs, monkeypatch,
@@ -3509,15 +3496,15 @@ def test_a_run_that_records_another_worker_protocol_is_ended_and_its_running_tas
 def test_another_worker_protocol_is_told_before_missing_worker_images(cloud_env, fake_ecs, monkeypatch):
     """运行定义记下的 worker 协议版本不是后端的、又没有记下 worker 镜像：给协议版本那一句，不给没有记下 worker 镜像的那一句。这个 run
     按别的格式写出处理，后端不再按自己的协议解读它运行定义里的其余各项（`reconciler._gate_definition`）。出口整份比对，按值连同类型
-    （`_typed`）：返回值与日志（拒绝那一行，清扫没有列出 task）、读回的整份 STATE（run 与 job a 的说明都是协议版本那一句）。"""
+    （`typed`）：返回值与日志（拒绝那一行，清扫没有列出 task）、读回的整份 STATE（run 与 job a 的说明都是协议版本那一句）。"""
     reason = "这个 run 记下的 worker 协议版本是 3，后端是 2，后端不再执行它。"
     _fix_the_clock(monkeypatch)
     _seed_run(cloud_env["runs"], worker_task_defs=None)
     _change_head(cloud_env, "protocol-other")
 
-    assert _typed(lambda_exit(_ENTRIES["events-stream"])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
+    assert typed(lambda_exit(_ENTRIES["events-stream"])) == typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
         _reject_line(reason), "sweep: run run-1：没有列出仍在执行的 task"], [], []))
-    assert _typed(_state_item(cloud_env)) == _typed({
+    assert typed(_state_item(cloud_env)) == typed({
         "run_id": "run-1", "item_type": "STATE", "detached": True, "status": "error", "status_group": "error",
         "started_at": "t0", "claim_count": Decimal(0), "write_seq": Decimal(1),
         "jobs": {"a": {"status": "error", "message": reason}}, "ended_at": _GATE_CLOCK_TEXT, "message": reason})
@@ -3539,7 +3526,7 @@ def test_a_writer_version_that_is_not_a_string_does_not_stop_the_gate(cloud_env,
     """两个号都与后端相同，头顶层与运行定义里的写出版本却不是字符串（这里是 17）：写出版本只记不比（ADR 0037 决策 7「提交记录里另记的
     两项」），闸放行，run 照常推进到认领，不记 error。终态写那一个入口过闸之后不推进，不在此列。
 
-    出口整份比对，按值连同类型（`_typed`）：返回值与日志（各入口推进之后的那几行，没有拒绝的一行）；读回的整份 STATE：job a 认领为 running，认领时刻是固定时钟的
+    出口整份比对，按值连同类型（`typed`）：返回值与日志（各入口推进之后的那几行，没有拒绝的一行）；读回的整份 STATE：job a 认领为 running，认领时刻是固定时钟的
     那一刻，认领计数与写入序号由 0 变 1，高水位为 0；认领标识是随机的，按要素比（16 位十六进制）；ECS 上的整份调用恰是起这个 job 的一次
     RunTask。"""
     _fix_the_clock(monkeypatch)
@@ -3550,19 +3537,19 @@ def test_a_writer_version_that_is_not_a_string_does_not_stop_the_gate(cloud_env,
     head.update(cli_version=17, meta_json=json.dumps(meta, ensure_ascii=False))
     cloud_env["runs"].put_item(Item=head)
 
-    assert _typed(lambda_exit(_ENTRIES[entry])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]},
+    assert typed(lambda_exit(_ENTRIES[entry])) == typed(LambdaExit({"ok": True, "runs": ["run-1"]},
                                                                               _ADVANCED_LINES[entry], [], []))
     item = _state_item(cloud_env)
     token = item["jobs"]["a"].get("claim_token")
     assert isinstance(token, str) and re.fullmatch(r"[0-9a-f]{16}", token), token
-    assert _typed(item) == _typed({
+    assert typed(item) == typed({
         **_SEEDED_STATE, "status": "running", "claim_count": Decimal(1), "write_seq": Decimal(1), "high_water_mark": Decimal(0),
         "jobs": {"a": {"status": "running", "claimed_at": _GATE_CLOCK_TEXT, "claim_token": token}}})
     environment = {"JOB_S3_URI": "s3://gherkai-artifacts/reports/run-1/jobs-in/a.json", "EVENTS_DDB_TABLE": "gherkai-events",
                    "RUN_ID": "run-1", "SCOPE_ID": "a", "ARTIFACT_S3_BUCKET": "gherkai-artifacts",
                    "ARTIFACT_S3_PREFIX": "reports/run-1/", "NOVA_LOGS_DIR": "/tmp/gherkai-run/run-1/nova-trajectories",
                    "NOVA_ACT_TIMEOUT_S": "120", "AWS_REGION": "us-east-1"}
-    assert _typed([(c.operation, c.params) for c in _advancer_calls if c.service == "ecs"]) == _typed([("RunTask", {
+    assert typed([(c.operation, c.params) for c in _advancer_calls if c.service == "ecs"]) == typed([("RunTask", {
         "cluster": "gherkai-cluster", "taskDefinition": _WORKER_REV, "launchType": "FARGATE",
         "networkConfiguration": {"awsvpcConfiguration": {"subnets": ["subnet-1"], "securityGroups": ["sg-1"],
                                                          "assignPublicIp": "ENABLED"}},
@@ -4457,7 +4444,7 @@ def test_build_ends_the_run_with_the_error_ending_when_definition_lacks_worker_t
     与 job 级说明都是同一句原因；这一写不生成报告，之后清扫。各入口相同。参数存储里另放一个默认指针与它的对应关系记录，按默认指针解析
     就会读到它们。
 
-    出口整份比对，按值连同类型（`_typed`）：返回值；日志恰是两行，拒绝那一行接「提交记录没有记下 worker 镜像」那一句、没有诊断，清扫那一行停掉一个 task；标准错误
+    出口整份比对，按值连同类型（`typed`）：返回值；日志恰是两行，拒绝那一行接「提交记录没有记下 worker 镜像」那一句、没有诊断，清扫那一行停掉一个 task；标准错误
     与日志记录为空。handler 发出的调用整份比对：读 STATE、读头、取一次 jobs 对象、重读 STATE、一次条件写、清扫，没有对参数存储的读，
     没有起 task、建定时触发与写报告的调用。读回的 STATE 整份比对（种子 run 没有记下 worker 镜像，STATE 里也就没有它的 revision 列表）。"""
     import boto3
@@ -4470,12 +4457,12 @@ def test_build_ends_the_run_with_the_error_ending_when_definition_lacks_worker_t
     [key] = _jobs_object_keys_of("run-1")
     fake_ecs.add("arn:task/1")
 
-    assert _typed(lambda_exit(_GATE_ENTRIES[entry])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
+    assert typed(lambda_exit(_GATE_ENTRIES[entry])) == typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
         _reject_line(reason), "sweep: run run-1：停掉仍在执行的 1 个 task"], [], []))
     state, jobs, seen = _ended_as_error_after_the_seed(reason, job_a)
-    assert _typed([(c.service, c.operation, c.params) for c in _advancer_calls]) == _typed(
+    assert typed([(c.service, c.operation, c.params) for c in _advancer_calls]) == typed(
         _error_ending_calls(reason, key, jobs=jobs, seen=seen))
-    assert _typed(_state_item(cloud_env)) == _typed({k: v for k, v in state.items() if k != "worker_task_def_arns"})
+    assert typed(_state_item(cloud_env)) == typed({k: v for k, v in state.items() if k != "worker_task_def_arns"})
     listed = boto3.client("s3", region_name="us-east-1").list_objects_v2(Bucket=_BUCKET, Prefix="reports/run-1/")
     assert listed.get("Contents", []) == []  # 不存明细、不生成报告
 
@@ -5991,14 +5978,14 @@ def test_the_overdue_timer_of_a_run_whose_state_is_unreadable_sweeps_by_the_dead
     monkeypatch.setattr(compose, "now", clock.now)
     monkeypatch.setattr(reconciler, "time", types.SimpleNamespace(sleep=clock.sleep))
 
-    assert _typed(lambda_exit(_GATE_ENTRIES["overdue-timer"])) == _typed(LambdaExit(
+    assert typed(lambda_exit(_GATE_ENTRIES["overdue-timer"])) == typed(LambdaExit(
         {"ok": True, "runs": ["run-1"]}, [_OVERDUE_GATE_UNREADABLE_LINE[unreadable], *_OVERDUE_BY_THE_HEAD_LINES[head]], [], []))
 
     gate_reads = [_state_read(), _head_read()] if unreadable == "rest" else [_state_read()]
     swept = [_SWEEP_LIST, _sweep_stop("arn:task/1")] if head == "readable" else []
-    assert _typed(_calls(_advancer_calls)) == _typed([*gate_reads, _head_read(), *swept])
+    assert typed(_calls(_advancer_calls)) == typed([*gate_reads, _head_read(), *swept])
     assert clock.slept == []
-    assert _typed(cloud_env["runs"].get_item(Key={"run_id": "run-1", "item_type": "STATE"}, ConsistentRead=True)["Item"]) == _typed(
+    assert typed(cloud_env["runs"].get_item(Key={"run_id": "run-1", "item_type": "STATE"}, ConsistentRead=True)["Item"]) == typed(
         corrupted)
 
 
@@ -6021,15 +6008,15 @@ def test_the_overdue_timer_of_an_unreadable_run_waits_for_the_time_in_its_head_b
     monkeypatch.setattr(compose, "now", clock.now)
     monkeypatch.setattr(reconciler, "time", types.SimpleNamespace(sleep=clock.sleep))
 
-    assert _typed(lambda_exit(_GATE_ENTRIES["overdue-timer"])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
+    assert typed(lambda_exit(_GATE_ENTRIES["overdue-timer"])) == typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
         _OVERDUE_GATE_UNREADABLE_LINE["common"],
         "overdue-wait: run=run-1 定时触发早于允许运行的时间再过 5 分钟的时刻 10.0 秒，等到那时再处理",
         "overdue-wait: run=run-1 读到的时刻恰好是允许运行的时间再过 5 分钟的时刻、还没有过，再等 1 秒",
         *_OVERDUE_BY_THE_HEAD_LINES["readable"]], [], []))
 
-    assert _typed(_calls(_advancer_calls)) == _typed([_state_read(), _head_read(), _SWEEP_LIST, _sweep_stop("arn:task/1")])
-    assert _typed((clock.slept, during)) == _typed(([10.0, 1.0], [[], []]))
-    assert _typed(cloud_env["runs"].get_item(Key={"run_id": "run-1", "item_type": "STATE"}, ConsistentRead=True)["Item"]) == _typed(
+    assert typed(_calls(_advancer_calls)) == typed([_state_read(), _head_read(), _SWEEP_LIST, _sweep_stop("arn:task/1")])
+    assert typed((clock.slept, during)) == typed(([10.0, 1.0], [[], []]))
+    assert typed(cloud_env["runs"].get_item(Key={"run_id": "run-1", "item_type": "STATE"}, ConsistentRead=True)["Item"]) == typed(
         corrupted)
 
 

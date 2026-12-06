@@ -10,7 +10,6 @@
 """
 from __future__ import annotations
 
-import dataclasses
 import json
 import signal
 import time
@@ -27,7 +26,7 @@ from gherkai_core.serialize import instant_to_iso
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose, data_versions, names, settle
 
-from _exits import aws_requests, AwsRequest, cli_exit, Exit, parse_output, Table
+from _exits import aws_requests, AwsRequest, cli_exit, Exit, parse_output, Table, typed
 from _exits import json_doc
 from test_main import _DETAIL_TAMPERS, NON_STANDARD_DETAIL, _failed_detail
 from test_settle_runs import _NON_STANDARD_DETAIL_SAID, OTHER_FORMAT_REASONS
@@ -197,20 +196,20 @@ def test_cloud_settle_runs_settles_past_the_overdue_time_and_skips_the_rest(clou
     settles = _spy_settles(monkeypatch)
 
     got = _main("settle-runs", *CLOUD, "--json")
-    assert got == Exit(0, _json_stdout({
+    assert (got.code, json_doc(got.out), got.err) == (0, {
         "backend": "cloud", "prefix": PREFIX, "region": "us-east-1", "ddb_table": TABLE,
         "report_dir": f"s3://{BUCKET}/reports/", "dry_run": False, "runs": [
             {"run_id": R5, "outcome": "settled", "reason": "past_deadline", "report_written": True},
             {"run_id": R4, "outcome": "skipped", "reason": "within_deadline"},
             {"run_id": R3, "outcome": "skipped", "reason": "unreadable"},
-            {"run_id": R2, "outcome": "skipped", "reason": "undetermined"}]}), "")
+            {"run_id": R2, "outcome": "skipped", "reason": "undetermined"}]}, "")
     assert settles == [(R5, True), (R5, False), (R4, False), (R3, False), (R2, False)]
     assert cloud.lam.calls == [KICKER, RECONCILER]
     state = cloud.writer.load_run_state(R5)
     assert (state.status, state.jobs["a"].status, state.jobs["b"].status) == (Status.ABORTED, Status.ABORTED, Status.SKIPPED)
     assert state.message == RUN_ENDINGS["settle-past-deadline"].run_message
     assert f"reports/{R5}/index.html" in cloud.reports(R5)
-    assert _typed({rid: cloud.item(rid) for rid in skipped_before}) == _typed(skipped_before)
+    assert typed({rid: cloud.item(rid) for rid in skipped_before}) == typed(skipped_before)
 
 
 @pytest.mark.parametrize("case", list(_NON_STANDARD_DETAIL_SAID))
@@ -401,19 +400,6 @@ def _records(cloud, run_id: str) -> dict:
     return {kind: cloud.item(run_id, kind) for kind in ("META", "STATE")}
 
 
-def _typed(value):
-    """值连同每一个标量的类型：映射逐键展开，列表、元组与数据类（按字段）逐层展开并带上自己的类型，标量写成 (类型, 值)。按它比，true
-    与 1、Decimal(1) 与 True、Decimal(0) 与 False、2 与 2.0、枚举成员与同值的字符串都不相等；JSON 文档、runs 表的条目与读回的运行态
-    都按它比（runs 表读回的数都是 Decimal）。"""
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return type(value), {f.name: _typed(getattr(value, f.name)) for f in dataclasses.fields(value)}
-    if isinstance(value, dict):
-        return {key: _typed(v) for key, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return type(value), [_typed(v) for v in value]
-    return type(value), value
-
-
 @pytest.mark.parametrize("dry_run", [False, True], ids=["settle", "dry-run"])
 def test_cloud_settle_runs_given_a_run_written_in_another_format_skips_it(dry_run, cloud):
     """前缀 gherkai-、区域 us-east-1 的云端后端里，给出一个记录格式版本为 3、写出版本为 9.9.0、已过期限加 300 秒的未结束 run（按本格式
@@ -424,10 +410,10 @@ def test_cloud_settle_runs_given_a_run_written_in_another_format_skips_it(dry_ru
     _written_in_another_format(cloud, R5, 3)
     before = _records(cloud, R5)
     got = cli_exit(["settle-runs", R5, *CLOUD, "--json", *(["--dry-run"] if dry_run else [])])
-    assert (got.code, _typed(json_doc(got.out)), got.err, _typed(_records(cloud, R5)), cloud.reports(R5)) == (0, _typed({
+    assert (got.code, json_doc(got.out), got.err, typed(_records(cloud, R5)), cloud.reports(R5)) == (0, {
         "backend": "cloud", "prefix": "gherkai-", "region": "us-east-1", "ddb_table": "gherkai-runs",
         "report_dir": "s3://gherkai-artifacts/reports/", "dry_run": dry_run,
-        "runs": [{"run_id": R5, "outcome": "skipped", "reason": "other_version"}]}), "", _typed(before), [])
+        "runs": [{"run_id": R5, "outcome": "skipped", "reason": "other_version"}]}, "", typed(before), [])
 
 
 @pytest.mark.parametrize("dry_run", [False, True], ids=["settle", "dry-run"])
@@ -447,7 +433,7 @@ def test_cloud_settle_runs_table_states_both_numbers_for_a_run_written_in_anothe
     got = cli_exit(["settle-runs", *([R5] if given else []), *CLOUD, *(["--dry-run"] if dry_run else [])])
     assert (got.code, parse_output(got.out), got.err) == (
         0, [Table(["run_id", "处置", "原因"], [[R5, "跳过", OTHER_FORMAT_REASONS[header]]])], "")
-    assert (_typed(_records(cloud, R5)), cloud.reports(R5)) == (_typed(before), [])
+    assert (typed(_records(cloud, R5)), cloud.reports(R5)) == (typed(before), [])
 
 
 @pytest.mark.parametrize("form", ["json", "text"])
@@ -471,14 +457,14 @@ def test_cloud_settle_runs_settles_a_same_format_run_beside_one_written_in_anoth
         items = {a: {"run_id": a, "outcome": "would_settle", "reason": "past_deadline"} if dry_run else
                     {"run_id": a, "outcome": "settled", "reason": "past_deadline", "report_written": True},
                  b: {"run_id": b, "outcome": "skipped", "reason": "other_version"}}
-        assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({
+        assert (got.code, json_doc(got.out), got.err) == (0, {
             "backend": "cloud", "prefix": "gherkai-", "region": "us-east-1", "ddb_table": "gherkai-runs",
-            "report_dir": "s3://gherkai-artifacts/reports/", "dry_run": dry_run, "runs": [items[high], items[low]]}), "")
+            "report_dir": "s3://gherkai-artifacts/reports/", "dry_run": dry_run, "runs": [items[high], items[low]]}, "")
     else:
         rows = {a: [a, "会记为已结束（--dry-run，没有改动）" if dry_run else "已记为已结束", "已超过允许运行的时间"],
                 b: [b, "跳过", OTHER_FORMAT_REASONS["format-3"]]}
         assert (got.code, parse_output(got.out), got.err) == (0, [Table(["run_id", "处置", "原因"], [rows[high], rows[low]])], "")
-    assert (_typed(_records(cloud, b)), cloud.reports(b)) == (_typed(before), [])
+    assert (typed(_records(cloud, b)), cloud.reports(b)) == (typed(before), [])
 
 
 def _one_line(err: str) -> str:
@@ -804,7 +790,7 @@ def test_cloud_finished_run_whose_jobs_object_cannot_be_fetched_is_shown_and_ski
     assert rc == 1 and out.splitlines()[0] == f"run {R5}: {status}" and "读写" not in err
     got = cli_exit(["settle-runs", R5, *CLOUD, "--json"])
     runs = [{"run_id": R5, "outcome": "skipped", "reason": "already_finished"}]
-    assert got == Exit(0, _json_stdout(_cloud_settle_document(runs)), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _cloud_settle_document(runs), "")
     assert cloud.lam.calls == []
 
 
@@ -873,20 +859,20 @@ def test_cloud_status_wait_settles_a_run_that_records_another_worker_protocol_pa
              f"运行元信息: ddb://{TABLE}/{R5}#META、ddb://{TABLE}/{R5}#STATE\n"
              f"判定明细: s3://{BUCKET}/reports/{R5}/jobs/\n")
     if machine:
-        assert (got.code, _typed(json_doc(got.out)), got.err) == (1, _typed({
+        assert (got.code, json_doc(got.out), got.err) == (1, {
             "run_id": R5, "status": "aborted", "started_at": "t0", "ended_at": ended, "message": run_message, "claim_count": 1,
             "jobs": [{"scope_id": "a", "status": "aborted", "session_id": None, "claimed_at": ended, "message": a_message},
                      {"scope_id": "b", "status": "skipped", "session_id": None, "message": b_message}],
             "deadline_at": "2030-01-01T11:54:59+00:00",
             "artifacts": {"run_meta": f"ddb://{TABLE}/{R5}#META", "run_state": f"ddb://{TABLE}/{R5}#STATE",
                           "jobs_dir": f"s3://{BUCKET}/reports/{R5}/jobs/",
-                          "report_index": f"s3://{BUCKET}/reports/{R5}/index.html"}}), "")
+                          "report_index": f"s3://{BUCKET}/reports/{R5}/index.html"}}, "")
     else:
         assert (got.code, parse_output(got.out), got.err) == (
             1, [f"run {R5}: aborted", f"message={run_message}",
                 Table(["scope_id", "状态", "session"], [["a", "aborted", "-"], ["b", "skipped", "-"]]), f"ended_at={ended}"],
             f"本命令已把 run {R5} 记为已结束：已超过允许运行的时间。\n\n{where}")
-    assert _typed(cloud.writer.load_run_state(R5)) == _typed(RunState(
+    assert typed(cloud.writer.load_run_state(R5)) == typed(RunState(
         run_id=R5, status=Status.ABORTED, started_at="t0", ended_at=ended, message=run_message, claim_count=1,
         jobs={"a": JobState("a", Status.ABORTED, claimed_at=ended, message=a_message),
               "b": JobState("b", Status.SKIPPED, message=b_message)}))
@@ -1008,7 +994,7 @@ def test_cloud_settle_notice_commands_carry_the_profile_the_command_resolved(giv
         monkeypatch.setattr(compose, "_make_ddb_table", _table_failing_the_end_write(error, run_id=R4))
         rc, out, err = _main("settle-runs", *CLOUD, *options, "--json")
         # 标准输出是已处理完的那部分（R5 在期限之内、跳过），出错的 R4 不在其中
-        assert (rc, json.loads(out), err) == (2, {
+        assert (rc, json_doc(out), err) == (2, {
             "backend": "cloud", "prefix": PREFIX, "region": "us-east-1", "ddb_table": TABLE,
             "report_dir": f"s3://{BUCKET}/reports/", "dry_run": False,
             "runs": [{"run_id": R5, "outcome": "skipped", "reason": "within_deadline"}]}, (
@@ -1053,12 +1039,6 @@ def _cloud_settle_document(runs: list, *, dry_run: bool = False) -> dict:
             "report_dir": f"s3://{BUCKET}/reports/", "dry_run": dry_run, "runs": runs}
 
 
-def _json_stdout(doc: dict) -> str:
-    """--json 的整个标准输出：doc 按两格缩进写出、非 ASCII 字符原样，末尾一个换行。原文相等连同取值的类型一起比（读回之后再比时，
-    false 与 0、true 与 1 相等，照不出差别）。"""
-    return json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
-
-
 def _given_run_reads(jobs_key: str) -> list:
     """给出 R5 的一次处置发出的全部请求：读参数存储里的数据版本，读 R5 的提交记录（META 条目与 jobs 对象），再读一次 STATE；没有写。"""
     return [AwsRequest("ssm", "GetParameter", {"Name": "/gherkai-backend/data-versions"}),
@@ -1099,7 +1079,7 @@ def test_cloud_status_with_and_without_wait_and_explain_say_the_same_thing_about
     before = cloud.item(R5)
     for argv in (["status", R5], ["status", R5, "--wait"], ["explain", R5]):
         assert cli_exit([*argv, *CLOUD]) == Exit(2, "", _cannot_show("job 清单缺失或形态不对")), argv
-    assert (_typed(cloud.item(R5)), cloud.lam.calls) == (_typed(before), [])
+    assert (typed(cloud.item(R5)), cloud.lam.calls) == (typed(before), [])
 
 
 # STATE 条目里字符串属性类型不对的几种改法（数值读回是 Decimal，json.dumps 也过不去）
@@ -1144,11 +1124,11 @@ def test_cloud_wrongly_typed_state_field_is_unreadable_alike_for_status_and_expl
     requests = aws_requests(monkeypatch)
     got = cli_exit(["settle-runs", R5, *CLOUD, "--json"])
     sent = list(requests)
-    assert (got, sent) == (Exit(0, _json_stdout(_cloud_settle_document(given)), ""), _given_run_reads(jobs_key))
+    assert (got.code, json_doc(got.out), got.err, sent) == (0, _cloud_settle_document(given), "", _given_run_reads(jobs_key))
     listed = [] if finished else [{"run_id": R5, "outcome": "skipped", "reason": "unreadable"}]
     got = cli_exit(["settle-runs", *CLOUD, "--json"])
-    assert got == Exit(0, _json_stdout(_cloud_settle_document(listed)), "")
-    assert (_typed(cloud.item(R5)), cloud.lam.calls) == (_typed(before), [])
+    assert (got.code, json_doc(got.out), got.err) == (0, _cloud_settle_document(listed), "")
+    assert (typed(cloud.item(R5)), cloud.lam.calls) == (typed(before), [])
 
 
 # 对已结束的 run 的 STATE 条目的改动：run 级状态之外的部分坏了
@@ -1197,11 +1177,11 @@ def test_cloud_settle_runs_given_a_finished_run_whose_rest_cannot_be_parsed_skip
     sent = list(requests)
     if "--json" in flags:
         runs = [{"run_id": R5, "outcome": "skipped", "reason": "already_finished"}]
-        assert got == Exit(0, _json_stdout(_cloud_settle_document(runs, dry_run="--dry-run" in flags)), "")
+        assert (got.code, json_doc(got.out), got.err) == (0, _cloud_settle_document(runs, dry_run="--dry-run" in flags), "")
     else:
         assert (got.code, parse_output(got.out), got.err) == (0, [Table(["run_id", "处置", "原因"], [[R5, "跳过", "已结束"]])], "")
     assert sent == _given_run_reads(jobs_key)
-    assert (_typed(cloud.item(R5)), cloud.lam.calls) == (_typed(before), [])
+    assert (typed(cloud.item(R5)), cloud.lam.calls) == (typed(before), [])
 
 
 @pytest.mark.parametrize("damage", list(_ENDED_REST))
@@ -1212,8 +1192,8 @@ def test_cloud_settle_runs_without_a_run_id_leaves_out_a_finished_run_listed_in_
     _finished_with_a_damaged_rest(cloud, damage)
     before = cloud.item(R5)
     got = cli_exit(["settle-runs", *CLOUD, "--json"])
-    assert got == Exit(0, _json_stdout(_cloud_settle_document([])), "")
-    assert (_typed(cloud.item(R5)), cloud.lam.calls) == (_typed(before), [])
+    assert (got.code, json_doc(got.out), got.err) == (0, _cloud_settle_document([]), "")
+    assert (typed(cloud.item(R5)), cloud.lam.calls) == (typed(before), [])
 
 
 # 不给 run 标识时的 run 级状态为 "cancelled"（不是认得的取值）的 STATE：(状态分组, 是否出现在 runs 里)
@@ -1230,8 +1210,8 @@ def test_cloud_settle_runs_without_a_run_id_lists_a_cancelled_run_only_from_the_
     before = cloud.item(R5)
     got = cli_exit(["settle-runs", *CLOUD, "--json"])
     runs = [{"run_id": R5, "outcome": "skipped", "reason": "unreadable"}] if listed else []
-    assert got == Exit(0, _json_stdout(_cloud_settle_document(runs)), "")
-    assert (_typed(cloud.item(R5)), cloud.lam.calls) == (_typed(before), [])
+    assert (got.code, json_doc(got.out), got.err) == (0, _cloud_settle_document(runs), "")
+    assert (typed(cloud.item(R5)), cloud.lam.calls) == (typed(before), [])
 
 
 @pytest.mark.parametrize("finished", [True, False], ids=["finished", "unfinished"])
@@ -1254,12 +1234,12 @@ def test_cloud_settle_runs_whose_jobs_object_is_gone_decides_a_damaged_run_by_it
     sent = list(requests)
     if finished:
         runs = [{"run_id": R5, "outcome": "skipped", "reason": "already_finished"}]
-        assert got == Exit(0, _json_stdout(_cloud_settle_document(runs)), "")
+        assert (got.code, json_doc(got.out), got.err) == (0, _cloud_settle_document(runs), "")
     else:
         assert got == Exit(2, "", f"读写 run {R5} 的记录失败：取不到这个 run 的提交记录里的 job 列表（s3://{BUCKET}/{jobs_key}）。"
                                   f"没有改动任何记录；请检查凭证、权限与 region 后重新执行；权限无误时，可能是这个 run 的提交记录已不完整。\n")
     assert sent == _given_run_reads(jobs_key)
-    assert (_typed(cloud.item(R5)), cloud.lam.calls) == (_typed(before), [])
+    assert (typed(cloud.item(R5)), cloud.lam.calls) == (typed(before), [])
 
 
 @pytest.mark.parametrize("machine", [False, True], ids=["text", "json"])
@@ -1281,7 +1261,7 @@ def test_cloud_status_wait_on_a_finished_run_whose_rest_cannot_be_parsed_shows_i
     assert list(requests) == [*_given_run_reads(jobs_key), *_shown_reads()]
     assert cli_exit(["status", R5, *CLOUD, *json_flag]) == expected
     assert cli_exit(["explain", R5, *CLOUD]) == expected
-    assert (_typed(cloud.item(R5)), cloud.lam.calls) == (_typed(before), [])
+    assert (typed(cloud.item(R5)), cloud.lam.calls) == (typed(before), [])
 
 
 def _damaged_just_before_the_end_write(cloud, monkeypatch) -> list:
@@ -1316,9 +1296,9 @@ def test_cloud_settle_runs_finds_a_run_ended_with_a_damaged_rest_before_its_end_
     damaged = _damaged_just_before_the_end_write(cloud, monkeypatch)
     got = cli_exit(["settle-runs", R5, *CLOUD, "--json"])
     runs = [{"run_id": R5, "outcome": "skipped", "reason": "already_finished"}]
-    assert got == Exit(0, _json_stdout(_cloud_settle_document(runs)), "")
+    assert (got.code, json_doc(got.out), got.err) == (0, _cloud_settle_document(runs), "")
     [(item, compared)] = damaged
-    assert (_typed(cloud.item(R5)), compared, cloud.reports(R5)) == (_typed(item), [KICKER, RECONCILER], [])
+    assert (typed(cloud.item(R5)), compared, cloud.reports(R5)) == (typed(item), [KICKER, RECONCILER], [])
 
 
 @pytest.mark.parametrize("machine", [False, True], ids=["text", "json"])
@@ -1345,7 +1325,7 @@ def test_cloud_status_wait_finds_a_run_ended_with_a_damaged_rest_before_its_end_
         _state_read(),  # 结束写读到已结束，不写
         _state_read(),  # 结束写写不成之后的重读，按 run 级状态得已结束
         *_shown_reads()]
-    assert (_typed(cloud.item(R5)), compared, cloud.reports(R5), cloud.lam.calls) == (_typed(item), [KICKER, RECONCILER], [],
+    assert (typed(cloud.item(R5)), compared, cloud.reports(R5), cloud.lam.calls) == (typed(item), [KICKER, RECONCILER], [],
                                                                                        [KICKER, RECONCILER])
     assert cli_exit(["status", R5, *CLOUD, *json_flag]) == expected
 
@@ -1371,8 +1351,8 @@ def test_cloud_settle_runs_whose_end_write_found_no_state_and_then_an_unreadable
     monkeypatch.setattr(DynamoDBRunStore, "end_run", end_run)
     got = cli_exit(["settle-runs", R5, *CLOUD, "--json"])
     runs = [{"run_id": R5, "outcome": "skipped", "reason": "unreadable"}]
-    assert got == Exit(0, _json_stdout(_cloud_settle_document(runs)), "")
-    assert (_typed(cloud.item(R5)), cloud.reports(R5)) == (_typed(unreadable), [])
+    assert (got.code, json_doc(got.out), got.err) == (0, _cloud_settle_document(runs), "")
+    assert (typed(cloud.item(R5)), cloud.reports(R5)) == (typed(unreadable), [])
 
 
 # 结束写之前把未结束的 run 的 STATE 改成公共部分读不出的几种改法（run 级状态照旧未结束）：(更新表达式, 属性名占位, 取值)
@@ -1419,8 +1399,8 @@ def test_cloud_run_made_unreadable_just_before_its_end_write_is_said_alike_by_st
     else:
         got = cli_exit(["settle-runs", R5, *CLOUD, "--json"])
         runs = [{"run_id": R5, "outcome": "skipped", "reason": "unreadable"}]
-        assert got == Exit(0, _json_stdout(_cloud_settle_document(runs)), "")
-    assert len(damaged) == 1 and (_typed(cloud.item(R5)), cloud.reports(R5)) == (_typed(damaged[0]), [])
+        assert (got.code, json_doc(got.out), got.err) == (0, _cloud_settle_document(runs), "")
+    assert len(damaged) == 1 and (typed(cloud.item(R5)), cloud.reports(R5)) == (typed(damaged[0]), [])
 
 
 def test_cloud_commands_say_the_same_about_an_unfinished_run_whose_common_part_cannot_be_read(cloud, monkeypatch):
@@ -1440,8 +1420,8 @@ def test_cloud_commands_say_the_same_about_an_unfinished_run_whose_common_part_c
     got = cli_exit(["settle-runs", R5, *CLOUD, "--json"])
     sent = list(requests)
     runs = [{"run_id": R5, "outcome": "skipped", "reason": "unreadable"}]
-    assert (got, sent) == (Exit(0, _json_stdout(_cloud_settle_document(runs)), ""), _given_run_reads(jobs_key))
-    assert (_typed(cloud.item(R5)), cloud.lam.calls) == (_typed(before), [])
+    assert (got.code, json_doc(got.out), got.err, sent) == (0, _cloud_settle_document(runs), "", _given_run_reads(jobs_key))
+    assert (typed(cloud.item(R5)), cloud.lam.calls) == (typed(before), [])
 
 
 @pytest.mark.parametrize("command", _DISPLAY_COMMANDS, ids=_DISPLAY_IDS)
@@ -1457,7 +1437,7 @@ def test_cloud_display_commands_say_the_common_part_sentence_for_an_unfinished_j
     monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("运行态读不出的 run 不等待"))
     argv = [command[0], R5, *command[1:], *CLOUD]
     assert cli_exit(argv) == Exit(2, "", _cannot_show("某个 job 的状态缺失或不是认得的状态值"))
-    assert (_typed(cloud.item(R5)), cloud.lam.calls) == (_typed(before), [])
+    assert (typed(cloud.item(R5)), cloud.lam.calls) == (typed(before), [])
 
 
 def test_cloud_status_wait_jobs_object_that_cannot_be_fetched_is_a_record_failure(cloud, monkeypatch):
@@ -1578,7 +1558,7 @@ def test_cloud_explain_of_a_definition_whose_worker_protocol_version_is_malforme
     else:
         assert (got.code, parse_output(got.out), got.err) == (
             0, [f"run {R5}: running", Table(["scope_id", "状态", "session"], [["a", "running", "-"], ["b", "pending", "-"]])], "")
-    assert _typed(records()) == _typed(before)
+    assert typed(records()) == typed(before)
 
 
 @pytest.mark.parametrize("read", ["peek_definition_header", "read_head", "load_run_state"])
@@ -1704,13 +1684,13 @@ def test_cloud_explain_of_a_detail_that_is_there_but_cannot_be_parsed_says_so_th
         assert _main("explain", R5, *flags, *CLOUD) == Exit(2, "", told), flags
     # 没受影响的 b 照常可读：以退出码 0 结束、标准错误为空，标准输出是只含 b 的整份结果，取自 b 的那一份明细
     got = cli_exit(["explain", R5, "b", *CLOUD, "--json"])
-    assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({"run_id": R5, "status": "failed", "scopes": [
+    assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": R5, "status": "failed", "scopes": [
         {"scope_id": "b", "engine": "midscene", "status": "failed", "error_type": None, "message": None, "session_id": None,
          "report_refs": [], "aborted_hint": None, "has_step_records": True, "recovered_steps": 0, "scenarios": [
              {"scenario_id": "b:1", "name": "sc", "status": "failed", "unfinished": False, "steps": [
                  {"index": 0, "keyword": "Given", "text": "x", "status": "failed", "votes": None, "error_type": None, "message": None,
                   "shortcircuited": False, "duration_ms": None, "report_refs": [], "record_missing": False,
-                  "record_source": "verdict", "evidence": None, "evidence_missing": "no_ref"}]}]}]}), "")
+                  "record_source": "verdict", "evidence": None, "evidence_missing": "no_ref"}]}]}]}, "")
 
 
 @pytest.mark.parametrize("deleted", ["the-whole-run", "only-the-jobs-object"])
@@ -1906,5 +1886,5 @@ def test_cloud_status_reads_the_same_run_under_another_profile_name_for_the_same
     requests = aws_requests(monkeypatch)
     for profile in ("team-a", "team-b"):
         got = cli_exit(["status", R5, *CLOUD, "--profile", profile, "--json"])
-        assert (got.code, json.loads(got.out), got.err, list(requests)) == (0, shown, "", sent), profile
+        assert (got.code, json_doc(got.out), got.err, list(requests)) == (0, shown, "", sent), profile
         requests.clear()

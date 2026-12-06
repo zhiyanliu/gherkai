@@ -22,7 +22,7 @@ import pytest
 
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
-from _exits import Table, Tree, parse_output
+from _exits import Table, Tree, json_doc, parse_output
 
 # 假 worker：argv = <模式> <引擎> <旗标>。能力自述合约定，唯一一条确定性 step 的模式用代理项区间匹配一个基本平面之外的字符（不带 u
 # 标志的 JS 正则的写法，四个代理项各不成对），描述里也有一个不成对的代理项；匹配查询对每条 step 都答命中这一条。match_not_json 模式的
@@ -84,11 +84,11 @@ def _listed_step() -> dict:
 
 def test_list_deterministic_json_writes_lone_surrogates_as_json_escapes(cli):
     """`list-deterministic --json`：以 0 结束、标准错误为空；不成对的代理项在标准输出的字节里是 `\\udc00` 这样的转义，整份输出按 UTF-8
-    解码、交给 json.loads 读得回，值与自述里的相同。"""
+    解码之后恰是一个标准 JSON 值加一个换行（`json_doc`），读出的值连同类型与自述里的相同。"""
     rc, out, err = cli("list-deterministic", "--engine", "novaact", "--json")
     assert (rc, err) == (0, b"")
     assert b"\\ud800-\\udbff][\\udc00-\\udfff]" in out and b"\\u8bf4" not in out  # 写不出的转义，写得出的中文照原样
-    assert json.loads(out.decode("utf-8")) == {"engine": "novaact", "deterministic_steps": [_listed_step()]}
+    assert json_doc(out.decode("utf-8")) == {"engine": "novaact", "deterministic_steps": [_listed_step()]}
 
 
 # list-deterministic 的人读输出（UTF-8 输出流上逐字如此）：代理项在排版之前写成转义，列宽按转义之后的字符算，带转义的那一行与边框对齐
@@ -153,7 +153,7 @@ def test_list_engines_json_reads_back_with_both_engines_available(cli):
     """`list-engines --json`：能力自述里有不成对的代理项的引擎照常判为可用，以 0 结束、标准错误为空，输出读得回。"""
     rc, out, err = cli("list-engines", "--json")
     assert (rc, err) == (0, b"")
-    assert json.loads(out.decode("utf-8")) == [
+    assert json_doc(out.decode("utf-8")) == [
         {"engine": engine, "available": True, "cmd": [sys.executable, cli.script, "ok", engine], "cwd": None,
          "source": f"env GHERKAI_WORKER_{engine.upper()}_CMD", "hint": None, "reason": None}
         for engine in ("midscene", "novaact")]
@@ -161,15 +161,15 @@ def test_list_engines_json_reads_back_with_both_engines_available(cli):
 
 def test_ascii_output_writes_chinese_as_escapes_without_a_traceback(cli):
     """输出流的编码是 ASCII（非 UTF-8 终端）：中文与不成对的代理项都写成 `\\uXXXX` 转义，不以编码错误的回溯结束。人读的表与 plan 的树
-    逐字是这样写出的：框线与引导线是 ASCII 字符，表里的转义在排版之前写出、与框线对齐；`--json` 的输出全是 ASCII，交给 json.loads
-    读得回、值与自述里的相同。"""
+    逐字是这样写出的：框线与引导线是 ASCII 字符，表里的转义在排版之前写出、与框线对齐；`--json` 的输出全是 ASCII，恰是一个标准
+    JSON 值加一个换行（`json_doc`），读出的值连同类型与自述里的相同。"""
     rc, out, err = cli("list-deterministic", "--engine", "novaact", encoding="ascii")
     assert (rc, out.decode("ascii"), err) == (0, _TABLE_IN_ASCII, b"")
     rc, out, err = cli("plan", "n.feature", encoding="ascii")
     assert (rc, out.decode("ascii"), err) == (0, _PLAN_IN_ASCII, b"")
     rc, out, err = cli("list-deterministic", "--engine", "novaact", "--json", encoding="ascii")
     assert (rc, err) == (0, b"")
-    assert json.loads(out.decode("ascii")) == {"engine": "novaact", "deterministic_steps": [_listed_step()]}
+    assert json_doc(out.decode("ascii")) == {"engine": "novaact", "deterministic_steps": [_listed_step()]}
 
 
 @pytest.mark.parametrize("argv", [("--help",), ("plan", "--help")])
@@ -238,7 +238,7 @@ def test_list_deterministic_json_is_utf8_text_on_every_output_encoding(cli, enco
     相等，各按 UTF-8 严格解码、读回的是同一份文档。"""
     rc, out, err = cli("list-deterministic", "--engine", "novaact", "--json", encoding=encoding, novaact_mode="emoji")
     assert (rc, out, err) == (0, written, b"")
-    assert json.loads(out.decode("utf-8")) == _EMOJI_LISTING
+    assert json_doc(out.decode("utf-8")) == _EMOJI_LISTING
 
 
 # plan 的人读输出（emoji 模式）在三种输出编码上的整份字节：人读输出沿用终端的编码，只转义写不出的字符。latin-1 写得出的 · 与 é 是
@@ -420,15 +420,6 @@ _CAFE_PLAN = {
               "assertion_votes": 1, "timeout_s": 300.0, "target": {"device": "desktop", "ui_kind": "web"}, "device_request": None}]}
 
 
-def _typed(value):
-    """解码出的 JSON 值连同每一个标量的类型：对象逐键、数组逐项展开，标量写成 (类型, 值)。按它比，0 与 0.0、0 与 False 都不相等。"""
-    if isinstance(value, dict):
-        return {key: _typed(v) for key, v in value.items()}
-    if isinstance(value, list):
-        return [_typed(v) for v in value]
-    return type(value), value
-
-
 @pytest.mark.parametrize("encoding, out_written, err_written", [
     ("latin-1", _CAFE_PLAN_IN_ASCII, _CAFE_DEGRADED_IN_LATIN1), ("ascii", _CAFE_PLAN_IN_ASCII, _CAFE_DEGRADED_IN_ASCII),
     ("utf-8", _CAFE_PLAN_IN_UTF8, _CAFE_DEGRADED_IN_UTF8)], ids=["latin-1", "ascii", "utf-8"])
@@ -440,7 +431,7 @@ def test_plan_json_is_utf8_text_while_its_stderr_keeps_the_terminal_encoding(cli
     (tmp_path / "e.feature").write_text("@engine:novaact\nFeature: f\n  Scenario: café\n    When 输入表情 x\n", encoding="utf-8")
     rc, out, err = cli("plan", "e.feature", "--json", encoding=encoding, novaact_mode="match_not_json")
     assert (rc, out, err) == (0, out_written, err_written)
-    assert _typed(json.loads(out.decode("utf-8"))) == _typed(_CAFE_PLAN)
+    assert json_doc(out.decode("utf-8")) == _CAFE_PLAN
 
 
 # ---- submit 启动的两种后台进程：回报之后写进日志的文字同一种写法 ----
