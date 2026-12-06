@@ -170,25 +170,13 @@ def _context_pairs(argv: list[str]) -> dict[str, str]:
     return dict(argv[i + 1].split("=", 1) for i, a in enumerate(argv) if a == "-c")
 
 
-_CAPTURE: list = []   # 这条用例的 capsys（autouse 夹具 `_command_line` 放进来），`_run` 用它取两条输出流
-
-
-@pytest.fixture(autouse=True)
-def _command_line(capsys):
-    _CAPTURE.append(capsys)
-    yield
-    _CAPTURE.remove(capsys)
-
-
 def _run(*argv: str, release: str | None = VERSION) -> int:
     """从命令行入口执行 `gherkai <argv>`（`deploy_main`：本机发行版本是 `release`，部署 provider 的 entry point 名是 FRONT_NAME），返回
     退出码。各边界由本模块的夹具摆好（`cdk`、`df`、`_backend_reads`、`_stub_backend` 等），装置不另换。这次执行的两条输出流写回标准输出
-    与标准错误，用例照旧从 capsys 读；调用之前还没有读走的输出排在它们前面。"""
-    capsys = _CAPTURE[-1]
-    pending = capsys.readouterr()
-    got = deploy_main(capsys, argv, release=release, entry_point=FRONT_NAME)
-    sys.stdout.write(pending.out + got.out)
-    sys.stderr.write(pending.err + got.err)
+    与标准错误，用例照旧从 capsys 读，排在调用之前还没有读走的输出之后。"""
+    got = deploy_main(argv, release=release, entry_point=FRONT_NAME)
+    sys.stdout.write(got.out)
+    sys.stderr.write(got.err)
     return got.code
 
 
@@ -227,11 +215,11 @@ def test_vpc_absent_parses_but_every_synthesizing_verb_exits_2(cdk, df, monkeypa
     assert df.reads == [] and df.resolves == []
 
 
-def test_vpc_absent_hint_names_the_recorded_tier_for_an_existing_environment(cdk, monkeypatch, capsys):
+def test_vpc_absent_hint_names_the_recorded_tier_for_an_existing_environment(cdk, monkeypatch):
     """环境已存在且后端记着上次的取值 → 提示直接报出那个取值（用户最需要的那句），仍以退出码 2 结束、不起 cdk。从命令行的入口进入
     （`gherkai deploy` 经 CLI 的 main 加载本 provider），整份比对退出码与两个输出流。"""
     _stub_backend(monkeypatch, stack_exists=True, stored="default")
-    assert cli_exit(capsys, ["deploy", "--prefix", "vfy-", "--region", "us-east-1"]) == Exit(
+    assert cli_exit(["deploy", "--prefix", "vfy-", "--region", "us-east-1"]) == Exit(
         2, "", "缺 --vpc：部署要显式选网络——`--vpc default`（用账户的默认 VPC）/ `--vpc new`（新建一套）/ `--vpc vpc-<id>`（用现有的某个）。"
                "不给默认值是有意的：漏选会被当成「新建网络」、悄悄换掉在用的那套。这个环境上次部署用的是 `--vpc default`，沿用即可。"
                "（`--bootstrap` 不需要此项。）\n")
@@ -1257,7 +1245,7 @@ def _argv(rec: _Recorder) -> list[str]:
     return rec.calls[0]["argv"]
 
 
-def test_diff_hands_cdk_the_app_the_output_and_the_context_of_this_backend(monkeypatch, capsys):
+def test_diff_hands_cdk_the_app_the_output_and_the_context_of_this_backend(monkeypatch):
     """示范：从命令行入口执行 `gherkai deploy --diff --vpc default --region us-east-1 --prefix prod-`，前缀 prod- 的 stack 还不在、没有
     Device Farm 项目记录。cdk diff 拿到整份命令行：app 是当前解释器执行本包的 CDK app，输出目录在这次的工作目录里，context 逐项经 `-c`
     传（`--vpc default` 摊成 use_default_vpc，没有项目记录即「待建立」占位）；区域经环境变量交给它。出口整份比对：退出码是 cdk 的 0、
@@ -1266,7 +1254,7 @@ def test_diff_hands_cdk_the_app_the_output_and_the_context_of_this_backend(monke
     rig = DeployRig(release=VERSION, entry_point=FRONT_NAME, cdk=Cdk(0))
     with mock_aws():
         requests = aws_requests(monkeypatch)
-        got = rig.run(capsys, ["deploy", "--diff", "--vpc", "default", "--region", "us-east-1", "--prefix", "prod-"])
+        got = rig.run(["deploy", "--diff", "--vpc", "default", "--region", "us-east-1", "--prefix", "prod-"])
         seen = list(requests)
     assert got == Exit(0, "", (
         "提示：后端没有 Device Farm 项目记录（SSM 参数 /prod-backend/device-farm-project），用于计算变更集的模板按未启用设备支持生成、"
@@ -1335,7 +1323,7 @@ def test_deploy_runs_the_worker_image_steps_after_a_successful_cdk(cdk, monkeypa
     assert len(cdk.worker_steps) == 1
 
 
-def test_deploy_ends_with_the_cdk_exit_code_and_skips_the_worker_image_steps_when_cdk_fails(monkeypatch, capsys, tmp_path):
+def test_deploy_ends_with_the_cdk_exit_code_and_skips_the_worker_image_steps_when_cdk_fails(monkeypatch, tmp_path):
     """示范：从命令行入口执行 `gherkai deploy --vpc default --region eu-west-1 --prefix vfy- --profile ops`，stack 还不在（第一次部署），
     cdk 以 7 结束。cdk 之前读 stack 与项目记录、探活一次容器引擎（纯发行版本、第一次部署：可用，不输出）、建立 Device Farm 项目；cdk
     失败即不碰镜像（stack 没生效，推上去的 revision 会指着不存在的模板），退出码透传 cdk 自己的。提示里 bootstrap 的命令带这次部署的
@@ -1352,7 +1340,7 @@ def test_deploy_ends_with_the_cdk_exit_code_and_skips_the_worker_image_steps_whe
     rig = DeployRig(release=VERSION, entry_point=FRONT_NAME, container=engine, cdk=Cdk(7), device_farm=farm)
     with mock_aws():
         requests = aws_requests(monkeypatch)
-        got = rig.run(capsys, ["deploy", "--vpc", "default", "--region", "eu-west-1", "--prefix", "vfy-", "--profile", "ops"])
+        got = rig.run(["deploy", "--vpc", "default", "--region", "eu-west-1", "--prefix", "vfy-", "--profile", "ops"])
         seen = list(requests)
     assert got == Exit(7, "", (
         f"已在 Device Farm（us-west-2）建立项目 vfy-devices：{CREATED_ARN}\n"
@@ -1386,7 +1374,7 @@ def test_deploy_rejects_an_unimplemented_container_engine_before_touching_the_ac
     assert "podman" in capsys.readouterr().err
 
 
-def test_destroy_hands_cdk_destroy_the_same_context(monkeypatch, capsys):
+def test_destroy_hands_cdk_destroy_the_same_context(monkeypatch):
     """示范：从命令行入口执行 `gherkai destroy --vpc default --region us-east-1`（前缀取缺省的 gherkai-），后端没有 Device Farm 项目记录。
     destroy 不读 stack、不做 VPC 取值比对与数据版本检查，只读项目记录、不核对它，交给 cdk destroy 的 context 与 deploy 同一套（`--vpc
     default` 摊成 use_default_vpc，没有项目记录即「待建立」占位）；没有给 `--yes` 即不带 `--force`。出口整份比对：退出码是 cdk 的 0、两条流
@@ -1395,7 +1383,7 @@ def test_destroy_hands_cdk_destroy_the_same_context(monkeypatch, capsys):
     rig = DeployRig(release=VERSION, entry_point=FRONT_NAME, cdk=Cdk(0))
     with mock_aws():
         requests = aws_requests(monkeypatch)
-        got = rig.run(capsys, ["destroy", "--vpc", "default", "--region", "us-east-1"])
+        got = rig.run(["destroy", "--vpc", "default", "--region", "us-east-1"])
         seen = list(requests)
     assert got == Exit(0, "", "")
     assert rig.cdk.calls == [CdkCall(

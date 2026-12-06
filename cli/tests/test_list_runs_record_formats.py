@@ -137,7 +137,7 @@ _ROW_OTHER = ["20300101T000007Z-o00001", "failed", "2030-01-01 18:00:00", "2030-
 _ROW_NO_HEADER = ["20300101T000005Z-n00001", "running", "2030-01-01 18:00:00", "-", "2h00m", "-", "1", "未知（记录格式未知）"]
 
 
-def test_list_runs_json_gives_the_same_items_on_both_backends(both, capsys):
+def test_list_runs_json_gives_the_same_items_on_both_backends(both):
     """--json：顶层是所查的落点、本机的发行版本与记录格式版本；每项恒带两个版本键，无法读取的项同样带；标出记录格式的项只带由运行态的
     公共部分推出的键，运行态带后台执行标记、头里有合法期限时同样不带 detached 与 deadline_at。两个后端对同一组记录给出相同的 runs，
     退出码 0、标准错误为空。"""
@@ -164,8 +164,8 @@ def test_list_runs_json_gives_the_same_items_on_both_backends(both, capsys):
         {"run_id": "20300101T000003Z-b00002", "unreadable": True, "cli_version": "9.9.0", "run_record_format_version": 3},
         {"run_id": "20300101T000002Z-b00003", "unreadable": True, "cli_version": None, "run_record_format_version": None},
     ]
-    local_got = cli_exit(capsys, ["list-runs", *_local(both), "--json"])
-    cloud_got = cli_exit(capsys, ["list-runs", *CLOUD, "--json"])
+    local_got = cli_exit(["list-runs", *_local(both), "--json"])
+    cloud_got = cli_exit(["list-runs", *CLOUD, "--json"])
     assert (local_got.code, _typed(json_doc(local_got.out)), local_got.err) == (0, _typed({
         "backend": "local", "report_dir": str(both.resolve()), "cli_version": "1.5.0", "run_record_format_version": 2,
         "runs": runs}), "")
@@ -174,12 +174,12 @@ def test_list_runs_json_gives_the_same_items_on_both_backends(both, capsys):
         "run_record_format_version": 2, "runs": runs}), "")
 
 
-def test_list_runs_table_marks_record_formats_the_same_way_on_both_backends(both, capsys):
+def test_list_runs_table_marks_record_formats_the_same_way_on_both_backends(both):
     """人读形态：版本列只给写出版本（取不到为「未知」），与本机不同格式的行标「（记录格式 N）」、头读不到的标「（记录格式未知）」；
     标出记录格式的行不读期限；无法读取的行按记录格式写两种。表格上方两种说明各一句、讲别的格式的在前。两个后端对同一组记录给出逐字
     相同的输出，退出码 0、标准错误为空。"""
-    local_got = cli_exit(capsys, ["list-runs", *_local(both)])
-    cloud_got = cli_exit(capsys, ["list-runs", *CLOUD])
+    local_got = cli_exit(["list-runs", *_local(both)])
+    cloud_got = cli_exit(["list-runs", *CLOUD])
     assert cloud_got == local_got
     assert (local_got.code, parse_output(local_got.out), local_got.err) == (0, [_NOTE_OTHER, _NOTE_UNKNOWN, Table(_HINTED, [
         [*_ROW_SAME, ""],
@@ -213,17 +213,17 @@ def _records(*run_ids: str) -> list:
                  ["本机 gherkai 未知读写的 run 记录格式版本是 2；记录格式版本与之不同的 run，本机的 gherkai 不能查看细节或处置。",
                   Table(_HINTED, [[*_ROW_SAME, ""], [*_ROW_OTHER, "后端写下的说明"]])], id="other-format-release-unknown"),
 ])
-def test_list_runs_gives_each_note_above_the_table_only_when_its_rows_are_listed(local, monkeypatch, capsys, run_ids, release,
+def test_list_runs_gives_each_note_above_the_table_only_when_its_rows_are_listed(local, monkeypatch, run_ids, release,
                                                                                  expected):
     """表格上方的两种说明各自只在有对应的行时出现：只有别的格式的行时只有讲别的格式的一句，只有头读不到的行时只有另一句，只有本格式的
     行时没有说明。退出码 0、标准错误为空。发行版本定在包元数据这一层，取不到的一格即 gherkai 没有装成包。"""
     installed_as(monkeypatch, release)
     _seed_local(local, _records(*run_ids))
-    got = cli_exit(capsys, ["list-runs", *_local(local)])
+    got = cli_exit(["list-runs", *_local(local)])
     assert (got.code, parse_output(got.out), got.err) == (0, expected, "")
 
 
-def test_list_runs_marks_local_records_that_are_not_json_as_unknown_format(local, capsys):
+def test_list_runs_marks_local_records_that_are_not_json_as_unknown_format(local):
     """本机的提交记录内容不是 JSON：头读不到，运行态读得出的行按「（记录格式未知）」列出，不带头里的期限与后台执行标记，两个版本键为
     null；运行态内容也不是 JSON、没有提交记录的行列为无法读取。人读与 --json 都退出码 0、标准错误为空。"""
     broken_head, broken_state = "20300101T000012Z-j00001", "20300101T000011Z-c00001"
@@ -233,12 +233,12 @@ def test_list_runs_marks_local_records_that_are_not_json_as_unknown_format(local
     (local / broken_head / "run_meta.json").write_text("{broken", encoding="utf-8")
     (local / broken_state).mkdir()
     (local / broken_state / "run_state.json").write_text("{broken", encoding="utf-8")
-    got = cli_exit(capsys, ["list-runs", *_local(local)])
+    got = cli_exit(["list-runs", *_local(local)])
     assert (got.code, parse_output(got.out), got.err) == (0, [_NOTE_UNKNOWN, Table(_HEADER, [
         [broken_head, "running", "2030-01-01 18:00:00", "-", "2h00m", "-", "1", "未知（记录格式未知）"],
         [broken_state, "无法读取（记录格式未知）", "-", "-", "-", "-", "-", "未知（记录格式未知）"],
     ])], "")
-    got = cli_exit(capsys, ["list-runs", *_local(local), "--json"])
+    got = cli_exit(["list-runs", *_local(local), "--json"])
     assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({
         "backend": "local", "report_dir": str(local.resolve()), "cli_version": "1.5.0", "run_record_format_version": 2, "runs": [
             {"run_id": broken_head, "status": "running", "started_at": _STARTED, "job_counts": {"running": 1}, "cli_version": None,
@@ -247,7 +247,7 @@ def test_list_runs_marks_local_records_that_are_not_json_as_unknown_format(local
         ]}), "")
 
 
-def test_list_runs_json_on_the_cloud_names_the_prefix_region_and_table_it_listed(cloud, monkeypatch, request, capsys):
+def test_list_runs_json_on_the_cloud_names_the_prefix_region_and_table_it_listed(cloud, monkeypatch, request):
     """云端 --json 的顶层恰是所查的前缀、region、由前缀拼出的运行状态表名、本机的发行版本与记录格式版本，以及 runs。moto 上另建前缀
     vfy- 的 runs 表（带状态分组索引）与写着本方三个数据版本的参数，表里写一个与本机同格式的 run；cloud 夹具自带的前缀 gherkai- 的表
     留空，所以 runs 里的那一项只能读自 vfy-runs。退出码 0、标准错误为空。"""
@@ -267,7 +267,7 @@ def test_list_runs_json_on_the_cloud_names_the_prefix_region_and_table_it_listed
     boto3.client("ssm", region_name="us-east-1").put_parameter(
         Name=names.ssm_path("vfy-", names.DATA_VERSIONS_KEY), Value=json.dumps(data_versions.local_data_versions()), Type="String")
     _seed_cloud(table, _records("20300101T000009Z-t00001"))
-    got = cli_exit(capsys, ["list-runs", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
+    got = cli_exit(["list-runs", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
     assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({
         "backend": "cloud", "prefix": "vfy-", "region": "us-east-1", "ddb_table": "vfy-runs", "cli_version": "1.5.0",
         "run_record_format_version": 2, "runs": [

@@ -2677,7 +2677,7 @@ def _assert_swept_once(fake_ecs, *, stopped):
 
 
 @pytest.mark.parametrize("entry", sorted(_GATE_ENTRIES))
-def test_finished_run_is_only_swept_by_a_late_or_replayed_trigger(cloud_env, fake_ecs, capsys, entry, _advancer_calls):
+def test_finished_run_is_only_swept_by_a_late_or_replayed_trigger(cloud_env, fake_ecs, entry, _advancer_calls):
     """已收尾的 run 再被触发（迟到重投 / 手工重放同一批 Stream 记录 / TTL 之后的任何唤醒 / 到点时已结束）→ 各入口过闸读到已结束即
     清扫（ADR 0054 决策九第 2 条③「闸读到已结束」），不推演、不做 job 到点停止、不读提交记录的头：判定真值 jobs/*.json 与报告
     index.html **字节不变**，停掉的只有这个 run 仍在执行的 task。清扫不写 runs 表（同一条）：META 与 STATE 的每个属性都不变——已结束
@@ -2694,7 +2694,7 @@ def test_finished_run_is_only_swept_by_a_late_or_replayed_trigger(cloud_env, fak
     fake_ecs.add("arn:task/of-another-run", started_by="run-2")
     runs_before = _runs_items(cloud_env)
 
-    assert lambda_exit(capsys, _GATE_ENTRIES[entry]) == LambdaExit({"ok": True, "runs": ["run-1"]}, [
+    assert lambda_exit(_GATE_ENTRIES[entry]) == LambdaExit({"ok": True, "runs": ["run-1"]}, [
         "skip: run run-1 已结束，不再改写它的结果", "sweep: run run-1：停掉仍在执行的 1 个 task"], [], [])
 
     assert _calls(_advancer_calls) == [_state_read(), _SWEEP_LIST, _sweep_stop("arn:task/started-after-the-end")]
@@ -2705,7 +2705,7 @@ def test_finished_run_is_only_swept_by_a_late_or_replayed_trigger(cloud_env, fak
 
 
 @pytest.mark.parametrize("entry", sorted(_GATE_ENTRIES))
-def test_a_run_without_its_run_state_is_only_swept(cloud_env, fake_ecs, capsys, entry, _advancer_calls):
+def test_a_run_without_its_run_state_is_only_swept(cloud_env, fake_ecs, entry, _advancer_calls):
     """运行态不存在即清扫（ADR 0054 决策九第 2 条①）：run 标识带随机尾、不会复用，没有要保护的记录；不读提交记录、不写。STATE 被删去
     的 run 的 task 由之后带到它的调用停下，各入口都走到这一条。这一次调用的出口整份比对：返回值，日志恰为不存在与清扫两行；handler 发出的
     调用整份比对，只有一次读 STATE，再列出 run-1 运行中的 task、停掉它（没有读头，没有写）；runs 表的条目不变，桶里没有报告。"""
@@ -2716,7 +2716,7 @@ def test_a_run_without_its_run_state_is_only_swept(cloud_env, fake_ecs, capsys, 
     fake_ecs.add("arn:task/1")
     runs_before = _runs_items(cloud_env)
 
-    assert lambda_exit(capsys, _GATE_ENTRIES[entry]) == LambdaExit({"ok": True, "runs": ["run-1"]}, [
+    assert lambda_exit(_GATE_ENTRIES[entry]) == LambdaExit({"ok": True, "runs": ["run-1"]}, [
         "skip: run run-1 的运行状态记录不存在，不推进", "sweep: run run-1：停掉仍在执行的 1 个 task"], [], [])
 
     assert _calls(_advancer_calls) == [_state_read(), _SWEEP_LIST, _sweep_stop("arn:task/1")]
@@ -2751,7 +2751,7 @@ def _typed(value):
 
 
 @pytest.mark.parametrize("entry", sorted(set(_GATE_ENTRIES) - {"overdue-timer"}))
-def test_a_run_whose_common_part_is_unreadable_is_left_alone(cloud_env, fake_ecs, capsys, entry, _advancer_calls):
+def test_a_run_whose_common_part_is_unreadable_is_left_alone(cloud_env, fake_ecs, entry, _advancer_calls):
     """运行态的公共部分读不出（ADR 0054 决策九「落实时」第一步；这里 STATE 的 status 是 "unknown-status"）：只记一行日志，不写、不推进、
     不清扫，不读提交记录；不算这条记录的失败，调用照常返回（被拒方案「运行态读不出时各入口一律清扫」：分不清 run 是否已结束，清扫可能
     停掉仍在执行的 task）。这一次调用的出口整份比对：返回值、标准输出的每一行（恰一行，点名 run-1，接读端的原文）、标准错误与日志记录
@@ -2760,7 +2760,7 @@ def test_a_run_whose_common_part_is_unreadable_is_left_alone(cloud_env, fake_ecs
     corrupted = _corrupt_state(cloud_env, status="unknown-status")
     fake_ecs.add("arn:task/1")
 
-    assert _typed(lambda_exit(capsys, _GATE_ENTRIES[entry])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
+    assert _typed(lambda_exit(_GATE_ENTRIES[entry])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
         "skip: run run-1 的运行状态记录读不出，不推进、不改写：读取运行状态表 gherkai-runs 里 run run-1 的状态记录时发现run 级状态缺失"
         "或不是认得的状态值，记录读不出，这次没有改写它。"], [], []))
     assert _typed([(c.service, c.operation, c.params) for c in _advancer_calls]) == _typed([
@@ -2796,7 +2796,7 @@ def _calls(advancer_calls) -> list[tuple]:
 @pytest.mark.parametrize("entry", sorted(_GATE_ENTRIES))
 @pytest.mark.parametrize("broken", [{"jobs": "不是 Map"}, {"jobs": {"a": {"status": "queued"}}}, {"write_seq": "x"}],
                          ids=["jobs-not-a-map", "job-status-unknown", "write-seq-not-a-number"])
-def test_an_ended_run_whose_remainder_is_unreadable_is_only_swept(cloud_env, fake_ecs, capsys, entry, broken, _advancer_calls):
+def test_an_ended_run_whose_remainder_is_unreadable_is_only_swept(cloud_env, fake_ecs, entry, broken, _advancer_calls):
     """run 级状态已是终态、其余部分坏了：公共部分的解析先读 run 级状态，已结束即到此为止（ADR 0054 决策六末条、决策九「落实时」第一步），
     各入口与已结束的 run 同样只清扫，不读提交记录、不写。这一次调用的出口整份比对：返回值，日志恰为已结束与清扫两行；handler 发出的
     调用整份比对，只有一次读 STATE，再列出 run-1 运行中的 task、停掉结束之后才启动的那一个；STATE 条目不变。"""
@@ -2804,14 +2804,14 @@ def test_an_ended_run_whose_remainder_is_unreadable_is_only_swept(cloud_env, fak
     corrupted = _corrupt_state(cloud_env, **broken)
     fake_ecs.add("arn:task/started-after-the-end")
 
-    assert _typed(lambda_exit(capsys, _GATE_ENTRIES[entry])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
+    assert _typed(lambda_exit(_GATE_ENTRIES[entry])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
         "skip: run run-1 已结束，不再改写它的结果", "sweep: run run-1：停掉仍在执行的 1 个 task"], [], []))
     assert _typed(_calls(_advancer_calls)) == _typed([_state_read(), _SWEEP_LIST, _sweep_stop("arn:task/started-after-the-end")])
     assert _typed(cloud_env["runs"].get_item(Key={"run_id": "run-1", "item_type": "STATE"}, ConsistentRead=True)["Item"]) == _typed(
         corrupted)
 
 
-def test_an_unreadable_run_does_not_hold_up_the_rest_of_the_batch(cloud_env, fake_ecs, monkeypatch, capsys, _advancer_calls):
+def test_an_unreadable_run_does_not_hold_up_the_rest_of_the_batch(cloud_env, fake_ecs, monkeypatch, _advancer_calls):
     """同批别的 run 照常（同一条）：一个 run 的运行态读不出，同一批里另一个 run 照常推进，调用照常返回。这一次调用的出口整份比对：返回值
     带上两个 run，日志恰为 run-1 读不出（接读端的原文）与 run-2 推进各一行；handler 发出的调用整份比对：对 run-1 只有一次读 STATE，run-2
     的推进读 STATE 与头、取 jobs 对象、读 a 的事件、认领 a、建 a 的到点触发、写 a 的 job 输入、起 a 的 task，最后防御性超时扫描读一次
@@ -2830,7 +2830,7 @@ def test_an_unreadable_run_does_not_hold_up_the_rest_of_the_batch(cloud_env, fak
     _seed_run(cloud_env["runs"], run_id="run-2")
     corrupted = _corrupt_state(cloud_env, "run-1", jobs="不是 Map")
 
-    assert _typed(lambda_exit(capsys, reconciler.handler, {"Records": [_stream_record("run-1#a"), _stream_record("run-2#a")]},
+    assert _typed(lambda_exit(reconciler.handler, {"Records": [_stream_record("run-1#a"), _stream_record("run-2#a")]},
                               None)) == _typed(LambdaExit({"ok": True, "runs": ["run-1", "run-2"]}, [
         "skip: run run-1 的运行状态记录读不出，不推进、不改写：读取运行状态表 gherkai-runs 里 run run-1 的状态记录时发现job 清单缺失"
         "或形态不对，记录读不出，这次没有改写它。",
@@ -2894,7 +2894,7 @@ def test_an_unreadable_run_does_not_hold_up_the_rest_of_the_batch(cloud_env, fak
 
 
 @pytest.mark.parametrize("entry", sorted(set(_GATE_ENTRIES) - {"overdue-timer"}))
-def test_a_run_whose_remaining_attributes_are_unreadable_is_left_alone(cloud_env, fake_ecs, capsys, entry, _advancer_calls):
+def test_a_run_whose_remaining_attributes_are_unreadable_is_left_alone(cloud_env, fake_ecs, entry, _advancer_calls):
     """头里的记录格式版本是后端的，按后端的格式读运行态的其余部分读不出（同一段第二步末项）：与公共部分读不出同样只记日志，不取
     jobs 对象、不写、不推进、不清扫，调用照常返回。各入口相同；期限加 300 秒那一次在确认已过那个时刻之后清扫，与公共部分读不出同一
     条时间规则，另见按头里的期限清扫的那组用例。这一次调用的出口整份比对：返回值，日志恰为一行（点名 run-1，接读端的原文）；handler
@@ -2903,7 +2903,7 @@ def test_a_run_whose_remaining_attributes_are_unreadable_is_left_alone(cloud_env
     corrupted = _corrupt_state(cloud_env, claim_count="许多")  # 公共部分之外的属性，本格式按整数读
     fake_ecs.add("arn:task/1")
 
-    assert _typed(lambda_exit(capsys, _GATE_ENTRIES[entry])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
+    assert _typed(lambda_exit(_GATE_ENTRIES[entry])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
         "skip: run run-1 的运行状态记录读不出，不推进、不改写：读取运行状态表 gherkai-runs 里 run run-1 的状态记录时发现其中的内容按"
         "本版本的格式读不出，记录读不出，这次没有改写它。"], [], []))
     assert _typed(_calls(_advancer_calls)) == _typed([_state_read(), _head_read()])
@@ -2911,7 +2911,7 @@ def test_a_run_whose_remaining_attributes_are_unreadable_is_left_alone(cloud_env
         corrupted)
 
 
-def test_each_unreadable_run_of_a_batch_is_named_in_its_own_log_line(cloud_env, fake_ecs, capsys, _advancer_calls):
+def test_each_unreadable_run_of_a_batch_is_named_in_its_own_log_line(cloud_env, fake_ecs, _advancer_calls):
     """同一批里两个 run 的运行态都读不出（run-1 的状态值不认得，公共部分读不出；run-2 的认领计数不是整数，其余部分读不出）：调用照常
     返回，各记一行，每一行点名自己的 run、接读端对这个 run 的原文。这一次调用的出口整份比对；handler 发出的调用整份比对，只有两个 run
     各自的读 STATE 与 run-2 的读头；两条 STATE 条目都不变。"""
@@ -2919,7 +2919,7 @@ def test_each_unreadable_run_of_a_batch_is_named_in_its_own_log_line(cloud_env, 
     _seed_run(cloud_env["runs"], run_id="run-2")
     corrupted = [_corrupt_state(cloud_env, "run-1", status="unknown-status"), _corrupt_state(cloud_env, "run-2", claim_count="许多")]
 
-    assert _typed(lambda_exit(capsys, reconciler.handler, {"Records": [_stream_record("run-1#a"), _stream_record("run-2#a")]},
+    assert _typed(lambda_exit(reconciler.handler, {"Records": [_stream_record("run-1#a"), _stream_record("run-2#a")]},
                               None)) == _typed(LambdaExit({"ok": True, "runs": ["run-1", "run-2"]}, [
         "skip: run run-1 的运行状态记录读不出，不推进、不改写：读取运行状态表 gherkai-runs 里 run run-1 的状态记录时发现run 级状态缺失"
         "或不是认得的状态值，记录读不出，这次没有改写它。",
@@ -3028,7 +3028,7 @@ _JOB_TIMEOUT_RECHECK = {
 
 
 @pytest.mark.parametrize("change", list(_JOB_TIMEOUT_RECHECK))
-def test_the_job_timeout_recheck_judges_the_run_by_its_run_status(cloud_env, fake_ecs, monkeypatch, capsys, change,
+def test_the_job_timeout_recheck_judges_the_run_by_its_run_status(cloud_env, fake_ecs, monkeypatch, change,
                                                                    _advancer_calls):
     """job 到点停止（kicker 收到 {run_id, timeout_scope}）：a 已过截止时刻，events 表里已有 a 的退出记录；装配之后、复查读 STATE 之前记录
     被改动。已结束而其余部分坏了：复查到此为止、不读事件（退出记录的点查一次也没有），当场清扫，不推进；先点查退出记录时会以「退出记录
@@ -3040,7 +3040,7 @@ def test_the_job_timeout_recheck_judges_the_run_by_its_run_status(cloud_env, fak
     DdbEventLog(cloud_env["events_client"], _EVENTS_TABLE, "run-1", ["a"]).record_exit("a", 137)
     _before_the_nth_state_read(monkeypatch, 2, lambda: _change_the_running_run(cloud_env, change))
 
-    got = lambda_exit(capsys, reconciler.kicker_handler, {"run_id": "run-1", "timeout_scope": "a"}, None)
+    got = lambda_exit(reconciler.kicker_handler, {"run_id": "run-1", "timeout_scope": "a"}, None)
 
     assert _typed(got._replace(out=_frames_elided(got.out))) == _typed(_JOB_TIMEOUT_RECHECK[change])
     swept = [_SWEEP_LIST, _sweep_stop("arn:task/a")] if change == "ended-rest-damaged" else []
@@ -3048,7 +3048,7 @@ def test_the_job_timeout_recheck_judges_the_run_by_its_run_status(cloud_env, fak
 
 
 def test_the_job_timeout_recheck_after_the_wait_reports_a_run_ended_with_a_damaged_rest(cloud_env, fake_ecs, monkeypatch,
-                                                                                          capsys, _advancer_calls):
+                                                                                          _advancer_calls):
     """job 到点停止早于截止时刻 30 秒触发（墙钟固定在 10:04:30），等待期间 STATE 被改成 aborted、删去 jobs：醒来的那次复查读到已结束，
     当场清扫，不推进、不发超时停止。日志在已结束与清扫两行之前多一行等待的说明；等待之前的复查照常点查过一次 a 的退出记录。"""
     import types
@@ -3060,7 +3060,7 @@ def test_the_job_timeout_recheck_after_the_wait_reports_a_run_ended_with_a_damag
     monkeypatch.setattr(compose, "now", clock.now)
     monkeypatch.setattr(reconciler, "time", types.SimpleNamespace(sleep=clock.sleep))
 
-    assert _typed(lambda_exit(capsys, reconciler.kicker_handler, {"run_id": "run-1", "timeout_scope": "a"}, None)) == _typed(LambdaExit(
+    assert _typed(lambda_exit(reconciler.kicker_handler, {"run_id": "run-1", "timeout_scope": "a"}, None)) == _typed(LambdaExit(
         {"ok": True, "runs": ["run-1"]}, ["timeout-wait: run=run-1 scope=a 定时触发早于截止时刻 30.0 秒，等到那时再处理",
                                           "kicker: run run-1 已结束或运行状态记录已不在，只停它仍在执行的 task",
                                           "sweep: run run-1：停掉仍在执行的 1 个 task"], [], []))
@@ -3109,7 +3109,7 @@ _SCAN_FIRST_READ = {
 
 
 @pytest.mark.parametrize("change", list(_SCAN_FIRST_READ))
-def test_the_defensive_scan_judges_the_run_by_its_run_status_at_its_first_read(cloud_env, fake_ecs, monkeypatch, capsys, change,
+def test_the_defensive_scan_judges_the_run_by_its_run_status_at_its_first_read(cloud_env, fake_ecs, monkeypatch, change,
                                                                                _advancer_calls):
     """events 表流记录带来的推进：a 早已过截止时刻加余量；推进步骤返回之后、防御性超时扫描第一次读 STATE 之前记录被改动。已结束而其余
     部分坏了：扫描不处置任何 job，这次调用当场清扫。未结束而读不出：扫描抛解析的原异常，隔离在这次调用之内、只记一行（接原异常的说明），
@@ -3118,7 +3118,7 @@ def test_the_defensive_scan_judges_the_run_by_its_run_status_at_its_first_read(c
     _before_the_nth_state_read(monkeypatch, 3, lambda: _change_the_running_run(cloud_env, change))
 
     out, swept = _SCAN_FIRST_READ[change]
-    assert _typed(lambda_exit(capsys, reconciler.handler, {"Records": [_stream_record("run-1#a")]}, None)) == _typed(LambdaExit(
+    assert _typed(lambda_exit(reconciler.handler, {"Records": [_stream_record("run-1#a")]}, None)) == _typed(LambdaExit(
         {"ok": True, "runs": ["run-1"]}, out, [], []))
     assert _typed(_calls(_advancer_calls)) == _typed([*_ROUND_ON_RUNNING_A, _state_read(), *swept])
 
@@ -3309,7 +3309,7 @@ def _error_ending_calls(reason: str, jobs_key: str | None, *, jobs: dict | None 
 @pytest.mark.parametrize("case", list(_UNUSABLE_RECORDS))
 @pytest.mark.parametrize("entry", sorted(_GATE_ENTRIES))
 def test_an_unusable_submission_record_ends_the_run_with_the_error_ending_and_sweeps(cloud_env, fake_ecs, monkeypatch,
-                                                                                       capsys, _advancer_calls, case, entry):
+                                                                                       _advancer_calls, case, entry):
     """闸的第二步（ADR 0054 决策九「落实时」一段）：头不在、头里的记录格式版本不是整数或不是后端的、运行定义违约、运行定义记下的 worker
     协议版本不是后端的，都以结束写的 error 变体结束这个 run，之后清扫，不推进、不生成报告；各入口相同。
 
@@ -3326,7 +3326,7 @@ def test_an_unusable_submission_record_ends_the_run_with_the_error_ending_and_sw
     _change_head(cloud_env, case)
     fake_ecs.add("arn:task/1")
 
-    assert _typed(lambda_exit(capsys, _GATE_ENTRIES[entry])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
+    assert _typed(lambda_exit(_GATE_ENTRIES[entry])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
         _reject_line(reason, diagnosis), "sweep: run run-1：停掉仍在执行的 1 个 task"], [], []))
     assert _typed([(c.service, c.operation, c.params) for c in _advancer_calls]) == _typed(_error_ending_calls(
         reason, jobs_key if reads_jobs else None))
@@ -3429,7 +3429,7 @@ def _error_ended_state(**kept) -> dict:
 
 @pytest.mark.parametrize("entry", sorted(_GATE_ENTRIES))
 def test_a_run_written_in_another_format_is_ended_without_reading_the_rest_of_its_state(cloud_env, fake_ecs, monkeypatch,
-                                                                                         capsys, _advancer_calls, entry):
+                                                                                         _advancer_calls, entry):
     """头里的记录格式版本不是后端的：不按后端的格式读运行态的其余部分（同一段第二步）——这里其余部分按后端的格式读不出（认领计数是
     「许多」），run 照样以 error 变体结束、被清扫，各入口相同；error 变体只写公共部分，公共部分之外的属性原样留下。出口整份比对，按值连同
     类型（`_typed`）：返回值与日志的两行、handler 发出的调用（不取 jobs 对象，清扫列一次 task、停掉 arn:task/1）、读回的整份 STATE（认领
@@ -3441,7 +3441,7 @@ def test_a_run_written_in_another_format_is_ended_without_reading_the_rest_of_it
     _corrupt_state(cloud_env, claim_count="许多")
     fake_ecs.add("arn:task/1")
 
-    assert _typed(lambda_exit(capsys, _GATE_ENTRIES[entry])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
+    assert _typed(lambda_exit(_GATE_ENTRIES[entry])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
         _reject_line(reason), "sweep: run run-1：停掉仍在执行的 1 个 task"], [], []))
     assert _typed([(c.service, c.operation, c.params) for c in _advancer_calls]) == _typed(_error_ending_calls(reason, None))
     assert _typed(_state_item(cloud_env)) == _typed({
@@ -3452,7 +3452,7 @@ def test_a_run_written_in_another_format_is_ended_without_reading_the_rest_of_it
 
 @pytest.mark.parametrize("entry", sorted(_GATE_ENTRIES))
 def test_an_unfinished_run_without_status_group_or_write_seq_in_another_format_is_ended_through_the_gate(
-        cloud_env, fake_ecs, monkeypatch, capsys, entry, _advancer_calls):
+        cloud_env, fake_ecs, monkeypatch, entry, _advancer_calls):
     """未结束的 STATE 缺状态分组与写入序号、头里的记录格式版本不是后端的：闸的第一步读得出（状态分组缺席不算读不出，ADR 0030 决定六
     「runs 表只有一个 GSI」条），第二步以 error 变体结束这个 run：run 与 job 都为 error，状态分组按派生规则写成 error，写入序号从 0 起算
     得 1；之后清扫一次。各入口相同。这一次调用的出口、handler 发出的调用与读回的 STATE 条目都整份比对，条件写以写入序号不在为条件。"""
@@ -3465,7 +3465,7 @@ def test_an_unfinished_run_without_status_group_or_write_seq_in_another_format_i
     fake_ecs.add("arn:task/1")
     monkeypatch.setattr(compose, "now", lambda: _dt.datetime.fromisoformat(_ERROR_ENDED_AT))
 
-    assert _typed(lambda_exit(capsys, _GATE_ENTRIES[entry])) == _typed(LambdaExit(
+    assert _typed(lambda_exit(_GATE_ENTRIES[entry])) == _typed(LambdaExit(
         {"ok": True, "runs": ["run-1"]}, [f"reject: run run-1 不推进、标为 error——{_OTHER_FORMAT_REASON}",
                                           "sweep: run run-1：停掉仍在执行的 1 个 task"], [], []))
     assert _typed(_calls(_advancer_calls)) == _typed([
@@ -3476,7 +3476,7 @@ def test_an_unfinished_run_without_status_group_or_write_seq_in_another_format_i
 
 
 def test_a_run_that_records_another_worker_protocol_is_ended_and_its_running_task_stopped(cloud_env, fake_ecs, monkeypatch,
-                                                                                           capsys, _advancer_calls):
+                                                                                           _advancer_calls):
     """运行定义记下的 worker 协议版本不是后端的（ADR 0037 决策 7「后端遇到别的格式写出的 run」「保证的范围」）：有执行中的 job 时，
     run 与两个未结束的 job 都记 error、说明是协议版本那一句，执行中的 task 被停（StopTask 的说明不含超时哨兵），不推进、不生成报告；
     error 变体只写公共部分，STATE 里公共部分之外的属性（认领计数、job a 的认领时刻与认领标识、一个写方不认识的属性）原样留下。出口整份
@@ -3492,7 +3492,7 @@ def test_a_run_that_records_another_worker_protocol_is_ended_and_its_running_tas
     token = _corrupt_state(cloud_env, extra_note="留着")["jobs"]["a"]["claim_token"]  # 种子里认领时写下的标识
     fake_ecs.add("arn:task/1")
 
-    assert lambda_exit(capsys, _ENTRIES["events-stream"]) == LambdaExit({"ok": True, "runs": ["run-1"]}, [
+    assert lambda_exit(_ENTRIES["events-stream"]) == LambdaExit({"ok": True, "runs": ["run-1"]}, [
         _reject_line(reason), "sweep: run run-1：停掉仍在执行的 1 个 task"], [], [])
     jobs = {"a": {"status": "error", "claimed_at": "2026-09-01T00:00:00+00:00", "claim_token": token, "message": reason},
             "b": {"status": "error", "message": reason}}
@@ -3506,7 +3506,7 @@ def test_a_run_that_records_another_worker_protocol_is_ended_and_its_running_tas
     assert listed.get("Contents", []) == []
 
 
-def test_another_worker_protocol_is_told_before_missing_worker_images(cloud_env, fake_ecs, monkeypatch, capsys):
+def test_another_worker_protocol_is_told_before_missing_worker_images(cloud_env, fake_ecs, monkeypatch):
     """运行定义记下的 worker 协议版本不是后端的、又没有记下 worker 镜像：给协议版本那一句，不给没有记下 worker 镜像的那一句。这个 run
     按别的格式写出处理，后端不再按自己的协议解读它运行定义里的其余各项（`reconciler._gate_definition`）。出口整份比对，按值连同类型
     （`_typed`）：返回值与日志（拒绝那一行，清扫没有列出 task）、读回的整份 STATE（run 与 job a 的说明都是协议版本那一句）。"""
@@ -3515,7 +3515,7 @@ def test_another_worker_protocol_is_told_before_missing_worker_images(cloud_env,
     _seed_run(cloud_env["runs"], worker_task_defs=None)
     _change_head(cloud_env, "protocol-other")
 
-    assert _typed(lambda_exit(capsys, _ENTRIES["events-stream"])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
+    assert _typed(lambda_exit(_ENTRIES["events-stream"])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
         _reject_line(reason), "sweep: run run-1：没有列出仍在执行的 task"], [], []))
     assert _typed(_state_item(cloud_env)) == _typed({
         "run_id": "run-1", "item_type": "STATE", "detached": True, "status": "error", "status_group": "error",
@@ -3534,7 +3534,7 @@ _ADVANCED_LINES = {
 
 
 @pytest.mark.parametrize("entry", sorted(set(_ENTRIES) - {"ending-write"}))
-def test_a_writer_version_that_is_not_a_string_does_not_stop_the_gate(cloud_env, fake_ecs, monkeypatch, capsys,
+def test_a_writer_version_that_is_not_a_string_does_not_stop_the_gate(cloud_env, fake_ecs, monkeypatch,
                                                                        _advancer_calls, entry):
     """两个号都与后端相同，头顶层与运行定义里的写出版本却不是字符串（这里是 17）：写出版本只记不比（ADR 0037 决策 7「提交记录里另记的
     两项」），闸放行，run 照常推进到认领，不记 error。终态写那一个入口过闸之后不推进，不在此列。
@@ -3550,7 +3550,7 @@ def test_a_writer_version_that_is_not_a_string_does_not_stop_the_gate(cloud_env,
     head.update(cli_version=17, meta_json=json.dumps(meta, ensure_ascii=False))
     cloud_env["runs"].put_item(Item=head)
 
-    assert _typed(lambda_exit(capsys, _ENTRIES[entry])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]},
+    assert _typed(lambda_exit(_ENTRIES[entry])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]},
                                                                               _ADVANCED_LINES[entry], [], []))
     item = _state_item(cloud_env)
     token = item["jobs"]["a"].get("claim_token")
@@ -3571,7 +3571,7 @@ def test_a_writer_version_that_is_not_a_string_does_not_stop_the_gate(cloud_env,
         "count": 1, "startedBy": "run-1"})])
 
 
-def test_the_error_ending_that_finds_the_run_already_ended_still_sweeps(cloud_env, fake_ecs, monkeypatch, capsys,
+def test_the_error_ending_that_finds_the_run_already_ended_still_sweeps(cloud_env, fake_ecs, monkeypatch,
                                                                          _advancer_calls):
     """error 变体没写成、它重读到 run 已结束（别的写方先使 run 成为终态）时同样当场清扫（ADR 0054 决策九第 2 条③）；记录保持先结束它的
     那一方的结果。交错用钩子固定：闸读过运行态（未结束）之后、error 变体写之前，处置方以结束写结束了这个 run。
@@ -3596,7 +3596,7 @@ def test_the_error_ending_that_finds_the_run_already_ended_still_sweeps(cloud_en
 
     monkeypatch.setattr(DynamoDBRunStore, "read_head", read_head_then_another_writer_ends_the_run)
 
-    assert lambda_exit(capsys, _ENTRIES["events-stream"]) == LambdaExit({"ok": True, "runs": ["run-1"]}, [
+    assert lambda_exit(_ENTRIES["events-stream"]) == LambdaExit({"ok": True, "runs": ["run-1"]}, [
         "skip: run run-1 已结束或运行状态记录已不在，没有再把它标为 error", "sweep: run run-1：停掉仍在执行的 1 个 task"], [], [])
     assert [(c.service, c.operation, c.params) for c in _advancer_calls] == [_GET_STATE, _GET_STATE, *_SWEEP_CALLS]
     assert _state_item(cloud_env) == {
@@ -3605,7 +3605,7 @@ def test_the_error_ending_that_finds_the_run_already_ended_still_sweeps(cloud_en
         "jobs": {"a": {"status": "skipped", "message": "这个 run 已超过允许运行的时间，job 没有启动（已记为已结束）"}}}
 
 
-def test_the_error_ending_that_finds_the_run_state_unreadable_only_logs(cloud_env, fake_ecs, monkeypatch, capsys, _advancer_calls):
+def test_the_error_ending_that_finds_the_run_state_unreadable_only_logs(cloud_env, fake_ecs, monkeypatch, _advancer_calls):
     """error 变体重读到的运行态公共部分读不出（它不写）：与闸里的「读不出」同样只记一行日志、不清扫、不算失败。交错用钩子固定：闸读过
     运行态之后、error 变体写之前，记录被改成读不出（run 级状态为 unknown-status）。
 
@@ -3625,7 +3625,7 @@ def test_the_error_ending_that_finds_the_run_state_unreadable_only_logs(cloud_en
 
     monkeypatch.setattr(DynamoDBRunStore, "read_head", read_head_then_the_state_is_corrupted)
 
-    assert lambda_exit(capsys, _ENTRIES["events-stream"]) == LambdaExit({"ok": True, "runs": ["run-1"]}, [
+    assert lambda_exit(_ENTRIES["events-stream"]) == LambdaExit({"ok": True, "runs": ["run-1"]}, [
         "skip: run run-1 的运行状态记录读不出，不推进、不改写：读取运行状态表 gherkai-runs 里 run run-1 的状态记录时发现run 级状态缺失"
         "或不是认得的状态值，记录读不出，这次没有改写它。"], [], [])
     assert [(c.service, c.operation, c.params) for c in _advancer_calls] == [_GET_STATE, _GET_STATE]
@@ -3639,7 +3639,7 @@ def _without_frames(lines: list[str]) -> list[str]:
 
 
 @pytest.mark.parametrize("entry", sorted(_GATE_ENTRIES))
-def test_a_failed_error_ending_is_logged_and_fails_the_record(cloud_env, fake_ecs, monkeypatch, capsys, _advancer_calls, entry):
+def test_a_failed_error_ending_is_logged_and_fails_the_record(cloud_env, fake_ecs, monkeypatch, _advancer_calls, entry):
     """结束写本身的失败原样抛出（同一段第二步末项），记为这条记录的失败、让这次调用失败；抛出之前记一行，带上原因与读端诊断的原文，并说明
     标为 error 的写没有写成：这次写可能每次都写不成，日志里不能只剩回溯。没有写成就不清扫。各入口相同。输入：meta_json 不是合法的 JSON
     （定义违约），error 变体那一次条件写被限流（故障放在 AWS 调用这一层，经过 adapter 里真实的写法）。
@@ -3667,7 +3667,7 @@ def test_a_failed_error_ending_is_logged_and_fails_the_record(cloud_env, fake_ec
 
     monkeypatch.setattr(botocore.client.BaseClient, "_make_api_call", _make_api_call)
 
-    got = lambda_exit(capsys, _GATE_ENTRIES[entry])
+    got = lambda_exit(_GATE_ENTRIES[entry])
 
     who = "reconciler" if entry == "events-stream" else "kicker"
     json_error = _third_party_text(lambda: json.loads("{不是 JSON"))
@@ -4384,7 +4384,7 @@ def _ended_as_error_after_the_seed(reason: str, claimed: dict | None) -> tuple[d
 
 @pytest.mark.parametrize("claimed", [False, True], ids=["pending-job", "running-job"])
 @pytest.mark.parametrize("entry", sorted(_GATE_ENTRIES))
-def test_build_ends_the_run_with_the_error_ending_when_the_jobs_object_is_gone(cloud_env, fake_ecs, monkeypatch, capsys,
+def test_build_ends_the_run_with_the_error_ending_when_the_jobs_object_is_gone(cloud_env, fake_ecs, monkeypatch,
                                                                                _advancer_calls, entry, claimed):
     """提交记录的头还在、jobs 对象已被删去：推进 Lambda 取它得到「键不存在」，按运行定义不可用以结束写的 error 变体结束 run（ADR 0030
     决定六「jobs 对象取不到时」的后端一项）：未结束的 job 与 run 都记 error，说明是「提交记录不完整或形态不对」那一句；不推进、不生成
@@ -4403,7 +4403,7 @@ def test_build_ends_the_run_with_the_error_ending_when_the_jobs_object_is_gone(c
     fake_ecs.add("arn:task/1")
 
     diagnosis = f"读取 run run-1 的提交记录里的 job 列表（s3://{_BUCKET}/{key}）失败：对象不存在"
-    assert lambda_exit(capsys, _GATE_ENTRIES[entry]) == LambdaExit({"ok": True, "runs": ["run-1"]}, [
+    assert lambda_exit(_GATE_ENTRIES[entry]) == LambdaExit({"ok": True, "runs": ["run-1"]}, [
         _reject_line(_DEFINITION_REASON, diagnosis), "sweep: run run-1：停掉仍在执行的 1 个 task"], [], [])
     state, jobs, seen = _ended_as_error_after_the_seed(_DEFINITION_REASON, job_a)
     assert [(c.service, c.operation, c.params) for c in _advancer_calls] == _error_ending_calls(
@@ -4450,7 +4450,7 @@ def test_build_raises_other_jobs_object_errors_and_leaves_the_record(cloud_env, 
 
 @pytest.mark.parametrize("claimed", [False, True], ids=["pending-job", "running-job"])
 @pytest.mark.parametrize("entry", sorted(_GATE_ENTRIES))
-def test_build_ends_the_run_with_the_error_ending_when_definition_lacks_worker_task_defs(cloud_env, fake_ecs, monkeypatch, capsys,
+def test_build_ends_the_run_with_the_error_ending_when_definition_lacks_worker_task_defs(cloud_env, fake_ecs, monkeypatch,
                                                                                          _advancer_calls, entry, claimed):
     """云端 definition 缺 worker_task_defs 是定义违约（ADR 0037 决策 7 不留兼容分支）：不按默认指针解析、不推进，以结束写的 error 变体
     结束 run（ADR 0031 决定三「结束写」小节「运行定义不可用、或 run 由别的格式写出时」条）：没有启动的与执行中的 job 都记 error，run 级
@@ -4470,7 +4470,7 @@ def test_build_ends_the_run_with_the_error_ending_when_definition_lacks_worker_t
     [key] = _jobs_object_keys_of("run-1")
     fake_ecs.add("arn:task/1")
 
-    assert _typed(lambda_exit(capsys, _GATE_ENTRIES[entry])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
+    assert _typed(lambda_exit(_GATE_ENTRIES[entry])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
         _reject_line(reason), "sweep: run run-1：停掉仍在执行的 1 个 task"], [], []))
     state, jobs, seen = _ended_as_error_after_the_seed(reason, job_a)
     assert _typed([(c.service, c.operation, c.params) for c in _advancer_calls]) == _typed(
@@ -4671,11 +4671,11 @@ _OBSERVED_AT = "2026-11-08T10:05:01.473000+00:00"
                  {"exit_code": 3, "timed_out": False, "reason": None, "exited_at": None},
                  "exit=3 timed_out=False exited_at=None", {"exit_code": 3}, id="no-exit-time"),
 ])
-def test_the_exit_observer_writes_the_whole_exit_record(cloud_env, capsys, detail, returned, printed, stored):
+def test_the_exit_observer_writes_the_whole_exit_record(cloud_env, detail, returned, printed, stored):
     """退出观察者写下的退出记录读回整份（ADR 0037 决策 7「机械护栏（暂不做）」的前提；退出记录归 run 记录格式版本管）：handler 的整份
     出口（返回值、打印的一行、日志）与退出键上的条目的全部属性，都与逐项写出的字面量相等。超时停止的 task 带退出码、超时标志与执行
     停止时刻；没有退出码的 task 记平台哨兵 255 与归因串，不带超时标志；事件里没有停止时刻的 task 不带退出时刻。"""
-    assert (lambda_exit(capsys, exit_observer.handler, {"detail": detail}, None), _exit_item(cloud_env)) == (
+    assert (lambda_exit(exit_observer.handler, {"detail": detail}, None), _exit_item(cloud_env)) == (
         LambdaExit({"ok": True, "run_id": "run-1", "scope_id": "a", **returned},
                    [f"exit_observer: task_exited run=run-1 scope=a {printed}"], [], []),
         {"pk": "run-1#a", "seq": 10 ** 18, "item_type": "exit", **stored})
@@ -5120,7 +5120,7 @@ _DEADLINE_REREAD = {
 
 
 @pytest.mark.parametrize("change", list(_DEADLINE_REREAD))
-def test_the_deadline_timer_rereads_the_run_state_after_its_wait(cloud_env, fake_ecs, monkeypatch, capsys, change,
+def test_the_deadline_timer_rereads_the_run_state_after_its_wait(cloud_env, fake_ecs, monkeypatch, change,
                                                                 _advancer_calls):
     """期限那一次等过期限之后重读运行态（ADR 0054 决策九第 1 条「期限那一次」、「落实时」一段第一步），经 kicker_handler 收到
     {run_id, run_timer: deadline} 进入，组合根墙钟与等待由 `_Clock` 固定在 10:01:50。交错用钩子固定：过闸之后、等待期间运行态被改坏或
@@ -5154,7 +5154,7 @@ def test_the_deadline_timer_rereads_the_run_state_after_its_wait(cloud_env, fake
     monkeypatch.setattr(reconciler, "time", types.SimpleNamespace(sleep=clock.sleep))
     expected, swept = _DEADLINE_REREAD[change]
 
-    assert lambda_exit(capsys, _GATE_ENTRIES["deadline-timer"]) == expected
+    assert lambda_exit(_GATE_ENTRIES["deadline-timer"]) == expected
 
     assert _calls(_advancer_calls) == [_state_read(), _head_read(), _JOBS_OBJECT_READ, _state_read(), *swept]
     assert clock.slept == [10.0, 1.0]
@@ -5624,7 +5624,7 @@ _SWEPT_A = "sweep: run run-1：停掉仍在执行的 1 个 task"
     ("2026-11-08T10:07:01+00:00", [], [_SETTLE_FOUND_IT_UNREADABLE, _SWEPT_A]),
 ], ids=["early-by-seconds", "early-by-minutes", "past"])
 def test_the_overdue_timer_confirms_the_time_before_sweeping_a_run_whose_state_became_unreadable(cloud_env, fake_ecs,
-                                                                                               monkeypatch, capsys, now,
+                                                                                               monkeypatch, now,
                                                                                                slept, out):
     """处置的结果不是写成、已结束、也不是还在期限加 300 秒之内时（这里是运行态读不出），处置不读时钟，是否已过期限加 300 秒由这一次另行
     确认，确认之后才清扫（ADR 0054 决策九第 1 条「期限加 300 秒那一次」、第 2 条②）。交错用钩子固定：过闸之后、处置之前运行态被改坏。
@@ -5644,7 +5644,7 @@ def test_the_overdue_timer_confirms_the_time_before_sweeping_a_run_whose_state_b
     monkeypatch.setattr(compose, "now", clock.now)
     monkeypatch.setattr(reconciler, "time", types.SimpleNamespace(sleep=clock.sleep))
 
-    assert lambda_exit(capsys, _GATE_ENTRIES["overdue-timer"]) == LambdaExit({"ok": True, "runs": ["run-1"]}, out, [], [])
+    assert lambda_exit(_GATE_ENTRIES["overdue-timer"]) == LambdaExit({"ok": True, "runs": ["run-1"]}, out, [], [])
 
     assert [r.reason for r in results] == [settle.Reason.UNREADABLE]
     assert clock.slept == slept and stopped_during_wait == [[] for _ in slept]
@@ -5961,7 +5961,7 @@ _OVERDUE_BY_THE_HEAD_LINES = {
     ("rest", "readable"), ("rest", "deadline-unreadable"),
 ])
 def test_the_overdue_timer_of_a_run_whose_state_is_unreadable_sweeps_by_the_deadline_in_its_head_only(
-        cloud_env, fake_ecs, monkeypatch, capsys, unreadable, head, _advancer_calls):
+        cloud_env, fake_ecs, monkeypatch, unreadable, head, _advancer_calls):
     """运行态读不出（ADR 0054 决策九「落实时」一段第一步、第二步末项与第 2 条②）：不处置、不改写，只读提交记录头里的记录格式版本与期限，
     不取 jobs 对象；记录格式版本是后端的、期限读得出且已过期限加 300 秒，即清扫（停掉列得出的 task）；头不在、记录格式版本不是后端的或
     期限读不出时只记日志。读不出的不论是公共部分还是其余部分，都按同一条时间规则。这是读不出的 run 唯一会被清扫的一处。
@@ -5991,7 +5991,7 @@ def test_the_overdue_timer_of_a_run_whose_state_is_unreadable_sweeps_by_the_dead
     monkeypatch.setattr(compose, "now", clock.now)
     monkeypatch.setattr(reconciler, "time", types.SimpleNamespace(sleep=clock.sleep))
 
-    assert _typed(lambda_exit(capsys, _GATE_ENTRIES["overdue-timer"])) == _typed(LambdaExit(
+    assert _typed(lambda_exit(_GATE_ENTRIES["overdue-timer"])) == _typed(LambdaExit(
         {"ok": True, "runs": ["run-1"]}, [_OVERDUE_GATE_UNREADABLE_LINE[unreadable], *_OVERDUE_BY_THE_HEAD_LINES[head]], [], []))
 
     gate_reads = [_state_read(), _head_read()] if unreadable == "rest" else [_state_read()]
@@ -6003,7 +6003,7 @@ def test_the_overdue_timer_of_a_run_whose_state_is_unreadable_sweeps_by_the_dead
 
 
 def test_the_overdue_timer_of_an_unreadable_run_waits_for_the_time_in_its_head_before_it_sweeps(cloud_env, fake_ecs,
-                                                                                                 monkeypatch, capsys,
+                                                                                                 monkeypatch,
                                                                                                  _advancer_calls):
     """运行态读不出时同样按「到点的处理」确认时刻：触发早于头里的期限加 300 秒 10 秒，在这次调用里等过它才清扫；等待期间不停 task。经
     kicker_handler 收到 {run_id, run_timer: overdue} 进入，组合根墙钟与等待由 `_Clock` 固定在 10:06:50。这一次调用的出口整份比对：返回值，
@@ -6021,7 +6021,7 @@ def test_the_overdue_timer_of_an_unreadable_run_waits_for_the_time_in_its_head_b
     monkeypatch.setattr(compose, "now", clock.now)
     monkeypatch.setattr(reconciler, "time", types.SimpleNamespace(sleep=clock.sleep))
 
-    assert _typed(lambda_exit(capsys, _GATE_ENTRIES["overdue-timer"])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
+    assert _typed(lambda_exit(_GATE_ENTRIES["overdue-timer"])) == _typed(LambdaExit({"ok": True, "runs": ["run-1"]}, [
         _OVERDUE_GATE_UNREADABLE_LINE["common"],
         "overdue-wait: run=run-1 定时触发早于允许运行的时间再过 5 分钟的时刻 10.0 秒，等到那时再处理",
         "overdue-wait: run=run-1 读到的时刻恰好是允许运行的时间再过 5 分钟的时刻、还没有过，再等 1 秒",

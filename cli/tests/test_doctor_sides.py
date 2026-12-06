@@ -134,7 +134,7 @@ _INPUTS = {
 
 @pytest.mark.parametrize("form", ["json", "human"])
 @pytest.mark.parametrize("given", list(_INPUTS))
-def test_doctor_checks_only_the_side_its_arguments_select(given, form, doctor_env, capsys, monkeypatch):
+def test_doctor_checks_only_the_side_its_arguments_select(given, form, doctor_env, monkeypatch):
     """查哪一边按命令行与项目配置文件合成之后的结果定：`--backend cloud`、只给 `--prefix`、配置文件把后端设为 cloud 时查云端，配置文件
     写 `backend = "local"` 而命令行给了 `--prefix` 时同样查云端（命令行优先）；其余查本机。命令行上同时给了 `--backend local` 与
     `--prefix` 时两者相抵，入口以退出码 2 结束、不出检查项、不发 AWS 请求。查本机不发 AWS 请求。"""
@@ -144,7 +144,7 @@ def test_doctor_checks_only_the_side_its_arguments_select(given, form, doctor_en
         (doctor_env / "gherkai.toml").write_text(config_text, encoding="utf-8")
         config_file = str((doctor_env / "gherkai.toml").resolve())
     requests = aws_requests(monkeypatch)
-    got = cli_exit(capsys, ["doctor", *argv, *(["--json"] if form == "json" else [])])
+    got = cli_exit(["doctor", *argv, *(["--json"] if form == "json" else [])])
     seen = list(requests)
     if side == "conflict":
         assert (got, seen) == (Exit(2, "", _CONFLICT), [])
@@ -159,12 +159,12 @@ def test_doctor_checks_only_the_side_its_arguments_select(given, form, doctor_en
         assert (got.code, parse_output(got.out), got.err, seen) == (0 if ok else 2, _human(rows, *tail), "", want_requests)
 
 
-def test_backend_local_with_prefix_is_rejected_whatever_the_config_file_says(doctor_env, capsys, monkeypatch):
+def test_backend_local_with_prefix_is_rejected_whatever_the_config_file_says(doctor_env, monkeypatch):
     """相抵只看命令行上显式给出的两个参数：配置文件把后端设为 cloud、并在 [cloud] 里给了前缀，命令行的 `--backend local --prefix`
     照样以退出码 2 结束、不出检查项。"""
     (doctor_env / "gherkai.toml").write_text('[common]\nbackend = "cloud"\n[cloud]\nprefix = "p-"\n', encoding="utf-8")
     requests = aws_requests(monkeypatch)
-    assert cli_exit(capsys, ["doctor", "--backend", "local", "--prefix", "vfy-", "--json"]) == Exit(2, "", _CONFLICT)
+    assert cli_exit(["doctor", "--backend", "local", "--prefix", "vfy-", "--json"]) == Exit(2, "", _CONFLICT)
     assert requests == []
 
 
@@ -211,7 +211,7 @@ _REGION_CASES = {
 
 @pytest.mark.parametrize("side", ["local", "cloud"])
 @pytest.mark.parametrize("case", list(_REGION_CASES))
-def test_aws_region_row_follows_the_same_rule_on_both_sides(case, side, doctor_env, capsys, monkeypatch):
+def test_aws_region_row_follows_the_same_rule_on_both_sides(case, side, doctor_env, monkeypatch):
     """`aws.region` 必修、两边同一条规则：通过时说明写解析出的 region 与它取自哪一层；region 解析不出、profile 名不存在（取自命令行、
     环境变量 AWS_PROFILE、项目配置文件，或 gherkai 没有解析出 profile 而 SDK 缺省所用的那个不存在：AWS_DEFAULT_PROFILE 指向不存在的名字，
     或 AWS_PROFILE、AWS_DEFAULT_PROFILE 设为空值）都是这一行失败。
@@ -237,20 +237,20 @@ def test_aws_region_row_follows_the_same_rule_on_both_sides(case, side, doctor_e
         rows, want_requests = _cloud_region_failed(region, config_file), []
     ok = passed and side == "local"
     requests = aws_requests(monkeypatch)
-    got = cli_exit(capsys, ["doctor", *argv, *(["--backend", "cloud"] if side == "cloud" else []), "--json"])
+    got = cli_exit(["doctor", *argv, *(["--backend", "cloud"] if side == "cloud" else []), "--json"])
     assert (got.code, json.loads(got.out), got.err, list(requests)) == (0 if ok else 2, _doc(rows, ok), "", want_requests)
 
 
-def test_aws_region_row_reports_an_unreadable_aws_config_with_the_original_error(doctor_env, capsys, monkeypatch):
+def test_aws_region_row_reports_an_unreadable_aws_config_with_the_original_error(doctor_env, monkeypatch):
     """本机的 AWS 配置文件读不懂：`aws.region` 一行失败，说明带原错误与怎么办；两边相同，查本机不发请求。"""
     broken = doctor_env / "aws-config"
     broken.write_text("[profile broken\nregion = x\n", encoding="utf-8")
     region = ("✗", "aws.region", True,
               f"读本机的 AWS 配置出错：Unable to parse config file: {broken}。请修正这份配置之后重新运行 doctor")
     requests = aws_requests(monkeypatch)
-    got = cli_exit(capsys, ["doctor", "--json"])
+    got = cli_exit(["doctor", "--json"])
     assert (got.code, json.loads(got.out), got.err) == (2, _doc(_local(region=region), False), "")
-    got = cli_exit(capsys, ["doctor", "--backend", "cloud", "--json"])
+    got = cli_exit(["doctor", "--backend", "cloud", "--json"])
     assert (got.code, json.loads(got.out), got.err) == (2, _doc(_cloud_region_failed(region), False), "")
     assert requests == []
 
@@ -261,7 +261,7 @@ _CREDENTIAL_PROCESS = ("import pathlib, sys\npathlib.Path(sys.argv[1]).write_tex
 
 
 @pytest.mark.parametrize("side", ["local", "cloud"])
-def test_aws_region_row_does_not_fetch_credentials(side, doctor_env, capsys, monkeypatch):
+def test_aws_region_row_does_not_fetch_credentials(side, doctor_env, monkeypatch):
     """`aws.region` 一行只读本机的 AWS 配置、不取凭证：所用的 profile 经 credential_process 取凭证时，查本机的 doctor 不执行那条命令、
     不发 AWS 请求。对照：查云端的 aws.identity 一行取凭证，执行了那条命令，它失败的原话进说明。"""
     script = doctor_env / "credential_process.py"
@@ -270,7 +270,7 @@ def test_aws_region_row_does_not_fetch_credentials(side, doctor_env, capsys, mon
     (doctor_env / "aws-config").write_text(f"{_AWS_CONFIG}[profile proc]\ncredential_process = {sys.executable} {script} {marker}\n",
                                            encoding="utf-8")
     requests = aws_requests(monkeypatch)
-    got = cli_exit(capsys, ["doctor", "--profile", "proc", *(["--backend", "cloud"] if side == "cloud" else []), "--json"])
+    got = cli_exit(["doctor", "--profile", "proc", *(["--backend", "cloud"] if side == "cloud" else []), "--json"])
     if side == "local":
         assert (got.code, json.loads(got.out), got.err, list(requests), marker.exists()) == (0, _doc(_local(), True), "", [], False)
         return
@@ -285,7 +285,7 @@ def test_aws_region_row_does_not_fetch_credentials(side, doctor_env, capsys, mon
 # ---- 查云端不解析 steps 目录；配置文件里类型不对的取值照旧在分派之前结束 ----
 
 @pytest.mark.parametrize("source", ["option", "environment", "config-file"])
-def test_cloud_doctor_does_not_resolve_a_steps_dir_that_does_not_exist(source, doctor_env, capsys, monkeypatch):
+def test_cloud_doctor_does_not_resolve_a_steps_dir_that_does_not_exist(source, doctor_env, monkeypatch):
     """查云端时给了不存在的 steps 目录（命令行、环境变量 GHERKAI_STEPS_DIR 与项目配置文件三种来源各一格，每格只给这一种）：不解析、
     不报错，输出与没给时相同。对照：同一格的输入在查本机时是必修的 steps.dir 一行失败、说明点名这个来源，定位到的引擎行与聚合项记未查。
     两次都比退出码、整个标准输出的原文（缩进两格、中文不转义的一份文档，布尔与字符串各按自己的写法比）与整个标准错误。"""
@@ -301,7 +301,7 @@ def test_cloud_doctor_does_not_resolve_a_steps_dir_that_does_not_exist(source, d
         (doctor_env / "gherkai.toml").write_text(f'[common]\nsteps-dir = "{missing}"\n', encoding="utf-8")
         config_file = _config_file_path(doctor_env)
         origin = f"配置文件 {config_file} 的 steps-dir"
-    got = cli_exit(capsys, ["doctor", "--backend", "cloud", *argv, "--json"])
+    got = cli_exit(["doctor", "--backend", "cloud", *argv, "--json"])
     assert got == Exit(2, json.dumps(_doc(_cloud_without_credentials(config_file), False), ensure_ascii=False, indent=2) + "\n", "")
 
     unchecked = "未查：steps 目录有误（见 steps.dir 一行），没有问能力自述"
@@ -312,26 +312,26 @@ def test_cloud_doctor_does_not_resolve_a_steps_dir_that_does_not_exist(source, d
              ("✗", "steps.dir", True, f"{origin}={str(missing)!r} 不是目录：其中的确定性 step 一条都加载不了。"
                                        "静默跳过等于把这些 step 悄悄换成 AI 判定（可能假绿），故拒绝运行"),
              _REGION_FROM_ENV]
-    got = cli_exit(capsys, ["doctor", *argv, "--json"])
+    got = cli_exit(["doctor", *argv, "--json"])
     assert got == Exit(2, json.dumps(_doc(local, False), ensure_ascii=False, indent=2) + "\n", "")
 
 
-def test_cloud_doctor_still_rejects_a_steps_dir_of_the_wrong_type_in_the_config_file(doctor_env, capsys, monkeypatch):
+def test_cloud_doctor_still_rejects_a_steps_dir_of_the_wrong_type_in_the_config_file(doctor_env, monkeypatch):
     """配置文件里类型不对的取值是配置文件不可用（ADR 0053）：查云端时照旧在分派之前以退出码 2 结束、不出检查项、不发请求；「不解析」
     只指不核目录在不在。"""
     (doctor_env / "gherkai.toml").write_text('[common]\nbackend = "cloud"\nsteps-dir = 7\n', encoding="utf-8")
     requests = aws_requests(monkeypatch)
-    assert cli_exit(capsys, ["doctor", "--json"]) == Exit(
+    assert cli_exit(["doctor", "--json"]) == Exit(
         2, "", f"配置文件 {_config_file_path(doctor_env)} 的 [common] steps-dir 取值 7 无效：应为文本（要求与命令行选项 --steps-dir 相同）\n")
     assert requests == []
 
 
 @pytest.mark.parametrize("side", [["--backend", "cloud"], []], ids=["cloud", "local"])
-def test_a_steps_dir_of_the_wrong_type_makes_the_config_file_unusable_on_both_sides(side, doctor_env, capsys, monkeypatch):
+def test_a_steps_dir_of_the_wrong_type_makes_the_config_file_unusable_on_both_sides(side, doctor_env, monkeypatch):
     """配置文件里 steps-dir 写成数字：查云端（命令行给 `--backend cloud`）与查本机是同一句配置文件的错误、退出码 2、不出检查项、不发请求。"""
     (doctor_env / "gherkai.toml").write_text("[common]\nsteps-dir = 7\n", encoding="utf-8")
     requests = aws_requests(monkeypatch)
-    got = cli_exit(capsys, ["doctor", "--json", *side])
+    got = cli_exit(["doctor", "--json", *side])
     assert (got, list(requests)) == (Exit(
         2, "", f"配置文件 {_config_file_path(doctor_env)} 的 [common] steps-dir 取值 7 无效：应为文本（要求与命令行选项 --steps-dir 相同）\n"),
         [])
@@ -374,17 +374,17 @@ def _steps_fs_calls(mp) -> list[tuple[str, str]]:
 
 @pytest.mark.parametrize("form", list(_CLOUD_FORMS))
 @pytest.mark.parametrize("value", list(_STEPS_VALUES))
-def test_cloud_doctor_does_not_resolve_the_steps_dir_from_the_config_file(value, form, doctor_env, capsys, monkeypatch):
+def test_cloud_doctor_does_not_resolve_the_steps_dir_from_the_config_file(value, form, doctor_env, monkeypatch):
     """查云端的 doctor（`--backend cloud` 与只给 `--prefix` 两种形态）不解析配置文件里的 steps-dir：不存在的目录、带空字符的串、指向
     自身的符号链接三种取值，退出码、整个标准输出与整个标准错误都与同一位置的配置文件不写这一项时相同，也与这里写出的期望相同；执行
     期间对那个路径的文件系统调用一次也没有。对照见下一条：同样三种取值在查本机时各有自己的结果，对那个路径的调用也记得到。"""
     argv = ["doctor", "--json", *_CLOUD_FORMS[form]]
     _write_steps_config(doctor_env, None)
-    without = cli_exit(capsys, argv)
+    without = cli_exit(argv)
     config_file = _write_steps_config(doctor_env, value)
     with monkeypatch.context() as mp:
         calls = _steps_fs_calls(mp)
-        got = cli_exit(capsys, argv)
+        got = cli_exit(argv)
     expected = Exit(2, json.dumps(_doc(_cloud_without_credentials(str(config_file)), False), ensure_ascii=False, indent=2) + "\n", "")
     assert (got, without, calls) == (expected, expected, [])
 
@@ -394,7 +394,7 @@ _UNCHECKED = "未查：steps 目录有误（见 steps.dir 一行），没有问�
 
 
 @pytest.mark.parametrize("value", list(_STEPS_VALUES))
-def test_local_doctor_resolves_the_steps_dir_from_the_config_file(value, doctor_env, capsys, monkeypatch):
+def test_local_doctor_resolves_the_steps_dir_from_the_config_file(value, doctor_env, monkeypatch):
     """对照：查本机的 doctor 照旧解析配置文件里的 steps-dir。不存在的目录与指向自身的符号链接解析得出、不是目录，必修的 steps.dir 一行
     失败、引擎行与聚合项记未查；带空字符的串解析不了，配置文件不可用、在分派之前以退出码 2 结束、不出检查项。路径解析与判断目录对那个
     路径的文件系统调用按先后记下。"""
@@ -402,7 +402,7 @@ def test_local_doctor_resolves_the_steps_dir_from_the_config_file(value, doctor_
     target = str(config_file.parent / _STEPS_VALUES[value][1])
     with monkeypatch.context() as mp:
         calls = _steps_fs_calls(mp)
-        got = cli_exit(capsys, ["doctor", "--json"])
+        got = cli_exit(["doctor", "--json"])
     if value == "nul":
         assert (got, calls) == (Exit(2, "", f"配置文件 {config_file} 里的路径 'gk-steps-a\\x00b' 不是可用的路径，请改成一个有效的路径\n"),
                                 [("lstat", target)])
@@ -454,7 +454,7 @@ _PROFILE_NOT_FOUND_GHOST = ("✗", "aws.region", True, "本机的 AWS 配置文�
 ], ids=["profile-from-option", "profile-from-AWS_PROFILE", "no-profile", "no-region", "profile-not-found", "unreadable-aws-config",
         "hyphen-value", "quoted-value"])
 def test_engines_any_failure_ends_with_the_command_that_checks_the_cloud(argv, env, aws_config, cmd, region, form, doctor_env,
-                                                                          capsys, monkeypatch):
+                                                                          monkeypatch):
     """查本机、两个引擎都没有定位到：聚合项必修失败、退出码 2；说明末尾那一句给出查云端的命令，前缀写占位，这次解析出的 region 与
     profile 按照抄的云端命令的规则带上（解析出了就带，profile 取自命令行选项与取自环境变量 AWS_PROFILE 一样）：profile 不存在或本机的
     AWS 配置读不懂时，命令行、环境变量与项目配置文件给出的 region 照样带上；每个值经 shell 转义，以连字符开头的写成 `--选项=值`。本机
@@ -475,7 +475,7 @@ def test_engines_any_failure_ends_with_the_command_that_checks_the_cloud(argv, e
             ("✗", "engines.any", True, f"{_ENGINES_NONE}只用云端后端时，用 {cmd} 查云端"),
             ("✓", "steps.dir", False, "无 steps/ 目录：只有内建确定性 step"),
             region]
-    got = cli_exit(capsys, ["doctor", *argv, *(["--json"] if form == "json" else [])])
+    got = cli_exit(["doctor", *argv, *(["--json"] if form == "json" else [])])
     if form == "json":
         # 整个标准输出的原文：缩进两格、中文不转义的一份文档，布尔与字符串各按自己的写法比
         assert got == Exit(2, json.dumps(_doc(rows, False), ensure_ascii=False, indent=2) + "\n", "")
@@ -547,18 +547,18 @@ _PROVIDER_FAILS_TO_LOAD = ("部署 provider 'aws' 加载失败（entry point ghe
                            "No module named 'gherkai_missing_provider'——装了但不可用（版本不匹配？半装？），重装 `gherkai[deploy-aws]`。")
 
 
-def test_cloud_doctor_gives_only_the_way_out_doctor_can_take_when_the_provider_fails_to_load(doctor_env, capsys, monkeypatch):
+def test_cloud_doctor_gives_only_the_way_out_doctor_can_take_when_the_provider_fails_to_load(doctor_env, monkeypatch):
     """`doctor --json --backend cloud`、部署 provider 装了而加载失败：provider 一行的说明只给重装一条出路（doctor 不接受 --provider）。
     整份文档比：region 通过、凭证链为空，身份一行失败。"""
     _installed_provider_that_fails_to_load(monkeypatch)
     rows = [*_head(), _REGION_FROM_ENV, ("✗", "aws.identity", True, _NO_CREDENTIALS),
             ("·", "backend.reachability", False, "未查：AWS 身份检查未通过"),
             ("-", "provider.deploy-aws", False, _PROVIDER_FAILS_TO_LOAD)]
-    assert cli_exit(capsys, ["doctor", "--json", "--backend", "cloud"]) == Exit(
+    assert cli_exit(["doctor", "--json", "--backend", "cloud"]) == Exit(
         2, json.dumps(_doc(rows, False), ensure_ascii=False, indent=2) + "\n", "")
 
 
-def test_cloud_doctor_names_no_option_it_does_not_take_when_several_providers_are_installed(doctor_env, capsys, monkeypatch):
+def test_cloud_doctor_names_no_option_it_does_not_take_when_several_providers_are_installed(doctor_env, monkeypatch):
     """`doctor --json --backend cloud`、装着两个部署 provider（发现结果里是两个真实的 entry point，都没有被加载）：provider 一行记未查，
     说明只讲部署时怎样指名，不请人在 doctor 上用它不接受的 `--provider`（`gherkai deploy` 上的同一句见 test_deploy_cmd.py）。整份文档比。"""
     from importlib.metadata import EntryPoint
@@ -571,19 +571,19 @@ def test_cloud_doctor_names_no_option_it_does_not_take_when_several_providers_ar
     rows = [*_head(), _REGION_FROM_ENV, ("✗", "aws.identity", True, _NO_CREDENTIALS),
             ("·", "backend.reachability", False, "未查：AWS 身份检查未通过"),
             ("·", "provider.deploy-aws", False, "装了多个部署 provider（aws, gcp）；部署时用部署命令的 --provider <名> 指定其一。")]
-    assert cli_exit(capsys, ["doctor", "--json", "--backend", "cloud"]) == Exit(
+    assert cli_exit(["doctor", "--json", "--backend", "cloud"]) == Exit(
         2, json.dumps(_doc(rows, False), ensure_ascii=False, indent=2) + "\n", "")
 
 
 @pytest.mark.parametrize("form", ["json", "human"])
-def test_cloud_doctor_reports_a_provider_that_fails_to_load_as_optional(form, doctor_env, capsys, monkeypatch):
+def test_cloud_doctor_reports_a_provider_that_fails_to_load_as_optional(form, doctor_env, monkeypatch):
     """查云端、云端后端各行都通过：部署 provider 装了而加载失败是可选项失败，退出码仍为 0（云端提交用不到它）；人读尾行点出部署工具链
     有缺口。查云端时 engines 与 steps 两组不出现（novaact 的 worker 定位得到也一样）；本机有不可用的引擎时也没有「不可用的引擎」
     一句，见下面停止宽限比对那一条的人读各格。"""
     _cloud_backend_passes(monkeypatch)
     _installed_provider_that_fails_to_load(monkeypatch)
     rows = _cloud_passing(_NOVA_ONLY_GRACE, ("-", "provider.deploy-aws", False, _PROVIDER_FAILS_TO_LOAD))
-    got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", *(["--json"] if form == "json" else [])])
+    got = cli_exit(["doctor", "--prefix", "vfy-", *(["--json"] if form == "json" else [])])
     if form == "json":
         assert got == Exit(0, json.dumps(_doc(rows, True), ensure_ascii=False, indent=2) + "\n", "")
     else:
@@ -600,7 +600,7 @@ _POINTER_FORMS = {
 
 
 @pytest.mark.parametrize("value", list(_POINTER_FORMS))
-def test_cloud_doctor_says_who_writes_a_default_pointer_that_is_not_a_variant_name(value, doctor_env, capsys, monkeypatch):
+def test_cloud_doctor_says_who_writes_a_default_pointer_that_is_not_a_variant_name(value, doctor_env, monkeypatch):
     """`doctor --json --backend cloud`，云端后端各行摆成通过，只有默认指针读到带前导空格的 base 或保留名 latest：默认 variant 一行必修失败，
     说明点名参数、写明读到的值与应有的形态与由谁写入，再给提交时显式指定与请部署方重设两条出路；逐引擎行、聚合项与停止宽限不出现，
     设备支持一行照常。整份文档比。"""
@@ -615,7 +615,7 @@ def test_cloud_doctor_says_who_writes_a_default_pointer_that_is_not_a_variant_na
             *passing[-2:]]
     assert [r[1] for r in rows] == ["cli.version", "config.file", "aws.region", "aws.identity", "backend.data_versions", "backend.resources",
                                     "backend.worker.default", "backend.devices.project", "provider.node"], "前提：取出的是这几行"
-    assert cli_exit(capsys, ["doctor", "--json", "--backend", "cloud", "--prefix", "vfy-"]) == Exit(
+    assert cli_exit(["doctor", "--json", "--backend", "cloud", "--prefix", "vfy-"]) == Exit(
         2, json.dumps(_doc(rows, False), ensure_ascii=False, indent=2) + "\n", "")
 
 
@@ -641,7 +641,7 @@ _MISMATCH = "它的 worker 协议版本不同（引擎 midscene 的 worker（<�
                              "或 unset 它改用已安装的 worker）。只提交、不在本机执行时不需要本机 worker")),
     ("not-found", _NOVA_ONLY_GRACE),
 ], ids=["mismatch", "unavailable", "override-unparsable", "not-found"])
-def test_cloud_grace_comparison_skips_an_engine_whose_local_worker_cannot_answer(midscene, grace, form, doctor_env, capsys,
+def test_cloud_grace_comparison_skips_an_engine_whose_local_worker_cannot_answer(midscene, grace, form, doctor_env,
                                                                                   monkeypatch):
     """停止宽限比对问本机 worker 的最短收尾宽限：没有定位到、显式覆写的拉起命令解析不了、协议版本不同、其余的不可用，这个引擎都不比，
     说明写是哪一种原因（拉起命令解析不了时写定位链给的那一句处置指引，不说成没有定位到；协议版本不同时写两边的值、不加固定话）；比到了
@@ -675,14 +675,14 @@ def test_cloud_grace_comparison_skips_an_engine_whose_local_worker_cannot_answer
     monkeypatch.setattr(compose, "resolve_worker_cmd", locate)
     monkeypatch.setattr(compose, "query_capabilities", caps)
     rows = _cloud_passing(grace, _PROVIDER)
-    got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", *(["--json"] if form == "json" else [])])
+    got = cli_exit(["doctor", "--prefix", "vfy-", *(["--json"] if form == "json" else [])])
     if form == "json":
         assert (got.code, *_json_document(got.out), got.err) == (0, _doc(rows, True), "\n", "")
     else:
         assert (got.code, parse_output(got.out), got.err) == (0, _human(rows, "自检通过"), "")
 
 
-def test_cloud_grace_comparison_is_unchecked_when_no_resolved_engine_can_answer(doctor_env, capsys, monkeypatch):
+def test_cloud_grace_comparison_is_unchecked_when_no_resolved_engine_can_answer(doctor_env, monkeypatch):
     """解析到镜像的两个引擎本机都取不到最短收尾宽限：一项比对都没做，这一行记未查，说明逐个引擎写原因。"""
     _cloud_backend_passes(monkeypatch)
 
@@ -696,7 +696,7 @@ def test_cloud_grace_comparison_is_unchecked_when_no_resolved_engine_can_answer(
     grace = ("·", "backend.worker.grace", False,
              "未查：midscene: 没有比，本机取不到它的最短收尾宽限：本机没有定位到它的 worker；"
              f"novaact: 没有比，本机取不到它的最短收尾宽限：{reason}。只提交、不在本机执行时不需要本机 worker")
-    got = cli_exit(capsys, ["doctor", "--prefix", "vfy-", "--json"])
+    got = cli_exit(["doctor", "--prefix", "vfy-", "--json"])
     assert (got.code, json.loads(got.out), got.err) == (0, _doc(_cloud_passing(grace, _PROVIDER), True), "")
 
 
@@ -704,13 +704,13 @@ def test_cloud_grace_comparison_is_unchecked_when_no_resolved_engine_can_answer(
     ({}, ("✓", "aws.region", True, "us-east-1（取自环境变量 AWS_REGION）；没有核 profile：本机没有装 AWS 的依赖，读不了 profile 的配置")),
     ({"AWS_REGION": None}, ("✗", "aws.region", True, f"{_NO_REGION}；没有核 profile：本机没有装 AWS 的依赖，读不了 profile 的配置")),
 ], ids=["region-from-environment", "no-region"])
-def test_aws_region_row_without_the_aws_sdk_judges_by_the_resolved_region(env, region, doctor_env, capsys, monkeypatch):
+def test_aws_region_row_without_the_aws_sdk_judges_by_the_resolved_region(env, region, doctor_env, monkeypatch):
     """机器上没有 AWS 的依赖、读不了 profile 配置：这一行按前四层解析出的 region 判，说明写明没有核 profile；profile 配置里的 region
     读不到，前四层都没有给时这一行失败。"""
     for name in env:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setitem(sys.modules, "boto3", None)  # import boto3 即失败，同没有装
-    got = cli_exit(capsys, ["doctor", "--profile", "ghost", "--json"])
+    got = cli_exit(["doctor", "--profile", "ghost", "--json"])
     ok = region[0] == "✓"
     assert (got.code, json.loads(got.out), got.err) == (0 if ok else 2, _doc(_local(region=region), ok), "")
 
@@ -734,12 +734,12 @@ _DOCTOR_LISTING = ("    doctor              自检环境（只读），按参数
                    "后端资源与数据版本、部署工具链；必修项全过则退出码为 0，任一必修项失败则退出码为 2（可选能力缺失只标 -）")
 
 
-def test_doctor_help_says_it_checks_the_one_side_its_arguments_select(capsys, monkeypatch):
+def test_doctor_help_says_it_checks_the_one_side_its_arguments_select(monkeypatch):
     """`gherkai doctor --help` 整份输出：`--backend` 的说明写按参数只查一边、查本机也核 region、两个参数不能相抵。`gherkai --help` 的
     命令清单里 doctor 那一项写同样的意思；顶层帮助的其余各项属别的命令，这里只比 doctor 那一行整行，其余由各命令自己的用例守。终端宽度
     固定，让说明各占一行。"""
     monkeypatch.setenv("COLUMNS", "200")
-    assert cli_exit(capsys, ["doctor", "--help"]) == Exit(0, _DOCTOR_HELP, "")
-    got = cli_exit(capsys, ["--help"])
+    assert cli_exit(["doctor", "--help"]) == Exit(0, _DOCTOR_HELP, "")
+    got = cli_exit(["--help"])
     listing = [line for line in got.out.splitlines() if line.startswith("    doctor ")]
     assert (got.code, listing, got.err) == (0, [_DOCTOR_LISTING], "")

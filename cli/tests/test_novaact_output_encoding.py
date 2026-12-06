@@ -86,11 +86,11 @@ def real_novaact(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("name", list(_INPUTS))
-def test_list_engines_reports_novaact_available(name, capsys, real_novaact):
+def test_list_engines_reports_novaact_available(name, real_novaact):
     """list-engines --json 以 0 退出、标准错误为空，文档整份是两行：midscene 没有定位到（写处置指引），novaact 可用（拉起命令是显式
     覆写的那一条，没有原因）。"""
     steps_args = real_novaact(name)
-    got = cli_exit(capsys, ["list-engines", "--json", *steps_args])
+    got = cli_exit(["list-engines", "--json", *steps_args])
     assert (got.code, json.loads(got.out), got.err) == (0, [
         {"engine": "midscene", "available": False, "cmd": None, "cwd": None, "source": None, "hint": _MIDSCENE_NOT_FOUND, "reason": None},
         {"engine": "novaact", "available": True, "cmd": [sys.executable, "-m", "gherkai_worker_novaact"], "cwd": None,
@@ -99,21 +99,21 @@ def test_list_engines_reports_novaact_available(name, capsys, real_novaact):
 
 
 @pytest.mark.parametrize("name", list(_INPUTS))
-def test_list_deterministic_lists_the_steps_of_novaact(name, capsys, real_novaact):
+def test_list_deterministic_lists_the_steps_of_novaact(name, real_novaact):
     """list-deterministic --engine novaact --json 以 0 退出、标准错误为空：清单先是内建导航一条，有 steps 目录时再列那条带代理项的模式，
     读回的模式与注册的相同。"""
     steps_args = real_novaact(name)
     steps = [_BUILTIN_STEP, _SURROGATE_STEP] if steps_args else [_BUILTIN_STEP]
-    got = cli_exit(capsys, ["list-deterministic", "--engine", "novaact", "--json", *steps_args])
+    got = cli_exit(["list-deterministic", "--engine", "novaact", "--json", *steps_args])
     assert (got.code, json.loads(got.out), got.err) == (0, {"engine": "novaact", "deterministic_steps": steps}, "")
 
 
 @pytest.mark.parametrize("name", ["latin1", "c_locale"])
-def test_list_deterministic_table_lists_the_builtin_step_of_novaact(name, capsys, real_novaact):
+def test_list_deterministic_table_lists_the_builtin_step_of_novaact(name, real_novaact):
     """list-deterministic --engine novaact 的人读形态以 0 退出、标准错误为空：说明行接一张表，只有内建导航一行，说明与示例是中文与原样的
     地址，关键字是声明的两个，目标是桌面网页。"""
     real_novaact(name)
-    got = cli_exit(capsys, ["list-deterministic", "--engine", "novaact"])
+    got = cli_exit(["list-deterministic", "--engine", "novaact"])
     assert (got.code, parse_output(got.out), got.err) == (0, [
         "引擎 novaact 的确定性 step（1 条；由该引擎 worker 的注册表维护）：",
         Table(["示例", "说明", "模式", "关键字", "目标"], [[_BUILTIN_EXAMPLE, _BUILTIN_DESCRIPTION, _BUILTIN_PATTERN, "Given / When", "桌面网页"]]),
@@ -125,11 +125,11 @@ _SURROGATE_ROW = ["Given 打开首页", "打开首页", "^打开\\ud800首页\\u
 
 
 @pytest.mark.parametrize("name", ["surrogate_step", "both"])
-def test_list_deterministic_table_writes_the_surrogates_of_a_pattern_as_escapes_in_line_with_the_frame(name, capsys, real_novaact):
+def test_list_deterministic_table_writes_the_surrogates_of_a_pattern_as_escapes_in_line_with_the_frame(name, real_novaact):
     """list-deterministic --engine novaact --steps-dir <目录> 的人读形态，那条 step 的模式带不成对的代理项：以 0 退出、标准错误为空，说明行
     接一张两行的表，整张表解析得出（带转义的那一行与边框对齐），模式一格是转义之后的写法。"""
     steps_args = real_novaact(name)
-    got = cli_exit(capsys, ["list-deterministic", "--engine", "novaact", *steps_args])
+    got = cli_exit(["list-deterministic", "--engine", "novaact", *steps_args])
     assert (got.code, parse_output(got.out), got.err) == (0, [
         "引擎 novaact 的确定性 step（2 条；由该引擎 worker 的注册表维护）：",
         Table(["示例", "说明", "模式", "关键字", "目标"],
@@ -144,7 +144,7 @@ _LONG_DESCRIPTION_STEP_FILE = ('from gherkai_worker_novaact.deterministic import
                                '    pass\n')
 
 
-def test_a_folded_description_with_surrogates_stays_in_line_with_the_frame(capsys, real_novaact, tmp_path, monkeypatch):
+def test_a_folded_description_with_surrogates_stays_in_line_with_the_frame(real_novaact, tmp_path, monkeypatch):
     """终端 80 列，list-deterministic --engine novaact --steps-dir <目录> 的人读形态，那条 step 的说明长到要在格内折行、其中带两个不成对的
     代理项：以 0 退出、标准错误为空；说明一列折过行，折出的各行都与边框对齐，接回之后是转义之后的写法。"""
     from gherkai_runtime import textui
@@ -153,7 +153,7 @@ def test_a_folded_description_with_surrogates_stays_in_line_with_the_frame(capsy
     steps.mkdir()
     (steps / "long.py").write_text(_LONG_DESCRIPTION_STEP_FILE, encoding="utf-8")
     monkeypatch.setattr(textui, "output_width", lambda: 80)
-    got = cli_exit(capsys, ["list-deterministic", "--engine", "novaact", "--steps-dir", str(steps)])
+    got = cli_exit(["list-deterministic", "--engine", "novaact", "--steps-dir", str(steps)])
     title, _, table = got.out.partition("\n")
     assert (got.code, title, parse_table(table, folded=(1, 4)), got.err) == (
         0, "引擎 novaact 的确定性 step（2 条；由该引擎 worker 的注册表维护）：",

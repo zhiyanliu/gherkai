@@ -1,20 +1,29 @@
 """`_exits.py` 里各个辅助自身的用例：每个辅助取回的是整份出口，少取一个输出流、丢掉或筛掉一行、合并两格、弄错层级，这里的用例都会失败。
-表格与树用 `textui` 实际渲染出的文字来解析（各种宽度、折行列、全角字符、空表、多行标签）。"""
+表格与树用 `textui` 实际渲染出的文字来解析（各种宽度、折行列、全角字符、空表、多行标签）。
+
+`cli_exit` 与 `lambda_exit` 的用例让一段受控的代码在入口里执行（命令行一侧经 `_command` 换掉一条子命令的处理函数，Lambda 一侧就是给出的
+handler），一种输出途径一条用例；对照用例挑不需要替身的命令，同一个输入分别起真实的命令行子进程与经 `cli_exit` 执行，整份出口逐项相同。"""
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
+import shlex
+import subprocess
 import sys
+import threading
+import warnings
 
 import pytest
 
 import gherkai_cli.__main__ as cli_main
-from gherkai_runtime import textui
+from gherkai_runtime import compose, textui
 from gherkai_runtime.textui import TreeNode, render_table, render_tree
 
-from _exits import (AwsRequest, Exit, FileOpen, LambdaExit, Logged, Raised, Table, Tree, WorkerExit, aws_requests, cli_exit,
-                    installed_as, json_doc, json_lines, lambda_exit, novaact_worker_exit, opened_files, outcome, parse_output,
-                    parse_table, parse_tree, process_exit, worker_env)
+from _inline_children import inline_children  # noqa: F401 —— 夹具：本机 submit 启动的后台推进进程在线程里执行
+from _exits import (AwsRequest, Exit, FileOpen, LambdaExit, Logged, Raised, StreamLayer, Table, Tree, WorkerExit, aws_requests,
+                    cli_exit, installed_as, json_doc, json_lines, lambda_exit, logging_without_test_handlers, novaact_worker_exit,
+                    opened_files, outcome, parse_output, parse_table, parse_tree, process_exit, worker_env, written_so_far)
 
 
 # ── 导入 ──────────────────────────────────────────────────────────────────────
@@ -29,23 +38,102 @@ def test_importing_the_helpers_does_not_import_any_gherkai_package():
 
 # ── 命令行 ────────────────────────────────────────────────────────────────────
 
-def _fake_main(monkeypatch, body):
-    monkeypatch.setattr(cli_main, "main", body)
+_ENTRY = ["skill", "install"]
+# 本机 submit 的后台推进进程在回报之前退出时 submit 的那一句（报告目录取解析之后的绝对路径）
+_ADVANCER_EXITED = ("后台推进进程在给出提交结果之前退出了，提交没有完成；它退出之前如果有输出，原因在上面。它退出之前可能已经建立了这个 run："
+                    "可以用 gherkai settle-runs --backend local --report-dir {reports} 把执行它的进程已不在的 run 记为已结束，同时清理建立 run "
+                    "时中断留下的暂存目录。处理好原因之后请重新提交。\n")
 
 
-def test_cli_exit_takes_the_code_and_both_streams_of_this_call_only(monkeypatch, capsys):
-    """退出码、整个标准输出与整个标准错误各自取回；调用之前已捕获的输出不计入。"""
-    def main(argv):
+def _command(monkeypatch, body) -> None:
+    """布置输入：把 `gherkai skill install` 的处理函数换成 body（无参数，返回值即这条命令的返回值），让一段受控的代码在命令行的入口里
+    执行。真实的 main 照常设好两条流、解析参数，再分派给它；这条命令行为只在测试里存在。"""
+    monkeypatch.setattr(cli_main, "_cmd_skill_install", lambda args: body())
+
+
+def _failure(call, *args, **kwargs) -> str:
+    """调用一次，它须以 `pytest.fail` 结束；返回那一句说明。"""
+    with pytest.raises(pytest.fail.Exception) as failed:
+        call(*args, **kwargs)
+    return failed.value.msg
+
+
+def _routes_failure(helper: str, *items: str) -> str:
+    """三条途径上有输出时辅助给的说明（逐条列出）。"""
+    return (f"{helper} 执行期间，入口经警告、线程里没有处理的异常或无处可抛的异常写出了 {len(items)} 条输出；真实进程把它们写到标准错误上，"
+            "这里不计入标准错误，用例因此失败：\n" + "\n".join(f"- {item}" for item in items))
+
+
+def _interrupt_failure(helper: str, out: str, err: str) -> str:
+    return (f"{helper} 执行的入口没有在自己之内处理 Ctrl-C：KeyboardInterrupt 从入口抛出（真实进程这时打出回溯、以 SIGINT 结束）。"
+            f"至此的标准输出是 {out!r}，标准错误是 {err!r}")
+
+
+def _line_of(fn, offset: int = 1) -> int:
+    """函数体第 offset 行的行号（第 1 行紧接着 def 那一行）。"""
+    return fn.__code__.co_firstlineno + offset
+
+
+def _warn_runtime():
+    warnings.warn("相反的提示", RuntimeWarning)
+
+
+def _warn_deprecated():
+    warnings.warn("旧的接口", DeprecationWarning)
+    warnings.warn("快要旧的接口", PendingDeprecationWarning)
+    warnings.warn("没有关的文件", ResourceWarning)
+
+
+def _raise_in_thread():
+    raise ValueError("线程里的错")
+
+
+def _thread(target, name: str) -> None:
+    worker = threading.Thread(target=target, name=name)
+    worker.start()
+    worker.join()
+
+
+class _RaisesOnDelete:
+    def __del__(self):
+        raise RuntimeError("析构时的错")
+
+
+def _drop_one() -> None:
+    obj = _RaisesOnDelete()
+    del obj
+
+
+_BEFORE = ("至此的输出\n", "至此的说明\n")   # `_writes_then` 先写的两行；辅助不返回出口时写回测试进程的就是它们
+
+
+def _writes_then(fn, *args):
+    """布置输入：入口里先往标准输出、标准错误各写一行（`_BEFORE`），再调用 fn(*args)、返回它的返回值。"""
+    def body():
+        sys.stdout.write(_BEFORE[0])
+        sys.stderr.write(_BEFORE[1])
+        return fn(*args)
+    return body
+
+
+_CHILD_WRITES = ("import sys; sys.stdout.buffer.write('子进程的输出\\n'.encode()); sys.stdout.flush(); "
+                 "sys.stderr.buffer.write('子进程的说明\\n'.encode())")
+_CHILD_READS = "import sys; data = sys.stdin.buffer.read(); sys.stdout.buffer.write(b'child read ' + data)"
+
+
+def test_cli_exit_takes_the_code_and_both_streams_of_this_call_only(monkeypatch):
+    """退出码、整个标准输出与整个标准错误各自取回；调用之前写出的输出不计入。"""
+    def body():
         print("第一行")
         print("")
         sys.stderr.write("说明一\n说明二\n")
-        print(" ".join(argv))
+        print(" ".join(_ENTRY))
         return 3
 
-    _fake_main(monkeypatch, main)
+    _command(monkeypatch, body)
     print("准备阶段的输出")
     sys.stderr.write("准备阶段的说明\n")
-    assert cli_exit(capsys, ["status", "r1"]) == Exit(3, "第一行\n\nstatus r1\n", "说明一\n说明二\n")
+    assert cli_exit(_ENTRY) == Exit(3, "第一行\n\nskill install\n", "说明一\n说明二\n")
 
 
 @pytest.mark.parametrize("raised, expected", [
@@ -54,45 +142,382 @@ def test_cli_exit_takes_the_code_and_both_streams_of_this_call_only(monkeypatch,
     (SystemExit(None), Exit(0, "", "usage: gherkai\n")),
     (SystemExit("没有这个命令"), Exit(1, "", "usage: gherkai\n没有这个命令\n")),
 ], ids=["code-2", "code-0", "code-none", "code-text"])
-def test_cli_exit_turns_system_exit_into_the_exit_code_of_a_real_process(monkeypatch, capsys, raised, expected):
+def test_cli_exit_turns_system_exit_into_the_exit_code_of_a_real_process(monkeypatch, raised, expected):
     """argparse 以 SystemExit 结束：按真实进程的规则折成退出码，文字形态的退出值写到标准错误、退出码 1。"""
-    def main(argv):
+    def body():
         sys.stderr.write("usage: gherkai\n")
         raise raised
 
-    _fake_main(monkeypatch, main)
-    assert cli_exit(capsys, ["--bad"]) == expected
+    _command(monkeypatch, body)
+    assert cli_exit(_ENTRY) == expected
 
 
-def test_cli_exit_treats_a_none_return_like_sys_exit(monkeypatch, capsys):
-    _fake_main(monkeypatch, lambda argv: None)
-    assert cli_exit(capsys, []) == Exit(0, "", "")
+def test_cli_exit_treats_a_none_return_like_sys_exit(monkeypatch):
+    _command(monkeypatch, lambda: None)
+    assert cli_exit(_ENTRY) == Exit(0, "", "")
 
 
-def test_cli_exit_lets_other_exceptions_fail_the_test(monkeypatch, capsys):
-    def main(argv):
+def test_cli_exit_lets_other_exceptions_through_and_writes_the_streams_back(monkeypatch, capsys):
+    """别的异常照常抛出；至此取到的两条流写回测试进程的标准输出与标准错误，要核对它们的用例从 capsys 读。"""
+    def body():
+        print("抛出之前")
+        sys.stderr.write("说明\n")
         raise KeyError("x")
 
-    _fake_main(monkeypatch, main)
-    with pytest.raises(KeyError):
-        cli_exit(capsys, [])
+    _command(monkeypatch, body)
+    assert (outcome(cli_exit, _ENTRY), capsys.readouterr()) == (Raised(KeyError, "'x'"), ("抛出之前\n", "说明\n"))
 
 
-def test_cli_exit_writes_warning_records_to_stderr_as_a_real_cli_process_does(monkeypatch, capsys):
-    """真实的 CLI 进程不配置日志：WARNING 及以上、沿 logger 链找不到处理器的记录写到标准错误（只写消息），INFO 不写；链上有处理器的
-    logger（botocore 自己挂空处理器）在真实进程里不写，这里同样不写。"""
-    noisy = logging.getLogger("test_exits.with_handler")
-    monkeypatch.setattr(noisy, "handlers", [logging.NullHandler()])
+def test_cli_exit_takes_bytes_written_straight_to_descriptors_1_and_2(monkeypatch):
+    def body():
+        os.write(1, "直接写描述符 1\n".encode())
+        os.write(2, "直接写描述符 2\n".encode())
+        return 0
 
-    def main(argv):
+    _command(monkeypatch, body)
+    assert cli_exit(_ENTRY) == Exit(0, "直接写描述符 1\n", "直接写描述符 2\n")
+
+
+def test_cli_exit_takes_what_a_child_process_writes_to_the_inherited_descriptors(monkeypatch):
+    """子进程继承描述符 1、2 写出的取得到；先后照真实进程：标准输出写满缓冲才冲出，命令先写的那一行排在子进程的输出之后；标准错误按行
+    冲出，排在子进程的说明之前。"""
+    def body():
+        print("命令的输出")
+        sys.stderr.write("命令的说明\n")
+        return subprocess.run([sys.executable, "-c", _CHILD_WRITES], check=True).returncode
+
+    _command(monkeypatch, body)
+    assert cli_exit(_ENTRY) == Exit(0, "子进程的输出\n命令的输出\n", "命令的说明\n子进程的说明\n")
+
+
+# 子进程往标准输出或标准错误写不是 UTF-8 的字节
+_NOT_UTF_8 = {stream: f"import sys; sys.{stream}.buffer.write(b'\\xff\\xfe bad\\n')" for stream in ("stdout", "stderr")}
+_UNDECODABLE = Raised(UnicodeDecodeError, "'utf-8' codec can't decode byte 0xff in position 0: invalid start byte")
+
+
+@pytest.mark.parametrize("stream", list(_NOT_UTF_8))
+def test_cli_exit_raises_when_a_stream_is_not_utf_8(monkeypatch, stream):
+    """两条流都按 UTF-8 严格解码：子进程写出的不是 UTF-8 的字节使辅助抛出解码错误，不替换成别的字符。"""
+    _command(monkeypatch, lambda: subprocess.run([sys.executable, "-c", _NOT_UTF_8[stream]], check=True).returncode)
+    assert outcome(cli_exit, _ENTRY) == _UNDECODABLE
+
+
+@pytest.mark.parametrize("stdin, expected", [
+    ("第一行\n第二行".encode(), Exit(0, "读到 '第一行\\n第二行'\n", "")),
+    (None, Exit(0, "读到 ''\n", "")),
+], ids=["given", "not-given"])
+def test_cli_exit_gives_the_command_the_bytes_as_stdin_or_an_empty_input(monkeypatch, stdin, expected):
+    """给了 `stdin` 时命令从标准输入读到这些字节，不给时读到空输入。"""
+    _command(monkeypatch, lambda: print(f"读到 {sys.stdin.read()!r}"))
+    assert cli_exit(_ENTRY, stdin=stdin) == expected
+
+
+@pytest.mark.parametrize("stdin, expected", [
+    (b"a\nb", Exit(0, "child read a\nb", "")),
+    (None, Exit(0, "child read ", "")),
+], ids=["given", "not-given"])
+def test_cli_exit_gives_a_child_process_the_stdin_through_the_inherited_descriptor(monkeypatch, stdin, expected):
+    _command(monkeypatch, lambda: subprocess.run([sys.executable, "-c", _CHILD_READS], check=True).returncode)
+    assert cli_exit(_ENTRY, stdin=stdin) == expected
+
+
+def _without_the_entry_escaping(monkeypatch) -> None:
+    """布置输入：入口不设写不出的字符的写法（`escape_unencodable_output` 换成什么都不做），命令看到的是辅助建的两条流本身。"""
+    monkeypatch.setattr(cli_main, "escape_unencodable_output", lambda: None)
+
+
+def test_cli_exit_stdout_raises_on_a_character_it_cannot_write_as_a_real_process_does(monkeypatch):
+    """标准输出遇到不成对的代理项抛出编码错误，命令以这个异常结束（真实进程里是回溯、退出码 1），不写成问号。"""
+    _without_the_entry_escaping(monkeypatch)
+    _command(monkeypatch, lambda: print("名字 \udcff"))
+    assert outcome(cli_exit, _ENTRY) == Raised(
+        UnicodeEncodeError, "'utf-8' codec can't encode character '\\udcff' in position 3: surrogates not allowed")
+
+
+def test_cli_exit_stderr_writes_a_character_it_cannot_write_as_a_backslash_escape(monkeypatch):
+    _without_the_entry_escaping(monkeypatch)
+    _command(monkeypatch, lambda: print("名字 \udcff", file=sys.stderr))
+    assert cli_exit(_ENTRY) == Exit(0, "", "名字 \\udcff\n")
+
+
+def test_cli_exit_streams_take_the_settings_the_entry_makes(monkeypatch):
+    """入口对两条流做的设置作用在辅助建的两个流上：不成对的代理项在两条流上都写成 JSON 的转义。"""
+    def body():
+        print("名字 \udcff")
+        print("名字 \udcff", file=sys.stderr)
+
+    _command(monkeypatch, body)
+    assert cli_exit(_ENTRY) == Exit(0, "名字 \\udcff\n", "名字 \\udcff\n")
+
+
+# 导入这个模块时就不向上传播的 logger：测试框架在每一段（准备、执行、收尾）开始时给不向上传播的 logger 也挂上自己的处理器
+_NOT_PROPAGATING_SINCE_IMPORT = logging.getLogger("test_exits.not_propagating_since_import")
+_NOT_PROPAGATING_SINCE_IMPORT.propagate = False
+
+
+def test_cli_exit_lets_records_without_a_handler_reach_stderr_as_a_real_process_does(monkeypatch):
+    """真实的 CLI 进程不配置日志：沿 logger 链找不到处理器的 WARNING 及以上的记录由 lastResort 写到标准错误（只写消息），INFO 不写；
+    链上有处理器的 logger（botocore 自己挂空处理器）不写；不向上传播、自己又没有处理器的 logger 同样由 lastResort 写出，测试框架在用例
+    开始之前给它挂上的处理器执行期间摘下。"""
+    with_handler = logging.getLogger("test_exits.with_handler")
+    monkeypatch.setattr(with_handler, "handlers", [logging.NullHandler()])
+    not_propagating = logging.getLogger("test_exits.not_propagating")
+    monkeypatch.setattr(not_propagating, "propagate", False)
+
+    def body():
         logging.getLogger("gherkai_core.test_exits").warning("重试第 %d 次", 1)
         logging.getLogger("gherkai_core.test_exits").info("不写")
-        noisy.warning("也不写")
+        with_handler.warning("也不写")
+        not_propagating.warning("不向上传播的也写")
+        _NOT_PROPAGATING_SINCE_IMPORT.warning("导入时就不向上传播的也写")
         print("结果")
         return 0
 
-    _fake_main(monkeypatch, main)
-    assert cli_exit(capsys, []) == Exit(0, "结果\n", "重试第 1 次\n")
+    _command(monkeypatch, body)
+    assert _NOT_PROPAGATING_SINCE_IMPORT.handlers   # 布置的前提：测试框架已给它挂上处理器
+    assert cli_exit(_ENTRY) == Exit(0, "结果\n", "重试第 1 次\n不向上传播的也写\n导入时就不向上传播的也写\n")
+
+
+def test_cli_exit_writes_records_in_the_basic_config_format_after_basic_config(monkeypatch):
+    def body():
+        logging.basicConfig()
+        logging.getLogger("gherkai_core.test_exits").warning("按它的格式")
+        return 0
+
+    _command(monkeypatch, body)
+    assert cli_exit(_ENTRY) == Exit(0, "", "WARNING:gherkai_core.test_exits:按它的格式\n")
+
+
+def test_cli_exit_fails_the_test_on_a_warning_a_real_process_would_show(monkeypatch, capsys):
+    """三条途径上有输出时辅助不返回出口：说明逐条列出，至此取到的两条流写回测试进程（三条途径与 Ctrl-C 的各条用例都这样比）。"""
+    _command(monkeypatch, _writes_then(_warn_runtime))
+    assert (_failure(cli_exit, _ENTRY), capsys.readouterr()) == (_routes_failure(
+        "cli_exit", f"警告 RuntimeWarning: 相反的提示（出处 {__file__}:{_line_of(_warn_runtime)}）"), _BEFORE)
+
+
+def test_cli_exit_does_not_count_warnings_the_default_filters_leave_out(monkeypatch):
+    """真实进程的缺省过滤器不显示的（主模块之外的 DeprecationWarning，PendingDeprecationWarning，ResourceWarning）不算。"""
+    _command(monkeypatch, _warn_deprecated)
+    assert cli_exit(_ENTRY) == Exit(0, "", "")
+
+
+def test_cli_exit_filters_warnings_with_the_default_filters_of_a_real_process(monkeypatch):
+    """执行期间的警告过滤器与真实进程（不带 -W、PYTHONWARNINGS）的缺省过滤器逐项相同。"""
+    show = "import warnings; print(warnings.filters)"
+    _command(monkeypatch, lambda: print(warnings.filters))
+    real = process_exit([sys.executable, "-c", show], env=worker_env())
+    assert (real.code, real.err) == (0, "")
+    assert cli_exit(_ENTRY) == Exit(0, real.out, "")
+
+
+def test_cli_exit_fails_the_test_on_an_exception_left_unhandled_in_a_thread(monkeypatch, capsys):
+    _command(monkeypatch, _writes_then(_thread, _raise_in_thread, "试验线程"))
+    assert (_failure(cli_exit, _ENTRY), capsys.readouterr()) == (_routes_failure(
+        "cli_exit", f"线程 试验线程 里没有处理的异常 ValueError: 线程里的错（出处 {__file__}:{_line_of(_raise_in_thread)}）"), _BEFORE)
+
+
+def test_cli_exit_does_not_count_a_thread_that_ends_with_system_exit(monkeypatch):
+    """线程以 SystemExit 结束时解释器缺省的钩子不显示，不算。"""
+    _command(monkeypatch, lambda: _thread(lambda: sys.exit(3), "以退出结束的线程"))
+    assert cli_exit(_ENTRY) == Exit(0, "", "")
+
+
+def test_cli_exit_fails_the_test_on_an_unraisable_exception(monkeypatch, capsys):
+    _command(monkeypatch, _writes_then(_drop_one))
+    assert (_failure(cli_exit, _ENTRY), capsys.readouterr()) == (_routes_failure(
+        "cli_exit", f"无处可抛的异常 RuntimeError: 析构时的错（Exception ignored in: {_RaisesOnDelete.__del__!r}；出处 "
+                    f"{__file__}:{_line_of(_RaisesOnDelete.__del__)}）"), _BEFORE)
+
+
+def test_cli_exit_lists_every_output_on_the_three_routes_in_order(monkeypatch, capsys):
+    def body():
+        _drop_one()
+        _warn_runtime()
+        _thread(_raise_in_thread, "试验线程")
+        raise KeyError("最后抛出")
+
+    _command(monkeypatch, _writes_then(body))
+    assert (_failure(cli_exit, _ENTRY), capsys.readouterr()) == (_routes_failure(
+        "cli_exit",
+        f"无处可抛的异常 RuntimeError: 析构时的错（Exception ignored in: {_RaisesOnDelete.__del__!r}；出处 "
+        f"{__file__}:{_line_of(_RaisesOnDelete.__del__)}）",
+        f"警告 RuntimeWarning: 相反的提示（出处 {__file__}:{_line_of(_warn_runtime)}）",
+        f"线程 试验线程 里没有处理的异常 ValueError: 线程里的错（出处 {__file__}:{_line_of(_raise_in_thread)}）",
+    ) + "\n入口随后抛出 KeyError: '最后抛出'。", _BEFORE)
+
+
+def _end_with_interrupt():
+    raise KeyboardInterrupt
+
+
+def test_cli_exit_fails_the_test_when_ctrl_c_leaves_the_entry(monkeypatch, capsys):
+    """KeyboardInterrupt 从入口抛出：辅助以 pytest.fail 让这一条用例失败，不中止整个测试会话；说明带至此的两条流，两条流也写回测试进程。"""
+    _command(monkeypatch, _writes_then(_end_with_interrupt))
+    assert (_failure(cli_exit, _ENTRY), capsys.readouterr()) == (_interrupt_failure("cli_exit", *_BEFORE), _BEFORE)
+
+
+def _process_state() -> tuple:
+    """这个测试进程里辅助会动到的东西：三个描述符指向的文件，三个标准流对象，各 logger 上的处理器与根 logger 的级别，警告过滤器与
+    显示警告的函数，线程里没有处理的异常与无处可抛的异常的两个钩子。"""
+    def fd(n: int) -> tuple:
+        st = os.fstat(n)
+        return st.st_dev, st.st_ino
+
+    loggers = [logging.getLogger(), *(lg for lg in logging.Logger.manager.loggerDict.values() if isinstance(lg, logging.Logger))]
+    return ((fd(0), fd(1), fd(2)), (sys.stdin, sys.stdout, sys.stderr),
+            {lg.name: list(lg.handlers) for lg in loggers if lg.handlers}, logging.getLogger().level,
+            list(warnings.filters), warnings.showwarning, threading.excepthook, sys.unraisablehook)
+
+
+def _basic_config_then(ending):
+    def body():
+        logging.basicConfig(level=logging.INFO)
+        print("写过标准输出")
+        sys.stderr.write("写过标准错误\n")
+        return ending()
+    return body
+
+
+def _end_with_key_error():
+    raise KeyError("x")
+
+
+_ENDINGS = {"returns": lambda: 0, "raises": _end_with_key_error, "exits": lambda: sys.exit(3), "warns": _warn_runtime,
+            "interrupted": _end_with_interrupt}
+
+
+@contextlib.contextmanager
+def _descriptor_0_on_a_file_of_its_own(tmp_path):
+    """布置输入：执行之前把测试进程的描述符 0 接到一个单独的文件上。测试框架原先接在描述符 0 上的是空设备，辅助不给 stdin 时接上的也是
+    空设备，两者在 `_process_state` 里分不出；接上单独的文件之后，描述符 0 没有复原看得出来。块结束时接回原来的。"""
+    path = tmp_path / "descriptor-0"
+    path.write_bytes(b"")
+    saved, fd = os.dup(0), os.open(path, os.O_RDONLY)
+    try:
+        os.dup2(fd, 0)
+        yield
+    finally:
+        os.dup2(saved, 0)
+        os.close(saved)
+        os.close(fd)
+
+
+@pytest.mark.parametrize("stdin", [None, b"input\n"], ids=["no-stdin", "stdin"])
+@pytest.mark.parametrize("ending", list(_ENDINGS))
+def test_cli_exit_restores_what_it_changed_however_the_command_ends(monkeypatch, tmp_path, ending, stdin):
+    """命令调用过 basicConfig、写过两条流之后，以返回、抛出异常、SystemExit、写出警告（用例失败）、Ctrl-C（用例失败）结束，给与不给
+    标准输入：执行之后三个描述符、三个标准流对象、各 logger 的处理器与根 logger 的级别、警告过滤器与两个钩子都与执行之前相同。"""
+    _command(monkeypatch, _basic_config_then(_ENDINGS[ending]))
+    with _descriptor_0_on_a_file_of_its_own(tmp_path):
+        before = _process_state()
+        try:
+            cli_exit(_ENTRY, stdin=stdin)
+        except (KeyError, pytest.fail.Exception):
+            pass
+        after = _process_state()
+    assert after == before
+
+
+def _overlapping(helper: str, first: str) -> str:
+    """线程「先进入的一方」里的 first 还没有结束时，在当前线程里进入 helper，它抛出的那一句。"""
+    return (f"{helper} 改的是整个测试进程的状态：线程 先进入的一方 里的 {first} 还没有结束，线程 {threading.current_thread().name} "
+            "不能同时进入。改测试进程状态的各段在时间上不能交叠。")
+
+
+def _nested(helper: str) -> str:
+    """同一个线程里一次 cli_exit 还没有结束时，在它之中开始 helper 的一次执行，它抛出的那一句。"""
+    return (f"{helper} 改的是整个测试进程的状态：这个线程（{threading.current_thread().name}）里的一次 cli_exit 还没有结束，它之中不能"
+            "再开始一次执行。")
+
+
+def _in_logging_block(body):
+    with logging_without_test_handlers():
+        return body()
+
+
+def _enter_logging_block() -> None:
+    with logging_without_test_handlers():
+        pass
+
+
+# 后进入的一方：各改测试进程状态的辅助各一次
+_ENTERING = {"cli_exit": lambda: cli_exit(["--help"]), "lambda_exit": lambda: lambda_exit(print, "后进入的"),
+             "logging_without_test_handlers": _enter_logging_block}
+
+
+def _first_one(helper: str, monkeypatch):
+    """先进入的一方怎样执行停住的 body，与它结束之后的结果：cli_exit 与 lambda_exit 是取回的出口，日志的块是 body 的返回值。"""
+    if helper == "cli_exit":
+        def run(body):
+            _command(monkeypatch, body)
+            return cli_exit(_ENTRY)
+        return run, Exit(0, "先进入的输出\n放行之后\n", "")
+    if helper == "lambda_exit":
+        return lambda_exit, LambdaExit(0, ["先进入的输出", "放行之后"], [], [])
+    return _in_logging_block, 0
+
+
+def _held_in_another_thread(run_first, then):
+    """布置输入：线程「先进入的一方」里执行 `run_first(body)`，body 先写一行、停住；停着的这段时间在当前线程里调用 `then()`，之后放行
+    body 再写一行。返回 (`then()` 的结果, `run_first(body)` 的结果)。"""
+    entered, release, got = threading.Event(), threading.Event(), []
+
+    def body():
+        print("先进入的输出")
+        entered.set()
+        assert release.wait(10)
+        print("放行之后")
+        return 0
+
+    first = threading.Thread(target=lambda: got.append(run_first(body)), name="先进入的一方")
+    first.start()
+    try:
+        assert entered.wait(10)
+        second = then()
+    finally:
+        release.set()
+        first.join(10)
+    return second, got[0]
+
+
+@pytest.mark.parametrize("entering", list(_ENTERING))
+@pytest.mark.parametrize("first", list(_ENTERING))
+def test_a_helper_that_changes_the_process_refuses_to_start_while_another_thread_is_inside_one(monkeypatch, tmp_path, first,
+                                                                                               entering):
+    """另一个线程里的一次执行（或单独使用的日志的块）停在中途时进入：抛出 RuntimeError、不动任何状态，先进入的那一方照常结束、取回自己的
+    整份出口，两方都结束之后进程的状态与之前相同。"""
+    run_first, first_result = _first_one(first, monkeypatch)
+    with _descriptor_0_on_a_file_of_its_own(tmp_path):
+        before = _process_state()
+        got = _held_in_another_thread(run_first, lambda: outcome(_ENTERING[entering]))
+        after = _process_state()
+    assert (got, after) == ((Raised(RuntimeError, _overlapping(entering, first)), first_result), before)
+
+
+@pytest.mark.parametrize("inner", ["cli_exit", "lambda_exit"])
+def test_cli_exit_refuses_to_start_another_execution_inside_one_in_the_same_thread(monkeypatch, inner):
+    """命令执行之中在同一个线程里再开始一次执行：同样抛出 RuntimeError，外面那一次照常取回出口。"""
+    got = []
+    _command(monkeypatch, _writes_then(lambda: got.append(outcome(_ENTERING[inner]))))
+    assert (cli_exit(_ENTRY), got) == (Exit(0, *_BEFORE), [Raised(RuntimeError, _nested(inner))])
+
+
+def test_logging_without_test_handlers_nests_with_an_execution_in_the_same_thread(monkeypatch):
+    """同一个线程里日志的块与执行可以互相嵌套：块之中执行一次，执行之中再进入一个块，各自照常结束（执行之中 `written_so_far` 读的是这次
+    执行），之后进程的状态与之前相同。"""
+    seen = []
+
+    def body():
+        with logging_without_test_handlers():
+            logging.getLogger("gherkai_core.test_exits").warning("执行之中的块里")
+            seen.append(written_so_far())
+        return 0
+
+    _command(monkeypatch, body)
+    before = _process_state()
+    with logging_without_test_handlers():
+        got = cli_exit(_ENTRY)
+    assert (got, seen, _process_state()) == (Exit(0, "", "执行之中的块里\n"), [("", "执行之中的块里\n")], before)
 
 
 def test_installed_as_sets_the_release_in_the_package_metadata_and_leaves_other_packages_alone(monkeypatch):
@@ -107,11 +532,260 @@ def test_installed_as_sets_the_release_in_the_package_metadata_and_leaves_other_
         Raised(metadata.PackageNotFoundError, "No package metadata was found for gherkai"), real_pytest)
 
 
-def test_cli_exit_enters_the_real_main(capsys):
+def test_cli_exit_enters_the_real_main():
     """从真实的 main 进入：run 在命令行上给出云端后端时以退出码 2 结束、只在标准错误说一句。"""
-    assert cli_exit(capsys, ["run", "x.feature", "--backend", "cloud"]) == Exit(
+    assert cli_exit(["run", "x.feature", "--backend", "cloud"]) == Exit(
         2, "", "gherkai run 只在本机执行，不支持云端后端（--backend 给出的是 cloud）：要在云端后端执行，请用 gherkai submit --backend cloud "
                "提交（按要提交到的后端给出 --prefix、--region 与 --profile），再用提交成功时给出的 status 命令查看进度。\n")
+
+
+class _Layer(StreamLayer):
+    """装在标准流之上的替身：名叫 routed 的线程写进 `routed`，其余写到底下的流。"""
+
+    def __init__(self, base) -> None:
+        self.base, self.routed = base, []
+
+    def write(self, s: str) -> int:
+        if threading.current_thread().name == "routed":
+            self.routed.append(s)
+            return len(s)
+        return self.base.write(s)
+
+    def __getattr__(self, name):
+        return getattr(self.base, name)
+
+
+def _writes_in_front_and_routed() -> int:
+    print("前台写的")
+    _thread(lambda: print("分流的"), "routed")
+    return 0
+
+
+def test_cli_exit_keeps_a_layer_put_on_a_stream_during_the_execution_and_points_it_back_afterwards(monkeypatch):
+    """执行期间装在标准输出之上的替身：执行期间它照常分流，辅助结束时不撤下它，只把它底下的去向改回执行之前的流。"""
+    layers = []
+
+    def body():
+        layers.append(_Layer(sys.stdout))
+        sys.stdout = layers[-1]
+        return _writes_in_front_and_routed()
+
+    _command(monkeypatch, body)
+    before = sys.stdout
+    try:
+        got = cli_exit(_ENTRY)
+        [layer] = layers
+        assert (got, sys.stdout, layer.base, layer.routed) == (Exit(0, "前台写的\n", ""), layer, before, ["分流的", "\n"])
+    finally:
+        sys.stdout = before
+
+
+def test_cli_exit_keeps_a_layer_put_on_a_stream_before_the_execution_and_points_it_back_afterwards(monkeypatch):
+    """执行之前已有的替身：执行期间它照常分流、它的底下是辅助的流（前台写的进了出口），辅助结束时它留着，底下改回执行之前的流。"""
+    _command(monkeypatch, _writes_in_front_and_routed)
+    before = sys.stdout
+    layer = _Layer(before)
+    sys.stdout = layer
+    try:
+        got = cli_exit(_ENTRY)
+        assert (got, sys.stdout, layer.base, layer.routed) == (Exit(0, "前台写的\n", ""), layer, before, ["分流的", "\n"])
+    finally:
+        sys.stdout = before
+
+
+def test_written_so_far_gives_what_the_command_has_written_without_taking_it(monkeypatch):
+    """执行期间在布置的替身里调用：至此写出的两条流（标准输出的缓冲先冲出），执行结束时的出口里照样有它们。"""
+    seen = []
+
+    def body():
+        print("第一行")
+        sys.stderr.write("说明\n")
+        os.write(2, b"fd2\n")
+        seen.append(written_so_far())
+        print("第二行")
+        return 0
+
+    _command(monkeypatch, body)
+    assert (cli_exit(_ENTRY), seen) == (Exit(0, "第一行\n第二行\n", "说明\nfd2\n"), [("第一行\n", "说明\nfd2\n")])
+
+
+@pytest.mark.parametrize("stream", list(_NOT_UTF_8))
+def test_written_so_far_raises_when_a_stream_is_not_utf_8(monkeypatch, stream):
+    """执行到某一步时读到的两条流同样按 UTF-8 严格解码。"""
+    seen = []
+
+    def body():
+        subprocess.run([sys.executable, "-c", _NOT_UTF_8[stream]], check=True)
+        seen.append(outcome(written_so_far))
+        return 0
+
+    _command(monkeypatch, body)
+    assert (outcome(cli_exit, _ENTRY), seen) == (_UNDECODABLE, [_UNDECODABLE])
+
+
+@pytest.mark.parametrize("where", ["outside-everything", "in-a-logging-block"])
+def test_written_so_far_outside_an_execution_says_where_it_works(where):
+    """不在执行期间（什么都没有进入，或只在单独使用的日志的块里）调用即抛出。"""
+    call = written_so_far if where == "outside-everything" else lambda: _in_logging_block(written_so_far)
+    assert outcome(call) == Raised(RuntimeError, "written_so_far 只在 cli_exit 或 lambda_exit 执行期间可用")
+
+
+def test_logging_without_test_handlers_lets_records_reach_stderr_and_restores_the_handlers(capsys):
+    """块里摘掉测试框架的日志处理器：没有处理器的 WARNING 由 lastResort 写到当时的标准错误；块之后各 logger 的处理器复原。"""
+    before = _process_state()
+    with logging_without_test_handlers():
+        logging.getLogger("gherkai_core.test_exits").warning("块里的记录")
+        logging.basicConfig()
+    assert (capsys.readouterr(), _process_state()) == (("", "块里的记录\n"), before)
+
+
+def test_cli_exit_puts_what_a_background_stand_in_writes_before_reporting_into_the_stderr_of_submit(tmp_path, monkeypatch,
+                                                                                                    inline_children):
+    """本机 submit 经 cli_exit 执行，后台推进进程是线程替身（`_inline_children`）：它在回报之前经标准输出与标准错误写的字都进 submit 的
+    标准错误（真实进程里它的两条流都接在那里），submit 的标准输出只有它自己写的。替身随后在回报之前崩溃，submit 读到回报管道的文件结束。"""
+    from test_backend_cloud import _write_feature
+    from test_main import _fake_locator
+
+    def before_child(child):
+        print("回报之前写到标准输出的")
+        sys.stderr.write("回报之前写到标准错误的\n")
+        raise RuntimeError("回报之前崩溃")
+
+    _fake_locator(monkeypatch, available=("novaact", "midscene"))
+    inline_children.before_child = before_child
+    inline_children.expect_crash_before_report()
+    reports = tmp_path / "reports"
+    got = cli_exit(["submit", str(_write_feature(tmp_path)), "--report-dir", str(reports)])
+    inline_children.settle()
+    inline_children.only().expect_error(RuntimeError)
+    assert got == Exit(2, "", "plan: 1 job(s)  (default_engine=novaact)\n回报之前写到标准输出的\n回报之前写到标准错误的\n"
+                       + _ADVANCER_EXITED.format(reports=reports.resolve()))
+
+
+# ── 命令行：与真实的命令行子进程对照 ─────────────────────────────────────────
+
+_REAL_USE_COLOR, _REAL_OUTPUT_WIDTH = textui.use_color, textui.output_width
+_REAL_QUERY_CAPABILITIES = compose.query_capabilities  # 收集期取到的真实现：conftest 的 autouse 替身在用例执行时才装上
+
+
+@pytest.fixture
+def as_a_process(monkeypatch, tmp_path):
+    """对照用例的环境：本模块与 conftest 在测试进程里装的替身撤回成真实的实现（颜色与宽度的判断、问 worker 的能力自述），工作目录与
+    本机时区固定。返回 `(argv) -> (真实子进程的出口, cli_exit 的出口)`：子进程是同一个解释器的 `-m gherkai_cli`，环境变量是那一刻测试
+    进程里的整份，两者都从空设备读标准输入。"""
+    import time
+
+    monkeypatch.setattr(textui, "use_color", _REAL_USE_COLOR)
+    monkeypatch.setattr(textui, "output_width", _REAL_OUTPUT_WIDTH)
+    monkeypatch.setattr(compose, "query_capabilities", _REAL_QUERY_CAPABILITIES)
+    monkeypatch.chdir(tmp_path)
+    zone = os.environ.get("TZ")
+    os.environ["TZ"] = "Asia/Shanghai"
+    time.tzset()
+
+    def both(argv: list[str]) -> tuple[Exit, Exit]:
+        real = process_exit([sys.executable, "-m", "gherkai_cli", *argv], env=dict(os.environ), cwd=tmp_path)
+        return Exit(*real), cli_exit(argv)
+
+    try:
+        yield both
+    finally:
+        if zone is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = zone
+        time.tzset()
+
+
+_COMPARE_WORKER = r'''
+import json, sys
+engine, flag = sys.argv[1], sys.argv[-1]
+if flag == "--capabilities":
+    print(json.dumps({"schema_version": %(protocol)d, "engine": engine, "min_grace_s": 31,
+                      "targets": [{"device": "desktop", "ui_kinds": ["web"]}],
+                      "deterministic_steps": [{"pattern": "^打开首页$", "description": "打开首页", "example": "When 打开首页"}],
+                      "model_id": "model-" + engine, "session_warmup": True}))
+elif flag == "--match-steps":
+    items = json.load(sys.stdin)
+    print(json.dumps([{"pattern": "^打开首页$", "description": "打开首页"} if item.get("text") == "打开首页" else None
+                      for item in items]))
+else:
+    sys.exit(1)
+'''
+
+
+@pytest.fixture
+def fake_workers(tmp_path, monkeypatch):
+    """两个引擎都经 `GHERKAI_WORKER_<引擎>_CMD` 指向同一个假 worker（能力自述合约定，匹配查询对「打开首页」答命中）。"""
+    from gherkai_core.wire import WORKER_PROTOCOL_VERSION
+
+    script = tmp_path / "fake_worker.py"
+    script.write_text(_COMPARE_WORKER % {"protocol": WORKER_PROTOCOL_VERSION}, encoding="utf-8")
+    for engine in ("novaact", "midscene"):
+        monkeypatch.setenv(f"GHERKAI_WORKER_{engine.upper()}_CMD", f"{shlex.quote(sys.executable)} {shlex.quote(str(script))} {engine}")
+        monkeypatch.delenv(f"GHERKAI_WORKER_{engine.upper()}_CWD", raising=False)
+    monkeypatch.delenv("GHERKAI_STEPS_DIR", raising=False)
+
+
+def _seeded_runs(tmp_path) -> tuple:
+    """本机报告目录里的两个 run：一个由假 schedule 真实执行一次 run 落下、读得出（passed）；一个是它的副本，运行状态记录读不出。
+    建 run 时的墙钟、随机串与发行版本在建完之后撤回。返回 (报告目录, 读得出的 run, 读不出的 run)。"""
+    import shutil
+
+    from test_definition_schema import _fixed_clock_and_tokens, _seed_local_run
+
+    from _fake_worker import fake_query_capabilities
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(compose, "query_capabilities", fake_query_capabilities)   # 建 run 时不问真实的 worker
+        _fixed_clock_and_tokens(mp)
+        reports, readable = _seed_local_run(tmp_path, mp)
+    unreadable = "20300101T000001Z-bbbbbb"
+    shutil.copytree(reports / readable, reports / unreadable)
+    (reports / unreadable / "run_state.json").write_text("{broken", encoding="utf-8")
+    return reports, readable, unreadable
+
+
+def _same(pair: tuple) -> Exit:
+    """两种取法逐项相同（退出码、整个标准输出、整个标准错误）；返回真实子进程的那一份。"""
+    real, inside = pair
+    assert inside == real
+    return real
+
+
+def test_cli_exit_matches_a_real_cli_process_on_help(as_a_process):
+    real = _same(as_a_process(["--help"]))
+    assert real.code == 0 and real.out.startswith("usage: gherkai")
+
+
+@pytest.mark.real_filesystem
+@pytest.mark.parametrize("which", ["readable", "unreadable"])
+@pytest.mark.parametrize("view", [["status"], ["status", "--json"], ["explain"], ["explain", "--json"]])
+def test_cli_exit_matches_a_real_cli_process_on_status_and_explain(as_a_process, tmp_path, view, which):
+    """本机报告目录上的 status 与 explain：一个读得出的 run，一个运行状态记录读不出的 run。"""
+    reports, readable, unreadable = _seeded_runs(tmp_path)
+    run_id = readable if which == "readable" else unreadable
+    _same(as_a_process([view[0], run_id, *view[1:], "--report-dir", str(reports)]))
+
+
+@pytest.mark.real_filesystem
+@pytest.mark.parametrize("argv", [["list-runs"], ["list-runs", "--json"], ["settle-runs"], ["settle-runs", "--json"]])
+def test_cli_exit_matches_a_real_cli_process_on_list_runs_and_settle_runs(as_a_process, tmp_path, argv):
+    reports, _readable, _unreadable = _seeded_runs(tmp_path)
+    _same(as_a_process([*argv, "--report-dir", str(reports)]))
+
+
+@pytest.mark.real_filesystem
+@pytest.mark.parametrize("argv", [["doctor", "--backend", "local", "--json"], ["list-engines", "--json"]])
+def test_cli_exit_matches_a_real_cli_process_on_doctor_and_list_engines(as_a_process, fake_workers, tmp_path, argv):
+    _same(as_a_process([*argv, *(["--report-dir", str(tmp_path / "reports")] if argv[0] == "doctor" else [])]))
+
+
+@pytest.mark.real_filesystem
+def test_cli_exit_matches_a_real_cli_process_on_plan(as_a_process, fake_workers, tmp_path):
+    feature = tmp_path / "demo.feature"
+    feature.write_text("Feature: 演示\n  Scenario: 首页\n    When 打开首页\n    Then 看到标题\n", encoding="utf-8")
+    _same(as_a_process(["plan", str(feature)]))
 
 
 # ── 公开函数与 Lambda ────────────────────────────────────────────────────────
@@ -132,33 +806,45 @@ def test_outcome_gives_the_value_or_the_exact_exception_and_its_sentence():
         outcome(_raise, KeyboardInterrupt())
 
 
-def test_lambda_exit_keeps_every_line_of_both_streams_and_the_return_value(capsys):
-    """标准输出与标准错误的每一行都留下（含空行），只按 \\n 切行；调用之前的输出不计入。"""
+def test_lambda_exit_keeps_every_line_of_both_streams_and_the_return_value():
+    """标准输出与标准错误的每一行都留下（含空行），只按 \\n 切行（\\r 与 U+2028 不切）；调用之前的输出不计入。"""
     def handler(event, context):
         print(f"skip: run {event['run_id']} 读不出")
         print("")
-        print("第三行\r仍是第三行 也是")
+        print("第三行\r仍是第三行\u2028也是")
         print("告警", file=sys.stderr)
         return {"ok": True, "runs": [event["run_id"]]}
 
     print("准备阶段")
-    assert lambda_exit(capsys, handler, {"run_id": "run-1"}, None) == LambdaExit(
-        {"ok": True, "runs": ["run-1"]}, ["skip: run run-1 读不出", "", "第三行\r仍是第三行 也是"], ["告警"], [])
+    assert lambda_exit(handler, {"run_id": "run-1"}, None) == LambdaExit(
+        {"ok": True, "runs": ["run-1"]}, ["skip: run run-1 读不出", "", "第三行\r仍是第三行\u2028也是"], ["告警"], [])
 
 
-def test_lambda_exit_records_a_raised_exception_and_the_lines_before_it(capsys):
+def test_lambda_exit_records_a_raised_exception_and_the_lines_before_it():
     def handler(event, context):
         print("开始")
         raise RuntimeError("这条记录处理失败")
 
-    assert lambda_exit(capsys, handler, {}, None) == LambdaExit(Raised(RuntimeError, "这条记录处理失败"), ["开始"], [], [])
+    assert lambda_exit(handler, {}, None) == LambdaExit(Raised(RuntimeError, "这条记录处理失败"), ["开始"], [], [])
 
 
-def test_lambda_exit_records_warning_log_records_with_their_exception(capsys):
-    """到达根 logger 的 WARNING 及以上记录按要素记下（级别、消息、异常）；INFO 不记，与 Lambda 运行时缺省的级别相同。"""
+def test_lambda_exit_lets_other_base_exceptions_through_and_writes_the_streams_back(capsys):
+    """Ctrl-C 以外的 BaseException（这里是 SystemExit）照常抛出，不记为 `Raised`；至此取到的两条流写回测试进程。"""
+    with pytest.raises(SystemExit) as raised:
+        lambda_exit(_writes_then(sys.exit, 3))
+    assert (raised.value.code, capsys.readouterr()) == (3, _BEFORE)
+
+
+def test_lambda_exit_records_every_log_record_that_reaches_the_root_logger(monkeypatch):
+    """到达根 logger 的每一条记录按要素记下（级别、消息、异常），不设级别门槛：自己设了 INFO 的 logger 的 INFO 记录同样记下；级别取
+    根 logger 的 logger 上的 INFO 不产生记录。"""
+    verbose = logging.getLogger("gherkai_core.test_exits.verbose")
+    monkeypatch.setattr(verbose, "level", logging.INFO)
+
     def handler(event, context):
         log = logging.getLogger("gherkai_core.test_exits")
-        log.info("不记")
+        log.info("不产生")
+        verbose.info("自己设了 INFO")
         try:
             raise OSError("拒绝访问")
         except OSError:
@@ -166,8 +852,118 @@ def test_lambda_exit_records_warning_log_records_with_their_exception(capsys):
         log.error("第二条")
         return None
 
-    assert lambda_exit(capsys, handler, {}, None) == LambdaExit(None, [], [], [
-        Logged("WARNING", "报告没有生成：run=run-1", Raised(OSError, "拒绝访问")), Logged("ERROR", "第二条", None)])
+    assert lambda_exit(handler, {}, None) == LambdaExit(None, [], [], [
+        Logged("INFO", "自己设了 INFO", None), Logged("WARNING", "报告没有生成：run=run-1", Raised(OSError, "拒绝访问")),
+        Logged("ERROR", "第二条", None)])
+
+
+def test_lambda_exit_lets_records_without_a_handler_reach_stderr_as_the_lambda_runtime_does(monkeypatch):
+    """Lambda 的运行时在根 logger 上挂着处理器，向上传播的记录都到达它、不写到标准错误；不向上传播、自己又没有处理器的 logger 的
+    WARNING 由 lastResort 写到标准错误（只写消息），不进日志，测试框架在用例开始之前给它挂上的处理器执行期间摘下；链上有处理器的 logger
+    不写。"""
+    with_handler = logging.getLogger("test_exits.with_handler")
+    monkeypatch.setattr(with_handler, "handlers", [logging.NullHandler()])
+    monkeypatch.setattr(with_handler, "propagate", False)
+    not_propagating = logging.getLogger("test_exits.not_propagating")
+    monkeypatch.setattr(not_propagating, "propagate", False)
+
+    def handler():
+        logging.getLogger("gherkai_core.test_exits").warning("到达根的")
+        with_handler.warning("也不写")
+        not_propagating.warning("不向上传播的写到标准错误")
+        _NOT_PROPAGATING_SINCE_IMPORT.warning("导入时就不向上传播的也写")
+
+    assert _NOT_PROPAGATING_SINCE_IMPORT.handlers   # 布置的前提：测试框架已给它挂上处理器
+    assert lambda_exit(handler) == LambdaExit(None, [], ["不向上传播的写到标准错误", "导入时就不向上传播的也写"],
+                                              [Logged("WARNING", "到达根的", None)])
+
+
+def test_lambda_exit_writes_no_record_to_stderr_without_a_logging_configuration():
+    """根上挂着运行时的处理器：没有处理器时由 lastResort 写到标准错误的那一条规则对向上传播的记录不起作用，记录只进日志。"""
+    def handler():
+        logging.getLogger("gherkai_core.test_exits").warning("没有配置时")
+
+    assert lambda_exit(handler) == LambdaExit(None, [], [], [Logged("WARNING", "没有配置时", None)])
+
+
+def test_lambda_exit_writes_no_record_to_stderr_after_basic_config():
+    """basicConfig 见根上已有处理器、什么也不加，之后的记录照样只进日志。"""
+    def handler():
+        logging.basicConfig()
+        logging.getLogger("gherkai_core.test_exits").warning("basicConfig 之后")
+
+    assert lambda_exit(handler) == LambdaExit(None, [], [], [Logged("WARNING", "basicConfig 之后", None)])
+
+
+def test_lambda_exit_takes_bytes_written_straight_to_descriptors_1_and_2():
+    def handler():
+        os.write(1, "直接写描述符 1\n".encode())
+        os.write(2, "直接写描述符 2\n".encode())
+
+    assert lambda_exit(handler) == LambdaExit(None, ["直接写描述符 1"], ["直接写描述符 2"], [])
+
+
+def test_lambda_exit_takes_what_a_child_process_writes_to_the_inherited_descriptors():
+    def handler():
+        return subprocess.run([sys.executable, "-c", _CHILD_WRITES], check=True).returncode
+
+    assert lambda_exit(handler) == LambdaExit(0, ["子进程的输出"], ["子进程的说明"], [])
+
+
+@pytest.mark.parametrize("stream", list(_NOT_UTF_8))
+def test_lambda_exit_raises_when_a_stream_is_not_utf_8(stream):
+    """两条流都按 UTF-8 严格解码：子进程写出的不是 UTF-8 的字节使辅助抛出解码错误，不替换成别的字符。"""
+    assert outcome(lambda_exit, lambda: subprocess.run([sys.executable, "-c", _NOT_UTF_8[stream]], check=True)) == _UNDECODABLE
+
+
+def test_lambda_exit_stdout_raises_on_a_character_it_cannot_write():
+    """标准输出遇到不成对的代理项抛出编码错误，handler 以这个异常结束，不写成问号。"""
+    assert lambda_exit(print, "名字 \udcff") == LambdaExit(
+        Raised(UnicodeEncodeError, "'utf-8' codec can't encode character '\\udcff' in position 3: surrogates not allowed"), [], [], [])
+
+
+def test_lambda_exit_stderr_writes_a_character_it_cannot_write_as_a_backslash_escape():
+    def to_stderr(text):
+        print(text, file=sys.stderr)
+
+    assert lambda_exit(to_stderr, "名字 \udcff") == LambdaExit(None, [], ["名字 \\udcff"], [])
+
+
+def test_lambda_exit_fails_the_test_on_a_warning_a_real_process_would_show(capsys):
+    assert (_failure(lambda_exit, _writes_then(_warn_runtime)), capsys.readouterr()) == (_routes_failure(
+        "lambda_exit", f"警告 RuntimeWarning: 相反的提示（出处 {__file__}:{_line_of(_warn_runtime)}）"), _BEFORE)
+
+
+def test_lambda_exit_fails_the_test_on_an_exception_left_unhandled_in_a_thread(capsys):
+    assert (_failure(lambda_exit, _writes_then(_thread, _raise_in_thread, "试验线程")), capsys.readouterr()) == (_routes_failure(
+        "lambda_exit", f"线程 试验线程 里没有处理的异常 ValueError: 线程里的错（出处 {__file__}:{_line_of(_raise_in_thread)}）"), _BEFORE)
+
+
+def test_lambda_exit_fails_the_test_on_an_unraisable_exception(capsys):
+    assert (_failure(lambda_exit, _writes_then(_drop_one)), capsys.readouterr()) == (_routes_failure(
+        "lambda_exit", f"无处可抛的异常 RuntimeError: 析构时的错（Exception ignored in: {_RaisesOnDelete.__del__!r}；出处 "
+                       f"{__file__}:{_line_of(_RaisesOnDelete.__del__)}）"), _BEFORE)
+
+
+def test_lambda_exit_does_not_count_warnings_the_default_filters_leave_out():
+    assert lambda_exit(_warn_deprecated) == LambdaExit(None, [], [], [])
+
+
+def test_lambda_exit_fails_the_test_when_ctrl_c_leaves_the_handler(capsys):
+    assert (_failure(lambda_exit, _writes_then(_end_with_interrupt)), capsys.readouterr()) == (
+        _interrupt_failure("lambda_exit", *_BEFORE), _BEFORE)
+
+
+@pytest.mark.parametrize("ending", list(_ENDINGS))
+def test_lambda_exit_restores_what_it_changed_however_the_handler_ends(tmp_path, ending):
+    with _descriptor_0_on_a_file_of_its_own(tmp_path):
+        before = _process_state()
+        try:
+            lambda_exit(_basic_config_then(_ENDINGS[ending]))
+        except (SystemExit, pytest.fail.Exception):
+            pass
+        after = _process_state()
+    assert after == before
 
 
 # ── worker 子进程 ────────────────────────────────────────────────────────────

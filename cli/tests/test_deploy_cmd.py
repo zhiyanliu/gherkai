@@ -118,7 +118,7 @@ def test_provider_load_failure_is_named_not_traceback(monkeypatch, capsys):
     assert "stub_aws.cli:Provider" in err and "ImportError" in err
 
 
-def test_deploy_gives_both_ways_out_when_the_provider_fails_to_load(monkeypatch, capsys):
+def test_deploy_gives_both_ways_out_when_the_provider_fails_to_load(monkeypatch):
     """`gherkai deploy --prefix … --region …`、部署 provider 装了而加载失败（发现结果里只有一个真实的 entry point，它指向不存在的模块，
     加载经真实的 import 失败）：deploy 接受 `--provider`，说明给重装与换一个两条出路；其余部分与 doctor 上的同一句逐字相同（doctor 那一
     格见 test_doctor_sides.py）。整份出口比：退出码 2，标准输出为空。"""
@@ -126,19 +126,19 @@ def test_deploy_gives_both_ways_out_when_the_provider_fails_to_load(monkeypatch,
 
     broken = EntryPoint(name="aws", value="gherkai_missing_provider.cli:Provider", group=dp.PROVIDER_GROUP)
     _patch_eps(monkeypatch, broken)
-    assert cli_exit(capsys, ["deploy", "--prefix", "vfy-", "--region", "us-east-1"]) == Exit(2, "", (
+    assert cli_exit(["deploy", "--prefix", "vfy-", "--region", "us-east-1"]) == Exit(2, "", (
         "部署 provider 'aws' 加载失败（entry point gherkai_missing_provider.cli:Provider）：ModuleNotFoundError: "
         "No module named 'gherkai_missing_provider'——装了但不可用（版本不匹配？半装？），重装 `gherkai[deploy-aws]` 或 --provider 换一个。\n"))
 
 
-def test_deploy_asks_for_the_provider_option_when_several_providers_are_installed(monkeypatch, capsys):
+def test_deploy_asks_for_the_provider_option_when_several_providers_are_installed(monkeypatch):
     """`gherkai deploy --prefix … --region …`、装着两个部署 provider（发现结果里是两个真实的 entry point，都没有被加载）、没有给
     `--provider`：deploy 接受这个选项，说明请人用它指名（doctor 上的同一句只讲部署时怎样指名，见 test_doctor_sides.py）。整份出口比。"""
     from importlib.metadata import EntryPoint
 
     _patch_eps(monkeypatch, *(EntryPoint(name=name, value=f"gherkai_missing_provider_{name}.cli:Provider", group=dp.PROVIDER_GROUP)
                               for name in ("aws", "gcp")))
-    assert cli_exit(capsys, ["deploy", "--prefix", "vfy-", "--region", "us-east-1"]) == Exit(
+    assert cli_exit(["deploy", "--prefix", "vfy-", "--region", "us-east-1"]) == Exit(
         2, "", "装了多个部署 provider（aws, gcp）：用 --provider <名> 指定其一。\n")
 
 

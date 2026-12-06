@@ -3,9 +3,9 @@
 点名情形的用例要从使用者所用的入口进入，把出口整份与测试里写出的期望相比（docs/ai-eng/peer-review.md 第一节「代码关口」条）。这里给出
 各种入口的取法，使一条用例写成一次整份相等：
 
-- 命令行（部署命令同此）：`cli_exit(capsys, argv) == Exit(退出码, 标准输出, 标准错误)`；--json 的标准输出经 `json_doc` 读成值再比。
-  本机的发行版本由 `installed_as` 定在包元数据这一层。
-- Lambda：`lambda_exit(capsys, handler, event, None) == LambdaExit(返回值或 Raised, 标准输出各行, 标准错误各行, 日志记录)`。
+- 命令行（部署命令同此）：`cli_exit(argv) == Exit(退出码, 标准输出, 标准错误)`，要给标准输入时 `cli_exit(argv, stdin=字节)`；--json 的
+  标准输出经 `json_doc` 读成值再比。本机的发行版本由 `installed_as` 定在包元数据这一层。
+- Lambda：`lambda_exit(handler, event, None) == LambdaExit(返回值或 Raised, 标准输出各行, 标准错误各行, 日志记录)`。
 - 公开函数：`outcome(fn, *args) == 返回值`，或 `== Raised(异常类型, 整句)`。
 - Nova Act 的 worker 子进程：`novaact_worker_exit(*args, stdin=..., env=...) == WorkerExit(退出码, 标准输出, 标准错误)`；Midscene 的
   worker 在它自己的测试里取，见 engines/midscene/testing/worker-exit.mts。
@@ -13,6 +13,39 @@
   用例把整份序列与写出的期望相比。
 - 人读输出里的表格与树：`parse_output(out) == [行, Table(表头, 各行), Tree(节点), …]`；只比单元格与节点的文字，不比空格数、框线与
   引导线字符（ADR 0047 的测试约定）。
+
+命令行与 Lambda 的入口在测试进程里执行（`cli_exit` 调命令行的 `main`，`lambda_exit` 调 handler），两者取出口的办法相同：
+
+- 两条流在文件描述符一层取。执行期间描述符 1、2 接到辅助自己的临时文件，0 接空设备（`cli_exit` 给了 `stdin` 时接上给出的字节），结束
+  后复原；`sys.stdin`、`sys.stdout`、`sys.stderr` 换成建在这三个描述符上的文本流，照解释器在标准流是管道、编码 UTF-8 时的做法：标准
+  输出写不出的字符即抛出编码错误，标准错误把它写成反斜杠转义、按行冲出。所以经 `print`、`sys.stdout` 与 `sys.stderr`、日志写出的，
+  直接写描述符 1、2 的，命令起的子进程继承这两个描述符写出的，都取得到；命令行入口对两条流做的设置（`console.escape_unencodable_output`
+  等）作用在这两个流上。执行之后两条流按 UTF-8 严格解码，解码不了即抛出。
+- 改接的是整个进程的描述符与标准流：执行期间别的线程（用例自己的线程、命令起的线程）经这些途径写出的，同样算进这一次。各次执行按进入时
+  保存的那一份复原，两次在时间上交叠时复原的先后对不上，进程的描述符、标准流与钩子会停在错的状态，所以同一时刻只容一次执行：已有一次
+  没有结束（在另一个线程里，或在同一个线程里嵌套进入）时进入即抛出 RuntimeError，不动任何状态。单独使用的
+  `logging_without_test_handlers` 同样改整个进程的日志处理器：另一个线程里有一次执行或一段这样的块没有结束时，进入它同样抛出；同一个
+  线程里它可以嵌在执行之中、执行也可以嵌在它之中（后进先出，复原的先后对得上）。
+- 日志：执行期间摘掉测试框架挂在各 logger 上的处理器，结束后挂回，于是真实进程的缺省规则照常生效：沿 logger 链找不到处理器的 WARNING
+  及以上的记录由 `logging.lastResort` 写到标准错误（只写消息），调用过 `logging.basicConfig` 之后按它的格式写。根 logger 的处理器与
+  级别在结束时复原（`basicConfig` 加上的处理器绑着这次执行的标准错误）。`lambda_exit` 另在根 logger 上挂一个不设级别的记录器，记下到达
+  根的每一条：Lambda 的运行时在根上挂的处理器不设级别。所以在 `lambda_exit` 里落到 `lastResort` 的只有不向上传播、自己又没有处理器的
+  logger 的记录，`basicConfig` 见根上已有处理器、什么也不加。
+- 三条途径另核：警告（执行期间装上真实进程的缺省过滤器，被它过滤掉的不算）、线程里没有处理的异常、无处可抛的异常。真实进程把这三种写
+  到标准错误上，测试进程里它们被测试框架收走，辅助不把它们写进 `err`；执行期间出现任何一条，入口返回之后辅助以 `pytest.fail` 让用例
+  失败，说明逐条列出种类、内容与出处。生产代码不经这三条途径输出（ADR 0041 决策三「往终端写字的办法是一张名单」，护栏是
+  `test_output_channels.py`）。
+- Ctrl-C（KeyboardInterrupt）从入口抛出时同样 `pytest.fail`，不中止整个测试会话；别的异常照常抛出（`lambda_exit` 把 Exception 记为
+  `Raised`，别的 BaseException 照常抛出）。没有返回出口时（三条途径上有输出、Ctrl-C、照常抛出的异常），至此取到的两条流写回测试进程
+  的标准输出与标准错误：用例失败时测试框架显示它们，入口抛出异常时要核对两条流的用例从 capsys 读。
+- 执行到某一步时已经写出了什么：布置的替身里调用 `written_so_far()`，读而不取走。
+- 标准流之上的替身：执行之前或执行期间有替身装在某个标准流之上（`StreamLayer`，如 `_inline_children` 按线程分流的流）时，辅助不换掉
+  它，只换它最底下那一层的去向，结束时那一层的去向改回执行之前的流、替身留着。
+
+取不到的：入口返回之后才写出的（仍在执行的线程与子进程、atexit 登记的函数、解释器退出时的收尾），入口返回之后的垃圾回收里无处可抛的
+异常，以及名单之外的两种：模块导入时取走留用的标准流写出的，经 `sys.__stdout__`、`sys.__stderr__` 写出而到入口返回之后才冲出的。
+不仿真的：入口之外的那一段进程，即入口脚本、未捕获异常的回溯与退出码（这里以异常抛给用例），以及真实进程把退出码截成低 8 位（这里原样
+给出 SystemExit 带的整数）。
 
 别的包的测试经 `sys.path` 导入这个文件（与 `_doc_rules.py` 的复用方式相同），例如 deploy_aws/tests 下：
 
@@ -25,21 +58,329 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import logging
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
+import warnings
 from typing import Any, Callable, Mapping, NamedTuple, Sequence
 from urllib.parse import unquote, urlsplit
 
 __all__ = [
-    "Exit", "cli_exit", "installed_as", "Raised", "outcome", "Logged", "LambdaExit", "lambda_exit", "WorkerExit", "worker_env",
-    "process_exit", "novaact_worker_exit", "json_lines", "json_doc", "AwsRequest", "aws_requests", "FileOpen", "opened_files", "Table",
-    "Tree", "FoldedCell", "parse_table", "parse_tree", "parse_output",
+    "Exit", "cli_exit", "installed_as", "Raised", "outcome", "Logged", "LambdaExit", "lambda_exit", "StreamLayer", "written_so_far",
+    "logging_without_test_handlers", "WorkerExit", "worker_env", "process_exit", "novaact_worker_exit", "json_lines", "json_doc",
+    "AwsRequest", "aws_requests", "FileOpen", "opened_files", "Table", "Tree", "FoldedCell", "parse_table", "parse_tree",
+    "parse_output",
 ]
+
+
+# ── 命令行与 Lambda 的执行环境 ────────────────────────────────────────────────
+
+class StreamLayer:
+    """装在某个标准流之上的一层替身：自己处理一部分写入，其余转交给底下的流 `base`（`_inline_children` 按线程分流的流即是）。
+    `cli_exit` 与 `lambda_exit` 执行期间不换掉这一层，只把这条链最底下那一层的 `base` 换成辅助自己的流，结束时改回执行之前的流。"""
+
+    base: Any
+
+
+class _Slot:
+    """一个标准流（`sys.stdin`、`sys.stdout`、`sys.stderr` 之一）在执行期间改接到 `ours`，`restore` 复原。"""
+
+    def __init__(self, name: str, ours: io.TextIOWrapper) -> None:
+        self.name, self.ours = name, ours
+        current = getattr(sys, name)
+        bottom = None
+        while isinstance(current, StreamLayer):
+            bottom, current = current, current.base
+        self.before = current
+        if bottom is None:
+            setattr(sys, name, ours)
+        else:
+            bottom.base = ours
+
+    def restore(self) -> None:
+        current = getattr(sys, self.name)
+        while isinstance(current, StreamLayer) and current.base is not self.ours:
+            current = current.base
+        if isinstance(current, StreamLayer):   # 执行之前或执行期间装上的替身：它的去向改回执行之前的流，替身留着
+            current.base = self.before
+        else:
+            setattr(sys, self.name, self.before)
+
+
+def _process_streams() -> tuple[io.TextIOWrapper, io.TextIOWrapper, io.TextIOWrapper]:
+    """照解释器在标准流是管道、编码 UTF-8 时的做法在描述符 0、1、2 上建三个文本流：标准输出写不出的字符抛出编码错误、写满缓冲才冲出；
+    标准错误写成反斜杠转义、按行冲出；换行符原样写出。描述符归辅助管，关闭流时不关描述符。"""
+    streams = []
+    for fd, name, errors in ((0, "<stdin>", "strict"), (1, "<stdout>", "strict"), (2, "<stderr>", "backslashreplace")):
+        raw = io.FileIO(fd, "r" if fd == 0 else "w", closefd=False)
+        raw.name = name
+        buffered = io.BufferedReader(raw) if fd == 0 else io.BufferedWriter(raw)
+        streams.append(io.TextIOWrapper(buffered, encoding="utf-8", errors=errors, newline="\n", line_buffering=fd == 2))
+    return streams[0], streams[1], streams[2]
+
+
+# 捕获用的临时文件放在模块导入时的系统临时目录里：用例把 `tempfile.tempdir` 换成自己的目录时，这些文件不落进它观察的目录
+_CAPTURE_DIR = tempfile.gettempdir()
+
+
+class _Holder(NamedTuple):
+    """正在改测试进程状态的一段：所在的线程（标识与名字）、哪个辅助；是一次执行时带着它的 `_Stdio`，单独使用的
+    `logging_without_test_handlers` 为 None。"""
+    thread: int
+    thread_name: str
+    helper: str
+    stdio: "_Stdio | None"
+
+
+_HOLDERS: list[_Holder] = []   # 正在改测试进程状态的各段，按进入的先后；其中的执行至多一次（`written_so_far` 读它）
+_HOLDERS_LOCK = threading.Lock()
+
+
+def _hold(helper: str, stdio: "_Stdio | None") -> _Holder:
+    """登记一段改测试进程状态的块（规则见模块头）：另一个线程里有一段没有结束，或要登记的是一次执行而同一个线程里已有一次执行没有结束，
+    即抛出 RuntimeError，不登记、不动任何状态。"""
+    me = threading.current_thread()
+    with _HOLDERS_LOCK:
+        for other in _HOLDERS:
+            if other.thread != me.ident:
+                raise RuntimeError(
+                    f"{helper} 改的是整个测试进程的状态：线程 {other.thread_name} 里的 {other.helper} 还没有结束，线程 {me.name} "
+                    "不能同时进入。改测试进程状态的各段在时间上不能交叠。")
+            if stdio is not None and other.stdio is not None:
+                raise RuntimeError(
+                    f"{helper} 改的是整个测试进程的状态：这个线程（{me.name}）里的一次 {other.helper} 还没有结束，它之中不能再开始一次"
+                    "执行。")
+        holder = _Holder(me.ident, me.name, helper, stdio)
+        _HOLDERS.append(holder)
+    return holder
+
+
+def _unhold(holder: _Holder) -> None:
+    with _HOLDERS_LOCK:
+        _HOLDERS.remove(holder)
+
+
+class _Stdio:
+    """执行期间的三个描述符与三个标准流（见模块头）。退出之后 `out`、`err` 是两条流的全文（按 UTF-8 严格解码）。
+
+    改接的是整个进程的状态，按「进入时保存的那一份」复原：进入时先经 `_hold` 登记，与别的段交叠时即抛出 RuntimeError，不动任何状态；
+    复原之后才撤下登记。"""
+
+    def __init__(self, helper: str, stdin: bytes | None) -> None:
+        self._helper, self._stdin = helper, stdin
+        self.out = self.err = ""
+
+    def __enter__(self) -> "_Stdio":
+        self._holder = _hold(self._helper, self)
+        try:
+            self._enter()
+        except BaseException:
+            _unhold(self._holder)
+            raise
+        return self
+
+    def _enter(self) -> None:
+        _IN_HOOK.active = True   # 辅助自己的打开不算被观察的打开（`opened_files`）
+        try:
+            self._files = [open(os.devnull, "rb") if self._stdin is None else tempfile.TemporaryFile(dir=_CAPTURE_DIR),
+                           tempfile.TemporaryFile(dir=_CAPTURE_DIR), tempfile.TemporaryFile(dir=_CAPTURE_DIR)]
+        finally:
+            _IN_HOOK.active = False
+        if self._stdin is not None:
+            self._files[0].write(self._stdin)
+            self._files[0].seek(0)
+        for stream in (sys.stdout, sys.stderr):   # 执行之前缓冲着的输出写到原来的去向
+            with contextlib.suppress(Exception):
+                stream.flush()
+        self._saved = [os.dup(fd) for fd in (0, 1, 2)]
+        try:
+            for fd, f in zip((0, 1, 2), self._files):
+                os.dup2(f.fileno(), fd)
+            self.stdin, self.stdout, self.stderr = streams = _process_streams()
+        except BaseException:
+            self._restore_descriptors()
+            raise
+        self._slots = [_Slot(name, stream) for name, stream in zip(("stdin", "stdout", "stderr"), streams)]
+
+    def _restore_descriptors(self) -> None:
+        for fd, saved in zip((0, 1, 2), self._saved):
+            os.dup2(saved, fd)
+            os.close(saved)
+        for f in self._files:
+            f.close()
+
+    def written(self) -> tuple[str, str]:
+        """至此写出的两条流的全文（按 UTF-8 严格解码）：先冲出两个标准流，读而不取走。"""
+        for stream in (self.stdout, self.stderr):
+            stream.flush()
+        return tuple(os.pread(f.fileno(), os.fstat(f.fileno()).st_size, 0).decode("utf-8") for f in self._files[1:])
+
+    def __exit__(self, *exc_info: Any) -> None:
+        try:
+            for stream in (self.stdout, self.stderr):
+                with contextlib.suppress(Exception):
+                    stream.flush()
+            for slot in reversed(self._slots):
+                slot.restore()
+            for stream in (self.stdin, self.stdout, self.stderr):   # 还拿着它们的线程此后写入即报错，不写进复原之后的描述符
+                with contextlib.suppress(Exception):
+                    stream.close()
+            captured = []
+            for f in self._files[1:]:
+                f.seek(0)
+                captured.append(f.read())
+        finally:
+            try:
+                self._restore_descriptors()
+            finally:
+                _unhold(self._holder)   # 复原之后才让下一段进入
+        self.out, self.err = (data.decode("utf-8") for data in captured)
+
+
+def written_so_far() -> tuple[str, str]:
+    """`cli_exit` 或 `lambda_exit` 执行期间调用：两条流至此写出的全文 (标准输出, 标准错误)，读而不取走，执行结束时的出口里照样有它们；
+    与出口一样按 UTF-8 严格解码，解码不了即抛出。用例要核对命令执行到某一步时已经写出了什么，在布置的替身里调用它。不在执行期间调用
+    （只在单独使用的 `logging_without_test_handlers` 块里也算不在）即抛出 RuntimeError。
+
+    例：替身里 `calls.append(("schedule", *written_so_far()))`，之后 `assert calls == [("schedule", "", "plan: 1 job(s) …\n")]`
+    """
+    with _HOLDERS_LOCK:
+        stdio = next((holder.stdio for holder in _HOLDERS if holder.stdio is not None), None)
+    if stdio is None:
+        raise RuntimeError("written_so_far 只在 cli_exit 或 lambda_exit 执行期间可用")
+    return stdio.written()
+
+
+def _is_test_log_handler(handler: logging.Handler) -> bool:
+    return type(handler).__module__ == "_pytest.logging"
+
+
+@contextlib.contextmanager
+def logging_without_test_handlers():
+    """在 with 块里摘掉测试框架挂在各 logger 上的处理器，结束后挂回；根 logger 的处理器与级别在结束时复原。块里的日志照真实进程的缺省
+    规则写出（见模块头）。`cli_exit` 与 `lambda_exit` 在执行期间用它；入口返回之后仍在执行的后台进程替身（`_inline_children`）要照真实
+    进程写日志时，用例在等它的那一段用它。改的是整个进程的日志处理器：另一个线程里有一次执行或一段这样的块没有结束时进入即抛出
+    RuntimeError，不动任何状态（见模块头）。
+
+    例：`with logging_without_test_handlers(): inline_children.settle()`
+    """
+    holder = _hold("logging_without_test_handlers", None)
+    try:
+        root = logging.getLogger()
+        root_handlers, root_level = list(root.handlers), root.level
+        removed: list[tuple[logging.Logger, logging.Handler]] = []
+        for logger in [root, *(lg for lg in list(logging.Logger.manager.loggerDict.values()) if isinstance(lg, logging.Logger))]:
+            for handler in list(logger.handlers):
+                if _is_test_log_handler(handler):
+                    logger.removeHandler(handler)
+                    removed.append((logger, handler))
+        try:
+            yield
+        finally:
+            for handler in list(root.handlers):
+                root.removeHandler(handler)
+            for handler in root_handlers:
+                root.addHandler(handler)
+            root.setLevel(root_level)
+            for logger, handler in removed:
+                if logger is not root:
+                    logger.addHandler(handler)
+    finally:
+        _unhold(holder)
+
+
+# 真实进程（不带 -W、PYTHONWARNINGS 与 -X dev）的缺省警告过滤器；test_exits.py 与真实子进程的 `warnings.filters` 核对
+_PROCESS_WARNING_FILTERS = [
+    ("default", None, DeprecationWarning, "__main__", 0),
+    ("ignore", None, DeprecationWarning, None, 0),
+    ("ignore", None, PendingDeprecationWarning, None, 0),
+    ("ignore", None, ImportWarning, None, 0),
+    ("ignore", None, ResourceWarning, None, 0),
+]
+
+
+def _where(tb: Any) -> str:
+    """回溯最里面那一帧的文件与行号；没有回溯时说没有。"""
+    if tb is None:
+        return "没有回溯"
+    while tb.tb_next is not None:
+        tb = tb.tb_next
+    return f"{tb.tb_frame.f_code.co_filename}:{tb.tb_lineno}"
+
+
+def _described(exc_type: Any, exc: BaseException | None) -> str:
+    return f"{getattr(exc_type, '__name__', exc_type)}: {exc}" if exc is not None else str(getattr(exc_type, "__name__", exc_type))
+
+
+class _Routes:
+    """执行期间另核的三条途径（见模块头）：`found` 按出现的先后记下真实进程会显示的每一条，记的是写成的说明，不留异常对象。"""
+
+    def __init__(self) -> None:
+        self.found: list[str] = []
+
+    def __enter__(self) -> "_Routes":
+        self._warnings = warnings.catch_warnings()
+        self._warnings.__enter__()
+        warnings.resetwarnings()
+        warnings.filters.extend(_PROCESS_WARNING_FILTERS)
+        warnings.showwarning = self._warning
+        self._hooks = (threading.excepthook, sys.unraisablehook)
+        threading.excepthook, sys.unraisablehook = self._thread_exception, self._unraisable
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        threading.excepthook, sys.unraisablehook = self._hooks
+        self._warnings.__exit__(None, None, None)
+
+    def _warning(self, message, category, filename, lineno, file=None, line=None) -> None:
+        self.found.append(f"警告 {category.__name__}: {message}（出处 {filename}:{lineno}）")
+
+    def _thread_exception(self, args: Any) -> None:
+        if args.exc_type is SystemExit:   # 解释器缺省的钩子对它不显示
+            return
+        name = args.thread.name if args.thread is not None else "（已不在）"
+        self.found.append(f"线程 {name} 里没有处理的异常 {_described(args.exc_type, args.exc_value)}"
+                          f"（出处 {_where(args.exc_traceback)}）")
+
+    def _unraisable(self, unraisable: Any) -> None:
+        head = unraisable.err_msg or "Exception ignored in"
+        if unraisable.object is not None:
+            head = f"{head}: {unraisable.object!r}"
+        self.found.append(f"无处可抛的异常 {_described(unraisable.exc_type, unraisable.exc_value)}（{head}；出处 "
+                          f"{_where(unraisable.exc_traceback)}）")
+
+    def fail_if_any(self, helper: str, raised: BaseException | None) -> None:
+        if not self.found:
+            return
+        import pytest
+
+        after = "" if raised is None else f"\n入口随后抛出 {_described(type(raised), raised)}。"
+        pytest.fail(f"{helper} 执行期间，入口经警告、线程里没有处理的异常或无处可抛的异常写出了 {len(self.found)} 条输出；真实进程把"
+                    "它们写到标准错误上，这里不计入标准错误，用例因此失败：\n"
+                    + "\n".join(f"- {item}" for item in self.found) + after)
+
+
+def _end_without_an_exit(helper: str, raised: BaseException | None, routes: _Routes, stdio: _Stdio) -> None:
+    """入口没有正常结束、或三条途径上有输出时，不返回出口：至此取到的两条流写回测试进程的标准输出与标准错误（用例失败时测试框架显示
+    它们；入口抛出异常时要核对两条流的用例从 capsys 读），再按三条途径、Ctrl-C、别的异常的先后让用例失败或抛出。"""
+    if raised is None and not routes.found:
+        return
+    sys.stdout.write(stdio.out)
+    sys.stderr.write(stdio.err)
+    routes.fail_if_any(helper, raised)
+    if isinstance(raised, KeyboardInterrupt):
+        import pytest
+
+        pytest.fail(f"{helper} 执行的入口没有在自己之内处理 Ctrl-C：KeyboardInterrupt 从入口抛出（真实进程这时打出回溯、以 SIGINT 结束）。"
+                    f"至此的标准输出是 {stdio.out!r}，标准错误是 {stdio.err!r}")
+    if raised is not None:
+        raise raised
 
 
 # ── 命令行 ────────────────────────────────────────────────────────────────────
@@ -60,56 +401,32 @@ def _exit_status(value: object) -> tuple[int, str]:
     return 1, f"{value}\n"
 
 
-class _LastResortStderr(logging.Handler):
-    """在测试进程里重现真实 CLI 进程的 `logging.lastResort`：真实进程没有配置任何日志处理器，WARNING 及以上的记录在沿 logger 链找不到
-    处理器时由它写到当时的标准错误（只写消息，带异常时接着写回溯）。测试进程的根 logger 上有 pytest 的处理器，lastResort 不再生效，
-    这些行就到不了 capsys，所以在 main 执行期间挂在根 logger 上补写。链上（根以外）已有处理器的记录在真实进程里由那些处理器处理
-    （例如 botocore 自己挂的空处理器），这里同样不写。"""
+def cli_exit(argv: Sequence[str], *, stdin: bytes | None = None) -> Exit:
+    """从命令行的 main 进入执行一次 `gherkai <argv>`，取回整份出口（怎样取、取不到什么、三条途径怎样核，见模块头）。
 
-    def __init__(self) -> None:
-        super().__init__(logging.WARNING)
-        self.setFormatter(logging.Formatter("%(message)s"))
+    `stdin` 是交给命令的标准输入的字节，不给即空设备。main 的返回值与它抛出的 SystemExit（argparse 报错与 --help 以它结束）按真实进程
+    `sys.exit(main())` 的规则折成退出码，文字形态的退出值写到标准错误；Ctrl-C 与三条途径上的输出让用例失败；别的异常照常抛出。没有返回
+    出口时，至此取到的两条流写回测试进程的标准输出与标准错误（用例失败时测试框架显示它们，入口抛出异常时要核对两条流的用例从 capsys
+    读）。部署命令同样从这里进入：`cli_exit(["deploy", "--prefix", "vfy-", ...])` 经 main 加载已安装的部署 provider。
 
-    def emit(self, record: logging.LogRecord) -> None:
-        logger: logging.Logger | None = logging.getLogger(record.name)
-        while logger is not None and logger is not logging.root:
-            if logger.handlers:
-                return
-            logger = logger.parent if logger.propagate else None
-        sys.stderr.write(self.format(record) + "\n")
-
-
-@contextlib.contextmanager
-def _handler_on_root(handler: logging.Handler):
-    logging.root.addHandler(handler)
-    try:
-        yield handler
-    finally:
-        logging.root.removeHandler(handler)
-
-
-def cli_exit(capture, argv: Sequence[str]) -> Exit:
-    """从命令行的 main 进入执行一次 `gherkai <argv>`，取回整份出口。
-
-    `capture` 是 pytest 的 capsys（或 capfd：命令起的子进程直接写继承来的描述符时用它）。调用之前已捕获的输出属于准备阶段，先读掉、
-    不计入。main 的返回值与它抛出的 SystemExit（argparse 报错与 --help 以它结束）按真实进程 `sys.exit(main())` 的规则折成退出码；
-    别的异常照常抛出，用例因此失败。执行期间按真实进程的规则补写 WARNING 及以上的日志记录（`_LastResortStderr`），它们是使用者在
-    终端上看得到的标准错误。部署命令同样从这里进入：`cli_exit(capsys, ["deploy", "--prefix", "vfy-", ...])` 经 main 加载已安装的部署
-    provider。
-
-    例：`assert cli_exit(capsys, ["status", "r1", "--report-dir", str(reports)]) == Exit(2, "", "run r1 的……\\n")`
+    例：`assert cli_exit(["status", "r1", "--report-dir", str(reports)]) == Exit(2, "", "run r1 的……\\n")`
     """
     import gherkai_cli.__main__ as cli_main
 
-    capture.readouterr()
-    with _handler_on_root(_LastResortStderr()):
-        try:
-            returned: object = cli_main.main(list(argv))
-        except SystemExit as exc:
-            returned = exc.code
-    code, extra = _exit_status(returned)
-    cap = capture.readouterr()
-    return Exit(code, cap.out, cap.err + extra)
+    raised: BaseException | None = None
+    with _Stdio("cli_exit", stdin) as stdio:
+        with logging_without_test_handlers(), _Routes() as routes:
+            try:
+                returned: object = cli_main.main(list(argv))
+            except SystemExit as exc:
+                returned = exc.code
+            except BaseException as exc:  # noqa: BLE001 —— 复原之后再交给下面分流
+                raised, returned = exc, None
+        if raised is None:
+            code, extra = _exit_status(returned)
+            stdio.stderr.write(extra)
+    _end_without_an_exit("cli_exit", raised, routes, stdio)
+    return Exit(code, stdio.out, stdio.err)
 
 
 def installed_as(monkeypatch, release: str | None) -> None:
@@ -117,7 +434,7 @@ def installed_as(monkeypatch, release: str | None) -> None:
     时它抛出 PackageNotFoundError，即 gherkai 没有装成包。CLI 读自身版本的那一层（`_installed_version`）照常执行，取不到时显示什么、写下
     什么由它决定，用例因此观察得到；别的包的版本照旧取真实的值。
 
-    例：`installed_as(monkeypatch, None)` 之后 `cli_exit(capsys, ["list-runs", "--json"])` 的顶层 cli_version 是 null。
+    例：`installed_as(monkeypatch, None)` 之后 `cli_exit(["list-runs", "--json"])` 的顶层 cli_version 是 null。
     """
     import importlib.metadata as metadata
 
@@ -160,11 +477,12 @@ class Logged(NamedTuple):
 
 
 class _LambdaLog(logging.Handler):
-    """收下这次调用里到达根 logger、级别在 WARNING 及以上的记录。Lambda 的 Python 运行时在根 logger 上挂自己的处理器、级别保持缺省的
-    WARNING，所以各 logger 传上来的这些记录都进日志；日志行里的时刻、请求标识与回溯的文件位置每次不同，这里按要素记下。"""
+    """收下这次调用里到达根 logger 的每一条记录，不设级别：Lambda 的 Python 运行时在根 logger 上挂自己的处理器、不设级别，各 logger
+    传上来的记录都进日志（哪些记录产生出来，照常由各 logger 的级别决定）。日志行里的时刻、请求标识与回溯的文件位置每次不同，这里按要素
+    记下。"""
 
     def __init__(self) -> None:
-        super().__init__(logging.WARNING)
+        super().__init__()
         self.records: list[Logged] = []
 
     def emit(self, record: logging.LogRecord) -> None:
@@ -189,20 +507,29 @@ def _lines(text: str) -> list[str]:
     return (text[:-1] if text.endswith("\n") else text).split("\n")
 
 
-def lambda_exit(capture, handler: Callable[..., Any], *args: Any, **kwargs: Any) -> LambdaExit:
-    """调用一次 Lambda handler（或用例包好的零参数入口），取回这一次调用的整份出口。
+def lambda_exit(handler: Callable[..., Any], *args: Any, **kwargs: Any) -> LambdaExit:
+    """调用一次 Lambda handler（或用例包好的零参数入口），取回这一次调用的整份出口（怎样取、三条途径怎样核，见模块头）。
 
-    `capture` 是 capsys 或 capfd；调用之前已捕获的输出先读掉、不计入。handler 抛出 Exception 时返回值记为 `Raised`（Lambda 把它当这次
-    调用失败）。标准输出与标准错误按 \\n 切成行，不筛行、不去空行。
+    handler 抛出 Exception 时返回值记为 `Raised`（Lambda 把它当这次调用失败）；Ctrl-C 与三条途径上的输出让用例失败，别的 BaseException
+    照常抛出。标准输出与标准错误按 \\n 切成行，不筛行、不去空行。
 
-    例：`assert lambda_exit(capsys, reconciler.handler, {"Records": [rec]}, None) == LambdaExit({"ok": True, "runs": ["run-1"]},
+    例：`assert lambda_exit(reconciler.handler, {"Records": [rec]}, None) == LambdaExit({"ok": True, "runs": ["run-1"]},
     ["skip: run run-1 的……"], [], [])`
     """
-    capture.readouterr()
-    with _handler_on_root(_LambdaLog()) as log:
-        value = outcome(handler, *args, **kwargs)
-    cap = capture.readouterr()
-    return LambdaExit(value, _lines(cap.out), _lines(cap.err), list(log.records))
+    log = _LambdaLog()
+    raised: BaseException | None = None
+    value: Any = None
+    with _Stdio("lambda_exit", None) as stdio:
+        with logging_without_test_handlers(), _Routes() as routes:
+            logging.getLogger().addHandler(log)
+            try:
+                value = handler(*args, **kwargs)
+            except Exception as exc:  # noqa: BLE001 —— 异常本身就是要比对的出口
+                value = Raised(type(exc), str(exc))
+            except BaseException as exc:  # noqa: BLE001 —— 复原之后再交给下面分流
+                raised = exc
+    _end_without_an_exit("lambda_exit", raised, routes, stdio)
+    return LambdaExit(value, _lines(stdio.out), _lines(stdio.err), list(log.records))
 
 
 # ── worker 子进程 ────────────────────────────────────────────────────────────
@@ -393,7 +720,7 @@ def opened_files(root: str | os.PathLike):
     """在 with 块里记下 root 之下每一次文件的打开（内建 open、io.open、os.open，与 SQLite 的连接），按打开的先后；经审计事件观察，
     C 扩展里的打开同样记到（SQLite 连接之后在它自己内部打开的日志与共享内存文件不记）。所有线程里的打开都算。
 
-    例：`with opened_files(reports) as opens: got = cli_exit(capsys, [...])` …… `assert opens == [FileOpen("r1/run_meta.json", "r")]`
+    例：`with opened_files(reports) as opens: got = cli_exit([...])` …… `assert opens == [FileOpen("r1/run_meta.json", "r")]`
     """
     global _AUDIT_HOOK_ADDED
     if not _AUDIT_HOOK_ADDED:

@@ -244,7 +244,7 @@ def _template(aws: workers.Aws, prefix: str, engine: str, *, container: str) -> 
 # ---- push-worker 给出的命令 ----
 
 @pytest.mark.parametrize("locator, env, where, shown", RESOURCE_LOCATORS)
-def test_set_default_warning_gives_a_push_command_for_the_other_engine_on_the_same_backend(monkeypatch, capsys, locator, env, where,
+def test_set_default_warning_gives_a_push_command_for_the_other_engine_on_the_same_backend(monkeypatch, locator, env, where,
                                                                                          shown):
     """push-worker --set-default 推送成功、在另一个引擎上没有读到有效登记：警告里那一行推送命令是 deploy 下的 push-worker，推的是
     另一个引擎上的同名 variant、不再设默认指针，带 `--provider aws` 与这条 push-worker 解析出的前缀、region 与 profile（命令里没有给
@@ -256,7 +256,7 @@ def test_set_default_warning_gives_a_push_command_for_the_other_engine_on_the_sa
         aws.ecr.create_repository(repositoryName=f"{prefix}novaact-worker")
         _template(aws, prefix, "novaact", container="novaact-worker")
         _set_env(monkeypatch, env)
-        got = rig.run(capsys, shlex.split(f"deploy push-worker {IMAGE} --engine novaact --variant smoke --set-default {locator}"))
+        got = rig.run(shlex.split(f"deploy push-worker {IMAGE} --engine novaact --variant smoke --set-default {locator}"))
     command = f"gherkai deploy --provider aws push-worker {shown} <镜像> --engine midscene --variant smoke"
     assert got == Exit(0, (
         "默认指针已设为 smoke（提交时不给 --worker-variant 即用它）\n"
@@ -274,7 +274,7 @@ def test_set_default_warning_gives_a_push_command_for_the_other_engine_on_the_sa
 
 
 @pytest.mark.parametrize("locator, env, where, shown", RESOURCE_LOCATORS)
-def test_push_into_a_template_without_the_container_gives_a_deploy_command_on_the_same_backend(monkeypatch, capsys, locator, env,
+def test_push_into_a_template_without_the_container_gives_a_deploy_command_on_the_same_backend(monkeypatch, locator, env,
                                                                                              where, shown):
     """push-worker 推送之后从模板注册 revision，模板里没有本引擎的 container：以退出码 2 结束，请部署方重新运行的是真部署，带
     `--provider aws` 与这条 push-worker 解析出的前缀、region 与 profile。整份输出逐字比。"""
@@ -285,7 +285,7 @@ def test_push_into_a_template_without_the_container_gives_a_deploy_command_on_th
         aws.ecr.create_repository(repositoryName=f"{prefix}novaact-worker")
         arn = _template(aws, prefix, "novaact", container="renamed")
         _set_env(monkeypatch, env)
-        got = rig.run(capsys, shlex.split(f"deploy push-worker {IMAGE} --engine novaact --variant smoke {locator}"))
+        got = rig.run(shlex.split(f"deploy push-worker {IMAGE} --engine novaact --variant smoke {locator}"))
     assert rig.aws_built == [where[1:]]
     command = f"gherkai deploy --provider aws {shown} …"
     assert got == Exit(2, (
@@ -295,14 +295,14 @@ def test_push_into_a_template_without_the_container_gives_a_deploy_command_on_th
 
 
 @pytest.mark.parametrize("locator, env, where, shown", LOCATORS)
-def test_delete_worker_placeholder_gives_a_list_workers_command_on_the_same_backend(monkeypatch, capsys, locator, env, where, shown):
+def test_delete_worker_placeholder_gives_a_list_workers_command_on_the_same_backend(monkeypatch, locator, env, where, shown):
     """delete-worker 尚未提供：从命令行入口执行，给出的 list-workers 带前端选中的 provider 名与这条命令解析出的前缀、region 与 profile
     （命令里没有给 `--provider`，前端按唯一装上的 entry point 填进交给 provider 的 Namespace），是 deploy 下的 list-workers。整份输出
     逐字比。"""
     _set_env(monkeypatch, env)
     command = f"gherkai deploy --provider aws list-workers {shown}"
     with mock_aws():
-        got = DeployRig(release=RELEASE).run(capsys, shlex.split(f"deploy delete-worker {locator}"))
+        got = DeployRig(release=RELEASE).run(shlex.split(f"deploy delete-worker {locator}"))
     assert got == Exit(2, "", (
         "`delete-worker` 尚未提供。\n"
         "将来提供时会沿用 push-worker 的同一套清理规则（revision 退休满一段时间、且没有未结束的 run 仍在使用时才实际删除），"
@@ -314,7 +314,7 @@ def test_delete_worker_placeholder_gives_a_list_workers_command_on_the_same_back
 
 
 @pytest.mark.parametrize("locator, env, where, shown", LOCATORS)
-def test_list_workers_without_variants_gives_deploy_and_push_commands_on_the_same_backend(monkeypatch, capsys, locator, env, where,
+def test_list_workers_without_variants_gives_deploy_and_push_commands_on_the_same_backend(monkeypatch, locator, env, where,
                                                                                         shown):
     """list-workers 读到的后端还没有默认指针、两个引擎上都没有 variant：表头请部署方运行一次的是真部署，每个引擎下那一行另给一条推送
     这个引擎的命令（变体是读者填入的值，两组不同的填值各解析一次）。命令都带 `--provider aws` 与这条 list-workers 解析出的前缀、region
@@ -324,7 +324,7 @@ def test_list_workers_without_variants_gives_deploy_and_push_commands_on_the_sam
     with mock_aws():
         _seed(where)
         _set_env(monkeypatch, env)
-        got = rig.run(capsys, shlex.split(f"deploy list-workers {locator}"))
+        got = rig.run(shlex.split(f"deploy list-workers {locator}"))
     assert rig.aws_built == [where[1:]]
     deploy = f"gherkai deploy --provider aws {shown} …"
     pushes = {engine: f"gherkai deploy --provider aws push-worker {shown} <镜像> --engine {engine} --variant <名>"
@@ -377,7 +377,7 @@ def _closing(command: str) -> str:
 
 
 @pytest.mark.parametrize("locator, env, where, shown", LOCATORS)
-def test_dev_deploy_steps_give_push_reset_and_deploy_commands_on_the_same_backend(monkeypatch, capsys, locator, env, where, shown):
+def test_dev_deploy_steps_give_push_reset_and_deploy_commands_on_the_same_backend(monkeypatch, locator, env, where, shown):
     """开发版本的 deploy，cdk 成功之后的三步：跳过基础镜像同步的警告里推 base 的命令（引擎是读者填入的值）；默认指针读到不能用作
     variant 名的值时，警告里重设的命令是 push-worker 带 `--set-default`（引擎与变体是读者填入的值）；重派生读不到模板参数时，说明与
     收尾句里请部署方运行的是真部署。命令都带 `--provider aws` 与这次 deploy 解析出的前缀、region 与 profile，填值的各组各解析一次。
@@ -388,7 +388,7 @@ def test_dev_deploy_steps_give_push_reset_and_deploy_commands_on_the_same_backen
         rig = _front_rig(where, release=DEV)
         aws.ssm.put_parameter(Name=f"/{prefix}backend/worker-default", Value="latest", Type="String")
         _set_env(monkeypatch, env)
-        got = rig.run(capsys, shlex.split(f"deploy --vpc default {locator}"))
+        got = rig.run(shlex.split(f"deploy --vpc default {locator}"))
     assert rig.aws_built == [where[1:]]
     base = f"gherkai deploy --provider aws push-worker {shown} <镜像> --engine <e> --variant base"
     reset = f"gherkai deploy --provider aws push-worker {shown} <镜像> --engine <e> --variant <名> --set-default"
@@ -415,7 +415,7 @@ def test_dev_deploy_steps_give_push_reset_and_deploy_commands_on_the_same_backen
 
 
 @pytest.mark.parametrize("locator, env, where, shown", RESOURCE_LOCATORS)
-def test_rederive_from_a_template_without_the_container_gives_a_deploy_command_on_the_same_backend(monkeypatch, capsys, locator, env,
+def test_rederive_from_a_template_without_the_container_gives_a_deploy_command_on_the_same_backend(monkeypatch, locator, env,
                                                                                                  where, shown):
     """开发版本的 deploy 重派生一个记录着旧模板的 variant，当前模板里没有本引擎的 container、取不到 ECR 仓库：说明与收尾句里请部署方
     重新运行的是真部署，带 `--provider aws` 与这次 deploy 解析出的前缀、region 与 profile。整份输出逐字比。"""
@@ -431,7 +431,7 @@ def test_rederive_from_a_template_without_the_container_gives_a_deploy_command_o
                   "capabilities": {"engine": "novaact", "targets": [{"device": "desktop", "ui_kinds": ["web"]}]}}
         aws.ssm.put_parameter(Name=f"/{prefix}backend/worker-variant/novaact/login", Value=json.dumps(record), Type="String")
         _set_env(monkeypatch, env)
-        got = rig.run(capsys, shlex.split(f"deploy --vpc default {locator}"))
+        got = rig.run(shlex.split(f"deploy --vpc default {locator}"))
     assert rig.aws_built == [where[1:]]
     base = f"gherkai deploy --provider aws push-worker {shown} <镜像> --engine <e> --variant base"
     deploy = f"gherkai deploy --provider aws {shown} …"
@@ -446,7 +446,7 @@ def test_rederive_from_a_template_without_the_container_gives_a_deploy_command_o
 
 
 @pytest.mark.parametrize("locator, env, where, shown", LOCATORS)
-def test_release_deploy_without_a_container_engine_gives_the_closing_command_on_the_same_backend(monkeypatch, capsys, locator, env,
+def test_release_deploy_without_a_container_engine_gives_the_closing_command_on_the_same_backend(monkeypatch, locator, env,
                                                                                                where, shown):
     """纯发行版本的 deploy，机器上的容器引擎不可用：cdk 之前只警告，cdk 之后同步基础镜像要用它，以退出码 1 结束，收尾句里请部署方
     重新执行的是真部署，带 `--provider aws` 与这次 deploy 解析出的前缀、region 与 profile。整份输出逐字比。"""
@@ -455,7 +455,7 @@ def test_release_deploy_without_a_container_engine_gives_the_closing_command_on_
         _seed(where)
         rig = _front_rig(where, probe="docker 不可用")
         _set_env(monkeypatch, env)
-        got = rig.run(capsys, shlex.split(f"deploy --vpc default {locator}"))
+        got = rig.run(shlex.split(f"deploy --vpc default {locator}"))
     assert rig.aws_built == [where[1:]]
     deploy = f"gherkai deploy --provider aws {shown} …"
     assert got == Exit(1, f"docker 不可用\n同步基础镜像要 pull/push，deploy 的机器需要容器引擎。\n{_closing(deploy)}", (
@@ -465,7 +465,7 @@ def test_release_deploy_without_a_container_engine_gives_the_closing_command_on_
 
 
 @pytest.mark.parametrize("locator, env, where, shown", LOCATORS)
-def test_deploy_steps_unfinished_sentence_names_the_provider_and_the_backend(monkeypatch, capsys, locator, env, where, shown):
+def test_deploy_steps_unfinished_sentence_names_the_provider_and_the_backend(monkeypatch, locator, env, where, shown):
     """cdk 成功之后建 AWS 客户端失败、镜像步骤没有做：从命令行入口执行，退出码 1，收尾句里重新执行的命令带前端选中的 provider 名与这次
     部署解析出的前缀、region 与 profile（命令里没有给 `--provider`）。整份输出逐字比：镜像步骤的说明在标准输出，deploy 在 cdk 之前的
     说明在标准错误。"""
@@ -479,7 +479,7 @@ def test_deploy_steps_unfinished_sentence_names_the_provider_and_the_backend(mon
     with mock_aws():
         rig = _front_rig(where)
         _set_env(monkeypatch, env)
-        got = rig.run(capsys, shlex.split(f"deploy --vpc default {locator}"))
+        got = rig.run(shlex.split(f"deploy --vpc default {locator}"))
     assert got == Exit(1, (
         "连不上 AWS：凭证读不出\n需要可用的凭证与 region（--region / AWS_REGION / --profile）。\n"
         f"{_closing(deploy)}"), _found(prefix))
@@ -531,7 +531,7 @@ _FRONT = [
 
 @pytest.mark.parametrize("locator, env, where, shown", LOCATORS)
 @pytest.mark.parametrize("backend, rc, said, action", _FRONT)
-def test_deploy_front_sentences_name_deploy_commands_on_the_same_backend(monkeypatch, capsys, locator, env, where, shown, backend, rc,
+def test_deploy_front_sentences_name_deploy_commands_on_the_same_backend(monkeypatch, locator, env, where, shown, backend, rc,
                                                                          said, action):
     """deploy 在 cdk 之前与 cdk 失败时给出的几句：需要先 bootstrap 的提示、stack 已存在而 VPC 取值没有记录或与记录不一致时的
     `--diff`、Device Farm 其它错误与两种无权限警告里请部署方重新运行的命令。从命令行入口执行（前端把选中的 entry point 名交给
@@ -542,7 +542,7 @@ def test_deploy_front_sentences_name_deploy_commands_on_the_same_backend(monkeyp
     with mock_aws():
         rig = _front_rig(where, **backend)
         _set_env(monkeypatch, env)
-        got = rig.run(capsys, shlex.split(f"deploy --vpc default {locator}"))
+        got = rig.run(shlex.split(f"deploy --vpc default {locator}"))
     rest = {"bootstrap": " --bootstrap", "diff": " --diff …", "deploy": " …"}[action]
     command = f"gherkai deploy --provider aws {shown}{rest}"
     found = _found(prefix) if action == "bootstrap" else ""
@@ -639,7 +639,7 @@ _PLAN = "plan: 1 job(s)  (default_engine=novaact)\n"
 
 
 @pytest.mark.parametrize("locator, config, env, where, shown", RUNTIME_LOCATORS)
-def test_cloud_submit_variant_miss_names_a_push_command_on_the_backend_it_resolved(tmp_path, monkeypatch, capsys, locator,
+def test_cloud_submit_variant_miss_names_a_push_command_on_the_backend_it_resolved(tmp_path, monkeypatch, locator,
                                                                                   config, env, where, shown):
     """云端 submit 的变体没有有效登记：从命令行入口执行，以退出码 2 结束，说明里的推送命令带 `--provider aws` 与 submit 解析之后的前缀、
     region 与 profile（不是命令行原值，也不是环境变量里另一套后端的值），引擎与变体是这次提交的值、镜像是占位。整份输出逐字比。"""
@@ -651,7 +651,7 @@ def test_cloud_submit_variant_miss_names_a_push_command_on_the_backend_it_resolv
     stub_backend_data_versions(monkeypatch)
     monkeypatch.setattr(compose, "preflight_cloud_resources", lambda **kw: None)
     with mock_aws():
-        got = cli_exit(capsys, ["submit", str(feature), "--backend", "cloud", *locator, "--worker-variant", "login"])
+        got = cli_exit(["submit", str(feature), "--backend", "cloud", *locator, "--worker-variant", "login"])
     push = f"gherkai deploy --provider aws push-worker {shown} <镜像> --engine novaact --variant login"
     assert got == Exit(2, "", f"{_PLAN}{_miss_said(where[0], push)}\n")
     _assert_push(push, where, fills=[{}], expect=[(IMAGE, "novaact", "login", False)])
@@ -659,7 +659,7 @@ def test_cloud_submit_variant_miss_names_a_push_command_on_the_backend_it_resolv
 
 @pytest.mark.parametrize("locator, config, env, where, shown", RUNTIME_LOCATORS)
 @pytest.mark.parametrize("recorded", [pytest.param(None, id="absent"), pytest.param("broken", id="invalid")])
-def test_cloud_submit_device_scope_messages_name_deploy_commands_on_the_same_backend(tmp_path, monkeypatch, capsys, recorded,
+def test_cloud_submit_device_scope_messages_name_deploy_commands_on_the_same_backend(tmp_path, monkeypatch, recorded,
                                                                                      locator, config, env, where, shown):
     """带设备 scope 的云端 submit：从命令行入口执行，Device Farm 项目参数不存在、不合法这两句里请部署方重新运行的是真部署，带
     `--provider aws` 与这次提交解析出的前缀、region 与 profile（不是命令行原值，也不是环境变量里另一套后端的值）；以退出码 2 结束。
@@ -673,7 +673,7 @@ def test_cloud_submit_device_scope_messages_name_deploy_commands_on_the_same_bac
     monkeypatch.setattr(compose, "read_device_farm_project", lambda **kw: recorded)
     feature = tmp_path / "demo.feature"
     feature.write_text(DEVICE_FEATURE, encoding="utf-8")
-    got = cli_exit(capsys, ["submit", str(feature), "--backend", "cloud", *locator, "--android-device-arn", DEV_ARN])
+    got = cli_exit(["submit", str(feature), "--backend", "cloud", *locator, "--android-device-arn", DEV_ARN])
     command = f"gherkai deploy --provider aws {shown} …"
     said = ("部署未启用设备支持：这个后端部署时没有建立 Device Farm 项目（部署方没有 Device Farm 权限时如此）。请部署方用有 Device Farm "
             f"权限的凭证重新执行 {command}，再提交设备 scope。\n" if recorded is None else
@@ -721,16 +721,16 @@ def _doctor_cloud_stubs(monkeypatch) -> None:
     monkeypatch.setattr(compose, "preflight_cloud_resources", lambda **kw: None)
 
 
-def _doctor_cloud(monkeypatch, capsys, locator: list) -> Exit:
+def _doctor_cloud(monkeypatch, locator: list) -> Exit:
     """从命令行入口执行查云端的 doctor（`--json`）。没装部署 provider：只在这一次执行里把 entry point 换成空，之后把命令交给解析器时
     仍加载真实的 AWS provider。"""
     with monkeypatch.context() as mp, mock_aws():
         mp.setattr(m._deploy, "provider_entry_points", lambda: [])
-        return cli_exit(capsys, ["doctor", "--backend", "cloud", *locator, "--json"])
+        return cli_exit(["doctor", "--backend", "cloud", *locator, "--json"])
 
 
 @pytest.mark.parametrize("locator, config, env, where, shown", RUNTIME_LOCATORS)
-def test_doctor_rows_name_deploy_commands_on_the_same_backend(tmp_path, monkeypatch, capsys, locator, config, env, where, shown):
+def test_doctor_rows_name_deploy_commands_on_the_same_backend(tmp_path, monkeypatch, locator, config, env, where, shown):
     """查云端的 doctor 请部署方执行的部署命令带 `--provider aws` 与 doctor 解析出的前缀、region 与 profile。从命令行入口执行三次，整份
     `--json` 文档逐字比，再把各行里的命令交给解析器。六处：默认指针缺失；默认指针所指的变体在引擎上没有有效登记（`worker.<引擎>` 一行
     转述变体缺失的那一句，命令是推送，后端是 moto 里的空后端）；未启用设备支持；项目参数不合法；项目已被删除；提高停止宽限（解析出的
@@ -747,7 +747,7 @@ def test_doctor_rows_name_deploy_commands_on_the_same_backend(tmp_path, monkeypa
     # 默认指针缺失；没有部署设备支持
     monkeypatch.setattr(compose, "read_worker_default", lambda **kw: None)
     monkeypatch.setattr(compose, "read_device_farm_project", lambda **kw: None)
-    first = _doctor_cloud(monkeypatch, capsys, locator)
+    first = _doctor_cloud(monkeypatch, locator)
     assert first == Exit(2, json.dumps(_doc(_doctor_cloud_rows(tmp_path, config, [
         ("✗", "backend.worker.default", True,
          f"后端没有默认 worker variant 指针——请部署方运行一次 {deploy} 初始化；或提交时用 --worker-variant 显式指定"),
@@ -757,7 +757,7 @@ def test_doctor_rows_name_deploy_commands_on_the_same_backend(tmp_path, monkeypa
     monkeypatch.setattr(compose, "read_worker_default", lambda **kw: "smoke")
     monkeypatch.setattr(compose, "read_device_farm_project", lambda **kw: "broken")
     push = {e: f"gherkai deploy --provider aws push-worker {shown} <镜像> --engine {e} --variant smoke" for e in ("midscene", "novaact")}
-    second = _doctor_cloud(monkeypatch, capsys, locator)
+    second = _doctor_cloud(monkeypatch, locator)
     assert second == Exit(2, json.dumps(_doc(_doctor_cloud_rows(tmp_path, config, [
         ("✓", "backend.worker.default", False, "默认 variant smoke"),
         *[("-", f"backend.worker.{e}", False,
@@ -786,7 +786,7 @@ def test_doctor_rows_name_deploy_commands_on_the_same_backend(tmp_path, monkeypa
 
     monkeypatch.setattr(devicefarm, "list_open_sessions", no_project)
     raise_timeout = f"gherkai deploy --provider aws {shown} --stop-timeout <秒数> …"
-    third = _doctor_cloud(monkeypatch, capsys, locator)
+    third = _doctor_cloud(monkeypatch, locator)
     assert third == Exit(0, json.dumps(_doc(_doctor_cloud_rows(tmp_path, config, [
         ("✓", "backend.worker.default", False, "默认 variant smoke"),
         *[("✓", f"backend.worker.{e}", False, f"variant smoke → {revision[e]}（镜像的 worker 协议版本 {WORKER_PROTOCOL_VERSION}）")
@@ -830,7 +830,7 @@ def test_doctor_rows_name_deploy_commands_on_the_same_backend(tmp_path, monkeypa
                                     pytest.param("ARCHIVING", id="unknown"), pytest.param("CREATING", id="creating")])
 @pytest.mark.parametrize("command", [pytest.param("list-runs", id="list_runs"), pytest.param("settle-runs", id="settle_runs")])
 @pytest.mark.parametrize("locator, config, env, where, shown", RUNTIME_LOCATORS)
-def test_cloud_listing_index_messages_name_a_deploy_command_on_the_backend_it_resolved(tmp_path, monkeypatch, capsys, locator,
+def test_cloud_listing_index_messages_name_a_deploy_command_on_the_backend_it_resolved(tmp_path, monkeypatch, locator,
                                                                                       config, env, where, shown, command, status):
     """`list-runs --backend cloud` 与不给 run 标识的云端 `settle-runs`：run 清单索引缺失、正在被删除或状态不认得时，请部署方重新执行
     的命令带 `--provider aws` 与这条命令解析出的前缀、region 与 profile（不是命令行原值，也不是环境变量里另一套后端的值）；索引还在建立时
@@ -851,7 +851,7 @@ def test_cloud_listing_index_messages_name_a_deploy_command_on_the_backend_it_re
             "ARCHIVING": f"云端后端的 run 清单索引当前不能查询（状态 ARCHIVING）。请稍后重试；若重试后仍无法查询，请部署方重新执行 {deploy}。",
             "CREATING": "云端后端的 run 清单索引还在建立，暂时不能列出 run。请稍后重试；长时间仍是这样时，请部署方检查索引的建立进度。"}[status]
     with mock_aws():
-        got = cli_exit(capsys, [command, "--backend", "cloud", *locator, "--json"])
+        got = cli_exit([command, "--backend", "cloud", *locator, "--json"])
     assert got == Exit(2, "", f"{said}（表 stage-runs，索引 {runtime_names.RUNS_STATUS_GROUP_GSI}）\n")
     if status != "CREATING":
         _assert_deploy(deploy, where)

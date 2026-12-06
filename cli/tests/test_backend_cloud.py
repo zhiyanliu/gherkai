@@ -1487,7 +1487,7 @@ _NOT_A_DIR = "不是目录：其中的确定性 step 一条都加载不了。静
 
 
 @pytest.mark.parametrize("value", ["not-given", *_CONFIG_STEPS])
-def test_cloud_submit_still_resolves_the_steps_dir_from_the_config_file(tmp_path, monkeypatch, capsys, value):
+def test_cloud_submit_still_resolves_the_steps_dir_from_the_config_file(tmp_path, monkeypatch, value):
     """云端 submit（命令行给 `--backend cloud`，不给 `--worker-variant`）照常解析项目配置文件里的 steps-dir：不解析它的只有查云端的
     doctor。存在的目录：提示一句不生效、照常往下；不存在的目录与指向自身的符号链接：不是目录，在读 AWS 之前以退出码 2 结束；带空字符的
     串：配置文件不可用，在分派之前以退出码 2 结束；配置文件不写这一项是对照。照常往下的两格停在后端没有默认指针那一句：数据版本与资源
@@ -1514,7 +1514,7 @@ def test_cloud_submit_still_resolves_the_steps_dir_from_the_config_file(tmp_path
             (tmp_path / name).symlink_to(name)
     with mock_aws():
         requests = aws_requests(monkeypatch)
-        got = cli_exit(capsys, ["submit", str(feature), "--backend", "cloud", "--region", "us-east-1", "--prefix", "stage-"])
+        got = cli_exit(["submit", str(feature), "--backend", "cloud", "--region", "us-east-1", "--prefix", "stage-"])
         seen = list(requests)
     plan = "plan: 1 job(s)  (default_engine=novaact)\n"
     read_pointer = [AwsRequest("ssm", "GetParameter", {"Name": "/stage-backend/worker-default"})]
@@ -1529,7 +1529,7 @@ def test_cloud_submit_still_resolves_the_steps_dir_from_the_config_file(tmp_path
 
 
 @pytest.mark.parametrize("value", ["not-given", "nul"])
-def test_run_with_the_cloud_backend_from_the_config_file_still_resolves_its_steps_dir(tmp_path, monkeypatch, capsys, value):
+def test_run_with_the_cloud_backend_from_the_config_file_still_resolves_its_steps_dir(tmp_path, monkeypatch, value):
     """run 的云端后端由配置文件给出（命令行给出时在读配置文件之前就结束）：配置文件里带空字符的 steps-dir 同样在合成配置时解析、配置
     文件不可用，以那一句、退出码 2 结束；不写这一项时是 run 不支持云端后端的那一句。整份比退出码与两条流。"""
     from _exits import Exit, cli_exit
@@ -1546,7 +1546,7 @@ def test_run_with_the_cloud_backend_from_the_config_file_still_resolves_its_step
                       "给出的 status 命令查看进度；要在本机执行，给 --backend local（命令行选项优先于配置文件）。\n"),
         "nul": f"配置文件 {config_file} 里的路径 'gk-steps-a\\x00b' 不是可用的路径，请改成一个有效的路径\n",
     }[value]
-    assert cli_exit(capsys, ["run", str(feature)]) == Exit(2, "", expected)
+    assert cli_exit(["run", str(feature)]) == Exit(2, "", expected)
 
 
 # ---- 云端命令开头的数据版本比对（ADR 0037 决策 7「各入口比什么」「说明的要点」表）----
@@ -2074,7 +2074,7 @@ _POINTER_FORMS = {
 
 
 @pytest.mark.parametrize("value", list(_POINTER_FORMS))
-def test_cloud_submit_says_who_writes_a_default_pointer_that_is_not_a_variant_name(tmp_path, monkeypatch, capsys, value):
+def test_cloud_submit_says_who_writes_a_default_pointer_that_is_not_a_variant_name(tmp_path, monkeypatch, value):
     """云端 submit 不给 `--worker-variant`，后端的默认指针读到带前导空格的 base 或保留名 latest：从命令行入口执行，以退出码 2 结束，说明
     点名参数、写明读到的值与应有的形态与由谁写入，再给提交时显式指定与请部署方重设两条出路。默认指针经 moto 读，数据版本与资源 preflight
     换成放行的替身；读默认指针之后不读对应关系记录、不建 ECS 与 ECR 的请求：整份请求序列只有读默认指针那一次。"""
@@ -2091,7 +2091,7 @@ def test_cloud_submit_says_who_writes_a_default_pointer_that_is_not_a_variant_na
     with mock_aws():
         boto3.client("ssm", region_name="us-east-1").put_parameter(Name="/stage-backend/worker-default", Value=value, Type="String")
         requests = aws_requests(monkeypatch)
-        got = cli_exit(capsys, ["submit", str(feature), "--backend", "cloud", "--region", "us-east-1", "--prefix", "stage-"])
+        got = cli_exit(["submit", str(feature), "--backend", "cloud", "--region", "us-east-1", "--prefix", "stage-"])
         seen = list(requests)
     assert (got, seen) == (Exit(2, "", (
         "plan: 1 job(s)  (default_engine=novaact)\n"

@@ -35,6 +35,10 @@
 替身都只在 `run` 执行期间生效，执行之后撤回；同一条用例可以先后执行几条命令，各次之间后端的状态照常保留在 moto 里。执行期间 botocore
 的各个会话共用一个服务模型读取器：只为省去每建一个句柄就重读一遍模型文件的时间，读到的模型相同。
 
+两条输出流怎样取、取不到什么、三条途径怎样核，都与 `cli_exit` 相同（cli/tests/_exits.py 模块头）：在文件描述符一层取，命令起的子进程
+（上面 cdk 一条里照常起的那些）继承描述符写出的同样在内；命令执行期间出现警告、线程里没有处理的异常或无处可抛的异常，命令返回之后
+用例失败；Ctrl-C 从入口抛出时同样失败。`run` 与 `deploy_main` 因此不接收 pytest 的捕获夹具。
+
 只换前端一侧不受控输入的入口是 `deploy_main`：给自己的夹具已经摆好各边界的测试文件用（test_provider.py），它不装任何替身。
 
 已知的限制：`Cdk` 不合成、不部署 stack，`writes_params` 只写版本戳与数据版本参数两项（stack 资源里别的参数、任务定义模板、VPC 取值
@@ -323,12 +327,12 @@ def _renamed_entry_points(name: str):
     return discover
 
 
-def deploy_main(capture, argv: Sequence[str], *, release: str | None, entry_point: str = PROVIDER_ENTRY_POINT) -> Exit:
+def deploy_main(argv: Sequence[str], *, release: str | None, entry_point: str = PROVIDER_ENTRY_POINT) -> Exit:
     """从命令行的 main 执行一次 `gherkai <argv>`，只固定前端一侧的两项：本机发行版本取 `release`（None 即取不到，与未装成包时相同），
     部署 provider 的 entry point 名取 `entry_point`。不装任何边界上的替身：给自己的夹具已经摆好 AWS、cdk、容器引擎与 Device Farm 的
-    测试文件用，新写的用例用 `DeployRig.run`。`capture` 是 capsys（或 capfd），返回值同 `cli_exit`。
+    测试文件用，新写的用例用 `DeployRig.run`。返回值同 `cli_exit`。
 
-    例：`assert deploy_main(capsys, ["deploy", "--diff", "--vpc", "new"], release="1.4.0", entry_point="aws-front").code == 0`
+    例：`assert deploy_main(["deploy", "--diff", "--vpc", "new"], release="1.4.0", entry_point="aws-front").code == 0`
     """
     import gherkai_cli.__main__ as cli_main
     from gherkai_cli import deploy as front
@@ -337,7 +341,7 @@ def deploy_main(capture, argv: Sequence[str], *, release: str | None, entry_poin
         mp.setattr(cli_main, "_installed_version", lambda: release)
         if entry_point != PROVIDER_ENTRY_POINT:
             mp.setattr(front, "entry_points", _renamed_entry_points(entry_point))
-        return cli_exit(capture, argv)
+        return cli_exit(argv)
 
 
 # ── 装置 ──────────────────────────────────────────────────────────────────────
@@ -378,7 +382,7 @@ class DeployRig:
         rig = DeployRig(release="1.4.0", container=FakeContainer(), cdk=Cdk(0))
         with mock_aws():
             seed_backend(aws)
-            got = rig.run(capsys, ["deploy", "--vpc", "default", "--prefix", "gherkai-", "--region", "us-east-1"])
+            got = rig.run(["deploy", "--vpc", "default", "--prefix", "gherkai-", "--region", "us-east-1"])
         assert got == Exit(0, "…", "…") and rig.cdk.calls == [CdkCall([cdk_executable(), "deploy", …], {…})]
     """
 
@@ -399,16 +403,16 @@ class DeployRig:
         self.aws_built: list[tuple[str | None, str | None]] = []
         self.engines_built: list[str] = []
 
-    def run(self, capture, argv: Sequence[str]) -> Exit:
-        """装上替身，从命令行的 main 执行一次 `gherkai <argv>`，撤回替身，返回整份出口（`_exits.Exit`）。`capture` 是 capsys（或 capfd）。
+    def run(self, argv: Sequence[str]) -> Exit:
+        """装上替身，从命令行的 main 执行一次 `gherkai <argv>`，撤回替身，返回整份出口（`_exits.Exit`）。
 
-        例：`assert rig.run(capsys, ["deploy", "list-workers", "--json", "--prefix", P, "--region", R]).code == 0`
+        例：`assert rig.run(["deploy", "list-workers", "--json", "--prefix", P, "--region", R]).code == 0`
         """
         _require_moto()
         try:
             with pytest.MonkeyPatch.context() as mp, tempfile.TemporaryDirectory(prefix="gherkai-cdk-cache-") as cache:
                 self._install(mp, cache)
-                return deploy_main(capture, argv, release=self.release, entry_point=self.entry_point)
+                return deploy_main(argv, release=self.release, entry_point=self.entry_point)
         finally:
             if self.tz is not AS_ARRANGED:
                 time.tzset()   # 环境变量已随上面的撤回复原，本机时区跟着复原

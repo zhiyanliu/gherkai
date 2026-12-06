@@ -136,6 +136,8 @@ uv run pytest                                    # 全部 workspace 成员的单
 uv run pytest core/tests -m integration          # 集成测试：假定真表/桶已预建（见 core/tests/README.md）
 ```
 
+**用例从哪里进入、出口由哪个辅助取**：点名情形的用例从使用者所用的入口进入，把出口整份与写出的期望相比（[`docs/ai-eng/peer-review.md`](./docs/ai-eng/peer-review.md) 第一节「代码关口」条）。命令行（含部署命令）与 Lambda 的入口在测试进程里执行，出口由 `cli/tests/_exits.py` 的 `cli_exit` 与 `lambda_exit` 取回；部署命令另经 `deploy_aws/tests/_deploy_exits.py` 的 `DeployRig` 摆好各边界的替身。两条输出流在文件描述符一层取，命令起的子进程继承描述符写出的也在内；执行期间出现警告、线程里没有处理的异常或无处可抛的异常，用例失败。怎样取、取不到什么写在 `_exits.py` 的模块头。与之配套，生产代码往终端写字只用名单上的四种办法：`print`、写的那一刻取的 `sys.stdout` 与 `sys.stderr`、`logging`、子进程继承的标准流（[ADR 0041](./docs/adr/0041-agent-facing-cli-affordances.md) 决策三）；护栏 `cli/tests/test_output_channels.py` 扫命令行工具、core、runtime 与部署 provider 的生产代码，出现名单之外的写法即失败。
+
 文档与文案护栏同样在单测里（修改文档、CLI 文案或 agent skill 之后一并运行）：
 
 | 护栏                                           | 覆盖范围                                                                                                                                                                                                                                                                                                         |

@@ -7,17 +7,20 @@ submit 与它启动的后台进程之间的交接用真实的管道：替身认�
 
 替身只换掉三样进程层面的东西，并各自说明：
 - **改接输出**：主体的 `redirect_output` 换成不做 `dup2` 的记录函数（dup2 会改掉测试进程自己的 fd 1 与 2）。它收下日志描述符，此后
-  这个线程经 `sys.stdout` / `sys.stderr` 写出的文字按线程写进那个日志描述符，其余线程照常写到原来的流；所以 submit 的标准错误里只有
-  回报之前后台进程写的字，回报之后的写进真实的 `reconcile.log` 或守护进程日志。
+  这个线程经 `sys.stdout` / `sys.stderr` 写出的文字按线程写进那个日志描述符；还没有改接输出的后台进程线程，不论经哪条流写的字都写到
+  submit 的标准错误（真实进程里它的两条流都接在那里），其余线程照常写到原来的流。所以 submit 的标准错误里只有回报之前后台进程写的
+  字，回报之后的写进真实的 `reconcile.log` 或守护进程日志。分流的流是装在标准流之上的替身（`_exits.StreamLayer`）：submit 经
+  `cli_exit` 执行时，`cli_exit` 只换它底下的去向，submit 返回之后它留着，后台进程线程此后写的字照样按线程分流。日志另按
+  `_exits.logging_without_test_handlers` 的说明：submit 返回之后后台进程线程要照真实进程写日志时，用例在等它的那一段用它。
 - **回报之前不启动子进程**：后台进程改接输出之前，`subprocess.Popen`、`os.fork`、`os.posix_spawn` 被调用即记一次违规并抛错，收尾时
   判失败（ADR 0035 决策 3「输出」：回报之前起的子进程会继承接在 submit 标准错误上的描述符）。
 - **崩溃**：主体抛出的异常记进 `InlineChild.error`，不打回溯；进程入口里它会打在 submit 的标准错误上、随后进程退出。用例要么用
   `expect_error` 认领它，要么收尾时判失败。
 
 另守一条输出约定：后台进程在改接输出之前不往标准错误写字，崩溃的回溯除外（ADR 0035 决策 3「输出」）。改接之前这个线程经
-`sys.stdout` / `sys.stderr` 写出的文字照常写到原来的流，同时记进 `InlineChild.output_before_redirect`；收尾时这段文字不为空即判失败，
-除非用例经 `expect_crash_before_report()` 声明这条用例里后台进程在回报之前崩溃、而它确实在改接之前以异常结束。经 `os.write` 直接写
-fd 2 的字节绕过这两个流，这里看不见。
+`sys.stdout` / `sys.stderr` 写出的文字写到 submit 的标准错误，同时记进 `InlineChild.output_before_redirect`；收尾时这段文字不为空即判
+失败，除非用例经 `expect_crash_before_report()` 声明这条用例里后台进程在回报之前崩溃、而它确实在改接之前以异常结束。经 `os.write`
+直接写 fd 2 的字节绕过这两个流，这条约定的检查看不见它们（生产代码不这样写，见 `test_output_channels.py`）。
 
 推进本身由用例把 `detached.advance_local_run` 换成记录调用的函数，不起 worker；守护进程的轮询经 `watch_kwargs` 注入存储与墙钟。
 """
@@ -34,6 +37,8 @@ import pytest
 import gherkai_cli.__main__ as m
 from gherkai_core.model import RunStateRead, Status
 from gherkai_runtime import handoff, tunnel_host
+
+from _exits import StreamLayer
 
 ENTRIES = ("_reconcile", "_tunnel_watch")
 
@@ -91,32 +96,39 @@ class InlineChild:
         assert self.done.wait(timeout), f"后台进程 {self.entry} 在 {timeout} 秒内没有结束"
 
 
-class _RoutedStream:
-    """按线程分流的输出流：改接过输出的后台进程线程写进它的日志描述符，其余线程写到原来的流；还没有改接输出的后台进程线程写的字
-    另记进 `early` 里这个线程的那一份。"""
+class _RoutedStream(StreamLayer):
+    """按线程分流的输出流：改接过输出的后台进程线程写进它的日志描述符；还没有改接输出的后台进程线程写的字写到标准错误那一层的去向，
+    另记进 `early` 里这个线程的那一份；其余线程写到 `base`。"""
 
-    def __init__(self, default, routes: dict, early: dict) -> None:
-        self._default = default
-        self._routes = routes
-        self._early = early
+    def __init__(self, base, children: "InlineChildren") -> None:
+        self.base = base
+        self._children = children
 
     def write(self, s: str) -> int:
         ident = threading.get_ident()
-        fd = self._routes.get(ident)
-        if fd is None:
-            early = self._early.get(ident)
-            if early is not None and s:
+        fd = self._children._routes.get(ident)
+        if fd is not None:
+            os.write(fd, s.encode("utf-8"))
+            return len(s)
+        early = self._children._early.get(ident)
+        if early is not None:
+            if s:
                 early.append(s)
-            return self._default.write(s)
-        os.write(fd, s.encode("utf-8"))
-        return len(s)
+            return self._stderr_layer().base.write(s)
+        return self.base.write(s)
 
     def flush(self) -> None:
-        if threading.get_ident() not in self._routes:
-            self._default.flush()
+        ident = threading.get_ident()
+        if ident in self._children._routes:
+            return
+        (self._stderr_layer() if ident in self._children._early else self).base.flush()
+
+    def _stderr_layer(self) -> "_RoutedStream":
+        layers = self._children._layers
+        return layers[1] if layers is not None else self
 
     def __getattr__(self, name):
-        return getattr(self._default, name)
+        return getattr(self.base, name)
 
 
 class InlineChildren:
@@ -132,7 +144,7 @@ class InlineChildren:
         self.crash_before_report = False          # 用例声明后台进程在回报之前崩溃：见 expect_crash_before_report
         self._routes: dict[int, int] = {}
         self._early: dict[int, list] = {}         # 还没有改接输出的后台进程线程 → 它写出的文字
-        self._streams = None
+        self._layers: tuple[_RoutedStream, _RoutedStream] | None = None   # 装在 sys.stdout、sys.stderr 之上的两层
         self._real_popen = subprocess.Popen
         monkeypatch.setattr(subprocess, "Popen", self.popen)
         for name in ("fork", "posix_spawn", "posix_spawnp"):
@@ -217,10 +229,9 @@ class InlineChildren:
         return redirect
 
     def _install_streams(self) -> None:
-        if self._streams is None:
-            self._streams = (sys.stdout, sys.stderr)
-            sys.stdout = _RoutedStream(sys.stdout, self._routes, self._early)
-            sys.stderr = _RoutedStream(sys.stderr, self._routes, self._early)
+        if self._layers is None:
+            self._layers = (_RoutedStream(sys.stdout, self), _RoutedStream(sys.stderr, self))
+            sys.stdout, sys.stderr = self._layers
 
     # ---- 收尾 ----
 
@@ -258,13 +269,13 @@ class InlineChildren:
     def close(self) -> None:
         for c in self.children:
             c.done.wait(10.0)
-        if self._streams is not None:
-            out, err = self._streams
-            if isinstance(sys.stdout, _RoutedStream):
-                sys.stdout = out
-            if isinstance(sys.stderr, _RoutedStream):
-                sys.stderr = err
-            self._streams = None
+        if self._layers is not None:
+            out, err = self._layers
+            if sys.stdout is out:
+                sys.stdout = out.base
+            if sys.stderr is err:
+                sys.stderr = err.base
+            self._layers = None
 
 
 class _Proc:

@@ -600,14 +600,6 @@ def test_end_write_failure_after_an_interrupt_before_execution_is_reported_witho
     assert LocalRunStore(reports).load_run_state(FIXED_RUN_ID).status == Status.PENDING
 
 
-def _cli_exit(capsys, argv: list[str]) -> Exit:
-    """cli_exit，但 KeyboardInterrupt 漏出来即判失败（否则它会中止整个测试会话）。"""
-    try:
-        return cli_exit(capsys, argv)
-    except KeyboardInterrupt:
-        pytest.fail("Ctrl-C 没有被命令接住")
-
-
 def _plan_lines(feat: Path) -> str:
     """`_write_feature` 写的 feature 在前台 run 开始执行之前输出的 plan 进度行（一个 job、缺省引擎）。"""
     return f"plan: 1 job(s)  (default_engine=novaact)\n  - scope='{feat}:2' engine=novaact target=desktop/web scenarios=1\n"
@@ -620,7 +612,7 @@ def _unreadable_before_execution_line(why: str, reports: Path) -> str:
 
 
 def test_unreadable_state_at_the_end_write_after_an_interrupt_before_execution_is_said_like_during_execution(
-        tmp_path, monkeypatch, capsys):
+        tmp_path, monkeypatch):
     """建 run 之后被中断（建事件库时收到 SIGINT）、做那次结束写时运行态已是 JSON 损坏（run 未结束）：与执行期间读到同一情形同一句（执行
     已停止、settle-runs 对它的那句怎么办），stderr 在 plan 的进度行之后只有这一句、不打回溯，标准输出为空，退出码仍按信号取 130；记录
     不被改写。"""
@@ -636,14 +628,14 @@ def test_unreadable_state_at_the_end_write_after_an_interrupt_before_execution_i
     monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("启动第一个 job 之前已收到中断时不该调用 schedule"))
     reports = tmp_path / "reports"
     feat = _write_feature(tmp_path)
-    got = _cli_exit(capsys, ["run", str(feat), "--report-dir", str(reports)])
+    got = cli_exit(["run", str(feat), "--report-dir", str(reports)])
     # 解析器的报错原文不进说明
     assert got == Exit(130, "", _plan_lines(feat) + _unreadable_before_execution_line("运行态不是合法的 JSON", reports))
     assert (reports / FIXED_RUN_ID / "run_state.json").read_text(encoding="utf-8") == "{broken"
 
 
 def test_two_faults_at_the_end_write_after_an_interrupt_before_execution_name_the_broken_field_of_the_record(
-        tmp_path, monkeypatch, capsys):
+        tmp_path, monkeypatch):
     """建 run 之后被中断、做那次结束写时同时有两个故障：运行态里某个 job 的会话标识已是数字（run 未结束而读不出），结束写又抛出一个与记录
     无关的值错误。说明里的原错误取确认读不出的那一次读给出的解析错误：那一句点名记录里坏的那个字段（所属的 job、字段名与规则），不说另一个
     故障；stderr 在 plan 的进度行之后只有这一句，标准输出为空，退出码仍按信号取 130，不打回溯，记录不被改写。"""
@@ -663,7 +655,7 @@ def test_two_faults_at_the_end_write_after_an_interrupt_before_execution_name_th
     monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("启动第一个 job 之前已收到中断时不该调用 schedule"))
     reports = tmp_path / "reports"
     feat = _write_feature(tmp_path)
-    got = _cli_exit(capsys, ["run", str(feat), "--report-dir", str(reports)])
+    got = cli_exit(["run", str(feat), "--report-dir", str(reports)])
     [written] = broken
     assert got == Exit(130, "", _plan_lines(feat) + _unreadable_before_execution_line(
         f"运行态里 job {feat}:2 的 session_id 须为字符串", reports))
@@ -686,7 +678,7 @@ def test_a_value_error_at_the_end_write_after_an_interrupt_before_execution_that
     monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("启动第一个 job 之前已收到中断时不该调用 schedule"))
     reports = tmp_path / "reports"
     feat = _write_feature(tmp_path)
-    raised = outcome(_cli_exit, capsys, ["run", str(feat), "--report-dir", str(reports)])
+    raised = outcome(cli_exit, ["run", str(feat), "--report-dir", str(reports)])
     cap = capsys.readouterr()
     assert (raised, cap.out, cap.err) == (Raised(ValueError, "not about the record"), "", _plan_lines(feat))
     assert _typed_json(json.loads((reports / FIXED_RUN_ID / "run_state.json").read_bytes())) == _typed_json({
@@ -1616,8 +1608,7 @@ def _background_call(entry: str, calls: list) -> list:
 
 
 @pytest.mark.parametrize("line", list(_UNREADABLE_HANDOFF_LINES))
-def test_local_submit_says_the_result_cannot_be_read_when_the_advancer_hands_back_an_unreadable_line(line, tmp_path, monkeypatch,
-                                                                                                    capsys):
+def test_local_submit_says_the_result_cannot_be_read_when_the_advancer_hands_back_an_unreadable_line(line, tmp_path, monkeypatch):
     """本机 submit 读到后台推进进程交回的一行而读不出（`_UNREADABLE_HANDOFF_LINES` 的各种）：不以回溯结束，以退出码 2 结束（与它在
     回报之前退出时相同），标准输出为空；标准错误在 plan 的进度行之后是一句：读不出提交结果、是哪一种，这次提交可能已经建立了 run 并在
     执行，请先用 list-runs 确认再决定是否重新提交。后台推进进程是替身（真实子进程），submit 启动它的那一次 Popen 整份记下。"""
@@ -1625,7 +1616,7 @@ def test_local_submit_says_the_result_cannot_be_read_when_the_advancer_hands_bac
     calls, procs = _hand_back(monkeypatch, data, tmp_path / "exited")
     reports = tmp_path / "reports"
     try:
-        assert cli_exit(capsys, _local_submit_argv(tmp_path)) == Exit(
+        assert cli_exit(_local_submit_argv(tmp_path)) == Exit(
             2, "", "plan: 1 job(s)  (default_engine=novaact)\n"
                    f"提交命令读不出后台推进进程交回的提交结果：提交结果{said}。这次提交可能已经建立了 run 并在执行，请先用 "
                    f"gherkai list-runs --backend local --report-dir {reports} 确认，再决定是否重新提交；重新提交仍然如此时，请重新安装 gherkai。\n")
@@ -1635,7 +1626,7 @@ def test_local_submit_says_the_result_cannot_be_read_when_the_advancer_hands_bac
 
 
 @pytest.mark.parametrize("line", list(_UNREADABLE_HANDOFF_LINES))
-def test_cloud_submit_says_nothing_was_submitted_when_the_daemon_hands_back_an_unreadable_line(line, tmp_path, monkeypatch, capsys,
+def test_cloud_submit_says_nothing_was_submitted_when_the_daemon_hands_back_an_unreadable_line(line, tmp_path, monkeypatch,
                                                                                               tunnel_service):
     """云端 submit（带 --expose-local）读到隧道守护进程交回的一行而读不出（`_UNREADABLE_HANDOFF_LINES` 的各种）：不以回溯结束，
     以退出码 2 结束（与守护进程在回报之前退出、起隧道失败时相同），标准输出为空；标准错误在 plan 的两行进度之后是一句：读不出结果、是哪
@@ -1650,7 +1641,7 @@ def test_cloud_submit_says_nothing_was_submitted_when_the_daemon_hands_back_an_u
     marker = tmp_path / "exited"
     calls, procs = _hand_back(monkeypatch, data, marker)
     try:
-        assert cli_exit(capsys, _cloud_submit_argv(tmp_path, "--expose-local", ORIGIN)) == Exit(
+        assert cli_exit(_cloud_submit_argv(tmp_path, "--expose-local", ORIGIN)) == Exit(
             2, "", _SUBMIT_PLAN_LINES + f"提交命令读不出持有隧道的本机后台进程交回的结果：结果{said}。没有提交；请重新提交，仍然如此时请"
                                         "重新安装 gherkai 之后再提交。\n")
         assert (calls, record, marker.exists()) == (_background_call("_tunnel_watch", calls), [], True)
@@ -1658,7 +1649,7 @@ def test_cloud_submit_says_nothing_was_submitted_when_the_daemon_hands_back_an_u
         _reap(procs)
 
 
-def test_cloud_submit_stops_waiting_for_a_daemon_that_does_not_exit_after_an_unreadable_line(tmp_path, monkeypatch, capsys,
+def test_cloud_submit_stops_waiting_for_a_daemon_that_does_not_exit_after_an_unreadable_line(tmp_path, monkeypatch,
                                                                                             tunnel_service):
     """同上，守护进程交回读不出的一行之后迟迟不退出（替身不读标准输入、睡 30 秒）：submit 等关闭会话的时限加 1 秒之后不再等，照样以
     退出码 2 结束、给出同一句；返回时替身还在。关闭会话的时限在这里换成 0.5 秒，等待因此是 1.5 秒。"""
@@ -1669,7 +1660,7 @@ def test_cloud_submit_stops_waiting_for_a_daemon_that_does_not_exit_after_an_unr
     calls, procs = _hand_back(monkeypatch, data, tmp_path / "exited", linger=True)
     try:
         started = time.monotonic()
-        got = cli_exit(capsys, _cloud_submit_argv(tmp_path, "--expose-local", ORIGIN))
+        got = cli_exit(_cloud_submit_argv(tmp_path, "--expose-local", ORIGIN))
         waited = time.monotonic() - started
         assert got == Exit(2, "", _SUBMIT_PLAN_LINES + f"提交命令读不出持有隧道的本机后台进程交回的结果：结果{said}。没有提交；请重新"
                                                        "提交，仍然如此时请重新安装 gherkai 之后再提交。\n")

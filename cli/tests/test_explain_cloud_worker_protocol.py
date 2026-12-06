@@ -118,7 +118,7 @@ def _not_recovered_nodes(sid: str, hint: str) -> list[tuple[int, str]]:
 
 @pytest.mark.parametrize("recorded, written", [(3, None), (1, None), (1, "9.9.0")],
                          ids=["higher", "lower", "lower-written-by-9.9.0"])
-def test_explain_cloud_does_not_query_the_events_table_for_a_run_that_records_another_worker_protocol(cloud, monkeypatch, capsys,
+def test_explain_cloud_does_not_query_the_events_table_for_a_run_that_records_another_worker_protocol(cloud, monkeypatch,
                                                                                                      recorded, written):
     """运行定义记下比本机（2）大的 3 或小的 1、写出版本为 null，另加记下 1、写出版本为 9.9.0：保留期之内的 i、恰到保留期末的 e、认领时刻
     读不出的 u 都不补取。explain --json 与 explain 都以退出码 0 结束、标准错误为空，标准输出整份比对：三者的补取提示都是前半句（step 的
@@ -131,14 +131,14 @@ def test_explain_cloud_does_not_query_the_events_table_for_a_run_that_records_an
     hints = {"e": not_recovered, "i": f"{not_recovered}；{_CHECK}", "u": f"{not_recovered}；{_CHECK}"}
     requests = aws_requests(monkeypatch)
 
-    got = cli_exit(capsys, ["explain", _RUN, *CLOUD, "--json"])
+    got = cli_exit(["explain", _RUN, *CLOUD, "--json"])
     seen = list(requests)
     assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({"run_id": _RUN, "status": "aborted", "scopes": [
         _not_recovered_scope(sid, hints[sid]) for sid in ("e", "i", "u")]}), "")
     assert _typed(seen) == _typed(_reads_of_the_run(jobs_key))
 
     requests.clear()
-    got = cli_exit(capsys, ["explain", _RUN, *CLOUD])
+    got = cli_exit(["explain", _RUN, *CLOUD])
     seen = list(requests)
     assert (got.code, parse_output(got.out), got.err) == (0, [Tree([
         (0, f"run {_RUN}  status=aborted"), *(node for sid in ("e", "i", "u") for node in _not_recovered_nodes(sid, hints[sid]))])], "")
@@ -147,7 +147,7 @@ def test_explain_cloud_does_not_query_the_events_table_for_a_run_that_records_an
     assert cloud.lam.calls == []  # 推进 Lambda 的替身不经 botocore，另看它没有被调用
 
 
-def test_explain_cloud_with_the_same_worker_protocol_reads_only_the_job_within_the_retention(cloud, monkeypatch, capsys):
+def test_explain_cloud_with_the_same_worker_protocol_reads_only_the_job_within_the_retention(cloud, monkeypatch):
     """对照：同样三个设备 job，运行定义记下的 worker 协议版本与本机相同（2）、写出版本为 null。explain --json 与 explain 都以退出码 0 结束、
     标准错误为空，标准输出整份比对：只有保留期之内的 i 进读取的清单，补到 :12 的第 0 步与事件流里的会话（observed_s 300.5，来源
     events），没有补取提示；e 给保留期那一句、不接核对句；u 给认领时刻读不出那一句、接核对句。两次调用发出的请求整份比对：读这个 run
@@ -163,7 +163,7 @@ def test_explain_cloud_with_the_same_worker_protocol_reads_only_the_job_within_t
                    (3, 'step 0  Given "https://app.example.com/login"  passed  (1.0s)  （记录取自事件流）')]
     requests = aws_requests(monkeypatch)
 
-    got = cli_exit(capsys, ["explain", _RUN, *CLOUD, "--json"])
+    got = cli_exit(["explain", _RUN, *CLOUD, "--json"])
     seen = list(requests)
     assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({"run_id": _RUN, "status": "aborted", "scopes": [
         _not_recovered_scope("e", past),
@@ -177,7 +177,7 @@ def test_explain_cloud_with_the_same_worker_protocol_reads_only_the_job_within_t
     assert _typed(seen) == _typed(_reads_of_the_run(jobs_key, _events_query("i")))
 
     requests.clear()
-    got = cli_exit(capsys, ["explain", _RUN, *CLOUD])
+    got = cli_exit(["explain", _RUN, *CLOUD])
     seen = list(requests)
     assert (got.code, parse_output(got.out), got.err) == (0, [Tree([
         (0, f"run {_RUN}  status=aborted"),
@@ -197,7 +197,7 @@ def test_explain_cloud_with_the_same_worker_protocol_reads_only_the_job_within_t
 
 
 @pytest.mark.parametrize("recorded", [1, 3], ids=["lower", "higher"])
-def test_explain_cloud_keeps_the_verdict_sessions_of_a_job_with_detail_when_the_worker_protocol_differs(cloud, monkeypatch, capsys,
+def test_explain_cloud_keeps_the_verdict_sessions_of_a_job_with_detail_when_the_worker_protocol_differs(cloud, monkeypatch,
                                                                                                        recorded):
     """有判定明细的设备 job v：明细为 aborted（「收到中断信号」）、没有 step 记录、有一条已关闭的会话（n-v，observed_s 120.0），认领于
     一小时之前（保留期之内）；events 表里有 v 的会话（observedS 999.0）与一条 step 的事件，运行定义记下 1 或 3。explain --json 以退出码 0
@@ -223,7 +223,7 @@ def test_explain_cloud_keeps_the_verdict_sessions_of_a_job_with_detail_when_the_
     jobs_key = cloud.jobs_key(_RUN)
     requests = aws_requests(monkeypatch)
 
-    got = cli_exit(capsys, ["explain", _RUN, *CLOUD, "--json"])
+    got = cli_exit(["explain", _RUN, *CLOUD, "--json"])
     seen = list(requests)
     assert (got.code, _typed(json_doc(got.out)), got.err) == (0, _typed({"run_id": _RUN, "status": "aborted", "scopes": [
         {"scope_id": "v", "engine": "midscene", "status": "aborted", "error_type": None, "message": "收到中断信号",

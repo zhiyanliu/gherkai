@@ -526,17 +526,6 @@ def _steps_unfinished_said() -> str:
             f"`gherkai deploy --provider {PROVIDER} --prefix {PREFIX} --region {REGION} …`。")
 
 
-_CAPTURE: list = []   # 这条用例的 capsys（autouse 夹具 `_command_line` 放进来）：从命令行入口执行的辅助用它取两条输出流
-
-
-@pytest.fixture(autouse=True)
-def _command_line(capsys):
-    """各辅助从命令行入口执行部署命令时用这条用例的 capsys 取标准输出与标准错误（`_push` 与 `_Party` 里的推送不另传它）。"""
-    _CAPTURE.append(capsys)
-    yield
-    _CAPTURE.remove(capsys)
-
-
 def _release(version: str | None) -> str | None:
     """命令行入口里本机的发行版本：`names.UNKNOWN_RELEASE_VERSION` 与 None 都是取不到（前端交给 provider 的是 None，provider 记为
     unknown）。"""
@@ -554,7 +543,7 @@ def _command(argv: list[str], *, aws, container=None, version: str | None = VERS
     夹具固定，装置不动它们。返回 `(Exit, 装置)`。"""
     rig = DeployRig(release=_release(version), entry_point=PROVIDER, container=container, cdk=cdk, clock=clock or _at(NOW),
                     shells=shells_of(aws), tz=AS_ARRANGED)
-    return rig.run(_CAPTURE[-1], argv), rig
+    return rig.run(argv), rig
 
 
 def _push(aws, container, *, engine="novaact", variant="login", set_default=False, now=NOW, version=VERSION, clock=None):
@@ -710,7 +699,7 @@ _TASK_DEF_READ_ONLY = ("taskDefinitionArn", "revision", "status", "requiresAttri
                        "registeredBy")
 
 
-def test_push_worker_happy_path(aws, capsys, monkeypatch):
+def test_push_worker_happy_path(aws, monkeypatch):
     """示范：从命令行入口执行一次干净的推送（`gherkai deploy push-worker acme:img --engine novaact --variant login`）。tag 成 ECR
     目标引用、读它的标注 → 推送、digest 取自推送输出 → 从模板注册 revision（镜像按 digest、血缘 tags 齐）→ 写 SSM 对应关系记录，六个
     键（ADR 0038「push-worker 流程」步 7），协议版本与能力取自目标引用上的两个标注、不认识的键照原样记下。出口整份比对：退出码 0、
@@ -730,7 +719,7 @@ def test_push_worker_happy_path(aws, capsys, monkeypatch):
     # `aws` 夹具给的替身壳（真实账户装置的注册适配与惰性建表）换进命令建出的句柄；moto 上它们都是裸的 client，没有可换的
     rig = DeployRig(release=VERSION, entry_point=PROVIDER, container=c, clock=fixed_clock(NOW), tz=AS_ARRANGED, shells=shells_of(aws))
     requests = aws_requests(monkeypatch)
-    got = rig.run(capsys, ["deploy", "push-worker", "acme:img", "--engine", "novaact", "--variant", "login",
+    got = rig.run(["deploy", "push-worker", "acme:img", "--engine", "novaact", "--variant", "login",
                            "--prefix", PREFIX, "--region", REGION])
     seen = list(requests)
 
@@ -1887,7 +1876,7 @@ _TAG_FORM = "variant 名就是 ECR 里的镜像 tag：以字母、数字或下�
     ("login", "ghost", Exit(2, "", "连不上 AWS：The config profile (ghost) could not be found\n需要可用的凭证与 region（--region / AWS_REGION / "
                                     "--profile）。\n")),
 ], ids=["latest-with-a-missing-profile", "bad-without-region", "too-long-without-region", "valid-name-with-a-missing-profile"])
-def test_push_worker_checks_the_variant_name_before_resolving_its_target(variant, profile, expected, capsys, monkeypatch, tmp_path):
+def test_push_worker_checks_the_variant_name_before_resolving_its_target(variant, profile, expected, monkeypatch, tmp_path):
     """`gherkai deploy push-worker` 从命令行入口执行，不给 region（环境变量里也没有）：变体名是不读 AWS 的入参校验，排在选容器引擎、解析
     前缀 / region / profile 与建任何 AWS 句柄之前（ADR 0037 决策 7「次序」）。名字不合法时以那一句说明、退出码 2 结束，没有建 AWS 句柄与
     容器引擎、没有发请求，也没有读 AWS 的配置文件与凭证文件；对照的一格变体名合法、profile 不存在，解析 profile 时读了配置文件，报的是
@@ -1905,7 +1894,7 @@ def test_push_worker_checks_the_variant_name_before_resolving_its_target(variant
     rig = DeployRig(release=VERSION, entry_point=PROVIDER, container=FakeContainer())
     with mock_aws(), opened_files(aws_dir) as opens:
         requests = aws_requests(monkeypatch)
-        got = rig.run(capsys, ["deploy", "push-worker", "acme:img", "--engine", "novaact", f"--variant={variant}", "--prefix", PREFIX,
+        got = rig.run(["deploy", "push-worker", "acme:img", "--engine", "novaact", f"--variant={variant}", "--prefix", PREFIX,
                                *(["--profile", profile] if profile is not None else [])])
         seen = list(requests)
     read = [FileOpen("config", "r"), FileOpen("credentials", "r")] if variant == "login" else []
@@ -3534,7 +3523,7 @@ def _pointer_facts(value: str) -> str:
 
 
 @pytest.mark.parametrize("value", list(_POINTER_FORMS))
-def test_deploy_step_three_says_who_writes_a_default_pointer_that_is_not_a_variant_name(aws, capsys, value):
+def test_deploy_step_three_says_who_writes_a_default_pointer_that_is_not_a_variant_name(aws, value):
     """从命令行入口执行 `gherkai deploy --vpc default`，默认指针读到的是带前导空格的 base 或保留名 latest：第 3 步不改写它，警告点名参数、
     写明读到的值与应有的形态与由谁写入，再给重设的命令；部署照常完成，退出码 0。整份出口比：标准输出是三步的说明，标准错误是找回项目
     的那一句；默认指针读回仍是原值。"""
@@ -3544,7 +3533,7 @@ def test_deploy_step_three_says_who_writes_a_default_pointer_that_is_not_a_varia
     c = FakeContainer(digests=["sha256:" + "1" * 64, "sha256:" + "2" * 64])
     rig = DeployRig(release=VERSION, entry_point=PROVIDER, container=c, cdk=Cdk(0),
                     stacks={REGION: [f"BackendStack-{PREFIX[:-1]}"]}, clock=fixed_clock(NOW), tz=AS_ARRANGED, shells=shells_of(aws))
-    got = rig.run(capsys, ["deploy", "--vpc", "default", "--prefix", PREFIX, "--region", REGION])
+    got = rig.run(["deploy", "--vpc", "default", "--prefix", PREFIX, "--region", REGION])
     base = {e: f"ghcr.io/zhiyanliu/gherkai-worker-{e}:{VERSION}" for e in ("novaact", "midscene")}
     assert got == Exit(0, (
         f"\n== 基础镜像同步 novaact：{base['novaact']} ==\n\n== 基础镜像同步 midscene：{base['midscene']} ==\n"
@@ -3555,7 +3544,7 @@ def test_deploy_step_three_says_who_writes_a_default_pointer_that_is_not_a_varia
     assert aws.ssm.get_parameter(Name=f"/{PREFIX}backend/worker-default")["Parameter"]["Value"] == value
 
 
-def test_deploy_with_matching_data_versions_runs_cdk_and_then_the_worker_image_steps(aws, capsys, monkeypatch):
+def test_deploy_with_matching_data_versions_runs_cdk_and_then_the_worker_image_steps(aws, monkeypatch):
     """示范：从命令行入口执行 `gherkai deploy --vpc default`，stack 已在、记下的 VPC 取值与数据版本都与本次相同，cdk 以 0 结束。cdk 之前
     读 stack、VPC 取值、数据版本与 Device Farm 项目记录（都相同：不输出、不另读版本戳、不数 run），找回项目、交给 cdk；cdk 之后的三步
     开头重读一次数据版本，第 2 步拉这次的发行版本在 GHCR 上的基础镜像、走推送同一条路径推成 `base`（在目标引用上读两个标注，记录
@@ -3570,7 +3559,7 @@ def test_deploy_with_matching_data_versions_runs_cdk_and_then_the_worker_image_s
     rig = DeployRig(release=VERSION, entry_point=PROVIDER, container=c, cdk=Cdk(0),
                     stacks={REGION: [f"BackendStack-{PREFIX[:-1]}"]}, clock=fixed_clock(NOW), tz=AS_ARRANGED, shells=shells_of(aws))
     requests = aws_requests(monkeypatch)
-    got = rig.run(capsys, ["deploy", "--vpc", "default", "--prefix", PREFIX, "--region", REGION])
+    got = rig.run(["deploy", "--vpc", "default", "--prefix", PREFIX, "--region", REGION])
     seen = [r for r in requests if r.service not in ("ecr", "ecs")]
 
     base = {e: f"ghcr.io/zhiyanliu/gherkai-worker-{e}:{VERSION}" for e in ("novaact", "midscene")}
@@ -4041,7 +4030,7 @@ def _put_record(aws, engine: str, variant: str, record) -> None:
                           Value=record if isinstance(record, str) else json.dumps(record), Overwrite=True)
 
 
-def test_list_workers_text_lists_each_variant_once_under_its_engine(aws, capsys, monkeypatch):
+def test_list_workers_text_lists_each_variant_once_under_its_engine(aws, monkeypatch):
     """示范：从命令行入口执行 `gherkai deploy list-workers` 的人读形态（ADR 0038「命令族」节 list-workers 条），本机时区是东八区。表头
     依次是前缀、后端的 worker 协议版本、后端记下的发行版本与默认指针；每个（引擎，variant）恰好一行，列为 variant（默认的以 * 标出）、
     digest、推送时间（推送时的时钟读数换算到本机时区）、镜像的 worker 协议版本、支持的测试目标、是否支持会话预热、revision，没有 tag
@@ -4056,7 +4045,7 @@ def test_list_workers_text_lists_each_variant_once_under_its_engine(aws, capsys,
     _put_record(aws, "novaact", "broken", "{ 这不是 JSON")
     rig = DeployRig(release=VERSION, entry_point=PROVIDER, tz="Asia/Shanghai", shells=shells_of(aws))
     requests = aws_requests(monkeypatch)
-    got = rig.run(capsys, ["deploy", "list-workers", "--prefix", PREFIX, "--region", REGION])
+    got = rig.run(["deploy", "list-workers", "--prefix", PREFIX, "--region", REGION])
     seen = list(requests)
     deploy = f"gherkai deploy --provider {PROVIDER} --prefix {PREFIX} --region {REGION} …"
     push = (f"gherkai deploy --provider {PROVIDER} push-worker --prefix {PREFIX} --region {REGION} <镜像> --engine midscene "
@@ -4221,7 +4210,7 @@ def _screen(body: str) -> list:
     return shown
 
 
-def _list_workers_entry(aws, monkeypatch, capsys, *argv: str, ecs=None) -> tuple[int, str, str]:
+def _list_workers_entry(aws, monkeypatch, *argv: str, ecs=None) -> tuple[int, str, str]:
     """从命令行入口执行 `gherkai deploy list-workers --prefix <PREFIX> --region <REGION> <argv>`（`_command`）：本机发行版本是 VERSION，
     给出 `ecs` 时把这个替身壳换进命令建出的 AWS 句柄。返回（退出码，标准输出，标准错误）。"""
     got, _rig = _command(["deploy", "list-workers", "--prefix", PREFIX, "--region", REGION, *argv],
@@ -4273,7 +4262,7 @@ PUSHED_AT_CELLS = {
 
 @pytest.mark.parametrize("local_zone", [pytest.param("Asia/Shanghai", id="east8"), pytest.param("UTC", id="utc"),
                                         pytest.param(_PACIFIC, id="pacific")], indirect=True)
-def test_list_workers_writes_the_push_time_in_the_local_zone_or_as_recorded(aws, monkeypatch, capsys, local_zone):
+def test_list_workers_writes_the_push_time_in_the_local_zone_or_as_recorded(aws, monkeypatch, local_zone):
     """推送时间一格与云端提交、doctor 说明里的推送时刻同一条规则（ADR 0037 决策 7「说明的要点」表「提交：镜像的协议版本不同」一行，
     写法见 ADR 0047「渲染面单点」条）：带时区的时刻按那个时刻在本机时区里的偏移换算、写到秒；没有记下（没有这个键、null、不是字符串、
     空串、只含空白）写 `-`；别的串（不带时区、不是时刻、换算之后越出可表示的范围）原样给出，其中的换行与控制字符写成转义、不把表打乱。
@@ -4285,7 +4274,7 @@ def test_list_workers_writes_the_push_time_in_the_local_zone_or_as_recorded(aws,
         if recorded is not _NO_PUSHED_AT:
             rec["pushed_at"] = recorded
         _put_record(aws, "novaact", variant, rec)
-    rc, out, err = _list_workers_entry(aws, monkeypatch, capsys)
+    rc, out, err = _list_workers_entry(aws, monkeypatch)
     assert (rc, err) == (0, ""), out
     column = {"Asia/Shanghai": 1, "UTC": 2, _PACIFIC: 3}[local_zone]
     shown = {v: cells[column] for v, cells in PUSHED_AT_CELLS.items()}
@@ -4298,7 +4287,7 @@ def test_list_workers_writes_the_push_time_in_the_local_zone_or_as_recorded(aws,
         "",
         *_no_variant_lines("midscene"),
     ]
-    rc, out, err = _list_workers_entry(aws, monkeypatch, capsys, "--json")
+    rc, out, err = _list_workers_entry(aws, monkeypatch, "--json")
     assert (rc, err) == (0, "")
     listed = {v["variant"]: v["pushed_at"] for v in json.loads(out)["engines"]["novaact"]["variants"]}
     assert listed == {"absent": "", "blank": "   ", "control": "a\nb\x1b[2J", "east8": "2026-09-08T08:09:14.961520+08:00",
@@ -4495,7 +4484,7 @@ def test_list_workers_shows_a_default_pointer_that_is_not_a_valid_name_as_read(a
 
 
 @pytest.mark.parametrize("value", list(_POINTER_FORMS))
-def test_list_workers_says_who_writes_a_default_pointer_that_is_not_a_variant_name(aws, capsys, value):
+def test_list_workers_says_who_writes_a_default_pointer_that_is_not_a_variant_name(aws, value):
     """从命令行入口执行 `gherkai deploy list-workers`，默认指针读到的是带前导空格的 base 或保留名 latest：表头带引号原样写出、标明不是
     合法的 variant 名，紧接着一行写明参数、读到的值与应有的形态与由谁写入；名为 base 的 variant 不以 * 标出。整份出口比：退出码 0、
     整个标准输出逐行与逐格、标准错误为空。后端记下的 worker 协议版本与 base 那条对应关系记录里的都按这里写出的 7 摆放（记录直接写入、
@@ -4508,7 +4497,7 @@ def test_list_workers_says_who_writes_a_default_pointer_that_is_not_a_variant_na
         "capabilities": {"engine": "novaact", "targets": [{"device": "tv", "ui_kinds": ["web"]}]}})
     aws.ssm.put_parameter(Name=f"/{PREFIX}backend/worker-default", Value=value, Type="String", Overwrite=True)
     rig = DeployRig(release=VERSION, entry_point=PROVIDER, tz="Asia/Shanghai", shells=shells_of(aws))
-    got = rig.run(capsys, ["deploy", "list-workers", "--prefix", PREFIX, "--region", REGION])
+    got = rig.run(["deploy", "list-workers", "--prefix", PREFIX, "--region", REGION])
     deploy = f"gherkai deploy --provider {PROVIDER} --prefix {PREFIX} --region {REGION} …"
     push = (f"gherkai deploy --provider {PROVIDER} push-worker --prefix {PREFIX} --region {REGION} <镜像> --engine midscene "
             "--variant <名>")
@@ -4570,7 +4559,7 @@ _CAPS_A = {"engine": "novaact", "targets": [{"device": "desktop", "ui_kinds": ["
 _CAPS_B = {"engine": "novaact", "targets": [{"device": "tv", "ui_kinds": ["web"]}], "session_warmup": "yes"}
 
 
-def test_list_workers_json_is_one_document_with_each_record_as_read(aws, capsys, monkeypatch):
+def test_list_workers_json_is_one_document_with_each_record_as_read(aws, monkeypatch):
     """示范：从命令行入口执行 `gherkai deploy list-workers --json`（ADR 0041 决策三、ADR 0038「命令族」节 list-workers 条）。整个标准输出
     是一个 JSON 文档：顶层是前缀、后端的 worker 协议版本（命令开头读到的那一次）、默认指针与各引擎，不带发行版本；每个 variant 带记录里
     的协议版本与能力对象的原样（不认识的键、不合命令行工具约定的取值、与后端不同的协议版本都照样带出），推送时刻是记录里的原串（不换算），
@@ -4579,7 +4568,7 @@ def test_list_workers_json_is_one_document_with_each_record_as_read(aws, capsys,
     novaact_arn, midscene_arn = _json_shape_backend(aws)
     rig = DeployRig(release=VERSION, entry_point=PROVIDER, tz=AS_ARRANGED, shells=shells_of(aws))
     requests = aws_requests(monkeypatch)
-    got = rig.run(capsys, ["deploy", "list-workers", "--json", "--prefix", PREFIX, "--region", REGION])
+    got = rig.run(["deploy", "list-workers", "--json", "--prefix", PREFIX, "--region", REGION])
     seen = list(requests)
 
     def variant(name, arn, digest, protocol, caps, pushed_at="2026-09-08T12:00:00+00:00"):
@@ -4669,7 +4658,7 @@ _WEST7 = timezone(timedelta(hours=-7))
     pytest.param("Asia/Shanghai", "2026-09-09 02:50:05", "2026-09-08 07:30:15", "2026-09-08 16:02:03", id="east8"),
     pytest.param("UTC", "2026-09-08 18:50:05", "2026-09-07 23:30:15", "2026-09-08 08:02:03", id="utc"),
 ], indirect=["local_zone"])
-def test_list_workers_writes_pending_cleanup_times_in_the_local_zone(aws, monkeypatch, capsys, local_zone, retired_shown,
+def test_list_workers_writes_pending_cleanup_times_in_the_local_zone(aws, monkeypatch, local_zone, retired_shown,
                                                                      stray_registered, lost_registered):
     """待清理一行里的时刻（ADR 0038「命令族」节 list-workers 条；写法见 ADR 0047「渲染面单点」条）：「已退休 <时刻>」的
     `gherkai:retired-at` 与「注册于 <时刻>」的注册时刻读得出带时区的时刻时换算到本机时区、写到秒；退休时刻读不成带时区的时刻时原样
@@ -4691,7 +4680,7 @@ def test_list_workers_writes_pending_cleanup_times_in_the_local_zone(aws, monkey
     # 一行里的 revision 是 ARN 里 `task-definition/` 之后的 `<family>:<编号>`；编号由服务分配，取自注册返回的 ARN
     short = {arn: arn.rpartition("/")[2] for arn in (retired, naive, stray, lost, bare)}
 
-    rc, out, err = _list_workers_entry(aws, monkeypatch, capsys, ecs=ecs)
+    rc, out, err = _list_workers_entry(aws, monkeypatch, ecs=ecs)
     assert (rc, err) == (0, ""), out
     assert _screen(out) == [
         _list_workers_header(),
@@ -4705,7 +4694,7 @@ def test_list_workers_writes_pending_cleanup_times_in_the_local_zone(aws, monkey
         "",
         *_no_variant_lines("midscene"),
     ]
-    rc, out, err = _list_workers_entry(aws, monkeypatch, capsys, "--json", ecs=ecs)
+    rc, out, err = _list_workers_entry(aws, monkeypatch, "--json", ecs=ecs)
     assert (rc, err) == (0, "")
     assert json.loads(out)["engines"]["novaact"]["pending_cleanup"] == [
         {"revision_arn": retired, "reason": "retired", "variant": "old", "retired_at": "2026-09-08T11:50:05-07:00",

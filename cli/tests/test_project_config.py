@@ -203,7 +203,7 @@ def _recording_workers(tmp_path: Path, monkeypatch) -> Path:
 @pytest.mark.parametrize("command, given", [*((c, g) for c in sorted(_ARGV_PER_CONFIG_COMMAND) for g in ("flag", "cwd")),
                                             ("doctor --json", "flag")],
                          ids=[*(f"{c}-{g}" for c in sorted(_ARGV_PER_CONFIG_COMMAND) for g in ("flag", "cwd")), "doctor_json-flag"])
-def test_config_file_that_is_not_utf8_is_rejected_at_the_entry_like_invalid_toml(tmp_path, monkeypatch, capsys, command, given):
+def test_config_file_that_is_not_utf8_is_rejected_at_the_entry_like_invalid_toml(tmp_path, monkeypatch, command, given):
     """配置文件的前 9 个字节是「[common]」与换行，第 10 个字节是 0xff：与不是合法 TOML 同样处理（ADR 0053 决策 1），读配置文件的十个命令
     与 doctor --json 都在入口以退出码 2 结束，标准输出为空，标准错误恰为一行、点名这个文件解析之后的绝对路径与第 10 个字节，没有回溯。
     经 --config 显式给出与放在当前目录、命名为 gherkai.toml 同一结果。两个引擎的拉起命令都指向记下每次拉起的假 worker：一个也没有被
@@ -217,12 +217,12 @@ def test_config_file_that_is_not_utf8_is_rejected_at_the_entry_like_invalid_toml
         ["--config", str(cfg)] if given == "flag" else [])
     log = _recording_workers(tmp_path, monkeypatch)
     spawned = _record_spawns(monkeypatch)
-    got = cli_exit(capsys, argv)
+    got = cli_exit(argv)
     assert (got, spawned, log.exists()) == (Exit(2, "", f"配置文件 {cfg.resolve()}{_NOT_UTF8.format(n=10)}"), [], False)
 
 
 @pytest.mark.parametrize("command", _WORKER_ASKING_COMMANDS)
-def test_commands_that_ask_the_worker_spawn_the_recording_worker_when_the_config_file_is_valid(tmp_path, monkeypatch, capsys,
+def test_commands_that_ask_the_worker_spawn_the_recording_worker_when_the_config_file_is_valid(tmp_path, monkeypatch,
                                                                                               command):
     """上一条用例的对照：同一摆法、--config 给的文件只有「[common]」一行（合法）时，run、plan、submit、list-deterministic 各拉起 novaact
     一次问能力自述，doctor 与 list-engines 各拉起两个引擎各一次（假 worker 以 1 退出，命令随之停下，不再拉起）。测试进程起的子进程与
@@ -232,7 +232,7 @@ def test_commands_that_ask_the_worker_spawn_the_recording_worker_when_the_config
     cfg = _toml(tmp_path, "[common]\n", name="ok.toml")
     log = _recording_workers(tmp_path, monkeypatch)
     spawned = _record_spawns(monkeypatch)
-    cli_exit(capsys, _ARGV_PER_CONFIG_COMMAND[command] + ["--config", str(cfg)])
+    cli_exit(_ARGV_PER_CONFIG_COMMAND[command] + ["--config", str(cfg)])
     engines = ("midscene", "novaact") if command in ("doctor", "list-engines") else ("novaact",)
     script = str(tmp_path / "recording_worker.py")
     assert (spawned, json_lines(log.read_text(encoding="utf-8"))) == (
@@ -241,7 +241,7 @@ def test_commands_that_ask_the_worker_spawn_the_recording_worker_when_the_config
 
 
 @pytest.mark.parametrize("command", sorted(_ARGV_PER_CONFIG_COMMAND))
-def test_config_file_that_is_not_utf8_names_the_byte_position_after_multibyte_text(tmp_path, monkeypatch, capsys, command):
+def test_config_file_that_is_not_utf8_names_the_byte_position_after_multibyte_text(tmp_path, monkeypatch, command):
     """无法解码的字节之前有中文时，说明里的位置按字节数（从 1 数起），不按已解码的字符数：「[common]\\n# 中文\\n」是 18 个字节、14 个字符，
     其后的 0xff 是第 19 个字节（按字符计会写成第 15 个）。读配置文件的十个命令经 --config 给出这个文件，都以退出码 2 结束，标准输出为空，
     标准错误恰为点名这个文件与第 19 个字节的一行。"""
@@ -249,7 +249,7 @@ def test_config_file_that_is_not_utf8_names_the_byte_position_after_multibyte_te
     _feature(tmp_path)
     cfg = tmp_path / "bin.toml"
     cfg.write_bytes("[common]\n# 中文\n".encode("utf-8") + b"\xff = 1\n")
-    got = cli_exit(capsys, _ARGV_PER_CONFIG_COMMAND[command] + ["--config", str(cfg)])
+    got = cli_exit(_ARGV_PER_CONFIG_COMMAND[command] + ["--config", str(cfg)])
     assert got == Exit(2, "", f"配置文件 {cfg.resolve()}{_NOT_UTF8.format(n=19)}")
 
 
@@ -452,7 +452,7 @@ def test_config_backend_cloud_makes_run_exit_2_and_leaves_cloud_submit_unblocked
     feat = str(_feature(tmp_path))
     reports = tmp_path / "reports"
     # 整份比对：句子点名配置文件与键，接着说怎样在本机执行；文件里的 grace 不为 run 提示
-    assert cli_exit(capsys, ["run", feat, "--report-dir", str(reports)]) == Exit(2, "", (
+    assert cli_exit(["run", feat, "--report-dir", str(reports)]) == Exit(2, "", (
         f"gherkai run 只在本机执行，不支持云端后端（配置文件 {cfg.resolve()} 的 [common] backend 给出的是 cloud）：要在云端后端执行，"
         "请用 gherkai submit --backend cloud 提交（按要提交到的后端给出 --prefix、--region 与 --profile），再用提交成功时给出的 status "
         "命令查看进度；要在本机执行，给 --backend local（命令行选项优先于配置文件）。\n"))
@@ -525,7 +525,7 @@ def test_submit_local_hands_the_config_region_to_the_background_advancer(tmp_pat
 # ---- doctor（决策 1）----
 
 @pytest.mark.parametrize("side", [[], ["--backend", "cloud"]], ids=["local", "cloud"])
-def test_doctor_shows_loaded_config_file_or_none(side, tmp_path, monkeypatch, capsys):
+def test_doctor_shows_loaded_config_file_or_none(side, tmp_path, monkeypatch):
     """config.file 一行两边都出（ADR 0041 决策四「组件与归属」`config` 一条）：本次加载的配置文件路径，或「未使用配置文件」，可选、
     只作展示。比整份文档：其余各行不因有没有配置文件而变。查云端时凭证链为空，身份一行必修失败。"""
     _fake_locator(monkeypatch)
@@ -543,10 +543,10 @@ def test_doctor_shows_loaded_config_file_or_none(side, tmp_path, monkeypatch, ca
                 ("·", "provider.deploy-aws", False, "未装 [deploy-aws] extra（只有部署方需要）")]
 
     ok = not side
-    got = cli_exit(capsys, ["doctor", "--json", *side])
+    got = cli_exit(["doctor", "--json", *side])
     assert (got.code, json.loads(got.out), got.err) == (0 if ok else 2, _doctor_doc(rows(_NO_CONFIG), ok), "")
     cfg = _toml(tmp_path, "[common]\ndefault-engine = 'novaact'\n")
-    got = cli_exit(capsys, ["doctor", "--json", *side])
+    got = cli_exit(["doctor", "--json", *side])
     assert (got.code, json.loads(got.out), got.err) == (0 if ok else 2, _doctor_doc(rows(str(cfg.resolve())), ok), "")
 
 
@@ -783,7 +783,7 @@ def test_cloud_submit_reads_project_arn_from_ssm_after_preflight_and_rejects_whe
     tables_before = len(made["ddb_tables"])
     monkeypatch.setattr(compose, "read_device_farm_project", lambda **kw: None)
     # 请部署方执行的部署命令带部署 provider 名与这次提交解析出的前缀、region 与 profile（ADR 0041 决策六「照抄的部署命令」一条）
-    assert cli_exit(capsys, ["submit", str(feat), "--backend", "cloud", "--region", "us-east-1", "--prefix", "p-",
+    assert cli_exit(["submit", str(feat), "--backend", "cloud", "--region", "us-east-1", "--prefix", "p-",
                              "--profile", "submitter"]) == Exit(2, "", (
         "plan: 1 job(s)  (default_engine=novaact)\n"
         "novaact: variant base · digest sha256:abababababab · revision "
@@ -1041,7 +1041,7 @@ def test_cloud_submit_puts_installer_in_artifacts_bucket_with_tag(tmp_path, monk
 
 # ---- 复核处置：配置层对没有对应选项的命令同样生效、doctor 只给 --prefix、消息按来源指路、次序 ----
 
-def test_cloud_config_reaches_every_cloud_command_and_resource_names_follow_the_prefix(tmp_path, monkeypatch, capsys):
+def test_cloud_config_reaches_every_cloud_command_and_resource_names_follow_the_prefix(tmp_path, monkeypatch):
     """[cloud] prefix 与 [common] region / profile 对各云端命令同样生效，表名与桶名只由 prefix 推出（ADR 0033「命名」一节）：同一份
     文件让 submit 与 status、explain、doctor 落到同一个后端。"""
     monkeypatch.chdir(tmp_path)
@@ -1079,7 +1079,7 @@ def test_cloud_config_reaches_every_cloud_command_and_resource_names_follow_the_
             ("✓", "aws.region", True, f"eu-west-1（取自配置文件 {cfg} 的 [common] region）"),
             ("✗", "aws.identity", True, _NO_CREDENTIALS), ("·", "backend.reachability", False, "未查：AWS 身份检查未通过"),
             ("·", "provider.deploy-aws", False, "未装 [deploy-aws] extra（只有部署方需要）")]
-    got = cli_exit(capsys, ["doctor", "--json", "--prefix", "stage-"])
+    got = cli_exit(["doctor", "--json", "--prefix", "stage-"])
     assert (got.code, json.loads(got.out), got.err) == (2, _doctor_doc(rows, False), "")
     assert captured == [{"prefix": "stage-", "region": "eu-west-1", "profile": None, "config_prefix": "p-",
                          "config_region": "eu-west-1", "config_profile": "team"}]

@@ -97,7 +97,7 @@ def _json_stdout(doc: dict) -> str:
 A1, A2, A3 = "20261110T080000Z-a00001", "20261110T090000Z-a00002", "20261110T100000Z-a00003"
 
 
-def test_list_runs_lists_an_unreadable_row_met_before_the_limit_is_filled_and_opens_no_definition_past_it(tmp_path, capsys):
+def test_list_runs_lists_an_unreadable_row_met_before_the_limit_is_filled_and_opens_no_definition_past_it(tmp_path):
     """三个本格式的 passed run，最新的 a00003 唯一的 job 条目会话标识是数字 7、显示不了，其后两条可读。`--status passed --limit 1`
     列出 a00003（无法读取，不占名额）与 a00002；a00001 排在第 1 条可读的 run 之后，它的 run_meta.json 没有打开。"""
     root = tmp_path / "reports"
@@ -107,7 +107,7 @@ def test_list_runs_lists_an_unreadable_row_met_before_the_limit_is_filled_and_op
     _rewrite_json(root / A3 / "run_state.json", lambda raw: _local_job(raw).update(session_id=7))
 
     with opened_files(root) as opens:
-        got = cli_exit(capsys, ["list-runs", "--report-dir", str(root), "--status", "passed", "--limit", "1", "--json"])
+        got = cli_exit(["list-runs", "--report-dir", str(root), "--status", "passed", "--limit", "1", "--json"])
 
     assert got == Exit(0, _json_stdout(_local_doc(root, [_unreadable(A3), _readable(A2)])), "")
     # 各 run 目录的列举先后由文件系统定，所以按打开的集合（含次数）比：报告目录一次、三份运行态各一次、两份提交记录各一次
@@ -136,7 +136,7 @@ _MEMBERSHIP_ITEMS = {
     ([], ["r", "p", "c", "q"]),
 ], ids=["pending", "pending-limit-1", "passed-limit-1", "default"])
 def test_list_runs_decides_membership_by_the_run_status_and_lists_a_row_without_one_whatever_is_requested(
-        tmp_path, capsys, argv, listed):
+        tmp_path, argv, listed):
     """自新到旧：r00001 是 running 而起始时刻为数字（显示不了），p00001 可读的 pending，c00001 的 run 级状态为 "cancelled"、没有提交
     记录，q00001 可读的 passed。显示不了的 r00001 按它的状态 running 归类，只请求 pending 时不列出；c00001 没有状态可归，不论 --status
     与 --limit 都列出、不占名额。"""
@@ -149,7 +149,7 @@ def test_list_runs_decides_membership_by_the_run_status_and_lists_a_row_without_
     (root / C1 / "run_state.json").write_text(json.dumps({"run_id": C1, "status": "cancelled", "jobs": []}), encoding="utf-8")
     _create(store, Q1, Status.PASSED)
 
-    got = cli_exit(capsys, ["list-runs", "--report-dir", str(root), *argv, "--json"])
+    got = cli_exit(["list-runs", "--report-dir", str(root), *argv, "--json"])
 
     assert got == Exit(0, _json_stdout(_local_doc(root, [_MEMBERSHIP_ITEMS[k] for k in listed])), "")
 
@@ -186,13 +186,13 @@ def _seed_two_passed(backend: str, damage: str, root: Path, cloud) -> list[str]:
     ("local", "detached-yes"), ("cloud", "detached-yes"),
 ])
 def test_list_runs_json_lists_a_wrongly_typed_row_of_this_format_as_unreadable_and_reads_a_missing_detached_mark_as_false(
-        backend, damage, tmp_path, capsys, cloud):  # noqa: F811 —— cloud 是夹具
+        backend, damage, tmp_path, cloud):  # noqa: F811 —— cloud 是夹具
     """本格式的两条 passed 行：k00002 的 job 条目会话标识是数字、运行态的 run_id 是数字，或 detached 为 "yes"，按无法读取列出；可读的
     k00001 运行态里没有 detached 键，那一项的 detached 为 false。"""
     root = tmp_path / "reports"
     where = _seed_two_passed(backend, damage, root, cloud)
 
-    got = cli_exit(capsys, ["list-runs", *where, "--status", "passed", "--json"])
+    got = cli_exit(["list-runs", *where, "--status", "passed", "--json"])
 
     runs = [_unreadable(K2), _readable(K1)]
     expected = _local_doc(root, runs) if backend == "local" else {**_CLOUD_TOP, "runs": runs}
@@ -211,7 +211,7 @@ def _status_artifacts(backend: str, root: Path) -> tuple[str, str, str, str]:
 @pytest.mark.parametrize("backend", ["local", "cloud"])
 @pytest.mark.parametrize("form", ["human", "json"])
 def test_status_shows_the_terminal_state_of_a_passed_run_whose_detached_mark_is_not_a_boolean(
-        backend, form, tmp_path, capsys, cloud):  # noqa: F811 —— cloud 是夹具
+        backend, form, tmp_path, cloud):  # noqa: F811 —— cloud 是夹具
     """清单按无法读取列出的同一条记录（k00002，passed，detached 为 "yes"）：不带 --wait 的 status 照常显示它的终态，退出码按终态取 0；
     --json 的对象不带 detached。"""
     root = tmp_path / "reports"
@@ -219,13 +219,13 @@ def test_status_shows_the_terminal_state_of_a_passed_run_whose_detached_mark_is_
     index, run_meta, run_state, jobs_dir = _status_artifacts(backend, root)
 
     if form == "human":
-        got = cli_exit(capsys, ["status", K2, *where])
+        got = cli_exit(["status", K2, *where])
         assert (got.code, parse_output(got.out), got.err) == (
             0,
             [f"run {K2}: passed", Table(["scope_id", "状态", "session"], [[_SCOPE, "passed", "-"]]), f"ended_at={_ENDED}"],
             f"\n报告: {index}\n运行元信息: {run_meta}、{run_state}\n判定明细: {jobs_dir}\n")
     else:
-        got = cli_exit(capsys, ["status", K2, *where, "--json"])
+        got = cli_exit(["status", K2, *where, "--json"])
         assert got == Exit(0, _json_stdout({
             "run_id": K2, "status": "passed", "started_at": _STARTED, "ended_at": _ENDED, "claim_count": 0,
             "jobs": [{"scope_id": _SCOPE, "status": "passed", "session_id": None}], "deadline_at": _DEADLINE,
@@ -237,7 +237,7 @@ def test_status_shows_the_terminal_state_of_a_passed_run_whose_detached_mark_is_
 F1, F2 = "20261110T100000Z-f00001", "20261110T090000Z-f00002"
 
 
-def test_list_runs_json_reads_a_row_of_another_record_format_through_the_common_part_only(tmp_path, capsys):
+def test_list_runs_json_reads_a_row_of_another_record_format_through_the_common_part_only(tmp_path):
     """两条记录格式 1 的 passed 行：f00001 唯一的 job 条目会话标识是数字 7、运行态带 detached true，提交记录里有运行期限，照常给出
     状态、时刻与 job 计数，不带 detached 与 deadline_at；f00002 的结束时刻是数字，按无法读取列出。"""
     root = tmp_path / "reports"
@@ -253,7 +253,7 @@ def test_list_runs_json_reads_a_row_of_another_record_format_through_the_common_
     _rewrite_json(root / F1 / "run_state.json", f1_change)
     _rewrite_json(root / F2 / "run_state.json", lambda raw: raw.update(ended_at=1731225600))
 
-    got = cli_exit(capsys, ["list-runs", "--report-dir", str(root), "--status", "passed", "--json"])
+    got = cli_exit(["list-runs", "--report-dir", str(root), "--status", "passed", "--json"])
 
     assert got == Exit(0, _json_stdout(_local_doc(root, [
         {"run_id": F1, "status": "passed", "started_at": _STARTED, "ended_at": _ENDED, "job_counts": {"passed": 1},
