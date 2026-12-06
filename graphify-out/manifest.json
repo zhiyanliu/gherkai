@@ -1284,9 +1284,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0039-user-facing-surfaces-no-internal-references.md": {
-    "mtime": 1795844985.1840405,
-    "seen": 1795854658.704471,
-    "ast_hash": "9af1bcf271d3629d2caa05a5fa86def7",
+    "mtime": 1796535097.5868695,
+    "seen": 1796535129.734028,
+    "ast_hash": "cfae4389de974f4caedf339f3ed10705",
     "semantic_hash": ""
   },
   "tools/graphify_refresh.sh": {
@@ -2982,9 +2982,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796526980.5702393,
-    "seen": 1796527020.480204,
-    "ast_hash": "bc05f181557f2b1247be03758fbd9172",
+    "mtime": 1796535097.5879574,
+    "seen": 1796535129.734046,
+    "ast_hash": "7afce9e71c7681c6a3f2e76927c69962",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {
