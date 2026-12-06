@@ -13,19 +13,15 @@ import { fileURLToPath } from "node:url";
 import type { Browser } from "webdriverio";
 import { createDeviceWarmup, findWarmupMarker } from "./warmup.mjs";
 import { DEVICE_WARMUP_ATTEMPTS } from "./limits.mjs";
-import {
-  SESSION_LOST_BEFORE_START_MESSAGE, SESSION_LOST_MESSAGE, type AcquireBudget, type AppiumSession, type DeviceWarmup, type DriverAdapter,
-} from "./surface.mjs";
-import {
-  WARMUP_ATTEMPTS, WARMUP_AUTH_REQUIRED_MESSAGE, WARMUP_DENIED_MESSAGE, WARMUP_MARKER_WAIT_MS, WARMUP_MARKERS, WARMUP_REASON_MAX,
-  warmupErrorMessage,
-} from "../lib/tunnel-warmup.mjs";
+import { SESSION_LOST_MESSAGE, type AcquireBudget, type AppiumSession, type DeviceWarmup, type DriverAdapter } from "./surface.mjs";
+import { WARMUP_ATTEMPTS, WARMUP_MARKER_WAIT_MS, WARMUP_MARKERS, WARMUP_REASON_MAX } from "../lib/tunnel-warmup.mjs";
 import { attachClassification } from "../worker/surface.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE = JSON.parse(fs.readFileSync(path.resolve(HERE, "../../../fixtures/tunnel-warmup.json"), "utf-8")) as {
   markers: Record<"ready" | "denied" | "error" | "auth_required", string>;
   titles: Record<"ready" | "denied" | "error" | "auth_required", string>;
+  messages: Record<"auth_required" | "denied" | "error_template", string>;
   token_param: string;
   warmup_path: string;
 };
@@ -51,6 +47,29 @@ function iosTree(text: string): string {
 }
 
 const LOADING = androidTree("GHERKAI TUNNEL WARMUP");  // 页面脚本改写标记之前的中间态，不是任何一个标记
+
+// ---- 期望里的消息与调用序列（字面量）----
+// 两句拒绝与没能确认就绪的那句与桌面预热逐字相同：下文「标记与消息：与桌面同源」一节核对这里的字面量等于 fixture 的消息，
+// 桌面一侧的常量与 fixture 的对拍在 worker/tunnel-warmup.test.mts。
+
+const AUTH_REQUIRED_MESSAGE =
+  "隧道会话预热被拒绝：访问令牌或会话 cookie 不被边缘节点接受——后端与命令行工具的隧道配置不一致，或隧道已重建；请核对隧道配置后重新提交这次运行";
+const DENIED_MESSAGE =
+  "隧道会话预热被拒绝：边缘节点没有收到有效的隧道会话 cookie——浏览器可能没有保存或没有带上它，或隧道在预热期间重建；" +
+  "请确认隧道仍在、浏览器允许安全 cookie，必要时换浏览器或设备后重新提交";
+const LOST_BEFORE_START_MESSAGE = "远程访问会话在准备设备时已结束，本 scope 的 step 都没有执行；请确认是否有人手动停止了会话，然后重新运行";
+/** 预热没能确认就绪时的消息，尝试次数与原因按用例的输入填入。 */
+const exhausted = (attempts: number, reason: string): string =>
+  `隧道会话预热未能确认就绪（已尝试 ${attempts} 次）：${reason}——隧道可能已拆除，或浏览器到隧道入口的网络不通；请确认隧道仍在后重新提交`;
+const NO_MARKER = "预热页面在 10 秒内没有给出任何标记";
+const READY_LOG = {
+  url: "worker: 会话预热已确认就绪（在网页上下文中打开，第 1 次尝试）",
+  deep_link: "worker: 会话预热已确认就绪（交给系统浏览器打开，第 1 次尝试）",
+};
+/** 一次读满标记等待期的尝试：导航、切回原生上下文、读五次控件树（等待期 10 秒，假时钟每读一次推进 2 秒）。 */
+const waitedOut = (nav: string): string[] => [nav, "native", "source", "source", "source", "source", "source"];
+/** url 路线就绪后的离开：导航到 about:blank、再切回原生上下文。 */
+const LEAVE = ["openUrl:exec:about:blank", "native"];
 
 // ---- 假会话 ----
 
@@ -149,17 +168,25 @@ function harness(opts: HarnessOptions = {}) {
   return {
     calls, logs, signals, statusCalls, controller,
     run: () => block.run(args),
-    navCalls: () => calls.filter((c) => c.startsWith("openUrl") || c.startsWith("deepLink")),
   };
 }
 
 const navLabel = (route: "url" | "deep_link") => (route === "url" ? "openUrl:exec" : "deepLink:exec:null");
 
-// ---- 标记：与桌面同源 ----
+// ---- 标记与消息：与桌面同源 ----
 
 test("标记字符串与桌面预热同源：tunnel-warmup.mts 的常量逐项等于 fixture；尝试次数与桌面共用同一常量", () => {
   assert.deepEqual({ ...WARMUP_MARKERS }, FIXTURE.markers);
   assert.equal(DEVICE_WARMUP_ATTEMPTS, WARMUP_ATTEMPTS);
+});
+
+test("本文件期望里与桌面预热共用的部分：两句拒绝与没能确认就绪的那句逐字等于 fixture 的消息；尝试次数、标记等待期与原因封顶等于桌面共用的常量", () => {
+  assert.deepStrictEqual([AUTH_REQUIRED_MESSAGE, DENIED_MESSAGE, exhausted(2, "原因")], [
+    FIXTURE.messages.auth_required, FIXTURE.messages.denied,
+    FIXTURE.messages.error_template.replace("{attempts}", "2").replace("{reason}", "原因"),
+  ]);
+  // 下文的期望按尝试 3 次、等待期 10 秒（假时钟每读一次推进 2 秒，读五次）、原因截到 200 个码点写出
+  assert.deepStrictEqual([WARMUP_ATTEMPTS, WARMUP_MARKER_WAIT_MS, WARMUP_REASON_MAX], [3, 10_000, 200]);
 });
 
 test("标记查找：按大小写精确匹配 fixture 的四个正文标记；页面标题（小写连字符）、地址栏里的预热路径与中间态都不算标记", () => {
@@ -177,57 +204,49 @@ test("标记查找：按大小写精确匹配 fixture 的四个正文标记；�
 // ---- 归因真值表 ----
 
 test("READY：就绪（返回 null），只导航一次", async () => {
+  const want = { url: ["openUrl:exec", "native", "source", ...LEAVE], deep_link: ["deepLink:exec:null", "native", "source"] };
   for (const route of ["url", "deep_link"] as const) {
     const h = harness({ route, sources: [iosTree(FIXTURE.markers.ready)] });
     assert.equal(await h.run(), null);
-    assert.deepEqual(h.navCalls().filter((c) => !c.endsWith("about:blank")), [navLabel(route)]);
+    assert.deepStrictEqual(h.calls, want[route], route);
   }
 });
 
 test("AUTH REQUIRED：precheck_failed，消息与桌面预热逐字相同，不重试", async () => {
   const h = harness({ sources: [androidTree(FIXTURE.markers.auth_required)] });
-  assert.deepEqual(await h.run(), { errorType: "precheck_failed", message: WARMUP_AUTH_REQUIRED_MESSAGE });
-  assert.deepEqual(h.navCalls(), ["openUrl:exec"]);
+  assert.deepStrictEqual(await h.run(), { errorType: "precheck_failed", message: AUTH_REQUIRED_MESSAGE });
+  assert.deepStrictEqual(h.calls, ["openUrl:exec", "native", "source"]);
 });
 
 test("DENIED：precheck_failed，消息与令牌被拒不同，不重试", async () => {
   const h = harness({ route: "deep_link", sources: [iosTree(FIXTURE.markers.denied)] });
-  assert.deepEqual(await h.run(), { errorType: "precheck_failed", message: WARMUP_DENIED_MESSAGE });
-  assert.deepEqual(h.navCalls(), ["deepLink:exec:null"]);
-  assert.notEqual(WARMUP_DENIED_MESSAGE, WARMUP_AUTH_REQUIRED_MESSAGE);
+  assert.deepStrictEqual(await h.run(), { errorType: "precheck_failed", message: DENIED_MESSAGE });
+  assert.deepStrictEqual(h.calls, ["deepLink:exec:null", "native", "source"]);
 });
 
 test("ERROR 一直不变：每次在标记等待期内读到 ERROR 后原地重导航，共 3 次，耗尽归 engine_error", async () => {
   const h = harness({ sources: [androidTree(`${FIXTURE.markers.error} 503`)] });
-  const got = await h.run();
-  assert.deepEqual(got, {
-    errorType: "engine_error", message: warmupErrorMessage(DEVICE_WARMUP_ATTEMPTS, `预热页面标记为 ${FIXTURE.markers.error}`),
-  });
-  assert.deepEqual(h.navCalls(), Array(DEVICE_WARMUP_ATTEMPTS).fill("openUrl:exec"));
+  assert.deepStrictEqual(await h.run(), { errorType: "engine_error", message: exhausted(3, "预热页面标记为 GHERKAI TUNNEL ERROR") });
+  assert.deepStrictEqual(h.calls, [...waitedOut("openUrl:exec"), ...waitedOut("openUrl:exec"), ...waitedOut("openUrl:exec")]);
 });
 
 test("等待期内没有任何标记：每次尝试读到等待期结束（与桌面同一常量），再原地重导航，耗尽归 engine_error", async () => {
   const h = harness({ route: "deep_link", sources: [LOADING] });
-  const got = await h.run();
-  assert.equal(got?.errorType, "engine_error");
-  assert.equal(got?.message, warmupErrorMessage(DEVICE_WARMUP_ATTEMPTS, `预热页面在 ${WARMUP_MARKER_WAIT_MS / 1000} 秒内没有给出任何标记`));
-  assert.deepEqual(h.navCalls(), Array(DEVICE_WARMUP_ATTEMPTS).fill("deepLink:exec:null"));
-  const perAttempt = WARMUP_MARKER_WAIT_MS / POLL_MS;
-  assert.equal(h.calls.filter((c) => c === "source").length, DEVICE_WARMUP_ATTEMPTS * perAttempt);
+  assert.deepStrictEqual(await h.run(), { errorType: "engine_error", message: exhausted(3, NO_MARKER) });
+  assert.deepStrictEqual(h.calls, [...waitedOut("deepLink:exec:null"), ...waitedOut("deepLink:exec:null"), ...waitedOut("deepLink:exec:null")]);
 });
 
 test("ERROR 之后的重导航读到 READY：就绪，共导航两次", async () => {
-  const perAttempt = WARMUP_MARKER_WAIT_MS / POLL_MS;
-  const sources = [...Array(perAttempt).fill(androidTree(FIXTURE.markers.error)), androidTree(FIXTURE.markers.ready)];
+  const sources = [...Array(5).fill(androidTree(FIXTURE.markers.error)), androidTree(FIXTURE.markers.ready)];  // 第一次尝试的五次读取都是 ERROR
   const h = harness({ sources });
   assert.equal(await h.run(), null);
-  assert.deepEqual(h.navCalls(), ["openUrl:exec", "openUrl:exec", "openUrl:exec:about:blank"]);
+  assert.deepStrictEqual(h.calls, [...waitedOut("openUrl:exec"), "openUrl:exec", "native", "source", ...LEAVE]);
 });
 
 test("等待期内先读到 ERROR、随后变成 READY（导航返回时界面还是上一页）：同一次尝试内就绪，不重导航", async () => {
   const h = harness({ route: "deep_link", sources: [androidTree(FIXTURE.markers.error), LOADING, androidTree(FIXTURE.markers.ready)] });
   assert.equal(await h.run(), null);
-  assert.deepEqual(h.navCalls(), ["deepLink:exec:null"]);
+  assert.deepStrictEqual(h.calls, ["deepLink:exec:null", "native", "source", "source", "source"]);
 });
 
 test("任何失败情形都不归 network_error：连接中断、客户端超时、导航挂到执行实例超时，耗尽后一律 engine_error", async () => {
@@ -239,10 +258,8 @@ test("任何失败情形都不归 network_error：连接中断、客户端超时
   ];
   for (const e of errors) {
     const h = harness({ nav: () => e });
-    const got = await h.run();
-    assert.equal(got?.errorType, "engine_error", e.message);
-    assert.notEqual(got?.errorType, "network_error");
-    assert.equal(h.navCalls().length, DEVICE_WARMUP_ATTEMPTS);
+    assert.deepStrictEqual(await h.run(), { errorType: "engine_error", message: exhausted(3, `预热导航失败：${e.message}`) }, e.message);
+    assert.deepStrictEqual(h.calls, ["openUrl:exec", "openUrl:exec", "openUrl:exec"], e.message);
   }
 });
 
@@ -254,17 +271,19 @@ test("导航超时计一次尝试：第一次导航报客户端超时，第二�
   });
   const h = harness({ nav: (n) => (n === 0 ? timeout : undefined) });
   assert.equal(await h.run(), null);
-  assert.deepEqual(h.navCalls(), ["openUrl:exec", "openUrl:exec", "openUrl:exec:about:blank"]);
-  assert.ok(h.logs.some((l) => l.includes("Request timed out")), "失败原因进 worker 日志");
+  assert.deepStrictEqual(h.calls, ["openUrl:exec", "openUrl:exec", "native", "source", ...LEAVE]);
+  // 失败原因进 worker 日志
+  assert.deepStrictEqual(h.logs, [
+    'worker: 会话预热第 1 次导航失败：Error: Request timed out! Consider increasing the "connectionRetryTimeout" option.',
+    'worker: 会话预热第 1 次尝试未能确认就绪：预热导航失败：Request timed out! Consider increasing the "connectionRetryTimeout" option.',
+    "worker: 会话预热已确认就绪（在网页上下文中打开，第 2 次尝试）",
+  ]);
 });
 
 test("重试上限：导航每次都失败时恰好导航 DEVICE_WARMUP_ATTEMPTS 次，消息记已尝试次数与最后一次的原因", async () => {
   const h = harness({ route: "deep_link", nav: (n) => new Error(`第 ${n + 1} 次导航失败`) });
-  const got = await h.run();
-  assert.equal(h.navCalls().length, DEVICE_WARMUP_ATTEMPTS);
-  assert.deepEqual(got, {
-    errorType: "engine_error", message: warmupErrorMessage(DEVICE_WARMUP_ATTEMPTS, `预热导航失败：第 ${DEVICE_WARMUP_ATTEMPTS} 次导航失败`),
-  });
+  assert.deepStrictEqual(await h.run(), { errorType: "engine_error", message: exhausted(3, "预热导航失败：第 3 次导航失败") });
+  assert.deepStrictEqual(h.calls, ["deepLink:exec:null", "deepLink:exec:null", "deepLink:exec:null"]);
 });
 
 test("导航不被本块放弃：导航迟迟不返回时本块一直等它（上界只由执行实例的单请求超时给出），返回后照常读标记", async () => {
@@ -293,28 +312,26 @@ test("本块不在导航上另设上限：代码（不含注释）里没有 Prom
 
 test("路线只由传入的探测结论决定：url 经 openUrl 在网页上下文打开，deep_link 交给系统浏览器（appId 为 null）", async () => {
   const url = harness({ route: "url" });
-  await url.run();
-  assert.ok(url.calls.includes("openUrl:exec"));
-  assert.ok(!url.calls.some((c) => c.startsWith("deepLink")));
+  assert.equal(await url.run(), null);
+  assert.deepStrictEqual(url.calls, ["openUrl:exec", "native", "source", ...LEAVE]);
   const dl = harness({ route: "deep_link" });
-  await dl.run();
-  assert.ok(dl.calls.includes("deepLink:exec:null"));
-  assert.ok(!dl.calls.some((c) => c.startsWith("openUrl")));
+  assert.equal(await dl.run(), null);
+  assert.deepStrictEqual(dl.calls, ["deepLink:exec:null", "native", "source"]);
 });
 
 test("重试不换路线：url 路线导航失败三次也不改走 deepLink，deep_link 路线同理", async () => {
   for (const route of ["url", "deep_link"] as const) {
     const h = harness({ route, nav: () => new Error("导航失败") });
-    await h.run();
-    assert.deepEqual(h.navCalls(), Array(DEVICE_WARMUP_ATTEMPTS).fill(navLabel(route)), route);
+    assert.deepStrictEqual(await h.run(), { errorType: "engine_error", message: exhausted(3, "预热导航失败：导航失败") }, route);
+    assert.deepStrictEqual(h.calls, [navLabel(route), navLabel(route), navLabel(route)], route);
   }
 });
 
 test("生命周期通道：导航命令由执行实例发出（不是命令守卫代理），每次读标记之前先切回原生上下文", async () => {
   const h = harness({ route: "url", sources: [LOADING, androidTree(FIXTURE.markers.ready)] });
-  await h.run();
-  assert.deepEqual(h.calls.slice(0, 4), ["openUrl:exec", "native", "source", "source"]);
-  assert.ok(h.navCalls().every((c) => c.startsWith("openUrl:exec")), "所有导航都经执行实例");
+  assert.equal(await h.run(), null);
+  // 所有导航（含离开预热页的那次）都经执行实例
+  assert.deepStrictEqual(h.calls, ["openUrl:exec", "native", "source", "source", ...LEAVE]);
 });
 
 // ---- 就绪后的离开规则 ----
@@ -322,39 +339,44 @@ test("生命周期通道：导航命令由执行实例发出（不是命令守�
 test("url 路线就绪后导航到 about:blank 并切回原生上下文", async () => {
   const h = harness({ route: "url" });
   assert.equal(await h.run(), null);
-  assert.deepEqual(h.calls.slice(-2), ["openUrl:exec:about:blank", "native"]);
+  assert.deepStrictEqual(h.calls, ["openUrl:exec", "native", "source", "openUrl:exec:about:blank", "native"]);
 });
 
 test("离开预热页的导航返回时获取预算已中止：不再切回原生上下文（进入终结即停）", async () => {
   const h: ReturnType<typeof harness> = harness({ route: "url", onLeave: () => h.controller.abort(new Error("进入终结")) });
   assert.equal(await h.run(), null, "就绪的判定不变，归因由设备侧接缝按预算改写");
-  assert.equal(h.calls.at(-1), "openUrl:exec:about:blank");
+  assert.deepStrictEqual(h.calls, ["openUrl:exec", "native", "source", "openUrl:exec:about:blank"]);
 });
 
 test("deep_link 路线就绪后不离开预热页：读到 READY 之后不再发任何导航", async () => {
   const h = harness({ route: "deep_link" });
   assert.equal(await h.run(), null);
-  assert.equal(h.calls.at(-1), "source");
-  assert.ok(!h.calls.some((c) => c.includes("about:blank")));
+  assert.deepStrictEqual(h.calls, ["deepLink:exec:null", "native", "source"]);
 });
 
 test("离开失败只记日志、不影响判定（仍为就绪），日志里没有预热地址的令牌", async () => {
   const h = harness({ route: "url", leaveFails: new Error(`cannot navigate from ${WARMUP_URL}`) });
   assert.equal(await h.run(), null);
-  const line = h.logs.find((l) => l.includes("离开预热页"));
-  assert.ok(line, "离开失败写进 worker 日志");
-  assert.ok(!line.includes(TOKEN));
+  assert.deepStrictEqual(h.calls, ["openUrl:exec", "native", "source", "openUrl:exec:about:blank"]);
+  // 离开失败写进 worker 日志；错误文本里的令牌只剩掩码
+  assert.deepStrictEqual(h.logs, [
+    READY_LOG.url,
+    "worker: 未能离开预热页，预热地址可能留在设备浏览器的当前地址（不影响判定）：" +
+      "Error: cannot navigate from https://tunnel.example/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=***",
+  ]);
 });
 
 test("拒绝与无法确认时不离开：DENIED 与重试耗尽都不导航 about:blank", async () => {
-  const loadingExhausted = warmupErrorMessage(DEVICE_WARMUP_ATTEMPTS, `预热页面在 ${WARMUP_MARKER_WAIT_MS / 1000} 秒内没有给出任何标记`);
-  for (const [sources, want] of [
-    [[androidTree(FIXTURE.markers.denied)], { errorType: "precheck_failed", message: WARMUP_DENIED_MESSAGE }],
-    [[LOADING], { errorType: "engine_error", message: loadingExhausted }],
+  for (const [sources, want, calls] of [
+    [[androidTree(FIXTURE.markers.denied)], { errorType: "precheck_failed", message: DENIED_MESSAGE }, ["openUrl:exec", "native", "source"]],
+    [
+      [LOADING], { errorType: "engine_error", message: exhausted(3, NO_MARKER) },
+      [...waitedOut("openUrl:exec"), ...waitedOut("openUrl:exec"), ...waitedOut("openUrl:exec")],
+    ],
   ] as const) {
     const h = harness({ route: "url", sources: [...sources] });
     assert.deepStrictEqual(await h.run(), want);
-    assert.ok(!h.calls.some((c) => c.includes("about:blank")));
+    assert.deepStrictEqual(h.calls, calls);
   }
 });
 
@@ -363,9 +385,9 @@ test("拒绝与无法确认时不离开：DENIED 与重试耗尽都不导航 abo
 test("导航失败先查会话状态：非 RUNNING 归 session_lost，不再重导航", async () => {
   for (const status of ["STOPPING", "COMPLETED"]) {
     const h = harness({ nav: () => new Error("connection closed"), sessionStatus: async () => status });
-    assert.deepEqual(await h.run(), { errorType: "session_lost", message: SESSION_LOST_BEFORE_START_MESSAGE });
-    assert.equal(h.navCalls().length, 1, status);
-    assert.equal(h.statusCalls.length, 1);
+    assert.deepStrictEqual(await h.run(), { errorType: "session_lost", message: LOST_BEFORE_START_MESSAGE }, status);
+    assert.deepStrictEqual(h.calls, ["openUrl:exec"], status);
+    assert.deepStrictEqual(h.statusCalls, [0], status);  // 记的是查询时假时钟的读数：导航失败时还没有读过控件树
   }
 });
 
@@ -377,9 +399,9 @@ test("会话仍在运行或状态查询失败（null 或抛出）时：不据此
   ];
   for (const c of cases) {
     const h = harness({ ...c, nav: () => new Error("导航失败") });
-    assert.equal((await h.run())?.errorType, "engine_error");
-    assert.equal(h.navCalls().length, DEVICE_WARMUP_ATTEMPTS);
-    assert.equal(h.statusCalls.length, DEVICE_WARMUP_ATTEMPTS, "每次导航失败都查一次");
+    assert.deepStrictEqual(await h.run(), { errorType: "engine_error", message: exhausted(3, "预热导航失败：导航失败") });
+    assert.deepStrictEqual(h.calls, ["openUrl:exec", "openUrl:exec", "openUrl:exec"]);
+    assert.deepStrictEqual(h.statusCalls, [0, 0, 0], "每次导航失败都查一次");
   }
 });
 
@@ -388,25 +410,19 @@ test("导航异常带非会话丢失的归类标记：计一次尝试并原地�
     errorType: "capability_unavailable", message: "这台设备不支持打开地址",
   });
   const h = harness({ route: "deep_link", nav: () => marked });
-  assert.deepEqual(await h.run(), {
-    errorType: "engine_error", message: warmupErrorMessage(DEVICE_WARMUP_ATTEMPTS, "预热导航失败：这台设备不支持打开地址"),
-  });
-  assert.equal(h.navCalls().length, DEVICE_WARMUP_ATTEMPTS);
+  assert.deepStrictEqual(await h.run(), { errorType: "engine_error", message: exhausted(3, "预热导航失败：这台设备不支持打开地址") });
+  assert.deepStrictEqual(h.calls, ["deepLink:exec:null", "deepLink:exec:null", "deepLink:exec:null"]);
 });
 
 test("失败消息里的原因与桌面预热同一封顶（WARMUP_REASON_MAX 个码点）：带归类标记与不带标记的导航异常都截到这里", async () => {
-  const long = "y".repeat(WARMUP_REASON_MAX + 80);
+  const long = "y".repeat(280);
   const plain = harness({ route: "deep_link", nav: () => new Error(`${long}\n第二行细节`) });
-  assert.deepEqual(await plain.run(), {
-    errorType: "engine_error", message: warmupErrorMessage(DEVICE_WARMUP_ATTEMPTS, `预热导航失败：${"y".repeat(WARMUP_REASON_MAX)}`),
-  });
+  assert.deepStrictEqual(await plain.run(), { errorType: "engine_error", message: exhausted(3, `预热导航失败：${"y".repeat(200)}`) });
   const marked = harness({
     route: "deep_link",
     nav: () => attachClassification(new Error("deepLink failed"), { errorType: "capability_unavailable", message: long }),
   });
-  assert.deepEqual(await marked.run(), {
-    errorType: "engine_error", message: warmupErrorMessage(DEVICE_WARMUP_ATTEMPTS, `预热导航失败：${"y".repeat(WARMUP_REASON_MAX)}`),
-  });
+  assert.deepStrictEqual(await marked.run(), { errorType: "engine_error", message: exhausted(3, `预热导航失败：${"y".repeat(200)}`) });
 });
 
 test("归类标记的消息同样先脱敏再截断：标记消息里带着预热地址时，终止消息只剩掩码", async () => {
@@ -414,47 +430,47 @@ test("归类标记的消息同样先脱敏再截断：标记消息里带着预�
     errorType: "engine_error", message: `无法打开 ${WARMUP_URL}`,
   });
   const h = harness({ route: "deep_link", nav: () => marked });
-  const got = await h.run();
-  assert.equal(got?.errorType, "engine_error");
-  assert.ok(!got!.message.includes(TOKEN), got!.message);
-  assert.ok(got!.message.includes("***"));
+  assert.deepStrictEqual(await h.run(), {
+    errorType: "engine_error",
+    message: exhausted(3, "预热导航失败：无法打开 https://tunnel.example/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=***"),
+  });
 });
 
 test("异常已带 session_lost 归类标记时直接归 session_lost、不查会话状态；消息用执行前的那句（预热时 step 都还没有执行）", async () => {
   const lost = attachClassification(new Error("session ended"), { errorType: "session_lost", message: SESSION_LOST_MESSAGE });
   const h = harness({ sessionStatus: async () => "RUNNING", nav: () => lost });
-  assert.deepEqual(await h.run(), { errorType: "session_lost", message: SESSION_LOST_BEFORE_START_MESSAGE });
-  assert.equal(h.navCalls().length, 1);
-  assert.equal(h.statusCalls.length, 0, "归类标记优先，不再查状态（这里的状态查询会回答 RUNNING）");
+  assert.deepStrictEqual(await h.run(), { errorType: "session_lost", message: LOST_BEFORE_START_MESSAGE });
+  assert.deepStrictEqual(h.calls, ["openUrl:exec"]);
+  assert.deepStrictEqual(h.statusCalls, [], "归类标记优先，不再查状态（这里的状态查询会回答 RUNNING）");
 });
 
 test("读控件树失败：先查会话状态，仍在运行则计一次尝试、原地重导航；非 RUNNING 归 session_lost", async () => {
   const running = harness({ sources: [new Error("getPageSource failed"), androidTree(FIXTURE.markers.ready)] });
   assert.equal(await running.run(), null);
-  assert.deepEqual(running.navCalls(), ["openUrl:exec", "openUrl:exec", "openUrl:exec:about:blank"]);
-  assert.equal(running.statusCalls.length, 1);
+  assert.deepStrictEqual(running.calls, ["openUrl:exec", "native", "source", "openUrl:exec", "native", "source", ...LEAVE]);
+  assert.deepStrictEqual(running.statusCalls, [2_000]);  // 失败的那次读取已推进假时钟一次
   const lost = harness({ sources: [new Error("getPageSource failed")], sessionStatus: async () => "COMPLETED" });
-  assert.deepEqual(await lost.run(), { errorType: "session_lost", message: SESSION_LOST_BEFORE_START_MESSAGE });
-  assert.equal(lost.navCalls().length, 1);
+  assert.deepStrictEqual(await lost.run(), { errorType: "session_lost", message: LOST_BEFORE_START_MESSAGE });
+  assert.deepStrictEqual(lost.calls, ["openUrl:exec", "native", "source"]);
 });
 
 test("切回原生上下文失败计一次尝试并先查会话状态：仍在运行则原地重导航", async () => {
   const h = harness({ nativeFails: (n) => (n === 0 ? new Error("switchContext failed") : undefined) });
   assert.equal(await h.run(), null);
-  assert.deepEqual(h.navCalls(), ["openUrl:exec", "openUrl:exec", "openUrl:exec:about:blank"]);
-  assert.equal(h.statusCalls.length, 1);
+  assert.deepStrictEqual(h.calls, ["openUrl:exec", "native", "openUrl:exec", "native", "source", ...LEAVE]);
+  assert.deepStrictEqual(h.statusCalls, [0]);
   const lost = harness({ nativeFails: () => new Error("switchContext failed"), sessionStatus: async () => "STOPPING" });
-  assert.equal((await lost.run())?.errorType, "session_lost");
-  assert.equal(lost.navCalls().length, 1);
+  assert.deepStrictEqual(await lost.run(), { errorType: "session_lost", message: LOST_BEFORE_START_MESSAGE });
+  assert.deepStrictEqual(lost.calls, ["openUrl:exec", "native"]);
 });
 
 test("获取预算中止后不再发起新的尝试：导航失败的同时预算到期，只导航一次", async () => {
   const h = harness({ nav: () => new Error("导航失败") });
   const pending = h.run();
   h.controller.abort(new Error("获取预算到期"));
-  const got = await pending;
-  assert.equal(got?.errorType, "engine_error", "归因由设备侧接缝改写：终结中记为被停止信号中断，预算到期改写为 acquire_timeout");
-  assert.equal(h.navCalls().length, 1);
+  // 归因由设备侧接缝改写：终结中记为被停止信号中断，预算到期改写为 acquire_timeout
+  assert.deepStrictEqual(await pending, { errorType: "engine_error", message: exhausted(1, "预热导航失败：导航失败") });
+  assert.deepStrictEqual(h.calls, ["openUrl:exec"]);
 });
 
 test("获取预算的中止信号穿进控件树的读取：读取挂着时预算中止，读取随之结束，不再重导航", async () => {
@@ -462,10 +478,13 @@ test("获取预算的中止信号穿进控件树的读取：读取挂着时预�
   const pending = h.run();
   for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
   assert.deepEqual(h.calls, ["deepLink:exec:null", "native", "source"]);
-  h.controller.abort(new Error("进入终结"));
-  assert.equal((await pending)?.errorType, "engine_error");
-  assert.ok(h.signals[0].aborted);
-  assert.deepEqual(h.navCalls(), ["deepLink:exec:null"]);
+  const reason = new Error("进入终结");
+  h.controller.abort(reason);
+  // 交给读取的信号是被测代码构造的对象，写不成字面量：在预算中止的同一刻逐个比它的中止原因是不是预算的那一个
+  // （读取挂着，信号不随预算中止时结果要等等待期的计时器到点才出来）
+  assert.deepStrictEqual(h.signals.map((s) => s.reason === reason), [true]);
+  assert.deepStrictEqual(await pending, { errorType: "engine_error", message: exhausted(1, NO_MARKER) });
+  assert.deepStrictEqual(h.calls, ["deepLink:exec:null", "native", "source"]);
 });
 
 test("导航挂着时获取预算中止：导航返回后不再切回原生上下文、不读控件树、不重导航", async () => {
@@ -476,15 +495,14 @@ test("导航挂着时获取预算中止：导航返回后不再切回原生上�
   for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
   h.controller.abort(new Error("进入终结"));
   release();
-  assert.equal((await result)?.errorType, "engine_error");
-  assert.deepEqual(h.calls, ["openUrl:exec"]);
+  assert.deepStrictEqual(await result, { errorType: "engine_error", message: exhausted(1, "获取设备的等待时间已用完") });
+  assert.deepStrictEqual(h.calls, ["openUrl:exec"]);
 });
 
 test("url 路线读到 READY 的同时获取预算中止：不再离开预热页，读到 READY 之后不向设备发任何命令", async () => {
   const h: ReturnType<typeof harness> = harness({ route: "url", onSource: () => h.controller.abort(new Error("进入终结")) });
   assert.equal(await h.run(), null);
-  assert.equal(h.calls.at(-1), "source");
-  assert.ok(!h.calls.some((c) => c.includes("about:blank")));
+  assert.deepStrictEqual(h.calls, ["openUrl:exec", "native", "source"]);
 });
 
 // ---- 脱敏 ----
@@ -492,20 +510,22 @@ test("url 路线读到 READY 的同时获取预算中止：不再离开预热页
 test("预热地址不进日志与消息：导航错误文本带着预热地址与设备端点时，日志与终止消息里只剩掩码", async () => {
   const leak = new Error(`WebDriverError: Request failed when running "${ENDPOINT}/session/abc/url" with body {"url":"${WARMUP_URL}"}`);
   const h = harness({ nav: () => leak });
-  const got = await h.run();
-  assert.equal(got?.errorType, "engine_error");
-  for (const text of [got!.message, ...h.logs]) {
-    assert.ok(!text.includes(TOKEN), `令牌外泄：${text}`);
-    assert.ok(!text.includes("Ab9Ab9Ab9"), `端点令牌外泄：${text}`);
-  }
-  assert.ok(got!.message.includes("***"));
+  // 两处令牌都换成掩码；日志里的错误文本是完整的一行，消息里的原因截到 200 个码点
+  const masked = 'WebDriverError: Request failed when running "https://devicefarm-interactive-global.us-west-2.api.aws/remote-endpoint/***' +
+    '/session/abc/url" with body {"url":"https://tunnel.example/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=***"}';
+  const cut = 'WebDriverError: Request failed when running "https://devicefarm-interactive-global.us-west-2.api.aws/remote-endpoint/***' +
+    '/session/abc/url" with body {"url":"https://tunnel.example/.well-known/gherkai-t';
+  assert.deepStrictEqual(await h.run(), { errorType: "engine_error", message: exhausted(3, `预热导航失败：${cut}`) });
+  assert.deepStrictEqual(h.logs, [1, 2, 3].flatMap((n) => [
+    `worker: 会话预热第 ${n} 次导航失败：Error: ${masked}`,
+    `worker: 会话预热第 ${n} 次尝试未能确认就绪：预热导航失败：${cut}`,
+  ]));
 });
 
 test("就绪路径的日志同样不带预热地址", async () => {
   for (const route of ["url", "deep_link"] as const) {
     const h = harness({ route, sources: [LOADING, androidTree(FIXTURE.markers.ready)] });
-    await h.run();
-    assert.ok(h.logs.length > 0);
-    for (const line of h.logs) assert.ok(!line.includes(TOKEN) && !line.includes(FIXTURE.warmup_path), line);
+    assert.equal(await h.run(), null);
+    assert.deepStrictEqual(h.logs, [READY_LOG[route]], route);
   }
 });

@@ -1,6 +1,6 @@
 // EventSink 单测（Midscene，ADR 0024「I/O 边缘可注入接口」）：subprocess 态写 EVENTS_FD fd + 回落 + 保序。
 // 此前 emit 内联在 run-scope（模块级、无法打桩、只能真写 fd 1），无测试覆盖。运行：node --import tsx --test。
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -30,6 +30,29 @@ function expiryInRange(item: any, before: number, after: number): unknown {
   const inRange = expiry !== null && typeof expiry === "object" && Object.keys(expiry).join() === "N" && typeof expiry.N === "string"
     && /^\d+$/.test(expiry.N) && before + SEVEN_DAYS_S <= Number(expiry.N) && Number(expiry.N) <= after + SEVEN_DAYS_S;
   return inRange ? { ...item, Item: { ...item.Item, expires_at: WRITTEN_PLUS_SEVEN_DAYS } } : item;
+}
+
+/** 单次 PutItem 的超时由 AbortSignal.timeout 给出：在这条用例里替换它，交回一个不会自行中止的信号并记下毫秒数。sentCall 据此把
+ *  send 收到的信号记成 { timeoutMs }，超时的取值因此进入整份比对。 */
+function recordTimeouts(t: TestContext): Map<AbortSignal, number> {
+  const timeouts = new Map<AbortSignal, number>();
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    const signal = new AbortController().signal;
+    timeouts.set(signal, ms);
+    return signal;
+  });
+  return timeouts;
+}
+
+/** 假客户端收到的一次 send 整份记下：命令的类名、入参与第二个参数（abortSignal 是 recordTimeouts 记下的信号时记成 { timeoutMs }，
+ *  否则照原样）。 */
+function sentCall(cmd: any, options: any, timeouts: Map<AbortSignal, number>): { command: string; input: any; options: unknown } {
+  const signal = options?.abortSignal;
+  return {
+    command: cmd.constructor.name,
+    input: cmd.input,
+    options: { ...options, abortSignal: timeouts.has(signal) ? { timeoutMs: timeouts.get(signal) } : signal },
+  };
 }
 
 // 造临时文件当 EVENTS_FD 目标，emit 后读回断言。返回 { fd, read() }。
@@ -88,27 +111,30 @@ test("非法 EVENTS_FD → 回落 fd 1（ADR 0024「无 / 非法 → 回落 stdo
   delete process.env.EVENTS_FD;
 });
 
-test("DDB 态：注入 EVENTS_DDB_TABLE 后，每次 emit 执行一次 PutItem（PK 为 run_id#scope_id、SK 为自增 seq、带 body）", async () => {
+test("DDB 态：注入 EVENTS_DDB_TABLE 后，每次 emit 执行一次 PutItem（PK 为 run_id#scope_id、SK 为自增 seq、带 body）", async (t) => {
   // DDB 态（Fargate 化，ADR 0024）：mock DynamoDBClient send（塞 client、不连真 AWS——对称 artifact-upload.test 惯例）。
   const saved = { t: process.env.EVENTS_DDB_TABLE, r: process.env.RUN_ID, s: process.env.SCOPE_ID };
   process.env.EVENTS_DDB_TABLE = "ev";
   process.env.RUN_ID = "run-1";
   process.env.SCOPE_ID = "browse";
+  const timeouts = recordTimeouts(t);
   try {
     const sink = EventSink.fromEnv(unusedLog);
-    const items: any[] = [];
-    (sink as any).client = { send: async (cmd: any) => { items.push(cmd.input); return {}; } };  // 绕惰性建
+    const sent: ReturnType<typeof sentCall>[] = [];
+    (sink as any).client = { send: async (cmd: any, options: any) => { sent.push(sentCall(cmd, options, timeouts)); return {}; } };  // 绕惰性建
     const before = Math.floor(Date.now() / 1000);
     await sink.emit({ type: "scope_started", scopeId: "browse" });
     await sink.emit({ type: "scope_done", scopeId: "browse" });
     const after = Math.floor(Date.now() / 1000);
     // 两条、PK 为 run_id#scope_id、SK 依次为 1 与 2、body 是事件的 JSON 行（DDB attribute 形态 {S}/{N}），expires_at 是写入时刻加
-    // 7 天的整秒（DDB TTL，ADR 0033）：条目整份比对，expires_at 按执行前后的时刻比范围
-    assert.deepStrictEqual(items.map((i) => expiryInRange(readableItem(i), before, after)), [
-      { TableName: "ev", Item: { pk: { S: "run-1#browse" }, seq: { N: "1" }, body: { S: { type: "scope_started", scopeId: "browse" } },
-        expires_at: WRITTEN_PLUS_SEVEN_DAYS } },
-      { TableName: "ev", Item: { pk: { S: "run-1#browse" }, seq: { N: "2" }, body: { S: { type: "scope_done", scopeId: "browse" } },
-        expires_at: WRITTEN_PLUS_SEVEN_DAYS } },
+    // 7 天的整秒（DDB TTL，ADR 0033），单次超时 10 秒：两次 send 整份比对，expires_at 按执行前后的时刻比范围
+    assert.deepStrictEqual(sent.map((c) => ({ ...c, input: expiryInRange(readableItem(c.input), before, after) })), [
+      { command: "PutItemCommand", options: { abortSignal: { timeoutMs: 10_000 } },
+        input: { TableName: "ev", Item: { pk: { S: "run-1#browse" }, seq: { N: "1" }, body: { S: { type: "scope_started", scopeId: "browse" } },
+          expires_at: WRITTEN_PLUS_SEVEN_DAYS } } },
+      { command: "PutItemCommand", options: { abortSignal: { timeoutMs: 10_000 } },
+        input: { TableName: "ev", Item: { pk: { S: "run-1#browse" }, seq: { N: "2" }, body: { S: { type: "scope_done", scopeId: "browse" } },
+          expires_at: WRITTEN_PLUS_SEVEN_DAYS } } },
     ]);
   } finally {
     for (const [k, v] of [["EVENTS_DDB_TABLE", saved.t], ["RUN_ID", saved.r], ["SCOPE_ID", saved.s]] as const) {
@@ -123,18 +149,21 @@ test("DDB 态写给 events 表的条目整份：发出的 PutItem 请求依次�
   process.env.RUN_ID = "run-1";
   process.env.SCOPE_ID = "browse";
   t.mock.method(Date, "now", () => 1_767_225_600_250);
+  const timeouts = recordTimeouts(t);
   const stepDone = { type: "step_done", scenarioId: "s:0", stepIndex: 0, status: "failed", votes: { yes: 1, total: 3 },
     errorType: "assertion_failed", message: "断言未过" };
   try {
     const sink = EventSink.fromEnv(unusedLog);
-    const sent: any[] = [];
-    (sink as any).client = { send: async (cmd: any) => { sent.push(cmd.input); return {}; } };
+    const sent: ReturnType<typeof sentCall>[] = [];
+    (sink as any).client = { send: async (cmd: any, options: any) => { sent.push(sentCall(cmd, options, timeouts)); return {}; } };
     await sink.emit({ type: "scope_started", scopeId: "browse" });
     await sink.emit(stepDone);
-    assert.deepStrictEqual(sent.map(readableItem), [
-      { TableName: "ev", Item: { pk: { S: "run-1#browse" }, seq: { N: "1" }, body: { S: { type: "scope_started", scopeId: "browse" } },
-        expires_at: { N: "1767830400" } } },
-      { TableName: "ev", Item: { pk: { S: "run-1#browse" }, seq: { N: "2" }, body: { S: stepDone }, expires_at: { N: "1767830400" } } },
+    assert.deepStrictEqual(sent.map((c) => ({ ...c, input: readableItem(c.input) })), [
+      { command: "PutItemCommand", options: { abortSignal: { timeoutMs: 10_000 } },
+        input: { TableName: "ev", Item: { pk: { S: "run-1#browse" }, seq: { N: "1" }, body: { S: { type: "scope_started", scopeId: "browse" } },
+          expires_at: { N: "1767830400" } } } },
+      { command: "PutItemCommand", options: { abortSignal: { timeoutMs: 10_000 } },
+        input: { TableName: "ev", Item: { pk: { S: "run-1#browse" }, seq: { N: "2" }, body: { S: stepDone }, expires_at: { N: "1767830400" } } } },
     ]);
   } finally {
     for (const [k, v] of [["EVENTS_DDB_TABLE", saved.t], ["RUN_ID", saved.r], ["SCOPE_ID", saved.s]] as const) {

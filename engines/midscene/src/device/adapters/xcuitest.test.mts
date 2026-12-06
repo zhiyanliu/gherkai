@@ -6,14 +6,19 @@ import path from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  ACCESSORY_DISMISS_BUTTON_QUERY, ACCESSORY_TOOLBAR_MAX_GAP, DISMISS_CONTROL_AMBIGUOUS_MESSAGE, DISMISS_CONTROL_VANISHED_MESSAGE,
-  IOS_DISMISS_KEY_LABELS, KEYBOARD_DISMISS_KEY_QUERY, NO_DISMISS_CONTROL_MESSAGE, createXcuitestAdapter, findDismissControl,
+  ACCESSORY_DISMISS_BUTTON_QUERY, ACCESSORY_TOOLBAR_MAX_GAP, IOS_DISMISS_KEY_LABELS, KEYBOARD_DISMISS_KEY_QUERY, createXcuitestAdapter,
+  findDismissControl,
 } from "./xcuitest.mjs";
 import { isNoDismissControlError, type PrimitiveContext } from "../interface.mjs";
+import { readClassification } from "../../worker/surface.mjs";
 
 const FIXTURES = path.join(import.meta.dirname, "fixtures");
 const tree = (name: string): string => fs.readFileSync(path.join(FIXTURES, name), "utf-8");
 const REF = "element-6066-11e4-a52e-4f735466cecf";
+// 两条类链查询的整句：各带全部收起语义的标签，分别限定在键盘子树与工具栏子树
+const LABEL_PREDICATE = 'label ==[c] "done" OR label ==[c] "完成" OR label ==[c] "hide keyboard" OR label ==[c] "收起键盘" OR label ==[c] "隐藏键盘"';
+const KEYBOARD_QUERY = `**/XCUIElementTypeKeyboard/**/*[\`${LABEL_PREDICATE}\`]`;
+const TOOLBAR_QUERY = `**/XCUIElementTypeToolbar/**/XCUIElementTypeButton[\`${LABEL_PREDICATE}\`]`;
 
 // ---- 合成控件树的小工具 ----
 type Rect = { x: number; y: number; width: number; height: number };
@@ -72,8 +77,11 @@ test("键盘不在树里、不可见或零尺寸：没有东西要收", () => {
 test("工具栏要紧贴键盘上方且可用：离得太远、在键盘之下、水平不重叠、不可见的工具栏都不算；不可用、不可见、非按钮的 Done 不算", () => {
   const kb = window(true, keyboard(SEARCH_KEY));
   const withToolbar = (rect: Rect, done = button("Done", DONE_RECT), visible = true): string => app(window(false, toolbar(rect, done, visible)), kb);
-  assert.ok(findDismissControl(withToolbar(TOOLBAR_RECT)) !== null, "紧贴");
-  assert.ok(findDismissControl(withToolbar({ ...TOOLBAR_RECT, y: 553 - 44 - ACCESSORY_TOOLBAR_MAX_GAP })) !== null, "间距恰为上限");
+  const done = { route: "toolbar", label: "Done", rect: { x: 324, y: 509, width: 66, height: 44 } };
+  // 下面两条边界上的输入按这个上限拼出，上限本身是 ADR 0052 决策 4 写定的 60 点
+  assert.equal(ACCESSORY_TOOLBAR_MAX_GAP, 60);
+  assert.deepStrictEqual(findDismissControl(withToolbar(TOOLBAR_RECT)), done, "紧贴");
+  assert.deepStrictEqual(findDismissControl(withToolbar({ ...TOOLBAR_RECT, y: 553 - 44 - ACCESSORY_TOOLBAR_MAX_GAP })), done, "间距恰为上限");
   assert.equal(findDismissControl(withToolbar({ ...TOOLBAR_RECT, y: 553 - 44 - ACCESSORY_TOOLBAR_MAX_GAP - 1 })), null, "超过上限");
   assert.equal(findDismissControl(withToolbar({ ...TOOLBAR_RECT, y: 800 })), null, "在键盘之下");
   assert.equal(findDismissControl(withToolbar({ ...TOOLBAR_RECT, x: 390 })), null, "水平不重叠");
@@ -87,29 +95,30 @@ test("工具栏要紧贴键盘上方且可用：离得太远、在键盘之下�
 });
 
 test("标签表只含纯收起语义，两条类链查询都带全部标签、各限定在键盘子树与工具栏子树", () => {
-  for (const l of IOS_DISMISS_KEY_LABELS) {
-    assert.ok(!/^(return|search|go|next|send|join|换行|搜索|前往|发送|下一项)$/i.test(l), l);
-    for (const q of [KEYBOARD_DISMISS_KEY_QUERY, ACCESSORY_DISMISS_BUTTON_QUERY]) assert.ok(q.includes(`label ==[c] ${JSON.stringify(l)}`), `${q} ${l}`);
-  }
-  assert.ok(KEYBOARD_DISMISS_KEY_QUERY.startsWith("**/XCUIElementTypeKeyboard/**/*[`"));
-  assert.ok(ACCESSORY_DISMISS_BUTTON_QUERY.startsWith("**/XCUIElementTypeToolbar/**/XCUIElementTypeButton[`"));
+  // 不含 return、search、go、next、send、join 这类提交键与换行键
+  assert.deepStrictEqual(IOS_DISMISS_KEY_LABELS, ["done", "完成", "hide keyboard", "收起键盘", "隐藏键盘"]);
+  assert.deepStrictEqual({ keyboard: KEYBOARD_DISMISS_KEY_QUERY, toolbar: ACCESSORY_DISMISS_BUTTON_QUERY },
+    { keyboard: KEYBOARD_QUERY, toolbar: TOOLBAR_QUERY });
 });
 
 // ---- 原语：读树、查元素、点击 ----
 
+/** calls 里的一条：命令名与收到的全部实参，以空格相接（字符串原样，其余写成 JSON）。 */
+const callOf = (name: string, args: unknown[]): string =>
+  [name, ...args.map((a) => typeof a === "string" ? a : JSON.stringify(a))].join(" ");
+
 function fakeCtx(source: string, refs: unknown, rects: Record<string, unknown> = {}) {
   const calls: string[] = [];
   const driver = {
-    getPageSource: async () => { calls.push("getPageSource"); return source; },
-    findElements: async (using: string, query: string) => {
-      const which = query === KEYBOARD_DISMISS_KEY_QUERY ? "keyboard" : query === ACCESSORY_DISMISS_BUTTON_QUERY ? "toolbar" : "?";
-      calls.push(`findElements ${using} ${which}`);
-      return refs;
-    },
-    getElementRect: async (id: string) => { calls.push(`getElementRect ${id}`); return rects[id]; },
-    elementClick: async (id: string) => { calls.push(`elementClick ${id}`); },
+    getPageSource: async (...args: unknown[]) => { calls.push(callOf("getPageSource", args)); return source; },
+    findElements: async (...args: unknown[]) => { calls.push(callOf("findElements", args)); return refs; },
+    getElementRect: async (...args: unknown[]) => { calls.push(callOf("getElementRect", args)); return rects[args[0] as string]; },
+    elementClick: async (...args: unknown[]) => { calls.push(callOf("elementClick", args)); },
   };
-  const ctx = { driver, scale: 3, inputContext: "native", withWebContext: async (fn: () => unknown) => fn() } as unknown as PrimitiveContext;
+  const ctx = {
+    driver, scale: 3, inputContext: "native",
+    withWebContext: async (fn: () => unknown) => { calls.push("withWebContext"); return fn(); },
+  } as unknown as PrimitiveContext;
   return { calls, ctx };
 }
 
@@ -117,29 +126,43 @@ test("hideKeyboard：单个句柄直接点击；多个句柄按矩形核对后�
   const adapter = createXcuitestAdapter();
   const one = fakeCtx(tree("ios18-safari-keyboard.xml"), [{ [REF]: "done-1" }]);
   await adapter.hideKeyboard(one.ctx);
-  assert.deepEqual(one.calls, ["getPageSource", "findElements -ios class chain toolbar", "elementClick done-1"]);
+  assert.deepEqual(one.calls, ["getPageSource", `findElements -ios class chain ${TOOLBAR_QUERY}`, "elementClick done-1"]);
   const many = fakeCtx(tree("ios18-safari-keyboard.xml"), [{ [REF]: "far-1" }, { ELEMENT: "done-1" }],
     { "far-1": { x: 0, y: 100, width: 60, height: 44 }, "done-1": { x: 324, y: 509, width: 66, height: 44 } });
   await adapter.hideKeyboard(many.ctx);
-  assert.deepEqual(many.calls, ["getPageSource", "findElements -ios class chain toolbar", "getElementRect far-1", "getElementRect done-1", "elementClick done-1"]);
+  assert.deepEqual(many.calls, [
+    "getPageSource", `findElements -ios class chain ${TOOLBAR_QUERY}`, "getElementRect far-1", "getElementRect done-1", "elementClick done-1",
+  ]);
   const keyRoute = fakeCtx(tree("ios18-sample-app-keyboard.xml").replace('label="return"', 'label="done"'), [{ [REF]: "key-1" }]);
   await adapter.hideKeyboard(keyRoute.ctx);
-  assert.deepEqual(keyRoute.calls, ["getPageSource", "findElements -ios class chain keyboard", "elementClick key-1"]);
+  assert.deepEqual(keyRoute.calls, ["getPageSource", `findElements -ios class chain ${KEYBOARD_QUERY}`, "elementClick key-1"]);
 });
 
 test("hideKeyboard：没有句柄、句柄都与控件树位置不符、树里没有收起控件各抛出自己的原因且不点击；键盘不在树里则只读树", async () => {
   const adapter = createXcuitestAdapter();
+  // 抛出的错误整份：确切类型、整句、界面实现据以写成「没有这样的控件」的标记，没有归类标记
+  const rejected = (message: string, noDismissControl: boolean) => (e: unknown) => {
+    assert.deepStrictEqual(
+      { type: (e as Error).constructor, message: (e as Error).message, noDismissControl: isNoDismissControlError(e), classification: readClassification(e) },
+      { type: Error, message, noDismissControl, classification: null });
+    return true;
+  };
+  const vanished = rejected("控件树里有收起控件，但按它查询元素时没有找到（界面可能正在变化）", false);
   const none = fakeCtx(tree("ios18-safari-keyboard.xml"), []);
-  await assert.rejects(adapter.hideKeyboard(none.ctx), (e: Error) => e.message === DISMISS_CONTROL_VANISHED_MESSAGE);
+  await assert.rejects(adapter.hideKeyboard(none.ctx), vanished);
   const ambiguous = fakeCtx(tree("ios18-safari-keyboard.xml"), [{ [REF]: "a" }, { [REF]: "b" }],
     { a: { x: 0, y: 0, width: 1, height: 1 }, b: { x: 324, y: 509, width: 66, height: 40 } });
-  await assert.rejects(adapter.hideKeyboard(ambiguous.ctx), (e: Error) => e.message === DISMISS_CONTROL_AMBIGUOUS_MESSAGE);
+  await assert.rejects(adapter.hideKeyboard(ambiguous.ctx), rejected("找到多个同名的收起控件，没有一个与控件树里的位置一致", false));
   const noControl = fakeCtx(tree("ios26-sample-app-keyboard.xml"), [{ [REF]: "x" }]);
-  await assert.rejects(adapter.hideKeyboard(noControl.ctx), (e: Error) => e.message === NO_DISMISS_CONTROL_MESSAGE && isNoDismissControlError(e));
-  await assert.rejects(adapter.hideKeyboard(fakeCtx(tree("ios18-safari-keyboard.xml"), []).ctx), (e: Error) => !isNoDismissControlError(e));
-  assert.deepEqual(noControl.calls, ["getPageSource"]);
+  await assert.rejects(adapter.hideKeyboard(noControl.ctx), rejected("键盘上没有 Done / 完成这类收起键，键盘上方也没有带 Done 的工具栏", true));
+  await assert.rejects(adapter.hideKeyboard(fakeCtx(tree("ios18-safari-keyboard.xml"), []).ctx), vanished);
   const noKeyboard = fakeCtx(app(window(true, button("Done", DONE_RECT))), [{ [REF]: "x" }]);
   await adapter.hideKeyboard(noKeyboard.ctx);
-  assert.deepEqual(noKeyboard.calls, ["getPageSource"]);
-  for (const c of [none, ambiguous, noControl, noKeyboard]) assert.ok(!c.calls.some((x) => x.startsWith("elementClick")));
+  // 各自发出的命令整份比对：都没有点击
+  assert.deepStrictEqual([none.calls, ambiguous.calls, noControl.calls, noKeyboard.calls], [
+    ["getPageSource", `findElements -ios class chain ${TOOLBAR_QUERY}`],
+    ["getPageSource", `findElements -ios class chain ${TOOLBAR_QUERY}`, "getElementRect a", "getElementRect b"],
+    ["getPageSource"],
+    ["getPageSource"],
+  ]);
 });

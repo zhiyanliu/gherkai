@@ -11,8 +11,19 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { collectStepFiles, loadUserSteps } from "./user-steps.mjs";
 import { midsceneWorkerExit, workerEnv, type WorkerExit } from "../../testing/worker-exit.mjs";  // 真实入口的整份出口
+
+/** 抛出物的确切类型、说明与可枚举的自有属性，供与写出的期望整份相比。 */
+function described(e: unknown): unknown {
+  return e instanceof Error ? { ...e, type: e.constructor, message: e.message } : { thrown: e };
+}
+/** assert.throws 与 assert.rejects 的校验函数：抛出物与 expected 整份相等。 */
+const exactly = (expected: unknown) => (e: unknown): true => {
+  assert.deepStrictEqual(described(e), expected);
+  return true;
+};
 
 function tmpSteps(files: Record<string, string>): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-steps-test-"));
@@ -32,8 +43,9 @@ test("collectStepFiles: 排序递归、只取 .mts/.mjs、排除 _* 与 *.test.*
     "_pages/selectors.mts": "", "_pages/deep/more.mjs": "",   // 目录形态的辅助模块：`_` 在路径任一段即整棵跳过
     "z/deep/x.mts": "", "m/y.mjs": "", "m/y.test.mjs": "",
   });
-  const got = collectStepFiles(root).map((f) => path.relative(root, f));
-  assert.deepEqual(got, ["a.mjs", "b.mts", path.join("m", "y.mjs"), path.join("z", "deep", "x.mts")]);
+  // 临时目录每次执行都不同：期望的路径以用例的临时目录拼出
+  assert.deepStrictEqual(collectStepFiles(root),
+    [path.join(root, "a.mjs"), path.join(root, "b.mts"), path.join(root, "m", "y.mjs"), path.join(root, "z", "deep", "x.mts")]);
 });
 
 // steps 根与它旁边的 `shared/` 同建在一个临时目录下：链接目标放在 steps 根之外，才是使用方共用文件的真实形态。
@@ -61,28 +73,36 @@ test("collectStepFiles: 指向文件的符号链接收进清单，指向目录�
   fs.symlinkSync(path.join(shared, "dir"), path.join(steps, "linkdir"));              // 指向目录：不进入
   fs.symlinkSync(path.join(shared, "gone.mts"), path.join(steps, "gone.mts"));        // 悬空、名字通过筛选：收，交给 import 失败点名
   fs.symlinkSync(path.join(shared, "notes.txt"), path.join(steps, "notes.txt"));      // 悬空、名字不通过筛选：不收、也不报错
-  const got = collectStepFiles(steps).map((f) => path.relative(steps, f));
-  assert.deepEqual(got, ["gone.mts", "login.mts", "plain.mts"]);
+  // 期望的路径以用例的临时目录拼出（临时目录每次执行都不同）
+  assert.deepStrictEqual(collectStepFiles(steps), [path.join(steps, "gone.mts"), path.join(steps, "login.mts"), path.join(steps, "plain.mts")]);
 });
 
 test("collectStepFiles: 名字通过筛选却指向目录的符号链接 → 点名报错，不静默跳过（Nova 侧对同名目录同样起不来）", () => {
   const { steps, shared } = tmpStepsWithShared({ "dir/inner.mts": "" });
   fs.writeFileSync(path.join(steps, "plain.mts"), "");
   fs.symlinkSync(path.join(shared, "dir"), path.join(steps, "odd.mts"));
-  assert.throws(() => collectStepFiles(steps), /steps 文件加载失败 .*odd\.mts：它是指向目录的符号链接/);
+  assert.throws(() => collectStepFiles(steps),
+    exactly({ type: Error, message: `steps 文件加载失败 ${path.join(steps, "odd.mts")}：它是指向目录的符号链接` }));
 });
 
 test("loadUserSteps: _* 辅助模块（文件与目录两形态）不进加载清单（ADR 0037 决策 4）", async () => {
   // 辅助模块（页面对象/选择器常量）一条 step 都不注册，若被自动加载就会撞上零注册 fail-loud。
   const root = tmpSteps({ "_helpers.mts": "", "_pages/selectors.mts": "", "a.mts": "" });
   let n = 0;
+  const imported: string[] = [];
+  const logged: string[] = [];
   const files = await loadUserSteps({
     stepsDir: root,
-    importer: async () => { n += 1; },   // 每个被加载的文件都让 size 涨一格：这条只锁住「辅助模块不进加载清单」；守卫本身由下面的真实运行那条锁住（fake 下守卫永不开火）
+    importer: async (url) => { imported.push(url); n += 1; },   // 每个被加载的文件都让 size 涨一格：这条只锁住「辅助模块不进加载清单」；守卫本身由下面的真实运行那条锁住（fake 下守卫永不开火）
     size: () => n,
-    logFn: () => {},
+    logFn: (m) => { logged.push(m); },
   });
-  assert.deepEqual(files.map((f) => path.basename(f)), ["a.mts"]);
+  // 加载清单、交给 importer 的模块地址与诊断行整份比对：路径以用例的临时目录拼出，importer 收到的是文件的 file URL
+  assert.deepStrictEqual({ files, imported, logged }, {
+    files: [path.join(root, "a.mts")],
+    imported: [pathToFileURL(path.join(root, "a.mts")).href],
+    logged: [`worker: 已加载使用方 steps 1 个文件（${root}）`],
+  });
 });
 
 // ---- env 未设 / 目录缺失 ----
@@ -91,49 +111,57 @@ test("loadUserSteps: stepsDir 未给 → no-op（返回空）", async () => {
 });
 
 test("loadUserSteps: 目录不存在 → 抛（尚未运行就被拒，不装作没有确定性 step）", async () => {
-  await assert.rejects(
-    () => loadUserSteps({ stepsDir: path.join(os.tmpdir(), "gherkai-not-here-" + Date.now()) }),
-    /不是目录/,
-  );
+  const stepsDir = path.join(os.tmpdir(), "gherkai-not-here-" + Date.now());
+  await assert.rejects(() => loadUserSteps({ stepsDir }), exactly({ type: Error, message: `GHERKAI_STEPS_DIR 不是目录：${stepsDir}` }));
 });
 
 // ---- fail-loud ①：import 失败 ----
 test("loadUserSteps: 某文件 import 失败 → 抛，带文件名 + 原因压成一行", async () => {
   const root = tmpSteps({ "boom.mts": "" });
+  const imported: string[] = [];
   await assert.rejects(
     () => loadUserSteps({
       stepsDir: root,
-      importer: async () => { throw new Error("Transform failed\n  第二行细节"); },
+      importer: async (url) => { imported.push(url); throw new Error("Transform failed\n  第二行细节"); },
       size: () => 0,
     }),
-    (e: Error) => {
-      assert.match(e.message, /boom\.mts/);
-      assert.match(e.message, /Transform failed \| 第二行细节/);
-      assert.equal(e.message.includes("\n"), false, "诊断行须是一行");
-      return true;
-    },
+    // 诊断是一行：原因的两行以「 | 」接起，第二行行首的空白一并去掉
+    exactly({ type: Error, message: `steps 文件加载失败 ${path.join(root, "boom.mts")}：Transform failed | 第二行细节` }),
   );
+  // importer 恰收到这个文件的 file URL 一次
+  assert.deepStrictEqual(imported, [pathToFileURL(path.join(root, "boom.mts")).href]);
 });
 
 // ---- fail-loud ②：零注册（双实例守卫）----
 test("loadUserSteps: 文件一条都没注册 → 抛并点名该文件（双实例守卫）", async () => {
   const root = tmpSteps({ "silent.mts": "" });
+  const imported: string[] = [];
   await assert.rejects(
-    () => loadUserSteps({ stepsDir: root, importer: async () => {}, size: () => 7 }),
-    /silent\.mts 一条确定性 step 都没注册/,
+    () => loadUserSteps({ stepsDir: root, importer: async (url) => { imported.push(url); }, size: () => 7 }),
+    exactly({ type: Error, message: `steps 文件 ${path.join(root, "silent.mts")} 一条确定性 step 都没注册——`
+      + `请确认它 import 的是 "@gherkai/worker-midscene" 并在顶层调用了 deterministic(...)` }),
   );
+  // importer 恰收到这个文件的 file URL 一次
+  assert.deepStrictEqual(imported, [pathToFileURL(path.join(root, "silent.mts")).href]);
 });
 
 test("loadUserSteps: 每个文件都注册 → 返回加载清单（逐文件比对增量，非只看总量）", async () => {
   const root = tmpSteps({ "a.mts": "", "b.mts": "" });
   let n = 0;
+  const imported: string[] = [];
+  const logged: string[] = [];
   const files = await loadUserSteps({
     stepsDir: root,
-    importer: async () => { n += 1; },   // 每个文件注册一条
+    importer: async (url) => { imported.push(url); n += 1; },   // 每个文件注册一条
     size: () => n,
-    logFn: () => {},
+    logFn: (m) => { logged.push(m); },
   });
-  assert.deepEqual(files.map((f) => path.basename(f)), ["a.mts", "b.mts"]);
+  // 加载清单、交给 importer 的模块地址与诊断行整份比对：路径以用例的临时目录拼出，每个文件按顺序以 file URL 交给 importer 一次
+  assert.deepStrictEqual({ files, imported, logged }, {
+    files: [path.join(root, "a.mts"), path.join(root, "b.mts")],
+    imported: [pathToFileURL(path.join(root, "a.mts")).href, pathToFileURL(path.join(root, "b.mts")).href],
+    logged: [`worker: 已加载使用方 steps 2 个文件（${root}）`],
+  });
 });
 
 // ---- 真实运行层：起真入口的子进程，验 resolve hook + 同一注册表实例 + fail-loud 真触发 ----

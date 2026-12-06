@@ -3,12 +3,12 @@
 // 真值集是本 worker 在无环境变量覆盖时的能力自述：目标列对 targets、默认模型列对 model_id、句柄列由目标按 ADR 0050
 // 决策 1 的固定规则推出（desktop → playwright，设备 → webdriver）。Nova 的行与表格结构由 cli/tests/test_engines_matrix.py
 // 在 pytest 里核；两侧分开是因为 pytest 的 CI job 装不出 Midscene 的 dist。**真起子进程**：矩阵对的是实际会自报的值，
-// in-process 读常量证不到「自报的就是这个」。
+// in-process 读常量证不到「自报的就是这个」。用例先把子进程的整份出口与写出的 CAPABILITIES 相比，再由 CAPABILITIES 推出矩阵行。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { jsonLines, midsceneWorkerExit } from "../../testing/worker-exit.mjs";
+import { midsceneWorkerExit } from "../../testing/worker-exit.mjs";
 
 const MATRIX = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../../../docs/user-guide/engines.md");
 const HANDLE_BY_DEVICE: Record<string, string> = { desktop: "playwright", android: "webdriver", ios: "webdriver" };
@@ -19,6 +19,26 @@ const targetLabel = (device: string, kind: string) =>
   device === "desktop" ? `${DEVICE_LABEL[device]}${UI_KIND_LABEL[kind]}` : `${DEVICE_LABEL[device]} ${UI_KIND_LABEL[kind]}`;
 
 interface Row { engine: string; target: string; handle: string; model: string }
+
+// worker 无覆盖时的整份自述（环境只有 workerEnv 的几项：不设 MIDSCENE_MODEL_ID 与 GHERKAI_STEPS_DIR）；run-scope.test.mts 里
+// --capabilities 那一条写出的是同一份
+const WEB_AND_APP = ["web", "app"];
+const CAPABILITIES = {
+  schema_version: 2, engine: "midscene", min_grace_s: 63.5,
+  targets: [
+    { device: "desktop", ui_kinds: ["web"] },
+    { device: "android", ui_kinds: WEB_AND_APP, max_session_s: 8880 },
+    { device: "ios", ui_kinds: WEB_AND_APP, max_session_s: 8880 },
+  ],
+  deterministic_steps: [{
+    pattern: String.raw`^[ \t\r\n\f\v\u00a0\u3000]*(?![^" \t\r\n\f\v\u00a0\u3000]*[.,;:!?)\]}。，、；：！？）】」』〉》］｝〕．…”’〗][ \t\r\n\f\v\u00a0\u3000]*$)(?<q1>"?)(?<url>[A-Za-z][A-Za-z0-9+.\-]*://[^" \t\r\n\f\v\u00a0\u3000]+)(?<q2>")?[ \t\r\n\f\v\u00a0\u3000]*$`,
+    description: "内建导航：整句只是一个地址时直接打开它（网页目标只接受 http(s) 地址；应用目标上经 DeepLink 交给被测应用）",
+    example: `Given "https://www.wikipedia.org/"`,
+    keywords: ["Given", "When"],
+    targets: [{ device: "desktop", ui_kinds: ["web"] }, { device: "android", ui_kinds: WEB_AND_APP }, { device: "ios", ui_kinds: WEB_AND_APP }],
+  }],
+  model_id: "us.openai.gpt-5.6-terra", session_warmup: true,
+};
 
 function matrixRows(): Row[] {
   const lines = fs.readFileSync(MATRIX, "utf8").split(/\r?\n/);
@@ -36,21 +56,18 @@ function matrixRows(): Row[] {
 }
 
 test("engines.md 的 Midscene 行与 worker 无覆盖时的自述逐行一致（多一行、少一行、值不符都失败，ADR 0049 决策 8）", async () => {
-  // 环境只有 workerEnv 的几项，不带模型覆盖与 steps 目录：矩阵写的是发行版默认值。这条比的是文档与自述的差集：退出码、信号与
-  // 标准错误整份相比，标准输出恰是一行自述对象（整份自述由 run-scope.test.mts 里 --capabilities 那一条与写出的对象相比）
-  const { stdout, ...rest } = await midsceneWorkerExit(["--capabilities"]);
-  assert.deepStrictEqual(rest, { code: 0, signal: null, stderr: "" });
-  const lines = jsonLines(stdout) as Array<{ engine: string; targets: Array<{ device: string; ui_kinds: string[] }>; model_id: string }>;
-  assert.strictEqual(lines.length, 1, stdout);
-  const caps = lines[0];
-  assert.strictEqual(caps.engine, "midscene");
+  // 环境只有 workerEnv 的几项，不带模型覆盖与 steps 目录：矩阵写的是发行版默认值。整份出口：以 0 退出，标准输出恰是一行自述对象，
+  // 标准错误为空
+  assert.deepStrictEqual(await midsceneWorkerExit(["--capabilities"]),
+    { code: 0, signal: null, stdout: JSON.stringify(CAPABILITIES) + "\n", stderr: "" });
+  // 这条比的是文档与自述的差集：矩阵行由上面与实际出口相等的 CAPABILITIES 推出，每个目标的每种界面类型一行
   const expected: Row[] = [];
-  for (const t of caps.targets) {
+  for (const t of CAPABILITIES.targets) {
     for (const k of t.ui_kinds) {
-      expected.push({ engine: "midscene", target: targetLabel(t.device, k), handle: HANDLE_BY_DEVICE[t.device], model: caps.model_id });
+      expected.push({ engine: "midscene", target: targetLabel(t.device, k), handle: HANDLE_BY_DEVICE[t.device], model: CAPABILITIES.model_id });
     }
   }
   const documented = matrixRows().filter((r) => r.engine === "midscene");
-  assert.deepEqual(documented, expected,
+  assert.deepStrictEqual(documented, expected,
     `docs/user-guide/engines.md 的 Midscene 行与 worker 自述不一致：\n文档 ${JSON.stringify(documented)}\n自述推出 ${JSON.stringify(expected)}`);
 });

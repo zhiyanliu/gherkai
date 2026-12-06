@@ -29,52 +29,62 @@ function logs(): { lines: string[]; log: (m: string) => void } {
   const lines: string[] = [];
   return { lines, log: (m) => { lines.push(m); } };
 }
+/** message 被截断时写进日志的那一行：where 是「scenario … 的 step … 」或「scope … 」，full 是脱敏之后的完整说明。 */
+const truncatedLine = (where: string, bytes: number, full: string): string =>
+  `worker: ${where}的说明长 ${bytes} 字节，超过 8192 字节的上限，上报的说明只保留开头部分；完整说明：${full}`;
 
 // ---- 跨语言夹具 ----
 test("两侧常量与夹具的 limits 相同", () => {
-  assert.deepEqual(FIXTURE.limits, { message_bytes: MESSAGE_MAX_BYTES, device_field_bytes: DEVICE_FIELD_MAX_BYTES });
+  // 说明的上限 8192 字节、设备字段的上限 255 字节，只写这一份：本侧的两个常量与夹具都与它相比（Nova 侧把它的常量与夹具相比）。一侧
+  // 改了值而另一侧没跟上时，改这份字面量只能让其中一侧通过。本文件其余用例引用这两个常量，字面值在这里钉住
+  const limits = { message_bytes: 8192, device_field_bytes: 255 };
+  assert.deepStrictEqual({ message_bytes: MESSAGE_MAX_BYTES, device_field_bytes: DEVICE_FIELD_MAX_BYTES }, limits);
+  assert.deepStrictEqual(FIXTURE.limits, limits);
 });
 
 test("boundText: 跨语言夹具逐条相等，结果不超上限、再脱敏一次不变", () => {
   assert.ok(FIXTURE.texts.length > 0);
   for (const c of FIXTURE.texts) {
-    const got = boundText(c.input, c.max);
-    assert.equal(got, c.expected, `输入 ${JSON.stringify(c.input)}，上限 ${c.max}`);
-    assert.ok(size(got) <= c.max, JSON.stringify(c));
-    assert.equal(redactSecrets(got), got, "出口对整行再脱敏一次不会把它加长");
+    assert.equal(boundText(c.input, c.max), c.expected, `输入 ${JSON.stringify(c.input)}，上限 ${c.max}`);
+    // 夹具写出的期望本身不超上限，出口对整行再脱敏一次也不变（不会把它加长）
+    assert.ok(size(c.expected) <= c.max, JSON.stringify(c));
+    assert.equal(redactSecrets(c.expected), c.expected, "出口对整行再脱敏一次不会把它加长");
   }
 });
 
 test("boundEvent: 跨语言夹具逐条相等，传入的事件不被改动", () => {
   assert.ok(FIXTURE.events.length > 0);
   for (const c of FIXTURE.events) {
-    const before = JSON.stringify(c.input);
+    const before = structuredClone(c.input);
     assert.deepStrictEqual(boundEvent(c.input, noLog), c.expected, JSON.stringify(c.input));
-    assert.equal(JSON.stringify(c.input), before);
+    assert.deepStrictEqual(c.input, before, `传入的事件被改动：${JSON.stringify(before)}`);
   }
 });
 
 // ---- 按真实上限的边界 ----
 test("message 恰好等于上限：原样保留、不写日志", () => {
   const msg = "x".repeat(MESSAGE_MAX_BYTES);
-  assert.equal(boundEvent({ type: "step_done", message: msg }, noLog).message, msg);
+  assert.deepStrictEqual(boundEvent({ type: "step_done", message: msg }, noLog), { type: "step_done", message: msg });
 });
 
 test("message 超出一个字节：截到上限，完整文字写一行日志", () => {
   const msg = "x".repeat(MESSAGE_MAX_BYTES + 1);
   const { lines, log } = logs();
   const out = boundEvent({ type: "step_done", scenarioId: "f:3", stepIndex: 2, message: msg }, log);
-  assert.equal(out.message, "x".repeat(MESSAGE_MAX_BYTES));
-  assert.equal(lines.length, 1);
-  assert.ok(lines[0].endsWith(msg));
-  assert.ok(lines[0].includes("scenario f:3 的 step 2 的说明长 8193 字节"), lines[0].slice(0, 80));
+  assert.deepStrictEqual({ out, lines }, {
+    out: { type: "step_done", scenarioId: "f:3", stepIndex: 2, message: "x".repeat(8192) },
+    lines: [truncatedLine("scenario f:3 的 step 2 ", 8193, msg)],
+  });
 });
 
 test("多字节字符压在 8192 字节的边界上：整个字符舍去，不出半个字符", () => {
   for (const [tail, kept] of [["汉", MESSAGE_MAX_BYTES - 2], ["😀", MESSAGE_MAX_BYTES - 3], ["é", MESSAGE_MAX_BYTES - 1]] as const) {
-    const out = boundEvent({ type: "scope_done", scopeId: "s", message: "x".repeat(kept) + tail + "尾" }, () => {}).message as string;
-    assert.equal(out, "x".repeat(kept), `末尾字符 ${tail}`);
-    assert.ok(size(out) <= MESSAGE_MAX_BYTES);
+    const msg = "x".repeat(kept) + tail + "尾";
+    const { lines, log } = logs();
+    const out = boundEvent({ type: "scope_done", scopeId: "s", message: msg }, log);
+    // 三份说明都是 8196 字节：截断，日志写一行完整说明
+    assert.deepStrictEqual({ out, lines },
+      { out: { type: "scope_done", scopeId: "s", message: "x".repeat(kept) }, lines: [truncatedLine("scope s ", 8196, msg)] }, `末尾字符 ${tail}`);
   }
 });
 
@@ -92,9 +102,9 @@ test("原文超出上限、脱敏之后恰好等于上限：按脱敏之后的�
   const secret = "https://admin:hunter2hunter2@h/";  // 脱敏之后短 17 字节
   const msg = "x".repeat(MESSAGE_MAX_BYTES - size(redactSecrets(secret))) + secret;
   assert.equal(size(msg), MESSAGE_MAX_BYTES + 17);
-  const out = boundEvent({ type: "step_done", scenarioId: "f:1", stepIndex: 0, message: msg }, noLog).message as string;
-  assert.equal(out, redactSecrets(msg));
-  assert.equal(size(out), MESSAGE_MAX_BYTES);
+  // 发出的说明恰是 8192 字节：8178 个 x 加脱敏之后的 14 字节
+  assert.deepStrictEqual(boundEvent({ type: "step_done", scenarioId: "f:1", stepIndex: 0, message: msg }, noLog),
+    { type: "step_done", scenarioId: "f:1", stepIndex: 0, message: "x".repeat(8178) + "https://***@h/" });
 });
 
 test("原文恰好等于上限、脱敏之后超出：截断，日志写一行，行尾是脱敏之后的全文", () => {
@@ -102,18 +112,19 @@ test("原文恰好等于上限、脱敏之后超出：截断，日志写一行�
   const msg = "x".repeat(MESSAGE_MAX_BYTES - tail.length) + tail;
   assert.equal(size(msg), MESSAGE_MAX_BYTES);
   const { lines, log } = logs();
-  const out = boundEvent({ type: "scope_done", scopeId: "s", message: msg }, log).message as string;
-  assert.equal(out, msg.slice(0, -"=a".length), "退到 `=` 之前，出口补回 `***` 时不超限");
-  assert.equal(lines.length, 1);
-  assert.ok(lines[0].endsWith(redactSecrets(msg)), lines[0].slice(-40));
-  assert.ok(lines[0].includes(`scope s 的说明长 ${MESSAGE_MAX_BYTES + 2} 字节`), lines[0].slice(0, 80));
+  const out = boundEvent({ type: "scope_done", scopeId: "s", message: msg }, log);
+  // 发出的说明退到 `=` 之前，出口补回 `***` 时不超限；日志一行，行尾是脱敏之后的全文（8194 字节）
+  assert.deepStrictEqual({ out, lines }, {
+    out: { type: "scope_done", scopeId: "s", message: "x".repeat(8174) + "?X-Amz-Signature" },
+    lines: [truncatedLine("scope s ", 8194, "x".repeat(8174) + "?X-Amz-Signature=***")],
+  });
 });
 
 test("截断点正好落在 `X-Amz-Signature=` 之后：截断改为退到 `=` 之前，出口补回 `***` 之后不再超限", () => {
   const head = "x".repeat(MESSAGE_MAX_BYTES - "?X-Amz-Signature=".length);
   const out = boundText(`${head}?X-Amz-Signature=sig&a=1`, MESSAGE_MAX_BYTES);
-  assert.equal(out, `${head}?X-Amz-Signature`);
-  assert.ok(size(redactSecrets(out)) <= MESSAGE_MAX_BYTES);
+  // 出口对整行的脱敏认不出不带 `=` 的参数、结果不变，仍是 8191 字节
+  assert.deepStrictEqual({ out, redacted: redactSecrets(out) }, { out: `${head}?X-Amz-Signature`, redacted: `${head}?X-Amz-Signature` });
 });
 
 test("message 不是字符串：先转成字符串再截断", () => {
@@ -125,17 +136,23 @@ test("message 不是字符串：先转成字符串再截断", () => {
   assert.equal(boundEvent({ type: "scope_done", message: { a: 1 } }, noLog).message, "[object Object]");
 });
 
-test("设备的型号与系统版本各截到 255 字节，unit 等别的字段不动", () => {
-  const ev = { type: "session_opened", scopeId: "s", sessionId: "arn", name: "n", origin: "created",
+function sessionOpened(): { type: string; scopeId: string; sessionId: string; name: string; origin: string; device: Record<string, string> } {
+  return { type: "session_opened", scopeId: "s", sessionId: "arn", name: "n", origin: "created",
     device: { platform: "android", model: "机".repeat(100), osVersion: "1".repeat(256), unit: "u".repeat(300) } };
-  const device = boundEvent(ev, noLog).device as Record<string, string>;
-  assert.equal(device.model, "机".repeat(85));
-  assert.equal(size(device.model), DEVICE_FIELD_MAX_BYTES);
-  assert.equal(device.osVersion, "1".repeat(DEVICE_FIELD_MAX_BYTES));
-  assert.equal(device.unit, "u".repeat(300));
-  assert.equal(ev.device.model, "机".repeat(100), "传入的事件不被改动");
+}
+
+test("设备的型号与系统版本各截到 255 字节，unit 等别的字段不动", () => {
+  const ev = sessionOpened();
+  // 型号是 85 个汉字（255 字节），系统版本是 255 个字符；传入的事件不被改动
+  assert.deepStrictEqual({ out: boundEvent(ev, noLog), ev }, {
+    out: { type: "session_opened", scopeId: "s", sessionId: "arn", name: "n", origin: "created",
+      device: { platform: "android", model: "机".repeat(85), osVersion: "1".repeat(255), unit: "u".repeat(300) } },
+    ev: sessionOpened(),
+  });
   const exact = { ...ev, device: { ...ev.device, model: "m".repeat(DEVICE_FIELD_MAX_BYTES) } };
-  assert.equal((boundEvent(exact, noLog).device as Record<string, string>).model, "m".repeat(DEVICE_FIELD_MAX_BYTES));
+  // 型号恰是 255 字节时原样保留
+  assert.deepStrictEqual(boundEvent(exact, noLog), { type: "session_opened", scopeId: "s", sessionId: "arn", name: "n", origin: "created",
+    device: { platform: "android", model: "m".repeat(255), osVersion: "1".repeat(255), unit: "u".repeat(300) } });
 });
 
 test("truncateUtf8: 退到字符起始字节；孤立的代理码元按 U+FFFD 计", () => {
@@ -176,25 +193,50 @@ test("fd 态：发出的 message 不超上限、其余字段不变，完整文�
   }
 });
 
-test("DDB 态：PutItem 的 body 里 message 不超上限，scope_done 同样截断", async () => {
+/** 假客户端收到的一次 send：命令的类名、入参（条目的事件体按 jsonValue 读：恰是一个 JSON 值、首尾没有空白、同一个对象里的键不重复；
+ *  body 上别的属性照原样）与第二个参数。abortSignal 是 timeouts 记下的信号时记成 { timeoutMs }，否则照原样。 */
+function sentPut(cmd: any, options: any, timeouts: Map<AbortSignal, number>): unknown {
+  const signal = options?.abortSignal;
+  const body = cmd.input.Item.body;
+  return {
+    command: cmd.constructor.name,
+    input: { ...cmd.input, Item: { ...cmd.input.Item, body: { ...body, S: jsonValue(body.S) } } },
+    options: { ...options, abortSignal: timeouts.has(signal) ? { timeoutMs: timeouts.get(signal) } : signal },
+  };
+}
+
+test("DDB 态：PutItem 的 body 里 message 不超上限，scope_done 同样截断", async (t) => {
   const saved = { t: process.env.EVENTS_DDB_TABLE, r: process.env.RUN_ID, s: process.env.SCOPE_ID };
   process.env.EVENTS_DDB_TABLE = "ev";
   process.env.RUN_ID = "r";
   process.env.SCOPE_ID = "s";
+  // 条目的 expires_at 是写入时刻加 7 天：固定时钟使它可以写成字面量
+  t.mock.method(Date, "now", () => 1_767_225_600_250);
+  // 单次 PutItem 的超时由 AbortSignal.timeout 给出：替换它，交回一个不会自行中止的信号并记下毫秒数，超时的取值因此进入整份比对
+  const timeouts = new Map<AbortSignal, number>();
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    const signal = new AbortController().signal;
+    timeouts.set(signal, ms);
+    return signal;
+  });
   try {
     const { lines, log } = logs();
     const sink = EventSink.fromEnv(log);
-    // 条目的事件体按 jsonValue 读：恰是一个 JSON 值、首尾没有空白、同一个对象里的键不重复
-    const bodies: unknown[] = [];
-    (sink as any).client = { send: async (cmd: any) => { bodies.push(jsonValue(cmd.input.Item.body.S)); return {}; } };
+    const sent: unknown[] = [];
+    (sink as any).client = { send: async (cmd: any, options: any) => { sent.push(sentPut(cmd, options, timeouts)); return {}; } };
     await sink.emit(longStepDone());
     await sink.emit({ type: "scope_done", scopeId: "s", status: "error", errorType: "engine_error", message: "y".repeat(9000) });
-    // 两个事件体与两行日志整份比对：说明各截到上限之内（step_done 截到 8190 字节，同 fd 态），日志各是一行完整说明
-    assert.deepStrictEqual({ bodies, lines }, {
-      bodies: [
-        { type: "step_done", scenarioId: "f:1", stepIndex: 0, status: "failed", errorType: "assertion_failed", votes: { yes: 0, total: 1 },
-          message: "断言未过：" + "长".repeat(2725) },
-        { type: "scope_done", scopeId: "s", status: "error", errorType: "engine_error", message: "y".repeat(MESSAGE_MAX_BYTES) },
+    // 两次 PutItem 与两行日志整份比对：说明各截到上限之内（step_done 截到 8190 字节，同 fd 态），单次超时 10 秒，日志各是一行完整说明
+    const put = (seq: number, body: unknown): unknown => ({
+      command: "PutItemCommand",
+      input: { TableName: "ev", Item: { pk: { S: "r#s" }, seq: { N: String(seq) }, body: { S: body }, expires_at: { N: "1767830400" } } },
+      options: { abortSignal: { timeoutMs: 10_000 } },
+    });
+    assert.deepStrictEqual({ sent, lines }, {
+      sent: [
+        put(1, { type: "step_done", scenarioId: "f:1", stepIndex: 0, status: "failed", errorType: "assertion_failed", votes: { yes: 0, total: 1 },
+          message: "断言未过：" + "长".repeat(2725) }),
+        put(2, { type: "scope_done", scopeId: "s", status: "error", errorType: "engine_error", message: "y".repeat(8192) }),
       ],
       lines: [
         "worker: scenario f:1 的 step 0 的说明长 12015 字节，超过 8192 字节的上限，上报的说明只保留开头部分；"

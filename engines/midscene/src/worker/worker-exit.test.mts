@@ -26,16 +26,17 @@ const ECHO = [
   "});",
 ].join("\n");
 
-/** 在一个临时目录里写下 bytes，交回 readText 读到的文本，或它抛出的错误的说明（临时目录换成 <DIR>）。 */
-function readWritten(name: string, bytes: number[]): { text: string } | { error: string } {
+/** 在一个临时目录里写下 bytes，交回 readText 读到的文本或它抛出的错误的名字与说明，连同那个临时目录：临时目录每次执行都不同，说明
+ *  里的路径由用例以它拼出。 */
+function readWritten(name: string, bytes: number[]): { dir: string; read: { text: string } | { error: { name: string; message: string } } } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-worker-exit-read-"));
   try {
     const file = path.join(dir, name);
     fs.writeFileSync(file, Buffer.from(bytes));
     try {
-      return { text: readText(file) };
+      return { dir, read: { text: readText(file) } };
     } catch (e) {
-      return { error: (e as Error).message.replace(dir, "<DIR>") };
+      return { dir, read: { error: { name: (e as Error).name, message: (e as Error).message } } };
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -169,8 +170,8 @@ test("processExit 写 stdin 遇到 EPIPE 以外的错误时以那个错误拒绝
   try {
     const error = await processExit([process.execPath, "-e", "process.stdin.resume(); setInterval(() => {}, 1000);"], { stdin: "x" })
       .then(() => undefined, (e: NodeJS.ErrnoException) => e);
-    assert.deepStrictEqual({ message: error?.message, code: error?.code, child: await closed },
-      { message: "写入失败", code: "EIO", child: { code: null, signal: "SIGKILL" } });
+    assert.deepStrictEqual({ name: error?.name, message: error?.message, code: error?.code, child: await closed },
+      { name: "Error", message: "写入失败", code: "EIO", child: { code: null, signal: "SIGKILL" } });
   } finally {
     childProcess.spawn = realSpawn;
     syncBuiltinESMExports();
@@ -227,16 +228,18 @@ test("midsceneWorkerExit 执行真实的 bin.mts：匹配查询的输入不合�
 // ---- readText ----
 
 test("readText 读出文件的全部字节：开头的 U+FEFF 保留", () => {
-  assert.deepStrictEqual(readWritten("bom.json", [0xef, 0xbb, 0xbf, 0x7b, 0x7d, 0x0a]), { text: "\ufeff{}\n" });
+  assert.deepStrictEqual(readWritten("bom.json", [0xef, 0xbb, 0xbf, 0x7b, 0x7d, 0x0a]).read, { text: "\ufeff{}\n" });
 });
 
 test("readText 把回车与连续的换行原样读出", () => {
-  assert.deepStrictEqual(readWritten("crlf.jsonl", [0x7b, 0x7d, 0x0d, 0x0a, 0x0a]), { text: "{}\r\n\n" });
+  assert.deepStrictEqual(readWritten("crlf.jsonl", [0x7b, 0x7d, 0x0d, 0x0a, 0x0a]).read, { text: "{}\r\n\n" });
 });
 
 test("readText 对不是 UTF-8 的文件拒绝并点名文件", () => {
-  assert.deepStrictEqual(readWritten("bad.json", [0x7b, 0xff, 0x7d]),
-    { error: '<DIR>/bad.json 的内容不是 UTF-8 文本（3 个字节，坏字节显示成 U+FFFD）："{\ufffd}"' });
+  const { dir, read } = readWritten("bad.json", [0x7b, 0xff, 0x7d]);
+  assert.deepStrictEqual(read, {
+    error: { name: "Error", message: `${path.join(dir, "bad.json")} 的内容不是 UTF-8 文本（3 个字节，坏字节显示成 U+FFFD）："{\ufffd}"` },
+  });
 });
 
 // ---- decodeText ----
@@ -414,5 +417,6 @@ test("captureStderr 对不是 UTF-8 的写入拒绝", async () => {
 test("captureStderr 在 fn 抛出时照样还原 process.stderr.write，并抛出原来的错误", async () => {
   const original = process.stderr.write;
   const error = await captureStderr(() => { throw new Error("boom"); }).then(() => undefined, (e: Error) => e);
-  assert.deepStrictEqual({ message: error?.message, restored: process.stderr.write === original }, { message: "boom", restored: true });
+  assert.deepStrictEqual({ name: error?.name, message: error?.message, restored: process.stderr.write === original },
+    { name: "Error", message: "boom", restored: true });
 });

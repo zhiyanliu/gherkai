@@ -23,9 +23,10 @@ test("attachClassification / readClassification：挂上后原样读回，返回
 
 test("标记不改异常的 message、name 与可枚举键（日志与 errorText 的输出不变）", () => {
   const e = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
-  const before = { keys: Object.keys(e), json: JSON.stringify(e), message: e.message, name: e.name };
-  attachClassification(e, unknownResult);
-  assert.deepEqual({ keys: Object.keys(e), json: JSON.stringify(e), message: e.message, name: e.name }, before);
+  // 挂上标记之后与一个没挂过的同样的异常整份相等：比的是原型、message、name、cause 与全部可枚举的自有键（含 symbol 键），标记不可枚举
+  // 所以不在其中
+  assert.strictEqual(attachClassification(e, unknownResult), e);
+  assert.deepStrictEqual(e, Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }));
 });
 
 test("读回的是副本：改写读回的对象或传入的对象都不影响异常上已挂的标记", () => {
@@ -82,21 +83,20 @@ test("封闭集合恰为三类：会话丢失、执行出错、设备不提供�
 });
 
 test("抛出物不是可扩展的 Error（字符串、冻结的异常、裸对象）时包成新 Error 挂标记，原物留在 cause", () => {
+  // 新建的异常整份相比（类、说明与 cause）：说明取标记的消息，原抛出物在 cause 里；cause 另按引用比，留下的是原物本身、不是副本
   const fromString = attachClassification("boom", lost);
-  assert.ok(fromString instanceof Error);
-  assert.equal(fromString.message, lost.message);
-  assert.equal((fromString as Error & { cause?: unknown }).cause, "boom");
+  assert.deepStrictEqual(fromString, new Error(lost.message, { cause: "boom" }));
   assert.deepEqual(readClassification(fromString), lost);
 
   const frozen = Object.freeze(new Error("frozen"));
   const fromFrozen = attachClassification(frozen, lost);
-  assert.notStrictEqual(fromFrozen, frozen);
+  assert.deepStrictEqual(fromFrozen, new Error(lost.message, { cause: frozen }));
   assert.equal((fromFrozen as Error & { cause?: unknown }).cause, frozen);
   assert.deepEqual(readClassification(fromFrozen), lost);
 
   const plain = { code: "ECONNRESET" };
   const fromPlain = attachClassification(plain, unknownResult);
-  assert.ok(fromPlain instanceof Error);
+  assert.deepStrictEqual(fromPlain, new Error(unknownResult.message, { cause: plain }));
   assert.equal((fromPlain as Error & { cause?: unknown }).cause, plain);
   assert.deepEqual(readClassification(fromPlain), unknownResult);
 });
@@ -137,5 +137,5 @@ test("读回的事实是副本的一部分：改写读回的对象不影响异�
   const e = attachClassification(new Error("x"), { ...knownFailure, sessionRunningConfirmed: true });
   const first = readClassification(e)! as { sessionRunningConfirmed?: unknown };
   delete first.sessionRunningConfirmed;
-  assert.equal(readClassification(e)?.sessionRunningConfirmed, true);
+  assert.deepStrictEqual(readClassification(e), { ...knownFailure, sessionRunningConfirmed: true });
 });

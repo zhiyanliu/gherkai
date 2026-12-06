@@ -123,9 +123,10 @@ test("同一行 job 交给两个 worker 得到同一个放行或拒绝、拒绝�
       // 通过时交回解析出的 job，主流程读的就是它；按类型严格比：assert.deepEqual 按 == 比，1 与 "1"、1 与 true 照样相等
       assert.deepStrictEqual(got, JSON.parse(line.toString("utf-8")), c.name);
     } else {
-      assert.deepStrictEqual(got, new Refusal(c.message, expectedScopeId(c)), c.name);
-      // 事件核对要求能按 UTF-8 编码的非空字符串
-      assert.ok(typeof got.scopeId === "string" && got.scopeId.length > 0 && !/\p{Cs}/u.test(got.scopeId), c.name);
+      // 拒绝时交回的 scopeId 与夹具定下的那一个整份相等；夹具定下的须是事件核对接受的值：能按 UTF-8 编码的非空字符串
+      const scopeId = expectedScopeId(c);
+      assert.ok(typeof scopeId === "string" && scopeId.length > 0 && !/\p{Cs}/u.test(scopeId), c.name);
+      assert.deepStrictEqual(got, new Refusal(c.message, scopeId), c.name);
     }
   }
 });
@@ -148,9 +149,9 @@ test("夹具里要紧的写法确实到了原始字节：literal 的位置保留
 test("job 行解出的字符数超过运行时的字符串长度上限时读不成文本，与不是 UTF-8 的行同一句、scopeId 记 unknown，不抛出", () => {
   // 解码器对这样长的行抛出的不是 TypeError：自检只接不是 UTF-8 的那一种时，这一行让 worker 以 1 退出、没有 scope_done
   const got = precheckJob(Buffer.alloc(bufferConstants.MAX_STRING_LENGTH + 1, 0x20), REFUSALS.targets);
-  assert.ok(got instanceof Refusal);
-  assert.equal(got.message, caseNamed("not_utf8").message);
-  assert.equal(got.scopeId, "unknown");
+  // 交回的拒绝整份比（deepStrictEqual 连原型一起比）；夹具给不是 UTF-8 的行定下的也是这一句
+  const told = "交给这个 worker 的 job 不是 JSON 对象，读不出它的 worker 协议版本，这个 worker 是 2，没有执行这个 job。";
+  assert.deepStrictEqual({ got, notUtf8: caseNamed("not_utf8").message }, { got: new Refusal(told, "unknown"), notUtf8: told });
 });
 
 test("运行时不提供 JSON 解析的源文本时，worker 在任何入口之前以 1 退出并说明需要的 Node.js 版本，不把每个 job 说成协议版本不是整数（真子进程，用 V8 的开关关掉这项功能；能力自述、匹配查询与 job 模式三个入口都核）", async () => {
@@ -202,14 +203,14 @@ test("本 worker 的协议版本常量与跨语言 golden、拒绝说明的夹�
 test("设备 job 被只声明桌面网页的 worker 拒绝，消息是产品语言；本 worker 的真实 targets 接受同一个 job", () => {
   const job = { target: { device: "ios", uiKind: "app" }, timeoutS: 1500 };
   const msg = precheckTarget(job, DESKTOP_ONLY_TARGETS);
+  // 整句相等：只说目标与该怎么办，不带设计文档的编号或内部模块名
   assert.equal(msg, "这个 worker 不支持在 iOS 应用上执行测试（它支持：桌面网页）。请改用支持该目标的引擎。");
-  assert.ok(!msg!.includes("ADR") && !msg!.includes("precheck"));
   assert.equal(precheckTarget(job, WORKER_TARGETS), null);
 });
 
 test("墙钟预算超过会话上限被拒绝；等于上限、没带预算、桌面无上限都通过", () => {
   const over = precheckTarget({ target: { device: "android", uiKind: "web" }, timeoutS: 9000 }, DEVICE_TARGETS);
-  assert.ok(over !== null && over.includes("墙钟预算 9000 秒超过了 Android 网页的会话上限 8000 秒") && over.includes("--default-job-timeout"));
+  assert.equal(over, "这个 job 的墙钟预算 9000 秒超过了 Android 网页的会话上限 8000 秒。请调低这个 scope 的 @timeout 或 --default-job-timeout。");
   assert.equal(precheckTarget({ target: { device: "android", uiKind: "web" }, timeoutS: 8000 }, DEVICE_TARGETS), null);
   assert.equal(precheckTarget({ target: { device: "android", uiKind: "web" } }, DEVICE_TARGETS), null);
   assert.equal(precheckTarget({ target: { device: "desktop", uiKind: "web" }, timeoutS: 1e9 }, DEVICE_TARGETS), null);
@@ -217,7 +218,7 @@ test("墙钟预算超过会话上限被拒绝；等于上限、没带预算、�
 
 test("设备受支持但界面类型不受支持也被拒绝（与 Nova 侧对称）", () => {
   const msg = precheckTarget({ target: { device: "android", uiKind: "app" } }, [{ device: "android", ui_kinds: ["web"] }]);
-  assert.ok(msg !== null && msg.includes("不支持在 Android 应用上"));
+  assert.equal(msg, "这个 worker 不支持在 Android 应用上执行测试（它支持：Android 网页）。请改用支持该目标的引擎。");
 });
 
 test("目标名称与命令行工具同一口径", () => {
@@ -584,11 +585,11 @@ function expiryInRange(putItems: unknown[], before: number, after: number): unkn
 test("云端的两个边缘：job 行从对象存储读（JOB_S3_URI）、事件直写 events 表（EVENTS_DDB_TABLE）。对象的内容与本文件 stdin 入口的用例送的字节相同（schemaVersion 写成 2e0、异版本且 scope.id 含孤立的代理码元、不认识的键下嵌套 33 层、65 个字符的数字、steps[1].index 超过 2 的 53 次方、设备选择两项都为 null，后接一个换行）：退出码 0，标准输出为空，标准错误恰是 stdin 入口的那一行诊断；假端点依次恰好收到读这个对象的 GET 与一次 PutItem，没有建会话的请求；PutItem 整份比对：表是 events，pk 取 RUN_ID 与 SCOPE_ID（chan，与 job 的 scope.id 都不同），seq 为 1，body 与 stdin 入口写到标准输出的那一行逐字相同（scopeId 取自 job），expires_at 按执行前后的时刻比范围（真子进程，AWS 的两个端点是本机回环上的假端点，不联网）", async () => {
   const objects = new Map<string, Buffer>();
   const putItems: unknown[] = [];
-  // 收到的每一个请求：带 x-amz-target 的记操作名，别的记方法与不带查询串的路径
+  // 收到的每一个请求：方法与带查询串的整个路径，带 x-amz-target 的再接上它
   const requests: string[] = [];
   const server = http.createServer(async (req, res) => {
     const target = String(req.headers["x-amz-target"] ?? "");
-    requests.push(target ? target.slice(target.lastIndexOf(".") + 1) : `${req.method} ${(req.url ?? "").split("?")[0]}`);
+    requests.push(target ? `${req.method} ${req.url} ${target}` : `${req.method} ${req.url}`);
     // 请求体按字节收齐、严格解码，PutItem 的请求体再按与 jsonLines 相同的规则读成一个 JSON 值
     const text = await streamText(req, `${target || req.method} 的请求体`);
     if (req.method === "GET") {
@@ -633,7 +634,8 @@ test("云端的两个边缘：job 行从对象存储读（JOB_S3_URI）、事件
     }
     assert.deepStrictEqual(got, cases.map(([name, , scopeId, message]) => {
       const fromStdin = refused(scopeId, message);
-      return [name, { code: 0, signal: null, stdout: "", stderr: fromStdin.stderr }, ["GET /bkt/run-1/jobs/web.json", "PutItem"],
+      return [name, { code: 0, signal: null, stdout: "", stderr: fromStdin.stderr },
+        ["GET /bkt/run-1/jobs/web.json?x-id=GetObject", "POST / DynamoDB_20120810.PutItem"],
         [{ TableName: "events", Item: { pk: { S: "run-1#chan" }, seq: { N: "1" }, body: { S: fromStdin.stdout.slice(0, -1) },
           expires_at: WRITTEN_PLUS_SEVEN_DAYS } }]];
     }));

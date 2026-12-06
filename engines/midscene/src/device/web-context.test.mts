@@ -10,7 +10,7 @@ import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 import type { Browser } from "webdriverio";
 import {
-  MULTIPLE_WEB_PAGES_MESSAGE, NATIVE_CONTEXT, NO_WEB_PAGE_MESSAGE, contextNameOf, contextNames, locateWebContext, webContextCandidates,
+  MULTIPLE_WEB_PAGES_MESSAGE, NATIVE_CONTEXT, contextNameOf, contextNames, locateWebContext, webContextCandidates,
 } from "./web-context.mjs";
 import { createAppiumSession } from "./appium.mjs";
 import { WEB_CONTEXT_RELIST_DELAY_MS } from "./limits.mjs";
@@ -20,6 +20,12 @@ import type { SelectedHandler, WebdriverCtx } from "../worker/deterministic.mjs"
 import "../worker/deterministic.steps.mjs";
 
 // ---- 假客户端 ----
+
+// 假客户端按名字登记：调用记录里传入的 driver 写它的名字（driver 是对象，记录里只能按同一性认）
+const driverNames = new WeakMap<object, string>();
+/** 调用记录里的一条：名字与收到的全部实参，以冒号相接（字符串原样，登记过的 driver 写名字，其余写成 JSON）。 */
+const callOf = (name: string, args: unknown[]): string => [name, ...args.map((a) =>
+  typeof a === "string" ? a : typeof a === "object" && a !== null && driverNames.has(a) ? driverNames.get(a)! : JSON.stringify(a))].join(":");
 
 interface DriverScript {
   /** getContexts 依次的结果；用完之后重复最后一项。 */
@@ -36,42 +42,45 @@ function fakeDriver(name: string, script: DriverScript, calls: string[]) {
   let last: unknown[] | Error = ["NATIVE_APP"];
   let current = NATIVE_CONTEXT;
   const driver = {
-    async getContexts() {
-      calls.push(`${name}.getContexts`);
+    async getContexts(...args: unknown[]) {
+      calls.push(callOf(`${name}.getContexts`, args));
       if (queue.length > 0) last = queue.shift()!;
       if (last instanceof Error) throw last;
       return last;
     },
-    async getContext() { calls.push(`${name}.getContext`); return current; },
-    async switchContext(ctx: string) {
-      calls.push(`${name}.switchContext:${ctx}`);
+    async getContext(...args: unknown[]) { calls.push(callOf(`${name}.getContext`, args)); return current; },
+    async switchContext(...args: unknown[]) {
+      calls.push(callOf(`${name}.switchContext`, args));
+      const ctx = args[0] as string;
       if (ctx === NATIVE_CONTEXT && script.nativeSwitchFails) throw new Error("UND_ERR_CLOSED");
       current = ctx;
     },
-    async getUrl() {
-      calls.push(`${name}.getUrl`);
+    async getUrl(...args: unknown[]) {
+      calls.push(callOf(`${name}.getUrl`, args));
       script.onGetUrl?.();
       if (script.url instanceof Error) throw script.url;
       return script.url ?? "https://shop.example/cart";
     },
-    async url(address: string) { calls.push(`${name}.url:${address}`); },
-    async takeScreenshot() { calls.push(`${name}.takeScreenshot`); return ""; },
-    async getPageSource() { calls.push(`${name}.getPageSource`); return "<hierarchy/>"; },
-    async deleteSession() { calls.push(`${name}.deleteSession`); },
+    async url(...args: unknown[]) { calls.push(callOf(`${name}.url`, args)); },
+    async takeScreenshot(...args: unknown[]) { calls.push(callOf(`${name}.takeScreenshot`, args)); return ""; },
+    async getPageSource(...args: unknown[]) { calls.push(callOf(`${name}.getPageSource`, args)); return "<hierarchy/>"; },
+    async deleteSession(...args: unknown[]) { calls.push(callOf(`${name}.deleteSession`, args)); },
   };
+  driverNames.set(driver, name);
   return { driver: driver as unknown as Browser, current: () => current };
 }
 
 function session(device: "android" | "ios", execScript: DriverScript) {
   const calls: string[] = [];
-  const sleeps: number[] = [];
+  // 每次等待的毫秒数与收到的全部实参（callOf）
+  const sleeps: string[] = [];
   const exec = fakeDriver("exec", execScript, calls);
   const probe = fakeDriver("probe", { contexts: [] }, calls);
   const s = createAppiumSession({
     clients: { exec: exec.driver, probe: probe.driver },
     device,
     capabilities: { platformName: device === "ios" ? "iOS" : "Android", "appium:automationName": "XCUITest", platformVersion: "18.6" },
-    sleep: async (ms) => { sleeps.push(ms); },
+    sleep: async (...args: unknown[]) => { sleeps.push(callOf("sleep", args)); },
   });
   return { s, calls, sleeps, exec };
 }
@@ -110,7 +119,15 @@ test("定位：一个候选即采用；多个候选立即拒绝、不再列；�
 
 // ---- withWebContext ----
 
-const guardCalls = (calls: string[]) => calls.filter((c) => c.startsWith("guard."));
+// 定位失败抛出的错误：消息与归类上的消息是同一整句，类别是 engine_error
+const MULTIPLE_PAGES = "设备上有多个网页页面，无法确定被测页面";
+const NO_PAGE = "设备上没有找到被测网页页面，无法进入网页上下文；请确认浏览器仍在前台后重试";
+/** assert.rejects 的校验函数：抛出的恰是 Error，消息是整句 message，带 engine_error 的归类、归类的消息是同一句。 */
+const engineError = (message: string) => (e: unknown) => {
+  assert.deepStrictEqual({ type: (e as Error).constructor, message: (e as Error).message, classification: readClassification(e) },
+    { type: Error, message, classification: { errorType: "engine_error", message } });
+  return true;
+};
 
 test("withWebContext：经传入的 driver 重新定位、切入、执行 fn 一次，结束后切回原生上下文；执行实例不发命令", async () => {
   const { s, calls } = session("ios", { contexts: [] });
@@ -119,8 +136,8 @@ test("withWebContext：经传入的 driver 重新定位、切入、执行 fn 一
   const value = await s.withWebContext(guard.driver, async () => { runs++; return "done"; });
   assert.equal(value, "done");
   assert.equal(runs, 1);
-  assert.deepEqual(guardCalls(calls), ["guard.getContexts", "guard.switchContext:WEBVIEW_8152", "guard.switchContext:NATIVE_APP"]);
-  assert.ok(!calls.some((c) => c.startsWith("exec.")));
+  // 三个实例的命令记在同一份记录里：执行实例与探测实例一条也没有
+  assert.deepStrictEqual(calls, ["guard.getContexts", "guard.switchContext:WEBVIEW_8152", "guard.switchContext:NATIVE_APP"]);
   assert.equal(guard.current(), NATIVE_CONTEXT);
 });
 
@@ -128,24 +145,19 @@ test("withWebContext：多个候选记 engine_error、用 ADR 原文消息，fn 
   const { s, calls } = session("ios", { contexts: [] });
   const guard = fakeDriver("guard", { contexts: [["NATIVE_APP", "WEBVIEW_1", "WEBVIEW_2"]] }, calls);
   let runs = 0;
-  await assert.rejects(s.withWebContext(guard.driver, () => { runs++; }), (e) => {
-    assert.deepEqual(readClassification(e), { errorType: "engine_error", message: MULTIPLE_WEB_PAGES_MESSAGE });
-    return true;
-  });
+  await assert.rejects(s.withWebContext(guard.driver, () => { runs++; }), engineError(MULTIPLE_PAGES));
   assert.equal(runs, 0);
-  assert.deepEqual(guardCalls(calls), ["guard.getContexts"]);
+  assert.deepStrictEqual(calls, ["guard.getContexts"]);
   assert.equal(MULTIPLE_WEB_PAGES_MESSAGE, "设备上有多个网页页面，无法确定被测页面");
 });
 
 test("withWebContext：零候选等一会儿再列一次，仍为零记 engine_error", async () => {
   const { s, calls, sleeps } = session("android", { contexts: [] });
   const guard = fakeDriver("guard", { contexts: [["NATIVE_APP"], ["NATIVE_APP", "WEBVIEW_chrome"]] }, calls);
-  await assert.rejects(s.withWebContext(guard.driver, () => 1), (e) => {
-    assert.deepEqual(readClassification(e), { errorType: "engine_error", message: NO_WEB_PAGE_MESSAGE });
-    return true;
-  });
-  assert.deepEqual(guardCalls(calls), ["guard.getContexts", "guard.getContexts"]);
-  assert.deepEqual(sleeps, [WEB_CONTEXT_RELIST_DELAY_MS]);
+  await assert.rejects(s.withWebContext(guard.driver, () => 1), engineError(NO_PAGE));
+  assert.deepStrictEqual(calls, ["guard.getContexts", "guard.getContexts"]);
+  // 定位的等待不带截止信号
+  assert.deepEqual(sleeps, [`sleep:${WEB_CONTEXT_RELIST_DELAY_MS}`]);
 });
 
 test("withWebContext：fn 执行中句柄失效直接抛出、不在 fn 内重试，之后仍切回原生上下文", async () => {
@@ -155,7 +167,7 @@ test("withWebContext：fn 执行中句柄失效直接抛出、不在 fn 内重�
   let runs = 0;
   await assert.rejects(s.withWebContext(guard.driver, async () => { runs++; throw stale; }), (e) => e === stale);
   assert.equal(runs, 1);
-  assert.equal(guardCalls(calls).at(-1), "guard.switchContext:NATIVE_APP");
+  assert.deepStrictEqual(calls, ["guard.getContexts", "guard.switchContext:CHROMIUM", "guard.switchContext:NATIVE_APP"]);
 });
 
 test("withWebContext：切回原生上下文失败不掩盖 fn 的结果（复原核对会再处置）", async () => {
@@ -170,10 +182,12 @@ test("openUrl：重新定位后在网页上下文打开地址；多候选记 eng
   const { s, calls } = session("ios", { contexts: [] });
   const guard = fakeDriver("guard", { contexts: [["NATIVE_APP", "WEBVIEW_3"], ["WEBVIEW_3", "WEBVIEW_4"]] }, calls);
   await s.openUrl(guard.driver, "https://shop.example/");
-  assert.deepEqual(guardCalls(calls), ["guard.getContexts", "guard.switchContext:WEBVIEW_3", "guard.url:https://shop.example/"]);
-  await assert.rejects(s.openUrl(guard.driver, "https://shop.example/next"),
-    (e) => readClassification(e)?.message === MULTIPLE_WEB_PAGES_MESSAGE);
-  assert.equal(calls.filter((c) => c.includes(".url:")).length, 1);
+  assert.deepStrictEqual(calls, ["guard.getContexts", "guard.switchContext:WEBVIEW_3", "guard.url:https://shop.example/"]);
+  await assert.rejects(s.openUrl(guard.driver, "https://shop.example/next"), engineError(MULTIPLE_PAGES));
+  // 第二次只列了一次上下文，没有切入、没有调 url
+  assert.deepStrictEqual(calls, [
+    "guard.getContexts", "guard.switchContext:WEBVIEW_3", "guard.url:https://shop.example/", "guard.getContexts",
+  ]);
 });
 
 // ---- 为 evidence 读地址 ----
@@ -186,10 +200,13 @@ test("readWebAddress：经执行实例定位、读地址、切回原生上下文
 });
 
 test("readWebAddress：多候选与零候选都只给出读不到的原因 error，不抛出；不调 getUrl", async () => {
-  for (const contexts of [[["NATIVE_APP", "WEBVIEW_1", "WEBVIEW_2"]], [["NATIVE_APP"], ["NATIVE_APP"]]]) {
-    const { s, calls } = session("ios", { contexts });
+  for (const [contexts, listed] of [
+    [[["NATIVE_APP", "WEBVIEW_1", "WEBVIEW_2"]], ["exec.getContexts"]],
+    [[["NATIVE_APP"], ["NATIVE_APP"]], ["exec.getContexts", "exec.getContexts"]],
+  ] as const) {
+    const { s, calls } = session("ios", { contexts: [...contexts] });
     assert.deepEqual(await s.readWebAddress(AbortSignal.timeout(10_000)), { missing: "error" });
-    assert.ok(!calls.includes("exec.getUrl"));
+    assert.deepStrictEqual(calls, listed);
   }
 });
 
@@ -206,7 +223,8 @@ test("readWebAddress：截止信号已中止记 timeout 且不发命令；读的
 
   const failing = session("android", { contexts: [["NATIVE_APP", "CHROMIUM"]], url: new Error("no such window") });
   assert.deepEqual(await failing.s.readWebAddress(AbortSignal.timeout(10_000)), { missing: "error" });
-  assert.equal(failing.calls.at(-1), "exec.switchContext:NATIVE_APP", "读失败也尽力切回原生上下文");
+  // 读失败也尽力切回原生上下文
+  assert.deepStrictEqual(failing.calls, ["exec.getContexts", "exec.switchContext:CHROMIUM", "exec.getUrl", "exec.switchContext:NATIVE_APP"]);
 });
 
 // ---- 与设备侧接缝连起来 ----
@@ -248,7 +266,7 @@ function surfaceWith(webContext: ProbeConclusion["webContext"], execScript: Driv
     adapters: {
       select() {
         return {
-          async deepLink(_d: Browser, address: string, appId: string | null) { calls.push(`adapter.deepLink:${address}:${appId}`); },
+          async deepLink(...args: unknown[]) { calls.push(callOf("adapter.deepLink", args)); },
           extractControls() { return { items: [], total: 0, truncated: false }; },
         };
       },
@@ -285,32 +303,31 @@ const handler = (fn: (ctx: WebdriverCtx) => Promise<void>, requires: readonly "w
 
 test("能力结论为「不提供」：读地址直接得到无地址、导航改走 deepLink，任何实例都不调 url / getUrl", async () => {
   const { surface, calls } = surfaceWith("unavailable", { contexts: [["NATIVE_APP", "CHROMIUM"]] });
-  assert.equal((await surface.acquire()).ready, true);
+  assert.deepStrictEqual(await surface.acquire(), { ready: true, agent: { fakeAgent: true }, sessionId: "arn:session:1" });
   assert.deepEqual(await surface.readAddress({ kind: "ai", status: "passed" }), { url: null, url_missing: "no_web_context" });
-  const snap = await surface.snapshot({ kind: "ai", status: "passed" }, null);
-  assert.equal(snap.snapshot.url_missing, "no_web_context");
+  assert.deepStrictEqual(await surface.snapshot({ kind: "ai", status: "passed" }, null),
+    { snapshot: { url: null, url_missing: "no_web_context", step_kind: "ai" }, failure: null });
   await surface.navigate("https://shop.example/");
-  assert.ok(calls.includes("adapter.deepLink:https://shop.example/:null"));
-  assert.ok(!calls.some((c) => c.endsWith(".getUrl") || c.includes(".url:")), `不应调用 url 或 getUrl：${calls.join(", ")}`);
-  assert.ok(!calls.some((c) => c.endsWith(".getContexts")), "不提供时也不去定位网页上下文");
+  // 全部实例发出的命令只有 deepLink 一条（经执行实例的 driver）：不调 url、getUrl，也不去定位网页上下文
+  assert.deepStrictEqual(calls, ["adapter.deepLink:exec:https://shop.example/:null"]);
 });
 
 test("能力结论为「提供」而定位失败：evidence 读地址置空并记 error；withWebContext 记 engine_error；能力结论不翻转，下一次照常定位", async () => {
   const { surface, calls } = surfaceWith("available", {
     contexts: [["NATIVE_APP", "CHROMIUM", "CHROMIUM"], ["NATIVE_APP", "CHROMIUM", "CHROMIUM"], ["NATIVE_APP", "CHROMIUM"]],
   });
-  assert.equal((await surface.acquire()).ready, true);
+  assert.deepStrictEqual(await surface.acquire(), { ready: true, agent: { fakeAgent: true }, sessionId: "arn:session:1" });
   assert.deepEqual(await surface.readAddress({ kind: "ai", status: "passed" }), { url: null, url_missing: "error" });
 
   let ran = 0;
   const call = surface.bindHandler(handler(async (ctx) => { await ctx.withWebContext(() => { ran++; }); }, ["web_context"]));
-  await assert.rejects(call({}), (e) => {
-    assert.deepEqual(readClassification(e), { errorType: "engine_error", message: MULTIPLE_WEB_PAGES_MESSAGE });
-    return true;
-  });
+  await assert.rejects(call({}), engineError(MULTIPLE_PAGES));
   assert.equal(ran, 0);
   // 结论仍是「提供」：需要网页上下文的条目照常绑定、照常重新定位，这一次只有一个候选
   await surface.bindHandler(handler(async (ctx) => { await ctx.withWebContext(() => { ran++; }); }, ["web_context"]))({});
   assert.equal(ran, 1);
-  assert.equal(calls.filter((c) => c === "exec.getContexts").length, 3);
+  // 读地址、第一次与第二次 withWebContext 各列一次上下文；只有第二次切入并切回
+  assert.deepStrictEqual(calls, [
+    "exec.getContexts", "exec.getContexts", "exec.getContexts", "exec.switchContext:CHROMIUM", "exec.switchContext:NATIVE_APP",
+  ]);
 });

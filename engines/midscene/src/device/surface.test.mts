@@ -22,10 +22,7 @@ import ts from "typescript";
 import type { Browser } from "webdriverio";
 import { S3Client } from "@aws-sdk/client-s3";
 import {
-  ACQUIRE_INTERRUPTED_MESSAGE, ACQUIRE_TIMEOUT_MESSAGE, APP_PREPARE_TIMEOUT_MESSAGE, HELPER_REJECTED_AGAIN_MESSAGE,
-  HELPER_REJECTED_NO_TIME_MESSAGE, LIVENESS_FAILED_MESSAGE, PRE_STEP_FAILED_MESSAGE, SESSION_LOST_BEFORE_START_MESSAGE, SESSION_LOST_MESSAGE,
-  WEB_CONTEXT_PROBE_ERROR_MESSAGE, WEB_CONTEXT_UNAVAILABLE_MESSAGE, acquireErrorMessage, createDeviceSurface, deviceAgentOpts,
-  restoreFailedMessage, warmupErrorMessage,
+  SESSION_LOST_BEFORE_START_MESSAGE, SESSION_LOST_MESSAGE, createDeviceSurface, deviceAgentOpts, restoreFailedMessage,
   type AddressAttempt, type AppiumSession, type CommandGuard, type ConnectOutcome, type DeviceParts, type DevicePartsEnv,
   type DriverAdapter, type FinalizeHooks, type ProbeConclusion, type ProcessEvents, type WindowOutcome,
 } from "./surface.mjs";
@@ -37,22 +34,18 @@ import { RUN_ID_ENV } from "./session-name.mjs";
 import {
   DEVICE_SESSION_FILE, DEVICE_SESSION_REPORT_KIND, sessionClosedEvent, sessionEventSink, sessionOpenedEvent,
 } from "./device-session.mjs";
-import {
-  APP_LAUNCH_SELF_EXIT_MESSAGE, APP_OBJECT_FORBIDDEN_MESSAGE, APP_OBJECT_MISSING_MESSAGE, APP_STATE, s3AppObjectStore,
-  type AppObjectHead, type AppObjectStore,
-} from "./app.mjs";
+import { APP_STATE, s3AppObjectStore, type AppObjectHead, type AppObjectStore } from "./app.mjs";
 import {
   DEVICE_REPLANNING_CYCLE_LIMIT, MAX_SESSION_S, REPLACE_DEVICE_MIN_REMAINING_MS, REPLANNING_LIMIT_ENV,
 } from "./limits.mjs";
 import {
   attachClassification, readClassification, type ScopeTermination, type SurfaceDeps, type TargetSurface,
 } from "../worker/surface.mjs";
-import { scenarioKey } from "../worker/evidence.mjs";
 import { runScope } from "../worker/run-scope.mjs";
 import { DeterministicAssertion, match, selectHandler, type SelectedHandler, type WebdriverCtx } from "../worker/deterministic.mjs";
 import "../worker/deterministic.steps.mjs";
 import type { Job } from "../lib/job-source.mjs";
-import { readText } from "../../testing/worker-exit.mjs";
+import { captureStderr, readText } from "../../testing/worker-exit.mjs";
 
 // ---- 假部件 ----
 
@@ -66,6 +59,88 @@ const ARN1 = "arn:aws:devicefarm:us-west-2:123456789012:session:p/r/00001";
 const ARN2 = "arn:aws:devicefarm:us-west-2:123456789012:session:p/r/00002";
 const ENDPOINT = "https://devicefarm-interactive-global.us-west-2.api.aws/remote-endpoint/SECRETTOKEN0123456789";
 const SCOPE_ID = "features/shop.feature::Checkout";
+
+// ---- 期望里的字面量 ----
+// 期望写成字面量，不取被测模块的常量与函数；几条用例共用的写成下面的常量。
+
+const ACQUIRE_TIMEOUT_TEXT = "在等待时间内没有拿到可用设备，请稍后重试或调大获取设备的等待时间";
+const ACQUIRE_INTERRUPTED_TEXT = "获取被停止信号中断";
+const APP_PREPARE_TIMEOUT_TEXT = "准备安装包时超过了获取设备的等待时间：检查存储桶里的安装包或生成安装包的下载地址没有在时限内完成，常见原因是网络或"
+  + " AWS 凭证来源没有响应；请确认网络连接与 AWS 凭证正常后重新运行，必要时调大获取设备的等待时间";
+const SESSION_LOST_TEXT = "远程访问会话在执行中途结束，本 scope 余下的 step 未执行；可缩短 scope 或检查是否有人手动停止了会话";
+const SESSION_LOST_BEFORE_START_TEXT = "远程访问会话在准备设备时已结束，本 scope 的 step 都没有执行；请确认是否有人手动停止了会话，然后重新运行";
+const RESULT_UNKNOWN_TEXT = "设备在等待时间内没有回应，这一步可能已执行也可能未执行";
+const INTERRUPTED: ScopeTermination = { errorType: "engine_error", message: ACQUIRE_INTERRUPTED_TEXT };
+/** 网页目标就绪时记的一行（假部件的设备与探测结论）。 */
+const READY_WEB_LOG = "worker: 设备已就绪：android Pixel 8 14.0；自动化驱动 UiAutomator2；网页上下文 提供，候选 1 个；坐标比例 1（固定值）；Appium 2.11.5";
+
+// 获取期的整份调用序列（假部件按次序记下），用例的期望由它们拼出。网页目标：解析、Create、等到 RUNNING、newSession、探测、适配器、
+// 守卫、Agent（重规划上限缺省 12）；应用目标在解析之前查安装包、newSession 之前预签名、建好之后启动应用
+const WEB_ACQUIRE_CALLS: readonly string[] = [
+  "sessions.resolve", "sessions.create:arn:aws:devicefarm:us-west-2::device:PIXEL", `sessions.waitRunning:${ARN1}`,
+  "appium.connect:web:-", "probe.run:web", "adapters.select:UiAutomator2", "guards.create:true", "agents.create:true:12",
+];
+/** 应用目标获取到启动应用为止（启动之后失败的用例由它接上各自的后续）。 */
+const APP_UNTIL_LAUNCH_CALLS: readonly string[] = [
+  "appStore.head:apps/9f2c/shop.apk", "sessions.resolve", "sessions.create:arn:aws:devicefarm:us-west-2::device:PIXEL", `sessions.waitRunning:${ARN1}`,
+  "appStore.presign:3600:us-west-2", "appium.connect:app:presigned", "exec.activateApp:com.example.shop",
+];
+const APP_ACQUIRE_CALLS: readonly string[] = [
+  ...APP_UNTIL_LAUNCH_CALLS, "probe.run:app", "adapters.select:UiAutomator2", "guards.create:true", "agents.create:true:12",
+];
+
+// 设备产物按 scope 分目录：同一 run 的各 scope 共用产物根（MIDSCENE_RUN_DIR），文件名不能撞。目录名是 scope id 里的路径分隔换成
+// 下划线、再接 id 的一段哈希，这里写成字面量
+const SCOPE_DIRS: Readonly<Record<string, string>> = {
+  "features/shop.feature::Checkout": "features_shop.feature_Checkout-1df91c72",
+  "features/shop.feature::Refund": "features_shop.feature_Refund-80d8ceef",
+};
+
+/** harness 时钟的起点 1_000_000 毫秒：device-session.json 里没有推进时钟的时刻都是它。 */
+const AT = "1970-01-01T00:16:40.000Z";
+/** 写出的 device-session.json 的整份文本：两个空格缩进、以换行结尾。 */
+function sessionFileText(doc: unknown): string {
+  return JSON.stringify(doc, null, 2) + "\n";
+}
+/** 网页目标就绪之后释放写出的 device-session.json（假部件的会话、设备与探测结论，没有预热，时钟没有推进）。 */
+const READY_WEB_DOC = {
+  target: { device: "android", ui_kind: "web", app_id: null },
+  session: {
+    arn: ARN1, name: "gherkai:run-1:abcd:1:features%2Fshop",
+    device: { platform: "android", model: "Pixel 8", osVersion: "14.0", unit: "arn:aws:devicefarm:us-west-2::deviceinstance:U1" },
+  },
+  replaced_sessions: [],
+  automation_name: "UiAutomator2",
+  probe: { web_context: "available", web_context_candidates: 1, input_context: null, scale: 1, scale_source: "fixed", appium_version: "2.11.5" },
+  timings: {
+    acquire_started_at: AT, session_created_at: AT, session_running_at: AT, appium_connected_at: AT, probe_done_at: AT, ready_at: AT,
+    warmup_done_at: null, released_at: AT,
+  },
+  acquire_failure: null,
+  release_failed: false,
+};
+/** 获取期就失败的 device-session.json：会话、Appium 与探测都没有建成（只有时刻与失败的结论）。 */
+function acquireFailedDoc(target: { device: string; ui_kind: string; app_id: string | null }, failure: { error_type: string; message: string }) {
+  return {
+    target, session: null, replaced_sessions: [], automation_name: null, probe: null,
+    timings: {
+      acquire_started_at: AT, session_created_at: null, session_running_at: null, appium_connected_at: null, probe_done_at: null, ready_at: null,
+      warmup_done_at: null, released_at: AT,
+    },
+    acquire_failure: failure,
+    release_failed: false,
+  };
+}
+
+/** 抛出物的整份形态，用来与期望整份相比：错误名、整句消息与挂在上面的 step 级归类（归类挂在 symbol 键上、不在可枚举键里，单独读出）。 */
+function thrown(e: unknown): { name: string; message: string; classification: ReturnType<typeof readClassification> } {
+  assert.ok(e instanceof Error, `抛出的不是 Error：${String(e)}`);
+  return { name: e.name, message: e.message, classification: readClassification(e) };
+}
+/** 带 step 级归类、消息与归类同一句的执行异常的整份形态（接缝自己构造的异常都是这个形态）。 */
+function classified(errorType: string, message: string) {
+  return { name: "Error", message, classification: { errorType, message } };
+}
 
 type Target = { device: "android" | "ios"; uiKind: "web" | "app" };
 
@@ -347,8 +422,7 @@ function harness(opts: HarnessOptions = {}) {
     parts, now: () => clock.t, env: opts.env ?? {}, processEvents, appTiming: { sleep: async () => {} },
   });
   opened.push(surface);
-  // 设备产物按 scope 分目录：同一 run 的各 scope 共用产物根（MIDSCENE_RUN_DIR），文件名不能撞。
-  const deviceDir = artifactRoot === undefined ? undefined : path.join(artifactRoot, "device", scenarioKey(opts.scopeId ?? SCOPE_ID));
+  const deviceDir = artifactRoot === undefined ? undefined : path.join(artifactRoot, "device", SCOPE_DIRS[opts.scopeId ?? SCOPE_ID]);
   return {
     surface, calls, emitted, logs, clock, guard, adapter, appiumSession, finalizations, reportRefCalls, enqueueCalls, artifactRoot, deviceDir,
     processListeners, guardDriver, execDriver, statusQueries, agentArgs,
@@ -363,6 +437,14 @@ function harness(opts: HarnessOptions = {}) {
 async function ready(h: ReturnType<typeof harness>): Promise<void> {
   const r = await h.surface.acquire();
   assert.equal(r.ready, true, JSON.stringify(r));
+}
+
+/** 假终结块收到的整份记录：每次终结的模式与钩子。钩子是函数时记成 "function"：函数本身写不成字面量，它有没有被调用看调用序列里的
+ *  appium.deleteSession。 */
+function finalizationsSeen(h: ReturnType<typeof harness>) {
+  return h.finalizations.map(({ mode, hooks }) => ({
+    mode, hooks: Object.fromEntries(Object.entries(hooks).map(([k, v]) => [k, typeof v === "function" ? "function" : v])),
+  }));
 }
 
 function webdriverSelected(fn: (ctx: WebdriverCtx, groups: Record<string, string>) => void | Promise<void>,
@@ -393,8 +475,8 @@ function connectionReset(): Error {
 test("网页目标的获取次序：解析、Create、等到 RUNNING、newSession、探测、适配器、守卫、Agent；sessionId 是会话 ARN", async () => {
   const h = harness();
   const r = await h.surface.acquire();
-  assert.equal(r.ready, true);
-  assert.equal(r.ready && r.sessionId, ARN1);
+  // 返回值整份比对：Agent 是假部件工厂交回的对象
+  assert.deepEqual(r, { ready: true, agent: { fakeAgent: true }, sessionId: ARN1 });
   assert.equal(h.surface.sessionId(), ARN1);
   assert.deepEqual(h.calls, [
     "sessions.resolve", "sessions.create:arn:aws:devicefarm:us-west-2::device:PIXEL", `sessions.waitRunning:${ARN1}`,
@@ -403,46 +485,54 @@ test("网页目标的获取次序：解析、Create、等到 RUNNING、newSessio
   ]);
 });
 
+// 假会话块经会话事件出口发出的 session_opened 与假终结块发出的 session_closed（取值都是假部件给定的）
+const OPENED_ARN1 = {
+  type: "session_opened", scopeId: "features/shop.feature::Checkout", sessionId: ARN1,
+  name: "gherkai:run-1:abcd:1:features%2Fshop", origin: "created",
+  device: { platform: "android", model: "Pixel 8", osVersion: "14.0", unit: null },
+};
+const CLOSED_ARN1 = {
+  type: "session_closed", scopeId: "features/shop.feature::Checkout", sessionId: ARN1,
+  name: "gherkai:run-1:abcd:1:features%2Fshop", release: "confirmed", observedS: 12.5,
+};
+
 test("scope_started 之前接缝只经会话事件出口发出 session_opened，自己不发任何其它事件", async () => {
   const h = harness();
   await ready(h);
   assert.equal(await h.surface.warmup("https://tunnel.example/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=T"), null);
-  assert.deepEqual(h.emitted.map((e) => e.type), ["session_opened"]);
-  assert.deepEqual(h.emitted[0], {
-    type: "session_opened", scopeId: "features/shop.feature::Checkout", sessionId: ARN1,
-    name: "gherkai:run-1:abcd:1:features%2Fshop", origin: "created",
-    device: { platform: "android", model: "Pixel 8", osVersion: "14.0", unit: null },
-  });
+  assert.deepEqual(h.emitted, [OPENED_ARN1]);
 });
 
 test("应用目标：存在性检查先于 Create，预签名在 newSession 之前，建好后经执行实例显式启动并采样", async () => {
   const h = harness({ target: { device: "android", uiKind: "app" } });
   await ready(h);
-  // 两侧都必须真实出现：findIndex 找不到时为 -1，缺失的前项会让 a < b 恒成立。
-  const order = (prefix: string) => {
-    const i = h.calls.findIndex((c) => c.startsWith(prefix));
-    assert.ok(i >= 0, `缺少调用 ${prefix}：${h.calls.join(" ")}`);
-    return i;
-  };
-  assert.ok(order("appStore.head") < order("sessions.resolve"));
-  assert.ok(order("sessions.waitRunning") < order("appStore.presign:3600"));
-  assert.ok(order("appStore.presign") < order("appium.connect:app:presigned"));
-  assert.ok(order("appium.connect") < order("exec.activateApp:com.example.shop"));
-  assert.ok(order("exec.activateApp") < order("probe.run:app"));
-  // 同区域：预签名按存在性检查给出的区域签，不记区域提示
-  assert.ok(h.calls.includes("appStore.presign:3600:us-west-2"), h.calls.join(" "));
-  assert.equal(h.logs.some((l) => l.includes("应用桶")), false, h.logs.join("\n"));
+  // 调用序列整份比对：存在性检查在解析之前，预签名在等到 RUNNING 之后、newSession 之前，启动在 newSession 之后、探测之前；
+  // 同区域时预签名按存在性检查给出的区域签
+  assert.deepEqual(h.calls, APP_ACQUIRE_CALLS);
+  // 同区域不记区域提示：日志只有就绪的一行
+  assert.deepEqual(h.logs,
+    ["worker: 设备已就绪：android Pixel 8 14.0；自动化驱动 UiAutomator2；网页上下文 不适用（应用目标）；坐标比例 1（固定值）；Appium 2.11.5"]);
 });
 
 test("应用目标：应用桶在别的区域时按存在性检查解析出的区域预签名，并恰记一行区域不同的提示（ADR 0051 决策 9）", async () => {
   const h = harness({ target: { device: "android", uiKind: "app" }, bucketRegion: "eu-west-1" });
   await ready(h);
-  assert.ok(h.calls.includes("appStore.presign:3600:eu-west-1"), h.calls.join(" "));
-  assert.deepEqual(h.logs.filter((l) => l.includes("应用桶")),
-    ["worker: 应用桶 gherkai-apps 在 eu-west-1，与运行区域不同；安装包地址按桶所在区域签发"]);
+  assert.deepEqual(h.calls, [
+    "appStore.head:apps/9f2c/shop.apk", "sessions.resolve", "sessions.create:arn:aws:devicefarm:us-west-2::device:PIXEL", `sessions.waitRunning:${ARN1}`,
+    "appStore.presign:3600:eu-west-1", "appium.connect:app:presigned", "exec.activateApp:com.example.shop",
+    "probe.run:app", "adapters.select:UiAutomator2", "guards.create:true", "agents.create:true:12",
+  ]);
+  assert.deepEqual(h.logs, [
+    "worker: 应用桶 gherkai-apps 在 eu-west-1，与运行区域不同；安装包地址按桶所在区域签发",
+    "worker: 设备已就绪：android Pixel 8 14.0；自动化驱动 UiAutomator2；网页上下文 不适用（应用目标）；坐标比例 1（固定值）；Appium 2.11.5",
+  ]);
 });
 
-for (const [presence, message] of [["missing", APP_OBJECT_MISSING_MESSAGE], ["forbidden", APP_OBJECT_FORBIDDEN_MESSAGE]] as const) {
+for (const [presence, message] of [
+  ["missing", "安装包已不在存储桶里，请重新提交"],
+  ["forbidden", "没有读取安装包的权限，存储桶拒绝了读取请求：使用云端后端时，读取安装包的是部署建立的 worker 任务角色，请部署方确认它能读取"
+    + "产物桶里的这个安装包；使用本机后端时请确认当前凭证以及应用桶的访问策略和加密密钥允许读取这个安装包。核对后重新提交"],
+] as const) {
   test(`安装包 HeadObject 为 ${presence} 时记 precheck_failed，Device Farm 零调用、不发任何事件`, async () => {
     const h = harness({ target: { device: "ios", uiKind: "app" }, headPresence: presence });
     const r = await h.surface.acquire();
@@ -474,8 +564,18 @@ function pending<T>(): { promise: Promise<T>; resolve: (v: T) => void; reject: (
   return { promise, resolve, reject };
 }
 
-const APP_PREPARE_TIMEOUT: ScopeTermination = { errorType: "acquire_timeout", message: APP_PREPARE_TIMEOUT_MESSAGE };
+const APP_PREPARE_TIMEOUT: ScopeTermination = { errorType: "acquire_timeout", message: APP_PREPARE_TIMEOUT_TEXT };
 const HANGING_VARIANTS = ["不看信号的挂起调用", "凭据提供者永不返回的真实 S3 客户端"] as const;
+const APP_TARGET_ANDROID = { device: "android", ui_kind: "app", app_id: "com.example.shop" };
+const APP_TARGET_IOS = { device: "ios", ui_kind: "app", app_id: "com.example.shop" };
+// 换成真实会话块的用例发出的会话事件：会话名按本次运行编号与 scope id 编码，设备取自假 API 列出的设备，确认时刻与 Create 同在
+// 时钟起点（observedS 为 0）
+const REAL_SESSION_NAME = "gherkai:run-1:9ebc89216c61a5ae:1:features%2Fshop.feature%3A%3ACheckout";
+const REAL_SESSION_DEVICE = { platform: "android", model: "Pixel 8", osVersion: "14.0", unit: null };
+const REAL_OPENED = {
+  type: "session_opened", scopeId: SCOPE_ID, sessionId: ARN1, name: REAL_SESSION_NAME, origin: "created", device: REAL_SESSION_DEVICE,
+};
+const REAL_CLOSED = { type: "session_closed", scopeId: SCOPE_ID, sessionId: ARN1, name: REAL_SESSION_NAME, release: "confirmed", observedS: 0 };
 
 for (const variant of HANGING_VARIANTS) {
   test(`存在性检查挂住（${variant}）：预算到期即停止等待，归 acquire_timeout 并点明在准备安装包；Device Farm 零调用、不发事件`, async () => {
@@ -490,8 +590,8 @@ for (const variant of HANGING_VARIANTS) {
     assert.deepEqual(h.emitted, []);
     assert.equal(h.surface.sessionId(), null);
     await h.surface.release("normal");
-    const doc = JSON.parse(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)));
-    assert.deepEqual(doc.acquire_failure, { error_type: "acquire_timeout", message: APP_PREPARE_TIMEOUT_MESSAGE });
+    assert.equal(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)),
+      sessionFileText(acquireFailedDoc(APP_TARGET_ANDROID, { error_type: "acquire_timeout", message: APP_PREPARE_TIMEOUT_TEXT })));
   });
 }
 
@@ -509,8 +609,8 @@ test("存在性检查停止等待之后迟到的结果一律丢弃：晚到的 4
       await settle();
       assert.deepEqual(h.calls, ["appStore.head:apps/9f2c/shop.apk"], late);
       await h.surface.release("normal");
-      const doc = JSON.parse(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)));
-      assert.deepEqual(doc.acquire_failure, { error_type: "acquire_timeout", message: APP_PREPARE_TIMEOUT_MESSAGE }, late);
+      assert.equal(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)),
+        sessionFileText(acquireFailedDoc(APP_TARGET_IOS, { error_type: "acquire_timeout", message: APP_PREPARE_TIMEOUT_TEXT })), late);
     }
     await settle();
   } finally {
@@ -552,19 +652,29 @@ for (const variant of HANGING_VARIANTS) {
     });
     const r = await within(h.surface.acquire(), 2_000, `${variant} 时的获取`);
     assert.deepEqual(r, { ready: false, termination: APP_PREPARE_TIMEOUT });
-    assert.ok(h.calls.includes("appStore.presign:3600:us-west-2"), h.calls.join(", "));
+    // 会话块与终结块是真实实现，不记进调用序列：这里只有安装包存储的两次调用
+    const calls = ["appStore.head:apps/9f2c/shop.apk", "appStore.presign:3600:us-west-2"];
+    assert.deepEqual(h.calls, calls);
     assert.deepEqual(farm, ["listDevices", "create", `get:${ARN1}`]);
     assert.equal(h.surface.sessionId(), ARN1);
     presign.resolve("https://s3.example/late?X-Amz-Signature=late");
     await settle();
-    assert.ok(!h.calls.some((c) => c.startsWith("appium.connect")), h.calls.join(", "));
+    assert.deepEqual(h.calls, calls, "晚到的地址不交给 newSession");
     const out = await within(h.surface.release("normal"), 2_000, `${variant} 时的正常释放`);
-    assert.equal(out.releaseFailed, false);
-    assert.ok(farm.slice(3).includes(`stop:${ARN1}`), farm.join(", "));
-    const closed = h.emitted.filter((e) => e.type === "session_closed");
-    assert.deepEqual(closed.map((e) => [e.sessionId, e.release]), [[ARN1, "confirmed"]]);
-    const doc = JSON.parse(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)));
-    assert.deepEqual(doc.acquire_failure, { error_type: "acquire_timeout", message: APP_PREPARE_TIMEOUT_MESSAGE });
+    assert.deepEqual(out, { releaseFailed: false, reportRefs: [{ kind: "device_session", ref: "s3://bucket/device-session.json" }] });
+    // 释放先 Get 一次（仍为 RUNNING）、再发 Stop，Stop 回报 STOPPING 即确认
+    assert.deepEqual(farm, ["listDevices", "create", `get:${ARN1}`, `get:${ARN1}`, `stop:${ARN1}`]);
+    assert.deepEqual(h.emitted, [REAL_OPENED, REAL_CLOSED]);
+    assert.equal(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)), sessionFileText({
+      target: APP_TARGET_ANDROID, session: { arn: ARN1, name: REAL_SESSION_NAME, device: REAL_SESSION_DEVICE },
+      replaced_sessions: [], automation_name: null, probe: null,
+      timings: {
+        acquire_started_at: AT, session_created_at: AT, session_running_at: AT, appium_connected_at: null, probe_done_at: null, ready_at: null,
+        warmup_done_at: null, released_at: AT,
+      },
+      acquire_failure: { error_type: "acquire_timeout", message: APP_PREPARE_TIMEOUT_TEXT },
+      release_failed: false,
+    }));
   });
 }
 
@@ -582,9 +692,14 @@ test("安装包准备期间进入终结：停止等待，结论记被停止信�
     const releasing = h.surface.release("interrupt");
     const r = await within(acquiring, 2_000, stage);
     await releasing;
-    assert.deepEqual(r.ready ? null : r.termination, { errorType: "engine_error", message: ACQUIRE_INTERRUPTED_MESSAGE }, stage);
-    if (stage === "head") assert.ok(!h.calls.some((c) => c.startsWith("sessions.")), `${stage}: ${h.calls.join(", ")}`);
-    assert.ok(!h.calls.some((c) => c.startsWith("appium.connect")), `${stage}: ${h.calls.join(", ")}`);
+    assert.deepEqual(r, { ready: false, termination: INTERRUPTED }, stage);
+    // 停在挂住的那一次调用上：存在性检查挂住时 Device Farm 零调用，两种都不建连；之后只有中断模式的终结
+    assert.deepEqual(h.calls, stage === "head"
+      ? ["appStore.head:apps/9f2c/shop.apk", "finalizer.finalize:interrupt"]
+      : [
+        "appStore.head:apps/9f2c/shop.apk", "sessions.resolve", "sessions.create:arn:aws:devicefarm:us-west-2::device:PIXEL",
+        `sessions.waitRunning:${ARN1}`, "appStore.presign:3600:us-west-2", "finalizer.finalize:interrupt",
+      ], stage);
   }
 });
 
@@ -596,7 +711,7 @@ test("获取预算到期：在途的等待被预算信号中止，归 acquire_ti
     }),
   });
   const r = await h.surface.acquire();
-  assert.deepEqual(r, { ready: false, termination: { errorType: "acquire_timeout", message: ACQUIRE_TIMEOUT_MESSAGE } });
+  assert.deepEqual(r, { ready: false, termination: { errorType: "acquire_timeout", message: ACQUIRE_TIMEOUT_TEXT } });
   assert.equal(h.surface.sessionId(), ARN1);  // 已建的会话照常由释放收尾
 });
 
@@ -609,7 +724,7 @@ test("会话丢失与预算到期同时成立：会话丢失优先——部件�
   });
   lostRef.h = lost;
   assert.deepEqual(await lost.surface.acquire(),
-    { ready: false, termination: { errorType: "session_lost", message: SESSION_LOST_BEFORE_START_MESSAGE } });
+    { ready: false, termination: { errorType: "session_lost", message: SESSION_LOST_BEFORE_START_TEXT } });
   // 能力探测抛出的异常已带会话丢失归类、此时预算也已用尽：仍记 session_lost
   const ref: { h?: ReturnType<typeof harness> } = {};
   const classified = harness({
@@ -620,7 +735,7 @@ test("会话丢失与预算到期同时成立：会话丢失优先——部件�
   });
   ref.h = classified;
   assert.deepEqual(await classified.surface.acquire(),
-    { ready: false, termination: { errorType: "session_lost", message: SESSION_LOST_BEFORE_START_MESSAGE } });
+    { ready: false, termination: { errorType: "session_lost", message: SESSION_LOST_BEFORE_START_TEXT } });
 });
 
 test("预算到期后部件给出的非判据型失败也归 acquire_timeout，precheck_failed 保持原归因", async () => {
@@ -631,12 +746,12 @@ test("预算到期后部件给出的非判据型失败也归 acquire_timeout，p
   });
   clockRef.h = h;
   const r = await h.surface.acquire();
-  assert.deepEqual(r, { ready: false, termination: { errorType: "acquire_timeout", message: ACQUIRE_TIMEOUT_MESSAGE } });
+  assert.deepEqual(r, { ready: false, termination: { errorType: "acquire_timeout", message: ACQUIRE_TIMEOUT_TEXT } });
 
   const h2 = harness({ target: { device: "android", uiKind: "app" }, headPresence: "missing" });
   const p2 = h2.surface.acquire();
   h2.clock.t += 601_000;
-  assert.deepEqual(await p2, { ready: false, termination: { errorType: "precheck_failed", message: APP_OBJECT_MISSING_MESSAGE } });
+  assert.deepEqual(await p2, { ready: false, termination: { errorType: "precheck_failed", message: "安装包已不在存储桶里，请重新提交" } });
 });
 
 test("进入终结后获取停下：等到 RUNNING 期间中断，之后不再建连、不建守卫", async () => {
@@ -651,11 +766,12 @@ test("进入终结后获取停下：等到 RUNNING 期间中断，之后不再�
   const releasing = h.surface.release("interrupt");
   const r = await acquiring;
   await releasing;
-  assert.equal(r.ready, false);
   // 结论只进日志：写明被停止信号中断，不借预算到期那句（中止信号会让预算的 expired() 为真）
-  assert.deepEqual(r.ready ? null : r.termination, { errorType: "engine_error", message: ACQUIRE_INTERRUPTED_MESSAGE });
-  assert.ok(!h.calls.some((c) => c.startsWith("appium.connect")), h.calls.join(", "));
-  assert.ok(!h.calls.some((c) => c.startsWith("guards.create")), h.calls.join(", "));
+  assert.deepEqual(r, { ready: false, termination: INTERRUPTED });
+  // 等到 RUNNING 之后不建连、不建守卫，只有中断模式的终结
+  assert.deepEqual(h.calls, [
+    "sessions.resolve", "sessions.create:arn:aws:devicefarm:us-west-2::device:PIXEL", `sessions.waitRunning:${ARN1}`, "finalizer.finalize:interrupt",
+  ]);
 });
 
 test("进入终结后获取停下：部件因中止信号把等到 RUNNING 的失败报成会话丢失，结论仍记被停止信号中断（返回值路径与抛出路径同一次序）", async () => {
@@ -670,7 +786,7 @@ test("进入终结后获取停下：部件因中止信号把等到 RUNNING 的�
   const releasing = h.surface.release("interrupt");
   const r = await acquiring;
   await releasing;
-  assert.deepEqual(r.ready ? null : r.termination, { errorType: "engine_error", message: ACQUIRE_INTERRUPTED_MESSAGE });
+  assert.deepEqual(r, { ready: false, termination: INTERRUPTED });
 });
 
 test("进入终结后获取停下：探测在终结开始时成功返回，之后不建守卫与 Agent、不注入导航", async () => {
@@ -684,11 +800,12 @@ test("进入终结后获取停下：探测在终结开始时成功返回，之�
   const releasing = h.surface.release("interrupt");
   const r = await acquiring;
   await releasing;
-  assert.equal(r.ready, false);
-  assert.deepEqual(r.ready ? null : r.termination, { errorType: "engine_error", message: ACQUIRE_INTERRUPTED_MESSAGE });
-  for (const prefix of ["adapters.select", "guards.create", "agents.create"]) {
-    assert.ok(!h.calls.some((c) => c.startsWith(prefix)), `${prefix}: ${h.calls.join(", ")}`);
-  }
+  assert.deepEqual(r, { ready: false, termination: INTERRUPTED });
+  // 探测之后不选适配器、不建守卫与 Agent，直接是中断模式的终结
+  assert.deepEqual(h.calls, [
+    "sessions.resolve", "sessions.create:arn:aws:devicefarm:us-west-2::device:PIXEL", `sessions.waitRunning:${ARN1}`,
+    "appium.connect:web:-", "probe.run:web", "finalizer.finalize:interrupt",
+  ]);
   const next = harness();
   await ready(next);  // 导航注入留下时这里会抛出
 });
@@ -696,37 +813,57 @@ test("进入终结后获取停下：探测在终结开始时成功返回，之�
 test("设备单元拒装驱动辅助包：剩余预算足够时停掉被替换的会话、换一台重建一次", async () => {
   const h = harness({ connectOutcomes: ["replace_device", "connected"] });
   await ready(h);
-  assert.deepEqual(h.calls.slice(0, 9), [
+  assert.deepEqual(h.calls, [
     "sessions.resolve", "sessions.create:arn:aws:devicefarm:us-west-2::device:PIXEL", `sessions.waitRunning:${ARN1}`,
     "appium.connect:web:-", `sessions.retire:${ARN1}`, "sessions.resolve",
     "sessions.create:arn:aws:devicefarm:us-west-2::device:PIXEL", `sessions.waitRunning:${ARN2}`, "appium.connect:web:-",
+    "probe.run:web", "adapters.select:UiAutomator2", "guards.create:true", "agents.create:true:12",
   ]);
   assert.equal(h.surface.sessionId(), ARN2);
-  assert.deepEqual(h.emitted.map((e) => e.sessionId), [ARN1, ARN2]);
+  assert.deepEqual(h.emitted, [
+    OPENED_ARN1,
+    { ...OPENED_ARN1, sessionId: ARN2, name: "gherkai:run-1:abcd:2:features%2Fshop" },
+  ]);
 });
 
 test("换过一次仍拒装，或剩余预算不足 150 秒，记 precheck_failed、不再换台", async () => {
   const again = harness({ connectOutcomes: ["replace_device", "replace_device"] });
-  assert.deepEqual(await again.surface.acquire(),
-    { ready: false, termination: { errorType: "precheck_failed", message: HELPER_REJECTED_AGAIN_MESSAGE } });
-  assert.equal(again.calls.filter((c) => c.startsWith("sessions.create")).length, 2);
+  assert.deepEqual(await again.surface.acquire(), {
+    ready: false,
+    termination: { errorType: "precheck_failed", message: "设备拒绝安装执行测试所需的驱动辅助程序，换了一台设备后仍被拒绝；请换一个机型后重试" },
+  });
+  // 换台恰一次：两次 Create，第二次拒装之后不再停会话、不再换
+  assert.deepEqual(again.calls, [
+    "sessions.resolve", "sessions.create:arn:aws:devicefarm:us-west-2::device:PIXEL", `sessions.waitRunning:${ARN1}`,
+    "appium.connect:web:-", `sessions.retire:${ARN1}`, "sessions.resolve",
+    "sessions.create:arn:aws:devicefarm:us-west-2::device:PIXEL", `sessions.waitRunning:${ARN2}`, "appium.connect:web:-",
+  ]);
 
   const short = harness({ connectOutcomes: ["replace_device"], acquireTimeoutS: (REPLACE_DEVICE_MIN_REMAINING_MS - 1000) / 1000 });
-  assert.deepEqual(await short.surface.acquire(),
-    { ready: false, termination: { errorType: "precheck_failed", message: HELPER_REJECTED_NO_TIME_MESSAGE } });
-  assert.equal(short.calls.filter((c) => c.startsWith("sessions.retire")).length, 0);
+  assert.deepEqual(await short.surface.acquire(), {
+    ready: false,
+    termination: {
+      errorType: "precheck_failed",
+      message: "设备拒绝安装执行测试所需的驱动辅助程序，剩余的等待时间不够再换一台设备；请调大获取设备的等待时间后重试，或换一个机型",
+    },
+  });
+  // 剩余预算不足：不停被拒的会话、不换台
+  assert.deepEqual(short.calls, [
+    "sessions.resolve", "sessions.create:arn:aws:devicefarm:us-west-2::device:PIXEL", `sessions.waitRunning:${ARN1}`, "appium.connect:web:-",
+  ]);
 });
 
 test("启动即自退记 precheck_failed；Appium 会话已建成，正常收尾先 deleteSession 再释放", async () => {
   const h = harness({ target: { device: "android", uiKind: "app" }, appStates: [APP_STATE.FOREGROUND, APP_STATE.NOT_RUNNING] });
-  assert.deepEqual(await h.surface.acquire(),
-    { ready: false, termination: { errorType: "precheck_failed", message: APP_LAUNCH_SELF_EXIT_MESSAGE } });
-  assert.ok(!h.calls.some((c) => c.startsWith("probe.run")));
+  assert.deepEqual(await h.surface.acquire(), {
+    ready: false,
+    termination: { errorType: "precheck_failed", message: "应用启动后立即自行退出，通常是应用带有运行环境检测；请提供关闭检测的测试包" },
+  });
+  assert.deepEqual(h.calls, APP_UNTIL_LAUNCH_CALLS, "不再探测");
   const out = await h.surface.release("normal");
-  assert.equal(out.releaseFailed, false);
-  assert.equal(h.finalizations[0].mode, "normal");
-  assert.ok(h.finalizations[0].hooks.deleteAppiumSession !== null);
-  assert.ok(h.calls.includes("appium.deleteSession"));
+  assert.deepEqual(out, { releaseFailed: false, reportRefs: [{ kind: "device_session", ref: "s3://bucket/device-session.json" }] });
+  assert.deepEqual(finalizationsSeen(h), [{ mode: "normal", hooks: { deleteAppiumSession: "function" } }]);
+  assert.deepEqual(h.calls, [...APP_UNTIL_LAUNCH_CALLS, "finalizer.finalize:normal", "appium.deleteSession"]);
 });
 
 test("获取期的启动与启动采样经执行实例失败：先查会话状态，不是 RUNNING 归 session_lost（准备阶段的消息），正常收尾仍先 deleteSession", async () => {
@@ -734,11 +871,13 @@ test("获取期的启动与启动采样经执行实例失败：先查会话状�
     const failing = which === "launchError" ? { launchError: new Error("UND_ERR_CLOSED") } : { sampleError: new Error("UND_ERR_CLOSED") };
     const h = harness({ target: { device: "android", uiKind: "app" }, ...failing, status: "STOPPING" });
     assert.deepEqual(await h.surface.acquire(),
-      { ready: false, termination: { errorType: "session_lost", message: SESSION_LOST_BEFORE_START_MESSAGE } }, which);
-    assert.ok(h.calls.includes(`sessions.status:${ARN1}`), `${which}: ${h.calls.join(", ")}`);
-    assert.ok(!h.calls.some((c) => c.startsWith("probe.run")), which);
+      { ready: false, termination: { errorType: "session_lost", message: SESSION_LOST_BEFORE_START_TEXT } }, which);
+    // 启动之后先查一次会话状态，不再探测
+    const acquired = [...APP_UNTIL_LAUNCH_CALLS, `sessions.status:${ARN1}`];
+    assert.deepEqual(h.calls, acquired, which);
     await h.surface.release("normal");
-    assert.equal(typeof h.finalizations[0].hooks.deleteAppiumSession, "function", which);
+    assert.deepEqual(finalizationsSeen(h), [{ mode: "normal", hooks: { deleteAppiumSession: "function" } }], which);
+    assert.deepEqual(h.calls, [...acquired, "finalizer.finalize:normal", "appium.deleteSession"], which);
   }
 });
 
@@ -747,27 +886,41 @@ test("获取期抛出的异常已带会话丢失归类：同样归 session_lost�
     probeRun: async () => { throw attachClassification(new Error("x"), { errorType: "session_lost", message: SESSION_LOST_MESSAGE }); },
   });
   assert.deepEqual(await h.surface.acquire(),
-    { ready: false, termination: { errorType: "session_lost", message: SESSION_LOST_BEFORE_START_MESSAGE } });
+    { ready: false, termination: { errorType: "session_lost", message: SESSION_LOST_BEFORE_START_TEXT } });
 });
 
-const LOST_BEFORE_START: ScopeTermination = { errorType: "session_lost", message: SESSION_LOST_BEFORE_START_MESSAGE };
+const LOST_BEFORE_START: ScopeTermination = { errorType: "session_lost", message: SESSION_LOST_BEFORE_START_TEXT };
 
 test("等到 RUNNING 期间会话已结束（会话块给出准备阶段的 session_lost）：原样作为 scope 级终止，不再查状态、不建连，正常释放从终结核对开始", async () => {
   for (const target of [{ device: "android", uiKind: "web" }, { device: "ios", uiKind: "app" }] as const) {
     const what = `${target.device}/${target.uiKind}`;
     const h = harness({ target, waitRunningFailure: LOST_BEFORE_START });
     assert.deepEqual(await h.surface.acquire(), { ready: false, termination: LOST_BEFORE_START }, what);
-    assert.equal(h.calls.at(-1), `sessions.waitRunning:${ARN1}`, `${what}: ${h.calls.join(", ")}`);
-    for (const prefix of ["sessions.status", "appStore.presign", "appium.connect", "probe.run"]) {
-      assert.ok(!h.calls.some((c) => c.startsWith(prefix)), `${what} ${prefix}: ${h.calls.join(", ")}`);
-    }
+    // 获取停在等到 RUNNING：之后不查状态、不预签名、不建连、不探测
+    const acquired = [
+      ...(target.uiKind === "app" ? ["appStore.head:apps/9f2c/shop.apk"] : []),
+      "sessions.resolve", "sessions.create:arn:aws:devicefarm:us-west-2::device:PIXEL", `sessions.waitRunning:${ARN1}`,
+    ];
+    assert.deepEqual(h.calls, acquired, what);
     assert.equal(h.surface.sessionId(), ARN1, what);  // 已建的会话照常由释放收尾
     await h.surface.release("normal");
-    assert.deepEqual(h.finalizations.map((f) => f.mode), ["normal"], what);
-    assert.equal(h.finalizations[0].hooks.deleteAppiumSession, null, what);  // Appium 会话没有建成，不调 deleteSession
-    const doc = JSON.parse(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)));
-    assert.deepEqual(doc.acquire_failure, { error_type: "session_lost", message: SESSION_LOST_BEFORE_START_MESSAGE }, what);
-    assert.equal(doc.timings.session_running_at, null, what);
+    // Appium 会话没有建成，不给 deleteSession 钩子
+    assert.deepEqual(finalizationsSeen(h), [{ mode: "normal", hooks: { deleteAppiumSession: null } }], what);
+    assert.deepEqual(h.calls, [...acquired, "finalizer.finalize:normal"], what);
+    // 会话已建（设备信息取自假部件解析出的设备），没有等到 RUNNING
+    assert.equal(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)), sessionFileText({
+      target: target.uiKind === "app" ? APP_TARGET_IOS : { device: "android", ui_kind: "web", app_id: null },
+      session: {
+        arn: ARN1, name: "gherkai:run-1:abcd:1:features%2Fshop", device: { platform: target.device, model: "Pixel 8", osVersion: "14.0", unit: null },
+      },
+      replaced_sessions: [], automation_name: null, probe: null,
+      timings: {
+        acquire_started_at: AT, session_created_at: AT, session_running_at: null, appium_connected_at: null, probe_done_at: null, ready_at: null,
+        warmup_done_at: null, released_at: AT,
+      },
+      acquire_failure: { error_type: "session_lost", message: SESSION_LOST_BEFORE_START_TEXT },
+      release_failed: false,
+    }), what);
   }
 });
 
@@ -800,14 +953,14 @@ test("等到 RUNNING 期间会话已结束：会话仍在待清理集里、恰�
     });
     assert.deepEqual(await h.surface.acquire(), { ready: false, termination: LOST_BEFORE_START }, what);
     // 接缝在等待给出结论之后不再查状态：获取期的 Device Farm 调用到等待为止
-    assert.deepEqual(farm, ["listDevices", "create", waiting === "stubbed" ? "waitRunning" : `get:${ARN1}`], what);
-    assert.ok(!h.calls.some((c) => c.startsWith("appium.connect")), `${what}: ${h.calls.join(", ")}`);
+    const acquired = ["listDevices", "create", waiting === "stubbed" ? "waitRunning" : `get:${ARN1}`];
+    assert.deepEqual(farm, acquired, what);
+    assert.deepEqual(h.calls, [], `${what}：不建连（会话块与终结块是真实实现，不记进调用序列）`);
     const out = await within(h.surface.release("normal"), 2000, `${what} 的正常释放`);
-    // 真实会话块已在等待时记下确认：释放阶段零次 Get、零次 Stop
-    assert.deepEqual(farm.slice(3), waiting === "stubbed" ? [`get:${ARN1}`] : [], what);
-    assert.equal(out.releaseFailed, false, what);
-    const closed = h.emitted.filter((e) => e.type === "session_closed");
-    assert.deepEqual(closed.map((e) => [e.sessionId, e.release]), [[ARN1, "confirmed"]], what);
+    // 真实会话块已在等待时记下确认：释放阶段零次 Get、零次 Stop；只换掉等待的结论时释放阶段 Get 一次即确认
+    assert.deepEqual(farm, [...acquired, ...(waiting === "stubbed" ? [`get:${ARN1}`] : [])], what);
+    assert.deepEqual(out, { releaseFailed: false, reportRefs: [{ kind: "device_session", ref: "s3://bucket/device-session.json" }] }, what);
+    assert.deepEqual(h.emitted, [REAL_OPENED, REAL_CLOSED], what);
   }
 });
 
@@ -815,8 +968,8 @@ test("获取期的启动失败而会话仍在运行或查不到状态：保留 e
   for (const status of ["RUNNING", null] as const) {
     const h = harness({ target: { device: "ios", uiKind: "app" }, launchError: new Error("activate failed"), status });
     assert.deepEqual(await h.surface.acquire(),
-      { ready: false, termination: { errorType: "engine_error", message: acquireErrorMessage("activate failed") } }, String(status));
-    assert.ok(h.calls.includes(`sessions.status:${ARN1}`), String(status));
+      { ready: false, termination: { errorType: "engine_error", message: "准备设备时出错：activate failed" } }, String(status));
+    assert.deepEqual(h.calls, [...APP_UNTIL_LAUNCH_CALLS, `sessions.status:${ARN1}`], String(status));
     await h.surface.release("normal");
   }
 });
@@ -835,11 +988,10 @@ test("获取期的启动命令在途时进入终结或预算到期：命令返�
   finish();
   const r = await acquiring;
   await releasing;
-  assert.equal(r.ready, false);
   // 启动原语因中止信号抛出：进入终结的结论记为被停止信号中断，不记 acquire_timeout（真机演练里曾把 SIGTERM 记成没拿到可用设备）
-  assert.deepEqual(r.ready ? null : r.termination, { errorType: "engine_error", message: ACQUIRE_INTERRUPTED_MESSAGE });
-  assert.ok(!interrupted.calls.some((c) => c.startsWith("sessions.status")), interrupted.calls.join(", "));
-  assert.ok(!interrupted.calls.some((c) => c.startsWith("probe.run")), interrupted.calls.join(", "));
+  assert.deepEqual(r, { ready: false, termination: INTERRUPTED });
+  // 启动之后不查会话状态、不探测，直接是中断模式的终结
+  assert.deepEqual(interrupted.calls, [...APP_UNTIL_LAUNCH_CALLS, "finalizer.finalize:interrupt"]);
 
   const ref: { h?: ReturnType<typeof harness> } = {};
   let budgetSignal: AbortSignal | null = null;
@@ -858,29 +1010,34 @@ test("获取期的启动命令在途时进入终结或预算到期：命令返�
   });
   ref.h = expired;
   assert.deepEqual(await expired.surface.acquire(),
-    { ready: false, termination: { errorType: "acquire_timeout", message: ACQUIRE_TIMEOUT_MESSAGE } });
-  assert.ok(expired.calls.includes("exec.activateApp:com.example.shop"), expired.calls.join(", "));
-  assert.ok(!expired.calls.some((c) => c.startsWith("sessions.status")), expired.calls.join(", "));
+    { ready: false, termination: { errorType: "acquire_timeout", message: ACQUIRE_TIMEOUT_TEXT } });
+  // 启动命令发出过，返回之后不查会话状态
+  assert.deepEqual(expired.calls, APP_UNTIL_LAUNCH_CALLS);
   await expired.surface.release("normal");
 });
 
 test("Appium 会话建成后探测抛出未归类异常：记 engine_error，正常收尾仍先 deleteSession", async () => {
   const h = harness({ probeRun: async () => { throw new Error("x"); } });
   const r = await h.surface.acquire();
-  assert.equal(r.ready, false);
-  assert.equal(!r.ready && r.termination.errorType, "engine_error");
-  assert.ok(!h.calls.some((c) => c.startsWith("guards.create")));
+  assert.deepEqual(r, { ready: false, termination: { errorType: "engine_error", message: "准备设备时出错：x" } });
+  // 探测失败之后先查会话状态（仍在运行），不建守卫
+  const acquired = [
+    "sessions.resolve", "sessions.create:arn:aws:devicefarm:us-west-2::device:PIXEL", `sessions.waitRunning:${ARN1}`,
+    "appium.connect:web:-", "probe.run:web", `sessions.status:${ARN1}`,
+  ];
+  assert.deepEqual(h.calls, acquired);
   await h.surface.release("normal");
-  assert.equal(typeof h.finalizations[0].hooks.deleteAppiumSession, "function");
-  assert.ok(h.calls.includes("appium.deleteSession"));
+  assert.deepEqual(finalizationsSeen(h), [{ mode: "normal", hooks: { deleteAppiumSession: "function" } }]);
+  assert.deepEqual(h.calls, [...acquired, "finalizer.finalize:normal", "appium.deleteSession"]);
 });
 
 test("没有对应驱动适配器的 automationName 记 engine_error 的执行前失败", async () => {
   const h = harness({ automationName: "Espresso" });
   const r = await h.surface.acquire();
-  assert.equal(r.ready, false);
-  assert.equal(!r.ready && r.termination.errorType, "engine_error");
-  assert.match(!r.ready ? r.termination.message : "", /Espresso/);
+  assert.deepEqual(r, {
+    ready: false,
+    termination: { errorType: "engine_error", message: '设备回报的自动化驱动 "Espresso" 不受支持，无法在这台设备上执行测试；请换一台设备后重试' },
+  });
 });
 
 test("预热：网页目标按探测结论选路线（提供走 url，不提供与探测出错走 deep_link）；应用目标不预热", async () => {
@@ -888,13 +1045,13 @@ test("预热：网页目标按探测结论选路线（提供走 url，不提供�
     const h = harness({ conclusion: { webContext } });
     await ready(h);
     assert.equal(await h.surface.warmup("https://tunnel.example/w"), null);
-    assert.ok(h.calls.includes(`warmup.run:${route}`), `${webContext} 应走 ${route}`);
+    assert.deepEqual(h.calls, [...WEB_ACQUIRE_CALLS, `warmup.run:${route}`], `${webContext} 应走 ${route}`);
     await h.surface.release("normal");
   }
   const app = harness({ target: { device: "ios", uiKind: "app" } });
   await ready(app);
   assert.equal(await app.surface.warmup("https://tunnel.example/w"), null);
-  assert.ok(!app.calls.some((c) => c.startsWith("warmup.run")));
+  assert.deepEqual(app.calls, APP_ACQUIRE_CALLS, "应用目标不预热");
 });
 
 test("预热返回之后统一核获取预算：预热成功但预算已用尽归 acquire_timeout，判据型的 precheck_failed 保持原归因", async () => {
@@ -903,10 +1060,15 @@ test("预热返回之后统一核获取预算：预热成功但预算已用尽�
   ref.h = h;
   await ready(h);
   assert.deepEqual(await h.surface.warmup("https://tunnel.example/w"),
-    { errorType: "acquire_timeout", message: ACQUIRE_TIMEOUT_MESSAGE });
+    { errorType: "acquire_timeout", message: ACQUIRE_TIMEOUT_TEXT });
   await h.surface.release("normal");
-  const doc = JSON.parse(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)));
-  assert.deepEqual(doc.acquire_failure, { error_type: "acquire_timeout", message: ACQUIRE_TIMEOUT_MESSAGE });
+  // 预热完成与释放的时刻是推进 601 秒之后的时钟
+  const later = "1970-01-01T00:26:41.000Z";
+  assert.equal(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)), sessionFileText({
+    ...READY_WEB_DOC,
+    timings: { ...READY_WEB_DOC.timings, warmup_done_at: later, released_at: later },
+    acquire_failure: { error_type: "acquire_timeout", message: ACQUIRE_TIMEOUT_TEXT },
+  }));
 
   const denied = { errorType: "precheck_failed" as const, message: "预热被拒绝" };
   const ref2: { h?: ReturnType<typeof harness> } = {};
@@ -923,8 +1085,8 @@ test("预热返回之后统一核获取预算：预热成功但预算已用尽�
 
 test("预热抛出未归类的异常：会话已不在运行归 session_lost（准备阶段的消息），仍在运行归 engine_error", async () => {
   for (const [status, expected] of [
-    ["STOPPING", { errorType: "session_lost", message: SESSION_LOST_BEFORE_START_MESSAGE }],
-    ["RUNNING", { errorType: "engine_error", message: warmupErrorMessage("socket hang up") }],
+    ["STOPPING", { errorType: "session_lost", message: SESSION_LOST_BEFORE_START_TEXT }],
+    ["RUNNING", { errorType: "engine_error", message: "会话预热时出错：socket hang up" }],
   ] as const) {
     const h = harness({ warmupRun: async () => { throw new Error("socket hang up"); } });
     await ready(h);
@@ -964,17 +1126,31 @@ test("部件工厂收到的环境带构造项里的 env：缺省装配从这里�
 
 // ---- 确定性句柄 ----
 
+/** 句柄上下文的整份形态，用来与字面量整份相比：driver 记成它是哪一个执行实例（"守卫代理" 或 "执行实例"），函数记成 "function"
+ *  （函数本身写不成字面量，与 finalizationsSeen 同一种投影），其余逐层按值投影。函数的行为由用例另行调用核对。 */
+function ctxSeen(h: ReturnType<typeof harness>, ctx: WebdriverCtx): unknown {
+  const project = (v: unknown): unknown => {
+    if (v === h.guardDriver) return "守卫代理";
+    if (v === h.execDriver) return "执行实例";
+    if (typeof v === "function") return "function";
+    if (v !== null && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, project(x)]));
+    return v;
+  };
+  return project(ctx);
+}
+
 test("句柄上下文恰为七个字段：driver 是守卫代理；应用目标带 appId 与 app.restart，网页目标两者为 null", async () => {
   const web = harness();
   await ready(web);
   let seen: WebdriverCtx | null = null;
   await web.surface.bindHandler(webdriverSelected((ctx) => { seen = ctx; }))({});
-  assert.deepEqual(Object.keys(seen!).sort(), ["app", "appId", "device", "driver", "log", "uiKind", "withWebContext"]);
-  assert.strictEqual(seen!.driver, web.guardDriver);
-  assert.deepEqual(seen!.device, { platform: "android", osVersion: "14", scale: 1 });
-  assert.equal(seen!.uiKind, "web");
-  assert.equal(seen!.appId, null);
-  assert.equal(seen!.app, null);
+  assert.deepStrictEqual(ctxSeen(web, seen!), {
+    driver: "守卫代理", device: { platform: "android", osVersion: "14", scale: 1 }, uiKind: "web", appId: null, app: null,
+    log: "function", withWebContext: "function",
+  });
+  // ctx.log 写的一行原样进 worker 的诊断日志，排在就绪那一行之后
+  seen!.log("句柄写的诊断");
+  assert.deepEqual(web.logs, [READY_WEB_LOG, "句柄写的诊断"]);
   await web.surface.release("normal");
 
   const app = harness({ target: { device: "ios", uiKind: "app" }, conclusion: { scale: 3, scaleSource: "device_screen_info" } });
@@ -982,22 +1158,32 @@ test("句柄上下文恰为七个字段：driver 是守卫代理；应用目标�
   await ready(app);
   let appCtx: WebdriverCtx | null = null;
   await app.surface.bindHandler(webdriverSelected((ctx) => { appCtx = ctx; }))({});
-  assert.equal(appCtx!.appId, "com.example.shop");
-  assert.deepEqual(appCtx!.device, { platform: "ios", osVersion: "", scale: 3 });
-  assert.equal(typeof appCtx!.app?.restart, "function");
-  await assert.rejects(appCtx!.withWebContext(() => 1), (e) => readClassification(e)?.errorType === "capability_unavailable");
+  assert.deepStrictEqual(ctxSeen(app, appCtx!), {
+    driver: "守卫代理", device: { platform: "ios", osVersion: "", scale: 3 }, uiKind: "app", appId: "com.example.shop",
+    app: { restart: "function" }, log: "function", withWebContext: "function",
+  });
+  appCtx!.log("句柄写的诊断");
+  assert.deepEqual(app.logs, [
+    "worker: 设备已就绪：ios Pixel 8 14.0；自动化驱动 UiAutomator2；网页上下文 不适用（应用目标）；坐标比例 3（取自设备屏幕信息）；Appium 2.11.5",
+    "句柄写的诊断",
+  ]);
+  await assert.rejects(appCtx!.withWebContext(() => 1), (e) => {
+    assert.deepEqual(thrown(e),
+      classified("capability_unavailable", "应用目标在原生界面上执行，没有网页上下文；请改用原生界面上的操作，或改写为 AI 步"));
+    return true;
+  });
 });
 
 test("requires web_context：不提供记 capability_unavailable、探测出错记 engine_error，都同步抛出、不调 handler", async () => {
   for (const [webContext, errorType, message] of [
-    ["unavailable", "capability_unavailable", WEB_CONTEXT_UNAVAILABLE_MESSAGE],
-    ["probe_error", "engine_error", WEB_CONTEXT_PROBE_ERROR_MESSAGE],
+    ["unavailable", "capability_unavailable", "这台设备不提供网页上下文，这一步需要网页上下文才能执行；请改写为 AI 断言，或换一台设备"],
+    ["probe_error", "engine_error", "未能确认设备是否提供网页上下文"],
   ] as const) {
     const h = harness({ conclusion: { webContext } });
     await ready(h);
     let called = false;
     assert.throws(() => h.surface.bindHandler(webdriverSelected(() => { called = true; }, ["web_context"])),
-      (e) => { assert.deepEqual(readClassification(e), { errorType, message }); return true; });
+      (e) => { assert.deepEqual(thrown(e), classified(errorType, message)); return true; });
     assert.equal(called, false);
     await h.surface.release("normal");
   }
@@ -1006,14 +1192,17 @@ test("requires web_context：不提供记 capability_unavailable、探测出错�
   let ran = false;
   await ok.surface.bindHandler(webdriverSelected(async (ctx) => { await ctx.withWebContext(() => { ran = true; }); }, ["web_context"]))({});
   assert.equal(ran, true);
-  assert.ok(ok.calls.includes("appium.withWebContext:true"));
+  // 经守卫代理切入网页上下文一次
+  assert.deepEqual(ok.calls, [...WEB_ACQUIRE_CALLS, "appium.withWebContext:true"]);
 });
 
 test("playwright 句柄落到设备上同步抛出 engine_error", async () => {
   const h = harness();
   await ready(h);
-  assert.throws(() => h.surface.bindHandler({ kind: "playwright", fn: () => {} }),
-    (e) => readClassification(e)?.errorType === "engine_error");
+  assert.throws(() => h.surface.bindHandler({ kind: "playwright", fn: () => {} }), (e) => {
+    assert.deepEqual(thrown(e), classified("engine_error", "这一步的确定性实现只能在桌面浏览器上执行，不能在设备上执行"));
+    return true;
+  });
 });
 
 // ---- 导航 ----
@@ -1031,7 +1220,9 @@ test("内建导航经模块私有通道取到接缝的导航原语：应用目�
     assert.equal(hit.builtin, "navigation");
     const selected = selectHandler(hit, target)!;
     await h.surface.execute(() => h.surface.bindHandler(selected)(hit.groups));
-    assert.ok(h.calls.includes(expected), `${JSON.stringify(target)}: ${h.calls.join(", ")}`);
+    // 获取之后：执行窗口里恰一次导航原语
+    const acquired = target.uiKind === "app" ? APP_ACQUIRE_CALLS : WEB_ACQUIRE_CALLS;
+    assert.deepEqual(h.calls, [...acquired, "guard.openWindow", expected, "guard.closeWindow"], JSON.stringify(target));
     await h.surface.release("normal");
   }
 });
@@ -1039,13 +1230,23 @@ test("内建导航经模块私有通道取到接缝的导航原语：应用目�
 test("导航失败没有归类时挂 engine_error；已带归类的原样传出", async () => {
   const h = harness({ target: { device: "android", uiKind: "app" } });
   await ready(h);
-  h.adapter.deepLinkError = new Error("boom");
-  await assert.rejects(h.surface.navigate("myshop://x"), (e) => readClassification(e)?.errorType === "engine_error");
+  const unmarked = new Error("boom");
+  h.adapter.deepLinkError = unmarked;
+  // 归类挂在适配器抛出的那个异常上
+  await assert.rejects(h.surface.navigate("myshop://x"), (e) => {
+    assert.strictEqual(e, unmarked);
+    assert.deepEqual(thrown(e), { name: "Error", message: "boom", classification: { errorType: "engine_error", message: "未能打开地址：boom" } });
+    return true;
+  });
   const { attachClassification } = await import("../worker/surface.mjs");
-  h.adapter.deepLinkError = attachClassification(new Error("unable to resolve Intent"),
+  const marked = attachClassification(new Error("unable to resolve Intent"),
     { errorType: "capability_unavailable", message: "应用没有处理这个地址" });
-  await assert.rejects(h.surface.navigate("myshop://x"),
-    (e) => readClassification(e)?.errorType === "capability_unavailable");
+  h.adapter.deepLinkError = marked;
+  await assert.rejects(h.surface.navigate("myshop://x"), (e) => {
+    assert.equal(e, marked);
+    assert.deepEqual(readClassification(e), { errorType: "capability_unavailable", message: "应用没有处理这个地址" });
+    return true;
+  });
 });
 
 // ---- 四项边界义务 ----
@@ -1058,11 +1259,15 @@ test("step 前核对：在原生上下文只读一次；不在则切回；切回
   assert.deepEqual(h.calls, ["appium.currentContext"]);
   h.appiumSession.context = "CHROMIUM";
   assert.equal(await h.surface.preStep(), null);
-  assert.ok(h.calls.includes("appium.switchToNative"));
+  assert.deepEqual(h.calls, ["appium.currentContext", "appium.currentContext", "appium.switchToNative"]);
   h.appiumSession.context = "CHROMIUM";
   h.appiumSession.switchFails = true;
-  assert.deepEqual(await h.surface.preStep(), { errorType: "engine_error", message: PRE_STEP_FAILED_MESSAGE });
-  assert.ok(h.calls.includes(`sessions.status:${ARN1}`));
+  assert.deepEqual(await h.surface.preStep(), { errorType: "engine_error", message: "这一步开始前未能切回原生界面，没有执行这一步" });
+  // 切回失败之后查一次会话状态（仍在运行）
+  assert.deepEqual(h.calls, [
+    "appium.currentContext", "appium.currentContext", "appium.switchToNative", "appium.currentContext", "appium.switchToNative",
+    `sessions.status:${ARN1}`,
+  ]);
 });
 
 test("命令失败先查会话状态：不是 RUNNING 即会话丢失并锁存，之后的义务与快照不再向设备发命令", async () => {
@@ -1071,16 +1276,18 @@ test("命令失败先查会话状态：不是 RUNNING 即会话丢失并锁存�
   h.appiumSession.context = "CHROMIUM";
   h.appiumSession.switchFails = true;
   h.setStatus("STOPPING");
-  assert.deepEqual(await h.surface.preStep(), { errorType: "session_lost", message: SESSION_LOST_MESSAGE });
+  assert.deepEqual(await h.surface.preStep(), { errorType: "session_lost", message: SESSION_LOST_TEXT });
   h.calls.length = 0;
   assert.equal(await h.surface.restore({ status: "error", message: SESSION_LOST_MESSAGE }), null);
-  const snap = await h.surface.snapshot({ kind: "ai", status: "error" }, null);
-  assert.equal(snap.failure, null);
-  assert.deepEqual(snap.snapshot, {
-    url: null, url_missing: "error", step_kind: "ai",
-    controls: null, controls_missing: "error", page_source_path: null, page_source_truncated: false,
+  // 快照返回值整份比对：会话丢失已锁存，不再采集，也不另报失败
+  assert.deepStrictEqual(await h.surface.snapshot({ kind: "ai", status: "error" }, null), {
+    snapshot: {
+      url: null, url_missing: "error", step_kind: "ai",
+      controls: null, controls_missing: "error", page_source_path: null, page_source_truncated: false,
+    },
+    failure: null,
   });
-  assert.deepEqual(await h.surface.preScenarioCheck(), { errorType: "session_lost", message: SESSION_LOST_MESSAGE });
+  assert.deepEqual(await h.surface.preScenarioCheck(), { errorType: "session_lost", message: SESSION_LOST_TEXT });
   assert.deepEqual(h.calls, []);
 });
 
@@ -1105,30 +1312,35 @@ test("执行窗口：进入时发令牌、结束时撤销；守卫判过结果�
   assert.equal(await h.surface.execute(async (signal) => { assert.ok(signal instanceof AbortSignal); return 7; }), 7);
   assert.deepEqual([h.guard.opened, h.guard.closed], [1, 1]);
   assert.equal(await h.surface.preScenarioCheck(), null);
-  assert.ok(!h.calls.includes("appium.probeScreenshot"));
+  const window = ["guard.openWindow", "guard.closeWindow"];
+  assert.deepEqual(h.calls, [...WEB_ACQUIRE_CALLS, ...window], "没有结果未知的记录时不做存活探测");
 
   const unknown = { errorType: "engine_error" as const, message: "设备在等待时间内没有回应，这一步可能已执行也可能未执行" };
   h.setGuardOutcome({ failure: unknown, resultUnknown: true });
   await assert.rejects(h.surface.execute(async () => "handler 吞掉了守卫的异常"), (e) => {
-    assert.deepEqual(readClassification(e), unknown);
+    assert.deepEqual(thrown(e), classified("engine_error", RESULT_UNKNOWN_TEXT));
     return true;
   });
   assert.equal(await h.surface.preScenarioCheck(), null);
-  assert.equal(h.calls.filter((c) => c === "appium.probeScreenshot").length, 1);
+  const probed = [...WEB_ACQUIRE_CALLS, ...window, ...window, "appium.probeScreenshot"];
+  assert.deepEqual(h.calls, probed, "存活探测恰一次");
   assert.equal(await h.surface.preScenarioCheck(), null);  // 记录在核对后清掉
-  assert.equal(h.calls.filter((c) => c === "appium.probeScreenshot").length, 1);
+  assert.deepEqual(h.calls, probed);
 });
 
 test("存活探测失败按会话状态分流：仍在运行记 engine_error，否则记 session_lost", async () => {
   const unknown = { errorType: "engine_error" as const, message: "设备在等待时间内没有回应，这一步可能已执行也可能未执行" };
   for (const [status, expected] of [
-    ["RUNNING", { errorType: "engine_error", message: LIVENESS_FAILED_MESSAGE }],
-    ["COMPLETED", { errorType: "session_lost", message: SESSION_LOST_MESSAGE }],
+    ["RUNNING", { errorType: "engine_error", message: "上一个 scenario 里有设备命令没有回应，之后设备也没有响应截图请求，本 scope 余下的 scenario 未执行；请稍后重试" }],
+    ["COMPLETED", { errorType: "session_lost", message: SESSION_LOST_TEXT }],
   ] as const) {
     const h = harness();
     await ready(h);
     h.setGuardOutcome({ failure: unknown, resultUnknown: true });
-    await assert.rejects(h.surface.execute(async () => {}));
+    await assert.rejects(h.surface.execute(async () => {}), (e) => {
+      assert.deepEqual(thrown(e), classified("engine_error", RESULT_UNKNOWN_TEXT), status);
+      return true;
+    });
     h.appiumSession.screenshotFails = true;
     h.setStatus(status);
     assert.deepEqual(await h.surface.preScenarioCheck(), expected);
@@ -1140,10 +1352,16 @@ test("守卫判会话丢失时锁存：后续执行直接拒绝、不再发令�
   const h = harness();
   await ready(h);
   h.setGuardOutcome({ failure: { errorType: "session_lost", message: "x" }, resultUnknown: false });
-  await assert.rejects(h.surface.execute(async () => {}),
-    (e) => readClassification(e)?.message === SESSION_LOST_MESSAGE);
+  // 守卫记下的消息换成会话中途丢失的那一句
+  await assert.rejects(h.surface.execute(async () => {}), (e) => {
+    assert.deepEqual(thrown(e), classified("session_lost", SESSION_LOST_TEXT));
+    return true;
+  });
   const opened = h.guard.opened;
-  await assert.rejects(h.surface.execute(async () => {}), (e) => readClassification(e)?.errorType === "session_lost");
+  await assert.rejects(h.surface.execute(async () => {}), (e) => {
+    assert.deepEqual(thrown(e), classified("session_lost", SESSION_LOST_TEXT));
+    return true;
+  });
   assert.equal(h.guard.opened, opened);
 });
 
@@ -1160,14 +1378,23 @@ test("执行出口：handler 与 AI 自己抛出的未标记异常挂 engine_err
       return true;
     },
   );
-  // AI 路径：act 自己抛出（Midscene 的规划或模型调用失败），没有经过守卫
+  // AI 路径：act 自己抛出（Midscene 的规划或模型调用失败），没有经过守卫；归类同样挂在 act 抛出的那个异常上
+  const actError = connectionReset();
   await assert.rejects(
-    h.surface.execute(async (signal) => { assert.ok(signal instanceof AbortSignal); throw connectionReset(); }),
-    (e) => readClassification(e)?.errorType === "engine_error",
+    h.surface.execute(async (signal) => { assert.ok(signal instanceof AbortSignal); throw actError; }),
+    (e) => {
+      assert.strictEqual(e, actError);
+      assert.deepEqual(thrown(e),
+        { name: "Error", message: "read ECONNRESET", classification: { errorType: "engine_error", message: "Error: read ECONNRESET" } });
+      return true;
+    },
   );
-  // 不是 Error 的抛出物也带上标记
-  await assert.rejects(h.surface.execute(async () => { throw "socket hang up"; }),
-    (e) => readClassification(e)?.errorType === "engine_error");
+  // 不是 Error 的抛出物也带上标记：包成以它为消息、以它为原因的 Error
+  await assert.rejects(h.surface.execute(async () => { throw "socket hang up"; }), (e) => {
+    assert.deepEqual(thrown(e), classified("engine_error", "socket hang up"));
+    assert.equal((e as Error).cause, "socket hang up");
+    return true;
+  });
 });
 
 test("执行出口：断言异常保持不带标记（由 run-scope 判 failed），已带归类的保持原归类", async () => {
@@ -1180,13 +1407,21 @@ test("执行出口：断言异常保持不带标记（由 run-scope 判 failed�
     );
   }
   const marked = attachClassification(new Error("x"), { errorType: "capability_unavailable", message: "设备不支持打开地址" });
-  await assert.rejects(h.surface.execute(async () => { throw marked; }),
-    (e) => { assert.deepEqual(readClassification(e), { errorType: "capability_unavailable", message: "设备不支持打开地址" }); return true; });
+  await assert.rejects(h.surface.execute(async () => { throw marked; }), (e) => {
+    assert.strictEqual(e, marked);
+    assert.deepEqual(readClassification(e), { errorType: "capability_unavailable", message: "设备不支持打开地址" });
+    return true;
+  });
   // 守卫在窗口内判过结果未知：即便 handler 抛的是断言，也按守卫的归类
   const unknown = { errorType: "engine_error" as const, message: "设备在等待时间内没有回应，这一步可能已执行也可能未执行" };
   h.setGuardOutcome({ failure: unknown, resultUnknown: true });
-  await assert.rejects(h.surface.execute(async () => { throw new DeterministicAssertion("不成立"); }),
-    (e) => { assert.deepEqual(readClassification(e), unknown); return true; });
+  // 归类挂在 handler 抛出的那个异常上
+  const notHeld = new DeterministicAssertion("不成立");
+  await assert.rejects(h.surface.execute(async () => { throw notHeld; }), (e) => {
+    assert.strictEqual(e, notHeld);
+    assert.deepEqual(thrown(e), { name: "Error", message: "不成立", classification: { errorType: "engine_error", message: RESULT_UNKNOWN_TEXT } });
+    return true;
+  });
 });
 
 test("会话年龄到 max_session_s：scenario 前核对与 step 前核对都归 session_lost，执行窗口不再打开", async () => {
@@ -1194,9 +1429,12 @@ test("会话年龄到 max_session_s：scenario 前核对与 step 前核对都归
   await ready(h);
   h.clock.t += MAX_SESSION_S * 1000;
   h.calls.length = 0;
-  assert.deepEqual(await h.surface.preScenarioCheck(), { errorType: "session_lost", message: SESSION_LOST_MESSAGE });
-  assert.deepEqual(await h.surface.preStep(), { errorType: "session_lost", message: SESSION_LOST_MESSAGE });
-  await assert.rejects(h.surface.execute(async () => {}), (e) => readClassification(e)?.errorType === "session_lost");
+  assert.deepEqual(await h.surface.preScenarioCheck(), { errorType: "session_lost", message: SESSION_LOST_TEXT });
+  assert.deepEqual(await h.surface.preStep(), { errorType: "session_lost", message: SESSION_LOST_TEXT });
+  await assert.rejects(h.surface.execute(async () => {}), (e) => {
+    assert.deepEqual(thrown(e), classified("session_lost", SESSION_LOST_TEXT));
+    return true;
+  });
   assert.equal(h.guard.opened, 0);
   assert.deepEqual(h.calls, []);
 });
@@ -1205,13 +1443,19 @@ test("会话年龄在执行中途到点：中止当前 act、撤销令牌，这�
   const h = harness();
   await ready(h);
   h.clock.t = 1_000_000 + MAX_SESSION_S * 1000 - 30;
+  const aborted = new Error("aborted");
   await assert.rejects(
-    h.surface.execute((signal) => new Promise((_, rej) => signal!.addEventListener("abort", () => rej(new Error("aborted"))))),
-    (e) => { assert.deepEqual(readClassification(e), { errorType: "session_lost", message: SESSION_LOST_MESSAGE }); return true; },
+    h.surface.execute((signal) => new Promise((_, rej) => signal!.addEventListener("abort", () => rej(aborted)))),
+    // 归类挂在 act 因中止而抛出的那个异常上
+    (e) => {
+      assert.strictEqual(e, aborted);
+      assert.deepEqual(thrown(e), { name: "Error", message: "aborted", classification: { errorType: "session_lost", message: SESSION_LOST_TEXT } });
+      return true;
+    },
   );
   assert.equal(h.guard.closed, 1);
   assert.equal(h.guard.act?.signal.aborted, true);
-  assert.deepEqual(await h.surface.preStep(), { errorType: "session_lost", message: SESSION_LOST_MESSAGE });
+  assert.deepEqual(await h.surface.preStep(), { errorType: "session_lost", message: SESSION_LOST_TEXT });
 });
 
 // ---- 界面快照 ----
@@ -1222,7 +1466,7 @@ test("读地址的条件：AI step 一律读，确定性与导航 step 只在暂
   await h.surface.preStep();
   assert.equal(await h.surface.readAddress({ kind: "deterministic", status: "passed" }), null);
   assert.equal(await h.surface.readAddress({ kind: "navigation", status: "passed" }), null);
-  assert.ok(!h.calls.includes("appium.readWebAddress"));
+  assert.deepEqual(h.calls, [...WEB_ACQUIRE_CALLS, "appium.currentContext"], "passed 的确定性与导航 step 不读地址");
   assert.deepEqual(await h.surface.readAddress({ kind: "ai", status: "passed" }), { url: "https://shop.example/cart", url_missing: null });
   h.appiumSession.address = { missing: "error" };
   assert.deepEqual(await h.surface.readAddress({ kind: "deterministic", status: "failed" }), { url: null, url_missing: "error" });
@@ -1238,7 +1482,8 @@ test("不发命令即可确定的地址：应用目标 not_applicable，不提�
     await ready(h);
     await h.surface.preStep();
     assert.deepEqual(await h.surface.readAddress({ kind: "ai", status: "passed" }), { url: null, url_missing: missing });
-    assert.ok(!h.calls.includes("appium.readWebAddress"));
+    // 不读地址：获取与 step 前核对之后没有别的调用
+    assert.deepEqual(h.calls, [...(target.uiKind === "app" ? APP_ACQUIRE_CALLS : WEB_ACQUIRE_CALLS), "appium.currentContext"], missing);
     await h.surface.release("normal");
   }
 });
@@ -1252,18 +1497,19 @@ test("快照：passed 只有地址与 step_kind；failed / error 采控件摘要
 
   h.appiumSession.pageSourceText = `<node text="${ENDPOINT}" href="https://s3.example/a?X-Amz-Signature=deadbeef"/>`;
   const failed = await h.surface.snapshot({ kind: "deterministic", status: "failed" }, null);
-  assert.equal(failed.failure, null);
-  const s = failed.snapshot;
-  assert.equal(s.step_kind, "deterministic");
-  assert.equal(s.url, null);
-  assert.equal(s.url_missing, "error");  // 第 4 步没读、而本 step 要产 evidence：不补读
-  assert.deepEqual(s.controls, { items: [{ type: "node", id: null, text: "ok", a11y_id: null }], total: 1, truncated: false });
-  assert.equal(s.controls_missing, null);
-  assert.equal(s.page_source_truncated, false);
+  // 地址记 error：第 4 步没读、而本 step 要产 evidence，不补读；原始控件树写在本 scope 目录的 page-source 下，第一个 step 编号 0001
+  const pageSource = path.join(h.deviceDir!, "page-source", "step-0001.xml");
+  assert.deepStrictEqual(failed, {
+    snapshot: {
+      url: null, url_missing: "error", step_kind: "deterministic",
+      controls: { items: [{ type: "node", id: null, text: "ok", a11y_id: null }], total: 1, truncated: false }, controls_missing: null,
+      page_source_path: pageSource, page_source_truncated: false,
+    },
+    failure: null,
+  });
   // 写出的原始控件树整份比对：端点里的令牌段与签名参数的值换成 ***，其余逐字保留
-  assert.strictEqual(readText(s.page_source_path!),
+  assert.strictEqual(readText(pageSource),
     '<node text="https://devicefarm-interactive-global.us-west-2.api.aws/remote-endpoint/***" href="https://s3.example/a?X-Amz-Signature=***"/>');
-  assert.ok(s.page_source_path!.startsWith(path.join(h.deviceDir!, "page-source") + path.sep), s.page_source_path!);
 });
 
 test("原始控件树超过 1 MiB 时按字节截断、不切断多字节字符，并标记截断", async () => {
@@ -1272,12 +1518,20 @@ test("原始控件树超过 1 MiB 时按字节截断、不切断多字节字符�
   await h.surface.preStep();
   // 截断上限是 1 MiB（1048576 个字节）：开头的 <a> 占 3 个字节，余下的 1048573 个字节放得下 349524 个三字节字符，输入比它多 11 个
   h.appiumSession.pageSourceText = "<a>" + "控".repeat(349_535) + "</a>";
-  const { snapshot } = await h.surface.snapshot({ kind: "ai", status: "error" }, { url: null, url_missing: "timeout" });
-  assert.equal(snapshot.page_source_truncated, true);
+  const r = await h.surface.snapshot({ kind: "ai", status: "error" }, { url: null, url_missing: "timeout" });
+  const pageSource = path.join(h.deviceDir!, "page-source", "step-0001.xml");
+  // 返回值整份比对：截断只标在快照上，不算一次采集失败
+  assert.deepStrictEqual(r, {
+    snapshot: {
+      url: null, url_missing: "timeout", step_kind: "ai",
+      controls: { items: [{ type: "node", id: null, text: "ok", a11y_id: null }], total: 1, truncated: false }, controls_missing: null,
+      page_source_path: pageSource, page_source_truncated: true,
+    },
+    failure: null,
+  });
   // 写出的文件整份比对：开头的 <a> 加放得进 1 MiB 的整字符（每个三字节），切在字符边界上、不带半个字符（写出半个字符时 readText 的
   // 严格解码抛出）
-  assert.strictEqual(readText(snapshot.page_source_path!), "<a>" + "控".repeat(349_524));
-  assert.equal(snapshot.url_missing, "timeout");
+  assert.strictEqual(readText(pageSource), "<a>" + "控".repeat(349_524));
 });
 
 test("控件摘要超过 200 条时截断到 200 条，total 记原有条数并标记截断", async () => {
@@ -1285,10 +1539,18 @@ test("控件摘要超过 200 条时截断到 200 条，total 记原有条数并�
   await ready(h);
   await h.surface.preStep();
   h.adapter.controlsItems = 250;
-  const { snapshot } = await h.surface.snapshot({ kind: "ai", status: "failed" }, { url: "https://a/", url_missing: null });
-  assert.equal(snapshot.controls!.items.length, 200);
-  assert.equal(snapshot.controls!.total, 250);
-  assert.equal(snapshot.controls!.truncated, true);
+  const r = await h.surface.snapshot({ kind: "ai", status: "failed" }, { url: "https://a/", url_missing: null });
+  // 假适配器给出 n0 到 n249：留下前 200 条；返回值整份比对，截断不算一次采集失败
+  assert.deepStrictEqual(r, {
+    snapshot: {
+      url: "https://a/", url_missing: null, step_kind: "ai",
+      controls: {
+        items: Array.from({ length: 200 }, (_, i) => ({ type: "node", id: `n${i}`, text: null, a11y_id: null })), total: 250, truncated: true,
+      },
+      controls_missing: null, page_source_path: path.join(h.deviceDir!, "page-source", "step-0001.xml"), page_source_truncated: false,
+    },
+    failure: null,
+  });
 });
 
 test("快照采集失败只标原因、不改判定；采集中发现会话丢失时改判 session_lost", async () => {
@@ -1296,14 +1558,14 @@ test("快照采集失败只标原因、不改判定；采集中发现会话丢�
   await ready(h);
   await h.surface.preStep();
   h.appiumSession.pageSourceFails = true;
+  const notCollected = {
+    url: "https://a/", url_missing: null, step_kind: "ai", controls: null, controls_missing: "error", page_source_path: null, page_source_truncated: false,
+  };
   const r1 = await h.surface.snapshot({ kind: "ai", status: "failed" }, { url: "https://a/", url_missing: null });
-  assert.equal(r1.failure, null);
-  assert.equal(r1.snapshot.controls, null);
-  assert.equal(r1.snapshot.controls_missing, "error");
-  assert.equal(r1.snapshot.page_source_path, null);
+  assert.deepStrictEqual(r1, { snapshot: notCollected, failure: null });
   h.setStatus("STOPPING");
   const r2 = await h.surface.snapshot({ kind: "ai", status: "failed" }, { url: "https://a/", url_missing: null });
-  assert.deepEqual(r2.failure, { errorType: "session_lost", message: SESSION_LOST_MESSAGE });
+  assert.deepStrictEqual(r2, { snapshot: notCollected, failure: { errorType: "session_lost", message: SESSION_LOST_TEXT } });
 });
 
 test("读地址与控件树各有独立的采集预算：读地址用尽它的 15 秒之后，控件树照常采集、不记 timeout（ADR 0051 决策 8）", async () => {
@@ -1315,14 +1577,16 @@ test("读地址与控件树各有独立的采集预算：读地址用尽它的 1
   const address = await h.surface.readAddress({ kind: "ai", status: "failed" });
   assert.deepEqual(address, { url: null, url_missing: "timeout" });
   h.calls.length = 0;
-  const { snapshot, failure } = await h.surface.snapshot({ kind: "ai", status: "failed" }, address);
-  assert.equal(failure, null);
+  const r = await h.surface.snapshot({ kind: "ai", status: "failed" }, address);
   assert.deepEqual(h.calls, ["appium.pageSource", "adapter.extractControls"]);
-  // 快照整份比对：读地址超时不影响控件摘要与原始控件树的采集
-  assert.deepStrictEqual(snapshot, {
-    step_kind: "ai", url: null, url_missing: "timeout",
-    controls: { items: [{ type: "node", id: null, text: "ok", a11y_id: null }], total: 1, truncated: false }, controls_missing: null,
-    page_source_path: path.join(h.deviceDir!, "page-source", "step-0001.xml"), page_source_truncated: false,
+  // 返回值整份比对：读地址超时不影响控件摘要与原始控件树的采集，也不算一次采集失败
+  assert.deepStrictEqual(r, {
+    snapshot: {
+      step_kind: "ai", url: null, url_missing: "timeout",
+      controls: { items: [{ type: "node", id: null, text: "ok", a11y_id: null }], total: 1, truncated: false }, controls_missing: null,
+      page_source_path: path.join(h.deviceDir!, "page-source", "step-0001.xml"), page_source_truncated: false,
+    },
+    failure: null,
   });
 });
 
@@ -1348,13 +1612,14 @@ test("控件树的预算是 30 秒：超过即记 timeout，30 秒内失败记 e
     h.appiumSession.pageSourceDelayMs = 0;
     const address = await h.surface.readAddress({ kind: "ai", status: "failed" });
     h.appiumSession.pageSourceDelayMs = delayMs;
-    const { snapshot, failure } = await h.surface.snapshot({ kind: "ai", status: "failed" }, address);
-    assert.equal(failure, null);
-    assert.equal(snapshot.controls, null);
-    assert.equal(snapshot.controls_missing, missing, `控件树耗时 ${delayMs} 毫秒`);
-    assert.equal(snapshot.page_source_path, null);
-    assert.equal(snapshot.url, "https://shop.example/cart");
-    assert.equal(snapshot.url_missing, null);
+    const r = await h.surface.snapshot({ kind: "ai", status: "failed" }, address);
+    assert.deepStrictEqual(r, {
+      snapshot: {
+        url: "https://shop.example/cart", url_missing: null, step_kind: "ai",
+        controls: null, controls_missing: missing, page_source_path: null, page_source_truncated: false,
+      },
+      failure: null,
+    }, `控件树耗时 ${delayMs} 毫秒`);
   }
 });
 
@@ -1367,45 +1632,59 @@ test("控件树的 30 秒从读控件树时起算，不从读地址时起算：�
   assert.deepEqual(address, { url: "https://shop.example/cart", url_missing: null });
   h.appiumSession.pageSourceFails = true;
   h.appiumSession.pageSourceDelayMs = 29_999;
-  const { snapshot, failure } = await h.surface.snapshot({ kind: "ai", status: "failed" }, address);
+  const r = await h.surface.snapshot({ kind: "ai", status: "failed" }, address);
   // 两段合计 43 999 毫秒：若控件树的预算从读地址时起算，这里会记成 timeout。
-  assert.equal(snapshot.controls_missing, "error");
-  assert.equal(failure, null);
-  assert.equal(snapshot.controls, null);
-  assert.equal(snapshot.url_missing, null);
+  assert.deepStrictEqual(r, {
+    snapshot: {
+      url: "https://shop.example/cart", url_missing: null, step_kind: "ai",
+      controls: null, controls_missing: "error", page_source_path: null, page_source_truncated: false,
+    },
+    failure: null,
+  });
 });
 
 test("没有产物落点时不写原始控件树，也不写 device-session.json", async () => {
   const h = harness({ artifactRoot: undefined });
   await ready(h);
   await h.surface.preStep();
-  const { snapshot } = await h.surface.snapshot({ kind: "ai", status: "failed" }, { url: "https://a/", url_missing: null });
-  // 快照整份比对：控件摘要照常采集，原始控件树没有写盘
-  assert.deepStrictEqual(snapshot, {
-    step_kind: "ai", url: "https://a/", url_missing: null,
-    controls: { items: [{ type: "node", id: null, text: "ok", a11y_id: null }], total: 1, truncated: false }, controls_missing: null,
-    page_source_path: null, page_source_truncated: false,
+  const r = await h.surface.snapshot({ kind: "ai", status: "failed" }, { url: "https://a/", url_missing: null });
+  // 返回值整份比对：控件摘要照常采集，原始控件树没有写盘，没有落点不算一次采集失败
+  assert.deepStrictEqual(r, {
+    snapshot: {
+      step_kind: "ai", url: "https://a/", url_missing: null,
+      controls: { items: [{ type: "node", id: null, text: "ok", a11y_id: null }], total: 1, truncated: false }, controls_missing: null,
+      page_source_path: null, page_source_truncated: false,
+    },
+    failure: null,
   });
-  assert.deepEqual((await h.surface.release("normal")).reportRefs, []);
+  // 释放的返回值整份比对：没有诊断文件可上传，释放本身照常成功
+  assert.deepEqual(await h.surface.release("normal"), { releaseFailed: false, reportRefs: [] });
 });
 
 test("同一产物根下不同 scope 的原始控件树与 device-session.json 各写各的目录", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "device-surface-shared-"));
-  const outputs: { pageSource: string; sessionFile: string }[] = [];
   for (const scopeId of ["features/shop.feature::Checkout", "features/shop.feature::Refund"]) {
     const h = harness({ artifactRoot: root, scopeId });
     await ready(h);
     await h.surface.preStep();
-    const { snapshot } = await h.surface.snapshot({ kind: "ai", status: "failed" }, { url: "https://a/", url_missing: null });
-    await h.surface.release("normal");
-    const dir = path.join(root, "device", scenarioKey(scopeId));
-    assert.ok(snapshot.page_source_path!.startsWith(dir + path.sep), snapshot.page_source_path!);
-    assert.deepEqual(h.reportRefCalls, [path.join(dir, DEVICE_SESSION_FILE)]);
-    outputs.push({ pageSource: snapshot.page_source_path!, sessionFile: h.reportRefCalls[0] });
+    const r = await h.surface.snapshot({ kind: "ai", status: "failed" }, { url: "https://a/", url_missing: null });
+    const out = await h.surface.release("normal");
+    // 两个 scope 各在自己的目录下：快照与释放的返回值整份比对（控件树的路径按 scope 的目录拼出），读回的内容整份比对
+    const dir = path.join(root, "device", SCOPE_DIRS[scopeId]);
+    const pageSource = path.join(dir, "page-source", "step-0001.xml");
+    assert.deepStrictEqual(r, {
+      snapshot: {
+        url: "https://a/", url_missing: null, step_kind: "ai",
+        controls: { items: [{ type: "node", id: null, text: "ok", a11y_id: null }], total: 1, truncated: false }, controls_missing: null,
+        page_source_path: pageSource, page_source_truncated: false,
+      },
+      failure: null,
+    }, scopeId);
+    assert.deepEqual(out, { releaseFailed: false, reportRefs: [{ kind: "device_session", ref: "s3://bucket/device-session.json" }] }, scopeId);
+    assert.deepEqual(h.reportRefCalls, [path.join(dir, "device-session.json")], scopeId);
+    assert.equal(readText(pageSource), '<hierarchy><node text="ok"/></hierarchy>', scopeId);
+    assert.equal(readText(path.join(dir, "device-session.json")), sessionFileText(READY_WEB_DOC), scopeId);
   }
-  assert.notEqual(outputs[0].pageSource, outputs[1].pageSource);
-  assert.notEqual(outputs[0].sessionFile, outputs[1].sessionFile);
-  for (const o of outputs) assert.ok(fs.existsSync(o.pageSource) && fs.existsSync(o.sessionFile));
 });
 
 // ---- 释放 ----
@@ -1415,11 +1694,10 @@ test("正常释放：交终结块处理（带 deleteSession 钩子），写 devi
   await ready(h);
   await h.surface.warmup("https://tunnel.example/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=T0K3N");
   const out = await h.surface.release("normal");
-  assert.equal(out.releaseFailed, false);
-  assert.deepEqual(out.reportRefs, [{ kind: DEVICE_SESSION_REPORT_KIND, ref: `s3://bucket/${DEVICE_SESSION_FILE}` }]);
-  assert.ok(h.calls.indexOf("guard.shutdown") < h.calls.indexOf("finalizer.finalize:normal"));
-  assert.ok(h.calls.includes("appium.deleteSession"));
-  assert.deepEqual(h.emitted.map((e) => e.type), ["session_opened", "session_closed"]);
+  assert.deepEqual(out, { releaseFailed: false, reportRefs: [{ kind: "device_session", ref: "s3://bucket/device-session.json" }] });
+  // 先关守卫、再交终结块；终结块调了 deleteSession 钩子
+  assert.deepEqual(h.calls, [...WEB_ACQUIRE_CALLS, "warmup.run:url", "guard.shutdown", "finalizer.finalize:normal", "appium.deleteSession"]);
+  assert.deepEqual(h.emitted, [OPENED_ARN1, CLOSED_ARN1]);
   // 写出的 device-session.json 整份比对（两个空格缩进、以换行结尾）：各时刻取自替换掉的时钟，设备端点与预热地址里的令牌都不在其中。
   // 文件名按 ADR 0051 写成字面量，不取模块的常量
   const at = new Date(1_000_000).toISOString();
@@ -1453,10 +1731,10 @@ test("中断释放：撤销令牌并中止当前 act，不给 deleteSession 钩�
   const out = await a;
   assert.equal(actSignal?.aborted, true);
   assert.equal(h.guard.shut, 1);
-  assert.equal(h.finalizations.length, 1);
-  assert.deepEqual(h.finalizations[0], { mode: "interrupt", hooks: { deleteAppiumSession: null } });
-  assert.deepEqual(out.reportRefs, []);
-  assert.ok(fs.existsSync(path.join(h.deviceDir!, DEVICE_SESSION_FILE)));
+  assert.deepEqual(h.finalizations, [{ mode: "interrupt", hooks: { deleteAppiumSession: null } }]);
+  assert.deepEqual(out, { releaseFailed: false, reportRefs: [] });
+  // 诊断文件照常写盘，只是不实时上传
+  assert.equal(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)), sessionFileText(READY_WEB_DOC));
   assert.deepEqual(h.reportRefCalls, []);
 });
 
@@ -1468,23 +1746,26 @@ test("正常释放进行中收到停止信号：同一次终结升级为中断�
   await ready(h);
   const normal = h.surface.release("normal");
   await settle();
-  assert.equal(h.finalizations.length, 1);  // 终结已在途、还没走到 deleteSession
+  // 终结已在途、还没走到 deleteSession
+  const entered = [{ mode: "normal", hooks: { deleteAppiumSession: "function" } }];
+  assert.deepEqual(finalizationsSeen(h), entered);
   const interrupt = h.surface.release("interrupt");
   assert.strictEqual(interrupt, normal);  // 同一个终结任务，不重新进入
   open();
   const out = await within(interrupt, 2000, "升级为中断后的释放");
   assert.deepEqual(out, { releaseFailed: false, reportRefs: [] });
-  assert.equal(h.finalizations.length, 1);
-  assert.ok(!h.calls.includes("appium.deleteSession"), h.calls.join(", "));
+  assert.deepEqual(finalizationsSeen(h), entered);
+  // 钩子在升级之后不再发 deleteSession
+  assert.deepEqual(h.calls, [...WEB_ACQUIRE_CALLS, "guard.shutdown", "finalizer.finalize:normal"]);
   assert.deepEqual(h.reportRefCalls, []);
-  assert.ok(fs.existsSync(path.join(h.deviceDir!, DEVICE_SESSION_FILE)));  // 诊断文件照常写盘
+  assert.equal(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)), sessionFileText(READY_WEB_DOC));  // 诊断文件照常写盘
 });
 
 test("中断释放与升级为中断的释放：device-session.json 交后台队列恰一次，由停止路径的排空带上，不实时上传", async () => {
   const direct = harness();
   await ready(direct);
   await direct.surface.release("interrupt");
-  assert.deepEqual(direct.enqueueCalls, [[path.join(direct.deviceDir!, DEVICE_SESSION_FILE)]]);
+  assert.deepEqual(direct.enqueueCalls, [[path.join(direct.deviceDir!, "device-session.json")]]);
   assert.deepEqual(direct.reportRefCalls, []);
 
   let open!: () => void;
@@ -1496,14 +1777,14 @@ test("中断释放与升级为中断的释放：device-session.json 交后台队
   void upgraded.surface.release("interrupt");
   open();
   await within(normal, 2000, "升级为中断后的释放");
-  assert.deepEqual(upgraded.enqueueCalls, [[path.join(upgraded.deviceDir!, DEVICE_SESSION_FILE)]]);
+  assert.deepEqual(upgraded.enqueueCalls, [[path.join(upgraded.deviceDir!, "device-session.json")]]);
   assert.deepEqual(upgraded.reportRefCalls, []);
 
   const plain = harness();
   await ready(plain);
   await plain.surface.release("normal");
   assert.deepEqual(plain.enqueueCalls, []);  // 正常模式实时上传、得到链接，不进队列
-  assert.equal(plain.reportRefCalls.length, 1);
+  assert.deepEqual(plain.reportRefCalls, [path.join(plain.deviceDir!, "device-session.json")]);
 });
 
 test("deleteSession 已在途时收到停止信号：不打断它（由终结块的 5 秒上限封顶），仍跳过正常诊断上传", async () => {
@@ -1513,7 +1794,8 @@ test("deleteSession 已在途时收到停止信号：不打断它（由终结块
   await ready(h);
   const normal = h.surface.release("normal");
   await settle();
-  assert.ok(h.calls.includes("appium.deleteSession"));
+  const released = [...WEB_ACQUIRE_CALLS, "guard.shutdown", "finalizer.finalize:normal", "appium.deleteSession"];
+  assert.deepEqual(h.calls, released, "deleteSession 已在途");
   void h.surface.release("interrupt");
   let settled = false;
   void normal.then(() => { settled = true; });
@@ -1521,9 +1803,9 @@ test("deleteSession 已在途时收到停止信号：不打断它（由终结块
   assert.equal(settled, false, "在途的 deleteSession 落定之前释放不应返回");
   finishDelete();
   const out = await within(normal, 2000, "deleteSession 在途时升级的释放");
-  assert.deepEqual(out.reportRefs, []);
+  assert.deepEqual(out, { releaseFailed: false, reportRefs: [] });
   assert.deepEqual(h.reportRefCalls, []);
-  assert.equal(h.calls.filter((c) => c === "appium.deleteSession").length, 1);
+  assert.deepEqual(h.calls, released, "deleteSession 恰一次");
 });
 
 test("正常诊断上传在途时收到停止信号：不打断上传；上传失败即把 device-session.json 交后台队列恰一次、不返回链接，上传成功则不入队", async () => {
@@ -1540,27 +1822,27 @@ test("正常诊断上传在途时收到停止信号：不打断上传；上传�
       },
     });
     await ready(h);
-    const file = path.join(h.deviceDir!, DEVICE_SESSION_FILE);
+    const file = path.join(h.deviceDir!, "device-session.json");
     const normal = h.surface.release("normal");
     await inUpload;
     assert.strictEqual(h.surface.release("interrupt"), normal, upload);  // 同一个终结任务
     await settle();
     assert.deepEqual(h.enqueueCalls, [], `${upload}：上传落定之前不入队`);
-    const ref = `s3://bucket/${DEVICE_SESSION_FILE}`;
+    const ref = "s3://bucket/device-session.json";
     finish(upload === "fails" ? { error: new Error("socket hang up") } : { ref });
     const out = await within(normal, 2000, `诊断上传在途时升级的释放（${upload}）`);
-    assert.equal(h.reportRefCalls.length, 1, upload);
+    assert.deepEqual(h.reportRefCalls, [file], upload);
     if (upload === "fails") {
-      assert.deepEqual(out.reportRefs, [], upload);
+      assert.deepEqual(out, { releaseFailed: false, reportRefs: [] }, upload);
       assert.deepEqual(h.enqueueCalls, [[file]], upload);
-      assert.deepEqual(h.logs.filter((l) => l.includes("设备诊断文件")), ["worker: 设备诊断文件没能上传（不影响判定）：Error: socket hang up"],
-        h.logs.join("\n"));
+      assert.deepEqual(h.logs, [READY_WEB_LOG, "worker: 设备诊断文件没能上传（不影响判定）：Error: socket hang up"], upload);
     } else {
       assert.deepEqual(h.enqueueCalls, [], upload);
-      assert.deepEqual(out.reportRefs, [{ kind: DEVICE_SESSION_REPORT_KIND, ref }], upload);
+      assert.deepEqual(out, { releaseFailed: false, reportRefs: [{ kind: "device_session", ref: "s3://bucket/device-session.json" }] }, upload);
+      assert.deepEqual(h.logs, [READY_WEB_LOG], upload);
     }
     await h.surface.release("interrupt");  // 重复调用返回同一结果，不再入队
-    assert.equal(h.enqueueCalls.length, upload === "fails" ? 1 : 0, upload);
+    assert.deepEqual(h.enqueueCalls, upload === "fails" ? [[file]] : [], upload);
   }
 });
 
@@ -1568,23 +1850,27 @@ test("正常诊断上传失败而没有收到停止信号：只记一行日志�
   const h = harness({ toReportRef: async () => { throw new Error("socket hang up"); } });
   await ready(h);
   const out = await h.surface.release("normal");
-  assert.deepEqual(out.reportRefs, []);
+  assert.deepEqual(out, { releaseFailed: false, reportRefs: [] });
   assert.deepEqual(h.enqueueCalls, []);
-  assert.deepEqual(h.logs.filter((l) => l.includes("设备诊断文件")), ["worker: 设备诊断文件没能上传（不影响判定）：Error: socket hang up"],
-    h.logs.join("\n"));
+  assert.deepEqual(h.logs, [READY_WEB_LOG, "worker: 设备诊断文件没能上传（不影响判定）：Error: socket hang up"]);
 });
 
 test("执行前失败在 Appium 会话建成之前：正常释放不给 deleteSession 钩子；释放未确认如实返回", async () => {
   const h = harness({ connectOutcomes: [{ kind: "terminated", termination: { errorType: "precheck_failed", message: "x" } }] });
   const r = await h.surface.acquire();
-  assert.equal(r.ready, false);
+  assert.deepEqual(r, { ready: false, termination: { errorType: "precheck_failed", message: "x" } });
   h.setFinalizeResult({ releaseFailed: true, sessionEventLost: false });
   const out = await h.surface.release("normal");
-  assert.equal(out.releaseFailed, true);
-  assert.equal(h.finalizations[0].hooks.deleteAppiumSession, null);
-  const doc = JSON.parse(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)));
-  assert.deepEqual(doc.acquire_failure, { error_type: "precheck_failed", message: "x" });
-  assert.equal(doc.release_failed, true);
+  assert.deepEqual(out, { releaseFailed: true, reportRefs: [{ kind: "device_session", ref: "s3://bucket/device-session.json" }] });
+  assert.deepEqual(h.finalizations, [{ mode: "normal", hooks: { deleteAppiumSession: null } }]);
+  // 会话已到 RUNNING，Appium 没有建成
+  assert.equal(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)), sessionFileText({
+    ...READY_WEB_DOC,
+    automation_name: null, probe: null,
+    timings: { ...READY_WEB_DOC.timings, appium_connected_at: null, probe_done_at: null, ready_at: null },
+    acquire_failure: { error_type: "precheck_failed", message: "x" },
+    release_failed: true,
+  }));
 });
 
 test("有会话事件没能写出：release 给出 releaseFailed（退出码 1），device-session.json 的 release_failed 只记释放本身", async () => {
@@ -1600,9 +1886,12 @@ test("有会话事件没能写出：release 给出 releaseFailed（退出码 1�
       await ready(h);
       h.setFinalizeResult(result);
       const out = await h.surface.release(mode);
-      assert.equal(out.releaseFailed, exitFailed, `${what} ${mode}`);
-      const doc = JSON.parse(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)));
-      assert.equal(doc.release_failed, result.releaseFailed, `${what} ${mode}`);
+      // 正常模式实时上传得到链接，中断模式不返回链接
+      assert.deepEqual(out, {
+        releaseFailed: exitFailed, reportRefs: mode === "normal" ? [{ kind: "device_session", ref: "s3://bucket/device-session.json" }] : [],
+      }, `${what} ${mode}`);
+      assert.equal(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)),
+        sessionFileText({ ...READY_WEB_DOC, release_failed: result.releaseFailed }), `${what} ${mode}`);
     }
   }
 });
@@ -1613,7 +1902,9 @@ type ScopeExit = "normal" | "termination" | "warmup" | "signal";
 
 /** 经 runScope 与设备接缝执行一个 scope：会话块与终结块是真实实现（Device Farm 是假的 API），其余部件是假的。failTypes 里的事件类型
  *  写出时抛出（模拟事件库写入失败），其余事件照常写出。exit 选 runScope 的出口：正常收尾、scope 终止（Appium 建连给出执行前
- *  失败）、会话预热失败、停止信号（第一个 AI 动作执行时到达）。 */
+ *  失败）、会话预热失败、停止信号（第一个 AI 动作执行时到达）。接缝的时钟固定在 harness 的起点，device-session.json 里的时刻与
+ *  observedS 因此是确定的。交回各条出口的整份：退出码、进程退出码、写成的事件、写失败的事件类型、接缝的日志、runScope 写到标准
+ *  错误的全文、Device Farm 调用与 device-session.json 的全文。 */
 async function runScopeWithRealSessions(failTypes: readonly string[], exit: ScopeExit) {
   const stored: Record<string, unknown>[] = [];
   const failed: string[] = [];
@@ -1687,7 +1978,9 @@ async function runScopeWithRealSessions(failTypes: readonly string[], exit: Scop
   };
   const artifactRoot = fs.mkdtempSync(path.join(os.tmpdir(), "device-scope-"));
   let exitCode: number | undefined;
-  const rc = await runScope({
+  let rc: number | undefined;
+  // runScope 自己的诊断行经模块级的日志函数写到本进程的标准错误，接缝的日志经上面注入的出口写出：两处都取回整份
+  const stderr = await captureStderr(async () => { rc = await runScope({
     ...makeJob({ device: "android", uiKind: "web" }, 600),
     scenarios: [{ id: `${SCOPE_ID}:1`, name: "s", steps: [{ index: 0, keyword: "When", text: "点击登录" }] }],
   } as never, {
@@ -1706,32 +1999,95 @@ async function runScopeWithRealSessions(failTypes: readonly string[], exit: Scop
     warmupUrl: exit === "warmup" ? "https://tunnel.example/.well-known/gherkai-tunnel-auth" : null,
     createSurface: async (deps) => createDeviceSurface(
       { ...deps, artifactRoot, log: (line: string) => { logs.push(line); }, agentOpts: { generateReport: false, persistExecutionDump: false } as never },
-      { parts, env: {}, processEvents: { on() {}, off() {} }, appTiming: { sleep: async () => {} } },
+      { parts, now: () => 1_000_000, env: {}, processEvents: { on() {}, off() {} }, appTiming: { sleep: async () => {} } },
     ),
     installSignalHandler: (h) => { onSignal = h; },
     exit: (code) => { exitCode = code; },
-  });
-  const docFile = path.join(artifactRoot, "device", scenarioKey(SCOPE_ID), DEVICE_SESSION_FILE);
-  const doc = JSON.parse(readText(docFile));
-  return { rc, exitCode, stored, failed, logs, stops: farm.filter((f) => f === "stop").length, doc };
+  }); });
+  const sessionFile = readText(path.join(artifactRoot, "device", SCOPE_DIRS[SCOPE_ID], DEVICE_SESSION_FILE));
+  return { rc: rc!, exitCode, stored, failed, logs, stderr, farm, sessionFile };
 }
 
 test("主流程：会话事件没能写出时四个出口都照常释放（Stop 恰一次）并以 1 退出，device-session.json 的 release_failed 只记释放本身；事件都写出时以 0 退出", async () => {
-  const cases: [string, string[]][] = [
-    ["none", []], ["opened", ["session_opened"]], ["closed", ["session_closed"]], ["both", ["session_opened", "session_closed"]],
+  // 第三项是两条会话事件各自写成与否（期望由它拼出）
+  const cases: [string, string[], { opened: boolean; closed: boolean }][] = [
+    ["none", [], { opened: true, closed: true }],
+    ["opened", ["session_opened"], { opened: false, closed: true }],
+    ["closed", ["session_closed"], { opened: true, closed: false }],
+    ["both", ["session_opened", "session_closed"], { opened: false, closed: false }],
   ];
+  const scenarioId = `${SCOPE_ID}:1`;
+  const started = [
+    { type: "scope_started", scopeId: SCOPE_ID, sessionId: ARN1 },
+    { type: "scenario_started", scenarioId },
+    { type: "step_started", scenarioId, stepIndex: 0 },
+  ];
+  const reportRefs = [{ kind: "device_session", ref: "s3://bucket/device-session.json" }];
+  const errorDone = (message: string) => (
+    { type: "scope_done", scopeId: SCOPE_ID, sessionId: ARN1, status: "error", errorType: "precheck_failed", message, reportRefs });
+  // 各出口写成的整份事件序列，opened / closed 是写成的那两条会话事件（写失败的不在其中）：停止信号路径进入终结之后不发 scope_done
+  // （ADR 0051 决策 5 阶段 1），其余出口照发
+  const events = (exit: ScopeExit, opened: unknown[], closed: unknown[]): unknown[] => ({
+    normal: [
+      ...opened, ...started,
+      { type: "step_done", scenarioId, stepIndex: 0, status: "passed" }, { type: "scenario_done", scenarioId, status: "passed" },
+      ...closed, { type: "scope_done", scopeId: SCOPE_ID, sessionId: ARN1, reportRefs },
+    ],
+    termination: [...opened, ...closed, errorDone("应用启动即退出")],
+    warmup: [...opened, ...closed, errorDone("预热地址打不开")],
+    signal: [...opened, ...started, ...closed],
+  })[exit];
+  // Device Farm 调用：等到 RUNNING 的 Get；正常模式释放时 Appium 会话建成过就先 Get 一次再决定 deleteSession；释放阶段的 Get 与 Stop
+  const farm: Record<ScopeExit, string[]> = {
+    normal: ["create", "get", "get", "get", "stop"],
+    termination: ["create", "get", "get", "stop"],
+    warmup: ["create", "get", "get", "get", "stop"],
+    signal: ["create", "get", "get", "stop"],
+  };
+  const session = { arn: ARN1, name: REAL_SESSION_NAME, device: REAL_SESSION_DEVICE };
+  const docs: Record<ScopeExit, unknown> = {
+    normal: { ...READY_WEB_DOC, session },
+    termination: {
+      ...READY_WEB_DOC, session, automation_name: null, probe: null,
+      timings: { ...READY_WEB_DOC.timings, appium_connected_at: null, probe_done_at: null, ready_at: null },
+      acquire_failure: { error_type: "precheck_failed", message: "应用启动即退出" },
+    },
+    warmup: {
+      ...READY_WEB_DOC, session, timings: { ...READY_WEB_DOC.timings, warmup_done_at: AT },
+      acquire_failure: { error_type: "precheck_failed", message: "预热地址打不开" },
+    },
+    signal: { ...READY_WEB_DOC, session },
+  };
+  const lostLog = (type: string) =>
+    `worker: 会话事件 ${type} 未能发出（退出码将为 1），需要时请在设备控制台按会话名 ${REAL_SESSION_NAME} 核对：Error: socket hang up`;
+  // runScope 自己写到标准错误的整份：正常收尾不写；scope 终止与预热失败各一行结论；停止信号写开始释放与收尾完成两行，有会话事件
+  // 没能写出时收尾那一行带 (WITH FAILURE)
+  const stderr = (exit: ScopeExit, lost: boolean): string => ({
+    normal: "",
+    termination: "worker: target not ready — precheck_failed: 应用启动即退出\n",
+    warmup: "worker: tunnel warmup failed — precheck_failed: 预热地址打不开\n",
+    signal: "worker: signal received, releasing session(s)\n"
+      + `worker: session shutdown complete after signal${lost ? " (WITH FAILURE)" : ""}\n`,
+  })[exit];
   for (const exit of ["normal", "termination", "warmup", "signal"] as const) {
-    for (const [what, failTypes] of cases) {
+    for (const [what, failTypes, written] of cases) {
       const label = `${exit}/${what}`;
       const r = await runScopeWithRealSessions(failTypes, exit);
-      assert.equal(r.stops, 1, label);
+      const lost = failTypes.length > 0;
       assert.deepEqual(r.failed, failTypes, label);
-      assert.equal(r.rc, failTypes.length > 0 ? 1 : 0, `${label}: ${r.logs.join("\n")}`);
-      if (exit === "signal") assert.equal(r.exitCode, r.rc, label);   // 停止信号的收尾序列以同一个退出码结束进程
-      assert.equal(r.doc.release_failed, false, label);
-      // 停止信号路径进入终结之后不发 scope_done（ADR 0051 决策 5 阶段 1），其余出口照发
-      assert.equal(r.stored.some((e) => e.type === "scope_done"), exit !== "signal", label);
-      assert.equal(r.logs.filter((l) => l.includes("未能发出")).length, failTypes.length, label);
+      assert.deepEqual(r.stored, events(exit, written.opened ? [REAL_OPENED] : [], written.closed ? [REAL_CLOSED] : []), label);
+      // 日志：写失败的事件各一行（session_opened 在就绪之前、session_closed 在之后）；建连就给出执行前失败时没有就绪那一行
+      assert.deepEqual(r.logs, [
+        ...(written.opened ? [] : [lostLog("session_opened")]),
+        ...(exit === "termination" ? [] : [READY_WEB_LOG]),
+        ...(written.closed ? [] : [lostLog("session_closed")]),
+      ], label);
+      assert.equal(r.stderr, stderr(exit, lost), label);
+      assert.deepEqual(r.farm, farm[exit], label);
+      assert.equal(r.rc, lost ? 1 : 0, label);
+      // 停止信号的收尾序列以同一个退出码结束进程，其余出口不经它
+      assert.equal(r.exitCode, exit === "signal" ? (lost ? 1 : 0) : undefined, label);
+      assert.equal(r.sessionFile, sessionFileText(docs[exit]), label);
     }
   }
 });
@@ -1754,7 +2110,8 @@ test("进程级兜底只触发一次：第二个未处理异常不再记日志�
   h.processListeners.get("uncaughtException")!(new Error("write EPIPE"));
   h.processListeners.get("unhandledRejection")!(new Error("newSession 超时"));
   assert.equal(h.finalizationRequests, 1);
-  assert.equal(h.logs.filter((l) => l.includes("出现未处理的异常")).length, 1, h.logs.join("\n"));
+  // 只为第一个未处理的异常记一行
+  assert.deepEqual(h.logs, [READY_WEB_LOG, "worker: 出现未处理的异常，开始释放远程访问会话：Error: write EPIPE"]);
   await h.surface.release("interrupt");
 });
 
@@ -1769,16 +2126,28 @@ test("释放后内建导航的私有通道被撤销，下一个接缝可以重�
 
 // ---- 构造期 ----
 
+/** 缺本次运行编号时构造即抛出的错误（接缝与缺省装配同一句）。 */
+const MISSING_RUN_ID = {
+  name: "Error",
+  message: "缺少环境变量 RUN_ID（本次运行的编号），无法为浏览器会话或远程访问会话命名。worker 应由 gherkai 命令行工具或云端后端启动，两者都会设置该变量。",
+};
+
 test("构造期：重规划上限缺省 12，env 覆盖为正整数，非法值即抛出并点名该键", () => {
   const base = { generateReport: true, persistExecutionDump: true } as never;
-  assert.equal(deviceAgentOpts(base, {}).replanningCycleLimit, DEVICE_REPLANNING_CYCLE_LIMIT);
-  assert.equal(deviceAgentOpts(base, { [REPLANNING_LIMIT_ENV]: "20" }).replanningCycleLimit, 20);
+  // 返回值整份比对：构造项原样保留，只补上重规划上限
+  const withLimit = (replanningCycleLimit: number) => ({ generateReport: true, persistExecutionDump: true, replanningCycleLimit });
+  assert.deepEqual(deviceAgentOpts(base, {}), withLimit(DEVICE_REPLANNING_CYCLE_LIMIT));
+  assert.deepEqual(deviceAgentOpts(base, { [REPLANNING_LIMIT_ENV]: "20" }), withLimit(20));
   // 与 worker 启动期的校验同一读法（limits 的 replanningCycleLimit）：前导零与首尾空白按 SDK 的读法忽略，启动时放行的值这里不另拒
-  assert.equal(deviceAgentOpts(base, { [REPLANNING_LIMIT_ENV]: " 012 " }).replanningCycleLimit, 12);
+  assert.deepEqual(deviceAgentOpts(base, { [REPLANNING_LIMIT_ENV]: " 012 " }), withLimit(12));
+  const invalid = (value: string) => ({
+    name: "Error",
+    message: `环境变量 MIDSCENE_REPLANNING_CYCLE_LIMIT 的值 ${JSON.stringify(value)} 不是正整数；请改为正整数（设备目标上缺省为 12），或删除这个环境变量`,
+  });
   for (const bad of ["0", "-1", "1.5", "abc", "", "1e3"]) {
-    assert.throws(() => deviceAgentOpts(base, { [REPLANNING_LIMIT_ENV]: bad }), new RegExp(REPLANNING_LIMIT_ENV), bad);
+    assert.throws(() => deviceAgentOpts(base, { [REPLANNING_LIMIT_ENV]: bad }), invalid(bad), bad);
   }
-  assert.throws(() => harness({ env: { [REPLANNING_LIMIT_ENV]: "x" } }), new RegExp(REPLANNING_LIMIT_ENV));
+  assert.throws(() => harness({ env: { [REPLANNING_LIMIT_ENV]: "x" } }), invalid("x"));
 });
 
 test("构造期：不注入部件时用缺省装配，只组装、不发事件；缺本次运行编号时同步抛出并点名该键；桌面目标不能构造设备接缝", () => {
@@ -1795,12 +2164,13 @@ test("构造期：不注入部件时用缺省装配，只组装、不发事件�
   const saved = process.env[RUN_ID_ENV];
   process.env[RUN_ID_ENV] = "run-from-process";
   try {
-    assert.throws(() => createDeviceSurface(deps, { env: {} }), new RegExp(RUN_ID_ENV));
+    assert.throws(() => createDeviceSurface(deps, { env: {} }), MISSING_RUN_ID);
   } finally {
     if (saved === undefined) delete process.env[RUN_ID_ENV]; else process.env[RUN_ID_ENV] = saved;
   }
   const desktop = { ...deps, job: { ...deps.job, target: { device: "desktop", uiKind: "web" }, deviceRequest: null } };
-  assert.throws(() => createDeviceSurface(desktop, { env: { [RUN_ID_ENV]: "run-1" } }));
+  assert.throws(() => createDeviceSurface(desktop, { env: { [RUN_ID_ENV]: "run-1" } }),
+    { name: "Error", message: '这个 job 的测试目标不是移动设备（设备 "desktop"，界面类型 "web"）' });
 });
 
 // ---- 会话事件的线上形状（与 core 的协议解码逐条对照） ----
@@ -1817,9 +2187,11 @@ test("session_opened：三种来源的形状；attempted 只带会话名，空�
                       { sessionId: null, name: "n", origin: "attempted" as const, device: null }]) {
     assert.deepEqual(sessionOpenedEvent("s", fact), { type: "session_opened", scopeId: "s", sessionId: null, name: "n", origin: "attempted" });
   }
-  assert.throws(() => sessionOpenedEvent("s", { sessionId: null, name: "", origin: "attempted" }), /缺会话名/);
-  assert.throws(() => sessionOpenedEvent("s", { sessionId: ARN1, name: "n", origin: "attempted" }), /attempted 只带会话名/);
-  assert.throws(() => sessionOpenedEvent("s", { sessionId: null, name: "n", origin: "attempted", device }), /attempted 只带会话名/);
+  assert.throws(() => sessionOpenedEvent("s", { sessionId: null, name: "", origin: "attempted" }),
+    { name: "Error", message: "session_opened 缺会话名：会话名是配对键的回退，必须非空" });
+  const attemptedOnlyName = { name: "Error", message: "session_opened 的 attempted 只带会话名：sessionId 须为 null、不带 device" };
+  assert.throws(() => sessionOpenedEvent("s", { sessionId: ARN1, name: "n", origin: "attempted" }), attemptedOnlyName);
+  assert.throws(() => sessionOpenedEvent("s", { sessionId: null, name: "n", origin: "attempted", device }), attemptedOnlyName);
 });
 
 test("session_closed：observedS 为数值或 null（null 不改成 0），providerMinutes 可缺；同一会话只发一条", async () => {
@@ -1828,14 +2200,24 @@ test("session_closed：observedS 为数值或 null（null 不改成 0），provi
   assert.deepEqual(
     sessionClosedEvent("s", { sessionId: null, name: "n", release: "unconfirmed", observedS: 3.5, providerMinutes: { total: 2, metered: 2, unmetered: 0 } }),
     { type: "session_closed", scopeId: "s", sessionId: null, name: "n", release: "unconfirmed", observedS: 3.5, providerMinutes: { total: 2, metered: 2, unmetered: 0 } });
-  assert.throws(() => sessionClosedEvent("s", { sessionId: ARN1, name: "n", release: "confirmed", observedS: Number.NaN }));
+  assert.throws(() => sessionClosedEvent("s", { sessionId: ARN1, name: "n", release: "confirmed", observedS: Number.NaN }),
+    { name: "Error", message: "session_closed 的 observedS 须为有限数值或 null，收到 NaN" });
   const out: Record<string, unknown>[] = [];
   const sink = sessionEventSink("s", async (e) => { out.push(e); });
   await sink.closed({ sessionId: ARN1, name: "n", release: "unconfirmed", observedS: null });
   await sink.closed({ sessionId: ARN1, name: "n", release: "confirmed", observedS: 1 });
   await sink.closed({ sessionId: null, name: "attempt", release: "unconfirmed", observedS: null });
   await sink.closed({ sessionId: null, name: "attempt", release: "unconfirmed", observedS: null });
-  assert.deepEqual(out.map((e) => [e.sessionId, e.release]), [[ARN1, "unconfirmed"], [null, "unconfirmed"]]);
+  // 每个会话（有 ARN 的按 ARN、结果未知的按会话名）只写第一条
+  assert.deepEqual(out, [
+    { type: "session_closed", scopeId: "s", sessionId: ARN1, name: "n", release: "unconfirmed", observedS: null },
+    { type: "session_closed", scopeId: "s", sessionId: null, name: "attempt", release: "unconfirmed", observedS: null },
+  ]);
+});
+
+test("device-session.json 的文件名与它作为报告链接的类别（契约值，别处的用例经这两个常量读写）", () => {
+  assert.equal(DEVICE_SESSION_FILE, "device-session.json");
+  assert.equal(DEVICE_SESSION_REPORT_KIND, "device_session");
 });
 
 // ---- 缺省装配（device/parts.mts）----
@@ -1861,7 +2243,7 @@ test("缺省装配：适配器按会话回报的 automationName 选出两种驱�
 test("缺省装配：守卫是命令守卫的构造处；缺本次运行编号时构造即抛出", () => {
   const parts = defaultDeviceParts(partsEnv({ [RUN_ID_ENV]: "run-1" }));
   assert.equal(parts.guards, commandGuardFactory);
-  assert.throws(() => defaultDeviceParts(partsEnv({})), new RegExp(RUN_ID_ENV));
+  assert.throws(() => defaultDeviceParts(partsEnv({})), MISSING_RUN_ID);
 });
 
 // 收起键盘的命令报错而键盘已不在时只记一行日志：缺省装配的 Agent 工厂没接上部件环境的日志出口时，生产环境里这类失败既不传出异常、
@@ -1884,7 +2266,7 @@ test("缺省装配：Agent 工厂把部件环境的日志出口交给界面实�
   const input = agent.interface.actionSpace().find((a) => a.name === "Input");
   assert.ok(input, "动作集里应有 Input");
   await input.call({ value: "x", autoDismissKeyboard: true }, {} as never);
-  assert.equal(lines.filter((line) => /输入后收起键盘的收起命令报错/.test(line)).length, 1, lines.join("\n"));
+  assert.deepEqual(lines, ["worker: 输入后收起键盘的收起命令报错：Error: The software keyboard cannot be hidden"]);
 });
 
 // 镜像里的设备依赖冒烟（engines/midscene/Dockerfile）只 import dist/device/surface.mjs、不调用任何导出：它能拦住依赖没装进镜像，

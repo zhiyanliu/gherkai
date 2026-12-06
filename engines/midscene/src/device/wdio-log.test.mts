@@ -2,8 +2,9 @@
 //
 // 分三层：
 //   - 日志模块同一性：在临时目录里建的最小依赖树上，核对本模块与 webdriver 解析到的 @wdio/logger 分成两份的情况能被识别。
-//   - 用例表层：用 engines/fixtures/redaction-cases.json 逐条核对 webdriver logger 写出的文字与 redactSecrets 盖住的范围相同
-//     （两边的掩码字面量不同：@wdio/logger 固定写 **MASKED**，且整段换掉「参数名=值」或「/remote-endpoint/令牌」）。
+//   - 用例表层：engines/fixtures/redaction-cases.json 的每条输入经 webdriver logger 写出的标准错误与写定的正文整份比对，正文盖住的
+//     范围另与用例表给 redactSecrets 写的期望相比（两边的掩码字面量不同：@wdio/logger 固定写 **MASKED**，且整段换掉「参数名=值」或
+//     「/remote-endpoint/令牌」）。
 //   - 真实运行层：真 webdriverio 对本机的假 WebDriver 服务建会话，制造 newSession 失败与请求最终失败两种 error 行，
 //     核对行里的设备端点令牌与预签名地址的签名都已盖住。这两种行由 @wdio/logger 直接写到 stderr、不经 worker 的日志出口；
 //     掩码是否装进了 webdriver 实际使用的那个 logger 实例，这一层直接看输出结果。
@@ -21,7 +22,7 @@ import { captureStderr } from "../../testing/worker-exit.mjs";
 // 结果因此会随执行测试的环境而变。本文件在载入 logger 之前把颜色固定为关闭（FORCE_COLOR 为 0 时 chalk 不看别的设置）：logger 与
 // 引用它的本模块在这一句之后才载入，真实运行层的 webdriverio 也在用例里才载入
 process.env.FORCE_COLOR = "0";
-const { default: getLogger, SENSITIVE_DATA_REPLACER } = await import("@wdio/logger");
+const { default: getLogger } = await import("@wdio/logger");
 const {
   WDIO_LOG_LEVEL, WDIO_MASKING_PATTERNS, installWdioLogMasking, sameLoggerAsWebdriver, wdioLogMaskingInstalled,
 } = await import("./wdio-log.mjs");
@@ -58,14 +59,22 @@ test("日志级别固定为 error（不关到 silent）", () => {
   assert.equal(WDIO_LOG_LEVEL, "error");
 });
 
+// redact 的两条规则：开头是保住前缀的捕获组，带全局标志（否则一行里只盖第一处）
+const REDACT_RULES = [
+  /((?:[?&]|&amp;)(?:X-Amz-Signature|X-Amz-Security-Token|X-Amz-Credential|gherkai_tunnel_token)=)[^&\t\n\r\f\v "#\\<]*/gi,
+  /(\/remote-endpoint\/)[^/?#@\t\n\r\f\v "\\]+/g,
+];
+// 换算成的两条掩码：只把开头的捕获组改成非捕获组，标志不变
+const MASKING_RULES = [
+  /(?:(?:[?&]|&amp;)(?:X-Amz-Signature|X-Amz-Security-Token|X-Amz-Credential|gherkai_tunnel_token)=)[^&\t\n\r\f\v "#\\<]*/gi,
+  /(?:\/remote-endpoint\/)[^/?#@\t\n\r\f\v "\\]+/g,
+];
+
 test("掩码串：两条规则，取自 redact 的同一正则对象，只把开头的捕获组改成非捕获组，标志不变", () => {
-  // @wdio/logger 按逗号切分掩码串：切出的条数必须恰好是两条，正则源里有逗号会被静默切碎
-  const parts = WDIO_MASKING_PATTERNS.split(/,\s*/);
-  assert.deepEqual(parts, [QUERY_SECRET, ENDPOINT_TOKEN].map((re) => `/(?:${re.source.slice(1)}/${re.flags}`));
-  for (const re of [QUERY_SECRET, ENDPOINT_TOKEN]) {
-    assert.ok(re.source.startsWith("(") && !re.source.startsWith("(?"), `规则开头应是保住前缀的捕获组：${re}`);
-    assert.ok(re.flags.includes("g"), `规则要带全局标志，否则一行里只盖第一处：${re}`);
-  }
+  assert.deepStrictEqual([QUERY_SECRET, ENDPOINT_TOKEN], REDACT_RULES);
+  // @wdio/logger 按逗号切分掩码串：整串恰是两条规则以一个逗号相接，正则源里没有逗号（有的话会被静默切碎）
+  assert.equal(WDIO_MASKING_PATTERNS, String.raw`/(?:(?:[?&]|&amp;)(?:X-Amz-Signature|X-Amz-Security-Token|X-Amz-Credential|gherkai_tunnel_token)=)[^&\t\n\r\f\v "#\\<]*/gi`
+    + "," + String.raw`/(?:\/remote-endpoint\/)[^/?#@\t\n\r\f\v "\\]+/g`);
 });
 
 test("安装前 webdriver logger 没有这组掩码；安装后有，重复安装不叠加", () => {
@@ -73,8 +82,7 @@ test("安装前 webdriver logger 没有这组掩码；安装后有，重复安�
   installWdioLogMasking();
   assert.equal(wdioLogMaskingInstalled(), true);
   installWdioLogMasking();
-  const installed = getLogger(WEBDRIVER_LOGGER).maskingPatterns ?? [];
-  assert.deepEqual(installed.map(String), WDIO_MASKING_PATTERNS.split(/,\s*/));
+  assert.deepStrictEqual(getLogger(WEBDRIVER_LOGGER).maskingPatterns, MASKING_RULES);
 });
 
 // 在临时目录里按 node_modules 布局建一棵最小依赖树：每个包只有 package.json 与入口文件，解析走 Node 的真实查找规则。
@@ -111,21 +119,67 @@ test("日志模块同一性：两边分成两份时判为不同，安装掩码�
   }
 });
 
-test("用例表逐条：webdriver logger 写出的文字与 redactSecrets 盖住的范围相同", async () => {
+// 用例表每条输入（按用例表的顺序）经 webdriver logger 写出的正文。签名类参数、隧道令牌参数与端点路径令牌连同参数名或前缀整段换成
+// **MASKED**，范围与用例表给 redactSecrets 写的期望相同（下面「用例表的期望列」一条核对）；userinfo 照原样写出：掩码不收 userinfo
+// 规则（设备端点与预签名地址都不带 userinfo，规则的字符集又含逗号），这几条输入不是 webdriver 会写出的形态。
+const MASKED_TEXTS = [
+  "https://u1:p1@h.example/login",
+  "https://token@h.example/",
+  "https://h.example/login",
+  "https://h.example/users/@alice",
+  "https://h.example/?email=a@b.example",
+  "先开 https://u1:p1@a.example/ 再开 http://u2:p2@b.example:8080/x",
+  "u1:p1@h.example/login",
+  "联系 alice@example.com",
+  "打开https://example.com，用admin@corp.com登录",
+  "https://a.example,x@b.example",
+  "",
+  "https://h.example/.well-known/gherkai-tunnel-auth**MASKED**",
+  "https://h.example/x?a=1**MASKED**&b=2",
+  "https://b.s3.amazonaws.com/k?X-Amz-Algorithm=AWS4-HMAC-SHA256**MASKED**&X-Amz-Date=20260101T000000Z&X-Amz-Expires=900" +
+    "&X-Amz-SignedHeaders=host**MASKED**",
+  "https://b.s3.amazonaws.com/k**MASKED**&X-Amz-Date=1",
+  "**MASKED**",
+  "<node url=\"https://b/k?X-Amz-Date=1**MASKED**&amp;X-Amz-Expires=9\"/>",
+  "{\"url\":\"https://h/.well-known/gherkai-tunnel-auth**MASKED**\",\"k\":\"v\"}",
+  "令牌 https://h/a**MASKED** 之后",
+  "https://h/a?token=abc&signature=def",
+  "https://devicefarm-remote.us-west-2.amazonaws.com**MASKED**/wd/hub/session",
+  "端点 https://x.amazonaws.com**MASKED**",
+  "https://u:p@h/x**MASKED**",
+  "https://h/a**MASKED**#frag",
+  "https://h/a**MASKED**\\def",
+  "<a>https://h/a**MASKED**<br>",
+  "https://x.amazonaws.com**MASKED**#frag",
+  "https://x.amazonaws.com**MASKED**?a=1",
+  "https://u:密钥@h/",
+  "{\"ep\":\"https://x.amazonaws.com**MASKED**\"}",
+  "端点 https://x.amazonaws.com**MASKED** 之后",
+  "https://h/a?gherkai_tunnel_to\u212Aen=abc",                       // 参数名里是开尔文符号 U+212A，不算隧道令牌参数
+  "https://x.amazonaws.com**MASKED**",
+  "https://x.amazonaws.com**MASKED**",
+  "https://h/**MASKED**&X-Amz-Date=20260101",
+  "https://h/**MASKED**&X-Amz-Date=20260101",
+];
+
+test("用例表逐条：webdriver logger 写出的文字与写定的正文相同（正文与 redactSecrets 盖住的范围相同，见下一条）", async () => {
   installWdioLogMasking();
   const logger = getLogger(WEBDRIVER_LOGGER);
-  // 期望侧：用例表的期望输出里，规则二、三盖过的整段（参数名=*** 与 /remote-endpoint/***）换成 @wdio/logger 的掩码字面量。
-  // 实际侧：logger 不收 userinfo 规则，故对它写出的文字再经一次 redactSecrets 补上 userinfo；若 logger 漏盖了签名或令牌，
-  // 这一步会把它写成「参数名=***」，与期望侧的整段掩码不等，用例失败。期望侧借用的两条规则另由 redact.test.mts 的用例表逐条钉住，
-  // 掩码字面量另由下面真实运行层期望里写出的 **MASKED** 钉住，所以它们写错时总有用例失败。
-  // 每条输入写出的标准错误整份比对：恰是一行，行首是时间、级别与 logger 名，以换行结尾。
-  const toWdioForm = (s: string) => s.replace(QUERY_SECRET, SENSITIVE_DATA_REPLACER).replace(ENDPOINT_TOKEN, SENSITIVE_DATA_REPLACER);
-  const expected = CASES.map(([input, redacted]) => [input, `<TIME> ERROR ${WEBDRIVER_LOGGER}: ${toWdioForm(redacted)}\n`]);
-  const masked = expected.filter(([, line]) => line.includes(SENSITIVE_DATA_REPLACER)).length;
-  assert.ok(masked >= 10, `用例表里该有足够多的条目被盖住，实际 ${masked} 条`);
+  // 每条输入写出的标准错误整份比对：恰是一行，行首是时间、级别与 logger 名，以换行结尾
   const got: string[][] = [];
-  for (const [input] of CASES) got.push([input, redactSecrets(await stampedStderr(() => logger.error(input)))]);
-  assert.deepStrictEqual(got, expected);
+  for (const [input] of CASES) got.push([input, await stampedStderr(() => logger.error(input))]);
+  assert.deepStrictEqual(got, CASES.map(([input], i) => [input, `<TIME> ERROR webdriver: ${MASKED_TEXTS[i]}\n`]));
+});
+
+// 上面写定的正文与用例表给 redactSecrets 写的期望盖住同样的范围（ADR 0051 决策 11：两边用同一份用例校验）。期望那一列里规则二、三
+// 写成的「参数名=***」与「/remote-endpoint/***」连同前缀整段换成 **MASKED**，应当恰是正文补上 userinfo 规则之后的文字。补 userinfo
+// 用 redactSecrets，它只作用于写定的正文，不作用于 logger 的输出：正文漏盖一处签名或令牌时，redactSecrets 把它写成「参数名=***」，
+// 与期望列换算出的 **MASKED** 不等；正文多盖一段时，期望列里那一段是明文，同样不等。
+test("用例表的期望列：上面写定的正文与 redactSecrets 盖住的范围相同", () => {
+  const wdioForm = (expected: string): string => expected
+    .replace(/(?:[?&]|&amp;)[^=&?#\s]+=\*\*\*/g, "**MASKED**")
+    .replace(/\/remote-endpoint\/\*\*\*/g, "**MASKED**");
+  assert.deepStrictEqual(MASKED_TEXTS.map(redactSecrets), CASES.map(([, expected]) => wdioForm(expected)));
 });
 
 // ---- 真实运行层 ----

@@ -24,10 +24,11 @@ import {
   EXEC_REQUEST_TIMEOUT_MS, NEW_COMMAND_TIMEOUT_S, NEW_SESSION_TIMEOUT_FLOOR_MS, PAGE_LOAD_TIMEOUT_MS, PROBE_TIMEOUT_MS,
 } from "./limits.mjs";
 import {
-  ACQUIRE_TIMEOUT_MESSAGE, SESSION_LOST_BEFORE_START_MESSAGE, SESSION_LOST_MESSAGE, type AcquireBudget, type ConnectOutcome, type ConnectRequest,
+  SESSION_LOST_BEFORE_START_MESSAGE, SESSION_LOST_MESSAGE, type AcquireBudget, type ConnectOutcome, type ConnectRequest,
 } from "./surface.mjs";
 import { WDIO_LOG_LEVEL, wdioLogMaskingInstalled } from "./wdio-log.mjs";
-import { jsonValue, streamText } from "../../testing/worker-exit.mjs";
+import { readClassification } from "../worker/surface.mjs";
+import { streamText } from "../../testing/worker-exit.mjs";
 
 const TOKEN = "SECRETTOKEN0123456789abcdef";
 const ENDPOINT = `https://devicefarm-interactive-global.us-west-2.api.aws/remote-endpoint/${TOKEN}`;
@@ -44,6 +45,66 @@ const webReq = (device: "android" | "ios" = "android", endpoint = ENDPOINT): Con
   ({ endpoint, device, uiKind: "web", appId: null, appUrl: null });
 const appReq = (device: "android" | "ios" = "android"): ConnectRequest =>
   ({ endpoint: ENDPOINT, device, uiKind: "app", appId: device === "android" ? "com.example.shop" : "com.example.Shop", appUrl: PRESIGNED });
+
+/** assert.throws / rejects 的校验函数：抛出的恰是 Error（构造函数相同），消息是整句 message，没有自有的可枚举字段，也没有归类标记。 */
+function plainError(message: string) {
+  return (e: unknown) => {
+    assert.deepStrictEqual(
+      { type: (e as Error).constructor, message: (e as Error).message, fields: { ...(e as object) }, classification: readClassification(e) },
+      { type: Error, message, fields: {}, classification: null });
+    return true;
+  };
+}
+
+/** 真实 WebdriverIO 抛出的错误的要素：构造函数的名字（webdriver 不导出它的错误类）、整句、请求地址、其余自有字段、经状态码钩子记下
+ *  的状态码与失败种类。错误上的 opts 是 webdriver 发这次请求的选项（连接池、这次请求的中止信号与请求头），用例控制不了，不比。 */
+function webdriverErrorOf(e: unknown) {
+  const { opts: _opts, url, ...fields } = e as Record<string, unknown>;
+  return {
+    type: (e as Error).constructor.name, message: (e as Error).message, url: String(url), fields,
+    status: httpStatusOf(e), kind: commandFailureKind(e),
+  };
+}
+/** webdriverErrorOf 的期望：请求本身失败（超时、连接断开）时没有状态码与响应体。 */
+const requestFailed = (message: string, url: string, code: string, kind: string) =>
+  ({ type: "WebDriverRequestError", message, url, fields: { statusCode: undefined, body: undefined, code }, status: null, kind });
+/** webdriverErrorOf 的期望：服务端回了非 2xx。 */
+const responseFailed = (message: string, url: string, status: number, kind: string) =>
+  ({ type: "_WebDriverResponseError", message, url, fields: { name: "unknown error" }, status, kind });
+const TIMED_OUT = 'WebDriverError: Request timed out! Consider increasing the "connectionRetryTimeout" option.';
+
+// 执行前失败交给使用方的整句
+const ACQUIRE_TIMEOUT = "在等待时间内没有拿到可用设备，请稍后重试或调大获取设备的等待时间";
+
+// ---- 客户端选项的期望 ----
+
+// 端点拆开的四项：令牌在路径里
+const ENDPOINT_PARTS = { protocol: "https", hostname: "devicefarm-interactive-global.us-west-2.api.aws", port: 443, path: `/remote-endpoint/${TOKEN}` };
+/** 三个实例共用的客户端选项：日志级别 error、传输层 0 次重试、关掉直连；请求与响应两个钩子是生产代码里的函数，用例写不出它们本身，
+ *  按要素比（是函数），响应钩子的行为另由「状态码钩子只有一份」一条核对。 */
+const clientOptions = (connectionRetryTimeout: number) => ({
+  ...ENDPOINT_PARTS, logLevel: "error", connectionRetryTimeout, connectionRetryCount: 0, enableDirectConnect: false,
+  transformRequest: "function", transformResponse: "function",
+});
+/** 把一份记下的客户端选项里取值为函数的项写成它的类型，其余原样，与 clientOptions 的期望相比。 */
+const hooksAsTypes = (o: Record<string, unknown>) =>
+  Object.fromEntries(Object.entries(o).map(([k, v]) => [k, typeof v === "function" ? typeof v : v]));
+// newSession 的能力集与假会话回报的能力
+const WEB_ANDROID_CAPS = { platformName: "Android", "appium:automationName": "UiAutomator2", "appium:newCommandTimeout": 900, browserName: "Chrome" };
+const ANDROID_APP_CAPS = {
+  platformName: "Android", "appium:automationName": "UiAutomator2", "appium:newCommandTimeout": 900,
+  "appium:app": PRESIGNED, "appium:autoLaunch": false, "appium:noReset": true,
+};
+const SESSION_CAPS = { platformName: "Android", "appium:automationName": "UiAutomator2", platformVersion: "14" };
+/** remote() 的一次调用：发 newSession 时的选项，与 newSession 返回之后（修饰函数改过单请求超时）的选项；没有建成时后者为空。 */
+const remoteCall = (timeoutMs: number, capabilities: Record<string, unknown>, connected: boolean) => ({
+  options: { ...clientOptions(timeoutMs), capabilities },
+  afterModifier: connected ? { ...clientOptions(180_000), capabilities } : {},
+});
+/** 建成会话之后的两个 attach：执行实例与探测实例，附到 sessionId 那个会话上，单请求超时都是 180 秒。 */
+const attachesTo = (sessionId: string, capabilities: Record<string, unknown> = SESSION_CAPS) => ["attach1", "attach2"].map((role) => ({
+  role, options: { sessionId, capabilities, ...clientOptions(180_000) },
+}));
 
 // ---- 能力集与会话能力 ----
 
@@ -62,7 +123,7 @@ test("能力集按目标的字段清单：网页目标带 browserName，应用�
     "appium:app": PRESIGNED, "appium:autoLaunch": false, "appium:noReset": true,
   });
   assert.equal(NEW_COMMAND_TIMEOUT_S, 900);
-  assert.throws(() => newSessionCapabilities({ ...appReq(), appUrl: null }));
+  assert.throws(() => newSessionCapabilities({ ...appReq(), appUrl: null }), plainError("应用目标建立 Appium 会话时缺少安装包地址或应用标识"));
 });
 
 test("会话能力的唯一读取点：automationName 与系统版本带不带 appium: 前缀都认，缺失时给空串与 null", () => {
@@ -75,16 +136,23 @@ test("会话能力的唯一读取点：automationName 与系统版本带不带 a
 
 // ---- 编排层：假入口 ----
 
+/** 替身记下的一次调用：名字与收到的全部实参，以冒号相接（字符串原样，其余写成 JSON）。 */
+const callOf = (name: string, args: unknown[]): string =>
+  [name, ...args.map((a) => typeof a === "string" ? a : JSON.stringify(a))].join(":");
+
 interface FakeClient {
   role: string;
   options: Record<string, unknown>;
+  /** attach 交回的实例。 */
+  client: unknown;
 }
 
 interface FakeWdioScript {
   /** 依次的 newSession 结果；"ok" 建好会话。错误可带 status：先经 transformResponse 报给钩子再抛出。 */
   newSession?: Array<"ok" | (Error & { status?: number })>;
   capabilities?: Record<string, unknown>;
-  firstCommandFails?: boolean;
+  /** 执行实例的第一条会话命令（getContext）抛出的异常。 */
+  firstCommandFailure?: Error;
   pageLoadFails?: boolean;
   /** remote 返回前调用（测试在这里中止预算或推进剩余时间）。 */
   onRemote?: (attempt: number) => void;
@@ -113,7 +181,7 @@ function fakeWdio(script: FakeWdioScript = {}) {
       }
       const client = {
         sessionId: `0f0f-${n}`, capabilities,
-        async deleteSession() { calls.push("connect.deleteSession"); },
+        async deleteSession(...args: unknown[]) { calls.push(callOf("connect.deleteSession", args)); },
       };
       modifier?.(client, options);
       record.afterModifier = { ...options };
@@ -122,22 +190,31 @@ function fakeWdio(script: FakeWdioScript = {}) {
     attach: (async (options: Record<string, unknown>) => {
       const role = `attach${attaches.length + 1}`;
       calls.push(role);
-      attaches.push({ role, options: { ...options } });
-      return {
-        on() {},
-        async getContext() {
-          calls.push(`${role}.getContext`);
-          if (script.firstCommandFails) throw new Error("UND_ERR_CLOSED");
+      const client = {
+        on(...args: unknown[]) { calls.push(callOf(`${role}.on`, args)); },
+        async getContext(...args: unknown[]) {
+          calls.push(callOf(`${role}.getContext`, args));
+          if (script.firstCommandFailure !== undefined) throw script.firstCommandFailure;
           return "NATIVE_APP";
         },
-        async setTimeout(t: { pageLoad?: number }) {
-          calls.push(`${role}.setTimeout:${t.pageLoad}`);
+        async setTimeout(...args: unknown[]) {
+          calls.push(callOf(`${role}.setTimeout`, args));
           if (script.pageLoadFails) throw new Error("not implemented");
         },
       } as unknown as Browser;
+      attaches.push({ role, options: { ...options }, client });
+      return client;
     }) as unknown as WdioEntry["attach"],
   };
   return { entry, calls, remotes, attaches };
+}
+
+/** 假入口记下的调用，客户端选项里的函数写成类型，与 remoteCall、attachesTo 的期望相比。 */
+function recorded(f: ReturnType<typeof fakeWdio>) {
+  return {
+    remotes: f.remotes.map((r) => ({ options: hooksAsTypes(r.options), afterModifier: hooksAsTypes(r.afterModifier) })),
+    attaches: f.attaches.map((a) => ({ role: a.role, options: hooksAsTypes(a.options) })),
+  };
 }
 
 function connector(f: ReturnType<typeof fakeWdio>, extra: Partial<AppiumConnectorOptions> = {}) {
@@ -146,41 +223,58 @@ function connector(f: ReturnType<typeof fakeWdio>, extra: Partial<AppiumConnecto
   return {
     logs,
     connector: createAppiumConnector({
-      wdio: f.entry, installLogMasking: () => { order.push("installLogMasking"); }, log: (l) => logs.push(l), ...extra,
+      wdio: f.entry, installLogMasking: (...args: unknown[]) => { order.push(callOf("installLogMasking", args)); },
+      log: (l) => logs.push(l), ...extra,
     }),
   };
 }
+
+/** connect 的结果整份。建成的会话带方法与客户端实例，按要素比：两个客户端实例比同一性（执行实例是第一个 attach 交回的实例、探测
+ *  实例是第二个），等待函数是生产的缺省实现、比类型，其余自有字段原样。 */
+function outcomeOf(outcome: ConnectOutcome, attaches: FakeClient[]): unknown {
+  if (outcome.kind !== "connected") return outcome;
+  const { session, ...rest } = outcome;
+  const { exec, probe, sleep, ...facts } = session as unknown as Record<string, unknown>;
+  return { ...rest, session: { ...facts, exec: exec === attaches[0]?.client, probe: probe === attaches[1]?.client, sleep: typeof sleep } };
+}
+
+/** 经假入口执行一次 connect：交回 outcomeOf 给出的结果，与假入口、日志回调记下的全部内容。 */
+async function connectRecord(f: ReturnType<typeof fakeWdio>, budget: AcquireBudget, req: ConnectRequest = webReq()) {
+  const { connector: c, logs } = connector(f);
+  const outcome = outcomeOf(await c.connect(req, budget), f.attaches);
+  return { outcome, ...recorded(f), calls: f.calls, logs };
+}
+
+/** 按脚本建一个假入口、给定剩余预算执行一次 connect，交回 connectRecord 的整份记录。 */
+const connectWith = (script: FakeWdioScript, remaining: { ms: number }, req: ConnectRequest = webReq()) =>
+  connectRecord(fakeWdio(script), budgetOf(remaining), req);
+
+/** 建成的会话按 outcomeOf 的要素：目标的平台与会话回报的事实。 */
+const connectedAs = (device: "android" | "ios", automationName: string, platformVersion: string) =>
+  ({ kind: "connected", session: { device, automationName, platformVersion, exec: true, probe: true, sleep: "function" } });
+/** 假会话缺省回报的能力（SESSION_CAPS）在 Android 目标上建成的会话。 */
+const CONNECTED = connectedAs("android", "UiAutomator2", "14");
+
+// 建成会话的那一段调用：执行实例、它的第一条会话命令，网页目标另设页面加载超时（取 ADR 0052 超时分层表的 150 秒），最后是探测实例
+const SET_PAGE_LOAD = 'attach1.setTimeout:{"pageLoad":150000}';
+const ESTABLISH_WEB = ["attach1", "attach1.getContext", SET_PAGE_LOAD, "attach2"];
+const ESTABLISH_APP = ["attach1", "attach1.getContext", "attach2"];
 
 const clientTimeoutError = (): Error => new Error(
   `WebDriverError: Request timed out! Consider increasing the "connectionRetryTimeout" option. when running "${ENDPOINT}/session" with method "POST"`,
 );
 
 test("三个实例的超时与重试各自显式设定：建连取下限与剩余预算的较小者，执行与探测各自的单请求超时，传输层都不重试", async () => {
-  const f = fakeWdio();
-  const { connector: c } = connector(f);
-  const outcome = await c.connect(webReq(), budgetOf({ ms: 600_000 }));
-  assert.equal(outcome.kind, "connected");
-  const [remote] = f.remotes;
-  assert.equal(remote!.options.connectionRetryTimeout, NEW_SESSION_TIMEOUT_FLOOR_MS);
+  // 建连实例的 newSession 取下限 305 秒（剩余预算 600 秒），返回之后改为执行实例的 180 秒；执行与探测实例都是 180 秒（ADR 0052 分层表 ⑪）；
+  // 建第一个实例之前装好日志掩码
+  assert.deepStrictEqual(await connectWith({}, { ms: 600_000 }), {
+    outcome: CONNECTED, remotes: [remoteCall(305_000, WEB_ANDROID_CAPS, true)], attaches: attachesTo("0f0f-1"),
+    calls: ["installLogMasking", "remote", ...ESTABLISH_WEB], logs: [],
+  });
   assert.equal(NEW_SESSION_TIMEOUT_FLOOR_MS, 4 * 60_000 + 65_000);
-  for (const options of [remote!.options, ...f.attaches.map((a) => a.options)]) {
-    assert.equal(options.connectionRetryCount, 0);
-    assert.equal(options.logLevel, WDIO_LOG_LEVEL);
-    assert.equal(options.logLevel, "error");
-    assert.equal(options.enableDirectConnect, false);
-    assert.equal(options.protocol, "https");
-    assert.equal(options.hostname, "devicefarm-interactive-global.us-west-2.api.aws");
-    assert.equal(options.port, 443);
-    assert.equal(options.path, `/remote-endpoint/${TOKEN}`);
-    assert.equal(typeof options.transformRequest, "function");
-    assert.equal(typeof options.transformResponse, "function");
-  }
-  assert.deepEqual(remote!.options.capabilities, newSessionCapabilities(webReq()));
-  assert.deepEqual(f.attaches.map((a) => a.options.connectionRetryTimeout), [EXEC_REQUEST_TIMEOUT_MS, PROBE_TIMEOUT_MS]);
   assert.equal(EXEC_REQUEST_TIMEOUT_MS, 180_000);
-  assert.equal(PROBE_TIMEOUT_MS, EXEC_REQUEST_TIMEOUT_MS);  // 探测实例与执行实例同一个超时（ADR 0052 分层表 ⑪）
-  assert.deepEqual(f.attaches.map((a) => a.options.sessionId), ["0f0f-1", "0f0f-1"]);
-  assert.equal(f.calls[0], "installLogMasking", "建第一个实例之前装好日志掩码");
+  assert.equal(PROBE_TIMEOUT_MS, EXEC_REQUEST_TIMEOUT_MS);
+  assert.equal(WDIO_LOG_LEVEL, "error");
 });
 
 test("状态码钩子只有一份：三个实例的 transformResponse 都经守卫的 recordHttpStatus 记到请求选项上，错误对象经 httpStatusOf 读回", async () => {
@@ -188,7 +282,8 @@ test("状态码钩子只有一份：三个实例的 transformResponse 都经守�
   await connector(f).connector.connect(webReq(), budgetOf({ ms: 600_000 }));
   const hooks = [f.remotes[0]!.options, ...f.attaches.map((a) => a.options)]
     .map((o) => o.transformResponse as (r: { statusCode: number }, o: object) => unknown);
-  assert.equal(hooks.length, 3);
+  // 建连实例与两个 attach 各一个，都是函数
+  assert.deepStrictEqual(hooks.map((h) => typeof h), ["function", "function", "function"]);
   for (const [i, hook] of hooks.entries()) {
     const requestOptions = { method: "GET" };
     const response = { statusCode: 502 + i, body: {} };
@@ -200,84 +295,87 @@ test("状态码钩子只有一份：三个实例的 transformResponse 都经守�
 });
 
 test("建会话之后、探测实例建立之前，第一条会话命令由执行实例发出；网页目标另由执行实例设页面加载超时", async () => {
-  const web = fakeWdio();
-  await connector(web).connector.connect(webReq(), budgetOf({ ms: 600_000 }));
-  assert.deepEqual(web.calls, [
-    "installLogMasking", "remote", "attach1", "attach1.getContext", `attach1.setTimeout:${PAGE_LOAD_TIMEOUT_MS}`, "attach2",
-  ]);
-  assert.equal(web.attaches[0]!.options.connectionRetryTimeout, EXEC_REQUEST_TIMEOUT_MS, "attach1 是执行实例");
-
-  const app = fakeWdio();
-  await connector(app).connector.connect(appReq(), budgetOf({ ms: 600_000 }));
-  assert.deepEqual(app.calls, ["installLogMasking", "remote", "attach1", "attach1.getContext", "attach2"], "应用目标不设页面加载超时");
+  // attach1 是执行实例
+  assert.deepStrictEqual(await connectWith({}, { ms: 600_000 }), {
+    outcome: CONNECTED, remotes: [remoteCall(305_000, WEB_ANDROID_CAPS, true)], attaches: attachesTo("0f0f-1"),
+    calls: ["installLogMasking", "remote", ...ESTABLISH_WEB], logs: [],
+  });
+  assert.equal(PAGE_LOAD_TIMEOUT_MS, 150_000);
+  // 应用目标不设页面加载超时
+  assert.deepStrictEqual(await connectWith({}, { ms: 600_000 }, appReq()), {
+    outcome: CONNECTED, remotes: [remoteCall(305_000, ANDROID_APP_CAPS, true)], attaches: attachesTo("0f0f-1"),
+    calls: ["installLogMasking", "remote", ...ESTABLISH_APP], logs: [],
+  });
 });
 
 test("newSession 返回后，建连实例此后的单请求超时改为执行实例的值（iOS Safari 上 remote() 返回前它还会再发一条请求）", async () => {
-  const f = fakeWdio();
-  await connector(f).connector.connect(webReq("ios"), budgetOf({ ms: 30_000 }));
-  assert.equal(f.remotes[0]!.options.connectionRetryTimeout, 30_000, "newSession 本身被剩余预算封顶");
-  assert.equal(f.remotes[0]!.afterModifier.connectionRetryTimeout, EXEC_REQUEST_TIMEOUT_MS);
+  // newSession 本身被剩余预算封顶到 30 秒，返回之后改为执行实例的 180 秒
+  assert.deepStrictEqual(await connectWith({}, { ms: 30_000 }, webReq("ios")), {
+    outcome: connectedAs("ios", "UiAutomator2", "14"),
+    remotes: [remoteCall(30_000, {
+      platformName: "iOS", "appium:automationName": "XCUITest", "appium:newCommandTimeout": 900, browserName: "Safari",
+    }, true)],
+    attaches: attachesTo("0f0f-1"), calls: ["installLogMasking", "remote", ...ESTABLISH_WEB], logs: [],
+  });
 });
 
 test("未能设置页面加载超时只记日志、照常建好会话（它本就只是尽力而为）", async () => {
-  const f = fakeWdio({ pageLoadFails: true });
-  const { connector: c, logs } = connector(f);
-  assert.equal((await c.connect(webReq(), budgetOf({ ms: 600_000 }))).kind, "connected");
-  assert.equal(logs.length, 1);
-  assert.ok(logs[0]!.startsWith("worker: 未能设置页面加载超时"));
+  assert.deepStrictEqual(await connectWith({ pageLoadFails: true }, { ms: 600_000 }), {
+    outcome: CONNECTED, remotes: [remoteCall(305_000, WEB_ANDROID_CAPS, true)], attaches: attachesTo("0f0f-1"),
+    calls: ["installLogMasking", "remote", ...ESTABLISH_WEB],
+    logs: ["worker: 未能设置页面加载超时，导航只受单条命令的请求超时约束（不影响判定）：Error: not implemented"],
+  });
 });
 
 test("建好的会话交出执行实例、探测实例与会话回报的事实", async () => {
-  const f = fakeWdio({ capabilities: { platformName: "iOS", "appium:automationName": "XCUITest", platformVersion: "18.6" } });
-  const outcome = await connector(f).connector.connect(webReq("ios"), budgetOf({ ms: 600_000 }));
-  assert.equal(outcome.kind, "connected");
-  if (outcome.kind !== "connected") return;
-  assert.equal(outcome.session.automationName, "XCUITest");
-  assert.equal(outcome.session.platformVersion, "18.6");
-  assert.ok(outcome.session.exec !== undefined);
-  assert.ok((outcome.session as unknown as { probe?: unknown }).probe !== undefined);
+  const ios = { platformName: "iOS", "appium:automationName": "XCUITest", platformVersion: "18.6" };
+  // 会话对象带方法，按 outcomeOf 的要素比：会话回报的事实，执行实例是第一个 attach 交回的实例、探测实例是第二个
+  assert.deepStrictEqual(await connectWith({ capabilities: ios }, { ms: 600_000 }, webReq("ios")), {
+    outcome: connectedAs("ios", "XCUITest", "18.6"),
+    remotes: [remoteCall(305_000, {
+      platformName: "iOS", "appium:automationName": "XCUITest", "appium:newCommandTimeout": 900, browserName: "Safari",
+    }, true)],
+    attaches: attachesTo("0f0f-1", ios), calls: ["installLogMasking", "remote", ...ESTABLISH_WEB], logs: [],
+  });
 });
 
 // ---- newSession 的封顶与重试归因 ----
 
-async function connectWith(script: FakeWdioScript, remaining: { ms: number }, req: ConnectRequest = webReq()) {
-  const f = fakeWdio(script);
-  const outcome = await connector(f).connector.connect(req, budgetOf(remaining));
-  return { outcome, remotes: f.remotes, calls: f.calls };
-}
-
 const ACQUIRE_TIMED_OUT: ConnectOutcome = {
-  kind: "terminated", termination: { errorType: "acquire_timeout", message: ACQUIRE_TIMEOUT_MESSAGE },
+  kind: "terminated", termination: { errorType: "acquire_timeout", message: ACQUIRE_TIMEOUT },
+};
+/** 没有建成会话的 connect 的整份记录：只发了 remotes 列出的 newSession，没有 attach，也没有日志。 */
+const notConnected = (outcome: unknown, remotes: unknown[]) => ({
+  outcome, remotes, attaches: [], calls: ["installLogMasking", ...remotes.map(() => "remote")], logs: [],
+});
+/** 第一次 newSession 失败、重试一次建成的 connect 的整份记录：会话是第二次 newSession 建成的那一个。 */
+const RETRIED_AND_CONNECTED = {
+  outcome: CONNECTED,
+  remotes: [remoteCall(305_000, WEB_ANDROID_CAPS, false), remoteCall(305_000, WEB_ANDROID_CAPS, true)],
+  attaches: attachesTo("0f0f-2"), calls: ["installLogMasking", "remote", "remote", ...ESTABLISH_WEB], logs: [],
 };
 
 test("被剩余预算封顶的 newSession 客户端超时归 acquire_timeout，不重试", async () => {
-  const { outcome, remotes } = await connectWith({ newSession: [clientTimeoutError()] }, { ms: 60_000 });
-  assert.deepEqual(outcome, ACQUIRE_TIMED_OUT);
-  assert.equal(remotes.length, 1);
-  assert.equal(remotes[0]!.options.connectionRetryTimeout, 60_000);
+  assert.deepStrictEqual(await connectWith({ newSession: [clientTimeoutError()] }, { ms: 60_000 }),
+    notConnected(ACQUIRE_TIMED_OUT, [remoteCall(60_000, WEB_ANDROID_CAPS, false)]));
 });
 
 test("未封顶的客户端超时是瞬时失败：预算允许时只重试 newSession 一次，第二次的超时取当时的剩余预算", async () => {
   const remaining = { ms: 900_000 };
-  const ok = await connectWith({
+  // 第二次剩余 595 秒，仍取下限
+  assert.deepStrictEqual(await connectWith({
     newSession: [clientTimeoutError(), "ok"],
     onRemote: (attempt) => { if (attempt === 1) remaining.ms = 900_000 - NEW_SESSION_TIMEOUT_FLOOR_MS; },
-  }, remaining);
-  assert.equal(ok.outcome.kind, "connected");
-  assert.equal(ok.remotes.length, 2);
-  assert.equal(ok.remotes[0]!.options.connectionRetryTimeout, NEW_SESSION_TIMEOUT_FLOOR_MS);
-  assert.equal(ok.remotes[1]!.options.connectionRetryTimeout, NEW_SESSION_TIMEOUT_FLOOR_MS, "剩余 595 秒，仍取下限");
+  }, remaining), RETRIED_AND_CONNECTED);
 
-  const twice = await connectWith({ newSession: [clientTimeoutError(), clientTimeoutError()] }, { ms: 900_000 });
-  assert.deepEqual(twice.outcome, ACQUIRE_TIMED_OUT, "只重试一次，重试之后仍超时归 acquire_timeout");
-  assert.equal(twice.remotes.length, 2);
+  // 只重试一次，重试之后仍超时归 acquire_timeout
+  assert.deepStrictEqual(await connectWith({ newSession: [clientTimeoutError(), clientTimeoutError()] }, { ms: 900_000 }),
+    notConnected(ACQUIRE_TIMED_OUT, [remoteCall(305_000, WEB_ANDROID_CAPS, false), remoteCall(305_000, WEB_ANDROID_CAPS, false)]));
 
+  // 预算不够再重试一次
   const noBudget = { ms: 600_000 };
-  const exhausted = await connectWith({
-    newSession: [clientTimeoutError()], onRemote: () => { noBudget.ms = 0; },
-  }, noBudget);
-  assert.deepEqual(exhausted.outcome, ACQUIRE_TIMED_OUT, "预算不够再重试一次");
-  assert.equal(exhausted.remotes.length, 1);
+  assert.deepStrictEqual(await connectWith({ newSession: [clientTimeoutError()], onRemote: () => { noBudget.ms = 0; } }, noBudget),
+    notConnected(ACQUIRE_TIMED_OUT, [remoteCall(305_000, WEB_ANDROID_CAPS, false)]));
 });
 
 test("传输层失败（连接层错误、连接被拒、HTTP 502 / 503 / 504）同样只重试 newSession 一次", async () => {
@@ -285,9 +383,7 @@ test("传输层失败（连接层错误、连接被拒、HTTP 502 / 503 / 504）
   const refused = new Error('Unable to connect to "https://devicefarm-interactive-global.us-west-2.api.aws:443/remote-endpoint/x", make sure browser driver is running on that address.');
   const unavailable = Object.assign(new Error("WebDriverError: Service Unavailable"), { status: 503 });
   for (const failure of [reset, refused, unavailable]) {
-    const { outcome, remotes } = await connectWith({ newSession: [failure, "ok"] }, { ms: 900_000 });
-    assert.equal(outcome.kind, "connected", failure.message);
-    assert.equal(remotes.length, 2);
+    assert.deepStrictEqual(await connectWith({ newSession: [failure, "ok"] }, { ms: 900_000 }), RETRIED_AND_CONNECTED, failure.message);
   }
 });
 
@@ -299,9 +395,7 @@ test("newSession 的瞬时失败按守卫导出的同一份连接层错误码与
     ...[...GATEWAY_STATUS_CODES].map((status) => Object.assign(new Error("WebDriverError: Gateway"), { status })),
   ];
   for (const failure of failures) {
-    const { outcome, remotes } = await connectWith({ newSession: [failure, "ok"] }, { ms: 900_000 });
-    assert.equal(outcome.kind, "connected", failure.message);
-    assert.equal(remotes.length, 2, failure.message);
+    assert.deepStrictEqual(await connectWith({ newSession: [failure, "ok"] }, { ms: 900_000 }), RETRIED_AND_CONNECTED, failure.message);
   }
 });
 
@@ -310,12 +404,12 @@ test("设备单元拒装驱动辅助包：返回 replace_device（换不换台�
     "WebDriverError: An unknown server-side error occurred while processing the command. Original error: Failure " +
     `[INSTALL_FAILED_USER_RESTRICTED: Install canceled by user] when running "${ENDPOINT}/session" with method "POST" and args "{}"`,
   );
-  const { outcome, remotes } = await connectWith({ newSession: [refusal] }, { ms: 900_000 });
-  assert.equal(outcome.kind, "replace_device");
-  if (outcome.kind !== "replace_device") return;
-  assert.ok(outcome.reason.includes("INSTALL_FAILED_USER_RESTRICTED"));
-  assert.ok(!outcome.reason.includes(TOKEN) && !outcome.reason.includes("when running"));
-  assert.equal(remotes.length, 1);
+  // 原因只到服务端的报错为止：端点、令牌与请求参数都不在里面
+  assert.deepStrictEqual(await connectWith({ newSession: [refusal] }, { ms: 900_000 }), notConnected({
+    kind: "replace_device",
+    reason: "An unknown server-side error occurred while processing the command. Original error: Failure " +
+      "[INSTALL_FAILED_USER_RESTRICTED: Install canceled by user]",
+  }, [remoteCall(305_000, WEB_ANDROID_CAPS, false)]));
 });
 
 test("newSession 的非瞬时失败（服务端拒绝建会话、安装失败）归 precheck_failed，消息带脱敏后的服务端原因，不重试", async () => {
@@ -323,46 +417,64 @@ test("newSession 的非瞬时失败（服务端拒绝建会话、安装失败）
     `WebDriverError: An unknown server-side error occurred while processing the command. Original error: Could not install app from ${PRESIGNED} ` +
     `when running "${ENDPOINT}/session" with method "POST" and args "{\\"capabilities\\":{}}"`,
   ), { status: 500 });
-  const { outcome, remotes } = await connectWith({ newSession: [rejected] }, { ms: 900_000 }, appReq());
-  assert.equal(outcome.kind, "terminated");
-  if (outcome.kind !== "terminated") return;
-  assert.equal(outcome.termination.errorType, "precheck_failed");
-  assert.ok(outcome.termination.message.startsWith("设备未能建立执行测试所需的 Appium 会话：An unknown server-side error"));
-  assert.ok(!outcome.termination.message.includes(TOKEN));
-  assert.ok(!outcome.termination.message.includes("0123456789abcdef0123456789abcdef"), "预签名地址的签名已盖住");
-  assert.ok(!outcome.termination.message.includes("AKIAEXAMPLE"));
-  assert.equal(remotes.length, 1);
+  // 服务端原因去掉 webdriver 追加的「when running …」一段、脱敏、压成一行，再按码点截到 300 个（lib/error-text.mts 的缺省上限，截在
+  // 预签名地址中间）：截断点之前的 Credential 换成了 ***。预签名地址的签名与 webdriver 追加的那一段（端点与令牌在里面）在这个输入下
+  // 都落在截断点之后，这条用例看不出签名是否盖住、那一段是否切掉：签名的掩码由「真实运行：newSession 被服务端拒绝」一条守住，那一段
+  // 的切除由那一条与上面 replace_device 一条守住
+  assert.deepStrictEqual(await connectWith({ newSession: [rejected] }, { ms: 900_000 }, appReq()), notConnected({
+    kind: "terminated",
+    termination: {
+      errorType: "precheck_failed",
+      message: "设备未能建立执行测试所需的 Appium 会话：An unknown server-side error occurred while processing the command. " +
+        "Original error: Could not install app from https://gherkai-apps.s3.us-west-2.amazonaws.com/apps/9f2c/shop.apk" +
+        "?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=***&X-Amz-Date=20261030T000000Z&X-Amz-Expires=3600&X-Amz-SignedHeaders=h" +
+        "；请换一台设备后重试；应用目标请同时确认安装包能在这台设备上安装",
+    },
+  }, [remoteCall(305_000, ANDROID_APP_CAPS, false)]));
   assert.equal(newSessionRejectedMessage(""), "设备未能建立执行测试所需的 Appium 会话；请换一台设备后重试；应用目标请同时确认安装包能在这台设备上安装");
 });
 
 test("获取预算已中止（到期或进入终结）：不发 newSession，归 acquire_timeout；newSession 进行中中止同样归 acquire_timeout", async () => {
-  const f = fakeWdio();
   const b = budgetOf({ ms: 600_000 });
   b.controller.abort(new Error("finalizing"));
-  assert.deepEqual(await connector(f).connector.connect(webReq(), b), ACQUIRE_TIMED_OUT);
-  assert.ok(!f.calls.includes("remote"));
+  assert.deepStrictEqual(await connectRecord(fakeWdio(), b), notConnected(ACQUIRE_TIMED_OUT, []));
 
   const b2 = budgetOf({ ms: 600_000 });
   const g = fakeWdio({
     newSession: [new Error("WebDriverError: finalizing when running \"x\" with method \"POST\"")],
     onRemote: () => b2.controller.abort(new Error("finalizing")),
   });
-  assert.deepEqual(await connector(g).connector.connect(webReq(), b2), ACQUIRE_TIMED_OUT);
-  assert.equal(g.remotes.length, 1);
+  assert.deepStrictEqual(await connectRecord(g, b2), notConnected(ACQUIRE_TIMED_OUT, [remoteCall(305_000, WEB_ANDROID_CAPS, false)]));
 });
 
 test("newSession 之后的准备失败：先尽力删掉刚建好的 Appium 会话再抛出；预算已中止时不再发命令", async () => {
-  const f = fakeWdio({ firstCommandFails: true });
-  await assert.rejects(connector(f).connector.connect(webReq(), budgetOf({ ms: 600_000 })), /UND_ERR_CLOSED/);
-  assert.equal(f.calls.at(-1), "connect.deleteSession");
-  assert.ok(!f.calls.includes("attach2"), "第一条命令失败就不再建探测实例");
+  // 抛出的就是第一条会话命令的异常（同一个对象），没有挂归类标记
+  const rethrown = (failure: Error) => (e: unknown) => {
+    assert.deepStrictEqual({ same: e === failure, message: (e as Error).message, classification: readClassification(e) },
+      { same: true, message: "UND_ERR_CLOSED", classification: null });
+    return true;
+  };
+  const closed = new Error("UND_ERR_CLOSED");
+  const f = fakeWdio({ firstCommandFailure: closed });
+  const { connector: c, logs } = connector(f);
+  await assert.rejects(c.connect(webReq(), budgetOf({ ms: 600_000 })), rethrown(closed));
+  // 第一条命令失败就不再建探测实例
+  assert.deepStrictEqual({ ...recorded(f), calls: f.calls, logs }, {
+    remotes: [remoteCall(305_000, WEB_ANDROID_CAPS, true)], attaches: attachesTo("0f0f-1").slice(0, 1),
+    calls: ["installLogMasking", "remote", "attach1", "attach1.getContext", "connect.deleteSession"], logs: [],
+  });
 
   const b = budgetOf({ ms: 600_000 });
-  const g = fakeWdio({ firstCommandFails: true });
+  const closedLate = new Error("UND_ERR_CLOSED");
+  const g = fakeWdio({ firstCommandFailure: closedLate });
   const origAttach = g.entry.attach;
   g.entry.attach = (async (o: never) => { b.controller.abort(new Error("finalizing")); return origAttach(o); }) as never;
-  await assert.rejects(connector(g).connector.connect(webReq(), b));
-  assert.ok(!g.calls.includes("connect.deleteSession"));
+  const late = connector(g);
+  await assert.rejects(late.connector.connect(webReq(), b), rethrown(closedLate));
+  assert.deepStrictEqual({ ...recorded(g), calls: g.calls, logs: late.logs }, {
+    remotes: [remoteCall(305_000, WEB_ANDROID_CAPS, true)], attaches: attachesTo("0f0f-1").slice(0, 1),
+    calls: ["installLogMasking", "remote", "attach1", "attach1.getContext"], logs: [],
+  });
 });
 
 // ---- 生命周期通道的只读原语：重试一次（ADR 0052 决策 6 的只读白名单）----
@@ -373,12 +485,12 @@ const execTimeout = (): Error => Object.assign(
   new Error('WebDriverError: Request timed out! Consider increasing the "connectionRetryTimeout" option.'), { code: "ETIMEDOUT" },
 );
 
-/** 假的执行实例与探测实例：按命令名排好的失败依次抛出，之后照常返回；calls 记下每条发出的命令。 */
+/** 假的执行实例与探测实例：按命令名排好的失败依次抛出，之后照常返回；calls 记下每条发出的命令与它的全部实参（callOf）。 */
 function scriptedSession(failures: Record<string, Error[]> = {}, device: "android" | "ios" = "ios") {
   const calls: string[] = [];
   const queues = new Map(Object.entries(failures).map(([k, v]) => [k, [...v]]));
   const run = <T>(name: string, value: T) => async (...args: unknown[]): Promise<T> => {
-    calls.push(args.length > 0 ? `${name}:${String(args[0])}` : name);
+    calls.push(callOf(name, args));
     const next = queues.get(name)?.shift();
     if (next !== undefined) throw next;
     return value;
@@ -411,7 +523,7 @@ test("存活截图：连接层错误与 502 / 503 / 504 经探测实例重试一
   const second = statusError(502);
   const twice = scriptedSession({ "probe.takeScreenshot": [codeError("EPIPE"), second] });
   await assert.rejects(twice.session.probeScreenshot(), (e) => e === second);
-  assert.equal(twice.calls.length, 2, "只重试一次");
+  assert.deepStrictEqual(twice.calls, ["probe.takeScreenshot", "probe.takeScreenshot"], "只重试一次");
 });
 
 test("控件树：连接层错误与网关类状态码重试一次；截止信号已中止时不重试，超时不重试", async () => {
@@ -419,17 +531,19 @@ test("控件树：连接层错误与网关类状态码重试一次；截止信�
   assert.equal(await ok.session.pageSource(AbortSignal.timeout(5_000)), "<hierarchy/>");
   assert.deepEqual(ok.calls, ["exec.getPageSource", "exec.getPageSource"]);
 
-  const timeout = scriptedSession({ "exec.getPageSource": [execTimeout()] });
-  await assert.rejects(timeout.session.pageSource(AbortSignal.timeout(5_000)));
+  const slow = execTimeout();
+  const timeout = scriptedSession({ "exec.getPageSource": [slow] });
+  await assert.rejects(timeout.session.pageSource(AbortSignal.timeout(5_000)), (e) => e === slow);
   assert.deepEqual(timeout.calls, ["exec.getPageSource"]);
 
   // 第一次失败期间截止信号已中止（evidence 的采集预算到点）：不再发第二次
   const controller = new AbortController();
-  const late = scriptedSession({ "exec.getPageSource": [codeError("ECONNRESET")] });
+  const reset = codeError("ECONNRESET");
+  const late = scriptedSession({ "exec.getPageSource": [reset] });
   const exec = late.session.exec as unknown as { getPageSource: () => Promise<string> };
   const original = exec.getPageSource;
   exec.getPageSource = async () => { controller.abort(new Error("evidence 预算到点")); return original(); };
-  await assert.rejects(late.session.pageSource(controller.signal));
+  await assert.rejects(late.session.pageSource(controller.signal), (e) => e === reset);
   assert.deepEqual(late.calls, ["exec.getPageSource"]);
 });
 
@@ -442,12 +556,12 @@ test("为 evidence 读地址：列上下文与读地址各自对连接层错误�
 
   const switchFails = scriptedSession({ "exec.switchContext": [codeError("ECONNRESET")] });
   assert.deepEqual(await switchFails.session.readWebAddress(AbortSignal.timeout(5_000)), { missing: "error" });
-  assert.equal(switchFails.calls.filter((c) => c === "exec.switchContext:WEBVIEW_1").length, 1, "切换上下文不在只读白名单里");
+  assert.deepStrictEqual(switchFails.calls, ["exec.getContexts", "exec.switchContext:WEBVIEW_1"], "切换上下文不在只读白名单里");
 
   const timeout = scriptedSession({ "exec.getUrl": [execTimeout()] });
   assert.deepEqual(await timeout.session.readWebAddress(AbortSignal.timeout(5_000)), { missing: "error" });
-  assert.equal(timeout.calls.filter((c) => c === "exec.getUrl").length, 1);
-  assert.equal(timeout.calls.at(-1), "exec.switchContext:NATIVE_APP", "读完尽力切回原生上下文");
+  // 读地址只发一次，读完尽力切回原生上下文
+  assert.deepStrictEqual(timeout.calls, ["exec.getContexts", "exec.switchContext:WEBVIEW_1", "exec.getUrl", "exec.switchContext:NATIVE_APP"]);
 });
 
 test("读当前上下文：字符串原样返回，详细形态的对象取 id，认不出的形态为空字符串", async () => {
@@ -461,9 +575,10 @@ test("读当前上下文：字符串原样返回，详细形态的对象取 id�
 });
 
 test("执行前的会话丢失消息：说的是准备设备期间会话已结束、step 都没有执行，与执行中途的那句不同", () => {
-  assert.notEqual(SESSION_LOST_BEFORE_START_MESSAGE, SESSION_LOST_MESSAGE);
-  assert.ok(SESSION_LOST_BEFORE_START_MESSAGE.includes("准备设备"));
-  assert.ok(!SESSION_LOST_BEFORE_START_MESSAGE.includes("中途") && !SESSION_LOST_BEFORE_START_MESSAGE.includes("余下"));
+  assert.deepStrictEqual({ before: SESSION_LOST_BEFORE_START_MESSAGE, during: SESSION_LOST_MESSAGE }, {
+    before: "远程访问会话在准备设备时已结束，本 scope 的 step 都没有执行；请确认是否有人手动停止了会话，然后重新运行",
+    during: "远程访问会话在执行中途结束，本 scope 余下的 step 未执行；可缩短 scope 或检查是否有人手动停止了会话",
+  });
 });
 
 // ---- 失败种类与状态码（纯函数）----
@@ -496,20 +611,21 @@ interface ServerScript {
 let sessionSeq = 0;
 
 async function fakeWebDriver(script: ServerScript) {
-  const seen: string[] = [];
-  const bodies: Record<string, string> = {};
+  // keys 是按序的路由键（方法与路径尾），只供路由与 times 计数；requests 是收到的请求整份：方法、完整路径与请求体原文
+  const keys: string[] = [];
+  const requests: string[] = [];
   const sessionId = `5e55${(++sessionSeq).toString(16).padStart(4, "0")}-0000`;
   const server = http.createServer(async (req, res) => {
     // 请求体按字节收齐、严格解码：逐块拼成字符串会把跨两块的多字节字符拆坏
     const body = await streamText(req, `${req.method} ${req.url} 的请求体`);
     {
       const url = req.url ?? "";
+      requests.push(body === "" ? `${req.method} ${url}` : `${req.method} ${url} ${body}`);
       const tail = url.includes("/session/") ? url.slice(url.indexOf("/session/") + `/session/${sessionId}`.length) : url.endsWith("/session") ? "/session" : url.slice(url.lastIndexOf("/"));
       const key = `${req.method} ${tail === "" ? "/" : tail}`;
-      seen.push(key);
-      bodies[key] = body;
+      keys.push(key);
       const planned = script.routes?.[key];
-      const route = planned?.times === undefined || seen.filter((k) => k === key).length <= planned.times ? planned : undefined;
+      const route = planned?.times === undefined || keys.filter((k) => k === key).length <= planned.times ? planned : undefined;
       const reply = (status: number, value: unknown) => {
         res.writeHead(status, { "content-type": "application/json" });
         res.end(JSON.stringify({ value }));
@@ -531,11 +647,29 @@ async function fakeWebDriver(script: ServerScript) {
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const port = (server.address() as { port: number }).port;
   return {
-    sessionId, seen, bodies,
+    sessionId, requests,
     endpoint: `http://127.0.0.1:${port}/remote-endpoint/${TOKEN}`,
     close: () => new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); }),
   };
 }
+
+// 假服务端收到的请求的整份写法：方法、完整路径（端点路径之后是会话路由）与请求体原文
+const ENDPOINT_PATH = `/remote-endpoint/${TOKEN}`;
+/** 建会话的请求：webdriverio 把传入的能力集放进 alwaysMatch，firstMatch 是一个空对象。 */
+const newSessionRequest = (capabilities: Record<string, unknown>) =>
+  `POST ${ENDPOINT_PATH}/session ${JSON.stringify({ capabilities: { alwaysMatch: capabilities, firstMatch: [{}] } })}`;
+/** 会话之内的一次请求：route 是会话路径之后的部分，body 是请求体（没有请求体时不写）。 */
+const sessionRequest = (fake: { sessionId: string }, method: string, route: string, body?: unknown) =>
+  `${method} ${ENDPOINT_PATH}/session/${fake.sessionId}${route}${body === undefined ? "" : ` ${JSON.stringify(body)}`}`;
+/** 建连期间发出的请求：iOS Safari 会话上 remote() 返回前建连实例读一次当前上下文，执行实例的第一条会话命令也是读当前上下文，网页
+ *  目标再设页面加载超时（请求体只有 pageLoad 一项，取值是 ADR 0052 超时分层表的 150 秒），探测实例建好之后读一次当前上下文。 */
+const connectRequests = (fake: { sessionId: string }, capabilities: Record<string, unknown>) => [
+  newSessionRequest(capabilities),
+  ...["GET", "GET", "GET"].map((m) => sessionRequest(fake, m, "/context")),
+  sessionRequest(fake, "POST", "/timeouts", { pageLoad: 150_000 }),
+  sessionRequest(fake, "GET", "/context"),
+];
+const IOS_SAFARI_CAPS = { platformName: "iOS", "appium:automationName": "XCUITest", "appium:newCommandTimeout": 900, browserName: "Safari" };
 
 const IOS_SAFARI = { platformName: "iOS", browserName: "Safari", "appium:automationName": "XCUITest", platformVersion: "18.6" };
 const ANDROID_APP = { platformName: "Android", "appium:automationName": "UiAutomator2", platformVersion: "14" };
@@ -549,12 +683,16 @@ test("真实运行：iOS Safari 会话上 remote() 返回前由建连实例再�
   const base = { protocol: "http", hostname: u.hostname, port: Number(u.port), path: u.pathname, logLevel: WDIO_LOG_LEVEL, connectionRetryCount: 0 } as const;
   try {
     const connect = await wdioRemote({ ...base, connectionRetryTimeout: 300, capabilities: { platformName: "iOS", browserName: "Safari" } });
-    assert.deepEqual(fake.seen, ["POST /session", "GET /context"], "remote() 返回前建连实例读了一次当前上下文");
+    // remote() 返回前建连实例读了一次当前上下文
+    assert.deepStrictEqual(fake.requests,
+      [newSessionRequest({ platformName: "iOS", browserName: "Safari" }), sessionRequest(fake, "GET", "/context")]);
     const exec = await wdioAttach({ ...base, sessionId: connect.sessionId, capabilities: connect.capabilities, connectionRetryTimeout: 6_000 });
     const started = Date.now();
+    // 执行实例 6 秒的超时被连接池里建连实例的 0.3 秒切断；池的超时同属超时，不是连接层错误
     await assert.rejects(exec.getPageSource(), (e) => {
-      assert.equal((e as { code?: string }).code, "UND_ERR_HEADERS_TIMEOUT", "执行实例 6 秒的超时被连接池里建连实例的 0.3 秒切断");
-      assert.equal(commandFailureKind(e), "client_timeout", "池的超时同属超时，不是连接层错误");
+      assert.deepStrictEqual(webdriverErrorOf(e), requestFailed(
+        'WebDriverError: Request failed with error code UND_ERR_HEADERS_TIMEOUT when running "source" with method "GET"',
+        `${fake.endpoint}/session/${fake.sessionId}/source`, "UND_ERR_HEADERS_TIMEOUT", "client_timeout"));
       return true;
     });
     assert.ok(Date.now() - started < SLOW_MS);
@@ -573,23 +711,25 @@ test("真实运行：修正之后执行实例的长命令不被建连实例与�
     const outcome = await c.connect(webReq("ios", fake.endpoint), budgetOf({ ms: 300 }));
     assert.equal(outcome.kind, "connected");
     if (outcome.kind !== "connected") return;
-    assert.ok(wdioLogMaskingInstalled(), "建连之前装上了日志掩码");
-    // 建连期间发出的请求依次整份比对，设页面加载超时的那一个请求体只有 pageLoad 一项，取值是 ADR 0052 超时分层表的 150 秒
-    assert.deepStrictEqual({ seen: [...fake.seen], timeouts: jsonValue(fake.bodies["POST /timeouts"]!) },
-      { seen: ["POST /session", "GET /context", "GET /context", "GET /context", "POST /timeouts", "GET /context"],
-        timeouts: { pageLoad: 150_000 } });
+    assert.equal(wdioLogMaskingInstalled(), true, "建连之前装上了日志掩码");
+    // 建连期间发出的请求依次整份比对
+    assert.deepStrictEqual([...fake.requests], connectRequests(fake, IOS_SAFARI_CAPS));
     const session = outcome.session;
     assert.equal(await session.pageSource(AbortSignal.timeout(10_000)), "<hierarchy/>", "2.5 秒的命令在 6 秒的执行实例上完成");
 
     const started = Date.now();
     await assert.rejects(session.probeScreenshot(), (e) => {
-      assert.equal(commandFailureKind(e), "client_timeout");
+      assert.deepStrictEqual(webdriverErrorOf(e), requestFailed(`${TIMED_OUT} when running "screenshot" with method "GET"`,
+        `${fake.endpoint}/session/${fake.sessionId}/screenshot`, "ETIMEDOUT", "client_timeout"));
       return true;
     });
     assert.ok(Date.now() - started < SLOW_MS - 1_000, "探测实例在自己的 0.2 秒超时上结束");
     assert.equal(await session.pageSource(AbortSignal.timeout(10_000)), "<hierarchy/>", "探测实例超时之后执行实例照常");
     await session.deleteSession();
-    assert.equal(fake.seen.at(-1), "DELETE /");
+    assert.deepStrictEqual(fake.requests, [
+      ...connectRequests(fake, IOS_SAFARI_CAPS),
+      ...["/source", "/screenshot", "/source"].map((route) => sessionRequest(fake, "GET", route)), sessionRequest(fake, "DELETE", ""),
+    ]);
   } finally {
     await fake.close();
   }
@@ -604,7 +744,12 @@ test("真实运行：截止信号中止在途请求本身（不是放弃等待�
     assert.equal(outcome.kind, "connected");
     if (outcome.kind !== "connected") return;
     const started = Date.now();
-    await assert.rejects(outcome.session.pageSource(AbortSignal.timeout(150)));
+    // 中止的请求由 webdriver 报成请求超时
+    await assert.rejects(outcome.session.pageSource(AbortSignal.timeout(150)), (e) => {
+      assert.deepStrictEqual(webdriverErrorOf(e), requestFailed(`${TIMED_OUT} when running "source" with method "GET"`,
+        `${fake.endpoint}/session/${fake.sessionId}/source`, "ETIMEDOUT", "client_timeout"));
+      return true;
+    });
     assert.ok(Date.now() - started < 1_000);
     // 截止信号只约束 withDeadline 之下的调用链：之后同一实例上的命令不受影响
     const ok = await withDeadline(AbortSignal.timeout(5_000), () => outcome.session.exec.getContext());
@@ -630,16 +775,27 @@ test("真实运行：服务端非 2xx 的状态码经生产钩子记下、能从
     assert.equal(outcome.kind, "connected");
     if (outcome.kind !== "connected") return;
     const { exec } = outcome.session;
+    const at = (route: string) => `${fake.endpoint}/session/${fake.sessionId}/${route}`;
     await assert.rejects(exec.getPageSource(), (e) => {
-      assert.equal(httpStatusOf(e), 503);
-      assert.equal(commandFailureKind(e), "gateway");
+      assert.deepStrictEqual(webdriverErrorOf(e), responseFailed(
+        'WebDriverError: Service Unavailable when running "source" with method "GET"', at("source"), 503, "gateway"));
       return true;
     });
-    await assert.rejects(exec.takeScreenshot(), (e) => httpStatusOf(e) === 500 && commandFailureKind(e) === "server");
-    await assert.rejects(exec.getUrl(), (e) => httpStatusOf(e) === null && commandFailureKind(e) === "connection");
-    for (const key of ["GET /source", "GET /screenshot", "GET /url"]) {
-      assert.equal(fake.seen.filter((k) => k === key).length, 1, `${key} 只发一次，不重试`);
-    }
+    await assert.rejects(exec.takeScreenshot(), (e) => {
+      assert.deepStrictEqual(webdriverErrorOf(e),
+        responseFailed('WebDriverError: boom when running "screenshot" with method "GET"', at("screenshot"), 500, "server"));
+      return true;
+    });
+    await assert.rejects(exec.getUrl(), (e) => {
+      assert.deepStrictEqual(webdriverErrorOf(e), requestFailed(
+        'WebDriverError: Request failed with error code UND_ERR_SOCKET when running "url" with method "GET"', at("url"), "UND_ERR_SOCKET",
+        "connection"));
+      return true;
+    });
+    // 每条失败命令只发一次，不重试
+    assert.deepStrictEqual(fake.requests, [
+      newSessionRequest(ANDROID_APP_CAPS), ...["/context", "/source", "/screenshot", "/url"].map((route) => sessionRequest(fake, "GET", route)),
+    ]);
   } finally {
     await fake.close();
   }
@@ -663,9 +819,14 @@ test("真实运行：生命周期通道的只读原语遇到真实的 503、502 
     await session.probeScreenshot();
     assert.equal(await session.pageSource(AbortSignal.timeout(5_000)), "<hierarchy/>");
     assert.deepEqual(await session.readWebAddress(AbortSignal.timeout(5_000)), { url: "https://shop.example/" });
-    for (const key of ["GET /screenshot", "GET /source", "GET /contexts", "GET /url"]) {
-      assert.equal(fake.seen.filter((k) => k === key).length, 2, `${key} 重试一次`);
-    }
+    // 截图、控件树、上下文列表与读地址各重试一次；读地址前后切入网页上下文、切回原生上下文
+    assert.deepStrictEqual(fake.requests, [
+      ...connectRequests(fake, IOS_SAFARI_CAPS),
+      ...["/screenshot", "/screenshot", "/source", "/source", "/contexts", "/contexts"].map((route) => sessionRequest(fake, "GET", route)),
+      sessionRequest(fake, "POST", "/context", { name: "WEBVIEW_1" }),
+      sessionRequest(fake, "GET", "/url"), sessionRequest(fake, "GET", "/url"),
+      sessionRequest(fake, "POST", "/context", { name: "NATIVE_APP" }),
+    ]);
   } finally {
     await fake.close();
   }
@@ -675,8 +836,13 @@ test("真实运行：生命周期通道的只读原语遇到真实的 503、502 
     const outcome = await createAppiumConnector({ timeouts: SHORT, log: () => {} }).connect(webReq("ios", slow.endpoint), budgetOf({ ms: 600_000 }));
     assert.equal(outcome.kind, "connected");
     if (outcome.kind !== "connected") return;
-    await assert.rejects(outcome.session.probeScreenshot(), (e) => commandFailureKind(e) === "client_timeout");
-    assert.equal(slow.seen.filter((k) => k === "GET /screenshot").length, 1, "超时不重试");
+    await assert.rejects(outcome.session.probeScreenshot(), (e) => {
+      assert.deepStrictEqual(webdriverErrorOf(e), requestFailed(`${TIMED_OUT} when running "screenshot" with method "GET"`,
+        `${slow.endpoint}/session/${slow.sessionId}/screenshot`, "ETIMEDOUT", "client_timeout"));
+      return true;
+    });
+    assert.deepStrictEqual(slow.requests, [...connectRequests(slow, IOS_SAFARI_CAPS), sessionRequest(slow, "GET", "/screenshot")],
+      "超时不重试");
   } finally {
     await slow.close();
   }
@@ -691,13 +857,18 @@ test("真实运行：newSession 被服务端拒绝时，消息里的服务端原
     const outcome = await createAppiumConnector({ timeouts: SHORT, log: () => {} }).connect(
       { ...appReq(), endpoint: rejected.endpoint }, budgetOf({ ms: 600_000 }),
     );
-    assert.equal(outcome.kind, "terminated");
-    if (outcome.kind !== "terminated") return;
-    assert.equal(outcome.termination.errorType, "precheck_failed");
-    assert.ok(outcome.termination.message.includes("Could not download app from https://gherkai-apps.s3"));
-    assert.ok(!outcome.termination.message.includes(TOKEN));
-    assert.ok(!outcome.termination.message.includes("0123456789abcdef0123456789abcdef"));
-    assert.equal(rejected.seen.filter((k) => k === "POST /session").length, 1);
+    // 服务端原因里的预签名地址：凭据与签名换成 ***，其余参数照原样；端点与令牌不在消息里
+    assert.deepStrictEqual(outcome, {
+      kind: "terminated",
+      termination: {
+        errorType: "precheck_failed",
+        message: "设备未能建立执行测试所需的 Appium 会话：Could not download app from " +
+          "https://gherkai-apps.s3.us-west-2.amazonaws.com/apps/9f2c/shop.apk?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=***" +
+          "&X-Amz-Date=20261030T000000Z&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Signature=***" +
+          "；请换一台设备后重试；应用目标请同时确认安装包能在这台设备上安装",
+      },
+    });
+    assert.deepStrictEqual(rejected.requests, [newSessionRequest(ANDROID_APP_CAPS)]);
   } finally {
     await rejected.close();
   }
@@ -708,7 +879,7 @@ test("真实运行：newSession 被服务端拒绝时，消息里的服务端原
       { ...appReq(), endpoint: busy.endpoint }, budgetOf({ ms: 600_000 }),
     );
     assert.deepEqual(outcome, ACQUIRE_TIMED_OUT);
-    assert.equal(busy.seen.filter((k) => k === "POST /session").length, 2);
+    assert.deepStrictEqual(busy.requests, [newSessionRequest(ANDROID_APP_CAPS), newSessionRequest(ANDROID_APP_CAPS)]);
   } finally {
     await busy.close();
   }

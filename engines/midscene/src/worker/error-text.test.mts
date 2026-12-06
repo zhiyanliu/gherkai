@@ -50,21 +50,18 @@ test("errorText: null / undefined → \"Error\"（message 字段不留空）", (
 });
 
 test("errorText: 超长 message 截到上界，类型前缀不占额度（同 Nova 的 first[:300]）", () => {
-  assert.equal(errorText(new Error("x".repeat(500))).length, "Error: ".length + 300);
+  assert.equal(errorText(new Error("x".repeat(500))), "Error: " + "x".repeat(300));
 });
 
 test("oneLineError: 截断按码点——非 BMP 字符压在边界上也不会被切成孤立代理项", () => {
   // 按码元截（String.prototype.slice）时第 300 个码元正好是代理对的前半：切出的孤立代理项会一路传到
   // core，落 jobs/*.json 与报告页时 utf-8 编码直接抛，该 job 的判定明细/报告整体写不下去。
-  const got = oneLineError("x".repeat(299) + "😀" + "尾巴");
-  assert.equal([...got].length, 300, "上界按码点算");
-  assert.ok(got.endsWith("😀"), `边界上的字符要么整个留、要么整个丢：${JSON.stringify(got.slice(-3))}`);
-  assert.equal(Buffer.from(got, "utf8").toString("utf8"), got, "须能无损 utf-8 编码（孤立代理项在这里现形）");
+  // 上界按码点算：299 个 x 加整个 😀 恰是 300 个码点，边界上的字符整个留下，结果里没有孤立代理项
+  assert.equal(oneLineError("x".repeat(299) + "😀" + "尾巴"), "x".repeat(299) + "😀");
 });
 
 test("oneLineError: 隧道地址落在截断边界上也先脱敏再截（截在 userinfo 中间会丢掉 @、出口处的规则就抓不到）", () => {
   const pad = "x".repeat(280);
-  const out = oneLineError(`${pad} https://Ab12Cd34:XyZ09PqRsTuVw@h.ngrok.example/?lang=en`);
-  assert.ok(!out.includes("Ab12Cd34") && !out.includes("XyZ09"));
-  assert.ok(out.includes("https://***@"));
+  // userinfo 整段换成 ***、两段凭据都不出现，再截到 300 个码点
+  assert.equal(oneLineError(`${pad} https://Ab12Cd34:XyZ09PqRsTuVw@h.ngrok.example/?lang=en`), `${pad} https://***@h.ngrok`);
 });

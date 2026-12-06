@@ -9,8 +9,11 @@ import { BROWSER_SESSION_TIMEOUT, browserSessionTimeoutS } from "./surface-deskt
 const fixture = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, "..", "..", "..", "fixtures", "browser-session-timeout.json"), "utf-8"));
 
 test("余量与区间与共用夹具一致", () => {
-  assert.deepEqual([BROWSER_SESSION_TIMEOUT.marginS, BROWSER_SESSION_TIMEOUT.minS, BROWSER_SESSION_TIMEOUT.maxS],
-    [fixture.margin_s, fixture.min_s, fixture.max_s]);
+  // 余量 120 秒、区间 60 到 28800 秒，只写这一份：本侧的常量与夹具都与它相比（Nova 侧把它的常量与夹具相比），一侧改了值而另一侧没
+  // 跟上时，改这份字面量只能让其中一侧通过。job-timeout-cap.test.mts 引用这个常量，字面值在这里钉住
+  const timeout = { marginS: 120, minS: 60, maxS: 28800 };
+  assert.deepStrictEqual(BROWSER_SESSION_TIMEOUT, timeout);
+  assert.deepStrictEqual({ marginS: fixture.margin_s, minS: fixture.min_s, maxS: fixture.max_s }, timeout);
 });
 
 test("各用例：预算为空不传，其余向上取整加余量并夹在区间内", () => {

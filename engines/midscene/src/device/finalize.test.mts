@@ -238,16 +238,63 @@ function setup(opts: {
 
 const NO_HOOKS: FinalizeHooks = { deleteAppiumSession: null };
 
-function closedOf(h: { emitted: Emitted[] }) {
-  return h.emitted.filter((e) => e.type === "session_closed");
-}
+// ---- 期望里的字面量 ----
+
+const T0 = 1_000_000;  // 虚拟时钟的起点（FakeClock.t 的初值）
+const S1 = "arn:session:1";  // 假 Device Farm 的 Create 依次交回 arn:session:1、arn:session:2……
+const S2 = "arn:session:2";
+/** 会话名：gherkai:<run_id>:<scope 哈希>:<尝试序号>:<scope_id 编码>，按本文件的 RUN_ID 与 SCOPE_ID 写出。 */
+const nameOf = (attempt: number): string =>
+  `gherkai:20261030T120000Z-a1b2c3:9ebc89216c61a5ae:${attempt}:features%2Fshop.feature%3A%3ACheckout`;
+const createCall = (at: number, attempt: number): Call => ({ op: "create", at, arg: nameOf(attempt) });
+const getCall = (at: number, arn: string): Call => ({ op: "get", at, arg: arn });
+const stopCall = (at: number, arn: string): Call => ({ op: "stop", at, arg: arn });
+const listCall = (at: number, nextToken?: string): Call => ({ op: "listSessions", at, arg: nextToken });
+/** CHOICE 的设备描述（假 Create 的返回不带设备单元）；按名找回、列举结果里不带设备描述的会话只有平台。 */
+const PIXEL = { platform: "android", model: "Pixel 8", osVersion: "14", unit: null };
+const NO_DEVICE = { platform: "android", model: null, osVersion: null, unit: null };
+// 会话事件的线上形状（不含写完的时刻）；写出的事件经 writtenAt(时刻, 事件) 加上 at，写失败的事件（setup 的 failed）不带 at
+const sessionOpened = (sessionId: string, attempt: number, origin: "created" | "discovered", device: object = PIXEL) =>
+  ({ type: "session_opened", scopeId: SCOPE_ID, sessionId, name: nameOf(attempt), origin, device });
+const attemptedOpened = (attempt: number) =>
+  ({ type: "session_opened", scopeId: SCOPE_ID, sessionId: null, name: nameOf(attempt), origin: "attempted" });
+const sessionClosed = (sessionId: string, attempt: number, release: "confirmed" | "unconfirmed", observedS: number | null) =>
+  ({ type: "session_closed", scopeId: SCOPE_ID, sessionId, name: nameOf(attempt), release, observedS });
+const attemptedClosed = (attempt: number) =>
+  ({ type: "session_closed", scopeId: SCOPE_ID, sessionId: null, name: nameOf(attempt), release: "unconfirmed", observedS: null });
+const writtenAt = (at: number, event: object) => ({ ...event, at });
+const RELEASED = { releaseFailed: false, sessionEventLost: false };
+const RELEASE_FAILED = { releaseFailed: true, sessionEventLost: false };
+const LOST_BEFORE_START_MESSAGE = "远程访问会话在准备设备时已结束，本 scope 的 step 都没有执行；请确认是否有人手动停止了会话，然后重新运行";
+const logUnknown = (attempt: number): string =>
+  `worker: 建立远程访问会话的请求没有得到完整的回应（会话名 ${nameOf(attempt)}），会话是否已建立未知，之后按会话名核对：Error: socket hang up`;
+const logTimedOut = (attempt: number): string =>
+  `worker: 建立远程访问会话的请求在等待时间内没有返回（会话名 ${nameOf(attempt)}），会话是否已建立未知，之后按会话名核对`;
+const logUnverified = (attempt: number): string =>
+  `worker: 建会话请求（会话名 ${nameOf(attempt)}）的结果没能核实，可能留下了仍在计费的远程访问会话，请在设备控制台按这个会话名核对并手动停止`;
+const logFound = (arn: string): string =>
+  `worker: 按会话名找到了一个结果未知的建会话请求所建立的远程访问会话 ${arn}，这个会话不会用于执行，随即停止它`;
+const logStopFailed = (arn: string, cause: string): string => `worker: 停止远程访问会话 ${arn} 时出错，补查一次状态：${cause}`;
+const logUnconfirmed = (attempt: number, arn: string): string =>
+  `worker: 远程访问会话 ${nameOf(attempt)}（${arn}）未能确认停止，可能仍在计费，请在设备控制台核对并手动停止`;
+const logEventLost = (type: string, attempt: number): string =>
+  `worker: 会话事件 ${type} 未能发出（退出码将为 1），需要时请在设备控制台按会话名 ${nameOf(attempt)} 核对：Error: socket hang up`;
+
+/** 校验函数：抛出物恰是 Error（不是它的子类），说明是这一整句。 */
+const exactError = (message: string) => (e: unknown): true => {
+  assert.deepStrictEqual(e instanceof Error ? { type: e.constructor, message: e.message } : e, { type: Error, message });
+  return true;
+};
+// setup 的获取预算在进入终结时中止的原因；终结开始之后获取侧再发调用时被拒的说明
+const FINALIZING = "finalizing";
+const ACQUIRE_STOPPED = "获取设备已停止：正在释放远程访问会话";
 
 // ---- 两条路径的次序 ----
 
 test("正常路径：destroy、上传之后，deleteSession 先于终结核对与释放，session_closed 发完才返回，调用方随后发 scope_done、排空", async () => {
   const h = setup();
-  const pendingName = await h.pendingAttempt();
-  const s = await h.open();
+  await h.pendingAttempt();
+  await h.open();
   const order: string[] = [];
   h.farm.getImpl = async (arn) => { order.push(`get:${arn}`); return { status: "RUNNING" }; };
   h.farm.stopImpl = async (arn) => { order.push(`stop:${arn}`); return { arn, status: "STOPPING" }; };
@@ -256,19 +303,21 @@ test("正常路径：destroy、上传之后，deleteSession 先于终结核对�
   order.push("destroy", "upload");                                   // 调用方：Midscene 侧收尾与有界上传
   const out = await h.clock.run(h.finalizer.finalize("normal", { deleteAppiumSession: async () => { order.push("deleteSession"); } }));
   order.push("scope_done", "drain");                                  // 调用方：释放之后才发 scope_done、再排空
-  // 释放阶段先发出 Get，attempted 一对随后与释放并行写出（它与 Stop 的交错次序不作约定），真实会话的 session_closed 排在两者之后
-  const parallel = [`stop:${s.arn}`, "session_opened:attempted", "session_closed:unconfirmed"];
-  assert.deepEqual(order.filter((o) => !parallel.includes(o)), [
+  // 释放阶段先发出 Get，attempted 一对随后与释放并行写出，真实会话的 session_closed 排在两者之后。attempted 一对与 Stop 的交错
+  // 次序在设计上不作约定；这个用例的输入（虚拟时钟、即时返回的假 Device Farm 与事件出口）把它固定为下面这一种
+  assert.deepStrictEqual(order, [
     "destroy", "upload",
-    `get:${s.arn}`, "deleteSession",
-    "listSessions", `get:${s.arn}`,
+    `get:${S1}`, "deleteSession",
+    "listSessions", `get:${S1}`,
+    "session_opened:attempted", `stop:${S1}`, "session_closed:unconfirmed",
     "session_closed:confirmed",
     "scope_done", "drain",
   ]);
-  assert.deepEqual(order.slice(6, 9).sort(), [...parallel].sort());
-  assert.ok(order.indexOf("session_opened:attempted") < order.indexOf("session_closed:unconfirmed"));
-  assert.equal(out.releaseFailed, true);                              // 有一个 attempted 的尝试
-  assert.ok(h.emitted.some((e) => e.name === pendingName && e.origin === "attempted"));
+  assert.deepStrictEqual(out, RELEASE_FAILED);                        // 有一个 attempted 的尝试
+  assert.deepStrictEqual(h.emitted, [
+    writtenAt(T0, sessionOpened(S1, 2, "created")), writtenAt(T0, attemptedOpened(1)), writtenAt(T0, attemptedClosed(1)),
+    writtenAt(T0, sessionClosed(S1, 2, "confirmed", 0)),
+  ]);
 });
 
 test("正常路径：远程访问会话已是 STOPPING / COMPLETED 时不调 deleteSession、不发 Stop，直接确认", async () => {
@@ -279,10 +328,9 @@ test("正常路径：远程访问会话已是 STOPPING / COMPLETED 时不调 del
     let deleted = 0;
     const out = await h.clock.run(h.finalizer.finalize("normal", { deleteAppiumSession: async () => { deleted++; } }));
     assert.equal(deleted, 0, status);
-    assert.equal(h.farm.ops("stop").length, 0, status);
-    assert.equal(h.farm.ops("get").length, 1, status);
-    assert.equal(out.releaseFailed, false);
-    assert.equal(closedOf(h)[0].release, "confirmed");
+    assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, S1)], status);
+    assert.deepStrictEqual(out, RELEASED, status);
+    assert.deepStrictEqual(h.emitted, [writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0, sessionClosed(S1, 1, "confirmed", 0))], status);
   }
 });
 
@@ -294,17 +342,18 @@ test("正常路径：查状态失败时照常 deleteSession（状态未知不跳
   let deleted = 0;
   const out = await h.clock.run(h.finalizer.finalize("normal", { deleteAppiumSession: async () => { deleted++; } }));
   assert.equal(deleted, 1);
-  assert.equal(h.farm.ops("stop").length, 1);
-  assert.equal(out.releaseFailed, false);
+  assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, S1), getCall(T0, S1), stopCall(T0, S1)]);
+  assert.deepStrictEqual(out, RELEASED);
 });
 
 test("正常路径：deleteSession 不返回时至多等 5 秒，不阻塞 Stop", async () => {
   const h = setup();
   await h.open();
-  const t0 = h.clock.t;
   const out = await h.clock.run(h.finalizer.finalize("normal", { deleteAppiumSession: () => never() }));
-  assert.equal(out.releaseFailed, false);
-  assert.equal(h.farm.ops("stop")[0].at - t0, DELETE_SESSION_TIMEOUT_MS);
+  assert.deepStrictEqual(out, RELEASED);
+  assert.equal(DELETE_SESSION_TIMEOUT_MS, 5_000);
+  // deleteSession 等满 5 秒之后照常释放
+  assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, S1), getCall(T0 + 5_000, S1), stopCall(T0 + 5_000, S1)]);
 });
 
 test("正常路径：查状态不响应中止时至多等 5 秒，照常 deleteSession 并释放", async () => {
@@ -313,12 +362,11 @@ test("正常路径：查状态不响应中止时至多等 5 秒，照常 deleteS
   let gets = 0;
   h.farm.getImpl = async () => { gets++; return gets === 1 ? never() : { status: "RUNNING" }; };
   const deletedAt: number[] = [];
-  const t0 = h.clock.t;
   const out = await h.clock.run(h.finalizer.finalize("normal", { deleteAppiumSession: async () => { deletedAt.push(h.clock.t); } }));
-  assert.deepEqual(deletedAt, [t0 + FINALIZE_GET_TIMEOUT_MS]);
-  assert.equal(h.farm.ops("stop").length, 1);
-  assert.equal(closedOf(h)[0].release, "confirmed");
-  assert.equal(out.releaseFailed, false);
+  assert.deepStrictEqual(deletedAt, [T0 + 5_000]);
+  assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, S1), getCall(T0 + 5_000, S1), stopCall(T0 + 5_000, S1)]);
+  assert.deepStrictEqual(h.emitted, [writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0 + 5_000, sessionClosed(S1, 1, "confirmed", 5))]);
+  assert.deepStrictEqual(out, RELEASED);
 });
 
 test("中断路径：不调 deleteSession（即使给了钩子），也不为它查状态", async () => {
@@ -327,8 +375,8 @@ test("中断路径：不调 deleteSession（即使给了钩子），也不为它
   let deleted = 0;
   const out = await h.clock.run(h.finalizer.finalize("interrupt", { deleteAppiumSession: async () => { deleted++; } }));
   assert.equal(deleted, 0);
-  assert.equal(h.farm.ops("get").length, 1);                          // 只有释放阶段的那一次
-  assert.equal(out.releaseFailed, false);
+  assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, S1), stopCall(T0, S1)]);  // 只有释放阶段的那一次 Get
+  assert.deepStrictEqual(out, RELEASED);
 });
 
 // ---- Stop 规则（ADR 0051 决策 5）----
@@ -343,10 +391,9 @@ test("Stop 规则：先 Get；排队、准备与 RUNNING 等一切不是 STOPPIN
     await h.open();
     h.farm.getImpl = async () => ({ status });
     const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-    assert.equal(h.farm.ops("stop").length, stops, status);
-    assert.ok(h.farm.ops("get")[0].at <= (h.farm.ops("stop")[0]?.at ?? Infinity), status);
-    assert.equal(out.releaseFailed, false, status);
-    assert.equal(closedOf(h)[0].release, "confirmed", status);
+    assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, S1), ...Array(stops).fill(stopCall(T0, S1))], status);
+    assert.deepStrictEqual(out, RELEASED, status);
+    assert.deepStrictEqual(h.emitted, [writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0, sessionClosed(S1, 1, "confirmed", 0))], status);
   }
 });
 
@@ -355,8 +402,8 @@ test("Stop 规则：Get 失败时照常发 Stop，Stop 返回体为 STOPPING 即
   await h.open();
   h.farm.getImpl = async () => { throw sdkError("InternalServiceException", 500); };
   const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-  assert.equal(h.farm.ops("stop").length, 1);
-  assert.equal(out.releaseFailed, false);
+  assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, S1), stopCall(T0, S1)]);
+  assert.deepStrictEqual(out, RELEASED);
 });
 
 test("Stop 规则：Stop 报错补查一次 Get，读到 COMPLETED 即确认，不再发 Stop", async () => {
@@ -366,26 +413,27 @@ test("Stop 规则：Stop 报错补查一次 Get，读到 COMPLETED 即确认，�
   h.farm.getImpl = async () => ({ status: statuses.shift() });
   h.farm.stopImpl = async () => { throw sdkError("ArgumentException", 400, "Invalid parameter RemoteAccessSession"); };
   const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-  assert.equal(h.farm.ops("stop").length, 1);
-  assert.equal(h.farm.ops("get").length, 2);
-  assert.equal(out.releaseFailed, false);
-  assert.equal(closedOf(h)[0].release, "confirmed");
+  assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, S1), stopCall(T0, S1), getCall(T0, S1)]);
+  assert.deepStrictEqual(out, RELEASED);
+  assert.deepStrictEqual(h.emitted, [writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0, sessionClosed(S1, 1, "confirmed", 0))]);
 });
 
 test("Stop 规则：Stop 报错且补查仍未停止时退避后再 Stop 一次、再补查，至多两次 Stop；仍未确认记 unconfirmed", async () => {
   const h = setup();
-  const s = await h.open();
+  await h.open();
   h.farm.getImpl = async () => ({ status: "RUNNING" });
   h.farm.stopImpl = async () => { throw sdkError("InternalServiceException", 500); };
   const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-  assert.equal(h.farm.ops("stop").length, 2);
-  assert.equal(h.farm.ops("get").length, 3);
-  assert.equal(out.releaseFailed, true);
-  const closed = closedOf(h);
-  assert.equal(closed.length, 1);
-  assert.equal(closed[0].sessionId, s.arn);
-  assert.equal(closed[0].release, "unconfirmed");
-  assert.ok(h.logs.some((l) => l.includes(s.name)));
+  // 第二次 Stop 在退避 2 秒之后
+  assert.deepStrictEqual(h.farm.calls, [
+    createCall(T0, 1), getCall(T0, S1), stopCall(T0, S1), getCall(T0, S1), stopCall(T0 + 2_000, S1), getCall(T0 + 2_000, S1),
+  ]);
+  assert.deepStrictEqual(out, RELEASE_FAILED);
+  assert.deepStrictEqual(h.emitted, [writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0 + 2_000, sessionClosed(S1, 1, "unconfirmed", 0))]);
+  assert.deepStrictEqual(h.logs, [
+    logStopFailed(S1, "InternalServiceException: InternalServiceException"), logStopFailed(S1, "InternalServiceException: InternalServiceException"),
+    logUnconfirmed(1, S1),
+  ]);
 });
 
 test("Stop 规则：确认只认 STOPPING / COMPLETED——Stop 成功但返回体与补查都是 RUNNING，不算确认", async () => {
@@ -394,8 +442,8 @@ test("Stop 规则：确认只认 STOPPING / COMPLETED——Stop 成功但返回�
   h.farm.getImpl = async () => ({ status: "RUNNING" });
   h.farm.stopImpl = async (arn) => ({ arn, status: "RUNNING" });
   const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-  assert.equal(out.releaseFailed, true);
-  assert.equal(closedOf(h)[0].release, "unconfirmed");
+  assert.deepStrictEqual(out, RELEASE_FAILED);
+  assert.deepStrictEqual(h.emitted, [writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0 + 2_000, sessionClosed(S1, 1, "unconfirmed", 0))]);
 });
 
 // ---- 终结四阶段的截止线（各阶段开始时取定）----
@@ -405,77 +453,77 @@ test("截止线：各调用按单次超时中止——释放阶段 Get 5 秒、S
   await h.open();
   h.farm.getImpl = (_arn, signal) => hang(signal);
   h.farm.stopImpl = (_arn, signal) => hang(signal);
-  const t0 = h.clock.t;
   const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-  const rel = (op: string) => h.farm.ops(op).map((c) => c.at - t0);
-  assert.deepEqual(rel("get"), [0, FINALIZE_GET_TIMEOUT_MS + STOP_CALL_TIMEOUT_MS, 15_000 + STOP_CALL_TIMEOUT_MS]);
-  assert.deepEqual(rel("stop"), [FINALIZE_GET_TIMEOUT_MS, 15_000]);
-  assert.ok(h.clock.t - t0 <= FINALIZE_RELEASE_MS);
-  assert.equal(out.releaseFailed, true);
+  assert.deepStrictEqual({ FINALIZE_GET_TIMEOUT_MS, STOP_CALL_TIMEOUT_MS, FINALIZE_RELEASE_MS }, {
+    FINALIZE_GET_TIMEOUT_MS: 5_000, STOP_CALL_TIMEOUT_MS: 3_000, FINALIZE_RELEASE_MS: 25_000,
+  });
+  // Get 5 秒超时、Stop 3 秒超时、补查 5 秒超时、退避 2 秒、再 Stop、再补查
+  assert.deepStrictEqual(h.farm.calls, [
+    createCall(T0, 1), getCall(T0, S1), stopCall(T0 + 5_000, S1), getCall(T0 + 8_000, S1), stopCall(T0 + 15_000, S1), getCall(T0 + 18_000, S1),
+  ]);
+  assert.equal(h.clock.t, T0 + 23_000);                               // 最后一次补查到时即结束，在 25 秒的截止线之内
+  assert.deepStrictEqual(out, RELEASE_FAILED);
   // 没有发出 Stop 之前的那一段不计；observedS 的止点是第一次发出 Stop 的时刻
-  assert.equal(typeof closedOf(h)[0].observedS, "number");
+  assert.deepStrictEqual(h.emitted, [writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0 + 23_000, sessionClosed(S1, 1, "unconfirmed", 5))]);
 });
 
 test("截止线：调用不响应中止时由阶段兜底——等在途 Create 10 秒、终结核对 5 秒、释放 25 秒，依次接续", async () => {
   const h = setup();
-  const s = await h.open();
+  await h.open();
   h.farm.createImpl = () => never();                                  // 在途、永不返回的 Create
   void h.sessions.create(CHOICE, h.budget());
   await settle();
-  const inflightName = h.farm.ops("create").at(-1)!.arg as string;
   h.farm.listSessionsImpl = () => never();
   h.farm.getImpl = () => never();
-  const t0 = h.clock.t;
   const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-  const t1 = t0 + FINALIZE_AWAIT_CREATE_MS;
-  const t2 = t1 + FINALIZE_RECONCILE_MS;
-  const t3 = t2 + FINALIZE_RELEASE_MS;
-  assert.equal(h.farm.ops("listSessions")[0].at, t1);                // 阶段 1 到线，在途的 Create 记为结果未知
-  const attempted = h.emitted.filter((e) => e.name === inflightName);
-  assert.deepEqual(attempted.map((e) => [e.type, e.at]), [["session_opened", t2], ["session_closed", t2]]);
-  assert.equal(h.farm.ops("get")[0].at, t2);
-  const closed = closedOf(h).find((e) => e.sessionId === s.arn)!;
-  assert.equal(closed.at, t3);
-  assert.equal(closed.release, "unconfirmed");
-  assert.equal(closed.observedS, null);                               // 没发出 Stop、也没确认：缺失记 null，不记 0
-  assert.equal(h.clock.t, t3);
-  assert.equal(out.releaseFailed, true);
+  assert.deepStrictEqual({ FINALIZE_AWAIT_CREATE_MS, FINALIZE_RECONCILE_MS }, { FINALIZE_AWAIT_CREATE_MS: 10_000, FINALIZE_RECONCILE_MS: 5_000 });
+  // 阶段 1 在第 10 秒到线，在途的 Create 记为结果未知，随即列举；终结核对在第 15 秒到线，随后释放
+  assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), createCall(T0, 2), listCall(T0 + 10_000), getCall(T0 + 15_000, S1)]);
+  // 释放在第 40 秒到线；没发出 Stop、也没确认：observedS 缺失记 null，不记 0
+  assert.deepStrictEqual(h.emitted, [
+    writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0 + 15_000, attemptedOpened(2)), writtenAt(T0 + 15_000, attemptedClosed(2)),
+    writtenAt(T0 + 40_000, sessionClosed(S1, 1, "unconfirmed", null)),
+  ]);
+  assert.equal(h.clock.t, T0 + 40_000);
+  assert.deepStrictEqual(out, RELEASE_FAILED);
 });
 
 test("截止线：attempted 事件的写出不推迟释放——事件出口每条要 10 秒时，Stop 仍在等在途 Create、终结核对与一次 Get 的上限之内发出", async () => {
   const h = setup({ emitDelayMs: () => 10_000 });
-  const s = await h.open();
+  await h.open();
   h.farm.createImpl = () => never();                                  // 在途、永不返回的 Create：阶段 1 到线后记为待核
   void h.sessions.create(CHOICE, h.budget());
   await settle();
-  const inflightName = h.farm.ops("create").at(-1)!.arg as string;
-  const t0 = h.clock.t;
   const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-  const stopAt = h.farm.ops("stop")[0].at;
-  assert.ok(stopAt - t0 <= FINALIZE_AWAIT_CREATE_MS + FINALIZE_RECONCILE_MS + FINALIZE_GET_TIMEOUT_MS, `Stop 在 ${stopAt - t0} 毫秒时才发出`);
-  // 事件的相对次序不变：attempted 一对排在真实会话的 session_closed 之前，后者仍在它自己的 session_opened 之后
-  assert.deepEqual(h.emitted.map((e) => [e.type, e.sessionId ?? e.name, e.origin ?? e.release]), [
-    ["session_opened", s.arn, "created"],
-    ["session_opened", inflightName, "attempted"], ["session_closed", inflightName, "unconfirmed"],
-    ["session_closed", s.arn, "confirmed"],
+  // 进入终结时已是第 10 秒（open 等第一条事件写完）；Stop 在第 20 秒发出，即进入终结之后 10 秒，在等在途 Create、终结核对与一次
+  // Get 的上限（20 秒）之内
+  assert.deepStrictEqual(h.farm.calls, [
+    createCall(T0, 1), createCall(T0 + 10_000, 2), listCall(T0 + 20_000), getCall(T0 + 20_000, S1), stopCall(T0 + 20_000, S1),
   ]);
-  assert.equal(out.releaseFailed, true);
+  // 事件的相对次序不变：attempted 一对排在真实会话的 session_closed 之前，后者仍在它自己的 session_opened 之后
+  assert.deepStrictEqual(h.emitted, [
+    writtenAt(T0 + 10_000, sessionOpened(S1, 1, "created")),
+    writtenAt(T0 + 30_000, attemptedOpened(2)), writtenAt(T0 + 40_000, attemptedClosed(2)),
+    writtenAt(T0 + 50_000, sessionClosed(S1, 1, "confirmed", 20)),
+  ]);
+  assert.deepStrictEqual(out, RELEASE_FAILED);
 });
 
 test("截止线：attempted 事件写出期间释放截止线照常到点——到线之后才返回的 Stop 不再改结论", async () => {
   const h = setup({ emitDelayMs: (e) => (e.origin === "attempted" ? FINALIZE_RELEASE_MS + 10_000 : 0) });
-  const s = await h.open();
+  await h.open();
   await h.pendingAttempt();
   h.farm.getImpl = async () => ({ status: "RUNNING" });
   h.farm.stopImpl = (arn) => h.clock.timers.sleep(FINALIZE_RELEASE_MS + 2_000)   // 不响应中止，释放截止线之后才返回 STOPPING
     .then(() => ({ arn, status: "STOPPING" }));
-  const t0 = h.clock.t;
   const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-  const stops = h.farm.ops("stop");
-  assert.equal(stops.length, 1);
-  assert.ok(stops[0].at - t0 <= FINALIZE_RECONCILE_MS + FINALIZE_GET_TIMEOUT_MS, `Stop 在 ${stops[0].at - t0} 毫秒时才发出`);
-  assert.equal(closedOf(h).find((e) => e.sessionId === s.arn)!.release, "unconfirmed");
-  assert.equal(out.releaseFailed, true);
+  // 唯一一次 Stop 随即发出，不等 attempted 一对写完
+  assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), createCall(T0, 2), listCall(T0), getCall(T0, S1), stopCall(T0, S1)]);
+  assert.deepStrictEqual(h.emitted, [
+    writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0 + 35_000, attemptedOpened(2)), writtenAt(T0 + 35_000, attemptedClosed(2)),
+    writtenAt(T0 + 35_000, sessionClosed(S1, 1, "unconfirmed", 0)),
+  ]);
+  assert.deepStrictEqual(out, RELEASE_FAILED);
 });
 
 test("截止线：释放阶段全部会话并行、共享一条截止线（两个都不响应也只等 25 秒）", async () => {
@@ -483,11 +531,13 @@ test("截止线：释放阶段全部会话并行、共享一条截止线（两�
   await h.open();
   await h.open();
   h.farm.getImpl = () => never();
-  const t0 = h.clock.t;
   await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-  assert.equal(h.clock.t - t0, FINALIZE_RELEASE_MS);
-  assert.deepEqual(h.farm.ops("get").map((c) => c.at - t0), [0, 0]);
-  assert.deepEqual(closedOf(h).map((e) => e.release), ["unconfirmed", "unconfirmed"]);
+  assert.equal(h.clock.t, T0 + 25_000);
+  assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), createCall(T0, 2), getCall(T0, S1), getCall(T0, S2)]);
+  assert.deepStrictEqual(h.emitted, [
+    writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0, sessionOpened(S2, 2, "created")),
+    writtenAt(T0 + 25_000, sessionClosed(S1, 1, "unconfirmed", null)), writtenAt(T0 + 25_000, sessionClosed(S2, 2, "unconfirmed", null)),
+  ]);
 });
 
 test("阶段 1：在途的 Create 在等待窗口内返回即登记 ARN、发 session_opened(created)，与其他会话一样释放并确认，不发 attempted", async () => {
@@ -495,16 +545,14 @@ test("阶段 1：在途的 Create 在等待窗口内返回即登记 ARN、发 se
   h.farm.createImpl = (input) => h.clock.timers.sleep(4_000).then(() => ({ arn: "arn:late", name: input.name, status: "PENDING" }));
   const creating = h.sessions.create(CHOICE, h.budget());
   await h.clock.advance(1_000);
-  const t0 = h.clock.t;
   const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-  const got = await creating;
-  assert.ok(got.ok);
-  assert.deepEqual(h.emitted.map((e) => [e.type, e.sessionId, e.origin ?? e.release]), [
-    ["session_opened", "arn:late", "created"], ["session_closed", "arn:late", "confirmed"],
+  assert.deepStrictEqual(await creating, { ok: true, value: { arn: "arn:late", name: nameOf(1), createRequestedAt: T0, device: PIXEL } });
+  assert.deepStrictEqual(h.emitted, [
+    writtenAt(T0 + 4_000, sessionOpened("arn:late", 1, "created")), writtenAt(T0 + 4_000, sessionClosed("arn:late", 1, "confirmed", 0)),
   ]);
-  assert.equal(h.farm.ops("get")[0].at - t0, 3_000);
-  assert.equal(out.releaseFailed, false);
-  assert.equal(h.farm.ops("create").length, 1);
+  // 进入终结 3 秒后 Create 返回，释放阶段随即开始
+  assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0 + 4_000, "arn:late"), stopCall(T0 + 4_000, "arn:late")]);
+  assert.deepStrictEqual(out, RELEASED);
 });
 
 test("阶段 1：在途的 Create 在窗口内带 ARN 返回、session_opened(created) 的写出越过 10 秒时，已登记的会话不再记为待核——只有 created / confirmed 一对", async () => {
@@ -512,15 +560,14 @@ test("阶段 1：在途的 Create 在窗口内带 ARN 返回、session_opened(cr
   h.farm.createImpl = (input) => h.clock.timers.sleep(2_000).then(() => ({ arn: "arn:late", name: input.name, status: "PENDING" }));
   const creating = h.sessions.create(CHOICE, h.budget());
   await settle();
-  const t0 = h.clock.t;
   const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-  assert.ok((await h.clock.run(creating)).ok);
-  assert.deepEqual(h.emitted.map((e) => [e.type, e.sessionId, e.origin ?? e.release]), [
-    ["session_opened", "arn:late", "created"], ["session_closed", "arn:late", "confirmed"],
+  assert.deepStrictEqual(await h.clock.run(creating), { ok: true, value: { arn: "arn:late", name: nameOf(1), createRequestedAt: T0, device: PIXEL } });
+  assert.deepStrictEqual(h.emitted, [
+    writtenAt(T0 + 11_000, sessionOpened("arn:late", 1, "created")), writtenAt(T0 + 11_000, sessionClosed("arn:late", 1, "confirmed", 0)),
   ]);
-  assert.equal(h.farm.ops("listSessions").length, 0);                 // 没有待核：终结核对不列举
-  assert.equal(h.farm.ops("get")[0].at - t0, 2_000);                  // 阶段 1 等到登记即结束，不等事件写完
-  assert.equal(out.releaseFailed, false);
+  // 没有待核：终结核对不列举；阶段 1 等到登记（第 2 秒）即结束，不等事件写完
+  assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0 + 2_000, "arn:late"), stopCall(T0 + 2_000, "arn:late")]);
+  assert.deepStrictEqual(out, RELEASED);
 });
 
 test("终结核对先按名找回了会话、在途的 Create 随后带同一 ARN 返回：这个 ARN 只有一条 session_opened(discovered) 与一条 session_closed", async () => {
@@ -533,18 +580,19 @@ test("终结核对先按名找回了会话、在途的 Create 随后带同一 AR
   h.farm.listSessionsImpl = async () => ({ remoteAccessSessions: [{ arn: "arn:same", name, status: "PENDING" }] });
   const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
   await h.clock.run(creating);
-  assert.deepEqual(h.emitted.map((e) => [e.type, e.sessionId, e.origin ?? e.release]), [
-    ["session_opened", "arn:same", "discovered"], ["session_closed", "arn:same", "confirmed"],
+  assert.deepStrictEqual(h.emitted, [
+    writtenAt(T0 + 11_000, sessionOpened("arn:same", 1, "discovered", NO_DEVICE)), writtenAt(T0 + 11_000, sessionClosed("arn:same", 1, "confirmed", 1)),
   ]);
-  assert.equal(out.releaseFailed, false);
+  assert.deepStrictEqual(out, RELEASED);
 });
 
 test("终结核对按名找回之后，原 Create 晚到的结果未知（连接中断、返回却没带 ARN）不再记为待核——只有 discovered / confirmed 一对，不发 attempted、不判释放失败", async () => {
-  const outcomes: Array<[string, () => Promise<RemoteAccessSession>]> = [
-    ["连接中断", async () => { throw connectionReset(); }],
-    ["没带 ARN", async () => ({ status: "PENDING" })],
+  const found = "；已按会话名找到同名的远程访问会话 arn:same，随其余会话一并释放";
+  const outcomes: Array<[string, () => Promise<RemoteAccessSession>, string]> = [
+    ["连接中断", async () => { throw connectionReset(); }, `worker: 建立远程访问会话的请求没有得到完整的回应：Error: socket hang up（会话名 ${nameOf(1)}）${found}`],
+    ["没带 ARN", async () => ({ status: "PENDING" }), `worker: 建立远程访问会话的请求返回了，但没有带会话 ARN（会话名 ${nameOf(1)}）${found}`],
   ];
-  for (const [label, late] of outcomes) {
+  for (const [label, late, lateLog] of outcomes) {
     const h = setup({ emitDelayMs: (e) => (e.origin === "discovered" ? 1_000 : 0) });
     h.farm.createImpl = () => h.clock.timers.sleep(FINALIZE_AWAIT_CREATE_MS + 500).then(late);  // 命中之后、核对结束之前落定
     const creating = h.sessions.create(CHOICE, h.budget()).then(() => null, (e: unknown) => e);
@@ -553,17 +601,13 @@ test("终结核对按名找回之后，原 Create 晚到的结果未知（连接
     h.farm.listSessionsImpl = async () => ({ remoteAccessSessions: [{ arn: "arn:same", name, status: "PENDING" }] });
     const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
     await h.clock.run(creating);
-    assert.deepEqual(h.emitted.map((e) => [e.type, e.sessionId, e.origin ?? e.release]), [
-      ["session_opened", "arn:same", "discovered"], ["session_closed", "arn:same", "confirmed"],
+    assert.deepStrictEqual(h.emitted, [
+      writtenAt(T0 + 11_000, sessionOpened("arn:same", 1, "discovered", NO_DEVICE)), writtenAt(T0 + 11_000, sessionClosed("arn:same", 1, "confirmed", 1)),
     ], label);
-    assert.equal(out.releaseFailed, false, label);
+    assert.deepStrictEqual(out, RELEASED, label);
     assert.deepEqual([...h.sessions.registry.pending.keys()], [], label);
     // 日志给出失败原因、会话名与找回的会话 ARN，不写内部的登记状态，也不要人手动停止（这个会话由释放阶段停止）
-    const line = h.logs.find((l) => l.includes(name) && l.includes("arn:same"));
-    assert.ok(line, h.logs.join("\n"));
-    assert.ok(line.includes(label === "连接中断" ? "socket hang up" : "没有带会话 ARN"), line);
-    assert.match(line, /随其余会话一并释放$/, label);
-    assert.doesNotMatch(line, /待核|手动停止/, label);
+    assert.deepStrictEqual(h.logs, [logTimedOut(1), logFound("arn:same"), lateLog], label);
   }
 });
 
@@ -573,24 +617,23 @@ test("终结核对结束之后才以结果未知落定的 Create：不再记为�
     .then(() => { throw connectionReset(); });
   const creating = h.sessions.create(CHOICE, h.budget()).then(() => null, (e: unknown) => e);
   await settle();
-  const name = h.farm.ops("create").at(-1)!.arg as string;
   const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-  assert.ok((await h.clock.run(creating)) instanceof Error);
+  exactError(ACQUIRE_STOPPED)(await h.clock.run(creating));
   await settle();
   assert.deepEqual([...h.sessions.registry.pending.keys()], []);
-  assert.deepEqual(h.emitted.map((e) => [e.type, e.name, e.origin ?? e.release]), [
-    ["session_opened", name, "attempted"], ["session_closed", name, "unconfirmed"],
+  assert.deepStrictEqual(h.emitted, [writtenAt(T0 + 10_000, attemptedOpened(1)), writtenAt(T0 + 10_000, attemptedClosed(1))]);
+  // 晚到的失败只记一行，说已按结果未知上报，不再说之后按会话名核对
+  assert.deepStrictEqual(h.logs, [
+    logTimedOut(1), logUnverified(1),
+    `worker: 建立远程访问会话的请求没有得到完整的回应（会话名 ${nameOf(1)}），这次尝试在收尾时已按结果未知上报，` +
+      "请在设备控制台按这个会话名核对并手动停止：Error: socket hang up",
   ]);
-  const late = h.logs.filter((l) => l.includes(name) && l.includes("socket hang up"));
-  assert.equal(late.length, 1, h.logs.join("\n"));
-  assert.match(late[0], /已按结果未知上报/);
-  assert.doesNotMatch(late[0], /之后按会话名核对/);
-  assert.equal(out.releaseFailed, true);
+  assert.deepStrictEqual(out, RELEASE_FAILED);
 });
 
 test("阶段 1 到线后的 Create 在终结核对结束之后才带 ARN 返回：只记日志，不登记、不发 session_opened，仍按一对 attempted 上报", async () => {
   const h = setup();
-  const s = await h.open();
+  await h.open();
   let resolveLate: (v: RemoteAccessSession) => void = () => {};
   h.farm.createImpl = (input) => new Promise<RemoteAccessSession>((resolve) => {   // 不响应中止，由测试决定何时返回
     resolveLate = (v) => resolve({ ...v, name: input.name });
@@ -598,7 +641,6 @@ test("阶段 1 到线后的 Create 在终结核对结束之后才带 ARN 返回�
   const b = h.budget();
   const creating = h.sessions.create(CHOICE, b).then(() => null, (e: unknown) => e);
   await settle();
-  const lateName = h.farm.ops("create").at(-1)!.arg as string;
   h.farm.getImpl = async () => {                                      // 释放阶段（阶段 3）期间才返回
     resolveLate({ arn: "arn:late", status: "PENDING" });
     await settle();
@@ -607,16 +649,19 @@ test("阶段 1 到线后的 Create 在终结核对结束之后才带 ARN 返回�
   const finalizing = h.finalizer.finalize("interrupt", NO_HOOKS);
   b.abort();
   const out = await h.clock.run(finalizing);
-  assert.ok((await h.clock.run(creating)) instanceof Error);
+  exactError(FINALIZING)(await h.clock.run(creating));
   await settle();
-  assert.equal(h.emitted.filter((e) => e.type === "session_opened" && e.sessionId === "arn:late").length, 0);
   assert.equal(h.sessions.registry.sessions.has("arn:late"), false);
-  assert.deepEqual(h.emitted.filter((e) => e.name === lateName).map((e) => [e.type, e.origin ?? e.release]), [
-    ["session_opened", "attempted"], ["session_closed", "unconfirmed"],
+  // arn:late 没有 session_opened；这次尝试仍按一对 attempted 上报，真实会话只有 arn:session:1
+  assert.deepStrictEqual(h.emitted, [
+    writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0 + 10_000, attemptedOpened(2)), writtenAt(T0 + 10_000, attemptedClosed(2)),
+    writtenAt(T0 + 15_000, sessionClosed(S1, 1, "confirmed", 15)),
   ]);
-  assert.deepEqual(closedOf(h).filter((e) => e.sessionId !== null).map((e) => e.sessionId), [s.arn]);
-  assert.ok(h.logs.some((l) => l.includes(lateName) && l.includes("arn:late")));
-  assert.equal(out.releaseFailed, true);
+  assert.deepStrictEqual(h.logs, [
+    logTimedOut(2), logUnverified(2),
+    `worker: 建立远程访问会话的请求在等待时间之后才返回（会话名 ${nameOf(2)}，会话 arn:late），已按结果未知上报，请在设备控制台按这个会话名核对并手动停止`,
+  ]);
+  assert.deepStrictEqual(out, RELEASE_FAILED);
 });
 
 test("终结核对按名找回之后，原 Create 在终结核对结束之后才带同一 ARN 返回：日志说明这个会话随其余会话一并释放，不发第二条 session_opened，只有 discovered / confirmed 一对", async () => {
@@ -638,18 +683,18 @@ test("终结核对按名找回之后，原 Create 在终结核对结束之后才
   const finalizing = h.finalizer.finalize("interrupt", NO_HOOKS);
   b.abort();
   const out = await h.clock.run(finalizing);
-  assert.ok((await h.clock.run(creating)) instanceof Error);
+  exactError(FINALIZING)(await h.clock.run(creating));
   await settle();
   assert.equal(h.sessions.registry.attemptedFrozen, true);
-  assert.deepEqual(h.emitted.map((e) => [e.type, e.sessionId, e.origin ?? e.release]), [
-    ["session_opened", "arn:same", "discovered"], ["session_closed", "arn:same", "confirmed"],
+  assert.deepStrictEqual(h.emitted, [
+    writtenAt(T0 + 10_000, sessionOpened("arn:same", 1, "discovered", NO_DEVICE)), writtenAt(T0 + 15_000, sessionClosed("arn:same", 1, "confirmed", 5)),
   ]);
-  assert.equal(out.releaseFailed, false);
-  const late = h.logs.filter((l) => l.includes("等待时间之后才返回"));
-  assert.equal(late.length, 1, h.logs.join("\n"));
-  assert.ok(late[0].includes(name) && late[0].includes("arn:same"), late[0]);
-  assert.match(late[0], /这个会话已按会话名找到，随其余会话一并释放$/);
-  assert.ok(!h.logs.some((l) => l.includes("手动停止")), h.logs.join("\n"));
+  assert.deepStrictEqual(out, RELEASED);
+  // 不要人手动停止：这个会话由释放阶段停止
+  assert.deepStrictEqual(h.logs, [
+    logTimedOut(1), logFound("arn:same"),
+    `worker: 建立远程访问会话的请求在等待时间之后才返回（会话名 ${nameOf(1)}，会话 arn:same），这个会话已按会话名找到，随其余会话一并释放`,
+  ]);
 });
 
 test("进入终结之后不再发新的 Create：重试等待中的获取随之停下，失败的那次尝试按待核处理", async () => {
@@ -661,11 +706,11 @@ test("进入终结之后不再发新的 Create：重试等待中的获取随之�
   const finalizing = h.finalizer.finalize("interrupt", NO_HOOKS);
   b.abort();                                                          // 接缝进入终结时中止获取预算
   const out = await h.clock.run(finalizing);
-  assert.ok((await h.clock.run(creating)) instanceof Error);
+  exactError(FINALIZING)(await h.clock.run(creating));
   await h.clock.advance(60_000);
-  assert.equal(h.farm.ops("create").length, 1);
-  assert.equal(out.releaseFailed, true);
-  assert.deepEqual(h.emitted.map((e) => [e.type, e.origin ?? e.release]), [["session_opened", "attempted"], ["session_closed", "unconfirmed"]]);
+  assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), listCall(T0)]);
+  assert.deepStrictEqual(out, RELEASE_FAILED);
+  assert.deepStrictEqual(h.emitted, [writtenAt(T0, attemptedOpened(1)), writtenAt(T0, attemptedClosed(1))]);
 });
 
 // ---- 待核尝试 ----
@@ -679,16 +724,16 @@ test("终结核对：按名列举（含分页）命中待核尝试即发 session
     : { remoteAccessSessions: [{ arn: "arn:orphan", name, status: "PENDING_CONCURRENCY" }] };
   h.farm.getImpl = async () => ({ status: "PENDING_CONCURRENCY" });
   h.farm.stopImpl = (arn) => h.clock.timers.sleep(600).then(() => ({ arn, status: "STOPPING" }));
-  const t0 = h.clock.t;
   const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-  assert.deepEqual(h.farm.ops("listSessions").map((c) => c.arg), [undefined, "p2"]);
-  assert.deepEqual(h.emitted.map((e) => [e.type, e.sessionId, e.origin ?? e.release]), [
-    ["session_opened", "arn:orphan", "discovered"], ["session_closed", "arn:orphan", "confirmed"],
+  // 排队中的会话也发 Stop
+  assert.deepStrictEqual(h.farm.calls, [
+    createCall(T0, 1), listCall(T0 + 30_000), listCall(T0 + 30_000, "p2"), getCall(T0 + 30_000, "arn:orphan"), stopCall(T0 + 30_000, "arn:orphan"),
   ]);
-  assert.equal(h.farm.ops("stop")[0].arg, "arn:orphan");             // 排队中的会话也发 Stop
-  assert.equal(closedOf(h)[0].observedS, (h.farm.ops("stop")[0].at - t0) / 1000);
-  assert.equal(closedOf(h)[0].observedS, 0);
-  assert.equal(out.releaseFailed, false);
+  // 发现即发出 Stop，observedS 为 0
+  assert.deepStrictEqual(h.emitted, [
+    writtenAt(T0 + 30_000, sessionOpened("arn:orphan", 1, "discovered", NO_DEVICE)), writtenAt(T0 + 30_600, sessionClosed("arn:orphan", 1, "confirmed", 0)),
+  ]);
+  assert.deepStrictEqual(out, RELEASED);
 });
 
 test("终结核对扫到分页结束：首页已命中待核名字，后页同名的会话同样登记、由释放阶段停止，各恰一条 session_closed", async () => {
@@ -700,13 +745,15 @@ test("终结核对扫到分页结束：首页已命中待核名字，后页同�
     return { remoteAccessSessions: [{ arn: "arn:dupB", name, status: "PENDING" }] };
   };
   const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-  assert.deepEqual(h.farm.ops("listSessions").map((c) => c.arg), [undefined, "p2", "p3"]);
-  assert.deepEqual(h.farm.ops("stop").map((c) => c.arg).sort(), ["arn:dupA", "arn:dupB"]);
-  assert.deepEqual(h.emitted.map((e) => [e.type, e.sessionId, e.origin ?? e.release]), [
-    ["session_opened", "arn:dupA", "discovered"], ["session_opened", "arn:dupB", "discovered"],
-    ["session_closed", "arn:dupA", "confirmed"], ["session_closed", "arn:dupB", "confirmed"],
+  assert.deepStrictEqual(h.farm.calls, [
+    createCall(T0, 1), listCall(T0), listCall(T0, "p2"), listCall(T0, "p3"),
+    getCall(T0, "arn:dupA"), getCall(T0, "arn:dupB"), stopCall(T0, "arn:dupA"), stopCall(T0, "arn:dupB"),
   ]);
-  assert.equal(out.releaseFailed, false);
+  assert.deepStrictEqual(h.emitted, [
+    writtenAt(T0, sessionOpened("arn:dupA", 1, "discovered", NO_DEVICE)), writtenAt(T0, sessionOpened("arn:dupB", 1, "discovered", NO_DEVICE)),
+    writtenAt(T0, sessionClosed("arn:dupA", 1, "confirmed", 0)), writtenAt(T0, sessionClosed("arn:dupB", 1, "confirmed", 0)),
+  ]);
+  assert.deepStrictEqual(out, RELEASED);
 });
 
 test("终结核对扫到分页结束也不越过 5 秒截止线：分页不断时到线即停，到线前扫到的同名会话都登记并释放，已命中的名字不发 attempted", async () => {
@@ -719,28 +766,30 @@ test("终结核对扫到分页结束也不越过 5 秒截止线：分页不断�
     return h.clock.timers.sleep(2_000, signal)
       .then(() => ({ remoteAccessSessions: [{ arn: `arn:dup${page}`, name, status: "RUNNING" }], nextToken: `p${page + 1}` }));
   };
-  const t0 = h.clock.t;
   const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-  assert.deepEqual(h.farm.ops("listSessions").map((c) => c.at - t0), [0, 2_000, 4_000]);
-  assert.equal(h.farm.ops("get")[0].at - t0, FINALIZE_RECONCILE_MS);
-  assert.deepEqual(h.emitted.map((e) => [e.type, e.sessionId, e.origin ?? e.release]), [
-    ["session_opened", "arn:dup1", "discovered"], ["session_opened", "arn:dup2", "discovered"],
-    ["session_closed", "arn:dup1", "confirmed"], ["session_closed", "arn:dup2", "confirmed"],
+  // 每页 2 秒，第三页在第 5 秒的截止线上被中止，释放随即开始
+  assert.deepStrictEqual(h.farm.calls, [
+    createCall(T0, 1), listCall(T0), listCall(T0 + 2_000, "p2"), listCall(T0 + 4_000, "p3"),
+    getCall(T0 + 5_000, "arn:dup1"), getCall(T0 + 5_000, "arn:dup2"), stopCall(T0 + 5_000, "arn:dup1"), stopCall(T0 + 5_000, "arn:dup2"),
   ]);
-  assert.equal(out.releaseFailed, false);
+  assert.deepStrictEqual(h.emitted, [
+    writtenAt(T0 + 2_000, sessionOpened("arn:dup1", 1, "discovered", NO_DEVICE)), writtenAt(T0 + 4_000, sessionOpened("arn:dup2", 1, "discovered", NO_DEVICE)),
+    writtenAt(T0 + 5_000, sessionClosed("arn:dup1", 1, "confirmed", 3)), writtenAt(T0 + 5_000, sessionClosed("arn:dup2", 1, "confirmed", 1)),
+  ]);
+  assert.deepStrictEqual(out, RELEASED);
 });
 
 test("终结核对：列举扫完也没命中，待核不被排除——发一对 attempted（sessionId 为 null，只带会话名），以未确认结束", async () => {
   const h = setup();
-  const name = await h.pendingAttempt();
+  await h.pendingAttempt();
   const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-  assert.equal(h.farm.ops("listSessions").length, 1);
-  assert.deepEqual(h.emitted.map(({ at: _at, ...e }) => e), [
-    { type: "session_opened", scopeId: SCOPE_ID, sessionId: null, name, origin: "attempted" },
-    { type: "session_closed", scopeId: SCOPE_ID, sessionId: null, name, release: "unconfirmed", observedS: null },
+  assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), listCall(T0)]);
+  assert.deepStrictEqual(h.emitted, [
+    { type: "session_opened", scopeId: SCOPE_ID, sessionId: null, name: nameOf(1), origin: "attempted", at: T0 },
+    { type: "session_closed", scopeId: SCOPE_ID, sessionId: null, name: nameOf(1), release: "unconfirmed", observedS: null, at: T0 },
   ]);
-  assert.equal(out.releaseFailed, true);
-  assert.ok(h.logs.some((l) => l.includes(name)));
+  assert.deepStrictEqual(out, RELEASE_FAILED);
+  assert.deepStrictEqual(h.logs, [logUnknown(1), logUnverified(1)]);
 });
 
 test("终结核对：分页没扫完（下一页出错）视为未核对，待核照样发 attempted", async () => {
@@ -751,9 +800,9 @@ test("终结核对：分页没扫完（下一页出错）视为未核对，待�
     throw sdkError("InternalServiceException", 500);
   };
   const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-  assert.equal(h.farm.ops("listSessions").length, 2);
-  assert.equal(h.emitted.filter((e) => e.origin === "attempted").length, 1);
-  assert.equal(out.releaseFailed, true);
+  assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), listCall(T0), listCall(T0, "p2")]);
+  assert.deepStrictEqual(h.emitted, [writtenAt(T0, attemptedOpened(1)), writtenAt(T0, attemptedClosed(1))]);
+  assert.deepStrictEqual(out, RELEASE_FAILED);
 });
 
 test("终结核对：到线之后才返回的列举页不再登记（这个名字已按 attempted 上报，再登记会多出一个不释放的会话）", async () => {
@@ -764,15 +813,15 @@ test("终结核对：到线之后才返回的列举页不再登记（这个名�
   const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
   await h.clock.advance(10_000);
   assert.equal(h.sessions.registry.sessions.has("arn:late-orphan"), false);
-  assert.deepEqual(h.emitted.map((e) => [e.type, e.origin ?? e.release]), [["session_opened", "attempted"], ["session_closed", "unconfirmed"]]);
-  assert.equal(out.releaseFailed, true);
+  assert.deepStrictEqual(h.emitted, [writtenAt(T0 + 5_000, attemptedOpened(1)), writtenAt(T0 + 5_000, attemptedClosed(1))]);
+  assert.deepStrictEqual(out, RELEASE_FAILED);
 });
 
 test("没有待核尝试时终结核对不调列举", async () => {
   const h = setup();
   await h.open();
   await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-  assert.equal(h.farm.ops("listSessions").length, 0);
+  assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, S1), stopCall(T0, S1)]);
 });
 
 // ---- 每会话恰一条 session_closed、只进入一次 ----
@@ -782,18 +831,19 @@ test("去重：换台留下的会话与执行所用的会话各恰一条 session
   const first = await h.open();
   await h.clock.advance(10_000);
   await h.clock.run(h.sessions.retire(first.arn));                    // Get 为 RUNNING、Stop 返回体 STOPPING：已确认
-  const retiredAt = h.farm.ops("stop")[0].at;
   await h.clock.advance(30_000);
-  const second = await h.open();
-  const getsBefore = h.farm.ops("get").length;                        // 换台时的 Get 不算
+  await h.open();
   const out = await h.clock.run(h.finalizer.finalize("normal", NO_HOOKS));
-  assert.deepEqual(h.farm.ops("get").slice(getsBefore).map((c) => c.arg), [second.arn]);
-  const closed = closedOf(h);
-  assert.deepEqual(closed.map((e) => [e.sessionId, e.release]), [[first.arn, "confirmed"], [second.arn, "confirmed"]]);
-  const opened = h.emitted.filter((e) => e.type === "session_opened");
-  assert.equal(closed[0].observedS, (retiredAt - (opened[0].at as number)) / 1000);
-  assert.equal(closed[0].observedS, 10);
-  assert.equal(out.releaseFailed, false);
+  // 换台时的 Get / Stop 之后，释放阶段只查执行所用的会话
+  assert.deepStrictEqual(h.farm.calls, [
+    createCall(T0, 1), getCall(T0 + 10_000, S1), stopCall(T0 + 10_000, S1), createCall(T0 + 40_000, 2), getCall(T0 + 40_000, S2), stopCall(T0 + 40_000, S2),
+  ]);
+  // 换台留下的会话从 Create 返回到换台时发出 Stop 共 10 秒
+  assert.deepStrictEqual(h.emitted, [
+    writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0 + 40_000, sessionOpened(S2, 2, "created")),
+    writtenAt(T0 + 40_000, sessionClosed(S1, 1, "confirmed", 10)), writtenAt(T0 + 40_000, sessionClosed(S2, 2, "confirmed", 0)),
+  ]);
+  assert.deepStrictEqual(out, RELEASED);
 });
 
 test("不重复 Stop：换台侧对被替换会话的 Get 在途时进入终结，换台侧不再发 Stop、不再据返回体记确认，由释放阶段发唯一一条", async () => {
@@ -809,9 +859,10 @@ test("不重复 Stop：换台侧对被替换会话的 Get 在途时进入终结�
   };
   await h.clock.run(h.sessions.retire(first.arn));
   const out = await h.clock.run(fin.p!);
-  assert.deepEqual(h.farm.ops("stop").map((c) => c.arg), [first.arn]);
-  assert.deepEqual(closedOf(h).map((e) => [e.sessionId, e.release]), [[first.arn, "confirmed"]]);
-  assert.equal(out.releaseFailed, false);
+  // 换台侧的 Get 之后不再发 Stop；释放阶段 Get 一次、Stop 一次
+  assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, S1), getCall(T0, S1), stopCall(T0, S1)]);
+  assert.deepStrictEqual(h.emitted, [writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0, sessionClosed(S1, 1, "confirmed", 0))]);
+  assert.deepStrictEqual(out, RELEASED);
 });
 
 test("Stop 在途时进入终结：换台侧已发出的 Stop 不撤回，释放阶段照常先 Get——读到 STOPPING 即确认、不再发 Stop，仍为 RUNNING 则再发一次 Stop", async () => {
@@ -834,23 +885,25 @@ test("Stop 在途时进入终结：换台侧已发出的 Stop 不撤回，释放
     };
     await h.clock.run(h.sessions.retire(first.arn));
     const out = await h.clock.run(fin.p!);
-    const stopCalls = h.farm.ops("stop");
-    const releaseGet = h.farm.ops("get")[1];
-    assert.equal(releaseGet.arg, first.arn, released);
-    assert.equal(releaseGet.at, stopCalls[0].at, released);           // 释放阶段的 Get 发出时，换台侧的 Stop 仍在途
-    assert.deepEqual(stopCalls.map((c) => c.arg), released === "RUNNING" ? [first.arn, first.arn] : [first.arn], released);
-    if (released === "RUNNING") assert.equal(stopCalls[1].at, releaseGet.at, released);
-    const closed = closedOf(h);
-    assert.deepEqual(closed.map((e) => [e.sessionId, e.release]), [[first.arn, "confirmed"]], released);
-    assert.equal(closed[0].observedS, 10, released);                  // 止点是换台侧第一次发出 Stop 的时刻
-    assert.equal(out.releaseFailed, false, released);
+    // 释放阶段的 Get 发出时，换台侧的 Stop 仍在途；仍为 RUNNING 时释放阶段随即再发一次 Stop
+    const releaseStop = released === "RUNNING" ? [stopCall(T0 + 10_000, S1)] : [];
+    assert.deepStrictEqual(h.farm.calls, [
+      createCall(T0, 1), getCall(T0 + 10_000, S1), stopCall(T0 + 10_000, S1), getCall(T0 + 10_000, S1), ...releaseStop,
+    ], released);
+    // 止点是换台侧第一次发出 Stop 的时刻
+    assert.deepStrictEqual(h.emitted, [
+      writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0 + 10_000, sessionClosed(S1, 1, "confirmed", 10)),
+    ], released);
+    assert.deepStrictEqual(out, RELEASED, released);
   }
 });
 
 // ---- 获取期按名找回的孤儿会话：找回即按 Stop 规则停止，session_closed 仍归终结 ----
 
+const CURRENT = "arn:session:current";  // acquireWithOrphan 里第二次 Create 交回的 ARN
+
 /** 第一次 Create 连接中断，重试前的按名核对找回它建立的会话 arn:orphan 并随即按 Stop 规则处理，第二次 Create 建成执行所用的
- *  会话。返回执行所用会话的 ARN。 */
+ *  会话（CURRENT）。返回执行所用会话的 ARN。 */
 async function acquireWithOrphan(h: ReturnType<typeof setup>): Promise<string> {
   const orphanName = encode(RUN_ID, SCOPE_ID, 1);
   let n = 0;
@@ -872,21 +925,23 @@ test("获取期找回并已确认停止的孤儿会话：终结不再查它、�
     ? h.clock.timers.sleep(400).then(() => ({ status: "PENDING" }))
     : Promise.resolve({ status: "RUNNING" });
   h.farm.stopImpl = async (arn) => ({ arn, status: "STOPPING", deviceMinutes: minutes });
-  const current = await acquireWithOrphan(h);
-  assert.deepEqual(h.farm.ops("stop").map((c) => c.arg), ["arn:orphan"]);   // 获取期即已发出，不等到终结
+  await acquireWithOrphan(h);
+  // 获取期即已发出 Stop，不等到终结
+  const acquired = [
+    createCall(T0, 1), listCall(T0 + 5_000), getCall(T0 + 5_000, "arn:orphan"), stopCall(T0 + 5_400, "arn:orphan"), createCall(T0 + 5_400, 2),
+  ];
+  assert.deepStrictEqual(h.farm.calls, acquired);
   await h.clock.advance(120_000);
-  const getsBefore = h.farm.ops("get").length;
   const out = await h.clock.run(h.finalizer.finalize("normal", NO_HOOKS));
-  assert.deepEqual(h.farm.ops("get").slice(getsBefore).map((c) => c.arg), [current]);
-  assert.deepEqual(h.farm.ops("stop").map((c) => c.arg), ["arn:orphan", current]);
-  assert.deepEqual(h.emitted.map((e) => [e.type, e.sessionId, e.origin ?? e.release]), [
-    ["session_opened", "arn:orphan", "discovered"], ["session_opened", current, "created"],
-    ["session_closed", "arn:orphan", "confirmed"], ["session_closed", current, "confirmed"],
+  // 释放阶段只查执行所用的会话
+  assert.deepStrictEqual(h.farm.calls, [...acquired, getCall(T0 + 125_400, CURRENT), stopCall(T0 + 125_400, CURRENT)]);
+  // 孤儿的 observedS 从发现（第 5 秒）到发出 Stop（第 5.4 秒）
+  assert.deepStrictEqual(h.emitted, [
+    writtenAt(T0 + 5_000, sessionOpened("arn:orphan", 1, "discovered", NO_DEVICE)), writtenAt(T0 + 5_400, sessionOpened(CURRENT, 2, "created")),
+    writtenAt(T0 + 125_400, { ...sessionClosed("arn:orphan", 1, "confirmed", 0.4), providerMinutes: minutes }),
+    writtenAt(T0 + 125_400, { ...sessionClosed(CURRENT, 2, "confirmed", 120), providerMinutes: minutes }),
   ]);
-  const closed = closedOf(h);
-  assert.equal(closed[0].observedS, 0.4);
-  assert.deepEqual(closed[0].providerMinutes, minutes);
-  assert.equal(out.releaseFailed, false);
+  assert.deepStrictEqual(out, RELEASED);
 });
 
 test("获取期找回而没能确认停止的孤儿会话：释放阶段按同一 Stop 规则再处理——确认即 confirmed、到线仍未确认即 unconfirmed，各恰一条 session_closed，observedS 止点为获取期第一次发出 Stop", async () => {
@@ -902,19 +957,28 @@ test("获取期找回而没能确认停止的孤儿会话：释放阶段按同�
       if (orphanStops === 1 || !confirmsAtRelease) throw sdkError("InternalServiceException", 500);
       return { arn, status: "STOPPING" };
     };
-    const current = await acquireWithOrphan(h);
-    assert.equal(orphanStops, 1);
+    await acquireWithOrphan(h);
+    // 获取期：Get 1 秒、Stop 报错、补查 Get 1 秒仍为 RUNNING，留给终结
+    const acquired = [
+      createCall(T0, 1), listCall(T0 + 5_000), getCall(T0 + 5_000, "arn:orphan"), stopCall(T0 + 6_000, "arn:orphan"),
+      getCall(T0 + 6_000, "arn:orphan"), createCall(T0 + 7_000, 2),
+    ];
+    assert.deepStrictEqual(h.farm.calls, acquired, String(confirmsAtRelease));
     assert.equal(h.sessions.registry.sessions.get("arn:orphan")!.confirmedAt, null);
     await h.clock.advance(60_000);
     const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-    assert.equal(orphanStops, confirmsAtRelease ? 2 : 3, String(confirmsAtRelease));
-    const closed = closedOf(h);
-    assert.deepEqual(closed.map((e) => [e.sessionId, e.release]), [
-      ["arn:orphan", confirmsAtRelease ? "confirmed" : "unconfirmed"], [current, "confirmed"],
-    ]);
-    assert.equal(closed[0].observedS, 1);
-    assert.equal(h.emitted.filter((e) => e.sessionId === "arn:orphan").length, 2);
-    assert.equal(out.releaseFailed, !confirmsAtRelease);
+    // 释放阶段：先 Get、再 Stop；没确认的再补查、退避 2 秒、Stop 第二次、再补查
+    const released = [getCall(T0 + 67_000, "arn:orphan"), getCall(T0 + 67_000, CURRENT), stopCall(T0 + 67_000, CURRENT), stopCall(T0 + 68_000, "arn:orphan")];
+    const retried = [getCall(T0 + 68_000, "arn:orphan"), stopCall(T0 + 71_000, "arn:orphan"), getCall(T0 + 71_000, "arn:orphan")];
+    assert.deepStrictEqual(h.farm.calls, [...acquired, ...released, ...(confirmsAtRelease ? [] : retried)], String(confirmsAtRelease));
+    // observedS 的止点是获取期第一次发出 Stop（第 6 秒），起点是发现（第 5 秒）
+    const end = confirmsAtRelease ? T0 + 68_000 : T0 + 72_000;
+    assert.deepStrictEqual(h.emitted, [
+      writtenAt(T0 + 5_000, sessionOpened("arn:orphan", 1, "discovered", NO_DEVICE)), writtenAt(T0 + 7_000, sessionOpened(CURRENT, 2, "created")),
+      writtenAt(end, sessionClosed("arn:orphan", 1, confirmsAtRelease ? "confirmed" : "unconfirmed", 1)),
+      writtenAt(end, sessionClosed(CURRENT, 2, "confirmed", 60)),
+    ], String(confirmsAtRelease));
+    assert.deepStrictEqual(out, { releaseFailed: !confirmsAtRelease, sessionEventLost: false }, String(confirmsAtRelease));
   }
 });
 
@@ -931,19 +995,23 @@ test("获取期按名核对扫到分页结束：后页同名的会话同样随�
     ? { remoteAccessSessions: [{ arn: "arn:orphanA", name: orphanName, status: "RUNNING" }], nextToken: "p2" }
     : { remoteAccessSessions: [{ arn: "arn:orphanB", name: orphanName, status: "PENDING" }] };
   const got = await h.clock.run(h.sessions.create(CHOICE, h.budget()));
-  assert.ok(got.ok);
-  const current = got.value.arn;
-  assert.deepEqual(h.farm.ops("stop").map((c) => c.arg).sort(), ["arn:orphanA", "arn:orphanB"]);   // 获取期即已发出
-  const getsBefore = h.farm.ops("get").length;
+  assert.deepStrictEqual(got, { ok: true, value: { arn: CURRENT, name: nameOf(2), createRequestedAt: T0 + 5_000, device: PIXEL } });
+  // 两个找回的会话的 Stop 获取期即已发出
+  const acquired = [
+    createCall(T0, 1), listCall(T0 + 5_000), getCall(T0 + 5_000, "arn:orphanA"), stopCall(T0 + 5_000, "arn:orphanA"), listCall(T0 + 5_000, "p2"),
+    getCall(T0 + 5_000, "arn:orphanB"), stopCall(T0 + 5_000, "arn:orphanB"), createCall(T0 + 5_000, 2),
+  ];
+  assert.deepStrictEqual(h.farm.calls, acquired);
   const out = await h.clock.run(h.finalizer.finalize("normal", NO_HOOKS));
-  assert.deepEqual(h.farm.ops("get").slice(getsBefore).map((c) => c.arg), [current]);
-  assert.deepEqual(h.emitted.filter((e) => e.type === "session_closed").map((e) => [e.sessionId, e.release]), [
-    ["arn:orphanA", "confirmed"], ["arn:orphanB", "confirmed"], [current, "confirmed"],
+  // 释放阶段只查执行所用的会话
+  assert.deepStrictEqual(h.farm.calls, [...acquired, getCall(T0 + 5_000, CURRENT), stopCall(T0 + 5_000, CURRENT)]);
+  assert.deepStrictEqual(h.emitted, [
+    writtenAt(T0 + 5_000, sessionOpened("arn:orphanA", 1, "discovered", NO_DEVICE)), writtenAt(T0 + 5_000, sessionOpened("arn:orphanB", 1, "discovered", NO_DEVICE)),
+    writtenAt(T0 + 5_000, sessionOpened(CURRENT, 2, "created")),
+    writtenAt(T0 + 5_000, sessionClosed("arn:orphanA", 1, "confirmed", 0)), writtenAt(T0 + 5_000, sessionClosed("arn:orphanB", 1, "confirmed", 0)),
+    writtenAt(T0 + 5_000, sessionClosed(CURRENT, 2, "confirmed", 0)),
   ]);
-  for (const arn of ["arn:orphanA", "arn:orphanB", current]) {
-    assert.equal(h.emitted.filter((e) => e.sessionId === arn).length, 2, arn);
-  }
-  assert.equal(out.releaseFailed, false);
+  assert.deepStrictEqual(out, RELEASED);
 });
 
 test("获取期按名核对的 session_opened 写出期间进入终结：写完之后不再列举下一页，找回的会话由释放阶段停止，恰一对 discovered / confirmed", async () => {
@@ -966,15 +1034,17 @@ test("获取期按名核对的 session_opened 写出期间进入终结：写完�
     // 没有在途的 Create，命中的名字也已消除：终结核对不列举、随即结束
     assert.equal(h.sessions.registry.attemptedFrozen, true, what);
     const out = await h.clock.run(finalizing);
-    assert.ok((await h.clock.run(creating)) instanceof Error, what);
+    // 获取预算中止时获取侧以中止原因结束；只进入终结时，获取侧下一步按已停止获取被拒
+    exactError(abortBudget ? FINALIZING : ACQUIRE_STOPPED)(await h.clock.run(creating));
     await h.clock.advance(60_000);
-    assert.deepEqual(h.farm.ops("listSessions").map((c) => c.arg), [undefined], what);
-    assert.equal(h.farm.ops("create").length, 1, what);
-    assert.deepEqual(h.farm.ops("stop").map((c) => c.arg), ["arn:orphan"], what);
-    assert.deepEqual(h.emitted.map((e) => [e.type, e.sessionId, e.origin ?? e.release]), [
-      ["session_opened", "arn:orphan", "discovered"], ["session_closed", "arn:orphan", "confirmed"],
+    // 不列举下一页、不再 Create；找回的会话由释放阶段停止
+    assert.deepStrictEqual(h.farm.calls, [
+      createCall(T0, 1), listCall(T0 + 5_000), getCall(T0 + 5_000, "arn:orphan"), stopCall(T0 + 5_000, "arn:orphan"),
     ], what);
-    assert.equal(out.releaseFailed, false, what);
+    assert.deepStrictEqual(h.emitted, [
+      writtenAt(T0 + 8_000, sessionOpened("arn:orphan", 1, "discovered", NO_DEVICE)), writtenAt(T0 + 8_000, sessionClosed("arn:orphan", 1, "confirmed", 0)),
+    ], what);
+    assert.deepStrictEqual(out, RELEASED, what);
   }
 });
 
@@ -993,14 +1063,16 @@ test("不重复 Stop：获取侧对孤儿会话的 Get 在途时进入终结，�
     fin.p = h.finalizer.finalize("interrupt", NO_HOOKS);
     return hang(signal);
   };
-  await assert.rejects(h.clock.run(h.sessions.create(CHOICE, b)));
+  await assert.rejects(h.clock.run(h.sessions.create(CHOICE, b)), exactError(FINALIZING));
   const out = await h.clock.run(fin.p!);
-  assert.deepEqual(h.farm.ops("stop").map((c) => c.arg), ["arn:orphan"]);
-  assert.equal(h.farm.ops("create").length, 1);
-  assert.deepEqual(h.emitted.map((e) => [e.type, e.sessionId, e.origin ?? e.release]), [
-    ["session_opened", "arn:orphan", "discovered"], ["session_closed", "arn:orphan", "confirmed"],
+  // 获取侧的 Get 随预算中止，之后的 Get 与唯一一条 Stop 出自释放阶段；不再 Create
+  assert.deepStrictEqual(h.farm.calls, [
+    createCall(T0, 1), listCall(T0 + 5_000), getCall(T0 + 5_000, "arn:orphan"), getCall(T0 + 5_000, "arn:orphan"), stopCall(T0 + 5_000, "arn:orphan"),
   ]);
-  assert.equal(out.releaseFailed, false);
+  assert.deepStrictEqual(h.emitted, [
+    writtenAt(T0 + 5_000, sessionOpened("arn:orphan", 1, "discovered", NO_DEVICE)), writtenAt(T0 + 5_000, sessionClosed("arn:orphan", 1, "confirmed", 0)),
+  ]);
+  assert.deepStrictEqual(out, RELEASED);
 });
 
 // ---- 等到 RUNNING 期间会话已结束（ADR 0051 决策 4 的会话丢失行与决策 5 的 Stop 规则）----
@@ -1018,20 +1090,20 @@ test("等到 RUNNING 期间读到 STOPPING / COMPLETED：获取侧即记确认�
       const minutes = { total: 0.3, metered: 0.3, unmetered: 0 };
       h.farm.getImpl = async () => ({ status, deviceMinutes: minutes });
       const lost = await h.clock.run(h.sessions.waitRunning(created.value, b));
-      assert.equal(!lost.ok && lost.termination.errorType, "session_lost", what);
+      assert.deepStrictEqual(lost, { ok: false, termination: { errorType: "session_lost", message: LOST_BEFORE_START_MESSAGE } }, what);
       if (later === "失败") {
         // 获取侧不记确认时，释放阶段的 Get 失败即发 Stop，Stop 与补查也失败，到线记 unconfirmed、误判释放失败
         h.farm.getImpl = async () => { throw sdkError("InternalServiceException", 500); };
         h.farm.stopImpl = async () => { throw sdkError("InternalServiceException", 500); };
       }
       await h.clock.advance(3_000);                                   // 读到停止状态之后的这段不计入 observedS
-      const callsBefore = h.farm.calls.length;
       const out = await h.clock.run(h.finalizer.finalize("normal", NO_HOOKS));
-      assert.deepEqual(h.farm.calls.slice(callsBefore).map((c) => c.op), [], what);
-      assert.deepEqual(closedOf(h).map((e) => [e.sessionId, e.release, e.observedS, e.providerMinutes]), [
-        [created.value.arn, "confirmed", 1, minutes],
+      // 释放阶段零次 Get、零次 Stop：调用只有获取期的 Create 与等到 RUNNING 的那次 Get
+      assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0 + 1_000, S1)], what);
+      assert.deepStrictEqual(h.emitted, [
+        writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0 + 4_000, { ...sessionClosed(S1, 1, "confirmed", 1), providerMinutes: minutes }),
       ], what);
-      assert.equal(out.releaseFailed, false, what);
+      assert.deepStrictEqual(out, RELEASED, what);
     }
   }
 });
@@ -1055,15 +1127,17 @@ test("等到 RUNNING 的查询在进入终结之后才返回停止状态：获�
   await h.clock.advance(1_000);
   readLate({ status: "STOPPING" });                                   // 终结核对期间才返回
   const lost = await h.clock.run(waiting);
-  assert.equal(!lost.ok && lost.termination.errorType, "session_lost");
+  assert.deepStrictEqual(lost, { ok: false, termination: { errorType: "session_lost", message: LOST_BEFORE_START_MESSAGE } });
   assert.equal(h.sessions.registry.sessions.get(created.value.arn)!.confirmedAt, null);
   await h.clock.run(finalizing);
-  const releaseGets = h.farm.ops("get").slice(1);
-  assert.deepEqual(releaseGets.map((c) => [c.arg, c.at - enteredAt]), [[created.value.arn, FINALIZE_RECONCILE_MS]]);
-  assert.equal(h.farm.ops("stop").length, 0);
-  const closed = closedOf(h).find((e) => e.sessionId === created.value.arn)!;
-  assert.equal(closed.release, "confirmed");
-  assert.equal(closed.observedS, FINALIZE_RECONCILE_MS / 1000);       // 止点是释放阶段确认的时刻，不是那次晚到的查询
+  // 释放阶段在终结核对到线（进入终结后 5 秒）时先 Get，读到 COMPLETED 即确认，不发 Stop
+  assert.equal(enteredAt, T0);
+  assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), createCall(T0, 2), getCall(T0, S1), listCall(T0), getCall(T0 + 5_000, S1)]);
+  // 止点是释放阶段确认的时刻，不是那次晚到的查询
+  assert.deepStrictEqual(h.emitted, [
+    writtenAt(T0, sessionOpened(S1, 2, "created")), writtenAt(T0 + 5_000, attemptedOpened(1)), writtenAt(T0 + 5_000, attemptedClosed(1)),
+    writtenAt(T0 + 5_000, sessionClosed(S1, 2, "confirmed", 5)),
+  ]);
 });
 
 test("只进入一次：信号重复到达、超时与信号交叠时返回同一个结果，Get / Stop 与事件都只有一份", async () => {
@@ -1075,51 +1149,55 @@ test("只进入一次：信号重复到达、超时与信号交叠时返回同�
   const c = h.finalizer.finalize("normal", { deleteAppiumSession: async () => { throw new Error("不应调用"); } });
   assert.equal(a, b);
   assert.equal(a, c);
-  await h.clock.run(a);
-  assert.equal(h.farm.ops("get").length, 1);
-  assert.equal(h.farm.ops("stop").length, 1);
-  assert.equal(h.farm.ops("listSessions").length, 1);
-  assert.equal(closedOf(h).length, 2);                                // 一个真实会话加一个 attempted 尝试
-  assert.equal(h.emitted.filter((e) => e.origin === "attempted").length, 1);
-  assert.deepEqual(await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS)), await a);
+  assert.deepStrictEqual(await h.clock.run(a), RELEASE_FAILED);
+  assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), createCall(T0, 2), listCall(T0), getCall(T0, S1), stopCall(T0, S1)]);
+  // 一个真实会话加一个 attempted 尝试，各一对
+  assert.deepStrictEqual(h.emitted, [
+    writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0, attemptedOpened(2)), writtenAt(T0, attemptedClosed(2)),
+    writtenAt(T0, sessionClosed(S1, 1, "confirmed", 0)),
+  ]);
+  assert.deepStrictEqual(await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS)), RELEASE_FAILED);
 });
 
 // ---- 会话事件没能写出（ADR 0051 决策 5 的退出码）----
 
 test("会话事件没能写出：session_opened(created)、session_closed 或两者写失败时照常释放（Stop 恰一次、失败之后的事件照发）；releaseFailed 只记释放本身，sessionEventLost 记下有事件没能写出", async () => {
-  const cases: [string, (e: Record<string, unknown>) => boolean][] = [
-    ["none", () => false],
-    ["opened", (e) => e.type === "session_opened"],
-    ["closed", (e) => e.type === "session_closed"],
-    ["both", () => true],
+  const opened = sessionOpened(S1, 1, "created");
+  const closed = sessionClosed(S1, 1, "confirmed", 0);
+  // 每种情形：写失败的事件、写出的事件（写完的时刻都是 T0）、日志
+  const cases: [string, (e: Record<string, unknown>) => boolean, object[], object[], string[]][] = [
+    ["none", () => false, [], [opened, closed], []],
+    ["opened", (e) => e.type === "session_opened", [opened], [closed], [logEventLost("session_opened", 1)]],
+    ["closed", (e) => e.type === "session_closed", [closed], [opened], [logEventLost("session_closed", 1)]],
+    ["both", () => true, [opened, closed], [], [logEventLost("session_opened", 1), logEventLost("session_closed", 1)]],
   ];
-  for (const [what, emitFails] of cases) {
+  for (const [what, emitFails, failed, emitted, logs] of cases) {
     const h = setup({ emitFails });
-    const s = await h.open();
+    await h.open();
     const out = await h.clock.run(h.finalizer.finalize("normal", NO_HOOKS));
-    assert.deepEqual(h.farm.ops("stop").map((c) => c.arg), [s.arn], what);
+    assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, S1), stopCall(T0, S1)], what);
     // 写失败的事件同样只尝试一次：这个会话恰有一条 session_opened 与一条 session_closed 被写出或尝试写出
-    assert.deepEqual([...h.failed, ...h.emitted].map((e) => e.type).sort(), ["session_closed", "session_opened"], what);
-    assert.equal(closedOf({ emitted: [...h.failed, ...h.emitted] as Emitted[] })[0].release, "confirmed", what);
-    assert.deepEqual(out, { releaseFailed: false, sessionEventLost: what !== "none" }, what);
-    const lines = h.logs.filter((l) => l.includes("未能发出"));
-    assert.equal(lines.length, h.failed.length, `${what}: ${h.logs.join("\n")}`);
-    for (const [i, line] of lines.entries()) {
-      for (const part of [String(h.failed[i].type), "退出码将为 1", "设备控制台", s.name]) {
-        assert.ok(line.includes(part), `${what}: ${part} / ${line}`);
-      }
-    }
+    assert.deepStrictEqual(h.failed, failed, what);
+    assert.deepStrictEqual(h.emitted, emitted.map((e) => writtenAt(T0, e)), what);
+    assert.deepStrictEqual(out, { releaseFailed: false, sessionEventLost: what !== "none" }, what);
+    assert.deepStrictEqual(h.logs, logs, what);
   }
 });
 
 test("会话事件没能写出：获取期按名找回的会话 session_opened(discovered) 写失败，获取侧照常停止它，终结给出 sessionEventLost、releaseFailed 仍为假", async () => {
   const h = setup({ emitFails: (e) => e.origin === "discovered" });
-  const current = await acquireWithOrphan(h);
-  assert.deepEqual(h.farm.ops("stop").map((c) => c.arg), ["arn:orphan"]);
+  await acquireWithOrphan(h);
+  const acquired = [
+    createCall(T0, 1), listCall(T0 + 5_000), getCall(T0 + 5_000, "arn:orphan"), stopCall(T0 + 5_000, "arn:orphan"), createCall(T0 + 5_000, 2),
+  ];
+  assert.deepStrictEqual(h.farm.calls, acquired);
   const out = await h.clock.run(h.finalizer.finalize("normal", NO_HOOKS));
   assert.deepEqual(out, { releaseFailed: false, sessionEventLost: true });
-  assert.deepEqual(h.emitted.map((e) => [e.type, e.sessionId, e.origin ?? e.release]), [
-    ["session_opened", current, "created"], ["session_closed", "arn:orphan", "confirmed"], ["session_closed", current, "confirmed"],
+  assert.deepStrictEqual(h.farm.calls, [...acquired, getCall(T0 + 5_000, CURRENT), stopCall(T0 + 5_000, CURRENT)]);
+  assert.deepStrictEqual(h.failed, [sessionOpened("arn:orphan", 1, "discovered", NO_DEVICE)]);
+  assert.deepStrictEqual(h.emitted, [
+    writtenAt(T0 + 5_000, sessionOpened(CURRENT, 2, "created")), writtenAt(T0 + 5_000, sessionClosed("arn:orphan", 1, "confirmed", 0)),
+    writtenAt(T0 + 5_000, sessionClosed(CURRENT, 2, "confirmed", 0)),
   ]);
 });
 
@@ -1129,15 +1207,15 @@ test("会话事件没能写出：终结核对找回的会话 session_opened(disc
     const name = await h.pendingAttempt();
     h.farm.listSessionsImpl = async () => ({ remoteAccessSessions: [{ arn: "arn:orphan", name, status: "RUNNING" }] });
     const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-    assert.deepEqual(h.farm.ops("stop").map((c) => c.arg), ["arn:orphan"]);
-    assert.deepEqual(h.emitted.map((e) => [e.type, e.sessionId, e.release]), [["session_closed", "arn:orphan", "confirmed"]]);
+    assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), listCall(T0), getCall(T0, "arn:orphan"), stopCall(T0, "arn:orphan")]);
+    assert.deepStrictEqual(h.emitted, [writtenAt(T0, sessionClosed("arn:orphan", 1, "confirmed", 0))]);
     assert.deepEqual(out, { releaseFailed: false, sessionEventLost: true });
   }
   {
     const h = setup({ emitFails: (e) => e.sessionId === null });
     await h.pendingAttempt();
     const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-    assert.deepEqual(h.failed.map((e) => [e.type, e.origin ?? e.release]), [["session_opened", "attempted"], ["session_closed", "unconfirmed"]]);
+    assert.deepStrictEqual(h.failed, [attemptedOpened(1), attemptedClosed(1)]);
     assert.deepEqual(out, { releaseFailed: true, sessionEventLost: true });
   }
 });
@@ -1148,24 +1226,23 @@ test("observedS：起点为 Create 返回（不是发出 Create），止点为�
   const h = setup();
   h.farm.createImpl = (input) => h.clock.timers.sleep(4_000).then(() => ({ arn: "arn:s", name: input.name, status: "PENDING" }));
   await h.open();
-  const returnedAt = h.clock.t;
   await h.clock.advance(60_000);
   h.farm.stopImpl = async (arn) => ({ arn, status: "STOPPING", deviceMinutes: { total: 2.16, metered: 2.16, unmetered: 0 } });
   await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-  const closed = closedOf(h)[0];
-  assert.equal(closed.observedS, (h.farm.ops("stop")[0].at - returnedAt) / 1000);
-  assert.equal(closed.observedS, 60);
-  assert.deepEqual(closed.providerMinutes, { total: 2.16, metered: 2.16, unmetered: 0 });
+  // Create 在第 4 秒返回，Stop 在第 64 秒发出
+  assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0 + 64_000, "arn:s"), stopCall(T0 + 64_000, "arn:s")]);
+  assert.deepStrictEqual(h.emitted, [
+    writtenAt(T0 + 4_000, sessionOpened("arn:s", 1, "created")),
+    writtenAt(T0 + 64_000, { ...sessionClosed("arn:s", 1, "confirmed", 60), providerMinutes: { total: 2.16, metered: 2.16, unmetered: 0 } }),
+  ]);
 });
 
 test("observedS：已停止的会话（如被外部停止）不发 Stop，止点为确认停止的时刻", async () => {
   const h = setup();
   await h.open();
-  const returnedAt = h.clock.t;
   await h.clock.advance(90_000);
   h.farm.getImpl = (_arn) => h.clock.timers.sleep(200).then(() => ({ status: "COMPLETED" }));
   await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-  assert.equal(h.farm.ops("stop").length, 0);
-  assert.equal(closedOf(h)[0].observedS, 90.2);
-  assert.equal(closedOf(h)[0].at - returnedAt, 90_200);
+  assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0 + 90_000, S1)]);
+  assert.deepStrictEqual(h.emitted, [writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0 + 90_200, sessionClosed(S1, 1, "confirmed", 90.2))]);
 });

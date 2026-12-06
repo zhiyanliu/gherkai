@@ -7,7 +7,7 @@
 // 事件经注入的 fake sink 收集（ADR 0024 I/O 边缘可注入接口：emit 从模块级 fd 写改为参数注入的 EventSink，
 // 使测试可注 fake、无需真写 fd 再读回——顺带补上 emit 此前"模块级、无法打桩"的缺口）。testSink 作 sink 参数
 // 传进 runStep/runScenario；events() 读本测试起点之后新收集的事件（beforeEach 记偏移，隔离各测试）。
-import { test, beforeEach } from "node:test";
+import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -15,17 +15,39 @@ import type { AddressInfo } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { captureStderr, jsonLines, midsceneWorkerExit, readText, workerEnv, type WorkerExit } from "../../testing/worker-exit.mjs";
+import { captureStderr, jsonLines, jsonValue, midsceneWorkerExit, readText, workerEnv, type WorkerExit } from "../../testing/worker-exit.mjs";
 import { StartBrowserSessionCommand, StopBrowserSessionCommand } from "@aws-sdk/client-bedrock-agentcore";  // 假控制面按命令类型应答
 
 const _events: any[] = [];
 const testSink = { emit: async (e: unknown) => { _events.push(e); } };  // 注入进 runStep/runScenario
 let readOffset = 0;
 
-beforeEach(() => { readOffset = _events.length; });  // 记下本测试起点，只读其后新增的事件
+// 每条用例在没有 MIDSCENE_RUN_DIR 的环境里开始：runScope 在执行时读它，由它决定 evidence 落点、诊断日志目录与整目录 flush 的根。执行
+// 测试的 shell 里设了它，step_done 会多带 evidence 链接，调用记录会多出读地址、快照与 flush，evidence 也会写进那个目录。要运行目录的用例
+// 自己设定（如 withRunDir），每条用例结束后还原成 shell 里原来的值。
+const shellRunDir = process.env.MIDSCENE_RUN_DIR;
+beforeEach(() => {
+  readOffset = _events.length;  // 记下本测试起点，只读其后新增的事件
+  delete process.env.MIDSCENE_RUN_DIR;
+});
+afterEach(() => {
+  if (shellRunDir === undefined) delete process.env.MIDSCENE_RUN_DIR; else process.env.MIDSCENE_RUN_DIR = shellRunDir;
+});
 
 function events(): any[] {
   return _events.slice(readOffset);  // 从本测试起点读增量（对齐旧"按偏移读"隔离语义）
+}
+
+/** 执行 fn，取回它的返回值与它执行期间经 testSink 收集的全部事件：一条用例里调用几次 runStep 时，每一次的事件各自整份比对。 */
+async function emitting<T>(fn: () => Promise<T>): Promise<{ returned: T; events: any[] }> {
+  const from = _events.length;
+  const returned = await fn();
+  return { returned, events: _events.slice(from) };
+}
+
+/** scenario sc:0 里第 stepIndex 步的两条事件：step_started，与带着给定判定字段的 step_done。 */
+function stepEvents(done: Record<string, unknown>, stepIndex = 0): any[] {
+  return [{ type: "step_started", scenarioId: "sc:0", stepIndex }, { type: "step_done", scenarioId: "sc:0", stepIndex, ...done }];
 }
 
 // fake agent：aiBoolean 按预设布尔序列逐票回；aiAct 记录被调。无 metrics → 累计读 0、增量 0 → step_done 不带 cost。
@@ -130,6 +152,13 @@ async function desktopSeam(agent: any, page: any = fakePage): Promise<any> {
   return { surface, agent: acquired.agent, target: DESKTOP, sessionLost: null, finalizing: () => false };
 }
 
+// 桌面会话事件的期望：Start 返回过会话 id 的会话，两条事件的 name 都是这个 id
+const opened = (sid: string) => ({ type: "session_opened", scopeId: SCOPE.id, sessionId: sid, name: sid, origin: "created" });
+const closed = (sid: string, release = "confirmed") => ({ type: "session_closed", scopeId: SCOPE.id, sessionId: sid, name: sid, release });
+// 第 n 次 StartBrowserSession 的请求名：本测试的 RUN_ID、scope id「features/a.feature」的 SHA-256 前 16 位、尝试序号、编码后的 scope id
+const sessionName = (attempt: number) => `gherkai:20260629T141207Z-a3f9c1:351616f6bea401d7:${attempt}:features%2Fa.feature`;
+const SESSION_NAME_1 = sessionName(1);
+
 // ---- isTransientNetwork：白名单 + cause 链 + ENOTFOUND/EAI_AGAIN（对称 Nova test_transient_network）----
 test("isTransientNetwork: ECONNRESET/ETIMEDOUT 等瞬时错误码 → true", async () => {
   const { isTransientNetwork } = await importMod();
@@ -224,18 +253,16 @@ test("runStep: Given / When 后整句是一个地址 → 走 page.goto、passed�
   for (const text of ['"https://example.com"', "https://example.com", '  "https://example.com/a?b=1&c=2"  ']) {
     const { agent, calls } = fakeAgent();
     gotoCalls.length = 0;
-    const r = await runStep(await desktopSeam(agent), "sc:0", step("Given", text), 1, testSink);
-    assert.equal(r, "passed", text);
-    assert.deepEqual(calls, []);  // 不浪费 AI
-    assert.deepEqual(gotoCalls, [text.trim().replace(/^"|"$/g, "")], text);
-    const ev = events().filter((e) => e.type === "step_done").at(-1);  // 循环内取本轮的 step_done
-    assert.equal(ev.status, "passed");
-    assert.equal(ev.votes, undefined);  // 确定性导航无 votes
+    const got = await emitting(async () => runStep(await desktopSeam(agent), "sc:0", step("Given", text), 1, testSink));
+    // 不浪费 AI；确定性导航的 step_done 不带 votes
+    assert.deepStrictEqual({ ...got, calls, gotoCalls },
+      { returned: "passed", events: stepEvents({ status: "passed" }), calls: [], gotoCalls: [text.trim().replace(/^"|"$/g, "")] }, text);
   }
-  const { agent } = fakeAgent();
+  const { agent, calls } = fakeAgent();
   gotoCalls.length = 0;
-  assert.equal(await runStep(await desktopSeam(agent), "sc:0", step("When", "http://localhost:3000/login"), 1, testSink), "passed");
-  assert.deepEqual(gotoCalls, ["http://localhost:3000/login"]);
+  const got = await emitting(async () => runStep(await desktopSeam(agent), "sc:0", step("When", "http://localhost:3000/login"), 1, testSink));
+  assert.deepStrictEqual({ ...got, calls, gotoCalls },
+    { returned: "passed", events: stepEvents({ status: "passed" }), calls: [], gotoCalls: ["http://localhost:3000/login"] });
 });
 
 test("runStep: 句子里还有别的内容、末尾带标点、没有 :// → 不是导航，走 AI", async () => {
@@ -254,33 +281,41 @@ test("runStep: Then 后只有一个地址 → 命中内建导航但关键字不�
   const { agent, calls } = fakeAgent();
   gotoCalls.length = 0;
   const r = await runStep(await desktopSeam(agent), "sc:0", step("Then", '"https://example.com"'), 1, testSink);
-  assert.equal(r, "error");
-  assert.deepEqual(calls, []); assert.deepEqual(gotoCalls, []);
-  const ev = events().find((e) => e.type === "step_done");
-  assert.equal(ev.status, "error"); assert.equal(ev.errorType, "engine_error");
-  assert.match(ev.message, /只在 Given \/ When 下有意义/); assert.match(ev.message, /当前关键字是 Then/);
+  assert.deepStrictEqual({ r, calls, gotoCalls, events: events() }, {
+    r: "error", calls: [], gotoCalls: [],
+    events: stepEvents({
+      status: "error", errorType: "engine_error",
+      message: 'step "\\"https://example.com\\"" 命中确定性 step「内建导航：整句只是一个地址时直接打开它（网页目标只接受 http(s) 地址；'
+        + "应用目标上经 DeepLink 交给被测应用）」，但这条写法只在 Given / When 下有意义（当前关键字是 Then）：改用这些关键字之一，或改写这一步",
+    }),
+  });
 });
 
 test("runStep: 网页目标上非 http(s) 地址、引号不配对 → error；带多行参数的确定性 step → error", async () => {
   const { runStep } = await importMod();
-  for (const [text, re] of [['"shop://product/42"', /只能打开 http\(s\) 地址/], ['"https://example.com', /引号不配对/],
-                            ['https://example.com"', /引号不配对/], ['"shop://timeout"', /只能打开 http\(s\) 地址/]] as const) {
+  // 写法错误是执行错误：消息里的 timeout 字样不是网络故障的证据（对齐 Nova 按异常类型分类），errorType 是 engine_error
+  for (const [text, message] of [
+    ['"shop://product/42"', 'Error: 网页目标只能打开 http(s) 地址，这一步写的是 shop:// 地址："shop://product/42"'],
+    ['"https://example.com', 'Error: 地址两侧的引号不配对："\\"https://example.com"——要么都加双引号，要么都不加'],
+    ['https://example.com"', 'Error: 地址两侧的引号不配对："https://example.com\\""——要么都加双引号，要么都不加'],
+    ['"shop://timeout"', 'Error: 网页目标只能打开 http(s) 地址，这一步写的是 shop:// 地址："shop://timeout"'],
+  ] as const) {
     const { agent, calls } = fakeAgent();
     gotoCalls.length = 0;
-    assert.equal(await runStep(await desktopSeam(agent), "sc:0", step("Given", text), 1, testSink), "error", text);
-    assert.deepEqual(gotoCalls, []); assert.deepEqual(calls, [], text);  // 不导航、不转 AI
-    const ev = events().filter((e) => e.type === "step_done").at(-1);  // 循环内取本轮的 step_done
-    assert.match(ev.message, re);
-    assert.equal(ev.errorType, "engine_error", text);  // 写法错误是执行错误：消息里的 timeout 字样不是网络故障的证据（对齐 Nova 按异常类型分类）
+    const got = await emitting(async () => runStep(await desktopSeam(agent), "sc:0", step("Given", text), 1, testSink));
+    // 不导航、不转 AI
+    assert.deepStrictEqual({ ...got, calls, gotoCalls },
+      { returned: "error", events: stepEvents({ status: "error", errorType: "engine_error", message }), calls: [], gotoCalls: [] }, text);
   }
   for (const argument of [{ kind: "docString", content: "x" }, { kind: "dataTable", rows: [["a", "b"]] }]) {
     const { agent, calls } = fakeAgent();
     gotoCalls.length = 0;
     const withArg = { ...step("Given", '"https://example.com"'), argument };
-    assert.equal(await runStep(await desktopSeam(agent), "sc:0", withArg, 1, testSink), "error");
-    assert.deepEqual(gotoCalls, []); assert.deepEqual(calls, []);
-    const ev = events().filter((e) => e.type === "step_done").at(-1);
-    assert.match(ev.message, /不接受多行参数/); assert.equal(ev.errorType, "engine_error");
+    const got = await emitting(async () => runStep(await desktopSeam(agent), "sc:0", withArg, 1, testSink));
+    assert.deepStrictEqual({ ...got, calls, gotoCalls }, {
+      returned: "error", calls: [], gotoCalls: [],
+      events: stepEvents({ status: "error", errorType: "engine_error", message: '确定性 step 不接受多行参数（DataTable / DocString）："https://example.com"' }),
+    }, argument.kind);
   }
 });
 
@@ -291,12 +326,14 @@ test("runStep: 确定性 handler 抛的错按异常形态分类——消息文�
     { description: "测试：handler 抛带给定消息的错", example: 'When 抛出消息 "x"' });
   deterministic("抛出网络断线", () => { throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }); },
     { description: "测试：handler 抛带 code 的网络错", example: "When 抛出网络断线" });
-  for (const text of ['抛出消息 "等待 https://ssl.example 超时 timeout"', '抛出消息 "handshake 字样也不算"']) {
-    assert.equal(await runStep(await desktopSeam(fakeAgent().agent), "sc:0", step("When", text), 1, testSink), "error", text);
-    assert.equal(events().filter((e) => e.type === "step_done").at(-1).errorType, "engine_error", text);
+  for (const [text, message] of [['抛出消息 "等待 https://ssl.example 超时 timeout"', "Error: 等待 https://ssl.example 超时 timeout"],
+                                 ['抛出消息 "handshake 字样也不算"', "Error: handshake 字样也不算"]]) {
+    const got = await emitting(async () => runStep(await desktopSeam(fakeAgent().agent), "sc:0", step("When", text), 1, testSink));
+    assert.deepStrictEqual(got, { returned: "error", events: stepEvents({ status: "error", errorType: "engine_error", message }) }, text);
   }
-  assert.equal(await runStep(await desktopSeam(fakeAgent().agent), "sc:0", step("When", "抛出网络断线"), 1, testSink), "error");
-  assert.equal(events().filter((e) => e.type === "step_done").at(-1).errorType, "network_error");
+  const got = await emitting(async () => runStep(await desktopSeam(fakeAgent().agent), "sc:0", step("When", "抛出网络断线"), 1, testSink));
+  assert.deepStrictEqual(got,
+    { returned: "error", events: stepEvents({ status: "error", errorType: "network_error", message: "Error: read ECONNRESET" }) });
 });
 
 test("runStep: 命中多条模式（使用方宽模式与内建导航同时命中）→ error、engine_error、不转 AI、不导航——冲突消息里的 ssl 字样不算网络故障", async () => {
@@ -321,11 +358,8 @@ test("runStep: When 自然语言 → 走 aiAct、passed、无 votes", async () =
   const { runStep } = await importMod();
   const { agent, calls } = fakeAgent();
   const r = await runStep(await desktopSeam(agent), "sc:0", step("When", '"搜索 OpenAI"'), 1, testSink);
-  assert.equal(r, "passed");
-  assert.deepEqual(calls, ["aiAct"]);
-  const ev = events().find((e) => e.type === "step_done");
-  assert.equal(ev.status, "passed");
-  assert.equal(ev.votes, undefined);  // 只有 AI 断言步带 votes，这是 worker 的义务
+  // 只有 AI 断言步带 votes，这是 worker 的义务：动作步的 step_done 没有这个键
+  assert.deepStrictEqual({ r, calls, events: events() }, { r: "passed", calls: ["aiAct"], events: stepEvents({ status: "passed" }) });
 });
 
 // ---- 投票多数票数学（ADR 0014 抖动治理的判定边界）----
@@ -342,17 +376,13 @@ for (const [ballots, votesN, status, yes, note] of [
   test(`runStep: Then votesN=${votesN}、${yes} 票 yes → ${status}，step_done 带 votes{${yes},${votesN}}（${note}）`, async () => {
     const { runStep } = await importMod();
     const { agent, calls } = fakeAgent([...ballots]);
-    assert.equal(await runStep(await desktopSeam(agent), "sc:0", step("Then", '"对吗"'), votesN, testSink), status);
-    assert.deepEqual(calls, Array(votesN).fill("aiBoolean"));  // 投满 votesN 票，不多不少
-    const ev = events().find((e) => e.type === "step_done");
-    assert.equal(ev.status, status);
-    assert.deepEqual(ev.votes, { yes, total: votesN });
-    if (status === "failed") {
-      assert.equal(ev.errorType, "assertion_failed");
-      assert.equal(ev.message, `AI 断言未过多数票（${yes}/${votesN}）："对吗"`);
-    } else {
-      assert.ok(!("errorType" in ev) && !("message" in ev), JSON.stringify(ev));
-    }
+    const r = await runStep(await desktopSeam(agent), "sc:0", step("Then", '"对吗"'), votesN, testSink);
+    // 投满 votesN 票，不多不少；失败的行带类别与说明，通过的行不带这两个键
+    const verdict = status === "failed"
+      ? { status, votes: { yes, total: votesN }, errorType: "assertion_failed", message: `AI 断言未过多数票（${yes}/${votesN}）："对吗"` }
+      : { status, votes: { yes, total: votesN } };
+    assert.deepStrictEqual({ r, calls, events: events() },
+      { r: status, calls: Array(votesN).fill("aiBoolean"), events: stepEvents(verdict) });
   });
 }
 
@@ -367,16 +397,16 @@ for (const outcome of ["passed", "failed"] as const) {
         { description: "测试：确定性断言", example: "Then 页面标题是 首页", keywords: ["Then"] });
       const { agent, calls } = fakeAgent([true, true, true]);
       const text = outcome === "passed" ? "页面标题是 首页" : "页面标题是 设置";
-      assert.equal(await runStep(await desktopSeam(agent), "sc:0", step("Then", text), 3, testSink), outcome);
-      assert.deepEqual(calls, []);  // 没有调 AI
+      const r = await runStep(await desktopSeam(agent), "sc:0", step("Then", text), 3, testSink);
+      // 没有调 AI；这一步恰好发一条 step_done（同一步另发一条，core 会逐条追加、同一步在明细里出现两次），整条比对：没有 votes 键，
+      // 也没有别的多余字段
+      const verdict = outcome === "failed"
+        ? { status: outcome, errorType: "assertion_failed", message: "标题不是首页：设置" }
+        : { status: outcome };
+      assert.deepStrictEqual({ r, calls, events: events() }, { r: outcome, calls: [], events: stepEvents(verdict) });
     } finally {
       _restore(saved);
     }
-    const expected: Record<string, unknown> = { type: "step_done", scenarioId: "sc:0", stepIndex: 0, status: outcome };
-    if (outcome === "failed") Object.assign(expected, { errorType: "assertion_failed", message: "标题不是首页：设置" });
-    // 这一步恰好发一条 step_done（同一步另发一条，core 会逐条追加、同一步在明细里出现两次），整条比对：没有 votes 键，也没有别的多余字段
-    const done = events().filter((e) => e.type === "step_done" && e.scenarioId === "sc:0" && e.stepIndex === 0);
-    assert.deepEqual(done, [expected]);
   });
 }
 
@@ -385,18 +415,16 @@ test("runStep: aiAct 抛网络瞬时异常 → error/network_error（仅分类�
   const { runStep } = await importMod();
   const agent = { aiAct: async () => { const e: any = new Error("reset"); e.code = "ECONNRESET"; throw e; } } as any;
   const r = await runStep(await desktopSeam(agent), "sc:0", step("When", '"做事"'), 1, testSink);
-  assert.equal(r, "error");
-  const ev = events().find((e) => e.type === "step_done");
-  assert.equal(ev.status, "error");
-  assert.equal(ev.errorType, "network_error");
+  assert.deepStrictEqual({ r, events: events() },
+    { r: "error", events: stepEvents({ status: "error", errorType: "network_error", message: "Error: reset" }) });
 });
 
 test("runStep: aiAct 抛非网络异常 → error/engine_error", async () => {
   const { runStep } = await importMod();
   const agent = { aiAct: async () => { throw new Error("AI boom"); } } as any;
   const r = await runStep(await desktopSeam(agent), "sc:0", step("When", '"做事"'), 1, testSink);
-  assert.equal(r, "error");
-  assert.equal(events().find((e) => e.type === "step_done").errorType, "engine_error");
+  assert.deepStrictEqual({ r, events: events() },
+    { r: "error", events: stepEvents({ status: "error", errorType: "engine_error", message: "Error: AI boom" }) });
 });
 
 // ---- 失败原因压成一行有界文本（ADR 0042 决策一/三，对称 Nova _error_text）----
@@ -408,19 +436,22 @@ test("runStep: 多行超长异常 → message 只留首个非空行、折叠空�
   const err: any = new Error(`\n  ${firstLine}  \n=========== logs ===========\n  navigating to "https://x"\n`);
   err.name = "TimeoutError";
   const agent = { aiAct: async () => { throw err; } } as any;
-  assert.equal(await runStep(await desktopSeam(agent), "sc:0", step("When", '"做事"'), 1, testSink), "error");
-  const msg = events().find((e) => e.type === "step_done").message as string;
-  assert.equal(msg.includes("\n"), false, "原因须是一行");
-  assert.equal(msg.includes("logs"), false, "首个非空行之后的 call log 不进 message");
-  assert.equal(msg, `TimeoutError: ${firstLine.slice(0, 300)}`);        // 类型 + 首行截 300
-  assert.ok(msg.length <= "TimeoutError: ".length + 300, `有界：${msg.length}`);
+  const r = await runStep(await desktopSeam(agent), "sc:0", step("When", '"做事"'), 1, testSink);
+  // 原因是一行：类型加首个非空行的前 300 个码点（首行前 26 个字符之后是 54 遍「候元素可见」再加 4 个字），之后的 call log 不进 message。
+  // act 异常的消息带 timeout 字样，按消息文本启发归 network_error
+  assert.deepStrictEqual({ r, events: events() }, {
+    r: "error",
+    events: stepEvents({ status: "error", errorType: "network_error",
+                         message: `TimeoutError: Timeout 30000ms exceeded：等${"候元素可见".repeat(54)}候元素可` }),
+  });
 });
 
 test("runStep: 异常 message 的内部空白折叠成单空格", async () => {
   const { runStep } = await importMod();
   const agent = { aiAct: async () => { throw new Error("locator   resolved \t to  2 elements"); } } as any;
-  await runStep(await desktopSeam(agent), "sc:0", step("When", '"做事"'), 1, testSink);
-  assert.equal(events().find((e) => e.type === "step_done").message, "Error: locator resolved to 2 elements");
+  const r = await runStep(await desktopSeam(agent), "sc:0", step("When", '"做事"'), 1, testSink);
+  assert.deepStrictEqual({ r, events: events() },
+    { r: "error", events: stepEvents({ status: "error", errorType: "engine_error", message: "Error: locator resolved to 2 elements" }) });
 });
 
 // ---- scope 内 step 短路（ADR 0031 决定六 / 0028，对称 Nova test_run_step）----
@@ -445,15 +476,16 @@ test("runScenario: 上游 step error 后短路后续、发 step_skipped、不再
   ];
   const statuses = await runScenario(await desktopSeam(agent), "sc:0", steps, 1,
     { snapshotReport: async () => {} } as any, { mtime: -1 }, testSink);  // 提前上传 no-op（这些 fake agent 无 reportFile、提前上传跳过）
-  // 上游 error 后：只调了 1 次 aiAct（那个失败的），后续 AI 一次没调
-  assert.equal(counts().aiActCalls, 1);
-  assert.equal(counts().aiBooleanCalls, 0);
-  // step 1/2 发 step_skipped（独立事件、无 status）
-  const skipped = events().filter((e) => e.type === "step_skipped");
-  assert.deepEqual(skipped.map((e) => e.stepIndex), [1, 2]);
-  assert.ok(skipped.every((e) => e.status === undefined));
-  // 被短路步不进 statuses → scenario 判定由那个 error step 决定
-  assert.deepEqual(statuses, ["error"]);
+  // 上游 error 后：只调了 1 次 aiAct（那个失败的），后续 AI 一次没调；step 1/2 发 step_skipped（独立事件、无 status）；
+  // 被短路步不进 statuses，scenario 判定由那个 error step 决定。消息带 SSL 字样的 act 异常归 network_error（AI 路径按消息文本启发）
+  assert.deepStrictEqual({ statuses, counts: counts(), events: events() }, {
+    statuses: ["error"], counts: { aiActCalls: 1, aiBooleanCalls: 0 },
+    events: [
+      ...stepEvents({ status: "error", errorType: "network_error", message: "Error: SSL boom" }),
+      { type: "step_skipped", scenarioId: "sc:0", stepIndex: 1 },
+      { type: "step_skipped", scenarioId: "sc:0", stepIndex: 2 },
+    ],
+  });
 });
 
 test("runScenario: 全 passed 时不短路、无 step_skipped", async () => {
@@ -462,8 +494,10 @@ test("runScenario: 全 passed 时不短路、无 step_skipped", async () => {
   const steps = [step("When", '"做事"', 0), step("Then", '"对吗"', 1)];
   const statuses = await runScenario(await desktopSeam(agent), "sc:0", steps, 1,
     { snapshotReport: async () => {} } as any, { mtime: -1 }, testSink);  // 提前上传 no-op（这些 fake agent 无 reportFile、提前上传跳过）
-  assert.deepEqual(statuses, ["passed", "passed"]);
-  assert.equal(events().filter((e) => e.type === "step_skipped").length, 0);
+  assert.deepStrictEqual({ statuses, events: events() }, {
+    statuses: ["passed", "passed"],
+    events: [...stepEvents({ status: "passed" }, 0), ...stepEvents({ status: "passed", votes: { yes: 1, total: 1 } }, 1)],
+  });
 });
 
 test("runScenario: failed 不触发短路（判据锁 error，非 failed）", async () => {
@@ -473,8 +507,14 @@ test("runScenario: failed 不触发短路（判据锁 error，非 failed）", as
   const steps = [step("Then", '"对吗A"', 0), step("Then", '"对吗B"', 1)];
   const statuses = await runScenario(await desktopSeam(agent), "sc:0", steps, 1,
     { snapshotReport: async () => {} } as any, { mtime: -1 }, testSink);  // 提前上传 no-op（这些 fake agent 无 reportFile、提前上传跳过）
-  assert.deepEqual(statuses, ["failed", "passed"]);  // failed 不短路，第二步照常执行
-  assert.equal(events().filter((e) => e.type === "step_skipped").length, 0);
+  // failed 不短路，第二步照常执行、没有 step_skipped
+  assert.deepStrictEqual({ statuses, events: events() }, {
+    statuses: ["failed", "passed"],
+    events: [
+      ...stepEvents({ status: "failed", votes: { yes: 0, total: 1 }, errorType: "assertion_failed", message: 'AI 断言未过多数票（0/1）："对吗A"' }, 0),
+      ...stepEvents({ status: "passed", votes: { yes: 1, total: 1 } }, 1),
+    ],
+  });
 });
 
 // ---- token 成本：多票断言按增量合计全 N 票（修 lastCost 只算最后一票的欠计）----
@@ -492,21 +532,22 @@ function costAgent(perCallTokens: number[]) {
 test("runStep: Then votesN=3 的 token 成本是三票之和（不是只算最后一票）", async () => {
   const { runStep } = await importMod();
   const agent = costAgent([100, 200, 300]);  // 三票各 100/200/300
-  await runStep(await desktopSeam(agent), "sc:0", step("Then", '"对吗"'), 3, testSink);
-  const ev = events().find((e) => e.type === "step_done");
-  assert.deepEqual(ev.cost, { tokens: 600 });  // 100+200+300，非旧逻辑的 300
+  const r = await runStep(await desktopSeam(agent), "sc:0", step("Then", '"对吗"'), 3, testSink);
+  // cost 是 100+200+300，不是只算最后一票的 300
+  assert.deepStrictEqual({ r, events: events() },
+    { r: "passed", events: stepEvents({ status: "passed", votes: { yes: 3, total: 3 }, cost: { tokens: 600 } }) });
 });
 
 test("runStep: 连续两 step token 各算各的增量（不双计前一 step）", async () => {
   const { runStep } = await importMod();
   const agent = costAgent([100, 200]);  // step1 用 100，step2 用 200（metrics 累计不清零）
-  await runStep(await desktopSeam(agent), "sc:0", step("When", '"做事1"', 0), 1, testSink);
-  const ev1 = events().find((e) => e.type === "step_done");
-  assert.deepEqual(ev1.cost, { tokens: 100 });
-  await runStep(await desktopSeam(agent), "sc:0", step("When", '"做事2"', 1), 1, testSink);
+  const first = await emitting(async () => runStep(await desktopSeam(agent), "sc:0", step("When", '"做事1"', 0), 1, testSink));
+  const second = await emitting(async () => runStep(await desktopSeam(agent), "sc:0", step("When", '"做事2"', 1), 1, testSink));
   // 第二 step 只算增量 200，不把 step1 的 100 双计进来
-  const ev2 = events().reverse().find((e) => e.type === "step_done" && e.stepIndex === 1);
-  assert.deepEqual(ev2.cost, { tokens: 200 });
+  assert.deepStrictEqual([first, second], [
+    { returned: "passed", events: stepEvents({ status: "passed", cost: { tokens: 100 } }, 0) },
+    { returned: "passed", events: stepEvents({ status: "passed", cost: { tokens: 200 } }, 1) },
+  ]);
 });
 
 
@@ -521,16 +562,17 @@ test("agentOpts: forceChromeSelectRendering 显式 false（CDP 远连浏览器�
     const { sharedAgentOpts } = await importMod();
     const { createDesktopSurface } = await import("./surface-desktop.mjs");
     const shared = sharedAgentOpts();
-    assert.equal("forceChromeSelectRendering" in shared, false, "共用构造项不带桌面专属的这一项");
-    assert.equal("replanningCycleLimit" in shared, false, "桌面不传重规划上限（由 SDK 按同名 env 自行处理）");
+    // 模型配置与客户端工厂是对象与函数，写不成字面量（模型配置的内容由下面 sharedAgentOpts 那条用例核），按要素比：两项原样带上；
+    // 其余键整份相等。共用构造项不带桌面专属的 forceChromeSelectRendering，桌面也不传重规划上限（由 SDK 按同名 env 自行处理）
+    const { modelConfig, createOpenAIClient } = shared;
+    assert.deepStrictEqual(shared, { generateReport: true, persistExecutionDump: true, modelConfig, createOpenAIClient });
     let got: any;
+    const agent = {};
     const surface = createDesktopSurface(surfaceDeps({ agentOpts: shared }),
-      desktopHooks({}, fakePage, { createAgent: (_page: unknown, opts: unknown) => { got = opts; return {}; } }));
-    assert.ok((await surface.acquire()).ready);
-    assert.equal(got.forceChromeSelectRendering, false);
-    assert.equal(got.generateReport, shared.generateReport, "共用项原样带上");
-    assert.equal(got.persistExecutionDump, shared.persistExecutionDump);
-    assert.equal("replanningCycleLimit" in got, false);
+      desktopHooks({}, fakePage, { createAgent: (_page: unknown, opts: unknown) => { got = opts; return agent; } }));
+    assert.deepStrictEqual(await surface.acquire(), { ready: true, agent, sessionId: "sess-1" });
+    assert.deepStrictEqual(got,
+      { generateReport: true, persistExecutionDump: true, modelConfig, createOpenAIClient, forceChromeSelectRendering: false });
   } finally {
     if (saved === undefined) delete process.env.AWS_REGION; else process.env.AWS_REGION = saved;
   }
@@ -563,8 +605,8 @@ test("runScenario: 每变化 step 后提前上传 report（snapshot overwrite）
   const { snaps, uploader } = spyUploader();
   const steps = [step("When", '"a"', 0), step("When", '"b"', 1)];
   await runScenario(await desktopSeam(agent), "sc:0", steps, 1, uploader, { mtime: -1 }, testSink);
-  assert.equal(snaps.length, 2, "两个 AI step 各提前上传一次（report 每步都变）");
-  assert.ok(snaps.every((p) => p === rf), "提前上传的都是同一 reportFile（overwrite 同 key）");
+  // 两个 AI step 各提前上传一次（report 每步都变），传的都是同一 reportFile（overwrite 同 key）
+  assert.deepStrictEqual(snaps, [rf, rf]);
 });
 
 test("runScenario: 提前上传失败（snapshotReport 抛）被吞、不打断 step 循环（best-effort 不变量）", async () => {
@@ -582,8 +624,7 @@ test("runScenario: 提前上传失败（snapshotReport 抛）被吞、不打断 
   const steps = [step("When", '"a"', 0), step("When", '"b"', 1), step("When", '"c"', 2)];
   const statuses = await runScenario(await desktopSeam(agent), "sc:0", steps, 1, uploader, { mtime: -1 }, testSink);
   // 提前上传每步都抛，但被吞：三步全部运行完、全 passed（statuses 完整），提前上传也每步都试过（snaps 三次）
-  assert.deepEqual(statuses, ["passed", "passed", "passed"], "提前上传失败不影响 step 执行结果");
-  assert.equal(snaps.length, 3, "每步都试了提前上传（虽都抛，被吞后继续）");
+  assert.deepStrictEqual({ statuses, snaps }, { statuses: ["passed", "passed", "passed"], snaps: [rf, rf, rf] });
 });
 
 test("runScenario: reportFile 空窗（首步未置）→ 跳过提前上传", async () => {
@@ -594,7 +635,7 @@ test("runScenario: reportFile 空窗（首步未置）→ 跳过提前上传", a
   } as any;
   const { snaps, uploader } = spyUploader();
   await runScenario(await desktopSeam(agent), "sc:0", [step("When", '"a"', 0)], 1, uploader, { mtime: -1 }, testSink);
-  assert.equal(snaps.length, 0, "reportFile 空 → 不提前上传");
+  assert.deepStrictEqual(snaps, [], "reportFile 空 → 不提前上传");
 });
 
 test("runScenario: report mtime 不变（确定性步不写 report）→ 不重复提前上传", async () => {
@@ -607,7 +648,7 @@ test("runScenario: report mtime 不变（确定性步不写 report）→ 不重�
   const { snaps, uploader } = spyUploader();
   const steps = [step("When", '"a"', 0), step("When", '"b"', 1)];
   await runScenario(await desktopSeam(agent), "sc:0", steps, 1, uploader, { mtime: -1 }, testSink);
-  assert.equal(snaps.length, 1, "首步提前上传一次；第二步 mtime 未变 → 去重跳过");
+  assert.deepStrictEqual(snaps, [rf], "首步提前上传一次；第二步 mtime 未变 → 去重跳过");
 });
 
 
@@ -635,8 +676,11 @@ test("interruptSnapshot: 提前上传失败 → 吞掉、不抛（best-effort，
   const logs: string[] = [];
   // 不抛才对：若 rethrow，onSignal 的 process.exit 会被跳过、worker 退不干净——本断言锁住 catch 不被误删。
   await interruptSnapshot(uploader, "/tmp/run/report.html", (m) => logs.push(m));
-  assert.equal(snaps.length, 1, "试过提前上传");
-  assert.ok(logs.some((m) => m.includes("引擎原生报告未能在中断退出前上传")), "失败被 log（吞、不抛）");
+  // 试过提前上传；失败被 log（吞、不抛），只记这一行
+  assert.deepStrictEqual({ snaps, logs }, {
+    snaps: ["/tmp/run/report.html"],
+    logs: ["worker: 引擎原生报告未能在中断退出前上传（不影响判定与退出；这次中断的引擎报告可能看不到）：snapshot boom"],
+  });
 });
 
 
@@ -694,9 +738,11 @@ test("桌面 interrupt 释放：Start 在途、等待窗口内返回 → 先等�
   setTimeout(() => releaseStart!(), 20);  // 在等待窗口（200ms）内返回
   const outcome = await released;
   await acquiring;
-  assert.deepEqual(trace.slice(0, 4), [`start:${core.names[0]}`, "emit:session_opened", "stop:sess-1", "emit:session_closed"]);
-  assert.equal(sessionEvents.find((e) => e.type === "session_closed").release, "confirmed");
-  assert.equal(outcome.releaseFailed, false);
+  assert.deepStrictEqual({ trace, sessionEvents, outcome }, {
+    trace: [`start:${SESSION_NAME_1}`, "emit:session_opened", "stop:sess-1", "emit:session_closed"],
+    sessionEvents: [opened("sess-1"), closed("sess-1")],
+    outcome: { releaseFailed: false, reportRefs: [] },
+  });
 });
 
 test("桌面 interrupt 释放：Start 在途、等待窗口内仍未返回 → 一对 attempted（sessionId 为 null、name 是请求名），释放失败（退出码 1）", async () => {
@@ -707,18 +753,23 @@ test("桌面 interrupt 释放：Start 在途、等待窗口内仍未返回 → �
     desktopHooks({}, fakePage, { client: core.client, settleMs: 20 }));
   void surface.acquire();
   await new Promise((r) => setTimeout(r, 5));
-  const outcome = await surface.release("interrupt");
-  const name = core.names[0];
-  assert.match(name, /^gherkai:20260629T141207Z-a3f9c1:[0-9a-f]{16}:1:features%2Fa\.feature$/);
-  assert.deepEqual(sessionEvents, [
-    { type: "session_opened", scopeId: SCOPE.id, sessionId: null, name, origin: "attempted" },
-    { type: "session_closed", scopeId: SCOPE.id, sessionId: null, name, release: "unconfirmed" },
-  ]);
-  assert.equal(outcome.releaseFailed, true, "发过 attempted 事件即退出码 1（ADR 0051 决策 5）");
-  assert.deepEqual(core.stops, [], "没有拿到会话 id，无从 Stop");
-  // 重入（信号与主流程的出口先后调用）不再发第二对
-  await surface.release("interrupt");
-  assert.equal(sessionEvents.length, 2);
+  // 每次释放返回的那一刻取一份：控制面收到的请求、已发出的会话事件、发出的 Stop 与这次释放的结论
+  const state = (outcome: unknown) => ({ names: [...core.names], sessionEvents: [...sessionEvents], stops: [...core.stops], outcome });
+  const first = state(await surface.release("interrupt"));
+  // 重入（信号与主流程的出口先后调用）
+  const again = state(await surface.release("interrupt"));
+  // 第一次释放返回时那一对已发齐；发过 attempted 事件即释放失败、退出码 1（ADR 0051 决策 5）；没有拿到会话 id，无从 Stop。重入不再发
+  // 第二对，交回同一结论
+  const settled = {
+    names: [SESSION_NAME_1],
+    sessionEvents: [
+      { type: "session_opened", scopeId: "features/a.feature", sessionId: null, name: SESSION_NAME_1, origin: "attempted" },
+      { type: "session_closed", scopeId: "features/a.feature", sessionId: null, name: SESSION_NAME_1, release: "unconfirmed" },
+    ],
+    stops: [],
+    outcome: { releaseFailed: true, reportRefs: [] },
+  };
+  assert.deepStrictEqual({ first, again }, { first: settled, again: settled });
 });
 
 test("shutdownSequence: cleanupFailed → 退出码 1（泄漏可观测）", async () => {
@@ -742,18 +793,23 @@ test("shutdownSequence: 排空截图队列排在会话释放之后，且预算�
   const { shutdownSequence } = await importMod();
   const { deps, drainBudgets, order } = shutdownSpy();
   await shutdownSequence(deps);
-  assert.equal(drainBudgets.length, 1, "只排空一次");
-  assert.ok(drainBudgets[0] > 0 && drainBudgets[0] <= 10_000,
-    `退出路径的排空预算须有界且小（计入 grace），实为 ${drainBudgets[0]}ms`);
-  assert.ok(order.indexOf("drain") > order.indexOf("cleanup"));
+  // 只排空一次，排在会话释放之后；退出路径的排空预算有界且小（计入 grace）：6 秒
+  assert.deepStrictEqual({ drainBudgets, order }, { drainBudgets: [6000], order: ["cleanup", "snapshot", "drain"] });
 });
 
 test("shutdownSequence: 预算内没排空 → 一行日志、退出码不受影响", async () => {
   const { shutdownSequence } = await importMod();
   const { deps, logs } = shutdownSpy({ drained: false });
   const code = await shutdownSequence(deps);
-  assert.equal(code, 0, "排不空不是会话泄漏，不该改退出码");
-  assert.equal(logs.filter((m) => m.includes("截图")).length, 1, "只一行、且是说截图的");
+  // 排不空不是会话泄漏，不该改退出码；收尾的首尾两行之间只有一行、是说截图的（这条路径不 flush，说已放弃）
+  assert.deepStrictEqual({ code, logs }, {
+    code: 0,
+    logs: [
+      "worker: signal received, releasing session(s)",
+      "worker: 部分证据截图未能在收尾预算内传完（已放弃，不影响判定结果；仍可看引擎原生报告）",
+      "worker: session shutdown complete after signal",
+    ],
+  });
 });
 
 test("drainArtifactQueue: 队列已空（drain 返 true）→ 不记日志", async () => {
@@ -770,13 +826,12 @@ test("drainArtifactQueue: 排不完的提示按 flushFollows 分两句（会 flu
   const notDrained = { drain: async () => false, pendingNoun: () => "证据截图" };
   const withFlush: string[] = [];
   await drainArtifactQueue(notDrained, 6000, () => true, (m) => withFlush.push(m));
-  assert.equal(withFlush.length, 1);
-  assert.ok(withFlush[0].includes("剩余的改由收尾统一上传"), `会 flush 的路径该说剩余的由收尾传：${withFlush[0]}`);
+  // 会 flush 的路径说剩余的由收尾传
+  assert.deepStrictEqual(withFlush, ["worker: 部分证据截图未能在收尾预算内传完（剩余的改由收尾统一上传；判定与报告不受影响）"]);
   const noFlush: string[] = [];
   await drainArtifactQueue(notDrained, 6000, () => false, (m) => noFlush.push(m));
-  assert.equal(noFlush.length, 1);
-  assert.ok(noFlush[0].includes("已放弃"), `不 flush 的路径该说已放弃：${noFlush[0]}`);
-  assert.ok(!noFlush[0].includes("改由收尾"), "不 flush 的路径不许承诺还有人传");
+  // 不 flush 的路径说已放弃，不许承诺还有人传
+  assert.deepStrictEqual(noFlush, ["worker: 部分证据截图未能在收尾预算内传完（已放弃，不影响判定结果；仍可看引擎原生报告）"]);
 });
 
 test("drainArtifactQueue: drain 抛（上传器坏了 / 没这个方法）→ 吞掉、只记一行，绝不抛", async () => {
@@ -784,17 +839,15 @@ test("drainArtifactQueue: drain 抛（上传器坏了 / 没这个方法）→ �
   const { drainArtifactQueue } = await importMod();
   const logs: string[] = [];
   await drainArtifactQueue({ drain: async () => { throw new Error("boom"); }, pendingNoun: () => "证据截图" }, 6000, () => false, (m) => logs.push(m));
-  assert.equal(logs.length, 1);
-  assert.ok(logs[0].includes("boom"));
-  assert.ok(logs[0].startsWith("worker: 证据截图收尾上传失败（"), `名词同样取未落定文件的统称（只剩截图时与 Nova 同名）：${logs[0]}`);
+  // 名词同样取未落定文件的统称（只剩截图时与 Nova 同名）
+  assert.deepStrictEqual(logs, ["worker: 证据截图收尾上传失败（不影响判定结果；仍可看引擎原生报告）：boom"]);
   // 上传器连统称也给不出（方法缺失 / 抛出）→ 用泛称，同样只记一行、不抛
-  for (const broken of [{ drain: async () => { throw new Error("boom"); } }, {
+  for (const [what, broken] of [["没有 pendingNoun", { drain: async () => { throw new Error("boom"); } }], ["pendingNoun 抛出", {
     drain: async () => { throw new Error("boom"); }, pendingNoun: () => { throw new Error("noun"); },
-  }]) {
+  }]] as const) {
     const more: string[] = [];
     await drainArtifactQueue(broken as any, 6000, () => false, (m) => more.push(m));
-    assert.equal(more.length, 1);
-    assert.ok(more[0].startsWith("worker: 产物文件收尾上传失败（") && more[0].includes("boom"), more[0]);
+    assert.deepStrictEqual(more, ["worker: 产物文件收尾上传失败（不影响判定结果；仍可看引擎原生报告）：boom"], what);
   }
 });
 
@@ -805,8 +858,8 @@ test("drainArtifactQueue: 排不完那句的名词取上传器给的未落定文
   for (const [noun, flush] of [["证据截图", false], ["产物文件", false], ["产物文件", true], ["设备诊断文件", false]] as const) {
     const logs: string[] = [];
     await drainArtifactQueue({ drain: async () => false, pendingNoun: () => noun }, 6000, () => flush, (m) => logs.push(m));
-    assert.equal(logs.length, 1);
-    assert.ok(logs[0].startsWith(`worker: 部分${noun}未能在收尾预算内传完（`), logs[0]);
+    const rest = flush ? "剩余的改由收尾统一上传；判定与报告不受影响" : "已放弃，不影响判定结果；仍可看引擎原生报告";
+    assert.deepStrictEqual(logs, [`worker: 部分${noun}未能在收尾预算内传完（${rest}）`], `${noun} ${flush}`);
   }
 });
 
@@ -1024,10 +1077,10 @@ test("runStep: aiAct 抛异常 → error 的 step_done 仍带本 step 的 token 
     aiBoolean: async () => true,
     get metrics() { return { totalTokens }; },
   } as any;
-  assert.equal(await runStep(await desktopSeam(agent), "sc:0", step("When", '"做事"'), 1, testSink), "error");
-  const ev = events().find((e) => e.type === "step_done");
-  assert.equal(ev.status, "error");
-  assert.deepEqual(ev.cost, { tokens: 150 });  // 曾整块丢掉 → total_tokens 低报
+  const r = await runStep(await desktopSeam(agent), "sc:0", step("When", '"做事"'), 1, testSink);
+  // 失败的 act 照报 token 增量（整块丢掉会使 total_tokens 低报）
+  assert.deepStrictEqual({ r, events: events() },
+    { r: "error", events: stepEvents({ status: "error", errorType: "engine_error", message: "Error: AI boom", cost: { tokens: 150 } }) });
 });
 
 
@@ -1037,27 +1090,27 @@ test("runStep: aiAct 抛异常 → error 的 step_done 仍带本 step 的 token 
 // 一个带 env 的进程才照得出。
 test("sharedAgentOpts: modelConfig 喂 SDK 的是 MIDSCENE_MODEL_FAMILY（旧的单一家族硬开关不留）", async () => {
   const savedRegion = process.env.AWS_REGION;
+  const savedFamily = process.env.MIDSCENE_MODEL_FAMILY;
   process.env.AWS_REGION = "us-east-1";  // modelConfig() 会求 region（缺则 fail-loud）
   try {
     const { sharedAgentOpts } = await importMod();
-    const { modelFamily, MODEL } = await import("../lib/agentcore-sigv4.mjs");
-    const cfg = sharedAgentOpts().modelConfig as Record<string, string>;
-    // 家族与模型名同源于 lib/agentcore-sigv4（不在这里写第二份字面量，否则测的只是「没变」而非「同源」）
-    assert.equal(cfg.MIDSCENE_MODEL_FAMILY, modelFamily(), "家族得由推断/显式 env 决定");
-    assert.equal(cfg.MIDSCENE_MODEL_NAME, MODEL);
-    // family 真跟 env 走（不是写死的字面量）：注入一个与默认模型推断值不同的家族，modelConfig 得跟着变
-    const savedFamily = process.env.MIDSCENE_MODEL_FAMILY;
+    // 模型名在 import 时按执行测试的 shell 的 MIDSCENE_MODEL_ID 定值，本进程里消不掉，按同一输入拼出（空串当未设）；家族键在每次
+    // 构造时读 env，由用例给定。整份比对：恰是这四个键，旧开关 MIDSCENE_USE_QWEN3_VL 不在其中（ADR 0044 被拒方案「单一 family
+    // 硬编码」；两者同给还会被 SDK 当双模式冲突）
+    const model = process.env.MIDSCENE_MODEL_ID || "us.openai.gpt-5.6-terra";
+    const cfg = (family: string) => ({
+      MIDSCENE_MODEL_NAME: model, MIDSCENE_MODEL_BASE_URL: "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1",
+      MIDSCENE_MODEL_API_KEY: "unused", MIDSCENE_MODEL_FAMILY: family,
+    });
+    // 家族按模型名推断：缺省模型推出 gpt-5。shell 覆盖了模型时推断结果随它而变，这一格只在没有覆盖时核
+    delete process.env.MIDSCENE_MODEL_FAMILY;
+    if (!process.env.MIDSCENE_MODEL_ID) assert.deepStrictEqual(sharedAgentOpts().modelConfig, cfg("gpt-5"));
+    // family 真跟 env 走（不是写死的字面量）：注入一个与默认模型推断值不同的家族，modelConfig 得跟着变；写死家族字面量会让换了模型
+    // 仍按旧家族驱动（静默劣化）
     process.env.MIDSCENE_MODEL_FAMILY = "gpt-6";
-    try {
-      assert.equal((sharedAgentOpts().modelConfig as Record<string, string>).MIDSCENE_MODEL_FAMILY, "gpt-6",
-                   "写死家族字面量会让换了模型仍按旧家族驱动（静默劣化）");
-    } finally {
-      if (savedFamily === undefined) delete process.env.MIDSCENE_MODEL_FAMILY;
-      else process.env.MIDSCENE_MODEL_FAMILY = savedFamily;
-    }
-    // 旧开关只认一个家族（ADR 0044 被拒方案「单一 family 硬编码」）；两者同给还会被 SDK 当双模式冲突。
-    assert.ok(!("MIDSCENE_USE_QWEN3_VL" in cfg), `不该再给旧开关：${JSON.stringify(cfg)}`);
+    assert.deepStrictEqual(sharedAgentOpts().modelConfig, cfg("gpt-6"));
   } finally {
+    if (savedFamily === undefined) delete process.env.MIDSCENE_MODEL_FAMILY; else process.env.MIDSCENE_MODEL_FAMILY = savedFamily;
     if (savedRegion === undefined) delete process.env.AWS_REGION; else process.env.AWS_REGION = savedRegion;
   }
 });
@@ -1180,18 +1233,16 @@ test("runStep: 命中只有 webdriver 句柄的 step → 桌面路径不调用�
   try {
     assert.ok(match("设备专用 x"), "文本确实命中这条模式");
     const { agent, calls } = fakeAgent();
-    assert.equal(await runStep(await desktopSeam(agent), "sc:0", step("When", "设备专用 x"), 1, testSink), "passed");
-    assert.deepEqual(calls, ["aiAct"]);  // 走了 AI
-    assert.equal(called, 0);  // 没把 page 喂给 webdriver handler
-    assert.equal(events().filter((e) => e.type === "step_done").at(-1).status, "passed");
+    const plain = await emitting(async () => runStep(await desktopSeam(agent), "sc:0", step("When", "设备专用 x"), 1, testSink));
+    // 走了 AI，没把 page 喂给 webdriver handler
+    assert.deepStrictEqual({ ...plain, calls, called }, { returned: "passed", events: stepEvents({ status: "passed" }), calls: ["aiAct"], called: 0 });
     // 多行参数的检查只对「当前目标上有句柄」的命中生效：没有句柄的命中走 AI，参数随指令一起交给 AI、不记「不接受多行参数」
     const instructions: string[] = [];
     const capturing = { aiAct: async (instr: string) => { instructions.push(instr); }, aiBoolean: async () => true } as any;
     const withDoc = { ...step("When", "设备专用 y"), argument: { kind: "docString", content: "多行正文" } };
-    assert.equal(await runStep(await desktopSeam(capturing), "sc:0", withDoc, 1, testSink), "passed");
-    assert.equal(instructions.length, 1);
-    assert.match(instructions[0], /多行正文/);
-    assert.equal(called, 0);
+    const docArg = await emitting(async () => runStep(await desktopSeam(capturing), "sc:0", withDoc, 1, testSink));
+    assert.deepStrictEqual({ ...docArg, instructions, called },
+      { returned: "passed", events: stepEvents({ status: "passed" }), instructions: ["设备专用 y\n多行正文"], called: 0 });
   } finally {
     _restore(saved);
   }
@@ -1230,9 +1281,10 @@ test("exitAfterFailure：预热失败且释放会话失败 → scope_done 照发
   const { exitAfterFailure, ScopeTerminationError } = await importMod();
   const trace: string[] = []; const events: Record<string, unknown>[] = [];
   const rc = await exitAfterFailure(new ScopeTerminationError({ errorType: "engine_error", message: "m" }), exitDeps({ trace, events, failed: true, networkExhausted: true } as any));
-  assert.equal(rc, 1);
-  assert.deepEqual(trace, ["cleanup", "drain", "emit:scope_done"]);
-  assert.equal(events[0].errorType, "engine_error");
+  assert.deepStrictEqual({ rc, trace, events }, {
+    rc: 1, trace: ["cleanup", "drain", "emit:scope_done"],
+    events: [{ type: "scope_done", scopeId: "s", sessionId: "sess-1", status: "error", errorType: "engine_error", message: "m" }],
+  });
 });
 
 test("exitAfterFailure：建连重试耗尽且会话已释放 → 80 不发事件；释放失败时改为重抛（泄漏优先）；其它异常原样重抛——重抛前同样先释放、再排空", async () => {
@@ -1303,8 +1355,6 @@ function scopeAgent(opts: { gate?: Promise<void>; reportFile?: string; trace?: s
   };
 }
 
-const types = (events: any[]) => events.map((e) => e.type);
-
 // ---- step 顺序契约（ADR 0052 决策 2 的七步；记录调用序列的假接缝）----
 
 /** 记录调用序列的假接缝（设备形态：快照带 step_kind）。over 覆盖个别成员以制造失败。 */
@@ -1348,6 +1398,23 @@ function deviceSeam(trace: string[], over: Record<string, unknown> = {}, agent: 
   return { seam: { surface: recordingSurface(trace, over), agent, target: ANDROID_WEB, sessionLost: null, finalizing: () => false } as any, sink, events };
 }
 
+/** evidence 落点 runDir 下 scenario sc:0 第 0 步的 evidence.json（路径以用例的临时目录拼出），与 step_done 带上的链接。 */
+const evidencePath = (runDir: string) => `${runDir}/evidence/sc_0-7821bed3/step-0/evidence.json`;
+const evidenceRefs = (runDir: string) => [{ kind: "evidence", ref: `file://${evidencePath(runDir)}`, label: "evidence" }];
+
+/** 运行目录下的全部条目，含各级子目录里的，按路径排序（与平台列目录的次序无关）：整份比对写下了哪些文件。 */
+function runDirEntries(dir: string): string[] {
+  return fs.readdirSync(dir, { recursive: true, encoding: "utf8" }).sort();
+}
+
+/** 设备形态的 evidence.json 里 sc:0 第 0 步的公共字段（引擎、scope 与 step），其余字段由用例写出。 */
+function deviceEvidence(keyword: string, text: string, rest: Record<string, unknown>): Record<string, unknown> {
+  return {
+    schema_version: 1, engine: "midscene", scope_id: "features/a.feature", scenario_id: "sc:0", step_index: 0,
+    step: { keyword, text }, ...rest,
+  };
+}
+
 test("step 顺序：step_started → step 前核对 → 执行窗口 → 读地址（暂定判定）→ 复原 → 快照（最终判定）→ evidence → step_done → 入队", async () => {
   const { runStep } = await importMod();
   const trace: string[] = [];
@@ -1359,13 +1426,17 @@ test("step 顺序：step_started → step 前核对 → 执行窗口 → 读地�
         page_source_path: p, page_source_truncated: false }, failure: null };
     },
   }, { ...scopeAgent(), aiAct: async () => { trace.push("aiAct"); throw new Error("AI boom"); } });
-  assert.equal(await runStep(seam, "sc:0", step("When", '"点一下"'), 1, sink, evidenceHook(trace)), "error");
-  assert.deepEqual(trace, [
-    "emit:step_started", "preStep", "execute", "aiAct", "execute:end",
-    "readAddress:ai:error", "restore:error", "snapshot:ai:error", "emit:step_done", "enqueue:page-source-0.xml",
-  ]);
-  const done = events.find((e) => e.type === "step_done");
-  assert.equal(done.reportRefs[0].kind, "evidence", "设备 AI step 的 evidence 随 step_done 走");
+  const hook = evidenceHook(trace);
+  const r = await runStep(seam, "sc:0", step("When", '"点一下"'), 1, sink, hook);
+  // 设备 AI step 的 evidence 随 step_done 走
+  assert.deepStrictEqual({ r, trace, events }, {
+    r: "error",
+    trace: [
+      "emit:step_started", "preStep", "execute", "aiAct", "execute:end",
+      "readAddress:ai:error", "restore:error", "snapshot:ai:error", "emit:step_done", "enqueue:page-source-0.xml",
+    ],
+    events: stepEvents({ status: "error", errorType: "engine_error", message: "Error: AI boom", reportRefs: evidenceRefs(hook.runDir) }),
+  });
 });
 
 test("进入终结之后的 evidence 产出（ADR 0051 决策 5「进入终结之后主流程让位」②）：在途 step 返回时已进入终结 → 不产 evidence、不入队；evidence.json 上传在途时进入终结 → 不入队", async () => {
@@ -1381,10 +1452,14 @@ test("进入终结之后的 evidence 产出（ADR 0051 决策 5「进入终结�
     const { seam, sink, events } = deviceSeam(trace, pageSource, { ...scopeAgent(), aiAct: async () => { finalizing = true; throw new Error("finalizing"); } });
     seam.finalizing = () => finalizing;
     const hook = evidenceHook(trace);
-    assert.equal(await runStep(seam, "sc:0", step("When", '"点一下"'), 1, sink, hook), "error");
-    assert.ok(!trace.some((t) => t.startsWith("enqueue:")), trace.join(" "));
-    assert.equal(events.find((e) => e.type === "step_done").reportRefs, undefined, "evidence 不再产出");
-    assert.deepEqual(fs.readdirSync(hook.runDir), [], "evidence.json 不写出");
+    const r = await runStep(seam, "sc:0", step("When", '"点一下"'), 1, sink, hook);
+    // 原始控件树不入队（这里的快照替身不记 trace）；evidence 不再产出（step_done 不带 reportRefs），evidence.json 不写出
+    assert.deepStrictEqual({ r, trace, events, written: runDirEntries(hook.runDir) }, {
+      r: "error",
+      trace: ["emit:step_started", "preStep", "execute", "execute:end", "readAddress:ai:error", "restore:error", "emit:step_done"],
+      events: stepEvents({ status: "error", errorType: "engine_error", message: "Error: finalizing" }),
+      written: [],
+    });
   }
   // ② evidence.json 的即时上传在途时进入终结：这份 evidence 照常产出，截图与原始控件树不再入队
   {
@@ -1394,9 +1469,13 @@ test("进入终结之后的 evidence 产出（ADR 0051 决策 5「进入终结�
     seam.finalizing = () => finalizing;
     const hook = evidenceHook(trace);
     hook.uploader.toReportRef = async (p: string) => { finalizing = true; return `file://${p}`; };
-    assert.equal(await runStep(seam, "sc:0", step("When", '"点一下"'), 1, sink, hook), "error");
-    assert.equal(events.find((e) => e.type === "step_done").reportRefs[0].kind, "evidence");
-    assert.ok(!trace.some((t) => t.startsWith("enqueue:")), trace.join(" "));
+    const r = await runStep(seam, "sc:0", step("When", '"点一下"'), 1, sink, hook);
+    // evidence 照常随 step_done 走，原始控件树不入队
+    assert.deepStrictEqual({ r, trace, events }, {
+      r: "error",
+      trace: ["emit:step_started", "preStep", "execute", "execute:end", "readAddress:ai:error", "restore:error", "emit:step_done"],
+      events: stepEvents({ status: "error", errorType: "engine_error", message: "Error: AI boom", reportRefs: evidenceRefs(hook.runDir) }),
+    });
   }
 });
 
@@ -1422,20 +1501,21 @@ test("AI 断言未过的说明超出事件的上限（ADR 0024「单条事件的
   }
   // 上报的说明截到 8191 字节：前缀 49 字节，之后每个汉字 3 字节，第 2715 个汉字放不下
   const message = 'AI 断言未过多数票（0/1）："页面显示' + "很长的断言".repeat(542) + "很长的断";
-  const evidence = `${hook.runDir}/evidence/sc_0-7821bed3/step-0/evidence.json`;
-  assert.deepStrictEqual({ status, events: jsonLines(readText(file)), stderr, sinkLines }, {
-    status: "failed",
-    events: [
-      { type: "step_started", scenarioId: "sc:0", stepIndex: 0 },
-      { type: "step_done", scenarioId: "sc:0", stepIndex: 0, status: "failed", votes: { yes: 0, total: 1 }, errorType: "assertion_failed",
-        message, reportRefs: [{ kind: "evidence", ref: `file://${evidence}`, label: "evidence" }] },
-    ],
-    // runStep 截断时写一行完整说明；事件出口收到的说明已在上限之内，不重复写
-    stderr: "worker: scenario sc:0 的 step 0 的说明长 15050 字节，超过 8192 字节的上限，上报的说明只保留开头部分；"
-      + `完整说明：AI 断言未过多数票（0/1）：${text}\n`,
-    sinkLines: [],
-  });
-  assert.strictEqual(JSON.parse(readText(evidence)).message, message);
+  assert.deepStrictEqual(
+    { status, events: jsonLines(readText(file)), stderr, sinkLines, evidence: jsonValue(readText(evidencePath(hook.runDir))) }, {
+      status: "failed",
+      events: [
+        { type: "step_started", scenarioId: "sc:0", stepIndex: 0 },
+        { type: "step_done", scenarioId: "sc:0", stepIndex: 0, status: "failed", votes: { yes: 0, total: 1 }, errorType: "assertion_failed",
+          message, reportRefs: evidenceRefs(hook.runDir) },
+      ],
+      // runStep 截断时写一行完整说明；事件出口收到的说明已在上限之内，不重复写
+      stderr: "worker: scenario sc:0 的 step 0 的说明长 15050 字节，超过 8192 字节的上限，上报的说明只保留开头部分；"
+        + `完整说明：AI 断言未过多数票（0/1）：${text}\n`,
+      sinkLines: [],
+      // evidence.json 的说明是截过的那一句，step 原文照录全文；替身 agent 没有执行记录，acts 为空
+      evidence: deviceEvidence("Then", text, { status: "failed", message, step_kind: "ai", url: null, url_missing: "no_web_context", acts: [] }),
+    });
 });
 
 test("复原失败时接缝把超长的原说明拼进新说明：截断排在复原的改判之后，evidence.json 的说明与 step_done 的一致，完整说明只写一次日志", async () => {
@@ -1466,20 +1546,22 @@ test("复原失败时接缝把超长的原说明拼进新说明：截断排在�
   // 上报的说明恰好截到 8192 字节：前缀 87 字节，之后是 8105 个 a；复原改判之后补上的那半句只在完整说明里
   const said = '确定性 step 不接受多行参数（DataTable / DocString）："https://example.com/';
   const message = said + "a".repeat(8105);
-  const evidence = `${hook.runDir}/evidence/sc_0-7821bed3/step-0/evidence.json`;
-  assert.deepStrictEqual({ status, events: jsonLines(readText(file)), stderr, sinkLines }, {
-    status: "error",
-    events: [
-      { type: "step_started", scenarioId: "sc:0", stepIndex: 0 },
-      { type: "step_done", scenarioId: "sc:0", stepIndex: 0, status: "error", errorType: "engine_error",
-        message, reportRefs: [{ kind: "evidence", ref: `file://${evidence}`, label: "evidence" }] },
-    ],
-    // 完整说明只写一次，写下的是复原改判之后的那一句
-    stderr: "worker: scenario sc:0 的 step 0 的说明长 9160 字节，超过 8192 字节的上限，上报的说明只保留开头部分；"
-      + `完整说明：${said}${"a".repeat(9000)}"；之后未能切回原生界面，后续 step 的截图坐标会错位\n`,
-    sinkLines: [],
-  });
-  assert.strictEqual(JSON.parse(readText(evidence)).message, message);
+  assert.deepStrictEqual(
+    { status, events: jsonLines(readText(file)), stderr, sinkLines, evidence: jsonValue(readText(evidencePath(hook.runDir))) }, {
+      status: "error",
+      events: [
+        { type: "step_started", scenarioId: "sc:0", stepIndex: 0 },
+        { type: "step_done", scenarioId: "sc:0", stepIndex: 0, status: "error", errorType: "engine_error",
+          message, reportRefs: evidenceRefs(hook.runDir) },
+      ],
+      // 完整说明只写一次，写下的是复原改判之后的那一句
+      stderr: "worker: scenario sc:0 的 step 0 的说明长 9160 字节，超过 8192 字节的上限，上报的说明只保留开头部分；"
+        + `完整说明：${said}${"a".repeat(9000)}"；之后未能切回原生界面，后续 step 的截图坐标会错位\n`,
+      sinkLines: [],
+      // evidence.json 的说明与 step_done 的一致（截过的那一句），step 原文照录全文
+      evidence: deviceEvidence("Given", withArg.text,
+        { status: "error", message, step_kind: "navigation", url: null, url_missing: "no_web_context", acts: [] }),
+    });
 });
 
 test("step 顺序：没有 evidence 落点时不读地址、不采快照（只有核对、执行与复原）", async () => {
@@ -1502,17 +1584,20 @@ test("step 前核对失败（AI step）→ 本 step 记 error（类别与消息�
         page_source_path: pageSource, page_source_truncated: false }, failure: null };
     },
   });
-  assert.equal(await runStep(seam, "sc:0", step("When", '"点一下"'), 1, sink, evidenceHook(trace)), "error");
-  assert.ok(!trace.includes("execute") && !trace.includes("aiAct"), trace.join(" "));
-  assert.deepEqual(trace, ["emit:step_started", "preStep", "readAddress:ai:error", "restore:error", "snapshot:ai:error",
-    "emit:step_done", "enqueue:page-source-0.xml"]);
-  const done = events.find((e) => e.type === "step_done");
-  assert.equal(done.errorType, "engine_error"); assert.equal(done.message, "未能切回原生界面");
-  // 设备上 AI step 一律产 evidence（ADR 0052 决策 2 第 4 步），没调 AI 时 acts 为空数组
-  assert.equal(done.reportRefs?.[0]?.kind, "evidence", "设备 AI step 在 step 前核对失败时同样产 evidence");
-  const doc = JSON.parse(readText(new URL(done.reportRefs[0].ref)));
-  assert.equal(doc.step_kind, "ai"); assert.equal(doc.status, "error"); assert.deepEqual(doc.acts, []);
-  assert.equal(doc.page_source, `file://${pageSource}`, "已写盘的原始控件树被 evidence 引用");
+  const hook = evidenceHook(trace);
+  const r = await runStep(seam, "sc:0", step("When", '"点一下"'), 1, sink, hook);
+  // 不调 AI（trace 里没有执行窗口）；设备上 AI step 一律产 evidence（ADR 0052 决策 2 第 4 步），在 step 前核对失败时同样产，没调 AI
+  // 时 acts 为空数组；已写盘的原始控件树被 evidence 引用
+  assert.deepStrictEqual({ r, trace, events, evidence: jsonValue(readText(evidencePath(hook.runDir))) }, {
+    r: "error",
+    trace: ["emit:step_started", "preStep", "readAddress:ai:error", "restore:error", "snapshot:ai:error",
+      "emit:step_done", "enqueue:page-source-0.xml"],
+    events: stepEvents({ status: "error", errorType: "engine_error", message: "未能切回原生界面", reportRefs: evidenceRefs(hook.runDir) }),
+    evidence: deviceEvidence("When", '"点一下"', {
+      status: "error", message: "未能切回原生界面", step_kind: "ai", url: null, url_missing: "no_web_context", controls: null,
+      controls_missing: "error", page_source: `file://${pageSource}`, page_source_truncated: false, acts: [],
+    }),
+  });
 });
 
 test("step 前核对失败（确定性 step）→ 不取句柄、不调 handler，记 error / engine_error", async () => {
@@ -1527,11 +1612,12 @@ test("step 前核对失败（确定性 step）→ 不取句柄、不调 handler�
     const { seam, sink, events } = deviceSeam(trace, {
       preStep: async () => { trace.push("preStep"); return { errorType: "engine_error", message: "未能切回原生界面" }; },
     });
-    assert.equal(await runStep(seam, "sc:0", step("When", "点确定"), 1, sink), "error");
-    assert.ok(!trace.includes("bindHandler") && !trace.includes("execute") && !trace.includes("handler"), trace.join(" "));
-    assert.equal(called, 0);
-    const done = events.find((e) => e.type === "step_done");
-    assert.deepEqual([done.status, done.errorType, done.message], ["error", "engine_error", "未能切回原生界面"]);
+    const r = await runStep(seam, "sc:0", step("When", "点确定"), 1, sink);
+    // 不取句柄、不进执行窗口、不调 handler；没有 evidence 落点，不读地址、不采快照
+    assert.deepStrictEqual({ r, trace, called, events }, {
+      r: "error", trace: ["emit:step_started", "preStep", "restore:error", "emit:step_done"], called: 0,
+      events: stepEvents({ status: "error", errorType: "engine_error", message: "未能切回原生界面" }),
+    });
   } finally {
     _restore(saved);
   }
@@ -1544,10 +1630,14 @@ test("复原失败 → 最终判定改 error、类别与消息取返回值；快
   const { seam, sink, events } = deviceSeam(trace, {
     restore: async (t: any) => { trace.push(`restore:${t.status}`); return { errorType: "engine_error", message: restoreMessage }; },
   });
-  assert.equal(await runStep(seam, "sc:0", step("When", '"点一下"'), 1, sink, evidenceHook(trace)), "error");
-  assert.ok(trace.includes("readAddress:ai:passed") && trace.includes("restore:passed") && trace.includes("snapshot:ai:error"), trace.join(" "));
-  const done = events.find((e) => e.type === "step_done");
-  assert.equal(done.status, "error"); assert.equal(done.errorType, "engine_error"); assert.equal(done.message, restoreMessage);
+  const hook = evidenceHook(trace);
+  const r = await runStep(seam, "sc:0", step("When", '"点一下"'), 1, sink, hook);
+  assert.deepStrictEqual({ r, trace, events }, {
+    r: "error",
+    trace: ["emit:step_started", "preStep", "execute", "aiAct", "execute:end", "readAddress:ai:passed", "restore:passed", "snapshot:ai:error",
+      "emit:step_done"],
+    events: stepEvents({ status: "error", errorType: "engine_error", message: restoreMessage, reportRefs: evidenceRefs(hook.runDir) }),
+  });
 });
 
 test("结果未知（执行窗口以带标记的异常拒绝）→ engine_error、消息是标记里的整句，不进瞬时网络判定；复原收到这句作暂定消息", async () => {
@@ -1560,11 +1650,13 @@ test("结果未知（执行窗口以带标记的异常拒绝）→ engine_error�
     execute: async () => { throw attachClassification(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }), { errorType: "engine_error", message: unknown }); },
     restore: async (t: any) => { tentative = t; return null; },
   });
-  assert.equal(await runStep(seam, "sc:0", step("When", '"点一下"'), 1, sink), "error");
-  const done = events.find((e) => e.type === "step_done");
-  assert.equal(done.errorType, "engine_error", "带标记的 ECONNRESET 不归 network_error（ADR 0052 决策 6）");
-  assert.equal(done.message, unknown);
-  assert.deepEqual(tentative, { status: "error", message: unknown });
+  const r = await runStep(seam, "sc:0", step("When", '"点一下"'), 1, sink);
+  // 带标记的 ECONNRESET 不归 network_error（ADR 0052 决策 6）；这里的执行窗口与复原替身都不记 trace
+  assert.deepStrictEqual({ r, trace, events, tentative }, {
+    r: "error", trace: ["emit:step_started", "preStep", "emit:step_done"],
+    events: stepEvents({ status: "error", errorType: "engine_error", message: unknown }),
+    tentative: { status: "error", message: unknown },
+  });
 });
 
 test("会话丢失（标记 session_lost）→ step error、session_lost，接缝对象记下 scope 级终止状态", async () => {
@@ -1575,9 +1667,12 @@ test("会话丢失（标记 session_lost）→ step error、session_lost，接�
   const { seam, sink, events } = deviceSeam(trace, {
     execute: async () => { throw attachClassification(new Error("UND_ERR_CLOSED"), { errorType: "session_lost", message: lost }); },
   });
-  assert.equal(await runStep(seam, "sc:0", step("When", '"点一下"'), 1, sink), "error");
-  assert.equal(events.find((e) => e.type === "step_done").errorType, "session_lost");
-  assert.deepEqual(seam.sessionLost, { errorType: "session_lost", message: lost });
+  const r = await runStep(seam, "sc:0", step("When", '"点一下"'), 1, sink);
+  assert.deepStrictEqual({ r, trace, events, sessionLost: seam.sessionLost }, {
+    r: "error", trace: ["emit:step_started", "preStep", "restore:error", "emit:step_done"],
+    events: stepEvents({ status: "error", errorType: "session_lost", message: lost }),
+    sessionLost: { errorType: "session_lost", message: lost },
+  });
 });
 
 test("快照中发现会话丢失 → 判定改为 error / session_lost；其余采集失败不改判定", async () => {
@@ -1586,10 +1681,15 @@ test("快照中发现会话丢失 → 判定改为 error / session_lost；其余
   const { seam, sink, events } = deviceSeam(trace, {
     snapshot: async (f: any) => ({ snapshot: { url: null, url_missing: "error", step_kind: f.kind }, failure: { errorType: "session_lost", message: "会话没了" } }),
   });
-  assert.equal(await runStep(seam, "sc:0", step("When", '"点一下"'), 1, sink, evidenceHook(trace)), "error");
-  const done = events.find((e) => e.type === "step_done");
-  assert.equal(done.errorType, "session_lost"); assert.equal(done.message, "会话没了");
-  assert.equal(seam.sessionLost.errorType, "session_lost");
+  const hook = evidenceHook(trace);
+  const r = await runStep(seam, "sc:0", step("When", '"点一下"'), 1, sink, hook);
+  // 暂定判定是 passed（读地址与复原收到它），快照的会话丢失改判；这里的快照替身不记 trace
+  assert.deepStrictEqual({ r, trace, events, sessionLost: seam.sessionLost }, {
+    r: "error",
+    trace: ["emit:step_started", "preStep", "execute", "aiAct", "execute:end", "readAddress:ai:passed", "restore:passed", "emit:step_done"],
+    events: stepEvents({ status: "error", errorType: "session_lost", message: "会话没了", reportRefs: evidenceRefs(hook.runDir) }),
+    sessionLost: { errorType: "session_lost", message: "会话没了" },
+  });
 });
 
 test("requires web_context 不满足：取句柄时同步抛出带标记的异常 → 记 capability_unavailable / engine_error，handler 与 AI 都不调", async () => {
@@ -1609,11 +1709,12 @@ test("requires web_context 不满足：取句柄时同步抛出带标记的异�
       const { seam, sink, events } = deviceSeam(trace, {
         bindHandler: (selected: any) => { trace.push(`bindHandler:${selected.requires.join(",")}`); throw attachClassification(new Error(failure.message), failure); },
       });
-      assert.equal(await runStep(seam, "sc:0", step("Then", "页面标题是 x"), 1, sink), "error");
-      assert.ok(trace.includes("bindHandler:web_context"));
-      assert.ok(!trace.includes("execute") && !trace.includes("aiAct"), `不调 handler、不转 AI：${trace.join(" ")}`);
-      const done = events.find((e) => e.type === "step_done");
-      assert.deepEqual([done.errorType, done.message], [failure.errorType, failure.message]);
+      const r = await runStep(seam, "sc:0", step("Then", "页面标题是 x"), 1, sink);
+      // 取句柄时带着 requires 抛出：不进执行窗口，不调 handler、不转 AI
+      assert.deepStrictEqual({ r, trace, events }, {
+        r: "error", trace: ["emit:step_started", "preStep", "bindHandler:web_context", "restore:error", "emit:step_done"],
+        events: stepEvents({ status: "error", errorType: failure.errorType, message: failure.message }),
+      }, failure.errorType);
     }
     assert.equal(called, 0);
   } finally {
@@ -1631,19 +1732,29 @@ test("step_kind：内建导航条目记 navigation（经注入的导航原语执
   deterministic("打开首页", { webdriver: { uiKinds: ["web"], handler: async () => { navigated.push("handler"); } } },
     { description: "测试：handler 自己导航", example: "Given 打开首页" });
   try {
-    // 快照收到的 step_kind（复原失败让最终判定为 error，确定性与导航 step 才会采快照、产 evidence）
-    const kinds = async (text: string, keyword = "Given") => {
+    // 读地址与快照收到的 step_kind（复原失败让最终判定为 error，确定性与导航 step 才会产 evidence），连同导航原语与 handler 的调用
+    // 整份比对
+    const run = async (text: string, keyword = "Given") => {
       const trace: string[] = [];
       const { seam, sink } = deviceSeam(trace, {
         restore: async (t: any) => { trace.push(`restore:${t.status}`); return { errorType: "engine_error", message: "x" }; },
       });
-      await runStep(seam, "sc:0", step(keyword, text), 1, sink, evidenceHook(trace));
-      return trace.filter((t) => t.startsWith("snapshot:")).map((t) => t.split(":")[1]);
+      const r = await runStep(seam, "sc:0", step(keyword, text), 1, sink, evidenceHook(trace));
+      return { r, trace, navigated: [...navigated] };
     };
-    assert.deepEqual(await kinds('"https://shop.example/"'), ["navigation"]);
-    assert.deepEqual(navigated, ["https://shop.example/"]);
-    assert.deepEqual(await kinds("打开首页"), ["deterministic"]);
-    assert.deepEqual(await kinds('"随便看看"', "When"), ["ai"]);
+    // 确定性与导航 step 经句柄执行：取句柄、进执行窗口、调 handler
+    const handled = (kind: string) => ["emit:step_started", "preStep", "bindHandler", "execute", "handler", "execute:end",
+      `readAddress:${kind}:passed`, "restore:passed", `snapshot:${kind}:error`, "emit:step_done"];
+    assert.deepStrictEqual(await run('"https://shop.example/"'),
+      { r: "error", trace: handled("navigation"), navigated: ["https://shop.example/"] });
+    assert.deepStrictEqual(await run("打开首页"),
+      { r: "error", trace: handled("deterministic"), navigated: ["https://shop.example/", "handler"] });
+    assert.deepStrictEqual(await run('"随便看看"', "When"), {
+      r: "error",
+      trace: ["emit:step_started", "preStep", "execute", "aiAct", "execute:end", "readAddress:ai:passed", "restore:passed", "snapshot:ai:error",
+        "emit:step_done"],
+      navigated: ["https://shop.example/", "handler"],
+    });
   } finally {
     revoke();
     _restore(saved);
@@ -1658,17 +1769,25 @@ test("设备上确定性 step 的 failed / error 产 evidence（acts 为空数�
     if (ok !== "是") throw new DeterministicAssertion(`不是：${ok}`);
   } } }, { description: "测试：设备断言", example: "Then 断言 是" });
   try {
-    for (const [text, status, produced] of [["断言 是", "passed", false], ["断言 否", "failed", true]] as const) {
+    for (const [text, status] of [["断言 是", "passed"], ["断言 否", "failed"]] as const) {
       const trace: string[] = [];
       const { seam, sink, events } = deviceSeam(trace);
       const hook = evidenceHook(trace);
-      assert.equal(await runStep(seam, "sc:0", step("Then", text), 1, sink, hook), status);
-      const done = events.find((e) => e.type === "step_done");
-      assert.equal(done.reportRefs !== undefined, produced, text);
-      if (produced) {
-        const doc = JSON.parse(readText(new URL(done.reportRefs[0].ref)));
-        assert.equal(doc.step_kind, "deterministic"); assert.deepEqual(doc.acts, []); assert.equal(doc.status, "failed");
-      }
+      const r = await runStep(seam, "sc:0", step("Then", text), 1, sink, hook);
+      const evidence = fs.existsSync(evidencePath(hook.runDir)) ? jsonValue(readText(evidencePath(hook.runDir))) : null;
+      const handled = ["emit:step_started", "preStep", "bindHandler", "execute", "handler", "execute:end",
+        `readAddress:deterministic:${status}`, `restore:${status}`, `snapshot:deterministic:${status}`, "emit:step_done"];
+      // passed 不产 evidence（运行目录里什么也不写）；failed 产 evidence：acts 为空数组、带 step_kind
+      const expected = status === "passed"
+        ? { r: status, trace: handled, events: stepEvents({ status }), files: [], evidence: null }
+        : {
+          r: status, trace: handled,
+          files: ["evidence", "evidence/sc_0-7821bed3", "evidence/sc_0-7821bed3/step-0", "evidence/sc_0-7821bed3/step-0/evidence.json"],
+          events: stepEvents({ status, errorType: "assertion_failed", message: "不是：否", reportRefs: evidenceRefs(hook.runDir) }),
+          evidence: deviceEvidence("Then", text,
+            { status, message: "不是：否", step_kind: "deterministic", url: null, url_missing: "no_web_context", acts: [] }),
+        };
+      assert.deepStrictEqual({ r, trace, events, files: runDirEntries(hook.runDir), evidence }, expected, text);
     }
   } finally {
     _restore(saved);
@@ -1698,6 +1817,11 @@ function fakeDeviceSurface(deps: any, trace: string[], over: Record<string, unkn
   return { ...base, ...over };
 }
 
+// 上面这个假接缝缺省发出的一对会话事件与 scope 级产物链接
+const DEVICE_OPENED = { type: "session_opened", scopeId: "features/a.feature", sessionId: "arn:s1", name: "gherkai:run:h:1:s", origin: "created" };
+const DEVICE_CLOSED = { type: "session_closed", scopeId: "features/a.feature", sessionId: "arn:s1", name: "gherkai:run:h:1:s", release: "confirmed" };
+const DEVICE_SESSION_REFS = [{ kind: "device_session", ref: "file:///tmp/device-session.json" }];
+
 test("执行前失败（acquire 返回终止）：scope_started 之前只有会话事件，然后释放 → session_closed → scope_done{error} → 排空，退出码 0", async () => {
   const { runScope } = await importMod();
   let closedOnce = false;
@@ -1712,15 +1836,17 @@ test("执行前失败（acquire 返回终止）：scope_started 之前只有会�
     },
   }));
   const rc = await runScope(aJob([{ id: "f:1", steps: [step("When", '"点一下"')] }], ANDROID_WEB), io);
-  assert.equal(rc, 0);
-  assert.deepEqual(types(events), ["session_opened", "session_closed", "scope_done"]);
-  assert.deepEqual(events[2], {
-    type: "scope_done", scopeId: SCOPE.id, sessionId: "arn:s1", status: "error", errorType: "acquire_timeout",
-    message: "在等待时间内没有拿到可用设备，请稍后重试或调大获取设备的等待时间",
-    reportRefs: [{ kind: "device_session", ref: "file:///tmp/device-session.json" }],
+  // 释放（session_closed）先于 scope_done，scope_done 先于排空；没有 MIDSCENE_RUN_DIR（文件开头的 beforeEach 删掉了它），不 flush
+  assert.deepStrictEqual({ rc, trace, events }, {
+    rc: 0,
+    trace: ["emit:session_opened", "emit:session_closed", "emit:scope_done", "drain:30000"],
+    events: [
+      { type: "session_opened", scopeId: "features/a.feature", sessionId: "arn:s1", name: "n", origin: "created" },
+      { type: "session_closed", scopeId: "features/a.feature", sessionId: "arn:s1", name: "n", release: "confirmed" },
+      { type: "scope_done", scopeId: "features/a.feature", sessionId: "arn:s1", status: "error", errorType: "acquire_timeout",
+        message: "在等待时间内没有拿到可用设备，请稍后重试或调大获取设备的等待时间", reportRefs: DEVICE_SESSION_REFS },
+    ],
   });
-  const at = (x: string) => trace.indexOf(x);
-  assert.ok(at("emit:session_closed") < at("emit:scope_done") && at("emit:scope_done") < trace.findIndex((t) => t.startsWith("drain:")), trace.join(" "));
 });
 
 test("会话丢失：当前 step error、余下 step_skipped、scenario_done error，后续 scenario 零事件，释放之后 scope_done{error, session_lost}，退出码 0", async () => {
@@ -1735,15 +1861,24 @@ test("会话丢失：当前 step error、余下 step_skipped、scenario_done err
     { id: "f:1", steps: [step("When", '"一"', 0), step("When", '"二"', 1), step("Then", '"三"', 2)] },
     { id: "f:9", steps: [step("When", '"四"', 0)] },
   ], ANDROID_WEB), io);
-  assert.equal(rc, 0);
-  assert.deepEqual(types(events), ["session_opened", "scope_started", "scenario_started", "step_started", "step_done",
-    "step_skipped", "step_skipped", "scenario_done", "session_closed", "scope_done"]);
-  assert.equal(events[4].errorType, "session_lost");
-  assert.equal(events[7].status, "error");
-  assert.ok(!events.some((e) => e.scenarioId === "f:9"), "后续 scenario 零事件（core 合成 SKIPPED）");
-  assert.ok(!surfaceTrace.includes("preScenarioCheck"), "会话丢失后不再开始下一条 scenario，也不做 scenario 前核对");
-  assert.deepEqual([events[9].status, events[9].errorType, events[9].message], ["error", "session_lost", lost]);
-  assert.deepEqual(events[9].reportRefs, [{ kind: "device_session", ref: "file:///tmp/device-session.json" }]);
+  // 后续 scenario f:9 零事件（core 合成 SKIPPED）；会话丢失后不再开始下一条 scenario，也不做 scenario 前核对
+  assert.deepStrictEqual({ rc, events, surfaceTrace }, {
+    rc: 0,
+    events: [
+      DEVICE_OPENED,
+      { type: "scope_started", scopeId: "features/a.feature", sessionId: "arn:s1" },
+      { type: "scenario_started", scenarioId: "f:1" },
+      { type: "step_started", scenarioId: "f:1", stepIndex: 0 },
+      { type: "step_done", scenarioId: "f:1", stepIndex: 0, status: "error", errorType: "session_lost", message: lost },
+      { type: "step_skipped", scenarioId: "f:1", stepIndex: 1 },
+      { type: "step_skipped", scenarioId: "f:1", stepIndex: 2 },
+      { type: "scenario_done", scenarioId: "f:1", status: "error" },
+      DEVICE_CLOSED,
+      { type: "scope_done", scopeId: "features/a.feature", sessionId: "arn:s1", status: "error", errorType: "session_lost", message: lost,
+        reportRefs: DEVICE_SESSION_REFS },
+    ],
+    surfaceTrace: ["preStep", "restore:error", "release:normal"],
+  });
 });
 
 test("scenario 前核对：第一条之前不调用；返回终止 → 下一条不发 scenario_started，scope_done{error, 返回的类别}", async () => {
@@ -1757,11 +1892,22 @@ test("scenario 前核对：第一条之前不调用；返回终止 → 下一条
     const rc = await runScope(aJob([
       { id: "f:1", steps: [step("When", '"一"')] }, { id: "f:2", steps: [step("When", '"二"')] }, { id: "f:3", steps: [step("When", '"三"')] },
     ], ANDROID_WEB), io);
-    assert.equal(rc, 0);
-    assert.equal(checks, 2, "第一条之前不调；第二条、第三条之前各一次（第三条被终止拦下）");
-    assert.deepEqual(events.filter((e) => e.type === "scenario_started").map((e) => e.scenarioId), ["f:1", "f:2"]);
-    const done = events.at(-1);
-    assert.deepEqual([done.type, done.status, done.errorType], ["scope_done", "error", errorType]);
+    // 第一条之前不调；第二条、第三条之前各一次（第三条被终止拦下、不发 scenario_started）
+    const scenario = (id: string) => [
+      { type: "scenario_started", scenarioId: id },
+      { type: "step_started", scenarioId: id, stepIndex: 0 },
+      { type: "step_done", scenarioId: id, stepIndex: 0, status: "passed" },
+      { type: "scenario_done", scenarioId: id, status: "passed" },
+    ];
+    assert.deepStrictEqual({ rc, checks, events }, {
+      rc: 0, checks: 2,
+      events: [
+        DEVICE_OPENED, { type: "scope_started", scopeId: "features/a.feature", sessionId: "arn:s1" }, ...scenario("f:1"), ...scenario("f:2"),
+        DEVICE_CLOSED,
+        { type: "scope_done", scopeId: "features/a.feature", sessionId: "arn:s1", status: "error", errorType, message: `核对失败：${errorType}`,
+          reportRefs: DEVICE_SESSION_REFS },
+      ],
+    }, errorType);
   }
 });
 
@@ -1775,7 +1921,7 @@ test("设备路径的退出码只会是 0 或 1：有会话未确认停止（或
   const { io: io2, events } = scopeIo(async (deps) => fakeDeviceSurface(deps, [], { acquire: async () => { throw boom; } }));
   await assert.rejects(runScope(aJob([{ id: "f:1", steps: [] }], ANDROID_WEB), io2), (e) => e === boom,
     "只有桌面实现标记的「建连重试耗尽」才走网络专用退出码；其余异常原样交给 bin（退出码 1）");
-  assert.deepEqual(types(events), ["session_closed"]);
+  assert.deepStrictEqual(events, [DEVICE_CLOSED]);
 });
 
 test("预热失败（设备）：释放 → 排空 → scope_done{error, 归因}，带 device_session 链接，不发 scope_started", async () => {
@@ -1783,11 +1929,16 @@ test("预热失败（设备）：释放 → 排空 → scope_done{error, 归因}
   const { io, trace, events } = scopeIo(async (deps) => fakeDeviceSurface(deps, [], {
     warmup: async () => ({ errorType: "precheck_failed", message: "预热被拒" }),
   }), { warmupUrl: "https://tunnel.example/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=t" });
-  assert.equal(await runScope(aJob([{ id: "f:1", steps: [step("When", '"一"')] }], ANDROID_WEB), io), 0);
-  assert.deepEqual(types(events), ["session_opened", "session_closed", "scope_done"]);
-  assert.deepEqual(events[2], { type: "scope_done", scopeId: SCOPE.id, sessionId: "arn:s1", status: "error", errorType: "precheck_failed",
-    message: "预热被拒", reportRefs: [{ kind: "device_session", ref: "file:///tmp/device-session.json" }] });
-  assert.ok(trace.indexOf("drain:6000") < trace.indexOf("emit:scope_done"));
+  const rc = await runScope(aJob([{ id: "f:1", steps: [step("When", '"一"')] }], ANDROID_WEB), io);
+  assert.deepStrictEqual({ rc, trace, events }, {
+    rc: 0,
+    trace: ["emit:session_opened", "emit:session_closed", "drain:6000", "emit:scope_done"],
+    events: [
+      DEVICE_OPENED, DEVICE_CLOSED,
+      { type: "scope_done", scopeId: "features/a.feature", sessionId: "arn:s1", status: "error", errorType: "precheck_failed",
+        message: "预热被拒", reportRefs: DEVICE_SESSION_REFS },
+    ],
+  });
 });
 
 test("停止信号：进入终结后在途 step 不再发 step_done、也不发 scope_done；interrupt 释放 → 中断兜底提前上传 → 排空 → 退出；主流程不再开始下一条 scenario", async () => {
@@ -1804,15 +1955,20 @@ test("停止信号：进入终结后在途 step 不再发 step_done、也不发 
   signal();
   while (exited() === undefined) await new Promise((r) => setTimeout(r, 1));
   open();
-  assert.equal(await running, 0, "主流程返回收尾序列的退出码");
-  const tail = trace.slice(trace.indexOf("emit:step_started") + 1, trace.indexOf("exit:0") + 1);
-  assert.deepEqual(tail, ["emit:session_closed", "snapshotReport", "drain:6000", "exit:0"]);
-  assert.deepEqual(trace.slice(trace.indexOf("exit:0") + 1), [], "在途 step 返回之后主流程不再发起上传、排空或整目录 flush");
-  assert.ok(surfaceTrace.includes("release:interrupt"));
-  assert.ok(!surfaceTrace.includes("preScenarioCheck"), "进入终结之后不开始下一条 scenario，scenario 前核对也不调用");
-  assert.equal(surfaceTrace.filter((t) => t === "preStep").length, 1, "进入终结之后不开始下一个 step");
-  assert.deepEqual(types(events), ["session_opened", "scope_started", "scenario_started", "step_started", "session_closed"],
-    "终结之后只剩会话事件：在途 step 的 step_done、scenario_done 与 scope_done 都不发");
+  const rc = await running;
+  // 主流程返回收尾序列的退出码。trace：在途 step 返回之后主流程不再发起上传、排空或整目录 flush。surfaceTrace：在途 step 照常走完
+  // 复原、主流程随后的释放汇入同一次终结；进入终结之后不开始下一个 step 与下一条 scenario，scenario 前核对也不调用。events：终结
+  // 之后只剩会话事件，在途 step 的 step_done、scenario_done 与 scope_done 都不发
+  assert.deepStrictEqual({ rc, trace, surfaceTrace, events }, {
+    rc: 0,
+    trace: ["emit:session_opened", "emit:scope_started", "emit:scenario_started", "emit:step_started", "emit:session_closed",
+      "snapshotReport", "drain:6000", "exit:0"],
+    surfaceTrace: ["preStep", "execute", "release:interrupt", "execute:end", "restore:passed", "release:normal"],
+    events: [
+      DEVICE_OPENED, { type: "scope_started", scopeId: "features/a.feature", sessionId: "arn:s1" },
+      { type: "scenario_started", scenarioId: "f:1" }, { type: "step_started", scenarioId: "f:1", stepIndex: 0 }, DEVICE_CLOSED,
+    ],
+  });
 });
 
 test("停止信号落在设备获取期：acquire 随后返回的执行前失败不被使用，释放之后让位——不发 scope_done、不排空、不 flush，runScope 以收尾序列的退出码结束", async () => {
@@ -1834,22 +1990,27 @@ test("停止信号落在设备获取期：acquire 随后返回的执行前失败
   signal();
   while (exited() === undefined) await new Promise((r) => setTimeout(r, 1));
   finishAcquire();
-  assert.equal(await running, 0);
-  assert.deepEqual(types(events), ["session_opened", "session_closed"], "这个结论只进日志，不发 scope_done");
-  assert.deepEqual(trace.slice(trace.indexOf("emit:session_closed") + 1), ["drain:6000", "exit:0", "resolved:0"],
-    "只有收尾序列的排空；主流程的排空与整目录 flush 不再开始");
+  const rc = await running;
+  // 这个结论只进日志，不发 scope_done；只有收尾序列的排空，主流程的排空与整目录 flush 不再开始。session_opened 由本用例的 acquire
+  // 发出（名为 n），session_closed 由假接缝缺省的释放发出
+  assert.deepStrictEqual({ rc, trace, events }, {
+    rc: 0,
+    trace: ["emit:session_opened", "emit:session_closed", "drain:6000", "exit:0", "resolved:0"],
+    events: [{ type: "session_opened", scopeId: "features/a.feature", sessionId: "arn:s1", name: "n", origin: "created" }, DEVICE_CLOSED],
+  });
 });
 
 // ---- 桌面：每个 AgentCore 会话恰一对会话事件，与 main 级次序（真实桌面实现 + 假控制面与假 CDP；ADR 0051 决策 4、0028）----
 
 function econnreset(): Error { return Object.assign(new Error("connect ECONNRESET 10.0.0.1:443"), { code: "ECONNRESET" }); }
 
-/** 桌面实现的工厂：connectOverCDP 依 failures 次序决定第几次失败（true 即抛 ECONNRESET）；hooks 覆盖其余测试注入项（如退避序列）；
- *  给了 logs 就把桌面实现写的日志收进它。 */
+/** 桌面实现的工厂：connectOverCDP 依 failures 次序决定第几次失败（true 即抛 ECONNRESET，抛出的异常依次记进 thrown）；hooks 覆盖其余
+ *  测试注入项（如退避序列）；给了 logs 就把桌面实现写的日志收进它。 */
 function desktopFactory(agent: any, opts: {
   core?: ReturnType<typeof fakeAgentCore>; failures?: boolean[]; page?: any; hooks?: Record<string, unknown>; logs?: string[];
 } = {}) {
   const core = opts.core ?? fakeAgentCore();
+  const thrown: Error[] = [];
   let attempt = 0;
   const createSurface = async (deps: any) => {
     const { createDesktopSurface } = await import("./surface-desktop.mjs");
@@ -1857,15 +2018,27 @@ function desktopFactory(agent: any, opts: {
     const log = logs === undefined ? deps.log : (m: string) => { logs.push(m); };
     return createDesktopSurface({ ...deps, agentOpts: {}, log }, desktopHooks(agent, opts.page ?? fakePage, {
       client: core.client,
-      connectOverCDP: async () => { const fail = opts.failures?.[attempt++] ?? false; if (fail) throw econnreset(); return fakeBrowser(opts.page ?? fakePage); },
+      connectOverCDP: async () => {
+        const fail = opts.failures?.[attempt++] ?? false;
+        if (fail) { const e = econnreset(); thrown.push(e); throw e; }
+        return fakeBrowser(opts.page ?? fakePage);
+      },
       ...opts.hooks,
     }));
   };
-  return { core, createSurface };
+  return { core, createSurface, thrown };
 }
 
-const opened = (sid: string) => ({ type: "session_opened", scopeId: SCOPE.id, sessionId: sid, name: sid, origin: "created" });
-const closed = (sid: string, release = "confirmed") => ({ type: "session_closed", scopeId: SCOPE.id, sessionId: sid, name: sid, release });
+/** 桌面 scope 里 scenario f:1 第 0 步（AI 动作）的事件：MIDSCENE_RUN_DIR 设为 runDir 时 step_done 带 evidence.json 的链接。 */
+function desktopStep(runDir?: string, extra: Record<string, unknown> = {}): any[] {
+  const refs = runDir === undefined ? {} : {
+    reportRefs: [{ kind: "evidence", ref: `file://${runDir}/evidence/f_1-74e7cc3e/step-0/evidence.json`, label: "evidence" }],
+  };
+  return [
+    { type: "step_started", scenarioId: "f:1", stepIndex: 0 },
+    { type: "step_done", scenarioId: "f:1", stepIndex: 0, status: "passed", ...refs, ...extra },
+  ];
+}
 
 test("桌面正常收尾：Start 返回即 session_opened，释放后 session_closed{confirmed}，然后 scope_done → 排空 → flush，退出码 0；不注册进程级兜底", async () => {
   const { runScope } = await importMod();
@@ -1874,22 +2047,24 @@ test("桌面正常收尾：Start 返回即 session_opened，释放后 session_cl
   const listeners = () => [process.listenerCount("unhandledRejection"), process.listenerCount("uncaughtException")];
   const before = listeners();
   try {
+    const runDir = process.env.MIDSCENE_RUN_DIR;
     const { core, createSurface } = desktopFactory(scopeAgent());
     const { io, trace, events } = scopeIo(createSurface);
-    assert.equal(await runScope(aJob([{ id: "f:1", steps: [step("When", '"做事"')] }]), io), 0);
-    assert.deepEqual(types(events), ["session_opened", "scope_started", "scenario_started", "step_started", "step_done", "scenario_done",
-      "session_closed", "scope_done"]);
-    assert.deepEqual(events[0], opened("sess-1"));
-    assert.deepEqual(events[1], { type: "scope_started", scopeId: SCOPE.id, sessionId: "sess-1" });
-    assert.deepEqual(events[6], closed("sess-1"));
-    assert.deepEqual(events[7], { type: "scope_done", scopeId: SCOPE.id, sessionId: "sess-1", reportRefs: [] });
-    assert.match(core.names[0], /^gherkai:20260629T141207Z-a3f9c1:[0-9a-f]{16}:1:/, "请求带会话名，不再是固定名");
-    assert.ok(core.names[0].length <= 100);
-    assert.equal(core.timeouts[0], undefined, "job 没有墙钟预算时不传 sessionTimeoutSeconds、保持服务默认");
-    const at = (x: string) => trace.indexOf(x);
-    assert.ok(at("emit:session_closed") < at("emit:scope_done") && at("emit:scope_done") < at("drain:30000") && at("drain:30000") < at("flush"),
-      trace.join(" "));
-    assert.deepEqual(listeners(), before, "桌面路径不注册 unhandledRejection / uncaughtException（ADR 0051 决策 5）");
+    const rc = await runScope(aJob([{ id: "f:1", steps: [step("When", '"做事"')] }]), io);
+    // 请求带会话名、不是固定名（不超过 AgentCore 的 100 个字符）；job 没有墙钟预算时不传 sessionTimeoutSeconds、保持服务默认；
+    // 释放之后依次是 scope_done、排空与 flush；桌面路径不注册 unhandledRejection / uncaughtException（ADR 0051 决策 5）
+    assert.deepStrictEqual({ rc, events, names: core.names, timeouts: core.timeouts, trace, listeners: listeners() }, {
+      rc: 0,
+      events: [
+        opened("sess-1"), { type: "scope_started", scopeId: "features/a.feature", sessionId: "sess-1" },
+        { type: "scenario_started", scenarioId: "f:1" }, ...desktopStep(runDir), { type: "scenario_done", scenarioId: "f:1", status: "passed" },
+        closed("sess-1"), { type: "scope_done", scopeId: "features/a.feature", sessionId: "sess-1", reportRefs: [] },
+      ],
+      names: [SESSION_NAME_1], timeouts: [undefined],
+      trace: ["emit:session_opened", "emit:scope_started", "emit:scenario_started", "emit:step_started", "emit:step_done", "emit:scenario_done",
+        "emit:session_closed", "emit:scope_done", "drain:30000", "flush"],
+      listeners: before,
+    });
   } finally {
     if (prevRunDir === undefined) delete process.env.MIDSCENE_RUN_DIR; else process.env.MIDSCENE_RUN_DIR = prevRunDir;
   }
@@ -1899,11 +2074,16 @@ test("桌面建连重试：丢弃的 attempt 确认停止即发 confirmed，下�
   const { runScope } = await importMod();
   const { core, createSurface } = desktopFactory(scopeAgent(), { failures: [true, false] });
   const { io, events } = scopeIo(createSurface);
-  assert.equal(await runScope(aJob([{ id: "f:1", steps: [step("When", '"做事"')] }]), io), 0);
-  assert.deepEqual(events.slice(0, 4), [opened("sess-1"), closed("sess-1"), opened("sess-2"), { type: "scope_started", scopeId: SCOPE.id, sessionId: "sess-2" }]);
-  assert.deepEqual(events.at(-2), closed("sess-2"));
-  assert.equal(events.at(-1).sessionId, "sess-2");
-  assert.deepEqual(core.names.map((n) => n.split(":")[3]), ["1", "2"]);
+  const rc = await runScope(aJob([{ id: "f:1", steps: [step("When", '"做事"')] }]), io);
+  assert.deepStrictEqual({ rc, events, names: core.names }, {
+    rc: 0,
+    events: [
+      opened("sess-1"), closed("sess-1"), opened("sess-2"), { type: "scope_started", scopeId: "features/a.feature", sessionId: "sess-2" },
+      { type: "scenario_started", scenarioId: "f:1" }, ...desktopStep(), { type: "scenario_done", scenarioId: "f:1", status: "passed" },
+      closed("sess-2"), { type: "scope_done", scopeId: "features/a.feature", sessionId: "sess-2", reportRefs: [] },
+    ],
+    names: [sessionName(1), sessionName(2)],
+  });
 });
 
 test("job 的 assertionVotes 为 3：runScope 把它交给 AI 断言，Then 投满三票、step_done 的票数总数为 3；同一 scenario 的动作步不带票数", async () => {
@@ -1919,13 +2099,20 @@ test("job 的 assertionVotes 为 3：runScope 把它交给 AI 断言，Then 投�
   const { createSurface } = desktopFactory(agent);
   const { io, events } = scopeIo(createSurface);
   const job = { ...aJob([{ id: "f:1", steps: [step("When", '"打开设置"', 0), step("Then", '"设置页已打开"', 1)] }]), assertionVotes: 3 };
-  assert.equal(await runScope(job, io), 0);
-  assert.deepEqual(calls, ["aiAct", "aiBoolean", "aiBoolean", "aiBoolean"]);
-  assert.deepEqual(events.filter((e) => e.type === "step_done"), [
-    { type: "step_done", scenarioId: "f:1", stepIndex: 0, status: "passed" },
-    { type: "step_done", scenarioId: "f:1", stepIndex: 1, status: "passed", votes: { yes: 2, total: 3 } },
-  ]);
-  assert.deepEqual(events.find((e) => e.type === "scenario_done"), { type: "scenario_done", scenarioId: "f:1", status: "passed" });
+  const rc = await runScope(job, io);
+  assert.deepStrictEqual({ rc, calls, events }, {
+    rc: 0, calls: ["aiAct", "aiBoolean", "aiBoolean", "aiBoolean"],
+    events: [
+      opened("sess-1"), { type: "scope_started", scopeId: "features/a.feature", sessionId: "sess-1" },
+      { type: "scenario_started", scenarioId: "f:1" },
+      { type: "step_started", scenarioId: "f:1", stepIndex: 0 },
+      { type: "step_done", scenarioId: "f:1", stepIndex: 0, status: "passed" },
+      { type: "step_started", scenarioId: "f:1", stepIndex: 1 },
+      { type: "step_done", scenarioId: "f:1", stepIndex: 1, status: "passed", votes: { yes: 2, total: 3 } },
+      { type: "scenario_done", scenarioId: "f:1", status: "passed" },
+      closed("sess-1"), { type: "scope_done", scopeId: "features/a.feature", sessionId: "sess-1", reportRefs: [] },
+    ],
+  });
 });
 
 // 加载钩子在 tsx 转译之前改写 worker/surface-desktop.mts 的源码：createDesktopSurface 的 hooks 参数缺省时取 globalThis 上的替身，
@@ -2087,33 +2274,45 @@ test("桌面建连重试：丢弃那次的 Stop 没成功 → 先不发，留到
   const logs: string[] = [];
   const { createSurface } = desktopFactory(scopeAgent(), { core, failures: [true, false], logs });
   const { io, events } = scopeIo(createSurface);
-  assert.equal(await runScope(aJob([{ id: "f:1", steps: [step("When", '"做事"')] }]), io), 0);
-  assert.deepEqual(events.slice(0, 3), [opened("sess-1"), opened("sess-2"), { type: "scope_started", scopeId: SCOPE.id, sessionId: "sess-2" }]);
-  const closings = events.filter((e) => e.type === "session_closed");
-  assert.deepEqual(closings.map((e) => [e.sessionId, e.release]).sort(), [["sess-1", "confirmed"], ["sess-2", "confirmed"]]);
-  assert.ok(events.indexOf(closings[0]) > events.findIndex((e) => e.type === "scenario_done"));
-  // 丢弃那次的 Stop 失败只记事实；会话随后由最终清理确认停止，日志里不能出现让使用方手动停止的提示（否则与随后的确认停止矛盾）
-  assert.ok(logs.includes("worker: 停止浏览器会话 sess-1 时出错：stop failed: sess-1"), logs.join("\n"));
-  assert.equal(logs.filter((m) => m.includes("手动停止")).length, 0, logs.join("\n"));
+  const rc = await runScope(aJob([{ id: "f:1", steps: [step("When", '"做事"')] }]), io);
+  // sess-1 的 session_closed 留到 scenario 之后的最终清理才发；丢弃那次的 Stop 失败只记事实，会话随后由最终清理确认停止，日志里没有让
+  // 使用方手动停止的提示（否则与随后的确认停止矛盾）
+  assert.deepStrictEqual({ rc, events, logs }, {
+    rc: 0,
+    events: [
+      opened("sess-1"), opened("sess-2"), { type: "scope_started", scopeId: "features/a.feature", sessionId: "sess-2" },
+      { type: "scenario_started", scenarioId: "f:1" }, ...desktopStep(), { type: "scenario_done", scenarioId: "f:1", status: "passed" },
+      closed("sess-1"), closed("sess-2"), { type: "scope_done", scopeId: "features/a.feature", sessionId: "sess-2", reportRefs: [] },
+    ],
+    logs: [
+      "worker: 停止浏览器会话 sess-1 时出错：stop failed: sess-1",
+      "worker: 建连失败（attempt 1, session=sess-1），重试：connect ECONNRESET 10.0.0.1:443",
+    ],
+  });
 });
 
 test("桌面建连重试耗尽：每个 attempt 成对 confirmed、不发 scope_started，释放之后排空、以 80 退出；最终仍有会话没停住则改为重抛（释放优先）", async () => {
   const { runScope } = await importMod();
   const { core, createSurface } = desktopFactory(scopeAgent(), { failures: [true, true, true, true] });
   const { io, trace, events } = scopeIo(createSurface);
-  assert.equal(await runScope(aJob([{ id: "f:1", steps: [step("When", '"做事"')] }]), io), 80);
-  assert.deepEqual(events, [opened("sess-1"), closed("sess-1"), opened("sess-2"), closed("sess-2"),
-    opened("sess-3"), closed("sess-3"), opened("sess-4"), closed("sess-4")]);
-  assert.deepEqual(core.names.map((n) => n.split(":")[3]), ["1", "2", "3", "4"]);
-  assert.ok(trace.lastIndexOf("emit:session_closed") < trace.indexOf("drain:6000"), trace.join(" "));
+  const rc = await runScope(aJob([{ id: "f:1", steps: [step("When", '"做事"')] }]), io);
+  const sessions = ["sess-1", "sess-2", "sess-3", "sess-4"];
+  // 每个 attempt 的请求名换尝试序号；全部会话事件发完之后才排空
+  assert.deepStrictEqual({ rc, events, names: core.names, trace }, {
+    rc: 80,
+    events: sessions.flatMap((sid) => [opened(sid), closed(sid)]),
+    names: [sessionName(1), sessionName(2), sessionName(3), sessionName(4)],
+    trace: [...sessions.flatMap(() => ["emit:session_opened", "emit:session_closed"]), "drain:6000"],
+  });
 
   const leaking = fakeAgentCore({ stopFails: () => true });
   const leakLogs: string[] = [];
-  const { createSurface: leakingSurface } = desktopFactory(scopeAgent(), { core: leaking, failures: [true, true, true, true], logs: leakLogs });
+  const { createSurface: leakingSurface, thrown } = desktopFactory(scopeAgent(), { core: leaking, failures: [true, true, true, true], logs: leakLogs });
   const { io: io2, events: events2 } = scopeIo(leakingSurface);
-  await assert.rejects(runScope(aJob([{ id: "f:1", steps: [] }]), io2), /ECONNRESET/);
-  assert.deepEqual(events2.filter((e) => e.type === "session_closed").map((e) => e.release), ["unconfirmed", "unconfirmed", "unconfirmed", "unconfirmed"],
-    "丢弃的会话没能确认停止 → 最终清理按 unconfirmed 发，core 改判 release_failed");
+  // 最后一次建连的异常原样重抛：就是替身第四次抛出的那个对象
+  await assert.rejects(runScope(aJob([{ id: "f:1", steps: [] }]), io2), (e) => thrown.length === 4 && e === thrown[3]);
+  // 丢弃的会话没能确认停止时，丢弃那几次不发，最终清理按 unconfirmed 发，core 改判 release_failed
+  assert.deepStrictEqual(events2, [...sessions.map(opened), ...sessions.map((sid) => closed(sid, "unconfirmed"))]);
   // 处置提示只在最终清理判为未确认时给，每个会话一条、点名会话；丢弃语义那几次的 Stop 失败不给
   assert.deepEqual(leakLogs.filter((m) => m.includes("手动停止")).sort(), ["sess-1", "sess-2", "sess-3", "sess-4"].map((sid) =>
     `worker: 浏览器会话 ${sid} 未能确认停止，可能仍在计费，请在 Amazon Bedrock AgentCore 控制台核对并手动停止`), leakLogs.join("\n"));
@@ -2125,11 +2324,14 @@ test("桌面预热失败：释放（session_closed）→ 排空 → scope_done{e
   const page = { goto: async () => ({ status: () => 200 }), title: async () => W.WARMUP_TITLES.denied, url: () => "about:blank" };
   const { createSurface } = desktopFactory(scopeAgent(), { page });
   const { io, trace, events } = scopeIo(createSurface, { warmupUrl: "https://tunnel.example/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=t" });
-  assert.equal(await runScope(aJob([{ id: "f:1", steps: [step("When", '"做事"')] }]), io), 0);
-  assert.deepEqual(events, [opened("sess-1"), closed("sess-1"),
-    { type: "scope_done", scopeId: SCOPE.id, sessionId: "sess-1", status: "error", errorType: "precheck_failed", message: W.WARMUP_DENIED_MESSAGE }]);
-  const at = (x: string) => trace.indexOf(x);
-  assert.ok(at("emit:session_closed") < at("drain:6000") && at("drain:6000") < at("emit:scope_done"), "桌面执行前失败出口的次序不变（ADR 0051 决策 5）");
+  const rc = await runScope(aJob([{ id: "f:1", steps: [step("When", '"做事"')] }]), io);
+  // 桌面执行前失败出口的次序：释放、排空、scope_done（ADR 0051 决策 5）
+  assert.deepStrictEqual({ rc, events, trace }, {
+    rc: 0,
+    events: [opened("sess-1"), closed("sess-1"),
+      { type: "scope_done", scopeId: "features/a.feature", sessionId: "sess-1", status: "error", errorType: "precheck_failed", message: W.WARMUP_DENIED_MESSAGE }],
+    trace: ["emit:session_opened", "emit:session_closed", "drain:6000", "emit:scope_done"],
+  });
 });
 
 test("桌面停止信号：在途 step 期间收到信号 → Stop（session_closed）先于中断兜底提前上传与排空，退出码 0，之后不再发 step 事件", async () => {
@@ -2144,11 +2346,15 @@ test("桌面停止信号：在途 step 期间收到信号 → Stop（session_clo
   signal();  // 信号重复到达：收尾只进入一次
   while (exited() === undefined) await new Promise((r) => setTimeout(r, 1));
   open();
-  await running;
-  const tail = trace.slice(trace.indexOf("emit:step_started") + 1, trace.indexOf("exit:0") + 1);
-  assert.deepEqual(tail, ["emit:session_closed", "snapshotReport", "drain:6000", "exit:0"]);
-  assert.deepEqual(types(events), ["session_opened", "scope_started", "scenario_started", "step_started", "session_closed"]);
-  assert.equal(trace.filter((t) => t.startsWith("exit:")).length, 1);
+  const rc = await running;
+  // 收尾只进入一次、只退出一次；之后不再发 step 事件
+  assert.deepStrictEqual({ rc, trace, events }, {
+    rc: 0,
+    trace: ["emit:session_opened", "emit:scope_started", "emit:scenario_started", "emit:step_started", "emit:session_closed",
+      "snapshotReport", "drain:6000", "exit:0"],
+    events: [opened("sess-1"), { type: "scope_started", scopeId: "features/a.feature", sessionId: "sess-1" },
+      { type: "scenario_started", scenarioId: "f:1" }, { type: "step_started", scenarioId: "f:1", stepIndex: 0 }, closed("sess-1")],
+  });
 });
 
 test("桌面停止信号落在 Start 在途：等待窗口内没有返回 → 一对 attempted 事件，退出码 1", async () => {
@@ -2159,10 +2365,14 @@ test("桌面停止信号落在 Start 在途：等待窗口内没有返回 → �
   await new Promise((r) => setTimeout(r, 5));
   signal();
   while (exited() === undefined) await new Promise((r) => setTimeout(r, 1));
-  assert.equal(exited(), 1);
-  assert.deepEqual(types(events), ["session_opened", "session_closed"]);
-  assert.deepEqual([events[0].origin, events[0].sessionId, events[1].release, events[1].sessionId], ["attempted", null, "unconfirmed", null]);
-  assert.equal(events[0].name, events[1].name);
+  // 一对 attempted 事件：sessionId 为 null，name 是那次请求的名字
+  assert.deepStrictEqual({ exited: exited(), events }, {
+    exited: 1,
+    events: [
+      { type: "session_opened", scopeId: "features/a.feature", sessionId: null, name: SESSION_NAME_1, origin: "attempted" },
+      { type: "session_closed", scopeId: "features/a.feature", sessionId: null, name: SESSION_NAME_1, release: "unconfirmed" },
+    ],
+  });
 });
 
 test("桌面停止信号落在建连退避期间：退避立即结束、不再发第二次 Start", async () => {
@@ -2177,12 +2387,12 @@ test("桌面停止信号落在建连退避期间：退避立即结束、不再�
   while (!events.some((e) => e.type === "session_closed")) await new Promise((r) => setTimeout(r, 1));
   signal();
   while (exited() === undefined) await new Promise((r) => setTimeout(r, 1));
-  assert.equal(core.names.length, 1, "退避被打断后不再发 StartBrowserSession");
+  assert.deepStrictEqual(core.names, [SESSION_NAME_1], "退避被打断后不再发 StartBrowserSession");
   // 只看 exited() 抓不住「退避没被唤醒」：收尾不等建连循环，退出照样很快发生，只是建连循环要等满退避时长才结束
   const deadline = Date.now() + 2_000;
   while (!settled && Date.now() < deadline) await new Promise((r) => setTimeout(r, 1));
   assert.ok(settled, "停止信号唤醒退避，建连循环不等满退避时长");
-  assert.deepEqual(types(events), ["session_opened", "session_closed"]);
+  assert.deepStrictEqual({ names: core.names, events }, { names: [SESSION_NAME_1], events: [opened("sess-1"), closed("sess-1")] });
 });
 
 test("桌面停止信号落在 Start 在途、等待窗口内 Start 以网络错误失败：runScope 以收尾序列的退出码 0 结束、不以建连异常拒绝，退出先于它结束", async () => {
@@ -2197,11 +2407,10 @@ test("桌面停止信号落在 Start 在途、等待窗口内 Start 以网络错
   await new Promise((r) => setTimeout(r, 5));
   signal();
   failStart(econnreset());  // 等待窗口（settleMs 20 毫秒）之内失败：建连循环见到已进入终结、不再重试
-  assert.equal(await running, 0, "进入终结之后，退出码归收尾序列，入口不会以 worker fatal 抢先退出");
-  assert.equal(exited(), 0);
-  assert.ok(trace.indexOf("exit:0") < trace.indexOf("resolved:0"), trace.join(" "));
-  assert.deepEqual(trace.slice(trace.indexOf("drain:6000")), ["drain:6000", "exit:0", "resolved:0"], "收尾序列走完排空才退出");
-  assert.deepEqual(types(events), [], "Start 没有返回过会话：不发会话事件，也不发 attempted");
+  const rc = await running;
+  // 进入终结之后，退出码归收尾序列，入口不会以 worker fatal 抢先退出；收尾序列走完排空才退出，runScope 在退出之后才结束；
+  // Start 没有返回过会话：不发会话事件，也不发 attempted
+  assert.deepStrictEqual({ rc, exited: exited(), trace, events }, { rc: 0, exited: 0, trace: ["drain:6000", "exit:0", "resolved:0"], events: [] });
 });
 
 test("桌面停止信号落在建连期间、建连在 interrupt 释放的 Stop 应答之前失败 → 丢弃语义的清理等在途那次，同一会话只发一次 Stop", async () => {
@@ -2215,7 +2424,8 @@ test("桌面停止信号落在建连期间、建连在 interrupt 释放的 Stop 
     return r;
   } };
   let failConnect: (() => void) | undefined;
-  const connectOverCDP = () => new Promise<never>((_res, reject) => { failConnect = () => reject(econnreset()); });
+  const connectError = econnreset();
+  const connectOverCDP = () => new Promise<never>((_res, reject) => { failConnect = () => reject(connectError); });
   const surface = createDesktopSurface(surfaceDeps({ emit: async (e: any) => { sessionEvents.push(e); } }),
     desktopHooks({}, fakePage, { client: slowStopClient, connectOverCDP }));
   const acquiring = surface.acquire().then(() => undefined, (e: unknown) => e);
@@ -2224,11 +2434,12 @@ test("桌面停止信号落在建连期间、建连在 interrupt 释放的 Stop 
   failConnect();  // 建连此刻失败，进入丢弃语义的清理
   const outcome = await released;
   const err = await acquiring;
-  assert.match(String((err as Error | undefined)?.message), /ECONNRESET/, "已收到停止信号：建连异常原样抛出、不再重试");
-  assert.deepEqual(core.stops, ["sess-1"], "丢弃语义的清理等在途那次，不对同一会话再发一次 StopBrowserSession");
-  assert.deepEqual(sessionEvents, [opened("sess-1"), closed("sess-1")]);
-  assert.equal(outcome.releaseFailed, false);
-  assert.equal(core.names.length, 1);
+  // 已收到停止信号：建连异常原样抛出（就是替身抛出的那个对象）、不再重试；丢弃语义的清理等在途那次，不对同一会话再发一次
+  // StopBrowserSession
+  assert.strictEqual(err, connectError, "建连异常原样抛出");
+  assert.deepStrictEqual({ stops: core.stops, sessionEvents, outcome, names: core.names }, {
+    stops: ["sess-1"], sessionEvents: [opened("sess-1"), closed("sess-1")], outcome: { releaseFailed: false, reportRefs: [] }, names: [SESSION_NAME_1],
+  });
 });
 
 // ---- 进入终结之后主流程让位（ADR 0051 决策 5「进入终结之后主流程让位」；真实桌面实现 + 假控制面与假 CDP）----
@@ -2247,6 +2458,11 @@ async function withRunDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
     if (prev === undefined) delete process.env.MIDSCENE_RUN_DIR; else process.env.MIDSCENE_RUN_DIR = prev;
   }
 }
+
+/** 运行目录里用例写下的 report.html，与 scenario f:1 第 0 步（AI 动作）的 evidence.json 及其各级目录（runDirEntries 的结果）。 */
+const REPORT_AND_EVIDENCE = [
+  "evidence", "evidence/f_1-74e7cc3e", "evidence/f_1-74e7cc3e/step-0", "evidence/f_1-74e7cc3e/step-0/evidence.json", "report.html",
+];
 
 /** 逐毫秒让出事件循环，直到条件成立。 */
 async function until(cond: () => boolean): Promise<void> {
@@ -2297,9 +2513,11 @@ function abortableAgent(agentTrace: string[], onAbort: () => void, reportFile?: 
   return { agent, signals };
 }
 
+// 进入终结时在途 act 的中止原因（产品语言的那一句），下面几条用例共用
+const FINALIZING_ACT = "测试已进入收尾，这一步的 AI 动作已中止";
+
 test("让位·act 在途时收到停止信号：在途的 act 先于会话释放被中止、以中止失败返回，之后不产 evidence、不提前上传，不再为下一个 step 调模型，不 destroy、不上传报告、不排空、不 flush", async () => {
   const { runScope } = await importMod();
-  const { FINALIZING_ACT_MESSAGE } = await import("./surface.mjs");
   await withRunDir(async (dir) => {
     const reportFile = path.join(dir, "report.html");
     fs.writeFileSync(reportFile, "<html>");
@@ -2313,19 +2531,27 @@ test("让位·act 在途时收到停止信号：在途的 act 先于会话释放
       { id: "f:2", steps: [step("When", '"三"')] },
     ]), io), trace);
     await until(() => agentTrace.includes("aiAct"));
-    assert.equal(signals[0].aborted, false, "进入终结之前 act 的信号没有中止");
+    // 中止信号是对象、写不成字面量，按要素比：每次 act 的信号是否已中止、中止原因的类型与说明
+    const abortState = () => signals.map((s) => ({
+      aborted: s.aborted, reason: s.reason === undefined ? undefined : [(s.reason as Error).constructor, (s.reason as Error).message],
+    }));
+    assert.deepStrictEqual(abortState(), [{ aborted: false, reason: undefined }], "进入终结之前 act 的信号没有中止");
     signal();  // 不放行 act：它只能靠中止返回
     await until(() => exited() !== undefined);
-    // 先断言中止、再等 runScope：没有中止时 act 永不返回，等 runScope 只会挂住而不是失败
-    assert.equal(signals[0].aborted, true, "进入终结时在途的 act 被中止");
-    assert.equal((signals[0].reason as Error).message, FINALIZING_ACT_MESSAGE, "中止原因是产品语言的那一句");
-    assert.equal(await running, 0);
-    assert.deepEqual(agentTrace, ["aiAct"], "停止信号之后不为新的 step 调模型，也不执行 agent.destroy");
-    assert.deepEqual(trace.slice(trace.indexOf("emit:step_started") + 1),
-      ["act:aborted", "emit:session_closed", "snapshotReport", "drain:6000", "exit:0", "resolved:0"],
-      "在途的 act 先于会话释放被中止；除收尾序列的中断兜底上传与排空之外没有新发起的上传；runScope 在收尾序列退出之后才结束");
-    assert.deepEqual(types(events), ["session_opened", "scope_started", "scenario_started", "step_started", "session_closed"]);
-    assert.deepEqual(fs.readdirSync(dir), ["report.html"], "运行目录保留，在途 step 的 evidence 不再写出");
+    // 先断言中止、再等 runScope：没有中止时 act 永不返回，等 runScope 只会挂住而不是失败。进入终结时在途的 act 被中止，中止原因是产品
+    // 语言的那一句
+    assert.deepStrictEqual(abortState(), [{ aborted: true, reason: [Error, FINALIZING_ACT] }]);
+    const rc = await running;
+    // agentTrace：停止信号之后不为新的 step 调模型，也不执行 agent.destroy。trace：在途的 act 先于会话释放被中止；除收尾序列的中断
+    // 兜底上传与排空之外没有新发起的上传；runScope 在收尾序列退出之后才结束。运行目录保留，在途 step 的 evidence 不再写出
+    assert.deepStrictEqual({ rc, agentTrace, trace, events, files: runDirEntries(dir) }, {
+      rc: 0, agentTrace: ["aiAct"],
+      trace: ["emit:session_opened", "emit:scope_started", "emit:scenario_started", "emit:step_started",
+        "act:aborted", "emit:session_closed", "snapshotReport", "drain:6000", "exit:0", "resolved:0"],
+      events: [opened("sess-1"), { type: "scope_started", scopeId: "features/a.feature", sessionId: "sess-1" },
+        { type: "scenario_started", scenarioId: "f:1" }, { type: "step_started", scenarioId: "f:1", stepIndex: 0 }, closed("sess-1")],
+      files: ["report.html"],
+    });
   });
 });
 
@@ -2334,15 +2560,20 @@ test("让位·act 在途时收到停止信号：在途的 act 先于会话释放
 /** 一个已就绪的桌面接缝实现；trace 记控制面的 start / stop。 */
 async function readyDesktopSurface(trace: string[]) {
   const { createDesktopSurface } = await import("./surface-desktop.mjs");
-  const { FINALIZING_ACT_MESSAGE } = await import("./surface.mjs");
   const surface = createDesktopSurface(surfaceDeps(), desktopHooks({}, fakePage, { client: fakeAgentCore({ trace }).client }));
   assert.ok((await surface.acquire()).ready, "桌面接缝应就绪");
-  return { surface, FINALIZING_ACT_MESSAGE };
+  return { surface };
 }
+
+/** 判定 assert.rejects 收到的是进入终结时中止 act 的那个异常：类型是 Error，说明恰是产品语言的那一句。 */
+const finalizingActError = (e: unknown) => {
+  assert.deepStrictEqual([(e as Error).constructor, (e as Error).message], [Error, FINALIZING_ACT]);
+  return true;
+};
 
 test("桌面执行窗口：interrupt 释放一进入就中止在途 act 的信号（排在会话 Stop 之前），act 以中止失败返回", async () => {
   const trace: string[] = [];
-  const { surface, FINALIZING_ACT_MESSAGE } = await readyDesktopSurface(trace);
+  const { surface } = await readyDesktopSurface(trace);
   let inflight: AbortSignal | undefined;
   const executing = surface.execute((s) => new Promise<never>((_resolve, reject) => {
     inflight = s;
@@ -2352,17 +2583,19 @@ test("桌面执行窗口：interrupt 释放一进入就中止在途 act 的信�
   assert.equal(inflight.aborted, false);
   const releasing = surface.release("interrupt");
   assert.equal(inflight.aborted, true, "调用的那一刻即中止，不等会话 Stop");
-  await assert.rejects(executing, (e: Error) => e.message === FINALIZING_ACT_MESSAGE);
-  assert.equal((await releasing).releaseFailed, false);
-  assert.deepEqual(trace.filter((t) => !t.startsWith("start:")), ["act:aborted", "stop:sess-1"]);
+  await assert.rejects(executing, finalizingActError);
+  // 中止排在会话 Stop 之前
+  assert.deepStrictEqual({ outcome: await releasing, trace },
+    { outcome: { releaseFailed: false, reportRefs: [] }, trace: [`start:${SESSION_NAME_1}`, "act:aborted", "stop:sess-1"] });
 });
 
 test("桌面执行窗口：不进入终结的 act 信号始终未中止；run 返回或抛出之后不再持有它，之后的 interrupt 释放不中止已结束的 act", async () => {
   const { surface } = await readyDesktopSurface([]);
   const seen: AbortSignal[] = [];
   assert.equal(await surface.execute(async (s) => { seen.push(s); return "done"; }), "done", "run 的返回值原样交回");
-  await assert.rejects(surface.execute(async (s) => { seen.push(s); throw new Error("AI boom"); }), /AI boom/, "run 的异常原样抛出");
-  assert.equal(seen.length, 2);
+  const boom = new Error("AI boom");
+  await assert.rejects(surface.execute(async (s) => { seen.push(s); throw boom; }), (e) => e === boom, "run 的异常原样抛出");
+  // 中止信号是对象、写不成字面量，按要素比：两次 act 各一个新的中止信号，非终结路径的 act 不被中止
   assert.notStrictEqual(seen[0], seen[1], "每次 act 一个新的中止信号");
   assert.deepEqual(seen.map((s) => s.aborted), [false, false], "非终结路径的 act 不被中止");
   await surface.release("interrupt");
@@ -2370,11 +2603,10 @@ test("桌面执行窗口：不进入终结的 act 信号始终未中止；run �
 });
 
 test("桌面执行窗口：进入终结之后才打开的窗口，信号一开始即已中止（与设备的守卫在 shutdown 之后打开窗口同一处置）", async () => {
-  const { surface, FINALIZING_ACT_MESSAGE } = await readyDesktopSurface([]);
+  const { surface } = await readyDesktopSurface([]);
   await surface.release("interrupt");
   let late: AbortSignal | undefined;
-  await assert.rejects(surface.execute(async (s) => { late = s; s.throwIfAborted(); }),
-    (e: Error) => e.message === FINALIZING_ACT_MESSAGE);
+  await assert.rejects(surface.execute(async (s) => { late = s; s.throwIfAborted(); }), finalizingActError);
   assert.equal(late?.aborted, true);
 });
 
@@ -2382,10 +2614,16 @@ test("runStep（桌面）：AI 动作把执行窗口的中止信号作为 aiAct 
   const { runStep } = await importMod();
   const got: Array<AbortSignal | undefined> = [];
   const agent = { aiAct: async (_prompt: string, opts?: { abortSignal?: AbortSignal }) => { got.push(opts?.abortSignal); } } as any;
-  assert.equal(await runStep(await desktopSeam(agent), "sc:0", step("When", '"点击提交"'), 1, testSink), "passed");
-  assert.equal(got.length, 1);
-  assert.ok(got[0] instanceof AbortSignal);
-  assert.equal(got[0].aborted, false);
+  const seam = await desktopSeam(agent);
+  // 记下真实的执行窗口交给 run 的信号，其余照旧交给桌面实现
+  const windows: AbortSignal[] = [];
+  const execute = seam.surface.execute;
+  seam.surface.execute = (run: (s: AbortSignal) => Promise<unknown>) => execute((s: AbortSignal) => { windows.push(s); return run(s); });
+  const r = await runStep(seam, "sc:0", step("When", '"点击提交"'), 1, testSink);
+  // 中止信号是对象、写不成字面量，按要素比：执行窗口只开一次、它的信号尚未中止；aiAct 只调一次，收到的就是这个窗口的信号
+  assert.deepStrictEqual(
+    { r, events: events(), windows: windows.map((s) => s.aborted), received: got.map((s) => s === windows[0]) },
+    { r: "passed", events: stepEvents({ status: "passed" }), windows: [false], received: [true] });
 });
 
 test("让位·正常收尾的释放进行中收到停止信号：释放返回之后不发 scope_done、不排空、不 flush，运行目录保留", async () => {
@@ -2401,13 +2639,20 @@ test("让位·正常收尾的释放进行中收到停止信号：释放返回之
     await until(stop.asked);  // 正常收尾的释放已发出 Stop、应答未回
     signal();
     stop.answer();
-    assert.equal(await running, 0);
-    assert.deepEqual(trace.slice(trace.indexOf("emit:scenario_done") + 1),
-      ["snapshotLogs", "toReportRef:report.html", "emit:session_closed", "snapshotReport", "drain:6000", "exit:0", "resolved:0"],
-      "释放汇入进行中的那次终结；之后只剩收尾序列的中断兜底上传与排空");
-    assert.ok(!types(events).includes("scope_done"));
-    assert.equal(stop.core.stops.length, 1, "同一会话只发一次 Stop");
-    assert.ok(fs.existsSync(reportFile), "运行目录没有被删除，收尾序列读得到报告");
+    const rc = await running;
+    // trace：释放汇入进行中的那次终结；之后只剩收尾序列的中断兜底上传与排空。events：不发 scope_done。同一会话只发一次 Stop。
+    // files：运行目录没有被删除，收尾序列读得到报告
+    assert.deepStrictEqual({ rc, trace, events, stops: stop.core.stops, files: runDirEntries(dir) }, {
+      rc: 0,
+      trace: ["emit:session_opened", "emit:scope_started", "emit:scenario_started", "emit:step_started", "toReportRef:evidence.json",
+        "emit:step_done", "snapshotReport", "emit:scenario_done",
+        "snapshotLogs", "toReportRef:report.html", "emit:session_closed", "snapshotReport", "drain:6000", "exit:0", "resolved:0"],
+      events: [opened("sess-1"), { type: "scope_started", scopeId: "features/a.feature", sessionId: "sess-1" },
+        { type: "scenario_started", scenarioId: "f:1" }, ...desktopStep(dir), { type: "scenario_done", scenarioId: "f:1", status: "passed" },
+        closed("sess-1")],
+      stops: ["sess-1"],
+      files: REPORT_AND_EVIDENCE,
+    });
   });
 });
 
@@ -2428,17 +2673,23 @@ test("让位·agent.destroy 在途时收到停止信号：destroy 返回之后 s
     signal();
     await until(() => exited() !== undefined);
     finishDestroy();
-    assert.equal(await running, 0);
-    assert.ok(!trace.includes("toReportRef:report.html"), trace.join(" "));
-    assert.deepEqual(trace.slice(trace.indexOf("snapshotLogs") + 1),
-      ["emit:session_closed", "snapshotReport", "drain:6000", "exit:0", "resolved:0"]);
-    assert.ok(!types(events).includes("scope_done"));
+    const rc = await running;
+    // destroy 返回之后 scope 级报告上传（toReportRef:report.html）不再开始，不发 scope_done
+    assert.deepStrictEqual({ rc, trace, events }, {
+      rc: 0,
+      trace: ["emit:session_opened", "emit:scope_started", "emit:scenario_started", "emit:step_started", "toReportRef:evidence.json",
+        "emit:step_done", "snapshotReport", "emit:scenario_done",
+        "snapshotLogs", "emit:session_closed", "snapshotReport", "drain:6000", "exit:0", "resolved:0"],
+      events: [opened("sess-1"), { type: "scope_started", scopeId: "features/a.feature", sessionId: "sess-1" },
+        { type: "scenario_started", scenarioId: "f:1" }, ...desktopStep(dir), { type: "scenario_done", scenarioId: "f:1", status: "passed" },
+        closed("sess-1")],
+    });
   });
 });
 
 test("让位·诊断日志的提前上传在途时收到停止信号：在途的那次读到终结标志（不再发起下一个文件），之后不开始下一条 scenario", async () => {
   const { runScope } = await importMod();
-  await withRunDir(async () => {
+  await withRunDir(async (dir) => {
     const agentTrace: string[] = [];
     const { createSurface } = desktopFactory(scopeAgent({ trace: agentTrace }));
     const { io, trace, events, signal, exited } = scopeIo(createSurface);
@@ -2456,10 +2707,16 @@ test("让位·诊断日志的提前上传在途时收到停止信号：在途的
     await until(() => exited() !== undefined);
     assert.equal(logStop!(), true, "在途的提前上传读到终结标志");
     finishLogs();
-    assert.equal(await running, 0);
-    assert.deepEqual(agentTrace, ["aiAct"], "第二条 scenario 不再开始");
-    assert.deepEqual(trace.slice(trace.indexOf("snapshotLogs") + 1), ["emit:session_closed", "drain:6000", "exit:0", "resolved:0"]);
-    assert.ok(!types(events).includes("scope_done"));
+    const rc = await running;
+    // 第二条 scenario 不再开始（只调过一次模型），不发 scope_done
+    assert.deepStrictEqual({ rc, agentTrace, trace, events }, {
+      rc: 0, agentTrace: ["aiAct"],
+      trace: ["emit:session_opened", "emit:scope_started", "emit:scenario_started", "emit:step_started", "toReportRef:evidence.json",
+        "emit:step_done", "emit:scenario_done", "snapshotLogs", "emit:session_closed", "drain:6000", "exit:0", "resolved:0"],
+      events: [opened("sess-1"), { type: "scope_started", scopeId: "features/a.feature", sessionId: "sess-1" },
+        { type: "scenario_started", scenarioId: "f:1" }, ...desktopStep(dir), { type: "scenario_done", scenarioId: "f:1", status: "passed" },
+        closed("sess-1")],
+    });
   });
 });
 
@@ -2485,11 +2742,18 @@ test("让位·scope 级报告上传在途时收到停止信号：在途的上传
     signal();
     await until(() => exited() !== undefined);
     finishUpload();
-    assert.equal(await running, 0);
-    assert.deepEqual(trace.slice(trace.indexOf("toReportRef:report.html") + 1),
-      ["emit:session_closed", "snapshotReport", "drain:6000", "exit:0", "resolved:0"]);
-    assert.ok(!types(events).includes("scope_done"));
-    assert.ok(fs.existsSync(reportFile));
+    const rc = await running;
+    // 在途的报告上传之后只剩收尾序列的中断兜底上传与排空：不排空（scope 末那次）、不 flush、不发 scope_done；运行目录没有被删除
+    assert.deepStrictEqual({ rc, trace, events, files: runDirEntries(dir) }, {
+      rc: 0,
+      trace: ["emit:session_opened", "emit:scope_started", "emit:scenario_started", "emit:step_started", "toReportRef:evidence.json",
+        "emit:step_done", "snapshotReport", "emit:scenario_done", "snapshotLogs", "toReportRef:report.html",
+        "emit:session_closed", "snapshotReport", "drain:6000", "exit:0", "resolved:0"],
+      events: [opened("sess-1"), { type: "scope_started", scopeId: "features/a.feature", sessionId: "sess-1" },
+        { type: "scenario_started", scenarioId: "f:1" }, ...desktopStep(dir), { type: "scenario_done", scenarioId: "f:1", status: "passed" },
+        closed("sess-1")],
+      files: REPORT_AND_EVIDENCE,
+    });
   });
 });
 
@@ -2514,18 +2778,22 @@ test("让位·scope 末的排空在途时收到停止信号：排空返回之后
       finishDrain();
       code = await running;
     });
-    assert.strictEqual(code, 0);
-    assert.ok(!trace.includes("flush"), trace.join(" "));
     // 让位之后不再 flush：排不完的那一句说截图已放弃，不承诺收尾再传
-    assert.strictEqual(stderr, "worker: signal received, releasing session(s)\nworker: session shutdown complete after signal\n"
-      + "worker: 部分证据截图未能在收尾预算内传完（已放弃，不影响判定结果；仍可看引擎原生报告）\n");
+    assert.deepStrictEqual({ code, trace, stderr }, {
+      code: 0,
+      trace: ["emit:session_opened", "emit:scope_started", "emit:scenario_started", "emit:step_started", "emit:step_done", "emit:scenario_done",
+        "emit:session_closed", "emit:scope_done", "drain:30000", "drain:6000", "exit:0", "resolved:0"],
+      stderr: "worker: signal received, releasing session(s)\nworker: session shutdown complete after signal\n"
+        + "worker: 部分证据截图未能在收尾预算内传完（已放弃，不影响判定结果；仍可看引擎原生报告）\n",
+    });
   });
 });
 
 test("让位·整目录 flush 在途时收到停止信号：flush 读到终结标志；runScope 不以自己的结论先返回，等收尾序列退出之后才结束", async () => {
   const { runScope } = await importMod();
-  await withRunDir(async () => {
-    const { createSurface } = desktopFactory(scopeAgent({ reportFile: "/tmp/run/report.html" }));
+  await withRunDir(async (dir) => {
+    // 报告文件的路径落在用例的临时目录里、不写出：act 边界读不到它的修改时刻，不提前上传；收尾序列的中断兜底上传照常调用
+    const { createSurface } = desktopFactory(scopeAgent({ reportFile: path.join(dir, "report.html") }));
     const { io, trace, signal } = scopeIo(createSurface);
     let flushStop: (() => boolean) | undefined;
     let finishFlush!: () => void;
@@ -2546,10 +2814,13 @@ test("让位·整目录 flush 在途时收到停止信号：flush 读到终结�
     assert.equal(flushStop!(), true, "在途的 flush 读到终结标志：不再发起下一个文件、不删目录");
     finishFlush();
     await new Promise((r) => setTimeout(r, 20));
-    assert.ok(!trace.some((t) => t.startsWith("resolved:")), "flush 返回之后主流程不以自己的结论返回，等收尾序列");
+    const upToFlush = ["emit:session_opened", "emit:scope_started", "emit:scenario_started", "emit:step_started", "emit:step_done",
+      "emit:scenario_done", "emit:session_closed", "emit:scope_done", "drain:30000", "flush"];
+    // flush 返回之后主流程不以自己的结论返回（没有 resolved），等停在中断兜底上传的收尾序列
+    assert.deepStrictEqual(trace, [...upToFlush, "snapshotReport"]);
     finishSnapshot();
-    assert.equal(await running, 0);
-    assert.deepEqual(trace.slice(trace.indexOf("flush") + 1), ["snapshotReport", "drain:6000", "exit:0", "resolved:0"]);
+    const rc = await running;
+    assert.deepStrictEqual({ rc, trace }, { rc: 0, trace: [...upToFlush, "snapshotReport", "drain:6000", "exit:0", "resolved:0"] });
   });
 });
 
@@ -2569,11 +2840,12 @@ test("让位·桌面建连成功返回时已进入终结：不交出被测对象
   signal();
   await until(() => exited() !== undefined);
   finishConnect();  // 建连在会话停止之后成功返回
-  assert.equal(await running, 0);
-  assert.deepEqual(gotos, [], "不预热、不导航");
-  assert.deepEqual(types(events), ["session_opened", "session_closed"], "不发 scope_started");
-  assert.deepEqual(core.names.length, 1);
-  assert.ok(trace.indexOf("exit:0") < trace.indexOf("resolved:0"), trace.join(" "));
+  const rc = await running;
+  // 不预热、不导航，不发 scope_started；只发过一次 Start；runScope 在收尾序列退出之后才结束
+  assert.deepStrictEqual({ rc, gotos, events, names: core.names, trace }, {
+    rc: 0, gotos: [], events: [opened("sess-1"), closed("sess-1")], names: [SESSION_NAME_1],
+    trace: ["emit:session_opened", "emit:session_closed", "drain:6000", "exit:0", "resolved:0"],
+  });
 });
 
 test("让位·异常出口的释放进行中收到停止信号：排空不再开始、scope_done 不发，runScope 等收尾序列退出之后以它的退出码结束", async () => {
@@ -2592,12 +2864,15 @@ test("让位·异常出口的释放进行中收到停止信号：排空不再开
   stop.answer();
   await until(() => trace.includes("snapshotReport"));
   await new Promise((r) => setTimeout(r, 20));
-  assert.ok(!trace.some((t) => t.startsWith("resolved:")), "异常出口不以自己的结论先返回");
+  // 异常出口不以自己的结论先返回（没有 resolved），等停在中断兜底上传的收尾序列
+  assert.deepStrictEqual(trace, ["emit:session_opened", "emit:session_closed", "snapshotReport"]);
   finishSnapshot();
-  assert.equal(await running, 0);
-  assert.deepEqual(types(events), ["session_opened", "session_closed"], "scope_done 已被门控");
-  assert.deepEqual(trace.filter((t) => t.startsWith("drain:")), ["drain:6000"], "只有收尾序列排空一次，异常出口的排空不再开始");
-  assert.ok(trace.indexOf("exit:0") < trace.indexOf("resolved:0"), trace.join(" "));
+  const rc = await running;
+  // scope_done 已被门控；只有收尾序列排空一次，异常出口的排空不再开始；runScope 在收尾序列退出之后才结束
+  assert.deepStrictEqual({ rc, events, trace }, {
+    rc: 0, events: [opened("sess-1"), closed("sess-1")],
+    trace: ["emit:session_opened", "emit:session_closed", "snapshotReport", "drain:6000", "exit:0", "resolved:0"],
+  });
 });
 
 test("让位·异常出口的释放进行中收到停止信号、异常随后原样重抛：runScope 不把异常抛给入口，等收尾序列退出之后以它的退出码结束", async () => {
@@ -2612,10 +2887,13 @@ test("让位·异常出口的释放进行中收到停止信号、异常随后原
   await until(stop.asked);  // 异常出口的释放已发出 Stop、应答未回
   signal();
   stop.answer();
-  assert.equal(await running, 0, "异常不交给入口：入口的 fatal 出口会以 1 退出、截断收尾序列");
-  assert.deepEqual(types(events), ["session_opened", "scope_started", "session_closed"]);
-  assert.deepEqual(trace.filter((t) => t.startsWith("drain:")), ["drain:6000"], "只有收尾序列排空一次");
-  assert.ok(trace.indexOf("exit:0") < trace.indexOf("resolved:0"), trace.join(" "));
+  const rc = await running;
+  // 异常不交给入口：入口的 fatal 出口会以 1 退出、截断收尾序列。只有收尾序列排空一次；runScope 在收尾序列退出之后才结束
+  assert.deepStrictEqual({ rc, events, trace }, {
+    rc: 0,
+    events: [opened("sess-1"), { type: "scope_started", scopeId: "features/a.feature", sessionId: "sess-1" }, closed("sess-1")],
+    trace: ["emit:session_opened", "emit:scope_started", "emit:session_closed", "drain:6000", "exit:0", "resolved:0"],
+  });
 });
 
 test("形态完整的桌面 job、不设 RUN_ID：真实入口在建会话之前以 1 退出，标准输出为空（不发事件），标准错误恰是点名缺这个变量与 worker 的两条启动途径的一行；AWS 端点指向不通的端口与指向记下请求的假端点都一样，假端点一个请求也没有收到（真子进程）", async () => {
@@ -2653,16 +2931,16 @@ test("exitAfterFailure：ScopeTerminationError（会话预热失败）同样先�
   const { exitAfterFailure, ScopeTerminationError } = await importMod();
   const trace: string[] = []; const events: Record<string, unknown>[] = [];
   const failure = { errorType: "engine_error" as const, message: "预热无法确认" };
-  assert.equal(await exitAfterFailure(new ScopeTerminationError(failure), exitDeps({ trace, events } as any)), 0);
-  assert.deepEqual(trace, ["cleanup", "drain", "emit:scope_done"]);
-  assert.deepEqual(events[0], { type: "scope_done", scopeId: "s", sessionId: "sess-1", status: "error", errorType: "engine_error", message: "预热无法确认" });
+  const rc = await exitAfterFailure(new ScopeTerminationError(failure), exitDeps({ trace, events } as any));
+  const scopeDone = { type: "scope_done", scopeId: "s", sessionId: "sess-1", status: "error", errorType: "engine_error", message: "预热无法确认" };
+  assert.deepStrictEqual({ rc, trace, events }, { rc: 0, trace: ["cleanup", "drain", "emit:scope_done"], events: [scopeDone] });
   const refs = [{ kind: "device_session", ref: "file:///tmp/device-session.json" }];
   const events2: Record<string, unknown>[] = [];
   await exitAfterFailure(new ScopeTerminationError(failure), exitDeps({ trace: [], events: events2, reportRefs: () => refs } as any));
-  assert.deepEqual(events2[0].reportRefs, refs);
+  assert.deepStrictEqual(events2, [{ ...scopeDone, reportRefs: [{ kind: "device_session", ref: "file:///tmp/device-session.json" }] }]);
   const events3: Record<string, unknown>[] = [];
   await exitAfterFailure(new ScopeTerminationError(failure), exitDeps({ trace: [], events: events3, reportRefs: () => [] } as any));
-  assert.equal("reportRefs" in events3[0], false, "空链接不带这个键（桌面的这条事件逐字节不变）");
+  assert.deepStrictEqual(events3, [scopeDone], "空链接不带这个键（桌面的这条事件逐字节不变）");
 });
 
 test("主入口的完整性判据对设备 job 同样成立：夹具里的 Android 网页 job 有额外请求头、没有预热地址 → 以 0 退出，标准输出恰是那一条 scope_done{precheck_failed}，标准错误恰是一行说明；建会话的请求一次也没有发出（真子进程，AWS 端点是本机回环上记下全部请求的假端点，不联网）", async () => {
@@ -2781,11 +3059,19 @@ test("job 有墙钟预算时 StartBrowserSession 带 sessionTimeoutSeconds（预
   const prevRunDir = process.env.MIDSCENE_RUN_DIR;
   process.env.MIDSCENE_RUN_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "seam-run-"));
   try {
+    const runDir = process.env.MIDSCENE_RUN_DIR;
     const { core, createSurface } = desktopFactory(scopeAgent());
     const { io, events } = scopeIo(createSurface);
-    assert.equal(await runScope({ ...aJob([{ id: "f:1", steps: [step("When", '"做事"')] }]), timeoutS: 300 }, io), 0);
-    assert.deepEqual(core.timeouts, [420]);
-    assert.equal(types(events).at(-1), "scope_done");
+    const rc = await runScope({ ...aJob([{ id: "f:1", steps: [step("When", '"做事"')] }]), timeoutS: 300 }, io);
+    // 300 秒预算加 120 秒余量；scope 照常走完
+    assert.deepStrictEqual({ rc, timeouts: core.timeouts, names: core.names, events }, {
+      rc: 0, timeouts: [420], names: [SESSION_NAME_1],
+      events: [
+        opened("sess-1"), { type: "scope_started", scopeId: "features/a.feature", sessionId: "sess-1" },
+        { type: "scenario_started", scenarioId: "f:1" }, ...desktopStep(runDir), { type: "scenario_done", scenarioId: "f:1", status: "passed" },
+        closed("sess-1"), { type: "scope_done", scopeId: "features/a.feature", sessionId: "sess-1", reportRefs: [] },
+      ],
+    });
   } finally {
     if (prevRunDir === undefined) delete process.env.MIDSCENE_RUN_DIR; else process.env.MIDSCENE_RUN_DIR = prevRunDir;
   }

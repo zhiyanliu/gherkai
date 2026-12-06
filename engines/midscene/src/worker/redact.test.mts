@@ -35,10 +35,9 @@ test("redactSecrets：同一个正则对象连续调用不残留 lastIndex（全
 test("redactSecrets：已序列化的整行仍能解析，字段值里的凭据被换掉", () => {
   const line = JSON.stringify({ type: "step_done", message: "页面停在 https://u1:p1@h.example/x 未跳转",
     url: "https://h/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=abc", ep: "https://x.amazonaws.com/remote-endpoint/tok123/wd/hub" });
-  const out = redactSecrets(line);
-  assert.ok(!out.includes("u1:p1@") && !out.includes("=abc") && !out.includes("tok123"));
-  assert.deepEqual(JSON.parse(out), { type: "step_done", message: "页面停在 https://***@h.example/x 未跳转",
-    url: "https://h/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=***", ep: "https://x.amazonaws.com/remote-endpoint/***/wd/hub" });
+  // 返回的整行与期望逐字相等：引号与逗号都在原位（仍是一行合法的 JSON），三处凭据换成掩码
+  assert.equal(redactSecrets(line), '{"type":"step_done","message":"页面停在 https://***@h.example/x 未跳转",'
+    + '"url":"https://h/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=***","ep":"https://x.amazonaws.com/remote-endpoint/***/wd/hub"}');
 });
 
 test("redactSecrets：匹配停在引号处，不跨字段吞掉内容", () => {
@@ -162,11 +161,49 @@ test("出口：原始控件树先脱敏再按 1 MiB 截断，截断点上的凭�
   }
 });
 
+// device-session.json 读回整段文本与期望相比：文件是缩进两格的 JSON 加一个换行，读一个 JSON 值的辅助不接受末尾的换行，所以按文本比
+const deviceSessionText = (reason: string) => [
+  "{",
+  '  "target": {',
+  '    "device": "android",',
+  '    "ui_kind": "web",',
+  '    "app_id": null',
+  "  },",
+  '  "session": null,',
+  '  "replaced_sessions": [',
+  "    {",
+  '      "arn": "arn:aws:devicefarm:us-west-2:123456789012:session:p/r/1",',
+  '      "name": "gherkai:r:s:1:x",',
+  `      "reason": ${JSON.stringify(reason)}`,
+  "    }",
+  "  ],",
+  '  "automation_name": null,',
+  '  "probe": null,',
+  '  "timings": {',
+  '    "acquire_started_at": null,',
+  '    "session_created_at": null,',
+  '    "session_running_at": null,',
+  '    "appium_connected_at": null,',
+  '    "probe_done_at": null,',
+  '    "ready_at": null,',
+  '    "warmup_done_at": null,',
+  '    "released_at": null',
+  "  },",
+  '  "acquire_failure": {',
+  '    "error_type": "precheck_failed",',
+  `    "message": ${JSON.stringify(reason)}`,
+  "  },",
+  '  "release_failed": false',
+  "}",
+  "",
+].join("\n");
+
 test("出口：device-session.json 整份经 redactSecrets（换台原因与执行前失败消息里带凭据）", async () => {
   const { writeDeviceSessionFile } = await import("../device/device-session.mjs");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-redact-device-session-"));
   try {
-    for (const [input, expected] of SECRET_CASES) {
+    const got: string[][] = [];
+    for (const [input] of SECRET_CASES) {
       const file = writeDeviceSessionFile(dir, {
         target: { device: "android", ui_kind: "web", app_id: null },
         session: null,
@@ -180,10 +217,10 @@ test("出口：device-session.json 整份经 redactSecrets（换台原因与执�
         acquire_failure: { error_type: "precheck_failed", message: input },
         release_failed: false,
       });
-      const doc = JSON.parse(readText(file));
-      assert.equal(doc.acquire_failure.message, expected, `输入 ${JSON.stringify(input)}`);
-      assert.equal(doc.replaced_sessions[0].reason, expected, `输入 ${JSON.stringify(input)}`);
+      got.push([input, file, readText(file)]);
     }
+    // 每个样本写下的文件整份比对：两处带凭据的字段是期望的脱敏结果，其余字段原样
+    assert.deepStrictEqual(got, SECRET_CASES.map(([input, expected]) => [input, path.join(dir, "device-session.json"), deviceSessionText(expected)]));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -419,6 +419,9 @@ function capabilitiesReads(sf: ts.SourceFile): Hit[] {
 }
 
 // ---- 正向对照 ----
+// 片段上的用例把检测函数的返回值整份与字面量相比；字段出现记作 field(行, 字段, 所在声明, 用法)。
+
+const field = (line: number, what: string, scope: string, use: string | null): FieldHit => ({ line, what, scope, use });
 
 test("检测函数在构造的片段上命中：mobile: 字面量", () => {
   const sf = parse("x.mts", [
@@ -430,7 +433,9 @@ test("检测函数在构造的片段上命中：mobile: 字面量", () => {
     "const d = { mobile: true };",
     "call('mobile: deepLink', {});",
   ].join("\n"));
-  assert.deepEqual(mobileLiterals(sf).map((h) => h.line), [3, 4, 5, 7]);
+  assert.deepStrictEqual(mobileLiterals(sf), [
+    { line: 3, what: "mobile: tap" }, { line: 4, what: "mobile: " }, { line: 5, what: "/^mobile:/" }, { line: 7, what: "mobile: deepLink" },
+  ]);
 });
 
 test("检测函数在构造的片段上命中：设备 SDK 的值导入，类型导入豁免", () => {
@@ -448,7 +453,11 @@ test("检测函数在构造的片段上命中：设备 SDK 的值导入，类型
     "import { S3Client } from \"@aws-sdk/client-s3\";",
     "import { Agent } from \"@midscene/core/agent\";",
   ].join("\n"));
-  assert.deepEqual(deviceSdkValueImports(sf).map((h) => h.line), [3, 4, 5, 6, 7, 9, 10]);
+  assert.deepStrictEqual(deviceSdkValueImports(sf), [
+    { line: 3, what: "webdriverio" }, { line: 4, what: "webdriver" }, { line: 5, what: "@wdio/logger" },
+    { line: 6, what: "@aws-sdk/client-device-farm" }, { line: 7, what: "webdriverio" }, { line: 9, what: "@aws-sdk/client-device-farm" },
+    { line: 10, what: "webdriverio/build/node" },
+  ]);
 });
 
 test("检测函数在构造的片段上命中：Device Farm 客户端的构造与值导入", () => {
@@ -460,7 +469,9 @@ test("检测函数在构造的片段上命中：Device Farm 客户端的构造�
     "const b = new DeviceFarmClient({ region: \"us-west-2\" });",
     "const c = new ListDevicesCommand({});",
   ].join("\n"));
-  assert.deepEqual(deviceFarmClientSites(sf).map((h) => h.line), [2, 4, 5]);
+  assert.deepStrictEqual(deviceFarmClientSites(sf), [
+    { line: 2, what: "import DeviceFarmClient" }, { line: 4, what: "new DeviceFarmClient" }, { line: 5, what: "new DeviceFarmClient" },
+  ]);
 });
 
 test("检测函数在构造的片段上命中：系统版本与机型字段，普通变量名不算", () => {
@@ -482,10 +493,11 @@ test("检测函数在构造的片段上命中：系统版本与机型字段，�
     "const d = process.env.PLATFORM_VERSION;",
     "const e = { model_id: \"nova\", modelName: m };",
   ].join("\n"));
-  assert.deepEqual(versionModelMentions(sf).map((h) => [h.line, h.what]), [
-    [3, "platformVersion"], [4, "deviceName"], [5, "osVersion"], [6, "model"], [7, "modelId"], [8, "os"], [9, "os"],
-    [12, "deviceApiLevel"], [13, "apiVersion"], [13, "manufacturer"], [14, "deviceManufacturer"], [14, "platformVersion"],
-    [15, "platformVersion"],
+  assert.deepStrictEqual(versionModelMentions(sf), [
+    field(3, "platformVersion", "v", null), field(4, "deviceName", "n", null), field(5, "osVersion", "D", null), field(6, "model", "p", null),
+    field(7, "modelId", "(module)", null), field(8, "os", "k", null), field(9, "os", "(module)", "在读出的值上取属性或调用方法"),
+    field(12, "deviceApiLevel", "a", null), field(13, "apiVersion", "b", "读出的值参与运算"), field(13, "manufacturer", "b", "读出的值参与运算"),
+    field(14, "deviceManufacturer", "c", null), field(14, "platformVersion", "c", null), field(15, "platformVersion", "d", null),
   ]);
 });
 
@@ -501,8 +513,10 @@ test("检测函数在构造的片段上给出所在声明：类成员带类名�
     "const KEYS = [\"osVersion\"];",
     "function outer() { function inner(d: any) { return d.model; } return inner; }",
   ].join("\n"));
-  assert.deepEqual(versionModelMentions(sf).map((h) => [h.line, h.scope]), [
-    [1, "Facts"], [2, "read"], [4, "S"], [5, "S.constructor"], [5, "S.constructor"], [6, "S.line"], [8, "KEYS"], [9, "outer.inner"],
+  assert.deepStrictEqual(versionModelMentions(sf), [
+    field(1, "osVersion", "Facts", null), field(2, "platformVersion", "read", null), field(4, "platformVersion", "S", null),
+    field(5, "platformVersion", "S.constructor", null), field(5, "osVersion", "S.constructor", null), field(6, "platformVersion", "S.line", null),
+    field(8, "osVersion", "KEYS", null), field(9, "model", "outer.inner", null),
   ]);
 });
 
@@ -522,10 +536,14 @@ test("检测函数在构造的片段上区分透传与用法：调方法、交�
     "switch (s.platformVersion) { case \"26\": break; }",
     "switch (k) { case s.platformVersion: break; }",
   ].join("\n"));
-  const reads = versionModelMentions(sf).filter((h) => ["platformVersion", "osVersion", "model"].includes(h.what) && h.use !== null);
-  assert.deepEqual(reads.map((h) => [h.line, h.use]), [
-    [6, "在读出的值上取属性或调用方法"], [7, "把读出的值交给函数处理"], [8, "与其他值比较"], [9, "在读出的值上取属性或调用方法"],
-    [11, "与其他值比较"], [12, "按读出的值分支"], [13, "与其他值比较"],
+  assert.deepStrictEqual(versionModelMentions(sf), [
+    field(1, "osVersion", "a", null), field(1, "platformVersion", "a", null), field(2, "model", "b", null), field(2, "osVersion", "b", null),
+    field(3, "model", "c", null), field(4, "platformVersion", "(module)", null), field(4, "platformVersion", "(module)", null),
+    field(5, "platformVersion", "e", null), field(6, "platformVersion", "f", "在读出的值上取属性或调用方法"),
+    field(7, "platformVersion", "g", "把读出的值交给函数处理"), field(8, "platformVersion", "h", "与其他值比较"),
+    field(9, "platformVersion", "i", "在读出的值上取属性或调用方法"), field(10, "osVersion", "(module)", null),
+    field(11, "platformVersion", "j", "与其他值比较"), field(12, "platformVersion", "(module)", "按读出的值分支"),
+    field(13, "platformVersion", "(module)", "与其他值比较"),
   ]);
 });
 
@@ -545,13 +563,13 @@ test("检测函数在构造的片段上识别运算：一元运算、算术、�
     "const i = `${s.platformVersion + 1}`;",
     "const j = s.osVersion as string;",
   ].join("\n"));
-  const reads = versionModelMentions(sf).filter((h) => h.use !== null);
-  assert.deepEqual(reads.map((h) => [h.line, h.what, h.use]), [
-    [1, "platformVersion", "读出的值参与运算"], [2, "platformVersion", "读出的值参与运算"], [3, "osVersion", "读出的值参与运算"],
-    [4, "osVersion", "读出的值参与运算"], [5, "osVersion", "读出的值参与运算"], [6, "platformVersion", "读出的值参与运算"],
-    [6, "osVersion", "读出的值参与运算"], [7, "platformVersion", "读出的值参与运算"], [7, "osVersion", "读出的值参与运算"],
-    [8, "platformVersion", "读出的值参与运算"], [9, "platformVersion", "读出的值参与运算"], [10, "osVersion", "读出的值参与运算"],
-    [12, "platformVersion", "读出的值参与运算"],
+  const calc = "读出的值参与运算";
+  assert.deepStrictEqual(versionModelMentions(sf), [
+    field(1, "platformVersion", "(module)", calc), field(2, "platformVersion", "(module)", calc), field(3, "osVersion", "a", calc),
+    field(4, "osVersion", "b", calc), field(5, "osVersion", "c", calc), field(6, "platformVersion", "d", calc), field(6, "osVersion", "d", calc),
+    field(7, "platformVersion", "e", calc), field(7, "osVersion", "e", calc), field(8, "platformVersion", "f", calc),
+    field(9, "platformVersion", "g", calc), field(10, "osVersion", "(module)", calc),
+    field(11, "platformVersion", "h", null), field(11, "model", "h", null), field(12, "platformVersion", "i", calc), field(13, "osVersion", "j", null),
   ]);
 });
 
@@ -578,13 +596,17 @@ test("检测函数在构造的片段上按白名单判透传：用作下标、�
     "(this.osVersion = s.osVersion).startsWith(\"1\");",
     "s.osVersion;",
   ].join("\n"));
-  const reads = versionModelMentions(sf).filter((h) => h.use !== null);
-  assert.deepEqual(reads.map((h) => [h.line, h.what, h.use]), [
-    [1, "platformVersion", "把读出的值用作下标"], [2, "osVersion", "把读出的值交给函数处理"], [3, "osVersion", "读出的值未原样透传"],
-    [4, "osVersion", "在读出的值上取属性或调用方法"], [4, "model", "在读出的值上取属性或调用方法"],
-    [13, "platformVersion", "按读出的值分支"], [14, "platformVersion", "与其他值比较"],
-    [15, "osVersion", "在读出的值上取属性或调用方法"], [15, "osVersion", "在读出的值上取属性或调用方法"],
-    [19, "osVersion", "在读出的值上取属性或调用方法"], [20, "osVersion", "读出的值未原样透传"],
+  const onValue = "在读出的值上取属性或调用方法";
+  assert.deepStrictEqual(versionModelMentions(sf), [
+    field(1, "platformVersion", "a", "把读出的值用作下标"), field(2, "osVersion", "b", "把读出的值交给函数处理"),
+    field(3, "osVersion", "(module)", "读出的值未原样透传"), field(4, "osVersion", "c", onValue), field(4, "model", "c", onValue),
+    field(5, "osVersion", "d", null), field(5, "model", "d", null), field(6, "platformVersion", "e", null), field(6, "model", "e", null),
+    field(7, "osVersion", "f", null), field(8, "platformVersion", "g", null), field(9, "platformVersion", "C.v", null),
+    field(10, "platformVersion", "(module)", null), field(10, "platformVersion", "(module)", null), field(11, "osVersion", "(module)", null),
+    field(12, "osVersion", "h", null), field(12, "osVersion", "h", null), field(13, "platformVersion", "(module)", "按读出的值分支"),
+    field(14, "platformVersion", "(module)", "与其他值比较"), field(15, "osVersion", "(module)", onValue), field(15, "osVersion", "(module)", onValue),
+    field(16, "osVersion", "(module)", null), field(17, "model", "i", null), field(18, "model", "(module)", null), field(18, "model", "(module)", null),
+    field(19, "osVersion", "(module)", null), field(19, "osVersion", "(module)", onValue), field(20, "osVersion", "(module)", "读出的值未原样透传"),
   ]);
 });
 
@@ -599,10 +621,11 @@ test("检测函数在构造的片段上区分存在性判断：与 null / undefi
     "const e = undefined === s.platformVersion;",
     "const f = s.osVersion !== (null as any);",
   ].join("\n"));
-  assert.deepEqual(versionModelMentions(sf).map((h) => [h.line, h.what, h.use]), [
-    [1, "platformVersion", "与其他值比较"], [2, "osVersion", "与其他值比较"], [3, "platformVersion", "与其他值比较"],
-    [4, "model", "与其他值比较"], [5, "osVersion", "与其他值比较"],
-    [6, "osVersion", null], [6, "model", null], [7, "platformVersion", null], [8, "osVersion", null],
+  assert.deepStrictEqual(versionModelMentions(sf), [
+    field(1, "platformVersion", "(module)", "与其他值比较"), field(2, "osVersion", "a", "与其他值比较"),
+    field(3, "platformVersion", "b", "与其他值比较"), field(4, "model", "c", "与其他值比较"), field(5, "osVersion", "d", "与其他值比较"),
+    field(6, "osVersion", "(module)", null), field(6, "model", "(module)", null), field(7, "platformVersion", "e", null),
+    field(8, "osVersion", "f", null),
   ]);
 });
 
@@ -615,9 +638,10 @@ test("检测函数在构造的片段上识别单独成句的赋值：外面带�
     "(s.osVersion);",
     "(s.platformVersion as string)!;",
   ].join("\n"));
-  assert.deepEqual(versionModelMentions(sf).map((h) => [h.line, h.what, h.use]), [
-    [1, "platformVersion", null], [2, "platformVersion", null], [3, "osVersion", null], [3, "osVersion", null], [4, "model", null],
-    [5, "osVersion", "读出的值未原样透传"], [6, "platformVersion", "读出的值未原样透传"],
+  assert.deepStrictEqual(versionModelMentions(sf), [
+    field(1, "platformVersion", "(module)", null), field(2, "platformVersion", "(module)", null), field(3, "osVersion", "(module)", null),
+    field(3, "osVersion", "(module)", null), field(4, "model", "(module)", null),
+    field(5, "osVersion", "(module)", "读出的值未原样透传"), field(6, "platformVersion", "(module)", "读出的值未原样透传"),
   ]);
 });
 
@@ -652,14 +676,15 @@ test("真实文件里透传类豁免的声明注入非透传写法后报红：�
       const body = decl !== undefined && ts.isFunctionLike(decl) ? (decl as ts.FunctionLikeDeclaration).body : undefined;
       if (body === undefined || !ts.isBlock(body)) continue;
       const at = body.getStart() + 1;
+      const line = text.slice(0, at).split("\n").length + 1;  // 注入的那一行紧接在函数体的左花括号之后
       for (const [mutation, use] of INJECTED_MISUSES) {
         const bad = disallowed(rel, versionModelMentions(parse(rel, `${text.slice(0, at)}\n${mutation}\n${text.slice(at)}`)));
-        assert.deepEqual(bad.map((h) => [h.scope, h.use]), [[scope, use]], `${rel} 的 ${scope} 里注入 ${mutation} 应报红`);
+        assert.deepStrictEqual(bad, [field(line, "platformVersion", scope, use)], `${rel} 的 ${scope} 里注入 ${mutation} 应报红`);
       }
       injected.push(`${rel} ${scope}`);
     }
   }
-  // 正向对照：注入面不能为空，句柄上下文的透传与就绪日志都在其中
+  // 正向对照：注入面不能为空，句柄上下文的透传与就绪日志都在其中（注入面取自真实文件里的豁免声明，随生产代码而变，按要素核对）
   for (const known of ["device/surface.mts DeviceSurface.handlerCtx", "device/surface.mts DeviceSurface.readyLogLine"]) {
     assert.ok(injected.includes(known), `注入面缺少 ${known}`);
   }
@@ -675,10 +700,14 @@ test("检测函数在构造的片段上命中：读会话能力对象", () => {
     "const d = { capabilities: requested };",
     "const e = client.requestedCapabilities;",
   ].join("\n"));
-  assert.deepEqual(capabilitiesReads(sf).map((h) => h.line), [1, 2, 3, 4]);
+  assert.deepStrictEqual(capabilitiesReads(sf), [
+    { line: 1, what: "capabilities" }, { line: 2, what: "capabilities" }, { line: 3, what: "capabilities" }, { line: 4, what: "capabilities" },
+  ]);
 });
 
 // ---- 真实文件 ----
+// 这几条的输入是 src/ 下的真实源文件，随每次改生产代码而变，用例固定不了：违规的清单（落在允许位置之外的文件、不被允许的出现）
+// 整份与空列表相比；正向对照不比整份的命中（行号随生产代码移动），按要素核对已知的出现仍被检测到。
 
 function scan(detect: (sf: ts.SourceFile) => Hit[]): Map<string, Hit[]> {
   const found = new Map<string, Hit[]>();

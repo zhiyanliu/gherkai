@@ -10,6 +10,16 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { getRegion, getBaseUrl, modelFamily, MODEL, DEFAULT_MODEL, bedrockCompatBody } from "../lib/agentcore-sigv4.mjs";
 
+/** 抛出物的确切类型、说明与可枚举的自有属性，供与写出的期望整份相比。 */
+function described(e: unknown): unknown {
+  return e instanceof Error ? { ...e, type: e.constructor, message: e.message } : { thrown: e };
+}
+/** assert.throws 的校验函数：抛出物与 expected 整份相等。 */
+const exactly = (expected: unknown) => (e: unknown): true => {
+  assert.deepStrictEqual(described(e), expected);
+  return true;
+};
+
 function withRegion<T>(value: string | undefined, fn: () => T): T {
   const saved = process.env.AWS_REGION;
   if (value === undefined) delete process.env.AWS_REGION;
@@ -35,8 +45,9 @@ test("getRegion/getBaseUrl 跟 AWS_REGION 走（region 可配，非硬编码 eas
 
 test("缺 AWS_REGION → fail-loud（对齐 Nova region=None→NoRegionError）", () => {
   withRegion(undefined, () => {
-    assert.throws(() => getRegion(), /AWS_REGION/);
-    assert.throws(() => getBaseUrl(), /AWS_REGION/);  // getBaseUrl 经 getRegion 传导 fail-loud
+    const missing = exactly({ type: Error, message: "Midscene worker: AWS_REGION 未设——连 AgentCore/Bedrock 需显式 region" });
+    assert.throws(() => getRegion(), missing);
+    assert.throws(() => getBaseUrl(), missing);  // getBaseUrl 经 getRegion 传导 fail-loud
   });
 });
 
@@ -96,7 +107,8 @@ test("modelFamily: 推不出且未显式指定 → 抛，且信息点名 MIDSCEN
 
 test("modelFamily: 默认模型自身必须推得出家族（换默认却忘了进推断表 → worker 起不来）", () => {
   withFamilyEnv(undefined, () => {
-    assert.ok(modelFamily(DEFAULT_MODEL).length > 0);  // 不写死家族名：默认模型随发版评估会换（ADR 0044 决策 1）
+    // 默认模型由下面那条字面量钉住（us.openai.gpt-5.6-terra），它的家族是 gpt-5；换默认模型时连这里的家族一起核（ADR 0044 决策 1）
+    assert.equal(modelFamily(DEFAULT_MODEL), "gpt-5");
   });
 });
 
@@ -123,13 +135,16 @@ test("bedrockCompatBody: 只删 detail:original，其余字段与顺序原样；
     { role: "user", content: [{ type: "text", text: "t" }, { type: "image_url", image_url: { url: "data:image/jpeg;base64,AAA", detail: "original" } }] },
     { role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,BBB", detail: "high" } }] },
   ] });
-  const out = JSON.parse(bedrockCompatBody(body));
-  assert.equal(out.messages[1].content[1].image_url.detail, undefined, "original 该被去掉");
-  assert.equal(out.messages[1].content[1].image_url.url, "data:image/jpeg;base64,AAA");
-  assert.equal(out.messages[2].content[0].image_url.detail, "high", "high 不动");
-  assert.equal(out.reasoning_effort, "low");
+  // 整份文本相比：detail:original 去掉，detail:high 与其余字段、字段顺序原样
+  const stripped = JSON.stringify({ model: "us.openai.gpt-6-astra", reasoning_effort: "low", messages: [
+    { role: "system", content: "sys" },
+    { role: "user", content: [{ type: "text", text: "t" }, { type: "image_url", image_url: { url: "data:image/jpeg;base64,AAA" } }] },
+    { role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,BBB", detail: "high" } }] },
+  ] });
+  assert.equal(bedrockCompatBody(body), stripped);
   const untouched = JSON.stringify({ model: "m", messages: [{ role: "user", content: "plain" }] });
   assert.equal(bedrockCompatBody(untouched), untouched, "没有要改的就原样返回（同一字符串）");
   assert.equal(bedrockCompatBody("not json"), "not json");
-  assert.equal(bedrockCompatBody(bedrockCompatBody(body)), bedrockCompatBody(body), "幂等");
+  // 幂等：处理过的请求体再经一次不变
+  assert.equal(bedrockCompatBody(stripped), stripped, "幂等");
 });

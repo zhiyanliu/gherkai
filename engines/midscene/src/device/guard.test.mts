@@ -27,8 +27,8 @@ import {
   RESULT_UNKNOWN_MESSAGE, STALE_COMMAND_MESSAGE, TIMEOUT_ERROR_CODES,
   commandFailedMessage, commandGuardFactory, createCommandGuard, httpStatusOf, isRetryable, recordHttpStatus, retryReadOnce,
 } from "./guard.mjs";
-import { SESSION_LOST_MESSAGE, type CommandGuard, type DriverAdapter, type WindowOutcome } from "./surface.mjs";
-import { attachClassification, readClassification, type StepFailure } from "../worker/surface.mjs";
+import type { CommandGuard, DriverAdapter, WindowOutcome } from "./surface.mjs";
+import { attachClassification, readClassification, type StepClassification, type StepFailure } from "../worker/surface.mjs";
 import { jsonValue, processExit, streamText } from "../../testing/worker-exit.mjs";
 
 // ---- 假执行实例 ----
@@ -57,16 +57,27 @@ function httpError(status: number): Error {
 const timeoutError = () =>
   codeError("ETIMEDOUT", 'Request timed out! Consider increasing the "connectionRetryTimeout" option.');
 
+// 注入时异常的消息与自有字段：守卫原样传出注入的异常时两者都不变（标记挂在原异常上，适配器仍按原消息再归类），rejectsWith 据此核对
+const injectedAs = new WeakMap<object, { message: string; fields: object }>();
+function remember(e: unknown): void {
+  if (e instanceof Error) injectedAs.set(e, { message: e.message, fields: { ...e } });
+}
+
+/** 假执行实例记下的一条命令：命令名与收到的全部实参，以冒号相接（字符串原样，其余写成 JSON）。 */
+const callOf = (name: string, args: unknown[]): string =>
+  [name, ...args.map((a) => typeof a === "string" ? a : JSON.stringify(a))].join(":");
+
 class FakeElement {
   constructor(readonly elementId: string, readonly parent: FakeExec) {}
-  click() { return this.parent.run(`click:${this.elementId}`, null); }
-  setValue(text: string) { return this.parent.run(`setValue:${this.elementId}:${text}`, null); }
-  getText() { return this.parent.run(`getText:${this.elementId}`, `text-${this.elementId}`); }
+  click(...args: unknown[]) { return this.parent.run(`click:${this.elementId}`, args, null); }
+  setValue(...args: unknown[]) { return this.parent.run(`setValue:${this.elementId}`, args, null); }
+  getText(...args: unknown[]) { return this.parent.run(`getText:${this.elementId}`, args, `text-${this.elementId}`); }
 }
 
 class FakeExec {
+  /** 发出的每条命令：命令名与它收到的全部实参（callOf）。 */
   readonly sent: string[] = [];
-  /** 命令名到待抛异常的队列：每次发出该命令先取一个，取到即抛。 */
+  /** 命令（sent 里的那条记录）到待抛异常的队列：每次发出该命令先取一个，取到即抛。 */
   readonly failures = new Map<string, unknown[]>();
   readonly screenshotBytes = Buffer.from("png-bytes");
   readonly contextList = ["NATIVE_APP", "WEBVIEW_1"];
@@ -75,12 +86,14 @@ class FakeExec {
   private hang = new Set<string>();
 
   failNext(command: string, ...errors: unknown[]): void {
+    for (const e of errors) remember(e);
     this.failures.set(command, [...(this.failures.get(command) ?? []), ...errors]);
   }
 
   hangOn(command: string): void { this.hang.add(command); }
 
-  async run<T>(command: string, value: T): Promise<T> {
+  async run<T>(name: string, args: unknown[], value: T): Promise<T> {
+    const command = callOf(name, args);
     this.sent.push(command);
     if (this.hang.has(command)) await new Promise(() => { /* 永不返回 */ });
     const queue = this.failures.get(command);
@@ -88,22 +101,22 @@ class FakeExec {
     return value;
   }
 
-  takeScreenshot() { return this.run("takeScreenshot", "iVBORw0KGgo"); }
-  saveScreenshotBuffer() { return this.run("saveScreenshotBuffer", this.screenshotBytes); }
-  getContexts() { return this.run("getContexts", this.contextList); }
-  getContext() { return this.run("getContext", "NATIVE_APP"); }
-  getPageSource() { return this.run("getPageSource", "<hierarchy/>"); }
-  getUrl() { return this.run("getUrl", "https://example.test/"); }
-  getCurrentPackage() { return this.run("getCurrentPackage", "com.example"); }
-  status() { return this.run("status", { ready: true, build: { version: "2.11.0" } }); }
-  switchContext(name: string) { return this.run(`switchContext:${name}`, null); }
-  keys(text: string) { return this.run(`keys:${text}`, null); }
-  url(address: string) { return this.run(`url:${address}`, null); }
-  terminateApp(appId: string) { return this.run(`terminateApp:${appId}`, true); }
-  activateApp(appId: string) { return this.run(`activateApp:${appId}`, null); }
-  execute(script: string, ..._args: unknown[]) { return this.run(`execute:${script}`, { scale: 3 }); }
-  async $(selector: string) {
-    this.sent.push(`$:${selector}`);
+  takeScreenshot(...args: unknown[]) { return this.run("takeScreenshot", args, "iVBORw0KGgo"); }
+  saveScreenshotBuffer(...args: unknown[]) { return this.run("saveScreenshotBuffer", args, this.screenshotBytes); }
+  getContexts(...args: unknown[]) { return this.run("getContexts", args, this.contextList); }
+  getContext(...args: unknown[]) { return this.run("getContext", args, "NATIVE_APP"); }
+  getPageSource(...args: unknown[]) { return this.run("getPageSource", args, "<hierarchy/>"); }
+  getUrl(...args: unknown[]) { return this.run("getUrl", args, "https://example.test/"); }
+  getCurrentPackage(...args: unknown[]) { return this.run("getCurrentPackage", args, "com.example"); }
+  status(...args: unknown[]) { return this.run("status", args, { ready: true, build: { version: "2.11.0" } }); }
+  switchContext(...args: unknown[]) { return this.run("switchContext", args, null); }
+  keys(...args: unknown[]) { return this.run("keys", args, null); }
+  url(...args: unknown[]) { return this.run("url", args, null); }
+  terminateApp(...args: unknown[]) { return this.run("terminateApp", args, true); }
+  activateApp(...args: unknown[]) { return this.run("activateApp", args, null); }
+  execute(...args: unknown[]) { return this.run("execute", args, { scale: 3 }); }
+  async $(...args: unknown[]) {
+    this.sent.push(callOf("$", args));
     return new FakeElement(`e${++this.elementSeq}`, this);
   }
 }
@@ -144,14 +157,44 @@ async function inStep<T>(
   }
 }
 
-async function rejectsWith(promise: unknown, failure: Partial<StepFailure>, message?: string): Promise<unknown> {
+/** 真实 WebdriverIO 抛出的错误的要素：构造函数的名字（webdriver 不导出它的错误类）、整句、请求地址与其余自有字段。错误上的 opts 是
+ *  webdriver 发这次请求的选项（连接池、这次请求的中止信号与请求头），用例控制不了，不比。 */
+interface WebdriverErrorShape {
+  type: string;
+  message: string;
+  url: string;
+  fields: Record<string, unknown>;
+}
+
+function webdriverErrorOf(e: unknown): WebdriverErrorShape {
+  const { opts: _opts, url, ...fields } = e as Record<string, unknown>;
+  return { type: (e as Error).constructor.name, message: (e as Error).message, url: String(url), fields };
+}
+
+/** 一个抛出物的整份：确切类型、整句、自有的可枚举字段与 runStep 读到的归类标记。 */
+const rejectionOf = (e: unknown) => ({
+  type: (e as Error).constructor, message: (e as Error).message, fields: { ...(e as object) }, classification: readClassification(e),
+});
+/** 守卫自己构造的拒绝：恰是 Error，消息是整句，没有自有的可枚举字段。 */
+const guardRejection = (message: string, classification: StepClassification) => ({ type: Error, message, fields: {}, classification });
+
+/** 被拒绝的调用整份比对，返回抛出物。thrown 是期望的异常：字符串是守卫自己构造的拒绝的整句；Error 是用例注入、经守卫原样传出的
+ *  那个异常对象（比同一性，消息与自有字段与注入时相同）；其余是真实 WebdriverIO 抛出的错误的要素。classification 是 runStep 读到的
+ *  整份归类标记（会话仍在运行的事实只在查到 RUNNING 时出现）。 */
+async function rejectsWith(
+  promise: unknown, thrown: string | Error | WebdriverErrorShape, classification: StepClassification,
+): Promise<unknown> {
   let caught: unknown = undefined;
   await assert.rejects(async () => { await promise; }, (e: unknown) => { caught = e; return true; });
-  const mark = readClassification(caught);
-  assert.ok(mark !== null, `异常没有归类标记：${String(caught)}`);
-  if (failure.errorType !== undefined) assert.equal(mark.errorType, failure.errorType);
-  if (failure.message !== undefined) assert.equal(mark.message, failure.message);
-  if (message !== undefined) assert.equal((caught as Error).message, message);
+  if (typeof thrown === "string") {
+    assert.deepStrictEqual(rejectionOf(caught), guardRejection(thrown, classification));
+  } else if (thrown instanceof Error) {
+    assert.deepStrictEqual(
+      { injected: caught === thrown, message: (caught as Error).message, fields: { ...(caught as object) }, classification: readClassification(caught) },
+      { injected: true, ...injectedAs.get(thrown), classification });
+  } else {
+    assert.deepStrictEqual({ ...webdriverErrorOf(caught), classification: readClassification(caught) }, { ...thrown, classification });
+  }
   return caught;
 }
 
@@ -160,18 +203,38 @@ function settled(promise: unknown): Promise<unknown> {
   return Promise.resolve(promise).then(() => undefined, (e: unknown) => e);
 }
 
-const unknownFailure: StepFailure = { errorType: "engine_error", message: RESULT_UNKNOWN_MESSAGE };
-const lostFailure: StepFailure = { errorType: "session_lost", message: SESSION_LOST_MESSAGE };
-const staleFailure: StepFailure = { errorType: "engine_error", message: STALE_COMMAND_MESSAGE };
+// 给使用方看的消息整句；守卫导出的常量另在「消息整句」一条里与这些字面量相比（会话丢失的那句是设备侧接缝的常量）
+const STALE = "这条设备命令在它所属的 step 结束之后才发出，没有执行；请在 handler 返回之前等待全部设备命令完成，" +
+  "step 结束后不要再使用 ctx.driver 或从它取得的元素";
+const FINALIZING = "测试已进入收尾，这条设备命令没有执行";
+const RESULT_UNKNOWN = "设备在等待时间内没有回应，这一步可能已执行也可能未执行";
+const AFTER_UNKNOWN = "这一步已有设备命令没有回应、结果未知，之后有副作用的设备命令没有执行";
+const READ_ONLY_TIMEOUT = "设备在等待时间内没有回应读取信息的命令";
+const SESSION_LOST = "远程访问会话在执行中途结束，本 scope 余下的 step 未执行；可缩短 scope 或检查是否有人手动停止了会话";
+
+const unknownFailure: StepFailure = { errorType: "engine_error", message: RESULT_UNKNOWN };
+const lostFailure: StepFailure = { errorType: "session_lost", message: SESSION_LOST };
+const staleFailure: StepFailure = { errorType: "engine_error", message: STALE };
+
+test("消息整句：守卫导出的消息与结果已知失败的拼法", () => {
+  assert.deepStrictEqual({
+    RESULT_UNKNOWN_MESSAGE, STALE_COMMAND_MESSAGE, FINALIZING_COMMAND_MESSAGE, AFTER_RESULT_UNKNOWN_MESSAGE, READ_ONLY_TIMEOUT_MESSAGE,
+    failed: commandFailedMessage("no such element: x"), failedWithoutReason: commandFailedMessage(""),
+  }, {
+    RESULT_UNKNOWN_MESSAGE: RESULT_UNKNOWN, STALE_COMMAND_MESSAGE: STALE, FINALIZING_COMMAND_MESSAGE: FINALIZING,
+    AFTER_RESULT_UNKNOWN_MESSAGE: AFTER_UNKNOWN, READ_ONLY_TIMEOUT_MESSAGE: READ_ONLY_TIMEOUT,
+    failed: "设备命令执行失败：no such element: x", failedWithoutReason: "设备命令执行失败",
+  });
+});
 
 // ---- 执行令牌 ----
 
 test("没有打开的窗口时（step 之前与 step 之间），经守卫的命令一律不发出", async () => {
   const h = harness();
-  await rejectsWith(h.driver.takeScreenshot(), staleFailure);
+  await rejectsWith(h.driver.takeScreenshot(), STALE, staleFailure);
   await inStep(h.guard, async () => { await h.driver.takeScreenshot(); });
-  await rejectsWith(h.driver.takeScreenshot(), staleFailure);
-  await rejectsWith(h.driver.execute("mobile: tap", { x: 1, y: 1 }), staleFailure);
+  await rejectsWith(h.driver.takeScreenshot(), STALE, staleFailure);
+  await rejectsWith(h.driver.execute("mobile: tap", { x: 1, y: 1 }), STALE, staleFailure);
   assert.deepEqual(h.exec.sent, ["takeScreenshot"]);
 });
 
@@ -179,8 +242,8 @@ test("step 结束后保留的代理引用被拒绝，下一个 step 里由新的
   const h = harness();
   let kept: Browser | null = null;
   await inStep(h.guard, async () => { kept = h.driver; await kept.getPageSource(); });
-  await rejectsWith(kept!.getPageSource(), staleFailure);
-  await rejectsWith(kept!.keys("a"), staleFailure);
+  await rejectsWith(kept!.getPageSource(), STALE, staleFailure);
+  await rejectsWith(kept!.keys("a"), STALE, staleFailure);
   const second = await inStep(h.guard, async () => h.driver.getPageSource());
   assert.equal(second.value, "<hierarchy/>");
   assert.deepEqual(h.exec.sent, ["getPageSource", "getPageSource"]);
@@ -194,8 +257,8 @@ test("缓存的元素句柄：上一个 step 取得的元素在下一个 step �
     await cached!.click();
   });
   const later = await inStep(h.guard, async () => {
-    await rejectsWith(cached!.click(), staleFailure);
-    await rejectsWith(cached!.parent.takeScreenshot(), staleFailure);
+    await rejectsWith(cached!.click(), STALE, staleFailure);
+    await rejectsWith(cached!.parent.takeScreenshot(), STALE, staleFailure);
     const fresh = await h.driver.$("~login");
     await fresh.click();
   });
@@ -214,9 +277,9 @@ test("从代理提取出的方法：同一 step 内可用，解构或先取后�
     taken = { takeScreenshot, execute, bound: h.driver.getPageSource.bind(h.driver) };
   });
   await inStep(h.guard, async () => {
-    await rejectsWith(taken!.takeScreenshot(), staleFailure);
-    await rejectsWith(taken!.execute("mobile: tap", { x: 1, y: 2 }), staleFailure);
-    await rejectsWith(taken!.bound(), staleFailure);
+    await rejectsWith(taken!.takeScreenshot(), STALE, staleFailure);
+    await rejectsWith(taken!.execute("mobile: tap", { x: 1, y: 2 }), STALE, staleFailure);
+    await rejectsWith(taken!.bound(), STALE, staleFailure);
   });
   assert.deepEqual(h.exec.sent, ["takeScreenshot", "keys:x"]);
 });
@@ -236,7 +299,9 @@ test("晚到的异步回调：step 里排下的定时器与 await 之后才恢�
   const next = await inStep(h.guard, async () => {
     await timerDone;
     release();
-    for (const p of late) assert.deepEqual(readClassification(await p), staleFailure);
+    const rejections: unknown[] = [];
+    for (const p of late) rejections.push(rejectionOf(await p));
+    assert.deepStrictEqual(rejections, [guardRejection(STALE, staleFailure), guardRejection(STALE, staleFailure)]);
     await h.driver.takeScreenshot();  // 本 step 自己的命令不受影响
   });
   assert.equal(next.error, undefined);
@@ -267,13 +332,13 @@ test("进入终结：当前 act 立即中止，此后经代理的命令（含只
   const el = await h.driver.$("~a");
   h.guard.shutdown();
   assert.equal(act.signal.aborted, true);
-  const finalizing: StepFailure = { errorType: "engine_error", message: FINALIZING_COMMAND_MESSAGE };
-  await rejectsWith(h.driver.takeScreenshot(), finalizing);
-  await rejectsWith(el.click(), finalizing);
+  const finalizing: StepFailure = { errorType: "engine_error", message: FINALIZING };
+  await rejectsWith(h.driver.takeScreenshot(), FINALIZING, finalizing);
+  await rejectsWith(el.click(), FINALIZING, finalizing);
   const again = new AbortController();
   h.guard.openWindow(again);
   assert.equal(again.signal.aborted, true);
-  await rejectsWith(h.driver.getPageSource(), finalizing);
+  await rejectsWith(h.driver.getPageSource(), FINALIZING, finalizing);
   assert.deepEqual(h.exec.sent, ["$:~a"]);
 });
 
@@ -291,30 +356,31 @@ test("生命周期通道不经守卫：结果未知与进入终结之后，直�
 
 test("结果未知：有副作用的命令客户端超时即置标志、中止 act、查一次会话状态，本 step 内有副作用的命令全部被拒绝", async () => {
   const h = harness();
-  h.exec.failNext("execute:mobile: tap", timeoutError());
+  const fault = timeoutError();
+  h.exec.failNext('execute:mobile: tap:{"x":10,"y":20}', fault);
   const r = await inStep(h.guard, async (act) => {
     const el = await h.driver.$("~buy");
-    await rejectsWith(h.driver.execute("mobile: tap", { x: 10, y: 20 }), unknownFailure);
+    await rejectsWith(h.driver.execute("mobile: tap", { x: 10, y: 20 }), fault, unknownFailure);
     assert.equal(act.signal.aborted, true);
-    const after = { errorType: "engine_error" as const, message: RESULT_UNKNOWN_MESSAGE };
-    await rejectsWith(el.click(), after, AFTER_RESULT_UNKNOWN_MESSAGE);
-    await rejectsWith(el.setValue("4111"), after, AFTER_RESULT_UNKNOWN_MESSAGE);
-    await rejectsWith(h.driver.keys("4111"), after, AFTER_RESULT_UNKNOWN_MESSAGE);
-    await rejectsWith(h.driver.execute("mobile: tap", { x: 10, y: 20 }), after, AFTER_RESULT_UNKNOWN_MESSAGE);
-    await rejectsWith(h.driver.$("~other"), after, AFTER_RESULT_UNKNOWN_MESSAGE);
+    await rejectsWith(el.click(), AFTER_UNKNOWN, unknownFailure);
+    await rejectsWith(el.setValue("4111"), AFTER_UNKNOWN, unknownFailure);
+    await rejectsWith(h.driver.keys("4111"), AFTER_UNKNOWN, unknownFailure);
+    await rejectsWith(h.driver.execute("mobile: tap", { x: 10, y: 20 }), AFTER_UNKNOWN, unknownFailure);
+    await rejectsWith(h.driver.$("~other"), AFTER_UNKNOWN, unknownFailure);
   });
   assert.equal(r.error, undefined);
   assert.deepEqual(r.outcome, { failure: unknownFailure, resultUnknown: true });
   assert.equal(h.status.calls, 1);
-  // 有副作用的命令只发出过一次，之后零补发
-  assert.deepEqual(h.exec.sent, ["$:~buy", "execute:mobile: tap"]);
+  // 有副作用的命令只发出过一次（实参原样转发），之后零补发
+  assert.deepEqual(h.exec.sent, ["$:~buy", 'execute:mobile: tap:{"x":10,"y":20}']);
 });
 
 test("结果未知后只读白名单放行：截图、上下文列表、page source、前台应用、/status、适配器给出的只读命令", async () => {
   const h = harness();
-  h.exec.failNext("keys:x", codeError("ECONNRESET"));
+  const fault = codeError("ECONNRESET");
+  h.exec.failNext("keys:x", fault);
   const r = await inStep(h.guard, async () => {
-    await rejectsWith(h.driver.keys("x"), unknownFailure);
+    await rejectsWith(h.driver.keys("x"), fault, unknownFailure);
     assert.equal(await h.driver.takeScreenshot(), "iVBORw0KGgo");
     assert.deepEqual(await h.driver.getContexts(), ["NATIVE_APP", "WEBVIEW_1"]);
     assert.equal(await h.driver.getPageSource(), "<hierarchy/>");
@@ -323,15 +389,13 @@ test("结果未知后只读白名单放行：截图、上下文列表、page sou
     assert.deepEqual(await h.driver.execute("mobile: deviceScreenInfo"), { scale: 3 });
     assert.deepEqual(await h.driver.execute("mobile: activeAppInfo"), { scale: 3 });
     // 不在白名单里的读取命令同样按有副作用处理
-    await rejectsWith(h.driver.getContext(), unknownFailure, AFTER_RESULT_UNKNOWN_MESSAGE);
+    await rejectsWith(h.driver.getContext(), AFTER_UNKNOWN, unknownFailure);
     // 导航与应用的启动、停止都有副作用，不在只读白名单里（ADR 0052 决策 6：读取地址不含导航），经 execute 发出的非只读 mobile 命令同理
-    await rejectsWith(h.driver.url("https://example.test/next"), unknownFailure, AFTER_RESULT_UNKNOWN_MESSAGE);
-    await rejectsWith(h.driver.terminateApp("com.example"), unknownFailure, AFTER_RESULT_UNKNOWN_MESSAGE);
-    await rejectsWith(h.driver.activateApp("com.example"), unknownFailure, AFTER_RESULT_UNKNOWN_MESSAGE);
-    await rejectsWith(h.driver.execute("mobile: activateApp", { bundleId: "com.example" }), unknownFailure,
-      AFTER_RESULT_UNKNOWN_MESSAGE);
-    await rejectsWith(h.driver.execute("mobile: terminateApp", { bundleId: "com.example" }), unknownFailure,
-      AFTER_RESULT_UNKNOWN_MESSAGE);
+    await rejectsWith(h.driver.url("https://example.test/next"), AFTER_UNKNOWN, unknownFailure);
+    await rejectsWith(h.driver.terminateApp("com.example"), AFTER_UNKNOWN, unknownFailure);
+    await rejectsWith(h.driver.activateApp("com.example"), AFTER_UNKNOWN, unknownFailure);
+    await rejectsWith(h.driver.execute("mobile: activateApp", { bundleId: "com.example" }), AFTER_UNKNOWN, unknownFailure);
+    await rejectsWith(h.driver.execute("mobile: terminateApp", { bundleId: "com.example" }), AFTER_UNKNOWN, unknownFailure);
   });
   assert.deepEqual(r.outcome, { failure: unknownFailure, resultUnknown: true });
   assert.deepEqual(h.exec.sent, [
@@ -345,7 +409,7 @@ test("读地址只在经守卫切入的网页上下文里属于只读白名单�
   h.exec.failNext("keys:x", timeoutError());
   await inStep(h.guard, async () => {
     await h.driver.keys("x").catch(() => undefined);
-    await rejectsWith(h.driver.getUrl(), unknownFailure, AFTER_RESULT_UNKNOWN_MESSAGE);
+    await rejectsWith(h.driver.getUrl(), AFTER_UNKNOWN, unknownFailure);
   });
   h.exec.failNext("getUrl", codeError("UND_ERR_SOCKET"));
   h.exec.failNext("keys:y", timeoutError());
@@ -354,38 +418,40 @@ test("读地址只在经守卫切入的网页上下文里属于只读白名单�
     await h.driver.keys("y").catch(() => undefined);
     assert.equal(await h.driver.getUrl(), "https://example.test/");  // 白名单：放行，且连接层错误重试一次
     // 网页上下文里放行的只是读地址，导航不在白名单里
-    await rejectsWith(h.driver.url("https://example.test/next"), unknownFailure, AFTER_RESULT_UNKNOWN_MESSAGE);
+    await rejectsWith(h.driver.url("https://example.test/next"), AFTER_UNKNOWN, unknownFailure);
   });
   assert.deepEqual(web.outcome, { failure: unknownFailure, resultUnknown: true });
   // 下一个 step 开始时会话已由 step 前核对切回原生上下文：读地址回到按有副作用处理
   h.exec.failNext("keys:z", timeoutError());
   await inStep(h.guard, async () => {
     await h.driver.keys("z").catch(() => undefined);
-    await rejectsWith(h.driver.getUrl(), unknownFailure, AFTER_RESULT_UNKNOWN_MESSAGE);
+    await rejectsWith(h.driver.getUrl(), AFTER_UNKNOWN, unknownFailure);
   });
   assert.deepEqual(h.exec.sent, ["keys:x", "switchContext:WEBVIEW_1", "keys:y", "getUrl", "getUrl", "keys:z"]);
 });
 
 test("结果未知时会话已不在运行：归 session_lost，窗口判定不再要求存活探测", async () => {
   const h = harness({ status: "STOPPING" });
-  h.exec.failNext("keys:x", codeError("UND_ERR_CLOSED"));
+  const fault = codeError("UND_ERR_CLOSED");
+  h.exec.failNext("keys:x", fault);
   const r = await inStep(h.guard, async (act) => {
-    await rejectsWith(h.driver.keys("x"), lostFailure);
+    await rejectsWith(h.driver.keys("x"), fault, lostFailure);
     assert.equal(act.signal.aborted, true);
     // 会话丢失之后连只读命令也不再发往设备
-    await rejectsWith(h.driver.takeScreenshot(), lostFailure);
+    await rejectsWith(h.driver.takeScreenshot(), SESSION_LOST, lostFailure);
   });
   assert.deepEqual(r.outcome, { failure: lostFailure, resultUnknown: false });
   // 会话丢失锁存：之后再打开的窗口里一律按会话丢失拒绝，窗口判定照样交回
-  const next = await inStep(h.guard, async () => { await rejectsWith(h.driver.takeScreenshot(), lostFailure); });
+  const next = await inStep(h.guard, async () => { await rejectsWith(h.driver.takeScreenshot(), SESSION_LOST, lostFailure); });
   assert.deepEqual(next.outcome, { failure: lostFailure, resultUnknown: false });
   assert.deepEqual(h.exec.sent, ["keys:x"]);
 });
 
 test("查会话状态本身失败时不据此判会话丢失，按结果未知归 engine_error", async () => {
   const h = harness({ status: null });
-  h.exec.failNext("keys:x", codeError("EPIPE"));
-  const r = await inStep(h.guard, async () => { await rejectsWith(h.driver.keys("x"), unknownFailure); });
+  const fault = codeError("EPIPE");
+  h.exec.failNext("keys:x", fault);
+  const r = await inStep(h.guard, async () => { await rejectsWith(h.driver.keys("x"), fault, unknownFailure); });
   assert.deepEqual(r.outcome, { failure: unknownFailure, resultUnknown: true });
 });
 
@@ -394,10 +460,10 @@ test("查会话状态本身失败时，结果已知的命令失败归 engine_err
   const serverError = Object.assign(new Error("An element could not be located on the page"), { name: "no such element" });
   h.exec.failNext("keys:x", serverError);
   const r = await inStep(h.guard, async () => {
-    const e = await rejectsWith(h.driver.keys("x"), {
-      errorType: "engine_error", message: commandFailedMessage("no such element: An element could not be located on the page"),
+    // 标记里没有会话仍在运行的事实
+    await rejectsWith(h.driver.keys("x"), serverError, {
+      errorType: "engine_error", message: "设备命令执行失败：no such element: An element could not be located on the page",
     });
-    assert.ok(!("sessionRunningConfirmed" in readClassification(e)!));
   });
   assert.equal(r.outcome, null);
   assert.equal(h.status.calls, 1);
@@ -414,11 +480,12 @@ test("有副作用的命令遇到任何传输层故障都不补发，一律记�
   ];
   for (const [label, fault] of faults) {
     const h = harness();
-    h.exec.failNext("execute:mobile: tap", fault());
+    const injected = fault() as Error;
+    h.exec.failNext('execute:mobile: tap:{"x":1,"y":1}', injected);
     const r = await inStep(h.guard, async () => {
-      await rejectsWith(h.driver.execute("mobile: tap", { x: 1, y: 1 }), unknownFailure);
+      await rejectsWith(h.driver.execute("mobile: tap", { x: 1, y: 1 }), injected, unknownFailure);
     });
-    assert.deepEqual(h.exec.sent, ["execute:mobile: tap"], label);
+    assert.deepEqual(h.exec.sent, ['execute:mobile: tap:{"x":1,"y":1}'], label);
     assert.deepEqual(r.outcome, { failure: unknownFailure, resultUnknown: true }, label);
   }
 });
@@ -442,18 +509,20 @@ test("只读白名单只对连接层错误码与 HTTP 502 / 503 / 504 重试一�
 });
 
 test("只读白名单对一切超时与 500 不重试；失败后先查会话状态，仍在运行归 engine_error、不置结果未知", async () => {
-  const cases: Array<[string, () => unknown, string]> = [
-    ["ETIMEDOUT", timeoutError, READ_ONLY_TIMEOUT_MESSAGE],
-    ["UND_ERR_HEADERS_TIMEOUT", () => codeError("UND_ERR_HEADERS_TIMEOUT"), READ_ONLY_TIMEOUT_MESSAGE],
+  const cases: Array<[string, () => Error, string]> = [
+    ["ETIMEDOUT", timeoutError, READ_ONLY_TIMEOUT],
+    ["UND_ERR_HEADERS_TIMEOUT", () => codeError("UND_ERR_HEADERS_TIMEOUT"), READ_ONLY_TIMEOUT],
     ["TimeoutError", () => Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }),
-      READ_ONLY_TIMEOUT_MESSAGE],
-    ["500", () => httpError(500), commandFailedMessage("unknown error: server answered 500")],
+      READ_ONLY_TIMEOUT],
+    ["500", () => httpError(500), "设备命令执行失败：unknown error: server answered 500"],
   ];
   for (const [label, fault, message] of cases) {
     const h = harness();
-    h.exec.failNext("takeScreenshot", fault());
+    const injected = fault();
+    h.exec.failNext("takeScreenshot", injected);
     const r = await inStep(h.guard, async () => {
-      await rejectsWith(h.driver.takeScreenshot(), { errorType: "engine_error", message });
+      // 查到会话仍为 RUNNING，标记带这项事实
+      await rejectsWith(h.driver.takeScreenshot(), injected, { errorType: "engine_error", message, sessionRunningConfirmed: true });
       await h.driver.keys("still-allowed");  // 只读命令失败不置结果未知标志
     });
     assert.equal(r.error, undefined, label);
@@ -465,8 +534,10 @@ test("只读白名单对一切超时与 500 不重试；失败后先查会话状
 
 test("只读白名单重试后仍失败：先查会话状态，不在运行即 session_lost", async () => {
   const h = harness({ status: "COMPLETED" });
-  h.exec.failNext("getContexts", codeError("ECONNRESET"), httpError(503));
-  const r = await inStep(h.guard, async () => { await rejectsWith(h.driver.getContexts(), lostFailure); });
+  const second = httpError(503);
+  h.exec.failNext("getContexts", codeError("ECONNRESET"), second);
+  // 抛出的是重试那一次的失败
+  const r = await inStep(h.guard, async () => { await rejectsWith(h.driver.getContexts(), second, lostFailure); });
   assert.deepEqual(h.exec.sent, ["getContexts", "getContexts"]);
   assert.equal(h.status.calls, 1);
   assert.deepEqual(r.outcome, { failure: lostFailure, resultUnknown: false });
@@ -480,19 +551,21 @@ test("第一次失败期间 step 已结束：只读命令不再重试", async ()
   exec.getPageSource = () => { h.exec.sent.push("getPageSource"); return pending; };
   let call: Promise<unknown> | null = null;
   await inStep(h.guard, async () => { call = Promise.resolve(h.driver.getPageSource()); });
-  reject(codeError("ECONNRESET"));
-  const e = await rejectsWith(call!, { errorType: "engine_error" });
-  assert.deepEqual(h.exec.sent, ["getPageSource"]);
+  const fault = codeError("ECONNRESET");
+  remember(fault);
+  reject(fault);
   // 晚到的失败不查会话状态，标记不带会话仍在运行的事实
+  await rejectsWith(call!, fault, { errorType: "engine_error", message: "设备命令执行失败：Error: Request failed with error code ECONNRESET" });
+  assert.deepEqual(h.exec.sent, ["getPageSource"]);
   assert.equal(h.status.calls, 0);
-  assert.ok(!("sessionRunningConfirmed" in readClassification(e)!));
 });
 
 test("适配器没有给出只读命令集合时，mobile 命令一律按有副作用处理", async () => {
   const h = harness({ readOnly: undefined });
-  h.exec.failNext("execute:mobile: deviceScreenInfo", codeError("ECONNRESET"));
+  const fault = codeError("ECONNRESET");
+  h.exec.failNext("execute:mobile: deviceScreenInfo", fault);
   const r = await inStep(h.guard, async () => {
-    await rejectsWith(h.driver.execute("mobile: deviceScreenInfo"), unknownFailure);
+    await rejectsWith(h.driver.execute("mobile: deviceScreenInfo"), fault, unknownFailure);
   });
   assert.deepEqual(h.exec.sent, ["execute:mobile: deviceScreenInfo"]);
   assert.deepEqual(r.outcome, { failure: unknownFailure, resultUnknown: true });
@@ -505,11 +578,11 @@ test("服务端已报错的命令（结果已知）：先查会话状态，仍�
   const serverError = Object.assign(new Error("An element could not be located on the page"), { name: "no such element" });
   h.exec.failNext("keys:x", serverError);
   const r = await inStep(h.guard, async () => {
-    const e = await rejectsWith(h.driver.keys("x"), {
-      errorType: "engine_error", message: commandFailedMessage("no such element: An element could not be located on the page"),
+    // 标记挂在原异常上，适配器仍可按原消息再归类；查到会话仍为 RUNNING，标记带这项事实
+    await rejectsWith(h.driver.keys("x"), serverError, {
+      errorType: "engine_error", message: "设备命令执行失败：no such element: An element could not be located on the page",
+      sessionRunningConfirmed: true,
     });
-    assert.strictEqual(e, serverError);  // 标记挂在原异常上，适配器仍可按原消息再归类
-    assert.equal(readClassification(e)?.sessionRunningConfirmed, true);  // 查到会话仍为 RUNNING，标记带这项事实
     await h.driver.keys("y");
   });
   assert.equal(r.outcome, null);
@@ -519,8 +592,9 @@ test("服务端已报错的命令（结果已知）：先查会话状态，仍�
 
 test("服务端已报错且会话已不在运行：归 session_lost", async () => {
   const h = harness({ status: "STOPPING" });
-  h.exec.failNext("keys:x", Object.assign(new Error("A session is either terminated or not started"), { name: "invalid session id" }));
-  const r = await inStep(h.guard, async () => { await rejectsWith(h.driver.keys("x"), lostFailure); });
+  const fault = Object.assign(new Error("A session is either terminated or not started"), { name: "invalid session id" });
+  h.exec.failNext("keys:x", fault);
+  const r = await inStep(h.guard, async () => { await rejectsWith(h.driver.keys("x"), fault, lostFailure); });
   assert.deepEqual(r.outcome, { failure: lostFailure, resultUnknown: false });
 });
 
@@ -530,7 +604,7 @@ test("已带归类标记的异常原样透传，不再查会话状态", async ()
   attachClassification(marked, { errorType: "capability_unavailable", message: "这台设备不支持打开地址" });
   h.exec.failNext("keys:x", marked);
   await inStep(h.guard, async () => {
-    await rejectsWith(h.driver.keys("x"), { errorType: "capability_unavailable", message: "这台设备不支持打开地址" });
+    await rejectsWith(h.driver.keys("x"), marked, { errorType: "capability_unavailable", message: "这台设备不支持打开地址" });
   });
   assert.equal(h.status.calls, 0);
 });
@@ -566,11 +640,10 @@ test("HTTP 状态码的读取约定：错误自身的 statusCode、经 transform
 });
 
 test("传输故障的错误码只有一份：连接层含 ADR 0052 决策 6 列出的五个与解析、路由失败，不含任何超时码；网关类状态码为 502 / 503 / 504", () => {
-  for (const code of ["ECONNRESET", "ECONNREFUSED", "EPIPE", "UND_ERR_SOCKET", "UND_ERR_CLOSED"]) {
-    assert.ok(CONNECTION_ERROR_CODES.has(code), code);
-  }
-  for (const code of ["EHOSTUNREACH", "ENETUNREACH", "ENOTFOUND", "EAI_AGAIN"]) assert.ok(CONNECTION_ERROR_CODES.has(code), code);
-  for (const code of TIMEOUT_ERROR_CODES) assert.ok(!CONNECTION_ERROR_CODES.has(code), `${code} 是超时，不是连接层错误`);
+  // 连接层：ADR 列出的五个之外是域名解析与路由失败四个，没有一个超时码
+  assert.deepStrictEqual([...CONNECTION_ERROR_CODES], [
+    "ECONNRESET", "ECONNREFUSED", "EPIPE", "EHOSTUNREACH", "ENETUNREACH", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_SOCKET", "UND_ERR_CLOSED",
+  ]);
   assert.deepEqual([...TIMEOUT_ERROR_CODES], ["ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"]);
   assert.deepEqual([...GATEWAY_STATUS_CODES], [502, 503, 504]);
 });
@@ -603,8 +676,9 @@ test("只读原语的一次重试由守卫与生命周期通道共用：连接�
   await assert.rejects(retryReadOnce(twice.send), (e) => e === again);
   assert.equal(twice.calls(), 2);
   // 调用方不许再发（截止信号已中止、窗口已关闭）：不重试
-  const held = sendSeq(codeError("ECONNRESET"), "ok");
-  await assert.rejects(retryReadOnce(held.send, () => false));
+  const first = codeError("ECONNRESET");
+  const held = sendSeq(first, "ok");
+  await assert.rejects(retryReadOnce(held.send, () => false), (e) => e === first);
   assert.equal(held.calls(), 1);
 });
 
@@ -612,6 +686,7 @@ test("只读原语的一次重试由守卫与生命周期通道共用：连接�
 
 interface FakeServer {
   url: URL;
+  /** 收到的请求整份：方法、完整路径与请求体原文（没有请求体时只有前两项）。 */
   hits: string[];
   /** 路由键（"GET /source" 一类）到下一次请求的处置。 */
   plan: Map<string, Array<"reset" | "hang" | number>>;
@@ -628,10 +703,10 @@ async function fakeWebDriver(): Promise<FakeServer> {
     // 请求体按字节收齐、严格解码，再按与 jsonLines 相同的规则读成一个 JSON 值；没有请求体的请求（GET、DELETE）按空对象路由
     const body = await streamText(req, `${req.method} ${req.url} 的请求体`);
     {
+      hits.push(body === "" ? `${req.method} ${req.url}` : `${req.method} ${req.url} ${body}`);
       const path = (req.url ?? "").replace(`/session/${SESSION}`, "");
       const parsed = body === "" ? {} : jsonValue(body) as { script?: string; value?: string };
       const key = `${req.method} ${path}${parsed.script ? ` ${parsed.script}` : ""}`;
-      hits.push(key);
       const step = plan.get(key)?.shift();
       if (step === "reset") { req.socket.destroy(); return; }
       if (step === "hang") return;
@@ -673,6 +748,32 @@ async function fakeWebDriver(): Promise<FakeServer> {
   };
 }
 
+/** 假服务端收到的会话内请求的整份写法：route 是会话路径之后的部分，body 是请求体（没有请求体时不写）。 */
+const sent = (method: string, route: string, body?: unknown): string =>
+  `${method} /session/${SESSION}${route}${body === undefined ? "" : ` ${JSON.stringify(body)}`}`;
+/** 按无障碍标识查元素（选择器「~名字」）。 */
+const findAll = (value: string) => sent("POST", "/elements", { using: "accessibility id", value });
+/** 经 execute 发出的 mobile 命令。 */
+const mobile = (script: string, ...args: unknown[]) => sent("POST", "/execute/sync", { script, args });
+const CLICK_EL1 = sent("POST", "/element/el-1/click", {});
+
+const SOCKET_FAILED = "Request failed with error code UND_ERR_SOCKET";
+const TIMED_OUT = 'Request timed out! Consider increasing the "connectionRetryTimeout" option.';
+/** 真实 WebdriverIO 在请求本身失败（连接被重置、客户端超时）时抛出的错误的要素；地址按用例起的假服务端拼出。 */
+const requestError = (server: FakeServer, route: string, method: string, reason: string, code: string): WebdriverErrorShape => ({
+  type: "WebDriverRequestError",
+  message: `WebDriverError: ${reason} when running "${route}" with method "${method}"`,
+  url: `${server.url.href}session/${SESSION}/${route}`,
+  fields: { statusCode: undefined, body: undefined, code },
+});
+/** 真实 WebdriverIO 在服务端回非 2xx 时抛出的错误的要素（假服务端按计划回的错误消息是「planned 状态码」）。 */
+const responseError = (server: FakeServer, route: string, method: string, status: number): WebdriverErrorShape => ({
+  type: "_WebDriverResponseError",
+  message: `WebDriverError: planned ${status} when running "${route}" with method "${method}"`,
+  url: `${server.url.href}session/${SESSION}/${route}`,
+  fields: { name: "unknown error" },
+});
+
 /** 执行实例经 Appium 块的生产建连建出：客户端选项（含 transformResponse 状态码钩子与 0 次传输层重试）与生产相同，只把单请求超时
  *  缩到 0.4 秒，让客户端超时的用例几百毫秒内结束。 */
 async function realHarness(): Promise<{ server: FakeServer; exec: Browser; guard: CommandGuard; status: { calls: number } }> {
@@ -704,11 +805,11 @@ test("真实 WebdriverIO：链式查询、元素句柄与元素的 parent 都在
     });
     assert.equal(first.error, undefined, String(first.error));
     await inStep(guard, async () => {
-      await rejectsWith(el!.click(), staleFailure);
-      await rejectsWith(el!.parent.takeScreenshot(), staleFailure);
+      await rejectsWith(el!.click(), STALE, staleFailure);
+      await rejectsWith(el!.parent.takeScreenshot(), STALE, staleFailure);
     });
     // 建会话之后发出的请求依次整份比对：两次点击都在第一个 step 里，第二个 step 里被拒的点击与截图一个请求也没有发出
-    assert.deepStrictEqual(server.hits, ["POST /elements", "POST /element/el-1/click", "POST /elements", "POST /element/el-1/click"]);
+    assert.deepStrictEqual(server.hits, [findAll("login"), CLICK_EL1, findAll("login"), CLICK_EL1]);
   } finally {
     await server.close();
   }
@@ -723,26 +824,36 @@ test("真实 WebdriverIO：元素列表回调收到的元素在膜内，回调�
       const texts = await guard.driver.$$("~item").map((item) => { leaked = item; return item.getText(); });
       assert.deepEqual(texts, ["text of el-1", "text of el-2"]);
       const items = await guard.driver.$$("~item");
-      assert.equal(items.length, 2);
+      // 元素是 WebdriverIO 的对象，按元素编号比
+      assert.deepStrictEqual(Array.from(items, (item) => item.elementId), ["el-1", "el-2"]);
       const builder = guard.driver.action("pointer").move({ x: 5, y: 5 }).down().up();
-      await rejectsWith(builder.perform(), unknownFailure);
+      await rejectsWith(builder.perform(), requestError(server, "actions", "POST", SOCKET_FAILED, "UND_ERR_SOCKET"), unknownFailure);
       // 结果未知之后：列表回调里的有副作用命令、新的动作序列都不发出
-      await rejectsWith(items.map((item) => item.click()), unknownFailure, AFTER_RESULT_UNKNOWN_MESSAGE);
+      await rejectsWith(items.map((item) => item.click()), AFTER_UNKNOWN, unknownFailure);
       // 遍历本身不发命令、照常进行，遍历出的元素仍在膜内
       let seen = 0;
       for (const item of items) {
         seen++;
-        await rejectsWith(item.click(), unknownFailure, AFTER_RESULT_UNKNOWN_MESSAGE);
+        await rejectsWith(item.click(), AFTER_UNKNOWN, unknownFailure);
       }
       assert.equal(seen, 2);
-      await rejectsWith(guard.driver.action("pointer").move({ x: 1, y: 1 }).perform(), unknownFailure);
+      await rejectsWith(guard.driver.action("pointer").move({ x: 1, y: 1 }).perform(), AFTER_UNKNOWN, unknownFailure);
     });
     assert.deepEqual(r.outcome, { failure: unknownFailure, resultUnknown: true });
     // WebdriverIO 交给回调的元素也在膜内：带出 step 之后调用被拒绝
-    await inStep(guard, async () => { await rejectsWith(leaked!.click(), staleFailure); });
+    await inStep(guard, async () => { await rejectsWith(leaked!.click(), STALE, staleFailure); });
     // 建会话之后发出的请求依次整份比对：动作序列只发出了结果未知的那一次，被拒的点击与第二个动作序列都没有发出
     assert.deepStrictEqual(server.hits, [
-      "POST /elements", "GET /element/el-1/text", "GET /element/el-2/text", "POST /elements", "POST /actions",
+      findAll("item"), sent("GET", "/element/el-1/text"), sent("GET", "/element/el-2/text"), findAll("item"),
+      sent("POST", "/actions", {
+        actions: [{
+          id: "pointer1", type: "pointer", parameters: { pointerType: "mouse" },
+          actions: [
+            { type: "pointerMove", button: 0, x: 5, y: 5, duration: 100, origin: "viewport" },
+            { type: "pointerDown", button: 0 }, { type: "pointerUp", button: 0 },
+          ],
+        }],
+      }),
     ]);
   } finally {
     await server.close();
@@ -763,18 +874,18 @@ test("真实 WebdriverIO：上一个 step 取得的元素列表在下一个 step
       let seen = 0;
       for (const item of items!) {
         seen++;
-        await rejectsWith(item.click(), staleFailure);
+        await rejectsWith(item.click(), STALE, staleFailure);
       }
       assert.equal(seen, 2);
       let seenAsync = 0;
       for await (const item of pending!) {
         seenAsync++;
-        await rejectsWith(item.click(), staleFailure);
+        await rejectsWith(item.click(), STALE, staleFailure);
       }
       assert.equal(seenAsync, 2);
     });
     // 建会话之后发出的请求依次整份比对：元素列表只在第一个 step 里取了一次，第二个 step 里遍历不发请求、被拒的点击没有发出
-    assert.deepStrictEqual(server.hits, ["POST /elements"]);
+    assert.deepStrictEqual(server.hits, [findAll("item")]);
   } finally {
     await server.close();
   }
@@ -786,17 +897,23 @@ test("真实 WebdriverIO：经守卫切入网页上下文之后，结果未知�
     server.plan.set("POST /execute/sync mobile: tap", ["reset", "reset"]);
     const r = await inStep(guard, async () => {
       await guard.driver.switchContext("WEBVIEW_7");
-      await rejectsWith(guard.driver.execute("mobile: tap", { x: 1, y: 2 }), unknownFailure);
+      await rejectsWith(guard.driver.execute("mobile: tap", { x: 1, y: 2 }),
+        requestError(server, "execute/sync", "POST", SOCKET_FAILED, "UND_ERR_SOCKET"), unknownFailure);
       assert.equal(await guard.driver.getUrl(), null);
     });
     assert.deepEqual(r.outcome, { failure: unknownFailure, resultUnknown: true });
     await inStep(guard, async () => {
       await guard.driver.switchContext("WEBVIEW_7");
       await guard.driver.switchContext("NATIVE_APP");
-      await rejectsWith(guard.driver.execute("mobile: tap", { x: 1, y: 2 }), unknownFailure);
-      await rejectsWith(guard.driver.getUrl(), unknownFailure, AFTER_RESULT_UNKNOWN_MESSAGE);
+      await rejectsWith(guard.driver.execute("mobile: tap", { x: 1, y: 2 }),
+        requestError(server, "execute/sync", "POST", SOCKET_FAILED, "UND_ERR_SOCKET"), unknownFailure);
+      await rejectsWith(guard.driver.getUrl(), AFTER_UNKNOWN, unknownFailure);
     });
-    assert.equal(server.hits.filter((k) => k === "GET /url").length, 1);
+    // 建会话之后发出的请求依次整份比对：读地址只在第一个 step 的网页上下文里发出了一次
+    assert.deepStrictEqual(server.hits, [
+      sent("POST", "/context", { name: "WEBVIEW_7" }), mobile("mobile: tap", { x: 1, y: 2 }), sent("GET", "/url"),
+      sent("POST", "/context", { name: "WEBVIEW_7" }), sent("POST", "/context", { name: "NATIVE_APP" }), mobile("mobile: tap", { x: 1, y: 2 }),
+    ]);
   } finally {
     await server.close();
   }
@@ -809,11 +926,14 @@ test("真实 WebdriverIO：503 经 transformResponse 记下状态码、只读命
     server.plan.set("GET /screenshot", [500]);
     const r = await inStep(guard, async () => {
       assert.equal(await guard.driver.getPageSource(), "<hierarchy/>");
-      await rejectsWith(guard.driver.takeScreenshot(), { errorType: "engine_error" });
+      await rejectsWith(guard.driver.takeScreenshot(), responseError(server, "screenshot", "GET", 500), {
+        errorType: "engine_error",
+        message: '设备命令执行失败：unknown error: WebDriverError: planned 500 when running "screenshot" with method "GET"',
+        sessionRunningConfirmed: true,
+      });
     });
     assert.equal(r.outcome, null);
-    assert.equal(server.hits.filter((k) => k === "GET /source").length, 2);
-    assert.equal(server.hits.filter((k) => k === "GET /screenshot").length, 1);
+    assert.deepStrictEqual(server.hits, [sent("GET", "/source"), sent("GET", "/source"), sent("GET", "/screenshot")]);
     assert.equal(status.calls, 1);
   } finally {
     await server.close();
@@ -826,10 +946,10 @@ test("真实 WebdriverIO：元素命令的 503 同样经生产的状态码钩子
     server.plan.set("POST /element/el-1/click", [503]);
     const r = await inStep(guard, async () => {
       const el = await guard.driver.$("~login");
-      await rejectsWith(el.click(), unknownFailure);
+      await rejectsWith(el.click(), responseError(server, "element/el-1/click", "POST", 503), unknownFailure);
     });
     assert.deepEqual(r.outcome, { failure: unknownFailure, resultUnknown: true });
-    assert.equal(server.hits.filter((k) => k === "POST /element/el-1/click").length, 1);
+    assert.deepStrictEqual(server.hits, [findAll("login"), CLICK_EL1]);
   } finally {
     await server.close();
   }
@@ -842,11 +962,11 @@ test("真实 WebdriverIO：连接被重置时只读命令重试一次，有副�
     server.plan.set("POST /execute/sync mobile: tap", ["reset"]);
     const r = await inStep(guard, async () => {
       assert.deepEqual(await guard.driver.getContexts(), ["NATIVE_APP", "WEBVIEW_7"]);
-      await rejectsWith(guard.driver.execute("mobile: tap", { x: 1, y: 2 }), unknownFailure);
+      await rejectsWith(guard.driver.execute("mobile: tap", { x: 1, y: 2 }),
+        requestError(server, "execute/sync", "POST", SOCKET_FAILED, "UND_ERR_SOCKET"), unknownFailure);
     });
     assert.deepEqual(r.outcome, { failure: unknownFailure, resultUnknown: true });
-    assert.equal(server.hits.filter((k) => k === "GET /contexts").length, 2);
-    assert.equal(server.hits.filter((k) => k === "POST /execute/sync mobile: tap").length, 1);
+    assert.deepStrictEqual(server.hits, [sent("GET", "/contexts"), sent("GET", "/contexts"), mobile("mobile: tap", { x: 1, y: 2 })]);
   } finally {
     await server.close();
   }
@@ -858,14 +978,14 @@ test("真实 WebdriverIO：客户端超时时只读命令不重试，有副作�
     server.plan.set("POST /execute/sync mobile: deviceScreenInfo", ["hang"]);
     server.plan.set("POST /execute/sync mobile: tap", ["hang"]);
     const r = await inStep(guard, async () => {
-      await rejectsWith(guard.driver.execute("mobile: deviceScreenInfo"), {
-        errorType: "engine_error", message: READ_ONLY_TIMEOUT_MESSAGE,
-      });
-      await rejectsWith(guard.driver.execute("mobile: tap", { x: 1, y: 2 }), unknownFailure);
+      await rejectsWith(guard.driver.execute("mobile: deviceScreenInfo"),
+        requestError(server, "execute/sync", "POST", TIMED_OUT, "ETIMEDOUT"),
+        { errorType: "engine_error", message: READ_ONLY_TIMEOUT, sessionRunningConfirmed: true });
+      await rejectsWith(guard.driver.execute("mobile: tap", { x: 1, y: 2 }),
+        requestError(server, "execute/sync", "POST", TIMED_OUT, "ETIMEDOUT"), unknownFailure);
     });
     assert.deepEqual(r.outcome, { failure: unknownFailure, resultUnknown: true });
-    assert.equal(server.hits.filter((k) => k === "POST /execute/sync mobile: deviceScreenInfo").length, 1);
-    assert.equal(server.hits.filter((k) => k === "POST /execute/sync mobile: tap").length, 1);
+    assert.deepStrictEqual(server.hits, [mobile("mobile: deviceScreenInfo"), mobile("mobile: tap", { x: 1, y: 2 })]);
   } finally {
     await server.close();
   }

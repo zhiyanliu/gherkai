@@ -23,9 +23,11 @@ function productCapS(): number {
 test("设备目标：能力自述里每个带会话上限的目标，上限不低于产品上限", async () => {
   const cap = productCapS();
   const { WORKER_TARGETS } = await import("./run-scope.mjs");
-  const limited = WORKER_TARGETS.filter((t) => t.max_session_s !== undefined);
-  assert.ok(limited.length > 0, "能力自述里没有带会话上限的目标（设备目标应当带）");
-  for (const t of limited) assert.ok(t.max_session_s! >= cap, `${t.device} 的会话上限 ${t.max_session_s} 秒低于产品上限 ${cap} 秒`);
+  // 逐个目标写出判断：桌面目标不带会话上限（记 null），两种设备目标都带、都不低于产品上限（记 true）
+  assert.deepStrictEqual(
+    WORKER_TARGETS.map((t) => ({ device: t.device, coversCap: t.max_session_s === undefined ? null : t.max_session_s >= cap })),
+    [{ device: "desktop", coversCap: null }, { device: "android", coversCap: true }, { device: "ios", coversCap: true }],
+    `产品上限 ${cap} 秒，能力自述的目标 ${JSON.stringify(WORKER_TARGETS)}`);
 });
 
 test("桌面目标：浏览器会话存活时间的封顶值减去余量不低于产品上限，预算取到上限时存活时间不被截短", () => {

@@ -14,6 +14,11 @@ import * as W from "../lib/tunnel-warmup.mjs";
 
 const FIXTURE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../fixtures/tunnel-warmup.json");
 const WARMUP_URL = "https://t.ngrok-free.app/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=" + "a".repeat(32);
+// 期望里的产品语言消息写成字面量：令牌被拒、会话 cookie 未通过校验两句，与重试耗尽那一句按原因拼出
+const AUTH_REJECTED = "隧道会话预热被拒绝：访问令牌或会话 cookie 不被边缘节点接受——后端与命令行工具的隧道配置不一致，或隧道已重建；请核对隧道配置后重新提交这次运行";
+const COOKIE_DENIED = "隧道会话预热被拒绝：边缘节点没有收到有效的隧道会话 cookie——浏览器可能没有保存或没有带上它，或隧道在预热期间重建；请确认隧道仍在、浏览器允许安全 cookie，必要时换浏览器或设备后重新提交";
+const notReady = (reason: string) =>
+  `隧道会话预热未能确认就绪（已尝试 3 次）：${reason}——隧道可能已拆除，或浏览器到隧道入口的网络不通；请确认隧道仍在后重新提交`;
 
 test("worker 持有的预热常量与跨语言 fixture 一致（标题、正文标记、env 名、能力键与四句消息）", () => {
   const fx = JSON.parse(fs.readFileSync(FIXTURE, "utf8"));
@@ -32,19 +37,21 @@ test("预热失败消息里的原因：Error 只取 message、不带类型前缀
   // 一行化规则本身由 error-text.test.mts 对跨语言夹具锁住（ADR 0042 决策一「一行化规则」）；这里锁的是预热这一处的取值与封顶
   assert.equal(W.WARMUP_REASON_MAX, 200);  // 与 Nova worker 预热原因的封顶同值
   const cases: Array<[unknown, string]> = [
-    [new Error(`${"x".repeat(250)}\nCall log:\n  - navigating to "${WARMUP_URL}"`), "x".repeat(W.WARMUP_REASON_MAX)],
+    [new Error(`${"x".repeat(250)}\nCall log:\n  - navigating to "${WARMUP_URL}"`), "x".repeat(200)],
     [Object.assign(new Error("net::ERR_CONNECTION_RESET\n  at goto"), { name: "TimeoutError" }), "net::ERR_CONNECTION_RESET"],
     ["boom\n第二行细节", "boom"],
     [null, "null"],
     [undefined, "undefined"],
   ];
   for (const [thrown, reason] of cases) {
-    const lines: string[] = [];
     const page: W.WarmupPage = { async goto() { throw thrown; }, async title() { return ""; } };
-    const f = await W.warmupSession(page, WARMUP_URL, { ...deps(), log: (l) => lines.push(l) });
-    assert.deepEqual(f, { errorType: "engine_error", message: W.warmupErrorMessage(W.WARMUP_ATTEMPTS, `预热导航失败：${reason}`) }, String(thrown));
-    assert.equal(lines.length, W.WARMUP_ATTEMPTS);
-    assert.ok(lines.every((l) => l.endsWith(`预热导航失败：${reason}`)), lines.join("\n"));
+    const d = deps();
+    const f = await W.warmupSession(page, WARMUP_URL, d);
+    // 返回值与三次尝试各一行的日志整份比对：消息与日志里的原因是同一个取值
+    assert.deepStrictEqual({ f, lines: d.lines }, {
+      f: { errorType: "engine_error", message: notReady(`预热导航失败：${reason}`) },
+      lines: [1, 2, 3].map((n) => `worker: tunnel warmup navigation failed (attempt ${n}): 预热导航失败：${reason}`),
+    }, String(thrown));
   }
 });
 
@@ -65,62 +72,92 @@ function fakePage(statuses: Array<number | null | Error>, titles: string[]) {
   return { page, gotos };
 }
 
+/** warmupSession 的替身依赖：日志回调收到的每一行按先后记进 lines，供整份比对；假时钟每读一次前进 5 秒，等标记的 10 秒预算两次就到。 */
 function deps() {
   let t = 0;
-  return { log: () => {}, sleep: async () => {}, now: () => (t += 5000) };  // 假时钟每读一次前进 5 秒：等标记的 10 秒预算两次就到
+  const lines: string[] = [];
+  return { lines, log: (l: string) => { lines.push(l); }, sleep: async () => {}, now: () => (t += 5000) };
 }
 
 test("READY 标记即就绪：预热恰一次导航，随即离开预热页（令牌不留在当前地址）", async () => {
   const { page, gotos } = fakePage([200], ["gherkai-tunnel-warmup", W.WARMUP_TITLES.ready]);
-  assert.equal(await W.warmupSession(page, WARMUP_URL, deps()), null);
-  assert.deepEqual(gotos, [WARMUP_URL, "about:blank"]);
+  const d = deps();
+  const f = await W.warmupSession(page, WARMUP_URL, d);
+  assert.deepStrictEqual({ f, gotos, lines: d.lines }, { f: null, gotos: [WARMUP_URL, "about:blank"], lines: [] });
 });
 
 test("离开预热页失败只记日志：会话已换到 cookie，判定不受影响", async () => {
   const { page, gotos } = fakePage([200, new Error("reset")], ["gherkai-tunnel-warmup", W.WARMUP_TITLES.ready]);
-  const lines: string[] = [];
-  assert.equal(await W.warmupSession(page, WARMUP_URL, { ...deps(), log: (l) => lines.push(l) }), null);
-  assert.deepEqual(gotos, [WARMUP_URL, "about:blank"]);
-  assert.ok(lines.some((l) => l.includes("could not be left")));
+  const d = deps();
+  const f = await W.warmupSession(page, WARMUP_URL, d);
+  assert.deepStrictEqual({ f, gotos, lines: d.lines }, {
+    f: null, gotos: [WARMUP_URL, "about:blank"], lines: ["worker: tunnel warmup page could not be left: reset"],
+  });
 });
 
 test("401（令牌错）、AUTH REQUIRED、DENIED 都是确定性拒绝：precheck_failed、不重试，令牌被拒与 cookie 未通过校验各给自己的一句", async () => {
   const cases = [
-    [[401], ["gherkai-tunnel-auth-required"], W.WARMUP_AUTH_REQUIRED_MESSAGE],  // 令牌错：预热路径直接 401 页
-    [[200], [W.WARMUP_TITLES.auth_required], W.WARMUP_AUTH_REQUIRED_MESSAGE],
-    [[200], [W.WARMUP_TITLES.denied], W.WARMUP_DENIED_MESSAGE],  // 会话 cookie 未通过校验：脚本对校验路径得到 401
+    [[401], ["gherkai-tunnel-auth-required"], AUTH_REJECTED],  // 令牌错：预热路径直接 401 页
+    [[200], [W.WARMUP_TITLES.auth_required], AUTH_REJECTED],
+    [[200], [W.WARMUP_TITLES.denied], COOKIE_DENIED],  // 会话 cookie 未通过校验：脚本对校验路径得到 401
   ] as const;
   for (const [statuses, titles, message] of cases) {
     const { page, gotos } = fakePage([...statuses], [...titles]);
-    const f = await W.warmupSession(page, WARMUP_URL, deps());
-    assert.deepEqual(f, { errorType: "precheck_failed", message });
-    assert.equal(gotos.length, 1);
+    const d = deps();
+    const f = await W.warmupSession(page, WARMUP_URL, d);
+    // 确定性拒绝不记未就绪的那一行：拒绝的原因只在返回的消息里
+    assert.deepStrictEqual({ f, gotos, lines: d.lines }, {
+      f: { errorType: "precheck_failed", message }, gotos: [WARMUP_URL], lines: [],
+    }, `${statuses} ${titles}`);
   }
 });
 
 test("ERROR 标记原地重导航，之后 READY 即就绪", async () => {
   const { page, gotos } = fakePage([200, 200], [W.WARMUP_TITLES.error, W.WARMUP_TITLES.ready]);
-  assert.equal(await W.warmupSession(page, WARMUP_URL, deps()), null);
-  assert.deepEqual(gotos, [WARMUP_URL, WARMUP_URL, "about:blank"]);
+  const d = deps();
+  const f = await W.warmupSession(page, WARMUP_URL, d);
+  // 第一次尝试看到 ERROR 标记，记一行未就绪；第二次就绪之后离开预热页
+  assert.deepStrictEqual({ f, gotos, lines: d.lines }, {
+    f: null, gotos: [WARMUP_URL, WARMUP_URL, "about:blank"],
+    lines: ["worker: tunnel warmup not ready (attempt 1): 预热页面标记为 gherkai-tunnel-error"],
+  });
 });
 
 test("导航抛网络类异常：吞在有界重试里、不向上抛，耗尽后 engine_error（不进建连重试域、不退 80）", async () => {
   const { page, gotos } = fakePage([Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }), new Error("Timeout"), new Error("x")], [""]);
-  const f = await W.warmupSession(page, WARMUP_URL, deps());
-  assert.equal(f?.errorType, "engine_error");
-  assert.match(f!.message, /已尝试 3 次/);
-  assert.equal(gotos.length, 3);
+  const d = deps();
+  const f = await W.warmupSession(page, WARMUP_URL, d);
+  // 消息里的原因是最后一次导航抛出的那一个；每次导航失败各记一行，带尝试次数与这一次的原因
+  assert.deepStrictEqual({ f, gotos, lines: d.lines }, {
+    f: { errorType: "engine_error", message: notReady("预热导航失败：x") }, gotos: [WARMUP_URL, WARMUP_URL, WARMUP_URL],
+    lines: [
+      "worker: tunnel warmup navigation failed (attempt 1): 预热导航失败：read ECONNRESET",
+      "worker: tunnel warmup navigation failed (attempt 2): 预热导航失败：Timeout",
+      "worker: tunnel warmup navigation failed (attempt 3): 预热导航失败：x",
+    ],
+  });
 });
 
 test("预算内没有任何标记 → engine_error，消息说明", async () => {
-  const { page } = fakePage([200, 200, 200], ["gherkai-tunnel-warmup"]);
-  const f = await W.warmupSession(page, WARMUP_URL, deps());
-  assert.equal(f?.errorType, "engine_error");
-  assert.match(f!.message, /没有给出任何标记/);
-  assert.match(f!.message, /响应状态 200，页面标题 gherkai-tunnel-warmup/);
-  const f2 = await W.warmupSession(fakePage([null, null, null], [""]).page, WARMUP_URL, deps());  // 没有响应对象、空标题：说「未知」「空」
-  assert.match(f2!.message, /响应状态 未知，页面标题 空/);
-  assert.doesNotMatch(f2!.message, /null|undefined|""/);
+  const noMarker = (detail: string) => `预热页面在 10 秒内没有给出任何标记（${detail}）`;
+  const { page, gotos } = fakePage([200, 200, 200], ["gherkai-tunnel-warmup"]);
+  const d = deps();
+  const f = await W.warmupSession(page, WARMUP_URL, d);
+  // 每次尝试都等满预算，各记一行未就绪，带尝试次数与同一个原因
+  assert.deepStrictEqual({ f, gotos, lines: d.lines }, {
+    f: { errorType: "engine_error", message: notReady(noMarker("响应状态 200，页面标题 gherkai-tunnel-warmup")) },
+    gotos: [WARMUP_URL, WARMUP_URL, WARMUP_URL],
+    lines: [1, 2, 3].map((n) => `worker: tunnel warmup not ready (attempt ${n}): ${noMarker("响应状态 200，页面标题 gherkai-tunnel-warmup")}`),
+  });
+  // 没有响应对象、空标题：消息与日志都说「未知」「空」，不写出 null、undefined 或一对空引号
+  const second = fakePage([null, null, null], [""]);
+  const d2 = deps();
+  const f2 = await W.warmupSession(second.page, WARMUP_URL, d2);
+  assert.deepStrictEqual({ f: f2, gotos: second.gotos, lines: d2.lines }, {
+    f: { errorType: "engine_error", message: notReady(noMarker("响应状态 未知，页面标题 空")) },
+    gotos: [WARMUP_URL, WARMUP_URL, WARMUP_URL],
+    lines: [1, 2, 3].map((n) => `worker: tunnel warmup not ready (attempt ${n}): ${noMarker("响应状态 未知，页面标题 空")}`),
+  });
 });
 
 test("主入口的完整性判据：夹具里的桌面 job 有额外请求头、没有预热地址 → 以 0 退出，标准输出恰是那一条 scope_done{precheck_failed}，标准错误恰是一行说明；建会话的请求一次也没有发出（真子进程，AWS 端点是本机回环上记下全部请求的假端点，不联网）", async () => {
@@ -202,7 +239,6 @@ test("预热的令牌被拒（预热导航得到 401，或预热页标题是 AUT
   const { port } = server.address() as AddressInfo;
   const fixture = path.resolve(import.meta.dirname, "..", "..", "..", "fixtures", "job-lines.json");
   const job = { ...JSON.parse(fs.readFileSync(fixture, "utf-8")).jobs.desktop, engine: "midscene" };
-  const rejected = "隧道会话预热被拒绝：访问令牌或会话 cookie 不被边缘节点接受——后端与命令行工具的隧道配置不一致，或隧道已重建；请核对隧道配置后重新提交这次运行";
   try {
     for (const [status, title] of [[401, ""], [200, "gherkai-tunnel-auth-required"]] as const) {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-warmup-rejected-"));
@@ -219,8 +255,8 @@ test("预热的令牌被拒（预热导航得到 401，或预热页标题是 AUT
           code: 0, signal: null,
           stdout: '{"type":"session_opened","scopeId":"web","sessionId":"sess-1","name":"sess-1","origin":"created"}\n'
             + '{"type":"session_closed","scopeId":"web","sessionId":"sess-1","name":"sess-1","release":"confirmed"}\n'
-            + `{"type":"scope_done","scopeId":"web","sessionId":"sess-1","status":"error","errorType":"precheck_failed","message":"${rejected}"}\n`,
-          stderr: `worker: tunnel warmup failed — precheck_failed: ${rejected}\n`,
+            + `{"type":"scope_done","scopeId":"web","sessionId":"sess-1","status":"error","errorType":"precheck_failed","message":"${AUTH_REJECTED}"}\n`,
+          stderr: `worker: tunnel warmup failed — precheck_failed: ${AUTH_REJECTED}\n`,
         }, `${status} ${title}`);
         assert.deepStrictEqual(requests, ["PUT /browsers/aws.browser.v1/sessions/start", "PUT /browsers/aws.browser.v1/sessions/stop?sessionId=sess-1"]);
       } finally {

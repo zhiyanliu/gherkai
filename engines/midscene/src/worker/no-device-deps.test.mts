@@ -162,22 +162,34 @@ async function closedPort(): Promise<number> {
   return port;
 }
 
+// worker 无覆盖时的整份自述（环境只有 sandboxEnv 的几项：不设 MIDSCENE_MODEL_ID 与 GHERKAI_STEPS_DIR）；run-scope.test.mts 里
+// --capabilities 那一条写出的是同一份。设备目标的会话上限写成设备限值常量（它的字面值 8880 由下面「限值常量推出的值」那一条钉住），
+// 桌面条目不带这个键（ADR 0049 决策 4）
+const WEB_AND_APP = ["web", "app"];
+const CAPABILITIES = {
+  schema_version: 2, engine: "midscene", min_grace_s: 63.5,
+  targets: [
+    { device: "desktop", ui_kinds: ["web"] },
+    { device: "android", ui_kinds: WEB_AND_APP, max_session_s: MAX_SESSION_S },
+    { device: "ios", ui_kinds: WEB_AND_APP, max_session_s: MAX_SESSION_S },
+  ],
+  deterministic_steps: [{
+    pattern: String.raw`^[ \t\r\n\f\v\u00a0\u3000]*(?![^" \t\r\n\f\v\u00a0\u3000]*[.,;:!?)\]}。，、；：！？）】」』〉》］｝〕．…”’〗][ \t\r\n\f\v\u00a0\u3000]*$)(?<q1>"?)(?<url>[A-Za-z][A-Za-z0-9+.\-]*://[^" \t\r\n\f\v\u00a0\u3000]+)(?<q2>")?[ \t\r\n\f\v\u00a0\u3000]*$`,
+    description: "内建导航：整句只是一个地址时直接打开它（网页目标只接受 http(s) 地址；应用目标上经 DeepLink 交给被测应用）",
+    example: `Given "https://www.wikipedia.org/"`,
+    keywords: ["Given", "When"],
+    targets: [{ device: "desktop", ui_kinds: ["web"] }, { device: "android", ui_kinds: WEB_AND_APP }, { device: "ios", ui_kinds: WEB_AND_APP }],
+  }],
+  model_id: "us.openai.gpt-5.6-terra", session_warmup: true,
+};
+
 test("--capabilities 不加载 WebdriverIO（含 webdriver 与 @wdio/ 下的包）、Device Farm SDK，以及 limits 与 session-name 之外的设备模块（ADR 0052 决策 3）", async () => {
-  const { exit: { stdout, ...rest }, records } = await runRecorded([BIN, "--capabilities"]);
-  // 退出码、信号与标准错误整份相比，标准输出恰是一行自述对象（整份自述由 run-scope.test.mts 里 --capabilities 那一条与写出的对象相比）
-  assert.deepStrictEqual(rest, { code: 0, signal: null, stderr: "" });
-  const lines = jsonLines(stdout) as Array<{ engine: string; targets: Array<{ device: string; max_session_s?: number }> }>;
-  assert.strictEqual(lines.length, 1, stdout);
-  const caps = lines[0];
-  assert.strictEqual(caps.engine, "midscene");
+  const { exit, records } = await runRecorded([BIN, "--capabilities"]);
+  // 整份出口：以 0 退出，标准输出恰是一行自述对象，标准错误为空
+  assert.deepStrictEqual(exit, { code: 0, signal: null, stdout: JSON.stringify(CAPABILITIES) + "\n", stderr: "" });
   // 正向对照：自述路径必经 run-scope 与 Midscene 网页 SDK，记录里没有它们说明钩子没生效
   assert.ok(loaded(records, isRunScope) && loaded(records, isMidsceneWeb), `记录钩子没有记到自述路径的模块（共 ${records.length} 条）`);
   assert.deepEqual(deviceLoads(records), []);
-  // 设备目标的会话上限只能来自 limits（ADR 0049 决策 4）；桌面条目不带这个键
-  for (const t of caps.targets) {
-    if (t.device === "desktop") assert.equal(t.max_session_s, undefined);
-    else assert.equal(t.max_session_s, MAX_SESSION_S, `${t.device} 的 max_session_s 应由设备限值常量推出`);
-  }
 });
 
 test("桌面 job 走到建连也不加载设备依赖：建连在本机被拒、按重试耗尽以 80 退出（ADR 0052 决策 3、ADR 0028）", async () => {
@@ -244,7 +256,12 @@ test("限值常量推出的值：max_session_s 为 9000 减 120 即 8880；设�
   // 桌面路径之和是 31；能力自述取两条路径的较大者、不相加（ADR 0051 决策 5）
   assert.equal(minGraceSeconds(), 63.5, "能力自述的下限取两条收尾路径之和的较大者，当前为设备路径的 63.5 秒");
   assert.ok(device < FARGATE_STOP_TIMEOUT_CAP_S, "设备收尾之和必须低于 Fargate 停止宽限的硬上限");
-  for (const t of WORKER_TARGETS) if (t.device !== "desktop") assert.equal(t.max_session_s, MAX_SESSION_S);
+  // worker 自述的目标整份：两种设备目标的会话上限是上面推出的 8880 秒，桌面目标不带这个键
+  assert.deepStrictEqual(WORKER_TARGETS, [
+    { device: "desktop", ui_kinds: ["web"] },
+    { device: "android", ui_kinds: ["web", "app"], max_session_s: 8880 },
+    { device: "ios", ui_kinds: ["web", "app"], max_session_s: 8880 },
+  ]);
 });
 
 test("繁忙等待的重列间隔按 5、10、20 秒递增并封顶 30 秒；设备预热次数与桌面共用同一常量（ADR 0051 决策 3、ADR 0052 决策 6）", () => {
