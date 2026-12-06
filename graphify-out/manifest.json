@@ -432,9 +432,9 @@
     "semantic_hash": "01bc939adc6973eaad56c15f4fdbedb6"
   },
   "docs/adr/0024-worker-core-protocol.md": {
-    "mtime": 1796509278.3191888,
-    "seen": 1796510226.629879,
-    "ast_hash": "37bf232b7de1558d32ba9cfa6013d174",
+    "mtime": 1796526980.5692477,
+    "seen": 1796527020.48018,
+    "ast_hash": "2dd910842c85d0da74e624c00406405d",
     "semantic_hash": ""
   },
   "docs/adr/0026-schedule-module.md": {
@@ -2982,9 +2982,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796523632.0082378,
-    "seen": 1796524559.654489,
-    "ast_hash": "aa39657e7b01aee0b57595b3f4c618ac",
+    "mtime": 1796526980.5702393,
+    "seen": 1796527020.480204,
+    "ast_hash": "bc05f181557f2b1247be03758fbd9172",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {
