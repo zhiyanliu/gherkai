@@ -1,16 +1,22 @@
 // 用例从使用者所用的入口进入、取回整份出口的共用辅助（Midscene 一侧）：经 tsx 以真实子进程执行 src/bin.mts（与 CLI 起 worker 的
 // 入口相同），取回退出码、整个标准输出与整个标准错误，使一条用例写成一次整份相等；另有读被测代码写下的文件、读它发出的请求体、
-// 逐行读 JSON、读一个 JSON 值与进程内取标准错误的辅助。Python 一侧的同一组辅助在 cli/tests/_exits.py。
+// 逐行读 JSON、读一个 JSON 值、进程内取标准错误、取抛出物的可比形态、记下进程内假 AWS 客户端收到的调用与在测试进程里隔离宿主 AWS
+// 配置的辅助。Python 一侧对应的辅助在 cli/tests/_exits.py。
 //
 // 读法一律无损且严格：字节收齐之后用同一个解码器一次解码，不是 UTF-8 时抛出（不把坏字节换成 U+FFFD），开头的 U+FEFF 留在文本里
-// （缺省的 TextDecoder 会把它去掉）；不 trim、不滤空行。被测代码多写出的任何一个字符因此都落在与期望相比的文本里。JSON 一律按
-// 同一条规则读：恰是一个完整的 JSON 值，首尾没有 JSON 空白，同一个对象里的键不重复（JSON.parse 对这三项都不作声）。
+// （缺省的 TextDecoder 会把它去掉）；不 trim、不滤空行。按文本相比的用例里，被测代码多写出或写坏的任何一个字符因此都落在与期望相比
+// 的文本里。JSON 一律按同一条规则读：恰是一个完整的 JSON 值，首尾没有 JSON 空白，同一个对象里的键不重复（JSON.parse 对这三项都不
+// 作声）；读成值再比的用例比的是值，值内部的空白、键的先后与同一个数或字符串的不同写法不在比较之内。
 //
 // 放在 src 之外：tsc 只编译 src，这里的文件不进 dist、也不随包发布；测试文件经相对路径导入，例如 src/worker 下：
 //   import { midsceneWorkerExit, workerEnv } from "../../testing/worker-exit.mjs";
+import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
+import type { TestContext } from "node:test";
+import { inspect } from "node:util";
 
 /** 真实子进程的整份出口：退出码（被信号结束时为 null）、结束它的信号、标准输出与标准错误的全文（都按 UTF-8 严格解码）。 */
 export interface WorkerExit {
@@ -26,9 +32,10 @@ export interface ProcessOptions {
   /** 子进程的全部环境变量；不给时用 workerEnv()，要加的变量经 workerEnv(extra) 给出。 */
   env?: Record<string, string>;
   cwd?: string;
-  /** 超过这么多毫秒没有结束即发 SIGTERM，再过 KILL_AFTER_MS 仍未结束发 SIGKILL，并以「超过 N 毫秒没有结束」拒绝（错误里带已收到的
-   *  两条流）；缺省 120 秒。worker 自己接 SIGTERM、可能以 0 退出，所以超时不交给退出码表达。用例另设 node:test 的 timeout 时，要比
-   *  这个值加 KILL_AFTER_MS 更长，否则 node:test 先报超时，已收到的两条流不出现在失败里。 */
+  /** 超过这么多毫秒没有结束即向子进程发 SIGTERM，再过 KILL_AFTER_MS（5 秒）仍未结束发 SIGKILL，并以「超过 N 毫秒没有结束」拒绝
+   *  （错误里带已收到的两条流）；缺省 120 秒。worker 自己接 SIGTERM、可能以 0 退出，所以超时不交给退出码表达。信号只发给直接子进程：
+   *  它结束之后再等 STREAMS_AFTER_EXIT_MS（2 秒），它的后代进程仍持有输出管道时销毁两条流并拒绝，见 processExit。用例另设 node:test
+   *  的 timeout 时，要比这个值加 KILL_AFTER_MS 与 STREAMS_AFTER_EXIT_MS 更长，否则 node:test 先报超时，已收到的两条流不出现在失败里。 */
   timeoutMs?: number;
   /** 交给子进程的附加描述符：第 i 项（从 0 起）成为子进程的 3 + i 号描述符，例如 EVENTS_FD=3 指向的事件文件。 */
   fds?: number[];
@@ -91,9 +98,14 @@ export async function streamText(stream: AsyncIterable<unknown>, what: string): 
 
 // 超时之后先发 SIGTERM、让子进程按自己的收尾结束；过了这么久还没有结束再发 SIGKILL
 const KILL_AFTER_MS = 5_000;
+// 直接子进程结束之后等两条输出流关闭的时限。没有后代进程持有管道时，流在子进程结束之后随即关闭；它的后代进程继承了管道、一直不关时，
+// 到时销毁两条流并拒绝，否则辅助一直不落定
+const STREAMS_AFTER_EXIT_MS = 2_000;
 
-/** 起一个真实子进程执行 cmd（第一项是程序），等它结束，取回整份出口。两个输出流按字节收齐之后再解码，多字节字符跨两次读取也不会被
- *  拆坏；不是 UTF-8 时抛出。超时、附加描述符与关掉标准错误的读端见 ProcessOptions。 */
+/** 起一个真实子进程执行 cmd（第一项是程序），等它结束、两条输出流都关闭，取回整份出口。两个输出流按字节收齐之后再解码，多字节字符跨
+ *  两次读取也不会被拆坏；不是 UTF-8 时抛出。命令起不来时以起子进程的错误拒绝。直接子进程结束之后 STREAMS_AFTER_EXIT_MS 之内两条流
+ *  还没有都关闭（它的后代进程仍持有输出管道），销毁这两条流，以「子进程已结束，它的后代进程仍持有输出管道」拒绝，错误里带至此收到的
+ *  两条流；没有超时与超时之后都是如此，后代进程留给用例自己结束。超时、附加描述符与关掉标准错误的读端见 ProcessOptions。 */
 export async function processExit(cmd: string[], opts: ProcessOptions = {}): Promise<WorkerExit> {
   const stdin = opts.stdin ?? null;
   const timeoutMs = opts.timeoutMs ?? 120_000;
@@ -106,21 +118,39 @@ export async function processExit(cmd: string[], opts: ProcessOptions = {}): Pro
     const err: Buffer[] = [];
     const sent: NodeJS.Signals[] = [];
     let kill: NodeJS.Timeout | undefined;
+    let streams: NodeJS.Timeout | undefined;
+    let heldByDescendants = false;
     const term = setTimeout(() => {
       sent.push("SIGTERM");
       proc.kill("SIGTERM");
       kill = setTimeout(() => { sent.push("SIGKILL"); proc.kill("SIGKILL"); }, KILL_AFTER_MS);
     }, timeoutMs);
-    const settle = () => { clearTimeout(term); clearTimeout(kill); };
+    const stopSignals = () => { clearTimeout(term); clearTimeout(kill); };
+    const settle = () => { stopSignals(); clearTimeout(streams); };
     proc.stdout!.on("data", (c: Buffer) => out.push(c));
     if (opts.closeStderr) proc.stderr!.destroy(); else proc.stderr!.on("data", (c: Buffer) => err.push(c));
     proc.on("error", (e) => { settle(); reject(e); });
+    proc.on("exit", () => {
+      // 直接子进程已经结束：不再向它发信号（发出也送不到）；两条流限时关闭
+      stopSignals();
+      streams = setTimeout(() => {
+        heldByDescendants = true;
+        proc.stdout!.destroy();
+        proc.stderr!.destroy();
+      }, STREAMS_AFTER_EXIT_MS);
+    });
     proc.on("close", (code, signal) => {
       settle();
       const stdout = Buffer.concat(out);
       const stderr = Buffer.concat(err);
-      if (sent.length > 0) {
-        reject(new Error(`子进程超过 ${timeoutMs} 毫秒没有结束，已向它发出 ${sent.join(" 与 ")}（退出码 ${code}，信号 ${signal}）。`
+      if (sent.length > 0 || heldByDescendants) {
+        const timedOut = sent.length > 0;
+        reject(new Error(
+          (timedOut ? `子进程超过 ${timeoutMs} 毫秒没有结束，已向它发出 ${sent.join(" 与 ")}（退出码 ${code}，信号 ${signal}）。` : "")
+          + (heldByDescendants
+            ? `子进程已结束，它的后代进程仍持有输出管道：子进程结束 ${STREAMS_AFTER_EXIT_MS} 毫秒之后两条流仍没有都关闭`
+              + `${timedOut ? "" : `（退出码 ${code}，信号 ${signal}）`}。`
+            : "")
           + `已收到的标准输出：${shown(stdout)}；标准错误：${shown(stderr)}`));
         return;
       }
@@ -144,7 +174,8 @@ export async function processExit(cmd: string[], opts: ProcessOptions = {}): Pro
   });
 }
 
-/** 超时说明里显示一条流：是 UTF-8 时给出 JSON 字符串形式的全文，不是时只说字节数（要报的失败是超时）。 */
+/** processExit 拒绝的说明里显示一条流（超时与后代进程持有管道两种拒绝共用）：是 UTF-8 时给出 JSON 字符串形式的全文，不是时只说字节数
+ *  （要报的失败是超时或管道没有关闭，不是解码失败）。 */
 function shown(bytes: Buffer): string {
   try {
     return JSON.stringify(strictUtf8.decode(bytes));
@@ -155,9 +186,24 @@ function shown(bytes: Buffer): string {
 
 export const BIN = path.resolve(import.meta.dirname, "..", "src", "bin.mts");
 
-/** 以真实子进程执行 Midscene 的 worker：node [nodeArgs] --import tsx src/bin.mts [args]，取回整份出口。stdin、env、cwd、超时与附加
- *  描述符同 processExit。不设 EVENTS_FD 时事件写到标准输出，可以交给 jsonLines 逐行读。
- *  例：assert.deepStrictEqual(await midsceneWorkerExit([], { stdin: null }), { code: 0, signal: null, stdout: "…\n", stderr: "" }) */
+/** 在测试进程里隔离宿主的 AWS 配置，用于在进程内构造 AWS SDK 客户端、把请求或地址整份比对的测试文件：移除 AWS_ 开头的环境变量，
+ *  共享的配置文件与凭证文件指向空设备；交回还原宿主原值的函数。SDK 从这些变量与文件补全没有显式给出的客户端选项（双栈与 FIPS 端点、
+ *  自定义端点、区域、凭证），它们改变请求的主机名与预签名地址的查询串，结果因此会随执行测试的机器而变。
+ *  例：在测试文件的顶层写 after(isolateHostAws()); */
+export function isolateHostAws(): () => void {
+  const host = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith("AWS_")));
+  for (const name of Object.keys(host)) delete process.env[name];
+  Object.assign(process.env, { AWS_CONFIG_FILE: os.devNull, AWS_SHARED_CREDENTIALS_FILE: os.devNull });
+  return () => {
+    for (const name of Object.keys(process.env)) if (name.startsWith("AWS_")) delete process.env[name];
+    Object.assign(process.env, host);
+  };
+}
+
+/** 以真实子进程执行 Midscene 的 worker：node [nodeArgs] --import tsx src/bin.mts [args]，取回整份出口。tsx 按本文件的位置解析，结果
+ *  不随用例的 cwd 而变。stdin、env、cwd、超时与附加描述符同 processExit。不设 EVENTS_FD 时事件写到标准输出，可以交给 jsonLines 逐行读。
+ *  例：assert.deepStrictEqual(await midsceneWorkerExit(["--match-steps"], { stdin: "{}" }), { code: 2, signal: null, stdout: "",
+ *  stderr: "worker: 匹配查询的输入不合这个 worker 的 worker 协议版本 2 的形态，没有回答。\n" }) */
 export async function midsceneWorkerExit(args: string[] = [], opts: WorkerOptions = {}): Promise<WorkerExit> {
   return await processExit([process.execPath, ...(opts.nodeArgs ?? []), "--import", import.meta.resolve("tsx"), BIN, ...args], opts);
 }
@@ -203,7 +249,8 @@ function oneJsonValue(text: string, edges: string): unknown {
 }
 
 /** 把一段逐行写 JSON 的输出（事件、自述、记录）读成值的列表：每一行恰是一个完整的 JSON 值，行首与行尾不许有 JSON 空白（空格、制表符、
- *  回车）；同一个对象里的键不许重复，这一条与 Python 一侧的 json_lines 相同；空行、不是 JSON 的行与没有以换行结尾的末行都抛出（不跳过）。
+ *  回车），同一个对象里的键不许重复；空行、不是 JSON 的行与没有以换行结尾的末行都抛出（不跳过）。行首的 U+FEFF 不是 JSON 的一部分，
+ *  那一行同样抛出。与 Python 一侧的 json_lines 是同一种读法。
  *  例：assert.deepStrictEqual(jsonLines(exit.stdout), [{ type: "scope_done", scopeId: "unknown", … }]) */
 export function jsonLines(text: string): unknown[] {
   if (text === "") return [];
@@ -246,4 +293,139 @@ export async function captureStderr(fn: () => unknown): Promise<string> {
     process.stderr.write = original;
   }
   return decodeText(Buffer.concat(chunks), "标准错误");
+}
+
+/** 一个抛出物的可比形态，见 errorShape。 */
+export type ThrownShape =
+  | { type: string | null; name: unknown; message: unknown; fields: Record<PropertyKey, unknown>; cause?: ThrownShape }
+  | { value: unknown };
+
+// 不进 fields 的自有属性：name 与 message 各有自己的键，cause 递归成同一形态，stack 随抛出的位置而变
+const OWN_KEYS_OUTSIDE_FIELDS = new Set<PropertyKey>(["name", "message", "stack", "cause"]);
+
+/** 把一个抛出物变成可比形态，用来与写出的期望整份相比。对象给出：type 是构造函数的名字（确切的类：子类与基类分得开；没有原型或构造
+ *  函数时为 null）、name、整句 message、fields 是 name、message、stack、cause 之外的全部自有可枚举属性（字符串键与 symbol 键），有
+ *  自有的 cause 时另有 cause 键，递归同一形态（没有时不带这个键）；不是对象的抛出物（字符串、数、undefined……）给出 { value }。
+ *  cause 链回到链上已有的对象时抛出：那样的形态写不完。设备一侧挂在异常上的归类标记不可枚举、不在这里，要比它的用例自己读出、并进
+ *  期望。例：assert.deepStrictEqual({ ...errorShape(e), classification: readClassification(e) }, { type: "Error", name: "Error",
+ *  message: "…", fields: {}, classification: null }) */
+export function errorShape(e: unknown): ThrownShape {
+  return shapeOf(e, new Set());
+}
+
+/** errorShape 的递归：chain 是 cause 链上已经走过的对象。 */
+function shapeOf(e: unknown, chain: Set<object>): ThrownShape {
+  if (e === null || (typeof e !== "object" && typeof e !== "function")) return { value: e };
+  if (chain.has(e)) throw new Error(`抛出物的 cause 链在第 ${chain.size + 1} 层回到了链上已有的对象，形态写不完`);
+  chain.add(e);
+  const fields: Record<PropertyKey, unknown> = {};
+  for (const key of Reflect.ownKeys(e)) {
+    if (!OWN_KEYS_OUTSIDE_FIELDS.has(key) && Object.prototype.propertyIsEnumerable.call(e, key)) {
+      fields[key] = (e as Record<PropertyKey, unknown>)[key];
+    }
+  }
+  const ctor: unknown = Object.getPrototypeOf(e)?.constructor;
+  const shape = {
+    type: typeof ctor === "function" ? ctor.name : null,
+    name: (e as { name?: unknown }).name, message: (e as { message?: unknown }).message, fields,
+  };
+  return Object.hasOwn(e, "cause") ? { ...shape, cause: shapeOf((e as { cause: unknown }).cause, chain) } : shape;
+}
+
+/** 期望一侧的写法：恰是 Error（类与 name 都是 Error）、说明是整句 message、没有自有的可枚举属性、没有 cause 的抛出物的形态。
+ *  例：assert.deepStrictEqual(thrown(() => getRegion()), plainError("…")) */
+export function plainError(message: string): ThrownShape {
+  return { type: "Error", name: "Error", message, fields: {} };
+}
+
+/** 调用 fn，交回它抛出的东西的可比形态（errorShape）；fn 没有抛出时以断言失败结束，说明里带它交回的值。
+ *  例：assert.deepStrictEqual(thrown(() => getRegion()), plainError("…")) */
+export function thrown(fn: () => unknown): ThrownShape {
+  let value: unknown;
+  try {
+    value = fn();
+  } catch (e) {
+    return errorShape(e);
+  }
+  assert.fail(`预期抛出，实际交回了 ${inspect(value)}`);
+}
+
+/** 等 promise 落定，交回它拒绝的理由的可比形态（errorShape）；它兑现时以断言失败结束，说明里带兑现的值。
+ *  例：assert.deepStrictEqual(await rejected(loadUserSteps({ stepsDir })), plainError("…")) */
+export async function rejected(promise: PromiseLike<unknown>): Promise<ThrownShape> {
+  let value: unknown;
+  try {
+    value = await promise;
+  } catch (e) {
+    return errorShape(e);
+  }
+  assert.fail(`预期被拒绝，实际交回了 ${inspect(value)}`);
+}
+
+/** WebdriverIO 抛出的错误的要素，见 webdriverErrorOf。 */
+export interface WebdriverErrorParts {
+  type: string;
+  message: string;
+  url: string;
+  fields: Record<PropertyKey, unknown>;
+}
+
+/** WebdriverIO 抛出的错误的要素：构造函数的名字（webdriver 不导出它的错误类）、整句、请求地址与其余自有可枚举属性。错误上的 opts 是
+ *  webdriver 发这次请求的选项（连接池、这次请求的中止信号与请求头），用例控制不了，所以这类错误按要素比、不用 errorShape。 */
+export function webdriverErrorOf(e: unknown): WebdriverErrorParts {
+  const { opts: _opts, url, ...fields } = e as Record<PropertyKey, unknown>;
+  return { type: (e as Error).constructor.name, message: (e as Error).message, url: String(url), fields };
+}
+
+/** 进程内假 AWS 客户端记下的一次 send：命令的类名、命令的入参（command.input）与 send 在命令之后收到的全部实参。实参是带 abortSignal
+ *  的对象、而这个信号由 fakeAwsClient 替换后的 AbortSignal.timeout 造出时，这个实参记成换下信号的副本，信号记成 { timeoutMs: 毫秒数 }；
+ *  别的实参与别的信号照原样记下（信号是对象，按同一性核）。 */
+export interface SentCommand {
+  command: string;
+  input: unknown;
+  args: unknown[];
+}
+
+/** 进程内的假 AWS 客户端：send 交给被测代码，sent 是它收到的每一次调用，按先后记下。 */
+export interface FakeAwsClient {
+  client: { send(command: unknown, ...args: unknown[]): Promise<unknown> };
+  sent: SentCommand[];
+}
+
+// 替换后的 AbortSignal.timeout 造出的信号与它的毫秒数；同一条用例只替换一次（node:test 对同一个方法替换两次时，用例结束后还原不回去）
+const timeoutSignals = new WeakMap<AbortSignal, number>();
+const timeoutReplaced = new WeakSet<TestContext>();
+
+function recordedArg(arg: unknown): unknown {
+  if (arg === null || typeof arg !== "object" || !Object.hasOwn(arg, "abortSignal")) return arg;
+  const signal = (arg as { abortSignal: unknown }).abortSignal;
+  return signal instanceof AbortSignal && timeoutSignals.has(signal)
+    ? { ...arg, abortSignal: { timeoutMs: timeoutSignals.get(signal) } } : arg;
+}
+
+/** 造一个进程内的假 AWS 客户端：每次 send 先整份记下这一次调用（SentCommand），再由 reply 定结果，reply 交回的值（或它兑现的值）即
+ *  send 的结果，reply 抛出或拒绝即 send 拒绝；缺省交回 {}。同时在用例 t 里替换 AbortSignal.timeout：交回一个不会自行中止的信号并记下
+ *  毫秒数，被测代码给单次调用设的超时因此进入整份比对；用例结束时 node:test 还原它。
+ *  例：const aws = fakeAwsClient(t); (sink as any).client = aws.client; await sink.emit(ev);
+ *  assert.deepStrictEqual(aws.sent, [{ command: "PutItemCommand", input: { … }, args: [{ abortSignal: { timeoutMs: 10_000 } }] }]) */
+export function fakeAwsClient(t: TestContext, reply: (call: SentCommand) => unknown = () => ({})): FakeAwsClient {
+  if (!timeoutReplaced.has(t)) {
+    timeoutReplaced.add(t);
+    t.mock.method(AbortSignal, "timeout", (ms: number) => {
+      const signal = new AbortController().signal;
+      timeoutSignals.set(signal, ms);
+      return signal;
+    });
+  }
+  const sent: SentCommand[] = [];
+  const client = {
+    async send(command: unknown, ...args: unknown[]): Promise<unknown> {
+      const call: SentCommand = {
+        command: (command as object).constructor.name, input: (command as { input?: unknown }).input, args: args.map(recordedArg),
+      };
+      sent.push(call);
+      return await reply(call);
+    },
+  };
+  return { client, sent };
 }

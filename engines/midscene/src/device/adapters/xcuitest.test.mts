@@ -11,6 +11,7 @@ import {
 } from "./xcuitest.mjs";
 import { isNoDismissControlError, type PrimitiveContext } from "../interface.mjs";
 import { readClassification } from "../../worker/surface.mjs";
+import { errorShape, plainError } from "../../../testing/worker-exit.mjs";
 
 const FIXTURES = path.join(import.meta.dirname, "fixtures");
 const tree = (name: string): string => fs.readFileSync(path.join(FIXTURES, name), "utf-8");
@@ -140,11 +141,13 @@ test("hideKeyboard：单个句柄直接点击；多个句柄按矩形核对后�
 
 test("hideKeyboard：没有句柄、句柄都与控件树位置不符、树里没有收起控件各抛出自己的原因且不点击；键盘不在树里则只读树", async () => {
   const adapter = createXcuitestAdapter();
-  // 抛出的错误整份：确切类型、整句、界面实现据以写成「没有这样的控件」的标记，没有归类标记
+  // 抛出的错误整份：可比形态（类名、name、整句、自有可枚举属性；「没有这样的控件」的标记是自有可枚举的 symbol 属性，在 fields 里）、
+  // 界面实现据以写成「没有这样的控件」的判断，没有归类标记
   const rejected = (message: string, noDismissControl: boolean) => (e: unknown) => {
-    assert.deepStrictEqual(
-      { type: (e as Error).constructor, message: (e as Error).message, noDismissControl: isNoDismissControlError(e), classification: readClassification(e) },
-      { type: Error, message, noDismissControl, classification: null });
+    assert.deepStrictEqual({ ...errorShape(e), noDismissControl: isNoDismissControlError(e), classification: readClassification(e) }, {
+      ...plainError(message), fields: noDismissControl ? { [Symbol.for("gherkai.noDismissControl")]: true } : {}, noDismissControl,
+      classification: null,
+    });
     return true;
   };
   const vanished = rejected("控件树里有收起控件，但按它查询元素时没有找到（界面可能正在变化）", false);

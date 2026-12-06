@@ -9,16 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { getRegion, getBaseUrl, modelFamily, MODEL, DEFAULT_MODEL, bedrockCompatBody } from "../lib/agentcore-sigv4.mjs";
-
-/** 抛出物的确切类型、说明与可枚举的自有属性，供与写出的期望整份相比。 */
-function described(e: unknown): unknown {
-  return e instanceof Error ? { ...e, type: e.constructor, message: e.message } : { thrown: e };
-}
-/** assert.throws 的校验函数：抛出物与 expected 整份相等。 */
-const exactly = (expected: unknown) => (e: unknown): true => {
-  assert.deepStrictEqual(described(e), expected);
-  return true;
-};
+import { plainError, thrown } from "../../testing/worker-exit.mjs";
 
 function withRegion<T>(value: string | undefined, fn: () => T): T {
   const saved = process.env.AWS_REGION;
@@ -45,9 +36,9 @@ test("getRegion/getBaseUrl 跟 AWS_REGION 走（region 可配，非硬编码 eas
 
 test("缺 AWS_REGION → fail-loud（对齐 Nova region=None→NoRegionError）", () => {
   withRegion(undefined, () => {
-    const missing = exactly({ type: Error, message: "Midscene worker: AWS_REGION 未设——连 AgentCore/Bedrock 需显式 region" });
-    assert.throws(() => getRegion(), missing);
-    assert.throws(() => getBaseUrl(), missing);  // getBaseUrl 经 getRegion 传导 fail-loud
+    const missing = plainError("Midscene worker: AWS_REGION 未设——连 AgentCore/Bedrock 需显式 region");
+    assert.deepStrictEqual(thrown(() => getRegion()), missing);
+    assert.deepStrictEqual(thrown(() => getBaseUrl()), missing);  // getBaseUrl 经 getRegion 传导 fail-loud
   });
 });
 

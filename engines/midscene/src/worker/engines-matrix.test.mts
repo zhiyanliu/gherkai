@@ -3,11 +3,13 @@
 // 真值集是本 worker 在无环境变量覆盖时的能力自述：目标列对 targets、默认模型列对 model_id、句柄列由目标按 ADR 0050
 // 决策 1 的固定规则推出（desktop → playwright，设备 → webdriver）。Nova 的行与表格结构由 cli/tests/test_engines_matrix.py
 // 在 pytest 里核；两侧分开是因为 pytest 的 CI job 装不出 Midscene 的 dist。**真起子进程**：矩阵对的是实际会自报的值，
-// in-process 读常量证不到「自报的就是这个」。用例先把子进程的整份出口与写出的 CAPABILITIES 相比，再由 CAPABILITIES 推出矩阵行。
+// in-process 读常量证不到「自报的就是这个」。用例先把子进程的整份出口与测试共用的期望 CAPABILITIES（testing/capabilities.mts，worker
+// 无覆盖时的整份自述）相比，再由 CAPABILITIES 推出矩阵行。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { CAPABILITIES } from "../../testing/capabilities.mjs";
 import { midsceneWorkerExit } from "../../testing/worker-exit.mjs";
 
 const MATRIX = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../../../docs/user-guide/engines.md");
@@ -19,26 +21,6 @@ const targetLabel = (device: string, kind: string) =>
   device === "desktop" ? `${DEVICE_LABEL[device]}${UI_KIND_LABEL[kind]}` : `${DEVICE_LABEL[device]} ${UI_KIND_LABEL[kind]}`;
 
 interface Row { engine: string; target: string; handle: string; model: string }
-
-// worker 无覆盖时的整份自述（环境只有 workerEnv 的几项：不设 MIDSCENE_MODEL_ID 与 GHERKAI_STEPS_DIR）；run-scope.test.mts 里
-// --capabilities 那一条写出的是同一份
-const WEB_AND_APP = ["web", "app"];
-const CAPABILITIES = {
-  schema_version: 2, engine: "midscene", min_grace_s: 63.5,
-  targets: [
-    { device: "desktop", ui_kinds: ["web"] },
-    { device: "android", ui_kinds: WEB_AND_APP, max_session_s: 8880 },
-    { device: "ios", ui_kinds: WEB_AND_APP, max_session_s: 8880 },
-  ],
-  deterministic_steps: [{
-    pattern: String.raw`^[ \t\r\n\f\v\u00a0\u3000]*(?![^" \t\r\n\f\v\u00a0\u3000]*[.,;:!?)\]}。，、；：！？）】」』〉》］｝〕．…”’〗][ \t\r\n\f\v\u00a0\u3000]*$)(?<q1>"?)(?<url>[A-Za-z][A-Za-z0-9+.\-]*://[^" \t\r\n\f\v\u00a0\u3000]+)(?<q2>")?[ \t\r\n\f\v\u00a0\u3000]*$`,
-    description: "内建导航：整句只是一个地址时直接打开它（网页目标只接受 http(s) 地址；应用目标上经 DeepLink 交给被测应用）",
-    example: `Given "https://www.wikipedia.org/"`,
-    keywords: ["Given", "When"],
-    targets: [{ device: "desktop", ui_kinds: ["web"] }, { device: "android", ui_kinds: WEB_AND_APP }, { device: "ios", ui_kinds: WEB_AND_APP }],
-  }],
-  model_id: "us.openai.gpt-5.6-terra", session_warmup: true,
-};
 
 function matrixRows(): Row[] {
   const lines = fs.readFileSync(MATRIX, "utf8").split(/\r?\n/);

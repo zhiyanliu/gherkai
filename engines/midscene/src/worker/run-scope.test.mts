@@ -15,7 +15,10 @@ import type { AddressInfo } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { captureStderr, jsonLines, jsonValue, midsceneWorkerExit, readText, workerEnv, type WorkerExit } from "../../testing/worker-exit.mjs";
+import { CAPABILITIES } from "../../testing/capabilities.mjs";
+import {
+  captureStderr, errorShape, jsonLines, jsonValue, midsceneWorkerExit, plainError, readText, rejected, workerEnv, type WorkerExit,
+} from "../../testing/worker-exit.mjs";
 import { StartBrowserSessionCommand, StopBrowserSessionCommand } from "@aws-sdk/client-bedrock-agentcore";  // 假控制面按命令类型应答
 
 const _events: any[] = [];
@@ -33,6 +36,11 @@ beforeEach(() => {
 afterEach(() => {
   if (shellRunDir === undefined) delete process.env.MIDSCENE_RUN_DIR; else process.env.MIDSCENE_RUN_DIR = shellRunDir;
 });
+
+// --no-report 方式的开关 GHERKAI_NO_ARTIFACTS 由 run-scope.mts 在载入时读一次：执行测试的 shell 里设了它，agent 的构造项、整目录
+// flush 的根与报告的上传都按 --no-report 方式走，而这里的期望写的是常规方式。本文件只经 importMod 动态载入 run-scope.mts，所以在
+// 第一次载入之前删掉它；--no-report 方式的用例在 no-artifacts.test.mts，那个文件在载入之前自己设上
+delete process.env.GHERKAI_NO_ARTIFACTS;
 
 function events(): any[] {
   return _events.slice(readOffset);  // 从本测试起点读增量（对齐旧"按偏移读"隔离语义）
@@ -928,12 +936,9 @@ test("makeGuardedCleanup: reset() 忘掉在途记忆 → 可再清一次（建�
 });
 
 
-// 内建导航（脚手架里唯一的条目，ADR 0020 第 2、3 条）的模式与说明：匹配查询命中它时回答这两项，能力自述的清单里是它的整个条目
-const NAVIGATION_PATTERN = String.raw`^[ \t\r\n\f\v\u00a0\u3000]*(?![^" \t\r\n\f\v\u00a0\u3000]*[.,;:!?)\]}。，、；：！？）】」』〉》］｝〕．…”’〗][ \t\r\n\f\v\u00a0\u3000]*$)(?<q1>"?)(?<url>[A-Za-z][A-Za-z0-9+.\-]*://[^" \t\r\n\f\v\u00a0\u3000]+)(?<q2>")?[ \t\r\n\f\v\u00a0\u3000]*$`;
-const NAVIGATION_HIT = {
-  pattern: NAVIGATION_PATTERN,
-  description: "内建导航：整句只是一个地址时直接打开它（网页目标只接受 http(s) 地址；应用目标上经 DeepLink 交给被测应用）",
-};
+// 内建导航（脚手架里唯一的条目，ADR 0020 第 2、3 条）的模式与说明：匹配查询命中它时回答这两项，取自能力自述的期望里它的整个条目
+const NAVIGATION_PATTERN = CAPABILITIES.deterministic_steps[0].pattern;
+const NAVIGATION_HIT = { pattern: NAVIGATION_PATTERN, description: CAPABILITIES.deterministic_steps[0].description };
 
 // ---- 自述入口（ADR 0036）的 stdout payload 完整性：真实运行子进程 + 真 pipe ----
 // **必须真实运行**：截断只发生在「真 pipe + 真 process.exit + 真 tsx 非阻塞 fd 1」的组合里，注 fake sink 的单测
@@ -983,29 +988,14 @@ test("--match-steps: 输入不合契约（裸字符串数组、缺 keyword 键�
 
 
 // ---- 能力自述 --capabilities（ADR 0036「5.」）：JSON 形状 + min_grace_s 的来路（ADR 0024「引擎自报下限」）----
-// 无覆盖时的整份自述（环境只有 workerEnv 的几项：不设 MIDSCENE_MODEL_ID 与 GHERKAI_STEPS_DIR）；下面几条子进程用例在它上面换一个键
-const WEB_AND_APP = ["web", "app"];
-const CAPABILITIES = {
-  schema_version: 2, engine: "midscene", min_grace_s: 63.5,
-  targets: [
-    { device: "desktop", ui_kinds: ["web"] },
-    { device: "android", ui_kinds: WEB_AND_APP, max_session_s: 8880 },
-    { device: "ios", ui_kinds: WEB_AND_APP, max_session_s: 8880 },
-  ],
-  deterministic_steps: [{
-    ...NAVIGATION_HIT,
-    example: `Given "https://www.wikipedia.org/"`,
-    keywords: ["Given", "When"],
-    targets: [{ device: "desktop", ui_kinds: ["web"] }, { device: "android", ui_kinds: WEB_AND_APP }, { device: "ios", ui_kinds: WEB_AND_APP }],
-  }],
-  model_id: "us.openai.gpt-5.6-terra", session_warmup: true,
-};
+// 无覆盖时的整份自述是测试共用的期望 CAPABILITIES（testing/capabilities.mts，环境只有 workerEnv 的几项：不设 MIDSCENE_MODEL_ID 与
+// GHERKAI_STEPS_DIR）：下面第一条把它与真实子进程的整份出口相比，其后几条子进程用例在它上面换一个键
 // **真实运行入口**：组合根消费的就是这条路（spawn worker → 读 stdout 一行 JSON → 拿 min_grace_s 当 grace 下限），
 // 且「不建会话、不读 stdin、零费用」只有真实运行才看得见——本测试不喂 stdin、不给 AWS 凭证，照样该以退出码 0 结束。
 // 起源码形态的 bin 要有 TS 转译能力：`--import tsx` 传绝对 URL（与 cwd 无关），不靠 Node 原生 type stripping
 // （那要 Node ≥22.18，而包只声明 >=22——同 user-steps.test.mts 的真实运行层）。
 test("--capabilities: 退出码 0、标准错误为空，标准输出恰是一行自述对象：schema_version 为 2，七键含 targets/deterministic_steps/model_id/session_warmup，min_grace_s 是两条收尾路径各自之和的较大者、当前为 63.5s", async () => {
-  // 整份自述与上面写出的 CAPABILITIES 逐字相等（环境只继承 workerEnv 的几项：不设 MIDSCENE_MODEL_ID 与 GHERKAI_STEPS_DIR，model_id
+  // 整份自述与写出的 CAPABILITIES 逐字相等（环境只继承 workerEnv 的几项：不设 MIDSCENE_MODEL_ID 与 GHERKAI_STEPS_DIR，model_id
   // 是缺省的模型，清单只有脚手架自身的条目，与 Nova 侧对齐）。
   // - 键集恰为七个（ADR 0036「5.」、0049 决策 1、0051 决策 13）：多一个键就意味着自述契约变了（组合根核 schema_version 的前提），
   //   少一个则消费侧读到 undefined；清单并入本对象后不再有独立的清单 flag（同 ADR 被拒方案「每个自述项一个独立 flag」）。
@@ -2531,16 +2521,14 @@ test("让位·act 在途时收到停止信号：在途的 act 先于会话释放
       { id: "f:2", steps: [step("When", '"三"')] },
     ]), io), trace);
     await until(() => agentTrace.includes("aiAct"));
-    // 中止信号是对象、写不成字面量，按要素比：每次 act 的信号是否已中止、中止原因的类型与说明
-    const abortState = () => signals.map((s) => ({
-      aborted: s.aborted, reason: s.reason === undefined ? undefined : [(s.reason as Error).constructor, (s.reason as Error).message],
-    }));
+    // 中止信号是对象、写不成字面量，按要素比：每次 act 的信号是否已中止与中止原因的可比形态
+    const abortState = () => signals.map((s) => ({ aborted: s.aborted, reason: s.reason === undefined ? undefined : errorShape(s.reason) }));
     assert.deepStrictEqual(abortState(), [{ aborted: false, reason: undefined }], "进入终结之前 act 的信号没有中止");
     signal();  // 不放行 act：它只能靠中止返回
     await until(() => exited() !== undefined);
     // 先断言中止、再等 runScope：没有中止时 act 永不返回，等 runScope 只会挂住而不是失败。进入终结时在途的 act 被中止，中止原因是产品
     // 语言的那一句
-    assert.deepStrictEqual(abortState(), [{ aborted: true, reason: [Error, FINALIZING_ACT] }]);
+    assert.deepStrictEqual(abortState(), [{ aborted: true, reason: plainError(FINALIZING_ACT) }]);
     const rc = await running;
     // agentTrace：停止信号之后不为新的 step 调模型，也不执行 agent.destroy。trace：在途的 act 先于会话释放被中止；除收尾序列的中断
     // 兜底上传与排空之外没有新发起的上传；runScope 在收尾序列退出之后才结束。运行目录保留，在途 step 的 evidence 不再写出
@@ -2565,11 +2553,6 @@ async function readyDesktopSurface(trace: string[]) {
   return { surface };
 }
 
-/** 判定 assert.rejects 收到的是进入终结时中止 act 的那个异常：类型是 Error，说明恰是产品语言的那一句。 */
-const finalizingActError = (e: unknown) => {
-  assert.deepStrictEqual([(e as Error).constructor, (e as Error).message], [Error, FINALIZING_ACT]);
-  return true;
-};
 
 test("桌面执行窗口：interrupt 释放一进入就中止在途 act 的信号（排在会话 Stop 之前），act 以中止失败返回", async () => {
   const trace: string[] = [];
@@ -2583,10 +2566,11 @@ test("桌面执行窗口：interrupt 释放一进入就中止在途 act 的信�
   assert.equal(inflight.aborted, false);
   const releasing = surface.release("interrupt");
   assert.equal(inflight.aborted, true, "调用的那一刻即中止，不等会话 Stop");
-  await assert.rejects(executing, finalizingActError);
-  // 中止排在会话 Stop 之前
-  assert.deepStrictEqual({ outcome: await releasing, trace },
-    { outcome: { releaseFailed: false, reportRefs: [] }, trace: [`start:${SESSION_NAME_1}`, "act:aborted", "stop:sess-1"] });
+  // 进入终结时中止 act 的那个异常恰是 Error，说明恰是产品语言的那一句；中止排在会话 Stop 之前
+  assert.deepStrictEqual({ error: await rejected(executing), outcome: await releasing, trace }, {
+    error: plainError(FINALIZING_ACT),
+    outcome: { releaseFailed: false, reportRefs: [] }, trace: [`start:${SESSION_NAME_1}`, "act:aborted", "stop:sess-1"],
+  });
 });
 
 test("桌面执行窗口：不进入终结的 act 信号始终未中止；run 返回或抛出之后不再持有它，之后的 interrupt 释放不中止已结束的 act", async () => {
@@ -2606,8 +2590,8 @@ test("桌面执行窗口：进入终结之后才打开的窗口，信号一开�
   const { surface } = await readyDesktopSurface([]);
   await surface.release("interrupt");
   let late: AbortSignal | undefined;
-  await assert.rejects(surface.execute(async (s) => { late = s; s.throwIfAborted(); }), finalizingActError);
-  assert.equal(late?.aborted, true);
+  const error = await rejected(surface.execute(async (s) => { late = s; s.throwIfAborted(); }));
+  assert.deepStrictEqual({ error, aborted: late?.aborted }, { error: plainError(FINALIZING_ACT), aborted: true });
 });
 
 test("runStep（桌面）：AI 动作把执行窗口的中止信号作为 aiAct 的 abortSignal 传入", async () => {

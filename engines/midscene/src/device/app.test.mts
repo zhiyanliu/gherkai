@@ -8,7 +8,6 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
-import * as os from "node:os";
 import { Readable } from "node:stream";
 import { S3Client, S3ServiceException } from "@aws-sdk/client-s3";
 import {
@@ -19,17 +18,12 @@ import {
 import { APP_PRESIGN_EXPIRES_S, LAUNCH_SAMPLE_COUNT, LAUNCH_SAMPLE_INTERVAL_MS } from "./limits.mjs";
 import { attachClassification, readClassification, type StepClassification } from "../worker/surface.mjs";
 import { redactSecrets } from "../lib/redact.mjs";
+import { errorShape, isolateHostAws, plainError } from "../../testing/worker-exit.mjs";
 
 // 本文件里的 S3 客户端不读宿主的 AWS 配置：SDK 从 AWS_ 开头的环境变量与共享配置文件补全没有显式给出的客户端选项（双栈与 FIPS 端点、
-// 自定义端点、响应校验和等），它们改变请求的主机名与预签名地址的查询串，整份比对的结果因此会随执行测试的机器而变。载入时移除宿主的
-// AWS_ 环境变量，把共享的配置文件与凭证文件指向空设备（区域与凭证由用例构造客户端时显式给出），结束时恢复宿主的值。
-const hostAwsEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith("AWS_")));
-for (const name of Object.keys(hostAwsEnv)) delete process.env[name];
-Object.assign(process.env, { AWS_CONFIG_FILE: os.devnull, AWS_SHARED_CREDENTIALS_FILE: os.devnull });
-after(() => {
-  for (const name of Object.keys(process.env)) if (name.startsWith("AWS_")) delete process.env[name];
-  Object.assign(process.env, hostAwsEnv);
-});
+// 自定义端点、响应校验和等），它们改变请求的主机名与预签名地址的查询串，整份比对的结果因此会随执行测试的机器而变。载入时隔离宿主的
+// AWS 配置（区域与凭证由用例构造客户端时显式给出），结束时还原宿主的值。
+after(isolateHostAws());
 
 const LOC = { bucket: "gherkai-artifacts-123456789012-us-west-2", key: "apps/9f2c/shop-debug (1).apk" };
 const FAKE_CREDS = { accessKeyId: "AKIDEXAMPLE", secretAccessKey: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY" };
@@ -65,14 +59,13 @@ const KEY_PATH = "/apps/9f2c/shop-debug%20%281%29.apk";
 const head = (hostname: string, signal: string): SeenRequest =>
   ({ method: "HEAD", protocol: "https:", hostname, path: KEY_PATH, query: {}, abortSignal: signal });
 
-/** 本模块自己构造的错误整份：确切类型、整句，没有归类标记（区域无法确定的错误不带）。 */
-function plainError(type: ErrorConstructor, message: string) {
-  return (e: unknown) => {
-    assert.deepStrictEqual({ type: (e as Error).constructor, message: (e as Error).message, classification: readClassification(e) },
-      { type, message, classification: null });
-    return true;
-  };
-}
+/** 一个抛出物的整份：可比形态（类名、name、整句、自有可枚举属性与 cause）与挂在上面的归类标记（不可枚举，单独读出）。 */
+const withClassification = (e: unknown) => ({ ...errorShape(e), classification: readClassification(e) });
+/** assert.rejects 的校验：本模块自己构造的错误恰是 Error、说明是整句、没有自有可枚举属性，也没有归类标记（区域无法确定的错误不带）。 */
+const unclassified = (message: string) => (e: unknown): true => {
+  assert.deepStrictEqual(withClassification(e), { ...plainError(message), classification: null });
+  return true;
+};
 
 // 预签名的签名时刻固定在 2026-12-07T01:02:03Z：地址里的日期与签名随签名时刻而变，固定之后整个地址可以写成字面量
 const SIGNED_AT = Date.UTC(2026, 11, 7, 1, 2, 3);
@@ -168,11 +161,11 @@ test("存在性检查：桶在别的区域时 S3 回 301，按响应头给出的
 
 test("存在性检查：301 却没有区域头，或跟随一次之后仍被重定向，抛出区域无法确定的错误、不再跟随（接缝按未归类的准备失败处置）", async () => {
   const noHeader = s3AppObjectStore({ client: offlineClient(301) });
-  await assert.rejects(checkAppObject(noHeader, LOC, AbortSignal.timeout(5_000)), plainError(Error, REGION_UNKNOWN));
+  await assert.rejects(checkAppObject(noHeader, LOC, AbortSignal.timeout(5_000)), unclassified(REGION_UNKNOWN));
   const twiceSeen: SeenRequest[] = [];
   const twice = crossRegionStore(twiceSeen, 301, { "x-amz-bucket-region": "eu-west-1" });
   const deadline = named("deadline", AbortSignal.timeout(5_000));
-  await assert.rejects(checkAppObject(twice, LOC, deadline), plainError(Error, REGION_UNKNOWN));
+  await assert.rejects(checkAppObject(twice, LOC, deadline), unclassified(REGION_UNKNOWN));
   // 至多两次 HEAD：首次与跟随一次重定向之后的那次
   assert.deepStrictEqual(twiceSeen, [
     head(WEST_HOST, "deadline"),
@@ -224,9 +217,10 @@ test("存在性检查：截止信号已中止时网络层没有响应，原样�
   aborted.abort();
   // 抛出的就是网络层抛出的那个异常（SDK 在它上面记下尝试次数），没有挂归类标记
   await assert.rejects(checkAppObject(s3AppObjectStore({ client }), LOC, aborted.signal), (e: unknown) => {
-    assert.equal(e, abortError);
-    assert.deepStrictEqual({ fields: { ...(e as object) }, classification: readClassification(e) },
-      { fields: { name: "AbortError", $metadata: { attempts: 1, totalRetryDelay: 0 } }, classification: null });
+    assert.deepStrictEqual({ same: e === abortError, ...withClassification(e) }, {
+      same: true, type: "Error", name: "AbortError", message: "Request aborted", fields: { $metadata: { attempts: 1, totalRetryDelay: 0 } },
+      classification: null,
+    });
     return true;
   });
 });
@@ -339,9 +333,7 @@ function fakeControl(states: number[], failures: { activate?: Error; terminate?:
 /** 原样传出的异常整份：就是注入的那个对象，消息与自有字段与注入时相同，归类标记是 classification。 */
 function passedThrough(injected: Error, message: string, classification: StepClassification | null) {
   return (e: unknown) => {
-    assert.deepStrictEqual(
-      { same: e === injected, message: (e as Error).message, fields: { ...(e as object) }, classification: readClassification(e) },
-      { same: true, message, fields: {}, classification });
+    assert.deepStrictEqual({ same: e === injected, ...withClassification(e) }, { same: true, ...plainError(message), classification });
     return true;
   };
 }
@@ -460,8 +452,8 @@ test("重启：采样到自退即抛错，异常带 engine_error 的归类标记
   const { control, sleep } = fakeControl([APP_STATE.NOT_RUNNING]);
   // 整句与首次启动自退的那句不同
   await assert.rejects(appHandle(control, APP_ID, { sleep }).restart(), (e: unknown) => {
-    assert.deepStrictEqual({ type: (e as Error).constructor, message: (e as Error).message, classification: readClassification(e) },
-      { type: Error, message: RESTART_SELF_EXIT, classification: { errorType: "engine_error", message: RESTART_SELF_EXIT } });
+    assert.deepStrictEqual(withClassification(e),
+      { ...plainError(RESTART_SELF_EXIT), classification: { errorType: "engine_error", message: RESTART_SELF_EXIT } });
     return true;
   });
 });

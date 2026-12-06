@@ -13,7 +13,7 @@
 // 永不返回的真实 S3 客户端构造（SDK 在等凭据时不响应中止信号）；「会话事件没能写出」的主流程用例经 runScope 的四个出口执行，
 // 会话块与终结块是真实实现，核对事件写失败时照常释放、退出码为 1、device-session.json 的 release_failed 只记释放本身。文件末尾另验缺省装配（device/parts.mts）接上的是各块的真实实现，
 // 以及接缝模块的静态加载闭包带到三项设备依赖。
-import { afterEach, test } from "node:test";
+import { after, afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -45,7 +45,16 @@ import { runScope } from "../worker/run-scope.mjs";
 import { DeterministicAssertion, match, selectHandler, type SelectedHandler, type WebdriverCtx } from "../worker/deterministic.mjs";
 import "../worker/deterministic.steps.mjs";
 import type { Job } from "../lib/job-source.mjs";
-import { captureStderr, readText } from "../../testing/worker-exit.mjs";
+import { captureStderr, errorShape, isolateHostAws, plainError, readText, thrown } from "../../testing/worker-exit.mjs";
+
+// 本文件有用例在进程内构造真实的 AWS SDK 客户端（预签名挂住的那一条），整份比对它的结果：SDK 从宿主 AWS_ 开头的环境变量与共享配置
+// 文件补全没有显式给出的客户端选项（双栈与 FIPS 端点、自定义端点等），它们改变请求的主机名与预签名地址，结果因此会随执行测试的机器
+// 而变。载入时隔离宿主的 AWS 配置，结束时还原宿主的值。
+after(isolateHostAws());
+
+// runScope 在执行时读 MIDSCENE_RUN_DIR（evidence 落点、诊断日志目录与整目录 flush 的根）：执行测试的 shell 里设了它，step_done 会多带
+// evidence 链接，evidence 也会写进那个目录。这里的用例都不要运行目录，所以在文件开头删掉它
+delete process.env.MIDSCENE_RUN_DIR;
 
 // ---- 假部件 ----
 
@@ -132,14 +141,12 @@ function acquireFailedDoc(target: { device: string; ui_kind: string; app_id: str
   };
 }
 
-/** 抛出物的整份形态，用来与期望整份相比：错误名、整句消息与挂在上面的 step 级归类（归类挂在 symbol 键上、不在可枚举键里，单独读出）。 */
-function thrown(e: unknown): { name: string; message: string; classification: ReturnType<typeof readClassification> } {
-  assert.ok(e instanceof Error, `抛出的不是 Error：${String(e)}`);
-  return { name: e.name, message: e.message, classification: readClassification(e) };
-}
+/** 抛出物的整份形态，用来与期望整份相比：可比形态（类名、name、整句、自有可枚举属性与 cause）并上挂在它上面的 step 级归类（归类挂在
+ *  不可枚举的 symbol 键上、不在可比形态里，单独读出）。 */
+const withClassification = (e: unknown) => ({ ...errorShape(e), classification: readClassification(e) });
 /** 带 step 级归类、消息与归类同一句的执行异常的整份形态（接缝自己构造的异常都是这个形态）。 */
 function classified(errorType: string, message: string) {
-  return { name: "Error", message, classification: { errorType, message } };
+  return { ...plainError(message), classification: { errorType, message } };
 }
 
 type Target = { device: "android" | "ios"; uiKind: "web" | "app" };
@@ -1168,7 +1175,7 @@ test("句柄上下文恰为七个字段：driver 是守卫代理；应用目标�
     "句柄写的诊断",
   ]);
   await assert.rejects(appCtx!.withWebContext(() => 1), (e) => {
-    assert.deepEqual(thrown(e),
+    assert.deepEqual(withClassification(e),
       classified("capability_unavailable", "应用目标在原生界面上执行，没有网页上下文；请改用原生界面上的操作，或改写为 AI 步"));
     return true;
   });
@@ -1183,7 +1190,7 @@ test("requires web_context：不提供记 capability_unavailable、探测出错�
     await ready(h);
     let called = false;
     assert.throws(() => h.surface.bindHandler(webdriverSelected(() => { called = true; }, ["web_context"])),
-      (e) => { assert.deepEqual(thrown(e), classified(errorType, message)); return true; });
+      (e) => { assert.deepEqual(withClassification(e), classified(errorType, message)); return true; });
     assert.equal(called, false);
     await h.surface.release("normal");
   }
@@ -1200,7 +1207,7 @@ test("playwright 句柄落到设备上同步抛出 engine_error", async () => {
   const h = harness();
   await ready(h);
   assert.throws(() => h.surface.bindHandler({ kind: "playwright", fn: () => {} }), (e) => {
-    assert.deepEqual(thrown(e), classified("engine_error", "这一步的确定性实现只能在桌面浏览器上执行，不能在设备上执行"));
+    assert.deepEqual(withClassification(e), classified("engine_error", "这一步的确定性实现只能在桌面浏览器上执行，不能在设备上执行"));
     return true;
   });
 });
@@ -1235,7 +1242,7 @@ test("导航失败没有归类时挂 engine_error；已带归类的原样传出"
   // 归类挂在适配器抛出的那个异常上
   await assert.rejects(h.surface.navigate("myshop://x"), (e) => {
     assert.strictEqual(e, unmarked);
-    assert.deepEqual(thrown(e), { name: "Error", message: "boom", classification: { errorType: "engine_error", message: "未能打开地址：boom" } });
+    assert.deepEqual(withClassification(e), { ...plainError("boom"), classification: { errorType: "engine_error", message: "未能打开地址：boom" } });
     return true;
   });
   const { attachClassification } = await import("../worker/surface.mjs");
@@ -1318,7 +1325,7 @@ test("执行窗口：进入时发令牌、结束时撤销；守卫判过结果�
   const unknown = { errorType: "engine_error" as const, message: "设备在等待时间内没有回应，这一步可能已执行也可能未执行" };
   h.setGuardOutcome({ failure: unknown, resultUnknown: true });
   await assert.rejects(h.surface.execute(async () => "handler 吞掉了守卫的异常"), (e) => {
-    assert.deepEqual(thrown(e), classified("engine_error", RESULT_UNKNOWN_TEXT));
+    assert.deepEqual(withClassification(e), classified("engine_error", RESULT_UNKNOWN_TEXT));
     return true;
   });
   assert.equal(await h.surface.preScenarioCheck(), null);
@@ -1338,7 +1345,7 @@ test("存活探测失败按会话状态分流：仍在运行记 engine_error，�
     await ready(h);
     h.setGuardOutcome({ failure: unknown, resultUnknown: true });
     await assert.rejects(h.surface.execute(async () => {}), (e) => {
-      assert.deepEqual(thrown(e), classified("engine_error", RESULT_UNKNOWN_TEXT), status);
+      assert.deepEqual(withClassification(e), classified("engine_error", RESULT_UNKNOWN_TEXT), status);
       return true;
     });
     h.appiumSession.screenshotFails = true;
@@ -1354,12 +1361,12 @@ test("守卫判会话丢失时锁存：后续执行直接拒绝、不再发令�
   h.setGuardOutcome({ failure: { errorType: "session_lost", message: "x" }, resultUnknown: false });
   // 守卫记下的消息换成会话中途丢失的那一句
   await assert.rejects(h.surface.execute(async () => {}), (e) => {
-    assert.deepEqual(thrown(e), classified("session_lost", SESSION_LOST_TEXT));
+    assert.deepEqual(withClassification(e), classified("session_lost", SESSION_LOST_TEXT));
     return true;
   });
   const opened = h.guard.opened;
   await assert.rejects(h.surface.execute(async () => {}), (e) => {
-    assert.deepEqual(thrown(e), classified("session_lost", SESSION_LOST_TEXT));
+    assert.deepEqual(withClassification(e), classified("session_lost", SESSION_LOST_TEXT));
     return true;
   });
   assert.equal(h.guard.opened, opened);
@@ -1384,15 +1391,16 @@ test("执行出口：handler 与 AI 自己抛出的未标记异常挂 engine_err
     h.surface.execute(async (signal) => { assert.ok(signal instanceof AbortSignal); throw actError; }),
     (e) => {
       assert.strictEqual(e, actError);
-      assert.deepEqual(thrown(e),
-        { name: "Error", message: "read ECONNRESET", classification: { errorType: "engine_error", message: "Error: read ECONNRESET" } });
+      assert.deepEqual(withClassification(e), {
+        type: "Error", name: "Error", message: "read ECONNRESET", fields: { code: "ECONNRESET" },
+        classification: { errorType: "engine_error", message: "Error: read ECONNRESET" },
+      });
       return true;
     },
   );
   // 不是 Error 的抛出物也带上标记：包成以它为消息、以它为原因的 Error
   await assert.rejects(h.surface.execute(async () => { throw "socket hang up"; }), (e) => {
-    assert.deepEqual(thrown(e), classified("engine_error", "socket hang up"));
-    assert.equal((e as Error).cause, "socket hang up");
+    assert.deepEqual(withClassification(e), { ...classified("engine_error", "socket hang up"), cause: { value: "socket hang up" } });
     return true;
   });
 });
@@ -1419,7 +1427,9 @@ test("执行出口：断言异常保持不带标记（由 run-scope 判 failed�
   const notHeld = new DeterministicAssertion("不成立");
   await assert.rejects(h.surface.execute(async () => { throw notHeld; }), (e) => {
     assert.strictEqual(e, notHeld);
-    assert.deepEqual(thrown(e), { name: "Error", message: "不成立", classification: { errorType: "engine_error", message: RESULT_UNKNOWN_TEXT } });
+    assert.deepEqual(withClassification(e), {
+      type: "DeterministicAssertion", name: "Error", message: "不成立", fields: {}, classification: { errorType: "engine_error", message: RESULT_UNKNOWN_TEXT },
+    });
     return true;
   });
 });
@@ -1432,7 +1442,7 @@ test("会话年龄到 max_session_s：scenario 前核对与 step 前核对都归
   assert.deepEqual(await h.surface.preScenarioCheck(), { errorType: "session_lost", message: SESSION_LOST_TEXT });
   assert.deepEqual(await h.surface.preStep(), { errorType: "session_lost", message: SESSION_LOST_TEXT });
   await assert.rejects(h.surface.execute(async () => {}), (e) => {
-    assert.deepEqual(thrown(e), classified("session_lost", SESSION_LOST_TEXT));
+    assert.deepEqual(withClassification(e), classified("session_lost", SESSION_LOST_TEXT));
     return true;
   });
   assert.equal(h.guard.opened, 0);
@@ -1449,7 +1459,7 @@ test("会话年龄在执行中途到点：中止当前 act、撤销令牌，这�
     // 归类挂在 act 因中止而抛出的那个异常上
     (e) => {
       assert.strictEqual(e, aborted);
-      assert.deepEqual(thrown(e), { name: "Error", message: "aborted", classification: { errorType: "session_lost", message: SESSION_LOST_TEXT } });
+      assert.deepEqual(withClassification(e), { ...plainError("aborted"), classification: { errorType: "session_lost", message: SESSION_LOST_TEXT } });
       return true;
     },
   );
@@ -2127,10 +2137,8 @@ test("释放后内建导航的私有通道被撤销，下一个接缝可以重�
 // ---- 构造期 ----
 
 /** 缺本次运行编号时构造即抛出的错误（接缝与缺省装配同一句）。 */
-const MISSING_RUN_ID = {
-  name: "Error",
-  message: "缺少环境变量 RUN_ID（本次运行的编号），无法为浏览器会话或远程访问会话命名。worker 应由 gherkai 命令行工具或云端后端启动，两者都会设置该变量。",
-};
+const MISSING_RUN_ID = plainError(
+  "缺少环境变量 RUN_ID（本次运行的编号），无法为浏览器会话或远程访问会话命名。worker 应由 gherkai 命令行工具或云端后端启动，两者都会设置该变量。");
 
 test("构造期：重规划上限缺省 12，env 覆盖为正整数，非法值即抛出并点名该键", () => {
   const base = { generateReport: true, persistExecutionDump: true } as never;
@@ -2140,14 +2148,16 @@ test("构造期：重规划上限缺省 12，env 覆盖为正整数，非法值�
   assert.deepEqual(deviceAgentOpts(base, { [REPLANNING_LIMIT_ENV]: "20" }), withLimit(20));
   // 与 worker 启动期的校验同一读法（limits 的 replanningCycleLimit）：前导零与首尾空白按 SDK 的读法忽略，启动时放行的值这里不另拒
   assert.deepEqual(deviceAgentOpts(base, { [REPLANNING_LIMIT_ENV]: " 012 " }), withLimit(12));
-  const invalid = (value: string) => ({
-    name: "Error",
-    message: `环境变量 MIDSCENE_REPLANNING_CYCLE_LIMIT 的值 ${JSON.stringify(value)} 不是正整数；请改为正整数（设备目标上缺省为 12），或删除这个环境变量`,
+  // 非法值抛出的恰是 Error、说明是整句、没有自有属性，也不带归类标记
+  const throwsInvalid = (fn: () => unknown, value: string) => assert.throws(fn, (e) => {
+    assert.deepEqual(withClassification(e), {
+      ...plainError(`环境变量 MIDSCENE_REPLANNING_CYCLE_LIMIT 的值 ${JSON.stringify(value)} 不是正整数；请改为正整数（设备目标上缺省为 12），或删除这个环境变量`),
+      classification: null,
+    }, JSON.stringify(value));
+    return true;
   });
-  for (const bad of ["0", "-1", "1.5", "abc", "", "1e3"]) {
-    assert.throws(() => deviceAgentOpts(base, { [REPLANNING_LIMIT_ENV]: bad }), invalid(bad), bad);
-  }
-  assert.throws(() => harness({ env: { [REPLANNING_LIMIT_ENV]: "x" } }), invalid("x"));
+  for (const bad of ["0", "-1", "1.5", "abc", "", "1e3"]) throwsInvalid(() => deviceAgentOpts(base, { [REPLANNING_LIMIT_ENV]: bad }), bad);
+  throwsInvalid(() => harness({ env: { [REPLANNING_LIMIT_ENV]: "x" } }), "x");
 });
 
 test("构造期：不注入部件时用缺省装配，只组装、不发事件；缺本次运行编号时同步抛出并点名该键；桌面目标不能构造设备接缝", () => {
@@ -2164,13 +2174,13 @@ test("构造期：不注入部件时用缺省装配，只组装、不发事件�
   const saved = process.env[RUN_ID_ENV];
   process.env[RUN_ID_ENV] = "run-from-process";
   try {
-    assert.throws(() => createDeviceSurface(deps, { env: {} }), MISSING_RUN_ID);
+    assert.deepStrictEqual(thrown(() => createDeviceSurface(deps, { env: {} })), MISSING_RUN_ID);
   } finally {
     if (saved === undefined) delete process.env[RUN_ID_ENV]; else process.env[RUN_ID_ENV] = saved;
   }
   const desktop = { ...deps, job: { ...deps.job, target: { device: "desktop", uiKind: "web" }, deviceRequest: null } };
-  assert.throws(() => createDeviceSurface(desktop, { env: { [RUN_ID_ENV]: "run-1" } }),
-    { name: "Error", message: '这个 job 的测试目标不是移动设备（设备 "desktop"，界面类型 "web"）' });
+  assert.deepStrictEqual(thrown(() => createDeviceSurface(desktop, { env: { [RUN_ID_ENV]: "run-1" } })),
+    plainError('这个 job 的测试目标不是移动设备（设备 "desktop"，界面类型 "web"）'));
 });
 
 // ---- 会话事件的线上形状（与 core 的协议解码逐条对照） ----
@@ -2187,11 +2197,11 @@ test("session_opened：三种来源的形状；attempted 只带会话名，空�
                       { sessionId: null, name: "n", origin: "attempted" as const, device: null }]) {
     assert.deepEqual(sessionOpenedEvent("s", fact), { type: "session_opened", scopeId: "s", sessionId: null, name: "n", origin: "attempted" });
   }
-  assert.throws(() => sessionOpenedEvent("s", { sessionId: null, name: "", origin: "attempted" }),
-    { name: "Error", message: "session_opened 缺会话名：会话名是配对键的回退，必须非空" });
-  const attemptedOnlyName = { name: "Error", message: "session_opened 的 attempted 只带会话名：sessionId 须为 null、不带 device" };
-  assert.throws(() => sessionOpenedEvent("s", { sessionId: ARN1, name: "n", origin: "attempted" }), attemptedOnlyName);
-  assert.throws(() => sessionOpenedEvent("s", { sessionId: null, name: "n", origin: "attempted", device }), attemptedOnlyName);
+  assert.deepStrictEqual(thrown(() => sessionOpenedEvent("s", { sessionId: null, name: "", origin: "attempted" })),
+    plainError("session_opened 缺会话名：会话名是配对键的回退，必须非空"));
+  const attemptedOnlyName = plainError("session_opened 的 attempted 只带会话名：sessionId 须为 null、不带 device");
+  assert.deepStrictEqual(thrown(() => sessionOpenedEvent("s", { sessionId: ARN1, name: "n", origin: "attempted" })), attemptedOnlyName);
+  assert.deepStrictEqual(thrown(() => sessionOpenedEvent("s", { sessionId: null, name: "n", origin: "attempted", device })), attemptedOnlyName);
 });
 
 test("session_closed：observedS 为数值或 null（null 不改成 0），providerMinutes 可缺；同一会话只发一条", async () => {
@@ -2200,8 +2210,8 @@ test("session_closed：observedS 为数值或 null（null 不改成 0），provi
   assert.deepEqual(
     sessionClosedEvent("s", { sessionId: null, name: "n", release: "unconfirmed", observedS: 3.5, providerMinutes: { total: 2, metered: 2, unmetered: 0 } }),
     { type: "session_closed", scopeId: "s", sessionId: null, name: "n", release: "unconfirmed", observedS: 3.5, providerMinutes: { total: 2, metered: 2, unmetered: 0 } });
-  assert.throws(() => sessionClosedEvent("s", { sessionId: ARN1, name: "n", release: "confirmed", observedS: Number.NaN }),
-    { name: "Error", message: "session_closed 的 observedS 须为有限数值或 null，收到 NaN" });
+  assert.deepStrictEqual(thrown(() => sessionClosedEvent("s", { sessionId: ARN1, name: "n", release: "confirmed", observedS: Number.NaN })),
+    plainError("session_closed 的 observedS 须为有限数值或 null，收到 NaN"));
   const out: Record<string, unknown>[] = [];
   const sink = sessionEventSink("s", async (e) => { out.push(e); });
   await sink.closed({ sessionId: ARN1, name: "n", release: "unconfirmed", observedS: null });
@@ -2243,7 +2253,7 @@ test("缺省装配：适配器按会话回报的 automationName 选出两种驱�
 test("缺省装配：守卫是命令守卫的构造处；缺本次运行编号时构造即抛出", () => {
   const parts = defaultDeviceParts(partsEnv({ [RUN_ID_ENV]: "run-1" }));
   assert.equal(parts.guards, commandGuardFactory);
-  assert.throws(() => defaultDeviceParts(partsEnv({})), MISSING_RUN_ID);
+  assert.deepStrictEqual(thrown(() => defaultDeviceParts(partsEnv({}))), MISSING_RUN_ID);
 });
 
 // 收起键盘的命令报错而键盘已不在时只记一行日志：缺省装配的 Agent 工厂没接上部件环境的日志出口时，生产环境里这类失败既不传出异常、

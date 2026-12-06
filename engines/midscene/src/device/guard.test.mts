@@ -29,7 +29,9 @@ import {
 } from "./guard.mjs";
 import type { CommandGuard, DriverAdapter, WindowOutcome } from "./surface.mjs";
 import { attachClassification, readClassification, type StepClassification, type StepFailure } from "../worker/surface.mjs";
-import { jsonValue, processExit, streamText } from "../../testing/worker-exit.mjs";
+import {
+  errorShape, jsonValue, plainError, processExit, streamText, webdriverErrorOf, type ThrownShape, type WebdriverErrorParts,
+} from "../../testing/worker-exit.mjs";
 
 // ---- 假执行实例 ----
 
@@ -58,9 +60,9 @@ const timeoutError = () =>
   codeError("ETIMEDOUT", 'Request timed out! Consider increasing the "connectionRetryTimeout" option.');
 
 // 注入时异常的消息与自有字段：守卫原样传出注入的异常时两者都不变（标记挂在原异常上，适配器仍按原消息再归类），rejectsWith 据此核对
-const injectedAs = new WeakMap<object, { message: string; fields: object }>();
+const injectedAs = new WeakMap<object, ThrownShape>();
 function remember(e: unknown): void {
-  if (e instanceof Error) injectedAs.set(e, { message: e.message, fields: { ...e } });
+  if (e instanceof Error) injectedAs.set(e, errorShape(e));
 }
 
 /** 假执行实例记下的一条命令：命令名与收到的全部实参，以冒号相接（字符串原样，其余写成 JSON）。 */
@@ -157,41 +159,23 @@ async function inStep<T>(
   }
 }
 
-/** 真实 WebdriverIO 抛出的错误的要素：构造函数的名字（webdriver 不导出它的错误类）、整句、请求地址与其余自有字段。错误上的 opts 是
- *  webdriver 发这次请求的选项（连接池、这次请求的中止信号与请求头），用例控制不了，不比。 */
-interface WebdriverErrorShape {
-  type: string;
-  message: string;
-  url: string;
-  fields: Record<string, unknown>;
-}
-
-function webdriverErrorOf(e: unknown): WebdriverErrorShape {
-  const { opts: _opts, url, ...fields } = e as Record<string, unknown>;
-  return { type: (e as Error).constructor.name, message: (e as Error).message, url: String(url), fields };
-}
-
-/** 一个抛出物的整份：确切类型、整句、自有的可枚举字段与 runStep 读到的归类标记。 */
-const rejectionOf = (e: unknown) => ({
-  type: (e as Error).constructor, message: (e as Error).message, fields: { ...(e as object) }, classification: readClassification(e),
-});
-/** 守卫自己构造的拒绝：恰是 Error，消息是整句，没有自有的可枚举字段。 */
-const guardRejection = (message: string, classification: StepClassification) => ({ type: Error, message, fields: {}, classification });
+/** 一个抛出物的整份：可比形态（类名、name、整句、自有可枚举属性与 cause）与 runStep 读到的归类标记。 */
+const rejectionOf = (e: unknown) => ({ ...errorShape(e), classification: readClassification(e) });
+/** 守卫自己构造的拒绝：恰是 Error，消息是整句，没有自有的可枚举属性。 */
+const guardRejection = (message: string, classification: StepClassification) => ({ ...plainError(message), classification });
 
 /** 被拒绝的调用整份比对，返回抛出物。thrown 是期望的异常：字符串是守卫自己构造的拒绝的整句；Error 是用例注入、经守卫原样传出的
- *  那个异常对象（比同一性，消息与自有字段与注入时相同）；其余是真实 WebdriverIO 抛出的错误的要素。classification 是 runStep 读到的
- *  整份归类标记（会话仍在运行的事实只在查到 RUNNING 时出现）。 */
+ *  那个异常对象（比同一性，可比形态与注入时相同）；其余是真实 WebdriverIO 抛出的错误的要素（webdriverErrorOf：它带有用例控制不了的
+ *  请求选项，按要素比）。classification 是 runStep 读到的整份归类标记（会话仍在运行的事实只在查到 RUNNING 时出现）。 */
 async function rejectsWith(
-  promise: unknown, thrown: string | Error | WebdriverErrorShape, classification: StepClassification,
+  promise: unknown, thrown: string | Error | WebdriverErrorParts, classification: StepClassification,
 ): Promise<unknown> {
   let caught: unknown = undefined;
   await assert.rejects(async () => { await promise; }, (e: unknown) => { caught = e; return true; });
   if (typeof thrown === "string") {
     assert.deepStrictEqual(rejectionOf(caught), guardRejection(thrown, classification));
   } else if (thrown instanceof Error) {
-    assert.deepStrictEqual(
-      { injected: caught === thrown, message: (caught as Error).message, fields: { ...(caught as object) }, classification: readClassification(caught) },
-      { injected: true, ...injectedAs.get(thrown), classification });
+    assert.deepStrictEqual({ injected: caught === thrown, ...rejectionOf(caught) }, { injected: true, ...injectedAs.get(thrown), classification });
   } else {
     assert.deepStrictEqual({ ...webdriverErrorOf(caught), classification: readClassification(caught) }, { ...thrown, classification });
   }
@@ -760,14 +744,14 @@ const CLICK_EL1 = sent("POST", "/element/el-1/click", {});
 const SOCKET_FAILED = "Request failed with error code UND_ERR_SOCKET";
 const TIMED_OUT = 'Request timed out! Consider increasing the "connectionRetryTimeout" option.';
 /** 真实 WebdriverIO 在请求本身失败（连接被重置、客户端超时）时抛出的错误的要素；地址按用例起的假服务端拼出。 */
-const requestError = (server: FakeServer, route: string, method: string, reason: string, code: string): WebdriverErrorShape => ({
+const requestError = (server: FakeServer, route: string, method: string, reason: string, code: string): WebdriverErrorParts => ({
   type: "WebDriverRequestError",
   message: `WebDriverError: ${reason} when running "${route}" with method "${method}"`,
   url: `${server.url.href}session/${SESSION}/${route}`,
   fields: { statusCode: undefined, body: undefined, code },
 });
 /** 真实 WebdriverIO 在服务端回非 2xx 时抛出的错误的要素（假服务端按计划回的错误消息是「planned 状态码」）。 */
-const responseError = (server: FakeServer, route: string, method: string, status: number): WebdriverErrorShape => ({
+const responseError = (server: FakeServer, route: string, method: string, status: number): WebdriverErrorParts => ({
   type: "_WebDriverResponseError",
   message: `WebDriverError: planned ${status} when running "${route}" with method "${method}"`,
   url: `${server.url.href}session/${SESSION}/${route}`,

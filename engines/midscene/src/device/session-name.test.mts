@@ -7,6 +7,7 @@ import {
   AGENTCORE_SESSION_NAME_MAX, DEVICE_FARM_SESSION_NAME_MAX, RUN_ID_ENV, encode, runIdFromEnv, scopeHash,
 } from "./session-name.mjs";
 import { readClassification } from "../worker/surface.mjs";
+import { errorShape, plainError, type ThrownShape } from "../../testing/worker-exit.mjs";
 
 const RUN = "20260629T141207Z-a3f9c1";
 const CHECKOUT_HASH = "c7761e58969f7edd";                    // sha256("checkout") 的前 16 位
@@ -14,16 +15,12 @@ const CJK_SCOPE = "登录 流程/a~b:c";
 const CJK_HASH = "ab5bc226428ff117";                         // sha256(UTF-8 "登录 流程/a~b:c") 的前 16 位
 const CJK_ENCODED = "%E7%99%BB%E5%BD%95%20%E6%B5%81%E7%A8%8B%2Fa%7Eb%3Ac";
 
-/** assert.throws 的校验函数：抛出的恰是 type（构造函数相同，不是子类），消息是整句 message，没有归类标记。 */
-function thrown(type: ErrorConstructor, message: string) {
-  return (e: unknown) => {
-    assert.deepStrictEqual(
-      { type: (e as Error).constructor, name: (e as Error).name, message: (e as Error).message, classification: readClassification(e) },
-      { type, name: type.name, message, classification: null });
-    return true;
-  };
-}
-const rangeError = (message: string) => thrown(RangeError, message);
+/** assert.throws 的校验函数：抛出物的可比形态恰是 shape（类名、name、整句、自有可枚举属性），没有归类标记（不可枚举，单独读出）。 */
+const unclassified = (shape: ThrownShape) => (e: unknown): true => {
+  assert.deepStrictEqual({ ...errorShape(e), classification: readClassification(e) }, { ...shape, classification: null });
+  return true;
+};
+const rangeError = (message: string) => unclassified({ type: "RangeError", name: "RangeError", message, fields: {} });
 const RUN_ID_MISSING = "缺少环境变量 RUN_ID（本次运行的编号），无法为浏览器会话或远程访问会话命名。" +
   "worker 应由 gherkai 命令行工具或云端后端启动，两者都会设置该变量。";
 
@@ -142,7 +139,7 @@ test(`runIdFromEnv：读 ${RUN_ID_ENV}；缺失或为空时报错，消息说明
   assert.equal(runIdFromEnv({ RUN_ID: RUN }), RUN);
   for (const env of [{}, { RUN_ID: "" }]) {
     // 整句说明缺了什么与 worker 应由谁启动（两条启动途径各是一项事实）；装配错误与版本无关，不引使用者去对齐版本
-    assert.throws(() => runIdFromEnv(env), thrown(Error, RUN_ID_MISSING));
+    assert.throws(() => runIdFromEnv(env), unclassified(plainError(RUN_ID_MISSING)));
   }
 });
 
@@ -152,7 +149,7 @@ test("runIdFromEnv：缺省读 process.env", () => {
     process.env.RUN_ID = "run-from-env";
     assert.equal(runIdFromEnv(), "run-from-env");
     delete process.env.RUN_ID;
-    assert.throws(() => runIdFromEnv(), thrown(Error, RUN_ID_MISSING));
+    assert.throws(() => runIdFromEnv(), unclassified(plainError(RUN_ID_MISSING)));
   } finally {
     if (saved === undefined) delete process.env.RUN_ID; else process.env.RUN_ID = saved;
   }

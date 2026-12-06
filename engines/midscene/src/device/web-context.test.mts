@@ -16,6 +16,7 @@ import { createAppiumSession } from "./appium.mjs";
 import { WEB_CONTEXT_RELIST_DELAY_MS } from "./limits.mjs";
 import { createDeviceSurface, type DeviceParts, type ProbeConclusion } from "./surface.mjs";
 import { readClassification, type SurfaceDeps, type TargetSurface } from "../worker/surface.mjs";
+import { errorShape, plainError } from "../../testing/worker-exit.mjs";
 import type { SelectedHandler, WebdriverCtx } from "../worker/deterministic.mjs";
 import "../worker/deterministic.steps.mjs";
 
@@ -122,10 +123,11 @@ test("定位：一个候选即采用；多个候选立即拒绝、不再列；�
 // 定位失败抛出的错误：消息与归类上的消息是同一整句，类别是 engine_error
 const MULTIPLE_PAGES = "设备上有多个网页页面，无法确定被测页面";
 const NO_PAGE = "设备上没有找到被测网页页面，无法进入网页上下文；请确认浏览器仍在前台后重试";
-/** assert.rejects 的校验函数：抛出的恰是 Error，消息是整句 message，带 engine_error 的归类、归类的消息是同一句。 */
+/** assert.rejects 的校验函数：抛出的恰是 Error，消息是整句 message，没有自有可枚举属性，带 engine_error 的归类（不可枚举，单独读出）、
+ *  归类的消息是同一句。 */
 const engineError = (message: string) => (e: unknown) => {
-  assert.deepStrictEqual({ type: (e as Error).constructor, message: (e as Error).message, classification: readClassification(e) },
-    { type: Error, message, classification: { errorType: "engine_error", message } });
+  assert.deepStrictEqual({ ...errorShape(e), classification: readClassification(e) },
+    { ...plainError(message), classification: { errorType: "engine_error", message } });
   return true;
 };
 

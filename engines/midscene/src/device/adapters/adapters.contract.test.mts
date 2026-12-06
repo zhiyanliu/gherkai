@@ -28,6 +28,7 @@ import {
 } from "./xcuitest.mjs";
 import { READ_ONLY_MOBILE_COMMANDS as ANDROID_READ_ONLY } from "./uiautomator2.mjs";
 import { applicationLongEdge } from "../probe.mjs";
+import { errorShape, plainError, thrown } from "../../../testing/worker-exit.mjs";
 
 const FIXTURES = path.join(import.meta.dirname, "fixtures");
 const W3C_ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf";
@@ -101,11 +102,9 @@ function guardMarked(error: Error, sessionRunningConfirmed: boolean): Error {
   return attachClassification(error, sessionRunningConfirmed ? { ...failure, sessionRunningConfirmed: true } : failure);
 }
 
-/** 抛出物的整份形态，用来与期望整份相比：错误名、整句消息与挂在上面的 step 级归类（归类挂在 symbol 键上、不在可枚举键里，单独读出）。 */
-function thrown(e: unknown): { name: string; message: string; classification: StepClassification | null } {
-  assert.ok(e instanceof Error, `抛出的不是 Error：${String(e)}`);
-  return { name: e.name, message: e.message, classification: readClassification(e) };
-}
+/** 抛出物的整份形态，用来与期望整份相比：可比形态（类名、name、整句、自有可枚举属性与 cause）并上挂在它上面的 step 级归类（归类挂在
+ *  不可枚举的 symbol 键上、不在可比形态里，单独读出）。 */
+const classified = (e: unknown) => ({ ...errorShape(e), classification: readClassification(e) });
 
 // 期望里的整句写成字面量，不取被测模块的常量；几条用例共用的写成下面的常量
 const DEEP_LINK_UNSUPPORTED_TEXT = "这台设备不支持经系统打开地址，无法执行这一步；请改写为 AI 步，或换一台设备";
@@ -285,7 +284,7 @@ test("未映射的键名记 capability_unavailable，不发任何命令", async 
     const rec = recorder();
     await assert.rejects(adapter.keyboardPress(rec.ctx(adapter.automationName === XCUITEST ? 3 : 1, inputContext), key), (e) => {
       const message = `这台设备上不能按下 ${JSON.stringify(key)} 键；请改写这一步，避免依赖这个按键`;
-      assert.deepEqual(thrown(e), { name: "Error", message, classification: { errorType: "capability_unavailable", message } });
+      assert.deepEqual(classified(e), { type: "Error", name: "Error", message, fields: {}, classification: { errorType: "capability_unavailable", message } });
       return true;
     });
     assert.deepEqual(rec.commands, [], `${adapter.automationName} ${key}`);
@@ -295,7 +294,7 @@ test("未映射的键名记 capability_unavailable，不发任何命令", async 
 test("iOS 的输入原语需要能力探测给出的输入上下文", async () => {
   const rec = recorder();
   await assert.rejects(createXcuitestAdapter().typeText(rec.ctx(3, null), "x"), (e) => {
-    assert.deepEqual(thrown(e), { name: "Error", message: "iOS 设备的输入需要能力探测给出的输入上下文", classification: null });
+    assert.deepEqual(classified(e), { type: "Error", name: "Error", message: "iOS 设备的输入需要能力探测给出的输入上下文", fields: {}, classification: null });
     return true;
   });
   assert.deepEqual(rec.commands, []);
@@ -312,7 +311,7 @@ test("Android：地址按 RFC 3986 字符集校验，; ' ( ) 与非 URI 字符�
     const adapter = createUiAutomator2Adapter({ foregroundPoll: FOREGROUND_POLL, sleep: rec.sleep });
     await assert.rejects(adapter.deepLink(rec.driver, address, "com.example.shop"), (e) => {
       const message = `地址含有设备无法原样传递的字符 ${JSON.stringify(bad)}；请把这些字符改为百分号编码（例如把 ( 写成 %28）后重试`;
-      assert.deepEqual(thrown(e), { name: "Error", message, classification: { errorType: "capability_unavailable", message } });
+      assert.deepEqual(classified(e), { type: "Error", name: "Error", message, fields: {}, classification: { errorType: "capability_unavailable", message } });
       return true;
     });
     assert.deepEqual(rec.commands, [], "校验不过时不发命令");
@@ -322,7 +321,7 @@ test("Android：地址按 RFC 3986 字符集校验，; ' ( ) 与非 URI 字符�
   await assert.rejects(createUiAutomator2Adapter({ foregroundPoll: FOREGROUND_POLL }).deepLink(rec.driver, "https://a.example/(x)", null),
     (e) => {
       const message = '地址含有设备无法原样传递的字符 "("、")"；请把这些字符改为百分号编码（例如把 ( 写成 %28）后重试';
-      assert.deepEqual(thrown(e), { name: "Error", message, classification: { errorType: "capability_unavailable", message } });
+      assert.deepEqual(classified(e), { type: "Error", name: "Error", message, fields: {}, classification: { errorType: "capability_unavailable", message } });
       return true;
     });
   assert.deepEqual(rec.commands, []);
@@ -375,7 +374,7 @@ test("Android：命令成功后前台始终不是被测应用记 engine_error，
     createUiAutomator2Adapter({ foregroundPoll: FOREGROUND_POLL, sleep: rec.sleep }).deepLink(rec.driver, "myshop://x", "com.example.shop"),
     (e) => {
       const message = "打开地址后前台不是被测应用；请改用应用能处理的地址，或确认应用声明了这个链接";
-      assert.deepEqual(thrown(e), { name: "Error", message, classification: { errorType: "engine_error", message } });
+      assert.deepEqual(classified(e), { type: "Error", name: "Error", message, fields: {}, classification: { errorType: "engine_error", message } });
       return true;
     });
   assert.deepEqual(rec.commands, [DEEP_LINK_TO_SHOP, CURRENT_PACKAGE, CURRENT_PACKAGE, CURRENT_PACKAGE]);
@@ -391,8 +390,8 @@ test("Android：前台在轮询期间切到被测应用即成功", async () => {
 
 test("Android：前台轮询参数必须是正整数次与非负间隔", () => {
   for (const foregroundPoll of [{ attempts: 0, intervalMs: 10 }, { attempts: 1.5, intervalMs: 10 }, { attempts: 2, intervalMs: -1 }]) {
-    assert.throws(() => createUiAutomator2Adapter({ foregroundPoll }),
-      { name: "Error", message: `foregroundPoll 须为正整数次与非负间隔，收到 ${JSON.stringify(foregroundPoll)}` });
+    assert.deepStrictEqual(thrown(() => createUiAutomator2Adapter({ foregroundPoll })),
+      plainError(`foregroundPoll 须为正整数次与非负间隔，收到 ${JSON.stringify(foregroundPoll)}`));
   }
 });
 
@@ -412,8 +411,8 @@ test("iOS：首次遇到不支持打开地址记 capability_unavailable 并缓�
     return true;
   });
   await assert.rejects(adapter.deepLink(rec.driver, "myapp://b", "com.example.app"), (e) => {
-    assert.deepEqual(thrown(e), {
-      name: "Error", message: DEEP_LINK_UNSUPPORTED_TEXT, classification: { errorType: "capability_unavailable", message: DEEP_LINK_UNSUPPORTED_TEXT },
+    assert.deepEqual(classified(e), { type: "Error",
+      name: "Error", message: DEEP_LINK_UNSUPPORTED_TEXT, fields: {}, classification: { errorType: "capability_unavailable", message: DEEP_LINK_UNSUPPORTED_TEXT },
     });
     return true;
   });
@@ -532,14 +531,14 @@ test("经命令守卫：会话仍在运行时 DeepLink 的两条驱动报错照�
   const ios = createXcuitestAdapter();
   const g = guarded(ios, { execute: [IOS_DRIVER_ERROR()] }, "RUNNING");
   await assert.rejects(ios.deepLink(g.driver, "myapp://a", "com.example.app"), (e) => {
-    assert.deepEqual(thrown(e), {
-      name: "unknown error", message: IOS_DRIVER_TEXT, classification: { errorType: "capability_unavailable", message: DEEP_LINK_UNSUPPORTED_TEXT },
+    assert.deepEqual(classified(e), { type: "Error",
+      name: "unknown error", message: IOS_DRIVER_TEXT, fields: {}, classification: { errorType: "capability_unavailable", message: DEEP_LINK_UNSUPPORTED_TEXT },
     });
     return true;
   });
   await assert.rejects(ios.deepLink(g.driver, "myapp://b", "com.example.app"), (e) => {
-    assert.deepEqual(thrown(e), {
-      name: "Error", message: DEEP_LINK_UNSUPPORTED_TEXT, classification: { errorType: "capability_unavailable", message: DEEP_LINK_UNSUPPORTED_TEXT },
+    assert.deepEqual(classified(e), { type: "Error",
+      name: "Error", message: DEEP_LINK_UNSUPPORTED_TEXT, fields: {}, classification: { errorType: "capability_unavailable", message: DEEP_LINK_UNSUPPORTED_TEXT },
     });
     return true;
   });
@@ -548,8 +547,8 @@ test("经命令守卫：会话仍在运行时 DeepLink 的两条驱动报错照�
   const android = createUiAutomator2Adapter({ foregroundPoll: FOREGROUND_POLL });
   const ga = guarded(android, { execute: [ANDROID_DRIVER_ERROR()] }, "RUNNING");
   await assert.rejects(android.deepLink(ga.driver, "myshop://x", "com.example.shop"), (e) => {
-    assert.deepEqual(thrown(e), {
-      name: "unknown error", message: ANDROID_DRIVER_TEXT, classification: { errorType: "capability_unavailable", message: APP_DID_NOT_HANDLE_TEXT },
+    assert.deepEqual(classified(e), { type: "Error",
+      name: "unknown error", message: ANDROID_DRIVER_TEXT, fields: {}, classification: { errorType: "capability_unavailable", message: APP_DID_NOT_HANDLE_TEXT },
     });
     return true;
   });
@@ -562,9 +561,9 @@ test("经命令守卫：查询会话状态失败时同样的驱动报错保留�
   const g = guarded(ios, { execute: [IOS_DRIVER_ERROR(), undefined] }, queryFailed);
   // 守卫的结果已知失败：消息带一行原因（驱动报错的名字与原文），没有「查到会话仍在运行」这项事实，也不是结果未知
   await assert.rejects(ios.deepLink(g.driver, "myapp://a", "com.example.app"), (e) => {
-    assert.deepEqual(thrown(e), {
+    assert.deepEqual(classified(e), { type: "Error",
       name: "unknown error", message: IOS_DRIVER_TEXT,
-      classification: { errorType: "engine_error", message: `设备命令执行失败：unknown error: ${IOS_DRIVER_TEXT}` },
+      fields: {}, classification: { errorType: "engine_error", message: `设备命令执行失败：unknown error: ${IOS_DRIVER_TEXT}` },
     });
     return true;
   });
@@ -574,9 +573,9 @@ test("经命令守卫：查询会话状态失败时同样的驱动报错保留�
   const android = createUiAutomator2Adapter({ foregroundPoll: FOREGROUND_POLL });
   const ga = guarded(android, { execute: [ANDROID_DRIVER_ERROR()] }, queryFailed);
   await assert.rejects(android.deepLink(ga.driver, "myshop://x", "com.example.shop"), (e) => {
-    assert.deepEqual(thrown(e), {
+    assert.deepEqual(classified(e), { type: "Error",
       name: "unknown error", message: ANDROID_DRIVER_TEXT,
-      classification: { errorType: "engine_error", message: `设备命令执行失败：unknown error: ${ANDROID_DRIVER_TEXT}` },
+      fields: {}, classification: { errorType: "engine_error", message: `设备命令执行失败：unknown error: ${ANDROID_DRIVER_TEXT}` },
     });
     return true;
   });
@@ -586,7 +585,7 @@ test("经命令守卫：会话已不在运行时同样的驱动报错归 session
   const ios = createXcuitestAdapter();
   const g = guarded(ios, { execute: [IOS_DRIVER_ERROR()] }, "COMPLETED");
   await assert.rejects(ios.deepLink(g.driver, "myapp://a", "com.example.app"), (e) => {
-    assert.deepEqual(thrown(e), { name: "unknown error", message: IOS_DRIVER_TEXT, classification: { errorType: "session_lost", message: SESSION_LOST_TEXT } });
+    assert.deepEqual(classified(e), { type: "Error", name: "unknown error", message: IOS_DRIVER_TEXT, fields: {}, classification: { errorType: "session_lost", message: SESSION_LOST_TEXT } });
     return true;
   });
   const rec = recorder();
@@ -596,8 +595,8 @@ test("经命令守卫：会话已不在运行时同样的驱动报错归 session
   const android = createUiAutomator2Adapter({ foregroundPoll: FOREGROUND_POLL });
   const ga = guarded(android, { execute: [ANDROID_DRIVER_ERROR()] }, "COMPLETED");
   await assert.rejects(android.deepLink(ga.driver, "myshop://x", "com.example.shop"), (e) => {
-    assert.deepEqual(thrown(e), {
-      name: "unknown error", message: ANDROID_DRIVER_TEXT, classification: { errorType: "session_lost", message: SESSION_LOST_TEXT },
+    assert.deepEqual(classified(e), { type: "Error",
+      name: "unknown error", message: ANDROID_DRIVER_TEXT, fields: {}, classification: { errorType: "session_lost", message: SESSION_LOST_TEXT },
     });
     return true;
   });
@@ -684,8 +683,8 @@ test("控件摘要按上限截断，total 是截断前的总数", () => {
 });
 
 test("控件树不是 XML 时抽取抛出（由接缝记为采集出错）", () => {
-  assert.throws(() => extractAndroidControls("Internal Server Error"), { name: "Error", message: "设备返回的控件树不是可识别的 XML" });
-  assert.throws(() => extractIosControls(""), { name: "Error", message: "设备返回的控件树不是可识别的 XML" });
+  assert.deepStrictEqual(thrown(() => extractAndroidControls("Internal Server Error")), plainError("设备返回的控件树不是可识别的 XML"));
+  assert.deepStrictEqual(thrown(() => extractIosControls("")), plainError("设备返回的控件树不是可识别的 XML"));
   assert.deepEqual(createUiAutomator2Adapter({ foregroundPoll: FOREGROUND_POLL }).extractControls("<hierarchy/>"),
     { items: [], total: 0, truncated: false });
 });
@@ -704,7 +703,7 @@ test("按会话回报的 automationName 选适配器：不分大小写，每次�
   assert.notEqual(i1, i2, "能力否定的缓存只属于一个会话");
   assert.equal(registry.select("Espresso"), null);
   assert.equal(registry.select(""), null);
-  assert.throws(() => adapterRegistry([xcuitestEntry, xcuitestEntry]), { name: "Error", message: "适配器清单里驱动名 XCUITest 重复" });
+  assert.deepStrictEqual(thrown(() => adapterRegistry([xcuitestEntry, xcuitestEntry])), plainError("适配器清单里驱动名 XCUITest 重复"));
 });
 
 // ---- 界面实现 ----
@@ -851,8 +850,8 @@ test("Input 动作：autoDismissKeyboard 为 true 是用例的要求——收起
     const staysLines: string[] = [];
     const stays = make({ responses: { isKeyboardShown: [true] }, log: (line) => staysLines.push(line) });
     await assert.rejects(action(stays.ui, "Input").call({ value: "abc", autoDismissKeyboard: true }, {} as never), (e) => {
-      assert.deepEqual(thrown(e),
-        { name: "Error", message: label === "iOS" ? IOS_KEYBOARD_STAYS_TEXT : ANDROID_KEYBOARD_STAYS_TEXT, classification: null }, label);
+      assert.deepEqual(classified(e),
+        { type: "Error", name: "Error", message: label === "iOS" ? IOS_KEYBOARD_STAYS_TEXT : ANDROID_KEYBOARD_STAYS_TEXT, fields: {}, classification: null }, label);
       return true;
     });
     assert.deepEqual(stays.rec.commands, [...typed, ...hide, KEYBOARD_SHOWN], label);
@@ -906,7 +905,7 @@ test("「收起键盘」动作：命令之后核一次键盘是否仍显示—�
     // 收起路线走完但键盘仍在：原因说「点了没收起」（Android 说系统命令没收起）；只核一次，抛出之前不再收起（快速失败、不重试）
     const stays = withLog({ isKeyboardShown: [true] });
     await assert.rejects(dismiss(stays.ui), (e) => {
-      assert.deepEqual(thrown(e), { name: "Error", message: staysText, classification: null }, label);
+      assert.deepEqual(classified(e), { type: "Error", name: "Error", message: staysText, fields: {}, classification: null }, label);
       return true;
     });
     assert.deepEqual(stays.rec.commands, [...hide, KEYBOARD_SHOWN], label);
@@ -914,7 +913,7 @@ test("「收起键盘」动作：命令之后核一次键盘是否仍显示—�
     // 路线里最后一条命令报错且键盘仍在：同一句原因，另有一行日志；报错的那条命令发出一次，之后核一次键盘
     const failed = withLog({ [hideKey]: [new Error("Element is not hittable")], isKeyboardShown: [true] });
     await assert.rejects(dismiss(failed.ui), (e) => {
-      assert.deepEqual(thrown(e), { name: "Error", message: staysText, classification: null }, label);
+      assert.deepEqual(classified(e), { type: "Error", name: "Error", message: staysText, fields: {}, classification: null }, label);
       return true;
     });
     assert.deepEqual(failed.rec.commands, [...hide, KEYBOARD_SHOWN], label);
@@ -924,7 +923,7 @@ test("「收起键盘」动作：命令之后核一次键盘是否仍显示—�
       // 原语的报错照常记一行日志
       const noControl = withLog({ getPageSource: [fs.readFileSync(path.join(FIXTURES, "ios18-sample-app-keyboard.xml"), "utf-8")], isKeyboardShown: [true] });
       await assert.rejects(dismiss(noControl.ui), (e) => {
-        assert.deepEqual(thrown(e), { name: "Error", message: IOS_NO_DISMISS_CONTROL_TEXT, classification: null });
+        assert.deepEqual(classified(e), { type: "Error", name: "Error", message: IOS_NO_DISMISS_CONTROL_TEXT, fields: {}, classification: null });
         return true;
       });
       assert.deepEqual(noControl.rec.commands, [{ method: "getPageSource", args: [] }, KEYBOARD_SHOWN]);
@@ -961,7 +960,7 @@ test("经命令守卫：收起键盘遇到服务端报错、会话仍在运行�
     else {
       // 会话丢失：核键盘被守卫拒绝、按未知处理，原语又失败，动作以「点了没收起」失败；这一步的归类由守卫记在窗口上的会话丢失给出
       await assert.rejects(run, (e) => {
-        assert.deepEqual(thrown(e), { name: "Error", message: IOS_KEYBOARD_STAYS_TEXT, classification: null }, status);
+        assert.deepEqual(classified(e), { type: "Error", name: "Error", message: IOS_KEYBOARD_STAYS_TEXT, fields: {}, classification: null }, status);
         return true;
       });
     }
@@ -1046,17 +1045,17 @@ test("构造前提：平台与驱动一致、比例为正数、iOS 带输入上�
   const base = {
     driver: recorder().driver, session: { withWebContext: async <T,>(_d: Browser, fn: () => Promise<T> | T) => fn() }, log: () => {},
   };
-  assert.throws(() => createAppiumInterface({ ...base, adapter: createXcuitestAdapter(), device: "android", scale: 1, inputContext: null }),
-    { name: "Error", message: "设备回报的自动化驱动 XCUITest 与测试目标的平台 Android 不符" });
-  assert.throws(() => createAppiumInterface({ ...base, adapter: createXcuitestAdapter(), device: "ios", scale: 0, inputContext: "web" }),
-    { name: "Error", message: "坐标比例 0 不是正数，无法换算手势坐标" });
-  const noInputContext = { name: "Error", message: "iOS 设备的界面实现需要能力探测给出的输入上下文" };
-  assert.throws(() => createAppiumInterface({ ...base, adapter: createXcuitestAdapter(), device: "ios", scale: 3, inputContext: null }),
+  assert.deepStrictEqual(thrown(() => createAppiumInterface({ ...base, adapter: createXcuitestAdapter(), device: "android", scale: 1, inputContext: null })),
+    plainError("设备回报的自动化驱动 XCUITest 与测试目标的平台 Android 不符"));
+  assert.deepStrictEqual(thrown(() => createAppiumInterface({ ...base, adapter: createXcuitestAdapter(), device: "ios", scale: 0, inputContext: "web" })),
+    plainError("坐标比例 0 不是正数，无法换算手势坐标"));
+  const noInputContext = plainError("iOS 设备的界面实现需要能力探测给出的输入上下文");
+  assert.deepStrictEqual(thrown(() => createAppiumInterface({ ...base, adapter: createXcuitestAdapter(), device: "ios", scale: 3, inputContext: null })),
     noInputContext);
   // 调用方漏传输入上下文（装配没跟上构造参数）时同样在构造期失败，而不是到第一次输入才失败
-  assert.throws(() => createAppiumInterface({
+  assert.deepStrictEqual(thrown(() => createAppiumInterface({
     ...base, adapter: createXcuitestAdapter(), device: "ios", scale: 3, inputContext: undefined as unknown as InputContext,
-  }), noInputContext);
+  })), noInputContext);
   assert.ok(createAppiumInterface({
     ...base, adapter: createUiAutomator2Adapter({ foregroundPoll: FOREGROUND_POLL }), device: "android", scale: 1, inputContext: null,
   }) instanceof AppiumInterface);
@@ -1070,8 +1069,8 @@ test("设备 Agent 的构造项必须带有限的重规划上限", () => {
   };
   const factory = createDeviceAgentFactory({ log: () => {} });
   for (const opts of [{}, { replanningCycleLimit: 0 }, { replanningCycleLimit: Infinity }, { replanningCycleLimit: 2.5 }] as AgentOpt[]) {
-    assert.throws(() => factory.create({ ...args, opts }),
-      { name: "Error", message: `设备 Agent 的构造项缺少有限的重规划上限（replanningCycleLimit 为 ${String(opts.replanningCycleLimit)}）` },
+    assert.deepStrictEqual(thrown(() => factory.create({ ...args, opts })),
+      plainError(`设备 Agent 的构造项缺少有限的重规划上限（replanningCycleLimit 为 ${String(opts.replanningCycleLimit)}）`),
       JSON.stringify(opts));
   }
 });

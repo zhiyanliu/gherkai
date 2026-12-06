@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { midsceneWorkerExit } from "../../testing/worker-exit.mjs";  // 匹配查询的真入口（真子进程）
+import { midsceneWorkerExit, plainError, rejected, thrown } from "../../testing/worker-exit.mjs";  // 匹配查询的真入口（真子进程）与抛出物的可比形态
 import { ADDRESS_PATTERN, injectDeviceNavigate } from "./deterministic.steps.mjs";  // 内建导航条目的模式（import 副作用注册的条目被 beforeEach 清掉）
 import type { Keyword, WebdriverHandler } from "./deterministic.mjs";
 import {
@@ -14,15 +14,12 @@ import {
   match,
   matchBatch,
   matchQuery,
-  MatchInputError,
   MATCH_INPUT_MISMATCH,
   selectHandler,
   _clear,
   _snapshot,
   _restore,
-  DeterministicConflict,
   DeterministicAssertion,
-  DeterministicKeywordMismatch,
   listRegistry,
 } from "./deterministic.mjs";
 import { WORKER_PROTOCOL_VERSION } from "../lib/job-source.mjs";
@@ -31,16 +28,6 @@ import { WORKER_PROTOCOL_VERSION } from "../lib/job-source.mjs";
 const BUILTIN = _snapshot();
 
 beforeEach(() => _clear());
-
-/** 抛出物的确切类型、说明与可枚举的自有属性，供与写出的期望整份相比。 */
-function described(e: unknown): unknown {
-  return e instanceof Error ? { ...e, type: e.constructor, message: e.message } : { thrown: e };
-}
-/** assert.throws 与 assert.rejects 的校验函数：抛出物与 expected 整份相等。 */
-const exactly = (expected: unknown) => (e: unknown): true => {
-  assert.deepStrictEqual(described(e), expected);
-  return true;
-};
 
 /** 具名组的期望：取自正则的匹配结果，按语言规定是没有原型的对象。 */
 const groupsOf = (groups: Record<string, string | undefined>): Record<string, string> => Object.assign(Object.create(null), groups);
@@ -76,10 +63,10 @@ test("未命中返回 null（走 AI catch-all）", () => {
 test("命中多条 → DeterministicConflict（ADR 0022：最多一条）", () => {
   deterministic("地址(?<a>.+)", () => {}, { description: "测试", example: "Then 测试" });
   deterministic("(?<b>地址.+)", () => {}, { description: "测试", example: "Then 测试" });
-  assert.throws(() => match("地址匹配 x"), exactly({
-    type: DeterministicConflict,
+  assert.deepStrictEqual(thrown(() => match("地址匹配 x")), {
+    type: "DeterministicConflict", name: "Error", fields: {},
     message: 'step "地址匹配 x" 命中多条确定性模式 ["地址(?<a>.+)", "(?<b>地址.+)"]：一个 step 只能命中一条，请收紧模式',
-  }));
+  });
 });
 
 test("handler 抛 DeterministicAssertion 可被识别为 failed", () => {
@@ -91,7 +78,8 @@ test("handler 抛 DeterministicAssertion 可被识别为 failed", () => {
   assert.deepStrictEqual(hit, { handles: playwrightOnly(handler), groups: {}, builtin: null });
   const sel = selectHandler(hit!, { device: "desktop", uiKind: "web" });
   assert.deepStrictEqual(sel, { kind: "playwright", fn: handler });
-  assert.throws(() => (sel as any).fn({ page: {} as any }, hit!.groups), exactly({ type: DeterministicAssertion, message: "故意失败" }));
+  assert.deepStrictEqual(thrown(() => (sel as any).fn({ page: {} as any }, hit!.groups)),
+    { type: "DeterministicAssertion", name: "Error", message: "故意失败", fields: {} });
 });
 
 test("无具名组 → groups 为空对象", () => {
@@ -101,12 +89,10 @@ test("无具名组 → groups 为空对象", () => {
 });
 
 test("缺元数据注册 fail-loud（ADR 0036：能力必须可发现）", () => {
-  const missing = exactly({
-    type: Error,
-    message: 'deterministic("x") 注册缺 description/example：两者必填——缺了这条 step 不会出现在能力清单里，feature 作者发现不了它',
-  });
-  assert.throws(() => deterministic("x", () => {}, undefined as any), missing);
-  assert.throws(() => deterministic("x", () => {}, { description: "", example: "y" }), missing);
+  const missing = plainError(
+    'deterministic("x") 注册缺 description/example：两者必填——缺了这条 step 不会出现在能力清单里，feature 作者发现不了它');
+  assert.deepStrictEqual(thrown(() => deterministic("x", () => {}, undefined as any)), missing);
+  assert.deepStrictEqual(thrown(() => deterministic("x", () => {}, { description: "", example: "y" })), missing);
 });
 
 test("listRegistry 自述含 pattern/description/example（ADR 0036）", () => {
@@ -124,16 +110,16 @@ test("keywords 声明：封闭集合、非空、不重复，自述按规范顺�
     { pattern: "仅 Then", description: "x", example: "y", keywords: ["Then"], targets: [{ device: "desktop", ui_kinds: ["web"] }] },
     { pattern: "先 When 后 Given", description: "x", example: "y", keywords: ["Given", "When"], targets: [{ device: "desktop", ui_kinds: ["web"] }] },
   ]);
-  assert.throws(() => deterministic("a", () => {}, { description: "x", example: "y", keywords: [] }),
-    exactly({ type: Error, message: 'deterministic("a") 的 keywords 不能为空：缺省（不传）即接受全部关键字' }));
-  assert.throws(() => deterministic("b", () => {}, { description: "x", example: "y", keywords: ["And" as any] }),
-    exactly({ type: Error, message: 'deterministic("b") 的 keywords 含未知取值 ["And"]：只能是 ["Given","When","Then"]' }));
-  assert.throws(() => deterministic("c", () => {}, { description: "x", example: "y", keywords: ["Then", "Then"] }),
-    exactly({ type: Error, message: 'deterministic("c") 的 keywords 有重复：["Then","Then"]' }));
-  assert.throws(() => deterministic("d", () => {}, { description: "x", example: "y", keywords: null as any }),
-    exactly({ type: Error, message: 'deterministic("d") 的 keywords 不是数组（null 也不行：缺省就不要给这个字段）' }));
-  assert.throws(() => deterministic("e", () => {}, { description: "x", example: "y", keywords: "Then" as any }),
-    exactly({ type: Error, message: 'deterministic("e") 的 keywords 不是数组（null 也不行：缺省就不要给这个字段）' }));
+  assert.deepStrictEqual(thrown(() => deterministic("a", () => {}, { description: "x", example: "y", keywords: [] })),
+    plainError('deterministic("a") 的 keywords 不能为空：缺省（不传）即接受全部关键字'));
+  assert.deepStrictEqual(thrown(() => deterministic("b", () => {}, { description: "x", example: "y", keywords: ["And" as any] })),
+    plainError('deterministic("b") 的 keywords 含未知取值 ["And"]：只能是 ["Given","When","Then"]'));
+  assert.deepStrictEqual(thrown(() => deterministic("c", () => {}, { description: "x", example: "y", keywords: ["Then", "Then"] })),
+    plainError('deterministic("c") 的 keywords 有重复：["Then","Then"]'));
+  assert.deepStrictEqual(thrown(() => deterministic("d", () => {}, { description: "x", example: "y", keywords: null as any })),
+    plainError('deterministic("d") 的 keywords 不是数组（null 也不行：缺省就不要给这个字段）'));
+  assert.deepStrictEqual(thrown(() => deterministic("e", () => {}, { description: "x", example: "y", keywords: "Then" as any })),
+    plainError('deterministic("e") 的 keywords 不是数组（null 也不行：缺省就不要给这个字段）'));
 });
 
 test("match 在命中后核对关键字：不符 → DeterministicKeywordMismatch；不传关键字不核对（兼容）", () => {
@@ -142,12 +128,11 @@ test("match 在命中后核对关键字：不符 → DeterministicKeywordMismatc
   const hit = { handles: playwrightOnly(handler), groups: {}, builtin: null };
   assert.deepStrictEqual(match("仅给定", "Given"), hit);
   assert.deepStrictEqual(match("仅给定"), hit);
-  assert.throws(() => match("仅给定", "Then"), exactly({
-    type: DeterministicKeywordMismatch,
+  assert.deepStrictEqual(thrown(() => match("仅给定", "Then")), {
+    type: "DeterministicKeywordMismatch", name: "Error",
     message: 'step "仅给定" 命中确定性 step「x」，但这条写法只在 Given 下有意义（当前关键字是 Then）：改用这些关键字之一，或改写这一步',
-    pattern: "仅给定",
-    keywords: ["Given"],
-  }));
+    fields: { pattern: "仅给定", keywords: ["Given"] },
+  });
 });
 
 test("matchBatch 的每项是 {keyword, text}：命中但不符 → keyword_mismatch；keyword 为 null 不核对", () => {
@@ -172,8 +157,8 @@ test("matchBatch 只接受 {keyword, text} 对象（ADR 0036 决策 4）：任�
     { keyword: "Given", text: "仅给定" },                      // 不是数组
   ];
   for (const items of bad) {
-    assert.throws(() => matchBatch(items), exactly({ type: MatchInputError, message: MATCH_INPUT_MISMATCH, name: "MatchInputError" }),
-      JSON.stringify(items));
+    assert.deepStrictEqual(thrown(() => matchBatch(items)),
+      { type: "MatchInputError", name: "MatchInputError", message: MATCH_INPUT_MISMATCH, fields: {} }, JSON.stringify(items));
   }
 });
 
@@ -229,7 +214,8 @@ test("匹配查询入口的读法：原始字节按 UTF-8 严格解码，过与 
       assert.ok(c.name in ANSWERED_IN_PROCESS, `${c.name}：照常回答的输入要在 ANSWERED_IN_PROCESS 里写出期望`);
       assert.deepStrictEqual(matchQuery(raw), ANSWERED_IN_PROCESS[c.name], c.name);
     } else {
-      assert.throws(() => matchQuery(raw), exactly({ type: MatchInputError, message: MATCH_INPUT_MISMATCH, name: "MatchInputError" }), c.name);
+      assert.deepStrictEqual(thrown(() => matchQuery(raw)),
+        { type: "MatchInputError", name: "MatchInputError", message: MATCH_INPUT_MISMATCH, fields: {} }, c.name);
     }
   }
 });
@@ -388,8 +374,7 @@ test("多句柄注册的跨语言对拍：同一组注册输入推出的 targets
   for (const c of fx.invalid) {
     assert.ok(HANDLES_REFUSED[c.name].includes(c.error_contains), `${c.name}：写出的整句应含夹具的片段「${c.error_contains}」`);
     _clear();
-    assert.throws(() => deterministic("p", toHandlers(c.handlers), META),
-      exactly({ type: Error, message: HANDLES_REFUSED[c.name] }), c.name);
+    assert.deepStrictEqual(thrown(() => deterministic("p", toHandlers(c.handlers), META)), plainError(HANDLES_REFUSED[c.name]), c.name);
     assert.deepStrictEqual(listRegistry(), [], `${c.name}：注册失败不该留下条目`);
   }
 });
@@ -408,10 +393,10 @@ test("单函数写法保持有效：targets 恰为 desktop/web，selectHandler(d
 test("不顺延红线：命中与目标无关——只写 webdriver 的 A 与写 playwright 的 B 同时命中仍是冲突；只命中 A 时桌面上取不到句柄返回 null、不回落到 B；matchBatch 形态不变", () => {
   deterministic("地址(?<a>.+)", { webdriver: { uiKinds: ["app"], devices: ["android"], handler: () => {} } }, META);
   deterministic("(?<b>地址.+)", () => {}, META);
-  assert.throws(() => match("地址匹配 x"), exactly({
-    type: DeterministicConflict,
+  assert.deepStrictEqual(thrown(() => match("地址匹配 x")), {
+    type: "DeterministicConflict", name: "Error", fields: {},
     message: 'step "地址匹配 x" 命中多条确定性模式 ["地址(?<a>.+)", "(?<b>地址.+)"]：一个 step 只能命中一条，请收紧模式',
-  }));
+  });
   _clear();
   const onlyAndroidApp = () => {};
   deterministic("地址(?<a>.+)", { webdriver: { uiKinds: ["app"], devices: ["android"], handler: onlyAndroidApp } }, META);
@@ -452,8 +437,8 @@ test("地址核对的 webdriver 写法：requires web_context 的条目推出 de
   });
   await (sel as any).fn(ctx("https://x.example/wiki/OpenAI"), hit.groups);
   assert.deepEqual(entered, ["in", "out"]);
-  await assert.rejects(() => (sel as any).fn(ctx("https://x.example/other"), hit.groups),
-    exactly({ type: DeterministicAssertion, message: "地址 https://x.example/other 不匹配 /wiki/OpenAI" }));
+  assert.deepStrictEqual(await rejected((sel as any).fn(ctx("https://x.example/other"), hit.groups)),
+    { type: "DeterministicAssertion", name: "Error", message: "地址 https://x.example/other 不匹配 /wiki/OpenAI", fields: {} });
   assert.deepEqual(entered, ["in", "out", "in", "out"]);  // 抛错也切回
 });
 
@@ -488,8 +473,8 @@ test("内建导航条目带导航标记、使用方条目不带；标记只在�
   ]);
   assert.deepStrictEqual(matchBatch([{ keyword: "Given", text: '"https://x.example/"' }]), [{ pattern: NAVIGATION_PATTERN, description: NAV_DESCRIPTION }]);
   // 标记取值是封闭集合；内建条目的注册入口与注入通道都不在使用方 import 的公开导出面上（导出面恰是这两个名字）
-  assert.throws(() => registerBuiltin("assertion" as any, "^x$", () => {}, META),
-    exactly({ type: Error, message: '内建条目的内建标记 "assertion" 不是已知取值：只能是 ["navigation"]' }));
+  assert.deepStrictEqual(thrown(() => registerBuiltin("assertion" as any, "^x$", () => {}, META)),
+    plainError('内建条目的内建标记 "assertion" 不是已知取值：只能是 ["navigation"]'));
   const pub = await import("../index.mjs");
   assert.deepStrictEqual(Object.keys(pub).sort(), ["DeterministicAssertion", "deterministic"]);
 });
@@ -533,10 +518,10 @@ test("设备上的内建导航经注入通道把地址交给接缝的导航原�
     await runDeviceNavigation('"https://x.example/b"', "android", "web");
     await runDeviceNavigation("http://x.example/c", "ios", "web");
     assert.deepEqual(calls, ["myapp://item/42", "https://x.example/a", "https://x.example/b", "http://x.example/c"]);
-    await assert.rejects(() => runDeviceNavigation("myapp://item/42", "ios", "web"),
-      exactly({ type: Error, message: '网页目标只能打开 http(s) 地址，这一步写的是 myapp:// 地址："myapp://item/42"' }));
-    await assert.rejects(() => runDeviceNavigation('"myapp://item/42', "android", "app"),
-      exactly({ type: Error, message: '地址两侧的引号不配对："\\"myapp://item/42"——要么都加双引号，要么都不加' }));
+    assert.deepStrictEqual(await rejected(runDeviceNavigation("myapp://item/42", "ios", "web")),
+      plainError('网页目标只能打开 http(s) 地址，这一步写的是 myapp:// 地址："myapp://item/42"'));
+    assert.deepStrictEqual(await rejected(runDeviceNavigation('"myapp://item/42', "android", "app")),
+      plainError('地址两侧的引号不配对："\\"myapp://item/42"——要么都加双引号，要么都不加'));
     // 被拒的两步都不该交给接缝
     assert.deepStrictEqual(calls, ["myapp://item/42", "https://x.example/a", "https://x.example/b", "http://x.example/c"]);
   } finally {
@@ -557,8 +542,8 @@ test("桌面句柄不经注入通道：内建导航在桌面网页上仍调 ctx.
     await (sel as any).fn(ctx, hit.groups);
     assert.deepEqual(opened, ["https://x.example/"]);
     const bad = match("myapp://item/42", "Given")!;
-    await assert.rejects(async () => (selectHandler(bad, { device: "desktop", uiKind: "web" }) as any).fn(ctx, bad.groups),
-      exactly({ type: Error, message: '网页目标只能打开 http(s) 地址，这一步写的是 myapp:// 地址："myapp://item/42"' }));
+    assert.deepStrictEqual(await rejected((async () => (selectHandler(bad, { device: "desktop", uiKind: "web" }) as any).fn(ctx, bad.groups))()),
+      plainError('网页目标只能打开 http(s) 地址，这一步写的是 myapp:// 地址："myapp://item/42"'));
     assert.deepEqual(device, []);
   } finally {
     dispose();
@@ -568,14 +553,14 @@ test("桌面句柄不经注入通道：内建导航在桌面网页上仍调 ctx.
 test("注入通道：未注入时设备上的导航记 error、消息是产品语言；同一时刻只认一个接缝；撤销可重复、撤销后回到未注入", async () => {
   _restore(BUILTIN);
   // 说明是产品语言的整句：说远程访问会话与地址，不带内部机制名
-  const notReady = exactly({ type: Error, message: '当前没有可用的远程访问会话，无法打开地址："myapp://x/"' });
-  await assert.rejects(() => runDeviceNavigation('"myapp://x/"', "android", "app"), notReady);
+  const notReady = plainError('当前没有可用的远程访问会话，无法打开地址："myapp://x/"');
+  assert.deepStrictEqual(await rejected(runDeviceNavigation('"myapp://x/"', "android", "app")), notReady);
   const dispose = injectDeviceNavigate(async () => {});
-  assert.throws(() => injectDeviceNavigate(async () => {}),
-    exactly({ type: Error, message: "这个 worker 进程已经连着一个远程访问会话，不能再接入第二个" }));
+  assert.deepStrictEqual(thrown(() => injectDeviceNavigate(async () => {})),
+    plainError("这个 worker 进程已经连着一个远程访问会话，不能再接入第二个"));
   dispose();
   dispose();  // 重复撤销无害
-  await assert.rejects(() => runDeviceNavigation('"myapp://x/"', "ios", "app"), notReady);
+  assert.deepStrictEqual(await rejected(runDeviceNavigation('"myapp://x/"', "ios", "app")), notReady);
   const stale = injectDeviceNavigate(async () => {});
   stale();
   const calls: string[] = [];

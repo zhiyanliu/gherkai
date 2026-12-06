@@ -22,6 +22,7 @@ import {
 import { WARMUP_ATTEMPTS } from "../lib/tunnel-warmup.mjs";
 import { UPLOAD_TIMEOUT_MS } from "../lib/artifact-upload.mjs";
 import { MIN_GRACE_MARGIN_MS, QUEUE_DRAIN_EXIT_MS, WORKER_TARGETS, minGraceSeconds } from "./run-scope.mjs";
+import { CAPABILITIES } from "../../testing/capabilities.mjs";
 import { jsonLines, processExit, readText, workerEnv, type WorkerExit } from "../../testing/worker-exit.mjs";
 
 const PKG_DIR = path.resolve(import.meta.dirname, "..", "..");
@@ -162,30 +163,9 @@ async function closedPort(): Promise<number> {
   return port;
 }
 
-// worker 无覆盖时的整份自述（环境只有 sandboxEnv 的几项：不设 MIDSCENE_MODEL_ID 与 GHERKAI_STEPS_DIR）；run-scope.test.mts 里
-// --capabilities 那一条写出的是同一份。设备目标的会话上限写成设备限值常量（它的字面值 8880 由下面「限值常量推出的值」那一条钉住），
-// 桌面条目不带这个键（ADR 0049 决策 4）
-const WEB_AND_APP = ["web", "app"];
-const CAPABILITIES = {
-  schema_version: 2, engine: "midscene", min_grace_s: 63.5,
-  targets: [
-    { device: "desktop", ui_kinds: ["web"] },
-    { device: "android", ui_kinds: WEB_AND_APP, max_session_s: MAX_SESSION_S },
-    { device: "ios", ui_kinds: WEB_AND_APP, max_session_s: MAX_SESSION_S },
-  ],
-  deterministic_steps: [{
-    pattern: String.raw`^[ \t\r\n\f\v\u00a0\u3000]*(?![^" \t\r\n\f\v\u00a0\u3000]*[.,;:!?)\]}。，、；：！？）】」』〉》］｝〕．…”’〗][ \t\r\n\f\v\u00a0\u3000]*$)(?<q1>"?)(?<url>[A-Za-z][A-Za-z0-9+.\-]*://[^" \t\r\n\f\v\u00a0\u3000]+)(?<q2>")?[ \t\r\n\f\v\u00a0\u3000]*$`,
-    description: "内建导航：整句只是一个地址时直接打开它（网页目标只接受 http(s) 地址；应用目标上经 DeepLink 交给被测应用）",
-    example: `Given "https://www.wikipedia.org/"`,
-    keywords: ["Given", "When"],
-    targets: [{ device: "desktop", ui_kinds: ["web"] }, { device: "android", ui_kinds: WEB_AND_APP }, { device: "ios", ui_kinds: WEB_AND_APP }],
-  }],
-  model_id: "us.openai.gpt-5.6-terra", session_warmup: true,
-};
-
 test("--capabilities 不加载 WebdriverIO（含 webdriver 与 @wdio/ 下的包）、Device Farm SDK，以及 limits 与 session-name 之外的设备模块（ADR 0052 决策 3）", async () => {
   const { exit, records } = await runRecorded([BIN, "--capabilities"]);
-  // 整份出口：以 0 退出，标准输出恰是一行自述对象，标准错误为空
+  // 整份出口：以 0 退出，标准输出恰是一行自述对象（无覆盖时的整份自述，sandboxEnv 不设模型与 steps 目录的覆盖），标准错误为空
   assert.deepStrictEqual(exit, { code: 0, signal: null, stdout: JSON.stringify(CAPABILITIES) + "\n", stderr: "" });
   // 正向对照：自述路径必经 run-scope 与 Midscene 网页 SDK，记录里没有它们说明钩子没生效
   assert.ok(loaded(records, isRunScope) && loaded(records, isMidsceneWeb), `记录钩子没有记到自述路径的模块（共 ${records.length} 条）`);

@@ -14,7 +14,7 @@ import {
 } from "../lib/event-bounds.mjs";
 import { EventSink } from "../lib/event-sink.mjs";
 import { redactSecrets } from "../lib/redact.mjs";
-import { jsonLines, jsonValue, readText } from "../../testing/worker-exit.mjs";
+import { fakeAwsClient, jsonLines, jsonValue, readText, type SentCommand } from "../../testing/worker-exit.mjs";
 
 const FIXTURE = JSON.parse(fs.readFileSync(
   path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../fixtures/event-truncation-cases.json"), "utf-8")) as {
@@ -193,16 +193,11 @@ test("fd 态：发出的 message 不超上限、其余字段不变，完整文�
   }
 });
 
-/** 假客户端收到的一次 send：命令的类名、入参（条目的事件体按 jsonValue 读：恰是一个 JSON 值、首尾没有空白、同一个对象里的键不重复；
- *  body 上别的属性照原样）与第二个参数。abortSignal 是 timeouts 记下的信号时记成 { timeoutMs }，否则照原样。 */
-function sentPut(cmd: any, options: any, timeouts: Map<AbortSignal, number>): unknown {
-  const signal = options?.abortSignal;
-  const body = cmd.input.Item.body;
-  return {
-    command: cmd.constructor.name,
-    input: { ...cmd.input, Item: { ...cmd.input.Item, body: { ...body, S: jsonValue(body.S) } } },
-    options: { ...options, abortSignal: timeouts.has(signal) ? { timeoutMs: timeouts.get(signal) } : signal },
-  };
+/** 假客户端记下的一次 PutItem，其中条目的事件体按 jsonValue 读出（恰是一个 JSON 值、首尾没有空白、同一个对象里的键不重复；body 上
+ *  别的属性照原样），其余照原样，比对因此仍是整份。 */
+function readablePut(call: SentCommand): unknown {
+  const input = call.input as any;
+  return { ...call, input: { ...input, Item: { ...input.Item, body: { ...input.Item.body, S: jsonValue(input.Item.body.S) } } } };
 }
 
 test("DDB 态：PutItem 的 body 里 message 不超上限，scope_done 同样截断", async (t) => {
@@ -212,27 +207,21 @@ test("DDB 态：PutItem 的 body 里 message 不超上限，scope_done 同样截
   process.env.SCOPE_ID = "s";
   // 条目的 expires_at 是写入时刻加 7 天：固定时钟使它可以写成字面量
   t.mock.method(Date, "now", () => 1_767_225_600_250);
-  // 单次 PutItem 的超时由 AbortSignal.timeout 给出：替换它，交回一个不会自行中止的信号并记下毫秒数，超时的取值因此进入整份比对
-  const timeouts = new Map<AbortSignal, number>();
-  t.mock.method(AbortSignal, "timeout", (ms: number) => {
-    const signal = new AbortController().signal;
-    timeouts.set(signal, ms);
-    return signal;
-  });
   try {
     const { lines, log } = logs();
     const sink = EventSink.fromEnv(log);
-    const sent: unknown[] = [];
-    (sink as any).client = { send: async (cmd: any, options: any) => { sent.push(sentPut(cmd, options, timeouts)); return {}; } };
+    // 单次 PutItem 的超时由 AbortSignal.timeout 给出：假客户端把它记成毫秒数，超时的取值因此进入整份比对
+    const aws = fakeAwsClient(t);
+    (sink as any).client = aws.client;
     await sink.emit(longStepDone());
     await sink.emit({ type: "scope_done", scopeId: "s", status: "error", errorType: "engine_error", message: "y".repeat(9000) });
     // 两次 PutItem 与两行日志整份比对：说明各截到上限之内（step_done 截到 8190 字节，同 fd 态），单次超时 10 秒，日志各是一行完整说明
     const put = (seq: number, body: unknown): unknown => ({
       command: "PutItemCommand",
       input: { TableName: "ev", Item: { pk: { S: "r#s" }, seq: { N: String(seq) }, body: { S: body }, expires_at: { N: "1767830400" } } },
-      options: { abortSignal: { timeoutMs: 10_000 } },
+      args: [{ abortSignal: { timeoutMs: 10_000 } }],
     });
-    assert.deepStrictEqual({ sent, lines }, {
+    assert.deepStrictEqual({ sent: aws.sent.map(readablePut), lines }, {
       sent: [
         put(1, { type: "step_done", scenarioId: "f:1", stepIndex: 0, status: "failed", errorType: "assertion_failed", votes: { yes: 0, total: 1 },
           message: "断言未过：" + "长".repeat(2725) }),

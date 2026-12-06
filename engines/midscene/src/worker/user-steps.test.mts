@@ -13,17 +13,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { collectStepFiles, loadUserSteps } from "./user-steps.mjs";
-import { midsceneWorkerExit, workerEnv, type WorkerExit } from "../../testing/worker-exit.mjs";  // 真实入口的整份出口
-
-/** 抛出物的确切类型、说明与可枚举的自有属性，供与写出的期望整份相比。 */
-function described(e: unknown): unknown {
-  return e instanceof Error ? { ...e, type: e.constructor, message: e.message } : { thrown: e };
-}
-/** assert.throws 与 assert.rejects 的校验函数：抛出物与 expected 整份相等。 */
-const exactly = (expected: unknown) => (e: unknown): true => {
-  assert.deepStrictEqual(described(e), expected);
-  return true;
-};
+import { CAPABILITIES } from "../../testing/capabilities.mjs";
+// 真实入口的整份出口与抛出物的可比形态
+import { midsceneWorkerExit, plainError, rejected, thrown, workerEnv, type WorkerExit } from "../../testing/worker-exit.mjs";
 
 function tmpSteps(files: Record<string, string>): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-steps-test-"));
@@ -81,8 +73,8 @@ test("collectStepFiles: 名字通过筛选却指向目录的符号链接 → 点
   const { steps, shared } = tmpStepsWithShared({ "dir/inner.mts": "" });
   fs.writeFileSync(path.join(steps, "plain.mts"), "");
   fs.symlinkSync(path.join(shared, "dir"), path.join(steps, "odd.mts"));
-  assert.throws(() => collectStepFiles(steps),
-    exactly({ type: Error, message: `steps 文件加载失败 ${path.join(steps, "odd.mts")}：它是指向目录的符号链接` }));
+  assert.deepStrictEqual(thrown(() => collectStepFiles(steps)),
+    plainError(`steps 文件加载失败 ${path.join(steps, "odd.mts")}：它是指向目录的符号链接`));
 });
 
 test("loadUserSteps: _* 辅助模块（文件与目录两形态）不进加载清单（ADR 0037 决策 4）", async () => {
@@ -112,37 +104,36 @@ test("loadUserSteps: stepsDir 未给 → no-op（返回空）", async () => {
 
 test("loadUserSteps: 目录不存在 → 抛（尚未运行就被拒，不装作没有确定性 step）", async () => {
   const stepsDir = path.join(os.tmpdir(), "gherkai-not-here-" + Date.now());
-  await assert.rejects(() => loadUserSteps({ stepsDir }), exactly({ type: Error, message: `GHERKAI_STEPS_DIR 不是目录：${stepsDir}` }));
+  assert.deepStrictEqual(await rejected(loadUserSteps({ stepsDir })), plainError(`GHERKAI_STEPS_DIR 不是目录：${stepsDir}`));
 });
 
 // ---- fail-loud ①：import 失败 ----
 test("loadUserSteps: 某文件 import 失败 → 抛，带文件名 + 原因压成一行", async () => {
   const root = tmpSteps({ "boom.mts": "" });
   const imported: string[] = [];
-  await assert.rejects(
-    () => loadUserSteps({
-      stepsDir: root,
-      importer: async (url) => { imported.push(url); throw new Error("Transform failed\n  第二行细节"); },
-      size: () => 0,
-    }),
-    // 诊断是一行：原因的两行以「 | 」接起，第二行行首的空白一并去掉
-    exactly({ type: Error, message: `steps 文件加载失败 ${path.join(root, "boom.mts")}：Transform failed | 第二行细节` }),
-  );
-  // importer 恰收到这个文件的 file URL 一次
-  assert.deepStrictEqual(imported, [pathToFileURL(path.join(root, "boom.mts")).href]);
+  const error = await rejected(loadUserSteps({
+    stepsDir: root,
+    importer: async (url) => { imported.push(url); throw new Error("Transform failed\n  第二行细节"); },
+    size: () => 0,
+  }));
+  // 诊断是一行：原因的两行以「 | 」接起，第二行行首的空白一并去掉；importer 恰收到这个文件的 file URL 一次
+  assert.deepStrictEqual({ error, imported }, {
+    error: plainError(`steps 文件加载失败 ${path.join(root, "boom.mts")}：Transform failed | 第二行细节`),
+    imported: [pathToFileURL(path.join(root, "boom.mts")).href],
+  });
 });
 
 // ---- fail-loud ②：零注册（双实例守卫）----
 test("loadUserSteps: 文件一条都没注册 → 抛并点名该文件（双实例守卫）", async () => {
   const root = tmpSteps({ "silent.mts": "" });
   const imported: string[] = [];
-  await assert.rejects(
-    () => loadUserSteps({ stepsDir: root, importer: async (url) => { imported.push(url); }, size: () => 7 }),
-    exactly({ type: Error, message: `steps 文件 ${path.join(root, "silent.mts")} 一条确定性 step 都没注册——`
-      + `请确认它 import 的是 "@gherkai/worker-midscene" 并在顶层调用了 deterministic(...)` }),
-  );
+  const error = await rejected(loadUserSteps({ stepsDir: root, importer: async (url) => { imported.push(url); }, size: () => 7 }));
   // importer 恰收到这个文件的 file URL 一次
-  assert.deepStrictEqual(imported, [pathToFileURL(path.join(root, "silent.mts")).href]);
+  assert.deepStrictEqual({ error, imported }, {
+    error: plainError(`steps 文件 ${path.join(root, "silent.mts")} 一条确定性 step 都没注册——`
+      + `请确认它 import 的是 "@gherkai/worker-midscene" 并在顶层调用了 deterministic(...)`),
+    imported: [pathToFileURL(path.join(root, "silent.mts")).href],
+  });
 });
 
 test("loadUserSteps: 每个文件都注册 → 返回加载清单（逐文件比对增量，非只看总量）", async () => {
@@ -177,27 +168,10 @@ function runBin(stepsDir: string): Promise<WorkerExit> {
   return midsceneWorkerExit(["--capabilities"], { env: workerEnv({ GHERKAI_STEPS_DIR: stepsDir }), cwd: os.tmpdir() });
 }
 
-// 自述对象里与 steps 目录无关的部分（同 run-scope.test.mts 里整份自述那一条）：清单的第一项是内建导航，使用方的条目排在它之后
-const WEB_AND_APP = ["web", "app"];
-const BUILTIN_NAVIGATION = {
-  pattern: String.raw`^[ \t\r\n\f\v\u00a0\u3000]*(?![^" \t\r\n\f\v\u00a0\u3000]*[.,;:!?)\]}。，、；：！？）】」』〉》］｝〕．…”’〗][ \t\r\n\f\v\u00a0\u3000]*$)(?<q1>"?)(?<url>[A-Za-z][A-Za-z0-9+.\-]*://[^" \t\r\n\f\v\u00a0\u3000]+)(?<q2>")?[ \t\r\n\f\v\u00a0\u3000]*$`,
-  description: "内建导航：整句只是一个地址时直接打开它（网页目标只接受 http(s) 地址；应用目标上经 DeepLink 交给被测应用）",
-  example: `Given "https://www.wikipedia.org/"`,
-  keywords: ["Given", "When"],
-  targets: [{ device: "desktop", ui_kinds: ["web"] }, { device: "android", ui_kinds: WEB_AND_APP }, { device: "ios", ui_kinds: WEB_AND_APP }],
-};
-/** 加载了 steps 目录之后的整份出口：以 0 退出，标准输出恰是一行自述对象（清单是内建导航加 userSteps），标准错误恰是加载那一行。 */
+/** 加载了 steps 目录之后的整份出口：以 0 退出，标准输出恰是一行自述对象，即无覆盖时的整份自述 CAPABILITIES 的清单（内建导航）之后
+ *  接上 userSteps，标准错误恰是加载那一行。 */
 function loadedExit(stepsDir: string, files: number, userSteps: object[]): WorkerExit {
-  const capabilities = {
-    schema_version: 2, engine: "midscene", min_grace_s: 63.5,
-    targets: [
-      { device: "desktop", ui_kinds: ["web"] },
-      { device: "android", ui_kinds: WEB_AND_APP, max_session_s: 8880 },
-      { device: "ios", ui_kinds: WEB_AND_APP, max_session_s: 8880 },
-    ],
-    deterministic_steps: [BUILTIN_NAVIGATION, ...userSteps],
-    model_id: "us.openai.gpt-5.6-terra", session_warmup: true,
-  };
+  const capabilities = { ...CAPABILITIES, deterministic_steps: [...CAPABILITIES.deterministic_steps, ...userSteps] };
   return { code: 0, signal: null, stdout: JSON.stringify(capabilities) + "\n", stderr: `worker: 已加载使用方 steps ${files} 个文件（${stepsDir}）\n` };
 }
 /** 只有 playwright 句柄、没有写 keywords 的使用方条目：三种关键字都接，目标只有桌面网页。 */

@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { JOB_KEYS, WORKER_PROTOCOL_VERSION, JobSource } from "../lib/job-source.mjs";
-import { decodeText } from "../../testing/worker-exit.mjs";
+import { decodeText, fakeAwsClient } from "../../testing/worker-exit.mjs";
 
 /** read 交出的字节按 UTF-8 严格解码（不是 UTF-8 时抛出、开头的 U+FEFF 保留），与写出的 job 行整份相比。 */
 const jobLine = (bytes: Uint8Array): string => decodeText(bytes, "read 交出的 job 行");
@@ -75,30 +75,15 @@ test("S3 态：JOB_S3_URI 注入 → read() = GetObject 取首行字节（注入
   // S3 态（Fargate 化，ADR 0024）：mock S3 client send（对称 artifact-upload.test 惯例）；验 s3:// URI 解析 + 首行字节。
   const saved = process.env.JOB_S3_URI;
   process.env.JOB_S3_URI = "s3://bkt/run-1/jobs/browse.json";
-  // 单次 GetObject 的超时由 AbortSignal.timeout 给出：替换它，交回一个不会自行中止的信号并记下毫秒数，假客户端把收到的信号记成
-  // { timeoutMs }，超时的取值因此进入整份比对；不是这样生成的信号照原样记下
-  const timeouts = new Map<AbortSignal, number>();
-  t.mock.method(AbortSignal, "timeout", (ms: number) => {
-    const signal = new AbortController().signal;
-    timeouts.set(signal, ms);
-    return signal;
-  });
-  const sent: unknown[] = [];
+  // 单次 GetObject 的超时由 AbortSignal.timeout 给出：假客户端把它记成毫秒数，超时的取值因此进入整份比对
   const first = JSON.stringify({ scope: { id: "browse", name: "B" }, engine: "midscene", scenarios: [], assertionVotes: 3 });
-  const fakeClient = {
-    send: async (cmd: any, options: any) => {
-      const signal = options?.abortSignal;
-      sent.push({ command: cmd.constructor.name, input: cmd.input,
-        options: { ...options, abortSignal: timeouts.has(signal) ? { timeoutMs: timeouts.get(signal) } : signal } });
-      return { Body: { transformToByteArray: async () => new Uint8Array(Buffer.from(first + "\n", "utf-8")) } };
-    },
-  };
+  const aws = fakeAwsClient(t, () => ({ Body: { transformToByteArray: async () => new Uint8Array(Buffer.from(first + "\n", "utf-8")) } }));
   try {
-    const got = await JobSource.fromEnv().read(fakeClient);
+    const got = await JobSource.fromEnv().read(aws.client);
     // 恰发出一次 GetObject，bucket 与 key 由 s3:// URI 解析得出，单次超时 10 秒；交出的是对象首行的字节
-    assert.deepStrictEqual({ sent, line: jobLine(got) }, {
+    assert.deepStrictEqual({ sent: aws.sent, line: jobLine(got) }, {
       sent: [{ command: "GetObjectCommand", input: { Bucket: "bkt", Key: "run-1/jobs/browse.json" },
-        options: { abortSignal: { timeoutMs: 10_000 } } }],
+        args: [{ abortSignal: { timeoutMs: 10_000 } }] }],
       line: first,
     });
   } finally {

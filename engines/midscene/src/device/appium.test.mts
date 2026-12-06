@@ -28,7 +28,7 @@ import {
 } from "./surface.mjs";
 import { WDIO_LOG_LEVEL, wdioLogMaskingInstalled } from "./wdio-log.mjs";
 import { readClassification } from "../worker/surface.mjs";
-import { streamText } from "../../testing/worker-exit.mjs";
+import { errorShape, plainError, streamText, webdriverErrorOf } from "../../testing/worker-exit.mjs";
 
 const TOKEN = "SECRETTOKEN0123456789abcdef";
 const ENDPOINT = `https://devicefarm-interactive-global.us-west-2.api.aws/remote-endpoint/${TOKEN}`;
@@ -46,29 +46,16 @@ const webReq = (device: "android" | "ios" = "android", endpoint = ENDPOINT): Con
 const appReq = (device: "android" | "ios" = "android"): ConnectRequest =>
   ({ endpoint: ENDPOINT, device, uiKind: "app", appId: device === "android" ? "com.example.shop" : "com.example.Shop", appUrl: PRESIGNED });
 
-/** assert.throws / rejects 的校验函数：抛出的恰是 Error（构造函数相同），消息是整句 message，没有自有的可枚举字段，也没有归类标记。 */
-function plainError(message: string) {
-  return (e: unknown) => {
-    assert.deepStrictEqual(
-      { type: (e as Error).constructor, message: (e as Error).message, fields: { ...(e as object) }, classification: readClassification(e) },
-      { type: Error, message, fields: {}, classification: null });
-    return true;
-  };
-}
+/** 一个抛出物的整份：可比形态（类名、name、整句、自有可枚举属性与 cause）与挂在上面的归类标记（不可枚举，单独读出）。 */
+const withClassification = (e: unknown) => ({ ...errorShape(e), classification: readClassification(e) });
 
-/** 真实 WebdriverIO 抛出的错误的要素：构造函数的名字（webdriver 不导出它的错误类）、整句、请求地址、其余自有字段、经状态码钩子记下
- *  的状态码与失败种类。错误上的 opts 是 webdriver 发这次请求的选项（连接池、这次请求的中止信号与请求头），用例控制不了，不比。 */
-function webdriverErrorOf(e: unknown) {
-  const { opts: _opts, url, ...fields } = e as Record<string, unknown>;
-  return {
-    type: (e as Error).constructor.name, message: (e as Error).message, url: String(url), fields,
-    status: httpStatusOf(e), kind: commandFailureKind(e),
-  };
-}
-/** webdriverErrorOf 的期望：请求本身失败（超时、连接断开）时没有状态码与响应体。 */
+/** 真实 WebdriverIO 抛出的错误的要素（webdriverErrorOf：类名、整句、请求地址与其余自有字段，不比用例控制不了的请求选项），加上经状态码
+ *  钩子记下的状态码与失败种类。 */
+const webdriverFailureOf = (e: unknown) => ({ ...webdriverErrorOf(e), status: httpStatusOf(e), kind: commandFailureKind(e) });
+/** webdriverFailureOf 的期望：请求本身失败（超时、连接断开）时没有状态码与响应体。 */
 const requestFailed = (message: string, url: string, code: string, kind: string) =>
   ({ type: "WebDriverRequestError", message, url, fields: { statusCode: undefined, body: undefined, code }, status: null, kind });
-/** webdriverErrorOf 的期望：服务端回了非 2xx。 */
+/** webdriverFailureOf 的期望：服务端回了非 2xx。 */
 const responseFailed = (message: string, url: string, status: number, kind: string) =>
   ({ type: "_WebDriverResponseError", message, url, fields: { name: "unknown error" }, status, kind });
 const TIMED_OUT = 'WebDriverError: Request timed out! Consider increasing the "connectionRetryTimeout" option.';
@@ -123,7 +110,11 @@ test("能力集按目标的字段清单：网页目标带 browserName，应用�
     "appium:app": PRESIGNED, "appium:autoLaunch": false, "appium:noReset": true,
   });
   assert.equal(NEW_COMMAND_TIMEOUT_S, 900);
-  assert.throws(() => newSessionCapabilities({ ...appReq(), appUrl: null }), plainError("应用目标建立 Appium 会话时缺少安装包地址或应用标识"));
+  // 抛出的恰是 Error，消息是整句，没有自有的可枚举属性，也没有归类标记
+  assert.throws(() => newSessionCapabilities({ ...appReq(), appUrl: null }), (e: unknown) => {
+    assert.deepStrictEqual(withClassification(e), { ...plainError("应用目标建立 Appium 会话时缺少安装包地址或应用标识"), classification: null });
+    return true;
+  });
 });
 
 test("会话能力的唯一读取点：automationName 与系统版本带不带 appium: 前缀都认，缺失时给空串与 null", () => {
@@ -450,8 +441,7 @@ test("获取预算已中止（到期或进入终结）：不发 newSession，归
 test("newSession 之后的准备失败：先尽力删掉刚建好的 Appium 会话再抛出；预算已中止时不再发命令", async () => {
   // 抛出的就是第一条会话命令的异常（同一个对象），没有挂归类标记
   const rethrown = (failure: Error) => (e: unknown) => {
-    assert.deepStrictEqual({ same: e === failure, message: (e as Error).message, classification: readClassification(e) },
-      { same: true, message: "UND_ERR_CLOSED", classification: null });
+    assert.deepStrictEqual({ same: e === failure, ...withClassification(e) }, { same: true, ...plainError("UND_ERR_CLOSED"), classification: null });
     return true;
   };
   const closed = new Error("UND_ERR_CLOSED");
@@ -690,7 +680,7 @@ test("真实运行：iOS Safari 会话上 remote() 返回前由建连实例再�
     const started = Date.now();
     // 执行实例 6 秒的超时被连接池里建连实例的 0.3 秒切断；池的超时同属超时，不是连接层错误
     await assert.rejects(exec.getPageSource(), (e) => {
-      assert.deepStrictEqual(webdriverErrorOf(e), requestFailed(
+      assert.deepStrictEqual(webdriverFailureOf(e), requestFailed(
         'WebDriverError: Request failed with error code UND_ERR_HEADERS_TIMEOUT when running "source" with method "GET"',
         `${fake.endpoint}/session/${fake.sessionId}/source`, "UND_ERR_HEADERS_TIMEOUT", "client_timeout"));
       return true;
@@ -719,7 +709,7 @@ test("真实运行：修正之后执行实例的长命令不被建连实例与�
 
     const started = Date.now();
     await assert.rejects(session.probeScreenshot(), (e) => {
-      assert.deepStrictEqual(webdriverErrorOf(e), requestFailed(`${TIMED_OUT} when running "screenshot" with method "GET"`,
+      assert.deepStrictEqual(webdriverFailureOf(e), requestFailed(`${TIMED_OUT} when running "screenshot" with method "GET"`,
         `${fake.endpoint}/session/${fake.sessionId}/screenshot`, "ETIMEDOUT", "client_timeout"));
       return true;
     });
@@ -746,7 +736,7 @@ test("真实运行：截止信号中止在途请求本身（不是放弃等待�
     const started = Date.now();
     // 中止的请求由 webdriver 报成请求超时
     await assert.rejects(outcome.session.pageSource(AbortSignal.timeout(150)), (e) => {
-      assert.deepStrictEqual(webdriverErrorOf(e), requestFailed(`${TIMED_OUT} when running "source" with method "GET"`,
+      assert.deepStrictEqual(webdriverFailureOf(e), requestFailed(`${TIMED_OUT} when running "source" with method "GET"`,
         `${fake.endpoint}/session/${fake.sessionId}/source`, "ETIMEDOUT", "client_timeout"));
       return true;
     });
@@ -777,17 +767,17 @@ test("真实运行：服务端非 2xx 的状态码经生产钩子记下、能从
     const { exec } = outcome.session;
     const at = (route: string) => `${fake.endpoint}/session/${fake.sessionId}/${route}`;
     await assert.rejects(exec.getPageSource(), (e) => {
-      assert.deepStrictEqual(webdriverErrorOf(e), responseFailed(
+      assert.deepStrictEqual(webdriverFailureOf(e), responseFailed(
         'WebDriverError: Service Unavailable when running "source" with method "GET"', at("source"), 503, "gateway"));
       return true;
     });
     await assert.rejects(exec.takeScreenshot(), (e) => {
-      assert.deepStrictEqual(webdriverErrorOf(e),
+      assert.deepStrictEqual(webdriverFailureOf(e),
         responseFailed('WebDriverError: boom when running "screenshot" with method "GET"', at("screenshot"), 500, "server"));
       return true;
     });
     await assert.rejects(exec.getUrl(), (e) => {
-      assert.deepStrictEqual(webdriverErrorOf(e), requestFailed(
+      assert.deepStrictEqual(webdriverFailureOf(e), requestFailed(
         'WebDriverError: Request failed with error code UND_ERR_SOCKET when running "url" with method "GET"', at("url"), "UND_ERR_SOCKET",
         "connection"));
       return true;
@@ -837,7 +827,7 @@ test("真实运行：生命周期通道的只读原语遇到真实的 503、502 
     assert.equal(outcome.kind, "connected");
     if (outcome.kind !== "connected") return;
     await assert.rejects(outcome.session.probeScreenshot(), (e) => {
-      assert.deepStrictEqual(webdriverErrorOf(e), requestFailed(`${TIMED_OUT} when running "screenshot" with method "GET"`,
+      assert.deepStrictEqual(webdriverFailureOf(e), requestFailed(`${TIMED_OUT} when running "screenshot" with method "GET"`,
         `${slow.endpoint}/session/${slow.sessionId}/screenshot`, "ETIMEDOUT", "client_timeout"));
       return true;
     });

@@ -10,20 +10,18 @@ import {
   WEB_CONTEXT_RELIST_DELAY_MS, replanningCycleLimit,
 } from "./limits.mjs";
 import { readClassification } from "../worker/surface.mjs";
+import { errorShape, plainError } from "../../testing/worker-exit.mjs";
 
 /** 非法取值的整句：值按 JSON 字符串写进句中。 */
 const invalidMessage = (raw: string): string =>
   `环境变量 MIDSCENE_REPLANNING_CYCLE_LIMIT 的值 ${JSON.stringify(raw)} 不是正整数；请改为正整数（设备目标上缺省为 12），或删除这个环境变量`;
 
-/** assert.throws 的校验函数：抛出的恰是 Error（构造函数相同，不是子类），消息是整句 message，没有归类标记。 */
-function plainError(message: string) {
-  return (e: unknown) => {
-    assert.deepStrictEqual(
-      { type: (e as Error).constructor, name: (e as Error).name, message: (e as Error).message, classification: readClassification(e) },
-      { type: Error, name: "Error", message, classification: null });
-    return true;
-  };
-}
+/** assert.throws 的校验函数：抛出的恰是 Error（类与 name 都是 Error），消息是整句 message，没有自有可枚举属性，也没有归类标记（不可
+ *  枚举，单独读出）。 */
+const unclassified = (message: string) => (e: unknown): true => {
+  assert.deepStrictEqual({ ...errorShape(e), classification: readClassification(e) }, { ...plainError(message), classification: null });
+  return true;
+};
 
 test("覆盖键与 Midscene SDK 自己读的 env 同名，缺省值为 12（ADR 0044 决策 2、ADR 0052 决策 6）", () => {
   assert.equal(REPLANNING_LIMIT_ENV, "MIDSCENE_REPLANNING_CYCLE_LIMIT");
@@ -84,7 +82,7 @@ test("缺省参数读进程 env", () => {
     process.env[REPLANNING_LIMIT_ENV] = "7";
     assert.equal(replanningCycleLimit(), 7);
     process.env[REPLANNING_LIMIT_ENV] = "0";
-    assert.throws(() => replanningCycleLimit(), plainError(invalidMessage("0")));
+    assert.throws(() => replanningCycleLimit(), unclassified(invalidMessage("0")));
   } finally {
     if (saved === undefined) delete process.env[REPLANNING_LIMIT_ENV]; else process.env[REPLANNING_LIMIT_ENV] = saved;
   }
@@ -98,6 +96,6 @@ test("合法：十进制正整数按值生效，首尾空白与前导零按 SDK 
 
 test("非法：空串、零、负数、小数、指数写法、非数字与超出安全整数的值都抛出，消息点名该键、给出原值并说清怎么改", () => {
   for (const bad of ["", "   ", "0", "00", "-1", "+5", "1.5", "12.0", "1e3", "0x10", "abc", "12abc", "Infinity", "99999999999999999999"]) {
-    assert.throws(() => replanningCycleLimit({ [REPLANNING_LIMIT_ENV]: bad }), plainError(invalidMessage(bad)), JSON.stringify(bad));
+    assert.throws(() => replanningCycleLimit({ [REPLANNING_LIMIT_ENV]: bad }), unclassified(invalidMessage(bad)), JSON.stringify(bad));
   }
 });

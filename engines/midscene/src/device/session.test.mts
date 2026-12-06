@@ -8,7 +8,7 @@
 // 替换的会话，session_opened 写失败时获取照常进行、登记记下有会话事件没能写出。另有一组用真的 DeviceFarmClient（网络层换成本地处理器）核对区域、单次尝试、每次调用都带中止信号，以及 Create 的
 // 响应体没读完、服务端返回 500 与网关返回 502 的失败归结果未知。会话年龄的后备由接缝按 createRequestedAt 计算
 // （device/surface.mts），这里只核对这个起点是发出 Create 的时刻。
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { PassThrough, Readable } from "node:stream";
 import { ArgumentException, InternalServiceException, type Device as FarmDevice, type RemoteAccessSession } from "@aws-sdk/client-device-farm";
@@ -21,7 +21,12 @@ import { encode, RUN_ID_ENV } from "./session-name.mjs";
 import { sessionEventSink } from "./device-session.mjs";
 import type { AcquireBudget, DevicePartsEnv } from "./surface.mjs";
 import type { Job } from "../lib/job-source.mjs";
-import { decodeText, jsonValue } from "../../testing/worker-exit.mjs";
+import { decodeText, errorShape, isolateHostAws, jsonValue, plainError, rejected, thrown } from "../../testing/worker-exit.mjs";
+
+// 本文件在进程内构造真实的 AWS SDK 客户端（只换掉网络层），整份比对它发出的请求：SDK 从宿主 AWS_ 开头的环境变量与共享配置文件补全
+// 没有显式给出的客户端选项（双栈与 FIPS 端点、自定义端点等），它们改变请求的主机名，结果因此会随执行测试的机器而变。载入时隔离宿主的
+// AWS 配置，结束时还原宿主的值。
+after(isolateHostAws());
 
 // ---- 虚拟时钟 ----
 
@@ -243,12 +248,6 @@ const logUnknown = (attempt: number, cause: string): string =>
 const logFound = (arn: string): string =>
   `worker: 按会话名找到了一个结果未知的建会话请求所建立的远程访问会话 ${arn}，这个会话不会用于执行，随即停止它`;
 
-/** assert.rejects / assert.throws 的校验：抛出物恰是 Error（不是它的子类），说明是这一整句。 */
-const exactError = (message: string) => (e: unknown): true => {
-  assert.deepStrictEqual(e instanceof Error ? { type: e.constructor, message: e.message } : e, { type: Error, message });
-  return true;
-};
-
 // ---- 版本族与版本比较（ADR 0051 决策 3）----
 
 test("版本族按点分段匹配：18 命中 18 与 18.x.y，18.1 不命中 18.10，写全段即精确匹配", () => {
@@ -381,8 +380,8 @@ test("设备解析：繁忙等待中预算到期或进入终结，等待立即�
 test("设备解析：列举被拒（非限流的 4xx）直接报错；限流与服务端错误在预算内退避后重列", async () => {
   const denied = setup({ osVersion: "18" });
   denied.farm.listDevicesImpl = async () => { throw sdkError("AccessDeniedException", 400); };
-  await assert.rejects(denied.clock.run(denied.block.resolve(denied.budget)),
-    exactError("列举 Device Farm 设备时出错：AccessDeniedException: AccessDeniedException"));
+  assert.deepStrictEqual(await rejected(denied.clock.run(denied.block.resolve(denied.budget))),
+    plainError("列举 Device Farm 设备时出错：AccessDeniedException: AccessDeniedException"));
   assert.deepStrictEqual(denied.farm.calls, [listDevicesCall(T0)]);
 
   const throttled = setup({ osVersion: "18" });
@@ -863,7 +862,7 @@ test("获取期找回的孤儿会话：不重复 Stop——之后的重试再按
 test("获取期找回的孤儿会话：处理中获取预算中止（到期或进入终结）即停——在途的 Get 随之中止，不再发 Stop，会话留在待清理集交给终结", async () => {
   const h = orphanSetup();
   h.farm.getImpl = (_arn, signal) => { h.budget.abort(); return hang(signal); };
-  await assert.rejects(h.clock.run(h.block.create(CHOICE, h.budget)), exactError(BUDGET_SPENT));
+  assert.deepStrictEqual(await rejected(h.clock.run(h.block.create(CHOICE, h.budget))), plainError(BUDGET_SPENT));
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), listSessionsCall(T0 + 5_000), getCall(T0 + 5_000, "arn:orphan")]);
   const orphan = h.block.registry.sessions.get("arn:orphan")!;
   assert.equal(orphan.stopSentAt, null);
@@ -921,7 +920,7 @@ test("Create：指定 ARN 被同步拒绝（非限流的 4xx）记 precheck_fail
 
   const filtered = setup();
   filtered.farm.createImpl = async () => { throw sdkError("NotEligibleException", 400, "not eligible"); };
-  await assert.rejects(filtered.clock.run(filtered.block.create(CHOICE, filtered.budget)), exactError(
+  assert.deepStrictEqual(await rejected(filtered.clock.run(filtered.block.create(CHOICE, filtered.budget))), plainError(
     "Device Farm 拒绝建立远程访问会话：NotEligibleException: not eligible；若是权限或凭证问题，请核对运行凭证对这个 Device Farm 项目的权限",
   ));
 });
@@ -942,7 +941,7 @@ test("Create：指定 ARN 时权限或凭证类的拒绝不归 precheck_failed�
     const h = setup({ deviceArn: "arn:aws:devicefarm:us-west-2::device:FIXED" });
     h.farm.createImpl = async () => { throw error; };
     const choice = { deviceArn: "arn:aws:devicefarm:us-west-2::device:FIXED", model: null, osVersion: null };
-    await assert.rejects(h.clock.run(h.block.create(choice, h.budget)), exactError(message));
+    assert.deepStrictEqual(await rejected(h.clock.run(h.block.create(choice, h.budget))), plainError(message));
     assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1, "arn:aws:devicefarm:us-west-2::device:FIXED")], error.name);
   }
 });
@@ -969,7 +968,7 @@ test("Create：重试等待中预算中止即停，不再发新的 Create", asyn
   const pending = h.block.create(CHOICE, h.budget);
   await settle();
   h.budget.abort();
-  await assert.rejects(h.clock.run(pending), exactError(BUDGET_SPENT));
+  assert.deepStrictEqual(await rejected(h.clock.run(pending)), plainError(BUDGET_SPENT));
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1)]);
 });
 
@@ -1064,7 +1063,7 @@ test("waitRunning：预算中止即停（停止信号穿透查询之间的等待
   const pending = h.block.waitRunning(created.value, h.budget);
   await settle();
   h.budget.abort();
-  await assert.rejects(h.clock.run(pending), exactError(BUDGET_SPENT));
+  assert.deepStrictEqual(await rejected(h.clock.run(pending)), plainError(BUDGET_SPENT));
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, SESSION_1)]);
 });
 
@@ -1189,7 +1188,7 @@ test("构造：缺 RUN_ID 时同步报错（会话名不能缺本次运行的编
       job: makeJob({ osVersion: "18" }), log: () => {}, events: sessionEventSink(SCOPE_ID, async () => {}), now: clock.now,
       processEnv: {},
     };
-    assert.throws(() => createDeviceFarmSessions(env, { api: new FakeFarm(clock).api, timers: clock.timers }), exactError(
+    assert.deepStrictEqual(thrown(() => createDeviceFarmSessions(env, { api: new FakeFarm(clock).api, timers: clock.timers })), plainError(
       "缺少环境变量 RUN_ID（本次运行的编号），无法为浏览器会话或远程访问会话命名。worker 应由 gherkai 命令行工具或云端后端启动，两者都会设置该变量。",
     ));
   } finally {
@@ -1416,7 +1415,7 @@ test("Device Farm 客户端：Create 收到 200 响应头后读响应体时连�
   const creating = block.create(CHOICE, h.budget).then(() => null, (e: unknown) => e);
   await waitUntil(() => block.registry.pending.size > 0);
   h.budget.abort();
-  exactError(BUDGET_SPENT)(await h.clock.run(creating));
+  assert.deepStrictEqual(errorShape(await h.clock.run(creating)), plainError(BUDGET_SPENT));
   assert.deepEqual([...block.registry.pending.keys()], [nameOf(1)]);
   assert.equal(block.registry.sessions.size, 0);
   assert.deepStrictEqual(h.emitted, []);

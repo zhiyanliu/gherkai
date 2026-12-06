@@ -6,6 +6,7 @@ import { AppiumInterface, DISMISS_KEYBOARD_ACTION, parseXmlTree, scanXmlElements
 import { createUiAutomator2Adapter } from "./adapters/uiautomator2.mjs";
 import { KEYBOARD_DISMISS_KEY_QUERY, createXcuitestAdapter } from "./adapters/xcuitest.mjs";
 import { readClassification } from "../worker/surface.mjs";
+import { errorShape, plainError } from "../../testing/worker-exit.mjs";
 
 // 键盘里有 done 键的控件树（iOS 假驱动的 getPageSource 应答）
 const KEYBOARD_DONE_TREE =
@@ -118,8 +119,7 @@ for (const { label, adapter, hideCalls, actionNames, dismissDescription, autoDis
     const stays = iface(adapter, fakeDriver({ keyboardStays: true }), []).actionSpace().find((a) => a.name === DISMISS_KEYBOARD_ACTION)!;
     // 这一步按 runStep 的缺省归类处置：异常上没有归类标记
     await assert.rejects(stays.call(undefined as never), (e: unknown) => {
-      assert.deepStrictEqual({ type: (e as Error).constructor, message: (e as Error).message, classification: readClassification(e) },
-        { type: Error, message: notDismissed, classification: null });
+      assert.deepStrictEqual({ ...errorShape(e), classification: readClassification(e) }, { ...plainError(notDismissed), classification: null });
       return true;
     });
   });
@@ -137,8 +137,8 @@ test("parseXmlTree：层级、自闭合、处理指令与注释、不成对的�
   assert.deepStrictEqual(parseXmlTree(xml), [root]);
   assert.deepStrictEqual(scanXmlElements(xml), [root, a, b, c, d]);
   const notXml = (e: unknown) => {
-    assert.deepStrictEqual({ type: (e as Error).constructor, message: (e as Error).message, classification: readClassification(e) },
-      { type: Error, message: "设备返回的控件树不是可识别的 XML", classification: null });
+    assert.deepStrictEqual({ ...errorShape(e), classification: readClassification(e) },
+      { ...plainError("设备返回的控件树不是可识别的 XML"), classification: null });
     return true;
   };
   assert.throws(() => parseXmlTree("not xml"), notXml);

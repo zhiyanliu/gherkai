@@ -26,6 +26,7 @@ import {
 } from "./limits.mjs";
 import type { AcquireBudget, DevicePartsEnv, FinalizeHooks } from "./surface.mjs";
 import type { Job } from "../lib/job-source.mjs";
+import { errorShape, plainError, rejected } from "../../testing/worker-exit.mjs";
 
 // ---- 虚拟时钟（与 session.test.mts 相同的写法）----
 
@@ -280,11 +281,6 @@ const logUnconfirmed = (attempt: number, arn: string): string =>
 const logEventLost = (type: string, attempt: number): string =>
   `worker: 会话事件 ${type} 未能发出（退出码将为 1），需要时请在设备控制台按会话名 ${nameOf(attempt)} 核对：Error: socket hang up`;
 
-/** 校验函数：抛出物恰是 Error（不是它的子类），说明是这一整句。 */
-const exactError = (message: string) => (e: unknown): true => {
-  assert.deepStrictEqual(e instanceof Error ? { type: e.constructor, message: e.message } : e, { type: Error, message });
-  return true;
-};
 // setup 的获取预算在进入终结时中止的原因；终结开始之后获取侧再发调用时被拒的说明
 const FINALIZING = "finalizing";
 const ACQUIRE_STOPPED = "获取设备已停止：正在释放远程访问会话";
@@ -618,7 +614,7 @@ test("终结核对结束之后才以结果未知落定的 Create：不再记为�
   const creating = h.sessions.create(CHOICE, h.budget()).then(() => null, (e: unknown) => e);
   await settle();
   const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-  exactError(ACQUIRE_STOPPED)(await h.clock.run(creating));
+  assert.deepStrictEqual(errorShape(await h.clock.run(creating)), plainError(ACQUIRE_STOPPED));
   await settle();
   assert.deepEqual([...h.sessions.registry.pending.keys()], []);
   assert.deepStrictEqual(h.emitted, [writtenAt(T0 + 10_000, attemptedOpened(1)), writtenAt(T0 + 10_000, attemptedClosed(1))]);
@@ -649,7 +645,7 @@ test("阶段 1 到线后的 Create 在终结核对结束之后才带 ARN 返回�
   const finalizing = h.finalizer.finalize("interrupt", NO_HOOKS);
   b.abort();
   const out = await h.clock.run(finalizing);
-  exactError(FINALIZING)(await h.clock.run(creating));
+  assert.deepStrictEqual(errorShape(await h.clock.run(creating)), plainError(FINALIZING));
   await settle();
   assert.equal(h.sessions.registry.sessions.has("arn:late"), false);
   // arn:late 没有 session_opened；这次尝试仍按一对 attempted 上报，真实会话只有 arn:session:1
@@ -683,7 +679,7 @@ test("终结核对按名找回之后，原 Create 在终结核对结束之后才
   const finalizing = h.finalizer.finalize("interrupt", NO_HOOKS);
   b.abort();
   const out = await h.clock.run(finalizing);
-  exactError(FINALIZING)(await h.clock.run(creating));
+  assert.deepStrictEqual(errorShape(await h.clock.run(creating)), plainError(FINALIZING));
   await settle();
   assert.equal(h.sessions.registry.attemptedFrozen, true);
   assert.deepStrictEqual(h.emitted, [
@@ -706,7 +702,7 @@ test("进入终结之后不再发新的 Create：重试等待中的获取随之�
   const finalizing = h.finalizer.finalize("interrupt", NO_HOOKS);
   b.abort();                                                          // 接缝进入终结时中止获取预算
   const out = await h.clock.run(finalizing);
-  exactError(FINALIZING)(await h.clock.run(creating));
+  assert.deepStrictEqual(errorShape(await h.clock.run(creating)), plainError(FINALIZING));
   await h.clock.advance(60_000);
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), listCall(T0)]);
   assert.deepStrictEqual(out, RELEASE_FAILED);
@@ -1035,7 +1031,7 @@ test("获取期按名核对的 session_opened 写出期间进入终结：写完�
     assert.equal(h.sessions.registry.attemptedFrozen, true, what);
     const out = await h.clock.run(finalizing);
     // 获取预算中止时获取侧以中止原因结束；只进入终结时，获取侧下一步按已停止获取被拒
-    exactError(abortBudget ? FINALIZING : ACQUIRE_STOPPED)(await h.clock.run(creating));
+    assert.deepStrictEqual(errorShape(await h.clock.run(creating)), plainError(abortBudget ? FINALIZING : ACQUIRE_STOPPED));
     await h.clock.advance(60_000);
     // 不列举下一页、不再 Create；找回的会话由释放阶段停止
     assert.deepStrictEqual(h.farm.calls, [
@@ -1063,7 +1059,7 @@ test("不重复 Stop：获取侧对孤儿会话的 Get 在途时进入终结，�
     fin.p = h.finalizer.finalize("interrupt", NO_HOOKS);
     return hang(signal);
   };
-  await assert.rejects(h.clock.run(h.sessions.create(CHOICE, b)), exactError(FINALIZING));
+  assert.deepStrictEqual(await rejected(h.clock.run(h.sessions.create(CHOICE, b))), plainError(FINALIZING));
   const out = await h.clock.run(fin.p!);
   // 获取侧的 Get 随预算中止，之后的 Get 与唯一一条 Stop 出自释放阶段；不再 Create
   assert.deepStrictEqual(h.farm.calls, [
