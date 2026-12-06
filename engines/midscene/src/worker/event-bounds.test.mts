@@ -4,7 +4,7 @@
 // 规则由跨语言夹具 engines/fixtures/event-truncation-cases.json 锁住，Nova 的 lib/event_bounds.py 的测试读同一个文件、逐条相等；
 // 本文件另核对按真实上限的边界、事件出口的两种通道与 message 截断时写进 worker 日志的完整文字。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,7 +14,7 @@ import {
 } from "../lib/event-bounds.mjs";
 import { EventSink } from "../lib/event-sink.mjs";
 import { redactSecrets } from "../lib/redact.mjs";
-import { jsonLines, readText } from "../../testing/worker-exit.mjs";
+import { jsonLines, jsonValue, readText } from "../../testing/worker-exit.mjs";
 
 const FIXTURE = JSON.parse(fs.readFileSync(
   path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../fixtures/event-truncation-cases.json"), "utf-8")) as {
@@ -184,14 +184,24 @@ test("DDB 态：PutItem 的 body 里 message 不超上限，scope_done 同样截
   try {
     const { lines, log } = logs();
     const sink = EventSink.fromEnv(log);
-    const bodies: any[] = [];
-    (sink as any).client = { send: async (cmd: any) => { bodies.push(JSON.parse(cmd.input.Item.body.S)); return {}; } };
+    // 条目的事件体按 jsonValue 读：恰是一个 JSON 值、首尾没有空白、同一个对象里的键不重复
+    const bodies: unknown[] = [];
+    (sink as any).client = { send: async (cmd: any) => { bodies.push(jsonValue(cmd.input.Item.body.S)); return {}; } };
     await sink.emit(longStepDone());
     await sink.emit({ type: "scope_done", scopeId: "s", status: "error", errorType: "engine_error", message: "y".repeat(9000) });
-    assert.deepEqual(bodies.map((b) => size(b.message) <= MESSAGE_MAX_BYTES), [true, true]);
-    assert.equal(bodies[1].message, "y".repeat(MESSAGE_MAX_BYTES));
-    assert.equal(lines.length, 2);
-    assert.ok(lines[1].includes("scope s 的说明长 9000 字节"), lines[1].slice(0, 60));
+    // 两个事件体与两行日志整份比对：说明各截到上限之内（step_done 截到 8190 字节，同 fd 态），日志各是一行完整说明
+    assert.deepStrictEqual({ bodies, lines }, {
+      bodies: [
+        { type: "step_done", scenarioId: "f:1", stepIndex: 0, status: "failed", errorType: "assertion_failed", votes: { yes: 0, total: 1 },
+          message: "断言未过：" + "长".repeat(2725) },
+        { type: "scope_done", scopeId: "s", status: "error", errorType: "engine_error", message: "y".repeat(MESSAGE_MAX_BYTES) },
+      ],
+      lines: [
+        "worker: scenario f:1 的 step 0 的说明长 12015 字节，超过 8192 字节的上限，上报的说明只保留开头部分；"
+          + `完整说明：断言未过：${"长".repeat(4000)}`,
+        `worker: scope s 的说明长 9000 字节，超过 8192 字节的上限，上报的说明只保留开头部分；完整说明：${"y".repeat(9000)}`,
+      ],
+    });
   } finally {
     for (const [k, v] of [["EVENTS_DDB_TABLE", saved.t], ["RUN_ID", saved.r], ["SCOPE_ID", saved.s]] as const) {
       if (v === undefined) delete process.env[k]; else process.env[k] = v;

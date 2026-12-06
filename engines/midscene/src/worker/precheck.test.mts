@@ -1,7 +1,7 @@
 // 建会话前的自检（ADR 0049 决策 7；0048 决策 3、4；0024「worker 协议版本与 job 行的键」）：对称 Nova 的 test_precheck.py，job 行从原始
 // 字节读起，拒绝说明与它读同一份跨语言夹具 engines/fixtures/worker-refusals.json、逐字相等。运行：node --import tsx --test。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import { constants as bufferConstants } from "node:buffer";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { MAX_JOB_NESTING, MAX_NUMBER_LITERAL_CHARS, precheckJob, precheckTarget, Refusal, targetLabel, type TargetEntry } from "../lib/precheck.mjs";
 import { JobSource, WORKER_PROTOCOL_VERSION } from "../lib/job-source.mjs";
 import { WORKER_TARGETS } from "./run-scope.mjs";
-import { midsceneWorkerExit, workerEnv } from "../../testing/worker-exit.mjs";
+import { jsonValue, midsceneWorkerExit, streamText, workerEnv } from "../../testing/worker-exit.mjs";
 
 const DEVICE_TARGETS = [{ device: "desktop", ui_kinds: ["web"] }, { device: "android", ui_kinds: ["web", "app"], max_session_s: 8000 }];
 // 只声明桌面网页的 worker（如 Nova Act，或不带设备目标的旧版本）：拒绝分支的消息形态与具体 worker 无关，用注入的 targets 测。
@@ -586,22 +586,20 @@ test("云端的两个边缘：job 行从对象存储读（JOB_S3_URI）、事件
   const putItems: unknown[] = [];
   // 收到的每一个请求：带 x-amz-target 的记操作名，别的记方法与不带查询串的路径
   const requests: string[] = [];
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
     const target = String(req.headers["x-amz-target"] ?? "");
     requests.push(target ? target.slice(target.lastIndexOf(".") + 1) : `${req.method} ${(req.url ?? "").split("?")[0]}`);
-    const chunks: Buffer[] = [];
-    req.on("data", (d: Buffer) => chunks.push(d));
-    req.on("end", () => {
-      if (req.method === "GET") {
-        const body = objects.get((req.url ?? "").split("?")[0]);
-        res.writeHead(body === undefined ? 404 : 200, { "Content-Length": String(body?.length ?? 0) });
-        res.end(body ?? "");
-        return;
-      }
-      if (String(req.headers["x-amz-target"] ?? "").endsWith(".PutItem")) putItems.push(JSON.parse(Buffer.concat(chunks).toString("utf-8")));
-      res.writeHead(200, { "Content-Type": "application/x-amz-json-1.0" });
-      res.end("{}");
-    });
+    // 请求体按字节收齐、严格解码，PutItem 的请求体再按与 jsonLines 相同的规则读成一个 JSON 值
+    const text = await streamText(req, `${target || req.method} 的请求体`);
+    if (req.method === "GET") {
+      const body = objects.get((req.url ?? "").split("?")[0]);
+      res.writeHead(body === undefined ? 404 : 200, { "Content-Length": String(body?.length ?? 0) });
+      res.end(body ?? "");
+      return;
+    }
+    if (target.endsWith(".PutItem")) putItems.push(jsonValue(text));
+    res.writeHead(200, { "Content-Type": "application/x-amz-json-1.0" });
+    res.end("{}");
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as import("node:net").AddressInfo;

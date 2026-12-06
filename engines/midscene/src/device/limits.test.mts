@@ -2,7 +2,7 @@
 // 运行：npx tsx --test src/device/limits.test.mts。由常量推出的会话上限与收尾之和在 worker/no-device-deps.test.mts 里核对，
 // 那里同时守本文件所测模块的加载闭包零 SDK。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import { DEVICE_REPLANNING_CYCLE_LIMIT, REPLANNING_LIMIT_ENV, replanningCycleLimit } from "./limits.mjs";
 
 test("覆盖键与 Midscene SDK 自己读的 env 同名，缺省值为 12（ADR 0044 决策 2、ADR 0052 决策 6）", () => {

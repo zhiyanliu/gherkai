@@ -1,7 +1,7 @@
 // 会话名编码的单测（ADR 0051 决策 3；桌面请求名的长度上限见决策 4）。运行：npx tsx --test src/device/session-name.test.mts。
 // 期望值里的哈希是用 shasum 另算后写死的字面量，不经被测模块复算，防止「哈希了编码段或截断后的串」这类错与实现一起漂。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import {
   AGENTCORE_SESSION_NAME_MAX, DEVICE_FARM_SESSION_NAME_MAX, RUN_ID_ENV, encode, runIdFromEnv, scopeHash,
 } from "./session-name.mjs";

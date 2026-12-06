@@ -8,7 +8,7 @@
 // 使测试可注 fake、无需真写 fd 再读回——顺带补上 emit 此前"模块级、无法打桩"的缺口）。testSink 作 sink 参数
 // 传进 runStep/runScenario；events() 读本测试起点之后新收集的事件（beforeEach 记偏移，隔离各测试）。
 import { test, beforeEach } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -362,7 +362,8 @@ for (const outcome of ["passed", "failed"] as const) {
     const { deterministic, _snapshot, _restore } = await import("./deterministic.mjs");
     const saved = _snapshot();
     try {
-      deterministic(String.raw`^页面标题是 (?<title>\S+)$`, (_ctx, { title }) => { assert.equal(title, "首页", `标题不是首页：${title}`); },
+      // handler 用 assert.ok 带说明判定：抛出的断言异常的说明恰是给出的那一句
+      deterministic(String.raw`^页面标题是 (?<title>\S+)$`, (_ctx, { title }) => { assert.ok(title === "首页", `标题不是首页：${title}`); },
         { description: "测试：确定性断言", example: "Then 页面标题是 首页", keywords: ["Then"] });
       const { agent, calls } = fakeAgent([true, true, true]);
       const text = outcome === "passed" ? "页面标题是 首页" : "页面标题是 设置";

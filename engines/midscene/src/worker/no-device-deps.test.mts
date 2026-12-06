@@ -10,7 +10,7 @@
 // 桌面 job 的子进程把 AWS 端点指向本机一个已关闭的端口、凭证给假值：建连在本机就被拒绝，不产生任何 AWS 调用，
 // 按建连重试耗尽以网络专用退出码 80 结束（ADR 0028）。这个退出码同时证明 job 确实走进了桌面建连路径。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";

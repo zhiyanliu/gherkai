@@ -2,7 +2,7 @@
 // NO_ARTIFACTS 在 run-scope.mts **模块加载时**读 env，故本用例独占一个测试文件（node --test 每文件一进程），
 // 在 import 之前置 env；对照组（未置 env → 返回解析后的 MIDSCENE_RUN_DIR）在 run-scope.test.mts。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";

@@ -8,29 +8,50 @@
 //     核对行里的设备端点令牌与预签名地址的签名都已盖住。这两种行由 @wdio/logger 直接写到 stderr、不经 worker 的日志出口；
 //     掩码是否装进了 webdriver 实际使用的那个 logger 实例，这一层直接看输出结果。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import getLogger, { SENSITIVE_DATA_REPLACER } from "@wdio/logger";
 import { ENDPOINT_TOKEN, QUERY_SECRET, redactSecrets } from "../lib/redact.mjs";
-import {
-  WDIO_LOG_LEVEL, WDIO_LOGGER, WDIO_MASKING_PATTERNS, installWdioLogMasking, sameLoggerAsWebdriver, wdioLogMaskingInstalled,
-} from "./wdio-log.mjs";
 import { captureStderr } from "../../testing/worker-exit.mjs";
+
+// @wdio/logger 写不写颜色码由它所用的 chalk 在载入时按执行环境定下（FORCE_COLOR、CI 服务设的环境变量、命令行的 --color），整份比对的
+// 结果因此会随执行测试的环境而变。本文件在载入 logger 之前把颜色固定为关闭（FORCE_COLOR 为 0 时 chalk 不看别的设置）：logger 与
+// 引用它的本模块在这一句之后才载入，真实运行层的 webdriverio 也在用例里才载入
+process.env.FORCE_COLOR = "0";
+const { default: getLogger, SENSITIVE_DATA_REPLACER } = await import("@wdio/logger");
+const {
+  WDIO_LOG_LEVEL, WDIO_MASKING_PATTERNS, installWdioLogMasking, sameLoggerAsWebdriver, wdioLogMaskingInstalled,
+} = await import("./wdio-log.mjs");
+
+// webdriver 包取 logger 时用的名字（它的 build 里是 logger("webdriver")），也是它写出的每一行里级别之后的那个名字。用例按这个外部事实
+// 取 logger、写期望，不取本模块的常量：常量写错时掩码装到别的 logger 上，用例因此失败
+const WEBDRIVER_LOGGER = "webdriver";
 
 const FIXTURE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../fixtures/redaction-cases.json");
 const CASES = (JSON.parse(fs.readFileSync(FIXTURE, "utf8")) as { cases: Array<[string, string]> }).cases;
 
-// webdriver logger 的一行是「时间 级别 名字: 正文」，颜色码在非终端下没有，仍按需剥掉
-function logBody(line: string): string {
-  const plain = line.replace(/\u001b\[[0-9;]*m/g, "").replace(/\n$/, "");
-  const marker = ` ${WDIO_LOGGER}: `;
-  const at = plain.indexOf(marker);
-  assert.ok(at >= 0, `不像 webdriver logger 的一行：${JSON.stringify(line)}`);
-  return plain.slice(at + marker.length);
+// webdriver logger 的一行是「时间 级别 名字: 正文」，时间是写出时刻的 ISO 8601 UTC 写法（如 2026-01-01T00:00:00.000Z）。取回的标准错误
+// 整份比对，比对之前按下面两条规则换下随执行与随机器而变的部分，其余逐字相等：
+//   - 行首的时间落在写出前后两个时刻（毫秒）之间时换成 <TIME>；
+//   - 连续的栈帧行（以四个空格加「at 」开头，帧里是本机的依赖路径与行号）整段换成一行「    at <STACK>」。
+// 不合规则的照原样留下（时间不在范围之内、行首不是这种写法），整份比对因此失败并显出它。颜色码已在上面关掉，写出的颜色码同样留在文本里。
+function stamped(out: string, before: number, after: number): string {
+  return out
+    .replace(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)(?= )/gm, (t) => {
+      const at = Date.parse(t);
+      return before <= at && at <= after ? "<TIME>" : t;
+    })
+    .replace(/^ {4}at .*\n(?: {4}at .*\n)*/gm, "    at <STACK>\n");
+}
+
+/** 执行 fn，取回它执行期间写到标准错误的全文，按 stamped 的规则换下时间与栈帧。 */
+async function stampedStderr(fn: () => unknown): Promise<string> {
+  const before = Date.now();
+  const out = await captureStderr(fn);
+  return stamped(out, before, Date.now());
 }
 
 test("日志级别固定为 error（不关到 silent）", () => {
@@ -52,7 +73,7 @@ test("安装前 webdriver logger 没有这组掩码；安装后有，重复安�
   installWdioLogMasking();
   assert.equal(wdioLogMaskingInstalled(), true);
   installWdioLogMasking();
-  const installed = getLogger(WDIO_LOGGER).maskingPatterns ?? [];
+  const installed = getLogger(WEBDRIVER_LOGGER).maskingPatterns ?? [];
   assert.deepEqual(installed.map(String), WDIO_MASKING_PATTERNS.split(/,\s*/));
 });
 
@@ -92,19 +113,19 @@ test("日志模块同一性：两边分成两份时判为不同，安装掩码�
 
 test("用例表逐条：webdriver logger 写出的文字与 redactSecrets 盖住的范围相同", async () => {
   installWdioLogMasking();
-  const logger = getLogger(WDIO_LOGGER);
+  const logger = getLogger(WEBDRIVER_LOGGER);
   // 期望侧：用例表的期望输出里，规则二、三盖过的整段（参数名=*** 与 /remote-endpoint/***）换成 @wdio/logger 的掩码字面量。
   // 实际侧：logger 不收 userinfo 规则，故对它写出的文字再经一次 redactSecrets 补上 userinfo；若 logger 漏盖了签名或令牌，
-  // 这一步会把它写成「参数名=***」，与期望侧的整段掩码不等，用例失败。
+  // 这一步会把它写成「参数名=***」，与期望侧的整段掩码不等，用例失败。期望侧借用的两条规则另由 redact.test.mts 的用例表逐条钉住，
+  // 掩码字面量另由下面真实运行层期望里写出的 **MASKED** 钉住，所以它们写错时总有用例失败。
+  // 每条输入写出的标准错误整份比对：恰是一行，行首是时间、级别与 logger 名，以换行结尾。
   const toWdioForm = (s: string) => s.replace(QUERY_SECRET, SENSITIVE_DATA_REPLACER).replace(ENDPOINT_TOKEN, SENSITIVE_DATA_REPLACER);
-  let masked = 0;
-  for (const [input, expected] of CASES) {
-    const out = await captureStderr(() => logger.error(input));
-    const body = logBody(out);
-    if (body.includes(SENSITIVE_DATA_REPLACER)) masked++;
-    assert.equal(redactSecrets(body), toWdioForm(expected), `输入 ${JSON.stringify(input)}`);
-  }
+  const expected = CASES.map(([input, redacted]) => [input, `<TIME> ERROR ${WEBDRIVER_LOGGER}: ${toWdioForm(redacted)}\n`]);
+  const masked = expected.filter(([, line]) => line.includes(SENSITIVE_DATA_REPLACER)).length;
   assert.ok(masked >= 10, `用例表里该有足够多的条目被盖住，实际 ${masked} 条`);
+  const got: string[][] = [];
+  for (const [input] of CASES) got.push([input, redactSecrets(await stampedStderr(() => logger.error(input)))]);
+  assert.deepStrictEqual(got, expected);
 });
 
 // ---- 真实运行层 ----
@@ -135,37 +156,42 @@ async function fakeWebDriver(opts: { sessionOk: boolean; failureMessage?: string
 // 样本取用例表：设备端点那条的路径给 hub 路径，预签名地址那条（带 Credential 与 Signature）放进服务端的报错消息
 const [ENDPOINT_SAMPLE] = CASES.find(([i]) => i.includes("/remote-endpoint/") && i.endsWith("/wd/hub/session"))!;
 const ENDPOINT_PATH = new URL(ENDPOINT_SAMPLE).pathname.replace(/\/session$/, "");
-const ENDPOINT_SECRET = ENDPOINT_PATH.split("/")[2]!;
 const [PRESIGNED_SAMPLE] = CASES.find(([i]) => i.includes("X-Amz-Credential=") && i.includes("X-Amz-Signature="))!;
-const PRESIGNED_SECRETS = [...PRESIGNED_SAMPLE.matchAll(QUERY_SECRET)].map((m) => m[0].slice(m[1]!.length));
+// 预签名样本经掩码之后的写法：Credential 与 Signature 两个参数连同参数名整段换成掩码（Signature 的值一直延续到后面的冒号），其余参数
+// 保留明文，便于诊断过期一类问题
+const MASKED_PRESIGNED = "https://b.s3.amazonaws.com/k?X-Amz-Algorithm=AWS4-HMAC-SHA256**MASKED**&X-Amz-Date=20260101T000000Z"
+  + "&X-Amz-Expires=900&X-Amz-SignedHeaders=host**MASKED**";
 
 test("真实运行：newSession 失败与请求最终失败的 error 行里，端点令牌与预签名签名都被盖住", async () => {
   installWdioLogMasking();
-  assert.ok(ENDPOINT_SECRET.length > 0 && PRESIGNED_SECRETS.length >= 2 && PRESIGNED_SECRETS.every((s) => s.length > 0));
   const { remote } = await import("webdriverio");
   const base = { protocol: "http", hostname: "127.0.0.1", path: ENDPOINT_PATH, logLevel: WDIO_LOG_LEVEL,
                  connectionRetryCount: 0, connectionRetryTimeout: 5000 } as const;
 
   // ① newSession 失败：服务端报错消息带预签名地址，webdriver 在抛出前记下错误
   const refused = await fakeWebDriver({ sessionOk: false, failureMessage: `Problem downloading app from url ${PRESIGNED_SAMPLE}: 403` });
-  const createOut = await captureStderr(async () => {
+  const createOut = await stampedStderr(async () => {
     await assert.rejects(remote({ ...base, port: refused.port, capabilities: { platformName: "Android", "appium:app": PRESIGNED_SAMPLE } }));
   });
   await refused.close();
 
   // ② 请求最终失败：会话已建、之后的请求被断开，webdriver 先记一条带整条端点地址的 error 再抛出
   const dropping = await fakeWebDriver({ sessionOk: true });
-  const requestOut = await captureStderr(async () => {
+  const requestOut = await stampedStderr(async () => {
     const browser = await remote({ ...base, port: dropping.port, capabilities: { platformName: "Android" } });
     await assert.rejects(browser.deleteSession());
   });
   await dropping.close();
 
-  for (const [name, out] of [["newSession", createOut], ["deleteSession", requestOut]] as const) {
-    assert.ok(out.includes(` ${WDIO_LOGGER}: `), `${name} 该有 webdriver 的 error 行：${JSON.stringify(out)}`);
-    assert.ok(out.includes(SENSITIVE_DATA_REPLACER), `${name} 的 error 行该带掩码：${JSON.stringify(out)}`);
-    assert.ok(!out.includes(ENDPOINT_SECRET), `${name} 的 error 行不应有端点令牌：${JSON.stringify(out)}`);
-    for (const secret of PRESIGNED_SECRETS) assert.ok(!out.includes(secret), `${name} 的 error 行不应有签名参数值 ${secret}`);
-  }
-  assert.ok(createOut.includes("X-Amz-Date="), "非凭证的预签名参数保留明文，便于诊断过期一类问题");
+  // 两次写出的标准错误整份比对：newSession 失败记两条（错误消息，与带栈帧的错误对象），请求最终失败记一条；端点地址里的令牌段与预签名
+  // 地址的两个凭据参数都换成掩码
+  const createdAt = `http://127.0.0.1:${refused.port}**MASKED**/wd/hub/session`;
+  const downloading = `Problem downloading app from url ${MASKED_PRESIGNED} 403 when running "${createdAt}" with method "POST"`;
+  assert.deepStrictEqual({ createOut, requestOut }, {
+    createOut: `<TIME> ERROR ${WEBDRIVER_LOGGER}: WebDriverError: ${downloading}\n`
+      + `<TIME> ERROR ${WEBDRIVER_LOGGER}: session not created: WebDriverError: ${downloading}\n`
+      + "    at <STACK>\n",
+    requestOut: `<TIME> ERROR ${WEBDRIVER_LOGGER}: WebDriverError: Request failed with error code UND_ERR_SOCKET when running `
+      + `"http://127.0.0.1:${dropping.port}**MASKED**/wd/hub/session/s1" with method "DELETE"\n`,
+  });
 });

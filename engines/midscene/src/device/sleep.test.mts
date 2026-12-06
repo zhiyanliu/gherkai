@@ -3,7 +3,7 @@
 // 引用方的单测都注入自己的等待，缺省实现只在这里核：到时结束、信号中止时提前结束且不抛出、已中止的信号立即结束，结束之后信号上
 // 不残留监听（应用启动采样等调用方在同一个获取预算信号上多次等待，残留的监听会随等待次数累积）。用真实计时器，等待取短值。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import { defaultSleep } from "./sleep.mjs";
 

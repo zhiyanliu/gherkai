@@ -11,7 +11,7 @@
 //     重试、生命周期通道的只读原语在真实错误形态上重试一次、newSession 失败消息不带端点令牌与签名。Device Farm 端点与真机上的表现
 //     （directConnect、服务端是否串行执行）不在这里证明，列入真机验收。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import * as http from "node:http";
 import { attach as wdioAttach, remote as wdioRemote, type Browser } from "webdriverio";
 import {
@@ -27,6 +27,7 @@ import {
   ACQUIRE_TIMEOUT_MESSAGE, SESSION_LOST_BEFORE_START_MESSAGE, SESSION_LOST_MESSAGE, type AcquireBudget, type ConnectOutcome, type ConnectRequest,
 } from "./surface.mjs";
 import { WDIO_LOG_LEVEL, wdioLogMaskingInstalled } from "./wdio-log.mjs";
+import { jsonValue, streamText } from "../../testing/worker-exit.mjs";
 
 const TOKEN = "SECRETTOKEN0123456789abcdef";
 const ENDPOINT = `https://devicefarm-interactive-global.us-west-2.api.aws/remote-endpoint/${TOKEN}`;
@@ -498,10 +499,10 @@ async function fakeWebDriver(script: ServerScript) {
   const seen: string[] = [];
   const bodies: Record<string, string> = {};
   const sessionId = `5e55${(++sessionSeq).toString(16).padStart(4, "0")}-0000`;
-  const server = http.createServer((req, res) => {
-    let body = "";
-    req.on("data", (c) => { body += c; });
-    req.on("end", () => {
+  const server = http.createServer(async (req, res) => {
+    // 请求体按字节收齐、严格解码：逐块拼成字符串会把跨两块的多字节字符拆坏
+    const body = await streamText(req, `${req.method} ${req.url} 的请求体`);
+    {
       const url = req.url ?? "";
       const tail = url.includes("/session/") ? url.slice(url.indexOf("/session/") + `/session/${sessionId}`.length) : url.endsWith("/session") ? "/session" : url.slice(url.lastIndexOf("/"));
       const key = `${req.method} ${tail === "" ? "/" : tail}`;
@@ -525,7 +526,7 @@ async function fakeWebDriver(script: ServerScript) {
         if (key === "GET /status") return reply(200, { ready: true, build: { version: "2.11.5" } });
         return reply(200, null);
       }, route?.delayMs ?? 0);
-    });
+    }
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const port = (server.address() as { port: number }).port;
@@ -573,9 +574,10 @@ test("真实运行：修正之后执行实例的长命令不被建连实例与�
     assert.equal(outcome.kind, "connected");
     if (outcome.kind !== "connected") return;
     assert.ok(wdioLogMaskingInstalled(), "建连之前装上了日志掩码");
-    assert.equal(fake.seen[0], "POST /session");
-    assert.ok(fake.seen.includes("POST /timeouts"));
-    assert.equal(JSON.parse(fake.bodies["POST /timeouts"]!).pageLoad, PAGE_LOAD_TIMEOUT_MS);
+    // 建连期间发出的请求依次整份比对，设页面加载超时的那一个请求体只有 pageLoad 一项，取值是 ADR 0052 超时分层表的 150 秒
+    assert.deepStrictEqual({ seen: [...fake.seen], timeouts: jsonValue(fake.bodies["POST /timeouts"]!) },
+      { seen: ["POST /session", "GET /context", "GET /context", "GET /context", "POST /timeouts", "GET /context"],
+        timeouts: { pageLoad: 150_000 } });
     const session = outcome.session;
     assert.equal(await session.pageSource(AbortSignal.timeout(10_000)), "<hierarchy/>", "2.5 秒的命令在 6 秒的执行实例上完成");
 

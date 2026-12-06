@@ -6,7 +6,7 @@
 // 信号穿进读取且中止后不再向设备发命令、预热地址不进日志与消息。执行实例的单请求超时由 Appium 块设定，这里只验本块不另设导航上限；真实设备上的标记
 // 可见性与路线可用性由真机验收负责。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -347,9 +347,13 @@ test("离开失败只记日志、不影响判定（仍为就绪），日志里�
 });
 
 test("拒绝与无法确认时不离开：DENIED 与重试耗尽都不导航 about:blank", async () => {
-  for (const sources of [[androidTree(FIXTURE.markers.denied)], [LOADING]]) {
-    const h = harness({ route: "url", sources });
-    assert.notEqual(await h.run(), null);
+  const loadingExhausted = warmupErrorMessage(DEVICE_WARMUP_ATTEMPTS, `预热页面在 ${WARMUP_MARKER_WAIT_MS / 1000} 秒内没有给出任何标记`);
+  for (const [sources, want] of [
+    [[androidTree(FIXTURE.markers.denied)], { errorType: "precheck_failed", message: WARMUP_DENIED_MESSAGE }],
+    [[LOADING], { errorType: "engine_error", message: loadingExhausted }],
+  ] as const) {
+    const h = harness({ route: "url", sources: [...sources] });
+    assert.deepStrictEqual(await h.run(), want);
     assert.ok(!h.calls.some((c) => c.includes("about:blank")));
   }
 });

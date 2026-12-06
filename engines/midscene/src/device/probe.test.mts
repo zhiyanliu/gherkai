@@ -6,7 +6,7 @@
 // 原语重试一次且中止后不再补发、/status 的 Appium 版本，以及获取预算中止即停。WebdriverIO 与真机的真实行为
 // （客户端超时是否真的生效、iOS 26 的挂起形态）不在这里证明：前者由 appium.test.mts 的真实运行层负责，后者列入真机验收。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";

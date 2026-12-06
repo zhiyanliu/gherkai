@@ -7,7 +7,7 @@
 //     `@gherkai/worker-midscene` 的 resolve hook 与「同一模块实例」这两条**只在真 loader 里成立**，
 //     注 fake 的单测看不见（ADR 0037 实测项 3 明写「在 repo 内预演会被 repo 自己的 node_modules 掩盖成假绿」）。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -249,6 +249,16 @@ test("实际运行: --capabilities 同样先加载 steps：语法错的目录 �
   // 想法——但那会让坏 steps 目录在 run 的下限查询这一步静默通过、到实际运行时才失败。Nova 侧有同样的用例，这里锁住位置契约。
   const root = tmpSteps({ "broken.mts": `import { deterministic } from "@gherkai/worker-midscene"; deterministic(\n` });
   assert.deepStrictEqual(await runBin(root), refusedExit(syntaxErrorSentence(root)));
+});
+
+// steps 文件抛出的异常说明里带换行：loadUserSteps 把说明的各行以「 | 」接成一行（CR、LF 与 CRLF 都算分行），fatal 那一行因此仍是一行
+test("实际运行: steps 文件抛出说明里带换行的异常 → 以 1 结束，标准错误恰是一行 fatal，说明的两行以「 | 」接成一行（LF、CR、CRLF 同样）", async () => {
+  const got = await Promise.all(["\\n", "\\r", "\\r\\n"].map(async (sep) => {
+    const root = tmpSteps({ "bad.mjs": `throw new Error("第一行说明${sep}第二行细节");\n` });
+    return [sep, root, await runBin(root)] as const;
+  }));
+  assert.deepStrictEqual(got, got.map(([sep, root]) =>
+    [sep, root, refusedExit(`steps 文件加载失败 ${path.join(root, "bad.mjs")}：第一行说明 | 第二行细节`)]));
 });
 
 test("实际运行: 一条都不注册的 steps 文件 → 非零退出 + 点名（双实例守卫的显式失败）", async () => {

@@ -2,7 +2,7 @@
 // 纯逻辑部分（三种可见结果的归因、有界重试）用假 page 覆盖；主入口的完整性判据用真子进程验（建会话之前即拒、零 AWS）。
 // 真边界（AgentCore 浏览器上 Set-Cookie 真写进 cookie 库、业务请求真带上）在跳板机上真实执行核对。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import type { AddressInfo } from "node:net";

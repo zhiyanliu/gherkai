@@ -6,7 +6,7 @@
 // 抛出物不是可扩展的 Error 时包成一个新的 Error 再挂，原抛出物留在 cause 里。另外锁住标记上「会话已确认仍为 RUNNING」这项
 // 事实的读写：只认 true、没有时读回的对象不带这个键，再挂一次不带它的标记即清除（驱动适配器据它决定能否按驱动文本再归类）。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import {
   STEP_ERROR_TYPES, attachClassification, readClassification, type StepClassification, type StepFailure,
 } from "./surface.mjs";

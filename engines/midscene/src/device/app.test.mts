@@ -5,7 +5,7 @@
 // 形态（按区域的主机名与签名范围、有效期、只签 host），不复算签名值：签名与请求形态的一致性由维护 SDK 的一方负责（ADR 0051
 // 决策 9）。启动与重启用记录调用序列的假 driver。
 import { after, test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import { Readable } from "node:stream";
 import { S3Client } from "@aws-sdk/client-s3";

@@ -101,7 +101,7 @@ export function isTransientNetwork(e: unknown, connecting = false, byMessage = t
   return false;
 }
 
-// 建连重试耗尽时 acquire 抛出的那个异常（原样抛出、不包装，bin 的 fatal 行因此直接是底层异常的文本）。run-scope 据此判退出码：
+// 建连重试耗尽时 acquire 抛出的那个异常（原样抛出、不包装，bin 的 fatal 行因此写的是底层异常的类型与说明，不是一层包装）。run-scope 据此判退出码：
 // 会话已全部确认停止即网络专用退出码，有会话没能确认停止则改为重抛（释放优先，ADR 0028）。
 const connectRetriesExhausted = new WeakSet<object>();
 

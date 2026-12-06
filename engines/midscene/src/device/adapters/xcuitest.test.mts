@@ -4,7 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import {
   ACCESSORY_DISMISS_BUTTON_QUERY, ACCESSORY_TOOLBAR_MAX_GAP, DISMISS_CONTROL_AMBIGUOUS_MESSAGE, DISMISS_CONTROL_VANISHED_MESSAGE,
   IOS_DISMISS_KEY_LABELS, KEYBOARD_DISMISS_KEY_QUERY, NO_DISMISS_CONTROL_MESSAGE, createXcuitestAdapter, findDismissControl,

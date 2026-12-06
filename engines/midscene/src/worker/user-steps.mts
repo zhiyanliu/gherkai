@@ -94,8 +94,9 @@ export async function loadUserSteps(deps: LoadUserStepsDeps = {}): Promise<strin
       await importer(pathToFileURL(file).href);
     } catch (e) {
       // ① 加载失败 fail-loud（带文件名 + 原因）。原因压成一行：转译器/Node 的报错常自带多行
-      // （esbuild 的 "Transform failed…" 就是），诊断行留成多行会把 stderr 撕散、不便定位。
-      const why = String((e as Error).message ?? e).replace(/\s*\n\s*/g, " | ");
+      // （esbuild 的 "Transform failed…" 就是），诊断行留成多行会把 stderr 撕散、不便定位。分行认 CR、LF 与 CRLF（与 lib/error-text.mts
+      // 一行化规则的分隔符相同）：只认 LF 时，单独的 CR 留在诊断行里，终端显示到它时光标回到行首，其后的说明覆盖这一行开头的文字。
+      const why = String((e as Error).message ?? e).replace(/\s*[\r\n]\s*/g, " | ");
       throw new Error(`steps 文件加载失败 ${file}：${why}`);
     }
     if (size() === before) {

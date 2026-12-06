@@ -5,7 +5,7 @@
 // 引擎一侧的任何一个数低于产品上限，本测试即失败。Nova 侧由 cli/tests/test_job_timeout_cap.py 核。
 // 运行：node --import tsx --test。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { BROWSER_SESSION_TIMEOUT, browserSessionTimeoutS } from "./surface-desktop.mjs";

@@ -1,7 +1,7 @@
 // 确定性注册表单测（ADR 0022）——node:test via tsx，不连 AWS、不起浏览器。
 // 运行：npm test（node --import tsx --test "src/**/*.test.mts"）
 import { test, beforeEach } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,7 +39,8 @@ test("注册并命中，返回 handler + 具名组", () => {
   }, { description: "测试", example: "Then 测试" });
   const hit = match('页面地址匹配 "/wiki/OpenAI"');
   assert.ok(hit, "应命中");
-  assert.deepEqual(hit!.groups, { pattern: "/wiki/OpenAI" });
+  // 具名组取自正则的匹配结果，按语言规定是没有原型的对象
+  assert.deepEqual(hit!.groups, Object.assign(Object.create(null), { pattern: "/wiki/OpenAI" }));
 });
 
 test("未命中返回 null（走 AI catch-all）", () => {

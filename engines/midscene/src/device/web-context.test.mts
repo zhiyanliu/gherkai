@@ -7,7 +7,7 @@
 //     以及定位失败不翻转能力结论（下一次照常重新定位）。
 // 真实设备上的上下文名形态与多候选是否出现不在这里证明，列入真机验收。
 import { afterEach, test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import type { Browser } from "webdriverio";
 import {
   MULTIPLE_WEB_PAGES_MESSAGE, NATIVE_CONTEXT, NO_WEB_PAGE_MESSAGE, contextNameOf, contextNames, locateWebContext, webContextCandidates,

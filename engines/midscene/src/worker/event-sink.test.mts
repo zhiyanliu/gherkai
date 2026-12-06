@@ -1,16 +1,35 @@
 // EventSink 单测（Midscene，ADR 0024「I/O 边缘可注入接口」）：subprocess 态写 EVENTS_FD fd + 回落 + 保序。
 // 此前 emit 内联在 run-scope（模块级、无法打桩、只能真写 fd 1），无测试覆盖。运行：node --import tsx --test。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { EventSink } from "../lib/event-sink.mjs";
-import { jsonLines, readText } from "../../testing/worker-exit.mjs";
+import { jsonLines, jsonValue, readText } from "../../testing/worker-exit.mjs";
 
 // 这些用例的说明都在上限之内，sink 不该写日志；写了即失败（截断与日志的用例在 event-bounds.test.mts）。
 function unusedLog(msg: string): void {
   throw new Error(`意外的日志：${msg}`);
+}
+
+/** 发出的一次 PutItem 的输入，其中条目的事件体（body.S）按 jsonValue 读出：恰是一个 JSON 值、首尾没有空白、同一个对象里的键不重复，
+ *  不合时抛出。其余照原样，比对因此仍是整份。 */
+function readableItem(input: any): unknown {
+  return { ...input, Item: { ...input.Item, body: { ...input.Item.body, S: jsonValue(input.Item.body.S) } } };
+}
+
+const SEVEN_DAYS_S = 7 * 24 * 60 * 60;
+// 整份比对时换下 expires_at 的值：它是写入时刻加 7 天，写入时刻取自真实的时钟、不受控
+const WRITTEN_PLUS_SEVEN_DAYS = "写入时刻加 7 天";
+
+/** 条目的 expires_at 恰是 {N: 十进制整数}、落在执行前后两个时刻（秒）各加 7 天之间时换成 WRITTEN_PLUS_SEVEN_DAYS，其余照原样；
+ *  不合时保持原值，整份比对因此失败并显出它。 */
+function expiryInRange(item: any, before: number, after: number): unknown {
+  const expiry = item?.Item?.expires_at;
+  const inRange = expiry !== null && typeof expiry === "object" && Object.keys(expiry).join() === "N" && typeof expiry.N === "string"
+    && /^\d+$/.test(expiry.N) && before + SEVEN_DAYS_S <= Number(expiry.N) && Number(expiry.N) <= after + SEVEN_DAYS_S;
+  return inRange ? { ...item, Item: { ...item.Item, expires_at: WRITTEN_PLUS_SEVEN_DAYS } } : item;
 }
 
 // 造临时文件当 EVENTS_FD 目标，emit 后读回断言。返回 { fd, read() }。
@@ -79,21 +98,18 @@ test("DDB 态：注入 EVENTS_DDB_TABLE 后，每次 emit 执行一次 PutItem�
     const sink = EventSink.fromEnv(unusedLog);
     const items: any[] = [];
     (sink as any).client = { send: async (cmd: any) => { items.push(cmd.input); return {}; } };  // 绕惰性建
+    const before = Math.floor(Date.now() / 1000);
     await sink.emit({ type: "scope_started", scopeId: "browse" });
     await sink.emit({ type: "scope_done", scopeId: "browse" });
-    // 两条、PK 为 run_id#scope_id、SK 依次为 1 与 2、body 是原样 JSON 行（DDB attribute 形态 {S}/{N}）
-    assert.deepEqual(items.map((i) => i.Item.pk.S), ["run-1#browse", "run-1#browse"]);
-    assert.deepEqual(items.map((i) => i.Item.seq.N), ["1", "2"]);
-    assert.equal(JSON.parse(items[0].Item.body.S).type, "scope_started");
-    assert.equal(JSON.parse(items[1].Item.body.S).type, "scope_done");
-    assert.equal(items[0].TableName, "ev");
-    // expires_at = now+7d（epoch 秒 {N}，DDB TTL，ADR 0033）：范围断言避时钟脆
-    const now = Math.floor(Date.now() / 1000);
-    const ttl7d = 7 * 24 * 60 * 60;
-    for (const i of items) {
-      const exp = Number(i.Item.expires_at.N);
-      assert.ok(exp >= now + ttl7d - 60 && exp <= now + ttl7d + 60, `expires_at ${exp} 应在 now+7d 附近`);
-    }
+    const after = Math.floor(Date.now() / 1000);
+    // 两条、PK 为 run_id#scope_id、SK 依次为 1 与 2、body 是事件的 JSON 行（DDB attribute 形态 {S}/{N}），expires_at 是写入时刻加
+    // 7 天的整秒（DDB TTL，ADR 0033）：条目整份比对，expires_at 按执行前后的时刻比范围
+    assert.deepStrictEqual(items.map((i) => expiryInRange(readableItem(i), before, after)), [
+      { TableName: "ev", Item: { pk: { S: "run-1#browse" }, seq: { N: "1" }, body: { S: { type: "scope_started", scopeId: "browse" } },
+        expires_at: WRITTEN_PLUS_SEVEN_DAYS } },
+      { TableName: "ev", Item: { pk: { S: "run-1#browse" }, seq: { N: "2" }, body: { S: { type: "scope_done", scopeId: "browse" } },
+        expires_at: WRITTEN_PLUS_SEVEN_DAYS } },
+    ]);
   } finally {
     for (const [k, v] of [["EVENTS_DDB_TABLE", saved.t], ["RUN_ID", saved.r], ["SCOPE_ID", saved.s]] as const) {
       if (v === undefined) delete process.env[k]; else process.env[k] = v;
@@ -115,8 +131,7 @@ test("DDB 态写给 events 表的条目整份：发出的 PutItem 请求依次�
     (sink as any).client = { send: async (cmd: any) => { sent.push(cmd.input); return {}; } };
     await sink.emit({ type: "scope_started", scopeId: "browse" });
     await sink.emit(stepDone);
-    const readable = sent.map((input) => ({ ...input, Item: { ...input.Item, body: { S: JSON.parse(input.Item.body.S) } } }));
-    assert.deepStrictEqual(readable, [
+    assert.deepStrictEqual(sent.map(readableItem), [
       { TableName: "ev", Item: { pk: { S: "run-1#browse" }, seq: { N: "1" }, body: { S: { type: "scope_started", scopeId: "browse" } },
         expires_at: { N: "1767830400" } } },
       { TableName: "ev", Item: { pk: { S: "run-1#browse" }, seq: { N: "2" }, body: { S: stepDone }, expires_at: { N: "1767830400" } } },

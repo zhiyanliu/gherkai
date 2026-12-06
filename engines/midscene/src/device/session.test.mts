@@ -9,7 +9,7 @@
 // 响应体没读完、服务端返回 500 与网关返回 502 的失败归结果未知。会话年龄的后备由接缝按 createRequestedAt 计算
 // （device/surface.mts），这里只核对这个起点是发出 Create 的时刻。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import { PassThrough, Readable } from "node:stream";
 import type { Device as FarmDevice, RemoteAccessSession } from "@aws-sdk/client-device-farm";
 import {
@@ -22,6 +22,7 @@ import { sessionEventSink } from "./device-session.mjs";
 import { DEVICE_FARM_CALL_TIMEOUT_MS, DEVICE_RELIST_DELAY_MS, STOP_CALL_TIMEOUT_MS, busyBackoffMs } from "./limits.mjs";
 import { SESSION_LOST_BEFORE_START_MESSAGE, sessionNotScheduledMessage, type AcquireBudget, type DevicePartsEnv } from "./surface.mjs";
 import type { Job } from "../lib/job-source.mjs";
+import { decodeText, jsonValue } from "../../testing/worker-exit.mjs";
 
 // ---- 虚拟时钟 ----
 
@@ -637,7 +638,7 @@ test("获取期找回的孤儿会话：session_opened(discovered) 写出之后�
   assert.equal(emittedAtStop, 1);                                     // Stop 发出时 session_opened(discovered) 已写出
   const orphan = h.block.registry.sessions.get("arn:orphan")!;
   assert.equal(orphan.stopSentAt, h.farm.ops("stop")[0].at);
-  assert.notEqual(orphan.confirmedAt, null);
+  assert.equal(orphan.confirmedAt, h.farm.ops("stop")[0].at);         // Stop 的返回体是 STOPPING，返回即确认
   assert.deepEqual(orphan.providerMinutes, { total: 0.2, metered: 0.2, unmetered: 0 });
   // 孤儿仍在待清理集（session_closed 归终结），执行所用的是新建的会话；获取期不发 session_closed
   assert.deepEqual([...h.block.registry.sessions.keys()], ["arn:orphan", "arn:session:2"]);
@@ -690,7 +691,7 @@ test("获取期找回的孤儿会话：session_opened 写出后即开始按 Stop
   assert.deepEqual([get.arg, stop.arg], ["arn:orphan", "arn:orphan"]);
   assert.equal(get.at, firstPage.at);                                   // 首页的 session_opened 写出即发 Get，不等下一页
   assert.ok(stop.at < nextPageReturnedAt, `Stop 在 ${stop.at - firstPage.at} 毫秒时才发出`);
-  assert.notEqual(h.block.registry.sessions.get("arn:orphan")!.confirmedAt, null);
+  assert.equal(h.block.registry.sessions.get("arn:orphan")!.confirmedAt, stop.at);  // Stop 的返回体是 STOPPING，返回即确认
   assert.equal(h.farm.ops("create")[1].at, nextPageReturnedAt);         // 分页扫完才发下一次 Create
 });
 
@@ -743,7 +744,7 @@ test("获取期找回的孤儿会话：Get 已是 STOPPING / COMPLETED 即确认
     await h.clock.run(h.block.create(CHOICE, h.budget));
     assert.deepEqual(sequence(h), [["create", undefined], ["listSessions", undefined], ["get", "arn:orphan"], ["create", undefined]], status);
     const orphan = h.block.registry.sessions.get("arn:orphan")!;
-    assert.notEqual(orphan.confirmedAt, null, status);
+    assert.equal(orphan.confirmedAt, h.farm.ops("get")[0].at, status);  // Get 返回即确认
     assert.equal(orphan.stopSentAt, null, status);
     assert.deepEqual(orphan.providerMinutes, { total: 1 }, status);
   }
@@ -764,7 +765,7 @@ test("获取期找回的孤儿会话：Stop 报错或返回体不是 STOPPING / 
       ["create", undefined],
     ]);
     const orphan = h.block.registry.sessions.get("arn:orphan")!;
-    assert.notEqual(orphan.stopSentAt, null);
+    assert.equal(orphan.stopSentAt, h.farm.ops("stop")[0].at);
     assert.equal(orphan.confirmedAt, null);
     assert.ok(h.logs.some((l) => l.includes("arn:orphan") && l.includes("收尾")), h.logs.join("\n"));
   }
@@ -1032,7 +1033,7 @@ test("换台：Get 读到 STOPPING / COMPLETED 即确认，不发 Stop", async (
     assert.equal(h.farm.ops("stop").length, 0, status);
     assert.equal(h.farm.ops("get").length, 1, status);
     const tracked = h.block.registry.sessions.get(first.value.arn)!;
-    assert.notEqual(tracked.confirmedAt, null, status);
+    assert.equal(tracked.confirmedAt, h.farm.ops("get")[0].at, status);  // Get 返回即确认
     assert.equal(tracked.stopSentAt, null, status);
     assert.deepEqual(tracked.providerMinutes, { total: 1.5 }, status);
   }
@@ -1048,7 +1049,8 @@ test("换台：Get 失败时照常发 Stop，Stop 的返回体已是 STOPPING �
   const t0 = h.clock.t;
   await h.clock.run(h.block.retire(first.value.arn));
   assert.deepEqual(h.farm.calls.slice(1).map((c) => [c.op, c.at - t0]), [["get", 0], ["stop", DEVICE_FARM_CALL_TIMEOUT_MS]]);
-  assert.notEqual(h.block.registry.sessions.get(first.value.arn)!.confirmedAt, null);
+  // Stop 的返回体是 STOPPING，返回即确认
+  assert.equal(h.block.registry.sessions.get(first.value.arn)!.confirmedAt, t0 + DEVICE_FARM_CALL_TIMEOUT_MS);
 });
 
 test("换台：Get 读到运行中的状态即发 Stop，返回体为 STOPPING 时确认", async () => {
@@ -1059,7 +1061,7 @@ test("换台：Get 读到运行中的状态即发 Stop，返回体为 STOPPING �
   h.farm.stopImpl = async (arn) => ({ arn, status: "STOPPING" });
   await h.clock.run(h.block.retire(first.value.arn));
   assert.deepEqual(h.farm.calls.slice(1).map((c) => c.op), ["get", "stop"]);
-  assert.notEqual(h.block.registry.sessions.get(first.value.arn)!.confirmedAt, null);
+  assert.equal(h.block.registry.sessions.get(first.value.arn)!.confirmedAt, h.farm.ops("stop")[0].at);  // Stop 返回即确认
 });
 
 test("换台：Stop 报错或返回体不是 STOPPING / COMPLETED 时补查一次 Get，读到 COMPLETED 即确认；补查仍在运行则留给收尾，不再发 Stop", async () => {
@@ -1148,9 +1150,11 @@ function offlineHandler(seen: SeenRequest[], reply: (target: string) => { status
   return {
     handle: async (req: { hostname: string; headers: Record<string, string>; body?: Uint8Array | string }, opts?: { abortSignal?: unknown }) => {
       const target = req.headers["x-amz-target"] ?? req.headers["X-Amz-Target"] ?? "";
-      // JSON 协议的请求体是字节数组：按字节解码，不调字符串方法。
-      const text = req.body === undefined ? "" : typeof req.body === "string" ? req.body : new TextDecoder().decode(req.body);
-      seen.push({ hostname: req.hostname, target, body: text ? JSON.parse(text) : {}, abortSignal: opts?.abortSignal });
+      // JSON 协议的请求体是字节数组：按 UTF-8 严格解码，再按与 jsonLines 相同的规则读成一个 JSON 值（缺省的 TextDecoder 把坏字节换成
+      // U+FFFD、去掉开头的 U+FEFF，JSON.parse 接受首尾空白与重复的键）；请求体不是字节时抛出，用例因此失败
+      if (!(req.body instanceof Uint8Array)) throw new Error(`${target} 的请求体不是字节：${typeof req.body}`);
+      const body = jsonValue(decodeText(req.body, `${target} 的请求体`)) as Record<string, unknown>;
+      seen.push({ hostname: req.hostname, target, body, abortSignal: opts?.abortSignal });
       const r = reply(target);
       return {
         response: {

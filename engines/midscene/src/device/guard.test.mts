@@ -13,7 +13,7 @@
 //
 // 用例里的 step 窗口按设备侧接缝的执行方式开关：先 openWindow，再在同一段同步执行里调用执行函数，结束后 closeWindow。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -29,7 +29,7 @@ import {
 } from "./guard.mjs";
 import { SESSION_LOST_MESSAGE, type CommandGuard, type DriverAdapter, type WindowOutcome } from "./surface.mjs";
 import { attachClassification, readClassification, type StepFailure } from "../worker/surface.mjs";
-import { processExit } from "../../testing/worker-exit.mjs";
+import { jsonValue, processExit, streamText } from "../../testing/worker-exit.mjs";
 
 // ---- 假执行实例 ----
 
@@ -624,12 +624,12 @@ const SESSION = "4f2b1c9e-0000-4000-8000-00000000abcd";
 async function fakeWebDriver(): Promise<FakeServer> {
   const hits: string[] = [];
   const plan = new Map<string, Array<"reset" | "hang" | number>>();
-  const server = http.createServer((req, res) => {
-    let body = "";
-    req.on("data", (chunk) => { body += chunk; });
-    req.on("end", () => {
+  const server = http.createServer(async (req, res) => {
+    // 请求体按字节收齐、严格解码，再按与 jsonLines 相同的规则读成一个 JSON 值；没有请求体的请求（GET、DELETE）按空对象路由
+    const body = await streamText(req, `${req.method} ${req.url} 的请求体`);
+    {
       const path = (req.url ?? "").replace(`/session/${SESSION}`, "");
-      const parsed = body ? JSON.parse(body) as { script?: string; value?: string } : {};
+      const parsed = body === "" ? {} : jsonValue(body) as { script?: string; value?: string };
       const key = `${req.method} ${path}${parsed.script ? ` ${parsed.script}` : ""}`;
       hits.push(key);
       const step = plan.get(key)?.shift();
@@ -663,7 +663,7 @@ async function fakeWebDriver(): Promise<FakeServer> {
       } else {
         send(200, null);  // 点击、执行脚本、动作序列等：成功、无返回值
       }
-    });
+    }
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as AddressInfo;
@@ -703,14 +703,12 @@ test("真实 WebdriverIO：链式查询、元素句柄与元素的 parent 都在
       await el.click();
     });
     assert.equal(first.error, undefined, String(first.error));
-    const clicks = () => server.hits.filter((k) => /^POST \/element\/el-1\/click$/.test(k)).length;
-    assert.equal(clicks(), 2);
     await inStep(guard, async () => {
       await rejectsWith(el!.click(), staleFailure);
       await rejectsWith(el!.parent.takeScreenshot(), staleFailure);
     });
-    assert.equal(clicks(), 2);
-    assert.ok(!server.hits.includes("GET /screenshot"), server.hits.join(", "));
+    // 建会话之后发出的请求依次整份比对：两次点击都在第一个 step 里，第二个 step 里被拒的点击与截图一个请求也没有发出
+    assert.deepStrictEqual(server.hits, ["POST /elements", "POST /element/el-1/click", "POST /elements", "POST /element/el-1/click"]);
   } finally {
     await server.close();
   }
@@ -742,8 +740,10 @@ test("真实 WebdriverIO：元素列表回调收到的元素在膜内，回调�
     assert.deepEqual(r.outcome, { failure: unknownFailure, resultUnknown: true });
     // WebdriverIO 交给回调的元素也在膜内：带出 step 之后调用被拒绝
     await inStep(guard, async () => { await rejectsWith(leaked!.click(), staleFailure); });
-    assert.equal(server.hits.filter((k) => k === "POST /actions").length, 1);
-    assert.ok(!server.hits.some((k) => k.endsWith("/click")), server.hits.join(", "));
+    // 建会话之后发出的请求依次整份比对：动作序列只发出了结果未知的那一次，被拒的点击与第二个动作序列都没有发出
+    assert.deepStrictEqual(server.hits, [
+      "POST /elements", "GET /element/el-1/text", "GET /element/el-2/text", "POST /elements", "POST /actions",
+    ]);
   } finally {
     await server.close();
   }
@@ -773,8 +773,8 @@ test("真实 WebdriverIO：上一个 step 取得的元素列表在下一个 step
       }
       assert.equal(seenAsync, 2);
     });
-    assert.equal(server.hits.filter((k) => k === "POST /elements").length, 1);
-    assert.ok(!server.hits.some((k) => k.endsWith("/click")), server.hits.join(", "));
+    // 建会话之后发出的请求依次整份比对：元素列表只在第一个 step 里取了一次，第二个 step 里遍历不发请求、被拒的点击没有发出
+    assert.deepStrictEqual(server.hits, ["POST /elements"]);
   } finally {
     await server.close();
   }

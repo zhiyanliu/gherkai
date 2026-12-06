@@ -7,7 +7,7 @@
 // `_error_text` 的同名断言——两引擎格式相同是 ADR 0042 的要求（同一份 feature 在两侧运行，「原因」不该一侧一行、另一侧
 // 上千字符），退回 `${name}: ${message}` 的朴素写法时这些语义要有一条变红。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";

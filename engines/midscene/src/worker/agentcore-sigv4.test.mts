@@ -7,7 +7,7 @@
 // **惰性求值是关键**（见 agentcore-sigv4.mts 注释）：这两个是函数、import 本模块不触发 region 校验，
 // 故纯逻辑测试（run-scope 的派发/投票）import 链碰到它时不被误伤——本测试正是验「用时才 fail-loud」。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import { getRegion, getBaseUrl, modelFamily, MODEL, DEFAULT_MODEL, bedrockCompatBody } from "../lib/agentcore-sigv4.mjs";
 
 function withRegion<T>(value: string | undefined, fn: () => T): T {

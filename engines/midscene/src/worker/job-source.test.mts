@@ -1,7 +1,7 @@
 // JobSource 单测（Midscene，ADR 0024「I/O 边缘可注入接口」）：两个入口都交出 job 行的原始字节（首行、不含换行），解析在建会话前的
 // 自检（lib/precheck.mts）。subprocess 态读 stdin 到 EOF 再切首行。运行：node --import tsx --test。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import { Readable } from "node:stream";
 import * as fs from "node:fs";
 import * as path from "node:path";

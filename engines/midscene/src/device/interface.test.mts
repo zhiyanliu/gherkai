@@ -1,7 +1,7 @@
 // 界面实现的动作集（ADR 0052 决策 3、7）：两平台都注册「收起键盘」动作，调适配器的收起键盘原语（Android 一条驱动命令，iOS 读控件树、
 // 经类链查询取句柄后点击元素）；动作之后核键盘是否仍在。另有接缝模块控件树解析的用例。运行：node --import tsx --test。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import { AppiumInterface, DISMISS_KEYBOARD_ACTION, keyboardNotDismissedMessage, parseXmlTree, scanXmlElements } from "./interface.mjs";
 import { createUiAutomator2Adapter } from "./adapters/uiautomator2.mjs";
 import { KEYBOARD_DISMISS_KEY_QUERY, createXcuitestAdapter } from "./adapters/xcuitest.mjs";

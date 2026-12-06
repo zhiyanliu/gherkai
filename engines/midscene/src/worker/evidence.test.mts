@@ -12,7 +12,7 @@
 //    桌面快照不带设备键，桌面 evidence 与引入快照之前逐字节一致。
 // 纯逻辑 + 本地临时目录，不起浏览器、不连 AWS。运行：npm test。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -412,16 +412,24 @@ test("stepEvidenceRef：落盘的 evidence.json 里隧道凭据已脱敏（ADR 0
     message: `页面停在 ${cred}home 未跳转`, agent, execFrom: 0, snapshot: { url: `${cred}home`, url_missing: null },
     prompt: `确认 ${cred}home 已加载`, votes: [false], error: null,
   });
-  assert.notEqual(produced, null);
-  const raw = readText(evidenceFile(runDir, "s:1", 0));
-  assert.ok(!raw.includes("u1:p1@"), "凭据不该出现在 evidence.json 里");
-  assert.ok(raw.includes("***@"));
-  const doc = JSON.parse(raw) as EvidenceDoc;
-  assert.equal(doc.step.text, "页面 https://***@h.example/home 显示欢迎语");
-  assert.equal(doc.message, "页面停在 https://***@h.example/home 未跳转");
-  assert.equal(doc.acts[0].prompt, "确认 https://***@h.example/home 已加载");
-  assert.equal(doc.acts[0].url, "https://***@h.example/home");
-  assert.equal(doc.acts[0].frames[0].thought, "已打开 https://***@h.example/home");
+  // 返回值整份比对：evidence.json 的 ref 与它引用的那一张截图
+  assert.deepStrictEqual(produced, {
+    ref: fileRef(evidenceFile(runDir, "s:1", 0)), screenshots: [path.join(runDir, "report", "screenshots", "s1.jpeg")],
+  });
+  // 写出的文件整份比对（两个空格缩进、末尾没有换行）：五处地址的 userinfo 段都是 ***，原始凭据一个字也不在其中
+  assert.strictEqual(readText(evidenceFile(runDir, "s:1", 0)), JSON.stringify({
+    schema_version: 1, engine: "midscene", scope_id: "sc", scenario_id: "s:1", step_index: 0,
+    step: { keyword: "Then", text: "页面 https://***@h.example/home 显示欢迎语" },
+    status: "failed", message: "页面停在 https://***@h.example/home 未跳转",
+    acts: [{
+      index: 0, prompt: "确认 https://***@h.example/home 已加载", vote: false, url: "https://***@h.example/home",
+      frames: [{
+        url: null, thought: "已打开 https://***@h.example/home", actions: [{ name: "Insight/Boolean", args: null }],
+        screenshot: fileRef(path.join(runDir, "report", "screenshots", "s1.jpeg")),
+      }],
+      result: false, error: null, time_worked_s: null,
+    }],
+  }, null, 2));
 });
 
 test("stepEvidenceRef：落盘失败 → 日志一行 + 返 null，绝不抛", async () => {
@@ -808,7 +816,9 @@ async function goldenBytes(over: { snapshot?: Snapshot }): Promise<string> {
   const runDir = tmpRun();
   const { uploader } = spyUploader();
   const produced = await stepEvidenceRef({ runDir, scopeId: "features/order.feature:6", uploader, logFn: () => {} }, goldenInput(over));
-  assert.notEqual(produced, null);
+  // 返回值整份比对：evidence.json 的 ref 与它引用的两张截图（动作前、动作后）
+  const shot = (id: string) => path.join(runDir, "report", "screenshots", `${id}.jpeg`);
+  assert.deepStrictEqual(produced, { ref: fileRef(evidenceFile(runDir, "features/order.feature:12", 2)), screenshots: [shot("s0"), shot("s1")] });
   return readText(evidenceFile(runDir, "features/order.feature:12", 2)).split(runDir).join("<RUN_DIR>");
 }
 
@@ -832,6 +842,8 @@ test("桌面不变：真产物 fixture 上，桌面 evidence 的顶层键与 act
 // 设备快照：网页目标的 AI step（读到地址、passed，不采控件）。
 const DEVICE_AI_SNAP: Snapshot = { step_kind: "ai", url: "https://m.example.com/list", url_missing: null };
 const PAGE_SOURCE = path.join(RUN_DIR, "device", "page-source-3.xml");
+// fixture 里第二个 execution（execFrom 为 1 时切出的那一个）引用的那张截图在 runDir 下的路径
+const FIXTURE_SHOT = (runDir: string) => path.join(runDir, "report", "screenshots", "70fca642-ba3e-449d-83b0-635becdd6ec3.jpeg");
 // 设备快照：failed / error 的 step 带控件摘要与原始控件树。
 function failedDeviceSnap(over: Partial<Snapshot> = {}): Snapshot {
   return {
@@ -945,7 +957,9 @@ test("stepEvidenceRef（设备）：确定性与导航 step 在 failed / error �
       message: "原因", agent: fixtureAgent, execFrom: 2,
       snapshot: failedDeviceSnap({ step_kind: c.kind }), prompt: null, votes: [], error: c.status === "error" ? "E: x" : null,
     });
-    assert.notEqual(produced, null, `${c.kind} ${c.status} 要产 evidence`);
+    // 要产 evidence：返回值整份比对，没有截图，只引用快照里的原始控件树
+    assert.deepStrictEqual(produced, { ref: fileRef(evidenceFile(runDir, "s:1", c.index)), screenshots: [PAGE_SOURCE] },
+      `${c.kind} ${c.status} 要产 evidence`);
     const doc = JSON.parse(readText(evidenceFile(runDir, "s:1", c.index))) as EvidenceDoc;
     assert.equal(doc.step_kind, c.kind);
     assert.equal(doc.status, c.status);
@@ -974,7 +988,10 @@ test("stepEvidenceRef（设备）：AI step 各状态都产并带 step_kind", as
       agent: fixtureAgent, execFrom: 1, snapshot: status === "passed" ? DEVICE_AI_SNAP : failedDeviceSnap(),
       prompt: "对吗", votes: [status === "passed"], error: status === "error" ? "E: x" : null,
     });
-    assert.notEqual(produced, null);
+    // 返回值整份比对：fixture 里本 step 那个 execution 的一张截图；failed 与 error 的快照另带原始控件树
+    assert.deepStrictEqual(produced, {
+      ref: fileRef(evidenceFile(runDir, "s:1", i)), screenshots: status === "passed" ? [FIXTURE_SHOT(runDir)] : [FIXTURE_SHOT(runDir), PAGE_SOURCE],
+    }, status);
     const doc = JSON.parse(readText(evidenceFile(runDir, "s:1", i))) as EvidenceDoc;
     assert.equal(doc.step_kind, "ai");
     assert.equal(doc.acts.length, 1);
@@ -990,9 +1007,9 @@ test("stepEvidenceRef（设备）：AI step 在 step 前核对失败、没调 AI
     agent: fixtureAgent, execFrom: FIXTURE.executions.length,
     snapshot: failedDeviceSnap({ page_source_path: pageSource }), prompt: null, votes: [], error: null,
   });
-  assert.notEqual(produced, null, "设备上 AI step 一律产（ADR 0052 决策 2 第 4 步）");
+  // 设备上 AI step 一律产（ADR 0052 决策 2 第 4 步）。返回值整份比对：没有截图，只有原始控件树随 evidence 回传入队
+  assert.deepStrictEqual(produced, { ref: fileRef(evidenceFile(runDir, "s:1", 4)), screenshots: [pageSource] });
   assert.equal(uploaded.length, 1);
-  assert.deepEqual(produced?.screenshots, [pageSource], "没有截图，只有原始控件树随 evidence 回传入队");
   assert.deepEqual(refs, [pageSource]);
   const doc = JSON.parse(readText(evidenceFile(runDir, "s:1", 4))) as EvidenceDoc;
   assert.equal(doc.step_kind, "ai");
@@ -1010,10 +1027,9 @@ test("stepEvidenceRef（设备）：原始控件树的文件随截图一起回�
     scenarioId: "s:1", step: STEP, status: "failed", message: null, agent: fixtureAgent, execFrom: 1,
     snapshot: failedDeviceSnap({ page_source_path: pageSource }), prompt: STEP.text, votes: [false], error: null,
   });
-  assert.notEqual(produced, null);
+  // 返回值整份比对：截图在前、原始控件树在后，回传的正是算过 URI 的那几份文件
+  assert.deepStrictEqual(produced, { ref: fileRef(evidenceFile(runDir, "s:1", 2)), screenshots: [FIXTURE_SHOT(runDir), pageSource] });
   assert.deepEqual(produced?.screenshots, refs, "回传的正是算过 URI 的那几份文件");
-  assert.equal(produced?.screenshots[produced.screenshots.length - 1], pageSource);
-  assert.ok(produced!.screenshots.length > 1, "截图在前、原始控件树在后");
   assert.deepEqual(queued, [], "入队排在 step_done emit 之后，由调用方做");
   const doc = JSON.parse(readText(evidenceFile(runDir, "s:1", 2))) as EvidenceDoc;
   assert.equal(doc.page_source, fileRef(pageSource));
@@ -1032,10 +1048,17 @@ test("stepEvidenceRef（设备）：控件文本与地址里的签名与令牌�
       controls: { items: [{ type: "WebView", id: null, text: signed, a11y_id: null }], total: 1, truncated: false },
     }),
   });
-  assert.notEqual(produced, null);
-  const raw = readText(evidenceFile(runDir, "s:1", 0));
-  assert.ok(!raw.includes("abc") && !raw.includes("tok123"), "签名与令牌不进 evidence.json");
-  const doc = JSON.parse(raw) as EvidenceDoc;
-  assert.equal(doc.url, "https://h.example/x?a=1&gherkai_tunnel_token=***&b=2");
-  assert.equal(doc.controls?.items[0].text, "https://b/k?X-Amz-Date=1&amp;X-Amz-Signature=***&amp;X-Amz-Expires=9");
+  // 返回值整份比对：没有截图，只引用快照里的原始控件树
+  assert.deepStrictEqual(produced, { ref: fileRef(evidenceFile(runDir, "s:1", 0)), screenshots: [PAGE_SOURCE] });
+  // 写出的文件整份比对（两个空格缩进、末尾没有换行）：地址里的令牌与控件文本里的签名都是 ***，原始的值一个字也不在其中
+  assert.strictEqual(readText(evidenceFile(runDir, "s:1", 0)), JSON.stringify({
+    schema_version: 1, engine: "midscene", scope_id: "sc", scenario_id: "s:1", step_index: 0,
+    step: { keyword: "When", text: "x" }, status: "error", message: "E: x",
+    step_kind: "deterministic", url: "https://h.example/x?a=1&gherkai_tunnel_token=***&b=2", url_missing: null,
+    controls: {
+      items: [{ type: "WebView", id: null, text: "https://b/k?X-Amz-Date=1&amp;X-Amz-Signature=***&amp;X-Amz-Expires=9", a11y_id: null }],
+      total: 1, truncated: false,
+    },
+    controls_missing: null, page_source: "file:///tmp/run/midscene-run/device/page-source-3.xml", page_source_truncated: true, acts: [],
+  }, null, 2));
 });

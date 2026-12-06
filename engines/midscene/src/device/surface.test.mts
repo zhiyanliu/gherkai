@@ -14,7 +14,7 @@
 // 会话块与终结块是真实实现，核对事件写失败时照常释放、退出码为 1、device-session.json 的 release_failed 只记释放本身。文件末尾另验缺省装配（device/parts.mts）接上的是各块的真实实现，
 // 以及接缝模块的静态加载闭包带到三项设备依赖。
 import { afterEach, test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -42,7 +42,7 @@ import {
   type AppObjectHead, type AppObjectStore,
 } from "./app.mjs";
 import {
-  DEVICE_REPLANNING_CYCLE_LIMIT, MAX_SESSION_S, PAGE_SOURCE_MAX_BYTES, REPLACE_DEVICE_MIN_REMAINING_MS, REPLANNING_LIMIT_ENV,
+  DEVICE_REPLANNING_CYCLE_LIMIT, MAX_SESSION_S, REPLACE_DEVICE_MIN_REMAINING_MS, REPLANNING_LIMIT_ENV,
 } from "./limits.mjs";
 import {
   attachClassification, readClassification, type ScopeTermination, type SurfaceDeps, type TargetSurface,
@@ -738,7 +738,7 @@ test("获取期的启动与启动采样经执行实例失败：先查会话状�
     assert.ok(h.calls.includes(`sessions.status:${ARN1}`), `${which}: ${h.calls.join(", ")}`);
     assert.ok(!h.calls.some((c) => c.startsWith("probe.run")), which);
     await h.surface.release("normal");
-    assert.notEqual(h.finalizations[0].hooks.deleteAppiumSession, null, which);
+    assert.equal(typeof h.finalizations[0].hooks.deleteAppiumSession, "function", which);
   }
 });
 
@@ -871,7 +871,7 @@ test("Appium 会话建成后探测抛出未归类异常：记 engine_error，正
   assert.equal(!r.ready && r.termination.errorType, "engine_error");
   assert.ok(!h.calls.some((c) => c.startsWith("guards.create")));
   await h.surface.release("normal");
-  assert.notEqual(h.finalizations[0].hooks.deleteAppiumSession, null);
+  assert.equal(typeof h.finalizations[0].hooks.deleteAppiumSession, "function");
   assert.ok(h.calls.includes("appium.deleteSession"));
 });
 
@@ -1260,8 +1260,9 @@ test("快照：passed 只有地址与 step_kind；failed / error 采控件摘要
   assert.deepEqual(s.controls, { items: [{ type: "node", id: null, text: "ok", a11y_id: null }], total: 1, truncated: false });
   assert.equal(s.controls_missing, null);
   assert.equal(s.page_source_truncated, false);
-  const written = readText(s.page_source_path!);
-  assert.ok(!written.includes("SECRETTOKEN") && !written.includes("deadbeef"), written);
+  // 写出的原始控件树整份比对：端点里的令牌段与签名参数的值换成 ***，其余逐字保留
+  assert.strictEqual(readText(s.page_source_path!),
+    '<node text="https://devicefarm-interactive-global.us-west-2.api.aws/remote-endpoint/***" href="https://s3.example/a?X-Amz-Signature=***"/>');
   assert.ok(s.page_source_path!.startsWith(path.join(h.deviceDir!, "page-source") + path.sep), s.page_source_path!);
 });
 
@@ -1269,11 +1270,13 @@ test("原始控件树超过 1 MiB 时按字节截断、不切断多字节字符�
   const h = harness();
   await ready(h);
   await h.surface.preStep();
-  h.appiumSession.pageSourceText = "<a>" + "控".repeat(PAGE_SOURCE_MAX_BYTES / 3 + 10) + "</a>";
+  // 截断上限是 1 MiB（1048576 个字节）：开头的 <a> 占 3 个字节，余下的 1048573 个字节放得下 349524 个三字节字符，输入比它多 11 个
+  h.appiumSession.pageSourceText = "<a>" + "控".repeat(349_535) + "</a>";
   const { snapshot } = await h.surface.snapshot({ kind: "ai", status: "error" }, { url: null, url_missing: "timeout" });
   assert.equal(snapshot.page_source_truncated, true);
-  // 写出半个字符时 readText 的严格解码抛出
-  assert.ok(Buffer.byteLength(readText(snapshot.page_source_path!)) <= PAGE_SOURCE_MAX_BYTES);
+  // 写出的文件整份比对：开头的 <a> 加放得进 1 MiB 的整字符（每个三字节），切在字符边界上、不带半个字符（写出半个字符时 readText 的
+  // 严格解码抛出）
+  assert.strictEqual(readText(snapshot.page_source_path!), "<a>" + "控".repeat(349_524));
   assert.equal(snapshot.url_missing, "timeout");
 });
 
@@ -1315,10 +1318,12 @@ test("读地址与控件树各有独立的采集预算：读地址用尽它的 1
   const { snapshot, failure } = await h.surface.snapshot({ kind: "ai", status: "failed" }, address);
   assert.equal(failure, null);
   assert.deepEqual(h.calls, ["appium.pageSource", "adapter.extractControls"]);
-  assert.equal(snapshot.controls_missing, null);
-  assert.equal(snapshot.controls!.items.length, 1);
-  assert.notEqual(snapshot.page_source_path, null);
-  assert.equal(snapshot.url_missing, "timeout");
+  // 快照整份比对：读地址超时不影响控件摘要与原始控件树的采集
+  assert.deepStrictEqual(snapshot, {
+    step_kind: "ai", url: null, url_missing: "timeout",
+    controls: { items: [{ type: "node", id: null, text: "ok", a11y_id: null }], total: 1, truncated: false }, controls_missing: null,
+    page_source_path: path.join(h.deviceDir!, "page-source", "step-0001.xml"), page_source_truncated: false,
+  });
 });
 
 test("读地址的预算是 15 秒：超过即记 timeout，15 秒内失败记 error", async () => {
@@ -1375,8 +1380,12 @@ test("没有产物落点时不写原始控件树，也不写 device-session.json
   await ready(h);
   await h.surface.preStep();
   const { snapshot } = await h.surface.snapshot({ kind: "ai", status: "failed" }, { url: "https://a/", url_missing: null });
-  assert.equal(snapshot.page_source_path, null);
-  assert.notEqual(snapshot.controls, null);
+  // 快照整份比对：控件摘要照常采集，原始控件树没有写盘
+  assert.deepStrictEqual(snapshot, {
+    step_kind: "ai", url: "https://a/", url_missing: null,
+    controls: { items: [{ type: "node", id: null, text: "ok", a11y_id: null }], total: 1, truncated: false }, controls_missing: null,
+    page_source_path: null, page_source_truncated: false,
+  });
   assert.deepEqual((await h.surface.release("normal")).reportRefs, []);
 });
 
@@ -1411,20 +1420,25 @@ test("正常释放：交终结块处理（带 deleteSession 钩子），写 devi
   assert.ok(h.calls.indexOf("guard.shutdown") < h.calls.indexOf("finalizer.finalize:normal"));
   assert.ok(h.calls.includes("appium.deleteSession"));
   assert.deepEqual(h.emitted.map((e) => e.type), ["session_opened", "session_closed"]);
-  const doc = JSON.parse(readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE)));
-  assert.equal(doc.session.arn, ARN1);
-  assert.deepEqual(doc.session.device, { platform: "android", model: "Pixel 8", osVersion: "14.0", unit: "arn:aws:devicefarm:us-west-2::deviceinstance:U1" });
-  assert.deepEqual(doc.probe, {
-    web_context: "available", web_context_candidates: 1, input_context: null, scale: 1, scale_source: "fixed", appium_version: "2.11.5",
-  });
-  assert.equal(doc.automation_name, "UiAutomator2");
-  assert.equal(doc.release_failed, false);
-  assert.equal(doc.acquire_failure, null);
-  for (const k of ["acquire_started_at", "session_created_at", "session_running_at", "appium_connected_at", "probe_done_at", "ready_at", "warmup_done_at", "released_at"]) {
-    assert.equal(typeof doc.timings[k], "string", k);
-  }
-  const raw = readText(path.join(h.deviceDir!, DEVICE_SESSION_FILE));
-  assert.ok(!raw.includes("remote-endpoint") && !raw.includes("T0K3N"));
+  // 写出的 device-session.json 整份比对（两个空格缩进、以换行结尾）：各时刻取自替换掉的时钟，设备端点与预热地址里的令牌都不在其中。
+  // 文件名按 ADR 0051 写成字面量，不取模块的常量
+  const at = new Date(1_000_000).toISOString();
+  assert.strictEqual(readText(path.join(h.deviceDir!, "device-session.json")), JSON.stringify({
+    target: { device: "android", ui_kind: "web", app_id: null },
+    session: {
+      arn: ARN1, name: "gherkai:run-1:abcd:1:features%2Fshop",
+      device: { platform: "android", model: "Pixel 8", osVersion: "14.0", unit: "arn:aws:devicefarm:us-west-2::deviceinstance:U1" },
+    },
+    replaced_sessions: [],
+    automation_name: "UiAutomator2",
+    probe: { web_context: "available", web_context_candidates: 1, input_context: null, scale: 1, scale_source: "fixed", appium_version: "2.11.5" },
+    timings: {
+      acquire_started_at: at, session_created_at: at, session_running_at: at, appium_connected_at: at, probe_done_at: at, ready_at: at,
+      warmup_done_at: at, released_at: at,
+    },
+    acquire_failure: null,
+    release_failed: false,
+  }, null, 2) + "\n");
 });
 
 test("中断释放：撤销令牌并中止当前 act，不给 deleteSession 钩子，不返回链接；重复调用只进入一次", async () => {

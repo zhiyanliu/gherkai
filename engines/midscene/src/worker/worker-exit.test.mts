@@ -1,15 +1,20 @@
 // testing/worker-exit.mts 里各个辅助自身的用例，每条一个输入、与写出的期望整份相比：取回的是整份出口，少取一个输出流、不交 stdin、
 // 按块解码把多字节字符拆坏、漏掉信号、去掉开头的 U+FEFF、把坏字节换成 U+FFFD、统一换行或去掉空行、把超时当成正常结束、写 stdin 时的
-// EPIPE 冒成未处理的错误或别的写入错误被吞掉、关不掉标准错误的读端，这里的用例都会失败。
+// EPIPE 冒成未处理的错误或别的写入错误被吞掉、关不掉标准错误的读端、读请求体时逐块解码或接受已经解码过的块、一段 JSON 首尾的空白
+// 或重复的键被放过，这里的用例都会失败。
 // 运行：node --import tsx --test。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import childProcess, { type ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
+import * as http from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
-import { captureStderr, jsonLines, midsceneWorkerExit, processExit, readText, workerEnv } from "../../testing/worker-exit.mjs";
+import { Readable } from "node:stream";
+import {
+  captureStderr, decodeText, jsonLines, jsonValue, midsceneWorkerExit, processExit, readText, streamText, workerEnv,
+} from "../../testing/worker-exit.mjs";
 
 const ECHO = [
   "let data = [];",
@@ -37,14 +42,23 @@ function readWritten(name: string, bytes: number[]): { text: string } | { error:
   }
 }
 
-/** jsonLines 抛出的错误的名字与说明；没有抛出时为 undefined。 */
-function refused(text: string): { name: string; message: string } | undefined {
+/** read(text) 抛出的错误的名字与说明；没有抛出时为 undefined。read 缺省为 jsonLines。 */
+function refused(text: string, read: (t: string) => unknown = jsonLines): { name: string; message: string } | undefined {
   try {
-    jsonLines(text);
+    read(text);
   } catch (e) {
     return { name: (e as Error).name, message: (e as Error).message };
   }
   return undefined;
+}
+
+/** streamText 读 stream 的结果：读到的文本，或它拒绝时的错误的名字与说明。 */
+async function streamed(stream: AsyncIterable<unknown>): Promise<{ text: string } | { error: { name: string; message: string } }> {
+  try {
+    return { text: await streamText(stream, "请求体") };
+  } catch (e) {
+    return { error: { name: (e as Error).name, message: (e as Error).message } };
+  }
 }
 
 // ---- processExit ----
@@ -225,6 +239,56 @@ test("readText 对不是 UTF-8 的文件拒绝并点名文件", () => {
     { error: '<DIR>/bad.json 的内容不是 UTF-8 文本（3 个字节，坏字节显示成 U+FFFD）："{\ufffd}"' });
 });
 
+// ---- decodeText ----
+
+test("decodeText 把字节解成文本：开头的 U+FEFF、回车与连续的换行原样保留", () => {
+  assert.strictEqual(decodeText(new Uint8Array([0xef, 0xbb, 0xbf, 0xe4, 0xb8, 0x80, 0x0d, 0x0a, 0x0a]), "请求体"), "\ufeff一\r\n\n");
+});
+
+test("decodeText 对不是 UTF-8 的字节拒绝，说明里点名读的是什么", () => {
+  assert.deepStrictEqual(refused("", () => decodeText(new Uint8Array([0x7b, 0xe4, 0xb8]), "请求体")),
+    { name: "Error", message: '请求体不是 UTF-8 文本（3 个字节，坏字节显示成 U+FFFD）："{\ufffd"' });
+});
+
+// ---- streamText ----
+
+test("streamText 收齐全部字节之后再解码：一个汉字的三个字节分在两块里也不被拆坏，开头的 U+FEFF 保留", async () => {
+  const chunks = [Buffer.from([0xef, 0xbb, 0xbf, 0x7b, 0xe4]), Buffer.from([0xb8, 0x80, 0x7d])];
+  assert.deepStrictEqual(await streamed(Readable.from(chunks)), { text: "\ufeff{一}" });
+});
+
+test("streamText 对不是 UTF-8 的字节拒绝，说明里点名读的是什么", async () => {
+  assert.deepStrictEqual(await streamed(Readable.from([Buffer.from([0x61, 0xff])])),
+    { error: { name: "Error", message: '请求体不是 UTF-8 文本（2 个字节，坏字节显示成 U+FFFD）："a\ufffd"' } });
+});
+
+test("streamText 对设了编码、交出字符串的流拒绝", async () => {
+  const decoded = Readable.from([Buffer.from("{}")]).setEncoding("utf-8");
+  assert.deepStrictEqual(await streamed(decoded),
+    { error: { name: "Error", message: "请求体交来的一块不是字节（string）：流设了编码，块已经逐块解码过" } });
+});
+
+test("streamText 读假端点收到的真实请求：客户端分两次写出、一个汉字跨两次写入的请求体原样读出", async () => {
+  const bodies: string[] = [];
+  const server = http.createServer(async (req, res) => {
+    bodies.push(await streamText(req, "请求体"));
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address() as import("node:net").AddressInfo;
+    await new Promise<void>((resolve, reject) => {
+      const req = http.request({ host: "127.0.0.1", port, method: "POST" }, (res) => { res.resume(); res.on("end", resolve); });
+      req.on("error", reject);
+      req.write(Buffer.from([0x7b, 0x22, 0xe4]));
+      setTimeout(() => req.end(Buffer.from([0xb8, 0x80, 0x22, 0x3a, 0x31, 0x7d])), 50);
+    });
+    assert.deepStrictEqual(bodies, ['{"一":1}']);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 // ---- jsonLines ----
 
 test("jsonLines 把空的输出读成空列表", () => {
@@ -281,6 +345,43 @@ test("jsonLines 拒绝同一个对象里重复的键", () => {
 test("jsonLines 把转义写法不同的同一个键算作重复，嵌套对象里的同样算", () => {
   assert.deepStrictEqual(refused('{"x":{"b":1,"\\u0062":2}}\n'),
     { name: "Error", message: '第 1 行不是一个完整的 JSON 值（同一个对象里的键重复出现：["b"]）："{\\"x\\":{\\"b\\":1,\\"\\\\u0062\\":2}}"' });
+});
+
+// ---- jsonValue ----
+
+test("jsonValue 读出一个 JSON 值：值内部的空白与换行照 JSON 的规则接受", () => {
+  assert.deepStrictEqual(jsonValue('{"a": [1, {"b":"x"}],\n"c":null}'), { a: [1, { b: "x" }], c: null });
+});
+
+test("jsonValue 对空串抛出", () => {
+  assert.deepStrictEqual(refused("", jsonValue),
+    { name: "Error", message: '不是一个完整的 JSON 值（SyntaxError: Unexpected end of JSON input）：""' });
+});
+
+test("jsonValue 对两个前后相接的 JSON 值抛出", () => {
+  assert.deepStrictEqual(refused("1 2", jsonValue), {
+    name: "Error",
+    message: '不是一个完整的 JSON 值（SyntaxError: Unexpected non-whitespace character after JSON at position 2 (line 1 column 3)）："1 2"',
+  });
+});
+
+// 开头与末尾不许有 JSON 允许的空白（空格、制表符、回车、换行）：两端各四种，每种一条
+for (const [where, text, shown] of [
+  ["末尾的换行", '{"a":1}\n', '"{\\"a\\":1}\\n"'],
+  ["末尾的回车", '{"a":1}\r', '"{\\"a\\":1}\\r"'],
+  ["末尾的空格", '{"a":1} ', '"{\\"a\\":1} "'],
+  ["末尾的制表符", '{"a":1}\t', '"{\\"a\\":1}\\t"'],
+  ["开头的换行", '\n{"a":1}', '"\\n{\\"a\\":1}"'],
+  ["开头的回车", '\r{"a":1}', '"\\r{\\"a\\":1}"'],
+  ["开头的空格", ' {"a":1}', '" {\\"a\\":1}"'],
+  ["开头的制表符", '\t{"a":1}', '"\\t{\\"a\\":1}"'],
+] as const) test(`jsonValue 对${where}抛出`, () => {
+  assert.deepStrictEqual(refused(text, jsonValue), { name: "Error", message: `不是一个完整的 JSON 值（开头或末尾有空白）：${shown}` });
+});
+
+test("jsonValue 拒绝同一个对象里重复的键，嵌套对象里的同样拒绝", () => {
+  assert.deepStrictEqual(refused('{"x":{"b":1,"b":2}}', jsonValue),
+    { name: "Error", message: '不是一个完整的 JSON 值（同一个对象里的键重复出现：["b"]）："{\\"x\\":{\\"b\\":1,\\"b\\":2}}"' });
 });
 
 // ---- captureStderr ----

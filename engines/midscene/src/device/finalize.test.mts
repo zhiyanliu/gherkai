@@ -14,7 +14,7 @@
 // 释放并在结果里另给出 sessionEventLost（releaseFailed 只记释放本身）、observedS 的起止点与缺失记 null、只进入一次。
 // 进入终结时撤销执行令牌与中止当前 act 由设备侧接缝负责（device/surface.test.mts 覆盖），这里不重复。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import type { RemoteAccessSession } from "@aws-sdk/client-device-farm";
 import { createDeviceFarmSessions, type DeviceFarmApi, type Timers } from "./session.mjs";
 import { createDeviceFinalizer } from "./finalize.mjs";

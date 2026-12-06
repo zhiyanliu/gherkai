@@ -2,7 +2,7 @@
 // 用例表只有一份：engines/fixtures/redaction-cases.json，与 core、Nova 三份实现各自读它、逐条断言。本实现只收字符串，故没有 None 那一条。
 // 文件后半是出口级用例：规则由用例表守，出口级用例守的是 worker 自己写 stderr 的几处出口与设备目标的两处写盘出口（原始控件树、device-session.json）都接上了规则。
 import { test } from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
@@ -52,14 +52,9 @@ test("redactSecrets：匹配停在引号处，不跨字段吞掉内容", () => {
 // worker 自己写 stderr 的五处出口：run-scope 的 log()、bin 的 worker fatal 行与运行时下限的说明、ArtifactUploader 的缺省 logFn、loadUserSteps 的
 // 缺省 logFn、evidence 的缺省 logFn（运行期用例在 evidence.test.mts）；出口集合恰为这五处由 stderr-outlets.test.mts 的静态差集守。
 // 设备目标另有两处写盘出口：原始控件树（page source）与 device-session.json。样本取用例表里输入与期望不同的那些条目
-// （即带凭据的输入）：出口写出的文字要含期望的脱敏结果、不含原始输入。事件行与 evidence 写盘两处出口由 event-sink 与 evidence
-// 各自的测试守。
+// （即带凭据的输入）：出口写出的文字整份比对，凭据的位置上是期望的脱敏结果、原始输入一个字也不在其中。事件行与 evidence 写盘
+// 两处出口由 event-sink 与 evidence 各自的测试守。
 const SECRET_CASES = CASES.filter(([input, expected]) => input !== expected);
-
-function assertRedactedOutput(out: string, input: string, expected: string): void {
-  assert.ok(out.includes(expected), `应写出脱敏后的 ${JSON.stringify(expected)}，实际 ${JSON.stringify(out)}`);
-  assert.ok(!out.includes(input), `不应写出原始输入 ${JSON.stringify(input)}，实际 ${JSON.stringify(out)}`);
-}
 
 test("出口：用例表里带凭据的样本足够覆盖三条规则", () => {
   // 防止样本被筛空后出口用例全部空转
@@ -70,12 +65,14 @@ test("出口：用例表里带凭据的样本足够覆盖三条规则", () => {
 
 test("出口：run-scope 的 log() 写 stderr 前经 redactSecrets（经 interruptSnapshot 的缺省诊断出口）", async () => {
   const { interruptSnapshot } = await import("./run-scope.mjs");
-  for (const [input, expected] of SECRET_CASES) {
+  const got: string[][] = [];
+  for (const [input] of SECRET_CASES) {
     const uploader = { snapshotReport: async (_p: string) => { throw new Error(input); } };
-    const out = await captureStderr(() => interruptSnapshot(uploader, "report.html"));
-    assert.ok(out.startsWith("worker: "), `该经 log() 写出一行：${JSON.stringify(out)}`);
-    assertRedactedOutput(out, input, expected);
+    got.push([input, await captureStderr(() => interruptSnapshot(uploader, "report.html"))]);
   }
+  // 每个样本写出的标准错误恰是 log() 的一行
+  assert.deepStrictEqual(got, SECRET_CASES.map(([input, expected]) =>
+    [input, `worker: 引擎原生报告未能在中断退出前上传（不影响判定与退出；这次中断的引擎报告可能看不到）：${expected}\n`]));
 });
 
 test("出口：ArtifactUploader 的缺省 logFn 写 stderr 前经 redactSecrets", async () => {
@@ -84,10 +81,10 @@ test("出口：ArtifactUploader 的缺省 logFn 写 stderr 前经 redactSecrets"
   delete process.env.ARTIFACT_S3_BUCKET;  // 只要一个上传器实例取它的缺省 logFn；不注入落点即不上传
   try {
     const uploader = ArtifactUploader.fromEnv();
-    for (const [input, expected] of SECRET_CASES) {
-      const out = await captureStderr(() => uploader.logFn(`worker: 证据截图上传失败：${input}`));
-      assertRedactedOutput(out, input, expected);
-    }
+    const got: string[][] = [];
+    for (const [input] of SECRET_CASES) got.push([input, await captureStderr(() => uploader.logFn(`worker: 证据截图上传失败：${input}`))]);
+    // 每个样本写出的标准错误恰是一行
+    assert.deepStrictEqual(got, SECRET_CASES.map(([input, expected]) => [input, `worker: 证据截图上传失败：${expected}\n`]));
   } finally {
     if (saved !== undefined) process.env.ARTIFACT_S3_BUCKET = saved;
   }
@@ -96,32 +93,36 @@ test("出口：ArtifactUploader 的缺省 logFn 写 stderr 前经 redactSecrets"
 test("出口：loadUserSteps 的缺省 logFn 写 stderr 前经 redactSecrets（目录路径里带设备端点令牌与签名参数）", async () => {
   const { loadUserSteps } = await import("./user-steps.mjs");
   // 目录路径取用例表里设备端点样本的路径部分，末段再接一个带隧道令牌参数的样本的末段（文件系统允许 ? 与 &）
-  const [endpointSample] = SECRET_CASES.find(([i]) => i.includes("/remote-endpoint/") && i.startsWith("https://"))!;
-  const [querySample] = SECRET_CASES.find(([i]) => /^https:\/\/[^ ]*\?[^ ]*&gherkai_tunnel_token=/.test(i))!;
+  const [endpointSample, endpointRedacted] = SECRET_CASES.find(([i]) => i.includes("/remote-endpoint/") && i.startsWith("https://"))!;
+  const [querySample, queryRedacted] = SECRET_CASES.find(([i]) => /^https:\/\/[^ ]*\?[^ ]*&gherkai_tunnel_token=/.test(i))!;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-redact-steps-"));
-  const stepsDir = path.join(root, new URL(endpointSample).pathname, querySample.slice(querySample.lastIndexOf("/") + 1));
+  const lastSegment = (url: string) => url.slice(url.lastIndexOf("/") + 1);
+  const stepsDir = path.join(root, new URL(endpointSample).pathname, lastSegment(querySample));
+  // 目录路径按两个样本在用例表里的期望拼出：令牌段与令牌参数的值是 ***，临时目录本身不带凭据
+  const redactedDir = path.join(root, new URL(endpointRedacted).pathname, lastSegment(queryRedacted));
   fs.mkdirSync(stepsDir, { recursive: true });
   fs.writeFileSync(path.join(stepsDir, "a.mts"), "");
   let registered = 0;
   try {
     const out = await captureStderr(() => loadUserSteps({ stepsDir, importer: async () => { registered++; }, size: () => registered }));
-    assert.ok(out.includes("worker: "), `该写出加载行：${JSON.stringify(out)}`);
-    assertRedactedOutput(out, stepsDir, redactSecrets(stepsDir));
-    assert.ok(out.includes(`/remote-endpoint/${SECRET_MASK}`) && out.includes(`gherkai_tunnel_token=${SECRET_MASK}`), out);
+    // 标准错误恰是加载那一行
+    assert.deepStrictEqual({ redactedDir, out }, {
+      redactedDir: path.join(root, `/remote-endpoint/${SECRET_MASK}/wd/hub/session`, `x?a=1&gherkai_tunnel_token=${SECRET_MASK}&b=2`),
+      out: `worker: 已加载使用方 steps 1 个文件（${redactedDir}）\n`,
+    });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("出口：bin 的 worker fatal 行经 redactSecrets（真入口子进程，启动期失败的异常文本带凭据）", async () => {
-  // 启动期失败取 GHERKAI_STEPS_DIR 指向不存在的目录：异常文本原样带着这个值。样本按行拼接，各行互不影响脱敏结果（前提先核）。
-  const raw = SECRET_CASES.map(([i]) => i).join("\n");
-  const want = SECRET_CASES.map(([, e]) => e).join("\n");
-  assert.equal(redactSecrets(raw), want);
-  // 以 1 退出、标准输出为空，标准错误恰是 fatal 那一条：bin 把异常文字原样写出，设置值里的换行也在其中，所以它占多行、每个样本
-  // 一行；说的是脱敏之后的样本，原始输入一个字也不在其中
-  assert.deepStrictEqual(await midsceneWorkerExit([], { env: workerEnv({ GHERKAI_STEPS_DIR: raw }) }),
-    { code: 1, signal: null, stdout: "", stderr: `worker fatal: Error: GHERKAI_STEPS_DIR 不是目录：${want}\n` });
+// bin 的 fatal 行：启动期失败取 GHERKAI_STEPS_DIR 指向不存在的目录，异常文字原样带着这个值，fatal 行对整段文字脱敏。每个样本单独启动
+// 一个 worker（并行），各自的整份出口与期望相比，样本之间不互相影响脱敏结果。
+test("出口：bin 的 worker fatal 行经 redactSecrets（真入口子进程，启动期失败的异常文字带凭据，用例表里带凭据的样本逐条）", async () => {
+  const got = await Promise.all(SECRET_CASES.map(async ([input]) =>
+    [input, await midsceneWorkerExit([], { env: workerEnv({ GHERKAI_STEPS_DIR: input }) })] as const));
+  // 以 1 退出、标准输出为空，标准错误恰是 fatal 那一行，说的是脱敏之后的样本，原始输入一个字也不在其中
+  assert.deepStrictEqual(got, SECRET_CASES.map(([input, expected]) =>
+    [input, { code: 1, signal: null, stdout: "", stderr: `worker fatal: Error: GHERKAI_STEPS_DIR 不是目录：${expected}\n` }] as const));
 });
 
 test("出口：原始控件树写盘经 redactSecrets，写出的内容即脱敏结果", async () => {
@@ -140,24 +141,22 @@ test("出口：原始控件树写盘经 redactSecrets，写出的内容即脱敏
 
 test("出口：原始控件树先脱敏再按 1 MiB 截断，截断点上的凭据不留片段，多字节字符不被切断", async () => {
   const { writePageSourceFile } = await import("../device/surface.mjs");
-  const { PAGE_SOURCE_MAX_BYTES } = await import("../device/limits.mjs");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-redact-page-source-"));
   try {
     // userinfo 跨过截断点：先截断会留下没有 @ 的「https://user:supersec」，脱敏规则认不出，口令片段就进了文件
     const secret = "https://user:supersecretpassword@h.example/login";
-    const head = "<a>" + "x".repeat(PAGE_SOURCE_MAX_BYTES - 3 - 20);
+    // 截断上限是 1 MiB（1048576 个字节）：head 占去其中的 1048556 个，地址的前 20 个字符恰好落在上限之内
+    const head = "<a>" + "x".repeat(1_048_553);
     const boundary = path.join(dir, "boundary.xml");
     assert.deepEqual(writePageSourceFile(boundary, `${head}${secret}"/></a>`), { truncated: true });
-    const text = readText(boundary);
-    assert.ok(Buffer.byteLength(text) <= PAGE_SOURCE_MAX_BYTES, String(Buffer.byteLength(text)));
-    assert.ok(!text.includes("user:") && !text.includes("supersec"), text.slice(-40));
-    assert.ok(text.endsWith(redactSecrets(secret).slice(0, 20)), text.slice(-40));
+    // 写出的文件整份比对：恰是 1 MiB，末尾是脱敏之后的地址的前 20 个字符，口令与它的片段都不在其中
+    assert.strictEqual(readText(boundary), head + "https://***@h.exampl");
 
-    // 截断点落在三字节字符中间：退到字符起点，不写出半个字符（写出半个字符时 readText 的严格解码抛出）
+    // 截断点落在三字节字符中间：退到字符起点，不写出半个字符（写出半个字符时 readText 的严格解码抛出）。写出的文件整份比对：开头的
+    // <a> 加放得进 1 MiB 的整字符：<a> 之后的 1048573 个字节放得下 349524 个三字节字符，输入比它多 11 个
     const wide = path.join(dir, "wide.xml");
-    assert.deepEqual(writePageSourceFile(wide, "<a>" + "控".repeat(PAGE_SOURCE_MAX_BYTES / 3 + 10) + "</a>"), { truncated: true });
-    const size = Buffer.byteLength(readText(wide));
-    assert.ok(size <= PAGE_SOURCE_MAX_BYTES && size > PAGE_SOURCE_MAX_BYTES - 3, String(size));
+    assert.deepEqual(writePageSourceFile(wide, "<a>" + "控".repeat(349_535) + "</a>"), { truncated: true });
+    assert.strictEqual(readText(wide), "<a>" + "控".repeat(349_524));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
