@@ -1,9 +1,12 @@
 """命令行的进度与诊断输出（ADR 0047）：一个函数，供 `__main__` 与各编排模块共用；以及两个输出流遇到写不出的字符时的写法（ADR 0041
-决策三「写不出的字符」条），由命令行工具的入口进门设好一次，带 `--json` 的命令在解析完参数之后另设一次标准输出。"""
+决策三「写不出的字符」条），由命令行工具的入口进门设好一次，带 `--json` 的命令在解析完参数之后另设一次标准输出。转义的规则在
+`gherkai_runtime.unwritable`，人读输出里的表格与树在排版之前按同一条规则转义（`gherkai_runtime.textui`）。"""
 from __future__ import annotations
 
 import codecs
 import sys
+
+from gherkai_runtime.unwritable import ESCAPE_ERRORS
 
 
 def progress(*args, **kwargs) -> None:
@@ -22,30 +25,6 @@ def progress(*args, **kwargs) -> None:
     print(*args, **kwargs)
 
 
-# 写不出的字符写成 JSON 的转义：每个码点写成 `\uXXXX`，基本平面之外的写成一对代理项的转义。不用解释器自带的 backslashreplace：它把
-# U+0080 至 U+00FF 写成 `\xNN`、把基本平面之外的写成 `\UNNNNNNNN`，都不是 JSON 的转义，非 UTF-8 终端上 `--json` 的输出因此不是标准 JSON。
-# 写不出的字符在 `--json` 里只会出现在字符串里（键与取值都是），写成 `\uXXXX` 时整份文档仍是标准 JSON，读回的值与原值相同。
-_JSON_ESCAPE = "gherkai.json-escape"
-
-
-def _json_escape(error: UnicodeError) -> tuple[str, int]:
-    """编码错误的处理函数：写不出的那一段换成 `\\uXXXX` 转义，从那一段之后接着编码。只处理编码，解码错误照常抛出。"""
-    if not isinstance(error, UnicodeEncodeError):
-        raise error
-    parts = []
-    for ch in error.object[error.start:error.end]:
-        code = ord(ch)
-        if code > 0xFFFF:
-            code -= 0x10000
-            parts.append(f"\\u{0xD800 + (code >> 10):04x}\\u{0xDC00 + (code & 0x3FF):04x}")
-        else:
-            parts.append(f"\\u{code:04x}")
-    return "".join(parts), error.end
-
-
-codecs.register_error(_JSON_ESCAPE, _json_escape)
-
-
 def escape_unencodable_output() -> None:
     """标准输出与标准错误遇到当前编码写不出的字符（不成对的代理项；非 UTF-8 终端上的非 ASCII 字符）时写成转义，不以编码错误结束
     （ADR 0041 决策三「写不出的字符」条）。
@@ -60,12 +39,12 @@ def escape_unencodable_output() -> None:
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is not None:
-            reconfigure(errors=_JSON_ESCAPE)
+            reconfigure(errors=ESCAPE_ERRORS)
 
 
 def write_json_output_as_ascii_unless_utf8() -> None:
-    """带 `--json` 的命令在标准输出的编码不是 UTF-8 时，把标准输出改成只写 ASCII：非 ASCII 字符一律写成转义（`_json_escape`，基本平面
-    之外的写成一对代理项的转义），这个编码写得出的那部分同样如此（ADR 0041 决策三「写不出的字符」条）。
+    """带 `--json` 的命令在标准输出的编码不是 UTF-8 时，把标准输出改成只写 ASCII：非 ASCII 字符一律写成转义（`unwritable.ESCAPE_ERRORS`，基本
+    平面之外的写成一对代理项的转义），这个编码写得出的那部分同样如此（ADR 0041 决策三「写不出的字符」条）。
 
     依据：只转义写不出的字符时，latin-1 一类编码写得出的 `é` 按那个编码的字节写出，整份文档按 UTF-8 读不回；全是 ASCII 的文档按 UTF-8
     读与按终端的编码读是同一份标准 JSON。`--json` 里非 ASCII 字符只出现在字符串里，写成转义之后读回的值不变。输出编码本来就是 UTF-8
@@ -77,4 +56,4 @@ def write_json_output_as_ascii_unless_utf8() -> None:
     reconfigure = getattr(stream, "reconfigure", None)
     if reconfigure is None or codecs.lookup(stream.encoding).name == "utf-8":
         return
-    reconfigure(encoding="ascii", errors=_JSON_ESCAPE)
+    reconfigure(encoding="ascii", errors=ESCAPE_ERRORS)

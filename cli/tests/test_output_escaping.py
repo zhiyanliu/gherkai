@@ -4,7 +4,8 @@
 解释器、继承同一组模块搜索路径），按字节核两个输出流。worker 由打印给定输出的假 worker 子进程充当，经定位链第 1 级的显式覆写
 （`GHERKAI_WORKER_<引擎>_CMD`）指向它。子进程的输出流编码由 `PYTHONIOENCODING` 定下：设成 `utf-8` 时与 UTF-8 终端相同，不成对的
 代理项写不出；设成 `ascii` 时与非 UTF-8 终端相同，中文同样写不出；设成 `latin-1` 时与写得出一部分非 ASCII 字符（如 `é`、`·`）的
-非 UTF-8 终端相同，带 `--json` 的命令在这样的流上同样只写 ASCII。
+非 UTF-8 终端相同，带 `--json` 的命令在这样的流上同样只写 ASCII。人读的表格与树里写不出的字符在排版之前写成转义，列宽按写出来的字符算；
+latin-1 与 ASCII 写不出框线，表格与树的框线与引导线是 ASCII 字符。
 
 submit 启动的两种后台进程（`_tunnel_watch` 与 `_reconcile` 入口）同样起真实的子进程，由一段驱动按 `python -m gherkai_cli` 的方式执行
 入口，只把接触外部的几处（隧道服务、轮询云端 run、推进 run）换成替身（见 `_BACKGROUND_DRIVER`），核回报之后写进日志的字节。
@@ -20,6 +21,8 @@ import sys
 import pytest
 
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
+
+from _exits import Table, Tree, parse_output
 
 # 假 worker：argv = <模式> <引擎> <旗标>。能力自述合约定，唯一一条确定性 step 的模式用代理项区间匹配一个基本平面之外的字符（不带 u
 # 标志的 JS 正则的写法，四个代理项各不成对），描述里也有一个不成对的代理项；匹配查询对每条 step 都答命中这一条。match_not_json 模式的
@@ -88,19 +91,40 @@ def test_list_deterministic_json_writes_lone_surrogates_as_json_escapes(cli):
     assert json.loads(out.decode("utf-8")) == {"engine": "novaact", "deterministic_steps": [_listed_step()]}
 
 
-# list-deterministic 的人读输出（UTF-8 输出流上逐字如此）：列宽按写出之前的字符算，代理项写成转义之后那一格比列宽长
+# list-deterministic 的人读输出（UTF-8 输出流上逐字如此）：代理项在排版之前写成转义，列宽按转义之后的字符算，带转义的那一行与边框对齐
 _TABLE = (
     "引擎 novaact 的确定性 step（1 条；由该引擎 worker 的注册表维护）：\n"
-    "╭─────────────────┬───────┬─────────────────────────────┬────────┬──────────╮\n"
-    "│ 示例            │ 说明  │ 模式                        │ 关键字 │ 目标     │\n"
-    "├─────────────────┼───────┼─────────────────────────────┼────────┼──────────┤\n"
+    "╭─────────────────┬────────────┬─────────────────────────────────────────────────┬────────┬──────────╮\n"
+    "│ 示例            │ 说明       │ 模式                                            │ 关键字 │ 目标     │\n"
+    "├─────────────────┼────────────┼─────────────────────────────────────────────────┼────────┼──────────┤\n"
     "│ When 输入表情 x │ 说明\\udc00 │ ^输入表情 (?<e>[\\ud800-\\udbff][\\udc00-\\udfff])$ │ 任意   │ 桌面网页 │\n"
-    "╰─────────────────┴───────┴─────────────────────────────┴────────┴──────────╯\n")
+    "╰─────────────────┴────────────┴─────────────────────────────────────────────────┴────────┴──────────╯\n")
+_TABLE_HEADER = ["示例", "说明", "模式", "关键字", "目标"]
+# 同一张表在 ASCII 输出流上：非 ASCII 字符都在排版之前写成转义，框线是 ASCII 字符（上下框只在两端有「+」）
+_TABLE_IN_ASCII = (
+    "\\u5f15\\u64ce novaact \\u7684\\u786e\\u5b9a\\u6027 step\\uff081 \\u6761\\uff1b\\u7531\\u8be5\\u5f15\\u64ce worker \\u7684\\u6ce8"
+    "\\u518c\\u8868\\u7ef4\\u62a4\\uff09\\uff1a\n"
+    "+------------------------------------------------------------------------------------------------------------------------------------------------------------------------+\n"
+    "| \\u793a\\u4f8b                    | \\u8bf4\\u660e       | \\u6a21\\u5f0f                                                    | \\u5173\\u952e\\u5b57 "
+    "| \\u76ee\\u6807             |\n"
+    "|---------------------------------+--------------------+-----------------------------------------------------------------+--------------------"
+    "+--------------------------|\n"
+    "| When \\u8f93\\u5165\\u8868\\u60c5 x | \\u8bf4\\u660e\\udc00 | ^\\u8f93\\u5165\\u8868\\u60c5 (?<e>[\\ud800-\\udbff][\\udc00-\\udfff])$ "
+    "| \\u4efb\\u610f       | \\u684c\\u9762\\u7f51\\u9875 |\n"
+    "+------------------------------------------------------------------------------------------------------------------------------------------------------------------------+\n")
 # plan 的人读输出（UTF-8 输出流上逐字如此）
 _PLAN = ("plan（用例预检，未执行）  1 job(scope)  ·  1 scenario  ·  远程访问会话 0  ·  default_engine=novaact\n"
          "└── job scope='n.feature:3' (name='s') engine=novaact target=desktop/web\n"
          "    └── scenario 'n.feature:3'  (1 step)\n"
          "        └── [0] When 输入表情 x  ← 确定性: 说明\\udc00\n")
+# 同一棵树在 ASCII 输出流上：引导线是 ASCII 字符，节点里的非 ASCII 字符写成转义
+_PLAN_IN_ASCII = (
+    "plan\\uff08\\u7528\\u4f8b\\u9884\\u68c0\\uff0c\\u672a\\u6267\\u884c\\uff09  1 job(scope)  \\u00b7  1 scenario  \\u00b7  "
+    "\\u8fdc\\u7a0b\\u8bbf\\u95ee\\u4f1a\\u8bdd 0  \\u00b7  default_engine=novaact\n"
+    "`-- job scope='n.feature:3' (name='s') engine=novaact target=desktop/web\n"
+    "    `-- scenario 'n.feature:3'  (1 step)\n"
+    "        `-- [0] When \\u8f93\\u5165\\u8868\\u60c5 x  \\u2190 \\u786e\\u5b9a\\u6027: \\u8bf4\\u660e\\udc00\n")
+_PLAN_ANNOTATION_IN_ASCII = "  \\u2190 \\u786e\\u5b9a\\u6027: \\u8bf4\\u660e\\udc00"
 
 
 def _on_ascii(text: str) -> str:
@@ -110,9 +134,13 @@ def _on_ascii(text: str) -> str:
 
 
 def test_list_deterministic_table_writes_lone_surrogates_as_escapes(cli):
-    """`list-deterministic`（人读的表）：以 0 结束、标准错误为空，表里的模式与说明里不成对的代理项写成转义。"""
+    """`list-deterministic`（人读的表）：以 0 结束、标准错误为空，表里的模式与说明里不成对的代理项写成转义，带转义的那一行与边框对齐，
+    整张表解析得出。"""
     rc, out, err = cli("list-deterministic", "--engine", "novaact")
     assert (rc, out.decode("utf-8"), err) == (0, _TABLE, b"")
+    assert parse_output(out.decode("utf-8")) == [
+        "引擎 novaact 的确定性 step（1 条；由该引擎 worker 的注册表维护）：",
+        Table(_TABLE_HEADER, [["When 输入表情 x", "说明\\udc00", "^输入表情 (?<e>[\\ud800-\\udbff][\\udc00-\\udfff])$", "任意", "桌面网页"]])]
 
 
 def test_plan_writes_the_annotation_with_a_lone_surrogate_as_an_escape(cli):
@@ -133,11 +161,12 @@ def test_list_engines_json_reads_back_with_both_engines_available(cli):
 
 def test_ascii_output_writes_chinese_as_escapes_without_a_traceback(cli):
     """输出流的编码是 ASCII（非 UTF-8 终端）：中文与不成对的代理项都写成 `\\uXXXX` 转义，不以编码错误的回溯结束。人读的表与 plan 的树
-    逐字是这样写出的；`--json` 的输出全是 ASCII，交给 json.loads 读得回、值与自述里的相同。"""
+    逐字是这样写出的：框线与引导线是 ASCII 字符，表里的转义在排版之前写出、与框线对齐；`--json` 的输出全是 ASCII，交给 json.loads
+    读得回、值与自述里的相同。"""
     rc, out, err = cli("list-deterministic", "--engine", "novaact", encoding="ascii")
-    assert (rc, out.decode("ascii"), err) == (0, _on_ascii(_TABLE), b"")
+    assert (rc, out.decode("ascii"), err) == (0, _TABLE_IN_ASCII, b"")
     rc, out, err = cli("plan", "n.feature", encoding="ascii")
-    assert (rc, out.decode("ascii"), err) == (0, _on_ascii(_PLAN), b"")
+    assert (rc, out.decode("ascii"), err) == (0, _PLAN_IN_ASCII, b"")
     rc, out, err = cli("list-deterministic", "--engine", "novaact", "--json", encoding="ascii")
     assert (rc, err) == (0, b"")
     assert json.loads(out.decode("ascii")) == {"engine": "novaact", "deterministic_steps": [_listed_step()]}
@@ -165,7 +194,7 @@ def test_ascii_stderr_writes_json_escapes_for_every_character_it_cannot_write(cl
         "\\u5931\\u8d25\\uff0c\\u8be5\\u5f15\\u64ce step \\u65e0\\u6d3e\\u53d1\\u6807\\u6ce8\\uff1a\\u5f15\\u64ce novaact \\u7684"
         "\\u786e\\u5b9a\\u6027 step \\u67e5\\u8be2\\u8f93\\u51fa\\u975e JSON\\uff1a\\u300ccaf\\u00e9 \\ud83d\\ude00 "
         "\\u4e0d\\u662f JSON\\u300d\n")
-    assert out.decode("ascii") == _on_ascii(_PLAN.replace("  ← 确定性: 说明\\udc00", ""))  # 那一步没有标注
+    assert out.decode("ascii") == _PLAN_IN_ASCII.replace(_PLAN_ANNOTATION_IN_ASCII, "")  # 那一步没有标注
 
 
 def test_explain_writes_a_lone_surrogate_in_the_evidence_as_an_escape(cli, tmp_path):
@@ -213,31 +242,154 @@ def test_list_deterministic_json_is_utf8_text_on_every_output_encoding(cli, enco
 
 
 # plan 的人读输出（emoji 模式）在三种输出编码上的整份字节：人读输出沿用终端的编码，只转义写不出的字符。latin-1 写得出的 · 与 é 是
-# 那个编码的字节 0xB7 与 0xE9，中文、框线、箭头与 😀 写成转义；ASCII 上全部非 ASCII 字符写成转义
+# 那个编码的字节 0xB7 与 0xE9，中文、箭头与 😀 写成转义；ASCII 上全部非 ASCII 字符写成转义。两种编码都写不出引导线，树的引导线是 ASCII
+# 字符
 _EMOJI_PLAN_IN_UTF8 = ("plan（用例预检，未执行）  1 job(scope)  ·  1 scenario  ·  远程访问会话 0  ·  default_engine=novaact\n"
                        "└── job scope='n.feature:3' (name='s') engine=novaact target=desktop/web\n"
                        "    └── scenario 'n.feature:3'  (1 step)\n"
                        "        └── [0] When 输入表情 x  ← 确定性: 表情😀 é\n").encode("utf-8")
 _EMOJI_PLAN_IN_LATIN1 = (b"plan\\uff08\\u7528\\u4f8b\\u9884\\u68c0\\uff0c\\u672a\\u6267\\u884c\\uff09  1 job(scope)  \xb7  1 scenario  \xb7  "
                          b"\\u8fdc\\u7a0b\\u8bbf\\u95ee\\u4f1a\\u8bdd 0  \xb7  default_engine=novaact\n"
-                         b"\\u2514\\u2500\\u2500 job scope='n.feature:3' (name='s') engine=novaact target=desktop/web\n"
-                         b"    \\u2514\\u2500\\u2500 scenario 'n.feature:3'  (1 step)\n"
-                         b"        \\u2514\\u2500\\u2500 [0] When \\u8f93\\u5165\\u8868\\u60c5 x  \\u2190 \\u786e\\u5b9a\\u6027: "
+                         b"`-- job scope='n.feature:3' (name='s') engine=novaact target=desktop/web\n"
+                         b"    `-- scenario 'n.feature:3'  (1 step)\n"
+                         b"        `-- [0] When \\u8f93\\u5165\\u8868\\u60c5 x  \\u2190 \\u786e\\u5b9a\\u6027: "
                          b"\\u8868\\u60c5\\ud83d\\ude00 \xe9\n")
 _EMOJI_PLAN_IN_ASCII = (b"plan\\uff08\\u7528\\u4f8b\\u9884\\u68c0\\uff0c\\u672a\\u6267\\u884c\\uff09  1 job(scope)  \\u00b7  1 scenario  "
                         b"\\u00b7  \\u8fdc\\u7a0b\\u8bbf\\u95ee\\u4f1a\\u8bdd 0  \\u00b7  default_engine=novaact\n"
-                        b"\\u2514\\u2500\\u2500 job scope='n.feature:3' (name='s') engine=novaact target=desktop/web\n"
-                        b"    \\u2514\\u2500\\u2500 scenario 'n.feature:3'  (1 step)\n"
-                        b"        \\u2514\\u2500\\u2500 [0] When \\u8f93\\u5165\\u8868\\u60c5 x  \\u2190 \\u786e\\u5b9a\\u6027: "
+                        b"`-- job scope='n.feature:3' (name='s') engine=novaact target=desktop/web\n"
+                        b"    `-- scenario 'n.feature:3'  (1 step)\n"
+                        b"        `-- [0] When \\u8f93\\u5165\\u8868\\u60c5 x  \\u2190 \\u786e\\u5b9a\\u6027: "
                         b"\\u8868\\u60c5\\ud83d\\ude00 \\u00e9\n")
+
+
+# 写不出框线的输出流上（latin-1、ASCII），表格与树的框线与引导线是 ASCII 字符；`parse_output` 认的是 UTF-8 输出流上的那一种。两种框线的
+# 每个字符都占一格、位置相同，`_with_unicode_frames` 按位置逐个换回之后交给它解析：格里的文字不动，不在框线位置上的 ASCII 字符也不动，
+# 带转义的一格与框线对不齐时，解析照样在那一行抛出
+_ASCII_GUIDES = {"    ": "    ", "|   ": "│   ", "+-- ": "├── ", "`-- ": "└── "}
+
+
+def _ascii_border_to_unicode(line: str, columns: set[int], ascii_ends: str, ascii_mid: str, corners: str) -> str:
+    """表格的一条 ASCII 横线换成 UTF-8 输出流上的那一条：两端与竖线位置上是预期的 ASCII 字符时换成 `corners` 里的三种，横线 `-` 换成
+    `─`，别的字符原样留下。"""
+    left, mid, right = corners
+    last = len(line) - 1
+    return "".join(left if k == 0 and ch == ascii_ends else right if k == last and ch == ascii_ends
+                   else mid if k in columns and ch == ascii_mid else "─" if ch == "-" else ch for k, ch in enumerate(line))
+
+
+def _with_unicode_frames(text: str) -> str:
+    """一段人读输出里 ASCII 字符画的表格框线与树的引导线换成 UTF-8 输出流上的写法（见上）。竖线的位置取自表头下的分隔线：ASCII 框线的
+    上下框只在两端有「+」。"""
+    lines = text.split("\n")
+    in_table: set[int] = set()
+    for sep, line in enumerate(lines):
+        if not line.startswith("|-"):
+            continue
+        columns = {k for k, ch in enumerate(line) if ch in "|+"}
+        top = max(j for j in range(sep) if lines[j].startswith("+-"))
+        bottom = next(j for j in range(sep + 1, len(lines)) if lines[j].startswith("+-"))
+        lines[top] = _ascii_border_to_unicode(lines[top], columns, "+", "-", "╭┬╮")
+        lines[sep] = _ascii_border_to_unicode(line, columns, "|", "+", "├┼┤")
+        lines[bottom] = _ascii_border_to_unicode(lines[bottom], columns, "+", "-", "╰┴╯")
+        for j in [*range(top + 1, sep), *range(sep + 1, bottom)]:
+            lines[j] = "".join("│" if k in columns and ch == "|" else ch for k, ch in enumerate(lines[j]))
+        in_table.update(range(top, bottom + 1))
+    for j, line in enumerate(lines):
+        pos = 0
+        while j not in in_table and line[pos:pos + 4] in _ASCII_GUIDES:
+            line = line[:pos] + _ASCII_GUIDES[line[pos:pos + 4]] + line[pos + 4:]
+            pos += 4
+        lines[j] = line
+    return "\n".join(lines)
+
+
+def _parsed(out: bytes, encoding: str) -> list:
+    """按输出流的编码解码之后解析整份人读输出；不是 UTF-8 的先把 ASCII 框线与引导线换回（`_with_unicode_frames`）。"""
+    text = out.decode(encoding)
+    return parse_output(text if encoding == "utf-8" else _with_unicode_frames(text))
+
+
+# emoji 模式的 plan 树按各编码解码之后的节点：latin-1 写得出的 · 与 é 照原样，别的非 ASCII 字符是转义
+_EMOJI_PLAN_ROOT_ESCAPED = ("plan\\uff08\\u7528\\u4f8b\\u9884\\u68c0\\uff0c\\u672a\\u6267\\u884c\\uff09  1 job(scope)  %(dot)s  1 scenario  "
+                            "%(dot)s  \\u8fdc\\u7a0b\\u8bbf\\u95ee\\u4f1a\\u8bdd 0  %(dot)s  default_engine=novaact")
+_EMOJI_PLAN_STEP_ESCAPED = ("[0] When \\u8f93\\u5165\\u8868\\u60c5 x  \\u2190 \\u786e\\u5b9a\\u6027: "
+                            "\\u8868\\u60c5\\ud83d\\ude00 %(e)s")
+_EMOJI_PLAN_TREES = {
+    "utf-8": ("plan（用例预检，未执行）  1 job(scope)  ·  1 scenario  ·  远程访问会话 0  ·  default_engine=novaact",
+              "[0] When 输入表情 x  ← 确定性: 表情😀 é"),
+    "latin-1": (_EMOJI_PLAN_ROOT_ESCAPED % {"dot": "·"}, _EMOJI_PLAN_STEP_ESCAPED % {"e": "é"}),
+    "ascii": (_EMOJI_PLAN_ROOT_ESCAPED % {"dot": "\\u00b7"}, _EMOJI_PLAN_STEP_ESCAPED % {"e": "\\u00e9"}),
+}
 
 
 @pytest.mark.parametrize("encoding, written", [("latin-1", _EMOJI_PLAN_IN_LATIN1), ("ascii", _EMOJI_PLAN_IN_ASCII),
                                                ("utf-8", _EMOJI_PLAN_IN_UTF8)], ids=["latin-1", "ascii", "utf-8"])
 def test_human_output_keeps_the_terminal_encoding_and_escapes_only_what_it_cannot_write(cli, encoding, written):
     """不带 `--json` 的人读命令（`plan`，emoji 模式的标注带「表情😀 é」）：以 0 结束、标准错误为空，标准输出沿用终端的编码，只把这个编码
-    写不出的字符写成转义。latin-1 上 · 与 é 按 latin-1 的字节写出；只有带 `--json` 的命令在不是 UTF-8 的输出流上才只写 ASCII。"""
-    assert cli("plan", "n.feature", encoding=encoding, novaact_mode="emoji") == (0, written, b"")
+    写不出的字符写成转义。latin-1 上 · 与 é 按 latin-1 的字节写出；只有带 `--json` 的命令在不是 UTF-8 的输出流上才只写 ASCII。按那个编码
+    解码之后整棵树解析得出，各节点是写出来的文字。"""
+    got = cli("plan", "n.feature", encoding=encoding, novaact_mode="emoji")
+    assert got == (0, written, b"")
+    root, step = _EMOJI_PLAN_TREES[encoding]
+    assert _parsed(got[1], encoding) == [Tree([(0, root), (1, "job scope='n.feature:3' (name='s') engine=novaact target=desktop/web"),
+                                               (2, "scenario 'n.feature:3'  (1 step)"), (3, step)])]
+
+
+# list-deterministic 的人读表格（emoji 模式）在三种输出编码上的整份字节：说明一格是「表情😀 é」。UTF-8 上没有任何转义；latin-1 与 ASCII
+# 上框线是 ASCII 字符，格里写不出的字符在排版之前写成转义、列宽按转义之后的字符算，latin-1 写得出的 é 是那个编码的字节 0xE9
+_EMOJI_TABLE_IN_UTF8 = ("引擎 novaact 的确定性 step（1 条；由该引擎 worker 的注册表维护）：\n"
+                        "╭─────────────────┬──────────┬──────────────┬────────┬──────────╮\n"
+                        "│ 示例            │ 说明     │ 模式         │ 关键字 │ 目标     │\n"
+                        "├─────────────────┼──────────┼──────────────┼────────┼──────────┤\n"
+                        "│ When 输入表情 x │ 表情😀 é │ ^输入表情 x$ │ 任意   │ 桌面网页 │\n"
+                        "╰─────────────────┴──────────┴──────────────┴────────┴──────────╯\n").encode("utf-8")
+_EMOJI_TABLE_TITLE_ESCAPED = (b"\\u5f15\\u64ce novaact \\u7684\\u786e\\u5b9a\\u6027 step\\uff081 \\u6761\\uff1b\\u7531\\u8be5\\u5f15\\u64ce "
+                              b"worker \\u7684\\u6ce8\\u518c\\u8868\\u7ef4\\u62a4\\uff09\\uff1a\n")
+_EMOJI_TABLE_IN_LATIN1 = (
+    _EMOJI_TABLE_TITLE_ESCAPED
+    + b"+---------------------------------------------------------------------------------------------------------------------------------------------+\n"
+    b"| \\u793a\\u4f8b                    | \\u8bf4\\u660e               | \\u6a21\\u5f0f                 | \\u5173\\u952e\\u5b57 | \\u76ee\\u6807             |\n"
+    b"|---------------------------------+----------------------------+------------------------------+--------------------+--------------------------|\n"
+    b"| When \\u8f93\\u5165\\u8868\\u60c5 x | \\u8868\\u60c5\\ud83d\\ude00 \xe9 | ^\\u8f93\\u5165\\u8868\\u60c5 x$ | \\u4efb\\u610f       "
+    b"| \\u684c\\u9762\\u7f51\\u9875 |\n"
+    b"+---------------------------------------------------------------------------------------------------------------------------------------------+\n")
+_EMOJI_TABLE_IN_ASCII = (
+    _EMOJI_TABLE_TITLE_ESCAPED
+    + b"+--------------------------------------------------------------------------------------------------------------------------------------------------+\n"
+    b"| \\u793a\\u4f8b                    | \\u8bf4\\u660e                    | \\u6a21\\u5f0f                 | \\u5173\\u952e\\u5b57 "
+    b"| \\u76ee\\u6807             |\n"
+    b"|---------------------------------+---------------------------------+------------------------------+--------------------"
+    b"+--------------------------|\n"
+    b"| When \\u8f93\\u5165\\u8868\\u60c5 x | \\u8868\\u60c5\\ud83d\\ude00 \\u00e9 | ^\\u8f93\\u5165\\u8868\\u60c5 x$ | \\u4efb\\u610f       "
+    b"| \\u684c\\u9762\\u7f51\\u9875 |\n"
+    b"+--------------------------------------------------------------------------------------------------------------------------------------------------+\n")
+
+
+# 同一张表按各编码解码之后的说明行与各格：latin-1 与 ASCII 只差 é 的写法
+def _escaped_emoji_table(e: str) -> list:
+    return [_EMOJI_TABLE_TITLE_ESCAPED.decode("ascii").rstrip("\n"),
+            Table(["\\u793a\\u4f8b", "\\u8bf4\\u660e", "\\u6a21\\u5f0f", "\\u5173\\u952e\\u5b57", "\\u76ee\\u6807"],
+                  [["When \\u8f93\\u5165\\u8868\\u60c5 x", "\\u8868\\u60c5\\ud83d\\ude00 " + e, "^\\u8f93\\u5165\\u8868\\u60c5 x$",
+                    "\\u4efb\\u610f", "\\u684c\\u9762\\u7f51\\u9875"]])]
+
+
+_EMOJI_TABLES = {
+    "utf-8": ["引擎 novaact 的确定性 step（1 条；由该引擎 worker 的注册表维护）：",
+              Table(_TABLE_HEADER, [["When 输入表情 x", "表情😀 é", "^输入表情 x$", "任意", "桌面网页"]])],
+    "latin-1": _escaped_emoji_table("é"),
+    "ascii": _escaped_emoji_table("\\u00e9"),
+}
+
+
+@pytest.mark.parametrize("encoding, written", [("latin-1", _EMOJI_TABLE_IN_LATIN1), ("ascii", _EMOJI_TABLE_IN_ASCII),
+                                               ("utf-8", _EMOJI_TABLE_IN_UTF8)], ids=["latin-1", "ascii", "utf-8"])
+def test_human_table_escapes_what_the_terminal_cannot_write_before_the_layout(cli, encoding, written):
+    """`list-deterministic --engine novaact` 的人读表格，说明一格是「表情😀 é」：以 0 结束、标准错误为空，整份字节与字面量相等。表格沿用
+    终端的编码、只转义写不出的字符，转义在排版之前写出，列宽按写出来的字符算：按那个编码解码之后整张表解析得出（框线对齐），各格是
+    写出来的文字。UTF-8 上没有任何转义。"""
+    got = cli("list-deterministic", "--engine", "novaact", encoding=encoding, novaact_mode="emoji")
+    assert got == (0, written, b"")
+    assert _parsed(got[1], encoding) == _EMOJI_TABLES[encoding]
 
 
 # plan --json 的整份文档（场景名是 latin-1 写得出的「café」）：name 与 text 两处按输出编码换写法

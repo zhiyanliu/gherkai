@@ -1,5 +1,8 @@
-"""人读呈现件（ADR 0047）的单测：对齐、不折断标识、无 ANSI、颜色开关、标记不解析。排版细节只在这里锁，其它测试只断言内容。"""
+"""人读呈现件（ADR 0047）的单测：对齐、不折断标识、无 ANSI、颜色开关、标记不解析、写不出的字符在排版之前转义。排版细节只在这里锁，
+其它测试只断言内容。"""
+import io
 import re
+import sys
 import unicodedata
 from datetime import datetime, timedelta, timezone
 
@@ -222,3 +225,232 @@ def test_local_time_text_is_the_instant_in_the_local_zone_to_the_second(local_zo
     """人读输出里的时刻（ADR 0047「渲染面单点」条）：按那个时刻在本机时区里的偏移换算、写成 `YYYY-MM-DD HH:MM:SS`；不带时区或换算
     之后越出可表示的范围为 None。"""
     assert textui.local_time_text(instant) == shown
+
+
+# ── 标准输出写不出的字符在排版之前写成转义（ADR 0041 决策三「写不出的字符」条）──────────────────────────────────
+
+def _stdout_encoded_as(monkeypatch, encoding: str) -> None:
+    """标准输出换成按 `encoding` 编码的文本流：textui 按它判断哪些字符写不出。"""
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(io.BytesIO(), encoding=encoding))
+
+
+@pytest.mark.parametrize("encoding, text, table", [
+    ("utf-8", "a\udc80", ("╭─────────╮\n"
+                          "│ x       │\n"
+                          "├─────────┤\n"
+                          "│ a\\udc80 │\n"
+                          "╰─────────╯")),
+    # 两个码点的代理项：UTF-8 同样写不出，各写成一个转义
+    ("utf-8", "\ud83d\ude00", ("╭──────────────╮\n"
+                               "│ x            │\n"
+                               "├──────────────┤\n"
+                               "│ \\ud83d\\ude00 │\n"
+                               "╰──────────────╯")),
+    # latin-1 写得出 é，照原样
+    ("latin-1", "é中", ("+---------+\n"
+                        "| x       |\n"
+                        "|---------|\n"
+                        "| é\\u4e2d |\n"
+                        "+---------+")),
+    # 基本平面之外的字符写成一对代理项的转义
+    ("latin-1", "😀", ("+--------------+\n"
+                       "| x            |\n"
+                       "|--------------|\n"
+                       "| \\ud83d\\ude00 |\n"
+                       "+--------------+")),
+    ("ascii", "é", ("+--------+\n"
+                    "| x      |\n"
+                    "|--------|\n"
+                    "| \\u00e9 |\n"
+                    "+--------+")),
+    ("ascii", "abc", ("+-----+\n"
+                      "| x   |\n"
+                      "|-----|\n"
+                      "| abc |\n"
+                      "+-----+")),
+], ids=["utf8_lone", "utf8_two_code_points", "latin1_cjk", "latin1_astral", "ascii_latin", "ascii_plain"])
+def test_the_column_is_as_wide_as_the_written_characters(monkeypatch, encoding, text, table):
+    """一格里有标准输出写不出的字符：整张表逐字如此，格里是写出来的样子，列宽等于写出来的字符数（这些字符都占一格），每行一样宽、
+    竖线对齐。UTF-8 上框线是圆角框线，latin-1 与 ASCII 写不出框线，用 ASCII 字符。"""
+    _stdout_encoded_as(monkeypatch, encoding)
+    assert render_table(["x"], [[text]]) == table
+
+
+_TABLE_ROWS = [["a\udc80b", "é😀"], ["c", None]]
+_TABLES = {
+    "utf-8": ("╭──────────┬─────╮\n"
+              "│ 名       │ x   │\n"
+              "├──────────┼─────┤\n"
+              "│ a\\udc80b │ é😀 │\n"
+              "│ c        │ -   │\n"
+              "╰──────────┴─────╯"),
+    "latin-1": ("+--------------------------+\n"
+                "| \\u540d   | x             |\n"
+                "|----------+---------------|\n"
+                "| a\\udc80b | é\\ud83d\\ude00 |\n"
+                "| c        | -             |\n"
+                "+--------------------------+"),
+    "ascii": ("+-------------------------------+\n"
+              "| \\u540d   | x                  |\n"
+              "|----------+--------------------|\n"
+              "| a\\udc80b | \\u00e9\\ud83d\\ude00 |\n"
+              "| c        | -                  |\n"
+              "+-------------------------------+"),
+    # 写得出全部框线的非 UTF 编码：GB18030 写得出代理项之外的全部字符，与 UTF-8 逐字相同；GBK 写不出 😀
+    "gb18030": ("╭──────────┬─────╮\n"
+                "│ 名       │ x   │\n"
+                "├──────────┼─────┤\n"
+                "│ a\\udc80b │ é😀 │\n"
+                "│ c        │ -   │\n"
+                "╰──────────┴─────╯"),
+    "gbk": ("╭──────────┬───────────────╮\n"
+            "│ 名       │ x             │\n"
+            "├──────────┼───────────────┤\n"
+            "│ a\\udc80b │ é\\ud83d\\ude00 │\n"
+            "│ c        │ -             │\n"
+            "╰──────────┴───────────────╯"),
+    # Shift_JIS 写不出圆角（写得出别的线条字符），框线是 ASCII 字符；写得出「名」，写不出 é
+    "shift_jis": ("+-------------------------------+\n"
+                  "| 名       | x                  |\n"
+                  "|----------+--------------------|\n"
+                  "| a\\udc80b | \\u00e9\\ud83d\\ude00 |\n"
+                  "| c        | -                  |\n"
+                  "+-------------------------------+"),
+}
+
+
+@pytest.mark.parametrize("encoding", list(_TABLES))
+def test_a_table_escapes_what_stdout_cannot_write_before_the_layout(monkeypatch, encoding):
+    """表头与各格里标准输出写不出的字符在排版之前写成转义：整张表逐字如此，带转义的格与框线对齐。UTF-8 上写得出的中文、é 与 😀 照原样；
+    latin-1 上 é 照原样，框线是 ASCII 字符（上下框只在两端有「+」）；ASCII 上非 ASCII 字符都是转义。框线按标准输出写不写得出它判断，
+    不按编码是不是 UTF 系：写得出圆角框线的 GB18030 与 GBK 照原样用圆角框线，写不出圆角的 Shift_JIS 用 ASCII 字符。"""
+    _stdout_encoded_as(monkeypatch, encoding)
+    assert render_table(["名", "x"], _TABLE_ROWS) == _TABLES[encoding]
+
+
+_TREES = {
+    "utf-8": ("根\\udc80\n"
+              "├── 子 é\n"
+              "│   └── 孙 😀\n"
+              "│       续行\\ud800\n"
+              "└── 末"),
+    "latin-1": ("\\u6839\\udc80\n"
+                "+-- \\u5b50 é\n"
+                "|   `-- \\u5b59 \\ud83d\\ude00\n"
+                "|       \\u7eed\\u884c\\ud800\n"
+                "`-- \\u672b"),
+    "ascii": ("\\u6839\\udc80\n"
+              "+-- \\u5b50 \\u00e9\n"
+              "|   `-- \\u5b59 \\ud83d\\ude00\n"
+              "|       \\u7eed\\u884c\\ud800\n"
+              "`-- \\u672b"),
+    "gb18030": ("根\\udc80\n"
+                "├── 子 é\n"
+                "│   └── 孙 😀\n"
+                "│       续行\\ud800\n"
+                "└── 末"),
+    "gbk": ("根\\udc80\n"
+            "├── 子 é\n"
+            "│   └── 孙 \\ud83d\\ude00\n"
+            "│       续行\\ud800\n"
+            "└── 末"),
+    # Shift_JIS 写得出引导线（表格在这个编码上用 ASCII 框线，见上）；写不出 é 与「孙」「续」
+    "shift_jis": ("根\\udc80\n"
+                  "├── 子 \\u00e9\n"
+                  "│   └── \\u5b59 \\ud83d\\ude00\n"
+                  "│       \\u7eed行\\ud800\n"
+                  "└── 末"),
+}
+
+
+@pytest.mark.parametrize("encoding", list(_TREES))
+def test_a_tree_escapes_what_stdout_cannot_write_before_the_layout(monkeypatch, encoding):
+    """树的各节点里标准输出写不出的字符在排版之前写成转义：整棵树逐字如此，多行节点的续行仍对齐到节点文字的起点。latin-1 与 ASCII 写不出
+    引导线，用 ASCII 字符；GB18030、GBK 与 Shift_JIS 写得出引导线，照原样用线条字符（树只看自己用到的引导线，不看表格的圆角）。"""
+    _stdout_encoded_as(monkeypatch, encoding)
+    root = TreeNode("根\udc80")
+    root.add("子 é").add("孙 😀\n续行\ud800")
+    root.add("末")
+    assert render_tree(root) == _TREES[encoding]
+
+
+def test_an_escape_keeps_the_style_of_the_character_it_stands_for(monkeypatch):
+    """上色的一格里有写不出的字符：转义带着那个字符的颜色，前后的字符各带各的，一格仍与框线对齐。"""
+    _stdout_encoded_as(monkeypatch, "utf-8")
+    monkeypatch.setattr(textui, "use_color", lambda: True)
+    cell = textui.Text.assemble(("a", "red"), ("\udc80", "green"), ("b", "blue"))
+    assert render_table(["x"], [[cell]]) == ("╭──────────╮\n"
+                                             "│ x        │\n"
+                                             "├──────────┤\n"
+                                             "│ \x1b[31ma\x1b[0m\x1b[32m\\udc80\x1b[0m\x1b[34mb\x1b[0m │\n"
+                                             "╰──────────╯")
+
+
+
+@pytest.mark.parametrize("encoding, cell, table, tree", [
+    # ASCII 写不出 ✓
+    ("ascii", ("✓", "green"),
+     ("+--------+\n"
+      "| x      |\n"
+      "|--------|\n"
+      "| \x1b[32m\\u2713\x1b[0m |\n"
+      "+--------+"),
+     ("\x1b[32m\\u2713\x1b[0m\n"
+      "\x1b[2m`-- \x1b[0m\x1b[31mb\\udc81\x1b[0m")),
+    ("utf-8", ("a\udc80", "dim"),
+     ("╭─────────╮\n"
+      "│ x       │\n"
+      "├─────────┤\n"
+      "│ \x1b[2ma\\udc80\x1b[0m │\n"
+      "╰─────────╯"),
+     ("\x1b[2ma\\udc80\x1b[0m\n"
+      "\x1b[2m└── \x1b[0m\x1b[31mb\\udc81\x1b[0m")),
+], ids=["ascii_mark", "utf8_lone"])
+def test_an_escape_keeps_the_style_of_the_whole_cell(monkeypatch, encoding, cell, table, tree):
+    """整格上色的一格与整个节点上色的树里有写不出的字符（doctor 结果列的标记、explain 树里淡显的节点）：转义之后整格、整个节点仍带
+    那个颜色，表格与树都逐字如此。"""
+    _stdout_encoded_as(monkeypatch, encoding)
+    monkeypatch.setattr(textui, "use_color", lambda: True)
+    root = TreeNode(textui.styled(*cell))
+    root.add(textui.styled("b\udc81", "red"))
+    assert (render_table(["x"], [[textui.styled(*cell)]]), render_tree(root)) == (table, tree)
+
+
+# 折行列里只有 ASCII 词：在空格处折行，不经转义
+_FOLDED_NOTE = "fold this description into several lines"
+
+
+@pytest.mark.parametrize("encoding, identifier, table", [
+    # 标识与表头里的汉字在 latin-1 上写成转义：转义之后标识有 36 个字符，按原文只占 12 格
+    ("latin-1", "中文标识符号",
+     ("+---------------------------------------------------------+\n"
+      "| \\u6807\\u8bc6                         | \\u8bf4\\u660e     |\n"
+      "|--------------------------------------+------------------|\n"
+      "| \\u4e2d\\u6587\\u6807\\u8bc6\\u7b26\\u53f7 | fold this        |\n"
+      "|                                      | description into |\n"
+      "|                                      | several lines    |\n"
+      "+---------------------------------------------------------+")),
+    # 标识里三个不成对的代理项在 UTF-8 上写成转义：转义之后标识有 19 个字符
+    ("utf-8", "s\udc80\udc81\udc82",
+     ("╭─────────────────────┬──────────────────╮\n"
+      "│ 标识                │ 说明             │\n"
+      "├─────────────────────┼──────────────────┤\n"
+      "│ s\\udc80\\udc81\\udc82 │ fold this        │\n"
+      "│                     │ description into │\n"
+      "│                     │ several lines    │\n"
+      "╰─────────────────────┴──────────────────╯")),
+], ids=["latin1_cjk", "utf8_lone"])
+def test_an_identifier_with_escapes_stays_whole_in_a_table_narrower_than_it(monkeypatch, encoding, identifier, table):
+    """标识列里有写不出的字符、给的宽度（30）比转义之后的标识窄：表按放得下转义之后的标识的宽度输出，标识整条不裁短，折行列取下限
+    16 格、在格内折行（ADR 0047「表格里的标识列不折断、也不截断」）。整张表逐字如此。"""
+    _stdout_encoded_as(monkeypatch, encoding)
+    assert render_table(["标识", "说明"], [[identifier, _FOLDED_NOTE]], wrap=[1], width=30) == table
+
+def test_a_stdout_without_an_encoding_gets_the_text_as_given(monkeypatch):
+    """标准输出被换成没有声明编码的对象：不知道它写不写得出，文字照原样排版，框线是圆角框线。"""
+    monkeypatch.setattr(sys, "stdout", type("S", (), {"isatty": lambda self: False})())
+    assert render_table(["x"], [["a\udc80"]]) == ("╭────╮\n"
+                                                  "│ x  │\n"
+                                                  "├────┤\n"
+                                                  "│ a\udc80 │\n"
+                                                  "╰────╯")

@@ -10,7 +10,7 @@
 
 ## 模块
 
-包内十一个模块（`__init__.py` 只有包说明、无逻辑）：
+包内十三个模块（`__init__.py` 只有包说明、无逻辑）：
 
 - `compose.py` —— 组合根/引擎注册表，按职责分四组：
   - **worker 拉起**：`resolve_worker_cmd`（四级 worker 定位链，ADR 0037 决策 3——env 覆写 `GHERKAI_WORKER_<ENGINE>_CMD`（+ 可选
@@ -141,7 +141,9 @@
 - `textui.py` —— 人读输出的呈现件（ADR 0047）：`render_table` / `render_tree` / `TreeNode` / `status_text` / `styled` / `plain`
   与 re-export 的 `Text`；框线、宽度（终端宽度或不折行的名义宽度）、哪些列可折行、颜色开关（`use_color`：环境变量 `NO_COLOR` /
   `FORCE_COLOR` / `TERM=dumb` 的判定取自 `gherkai_core.termcolor`、与 worker 日志前缀共用一份，本模块再看标准输出是否为终端）与状态色映射 `STATUS_STYLE` 都由本模块提供；cli 与部署 provider 只经本模块使用 rich。
+  表格的格与树的节点里有标准输出写不出的字符时，排版之前先经 `unwritable.as_written` 写成与流上相同的转义（样式随字符移到转义之后的位置），列宽按写出来的字符算（ADR 0041 决策三「写不出的字符」条）；先用圆角框线与线条字符的引导线排，标准输出写不出排出来的结果时（这时写不出的只有框线或引导线）那张表或那棵树改用 ASCII 字符的框线与引导线重排（rich 按排版落点报的编码替换），所以表格与树各按自己用到的字符判断：Shift_JIS 一类写不出圆角的编码上表格用 ASCII 框线、树照旧用线条字符，GBK 一类写得出全部框线的非 UTF 编码照原样；写得出的内容照原样排版、字节不变。编码在排版的那一刻取自标准输出，写在标准错误上的 deploy 数据版本表同样按它
   人读输出（表格的格、说明的句子）里的时刻都经 `local_time_text` 按那个时刻在本机时区里的偏移换算、写成 `YYYY-MM-DD HH:MM:SS`；记录里的值怎样读成带时区的时刻由调用方定（`list-runs` 把运行态里不带时区的时刻按 UTC 读，别处不带时区的不换算），读不成时原样给出。照记录回显的键值行（`status` 文本形态的 `ended_at=`）与 `--json` 的时刻字段保留原值、不经它；`--json` 里的说明（如 `doctor` 各项的 `detail`）与文本形态是同一句，其中的时刻经它、随本机时区而不同
+- `unwritable.py` —— 输出流写不出的字符怎样写（ADR 0041 决策三「写不出的字符」条）：编码错误处理函数的登记名 `ESCAPE_ERRORS`（每个码点写成 `\uXXXX`，基本平面之外的写成一对代理项的转义，不用解释器自带的 backslashreplace；导入本模块即登记）与 `as_written`（一段文字在给定编码的输出流上写出来的样子）。规则只在这里：命令行工具的两个输出流按它写（`gherkai_cli.console`），`textui` 在排版之前按它转义。只依赖标准库
 
 ## 从 checkout 运行 / 测试
 

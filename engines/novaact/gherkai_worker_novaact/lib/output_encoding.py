@@ -12,10 +12,11 @@
 写法。事件行里的字符串带代理项时，core 按协议拒收这一条（ADR 0024「事件的读法」条第 13 项）：这里的转义让 worker 写得出它、不以编码错误
 结束，不改变它不合协议这一点。
 
-命令行工具一侧的同一种做法是 `cli/gherkai_cli/console.py` 的 `escape_unencodable_output`（worker 包不依赖命令行工具与 core，各写一份）。
+命令行工具一侧的同一种做法：写法的规则在 `runtime/gherkai_runtime/unwritable.py`（编码错误处理函数的登记名 `ESCAPE_ERRORS`），由
+`cli/gherkai_cli/console.py` 的 `escape_unencodable_output` 设到两个输出流上（worker 包不依赖命令行工具、runtime 与 core，各写一份）。
 两处的差别：命令行工具的人读输出与标准错误给终端读，沿用终端的编码、只换写不出时的写法，终端的编码不是 UTF-8 时写不出的不只代理项，所以
-它另有自己的处理函数；带 `--json` 的命令在不是 UTF-8 的终端上，标准输出只写 ASCII（`write_json_output_as_ascii_unless_utf8`，同一个
-文件）。worker 的输出给命令行工具与后端读，编码一并定成 UTF-8，解释器自带的处理办法就够。
+它另有自己的处理函数；带 `--json` 的命令在不是 UTF-8 的终端上，标准输出只写 ASCII（`console.py` 的
+`write_json_output_as_ascii_unless_utf8`）。worker 的输出给命令行工具与后端读，编码一并定成 UTF-8，解释器自带的处理办法就够。
 """
 from __future__ import annotations
 

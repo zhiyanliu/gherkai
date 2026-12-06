@@ -8,15 +8,21 @@
   ANSI 序列；`FORCE_COLOR` 为非空值时反之。机读形态（`--json`）不经过这里的表格、树与颜色。
 - 表格与说明里的时刻一律换算到本机时区、同一种写法（`local_time_text`）；`--json` 里的说明（如 doctor 各项的 `detail`）与文本
   形态是同一句，其中的时刻同样经它，`--json` 的时刻字段保留原值。
+- 表格的格与树的节点里有标准输出写不出的字符时（不成对的代理项；非 UTF-8 终端上的非 ASCII 字符），排版之前先写成与流上相同的转义
+  （`gherkai_runtime.unwritable`），列宽按写出来的字符算，带转义的那一行与边框对得齐（ADR 0041 决策三「写不出的字符」条）。标准输出写
+  不出一张表的框线或一棵树的引导线时，那张表或那棵树改用 ASCII 字符的框线与引导线，表格与树各按自己用到的字符判断（`_laid_out`）。标准
+  输出写得出的内容照原样排版。
 - 已知限制：框线与引导线是东亚宽度歧义字符，把歧义字符设为双宽的终端会错位；老式 Windows 控制台未开 VT 时会显示原始转义码。
 """
 from __future__ import annotations
 
+import codecs
 import io
 import os
 import shutil
 import sys
 from datetime import datetime
+from itertools import accumulate
 
 from gherkai_core.termcolor import color_env_override
 from typing import Iterable, Sequence
@@ -25,8 +31,10 @@ from rich import box
 from rich.cells import cell_len
 from rich.console import Console
 from rich.table import Table
-from rich.text import Text
+from rich.text import Span, Text
 from rich.tree import Tree
+
+from gherkai_runtime.unwritable import as_written
 
 __all__ = ["Text", "TreeNode", "render_table", "render_tree", "status_text", "styled", "plain", "use_color", "output_width",
            "local_time_text"]
@@ -99,10 +107,68 @@ def _as_text(label: object) -> Text:
     return label if isinstance(label, Text) else plain(label)
 
 
+def _output_encoding() -> str | None:
+    """标准输出的编码（规范名），排版的文字按它转义；标准输出没有声明编码（被换成了别的对象）时为 None，不转义。与 `use_color`、
+    `output_width` 一样在排版的那一刻看标准输出，写在标准错误上的那一张（deploy 的数据版本表）同样按标准输出的编码排版。POSIX 上两条
+    流的编码取自同一个区域设置或 `PYTHONIOENCODING`，只有带 `--json` 的命令另改标准输出的编码（`gherkai_cli.console`），deploy 不带
+    `--json`，所以那一张表按的编码与它写进的流相同。"""
+    encoding = getattr(sys.stdout, "encoding", None)
+    if not isinstance(encoding, str):
+        return None
+    try:
+        return codecs.lookup(encoding).name
+    except LookupError:
+        return None
+
+
+def _written(label: object, encoding: str | None) -> Text:
+    """一格或一个节点的文字照它在标准输出上写出来的样子：写不出的字符换成转义（`unwritable.as_written`，与流上同一条规则），样式随
+    字符移到转义之后的位置。全部写得出时原样返回。"""
+    text = _as_text(label)
+    if encoding is None or as_written(text.plain, encoding) == text.plain:
+        return text
+    pieces = [as_written(ch, encoding) for ch in text.plain]
+    starts = list(accumulate((len(p) for p in pieces), initial=0))
+    end = len(pieces)
+    spans = [Span(starts[min(s.start, end)], starts[min(s.end, end)], s.style) for s in text.spans]
+    return Text("".join(pieces), style=text.style, justify=text.justify, overflow=text.overflow, no_wrap=text.no_wrap,
+                end=text.end, tab_size=text.tab_size, spans=spans)
+
+
+class _Canvas(io.StringIO):
+    """排版的落点。rich 按落点的 `encoding` 选框线与引导线：报 UTF-8 时是圆角框线与线条字符的引导线，报 ASCII 时是 ASCII 字符的框线
+    与引导线。"""
+
+    def __init__(self, frames: str) -> None:
+        super().__init__()
+        self._frames = frames
+
+    @property
+    def encoding(self) -> str:
+        return self._frames
+
+
 def _console(buf: io.StringIO, width: int) -> Console:
     color = use_color()
     return Console(file=buf, width=width, force_terminal=color, color_system="standard" if color else None,
                    no_color=not color, highlight=False, markup=False, emoji=False)
+
+
+def _printed(renderable: Table | Tree, width: int, frames: str) -> str:
+    buf = _Canvas(frames)
+    _console(buf, width).print(renderable)
+    return buf.getvalue().rstrip("\n")
+
+
+def _laid_out(renderable: Table | Tree, width: int, encoding: str | None) -> str:
+    """排好的一张表或一棵树（末尾不带换行）。先用圆角框线与线条字符的引导线排；标准输出写不出排出来的结果时，改用 ASCII 字符的框线与
+    引导线重排。格与节点里写不出的字符在排版之前已经转义（`_written`），这时写不出的只有框线或引导线，所以表格与树各按自己用到的字符
+    判断：写不出圆角、写得出线条字符的编码（如 Shift_JIS）上，表格用 ASCII 框线，树照旧用线条字符；写得出全部框线的非 UTF 编码（如
+    GBK）照原样。标准输出没有声明编码时不判断，照原样。"""
+    laid = _printed(renderable, width, "utf-8")
+    if encoding is None or as_written(laid, encoding) == laid:
+        return laid
+    return _printed(renderable, width, "ascii")
 
 
 def render_table(headers: Sequence[object], rows: Iterable[Sequence[object]], *,
@@ -110,13 +176,15 @@ def render_table(headers: Sequence[object], rows: Iterable[Sequence[object]], *,
     """表头与各行 → 一段多行文本（末尾不带换行）。
 
     `wrap` 列出允许在格内折行的列下标（说明类长文本）；其余列是标识列，永不折断、也不截断。单元格可给字符串或已上色的
-    Text；None 显示为 `-`。`width` 不给时按 `output_width()`（终端取列数，非终端不折行）。
+    Text；None 显示为 `-`。`width` 不给时按 `output_width()`（终端取列数，非终端不折行）。表头与各格里标准输出写不出的字符先写成
+    转义再排版（`_written`）。
 
     标识列连同折行列的最小宽度在 `width` 里放不下时，表按放得下的宽度输出，超出终端的部分由终端折到下一行：标识（revision、digest、
     scope 标识）要整条可读、可复制，按终端宽度硬收窄会把它们裁短成别的值（ADR 0047「表格」一条）。
     """
-    head = [_as_text(h) for h in headers]
-    body = [[_as_text(cell) for cell in row] for row in rows]
+    encoding = _output_encoding()
+    head = [_written(h, encoding) for h in headers]
+    body = [[_written(cell, encoding) for cell in row] for row in rows]
     table = Table(box=box.ROUNDED, show_header=True, header_style="", pad_edge=True)
     for i, h in enumerate(head):
         if i in wrap:
@@ -125,9 +193,7 @@ def render_table(headers: Sequence[object], rows: Iterable[Sequence[object]], *,
             table.add_column(h, no_wrap=True, overflow="ignore")
     for row in body:
         table.add_row(*row)
-    buf = io.StringIO()
-    _console(buf, max(width or output_width(), _width_keeping_identifiers(head, body, wrap))).print(table)
-    return buf.getvalue().rstrip("\n")
+    return _laid_out(table, max(width or output_width(), _width_keeping_identifiers(head, body, wrap)), encoding)
 
 
 # 折行列至少留这么多格（一格是一个半角字符的宽度）：再窄每行只剩两三个汉字，读不成句
@@ -175,14 +241,13 @@ class TreeNode:
 def render_tree(root: TreeNode) -> str:
     """层级结构 → 带引导线的多行文本（末尾不带换行）。不折行：长的地址、原因、推理文本保持一行、由终端自行软换行，
     与此前纯文本一致，产物地址复制不会被截断（Tree 的 label 按控制台宽度硬折，故给一个远超任何终端的名义宽度）。
-    多行 label 的续行对齐到 label 起点、带引导线。"""
-    tree = Tree(_as_text(root.label), guide_style=DIM)
+    多行 label 的续行对齐到 label 起点、带引导线。各节点里标准输出写不出的字符先写成转义再排版（`_written`）。"""
+    encoding = _output_encoding()
+    tree = Tree(_written(root.label, encoding), guide_style=DIM)
 
     def walk(node: TreeNode, branch: Tree) -> None:
         for child in node.children:
-            walk(child, branch.add(_as_text(child.label)))
+            walk(child, branch.add(_written(child.label, encoding)))
 
     walk(root, tree)
-    buf = io.StringIO()
-    _console(buf, NO_WRAP_WIDTH).print(tree)
-    return buf.getvalue().rstrip("\n")
+    return _laid_out(tree, NO_WRAP_WIDTH, encoding)

@@ -9,8 +9,9 @@
   description 与 example 是普通的中文；
 - both：latin1 与 surrogate_step 同时。
 出口是 `list-engines --json`、`list-deterministic --engine novaact --json` 与它的人读表格，各比对退出码、整份文档或整份输出与整个标准错误。
-`--json` 里读回的模式与 step 文件里注册的相同（不成对的代理项读回的仍是那几个代理项）。人读表格只有 latin1 与 c_locale 两格：模式带代理项时，
-表格按一格排下代理项、标准输出把它写成六个字符的转义，那一行比边框宽，对不齐。
+`--json` 里读回的模式与 step 文件里注册的相同（不成对的代理项读回的仍是那几个代理项）。人读表格里模式带代理项时（surrogate_step 与 both），
+代理项在排版之前写成六个字符的转义，列宽按转义之后的字符算，那一行与边框对齐；说明长到要在格内折行、其中带代理项时，折出的各行同样与边框
+对齐（`--steps-dir` 指向另一个目录，那条 step 的说明里有两个不成对的代理项，终端宽度定为 80 列）。
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ import pytest
 from gherkai_cli import __main__ as m
 from gherkai_runtime import compose
 
-from _exits import Table, cli_exit, parse_output
+from _exits import Table, cli_exit, parse_output, parse_table
 
 # 收集期取到的真实现：conftest 的 autouse 替身在用例运行时才装上
 _REAL_QUERY_CAPABILITIES = compose.query_capabilities
@@ -117,3 +118,47 @@ def test_list_deterministic_table_lists_the_builtin_step_of_novaact(name, capsys
         "引擎 novaact 的确定性 step（1 条；由该引擎 worker 的注册表维护）：",
         Table(["示例", "说明", "模式", "关键字", "目标"], [[_BUILTIN_EXAMPLE, _BUILTIN_DESCRIPTION, _BUILTIN_PATTERN, "Given / When", "桌面网页"]]),
     ], "")
+
+
+# 人读表格里那条带代理项的 step 一行：模式里的三个代理项写成转义（转义里的反斜杠是格里的字符）
+_SURROGATE_ROW = ["Given 打开首页", "打开首页", "^打开\\ud800首页\\udc80\\udc81$", "任意", "桌面网页"]
+
+
+@pytest.mark.parametrize("name", ["surrogate_step", "both"])
+def test_list_deterministic_table_writes_the_surrogates_of_a_pattern_as_escapes_in_line_with_the_frame(name, capsys, real_novaact):
+    """list-deterministic --engine novaact --steps-dir <目录> 的人读形态，那条 step 的模式带不成对的代理项：以 0 退出、标准错误为空，说明行
+    接一张两行的表，整张表解析得出（带转义的那一行与边框对齐），模式一格是转义之后的写法。"""
+    steps_args = real_novaact(name)
+    got = cli_exit(capsys, ["list-deterministic", "--engine", "novaact", *steps_args])
+    assert (got.code, parse_output(got.out), got.err) == (0, [
+        "引擎 novaact 的确定性 step（2 条；由该引擎 worker 的注册表维护）：",
+        Table(["示例", "说明", "模式", "关键字", "目标"],
+              [[_BUILTIN_EXAMPLE, _BUILTIN_DESCRIPTION, _BUILTIN_PATTERN, "Given / When", "桌面网页"], _SURROGATE_ROW]),
+    ], "")
+
+
+_LONG_DESCRIPTION_STEP_FILE = ('from gherkai_worker_novaact.deterministic import deterministic\n\n\n'
+                               '@deterministic("^打开首页$", description="打开首页之后等待页面加载完成\\udc80，再检查标题栏与导航栏\\ud800是否都显示出来",\n'
+                               '               example="Given 打开首页")\n'
+                               'def open_home(ctx):\n'
+                               '    pass\n')
+
+
+def test_a_folded_description_with_surrogates_stays_in_line_with_the_frame(capsys, real_novaact, tmp_path, monkeypatch):
+    """终端 80 列，list-deterministic --engine novaact --steps-dir <目录> 的人读形态，那条 step 的说明长到要在格内折行、其中带两个不成对的
+    代理项：以 0 退出、标准错误为空；说明一列折过行，折出的各行都与边框对齐，接回之后是转义之后的写法。"""
+    from gherkai_runtime import textui
+
+    steps = tmp_path / "steps-with-a-long-description"
+    steps.mkdir()
+    (steps / "long.py").write_text(_LONG_DESCRIPTION_STEP_FILE, encoding="utf-8")
+    monkeypatch.setattr(textui, "output_width", lambda: 80)
+    got = cli_exit(capsys, ["list-deterministic", "--engine", "novaact", "--steps-dir", str(steps)])
+    title, _, table = got.out.partition("\n")
+    assert (got.code, title, parse_table(table, folded=(1, 4)), got.err) == (
+        0, "引擎 novaact 的确定性 step（2 条；由该引擎 worker 的注册表维护）：",
+        Table(["示例", "说明", "模式", "关键字", "目标"],
+              [[_BUILTIN_EXAMPLE, _BUILTIN_DESCRIPTION, _BUILTIN_PATTERN, "Given / When", "桌面网页"],
+               ["Given 打开首页", "打开首页之后等待页面加载完成\\udc80，再检查标题栏与导航栏\\ud800是否都显示出来", "^打开首页$", "任意", "桌面网页"]]),
+        "")
+    assert len(table.splitlines()) > 6, table   # 前提：说明一列确实折过行（不折时是上框、表头、分隔线、两行与下框共六行）
