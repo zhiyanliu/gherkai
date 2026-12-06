@@ -34,7 +34,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from _exits import WorkerExit, process_exit, typed, worker_env
+from _exits import Dir, File, WorkerExit, process_exit, tree, typed, worker_env
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose, names
 
@@ -626,10 +626,6 @@ def _dist(tmp_path: Path, names: list[str]) -> Path:
     return src
 
 
-def _tree(directory: Path) -> dict[str, str]:
-    return {p.name: p.read_text(encoding="utf-8") for p in sorted(directory.iterdir())}
-
-
 def _build_arg_values(argv: list[str]) -> list[str]:
     return [argv[i + 1] for i, a in enumerate(argv) if a == "--build-arg"]
 
@@ -645,8 +641,9 @@ def test_stage_artifact_puts_the_one_artifact_into_the_context_under_its_name(tm
     ctx.mkdir()
     got = process_exit(["bash", str(STAGE), engine, str(src), str(ctx)], env=worker_env(), timeout=60)
     assert got == WorkerExit(0, f"WORKER_SOURCE=local\n{arg}={name}\n", "")
-    assert _tree(ctx) == {name: "artifact"}
-    assert _tree(src) == {name: "artifact", other: "artifact", "unrelated-0.0.0.tar.gz": "other"}, "产物目录不动"
+    assert tree(ctx) == {".": Dir(), name: File(b"artifact")}
+    assert tree(src) == {".": Dir(), name: File(b"artifact"), other: File(b"artifact"),
+                         "unrelated-0.0.0.tar.gz": File(b"other")}, "产物目录不动"
 
 
 @pytest.mark.parametrize("found", [[], ["gherkai_worker_novaact-1.2.3-py3-none-any.whl",
@@ -659,7 +656,7 @@ def test_stage_artifact_refuses_unless_there_is_exactly_one_artifact(tmp_path, f
     listed = " ".join(f"{src}/{n}" for n in found) or "（无）"
     assert process_exit(["bash", str(STAGE), "novaact", str(src), str(ctx)], env=worker_env(), timeout=60) == WorkerExit(
         1, "", f"::error::{src} 里应恰有一个 gherkai_worker_novaact-*.whl，实际 {len(found)} 个：{listed}\n")
-    assert _tree(ctx) == {}
+    assert tree(ctx) == {".": Dir()}
 
 
 @pytest.mark.parametrize("case", ["engine", "no_source_dir", "no_context_dir", "context_not_empty"])
@@ -684,7 +681,8 @@ def test_stage_artifact_refuses_bad_arguments(tmp_path, case):
     }[case]
     assert process_exit(["bash", str(STAGE), engine, str(src), str(ctx)], env=worker_env(), timeout=60) == WorkerExit(
         2, "", expected)
-    assert (_tree(ctx) if ctx.exists() else None) == {"no_context_dir": None, "context_not_empty": {"leftover.txt": "x"}}.get(case, {})
+    assert (tree(ctx) if ctx.exists() else None) == {
+        "no_context_dir": None, "context_not_empty": {".": Dir(), "leftover.txt": File(b"x")}}.get(case, {".": Dir()})
 
 
 _STAGE_USAGE = ("::error::参数不对：应恰好给出三个非空的参数。用法：stage_artifact.sh <novaact|midscene> <产物目录> <context 目录>\n")
@@ -707,7 +705,7 @@ def test_stage_artifact_refuses_unless_given_three_non_empty_arguments(tmp_path,
     ctx.mkdir()
     assert process_exit(["bash", str(STAGE), *argv(str(src), str(ctx))], env=worker_env(), timeout=60) == WorkerExit(
         2, "", _STAGE_USAGE)
-    assert (_tree(ctx), _tree(src)) == ({}, {name: "artifact", "unrelated-0.0.0.tar.gz": "other"})
+    assert (tree(ctx), tree(src)) == ({".": Dir()}, {".": Dir(), name: File(b"artifact"), "unrelated-0.0.0.tar.gz": File(b"other")})
 
 
 # ---- check_image_labels.sh -------------------------------------------------------------------------------------
@@ -971,7 +969,7 @@ def _run_shell_step(step: dict, env: dict[str, str], tmp_path: Path) -> tuple[Wo
     out.write_text("", encoding="utf-8")
     got = process_exit(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
                        env=worker_env(GITHUB_OUTPUT=str(out), **env), cwd=REPO, timeout=60)
-    return got, out.read_text(encoding="utf-8")
+    return got, out.read_bytes().decode("utf-8")
 
 
 _SCRIPT_NOT_COMPARED = "<脚本不在这里比>"
@@ -1097,10 +1095,10 @@ def test_the_action_puts_the_local_artifact_into_a_context_under_runner_temp(tmp
         tmp_path)
     [ctx] = list(runner_temp.iterdir())
     assert re.fullmatch(r"worker-context\.[A-Za-z0-9]{6}", ctx.name), ctx.name
-    assert (got, output, _tree(ctx)) == (
+    assert (got, output, tree(ctx)) == (
         WorkerExit(0, "", ""),
         f"context={ctx}\nbuild-args<<__BUILD_ARGS__\nWORKER_SOURCE=local\n{source_arg}\n__BUILD_ARGS__\n",
-        {staged: "artifact"})
+        {".": Dir(), staged: File(b"artifact")})
 
 
 def test_the_action_builds_the_index_source_from_the_engine_directory(tmp_path):
@@ -1372,7 +1370,7 @@ def test_the_ci_version_step_reads_the_version_from_the_novaact_wheel_name(tmp_p
     out = tmp_path / "github_output"
     out.write_text("", encoding="utf-8")
     got = process_exit(["bash", "-e", "-c", step["run"]], env=worker_env(GITHUB_OUTPUT=str(out)), cwd=tmp_path, timeout=60)
-    assert (got, out.read_text(encoding="utf-8")) == (WorkerExit(0, "", ""), "version=1.4.9.post16.dev0+g1a2b3c4\n")
+    assert (got, out.read_bytes().decode("utf-8")) == (WorkerExit(0, "", ""), "version=1.4.9.post16.dev0+g1a2b3c4\n")
 
 
 def test_release_images_job_keeps_only_its_own_steps_around_the_action_and_skips_it_when_the_version_image_exists():

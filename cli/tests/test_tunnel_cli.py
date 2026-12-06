@@ -4,8 +4,8 @@
 真实的 `NgrokTunnel`）；云端存储是记录调用的假句柄，不连 AWS、不联网。submit 与后台进程之间用真实的管道与线程
 （`_inline_children`）：两端都是生产代码，文件结束、EPIPE、非阻塞读与 Ctrl-C 的 SIGINT 都是真实的。SDK 与 ngrok 服务的真实行为、
 跨进程的会话不在这些用例的证据之内（ADR 0035「实测项」）；进程入口的读输入与信号处置、submit 写出 run 标识之后到达的 Ctrl-C、前台 run
-与本机后台推进进程建 run 期间到达的 SIGINT 另有用例真的启动子进程（不起隧道）。后台进程对 SIGINT 的缺省处置由进程入口设下，线程
-替身直接执行主体、不经入口，所以它只由真实进程的用例核。
+与本机后台推进进程建 run 期间到达的 SIGINT 另有用例真的启动子进程（不起隧道）。后台进程对 SIGINT 的缺省处置由进程入口设下：线程
+替身在线程里执行生产的入口函数，入口设下的信号处置记在替身上、不改测试进程，所以真实的缺省处置只由真实进程的用例核。
 
 本机建 run 的边界检查与生命期锁（ADR 0054 决策三、四）在这里核前台 run 与本机 submit 两边同一情形同一句、会话先关再回报、推进期间
 持锁：取锁、换名、改名都在真实文件系统上执行，文件系统类型经 conftest 的替身取本平台清单的第一项，只在要拒绝的用例里换成清单之外的
@@ -17,6 +17,7 @@ import atexit
 import errno
 import json
 import os
+import re
 import signal
 import sqlite3
 import stat
@@ -42,7 +43,7 @@ from gherkai_runtime import tunnel as gtunnel
 
 from _backend_data_versions import stub_backend_data_versions, with_interface
 from _exits import Exit, Raised, cli_exit, json_doc, outcome
-from _inline_children import inline_children  # noqa: F401 —— 夹具：后台进程在线程里执行
+from _inline_children import daemon_logs, inline_children  # noqa: F401 —— 夹具：后台进程在线程里执行
 from test_backend_cloud import (
     _PROFILE_CASES, _SUBMIT_PLAN_LINES, _TERMINAL_REMINDER, _arrange_profile_case, _backend_with_report_prefix, _definition,
     _isolate_project_config, _patch_cloud_handles,
@@ -175,6 +176,17 @@ def _local_submit_argv(tmp_path: Path, *extra: str) -> list[str]:
 
 def _cloud_submit_argv(tmp_path: Path, *extra: str) -> list[str]:
     return ["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1", *extra]
+
+
+def _daemon_logs_with_times_elided() -> dict[str, str]:
+    """`daemon_logs()` 的整份内容，其中的本机时刻（到点时刻，每次执行不同）写成 `<时刻>`，其余逐字保留。"""
+    return {name: re.sub(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", "<时刻>", text) for name, text in daemon_logs().items()}
+
+
+def _watched_to_the_end(run_id: str) -> dict[str, str]:
+    """守护进程收到 run 的标识、第一次轮询即读到它已是 passed 时的整份日志（到点时刻写成 `<时刻>`）。"""
+    return {f"gherkai-tunnel-watch-{run_id}.log": f"tunnel-watch: 隧道已建立，等待 run {run_id} 结束（最晚到 <时刻> 关闭）\n"
+                                                   f"tunnel-watch: run {run_id} 已结束（passed），隧道已关闭\n"}
 
 
 def _fake_schedule(box: dict):
@@ -715,9 +727,9 @@ def test_run_json_masks_tunnel_credentials_but_run_meta_keeps_them(tmp_path, mon
     assert doc["jobs"][0]["message"] == "页面停在 https://***@t.ngrok-free.app/login 未跳转"
     assert doc["artifacts"]["run_meta"].endswith("run_meta.json")   # 产物落点照常折进同一文档
     (run_dir,) = _run_dirs(report_dir)
-    assert TOKEN in (run_dir / "run_meta.json").read_text(encoding="utf-8")  # 落盘的 definition 保留明文
+    assert TOKEN in (run_dir / "run_meta.json").read_bytes().decode("utf-8")  # 落盘的 definition 保留明文
     for jf in (run_dir / "jobs").glob("*.json"):
-        assert TOKEN not in jf.read_text(encoding="utf-8")
+        assert TOKEN not in jf.read_bytes().decode("utf-8")
 
 
 def test_expose_local_rejects_worker_without_session_warmup_before_starting_tunnel(tmp_path, monkeypatch, capsys,
@@ -1027,7 +1039,7 @@ def test_submit_gone_after_the_check_leaves_the_run_advancing_with_a_log_line(tm
     assert rc == 130 and cap.out == ""
     assert _stopped_waiting(reports) in cap.err.splitlines()
     (run_dir,) = _run_dirs(reports)
-    log = (run_dir / "reconcile.log").read_text(encoding="utf-8")
+    log = (run_dir / "reconcile.log").read_bytes().decode("utf-8")
     assert f"提交命令在收到提交结果之前已经退出；run {run_dir.name} 已经建立，照常执行。" in log
     assert inline_children.only().returncode == 0 and len(advanced) == 1 and tunnel_service.closed
 
@@ -1437,7 +1449,7 @@ def test_local_submit_store_failure_while_advancing_is_logged_and_the_advancer_e
     inline_children.settle()
     assert rc == 0 and "已提交（本机后台推进中）" in capsys.readouterr().err
     (run_dir,) = _run_dirs(reports)
-    log = (run_dir / "reconcile.log").read_text(encoding="utf-8")
+    log = (run_dir / "reconcile.log").read_bytes().decode("utf-8")
     assert f"run {run_dir.name} 读写本机的运行记录失败，后台推进已停止：No space left on device。" in log
     assert inline_children.only().returncode == 1 and tunnel_service.closed
 
@@ -1892,9 +1904,7 @@ def test_cloud_submit_with_tunnel_maps_the_definition_and_hands_the_run_id_to_th
         "--region us-east-1 --report-dir reports"]
     child = inline_children.only()
     assert child.returncode == 0 and tunnel_service.closed
-    assert child.notes[0].startswith(f"隧道已建立，等待 run {run_id} 结束（最晚到 ")
-    assert child.notes[-1] == f"run {run_id} 已结束（passed），隧道已关闭"
-    assert f"tunnel-watch: 隧道已建立，等待 run {run_id} 结束" in watch_log.read_text(encoding="utf-8")
+    assert _daemon_logs_with_times_elided() == _watched_to_the_end(run_id)
 
 
 @pytest.mark.parametrize("case", list(_PROFILE_CASES))
@@ -1984,7 +1994,7 @@ def test_cloud_submit_releases_the_daemon_before_reporting_a_failed_create(tmp_p
     assert rc == 2 and cap.out == "" and "已提交" not in cap.err
     assert daemon_at_report == [(True, 0)]   # 会话已关闭，主体已经返回
     assert inline_children.only().returncode == 0 and tunnel_service.closed
-    assert inline_children.only().notes == []  # 守护进程没有收到 run 的标识
+    assert daemon_logs() == {}  # 守护进程没有收到 run 的标识
 
 
 def test_cloud_submit_stops_waiting_for_the_daemon_after_the_close_limit(tmp_path, monkeypatch, capsys,
@@ -2218,7 +2228,7 @@ def test_ctrl_c_after_create_run_before_handing_over_says_the_tunnel_is_unusable
     assert (f"run {run_id} 已经提交，提交命令随后被中断。隧道已不再可用，这个 run 里要访问被测应用的 job 会失败。"
             f"查进度：gherkai status {run_id} --backend cloud --prefix gherkai- --region us-east-1 --report-dir reports\n") in cap.err
     child = inline_children.only()
-    assert child.returncode == 0 and child.notes == [] and tunnel_service.closed
+    assert child.returncode == 0 and daemon_logs() == {} and tunnel_service.closed
 
 
 def test_ctrl_c_between_handing_over_and_noting_it_does_not_claim_the_tunnel_is_unusable(tmp_path, monkeypatch, capsys,
@@ -2245,7 +2255,7 @@ def test_ctrl_c_between_handing_over_and_noting_it_does_not_claim_the_tunnel_is_
             "--region us-east-1 --report-dir reports\n") in cap.err
     assert "隧道已不再可用" not in cap.err
     child = inline_children.only()
-    assert child.notes[0].startswith(f"隧道已建立，等待 run {run_id} 结束")
+    assert _daemon_logs_with_times_elided() == _watched_to_the_end(run_id)
     assert child.returncode == 0 and tunnel_service.closed
     assert signal.getsignal(signal.SIGINT) is signal.default_int_handler  # 推迟期间换上的处置已恢复
 

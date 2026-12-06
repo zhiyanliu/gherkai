@@ -23,6 +23,9 @@ from gherkai_core.serialize import instant_to_iso
 from gherkai_runtime import compose, handoff, tunnel_host
 from gherkai_runtime import tunnel as gtunnel
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import spawns  # noqa: E402
+
 ORIGIN = "http://localhost:3000"
 PUBLIC = "https://t.ngrok-free.app"
 TOKEN = "a" * 32
@@ -238,7 +241,6 @@ def test_watch_reads_whether_the_run_ended_by_its_run_status_on_a_real_runs_tabl
 
     from gherkai_core.adapters.run_store.ddb import DynamoDBRunStore
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
     from _exits import AwsRequest, aws_requests, typed
 
     unreadable = {"run_id": "r1", "item_type": "STATE", "status": "running", "write_seq": "x", "jobs": {"a": {"status": "running"}}}
@@ -640,27 +642,24 @@ def test_hold_stops_waiting_for_the_run_id_after_closes_at(world):
 def test_hold_polls_to_the_terminal_state_then_closes_and_notes(world, monkeypatch, tmp_path, local_zone, closes):
     """收到 run 标识之后：先改接输出到这个 run 的日志，再记开头一句（到点时刻换算到本机时区）；轮询到终态，关闭会话之后才记「隧道已
     关闭」。全程不启动子进程。"""
-    spawned = []
-    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: spawned.append(a) or pytest.fail("启动了子进程"))
-    monkeypatch.setattr(os, "fork", lambda: spawned.append("fork") or pytest.fail("启动了子进程"))
-    monkeypatch.setattr(os, "posix_spawn", lambda *a, **kw: spawned.append(a) or pytest.fail("启动了子进程"))
-    world.store = _Store([_state(Status.RUNNING), _state(Status.PASSED)])
-    with _Daemon(_input(), **world.kw()) as d:
-        ch = d.channel(d.report())
-        assert ch.daemon_gone() is False
-        assert ch.hand_over("r1") is True
-        outcome = d.wait()
-    assert outcome == {"rc": 0}
-    log = tmp_path / "gherkai-tunnel-watch-r1.log"
-    assert len(world.redirected) == 1 and os.path.samestat(world.redirected[0], os.stat(log))
-    assert world.events == [
-        "redirect",
-        ("note", f"隧道已建立，等待 run r1 结束（最晚到 {closes} 关闭）"),
-        "close",
-        ("note", "run r1 已结束（passed），隧道已关闭"),
-    ]
-    assert world.store.reads == 2 and world.clock.sleeps == [0.05]
-    assert spawned == []
+    with spawns(refuse="守护进程全程不应启动子进程") as spawned:
+        world.store = _Store([_state(Status.RUNNING), _state(Status.PASSED)])
+        with _Daemon(_input(), **world.kw()) as d:
+            ch = d.channel(d.report())
+            assert ch.daemon_gone() is False
+            assert ch.hand_over("r1") is True
+            outcome = d.wait()
+        assert outcome == {"rc": 0}
+        log = tmp_path / "gherkai-tunnel-watch-r1.log"
+        assert len(world.redirected) == 1 and os.path.samestat(world.redirected[0], os.stat(log))
+        assert world.events == [
+            "redirect",
+            ("note", f"隧道已建立，等待 run r1 结束（最晚到 {closes} 关闭）"),
+            "close",
+            ("note", "run r1 已结束（passed），隧道已关闭"),
+        ]
+        assert world.store.reads == 2 and world.clock.sleeps == [0.05]
+        assert spawned == []
 
 
 @pytest.mark.parametrize("local_zone, closes", CLOSES_AT_SHOWN, indirect=["local_zone"])

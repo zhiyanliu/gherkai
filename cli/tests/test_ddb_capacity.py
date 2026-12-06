@@ -347,7 +347,7 @@ def test_a_failed_request_with_a_table_name_that_is_not_a_string_still_appears_i
     rep, js = _paths(tmp_path)
     assert ddb_capacity.main(["--report", str(rep), "--json", str(js), "--", "status"]) == 0
     assert capsys.readouterr().err == ""
-    lines = rep.read_text(encoding="utf-8").splitlines()
+    lines = rep.read_bytes().decode("utf-8").splitlines()
     assert lines[4:6] == [f"#1 GetItem 123 index=- Limit=- 失败 {errors[0]}（消耗未知，未计入合计）",
                           f"#2 BatchGetItem 7 index=- Limit=- 失败 {errors[1]}（消耗未知，未计入合计）"], lines
     assert lines[-1].startswith("  全部："), lines[-1]
@@ -422,7 +422,7 @@ def test_main_returns_the_command_result_and_writes_both_reports_without_touchin
     assert seen == [["list-runs", "--json"]]
     captured = capsys.readouterr()
     assert (captured.out, captured.err) == ("COMMAND OUTPUT\n", "")   # 只有命令自己的输出
-    lines = rep.read_text(encoding="utf-8").splitlines()
+    lines = rep.read_bytes().decode("utf-8").splitlines()
     assert lines[:4] == [ddb_capacity.HEADER, "命令：gherkai list-runs --json", "结局：返回 3", ddb_capacity.SCOPE]
     assert "Lambda" in lines[3] and "worker" in lines[3]
     assert [line.split()[1] for line in lines[4:7]] == ["PutItem", "PutItem", "Query"]
@@ -452,7 +452,7 @@ def test_what_the_command_raises_is_raised_unchanged_and_the_reports_record_it(d
     assert info.value is raised   # 同一个对象，不是转换出来的退出码或新的异常
     assert botocore.client.BaseClient._make_api_call is original   # 补丁在异常路径上已还原
     assert capsys.readouterr().err == ""
-    assert rep.read_text(encoding="utf-8").splitlines()[2] == f"结局：{text}"
+    assert rep.read_bytes().decode("utf-8").splitlines()[2] == f"结局：{text}"
     doc = json.loads(js.read_text(encoding="utf-8"))
     assert doc["outcome"] == outcome and doc["exit_code"] == outcome.get("value")
     assert doc["totals"]["requests"] == 3
@@ -498,7 +498,7 @@ def test_a_report_that_cannot_be_written_changes_nothing_and_does_not_stop_the_o
     assert (captured.out, captured.err) == ("COMMAND OUTPUT\n", "")   # 写不出也不提示
     assert rep.exists() is (bad == "json") and js.exists() is (bad == "report")
     if bad == "json":
-        assert rep.read_text(encoding="utf-8").splitlines()[-1].startswith("  全部：")
+        assert rep.read_bytes().decode("utf-8").splitlines()[-1].startswith("  全部：")
     if bad == "report":
         assert json.loads(js.read_text(encoding="utf-8"))["totals"]["requests"] == 3
 
@@ -731,7 +731,7 @@ def test_both_reports_come_from_the_same_snapshot_even_when_a_request_completes_
     rep, js = _paths(tmp_path)
     assert ddb_capacity.main(["--report", str(rep), "--json", str(js), "--", "status"]) == 0
     assert not late[0].is_alive()
-    lines = rep.read_text(encoding="utf-8").splitlines()
+    lines = rep.read_bytes().decode("utf-8").splitlines()
     doc = json.loads(js.read_text(encoding="utf-8"))
     assert lines[6].startswith("合计：请求 2 个（PutItem 2），"), lines[6]
     assert doc["totals"]["requests"] == 2 and [r["op"] for r in doc["requests"]] == ["PutItem", "PutItem"]
@@ -1017,5 +1017,5 @@ def test_the_reports_are_written_whatever_the_command_does(pipe_results):
         kind = "exception" if case[:2] == ("closed-stderr", "stderr-line") else expected.get(case[1], "returned")
         doc = json.loads(js.read_text(encoding="utf-8"))
         assert doc["argv"] == [case[1], case[2]] and doc["outcome"]["kind"] == kind, (case, doc["outcome"])
-        lines = rep.read_text(encoding="utf-8").splitlines()
+        lines = rep.read_bytes().decode("utf-8").splitlines()
         assert lines[0] == ddb_capacity.HEADER and lines[-1].startswith("  全部："), (case, lines)

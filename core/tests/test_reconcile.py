@@ -43,7 +43,7 @@ from tests.fake_engine import FAR_DEADLINE
 
 # 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import AwsRequest, FileOpen, Raised, aws_requests, opened_files, outcome, typed  # noqa: E402
+from _exits import AwsRequest, FileOp, Raised, aws_requests, file_ops, outcome, typed  # noqa: E402
 
 T0 = datetime(2030, 1, 1, tzinfo=timezone.utc)  # 假墙钟的零点（远早于 FAR_DEADLINE）
 
@@ -1112,7 +1112,7 @@ def test_the_report_follows_the_given_run_identifier_not_the_one_in_the_definiti
 
     manifest = json.loads((tmp_path / "copy" / "manifest.json").read_text(encoding="utf-8"))
     assert (manifest["run_id"], manifest["created_at"]) == ("copy", "2030-01-01T00:00:09+00:00")
-    assert "run_id: <code>copy</code>" in (tmp_path / "copy" / "index.html").read_text(encoding="utf-8")
+    assert "run_id: <code>copy</code>" in (tmp_path / "copy" / "index.html").read_bytes().decode("utf-8")
     assert not (tmp_path / "run-1").exists()
 
 
@@ -1591,7 +1591,7 @@ _FIRST_READ = {
 }
 # 这一次读在最低一层留下的痕迹，两个 RunStore 各一份：本机打开一次运行态文件、只读；云端对 STATE 条目发一次强一致 GetItem。事件库
 # 是同一个目录下的 SQLite 文件，它被连接即会在打开文件的那一份里出现
-_FIRST_READ_OPENS = {"local": [FileOpen("run-1/run_state.json", "r")], "ddb": []}
+_FIRST_READ_OPENS = {"local": [FileOp("open", "run-1/run_state.json", "O_RDONLY")], "ddb": []}
 _FIRST_READ_REQUESTS = {"local": [], "ddb": [AwsRequest("dynamodb", "GetItem", {
     "TableName": "gherkai-runs", "Key": {"run_id": "run-1", "item_type": "STATE"}, "ConsistentRead": True})]}
 
@@ -1610,7 +1610,7 @@ def test_the_first_read_of_a_round_judges_the_run_by_its_run_status_and_reads_no
     kind = "local" if isinstance(store.inner, LocalRunStore) else "ddb"
     requests = aws_requests(monkeypatch)
 
-    with opened_files(tmp_path) as opens:
+    with file_ops(tmp_path) as opens:
         got = outcome(tick, "run-1", meta, log, store, launcher, max_concurrency=1, clock=Clock(0, 1), result_store=rs)
     seen = list(requests)
 

@@ -9,8 +9,12 @@
 - 公开函数：`outcome(fn, *args) == 返回值`，或 `== Raised(异常类型, 整句)`。
 - Nova Act 的 worker 子进程：`novaact_worker_exit(*args, stdin=..., env=...) == WorkerExit(退出码, 标准输出, 标准错误)`；Midscene 的
   worker 在它自己的测试里取，见 engines/midscene/testing/worker-exit.mts。
-- 调用的边界：`aws_requests(monkeypatch)` 记下经 botocore 发出的每一个请求，`opened_files(目录)` 记下那个目录之下每一次文件的打开，
-  用例把整份序列与写出的期望相比。
+- 调用的边界：`aws_requests(monkeypatch)` 记下经 botocore 发出的每一个请求；`file_ops(目录)` 记下那个目录之下的每一次文件操作（打开、
+  列举、SQLite 的连接、改名删除建目录这类名字空间的改动）；`spawns()` 记下测试进程起的每一个进程，给出 `refuse` 时拒绝起进程（「这条
+  用例不许起子进程」的守卫都用它）。用例把整份序列与写出的期望相比。后两种挂在进程级的审计钩子上：没有审计事件的操作（os.stat 一类）
+  与子进程里的操作看不到。
+- 目录与文件：`tree(目录) == {".": Dir(), "a.json": File(字节), "link": Link(目标), …}` 是那个目录之下的整份快照，核「没有被碰过」时
+  `tree(目录, stat=True)` 另带权限与修改时刻；被测代码写下的文件取字节、按 UTF-8 严格解码再与写出的文字相比，不用会转换换行的读法。
 - 人读输出里的表格与树：`parse_output(out) == [行, Table(表头, 各行), Tree(节点), …]`；只比单元格与节点的文字，不比空格数、框线与
   引导线字符（ADR 0047 的测试约定）。
 - 比较：取回的值与期望按确切类型相等，比较函数只有这一份。Python 的值用 `typed(实际) == typed(期望)`：`False` 与 `0`、`2` 与 `2.0`、
@@ -70,18 +74,21 @@ import logging
 import math
 import os
 import re
+import stat as stat_module
 import subprocess
 import sys
 import tempfile
 import threading
 import warnings
+from dataclasses import dataclass
 from typing import Any, Callable, Mapping, NamedTuple, Sequence
 from urllib.parse import unquote, urlsplit
 
 __all__ = [
     "Exit", "cli_exit", "installed_as", "Raised", "outcome", "Logged", "LambdaExit", "lambda_exit", "StreamLayer", "written_so_far",
     "logging_without_test_handlers", "WorkerExit", "worker_env", "process_exit", "novaact_worker_exit", "typed", "json_lines", "json_doc",
-    "AwsRequest", "aws_requests", "FileOpen", "opened_files", "Table", "Tree", "FoldedCell", "parse_table", "parse_tree",
+    "AwsRequest", "aws_requests", "FileOp", "DescriptorRelativeOperation", "file_ops", "Spawn", "SpawnRefused", "spawns", "File",
+    "Dir", "Link", "Other", "tree", "Table", "Tree", "FoldedCell", "parse_table", "parse_tree",
     "parse_output",
 ]
 
@@ -193,7 +200,7 @@ class _Stdio:
         return self
 
     def _enter(self) -> None:
-        _IN_HOOK.active = True   # 辅助自己的打开不算被观察的打开（`opened_files`）
+        _IN_HOOK.active = True   # 辅助自己的打开不进文件操作的记录（`file_ops`）
         try:
             self._files = [open(os.devnull, "rb") if self._stdin is None else tempfile.TemporaryFile(dir=_CAPTURE_DIR),
                            tempfile.TemporaryFile(dir=_CAPTURE_DIR), tempfile.TemporaryFile(dir=_CAPTURE_DIR)]
@@ -737,7 +744,7 @@ def json_doc(text: str, *, end: str = "\n") -> _JsonValue:
     给出它在期望里的位置。
 
     例：`assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": "r1", ...}, "")`；
-    `assert json_doc((run_dir / "run_meta.json").read_text(encoding="utf-8"), end="") == {...}`
+    `assert json_doc((run_dir / "run_meta.json").read_bytes().decode("utf-8"), end="") == {...}`
     """
     if not text.endswith(end):
         raise ValueError(f"末尾不是 {end!r}：{_shown(text)}")
@@ -747,7 +754,7 @@ def json_doc(text: str, *, end: str = "\n") -> _JsonValue:
         raise ValueError(f"不是恰好一个标准 JSON 值{f'加 {end!r}' if end else ''}（{exc}）：{_shown(text)}") from None
 
 
-# ── 调用的边界：发出的请求与文件的打开 ────────────────────────────────────────
+# ── 调用的边界：发出的请求、文件操作、起进程与目录快照 ────────────────────────
 
 class AwsRequest(NamedTuple):
     """经 botocore 发出的一个请求：服务名、操作名、请求参数。"""
@@ -776,68 +783,477 @@ def aws_requests(monkeypatch) -> list[AwsRequest]:
     return requests
 
 
-class FileOpen(NamedTuple):
-    """一次文件的打开：相对于观察的目录的路径（POSIX 写法），与打开的方式：内建 open 与 io.open 是审计事件给出的 r、w、a、x、r+、w+、
-    a+（不分二进制与文本）；os.open 按读写标志折成 r、w、r+；SQLite 的连接写 sqlite，经 URI 连接时接上 URI 的查询串（如
-    sqlite?mode=ro）。"""
-    path: str
-    access: str
-
-
-_OPEN_RECORDERS: list[tuple[str, list[FileOpen]]] = []
+# 文件操作与起进程的记录都挂在一个进程级的审计钩子上（加上之后去不掉）：没有记录正在观察时它什么也不做。辅助自己的文件操作（取出口用的
+# 临时文件、`tree` 的读取）与钩子自己引起的事件不进钩子
 _AUDIT_HOOK_ADDED = False
-_IN_HOOK = threading.local()  # 钩子自己引起的打开（解析路径时）不再进钩子
+_AUDIT_LOCK = threading.Lock()
+_IN_HOOK = threading.local()
 
 
-def _access_of(mode: object, flags: object) -> str:
-    if isinstance(mode, str):
-        return mode
-    acc = (flags if isinstance(flags, int) else 0) & os.O_ACCMODE
-    return {os.O_RDONLY: "r", os.O_WRONLY: "w"}.get(acc, "r+")
+def _ensure_audit_hook() -> None:
+    global _AUDIT_HOOK_ADDED
+    with _AUDIT_LOCK:
+        if not _AUDIT_HOOK_ADDED:
+            sys.addaudithook(_audit)
+            _AUDIT_HOOK_ADDED = True
+
+
+@contextlib.contextmanager
+def _helper_own_operations():
+    """块里这个线程的文件操作与起进程是辅助自己的，不进任何记录。"""
+    before = getattr(_IN_HOOK, "active", False)
+    _IN_HOOK.active = True
+    try:
+        yield
+    finally:
+        _IN_HOOK.active = before
 
 
 def _audit(event: str, args: tuple) -> None:
-    """进程级的审计钩子（加上之后去不掉）：只在有 `opened_files` 正在观察时记录，否则什么也不做。"""
-    if not _OPEN_RECORDERS or event not in ("open", "sqlite3.connect") or getattr(_IN_HOOK, "active", False):
+    if (not _FILE_RECORDERS and not _SPAWN_RECORDERS) or getattr(_IN_HOOK, "active", False):
+        return
+    if event in _SPAWN_EVENTS:
+        if _SPAWN_RECORDERS:
+            _spawn_event(event, args)   # 拒绝起进程时抛出，这次起进程就此中止
+        return
+    if not _FILE_RECORDERS or event not in _FILE_EVENTS:
         return
     _IN_HOOK.active = True
     try:
-        if event == "open":
-            target, access = args[0], _access_of(args[1], args[2])
-        else:
-            target, access = args[0], "sqlite"
-            if isinstance(target, str) and target.startswith("file:"):
-                parts = urlsplit(target)
-                target, access = unquote(parts.path), "sqlite" + (f"?{parts.query}" if parts.query else "")
-        if isinstance(target, int):
-            return  # 按描述符打开（os.fdopen）不是一次新的打开
-        full = os.path.realpath(os.fsdecode(target))
-        for root, opens in _OPEN_RECORDERS:
-            if full == root or full.startswith(root + os.sep):
-                opens.append(FileOpen(os.path.relpath(full, root).replace(os.sep, "/"), access))
-    except Exception:  # noqa: BLE001 —— 审计钩子里的异常会冒到被观察的那次打开上，记不下的这一次不记
-        return
+        _file_event(event, args)        # 按描述符给出、指向观察的目录之下的操作抛出，这次操作就此中止
     finally:
         _IN_HOOK.active = False
 
 
-@contextlib.contextmanager
-def opened_files(root: str | os.PathLike):
-    """在 with 块里记下 root 之下每一次文件的打开（内建 open、io.open、os.open，与 SQLite 的连接），按打开的先后；经审计事件观察，
-    C 扩展里的打开同样记到（SQLite 连接之后在它自己内部打开的日志与共享内存文件不记）。所有线程里的打开都算。
+# ---- 文件操作 ----
 
-    例：`with opened_files(reports) as opens: got = cli_exit([...])` …… `assert opens == [FileOpen("r1/run_meta.json", "r")]`
-    """
-    global _AUDIT_HOOK_ADDED
-    if not _AUDIT_HOOK_ADDED:
-        sys.addaudithook(_audit)
-        _AUDIT_HOOK_ADDED = True
-    entry: tuple[str, list[FileOpen]] = (os.path.realpath(root), [])
-    _OPEN_RECORDERS.append(entry)
+class FileOp(NamedTuple):
+    """观察的目录之下的一次文件操作：种类、路径、细节。路径相对于观察的目录、按调用时给出的名字取（POSIX 写法，目录本身是 "."），
+    不解析其中的符号链接：经链接打开的文件按它在目录里的名字记；改名与建链接的另一端在观察的目录之外时写成绝对路径。
+
+    种类与细节：
+    - open：打开文件（内建 open、io.open、os.open，tempfile 建临时文件同此）；opendir：带 O_DIRECTORY 的打开。细节是打开的标志，按名字
+      以 `|` 连接，访问方式在前（`O_RDONLY`、`O_WRONLY|O_CREAT|O_TRUNC`、`O_WRONLY|O_CREAT|O_APPEND`、`O_RDWR|O_CREAT|O_EXCL`），
+      opendir 不另写 O_DIRECTORY；解释器给每次打开都加上的 O_CLOEXEC 不写，名字之外的位写成十六进制。
+    - scandir、listdir：列举目录（pathlib 的 iterdir、glob、rglob 都经 os.scandir），细节为空。
+    - sqlite：SQLite 的连接，细节是 URI 的查询串（如 `mode=ro`），不经 URI 连接时为空。
+    - rename（os.rename 与 os.replace）：路径是原名，细节是新名。remove、rmdir：细节为空。mkdir、chmod：细节是给出的权限（八进制，如
+      `0o700`）。symlink：路径是新建的链接，细节是链接的目标（原样）。link：路径是新建的名字，细节是原有的那一个。truncate：细节是截到的
+      长度。utime：细节是给出的时刻，没有给出（取当前时刻）时为空。"""
+    kind: str
+    path: str
+    detail: str = ""
+
+
+class DescriptorRelativeOperation(AssertionError):
+    """按描述符给出、目标落在观察的目录之下（或查不出落在哪里）的一次文件操作：记录取不到它的名字。"""
+
+
+class _FileRecorder:
+    def __init__(self, root: str | os.PathLike) -> None:
+        given = os.fspath(root)
+        self.roots = tuple(dict.fromkeys((os.path.abspath(given), os.path.realpath(given))))
+        self.ops: list[FileOp] = []
+        self.violations: list[str] = []
+
+    def name_of(self, target: object) -> str | None:
+        """target 在观察的目录之下时它的相对路径（按给出的名字，不解析符号链接），否则 None。"""
+        full = os.path.abspath(os.fsdecode(os.fspath(target)))
+        for root in self.roots:
+            if full == root:
+                return "."
+            if full.startswith(root.rstrip(os.sep) + os.sep):
+                return os.path.relpath(full, root).replace(os.sep, "/")
+        return None
+
+    def covers_resolved(self, resolved: str | None) -> bool:
+        """一个按描述符查出的目标（已解析的绝对路径）在不在观察的目录之下；查不出时按在算。"""
+        if resolved is None:
+            return True
+        return any(resolved == root or resolved.startswith(root.rstrip(os.sep) + os.sep) for root in self.roots)
+
+
+_FILE_RECORDERS: list[_FileRecorder] = []
+_FILE_EVENTS = frozenset({"open", "os.scandir", "os.listdir", "sqlite3.connect", "os.rename", "os.remove", "os.mkdir", "os.rmdir",
+                          "os.symlink", "os.link", "os.truncate", "os.chmod", "os.utime"})
+# 打开的标志按这个先后写出（O_SYNC 在 O_DSYNC 之前：有的平台上前者含后者的位）；这个平台没有的跳过
+_OPEN_FLAG_NAMES = tuple(name for name in ("O_CREAT", "O_EXCL", "O_TRUNC", "O_APPEND", "O_NOFOLLOW", "O_NONBLOCK", "O_SYNC", "O_DSYNC",
+                                           "O_NOCTTY") if getattr(os, name, 0))
+_os_open_before = os.open   # 第一个记录开始观察时的 os.open：`_guarded_os_open` 转交给它
+_OS_OPEN_GUARD_USERS = 0
+
+
+def _flags_text(flags: int) -> str:
+    access = flags & os.O_ACCMODE
+    names = [{os.O_RDONLY: "O_RDONLY", os.O_WRONLY: "O_WRONLY"}.get(access, "O_RDWR")]
+    rest = flags & ~os.O_ACCMODE & ~getattr(os, "O_CLOEXEC", 0) & ~getattr(os, "O_DIRECTORY", 0)
+    for name in _OPEN_FLAG_NAMES:
+        bit = getattr(os, name)
+        if rest & bit == bit:
+            names.append(name)
+            rest &= ~bit
+    if rest:
+        names.append(hex(rest))
+    return "|".join(names)
+
+
+def _descriptor_path(fd: int) -> str | None:
+    """描述符此刻指向的路径（已解析）；这个平台查不出或描述符已不可用时为 None。"""
     try:
-        yield entry[1]
+        if sys.platform == "darwin":
+            import fcntl
+
+            raw = fcntl.fcntl(fd, fcntl.F_GETPATH, b"\0" * 1024)
+            return os.fsdecode(raw.split(b"\0", 1)[0])
+        return os.readlink(f"/proc/self/fd/{fd}")
+    except (OSError, ValueError):
+        return None
+
+
+def _refuse_if_observed(what: str, target: str | None, where: str) -> None:
+    """一次按描述符给出的操作的目标（已解析的绝对路径，查不出时为 None）落在某个记录观察的目录之下、或查不出时，记为违规并抛出；
+    落在别处的不管。where 是写进说明的那一句（目标在哪里、描述符指向哪里）。"""
+    hit = [rec for rec in list(_FILE_RECORDERS) if rec.covers_resolved(target)]
+    if not hit:
+        return
+    message = (f"{what}：按描述符给出，{where}。记录取不到这次操作的名字。被观察的代码里有按描述符的文件操作时，这一段不能用 "
+               "file_ops 观察")
+    for rec in hit:
+        rec.violations.append(message)
+    raise DescriptorRelativeOperation(message)
+
+
+def _given_name(path: object) -> str | None:
+    """调用时给出的名字（文字）；不是名字（描述符或别的类型）时为 None。"""
+    return os.fsdecode(os.fspath(path)) if isinstance(path, (str, bytes, os.PathLike)) else None
+
+
+def _descriptor_itself(what: str, fd: int) -> None:
+    """路径参数本身是描述符的操作（列举、截断、改权限、改时间）：目标是描述符所指的那一项，按 `_refuse_if_observed` 判。"""
+    resolved = _descriptor_path(fd)
+    _refuse_if_observed(what, resolved, "描述符查不出指向哪里" if resolved is None else f"描述符指向 {resolved}")
+
+
+def _end(what: str, path: object, dir_fd: int | None) -> object:
+    """一次操作的一端（给出的名字与它的目录描述符）在记录里按哪个路径算。没有给出目录描述符、或名字是绝对的（目录描述符这时不起作用），
+    就是给出的名字，照普通的操作记。名字是相对的而给出了目录描述符时，目标是描述符所指的目录接上这个名字（名字里最后一级之前的符号链接
+    照系统的做法解析，最后一级不跟随），按 `_refuse_if_observed` 判；落在别处时给出目标的绝对路径：它不在观察的目录之下，单独不记，
+    改名与建链接的另一端在观察的目录之下时这一端写成它。"""
+    name = _given_name(path)
+    if dir_fd in (None, -1) or name is None or os.path.isabs(name):
+        return path
+    base = _descriptor_path(dir_fd)
+    if base is None:
+        _refuse_if_observed(what, None, "目录描述符查不出指向哪里")
+        return path
+    head, tail = os.path.split(name)
+    if tail in ("", ".", ".."):
+        target = os.path.realpath(os.path.join(base, name))
+    else:
+        target = os.path.join(os.path.realpath(os.path.join(base, head)), tail)
+    _refuse_if_observed(what, target, f"目标是 {target}")
+    return target
+
+
+def _guarded_os_open(path, flags, mode=0o777, *, dir_fd=None):
+    """有记录正在观察时替代 `os.open`。审计事件里没有 dir_fd：带 dir_fd、名字是相对的打开先按 `_end` 判，照常执行时这次打开的审计事件
+    不再按当前目录解析那个名字；名字是绝对的（dir_fd 不起作用）照普通的打开记。"""
+    name = _given_name(path)
+    if dir_fd is None or getattr(_IN_HOOK, "active", False) or name is None or os.path.isabs(name):
+        return _os_open_before(path, flags, mode, dir_fd=dir_fd)
+    _IN_HOOK.active = True
+    try:
+        _end(f"打开 {name!r}", path, dir_fd)
+        return _os_open_before(path, flags, mode, dir_fd=dir_fd)
     finally:
-        _OPEN_RECORDERS.remove(entry)
+        _IN_HOOK.active = False
+
+
+def _file_event(event: str, args: tuple) -> None:
+    if event == "open":
+        target, flags = args[0], args[2]
+        if isinstance(target, int):
+            return  # 按描述符包成文件对象（os.fdopen、open(fd)）不是一次新的打开
+        directory = bool(flags & getattr(os, "O_DIRECTORY", 0))
+        _record("opendir" if directory else "open", target, _flags_text(flags))
+        return
+    if event == "sqlite3.connect":
+        target, detail = args[0], ""
+        if isinstance(target, str) and target.startswith("file:"):
+            parts = urlsplit(target)
+            target, detail = unquote(parts.path), parts.query
+        if isinstance(target, (str, bytes, os.PathLike)) and os.fsdecode(os.fspath(target)) != ":memory:":
+            _record("sqlite", target, detail)
+        return
+    kind = event.removeprefix("os.")
+    if event in ("os.scandir", "os.listdir"):
+        target = "." if args[0] is None else args[0]
+        if isinstance(target, int):
+            _descriptor_itself(f"{event} 列举的目录", target)
+            return
+        _record(kind, target, "")
+        return
+    if event in ("os.rename", "os.link"):
+        src, dst, src_dir_fd, dst_dir_fd = args
+        src = _end(f"{event} 的原名 {_given_name(src)!r}", src, src_dir_fd)
+        dst = _end(f"{event} 的新名 {_given_name(dst)!r}", dst, dst_dir_fd)
+        if event == "os.rename":
+            _record_pair(kind, src, dst)
+        else:
+            _record_pair(kind, dst, src)
+        return
+    if event == "os.symlink":
+        target, link, dir_fd = args
+        link = _end(f"os.symlink 新建的链接 {_given_name(link)!r}", link, dir_fd)
+        _record(kind, link, os.fsdecode(os.fspath(target)))
+        return
+    path, dir_fd = args[0], (None if event == "os.truncate" else args[-1])
+    if isinstance(path, int):
+        _descriptor_itself(f"{event} 的对象", path)
+        return
+    path = _end(f"{event} {_given_name(path)!r}", path, dir_fd)
+    if event in ("os.mkdir", "os.chmod"):
+        detail = oct(args[1])
+    elif event == "os.truncate":
+        detail = str(args[1])
+    elif event == "os.utime":
+        times, ns = args[1], args[2]
+        detail = "" if times is None and ns is None else (f"ns={ns}" if ns is not None else f"times={times}")
+    else:
+        detail = ""
+    _record(kind, path, detail)
+
+
+def _record(kind: str, target: object, detail: str) -> None:
+    for rec in list(_FILE_RECORDERS):
+        name = rec.name_of(target)
+        if name is not None:
+            rec.ops.append(FileOp(kind, name, detail))
+
+
+def _record_pair(kind: str, path: object, other: object) -> None:
+    for rec in list(_FILE_RECORDERS):
+        name, other_name = rec.name_of(path), rec.name_of(other)
+        if name is None and other_name is None:
+            continue
+        rec.ops.append(FileOp(kind, name if name is not None else os.path.abspath(os.fsdecode(os.fspath(path))),
+                              other_name if other_name is not None else os.path.abspath(os.fsdecode(os.fspath(other)))))
+
+
+@contextlib.contextmanager
+def file_ops(root: str | os.PathLike):
+    """在 with 块里记下 root 之下的每一次文件操作，按发生的先后（条目的种类与写法见 `FileOp`）；所有线程里的都算。经审计事件观察：C 扩展
+    里的打开同样记到（SQLite 连接之后在它自己内部打开的日志与共享内存文件不记）；没有审计事件的操作不记，如 os.stat、os.path.exists、
+    os.access 一类只读属性的调用；别的进程（子进程）里的操作看不到。root 本身在进入时解析一次，给出的路径与解析之后的路径都算。
+
+    按描述符给出的操作按它的目标判断。名字相对于一个目录描述符时（带 dir_fd 的打开、改名、建链接、建符号链接、删除、建目录、删目录、
+    改权限、改时间），目标是描述符所指的目录接上这个名字（最后一级之前的符号链接照系统的做法解析，最后一级不跟随）；路径参数本身是描述符
+    时（列举、截断、改权限、改时间），目标是描述符所指的那一项。目标落在 root 之下、或描述符查不出指向哪里（这个平台查不出，或描述符
+    已不可用）时：这次操作抛出 `DescriptorRelativeOperation`、不执行，用例在 with 块结束时失败（被观察的代码把这个异常吞掉也一样）；
+    不按当前目录解析那个名字。目标在别处的照常执行、不记（shutil.rmtree 删别处的目录就是这样的操作）；改名与建链接的另一端在 root 之下
+    时这一次照常记下，按描述符给出的那一端写成目标的绝对路径。名字是绝对路径时目录描述符不起作用，照普通的操作记。
+
+    例：`with file_ops(reports) as ops: got = cli_exit([...])` …… `assert ops == [FileOp("opendir", ".", "O_RDONLY"),
+    FileOp("scandir", "."), FileOp("open", "r1/run_meta.json", "O_RDONLY")]`
+    """
+    global _OS_OPEN_GUARD_USERS, _os_open_before
+    _ensure_audit_hook()
+    rec = _FileRecorder(root)
+    with _AUDIT_LOCK:
+        _FILE_RECORDERS.append(rec)
+        if _OS_OPEN_GUARD_USERS == 0 and os.open is not _guarded_os_open:
+            _os_open_before, os.open = os.open, _guarded_os_open
+        _OS_OPEN_GUARD_USERS += 1
+    try:
+        yield rec.ops
+    finally:
+        with _AUDIT_LOCK:
+            _FILE_RECORDERS.remove(rec)
+            _OS_OPEN_GUARD_USERS -= 1
+            if _OS_OPEN_GUARD_USERS == 0 and os.open is _guarded_os_open:   # 块里另被换掉的 os.open 留给换它的一方复原
+                os.open = _os_open_before
+    if rec.violations:
+        import pytest
+
+        pytest.fail("file_ops 观察期间出现按描述符给出的文件操作：\n" + "\n".join(f"- {v}" for v in rec.violations))
+
+
+# ---- 起进程 ----
+
+class Spawn(NamedTuple):
+    """测试进程里的一次起进程，按审计事件给出的样子：途径、可执行文件、参数、工作目录、环境。
+
+    - popen：`subprocess.Popen`（subprocess 的 run、call、check_output 都经它；`_inline_children` 起后台进程的线程替身同样记在这里）。
+      工作目录没有给出时为 None。
+    - posix_spawn（含 posix_spawnp）与 exec（os.exec* 一族）：可执行文件、参数与环境，工作目录为 None；subprocess 自己经 os.posix_spawn
+      起进程时只记那一条 popen。
+    - 这三种的环境没有给出时，记那一刻继承来的整份 `os.environ`。
+    - system：参数是那一条命令，其余为 None。fork、forkpty：只记途径。"""
+    via: str
+    executable: str | None = None
+    args: list[str] | None = None
+    cwd: str | None = None
+    env: dict[str, str] | None = None
+
+
+class SpawnRefused(AssertionError):
+    """`spawns(refuse=…)` 拒绝的一次起进程。"""
+
+
+class _SpawnRecorder:
+    def __init__(self, refuse: "str | Callable[[Spawn], str | None] | None") -> None:
+        self.spawned: list[Spawn] = []
+        self.refused: list[str] = []
+        self.refuse = refuse
+
+    def reason(self, spawn: Spawn) -> str | None:
+        if self.refuse is None or isinstance(self.refuse, str):
+            return self.refuse
+        return self.refuse(spawn)
+
+
+_SPAWN_RECORDERS: list[_SpawnRecorder] = []
+_SPAWN_EVENTS = frozenset({"subprocess.Popen", "os.posix_spawn", "os.exec", "os.system", "os.fork", "os.forkpty"})
+
+
+def _texts(values) -> list[str]:
+    return [os.fsdecode(os.fspath(v)) if isinstance(v, (str, bytes, os.PathLike)) else str(v) for v in values]
+
+
+def _environment(env) -> dict[str, str]:
+    return {os.fsdecode(k): os.fsdecode(v) for k, v in (os.environ if env is None else env).items()}
+
+
+def _spawn_event(event: str, args: tuple) -> None:
+    if event == "os.posix_spawn":
+        import subprocess as _subprocess
+
+        caller = sys._getframe(2)   # 0 是这个函数，1 是 _audit；2 是调用 os.posix_spawn 的那一帧
+        if caller.f_code is _subprocess.Popen._posix_spawn.__code__:
+            return                  # subprocess.Popen 自己经 os.posix_spawn 起进程：已记作那一条 popen
+    if event == "subprocess.Popen":
+        executable, argv, cwd, env = args
+        spawn = Spawn("popen", os.fsdecode(os.fspath(executable)), _texts(argv),
+                      None if cwd is None else os.fsdecode(os.fspath(cwd)), _environment(env))
+    elif event in ("os.posix_spawn", "os.exec"):
+        path, argv, env = args
+        spawn = Spawn(event.removeprefix("os."), os.fsdecode(os.fspath(path)), _texts(argv), None, _environment(env))
+    elif event == "os.system":
+        spawn = Spawn("system", None, [os.fsdecode(args[0])])
+    else:
+        spawn = Spawn(event.removeprefix("os."))
+    refusals = []
+    for rec in list(_SPAWN_RECORDERS):
+        rec.spawned.append(spawn)
+        reason = rec.reason(spawn)
+        if reason is not None:
+            rec.refused.append(f"{reason}（{spawn.via}：{spawn.args if spawn.args is not None else '没有参数'}）")
+            refusals.append(reason)
+    if refusals:
+        raise SpawnRefused("；".join(refusals))
+
+
+@contextlib.contextmanager
+def spawns(*, refuse: "str | Callable[[Spawn], str | None] | None" = None):
+    """在 with 块里记下测试进程起的每一个进程，按先后（条目的写法见 `Spawn`）；所有线程里的都算，经审计事件观察。子进程自己再起的进程
+    看不到。
+
+    `refuse` 给出时拒绝起进程：是一句说明时拒绝每一次，是函数时对每一次调用 `refuse(spawn)`，返回一句说明即拒绝、返回 None 照常起。被
+    拒绝的那一次照样记进列表，随即抛出 `SpawnRefused`、进程不起；用例在 with 块结束时失败（被观察的代码把这个异常吞掉也一样）。
+    「这条用例不许起子进程」的守卫都用它。
+
+    例：`with spawns() as spawned: cli_exit([...])` …… `assert [s.args for s in spawned] == [[sys.executable, "-m", …]]`；
+    `with spawns(refuse="装配期间不应启动子进程"): …`
+    """
+    _ensure_audit_hook()
+    rec = _SpawnRecorder(refuse)
+    with _AUDIT_LOCK:
+        _SPAWN_RECORDERS.append(rec)
+    try:
+        yield rec.spawned
+    finally:
+        with _AUDIT_LOCK:
+            _SPAWN_RECORDERS.remove(rec)
+    if rec.refused:
+        import pytest
+
+        pytest.fail("spawns 拒绝了起进程：\n" + "\n".join(f"- {r}" for r in rec.refused))
+
+
+# ---- 目录快照 ----
+
+@dataclass(frozen=True)
+class File:
+    """快照里的一个普通文件：全部字节；`tree(..., stat=True)` 时另带权限位与修改时刻（纳秒），否则这两项为 None。"""
+    data: bytes
+    mode: int | None = None
+    mtime_ns: int | None = None
+
+
+@dataclass(frozen=True)
+class Dir:
+    """快照里的一个目录；`stat=True` 时另带权限位与修改时刻。"""
+    mode: int | None = None
+    mtime_ns: int | None = None
+
+
+@dataclass(frozen=True)
+class Link:
+    """快照里的一个符号链接：链接的目标（原样，不跟随）；`stat=True` 时另带链接本身的权限位与修改时刻。"""
+    target: str
+    mode: int | None = None
+    mtime_ns: int | None = None
+
+
+@dataclass(frozen=True)
+class Other:
+    """快照里的别的种类（fifo、socket、char device、block device）：只记种类，不读内容；`stat=True` 时另带权限位与修改时刻。"""
+    kind: str
+    mode: int | None = None
+    mtime_ns: int | None = None
+
+
+_OTHER_KINDS = ((stat_module.S_ISFIFO, "fifo"), (stat_module.S_ISSOCK, "socket"), (stat_module.S_ISCHR, "char device"),
+                (stat_module.S_ISBLK, "block device"))
+
+
+def _snapshot_entry(path: str, st: os.stat_result, with_stat: bool) -> "File | Dir | Link | Other":
+    extra = (stat_module.S_IMODE(st.st_mode), st.st_mtime_ns) if with_stat else (None, None)
+    if stat_module.S_ISLNK(st.st_mode):
+        return Link(os.readlink(path), *extra)
+    if stat_module.S_ISDIR(st.st_mode):
+        return Dir(*extra)
+    if stat_module.S_ISREG(st.st_mode):
+        with open(path, "rb") as f:
+            return File(f.read(), *extra)
+    return Other(next((name for test, name in _OTHER_KINDS if test(st.st_mode)), "unknown"), *extra)
+
+
+def tree(root: str | os.PathLike, *, stat: bool = False) -> "dict[str, File | Dir | Link | Other]":
+    """root 之下的整份快照：键是相对 root 的路径（POSIX 写法，root 自身是 "."），按键排序；全部层级；不跟随符号链接；条目带类型（`File`
+    带全部字节、`Dir`、`Link` 带目标、`Other` 只记种类）；以点开头的名字照列，不内置任何过滤（要去掉的由用例明确去掉）。root 不在、
+    或某个子目录列不出（没有权限）时抛出 OSError，不跳过。`stat=True` 时每项另带权限位与修改时刻，核「没有被碰过」用它。快照自己的读取
+    不进 `file_ops` 的记录。
+
+    要把一个文件与写出的文字相比时取它的字节、按 UTF-8 严格解码（`tree(d)["r1/reconcile.log"].data.decode("utf-8")`，或
+    `path.read_bytes().decode("utf-8")`）：`read_text` 会转换换行，照不出写下的 \\r\\n。
+
+    例：`assert tree(reports / run_id) == {".": Dir(), "run_meta.json": File(b'{...}'), "jobs": Dir(), …}`
+    """
+    out: dict[str, File | Dir | Link | Other] = {}
+
+    def visit(rel: str, full: str) -> None:
+        entry = _snapshot_entry(full, os.lstat(full), stat)
+        out[rel] = entry
+        if isinstance(entry, Dir):
+            with os.scandir(full) as entries:
+                names = sorted(e.name for e in entries)
+            for name in names:
+                visit(name if rel == "." else f"{rel}/{name}", os.path.join(full, name))
+
+    with _helper_own_operations():
+        visit(".", os.fspath(root))
+    return dict(sorted(out.items()))
 
 
 # ── 表格与树 ──────────────────────────────────────────────────────────────────

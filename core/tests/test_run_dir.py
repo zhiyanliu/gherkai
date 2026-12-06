@@ -38,6 +38,9 @@ from gherkai_core.errors import RunAlreadyExists
 from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Status, Step
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Dir, File, tree  # noqa: E402
+
 # conftest 的自动替身在用例开始时才换上，导入时取到的是真实的取法
 _REAL_FILESYSTEM_TYPE = run_dir.filesystem_type
 _ALLOWED = run_dir.ALLOWED_FILESYSTEMS.get(sys.platform, ())
@@ -67,18 +70,6 @@ def _try(path: Path) -> LockState:
 
 def _staging_names(root: Path) -> list[str]:
     return sorted(n for n in os.listdir(root) if n.startswith(run_dir.STAGING_PREFIX))
-
-
-def _tree(path: Path) -> dict[str, object]:
-    """path 之下每个名字（相对路径）及其内容：文件记字节，符号链接记它指向的路径，目录记为 None。"""
-    out: dict[str, object] = {}
-    for p in sorted(path.rglob("*")):
-        key = str(p.relative_to(path))
-        if p.is_symlink():
-            out[key] = ("symlink", os.readlink(p))
-        else:
-            out[key] = None if p.is_dir() else p.read_bytes()
-    return out
 
 
 def _same_inode(fd: int, path: Path) -> bool:
@@ -187,7 +178,7 @@ def test_check_report_dir_climbs_only_past_missing_levels_and_creates_nothing(tm
     """不存在的多层路径、悬空的符号链接、悬空链接之下的子路径：向上取最近一层已存在的上级判断；什么都不建。"""
     (tmp_path / "dangling").symlink_to(tmp_path / "nowhere")
     (tmp_path / "exists").mkdir()
-    before = _tree(tmp_path)
+    before = tree(tmp_path)
     for requested in (tmp_path / "a" / "b" / "c", tmp_path / "dangling", tmp_path / "dangling" / "sub",
                       tmp_path / "exists" / "x" / "y"):
         check = run_dir.check_report_dir(requested)
@@ -195,7 +186,7 @@ def test_check_report_dir_climbs_only_past_missing_levels_and_creates_nothing(tm
         assert (check.verdict, check.requested, check.checked) == (Boundary.INSIDE, str(requested), str(expected_checked))
     check = run_dir.check_report_dir(tmp_path / "exists")
     assert (check.requested, check.checked) == (str(tmp_path / "exists"),) * 2
-    assert _tree(tmp_path) == before
+    assert tree(tmp_path) == before
 
 
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root 无视文件权限")
@@ -227,14 +218,14 @@ def test_check_existing_dir_judges_the_directory_itself_and_reads_a_missing_one_
     上级；什么都不建。"""
     (tmp_path / "exists").mkdir()
     (tmp_path / "dangling").symlink_to(tmp_path / "nowhere")
-    before = _tree(tmp_path)
+    before = tree(tmp_path)
     check = run_dir.check_existing_dir(tmp_path / "exists")
     assert (check.verdict, check.requested, check.checked) == (Boundary.INSIDE, str(tmp_path / "exists"), str(tmp_path / "exists"))
     assert run_dir.check_existing_dir(tmp_path / "missing" / "deeper") is None
     assert run_dir.check_existing_dir(tmp_path / "dangling") is None
     monkeypatch.setattr(run_dir, "filesystem_type", lambda fd: "nfs4")
     assert run_dir.check_existing_dir(tmp_path / "exists").verdict is Boundary.OUTSIDE
-    assert _tree(tmp_path) == before
+    assert tree(tmp_path) == before
 
 
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root 无视文件权限")
@@ -562,7 +553,7 @@ def test_a_staging_name_already_taken_is_left_alone_and_a_new_name_is_tried(tmp_
     LocalRunStore(root, lock_holder=lock_holder).create_run(_meta("r"), _pending("r"))
     [(first, ino)] = taken
     assert sorted(os.listdir(root)) == sorted([first, "r"])
-    assert os.stat(root / first).st_ino == ino and _tree(root / first) == {"theirs": b"x"}
+    assert os.stat(root / first).st_ino == ino and tree(root / first) == {".": Dir(), "theirs": File(b"x")}
     [fd] = lock_holder.fds
     assert _same_inode(fd, root / "r") and _try(root / "r") is LockState.HELD
 
@@ -706,7 +697,7 @@ def test_a_directory_put_in_place_of_the_staging_directory_before_a_failed_open_
     [(name, ino)] = seen
     assert exc.value is injected
     assert os.listdir(root) == [name]
-    assert os.stat(root / name).st_ino == ino and _tree(root / name) == {"theirs": b"x"}
+    assert os.stat(root / name).st_ino == ino and tree(root / name) == {".": Dir(), "theirs": File(b"x")}
     assert lock_holder.fds == []
 
 
@@ -1168,7 +1159,7 @@ def test_probe_reads_a_name_without_a_directory_as_gone(tmp_path, occupant):
         (root / "r").write_text("x", encoding="utf-8")
     elif occupant == "dangling-symlink":
         (root / "r").symlink_to(tmp_path / "nowhere")
-    before = _tree(tmp_path)
+    before = tree(tmp_path)
     with pytest.raises(run_dir.RunDirGone) as exc:
         with run_dir.probe_run_dir(root / "r"):
             pass
@@ -1176,7 +1167,7 @@ def test_probe_reads_a_name_without_a_directory_as_gone(tmp_path, occupant):
     with pytest.raises(run_dir.RunDirGone):
         with LocalRunStore(root).probe_run_dir("r"):
             pass
-    assert _tree(tmp_path) == before
+    assert tree(tmp_path) == before
 
 
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root 无视文件权限")
@@ -1278,10 +1269,10 @@ def test_a_dry_run_sweep_removes_nothing_and_lets_the_lock_go(tmp_path):
     """只看不删：给出「会删除」，目录与里面的文件逐字节不变；拿到的锁随即放开，另一个进程立即拿得到。"""
     root = tmp_path / "runs"
     path = _make_staging(root, files=3)
-    before = _tree(root)
+    before = tree(root)
     swept = run_dir.sweep_staging_dir(root, path.name, dry_run=True)
     assert swept == run_dir.StagingSweep(path.name, run_dir.StagingOutcome.WOULD_REMOVE)
-    assert _tree(root) == before
+    assert tree(root) == before
     assert _try(path) is LockState.ACQUIRED
 
 
@@ -1289,13 +1280,13 @@ def test_a_held_staging_directory_is_skipped_and_removed_once_released(tmp_path)
     """另一次打开持有它的锁（另一个清理方，或正在建 run 的一方）：跳过、什么都不删；放开之后再清即删去。"""
     root = tmp_path / "runs"
     path = _make_staging(root)
-    before = _tree(root)
+    before = tree(root)
     other = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
         assert run_dir.sweep_staging_dir(root, path.name, dry_run=False) == run_dir.StagingSweep(
             path.name, run_dir.StagingOutcome.SKIPPED, run_dir.StagingSkip.HELD)
-        assert _tree(root) == before
+        assert tree(root) == before
     finally:
         os.close(other)
     assert run_dir.sweep_staging_dir(root, path.name, dry_run=False).outcome is run_dir.StagingOutcome.REMOVED
@@ -1306,7 +1297,7 @@ def test_a_staging_directory_outside_the_boundary_is_skipped_before_trying_the_l
     """对这次打开的边界检查不过：跳过并带上检查结果，什么都不删。另一次打开正持锁时结果仍是这一条（检查先于试拿）。"""
     root = tmp_path / "runs"
     path = _make_staging(root)
-    before = _tree(root)
+    before = tree(root)
     monkeypatch.setattr(run_dir, "filesystem_type", lambda fd: "nfs4")
     other = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -1316,13 +1307,13 @@ def test_a_staging_directory_outside_the_boundary_is_skipped_before_trying_the_l
         os.close(other)
     assert swept == run_dir.StagingSweep(path.name, run_dir.StagingOutcome.SKIPPED, run_dir.StagingSkip.UNSUPPORTED_FILESYSTEM,
                                          boundary=run_dir.BoundaryCheck(Boundary.OUTSIDE, str(path), str(path), "nfs4", None))
-    assert _tree(root) == before
+    assert tree(root) == before
 
 
 def test_a_lock_error_other_than_held_skips_the_staging_directory(tmp_path, monkeypatch):
     root = tmp_path / "runs"
     path = _make_staging(root)
-    before = _tree(root)
+    before = tree(root)
 
     def flock(fd, op):
         raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
@@ -1331,7 +1322,7 @@ def test_a_lock_error_other_than_held_skips_the_staging_directory(tmp_path, monk
     swept = run_dir.sweep_staging_dir(root, path.name, dry_run=False)
     assert (swept.outcome, swept.skip, swept.error.errno) == (
         run_dir.StagingOutcome.SKIPPED, run_dir.StagingSkip.LOCK_UNAVAILABLE, errno.ENOLCK)
-    assert _tree(root) == before
+    assert tree(root) == before
 
 
 def test_entries_that_are_not_staging_directories_are_neither_listed_nor_touched(tmp_path, lock_holder):
@@ -1347,7 +1338,7 @@ def test_entries_that_are_not_staging_directories_are_neither_listed_nor_touched
     target.mkdir()
     (target / "keep").write_bytes(b"k")
     (root / ".gherkai-creating-bbbbbbbbbbbbbbbb").symlink_to(target)
-    before, target_before = _tree(root), _tree(target)
+    before, target_before = tree(root), tree(target)
     assert run_dir.staging_names(root) == [".gherkai-creating-aaaaaaaaaaaaaaaa", ".gherkai-creating-bbbbbbbbbbbbbbbb"]
     held_target = os.open(target, os.O_RDONLY | os.O_DIRECTORY)  # 链接指向的目录正被持有：符号链接也不因此列成「被持有」
     try:
@@ -1358,7 +1349,7 @@ def test_entries_that_are_not_staging_directories_are_neither_listed_nor_touched
             assert LocalRunStore(root).sweep_staging_dir(name, dry_run=False) is None, name
     finally:
         os.close(held_target)
-    assert _tree(root) == before and _tree(target) == target_before
+    assert tree(root) == before and tree(target) == target_before
 
 
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root 无视文件权限")
@@ -1523,9 +1514,7 @@ class _StagedCreator:
 
 def _built_run(root: Path) -> None:
     """报告目录里只剩建成的 run：两个文件是创建者写的字节。"""
-    assert os.listdir(root) == ["r"]
-    assert {n: (root / "r" / n).read_bytes() for n in os.listdir(root / "r")} == {
-        "run_meta.json": b"meta", "run_state.json": b"state"}
+    assert tree(root) == {".": Dir(), "r": Dir(), "r/run_meta.json": File(b"meta"), "r/run_state.json": File(b"state")}
 
 
 @pytest.mark.real_filesystem
@@ -1611,10 +1600,10 @@ def test_a_staging_directory_whose_creator_is_writing_is_skipped_as_held(tmp_pat
     creator = _StagedCreator(tmp_path, ["before-rename"])
     try:
         first = creator.next()["name"]
-        before = _tree(root)
+        before = tree(root)
         assert run_dir.sweep_staging_dir(root, first, dry_run=False) == run_dir.StagingSweep(
             first, run_dir.StagingOutcome.SKIPPED, run_dir.StagingSkip.HELD)
-        assert _tree(root) == before
+        assert tree(root) == before
         creator.go()
         assert creator.next()["done"][-1] == ["hold"]
         _built_run(root)
@@ -1654,11 +1643,11 @@ def test_a_staging_directory_left_by_a_killed_creator_is_cleared_and_a_dry_run_l
         first = creator.next()["name"]
         creator.proc.kill()
         creator.proc.wait(timeout=_TIMEOUT_S)
-        before = _tree(root)
-        assert before == {first: None, f"{first}/run_meta.json": b"meta", f"{first}/run_state.json": b"state"}
+        before = tree(root)
+        assert before == {".": Dir(), first: Dir(), f"{first}/run_meta.json": File(b"meta"), f"{first}/run_state.json": File(b"state")}
         assert run_dir.sweep_staging_dir(root, first, dry_run=True) == run_dir.StagingSweep(
             first, run_dir.StagingOutcome.WOULD_REMOVE)
-        assert _tree(root) == before
+        assert tree(root) == before
         assert run_dir.sweep_staging_dir(root, first, dry_run=False) == run_dir.StagingSweep(first, run_dir.StagingOutcome.REMOVED)
         assert os.listdir(root) == []
     finally:

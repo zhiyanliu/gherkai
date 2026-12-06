@@ -1059,7 +1059,7 @@ def _local_outputs(root: Path, run_id: str, outcome: Outcome, result_store) -> N
     manifest = (run_dir / "manifest.json").read_bytes()
     outcome.stored.append(manifest)
     outcome.report_index = strict_json(manifest)["report_index"]
-    outcome.html.append((run_dir / "index.html").read_text(encoding="utf-8"))
+    outcome.html.append((run_dir / "index.html").read_bytes().decode("utf-8"))
 
 
 def _explain_recovered(meta: RunMeta, records: list[EventRecord], state: RunState) -> None:

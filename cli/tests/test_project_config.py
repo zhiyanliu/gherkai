@@ -19,9 +19,9 @@ from gherkai_cli import settings
 from gherkai_cli import device_selection as devsel
 from gherkai_runtime import compose
 
-from _exits import Exit, WorkerExit, cli_exit, json_doc, json_lines, process_exit
+from _exits import Exit, WorkerExit, cli_exit, json_doc, json_lines, process_exit, spawns
 from _inline_children import inline_children  # noqa: F401 —— 夹具：submit 启动的后台进程在线程里执行
-from test_main import _fake_locator, _fake_schedule_factory, _no_provider, _record_spawns
+from test_main import _argv_of, _fake_locator, _fake_schedule_factory, _no_provider
 from test_doctor_sides import _LOCAL_ENGINES, _NO_CONFIG, _NO_CREDENTIALS, _REGION_FROM_ENV
 from _doctor_rows import doc as _doctor_doc
 from _exits import cli_exit
@@ -216,9 +216,9 @@ def test_config_file_that_is_not_utf8_is_rejected_at_the_entry_like_invalid_toml
     argv = (["doctor", "--json"] if command == "doctor --json" else _ARGV_PER_CONFIG_COMMAND[command]) + (
         ["--config", str(cfg)] if given == "flag" else [])
     log = _recording_workers(tmp_path, monkeypatch)
-    spawned = _record_spawns(monkeypatch)
-    got = cli_exit(argv)
-    assert (got, spawned, log.exists()) == (Exit(2, "", f"配置文件 {cfg.resolve()}{_NOT_UTF8.format(n=10)}"), [], False)
+    with spawns() as spawned:
+        got = cli_exit(argv)
+        assert (got, _argv_of(spawned), log.exists()) == (Exit(2, "", f"配置文件 {cfg.resolve()}{_NOT_UTF8.format(n=10)}"), [], False)
 
 
 @pytest.mark.parametrize("command", _WORKER_ASKING_COMMANDS)
@@ -231,13 +231,13 @@ def test_commands_that_ask_the_worker_spawn_the_recording_worker_when_the_config
     _feature(tmp_path)
     cfg = _toml(tmp_path, "[common]\n", name="ok.toml")
     log = _recording_workers(tmp_path, monkeypatch)
-    spawned = _record_spawns(monkeypatch)
-    cli_exit(_ARGV_PER_CONFIG_COMMAND[command] + ["--config", str(cfg)])
-    engines = ("midscene", "novaact") if command in ("doctor", "list-engines") else ("novaact",)
-    script = str(tmp_path / "recording_worker.py")
-    assert (spawned, json_lines(log.read_text(encoding="utf-8"))) == (
-        [[sys.executable, script, str(log), engine, "--capabilities"] for engine in engines],
-        [[engine, "--capabilities"] for engine in engines])
+    with spawns() as spawned:
+        cli_exit(_ARGV_PER_CONFIG_COMMAND[command] + ["--config", str(cfg)])
+        engines = ("midscene", "novaact") if command in ("doctor", "list-engines") else ("novaact",)
+        script = str(tmp_path / "recording_worker.py")
+        assert (_argv_of(spawned), json_lines(log.read_text(encoding="utf-8"))) == (
+            [[sys.executable, script, str(log), engine, "--capabilities"] for engine in engines],
+            [[engine, "--capabilities"] for engine in engines])
 
 
 @pytest.mark.parametrize("command", sorted(_ARGV_PER_CONFIG_COMMAND))
@@ -1157,8 +1157,6 @@ def test_arn_check_only_looks_at_service_and_resource_type_segments(tmp_path, mo
 def test_invalid_grace_or_failed_engine_self_description_is_rejected_before_any_aws_call(tmp_path, monkeypatch, capsys):
     """本机后端的账号比对（STS）与安装包上传排在 run 的 --grace 校验、submit 向引擎问停止宽限之后：配置错或引擎自述失败的 run 不该
     先上传再被拒，submit 也不启动后台推进进程。"""
-    import subprocess
-
     monkeypatch.chdir(tmp_path)
     _android_env(monkeypatch)
     monkeypatch.delenv("GHERKAI_APP_BUCKET", raising=False)
@@ -1168,20 +1166,20 @@ def test_invalid_grace_or_failed_engine_self_description_is_rejected_before_any_
 
     sts_calls = []
     monkeypatch.setattr(compose, "probe_aws_identity", lambda **kw: sts_calls.append(1))  # 记次数：抛 AssertionError 会被当成「核对失败」吞掉
-    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: (_ for _ in ()).throw(AssertionError("不该启动后台推进进程")))
-    monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
-    feat = _feature(tmp_path, APP_FEATURE_TWO_SCOPES)
-    assert m.main(["run", str(feat), "--no-report", "--grace", "0"]) == 2
-    assert "--grace" in capsys.readouterr().err and s3.uploads == [] and sts_calls == []
+    with spawns(refuse="不该启动后台推进进程"):
+        monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
+        feat = _feature(tmp_path, APP_FEATURE_TWO_SCOPES)
+        assert m.main(["run", str(feat), "--no-report", "--grace", "0"]) == 2
+        assert "--grace" in capsys.readouterr().err and s3.uploads == [] and sts_calls == []
 
-    def self_description_fails(engine, *, cli_version):
-        raise RuntimeError("worker 没有在时限内答出能力自述")
+        def self_description_fails(engine, *, cli_version):
+            raise RuntimeError("worker 没有在时限内答出能力自述")
 
-    monkeypatch.setattr(compose, "engine_min_grace", self_description_fails)
-    assert m.main(["submit", str(feat), "--report-dir", str(tmp_path / "r")]) == 2
-    err = capsys.readouterr().err
-    assert "worker 没有在时限内答出能力自述" in err  # 停在问停止宽限这一步
-    assert s3.uploads == [] and sts_calls == [] and not (tmp_path / "r").exists()
+        monkeypatch.setattr(compose, "engine_min_grace", self_description_fails)
+        assert m.main(["submit", str(feat), "--report-dir", str(tmp_path / "r")]) == 2
+        err = capsys.readouterr().err
+        assert "worker 没有在时限内答出能力自述" in err  # 停在问停止宽限这一步
+        assert s3.uploads == [] and sts_calls == [] and not (tmp_path / "r").exists()
 
 
 def test_first_upload_failure_exits_2_with_product_message(tmp_path, monkeypatch, capsys):
@@ -1257,6 +1255,7 @@ def test_cloud_tunnel_daemon_reads_the_run_with_the_values_submit_resolved(tmp_p
     import threading
 
     from test_backend_cloud import ORIGIN, _install_fake_tunnel, _patch_cloud_handles
+    from test_tunnel_cli import _daemon_logs_with_times_elided, _watched_to_the_end
 
     monkeypatch.chdir(tmp_path)
     _toml(tmp_path, "[common]\nregion = 'eu-west-1'\nprofile = 'team'\n[cloud]\nprefix = 'team-'\n")
@@ -1287,7 +1286,7 @@ def test_cloud_tunnel_daemon_reads_the_run_with_the_values_submit_resolved(tmp_p
     run_id = capsys.readouterr().out.strip()
     assert opened_by_daemon == [("team-runs", "eu-west-1", "team")]
     child = inline_children.only()
-    assert child.notes[-1] == f"run {run_id} 已结束（passed），隧道已关闭"
+    assert _daemon_logs_with_times_elided() == _watched_to_the_end(run_id)
     assert child.returncode == 0 and service.closed
 
 

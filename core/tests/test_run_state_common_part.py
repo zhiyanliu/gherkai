@@ -32,7 +32,7 @@ from gherkai_core.serialize import (
 
 # 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import Raised, aws_requests, opened_files, typed  # noqa: E402
+from _exits import Raised, aws_requests, file_ops, typed  # noqa: E402
 
 
 def _exit(call, *args, **kwargs):
@@ -715,7 +715,7 @@ def test_a_commit_with_bad_arguments_is_rejected_before_the_run_is_found_finishe
     store, raw = remote if cloud else local
     before = raw()
     requests = aws_requests(monkeypatch)
-    with opened_files(tmp_path) as opens:
+    with file_ops(tmp_path) as opens:
         got = _exit(store.commit_job_states, "r", bad, ended_at="t")
     assert (got, list(requests), opens) == (Raised(ValueError, message), [], [])
     assert typed(raw()) == typed(before)

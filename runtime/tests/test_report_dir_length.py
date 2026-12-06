@@ -22,6 +22,9 @@ from gherkai_core.persist import initial_run_state
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose, settle
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Dir, File, Link, tree  # noqa: E402
+
 
 def _path_of(base: Path, total: int) -> Path:
     """base（解析之后）之下按文件系统编码恰好 total 字节的路径，各层名字不超过 200 字节；不建任何目录。"""
@@ -38,10 +41,6 @@ def _path_of(base: Path, total: int) -> Path:
     path = base.joinpath(*parts)
     assert len(os.fsencode(str(path))) == total
     return path
-
-
-def _tree(root: Path) -> list[str]:
-    return sorted(str(p.relative_to(root)) for p in root.rglob("*"))
 
 
 def test_the_limit_is_the_events_db_path_limit_less_what_the_product_appends():
@@ -103,7 +102,7 @@ def test_one_byte_more_than_the_limit_is_rejected_and_nothing_is_created(tmp_pat
     assert compose.report_dir_too_long(at_limit) is None
     assert compose.report_dir_too_long(over) == compose.ReportDirPathTooLong(
         path=str(over), total_bytes=471, limit_bytes=470)
-    assert _tree(tmp_path) == []
+    assert tree(tmp_path) == {".": Dir()}
 
 
 def test_a_name_too_long_right_under_an_existing_dir_is_rejected(tmp_path):
@@ -116,7 +115,7 @@ def test_a_name_too_long_right_under_an_existing_dir_is_rejected(tmp_path):
         os.open(report_dir, os.O_RDONLY | os.O_DIRECTORY)
     assert e.value.errno == errno.ENAMETOOLONG  # 前提：内核在这一层就答「名字太长」
     assert compose.report_dir_too_long(report_dir) == compose.ReportDirNameTooLong(path=str(report_dir), name=long)
-    assert _tree(tmp_path) == []
+    assert tree(tmp_path) == {".": Dir()}
 
 
 def test_a_name_too_long_under_a_parent_that_does_not_exist_yet_is_rejected(tmp_path):
@@ -128,7 +127,7 @@ def test_a_name_too_long_under_a_parent_that_does_not_exist_yet_is_rejected(tmp_
     with pytest.raises(FileNotFoundError):  # 前提：只打开整条路径查不出
         os.open(report_dir, os.O_RDONLY | os.O_DIRECTORY)
     assert compose.report_dir_too_long(report_dir) == compose.ReportDirNameTooLong(path=str(report_dir), name=long)
-    assert _tree(tmp_path) == []
+    assert tree(tmp_path) == {".": Dir()}
 
 
 def test_an_unrelated_symlink_of_the_same_name_under_the_existing_parent_does_not_mislead(tmp_path):
@@ -141,7 +140,7 @@ def test_an_unrelated_symlink_of_the_same_name_under_the_existing_parent_does_no
     assert e.value.errno == errno.ENAMETOOLONG  # 前提：跟随这个链接得到的是「名字太长」
     report_dir = base / "missing" / "alias" / "reports"
     assert compose.report_dir_too_long(report_dir) is None
-    assert _tree(tmp_path) == ["alias"]
+    assert tree(tmp_path) == {".": Dir(), "alias": Link("x" * 256)}
 
 
 def test_a_level_of_one_hundred_chinese_characters_is_answered_by_the_filesystem(tmp_path):
@@ -161,7 +160,7 @@ def test_a_level_of_one_hundred_chinese_characters_is_answered_by_the_filesystem
 def test_an_existing_report_dir_and_short_new_levels_pass(tmp_path):
     assert compose.report_dir_too_long(tmp_path.resolve()) is None
     assert compose.report_dir_too_long(tmp_path.resolve() / "a" / "b" / "c") is None
-    assert _tree(tmp_path) == []
+    assert tree(tmp_path) == {".": Dir()}
 
 
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root 不受目录权限限制")
@@ -178,4 +177,4 @@ def test_failures_other_than_length_are_left_to_the_later_steps(tmp_path):
         assert compose.report_dir_too_long(closed / "x" / ("n" * 256)) is None
     finally:
         os.chmod(closed, 0o700)
-    assert _tree(tmp_path) == ["closed", "file"]
+    assert tree(tmp_path) == {".": Dir(), "closed": Dir(), "file": File(b"x")}

@@ -886,7 +886,7 @@ def test_non_utf8_worker_output_is_replaced_and_does_not_stall(to_file, tmp_path
     assert types == ["scope_started", "scope_done"]
     if sink is not None:
         sink.close()
-        log = (tmp_path / "worker.log").read_text(encoding="utf-8")
+        log = (tmp_path / "worker.log").read_bytes().decode("utf-8")
     else:
         log = capsys.readouterr().err
     assert "[worker s:out] bad \ufffd\ufffd bytes\n" in log

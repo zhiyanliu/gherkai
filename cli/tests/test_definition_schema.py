@@ -27,8 +27,8 @@ from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
 from gherkai_runtime import data_versions as _dv
 from gherkai_runtime import detached
 
-from _exits import (AwsRequest, Exit, FileOpen, Table, Tree, aws_requests, cli_exit, installed_as, json_doc, opened_files,
-                    parse_output, typed)
+from _exits import (AwsRequest, Exit, FileOp, Table, Tree, aws_requests, cli_exit, file_ops, installed_as, json_doc,
+                    parse_output, tree, typed)
 from _inline_children import inline_children  # noqa: F401 —— 夹具：本机 submit 启动的后台推进进程在线程里执行
 from test_backend_cloud import _write_feature
 from test_main import _fake_schedule_factory, advanced  # noqa: F401 —— advanced 是夹具
@@ -117,7 +117,7 @@ def test_fresh_run_writes_current_schema_and_status_explain_read_it(tmp_path, mo
     与 explain 照常读它，出口整份是已结束为 passed 的那个 run 的显示。"""
     _fixed_clock_and_tokens(monkeypatch)
     reports, run_id = _seed_local_run(tmp_path, monkeypatch)
-    written = json_doc((reports / run_id / "run_meta.json").read_text(encoding="utf-8"), end="")
+    written = json_doc((reports / run_id / "run_meta.json").read_bytes().decode("utf-8"), end="")
     assert (run_id, written) == (_FIXED_RUN_ID, _demo_definition(tmp_path / "demo.feature"))
     for view in ("status", "explain"):
         got = cli_exit([view, run_id, "--report-dir", str(reports)])
@@ -136,7 +136,7 @@ def test_local_submit_records_this_cli_worker_protocol_in_the_definition(tmp_pat
     assert got == Exit(0, f"{_FIXED_RUN_ID}\n", "plan: 1 job(s)  (default_engine=novaact)\n"
                                                 f"已提交（本机后台推进中）。查进度：gherkai status {_FIXED_RUN_ID} --backend local "
                                                 f"--report-dir {reports.resolve()}\n")
-    assert json_doc((reports / _FIXED_RUN_ID / "run_meta.json").read_text(encoding="utf-8"), end="") == _demo_definition(feature)
+    assert json_doc((reports / _FIXED_RUN_ID / "run_meta.json").read_bytes().decode("utf-8"), end="") == _demo_definition(feature)
     scope = f"{feature}:2"
     assert typed(advanced) == typed([RunMeta(
         run_id=_FIXED_RUN_ID, created_at="2030-01-01T00:00:00+00:00", deadline_at="2030-01-01T00:25:10+00:00",
@@ -349,12 +349,6 @@ def _the_passed_run_shown(view: str, tmp_path: Path, run_id: str) -> tuple:
         "recovered_steps": 0}]}, ""
 
 
-def _run_files(reports: Path, run_id: str) -> dict[str, bytes]:
-    """run 目录里每个文件（含子目录里的）的字节，按相对路径。"""
-    d = reports / run_id
-    return {p.relative_to(d).as_posix(): p.read_bytes() for p in sorted(d.rglob("*")) if p.is_file()}
-
-
 # 本机查看与等待的六种入口（ADR 0037 决策 7「各入口比什么」表「查看」一行）
 _LOCAL_VIEWS = {"status": ["status"], "status-json": ["status", "--json"], "status-wait": ["status", "--wait"],
                 "status-wait-json": ["status", "--wait", "--json"], "explain": ["explain"], "explain-json": ["explain", "--json"]}
@@ -377,10 +371,10 @@ def _recorded_sleeps(monkeypatch) -> list[float]:
     return sleeps
 
 
-def _only_the_header_opened(run_id: str) -> list[FileOpen]:
+def _only_the_header_opened(run_id: str) -> list[FileOp]:
     """查看命令遇到别的格式写出的 run 时，报告目录之下的整份打开序列：边界检查打开报告目录本身，再只读一次这个 run 的 run_meta.json，
     运行态与判定明细一次都不打开（ADR 0037 决策 7「各入口比什么」表「查看」一行：读任何别的东西之前先比号）。"""
-    return [FileOpen(".", "r"), FileOpen(f"{run_id}/run_meta.json", "r")]
+    return [FileOp("opendir", ".", "O_RDONLY"), FileOp("open", f"{run_id}/run_meta.json", "O_RDONLY")]
 
 
 # 本机 run 的三种进度与配给它们的入口：已结束；未结束（后台执行、run 与 job 都在执行）而执行它的进程已退出（生命期锁已放开）；同样未结束
@@ -407,12 +401,12 @@ def test_a_local_run_in_another_format_exits_2_with_one_sentence_before_reading_
     if progress == "advancer-exited":
         lock_holder.close_all()
     _rewrite_schema(reports, run_id, version, cli_version="9.9.0")
-    before = _run_files(reports, run_id)
+    before = tree(reports / run_id)
     sleeps = _recorded_sleeps(monkeypatch)
     cmd, *flags = _LOCAL_VIEWS[view]
-    with opened_files(reports) as opens:
+    with file_ops(reports) as opens:
         got = cli_exit([cmd, run_id, *flags, "--report-dir", str(reports)])
-    assert (got, opens, _run_files(reports, run_id), sleeps) == (Exit(
+    assert (got, opens, tree(reports / run_id), sleeps) == (Exit(
         2, "", f"run {run_id} 的记录格式版本是 {found}（由 gherkai 9.9.0 写出），本机 gherkai 1.5.0 读写的是 2，没有读取它的其余记录。"
                "数据版本相同的两方才能一起使用。\n"), _only_the_header_opened(run_id), before, [])
 
@@ -463,12 +457,12 @@ def test_a_writer_version_or_local_release_that_cannot_be_had_is_written_as_unkn
     installed_as(monkeypatch, release)
     reports, run_id = _seed_local_run(tmp_path, monkeypatch)
     _rewrite_schema(reports, run_id, 3, cli_version=writer)
-    before = _run_files(reports, run_id)
+    before = tree(reports / run_id)
     sleeps = _recorded_sleeps(monkeypatch)
     cmd, *flags = _LOCAL_VIEWS[view]
-    with opened_files(reports) as opens:
+    with file_ops(reports) as opens:
         got = cli_exit([cmd, run_id, *flags, "--report-dir", str(reports)])
-    assert (got, opens, _run_files(reports, run_id), sleeps) == (Exit(
+    assert (got, opens, tree(reports / run_id), sleeps) == (Exit(
         2, "", f"run {run_id} 的记录格式版本是 3（{written}），{local}，没有读取它的其余记录。数据版本相同的两方才能一起使用。\n"),
         _only_the_header_opened(run_id), before, [])
 
@@ -572,7 +566,7 @@ def test_schema_gate_runs_before_the_state_file_is_parsed(tmp_path, monkeypatch,
     d = json.loads(state.read_text(encoding="utf-8"))
     d["status"] = "teleported"
     state.write_text(json.dumps(d), encoding="utf-8")
-    with opened_files(reports) as opens:
+    with file_ops(reports) as opens:
         got = cli_exit([cmd, run_id, "--report-dir", str(reports)])
     assert got == Exit(
         2, "", f"run {run_id} 的记录格式版本是 3（由 gherkai 9.9.0 写出），本机 gherkai 1.5.0 读写的是 2，没有读取它的其余记录。"

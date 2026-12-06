@@ -63,7 +63,7 @@ def test_concurrent_reader_never_sees_empty_or_truncated_text(tmp_path):
     assert stats["reads"] >= 10, stats  # 读者确实在写的期间反复读到了（否则本用例空转）
     assert stats["empty"] == 0, stats      # truncate 窗口：write_text 写法在此处会计出非 0
     assert stats["truncated"] == 0, stats  # 写了一半的页面
-    assert path.read_text(encoding="utf-8") == _page(299)
+    assert path.read_bytes().decode("utf-8") == _page(299)
     assert not list(tmp_path.glob("*.tmp"))
 
 
@@ -72,9 +72,9 @@ def test_json_round_trip_and_default_mode_readable_by_others(tmp_path):
     而 tmp 文件本身是 0600——不显式 chmod 就会静默变 owner-only。"""
     path = tmp_path / "manifest.json"
     atomic_write_json(path, {"schema_version": 1, "中文": ["a", 2]})
-    assert json_doc(path.read_text(encoding="utf-8"), end="") == {"schema_version": 1, "中文": ["a", 2]}
-    assert path.read_text(encoding="utf-8").startswith("{\n  ")  # indent=2，与全仓落盘口径一致
-    assert "中文" in path.read_text(encoding="utf-8")            # ensure_ascii=False
+    assert json_doc(path.read_bytes().decode("utf-8"), end="") == {"schema_version": 1, "中文": ["a", 2]}
+    assert path.read_bytes().decode("utf-8").startswith("{\n  ")  # indent=2，与全仓落盘口径一致
+    assert "中文" in path.read_bytes().decode("utf-8")            # ensure_ascii=False
     assert path.stat().st_mode & 0o044, oct(path.stat().st_mode & 0o777)
 
 
@@ -96,7 +96,7 @@ def test_target_name_at_name_max_still_writable(tmp_path):
     path = tmp_path / ("x" * (name_max - len(".json")) + ".json")
     assert len(path.name) == name_max, len(path.name)
     atomic_write_json(path, {"scope_id": "顶到上限的落点名"})
-    assert json_doc(path.read_text(encoding="utf-8"), end="") == {"scope_id": "顶到上限的落点名"}
+    assert json_doc(path.read_bytes().decode("utf-8"), end="") == {"scope_id": "顶到上限的落点名"}
     assert not list(tmp_path.glob("*.tmp"))
 
 

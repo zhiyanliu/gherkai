@@ -370,14 +370,15 @@ _COPY_PAYLOAD_DROPPING_ROLE = ("payload = {k: v for k, v in td.items() if k not 
 
 def _injected_mirror(tmp_path, *, drop_role_in_copy: bool = False):
     """注入手段：把装置（harness.py、conftest.py）与测试文件按仓库里的相对路径复制进 tmp_path，在测试文件副本末尾追加
-    `_INJECTED`，返回副本的根目录。测试文件按相对路径导入的两个辅助（部署命令从命令行入口进入的装置与它用的出口辅助）一并复制。
+    `_INJECTED`，返回副本的根目录。测试文件与装置按相对路径导入的三个辅助（部署命令从命令行入口进入的装置、它用的出口辅助与各包共用的
+    测试环境）一并复制。
     对副本执行装置，仓库里的装置与测试文件都不改动；装置本身没有任何故障注入开关，
     注入只存在于这份临时副本里，对真实账户执行仓库里的装置时不可能被触发。副本外没有 pyproject.toml，命令行另给超时。
     `drop_role_in_copy` 另把被测代码的包复制进副本，变异它从模板复制 revision 的那一行（漏掉 executionRoleArn），
     执行时经 PYTHONPATH 让副本里的包先于仓库里的包被导入（见 `_run_injected`）。"""
     root = tmp_path / "mirror"
     for rel in ("tools/workers_real_aws/harness.py", "tools/workers_real_aws/conftest.py", ORIGINAL,
-                "deploy_aws/tests/_deploy_exits.py", "cli/tests/_exits.py"):
+                "deploy_aws/tests/_deploy_exits.py", "cli/tests/_exits.py", "cli/tests/_test_environment.py"):
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO / rel, root / rel)
     with (root / ORIGINAL).open("a", encoding="utf-8") as fh:

@@ -4,8 +4,7 @@
 `tunnel._import_sdk` 换成一个记录调用并抛错的函数：生产代码只经它导入 SDK，被调用即说明某个用例走到了真实的 SDK；抛出的
 AssertionError 可能被调用方的宽泛异常处理吞掉，所以收尾时另按调用次数判失败。夹具本身不导入 SDK。
 
-要用假 SDK 的用例经 `NgrokTunnel(load_sdk=...)` 注入，或自己对 `tunnel._import_sdk` 打桩（覆盖这里的替身）。同时去掉环境变量
-NGROK_AUTHTOKEN：用例的结果不随运行测试的机器有没有令牌而变。
+要用假 SDK 的用例经 `NgrokTunnel(load_sdk=...)` 注入，或自己对 `tunnel._import_sdk` 打桩（覆盖这里的替身）。
 
 **本机 run 目录**（ADR 0054 决策三、四）：
 - `lock_holder`：要建 run 的 `LocalRunStore` 与 `compose.build_local_stores` 传入它。它收下持生命期锁的描述符、用例结束时关闭；
@@ -13,16 +12,23 @@ NGROK_AUTHTOKEN：用例的结果不随运行测试的机器有没有令牌而�
 - `_host_independent_filesystem_type`（autouse）：把边界检查取文件系统类型的那一步换成本平台清单的第一项，结论不依赖宿主的
   文件系统。带 `real_filesystem` 标记的用例不替换；本平台不在清单里、或宿主的系统临时目录所在的类型取到了而不在清单里时跳过，
   判断不了时照常执行（那多半是取法本身坏了，跳过会把它藏起来）。规则与 core 的测试夹具相同。
+
+**每条用例都生效的环境布置**（凭证与 AWS 配置文件、实例元数据、项目配置与隧道令牌的环境变量、颜色与宽度）与测试用的持有者
+`ClosingLockHolder` 在各包共用的 cli/tests/_test_environment.py，这里导入它的夹具：命令行入口在这里与在 cli 的测试里拿到的环境相同。
 """
 from __future__ import annotations
 
-import os
 import sys
+from pathlib import Path
 
 import pytest
 
 from gherkai_core.adapters.run_store import run_dir
 from gherkai_runtime import tunnel
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _test_environment import (ClosingLockHolder, _empty_aws_file, _no_real_aws_credentials,  # noqa: E402,F401 —— 共用的环境布置
+                               _no_settings_from_the_environment, _presentation_is_environment_independent)
 
 
 @pytest.fixture(autouse=True)
@@ -34,28 +40,9 @@ def _no_real_tunnel_sdk(monkeypatch):
         raise AssertionError("测试不应导入真实的隧道 SDK：请经 NgrokTunnel(load_sdk=...) 注入假 SDK")
 
     monkeypatch.setattr(tunnel, "_import_sdk", _guarded_import_sdk)
-    monkeypatch.delenv("NGROK_AUTHTOKEN", raising=False)
     yield
     if calls:
         pytest.fail(f"用例导入了真实的隧道 SDK（{len(calls)} 次）：请经 NgrokTunnel(load_sdk=...) 注入假 SDK")
-
-
-class ClosingLockHolder:
-    """测试用的持有者：记下收到的描述符，用例结束时由夹具关闭（锁随之放开）。"""
-
-    def __init__(self) -> None:
-        self.fds: list[int] = []
-
-    def hold(self, fd: int) -> None:
-        self.fds.append(fd)
-
-    def close_all(self) -> None:
-        for fd in self.fds:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        self.fds.clear()
 
 
 @pytest.fixture

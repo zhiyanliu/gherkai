@@ -18,6 +18,7 @@ import pytest
 
 import gherkai_cli.__main__ as m
 
+from _exits import tree
 from test_main import _fake_schedule_factory, _write_feature
 from test_tunnel_cli import _isolated_child_env
 
@@ -41,10 +42,6 @@ def _too_long(path: Path, total: int) -> str:
             f"事件库与产物都放在它下面，路径再长就建不出或打不开。{HOW}")
 
 
-def _everything_under(root: Path) -> list[str]:
-    return sorted(str(p.relative_to(root)) for p in root.rglob("*"))
-
-
 def _six_commands(feature: Path, report_dir: Path) -> dict[str, list[str]]:
     rid = "20300101T000000Z-aaaaaa"
     loc = ["--report-dir", str(report_dir)]
@@ -60,14 +57,14 @@ def test_six_commands_refuse_a_report_dir_one_byte_over_the_limit_in_real_proces
     feature = _write_feature(work)
     report_dir = _path_of(tmp_path / "long", LIMIT + 1)
     env = _isolated_child_env(work)
-    before = _everything_under(tmp_path)
+    before = tree(tmp_path)
     for name, argv in _six_commands(feature, report_dir).items():
         proc = subprocess.run([sys.executable, "-P", "-m", "gherkai_cli", *argv], cwd=work, env=env, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=120)
         assert (proc.returncode, proc.stdout) == (2, ""), (name, proc.stderr)
         assert "Traceback" not in proc.stderr and "plan:" not in proc.stderr, (name, proc.stderr)
         assert proc.stderr.splitlines()[-1] == _too_long(report_dir, LIMIT + 1), name
-        assert _everything_under(tmp_path) == before, name
+        assert tree(tmp_path) == before, name
     assert not (tmp_path / "long").exists()
 
 
@@ -151,7 +148,7 @@ def test_run_and_submit_refuse_a_report_dir_that_is_not_utf8_given_as_bytes_in_r
     report_dir = os.fsencode(str(tmp_path.resolve())) + b"/\xff/reports"
     shown = f"{tmp_path.resolve()}/\\xff/reports"
     env = _isolated_child_env(work)
-    before = _everything_under(tmp_path)
+    before = tree(tmp_path)
     rid = "20300101T000000Z-aaaaaa"
     for argv in (["run", str(feature)], ["submit", str(feature)], ["status", rid], ["explain", rid]):
         proc = subprocess.run([sys.executable, "-P", "-m", "gherkai_cli", *argv, "--report-dir", report_dir], cwd=work, env=env,
@@ -163,7 +160,7 @@ def test_run_and_submit_refuse_a_report_dir_that_is_not_utf8_given_as_bytes_in_r
             assert last == _not_utf8(shown), argv
         else:
             assert last.startswith(f"未找到 run：{rid}") and "UTF-8" not in proc.stderr, (argv, proc.stderr)
-        assert _everything_under(tmp_path) == before, argv
+        assert tree(tmp_path) == before, argv
 
 
 def test_viewing_commands_no_report_and_the_cloud_backend_do_not_check_utf8(tmp_path, monkeypatch, capsys):

@@ -18,10 +18,12 @@
 - `_host_independent_filesystem_type`（autouse）：把边界检查取文件系统类型的那一步换成本平台清单的第一项，结论不依赖宿主的
   文件系统。带 `real_filesystem` 标记的用例不替换（起真实子进程的用例，子进程里没有这个替换）；本平台不在清单里、或宿主的系统
   临时目录取到的类型不在清单里时跳过，判断不了时照常执行（那多半是取法本身坏了，跳过会把它藏起来）。
+
+**每条用例都生效的环境布置**（凭证与 AWS 配置文件、实例元数据、项目配置与隧道令牌的环境变量、颜色与宽度）与测试用的持有者
+`ClosingLockHolder` 在各包共用的 `_test_environment.py`，这里导入它的夹具。
 """
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
 
@@ -31,23 +33,8 @@ from gherkai_core.adapters.run_store import run_dir
 from gherkai_runtime import compose
 
 from _fake_worker import fake_query_capabilities
-
-
-class ClosingLockHolder:
-    """测试用的持有者：记下收到的描述符，用例结束时由夹具关闭（锁随之放开）。生产用的持有者没有放开锁的方法。"""
-
-    def __init__(self) -> None:
-        self.fds: list[int] = []
-
-    def hold(self, fd: int) -> None:
-        self.fds.append(fd)
-
-    def close_all(self) -> None:
-        while self.fds:
-            try:
-                os.close(self.fds.pop())
-            except OSError:
-                pass
+from _test_environment import (ClosingLockHolder, _empty_aws_file, _no_real_aws_credentials,  # noqa: F401 —— 各包共用的环境布置
+                               _no_settings_from_the_environment, _presentation_is_environment_independent)
 
 
 @pytest.fixture(autouse=True)
@@ -89,7 +76,7 @@ def _no_real_tunnel_sdk(monkeypatch):
     SDK；抛出的 AssertionError 可能被调用方的宽泛异常处理吞掉，所以收尾时另按调用次数判失败。夹具本身不导入 SDK。
 
     要隧道的用例把假的隧道服务登记进 `tunnel.PROVIDERS`，或经 `NgrokTunnel(load_sdk=...)` / 自己对 `tunnel._import_sdk` 打桩注入假
-    SDK（覆盖这里的替身）。同时去掉环境变量 NGROK_AUTHTOKEN：用例的结果不随运行测试的机器有没有令牌而变。"""
+    SDK（覆盖这里的替身）。环境变量 NGROK_AUTHTOKEN 由共用的 `_no_settings_from_the_environment` 去掉。"""
     from gherkai_runtime import tunnel
 
     calls: list[str] = []
@@ -99,55 +86,9 @@ def _no_real_tunnel_sdk(monkeypatch):
         raise AssertionError("测试不应导入真实的隧道 SDK：请登记假的隧道服务，或经 NgrokTunnel(load_sdk=...) 注入假 SDK")
 
     monkeypatch.setattr(tunnel, "_import_sdk", _guarded_import_sdk)
-    monkeypatch.delenv("NGROK_AUTHTOKEN", raising=False)
     yield
     if calls:
         pytest.fail(f"用例导入了真实的隧道 SDK（{len(calls)} 次）：请登记假的隧道服务，或经 NgrokTunnel(load_sdk=...) 注入假 SDK")
-
-
-_AWS_CREDENTIAL_SOURCES = (
-    "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN",
-    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_AUTHORIZATION_TOKEN",
-    "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME", "AWS_ENDPOINT_URL", "AWS_CREDENTIAL_FILE")
-
-
-@pytest.fixture(scope="session")
-def _empty_aws_file(tmp_path_factory) -> Path:
-    path = tmp_path_factory.mktemp("aws") / "empty"
-    path.write_text("", encoding="utf-8")
-    return path
-
-
-@pytest.fixture(autouse=True)
-def _no_real_aws_credentials(request, monkeypatch, _empty_aws_file):
-    """**测试从不带着运行测试那台机器的 AWS 凭证发请求**：用例只替换组合根里建句柄的那一步（如 `compose.build_cloud_stores`），生产 code
-    一旦绕开它自己建句柄，凭证链就会取到本机的配置文件、环境变量里的密钥或实例元数据端点，请求发到真实 AWS。这里把这些来源都去掉：
-    配置文件与凭证文件指向空文件，去掉 profile 名、密钥、容器与 web identity 凭证的环境变量和端点覆盖，关掉实例元数据端点。绕开替换的
-    code 因此在发请求之前就以「没有凭证」失败，不会连到 AWS。
-
-    要凭证的用例自己设（moto 的用例在它的夹具里盖上假凭证，晚于这里执行、覆盖这里的设置）；带 `integration` 标记、连真实 AWS 的用例
-    不替换。
-
-    region 同样不取执行测试那台机器的设置：环境变量 AWS_REGION 固定为 us-east-1、AWS_DEFAULT_REGION 去掉。查本机的 doctor 也核 region
-    （必修，ADR 0041 决策四 `aws` 一条），不固定的话它的退出码随机器有没有设 region 而变。要别的 region 或要没有 region 的用例自己设或
-    去掉。"""
-    if request.node.get_closest_marker("integration") is not None:
-        return
-    for name in _AWS_CREDENTIAL_SOURCES:
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
-    monkeypatch.setenv("AWS_REGION", "us-east-1")
-    monkeypatch.setenv("AWS_CONFIG_FILE", str(_empty_aws_file))
-    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(_empty_aws_file))
-    monkeypatch.setenv("BOTO_CONFIG", str(_empty_aws_file))  # 不设时 SDK 读 ~/.boto，那里的凭证同样取得到
-    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
-
-
-@pytest.fixture(autouse=True)
-def _no_project_config_from_the_environment(monkeypatch):
-    """用例不读执行测试的机器上经环境变量 `GHERKAI_CONFIG` 指定的项目配置文件：它会另给报告目录、前缀这些值，逐字断言输出的用例
-    结果随之变化。要项目配置文件的用例自己设这个环境变量或给 `--config`；当前目录里的 gherkai.toml 由用例按需切到临时目录来避开。"""
-    monkeypatch.delenv("GHERKAI_CONFIG", raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -161,11 +102,3 @@ def _signal_dispositions_are_restored():
     yield
     for s, handler in saved.items():
         signal.signal(s, handler if handler is not None else signal.SIG_DFL)
-
-
-@pytest.fixture(autouse=True)
-def _presentation_is_environment_independent(monkeypatch):
-    """人读渲染（ADR 0047）不随运行测试的终端变化：固定关色、表格不按终端取宽——否则 `pytest -s` 在真实终端里会因 ANSI 与折行假红。"""
-    from gherkai_runtime import textui
-    monkeypatch.setattr(textui, "use_color", lambda: False)
-    monkeypatch.setattr(textui, "output_width", lambda: textui.NO_WRAP_WIDTH)

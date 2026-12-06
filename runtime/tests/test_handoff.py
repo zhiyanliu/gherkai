@@ -512,7 +512,7 @@ def test_redirect_output_moves_later_output_to_the_log_and_releases_the_capture_
     assert rc == 0, err.decode()
     assert b"before-stdout" in out and b"after" not in out
     assert b"before-stderr" in err and b"after" not in err
-    text = log.read_text(encoding="utf-8")
+    text = log.read_bytes().decode("utf-8")
     for want in ("after-stdout", "after-stderr", "log-fd-closed", "stdin-read:b''", "grandchild-stdout", "released"):
         assert want in text
     assert "before-" not in text

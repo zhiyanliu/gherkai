@@ -28,7 +28,7 @@ from tests.test_stores import _initial_state
 
 # 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import AwsRequest, FileOpen, aws_requests, opened_files, typed  # noqa: E402
+from _exits import AwsRequest, FileOp, aws_requests, file_ops, typed  # noqa: E402
 
 _LIST_INDEX = "status_group-run_id-index"
 _TABLE = "gherkai-runs-listing"
@@ -720,7 +720,7 @@ def test_both_run_stores_give_the_same_rows_and_read_heads_only_until_the_limit_
     local, cloud, _heads, _reads = _seed_both(request, tmp_path, monkeypatch, _ended_records())
     expected = [_ENDED_LISTINGS[run_id] for run_id in listed]
 
-    with opened_files(tmp_path) as opens:
+    with file_ops(tmp_path) as opens:
         on_local = local.list_runs([Status.PASSED], limit=limit)
     requests = aws_requests(monkeypatch)
     on_cloud = cloud.list_runs([Status.PASSED], limit=limit)
@@ -728,10 +728,10 @@ def test_both_run_stores_give_the_same_rows_and_read_heads_only_until_the_limit_
 
     assert typed(on_local) == typed(expected)
     assert typed(on_cloud) == typed(expected)
-    # 各 run 目录的列举先后由文件系统定，所以按打开的集合（含次数）比：八份运行态各一次，列出的 run 的提交记录各一次（r5 没有提交记录，
-    # 打开那一次同样记下）
-    assert sorted(opens) == sorted([FileOpen(f"r{i}/run_state.json", "r") for i in range(2, 10)]
-                                   + [FileOpen(f"{run_id}/run_meta.json", "r") for run_id in listed])
+    # 各 run 目录的列举先后由文件系统定，所以按操作的集合（含次数）比：报告目录列举一次，八份运行态各一次，列出的 run 的提交记录各一次
+    # （r5 没有提交记录，打开那一次同样记下）
+    assert sorted(opens) == sorted([FileOp("scandir", ".")] + [FileOp("open", f"r{i}/run_state.json", "O_RDONLY") for i in range(2, 10)]
+                                   + [FileOp("open", f"{run_id}/run_meta.json", "O_RDONLY") for run_id in listed])
     assert typed(sent) == typed([call for page_limit, after, run_ids in pages
                                    for call in (_group_query("passed", page_limit, after), _listing_read(run_ids))])
 
@@ -773,14 +773,14 @@ def test_both_run_stores_decide_membership_of_undisplayable_rows_by_the_run_stat
     这几条都经 live 分组找到；本机打开过提交记录的正是列出的那些 run。"""
     local, cloud, _heads, _reads = _seed_both(request, tmp_path, monkeypatch, _live_records())
     expected = [_LIVE_LISTINGS[run_id] for run_id in listed]
-    with opened_files(tmp_path) as opens:
+    with file_ops(tmp_path) as opens:
         on_local = local.list_runs(statuses, limit=limit)
     assert typed(on_local) == typed(expected)
     assert typed(cloud.list_runs(statuses, limit=limit)) == typed(expected)
-    # 各 run 目录的列举先后由文件系统定，所以按打开的集合（含次数）比：六份运行态各一次，列出的 run 的提交记录各一次（p0 没有提交记录，
-    # 打开那一次同样记下）
-    assert sorted(opens) == sorted([FileOpen(f"p{i}/run_state.json", "r") for i in range(6)]
-                                   + [FileOpen(f"{run_id}/run_meta.json", "r") for run_id in listed])
+    # 各 run 目录的列举先后由文件系统定，所以按操作的集合（含次数）比：报告目录列举一次，六份运行态各一次，列出的 run 的提交记录各一次
+    # （p0 没有提交记录，打开那一次同样记下）
+    assert sorted(opens) == sorted([FileOp("scandir", ".")] + [FileOp("open", f"p{i}/run_state.json", "O_RDONLY") for i in range(6)]
+                                   + [FileOp("open", f"{run_id}/run_meta.json", "O_RDONLY") for run_id in listed])
 
 
 def test_the_two_run_stores_find_rows_without_a_run_status_by_different_paths(request, tmp_path: Path, monkeypatch):

@@ -120,7 +120,7 @@ def _signal_while_writing_the_output(tmp_path: Path, argv: list[str], *, mark_at
             os.close(w)
         os.close(r)
     assert data[:filled] == b"x" * filled
-    return proc.returncode, data[filled:].decode("utf-8"), err_path.read_text(encoding="utf-8")
+    return proc.returncode, data[filled:].decode("utf-8"), err_path.read_bytes().decode("utf-8")
 
 
 @pytest.mark.real_filesystem

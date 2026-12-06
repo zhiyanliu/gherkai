@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import sys
 import time
@@ -17,7 +18,7 @@ from moto import mock_aws
 
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import data_versions as dv
-from gherkai_runtime import devicefarm
+from gherkai_runtime import devicefarm, textui
 
 from gherkai_deploy_aws.container import ImageInfo
 
@@ -531,13 +532,118 @@ def test_a_stand_in_the_path_lookup_does_not_choose_fails_the_test_before_the_co
         "目录可能不允许执行文件。装置没有执行这条命令，免得调用到机器上真实的 cdk。", [])
 
 
+# 收集期取到的真实现：各包共用的测试环境在用例执行时才把它换成固定的宽度
+_REAL_OUTPUT_WIDTH = textui.output_width
+
+
 @pytest.mark.parametrize("width, cell", [
     (None, "桌面网页、Android 网页、Android 应用（会话上限 60 分钟）"),
     (60, "桌面网页、Androi\nd 网页、Android\n应用（会话上限\n60 分钟）"),
 ], ids=["not_a_terminal", "width_60"])
-def test_the_table_width_is_the_given_one_and_otherwise_does_not_wrap(width, cell):
-    """表格的宽度：不给 `width` 时照常由标准输出是不是终端决定，捕获输出时不折行；给出 60 时表按放得下标识列的最小宽度输出，支持的
-    测试目标一格在格内折行。整份人读输出逐行逐格比（折了行的格以换行连接各行）。"""
+def test_the_table_width_is_the_given_one_and_otherwise_does_not_wrap(monkeypatch, width, cell):
+    """表格的宽度：这条用例撤回共用测试环境固定宽度的替身，宽度由生产的判断取。不给 `width` 时标准输出不是终端（装置在执行期间把它
+    接到临时文件），不折行；给出 60 时表按放得下标识列的最小宽度输出，支持的测试目标一格在格内折行。整份人读输出逐行逐格比（折了行的格
+    以换行连接各行）。"""
+    monkeypatch.setattr(textui, "output_width", _REAL_OUTPUT_WIDTH)
     targets = [*_DESKTOP_WEB, {"device": "android", "ui_kinds": ["web", "app"], "max_session_s": 3600}]
     got = _listed_once(DeployRig(release="1.4.0", width=width), targets=targets)
     assert (got.code, parse_output(got.out), got.err) == (0, _listing("2026-09-08 12:00:00", cell), "")
+
+
+# ── 各包同一套测试环境（cli/tests/_test_environment.py）──────────────────────
+
+# 宿主设下、各包的测试环境要去掉或盖掉的环境变量：凭证来源、region、实例元数据开关、项目配置文件与隧道令牌（三个 AWS 文件另记内容）
+_HOST_SETTINGS = (
+    "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME", "AWS_ENDPOINT_URL", "AWS_CREDENTIAL_FILE",
+    "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_EC2_METADATA_DISABLED", "GHERKAI_CONFIG", "NGROK_AUTHTOKEN")
+
+# 各包的测试目录下执行的探针：记下用例开始时它看到的上面那些环境变量、三个 AWS 文件的内容、凭证链能取到的访问密钥、SDK 不给 region 时
+# 取到的 region 与人读渲染的颜色与宽度
+_PROBE = r'''
+import json, os
+
+KEYS = %r
+
+
+def test_probe():
+    import boto3
+
+    try:
+        from gherkai_runtime import textui
+        presentation = [textui.use_color(), textui.output_width()]
+    except ImportError:
+        presentation = None
+    session = boto3.session.Session()
+    credentials = session.get_credentials()
+    files = {key: open(os.environ[key], "rb").read().decode("utf-8")
+             for key in ("AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "BOTO_CONFIG")}
+    with open(os.environ["PROBE_OUT"], "w", encoding="utf-8") as fh:
+        json.dump({"env": {key: os.environ.get(key) for key in KEYS}, "files": files,
+                   "access_key": credentials.access_key if credentials else None, "region": session.region_name,
+                   "presentation": presentation}, fh)
+''' % (_HOST_SETTINGS,)
+_PACKAGE_TESTS = ("cli/tests", "core/tests", "runtime/tests", "deploy_aws/tests", "engines/novaact/tests")
+_REPO = Path(__file__).resolve().parents[2]
+
+
+def _host_with_credentials(tmp_path: Path) -> dict[str, str]:
+    """一台设了真实凭证与各项设置的机器的环境：`_HOST_SETTINGS` 的每一项都设了宿主的值（profile 名、密钥、容器与 web identity 凭证、
+    端点覆盖、region、打开的实例元数据、项目配置文件与隧道令牌），三个 AWS 文件指向宿主的文件，凭证文件与 BOTO_CONFIG 里各有一份密钥。"""
+    host = tmp_path / "host"
+    host.mkdir()
+    (host / "credentials").write_text("[host]\naws_access_key_id = AKIAHOSTFILE\naws_secret_access_key = s\n", encoding="utf-8")
+    (host / "config").write_text("[profile host]\nregion = eu-west-1\n", encoding="utf-8")
+    (host / "boto").write_text("[Credentials]\naws_access_key_id = AKIAHOSTBOTO\naws_secret_access_key = s\n", encoding="utf-8")
+    (host / "token").write_text("host-web-identity-token", encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("AWS_", "BOTO_", "GHERKAI_", "NGROK_"))}
+    return {**env, "AWS_PROFILE": "host", "AWS_DEFAULT_PROFILE": "host", "AWS_ACCESS_KEY_ID": "AKIAHOSTENV", "AWS_SECRET_ACCESS_KEY": "s",
+            "AWS_SESSION_TOKEN": "host-session", "AWS_SECURITY_TOKEN": "host-security",
+            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "/host", "AWS_CONTAINER_CREDENTIALS_FULL_URI": "http://127.0.0.1:1/host",
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN": "host-authorization", "AWS_WEB_IDENTITY_TOKEN_FILE": str(host / "token"),
+            "AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/host", "AWS_ROLE_SESSION_NAME": "host",
+            "AWS_ENDPOINT_URL": "http://host.invalid", "AWS_CREDENTIAL_FILE": str(host / "credentials"), "AWS_REGION": "eu-west-2",
+            "AWS_DEFAULT_REGION": "eu-west-1", "AWS_EC2_METADATA_DISABLED": "false",
+            "AWS_SHARED_CREDENTIALS_FILE": str(host / "credentials"), "AWS_CONFIG_FILE": str(host / "config"),
+            "BOTO_CONFIG": str(host / "boto"), "GHERKAI_CONFIG": str(host / "gherkai.toml"), "NGROK_AUTHTOKEN": "host-token"}
+
+
+def _probed(tmp_path: Path, package_tests: str, env: dict[str, str]) -> dict:
+    """在仓库的测试装置的副本里（各包的 conftest.py、共用的 _test_environment.py 与 cli 的 conftest 导入的 _fake_worker.py），于
+    package_tests 这个测试目录下执行一次探针，返回它记下的内容。"""
+    import subprocess
+
+    mirror = tmp_path / "mirror"
+    for rel in [f"{d}/conftest.py" for d in _PACKAGE_TESTS] + ["cli/tests/_test_environment.py", "cli/tests/_fake_worker.py"]:
+        (mirror / rel).parent.mkdir(parents=True, exist_ok=True)
+        (mirror / rel).write_bytes((_REPO / rel).read_bytes())
+    probe = mirror / package_tests / "test_probe.py"
+    probe.write_text(_PROBE, encoding="utf-8")
+    out = tmp_path / f"probe-{package_tests.replace('/', '-')}.json"
+    done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(probe)], cwd=mirror,
+                          env={**env, "PROBE_OUT": str(out)}, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          timeout=120)
+    assert done.returncode == 0, done.stdout + done.stderr
+    return json.loads(out.read_bytes().decode("utf-8"))
+
+
+@pytest.mark.parametrize("package_tests", _PACKAGE_TESTS)
+def test_every_package_gives_its_cases_the_same_environment_on_a_machine_with_real_credentials(tmp_path, package_tests):
+    """执行测试的机器设了 AWS 的各种凭证来源（环境变量里的密钥、profile 名、容器与 web identity 凭证、端点覆盖，凭证文件与 BOTO_CONFIG
+    里的密钥）、region、打开的实例元数据、项目配置文件与隧道令牌：各包的测试目录下，用例开始时看到的都是同一份环境：凭证类变量都不在，
+    AWS 的配置文件、凭证文件与 BOTO_CONFIG 指向空文件，实例元数据关掉，AWS_REGION 是 us-east-1、AWS_DEFAULT_REGION 不在（SDK 只读后者，
+    不给 region 时取不到），项目配置文件与隧道令牌的变量都不在，凭证链取不到宿主的任何凭证；有命令行渲染层的包关色、表格不按终端取宽。
+    core 的测试另由它自己的夹具盖上 moto 用的假凭证（testing）与 AWS_DEFAULT_REGION（us-east-1），这是用例自己摆的输入，不是宿主的设置。"""
+    got = _probed(tmp_path, package_tests, _host_with_credentials(tmp_path))
+    fake = package_tests == "core/tests"
+    assert got == {
+        "env": {"AWS_PROFILE": None, "AWS_DEFAULT_PROFILE": None, "AWS_ACCESS_KEY_ID": "testing" if fake else None,
+                "AWS_SECRET_ACCESS_KEY": "testing" if fake else None, "AWS_SESSION_TOKEN": "testing" if fake else None,
+                "AWS_SECURITY_TOKEN": "testing" if fake else None, "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": None,
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI": None, "AWS_CONTAINER_AUTHORIZATION_TOKEN": None,
+                "AWS_WEB_IDENTITY_TOKEN_FILE": None, "AWS_ROLE_ARN": None, "AWS_ROLE_SESSION_NAME": None, "AWS_ENDPOINT_URL": None,
+                "AWS_CREDENTIAL_FILE": None, "AWS_REGION": "us-east-1", "AWS_DEFAULT_REGION": "us-east-1" if fake else None,
+                "AWS_EC2_METADATA_DISABLED": "true", "GHERKAI_CONFIG": None, "NGROK_AUTHTOKEN": None},
+        "files": {"AWS_CONFIG_FILE": "", "AWS_SHARED_CREDENTIALS_FILE": "", "BOTO_CONFIG": ""},
+        "access_key": "testing" if fake else None, "region": "us-east-1" if fake else None, "presentation": [False, 100_000]}

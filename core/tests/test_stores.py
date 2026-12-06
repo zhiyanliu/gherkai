@@ -37,7 +37,7 @@ from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import FileOpen, Raised, opened_files, outcome  # noqa: E402
+from _exits import FileOp, Raised, file_ops, outcome  # noqa: E402
 
 
 def _job_def(scope_id: str, scope_name: str, engine: str) -> Job:
@@ -1190,9 +1190,10 @@ def test_a_local_run_state_without_jobs_is_unreadable_until_finished_and_never_e
                 ("running", "end_run"): Raised(CommonPartUnreadable, "job 清单缺失或形态不对"),
                 ("passed", "load_run_state"): Raised(ValueError, "job 清单缺失或形态不对"),
                 ("passed", "end_run"): False}
-    opened = {"load_run_state": [FileOpen("nojobs/run_state.json", "r")],
-              "end_run": [FileOpen("nojobs/.runstate.lock", "w"), FileOpen("nojobs/run_state.json", "r")]}
-    with opened_files(tmp_path / "runs") as opens:
+    opened = {"load_run_state": [FileOp("open", "nojobs/run_state.json", "O_RDONLY")],
+              "end_run": [FileOp("open", "nojobs/.runstate.lock", "O_WRONLY|O_CREAT|O_TRUNC"),
+                          FileOp("open", "nojobs/run_state.json", "O_RDONLY")]}
+    with file_ops(tmp_path / "runs") as opens:
         got = outcome(calls[call])
     assert (typed(got), opens) == (typed(expected[(status, call)]), opened[call])
     assert path.read_bytes() == before

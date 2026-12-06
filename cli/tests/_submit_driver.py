@@ -4,7 +4,7 @@ Ctrl-C」两条用例启动（ADR 0035 决策 3）。
 用法：`python _submit_driver.py <local|cloud> <工作目录> <放行描述符>`；退出码是 `main` 的返回值。
 
 提交进程是这个真实进程，它收到的 SIGINT 是真实的；其余照进程内用例的替身：后台进程是 `_inline_children` 的线程替身（真实管道，线程里
-执行真实的主体），推进换成什么都不做的函数、不起 worker；能力自述用 `_fake_worker` 的替身；隧道服务是假的，真实的隧道组件被导入即
+执行生产的入口函数），推进换成什么都不做的函数、不起 worker；能力自述用 `_fake_worker` 的替身；隧道服务是假的，真实的隧道组件被导入即
 失败；云端存储是 `test_backend_cloud` 的假句柄。不联网、不连 AWS。run 标识固定为 `test_tunnel_cli.FIXED_RUN_ID`。
 
 本机后端建 run 的锁与边界检查是真实的：这个进程里没有 cli 测试的自动夹具，持有者在这里显式构造成生产用的 `HoldUntilExit`（锁随
@@ -62,6 +62,7 @@ def main(backend: str, work: Path, hold_fd: int) -> int:
     from gherkai_runtime import compose, detached
     from gherkai_runtime import tunnel as gtunnel
 
+    from _exits import spawns
     from _fake_worker import fake_query_capabilities
     from _inline_children import InlineChildren
     from test_backend_cloud import _patch_cloud_handles
@@ -85,8 +86,9 @@ def main(backend: str, work: Path, hold_fd: int) -> int:
     children = InlineChildren(mp)
     sys.stdout = _HoldAfterFirstLine(hold_fd)
     try:
-        rc = m.main([*argv, "--expose-local", ORIGIN])
-        children.settle()
+        with spawns(refuse=children.refuse_before_report):
+            rc = m.main([*argv, "--expose-local", ORIGIN])
+            children.settle()
     finally:
         children.close()
         mp.undo()

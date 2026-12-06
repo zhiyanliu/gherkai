@@ -12,6 +12,10 @@
 DDB 表 schema 见 ADR 0030 决定六：分区键 run_id（HASH）、排序键 item_type（RANGE，值 'META'/'STATE'）。建表责任在
 IaC/组合根、adapter 假定表已存在——单测由 fixture 建（moto 内存表），集成测试假定真表/桶已由你预建（见 README）。
 
+**每条用例都生效的环境布置**（凭证与 AWS 配置文件、实例元数据、项目配置与隧道令牌的环境变量、颜色与宽度）与测试用的持有者
+`ClosingLockHolder` 在各包共用的 cli/tests/_test_environment.py，这里导入它的夹具；`_fake_aws_creds` 依赖其中的凭证隔离，在它之后
+盖上假凭证。
+
 **本机 run 目录**（ADR 0054 决策三、四）：
 - `lock_holder`：要建 run 的 `LocalRunStore` 传入它。它收下持生命期锁的描述符、用例结束时关闭；生产用的持有者没有放开锁的方法。
 - `_host_independent_filesystem_type`（autouse）：把边界检查取文件系统类型的那一步换成本平台清单的第一项，结论不依赖宿主的
@@ -31,23 +35,9 @@ from moto import mock_aws
 
 from gherkai_core.adapters.run_store import run_dir
 
-
-class ClosingLockHolder:
-    """测试用的持有者：记下收到的描述符，用例结束时由夹具关闭（锁随之放开）。"""
-
-    def __init__(self) -> None:
-        self.fds: list[int] = []
-
-    def hold(self, fd: int) -> None:
-        self.fds.append(fd)
-
-    def close_all(self) -> None:
-        for fd in self.fds:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        self.fds.clear()
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _test_environment import (ClosingLockHolder, _empty_aws_file, _no_real_aws_credentials,  # noqa: E402,F401 —— 共用的环境布置
+                               _no_settings_from_the_environment, _presentation_is_environment_independent)
 
 
 @pytest.fixture
@@ -86,8 +76,9 @@ _IT_BUCKET_ENV = "AWS_S3_BUCKET"
 
 
 @pytest.fixture(autouse=True)
-def _fake_aws_creds(request, monkeypatch):
-    """硬隔离：设假凭证 + 固定 region，绝不误连真 AWS（moto 官方推荐套装）。autouse 表示每个测试都先生效。
+def _fake_aws_creds(request, monkeypatch, _no_real_aws_credentials):
+    """硬隔离：设假凭证 + 固定 region，绝不误连真 AWS（moto 官方推荐套装）。autouse 表示每个测试都先生效；排在共用的凭证隔离
+    （`_no_real_aws_credentials`，去掉宿主的凭证来源）之后，假凭证不被它去掉。
 
     **对 `@pytest.mark.integration` 让路**：集成测试要连真 AWS，若给它盖假凭证会连不上——故检测到
     integration 标记就直接返回、不覆盖凭证（让真 default profile 生效）。单测无此标记，照旧硬隔离。

@@ -402,7 +402,7 @@ def report_index_notes(root: Path) -> list[Sample]:
                                                                       ReportRef(kind="summary", ref="file://rel")))
     result = project.assemble_run_result(meta, state, [detail], duration_ms=None)
     LocalReportStore(root).write(meta.run_id, result, created_at=instant_to_iso(T0))
-    page = (root / meta.run_id / "index.html").read_text(encoding="utf-8")
+    page = (root / meta.run_id / "index.html").read_bytes().decode("utf-8")
     notes = [html.unescape(n) for n in re.findall(r'<span class="note">([^<]*没有生成链接[^<]*)</span>', page)]
     assert len(notes) == 2, notes
     return [Sample(f"报告入口页 {kind}", note) for kind, note in zip(("引用为空", "不是本机文件的绝对路径"), notes)]

@@ -4,7 +4,7 @@
 
 | 文件 | 作用 |
 |------|------|
-| `harness.py` | 装置本体：载入原测试模块、替换夹具、注册适配、惰性建表、收尾与补充用例；`--sweep` 入口按令牌清扫残留。文件头写明机制与全部环境变量 |
+| `harness.py` | 装置本体：载入原测试模块与各包共用的测试环境、替换夹具、注册适配、惰性建表、收尾与补充用例；`--sweep` 入口按令牌清扫残留。文件头写明机制与全部环境变量 |
 | `conftest.py` | 配置校验（不合法时在收集之前以用法错误结束）、结果文件（每个用例各阶段的结果与观察，逐行写进 jsonl）、装置记下的问题（终端摘要单独列出、决定退出码，见下文「读结果」）与预期失败的判定入口（见下文「预期失败」） |
 | `summarize.py` | 汇总结果文件 |
 
@@ -33,7 +33,7 @@
 ## 前置
 
 - 从仓库根执行，用仓库的 workspace venv（`uv sync` 之后的 `.venv`；`uv run` 与直接用 `.venv/bin/python` 等价）。
-- 凭证：真实账户模式不设假凭证、不删 `AWS_PROFILE`，按 boto3 的常规解析链取凭证。region 由 `GKP_REGION` 给出，未设时取 `AWS_REGION` / `AWS_DEFAULT_REGION`，都没有时装置报错。
+- 凭证：真实账户模式不设假凭证、不删 `AWS_PROFILE`，按 boto3 的常规解析链取凭证。各包测试共用的环境布置（`cli/tests/_test_environment.py`）由装置复制进自己的模块：真实账户模式下不做其中的凭证隔离（去掉宿主的凭证来源、把 AWS 的配置文件与凭证文件指向空文件、关掉实例元数据），其余几项（去掉项目配置文件与隧道令牌的环境变量、人读渲染关色且不按终端取宽）照常生效；moto 模式下凭证隔离照做，之后装置设下 moto 用的假凭证。region 由 `GKP_REGION` 给出，未设时取 `AWS_REGION` / `AWS_DEFAULT_REGION`，都没有时装置报错。
 - 执行角色：真实账户模式必须显式给出 `GKP_EXEC_ROLE`，取一个已有的 ECS 任务执行角色的 ARN（例如已部署后端的执行角色，可用 `aws ecs describe-task-definition --task-definition <前缀>novaact-worker --query taskDefinition.executionRoleArn --output text` 取得），或取 `none` 表示不补角色（种子模板的注册预期被拒绝，几乎全部用例失败，只用于确认真实 ECS 的这项校验）。缺了它装置在收集之前以用法错误结束（退出码 4），不发出任何 AWS 请求；`GKP_SETTLE` 不是有限的非负数、`GKP_OBS_N` 不是正整数时同样如此（任何模式下都校验）。
 - **装置在任何模式下都不调用 IAM**：不建、不删、不改任何角色。moto 模式下 `GKP_EXEC_ROLE` 缺省为 `auto`，用一个合成的 ARN 字符串（moto 不校验角色是否存在）。
 - 所需权限，按装置与用例实际发出的 API 操作列出；它不是逐条核定过的最小 IAM 策略，个别操作在 IAM 里可能另需别的动作，遇到拒绝访问时按报错补授：

@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import shlex
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -27,9 +28,10 @@ from gherkai_runtime import compose, textui
 from gherkai_runtime.textui import TreeNode, render_table, render_tree
 
 from _inline_children import inline_children  # noqa: F401 —— 夹具：本机 submit 启动的后台推进进程在线程里执行
-from _exits import (AwsRequest, Exit, FileOpen, LambdaExit, Logged, Raised, StreamLayer, Table, Tree, WorkerExit, aws_requests,
-                    cli_exit, installed_as, json_doc, json_lines, lambda_exit, logging_without_test_handlers, novaact_worker_exit,
-                    opened_files, outcome, parse_output, parse_table, parse_tree, process_exit, typed, worker_env, written_so_far)
+from _exits import (AwsRequest, DescriptorRelativeOperation, Dir, Exit, File, FileOp, LambdaExit, Link, Logged, Other, Raised, Spawn,
+                    SpawnRefused, StreamLayer, Table, Tree, WorkerExit, aws_requests, cli_exit, file_ops, installed_as, json_doc,
+                    json_lines, lambda_exit, logging_without_test_handlers, novaact_worker_exit, outcome, parse_output, parse_table,
+                    parse_tree, process_exit, spawns, tree, typed, worker_env, written_so_far)
 
 
 # ── 导入 ──────────────────────────────────────────────────────────────────────
@@ -648,7 +650,8 @@ def test_logging_without_test_handlers_lets_records_reach_stderr_and_restores_th
 def test_cli_exit_puts_what_a_background_stand_in_writes_before_reporting_into_the_stderr_of_submit(tmp_path, monkeypatch,
                                                                                                     inline_children):
     """本机 submit 经 cli_exit 执行，后台推进进程是线程替身（`_inline_children`）：它在回报之前经标准输出与标准错误写的字都进 submit 的
-    标准错误（真实进程里它的两条流都接在那里），submit 的标准输出只有它自己写的。替身随后在回报之前崩溃，submit 读到回报管道的文件结束。"""
+    标准错误（真实进程里它的两条流都接在那里），submit 的标准输出只有它自己写的。替身随后在回报之前崩溃：回溯同样写进 submit 的标准
+    错误，退出码 1，submit 读到回报管道的文件结束。"""
     from test_backend_cloud import _write_feature
     from test_main import _fake_locator
 
@@ -663,9 +666,96 @@ def test_cli_exit_puts_what_a_background_stand_in_writes_before_reporting_into_t
     reports = tmp_path / "reports"
     got = cli_exit(["submit", str(_write_feature(tmp_path)), "--report-dir", str(reports)])
     inline_children.settle()
-    inline_children.only().expect_error(RuntimeError)
-    assert got == Exit(2, "", "plan: 1 job(s)  (default_engine=novaact)\n回报之前写到标准输出的\n回报之前写到标准错误的\n"
-                       + _ADVANCER_EXITED.format(reports=reports.resolve()))
+    child = inline_children.only()
+    error = child.expect_error(RuntimeError)
+    assert (got, Raised(type(error), str(error)), child.returncode) == (
+        Exit(2, "", "plan: 1 job(s)  (default_engine=novaact)\n回报之前写到标准输出的\n回报之前写到标准错误的\n"
+             + child.traceback_text() + _ADVANCER_EXITED.format(reports=reports.resolve())), Raised(RuntimeError, "回报之前崩溃"), 1)
+
+
+def test_the_background_stand_in_refuses_a_process_started_before_its_report(tmp_path, monkeypatch):
+    """后台进程线程在改接输出之前起进程（os.system）：共用的起进程记录拒绝它（`InlineChildren.refuse_before_report`），这个线程以
+    SpawnRefused 结束、回溯写进 submit 的标准错误，进程没有起；被拒绝的那一次记在记录里，块结束时用例失败。submit 读到回报管道的
+    文件结束，以 2 结束。"""
+    import tempfile
+
+    from _inline_children import InlineChildren
+    from test_backend_cloud import _write_feature
+    from test_main import _fake_locator
+
+    marker = tmp_path / "started"
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    _fake_locator(monkeypatch, available=("novaact", "midscene"))
+    children = InlineChildren(monkeypatch)
+    children.before_child = lambda child: os.system(f"touch {shlex.quote(str(marker))}")
+    reports = tmp_path / "reports"
+    box: dict = {}
+
+    def body():
+        with spawns(refuse=children.refuse_before_report) as spawned:
+            box["got"] = cli_exit(["submit", str(_write_feature(tmp_path)), "--report-dir", str(reports)])
+            children.settle()
+            box["spawned"] = list(spawned)
+
+    try:
+        message = _failure(body)
+    finally:
+        children.close()
+    child = children.only()
+    error = child.expect_error(SpawnRefused)
+    command = f"touch {shlex.quote(str(marker))}"
+    # 后台推进进程那一次起进程的回报描述符号与继承来的环境每次不同，按要素比：只取途径、可执行文件、去掉描述符号的参数与工作目录
+    spawned = [(sp.via, sp.executable, sp.args[:6], sp.cwd) for sp in box["spawned"]]
+    assert (box["got"], Raised(type(error), str(error)), child.returncode, spawned, message, marker.exists()) == (
+        Exit(2, "", "plan: 1 job(s)  (default_engine=novaact)\n" + child.traceback_text()
+             + _ADVANCER_EXITED.format(reports=reports.resolve())),
+        Raised(SpawnRefused, "后台进程 _reconcile 改接输出之前起了进程"), 1,
+        [("popen", sys.executable, [sys.executable, "-P", "-m", "gherkai_cli", "_reconcile", "--report-fd"], None),
+         ("system", None, [command], None)],
+        f"spawns 拒绝了起进程：\n- 后台进程 _reconcile 改接输出之前起了进程（system：{[command]}）", False)
+
+
+@pytest.mark.parametrize("returned", [0, 3])
+def test_the_background_stand_in_gives_the_exit_code_the_production_entry_returns(tmp_path, monkeypatch, inline_children, returned):
+    """线程替身执行生产的入口 `_cmd_reconcile`：入口进门恢复三个终止信号的缺省处置（记在替身上，不改测试进程的处置）、读到交来的输入、
+    交给主体；主体换成直接返回 returned 而不回报的函数，入口返回它，替身交回的退出码与它相同。submit 读到回报管道的文件结束，以 2 结束。"""
+    import signal
+
+    from test_backend_cloud import _write_feature
+    from test_main import _fake_locator
+
+    handed: list = []
+
+    def body(inp, *, report_fd, input_fd):
+        handed.append((type(inp).__name__, input_fd))
+        return returned
+
+    _fake_locator(monkeypatch, available=("novaact", "midscene"))
+    monkeypatch.setattr(cli_main, "_advance_submitted", body)
+    reports = tmp_path / "reports"
+    got = cli_exit(["submit", str(_write_feature(tmp_path)), "--report-dir", str(reports)])
+    inline_children.settle()
+    child = inline_children.only()
+    assert (got, child.returncode, child.signal_calls, handed) == (
+        Exit(2, "", "plan: 1 job(s)  (default_engine=novaact)\n" + _ADVANCER_EXITED.format(reports=reports.resolve())), returned,
+        [(signal.SIGTERM, signal.SIG_DFL), (signal.SIGHUP, signal.SIG_DFL), (signal.SIGINT, signal.SIG_DFL)],
+        [("AdvancerInput", 0)])
+
+
+def test_the_background_stand_in_fails_the_case_on_a_watch_setting_the_daemon_does_not_take(tmp_path, monkeypatch, capsys,
+                                                                                            inline_children):
+    """云端 submit 带 --expose-local 经 cli_exit 执行，用例给守护进程的设置里有一个写错的键（clokc）：替身在起后台进程之前让用例失败，
+    说明点名那个键与可以给的几个；没有起后台进程，也没有起隧道。"""
+    from test_backend_cloud import ORIGIN, _cloud_submit_argv, _install_fake_tunnel, _patch_cloud_handles
+
+    _patch_cloud_handles(monkeypatch, [])
+    service = _install_fake_tunnel(monkeypatch)
+    inline_children.watch_kwargs = {"poll_interval_s": 0.05, "clokc": None}
+    message = _failure(cli_exit, _cloud_submit_argv(tmp_path, "--expose-local", ORIGIN))
+    capsys.readouterr()
+    assert (message, inline_children.children, service.starts) == (
+        "watch_kwargs 里的 'clokc' 不是 hold_tunnel_for_cloud_run 带缺省值的仅限关键字参数，守护进程不会收到它（可以给的：clock、"
+        "open_store、poll_interval_s、sleep）", [], [])
 
 
 # ── 命令行：与真实的命令行子进程对照 ─────────────────────────────────────────
@@ -1227,31 +1317,332 @@ def test_aws_requests_records_every_request_in_order_with_its_parameters(monkeyp
                     AwsRequest("s3", "GetObject", {"Bucket": "bkt-1", "Key": "k"}), AwsRequest("dynamodb", "ListTables", {})]
 
 
-def test_opened_files_records_every_open_under_the_root_with_how_it_was_opened(tmp_path):
-    import sqlite3
-    import threading
-
-    root, outside = tmp_path / "reports", tmp_path / "elsewhere"
-    (root / "r1").mkdir(parents=True)
+@pytest.fixture
+def observed(tmp_path):
+    """file_ops 的用例布置的目录：root 下有文件 f（内容 x）、空目录 d、指向 f 的符号链接 l；outside 是它旁边的另一个目录。"""
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    (root / "d").mkdir(parents=True)
     outside.mkdir()
-    (root / "r1" / "run_meta.json").write_text("{}", encoding="utf-8")
-    with opened_files(root) as opens:
-        (root / "r1" / "run_meta.json").read_text(encoding="utf-8")
-        (root / "r1" / "run_state.json").write_bytes(b"{}")
-        os.close(os.open(root / "r1", os.O_RDONLY))
-        os.close(os.open(root / "r1" / ".lock", os.O_WRONLY | os.O_CREAT, 0o600))
-        open(root / "r1" / "run_state.json", "r+b").close()
-        sqlite3.connect(str(root / "r1" / "events.db")).close()
-        sqlite3.connect(f"{(root / 'r1' / 'events.db').as_uri()}?mode=ro", uri=True).close()
-        (outside / "x").write_text("不在观察的目录里", encoding="utf-8")
-        worker = threading.Thread(target=lambda: (root / "r1" / "run_meta.json").read_bytes())
+    (root / "f").write_bytes(b"x")
+    os.symlink("f", root / "l")
+    return root, outside
+
+
+# 每一种文件操作一格：(id, 在 root 与 outside 上做的事, 记下的整份序列)
+_FILE_OPERATIONS = [
+    ("open-read", lambda r, o: (r / "f").read_bytes(), [FileOp("open", "f", "O_RDONLY")]),
+    ("open-write", lambda r, o: (r / "g").write_bytes(b"y"), [FileOp("open", "g", "O_WRONLY|O_CREAT|O_TRUNC")]),
+    ("open-append", lambda r, o: open(r / "f", "a").close(), [FileOp("open", "f", "O_WRONLY|O_CREAT|O_APPEND")]),
+    ("open-exclusive", lambda r, o: os.close(os.open(r / "n", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)),
+     [FileOp("open", "n", "O_RDWR|O_CREAT|O_EXCL")]),
+    ("open-through-a-link", lambda r, o: (r / "l").read_bytes(), [FileOp("open", "l", "O_RDONLY")]),
+    ("opendir", lambda r, o: os.close(os.open(r / "d", os.O_RDONLY | os.O_DIRECTORY)), [FileOp("opendir", "d", "O_RDONLY")]),
+    ("scandir", lambda r, o: list((r / "d").iterdir()), [FileOp("scandir", "d")]),
+    ("listdir", lambda r, o: os.listdir(r), [FileOp("listdir", ".")]),
+    ("sqlite", lambda r, o: sqlite3.connect(r / "e.db").close(), [FileOp("sqlite", "e.db")]),
+    ("sqlite-uri", lambda r, o: sqlite3.connect(f"{(r / 'e.db').as_uri()}?mode=rwc", uri=True).close(),
+     [FileOp("sqlite", "e.db", "mode=rwc")]),
+    ("rename", lambda r, o: os.rename(r / "f", r / "g"), [FileOp("rename", "f", "g")]),
+    ("replace-out-of-the-root", lambda r, o: os.replace(r / "f", o / "g"), lambda r, o: [FileOp("rename", "f", str(o / "g"))]),
+    ("remove", lambda r, o: (r / "f").unlink(), [FileOp("remove", "f")]),
+    ("mkdir", lambda r, o: (r / "m").mkdir(mode=0o700), [FileOp("mkdir", "m", "0o700")]),
+    ("rmdir", lambda r, o: (r / "d").rmdir(), [FileOp("rmdir", "d")]),
+    ("symlink", lambda r, o: os.symlink("f", r / "s"), [FileOp("symlink", "s", "f")]),
+    ("link", lambda r, o: os.link(r / "f", r / "h"), [FileOp("link", "h", "f")]),
+    ("truncate", lambda r, o: os.truncate(r / "f", 0), [FileOp("truncate", "f", "0")]),
+    ("chmod", lambda r, o: os.chmod(r / "f", 0o600), [FileOp("chmod", "f", "0o600")]),
+    ("utime", lambda r, o: os.utime(r / "f"), [FileOp("utime", "f")]),
+    ("utime-given", lambda r, o: os.utime(r / "f", ns=(1, 2)), [FileOp("utime", "f", "ns=(1, 2)")]),
+    ("outside-the-root", lambda r, o: (o / "x").write_bytes(b""), []),
+]
+
+
+@pytest.mark.parametrize("act, expected", [(a, e) for _, a, e in _FILE_OPERATIONS], ids=[i for i, _, _ in _FILE_OPERATIONS])
+def test_file_ops_records_each_kind_of_operation_under_the_root(observed, act, expected):
+    root, outside = observed
+    with file_ops(root) as ops:
+        act(root, outside)
+    assert ops == (expected(root, outside) if callable(expected) else expected)
+
+
+def test_file_ops_takes_a_relative_name_against_the_current_directory_and_every_thread(observed, monkeypatch):
+    """相对的名字按当时的当前目录取；别的线程里的操作同样记下；with 块之后的不记。"""
+    root, _ = observed
+    monkeypatch.chdir(root / "d")
+    with file_ops(root) as ops:
+        open("new", "w").close()
+        worker = threading.Thread(target=lambda: (root / "f").read_bytes())
         worker.start()
         worker.join()
-    (root / "r1" / "run_meta.json").read_text(encoding="utf-8")  # with 块之后的打开不记
-    assert opens == [FileOpen("r1/run_meta.json", "r"), FileOpen("r1/run_state.json", "w"), FileOpen("r1", "r"),
-                     FileOpen("r1/.lock", "w"), FileOpen("r1/run_state.json", "r+"),
-                     FileOpen("r1/events.db", "sqlite"), FileOpen("r1/events.db", "sqlite?mode=ro"),
-                     FileOpen("r1/run_meta.json", "r")]
+    (root / "f").read_bytes()
+    assert ops == [FileOp("open", "d/new", "O_WRONLY|O_CREAT|O_TRUNC"), FileOp("open", "f", "O_RDONLY")]
+
+
+@pytest.fixture
+def descriptors(observed, tmp_path):
+    """file_ops 观察之前打开的描述符：root、root 下的 d、root 的上一级、outside 这几个目录，与 root 下的文件 f；用例结束时关闭。"""
+    root, outside = observed
+    fds = {"root": os.open(root, os.O_RDONLY | os.O_DIRECTORY), "d": os.open(root / "d", os.O_RDONLY | os.O_DIRECTORY),
+           "parent": os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY), "outside": os.open(outside, os.O_RDONLY | os.O_DIRECTORY),
+           "f": os.open(root / "f", os.O_RDWR)}
+    yield fds
+    for fd in fds.values():
+        os.close(fd)
+
+
+def _closed_descriptor(outside) -> int:
+    """一个刚关闭的描述符的号（打开的是 outside，不进 root 的记录）：随即用它，中间不再打开别的文件。"""
+    fd = os.open(outside, os.O_RDONLY | os.O_DIRECTORY)
+    os.close(fd)
+    return fd
+
+
+# 按描述符给出、目标落在 root 之下或查不出落在哪里的每一种操作一格：(id, 在 root、outside 与描述符上做的事, 说明里的操作, 说明里的目标)
+_REFUSED_DESCRIPTOR_OPERATIONS = [
+    ("open-under-a-descriptor-of-the-root", lambda r, o, fd: os.open("new", os.O_WRONLY | os.O_CREAT, dir_fd=fd["d"]),
+     "打开 'new'", lambda r: f"目标是 {r / 'd' / 'new'}"),
+    ("open-into-the-root-through-the-parent", lambda r, o, fd: os.open("root/f", os.O_RDONLY, dir_fd=fd["parent"]),
+     "打开 'root/f'", lambda r: f"目标是 {r / 'f'}"),
+    ("open-into-the-root-through-a-link-elsewhere",
+     lambda r, o, fd: (os.symlink(r, o / "alias"), os.open("alias/f", os.O_RDONLY, dir_fd=fd["outside"])),
+     "打开 'alias/f'", lambda r: f"目标是 {r / 'f'}"),
+    ("open-with-a-closed-descriptor", lambda r, o, fd: os.open("new", os.O_WRONLY | os.O_CREAT, dir_fd=_closed_descriptor(o)),
+     "打开 'new'", lambda r: "目录描述符查不出指向哪里"),
+    ("rename-from-a-descriptor", lambda r, o, fd: os.rename("f", "g", src_dir_fd=fd["root"], dst_dir_fd=fd["root"]),
+     "os.rename 的原名 'f'", lambda r: f"目标是 {r / 'f'}"),
+    ("rename-into-the-root-through-the-parent", lambda r, o, fd: os.rename(o / "x", "root/moved", dst_dir_fd=fd["parent"]),
+     "os.rename 的新名 'root/moved'", lambda r: f"目标是 {r / 'moved'}"),
+    ("link", lambda r, o, fd: os.link("f", "h", src_dir_fd=fd["root"], dst_dir_fd=fd["root"]),
+     "os.link 的原名 'f'", lambda r: f"目标是 {r / 'f'}"),
+    ("symlink", lambda r, o, fd: os.symlink("f", "s", dir_fd=fd["root"]), "os.symlink 新建的链接 's'", lambda r: f"目标是 {r / 's'}"),
+    ("remove", lambda r, o, fd: os.remove("f", dir_fd=fd["root"]), "os.remove 'f'", lambda r: f"目标是 {r / 'f'}"),
+    ("rmdir", lambda r, o, fd: os.rmdir("d", dir_fd=fd["root"]), "os.rmdir 'd'", lambda r: f"目标是 {r / 'd'}"),
+    ("mkdir", lambda r, o, fd: os.mkdir("m", dir_fd=fd["root"]), "os.mkdir 'm'", lambda r: f"目标是 {r / 'm'}"),
+    ("chmod-by-name", lambda r, o, fd: os.chmod("f", 0o600, dir_fd=fd["root"]), "os.chmod 'f'", lambda r: f"目标是 {r / 'f'}"),
+    ("utime-by-name", lambda r, o, fd: os.utime("f", dir_fd=fd["root"]), "os.utime 'f'", lambda r: f"目标是 {r / 'f'}"),
+    ("scandir-a-descriptor", lambda r, o, fd: os.scandir(fd["d"]), "os.scandir 列举的目录", lambda r: f"描述符指向 {r / 'd'}"),
+    ("listdir-a-descriptor", lambda r, o, fd: os.listdir(fd["root"]), "os.listdir 列举的目录", lambda r: f"描述符指向 {r}"),
+    ("listdir-a-closed-descriptor", lambda r, o, fd: os.listdir(_closed_descriptor(o)), "os.listdir 列举的目录",
+     lambda r: "描述符查不出指向哪里"),
+    ("truncate-a-descriptor", lambda r, o, fd: os.truncate(fd["f"], 0), "os.truncate 的对象", lambda r: f"描述符指向 {r / 'f'}"),
+    ("chmod-a-descriptor", lambda r, o, fd: os.chmod(fd["d"], 0o700), "os.chmod 的对象", lambda r: f"描述符指向 {r / 'd'}"),
+    ("utime-a-descriptor", lambda r, o, fd: os.utime(fd["f"]), "os.utime 的对象", lambda r: f"描述符指向 {r / 'f'}"),
+]
+
+
+@pytest.mark.parametrize("act, what, where", [(a, w, t) for _, a, w, t in _REFUSED_DESCRIPTOR_OPERATIONS],
+                         ids=[i for i, *_ in _REFUSED_DESCRIPTOR_OPERATIONS])
+def test_file_ops_fails_the_case_on_a_descriptor_operation_whose_target_is_under_the_root(observed, descriptors, act, what,
+                                                                                         where):
+    """按描述符给出的操作，目标（目录描述符所指的目录接上相对的名字，或路径参数这个描述符所指的那一项）落在 root 之下、或描述符查不出
+    指向哪里：这次操作抛出 DescriptorRelativeOperation、不执行，记录里没有它；被观察的代码把它吞掉时，用例在 with 块结束时失败。"""
+    root, outside = observed
+    raised = []
+
+    def body():
+        with file_ops(root) as ops:
+            raised.append(outcome(act, root, outside, descriptors))
+            raised.append(list(ops))
+
+    sentence = (f"{what}：按描述符给出，{where(root)}。记录取不到这次操作的名字。被观察的代码里有按描述符的文件操作时，这一段不能用 "
+                "file_ops 观察")
+    assert (_failure(body), raised, tree(root)) == (
+        f"file_ops 观察期间出现按描述符给出的文件操作：\n- {sentence}", [Raised(DescriptorRelativeOperation, sentence), []],
+        {".": Dir(), "d": Dir(), "f": File(b"x"), "l": Link("f")})
+
+
+# 按描述符给出、照常执行的操作一格一种：(id, 做的事, 记下的整份序列, 执行之后 outside 的快照)
+_DESCRIPTOR_OPERATIONS_THAT_RUN = [
+    ("open-an-absolute-name-with-a-descriptor-elsewhere",
+     lambda r, o, fd: os.close(os.open(str(r / "f"), os.O_RDONLY, dir_fd=fd["outside"])),
+     lambda r, o: [FileOp("open", "f", "O_RDONLY")], {".": Dir()}),
+    ("remove-an-absolute-name-with-a-descriptor-elsewhere", lambda r, o, fd: os.remove(str(r / "f"), dir_fd=fd["outside"]),
+     lambda r, o: [FileOp("remove", "f")], {".": Dir()}),
+    ("rename-out-of-the-root-to-a-name-under-a-descriptor-elsewhere",
+     lambda r, o, fd: os.rename(r / "f", "g", dst_dir_fd=fd["outside"]),
+     lambda r, o: [FileOp("rename", "f", str(o / "g"))], {".": Dir(), "g": File(b"x")}),
+    ("open-elsewhere-through-the-parent",
+     lambda r, o, fd: os.close(os.open("outside/y", os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=fd["parent"])),
+     lambda r, o: [], {".": Dir(), "y": File(b"")}),
+]
+
+
+@pytest.mark.parametrize("act, expected, after", [(a, e, t) for _, a, e, t in _DESCRIPTOR_OPERATIONS_THAT_RUN],
+                         ids=[i for i, *_ in _DESCRIPTOR_OPERATIONS_THAT_RUN])
+def test_file_ops_runs_a_descriptor_operation_whose_target_is_elsewhere_or_whose_name_is_absolute(observed, descriptors, act,
+                                                                                                  expected, after):
+    """按描述符给出的操作照常执行：名字是绝对路径时目录描述符不起作用，照普通的操作记；目标在 root 之外的不记；改名的原名在 root 之下、
+    新名按 root 之外的描述符给出时照常记下，新名写成目标的绝对路径。"""
+    root, outside = observed
+    with file_ops(root) as ops:
+        act(root, outside, descriptors)
+    assert (ops, tree(outside)) == (expected(root, outside), after)
+
+
+def test_file_ops_lets_descriptor_relative_operations_elsewhere_run_unrecorded(observed):
+    """按描述符的操作指向 root 之外（shutil.rmtree 删别处的目录）：照常执行，不记。"""
+    import shutil
+
+    root, outside = observed
+    (outside / "sub").mkdir()
+    (outside / "sub" / "x").write_bytes(b"")
+    with file_ops(root) as ops:
+        shutil.rmtree(outside / "sub")
+    assert (ops, os.path.exists(outside / "sub")) == ([], False)
+
+
+def _command_args() -> list[str]:
+    return [sys.executable, "-c", "pass"]
+
+
+def test_spawns_records_a_popen_with_its_cwd_and_the_inherited_environment(tmp_path):
+    with spawns() as spawned:
+        subprocess.run(_command_args(), cwd=tmp_path, check=True)
+        environment = dict(os.environ)
+    assert spawned == [Spawn("popen", sys.executable, _command_args(), str(tmp_path), environment)]
+
+
+def test_spawns_records_a_popen_with_the_environment_it_was_given():
+    with spawns() as spawned:
+        subprocess.run(_command_args(), env={"A": "1"}, check=True)
+    assert spawned == [Spawn("popen", sys.executable, _command_args(), None, {"A": "1"})]
+
+
+def test_spawns_records_a_popen_once_when_subprocess_starts_it_with_posix_spawn():
+    """close_fds=False 时 subprocess 在这个平台上可能改用 os.posix_spawn：仍只记那一条 popen。"""
+    with spawns() as spawned:
+        subprocess.run(_command_args(), env={}, close_fds=False, check=True)
+    assert spawned == [Spawn("popen", sys.executable, _command_args(), None, {})]
+
+
+def test_spawns_records_a_posix_spawn():
+    with spawns() as spawned:
+        os.waitpid(os.posix_spawn(sys.executable, _command_args(), {"A": "1"}), 0)
+    assert spawned == [Spawn("posix_spawn", sys.executable, _command_args(), None, {"A": "1"})]
+
+
+def test_spawns_records_an_exec_with_the_inherited_environment():
+    """os.execv 找不到可执行文件时以 FileNotFoundError 失败、进程不被替换；审计事件在那之前已经发出。"""
+    with spawns() as spawned:
+        failed = outcome(os.execv, "/nonexistent/gherkai-exec", ["gherkai-exec"])
+        environment = dict(os.environ)
+    assert (failed, spawned) == (Raised(FileNotFoundError, "[Errno 2] No such file or directory"),
+                                 [Spawn("exec", "/nonexistent/gherkai-exec", ["gherkai-exec"], None, environment)])
+
+
+def test_spawns_records_a_system_command():
+    with spawns() as spawned:
+        os.system("exit 0")
+    assert spawned == [Spawn("system", None, ["exit 0"])]
+
+
+def _refused(call) -> tuple:
+    """在拒绝一切起进程的 spawns 里调用一次 call：返回 (call 的结果, 记下的各次, with 块结束时让用例失败的那一句)。"""
+    box: dict = {}
+
+    def body():
+        with spawns(refuse="这一段不许起进程") as spawned:
+            box["spawned"] = spawned
+            box["got"] = outcome(call)
+
+    message = _failure(body)
+    return box["got"], box["spawned"], message
+
+
+@pytest.mark.parametrize("via", ["fork", "forkpty"])
+def test_spawns_records_a_fork_and_refuses_it(via):
+    """fork 与 forkpty 只记途径；拒绝时进程不起，抛出 SpawnRefused，被吞掉时用例在 with 块结束时失败。"""
+    assert _refused(getattr(os, via)) == (Raised(SpawnRefused, "这一段不许起进程"), [Spawn(via)],
+                                          f"spawns 拒绝了起进程：\n- 这一段不许起进程（{via}：没有参数）")
+
+
+def test_spawns_refusing_a_popen_starts_nothing(tmp_path):
+    marker = tmp_path / "started"
+    args = [sys.executable, "-c", f"open({str(marker)!r}, 'w').close()"]
+    got, spawned, message = _refused(lambda: subprocess.run(args, env={}))
+    assert (got, spawned, message, marker.exists()) == (
+        Raised(SpawnRefused, "这一段不许起进程"), [Spawn("popen", sys.executable, args, None, {})],
+        f"spawns 拒绝了起进程：\n- 这一段不许起进程（popen：{args}）", False)
+
+
+def test_spawns_refuses_only_what_the_function_names():
+    """refuse 是函数时逐次判断：返回 None 的照常起，返回说明的拒绝。"""
+    def refuse(spawn: Spawn) -> str | None:
+        return "不许 -c 之外的" if spawn.args[1:2] != ["-c"] else None
+
+    allowed, denied = _command_args(), [sys.executable, "-V"]
+
+    def body():
+        with spawns(refuse=refuse) as spawned:
+            subprocess.run(allowed, env={}, check=True)
+            body.got = (outcome(subprocess.run, denied, env={}), spawned)
+
+    message = _failure(body)
+    assert (body.got, message) == (
+        (Raised(SpawnRefused, "不许 -c 之外的"), [Spawn("popen", sys.executable, allowed, None, {}),
+                                                 Spawn("popen", sys.executable, denied, None, {})]),
+        f"spawns 拒绝了起进程：\n- 不许 -c 之外的（popen：{denied}）")
+
+
+def test_tree_gives_every_file_with_all_its_bytes_and_every_directory(tmp_path):
+    (tmp_path / "d" / "e").mkdir(parents=True)
+    (tmp_path / "a").write_bytes(b"x\r\n")
+    (tmp_path / "d" / "e" / "f").write_bytes(b"")
+    assert tree(tmp_path) == {".": Dir(), "a": File(b"x\r\n"), "d": Dir(), "d/e": Dir(), "d/e/f": File(b"")}
+
+
+def test_tree_keeps_a_link_with_its_target_without_following_it(tmp_path):
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d" / "f").write_bytes(b"1")
+    os.symlink("d", tmp_path / "l")
+    os.symlink("missing", tmp_path / "m")
+    assert tree(tmp_path) == {".": Dir(), "d": Dir(), "d/f": File(b"1"), "l": Link("d"), "m": Link("missing")}
+
+
+def test_tree_records_only_the_kind_of_other_entries(tmp_path):
+    os.mkfifo(tmp_path / "p")
+    assert tree(tmp_path) == {".": Dir(), "p": Other("fifo")}
+
+
+def test_tree_lists_names_that_begin_with_a_dot_and_filters_nothing(tmp_path):
+    (tmp_path / "__pycache__").mkdir()
+    (tmp_path / ".lock").write_bytes(b"")
+    assert tree(tmp_path) == {".": Dir(), ".lock": File(b""), "__pycache__": Dir()}
+
+
+def test_tree_with_stat_gives_the_permission_bits_and_the_modification_time(tmp_path):
+    (tmp_path / "d").mkdir()
+    (tmp_path / "f").write_bytes(b"x")
+    for path, mode, ns in ((tmp_path / "f", 0o640, 1_000_000_001), (tmp_path / "d", 0o750, 2_000_000_002),
+                           (tmp_path, 0o755, 3_000_000_003)):
+        os.chmod(path, mode)
+        os.utime(path, ns=(ns, ns))
+    assert tree(tmp_path, stat=True) == {".": Dir(0o755, 3_000_000_003), "d": Dir(0o750, 2_000_000_002),
+                                         "f": File(b"x", 0o640, 1_000_000_001)}
+
+
+def test_tree_raises_on_a_directory_it_cannot_list(tmp_path):
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root 不受目录权限限制")
+    (tmp_path / "d").mkdir()
+    os.chmod(tmp_path / "d", 0o000)
+    try:
+        got = outcome(tree, tmp_path)
+    finally:
+        os.chmod(tmp_path / "d", 0o755)
+    assert got == Raised(PermissionError, f"[Errno 13] Permission denied: '{tmp_path / 'd'}'")
+
+
+def test_tree_raises_when_the_root_is_not_there(tmp_path):
+    assert outcome(tree, tmp_path / "missing") == Raised(FileNotFoundError,
+                                                         f"[Errno 2] No such file or directory: '{tmp_path / 'missing'}'")
+
+
+def test_tree_reads_without_entering_the_file_ops_record(tmp_path):
+    (tmp_path / "f").write_bytes(b"x")
+    with file_ops(tmp_path) as ops:
+        snapshot = tree(tmp_path)
+    assert (snapshot, ops) == ({".": Dir(), "f": File(b"x")}, [])
 
 
 # ── 表格与树 ──────────────────────────────────────────────────────────────────

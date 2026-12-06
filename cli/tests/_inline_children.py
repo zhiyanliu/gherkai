@@ -1,36 +1,51 @@
-"""测试用的 `subprocess.Popen` 替身：submit 启动的两种后台进程在同一进程的线程里执行真实的主体（ADR 0035 决策 3）。
+"""测试用的 `subprocess.Popen` 替身：submit 启动的两种后台进程改在同一进程的线程里执行（ADR 0035 决策 3）。
 
-submit 与它启动的后台进程之间的交接用真实的管道：替身认出 `_reconcile`（本机后台推进进程）与 `_tunnel_watch`（云端隧道守护进程）的
-启动命令，先 `os.dup` 父进程交来的回报写端与标准输入读端（父进程随后关掉自己那一份，线程与父进程共用描述符表），再在线程里照进程入口
-的做法读一行输入、解码，执行真实的 `__main__._advance_submitted` 或 `tunnel_host.hold_tunnel_for_cloud_run`。两端都是生产代码，管道的
-文件结束、EPIPE 与非阻塞读都是真实的；主体返回或抛出之后，替身在 `finally` 里关闭它 dup 出来的两个描述符，就像进程退出时那样。
+替身只把「起一个新进程」换成「起一个线程」：线程里执行的是生产的入口函数本身。submit 照常经 `_start_background` 建两条管道、调用
+`subprocess.Popen`；替身认出 `_reconcile`（本机后台推进进程）与 `_tunnel_watch`（云端隧道守护进程）的启动命令，把命令行交给生产的
+`_build_parser` 解析，在线程里调用 `__main__._cmd_reconcile` 或 `__main__._cmd_tunnel_watch`：进门恢复信号处置、回报描述符设为不可
+继承、从标准输入读一行、读到文件结束以 2 结束、解码、交给主体（`_advance_submitted` 或 `tunnel_host.hold_tunnel_for_cloud_run`）、
+返回退出码，这些都是生产代码。线程的退出码按真实进程 `sys.exit(main())` 的规则取入口的返回值（与 `_exits.cli_exit` 同一条规则）；
+入口抛出 SystemExit 之外的异常时，回溯写到这个线程这时的标准错误（见下「输出」），退出码是 1，异常记进 `InlineChild.error`，用例要么用
+`expect_error` 认领它，要么收尾时判失败。管道的文件结束、EPIPE 与非阻塞读都是真实的。
 
-替身只换掉三样进程层面的东西，并各自说明：
-- **改接输出**：主体的 `redirect_output` 换成不做 `dup2` 的记录函数（dup2 会改掉测试进程自己的 fd 1 与 2）。它收下日志描述符，此后
-  这个线程经 `sys.stdout` / `sys.stderr` 写出的文字按线程写进那个日志描述符；还没有改接输出的后台进程线程，不论经哪条流写的字都写到
-  submit 的标准错误（真实进程里它的两条流都接在那里），其余线程照常写到原来的流。所以 submit 的标准错误里只有回报之前后台进程写的
-  字，回报之后的写进真实的 `reconcile.log` 或守护进程日志。分流的流是装在标准流之上的替身（`_exits.StreamLayer`）：submit 经
-  `cli_exit` 执行时，`cli_exit` 只换它底下的去向，submit 返回之后它留着，后台进程线程此后写的字照样按线程分流。日志另按
+一个线程与一个新进程的差别在进程一级的状态上，替身只在这几处代替，各自说明：
+- **描述符的号**：新进程经 `pass_fds` 拿到同号的回报写端、标准输入是管道的读端（0 号）。线程与 submit 共用描述符表，submit 随后关掉
+  自己那两端，所以替身先 `os.dup` 这两端：命令行里的 `--report-fd` 换成复制出的号再解析；这个线程里交给 `handoff.read_line`、
+  `handoff.peer_closed`、`handoff.wait_readable` 的 0 号换成复制出的标准输入读端（入口与主体读标准输入都经这三处）。线程结束时关闭复制
+  出的描述符，就像进程退出时那样。
+- **信号处置**：信号处置属整个进程。线程里调用 `signal.signal`（入口进门恢复缺省处置的那一步）记进 `InlineChild.signal_calls`、不改
+  测试进程的处置；别的线程照常调用。
+- **改接输出**：主体的 `redirect_output` 缺省值（`handoff.redirect_output`，它 `dup2` 0、1、2 号）换成不改描述符的一层：收下日志描述符，
+  此后这个线程经 `sys.stdout` / `sys.stderr` 写出的文字按线程写进那个日志描述符，0 号改为空设备。还没有改接输出的后台进程线程，不论
+  经哪条流写的字都写到 submit 的标准错误（真实进程里它的两条流都接在那里），其余线程照常写到原来的流。所以 submit 的标准错误里只有
+  回报之前后台进程写的字，回报之后的写进真实的 `reconcile.log` 或守护进程日志。分流的流是装在标准流之上的替身（`_exits.StreamLayer`）：
+  submit 经 `cli_exit` 执行时，`cli_exit` 只换它底下的去向，submit 返回之后它留着，后台进程线程此后写的字照样按线程分流。日志另按
   `_exits.logging_without_test_handlers` 的说明：submit 返回之后后台进程线程要照真实进程写日志时，用例在等它的那一段用它。
-- **回报之前不启动子进程**：后台进程改接输出之前，`subprocess.Popen`、`os.fork`、`os.posix_spawn` 被调用即记一次违规并抛错，收尾时
-  判失败（ADR 0035 决策 3「输出」：回报之前起的子进程会继承接在 submit 标准错误上的描述符）。
-- **崩溃**：主体抛出的异常记进 `InlineChild.error`，不打回溯；进程入口里它会打在 submit 的标准错误上、随后进程退出。用例要么用
-  `expect_error` 认领它，要么收尾时判失败。
+- **回报之前不启动子进程**：替身起后台进程之前先发出 `subprocess.Popen` 本来会发出的审计事件，`_exits.spawns` 的记录里因此有这一次。
+  夹具在整条用例期间装着 `spawns(refuse=…)`：有后台进程还没有改接输出时，起任何进程（`subprocess.Popen`、`os.fork`、`os.posix_spawn`
+  一族）都被拒绝，用例失败（ADR 0035 决策 3「输出」：回报之前起的子进程会继承接在 submit 标准错误上的描述符）。
 
 另守一条输出约定：后台进程在改接输出之前不往标准错误写字，崩溃的回溯除外（ADR 0035 决策 3「输出」）。改接之前这个线程经
 `sys.stdout` / `sys.stderr` 写出的文字写到 submit 的标准错误，同时记进 `InlineChild.output_before_redirect`；收尾时这段文字不为空即判
 失败，除非用例经 `expect_crash_before_report()` 声明这条用例里后台进程在回报之前崩溃、而它确实在改接之前以异常结束。经 `os.write`
 直接写 fd 2 的字节绕过这两个流，这条约定的检查看不见它们（生产代码不这样写，见 `test_output_channels.py`）。
 
-推进本身由用例把 `detached.advance_local_run` 换成记录调用的函数，不起 worker；守护进程的轮询经 `watch_kwargs` 注入存储与墙钟。
+推进本身由用例把 `detached.advance_local_run` 换成记录调用的函数，不起 worker；守护进程的轮询参数（存储、墙钟、轮询间隔）由
+`watch_kwargs` 在 `hold_tunnel_for_cloud_run` 的定义处换掉缺省值（入口本身不传它们），其中的键不是那个函数带缺省值的仅限关键字参数
+时用例失败、不起后台进程。替身不起别的进程：后台进程线程里调用
+`subprocess.Popen` 起 worker 即让用例失败；主线程里不是后台进程的照常起。
 """
 from __future__ import annotations
 
+import contextlib
 import os
+import signal
 import subprocess
 import sys
 import threading
+import traceback
 from dataclasses import dataclass, field
+from typing import Sequence
 
 import pytest
 
@@ -38,13 +53,29 @@ import gherkai_cli.__main__ as m
 from gherkai_core.model import RunStateRead, Status
 from gherkai_runtime import handoff, tunnel_host
 
-from _exits import StreamLayer
+from _exits import Spawn, StreamLayer, _exit_status, spawns
 
 ENTRIES = ("_reconcile", "_tunnel_watch")
 
 
-class SpawnBeforeReport(AssertionError):
-    """后台进程在改接输出之前启动了子进程。"""
+def background_entry(args: Sequence[str] | None) -> str | None:
+    """一次起进程的参数是 submit 起的两种后台进程之一（`<解释器> -P -m gherkai_cli <入口> --report-fd <号>`）时给出入口名，否则 None。"""
+    args = list(args or ())
+    if "-m" not in args:
+        return None
+    i = args.index("-m")
+    if args[i + 1:i + 2] == ["gherkai_cli"] and len(args) > i + 2 and args[i + 2] in ENTRIES:
+        return args[i + 2]
+    return None
+
+
+def daemon_logs() -> dict[str, str]:
+    """系统临时目录（`inline_children` 夹具把它定在用例的临时目录）里隧道守护进程的各份日志：文件名 → 全文（取字节、按 UTF-8 严格
+    解码）。守护进程收到 run 的标识之后才打开日志（`tunnel_host.hold_tunnel_for_cloud_run`），没有收到时这里为空。"""
+    import tempfile
+    from pathlib import Path
+
+    return {p.name: p.read_bytes().decode("utf-8") for p in sorted(Path(tempfile.gettempdir()).glob("gherkai-tunnel-watch-*.log"))}
 
 
 class TerminalStore:
@@ -60,7 +91,8 @@ class TerminalStore:
 
 @dataclass(eq=False)
 class InlineChild:
-    """一个在线程里执行的后台进程。"""
+    """一个在线程里执行的后台进程。`report_fd` 是复制出的回报写端（命令行里的 `--report-fd` 换成了它），`input_fd` 是这个线程里 0 号
+    指向的描述符（复制出的标准输入读端，改接输出之后是空设备）。"""
 
     argv: list
     kwargs: dict
@@ -74,23 +106,18 @@ class InlineChild:
     error: BaseException | None = None
     error_claimed: bool = False
     log_fd: int | None = None
-    notes: list = field(default_factory=list)
+    signal_calls: list = field(default_factory=list)            # 线程里的 signal.signal 调用：(信号, 处置)
     output_before_redirect: list = field(default_factory=list)  # 改接输出之前经 sys.stdout / sys.stderr 写出的文字
-
-    def redirect(self, log_fd: int) -> None:
-        """替代 `handoff.redirect_output`：收下日志描述符，此后这个线程的输出写进它。"""
-        self.log_fd = log_fd
-        self.redirected.set()
-
-    def note(self, s: str) -> None:
-        """守护进程主体的 `note`：记下这一句，再交给进程入口用的同一个函数（以 `tunnel-watch:` 开头写到标准输出，这时已是日志）。"""
-        self.notes.append(s)
-        m._tunnel_watch_note(s)
 
     def expect_error(self, kind: type[BaseException]) -> BaseException:
         assert isinstance(self.error, kind), f"后台进程应以 {kind.__name__} 结束，实际是 {self.error!r}"
         self.error_claimed = True
         return self.error
+
+    def traceback_text(self) -> str:
+        """入口抛出的异常写到标准错误的那段回溯（与线程里写出的逐字相同）；没有异常时用例失败。"""
+        assert self.error is not None, f"后台进程 {self.entry} 没有以异常结束"
+        return "".join(traceback.format_exception(self.error))
 
     def wait(self, timeout: float = 10.0) -> None:
         assert self.done.wait(timeout), f"后台进程 {self.entry} 在 {timeout} 秒内没有结束"
@@ -136,97 +163,134 @@ class InlineChildren:
 
     def __init__(self, monkeypatch) -> None:
         self.children: list[InlineChild] = []
-        self.violations: list[str] = []
-        self.popen_error: OSError | None = None  # 给了即模拟「起不来后台进程」：Popen 抛它
-        self.before_child = None                  # 后台进程线程开始时调用 before_child(child)
+        self.popen_error: OSError | None = None   # 给了即模拟「起不来后台进程」：审计事件照常发出，随后 Popen 抛它
+        self.before_child = None                  # 后台进程线程开始时（入口之前）调用 before_child(child)
         self.on_spawn = None                      # Popen 被调用、线程启动之前在调用方线程里调用 on_spawn(argv, kwargs)
         self.watch_kwargs: dict = {"open_store": TerminalStore, "poll_interval_s": 0.05}
         self.crash_before_report = False          # 用例声明后台进程在回报之前崩溃：见 expect_crash_before_report
+        self._monkeypatch = monkeypatch
+        self._by_thread: dict[int, InlineChild] = {}
         self._routes: dict[int, int] = {}
         self._early: dict[int, list] = {}         # 还没有改接输出的后台进程线程 → 它写出的文字
         self._layers: tuple[_RoutedStream, _RoutedStream] | None = None   # 装在 sys.stdout、sys.stderr 之上的两层
         self._real_popen = subprocess.Popen
+        self._real_signal = signal.signal
         monkeypatch.setattr(subprocess, "Popen", self.popen)
-        for name in ("fork", "posix_spawn", "posix_spawnp"):
-            if hasattr(os, name):
-                monkeypatch.setattr(os, name, self._guarded(name, getattr(os, name)))
+        monkeypatch.setattr(signal, "signal", self._signal)
+        for name in ("read_line", "peer_closed", "wait_readable"):
+            monkeypatch.setattr(handoff, name, self._on_this_threads_stdin(getattr(handoff, name)))
+        for body in (m._advance_submitted, tunnel_host.hold_tunnel_for_cloud_run):
+            monkeypatch.setitem(body.__kwdefaults__, "redirect_output", self._redirect)
+
+    # ---- 进程一级的状态 ----
+
+    def _child(self) -> InlineChild | None:
+        return self._by_thread.get(threading.get_ident())
+
+    def _signal(self, signum, handler):
+        child = self._child()
+        if child is None:
+            return self._real_signal(signum, handler)
+        child.signal_calls.append((signum, handler))
+        return signal.getsignal(signum)
+
+    def _on_this_threads_stdin(self, real):
+        def call(fd, *args, **kwargs):
+            child = self._child()
+            return real(child.input_fd if child is not None and fd == 0 else fd, *args, **kwargs)
+        return call
+
+    def _redirect(self, log_fd: int) -> None:
+        """替代 `handoff.redirect_output`：先冲出两条流，收下日志描述符，此后这个线程的输出写进它，0 号改为空设备。"""
+        child = self._child()
+        assert child is not None, "改接输出只在后台进程线程里调用（替身之外调用会改掉测试进程的描述符）"
+        for stream in (sys.stdout, sys.stderr):
+            with contextlib.suppress(OSError, ValueError):
+                stream.flush()
+        child.log_fd = log_fd
+        self._routes[threading.get_ident()] = log_fd
+        self._early.pop(threading.get_ident(), None)
+        handoff.close_quietly(child.input_fd)
+        child.input_fd = os.open(os.devnull, os.O_RDONLY)
+        child.redirected.set()
 
     # ---- 回报之前不启动子进程 ----
 
-    def _pre_report(self) -> list[InlineChild]:
-        return [c for c in self.children if not c.done.is_set() and not c.redirected.is_set()]
-
-    def _guarded(self, name: str, real):
-        def guarded(*a, **k):
-            early = self._pre_report()
-            if early:
-                self.violations.append(f"{early[0].entry} 改接输出之前调用了 os.{name}")
-                raise SpawnBeforeReport(f"后台进程在回报之前调用了 os.{name}")
-            return real(*a, **k)
-        return guarded
+    def refuse_before_report(self, spawn: Spawn) -> str | None:
+        """`spawns(refuse=…)` 的判断：有后台进程还没有改接输出（也没有结束）时拒绝起进程。"""
+        early = [c for c in self.children if not c.done.is_set() and not c.redirected.is_set()]
+        if not early:
+            return None
+        return f"后台进程 {early[0].entry} 改接输出之前起了进程"
 
     # ---- Popen ----
 
     def popen(self, argv, **kwargs):
-        early = self._pre_report()
-        if early:
-            self.violations.append(f"{early[0].entry} 改接输出之前启动了子进程 {argv!r}")
-            raise SpawnBeforeReport(f"后台进程在回报之前启动了子进程 {argv!r}")
-        entry = next((a for a in argv if a in ENTRIES), None)
+        entry = background_entry(argv)
         if entry is None:
             if threading.current_thread() is not threading.main_thread():
                 raise AssertionError(f"替身不起 worker：请把推进换成记录调用的函数（收到 {argv!r}）")
             return self._real_popen(argv, **kwargs)
-        if self.popen_error is not None:
-            raise self.popen_error
+        argv = list(argv)
+        if entry == "_tunnel_watch":
+            self._check_watch_kwargs()
+        # 真实的 Popen 在起进程之前发出这个审计事件：`spawns` 的记录与拒绝都在这一层
+        sys.audit("subprocess.Popen", kwargs.get("executable") or argv[0], argv, kwargs.get("cwd"), kwargs.get("env"))
         if self.on_spawn is not None:
             self.on_spawn(argv, kwargs)
-        report_w = int(argv[argv.index("--report-fd") + 1])
+        if self.popen_error is not None:
+            raise self.popen_error
+        if entry == "_tunnel_watch":
+            for name, value in self.watch_kwargs.items():
+                self._monkeypatch.setitem(tunnel_host.hold_tunnel_for_cloud_run.__kwdefaults__, name, value)
         stdin = kwargs["stdin"]
         assert isinstance(stdin, int), f"后台进程的标准输入应是管道的读端描述符，收到 {stdin!r}"
-        child = InlineChild(argv=list(argv), kwargs=dict(kwargs), entry=entry,
-                            report_fd=os.dup(report_w), input_fd=os.dup(stdin))
+        at = argv.index("--report-fd") + 1
+        report_fd, input_fd = os.dup(int(argv[at])), os.dup(stdin)
+        child = InlineChild(argv=argv, kwargs=dict(kwargs), entry=entry, report_fd=report_fd, input_fd=input_fd)
         self._install_streams()
-        child.thread = threading.Thread(target=self._run, args=(child,), name=f"inline{entry}", daemon=True)
+        child.thread = threading.Thread(target=self._run, args=(child, [*argv[:at], str(report_fd), *argv[at + 1:]]),
+                                        name=f"inline{entry}", daemon=True)
         self.children.append(child)
         child.thread.start()
         return _Proc()
 
-    def _run(self, child: InlineChild) -> None:
-        self._early[threading.get_ident()] = child.output_before_redirect
+    def _check_watch_kwargs(self) -> None:
+        """`watch_kwargs` 的每个键都要是 `hold_tunnel_for_cloud_run` 带缺省值的仅限关键字参数（改接输出那一项归替身）：缺省值表里多出的键
+        解释器不报错、也不使用，写错的键会让守护进程照生产的缺省值执行，所以这里让用例失败，不起后台进程。"""
+        takes = sorted(set(tunnel_host.hold_tunnel_for_cloud_run.__kwdefaults__) - {"redirect_output"})
+        for name in self.watch_kwargs:
+            if name not in takes:
+                pytest.fail(f"watch_kwargs 里的 {name!r} 不是 hold_tunnel_for_cloud_run 带缺省值的仅限关键字参数，守护进程不会收到它"
+                            f"（可以给的：{'、'.join(takes)}）")
+
+    def _run(self, child: InlineChild, argv: list[str]) -> None:
+        ident = threading.get_ident()
+        self._by_thread[ident] = child
+        self._early[ident] = child.output_before_redirect
         try:
             if self.before_child is not None:
                 self.before_child(child)
-            # 同进程入口读输入的那一步：读到文件结束即以 2 结束、不输出；读不出时经回报管道交回那一句、以 2 结束
-            read = m._read_advancer_input if child.entry == "_reconcile" else m._read_watch_input
-            inp = read(child.input_fd, report_fd=child.report_fd)
-            if inp is None:
-                child.returncode = 2
-                return
-            if child.entry == "_reconcile":
-                child.returncode = m._advance_submitted(
-                    inp, report_fd=child.report_fd, input_fd=child.input_fd, redirect_output=self._redirector(child))
-            else:
-                child.returncode = tunnel_host.hold_tunnel_for_cloud_run(
-                    inp, report_fd=child.report_fd, input_fd=child.input_fd,
-                    note=child.note, redirect_output=self._redirector(child), **self.watch_kwargs)
-        except BaseException as e:  # noqa: BLE001 —— 进程里它会打出回溯、进程退出；这里记下，由用例认领
+            args = m._build_parser().parse_args(argv[argv.index("-m") + 2:])
+            entry = {"_reconcile": m._cmd_reconcile, "_tunnel_watch": m._cmd_tunnel_watch}[args.command]
+            try:
+                returned: object = entry(args)
+            except SystemExit as exc:
+                returned = exc.code
+            child.returncode, extra = _exit_status(returned)
+            sys.stderr.write(extra)
+        except BaseException as e:  # noqa: BLE001 —— 真实进程在这里打出回溯、以 1 退出；替身照样写出回溯，异常由用例认领
             child.error = e
+            traceback.print_exception(e, file=sys.stderr)
+            child.returncode = 1
         finally:
-            self._routes.pop(threading.get_ident(), None)
-            self._early.pop(threading.get_ident(), None)
-            handoff.close_quietly(child.report_fd)
-            handoff.close_quietly(child.input_fd)
-            if child.log_fd is not None:
-                handoff.close_quietly(child.log_fd)
+            self._routes.pop(ident, None)
+            self._early.pop(ident, None)
+            self._by_thread.pop(ident, None)
+            for fd in (child.report_fd, child.input_fd, child.log_fd):
+                if fd is not None:
+                    handoff.close_quietly(fd)
             child.done.set()
-
-    def _redirector(self, child: InlineChild):
-        def redirect(log_fd: int) -> None:
-            child.redirect(log_fd)
-            self._routes[threading.get_ident()] = log_fd
-            self._early.pop(threading.get_ident(), None)
-        return redirect
 
     def _install_streams(self) -> None:
         if self._layers is None:
@@ -240,11 +304,10 @@ class InlineChildren:
         return self.children[0]
 
     def settle(self, timeout: float = 10.0) -> None:
-        """等全部后台进程结束，判回报之前启动子进程的违规。崩溃由用例在这之后用 `expect_error` 认领，没有认领的在收尾时判失败。"""
+        """等全部后台进程结束。崩溃由用例在这之后用 `expect_error` 认领，没有认领的在收尾时判失败；回报之前起进程由夹具里的
+        `spawns(refuse=…)` 拒绝，用例在收尾时失败。"""
         for c in self.children:
             c.wait(timeout)
-        if self.violations:
-            pytest.fail("；".join(self.violations))
 
     def check_unclaimed_errors(self) -> None:
         for c in self.children:
@@ -293,8 +356,9 @@ def inline_children(monkeypatch, tmp_path):
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     children = InlineChildren(monkeypatch)
     try:
-        yield children
-        children.settle()
+        with spawns(refuse=children.refuse_before_report):
+            yield children
+            children.settle()
         children.check_unclaimed_errors()
         children.check_output_before_redirect()
     finally:

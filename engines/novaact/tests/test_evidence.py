@@ -263,7 +263,7 @@ def test_written_evidence_is_standard_json_with_non_finite_numbers_from_the_traj
     这份轨迹。"""
     traj_path = tmp_path / "act_0_trajectory.json"
     traj_path.write_text(json.dumps(NON_FINITE_TRAJECTORY), encoding="utf-8")
-    raw = traj_path.read_text(encoding="utf-8")
+    raw = traj_path.read_bytes().decode("utf-8")
     # 前提：轨迹里是这几个字面量
     assert (raw.count('"value": NaN'), "[1, Infinity]" in raw, '"x": -Infinity' in raw,
             '"time_worked_s": Infinity' in raw) == (2, True, True, True)
@@ -271,7 +271,7 @@ def test_written_evidence_is_standard_json_with_non_finite_numbers_from_the_traj
         base_dir=tmp_path, scope_id="s", scenario_id="sc:1", step_index=0, keyword="When", text="向下滚动",
         status="passed", message=None, acts=[ev.ActRecord(index=0, prompt="向下滚动", trajectory_path=str(traj_path))],
         ref_for=lambda p: f"file://{p}")
-    assert json_doc(Path(written.json_path).read_text(encoding="utf-8"), end="") == {
+    assert json_doc(Path(written.json_path).read_bytes().decode("utf-8"), end="") == {
         "schema_version": 1, "engine": "novaact", "scope_id": "s", "scenario_id": "sc:1", "step_index": 0,
         "step": {"keyword": "When", "text": "向下滚动"}, "status": "passed", "message": None,
         "acts": [{"index": 0, "prompt": "向下滚动", "vote": None, "url": "https://app.example/",
@@ -329,7 +329,7 @@ def test_write_step_evidence_masks_tunnel_credentials(tmp_path):
         text=f'打开 "{cred}login"', status="failed", message=f"页面停在 {cred}home 未跳转",
         acts=[ev.ActRecord(index=0, prompt=f"确认 {cred}home 已加载", vote=False, trajectory_path=str(traj_path))],
         ref_for=lambda p: f"file://{p}")
-    raw = Path(written.json_path).read_text(encoding="utf-8")
+    raw = Path(written.json_path).read_bytes().decode("utf-8")
     assert "u1:p1@" not in raw
     assert "***@" in raw
     doc = json.loads(raw)

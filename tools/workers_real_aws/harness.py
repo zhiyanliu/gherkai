@@ -6,7 +6,10 @@
   按路径载入仓库里的 `deploy_aws/tests/test_workers.py`（模块名取 `test_workers`），取得到 pytest 的断言改写钩子时经它载入，
   失败信息与直接执行原文件相同。原模块的 test_ 函数与辅助名字复制进本模块，pytest 在本模块里收集到同一批用例；用例与
   辅助函数仍经**原模块的全局**读 PREFIX / ACCOUNT / REGISTRY / REGION，夹具用 monkeypatch 改原模块对象上的这四个属性。
-  夹具 `_presentation_is_environment_independent` 原样沿用原模块的那个对象；`_aws_env` 与 `aws` 在这里重定义。
+  各包共用的测试环境（cli/tests/_test_environment.py 的 `FIXTURES`：凭证隔离、项目配置与隧道令牌的环境变量、颜色与宽度）
+  在 deploy_aws/tests 下经那里的 conftest 生效，本装置不经那个目录，同样把这几个夹具复制进本模块；real 下凭证隔离那一项换成
+  什么也不做的同名夹具（用例要经宿主的凭证链取得真实凭证），其余照常生效。`_aws_env` 与 `aws` 在这里重定义，`_aws_env` 依赖
+  凭证隔离、排在它之后。
   本文件不以 `test_` 开头，仓库的 pytest 配置不会顺带收集它；在命令行上显式给出它的路径时 pytest 照常收集。
 
 环境变量（取值与校验见 conftest.py 的 `settings`）
@@ -211,6 +214,12 @@ if __name__ != "__main__":
             continue
         globals()[_k] = _v
     ORIGINAL_TEST_NAMES = sorted(k for k, v in vars(orig).items() if k.startswith("test_") and callable(v))
+    # 各包共用的测试环境：deploy_aws/tests 下经那里的 conftest 生效，本装置不经那个目录，照载入原模块的方式把这几个夹具复制进本模块
+    # （原模块载入时已把 cli/tests 放进 sys.path）。真实账户模式下凭证隔离那一项换成下面同名的、什么也不做的夹具
+    import _test_environment  # noqa: E402
+    for _k in _test_environment.FIXTURES:
+        if not (REAL and _k == "_no_real_aws_credentials"):
+            globals()[_k] = getattr(_test_environment, _k)
     from gherkai_deploy_aws import names, workers  # noqa: E402  与原模块同一对象
 else:
     from gherkai_deploy_aws import names  # 清扫入口只需要命名
@@ -486,8 +495,15 @@ def _gkp_session():
 
 # --------------------------------------------------------------------------- 夹具
 
+if __name__ != "__main__" and REAL:
+    @pytest.fixture(autouse=True)
+    def _no_real_aws_credentials():
+        """真实账户模式：不做共用的凭证隔离（它去掉宿主的凭证来源、把配置文件指向空文件），用例经宿主的凭证链取得真实凭证。"""
+
+
 @pytest.fixture(autouse=True)
-def _aws_env(monkeypatch):
+def _aws_env(monkeypatch, _no_real_aws_credentials):
+    # 依赖凭证隔离，排在它之后：同一个模块里的自动夹具按名字的先后执行，不显式依赖时它会去掉这里设下的假凭证
     if REAL_PATHS:
         # 经命令行入口执行的用例由产品自己建 SSM、ECR 与 CloudFormation 的句柄：重试设定经环境变量给到它们，与 `_client_config` 相同
         monkeypatch.setenv("AWS_RETRY_MODE", "adaptive")

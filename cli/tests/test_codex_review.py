@@ -279,7 +279,7 @@ def test_first_round_call_form_stdin_log_and_output(tmp_path, env):
     log = Path(f"{out}.log").read_text(encoding="utf-8")
     assert "session id: 0199-abc" in log and "替身 codex 的 stderr" in log
     assert proc.stdout == f"session id: 0199-abc\n{out}\n"
-    assert out.read_text(encoding="utf-8") == "复核意见\n"
+    assert out.read_bytes().decode("utf-8") == "复核意见\n"
 
 
 def test_first_round_passes_model_and_effort(tmp_path, env):
@@ -311,7 +311,7 @@ def test_resume_call_form_and_explicit_log(tmp_path, env):
     assert record["args"] == ["exec", "resume", "0199-abc", "-c", 'sandbox_mode="read-only"',
                               "-m", "m1", "-c", 'model_reasoning_effort="ultra"', "-o", str(out), "-"]
     assert record["stdin"].encode("latin-1") == _stdin_for(GOOD_RESUME.encode("utf-8"))
-    assert "替身 codex 的 stderr" in log.read_text(encoding="utf-8")
+    assert "替身 codex 的 stderr" in log.read_bytes().decode("utf-8")
     assert not Path(f"{out}.log").exists()
 
 

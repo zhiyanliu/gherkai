@@ -23,6 +23,7 @@ from gherkai_runtime import data_versions as _dv
 from gherkai_runtime import names as _names
 
 from _backend_data_versions import stub_backend_data_versions
+from _exits import spawns
 from test_backend_cloud import (ORIGIN, STUB_VARIANT_CAPABILITIES, STUB_VARIANT_PUSHED_AT, _install_fake_tunnel,
                                 _patch_cloud_handles)
 from test_main import _cloud_backend_ok, _fake_locator, _stub_device_farm, _stub_stop_timeout
@@ -78,10 +79,11 @@ def _caps(engine: str, **changes) -> dict:
 
 
 def _boundaries(monkeypatch) -> dict:
-    """写记录、补全运行定义、上传安装包、启动后台进程四处调用边界：被调用即记下并失败（之后的一步本来就不该发生）。"""
+    """写记录、补全运行定义、上传安装包三处调用边界：被调用即记下并失败（之后的一步本来就不该发生）。起进程（后台进程）在 `_submit`
+    里由 `spawns(refuse=…)` 记下并拒绝，记进 "spawned" 一项。"""
     from gherkai_runtime import app_upload
 
-    calls: dict = {"stores": [], "complete": [], "upload": [], "background": []}
+    calls: dict = {"stores": [], "complete": [], "upload": []}
 
     def forbid(name):
         def call(*a, **k):
@@ -92,12 +94,11 @@ def _boundaries(monkeypatch) -> dict:
     monkeypatch.setattr(compose, "build_cloud_stores", forbid("stores"))
     monkeypatch.setattr(m, "_complete_cloud_definition", forbid("complete"))
     monkeypatch.setattr(app_upload, "ensure_app_object", forbid("upload"))
-    monkeypatch.setattr(m, "_start_background", forbid("background"))
     return calls
 
 
 def _no_side_effects(calls: dict, record: list) -> None:
-    assert calls == {"stores": [], "complete": [], "upload": [], "background": []}
+    assert calls == {"stores": [], "complete": [], "upload": [], "spawned": []}
     assert record == []   # 假的存储句柄一个都没有建，没有任何写
 
 
@@ -111,7 +112,8 @@ def _submit(tmp_path, monkeypatch, capsys, *, records: dict, text: str = DESKTOP
     if reads is not None:
         stub_backend_data_versions(monkeypatch, reads=reads)
     calls = _boundaries(monkeypatch)
-    rc = m.main(_argv(tmp_path, text, *extra))
+    with spawns(refuse="核所选镜像没有通过时不该起进程") as calls["spawned"]:
+        rc = m.main(_argv(tmp_path, text, *extra))
     cap = capsys.readouterr()
     return rc, cap.out, cap.err, record, calls
 
@@ -146,7 +148,8 @@ def test_submit_compares_the_image_with_the_backend_value_read_at_the_start_not_
     _patch_cloud_handles(monkeypatch, record)
     stub_backend_data_versions(monkeypatch, values=ours)
     calls = _boundaries(monkeypatch)
-    assert m.main(_argv(tmp_path)) == 2
+    with spawns(refuse="核所选镜像没有通过时不该起进程") as calls["spawned"]:
+        assert m.main(_argv(tmp_path)) == 2
     err = capsys.readouterr().err
     assert err.splitlines()[-1] == (f"变体 base 在 novaact 上的镜像的 worker 协议版本是 {P}，后端记下的是 {P + 5}"
                                     f"（后端记下的发行版本：1.5.0；这个镜像推送于 {PUSHED_SHOWN[local_zone]}）。没有写下任何记录。"

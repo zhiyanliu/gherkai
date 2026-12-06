@@ -34,7 +34,7 @@ from gherkai_runtime import names as _names
 from gherkai_runtime import tunnel as gtunnel
 
 from _backend_data_versions import stub_backend_data_versions, with_interface
-from _inline_children import inline_children  # noqa: F401 —— 夹具：submit 启动的后台进程在线程里执行
+from _inline_children import daemon_logs, inline_children  # noqa: F401 —— 夹具：submit 启动的后台进程在线程里执行
 from test_main import _fake_schedule_factory, _plan_progress
 
 
@@ -1015,7 +1015,7 @@ def test_cloud_submit_state_write_error_with_a_tunnel_releases_the_daemon_and_sa
     [line] = [ln for ln in cap.err.splitlines() if "不确定" in ln]
     assert line.endswith("过几秒仍查不到这个 run 再重新提交。隧道已不再可用，这个 run 如果已经建成，其中要访问被测应用的 job 会失败。")
     assert daemon_when_reported == [(True, 0)]   # 会话已关闭，主体已经返回
-    assert inline_children.only().notes == []    # 守护进程没有收到 run 的标识
+    assert daemon_logs() == {}    # 守护进程没有收到 run 的标识
 
 
 # ---- 后端的报告前缀不是缺省值：照抄的 status 命令带着这次提交的 --report-dir（ADR 0041 决策六「照抄的云端命令」一条）----
@@ -1399,7 +1399,7 @@ def test_submit_cloud_run_already_exists_exits_2_after_releasing_the_daemon(expo
     if expose:
         child = inline_children.only()
         assert daemon_when_reported == [(True, 0)]   # 会话已关闭，主体已经返回
-        assert child.returncode == 0 and child.notes == [] and service.closed
+        assert child.returncode == 0 and daemon_logs() == {} and service.closed
     else:
         assert inline_children.children == [] and service.starts == []
 

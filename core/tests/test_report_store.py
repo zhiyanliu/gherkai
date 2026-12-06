@@ -157,7 +157,7 @@ def test_index_html_links_and_summary(tmp_path: Path):
     run = _run_with_refs(tmp_path)
     store = LocalReportStore(tmp_path / "reports")
     idx = store.write(run.run_id, run, created_at="x")
-    txt = _uri_to_path(idx).read_text("utf-8")
+    txt = _uri_to_path(idx).read_bytes().decode("utf-8")
     assert "20260629-abc123" in txt
     assert "passed" in txt.lower()
     assert "midscene" in txt
@@ -181,11 +181,11 @@ def test_index_html_votes_tally_shown_only_when_multi_vote(tmp_path: Path):
         )], status=Status.PASSED)
     store = LocalReportStore(tmp_path / "reports")
     # 多票：显 tally
-    txt3 = _uri_to_path(store.write("vrun", _run(3), created_at="x")).read_text("utf-8")
+    txt3 = _uri_to_path(store.write("vrun", _run(3), created_at="x")).read_bytes().decode("utf-8")
     assert "3/3 票" in txt3
     # 单票：隐藏（不出现 1/1 票）
     import shutil; shutil.rmtree(tmp_path / "reports")
-    txt1 = _uri_to_path(store.write("vrun", _run(1), created_at="x")).read_text("utf-8")
+    txt1 = _uri_to_path(store.write("vrun", _run(1), created_at="x")).read_bytes().decode("utf-8")
     assert "1/1 票" not in txt1
 
 
@@ -209,7 +209,7 @@ def test_index_html_shows_verdict_even_without_report_refs(tmp_path: Path):
     )
     store = LocalReportStore(tmp_path / "reports")
     idx = store.write(run.run_id, run)
-    txt = _uri_to_path(idx).read_text("utf-8")
+    txt = _uri_to_path(idx).read_bytes().decode("utf-8")
     # 判定明细可见
     assert "判定明细" in txt
     assert "features/anchor.feature:7" in txt
@@ -238,7 +238,7 @@ def test_index_html_taints_shortcircuited_step(tmp_path: Path):
         status=Status.ERROR,
     )
     store = LocalReportStore(tmp_path / "reports")
-    txt = _uri_to_path(store.write(run.run_id, run)).read_text("utf-8")
+    txt = _uri_to_path(store.write(run.run_id, run)).read_bytes().decode("utf-8")
     assert "被跳过" in txt                          # 被短路的 step 有旁注
     assert "skipped" in txt                         # 短路 step 显 skipped 态
     # 旁注只挂 step[1]（shortcircuited），不挂 step[0]（error 本身）——用 taint CSS class 精确定位
@@ -263,7 +263,7 @@ def test_index_html_no_taint_on_plain_failed(tmp_path: Path):
         status=Status.ERROR,
     )
     store = LocalReportStore(tmp_path / "reports")
-    txt = _uri_to_path(store.write(run.run_id, run)).read_text("utf-8")
+    txt = _uri_to_path(store.write(run.run_id, run)).read_bytes().decode("utf-8")
     assert "被跳过" not in txt                       # 无 shortcircuited step → 无旁注 span
     assert txt.count("taint") == 1                  # 只剩 CSS 定义那一处，无 span
 
@@ -330,7 +330,7 @@ def test_href_in_the_run_tree_is_the_encoded_relative_path_of_the_raw_file_path(
     assert second == "a%3Ab/x.html"
     assert (run_dir / unquote(first)).read_text("utf-8") == "traj"
     assert (run_dir / unquote(second)).read_text("utf-8") == "colon"
-    page = (run_dir / "index.html").read_text("utf-8")
+    page = (run_dir / "index.html").read_bytes().decode("utf-8")
     assert f'<a href="{first}">' in page and f'<a href="{second}">' in page
 
 
@@ -346,7 +346,7 @@ def test_file_uri_with_remote_host_gets_no_link_and_is_shown_as_text(tmp_path: P
     index = store.write(run.run_id, run)
     m = json.loads((tmp_path / "reports" / "unc" / "manifest.json").read_text("utf-8"))
     assert m["report_index"][0]["href"] is None
-    page = _uri_to_path(index).read_text("utf-8")
+    page = _uri_to_path(index).read_bytes().decode("utf-8")
     assert "<code>file://server/share/x.html</code>" in page and 'href="file://server' not in page
 
 
@@ -428,7 +428,7 @@ def test_refs_that_are_not_valid_uris_still_get_a_report(tmp_path: Path):
     assert [e["href"] for e in m["report_index"]] == [
         None, "https://[", None, None, "file:/x", "FILE:///x", None, "file:///tmp/a%00b.html", "x%FF.html", outside_href,
         'https://example.com/"><script>']
-    page = _uri_to_path(index).read_text("utf-8")
+    page = _uri_to_path(index).read_bytes().decode("utf-8")
     rows = page[page.index('<ul class="refs">'):].split("</li>")
     assert [r.count("<a href=") for r in rows[:11]] == [0, 1, 0, 0, 1, 1, 0, 1, 1, 1, 1]  # 每行里锚点之后的链接（↑ 回链不在这几行）
     for i, shown in ((0, "<code>file://[</code>"), (3, "<code>file://</code>"), (6, "<code>rel/&lt;b&gt;.html</code>")):
@@ -491,7 +491,7 @@ def test_empty_report_refs_still_valid_index(tmp_path: Path):
     run = _rr("empty-run", [_jr("s", "novaact", status=Status.PASSED)], status=Status.PASSED)
     store = LocalReportStore(tmp_path / "reports")
     idx = store.write(run.run_id, run)
-    txt = _uri_to_path(idx).read_text("utf-8")
+    txt = _uri_to_path(idx).read_bytes().decode("utf-8")
     assert "empty-run" in txt
     assert "无报告产物" in txt  # 空态有效页
     m = json.loads((tmp_path / "reports" / "empty-run" / "manifest.json").read_text("utf-8"))
@@ -506,7 +506,7 @@ def test_index_shows_fail_fast_reason_in_neutral_note_not_error_red(tmp_path):
     reason = "fail-fast：其他 job 出错，本 job 没有启动"
     run = _rr("r-ff", [], status=Status.ABORTED, message="有 job 出错，余下的 job 不再启动（fail-fast）",
               without_detail=(("checkout", Status.SKIPPED, reason),))
-    html = _uri_to_path(store.write(run.run_id, run, created_at="2026-06-29T00:00:00Z")).read_text(encoding="utf-8")
+    html = _uri_to_path(store.write(run.run_id, run, created_at="2026-06-29T00:00:00Z")).read_bytes().decode("utf-8")
     assert f'<span class="note">{reason}</span>' in html
     assert 'class="err"' not in html
 
@@ -527,7 +527,7 @@ def test_index_lists_jobs_ended_without_detail_after_the_detailed_ones_without_a
     run = assemble_run_result(meta, RunState(run_id="order", status=Status.ERROR, jobs=states,
                                              message="执行这个 run 的 gherkai 进程已退出（已记为已结束）"),
                               [detailed], duration_ms=None)
-    txt = _uri_to_path(LocalReportStore(tmp_path).write(run.run_id, run)).read_text(encoding="utf-8")
+    txt = _uri_to_path(LocalReportStore(tmp_path).write(run.run_id, run)).read_bytes().decode("utf-8")
     assert "判定明细（1 job，另有 2 job 没有判定明细）" in txt
     assert txt.index("<code>a</code>") < txt.index("<code>b</code>") < txt.index("<code>c</code>")
     assert '<code>a</code> <b>error</b>' in txt  # 状态取运行态，不取明细里的 passed
@@ -556,7 +556,7 @@ def test_index_notes_the_unrecorded_device_metering_only_for_a_device_job_ended_
               "w": JobState("w", Status.ABORTED, session_id="bs-1", claimed_at=claimed, message="没有结果")}
     run = assemble_run_result(meta, RunState(run_id="metering", status=Status.ABORTED, jobs=states), [], duration_ms=None)
     assert (run.device_observed_s, run.device_observed_missing) == (0.0, 0)
-    txt = _uri_to_path(LocalReportStore(tmp_path).write(run.run_id, run)).read_text(encoding="utf-8")
+    txt = _uri_to_path(LocalReportStore(tmp_path).write(run.run_id, run)).read_bytes().decode("utf-8")
     rows = {sid: txt[txt.index(f"<code>{sid}</code>"):] for sid in ("d", "p", "w")}
     assert DEVICE_METERING_NOT_RECORDED in rows["d"].split("<code>p</code>")[0]
     assert txt.count(DEVICE_METERING_NOT_RECORDED) == 1  # p（没有启动过）与 w（桌面）都没有
@@ -574,7 +574,7 @@ def test_index_html_step_reason_follows_job_style_and_has_no_orphan_css_class(tm
         StepResult(index=2, status=Status.PASSED),
     ])])
     uri = LocalReportStore(tmp_path).write("r1", _rr("r1", [jr], status=Status.ERROR))
-    txt = _uri_to_path(uri).read_text(encoding="utf-8")
+    txt = _uri_to_path(uri).read_bytes().decode("utf-8")
     assert '<span class="err">assertion_failed: AI 断言未过多数票（0/1）：x</span>' in txt
     assert '<span class="note">只有原因没有分类</span>' in txt
     used = set(re.findall(r'class="([a-zA-Z][\w-]*)"', txt))
@@ -592,7 +592,7 @@ def test_index_reason_with_error_type_but_no_message_has_no_orphan_colon(tmp_pat
         ]),
     ])
     uri = LocalReportStore(tmp_path).write("r-nomsg", _rr("r-nomsg", [jr], status=Status.ERROR))
-    txt = _uri_to_path(uri).read_text(encoding="utf-8")
+    txt = _uri_to_path(uri).read_bytes().decode("utf-8")
     assert '<span class="err">worker_crashed</span>' in txt
     assert '<span class="err">network_error</span>' in txt
     assert "worker_crashed:" not in txt and "network_error:" not in txt

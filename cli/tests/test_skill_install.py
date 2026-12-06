@@ -14,19 +14,18 @@ import pytest
 from gherkai_cli import __main__ as m
 from gherkai_cli import skill_install
 
+from _exits import Dir, File, installed_as, tree
+
 # 包内那份 skill 的源文件（安装的源）。定位与被测 code 一样只有这一条路：包目录下 skills/gherkai，无仓库根回落。
 SRC = Path(m.__file__).resolve().parent / "skills" / "gherkai"
 CLAUDE_SKILLS = Path(".claude") / "skills" / "gherkai"
 CODEX_SKILLS = Path(".agents") / "skills" / "gherkai"
 
 
-def _tree(root: Path) -> dict[str, bytes]:
-    """{相对路径: 字节}（排除 __pycache__ / *.pyc，与拷贝侧判法一致）。"""
-    return {
-        str(p.relative_to(root)): p.read_bytes()
-        for p in sorted(root.rglob("*"))
-        if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"
-    }
+def _without_bytecode(snapshot: dict) -> dict:
+    """`tree` 的快照去掉 __pycache__ 目录及其之下、以 .pyc 结尾的条目：安装时不复制它们（与拷贝侧判法一致）。"""
+    return {path: entry for path, entry in snapshot.items()
+            if "__pycache__" not in path.split("/") and not path.endswith(".pyc")}
 
 
 def test_source_tree_is_locatable():
@@ -34,14 +33,15 @@ def test_source_tree_is_locatable():
     assert (SRC / "SKILL.md").is_file(), f"包内没找到 skill 源：{SRC}"
 
 
-def test_fresh_install_writes_packaged_tree_plus_marker(tmp_path, capsys):
+def test_fresh_install_writes_packaged_tree_plus_marker(tmp_path, monkeypatch, capsys):
+    installed_as(monkeypatch, "1.5.0")
     rc = m.main(["skill", "install", "--dir", str(tmp_path)])
     assert rc == 0
     dst = tmp_path / CLAUDE_SKILLS
-    installed = _tree(dst)
+    installed = tree(dst)
     marker = installed.pop(skill_install.MARKER_NAME)
-    assert installed == _tree(SRC)          # 装完即包内那份逐字节
-    assert marker.decode("utf-8").strip() == (m._installed_version() or skill_install.UNKNOWN_VERSION)
+    assert installed == _without_bytecode(tree(SRC))          # 装完即包内那份逐字节
+    assert marker == File(b"1.5.0\n")                       # 版本标记是本机的发行版本一行
     out, err = capsys.readouterr()
     assert out == ""                        # stdout 只属 --print
     assert str(dst) in err                  # 落点提示走 stderr
@@ -63,10 +63,10 @@ def test_reinstall_converges_and_drops_stale_files(tmp_path):
     (dst / "leftover" / "junk.md").write_text("x", encoding="utf-8")
 
     assert m.main(["skill", "install", "--dir", str(tmp_path)]) == 0
-    installed = _tree(dst)
+    installed = tree(dst)
     assert skill_install.MARKER_NAME in installed
     installed.pop(skill_install.MARKER_NAME)
-    assert installed == _tree(SRC)               # 整目录收敛：旧 reference 不留
+    assert installed == _without_bytecode(tree(SRC))               # 整目录收敛：旧 reference 不留
     assert not (dst / "leftover").exists()
 
 
@@ -98,7 +98,7 @@ def test_agent_all_refuses_before_touching_the_other_location(tmp_path):
 
     assert m.main(["skill", "install", "--dir", str(tmp_path), "--agent", "all"]) == 2
     assert not (tmp_path / ".claude").exists()
-    assert _tree(foreign) == {"mine.md": b"x"}
+    assert tree(foreign) == {".": Dir(), "mine.md": File(b"x")}
 
 
 def test_agent_all_writes_both_locations(tmp_path):
@@ -131,7 +131,7 @@ def test_global_installs_under_home(tmp_path, monkeypatch):
 def test_pointer_yes_appends_exactly_once_across_two_runs(tmp_path):
     for _ in range(2):
         assert m.main(["skill", "install", "--dir", str(tmp_path), "--pointer", "yes"]) == 0
-    text = (tmp_path / "CLAUDE.md").read_text(encoding="utf-8")    # 文件不存在时会建出来
+    text = (tmp_path / "CLAUDE.md").read_bytes().decode("utf-8")    # 文件不存在时会建出来
     assert text.count(skill_install.POINTER_LINE) == 1
     assert not (tmp_path / "AGENTS.md").exists()
 
@@ -139,7 +139,7 @@ def test_pointer_yes_appends_exactly_once_across_two_runs(tmp_path):
 def test_pointer_yes_for_codex_appends_to_agents_md_keeping_existing(tmp_path):
     (tmp_path / "AGENTS.md").write_text("# 项目约定\n已有内容\n", encoding="utf-8")
     assert m.main(["skill", "install", "--dir", str(tmp_path), "--agent", "codex", "--pointer", "yes"]) == 0
-    text = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+    text = (tmp_path / "AGENTS.md").read_bytes().decode("utf-8")
     assert text.startswith("# 项目约定\n已有内容\n")
     assert text.count(skill_install.POINTER_LINE) == 1
     assert not (tmp_path / "CLAUDE.md").exists()
@@ -176,7 +176,7 @@ def test_tty_asks_once_and_honours_the_answer(tmp_path, monkeypatch, reply, appe
     for name in ("CLAUDE.md", "AGENTS.md"):
         assert (tmp_path / name).is_file() is appended
         if appended:
-            assert (tmp_path / name).read_text(encoding="utf-8").count(skill_install.POINTER_LINE) == 1
+            assert (tmp_path / name).read_bytes().decode("utf-8").count(skill_install.POINTER_LINE) == 1
 
 
 def test_unknown_version_writes_the_unknown_token(tmp_path, monkeypatch):
@@ -184,7 +184,7 @@ def test_unknown_version_writes_the_unknown_token(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "_installed_version", lambda: None)
     assert m.main(["skill", "install", "--dir", str(tmp_path)]) == 0
     dst = tmp_path / CLAUDE_SKILLS
-    marker = (dst / skill_install.MARKER_NAME).read_text(encoding="utf-8").strip()
+    marker = (dst / skill_install.MARKER_NAME).read_bytes().decode("utf-8").strip()
     assert marker == skill_install.UNKNOWN_VERSION == "版本未知"
     assert "unknown" not in marker
     assert (dst / "SKILL.md").is_file()      # 不拒装
@@ -237,6 +237,6 @@ def test_agent_all_pointer_failure_on_one_file_still_handles_the_other(tmp_path,
     assert m.main(["skill", "install", "--dir", str(tmp_path), "--agent", "all", "--pointer", "yes"]) == 2
     err = capsys.readouterr().err
     assert claude_md.read_bytes() == before
-    assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8").endswith(skill_install.POINTER_LINE + "\n")
+    assert (tmp_path / "AGENTS.md").read_bytes().decode("utf-8").endswith(skill_install.POINTER_LINE + "\n")
     assert f"{claude_md} 不是 UTF-8 编码" in err
     assert f"已加入 {tmp_path / 'AGENTS.md'}" in err

@@ -25,7 +25,7 @@ def test_emit_writes_jsonline_to_injected_fd(tmp_path, monkeypatch):
     sink.emit({"type": "scope_started", "scopeId": "s:0"})
     sink.emit({"type": "scope_done", "scopeId": "s:0"})
     # 读回：两行、各是一个事件、顺序保持（每条 flush）
-    lines = f.read_text(encoding="utf-8").strip().split("\n")
+    lines = f.read_bytes().decode("utf-8").strip().split("\n")
     assert [json.loads(x)["type"] for x in lines] == ["scope_started", "scope_done"]
 
 
@@ -35,7 +35,7 @@ def test_emit_preserves_chinese_ensure_ascii_false(tmp_path, monkeypatch):
     fd = os.open(str(f), os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
     monkeypatch.setenv("EVENTS_FD", str(fd))
     EventSink.from_env(log=_unused_log).emit({"message": "断言未过"})
-    raw = f.read_text(encoding="utf-8")
+    raw = f.read_bytes().decode("utf-8")
     assert "断言未过" in raw            # 原样中文
     assert "\\u" not in raw             # 没被转义
 
@@ -47,7 +47,7 @@ def test_emit_masks_tunnel_credentials_in_serialized_line(tmp_path, monkeypatch)
     monkeypatch.setenv("EVENTS_FD", str(fd))
     EventSink.from_env(log=_unused_log).emit({"type": "step_done", "status": "failed",
                                "message": "页面停在 https://u1:p1@h.example/ 未跳转"})
-    raw = f.read_text(encoding="utf-8")
+    raw = f.read_bytes().decode("utf-8")
     assert "u1:p1@" not in raw
     assert "https://***@h.example/" in raw
     assert json.loads(raw)["message"] == "页面停在 https://***@h.example/ 未跳转"   # 仍是一条合法 JSON
@@ -150,7 +150,7 @@ def test_fd_state_lines_read_back_whole(tmp_path, monkeypatch):
     sink = EventSink.from_env(log=_unused_log)
     sink.emit({"type": "scope_started", "scopeId": "browse"})
     sink.emit(_STEP_DONE)
-    assert json_lines(f.read_text(encoding="utf-8")) == [{"type": "scope_started", "scopeId": "browse"}, _STEP_DONE]
+    assert json_lines(f.read_bytes().decode("utf-8")) == [{"type": "scope_started", "scopeId": "browse"}, _STEP_DONE]
 
 
 def test_ddb_state_binds_target_table_name(monkeypatch):

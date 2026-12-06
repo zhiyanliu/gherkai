@@ -34,6 +34,9 @@ from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 from gherkai_runtime.detached import SubprocessLauncher, run_reconcile_loop
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import spawns  # noqa: E402
+
 # 运行期限规则不介入的用例统一用的期限：远在任何真实时刻与假墙钟之后
 _FAR = "2999-01-01T00:00:00+00:00"
 
@@ -522,26 +525,11 @@ def test_the_assembled_run_store_cannot_create_a_run(tmp_path, lock_holder):
 # ---------- 本机后台推进进程：用自己生成的运行定义装配与推进（ADR 0035 决策 3「本机 `submit`」）----------
 
 
-def _refuse_child_processes(monkeypatch) -> None:
-    """把起子进程的各个入口换成被调用即失败的函数（`subprocess` 一族都经 `subprocess.Popen`）。"""
-    import subprocess
-
-    def _refuse(*_a, **_kw):
-        raise AssertionError("装配期间不应启动子进程")
-
-    monkeypatch.setattr(subprocess, "Popen", _refuse)
-    for name in ("fork", "forkpty", "posix_spawn", "posix_spawnp", "system"):
-        if hasattr(os, name):
-            monkeypatch.setattr(os, name, _refuse)
-
-
 def test_assemble_local_run_starts_no_child_process(tmp_path, monkeypatch, lock_holder):
     """装配不启动子进程：后台推进进程在回报 submit 之前调用它，回报之前起的子进程会继承接在 submit 标准错误上的描述符，经管道捕获
-    submit 输出的调用方要等那个子进程退出才读到文件结束（ADR 0035 决策 3「输出」）。起子进程的入口都换成被调用即失败的函数之后，
-    装配照常：事件库已建成，两个引擎都装配好、注入面带着这个 run，worker 没有启动，停止宽限的查询（要起一次 worker 自述）也没有在
-    装配期间调用。换上的函数确实拦得住：随后起一次子进程即失败。"""
-    import subprocess
-
+    submit 输出的调用方要等那个子进程退出才读到文件结束（ADR 0035 决策 3「输出」）。装配期间起任何进程都被拒绝（`spawns(refuse=…)`），
+    装配照常：事件库已建成，两个引擎都装配好、注入面带着这个 run，一个进程也没有起，停止宽限的查询（要起一次 worker 自述）也没有在
+    装配期间调用。"""
     from gherkai_core.persist import initial_run_state
     from gherkai_runtime import compose, detached
 
@@ -553,16 +541,12 @@ def test_assemble_local_run_starts_no_child_process(tmp_path, monkeypatch, lock_
     monkeypatch.setenv("GHERKAI_WORKER_MIDSCENE_CMD", "node /fake/midscene-worker.mjs")
     grace_queries: list[str] = []
     monkeypatch.setattr(compose, "engine_min_grace", lambda engine, **kw: grace_queries.append(engine) or 1.0)
-    _refuse_child_processes(monkeypatch)
+    with spawns(refuse="装配期间不应启动子进程") as spawned:
+        parts = detached.assemble_local_run(meta, str(tmp_path), region=None, profile=None, cli_version="1.5.0")
 
-    parts = detached.assemble_local_run(meta, str(tmp_path), region=None, profile=None, cli_version="1.5.0")
-
-    assert compose.events_db_path(tmp_path, "run-p").is_file()
-    assert grace_queries == []
+    assert (spawned, compose.events_db_path(tmp_path, "run-p").is_file(), grace_queries) == ([], True, [])
     for engine in ("novaact", "midscene"):
         assert parts.launcher._resolver(engine)._env["RUN_ID"] == "run-p", engine
-    with pytest.raises(AssertionError, match="不应启动子进程"):
-        subprocess.run([sys.executable, "-c", "pass"], check=False)
 
 
 def test_assemble_local_run_hands_the_cli_version_to_the_worker_lookups(tmp_path, monkeypatch, lock_holder):

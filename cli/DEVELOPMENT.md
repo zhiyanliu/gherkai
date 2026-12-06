@@ -58,11 +58,14 @@ uv run gherkai status "$RUN_ID" --backend cloud --prefix dev- --wait
 可执行文件；发行版的使用者装带 tunnel 组件的 gherkai（如 `uv tool install 'gherkai[local,tunnel]'`）。两项缺一时 `run` 与 `submit` 在共用的
 前置检查里以退出码 `2` 结束（`_check_tunnel_prerequisites`，排在补全 definition 与上传安装包之前）。单测从不起真实隧道：`tests/conftest.py`
 的自动夹具把 `gherkai_runtime.tunnel._import_sdk` 换成一被调用即让用例失败的函数；后台进程的用例经 `tests/_inline_children.py` 替换
-`subprocess.Popen`：认出 `_reconcile` / `_tunnel_watch` 的启动命令，在同一进程的线程里执行真实的主体，两端之间是真实的管道。要让提交
-进程本身是真实进程的用例（如对它发真实的 SIGINT）经 `tests/_submit_driver.py` 在子进程里执行一次建成的 `submit`，其中的后台进程仍是这个线程替身。
-单测同样不带着本机的 AWS 凭证发请求：`tests/conftest.py` 的另一个自动夹具把 AWS 的配置文件与凭证文件指向空文件，去掉 profile 名、密钥与
-别的凭证来源的环境变量，关掉实例元数据端点，绕开替身自己建句柄的 code 在发请求之前即以没有凭证失败；moto 用例在自己的夹具里盖上假凭证，
-带 `integration` 标记的用例不受它影响。
+`subprocess.Popen`：认出 `_reconcile` / `_tunnel_watch` 的启动命令，在同一进程的线程里执行生产的入口函数（`_cmd_reconcile` /
+`_cmd_tunnel_watch`），两端之间是真实的管道，退出码取入口的返回值。要让提交进程本身是真实进程的用例（如对它发真实的 SIGINT）经
+`tests/_submit_driver.py` 在子进程里执行一次建成的 `submit`，其中的后台进程仍是这个线程替身；`tests/test_submit_background_process.py`
+不换，由生产的 `_start_background` 起一次真实的后台推进进程走完一个 run。
+单测同样不带着本机的 AWS 凭证发请求：各包共用的 `tests/_test_environment.py` 的自动夹具（各包的 `conftest.py` 导入它）把 AWS 的配置文件
+与凭证文件指向空文件，去掉 profile 名、密钥与别的凭证来源的环境变量，关掉实例元数据端点，绕开替身自己建句柄的 code 在发请求之前即以
+没有凭证失败；moto 用例在自己的夹具里盖上假凭证，带 `integration` 标记的用例不受它影响。项目配置文件与隧道令牌的环境变量、颜色与宽度
+同样由它固定。
 本机建 run 另有两个自动夹具：`lock_holder` 把 `compose.process_lock_holder` 换成测试用的持有者，进程内的 `run`、线程替身里的后台推进进程
 主体与用例自己建 run 的 store 都把生命期锁交给它，用例结束时关闭收下的描述符；另一个把边界检查取文件系统类型的一步换成本平台清单的第一项。
 带 `real_filesystem` 标记的用例不替换类型（起真实子进程建 run 的用例都带它，子进程在脚本里自己构造持有者）。

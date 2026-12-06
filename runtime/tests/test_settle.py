@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import errno
-import io
 import json
 import os
 import re
@@ -22,6 +21,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import contextlib
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -41,7 +41,7 @@ from gherkai_runtime import compose, settle
 from gherkai_runtime.settle import DefinitionRead, Outcome, Reason, RecordFailure, ReportMissing
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import Raised, typed  # noqa: E402
+from _exits import FileOp, Raised, file_ops, tree, typed  # noqa: E402
 
 _TIMEOUT_S = 30
 _NOW = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)
@@ -1032,38 +1032,27 @@ def test_the_runs_to_settle_are_scoped_by_the_run_status_on_both_backends(reques
 
 
 # ---------- 给出 run 标识的处置读一次运行态，先按 run 级状态判断是否已结束（ADR 0054 决策六末条、决策八「处置的次序」）----------
-# 两个后端对同一组不合约定的样本：本机用真实的 run_state.json，云端用 moto 表里的 STATE 条目（状态分组照旧）。读运行态的次数都在读取
-# 的那一处数：本机数以读的方式打开 run_state.json 的次数，云端数的是表句柄上读 STATE 的 GetItem 请求。
+# 两个后端对同一组不合约定的样本：本机用真实的 run_state.json，云端用 moto 表里的 STATE 条目（状态分组照旧）。读运行态都在读取的那一处
+# 取整份记录：本机取 `file_ops` 记下的 run_state.json 上的每一次操作，云端取表句柄上读 STATE 的每一次 GetItem 请求（记 run 标识）。
 
-def _count_file_reads(monkeypatch, path: Path) -> list:
-    """记下以读的方式打开 path 的每一次，打开照常执行：经 `io.open` 与内建的 `open` 的（pathlib 的 read_text 与 read_bytes 都经前者）
-    记下 mode；经 `os.open` 以只读方式打开、得到的描述符与 path 是同一个文件的（含相对于目录描述符打开的）记 "os.open"。"""
-    import builtins
+class _StateReads:
+    """`file_ops` 的记录里这个 run 的 run_state.json 上的每一次操作，不论种类与标志（列出时按当时的记录取）；`clear` 清掉整份记录。"""
 
-    reads: list = []
-    real_open, real_os_open, target = io.open, os.open, os.path.realpath(path)
+    def __init__(self, ops: list, name: str) -> None:
+        self._ops, self._name = ops, name
 
-    def counting_open(file, mode="r", *args, **kw):
-        if (isinstance(file, (str, bytes, os.PathLike)) and not any(c in mode for c in "wax+")
-                and os.path.realpath(os.fsdecode(file)) == target):
-            reads.append(mode)
-        return real_open(file, mode, *args, **kw)
+    def __iter__(self):
+        return iter([op for op in self._ops if op.path == self._name])
 
-    def counting_os_open(file, flags, *args, **kw):
-        fd = real_os_open(file, flags, *args, **kw)
-        if not flags & (os.O_WRONLY | os.O_RDWR):
-            try:
-                same = os.path.samestat(os.fstat(fd), os.stat(target))
-            except OSError:
-                same = False
-            if same:
-                reads.append("os.open")
-        return fd
+    def clear(self) -> None:
+        self._ops.clear()
 
-    monkeypatch.setattr(io, "open", counting_open)
-    monkeypatch.setattr(builtins, "open", counting_open)
-    monkeypatch.setattr(os, "open", counting_os_open)
-    return reads
+    def __repr__(self) -> str:
+        return repr(self._ops)
+
+
+# 只读一次运行态时两个后端的记录：本机是一次只读的打开，云端是一次读这个 run 的 STATE
+_ONE_STATE_READ = {"local": [FileOp("open", f"{_RID}/run_state.json", "O_RDONLY")], "cloud": [_RID]}
 
 
 # 对已有记录的改动：run 级状态之外的部分坏了（每项是 (本机的改法, 云端的改法)，作用于解析出的原始记录）
@@ -1077,7 +1066,7 @@ _REST_DAMAGE = {
 
 def _damaged_run(request, tmp_path, lock_holder, backend: str, damage: str, *, finished: bool):
     """建一个两个 job 的 run（a 认领成 running），finished 为真时先以结束写结束它，再按 damage 改坏 run 级状态之外的部分。返回
-    (处置目标, 读运行态的计数, 取记录现状的函数)：计数是一个列表，每读一次运行态记一项。"""
+    (处置目标, 读运行态的记录, 取记录现状的函数)：记录按后端取（见上），只读一次运行态时它与 `_ONE_STATE_READ` 里这个后端的那一份相等。"""
     if backend == "local":
         root = tmp_path / "reports"
         store = _make_run(root, lock_holder)
@@ -1088,13 +1077,13 @@ def _damaged_run(request, tmp_path, lock_holder, backend: str, damage: str, *, f
         _REST_DAMAGE[damage][0](d)
         path.write_text(json.dumps(d), encoding="utf-8")
         local = settle.local_target(root)
-        uncounted_open = io.open  # 取记录现状用计数之前的打开，不计入
-        reads = _count_file_reads(request.getfixturevalue("monkeypatch"), path)
+        recording = contextlib.ExitStack()
+        request.addfinalizer(recording.close)
+        reads = _StateReads(recording.enter_context(file_ops(root)), f"{_RID}/run_state.json")
         dirs = _InterposedDirs(local.run_dirs)
 
-        def snapshot():
-            with uncounted_open(path, "rb") as f:
-                return f.read(), dirs.probed
+        def snapshot():  # 快照自己的读取不进 file_ops 的记录
+            return tree(path)["."], dirs.probed
         return replace(local, run_dirs=dirs), reads, snapshot
     cloud = request.getfixturevalue("cloud")
     cloud.run(_RID, deadline=_PAST)
@@ -1136,7 +1125,7 @@ def test_a_finished_run_whose_rest_cannot_be_parsed_is_already_finished_after_on
         reads.clear()
         r = settle.settle_run(target, _RID, clock=_fixed_clock(), dry_run=dry_run)
         assert (r.outcome, r.reason, r.state_error, r.report_written) == (_SKIPPED, Reason.ALREADY_FINISHED, None, None)
-        assert len(reads) == 1, reads
+        assert list(reads) == _ONE_STATE_READ[backend], reads
     assert snapshot() == before
 
 
@@ -1149,7 +1138,7 @@ def test_an_unfinished_run_whose_rest_cannot_be_parsed_stays_unreadable_after_on
     target, reads, snapshot = _damaged_run(request, tmp_path, lock_holder, backend, damage, finished=False)
     before = snapshot()
     r = settle.settle_run(target, _RID, clock=_fixed_clock(), dry_run=False)
-    assert (r.outcome, r.reason) == (_SKIPPED, Reason.UNREADABLE) and len(reads) == 1
+    assert (r.outcome, r.reason, list(reads)) == (_SKIPPED, Reason.UNREADABLE, _ONE_STATE_READ[backend])
     with pytest.raises(type(r.state_error), match=re.escape(str(r.state_error))):
         target.run_store.load_run_state(_RID)
     assert snapshot() == before
@@ -1187,7 +1176,7 @@ def test_a_definition_read_failure_then_a_damaged_state_is_decided_by_the_run_st
             assert raised.value.category is RecordFailure.CREDENTIALS and raised.value.write_uncertain is False
     finally:
         restore()
-    assert len(reads) == 1 and snapshot() == before
+    assert (list(reads), snapshot()) == (_ONE_STATE_READ[backend], before)
 
 
 def test_a_listing_that_cannot_be_read_in_full_is_a_record_failure():

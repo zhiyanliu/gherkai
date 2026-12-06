@@ -24,7 +24,7 @@ from gherkai_cli import submission
 from gherkai_runtime import compose, detached, textui
 
 from _backend_data_versions import stub_backend_data_versions, with_interface
-from _exits import cli_exit, Exit, FileOpen, opened_files, outcome, parse_output, Raised, Table, Tree
+from _exits import cli_exit, Exit, FileOp, file_ops, outcome, parse_output, Raised, Spawn, spawns, Table, Tree, tree
 from _exits import aws_requests
 from _exits import installed_as, json_doc
 from _doctor_rows import FAILED_TAIL, doc as _doctor_doc, human as _doctor_human
@@ -256,28 +256,25 @@ def _size_cap_line(err: str) -> str:
 
 def test_run_size_cap_rejects_plan_run_and_local_submit_with_one_sentence(tmp_path, monkeypatch, capsys):
     """一个 run 至多 500 个 job（ADR 0025「一个 run 的规模上限」）：plan、run、本机 submit 以同一句说明、退出码 2 结束，没有开始执行——
-    schedule 一次没调、后台推进进程没有启动、报告目录没有建。500 个 job 照常通过。"""
-    import subprocess
-
+    schedule 一次没调、一个进程也没有起（后台推进进程没有启动）、报告目录没有建。500 个 job 照常通过。"""
     assert m.main(["plan", str(_write_feature_with_jobs(tmp_path, 500))]) == 0
     capsys.readouterr()
     called = {"n": 0}
     monkeypatch.setattr(m, "schedule", lambda *a, **k: called.__setitem__("n", called["n"] + 1))
-    forked = []
-    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: forked.append(cmd))
-    feat = _write_feature_with_jobs(tmp_path, 501)
-    reports = tmp_path / "reports"
-    lines = []
-    for argv in (["plan", str(feat)],
-                 ["run", str(feat), "--report-dir", str(reports)],
-                 ["submit", str(feat), "--report-dir", str(reports)]):
-        assert m.main(argv) == 2, argv[0]
-        lines.append(_size_cap_line(capsys.readouterr().err))
-    assert len(set(lines)) == 1 and "501 个 job" in lines[0] and "500" in lines[0]
-    # 前缀不预设原因：job 太多不是配置矛盾，run 与 submit 下也不说「plan 失败」
-    assert lines[0].startswith("用例预检未通过，拒绝运行：这个 run 有 501 个 job")
-    assert "配置矛盾" not in lines[0] and "plan 失败" not in lines[0]
-    assert called["n"] == 0 and forked == [] and not reports.exists()
+    with spawns(refuse="入口校验拒绝的命令不应起任何进程") as spawned:
+        feat = _write_feature_with_jobs(tmp_path, 501)
+        reports = tmp_path / "reports"
+        lines = []
+        for argv in (["plan", str(feat)],
+                     ["run", str(feat), "--report-dir", str(reports)],
+                     ["submit", str(feat), "--report-dir", str(reports)]):
+            assert m.main(argv) == 2, argv[0]
+            lines.append(_size_cap_line(capsys.readouterr().err))
+        assert len(set(lines)) == 1 and "501 个 job" in lines[0] and "500" in lines[0]
+        # 前缀不预设原因：job 太多不是配置矛盾，run 与 submit 下也不说「plan 失败」
+        assert lines[0].startswith("用例预检未通过，拒绝运行：这个 run 有 501 个 job")
+        assert "配置矛盾" not in lines[0] and "plan 失败" not in lines[0]
+        assert called["n"] == 0 and spawned == [] and not reports.exists()
 
 
 def test_feature_path_that_is_not_valid_utf8_exits_2(tmp_path, monkeypatch, capsys):
@@ -315,18 +312,15 @@ def test_run_rejects_max_concurrency_below_one(tmp_path, monkeypatch, capsys):
 def test_submit_rejects_max_concurrency_below_one(tmp_path, monkeypatch, capsys):
     # 同上，submit 侧（坏值会随 definition 到达推进器 → 三路推进器全空转）。零副作用即没启动后台推进进程、
     # 没写 run 目录（对齐 test_tunnel_cli 的「隧道一次都没起」断言风格：早拒才真零副作用）。
-    import subprocess
-
-    forked = []
-    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: forked.append(cmd))
-    feat = _write_feature(tmp_path)
-    report_dir = tmp_path / "reports"
-    for bad in ("0", "-1"):
-        rc = m.main(["submit", str(feat), "--max-concurrency", bad, "--report-dir", str(report_dir)])
-        assert rc == 2, f"--max-concurrency {bad} 应退出码 2"
-        assert "--max-concurrency" in capsys.readouterr().err
-    assert forked == []              # 后台推进进程一次也没有启动
-    assert not report_dir.exists()   # definition 也没落库
+    with spawns(refuse="入口校验拒绝的命令不应起任何进程") as spawned:
+        feat = _write_feature(tmp_path)
+        report_dir = tmp_path / "reports"
+        for bad in ("0", "-1"):
+            rc = m.main(["submit", str(feat), "--max-concurrency", bad, "--report-dir", str(report_dir)])
+            assert rc == 2, f"--max-concurrency {bad} 应退出码 2"
+            assert "--max-concurrency" in capsys.readouterr().err
+        assert spawned == []             # 后台推进进程一次也没有启动
+        assert not report_dir.exists()   # definition 也没落库
 
 
 # ---- 用例预检（plan）：纯本地、不连 AWS、零费用 ----
@@ -591,10 +585,10 @@ def test_plan_exits_2_without_match_query_when_capabilities_incompatible_or_misc
         monkeypatch.setenv("NOVA_ACT_TIMEOUT_S", timeout)
     script = _capabilities_stub(tmp_path, monkeypatch, [{**_PROTOCOL_2_CAPABILITIES, **answer}])
     feat = _det_feature(tmp_path)
-    spawned = _record_spawns(monkeypatch)
-    got = cli_exit(["plan", str(feat)])
-    assert (got, spawned) == (Exit(2, "", f"{sentence}\n"),
-                              [] if timeout else [[sys.executable, str(script), "--capabilities"]])
+    with spawns() as spawned:
+        got = cli_exit(["plan", str(feat)])
+        assert (got, _argv_of(spawned)) == (Exit(2, "", f"{sentence}\n"),
+                                  [] if timeout else [[sys.executable, str(script), "--capabilities"]])
 
 
 def test_plan_asks_capabilities_before_match_once_per_engine(tmp_path, monkeypatch, capsys):
@@ -824,12 +818,12 @@ def test_run_engine_self_describe_failure_refuses_to_run(tmp_path, monkeypatch):
     monkeypatch.chdir(project)
     feat = _write_feature(project)
     script = _capabilities_stub(tmp_path, monkeypatch, [("", "unrecognized arguments: --capabilities\n", 2)])
-    spawned = _record_spawns(monkeypatch)
-    got = cli_exit(["run", str(feat), "--no-report"])
-    assert (got, spawned) == (
-        Exit(2, "", f"{_plan_progress(feat, 'run')}引擎 novaact 的 worker 自述失败，拒绝运行：引擎 novaact 的能力自述失败（退出码 2）："
-                    f"unrecognized arguments: --capabilities\n{_CAUSES_LINE}\n"),
-        [[sys.executable, str(script), "--capabilities"]])
+    with spawns() as spawned:
+        got = cli_exit(["run", str(feat), "--no-report"])
+        assert (got, _argv_of(spawned)) == (
+            Exit(2, "", f"{_plan_progress(feat, 'run')}引擎 novaact 的 worker 自述失败，拒绝运行：引擎 novaact 的能力自述失败（退出码 2）："
+                        f"unrecognized arguments: --capabilities\n{_CAUSES_LINE}\n"),
+            [[sys.executable, str(script), "--capabilities"]])
 
 
 def test_run_timeout_nonpositive_maps_to_product_cap(tmp_path, monkeypatch, capsys):
@@ -923,15 +917,15 @@ def test_local_submit_exits_2_when_engine_grace_cannot_be_read(tmp_path, monkeyp
         return real_grace(engine, cli_version=cli_version)
 
     monkeypatch.setattr(m.compose, "engine_min_grace", grace_after_the_cache_is_cleared)
-    spawned = _record_spawns(monkeypatch)
-    got = cli_exit(["submit", str(feat), "--report-dir", "reports"])
-    # 前缀与执行前预检、run 的宽限查询遇到同一种失败时相同（「拒绝运行」）：同一条命令里同一种失败不出两种说法
-    assert got == Exit(2, "", "plan: 1 job(s)  (default_engine=novaact)\n"
-                              "引擎 novaact 的 worker 自述失败，拒绝运行：引擎 novaact 的能力自述失败（退出码 3）：boom\n"
-                              "（以 worker 自己的报错为准；若它只报了一句解析错误、没说原因，常见成因是 steps/ 目录里的文件加载失败，"
-                              "或这个 worker 不认能力自述这个入口）\n")
-    assert spawned == [[sys.executable, str(script), "--capabilities"]] * 2
-    assert not (project / "reports").exists()
+    with spawns() as spawned:
+        got = cli_exit(["submit", str(feat), "--report-dir", "reports"])
+        # 前缀与执行前预检、run 的宽限查询遇到同一种失败时相同（「拒绝运行」）：同一条命令里同一种失败不出两种说法
+        assert got == Exit(2, "", "plan: 1 job(s)  (default_engine=novaact)\n"
+                                  "引擎 novaact 的 worker 自述失败，拒绝运行：引擎 novaact 的能力自述失败（退出码 3）：boom\n"
+                                  "（以 worker 自己的报错为准；若它只报了一句解析错误、没说原因，常见成因是 steps/ 目录里的文件加载失败，"
+                                  "或这个 worker 不认能力自述这个入口）\n")
+        assert _argv_of(spawned) == [[sys.executable, str(script), "--capabilities"]] * 2
+        assert not (project / "reports").exists()
 
 
 @pytest.mark.parametrize("command", ["run", "submit"])
@@ -955,12 +949,12 @@ def test_grace_lookup_outputs_the_protocol_mismatch_sentence_as_is(tmp_path, mon
         return real_grace(engine, cli_version=cli_version)
 
     monkeypatch.setattr(m.compose, "engine_min_grace", grace_after_the_cache_is_cleared)
-    spawned = _record_spawns(monkeypatch)
-    got = cli_exit([command, str(feat), "--report-dir", "reports"])
-    sentence = (f"引擎 novaact 的 worker（{sys.executable} {script}）报出的 worker 协议版本是 1，本机 gherkai 1.5.0 是 2，没有用它执行。"
-                "数据版本相同的两方才能一起使用。")
-    assert (got, spawned) == (Exit(2, "", f"{_plan_progress(feat, command)}{sentence}\n"),
-                              [[sys.executable, str(script), "--capabilities"]] * 2)
+    with spawns() as spawned:
+        got = cli_exit([command, str(feat), "--report-dir", "reports"])
+        sentence = (f"引擎 novaact 的 worker（{sys.executable} {script}）报出的 worker 协议版本是 1，本机 gherkai 1.5.0 是 2，没有用它执行。"
+                    "数据版本相同的两方才能一起使用。")
+        assert (got, _argv_of(spawned)) == (Exit(2, "", f"{_plan_progress(feat, command)}{sentence}\n"),
+                                  [[sys.executable, str(script), "--capabilities"]] * 2)
 
 
 # ---- #8 畸形 feature → 友好诊断、以退出码 2 结束、无 traceback ----
@@ -1645,7 +1639,7 @@ def test_run_past_the_deadline_ends_as_aborted_with_the_run_message(tmp_path, mo
     _rs, result_store, _rp, _mk = compose.build_local_stores(report_dir=str(reports))
     jr = result_store.load_job_result(run_dir.name, state.jobs["a"].result_id)
     assert (jr.scope_id, jr.status, jr.error_type, jr.message) == ("a", Status.ABORTED, None, DEADLINE_TIMEOUT_MESSAGE)
-    page = (run_dir / "index.html").read_text(encoding="utf-8")
+    page = (run_dir / "index.html").read_bytes().decode("utf-8")
     assert f"说明: {_PAST_DEADLINE.run_message}" in page and "<code>b</code> <b>skipped</b>" in page
     assert _PAST_DEADLINE.skipped_message in page
     if flags:
@@ -2390,10 +2384,10 @@ def test_run_and_local_submit_exit_2_before_spawn_when_worker_runtime_missing(tm
     monkeypatch.chdir(project)
     feat = _write_feature(project)
     _no_worker_found(monkeypatch)
-    spawned = _record_spawns(monkeypatch)
-    got = cli_exit([command, str(feat), "--report-dir", "reports"])
-    assert (got, spawned) == (Exit(2, "", f"{_plan_progress(feat, command)}引擎运行时缺失，拒绝运行：{_NOVAACT_NOT_FOUND}\n"), [])
-    assert not (project / "reports").exists()
+    with spawns() as spawned:
+        got = cli_exit([command, str(feat), "--report-dir", "reports"])
+        assert (got, _argv_of(spawned)) == (Exit(2, "", f"{_plan_progress(feat, command)}引擎运行时缺失，拒绝运行：{_NOVAACT_NOT_FOUND}\n"), [])
+        assert not (project / "reports").exists()
 
 
 def test_run_unused_engine_miss_does_not_block(tmp_path, monkeypatch, capsys):
@@ -2420,9 +2414,9 @@ def test_list_deterministic_worker_not_found_exits_2(monkeypatch):
     """list-deterministic 的分叉：定位链四级都不命中 → 以退出码 2 结束、标准输出为空，标准错误恰是一行「list-deterministic 失败：」接
     安装指引（自述查不了就是查不了，无降级余地）；一个子进程也没有起。"""
     _no_worker_found(monkeypatch)
-    spawned = _record_spawns(monkeypatch)
-    got = cli_exit(["list-deterministic"])
-    assert (got, spawned) == (Exit(2, "", f"list-deterministic 失败：{_NOVAACT_NOT_FOUND}\n"), [])
+    with spawns() as spawned:
+        got = cli_exit(["list-deterministic"])
+        assert (got, _argv_of(spawned)) == (Exit(2, "", f"list-deterministic 失败：{_NOVAACT_NOT_FOUND}\n"), [])
 
 
 def test_plan_degrades_when_worker_runtime_missing(tmp_path, monkeypatch):
@@ -2432,13 +2426,13 @@ def test_plan_degrades_when_worker_runtime_missing(tmp_path, monkeypatch):
     不另出目标核对降级那一句）；一个子进程也没有起。"""
     _no_worker_found(monkeypatch)
     feat = _det_feature(tmp_path)
-    spawned = _record_spawns(monkeypatch)
-    got = cli_exit(["plan", str(feat)])
-    tree = Tree([(0, "plan（用例预检，未执行）  1 job(scope)  ·  1 scenario  ·  远程访问会话 0  ·  default_engine=novaact"),
-                 (1, f"job scope='{feat}:2' (name='s') engine=novaact target=desktop/web"), (2, f"scenario '{feat}:2'  (2 step)"),
-                 (3, '[0] When "做点啥"'), (3, '[1] Then 页面地址匹配 "x"')])
-    assert (got.code, parse_output(got.out), got.err, spawned) == (
-        0, [tree], f"（标注降级）引擎 novaact 的确定性命中查询失败，该引擎 step 无派发标注：{_NOVAACT_NOT_FOUND}\n", [])
+    with spawns() as spawned:
+        got = cli_exit(["plan", str(feat)])
+        tree = Tree([(0, "plan（用例预检，未执行）  1 job(scope)  ·  1 scenario  ·  远程访问会话 0  ·  default_engine=novaact"),
+                     (1, f"job scope='{feat}:2' (name='s') engine=novaact target=desktop/web"), (2, f"scenario '{feat}:2'  (2 step)"),
+                     (3, '[0] When "做点啥"'), (3, '[1] Then 页面地址匹配 "x"')])
+        assert (got.code, parse_output(got.out), got.err, _argv_of(spawned)) == (
+            0, [tree], f"（标注降级）引擎 novaact 的确定性命中查询失败，该引擎 step 无派发标注：{_NOVAACT_NOT_FOUND}\n", [])
 
 
 # ---- steps/ 定制面（ADR 0037 决策 4）：解析在组合根、随 definition 持久化、worker 只认 env ----
@@ -2605,10 +2599,10 @@ def test_plan_exits_2_when_user_steps_fail_to_load(tmp_path, monkeypatch):
     feat.write_text('Feature: t\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
     steps = _steps_dir_with_file(tmp_path)
     script = _capabilities_stub(tmp_path, monkeypatch, [_PROTOCOL_2_CAPABILITIES], match_steps=("", "demo.py：SyntaxError\n", 2))
-    spawned = _record_spawns(monkeypatch)
-    got = cli_exit(["plan", str(feat), "--steps-dir", str(steps)])
-    assert (got, spawned) == (Exit(2, "", f"{_MATCH_QUERY_REFUSED}demo.py：SyntaxError\n"),
-                              [[sys.executable, str(script), "--capabilities"], [sys.executable, str(script), "--match-steps"]])
+    with spawns() as spawned:
+        got = cli_exit(["plan", str(feat), "--steps-dir", str(steps)])
+        assert (got, _argv_of(spawned)) == (Exit(2, "", f"{_MATCH_QUERY_REFUSED}demo.py：SyntaxError\n"),
+                                  [[sys.executable, str(script), "--capabilities"], [sys.executable, str(script), "--match-steps"]])
 
 
 def test_plan_exits_2_and_relays_worker_sentence_when_match_input_rejected(tmp_path, monkeypatch):
@@ -2622,10 +2616,10 @@ def test_plan_exits_2_and_relays_worker_sentence_when_match_input_rejected(tmp_p
     feat.write_text('Feature: t\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
     sentence = "worker: 匹配查询的输入不合这个 worker 的 worker 协议版本 2 的形态，没有回答。"
     script = _capabilities_stub(tmp_path, monkeypatch, [_PROTOCOL_2_CAPABILITIES], match_steps=("", f"{sentence}\n", 2))
-    spawned = _record_spawns(monkeypatch)
-    got = cli_exit(["plan", str(feat)])
-    assert (got, spawned) == (Exit(2, "", f"{_MATCH_QUERY_REFUSED}{sentence}\n"),
-                              [[sys.executable, str(script), "--capabilities"], [sys.executable, str(script), "--match-steps"]])
+    with spawns() as spawned:
+        got = cli_exit(["plan", str(feat)])
+        assert (got, _argv_of(spawned)) == (Exit(2, "", f"{_MATCH_QUERY_REFUSED}{sentence}\n"),
+                                  [[sys.executable, str(script), "--capabilities"], [sys.executable, str(script), "--match-steps"]])
 
 
 def _plan_progress(feat: Path, command: str) -> str:
@@ -2728,25 +2722,9 @@ def _capabilities_stub(tmp_path: Path, monkeypatch, answers: "list[dict | list |
     return script
 
 
-def _record_spawns(monkeypatch) -> list[list[str]]:
-    """从这一刻起按先后记下测试进程经 subprocess.Popen 起的每个子进程的命令行，子进程照常起：拉起 worker（能力自述、匹配查询、job
-    模式）与本机 submit 的后台推进进程都经过这里。"""
-    import subprocess
-
-    spawned: list[list[str]] = []
-    real = subprocess.Popen
-
-    def popen(args, *rest, **kwargs):
-        spawned.append([args] if isinstance(args, str) else [str(a) for a in args])
-        return real(args, *rest, **kwargs)
-
-    monkeypatch.setattr(subprocess, "Popen", popen)
-    return spawned
-
-
-def _tree(root: Path) -> list[str]:
-    """root 之下的整份清单（相对路径，含目录）。"""
-    return sorted(str(p.relative_to(root)) for p in root.rglob("*"))
+def _argv_of(spawned: list[Spawn]) -> list[list[str]]:
+    """`spawns()` 记下的各次起进程的参数，按先后：拉起 worker（能力自述、匹配查询、job 模式）与本机 submit 的后台推进进程都在其中。"""
+    return [spawn.args for spawn in spawned]
 
 
 # 停下的入口转述 worker 非零退出之后另起一行写的两种成因（ADR 0036「5.」末段）。照现文手写，期望不取自生产代码
@@ -2796,13 +2774,13 @@ def test_worker_reporting_protocol_version_1_stops_each_local_entry_after_one_se
     feat = _write_feature(project)
     script = _capabilities_stub(tmp_path, monkeypatch, [answer])
     monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
-    before = _tree(project)
-    spawned = _record_spawns(monkeypatch)
-    got = cli_exit([str(feat) if a == "<feature>" else a for a in argv])
-    sentence = (f"引擎 novaact 的 worker（{sys.executable} {script}）报出的 worker 协议版本是 1，本机 gherkai 1.5.0 是 2，没有用它执行。"
-                "数据版本相同的两方才能一起使用。")
-    assert (got, spawned, _tree(project)) == (Exit(2, "", f"{_plan_progress(feat, argv[0])}{sentence}\n"),
-                                              [[sys.executable, str(script), "--capabilities"]], before)
+    before = tree(project)
+    with spawns() as spawned:
+        got = cli_exit([str(feat) if a == "<feature>" else a for a in argv])
+        sentence = (f"引擎 novaact 的 worker（{sys.executable} {script}）报出的 worker 协议版本是 1，本机 gherkai 1.5.0 是 2，没有用它执行。"
+                    "数据版本相同的两方才能一起使用。")
+        assert (got, _argv_of(spawned), tree(project)) == (Exit(2, "", f"{_plan_progress(feat, argv[0])}{sentence}\n"),
+                                                  [[sys.executable, str(script), "--capabilities"]], before)
 
 
 # 本机执行之前问能力自述的四个命令；<feature> 换成用例写下的 feature 文件
@@ -2839,12 +2817,12 @@ def test_incompatible_self_description_stops_each_local_entry_with_its_sentence_
     feat = _write_feature(project)
     script = _capabilities_stub(tmp_path, monkeypatch, [answer])
     monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
-    before = _tree(project)
-    spawned = _record_spawns(monkeypatch)
-    argv = [str(feat) if a == "<feature>" else a for a in _SELF_DESCRIBING_LOCAL_COMMANDS[command]]
-    got = cli_exit(argv)
-    assert (got, spawned, _tree(project)) == (Exit(2, "", f"{_plan_progress(feat, argv[0])}{sentence}\n"),
-                                              [[sys.executable, str(script), "--capabilities"]], before)
+    before = tree(project)
+    with spawns() as spawned:
+        argv = [str(feat) if a == "<feature>" else a for a in _SELF_DESCRIBING_LOCAL_COMMANDS[command]]
+        got = cli_exit(argv)
+        assert (got, _argv_of(spawned), tree(project)) == (Exit(2, "", f"{_plan_progress(feat, argv[0])}{sentence}\n"),
+                                                  [[sys.executable, str(script), "--capabilities"]], before)
 
 
 @pytest.mark.parametrize("command", list(_SELF_DESCRIBING_LOCAL_COMMANDS))
@@ -2867,13 +2845,13 @@ def test_nova_worker_answering_the_capabilities_query_in_job_mode_stops_each_loc
     monkeypatch.delenv("GHERKAI_WORKER_NOVAACT_CWD", raising=False)
     monkeypatch.setattr(compose, "query_capabilities", _REAL_QUERY_CAPABILITIES)
     monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
-    before = _tree(project)
-    spawned = _record_spawns(monkeypatch)
-    argv = [str(feat) if a == "<feature>" else a for a in _SELF_DESCRIBING_LOCAL_COMMANDS[command]]
-    got = cli_exit(argv)
-    sentence = "引擎 novaact 的 worker 的能力自述里的 schema_version 缺席，读不出它的 worker 协议版本。没有用它执行。"
-    assert (got, spawned, _tree(project)) == (Exit(2, "", f"{_plan_progress(feat, argv[0])}{sentence}\n"),
-                                              [["sh", "-c", inner, "sh", "--capabilities"]], before)
+    before = tree(project)
+    with spawns() as spawned:
+        argv = [str(feat) if a == "<feature>" else a for a in _SELF_DESCRIBING_LOCAL_COMMANDS[command]]
+        got = cli_exit(argv)
+        sentence = "引擎 novaact 的 worker 的能力自述里的 schema_version 缺席，读不出它的 worker 协议版本。没有用它执行。"
+        assert (got, _argv_of(spawned), tree(project)) == (Exit(2, "", f"{_plan_progress(feat, argv[0])}{sentence}\n"),
+                                                  [["sh", "-c", inner, "sh", "--capabilities"]], before)
 
 
 def test_doctor_engine_row_reports_protocol_mismatch_as_unavailable(tmp_path, monkeypatch, capsys):
@@ -5782,10 +5760,11 @@ def test_explain_says_what_it_did_not_recover_and_where_to_check_when_the_worker
     ended = "执行这个 run 的 gherkai 进程已退出，job 没有结果（已记为已结束）"
     not_recovered = f"无法从事件流补取本 job 已执行 step 的记录、证据与会话记录：这个 run 记下的 worker 协议版本是 {recorded}，本机是 2"
     check = "无法据事件流确认这个 job 是否开启过远程访问会话、会话是否已经停止，需要时请在设备控制台核对"
-    opened = [FileOpen(".", "r"), FileOpen(f"{run_id}/run_meta.json", "r"), FileOpen(f"{run_id}/run_meta.json", "r"),
-              FileOpen(f"{run_id}/run_state.json", "r")]
+    opened = [FileOp("opendir", ".", "O_RDONLY"), FileOp("open", f"{run_id}/run_meta.json", "O_RDONLY"),
+              FileOp("open", f"{run_id}/run_meta.json", "O_RDONLY"),
+              FileOp("open", f"{run_id}/run_state.json", "O_RDONLY")]
 
-    with opened_files(root) as opens:
+    with file_ops(root) as opens:
         got = cli_exit(["explain", run_id, "--json", "--report-dir", str(root)])
     assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": run_id, "status": "aborted", "scopes": [
         {"scope_id": "d", "engine": "midscene", "status": "aborted", "error_type": None, "message": ended, "session_id": _SESSION_ARN,
@@ -5797,7 +5776,7 @@ def test_explain_says_what_it_did_not_recover_and_where_to_check_when_the_worker
          "scenarios": _unrecorded_scenarios_json()}]}, "")
     assert opens == opened
 
-    with opened_files(root) as opens:
+    with file_ops(root) as opens:
         got = cli_exit(["explain", run_id, "--report-dir", str(root)])
     assert (got.code, parse_output(got.out), got.err) == (0, [Tree([
         (0, f"run {run_id}  status=aborted"),
@@ -5825,7 +5804,7 @@ def test_explain_of_a_run_recording_this_worker_protocol_recovers_both_jobs_from
     root, run_id = _ended_run_with_session_events(tmp_path, recorded=2)
     ended = "执行这个 run 的 gherkai 进程已退出，job 没有结果（已记为已结束）"
 
-    with opened_files(root) as opens:
+    with file_ops(root) as opens:
         got = cli_exit(["explain", run_id, "--json", "--report-dir", str(root)])
     assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": run_id, "status": "aborted", "scopes": [
         {"scope_id": "d", "engine": "midscene", "status": "aborted", "error_type": None, "message": ended, "session_id": _SESSION_ARN,
@@ -5839,8 +5818,9 @@ def test_explain_of_a_run_recording_this_worker_protocol_recovers_both_jobs_from
          "sessions": [{"session_id": "bs-1", "name": "bs-1", "origin": "created", "release": "confirmed", "observed_s": None,
                        "provider_minutes": None, "device": None}],
          "sessions_source": "events", "scenarios": _first_step_recovered_scenarios_json()}]}, "")
-    assert opens == [FileOpen(".", "r"), FileOpen(f"{run_id}/run_meta.json", "r"), FileOpen(f"{run_id}/run_meta.json", "r"),
-                     FileOpen(f"{run_id}/run_state.json", "r"), FileOpen(f"{run_id}/events.db", "sqlite?mode=ro")]
+    assert opens == [FileOp("opendir", ".", "O_RDONLY"), FileOp("open", f"{run_id}/run_meta.json", "O_RDONLY"),
+                     FileOp("open", f"{run_id}/run_meta.json", "O_RDONLY"),
+                     FileOp("open", f"{run_id}/run_state.json", "O_RDONLY"), FileOp("sqlite", f"{run_id}/events.db", "mode=ro")]
 
 
 @pytest.mark.parametrize("recorded", [1, 3], ids=["lower", "higher"])
@@ -5857,15 +5837,16 @@ def test_explain_does_not_recover_the_steps_of_a_job_with_detail_when_the_worker
     _record_protocol(root, run_id, recorded)
     named = LocalRunStore(root).load_run_state(run_id).jobs[scope].result_id  # 存明细时生成、终态写点名的标识
 
-    with opened_files(root) as opens:
+    with file_ops(root) as opens:
         got = cli_exit(["explain", run_id, "--json", "--report-dir", str(root)])
     assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": run_id, "status": "aborted", "scopes": [
         {"scope_id": scope, "engine": "novaact", "status": "aborted", "error_type": "timeout", "message": "job 墙钟预算用尽被停",
          "session_id": "01a0deadbeef", "report_refs": [{"kind": "summary", "ref": "file:///tmp/summary.json", "label": "summary"}],
          "aborted_hint": f"无法从事件流补取本 job 已执行 step 的记录与证据：这个 run 记下的 worker 协议版本是 {recorded}，本机是 2",
          "has_step_records": False, "recovered_steps": 0, "scenarios": _unrecorded_scenarios_json()}]}, "")
-    assert opens == [FileOpen(".", "r"), FileOpen(f"{run_id}/run_meta.json", "r"), FileOpen(f"{run_id}/run_meta.json", "r"),
-                     FileOpen(f"{run_id}/run_state.json", "r"), FileOpen(f"{run_id}/jobs/{named}.json", "r")]
+    assert opens == [FileOp("opendir", ".", "O_RDONLY"), FileOp("open", f"{run_id}/run_meta.json", "O_RDONLY"),
+                     FileOp("open", f"{run_id}/run_meta.json", "O_RDONLY"),
+                     FileOp("open", f"{run_id}/run_state.json", "O_RDONLY"), FileOp("open", f"{run_id}/jobs/{named}.json", "O_RDONLY")]
 
 
 def test_explain_reads_a_run_in_a_read_only_directory_without_touching_its_events_db(tmp_path):
@@ -5884,7 +5865,7 @@ def test_explain_reads_a_run_in_a_read_only_directory_without_touching_its_event
     db = compose.events_db_path(root, run_id)
     names = [".runstate.lock", "events.db", "run_meta.json", "run_state.json"]
     assert sorted(p.name for p in run_dir.iterdir()) == names  # 构造的前提：没有 -wal 与 -shm
-    before = (db.read_bytes(), db.stat().st_mtime_ns)
+    before = tree(db, stat=True)
     run_dir.chmod(0o555)
     root.chmod(0o555)
     try:
@@ -5902,7 +5883,7 @@ def test_explain_reads_a_run_in_a_read_only_directory_without_touching_its_event
          "device_observed_s": 300.5, "device_observed_missing": 0, "sessions_source": "events", "console_url": _SESSION_CONSOLE,
          "scenarios": _first_step_recovered_scenarios_json()}]}, "")
     assert listed == names
-    assert (db.read_bytes(), db.stat().st_mtime_ns) == before
+    assert tree(db, stat=True) == before
 
 
 def _events_db_with_a_non_empty_wal(tmp_path, run_dir) -> None:
@@ -5945,6 +5926,7 @@ def test_explain_gives_the_read_failure_when_a_non_empty_wal_cannot_be_read_in_a
     的文件不变。"""
     import os
     import sqlite3
+    import stat
 
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         pytest.skip("root 不受目录权限限制")
@@ -5966,14 +5948,15 @@ def test_explain_gives_the_read_failure_when_a_non_empty_wal_cannot_be_read_in_a
     names = [".runstate.lock", "events.db", "events.db-wal", "run_meta.json", "run_state.json"]
     assert sorted(p.name for p in run_dir.iterdir()) == names  # 构造的前提
     assert (run_dir / "events.db-wal").stat().st_size > 0
-    before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in run_dir.iterdir() if p.is_file()}
+    before = tree(run_dir, stat=True)
+    modes = {d: stat.S_IMODE(d.stat().st_mode) for d in (run_dir, root)}
     run_dir.chmod(0o555)
     root.chmod(0o555)
     try:
         got = cli_exit(["explain", run_id, *(["--json"] if form == "json" else []), "--report-dir", str(root)])
     finally:
-        root.chmod(0o755)
-        run_dir.chmod(0o755)
+        for d, mode in modes.items():
+            d.chmod(mode)
     ended = "执行这个 run 的 gherkai 进程已退出，job 没有结果（已记为已结束）"
     hint = ("无法从事件流补取本 job 已执行 step 的记录、证据与会话记录：事件流记录读取失败：unable to open database file。"
             "处理好原因之后重新执行 explain；无法据事件流确认这个 job 是否开启过远程访问会话、会话是否已经停止，需要时请在设备控制台核对")
@@ -5994,7 +5977,7 @@ def test_explain_gives_the_read_failure_when_a_non_empty_wal_cannot_be_read_in_a
             (2, hint),
             *_unrecorded_scenario_nodes(2),
         ])], "")
-    assert {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in run_dir.iterdir() if p.is_file()} == before
+    assert tree(run_dir, stat=True) == before
 
 
 def _count_local_reads(monkeypatch) -> list:
@@ -7400,7 +7383,7 @@ def test_background_advancer_exits_1_with_one_sentence_when_saving_the_detail_ke
     reports, run_id, returncode = _submit_one_job(tmp_path, monkeypatch, inline_children)
     cap = capsys.readouterr()
     assert cap.out == f"{run_id}\n" and "已提交（本机后台推进中）" in cap.err
-    log = (reports / run_id / "reconcile.log").read_text(encoding="utf-8")
+    log = (reports / run_id / "reconcile.log").read_bytes().decode("utf-8")
     assert returncode == 1 and "Traceback" not in log and waits == [1.0, 2.0, 4.0]
     assert f"run {run_id} 读写本机的运行记录失败，后台推进已停止：" in log and "No space left on device" in log
     assert f"记录在 {(reports / run_id).resolve()}，出错时执行中的 job 在记录里仍为 running" in log
@@ -7439,7 +7422,7 @@ def test_background_advancer_exits_1_with_one_sentence_when_the_record_breaks_wh
 
     monkeypatch.setattr(detached, "advance_local_run", advance_after_breaking)
     reports, run_id, returncode = _submit_one_job(tmp_path, monkeypatch, inline_children)
-    log = (reports / run_id / "reconcile.log").read_text(encoding="utf-8")
+    log = (reports / run_id / "reconcile.log").read_bytes().decode("utf-8")
     assert returncode == 1 and "Traceback" not in log
     assert f"run {run_id} 读写本机的运行记录失败，后台推进已停止：file is not a database。" in log
     assert (f"再用 gherkai settle-runs {run_id} --backend local --report-dir {reports} 把这个 run 记为已结束，然后重新提交。") in log
@@ -7452,11 +7435,9 @@ def test_background_advancer_exits_1_with_one_sentence_when_the_record_breaks_wh
 def test_background_advancer_lets_a_value_error_that_is_not_about_the_record_through(record, tmp_path, monkeypatch,
                                                                                      inline_children):
     """推进中抛出的值错误，而运行态照样读得出，或这时 run 已被别处结束、记录随后被改坏（run 级状态已是终态，其余部分解析不了：不算读不出，
-    ADR 0054 决策六末条）：不是「运行态读不出」，原样抛出，不打那一句。
-    比对的是替身层（`_inline_children`）看得到的几项，不是使用者看到的整份 reconcile.log：submit 的整份出口，后台推进进程的主体抛出的
-    异常（确切类型与整句；主体没有返回，没有退出码），与它经 sys.stdout、sys.stderr 写进 reconcile.log 的文字连同 WARNING 及以上的日志
-    记录（为空）。真实进程里改接输出把 fd 2 接到 reconcile.log，这个异常的回溯由解释器写到 fd 2、落进那份日志；替身不做 dup2、不打
-    回溯，经 os.write 直接写 fd 2 的字节它也看不见。"""
+    ADR 0054 决策六末条）：不是「运行态读不出」，原样抛出，不打那一句。整份比对：submit 的出口，后台推进进程的入口抛出的异常（确切类型
+    与整句），它的退出码 1，与 reconcile.log 的全文，即这个异常的回溯（真实进程里解释器把它写到已改接日志的 fd 2，线程替身同样写到这个
+    线程改接之后的标准错误），没有那一句。"""
     def advance(advancer, meta, **kw):
         if record == "ended-with-a-damaged-rest":
             path = tmp_path / "reports" / meta.run_id / "run_state.json"
@@ -7471,7 +7452,7 @@ def test_background_advancer_lets_a_value_error_that_is_not_about_the_record_thr
     advancer = inline_children.only()
     error = advancer.expect_error(ValueError)
     assert (submitted, Raised(type(error), str(error)), advancer.returncode, _reconcile_log(reports)) == (
-        _one_job_submitted(reports), Raised(ValueError, "not about the record"), None, "")
+        _one_job_submitted(reports), Raised(ValueError, "not about the record"), 1, advancer.traceback_text())
 
 
 def _session_id_a_number(path: Path) -> None:
@@ -8200,18 +8181,16 @@ def test_interrupt_prompts_by_level():
 def test_zero_scenario_batch_is_rejected_with_exit_2(tmp_path, cmd, monkeypatch, capsys):
     """不加筛选、plan 产出零个 job 的批（只有 Feature 头）与筛空一样以退出码 2 拒绝：消息点名文件，run 不进入执行、
     submit 不落 run 记录——零 job 的 run 判 passed、退出码 0 是空洞的成功。"""
-    import subprocess
-
     feat = tmp_path / "empty.feature"
     feat.write_text("Feature: 只有标题\n", encoding="utf-8")
     monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("零 scenario 批不该进入执行"))
-    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("零 scenario 批不该起后台推进进程"))
-    reports = tmp_path / "reports"
-    argv = [cmd, str(feat)] + ([] if cmd == "plan" else ["--report-dir", str(reports)])
-    assert m.main(argv) == 2
-    err = capsys.readouterr().err
-    assert "没有可执行的 scenario" in err and str(feat) in err
-    assert not reports.exists()
+    with spawns(refuse="零 scenario 批不该起后台推进进程"):
+        reports = tmp_path / "reports"
+        argv = [cmd, str(feat)] + ([] if cmd == "plan" else ["--report-dir", str(reports)])
+        assert m.main(argv) == 2
+        err = capsys.readouterr().err
+        assert "没有可执行的 scenario" in err and str(feat) in err
+        assert not reports.exists()
 
 
 # ---- plan 预告确定性 step 的运行期前提（ADR 0048 决策 6、ADR 0049 决策 6）----
@@ -8275,19 +8254,17 @@ def _assert_identity_error(capsys) -> None:
 
 def test_missing_profile_exits_2_before_side_effects_on_run_and_local_submit(tmp_path, monkeypatch, capsys):
     """run 与本机 submit：profile 读不出来时在起隧道、上传与落库之前以退出码 2 结束，submit 不留没有推进进程的 run 记录。"""
-    import subprocess
-
     _no_such_profile_env(tmp_path, monkeypatch)
     feat = _write_feature(tmp_path)
     monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("身份解析失败不该进入执行"))
     monkeypatch.setattr(m, "_setup_tunnel", lambda *a, **k: pytest.fail("身份解析失败不该起隧道"))
-    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("身份解析失败不该起后台推进进程"))
-    reports = tmp_path / "reports"
-    assert m.main(["run", str(feat), "--report-dir", str(reports), "--profile", _NO_SUCH_PROFILE]) == 2
-    _assert_identity_error(capsys)
-    assert m.main(["submit", str(feat), "--report-dir", str(reports), "--profile", _NO_SUCH_PROFILE]) == 2
-    _assert_identity_error(capsys)
-    assert not reports.exists()
+    with spawns(refuse="身份解析失败不该起后台推进进程"):
+        reports = tmp_path / "reports"
+        assert m.main(["run", str(feat), "--report-dir", str(reports), "--profile", _NO_SUCH_PROFILE]) == 2
+        _assert_identity_error(capsys)
+        assert m.main(["submit", str(feat), "--report-dir", str(reports), "--profile", _NO_SUCH_PROFILE]) == 2
+        _assert_identity_error(capsys)
+        assert not reports.exists()
 
 
 @pytest.mark.parametrize("cmd", ["status", "explain"])

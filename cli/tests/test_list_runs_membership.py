@@ -19,7 +19,7 @@ from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Statu
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose
 
-from _exits import FileOpen, Table, cli_exit, json_doc, opened_files, parse_output
+from _exits import FileOp, Table, cli_exit, file_ops, json_doc, parse_output
 from test_settle_cloud import CLOUD, cloud  # noqa: F401 —— cloud 是夹具
 
 _RELEASE = "1.5.0"  # 本机的发行版本，也是各提交记录头里的写出版本
@@ -101,15 +101,16 @@ def test_list_runs_lists_an_unreadable_row_met_before_the_limit_is_filled_and_op
         _create(store, run_id, Status.PASSED)
     _rewrite_json(root / A3 / "run_state.json", lambda raw: _local_job(raw).update(session_id=7))
 
-    with opened_files(root) as opens:
+    with file_ops(root) as opens:
         got = cli_exit(["list-runs", "--report-dir", str(root), "--status", "passed", "--limit", "1", "--json"])
 
     assert (got.code, json_doc(got.out), got.err) == (0, _local_doc(root, [_unreadable(A3), _readable(A2)]), "")
-    # 各 run 目录的列举先后由文件系统定，所以按打开的集合（含次数）比：报告目录一次、三份运行态各一次、两份提交记录各一次
+    # 各 run 目录的列举先后由文件系统定，所以按操作的集合（含次数）比：报告目录打开一次、列举一次，三份运行态各一次、两份提交记录各一次
     assert sorted(opens) == sorted([
-        FileOpen(".", "r"),
-        FileOpen(f"{A1}/run_state.json", "r"), FileOpen(f"{A2}/run_state.json", "r"), FileOpen(f"{A3}/run_state.json", "r"),
-        FileOpen(f"{A3}/run_meta.json", "r"), FileOpen(f"{A2}/run_meta.json", "r")])
+        FileOp("opendir", ".", "O_RDONLY"), FileOp("scandir", "."),
+        FileOp("open", f"{A1}/run_state.json", "O_RDONLY"), FileOp("open", f"{A2}/run_state.json", "O_RDONLY"),
+        FileOp("open", f"{A3}/run_state.json", "O_RDONLY"),
+        FileOp("open", f"{A3}/run_meta.json", "O_RDONLY"), FileOp("open", f"{A2}/run_meta.json", "O_RDONLY")])
 
 
 # ---- 成员按 run 级状态定；run 级状态读不出的行不论请求什么都列出 ----

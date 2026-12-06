@@ -21,7 +21,7 @@ from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 # 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import Raised, outcome, typed  # noqa: E402
+from _exits import Raised, outcome, spawns, typed  # noqa: E402
 
 
 # 命令行工具的发行版本：由调用点传给定位链与能力自述查询（ADR 0037 决策 7 开头一段），用例里取一个纯发行版本
@@ -89,19 +89,6 @@ def test_chain_level1_unparsable_env_fails_loud(monkeypatch):
                                                                                   _NOVAACT_OVERRIDE_UNPARSABLE)
 
 
-def _record_popen(monkeypatch) -> list[list[str]]:
-    """从这一刻起按先后记下经 subprocess.Popen 起的每个子进程的命令行（子进程照常起）。"""
-    spawned: list[list[str]] = []
-    real = subprocess.Popen
-
-    def popen(args, *rest, **kwargs):
-        spawned.append([str(a) for a in args])
-        return real(args, *rest, **kwargs)
-
-    monkeypatch.setattr(subprocess, "Popen", popen)
-    return spawned
-
-
 def test_chain_miss_kind_is_structured_not_in_the_hint_wording(monkeypatch):
     """没有定位到属于哪一种随结果以类交给调用方（ADR 0037 决策 3「miss 语义」条）：GHERKAI_WORKER_NOVAACT_CMD 是 'unterminated（引号不配对）
     时 novaact 是 WorkerOverrideUnparsableError，midscene 四级全 miss 是 WorkerNotFoundError 本身、不是那个子类；前者是后者的子类
@@ -114,12 +101,12 @@ def test_chain_miss_kind_is_structured_not_in_the_hint_wording(monkeypatch):
     assert issubclass(compose.WorkerOverrideUnparsableError, compose.WorkerNotFoundError)
     assert (outcome(compose.resolve_worker_cmd, "novaact", version=None), outcome(compose.resolve_worker_cmd, "midscene", version=None)) == (
         Raised(compose.WorkerOverrideUnparsableError, _NOVAACT_OVERRIDE_UNPARSABLE), Raised(compose.WorkerNotFoundError, _MIDSCENE_NOT_FOUND))
-    spawned = _record_popen(monkeypatch)
-    for engine, kind in (("midscene", compose.WorkerNotFoundError), ("novaact", compose.WorkerOverrideUnparsableError)):
-        for check in (compose.locate_engine(engine, cli_version=None), compose.check_engine(engine, cli_version=None, steps_dir=None)):
-            assert type(check.not_found) is kind and check.worker is None, engine
-            assert (check.available, check.judged, check.capabilities, check.failure, check.reason) == (False, True, None, None, None)
-    assert spawned == []
+    with spawns() as spawned:
+        for engine, kind in (("midscene", compose.WorkerNotFoundError), ("novaact", compose.WorkerOverrideUnparsableError)):
+            for check in (compose.locate_engine(engine, cli_version=None), compose.check_engine(engine, cli_version=None, steps_dir=None)):
+                assert type(check.not_found) is kind and check.worker is None, engine
+                assert (check.available, check.judged, check.capabilities, check.failure, check.reason) == (False, True, None, None, None)
+        assert spawned == []
 
 
 @pytest.mark.parametrize("failure, reason", [

@@ -28,9 +28,9 @@
 - 前端：entry point 照常发现与加载。`entry_point` 给出 `PROVIDER_ENTRY_POINT` 以外的名字时，发现结果里本包的那一项改用这个名字，用来
   核说明里的 `--provider` 取自前端交下的 entry point 名、不取 provider 自述的名字（ADR 0037 决策 6 的 provider 契约）。
 - 不受控的输入：本机发行版本（`__main__._installed_version`）取 `release`；时钟（`workers._utc_now`）取 `clock`；本机时区（`TZ`）取
-  `tz`；人读输出不带颜色（设 `NO_COLOR`，执行测试的终端里设的 `FORCE_COLOR` 不起作用）；CDK 环境查询缓存的位置（`XDG_CACHE_HOME`，见
-  `cli.context_cache_path`）指向这一次执行自己的临时目录，不读写使用者家目录里的缓存。表格的宽度照常由「标准输出是不是终端」决定，
-  捕获输出时不折行；给出 `width` 时把它定成这个值。`tz` 给 `AS_ARRANGED` 时装置不动它，用例自己已经固定了它。
+  `tz`；CDK 环境查询缓存的位置（`XDG_CACHE_HOME`，见 `cli.context_cache_path`）指向这一次执行自己的临时目录，不读写使用者家目录里的
+  缓存。人读输出的颜色与表格的宽度由各包共用的测试环境固定（关色、不按终端取宽，见 cli/tests/_test_environment.py），不随执行测试的
+  终端而变；给出 `width` 时把宽度定成这个值。`tz` 给 `AS_ARRANGED` 时装置不动它，用例自己已经固定了它。
 
 替身都只在 `run` 执行期间生效，执行之后撤回；同一条用例可以先后执行几条命令，各次之间后端的状态照常保留在 moto 里。执行期间 botocore
 的各个会话共用一个服务模型读取器：只为省去每建一个句柄就重读一遍模型文件的时间，读到的模型相同。
@@ -44,7 +44,7 @@
 已知的限制：`Cdk` 不合成、不部署 stack，`writes_params` 只写版本戳与数据版本参数两项（stack 资源里别的参数、任务定义模板、VPC 取值
 记录都不写）。CloudFormation 只有 `DescribeStacks` 一项替身：应答只带 StackName、StackStatus 与 CreationTime，不分账号；签名之后不发
 请求，端点、重试与超时那一层不执行；替身只挂在 `run` 期间新建的 botocore 会话上（生产代码每建一个句柄就新建一个会话）。`DeviceFarm`
-只按给定的结果作答，不模拟项目的增删。部署命令的人读输出现在不带样式，`NO_COLOR` 一项是预防，没有用例区分得出它。
+只按给定的结果作答，不模拟项目的增删。
 
 moto 由用例自己摆（`mock_aws`）。装置经生产的 `make_aws` 建真实的 boto3 句柄，moto 没有生效时请求会发往真实的 AWS 端点，机器上有凭证
 时就落到真实账户上；所以 `run` 在执行命令之前核对 moto 已经生效，没有就让用例失败。在真实账户上执行同一批用例的装置
@@ -68,7 +68,7 @@ from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import Exit, cli_exit  # noqa: E402
+from _exits import Exit, File, cli_exit, tree  # noqa: E402
 
 __all__ = [
     "AS_ARRANGED", "Cdk", "CdkCall", "DEVICE_FARM_PROJECT", "DeployRig", "DeviceFarm", "FIXED_NOW", "NODE_VERSION",
@@ -150,8 +150,8 @@ class CdkCall(NamedTuple):
 
 
 class Cdk:
-    """cdk 子进程的替身：按先后记下每次调用（`calls`，元素是 `CdkCall`）与调用那一刻工作目录里的文件（`files`，与 `calls` 一一对应，
-    文件名到内容），以 `returncode` 结束。`returncode` 为 None 表示这条命令不该调用 cdk，调用即让用例失败。
+    """cdk 子进程的替身：按先后记下每次调用（`calls`，元素是 `CdkCall`）与调用那一刻工作目录这一层的文件（`files`，与 `calls` 一一对应，
+    文件名到内容，取自 `_exits.tree`、按 UTF-8 严格解码），以 `returncode` 结束。`returncode` 为 None 表示这条命令不该调用 cdk，调用即让用例失败。
 
     `writes_params` 为真时，以 0 结束的 `deploy` 像 stack 那样写下版本戳（取 `-c version=` 的值）与数据版本参数（本机已安装的三个数据
     版本，与 stack 的写法相同），写在交给 cdk 的 `AWS_REGION` 所指的区域里；别的 stack 资源都不写。
@@ -176,8 +176,8 @@ class Cdk:
         if self.returncode is None:
             pytest.fail(f"这条命令不该调用 cdk：{call.argv}")
         self.calls.append(call)
-        self.files.append({p.name: p.read_text(encoding="utf-8") for p in sorted(Path(work).iterdir()) if p.is_file()}
-                          if work else {})
+        self.files.append({name: entry.data.decode("utf-8") for name, entry in tree(work).items()
+                           if isinstance(entry, File) and "/" not in name} if work else {})
         if self.writes_params and len(argv) > 1 and argv[1] == "deploy" and self.returncode == 0:
             self._write_params(list(argv), given)
         return subprocess.CompletedProcess(list(argv), self.returncode)
@@ -371,7 +371,7 @@ class DeployRig:
     - `device_farm`：`DeviceFarm` 替身；不给即按名称找回 `DEVICE_FARM_PROJECT`、只读核对答项目还在。
     - `stacks`：CloudFormation 里存在的 stack，{区域: [stack 名（`names.stack_name(前缀)`）, …]}；不给即哪个区域都没有（第一次部署）。
     - `clock`：时钟函数，缺省停在 `FIXED_NOW`。
-    - `width`：表格的输出宽度；不给即照常按标准输出是不是终端决定（捕获输出时不折行）。
+    - `width`：表格的输出宽度；不给即用各包共用的测试环境固定的宽度（不折行）。
     - `tz`：本机时区（TZ 的写法），缺省 UTC；给 `AS_ARRANGED` 即不动。
     - `shells`：{`workers.Aws` 的字段名: 替身壳}，换进 `workers.make_aws` 建出的那一组（见 `shells_of`）。
 
@@ -466,7 +466,6 @@ class DeployRig:
         mp.setattr(workers, "make_aws", make_aws)
 
         mp.setattr(workers, "_utc_now", self.clock)
-        mp.setenv("NO_COLOR", "1")
         if self.width is not None:
             mp.setattr(textui, "output_width", lambda: self.width)
         if self.tz is not AS_ARRANGED:

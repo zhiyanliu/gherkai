@@ -29,6 +29,9 @@ from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Statu
 from gherkai_core.run_status import RUN_ENDINGS
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import tree  # noqa: E402
+
 _TIMEOUT_S = 120
 
 # 子进程：先写就绪文件，再等放行文件出现，然后按角色写。只用 ASCII，参数经一个 JSON 串传入。建 run 的角色与前台 run、后台推进
@@ -123,18 +126,6 @@ def _pending(run_id: str, scope_ids: list[str]) -> RunState:
 
 # ---------- 建 run 只在以 run 标识命名的位置还没有非空目录时成立 ----------
 
-def _snapshot(path: Path) -> dict[str, object]:
-    """path 本身与它之下每个名字的内容：文件记字节，符号链接记它指向的路径，目录记为 None。"""
-    def one(p: Path):
-        if p.is_symlink():
-            return ("symlink", os.readlink(p))
-        return None if p.is_dir() else p.read_bytes()
-    out = {".": one(path)}
-    if path.is_dir() and not path.is_symlink():
-        out.update({str(p.relative_to(path)): one(p) for p in sorted(path.rglob("*"))})
-    return out
-
-
 def test_create_run_on_an_existing_run_leaves_both_files_byte_identical(tmp_path: Path, lock_holder):
     """再建同一个 run 抛 `RunAlreadyExists`，run_meta.json 与 run_state.json 逐字节不变（再建时给的 definition 与初始运行态都不同，
     被重写就一定看得出来）；后台执行标记也不因再建的实例带 detached 而出现或消失。"""
@@ -176,11 +167,11 @@ def test_create_run_onto_a_non_empty_directory_of_that_name_is_already_exists_an
             other_holder.close_all()
         spot.rmdir()
         (tmp_path / "elsewhere" / "r").rename(spot)
-    before = _snapshot(spot)
+    before = tree(spot)
     with pytest.raises(RunAlreadyExists) as exc:
         LocalRunStore(runs, lock_holder=lock_holder).create_run(_meta("r", ["b"]), _pending("r", ["b"]))
     assert exc.value.run_id == "r"
-    assert _snapshot(spot) == before
+    assert tree(spot) == before
     assert os.listdir(runs) == ["r"]
     assert lock_holder.fds == []
 
@@ -202,13 +193,13 @@ def test_create_run_reports_a_non_directory_in_place_of_the_run_as_a_write_failu
         target.mkdir()
         (target / "keep.txt").write_text("k", encoding="utf-8")
         spot.symlink_to(target)
-    before, target_before = _snapshot(spot), _snapshot(target) if target.exists() else None
+    before, target_before = tree(spot), tree(target) if target.exists() else None
     with pytest.raises(OSError) as exc:
         LocalRunStore(runs, lock_holder=lock_holder).create_run(_meta("r", ["a"]), _pending("r", ["a"]))
     assert not isinstance(exc.value, RunAlreadyExists)
     assert isinstance(exc.value, NotADirectoryError) and exc.value.filename == str(spot)
-    assert _snapshot(spot) == before
-    assert (_snapshot(target) if target.exists() else None) == target_before
+    assert tree(spot) == before
+    assert (tree(target) if target.exists() else None) == target_before
     assert not (tmp_path / "nowhere").exists()
     assert os.listdir(runs) == ["r"]
     assert lock_holder.fds == []
@@ -253,7 +244,7 @@ def test_entries_by_identifier_treat_a_name_outside_the_rule_as_no_run(tmp_path:
     from gherkai_core.serialize import run_meta_to_dict, run_state_to_dict
     (d / "run_meta.json").write_text(json.dumps(run_meta_to_dict(meta)), encoding="utf-8")
     (d / "run_state.json").write_text(json.dumps({"detached": True, **run_state_to_dict(state)}), encoding="utf-8")
-    before = _snapshot(root)
+    before = tree(root)
     store = LocalRunStore(root)
     assert store.load_run_state(name) is None
     assert store.load_run_meta(name) is None
@@ -268,7 +259,7 @@ def test_entries_by_identifier_treat_a_name_outside_the_rule_as_no_run(tmp_path:
     assert store.try_claim_job(name, "a") is False
     assert store.project_state(name, state) is False
     assert store.end_run(name, RUN_ENDINGS["deadline"], ended_at="t") is False
-    assert _snapshot(root) == before
+    assert tree(root) == before
 
 
 @pytest.mark.parametrize("name", ["a" * 256, "é" * 300], ids=["ascii", "multibyte"])
@@ -396,7 +387,7 @@ def test_entries_by_identifier_read_a_vanished_run_directory_as_no_run(tmp_path:
     shutil.rmtree(root / "r")
     if occupant == "file":
         (root / "r").write_bytes(b"not a run")
-    before = _snapshot(root)
+    before = tree(root)
     assert store.load_run_meta("r") is None
     assert store.peek_definition_header("r") is None
     assert store.load_run_state("r") is None
@@ -408,7 +399,7 @@ def test_entries_by_identifier_read_a_vanished_run_directory_as_no_run(tmp_path:
     with pytest.raises(FileNotFoundError):
         store.commit_job_states("r", [JobState("a", Status.PASSED)], ended_at="t")
     assert store.list_runs([Status.PENDING, Status.RUNNING], limit=None) == []
-    assert _snapshot(root) == before
+    assert tree(root) == before
 
 
 def test_reading_runs_while_they_are_being_deleted_never_fails_on_a_vanished_run(tmp_path: Path):

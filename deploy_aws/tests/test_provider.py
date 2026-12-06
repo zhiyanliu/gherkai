@@ -2084,7 +2084,7 @@ def test_context_cache_is_saved_after_the_run_and_seeded_into_the_next_fresh_wor
     assert not cache.exists()
     assert _run("deploy", "--diff", "--vpc", "default", "--region", "us-east-1") == 0
     assert rec.seeded_with == [None]                      # 首次：无缓存可放
-    assert cache.exists() and "vpc-cached" in cache.read_text()  # 运行结束存回
+    assert cache.exists() and "vpc-cached" in cache.read_bytes().decode("utf-8")  # 运行结束存回
     assert _run("deploy", "--diff", "--vpc", "default", "--region", "us-east-1") == 0
     assert rec.seeded_with[1] == rec.content              # 第二次：全新工作目录里已被放进缓存
 
@@ -2106,7 +2106,7 @@ def test_refresh_context_discards_the_cache_before_running(monkeypatch, tmp_path
     monkeypatch.setattr(provider_cli.subprocess, "run", rec)
     assert _run("deploy", "--diff", "--vpc", "default", "--region", "us-east-1", "--refresh-context") == 0
     assert rec.seeded_with == [None]                      # 旧缓存没被放进工作目录
-    assert cache.read_text() == rec.content               # 新查到的存回
+    assert cache.read_bytes().decode("utf-8") == rec.content               # 新查到的存回
     assert "丢弃" in capsys.readouterr().err
 
 
@@ -2219,15 +2219,6 @@ def test_provider_doctor_reports_toolchain(monkeypatch):
 
 
 # ---------------------------------------------------------------- 数据版本检查（ADR 0037 决策 7「`deploy` 入口的检查」）
-
-@pytest.fixture(autouse=True)
-def _presentation_is_environment_independent(monkeypatch):
-    """人读渲染（ADR 0047）不随运行测试的终端变化：固定关色、表格不按终端取宽。"""
-    from gherkai_runtime import textui
-
-    monkeypatch.setattr(textui, "use_color", lambda: False)
-    monkeypatch.setattr(textui, "output_width", lambda: textui.NO_WRAP_WIDTH)
-
 
 _LABELS = {field: dv.DATA_VERSION_LABELS[field] for field in names.DATA_VERSIONS_FIELDS}
 _RF, _WP, _BI = names.RUN_RECORD_FORMAT_FIELD, names.WORKER_PROTOCOL_FIELD, names.BACKEND_INTERFACE_FIELD

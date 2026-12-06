@@ -22,7 +22,7 @@ cd core && uv run pytest   # 只运行 core 的单测
 uv run pytest -q           # 安静模式
 ```
 
-单测全程 moto mock、假凭证硬隔离（`conftest.py` 的 `_fake_aws_creds` autouse + `mock_aws`），**机器上有没有真 AWS 凭证都不影响、绝不出网连真 AWS**。
+单测全程 moto mock、假凭证硬隔离（各包共用的 `cli/tests/_test_environment.py` 先去掉宿主的凭证来源、把 AWS 的配置文件指向空文件，`conftest.py` 的 `_fake_aws_creds` autouse 再盖上假凭证，加上 `mock_aws`），**机器上有没有真 AWS 凭证都不影响、绝不出网连真 AWS**。
 
 ### 本机 run 目录：持有者夹具与 `real_filesystem` 标记
 
