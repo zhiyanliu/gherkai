@@ -61,11 +61,13 @@
 // （共用辅助自己的用例、起子进程只为取进程号）。登记以文件与规则为单位，这个文件里这条规则的命中都不报，不论个数与所在；每项登记都须
 // 仍有命中，写法改掉之后删去那一项。其余的命中记在「尚有旧写法」的登记表 PENDING 里，按「文件、规则、个数、原因」：实际的命中数须与
 // 它逐文件、逐规则相等，同一文件里新加的同类写法因此照样报出；个数只许降，清理掉之后照失败说明给出的实际个数改小，降到 0 的删去
-// 那一行；表清空之后连同对它的核对一并删去。
+// 那一行；表清空之后连同对它的核对一并删去。核对的判定是 againstPending：不符时的说明是固定的一句，后接全部命中（每处一行，按文件、
+// 行与规则排序），多于、少于登记与表外的文件都是这一句；护栏把这句说明作为断言的说明整句交出。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import ts from "typescript";
 import "../../testing/preload-check.mjs";
 
@@ -695,8 +697,11 @@ const REGISTERED: readonly Registration[] = [
 // 等生产代码的说明改了才能整句比的几处：现在的说明里有要改的措辞，钉成整句之后还要再改一遍，所以这几条暂时只核说明里的一段
 const AWAITING_WORDING = "说明的整句等生产代码改过措辞之后再钉，在那之前这里只核其中一段";
 
-/** 「尚有旧写法」的登记表：文件、规则、个数（登记的例外之外）与原因。 */
-const PENDING: ReadonlyArray<readonly [file: string, rule: Rule, count: number, reason: string]> = [
+/** 「尚有旧写法」的登记表的形态：每行是文件、规则、个数（登记的例外之外）与原因。 */
+type PendingTable = ReadonlyArray<readonly [file: string, rule: Rule, count: number, reason: string]>;
+
+/** 「尚有旧写法」的登记表。 */
+const PENDING: PendingTable = [
   ["src/worker/agentcore-sigv4.test.mts", "exit-partial", 1, `推不出模型家族的那一句：${AWAITING_WORDING}`],
   ["src/worker/event-sink.test.mts", "throws", 2, `事件写进 DynamoDB 时缺 RUN_ID、SCOPE_ID 的那一句：${AWAITING_WORDING}`],
   ["src/worker/job-source.test.mts", "throws", 2, `JOB_S3_URI 不是 s3 地址与缺 key 段的两句：${AWAITING_WORDING}`],
@@ -725,6 +730,15 @@ function summary(hits: readonly Hit[]): Array<[string, Rule, number]> {
 }
 
 const shown = (hits: readonly Hit[]): string => hits.map((h) => `${h.file}:${h.line}: ${h.rule} · ${h.scope} · ${h.text}`).join("\n");
+
+/** 登记表的核对：hits 是去掉登记的例外之后的命中，按文件与规则的计数与 table 逐行相等时交回空列表，否则交回一句失败的说明：固定的
+ *  一句，后接全部命中，每处一行、按文件、行与规则排序。 */
+function againstPending(hits: readonly Hit[], table: PendingTable): string[] {
+  if (isDeepStrictEqual(summary(hits), table.map(([file, rule, count]) => [file, rule, count]))) return [];
+  const ordered = [...hits].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line || a.rule.localeCompare(b.rule)));
+  return ["实际的命中与 PENDING 不符。清理掉的照实际个数改小，降到 0 的删去那一行；新出现的旧写法改用共用辅助，不加进表里。全部命中：\n"
+    + shown(ordered)];
+}
 
 // ---- 各条规则的用例：每条至少一格「报出」、一格「放行」，期望是整份命中清单 ----
 
@@ -1297,13 +1311,54 @@ test("登记表的计数：按文件与规则数命中，先按文件、再按�
   ]), [["src/device/a.test.mts", "throws", 1], ["src/worker/b.test.mts", "json-parse", 1], ["src/worker/b.test.mts", "throws", 2]]);
 });
 
+// 登记表核对的几格共用的命中：同一个文件里乱序给出的两处，带所在与那一行
+const RUN_SCOPE_HITS: Hit[] = [
+  { file: "src/worker/run-scope.test.mts", line: 40, scope: "多条模式", rule: "exit-partial", text: "assert.match(ev.message, /确定性模式/);" },
+  { file: "src/worker/run-scope.test.mts", line: 12, scope: "多条模式", rule: "exit-partial", text: "assert.match(exit.stderr, /模式/);" },
+];
+const MISMATCH = "实际的命中与 PENDING 不符。清理掉的照实际个数改小，降到 0 的删去那一行；新出现的旧写法改用共用辅助，不加进表里。全部命中：\n";
+
+test("登记表的核对：计数与表逐行相等时没有失败的说明", () => {
+  assert.deepStrictEqual(againstPending(RUN_SCOPE_HITS, [["src/worker/run-scope.test.mts", "exit-partial", 2, "原因"]]), []);
+});
+
+test("登记表的核对：表外的文件有命中时，说明是固定的一句后接全部命中，每处一行、按文件、行与规则排序", () => {
+  // 排在前面的文件有比后一个文件更靠后的行，同一文件里规则的先后与行的先后相反，同一行的两处又以规则的逆序给出：只按行、先按规则
+  // 再按行、同一行不按规则排，结果都与期望不同
+  const hits: Hit[] = [
+    ...RUN_SCOPE_HITS,
+    { file: "src/device/a.test.mts", line: 60, scope: "读文件", rule: "exit-partial", text: "assert.match(exit.stdout, /读完/);" },
+    { file: "src/device/a.test.mts", line: 50, scope: "读文件", rule: "throws", text: "assert.throws(() => JSON.parse(text));" },
+    { file: "src/device/a.test.mts", line: 1, scope: "", rule: "no-preload-check", text: "import { test } from \"node:test\";" },
+    { file: "src/device/a.test.mts", line: 50, scope: "读文件", rule: "json-parse", text: "assert.throws(() => JSON.parse(text));" },
+  ];
+  assert.deepStrictEqual(againstPending(hits, [["src/worker/run-scope.test.mts", "exit-partial", 2, "原因"]]), [MISMATCH
+    + "src/device/a.test.mts:1: no-preload-check ·  · import { test } from \"node:test\";\n"
+    + "src/device/a.test.mts:50: json-parse · 读文件 · assert.throws(() => JSON.parse(text));\n"
+    + "src/device/a.test.mts:50: throws · 读文件 · assert.throws(() => JSON.parse(text));\n"
+    + "src/device/a.test.mts:60: exit-partial · 读文件 · assert.match(exit.stdout, /读完/);\n"
+    + "src/worker/run-scope.test.mts:12: exit-partial · 多条模式 · assert.match(exit.stderr, /模式/);\n"
+    + "src/worker/run-scope.test.mts:40: exit-partial · 多条模式 · assert.match(ev.message, /确定性模式/);"]);
+});
+
+test("登记表的核对：表里的个数比实际多一处时失败，说明是同一句后接全部命中", () => {
+  assert.deepStrictEqual(againstPending(RUN_SCOPE_HITS, [["src/worker/run-scope.test.mts", "exit-partial", 3, "原因"]]), [MISMATCH
+    + "src/worker/run-scope.test.mts:12: exit-partial · 多条模式 · assert.match(exit.stderr, /模式/);\n"
+    + "src/worker/run-scope.test.mts:40: exit-partial · 多条模式 · assert.match(ev.message, /确定性模式/);"]);
+});
+
+test("登记表的核对：表里的个数比实际少一处时失败，说明是同一句后接全部命中", () => {
+  assert.deepStrictEqual(againstPending(RUN_SCOPE_HITS, [["src/worker/run-scope.test.mts", "exit-partial", 1, "原因"]]), [MISMATCH
+    + "src/worker/run-scope.test.mts:12: exit-partial · 多条模式 · assert.match(exit.stderr, /模式/);\n"
+    + "src/worker/run-scope.test.mts:40: exit-partial · 多条模式 · assert.match(ev.message, /确定性模式/);"]);
+});
+
 // ---- 护栏：全部测试文件 ----
 
 test("护栏：src 下全部测试文件去掉登记的例外之后，命中与「尚有旧写法」的登记表逐文件、逐规则相等", () => {
-  const hits = unregistered(repoHits());
-  assert.deepStrictEqual(summary(hits), PENDING.map(([file, rule, count]) => [file, rule, count]),
-    "实际的命中与 PENDING 不符。清理掉的照实际个数改小，降到 0 的删去那一行；新出现的旧写法改用共用辅助，不加进表里。全部命中：\n"
-    + shown(hits));
+  // 说明作为断言的说明整句交出：只留在差异里时，超过一万个字符的部分被截掉，命中里的反斜杠也按字符串字面量转义
+  const failures = againstPending(unregistered(repoHits()), PENDING);
+  assert.deepStrictEqual(failures, [], failures.join("\n"));
 });
 
 test("护栏：每项登记的例外都仍有命中", () => {

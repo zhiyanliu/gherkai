@@ -1,10 +1,12 @@
 // testing/worker-exit.mts 里各个辅助自身的用例，每条一个输入、从导出的函数进入、与写出的期望整份相比：取回的是整份出口，少取一个输出流、
 // 不交 stdin、按块解码把多字节字符拆坏、漏掉信号、去掉开头的 U+FEFF、把坏字节换成 U+FFFD、统一换行或去掉空行、把超时当成正常结束、
 // 命令起不来时不拒绝、后代进程持有输出管道时一直不落定、迟于时限落定或替用例结束了后代进程、向已经结束的子进程报超时、写 stdin 时的 EPIPE
-// 冒成未处理的错误或别的写入错误被吞掉、关不掉标准错误的读端、给了 env 仍与 workerEnv 合并、附加描述符只交出第一个、读请求体时逐块解码
-// 或接受已经解码过的块、一段 JSON 首尾的空白或重复的键被放过、抛出物的类名、自有字段或 cause 漏比、自有的 name、message、stack 或 cause
-// 混进 fields、没有抛出却交回形态、假 AWS 客户端漏记实参或单次超时、不要用例上下文的那一种替换了 AbortSignal.timeout、用例结束后
-// AbortSignal.timeout 没有还原，这里的用例都会失败。在测试进程里隔离宿主环境的 isolateHostEnv 由 host-env.test.mts 核。
+// 冒成未处理的错误或别的写入错误被吞掉、不给 stdin 时子进程继承了测试进程不会结束的标准输入、关不掉标准错误的读端、给了 env 仍与
+// workerEnv 合并、继承来的 HOME 下的 ~/.aws 进了子进程、附加描述符只交出第一个、读请求体时逐块解码或接受已经解码过的块、一段 JSON 首尾
+// 的空白或重复的键被放过、逐行读 JSON 的规则与 Python 一侧的 json_lines 不再相同、取标准错误解码失败或 fn 抛出之后没有还原
+// process.stderr.write、fn 的错误换成了别的对象、抛出物的类名、自有字段或 cause 漏比、自有的 name、message、stack 或 cause 混进 fields、
+// 没有抛出却交回形态、假 AWS 客户端漏记实参或单次超时、不要用例上下文的那一种替换了 AbortSignal.timeout、用例结束后 AbortSignal.timeout
+// 没有还原，这里的用例都会失败。在测试进程里隔离宿主环境的 isolateHostEnv 由 host-env.test.mts 核。
 // 运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
@@ -20,6 +22,8 @@ import {
   captureStderr, decodeText, errorShape, fakeAwsClient, jsonLines, jsonValue, midsceneWorkerExit, plainError, processExit, readText,
   recordingAwsClient, rejected, streamText, thrown, webdriverErrorOf, workerEnv, type ThrownShape,
 } from "../../testing/worker-exit.mjs";
+
+const PKG = path.resolve(import.meta.dirname, "..", "..");
 
 const ECHO = [
   "let data = [];",
@@ -125,6 +129,25 @@ test("processExit 不给 stdin 时子进程读到的是空输入；不给 env �
 test("processExit 的 stdin 为 null 时子进程同样读到空输入", async () => {
   assert.deepStrictEqual(await processExit([process.execPath, "-e", ECHO], { stdin: null, env: workerEnv({ RUN_ID: "run-1" }) }),
     { code: 3, signal: null, stdout: "", stderr: "run-1|undefined\n" });
+});
+
+test("processExit 不给 stdin 时，测试进程的标准输入是一条不会结束的管道也不影响：子进程读到空输入，在超时之前交回", async () => {
+  // 执行本文件的测试进程的标准输入由 node --test 给出，用例控制不了：用例起的子进程再起一个扮作测试进程的进程（同样带预先载入的
+  // 模块），后者的标准输入接一条前者一直不写、也不关的管道。后者调用 processExit、不给 stdin，把结果写到标准输出。processExit 让它起的
+  // 子进程继承了那条管道时，读标准输入的子进程一直读不到结尾，以 3 秒的超时拒绝
+  const reader = "let n = 0; process.stdin.on('data', (c) => { n += c.length; });"
+    + " process.stdin.on('end', () => process.stdout.write(`读到 ${n} 个字节\\n`));";
+  const helper = pathToFileURL(path.join(PKG, "testing", "worker-exit.mts")).href;
+  const testProcess = `const { processExit } = await import(${JSON.stringify(helper)});`
+    + ` const settled = await processExit([process.execPath, "-e", ${JSON.stringify(reader)}], { timeoutMs: 3000 })`
+    + ".then((exit) => ({ exit }), (e) => ({ rejected: e.message }));"
+    + " process.stdout.write(JSON.stringify(settled) + \"\\n\");";
+  const parent = "const c = require('node:child_process').spawn(process.execPath,"
+    + ` ['--import', 'tsx', '--import', './testing/isolate-host-env.mts', '--input-type=module', '-e', ${JSON.stringify(testProcess)}],`
+    + " { stdio: ['pipe', 'inherit', 'inherit'] }); c.on('exit', (code) => process.exit(code ?? 1));";
+  assert.deepStrictEqual(await processExit([process.execPath, "-e", parent], { cwd: PKG }), {
+    code: 0, signal: null, stdout: `${JSON.stringify({ exit: { code: 0, signal: null, stdout: "读到 0 个字节\n", stderr: "" } })}\n`, stderr: "",
+  });
 });
 
 test("processExit 给了 env 时它就是子进程的全部环境，不与 workerEnv() 合并", async () => {
@@ -349,17 +372,53 @@ function withHostEnv<T>(set: Record<string, string>, fn: () => T): T {
 
 const INHERITED = { PATH: "/p", HOME: "/h", TMPDIR: "/t", LANG: "C.UTF-8", LC_ALL: "C", NODE_OPTIONS: "--no-warnings" };
 
-test("workerEnv 只继承列出的变量，关掉实例元数据的凭证查询，再加上给出的；值为 undefined 的去掉", () => {
+test("workerEnv 只继承列出的变量，关掉实例元数据的凭证查询，共享的 AWS 配置文件与凭证文件指向空设备，再加上给出的；值为 undefined 的去掉", () => {
   const got = withHostEnv({ ...INHERITED, AWS_REGION: "eu-west-1", MIDSCENE_MODEL_ID: "m" },
     () => workerEnv({ RUN_ID: "run-1", PATH: undefined }));
   assert.deepStrictEqual(got, {
-    HOME: "/h", TMPDIR: "/t", LANG: "C.UTF-8", LC_ALL: "C", NODE_OPTIONS: "--no-warnings", AWS_EC2_METADATA_DISABLED: "true", RUN_ID: "run-1",
+    HOME: "/h", TMPDIR: "/t", LANG: "C.UTF-8", LC_ALL: "C", NODE_OPTIONS: "--no-warnings", AWS_EC2_METADATA_DISABLED: "true",
+    AWS_CONFIG_FILE: "/dev/null", AWS_SHARED_CREDENTIALS_FILE: "/dev/null", RUN_ID: "run-1",
   });
 });
 
-test("workerEnv 不继承测试进程里设着的 AWS 凭证与 RUN_ID", () => {
-  const got = withHostEnv({ ...INHERITED, AWS_ACCESS_KEY_ID: "AKIAHOSTEXAMPLE", RUN_ID: "host" }, () => workerEnv());
-  assert.deepStrictEqual(got, { ...INHERITED, AWS_EC2_METADATA_DISABLED: "true" });
+test("workerEnv 不继承测试进程里设着的 AWS 凭证、共享文件的位置与 RUN_ID", () => {
+  const got = withHostEnv({ ...INHERITED, AWS_ACCESS_KEY_ID: "AKIAHOSTEXAMPLE", AWS_CONFIG_FILE: "/host/config", RUN_ID: "host" }, () => workerEnv());
+  assert.deepStrictEqual(got, {
+    ...INHERITED, AWS_EC2_METADATA_DISABLED: "true", AWS_CONFIG_FILE: "/dev/null", AWS_SHARED_CREDENTIALS_FILE: "/dev/null",
+  });
+});
+
+test("workerEnv 的 extra 给了共享的 AWS 配置文件、凭证文件与实例元数据的开关时以给出的为准，给 undefined 时去掉", () => {
+  const got = withHostEnv(INHERITED, () => workerEnv({
+    AWS_CONFIG_FILE: "/case/config", AWS_SHARED_CREDENTIALS_FILE: undefined, AWS_EC2_METADATA_DISABLED: "false",
+  }));
+  assert.deepStrictEqual(got, { ...INHERITED, AWS_EC2_METADATA_DISABLED: "false", AWS_CONFIG_FILE: "/case/config" });
+});
+
+test("workerEnv 起的子进程读不到测试进程的 HOME 下 ~/.aws 里的区域、FIPS 设置与凭证：S3 客户端取不到区域，FIPS 为关，凭证取不到", async () => {
+  // 子进程里两个 S3 客户端：不给区域的取区域；给了区域的取 FIPS 设置与凭证（FIPS 设置要先有区域才解得出）。错误写成 name 与整句
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "gherkai-worker-exit-home-"));
+  try {
+    fs.mkdirSync(path.join(home, ".aws"));
+    fs.writeFileSync(path.join(home, ".aws", "config"), "[default]\nregion = ap-south-1\nuse_fips_endpoint = true\n");
+    fs.writeFileSync(path.join(home, ".aws", "credentials"), "[default]\naws_access_key_id = AKIAFROMHOMEFILE\naws_secret_access_key = secret\n");
+    const probe = `const { S3Client } = await import(${JSON.stringify(import.meta.resolve("@aws-sdk/client-s3"))});`
+      + " const settled = async (f) => { try { return { value: await f() }; } catch (e) { return { error: `${e.name}: ${e.message}` }; } };"
+      + " const bare = new S3Client({}); const regional = new S3Client({ region: 'us-east-1' });"
+      + " process.stdout.write(JSON.stringify({ region: await settled(() => bare.config.region()),"
+      + " fips: await settled(() => regional.config.useFipsEndpoint()),"
+      + " accessKeyId: await settled(async () => (await regional.config.credentials()).accessKeyId) }) + '\\n');";
+    const env = withHostEnv({ HOME: home }, () => workerEnv());
+    assert.deepStrictEqual(await processExit([process.execPath, "--input-type=module", "-e", probe], { env }), {
+      code: 0, signal: null, stderr: "",
+      stdout: `${JSON.stringify({
+        region: { error: "Error: Region is missing" }, fips: { value: false },
+        accessKeyId: { error: "CredentialsProviderError: Could not load credentials from any providers" },
+      })}\n`,
+    });
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("midsceneWorkerExit 执行真实的 bin.mts：匹配查询的输入不合形态时以 2 退出、标准输出为空、标准错误恰是那一句", async () => {
@@ -380,6 +439,25 @@ test("midsceneWorkerExit 的 nodeArgs 排在 tsx 之前交给 node：关掉原�
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/** 先于 tsx 载入的钩子：在 worker 执行之前把 stdout 与 stderr 里的字节写到 1 号与 2 号描述符（同步写，worker 退出时不会丢）。 */
+const writingHook = (stdout: number[], stderr: number[]): string[] => {
+  const code = `import { writeSync } from "node:fs"; writeSync(1, new Uint8Array(${JSON.stringify(stdout)}));`
+    + ` writeSync(2, new Uint8Array(${JSON.stringify(stderr)}));`;
+  return ["--import", `data:text/javascript,${encodeURIComponent(code)}`];
+};
+
+test("midsceneWorkerExit 的进程写出不是 UTF-8 的字节时拒绝，说明里点名是标准输出", async () => {
+  assert.deepStrictEqual(
+    await rejected(midsceneWorkerExit(["--match-steps"], { stdin: "{}", nodeArgs: writingHook([0x61, 0xff, 0x0a], []) })),
+    plainError('标准输出不是 UTF-8 文本（3 个字节，坏字节显示成 U+FFFD）："a\ufffd\\n"'));
+});
+
+test("midsceneWorkerExit 的进程在两条流的开头写出 U+FEFF 时，取回的文本里保留它", async () => {
+  const bom = [0xef, 0xbb, 0xbf];
+  assert.deepStrictEqual(await midsceneWorkerExit(["--match-steps"], { stdin: "{}", nodeArgs: writingHook(bom, bom) }),
+    { ...MATCH_REFUSED, stdout: "\ufeff", stderr: `\ufeff${MATCH_REFUSED.stderr}` });
 });
 
 test("midsceneWorkerExit 的结果不随 cwd 而变：在根目录下起 worker，出口与缺省 cwd 时相同", async () => {
@@ -542,6 +620,34 @@ test("jsonLines 把转义写法不同的同一个键算作重复，嵌套对象�
     plainError('第 1 行不是一个完整的 JSON 值（同一个对象里的键重复出现：["b"]）："{\\"x\\":{\\"b\\":1,\\"\\\\u0062\\":2}}"'));
 });
 
+// 与 Python 一侧的 json_lines（cli/tests/_exits.py）是同一种读法：两侧各有一条用例读同一份夹具，逐条核接受与否、接受时读出的值。
+// 夹具不在时这条用例以读不到文件失败，不跳过
+const JSON_LINES_CASES = path.resolve(import.meta.dirname, "..", "..", "..", "fixtures", "json-lines-cases.json");
+
+interface JsonLinesCase {
+  name: string;
+  text: string;
+  accepted: boolean;
+  values?: unknown[];
+}
+
+test("jsonLines 与 Python 一侧的 json_lines 读同一份跨语言夹具：每一条接受与否与夹具相同，接受时读出的值与夹具的 values 整份相等", () => {
+  const { cases } = JSON.parse(fs.readFileSync(JSON_LINES_CASES, "utf-8")) as { cases: JsonLinesCase[] };
+  // jsonLines 拒绝时抛出的都恰是 Error；别的抛出物（夹具的 text 不是字符串时的 TypeError 一类）照样抛出，不算作拒绝
+  const read = (text: string): { accepted: boolean; values?: unknown[] } => {
+    try {
+      return { accepted: true, values: jsonLines(text) };
+    } catch (e) {
+      if (!(e instanceof Error) || e.constructor !== Error) throw e;
+      return { accepted: false };
+    }
+  };
+  assert.deepStrictEqual({ empty: cases.length === 0, read: cases.map((c) => ({ name: c.name, ...read(c.text) })) }, {
+    empty: false,
+    read: cases.map((c) => ({ name: c.name, accepted: c.accepted, ...(c.accepted ? { values: c.values } : {}) })),
+  });
+});
+
 // ---- jsonValue ----
 
 test("jsonValue 读出一个 JSON 值：值内部的空白与换行照 JSON 的规则接受", () => {
@@ -606,15 +712,19 @@ test("captureStderr 收到 fn 先等待、再写入的内容：替换一直持�
   assert.strictEqual(got, "late\n");
 });
 
-test("captureStderr 对不是 UTF-8 的写入拒绝", async () => {
-  assert.deepStrictEqual(await rejected(captureStderr(() => { process.stderr.write(new Uint8Array([0x61, 0xff])); })),
-    plainError('标准错误不是 UTF-8 文本（2 个字节，坏字节显示成 U+FFFD）："a\ufffd"'));
+test("captureStderr 对不是 UTF-8 的写入拒绝，拒绝时 process.stderr.write 已还原", async () => {
+  const original = process.stderr.write;
+  const error = await rejected(captureStderr(() => { process.stderr.write(new Uint8Array([0x61, 0xff])); }));
+  assert.deepStrictEqual({ error, restored: process.stderr.write === original },
+    { error: plainError('标准错误不是 UTF-8 文本（2 个字节，坏字节显示成 U+FFFD）："a\ufffd"'), restored: true });
 });
 
-test("captureStderr 在 fn 抛出时照样还原 process.stderr.write，并抛出原来的错误", async () => {
+test("captureStderr 在 fn 抛出时照样还原 process.stderr.write，拒绝的就是 fn 抛出的那个对象", async () => {
   const original = process.stderr.write;
-  const error = await rejected(captureStderr(() => { throw new Error("boom"); }));
-  assert.deepStrictEqual({ error, restored: process.stderr.write === original }, { error: plainError("boom"), restored: true });
+  const boom = new Error("boom");
+  const reason = await captureStderr(() => { throw boom; }).then(() => "兑现了", (e: unknown) => e);
+  assert.deepStrictEqual({ error: errorShape(reason), same: reason === boom, restored: process.stderr.write === original },
+    { error: plainError("boom"), same: true, restored: true });
 });
 
 // ---- errorShape、thrown、rejected、plainError ----

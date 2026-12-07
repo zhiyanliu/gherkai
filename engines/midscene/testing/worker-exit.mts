@@ -66,15 +66,20 @@ export interface WorkerOptions extends ProcessOptions {
 }
 
 // 起 worker 子进程时从测试进程继承的环境变量：程序的位置、语言与临时目录、node 的选项。其余（AWS 凭证、区域、RUN_ID……）由用例
-// 显式给出，结果不随执行测试的机器上设了什么而变
+// 显式给出，结果不随执行测试的机器上设了什么而变。继承来的 HOME 下若有 ~/.aws，AWS SDK 会从那里读区域、FIPS 设置与凭证，所以
+// workerEnv 另把共享的配置文件与凭证文件指向空设备（NO_SHARED_AWS_FILES）
 const INHERITED_ENV = ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "NODE_OPTIONS"];
 
-/** 起 worker 子进程用的环境：只继承 INHERITED_ENV，关掉 EC2 实例元数据的凭证查询（不连网络），再加上 extra；extra 里值为
- *  undefined 的键去掉。例：workerEnv({ RUN_ID: "run-1", AWS_REGION: "us-east-1" }) */
+// AWS SDK 读共享配置文件与凭证文件的位置都指向空设备：测试进程（isolateHostAws）与它起的子进程（workerEnv）都这样设
+const NO_SHARED_AWS_FILES = { AWS_CONFIG_FILE: os.devNull, AWS_SHARED_CREDENTIALS_FILE: os.devNull };
+
+/** 起 worker 子进程用的环境：只继承 INHERITED_ENV，关掉 EC2 实例元数据的凭证查询（不连网络），共享的 AWS 配置文件与凭证文件指向
+ *  空设备（HOME 下的 ~/.aws 因此不进子进程），再加上 extra；extra 里给了的键以 extra 为准，值为 undefined 的键去掉。
+ *  例：workerEnv({ RUN_ID: "run-1", AWS_REGION: "us-east-1" }) */
 export function workerEnv(extra: Record<string, string | undefined> = {}): Record<string, string> {
   const env: Record<string, string> = {};
   for (const k of INHERITED_ENV) if (process.env[k] !== undefined) env[k] = process.env[k]!;
-  env.AWS_EC2_METADATA_DISABLED = "true";
+  Object.assign(env, { AWS_EC2_METADATA_DISABLED: "true", ...NO_SHARED_AWS_FILES });
   for (const [k, v] of Object.entries(extra)) {
     if (v === undefined) delete env[k]; else env[k] = v;
   }
@@ -208,7 +213,7 @@ export const BIN = path.resolve(import.meta.dirname, "..", "src", "bin.mts");
  *  客户端、把请求或地址整份比对的用例的结果因此会随执行测试的机器而变。只由 isolateHostEnv 调用，不还原，理由同那里。 */
 function isolateHostAws(): void {
   for (const name of Object.keys(process.env)) if (name.startsWith("AWS_")) delete process.env[name];
-  Object.assign(process.env, { AWS_CONFIG_FILE: os.devNull, AWS_SHARED_CREDENTIALS_FILE: os.devNull });
+  Object.assign(process.env, NO_SHARED_AWS_FILES);
 }
 
 /** 把宿主为 worker 设的环境从测试进程里去掉：删除 WORKER_ENV 里的每一个变量，再隔离宿主的 AWS 配置（isolateHostAws）。测试进程
@@ -269,7 +274,8 @@ function oneJsonValue(text: string, edges: string): unknown {
 
 /** 把一段逐行写 JSON 的输出（事件、自述、记录）读成值的列表：每一行恰是一个完整的 JSON 值，行首与行尾不许有 JSON 空白（空格、制表符、
  *  回车），同一个对象里的键不许重复；空行、不是 JSON 的行与没有以换行结尾的末行都抛出（不跳过）。行首的 U+FEFF 不是 JSON 的一部分，
- *  那一行同样抛出。与 Python 一侧的 json_lines 是同一种读法。
+ *  那一行同样抛出。与 Python 一侧的 json_lines 是同一种读法，两侧读同一份夹具 engines/fixtures/json-lines-cases.json 核对
+ *  （src/worker/worker-exit.test.mts）。
  *  例：assert.deepStrictEqual(jsonLines(exit.stdout), [{ type: "scope_done", scopeId: "unknown", … }]) */
 export function jsonLines(text: string): unknown[] {
   if (text === "") return [];
