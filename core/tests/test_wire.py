@@ -1412,3 +1412,10 @@ def test_text_that_is_not_json_or_nested_too_deep_raises_value_error(read):
     assert outcome(getattr(wire, read), "{不是 JSON") == Raised(
         json.JSONDecodeError, "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)")
     assert outcome(getattr(wire, read), "[" * 100000 + "]" * 100000) == Raised(ValueError, "JSON 的嵌套超出解析器能读的层数")
+
+
+def test_the_session_id_limit_is_255_bytes():
+    """会话标识的字节上限：别处的用例拿这个常量拼输入，取值在这里钉住。"""
+    from gherkai_core.wire import MAX_SESSION_ID_BYTES
+
+    assert MAX_SESSION_ID_BYTES == 255

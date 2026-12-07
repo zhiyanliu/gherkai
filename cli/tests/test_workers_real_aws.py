@@ -38,7 +38,6 @@ import importlib.util
 import json
 import os
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 
@@ -59,102 +58,218 @@ def _env(**extra: str) -> dict[str, str]:
     return env
 
 
-def _pytest(*args: str, env: dict[str, str], timeout: float, cwd=REPO) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *args], cwd=cwd, env=env,
-                          capture_output=True, text=True, timeout=timeout)
+# 装置自己的三条补充用例，按装置里定义的先后排在原测试文件的用例之后
+_SUPPLEMENTS = ("test_realaws_cleanup_skips_while_the_status_group_index_is_creating",
+                "test_realaws_cleanup_skips_when_the_runs_table_is_missing",
+                "test_realaws_visibility_and_ordering_observations")
 
 
-def _names(nodeids) -> set[str]:
-    return {n.split("::", 1)[1] for n in nodeids}
+def _cases_taking_aws(source: str) -> set[str]:
+    """源码 source 在模块层定义的、参数里有 aws 夹具的 test_ 函数的名字，按语法树数出，不执行它：装置给这些用例的每一条（参数化的
+    每一组）换一个前缀、记一行 prefix。原测试文件里没有别的夹具取用 aws；有了之后，经那个夹具间接用到 aws 的用例这里数不出，用到这份
+    名单的整份比对随之失败。"""
+    import ast
+    return {node.name for node in ast.parse(source).body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")
+            and "aws" in [a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)]}
 
 
-def _rows(path) -> list[dict]:
-    """装置写下的结果文件的各行（逐行按标准 JSON 读出的值）。"""
-    return [row.value for row in json_lines(path.read_bytes().decode("utf-8"))]
-
-
-def _outcomes(rows: list[dict]) -> dict[str, dict[str, str]]:
-    out: dict[str, dict[str, str]] = {}
-    for r in rows:
-        if r["kind"] == "test":
-            out.setdefault(r["nodeid"].split("::", 1)[1], {})[r["phase"]] = r["outcome"]
-    return out
+def _progress(letters: str) -> str:
+    """pytest -q 在 80 列宽的管道上写出的进度行，letters 是各条用例依次的结果字母：每满 72 个字母接上至此的百分比再换行，最后一行
+    补齐到第 73 列再写 [100%]。"""
+    lines = [letters[i:i + 72] for i in range(0, len(letters), 72)]
+    return ("".join(f"{line} [{(n + 1) * 72 * 100 // len(letters):3d}%]\n" for n, line in enumerate(lines[:-1]))
+            + lines[-1].ljust(73) + "[100%]\n")
 
 
 @pytest.mark.timeout(300)
 def test_harness_in_moto_mode_collects_the_same_cases_and_all_pass(tmp_path):
+    import re
+    import time
+
     from _exits import typed, worker_env
 
     # 两次 pytest 会话的环境都只继承 worker_env 的几项，宿主上改变 pytest 行为与输出的变量（PYTEST_ADDOPTS、PY_COLORS 一类）不进
-    # 子会话。标准输出随原测试文件的用例清单而变，这里核两次会话收集到的用例之间的关系；退出码与标准错误整份比
+    # 子会话。原测试文件的用例清单随它增删用例而变，取自直接收集它的那次会话：那次会话的标准输出按形态比（每行一条用例，没有与补充
+    # 用例同前缀的名字），装置那次会话的整份出口与结果文件按这份清单拼出，守的正是两边收集到的用例相同。用例固定不了、按要素比的几处：
+    # 两次会话末行的用时、结果文件里的时刻与耗时取真实的墙钟（耗时不超过用例量到的装置会话的墙钟），令牌由装置随机生成
     pytest_cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
     collected = process_exit([*pytest_cmd, "--collect-only", ORIGINAL], cwd=REPO, env=worker_env(), timeout=120)
-    assert (collected.code, collected.err) == (0, ""), collected.out
-    original = _names(line for line in collected.out.splitlines() if "::" in line)
-    assert original, collected.out
+    listing = (rf"(?:{re.escape(ORIGINAL)}::(?!{re.escape(SUPPLEMENT_PREFIX)})[^\n]+\n)+\n[1-9]\d* tests? collected"
+               + _SESSION_SECONDS)
+    assert typed(collected) == WorkerExit(0, matching(
+        f"每行一条 {ORIGINAL} 的用例（名字都不以补充用例的前缀 {SUPPLEMENT_PREFIX} 开头），空一行之后是收集到的用例数与用时",
+        lambda out: re.fullmatch(listing, out)), "")
+    original = [nodeid.split("::", 1)[1] for nodeid in collected.out.split("\n\n")[0].split("\n")]
 
     results = tmp_path / "results.jsonl"
+    started = time.monotonic()
     proc = process_exit([*pytest_cmd, HARNESS], cwd=REPO, env=worker_env(GKP_RESULTS=str(results), GKP_REGION=REGION),
                         timeout=240)
-    assert (proc.code, proc.err) == (0, ""), proc.out
-    rows = _rows(results)
-    outcomes = _outcomes(rows)
-
-    supplements = {n for n in outcomes if n.startswith(SUPPLEMENT_PREFIX)}
-    assert supplements, "装置的补充用例没有被收集"
-    assert not {n for n in original if n.startswith(SUPPLEMENT_PREFIX)}, "原测试文件里出现了与补充用例同前缀的名字"
-    assert set(outcomes) - supplements == original
-    failed = sorted(n for n, phases in outcomes.items() if "failed" in phases.values())
-    assert not failed, failed
-    assert {n for n in original if outcomes[n].get("call") != "passed"} == set()
-    assert {n: outcomes[n].get("setup") for n in supplements} == {n: "skipped" for n in supplements}
-    # harness 一行与 session_finish 一行整份比：记下的时刻取真实的墙钟，令牌由装置随机生成，按要素比
-    harness_row = next(r for r in rows if r["kind"] == "harness")
-    assert typed(harness_row) == {
-        "kind": "harness", "ts": _RECORDED_AT, "mode": "moto", "force_real_paths": False, "token": _RANDOM_TOKEN,
-        "region": REGION, "settle": 0.0, "adapt": True, "exec_role": "auto", "obs_n": 40,
-        "original_test_functions": _test_function_count((REPO / ORIGINAL).read_bytes().decode("utf-8")),
-        "original_loader": "AssertionRewritingHook", "original_file": str(REPO / ORIGINAL)}
-    assert typed(rows[-1]) == {"kind": "session_finish", "ts": _RECORDED_AT, "exitstatus": 0, "problems": {}}
+    elapsed = time.monotonic() - started
+    rows = _recorded_rows(results)
+    # 令牌由装置随机生成：取 harness 一行记下的那一个代入各处的前缀，它本身另按随机生成的写法核对
+    token = _generated_token(rows)
+    expected = [{"kind": "session_start", "ts": _RECORDED_AT, "rootdir": str(REPO), "inifile": str(REPO / "pyproject.toml"),
+                 "env": {"GKP_RESULTS": str(results), "GKP_REGION": REGION, "GKP_TOKEN": token}},
+                {"kind": "harness", "ts": _RECORDED_AT, "mode": "moto", "force_real_paths": False, "token": _RANDOM_TOKEN,
+                 "region": REGION, "settle": 0.0, "adapt": True, "exec_role": "auto", "obs_n": 40,
+                 "original_test_functions": _test_function_count((REPO / ORIGINAL).read_bytes().decode("utf-8")),
+                 "original_loader": "AssertionRewritingHook", "original_file": str(REPO / ORIGINAL)}]
+    # 原测试文件的用例按收集的先后各阶段都通过，用到 aws 夹具的依次换上第 n 个前缀
+    taking_aws = _cases_taking_aws((REPO / ORIGINAL).read_bytes().decode("utf-8"))
+    seq = iter(range(1, len(original) + 1))
+    for name in original:
+        case = f"{HARNESS}::{name}"
+        if name.split("[", 1)[0] in taking_aws:
+            expected.append({"kind": "prefix", "ts": _RECORDED_AT, "nodeid": case, "prefix": f"gkp{token}{next(seq):03d}-"})
+        expected += [_injected_phase_row(elapsed, case, phase, "passed") for phase in ("setup", "call", "teardown")]
+    # 补充用例在缺省的 moto 模式下都在 setup 阶段跳过；装置的会话级夹具在最后一条用例的收尾里结束、记下两行观察，这个模式下
+    # 装置不经适配层注册 revision，注册一行没有计数
+    for name in _SUPPLEMENTS:
+        case = f"{HARNESS}::{name}"
+        expected.append(_injected_phase_row(elapsed, case, "setup", "skipped",
+                                            skip_reason="Skipped: 仅 real 模式（或 moto + GKP_FORCE_REAL_PATHS=1）执行"))
+        if name == _SUPPLEMENTS[-1]:
+            expected += [{"kind": "register_response_registeredAt", "ts": _RECORDED_AT},
+                         {"kind": "describe_lineage_registeredAt", "ts": _RECORDED_AT, "with_registeredAt": 0,
+                          "without_registeredAt": 0, "without": []}]
+        expected.append(_injected_phase_row(elapsed, case, "teardown", "passed"))
+    expected.append({"kind": "session_finish", "ts": _RECORDED_AT, "exitstatus": 0, "problems": {}})
+    out = (_progress("." * len(original) + "s" * len(_SUPPLEMENTS)) + f"结果文件：{results}\n"
+           f"{len(original)} passed, {len(_SUPPLEMENTS)} skipped")
+    assert (typed(proc), rows) == (WorkerExit(0, matching_text(re.escape(out) + _SESSION_SECONDS), ""), expected)
 
 
 # 真实账户模式代码路径的代表：推送、清理、经 boto3 默认 session 自建句柄读写表的那条，加三条补充用例；`party` 选中
 # `_Party` 自身的自测（不用 aws 夹具）
 _FORCE_SUBSET = ("test_realaws or test_push_worker_happy_path or test_cleanup_deletes_after_quiet_period_when_unreferenced"
                  " or test_snapshot_sees_what_the_real_run_store_writes_until_the_run_finishes or party")
+# `party` 选中的原测试文件里 `_Party` 自身的四条自测，按原测试文件里的先后
+_PARTY_CASES = ("test_aborted_party_held_under_a_broad_except_issues_no_further_call_and_has_ended",
+                "test_hold_timeout_does_not_let_a_party_under_a_broad_except_go_on",
+                "test_party_still_running_when_aborted_exits_at_its_next_hold_even_after_release",
+                "test_parties_fails_the_test_when_a_party_is_still_alive_after_the_wait")
 
 
 @pytest.mark.timeout(300)
 def test_harness_real_account_code_paths_run_on_moto(tmp_path):
+    import re
+    import time
+
     from _exits import typed, worker_env
 
-    # 环境只继承 worker_env 的几项，宿主上改变 pytest 行为与输出的变量（PYTEST_ADDOPTS、PY_COLORS 一类）不进子会话。标准输出与结果
-    # 文件随选中的原用例而变，这里核其中的关系；退出码与标准错误整份比
+    # 环境只继承 worker_env 的几项，宿主上改变 pytest 行为与输出的变量（PYTEST_ADDOPTS、PY_COLORS 一类）不进子会话。用例固定不了、
+    # 按要素比的几处：结果文件里的时刻、各项耗时与会话末行的用时取真实的墙钟（各项耗时不超过用例量到的这次会话的墙钟），令牌由装置
+    # 随机生成，未选中的用例数随原测试文件增删用例而变，补充用例 a 的预期失败详情里带着装置的源码与对象地址（见下）
     results = tmp_path / "results.jsonl"
+    started = time.monotonic()
     proc = process_exit([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", HARNESS, "-k", _FORCE_SUBSET],
                         cwd=REPO, env=worker_env(GKP_RESULTS=str(results), GKP_REGION=REGION, GKP_FORCE_REAL_PATHS="1"),
                         timeout=240)
-    assert (proc.code, proc.err) == (0, ""), proc.out
-    rows = _rows(results)
-    outcomes = _outcomes(rows)
-    calls = {n: phases.get("call") for n, phases in outcomes.items()}
-    supplements = {n for n in calls if n.startswith(SUPPLEMENT_PREFIX)}
-    assert len(supplements) == 3, calls
-    # 补充用例 a 在 moto 上构造不出「索引仍在建立」，按设计以 xfail 结束；其余都通过
-    assert {n: o for n, o in calls.items() if o != "passed"} == {
-        "test_realaws_cleanup_skips_while_the_status_group_index_is_creating": "skipped"}, calls
-    assert not [r for r in rows if r["kind"] in ("teardown_failure", "residue", "lingering_party_threads")]
-    # 用 aws 夹具的用例各有一行 prefix 与一行 teardown；不用它的（`_Party` 自身的自测）一行都没有，也不建表、不适配
-    with_aws = {r["nodeid"] for r in rows if r["kind"] == "prefix"}
-    teardowns = [r for r in rows if r["kind"] == "teardown"]
-    assert sorted(r["nodeid"] for r in teardowns) == sorted(with_aws) and all(r["failures"] == 0 for r in teardowns)
-    without_aws = {n for n in calls if not any(nodeid.endswith("::" + n) for nodeid in with_aws)}
-    assert without_aws and all("party" in n for n in without_aws), without_aws
-    assert {r["nodeid"] for r in rows if r["kind"] in ("adaptation", "lazy_table_built")} <= with_aws
-    assert any(r["kind"] == "adaptation" and r["changes"] == ["executionRoleArn"] for r in rows)
-    assert any(r["kind"] == "lazy_table_built" and r["nodeid"].endswith("until_the_run_finishes") for r in rows)
-    # 最后一行整份比：记下的时刻取真实的墙钟，按要素比
-    assert typed(rows[-1]) == {"kind": "session_finish", "ts": _RECORDED_AT, "exitstatus": 0, "problems": {}}
+    elapsed = time.monotonic() - started
+    rows = _recorded_rows(results)
+    # 令牌由装置随机生成：取 harness 一行记下的那一个代入各处的前缀，它本身另按随机生成的写法核对。用到 aws 夹具的六条用例依次
+    # 换上第 1 到第 6 个前缀
+    token = _generated_token(rows)
+    push, cleanup, snapshot, index_creating, table_missing, observations = (f"gkp{token}{n:03d}-" for n in range(1, 7))
+    push_case, cleanup_case, snapshot_case = (
+        f"{HARNESS}::{name}" for name in ("test_push_worker_happy_path", "test_cleanup_deletes_after_quiet_period_when_unreferenced",
+                                          "test_snapshot_sees_what_the_real_run_store_writes_until_the_run_finishes"))
+    a_case, b_case, c_case = (f"{HARNESS}::{name}" for name in _SUPPLEMENTS)
+
+    def arn(prefix: str, engine: str, revision: int) -> str:
+        return f"arn:aws:ecs:{REGION}:123456789012:task-definition/{prefix}{engine}-worker:{revision}"
+
+    def built(case: str, prefix: str) -> dict:
+        """惰性建表真正建出这条用例的 runs 表时记下的一行：建表等了多久取真实的墙钟，按要素比。moto 上建表只用几毫秒，秒数按毫秒
+        写下时多半仍在会话墙钟的上界之内，这一项比不出单位写错。"""
+        return {"kind": "lazy_table_built", "ts": _RECORDED_AT, "nodeid": case, "table": f"{prefix}runs",
+                "seconds": _mirror_seconds(elapsed, 2)}
+
+    # 补充用例 a 在 moto 上构造不出「索引仍在建立」（索引一建即 ACTIVE）：观察作废，按设计以 xfail 结束。预期失败的详情是 pytest 的
+    # 回溯：开头是用例的 aws 参数（对象地址按要素比）、一个空行与装置里这条用例的第一个装饰器，逐字比；之后到失败点之前是这条用例的
+    # 源码，随装置的源码而变，每一行的内容都接受，但其中要有这条用例的定义行，不许有别的失败点（以 E 开头的行）与链接的异常；失败点
+    # 与其后的文件位置写全，只有行号按要素比
+    index = {"IndexStatus": "ACTIVE", "Backfilling": None, "ItemCount": None}
+    void = f"观察作废：pass 前后的索引状态不都是 CREATING（前 {index}，后 {index}）"
+    source_lines = r"(?:(?!E |During handling of the above exception|The above exception was the direct cause).*\n)*"
+    xfail_detail = matching_text(_injected_pattern(_INJECTED_AWS_ARG + "\n    @_REAL_ONLY\n") + source_lines
+                                 + re.escape(f"    def {_SUPPLEMENTS[0]}(aws):\n") + source_lines
+                                 + re.escape(f"E           _pytest.outcomes.XFailed: {void}\n\n{HARNESS}:") + r"\d+: XFailed")
+    # 补充用例 c 的几项观察：moto 上每一次写入之后立即读得到、删掉的立即读不到
+    seen_at_once = {"rows": [{"i": i, "immediate": True, "delay_s": 0.0} for i in range(40)], "immediate": 40,
+                    "summary": {"n": 40, "never": 0, "max_s": 0.0, "mean_s": 0.0}}
+    expected = [
+        {"kind": "session_start", "ts": _RECORDED_AT, "rootdir": str(REPO), "inifile": str(REPO / "pyproject.toml"),
+         "env": {"GKP_RESULTS": str(results), "GKP_REGION": REGION, "GKP_FORCE_REAL_PATHS": "1", "GKP_TOKEN": token}},
+        {"kind": "harness", "ts": _RECORDED_AT, "mode": "moto", "force_real_paths": True, "token": _RANDOM_TOKEN,
+         "region": REGION, "settle": 0.0, "adapt": True, "exec_role": "auto", "obs_n": 40,
+         "original_test_functions": _test_function_count((REPO / ORIGINAL).read_bytes().decode("utf-8")),
+         "original_loader": "AssertionRewritingHook", "original_file": str(REPO / ORIGINAL)},
+        # 用 aws 夹具的用例：一行 prefix，两个引擎的种子模板各补上执行角色的一行适配，收尾没有失败、各记一行 teardown
+        *_injected_seeded_rows(elapsed, push_case, push), _injected_phase_row(elapsed, push_case, "call", "passed"),
+        _injected_teardown_row(push_case, push, [f"{push}runs"]), _injected_phase_row(elapsed, push_case, "teardown", "passed"),
+        *_injected_seeded_rows(elapsed, cleanup_case, cleanup), built(cleanup_case, cleanup),
+        _injected_phase_row(elapsed, cleanup_case, "call", "passed"),
+        _case_teardown_row(cleanup_case, cleanup, table_built=[f"{cleanup}runs"]),
+        _injected_phase_row(elapsed, cleanup_case, "teardown", "passed"),
+        # 经 boto3 默认 session 自建句柄读写表的那条：惰性建表同样建出了表，自建句柄的写入计进 ddb_writes
+        *_injected_seeded_rows(elapsed, snapshot_case, snapshot), built(snapshot_case, snapshot),
+        _injected_phase_row(elapsed, snapshot_case, "call", "passed"),
+        {"kind": "teardown", "ts": _RECORDED_AT, "nodeid": snapshot_case, "prefix": snapshot, "failures": 0,
+         "table_built": [f"{snapshot}runs"], "table_create_unconfirmed": [], "pending_never_built": [], "ddb_writes": 6},
+        _injected_phase_row(elapsed, snapshot_case, "teardown", "passed"),
+        # 不用 aws 夹具的 `_Party` 自身的自测：没有 prefix、适配、建表与 teardown 一行
+        *(_injected_phase_row(elapsed, f"{HARNESS}::{name}", phase, "passed") for name in _PARTY_CASES
+          for phase in ("setup", "call", "teardown")),
+        *_injected_seeded_rows(elapsed, a_case, index_creating),
+        {"kind": "step", "ts": _RECORDED_AT, "nodeid": "a:index-creating", "step": "table without GSI ready, 300 STATE items written"},
+        {"kind": "index_creating_observation", "ts": _RECORDED_AT, "nodeid": "a:index-creating", "before": index, "after": index,
+         "valid": False, "candidate_active": False, "deregistered": [arn(index_creating, "novaact", 2)],
+         "output": f"清理：回收 1 个 revision（{index_creating}novaact-worker:2）", "deleted": [arn(index_creating, "novaact", 2)],
+         "kept": []},
+        {"kind": "index_became_active", "ts": _RECORDED_AT, "nodeid": "a:index-creating",
+         "seconds_after_update": _mirror_seconds(elapsed, 1),
+         "state": index},
+        {"kind": "index_active_pass", "ts": _RECORDED_AT, "nodeid": "a:index-creating", "reclaimed": True, "deleted": [], "kept": [],
+         "output": ""},
+        _injected_phase_row(elapsed, a_case, "call", "skipped", xfail_reason=void, xfail_detail=xfail_detail),
+        _case_teardown_row(a_case, index_creating, table_built=[f"{index_creating}runs"]),
+        _injected_phase_row(elapsed, a_case, "teardown", "passed"),
+        *_injected_seeded_rows(elapsed, b_case, table_missing),
+        {"kind": "table_missing_observation", "ts": _RECORDED_AT, "nodeid": "b:table-missing", "candidate_active": True,
+         "deregistered": [],
+         "output": (f"警告：读取运行记录表 {table_missing}runs 的状态失败（An error occurred (ResourceNotFoundException) when calling "
+                    f"the DescribeTable operation: Requested resource not found: Table: {table_missing}runs not found），无法确认"
+                    "哪些旧的 worker revision 仍在使用，这次没有回收旧的 revision；下次 push-worker 或 gherkai deploy 会再试。"),
+         "kept": [[arn(table_missing, "novaact", 2), "已退休，本次无法确认是否仍有未到终态的 run 引用"]]},
+        _injected_phase_row(elapsed, b_case, "call", "passed"),
+        _case_teardown_row(b_case, table_missing), _injected_phase_row(elapsed, b_case, "teardown", "passed"),
+        *_injected_seeded_rows(elapsed, c_case, observations),
+        {"kind": "obs_ssm_put_then_by_path", "ts": _RECORDED_AT, **seen_at_once},
+        {"kind": "obs_ecs_tag_then_describe_other_client", "ts": _RECORDED_AT, **seen_at_once},
+        {"kind": "obs_ecs_tag_untag_then_read", "ts": _RECORDED_AT,
+         "rows": [{"i": i, "absent_now_same": True, "absent_now_other": True, "absent_2s_same": True, "absent_2s_other": True}
+                  for i in range(40)],
+         "counts": {"absent_now_same": 40, "absent_now_other": 40, "absent_2s_same": 40, "absent_2s_other": 40}, "n": 40,
+         "final_after_10s": {"absent_same": True, "absent_other": True}},
+        {"kind": "obs_describe_registeredAt", "ts": _RECORDED_AT, "no_lineage_without_registeredAt": 2,
+         "lineage_without_registeredAt": 1,
+         "without": [arn(observations, "novaact", 1), arn(observations, "midscene", 1), arn(observations, "novaact", 2)],
+         "register_response_counts": {"without_registeredAt": 17}},
+        _injected_phase_row(elapsed, c_case, "call", "passed"),
+        _injected_teardown_row(c_case, observations, [f"{observations}runs"]),
+        # 装置的会话级夹具在最后一条用例的收尾里结束时记下的两行：moto 的注册应答都不带 registeredAt，带血缘的 revision 被 describe
+        # 时同样不带
+        {"kind": "register_response_registeredAt", "ts": _RECORDED_AT, "without_registeredAt": 17},
+        {"kind": "describe_lineage_registeredAt", "ts": _RECORDED_AT, "with_registeredAt": 0, "without_registeredAt": 5,
+         "without": [arn(prefix, "novaact", 2) for prefix in (push, cleanup, index_creating, table_missing, observations)]},
+        _injected_phase_row(elapsed, c_case, "teardown", "passed"),
+        {"kind": "session_finish", "ts": _RECORDED_AT, "exitstatus": 0, "problems": {}}]
+    out = (re.escape(_progress("." * (3 + len(_PARTY_CASES)) + "x..") + f"结果文件：{results}\n9 passed, ")
+           + r"[1-9]\d* deselected" + re.escape(", 1 xfailed") + _SESSION_SECONDS)
+    assert (typed(proc), rows) == (WorkerExit(0, matching_text(out), ""), expected)
 
 
 # ── 失败不被装置吞掉 ─────────────────────────────────────────────────────────────
@@ -394,7 +509,7 @@ def _injected_mirror(tmp_path, *, drop_role_in_copy: bool = False):
     对副本执行装置，仓库里的装置与测试文件都不改动；装置本身没有任何故障注入开关，
     注入只存在于这份临时副本里，对真实账户执行仓库里的装置时不可能被触发。副本外没有 pyproject.toml，命令行另给超时。
     `drop_role_in_copy` 另把被测代码的包复制进副本，变异它从模板复制 revision 的那一行（漏掉 executionRoleArn），
-    执行时经 PYTHONPATH 让副本里的包先于仓库里的包被导入（见 `_run_injected`）。"""
+    执行时经 PYTHONPATH 让副本里的包先于仓库里的包被导入（见 `_harness_exit_on_injected_mirror`）。"""
     root = tmp_path / "mirror"
     for rel in ("tools/workers_real_aws/harness.py", "tools/workers_real_aws/conftest.py", ORIGINAL,
                 "deploy_aws/tests/_deploy_exits.py", "cli/tests/_exits.py", "cli/tests/_test_environment.py"):
@@ -405,29 +520,11 @@ def _injected_mirror(tmp_path, *, drop_role_in_copy: bool = False):
     if drop_role_in_copy:
         shutil.copytree(REPO / PRODUCTION_PACKAGE, root / PRODUCTION_PACKAGE,
                         ignore=shutil.ignore_patterns("__pycache__"))
-        workers_py = root / PRODUCTION_PACKAGE / "workers.py"
-        source = workers_py.read_bytes().decode("utf-8")
+        source = (REPO / PRODUCTION_PACKAGE / "workers.py").read_bytes().decode("utf-8")
         assert source.count(_COPY_PAYLOAD) == 1, "被测代码复制模板的那一行变了，变异需要同步"
-        workers_py.write_text(source.replace(_COPY_PAYLOAD, _COPY_PAYLOAD_DROPPING_ROLE), encoding="utf-8")
+        (root / PRODUCTION_PACKAGE / "workers.py").write_text(source.replace(_COPY_PAYLOAD, _COPY_PAYLOAD_DROPPING_ROLE),
+                                                              encoding="utf-8")
     return root
-
-
-def _run_injected(tmp_path, select: str, *args: str, drop_role_in_copy: bool = False, **extra_env: str):
-    root = _injected_mirror(tmp_path, drop_role_in_copy=drop_role_in_copy)
-    results = tmp_path / "results.jsonl"
-    env = _env(GKP_RESULTS=str(results), GKP_REGION=REGION, GKP_FORCE_REAL_PATHS="1", **extra_env)
-    if drop_role_in_copy:
-        env["PYTHONPATH"] = os.pathsep.join(p for p in (str(root / "deploy_aws"), env.get("PYTHONPATH")) if p)
-    proc = _pytest(HARNESS, "--timeout=60", "-k", select, *args, cwd=root, timeout=120, env=env)
-    return proc, _rows(results), proc.stdout + proc.stderr
-
-
-def _summarize(tmp_path) -> list[str]:
-    """仓库里的 summarize.py 对 `_run_injected` 写出的结果文件的输出，按行。"""
-    proc = subprocess.run([sys.executable, str(REPO / SUMMARIZE), str(tmp_path / "results.jsonl")], cwd=REPO,
-                          capture_output=True, text=True, timeout=60)
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    return proc.stdout.splitlines()
 
 
 def _mirror_session(tmp_path, select: str) -> tuple[WorkerExit, str, float]:
@@ -717,19 +814,25 @@ def test_a_teardown_failure_ends_the_session_with_a_nonzero_code_although_the_ca
 # 整份结果文件；参与方线程残留与收尾被超时打断的四条另比 summarize.py 对这个结果文件的整份出口。子会话的环境只继承 `worker_env`
 # 的几项，宿主的 pytest 选项与着色设置不进入子会话的输出。除 --runxfail 那一条外令牌由用例给出，资源名前缀因此写得出字面量；
 # 回溯与调用栈里副本中各文件的行号、副本里测试文件顶层 test_ 函数的个数按副本里的源码拼出。用例固定不了的几处按要素比：装置记下的
-# 时刻与各阶段的耗时取真实的墙钟，pytest 报的未选中的用例数随原测试文件的用例与参数增减，回溯里对象的内存地址每次执行都不同。
+# 时刻与各阶段的耗时取真实的墙钟（耗时不超过用例量到的子会话的墙钟），pytest 报的未选中的用例数随原测试文件的用例与参数增减，回溯里
+# 对象的内存地址每次执行都不同。
 
-def _injected_session_exit(tmp_path, token: str | None, select: str, *args: str, **extra_env: str) -> WorkerExit:
-    """在 `_injected_mirror` 的副本上以真实账户模式的代码路径执行一次装置，取回这个 pytest 子会话的整份出口：令牌为 token（None 时
-    不给 GKP_TOKEN、由装置随机生成），-k 选 select，另加命令行参数 args 与环境变量 extra_env；结果文件写在 tmp_path 下的
-    results.jsonl。"""
+def _injected_session_exit(tmp_path, token: str | None, select: str, *args: str,
+                           **extra_env: str) -> tuple[WorkerExit, float]:
+    """在 `_injected_mirror` 的副本上以真实账户模式的代码路径执行一次装置，取回这个 pytest 子会话的整份出口与它用掉的墙钟秒数（结果
+    文件里记下的每一项耗时都不超过它）：令牌为 token（None 时不给 GKP_TOKEN、由装置随机生成），-k 选 select，另加命令行参数 args 与
+    环境变量 extra_env；结果文件写在 tmp_path 下的 results.jsonl。"""
+    import time
+
     from _exits import worker_env
 
     root = _injected_mirror(tmp_path)
     env = worker_env(GKP_RESULTS=str(tmp_path / "results.jsonl"), GKP_REGION=REGION, GKP_FORCE_REAL_PATHS="1", GKP_TOKEN=token,
                      **extra_env)
-    return process_exit([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", HARNESS, "--timeout=60", "-k", select,
-                         *args], cwd=root, env=env, timeout=120)
+    started = time.monotonic()
+    got = process_exit([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", HARNESS, "--timeout=60", "-k", select,
+                        *args], cwd=root, env=env, timeout=120)
+    return got, time.monotonic() - started
 
 
 def _line_number(text: str, anchor: str, line: str) -> int:
@@ -759,18 +862,24 @@ _INJECTED_TEXT_HOLES = {"⟨秒数⟩": r"\d+\.\d\d(?: \(\d+:\d\d:\d\d\))?", "�
                         "⟨建表秒数⟩": r"\d+\.\d"}
 
 
-def _injected_text(text: str, holes: dict[str, str] | None = None):
-    """期望的一段文字：`_INJECTED_TEXT_HOLES` 与 holes 里的记号处按各自的正则比，其余部分逐字相等（整串匹配）。"""
+def _injected_pattern(text: str, holes: dict[str, str] | None = None) -> str:
+    """期望的一段文字的正则：`_INJECTED_TEXT_HOLES` 与 holes 里的记号处是各自的正则，其余部分按字面。"""
     import re
 
     marks = {**_INJECTED_TEXT_HOLES, **(holes or {})}
     pieces = re.split("(" + "|".join(map(re.escape, marks)) + ")", text)
-    return matching_text("".join(marks[piece] if piece in marks else re.escape(piece) for piece in pieces))
+    return "".join(marks[piece] if piece in marks else re.escape(piece) for piece in pieces)
 
 
-# 装置记下的一个阶段的耗时（保留三位小数）与建表的秒数（保留两位小数）：真实的墙钟，按要素比
-_INJECTED_DURATION = matching("不小于 0、保留三位小数的秒数", lambda s: type(s) is float and s >= 0 and round(s, 3) == s)
-_INJECTED_BUILD_SECONDS = matching("不小于 0、保留两位小数的秒数", lambda s: type(s) is float and s >= 0 and round(s, 2) == s)
+def _injected_text(text: str, holes: dict[str, str] | None = None):
+    """期望的一段文字：`_INJECTED_TEXT_HOLES` 与 holes 里的记号处按各自的正则比，其余部分逐字相等（整串匹配）。"""
+    return matching_text(_injected_pattern(text, holes))
+
+
+def _recorded_rows(results: Path):
+    """装置写下的结果文件 results 的各行（`json_lines` 读出）。会话没有写下它时是空的、读它不抛出：用例随后比对会话的出口时失败，
+    失败信息里看得到会话的标准错误。"""
+    return json_lines(results.read_bytes().decode("utf-8") if results.exists() else "")
 
 
 def _generated_token(rows) -> str:
@@ -794,17 +903,18 @@ def _injected_session_head(tmp_path, token: str, *, generated: bool = False) -> 
              "original_loader": "AssertionRewritingHook", "original_file": str(root / ORIGINAL)}]
 
 
-def _injected_phase_row(nodeid: str, phase: str, outcome: str, **detail) -> dict:
-    """装置记下的一个阶段的结果：detail 是另带的几项（失败信息，或预期失败的原因与实际抛出的异常）。"""
+def _injected_phase_row(elapsed: float, nodeid: str, phase: str, outcome: str, **detail) -> dict:
+    """装置记下的一个阶段的结果：elapsed 是这次 pytest 子会话用掉的墙钟秒数，耗时一项取真实的墙钟、按 `_mirror_seconds` 比；detail
+    是另带的几项（失败信息、跳过的原因，或预期失败的原因与实际抛出的异常）。"""
     return {"kind": "test", "ts": _RECORDED_AT, "nodeid": nodeid, "phase": phase, "outcome": outcome,
-            "duration": _INJECTED_DURATION, **detail}
+            "duration": _mirror_seconds(elapsed, 3), **detail}
 
 
-def _injected_seeded_rows(nodeid: str, prefix: str) -> list[dict]:
-    """用 aws 夹具、在 call 阶段调用 seed_backend 的注入用例在 call 阶段的结果之前记下的四行：前缀、setup 通过，与两个引擎的种子模板
-    各补上执行角色的一行适配。"""
+def _injected_seeded_rows(elapsed: float, nodeid: str, prefix: str) -> list[dict]:
+    """用 aws 夹具、在 call 阶段调用 seed_backend 的用例在 call 阶段的结果之前记下的四行：前缀、setup 通过，与两个引擎的种子模板
+    各补上执行角色的一行适配。elapsed 同 `_injected_phase_row`。"""
     return [{"kind": "prefix", "ts": _RECORDED_AT, "nodeid": nodeid, "prefix": prefix},
-            _injected_phase_row(nodeid, "setup", "passed"),
+            _injected_phase_row(elapsed, nodeid, "setup", "passed"),
             *({"kind": "adaptation", "ts": _RECORDED_AT, "nodeid": nodeid, "family": f"{prefix}{engine}-worker",
                "arn": f"arn:aws:ecs:eu-west-1:123456789012:task-definition/{prefix}{engine}-worker:1",
                "changes": ["executionRoleArn"]} for engine in ("novaact", "midscene"))]
@@ -830,10 +940,10 @@ def _injected_summary_registered_at_lines(registered: int) -> str:
             "describe_lineage_registeredAt {'with_registeredAt': '0', 'without_registeredAt': '0', 'without': '[]'}\n")
 
 
-def _lingering_party_session(tmp_path, token: str, name: str, thread: str) -> tuple:
+def _lingering_party_session(tmp_path, elapsed: float, token: str, name: str, thread: str) -> tuple:
     """参与方线程 thread 在注入用例 name 结束之后仍存活时，(`_injected_session_exit` 的整份出口, 结果文件的各行, summarize.py 的整份
     出口) 的期望：这条用例照常通过；装置在清理之前查到残留并锁存，跳过对账户的清理（残留的线程仍可能写入），以退出码 2 终止会话，
-    -k 选中的后一条用例没有开始。"""
+    -k 选中的后一条用例没有开始。elapsed 是子会话用掉的墙钟秒数（见 `_injected_phase_row`）。"""
     nodeid, prefix, results = f"tools/workers_real_aws/harness.py::{name}", f"gkp{token}001-", tmp_path / "results.jsonl"
     out = (".\n"
            "======================= 装置记下的问题（与用例的通过与否无关，会话因此以非零退出码结束） =======================\n"
@@ -844,14 +954,14 @@ def _lingering_party_session(tmp_path, token: str, name: str, thread: str) -> tu
            "已终止执行、后续用例不再执行；该条用例对账户的清理已跳过、资源留在原处（残留的线程仍可能写入，清理与它竞争没有意义），"
            "moto 模式下不必清扫 !\n"
            "1 passed, ⟨未选中数⟩ deselected in ⟨秒数⟩s\n")
-    rows = [*_injected_session_head(tmp_path, token), *_injected_seeded_rows(nodeid, prefix),
-            _injected_phase_row(nodeid, "call", "passed"),
+    rows = [*_injected_session_head(tmp_path, token), *_injected_seeded_rows(elapsed, nodeid, prefix),
+            _injected_phase_row(elapsed, nodeid, "call", "passed"),
             {"kind": "lingering_party_threads", "ts": _RECORDED_AT, "nodeid": nodeid, "threads": [thread],
              "cleanup_skipped": True},
             {"kind": "teardown", "ts": _RECORDED_AT, "nodeid": nodeid, "prefix": prefix, "skipped": "lingering_party_threads",
              "failures": None, "table_built": [], "table_create_unconfirmed": [], "pending_never_built": [f"{prefix}runs"],
              "ddb_writes": 0},
-            _injected_phase_row(nodeid, "teardown", "passed"),
+            _injected_phase_row(elapsed, nodeid, "teardown", "passed"),
             *_injected_registered_at_rows(2),
             {"kind": "session_finish", "ts": _RECORDED_AT, "exitstatus": 2, "problems": {"参与方线程残留": 1}}]
     summary = ("{('setup', 'passed'): 1, ('call', 'passed'): 1, ('teardown', 'passed'): 1}\n"
@@ -871,9 +981,9 @@ def test_a_lingering_party_thread_stops_the_session_before_the_next_case(tmp_pat
     from _exits import typed
 
     results = tmp_path / "results.jsonl"
-    got = _injected_session_exit(tmp_path, "linger", "injected_lingering_party or injected_after_lingering")
-    assert (typed(got), json_lines(results.read_bytes().decode("utf-8")), typed(_summary_of(results))) == (
-        _lingering_party_session(tmp_path, "linger", "test_injected_lingering_party", "INJECTED-STUCK"))
+    got, elapsed = _injected_session_exit(tmp_path, "linger", "injected_lingering_party or injected_after_lingering")
+    assert (typed(got), _recorded_rows(results), typed(_summary_of(results))) == (
+        _lingering_party_session(tmp_path, elapsed, "linger", "test_injected_lingering_party", "INJECTED-STUCK"))
 
 
 @pytest.mark.timeout(180)
@@ -883,10 +993,11 @@ def test_a_party_that_would_resume_during_cleanup_is_caught_before_the_cleanup(t
     from _exits import typed
 
     marks, results = tmp_path / "marks.txt", tmp_path / "results.jsonl"
-    got = _injected_session_exit(tmp_path, "resume", "injected_party_resumes_during_cleanup or injected_after_resuming",
-                                 INJECTED_MARKS=str(marks))
-    assert (typed(got), json_lines(results.read_bytes().decode("utf-8")), typed(_summary_of(results)), marks.exists()) == (
-        *_lingering_party_session(tmp_path, "resume", "test_injected_party_resumes_during_cleanup", "INJECTED-LATE-WRITER"),
+    got, elapsed = _injected_session_exit(tmp_path, "resume",
+                                          "injected_party_resumes_during_cleanup or injected_after_resuming",
+                                          INJECTED_MARKS=str(marks))
+    assert (typed(got), _recorded_rows(results), typed(_summary_of(results)), marks.exists()) == (
+        *_lingering_party_session(tmp_path, elapsed, "resume", "test_injected_party_resumes_during_cleanup", "INJECTED-LATE-WRITER"),
         False)
 
 
@@ -897,7 +1008,7 @@ def test_a_teardown_interrupted_by_a_signal_timeout_is_recorded_as_a_problem(tmp
     from _exits import typed
 
     results = tmp_path / "results.jsonl"
-    got = _injected_session_exit(tmp_path, "s1gnal", "injected_teardown_interrupted")
+    got, elapsed = _injected_session_exit(tmp_path, "s1gnal", "injected_teardown_interrupted")
     nodeid = "tools/workers_real_aws/harness.py::test_injected_teardown_interrupted"
     line = _injected_line("def test_injected_teardown_interrupted(aws):", "time.sleep(30)")
     longrepr = ("_ = {'TableName': 'gkps1gnal001-runs'}\n"
@@ -920,14 +1031,14 @@ def test_a_teardown_interrupted_by_a_signal_timeout_is_recorded_as_a_problem(tmp
            "=========================== short test summary info ============================\n"
            f"ERROR {nodeid}\n"
            "1 passed, ⟨未选中数⟩ deselected, 1 error, 1 装置问题 in ⟨秒数⟩s\n")
-    rows = [*_injected_session_head(tmp_path, "s1gnal"), *_injected_seeded_rows(nodeid, "gkps1gnal001-"),
+    rows = [*_injected_session_head(tmp_path, "s1gnal"), *_injected_seeded_rows(elapsed, nodeid, "gkps1gnal001-"),
             {"kind": "lazy_table_built", "ts": _RECORDED_AT, "nodeid": nodeid, "table": "gkps1gnal001-runs",
-             "seconds": _INJECTED_BUILD_SECONDS},
-            _injected_phase_row(nodeid, "call", "passed"),
+             "seconds": _mirror_seconds(elapsed, 2)},
+            _injected_phase_row(elapsed, nodeid, "call", "passed"),
             {"kind": "teardown_interrupted", "ts": _RECORDED_AT, "nodeid": nodeid, "prefix": "gkps1gnal001-",
              "step": "ddb gkps1gnal001-runs", "error": "Timeout (>3.0s) from pytest-timeout."},
             *_injected_registered_at_rows(2),
-            _injected_phase_row(nodeid, "teardown", "failed", longrepr=_injected_text(longrepr)),
+            _injected_phase_row(elapsed, nodeid, "teardown", "failed", longrepr=_injected_text(longrepr)),
             {"kind": "session_finish", "ts": _RECORDED_AT, "exitstatus": 1, "problems": {"清理被中断": 1}}]
     summary = ("{('setup', 'passed'): 1, ('call', 'passed'): 1, ('teardown', 'failed'): 1}\n"
                "需要处理：清理被中断 1 条\n"
@@ -947,7 +1058,7 @@ def test_a_teardown_interrupted_by_a_signal_timeout_is_recorded_as_a_problem(tmp
                "adaptations {('executionRoleArn',): 2}\n"
                "tables built 1 seconds (⟨建表秒数⟩, ⟨建表秒数⟩)\n"
                "teardowns 0 with failures 0 skipped 0\n")
-    assert (typed(got), json_lines(results.read_bytes().decode("utf-8")), typed(_summary_of(results))) == (
+    assert (typed(got), _recorded_rows(results), typed(_summary_of(results))) == (
         WorkerExit(1, _injected_text(out), ""), rows, WorkerExit(0, _injected_text(summary), ""))
 
 
@@ -960,7 +1071,7 @@ def test_a_teardown_cut_short_by_a_thread_timeout_is_flagged_by_summarize(tmp_pa
     from _exits import typed
 
     results, mirror = tmp_path / "results.jsonl", tmp_path / "mirror"
-    got = _injected_session_exit(tmp_path, "killed", "injected_teardown_killed")
+    got, elapsed = _injected_session_exit(tmp_path, "killed", "injected_teardown_killed")
     nodeid = "tools/workers_real_aws/harness.py::test_injected_teardown_killed"
     # 终止进程之前，pytest-timeout 把各线程的调用栈写到标准输出。副本之外的各帧是本机解释器、pytest 与 pluggy 的，路径与行号随安装与
     # 版本而变，线程号每次不同，用例固定不了，按要素比；副本里的各帧逐字比：装置收尾删 runs 表的那几步（函数名与源码行，行号按副本里
@@ -990,10 +1101,10 @@ def test_a_teardown_cut_short_by_a_thread_timeout_is_flagged_by_summarize(tmp_pa
            + banner)
     stack = {"⟨线程⟩": r"~+ Stack of MainThread \(\d+\) ~+",
              "⟨副本之外的各帧⟩": rf'(?:  File "(?!{re.escape(str(mirror))}/)[^\n]+", line \d+, in [^\n]+\n(?:    [^\n]+\n)?)*'}
-    rows = [*_injected_session_head(tmp_path, "killed"), *_injected_seeded_rows(nodeid, "gkpkilled001-"),
+    rows = [*_injected_session_head(tmp_path, "killed"), *_injected_seeded_rows(elapsed, nodeid, "gkpkilled001-"),
             {"kind": "lazy_table_built", "ts": _RECORDED_AT, "nodeid": nodeid, "table": "gkpkilled001-runs",
-             "seconds": _INJECTED_BUILD_SECONDS},
-            _injected_phase_row(nodeid, "call", "passed")]
+             "seconds": _mirror_seconds(elapsed, 2)},
+            _injected_phase_row(elapsed, nodeid, "call", "passed")]
     summary = ("{('setup', 'passed'): 1, ('call', 'passed'): 1}\n"
                "需要处理：收尾没有完成 1 条、会话没有正常结束 1 次\n"
                "  收尾没有完成 test_injected_teardown_killed {'prefix': 'gkpkilled001-'}\n"
@@ -1004,21 +1115,11 @@ def test_a_teardown_cut_short_by_a_thread_timeout_is_flagged_by_summarize(tmp_pa
                + "adaptations {('executionRoleArn',): 2}\n"
                "tables built 1 seconds (⟨建表秒数⟩, ⟨建表秒数⟩)\n"
                "teardowns 0 with failures 0 skipped 0\n")
-    assert (typed(got), json_lines(results.read_bytes().decode("utf-8")), typed(_summary_of(results))) == (
+    assert (typed(got), _recorded_rows(results), typed(_summary_of(results))) == (
         WorkerExit(1, _injected_text(out, stack), ""), rows, WorkerExit(0, _injected_text(summary), ""))
 
 
 _EXPECTED_FAILURE_CASES = "test_repush_retires_the_replaced_revision_and_prints_digest_change or injected_same_error"
-
-
-def _phases_by_case(rows: list[dict]) -> dict[str, dict[str, tuple[str, bool]]]:
-    phases: dict[str, dict[str, tuple[str, bool]]] = {}
-    for r in rows:
-        if r["kind"] == "test":
-            name = r["nodeid"].split("::", 1)[1]
-            case = name.rsplit("[", 1)[1].rstrip("]") if "[" in name else name
-            phases.setdefault(case, {})[r["phase"]] = (r["outcome"], bool(r.get("xfail_reason")))
-    return phases
 
 
 # 注入的同名用例 test_repush_retires_the_replaced_revision_and_prints_digest_change 的节点名；注入用例抛出时 pytest 的失败信息里列出的
@@ -1073,7 +1174,7 @@ def test_only_a_putimage_invalid_parameter_error_in_the_call_phase_is_an_expecte
     from _exits import typed
 
     results = tmp_path / "results.jsonl"
-    got = _injected_session_exit(tmp_path, "xfail", _EXPECTED_FAILURE_CASES)
+    got, elapsed = _injected_session_exit(tmp_path, "xfail", _EXPECTED_FAILURE_CASES)
     raise_in_stage = 'raise _injected_client_error("PutImage", "InvalidParameterException")'
     in_setup_line = _injected_line("def _injected_stage(request):", raise_in_stage)
     in_teardown_line = _injected_line('if request.param == "teardown":', raise_in_stage)
@@ -1159,8 +1260,8 @@ def test_only_a_putimage_invalid_parameter_error_in_the_call_phase_is_an_expecte
 
     def seeded(seq: int, nodeid: str, outcome: str, **detail) -> list[dict]:   # call 阶段的结果之外，各阶段与收尾都照常
         prefix = f"gkpxfail{seq:03d}-"
-        return [*_injected_seeded_rows(nodeid, prefix), _injected_phase_row(nodeid, "call", outcome, **detail),
-                _injected_teardown_row(nodeid, prefix, [f"{prefix}runs"]), _injected_phase_row(nodeid, "teardown", "passed")]
+        return [*_injected_seeded_rows(elapsed, nodeid, prefix), _injected_phase_row(elapsed, nodeid, "call", outcome, **detail),
+                _injected_teardown_row(nodeid, prefix, [f"{prefix}runs"]), _injected_phase_row(elapsed, nodeid, "teardown", "passed")]
 
     in_setup, in_teardown = f"{_REPUSH_CASE}[in-setup]", f"{_REPUSH_CASE}[in-teardown]"
     rows = [*_injected_session_head(tmp_path, "xfail"),
@@ -1171,22 +1272,22 @@ def test_only_a_putimage_invalid_parameter_error_in_the_call_phase_is_an_expecte
             *seeded(2, f"{_REPUSH_CASE}[other-operation]", "failed", longrepr=_injected_text(failure["other-operation"])),
             *seeded(3, f"{_REPUSH_CASE}[other-code]", "failed", longrepr=_injected_text(failure["other-code"])),
             {"kind": "prefix", "ts": _RECORDED_AT, "nodeid": in_setup, "prefix": "gkpxfail004-"},
-            _injected_phase_row(in_setup, "setup", "failed", longrepr=_injected_text(failure["in-setup"])),
+            _injected_phase_row(elapsed, in_setup, "setup", "failed", longrepr=_injected_text(failure["in-setup"])),
             _injected_teardown_row(in_setup, "gkpxfail004-", []),
-            _injected_phase_row(in_setup, "teardown", "passed"),
-            *_injected_seeded_rows(in_teardown, "gkpxfail005-"),
-            _injected_phase_row(in_teardown, "call", "passed"),
+            _injected_phase_row(elapsed, in_setup, "teardown", "passed"),
+            *_injected_seeded_rows(elapsed, in_teardown, "gkpxfail005-"),
+            _injected_phase_row(elapsed, in_teardown, "call", "passed"),
             _injected_teardown_row(in_teardown, "gkpxfail005-", ["gkpxfail005-runs"]),
-            _injected_phase_row(in_teardown, "teardown", "failed", longrepr=_injected_text(failure["in-teardown"])),
+            _injected_phase_row(elapsed, in_teardown, "teardown", "failed", longrepr=_injected_text(failure["in-teardown"])),
             *seeded(6, f"{_REPUSH_CASE}[same-text]", "failed", longrepr=_injected_text(failure["same-text"])),
             *seeded(7, f"{_REPUSH_CASE}[as-cause]", "failed", longrepr=_injected_text(failure["as-cause"])),
-            *_injected_seeded_rows(another, "gkpxfail008-"),
-            _injected_phase_row(another, "call", "failed", longrepr=_injected_text(failure["another-case"])),
+            *_injected_seeded_rows(elapsed, another, "gkpxfail008-"),
+            _injected_phase_row(elapsed, another, "call", "failed", longrepr=_injected_text(failure["another-case"])),
             _injected_teardown_row(another, "gkpxfail008-", ["gkpxfail008-runs"]),
             *_injected_registered_at_rows(14),
-            _injected_phase_row(another, "teardown", "passed"),
+            _injected_phase_row(elapsed, another, "teardown", "passed"),
             {"kind": "session_finish", "ts": _RECORDED_AT, "exitstatus": 1, "problems": {}}]
-    assert (typed(got), json_lines(results.read_bytes().decode("utf-8"))) == (WorkerExit(1, _injected_text(out), ""), rows)
+    assert (typed(got), _recorded_rows(results)) == (WorkerExit(1, _injected_text(out), ""), rows)
 
 
 @pytest.mark.timeout(180)
@@ -1197,9 +1298,9 @@ def test_runxfail_reports_the_expected_failure_as_a_failure(tmp_path):
     results = tmp_path / "results.jsonl"
     # 照使用者的缺省用法不给令牌：装置随机生成令牌的那条路径由这一条守。令牌固定不了，按要素比：harness 一行里的令牌按生成的形态比，
     # session_start 记下的环境与各处的资源名前缀都由这个令牌拼出（各处须是同一个令牌）
-    got = _injected_session_exit(tmp_path, None,
-                                 "test_repush_retires_the_replaced_revision_and_prints_digest_change and matching", "--runxfail")
-    recorded = json_lines(results.read_bytes().decode("utf-8"))
+    got, elapsed = _injected_session_exit(
+        tmp_path, None, "test_repush_retires_the_replaced_revision_and_prints_digest_change and matching", "--runxfail")
+    recorded = _recorded_rows(results)
     token = _generated_token(recorded)
     prefix = f"gkp{token}001-"
     nodeid = f"{_REPUSH_CASE}[matching]"
@@ -1213,11 +1314,11 @@ def test_runxfail_reports_the_expected_failure_as_a_failure(tmp_path):
            "=========================== short test summary info ============================\n"
            f"FAILED {nodeid}\n"
            "1 failed, ⟨未选中数⟩ deselected in ⟨秒数⟩s\n")
-    rows = [*_injected_session_head(tmp_path, token, generated=True), *_injected_seeded_rows(nodeid, prefix),
-            _injected_phase_row(nodeid, "call", "failed", longrepr=_injected_text(failure)),
+    rows = [*_injected_session_head(tmp_path, token, generated=True), *_injected_seeded_rows(elapsed, nodeid, prefix),
+            _injected_phase_row(elapsed, nodeid, "call", "failed", longrepr=_injected_text(failure)),
             _injected_teardown_row(nodeid, prefix, [f"{prefix}runs"]),
             *_injected_registered_at_rows(2),
-            _injected_phase_row(nodeid, "teardown", "passed"),
+            _injected_phase_row(elapsed, nodeid, "teardown", "passed"),
             {"kind": "session_finish", "ts": _RECORDED_AT, "exitstatus": 1, "problems": {}}]
     assert (typed(got), recorded) == (WorkerExit(1, _injected_text(out), ""), rows)
 
@@ -1295,7 +1396,7 @@ def _injected_adaptation_rows(nodeid: str, prefix: str) -> list[dict]:
 
 def _case_teardown_row(nodeid: str, prefix: str, *, failures: int = 0, table_built=(), table_create_unconfirmed=(),
                            pending_never_built=()) -> dict:
-    """装置收尾完成时记下的 teardown 一行：这几条用例都不经惰性建表写表。"""
+    """装置收尾完成时记下的 teardown 一行，用于收尾之前装置没有记到写表请求的用例（ddb_writes 为 0）。"""
     return {"kind": "teardown", "ts": _RECORDED_AT, "nodeid": nodeid, "prefix": prefix, "failures": failures,
             "table_built": list(table_built), "table_create_unconfirmed": list(table_create_unconfirmed),
             "pending_never_built": list(pending_never_built), "ddb_writes": 0}
@@ -1317,20 +1418,24 @@ def test_a_production_copy_that_drops_the_template_role_fails_instead_of_being_r
 
     got, seconds = _harness_exit_on_injected_mirror(tmp_path, "test_push_worker_happy_path", drop_role_in_copy=True)
     results = tmp_path / "results.jsonl"
-    rows = json_lines(results.read_bytes().decode("utf-8"))
-    # 令牌是装置随机生成的：取出来代入其余各处的期望，取出的那一处在期望里按形态比
-    token = rows.value[0]["env"]["GKP_TOKEN"]
+    rows = _recorded_rows(results)
+    # 令牌是装置随机生成的：取出来代入其余各处的期望，取出的那一处在期望里按形态比（没有结果文件时为空串，会话的出口先比、先失败）
+    token = rows.value[0]["env"]["GKP_TOKEN"] if rows.value else ""
     prefix, case = f"gkp{token}001-", f"{HARNESS}::test_push_worker_happy_path"
     novaact = f"arn:aws:ecs:eu-west-1:123456789012:task-definition/{prefix}novaact-worker"
     role = "arn:aws:iam::123456789012:role/gkp-moto-exec"
     refused = ("被测代码从种子模板复制 revision 的请求没有原样带着模板的字段（装置只适配种子模板、不替复制请求补字段）："
                f"{prefix}novaact-worker {{'executionRoleArn': {{'template': '{role}', 'request': None}}}}")
-    # 两个失败阶段的失败信息是 pytest 的回溯。失败点之前的几行带着原测试文件与装置的源码、局部变量的值（含对象地址），不由用例的输入
-    # 决定，每一行的内容都接受，但其中不许有别的失败点（以 E 开头的行）与链接的异常；失败点与其后的文件位置写全，只有行号按要素比
-    # （随那两个文件改动而变）。call 阶段的失败点是原测试文件核对请求序列时，第 7 个请求（从种子模板复制 revision 的那一次注册）与
-    # 期望不同，请求的参数里带着原测试文件的种子模板，按要素比；teardown 阶段的失败点是装置拒绝漏带字段的复制请求
+    # 两个失败阶段的失败信息是 pytest 的回溯。开头是出错的那一帧的参数（对象地址按要素比）、一个空行与那个函数的定义，逐字比：call
+    # 阶段是原测试文件里的用例，teardown 阶段是装置的 aws 夹具。其后到失败点之前带着原测试文件与装置的源码、局部变量的值（含对象地址），
+    # 不由用例的输入决定，每一行的内容都接受，但其中不许有别的失败点（以 E 开头的行）与链接的异常；失败点与其后的文件位置写全，只有
+    # 行号按要素比（随那两个文件改动而变）。call 阶段的失败点是原测试文件核对请求序列时，第 7 个请求（从种子模板复制 revision 的那一次
+    # 注册）与期望不同，请求的参数里带着原测试文件的种子模板，按要素比；teardown 阶段的失败点是装置拒绝漏带字段的复制请求
     source_lines = r"(?:(?!E |During handling of the above exception|The above exception was the direct cause).*\n)*"
-    call_failure = (source_lines
+    monkeypatch_arg = "monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at ⟨地址⟩>\n"
+    call_failure = (_injected_pattern(_INJECTED_AWS_ARG + monkeypatch_arg + "\n"
+                                      "    def test_push_worker_happy_path(aws, monkeypatch):\n")
+                    + source_lines
                     + re.escape("E       AssertionError: assert [AwsRequest(s...TAGS']}), ...] == [AwsRequest(s...TAGS']}), ...]\n"
                                 "E         \n"
                                 "E         At index 6 diff: AwsRequest(service='ecs', operation='RegisterTaskDefinition', params={")
@@ -1340,23 +1445,12 @@ def test_a_production_copy_that_drops_the_template_role_fails_instead_of_being_r
                                 "\n"
                                 "deploy_aws/tests/test_workers.py:")
                     + r"\d+: AssertionError")
-    teardown_failure = (source_lines + r"E +AssertionError: " + re.escape(refused + "\n\ntools/workers_real_aws/harness.py:")
+    teardown_failure = (_injected_pattern("request = <SubRequest 'aws' for <Function test_push_worker_happy_path>>\n"
+                                          + monkeypatch_arg + "\n"
+                                          "    @pytest.fixture\n"
+                                          "    def aws(request, monkeypatch):\n")
+                        + source_lines + r"E +AssertionError: " + re.escape(refused + "\n\ntools/workers_real_aws/harness.py:")
                         + r"\d+: AssertionError")
-    # 适配只出现在种子模板上（两个引擎各一个），复制请求没有被适配；漏带角色的复制请求复制的正是其中的模板
-    assert rows == _injected_head_rows(tmp_path, token, token_given=False) + [
-        {"kind": "prefix", "ts": _RECORDED_AT, "nodeid": case, "prefix": prefix},
-        _case_phase_row(case, "setup", seconds),
-        *_injected_adaptation_rows(case, prefix),
-        {"kind": "copy_request_mismatch", "ts": _RECORDED_AT, "nodeid": case, "family": f"{prefix}novaact-worker",
-         "template": f"{novaact}:1", "fields": {"executionRoleArn": {"template": role, "request": None}}},
-        _case_phase_row(case, "call", seconds, "failed", longrepr=matching_text(call_failure)),
-        _case_teardown_row(case, prefix, pending_never_built=[f"{prefix}runs"]),
-        {"kind": "register_response_registeredAt", "ts": _RECORDED_AT, "without_registeredAt": 3},
-        {"kind": "describe_lineage_registeredAt", "ts": _RECORDED_AT, "with_registeredAt": 0, "without_registeredAt": 1,
-         "without": [f"{novaact}:2"]},
-        _case_phase_row(case, "teardown", seconds, "failed", longrepr=matching_text(teardown_failure)),
-        {"kind": "session_finish", "ts": _RECORDED_AT, "exitstatus": 1, "problems": {"复制请求与模板不符": 1}},
-    ]
     problem = (f'复制请求与模板不符 {case}：{{"family": "{prefix}novaact-worker", "template": "{novaact}:1", '
                f'"fields": {{"executionRoleArn": {{"template": "{role}", "request": null}}}}}}\n')
     # 简短摘要里每条失败之后的说明截到 80 列
@@ -1377,6 +1471,21 @@ def test_a_production_copy_that_drops_the_template_role_fails_instead_of_being_r
                     f"ERROR {case} - Assert...\n"
                     "1 failed, ")
         + r"\d+ deselected" + re.escape(", 1 error, 1 装置问题") + _SESSION_SECONDS), "")
+    # 适配只出现在种子模板上（两个引擎各一个），复制请求没有被适配；漏带角色的复制请求复制的正是其中的模板
+    assert rows == _injected_head_rows(tmp_path, token, token_given=False) + [
+        {"kind": "prefix", "ts": _RECORDED_AT, "nodeid": case, "prefix": prefix},
+        _case_phase_row(case, "setup", seconds),
+        *_injected_adaptation_rows(case, prefix),
+        {"kind": "copy_request_mismatch", "ts": _RECORDED_AT, "nodeid": case, "family": f"{prefix}novaact-worker",
+         "template": f"{novaact}:1", "fields": {"executionRoleArn": {"template": role, "request": None}}},
+        _case_phase_row(case, "call", seconds, "failed", longrepr=matching_text(call_failure)),
+        _case_teardown_row(case, prefix, pending_never_built=[f"{prefix}runs"]),
+        {"kind": "register_response_registeredAt", "ts": _RECORDED_AT, "without_registeredAt": 3},
+        {"kind": "describe_lineage_registeredAt", "ts": _RECORDED_AT, "with_registeredAt": 0, "without_registeredAt": 1,
+         "without": [f"{novaact}:2"]},
+        _case_phase_row(case, "teardown", seconds, "failed", longrepr=matching_text(teardown_failure)),
+        {"kind": "session_finish", "ts": _RECORDED_AT, "exitstatus": 1, "problems": {"复制请求与模板不符": 1}},
+    ]
 
     def listed(longrepr: str) -> str:
         """summarize.py 列出一段失败信息的样子：只列末尾 12 行、每行缩进四格，更早的行只注明略去了几行。"""
@@ -1414,7 +1523,7 @@ def test_residue_with_only_a_repository_or_only_inactive_revisions_is_found(tmp_
     token = "injx"
     got, seconds = _harness_exit_on_injected_mirror(tmp_path, "test_injected_residue", GKP_TOKEN=token)
     results = tmp_path / "results.jsonl"
-    rows = json_lines(results.read_bytes().decode("utf-8"))
+    rows = _recorded_rows(results)
     repo, inactive = f"{HARNESS}::test_injected_residue[repo]", f"{HARNESS}::test_injected_residue[inactive]"
     no_revisions = {"novaact": [], "midscene": []}
     inactive_arn = "arn:aws:ecs:eu-west-1:123456789012:task-definition/gkpinjx002-novaact-worker:1"
@@ -1428,16 +1537,6 @@ def test_residue_with_only_a_repository_or_only_inactive_revisions_is_found(tmp_
                 _case_phase_row(case, "call", seconds),
                 _case_teardown_row(case, prefix, pending_never_built=[f"{prefix}runs"])]
 
-    assert rows == _injected_head_rows(tmp_path, token, token_given=True) + [
-        *found(repo, "gkpinjx001-", inactive_revisions=no_revisions, repos=["gkpinjx001-novaact-worker"]),
-        _case_phase_row(repo, "teardown", seconds),
-        *found(inactive, "gkpinjx002-", inactive_revisions={"novaact": [inactive_arn], "midscene": []}, repos=[]),
-        {"kind": "register_response_registeredAt", "ts": _RECORDED_AT, "without_registeredAt": 4},
-        {"kind": "describe_lineage_registeredAt", "ts": _RECORDED_AT, "with_registeredAt": 0, "without_registeredAt": 0,
-         "without": []},
-        _case_phase_row(inactive, "teardown", seconds),
-        {"kind": "session_finish", "ts": _RECORDED_AT, "exitstatus": 1, "problems": {"同前缀残留": 2}},
-    ]
     # 残留是装置问题：用例都通过，会话的退出码仍为 1
     assert typed(got) == WorkerExit(1, matching_text(
         re.escape("..".ljust(73) + "[100%]\n"
@@ -1453,6 +1552,16 @@ def test_residue_with_only_a_repository_or_only_inactive_revisions_is_found(tmp_
                   + _MOTO_PROBLEMS_NOTE + f"结果文件：{results}\n"
                   "2 passed, ")
         + r"\d+ deselected" + re.escape(", 2 装置问题") + _SESSION_SECONDS), "")
+    assert rows == _injected_head_rows(tmp_path, token, token_given=True) + [
+        *found(repo, "gkpinjx001-", inactive_revisions=no_revisions, repos=["gkpinjx001-novaact-worker"]),
+        _case_phase_row(repo, "teardown", seconds),
+        *found(inactive, "gkpinjx002-", inactive_revisions={"novaact": [inactive_arn], "midscene": []}, repos=[]),
+        {"kind": "register_response_registeredAt", "ts": _RECORDED_AT, "without_registeredAt": 4},
+        {"kind": "describe_lineage_registeredAt", "ts": _RECORDED_AT, "with_registeredAt": 0, "without_registeredAt": 0,
+         "without": []},
+        _case_phase_row(inactive, "teardown", seconds),
+        {"kind": "session_finish", "ts": _RECORDED_AT, "exitstatus": 1, "problems": {"同前缀残留": 2}},
+    ]
     assert _summary_of(results) == WorkerExit(0, (
         "{('setup', 'passed'): 2, ('call', 'passed'): 2, ('teardown', 'passed'): 2}\n"
         "需要处理：同前缀残留 2 条\n"
@@ -1485,10 +1594,12 @@ def test_a_table_whose_create_response_was_lost_is_still_deleted_by_the_teardown
     got, seconds = _harness_exit_on_injected_mirror(tmp_path, f"test_injected_create_table_response_lost and {path}",
                                                     INJECTED_MARKS=str(marks))
     results = tmp_path / "results.jsonl"
-    rows = json_lines(results.read_bytes().decode("utf-8"))
-    # 令牌是装置随机生成的：取出来代入其余各处的期望，取出的那一处在期望里按形态比
-    token = rows.value[0]["env"]["GKP_TOKEN"]
+    rows = _recorded_rows(results)
+    # 令牌是装置随机生成的：取出来代入其余各处的期望，取出的那一处在期望里按形态比（没有结果文件时为空串，会话的出口先比、先失败）
+    token = rows.value[0]["env"]["GKP_TOKEN"] if rows.value else ""
     prefix, case = f"gkp{token}001-", f"{HARNESS}::test_injected_create_table_response_lost[{path}]"
+    assert typed(got) == WorkerExit(0, matching_text(
+        re.escape(".".ljust(73) + "[100%]\n" f"结果文件：{results}\n" "1 passed, ") + r"\d+ deselected" + _SESSION_SECONDS), "")
     assert rows == _injected_head_rows(tmp_path, token, token_given=False) + [
         {"kind": "prefix", "ts": _RECORDED_AT, "nodeid": case, "prefix": prefix},
         _case_phase_row(case, "setup", seconds),
@@ -1501,8 +1612,6 @@ def test_a_table_whose_create_response_was_lost_is_still_deleted_by_the_teardown
         _case_phase_row(case, "teardown", seconds),
         {"kind": "session_finish", "ts": _RECORDED_AT, "exitstatus": 0, "problems": {}},
     ]
-    assert typed(got) == WorkerExit(0, matching_text(
-        re.escape(".".ljust(73) + "[100%]\n" f"结果文件：{results}\n" "1 passed, ") + r"\d+ deselected" + _SESSION_SECONDS), "")
     assert json_doc(marks.read_bytes().decode("utf-8"), end="") == [], "收尾之后表仍在"
     assert _summary_of(results) == WorkerExit(0, (
         "{('setup', 'passed'): 1, ('call', 'passed'): 1, ('teardown', 'passed'): 1}\n"
@@ -1527,11 +1636,19 @@ def test_the_teardown_leaves_a_table_outside_the_prefix_alone_and_reports_it(tmp
     got, seconds = _harness_exit_on_injected_mirror(tmp_path, "test_injected_table_outside_the_prefix",
                                                     INJECTED_MARKS=str(marks))
     results = tmp_path / "results.jsonl"
-    rows = json_lines(results.read_bytes().decode("utf-8"))
-    # 令牌是装置随机生成的：取出来代入其余各处的期望，取出的那一处在期望里按形态比
-    token = rows.value[0]["env"]["GKP_TOKEN"]
+    rows = _recorded_rows(results)
+    # 令牌是装置随机生成的：取出来代入其余各处的期望，取出的那一处在期望里按形态比（没有结果文件时为空串，会话的出口先比、先失败）
+    token = rows.value[0]["env"]["GKP_TOKEN"] if rows.value else ""
     prefix, case = f"gkp{token}001-", f"{HARNESS}::test_injected_table_outside_the_prefix"
     refused = "表名不以本用例的前缀开头，收尾没有删除它"
+    assert typed(got) == WorkerExit(1, matching_text(
+        re.escape(".".ljust(73) + "[100%]\n"
+                  + _PROBLEMS_SECTION
+                  + f'收尾失败 {case}：{{"prefix": "{prefix}", "step": "ddb gkpforeign-table", "target": "gkpforeign-table", '
+                  f'"error": "{refused}"}}\n'
+                  + _MOTO_PROBLEMS_NOTE + f"结果文件：{results}\n"
+                  "1 passed, ")
+        + r"\d+ deselected" + re.escape(", 1 装置问题") + _SESSION_SECONDS), "")
     assert rows == _injected_head_rows(tmp_path, token, token_given=False) + [
         {"kind": "prefix", "ts": _RECORDED_AT, "nodeid": case, "prefix": prefix},
         _case_phase_row(case, "setup", seconds),
@@ -1546,14 +1663,6 @@ def test_the_teardown_leaves_a_table_outside_the_prefix_alone_and_reports_it(tmp
         _case_phase_row(case, "teardown", seconds),
         {"kind": "session_finish", "ts": _RECORDED_AT, "exitstatus": 1, "problems": {"收尾失败": 1}},
     ]
-    assert typed(got) == WorkerExit(1, matching_text(
-        re.escape(".".ljust(73) + "[100%]\n"
-                  + _PROBLEMS_SECTION
-                  + f'收尾失败 {case}：{{"prefix": "{prefix}", "step": "ddb gkpforeign-table", "target": "gkpforeign-table", '
-                  f'"error": "{refused}"}}\n'
-                  + _MOTO_PROBLEMS_NOTE + f"结果文件：{results}\n"
-                  "1 passed, ")
-        + r"\d+ deselected" + re.escape(", 1 装置问题") + _SESSION_SECONDS), "")
     assert json_doc(marks.read_bytes().decode("utf-8"), end="") == ["gkpforeign-table"], "收尾不应删前缀之外的表"
     # summarize.py 读的是上面整份核对过的结果文件：建表耗时一项是它读到的那一次建表的耗时，按一位小数取整之后的最小值与最大值
     built = round(rows.value[4]["seconds"], 1)

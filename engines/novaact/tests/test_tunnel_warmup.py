@@ -20,7 +20,7 @@ from gherkai_worker_novaact.lib.event_sink import EventSink
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cli" / "tests"))
 from _exits import (Exit, Raised, WorkerExit, json_lines, main_exit, novaact_worker_exit, outcome, process_exit,  # noqa: E402
-                    typed, worker_env)
+                    raised_exit, typed, worker_env)
 from test_session_events import _stop_signal  # noqa: E402
 
 FIXTURE = Path(__file__).resolve().parents[2] / "fixtures" / "tunnel-warmup.json"
@@ -796,9 +796,9 @@ def test_agentcore_release_failure_after_stopped_warmup_exits_1_with_both_layers
     assert trace.count(("nova_exit",)) == 1 and trace.count(("session_stop",)) == 1  # 两层都走到释放
 
 
-def test_base_exception_from_the_inner_release_still_releases_the_agentcore_session(driven, monkeypatch, capsys):
+def test_base_exception_from_the_inner_release_still_releases_the_agentcore_session(driven, monkeypatch):
     """NovaAct 的 __exit__ 抛 KeyboardInterrupt：异常照常传播（不记为释放失败），但外层 AgentCore 会话仍被释放；Workflow 收到这个异常。
-    scope_done 之前中断，没有判定事件。入口抛出 KeyboardInterrupt 时共用入口让用例失败，这一条直接调用 main()、两条流从 capsys 读。"""
+    scope_done 之前中断，没有判定事件。比的是从入口照常传出的 KeyboardInterrupt，与它传出之前两条流上写出的全文。"""
     trace, box = driven
 
     class _InterruptingNovaAct(_FakeNovaAct):
@@ -807,12 +807,9 @@ def test_base_exception_from_the_inner_release_still_releases_the_agentcore_sess
             raise KeyboardInterrupt()
 
     monkeypatch.setattr(rs, "NovaAct", lambda **k: _InterruptingNovaAct(box["page"], trace, **k))
-    monkeypatch.setattr(rs.sys, "stdin", _stdin(_JOB))
-    with pytest.raises(KeyboardInterrupt):
-        rs.main()
-    cap = capsys.readouterr()
-    assert (json_lines(cap.out), cap.err, trace) == (
-        [_OPENED, _STARTED, _CLOSED], _SESSION_LOGS,
+    got = raised_exit(rs.main, [], stdin=_job_line(_JOB), interrupt=True)
+    assert (got.value, json_lines(got.out), got.err, trace) == (
+        Raised(KeyboardInterrupt, ""), [_OPENED, _STARTED, _CLOSED], _SESSION_LOGS,
         _in_workflow([_start(1), ("emit", "session_opened"), ("nova_init",), ("emit", "scope_started"), ("nova_exit",),
                       ("session_stop",), ("emit", "session_closed")],
                      raised=KeyboardInterrupt))
@@ -955,18 +952,17 @@ def test_session_summary_is_located_by_the_nova_act_session_id(driven, monkeypat
         _SESSION_LOGS, _NORMAL_TRACE)
 
 
-# 下面几条用例的入口抛出异常：共用入口这时不返回出口，把至此写出的两条流写回测试进程，用例从 capsys 读（见 _exits.py 的模块头）。
+# 下面几条用例的入口抛出异常：比冒出的异常，与它冒出之前两条流上写出的全文。
 # 它们都在 Start 之后、进 NovaAct 之前抛出，Workflow 之内的调用是 Start、发 session_opened、Stop、发 session_closed
 _START_THEN_RELEASE_TRACE = [_start(1), ("emit", "session_opened"), ("session_stop",), ("emit", "session_closed")]
 
 
-def test_failure_right_after_start_still_stops_the_session(driven, monkeypatch, capsys):
+def test_failure_right_after_start_still_stops_the_session(driven, monkeypatch):
     """Start 成功之后、NovaAct 之前的任何一步抛出（这里让取 CDP 连接头抛一个非网络错）：会话仍被 Stop 一次，异常照常按建连域处理。"""
     trace, box = driven
     box["ws_headers_excs"] = [RuntimeError("headers failed")]
-    got = outcome(_main)
-    cap = capsys.readouterr()
-    assert (got, json_lines(cap.out), cap.err, trace) == (
+    got = raised_exit(rs.main, [], stdin=_job_line(_JOB))
+    assert (got.value, json_lines(got.out), got.err, trace) == (
         Raised(RuntimeError, "headers failed"), [_OPENED, _CLOSED], _SESSION_STARTED_LOG,
         _in_workflow(_START_THEN_RELEASE_TRACE, raised=RuntimeError))
 
@@ -1002,7 +998,7 @@ def _traceback_entries(error: BaseException) -> list:
     return entries
 
 
-def test_workflow_guard_passes_the_real_exception_to_the_sdk(driven, monkeypatch, capsys):
+def test_workflow_guard_passes_the_real_exception_to_the_sdk(driven, monkeypatch):
     """Workflow 的 __exit__ 照常收到真实异常信息（SDK 的 Workflow 据 exc_type 标记运行结局）：守住外壳只兜异常、不吞 exc_info。"""
     trace, box = driven
     seen = {}
@@ -1015,16 +1011,16 @@ def test_workflow_guard_passes_the_real_exception_to_the_sdk(driven, monkeypatch
     box["workflow"] = _Recording(trace)
     monkeypatch.setattr(rs, "_is_transient_network", lambda e, connecting=False: False)
     monkeypatch.setattr(rs, "NovaAct", lambda **k: (_ for _ in ()).throw(RuntimeError("boom")))
-    got = outcome(_main)
-    cap = capsys.readouterr()
+    got = raised_exit(rs.main, [], stdin=_job_line(_JOB))
     # SDK 收到的异常类型与异常对象就是 main() 抛出的那一个；回溯是那个异常最终回溯上的一段（从 with 所在的那一帧起，到抛出点为止）
     exc_type, exc, tb = seen["exc_info"]
-    assert (got, json_lines(cap.out), cap.err, trace, (exc_type, exc), [t for t in _traceback_entries(got.error) if t is tb]) == (
+    raised = got.value.error
+    assert (got.value, json_lines(got.out), got.err, trace, (exc_type, exc), [t for t in _traceback_entries(raised) if t is tb]) == (
         Raised(RuntimeError, "boom"), [_OPENED, _CLOSED], _SESSION_STARTED_LOG,
-        _in_workflow(_START_THEN_RELEASE_TRACE, raised=RuntimeError), (RuntimeError, got.error), [tb])
+        _in_workflow(_START_THEN_RELEASE_TRACE, raised=RuntimeError), (RuntimeError, raised), [tb])
 
 
-def test_log_failure_right_after_start_still_stops_the_session(driven, monkeypatch, capsys):
+def test_log_failure_right_after_start_still_stops_the_session(driven, monkeypatch):
     """Start 成功后写「session started」那一行日志就抛（stderr 管道已关）：会话仍被 Stop 一次——这一行曾在释放保护区之外。
     那一行没有写出，标准错误是空的。"""
     trace, box = driven
@@ -1037,7 +1033,6 @@ def test_log_failure_right_after_start_still_stops_the_session(driven, monkeypat
 
     monkeypatch.setattr(rs, "log", flaky_log)
     monkeypatch.setattr(rs, "_is_transient_network", lambda e, connecting=False: False)
-    got = outcome(_main)
-    cap = capsys.readouterr()
-    assert (got, json_lines(cap.out), cap.err, trace) == (
+    got = raised_exit(rs.main, [], stdin=_job_line(_JOB))
+    assert (got.value, json_lines(got.out), got.err, trace) == (
         Raised(BrokenPipeError, "stderr closed"), [_OPENED, _CLOSED], "", _in_workflow(_START_THEN_RELEASE_TRACE, raised=BrokenPipeError))

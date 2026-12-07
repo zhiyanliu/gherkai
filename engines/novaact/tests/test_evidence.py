@@ -19,8 +19,8 @@ from gherkai_worker_novaact import evidence as ev
 from gherkai_worker_novaact import run_scope as rs
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cli" / "tests"))
-from _exits import (CallExit, Dir, Exit, File, Raised, call_exit, json_doc, json_lines, main_exit, matching, outcome,  # noqa: E402
-                    tree, typed)
+from _exits import (CallExit, Dir, Exit, File, Raised, call_exit, json_doc, json_lines, main_exit, matching,  # noqa: E402
+                    raised_exit, tree, typed)
 from test_session_events import _stop_signal  # noqa: E402
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -1078,20 +1078,20 @@ def test_network_exhausted_path_drains(main_fakes):
         [("session_start", {"name": name}) for name in names] + [("drain", 6.0)])
 
 
-def test_exception_path_drains_and_still_raises(main_fakes, capsys):
+def test_exception_path_drains_and_still_raises(main_fakes):
     """异常退出路径（第三条）：会话已起后才抛异常 → 先释放会话（两个 __exit__）、再排空一次，异常仍原样冒泡。
 
     异常从入口冒出，真实进程里由解释器写回溯、以 1 退出；执行入口不仿真这一段，所以这里比冒出的异常，与它冒出之前两条流上写出的
-    全文（执行入口把它们写回测试进程的两条流，由 capsys 读回）。"""
+    全文。"""
     trace: list = []
     main_fakes.setattr(rs, "_uploader_singleton", _RecUploader(trace))
     main_fakes.setattr(rs, "_is_transient_network", lambda e, connecting=False: False)
     main_fakes.setattr(rs, "NovaAct", lambda **k: _FakeNovaAct(trace=trace))
     main_fakes.setattr(rs, "EventSink", type("E", (), {"from_env": staticmethod(lambda *, log: _RaisingSink(RuntimeError("会话炸了")))}))
     _install_browser_client(main_fakes, trace)
-    got = outcome(_main)
-    assert typed((got, trace, tuple(capsys.readouterr()))) == (
-        Raised(RuntimeError, "会话炸了"), [_SESSION_START, ("nova_exit",), ("session_stop",), ("drain", 6.0)], ("", _SESSION_STDERR))
+    got = raised_exit(rs.main, [], stdin=json.dumps(_MAIN_JOB).encode("utf-8") + b"\n")
+    assert typed((got, trace)) == (
+        CallExit(Raised(RuntimeError, "会话炸了"), "", _SESSION_STDERR), [_SESSION_START, ("nova_exit",), ("session_stop",), ("drain", 6.0)])
 
 
 def test_error_text_redacts_before_truncation():

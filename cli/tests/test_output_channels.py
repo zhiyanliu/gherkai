@@ -5,8 +5,8 @@
 导入时取走的那个流、不经辅助换上的流，有的绕过后台进程线程替身按线程分流的那一层（直接写描述符），警告由测试框架收走，这些用例都取
 不到或取错，使用者在终端上却看得到。所以写的一方守这张名单。
 
-扫描面：命令行工具、core、runtime、部署 provider（含它的 Lambda）入库的 `.py`。按语法树查名单之外的写法，命中即失败，说明点名文件、行
-与写法：
+扫描面：命令行工具、core、runtime、部署 provider（含它的 Lambda）下 git 列出的 `.py`（已跟踪的与未被忽略的新文件；不在 git 工作区
+里时取文件系统里的全部 `.py`）。按语法树查名单之外的写法，命中即失败，说明点名文件、行与写法：
 
 - 警告：引用 `warnings.warn` 与 `warnings.warn_explicit`（调用它、赋给别的名字、当参数交出都算；含 `from warnings import …` 与模块的
   别名）；
@@ -41,10 +41,10 @@
 from __future__ import annotations
 
 import ast
-import subprocess
 from pathlib import Path
 
 import pytest
+from _case_forms import CaseFormsError, git_listed
 
 REPO = Path(__file__).resolve().parents[2]
 ROOTS = ("cli/gherkai_cli", "core/gherkai_core", "runtime/gherkai_runtime", "deploy_aws/gherkai_deploy_aws")
@@ -238,14 +238,12 @@ def violations(source: str, path: str, allowed: dict[tuple[str, str], str] = _DE
 
 
 def _production_files() -> list[str]:
-    """扫描面上入库的 `.py`（仓库相对路径），按 git 清单取；拿不到 git 时改为遍历文件系统。"""
+    """扫描面上的 `.py`（仓库相对路径），排好序：git 列出的（已跟踪的与未被忽略的新文件）；不在 git 工作区里、或 git 启动不了、执行
+    失败时，取这几个目录下文件系统里的全部 `.py`（不带 .git 的仓库副本里照样能扫）。"""
     try:
-        out = subprocess.run(["git", "-C", str(REPO), "ls-files", "-z", "--", *(f"{root}/*.py" for root in ROOTS)],
-                             capture_output=True, check=True, stdin=subprocess.DEVNULL)
-        files = [f for f in out.stdout.decode("utf-8").split("\0") if f]
-    except (OSError, subprocess.CalledProcessError):
-        files = [str(p.relative_to(REPO)) for root in ROOTS for p in (REPO / root).rglob("*.py")]
-    return sorted(f for f in files if (REPO / f).is_file())
+        return [f for f in git_listed(ROOTS) if f.endswith(".py")]
+    except CaseFormsError:
+        return sorted(p.relative_to(REPO).as_posix() for root in ROOTS for p in (REPO / root).rglob("*.py") if p.is_file())
 
 
 def test_production_code_writes_to_the_terminal_only_in_the_listed_ways():

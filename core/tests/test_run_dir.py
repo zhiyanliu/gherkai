@@ -38,8 +38,8 @@ from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Statu
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import (Dir, File, Raised, WorkerExit, json_doc, matching, matching_text, outcome, process_exit, tree,  # noqa: E402
-                    typed)
+from _exits import (KEEP_OPEN, Dir, File, Raised, WorkerExit, json_doc, json_lines, matching, matching_text, outcome,  # noqa: E402
+                    process_exit, running_process, tree, typed, wait_for_path)
 
 # conftest 的自动替身在用例开始时才换上，导入时取到的是真实的取法
 _REAL_FILESYSTEM_TYPE = run_dir.filesystem_type
@@ -827,25 +827,26 @@ time.sleep(120)
 """
 
 
-def _start_creator(tmp_path: Path, mode: str) -> tuple[subprocess.Popen, dict]:
+@contextlib.contextmanager
+def _creator(tmp_path: Path, mode: str):
+    """起建 run 的真实子进程（`_CREATOR`），等它就绪：交回句柄与它写进就绪文件的消息。块结束之前用例让它结束、以 `wait` 取出口。"""
     ready = tmp_path / "ready.json"
     args = {"root": str(tmp_path / "runs"), "ready": str(ready), "mode": mode, "log": str(tmp_path / "advancer.log")}
-    proc = subprocess.Popen([sys.executable, "-I", "-c", _CREATOR, json.dumps(args)],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    with running_process([sys.executable, "-I", "-c", _CREATOR, json.dumps(args)]) as proc:
+        wait_for_path(ready, timeout=_TIMEOUT_S)
+        yield proc, json_doc(ready.read_bytes().decode("utf-8"), end="").value
+
+
+def _until_ended(proc) -> None:
+    """等 proc 的直接子进程结束（不等两条流关闭：它的后代进程可能还持有它们）。"""
     deadline = time.monotonic() + _TIMEOUT_S
-    while not ready.exists():
-        if proc.poll() is not None:
-            raise AssertionError(proc.stderr.read())
-        assert time.monotonic() < deadline, "建 run 的子进程没有在时限内就绪"
+    while proc.running:
+        assert time.monotonic() < deadline, "子进程没有在时限内结束"
         time.sleep(0.01)
-    return proc, json_doc(ready.read_bytes().decode("utf-8"), end="").value
 
 
-def _stop(proc: subprocess.Popen) -> None:
-    if proc.poll() is None:
-        proc.kill()
-    proc.wait(timeout=_TIMEOUT_S)
-    proc.stderr.close()
+# 建 run 的子进程被 SIGKILL 结束时的整份出口：它不往两条流写字
+_KILLED_CREATOR = WorkerExit(code=-signal.SIGKILL, out="", err="")
 
 
 def _acquired_within(path: Path, seconds: float) -> bool:
@@ -860,53 +861,50 @@ def _acquired_within(path: Path, seconds: float) -> bool:
 
 @pytest.mark.real_filesystem
 def test_the_creating_process_holds_the_lock_while_paused_and_releases_it_when_killed(tmp_path):
-    proc, _ = _start_creator(tmp_path, "hold")
     run = tmp_path / "runs" / "r"
-    try:
+    with _creator(tmp_path, "hold") as (proc, _):
         assert os.listdir(tmp_path / "runs") == ["r"]
         assert _try(run) is LockState.HELD
         os.kill(proc.pid, signal.SIGSTOP)
         _, status = os.waitpid(proc.pid, os.WUNTRACED)
         assert os.WIFSTOPPED(status)
         assert _try(run) is LockState.HELD
-        os.kill(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=_TIMEOUT_S)
+        proc.send(signal.SIGKILL)
+        got = proc.wait()
         assert _acquired_within(run, 2.0)
-    finally:
-        _stop(proc)
+    assert got == _KILLED_CREATOR
 
 
 @pytest.mark.real_filesystem
 def test_a_child_started_the_default_way_does_not_keep_the_lock(tmp_path):
     """建 run 之后以缺省方式起的孙进程还活着时杀掉建 run 的进程：锁随即可拿，孙进程不延长持有。"""
-    proc, msg = _start_creator(tmp_path, "grandchild")
-    grandchild = msg["grandchild"]
     run = tmp_path / "runs" / "r"
-    try:
-        assert _try(run) is LockState.HELD
-        os.kill(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=_TIMEOUT_S)
-        os.kill(grandchild, 0)  # 孙进程还在
-        assert _acquired_within(run, 2.0)
-        os.kill(grandchild, 0)
-    finally:
-        _stop(proc)
+    with _creator(tmp_path, "grandchild") as (proc, msg):
+        grandchild = msg["grandchild"]
         try:
-            os.kill(grandchild, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+            assert _try(run) is LockState.HELD
+            proc.send(signal.SIGKILL)
+            _until_ended(proc)
+            os.kill(grandchild, 0)  # 孙进程还在
+            assert _acquired_within(run, 2.0)
+            os.kill(grandchild, 0)
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(grandchild, signal.SIGKILL)  # 孙进程继承了两条输出流，它结束之后两条流才关闭
+        got = proc.wait()
+    assert got == _KILLED_CREATOR
 
 
 @pytest.mark.real_filesystem
 def test_the_lock_survives_redirecting_the_standard_streams_when_it_was_opened_on_a_low_number(tmp_path):
     """标准输入已关闭、暂存目录打开在 0 号上：持有者收到的号不小于 3，之后把日志接到 0、1、2 号上，另一个进程取锁仍得到「已被持有」。"""
-    proc, msg = _start_creator(tmp_path, "low-fd")
-    try:
+    with _creator(tmp_path, "low-fd") as (proc, msg):
         assert _try(tmp_path / "runs" / "r") is LockState.HELD
         # 号由子进程里解释器已经打开的描述符决定，用例固定不了：只核恰有一个、不小于 3
         assert typed(msg) == {"held": [matching("不小于 3 的描述符号", lambda fd: type(fd) is int and fd >= 3)]}
-    finally:
-        _stop(proc)
+        proc.send(signal.SIGKILL)
+        got = proc.wait()
+    assert got == _KILLED_CREATOR
 
 
 # ============================================================================
@@ -1142,23 +1140,21 @@ def _real_probe(path: Path, state: LockState) -> run_dir.RunDirProbe:
 @pytest.mark.real_filesystem
 def test_probe_sees_the_creating_process_hold_the_lock_until_it_is_killed(tmp_path):
     """建 run 的进程活着、被暂停时，试拿都得到「已被持有」；被 SIGKILL 之后拿得到。对这次打开做的边界检查用宿主真实的类型。"""
-    proc, _ = _start_creator(tmp_path, "hold")
     run = tmp_path / "runs" / "r"
-    try:
+    with _creator(tmp_path, "hold") as (proc, _):
         assert typed(_probe(run)) == _real_probe(run, LockState.HELD)
         os.kill(proc.pid, signal.SIGSTOP)
         _, status = os.waitpid(proc.pid, os.WUNTRACED)
         assert os.WIFSTOPPED(status)
         assert typed(_probe(run)) == _real_probe(run, LockState.HELD)
-        os.kill(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=_TIMEOUT_S)
+        proc.send(signal.SIGKILL)
+        got = proc.wait()
         deadline = time.monotonic() + 2.0
         while (probe := _probe(run)).lock.state is LockState.HELD:
             assert time.monotonic() < deadline, "建 run 的进程被杀之后两秒内仍拿不到锁"
             time.sleep(0.01)
         assert typed(probe) == _real_probe(run, LockState.ACQUIRED)
-    finally:
-        _stop(proc)
+    assert got == _KILLED_CREATOR
 
 
 @pytest.mark.real_filesystem
@@ -1508,53 +1504,35 @@ wait_for_go()
 """
 
 
-class _StagedCreator:
-    """建 run 的真实子进程（`_STAGED_CREATOR`）：next() 取它的下一行消息，go() 放行，finish() 让建成之后的它退出。"""
+@contextlib.contextmanager
+def _staged_creator(tmp_path: Path, stops: list[str]):
+    """起建 run 的真实子进程（`_STAGED_CREATOR`）：块里经句柄等它的下一行消息（`_stopped_at`、`wait_line`）、写一行放行，块结束之前
+    用例让它结束、以 `wait` 取出口。"""
+    args = {"root": str(tmp_path / "runs"), "stops": stops}
+    with running_process([sys.executable, "-I", "-c", _STAGED_CREATOR, json.dumps(args)], stdin=KEEP_OPEN) as proc:
+        yield proc
 
-    def __init__(self, tmp_path: Path, stops: list[str]) -> None:
-        import queue
-        import threading
 
-        args = {"root": str(tmp_path / "runs"), "stops": stops}
-        self.proc = subprocess.Popen([sys.executable, "-I", "-c", _STAGED_CREATOR, json.dumps(args)],
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        self._lines: queue.Queue = queue.Queue()
-        self._empty = queue.Empty
-        threading.Thread(target=self._pump, daemon=True).start()
+# 建 run 的一方取的暂存目录名：16 位十六进制是随机取的，用例固定不了
+_STAGING_NAME_PATTERN = re.escape(".gherkai-creating-") + "[0-9a-f]{16}"
 
-    def _pump(self) -> None:
-        for line in self.proc.stdout:
-            self._lines.put(json.loads(line))
-        self._lines.put(None)
 
-    def next(self) -> dict:
-        try:
-            msg = self._lines.get(timeout=_TIMEOUT_S)
-        except self._empty:
-            raise AssertionError("建 run 的子进程没有在时限内给出下一步") from None
-        if msg is None:
-            self.proc.wait(timeout=_TIMEOUT_S)
-            raise AssertionError(f"建 run 的子进程提前退出：{self.proc.stderr.read()}")
-        return msg
+def _stopped_at(creator, phase: str) -> str:
+    """等创建者报告停在 phase，交回它第一个暂存目录的名字。"""
+    line = creator.wait_line("stdout")
+    assert json_doc(line) == {"stop": phase, "name": matching_text(_STAGING_NAME_PATTERN)}
+    return json_doc(line).value["name"]
 
-    def go(self) -> None:
-        self.proc.stdin.write("go\n")
-        self.proc.stdin.flush()
 
-    def finish(self) -> None:
-        """让建成 run 之后等着的子进程退出，等它结束（锁随之放开）。"""
-        self.go()
-        assert self.proc.wait(timeout=_TIMEOUT_S) == 0, self.proc.stderr.read()
+def _another_staging_name(first: str):
+    """期望：换名之后的暂存目录名，与 first 不同。"""
+    return matching(f"不是 {first} 的暂存目录名",
+                    lambda name: type(name) is str and re.fullmatch(_STAGING_NAME_PATTERN, name) is not None and name != first)
 
-    def close(self) -> None:
-        if self.proc.poll() is None:
-            self.proc.kill()
-        self.proc.wait(timeout=_TIMEOUT_S)
-        for stream in (self.proc.stdin, self.proc.stderr):
-            try:
-                stream.close()
-            except OSError:
-                pass
+
+def _built_at_the_first_try(first: str) -> list:
+    """期望：创建者在第一个暂存目录里建成 run 时报告的各步。"""
+    return [["mkdir", first], ["open", "ok"], ["flock", "ok"], ["hold"]]
 
 
 def _built_run(root: Path) -> None:
@@ -1566,38 +1544,38 @@ def _built_run(root: Path) -> None:
 def test_a_sweep_between_the_creators_mkdir_and_open_makes_the_creator_retry_under_a_new_name(tmp_path):
     """清理方在创建者建出暂存目录之后、打开之前删去它：清理方 removed；创建者打开得到「不存在」，换名，第二个名字建成 run。"""
     root = tmp_path / "runs"
-    creator = _StagedCreator(tmp_path, ["after-mkdir"])
-    try:
-        first = creator.next()["name"]
+    with _staged_creator(tmp_path, ["after-mkdir"]) as creator:
+        first = _stopped_at(creator, "after-mkdir")
         assert run_dir.sweep_staging_dir(root, first, dry_run=False) == run_dir.StagingSweep(
             name=first, outcome=run_dir.StagingOutcome.REMOVED, skip=None, boundary=None, error=None)
-        creator.go()
-        steps = creator.next()["done"]
-        second = steps[2][1]
-        assert steps == [["mkdir", first], ["open", "ENOENT"], ["mkdir", second], ["open", "ok"], ["flock", "ok"], ["hold"]]
-        assert second != first
+        creator.write("go\n")
+        creator.wait_line("stdout")  # 建成之后报告做过的各步
         _built_run(root)
         assert _try(root / "r") is LockState.HELD
-    finally:
-        creator.close()
+        creator.write("go\n")
+        got = creator.wait()
+    assert (got.code, json_lines(got.out), got.err) == (0, [
+        {"stop": "after-mkdir", "name": first},
+        {"done": [["mkdir", first], ["open", "ENOENT"], ["mkdir", _another_staging_name(first)], ["open", "ok"], ["flock", "ok"],
+                  ["hold"]]}], "")
 
 
 @pytest.mark.real_filesystem
 def test_a_sweep_between_the_creators_open_and_lock_makes_the_creator_retry_under_a_new_name(tmp_path):
     """清理方在创建者打开之后、取锁之前拿到锁、删去、放开：创建者取锁成功而名字已不指向它打开的目录，换名建成。"""
     root = tmp_path / "runs"
-    creator = _StagedCreator(tmp_path, ["after-open"])
-    try:
-        first = creator.next()["name"]
+    with _staged_creator(tmp_path, ["after-open"]) as creator:
+        first = _stopped_at(creator, "after-open")
         assert run_dir.sweep_staging_dir(root, first, dry_run=False) == _removed(first)
-        creator.go()
-        steps = creator.next()["done"]
-        second = steps[3][1]
-        assert steps == [["mkdir", first], ["open", "ok"], ["flock", "ok"],
-                         ["mkdir", second], ["open", "ok"], ["flock", "ok"], ["hold"]]
+        creator.write("go\n")
+        creator.wait_line("stdout")  # 建成之后报告做过的各步
         _built_run(root)
-    finally:
-        creator.close()
+        creator.write("go\n")
+        got = creator.wait()
+    assert (got.code, json_lines(got.out), got.err) == (0, [
+        {"stop": "after-open", "name": first},
+        {"done": [["mkdir", first], ["open", "ok"], ["flock", "ok"],
+                  ["mkdir", _another_staging_name(first)], ["open", "ok"], ["flock", "ok"], ["hold"]]}], "")
 
 
 @pytest.mark.real_filesystem
@@ -1606,9 +1584,8 @@ def test_a_creator_that_meets_the_sweepers_lock_gets_held_and_retries_under_a_ne
     """清理方持着锁时创建者取锁：创建者得到「已被持有」，换名建成 run。真删的清理方随后删去被丢下的空目录；只看不删的放开之后留下
     那个空的暂存目录，下一次真删时删去。清理方在核对名字（`same_dir` 里的 fstat）那一刻停住、放行创建者，等它建成再继续。"""
     root = tmp_path / "runs"
-    creator = _StagedCreator(tmp_path, ["after-open"])
-    try:
-        first = creator.next()["name"]
+    with _staged_creator(tmp_path, ["after-open"]) as creator:
+        first = _stopped_at(creator, "after-open")
         real_fstat = os.fstat
         seen: list = []
 
@@ -1616,17 +1593,14 @@ def test_a_creator_that_meets_the_sweepers_lock_gets_held_and_retries_under_a_ne
             if not seen:
                 assert _try(root / first) is LockState.HELD  # 清理方此刻持锁
                 seen.append(fd)
-                creator.go()
-                seen.append(creator.next()["done"])
+                creator.write("go\n")
+                creator.wait_line("stdout")  # 创建者建成之后报告做过的各步
             return real_fstat(fd)
 
         monkeypatch.setattr(os, "fstat", fstat)
         swept = run_dir.sweep_staging_dir(root, first, dry_run=dry_run)
         monkeypatch.setattr(os, "fstat", real_fstat)
-        steps = seen[1]
-        second = steps[3][1]
-        assert steps == [["mkdir", first], ["open", "ok"], ["flock", "held"],
-                         ["mkdir", second], ["open", "ok"], ["flock", "ok"], ["hold"]]
+        assert len(seen) == 1  # 清理方确实在核对名字的那一刻放行了创建者
         if dry_run:
             assert swept == run_dir.StagingSweep(name=first, outcome=run_dir.StagingOutcome.WOULD_REMOVE, skip=None, boundary=None,
                                                  error=None)
@@ -1638,26 +1612,31 @@ def test_a_creator_that_meets_the_sweepers_lock_gets_held_and_retries_under_a_ne
                                                  error=None)
         _built_run(root)
         assert _try(root / "r") is LockState.HELD
-    finally:
-        creator.close()
+        creator.write("go\n")
+        got = creator.wait()
+    assert (got.code, json_lines(got.out), got.err) == (0, [
+        {"stop": "after-open", "name": first},
+        {"done": [["mkdir", first], ["open", "ok"], ["flock", "held"],
+                  ["mkdir", _another_staging_name(first)], ["open", "ok"], ["flock", "ok"], ["hold"]]}], "")
 
 
 @pytest.mark.real_filesystem
 def test_a_staging_directory_whose_creator_is_writing_is_skipped_as_held(tmp_path):
     """创建者写完两个文件、改名之前：清理方得到「已被持有」，什么都不删；创建者随后照常改名建成。"""
     root = tmp_path / "runs"
-    creator = _StagedCreator(tmp_path, ["before-rename"])
-    try:
-        first = creator.next()["name"]
+    with _staged_creator(tmp_path, ["before-rename"]) as creator:
+        first = _stopped_at(creator, "before-rename")
         before = tree(root)
         assert run_dir.sweep_staging_dir(root, first, dry_run=False) == run_dir.StagingSweep(
             name=first, outcome=run_dir.StagingOutcome.SKIPPED, skip=run_dir.StagingSkip.HELD, boundary=None, error=None)
         assert tree(root) == before
-        creator.go()
-        assert creator.next()["done"][-1] == ["hold"]
+        creator.write("go\n")
+        creator.wait_line("stdout")  # 建成之后报告做过的各步
         _built_run(root)
-    finally:
-        creator.close()
+        creator.write("go\n")
+        got = creator.wait()
+    assert (got.code, json_lines(got.out), got.err) == (0, [
+        {"stop": "before-rename", "name": first}, {"done": _built_at_the_first_try(first)}], "")
 
 
 @pytest.mark.real_filesystem
@@ -1665,43 +1644,42 @@ def test_a_descriptor_opened_before_the_creator_renamed_fails_the_check_and_dele
     """清理方在创建者持锁期间打开了暂存目录；在它试拿之前，创建者改名成 run 并退出：清理方此前打开的描述符拿到锁，但名字已不指向
     它打开的目录，不删、不列出（返回 None）；run 目录与两个文件完好。清理方在对这次打开做边界检查的那一刻停住，等创建者建成并退出。"""
     root = tmp_path / "runs"
-    creator = _StagedCreator(tmp_path, ["before-rename"])
-    try:
-        first = creator.next()["name"]
+    with _staged_creator(tmp_path, ["before-rename"]) as creator:
+        first = _stopped_at(creator, "before-rename")
 
         def filesystem_type(fd):
-            creator.go()
-            assert creator.next()["done"][-1] == ["hold"]
-            creator.finish()
+            creator.write("go\n")
+            creator.wait_line("stdout")  # 建成之后报告做过的各步
+            creator.write("go\n")
+            creator.wait()  # 等它退出，锁随之放开
             return _REAL_FILESYSTEM_TYPE(fd)
 
         monkeypatch.setattr(run_dir, "filesystem_type", filesystem_type)
         assert run_dir.sweep_staging_dir(root, first, dry_run=False) is None
         _built_run(root)
         assert _try(root / "r") is LockState.ACQUIRED  # 建 run 的进程已退出：上面的 None 不是因为拿不到锁
-    finally:
-        creator.close()
+        got = creator.wait()
+    assert (got.code, json_lines(got.out), got.err) == (0, [
+        {"stop": "before-rename", "name": first}, {"done": _built_at_the_first_try(first)}], "")
 
 
 @pytest.mark.real_filesystem
 def test_a_staging_directory_left_by_a_killed_creator_is_cleared_and_a_dry_run_leaves_it(tmp_path):
     """创建者在改名之前被 SIGKILL：留下带两个文件的暂存目录，锁随进程释放；只看不删给出「会删除」、目录原样；真删时删去。"""
     root = tmp_path / "runs"
-    creator = _StagedCreator(tmp_path, ["before-rename"])
-    try:
-        first = creator.next()["name"]
-        creator.proc.kill()
-        creator.proc.wait(timeout=_TIMEOUT_S)
-        before = tree(root)
-        assert before == {".": Dir(), first: Dir(), f"{first}/run_meta.json": File(b"meta"), f"{first}/run_state.json": File(b"state")}
-        assert run_dir.sweep_staging_dir(root, first, dry_run=True) == run_dir.StagingSweep(
-            name=first, outcome=run_dir.StagingOutcome.WOULD_REMOVE, skip=None, boundary=None, error=None)
-        assert tree(root) == before
-        assert run_dir.sweep_staging_dir(root, first, dry_run=False) == run_dir.StagingSweep(
-            name=first, outcome=run_dir.StagingOutcome.REMOVED, skip=None, boundary=None, error=None)
-        assert tree(root) == {".": Dir()}
-    finally:
-        creator.close()
+    with _staged_creator(tmp_path, ["before-rename"]) as creator:
+        first = _stopped_at(creator, "before-rename")
+        creator.send(signal.SIGKILL)
+        got = creator.wait()
+    assert (got.code, json_lines(got.out), got.err) == (-signal.SIGKILL, [{"stop": "before-rename", "name": first}], "")
+    before = tree(root)
+    assert before == {".": Dir(), first: Dir(), f"{first}/run_meta.json": File(b"meta"), f"{first}/run_state.json": File(b"state")}
+    assert run_dir.sweep_staging_dir(root, first, dry_run=True) == run_dir.StagingSweep(
+        name=first, outcome=run_dir.StagingOutcome.WOULD_REMOVE, skip=None, boundary=None, error=None)
+    assert tree(root) == before
+    assert run_dir.sweep_staging_dir(root, first, dry_run=False) == run_dir.StagingSweep(
+        name=first, outcome=run_dir.StagingOutcome.REMOVED, skip=None, boundary=None, error=None)
+    assert tree(root) == {".": Dir()}
 
 
 # 清理方：把 os.unlink 包一层（被包的原语照样真实执行），删到第 pause_after 个文件时报告并停住，等着被杀。只用 ASCII
@@ -1732,23 +1710,16 @@ def test_a_sweeper_killed_midway_leaves_the_rest_unlocked_and_the_next_sweep_rem
     root = tmp_path / "runs"
     path = _make_staging(root, files=300)
     args = {"root": str(root), "name": path.name, "pause_after": 100}
-    proc = subprocess.Popen([sys.executable, "-I", "-c", _PAUSING_SWEEPER, json.dumps(args)],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    try:
-        assert proc.stdout.readline() == "paused\n", proc.stderr.read()
+    with running_process([sys.executable, "-I", "-c", _PAUSING_SWEEPER, json.dumps(args)]) as proc:
+        proc.wait_line("stdout", "paused\n")
         assert _try(path) is LockState.HELD  # 删除期间持着锁
-        proc.kill()
-        proc.wait(timeout=_TIMEOUT_S)
-        assert len(os.listdir(path)) == 200
-        assert _try(path) is LockState.ACQUIRED
-        assert run_dir.sweep_staging_dir(root, path.name, dry_run=False) == _removed(path.name)
-        assert tree(root) == {".": Dir()}
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait(timeout=_TIMEOUT_S)
-        proc.stdout.close()
-        proc.stderr.close()
+        proc.send(signal.SIGKILL)
+        got = proc.wait()
+    assert got == WorkerExit(code=-signal.SIGKILL, out="paused\n", err="")
+    assert len(os.listdir(path)) == 200
+    assert _try(path) is LockState.ACQUIRED
+    assert run_dir.sweep_staging_dir(root, path.name, dry_run=False) == _removed(path.name)
+    assert tree(root) == {".": Dir()}
 
 
 # ---- 描述符所剩无几时，建 run 失败之后自己的暂存目录仍然删得掉 ----

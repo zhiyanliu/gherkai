@@ -10,12 +10,12 @@ Python 侧）；Python 侧只有部署与诊断这一个模块承担 deploy 找�
 from __future__ import annotations
 
 import ast
-import subprocess
 import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "cli" / "tests"))
+from _case_forms import git_listed  # noqa: E402
 from _exits import WorkerExit, process_exit  # noqa: E402
 
 MODULE = "runtime/gherkai_runtime/devicefarm.py"
@@ -23,9 +23,7 @@ LAMBDAS = "deploy_aws/gherkai_deploy_aws/lambdas/"
 
 
 def _python_sources() -> list[str]:
-    out = subprocess.run(["git", "-C", str(REPO), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.py"],
-                         capture_output=True, check=True).stdout.decode()
-    paths = sorted({p for p in out.split("\0") if p and (REPO / p).is_file()})
+    paths = [p for p in git_listed(["."]) if p.endswith(".py")]
     assert MODULE in paths, f"扫描面失效：{MODULE} 不在文件清单里（模块搬家了？请同步更新本护栏，别让它静默空扫）"
     return paths
 

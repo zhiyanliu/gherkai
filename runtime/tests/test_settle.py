@@ -20,7 +20,6 @@ import os
 import re
 import shutil
 import signal
-import subprocess
 import sys
 import contextlib
 from contextlib import contextmanager
@@ -42,10 +41,9 @@ from gherkai_runtime import compose, settle
 from gherkai_runtime.settle import DefinitionRead, Outcome, Reason, RecordFailure, ReportMissing
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import (AwsRequest, Dir, File, FileOp, Logged, Raised, aws_requests, call_exit, file_ops,  # noqa: E402
-                    json_doc, matching_text, outcome, tree, typed)
+from _exits import (KEEP_OPEN, AwsRequest, Dir, File, FileOp, Raised, WorkerExit, aws_requests, file_ops,  # noqa: E402
+                    json_doc, logged_exit, matching, matching_text, outcome, running_process, tree, typed)
 
-_TIMEOUT_S = 30
 _NOW = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)
 _FAR = _NOW + timedelta(days=1)            # 期限远在之后
 _WITHIN = _NOW - timedelta(seconds=100)    # 已过期限、还没过期限加 300 秒
@@ -59,7 +57,6 @@ _EXITED = {"run": "执行这个 run 的 gherkai 进程已退出（已记为已�
 _OVERDUE = {"run": "已超过允许运行的时间（已记为已结束）",
             "skipped": "这个 run 已超过允许运行的时间，job 没有启动（已记为已结束）",
             "aborted": "这个 run 已超过允许运行的时间，job 没有结果（已记为已结束）"}
-_RUN_MESSAGE = {Reason.ADVANCER_EXITED: _EXITED["run"], Reason.PAST_DEADLINE: _OVERDUE["run"]}
 
 
 def _job(sid: str) -> Job:
@@ -1701,18 +1698,6 @@ def test_a_copied_run_dir_is_reported_under_its_own_name(tmp_path, lock_holder):
     assert tree(root / "20261121T120000Z-000001") == original
 
 
-class _RootRecords(logging.Handler):
-    """挂在根 logger 上、不设级别的记录器：记下到达根的每一条记录（级别名、消息，带异常时是它的 `Raised`）。"""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.logged: list[Logged] = []
-
-    def emit(self, record: logging.LogRecord) -> None:
-        exc = Raised.of(record.exc_info[1]) if record.exc_info and record.exc_info[1] is not None else None
-        self.logged.append(Logged(record.levelname, record.getMessage(), exc))
-
-
 def test_a_report_that_cannot_be_written_is_a_fact_in_the_result_and_nothing_is_logged(tmp_path, monkeypatch, lock_holder,
                                                                                      caplog):
     """写报告失败（manifest.json 的位置被一个目录占着，原子写的改名失败）：处置照样写成，结果里报告没有生成、类别是读写失败、带原
@@ -1723,22 +1708,17 @@ def test_a_report_that_cannot_be_written_is_a_fact_in_the_result_and_nothing_is_
     lock_holder.close_all()
     (root / _RID / "manifest.json").mkdir()
     before = tree(root / _RID)
-    # 根 logger 放到 DEBUG，任何级别的记录都产生出来：向上传播的记录由根上的记录器收下；传不到根、一路上又没有处理器的，落到兜底的
-    # 那一个处理器（它也收 DEBUG）、写到标准错误。记录器为空、标准错误为空即一条都没有记
+    # 根 logger 放到 DEBUG，任何级别的记录都产生出来：到达根的记录记进出口的日志记录；传不到根、一路上又没有处理器的，落到兜底的
+    # 那一个处理器（它也收 DEBUG）、写到标准错误。日志记录为空、标准错误为空即一条都没有记
     caplog.set_level(logging.DEBUG)
     monkeypatch.setattr(logging.lastResort, "level", logging.DEBUG)
-    records = _RootRecords()
-    logging.getLogger().addHandler(records)
-    try:
-        got = call_exit(settle.settle_run, settle.local_target(root), _RID, clock=_fixed_clock(_NOW, _NOW), dry_run=False)
-    finally:
-        logging.getLogger().removeHandler(records)
+    got = logged_exit(settle.settle_run, settle.local_target(root), _RID, clock=_fixed_clock(_NOW, _NOW), dry_run=False)
 
     # 改名失败的说明里点名原子写的临时文件，它的名字带 tempfile 给的随机段，按要素比
     manifest = re.escape(str(root / _RID / "manifest.json"))
     rename_failed = (f"\\[Errno {errno.EISDIR}\\] {re.escape(os.strerror(errno.EISDIR))}: '{manifest}\\.[a-z0-9_]{{8}}\\.tmp' -> "
                      f"'{manifest}'")
-    assert (typed(_fields(got.value)), got.out, got.err, records.logged) == (typed(_result(
+    assert (typed(_fields(got.value)), got.out, got.err, got.logged) == (typed(_result(
         _SETTLED, Reason.ADVANCER_EXITED, DefinitionRead.READABLE, run_id=_RID, deadline=_FAR, boundary=_inside(root),
         lock=run_dir.LockState.ACQUIRED, report_written=False,
         report_missing={"kind": ReportMissing.ACCESS_FAILED, "detail": matching_text(f"读写这个 run 的记录或报告失败：{rename_failed}"),
@@ -1913,112 +1893,140 @@ for line in sys.stdin:
 """
 
 
-class _Child:
-    def __init__(self, args: dict) -> None:
-        self.proc = subprocess.Popen([sys.executable, "-c", _CHILD, json.dumps(args)], stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        assert self.reply() == "ready"
-
-    def reply(self):
-        line = self.proc.stdout.readline()
-        if not line:
-            self.proc.wait(timeout=_TIMEOUT_S)
-            pytest.fail(f"子进程提前退出：{self.proc.stderr.read()}")
-        return line.strip() if line.strip() == "ready" else json.loads(line)
-
-    def send(self, **cmd) -> None:
-        self.proc.stdin.write(json.dumps(cmd) + "\n")
-        self.proc.stdin.flush()
-
-    def ask(self, **cmd):
-        self.send(**cmd)
-        return self.reply()
-
-    def kill(self) -> None:
-        self.proc.kill()
-        self.proc.wait(timeout=_TIMEOUT_S)
-
-
 @pytest.fixture
 def children():
-    """起真实子进程的工厂；用例结束时还在的一律强杀并回收。"""
-    started: list[_Child] = []
+    """起真实子进程（`_CHILD`）的工厂，交回 `running_process` 的句柄（推进器另交回建 run 用的时刻），子进程回了 ready 才交回。用例
+    让每个子进程结束（`_ended` 或发 SIGKILL）并整份比它的出口；用例结束时还没有结束的，由辅助结束，用例随之失败。"""
+    with contextlib.ExitStack() as stack:
+        def start(args: dict):
+            proc = stack.enter_context(running_process([sys.executable, "-c", _CHILD, json.dumps(args)], stdin=KEEP_OPEN))
+            proc.wait_line("stdout", "ready\n")
+            return proc
 
-    def advancer(root: Path, runs: list[dict]) -> _Child:
-        started.append(_Child({"role": "advancer", "root": str(root), "runs": runs,
-                               "at": instant_to_iso(compose.now() - timedelta(hours=2))}))
-        return started[-1]
+        def advancer(root: Path, runs: list[dict]):
+            at = instant_to_iso(compose.now() - timedelta(hours=2))
+            return start({"role": "advancer", "root": str(root), "runs": runs, "at": at}), at
 
-    def settler(root: Path) -> _Child:
-        started.append(_Child({"role": "settler", "root": str(root)}))
-        return started[-1]
+        def settler(root: Path):
+            return start({"role": "settler", "root": str(root)})
 
-    yield advancer, settler
-    for c in started:
-        if c.proc.poll() is None:
-            c.proc.kill()
-        c.proc.wait(timeout=_TIMEOUT_S)
-        for stream in (c.proc.stdin, c.proc.stdout, c.proc.stderr):
-            stream.close()
+        yield advancer, settler
 
 
 def _run(run_id: str = _RID, *, deadline: datetime, scopes=("a", "b"), claim=("a",)) -> dict:
     return {"run_id": run_id, "deadline_at": instant_to_iso(deadline), "scopes": list(scopes), "claim": list(claim)}
 
 
+def _ask(child, **cmd) -> None:
+    """发一条命令，等子进程回一行再返回；回的内容由用例在子进程的整份出口里比。"""
+    child.write(json.dumps(cmd) + "\n")
+    child.wait_line("stdout")
+
+
+def _ended(child):
+    """关掉子进程的标准输入（它读到文件结束即退出），交回整份出口。"""
+    child.close_stdin()
+    return child.wait()
+
+
 def _together(tmp_path: Path, name: str, *pairs) -> list:
-    """把 (子进程, 命令) 逐个发出，等它们都回了 waiting，再让同一个文件出现；返回各自的结果。"""
+    """把 (子进程, 命令) 逐个发出，等它们都回了 waiting，再让同一个文件出现；返回各自回的那一行。"""
     go = tmp_path / f"go-{name}"
     for child, cmd in pairs:
-        child.send(go=str(go), **cmd)
+        child.write(json.dumps({"go": str(go), **cmd}) + "\n")
     for child, _cmd in pairs:
-        assert child.reply() == "waiting"
+        child.wait_line("stdout", '"waiting"\n')
     go.touch()
-    return [child.reply() for child, _cmd in pairs]
+    return [child.wait_line("stdout") for child, _cmd in pairs]
+
+
+# 带 `real_filesystem` 标记的用例里边界检查取宿主真实的文件系统类型（conftest 不替换），随宿主而变，按要素比：本平台清单里的一种
+_HOST_FS = matching("本平台清单里的文件系统类型", lambda t: t in {
+    "darwin": ("apfs",), "linux": ("ext4", "tmpfs", "overlay", "xfs", "btrfs", "ext3")}[sys.platform])
+
+
+def _read_between(before: datetime, after: datetime) -> object:
+    """处置以 `compose.now` 读墙钟，结束时刻固定不了，按要素比：用例在处置开始之前与结束之后各读一次墙钟（before、after），结束时刻
+    是这两次读数之间的一个 UTC 的 ISO 时刻。"""
+    def read_between(t: str) -> bool:
+        ended = datetime.fromisoformat(t)
+        return ended.utcoffset() == timedelta(0) and before <= ended <= after
+    return matching(f"{before.isoformat()} 与 {after.isoformat()} 之间的 UTC 时刻", read_between)
+
+
+# 处置方子进程回的几种结果（`[outcome, reason]` 的一行）与推进器终态写回的两种
+_SETTLED_EXITED, _SETTLED_OVERDUE = '["settled", "advancer_exited"]\n', '["settled", "past_deadline"]\n'
+_FOUND_FINISHED, _FOUND_HELD = '["skipped", "already_finished"]\n', '["skipped", "lock_held"]\n'
+_COMMIT_ENDED_RUN, _COMMIT_ALREADY_ENDED = '"ended_run"\n', '"already_ended"\n'
+
+
+def _rounds(rounds: int, replies) -> object:
+    """一个子进程整个标准输出的形态：ready 之后每轮一行 waiting、接 replies 里的一行。每轮回哪一行随几个子进程的先后而变，按要素比。"""
+    reply = "(?:" + "|".join(re.escape(line) for line in replies) + ")"
+    return matching_text(f"ready\\n(?:\"waiting\"\\n{reply}){{{rounds}}}")
+
+
+def _ended_by_settle(run_id: str, at: str, rows: dict, ended_at: object, *, scopes=("a", "b")) -> RunState:
+    """推进器建的 run（a 已认领）由处置写成终态之后的整份运行态：a 记 aborted，其余记 skipped，说明取 rows 的各行；结束时刻是处置时
+    读到的墙钟，由 ended_at（`_read_between` 给出）判定。"""
+    skipped = {s: JobState(scope_id=s, status=Status.SKIPPED, session_id=None, claimed_at=None, result_id=None, message=rows["skipped"])
+               for s in scopes[1:]}
+    return RunState(run_id=run_id, status=Status.ABORTED, started_at=at, ended_at=ended_at, high_water_mark=None,
+                    message=rows["run"], claim_count=1,
+                    jobs={"a": JobState(scope_id="a", status=Status.ABORTED, session_id=None, claimed_at=at, result_id=None,
+                                        message=rows["aborted"]), **skipped})
 
 
 @pytest.mark.real_filesystem
 def test_a_live_or_paused_advancer_keeps_its_run_untouched(tmp_path, children):
-    """推进器进程还在（含被 SIGSTOP 暂停）时锁被持有：期限未到即 lock_held，run_state.json 逐字节不变，run 目录里什么都没有多出来。"""
+    """推进器进程还在（含被 SIGSTOP 暂停）时锁被持有：期限未到即 lock_held，run 目录里各项的内容都不变，什么都没有多出来。"""
     advancer, _ = children
     root = tmp_path / "reports"
-    adv = advancer(root, [_run(deadline=compose.now() + timedelta(days=1))])
+    deadline = compose.now() + timedelta(days=1)
+    adv, _at = advancer(root, [_run(deadline=deadline)])
     target = settle.local_target(root)
-    before, names = _state_bytes(root), sorted(os.listdir(root / _RID))
+    before = tree(root / _RID)
     try:
         for pause in (False, True):
             if pause:
-                adv.proc.send_signal(signal.SIGSTOP)
+                adv.send(signal.SIGSTOP)
             r = settle.settle_run(target, _RID, clock=compose.now, dry_run=False)
-            assert (r.outcome, r.reason, r.lock) == (_SKIPPED, Reason.LOCK_HELD, run_dir.LockState.HELD)
-            assert _state_bytes(root) == before and sorted(os.listdir(root / _RID)) == names
+            assert typed(_fields(r)) == typed(_result(
+                _SKIPPED, Reason.LOCK_HELD, DefinitionRead.READABLE, run_id=_RID, deadline=deadline,
+                boundary={**_inside(root), "fs_type": _HOST_FS}, lock=run_dir.LockState.HELD))
+            assert tree(root / _RID) == before
     finally:
-        adv.proc.send_signal(signal.SIGCONT)
+        adv.send(signal.SIGCONT)
+    assert _ended(adv) == WorkerExit(0, "ready\n", "")
 
 
 @pytest.mark.real_filesystem
 def test_a_killed_advancer_is_settled_once_and_the_lock_is_free_afterwards(tmp_path, children):
     """推进器被 SIGKILL 之后锁拿得到：记为已结束（锁拿到了那一行），执行中的 job 记 aborted、未启动的记 skipped，报告生成；再处置一次
-    即 already_finished、记录不变；处置返回之后锁已放开。"""
+    即 already_finished、run 目录里各项的内容都不变（报告没有重写）；处置返回之后锁已放开。"""
     advancer, _ = children
     root = tmp_path / "reports"
-    adv = advancer(root, [_run(deadline=compose.now() + timedelta(days=1))])
-    adv.kill()
+    deadline = compose.now() + timedelta(days=1)
+    adv, at = advancer(root, [_run(deadline=deadline)])
+    adv.send(signal.SIGKILL)
+    assert adv.wait() == WorkerExit(-signal.SIGKILL, "ready\n", "")
     target = settle.local_target(root)
 
+    started = compose.now()
     r = settle.settle_run(target, _RID, clock=compose.now, dry_run=False)
-    assert (r.outcome, r.reason, r.lock, r.report_written) == (
-        _SETTLED, Reason.ADVANCER_EXITED, run_dir.LockState.ACQUIRED, True)
-    state = LocalRunStore(root).load_run_state(_RID)
-    assert (state.status, state.message) == (Status.ABORTED, _EXITED["run"])
-    assert (state.jobs["a"].status, state.jobs["a"].message) == (Status.ABORTED, _EXITED["aborted"])
-    assert (state.jobs["b"].status, state.jobs["b"].message) == (Status.SKIPPED, _EXITED["skipped"])
+    finished = compose.now()
+    assert typed(_fields(r)) == typed(_result(
+        _SETTLED, Reason.ADVANCER_EXITED, DefinitionRead.READABLE, run_id=_RID, deadline=deadline,
+        boundary={**_inside(root), "fs_type": _HOST_FS}, lock=run_dir.LockState.ACQUIRED, report_written=True))
+    assert typed(LocalRunStore(root).load_run_state(_RID)) == typed(
+        _ended_by_settle(_RID, at, _EXITED, _read_between(started, finished)))
     assert (root / _RID / "index.html").exists() and (root / _RID / "manifest.json").exists()
 
-    after = _state_bytes(root)
+    after = tree(root / _RID)
     again = settle.settle_run(target, _RID, clock=compose.now, dry_run=False)
-    assert (again.outcome, again.reason) == (_SKIPPED, Reason.ALREADY_FINISHED)
-    assert _state_bytes(root) == after
+    assert typed(_fields(again)) == typed(_result(
+        _SKIPPED, Reason.ALREADY_FINISHED, DefinitionRead.READABLE, run_id=_RID, deadline=deadline))
+    assert tree(root / _RID) == after
     with run_dir.probe_run_dir(root / _RID) as probe:
         assert probe.lock.state is run_dir.LockState.ACQUIRED
 
@@ -2028,40 +2036,51 @@ def test_a_dry_run_writes_nothing_and_another_process_gets_the_lock_at_once(tmp_
     """只看不写：给出 would_settle，run 目录里什么都没有改、没有多出来（运行态的短锁文件也没有建出）；返回之后另一个进程立即拿得到锁。"""
     advancer, settler = children
     root = tmp_path / "reports"
-    adv = advancer(root, [_run(deadline=compose.now() + timedelta(days=1))])
-    adv.kill()
+    deadline = compose.now() + timedelta(days=1)
+    adv, _at = advancer(root, [_run(deadline=deadline)])
+    adv.send(signal.SIGKILL)
+    assert adv.wait() == WorkerExit(-signal.SIGKILL, "ready\n", "")
     other = settler(root)
-    before, names = _state_bytes(root), sorted(os.listdir(root / _RID))
+    before = tree(root / _RID)
 
     r = settle.settle_run(settle.local_target(root), _RID, clock=compose.now, dry_run=True)
-    assert (r.outcome, r.reason, r.report_written) == (_WOULD, Reason.ADVANCER_EXITED, None)
-    assert _state_bytes(root) == before and sorted(os.listdir(root / _RID)) == names
-    assert other.ask(op="probe", run_id=_RID) == "acquired"
+    assert typed(_fields(r)) == typed(_result(
+        _WOULD, Reason.ADVANCER_EXITED, DefinitionRead.READABLE, run_id=_RID, deadline=deadline,
+        boundary={**_inside(root), "fs_type": _HOST_FS}, lock=run_dir.LockState.ACQUIRED))
+    assert tree(root / _RID) == before
+    _ask(other, op="probe", run_id=_RID)
+    # 另一个进程试拿的结果是 acquired
+    assert _ended(other) == WorkerExit(0, 'ready\n"acquired"\n', "")
 
 
 @pytest.mark.real_filesystem
 def test_a_paused_advancer_past_the_overdue_time_is_settled_and_its_writes_fail_after_resuming(tmp_path, children):
-    """推进器被暂停、已过期限加 300 秒：锁被持有，按期限那一行记为已结束；SIGCONT 之后它的认领、执行中的写与终态写都写不成，记录
-    不变（ADR 0054 决策五）。"""
+    """推进器被暂停、已过期限加 300 秒：锁被持有，按期限那一行记为已结束；SIGCONT 之后它的认领、执行中的写与终态写都写不成，run
+    目录里各项的内容都不变（ADR 0054 决策五）。"""
     advancer, _ = children
     root = tmp_path / "reports"
-    adv = advancer(root, [_run(deadline=compose.now() - timedelta(hours=1))])
-    adv.proc.send_signal(signal.SIGSTOP)
+    deadline = compose.now() - timedelta(hours=1)
+    adv, at = advancer(root, [_run(deadline=deadline)])
+    adv.send(signal.SIGSTOP)
     try:
+        started = compose.now()
         r = settle.settle_run(settle.local_target(root), _RID, clock=compose.now, dry_run=False)
+        finished = compose.now()
     finally:
-        adv.proc.send_signal(signal.SIGCONT)
-    assert (r.outcome, r.reason, r.lock, r.report_written) == (
-        _SETTLED, Reason.PAST_DEADLINE, run_dir.LockState.HELD, True)
-    state = LocalRunStore(root).load_run_state(_RID)
-    assert (state.status, state.message) == (Status.ABORTED, _OVERDUE["run"])
-    assert (state.jobs["a"].message, state.jobs["b"].message) == (_OVERDUE["aborted"], _OVERDUE["skipped"])
+        adv.send(signal.SIGCONT)
+    assert typed(_fields(r)) == typed(_result(
+        _SETTLED, Reason.PAST_DEADLINE, DefinitionRead.READABLE, run_id=_RID, deadline=deadline,
+        boundary={**_inside(root), "fs_type": _HOST_FS}, lock=run_dir.LockState.HELD, report_written=True))
+    assert typed(LocalRunStore(root).load_run_state(_RID)) == typed(
+        _ended_by_settle(_RID, at, _OVERDUE, _read_between(started, finished)))
 
-    after = _state_bytes(root)
-    assert adv.ask(op="claim", run_id=_RID, scope="b") is False
-    assert adv.ask(op="update", run_id=_RID, scope="a") is False
-    assert adv.ask(op="commit", run_id=_RID, scope="a") == "already_ended"
-    assert _state_bytes(root) == after
+    after = tree(root / _RID)
+    _ask(adv, op="claim", run_id=_RID, scope="b")
+    _ask(adv, op="update", run_id=_RID, scope="a")
+    _ask(adv, op="commit", run_id=_RID, scope="a")
+    assert tree(root / _RID) == after
+    # 认领与执行中的写都回 false，终态写回 already_ended
+    assert _ended(adv) == WorkerExit(0, 'ready\nfalse\nfalse\n"already_ended"\n', "")
 
 
 @pytest.mark.real_filesystem
@@ -2073,24 +2092,31 @@ def test_two_settlers_at_once_write_once(tmp_path, children, overdue):
     root = tmp_path / "reports"
     deadline = compose.now() + (timedelta(hours=-1) if overdue else timedelta(days=1))
     rounds = [f"20261121T1200{k:02d}Z-00000{k % 10}" for k in range(8)]
-    adv = advancer(root, [_run(rid, deadline=deadline, scopes=("a",)) for rid in rounds])
-    adv.kill()
+    adv, at = advancer(root, [_run(rid, deadline=deadline, scopes=("a",)) for rid in rounds])
+    adv.send(signal.SIGKILL)
+    assert adv.wait() == WorkerExit(-signal.SIGKILL, "ready\n", "")
     first, second = settler(root), settler(root)
-    losers = {("skipped", "already_finished")} | (set() if overdue else {("skipped", "lock_held")})
-    seen = set()
+    # 每轮两方回的那一对（按字典序排好）可能是哪几种，与写成的那一方的 reason 对应的说明表
+    possible = ({(_SETTLED_EXITED, _FOUND_FINISHED): _EXITED, (_SETTLED_OVERDUE, _FOUND_FINISHED): _OVERDUE} if overdue else
+                {(_SETTLED_EXITED, _FOUND_FINISHED): _EXITED, (_SETTLED_EXITED, _FOUND_HELD): _EXITED})
+    seen = []
     for rid in rounds:
-        out = [tuple(o) for o in _together(tmp_path, rid, (first, {"op": "settle", "run_id": rid, "dry_run": False}),
-                                           (second, {"op": "settle", "run_id": rid, "dry_run": False}))]
-        winners = [o for o in out if o[0] == "settled"]
-        assert len(winners) == 1, out
-        [loser] = [o for o in out if o[0] != "settled"]
-        assert loser in losers, out
-        seen.add(loser)
-        assert winners[0][1] in ({"advancer_exited", "past_deadline"} if overdue else {"advancer_exited"}), out
-        message = LocalRunStore(root).load_run_state(rid).message
-        assert message == _RUN_MESSAGE[Reason(winners[0][1])], (out, message)
+        started = compose.now()
+        pair = tuple(sorted(_together(tmp_path, rid, (first, {"op": "settle", "run_id": rid, "dry_run": False}),
+                                      (second, {"op": "settle", "run_id": rid, "dry_run": False}))))
+        finished = compose.now()
+        # 哪一方写成、另一方看到什么随两个进程的先后而变，按要素比
+        assert typed(pair) == matching(f"{sorted(possible)} 之一", lambda got: got in possible)
+        assert typed(LocalRunStore(root).load_run_state(rid)) == typed(
+            _ended_by_settle(rid, at, possible[pair], _read_between(started, finished), scopes=("a",)))
+        seen.append(pair)
     if not overdue:
-        assert ("skipped", "lock_held") in seen, "两个处置方没有一次真正交错：另一方从没有遇到被持有的锁"
+        # 两个处置方至少有一轮真正交错：另一方遇到了被持有的锁
+        assert typed(set(seen)) == matching("含另一方遇到被持有的锁的那一对", lambda got: got in (
+            {(_SETTLED_EXITED, _FOUND_HELD)}, {(_SETTLED_EXITED, _FOUND_FINISHED), (_SETTLED_EXITED, _FOUND_HELD)}))
+    replies = {line for each in possible for line in each}
+    assert (typed(_ended(first)), typed(_ended(second))) == (
+        WorkerExit(0, _rounds(len(rounds), replies), ""), WorkerExit(0, _rounds(len(rounds), replies), ""))
 
 
 @pytest.mark.real_filesystem
@@ -2102,19 +2128,27 @@ def test_a_settler_and_the_advancers_last_commit_write_once(tmp_path, children):
     root = tmp_path / "reports"
     delays = [0, 0, 0, 0.0002, 0.0005, 0.001, 0.05, 0.2]
     rounds = [f"20261121T1200{k:02d}Z-00000{k % 10}" for k in range(len(delays))]
-    adv = advancer(root, [_run(rid, deadline=compose.now() - timedelta(hours=1), scopes=("a",)) for rid in rounds])
+    adv, at = advancer(root, [_run(rid, deadline=compose.now() - timedelta(hours=1), scopes=("a",)) for rid in rounds])
     other = settler(root)
-    firsts = set()
+    seen = []
     for rid, delay in zip(rounds, delays):
-        commit, settled = _together(tmp_path, rid, (adv, {"op": "commit", "run_id": rid, "scope": "a", "delay": delay}),
-                                    (other, {"op": "settle", "run_id": rid, "dry_run": False}))
-        state = LocalRunStore(root).load_run_state(rid)
-        if commit == "ended_run":
-            assert settled == ["skipped", "already_finished"]
-            assert (state.status, state.message) == (Status.PASSED, None)
-            firsts.add("commit")
-        else:
-            assert (commit, settled) == ("already_ended", ["settled", "past_deadline"])
-            assert (state.status, state.message) == (Status.ABORTED, _OVERDUE["run"])
-            firsts.add("settle")
-    assert firsts == {"commit", "settle"}, firsts
+        started = compose.now()
+        pair = tuple(_together(tmp_path, rid, (adv, {"op": "commit", "run_id": rid, "scope": "a", "delay": delay}),
+                               (other, {"op": "settle", "run_id": rid, "dry_run": False})))
+        finished = compose.now()
+        # 终态写先成与处置先成两种先后下的（终态写回的、处置方回的）与运行态
+        possible = {
+            (_COMMIT_ENDED_RUN, _FOUND_FINISHED): RunState(
+                run_id=rid, status=Status.PASSED, started_at=at, ended_at=at, high_water_mark=None, message=None, claim_count=1,
+                jobs={"a": JobState(scope_id="a", status=Status.PASSED, session_id=None, claimed_at=at, result_id=None,
+                                    message=None)}),
+            (_COMMIT_ALREADY_ENDED, _SETTLED_OVERDUE): _ended_by_settle(rid, at, _OVERDUE, _read_between(started, finished),
+                                                                        scopes=("a",))}
+        # 哪一方先成随两个进程的先后而变，按要素比
+        assert typed(pair) == matching(f"{sorted(possible)} 之一", lambda got: got in possible)
+        assert typed(LocalRunStore(root).load_run_state(rid)) == typed(possible[pair])
+        seen.append(pair)
+    assert set(seen) == {(_COMMIT_ENDED_RUN, _FOUND_FINISHED), (_COMMIT_ALREADY_ENDED, _SETTLED_OVERDUE)}
+    assert (typed(_ended(adv)), typed(_ended(other))) == (
+        WorkerExit(0, _rounds(len(rounds), {_COMMIT_ENDED_RUN, _COMMIT_ALREADY_ENDED}), ""),
+        WorkerExit(0, _rounds(len(rounds), {_FOUND_FINISHED, _SETTLED_OVERDUE}), ""))

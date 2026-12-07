@@ -113,7 +113,7 @@ def _signal_while_writing_the_output(tmp_path: Path, argv: list[str], *, mark_at
         os.close(w)
         w = -1
         try:
-            _wait_until(lambda: (mark / "output").exists(), proc, "开始输出")
+            _wait_until(lambda: (mark / "output").exists(), lambda: proc.poll() is None, "开始输出")
             time.sleep(1.0)
             assert proc.poll() is None, "标准输出写满时命令应停在写输出上"
             proc.send_signal(signal.SIGTERM)

@@ -37,7 +37,7 @@ from _deploy_exits import (
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import AwsRequest, Exit, Table, aws_requests, parse_output  # noqa: E402
+from _exits import AwsRequest, Dir, Exit, File, Table, aws_requests, file_ops, json_doc, parse_output, tree  # noqa: E402
 
 REGION = "us-east-1"
 ACCOUNT = "123456789012"   # moto 的固定账号
@@ -321,7 +321,7 @@ def test_the_clock_is_the_given_one_or_stops_at_the_fixed_instant(clock, pushed_
         record = boto3.client("ssm", region_name=REGION).get_parameter(Name="/dx-backend/worker-variant/novaact/login")
     family = template.rpartition(":")[0]
     assert got == Exit(0, _pushed(f"{family}:2"), "")
-    assert json.loads(record["Parameter"]["Value"]) == {
+    assert json_doc(record["Parameter"]["Value"], end="") == {
         "template_arn": f"{family}:1", "revision_arn": f"{family}:2", "digest": DIGEST, "pushed_at": pushed_at,
         "worker_protocol_version": WORKER_PROTOCOL_VERSION,
         "capabilities": {"engine": "novaact", "targets": [{"device": "desktop", "ui_kinds": ["web"]}]}}
@@ -534,19 +534,20 @@ def test_the_device_farm_stand_in_answers_the_resolution_and_records_the_call():
 
 def test_the_cdk_context_cache_of_the_user_is_neither_read_nor_written(monkeypatch, tmp_path):
     """CDK 环境查询缓存的位置指向这一次执行自己的临时目录：使用者的缓存目录里已有这个前缀的缓存时，cdk 的工作目录里没有它（没有被
-    复制进去），执行之后它原样未变、缓存目录里也没有多出别的文件。"""
+    复制进去），执行期间使用者的缓存目录之下没有任何文件操作（建了又删的也在内），执行之后它原样未变、缓存目录里也没有多出别的文件。"""
     user_cache = tmp_path / "user-cache"
     cached = user_cache / "gherkai" / "cdk-context" / "dx-cdk.context.json"
     cached.parent.mkdir(parents=True)
     cached.write_text('{"vpc-provider:account=1": "使用者的缓存"}\n', encoding="utf-8")
     monkeypatch.setenv("XDG_CACHE_HOME", str(user_cache))
     rig = DeployRig(release="1.4.0", cdk=Cdk(0))
-    with mock_aws():
+    with mock_aws(), file_ops(user_cache) as ops:
         assert rig.run(["destroy", "--vpc", "new", *WHERE]) == Exit(0, "", "")
+    assert ops == []
     assert rig.cdk.files == [{"cdk.json": CDK_JSON}]
-    assert sorted(p.relative_to(user_cache).as_posix() for p in user_cache.rglob("*")) == [
-        "gherkai", "gherkai/cdk-context", "gherkai/cdk-context/dx-cdk.context.json"]
-    assert cached.read_text(encoding="utf-8") == '{"vpc-provider:account=1": "使用者的缓存"}\n'
+    assert tree(user_cache) == {
+        ".": Dir(), "gherkai": Dir(), "gherkai/cdk-context": Dir(),
+        "gherkai/cdk-context/dx-cdk.context.json": File('{"vpc-provider:account=1": "使用者的缓存"}\n'.encode("utf-8"))}
 
 
 _DESKTOP_WEB = [{"device": "desktop", "ui_kinds": ["web"]}]
@@ -746,9 +747,13 @@ def _host_with_credentials(tmp_path: Path) -> dict[str, str]:
             "BOTO_CONFIG": str(host / "boto"), "GHERKAI_CONFIG": str(host / "gherkai.toml"), "NGROK_AUTHTOKEN": "host-token"}
 
 
-def _probed(tmp_path: Path, package_tests: str, env: dict[str, str]) -> dict:
+def _probed(tmp_path: Path, package_tests: str, env: dict[str, str]):
     """在仓库的测试装置的副本里（各包的 conftest.py、共用的 _test_environment.py 与它导入的 _exits.py、cli 的 conftest 导入的
-    _fake_worker.py），于 package_tests 这个测试目录下执行一次探针，返回它记下的内容。"""
+    _fake_worker.py），于 package_tests 这个测试目录下执行一次探针，返回它记下的整份记录（`json_doc` 读出的值）。
+
+    探针所在的 pytest 子进程不收输出、以退出码 0 为前提：它的报告带临时目录的路径、耗时与随所装的第三方库而变的弃用警告，不是这里
+    要比的出口；出口是探针写下的记录。它以别的退出码结束时 `check=True` 让用例失败。它继承外层的两条流：在 pytest 缺省的捕获方式下，
+    失败时它的报告出现在这条用例捕获的输出里。"""
     import subprocess
 
     mirror = tmp_path / "mirror"
@@ -759,11 +764,9 @@ def _probed(tmp_path: Path, package_tests: str, env: dict[str, str]) -> dict:
     probe = mirror / package_tests / "test_probe.py"
     probe.write_text(_PROBE, encoding="utf-8")
     out = tmp_path / f"probe-{package_tests.replace('/', '-')}.json"
-    done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(probe)], cwd=mirror,
-                          env={**env, "PROBE_OUT": str(out)}, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                          timeout=120)
-    assert done.returncode == 0, done.stdout + done.stderr
-    return json.loads(out.read_bytes().decode("utf-8"))
+    subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(probe)], cwd=mirror,
+                   env={**env, "PROBE_OUT": str(out)}, stdin=subprocess.DEVNULL, check=True, timeout=120)
+    return json_doc(out.read_bytes().decode("utf-8"), end="")
 
 
 @pytest.mark.parametrize("package_tests", _PACKAGE_TESTS)

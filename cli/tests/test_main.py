@@ -13,7 +13,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from gherkai_core.model import JobResult, JobState, Status
-from gherkai_core.project import TRUNCATION_CHECK_HINT
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
 from gherkai_core.schedule import Execution
 from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
@@ -25,9 +24,8 @@ from gherkai_runtime import compose, detached, textui
 
 from _backend_data_versions import stub_backend_data_versions, with_interface
 from _exits import (  # noqa: E402,F401
-    aws_requests, AwsRequest, call_exit, CallExit, cli_exit, Dir, Exit, File, file_ops, FileOp, installed_as,
-    json_doc, json_lines, lambda_exit, LambdaExit, Link, Logged, main_exit, matching, matching_text, outcome,
-    parse_output, process_exit, Raised, Spawn, spawns, Table, Tree, tree, typed, WorkerExit,
+    aws_requests, call_exit, CallExit, cli_exit, Dir, Exit, File, file_ops, FileOp, installed_as, json_doc, matching,
+    matching_text, outcome, parse_output, process_exit, Raised, Spawn, spawns, Table, Tree, tree, typed, WorkerExit,
 )
 from _doctor_rows import FAILED_TAIL, doc as _doctor_doc, human as _doctor_human
 from _inline_children import inline_children  # noqa: F401 —— 夹具：本机 submit 启动的后台推进进程在线程里执行
@@ -573,11 +571,6 @@ def _write_feature_with_jobs(tmp_path: Path, n: int) -> Path:
     feat.write_text(f"Feature: F\n  Scenario Outline: o <n>\n    When \"做 <n>\"\n    Examples:\n      | n |\n{rows}",
                     encoding="utf-8")
     return feat
-
-
-def _size_cap_line(err: str) -> str:
-    [line] = [ln for ln in err.splitlines() if "超过了一个 run 的上限" in ln]
-    return line
 
 
 def test_run_size_cap_rejects_plan_run_and_local_submit_with_one_sentence(tmp_path, monkeypatch):
@@ -1347,11 +1340,6 @@ def test_run_timeout_nonpositive_maps_to_product_cap(tmp_path, monkeypatch, caps
     monkeypatch.setattr(m, "schedule", _capturing_schedule(Status.PASSED, box))
     m.main(["run", str(_write_feature(tmp_path)), "--no-report", "--default-job-timeout", "0"])
     assert box["run_meta"].jobs and all(j.timeout_s == 7200.0 for j in box["run_meta"].jobs)
-
-
-def _deadline_offset_s(meta) -> float:
-    from datetime import datetime
-    return (datetime.fromisoformat(meta.deadline_at) - datetime.fromisoformat(meta.created_at)).total_seconds()
 
 
 def test_run_writes_deadline_from_the_resolved_grace_even_with_no_report(tmp_path, monkeypatch):
@@ -2274,9 +2262,6 @@ def _deadline_mid_run(monkeypatch):
     engine = _ScriptedEngine({"a": script_a})
     _real_schedule_with(monkeypatch, engine, before=lambda meta: setattr(clock, "t", _T0 + timedelta(seconds=1900)))
     return clock, engine
-
-
-_PAST_DEADLINE = RUN_ENDINGS["deadline"]  # 执行方自己到期的结束写那一行
 
 
 # 真 schedule 的墙钟时长取自它自己的单调时钟，用例固定不了：按要素比
@@ -3462,19 +3447,6 @@ def _spy_build_engines(monkeypatch):
     return box
 
 
-def _spy_run_meta(monkeypatch):
-    """记录 definition 构造入参（RunMeta 落库前的真值，云端后端不落本地文件也验得到）。"""
-    box = {}
-    real = m.RunMeta
-
-    def spy(**kwargs):
-        box.update(kwargs)
-        return real(**kwargs)
-
-    monkeypatch.setattr(m, "RunMeta", spy)
-    return box
-
-
 # 前台 run 与本机 submit 建 run 的时刻（替换 compose.now）：与 `_FIXED_RUN_ID` 的时间前缀是同一刻
 _DEMO_RUN_CREATED = datetime(2030, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 
@@ -4473,11 +4445,6 @@ def _tagged_feature(tmp_path):
     return p
 
 
-def _plan_names(capsys, *extra):
-    out = json.loads(capsys.readouterr().out)
-    return sorted(sc["name"] for j in out["jobs"] for sc in j["scenarios"])
-
-
 def _tagged_feature_scenarios(feat: Path) -> tuple:
     """`_tagged_feature` 写的三个 scenario，按书写的先后：(id, 标题, 唯一一步 When 的文字)，`_single_step_plan_doc` 的写法。"""
     return (f"{feat}:3", "登录成功", '"a"'), (f"{feat}:6", "结账", '"b"'), (f"{feat}:9", "搜索", '"c"')
@@ -4852,11 +4819,6 @@ def _stub_stop_timeout(monkeypatch, value, asked=None):
     monkeypatch.setattr(m.compose, "read_task_def_stop_timeout", fake)
 
 
-def _doctor_cloud_json(capsys, expect_rc=0):
-    assert m.main(["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"]) == expect_rc
-    return {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
-
-
 _DOCTOR_DV = {"run_record_format": 2, "worker_protocol": 2, "backend_interface": 1}
 
 
@@ -5122,27 +5084,6 @@ def test_doctor_cloud_worker_grace_skips_an_engine_whose_local_worker_is_unavail
 # ---- doctor 的必修行 backend.data_versions（ADR 0041 决策四、ADR 0037 决策 7「各入口比什么」的 doctor 一段）----
 
 _LOCAL_DV = m._data_versions.local_data_versions()
-# 数据版本没有通过时其后各组的头一行：记为未查，三组之下的行不出现
-_AFTER_DATA_VERSIONS = {("backend", "resources"), ("backend", "worker.default"), ("backend", "devices.project")}
-_BELOW_THE_GROUPS = {("backend", f"worker.{e}") for e in ("novaact", "midscene")} | {
-    ("backend", "worker.any"), ("backend", "worker.grace"), ("backend", "devices.sessions")}
-
-
-_DV_LABELS = {"run_record_format": "run 记录格式版本", "worker_protocol": "worker 协议版本",
-              "backend_interface": "云端后端接口版本"}
-
-
-def _dv_pairs(backend_side: dict) -> str:
-    """说明里逐号列出的「<号名> <后端一半>、本机 <值>」。"""
-    return "；".join(f"{_DV_LABELS[f]} {backend_side[f]}、本机 {_LOCAL_DV[f]}" for f in _LOCAL_DV)
-
-
-def _assert_later_cloud_rows_unchecked(by: dict) -> None:
-    for key in _AFTER_DATA_VERSIONS:
-        row = by[key]
-        assert row["skipped"] is True and row["ok"] is True and row["required"] is False, key
-        assert row["detail"] == "未查：后端的数据版本检查未通过", key
-    assert not (_BELOW_THE_GROUPS & set(by)), _BELOW_THE_GROUPS & set(by)
 
 
 def test_doctor_cloud_data_versions_pass_lists_the_three_pairs_and_both_releases(monkeypatch):
@@ -5575,15 +5516,6 @@ def test_doctor_cloud_default_pointer_that_is_not_a_valid_name_is_required_failu
 _DF_PROJECT = "arn:aws:devicefarm:us-west-2:123456789012:project:proj-1"
 _DF_SESSION_QUEUED = "arn:aws:devicefarm:us-west-2:123456789012:session:proj-1/sess-1/00000"
 _DF_SESSION_RUNNING = "arn:aws:devicefarm:us-west-2:123456789012:session:proj-1/sess-2/00000"
-
-
-def _doctor_devices_cloud(monkeypatch, capsys, **stub):
-    """云端 doctor 其余各项摆成 ok（本机不装 worker：停止宽限整行记未查、不去 describe），只留设备两行做变量；退出码恒为 0——
-    设备行全是可选项，任何结果都不改退出码。返回（按 (section, name) 索引的检查项, 替身的调用记录）。"""
-    _fake_locator(monkeypatch, available=())
-    _cloud_backend_ok(monkeypatch)
-    calls = _stub_device_farm(monkeypatch, **stub)
-    return _doctor_cloud_json(capsys, expect_rc=0), calls
 
 
 def test_doctor_cloud_devices_not_enabled_is_one_optional_row(monkeypatch):
@@ -6233,13 +6165,6 @@ def _save_detail(result_store, run_id: str, jr) -> str:
     result_id = new_result_id()
     result_store.save_job_result(run_id, result_id, jr)
     return result_id
-
-
-def _explain(capsys, root, run_id, *flags):
-    """从命令行入口执行一次 `explain <run_id> <flags…> --report-dir <root>`，返回 (退出码, 整个标准输出, 整个标准错误)。参数 capsys
-    不被使用，保留它是为了与各调用点的写法相合。"""
-    got = cli_exit(["explain", run_id, *flags, "--report-dir", str(root)])
-    return got.code, got.out, got.err
 
 
 def test_explain_text_renders_reason_thought_screenshot_and_gaps(tmp_path):
@@ -7277,12 +7202,6 @@ _ONE_STEP_DONE = [
 ]
 
 
-def _run_records(root, run_id):
-    """一个本机 run 的记录现状：运行态的字节与 jobs/ 下的文件名（没有这个目录时为空）。"""
-    jobs = root / run_id / "jobs"
-    return (root / run_id / "run_state.json").read_bytes(), sorted(p.name for p in jobs.iterdir()) if jobs.exists() else []
-
-
 def _reports_after_reading_the_events(before: dict, run_id: str) -> dict:
     """查看过一个本机 run 之后报告目录的整份快照（期望）：查看之前的快照 before，加上只读打开事件库时 SQLite 在库文件旁建出、之后留下的
     -wal 与 -shm（不是记录的一部分，ADR 0037 决策 7「读的一方」末条）。读的一方不写库，-wal 为空；-shm 是 SQLite 自己的共享内存索引，
@@ -7583,24 +7502,6 @@ _READ_COMBINATIONS = {
         _device_opened(), *_ONE_STEP_DONE],
     "unresolved-attempt": [{"type": "session_opened", "name": "n-1", "origin": "attempted"}],
 }
-# 原因句只陈述读到了什么：不出现对原因的断言
-_CAUSE_CLAIMS = ("没有启动", "没有发出", "已退出", "被中止")
-
-
-def _assert_meters_only_what_it_read(d: dict, lines: list) -> None:
-    """已认领、没有判定明细的设备 job 的那一项满足同一条性质：两个计量键是数当且仅当读到了会话记录，否则两键为 null、会话清单为空、来源为
-    null，并带一句原因（只陈述读到了什么，之后接到设备控制台核对的一句）；任何组合下都不出现「没有读到会话而给 0」。读到的 step 照常
-    补上，与是否读到会话记录无关。"""
-    read_sessions = any(ln["type"] in ("session_opened", "session_closed") for ln in lines)
-    keys = (d["device_observed_s"], d["device_observed_missing"])
-    if read_sessions:
-        assert isinstance(keys[0], float) and isinstance(keys[1], int) and d["sessions"] and d["sessions_source"] == "events"
-        assert d["aborted_hint"] is None
-    else:
-        assert keys == (None, None) and d["sessions"] == [] and d["sessions_source"] is None
-        assert d["aborted_hint"] is not None and d["aborted_hint"].endswith(m._DEVICE_SESSIONS_UNCONFIRMED)
-        assert not any(claim in d["aborted_hint"] for claim in _CAUSE_CLAIMS)
-    assert d["recovered_steps"] == (1 if any(ln["type"] == "step_done" for ln in lines) else 0)
 
 
 @pytest.mark.parametrize("combination", list(_READ_COMBINATIONS))
@@ -7653,16 +7554,48 @@ def test_explain_meters_a_device_job_ended_while_running_only_from_the_session_r
 
 
 @pytest.mark.parametrize("combination", list(_READ_COMBINATIONS))
-def test_explain_cloud_meters_a_device_job_ended_while_running_only_from_the_session_records_it_read(monkeypatch, capsys,
-                                                                                                     combination):
-    """云端与本机同一种处理，差别只在读事件的方式：按读到的事件的各种组合查看 events 表，都满足 `_assert_meters_only_what_it_read` 的
-    性质（还在事件保留期之内）。"""
+def test_explain_cloud_meters_a_device_job_ended_while_running_only_from_the_session_records_it_read(monkeypatch, combination):
+    """云端与本机同一种处理，差别只在读事件的方式：按读到的事件的各种组合查看 events 表（还在事件保留期之内），只读一次。两个计量键是数
+    当且仅当读到了会话记录，否则两键为 null、会话清单为空、来源为 null，并带一句只陈述读到了什么的原因，之后接到设备控制台核对的一句；
+    任何组合下都不出现「没有读到会话而给 0」。读到的 step 照常补上，与是否读到会话记录无关。d 的那一项与本机的
+    `test_explain_meters_a_device_job_ended_while_running_only_from_the_session_records_it_read` 相同，只是说明取后端到期结束 job 的那一句。"""
     lines = _READ_COMBINATIONS[combination]
     _cloud_ended_device_job(monkeypatch)
     events = _CloudEvents(monkeypatch, {"d": lines} if lines else {})
-    d = _explain_cloud_scopes(capsys)["d"]
+    past_deadline = "这个 run 已超过允许运行的时间，job 没有结果（已记为已结束）"
+    unconfirmed = f"{past_deadline}；{_DEVICE_RELEASE_HINT_TEXT}；未确认停止的会话：gherkai-r-d"
+
+    def scenarios(recovered_steps):  # 读到 step 事件时 :12 的第 0 步补到，否则全部无记录
+        return _first_step_recovered_scenarios_json() if recovered_steps else _unrecorded_scenarios_json()
+
+    def metered(sessions, observed_s, missing, *, message=past_deadline, recovered_steps=1):
+        return _explain_scope_d_json(message=message, aborted_hint=None, recovered_steps=recovered_steps, sessions=sessions,
+                                     device_observed_s=observed_s, device_observed_missing=missing, sessions_source="events",
+                                     scenarios=scenarios(recovered_steps))
+
+    def unmetered(reason, *, recovered_steps):
+        return _explain_scope_d_json(message=past_deadline, aborted_hint=f"{reason}；{_CHECK_ON_THE_DEVICE_CONSOLE}",
+                                     recovered_steps=recovered_steps, sessions=[], device_observed_s=None,
+                                     device_observed_missing=None, sessions_source=None, scenarios=scenarios(recovered_steps))
+
+    unconfirmed_session = {**_DEVICE_SESSION_CLOSED_JSON, "release": "unconfirmed", "observed_s": None}
+    d = {
+        "no-events": unmetered(f"{_NOT_RECOVERED_WITH_SESSIONS}事件流里没有读到这个 job 的事件", recovered_steps=0),
+        "non-session-only": unmetered("无法从事件流补取本 job 的会话记录：读到的这个 job 的事件里没有会话记录", recovered_steps=1),
+        "opened-only": metered([unconfirmed_session], 0.0, 1, message=unconfirmed),
+        "opened-and-closed": metered([{**_DEVICE_SESSION_CLOSED_JSON, "observed_s": 612.4}], 612.4, 0),
+        "closed-only": metered([{**_DEVICE_SESSION_CLOSED_JSON, "observed_s": 30.0, "device": None}], 30.0, 0),
+        "several-sessions": metered([{"session_id": "arn:n-0", "name": "n-0", "origin": "created", "release": "confirmed",
+                                      "observed_s": 40.0, "provider_minutes": None, "device": None}, unconfirmed_session],
+                                    40.0, 1, message=unconfirmed),
+        "unresolved-attempt": metered([{"session_id": None, "name": "n-1", "origin": "attempted", "release": "unconfirmed",
+                                        "observed_s": None, "provider_minutes": None, "device": None}], 0.0, 0,
+                                      message=f"{past_deadline}；{_DEVICE_RELEASE_HINT_TEXT}；结果未知的创建尝试：n-1",
+                                      recovered_steps=0),
+    }[combination]
+    got = cli_exit([*_EXPLAIN_CLOUD_ARGV, "--json"])
     assert events.reads == [["d"]]
-    _assert_meters_only_what_it_read(d, lines)
+    assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": "r", "status": "aborted", "scopes": [d]}, "")
 
 
 # core 测试用的假 worker（WORKER_MODE 控制行为）：hang 形态发出 scope 开始与 scenario 开始之后一直等，收到停止请求才退出
@@ -8418,14 +8351,6 @@ def _cloud_ended_device_job(monkeypatch, *, now=_CLOUD_NOW):
     monkeypatch.setattr(m.compose, "build_cloud_stores", lambda **kw: stores)
     _fix_now(monkeypatch, now)
     return message, state, stores
-
-
-def _explain_cloud_scopes(capsys, *flags) -> dict:
-    """从命令行入口执行一次查云端的 `explain r --json`（前缀 vfy-、区域 us-east-1），核对以退出码 0 结束，返回以 scope_id 为键、文档里
-    各项为值的字典。参数 capsys 不被使用，保留它是为了与各调用点的写法相合。"""
-    got = cli_exit(["explain", "r", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json", *flags])
-    assert got.code == 0
-    return {sc["scope_id"]: sc for sc in json_doc(got.out).value["scopes"]}
 
 
 # 查云端的 explain 用例共用的命令行
@@ -10076,10 +10001,10 @@ def test_background_advancer_exits_1_with_one_sentence_when_saving_the_detail_ke
 
 
 def _append_to_state(path: Path, extra: str) -> None:
-    """在 run_state.json 末尾的 `}` 之前接上 extra（原样的一段 JSON 文本）。"""
-    text = path.read_bytes().decode("utf-8").rstrip()
-    assert text.endswith("}")
-    path.write_text(text[:-1] + extra + "}", encoding="utf-8")
+    """在 run_state.json 末尾的 `}` 之前接上 extra（原样的一段 JSON 文本）。记录先读成值，再照落盘的写法（`ensure_ascii=False,
+    indent=2`，末尾没有换行）写成 JSON 文字：对象的 JSON 文字以 `}` 结尾，去掉的最后一个字符就是它。"""
+    record = json_doc(path.read_bytes().decode("utf-8"), end="").value
+    path.write_text(json.dumps(record, ensure_ascii=False, indent=2)[:-1] + extra + "}", encoding="utf-8")
 
 
 # 按标准 JSON 读不成的运行态（ADR 0037 决策 7「读的一方」的「标准 JSON」条）：id →（在末尾的 `}` 之前接上的一段原样 JSON 文本，读不出的
@@ -11078,11 +11003,6 @@ def _no_such_profile_env(tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
 
 
-def _assert_identity_error(capsys) -> None:
-    err = capsys.readouterr().err
-    assert "AWS 身份不可用" in err and _NO_SUCH_PROFILE in err and "Traceback" not in err
-
-
 # profile 读不出来时标准错误的最后一句：说明之后接 botocore 的 ProfileNotFound 的原句
 _IDENTITY_ERR_FOR_NO_SUCH_PROFILE = (
     "AWS 身份不可用：--profile / AWS_PROFILE / 配置文件 [common] profile 指定的 profile 读不出来，或凭证链不可用："
@@ -11211,19 +11131,6 @@ def _seed_listing_fixture(root: Path) -> None:
     _seed_raw_run_state(root, "20261110T040000Z-c00002",
                         json.dumps({"run_id": "20261110T040000Z-c00002", "status": "paused", "jobs": []}))
     (root / "20261110T030000Z-d00001").mkdir()  # 没有 run_state.json：不是 run 目录，跳过
-
-
-def _list_runs_json(capsys, *argv) -> dict:
-    """执行一次 `gherkai list-runs <argv> --json`：核对以 0 结束、标准错误为空，返回标准输出读出的那一份文档。"""
-    got = cli_exit(["list-runs", *argv, "--json"])
-    assert (got.code, got.err) == (0, "")
-    return json_doc(got.out).value
-
-
-def _table_row(out: str, run_id: str) -> list[str]:
-    """人读表格里 run_id 所在那一行的各格（去掉框线与两侧空白）。"""
-    line = next(ln for ln in out.splitlines() if run_id in ln)
-    return [c.strip() for c in line.split("│")[1:-1]]
 
 
 # `_seed_listing_fixture` 搭下的各个 run 在本机 list-runs --json 里的整份一项，按 run_id 取（期限取自提交记录，开始时刻是 `_seed_run`

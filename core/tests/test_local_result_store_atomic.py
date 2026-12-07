@@ -2,28 +2,31 @@
 
 `explain` 在 run 执行中读已结束 job 的明细（ADR 0042 决策四「未终态的 run」段），读者是另一个进程，写面没有跨进程锁，靠同目录 tmp 加
 rename 的原子写（ADR 0030 决定三「local 三个写面一律原子写」框）。按标识保存之后，读者只读被点名的那一份，能与它重叠的写只剩同一次
-保存的重试：同一个标识再存一次即覆盖。这里用同一个标识反复保存，造出写与读重叠的窗口。
+保存的重试：同一个标识再存一次即覆盖。这里用同一个标识反复保存，造出写与读重叠的窗口。保存过一份之后，读者也不会读不到这个文件。
 
 真起子进程读、不 mock（绿≠对：进程间文件可见性是 mock 之外的真实行为）。对照实验（同一读者 + `write_text`
 写法）在本机能稳定观测到读到空文件，故本用例对「回退成 write_text」有判别力。
 """
 from __future__ import annotations
 
-import json
-import subprocess
 import sys
+from pathlib import Path
 
 from gherkai_core.adapters.result_store.local import LocalResultStore
 from gherkai_core.model import Job, JobResult, ReportRef, ScenarioResult, Status, StepResult
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import json_lines, matching, running_process  # noqa: E402
+
 _READER = r"""
 import json, sys, pathlib
 p = pathlib.Path(sys.argv[1]); stop = pathlib.Path(sys.argv[2])
-reads = empty = unparsable = 0
+reads = missing = empty = unparsable = 0
 while not stop.exists():
     try:
         raw = p.read_text(encoding="utf-8")
     except FileNotFoundError:
+        missing += 1
         continue
     reads += 1
     if raw == "":
@@ -33,7 +36,7 @@ while not stop.exists():
         json.loads(raw)
     except ValueError:
         unparsable += 1
-print(json.dumps({"reads": reads, "empty": empty, "unparsable": unparsable}))
+print(json.dumps({"reads": reads, "missing": missing, "empty": empty, "unparsable": unparsable}))
 """
 
 _SCOPE = "features/checkout.feature:12"
@@ -77,18 +80,17 @@ def test_concurrent_reader_never_sees_torn_job_result(tmp_path):
     path = jobs_dir / f"{_RESULT_ID}.json"
     assert path.stat().st_size > 20_000, path.stat().st_size  # 单文件够大才有撞窗机会（否则用例无判别力）
     stop = tmp_path / "stop"
-    reader = subprocess.Popen([sys.executable, "-c", _READER, str(path), str(stop)],
-                              stdout=subprocess.PIPE, text=True)
-    try:
+    with running_process([sys.executable, "-c", _READER, str(path), str(stop)]) as reader:
         for tick in range(1, 300):
             store.save_job_result(run_id, _RESULT_ID, _big_job_result(tick))  # 同一个标识反复保存：每次都覆盖同一个文件
-    finally:
         stop.touch()
-        out, _ = reader.communicate(timeout=30)
-    stats = json.loads(out)
-    assert stats["reads"] >= 10, stats  # 读者确实在写的期间反复读到了（否则本用例空转）
-    assert stats["empty"] == 0, stats       # truncate 窗口：write_text 写法在此处会计出非 0
-    assert stats["unparsable"] == 0, stats  # 半截 JSON
+        got = reader.wait()
+    # 读到的次数随两个进程的调度而变，用例固定不了：只核读者确实在写的期间反复读到了（否则本用例空转）。读者起动之前文件已经保存过
+    # 一份，读不到文件（missing）是先删去再写的窗口；空文件是 truncate 窗口（write_text 写法在此处会计出非 0），读不成 JSON 的是
+    # 半截的内容
+    assert (got.code, json_lines(got.out), got.err) == (
+        0, [{"reads": matching("不少于 10 的整数", lambda n: type(n) is int and n >= 10), "missing": 0, "empty": 0,
+             "unparsable": 0}], "")
     # 读回是最后一次写的完整态；目录里只有这一个文件，没有 tmp 残留
     assert store.load_job_result(run_id, _RESULT_ID).session_id == "s-299"
     assert [p.name for p in sorted(jobs_dir.iterdir())] == [path.name]

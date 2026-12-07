@@ -9,28 +9,13 @@
 运行（从 repo 根）：uv run pytest -q engines/novaact/tests/test_capabilities.py
 """
 import json
-import os
-import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cli" / "tests"))
-from _exits import WorkerExit, novaact_worker_exit, worker_env  # noqa: E402
+from _exits import KEEP_OPEN, WorkerExit, novaact_worker_exit, running_process, worker_env  # noqa: E402
 
 _CMD = [sys.executable, "-m", "gherkai_worker_novaact", "--capabilities"]
-
-
-def _clean_env(**extra: str) -> dict:
-    """子进程 env：保留运行必需项，剥掉 GHERKAI_* / AWS_* / NOVA_*（含本机 region 与凭证落点）。
-
-    剥 AWS 是断言的一部分——「不建会话、零费用」在这个 env 下若被违背（起 Workflow / AgentCore 会话）
-    必然失败或挂起，退出码 0 才成立。
-    """
-    keep = ("PATH", "PYTHONPATH", "PYTHONHOME", "HOME", "TMPDIR", "LANG", "LC_ALL", "SYSTEMROOT", "VIRTUAL_ENV")
-    env = {k: v for k, v in os.environ.items() if k in keep}
-    env["AWS_EC2_METADATA_DISABLED"] = "true"  # 别让 boto 去问实例元数据（无凭证时那是几秒挂等）
-    env.update(extra)
-    return env
 
 
 def _self_description(min_grace_s: int, model_id: str = "nova-act-v1.0") -> str:
@@ -105,20 +90,11 @@ def test_does_not_read_stdin():
 
     （`subprocess.run(input=…)` 证不到：communicate 会立刻关写端，读到 EOF 也「不阻塞」。）
     """
-    read_fd, write_fd = os.pipe()
-    proc = subprocess.Popen(_CMD, stdin=read_fd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            env=_clean_env(NOVA_ACT_TIMEOUT_S="7"))
-    os.close(read_fd)
-    try:
-        out, err = proc.communicate(timeout=30)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.communicate()
-        raise AssertionError("--capabilities 阻塞在 stdin 上（契约是不读 stdin）")
-    finally:
-        os.close(write_fd)
+    # 标准输入的写端留在句柄上、直到子进程结束都不关；30 秒之内没有结束（阻塞在标准输入上）时 wait 结束它、让用例失败
+    with running_process(_CMD, stdin=KEEP_OPEN, env=worker_env(NOVA_ACT_TIMEOUT_S="7")) as proc:
+        got = proc.wait(timeout=30)
     # 子进程的环境里没有 NOVA_GRACE_MARGIN_S，margin 取缺省的 30
-    assert (proc.returncode, out.decode("utf-8"), err.decode("utf-8")) == (0, _self_description(37), "")
+    assert got == WorkerExit(0, _self_description(37), "")
 
 
 def test_list_deterministic_flag_no_longer_recognized():

@@ -32,20 +32,18 @@ from pathlib import Path
 import pytest
 
 import gherkai_cli.__main__ as m
-from gherkai_core import run_deadline
 from gherkai_core.adapters.run_store import run_dir
 from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.model import Job, JobResult, Scenario, Status, Step
 from gherkai_core.schedule import Execution
-from gherkai_core.serialize import instant_from_iso, instant_to_iso
+from gherkai_core.serialize import instant_to_iso
 from gherkai_runtime import compose, detached, handoff
 from gherkai_runtime import tunnel as gtunnel
 
 from _backend_data_versions import stub_backend_data_versions, with_interface
-from _exits import (  # noqa: E402,F401
-    aws_requests, AwsRequest, call_exit, CallExit, cli_exit, Dir, Exit, File, file_ops, FileOp, json_doc, json_lines,
-    lambda_exit, LambdaExit, Link, Logged, main_exit, matching, matching_text, outcome, parse_output, process_exit,
-    Raised, Spawn, spawns, Table, Tree, tree, typed, WorkerExit,
+from _exits import (
+    call_exit, CallExit, cli_exit, Dir, Exit, File, json_doc, KEEP_OPEN, matching, matching_text, parse_output, process_exit,
+    raised_exit, Raised, running_process, tree, Tree, typed, wait_for_path, WorkerExit,
 )
 from _inline_children import daemon_logs, inline_children  # noqa: F401 —— 夹具：后台进程在线程里执行
 from test_backend_cloud import (
@@ -514,16 +512,6 @@ def _raise_signal_at(when: str, monkeypatch, signum: int = signal.SIGINT) -> Non
         monkeypatch.setattr(os, "rename", rename)
 
 
-def _assert_ended_by_the_interrupt(reports: Path) -> None:
-    """建 run 之后、开始执行之前被中断的那个 run：由前台进程自己按说明表「使用方中断」一行结束（全部 job 记 skipped，run 记 aborted
-    与那一句），报告已生成；没有留下暂存目录。"""
-    assert os.listdir(reports) == [FIXED_RUN_ID]
-    state = LocalRunStore(reports).load_run_state(FIXED_RUN_ID)
-    assert (state.status, state.message) == (Status.ABORTED, "收到中断信号，余下的 job 不再启动")
-    assert [(js.status, js.message) for js in state.jobs.values()] == [(Status.SKIPPED, "收到中断信号，本 job 没有启动")]
-    assert state.ended_at is not None and (reports / FIXED_RUN_ID / "index.html").is_file()
-
-
 def _ended_by_the_interrupt_line(reports) -> str:
     return (f"已停止：run {FIXED_RUN_ID} 已因中断记为已结束，没有 job 开始执行；"
             f"可用 gherkai status {FIXED_RUN_ID} --backend local --report-dir {reports} 查看。")
@@ -837,7 +825,7 @@ def test_two_faults_at_the_end_write_after_an_interrupt_before_execution_name_th
 
 
 def test_a_value_error_at_the_end_write_after_an_interrupt_before_execution_that_is_not_about_the_record_goes_through(
-        tmp_path, monkeypatch, capsys):
+        tmp_path, monkeypatch):
     """建 run 之后被中断、那次结束写抛出值错误，而运行态照样读得出（run 停在 pending）：不是「运行态读不出」，main 原样抛出它，stderr 在
     plan 的进度行之后不打那一句，标准输出为空；是不是这一种按记录里的事实判断，不按异常的类型猜。记录是建 run 时写下的样子：run 与
     唯一的 job 都是 pending，没有认领、没有会话。"""
@@ -852,9 +840,8 @@ def test_a_value_error_at_the_end_write_after_an_interrupt_before_execution_that
     monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("启动第一个 job 之前已收到中断时不该调用 schedule"))
     reports = tmp_path / "reports"
     feat = _write_feature(tmp_path)
-    raised = outcome(cli_exit, ["run", str(feat), "--report-dir", str(reports)])
-    cap = capsys.readouterr()
-    assert (raised, cap.out, cap.err) == (Raised(ValueError, "not about the record"), "", _plan_lines(feat))
+    assert raised_exit(m.main, ["run", str(feat), "--report-dir", str(reports)]) == CallExit(
+        Raised(ValueError, "not about the record"), "", _plan_lines(feat))
     assert json_doc((reports / FIXED_RUN_ID / "run_state.json").read_bytes().decode("utf-8"), end="") == {
         "run_id": FIXED_RUN_ID, "status": "pending", "started_at": "2030-01-02T03:04:05+00:00", "claim_count": 0,
         "jobs": [{"scope_id": f"{feat}:2", "status": "pending", "session_id": None}]}
@@ -1788,15 +1775,15 @@ def test_background_entry_exits_2_silently_when_submit_left_before_handing_the_i
     """后台进程读输入时读到文件结束（submit 在交完输入之前已不在）：不输出、不回报，以退出码 2 结束。真的以 `-P` 启动子进程。"""
     report_r, report_w = os.pipe()
     try:
-        proc = subprocess.run([sys.executable, "-P", "-m", "gherkai_cli", entry, "--report-fd", str(report_w)],
-                              stdin=subprocess.DEVNULL, capture_output=True, pass_fds=(report_w,), timeout=120)
+        got = process_exit([sys.executable, "-P", "-m", "gherkai_cli", entry, "--report-fd", str(report_w)],
+                           pass_fds=(report_w,))
     finally:
         os.close(report_w)
     try:
         reported = os.read(report_r, 4096)
     finally:
         os.close(report_r)
-    assert (proc.returncode, proc.stdout, proc.stderr, reported) == (2, b"", b"", b"")
+    assert (got, reported) == (WorkerExit(2, "", ""), b"")
 
 
 # 交接的一行读不出的几种（ADR 0037 决策 7「标准 JSON」条：读不成的归这个读入口已有的「读不出」一类，说明照实写是哪一种；文法合法而读不成
@@ -1836,16 +1823,15 @@ def test_background_entry_reports_why_when_the_input_from_submit_cannot_be_read(
     data, said = _UNREADABLE_HANDOFF_LINES[line]
     report_r, report_w = os.pipe()
     try:
-        proc = subprocess.run([sys.executable, "-P", "-m", "gherkai_cli", entry, "--report-fd", str(report_w)],
-                              input=data, capture_output=True, pass_fds=(report_w,), timeout=120)
+        got = process_exit([sys.executable, "-P", "-m", "gherkai_cli", entry, "--report-fd", str(report_w)],
+                           stdin=data, pass_fds=(report_w,))
     finally:
         os.close(report_w)
     try:
         reported = _read_to_eof(report_r)
     finally:
         os.close(report_r)
-    assert (proc.returncode, proc.stdout, proc.stderr, reported) == (
-        2, b"", b"", _UNREADABLE_INPUT_REPORTS[entry].format(said=said).encode("utf-8"))
+    assert (got, reported) == (WorkerExit(2, "", ""), _UNREADABLE_INPUT_REPORTS[entry].format(said=said).encode("utf-8"))
 
 
 # 替身的后台进程：真实子进程，读完 submit 经标准输入交来的那一行，把 argv[2]（十六进制）这些字节写进回报管道（argv[1] 是它的描述符号）。
@@ -1971,37 +1957,25 @@ def test_cloud_submit_stops_waiting_for_a_daemon_that_does_not_exit_after_an_unr
 def test_background_entry_is_ended_by_the_signal_even_when_the_parent_ignores_or_blocks_it(entry, signum, inherited):
     """启动方把这个信号设成了忽略（如经 nohup 启动的 submit 之于 SIGHUP），或屏蔽着它，后台进程继承了这份处置或屏蔽字：入口进门即
     设成缺省处置并解除屏蔽，对它发这个信号即结束它。SIGINT 同样按缺省处置结束进程，不在解释器里变成中断：标准错误为空，没有回溯、
-    没有 KeyboardInterrupt。真实进程、真实信号：父进程先设忽略或屏蔽再启动，标准输入保持打开、不交输入（后台进程停在读输入，不起
-    隧道）；入口设好处置之前到达的信号会被忽略或挂起，所以每 0.2 秒发一次，直到它退出或到 10 秒。"""
+    没有 KeyboardInterrupt。真实进程、真实信号：后台进程以忽略或屏蔽这个信号的状态启动（与继承自启动方的相同），在新的会话里，标准
+    输入保持打开、不交输入（后台进程停在读输入，不起隧道）；入口设好处置之前到达的信号会被忽略或挂起，所以每 0.2 秒发一次，直到它退出
+    或到 10 秒。"""
     report_r, report_w = os.pipe()
-    stdin_r, stdin_w = os.pipe()
-    if inherited == "ignored":
-        previous = signal.signal(signum, signal.SIG_IGN)
-        restore = lambda: signal.signal(signum, previous)  # noqa: E731
-    else:
-        before = signal.pthread_sigmask(signal.SIG_BLOCK, {signum})
-        restore = lambda: signal.pthread_sigmask(signal.SIG_SETMASK, before)  # noqa: E731
     try:
-        proc = subprocess.Popen([sys.executable, "-P", "-m", "gherkai_cli", entry, "--report-fd", str(report_w)],
-                                stdin=stdin_r, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(report_w,),
-                                start_new_session=True)
+        with running_process([sys.executable, "-P", "-m", "gherkai_cli", entry, "--report-fd", str(report_w)],
+                             stdin=KEEP_OPEN, pass_fds=(report_w,), start_new_session=True,
+                             ignored=(signum,) if inherited == "ignored" else (),
+                             blocked=(signum,) if inherited == "blocked" else ()) as proc:
+            os.close(report_w)
+            deadline = time.monotonic() + 10
+            while proc.running and time.monotonic() < deadline:
+                proc.send(signum)
+                time.sleep(0.2)
+            proc.close_stdin()  # 没有被信号结束的，读到文件结束即以 2 退出
+            got = proc.wait(timeout=60)
     finally:
-        restore()
-        os.close(report_w)
-        os.close(stdin_r)
-    try:
-        deadline = time.monotonic() + 10
-        while proc.poll() is None and time.monotonic() < deadline:
-            proc.send_signal(signum)
-            try:
-                proc.wait(0.2)
-            except subprocess.TimeoutExpired:
-                pass
-    finally:
-        os.close(stdin_w)  # 没有被信号结束的，读到文件结束即以 2 退出
-        out, err = proc.communicate(timeout=60)
         os.close(report_r)
-    assert (proc.returncode, out, err) == (-signum, b"", b"")
+    assert got == WorkerExit(-signum, "", "")
 
 
 def test_building_the_parser_does_not_import_the_tunnel_sdk():
@@ -2010,38 +1984,6 @@ def test_building_the_parser_does_not_import_the_tunnel_sdk():
     code = ("import sys, gherkai_runtime.tunnel, gherkai_cli.__main__ as m; m._build_parser(); "
             "print('ngrok' in sys.modules)")
     assert process_exit([sys.executable, "-c", code]) == WorkerExit(0, "False\n", "")
-
-
-class _Fd0:
-    """把一条真实管道的读端接到本进程的 fd 0（测试结束时恢复）；`write` / `close_writer` 操作写端，关闭只做一次。"""
-
-    def __init__(self) -> None:
-        r, self._w = os.pipe()
-        self._saved = os.dup(0)
-        os.dup2(r, 0)
-        os.close(r)
-
-    def write(self, data: bytes) -> None:
-        assert handoff.write_all(self._w, data)
-
-    def close_writer(self) -> None:
-        if self._w is not None:
-            w, self._w = self._w, None
-            os.close(w)
-
-    def restore(self) -> None:
-        self.close_writer()
-        os.dup2(self._saved, 0)
-        os.close(self._saved)
-
-
-@pytest.fixture
-def fd0():
-    pipe = _Fd0()
-    try:
-        yield pipe
-    finally:
-        pipe.restore()
 
 
 def _bytes_on_stdout_after(note):
@@ -2053,15 +1995,15 @@ def _bytes_on_stdout_after(note):
     return call
 
 
-def test_tunnel_watch_entry_holds_the_tunnel_until_stdin_closes_and_installs_no_signal_handler(fd0, tunnel_service,
-                                                                                               monkeypatch, capfd):
+def test_tunnel_watch_entry_holds_the_tunnel_until_stdin_closes_and_installs_no_signal_handler(tunnel_service, monkeypatch):
     """`_tunnel_watch` 入口：回报描述符设为不可继承，从 fd 0 读输入、交给守护进程的主体（记日志的一句经 `_tunnel_watch_note`）；主体
     按交来的 origin 与到点时刻起隧道，回报公网地址与预热地址，之后标准输入开着时一直持有会话，submit 没有交出 run 标识就关闭了标准输入
     时关闭会话、以 0 返回。入口不装信号处理器：SIGTERM、SIGHUP、SIGINT 都是缺省处置（ADR 0035 决策 3）。标准输入是一条真实管道、写端
     在用例手里：用例读到回报之后过 0.3 秒才关闭写端，回报之后不等标准输入就关闭会话的话，这时会话已经关闭。"""
     report_r, report_w = os.pipe()
     os.set_inheritable(report_w, True)
-    fd0.write(handoff.encode_watch_input(handoff.WatchInput(
+    stdin_r, stdin_w = os.pipe()
+    assert handoff.write_all(stdin_w, handoff.encode_watch_input(handoff.WatchInput(
         local_origin=ORIGIN, tunnel_provider="ngrok", closes_at=instant_to_iso(FAR_FUTURE), runs_table="T",
         region="us-east-1", profile=None)))
     seen_before_closing_stdin: list = []
@@ -2072,7 +2014,7 @@ def test_tunnel_watch_entry_holds_the_tunnel_until_stdin_closes_and_installs_no_
             data += chunk
         time.sleep(0.3)
         seen_before_closing_stdin.append((data, list(tunnel_service.events)))
-        fd0.close_writer()
+        os.close(stdin_w)
 
     reader = threading.Thread(target=read_report_then_close_stdin, daemon=True)
     reader.start()
@@ -2086,21 +2028,21 @@ def test_tunnel_watch_entry_holds_the_tunnel_until_stdin_closes_and_installs_no_
 
     monkeypatch.setattr(tunnel_host, "hold_tunnel_for_cloud_run", spy_hold)
     try:
-        rc = m.main(["_tunnel_watch", "--report-fd", str(report_w)])
+        got = cli_exit(["_tunnel_watch", "--report-fd", str(report_w)], stdin=stdin_r)
         reader.join(5)
         inheritable = os.get_inheritable(report_w)
     finally:
         os.close(report_w)
+        os.close(stdin_r)
     try:
         after_the_report = _read_to_eof(report_r)
     finally:
         os.close(report_r)
-    cap = capfd.readouterr()
     report = (f'{{"public_url":"{PUBLIC}","warmup_url":"{PUBLIC}/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token={TOKEN}",'
               '"exit_code":0,"message":null}\n').encode("utf-8")
     # 读到回报、标准输入还开着时只起了隧道；回报管道上此后没有别的字节
-    assert (rc, cap.out, cap.err, inheritable, seen_before_closing_stdin, after_the_report) == (
-        0, "", "", False, [(report, [("start", FAR_FUTURE)])], b"")
+    assert (got, inheritable, seen_before_closing_stdin, after_the_report) == (
+        Exit(0, "", ""), False, [(report, [("start", FAR_FUTURE)])], b"")
     assert (tunnel_service.events, tunnel_service.starts) == (
         [("start", FAR_FUTURE), ("close",)], [{"local_origin": ORIGIN, "closes_at": FAR_FUTURE, "timeout_s": 20.0}])
     [note] = notes_given   # 交给主体记日志的那一句：写一行、以 `tunnel-watch: ` 开头、到标准输出，返回之前已经冲刷
@@ -2119,8 +2061,7 @@ def test_tunnel_watch_note_writes_one_prefixed_line_to_stdout():
         len(ended.encode("utf-8")), ended, "")
 
 
-def test_reconcile_entry_reads_its_input_from_stdin_and_reports_a_tunnel_failure(tmp_path, fd0, tunnel_service, monkeypatch,
-                                                                                 capfd):
+def test_reconcile_entry_reads_its_input_from_stdin_and_reports_a_tunnel_failure(tmp_path, tunnel_service, monkeypatch):
     """`_reconcile` 入口：回报描述符设为不可继承，从 fd 0 读输入、交给后台推进进程的主体；主体按交来的 origin 起隧道，起隧道失败时回报
     那一句与退出码 2，不建 run。标准输入是一条真实管道，写端在入口执行期间一直开着：入口读完那一行就往下走。"""
     tunnel_service.start_error = gtunnel.TunnelError("隧道没有建成：x。")
@@ -2128,24 +2069,26 @@ def test_reconcile_entry_reads_its_input_from_stdin_and_reports_a_tunnel_failure
     job = Job(scope_id="s", scope_name="s", engine="novaact", timeout_s=300.0,
               scenarios=(Scenario(id="t.feature:2", name="s", steps=(Step(0, "When", f"打开 {ORIGIN}/login"),)),))
     reports = tmp_path / "reports"
-    fd0.write(handoff.encode_advancer_input(handoff.AdvancerInput(
+    stdin_r, stdin_w = os.pipe()
+    assert handoff.write_all(stdin_w, handoff.encode_advancer_input(handoff.AdvancerInput(
         jobs=(job,), steps_dir=None, max_concurrency=1, per_job_tail_s=310.0, expose_local=ORIGIN,
         tunnel_provider="ngrok", region="us-east-1", profile=None, report_dir=str(reports))))
     report_r, report_w = os.pipe()
     os.set_inheritable(report_w, True)
     try:
-        rc = m.main(["_reconcile", "--report-fd", str(report_w)])
+        got = cli_exit(["_reconcile", "--report-fd", str(report_w)], stdin=stdin_r)
         inheritable = os.get_inheritable(report_w)
     finally:
         os.close(report_w)
+        os.close(stdin_w)
+        os.close(stdin_r)
     try:
         reported = _read_to_eof(report_r)
     finally:
         os.close(report_r)
-    cap = capfd.readouterr()
     # 进门即设为不可继承：之后起的 worker 拿不到回报写端
-    assert (rc, cap.out, cap.err, reported, inheritable) == (
-        2, "", "", '{"run_id":null,"public_url":null,"exit_code":2,"message":"隧道没有建成：x。"}\n'.encode("utf-8"), False)
+    assert (got, reported, inheritable) == (
+        Exit(2, "", ""), '{"run_id":null,"public_url":null,"exit_code":2,"message":"隧道没有建成：x。"}\n'.encode("utf-8"), False)
     # 到点时刻是运行期限 03:29:15 加 300 秒
     assert tunnel_service.starts == [
         {"local_origin": ORIGIN, "closes_at": datetime(2030, 1, 2, 3, 34, 15, tzinfo=timezone.utc), "timeout_s": 20.0}]
@@ -2763,21 +2706,13 @@ def _lock_state_of(path: Path) -> run_dir.LockState:
         os.close(fd)
 
 
-def _wait_for_file(path: Path, proc: subprocess.Popen, what: str) -> None:
-    deadline = time.monotonic() + 60
-    while not path.exists():
-        assert proc.poll() is None, proc.communicate()
-        assert time.monotonic() < deadline, f"子进程没有在时限内{what}"
-        time.sleep(0.02)
-
-
-def _signal_while_paused(proc: subprocess.Popen, held: Path, release: Path) -> None:
-    """子进程停在某一步里时对它发 SIGINT：等一会儿让信号送达，核对它没有因此退出（处理器只记下、不打断这一步）、held 上的锁仍被持有，
-    再放行。"""
+def _signal_while_paused(proc, held: Path, release: Path) -> None:
+    """子进程（`running_process` 的句柄）停在某一步里时对它发 SIGINT：等一会儿让信号送达，核对它没有因此退出（处理器只记下、不打断
+    这一步）、held 上的锁仍被持有，再放行。"""
     assert _lock_state_of(held) is run_dir.LockState.HELD
-    proc.send_signal(signal.SIGINT)
+    proc.send(signal.SIGINT)
     time.sleep(0.5)
-    assert proc.poll() is None, "收到的 SIGINT 打断了正在做的一步"
+    assert proc.running, "收到的 SIGINT 打断了正在做的一步"
     assert _lock_state_of(held) is run_dir.LockState.HELD
     release.touch()
 
@@ -2848,27 +2783,21 @@ def test_a_real_ctrl_c_while_creating_the_run_is_handled_after_the_run_is_create
     reports = tmp_path / "reports"
     feat = _write_feature(tmp_path)
     launched = datetime.now(timezone.utc)
-    proc = subprocess.Popen(
-        [sys.executable, "-P", "-c", _INTERRUPTED_CREATE_DRIVER, points, str(tmp_path), str(feat), str(Path(__file__).parent),
-         FIXED_RUN_ID],
-        cwd=tmp_path, env=_isolated_child_env(tmp_path), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    try:
+    with running_process(
+            [sys.executable, "-P", "-c", _INTERRUPTED_CREATE_DRIVER, points, str(tmp_path), str(feat),
+             str(Path(__file__).parent), FIXED_RUN_ID],
+            cwd=tmp_path, env=_isolated_child_env(tmp_path)) as proc:
         for n, point in enumerate(points.split(","), start=1):
-            _wait_for_file(tmp_path / f"ready-{n}", proc, f"停到第 {n} 个停点")
+            wait_for_path(tmp_path / f"ready-{n}", timeout=60)   # 停到第 n 个停点
             if n == 1:
                 first_paused = datetime.now(timezone.utc)
             [name] = os.listdir(reports)
             assert name.startswith(run_dir.STAGING_PREFIX) if point == "before-rename" else name == FIXED_RUN_ID
             last_released = datetime.now(timezone.utc)
             _signal_while_paused(proc, reports / name, tmp_path / f"release-{n}")
-        out, err = proc.communicate(timeout=60)
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.communicate()
+        got = proc.wait(timeout=60)
     finished = datetime.now(timezone.utc)
-    assert (proc.returncode, out.decode("utf-8"), err.decode("utf-8")) == (
-        130, "", _plan_lines(feat) + _ended_by_the_interrupt_line(reports) + "\n")
+    assert got == WorkerExit(130, "", _plan_lines(feat) + _ended_by_the_interrupt_line(reports) + "\n")
     # 建 run 与结束写在真实子进程里取墙钟，记下的两个时刻固定不了，按要素比：建 run 读钟在进程启动之后、第一个停点之前，结束写读钟
     # 在最后一次放行之后、进程结束之前（前一段整个在后一段之前，结束时刻因此晚于开始时刻）
     assert _interrupt_end_written(reports) == ([FIXED_RUN_ID], {
@@ -2923,33 +2852,23 @@ def test_a_real_sigint_while_the_advancer_creates_the_run_ends_it_and_leaves_the
         jobs=(job,), steps_dir=None, max_concurrency=1, per_job_tail_s=310.0, expose_local=None,
         tunnel_provider="ngrok", region="us-east-1", profile=None, report_dir=str(reports)))
     report_r, report_w = os.pipe()
-    stdin_r, stdin_w = os.pipe()
     launched = datetime.now(timezone.utc)
     try:
-        proc = subprocess.Popen([sys.executable, "-P", "-m", "gherkai_cli", "_reconcile", "--report-fd", str(report_w)],
-                                stdin=stdin_r, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(report_w,),
-                                start_new_session=True, cwd=tmp_path, env=env)
-    finally:
-        os.close(report_w)
-        os.close(stdin_r)
-    try:
-        assert handoff.write_all(stdin_w, line)
-        _wait_for_file(pause / "paused", proc, "停到建 run 的调用里")
-        [staging] = os.listdir(reports)
-        assert staging.startswith(run_dir.STAGING_PREFIX)
-        assert _lock_state_of(reports / staging) is run_dir.LockState.HELD
-        proc.send_signal(signal.SIGINT)
-        out, err = proc.communicate(timeout=20)  # 被信号结束即刻返回；停在建 run 里没有结束的，到时限报出
+        with running_process([sys.executable, "-P", "-m", "gherkai_cli", "_reconcile", "--report-fd", str(report_w)],
+                             stdin=KEEP_OPEN, pass_fds=(report_w,), start_new_session=True, cwd=tmp_path, env=env) as proc:
+            os.close(report_w)
+            proc.write(line)
+            wait_for_path(pause / "paused", timeout=60)   # 停到建 run 的调用里
+            [staging] = os.listdir(reports)
+            assert staging.startswith(run_dir.STAGING_PREFIX)
+            assert _lock_state_of(reports / staging) is run_dir.LockState.HELD
+            proc.send(signal.SIGINT)
+            got = proc.wait(timeout=20)  # 被信号结束即刻返回；停在建 run 里没有结束的，到时限由辅助结束它、让用例失败
         reported = handoff.read_line(report_r)
     finally:
-        (pause / "release").touch()  # 没有被信号结束的，放行之后照常执行，下面的断言报出
-        if proc.poll() is None:
-            proc.kill()
-            proc.communicate()
-        os.close(stdin_w)
         os.close(report_r)
     finished = datetime.now(timezone.utc)
-    assert (proc.returncode, out.decode("utf-8"), err.decode("utf-8"), reported) == (-signal.SIGINT, "", "", b"")
+    assert (got, reported) == (WorkerExit(-signal.SIGINT, "", ""), b"")
     # run 标识与建 run 的时刻在后台推进进程里随机生成或取墙钟，固定不了，按要素比：run 标识按形态比，两个时刻落在这个进程的执行期间，
     # 期限比创建时刻晚 1510 秒（这个 job 的预算 300 秒、交来的每 job 尾段 310 秒与一次性余量 900 秒）；发行版本是同一个解释器装好的
     # 包元数据里的那一个
@@ -2988,25 +2907,24 @@ def test_ctrl_c_after_the_run_id_is_written_does_not_change_the_result(backend, 
     hold_r, hold_w = os.pipe()
     launched = datetime.now(timezone.utc)
     try:
-        proc = subprocess.Popen([sys.executable, str(_SUBMIT_DRIVER), backend, str(tmp_path), str(hold_r)],
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                pass_fds=(hold_r,), cwd=tmp_path)
-    finally:
-        os.close(hold_r)
-    try:
-        first = proc.stdout.readline()
-        if first:
-            proc.send_signal(signal.SIGINT)
+        with running_process([sys.executable, str(_SUBMIT_DRIVER), backend, str(tmp_path), str(hold_r)],
+                             pass_fds=(hold_r,), cwd=tmp_path) as proc:
+            os.close(hold_r)
+            proc.wait_line("stdout")   # 第一行写出、提交进程停在放行描述符上
+            proc.send(signal.SIGINT)
             time.sleep(0.2)  # 让信号在放行之前送达
+            os.close(hold_w)  # 放行：提交进程读到文件结束，从写出的那一步接着执行
+            hold_w = None
+            got = proc.wait(timeout=60)
     finally:
-        os.close(hold_w)  # 放行：提交进程读到文件结束，从写出的那一步接着执行
-    rest, err = proc.communicate(timeout=60)
+        if hold_w is not None:
+            os.close(hold_w)
     finished = datetime.now(timezone.utc)
     reports = tmp_path / "reports"
     submitted = (f"plan: 1 job(s)  (default_engine=novaact)\n{ESTABLISHED}\n"
                  f"已提交（本机后台推进中）。查进度：gherkai status {FIXED_RUN_ID} --backend local --report-dir {reports}\n"
                  if backend == "local" else _cloud_submit_err_with_tunnel(tmp_path))
-    assert (proc.returncode, (first + rest).decode("utf-8"), err.decode("utf-8")) == (0, f"{FIXED_RUN_ID}\n", submitted)
+    assert got == WorkerExit(0, f"{FIXED_RUN_ID}\n", submitted)
     if backend == "local":
         from test_settle_runs import _between
 

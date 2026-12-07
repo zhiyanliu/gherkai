@@ -23,19 +23,12 @@ from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 # 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import Dir, Raised, WorkerExit, json_doc, outcome, process_exit, spawns, tree, typed  # noqa: E402
+from _exits import (Dir, Raised, WorkerExit, json_doc, outcome, process_exit, running_process, spawns, tree, typed,  # noqa: E402
+                    wait_for_path)
 
 
 # 命令行工具的发行版本：由调用点传给定位链与能力自述查询（ADR 0037 决策 7 开头一段），用例里取一个纯发行版本
 _CLI = "1.5.0"
-
-
-@pytest.fixture(autouse=True)
-def _host_without_owned_worker_env(monkeypatch):
-    """执行测试的机器上不带组合根拥有的 worker 环境变量（共用的测试环境只去掉其中的 GHERKAI_STEPS_DIR）：交给 worker 的环境相对本进程
-    环境的差量（见 `_env_change`）因此不随机器变。用例要宿主带着某一个时自己再设。"""
-    for key in ("GHERKAI_NO_ARTIFACTS", "GHERKAI_EXTRA_HTTP_HEADERS", "GHERKAI_SESSION_WARMUP_URL", "RUN_ID"):
-        monkeypatch.delenv(key, raising=False)
 
 
 # dev 环境里 midscene 恒走定位链第一级（env 覆写）——它没有已安装的 npm 包、也没有 PATH 上的 bin
@@ -2155,32 +2148,21 @@ def test_a_run_created_with_the_process_lock_holder_stays_locked_until_the_proce
     丢掉 store 与持有者的全部引用、做过垃圾回收之后，另一个进程按 run 目录的名字试拿仍得到「已被持有」，子进程被暂停期间也一样；
     子进程被 SIGKILL、回收之后 2 秒内即拿得到。子进程用宿主真实的文件系统类型做边界检查。"""
     root, ready = tmp_path / "reports", tmp_path / "ready"
-    proc = subprocess.Popen([sys.executable, "-I", "-c", _HOLDING_CREATOR, json.dumps({"root": str(root), "ready": str(ready)})],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    try:
-        deadline = time.monotonic() + 30
-        while not ready.exists():
-            if proc.poll() is not None:
-                raise AssertionError(proc.stderr.read())
-            assert time.monotonic() < deadline, "建 run 的子进程没有在时限内就绪"
-            time.sleep(0.01)
+    with running_process([sys.executable, "-I", "-c", _HOLDING_CREATOR, json.dumps({"root": str(root), "ready": str(ready)})]) as proc:
+        wait_for_path(ready, timeout=30)
         assert os.listdir(root) == ["r1"]
         assert _try_lock_by_name(root / "r1") is run_dir.LockState.HELD
-        os.kill(proc.pid, signal.SIGSTOP)
+        proc.send(signal.SIGSTOP)
         _, status = os.waitpid(proc.pid, os.WUNTRACED)
         assert os.WIFSTOPPED(status)
         assert _try_lock_by_name(root / "r1") is run_dir.LockState.HELD
-        os.kill(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=30)
-        deadline = time.monotonic() + 2.0
-        while _try_lock_by_name(root / "r1") is not run_dir.LockState.ACQUIRED:
-            assert time.monotonic() < deadline, "建 run 的进程被杀之后 2 秒内仍拿不到锁"
-            time.sleep(0.01)
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait(timeout=30)
-        proc.stderr.close()
+        proc.send(signal.SIGKILL)
+        got = proc.wait()
+    assert got == WorkerExit(-signal.SIGKILL, "", "")
+    deadline = time.monotonic() + 2.0
+    while _try_lock_by_name(root / "r1") is not run_dir.LockState.ACQUIRED:
+        assert time.monotonic() < deadline, "建 run 的进程被杀之后 2 秒内仍拿不到锁"
+        time.sleep(0.01)
 
 
 def test_build_cloud_stores_gives_the_bare_s3_result_store_without_save_retries():

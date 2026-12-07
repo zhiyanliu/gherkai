@@ -15,14 +15,13 @@ from __future__ import annotations
 import json
 import os
 import shlex
-import subprocess
 import sys
 
 import pytest
 
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
-from _exits import Table, Tree, WorkerExit, json_doc, parse_output, process_exit
+from _exits import KEEP_OPEN, Table, Tree, WorkerExit, json_doc, parse_output, process_bytes, process_exit, running_process
 
 # 假 worker：argv = <模式> <引擎> <旗标>。能力自述合约定，唯一一条确定性 step 的模式用代理项区间匹配一个基本平面之外的字符（不带 u
 # 标志的 JS 正则的写法，四个代理项各不成对），描述里也有一个不成对的代理项；匹配查询对每条 step 都答命中这一条。match_not_json 模式的
@@ -88,14 +87,13 @@ def gherkai_process(tmp_path):
 
 @pytest.fixture
 def cli(tmp_path):
-    """同上，返回 (退出码, 标准输出的字节, 标准错误的字节)。要按原始字节比的用例用它（latin-1 输出流上的人读输出与标准错误写出的
+    """同上，返回整份出口，两条流是原样的字节（`process_bytes`）。要按原始字节比的用例用它（latin-1 输出流上的人读输出与标准错误写出的
     字节不是 UTF-8），帮助那一条也用它（同一份帮助在 UTF-8 与 ASCII 输出流上逐码点对照）。"""
     script, env = _fake_worker_env(tmp_path)
 
-    def run(*argv: str, encoding: str = "utf-8", novaact_mode: str = "ok") -> tuple[int, bytes, bytes]:
-        proc = subprocess.run([sys.executable, "-P", "-m", "gherkai_cli", *argv], cwd=tmp_path, env=env(encoding, novaact_mode),
-                              capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
-        return proc.returncode, proc.stdout, proc.stderr
+    def run(*argv: str, encoding: str = "utf-8", novaact_mode: str = "ok") -> WorkerExit:
+        return process_bytes([sys.executable, "-P", "-m", "gherkai_cli", *argv], env=env(encoding, novaact_mode), cwd=tmp_path,
+                             timeout=120)
 
     return run
 
@@ -487,22 +485,15 @@ runpy.run_module("gherkai_cli", run_name="__main__", alter_sys=True)
 '''
 
 
-def _start_background(entry: str, env: dict) -> tuple[subprocess.Popen, int, int]:
-    """以 `entry` 启动一个后台进程（经驱动），返回 (进程, 它标准输入的写端, 回报管道的读端)；输出流的编码是 ASCII。"""
-    stdin_r, stdin_w = os.pipe()
-    report_r, report_w = os.pipe()
-    try:
-        proc = subprocess.Popen([sys.executable, "-P", "-c", _BACKGROUND_DRIVER, entry, "--report-fd", str(report_w)],
-                                stdin=stdin_r, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(report_w,),
-                                env=dict(env, PYTHONIOENCODING="ascii"))
-    finally:
-        os.close(stdin_r)
-        os.close(report_w)
-    return proc, stdin_w, report_r
+def _background(entry: str, env: dict, report_w: int):
+    """以 `entry` 起一个后台进程（经驱动）的 `running_process` 块：标准输入保持开着、由用例分次写，回报管道的写端交给它，输出流的编码
+    是 ASCII。"""
+    return running_process([sys.executable, "-P", "-c", _BACKGROUND_DRIVER, entry, "--report-fd", str(report_w)], stdin=KEEP_OPEN,
+                           pass_fds=(report_w,), env=dict(env, PYTHONIOENCODING="ascii"))
 
 
 def _background_env(tmp_path) -> dict:
-    """后台进程的环境：不继承宿主的 `PYTHONUTF8`（输出流编码由 `_start_background` 设下的 `PYTHONIOENCODING` 定），系统临时目录
+    """后台进程的环境：不继承宿主的 `PYTHONUTF8`（输出流编码由 `_background` 设下的 `PYTHONIOENCODING` 定），系统临时目录
     指到 tmp_path（守护进程的日志落在那里），时区固定（日志里的时刻按本机时间写）。gherkai 读的环境变量已由共用的测试环境去掉。"""
     env = {k: v for k, v in os.environ.items() if k != "PYTHONUTF8"}
     return dict(env, TMPDIR=str(tmp_path), TZ="Asia/Shanghai")
@@ -514,18 +505,23 @@ def test_tunnel_watch_daemon_writes_its_log_with_escapes_on_an_ascii_stream(tmp_
     from gherkai_runtime import handoff
 
     run_id, closes_at = "20300101T000000Z-aaaaaa", "2099-01-01T00:00:00+00:00"
-    proc, stdin_w, report_r = _start_background("_tunnel_watch", _background_env(tmp_path))
+    report_r, report_w = os.pipe()
     try:
-        assert handoff.write_all(stdin_w, handoff.encode_watch_input(handoff.WatchInput(
-            local_origin="http://localhost:3000", tunnel_provider="ngrok", closes_at=closes_at, runs_table="T",
-            region="us-east-1", profile=None)))
-        report = handoff.decode_watch_report(handoff.read_line(report_r))
-        assert handoff.write_all(stdin_w, f"{run_id}\n".encode("ascii"))
+        with _background("_tunnel_watch", _background_env(tmp_path), report_w) as proc:
+            os.close(report_w)
+            report_w = -1
+            proc.write(handoff.encode_watch_input(handoff.WatchInput(
+                local_origin="http://localhost:3000", tunnel_provider="ngrok", closes_at=closes_at, runs_table="T",
+                region="us-east-1", profile=None)))
+            report = handoff.decode_watch_report(handoff.read_line(report_r))
+            proc.write(f"{run_id}\n".encode("ascii"))
+            proc.close_stdin()
+            got = proc.wait(timeout=60)
     finally:
-        os.close(stdin_w)
-        os.close(report_r)
-    out, err = proc.communicate(timeout=60)
-    assert (proc.returncode, report.exit_code, out, err) == (0, 0, b"", b"")
+        for fd in (report_r, report_w):
+            if fd != -1:
+                os.close(fd)
+    assert (got, report.exit_code) == (WorkerExit(0, "", ""), 0)
     log = (tmp_path / f"gherkai-tunnel-watch-{run_id}.log").read_bytes().decode("ascii")
     assert log == _on_ascii(f"tunnel-watch: 隧道已建立，等待 run {run_id} 结束（最晚到 2099-01-01 08:00:00 关闭）\n"
                             f"tunnel-watch: run {run_id} 已结束（passed），隧道已关闭\n")
@@ -542,16 +538,21 @@ def test_reconcile_writes_its_log_with_json_escapes_on_an_ascii_stream(tmp_path)
     job = Job(scope_id="s", scope_name="s", engine="novaact", timeout_s=300.0,
               scenarios=(Scenario(id="t.feature:2", name="s", steps=(Step(0, "When", "x"),)),))
     reports = tmp_path / "reports"
-    proc, stdin_w, report_r = _start_background("_reconcile", _background_env(tmp_path))
+    report_r, report_w = os.pipe()
     try:
-        assert handoff.write_all(stdin_w, handoff.encode_advancer_input(handoff.AdvancerInput(
-            jobs=(job,), steps_dir=None, max_concurrency=1, per_job_tail_s=310.0, expose_local=None,
-            tunnel_provider="ngrok", region="us-east-1", profile=None, report_dir=str(reports))))
-        report = handoff.decode_advancer_report(handoff.read_line(report_r))
+        with _background("_reconcile", _background_env(tmp_path), report_w) as proc:
+            os.close(report_w)
+            report_w = -1
+            proc.write(handoff.encode_advancer_input(handoff.AdvancerInput(
+                jobs=(job,), steps_dir=None, max_concurrency=1, per_job_tail_s=310.0, expose_local=None,
+                tunnel_provider="ngrok", region="us-east-1", profile=None, report_dir=str(reports))))
+            report = handoff.decode_advancer_report(handoff.read_line(report_r))
+            proc.close_stdin()
+            got = proc.wait(timeout=60)
     finally:
-        os.close(stdin_w)
-        os.close(report_r)
-    out, err = proc.communicate(timeout=60)
-    assert (proc.returncode, report.exit_code, report.message, out, err) == (0, 0, None, b"", b"")
+        for fd in (report_r, report_w):
+            if fd != -1:
+                os.close(fd)
+    assert (got, report.exit_code, report.message) == (WorkerExit(0, "", ""), 0, None)
     log = (reports / report.run_id / "reconcile.log").read_bytes().decode("ascii")
     assert log == "\\u540e\\u53f0\\u63a8\\u8fdb\\uff1acaf\\u00e9 \\ud83d\\ude00 \\udc00\n"

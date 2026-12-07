@@ -12,10 +12,10 @@ job 写改回 running。
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import os
-import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -31,7 +31,7 @@ from gherkai_core.run_status import RUN_ENDINGS
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import Raised, json_doc, outcome, tree, typed  # noqa: E402
+from _exits import Raised, WorkerExit, json_doc, json_lines, matching, outcome, running_process, tree, typed  # noqa: E402
 
 _TIMEOUT_S = 120
 
@@ -89,28 +89,29 @@ elif role == "create":
 """
 
 
-def _run_together(tmp_path: Path, roles: list[dict]) -> list[str]:
-    """起与 roles 等数的子进程，全部就绪后同时放行；返回各进程 stdout 的最后一行（次序同 roles），任一进程非零退出即失败。"""
+def _run_together(tmp_path: Path, roles: list[dict]) -> list[WorkerExit]:
+    """起与 roles 等数的子进程，全部就绪后同时放行，等它们都结束；交回各进程的整份出口（次序同 roles）。"""
     sync = tmp_path / "sync"
     sync.mkdir(exist_ok=True)
     go = sync / f"go-{time.monotonic_ns()}"
-    procs = []
-    for i, role in enumerate(roles):
-        args = {"root": str(tmp_path / "runs"), "ready": str(sync / f"{go.name}-ready-{i}"), "go": str(go), **role}
-        procs.append(subprocess.Popen([sys.executable, "-c", _WORKER, json.dumps(args)],
-                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
-    deadline = time.monotonic() + _TIMEOUT_S
-    while not all((sync / f"{go.name}-ready-{i}").exists() for i in range(len(roles))):
-        assert time.monotonic() < deadline, "子进程没有在时限内就绪"
-        assert all(p.poll() is None for p in procs), [p.communicate() for p in procs if p.poll() is not None]
-        time.sleep(0.01)
-    go.touch()
-    outs = []
-    for p in procs:
-        out, err = p.communicate(timeout=_TIMEOUT_S)
-        assert p.returncode == 0, err
-        outs.append(out.strip().splitlines()[-1])
-    return outs
+    with contextlib.ExitStack() as stack:
+        procs = []
+        for i, role in enumerate(roles):
+            args = {"root": str(tmp_path / "runs"), "ready": str(sync / f"{go.name}-ready-{i}"), "go": str(go), **role}
+            procs.append(stack.enter_context(running_process([sys.executable, "-c", _WORKER, json.dumps(args)])))
+        deadline = time.monotonic() + _TIMEOUT_S
+        while not all((sync / f"{go.name}-ready-{i}").exists() for i in range(len(roles))):
+            assert time.monotonic() < deadline, "子进程没有在时限内就绪"
+            assert all(p.running for p in procs), [p.wait() for p in procs if not p.running]
+            time.sleep(0.01)
+        go.touch()
+        return [p.wait() for p in procs]
+
+
+def _written_by(sid: str, times: int):
+    """期望里一个 job 被看到的会话：还没有写过时是 None，否则是那个 job 的第 0 到 times - 1 次写之一（`<job>-<次序>`）。"""
+    return matching(f"None 或 {sid}-0 到 {sid}-{times - 1} 之一",
+                    lambda session: session is None or session in {f"{sid}-{k}" for k in range(times)})
 
 
 def _meta(run_id: str, scope_ids: list[str], created_at: str = "2026-11-15T00:00:00Z") -> RunMeta:
@@ -288,12 +289,19 @@ def test_concurrent_creates_of_one_run_in_separate_processes_have_exactly_one_wi
     （建成者的标记）；结束之后报告目录里只有这批 run 的目录，没有暂存目录。一批多个 run 是为了让改名的竞争反复发生。"""
     run_ids = [f"r{i:02d}" for i in range(30)]
     roles = [{"role": "create", "run_id": "", "run_ids": run_ids, "marker": f"proc-{i}"} for i in range(8)]
-    outcomes = [json.loads(out) for out in _run_together(tmp_path, roles)]
+    gots = _run_together(tmp_path, roles)
+    # 每个 run 由哪个进程建成随调度而变，用例固定不了：各进程的出口按要素比（每个 run 一项，各是 created 或 exists），再核每个 run 恰有
+    # 一个进程得到 created
+    each_run = matching(f"{len(run_ids)} 项、各是 created 或 exists 的列表",
+                        lambda got: type(got) is list and len(got) == len(run_ids) and set(got) <= {"created", "exists"})
+    assert [(got.code, json_lines(got.out), got.err) for got in gots] == [(0, [each_run], "")] * len(roles)
+    assert typed([json_lines(got.out).value for got in gots]) == matching(
+        "每个 run 恰有一个进程得到 created",
+        lambda lines: all([line[0][k] for line in lines].count("created") == 1 for k in range(len(run_ids))))
+    outcomes = [json_lines(got.out).value[0] for got in gots]
     store = LocalRunStore(tmp_path / "runs")
     for k, run_id in enumerate(run_ids):
-        per_run = [o[k] for o in outcomes]
-        assert sorted(per_run) == ["created"] + ["exists"] * (len(roles) - 1), (run_id, per_run)
-        winner = roles[per_run.index("created")]["marker"]
+        winner = roles[[o[k] for o in outcomes].index("created")]["marker"]
         assert store.load_run_meta(run_id).created_at == winner
         assert store.load_run_state(run_id).started_at == winner
     assert sorted(os.listdir(tmp_path / "runs")) == run_ids
@@ -314,10 +322,13 @@ def test_concurrent_job_writes_and_claims_in_separate_processes_lose_no_update(t
 
     outs = _run_together(tmp_path, [{"role": "update", "run_id": "r", "scope_id": sid, "times": times} for sid in updated]
                          + [{"role": "claim", "run_id": "r", "scope_ids": claimed}])
-    claims = json.loads(outs[-1])
-    assert claims["results"] == [True] * len(claimed)
+    # 两次认领之后看到各 job 写到了第几次随调度而变，用例固定不了：按要素比。run 一直没有结束，每次 job 写都得到 True
+    seen = {**{sid: _written_by(sid, times) for sid in updated}, **dict.fromkeys(claimed)}
+    assert [(got.code, json_lines(got.out), got.err) for got in outs] == (
+        [(0, [[True] * times], "")] * len(updated) + [(0, [{"results": [True] * len(claimed), "first": seen, "last": seen}], "")])
     # 用例确实形成了交错：第一次与最后一次认领之后看到的 job 写不同，说明认领期间 job 写在持续落下
-    assert any(claims["first"][sid] != claims["last"][sid] for sid in updated), claims
+    assert json_lines(outs[-1].out) == [matching("第一次与最后一次认领之后看到的会话至少有一个 job 不同",
+                                                 lambda doc: any(doc["first"][sid] != doc["last"][sid] for sid in updated))]
     assert typed(store.load_run_state("r")) == typed(RunState(
         run_id="r", status=Status.RUNNING,
         jobs={**{sid: JobState(scope_id=sid, status=Status.RUNNING, session_id=f"{sid}-{times - 1}", claimed_at=None, result_id=None,
@@ -348,27 +359,34 @@ def test_terminal_status_survives_job_writes_racing_an_end_write_in_another_proc
 
     outs = _run_together(tmp_path, [{"role": "update", "run_id": "r", "scope_id": sid, "times": times} for sid in updated]
                          + [{"role": "end", "run_id": "r", "delay": 0.05, "route": route}])
-    ended = json.loads(outs[-1])
-    assert ended["ok"] is True
-    # 用例确实形成了交错：结束写写成的那一刻还有 job 写没有落完
-    assert any(ended["seen"][sid] != f"{sid}-{times - 1}" for sid in updated), ended
+    # 结束写写成的那一刻各 job 写到了第几次随调度而变，用例固定不了：按要素比，并核至少有一个 job 写还没有落完（用例确实形成了交错）
+    seen_at_end = matching(
+        f"各 job 的会话（None 或那个 job 的第 0 到 {times - 1} 次写），至少有一个不是最后一次写",
+        lambda seen: (type(seen) is dict and sorted(seen) == updated
+                      and all(typed(seen[sid]) == _written_by(sid, times) for sid in updated)
+                      and any(seen[sid] != f"{sid}-{times - 1}" for sid in updated)))
+    assert (outs[-1].code, json_lines(outs[-1].out), outs[-1].err) == (0, [{"ok": True, "seen": seen_at_end}], "")
+    seen_by_end = json_lines(outs[-1].out).value[0]["seen"]
     state = store.load_run_state("r")
     assert (state.status, state.ended_at, state.message) == (Status.ABORTED, "2026-11-15T01:00:00Z", ending.run_message)
     for sid in updated:
-        seen = ended["seen"][sid]
+        seen = seen_by_end[sid]
         expected = (Status.ABORTED, ending.aborted_message) if seen is not None else (Status.SKIPPED, ending.skipped_message)
         assert (state.jobs[sid].status, state.jobs[sid].message) == expected, state.jobs[sid]
         assert state.jobs[sid].session_id == seen
 
-    returns = {sid: json.loads(out) for sid, out in zip(updated, outs[:-1])}
-    for sid, got in returns.items():
-        assert len(got) == times
-        still_open = got.index(False) if False in got else times
-        assert got == [True] * still_open + [False] * (times - still_open), (sid, got)
-        seen = ended["seen"][sid]  # 结束写写成之后读到的这个 job 的最后一次写；之后的写都落在结束写之后
+    def returns_of(sid: str):
+        # 结束写写成之后读到的这个 job 的最后一次写；之后的写都落在结束写之后
+        seen = seen_by_end[sid]
         after = 0 if seen is None else int(seen.rsplit("-", 1)[1]) + 1
-        assert all(r is False for r in got[after:]), (sid, seen, got)
-    assert any(True in got and False in got for got in returns.values()), returns
+        return matching(f"{times} 项：先若干 True、之后一直 False，第 {after} 项起都是 False",
+                        lambda got: (type(got) is list and len(got) == times and all(type(r) is bool for r in got)
+                                     and got == [True] * got.count(True) + [False] * got.count(False) and got.count(True) <= after))
+
+    # 每个写入进程从哪一次写起得到 False 随调度而变，用例固定不了：按要素比
+    assert [(got.code, json_lines(got.out), got.err) for got in outs[:-1]] == [(0, [returns_of(sid)], "") for sid in updated]
+    assert typed([json_lines(got.out).value for got in outs[:-1]]) == matching(
+        "至少有一个写入进程两种都得到过", lambda lines: any(True in line[0] and False in line[0] for line in lines))
 
 
 # ---------- 读到「不存在」即这个 run 不存在（ADR 0030 决定四「local 读到『不存在』即这个 run 不存在」条） ----------

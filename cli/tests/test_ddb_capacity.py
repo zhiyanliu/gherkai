@@ -26,7 +26,7 @@ import botocore.client
 import pytest
 from _doc_rules import REPO
 from _exits import (CallExit, Dir, Exit, File, Link, Other, Raised, WorkerExit, call_exit, json_doc, main_exit, matching, outcome,
-                    process_exit, tree, typed)
+                    process_bytes, process_exit, raised_exit, tree, typed)
 from moto import mock_aws
 
 TOOL = REPO / "tools" / "ddb_capacity.py"
@@ -625,18 +625,15 @@ def test_what_the_command_raises_is_raised_unchanged_and_the_reports_record_it(d
                                                                              COMMAND_TOTALS)
 
 
-def test_a_keyboard_interrupt_from_the_command_is_raised_unchanged_and_the_reports_record_it(ddb, monkeypatch, capsys,
-                                                                                             tmp_path):
-    """命令里的 Ctrl-C（KeyboardInterrupt）原样抛出，是同一个对象；补丁已还原，两份报告记下这个结局。共用的执行入口把从入口抛出的
-    Ctrl-C 当作用例失败，所以这里直接调用、从 capsys 读两条流。"""
+def test_a_keyboard_interrupt_from_the_command_is_raised_unchanged_and_the_reports_record_it(ddb, monkeypatch, tmp_path):
+    """命令里的 Ctrl-C（KeyboardInterrupt）原样抛出，是同一个对象；补丁已还原，两份报告记下这个结局。"""
     raised = KeyboardInterrupt()
     _fake_gherkai(monkeypatch, ddb, raised)
     rep, js = _paths(tmp_path)
     original = botocore.client.BaseClient._make_api_call
-    with pytest.raises(KeyboardInterrupt) as info:
-        ddb_capacity.main(["--report", str(rep), "--json", str(js), "--", "status"])
-    assert (info.value is raised, botocore.client.BaseClient._make_api_call is original) == (True, True)
-    assert tuple(capsys.readouterr()) == ("COMMAND OUTPUT\n", "")
+    got = raised_exit(ddb_capacity.main, ["--report", str(rep), "--json", str(js), "--", "status"], interrupt=True)
+    assert (got, got.value.error is raised, botocore.client.BaseClient._make_api_call is original) == (
+        CallExit(Raised(KeyboardInterrupt, ""), "COMMAND OUTPUT\n", ""), True, True)
     assert rep.read_bytes().decode("utf-8") == _text_report("gherkai status", "未捕获的异常 KeyboardInterrupt", COMMAND_LINES)
     assert json_doc(js.read_bytes().decode("utf-8"), end="") == _json_report(
         ["status"], None, {"kind": "exception", "type": "KeyboardInterrupt"}, COMMAND_REQUESTS, COMMAND_TOTALS)
@@ -1107,9 +1104,7 @@ def _spawn(setup: str, argv: list[str], env: dict, work) -> tuple[int, bytes, by
         with out.open("wb") as o, err.open("wb") as e:
             proc = subprocess.run(argv, stdout=o, stderr=e, env={**env, "FAKE_FSIZE": str(_FSIZE)}, timeout=120)
         return proc.returncode, out.read_bytes(), err.read_bytes()
-    proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          env={**env, "PYTHONIOENCODING": setup.removeprefix("open-")}, timeout=120)
-    return proc.returncode, proc.stdout, proc.stderr
+    return tuple(process_bytes(argv, env={**env, "PYTHONIOENCODING": setup.removeprefix("open-")}, timeout=120))
 
 
 @pytest.fixture(scope="module")

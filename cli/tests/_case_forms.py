@@ -293,6 +293,10 @@ REGISTERED: tuple[Registration, ...] = (
                  "写下的文件"),
     Registration("cli/tests/_case_forms.py", "entry-subprocess",
                  "查写法的工具自己的实现，也从命令行在测试之外执行：起 git 列出要查的文件，git 的输出是它的输入，不是被测的出口"),
+    *(Registration("cli/tests/test_ddb_capacity.py", rule,
+                   "这个文件的 _spawn 是被测的对照装置：要把子进程的一条流接到读端已关的管道、把两条流并到同一个管道、读过 1000 字节"
+                   "之后关掉接收端；共用入口总是接自己的管道并读到文件结束，做不出这几种接法")
+      for rule in ("entry-subprocess", "entry-popen")),
     Registration("cli/tests/_exits.py", "eq-class",
                  "共用辅助自己的比较对象：typed、matching 与 matching_text、json_doc 读出的值、折行的表格单元格各按约定的一层相等"
                  "比较，别的测试文件经它们按要素比，不另写比较对象"),

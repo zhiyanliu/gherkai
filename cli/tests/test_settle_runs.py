@@ -13,6 +13,7 @@ SIGINT 只被记下，这次处置与输出照常做完，启动时 SIGINT 已�
 from __future__ import annotations
 
 import builtins
+import contextlib
 import errno
 import json
 import os
@@ -37,7 +38,7 @@ from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose, handoff
 
 from _exits import cli_exit, Dir, Exit, File, FileOp, file_ops, json_doc, matching, matching_text, outcome, parse_output, process_exit
-from _exits import Raised, Table, tree, typed, worker_env
+from _exits import KEEP_OPEN, Raised, raised_exit, RunningProcess, running_process, Table, tree, typed, WorkerExit, worker_env
 
 FUTURE = datetime(2100, 1, 1, tzinfo=timezone.utc)
 PAST = datetime(2001, 1, 1, tzinfo=timezone.utc)
@@ -106,11 +107,11 @@ NON_STANDARD_STATE = {
 
 
 def _append_to_state(root: Path, run_id: str, extra: str) -> None:
-    """在这个 run 的 run_state.json 末尾的 `}` 之前接上 extra（原样的一段 JSON 文本）。"""
+    """在这个 run 的 run_state.json 末尾的 `}` 之前接上 extra（原样的一段 JSON 文本）；文件里没有 `}` 时抛出 ValueError。"""
     path = root / run_id / "run_state.json"
-    text = path.read_bytes().decode("utf-8").rstrip()
-    assert text.endswith("}")
-    path.write_text(text[:-1] + extra + "}", encoding="utf-8")
+    text = path.read_bytes().decode("utf-8")
+    end = text.rindex("}")
+    path.write_text(text[:end] + extra + text[end:], encoding="utf-8")
 
 
 def _state(root: Path, run_id: str) -> RunState:
@@ -135,12 +136,6 @@ def _between(lo: datetime, hi: datetime, prefix: str = ""):
         m = re.fullmatch(re.escape(prefix) + f"({_INSTANT})", text)
         return m is not None and lo <= datetime.fromisoformat(m.group(1)) <= hi
     return matching(f"<{prefix}{lo.isoformat()} 与 {hi.isoformat()} 之间的 UTC 时刻>", within)
-
-
-def _row(out: str, key: str) -> list[str]:
-    """人读表格里含 key 的那一行的各格（去掉框线与两侧空白）。"""
-    line = next(ln for ln in out.splitlines() if key in ln)
-    return [c.strip() for c in line.split("│")[1:-1]]
 
 
 def _lock_state(path: Path) -> run_dir.LockState:
@@ -1747,20 +1742,17 @@ def test_status_wait_interrupted_right_after_restoring_says_what_it_did(tmp_path
     assert _record(root, run_id) == _settled_record(run_id, *EXITED)
 
 
-def test_settle_runs_interrupted_right_after_restoring_leaves_no_handler_behind(tmp_path, capsys, holders, monkeypatch):
+def test_settle_runs_interrupted_right_after_restoring_leaves_no_handler_behind(tmp_path, holders, monkeypatch):
     """`settle-runs` 处理完、恢复处理器时恰在恢复 SIGINT 之后收到 SIGINT：这个中断落在命令的处理之外，以 KeyboardInterrupt 冒出 main；
-    两个信号的处置都已复原，SIGTERM 不留在只记标志的处理器上；输出在恢复之前已经写完。共用的执行入口把从入口冒出的 KeyboardInterrupt
-    当作用例失败，这里要核的正是它冒出，所以直接调用 main、从 capsys 读两条流。"""
+    两个信号的处置都已复原，SIGTERM 不留在只记标志的处理器上；输出在恢复之前已经写完。"""
     root = tmp_path / "reports"
     run_id = "20300101T000000Z-aaaaaa"
     _create(root, run_id, holders).release()
     before = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
     _sigint_right_after_restoring_it(monkeypatch)
-    with pytest.raises(KeyboardInterrupt):
-        m.main(["settle-runs", "--report-dir", str(root), "--json"])
+    got = raised_exit(m.main, ["settle-runs", "--report-dir", str(root), "--json"], interrupt=True)
     assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == before
-    written = capsys.readouterr()
-    assert (json_doc(written.out), written.err) == (_local_settle_document(root, [
+    assert (got.value, json_doc(got.out), got.err) == (Raised(KeyboardInterrupt, ""), _local_settle_document(root, [
         {"run_id": run_id, "outcome": "settled", "reason": "advancer_exited", "report_written": True}], listed=True), "")
 
 
@@ -2452,11 +2444,13 @@ def _child_env(tmp_path: Path) -> dict[str, str]:
     return env
 
 
-def _wait_until(predicate, proc: "subprocess.Popen | None", what: str, timeout: float = 60.0) -> None:
+def _wait_until(predicate, running, what: str, timeout: float = 60.0) -> None:
+    """每 20 毫秒看一次 predicate，timeout 秒之内没有成立即让用例失败。running 是无参的函数、子进程还在时为真：给出时，子进程在 predicate
+    成立之前就结束了也让用例失败。"""
     deadline = time.monotonic() + timeout
     while not predicate():
-        if proc is not None:
-            assert proc.poll() is None, proc.communicate()
+        if running is not None:
+            assert running(), f"没有{what}，子进程已经结束"
         assert time.monotonic() < deadline, f"没有在时限内{what}"
         time.sleep(0.02)
 
@@ -2475,31 +2469,33 @@ def _kill_and_reap(proc: subprocess.Popen) -> None:
     proc.communicate(timeout=60)
 
 
-def _start_foreground_run(tmp_path: Path, env: dict, root: Path) -> subprocess.Popen:
-    feature = tmp_path / "t.feature"
-    feature.write_text('Feature: t\n  Scenario: s\n    When "打开首页"\n', encoding="utf-8")
-    return subprocess.Popen(_cli("run", str(feature), "--report-dir", str(root)), cwd=tmp_path, env=env,
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-
-def _start_background_advancer(tmp_path: Path, env: dict, root: Path) -> tuple[subprocess.Popen, int, int]:
-    """以 `_reconcile` 入口启动本机后台推进进程（以新会话、`-P`），测试一侧充当 submit：经标准输入交出输入、读回报管道（标准输入的写端
-    一直开着）。返回 (进程, 标准输入的写端, 回报管道的读端)。"""
+@contextlib.contextmanager
+def _advancer_running(advancer: str, tmp_path: Path, env: dict, root: Path):
+    """起一种推进器执行一个 job，块里交回 `running_process` 的句柄。前台 `run` 执行 t.feature；本机后台推进进程以 `_reconcile` 入口在新会话
+    里起，测试一侧充当 submit：经标准输入交出输入（标准输入的写端一直开着），回报管道的读端一直开着、不读。"""
+    if advancer == "foreground":
+        feature = tmp_path / "t.feature"
+        feature.write_text('Feature: t\n  Scenario: s\n    When "打开首页"\n', encoding="utf-8")
+        with running_process(_cli("run", str(feature), "--report-dir", str(root)), cwd=tmp_path, env=env) as proc:
+            yield proc
+        return
     job = Job(scope_id="s", scope_name="s", engine="novaact", timeout_s=300.0,
               scenarios=(Scenario(id="t.feature:2", name="s", steps=(Step(0, "When", "打开首页"),)),))
     line = handoff.encode_advancer_input(handoff.AdvancerInput(
         jobs=(job,), steps_dir=None, max_concurrency=1, per_job_tail_s=310.0, expose_local=None,
         tunnel_provider="ngrok", region="us-east-1", profile=None, report_dir=str(root)))
     report_r, report_w = os.pipe()
-    stdin_r, stdin_w = os.pipe()
     try:
-        proc = subprocess.Popen(_cli("_reconcile", "--report-fd", str(report_w)), stdin=stdin_r, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE, pass_fds=(report_w,), start_new_session=True, cwd=tmp_path, env=env)
+        with running_process(_cli("_reconcile", "--report-fd", str(report_w)), cwd=tmp_path, env=env, stdin=KEEP_OPEN,
+                             pass_fds=(report_w,), start_new_session=True) as proc:
+            os.close(report_w)
+            report_w = -1
+            proc.write(line)
+            yield proc
     finally:
-        os.close(report_w)
-        os.close(stdin_r)
-    assert handoff.write_all(stdin_w, line)
-    return proc, stdin_w, report_r
+        for fd in (report_r, report_w):
+            if fd != -1:
+                os.close(fd)
 
 
 @pytest.mark.real_filesystem
@@ -2513,18 +2509,12 @@ def test_status_wait_settles_a_run_whose_advancer_was_killed_on_its_next_poll(ad
     root = tmp_path / "reports"
     env = _child_env(tmp_path)
     workers = Path(env["GHERKAI_TEST_WORKER_DIR"])
-    extra: list[int] = []
     # 前台 run 的 scope 标识取 .feature 的绝对路径与行号；后台推进进程建的 run 带后台执行的标记，它为运行态做投影写、记下处理到的位置
     scope, mode_keys = {"foreground": (f"{tmp_path / 't.feature'}:2", {}),
                         "background": ("s", {"detached": True, "high_water_mark": 0})}[advancer]
     launched = datetime.now(timezone.utc)
-    if advancer == "foreground":
-        proc = _start_foreground_run(tmp_path, env, root)
-    else:
-        proc, stdin_w, report_r = _start_background_advancer(tmp_path, env, root)
-        extra += [stdin_w, report_r]
-    try:
-        _wait_until(lambda: os.listdir(workers), proc, "起 worker")
+    with _advancer_running(advancer, tmp_path, env, root) as proc:
+        _wait_until(lambda: os.listdir(workers), lambda: proc.running, "起 worker")
         running = datetime.now(timezone.utc)
         [run_id] = _run_dirs(root)
         started = _between(launched, running)
@@ -2533,38 +2523,35 @@ def test_status_wait_settles_a_run_whose_advancer_was_killed_on_its_next_poll(ad
             "jobs": [{"scope_id": scope, "status": "running", "session_id": None, "claimed_at": started}]}
         before = tree(root / run_id)
 
-        waiting = subprocess.Popen(_cli("status", run_id, "--report-dir", str(root), "--wait"), cwd=tmp_path, env=env,
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
+        with running_process(_cli("status", run_id, "--report-dir", str(root), "--wait"), cwd=tmp_path, env=env) as waiting:
             time.sleep(2.0)
-            assert waiting.poll() is None, waiting.communicate()
-            waiting.send_signal(signal.SIGINT)
-            out, err = waiting.communicate(timeout=30)
-        finally:
-            _kill_and_reap(waiting) if waiting.poll() is None else None
-        assert (waiting.returncode, out.decode("utf-8"), err.decode("utf-8")) == (
-            130, "", f"已停止等待，本命令没有改动 run {run_id} 的记录；可以再执行同一条命令接着等待。\n")
+            assert waiting.running, "推进器还在时 status --wait 在 2 秒内结束了"
+            waiting.send(signal.SIGINT)
+            interrupted = waiting.wait(timeout=30)
+        assert interrupted == WorkerExit(130, "", f"已停止等待，本命令没有改动 run {run_id} 的记录；可以再执行同一条命令接着等待。\n")
         assert tree(root / run_id) == before
 
-        proc.kill()
-        proc.communicate(timeout=60)
-        settling = datetime.now(timezone.utc)
-        done = process_exit(_cli("status", run_id, "--report-dir", str(root), "--wait"), env=env, cwd=tmp_path, timeout=60)
-        settled = datetime.now(timezone.utc)
-        assert typed((done.code, parse_output(done.out), done.err)) == (1, [
-            f"run {run_id}: aborted", f"message={EXITED[0]}", Table(JOB_TABLE, [[scope, "aborted", "-"]]),
-            _between(settling, settled, "ended_at=")], _settled_notice(run_id) + _pointers(root, run_id))
-        assert _record(root, run_id) == {
-            "run_id": run_id, "status": "aborted", "started_at": started, "ended_at": _between(settling, settled),
-            "message": EXITED[0], "claim_count": 1, **mode_keys,
-            "jobs": [{"scope_id": scope, "status": "aborted", "session_id": None, "claimed_at": started,
-                      "message": f"{EXITED[1]}，job 没有结果（已记为已结束）"}]}
-        assert (root / run_id / "index.html").is_file()
-    finally:
-        if proc.poll() is None:
-            _kill_and_reap(proc)
-        for fd in extra:
-            os.close(fd)
+        proc.send(signal.SIGKILL)
+        killed = proc.wait(timeout=60)
+    # 被强杀之前，前台 run 写出了计划与开始运行的两段；后台推进进程回报之后已把输出改接到它自己的日志，两条流上没有字
+    progress = {"foreground": ("plan: 1 job(s)  (default_engine=novaact)\n"
+                               f"  - scope='{scope}' engine=novaact target=desktop/web scenarios=1\n"
+                               f"run_id={run_id}  开始运行：启动 worker 建立AgentCore 云端浏览器会话（将产生 AWS 费用）  max_concurrency=4 "
+                               "default_job_timeout=按目标缺省 ...\n"),
+                "background": ""}[advancer]
+    assert killed == WorkerExit(-signal.SIGKILL, "", progress)
+    settling = datetime.now(timezone.utc)
+    done = process_exit(_cli("status", run_id, "--report-dir", str(root), "--wait"), env=env, cwd=tmp_path, timeout=60)
+    settled = datetime.now(timezone.utc)
+    assert typed((done.code, parse_output(done.out), done.err)) == (1, [
+        f"run {run_id}: aborted", f"message={EXITED[0]}", Table(JOB_TABLE, [[scope, "aborted", "-"]]),
+        _between(settling, settled, "ended_at=")], _settled_notice(run_id) + _pointers(root, run_id))
+    assert _record(root, run_id) == {
+        "run_id": run_id, "status": "aborted", "started_at": started, "ended_at": _between(settling, settled),
+        "message": EXITED[0], "claim_count": 1, **mode_keys,
+        "jobs": [{"scope_id": scope, "status": "aborted", "session_id": None, "claimed_at": started,
+                  "message": f"{EXITED[1]}，job 没有结果（已记为已结束）"}]}
+    assert (root / run_id / "index.html").is_file()
     _wait_until(lambda: all(not _alive(int(n.split("-")[1])) for n in os.listdir(workers)), None, "等 worker 自行退出", 30)
 
 
@@ -2576,26 +2563,16 @@ def test_status_wait_started_with_sigint_ignored_keeps_waiting_through_sigint(tm
     run_id = "20300101T000000Z-aaaaaa"
     _create(root, run_id, holders)  # 测试进程持着锁：有进程在管这个 run，命令一直等待
     before = tree(root / run_id)
-    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
-    try:
-        waiting = subprocess.Popen(_cli("status", run_id, "--report-dir", str(root), "--wait"), cwd=tmp_path,
-                                   env=_child_env(tmp_path), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE)
-    finally:
-        signal.signal(signal.SIGINT, previous)
-    try:
+    with running_process(_cli("status", run_id, "--report-dir", str(root), "--wait"), cwd=tmp_path, env=_child_env(tmp_path),
+                         ignored=(signal.SIGINT,)) as waiting:
         time.sleep(2.0)
-        assert waiting.poll() is None, waiting.communicate()
-        waiting.send_signal(signal.SIGINT)
+        assert waiting.running, "有进程在管这个 run 时 status --wait 在 2 秒内结束了"
+        waiting.send(signal.SIGINT)
         time.sleep(1.0)
-        assert waiting.poll() is None, "被忽略的 SIGINT 停止了等待"
-        waiting.send_signal(signal.SIGTERM)
-        out, err = waiting.communicate(timeout=30)
-    finally:
-        if waiting.poll() is None:
-            _kill_and_reap(waiting)
-    assert (waiting.returncode, out.decode("utf-8"), err.decode("utf-8")) == (
-        143, "", f"已停止等待，本命令没有改动 run {run_id} 的记录；可以再执行同一条命令接着等待。\n")
+        assert waiting.running, "被忽略的 SIGINT 停止了等待"
+        waiting.send(signal.SIGTERM)
+        got = waiting.wait(timeout=30)
+    assert got == WorkerExit(143, "", f"已停止等待，本命令没有改动 run {run_id} 的记录；可以再执行同一条命令接着等待。\n")
     assert tree(root / run_id) == before
 
 
@@ -2651,7 +2628,8 @@ if _dir and _at == "output":
 """
 
 
-def _start_paused_settle_runs(tmp_path: Path, root: Path, at: str, *flags: str) -> tuple[subprocess.Popen, Path]:
+def _paused_settle_runs(tmp_path: Path, root: Path, at: str, *flags: str) -> tuple[list[str], dict, Path]:
+    """停在 at 那一步的 `settle-runs`（见 `_PAUSE_IN_SETTLE_RUNS`）：交回 (命令行, 环境, 停点目录)。"""
     hook, pause = tmp_path / "hook", tmp_path / "pause"
     hook.mkdir()
     pause.mkdir()
@@ -2659,23 +2637,17 @@ def _start_paused_settle_runs(tmp_path: Path, root: Path, at: str, *flags: str) 
     env = _child_env(tmp_path)
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(hook), env.get("PYTHONPATH")) if p)
     env.update(GHERKAI_TEST_PAUSE_DIR=str(pause), GHERKAI_TEST_PAUSE_AT=at)
-    proc = subprocess.Popen(_cli("settle-runs", "--report-dir", str(root), *flags), cwd=tmp_path, env=env,
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    return proc, pause
+    return _cli("settle-runs", "--report-dir", str(root), *flags), env, pause
 
 
-def _signal_the_paused(proc: subprocess.Popen, pause: Path, what: str) -> tuple[str, str]:
-    """等子进程停下，对它发 SIGINT，核对它没有因此退出（处理器只记下、不打断这一步），再放行、收下输出。"""
-    try:
-        _wait_until(lambda: (pause / "paused").exists(), proc, what)
-        proc.send_signal(signal.SIGINT)
-        time.sleep(0.5)
-        assert proc.poll() is None, "收到的 SIGINT 打断了正在做的一步"
-        (pause / "release").touch()
-        return proc.communicate(timeout=60)
-    finally:
-        if proc.poll() is None:
-            _kill_and_reap(proc)
+def _signal_the_paused(proc: RunningProcess, pause: Path, what: str) -> WorkerExit:
+    """等子进程停下，对它发 SIGINT，核对它没有因此退出（处理器只记下、不打断这一步），再放行，交回它的整份出口。"""
+    _wait_until(lambda: (pause / "paused").exists(), lambda: proc.running, what)
+    proc.send(signal.SIGINT)
+    time.sleep(0.5)
+    assert proc.running, "收到的 SIGINT 打断了正在做的一步"
+    (pause / "release").touch()
+    return proc.wait(timeout=60)
 
 
 @pytest.mark.real_filesystem
@@ -2688,10 +2660,11 @@ def test_a_real_sigint_during_a_settle_waits_for_that_settle(tmp_path, holders):
     _create(root, second, holders).release()
     before = tree(root / second)
     launched = datetime.now(timezone.utc)
-    proc, pause = _start_paused_settle_runs(tmp_path, root, "end_run", "--json")
-    out, err = _signal_the_paused(proc, pause, "停到结束写之前")
+    cmd, env, pause = _paused_settle_runs(tmp_path, root, "end_run", "--json")
+    with running_process(cmd, cwd=tmp_path, env=env) as proc:
+        got = _signal_the_paused(proc, pause, "停到结束写之前")
     finished = datetime.now(timezone.utc)
-    assert (proc.returncode, json_doc(out), err) == (
+    assert (got.code, json_doc(got.out), got.err) == (
         130, _local_settle_document(root, [{"run_id": first, "outcome": "settled", "reason": "advancer_exited", "report_written": True}],
                                     listed=True),
         "已停止：上面列出的已处理完，其余的没有处理；可以再执行同一条命令。\n")
@@ -2713,17 +2686,18 @@ def test_a_real_sigint_just_before_the_output_still_prints_what_was_done(machine
     _create(root, second, holders).release()
     leftover = _staging(root, "0123456789abcdef")
     launched = datetime.now(timezone.utc)
-    proc, pause = _start_paused_settle_runs(tmp_path, root, "output", *(["--json"] if machine else []))
-    out, err = _signal_the_paused(proc, pause, "停到开始输出之前")
+    cmd, env, pause = _paused_settle_runs(tmp_path, root, "output", *(["--json"] if machine else []))
+    with running_process(cmd, cwd=tmp_path, env=env) as proc:
+        got = _signal_the_paused(proc, pause, "停到开始输出之前")
     finished = datetime.now(timezone.utc)
     if machine:
         settled = {"outcome": "settled", "reason": "advancer_exited", "report_written": True}
-        assert (proc.returncode, json_doc(out), err) == (0, {
+        assert (got.code, json_doc(got.out), got.err) == (0, {
             **_local_settle_document(root, [{"run_id": first, **settled}, {"run_id": second, **settled}]),
             "staging_dirs": [{"name": leftover.name, "outcome": "removed", "reason": None}]}, "")
     else:
         settled = ["已记为已结束", "执行它的 gherkai 进程已退出"]
-        assert (proc.returncode, parse_output(out), err) == (0, [
+        assert (got.code, parse_output(got.out), got.err) == (0, [
             Table(RUN_TABLE, [[first, *settled], [second, *settled]]), Table(STAGING_TABLE, [[leftover.name, "已删除", "-"]])], "")
     # 结束时刻是子进程里真实的墙钟，固定不了：按要素比，落在这条 settle-runs 的执行期间
     ended_at = _between(launched, finished)

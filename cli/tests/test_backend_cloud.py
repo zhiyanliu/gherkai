@@ -27,7 +27,6 @@ from pathlib import Path
 import pytest
 
 from gherkai_cli import __main__ as m
-from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import data_versions as _dv
 from gherkai_runtime import names as _names
@@ -35,11 +34,10 @@ from gherkai_runtime import tunnel as gtunnel
 
 from _backend_data_versions import stub_backend_data_versions, with_interface
 from _inline_children import daemon_logs, inline_children  # noqa: F401 —— 夹具：submit 启动的后台进程在线程里执行
-from test_main import _fake_schedule_factory, _plan_progress
-from _exits import (  # noqa: E402,F401
-    aws_requests, AwsRequest, call_exit, CallExit, cli_exit, Dir, Exit, File, file_ops, FileOp, json_doc, json_lines,
-    lambda_exit, LambdaExit, Link, Logged, main_exit, matching, matching_text, outcome, parse_output, process_exit,
-    Raised, Spawn, spawns, Table, Tree, tree, typed, WorkerExit,
+from test_main import _fake_schedule_factory
+from _exits import (
+    aws_requests, AwsRequest, call_exit, CallExit, cli_exit, Dir, Exit, File, file_ops, FileOp, json_doc, matching,
+    parse_output, Raised, Table, tree, typed,
 )
 
 
@@ -1586,19 +1584,6 @@ def test_submit_cloud_run_already_exists_exits_2_after_releasing_the_daemon(expo
 
 # ---- 云端后端与 worker 定位链 / steps 定制面的边界（ADR 0037 决策 3/4）----
 
-def _spy_run_meta(monkeypatch):
-    """记录 definition 构造入参（云端后端只写 DDB、不落本地文件，故从构造处取真值）。"""
-    box = {}
-    real = m.RunMeta
-
-    def spy(**kwargs):
-        box.update(kwargs)
-        return real(**kwargs)
-
-    monkeypatch.setattr(m, "RunMeta", spy)
-    return box
-
-
 def test_cloud_submit_does_not_consult_local_worker(tmp_path, monkeypatch):
     """云端 submit **不查本机 worker**：不走定位链（ADR 0037 决策 3 的 miss preflight 只管本机执行），也不向本机 worker 问停止宽限下限。
 
@@ -1802,18 +1787,6 @@ _ENTRY_ARGV = {
 }
 
 
-def _interface_differs_line(local: str = "gherkai 1.6.0 ", backend_release: str = "1.5.0") -> str:
-    """接口版本不同的那一句；`local` 是「本机 」与「与这个云端后端」之间的原文（版本号与后接的汉字之间有空格，「未知」与后接的汉字之间没有）。"""
-    return (f"本机 {local}与这个云端后端（前缀 gherkai-，区域 us-east-1）的云端后端接口版本不同："
-            f"本机 {_LOCAL[_names.BACKEND_INTERFACE_FIELD]}，后端记下的是 {_LOCAL[_names.BACKEND_INTERFACE_FIELD] + 1}"
-            f"（后端记下的发行版本：{backend_release}）。没有读写这个后端的任何 run 记录。{DATA_VERSIONS_MUST_MATCH}")
-
-
-def _gate_lines(err: str) -> list[str]:
-    """标准错误里比对之后的各行：submit 在比对之前先打一行 plan 的计数，去掉它。"""
-    return [line for line in err.splitlines() if not line.startswith("plan: ")]
-
-
 def _forbid_other_cloud_reads(monkeypatch) -> None:
     """开头的比对之后的每一种云端读与句柄一调即失败（比不上时一项都不该读）。"""
     def forbidden(*a, **k):
@@ -1900,10 +1873,6 @@ def test_both_reads_use_the_profile_the_command_resolved(tmp_path, monkeypatch):
     assert (got, reads) == (
         Exit(2, "", _interface_1_vs_2_line()),
         [("data-versions", "gherkai-", "us-east-1", "team dev"), ("version", "gherkai-", "us-east-1", "team dev")])
-
-
-class _PastTheOpeningComparison(Exception):
-    """开头的比对之后第一次装配云端存储：用例借它确认命令走过了开头的比对。"""
 
 
 @pytest.mark.parametrize("command", [c for c in _ENTRY_ARGV if c != "submit"])
@@ -2579,10 +2548,6 @@ def test_status_cloud_json_carries_the_deadline_from_the_head(monkeypatch):
 
 
 # ---- 运行期限进 definition（ADR 0054 决策二）：云端后端的每 job 尾段固定 210 秒，不看停止宽限 ----
-def _deadline_offset_s(meta: dict) -> float:
-    from datetime import datetime
-    return (datetime.fromisoformat(meta["deadline_at"]) - datetime.fromisoformat(meta["created_at"])).total_seconds()
-
 
 def test_cloud_submit_writes_deadline_with_the_cloud_per_job_tail(tmp_path, monkeypatch):
     """云端 submit：期限是创建时刻加 900 秒、再加各 job 的预算与 210 秒之和，两个 job 各算一份；META 条目另把它摊成顶层属性。"""

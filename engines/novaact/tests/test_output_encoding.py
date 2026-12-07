@@ -13,10 +13,10 @@
 另有 default 一格（都没有）：它与 latin1、c_locale 比的是同一份期望，即本机的输出编码本来就是 UTF-8、内容里没有代理项时，写出的字节与
 把编码设成别的编码时相同。
 
-每格比对退出码、整个标准输出与整个标准错误，事件写到管道的另比对管道里的全部字节：不用事件管道、标准流也都开着的几格经共用的
-`process_exit` 取出口，两条流按 UTF-8 严格解码之后与期望的文字相比；用事件管道或关着一个标准流的几格由本文件的 `_worker` 起子进程（共用的
-入口不把管道的描述符交给子进程，也不在启动之前关掉一个标准流），按字节与期望的文字按 UTF-8 编码之后的字节相比。期望里的 JSON 片段由手写
-的字面量经 `json.dumps` 写出（与 worker 同一种序列化），带代理项的按 JSON 文本手写：`\\ud800` 是六个字符的转义。
+每格比对退出码、整个标准输出与整个标准错误，事件写到管道的另比对管道里的全部内容：都经共用的 `process_exit` 取出口，事件管道的写端经
+它的 `pass_fds` 交给子进程；两条流与管道里的字节都按 UTF-8 严格解码之后与期望的文字相比。关着一个标准流的几格先由同一个解释器关掉那个
+描述符，再 exec 入口（与 shell 里的 `>&-` 相同，入口收到的环境与信号处置同直接执行时一样），关着的流在出口里是空的。期望里的 JSON 片段由
+手写的字面量经 `json.dumps` 写出（与 worker 同一种序列化），带代理项的按 JSON 文本手写：`\\ud800` 是六个字符的转义。
 
 建会话之前的拒绝事件不回显带代理项的 scope.id：自检要求它能按 UTF-8 编码，不能时记 unknown；回显 job 行内容的是目标不受支持那一句
 （`target.device` 带代理项）。发出事件之前说明要经截断那一步，那里代理项按 U+FFFD 编码、不截断时同样如此（ADR 0024「字段语义」节「单条
@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -164,15 +163,20 @@ rs.NovaAct = _NovaAct
 '''
 
 
-def _worker(launcher: str, *args: str, stdin: bytes | None, env: dict, pass_fds: tuple[int, ...] = (),
-            closed: int | None = None) -> tuple[int, bytes | None, bytes | None]:
-    """以真实子进程执行 worker，取回 (退出码, 整个标准输出的字节, 整个标准错误的字节)；stdin 为 None 时接 /dev/null。pass_fds 交给子进程
-    （事件管道的写端）；closed 为 1 或 2 时，子进程启动 worker 之前先关掉这个描述符，那个流不捕获，返回的那一项是 None。共用的
-    `process_exit` 做不到这两样，所以用事件管道或关着一个标准流的几格经这里。"""
-    capture = {name: subprocess.PIPE for fd, name in ((1, "stdout"), (2, "stderr")) if fd != closed}
-    proc = subprocess.run([*_LAUNCHERS[launcher], *args], input=stdin, stdin=subprocess.DEVNULL if stdin is None else None, env=env,
-                          pass_fds=pass_fds, preexec_fn=(lambda: os.close(closed)) if closed else None, timeout=120, **capture)
-    return proc.returncode, proc.stdout, proc.stderr
+# 启动入口之前关掉一个描述符的一段程序，由同一个解释器执行：关掉 argv[1] 给出的描述符，再 exec 其后的命令行。解释器启动时把 SIGPIPE、
+# SIGXFSZ 设成忽略，忽略在 exec 之后仍然有效，所以 exec 之前先恢复成缺省（与 subprocess 的 restore_signals 相同）。不经 shell：shell
+# 会往交给入口的环境里添上 PWD、SHLVL
+_CLOSE_THEN_EXEC = ("import os, signal, sys\n"
+                    "for number in (signal.SIGPIPE, signal.SIGXFSZ):\n"
+                    "    signal.signal(number, signal.SIG_DFL)\n"
+                    "os.close(int(sys.argv[1]))\n"
+                    "os.execv(sys.argv[2], sys.argv[2:])\n")
+
+
+def _closed_before_start(fd: int, cmd: list[str]) -> list[str]:
+    """执行 cmd 的命令行，启动之前关掉描述符 fd（1 或 2），与在 shell 里写 `>&-` 相同；入口收到的环境、信号处置与别的描述符同直接执行
+    cmd 时一样。"""
+    return [sys.executable, "-c", _CLOSE_THEN_EXEC, str(fd), *cmd]
 
 
 class _EventsPipe:
@@ -255,13 +259,13 @@ def test_refusal_event_written_to_the_events_descriptor_is_utf8(launcher, name, 
     """job 模式、EVENTS_FD 是一个管道：target.device 带代理项的 job 在建会话之前被拒绝，以 0 退出、标准输出为空；管道里恰是一条
     scope_done，说明按 UTF-8 写出，每个代理项所在的位置是一个 U+FFFD；标准错误按 UTF-8 写出，诊断里的每个代理项写成一个转义。"""
     env, loaded = _env(name, tmp_path, EVENTS_FD=str(events_pipe.fd))
-    got = _worker(launcher, stdin=_JOB_SURROGATE_DEVICE, env=env, pass_fds=(events_pipe.fd,))
+    got = process_exit(_LAUNCHERS[launcher], stdin=_JOB_SURROGATE_DEVICE, env=env, pass_fds=(events_pipe.fd,))
     in_event = "这个 worker 不支持在\ufffd-\ufffd\ufffd 网页上执行测试（它支持：桌面网页）。请改用支持该目标的引擎。"
     in_diagnostic = "这个 worker 不支持在\\ud800-\\udc80\\udc81 网页上执行测试（它支持：桌面网页）。请改用支持该目标的引擎。"
     event = ('{"type": "scope_done", "scopeId": "web", "status": "error", "errorType": "precheck_failed", '
              f'"message": "{in_event}"}}\n')
     diagnostic = f"{loaded}worker: precheck failed — {in_diagnostic}\n"
-    assert (got, events_pipe.read_all()) == ((0, b"", diagnostic.encode("utf-8")), event.encode("utf-8"))
+    assert (got, events_pipe.read_all().decode("utf-8")) == (WorkerExit(0, "", diagnostic), event)
 
 
 @pytest.mark.parametrize(("launcher", "name"), _EACH_ENTRY_AND_INPUT)
@@ -275,7 +279,7 @@ def test_events_of_a_session_write_the_surrogates_in_its_id_as_json_escapes(laun
     env, loaded = _env(name, tmp_path, EVENTS_FD=str(events_pipe.fd), HOME=str(tmp_path), TMPDIR=str(tmp_path), RUN_ID=_RUN_ID,
                        PYTHONPATH=os.pathsep.join(p for p in (str(hook), os.environ.get("PYTHONPATH")) if p),
                        AWS_REGION="us-east-1", AWS_ENDPOINT_URL="http://127.0.0.1:9", GHERKAI_NO_ARTIFACTS="1")
-    got = _worker(launcher, stdin=_JOB_RUN, env=env, pass_fds=(events_pipe.fd,))
+    got = process_exit(_LAUNCHERS[launcher], stdin=_JOB_RUN, env=env, pass_fds=(events_pipe.fd,))
     sid = "sess-\\ud800-\\udc80\\udc81"
     events = "".join(f"{line}\n" for line in [
         f'{{"type": "session_opened", "scopeId": "网页", "sessionId": "{sid}", "name": "{sid}", "origin": "created"}}',
@@ -289,18 +293,18 @@ def test_events_of_a_session_write_the_surrogates_in_its_id_as_json_escapes(laun
     ])
     stderr = (f"{loaded}worker: AgentCore browser session started: {sid}\n"
               f"worker: AgentCore session {sid} uses Nova Act session nova-sess (trajectory directory name)\n")
-    assert (got, events_pipe.read_all()) == ((0, b"", stderr.encode("utf-8")), events.encode("utf-8"))
+    assert (got, events_pipe.read_all().decode("utf-8")) == (WorkerExit(0, "", stderr), events)
 
 
-# 关着的流 →（描述符，worker 的参数，stdin，期望的 (退出码, 标准输出, 标准错误) 与管道里的字节）；EVENTS_FD 都接管道，用不到它的两种模式
-# 不往里写
+# 关着的流 →（描述符，worker 的参数，stdin，期望的整份出口与管道里的内容）；关着的那个流在出口里是空的。EVENTS_FD 都接管道，用不到它的
+# 两种模式不往里写
 _CLOSED = {
     "stdout-closed-job-to-events-descriptor": (
         1, (), _JOB_OTHER_VERSION,
-        ((0, None, f"worker: precheck failed — {_OTHER_VERSION}\n".encode("utf-8")), _OTHER_VERSION_EVENT.encode("utf-8"))),
-    "stderr-closed-capabilities": (2, ("--capabilities",), None, ((0, _caps_line(_BUILTIN_ENTRY).encode("utf-8"), None), b"")),
+        (WorkerExit(0, "", f"worker: precheck failed — {_OTHER_VERSION}\n"), _OTHER_VERSION_EVENT)),
+    "stderr-closed-capabilities": (2, ("--capabilities",), None, (WorkerExit(0, _caps_line(_BUILTIN_ENTRY), ""), "")),
     "stderr-closed-match-steps": (
-        2, ("--match-steps",), _MATCH_QUERY, ((0, f"[null, {_BUILTIN_HIT}, null]\n".encode("utf-8"), None), b"")),
+        2, ("--match-steps",), _MATCH_QUERY, (WorkerExit(0, f"[null, {_BUILTIN_HIT}, null]\n", ""), "")),
 }
 
 
@@ -310,8 +314,9 @@ def test_an_entry_that_does_not_use_a_closed_stream_runs_as_usual(launcher, case
     """启动时标准输出或标准错误的描述符关着（如 `>&-`）：用不到它的入口照常执行，以 0 退出。事件写到管道的 job 照常写出拒绝事件、标准错误
     是拒绝的诊断；不加载 steps 目录的 `--capabilities` 与 `--match-steps` 不写标准错误，标准输出照常是那一行。"""
     fd, args, stdin, expected = _CLOSED[case]
-    got = _worker(launcher, *args, stdin=stdin, env=worker_env(EVENTS_FD=str(events_pipe.fd)), pass_fds=(events_pipe.fd,), closed=fd)
-    assert (got, events_pipe.read_all()) == expected
+    got = process_exit(_closed_before_start(fd, [*_LAUNCHERS[launcher], *args]), stdin=stdin, env=worker_env(EVENTS_FD=str(events_pipe.fd)),
+                       pass_fds=(events_pipe.fd,))
+    assert (got, events_pipe.read_all().decode("utf-8")) == expected
 
 
 def test_events_descriptor_writes_lone_surrogates_as_json_escapes(tmp_path, monkeypatch):
@@ -505,7 +510,7 @@ def test_time_worked_from_the_sdk_enters_the_cost_only_when_the_reader_takes_it(
     env = worker_env(EVENTS_FD=str(events_pipe.fd), HOME=str(tmp_path), TMPDIR=str(tmp_path), RUN_ID=_RUN_ID,
                      STAND_IN_TIME_WORKED_S=time_worked, AWS_REGION="us-east-1", AWS_ENDPOINT_URL="http://127.0.0.1:9",
                      GHERKAI_NO_ARTIFACTS="1", PYTHONPATH=os.pathsep.join(p for p in (str(hook), os.environ.get("PYTHONPATH")) if p))
-    got = _worker("module", stdin=_JOB_COSTED, env=env, pass_fds=(events_pipe.fd,))
+    got = process_exit(_LAUNCHERS["module"], stdin=_JOB_COSTED, env=env, pass_fds=(events_pipe.fd,))
     cost, read_time_worked = _TIME_WORKED_COSTS[time_worked]
     read_cost = None if read_time_worked is None else Cost(tokens=None, time_worked_s=read_time_worked)
     sid = "sess-1"
@@ -530,7 +535,7 @@ def test_time_worked_from_the_sdk_enters_the_cost_only_when_the_reader_takes_it(
     written = events_pipe.read_all()
     stderr = (f"worker: AgentCore browser session started: {sid}\n"
               f"worker: AgentCore session {sid} uses Nova Act session nova-sess (trajectory directory name)\n")
-    assert (got, written) == ((0, b"", stderr.encode("utf-8")), "".join(f"{line}\n" for line in lines).encode("utf-8"))
+    assert (got, written.decode("utf-8")) == (WorkerExit(0, "", stderr), "".join(f"{line}\n" for line in lines))
     read = [wire.event_from_line(wire.decode_event_line(raw)) for raw in written.split(b"\n")[:-1]]
 
     def started(scenario_id: str, index: int) -> StepStarted:

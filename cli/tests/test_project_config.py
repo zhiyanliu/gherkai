@@ -19,10 +19,9 @@ from gherkai_cli import settings
 from gherkai_cli import device_selection as devsel
 from gherkai_runtime import compose
 
-from _exits import (  # noqa: E402,F401
-    aws_requests, AwsRequest, call_exit, CallExit, cli_exit, Dir, Exit, File, file_ops, FileOp, json_doc, json_lines,
-    lambda_exit, LambdaExit, Link, Logged, main_exit, matching, matching_text, outcome, parse_output, process_exit,
-    Raised, Spawn, spawns, Table, Tree, tree, typed, WorkerExit,
+from _exits import (
+    aws_requests, AwsRequest, call_exit, CallExit, cli_exit, Dir, Exit, json_doc, json_lines, outcome, parse_output,
+    process_exit, raised_exit, Raised, spawns, tree, Tree, typed, WorkerExit,
 )
 from _inline_children import inline_children  # noqa: F401 —— 夹具：submit 启动的后台进程在线程里执行
 from test_main import _argv_of, _fake_locator, _fake_schedule_factory, _no_provider
@@ -474,9 +473,6 @@ def test_cloud_section_is_silent_under_local_backend(tmp_path, monkeypatch):
          f"run_id={run_id}  开始运行：启动 worker 建立AgentCore 云端浏览器会话（将产生 AWS 费用）  max_concurrency=4 "
          "default_job_timeout=按目标缺省 ...\n"
          f"[core {feat}:2:event] scope_started\n"))
-
-
-_GRACE_NOTICE = "[common] grace 本次未生效"
 
 
 @pytest.mark.parametrize("argv, body, applied, notice", [
@@ -1622,12 +1618,6 @@ def _app_run_with_another_project_elsewhere(tmp_path: Path, monkeypatch) -> tupl
     return tmp_path / "r", other, advanced
 
 
-def _assert_submitted_device_and_app_values(meta) -> None:
-    for job in meta.jobs:
-        assert job.device_request.project_arn == PROJECT_ARN and job.device_request.device_arn == DEV_ARN
-        assert job.target.app.bucket == "my-apps" and job.target.app.app_id == "org.wikipedia"
-
-
 def test_local_background_advancer_uses_the_handed_over_device_and_app_values(tmp_path, monkeypatch, inline_children):
     """本机后台推进进程不读配置文件（ADR 0053 决策 1、决策 6 的护栏）：它在另一个工作目录（那里的 gherkai.toml 写着别的项目 ARN、
     设备与应用）里建 run，写下的运行定义与推进用的那一份里的设备与应用值仍是提交时解析、经标准输入交来的。推进与装配所在的模块在结构上
@@ -1755,7 +1745,7 @@ def test_cloud_tunnel_daemon_reads_the_run_with_the_values_submit_resolved(tmp_p
         [("team-runs", "eu-west-1", "team")], 0, True)
 
 
-def test_account_check_only_swallows_credential_and_network_failures(tmp_path, monkeypatch, capsys):
+def test_account_check_only_swallows_credential_and_network_failures(tmp_path, monkeypatch):
     """账号比对是辅助提示（ADR 0053 决策 3）：凭证 / 网络类失败（botocore）只提示一句、继续；别的异常是程序错误，原样上抛、不吞。"""
     from botocore.exceptions import NoCredentialsError
 
@@ -1787,5 +1777,4 @@ def test_account_check_only_swallows_credential_and_network_failures(tmp_path, m
         "default_job_timeout=按目标缺省 ...\n"
         f"[core {feat}:3:event] scope_started\n")
     monkeypatch.setattr(compose, "probe_aws_identity", raise_(RuntimeError("bug")))
-    # 入口抛出时 cli_exit 不返回出口，至此写出的两条流写回测试进程，从 capsys 读
-    assert (outcome(cli_exit, argv), capsys.readouterr()) == (Raised(RuntimeError, "bug"), ("", plan))
+    assert raised_exit(m.main, argv) == CallExit(Raised(RuntimeError, "bug"), "", plan)

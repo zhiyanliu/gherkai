@@ -46,15 +46,25 @@ def _local_submit(tmp_path: Path, monkeypatch) -> tuple[Exit, Path]:
     return cli_exit(["submit", str(_write_feature(tmp_path)), "--report-dir", str(reports)]), reports
 
 
-def _submitted(got: Exit) -> str:
-    """建成的本机 submit 的 run 标识：标准输出只有它一行，按要素比（建立时刻接 6 位十六进制，每次不同）。"""
-    assert re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{6}\n", got.out), got
-    return got.out[:-1]
+# run 标识：建立时刻接 6 位十六进制，每次不同，按要素比
+_RUN_ID = r"\d{8}T\d{6}Z-[0-9a-f]{6}"
+# 建成的云端 submit 的标准输出只有 run 标识一行。用例从这一行取 run 标识（去掉换行）代入其余的期望，标准错误与日志里的 run 标识与它是
+# 同一个
+_RUN_ID_LINE = matching_text(_RUN_ID + r"\n")
 
 
 def _submitted_exit(run_id: str, reports: Path) -> Exit:
     return Exit(0, f"{run_id}\n", f"{_PLAN}已提交（本机后台推进中）。查进度：gherkai status {run_id} --backend local --report-dir "
                                   f"{reports.resolve()}\n")
+
+
+def _submitted_run(got: Exit, reports: Path) -> str:
+    """本机 submit 建成了 run：报告目录里只有这个 run 的目录，submit 的整份出口点名它。核过这两样之后交回 run 标识（取自报告目录），
+    用例拿它读 run 目录里的文件。没有建成时，失败说明里是 submit 的整份出口与报告目录里的各项。"""
+    listed = os.listdir(reports) if reports.is_dir() else []
+    run_id = listed[0] if len(listed) == 1 else ""
+    assert typed((got, listed)) == (_submitted_exit(run_id, reports), [matching_text(_RUN_ID)])
+    return run_id
 
 
 def _not_reporting(returned):
@@ -103,10 +113,9 @@ def test_the_log_escapes_characters_the_background_process_cannot_write_and_adva
     monkeypatch.setattr(detached, "advance_local_run", advance)
     got, reports = _local_submit(tmp_path, monkeypatch)
     inline_children.settle()
-    run_id = _submitted(got)
+    run_id = _submitted_run(got, reports)
     child = inline_children.only()
-    assert (got, child.returncode, child.error, tree(reports / run_id)["reconcile.log"]) == (
-        _submitted_exit(run_id, reports), 0, None, File(b"x\\udcffy\np\\udcffq\n"))
+    assert (child.returncode, child.error, tree(reports / run_id)["reconcile.log"]) == (0, None, File(b"x\\udcffy\np\\udcffq\n"))
 
 
 def test_threads_the_advancer_starts_layer_by_layer_write_into_its_log(tmp_path, monkeypatch, inline_children):
@@ -123,10 +132,9 @@ def test_threads_the_advancer_starts_layer_by_layer_write_into_its_log(tmp_path,
     monkeypatch.setattr(detached, "advance_local_run", advance)
     got, reports = _local_submit(tmp_path, monkeypatch)
     inline_children.settle()
-    run_id = _submitted(got)
-    assert (got, inline_children.only().returncode, tree(reports / run_id)["reconcile.log"]) == (
-        _submitted_exit(run_id, reports), 0,
-        File("推进线程自己写的\n推进起的线程写的\n那个线程再起的线程写的\\udcff\n".encode("utf-8")))
+    run_id = _submitted_run(got, reports)
+    assert (inline_children.only().returncode, tree(reports / run_id)["reconcile.log"]) == (
+        0, File("推进线程自己写的\n推进起的线程写的\n那个线程再起的线程写的\\udcff\n".encode("utf-8")))
 
 
 def test_a_thread_two_layers_below_the_advancer_reconfigures_the_streams_of_the_background_process(tmp_path, monkeypatch,
@@ -143,9 +151,8 @@ def test_a_thread_two_layers_below_the_advancer_reconfigures_the_streams_of_the_
     monkeypatch.setattr(detached, "advance_local_run", advance)
     got, reports = _local_submit(tmp_path, monkeypatch)
     inline_children.settle()
-    run_id = _submitted(got)
-    assert (got, inline_children.only().returncode, tree(reports / run_id)["reconcile.log"]) == (
-        _submitted_exit(run_id, reports), 0, File(b"r?s\nt?u\n"))
+    run_id = _submitted_run(got, reports)
+    assert (inline_children.only().returncode, tree(reports / run_id)["reconcile.log"]) == (0, File(b"r?s\nt?u\n"))
 
 
 def test_a_thread_still_running_after_the_entry_returns_writes_like_other_threads(tmp_path, monkeypatch, inline_children):
@@ -164,10 +171,9 @@ def test_a_thread_still_running_after_the_entry_returns_writes_like_other_thread
     monkeypatch.setattr(detached, "advance_local_run", advance)
     got, reports = _local_submit(tmp_path, monkeypatch)
     inline_children.settle()
-    run_id = _submitted(got)
+    run_id = _submitted_run(got, reports)
     late_exit = call_exit(lambda: (go.set(), wrote.wait(10))[1])
-    assert (got, late_exit, tree(reports / run_id)["reconcile.log"]) == (
-        _submitted_exit(run_id, reports), CallExit(True, "入口返回之后写的\n", ""), File(b""))
+    assert (late_exit, tree(reports / run_id)["reconcile.log"]) == (CallExit(True, "入口返回之后写的\n", ""), File(b""))
 
 
 def test_a_thread_outside_a_running_background_process_writes_and_reconfigures_its_own_streams(tmp_path, monkeypatch,
@@ -202,10 +208,9 @@ def test_a_thread_outside_a_running_background_process_writes_and_reconfigures_i
     during_exit = call_exit(during)
     go.set()
     inline_children.settle()
-    run_id = _submitted(got)
-    assert (got, during_exit, inline_children.only().returncode, tree(reports / run_id)["reconcile.log"]) == (
-        _submitted_exit(run_id, reports), CallExit(True, "用例的线程写到标准输出的\\udcff\n", "用例的线程写到标准错误的\\udcff\n"), 0,
-        File("推进写的?\n".encode("utf-8")))
+    run_id = _submitted_run(got, reports)
+    assert (during_exit, inline_children.only().returncode, tree(reports / run_id)["reconcile.log"]) == (
+        CallExit(True, "用例的线程写到标准输出的\\udcff\n", "用例的线程写到标准错误的\\udcff\n"), 0, File("推进写的?\n".encode("utf-8")))
 
 
 # ── 改接之前写的字 ────────────────────────────────────────────────────────────
@@ -326,9 +331,9 @@ def test_starting_a_process_in_a_thread_two_layers_below_the_advancer_is_refused
     monkeypatch.setattr(detached, "advance_local_run", advance)
     got, reports = _local_submit(tmp_path, monkeypatch)
     inline_children.settle()
-    run_id = _submitted(got)
-    assert (got, inline_children.only().returncode, box, marker.exists()) == (
-        _submitted_exit(run_id, reports), 0, {"started": Raised(AssertionError, _WORKER_REFUSED.format(argv=argv))}, False)
+    _submitted_run(got, reports)
+    assert (inline_children.only().returncode, box, marker.exists()) == (
+        0, {"started": Raised(AssertionError, _WORKER_REFUSED.format(argv=argv))}, False)
 
 
 def test_a_thread_outside_a_running_background_process_starts_processes_as_usual(tmp_path, monkeypatch, inline_children):
@@ -354,11 +359,9 @@ def test_a_thread_outside_a_running_background_process_starts_processes_as_usual
         recorded = list(spawned)
     go.set()
     inline_children.settle()
-    run_id = _submitted(got)
-    assert (got, during_exit, recorded, marker.exists(), inline_children.only().returncode,
-            tree(reports / run_id)["reconcile.log"]) == (
-        _submitted_exit(run_id, reports), CallExit(True, "", ""), [Spawn("popen", sys.executable, argv, None, {})], True, 0,
-        File(b""))
+    run_id = _submitted_run(got, reports)
+    assert (during_exit, recorded, marker.exists(), inline_children.only().returncode, tree(reports / run_id)["reconcile.log"]) == (
+        CallExit(True, "", ""), [Spawn("popen", sys.executable, argv, None, {})], True, 0, File(b""))
 
 
 def test_popen_error_stands_for_a_background_process_that_cannot_start(tmp_path, monkeypatch, inline_children):
@@ -425,11 +428,11 @@ def test_the_tunnel_watch_daemon_gives_the_exit_code_of_its_entry_and_writes_its
     service = _install_fake_tunnel(monkeypatch)
     got = cli_exit(_cloud_submit_argv(tmp_path, "--expose-local", ORIGIN))
     inline_children.settle()
-    run_id = _submitted(got)
+    run_id = got.out[:-1]
     child = inline_children.only()
     log = f"gherkai-tunnel-watch-{run_id}.log"
-    assert (got, child.entry, child.returncode, service.closed, typed(daemon_logs())) == (
-        Exit(0, f"{run_id}\n",
+    assert typed((got, child.entry, child.returncode, service.closed, daemon_logs())) == (
+        Exit(0, _RUN_ID_LINE,
              f"{_CLOUD_PLAN}隧道已建立：http://localhost:3000 → https://t.ngrok-free.app（访问受本次运行专用的会话保护；持有隧道的 "
              "gherkai 进程退出时隧道随之关闭）\n"
              f"隧道由本机的后台进程持有（日志 {tmp_path / log}），它在 run 结束时关闭隧道。注意：本机需保持开机联网直到 run 终态——"
@@ -437,9 +440,9 @@ def test_the_tunnel_watch_daemon_gives_the_exit_code_of_its_entry_and_writes_its
              f"已提交到云端（提交记录已落库，云端已接管推进）。查进度：gherkai status {run_id} --backend cloud --prefix gherkai- "
              "--region us-east-1 --report-dir reports\n"),
         "_tunnel_watch", 0, True,
-        typed({log: matching_text(re.escape(f"tunnel-watch: 隧道已建立，等待 run {run_id} 结束（最晚到 ")
-                                  + r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}"
-                                  + re.escape(f" 关闭）\ntunnel-watch: run {run_id} 已结束（passed），隧道已关闭\n"))}))
+        {log: matching_text(re.escape(f"tunnel-watch: 隧道已建立，等待 run {run_id} 结束（最晚到 ")
+                            + r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}"
+                            + re.escape(f" 关闭）\ntunnel-watch: run {run_id} 已结束（passed），隧道已关闭\n"))})
 
 
 def test_the_tunnel_watch_daemon_gives_exit_code_2_of_its_entry_when_the_tunnel_does_not_start(tmp_path, monkeypatch,

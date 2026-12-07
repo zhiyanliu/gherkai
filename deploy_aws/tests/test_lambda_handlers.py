@@ -27,10 +27,8 @@ import reconciler  # noqa: E402
 
 # 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import (  # noqa: E402,F401
-    aws_requests, AwsRequest, call_exit, CallExit, cli_exit, Dir, Exit, File, file_ops, FileOp, json_doc, json_lines,
-    lambda_exit, LambdaExit, Link, Logged, main_exit, matching, matching_text, outcome, parse_output, process_exit,
-    Raised, Spawn, spawns, Table, Tree, tree, typed, WorkerExit,
+from _exits import (  # noqa: E402
+    aws_requests, AwsRequest, call_exit, CallExit, json_doc, lambda_exit, LambdaExit, Logged, matching, outcome, Raised, typed,
 )
 
 
@@ -319,17 +317,6 @@ def test_the_three_recognised_payloads_classify_into_their_kind_and_values():
     assert reconciler._classify_payload(legal["run-timer"]) == P(K.RUN_TIMER, run_id="run-1", timer="overdue")
     assert reconciler._classify_payload({"run_id": "run-1", "run_timer": "deadline"}) == P(K.RUN_TIMER, run_id="run-1",
                                                                                            timer="deadline")
-
-
-def _assert_left_alone(label: str, out: str, assembled: list, advancer_calls: list, cloud_env, runs_before, fake_ecs,
-                       recorded_schedules) -> None:
-    """认不出的载荷：恰好记一行认不出的日志，没有装配后端、没有任何 AWS 调用（不读表、不起停 task、不建触发），runs 表一个属性没变。"""
-    lines = out.splitlines()
-    assert len(lines) == 1 and lines[0].startswith(f"{label}: 认不出的调用载荷"), lines
-    assert assembled == [] and advancer_calls == [], (assembled, advancer_calls)
-    assert _runs_items(cloud_env) == runs_before
-    assert (fake_ecs.listed, fake_ecs.described, fake_ecs.stopped, fake_ecs.run_tasks) == ([], [], [], [])
-    assert recorded_schedules.calls == []
 
 
 def _seed_a_run_every_recognised_payload_would_change(cloud_env, fake_ecs, monkeypatch) -> tuple[list, list]:
@@ -712,7 +699,8 @@ class _FakeEcs:
     scope_id? / started_by?——scope_id 缺省用构造时的 `scope_id`，给多 task 场景造出「只有一个匹配目标」；started_by 缺省是 run-1）。
     list_tasks 按 desiredStatus 与 startedBy 过滤（ECS 语义：正在停止/已停止的不在 RUNNING 列表里），每次调用的参数记进 `listed`；
     describe 返回带 SCOPE_ID env 的 overrides。stop_task 之后这个 task 的期望状态即为已停止，按「运行中」再列不出它（与真实的 ECS
-    相同，ADR 0054 实测项 27）；对已停止的 task 照常成功返回。run_task 记下请求、返回一个新的 task。
+    相同，ADR 0054 实测项 27）；对已停止的 task 照常成功返回。run_task 记下请求、返回一个新的 task，它的 scope 取请求 overrides 里
+    的 SCOPE_ID（真实的 DescribeTasks 原样给出 RunTask 请求的 overrides）。forget 之后 ECS 不再有这个 task 的记录。
 
     **两条真 ECS 上限照搬**（单页 100 与 tasks 硬上限 100，实现必须翻页 + 分批才过得去）：list_tasks 一页最多
     `PAGE` 条、给了 `maxResults` 则按它（仍夹在 `PAGE` 以内，同真 API）、还有下页就带 `nextToken`（本替身里
@@ -793,8 +781,14 @@ class _FakeEcs:
     def run_task(self, **kw):
         self.run_tasks.append(kw)
         arn = f"arn:task/started-{len(self.run_tasks)}"
-        self.add(arn, started_by=kw.get("startedBy"))
+        [scope_id] = [e["value"] for co in kw["overrides"]["containerOverrides"] for e in co["environment"]
+                      if e["name"] == "SCOPE_ID"]
+        self.add(arn, started_by=kw.get("startedBy"), scope_id=scope_id)
         return {"tasks": [{"taskArn": arn}], "failures": []}
+
+    def forget(self, arn):
+        """ECS 不再保留这个 task 的记录（停止已久）：既列不出，也描述不了。"""
+        self._tasks = [t for t in self._tasks if t["arn"] != arn]
 
 
 def _stopped_filler(n, *, exit_code=0):
@@ -2556,12 +2550,11 @@ def test_the_handler_paths_use_every_listed_grant(cloud_env, fake_ecs, monkeypat
     """反面（记录不空转、清单不多授）：经两个 handler 走一遍几条典型路径，记下的调用换算出的授权覆盖清单的每一项。
     - kicker 收到 STATE 条目的新建（两个引擎各一个 job）：过闸（读运行态与头、取 jobs 对象），建 run 的两次定时触发，首轮推进里认领两个
       job，各写一个带对象 tag 的 job 输入、建 job 到点停止的触发、起两个 family 的 task；
-    - job 到点停止（时钟已过两个 job 的截止时刻）：点查退出记录、在本 cluster 里列出与描述 task、停 task；之后推进里的防御扫对找不到
-      task 的另一个 job 补写退出记录；
+    - job 到点停止（时钟已过两个 job 的截止时刻）：点查退出记录、在本 cluster 里列出与描述 task、停 task；之后推进里的防御扫对 task 已
+      不在 ECS 的记录里、也没有退出记录的另一个 job 补写退出记录；
     - reconciler 收到退出记录：终态写、存判定明细，使 run 成为终态之后取回明细生成报告、清扫。
     清单里有一项没有任何路径用到时这里失败：要么从清单与 IaC 里删掉它，要么补上用到它的路径。"""
     from gherkai_core.adapters.event_log import DdbEventLog
-    from gherkai_core.model import TERMINAL_STATUSES
     from gherkai_runtime import compose
 
     store = DynamoDBRunStore(cloud_env["runs"], jobs_objects=_jobs_objects(), detached=True)
@@ -2576,6 +2569,8 @@ def test_the_handler_paths_use_every_listed_grant(cloud_env, fake_ecs, monkeypat
         RunState(run_id="run-1", status=Status.PENDING, jobs={sid: JobState(sid, Status.PENDING) for sid in ("a", "b")},
                  started_at="t0"))
 
+    claimed = _dt.datetime.fromisoformat(_CLAIMED)  # 首轮推进认领两个 job 的时刻：截止时刻与防御扫读到的已过秒数都由它算出
+    monkeypatch.setattr(compose, "now", lambda: claimed)
     assert typed(lambda_exit(reconciler.kicker_handler, {"Records": [_runs_stream_record("run-1")]}, None)) == typed(LambdaExit(
         {"ok": True, "runs": ["run-1"]}, ["kicker: run run-1 到允许运行的时间那一次的定时触发建好（2999-01-01T00:00:00+00:00）",
                                           "kicker: run run-1 允许运行的时间再过 5 分钟那一次的定时触发建好（2999-01-01T00:06:00+00:00）",
@@ -2583,14 +2578,26 @@ def test_the_handler_paths_use_every_listed_grant(cloud_env, fake_ecs, monkeypat
     assert [store.load_run_state("run-1").jobs[sid].status for sid in ("a", "b")] == [Status.RUNNING, Status.RUNNING]
     assert len(fake_ecs.run_tasks) == 2
 
-    later = compose.now() + _dt.timedelta(days=1)  # 过了两个 job 的截止时刻，远在运行期限之前
+    fake_ecs.forget("arn:task/started-2")  # b 的 task 停止已久，ECS 不再有它的记录，它的退出记录也没有到
+    later = claimed + _dt.timedelta(days=1)  # 过了两个 job 的截止时刻（认领加预算 300 秒），远在运行期限之前
     monkeypatch.setattr(compose, "now", lambda: later)
-    reconciler.kicker_handler({"run_id": "run-1", "timeout_scope": "a"}, None)
-    assert fake_ecs.stopped, "job 到点停止没有停 task，断言会空转"
+    assert typed(lambda_exit(reconciler.kicker_handler, {"run_id": "run-1", "timeout_scope": "a"}, None)) == typed(LambdaExit(
+        {"ok": True, "runs": ["run-1"]}, [
+            "timeout-stop: run=run-1 scope=a task=arn:task/started-1（job 的墙钟预算用尽）",
+            "kicker: run run-1 advanced (not done)",
+            "defensive-timeout: run=run-1 scope=a 已过截止时刻（job 的墙钟预算用尽）86100 秒，超过余量 120 秒",
+            "timeout-noop: run=run-1 scope=a task=arn:task/started-1 正在停止，等它的退出事件到达之后再收尾",
+            "defensive-timeout: run=run-1 scope=b 已过截止时刻（job 的墙钟预算用尽）86100 秒，超过余量 120 秒",
+            "timeout-converge: run=run-1 scope=b 找不到这个 job 的 task，也没有它的退出记录，写下一条判为超时、退出码未知的退出记录"],
+        [], []))
+    assert fake_ecs.stopped == [
+        {"cluster": "gherkai-cluster", "task": "arn:task/started-1", "reason": "gherkai-job-timeout: scope exceeded 300s budget"}]
 
     DdbEventLog(cloud_env["events_client"], _EVENTS_TABLE, "run-1", ["a", "b"]).record_exit("a", 0, exited_at=later)
-    reconciler.handler({"Records": [_exit_stream_record("run-1", "a")]}, None)
-    assert store.load_run_state("run-1").status in TERMINAL_STATUSES
+    assert typed(lambda_exit(reconciler.handler, {"Records": [_exit_stream_record("run-1", "a")]}, None)) == typed(LambdaExit(
+        {"ok": True, "runs": ["run-1"]},
+        ["reconciler: run run-1 done + committed", "sweep: run run-1：没有列出仍在执行的 task"], [], []))
+    assert store.load_run_state("run-1").status == Status.ERROR
 
     assert _uncovered(_advancer_calls) == []
     listed = advancer_grants(region="us-east-1", account=_ACCOUNT, prefix="gherkai-")
@@ -3738,12 +3745,6 @@ def test_the_error_ending_that_finds_the_run_state_unreadable_only_logs(cloud_en
         "或不是认得的状态值，记录读不出，这次没有改写它。"], [], [])
     assert [(c.service, c.operation, c.params) for c in _advancer_calls] == [_GET_STATE, _GET_STATE]
     assert [_state_item(cloud_env)] == corrupted
-
-
-def _without_frames(lines: list[str]) -> list[str]:
-    """一段回溯去掉各帧的行：帧的行（文件位置、源码行与标出位置的那一行）以空格起头，内容随安装位置与解释器版本而变，不能写成字面量；留下
-    各段的标题、异常行与段间的说明，按原来的先后。"""
-    return [line for line in lines if not line.startswith(" ")]
 
 
 _TRACEBACK_HEADER = "Traceback (most recent call last):"
@@ -7173,14 +7174,6 @@ def _events_log(cloud_env, *scopes: str):
     return DdbEventLog(cloud_env["events_client"], _EVENTS_TABLE, "run-1", list(scopes))
 
 
-def _named_detail(state, scope_id: str) -> dict:
-    """运行态里这个 job 点名的那一份判定明细（键只由标识构成）。"""
-    import boto3
-
-    key = f"reports/run-1/jobs/{state.jobs[scope_id].result_id}.json"
-    return json.loads(boto3.client("s3", region_name="us-east-1").get_object(Bucket=_BUCKET, Key=key)["Body"].read())
-
-
 def test_a_truncated_job_is_stopped_as_truncated_up_to_its_cutoff_and_as_timed_out_after_it(timeout_built, tmp_path,
                                                                                             monkeypatch):
     """按本 Lambda 的时钟对照截止时刻（认领 10:00:00 加预算 300 秒，10:05:00）：读到的时刻恰好等于截止时刻时还没有过（「已过」是严格晚于，
@@ -7444,16 +7437,6 @@ def _invoke_stop(entry: str, scopes: tuple[str, ...]) -> list[LambdaExit]:
     else:
         calls = [(reconciler.kicker_handler, _DEADLINE)]
     return [lambda_exit(handler, payload, None) for handler, payload in calls]
-
-
-def _unlocated_line(entry: str, scope_id: str, undescribed: int = 1) -> str:
-    """entry 那一种停止定位不了 scope_id 时日志里的那一行：截断停止只记一行、不算失败；定时触发的两个入口把它记为这次调用的失败，日志里
-    是 `_each_run` 打出的回溯的末行，异常的类型是 `_TaskNotLocated`。两种都说有几个 task 的状态取不到、没有处置哪个 job。"""
-    said = (f"run=run-1 scope={scope_id} 列出的 task 里有 {undescribed} 个这一遍取不到状态，其余的都不是这个 job 的，"
-            "无法确定它有没有 task")
-    if entry == "truncation":
-        return f"truncated-skip: {said}，这次不处置它，留给之后的调用"
-    return f"{reconciler.__name__}._TaskNotLocated: {said}，这次没有处置它"
 
 
 def _exits_of(cloud_env, scope_id: str) -> list[tuple]:
@@ -8069,13 +8052,6 @@ def test_only_the_truncated_jobs_written_in_the_batch_have_their_tasks_listed(cl
          {"cluster": "gherkai-cluster", "startedBy": "run-1", "desiredStatus": "STOPPED"}], [["arn:task/a", "arn:task/b"]],
         [{"cluster": "gherkai-cluster", "task": "arn:task/a", "reason": "gherkai: the worker sent an invalid event; stopping its task"}],
         []))
-
-
-_KICKER_PATHS = {
-    "state-insert": lambda: reconciler.kicker_handler({"Records": [_runs_stream_record("run-1")]}, None),
-    "job-timeout": lambda: reconciler.kicker_handler({"run_id": "run-1", "timeout_scope": "b"}, None),
-    "deadline": lambda: reconciler.kicker_handler(_DEADLINE, None),
-}
 
 
 @pytest.mark.parametrize("entry", ["deadline", "job-timeout", "state-insert"])

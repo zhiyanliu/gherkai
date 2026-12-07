@@ -33,7 +33,7 @@ from gherkai_worker_novaact.lib import constants as C
 from gherkai_worker_novaact.lib import tunnel_warmup as W
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cli" / "tests"))
-from _exits import Exit, Raised, WorkerExit, main_exit, novaact_worker_exit, outcome, typed, worker_env  # noqa: E402
+from _exits import CallExit, Exit, Raised, WorkerExit, main_exit, novaact_worker_exit, outcome, raised_exit, typed, worker_env  # noqa: E402
 
 RUN = "20260629T141207Z-a3f9c1"
 CHECKOUT_HASH = "c7761e58969f7edd"  # sha256("checkout") 的前 16 位，另算后写死（与 Midscene 侧会话名单测同一组期望值）
@@ -529,12 +529,12 @@ def test_stop_signal_during_warmup_pairs_the_session_only(world, monkeypatch):
     assert typed((_main(world), world.sink.events)) == (Exit(0, "", _NORMAL_STDERR + _STOPPED), [_opened("sess-1"), _closed("sess-1")])
 
 
-def test_scope_started_emit_failure_is_not_retried_as_a_connect_failure(world, monkeypatch, capsys):
+def test_scope_started_emit_failure_is_not_retried_as_a_connect_failure(world, monkeypatch):
     """scope_started 的 emit 自身抛错（事件管道已断，BrokenPipeError 是 ConnectionError 的子类）：结果不确定，按已越过重试域
     边界处理（ADR 0028）——不再建一个计费会话、不发第二条 scope_started，异常原样冒泡；这次的会话照常释放并配对。
 
     异常从入口冒出，真实进程里由解释器写回溯、以 1 退出；执行入口不仿真这一段，所以这里比冒出的异常，与它冒出之前两条流上写出的
-    全文（执行入口把它们写回测试进程的两条流，由 capsys 读回）。"""
+    全文。"""
     monkeypatch.setattr(rs, "_backoff_interrupted", lambda attempt: False)
     emit = world.sink.emit
 
@@ -544,9 +544,9 @@ def test_scope_started_emit_failure_is_not_retried_as_a_connect_failure(world, m
         emit(ev)
 
     monkeypatch.setattr(world.sink, "emit", broken_on_scope_started)
-    got = outcome(_main, world)
-    assert typed((got, world.n_start, world.sink.events, tuple(capsys.readouterr()))) == (
-        Raised(BrokenPipeError, "events pipe closed"), 1, [_opened("sess-1"), _closed("sess-1")], ("", _NORMAL_STDERR))
+    got = raised_exit(rs.main, [], stdin=world.job.encode("utf-8") + b"\n")
+    assert typed((got, world.n_start, world.sink.events)) == (
+        CallExit(Raised(BrokenPipeError, "events pipe closed"), "", _NORMAL_STDERR), 1, [_opened("sess-1"), _closed("sess-1")])
 
 
 def test_connect_retry_pairs_the_discarded_attempt_and_names_each_attempt(world):
