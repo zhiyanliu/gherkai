@@ -79,7 +79,7 @@ PROVIDER_ENTRY_POINT = "aws"   # 本包在 `gherkai.deploy` 下登记的 entry p
 FIXED_NOW = datetime(2026, 9, 8, 12, 0, tzinfo=timezone.utc)   # 不给 `clock` 时时钟停在这一刻
 NODE_VERSION = "v22.0.0"   # PATH 上那个 `node` 答的版本，满足工具链前置的下限
 WORK_DIR = "<work-dir>"    # `CdkCall` 里 cdk 工作目录（每次调用新建的临时目录）的写法
-# 生产一侧经环境变量交给 cdk 的几项（`Provider._invoke_cdk`）；`CdkCall.env` 只记这几项里出现的
+# 生产一侧经环境变量交给 cdk 的几项（`Provider._invoke_cdk`）：`CdkCall.env` 不论它们从哪里来都记下
 CDK_ENV_KEYS = ("AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE", "GHERKAI_LAMBDA_ASSET_DIR")
 # 不给 `device_farm` 时找回的项目：账号取 moto 的固定账号
 DEVICE_FARM_PROJECT = "arn:aws:devicefarm:us-west-2:123456789012:project:devices-0001"
@@ -143,10 +143,14 @@ def cdk_executable() -> str:
 # ── cdk ──────────────────────────────────────────────────────────────────────
 
 class CdkCall(NamedTuple):
-    """一次 cdk 调用：整份 argv（工作目录的路径换成 `WORK_DIR`）与生产一侧交给它的环境变量（`CDK_ENV_KEYS` 里出现的几项，值里的
-    工作目录同样换成 `WORK_DIR`）。"""
+    """一次 cdk 调用：整份 argv（工作目录的路径换成 `WORK_DIR`）；生产一侧交给它的环境里的 `CDK_ENV_KEYS` 各项，与相对调用那一刻测试
+    进程的环境改过值或新加的各项（`env`，值里的工作目录同样换成 `WORK_DIR`）；测试进程的环境里有、交给 cdk 的环境里没有的变量名
+    （`dropped`，按名字排序；继承来的变量都交给了 cdk 时为空）。只记名字与有差别的值，失败说明里不出现执行测试那台机器的整份环境。
+    生产一侧不给 env 时 cdk 继承测试进程的环境，`env` 只有其中的 `CDK_ENV_KEYS` 各项；给出空映射时 `env` 为空、`dropped` 是测试进程
+    环境里的全部变量名。"""
     argv: list[str]
     env: dict[str, str]
+    dropped: tuple[str, ...] = ()
 
 
 class Cdk:
@@ -171,8 +175,11 @@ class Cdk:
         def scrub(text: str) -> str:
             return text.replace(work, WORK_DIR) if work else text
 
-        given = dict(env or os.environ)
-        call = CdkCall([scrub(a) for a in argv], {k: scrub(given[k]) for k in CDK_ENV_KEYS if k in given})
+        inherited = dict(os.environ)
+        given = inherited if env is None else dict(env)
+        call = CdkCall([scrub(a) for a in argv],
+                       {k: scrub(v) for k, v in given.items() if k in CDK_ENV_KEYS or inherited.get(k) != v},
+                       tuple(sorted(k for k in inherited if k not in given)))
         if self.returncode is None:
             pytest.fail(f"这条命令不该调用 cdk：{call.argv}")
         self.calls.append(call)

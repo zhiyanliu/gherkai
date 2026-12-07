@@ -8,7 +8,6 @@ from __future__ import annotations
 import errno
 import json
 import os
-import select
 import stat
 import subprocess
 import sys
@@ -25,7 +24,7 @@ from gherkai_core.wire import IntegerTooLong, NonStandardJsonConstant, Unwritabl
 from gherkai_runtime import handoff
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import CallExit, Raised, call_exit, outcome, typed  # noqa: E402
+from _exits import KEEP_OPEN, CallExit, Dir, File, Raised, WorkerExit, call_exit, outcome, running_process, tree, typed  # noqa: E402
 
 _SECRET = "tok-3f9c1a"
 _WARMUP = f"https://abc.ngrok-free.app/__gherkai_warmup?token={_SECRET}"
@@ -462,54 +461,28 @@ print("released", flush=True)
 '''
 
 
-def _read_until_eof(fds: list[int], timeout_s: float) -> list[bytes]:
-    bufs = {fd: bytearray() for fd in fds}
-    pending = set(fds)
-    deadline = time.monotonic() + timeout_s
-    while pending:
-        left = deadline - time.monotonic()
-        if left <= 0:
-            pytest.fail(f"{timeout_s} 秒内捕获管道没有读到文件结束；已读到 {[bytes(bufs[fd]) for fd in fds]}")
-        ready, _, _ = select.select(sorted(pending), [], [], left)
-        for fd in ready:
-            chunk = os.read(fd, 65536)
-            if chunk:
-                bufs[fd] += chunk
-            else:
-                pending.discard(fd)
-    return [bytes(bufs[fd]) for fd in fds]
-
-
 def test_redirect_output_moves_later_output_to_the_log_and_releases_the_capture_pipes(tmp_path):
     """子进程改接之后：父进程捕获它标准输出与错误的管道随即读到文件结束（子进程这时还在），改接之前缓冲的输出留在原处，
-    改接之后的输出、它再启动的子进程的输出都在日志里；标准输入改接空设备。"""
+    改接之后的输出、它再启动的子进程的输出都在日志里；标准输入改接空设备（改接之前它是一条一直开着的管道，读它会一直等）。"""
     log = tmp_path / "reconcile.log"
     release_r, release_w = os.pipe()
     env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
-    proc = subprocess.Popen([sys.executable, "-c", _REDIRECT_CHILD, str(log), str(release_r)],
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            pass_fds=(release_r,), cwd=tmp_path, env=env)
-    os.close(release_r)
     try:
-        out, err = _read_until_eof([proc.stdout.fileno(), proc.stderr.fileno()], timeout_s=30.0)
-        assert proc.poll() is None, "捕获管道读到文件结束时子进程应当还在"
+        with running_process([sys.executable, "-c", _REDIRECT_CHILD, str(log), str(release_r)], stdin=KEEP_OPEN,
+                             pass_fds=(release_r,), cwd=tmp_path, env=env) as proc:
+            os.close(release_r)
+            release_r = None
+            closed = (proc.wait_closed(timeout=30), proc.running)
+            os.close(release_w)   # 放行：子进程读到文件结束同样继续
+            release_w = None
+            got = proc.wait(timeout=30)
     finally:
-        os.close(release_w)   # 放行：子进程读到文件结束同样继续
-        try:
-            rc = proc.wait(timeout=30)
-        finally:
-            proc.kill()
-            proc.wait()
-            proc.stdin.close()
-            proc.stdout.close()
-            proc.stderr.close()
-    assert rc == 0, err.decode()
-    assert b"before-stdout" in out and b"after" not in out
-    assert b"before-stderr" in err and b"after" not in err
-    text = log.read_bytes().decode("utf-8")
-    for want in ("after-stdout", "after-stderr", "log-fd-closed", "stdin-read:b''", "grandchild-stdout", "released"):
-        assert want in text
-    assert "before-" not in text
+        for fd in (release_r, release_w):
+            if fd is not None:
+                os.close(fd)
+    assert (closed, got) == ((None, True), WorkerExit(0, "before-stdout\n", "before-stderr\n"))
+    assert tree(tmp_path) == {".": Dir(), "reconcile.log": File(
+        b"after-stdout\nafter-stderr\nlog-fd-closed\nstdin-read:b''\ngrandchild-stdout\nreleased\n")}
 
 
 # ── WatchChannel ────────────────────────────────────────────────────────────

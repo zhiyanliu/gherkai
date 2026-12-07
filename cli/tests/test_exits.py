@@ -178,7 +178,8 @@ def test_cli_exit_treats_a_none_return_like_sys_exit(monkeypatch):
 
 
 def test_cli_exit_lets_other_exceptions_through_and_writes_the_streams_back(monkeypatch, capsys):
-    """别的异常照常抛出；至此取到的两条流写回测试进程的标准输出与标准错误，要核对它们的用例从 capsys 读。"""
+    """别的异常照常抛出；至此取到的两条流写回测试进程的标准输出与标准错误（这一格守的就是写回，所以从 capsys 读；被守的行为是入口原样
+    抛出异常的用例用 `raised_exit`）。"""
     def body():
         print("抛出之前")
         sys.stderr.write("说明\n")
@@ -840,7 +841,8 @@ def test_written_so_far_raises_when_a_stream_is_not_utf_8(monkeypatch, stream):
 def test_written_so_far_outside_an_execution_says_where_it_works(where):
     """不在执行期间（什么都没有进入，或只在单独使用的日志的块里）调用即抛出。"""
     call = written_so_far if where == "outside-everything" else lambda: _in_logging_block(written_so_far)
-    assert outcome(call) == Raised(RuntimeError, "written_so_far 只在 cli_exit、main_exit、lambda_exit 或 call_exit 执行期间可用")
+    assert outcome(call) == Raised(
+        RuntimeError, "written_so_far 只在 cli_exit、main_exit、raised_exit、call_exit、logged_exit 或 lambda_exit 执行期间可用")
 
 
 def test_logging_without_test_handlers_lets_records_reach_stderr_and_restores_the_handlers(capsys):
@@ -2544,11 +2546,12 @@ def test_module_caches_cleared_empties_every_module_cache_on_entering_and_leavin
     assert (seen, _module_caches()) == ([({}, None, {})], ({}, None, {}))
 
 
-# 生产代码读环境变量的位置的扫描面：命令行工具、core、runtime 与部署 provider；Lambda 的环境由部署给出，不在其内
-_ENV_SCAN_ROOTS = ("cli/gherkai_cli", "core/gherkai_core", "runtime/gherkai_runtime", "deploy_aws/gherkai_deploy_aws")
-_ENV_SCAN_SKIPPED = "deploy_aws/gherkai_deploy_aws/lambdas/"
+# 生产代码读环境变量的位置的扫描面：命令行工具、core、runtime、部署 provider 与 Nova Act worker；Lambda 的环境由部署给出，不在其内
 _PACKAGE_DIRS = {"gherkai_cli": "cli/gherkai_cli", "gherkai_core": "core/gherkai_core", "gherkai_runtime": "runtime/gherkai_runtime",
-                 "gherkai_deploy_aws": "deploy_aws/gherkai_deploy_aws"}
+                 "gherkai_deploy_aws": "deploy_aws/gherkai_deploy_aws",
+                 "gherkai_worker_novaact": "engines/novaact/gherkai_worker_novaact"}
+_ENV_SCAN_ROOTS = tuple(_PACKAGE_DIRS.values())
+_ENV_SCAN_SKIPPED = "deploy_aws/gherkai_deploy_aws/lambdas/"
 _REPO = Path(__file__).resolve().parents[2]
 
 # 读环境变量、名字从写法上定不下来的位置：{(文件, 函数): (这一处读到的名字, 理由)}。函数写成它在模块里的限定名（类里的方法是「类.方法」）。
@@ -2652,8 +2655,14 @@ def _module_bindings(tree: ast.Module, package: str) -> dict:
 
 
 def _package_of(path: str) -> str:
-    """仓库相对路径对应的模块名：cli/gherkai_cli/config.py → gherkai_cli.config。"""
-    return ".".join(Path(path).with_suffix("").parts[1:])
+    """仓库相对路径对应的模块名：cli/gherkai_cli/config.py → gherkai_cli.config，
+    engines/novaact/gherkai_worker_novaact/lib/constants.py → gherkai_worker_novaact.lib.constants。"""
+    parts = Path(path).with_suffix("").parts
+    for package, directory in _PACKAGE_DIRS.items():
+        depth = len(Path(directory).parts)
+        if parts[:depth] == Path(directory).parts:
+            return ".".join((package, *parts[depth:]))
+    return ".".join(parts[1:])
 
 
 def environment_reads(source: str, path: str, module_source=None) -> _EnvReads:
@@ -2790,16 +2799,20 @@ def environment_reads(source: str, path: str, module_source=None) -> _EnvReads:
     return _EnvReads(names, sites)
 
 
-def _module_source(module: str) -> str | None:
-    """生产模块的源码（`gherkai_deploy_aws.names` → deploy_aws/gherkai_deploy_aws/names.py）；不是扫描面上的模块时为 None。"""
-    top, _, rest = module.partition(".")
-    if top not in _PACKAGE_DIRS:
+def _module_sources(root: Path):
+    """root 之下生产模块的源码的取法：`gherkai_deploy_aws.names` → root/deploy_aws/gherkai_deploy_aws/names.py 的文字；不是扫描面上的
+    模块、或 root 之下没有那个文件时为 None。"""
+    def source(module: str) -> str | None:
+        top, _, rest = module.partition(".")
+        if top not in _PACKAGE_DIRS:
+            return None
+        base = root / _PACKAGE_DIRS[top] / Path(*rest.split(".")) if rest else root / _PACKAGE_DIRS[top]
+        for candidate in (base.with_suffix(".py"), base / "__init__.py"):
+            if candidate.is_file():
+                return candidate.read_bytes().decode("utf-8")
         return None
-    base = _REPO / _PACKAGE_DIRS[top] / Path(*rest.split(".")) if rest else _REPO / _PACKAGE_DIRS[top]
-    for candidate in (base.with_suffix(".py"), base / "__init__.py"):
-        if candidate.is_file():
-            return candidate.read_bytes().decode("utf-8")
-    return None
+
+    return source
 
 
 def _env_scan_files() -> list[str]:
@@ -2810,15 +2823,34 @@ def _env_scan_files() -> list[str]:
     return [f for f in git_listed(_ENV_SCAN_ROOTS) if f.endswith(".py") and not f.startswith(_ENV_SCAN_SKIPPED)]
 
 
-def test_the_test_environment_takes_away_every_environment_variable_the_production_code_reads():
-    """生产代码读的每一个环境变量（按语法树扫出的，与登记的间接读取读到的）都由测试环境去掉或固定（`PRODUCTION_SETTINGS`、
-    `AWS_FIXED`），或写明了不去掉的理由（`ENVIRONMENT_KEPT`）；`PRODUCTION_SETTINGS` 与 `ENVIRONMENT_KEPT` 的每一项都是生产代码读的；名字
-    定不下来的位置都登记了，登记的位置都还在。执行测试的机器上设了这四个包读的哪些变量，用例的结论因此不变。照不出的：经参数交出的
-    `os.environ` 在被调函数里按名字新读的变量（登记里写下的名字不随被调函数核对），与扫描面之外（Nova Act worker、Lambda）读的变量。"""
+class _EnvGuard(NamedTuple):
+    """环境变量护栏对一个扫描面的判定，四项都为空即通过：生产代码读、测试环境没有去掉的变量 {名字: [读它的位置…]}（加进
+    `_test_environment.PRODUCTION_SETTINGS`，确有理由不去掉的写进 `ENVIRONMENT_KEPT`）；测试环境里列着、生产代码不再读的项；名字定不
+    下来、没有登记的读取位置（登记进 `_ENV_READ_INDIRECTLY`）；登记了、已经没有读取的位置。"""
+    not_taken_away: dict
+    listed_but_not_read: list
+    unregistered: list
+    registered_but_gone: list
+
+
+def _covered(name: str, listed) -> bool:
+    """name（读到的名字，或带 `*` 的名字模式）落在 listed 的某一项里：与它相同，或与那一项的模式相配（读到的模式里的 `*` 按字面比）。"""
+    import fnmatch
+
+    return any(fnmatch.fnmatchcase(name, entry) for entry in listed)
+
+
+def environment_guard(root: Path, paths) -> _EnvGuard:
+    """环境变量护栏的判定：扫 root 之下的 paths（仓库相对路径）读环境变量的位置（`environment_reads`，另一个模块的常量也从 root 之下
+    取），连同 `_ENV_READ_INDIRECTLY` 登记的间接读取，对照测试环境的各张清单。读到的名字由测试环境去掉或固定即算去掉：在
+    `PRODUCTION_SETTINGS`、`AWS_FIXED`、`LIBRARY_SETTINGS`、`INTERPRETER_SETTINGS` 或 `ENVIRONMENT_KEPT` 里，或与其中带 `*` 的一项相配
+    （`AWS_FIXED` 里的 `AWS_*` 即全部 `AWS_` 开头的变量）；`PRODUCTION_SETTINGS` 与 `ENVIRONMENT_KEPT` 的每一项要有读到的名字与它相同
+    或相配。"""
     read: dict[str, list[str]] = {}
     unregistered, used = [], set()
-    for path in _env_scan_files():
-        found = environment_reads((_REPO / path).read_text(encoding="utf-8"), path, _module_source)
+    source = _module_sources(root)
+    for path in paths:
+        found = environment_reads((root / path).read_bytes().decode("utf-8"), path, source)
         for name, lines in found.names.items():
             read.setdefault(name, []).extend(f"{path}:{line}" for line in lines)
         for owner, line, code in found.sites:
@@ -2829,12 +2861,88 @@ def test_the_test_environment_takes_away_every_environment_variable_the_producti
     for site, (names, _reason) in _ENV_READ_INDIRECTLY.items():
         for name in names:
             read.setdefault(name, []).append(f"{site[0]}（{site[1]}）")
-    covered = set(PRODUCTION_SETTINGS) | set(AWS_FIXED) | set(ENVIRONMENT_KEPT)
-    assert ({name: where for name, where in sorted(read.items()) if name not in covered},
-            sorted((set(PRODUCTION_SETTINGS) | set(ENVIRONMENT_KEPT)) - set(read)), unregistered,
-            sorted(set(_ENV_READ_INDIRECTLY) - used)) == ({}, [], [], []), (
-        "依次是：生产代码读、测试环境没有去掉的变量（加进 _test_environment.PRODUCTION_SETTINGS，确有理由不去掉的写进 ENVIRONMENT_KEPT）；"
-        "测试环境里列着、生产代码不再读的变量；名字定不下来、没有登记的读取位置（登记进 _ENV_READ_INDIRECTLY）；登记了、已经没有读取的位置")
+    from _test_environment import INTERPRETER_SETTINGS, LIBRARY_SETTINGS
+
+    removed = (*PRODUCTION_SETTINGS, *AWS_FIXED, *LIBRARY_SETTINGS, *INTERPRETER_SETTINGS, *ENVIRONMENT_KEPT)
+    return _EnvGuard({name: where for name, where in sorted(read.items()) if not _covered(name, removed)},
+                     sorted(entry for entry in (*PRODUCTION_SETTINGS, *ENVIRONMENT_KEPT)
+                            if not any(_covered(name, (entry,)) for name in read)),
+                     unregistered, sorted(set(_ENV_READ_INDIRECTLY) - used))
+
+
+def test_the_test_environment_takes_away_every_environment_variable_the_production_code_reads():
+    """生产代码读的每一个环境变量（按语法树扫出的，与登记的间接读取读到的）都由测试环境去掉或固定，或写明了不去掉的理由
+    （`ENVIRONMENT_KEPT`）；`PRODUCTION_SETTINGS` 与 `ENVIRONMENT_KEPT` 的每一项都是生产代码读的；名字定不下来的位置都登记了，登记的位置
+    都还在（四项的说明见 `_EnvGuard`）。执行测试的机器上设了这五个包读的哪些变量，用例的结论因此不变。照不出的：经参数交出的
+    `os.environ` 在被调函数里按名字新读的变量（登记里写下的名字不随被调函数核对），与扫描面之外（Lambda）读的变量。"""
+    assert typed(environment_guard(_REPO, _env_scan_files())) == _EnvGuard({}, [], [], []), (
+        "四项依次是：生产代码读、测试环境没有去掉的变量（加进 _test_environment.PRODUCTION_SETTINGS，确有理由不去掉的写进 ENVIRONMENT_KEPT）；"
+        "测试环境里列着、生产代码不再读的项；名字定不下来、没有登记的读取位置（登记进 _ENV_READ_INDIRECTLY）；登记了、已经没有读取的位置")
+
+
+def _scan_surface_copy(tmp_path: Path, *, without=(), added: dict[str, str] | None = None) -> list[str]:
+    """布置输入：把扫描面上的文件复制到 tmp_path 之下（去掉 without 里的几个），再加上 added（{仓库相对路径: 源码}）；返回副本里扫描面
+    上的文件。"""
+    paths = [p for p in _env_scan_files() if p not in without]
+    for path in paths:
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_bytes((_REPO / path).read_bytes())
+    for path, text in (added or {}).items():
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_bytes(text.encode("utf-8"))
+    return sorted({*paths, *(added or {})})
+
+
+def test_a_new_read_of_an_aws_variable_is_already_taken_away(tmp_path):
+    """扫描面的副本里，生产代码新读一个 `AWS_` 开头的变量：测试环境去掉全部 `AWS_` 开头的变量，护栏不报。"""
+    paths = _scan_surface_copy(tmp_path, added={"runtime/gherkai_runtime/new_setting.py": (
+        "import os\n\n\ndef retries():\n    return os.environ.get('AWS_NEW_SDK_SETTING')\n")})
+    assert typed(environment_guard(tmp_path, paths)) == _EnvGuard({}, [], [], [])
+
+
+def test_a_new_read_of_another_variable_is_reported_with_where_it_is_read(tmp_path):
+    """扫描面的副本里，Nova Act worker 新读一个别的变量：护栏报出它与读它的位置，别的三项为空。"""
+    paths = _scan_surface_copy(tmp_path, added={"engines/novaact/gherkai_worker_novaact/lib/new_setting.py": (
+        "import os\n\n\ndef chosen():\n    return os.environ.get('NOVA_NEW_SETTING')\n")})
+    assert typed(environment_guard(tmp_path, paths)) == _EnvGuard(
+        {"NOVA_NEW_SETTING": ["engines/novaact/gherkai_worker_novaact/lib/new_setting.py:5"]}, [], [], [])
+
+
+def test_the_guard_gives_all_four_items_for_a_changed_scan_surface(tmp_path):
+    """扫描面的副本里：去掉读隧道令牌的 runtime/gherkai_runtime/tunnel.py 与登记过间接读取的 cli/gherkai_cli/config.py，新加一个文件，
+    其中读一个没有列出的变量、按参数读一个变量。护栏的四项依次是：那个没有列出的变量与读它的位置；清单里不再有人读的隧道令牌；名字
+    定不下来、没有登记的那一处；登记了、已经没有读取的 config.py 那一处。"""
+    paths = _scan_surface_copy(
+        tmp_path, without=("runtime/gherkai_runtime/tunnel.py", "cli/gherkai_cli/config.py"),
+        added={"cli/gherkai_cli/new_reads.py": (
+            "import os\n\n\ndef unlisted():\n    return os.environ.get('GHERKAI_NOT_LISTED')\n\n\n"
+            "def by_name(name):\n    return os.environ.get(name)\n")})
+    assert typed(environment_guard(tmp_path, paths)) == _EnvGuard(
+        {"GHERKAI_NOT_LISTED": ["cli/gherkai_cli/new_reads.py:5"]}, ["NGROK_AUTHTOKEN"],
+        ["cli/gherkai_cli/new_reads.py:9（by_name）: os.environ.get(name)"], [("cli/gherkai_cli/config.py", "locate_config")])
+
+
+def test_names_the_test_environment_handles_by_another_list_are_not_reported(tmp_path, monkeypatch):
+    """扫描面的副本里，生产代码新读终端宽度 COLUMNS（在 `LIBRARY_SETTINGS` 里）、警告设置 PYTHONWARNINGS（在 `INTERPRETER_SETTINGS`
+    里）与一个登记在 `ENVIRONMENT_KEPT` 里的名字，`ENVIRONMENT_KEPT` 另登记了一个没有人读的名字：前三个都算已由测试环境处置、不报，
+    护栏只报出登记了、没有人读的那一个。"""
+    monkeypatch.setitem(ENVIRONMENT_KEPT, "GHERKAI_KEPT_AND_READ", "这条用例登记的理由")
+    monkeypatch.setitem(ENVIRONMENT_KEPT, "GHERKAI_KEPT_BUT_NOT_READ", "这条用例登记的理由")
+    paths = _scan_surface_copy(tmp_path, added={"core/gherkai_core/new_reads.py": (
+        "import os\n\n\ndef settings():\n    return (os.environ.get('COLUMNS'), os.environ.get('PYTHONWARNINGS'),\n"
+        "            os.environ.get('GHERKAI_KEPT_AND_READ'))\n")})
+    assert typed(environment_guard(tmp_path, paths)) == _EnvGuard({}, ["GHERKAI_KEPT_BUT_NOT_READ"], [], [])
+
+
+def test_a_name_read_through_a_constant_defined_in_another_module_of_the_scanned_tree_is_resolved_there(tmp_path):
+    """扫描面的副本里新加两个文件：一个定义常量 NAME（一个没有列出的变量名），另一个 `from .new_names import NAME` 之后按它读环境变量。
+    仓库里没有 new_names 这个模块：护栏从副本里取到那个常量，按名字报出那个变量与读它的位置。"""
+    paths = _scan_surface_copy(tmp_path, added={
+        "runtime/gherkai_runtime/new_names.py": "NAME = 'GHERKAI_NEW_UNLISTED'\n",
+        "runtime/gherkai_runtime/new_reader.py": (
+            "import os\n\nfrom .new_names import NAME\n\n\ndef chosen():\n    return os.environ.get(NAME)\n")})
+    assert typed(environment_guard(tmp_path, paths)) == _EnvGuard(
+        {"GHERKAI_NEW_UNLISTED": ["runtime/gherkai_runtime/new_reader.py:7"]}, [], [], [])
 
 
 _ENV_SAMPLES = {
@@ -2897,6 +3005,15 @@ def test_environment_reads_finds_each_form_of_reading_an_environment_variable(ca
     assert environment_reads(source, "deploy_aws/gherkai_deploy_aws/m.py", others.get) == (names, sites)
 
 
+def test_environment_reads_resolves_a_relative_import_inside_the_nova_act_worker():
+    """Nova Act worker 的包在仓库里多一层目录（engines/novaact/gherkai_worker_novaact）：那里的相对导入按 worker 的包名还原，
+    `from .constants import WARMUP` 在 lib 之下取到 gherkai_worker_novaact.lib.constants 的常量。"""
+    source = "import os\nfrom .constants import WARMUP\ndef f():\n    return os.environ.get(WARMUP)\n"
+    others = {"gherkai_worker_novaact.lib.constants": "WARMUP = 'GHERKAI_SESSION_WARMUP_URL'\n"}
+    assert environment_reads(source, "engines/novaact/gherkai_worker_novaact/lib/m.py", others.get) == (
+        {"GHERKAI_SESSION_WARMUP_URL": [4]}, [])
+
+
 # ── 表格与树 ──────────────────────────────────────────────────────────────────
 
 @pytest.fixture(autouse=True)
@@ -2919,13 +3036,13 @@ def test_parse_table_gives_back_every_cell_at_any_width(width):
     folded = (2, 4) if width is not None and width < 200 else ()
     if folded:
         assert len(text.splitlines()) > len(_ROWS) + 3, text  # 确实折了行
-    assert parse_table(text, folded=folded) == Table(_HEADERS, _ROWS)
+    assert parse_table(text, folded=folded, end="") == Table(_HEADERS, _ROWS)
 
 
 def test_a_folded_cell_equals_the_texts_that_fold_the_same_and_no_other():
     """折过行的格：折出同样各行的写法相等（「npm」恰好占满一行而后接空格，与没有空格的长词折断看不出差别），看得出差别的不等。"""
     text = render_table(["引擎", "说明"], [["midscene", "未定位到 worker。装法：npm i -g x"]], wrap=[1], width=32)
-    [[_, cell]] = parse_table(text, folded=(1,)).rows
+    [[_, cell]] = parse_table(text, folded=(1,), end="").rows
     assert cell.fragments == ("未定位到", "worker。装法：npm", "i -g x"), text
     assert cell == "未定位到 worker。装法：npm i -g x" and cell == "未定位到 worker。装法：npmi -g x"
     assert cell != "未定位到 worker。装法：npm -g x" and cell != "未定位到 worker。装法：npm i -g y"
@@ -2934,7 +3051,8 @@ def test_a_folded_cell_equals_the_texts_that_fold_the_same_and_no_other():
 
 def _folded_table() -> Table:
     """布置输入：上一条用例那张折了行的表（说明一格折成三行），按 folded=(1,) 解析。"""
-    return parse_table(render_table(["引擎", "说明"], [["midscene", "未定位到 worker。装法：npm i -g x"]], wrap=[1], width=32), folded=(1,))
+    return parse_table(render_table(["引擎", "说明"], [["midscene", "未定位到 worker。装法：npm i -g x"]], wrap=[1], width=32), folded=(1,),
+                       end="")
 
 
 @pytest.mark.parametrize("expected, equal", [
@@ -2963,28 +3081,29 @@ def test_a_matching_object_on_a_folded_cell_is_given_the_text_the_cell_reads_bac
 
 def test_parse_table_folds_back_full_width_text_without_spaces():
     text = render_table(["scope_id", "说明"], [["s1", "很长的说明" * 12], ["s2", "短"]], wrap=[1], width=50)
-    assert parse_table(text, folded=(1,)) == Table(["scope_id", "说明"], [["s1", "很长的说明" * 12], ["s2", "短"]])
+    assert parse_table(text, folded=(1,), end="") == Table(["scope_id", "说明"], [["s1", "很长的说明" * 12], ["s2", "短"]])
 
 
 def test_parse_table_keeps_line_breaks_inside_a_cell_and_shows_none_as_a_dash():
     rows = [["r1", "第一行\n第二行", None], ["r2", "", "x\n\ny"]]
-    assert parse_table(render_table(["run_id", "提示", "其它"], rows)) == Table(
+    assert parse_table(render_table(["run_id", "提示", "其它"], rows), end="") == Table(
         ["run_id", "提示", "其它"], [["r1", "第一行\n第二行", "-"], ["r2", "", "x\n\ny"]])
 
 
 def test_parse_table_of_an_empty_table_has_no_rows():
-    assert parse_table(render_table(["数据版本", "后端", "本次"], [])) == Table(["数据版本", "后端", "本次"], [])
+    assert parse_table(render_table(["数据版本", "后端", "本次"], []), end="") == Table(["数据版本", "后端", "本次"], [])
 
 
 def test_parse_table_tells_cells_apart_that_differ_only_in_one_column():
-    one = parse_table(render_table(["a", "b", "c"], [["x", "yz", ""]]))
+    one = parse_table(render_table(["a", "b", "c"], [["x", "yz", ""]]), end="")
     assert one == Table(["a", "b", "c"], [["x", "yz", ""]])
     assert one != Table(["a", "b", "c"], [["x", "y", "z"]]) and one != Table(["a", "b"], [["x", "yz"]])
 
 
 def test_parse_table_keeps_a_bar_written_inside_a_cell():
     """格里的文字本身含竖线（两种框线各自的竖线）：它不在框线的竖线位置上，照样是格里的文字。"""
-    assert parse_table(render_table(["a", "b"], [["x│y", "z"], ["p|q", "+"]])) == Table(["a", "b"], [["x│y", "z"], ["p|q", "+"]])
+    assert parse_table(render_table(["a", "b"], [["x│y", "z"], ["p|q", "+"]]), end="") == Table(
+        ["a", "b"], [["x│y", "z"], ["p|q", "+"]])
 
 
 @pytest.mark.parametrize("text, message", [
@@ -3002,21 +3121,21 @@ def test_parse_table_keeps_a_bar_written_inside_a_cell():
         "ascii-border-with-rounded-bars", "rounded-border-with-an-ascii-separator", "rounded-table-with-an-ascii-bottom"])
 def test_parse_table_rejects_text_that_is_not_a_plain_table(text, message):
     """不是表格的文字、竖线不在框线位置上的行、第一格空着的首行、上下框与分隔线对不上，以及一张表里两种框线混用，都抛出 ValueError。"""
-    assert outcome(parse_table, text) == Raised(ValueError, message)
+    assert outcome(parse_table, text, end="") == Raised(ValueError, message)
 
 
-@pytest.mark.parametrize("parse, render, message", [
-    (parse_table, lambda: render_table(["run_id", "提示"], [["r1", "第一行\n"], ["r2", "x"]]),
+@pytest.mark.parametrize("parse, render, end, message", [
+    (parse_table, lambda: render_table(["run_id", "提示"], [["r1", "第一行\n"], ["r2", "x"]]), "",
      "表格的第 1 行（第一格是 'r1'）之下有一行各格全空：分不出是哪一格的文字以换行结尾，读不成确定的值"),
-    (parse_output, lambda: "前言\n" + render_table(["run_id", "提示"], [["r1", "x"], ["r2", "第二行\n"]]) + "\n",
+    (parse_output, lambda: "前言\n" + render_table(["run_id", "提示"], [["r1", "x"], ["r2", "第二行\n"]]) + "\n", "\n",
      "表格的第 2 行（第一格是 'r2'）之下有一行各格全空：分不出是哪一格的文字以换行结尾，读不成确定的值"),
-    (parse_table, lambda: _rendered_on("ascii", render_table, ["id", "note"], [["r1", "line\n"]]),
+    (parse_table, lambda: _rendered_on("ascii", render_table, ["id", "note"], [["r1", "line\n"]]), "",
      "表格的第 1 行（第一格是 'r1'）之下有一行各格全空：分不出是哪一格的文字以换行结尾，读不成确定的值"),
 ], ids=["data-row", "parse-output", "ascii"])
-def test_parse_table_rejects_a_data_row_that_ends_in_a_line_blank_in_every_cell(parse, render, message):
+def test_parse_table_rejects_a_data_row_that_ends_in_a_line_blank_in_every_cell(parse, render, end, message):
     """被测代码让数据行里一格的文字以换行结尾，那一行之下多出一行各格全空：渲染出来看得见，却分不出是哪一格的文字以换行结尾，解析抛出
     ValueError，不当作补白略去。直接解析、经 parse_output 与 ASCII 框线各一格。"""
-    assert outcome(parse, render()) == Raised(ValueError, message)
+    assert outcome(parse, render(), end=end) == Raised(ValueError, message)
 
 
 def test_parse_table_rejects_a_data_row_whose_cells_all_start_with_a_newline_as_the_row_above_ending_with_one():
@@ -3025,14 +3144,15 @@ def test_parse_table_rejects_a_data_row_whose_cells_all_start_with_a_newline_as_
     leading = render_table(["run_id", "提示"], [["r1", "x"], ["\nr2", "\ny"]])
     trailing = render_table(["run_id", "提示"], [["r1", "x\n"], ["r2", "y"]])
     first = render_table(["run_id", "提示"], [["\nr1", "\nx"]])
-    assert (leading == trailing, outcome(parse_table, leading), outcome(parse_table, first)) == (
+    assert (leading == trailing, outcome(parse_table, leading, end=""), outcome(parse_table, first, end="")) == (
         True, Raised(ValueError, "表格的第 1 行（第一格是 'r1'）之下有一行各格全空：分不出是哪一格的文字以换行结尾，读不成确定的值"),
         Raised(ValueError, "表格的第一行第一格是空的：'│        │      │'"))
 
 
 def test_parse_table_keeps_a_blank_line_inside_a_cell_and_leaves_the_padding_of_the_other_cells_out():
     """一格的文字中间有空行、别的格只有一行：中间那一行各格全空，照旧是那一格里的空行；别的格下方的补白不进它们的文字。"""
-    assert parse_table(render_table(["id", "a", "b"], [["r1", "甲\n\n乙", "丙"]])) == Table(["id", "a", "b"], [["r1", "甲\n\n乙", "丙"]])
+    assert parse_table(render_table(["id", "a", "b"], [["r1", "甲\n\n乙", "丙"]]), end="") == Table(
+        ["id", "a", "b"], [["r1", "甲\n\n乙", "丙"]])
 
 
 @pytest.mark.parametrize("encoding, header, rows", [
@@ -3047,7 +3167,7 @@ def test_parse_table_keeps_a_blank_line_inside_a_cell_and_leaves_the_padding_of_
 def test_parse_table_reads_the_header_aligned_to_the_bottom(encoding, header, rows):
     """渲染把表头底端对齐：较矮的表头格上方的空白是补白，不进它的文字；表头格末尾的换行渲染成它下方的空行，是格里的文字，有字的各格都以
     换行结尾、表头的最后一行各格全空时同样如此。整格没有字的表头格与数据格读成 ""。两种框线相同。"""
-    assert parse_table(_rendered_on(encoding, render_table, header, rows)) == Table(header, rows)
+    assert parse_table(_rendered_on(encoding, render_table, header, rows), end="") == Table(header, rows)
 
 
 @pytest.mark.parametrize("encoding, header", [
@@ -3056,7 +3176,7 @@ def test_parse_table_reads_the_header_aligned_to_the_bottom(encoding, header, ro
 ], ids=["rounded", "ascii"])
 def test_parse_table_rejects_a_header_whose_first_line_is_blank_in_every_cell(encoding, header):
     """表头各格的文字都以换行开头：表头的第一行各格全空，分不出是哪一格的文字以换行开头，解析抛出 ValueError，不当作补白略去。"""
-    assert outcome(parse_table, _rendered_on(encoding, render_table, header, [["r1", "x"]])) == Raised(
+    assert outcome(parse_table, _rendered_on(encoding, render_table, header, [["r1", "x"]]), end="") == Raised(
         ValueError, "表格的表头里，文字之上有一行各格全空：分不出是哪一格的文字以换行开头，读不成确定的值")
 
 
@@ -3065,7 +3185,7 @@ def test_parse_table_reads_a_header_folded_in_its_column_like_the_unfolded_one()
     rows = [["midscene", "not located. install: npm i -g x"]]
     narrow = render_table(["engine", "a long header note"], rows, wrap=[1], width=30)
     wide = render_table(["engine", "a long header note"], rows, wrap=[1])
-    assert (narrow.split("\n")[1:3], parse_table(narrow, folded=(1,)), parse_table(wide)) == (
+    assert (narrow.split("\n")[1:3], parse_table(narrow, folded=(1,), end=""), parse_table(wide, end="")) == (
         ["│          │ a long header    │", "│ engine   │ note             │"],
         Table(["engine", "a long header note"], rows), Table(["engine", "a long header note"], rows))
 
@@ -3087,7 +3207,7 @@ _SAMPLE_NODES = [(0, "run r1: aborted"), (1, "job a  ✗ aborted"), (2, "scenari
 
 
 def test_parse_tree_gives_back_every_node_with_its_level():
-    assert parse_tree(render_tree(_sample_tree())) == Tree(_SAMPLE_NODES)
+    assert parse_tree(render_tree(_sample_tree()), end="") == Tree(_SAMPLE_NODES)
 
 
 def test_parse_tree_tells_a_child_from_a_sibling():
@@ -3096,8 +3216,8 @@ def test_parse_tree_tells_a_child_from_a_sibling():
     flat.add("b")
     nested = TreeNode("root")
     nested.add("a").add("b")
-    assert parse_tree(render_tree(flat)) == Tree([(0, "root"), (1, "a"), (1, "b")])
-    assert parse_tree(render_tree(nested)) == Tree([(0, "root"), (1, "a"), (2, "b")])
+    assert parse_tree(render_tree(flat), end="") == Tree([(0, "root"), (1, "a"), (1, "b")])
+    assert parse_tree(render_tree(nested), end="") == Tree([(0, "root"), (1, "a"), (2, "b")])
 
 
 @pytest.mark.parametrize("text, message", [
@@ -3115,7 +3235,7 @@ def test_parse_tree_tells_a_child_from_a_sibling():
 def test_parse_tree_rejects_text_that_is_not_a_tree(text, message):
     """不是一棵树的文字、比上一个节点深了不止一层的节点、不是树的一行，以及一棵树里另一种写法出现在上一个节点的标签起点之前（引导线所在
     的那几格），都抛出 ValueError。"""
-    assert outcome(parse_tree, text) == Raised(ValueError, message)
+    assert outcome(parse_tree, text, end="") == Raised(ValueError, message)
 
 
 @pytest.mark.parametrize("encoding, nodes", [
@@ -3128,7 +3248,7 @@ def test_parse_tree_reads_what_starts_at_the_label_as_a_continuation_unless_it_i
     root = TreeNode("root")
     root.add("a\n+-- item")
     root.add("c")
-    assert parse_tree(_rendered_on(encoding, render_tree, root)) == Tree(nodes)
+    assert parse_tree(_rendered_on(encoding, render_tree, root), end="") == Tree(nodes)
 
 
 def test_parse_output_keeps_every_line_around_tables_and_trees():
@@ -3181,7 +3301,7 @@ def test_parse_table_reads_a_table_the_same_with_either_kind_of_border(encoding)
     table = _rendered_on(encoding, render_table, ["id", "note", "more"],
                          [["r1", "line one\nline two", None], ["r2", "", "x\n\ny"], ["r3", "a b|c", "+"]])
     empty = _rendered_on(encoding, render_table, ["data version", "backend"], [])
-    assert (table[0], parse_table(table), empty[0], parse_table(empty)) == (
+    assert (table[0], parse_table(table, end=""), empty[0], parse_table(empty, end="")) == (
         _FRAMES_ON[encoding][0], Table(["id", "note", "more"], [["r1", "line one\nline two", "-"], ["r2", "", "x\n\ny"], ["r3", "a b|c", "+"]]),
         _FRAMES_ON[encoding][0], Table(["data version", "backend"], []))
 
@@ -3191,7 +3311,7 @@ def test_parse_table_reads_a_folded_table_the_same_with_either_kind_of_border(en
     """说明一格在格内折成三行的表，在两种输出流上解析出同样的 `Table`。"""
     text = _rendered_on(encoding, render_table, ["engine", "note"], [["midscene", "not located. install: npm i -g x"]], wrap=[1],
                         width=30)
-    assert (text[0], len(text.split("\n")), parse_table(text, folded=(1,))) == (
+    assert (text[0], len(text.split("\n")), parse_table(text, folded=(1,), end="")) == (
         _FRAMES_ON[encoding][0], 7, Table(["engine", "note"], [["midscene", "not located. install: npm i -g x"]]))
 
 
@@ -3201,7 +3321,7 @@ def test_parse_tree_reads_a_tree_the_same_with_either_kind_of_guides(encoding, r
     """根下四层、带多行标签与以空格开头的标签的树（根的标签一行或两行），在两种输出流上解析出同样的 `Tree`：引导线的写法按第一个引出
     节点的行认，根的续行不引出节点。"""
     text = _rendered_on(encoding, render_tree, _deep_tree(root))
-    assert (text.split("\n")[root.count("\n") + 1][:4], parse_tree(text)) == (
+    assert (text.split("\n")[root.count("\n") + 1][:4], parse_tree(text, end="")) == (
         _FRAMES_ON[encoding][1], Tree([(0, root), *_DEEP_NODES[1:]]))
 
 

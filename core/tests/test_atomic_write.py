@@ -9,10 +9,8 @@
 from __future__ import annotations
 
 import errno
-import json
 import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 
@@ -22,7 +20,7 @@ from gherkai_core.adapters._atomic import atomic_write_json, atomic_write_text
 
 # 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import Dir, File, Raised, matching_text, outcome, tree, typed  # noqa: E402
+from _exits import Dir, File, Raised, json_doc, matching, matching_text, outcome, running_process, tree, typed  # noqa: E402
 
 _HTML_READER = r"""
 import json, sys, pathlib
@@ -53,20 +51,18 @@ def test_concurrent_reader_never_sees_empty_or_truncated_text(tmp_path):
     atomic_write_text(path, _page(0))  # 先落一份，让读者从第一拍就有文件可读
     assert path.stat().st_size > 20_000, path.stat().st_size  # 够大才有撞窗机会（否则用例无判别力）
     stop = tmp_path / "stop"
-    reader = subprocess.Popen([sys.executable, "-c", _HTML_READER, str(path), str(stop)],
-                              stdout=subprocess.PIPE, text=True)
-    try:
+    with running_process([sys.executable, "-c", _HTML_READER, str(path), str(stop)]) as reader:
         for tick in range(1, 300):
             atomic_write_text(path, _page(tick))
-    finally:
         stop.touch()
-        out, _ = reader.communicate(timeout=30)
-    stats = json.loads(out)
-    assert stats["reads"] >= 10, stats  # 读者确实在写的期间反复读到了（否则本用例空转）
-    assert stats["empty"] == 0, stats      # truncate 窗口：write_text 写法在此处会计出非 0
-    assert stats["truncated"] == 0, stats  # 写了一半的页面
-    assert path.read_bytes().decode("utf-8") == _page(299)
-    assert not list(tmp_path.glob("*.tmp"))
+        got = reader.wait(timeout=30)
+    assert typed((got.code, json_doc(got.out), got.err)) == (0, {
+        "reads": matching("<至少 10 次>", lambda n: type(n) is int and n >= 10),  # 读者确实在写的期间反复读到了（否则本用例空转）
+        "empty": 0,       # truncate 窗口：write_text 写法在此处会计出非 0
+        "truncated": 0,   # 写了一半的页面
+    }, "")
+    # 落下的是最后一次写的完整页面，目录里没有留下 tmp
+    assert tree(tmp_path) == {".": Dir(), "index.html": File(_page(299).encode("utf-8")), "stop": File(b"")}
 
 
 def test_json_round_trip_and_default_mode_readable_by_others(tmp_path):

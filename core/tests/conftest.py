@@ -14,7 +14,7 @@
 DDB 表 schema 见 ADR 0030 决定六：分区键 run_id（HASH）、排序键 item_type（RANGE，值 'META'/'STATE'）。建表责任在
 IaC/组合根、adapter 假定表已存在——单测由 fixture 建（moto 内存表），集成测试假定真表/桶已由你预建（见 README）。
 
-**每条用例都生效的环境布置**（凭证与 AWS 配置文件、实例元数据、发往真实端点的请求、生产代码读的别的环境变量、终端尺寸、颜色与宽度，用例留下的日志状态与模块级的缓存）与测试用的
+**每条用例都生效的环境布置**（凭证与 AWS 配置文件、实例元数据、发往真实端点的请求、生产代码读的别的环境变量、终端尺寸、颜色与宽度、解释器的输出设置、SIGINT 的处置，用例留下的日志状态、模块级的缓存与状态、boto3 的缺省会话）与测试用的
 持有者 `ClosingLockHolder` 在各包共用的 cli/tests/_test_environment.py，这里导入它的夹具；`_fake_aws_creds` 依赖其中的凭证隔离，在它
 之后盖上假凭证。
 
@@ -38,9 +38,10 @@ from moto import mock_aws
 from gherkai_core.adapters.run_store import run_dir
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _test_environment import (ClosingLockHolder, _empty_aws_file, _logging_state_is_restored,  # noqa: E402,F401 —— 共用的环境布置
-                               _module_caches_are_cleared, _no_real_aws_credentials, _no_requests_to_real_endpoints,
-                               _no_settings_from_the_environment, _presentation_is_environment_independent)
+from _test_environment import (ClosingLockHolder, _empty_aws_file, _interrupt_is_the_interpreter_default,  # noqa: E402,F401 —— 共用的环境布置
+                               _logging_state_is_restored, _module_caches_are_cleared, _no_real_aws_credentials,
+                               _no_requests_to_real_endpoints, _no_settings_from_the_environment,
+                               _presentation_is_environment_independent, pytest_assertrepr_compare)
 
 
 @pytest.fixture

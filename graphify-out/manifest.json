@@ -12,9 +12,9 @@
     "semantic_hash": ""
   },
   "cli/tests/test_main.py": {
-    "mtime": 1796626594.5569062,
-    "seen": 1796626756.6934242,
-    "ast_hash": "cc3198251447749eb71151182eec1d6c",
+    "mtime": 1796656063.2529051,
+    "seen": 1796657226.043162,
+    "ast_hash": "f52e0713d3b46547a2ae6307c36e9947",
     "semantic_hash": ""
   },
   "cli/tests/test_render.py": {
@@ -36,9 +36,9 @@
     "semantic_hash": "d41d8cd98f00b204e9800998ecf8427e"
   },
   "core/tests/conftest.py": {
-    "mtime": 1796625434.8758852,
-    "seen": 1796626523.032747,
-    "ast_hash": "6999fc75aec3aa9a047d0029d1aa73b7",
+    "mtime": 1796656063.255712,
+    "seen": 1796657226.0432,
+    "ast_hash": "fff9e8bae6ce0d40ec81a5caf0711566",
     "semantic_hash": ""
   },
   "core/tests/fake_engine.py": {
@@ -504,9 +504,9 @@
     "semantic_hash": ""
   },
   "cli/tests/test_tunnel_cli.py": {
-    "mtime": 1796626595.4008915,
-    "seen": 1796626756.693433,
-    "ast_hash": "1498cda7ad2b6e6163dd6fc27b0ba6e6",
+    "mtime": 1796656063.2553108,
+    "seen": 1796657226.0431738,
+    "ast_hash": "382c3c79630c3963eb947d7379fccb36",
     "semantic_hash": ""
   },
   "docs/adr/0036-deterministic-capability-discovery.md": {
@@ -1248,9 +1248,9 @@
     "semantic_hash": ""
   },
   "cli/DEVELOPMENT.md": {
-    "mtime": 1796625434.873668,
-    "seen": 1796626523.0329118,
-    "ast_hash": "b11409601b12059eb2139060706973ab",
+    "mtime": 1796656063.2509134,
+    "seen": 1796657226.043363,
+    "ast_hash": "7b121e4db8b7d4184827b66dc8e055e6",
     "semantic_hash": ""
   },
   "deploy_aws/DEVELOPMENT.md": {
@@ -1278,9 +1278,9 @@
     "semantic_hash": ""
   },
   "runtime/DEVELOPMENT.md": {
-    "mtime": 1796625434.876101,
-    "seen": 1796626523.032969,
-    "ast_hash": "6df54deac17faae6fc6f4129ba1e4542",
+    "mtime": 1796656063.2563214,
+    "seen": 1796657226.043421,
+    "ast_hash": "dcddd02a2803c5448bdd487f5ba5b1b2",
     "semantic_hash": ""
   },
   "docs/adr/0039-user-facing-surfaces-no-internal-references.md": {
@@ -1512,9 +1512,9 @@
     "semantic_hash": ""
   },
   "core/tests/test_atomic_write.py": {
-    "mtime": 1796626594.902633,
-    "seen": 1796626756.6934578,
-    "ast_hash": "8f3422574a4311b070447cf7214d1556",
+    "mtime": 1796656063.2558105,
+    "seen": 1796657226.0432022,
+    "ast_hash": "ccc2416d998d01d55a2730ccd3221f3a",
     "semantic_hash": ""
   },
   "core/tests/test_local_result_store_atomic.py": {
@@ -1530,9 +1530,9 @@
     "semantic_hash": ""
   },
   "cli/tests/conftest.py": {
-    "mtime": 1796625434.8754818,
-    "seen": 1796626523.032694,
-    "ast_hash": "3b4d8954a1ec237aca1f3c262794ffa4",
+    "mtime": 1796656063.2519698,
+    "seen": 1796657226.043145,
+    "ast_hash": "0af61afd793acf5c97db7af6129e6ff7",
     "semantic_hash": ""
   },
   "engines/novaact/tests/test_capabilities.py": {
@@ -1584,9 +1584,9 @@
     "semantic_hash": ""
   },
   "CONTRIBUTING.md": {
-    "mtime": 1796626827.934135,
-    "seen": 1796627799.366118,
-    "ast_hash": "d894144a3401a2fdaff61d206cd3e9dc",
+    "mtime": 1796656063.250719,
+    "seen": 1796657226.0433621,
+    "ast_hash": "c48e3ba495bbe7a4c17567e828101a51",
     "semantic_hash": ""
   },
   "docs/README.md": {
@@ -3072,15 +3072,15 @@
     "semantic_hash": ""
   },
   "runtime/tests/conftest.py": {
-    "mtime": 1796625434.8762314,
-    "seen": 1796626523.032882,
-    "ast_hash": "de55f30aaae88b3a654f5011f8aa3f4c",
+    "mtime": 1796656063.2564375,
+    "seen": 1796657226.043333,
+    "ast_hash": "8104ca1e0a8be91185f6f8481be1a9f8",
     "semantic_hash": ""
   },
   "runtime/tests/test_handoff.py": {
-    "mtime": 1796626595.3241453,
-    "seen": 1796626756.693582,
-    "ast_hash": "176aeb8daadb6c55ea38bc9bdbb087d7",
+    "mtime": 1796656063.2565062,
+    "seen": 1796657226.0433369,
+    "ast_hash": "340b5ace97e7268477df5c35e3f04829",
     "semantic_hash": ""
   },
   "cli/tests/_submit_driver.py": {
@@ -3354,15 +3354,15 @@
     "semantic_hash": ""
   },
   "cli/tests/_exits.py": {
-    "mtime": 1796625434.8738005,
-    "seen": 1796626523.032691,
-    "ast_hash": "9133118392f7ea3d5c31b0e2ef472c84",
+    "mtime": 1796656063.2513738,
+    "seen": 1796657226.0431418,
+    "ast_hash": "d2e99c8f7dc5ac06a2f715e4749fe655",
     "semantic_hash": ""
   },
   "cli/tests/test_exits.py": {
-    "mtime": 1796626827.93575,
-    "seen": 1796627799.365925,
-    "ast_hash": "bca32493bdfc199c0b10f372349c1fc1",
+    "mtime": 1796656063.2523572,
+    "seen": 1796657226.043157,
+    "ast_hash": "aa353fc61d9eec18f162b1738d50a504",
     "semantic_hash": ""
   },
   "engines/midscene/src/worker/worker-exit.test.mts": {
@@ -3444,15 +3444,15 @@
     "semantic_hash": ""
   },
   "deploy_aws/tests/_deploy_exits.py": {
-    "mtime": 1796595481.1703546,
-    "seen": 1796596709.4732108,
-    "ast_hash": "a71b2b64b9ae293593127037c061e246",
+    "mtime": 1796656063.2558956,
+    "seen": 1796657226.0432289,
+    "ast_hash": "588844f053f0a085471c439beb04b62f",
     "semantic_hash": ""
   },
   "deploy_aws/tests/test_deploy_exits.py": {
-    "mtime": 1796625434.8292685,
-    "seen": 1796626523.032779,
-    "ast_hash": "55a85a0409893a316cbf1dce3cf7034c",
+    "mtime": 1796656063.2560709,
+    "seen": 1796657226.043231,
+    "ast_hash": "7a9a1bea5a408af1889cfb5142ec351b",
     "semantic_hash": ""
   },
   "cli/tests/test_novaact_output_encoding.py": {
@@ -3498,9 +3498,9 @@
     "semantic_hash": ""
   },
   "cli/tests/_test_environment.py": {
-    "mtime": 1796625434.875388,
-    "seen": 1796626523.032693,
-    "ast_hash": "cf221edf8b79e6436a4e6849cbc6c107",
+    "mtime": 1796656063.251714,
+    "seen": 1796657226.043145,
+    "ast_hash": "7bfa36385dc4353e99e16da14076631e",
     "semantic_hash": ""
   },
   "cli/tests/test_submit_background_process.py": {
@@ -3510,15 +3510,15 @@
     "semantic_hash": ""
   },
   "deploy_aws/tests/conftest.py": {
-    "mtime": 1796625434.875963,
-    "seen": 1796626523.032778,
-    "ast_hash": "be9a569178b3578a70930543475c2ccd",
+    "mtime": 1796656063.256001,
+    "seen": 1796657226.04323,
+    "ast_hash": "a4af3d6fccff28186ed94b203c71205c",
     "semantic_hash": ""
   },
   "engines/novaact/tests/conftest.py": {
-    "mtime": 1796625434.8760219,
-    "seen": 1796626523.0328581,
-    "ast_hash": "91c4d7bb716aeb81ebc3d5cd7c21bc69",
+    "mtime": 1796656063.2562375,
+    "seen": 1796657226.0433102,
+    "ast_hash": "48ec00797ed2fdd10cc200734b3925fb",
     "semantic_hash": ""
   },
   "engines/midscene/testing/capabilities.mts": {
@@ -3528,21 +3528,21 @@
     "semantic_hash": ""
   },
   "cli/tests/_case_forms.py": {
-    "mtime": 1796626827.9351962,
-    "seen": 1796627799.365909,
-    "ast_hash": "dafc15282951f7b293292c022183f879",
+    "mtime": 1796656063.2510815,
+    "seen": 1796657226.043139,
+    "ast_hash": "7d76862a21ac7244d9a31780a058a0ac",
     "semantic_hash": ""
   },
   "cli/tests/test_case_forms.py": {
-    "mtime": 1796626827.9354799,
-    "seen": 1796627799.365916,
-    "ast_hash": "4461522ff5cc63c44097fc60c8a33b64",
+    "mtime": 1796656063.2520773,
+    "seen": 1796657226.043147,
+    "ast_hash": "f0160202ff572a1a65691279336f19fe",
     "semantic_hash": ""
   },
   "cli/tests/case_forms_pending.txt": {
-    "mtime": 1796626846.0159178,
-    "seen": 1796627799.366123,
-    "ast_hash": "85f37333c390a6ae2cc10526c9069378",
+    "mtime": 1796656063.2518685,
+    "seen": 1796657226.0433679,
+    "ast_hash": "efd6754c055808dfe8aaa0cba5962a17",
     "semantic_hash": ""
   },
   "engines/midscene/src/worker/case-forms.test.mts": {
@@ -3582,9 +3582,9 @@
     "semantic_hash": ""
   },
   "cli/tests/test_test_environment.py": {
-    "mtime": 1796625434.8756676,
-    "seen": 1796626523.0327208,
-    "ast_hash": "e06c1231437caa94d403f83368d90a84",
+    "mtime": 1796656063.2541904,
+    "seen": 1796657226.0431738,
+    "ast_hash": "a960ef6a66ed20091cfc0837dfd843b7",
     "semantic_hash": ""
   },
   "engines/fixtures/json-lines-cases.json": {
@@ -3597,6 +3597,18 @@
     "mtime": 1796637795.8884373,
     "seen": 1796637802.018191,
     "ast_hash": "3d61d4ad26d592c887554a76dbdcbec9",
+    "semantic_hash": ""
+  },
+  "cli/tests/test_inprocess_entries.py": {
+    "mtime": 1796656063.2527041,
+    "seen": 1796657226.04316,
+    "ast_hash": "7b2c3f4678196569ddf47e58fc420c1a",
+    "semantic_hash": ""
+  },
+  "cli/tests/test_process_entries.py": {
+    "mtime": 1796656063.254057,
+    "seen": 1796657226.043165,
+    "ast_hash": "b29f88b6f7ef7423df9bfe95ee46ff52",
     "semantic_hash": ""
   },
   "engines/midscene/package-lock.json": {

@@ -149,6 +149,35 @@ def test_cdk_records_the_whole_argv_the_env_and_the_work_dir_files_and_its_retur
     assert rig.cdk.files == [{"cdk.json": CDK_JSON}]
 
 
+# 交给 cdk 的环境 → 记下的 (env, dropped)；测试进程的环境是 `_ENV_AT_THE_CALL`
+_ENV_AT_THE_CALL = {"AWS_REGION": REGION, "HOME": "/home/u", "KEEP": "1", "GONE": "2"}
+_HANDED_TO_CDK = {
+    "inherited": (None, {"AWS_REGION": REGION}, ()),
+    "empty": ({}, {}, ("AWS_REGION", "GONE", "HOME", "KEEP")),
+    "one-dropped-two-changed-two-added": (
+        {"AWS_REGION": "eu-west-1", "HOME": "/elsewhere", "KEEP": "1", "NEW": "n", "GHERKAI_LAMBDA_ASSET_DIR": "<cwd>"},
+        {"AWS_REGION": "eu-west-1", "HOME": "/elsewhere", "NEW": "n", "GHERKAI_LAMBDA_ASSET_DIR": WORK_DIR}, ("GONE",)),
+}
+
+
+@pytest.mark.parametrize("case", list(_HANDED_TO_CDK))
+def test_cdk_records_what_the_environment_handed_to_it_differs_by(monkeypatch, tmp_path, case):
+    """测试进程的环境只有四项时调用 `Cdk`：不给 env（cdk 继承测试进程的环境）时记下其中交给 cdk 的 region、没有丢掉的变量；给出空映射时
+    记成空、继承来的四项都记为丢掉，不回落到继承的环境；给出丢掉一项、改了 region 与 HOME、加了两项的环境时，记下改过与加上的各项（工作
+    目录写成 WORK_DIR；HOME 不在 `CDK_ENV_KEYS` 里，改过值同样记下）与丢掉的那一项，没有变的 KEEP 不记。"""
+    given, env, dropped = _HANDED_TO_CDK[case]
+    for name in list(os.environ):
+        monkeypatch.delenv(name)
+    for name, value in _ENV_AT_THE_CALL.items():
+        monkeypatch.setenv(name, value)
+    if given is not None:
+        given = {k: str(tmp_path) if v == "<cwd>" else v for k, v in given.items()}
+    cdk = Cdk(3)
+    done = cdk(["cdk", "deploy"], cwd=str(tmp_path), env=given)
+    assert ((done.args, done.returncode), cdk.calls, cdk.files) == (
+        (["cdk", "deploy"], 3), [CdkCall(["cdk", "deploy"], env, dropped)], [{}])
+
+
 def test_a_cdk_that_is_not_expected_fails_the_test_when_the_command_invokes_it():
     """不给 `cdk` 时这条命令不该调用 cdk：destroy 调到它即让用例失败（pytest 的失败，被测代码宽泛的 except 接不住）。"""
     rig = DeployRig(release="1.4.0")
@@ -615,24 +644,31 @@ def test_the_table_width_is_the_given_one_and_otherwise_does_not_wrap(monkeypatc
 
 # ── 各包同一套测试环境（cli/tests/_test_environment.py）──────────────────────
 
-# 宿主设下、各包的测试环境要去掉或盖掉的环境变量：凭证来源、region、实例元数据开关，与生产代码读的别的设置（项目配置文件、隧道令牌、
-# steps 目录、引擎的拉起命令与工作目录、Nova Act 的超时、设备与 Device Farm、资源名前缀、容器引擎、Lambda 代码包的目录、cdk 的账号与
-# region、CDK 环境查询缓存的位置、颜色的三个变量；带 `*` 的那两项各取一个具体的名字）。三个 AWS 文件另记内容
+# 宿主设下、各包的测试环境要去掉或盖掉的环境变量：凭证来源、端点与按服务的端点覆盖、忽略端点设置的开关、SDK 的重试设置、region、
+# 实例元数据开关，生产代码读的别的设置（项目配置文件、隧道令牌、steps 目录、引擎的拉起命令与工作目录、Nova Act 的超时、设备与 Device
+# Farm、资源名前缀、容器引擎、Lambda 代码包的目录、cdk 的账号与 region、CDK 环境查询缓存的位置、颜色的三个变量、Nova Act worker 的事件
+# 通道与产物落点与运行标识；带 `*` 的那两项各取一个具体的名字），标准库读的终端尺寸、解释器输出的颜色与 asyncio 的调试，与解释器
+# 启动时读的警告设置。三个 AWS 文件另记内容
 _HOST_SETTINGS = (
     "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN",
     "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_AUTHORIZATION_TOKEN",
-    "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME", "AWS_ENDPOINT_URL", "AWS_CREDENTIAL_FILE",
+    "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME", "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3",
+    "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "AWS_MAX_ATTEMPTS", "AWS_CREDENTIAL_FILE",
     "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_EC2_METADATA_DISABLED", "GHERKAI_CONFIG", "NGROK_AUTHTOKEN", "GHERKAI_STEPS_DIR",
     "GHERKAI_WORKER_NOVAACT_CMD", "GHERKAI_WORKER_MIDSCENE_CWD", "NOVA_ACT_TIMEOUT_S", "GHERKAI_ANDROID_DEVICE_ARN",
     "GHERKAI_IOS_DEVICE_ARN", "GHERKAI_DEVICE_FARM_PROJECT_ARN", "GHERKAI_APP_BUCKET", "AWS_RESOURCE_PREFIX", "GHERKAI_CONTAINER_ENGINE",
-    "GHERKAI_LAMBDA_ASSET_DIR", "CDK_DEFAULT_ACCOUNT", "CDK_DEFAULT_REGION", "XDG_CACHE_HOME", "NO_COLOR", "FORCE_COLOR", "TERM")
-# 宿主给生产代码读的别的设置设下的值（凭证一类另在 `_host_with_credentials` 里给出）
+    "GHERKAI_LAMBDA_ASSET_DIR", "CDK_DEFAULT_ACCOUNT", "CDK_DEFAULT_REGION", "XDG_CACHE_HOME", "NO_COLOR", "FORCE_COLOR", "TERM",
+    "EVENTS_FD", "EVENTS_DDB_TABLE", "GHERKAI_NO_ARTIFACTS", "RUN_ID", "COLUMNS", "LINES", "PYTHON_COLORS", "PYTHONASYNCIODEBUG",
+    "PYTHONWARNINGS")
+# 宿主给生产代码读的别的设置、标准库与解释器设下的值（凭证、端点与 SDK 设置一类另在 `_host_with_credentials` 里给出）
 _HOST_PRODUCTION_SETTINGS = {
     "GHERKAI_STEPS_DIR": "/host/steps", "GHERKAI_WORKER_NOVAACT_CMD": "host-novaact-worker", "GHERKAI_WORKER_MIDSCENE_CWD": "/host",
     "NOVA_ACT_TIMEOUT_S": "7", "GHERKAI_ANDROID_DEVICE_ARN": "arn:host-android", "GHERKAI_IOS_DEVICE_ARN": "arn:host-ios",
     "GHERKAI_DEVICE_FARM_PROJECT_ARN": "arn:host-project", "GHERKAI_APP_BUCKET": "host-bucket", "AWS_RESOURCE_PREFIX": "host-",
     "GHERKAI_CONTAINER_ENGINE": "podman", "GHERKAI_LAMBDA_ASSET_DIR": "/host/assets", "CDK_DEFAULT_ACCOUNT": "123456789012",
-    "CDK_DEFAULT_REGION": "eu-west-3", "XDG_CACHE_HOME": "/host/cache", "NO_COLOR": "1", "FORCE_COLOR": "1", "TERM": "dumb"}
+    "CDK_DEFAULT_REGION": "eu-west-3", "XDG_CACHE_HOME": "/host/cache", "NO_COLOR": "1", "FORCE_COLOR": "1", "TERM": "dumb",
+    "EVENTS_FD": "9", "EVENTS_DDB_TABLE": "host-events", "GHERKAI_NO_ARTIFACTS": "1", "RUN_ID": "host-run", "COLUMNS": "40", "LINES": "10",
+    "PYTHON_COLORS": "1", "PYTHONASYNCIODEBUG": "1", "PYTHONWARNINGS": "default"}
 
 # 各包的测试目录下执行的探针：记下用例开始时它看到的上面那些环境变量、三个 AWS 文件的内容、凭证链能取到的访问密钥、SDK 不给 region 时
 # 取到的 region 与人读渲染的颜色与宽度；前一条用例给一个具名 logger 加处理器、改级别、设 propagate=False、往能力自述的缓存里放一项，
@@ -702,7 +738,9 @@ def _host_with_credentials(tmp_path: Path) -> dict[str, str]:
             "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "/host", "AWS_CONTAINER_CREDENTIALS_FULL_URI": "http://127.0.0.1:1/host",
             "AWS_CONTAINER_AUTHORIZATION_TOKEN": "host-authorization", "AWS_WEB_IDENTITY_TOKEN_FILE": str(host / "token"),
             "AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/host", "AWS_ROLE_SESSION_NAME": "host",
-            "AWS_ENDPOINT_URL": "http://host.invalid", "AWS_CREDENTIAL_FILE": str(host / "credentials"), "AWS_REGION": "eu-west-2",
+            "AWS_ENDPOINT_URL": "http://host.invalid", "AWS_ENDPOINT_URL_S3": "http://127.0.0.1:9",
+            "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "false", "AWS_MAX_ATTEMPTS": "7", "AWS_CREDENTIAL_FILE": str(host / "credentials"),
+            "AWS_REGION": "eu-west-2",
             "AWS_DEFAULT_REGION": "eu-west-1", "AWS_EC2_METADATA_DISABLED": "false",
             "AWS_SHARED_CREDENTIALS_FILE": str(host / "credentials"), "AWS_CONFIG_FILE": str(host / "config"),
             "BOTO_CONFIG": str(host / "boto"), "GHERKAI_CONFIG": str(host / "gherkai.toml"), "NGROK_AUTHTOKEN": "host-token"}
@@ -730,11 +768,12 @@ def _probed(tmp_path: Path, package_tests: str, env: dict[str, str]) -> dict:
 
 @pytest.mark.parametrize("package_tests", _PACKAGE_TESTS)
 def test_every_package_gives_its_cases_the_same_environment_on_a_machine_with_real_credentials(tmp_path, package_tests):
-    """执行测试的机器设了 AWS 的各种凭证来源（环境变量里的密钥、profile 名、容器与 web identity 凭证、端点覆盖，凭证文件与 BOTO_CONFIG
-    里的密钥）、region、打开的实例元数据、项目配置文件、隧道令牌与生产代码读的别的设置：各包的测试目录下，用例开始时看到的都是同一份
-    环境：凭证类变量都不在，AWS 的配置文件、凭证文件与 BOTO_CONFIG 指向空文件，实例元数据关掉，AWS_REGION 是 us-east-1、AWS_DEFAULT_REGION
-    不在（SDK 只读后者，不给 region 时取不到），项目配置文件、隧道令牌与别的设置的变量都不在，凭证链取不到宿主的任何凭证；有命令行渲染层
-    的包关色、表格不按终端取宽；前一条用例留下的 logger 状态复原成缺省（没有处理器、级别不设、向上传播），能力自述的缓存是空的。core 的
+    """执行测试的机器设了 AWS 的各种凭证来源（环境变量里的密钥、profile 名、容器与 web identity 凭证，凭证文件与 BOTO_CONFIG 里的
+    密钥）、端点与按服务的端点覆盖、忽略端点设置的开关、SDK 的重试设置、region、打开的实例元数据、项目配置文件、隧道令牌、生产代码与
+    Nova Act worker 读的别的设置、终端尺寸、解释器输出的颜色、asyncio 的调试与警告设置：各包的测试目录下，用例开始时看到的都是同一份
+    环境：凭证类与端点、SDK 设置的变量都不在，AWS 的配置文件、凭证文件与 BOTO_CONFIG 指向空文件，实例元数据关掉，AWS_REGION 是
+    us-east-1、AWS_DEFAULT_REGION 不在（SDK 只读后者，不给 region 时取不到），项目配置文件、隧道令牌、别的设置与标准库、解释器的那几项
+    都不在，凭证链取不到宿主的任何凭证；有命令行渲染层的包关色、表格不按终端取宽；前一条用例留下的 logger 状态复原成缺省（没有处理器、级别不设、向上传播），能力自述的缓存是空的。core 的
     测试另由它自己的夹具盖上 moto 用的假凭证（testing）与 AWS_DEFAULT_REGION（us-east-1），这是用例自己摆的输入，不是宿主的设置。"""
     host = _host_with_credentials(tmp_path)
     assert [key for key in _HOST_SETTINGS if key not in host] == []   # 布置的前提：宿主设了列出的每一项
@@ -746,13 +785,15 @@ def test_every_package_gives_its_cases_the_same_environment_on_a_machine_with_re
                 "AWS_SECURITY_TOKEN": "testing" if fake else None, "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": None,
                 "AWS_CONTAINER_CREDENTIALS_FULL_URI": None, "AWS_CONTAINER_AUTHORIZATION_TOKEN": None,
                 "AWS_WEB_IDENTITY_TOKEN_FILE": None, "AWS_ROLE_ARN": None, "AWS_ROLE_SESSION_NAME": None, "AWS_ENDPOINT_URL": None,
+                "AWS_ENDPOINT_URL_S3": None, "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": None, "AWS_MAX_ATTEMPTS": None,
                 "AWS_CREDENTIAL_FILE": None, "AWS_REGION": "us-east-1", "AWS_DEFAULT_REGION": "us-east-1" if fake else None,
                 "AWS_EC2_METADATA_DISABLED": "true", "GHERKAI_CONFIG": None, "NGROK_AUTHTOKEN": None, "GHERKAI_STEPS_DIR": None,
                 "GHERKAI_WORKER_NOVAACT_CMD": None, "GHERKAI_WORKER_MIDSCENE_CWD": None, "NOVA_ACT_TIMEOUT_S": None,
                 "GHERKAI_ANDROID_DEVICE_ARN": None, "GHERKAI_IOS_DEVICE_ARN": None, "GHERKAI_DEVICE_FARM_PROJECT_ARN": None,
                 "GHERKAI_APP_BUCKET": None, "AWS_RESOURCE_PREFIX": None, "GHERKAI_CONTAINER_ENGINE": None, "GHERKAI_LAMBDA_ASSET_DIR": None,
                 "CDK_DEFAULT_ACCOUNT": None, "CDK_DEFAULT_REGION": None, "XDG_CACHE_HOME": None, "NO_COLOR": None, "FORCE_COLOR": None,
-                "TERM": None},
+                "TERM": None, "EVENTS_FD": None, "EVENTS_DDB_TABLE": None, "GHERKAI_NO_ARTIFACTS": None, "RUN_ID": None, "COLUMNS": None,
+                "LINES": None, "PYTHON_COLORS": None, "PYTHONASYNCIODEBUG": None, "PYTHONWARNINGS": None},
         "files": {"AWS_CONFIG_FILE": "", "AWS_SHARED_CREDENTIALS_FILE": "", "BOTO_CONFIG": ""},
         "access_key": "testing" if fake else None, "region": "us-east-1" if fake else None, "presentation": [False, 100_000],
         "logger": [0, 0, True], "cache": {}}

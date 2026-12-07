@@ -9649,9 +9649,11 @@ def test_run_stopped_on_an_unreadable_state_after_an_interrupt_exits_by_signal(w
     ("schedule", "not about the record"),
     ("wrap-up", "仍有没有结束的 job，而这次执行没有给出可用于结束它们的来路（None）"),
 ], ids=["schedule", "wrap-up"])
-def test_run_lets_a_value_error_that_is_not_about_the_record_through(when, message, tmp_path, monkeypatch, capsys):
+def test_run_lets_a_value_error_that_is_not_about_the_record_through(when, message, tmp_path, monkeypatch):
     """前台 run 执行中或收尾时抛出的值错误，而运行态照样读得出：不是「运行态读不出」，main 原样抛出它，stderr 在 plan 与开始执行的进度行
     之后不打那一句，stdout 为空。收尾时的那一种是执行事实不自洽（仍有未结束的 job 而执行没有交来不再启动的来源，结束写无从选说明）。"""
+    from _exits import raised_exit
+
     def fake_schedule(run_meta, engines, sink, opts=None, on_job_complete=None, on_event=None):
         if when == "schedule":
             raise ValueError("not about the record")
@@ -9660,10 +9662,8 @@ def test_run_lets_a_value_error_that_is_not_about_the_record_through(when, messa
     monkeypatch.setattr(compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
     monkeypatch.setattr(m, "schedule", fake_schedule)
     feat = _write_feature(tmp_path)
-    raised = outcome(cli_exit, ["run", str(feat), "--report-dir", str(tmp_path / "reports")])
-    cap = capsys.readouterr()
-    assert (raised, cap.out, cap.err) == (Raised(ValueError, message), "",
-                                          _plan_progress(feat, "run") + _run_started_line(_FIXED_RUN_ID))
+    assert raised_exit(m.main, ["run", str(feat), "--report-dir", str(tmp_path / "reports")]) == CallExit(
+        Raised(ValueError, message), "", _plan_progress(feat, "run") + _run_started_line(_FIXED_RUN_ID))
 
 
 @pytest.mark.parametrize("when", ["schedule", "wrap-up"])

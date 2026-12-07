@@ -66,9 +66,11 @@ uv run gherkai status "$RUN_ID" --backend cloud --prefix dev- --wait
 开头的环境变量（profile 名、密钥、别的凭证来源、端点覆盖都在其中），把 AWS 的配置文件与凭证文件指向空文件，关掉实例元数据端点，绕开
 替身自己建句柄的 code 在发请求之前即以没有凭证失败；摆了假凭证而漏摆 moto 的请求到达 botocore 真实的 HTTP 会话时不发出，用例当场失败。
 moto 用例在自己的夹具里盖上假凭证，带 `integration` 标记的用例不受这两项影响。生产代码读的别的环境变量（项目配置文件、隧道令牌、steps
-目录、引擎的拉起命令等，清单是其中的 `PRODUCTION_SETTINGS`）与标准库读的终端尺寸（`COLUMNS`、`LINES`）在每条用例开始之前去掉，颜色与
-宽度同样由它固定；用例结束之后
-它把各 logger 的状态复原（用例里第一次导入的库在导入时给自己的 logger 布置的状态留着，与真实进程相同）、把模块级的缓存清空。
+目录、引擎的拉起命令、Nova Act worker 的事件通道与产物落点等，清单是其中的 `PRODUCTION_SETTINGS`）与标准库、解释器读的输出设置（终端
+尺寸 `COLUMNS`、`LINES`，`PYTHON_COLORS`，`PYTHONWARNINGS` 一类）在每条用例开始之前去掉，颜色与宽度同样由它固定，SIGINT 的处置设成解释器的
+缺省（测试进程以忽略 SIGINT 的处置启动时也一样）；用例结束之后它把 SIGINT 的处置与各 logger 的状态复原（用例里第一次导入的库在导入时给
+自己的 logger 布置的状态留着，与真实进程相同）、把模块级的缓存与状态清空、把 boto3 的缺省会话置空。`typed(…)`、`json_doc(…)`、
+`json_lines(…)` 的整份比对失败时，说明先指出第一处不同。
 本机建 run 另有两个自动夹具：`lock_holder` 把 `compose.process_lock_holder` 换成测试用的持有者，进程内的 `run`、线程替身里的后台推进进程
 主体与用例自己建 run 的 store 都把生命期锁交给它，用例结束时关闭收下的描述符；另一个把边界检查取文件系统类型的一步换成本平台清单的第一项。
 带 `real_filesystem` 标记的用例不替换类型（起真实子进程建 run 的用例都带它，子进程在脚本里自己构造持有者）。

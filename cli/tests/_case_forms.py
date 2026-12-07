@@ -4,16 +4,23 @@
 出口整份与测试里独立写出的期望相比；异常比确切的类型与整句；读子进程的输出与被测代码写下的文件取字节、按 UTF-8 严格解码。这里查
 其中按语法就能判定的部分。各条规则的短名稳定，清理与登记都引用它，一句说明在 `RULES`：
 
-- entry-main：调用解析到 `gherkai_cli.__main__.main` 的，不论导入成什么名字、写在哪里。
+- entry-main：调用解析到 `gherkai_cli.__main__.main` 的，不论导入成什么名字、写在哪里。改从 `cli_exit` 进入；守的就是 main 原样抛出
+  异常的，改从 `raised_exit(main, argv)` 进入，守的是 Ctrl-C 从 main 照常传出的，给 `interrupt=True`（把入口函数本身交给它，不调用它，
+  所以不报）。
 - entry-worker-main：调用解析到 Nova Act worker 的入口函数的（`WORKER_MAINS`：`gherkai_worker_novaact.run_scope.main`，与
   `gherkai_worker_novaact.__main__` 转出的同一个函数），认法同 entry-main。在测试进程里执行的把入口函数本身交给 `main_exit`
-  （`main_exit(rs.main, argv, stdin=…)`，不调用它，所以不报；包一层再调用的照报），起真实子进程的经 `novaact_worker_exit`。
+  （`main_exit(rs.main, argv, stdin=…)`，不调用它，所以不报；包一层再调用的照报）；守的就是入口原样抛出异常的，交给
+  `raised_exit(rs.main, argv, stdin=…)`，守的是 Ctrl-C 从入口照常传出的，另给 `interrupt=True`；起真实子进程的经 `novaact_worker_exit`。
 - entry-lambda：调用部署的 stack 登记的 Lambda 入口（`LAMBDA_HANDLERS`，取自 stack.py 里 `handler="模块.函数"` 的写法）。写在 lambda
   里的，与写在只作为 lambda_exit 第一个参数出现的函数里的不报：那是交给 lambda_exit 的入口。
-- entry-readouterr：名为 capsys、capfd、capsysbinary、capfdbinary 的参数的 `readouterr()`。
+- entry-readouterr：名为 capsys、capfd、capsysbinary、capfdbinary 的参数的 `readouterr()`。两条流改由共用入口取回；入口抛出异常之后
+  从 capsys 读两条流的，改用 `raised_exit(main, argv)`，Ctrl-C 照常传出之后读的，改用 `raised_exit(main, argv, interrupt=True)`：它把
+  结局（`Raised`）与两条流一起交回。
 - entry-subprocess：`subprocess.check_output`、`getoutput`、`getstatusoutput`，与带 `capture_output=True` 或 stdout、stderr 是
-  `subprocess.PIPE` 的 `subprocess.run`。
-- entry-popen：stdout 或 stderr 是 `subprocess.PIPE` 的 `subprocess.Popen`。
+  `subprocess.PIPE` 的 `subprocess.run`。改用 `process_exit`，被测行为是流上的字节时用 `process_bytes`；交给子进程的描述符经它们的
+  `pass_fds` 给出。
+- entry-popen：stdout 或 stderr 是 `subprocess.PIPE` 的 `subprocess.Popen`。要与运行中的进程交互的（等一行输出或一个就绪文件、发信号、
+  分次写标准输入）改用 `with running_process(...) as proc:`，块里经句柄推进，以 `proc.wait()` 取整份出口。
 - entry-wrapped：本地函数经旧入口取出口时，调用它的每一处。本地函数是一个文件里的模块层函数、模块层的类里的方法（`self.方法`、
   `类.方法`、类的实例上的方法，类的构造即调用它的 `__init__`）与夹具；函数体里（连同其中嵌套的函数与 lambda）有上面六条入口规则的
   命中，或它调用这样的函数、按参数名取用这样的夹具（一路传递下去），即经旧入口取出口。夹具报在按参数名取用它的测试函数或夹具的
@@ -22,18 +29,20 @@
   `from test_tunnel_cli import _main` 与 `import test_tunnel_cli` 按顶层模块名解析到与调用方同一目录的文件，没有时到 cli/tests 下
   的。那个函数自己的命中照旧报在它自己身上；它的入口命中登记为例外（`REGISTERED`）的不算经旧入口取出口，调用方不报。共用入口与
   共用辅助（各张表里的 `_exits`、`_deploy_exits` 的名字）不是本地函数。
-- exit-partial：断言（assert 的条件，与体里调用 pytest.fail 的 if 的条件）核的值是出口的一部分时报出。出口是共用入口的出口，记下的
-  调用与文件操作（`aws_requests(...)` 的返回值，with 语句里 `file_ops(...)`、`spawns(...)` 给出的列表），与读回的文件内容
-  （read_text、read_bytes 读出的与它解码出的文字，打开的文件 read 出的，目录快照 `tree(...)` 的条目的 `data`）；记录的整份列表与
-  出口一样整份比才放行，只取某个字段的推导式（`[s.args for s in spawned]`）也是取一部分。取一部分的写法：in 或
+- exit-partial：断言（assert 的条件，与体里调用 pytest.fail 的 if 的条件）核的值是出口的一部分时报出。出口是共用入口的出口
+  （`running_process` 的句柄以 `wait` 交回的整份出口，与以 `wait_line` 等到的那一行：那一行是出口里的一项，只当作推进的信号、不比它
+  的不报），记下的调用与文件操作（`aws_requests(...)` 的返回值，with 语句里 `file_ops(...)`、`spawns(...)` 给出的列表），与读回的
+  文件内容（read_text、read_bytes 读出的与它解码出的文字，打开的文件 read 出的，目录快照 `tree(...)` 的条目的 `data`）；记录的整份
+  列表与出口一样整份比才放行，只取某个字段的推导式（`[s.args for s in spawned]`）也是取一部分。取一部分的写法：in 或
   not in 在出口里找（出口是要找的一项、另一边是字面量的也算），startswith、endswith、count、index、find、rfind、rindex、len、filter、
   next、get、keys、values 与 re 的 search、match、fullmatch、findall、finditer（编译好的正则的同名方法也算），取下标、切片或属性（按位置或
   名字取出口这个元组的字段除外），推导出的各项是出口里的内容时在推导式的条件里筛过，strip、rstrip、lstrip。改写与切开整段文字的
   （replace、lower、decode 一类字符串方法，str、repr、sorted 一类内建函数，re.sub，加号、join 与 f-string 的拼接；split 一族、
   partition、rpartition、items、enumerate 与 re.split）不取一部分，读出口的共用辅助（`SHARED_READERS` 里 read 一类：json_doc、
-  json_lines、parse_output、parse_table、parse_tree）读出的值仍是那个出口，json_doc、json_lines 读出的值的 `.value` 整份取出它包着的
-  值，之后再取一部分的照报；`written_so_far()` 给出的 (标准输出, 标准错误) 同样是出口。辅助取回的 `Raised`（`outcome(...)` 的结果，
-  `call_exit(...)` 与 `lambda_exit(...)` 的 `.value`，日志记录的 `.exc`）带着的异常本体 `.error` 不在出口的相等之内：取到它、再从它
+  json_lines、parse_output、parse_table、parse_tree、frames_elided、fields_of）读出的值仍是那个出口，json_doc、json_lines 读出的值的
+  `.value` 整份取出它包着的值，之后再取一部分的照报；`written_so_far()` 给出的 (标准输出, 标准错误) 同样是出口。辅助取回的 `Raised`
+  （`outcome(...)` 的结果，`call_exit(...)`、`logged_exit(...)`、`raised_exit(...)` 与 `lambda_exit(...)` 的 `.value`，日志记录的
+  `.exc`）带着的异常本体 `.error` 不在出口的相等之内：取到它、再从它
   取字段、`__cause__` 与 `response` 的写法不报，一路经过的下标与字段也不报（约定的写法是先整份比 `Raised`，再从本体取）。来源在一个
   文件之内追踪：函数之内按赋值、for 的绑定、推导式与字面量的元组、列表、字典（解包、按下标或键取出之后各是各的来源；出口的各项解包给
   几个名字的，如 `[line] = 出口.splitlines()`，与 for 逐项取出的一样各是出口里的一项）；函数之间经本文件的函数与方法的返回值（每一个
@@ -63,7 +72,8 @@
 期望一侧：断言里 == 与 != 的右边（`实际 == 期望` 的写法），in 与 not in 的两边里另一边不是字面量的那一边。从那里经过字面量的容器、
 f-string、运算、条件表达式的两个分支、推导出的各项与推导式迭代的对象、取下标的对象（下标本身是键）、类的构造（名字以大写字母开头的
 调用）、typed、共用辅助的出口与记录的类型（`Exit`、`CallExit`、`FileOp`、`File` 一类）、按要素比的匹配对象（`matching`、
-`matching_text`）与 `Raised.of`（这几种不论导入成什么名字）、内建的类型转换、字符串的方法（join 一类，连同它的参数）与映射的
+`matching_text`）、`Raised.of` 与 `fields_of`（这几种不论导入成什么名字；期望写成 `fields_of(生产数据类(…))` 时照样看到里面的构造）、
+内建的类型转换、字符串的方法（join 一类，连同它的参数）与映射的
 items、keys、values、get（只看方法所在的对象）；名字顺着只赋值一次的绑定与 parametrize 的值找；不进别的函数调用，那是被测的调用，
 它的参数是输入。
 
@@ -73,13 +83,14 @@ f-string、字面量的容器与推导式、调用的对象或参数，与每一
 目录里别的文件的）的，是用例的输入，不是被测代码写下的文件，read-text、json-loads 与 exit-partial 都不报；这样的目录的 `tree(...)`
 快照同此。
 
-判定的边界：每条规则只报按语法就能确定的。名字解析不出（局部变量另有别的赋值、经 `getattr` 或 `importlib` 取得）、来源追踪不到、类拿不到
-（测试辅助模块里定义的异常、`type(x)`）的都不报，漏给读的人，不出误报。出口的来源在一个文件之内追踪，追踪得到的：共用入口
-（`SHARED_ENTRIES`）的返回值、它的各字段与解包出的名字、读出口的共用辅助读出的值、记下调用与文件操作的共用辅助（`SHARED_RECORDERS`）给出的
-记录（返回的，与 with 语句或 ExitStack 的 `enter_context` 给出的；with 绑定到名字之外的目标上的不追踪）、读回的文件内容（目录快照经取下标、
-get、values、items 与 for 的绑定到条目，标注为 `File` 的参数也是条目）、本文件里的函数与方法的返回值、同一文件里的夹具给出的值。名字的每一
-处赋值、函数的每一个 return 都来自出口时才算，合成的办法：都是同一种来源的照那一种；都是出口里的内容而种类或字段不同的（一处是标准输出、一
-处是标准错误，一处是读出的整份、一处是从中取出的一部分）算出口里的一项，之后取一部分的照报；都是整份的出口而字段不同的（`cli_exit` 与
+判定的边界：每条规则只报按语法就能确定的。名字解析不出（局部变量另有别的赋值、经 `getattr` 或 `importlib` 取得）、来源追踪不到、类拿不到（
+测试辅助模块里定义的异常、`type(x)`）的都不报，漏给读的人，不出误报。出口的来源在一个文件之内追踪，追踪得到的：共用入口（`SHARED_ENTRIES
+`）的返回值、它的各字段与解包出的名字、with 语句或 ExitStack 的 `enter_context` 交回的共用入口的句柄（`SHARED_HANDLES`）上交回出口的方法与
+交回出口里一项的方法（`SHARED_PARTS`）的返回值、读出口的共用辅助读出的值、记下调用与文件操作的共用辅助（`SHARED_RECORDERS`）给出的记录（返
+回的，与 with 语句或 ExitStack 的 `enter_context` 给出的；with 绑定到名字之外的目标上的不追踪）、读回的文件内容（目录快照经取下标、get、
+values、items 与 for 的绑定到条目，标注为 `File` 的参数也是条目）、本文件里的函数与方法的返回值、同一文件里的夹具给出的值。名字的每一处赋
+值、函数的每一个 return 都来自出口时才算，合成的办法：都是同一种来源的照那一种；都是出口里的内容而种类或字段不同的（一处是标准输出、一处是
+标准错误，一处是读出的整份、一处是从中取出的一部分）算出口里的一项，之后取一部分的照报；都是整份的出口而字段不同的（`cli_exit` 与
 `call_exit`），字段数相同时按位置合并、各处名字相同的字段照名字取，字段数不同的不算；有的是整份的出口、有的是它的一部分，或有一处不是出口
 的，不算。元组、列表、字典逐项合成，来源不一的那一项不算。本文件的函数的参数：函数只经名字调用（没有被当作值传走，例如交给回调、参数化或别
 的函数），各处调用在这个参数上给的都是出口时，函数体里的参数即是照上面合成的来源，体里取一部分的照报；有一处用默认值、经 * 或 ** 展开的不
@@ -182,12 +193,17 @@ SHARED_ENTRIES: dict[str, tuple[str, ...]] = {
     "_exits.main_exit": ("code", "out", "err"),
     "_exits.call_exit": ("value", "out", "err"),
     "_exits.lambda_exit": ("value", "out", "err", "logged"),
+    "_exits.raised_exit": ("value", "out", "err"),
+    "_exits.logged_exit": ("value", "out", "err", "logged"),
     "_exits.process_exit": ("code", "out", "err"),
     "_exits.novaact_worker_exit": ("code", "out", "err"),
+    "_exits.process_bytes": ("code", "out", "err"),
+    "_exits.RunningProcess.wait": ("code", "out", "err"),
     "_deploy_exits.deploy_main": ("code", "out", "err"),
     "_deploy_exits.DeployRig.run": ("code", "out", "err"),
 }
-# 读出口与读文件的共用辅助：名字 → 读的是什么。read：把出口或读回的文件内容读成值（JSON 值、表格、树、各段），读出的值仍是那个出口；
+# 读出口与读文件的共用辅助：名字 → 读的是什么。read：把出口或读回的文件内容读成值（JSON 值、表格、树、各段、换掉回溯各帧的文字、
+# 数据类的字段），读出的值仍是那个出口；
 # written：一次执行期间两条流至此写出的 (标准输出, 标准错误)，是出口的来源；snapshot：目录之下的整份快照，各个文件条目的 data 是读回的
 # 文件内容
 SHARED_READERS: dict[str, str] = {
@@ -198,6 +214,8 @@ SHARED_READERS: dict[str, str] = {
     "_exits.parse_tree": "read",
     "_exits.written_so_far": "written",
     "_exits.tree": "snapshot",
+    "_exits.frames_elided": "read",
+    "_exits.fields_of": "read",
 }
 # 记下调用与文件操作的共用辅助：名字 → 记录的列表从哪里取到。returned：调用的返回值；with：with 语句绑定的名字（或 ExitStack 的
 # enter_context 的返回值）。记录的列表与出口一样整份比
@@ -206,18 +224,27 @@ SHARED_RECORDERS: dict[str, str] = {
     "_exits.file_ops": "with",
     "_exits.spawns": "with",
 }
+# with 语句交回共用入口的句柄的辅助：名字 → 句柄的类（它交回出口的方法在 `SHARED_ENTRIES` 里）。with 绑定的名字与 ExitStack 的
+# enter_context 的返回值是那个类的实例
+SHARED_HANDLES: dict[str, str] = {"_exits.running_process": "_exits.RunningProcess"}
+# 共用入口的句柄上交回出口里的一项的方法：running_process 等到的那一行。只当作推进的信号、不比它的不报，对它只比一部分的照报
+SHARED_PARTS = frozenset({"_exits.RunningProcess.wait_line"})
 # Nova Act worker 的入口函数：`__main__` 转出的是 run_scope 里的同一个函数
 WORKER_MAINS = frozenset({"gherkai_worker_novaact.run_scope.main", "gherkai_worker_novaact.__main__.main"})
 # 测试辅助模块里由 `__file__` 推出的仓库路径常量：经它们给出的路径是仓库里的文件
 REPO_PATHS = frozenset({"_doc_rules.REPO", "_doc_rules.SKILL_ROOT", "_doc_rules.PRESENTATIONS", "_doc_rules.RELEASE_FOOTER"})
 
 RULES: dict[str, str] = {
-    "entry-main": "直接调用命令行的 main（gherkai_cli.__main__.main），不经 cli_exit",
-    "entry-worker-main": "直接调用 Nova Act worker 的入口函数（gherkai_worker_novaact 的 main），不经 main_exit 或 novaact_worker_exit",
+    "entry-main": "直接调用命令行的 main（gherkai_cli.__main__.main），不经 cli_exit；守的是 main 原样抛出异常时改用 "
+                  "raised_exit(main, argv)，守的是 Ctrl-C 从 main 照常传出时改用 raised_exit(main, argv, interrupt=True)",
+    "entry-worker-main": "直接调用 Nova Act worker 的入口函数（gherkai_worker_novaact 的 main），不经 main_exit 或 novaact_worker_exit；"
+                         "守的是入口原样抛出异常时改用 raised_exit(main, argv)，守的是 Ctrl-C 从入口照常传出时改用 "
+                         "raised_exit(main, argv, interrupt=True)",
     "entry-lambda": "直接调用 Lambda 的 handler，不经 lambda_exit",
-    "entry-readouterr": "读 capsys、capfd 的 readouterr()，不经共用入口取两条流",
-    "entry-subprocess": "用 subprocess.run、check_output 自己取子进程的输出，不经 process_exit",
-    "entry-popen": "用 subprocess.Popen 经管道取子进程的输出",
+    "entry-readouterr": "读 capsys、capfd 的 readouterr()，不经共用入口取两条流；入口抛出异常之后读两条流的改用 "
+                        "raised_exit(main, argv)，Ctrl-C 照常传出之后读的改用 raised_exit(main, argv, interrupt=True)",
+    "entry-subprocess": "用 subprocess.run、check_output 自己取子进程的输出，不经 process_exit（要流上的原始字节时用 process_bytes）",
+    "entry-popen": "用 subprocess.Popen 经管道取子进程的输出，不经 running_process",
     "entry-wrapped": "调用经旧入口取出口的本地函数（函数体里有上面几条入口规则的命中，或它又调用这样的函数），或按参数名取用这样的"
                      "夹具",
     "exit-partial": "共用入口的出口、记下的调用与文件操作或读回的文件内容只比了一部分：in、startswith、count、len、re、取下标、"
@@ -249,8 +276,9 @@ REGISTERED: tuple[Registration, ...] = (
                    "扫描仓库文本的护栏：读的是仓库里的文档（路径由 _doc_rules 里列出仓库文件的函数给出，经参数或 glob 传到读的地方，"
                    "工具追溯不到），或用例自己写下的样本，是检查的输入，不是被测代码写下的文件")
       for name in ("test_adr_hygiene.py", "test_skill.py", "test_user_docs.py")),
-    Registration("cli/tests/_exits.py", "entry-subprocess",
-                 "共用入口自己的实现：process_exit 起真实子进程、取回两条流的字节，别的用例都经它取子进程的出口"),
+    Registration("cli/tests/_exits.py", "entry-popen",
+                 "共用入口自己的实现：process_exit、process_bytes 与 running_process 起真实子进程、经管道取回两条流的字节，别的用例都经"
+                 "它们取子进程的出口"),
     Registration("cli/tests/_submit_driver.py", "entry-main",
                  "交给真实子进程执行的驱动脚本：它就是那个进程的入口，照真实进程调用命令行的 main，标准输出换成直接写描述符 1、写出"
                  "第一行之后停住的流（cli_exit 把描述符改接到自己的临时文件，做不到这一点）；用例从外面取这个进程的出口"),
@@ -315,17 +343,20 @@ _RE_FUNCTIONS = frozenset({"search", "match", "fullmatch", "findall", "finditer"
 _TEXT_CALLS = frozenset({"builtins.str", "builtins.repr"})
 _SEQUENCE_CALLS = frozenset({f"builtins.{n}" for n in ("sorted", "list", "tuple", "set", "frozenset", "reversed", "enumerate",
                                                          "iter")})
-# 期望一侧经过时不当作被测调用的：按确切类型比的包装，共用辅助的出口、记录与快照条目的类型、按要素比的匹配对象与由异常对象构造
-# Raised 的 `Raised.of`（_exits 的 __all__ 里写在期望一侧的那几个，不论导入成什么名字），内建的类型转换，字符串的方法
+# 期望一侧经过时不当作被测调用的：按确切类型比的包装，共用辅助的出口、记录与快照条目的类型、按要素比的匹配对象、由异常对象构造
+# Raised 的 `Raised.of` 与把数据类读成字段的 `fields_of`（_exits 的 __all__ 里写在期望一侧的那几个，不论导入成什么名字；期望写成
+# `fields_of(生产数据类(…))` 时经过它看到里面的构造），内建的类型转换，字符串的方法
 _TRANSPARENT_CALLS = frozenset({
-    "_exits.typed", "_exits.Raised.of",
-    *(f"_exits.{n}" for n in ("Exit", "Raised", "CallExit", "Logged", "LambdaExit", "WorkerExit", "AwsRequest", "FileOp", "Spawn",
-                              "File", "Dir", "Link", "Other", "Table", "Tree", "matching", "matching_text")),
+    "_exits.typed", "_exits.Raised.of", "_exits.fields_of",
+    *(f"_exits.{n}" for n in ("Exit", "Raised", "CallExit", "LoggedBy", "LoggedExit", "Logged", "LambdaExit", "WorkerExit",
+                              "AwsRequest", "FileOp", "Spawn", "File", "Dir", "Link", "Other", "Table", "Tree", "matching",
+                              "matching_text")),
     *(f"builtins.{n}" for n in ("str", "repr", "bytes", "int", "float", "bool", "tuple", "list", "dict", "set", "frozenset",
                                 "sorted")),
 })
 # 共用入口与共用辅助：不当作本地函数解析
-_SHARED_NAMES = frozenset({*SHARED_ENTRIES, *SHARED_READERS, *SHARED_RECORDERS, *_TRANSPARENT_CALLS})
+_SHARED_NAMES = frozenset({*SHARED_ENTRIES, *SHARED_READERS, *SHARED_RECORDERS, *SHARED_HANDLES, *SHARED_PARTS,
+                           *_TRANSPARENT_CALLS})
 _STR_METHODS = frozenset({"format", "join", "replace", "strip", "rstrip", "lstrip", "encode", "decode", "upper", "lower"})
 # 期望一侧经过的映射的方法：值取自方法所在的对象（参数是键，不是期望）
 _MAPPING_METHODS = frozenset({"items", "keys", "values", "get"})
@@ -1296,6 +1327,8 @@ class _File:
         if b[0] == "with":
             if self._recorder(b[1]) == "with":
                 return _Kind("records")
+            if self._handle(b[1]) is not None:
+                return self._handle(b[1])
             k = self.kind(b[1])
             return k if k is not None and k.tag == "fileobj" else None
         if b[0] == "param":
@@ -1396,15 +1429,25 @@ class _File:
         """expr 调用的是记下调用与文件操作的共用辅助时，给出记录从哪里取到（`SHARED_RECORDERS` 的值），否则 None。"""
         return SHARED_RECORDERS.get(self.dotted(expr.func) or "") if isinstance(expr, ast.Call) else None
 
+    def _handle(self, expr: ast.AST | None) -> _Kind | None:
+        """expr 调用的是 with 语句交回共用入口的句柄的辅助（`SHARED_HANDLES`）时，给出句柄的来源（那个类的实例），否则 None。"""
+        cls = SHARED_HANDLES.get(self.dotted(expr.func) or "") if isinstance(expr, ast.Call) else None
+        return _Kind("instance", (cls,)) if cls is not None else None
+
     def _call_kind(self, call: ast.Call) -> _Kind | None:
         f = call.func
         if isinstance(f, ast.Attribute):
             if f.attr == "enter_context" and call.args and self._recorder(call.args[0]) == "with":
                 return _Kind("records")   # ExitStack 的 enter_context 给出的是 with 语句会绑定的那一份记录
+            if f.attr == "enter_context" and call.args and self._handle(call.args[0]) is not None:
+                return self._handle(call.args[0])   # 同上，是 with 语句会绑定的那个句柄
             recv = self.kind(f.value)
             if recv is not None:
                 if recv.tag == "instance":
-                    fields = SHARED_ENTRIES.get(f"{recv.fields[0]}.{f.attr}")
+                    method = f"{recv.fields[0]}.{f.attr}"
+                    if method in SHARED_PARTS:
+                        return _Kind("element")
+                    fields = SHARED_ENTRIES.get(method)
                     return _Kind("result", fields) if fields else None
                 if recv.tag == "fileobj":
                     return _Kind("file") if f.attr == "read" else None

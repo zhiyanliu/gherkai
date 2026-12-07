@@ -1,15 +1,16 @@
 """查用例写法的工具（cli/tests/_case_forms.py）的用例与它在全仓上的护栏。
 
 工具自己的用例：每条规则各有报出的样例与放行的样例（相近而合乎形态的写法、不是 Exception 子类的类、输入一侧的同名写法），每格一条，
-期望是整份命中清单的字面量；样例逐个用到工具里各张名单的每一项（取一部分的方法与函数、改写与切开的写法、共用入口与它们的字段、
-读出口的共用辅助、记下调用与文件操作的共用辅助、夹具、子进程的写法、打开方式、期望一侧经过的包装、钉住常量的写法）。工具里的几张表
-（共用入口、读出口与读文件的共用辅助、记下调用与文件操作的共用辅助、worker 的入口函数、仓库路径常量、测试目录、Lambda 的入口、规则）
-与字面量整份相等；共用入口的各字段另与辅助返回的出口类型的字段对照，各表点名的 `_exits` 辅助都在它的 `__all__` 里。跨文件的解析
-（导入的函数与夹具、conftest 里的夹具）由给出的语料里写定的别的文件核对。命令行经真实子进程（`process_exit`）执行，出口整份比对：
-仓库之外的文件直接给出；仓库里的文件、目录的展开、登记的例外、别的测试文件里的钉法、自己写定的生产模块、`--update-table` 与全仓
-护栏的比对，在临时目录里搭一个仓库的缩影（工具的副本、指回本仓库的生产包、git 工作区）执行，样例的内容与登记表由用例写定，改后的
-登记表整份比对、另核表有没有被写过。全仓护栏的比对是工具的 `table_problems`，护栏与缩影里的两格调的是同一个函数。工具自身的缺陷没有
-现成的输入能触发，那一格经 `main_exit` 在进程里换上一个抛出异常的函数。
+期望是整份命中清单的字面量；样例逐个用到工具里各张名单的每一项（取一部分的方法与函数、改写与切开的写法、共用入口与它们的字段、读出
+口的共用辅助、记下调用与文件操作的共用辅助、夹具、子进程的写法、打开方式、期望一侧经过的包装、钉住常量的写法）。工具里的几张表（共
+用入口、交回句柄的共用辅助与句柄上交回出口里一项的方法、读出口与读文件的共用辅助、记下调用与文件操作的共用辅助、worker 的入口函数、
+仓库路径常量、测试目录、Lambda 的入口、规则）与字面量整份相等；共用入口的各字段另与辅助返回的出口类型的字段对照，句柄的类就是交回句
+柄的辅助交回的那个，各表点名的 `_exits` 辅助都在它的 `__all__` 里。跨文件的解析（导入的函数与夹具、conftest 里的夹具）由给出的语料
+里写定的别的文件核对。命令行经真实子进程（`process_exit`）执行，出口整份比对：仓库之外的文件直接给出；仓库里的文件、目录的展开、登
+记的例外、别的测试文件里的钉法、自己写定的生产模块、`--update-table` 与全仓护栏的比对，在临时目录里搭一个仓库的缩影（工具的副本、指
+回本仓库的生产包、git 工作区）执行，样例的内容与登记表由用例写定，改后的登记表整份比对、另核表有没有被写过。全仓护栏的比对是工具的
+`table_problems`，护栏与缩影里的两格调的是同一个函数。工具自身的缺陷没有现成的输入能触发，那一格经 `main_exit` 在进程里换上一个抛出
+异常的函数。
 
 全仓一条：五个 Python 测试目录里 git 列出的每个 Python 文件（测试文件、辅助模块、conftest 与交给子进程执行的脚本），命中数与「尚有
 旧写法」的登记表 cli/tests/case_forms_pending.txt 逐文件、逐规则相等（登记过例外的命中不算）。不在表里的文件与规则必须没有命中；表里的数
@@ -33,9 +34,9 @@ import pytest
 
 import _case_forms
 import _exits
-from _case_forms import (LAMBDA_HANDLERS, PRODUCTION_PACKAGES, REGISTERED, REPO_PATHS, RULES, SHARED_ENTRIES, SHARED_READERS,
-                         SHARED_RECORDERS, TEST_DIRS, WORKER_MAINS, _TRANSPARENT_CALLS, Hit, against_table, read_table,
-                         repository_hits, scan, stale_registrations, summary_lines, table_problems, unregistered)
+from _case_forms import (LAMBDA_HANDLERS, PRODUCTION_PACKAGES, REGISTERED, REPO_PATHS, RULES, SHARED_ENTRIES, SHARED_HANDLES,
+                         SHARED_PARTS, SHARED_READERS, SHARED_RECORDERS, TEST_DIRS, WORKER_MAINS, _TRANSPARENT_CALLS, Hit, against_table,
+                         read_table, repository_hits, scan, stale_registrations, summary_lines, table_problems, unregistered)
 from _exits import Exit, Raised, WorkerExit, json_doc, main_exit, matching_text, outcome, process_exit, typed, worker_env
 
 REPO = Path(__file__).resolve().parents[2]
@@ -65,8 +66,12 @@ def test_the_shared_entries_table():
         "_exits.main_exit": ("code", "out", "err"),
         "_exits.call_exit": ("value", "out", "err"),
         "_exits.lambda_exit": ("value", "out", "err", "logged"),
+        "_exits.raised_exit": ("value", "out", "err"),
+        "_exits.logged_exit": ("value", "out", "err", "logged"),
         "_exits.process_exit": ("code", "out", "err"),
         "_exits.novaact_worker_exit": ("code", "out", "err"),
+        "_exits.process_bytes": ("code", "out", "err"),
+        "_exits.RunningProcess.wait": ("code", "out", "err"),
         "_deploy_exits.deploy_main": ("code", "out", "err"),
         "_deploy_exits.DeployRig.run": ("code", "out", "err"),
     }
@@ -92,16 +97,17 @@ def test_the_shared_entries_give_the_fields_of_the_exits_they_return():
 
 
 def test_every_helper_the_tool_names_in_exits_is_a_public_name_of_it():
-    """工具各张表里点名的 `_exits` 辅助（共用入口、读出口与读文件的、记下调用与文件操作的、期望一侧经过的）都在它的 `__all__` 里：
-    辅助改名或删去时表跟着改。"""
-    named = [*SHARED_ENTRIES, *SHARED_READERS, *SHARED_RECORDERS, *_TRANSPARENT_CALLS]
+    """工具各张表里点名的 `_exits` 辅助（共用入口、读出口与读文件的、记下调用与文件操作的、交回句柄的与句柄的类、句柄上交回出口里一项
+    的、期望一侧经过的）都在它的 `__all__` 里：辅助改名或删去时表跟着改。"""
+    named = [*SHARED_ENTRIES, *SHARED_READERS, *SHARED_RECORDERS, *SHARED_HANDLES, *SHARED_HANDLES.values(), *SHARED_PARTS,
+             *_TRANSPARENT_CALLS]
     assert [name for name in named if name.startswith("_exits.") and name.split(".")[1] not in _exits.__all__] == []
 
 
 def test_the_shared_readers_table():
     assert SHARED_READERS == {"_exits.json_doc": "read", "_exits.json_lines": "read", "_exits.parse_output": "read",
                               "_exits.parse_table": "read", "_exits.parse_tree": "read", "_exits.written_so_far": "written",
-                              "_exits.tree": "snapshot"}
+                              "_exits.tree": "snapshot", "_exits.frames_elided": "read", "_exits.fields_of": "read"}
 
 
 def test_the_shared_recorders_table():
@@ -123,13 +129,16 @@ def test_the_test_directories_table():
 
 def test_the_rules_table():
     assert RULES == {
-        "entry-main": "直接调用命令行的 main（gherkai_cli.__main__.main），不经 cli_exit",
+        "entry-main": "直接调用命令行的 main（gherkai_cli.__main__.main），不经 cli_exit；守的是 main 原样抛出异常时改用 "
+                      "raised_exit(main, argv)，守的是 Ctrl-C 从 main 照常传出时改用 raised_exit(main, argv, interrupt=True)",
         "entry-worker-main": "直接调用 Nova Act worker 的入口函数（gherkai_worker_novaact 的 main），不经 main_exit 或 "
-                             "novaact_worker_exit",
+                             "novaact_worker_exit；守的是入口原样抛出异常时改用 raised_exit(main, argv)，守的是 Ctrl-C 从入口照常"
+                             "传出时改用 raised_exit(main, argv, interrupt=True)",
         "entry-lambda": "直接调用 Lambda 的 handler，不经 lambda_exit",
-        "entry-readouterr": "读 capsys、capfd 的 readouterr()，不经共用入口取两条流",
-        "entry-subprocess": "用 subprocess.run、check_output 自己取子进程的输出，不经 process_exit",
-        "entry-popen": "用 subprocess.Popen 经管道取子进程的输出",
+        "entry-readouterr": "读 capsys、capfd 的 readouterr()，不经共用入口取两条流；入口抛出异常之后读两条流的改用 "
+                            "raised_exit(main, argv)，Ctrl-C 照常传出之后读的改用 raised_exit(main, argv, interrupt=True)",
+        "entry-subprocess": "用 subprocess.run、check_output 自己取子进程的输出，不经 process_exit（要流上的原始字节时用 process_bytes）",
+        "entry-popen": "用 subprocess.Popen 经管道取子进程的输出，不经 running_process",
         "entry-wrapped": "调用经旧入口取出口的本地函数（函数体里有上面几条入口规则的命中，或它又调用这样的函数），或按参数名取用这样的"
                          "夹具",
         "exit-partial": "共用入口的出口、记下的调用与文件操作或读回的文件内容只比了一部分：in、startswith、count、len、re、取下标、"
@@ -2783,3 +2792,160 @@ def test_the_old_forms_left_in_each_test_file_are_the_ones_the_table_lists(hits_
 
 def test_every_registered_exception_still_has_hits(hits_in_the_repository):
     assert stale_registrations(hits_in_the_repository) == []
+
+
+# ── 起真实子进程的入口：process_bytes 与 running_process 的句柄 ──────────────────
+
+def test_the_shared_handles_table():
+    assert (SHARED_HANDLES, SHARED_PARTS) == ({"_exits.running_process": "_exits.RunningProcess"},
+                                              frozenset({"_exits.RunningProcess.wait_line"}))
+
+
+def test_the_handle_class_is_the_one_the_helper_gives():
+    """表里句柄的类就是 `running_process` 交回的那个，它上面的方法（交回出口的与交回出口里一项的）都在那个类上。"""
+    with _exits.running_process([sys.executable, "-c", "pass"]) as proc:
+        proc.wait()
+    methods = [name for name in [*SHARED_ENTRIES, *SHARED_PARTS] if name.startswith("_exits.RunningProcess.")]
+    assert (f"_exits.{type(proc).__name__}", [callable(getattr(type(proc), name.rsplit(".", 1)[1], None)) for name in methods]) == (
+        SHARED_HANDLES["_exits.running_process"], [True, True])
+
+
+_PROCESS_CELLS = [
+    pytest.param("""\
+        import contextlib
+
+        from _exits import process_bytes, running_process
+
+
+        def test_a():
+            got = process_bytes(["x"])
+            assert b"x" in got.out
+            with running_process(["x"]) as proc:
+                line = proc.wait_line("stdout")
+                assert "ready" in line
+                assert line.strip() == "ready"
+                assert proc.wait_line("stderr").startswith("w")
+                done = proc.wait()
+            assert "done" in done.out
+            with contextlib.ExitStack() as stack:
+                other = stack.enter_context(running_process(["y"]))
+                assert other.wait().code in (0, 1)
+        """, [_hit(8, "exit-partial", 'assert b"x" in got.out'), _hit(11, "exit-partial", 'assert "ready" in line'),
+              _hit(12, "exit-partial", 'assert line.strip() == "ready"'),
+              _hit(13, "exit-partial", 'assert proc.wait_line("stderr").startswith("w")'),
+              _hit(15, "exit-partial", 'assert "done" in done.out'),
+              _hit(18, "exit-partial", "assert other.wait().code in (0, 1)")],
+        id="exit-partial-of-process-bytes-the-handle-s-exit-and-the-line-it-waited-for"),
+    pytest.param("""\
+        from _exits import KEEP_OPEN, WorkerExit, process_bytes, running_process, wait_for_path
+
+
+        def test_a(tmp_path):
+            with running_process(["x"], stdin=KEEP_OPEN) as proc:
+                proc.wait_line("stdout", "ready\\n")
+                assert proc.wait_line("stdout") == "next\\n"
+                wait_for_path(tmp_path / "ready")
+                proc.write("go\\n")
+                proc.close_stdin()
+                got = proc.wait()
+            assert (got, proc.running) == (WorkerExit(0, "ready\\nnext\\n", ""), False)
+            assert process_bytes(["x"]) == WorkerExit(0, b"", b"")
+        """, [], id="exit-partial-passes-a-line-only-waited-for-or-compared-whole-and-whole-exits-of-the-handle"),
+]
+
+
+@pytest.mark.parametrize("source, expected", _PROCESS_CELLS)
+def test_the_tool_follows_the_exits_of_the_subprocess_entries(source, expected):
+    assert _hits(source) == expected
+
+
+# 进程内的入口
+
+_IN_PROCESS_CELLS = [
+    pytest.param("""\
+        from gherkai_cli import __main__ as m
+        from _exits import logged_exit, raised_exit
+
+
+        def test_a():
+            got = raised_exit(m.main, ["run", "x.feature"])
+            assert "plan" in got.err
+            assert got.value.message == "not about the record"
+            stopped = raised_exit(m.main, ["run"], interrupt=True)
+            assert stopped.out.startswith("{")
+            seen = logged_exit(print, "x")
+            assert seen.logged[0] == ("WARNING", "gherkai_core.retrying", "重试", None)
+            assert len(logged_exit(print, "x").logged) == 1
+        """, [_hit(7, "exit-partial", 'assert "plan" in got.err'),
+              _hit(8, "exit-partial", 'assert got.value.message == "not about the record"'),
+              _hit(10, "exit-partial", 'assert stopped.out.startswith("{")'),
+              _hit(12, "exit-partial", 'assert seen.logged[0] == ("WARNING", "gherkai_core.retrying", "重试", None)'),
+              _hit(13, "exit-partial", 'assert len(logged_exit(print, "x").logged) == 1')],
+        id="exit-partial-of-the-exits-of-raised-exit-and-logged-exit"),
+    pytest.param("""\
+        from gherkai_cli import __main__ as m
+        from gherkai_worker_novaact import run_scope as rs
+        from _exits import CallExit, LoggedBy, LoggedExit, Raised, json_doc, logged_exit, raised_exit
+
+
+        def test_a(job_line):
+            assert raised_exit(m.main, ["run", "x.feature"]) == CallExit(Raised(ValueError, "x"), "", "plan\\n")
+            got = raised_exit(m.main, ["run", "--json"], interrupt=True)
+            assert (got.value, json_doc(got.out), got.err) == (Raised(KeyboardInterrupt, ""), {"status": "passed"}, "")
+            assert raised_exit(rs.main, [], stdin=job_line) == CallExit(0, "", "")
+            seen = logged_exit(print, "x")
+            assert seen == LoggedExit(None, "x\\n", "", [LoggedBy("WARNING", "gherkai_core.retrying", "重试", None)])
+            assert (seen.value, seen.out, seen.err, seen.logged) == (None, "x\\n", "", [])
+            assert seen.value.error.__cause__ is None
+        """, [], id="entry-main-and-exit-partial-pass-mains-handed-to-raised-exit-and-whole-exits-of-both"),
+    pytest.param("""\
+        from _exits import call_exit, cli_exit, fields_of, frames_elided, lambda_exit
+
+
+        def test_a(handler, load):
+            got = cli_exit(["status"])
+            assert frames_elided(got.err).startswith("Traceback")
+            assert "ValueError: x" in frames_elided(got.err)
+            assert frames_elided(lambda_exit(handler, {}, None).out)[0] == "skip"
+            state = call_exit(load).value
+            assert fields_of(state)["status"] == "passed"
+        """, [_hit(6, "exit-partial", 'assert frames_elided(got.err).startswith("Traceback")'),
+              _hit(7, "exit-partial", 'assert "ValueError: x" in frames_elided(got.err)'),
+              _hit(8, "exit-partial", 'assert frames_elided(lambda_exit(handler, {}, None).out)[0] == "skip"'),
+              _hit(10, "exit-partial", 'assert fields_of(state)["status"] == "passed"')],
+        id="exit-partial-of-what-frames-elided-and-fields-of-read"),
+    pytest.param("""\
+        from _exits import call_exit, cli_exit, fields_of, frames_elided, lambda_exit, typed
+
+
+        def test_a(handler, load):
+            got = cli_exit(["status"])
+            assert (got.code, got.out, frames_elided(got.err)) == (
+                1, "", "Traceback (most recent call last):\\n  <各帧>\\nValueError: x\\n")
+            run = lambda_exit(handler, {}, None)
+            assert (run.value, frames_elided(run.out), run.err, run.logged) == (None, ["skip"], [], [])
+            assert typed(fields_of(call_exit(load).value)) == {"ui_kind": "web", "platform": None}
+            assert frames_elided("Traceback (most recent call last):")[0] == "T"
+        """, [], id="exit-partial-and-expected-dataclass-pass-whole-reads-of-frames-elided-and-fields-of"),
+    pytest.param("""\
+        from _exits import call_exit, fields_of as fields, typed
+        from gherkai_core.model import Target
+
+
+        def test_a(load):
+            assert typed(fields(call_exit(load).value)) == typed(fields(Target("phone")))
+            assert typed(fields(call_exit(load).value)) == {"inner": fields(Target(device="phone"))}
+            assert typed(fields(call_exit(load).value)) == fields(Target(device="phone", ui_kind="app", app=None))
+        """, [_hit(6, "expected-dataclass", 'assert typed(fields(call_exit(load).value)) == typed(fields(Target("phone")))'),
+              _hit(7, "expected-dataclass",
+                   'assert typed(fields(call_exit(load).value)) == {"inner": fields(Target(device="phone"))}')],
+        id="expected-dataclass-sees-the-construction-fields-of-reads-on-the-expected-side"),
+]
+
+
+@pytest.mark.parametrize("source, expected", _IN_PROCESS_CELLS)
+def test_the_in_process_entries_and_readers_are_traced_like_the_other_shared_helpers(source, expected):
+    """`raised_exit`、`logged_exit` 的出口与 `frames_elided`、`fields_of` 读出的值同别的共用入口与读法一样追踪：只比一部分的报出，整份比
+    的放行；交给 `raised_exit` 的 main 不是调用，不报 entry-main；`fields_of` 读出的字典对着字面量，期望里没有生产数据类；期望一侧写成
+    `fields_of(生产数据类(…))` 时经过它看到里面的构造，照 expected-dataclass 的规则报出。"""
+    assert _hits(source) == expected

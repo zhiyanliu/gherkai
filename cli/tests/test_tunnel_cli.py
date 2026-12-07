@@ -709,10 +709,10 @@ def test_run_keeps_an_ignored_sigint_ignored(tmp_path, monkeypatch):
     assert typed(box["run_meta"]) == typed(_built_run_meta(feat, through_tunnel=False)) and after is signal.SIG_IGN
 
 
-def test_run_interrupted_right_after_restoring_leaves_no_handler_behind(tmp_path, monkeypatch, capsys):
+def test_run_interrupted_right_after_restoring_leaves_no_handler_behind(tmp_path, monkeypatch):
     """前台 `run` 执行结束、恢复处理器时恰在恢复 SIGINT 之后收到真实的 SIGINT：这个中断落在命令的处理之外，以 KeyboardInterrupt 冒出
     main；两个信号的处置都已复原（先恢复 SIGTERM，它不留在只记标志的处理器上）；汇总在恢复之前已经写完。"""
-    from _exits import installed_as
+    from _exits import installed_as, raised_exit
     from test_settle_runs import _sigint_right_after_restoring_it
 
     _fix_first_run_id(monkeypatch)
@@ -722,14 +722,11 @@ def test_run_interrupted_right_after_restoring_leaves_no_handler_behind(tmp_path
     feat = _write_feature(tmp_path)
     before = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
     injected = _sigint_right_after_restoring_it(monkeypatch)
-    # 共用入口把从入口冒出的 Ctrl-C 判为用例失败、取不到这种出口：这里直接调用 main，两条流经 capsys 读
-    with pytest.raises(KeyboardInterrupt):
-        m.main(["run", str(feat), "--no-report", "--json"])
-    assert injected == [before[0]]
-    assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == before
-    cap = capsys.readouterr()
-    assert (json_doc(cap.out), cap.err) == (
-        _passed_foreground_run_doc(feat), _plan_lines(feat) + _foreground_started_line(FIXED_RUN_ID))
+    got = raised_exit(m.main, ["run", str(feat), "--no-report", "--json"], interrupt=True)
+    after = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+    assert (got.value, json_doc(got.out), got.err, injected, after) == (
+        Raised(KeyboardInterrupt, ""), _passed_foreground_run_doc(feat), _plan_lines(feat) + _foreground_started_line(FIXED_RUN_ID),
+        [before[0]], before)
 
 
 def test_ctrl_c_again_while_ending_the_interrupted_run_does_not_cut_the_end_write(tmp_path, monkeypatch):

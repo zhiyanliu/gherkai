@@ -2,28 +2,35 @@
 
 记录与拦下真实端点请求的上下文管理器在这个测试进程里进入，整份比对记下的序列、抛出的异常与块结束时让用例失败的整句。拦下的请求在
 HTTP 会话那一层就停下：每条这样的用例另在它底下（urllib3 的连接池）垫一层记下调用并抛出的替身，记下的为空即请求没有到那里，用例从不
-联网。
+联网。清空模块状态的辅助与第一处不同的走法同样在这个测试进程里核：前者整份比对进入与块结束时的状态，后者在一张写出的值对表上比对
+整份比较的判定与有没有说明。
 
-宿主的环境变量要在共用夹具执行之前就在，这个测试进程里摆不出：这几条用例在一个新的 pytest 会话里执行探针（`_probed`），给它一份宿主
-的环境，探针记下用例开始时看到的东西与各阶段抛出的异常，整份比对记下的内容与会话的退出码。探针所在的目录只有一个照各包 conftest 的
-写法导入共用夹具（`FIXTURES`）的 conftest；核各包都装上了拦下真实端点请求那一项的用例另把五个包的 conftest 复制过去执行。
+宿主的环境变量、测试进程启动时的信号处置与失败时 pytest 给出的说明，要在共用夹具执行之前就在或在用例之外才看得到，这个测试进程里
+摆不出：这几条用例在一个新的 pytest 会话里执行探针（`_probed`），给它一份宿主的环境（要时以忽略 SIGINT 与 SIGTERM 的处置启动它），
+探针记下用例开始时看到的东西与各阶段抛出的异常，整份比对记下的内容与会话的退出码。探针所在的目录只有一个照各包 conftest 的写法导入
+共用夹具（`FIXTURES`）与钩子（`HOOKS`）的 conftest；核各包都装上了某一项的用例、核 Nova Act worker 在导入时读的常量与它的停止状态的
+用例另把五个包的 conftest 复制过去，在那个包的测试目录下执行。
 """
 from __future__ import annotations
 
+import collections
 import os
 import shutil
 import subprocess
 import sys
 import threading
+from decimal import Decimal
 from pathlib import Path
 
 import boto3
 import pytest
+from gherkai_runtime.textui import render_table
 from moto import mock_aws
 
-from _exits import (AwsRequest, DescriptorRelativeOperation, Dir, FileOp, Raised, Spawn, aws_requests, file_ops, json_lines,
-                    outcome, process_exit, spawns, tree)
-from _test_environment import FIXTURES, RealEndpointRequest, real_endpoints_refused
+from _exits import (AwsRequest, DescriptorRelativeOperation, Dir, Exit, File, FileOp, Raised, Spawn, aws_requests, file_ops,
+                    json_doc, json_lines, matching_text, outcome, parse_table, process_exit, spawns, tree, typed)
+from _test_environment import (FIXTURES, HOOKS, RealEndpointRequest, first_difference_explained, module_caches_cleared,
+                               real_endpoints_refused)
 
 _TESTS = Path(__file__).resolve().parent
 _REPO = _TESTS.parents[1]
@@ -219,12 +226,15 @@ def pytest_runtest_makereport(item, call):
         note({"when": call.when, "raised": [call.excinfo.type.__name__, str(call.excinfo.value)]})
     return report
 '''
-# 只有共用夹具时，根目录的 conftest 另照各包 conftest 的写法导入它们
+# 只有共用夹具时，根目录的 conftest 另照各包 conftest 的写法导入它们与钩子
 _SHARED_FIXTURES = '''
 import sys
 sys.path.insert(0, {tests!r})
 from _test_environment import ({fixtures})  # noqa: E402,F401
 '''
+# 以忽略 SIGINT 与 SIGTERM 的处置启动 pytest：非交互的 shell 里放到后台执行的进程就是这样启动的
+_IGNORING_INTERRUPTS = ("import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_IGN); "
+                        "signal.signal(signal.SIGTERM, signal.SIG_IGN); os.execv(sys.executable, [sys.executable, '-m', 'pytest', *sys.argv[1:]])")
 # 每个探针文件开头的一段：HTTP 会话底下垫一层记下请求并抛出的替身
 _PROBE_PRELUDE = _NOTE + '''
 
@@ -251,12 +261,14 @@ def _host(**settings: str) -> dict[str, str]:
     return {**env, **settings}
 
 
-def _probed(tmp_path: Path, cases: str, env: dict[str, str], *, conftests: str | None = None) -> tuple[int, list]:
+def _probed(tmp_path: Path, cases: str, env: dict[str, str], *, conftests: str | None = None,
+            interrupts_ignored: bool = False) -> tuple[int, list]:
     """在一个新的 pytest 会话里执行探针 cases（探针文件里 `_PROBE_PRELUDE` 之后的部分），会话的环境是 env，临时目录的根是
     tmp_path/basetemp，根目录的 conftest 记下用例各阶段抛出的异常（`_PROBE_CONFTEST`）。不给 conftests 时探针就在根目录里，那个
-    conftest 另导入共用的夹具；给出时是五个包之一的测试目录（如 "core/tests"），探针放进仓库的测试装置的副本里那个目录下（各包的
-    conftest、共用的 `_test_environment.py`、`_exits.py` 与 cli 的 conftest 导入的 `_fake_worker.py`）。env 里没有 HOME 时，会话的
-    HOME 是 tmp_path/home 这个空目录。返回会话的退出码与探针记下的各条（按先后）；会话的输出带耗时，不比，只在比对不上时显示。"""
+    conftest 另导入共用的夹具与钩子；给出时是五个包之一的测试目录（如 "core/tests"），探针放进仓库的测试装置的副本里那个目录下（各包的
+    conftest、共用的 `_test_environment.py`、`_exits.py` 与 cli 的 conftest 导入的 `_fake_worker.py`）。interrupts_ignored 为真时会话以
+    忽略 SIGINT 与 SIGTERM 的处置启动。env 里没有 HOME 时，会话的 HOME 是 tmp_path/home 这个空目录。返回会话的退出码与探针记下的各条
+    （按先后）；会话的输出带耗时，不比，只在比对不上时显示。"""
     root = tmp_path / "probe"
     root.mkdir()
     home = tmp_path / "home"
@@ -266,7 +278,7 @@ def _probed(tmp_path: Path, cases: str, env: dict[str, str], *, conftests: str |
     conftest = _PROBE_CONFTEST
     if conftests is None:
         where = root
-        conftest += _SHARED_FIXTURES.format(tests=str(_TESTS), fixtures=", ".join(FIXTURES))
+        conftest += _SHARED_FIXTURES.format(tests=str(_TESTS), fixtures=", ".join((*FIXTURES, *HOOKS)))
     else:
         for rel in [f"{d}/conftest.py" for d in ("cli/tests", "core/tests", "runtime/tests", "deploy_aws/tests", "engines/novaact/tests")] + [
                 "cli/tests/_test_environment.py", "cli/tests/_exits.py", "cli/tests/_fake_worker.py"]:
@@ -278,8 +290,9 @@ def _probed(tmp_path: Path, cases: str, env: dict[str, str], *, conftests: str |
     probe = where / "test_probe.py"
     probe.write_text(_PROBE_PRELUDE + cases, encoding="utf-8")
     out = tmp_path / "probe.jsonl"
-    got = process_exit([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--basetemp={tmp_path / 'basetemp'}",
-                        str(probe)], env={**env, "PROBE_OUT": str(out)}, cwd=root)
+    launch = [sys.executable, "-c", _IGNORING_INTERRUPTS] if interrupts_ignored else [sys.executable, "-m", "pytest"]
+    got = process_exit([*launch, "-q", "-p", "no:cacheprovider", f"--basetemp={tmp_path / 'basetemp'}", str(probe)],
+                       env={**env, "PROBE_OUT": str(out)}, cwd=root)
     records = json_lines(out.read_bytes().decode("utf-8")) if out.exists() else []
     print(got.out + got.err)   # 比对不上时测试框架显示它
     return got.code, records
@@ -439,3 +452,521 @@ def test_probe():
     assert _probed(tmp_path, cases, host) == (0, [
         {"urlopen": ["https", "sts.us-east-1.amazonaws.com", "POST", "/"]},
         {"raised": ["HTTPClientError", "An HTTP Client raised an unhandled exception: 请求到了 urllib3 这一层"]}])
+
+
+
+# ── SIGINT 的处置 ─────────────────────────────────────────────────────────────
+
+# 探针里把信号处置写成名字
+_DISPOSITION = '''import signal
+
+
+def disposition(handler):
+    names = {id(signal.default_int_handler): "default_int_handler", id(signal.SIG_IGN): "SIG_IGN", id(signal.SIG_DFL): "SIG_DFL"}
+    return names.get(id(handler), repr(handler))
+
+
+'''
+
+
+def test_a_session_started_with_sigint_ignored_runs_each_case_with_the_interpreter_default(tmp_path):
+    """会话以忽略 SIGINT 与 SIGTERM 的处置启动（收集时两者都是忽略）：用例开始时 SIGINT 是解释器的缺省处置、SIGTERM 仍是忽略；用例里发出
+    的 SIGINT 抛出 KeyboardInterrupt，用例起的子进程里 SIGINT 不再被忽略（解释器照常装上缺省的处理函数）、SIGTERM 仍是继承来的忽略；
+    全部用例结束之后 SIGINT 复原成忽略。"""
+    cases = _DISPOSITION + '''import atexit, subprocess, sys
+
+note({"collected": [disposition(signal.getsignal(signal.SIGINT)), disposition(signal.getsignal(signal.SIGTERM))]})
+atexit.register(lambda: note({"after the session": disposition(signal.getsignal(signal.SIGINT))}))
+
+
+def test_probe():
+    try:
+        signal.raise_signal(signal.SIGINT)
+        raised = None
+    except KeyboardInterrupt:
+        raised = "KeyboardInterrupt"
+    child = subprocess.run([sys.executable, "-c", "import signal; print(signal.getsignal(signal.SIGINT) is signal.default_int_handler, "
+                            "signal.getsignal(signal.SIGTERM) == signal.SIG_IGN)"], capture_output=True, text=True).stdout
+    note({"case": [disposition(signal.getsignal(signal.SIGINT)), disposition(signal.getsignal(signal.SIGTERM))], "raised": raised,
+          "child": child})
+'''
+    assert _probed(tmp_path, cases, _host(), interrupts_ignored=True) == (0, [
+        {"collected": ["SIG_IGN", "SIG_IGN"]},
+        {"case": ["default_int_handler", "SIG_IGN"], "raised": "KeyboardInterrupt", "child": "True True\n"},
+        {"after the session": "SIG_IGN"}])
+
+
+def test_a_case_that_ignores_sigint_itself_does_not_carry_it_into_the_next_case(tmp_path):
+    """前一条用例自己把 SIGINT 设成忽略：它发出的 SIGINT 被忽略；后一条用例开始时 SIGINT 又是解释器的缺省处置。"""
+    cases = _DISPOSITION + '''def test_a_ignores_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.raise_signal(signal.SIGINT)
+    note({"a": disposition(signal.getsignal(signal.SIGINT))})
+
+
+def test_b():
+    note({"b": disposition(signal.getsignal(signal.SIGINT))})
+'''
+    assert _probed(tmp_path, cases, _host()) == (0, [{"a": "SIG_IGN"}, {"b": "default_int_handler"}])
+
+
+# ── 宿主为 worker、标准库与解释器设的环境变量 ─────────────────────────────────
+
+# 宿主为 Nova Act worker 设的各项（模块导入时读的几项另由下面的用例核）
+_HOST_WORKER_SETTINGS = {
+    "RUN_ID": "host-run", "SCOPE_ID": "host-scope", "EVENTS_FD": "9", "EVENTS_DDB_TABLE": "host-events", "JOB_S3_URI": "s3://host/job",
+    "ARTIFACT_S3_BUCKET": "host-artifacts", "ARTIFACT_S3_PREFIX": "host/", "NOVA_LOGS_DIR": "/host/logs", "GHERKAI_NO_ARTIFACTS": "1",
+    "GHERKAI_PARENT_PID": "1", "GHERKAI_SESSION_WARMUP_URL": "https://host.invalid/warmup", "GHERKAI_EXTRA_HTTP_HEADERS": "{}",
+    "NOVA_MODEL_ID": "host-model", "NOVA_GRACE_MARGIN_S": "11", "NOVA_SESSION_STOP_BUDGET_S": "3"}
+
+
+def test_the_worker_settings_of_the_host_are_gone_when_a_case_starts(tmp_path):
+    """宿主设了 Nova Act worker 读的事件通道、产物落点、运行标识、所属进程、预热与模型一类的变量：用例开始时它们都不在。"""
+    cases = f'''def test_probe():
+    note({{k: os.environ.get(k) for k in {sorted(_HOST_WORKER_SETTINGS)!r}}})
+'''
+    assert _probed(tmp_path, cases, _host(**_HOST_WORKER_SETTINGS)) == (0, [{
+        "ARTIFACT_S3_BUCKET": None, "ARTIFACT_S3_PREFIX": None, "EVENTS_DDB_TABLE": None, "EVENTS_FD": None,
+        "GHERKAI_EXTRA_HTTP_HEADERS": None, "GHERKAI_NO_ARTIFACTS": None, "GHERKAI_PARENT_PID": None, "GHERKAI_SESSION_WARMUP_URL": None, "JOB_S3_URI": None,
+        "NOVA_GRACE_MARGIN_S": None, "NOVA_LOGS_DIR": None, "NOVA_MODEL_ID": None, "NOVA_SESSION_STOP_BUDGET_S": None, "RUN_ID": None,
+        "SCOPE_ID": None}])
+
+
+def test_the_output_settings_the_standard_library_reads_are_gone_when_a_case_starts(tmp_path):
+    """宿主设了解释器输出的颜色（PYTHON_COLORS=1）与 asyncio 的调试（PYTHONASYNCIODEBUG=1）：用例开始时两项都不在，标准错误不是终端时
+    解释器不上色，新建的事件循环不在调试模式。"""
+    cases = '''def test_probe():
+    import _colorize, asyncio
+    loop = asyncio.new_event_loop()
+    note({"PYTHON_COLORS": os.environ.get("PYTHON_COLORS"), "PYTHONASYNCIODEBUG": os.environ.get("PYTHONASYNCIODEBUG"),
+          "colorized": _colorize.can_colorize(), "loop debug": loop.get_debug()})
+    loop.close()
+'''
+    assert _probed(tmp_path, cases, _host(PYTHON_COLORS="1", PYTHONASYNCIODEBUG="1")) == (0, [
+        {"PYTHON_COLORS": None, "PYTHONASYNCIODEBUG": None, "colorized": False, "loop debug": False}])
+
+
+# 宿主为解释器设的、只在启动时读的各项（`INTERPRETER_SETTINGS` 的每一项各给一个改变子进程输出的值）
+_HOST_INTERPRETER_SETTINGS = {
+    "PYTHONWARNINGS": "default", "PYTHONDEVMODE": "1", "PYTHONWARNDEFAULTENCODING": "1", "PYTHONIOENCODING": "utf-8:backslashreplace", "PYTHONUTF8": "0",
+    "PYTHONCOERCECLOCALE": "warn", "PYTHONUNBUFFERED": "1", "PYTHONVERBOSE": "1", "PYTHONPROFILEIMPORTTIME": "1",
+    "PYTHONMALLOCSTATS": "1", "PYTHONOPTIMIZE": "1", "PYTHONNODEBUGRANGES": "1", "PYTHONINTMAXSTRDIGITS": "640"}
+
+
+def test_the_interpreter_settings_of_the_host_reach_no_child_but_stay_in_the_test_process(tmp_path):
+    """宿主为解释器设了警告、开发模式、编码、缓冲、导入记录、内存统计、优化、回溯的位置与整数位数上限：用例开始时这些变量都不在，用例
+    起的、继承它的环境的 Python 子进程按缺省设置执行（标准输出是 UTF-8、写不出的字符即报错、没有警告选项、不在开发模式、不去掉 assert、
+    整数位数上限是缺省的 4300、标准错误为空）；测试进程自己启动时已按它们生效的开发模式、警告选项与优化级别不变，这是测试环境保证不了的那一部分。"""
+    cases = f'''def test_probe():
+    import subprocess, sys
+    child = subprocess.run([sys.executable, "-c", "import sys; print(sys.stdout.encoding, sys.stdout.errors, sys.warnoptions, "
+                            "sys.flags.dev_mode, sys.flags.optimize, sys.get_int_max_str_digits())"], capture_output=True)
+    note({{"env": {{k: os.environ.get(k) for k in {sorted(_HOST_INTERPRETER_SETTINGS)!r}}},
+          "child": [child.returncode, child.stdout.decode("utf-8"), child.stderr.decode("utf-8")],
+          "this process": [sys.flags.dev_mode, sys.warnoptions, sys.flags.optimize]}})
+'''
+    assert _probed(tmp_path, cases, _host(**_HOST_INTERPRETER_SETTINGS)) == (0, [{
+        "env": {"PYTHONCOERCECLOCALE": None, "PYTHONDEVMODE": None, "PYTHONINTMAXSTRDIGITS": None, "PYTHONIOENCODING": None,
+                "PYTHONMALLOCSTATS": None, "PYTHONNODEBUGRANGES": None, "PYTHONOPTIMIZE": None, "PYTHONPROFILEIMPORTTIME": None,
+                "PYTHONUNBUFFERED": None, "PYTHONUTF8": None, "PYTHONVERBOSE": None, "PYTHONWARNDEFAULTENCODING": None,
+                "PYTHONWARNINGS": None},
+        "child": [0, "utf-8 strict [] False 0 4300\n", ""], "this process": [True, ["default"], 1]}])
+
+
+def test_the_settings_that_locate_code_stay_and_reach_the_children(tmp_path):
+    """宿主设了定位代码与字节码缓存的几项（PYTHONPATH 前面多一个放着标记模块的目录，PYTHONSAFEPATH、PYTHONNOUSERSITE、PYTHONUSERBASE、
+    PYTHONPYCACHEPREFIX、PYTHONDONTWRITEBYTECODE）：它们不在去掉的清单里，用例开始时原样都在；继承用例环境的 Python 子进程导入得到那个
+    标记模块，并按这几项执行。"""
+    marked = tmp_path / "marked"
+    marked.mkdir()
+    (marked / "rg_marker.py").write_text("WHERE = 'marked'\n", encoding="utf-8")
+    inherited = os.environ.get("PYTHONPATH")
+    path = os.pathsep.join([str(marked), *([inherited] if inherited else [])])
+    userbase, pycache = str(tmp_path / "userbase"), str(tmp_path / "pycache")
+    locating = {"PYTHONPATH": path, "PYTHONSAFEPATH": "1", "PYTHONNOUSERSITE": "1", "PYTHONUSERBASE": userbase,
+                "PYTHONPYCACHEPREFIX": pycache, "PYTHONDONTWRITEBYTECODE": "1"}
+    cases = f'''def test_probe():
+    import subprocess, sys
+    child = subprocess.run([sys.executable, "-c", "import site, sys, rg_marker; print(rg_marker.WHERE, sys.flags.safe_path, "
+                            "sys.flags.no_user_site, sys.dont_write_bytecode, sys.pycache_prefix, site.getuserbase())"],
+                           capture_output=True, text=True)
+    note({{"env": {{k: os.environ.get(k) for k in {sorted(locating)!r}}}, "child": [child.returncode, child.stdout, child.stderr]}})
+'''
+    assert _probed(tmp_path, cases, _host(**locating)) == (0, [{
+        "env": {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1", "PYTHONPATH": path, "PYTHONPYCACHEPREFIX": pycache,
+                "PYTHONSAFEPATH": "1", "PYTHONUSERBASE": userbase},
+        "child": [0, f"marked True 1 True {pycache} {userbase}\n", ""]}])
+
+
+# ── Nova Act worker 在导入时读的常量与它的停止状态 ────────────────────────────
+
+def test_the_worker_constants_read_at_import_are_the_defaults_whatever_the_host_sets(tmp_path):
+    """宿主设了 worker 在模块导入时读的 region、单个 act 的上限、模型、grace 余量与会话 Stop 的预算：engines/novaact 的测试目录下收集到
+    的模块常量都是不设这些变量时的缺省值（没有 region、120 秒、锁定的模型、30 秒、8 秒）；导入之后宿主的设置复原，带 integration 标记、
+    不替换 AWS 设置的用例看到的仍是宿主的 region（worker 的模型设置照样在每条用例开始之前去掉）。"""
+    host = _host(AWS_REGION="eu-west-2", NOVA_ACT_TIMEOUT_S="7", NOVA_MODEL_ID="host-model", NOVA_GRACE_MARGIN_S="11",
+                 NOVA_SESSION_STOP_BUDGET_S="3")
+    cases = '''from gherkai_worker_novaact import run_scope as rs
+from gherkai_worker_novaact.lib import constants as C
+
+
+def test_a_constants():
+    note({"REGION": rs.REGION, "ACT_TIMEOUT_S": rs.ACT_TIMEOUT_S, "MODEL_ID": C.MODEL_ID, "NOVA_GRACE_MARGIN_S": C.NOVA_GRACE_MARGIN_S,
+          "SESSION_STOP_BUDGET_S": C.SESSION_STOP_BUDGET_S})
+
+
+@pytest.mark.integration
+def test_b_marked_integration():
+    note({"AWS_REGION": os.environ.get("AWS_REGION"), "NOVA_MODEL_ID": os.environ.get("NOVA_MODEL_ID")})
+'''
+    assert _probed(tmp_path, cases, host, conftests="engines/novaact/tests") == (0, [
+        {"REGION": None, "ACT_TIMEOUT_S": 120, "MODEL_ID": "nova-act-v1.0", "NOVA_GRACE_MARGIN_S": 30, "SESSION_STOP_BUDGET_S": 8.0},
+        {"AWS_REGION": "eu-west-2", "NOVA_MODEL_ID": None}])
+
+
+def test_a_stop_signal_and_an_uploader_from_one_case_are_not_carried_into_the_next(tmp_path):
+    """engines/novaact 的测试目录下，前一条用例经 worker 真实的信号处理函数收到 SIGTERM（停止标志置位、记下信号号），并建起了产物上传器：
+    后一条用例开始时停止标志没有置位、信号号与上传器都是空的。"""
+    cases = '''import signal
+
+from gherkai_worker_novaact import run_scope as rs
+
+
+def test_a_receives_a_stop_signal():
+    rs._on_signal(signal.SIGTERM, None)
+    rs._get_uploader()
+    note({"a": [rs._stop.is_set(), rs._stop_signum == signal.SIGTERM, rs._uploader_singleton is not None]})
+
+
+def test_b():
+    note({"b": [rs._stop.is_set(), rs._stop_signum, rs._uploader_singleton]})
+'''
+    assert _probed(tmp_path, cases, _host(), conftests="engines/novaact/tests") == (0, [{"a": [True, True, True]},
+                                                                                      {"b": [False, None, None]}])
+
+
+def test_module_caches_cleared_resets_the_worker_stop_state_and_the_default_boto3_session_on_entering_and_leaving():
+    """进入之前 Nova Act worker 经它真实的信号处理函数收到 SIGTERM、建起了产物上传器，boto3 建起了缺省会话：进入时停止标志复位，信号号、
+    上传器与缺省会话都是空的；块里再收到 SIGINT、再建起上传器与缺省会话，块结束时同样复位。"""
+    import signal
+
+    from gherkai_worker_novaact import run_scope as rs
+
+    def state() -> list:
+        return [rs._stop.is_set(), rs._stop_signum, rs._uploader_singleton is None, boto3.DEFAULT_SESSION is None]
+
+    def fill(signum) -> None:
+        rs._on_signal(signum, None)
+        rs._get_uploader()
+        boto3.setup_default_session()
+
+    fill(signal.SIGTERM)
+    seen = [state()]
+    with module_caches_cleared():
+        seen.append(state())
+        fill(signal.SIGINT)
+        seen.append(state())
+    seen.append(state())
+    assert typed(seen) == [[True, signal.SIGTERM, False, False], [False, None, True, True], [True, signal.SIGINT, False, False],
+                           [False, None, True, True]]
+
+
+# ── boto3 的缺省会话 ──────────────────────────────────────────────────────────
+
+def test_the_default_boto3_session_one_case_built_is_not_left_to_the_next(tmp_path):
+    """前一条用例在自己设的凭证下经 `boto3.client()` 建起缺省会话，会话取下了那份凭证：后一条用例开始时没有缺省会话，再经
+    `boto3.client()` 建起的缺省会话取不到凭证（测试环境里没有凭证），不是前一条用例的那一份。"""
+    cases = '''def test_a_builds_the_default_session(monkeypatch):
+    import boto3
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIAFROMCASEA")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "s")
+    boto3.client("sts", region_name="us-east-1")
+    note({"a": boto3.DEFAULT_SESSION.get_credentials().access_key})
+
+
+def test_b():
+    import boto3
+    started_without = boto3.DEFAULT_SESSION is None
+    boto3.client("sts", region_name="us-east-1")
+    note({"b": [started_without, boto3.DEFAULT_SESSION.get_credentials()]})
+'''
+    assert _probed(tmp_path, cases, _host()) == (0, [{"a": "AKIAFROMCASEA"}, {"b": [True, None]}])
+
+
+# ── 整份比对失败时的说明 ──────────────────────────────────────────────────────
+
+# 一条必然失败的比较 → 失败说明的整句（两边的简写；第一处不同的路径、哪里不同与两边在那里的值；两边的整份）
+_EXPLAINED = {
+    "typed-type-differs-deep-inside": (
+        'typed({"a": [1, 2]}) == {"a": [1, 2.0]}',
+        "assert {'a': [1, 2]} == {'a': [1, 2.0]}\n"
+        "  typed 包着的值与期望不相等，第一处不同在 ['a'][1]：类型不同：取回的是 int，期望是 float\n"
+        "    取回的：2\n"
+        "    期望的：2.0\n"
+        "  取回的整份：\n"
+        "    {'a': [1, 2]}\n"
+        "  期望的整份：\n"
+        "    {'a': [1, 2.0]}"),
+    "json-doc-matching-object-does-not-hold": (
+        'json_doc(\'{"id": "x-1", "n": 2}\\n\') == {"id": matching_text("y-[0-9]"), "n": 2}',
+        "assert {'id': 'x-1', 'n': 2} == {'id': <整串匹配 'y-[0-9]' 的字符串>, 'n': 2}\n"
+        "  json_doc 读出的值与期望不相等，第一处不同在 ['id']：按要素比的期望判定为不合\n"
+        "    取回的：'x-1'\n"
+        "    期望的：<整串匹配 'y-[0-9]' 的字符串>\n"
+        "  取回的整份：\n"
+        "    {'id': 'x-1', 'n': 2}\n"
+        "  期望的整份：\n"
+        "    {'id': <整串匹配 'y-[0-9]' 的字符串>, 'n': 2}"),
+    "json-lines-a-line-missing": (
+        'json_lines(\'{"t": 1}\\n\') == [{"t": 1}, {"t": 2}]',
+        "assert [{'t': 1}] == [{'t': 1}, {'t': 2}]\n"
+        "  json_lines 读出的各行与期望不相等，第一处不同在 [1]：期望里有、取回的值里没有这一项（取回 1 项，期望 2 项）\n"
+        "    取回的：（没有）\n"
+        "    期望的：{'t': 2}\n"
+        "  取回的整份：\n"
+        "    [{'t': 1}]\n"
+        "  期望的整份：\n"
+        "    [{'t': 1}, {'t': 2}]"),
+    "typed-key-only-in-the-expectation-written-on-the-left": (
+        '{"a": 1, "b": 2} == typed({"a": 1})',
+        "assert {'a': 1, 'b': 2} == {'a': 1}\n"
+        "  typed 包着的值与期望不相等，第一处不同在 ['b']：期望里有这个键，取回的值里没有\n"
+        "    取回的：（没有）\n"
+        "    期望的：2\n"
+        "  取回的整份：\n"
+        "    {'a': 1}\n"
+        "  期望的整份：\n"
+        "    {'a': 1, 'b': 2}"),
+    "typed-named-tuple-field-text-differs-on-a-line": (
+        'typed(Exit(0, "one\\ntwo\\n", "")) == Exit(0, "one\\nthree\\n", "")',
+        "assert Exit(code=0, out='one\\ntwo\\n', err='') == Exit(code=0, out='one\\nthree\\n', err='')\n"
+        "  typed 包着的值与期望不相等，第一处不同在 .out：文字从第 2 行起不同\n"
+        "    取回的：'two\\n'\n"
+        "    期望的：'three\\n'\n"
+        "  取回的整份：\n"
+        "    Exit(code=0, out='one\\ntwo\\n', err='')\n"
+        "  期望的整份：\n"
+        "    Exit(code=0, out='one\\nthree\\n', err='')"),
+    "typed-folded-cell-folds-differently": (
+        'typed(parse_table(render_table(["引擎", "说明"], [["m", "未定位到 worker。装法：npm i -g x"]], wrap=[1], width=32), '
+        'folded=(1,), end="")) == Table(["引擎", "说明"], [["m", "未定位到 worker。装法：npm i -g y"]])',
+        "assert Table(header=['引擎', '说明'], rows=[['m'... == Table(header=['引擎', '说明'], rows=[['m'...\n"
+        "  typed 包着的值与期望不相等，第一处不同在 .rows[0][1]：折行的格放进宽 21 的列里折出的各行不同\n"
+        "    取回的：('未定位到', 'worker。装法：npm i', '-g x')\n"
+        "    期望的：('未定位到', 'worker。装法：npm i', '-g y')\n"
+        "  取回的整份：\n"
+        "    Table(header=['引擎', '说明'], rows=[['m', '未定位到 worker。装法：npm i -g x']])\n"
+        "  期望的整份：\n"
+        "    Table(header=['引擎', '说明'], rows=[['m', '未定位到 worker。装法：npm i -g y']])"),
+    "typed-dataclass-field-differs": (
+        "typed(Dir(493, 1)) == Dir(493, 2)",
+        "assert Dir(mode=493, mtime_ns=1) == Dir(mode=493, mtime_ns=2)\n"
+        "  typed 包着的值与期望不相等，第一处不同在 .mtime_ns：值不同\n"
+        "    取回的：1\n"
+        "    期望的：2\n"
+        "  取回的整份：\n"
+        "    Dir(mode=493, mtime_ns=1)\n"
+        "  期望的整份：\n"
+        "    Dir(mode=493, mtime_ns=2)"),
+    "typed-text-without-newlines-differs-from-a-character": (
+        'typed("abc") == "abd"',
+        "assert 'abc' == 'abd'\n"
+        "  typed 包着的值与期望不相等，第一处不同在最外一层：文字从第 3 个字符起不同\n"
+        "    取回的：'abc'\n"
+        "    期望的：'abd'\n"
+        "  取回的整份：\n"
+        "    'abc'\n"
+        "  期望的整份：\n"
+        "    'abd'"),
+    # 第 1 行里有 `str.splitlines` 也在那里断开的每一种别的行分隔符，第 2 行里有其中一种：行按 `\n` 数，给出的是第 2 行的整行
+    "typed-text-lines-are-counted-by-newlines-only": (
+        r'typed("a\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029\rb\nx\x1cy\n") == "a\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029\rb\nx\x1cz\n"',
+        r"assert 'a\x0b\x0c\x1c\x1d\x1e\x85\u2028\u202... == 'a\x0b\x0c\x1c\x1d\x1e\x85\u2028\u202..." "\n"
+        "  typed 包着的值与期望不相等，第一处不同在最外一层：文字从第 2 行起不同\n"
+        r"    取回的：'x\x1cy\n'" "\n"
+        r"    期望的：'x\x1cz\n'" "\n"
+        "  取回的整份：\n"
+        r"    'a\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029\rb\nx\x1cy\n'" "\n"
+        "  期望的整份：\n"
+        r"    'a\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029\rb\nx\x1cz\n'"),
+    "typed-set-members-unmatched-by-exact-type-on-both-sides": (
+        "typed({1, 2}) == {1, 2.0, 3}",
+        "assert {1, 2} == {1, 2.0, 3}\n"
+        "  typed 包着的值与期望不相等，第一处不同在最外一层：集合的成员不同：依次是取回的值多出的、期望里多出的\n"
+        "    取回的：[2]\n"
+        "    期望的：[2.0, 3]\n"
+        "  取回的整份：\n"
+        "    {1, 2}\n"
+        "  期望的整份：\n"
+        "    {1, 2.0, 3}"),
+    "typed-float-differs-by-repr": (
+        "typed(-0.0) == 0.0",
+        "assert -0.0 == 0.0\n"
+        "  typed 包着的值与期望不相等，第一处不同在最外一层：浮点数按 repr 比不同\n"
+        "    取回的：-0.0\n"
+        "    期望的：0.0\n"
+        "  取回的整份：\n"
+        "    -0.0\n"
+        "  期望的整份：\n"
+        "    0.0"),
+    "typed-key-differs-by-exact-type": (
+        'typed({1: "a"}) == {True: "a"}',
+        "assert {1: 'a'} == {True: 'a'}\n"
+        "  typed 包着的值与期望不相等，第一处不同在 [1] 的键：类型不同：取回的是 int，期望是 bool\n"
+        "    取回的：1\n"
+        "    期望的：True\n"
+        "  取回的整份：\n"
+        "    {1: 'a'}\n"
+        "  期望的整份：\n"
+        "    {True: 'a'}"),
+    # 键按取回的值里的先后走：先走到的是只在取回的值里的 'z'，不是两边值不同的 'a'
+    "typed-key-only-in-the-actual-value-reached-in-its-key-order": (
+        'typed({"z": 0, "a": 1}) == {"a": 2}',
+        "assert {'z': 0, 'a': 1} == {'a': 2}\n"
+        "  typed 包着的值与期望不相等，第一处不同在 ['z']：取回的值里有这个键，期望里没有\n"
+        "    取回的：0\n"
+        "    期望的：（没有）\n"
+        "  取回的整份：\n"
+        "    {'z': 0, 'a': 1}\n"
+        "  期望的整份：\n"
+        "    {'a': 2}"),
+    "typed-an-item-only-in-the-actual-value": (
+        "typed([1, 2, 3]) == [1, 2]",
+        "assert [1, 2, 3] == [1, 2]\n"
+        "  typed 包着的值与期望不相等，第一处不同在 [2]：取回的值多出这一项（取回 3 项，期望 2 项）\n"
+        "    取回的：3\n"
+        "    期望的：（没有）\n"
+        "  取回的整份：\n"
+        "    [1, 2, 3]\n"
+        "  期望的整份：\n"
+        "    [1, 2]"),
+    "no-comparison-object-keeps-the-explanation-of-pytest": (
+        '{"a": 1} == {"a": 2}',
+        "assert {'a': 1} == {'a': 2}\n"
+        "  \n"
+        "  Differing items:\n"
+        "  {'a': 1} != {'a': 2}\n"
+        "  Use -v to get more diff"),
+}
+
+
+@pytest.mark.parametrize("case", list(_EXPLAINED))
+def test_a_failed_whole_comparison_points_at_the_first_difference(tmp_path, case):
+    """一条必然失败的整份比较：`==` 的一边是 `typed`、`json_doc`、`json_lines` 给出的比较对象时，失败说明在两边的简写之后指出第一处
+    不同的路径（键、键本身、项、具名元组与数据类的字段）、哪里不同（类型、值、浮点数的 repr、按要素比的判定、多出与缺的项和键、集合
+    两边各自配不上的成员、文字从第几行或第几个字符起、折行的格折出的各行）与两边在那里的值，其后是两边的整份；期望写在左边同样认得。
+    两边都不是比较对象时是 pytest 自己的说明。"""
+    comparison, explained = _EXPLAINED[case]
+    cases = f'''from _exits import Dir, Exit, Table, json_doc, json_lines, matching_text, parse_table, typed
+from gherkai_runtime.textui import render_table
+
+
+def test_probe():
+    assert {comparison}
+'''
+    assert _probed(tmp_path, cases, _host()) == (1, [{"when": "call", "raised": ["AssertionError", explained]}])
+
+
+def _compared_pairs() -> dict:
+    """名字 → (取回的值, 期望, 两边按 `typed` 那一层是否相等)：`_exits._same` 的每一种走法各有相等与不相等的值对。"""
+    cell = parse_table(render_table(["引擎", "说明"], [["m", "未定位到 worker。装法：npm i -g x"]], wrap=[1], width=32),
+                       folded=(1,), end="").rows[0][1]
+    nan = float("nan")
+    return {
+        # 按要素比的期望；折行的格交给它的是格里的文字（确切类型是 str）
+        "matching-holds": ("x-1", matching_text("x-[0-9]"), True),
+        "matching-does-not-hold": ("x-1", matching_text("y-[0-9]"), False),
+        "matching-on-a-folded-cell-holds-for-its-text": (cell, matching_text("(?s)未定位到.*-g x"), True),
+        "matching-on-a-folded-cell-does-not-hold": (cell, matching_text("未定位到"), False),
+        # 嵌在取回的值里与写成期望的比较对象
+        "comparison-object-inside-the-actual-value": ((json_doc('{"a": 1}\n'), json_lines('{"t": 1}\n')), ({"a": 1}, [{"t": 1}]), True),
+        "comparison-object-inside-the-actual-value-differs": ((json_doc('{"a": 1}\n'), 1), ({"a": 1.0}, 1), False),
+        "comparison-object-as-the-expectation": (1, typed(1), True),
+        "comparison-object-as-the-expectation-differs": (1, typed(True), False),
+        # 折行的格
+        "folded-cell-and-the-text-that-folds-the-same": (cell, "未定位到 worker。装法：npm i -g x", True),
+        "folded-cell-and-another-text": (cell, "未定位到 worker。装法：npm i -g y", False),
+        "folded-cell-and-itself": (cell, cell, True),
+        "folded-cell-and-a-number": (cell, 5, False),
+        # 确切类型
+        "bool-and-int": (True, 1, False),
+        "int-and-float": (1, 1.0, False),
+        "none-and-false": (None, False, False),
+        "named-tuple-and-tuple": (Exit(0, "a", ""), (0, "a", ""), False),
+        "dict-subclass-and-dict": (collections.OrderedDict(a=1), {"a": 1}, False),
+        # 数据类
+        "dataclass-same-fields": (Dir(493, 1), Dir(493, 1), True),
+        "dataclass-field-differs": (Dir(493, 1), Dir(493, 2), False),
+        "dataclass-field-differs-by-type": (File(b"x", True), File(b"x", 1), False),
+        # 字典
+        "dict-keys-in-another-order": ({"a": 1, "b": 2}, {"b": 2, "a": 1}, True),
+        "dict-key-only-in-the-actual-value": ({"a": 1, "b": 2}, {"a": 1}, False),
+        "dict-key-only-in-the-expectation": ({"a": 1}, {"a": 1, "b": 2}, False),
+        "dict-key-int-and-float": ({1: "a"}, {1.0: "a"}, False),
+        "dict-key-int-and-bool": ({1: "a"}, {True: "a"}, False),
+        "dict-value-deep-inside-differs-by-type": ({"a": [1]}, {"a": [1.0]}, False),
+        # 列表、元组与具名元组
+        "list-same-items": ([1, [2]], [1, [2]], True),
+        "list-item-only-in-the-actual-value": ([1, 2, 3], [1, 2], False),
+        "list-item-only-in-the-expectation": ([1], [1, 2], False),
+        "tuple-same-items": ((1, "a"), (1, "a"), True),
+        "named-tuple-same-fields": (Exit(0, "a\n", ""), Exit(0, "a\n", ""), True),
+        "named-tuple-field-differs": (Exit(0, "a\n", ""), Exit(0, "b\n", ""), False),
+        # 集合
+        "set-same-members": ({1, 2}, {2, 1}, True),
+        "set-member-int-and-float": ({1, 2}, {1, 2.0}, False),
+        "set-member-tuple-differs-by-type-inside": ({(1, 2)}, {(1, 2.0)}, False),
+        "set-member-only-in-the-expectation": ({1, 2}, {1, 2, 3}, False),
+        "set-member-only-in-the-actual-value": ({1, 2, 3}, {1, 2}, False),
+        "frozenset-and-set": (frozenset({1}), {1}, False),
+        "set-with-the-same-nan": ({nan}, {nan}, True),
+        "set-with-another-nan": ({nan}, {float("nan")}, False),
+        # 浮点数
+        "nan-and-another-nan": (nan, float("nan"), True),
+        "minus-zero-and-zero": (-0.0, 0.0, False),
+        "float-sum-and-the-nearest-literal": (0.1 + 0.2, 0.3, False),
+        "float-same": (1.5, 1.5, True),
+        # 文字
+        "text-same-lines": ("a\nb\n", "a\nb\n", True),
+        "text-a-line-differs": ("a\nb\n", "a\nc\n", False),
+        "text-carriage-return-before-the-newline": ("a\r\nb", "a\nb", False),
+        "text-a-character-differs": ("abc", "abd", False),
+        "text-one-is-a-prefix-of-the-other": ("ab", "abc", False),
+        # 别的值：类型相同之后按 `==`
+        "decimals-equal-by-value": (Decimal("1.0"), Decimal("1.00"), True),
+        "decimals-differ": (Decimal("1"), Decimal("2"), False),
+        "none-and-none": (None, None, True),
+    }
+
+
+def test_the_first_difference_is_given_exactly_when_the_whole_comparison_fails():
+    """`_exits._same` 的每一种走法各有相等与不相等的值对：`typed(取回的值) == 期望` 的判定是写出的那一个，第一处不同的说明恰在不相等时
+    给出、相等时为 None，钩子与比较按同一套规则判定。"""
+    pairs = _compared_pairs()
+    got = {name: (typed(actual) == expected, first_difference_explained(typed(actual), expected) is None)
+           for name, (actual, expected, _) in pairs.items()}
+    assert typed(got) == {name: (equal, equal) for name, (_, _, equal) in pairs.items()}
+
+
+@pytest.mark.parametrize("package_tests", ["cli/tests", "core/tests", "runtime/tests", "deploy_aws/tests", "engines/novaact/tests"])
+def test_every_package_runs_its_cases_with_the_interpreter_default_sigint_and_explains_a_whole_comparison(tmp_path, package_tests):
+    """各包的测试目录下，会话以忽略 SIGINT 与 SIGTERM 的处置启动：用例开始时 SIGINT 是解释器的缺省处置；用例里一条按确切类型比的比较
+    不相等，失败说明指出第一处不同。"""
+    cases = _DISPOSITION + '''from _exits import typed
+
+
+def test_probe():
+    note({"sigint": disposition(signal.getsignal(signal.SIGINT))})
+    assert typed([1, True]) == [1, 1]
+'''
+    assert _probed(tmp_path, cases, _host(), conftests=package_tests, interrupts_ignored=True) == (1, [
+        {"sigint": "default_int_handler"},
+        {"when": "call", "raised": ["AssertionError", (
+            "assert [1, True] == [1, 1]\n"
+            "  typed 包着的值与期望不相等，第一处不同在 [1]：类型不同：取回的是 bool，期望是 int\n"
+            "    取回的：True\n"
+            "    期望的：1\n"
+            "  取回的整份：\n"
+            "    [1, True]\n"
+            "  期望的整份：\n"
+            "    [1, 1]")]}])
