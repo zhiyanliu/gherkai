@@ -2982,9 +2982,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0018-run-ownership-adr-writeback-plan.md": {
-    "mtime": 1796634095.1999419,
-    "seen": 1796634186.2148428,
-    "ast_hash": "bd850d3e6df942b1f74ddbf27f1d090c",
+    "mtime": 1796637795.8895233,
+    "seen": 1796637802.018189,
+    "ast_hash": "04e4e2c3dbcb5fa957114f25df7a16ae",
     "semantic_hash": ""
   },
   "docs/adr/0054-run-deadline-lifetime-lock-and-settling.md": {
@@ -3594,9 +3594,9 @@
     "semantic_hash": ""
   },
   "docs/journey/0022-test-cleanup-findings.md": {
-    "mtime": 1796634095.200349,
-    "seen": 1796634186.214845,
-    "ast_hash": "6566dc1dc5d3c6f201cbfbf291eb4b9c",
+    "mtime": 1796637795.8884373,
+    "seen": 1796637802.018191,
+    "ast_hash": "3d61d4ad26d592c887554a76dbdcbec9",
     "semantic_hash": ""
   },
   "engines/midscene/package-lock.json": {
