@@ -53,7 +53,6 @@ cli/tests/test_engines_matrix.py	entry-subprocess	1
 cli/tests/test_engines_matrix.py	expected-constant	1
 cli/tests/test_event_field_mutations.py	expected-constant	1
 cli/tests/test_exits.py	entry-subprocess	1
-cli/tests/test_exits.py	raises	3
 cli/tests/test_image_labels.py	entry-subprocess	7
 cli/tests/test_image_labels.py	expected-constant	3
 cli/tests/test_image_labels.py	read-text	2

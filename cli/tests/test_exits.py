@@ -1,6 +1,6 @@
 """`_exits.py` 里各个辅助自身的用例，与各包共用的测试环境（`_test_environment.py`）的用例：每个辅助取回的是整份出口，少取一个输出流、
 丢掉或筛掉一行、合并两格、弄错层级，这里的用例都会失败。表格与树用 `textui` 实际渲染出的文字来解析（各种宽度、折行列、全角字符、空表、
-多行标签）。
+多行标签，写得出与写不出圆角框线的两种输出流）。
 
 `cli_exit`、`lambda_exit` 与 `call_exit` 的用例让一段受控的代码在入口里执行（命令行一侧经 `_command` 换掉一条子命令的处理函数，Lambda
 与函数一侧就是给出的 handler 与函数），一种输出途径一条用例；对照用例挑不需要替身的命令，同一个输入分别起真实的命令行子进程与经
@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import ast
+import collections.abc
 import contextlib
 import dataclasses
 import enum
@@ -209,9 +210,41 @@ def test_cli_exit_takes_what_a_child_process_writes_to_the_inherited_descriptors
     assert cli_exit(_ENTRY) == Exit(0, "子进程的输出\n命令的输出\n", "命令的说明\n子进程的说明\n")
 
 
-# 子进程往标准输出或标准错误写不是 UTF-8 的字节
-_NOT_UTF_8 = {stream: f"import sys; sys.{stream}.buffer.write(b'\\xff\\xfe bad\\n')" for stream in ("stdout", "stderr")}
-_UNDECODABLE = Raised(UnicodeDecodeError, "'utf-8' codec can't decode byte 0xff in position 0: invalid start byte")
+def test_cli_exit_takes_what_a_thread_writes_while_the_command_runs(monkeypatch):
+    """命令起的线程在入口返回之前经两条流写出的，都计入这一次的出口。"""
+    def writes():
+        print("线程写的")
+        sys.stderr.write("线程的说明\n")
+
+    _command(monkeypatch, lambda: _thread(writes, "写字的线程"))
+    assert cli_exit(_ENTRY) == Exit(0, "线程写的\n", "线程的说明\n")
+
+
+def test_cli_exit_leaves_out_what_a_thread_writes_after_the_entry_returns(monkeypatch, capsys):
+    """命令起的线程等入口返回之后才写：那一行不计入出口，落在测试进程的标准输出上。"""
+    go, started = threading.Event(), []
+
+    def later():
+        assert go.wait(10)
+        print("入口返回之后")
+
+    def body():
+        started.append(threading.Thread(target=later, name="入口返回之后才写的线程"))
+        started[-1].start()
+        print("返回之前")
+        return 0
+
+    _command(monkeypatch, body)
+    got = cli_exit(_ENTRY)
+    go.set()
+    started[0].join(10)
+    assert (got, capsys.readouterr()) == (Exit(0, "返回之前\n", ""), ("入口返回之后\n", ""))
+
+
+# 子进程往标准输出或标准错误写一段不是 UTF-8 的字节：「中」的三个字节、一个 0xff 与「 bad」和换行，共 9 个字节（解码时把读不成的字节
+# 替换掉，得到的是 7 个字符：说明里的字节数与字符数分得开）
+_NOT_UTF_8 = {stream: f"import sys; sys.{stream}.buffer.write(b'\\xe4\\xb8\\xad\\xff bad\\n')" for stream in ("stdout", "stderr")}
+_UNDECODABLE = Raised(UnicodeDecodeError, "'utf-8' codec can't decode byte 0xff in position 3: invalid start byte")
 
 
 @pytest.mark.parametrize("stream", list(_NOT_UTF_8))
@@ -219,6 +252,143 @@ def test_cli_exit_raises_when_a_stream_is_not_utf_8(monkeypatch, stream):
     """两条流都按 UTF-8 严格解码：子进程写出的不是 UTF-8 的字节使辅助抛出解码错误，不替换成别的字符。"""
     _command(monkeypatch, lambda: subprocess.run([sys.executable, "-c", _NOT_UTF_8[stream]], check=True).returncode)
     assert outcome(cli_exit, _ENTRY) == _UNDECODABLE
+
+
+def _main_of(body):
+    """布置输入：`main(argv)` 形态的入口，执行 body（无参数）并返回它的返回值。"""
+    def main(argv: list[str]) -> object:
+        return body()
+    return main
+
+
+def _entered(helper: str, monkeypatch, body):
+    """布置输入：在 helper 这个执行入口里执行 body（无参数）一次，返回入口的出口：cli_exit 经换掉的子命令，main_exit 经 `_main_of`，
+    call_exit 与 lambda_exit 直接调用它。"""
+    if helper == "cli_exit":
+        _command(monkeypatch, body)
+        return cli_exit(_ENTRY)
+    if helper == "main_exit":
+        return main_exit(_main_of(body), [])
+    return call_exit(body) if helper == "call_exit" else lambda_exit(body)
+
+
+_ENTRIES = ("cli_exit", "main_exit", "call_exit", "lambda_exit")
+# 另一条流上命令写的一行：解不了码的那一条之外，另一条流照常写回
+_OTHER_STREAM = {"stdout": ("stderr", "另一条流上的说明\n"), "stderr": ("stdout", "另一条流上的输出\n")}
+
+
+def _not_utf_8_then(stream: str, fn):
+    """布置输入：命令先往另一条流写一行（`_OTHER_STREAM`），再起子进程往 stream 写 9 个字节、不是 UTF-8 的文字（`_NOT_UTF_8`），最后调用
+    fn()、返回它的返回值。"""
+    def body():
+        other, line = _OTHER_STREAM[stream]
+        getattr(sys, other).write(line)
+        subprocess.run([sys.executable, "-c", _NOT_UTF_8[stream]], check=True)
+        return fn()
+    return body
+
+
+def _written_back_not_utf_8(helper: str, stream: str) -> tuple[str, str]:
+    """`_not_utf_8_then` 的一次执行不返回出口时写回测试进程的两条流：解不了码的那一条是一行说明，另一条是命令写的那一行。"""
+    if stream == "stdout":
+        return f"（{helper} 取到的标准输出不是 UTF-8 的文字，共 9 个字节）\n", "另一条流上的说明\n"
+    return "另一条流上的输出\n", f"（{helper} 取到的标准错误不是 UTF-8 的文字，共 9 个字节）\n"
+
+
+@pytest.mark.parametrize("stream", list(_NOT_UTF_8))
+@pytest.mark.parametrize("helper", _ENTRIES)
+def test_an_entry_raises_that_a_stream_is_not_utf_8_after_writing_the_streams_back(monkeypatch, capsys, helper, stream):
+    """入口照常结束、取回的一条流解不了码：四个执行入口都抛出解码错误，不返回出口，解码错误不带起因；至此取到的两条流写回测试进程，
+    解不了码的那一条写回的是一行说明，写明它不是 UTF-8、有多少字节。"""
+    got = outcome(_entered, helper, monkeypatch, _not_utf_8_then(stream, lambda: 0))
+    assert (got, got.error.__cause__, capsys.readouterr()) == (_UNDECODABLE, None, _written_back_not_utf_8(helper, stream))
+
+
+@pytest.mark.parametrize("stream", list(_NOT_UTF_8))
+@pytest.mark.parametrize("helper", _ENTRIES)
+def test_an_entry_fails_the_case_on_the_three_routes_before_a_stream_that_is_not_utf_8(monkeypatch, capsys, helper, stream):
+    """执行期间有一条警告、取回的一条流又解不了码：先按三条途径让用例失败（说明与流都能解码时相同），不以解码错误盖住它。"""
+    message = _failure(_entered, helper, monkeypatch, _not_utf_8_then(stream, _warn_runtime))
+    assert (message, capsys.readouterr()) == (
+        _routes_failure(helper, f"警告 RuntimeWarning: 相反的提示（出处 {__file__}:{_line_of(_warn_runtime)}）"),
+        _written_back_not_utf_8(helper, stream))
+
+
+@pytest.mark.parametrize("stream, shown", [
+    ("stdout", "至此的标准输出不是 UTF-8 的文字（共 9 个字节），标准错误是 '另一条流上的说明\\n'"),
+    ("stderr", "至此的标准输出是 '另一条流上的输出\\n'，标准错误不是 UTF-8 的文字（共 9 个字节）"),
+])
+@pytest.mark.parametrize("helper", _ENTRIES)
+def test_an_entry_fails_the_case_on_ctrl_c_before_a_stream_that_is_not_utf_8(monkeypatch, capsys, helper, stream, shown):
+    """Ctrl-C 从入口抛出、取回的一条流又解不了码：先按 Ctrl-C 让用例失败，说明里解不了码的那一条写明它不是 UTF-8、有多少字节。"""
+    message = _failure(_entered, helper, monkeypatch, _not_utf_8_then(stream, _end_with_interrupt))
+    assert (message, capsys.readouterr()) == (
+        f"{helper} 执行的入口没有在自己之内处理 Ctrl-C：KeyboardInterrupt 从入口抛出（真实进程这时打出回溯、以 SIGINT 结束）。{shown}",
+        _written_back_not_utf_8(helper, stream))
+
+
+@pytest.mark.parametrize("stream", list(_NOT_UTF_8))
+@pytest.mark.parametrize("helper", ["cli_exit", "main_exit"])
+def test_a_command_entry_lets_its_own_exception_through_before_a_stream_that_is_not_utf_8(monkeypatch, capsys, helper, stream):
+    """命令行一类入口抛出别的异常、取回的一条流又解不了码：照常抛出入口的那个异常，不以解码错误盖住它。"""
+    got = outcome(_entered, helper, monkeypatch, _not_utf_8_then(stream, _end_with_key_error))
+    assert (got, capsys.readouterr()) == (Raised(KeyError, "'x'"), _written_back_not_utf_8(helper, stream))
+
+
+@pytest.mark.parametrize("stream", list(_NOT_UTF_8))
+@pytest.mark.parametrize("helper", ["call_exit", "lambda_exit"])
+def test_a_function_entry_raises_that_a_stream_is_not_utf_8_with_the_recorded_exception_as_its_cause(monkeypatch, capsys, helper,
+                                                                                                     stream):
+    """函数与 Lambda 的入口把被测函数抛出的 Exception 记进出口、取回的一条流又解不了码：出口交不出来，抛出解码错误，它的起因是被测函数
+    抛出的那个异常；至此取到的两条流照样写回测试进程。"""
+    got = outcome(_entered, helper, monkeypatch, _not_utf_8_then(stream, _end_with_key_error))
+    assert (got, Raised.of(got.error.__cause__), capsys.readouterr()) == (
+        _UNDECODABLE, Raised(KeyError, "'x'"), _written_back_not_utf_8(helper, stream))
+
+
+def _warn_then_raise():
+    _warn_runtime()
+    raise KeyError("x")
+
+
+@pytest.mark.parametrize("helper", ["call_exit", "lambda_exit"])
+def test_a_function_entry_names_the_recorded_exception_when_the_three_routes_fail_the_case(monkeypatch, capsys, helper):
+    """函数与 Lambda 的入口把被测函数抛出的 Exception 记进出口、执行期间又有一条警告：按三条途径让用例失败，说明的末尾写出被测函数随后
+    抛出的那个异常，与命令行一类入口照常抛出的异常同一句式；至此取到的两条流写回测试进程。"""
+    message = _failure(_entered, helper, monkeypatch, _writes_then(_warn_then_raise))
+    assert (message, capsys.readouterr()) == (
+        f"{helper} 执行期间，入口经警告、线程里没有处理的异常或无处可抛的异常写出了 1 条输出；真实进程把它们写到标准错误上，这里不计入"
+        f"标准错误，用例因此失败：\n- 警告 RuntimeWarning: 相反的提示（出处 {__file__}:{_line_of(_warn_runtime)}）\n"
+        "入口随后抛出 KeyError: 'x'。", _BEFORE)
+
+
+def _warn_then_interrupt():
+    _warn_runtime()
+    raise KeyboardInterrupt
+
+
+def test_an_entry_names_a_later_ctrl_c_by_its_type_alone_when_the_three_routes_fail_the_case(monkeypatch, capsys):
+    """执行期间有一条警告、入口随后以 Ctrl-C 结束：先按三条途径让用例失败，说明末尾写出随后抛出的 KeyboardInterrupt；它的整句为空，只写
+    类型名，不带冒号。"""
+    _command(monkeypatch, _writes_then(_warn_then_interrupt))
+    assert (_failure(cli_exit, _ENTRY), capsys.readouterr()) == (
+        "cli_exit 执行期间，入口经警告、线程里没有处理的异常或无处可抛的异常写出了 1 条输出；真实进程把它们写到标准错误上，这里不计入标准"
+        f"错误，用例因此失败：\n- 警告 RuntimeWarning: 相反的提示（出处 {__file__}:{_line_of(_warn_runtime)}）\n"
+        "入口随后抛出 KeyboardInterrupt。", _BEFORE)
+
+
+@pytest.mark.parametrize("stream", list(_NOT_UTF_8))
+@pytest.mark.parametrize("helper", ["call_exit", "lambda_exit"])
+def test_a_function_entry_lets_a_base_exception_through_before_a_stream_that_is_not_utf_8(monkeypatch, capsys, helper, stream):
+    """函数与 Lambda 的入口照常抛出的 BaseException（这里是 SystemExit）、取回的一条流又解不了码：照常抛出那个异常。"""
+    def run():
+        try:
+            _entered(helper, monkeypatch, _not_utf_8_then(stream, lambda: sys.exit(3)))
+        except SystemExit as exc:
+            return exc.code
+        return None
+
+    assert (run(), capsys.readouterr()) == (3, _written_back_not_utf_8(helper, stream))
 
 
 @pytest.mark.parametrize("stdin, expected", [
@@ -442,6 +612,20 @@ def test_cli_exit_restores_what_it_changed_however_the_command_ends(monkeypatch,
     assert after == before
 
 
+@pytest.mark.parametrize("stdin", [None, b"input\n"], ids=["no-stdin", "stdin"])
+@pytest.mark.parametrize("ending", list(_ENDINGS))
+def test_main_exit_restores_what_it_changed_however_the_main_ends(tmp_path, ending, stdin):
+    """同上一条，入口是 `main(argv)` 形态的 main：执行之后进程的这些状态（含执行期间设成脚本路径与 argv 的 `sys.argv`）都与执行之前相同。"""
+    with _a_process_state_of_its_own(tmp_path):
+        before = _process_state()
+        try:
+            main_exit(_main_of(_basic_config_then(_ENDINGS[ending])), ["参数"], stdin=stdin)
+        except (KeyError, pytest.fail.Exception):
+            pass
+        after = _process_state()
+    assert after == before
+
+
 def _overlapping(helper: str, first: str) -> str:
     """线程「先进入的一方」里的 first 还没有结束时，在当前线程里进入 helper，它抛出的那一句。"""
     return (f"{helper} 改的是整个测试进程的状态：线程 先进入的一方 里的 {first} 还没有结束，线程 {threading.current_thread().name} "
@@ -465,17 +649,20 @@ def _enter_logging_block() -> None:
 
 
 # 后进入的一方：各改测试进程状态的辅助各一次
-_ENTERING = {"cli_exit": lambda: cli_exit(["--help"]), "lambda_exit": lambda: lambda_exit(print, "后进入的"),
-             "call_exit": lambda: call_exit(print, "后进入的"), "logging_without_test_handlers": _enter_logging_block}
+_ENTERING = {"cli_exit": lambda: cli_exit(["--help"]), "main_exit": lambda: main_exit(_main_of(lambda: print("后进入的")), []),
+             "lambda_exit": lambda: lambda_exit(print, "后进入的"), "call_exit": lambda: call_exit(print, "后进入的"),
+             "logging_without_test_handlers": _enter_logging_block}
 
 
 def _first_one(helper: str, monkeypatch):
-    """先进入的一方怎样执行停住的 body，与它结束之后的结果：cli_exit、lambda_exit 与 call_exit 是取回的出口，日志的块是 body 的返回值。"""
+    """先进入的一方怎样执行停住的 body，与它结束之后的结果：各执行入口是取回的出口，日志的块是 body 的返回值。"""
     if helper == "cli_exit":
         def run(body):
             _command(monkeypatch, body)
             return cli_exit(_ENTRY)
         return run, Exit(0, "先进入的输出\n放行之后\n", "")
+    if helper == "main_exit":
+        return (lambda body: main_exit(_main_of(body), [])), Exit(0, "先进入的输出\n放行之后\n", "")
     if helper == "lambda_exit":
         return lambda_exit, LambdaExit(0, ["先进入的输出", "放行之后"], [], [])
     if helper == "call_exit":
@@ -520,7 +707,7 @@ def test_a_helper_that_changes_the_process_refuses_to_start_while_another_thread
     assert (got, after) == ((Raised(RuntimeError, _overlapping(entering, first)), first_result), before)
 
 
-@pytest.mark.parametrize("inner", ["cli_exit", "lambda_exit", "call_exit"])
+@pytest.mark.parametrize("inner", ["cli_exit", "main_exit", "lambda_exit", "call_exit"])
 def test_cli_exit_refuses_to_start_another_execution_inside_one_in_the_same_thread(monkeypatch, inner):
     """命令执行之中在同一个线程里再开始一次执行：同样抛出 RuntimeError，外面那一次照常取回出口。"""
     got = []
@@ -1175,6 +1362,35 @@ def test_call_exit_restores_what_it_changed_however_the_function_ends(tmp_path, 
     assert after == before
 
 
+def _to_stderr(text: str) -> None:
+    """布置输入：往写的那一刻的标准错误写一行。"""
+    print(text, file=sys.stderr)
+
+
+_UNENCODABLE = Raised(UnicodeEncodeError, "'utf-8' codec can't encode character '\\udcff' in position 3: surrogates not allowed")
+
+
+def _lines_then_a_name(write):
+    """布置输入：先往两条流各写一行，再用 write 写一个带不成对代理项的名字。"""
+    def body():
+        print("之前")
+        _to_stderr("说明")
+        write("名字 \udcff")
+    return body
+
+
+@pytest.mark.parametrize("call, expected", [
+    (lambda: call_exit(_lines_then_a_name(print)), (CallExit(_UNENCODABLE, "之前\n", "说明\n"), ("", ""))),
+    (lambda: call_exit(_lines_then_a_name(_to_stderr)), (CallExit(None, "之前\n", "说明\n名字 \\udcff\n"), ("", ""))),
+    (lambda: outcome(main_exit, _main_of(_lines_then_a_name(print)), []), (_UNENCODABLE, ("之前\n", "说明\n"))),
+    (lambda: main_exit(_main_of(_lines_then_a_name(_to_stderr)), []), (Exit(0, "之前\n", "说明\n名字 \\udcff\n"), ("", ""))),
+], ids=["call-exit-stdout", "call-exit-stderr", "main-exit-stdout", "main-exit-stderr"])
+def test_call_exit_and_main_exit_raise_on_stdout_and_escape_on_stderr_a_character_they_cannot_write(capsys, call, expected):
+    """函数入口与 main 入口的两条流同命令行入口：标准输出遇到不成对的代理项抛出编码错误（call_exit 把它记为 `Raised`，main_exit 照常
+    抛出、至此取到的两条流写回测试进程），标准错误写成反斜杠转义。"""
+    assert (call(), capsys.readouterr()) == expected
+
+
 @pytest.mark.parametrize("call, expected", [
     (lambda: call_exit("print"), "call_exit 的第一个参数须是可调用的函数，给出的是 'print'"),
     (lambda: main_exit("main", []), "main_exit 的入口须是可调用的 main 函数，给出的是 'main'"),
@@ -1400,8 +1616,9 @@ _FINALIZER_FAILURE = (f"无处可抛的异常 RuntimeError: 析构时的错（Ex
     ("lambda_exit", lambda: lambda_exit(_handler_failing_holding_one_that_raises_on_delete, {}, None)),
 ], ids=["call_exit", "lambda_exit"])
 def test_an_entry_that_records_the_exception_sees_the_finalizers_of_the_failed_frames(helper, call):
-    """函数抛出、辅助把异常记为 `Raised` 时，失败的那一帧的局部变量在执行期间释放：它的终结器抛出的无处可抛的异常照样让用例失败。"""
-    assert _failure(call) == _routes_failure(helper, _FINALIZER_FAILURE)
+    """函数抛出、辅助把异常记为 `Raised` 时，失败的那一帧的局部变量在执行期间释放：它的终结器抛出的无处可抛的异常照样让用例失败，说明的
+    末尾写出记下的那个异常。"""
+    assert _failure(call) == _routes_failure(helper, _FINALIZER_FAILURE) + "\n入口随后抛出 ValueError: 处理失败。"
 
 
 def test_lambda_exit_lets_go_of_what_the_frames_of_a_logged_exception_held(tmp_path):
@@ -1465,14 +1682,81 @@ def test_process_exit_gives_an_empty_stdin_and_only_the_listed_variables_when_no
     assert process_exit([sys.executable, "-c", _ECHO]) == WorkerExit(3, "", "None|None\n")
 
 
-def test_worker_env_keeps_only_the_listed_variables_and_the_extras(monkeypatch):
-    monkeypatch.setenv("AWS_REGION", "eu-west-1")
-    monkeypatch.setenv("LANG", "C.UTF-8")
-    env = worker_env(RUN_ID="run-1", LANG=None)
-    assert "AWS_REGION" not in env and "LANG" not in env
-    assert (env["RUN_ID"], env["AWS_EC2_METADATA_DISABLED"], env["PATH"]) == ("run-1", "true", os.environ["PATH"])
-    assert set(env) <= {"PATH", "PYTHONPATH", "PYTHONHOME", "HOME", "TMPDIR", "SYSTEMROOT", "VIRTUAL_ENV", "RUN_ID",
-                        "AWS_EC2_METADATA_DISABLED"}
+def test_process_exit_gives_the_negative_signal_number_when_a_signal_ends_the_process():
+    """子进程被信号结束（这里是不能被忽略的 SIGKILL，结果不随测试进程传下去的信号处置而变）：退出码是负的信号号，至此写出的照样取回。"""
+    code = ("import os, signal, sys; sys.stdout.write('结束之前\\n'); sys.stdout.flush(); sys.stderr.write('说明\\n'); "
+            "sys.stderr.flush(); os.kill(os.getpid(), signal.SIGKILL)")
+    assert process_exit([sys.executable, "-c", code]) == WorkerExit(-9, "结束之前\n", "说明\n")
+
+
+@pytest.mark.parametrize("stream", list(_NOT_UTF_8))
+def test_process_exit_raises_when_a_stream_is_not_utf_8(stream):
+    """子进程的两条流同样按 UTF-8 严格解码，不替换成别的字符。"""
+    assert outcome(process_exit, [sys.executable, "-c", _NOT_UTF_8[stream]]) == _UNDECODABLE
+
+
+def test_process_exit_raises_when_the_process_runs_past_the_timeout():
+    cmd = [sys.executable, "-c", "import time; time.sleep(60)"]
+    assert outcome(process_exit, cmd, timeout=0.5) == Raised(subprocess.TimeoutExpired,
+                                                             f"Command '{cmd}' timed out after 0.5 seconds")
+
+
+# 执行测试的机器上设着的环境变量：继承名单里的每一项与名单之外的几项
+_HOST_FOR_WORKER_ENV = {"PATH": "/usr/bin", "PYTHONPATH": "/opt/py", "PYTHONHOME": "/opt/home", "HOME": "/home/u", "TMPDIR": "/tmp/t",
+                        "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "SYSTEMROOT": "C:\\Windows", "VIRTUAL_ENV": "/opt/venv",
+                        "AWS_REGION": "eu-west-1", "AWS_PROFILE": "host", "AWS_CONFIG_FILE": "/home/u/.aws/config",
+                        "BOTO_CONFIG": "/home/u/.boto", "RUN_ID": "from-the-test-process"}
+
+
+@pytest.mark.parametrize("extra, expected", [
+    ({"RUN_ID": "run-1", "LANG": None},
+     {"PATH": "/usr/bin", "PYTHONPATH": "/opt/py", "PYTHONHOME": "/opt/home", "HOME": "/home/u", "TMPDIR": "/tmp/t", "LC_ALL": "C.UTF-8",
+      "SYSTEMROOT": "C:\\Windows", "VIRTUAL_ENV": "/opt/venv", "RUN_ID": "run-1", "AWS_EC2_METADATA_DISABLED": "true",
+      "AWS_CONFIG_FILE": os.devnull, "AWS_SHARED_CREDENTIALS_FILE": os.devnull, "BOTO_CONFIG": os.devnull}),
+    ({"HOME": "/case/home", "AWS_CONFIG_FILE": "/case/config", "AWS_SHARED_CREDENTIALS_FILE": None},
+     {"PATH": "/usr/bin", "PYTHONPATH": "/opt/py", "PYTHONHOME": "/opt/home", "HOME": "/case/home", "TMPDIR": "/tmp/t",
+      "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "SYSTEMROOT": "C:\\Windows", "VIRTUAL_ENV": "/opt/venv", "AWS_EC2_METADATA_DISABLED": "true",
+      "AWS_CONFIG_FILE": "/case/config", "BOTO_CONFIG": os.devnull}),
+], ids=["listed-variables-and-the-extras", "the-case-gives-the-aws-files"])
+def test_worker_env_keeps_only_the_listed_variables_points_the_aws_files_to_the_null_device_and_takes_the_extras(monkeypatch, extra,
+                                                                                                                  expected):
+    """只继承名单里的变量（测试进程设着的 AWS_REGION、AWS_PROFILE、AWS_CONFIG_FILE、BOTO_CONFIG、RUN_ID 都不传下去），关掉实例元数据，
+    AWS 的配置文件、凭证文件与 boto 配置指向空设备，再加上用例给的：用例给的键以它为准，值为 None 的去掉。这条用例不起子进程，宿主一侧
+    设的 PYTHONHOME 一类不影响别的用例。"""
+    monkeypatch.delenv("AWS_SHARED_CREDENTIALS_FILE", raising=False)
+    for key, value in _HOST_FOR_WORKER_ENV.items():
+        monkeypatch.setenv(key, value)
+    assert worker_env(**extra) == expected
+
+
+_READS_AWS_SETTINGS = ("import boto3, botocore.exceptions\n"
+                       "session = boto3.session.Session()\n"
+                       "try:\n"
+                       "    region = session.client('ssm').meta.region_name\n"
+                       "except botocore.exceptions.NoRegionError as exc:\n"
+                       "    region = str(exc)\n"
+                       "credentials = session.get_credentials()\n"
+                       "print(region, None if credentials is None else (credentials.access_key, credentials.method))\n")
+
+
+@pytest.mark.parametrize("extra, expected", [
+    ({}, WorkerExit(0, "You must specify a region. None\n", "")),
+    ({"AWS_CONFIG_FILE": None, "AWS_SHARED_CREDENTIALS_FILE": None},
+     WorkerExit(0, "eu-west-3 ('AKIAHOMEFILE', 'shared-credentials-file')\n", "")),
+    ({"BOTO_CONFIG": None}, WorkerExit(0, "You must specify a region. ('AKIABOTOHOME', 'boto-config')\n", "")),
+], ids=["worker-env", "aws-files-not-pointed-away", "boto-config-not-pointed-away"])
+def test_a_worker_started_with_worker_env_does_not_read_the_aws_files_under_home(tmp_path, extra, expected):
+    """HOME 下有 `.aws/config`（区域）、`.aws/credentials` 与 `.boto`（各一个访问密钥）：经 worker_env 起的子进程里，SDK 建出的 client
+    取不到其中的区域，会话取不到其中的凭证（只建 client、读配置，不发请求）。对照：用例去掉两个 `.aws` 文件的设置、或去掉 boto 配置的
+    设置时，同一个子进程读得到那几个文件。"""
+    home = tmp_path / "home"
+    (home / ".aws").mkdir(parents=True)
+    (home / ".aws" / "config").write_text("[default]\nregion = eu-west-3\n", encoding="utf-8")
+    (home / ".aws" / "credentials").write_text("[default]\naws_access_key_id = AKIAHOMEFILE\naws_secret_access_key = s\n",
+                                               encoding="utf-8")
+    (home / ".boto").write_text("[Credentials]\naws_access_key_id = AKIABOTOHOME\naws_secret_access_key = s\n", encoding="utf-8")
+    env = worker_env(HOME=str(home), **extra)
+    assert process_exit([sys.executable, "-c", _READS_AWS_SETTINGS], env=env) == expected
 
 
 _NOT_AN_OBJECT = "交给这个 worker 的 job 不是 JSON 对象，读不出它的 worker 协议版本，这个 worker 是 2，没有执行这个 job。"
@@ -1553,6 +1837,13 @@ def test_typed_takes_equal_values_of_the_same_types_as_equal():
     assert typed(value) == typed(copy)
 
 
+def test_typed_takes_nan_as_equal_to_nan_by_its_repr():
+    """浮点数按 repr 比：NaN 与 NaN 相等（普通的相等里不等），-0.0 与 0.0 不等。"""
+    nan = float("nan")
+    assert [typed(nan) == typed(float("nan")), typed([nan]) == [float("nan")], typed({"x": nan}) == {"x": nan}, nan == float("nan"),
+            typed(-0.0) == typed(0.0)] == [True, True, True, False, False]
+
+
 def test_typed_compares_by_the_same_layer_when_the_other_side_is_not_wrapped():
     assert [typed({"a": False}) == {"a": False}, typed({"a": False}) == {"a": 0}, {"a": 0} == typed({"a": False})] == [True, False, False]
 
@@ -1623,6 +1914,12 @@ def test_json_doc_compares_with_the_expectation_by_exact_type_and_array_order(te
     assert [json_doc(text) == expected, expected == json_doc(text), json_doc(text) != expected] == [False, False, True]
 
 
+def test_json_doc_gives_the_plain_value_it_read_in_value():
+    """读出的普通值在 `.value`：确切类型是 dict，里面是 list、int 与 float，可以从中取出一项另作比较。"""
+    value = json_doc('{"a": [1, 2.0]}\n').value
+    assert (type(value), typed(value)) == (dict, typed({"a": [1, 2.0]}))
+
+
 def test_json_doc_compares_with_another_comparison_object_by_the_value_it_holds():
     """另一边也是读出的值或 `typed` 包着的值时，取它包着的值来比：两份写法不同的同一个文档相等，类型不同的不相等。"""
     doc = json_doc('{"a": 1}\n')
@@ -1674,9 +1971,56 @@ def test_json_lines_rejects_what_is_not_one_json_value_per_line(text, message):
     assert outcome(json_lines, text) == Raised(ValueError, message)
 
 
-def test_json_lines_rejects_an_expectation_with_a_type_json_does_not_have():
-    assert outcome(lambda: json_lines('{"a": 1}\n') == [{"a": (1,)}]) == Raised(
-        TypeError, "期望['a'] 是 tuple：(1,)；JSON 读出的值只有 dict、list、str、int、float、bool 与 None 七种类型")
+@pytest.mark.parametrize("text, expected, message", [
+    ('{"a": 1}\n', [{"a": (1,)}], "期望[0]['a'] 是 tuple：(1,)"),
+    ('{"a": 1}\n{"a": 2}\n', [{"a": 1}, {"a": (2,)}], "期望[1]['a'] 是 tuple：(2,)"),
+    ('{"a": 1}\n{"a": 2}\n', [{"a": 9}, {"a": (2,)}], "期望[1]['a'] 是 tuple：(2,)"),
+    ('{"a": 1}\n', [{"a": 1}, {"a": (1,)}], "期望[1]['a'] 是 tuple：(1,)"),
+    ('{"a": 1}\n', ({"a": 1},), "期望 是 tuple：({'a': 1},)"),
+], ids=["in-the-first-line", "in-a-later-line", "after-a-line-that-differs", "in-a-line-more-than-read", "a-tuple-of-lines"])
+def test_json_lines_checks_the_whole_expectation_before_comparing(text, expected, message):
+    """与 `json_doc` 同一口径：比之前先查整份期望，期望里出现 JSON 没有的类型时抛出 TypeError，位置里带项的下标；前面的项已经不等、或
+    期望比读出的多一项时照样抛出。期望写成元组（不是各行的值的列表）同样抛出。"""
+    assert outcome(lambda: json_lines(text) == expected) == Raised(
+        TypeError, message + "；JSON 读出的值只有 dict、list、str、int、float、bool 与 None 七种类型")
+
+
+def test_json_lines_reads_into_an_object_that_still_works_as_a_list():
+    """读出的对象仍是列表的样子（`collections.abc.Sequence`）：`len`、下标（含负数）、遍历、`in` 与 `index` 照常，取到的每一项是那一行
+    读出的值、同样按确切类型比（期望只在确切类型上与读出的不同时不等）；切片仍是这种对象，同样可取 `len`、下标与遍历，与期望相比时先查
+    整份期望；读出的普通值的列表在 `.value`。"""
+    got = json_lines('{"a": 1}\n[2]\n{"b": false}\n')
+    tail = got[1:]
+    assert (isinstance(got, collections.abc.Sequence), len(got),
+            [got[0] == {"a": 1}, got[0] == {"a": True}, got[-1] == {"b": False}, got[-1] == {"b": 0}],
+            [item == expected for item, expected in zip(got, [{"a": True}, [2], {"b": 0}])],
+            [{"a": True} in got, {"a": 1} in got, got.index({"b": False})],
+            [len(tail), tail[0] == [2.0], [item == expected for item, expected in zip(tail, [[2], {"b": 0}])],
+             tail == [[2], {"b": False}], tail == [[2], {"b": 0}], outcome(lambda: tail == [(2,), {"b": False}])],
+            type(got.value), typed(got.value)) == (
+        True, 3, [True, False, True, False], [False, True, False], [False, True, 2],
+        [2, False, [True, False], True, False,
+         Raised(TypeError, "期望[0] 是 tuple：(2,)；JSON 读出的值只有 dict、list、str、int、float、bool 与 None 七种类型")],
+        list, typed([{"a": 1}, [2], {"b": False}]))
+
+
+_JSON_LINES_CASES = Path(__file__).resolve().parents[2] / "engines" / "fixtures" / "json-lines-cases.json"
+
+
+def test_json_lines_reads_each_case_of_the_cross_language_fixture_as_written_there():
+    """Midscene 一侧的 `jsonLines` 是同一种读法：两侧读同一份跨语言夹具（engines/fixtures/json-lines-cases.json），每一条接受与否与夹具
+    相同（拒绝时是 ValueError），接受时读出的各行的值与 `values` 按确切类型整份相等。拒绝的说明两侧各用自己的解析器的原因，夹具不比它。"""
+    cases = json_doc(_JSON_LINES_CASES.read_bytes().decode("utf-8")).value["cases"]
+
+    def read(case: dict) -> dict:
+        got = outcome(json_lines, case["text"])
+        if isinstance(got, Raised):
+            return {"name": case["name"], "accepted": False, "raised": got.type}
+        return {"name": case["name"], "accepted": True, "values": typed(got.value)}
+
+    assert [read(case) for case in cases] == [
+        {"name": case["name"], "accepted": True, "values": typed(case["values"])} if case["accepted"]
+        else {"name": case["name"], "accepted": False, "raised": ValueError} for case in cases]
 
 
 # ── 按要素比的期望 ────────────────────────────────────────────────────────────
@@ -1737,6 +2081,13 @@ def test_matching_is_refused_on_the_side_of_the_value_taken_back():
     """匹配对象只写在期望一侧：出现在 `typed` 包着的取回的值里时比较抛出 TypeError。"""
     assert outcome(lambda: typed({"n": _EVEN}) == {"n": 4}) == Raised(
         TypeError, "按要素比的匹配对象 <偶数> 只写在期望一侧，这里出现在取回的值里")
+
+
+def test_matching_in_an_expectation_is_judged_when_compared_through_typed():
+    """同一种期望（一个出口里写着匹配对象）经 `typed` 比较时照常判定：合判定的相等，不合的不等，不抛出。"""
+    expected = Exit(0, matching_text(r"\d{8}T\d{6}Z-[0-9a-f]{6}\n"), "")
+    assert [typed(Exit(0, "20300101T000000Z-0a1b2c\n", "")) == expected, typed(Exit(0, "r1\n", "")) == expected,
+            typed(Exit(1, "20300101T000000Z-0a1b2c\n", "")) == expected] == [True, False, False]
 
 
 def test_matching_is_refused_in_a_plain_comparison():
@@ -2584,6 +2935,35 @@ def test_a_folded_cell_equals_the_texts_that_fold_the_same_and_no_other():
     assert cell != "未定位到 worker。装法：npm i-g x" and cell != "未定位到worker。装法：npm i -g x"  # 不在折行处的空格照样要相同
 
 
+def _folded_table() -> Table:
+    """布置输入：上一条用例那张折了行的表（说明一格折成三行），按 folded=(1,) 解析。"""
+    return parse_table(render_table(["引擎", "说明"], [["midscene", "未定位到 worker。装法：npm i -g x"]], wrap=[1], width=32), folded=(1,))
+
+
+@pytest.mark.parametrize("expected, equal", [
+    (Table(["引擎", "说明"], [["midscene", "未定位到 worker。装法：npm i -g x"]]), True),
+    (Table(["引擎", "说明"], [["midscene", "未定位到 worker。装法：npmi -g x"]]), True),
+    (Table(["引擎", "说明"], [["midscene", "未定位到 worker。装法：npm -g x"]]), False),
+    (Table(["引擎", "说明"], [["midscene", _Text("未定位到 worker。装法：npm i -g x")]]), False),
+    (Table(["引擎", "说明"], [[matching_text("mid.*"), "未定位到 worker。装法：npm i -g x"]]), True),
+    (Table(["引擎", "说明"], [[matching_text("nova.*"), "未定位到 worker。装法：npm i -g x"]]), False),
+], ids=["the-written-text", "a-writing-that-folds-the-same", "a-writing-that-folds-otherwise", "a-str-subclass",
+        "matching-in-another-column", "matching-that-does-not-hold"])
+def test_typed_compares_a_folded_cell_by_its_own_rule(expected, equal):
+    """经 `typed` 比折了行的表：折行的格按它自己的规则比（期望是确切的 str，放进同样宽的列里折出同样的各行即相等），别的格照常按确切类型，
+    期望里的匹配对象照常判定。"""
+    assert [typed(_folded_table()) == expected, typed(_folded_table()) == typed(_folded_table())] == [equal, True]
+
+
+def test_a_matching_object_on_a_folded_cell_is_given_the_text_the_cell_reads_back_as():
+    """折行的格对着匹配对象时，判定函数拿到的是这一格推回的那一种读法（确切类型是 str）：这里「npm」恰好占满一行，推回的读法在折行处
+    没有空格。"""
+    seen: list = []
+    noted = matching("<记下拿到的值>", lambda text: seen.append((type(text), text)) or True)
+    got = typed(_folded_table()) == Table(["引擎", "说明"], [["midscene", noted]])
+    assert (got, seen) == (True, [(str, "未定位到 worker。装法：npmi -g x")])
+
+
 def test_parse_table_folds_back_full_width_text_without_spaces():
     text = render_table(["scope_id", "说明"], [["s1", "很长的说明" * 12], ["s2", "短"]], wrap=[1], width=50)
     assert parse_table(text, folded=(1,)) == Table(["scope_id", "说明"], [["s1", "很长的说明" * 12], ["s2", "短"]])
@@ -2605,15 +2985,92 @@ def test_parse_table_tells_cells_apart_that_differ_only_in_one_column():
     assert one != Table(["a", "b", "c"], [["x", "y", "z"]]) and one != Table(["a", "b"], [["x", "yz"]])
 
 
-@pytest.mark.parametrize("text", [
-    "\x1b[31m╭───╮\x1b[0m",
-    "plain text",
-    "╭───┬───╮\n│ a │ b │\n├───┼───┤\n│ x   y │\n╰───┴───╯",
-    "╭───┬───╮\n│ a │ b │\n├───┼───┤\n│   │ y │\n╰───┴───╯",
-])
-def test_parse_table_rejects_text_that_is_not_a_plain_table(text):
-    with pytest.raises(ValueError):
-        parse_table(text)
+def test_parse_table_keeps_a_bar_written_inside_a_cell():
+    """格里的文字本身含竖线（两种框线各自的竖线）：它不在框线的竖线位置上，照样是格里的文字。"""
+    assert parse_table(render_table(["a", "b"], [["x│y", "z"], ["p|q", "+"]])) == Table(["a", "b"], [["x│y", "z"], ["p|q", "+"]])
+
+
+@pytest.mark.parametrize("text, message", [
+    ("\x1b[31m╭───╮\x1b[0m", "输出里有 ANSI 转义序列：解析之前先关掉颜色（测试夹具固定关色）"),
+    ("plain text", "不是表格：['plain text']"),
+    ("a\nb\nc", "不是表格的框线：'a'"),
+    ("╭───┬───╮\n│ a │ b │\n├───┼───┤\n│ x   y │\n╰───┴───╯", "第 4 格应是竖线：'│ x   y │'"),
+    ("╭───┬───╮\n│ a │ b │\n├───┼───┤\n│   │ y │\n╰───┴───╯", "表格的第一行第一格是空的：'│   │ y │'"),
+    ("+-------+\n| a | b |\n|---+---|\n| x   y |\n+-------+", "第 4 格应是竖线：'| x   y |'"),
+    ("+-------+\n| a | b |\n|---+---|\n| x | y |\n+------+", "表格的几条框线不对齐"),
+    ("+-------+\n│ a │ b │\n|---+---|\n│ x │ y │\n+-------+", "第 0 格应是竖线：'│ a │ b │'"),
+    ("╭───┬───╮\n│ a │ b │\n|---+---|\n│ x │ y │\n╰───┴───╯", "表格没有表头下的分隔线"),
+    ("╭───┬───╮\n│ a │ b │\n├───┼───┤\n│ x │ y │\n+-------+", "不是表格的框线：'+-------+'"),
+], ids=["ansi", "one-line", "not-a-border", "bar-out-of-place", "first-cell-empty", "ascii-bar-out-of-place", "ascii-borders-differ",
+        "ascii-border-with-rounded-bars", "rounded-border-with-an-ascii-separator", "rounded-table-with-an-ascii-bottom"])
+def test_parse_table_rejects_text_that_is_not_a_plain_table(text, message):
+    """不是表格的文字、竖线不在框线位置上的行、第一格空着的首行、上下框与分隔线对不上，以及一张表里两种框线混用，都抛出 ValueError。"""
+    assert outcome(parse_table, text) == Raised(ValueError, message)
+
+
+@pytest.mark.parametrize("parse, render, message", [
+    (parse_table, lambda: render_table(["run_id", "提示"], [["r1", "第一行\n"], ["r2", "x"]]),
+     "表格的第 1 行（第一格是 'r1'）之下有一行各格全空：分不出是哪一格的文字以换行结尾，读不成确定的值"),
+    (parse_output, lambda: "前言\n" + render_table(["run_id", "提示"], [["r1", "x"], ["r2", "第二行\n"]]) + "\n",
+     "表格的第 2 行（第一格是 'r2'）之下有一行各格全空：分不出是哪一格的文字以换行结尾，读不成确定的值"),
+    (parse_table, lambda: _rendered_on("ascii", render_table, ["id", "note"], [["r1", "line\n"]]),
+     "表格的第 1 行（第一格是 'r1'）之下有一行各格全空：分不出是哪一格的文字以换行结尾，读不成确定的值"),
+], ids=["data-row", "parse-output", "ascii"])
+def test_parse_table_rejects_a_data_row_that_ends_in_a_line_blank_in_every_cell(parse, render, message):
+    """被测代码让数据行里一格的文字以换行结尾，那一行之下多出一行各格全空：渲染出来看得见，却分不出是哪一格的文字以换行结尾，解析抛出
+    ValueError，不当作补白略去。直接解析、经 parse_output 与 ASCII 框线各一格。"""
+    assert outcome(parse, render()) == Raised(ValueError, message)
+
+
+def test_parse_table_rejects_a_data_row_whose_cells_all_start_with_a_newline_as_the_row_above_ending_with_one():
+    """数据行各格都以换行开头时，它的第一行各格全空、第一格空着，渲染出来与上一行有一格以换行结尾相同：分不出那一行空白属于哪一行，
+    按上一行的规则抛出 ValueError；它是第一行时，按第一格空着的首行抛出。"""
+    leading = render_table(["run_id", "提示"], [["r1", "x"], ["\nr2", "\ny"]])
+    trailing = render_table(["run_id", "提示"], [["r1", "x\n"], ["r2", "y"]])
+    first = render_table(["run_id", "提示"], [["\nr1", "\nx"]])
+    assert (leading == trailing, outcome(parse_table, leading), outcome(parse_table, first)) == (
+        True, Raised(ValueError, "表格的第 1 行（第一格是 'r1'）之下有一行各格全空：分不出是哪一格的文字以换行结尾，读不成确定的值"),
+        Raised(ValueError, "表格的第一行第一格是空的：'│        │      │'"))
+
+
+def test_parse_table_keeps_a_blank_line_inside_a_cell_and_leaves_the_padding_of_the_other_cells_out():
+    """一格的文字中间有空行、别的格只有一行：中间那一行各格全空，照旧是那一格里的空行；别的格下方的补白不进它们的文字。"""
+    assert parse_table(render_table(["id", "a", "b"], [["r1", "甲\n\n乙", "丙"]])) == Table(["id", "a", "b"], [["r1", "甲\n\n乙", "丙"]])
+
+
+@pytest.mark.parametrize("encoding, header, rows", [
+    ("utf-8", ["a\nb", "c"], [["r1", "x"]]),
+    ("utf-8", ["run_id", "提示\n"], [["r1", "x"]]),
+    ("utf-8", ["run_id\n", "提示\n", ""], [["r1", "x\ny", ""]]),
+    ("ascii", ["a\nb", "c"], [["r1", "x"]]),
+    ("ascii", ["run_id", "note\n"], [["r1", "x"]]),
+    ("ascii", ["run_id\n", "note\n", ""], [["r1", "x\ny", ""]]),
+], ids=["shorter-cell", "ends-with-a-newline", "every-cell-ends-with-a-newline", "ascii-shorter-cell", "ascii-ends-with-a-newline",
+        "ascii-every-cell-ends-with-a-newline"])
+def test_parse_table_reads_the_header_aligned_to_the_bottom(encoding, header, rows):
+    """渲染把表头底端对齐：较矮的表头格上方的空白是补白，不进它的文字；表头格末尾的换行渲染成它下方的空行，是格里的文字，有字的各格都以
+    换行结尾、表头的最后一行各格全空时同样如此。整格没有字的表头格与数据格读成 ""。两种框线相同。"""
+    assert parse_table(_rendered_on(encoding, render_table, header, rows)) == Table(header, rows)
+
+
+@pytest.mark.parametrize("encoding, header", [
+    ("utf-8", ["\nrun_id", "\n提示"]),
+    ("ascii", ["\nrun_id", "\nnote"]),
+], ids=["rounded", "ascii"])
+def test_parse_table_rejects_a_header_whose_first_line_is_blank_in_every_cell(encoding, header):
+    """表头各格的文字都以换行开头：表头的第一行各格全空，分不出是哪一格的文字以换行开头，解析抛出 ValueError，不当作补白略去。"""
+    assert outcome(parse_table, _rendered_on(encoding, render_table, header, [["r1", "x"]])) == Raised(
+        ValueError, "表格的表头里，文字之上有一行各格全空：分不出是哪一格的文字以换行开头，读不成确定的值")
+
+
+def test_parse_table_reads_a_header_folded_in_its_column_like_the_unfolded_one():
+    """窄宽度下说明列的表头折成两行、别的表头格一行（渲染把它底端对齐）：经 `folded` 解析出的表头与宽度足够时读出的相同。"""
+    rows = [["midscene", "not located. install: npm i -g x"]]
+    narrow = render_table(["engine", "a long header note"], rows, wrap=[1], width=30)
+    wide = render_table(["engine", "a long header note"], rows, wrap=[1])
+    assert (narrow.split("\n")[1:3], parse_table(narrow, folded=(1,)), parse_table(wide)) == (
+        ["│          │ a long header    │", "│ engine   │ note             │"],
+        Table(["engine", "a long header note"], rows), Table(["engine", "a long header note"], rows))
 
 
 def _sample_tree() -> TreeNode:
@@ -2646,10 +3103,35 @@ def test_parse_tree_tells_a_child_from_a_sibling():
     assert parse_tree(render_tree(nested)) == Tree([(0, "root"), (1, "a"), (2, "b")])
 
 
-@pytest.mark.parametrize("text", ["├── a", "root\n│       └── too deep", "root\n├── a\nplain"])
-def test_parse_tree_rejects_text_that_is_not_a_tree(text):
-    with pytest.raises(ValueError):
-        parse_tree(text)
+@pytest.mark.parametrize("text, message", [
+    ("\x1b[2m├──\x1b[0m a", "输出里有 ANSI 转义序列：解析之前先关掉颜色（测试夹具固定关色）"),
+    ("├── a", "不是一棵树：['├── a']"),
+    ("`-- a", "不是一棵树：['`-- a']"),
+    ("root\n│       └── too deep", "节点比上一个节点深了不止一层：'│       └── too deep'"),
+    ("root\n|       `-- too deep", "节点比上一个节点深了不止一层：'|       `-- too deep'"),
+    ("root\n├── a\nplain", "不是树的一行：'plain'"),
+    ("root\n├── a\n`-- b", "不是树的一行：'`-- b'"),
+    ("root\n+-- a\n└── b", "不是树的一行：'└── b'"),
+    ("root\n+-- a\n│   `-- b", "不是树的一行：'│   `-- b'"),
+], ids=["ansi", "starts-with-a-branch", "starts-with-an-ascii-branch", "too-deep", "ascii-too-deep", "not-a-tree-line",
+        "ascii-branch-in-a-rounded-tree", "rounded-branch-in-an-ascii-tree", "rounded-guide-in-an-ascii-tree"])
+def test_parse_tree_rejects_text_that_is_not_a_tree(text, message):
+    """不是一棵树的文字、比上一个节点深了不止一层的节点、不是树的一行，以及一棵树里另一种写法出现在上一个节点的标签起点之前（引导线所在
+    的那几格），都抛出 ValueError。"""
+    assert outcome(parse_tree, text) == Raised(ValueError, message)
+
+
+@pytest.mark.parametrize("encoding, nodes", [
+    ("utf-8", [(0, "root"), (1, "a\n+-- item"), (1, "c")]),
+    ("ascii", [(0, "root"), (1, "a"), (2, "item"), (1, "c")]),
+], ids=["utf-8", "ascii"])
+def test_parse_tree_reads_what_starts_at_the_label_as_a_continuation_unless_it_is_a_branch_of_that_stream(encoding, nodes):
+    """接在节点之下、从标签起点开始的文字是那个标签的续行，以另一种写法的分支开头也是；以这个输出流自己的分支开头时与子节点分不开，
+    读成子节点：标签是「a」与「+-- item」两行时，两种输出流上解析的结果不同。"""
+    root = TreeNode("root")
+    root.add("a\n+-- item")
+    root.add("c")
+    assert parse_tree(_rendered_on(encoding, render_tree, root)) == Tree(nodes)
 
 
 def test_parse_output_keeps_every_line_around_tables_and_trees():
@@ -2661,6 +3143,90 @@ def test_parse_output_keeps_every_line_around_tables_and_trees():
     assert parse_output("") == []
 
 
-def test_parse_output_rejects_output_without_a_final_newline():
-    with pytest.raises(ValueError):
-        parse_output("末行没有换行")
+@pytest.mark.parametrize("text, message", [
+    ("末行没有换行", "输出的末行没有以换行结尾：'末行没有换行'"),
+    ("\x1b[32mok\x1b[0m\n", "输出里有 ANSI 转义序列：解析之前先关掉颜色（测试夹具固定关色）"),
+    ("╭───╮\n│ a │\n├───┤\n", "表格没有下框：'╭───╮'"),
+    ("+---+\n| a |\n|---|\n", "表格没有下框：'+---+'"),
+    ("+-------+\n| a | b |\n|---+---|\n| x | y |\n╰───┴───╯\n", "表格没有下框：'+-------+'"),
+    ("root\n├── a\n`-- b\n", "不是树的一行：'`-- b'"),
+], ids=["no-final-newline", "ansi", "table-without-a-bottom", "ascii-table-without-a-bottom", "ascii-table-with-a-rounded-bottom",
+        "two-kinds-of-guides-in-a-tree"])
+def test_parse_output_rejects_output_that_is_not_of_this_form(text, message):
+    """末行没有换行、带颜色、表格没有下框，一张表里两种框线混用，以及一棵树里另一种写法出现在引导线的位置上，都抛出 ValueError。"""
+    assert outcome(parse_output, text) == Raised(ValueError, message)
+
+
+def _rendered_on(encoding: str, render, *args, **kwargs) -> str:
+    """布置输入：标准输出的编码是 encoding 时 render(*args, **kwargs) 排出的文字（textui 按排版那一刻的标准输出选框线与转义）。"""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sys, "stdout", io.TextIOWrapper(io.BytesIO(), encoding=encoding))
+        return render(*args, **kwargs)
+
+
+def _deep_tree(root: str = "root") -> TreeNode:
+    """布置输入：标签是 root 的根下四层的一条链（第一层的标签有两行），根下另有一个以空格开头的标签。"""
+    tree = TreeNode(root)
+    tree.add("a\n  second line").add("b").add("c").add("d")
+    tree.add("    e")
+    return tree
+
+
+_DEEP_NODES = [(0, "root"), (1, "a\n  second line"), (2, "b"), (3, "c"), (4, "d"), (1, "    e")]
+# 两种输出流上排出来的写法：表格的上框以什么开头，树里第一个引出节点的行以什么开头
+_FRAMES_ON = {"utf-8": ("╭", "├── "), "ascii": ("+", "+-- "), "latin-1": ("+", "+-- ")}
+
+
+@pytest.mark.parametrize("encoding", list(_FRAMES_ON))
+def test_parse_table_reads_a_table_the_same_with_either_kind_of_border(encoding):
+    """同一张表（多行的格、显示为「-」的 None、空格、格里的空格与竖线）在写得出与写不出圆角框线的输出流上渲染，解析出的 `Table` 相同；
+    空表同样。"""
+    table = _rendered_on(encoding, render_table, ["id", "note", "more"],
+                         [["r1", "line one\nline two", None], ["r2", "", "x\n\ny"], ["r3", "a b|c", "+"]])
+    empty = _rendered_on(encoding, render_table, ["data version", "backend"], [])
+    assert (table[0], parse_table(table), empty[0], parse_table(empty)) == (
+        _FRAMES_ON[encoding][0], Table(["id", "note", "more"], [["r1", "line one\nline two", "-"], ["r2", "", "x\n\ny"], ["r3", "a b|c", "+"]]),
+        _FRAMES_ON[encoding][0], Table(["data version", "backend"], []))
+
+
+@pytest.mark.parametrize("encoding", list(_FRAMES_ON))
+def test_parse_table_reads_a_folded_table_the_same_with_either_kind_of_border(encoding):
+    """说明一格在格内折成三行的表，在两种输出流上解析出同样的 `Table`。"""
+    text = _rendered_on(encoding, render_table, ["engine", "note"], [["midscene", "not located. install: npm i -g x"]], wrap=[1],
+                        width=30)
+    assert (text[0], len(text.split("\n")), parse_table(text, folded=(1,))) == (
+        _FRAMES_ON[encoding][0], 7, Table(["engine", "note"], [["midscene", "not located. install: npm i -g x"]]))
+
+
+@pytest.mark.parametrize("root", ["root", "run r1\nsecond"], ids=["one-line-root", "two-line-root"])
+@pytest.mark.parametrize("encoding", list(_FRAMES_ON))
+def test_parse_tree_reads_a_tree_the_same_with_either_kind_of_guides(encoding, root):
+    """根下四层、带多行标签与以空格开头的标签的树（根的标签一行或两行），在两种输出流上解析出同样的 `Tree`：引导线的写法按第一个引出
+    节点的行认，根的续行不引出节点。"""
+    text = _rendered_on(encoding, render_tree, _deep_tree(root))
+    assert (text.split("\n")[root.count("\n") + 1][:4], parse_tree(text)) == (
+        _FRAMES_ON[encoding][1], Tree([(0, root), *_DEEP_NODES[1:]]))
+
+
+@pytest.mark.parametrize("encoding", list(_FRAMES_ON))
+def test_parse_output_reads_tables_and_trees_the_same_with_either_kind_of_frames(encoding):
+    """一段输出里的文字行、表格与树在两种输出流上逐段解析出同样的结果。"""
+    out = ("before\n" + _rendered_on(encoding, render_table, ["k", "v"], [["a", "1"]]) + "\n"
+           + _rendered_on(encoding, render_tree, _deep_tree()) + "\nafter\n")
+    assert parse_output(out) == ["before", Table(["k", "v"], [["a", "1"]]), Tree(_DEEP_NODES), "after"]
+
+
+def test_parse_output_keeps_a_line_that_starts_with_a_plus_as_text_beside_an_ascii_table():
+    """以「+」开头、却不是只由「+」与「-」组成且两端是「+」的行（计数、差异标记一类）照旧各成一行文字，不被当成 ASCII 表格的上框；
+    紧挨着的 ASCII 表格照常解析。"""
+    table = _rendered_on("ascii", render_table, ["k", "v"], [["a", "1"]])
+    out = "+1 新增\n+--x\n+-x-+\n" + table + "\n+ 另一行\n"
+    assert (table[0], parse_output(out)) == ("+", ["+1 新增", "+--x", "+-x-+", Table(["k", "v"], [["a", "1"]]), "+ 另一行"])
+
+
+def test_parse_output_reads_an_ascii_table_and_a_tree_in_line_characters_in_one_output():
+    """写不出圆角、写得出线条字符的输出流（Shift_JIS）上，textui 让表格用 ASCII 框线、树照旧用线条字符：同一段输出里的这两种照常解析。"""
+    table = _rendered_on("shift_jis", render_table, ["k", "v"], [["a", "1"]])
+    tree_text = _rendered_on("shift_jis", render_tree, _deep_tree())
+    assert (table[0], tree_text.split("\n")[1][:4], parse_output(table + "\n" + tree_text + "\n")) == (
+        "+", "├── ", [Table(["k", "v"], [["a", "1"]]), Tree(_DEEP_NODES)])

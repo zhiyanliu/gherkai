@@ -21,16 +21,27 @@
 - 调用的边界：`aws_requests(monkeypatch)` 记下经 botocore 发出的每一个请求；`file_ops(目录)` 记下那个目录之下的每一次文件操作（打开、
   列举、SQLite 的连接、改名删除建目录这类名字空间的改动）；`spawns()` 记下测试进程起的每一个进程，给出 `refuse` 时拒绝起进程（「这条
   用例不许起子进程」的守卫都用它）。用例把整份序列与写出的期望相比。后两种挂在进程级的审计钩子上：没有审计事件的操作（os.stat 一类）
-  与子进程里的操作看不到。
+  与子进程里的操作看不到。`file_ops` 按调用时给出的名字认路径，另有两种落在那个目录之下的操作记录里没有、用例也不失败：经那个目录
+  之外、指向它里面的符号链接按名字做的操作，与用观察开始之前取走的 `os.open` 引用做的带 `dir_fd` 的打开。没有摆 moto 的请求不发出，
+  由各包共用的测试环境拦下（`_test_environment.real_endpoints_refused`）。
 - 目录与文件：`tree(目录) == {".": Dir(), "a.json": File(字节), "link": Link(目标), …}` 是那个目录之下的整份快照，核「没有被碰过」时
   `tree(目录, stat=True)` 另带权限与修改时刻；被测代码写下的文件取字节、按 UTF-8 严格解码再与写出的文字相比，不用会转换换行的读法。
 - 人读输出里的表格与树：`parse_output(out) == [行, Table(表头, 各行), Tree(节点), …]`；只比单元格与节点的文字，不比空格数、框线与
-  引导线字符（ADR 0047 的测试约定）。
+  引导线字符（ADR 0047 的测试约定）。两种框线都认：写得出圆角框线的输出流上的圆角框线与线条字符的引导线，写不出时 textui 改用的
+  ASCII 字符（ADR 0047「渲染面单点」条）。同一份数据在两种输出流上渲染，格与标签里的文字两种输出流都写得出、标签的续行不以分支开头
+  时，解析结果相同：写不出的字符在那个输出流上是转义，解析出的是转义之后的文字；续行以那个输出流的分支开头（前面可以有引导线）时与
+  子节点分不开，读成子节点。一张表里两种框线混用时抛出 ValueError；一棵树里另一种写法出现在上一个节点的标签起点之前（引导线
+  所在的那几格）时同样抛出，从标签起点开始的文字是那个标签的续行，不论它以什么开头。表格里一格占几行、比同一行别的格矮时，补白的
+  一侧随渲染：渲染把表头底端对齐、数据行顶端对齐，表头里一格开头的空片段是补白，数据行里末尾的是补白。补白那一头的一行各格全空时
+  （表头的第一行、数据行的最后一条续行）同样抛出 ValueError：分不出是哪一格的文字以换行开头或结尾，读不成确定的值；另一头的一行各格
+  全空是各格的内容（见 `parse_table`）。
 - 比较：取回的值与期望按确切类型相等，比较函数只有这一份。Python 的值用 `typed(实际) == typed(期望)`：`False` 与 `0`、`2` 与 `2.0`、
-  枚举成员与它的字符串值、元组与列表、子类与基类都分得开，-0.0 与 0.0 也分得开，字典不比键的先后。读 JSON 用 `json_doc`（--json 的
-  整个标准输出，读回被测代码写下的 JSON 记录文件时给 `end=""`）与 `json_lines`（逐行写出的 JSON）：文本须恰是标准 JSON 值，首尾与行首
-  行尾多出的空白、重复的键、NaN 一类字面量都抛出；读出的对象直接与写出的期望相比（`json_doc(got.out) == {...}`），同样按确切类型，
-  值内部的空白、键的先后与转义的写法不比；期望里出现 JSON 没有的类型时比较抛出 TypeError 并指出位置。
+  枚举成员与它的字符串值、元组与列表、子类与基类都分得开，字典不比键的先后；浮点数按 repr 比，-0.0 与 0.0 分得开，NaN 与 NaN 相等。
+  `parse_table` 解析出的折行的格经 `typed` 时按它自己的规则比（`FoldedCell`）。读 JSON 用 `json_doc`（--json 的整个标准输出，读回被测
+  代码写下的 JSON 记录文件时给 `end=""`）与 `json_lines`（逐行写出的 JSON）：文本须恰是标准 JSON 值，首尾与行首行尾多出的空白、重复的
+  键、NaN 一类字面量都抛出；读出的对象直接与写出的期望相比（`json_doc(got.out) == {...}`、`json_lines(got.out) == [{...}, …]`），同样
+  按确切类型，值内部的空白、键的先后与转义的写法不比；比之前先查整份期望，期望里出现 JSON 没有的类型时比较抛出 TypeError 并指出位置
+  （`json_lines` 的期望是各行的值的列表，位置里带项的下标）。
 - 按要素比：输出里用例固定不了的部分（真实子进程里的时刻、耗时、随机标识）在期望里写成匹配对象，只有一种：`matching(说明, 判定)`，
   按正则整串匹配字符串的简写 `matching_text(正则)`。`typed`、`json_doc` 与 `json_lines` 的比较在期望里遇到它时把取回的那一处交给
   判定函数，返回真值即相等，判定函数抛出异常算不相等；其余部分照旧按确切类型比。它只写在期望一侧，出现在取回的值里时比较抛出
@@ -47,7 +58,7 @@
   给出的字节），结束后复原；`sys.stdin`、`sys.stdout`、`sys.stderr` 换成建在这三个描述符上的文本流，照解释器在标准流是管道、编码 UTF-8 时的做法：标准
   输出写不出的字符即抛出编码错误，标准错误把它写成反斜杠转义、按行冲出。所以经 `print`、`sys.stdout` 与 `sys.stderr`、日志写出的，
   直接写描述符 1、2 的，命令起的子进程继承这两个描述符写出的，都取得到；命令行入口对两条流做的设置（`console.escape_unencodable_output`
-  等）作用在这两个流上。执行之后两条流按 UTF-8 严格解码，解码不了即抛出。
+  等）作用在这两个流上。执行之后两条流按 UTF-8 严格解码，解码不了即抛出解码错误；它排在下面几种结束方式之后，不盖住它们（见「Ctrl-C」条）。
 - 改接的是整个进程的描述符与标准流：执行期间别的线程（用例自己的线程、命令起的线程）经这些途径写出的，同样算进这一次。各次执行按进入时
   保存的那一份复原，两次在时间上交叠时复原的先后对不上，进程的描述符、标准流与钩子会停在错的状态，所以同一时刻只容一次执行：已有一次
   没有结束（在另一个线程里，或在同一个线程里嵌套进入）时进入即抛出 RuntimeError，不动任何状态。单独使用的
@@ -60,11 +71,15 @@
   logger 的记录，`basicConfig` 见根上已有处理器、什么也不加。
 - 三条途径另核：警告（执行期间装上真实进程的缺省过滤器，被它过滤掉的不算）、线程里没有处理的异常、无处可抛的异常。真实进程把这三种写
   到标准错误上，测试进程里它们被测试框架收走，辅助不把它们写进 `err`；执行期间出现任何一条，入口返回之后辅助以 `pytest.fail` 让用例
-  失败，说明逐条列出种类、内容与出处。生产代码不经这三条途径输出（ADR 0041 决策三「往终端写字的办法是一张名单」，护栏是
+  失败，说明逐条列出种类、内容与出处，入口随后抛出了异常时末尾写出它（见「Ctrl-C」条）。生产代码不经这三条途径输出（ADR 0041 决策三「往终端写字的办法是一张名单」，护栏是
   `test_output_channels.py`）。
 - Ctrl-C（KeyboardInterrupt）从入口抛出时同样 `pytest.fail`，不中止整个测试会话；别的异常照常抛出（`lambda_exit` 与 `call_exit` 把
-  Exception 记为 `Raised`，别的 BaseException 照常抛出）。没有返回出口时（三条途径上有输出、Ctrl-C、照常抛出的异常），至此取到的两条流
-  写回测试进程的标准输出与标准错误：用例失败时测试框架显示它们，入口抛出异常时要核对两条流的用例从 capsys 读。
+  Exception 记为 `Raised`，别的 BaseException 照常抛出）。没有返回出口时（三条途径上有输出、Ctrl-C、照常抛出的异常、取回的流解不了码），
+  至此取到的两条流写回测试进程的标准输出与标准错误：用例失败时测试框架显示它们，入口抛出异常时要核对两条流的用例从 capsys 读。解不了码
+  的那一条写回的是一行说明，写明它不是 UTF-8、有多少字节，Ctrl-C 那一句说明里同样这样写它。几种同时出现时按三条途径、Ctrl-C、照常
+  抛出的异常、解码错误的先后结束；排在前面的那一种报出时，后面几种的事实仍看得到：三条途径的说明末尾写出入口随后抛出的异常，解不了码
+  的流写回的是那一行说明。`call_exit` 与 `lambda_exit` 记进 `Raised` 的异常不在这几种之中，它的事实同样留在报出的失败里：三条途径的
+  说明末尾照样写出「入口随后抛出」它；出口因为流解不了码交不出来时，抛出的解码错误以它为起因（`__cause__` 就是那个异常），用例从那里取。
 - 执行到某一步时已经写出了什么：布置的替身里调用 `written_so_far()`，读而不取走。它先冲出标准输出的缓冲再读，所以调用过它的那一次
   执行里，标准输出上 Python 写出的与子进程继承描述符写出的先后不再与真实进程相同：要核这个先后的用例不调用它。
 - 标准流之上的替身：执行之前或执行期间有替身装在某个标准流之上（`StreamLayer`，如 `_inline_children` 按线程分流的流）时，辅助不换掉
@@ -73,9 +88,10 @@
 取不到的：入口返回之后才写出的（仍在执行的线程与子进程、atexit 登记的函数、解释器退出时的收尾），入口返回之后的垃圾回收里无处可抛的
 异常，以及名单之外的两种：模块导入时取走留用的标准流写出的，经 `sys.__stdout__`、`sys.__stderr__` 写出而到入口返回之后才冲出的。
 不在保证之内的：辅助按仓库的 pytest 配置执行，带改根 logger 级别的选项（`--log-level`、`log_level`）执行测试时，执行期间根 logger 的
-级别不是真实进程的缺省。同一条用例里先后几次执行之间延续的状态，辅助不清理：辅助只复原根 logger 的处理器与级别，别的 logger 上留下的
-处理器、级别与 `propagate` 延续到这条用例里的下一次执行（各包共用的测试环境在每条用例结束之后把各 logger 复原，见
-`_test_environment.py`）；生产代码模块级的缓存同样不由辅助清理，由各包共用的测试环境逐条用例清（`compose._CAPABILITIES_CACHE`、
+级别不是真实进程的缺省。标准输出的缓冲大小与真实进程不同：辅助的缓冲是 `io.DEFAULT_BUFFER_SIZE`（3.13 上 8192 字节），真实进程按管道
+的块大小，所以 Python 经标准输出累计写出超过辅助的缓冲、又有子进程继承描述符写标准输出时，两者在出口里的先后不在保证之内。同一条用例
+里先后几次执行之间延续的状态，辅助不清理：辅助只复原根 logger 的处理器与级别，别的 logger 上留下的处理器、级别与 `propagate`
+延续到这条用例里的下一次执行（各包共用的测试环境在每条用例结束之后把各 logger 复原，见 `_test_environment.py`）；生产代码模块级的缓存同样不由辅助清理，由各包共用的测试环境逐条用例清（`compose._CAPABILITIES_CACHE`、
 `compose._nova_act_timeout_cached` 与 `subprocess_engine._scope_colors`，见 `_test_environment.py` 的 `module_caches_cleared`）。
 不仿真的：入口之外的那一段进程，即入口脚本、未捕获异常的回溯与退出码（这里以异常抛给用例），以及真实进程把退出码截成低 8 位（这里原样
 给出 SystemExit 带的整数）；`lambda_exit` 记下带异常的日志记录时就释放那个异常回溯里已经结束的各帧的局部变量，真实进程里它们留到处理
@@ -91,6 +107,7 @@
 """
 from __future__ import annotations
 
+import collections.abc
 import contextlib
 import dataclasses
 import inspect
@@ -209,15 +226,43 @@ def _unhold(holder: _Holder) -> None:
         _HOLDERS.remove(holder)
 
 
+class _Captured(NamedTuple):
+    """一次执行结束时取到的一条流：哪一条（标准输出或标准错误）与它的全部字节。按 UTF-8 严格解码，不做替换。"""
+    stream: str
+    data: bytes
+
+    def text(self) -> str:
+        """全文；含不是 UTF-8 的字节时抛出 UnicodeDecodeError。"""
+        return self.data.decode("utf-8")
+
+    def decodable(self) -> bool:
+        try:
+            self.text()
+        except UnicodeDecodeError:
+            return False
+        return True
+
+    def shown(self) -> str:
+        """说明里怎样写它（接在流的名字之后）：解得了码时是全文的 repr，解不了时写明它不是 UTF-8、有多少字节。"""
+        return f"是 {self.text()!r}" if self.decodable() else f"不是 UTF-8 的文字（共 {len(self.data)} 个字节）"
+
+    def written_back(self, helper: str) -> str:
+        """不返回出口时写回测试进程的文字：解得了码时是全文，解不了时是写明这一点的一行（字节写回测试框架的捕获会使它读不出）。"""
+        if self.decodable():
+            return self.text()
+        return f"（{helper} 取到的{self.stream}不是 UTF-8 的文字，共 {len(self.data)} 个字节）\n"
+
+
 class _Stdio:
-    """执行期间的三个描述符与三个标准流（见模块头）。退出之后 `out`、`err` 是两条流的全文（按 UTF-8 严格解码）。
+    """执行期间的三个描述符与三个标准流（见模块头）。退出之后 `captured` 是两条流的全部字节（标准输出、标准错误），解码留给
+    `_exit_streams`：解码错误排在别的几种失败之后（见模块头「Ctrl-C」条）。
 
     改接的是整个进程的状态，按「进入时保存的那一份」复原：进入时先经 `_hold` 登记，与别的段交叠时即抛出 RuntimeError，不动任何状态；
     复原之后才撤下登记。"""
 
     def __init__(self, helper: str, stdin: bytes | None) -> None:
         self._helper, self._stdin = helper, stdin
-        self.out = self.err = ""
+        self.captured: tuple[_Captured, _Captured] = (_Captured("标准输出", b""), _Captured("标准错误", b""))
 
     def __enter__(self) -> "_Stdio":
         self._holder = _hold(self._helper, self)
@@ -283,7 +328,7 @@ class _Stdio:
                 self._restore_descriptors()
             finally:
                 _unhold(self._holder)   # 复原之后才让下一段进入
-        self.out, self.err = (data.decode("utf-8") for data in captured)
+        self.captured = (_Captured("标准输出", captured[0]), _Captured("标准错误", captured[1]))
 
 
 def written_so_far() -> tuple[str, str]:
@@ -368,7 +413,10 @@ def _where(tb: Any) -> str:
 
 
 def _described(exc_type: Any, exc: BaseException | None) -> str:
-    return f"{getattr(exc_type, '__name__', exc_type)}: {exc}" if exc is not None else str(getattr(exc_type, "__name__", exc_type))
+    """说明里怎样写一个异常：「类型名: 整句」；没有异常对象或整句为空（`KeyboardInterrupt()` 一类）时只写类型名。"""
+    name = str(getattr(exc_type, "__name__", exc_type))
+    message = "" if exc is None else str(exc)
+    return f"{name}: {message}" if message else name
 
 
 class _Routes:
@@ -408,41 +456,55 @@ class _Routes:
         self.found.append(f"无处可抛的异常 {_described(unraisable.exc_type, unraisable.exc_value)}（{head}；出处 "
                           f"{_where(unraisable.exc_traceback)}）")
 
-    def fail_if_any(self, helper: str, raised: BaseException | None) -> None:
+    def fail_if_any(self, helper: str, then: BaseException | None) -> None:
+        """三条途径上有输出时让用例失败。`then` 是入口随后抛出的异常（照常抛出的，或函数一类入口记进出口的），说明的末尾写出它。"""
         if not self.found:
             return
         import pytest
 
-        after = "" if raised is None else f"\n入口随后抛出 {_described(type(raised), raised)}。"
+        after = "" if then is None else f"\n入口随后抛出 {_described(type(then), then)}。"
         pytest.fail(f"{helper} 执行期间，入口经警告、线程里没有处理的异常或无处可抛的异常写出了 {len(self.found)} 条输出；真实进程把"
                     "它们写到标准错误上，这里不计入标准错误，用例因此失败：\n"
                     + "\n".join(f"- {item}" for item in self.found) + after)
 
 
-def _end_without_an_exit(helper: str, raised: BaseException | None, routes: _Routes, stdio: _Stdio) -> None:
-    """入口没有正常结束、或三条途径上有输出时，不返回出口：至此取到的两条流写回测试进程的标准输出与标准错误（用例失败时测试框架显示
-    它们；入口抛出异常时要核对两条流的用例从 capsys 读），再按三条途径、Ctrl-C、别的异常的先后让用例失败或抛出。"""
-    if raised is None and not routes.found:
-        return
-    sys.stdout.write(stdio.out)
-    sys.stderr.write(stdio.err)
-    routes.fail_if_any(helper, raised)
+def _exit_streams(helper: str, raised: BaseException | None, recorded: BaseException | None, routes: _Routes,
+                  stdio: _Stdio) -> tuple[str, str]:
+    """一次执行结束之后的两条流：入口正常结束、三条途径上没有输出、两条流都是 UTF-8 时返回 (标准输出全文, 标准错误全文)。`raised` 是
+    入口照常抛出的异常，`recorded` 是函数一类入口记进出口的异常，没有时都是 None。
+
+    否则不返回出口：至此取到的两条流写回测试进程，再让用例失败或抛出。写回什么、几种失败的先后，与 `recorded` 怎样作为解码错误的起因，
+    见模块头「Ctrl-C」条。"""
+    out, err = stdio.captured
+    if raised is None and not routes.found and out.decodable() and err.decodable():
+        return out.text(), err.text()
+    sys.stdout.write(out.written_back(helper))
+    sys.stderr.write(err.written_back(helper))
+    routes.fail_if_any(helper, raised if raised is not None else recorded)
     if isinstance(raised, KeyboardInterrupt):
         import pytest
 
         pytest.fail(f"{helper} 执行的入口没有在自己之内处理 Ctrl-C：KeyboardInterrupt 从入口抛出（真实进程这时打出回溯、以 SIGINT 结束）。"
-                    f"至此的标准输出是 {stdio.out!r}，标准错误是 {stdio.err!r}")
+                    f"至此的标准输出{out.shown()}，标准错误{err.shown()}")
     if raised is not None:
         raise raised
+    try:
+        return out.text(), err.text()   # 有一条解不了码：先解的标准输出、再标准错误
+    except UnicodeDecodeError as exc:
+        if recorded is None:
+            raise
+        raise exc from recorded
 
 
 def _execute(helper: str, stdin: bytes | None, entry: Callable[[], Any], *, log: logging.Handler | None = None,
-             finish: Callable[[Any, io.TextIOWrapper], Any] | None = None) -> tuple[Any, str, str]:
+             finish: Callable[[Any, io.TextIOWrapper], Any] | None = None, records: bool = False) -> tuple[Any, str, str]:
     """各执行入口共用的一次执行（取法与规则见模块头）：在辅助的描述符与标准流上、摘掉测试框架的日志处理器、另核三条途径，调用一次
     `entry()`。`log` 给出时执行期间挂在根 logger 上。`entry` 正常返回时，`finish(返回值, 辅助的标准错误)` 在两条流复原之前执行（命令行
-    一类入口在这里把文字形态的退出值写到标准错误），返回值换成它的结果。返回 (返回值, 标准输出全文, 标准错误全文)；没有返回出口时按
-    `_end_without_an_exit` 让用例失败或抛出。"""
+    一类入口在这里把文字形态的退出值写到标准错误），返回值换成它的结果。`records` 为真时（函数一类入口）`entry` 抛出的 Exception 记进
+    出口，返回值是它的 `Raised`；别的异常照常交给 `_exit_streams`。返回 (返回值, 标准输出全文, 标准错误全文)；没有返回出口时按
+    `_exit_streams` 让用例失败或抛出。"""
     raised: BaseException | None = None
+    recorded: BaseException | None = None
     returned: Any = None
     with _Stdio(helper, stdin) as stdio:
         with logging_without_test_handlers(), _Routes() as routes:
@@ -450,12 +512,15 @@ def _execute(helper: str, stdin: bytes | None, entry: Callable[[], Any], *, log:
                 logging.getLogger().addHandler(log)
             try:
                 returned = entry()
-            except BaseException as exc:  # noqa: BLE001 —— 复原之后再交给 `_end_without_an_exit` 分流
-                raised = exc
+            except BaseException as exc:  # noqa: BLE001 —— 复原之后再交给 `_exit_streams` 分流
+                if records and isinstance(exc, Exception):   # 在执行期间取 `Raised`：释放各帧引起的终结器也在执行期间执行（见 `Raised.of`）
+                    returned, recorded = Raised.of(exc), exc
+                else:
+                    raised = exc
         if raised is None and finish is not None:
             returned = finish(returned, stdio.stderr)
-    _end_without_an_exit(helper, raised, routes, stdio)
-    return returned, stdio.out, stdio.err
+    out, err = _exit_streams(helper, raised, recorded, routes, stdio)
+    return returned, out, err
 
 
 # ── 命令行与别的 main(argv) 入口 ──────────────────────────────────────────────
@@ -657,7 +722,7 @@ def call_exit(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> CallExit:
     """
     if not callable(fn):
         raise TypeError(f"call_exit 的第一个参数须是可调用的函数，给出的是 {fn!r}")
-    value, out, err = _execute("call_exit", None, lambda: outcome(fn, *args, **kwargs))
+    value, out, err = _execute("call_exit", None, lambda: fn(*args, **kwargs), records=True)
     return CallExit(value, out, err)
 
 
@@ -709,7 +774,7 @@ def lambda_exit(handler: Callable[..., Any], *args: Any, **kwargs: Any) -> Lambd
     ["skip: run run-1 的……"], [], [])`
     """
     log = _LambdaLog()
-    value, out, err = _execute("lambda_exit", None, lambda: outcome(handler, *args, **kwargs), log=log)
+    value, out, err = _execute("lambda_exit", None, lambda: handler(*args, **kwargs), log=log, records=True)
     return LambdaExit(value, _lines(out), _lines(err), list(log.records))
 
 
@@ -725,16 +790,22 @@ class WorkerExit(NamedTuple):
 # 起 worker 子进程时从测试进程继承的环境变量：解释器与模块的位置、语言与临时目录。其余（AWS 凭证、区域、RUN_ID……）由用例显式给出，
 # 结果不随执行测试的机器上设了什么而变
 _INHERITED_ENV = ("PATH", "PYTHONPATH", "PYTHONHOME", "HOME", "TMPDIR", "LANG", "LC_ALL", "SYSTEMROOT", "VIRTUAL_ENV")
+# AWS SDK 缺省读的配置文件与凭证文件：`~/.aws/config`、`~/.aws/credentials`，与 botocore 另读的 boto 配置（`~/.boto`、`/etc/boto.cfg`）。
+# HOME 是继承的，子进程里的 SDK 因此读得到执行测试的机器上的区域与凭证，所以都指向空设备（测试进程里同一组指向空文件，见
+# `_test_environment.py` 的 `_no_real_aws_credentials`）
+_AWS_FILES = ("AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "BOTO_CONFIG")
 
 
 def worker_env(**extra: str | None) -> dict[str, str]:
-    """起 worker 子进程用的环境：只继承 `_INHERITED_ENV`，关掉 EC2 实例元数据的凭证查询（不连网络），再加上 extra；extra 里值为
-    None 的键去掉。
+    """起 worker 子进程用的环境：只继承 `_INHERITED_ENV`，关掉 EC2 实例元数据的凭证查询（不连网络），AWS 的配置文件、凭证文件与 boto
+    配置指向空设备（`_AWS_FILES`：子进程里的 SDK 读不到 HOME 下 `.aws`、`.boto` 里的区域与凭证），再加上 extra；extra 给出的键以它为准，
+    值为 None 的键去掉。
 
     例：`worker_env(RUN_ID="run-1", AWS_REGION="us-east-1", HOME=str(tmp_path))`
     """
     env = {k: v for k, v in os.environ.items() if k in _INHERITED_ENV}
     env["AWS_EC2_METADATA_DISABLED"] = "true"
+    env.update(dict.fromkeys(_AWS_FILES, os.devnull))
     for k, v in extra.items():
         if v is None:
             env.pop(k, None)
@@ -769,16 +840,21 @@ def _same(actual: Any, expected: Any) -> bool:
     """`typed` 的那一层相等，actual 是取回的值、expected 是期望：两边的确切类型相同（子类不认）且各部分按同一规则相等。期望里的匹配对象
     （`matching`、`matching_text`）把 actual 里对应的那一处交给它的判定函数；匹配对象出现在 actual 里即抛出 TypeError。数据类比全部字段
     （声明为不参与相等的也比）；字典比键的集合与各值，键也按确切类型比，不比键的先后；列表、元组与具名元组按序比（`Raised` 是具名元组，
-    它带着的异常本体不是一项，不在比较之内）；集合的元素按确切类型配对；浮点数比 repr（同一个值只有一种 repr，-0.0 与 0.0 的不同）；
-    其余的值类型相同之后按 `==` 比。嵌在 actual 里的比较对象（如 `json_doc` 读出的值）按它自己的规则比，嵌在期望里的取它包着的值。"""
+    它带着的异常本体不是一项，不在比较之内）；集合的元素按确切类型配对；浮点数比 repr（同一个值只有一种 repr，-0.0 与 0.0 的不同，NaN 与
+    NaN 的相同）；其余的值类型相同之后按 `==` 比。嵌在 actual 里的比较对象（如 `json_doc` 读出的值）按它自己的规则比，嵌在期望里的取它
+    包着的值。`parse_table` 解析出的折行的格（`FoldedCell`）按它自己的规则比：期望是确切的 str 时，放进同样宽的列里折出同样的各行即相等；
+    期望里的匹配对象拿到的是这一格的文字（`FoldedCell` 推回的那一种读法，确切类型是 str）。"""
     if isinstance(actual, _Matching):
         raise TypeError(f"按要素比的匹配对象 {actual!r} 只写在期望一侧，这里出现在取回的值里")
     if isinstance(expected, _Matching):
-        return expected.holds_for(_unwrapped(actual))
+        judged = _unwrapped(actual)
+        return expected.holds_for(str(judged) if isinstance(judged, FoldedCell) else judged)
     if isinstance(actual, _Typed):
         return type(actual).__eq__(actual, expected)
     if isinstance(expected, _Typed):
         return _same(actual, expected.value)
+    if isinstance(actual, FoldedCell):
+        return (type(expected) is str or isinstance(expected, FoldedCell)) and FoldedCell.__eq__(actual, expected)
     if type(actual) is not type(expected):
         return False
     if dataclasses.is_dataclass(actual) and not isinstance(actual, type):
@@ -821,9 +897,11 @@ class _Typed:
 
 def typed(value: Any) -> _Typed:
     """包成按确切类型比的对象：`None`、`bool`、`int`、`float`、`str`、`Decimal`、枚举成员各不相等（`False` 与 `0`、`2` 与 `2.0`、
-    `Status.PASSED` 与 `"passed"` 都分得开），浮点数按值比并分出 -0.0；字典、列表、元组、具名元组、集合与数据类逐层比，每一层取确切的
-    类型，子类不认；字典不比键的先后。Python 的普通相等把前面这些都算相等，读回的记录被改写了类型时照不出。包着的是取回的值，另一边是
-    期望：期望里按要素比的部分写成 `matching` 或 `matching_text`，交给它判定。
+    `Status.PASSED` 与 `"passed"` 都分得开），浮点数按 repr 比：分出 -0.0，NaN 与 NaN 相等（普通的相等里两个 NaN 不等）；字典、列表、
+    元组、具名元组、集合与数据类逐层比，每一层取确切的类型，子类不认；字典不比键的先后。Python 的普通相等把前面这些不同类型的值都算相等，
+    读回的记录被改写了类型时照不出。
+    `parse_table` 解析出的折行的格按它自己的规则比（见 `_same`），所以 `typed(parse_table(text, folded=…)) == Table(…)` 照常可用。包着的是
+    取回的值，另一边是期望：期望里按要素比的部分写成 `matching` 或 `matching_text`，交给它判定。
 
     例：`assert typed(store.load_run_state(run_id)) == typed(RunState(...))`。另一边不包时同样按这一层比：`typed(实际) == 期望`。
     """
@@ -918,6 +996,27 @@ class _JsonValue(_Typed):
         return _same(self.value, expected)
 
 
+class _JsonLines(_JsonValue, collections.abc.Sequence):
+    """`json_lines` 读出的各行。与写出的期望（各行的值的列表）相比时同 `json_doc` 读出的值：先查整份期望，出现 JSON 没有的类型即抛出
+    TypeError、路径里带项的下标（`期望[1]['a']`），再按 `typed` 那一层比。期望是 list 之外的序列（元组）同样抛出：读出的一侧只是列表。
+
+    仍是列表的样子：它是一个 `collections.abc.Sequence`，`len`、下标、遍历、`in` 与 `index` 照常可用，取到的每一项是那一行读出的值
+    （`json_doc` 读出的那种比较对象，同样按确切类型比），切片仍是这种对象；读出的普通值的列表在 `.value`。是 Sequence 也使比较失败时
+    pytest 照序列的规则指出第几项不同。"""
+    __slots__ = ()
+
+    def __len__(self) -> int:
+        return len(self.value)
+
+    def __iter__(self):
+        return (_JsonValue(item) for item in self.value)
+
+    def __getitem__(self, index: int | slice) -> _JsonValue:
+        if isinstance(index, slice):
+            return _JsonLines(self.value[index])
+        return _JsonValue(self.value[index])
+
+
 _JSON_WHITESPACE = " \t\n\r"
 
 
@@ -948,10 +1047,12 @@ def _shown(text: str) -> str:
     return repr(text) if len(text) <= 400 else f"{text[:200]!r} …… {text[-200:]!r}"
 
 
-def json_lines(text: str) -> list[_JsonValue]:
-    """把一段逐行写 JSON 的输出（事件、自述、记录）读成值的列表：每一行恰是一个完整的标准 JSON 值，行首与行尾不许有空白（回车也算）；
-    空行、不是 JSON 的行、NaN 一类字面量、对象里重复的键与没有以换行结尾的末行都抛出 ValueError（不跳过）。列表的每一项与写出的期望
-    按确切类型比，同 `json_doc`。Midscene 一侧的 `jsonLines`（engines/midscene/testing/worker-exit.mts）是同一种读法。
+def json_lines(text: str) -> _JsonLines:
+    """把一段逐行写 JSON 的输出（事件、自述、记录）读成各行的值：每一行恰是一个完整的标准 JSON 值，行首与行尾不许有空白（回车也算）；
+    空行、不是 JSON 的行、NaN 一类字面量、对象里重复的键与没有以换行结尾的末行都抛出 ValueError（不跳过）。读出的对象直接与写出的期望
+    （各行的值的列表）相比，同 `json_doc`：先查整份期望，再按确切类型逐项比；它是一个序列，`len`、下标与遍历照常（见 `_JsonLines`）。
+    Midscene 一侧的 `jsonLines`（engines/midscene/testing/worker-exit.mts）是同一种读法：跨语言夹具
+    engines/fixtures/json-lines-cases.json 的每一条，两侧接受与否相同、接受时读出的值相同。
 
     例：`assert json_lines(exit.out) == [{"type": "scope_done", "scopeId": "unknown", ...}]`
     """
@@ -960,10 +1061,10 @@ def json_lines(text: str) -> list[_JsonValue]:
     values = []
     for i, line in enumerate(_lines(text), 1):
         try:
-            values.append(_one_value(line))
+            values.append(_one_value(line).value)
         except ValueError as exc:
             raise ValueError(f"第 {i} 行不是一个完整的 JSON 值（{exc}）：{line!r}") from None
-    return values
+    return _JsonLines(values)
 
 
 def json_doc(text: str, *, end: str = "\n") -> _JsonValue:
@@ -1285,8 +1386,13 @@ def file_ops(root: str | os.PathLike):
     改权限、改时间），目标是描述符所指的目录接上这个名字（最后一级之前的符号链接照系统的做法解析，最后一级不跟随）；路径参数本身是描述符
     时（列举、截断、改权限、改时间），目标是描述符所指的那一项。目标落在 root 之下、或描述符查不出指向哪里（这个平台查不出，或描述符
     已不可用）时：这次操作抛出 `DescriptorRelativeOperation`、不执行，用例在 with 块结束时失败（被观察的代码把这个异常吞掉也一样）；
-    不按当前目录解析那个名字。目标在别处的照常执行、不记（shutil.rmtree 删别处的目录就是这样的操作）；改名与建链接的另一端在 root 之下
-    时这一次照常记下，按描述符给出的那一端写成目标的绝对路径。名字是绝对路径时目录描述符不起作用，照普通的操作记。
+    不按当前目录解析那个名字。目标在别处的照常执行、不记（shutil.rmtree 删别处的目录就是这样的操作；删 root 之下的目录时它按描述符
+    列举，被拒绝）；改名与建链接的另一端在 root 之下时这一次照常记下，按描述符给出的那一端写成目标的绝对路径。名字是绝对路径时目录描述符
+    不起作用，照普通的操作记。
+
+    看不到、用例也不失败的两种落点（都因为路径按给出的名字认）：经 root 之外、指向 root 之下的符号链接按名字读、写、删 root 下的文件，
+    名字在 root 之外，不记；用观察开始之前取走的 `os.open` 引用（如 `opener = os.open` 之后的 `opener(名字, …, dir_fd=…)`）做带 `dir_fd`
+    的打开，它绕过观察期间换上的守卫，审计事件里没有目录描述符，名字按当前目录解析，不在 root 之下时不记。
 
     例：`with file_ops(reports) as ops: got = cli_exit([...])` …… `assert ops == [FileOp("opendir", ".", "O_RDONLY"),
     FileOp("scandir", "."), FileOp("open", "r1/run_meta.json", "O_RDONLY")]`
@@ -1506,8 +1612,27 @@ class Tree(NamedTuple):
 
 
 _ANSI = re.compile(r"\x1b\[")
-_GUIDES = ("│   ", "    ")      # 节点下方的竖线与空白，各占 4 格
-_BRANCHES = ("├── ", "└── ")    # 引出一个节点
+
+
+class _Frames(NamedTuple):
+    """表格框线与树引导线的一种写法。`textui` 在写得出圆角框线的输出流上用圆角框线与线条字符的引导线，写不出时改用 ASCII 字符（ADR 0047
+    「渲染面单点」条），表格与树各自判断。表格的三条横线各写成 (左端, 竖线处, 右端)，竖线处为 None 的横线（ASCII 的上框与下框）只在
+    两端有字符，竖线的位置取自表头下的分隔线；`horizontal` 是横线，`bar` 是行里的竖线。树的 `guides` 是节点下方的竖线与空白，
+    `branches` 引出一个节点，各占 4 格。"""
+    top: tuple[str, str | None, str]
+    head: tuple[str, str, str]
+    bottom: tuple[str, str | None, str]
+    horizontal: str
+    bar: str
+    guides: tuple[str, str]
+    branches: tuple[str, str]
+
+
+_ROUNDED = _Frames(("╭", "┬", "╮"), ("├", "┼", "┤"), ("╰", "┴", "╯"), "─", "│", ("│   ", "    "), ("├── ", "└── "))
+_ASCII = _Frames(("+", None, "+"), ("|", "+", "|"), ("+", None, "+"), "-", "|", ("|   ", "    "), ("+-- ", "`-- "))
+_ALL_BRANCHES = _ROUNDED.branches + _ASCII.branches
+_TREE_PREFIXES = tuple(dict.fromkeys(_ROUNDED.guides + _ASCII.guides + _ALL_BRANCHES))   # 树里除根以外的每一行以其中之一开头
+_ASCII_BORDER = re.compile(r"\+-+\+")   # ASCII 表格的上框与下框（两者相同）
 
 
 def _check_plain(text: str) -> None:
@@ -1521,23 +1646,26 @@ def _cell_size(ch: str) -> int:
     return get_character_cell_size(ch)
 
 
-def _columns_of(border: str, left: str, mid: str, right: str) -> list[int]:
-    """一条横线（上框、表头下的分隔线、下框）里竖线所在的位置（按格计）。框线字符都占一格。"""
-    if not (border.startswith(left) and border.endswith(right)) or set(border[1:-1]) - {"─", mid}:
+def _columns_of(border: str, ends: tuple[str, str | None, str], horizontal: str) -> list[int]:
+    """一条横线（上框、表头下的分隔线、下框）里竖线所在的位置（按格计）：`ends` 是这条横线的 (左端, 竖线处, 右端)，竖线处为 None 时只有
+    两端。框线字符都占一格。"""
+    left, mid, right = ends
+    inner = {horizontal} if mid is None else {horizontal, mid}
+    if len(border) < 2 or not (border.startswith(left) and border.endswith(right)) or set(border[1:-1]) - inner:
         raise ValueError(f"不是表格的框线：{border!r}")
     return [i for i, ch in enumerate(border) if ch in (left, mid, right)]
 
 
-def _split_row_line(line: str, columns: list[int]) -> list[str]:
-    """表格的一行文字按竖线的位置（按格计）切成各格，去掉每格两侧各一格的留白与行尾的补白。竖线不在框线对应的位置即抛出
-    ValueError（格里的文字本身含竖线时也照得出来）。"""
+def _split_row_line(line: str, columns: list[int], bar: str) -> list[str]:
+    """表格的一行文字按竖线的位置（按格计）切成各格，去掉每格两侧各一格的留白与行尾的补白。竖线 `bar` 不在框线对应的位置即抛出
+    ValueError；格里的文字本身含竖线时，它不在那些位置上，照样是格里的文字。"""
     cells: list[str] = []
     pos, current = 0, ""
     expect = iter(columns)
     border = next(expect)
     for ch in line:
         if pos == border:
-            if ch != "│":
+            if ch != bar:
                 raise ValueError(f"第 {pos} 格应是竖线：{line!r}")
             if pos != columns[0]:
                 if not (current.startswith(" ") and current.endswith(" ")):
@@ -1613,9 +1741,15 @@ class FoldedCell(str):
     __hash__ = str.__hash__
 
 
-def _merge_cell(fragments: list[str], width: int, folded: bool) -> str:
-    while len(fragments) > 1 and fragments[-1] == "":
-        fragments = fragments[:-1]                          # 同一行别的格更高时，这一格下方的补白
+def _merge_cell(fragments: list[str], width: int, folded: bool, padded_above: bool) -> str:
+    """一格在一组行里的各个片段合回格里的文字。同一行别的格更高时，这一格在补白一侧的空片段是补白：`padded_above` 为真（表头，渲染
+    把它底端对齐）时补白在上方，否则（数据行，顶端对齐）在下方；另一侧的空片段是格里的空行。"""
+    if padded_above:
+        while len(fragments) > 1 and fragments[0] == "":
+            fragments = fragments[1:]
+    else:
+        while len(fragments) > 1 and fragments[-1] == "":
+            fragments = fragments[:-1]
     if not fragments:
         return ""
     if not folded:
@@ -1623,41 +1757,73 @@ def _merge_cell(fragments: list[str], width: int, folded: bool) -> str:
     return FoldedCell(fragments, width)
 
 
+def _table_frames(top: str) -> _Frames:
+    """一张表的框线是哪种写法，按上框的第一个字符认：「╭」是圆角框线，「+」是 ASCII 框线；都不是时抛出 ValueError。"""
+    for frames in (_ROUNDED, _ASCII):
+        if top.startswith(frames.top[0]):
+            return frames
+    raise ValueError(f"不是表格的框线：{top!r}")
+
+
 def _table_from_lines(lines: list[str], folded: Sequence[int]) -> Table:
+    """一张表的各行（上框到下框）解析成 `Table`。框线按上框认出写法，之后的分隔线、下框与各行的竖线都须是同一种：混用时对不上，抛出
+    ValueError。"""
     if len(lines) < 3:
         raise ValueError(f"不是表格：{lines!r}")
-    columns = _columns_of(lines[0], "╭", "┬", "╮")
-    widths = [right - left - 3 for left, right in zip(columns, columns[1:])]  # 去掉竖线自己与两侧各一格的留白
-    try:
-        sep = next(i for i, ln in enumerate(lines) if ln.startswith("├"))
-    except StopIteration:
-        raise ValueError("表格没有表头下的分隔线") from None
-    if _columns_of(lines[sep], "├", "┼", "┤") != columns or _columns_of(lines[-1], "╰", "┴", "╯") != columns:
+    frames = _table_frames(lines[0])
+    top = _columns_of(lines[0], frames.top, frames.horizontal)
+    sep = next((i for i, ln in enumerate(lines) if ln.startswith(frames.head[0] + frames.horizontal)), None)
+    if sep is None:
+        raise ValueError("表格没有表头下的分隔线")
+    columns = _columns_of(lines[sep], frames.head, frames.horizontal)
+    edges = columns if frames.top[1] is not None else [columns[0], columns[-1]]   # 只在两端有字符的上下框
+    if top != edges or _columns_of(lines[-1], frames.bottom, frames.horizontal) != edges:
         raise ValueError("表格的几条框线不对齐")
+    widths = [right - left - 3 for left, right in zip(columns, columns[1:])]  # 去掉竖线自己与两侧各一格的留白
 
-    def merge(group: list[list[str]]) -> list[str]:
-        return [_merge_cell([cells[i] for cells in group], widths[i], i in folded) for i in range(len(widths))]
+    def merge(group: list[list[str]], *, in_header: bool, ambiguous: str) -> list[str]:
+        # 补白所在的那一头（表头在上、数据行在下）各格全空：渲染出来看得见，却分不出属于哪一格；当作补白略去，它就从解析结果里消失，
+        # 所以以 ambiguous 抛出（见 parse_table）。另一头各格全空是各格的内容，照常合回。
+        if len(group) > 1 and not any(group[0] if in_header else group[-1]):
+            raise ValueError(ambiguous)
+        return [_merge_cell([cells[i] for cells in group], widths[i], i in folded, in_header) for i in range(len(widths))]
 
-    header = merge([_split_row_line(ln, columns) for ln in lines[1:sep]])
+    header = merge([_split_row_line(ln, columns, frames.bar) for ln in lines[1:sep]], in_header=True,
+                   ambiguous="表格的表头里，文字之上有一行各格全空：分不出是哪一格的文字以换行开头，读不成确定的值")
     rows: list[list[list[str]]] = []
     for ln in lines[sep + 1:-1]:
-        cells = _split_row_line(ln, columns)
+        cells = _split_row_line(ln, columns, frames.bar)
         if cells[0]:
             rows.append([cells])
         elif rows:
             rows[-1].append(cells)                          # 第一格空着：上一行的格在这里折到了下一行
         else:
             raise ValueError(f"表格的第一行第一格是空的：{ln!r}")
-    return Table(header, [merge(group) for group in rows])
+    return Table(header, [merge(group, in_header=False, ambiguous=f"表格的第 {n} 行（第一格是 {group[0][0]!r}）之下有一行各格全空："
+                                "分不出是哪一格的文字以换行结尾，读不成确定的值") for n, group in enumerate(rows, 1)])
 
 
 def parse_table(text: str, *, folded: Sequence[int] = ()) -> Table:
-    """把 `textui.render_table` 渲染出的一张表解析成 `Table(表头各格, 各行各格)`：只取格里的文字，不看空格数与框线。
+    """把 `textui.render_table` 渲染出的一张表解析成 `Table(表头各格, 各行各格)`：只取格里的文字，不看空格数与框线。两种框线都认：写得出
+    圆角框线的输出流上的圆角框线，与写不出时的 ASCII 框线（上下框只在两端有「+」，竖线的位置取自表头下的分隔线）；同一份数据在两种
+    输出流上渲染，格里的文字两种输出流都写得出时解析出的 `Table` 相同（写不出的字符在那个输出流上是转义，解析出的是转义之后的文字）。
+    一张表里两种框线混用时抛出 ValueError。
 
     一格占几行时合回一格：不在 `folded` 里的列，各行之间以换行连接（格里的文字本身带换行；标准输出不是终端时表不折行，测试里渲染的
     表都是这样）。`folded` 列出按终端宽度在格内折过行的列（render_table 的 wrap 里、且这张表确实比它不折行时窄），这些列的格是
     `FoldedCell`：长词在列宽处折断的接回，在空白处换的行补回一个空格，放得下而另起的行是原有的换行；与期望的字符串比较时，期望放进
     同样宽的列里折出同样的各行即算相等（折行之后渲染相同的几种写法从输出里分不出来，见 FoldedCell）。
+
+    一格比同一行别的格矮时，补白在哪一头随渲染：渲染把表头底端对齐、数据行顶端对齐。两种行按同一条规则读，只是两头对调：
+    - 补白那一头（表头在上方，数据行在下方）：一格在这一头的空片段是补白，不进格里的文字。这一头的那一行各格全空时，分不出它属于哪一格
+      的文字，抛出 ValueError，不当作补白略去（略去会让渲染出来看得见的空行从解析结果里消失）：表头的第一行各格全空时分不出是哪一格的
+      文字以换行开头，数据行的最后一条续行各格全空时分不出是哪一格的文字以换行结尾（被测代码让某一格以换行结尾时就是这样）。
+    - 另一头（表头在下方，数据行在上方）：空片段是格里的空行，这一头的那一行各格全空时是各格的内容，表头的最后一行各格全空读成各格末尾
+      的换行。数据行的第一行第一格不空（见下「前提」），这一头不会全空：各格都以换行开头的数据行，渲染出来与上一行各格以换行结尾相同，
+      按上一行的规则抛出（它是第一行时，按第一格空着的首行抛出）。
+    - 夹在有字的行之间、各格全空的一行，是有字的那几格里的空行。
+    渲染出来相同的几种文字读成补白一侧不带换行的那一种：同一行有更高的格时，数据行里的 "a" 与 "a\\n"、表头里的 "a" 与 "\\na" 渲染相同，
+    读成 "a"，整格没有字的格与只含换行的格渲染相同，读成 ""。
 
     前提：每一行的第一格只占一行且不空（各渲染点的第一列都是不折行的标识列），第一格空着的一行是上一行的格折下来的。表格之外不能有
     别的行；末尾可以带一个换行。不是这个形态的文字抛出 ValueError。
@@ -1668,20 +1834,36 @@ def parse_table(text: str, *, folded: Sequence[int] = ()) -> Table:
     return _table_from_lines(_lines(text), folded)
 
 
+def _tree_frames(lines: list[str]) -> _Frames:
+    """一棵树用的是哪种引导线：根之后第一个引出节点的行所用的那一种（只有根时两种都一样）。"""
+    for line in lines[1:]:
+        for frames in (_ROUNDED, _ASCII):
+            pos = 0
+            while line.startswith(frames.guides, pos):
+                pos += 4
+            if line.startswith(frames.branches, pos):
+                return frames
+    return _ROUNDED
+
+
 def _tree_from_lines(lines: list[str]) -> Tree:
-    if not lines or lines[0].startswith(_GUIDES + _BRANCHES):
+    """一棵树的各行解析成 `Tree`。引导线按第一个引出节点的行认出写法，之后各行的引导线与分支都按这一种读：另一种写法出现在上一个节点的
+    标签起点之前（引导线所在的那几格）时，那一行既不引出节点、也不是标签的续行，抛出 ValueError；从标签起点开始的文字是那个标签的续行，
+    不论它以什么开头（渲染出的多行标签就是这样，两者分不开）。"""
+    if not lines or lines[0].startswith(_TREE_PREFIXES):
         raise ValueError(f"不是一棵树：{lines[:3]!r}")
+    frames = _tree_frames(lines)
     nodes: list[list] = [[0, lines[0]]]
     for line in lines[1:]:
         pos = 0
-        while line.startswith(_GUIDES, pos):
+        while line.startswith(frames.guides, pos):
             pos += 4
         depth = nodes[-1][0]
-        if line.startswith(_BRANCHES, pos):
+        if line.startswith(frames.branches, pos):
             if pos // 4 + 1 > depth + 1:
                 raise ValueError(f"节点比上一个节点深了不止一层：{line!r}")
             nodes.append([pos // 4 + 1, line[pos + 4:]])
-        elif all(line[4 * k:4 * k + 4] in _GUIDES for k in range(depth)):
+        elif all(line[4 * k:4 * k + 4] in frames.guides for k in range(depth)):
             nodes[-1][1] += "\n" + line[4 * depth:]       # 多行标签的续行：对齐到标签起点
         else:
             raise ValueError(f"不是树的一行：{line!r}")
@@ -1690,7 +1872,10 @@ def _tree_from_lines(lines: list[str]) -> Tree:
 
 def parse_tree(text: str) -> Tree:
     """把 `textui.render_tree` 渲染出的一棵树解析成 `Tree([(层级, 标签), …])`（先序、根为第 0 层）：只取层级与标签的文字，不看引导线。
-    多行标签的续行合回一个节点、以换行连接。末尾可以带一个换行；不是这个形态的文字抛出 ValueError。
+    两种引导线都认：写得出线条字符的输出流上的「├── 」「└── 」「│   」，与写不出时的 ASCII 字符「+-- 」「`-- 」「|   」；同一棵树在两种
+    输出流上渲染，标签的文字两种输出流都写得出、续行不以分支开头时，解析出的 `Tree` 相同（续行以那个输出流的分支开头时与子节点分不开、
+    读成子节点，见模块头）。引导线的写法按第一个引出节点的行认：另一种写法出现在上一个节点的标签起点之前时抛出 ValueError，从标签起点
+    开始的文字是那个标签的续行。多行标签的续行合回一个节点、以换行连接。末尾可以带一个换行；不是这个形态的文字抛出 ValueError。
 
     例：`assert parse_tree(out) == Tree([(0, "run r1"), (1, "job a"), (2, "scenario 1")])`
     """
@@ -1698,13 +1883,25 @@ def parse_tree(text: str) -> Tree:
     return _tree_from_lines(_lines(text))
 
 
+def _table_bottom(line: str) -> Callable[[str], object] | None:
+    """`parse_output` 里一行是不是一张表的上框：是时给出认这张表下框的判定（圆角框线是以「╰」开头的一行，ASCII 框线是与上框同样只在
+    两端有「+」的一行），不是时为 None。"""
+    if line.startswith(_ROUNDED.top[0]):
+        return lambda candidate: candidate.startswith(_ROUNDED.bottom[0])
+    if _ASCII_BORDER.fullmatch(line):
+        return _ASCII_BORDER.fullmatch
+    return None
+
+
 def parse_output(text: str) -> list[str | Table | Tree]:
     """把一段人读输出（命令的整个标准输出）逐段解析：表格成 `Table`，树成 `Tree`，其余每一行原样成一个字符串（空行是 ""）。整段输出的
     每一行都落在结果里，用例与写出的期望整份相等。
 
-    认法：以「╭」开头的一行到下一个以「╰」开头的行是一张表（按 parse_table，不折行）；下一行以「├── 」或「└── 」开头的一行是树根，
-    之后以引导线或这两种分支开头的行都属于这棵树（按 parse_tree）。所以没有子节点的树就是一行文字，根的标签只能有一行。输出要以换行
-    结尾（空输出除外），否则抛出 ValueError。
+    认法：以「╭」开头的一行到下一个以「╰」开头的行是一张圆角框线的表，只由「+」与「-」组成、两端是「+」的一行到下一个这样的行是一张
+    ASCII 框线的表（都按 parse_table，不折行）；下一行以分支（「├── 」「└── 」「+-- 」「`-- 」）开头的一行是树根，之后以引导线或分支
+    开头的行都属于这棵树（按 parse_tree，两种引导线混用时怎样读见它）。所以没有子节点的树就是一行文字，根的标签只能有一行。表格与树
+    各自认写法：同一段输出里一张表用 ASCII 框线、一棵树用线条字符（写不出圆角、写得出线条字符的输出流上 textui 就这样渲染）照常解析。
+    输出要以换行结尾（空输出除外），否则抛出 ValueError。
 
     例：`assert parse_output(cap.out) == ["本机各引擎能否使用……：", Table(["引擎", "状态", …], [[…], […]])]`
     """
@@ -1716,15 +1913,16 @@ def parse_output(text: str) -> list[str | Table | Tree]:
     i = 0
     while i < len(lines):
         line = lines[i]
-        if line.startswith("╭"):
-            end = next((j for j in range(i + 1, len(lines)) if lines[j].startswith("╰")), None)
+        bottom = _table_bottom(line)
+        if bottom is not None:
+            end = next((j for j in range(i + 1, len(lines)) if bottom(lines[j])), None)
             if end is None:
                 raise ValueError(f"表格没有下框：{line!r}")
             blocks.append(_table_from_lines(lines[i:end + 1], ()))
             i = end + 1
-        elif i + 1 < len(lines) and lines[i + 1].startswith(_BRANCHES):
+        elif i + 1 < len(lines) and lines[i + 1].startswith(_ALL_BRANCHES):
             end = i + 1
-            while end < len(lines) and lines[end].startswith(_GUIDES + _BRANCHES):
+            while end < len(lines) and lines[end].startswith(_TREE_PREFIXES):
                 end += 1
             blocks.append(_tree_from_lines(lines[i:end]))
             i = end

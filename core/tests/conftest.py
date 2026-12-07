@@ -1,10 +1,12 @@
 """云端 adapter 测试基建（ADR 0030 决定六）。
 
 **两类测试、两套 fixture**（见 tests/README.md）：
-- **单测（默认）**：moto 内存 mock，全程**绝不连真 AWS**。两道保障——
+- **单测（默认）**：moto 内存 mock，全程**绝不连真 AWS**。三道保障——
   1. `_fake_aws_creds`（autouse）：任何 boto3 client 创建前把 AWS 凭证/region 覆盖成假值，即便机器有真凭证也盖掉、
-     且给 region 避免 NoRegionError。「不连真 AWS」的硬隔离点。
+     且给 region 避免 NoRegionError。
   2. `mock_aws`（moto）：拦截所有 AWS 调用到内存后端，不出网。
+  3. 共用的 `_no_requests_to_real_endpoints`（autouse）：假凭证让漏摆 moto 的请求取得到凭证，它在请求到达真实的 HTTP 会话时拦下、
+     不发出，用例失败。「不连真 AWS」的硬隔离点。
 - **集成测试（`@pytest.mark.integration`，默认 deselect）**：连**真** DDB/S3，专测 moto 抓不到的真语义。
   `_fake_aws_creds` 对它**让路**（不覆盖真凭证）；`real_aws` fixture 读 `AWS_DDB_TABLE`/`AWS_S3_BUCKET` 环境变量拿真表/桶名，
   没设就 skip（不误连、不报错）。用真凭证（default profile）。见 `real_aws` fixture 与 tests/README.md。
@@ -12,7 +14,7 @@
 DDB 表 schema 见 ADR 0030 决定六：分区键 run_id（HASH）、排序键 item_type（RANGE，值 'META'/'STATE'）。建表责任在
 IaC/组合根、adapter 假定表已存在——单测由 fixture 建（moto 内存表），集成测试假定真表/桶已由你预建（见 README）。
 
-**每条用例都生效的环境布置**（凭证与 AWS 配置文件、实例元数据、生产代码读的别的环境变量、颜色与宽度，用例留下的日志状态与模块级的缓存）与测试用的
+**每条用例都生效的环境布置**（凭证与 AWS 配置文件、实例元数据、发往真实端点的请求、生产代码读的别的环境变量、终端尺寸、颜色与宽度，用例留下的日志状态与模块级的缓存）与测试用的
 持有者 `ClosingLockHolder` 在各包共用的 cli/tests/_test_environment.py，这里导入它的夹具；`_fake_aws_creds` 依赖其中的凭证隔离，在它
 之后盖上假凭证。
 
@@ -37,8 +39,8 @@ from gherkai_core.adapters.run_store import run_dir
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
 from _test_environment import (ClosingLockHolder, _empty_aws_file, _logging_state_is_restored,  # noqa: E402,F401 —— 共用的环境布置
-                               _module_caches_are_cleared, _no_real_aws_credentials, _no_settings_from_the_environment,
-                               _presentation_is_environment_independent)
+                               _module_caches_are_cleared, _no_real_aws_credentials, _no_requests_to_real_endpoints,
+                               _no_settings_from_the_environment, _presentation_is_environment_independent)
 
 
 @pytest.fixture
@@ -78,11 +80,12 @@ _IT_BUCKET_ENV = "AWS_S3_BUCKET"
 
 @pytest.fixture(autouse=True)
 def _fake_aws_creds(request, monkeypatch, _no_real_aws_credentials):
-    """硬隔离：设假凭证 + 固定 region，绝不误连真 AWS（moto 官方推荐套装）。autouse 表示每个测试都先生效；排在共用的凭证隔离
-    （`_no_real_aws_credentials`，去掉宿主的凭证来源）之后，假凭证不被它去掉。
+    """设假凭证 + 固定 region（moto 官方推荐套装）：发出的请求不带真实的凭证。漏摆 moto 的请求取得到这份假凭证，由共用的
+    `_no_requests_to_real_endpoints` 拦在发出之前。autouse 表示每个测试都先生效；排在共用的凭证隔离（`_no_real_aws_credentials`，
+    去掉宿主的全部 `AWS_` 环境变量）之后，假凭证不被它去掉。
 
     **对 `@pytest.mark.integration` 让路**：集成测试要连真 AWS，若给它盖假凭证会连不上——故检测到
-    integration 标记就直接返回、不覆盖凭证（让真 default profile 生效）。单测无此标记，照旧硬隔离。
+    integration 标记就直接返回、不覆盖凭证（让真 default profile 生效）。单测无此标记，照常盖上假凭证。
     """
     if request.node.get_closest_marker("integration") is not None:
         return  # 集成测试：不盖凭证，用真 default profile
@@ -91,8 +94,6 @@ def _fake_aws_creds(request, monkeypatch, _no_real_aws_credentials):
     monkeypatch.setenv("AWS_SECURITY_TOKEN", "testing")
     monkeypatch.setenv("AWS_SESSION_TOKEN", "testing")
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
-    # 防御：即便某处误配了真 endpoint，也清掉
-    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
 
 
 @pytest.fixture

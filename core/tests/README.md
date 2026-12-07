@@ -6,7 +6,7 @@
 |---|---|---|
 | 标记 | 无 | `@pytest.mark.integration` |
 | 后端 | moto 内存 mock | **真** DDB / S3 |
-| 凭证 | 假凭证硬隔离（autouse fixture） | 真凭证（default profile） |
+| 凭证 | 假凭证（autouse fixture）；漏摆 moto 的请求在发出之前拦下 | 真凭证（default profile） |
 | 默认 `uv run pytest` | ✅ 运行 | ❌ deselect（不运行） |
 | 触发 | 裸命令即运行 | `-m integration` **且**设 `AWS_DDB_TABLE`/`AWS_S3_BUCKET` 环境变量 |
 | 成本 | 0 | 极低（几个 DDB item + S3 小对象，<1 分钱；不碰引擎/AgentCore） |
@@ -22,7 +22,7 @@ cd core && uv run pytest   # 只运行 core 的单测
 uv run pytest -q           # 安静模式
 ```
 
-单测全程 moto mock、假凭证硬隔离（各包共用的 `cli/tests/_test_environment.py` 先去掉宿主的凭证来源、把 AWS 的配置文件指向空文件，`conftest.py` 的 `_fake_aws_creds` autouse 再盖上假凭证，加上 `mock_aws`），**机器上有没有真 AWS 凭证都不影响、绝不出网连真 AWS**。
+单测全程 moto mock、盖上假凭证（各包共用的 `cli/tests/_test_environment.py` 先去掉宿主的全部 `AWS_` 开头的环境变量、把 AWS 的配置文件指向空文件，`conftest.py` 的 `_fake_aws_creds` autouse 再盖上假凭证，加上 `mock_aws`；漏摆 `mock_aws` 的请求到达 botocore 真实的 HTTP 会话时由共用的 `_no_requests_to_real_endpoints` 拦下、不发出，用例失败），**机器上有没有真 AWS 凭证都不影响、绝不出网连真 AWS**。
 
 ### 本机 run 目录：持有者夹具与 `real_filesystem` 标记
 
@@ -83,8 +83,9 @@ uv run pytest                           # 仍只运行单测（集成默认 dese
 
 每个集成用例结束后，`real_aws` fixture 删掉本用例写进真表/真桶的数据（按 run_id 删 DDB 的 META/STATE item、按 key 前缀清 S3 对象），不留垃圾。清理尽力而为（逐个吞异常）——极端情况下如需手动清，按 `it-*` 前缀的 run_id / S3 key 找。
 
-## 三重保险：`uv run pytest` 永远不连真 AWS
+## 四重保险：`uv run pytest` 永远不连真 AWS
 
 1. **根** `pyproject.toml` 的 `addopts = -m 'not integration' --timeout=60`：`-m 'not integration'` 默认命令 deselect 掉所有集成测试（`--timeout=60` 与连不连 AWS 无关，是防挂死的安全网：schedule 会一直等到 worker 的事件流结束，测试替身的事件流若始终不结束，又没有超时或停止请求把它截断，等待就不会结束；60 秒后由 pytest-timeout 报错，CI 不会一直挂起）。
 2. `real_aws` fixture：没设 `AWS_DDB_TABLE`/`AWS_S3_BUCKET` 环境变量就 `skip`。
-3. `_fake_aws_creds`（autouse）：对**非** integration 标记的测试盖假凭证——单测即便误发网络请求也连不上真 AWS。
+3. `_fake_aws_creds`（autouse）：对**非** integration 标记的测试盖假凭证——单测发出的请求不带真实凭证。
+4. 共用的 `_no_requests_to_real_endpoints`（autouse）：对**非** integration 标记的测试，没有摆 `mock_aws` 的请求到达 botocore 真实的 HTTP 会话时不发出，用例失败，说明点名服务与操作。

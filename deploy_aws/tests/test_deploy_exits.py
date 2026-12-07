@@ -310,10 +310,20 @@ def test_a_run_outside_mock_aws_fails_before_the_command_executes_unless_on_a_re
                                  "DeployRig.run")
     assert (rig.aws_built, tuple(capsys.readouterr())) == ([], ("", ""))
     monkeypatch.setattr(_deploy_exits, "REAL_ACCOUNT", True)
-    assert rig.run(["deploy", "delete-worker", *WHERE]).code == 2
+    assert rig.run(["deploy", "delete-worker", *WHERE]) == _delete_worker_not_yet("aws")
 
 
 # ---- 前端、CloudFormation、AWS 句柄与 Device Farm ----
+
+def _delete_worker_not_yet(entry_point: str) -> Exit:
+    """前缀 dx-、区域 us-east-1 上 `deploy delete-worker` 的整份出口：这条命令不读 AWS，说明里的 `--provider` 是前端交下的 entry point 名。"""
+    return Exit(2, "", (
+        "`delete-worker` 尚未提供。\n"
+        "将来提供时会沿用 push-worker 的同一套清理规则（revision 退休满一段时间、且没有未结束的 run 仍在使用时才实际删除），"
+        "并一并回收被删 variant 的 ECR 标签、重推时被替换下来的旧镜像层与 worker 镜像映射。\n"
+        f"当前可用的命令：`gherkai deploy --provider {entry_point} list-workers --prefix dx- --region us-east-1` 查看现有 variant 与"
+        "待清理的 revision；重推同名 variant 会直接覆盖，无需先删除。\n"))
+
 
 @pytest.mark.parametrize("entry_point", ["aws", "aws-front"])
 def test_the_entry_point_name_is_the_one_the_front_hands_over(entry_point):
@@ -321,12 +331,65 @@ def test_the_entry_point_name_is_the_one_the_front_hands_over(entry_point):
     rig = DeployRig(release="1.4.0", entry_point=entry_point)
     with mock_aws():
         got = rig.run(["deploy", "delete-worker", *WHERE])
-    assert got == Exit(2, "", (
-        "`delete-worker` 尚未提供。\n"
-        "将来提供时会沿用 push-worker 的同一套清理规则（revision 退休满一段时间、且没有未结束的 run 仍在使用时才实际删除），"
-        "并一并回收被删 variant 的 ECR 标签、重推时被替换下来的旧镜像层与 worker 镜像映射。\n"
-        f"当前可用的命令：`gherkai deploy --provider {entry_point} list-workers --prefix dx- --region {REGION}` 查看现有 variant 与"
-        "待清理的 revision；重推同名 variant 会直接覆盖，无需先删除。\n"))
+    assert got == _delete_worker_not_yet(entry_point)
+
+
+def _rig_attributes() -> list:
+    """`DeployRig.run` 与 `deploy_main` 在执行期间换的每一个模块属性：(所在的模块或类, 名字)。"""
+    import botocore.handlers
+    import botocore.session
+
+    import gherkai_cli.__main__ as cli_main
+    from gherkai_cli import deploy as front
+    from gherkai_deploy_aws import cli as provider_cli
+    from gherkai_deploy_aws import container, workers
+
+    return [(botocore.session.Session, "_register_data_loader"), (provider_cli, "subprocess"), (container, "ContainerEngine"),
+            (devicefarm, "resolve_or_create_project"), (devicefarm, "verify_project"), (devicefarm, "_make_devicefarm_client"),
+            (botocore.handlers, "BUILTIN_HANDLERS"), (workers, "make_aws"), (workers, "_utc_now"), (textui, "output_width"),
+            (cli_main, "_installed_version"), (front, "entry_points")]
+
+
+class _Arranged:
+    """布置输入：用例换进一个模块属性的值。只认它本身（不另定义相等），显示的是它换掉的那个名字。"""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __repr__(self) -> str:
+        return f"<用例换进 {self.name} 的值>"
+
+
+def test_the_process_state_the_rig_changes_is_restored_after_the_run(tmp_path):
+    """执行之后装置撤回它在执行期间改的全部状态：环境变量（PATH、CDK 环境查询缓存的位置、容器引擎、本机时区）、本机时区的设置，与它换过
+    的每一个模块属性（cdk 的子进程层、容器引擎的构造、Device Farm 的三处、CloudFormation 的事件处理、AWS 句柄的构造、时钟、表格宽度、
+    发行版本、entry point 的发现与服务模型的读取器）都回到执行之前用例布置的样子。执行之前把这几项布置成这条用例自己的值（整份环境变量
+    换成写出的一组，各模块属性换成用例新建的对象，CloudFormation 的事件处理换成一份新的列表），执行之后与写出的这份比：前面的用例留下的
+    状态混不进期望。这里给出 entry_point、container_engine_env、width 与 tz，各项替身都装上。"""
+    import botocore.handlers
+
+    environ = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "TZ": "UTC", "GHERKAI_CONTAINER_ENGINE": "podman", "AWS_REGION": REGION,
+               "AWS_CONFIG_FILE": os.devnull, "AWS_SHARED_CREDENTIALS_FILE": os.devnull, "BOTO_CONFIG": os.devnull,
+               "AWS_EC2_METADATA_DISABLED": "true"}
+    arranged = [list(botocore.handlers.BUILTIN_HANDLERS) if name == "BUILTIN_HANDLERS" else _Arranged(name)
+                for _, name in _rig_attributes()]
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            for key in list(os.environ):
+                mp.delenv(key)
+            for key, value in environ.items():
+                mp.setenv(key, value)
+            time.tzset()
+            for (owner, name), value in zip(_rig_attributes(), arranged):
+                mp.setattr(owner, name, value)
+            rig = DeployRig(release="1.4.0", entry_point="aws-front", container_engine_env="docker", width=60, tz="Asia/Shanghai")
+            with mock_aws():
+                got = rig.run(["deploy", "delete-worker", *WHERE])
+            after = {"environ": dict(os.environ), "tzname": time.tzname,
+                     "attributes": [getattr(owner, name) for owner, name in _rig_attributes()]}
+    finally:
+        time.tzset()   # 环境变量已随上面的撤回复原，本机时区跟着复原
+    assert (got, after) == (_delete_worker_not_yet("aws-front"), {"environ": environ, "tzname": ("UTC", "UTC"), "attributes": arranged})
 
 
 @pytest.mark.parametrize("stacks, stderr", [

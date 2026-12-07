@@ -6,10 +6,11 @@
   按路径载入仓库里的 `deploy_aws/tests/test_workers.py`（模块名取 `test_workers`），取得到 pytest 的断言改写钩子时经它载入，
   失败信息与直接执行原文件相同。原模块的 test_ 函数与辅助名字复制进本模块，pytest 在本模块里收集到同一批用例；用例与
   辅助函数仍经**原模块的全局**读 PREFIX / ACCOUNT / REGISTRY / REGION，夹具用 monkeypatch 改原模块对象上的这四个属性。
-  各包共用的测试环境（cli/tests/_test_environment.py 的 `FIXTURES`：凭证隔离、生产代码读的别的环境变量、颜色与宽度、日志的状态
-  与模块级的缓存）在 deploy_aws/tests 下经那里的 conftest 生效，本装置不经那个目录，同样把这几个夹具复制进本模块；real 下凭证隔离
-  那一项换成什么也不做的同名夹具（用例要经宿主的凭证链取得真实凭证），其余照常生效。`_aws_env` 与 `aws` 在这里重定义，`_aws_env` 依赖
-  凭证隔离、排在它之后。
+  各包共用的测试环境（cli/tests/_test_environment.py 的 `FIXTURES`：凭证隔离、拦下发往真实端点的请求、生产代码读的别的环境变量与
+  终端尺寸、颜色与宽度、日志的状态与模块级的缓存）在 deploy_aws/tests 下经那里的 conftest 生效，本装置不经那个目录，同样把这几个夹具
+  复制进本模块；real 下凭证隔离那一项换成什么也不做的同名夹具（用例要经宿主的凭证链取得真实凭证与 region），拦下真实端点请求的那一项
+  不复制（请求本来就要发往真实账户），其余照常生效。moto 模式与 FORCE 下全部照常生效：对账户的请求都在 `aws` 夹具摆的 moto 之内。
+  `_aws_env` 与 `aws` 在这里重定义，`_aws_env` 依赖凭证隔离、排在它之后。
   本文件不以 `test_` 开头，仓库的 pytest 配置不会顺带收集它；在命令行上显式给出它的路径时 pytest 照常收集。
 
 环境变量（取值与校验见 conftest.py 的 `settings`）
@@ -215,10 +216,11 @@ if __name__ != "__main__":
         globals()[_k] = _v
     ORIGINAL_TEST_NAMES = sorted(k for k, v in vars(orig).items() if k.startswith("test_") and callable(v))
     # 各包共用的测试环境：deploy_aws/tests 下经那里的 conftest 生效，本装置不经那个目录，照载入原模块的方式把这几个夹具复制进本模块
-    # （原模块载入时已把 cli/tests 放进 sys.path）。真实账户模式下凭证隔离那一项换成下面同名的、什么也不做的夹具
+    # （原模块载入时已把 cli/tests 放进 sys.path）。真实账户模式下凭证隔离那一项换成下面同名的、什么也不做的夹具，拦下真实端点请求的
+    # 那一项不复制
     import _test_environment  # noqa: E402
     for _k in _test_environment.FIXTURES:
-        if not (REAL and _k == "_no_real_aws_credentials"):
+        if not (REAL and _k in ("_no_real_aws_credentials", "_no_requests_to_real_endpoints")):
             globals()[_k] = getattr(_test_environment, _k)
     from gherkai_deploy_aws import names, workers  # noqa: E402  与原模块同一对象
 else:
@@ -498,7 +500,8 @@ def _gkp_session():
 if __name__ != "__main__" and REAL:
     @pytest.fixture(autouse=True)
     def _no_real_aws_credentials():
-        """真实账户模式：不做共用的凭证隔离（它去掉宿主的凭证来源、把配置文件指向空文件），用例经宿主的凭证链取得真实凭证。"""
+        """真实账户模式：不做共用的凭证隔离（它去掉宿主的全部 `AWS_` 开头的环境变量、把配置文件指向空文件），用例经宿主的凭证链
+        取得真实凭证与 region。"""
 
 
 @pytest.fixture(autouse=True)

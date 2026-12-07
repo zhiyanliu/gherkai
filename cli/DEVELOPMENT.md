@@ -62,10 +62,12 @@ uv run gherkai status "$RUN_ID" --backend cloud --prefix dev- --wait
 `_cmd_tunnel_watch`），两端之间是真实的管道，退出码取入口的返回值。要让提交进程本身是真实进程的用例（如对它发真实的 SIGINT）经
 `tests/_submit_driver.py` 在子进程里执行一次建成的 `submit`，其中的后台进程仍是这个线程替身；`tests/test_submit_background_process.py`
 不换，由生产的 `_start_background` 起一次真实的后台推进进程走完一个 run。
-单测同样不带着本机的 AWS 凭证发请求：各包共用的 `tests/_test_environment.py` 的自动夹具（各包的 `conftest.py` 导入它）把 AWS 的配置文件
-与凭证文件指向空文件，去掉 profile 名、密钥与别的凭证来源的环境变量，关掉实例元数据端点，绕开替身自己建句柄的 code 在发请求之前即以
-没有凭证失败；moto 用例在自己的夹具里盖上假凭证，带 `integration` 标记的用例不受它影响。生产代码读的别的环境变量（项目配置文件、隧道
-令牌、steps 目录、引擎的拉起命令等，清单是其中的 `PRODUCTION_SETTINGS`）在每条用例开始之前去掉，颜色与宽度同样由它固定；用例结束之后
+单测同样不带着本机的 AWS 凭证发请求：各包共用的 `tests/_test_environment.py` 的自动夹具（各包的 `conftest.py` 导入它）去掉全部 `AWS_`
+开头的环境变量（profile 名、密钥、别的凭证来源、端点覆盖都在其中），把 AWS 的配置文件与凭证文件指向空文件，关掉实例元数据端点，绕开
+替身自己建句柄的 code 在发请求之前即以没有凭证失败；摆了假凭证而漏摆 moto 的请求到达 botocore 真实的 HTTP 会话时不发出，用例当场失败。
+moto 用例在自己的夹具里盖上假凭证，带 `integration` 标记的用例不受这两项影响。生产代码读的别的环境变量（项目配置文件、隧道令牌、steps
+目录、引擎的拉起命令等，清单是其中的 `PRODUCTION_SETTINGS`）与标准库读的终端尺寸（`COLUMNS`、`LINES`）在每条用例开始之前去掉，颜色与
+宽度同样由它固定；用例结束之后
 它把各 logger 的状态复原（用例里第一次导入的库在导入时给自己的 logger 布置的状态留着，与真实进程相同）、把模块级的缓存清空。
 本机建 run 另有两个自动夹具：`lock_holder` 把 `compose.process_lock_holder` 换成测试用的持有者，进程内的 `run`、线程替身里的后台推进进程
 主体与用例自己建 run 的 store 都把生命期锁交给它，用例结束时关闭收下的描述符；另一个把边界检查取文件系统类型的一步换成本平台清单的第一项。

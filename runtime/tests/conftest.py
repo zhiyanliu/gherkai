@@ -13,7 +13,7 @@ AssertionError 可能被调用方的宽泛异常处理吞掉，所以收尾时�
   文件系统。带 `real_filesystem` 标记的用例不替换；本平台不在清单里、或宿主的系统临时目录所在的类型取到了而不在清单里时跳过，
   判断不了时照常执行（那多半是取法本身坏了，跳过会把它藏起来）。规则与 core 的测试夹具相同。
 
-**每条用例都生效的环境布置**（凭证与 AWS 配置文件、实例元数据、生产代码读的别的环境变量、颜色与宽度，用例留下的日志状态与模块级的缓存）与测试用的
+**每条用例都生效的环境布置**（凭证与 AWS 配置文件、实例元数据、发往真实端点的请求、生产代码读的别的环境变量、终端尺寸、颜色与宽度，用例留下的日志状态与模块级的缓存）与测试用的
 持有者 `ClosingLockHolder` 在各包共用的 cli/tests/_test_environment.py，这里导入它的夹具：命令行入口在这里与在 cli 的测试里拿到的环境
 相同。
 """
@@ -29,8 +29,8 @@ from gherkai_runtime import tunnel
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
 from _test_environment import (ClosingLockHolder, _empty_aws_file, _logging_state_is_restored,  # noqa: E402,F401 —— 共用的环境布置
-                               _module_caches_are_cleared, _no_real_aws_credentials, _no_settings_from_the_environment,
-                               _presentation_is_environment_independent)
+                               _module_caches_are_cleared, _no_real_aws_credentials, _no_requests_to_real_endpoints,
+                               _no_settings_from_the_environment, _presentation_is_environment_independent)
 
 
 @pytest.fixture(autouse=True)
