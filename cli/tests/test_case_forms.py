@@ -4,19 +4,24 @@
 期望是整份命中清单的字面量；样例逐个用到工具里各张名单的每一项（取一部分的方法与函数、改写与切开的写法、共用入口与它们的字段、
 读出口的共用辅助、记下调用与文件操作的共用辅助、夹具、子进程的写法、打开方式、期望一侧经过的包装、钉住常量的写法）。工具里的几张表
 （共用入口、读出口与读文件的共用辅助、记下调用与文件操作的共用辅助、worker 的入口函数、仓库路径常量、测试目录、Lambda 的入口、规则）
-与字面量整份相等；共用入口的各字段另与辅助返回的出口类型的字段对照，各表点名的 `_exits` 辅助都在它的 `__all__` 里。命令行经真实
-子进程（`process_exit`）执行，出口整份比对：仓库之外的文件直接给出；仓库里的文件、目录的展开、登记的例外与别的测试文件里的钉法，在临时目录里搭一个仓库的
-缩影（工具的副本、指回本仓库的生产包、git 工作区）执行，样例的内容由用例写定。
+与字面量整份相等；共用入口的各字段另与辅助返回的出口类型的字段对照，各表点名的 `_exits` 辅助都在它的 `__all__` 里。跨文件的解析
+（导入的函数与夹具、conftest 里的夹具）由给出的语料里写定的别的文件核对。命令行经真实子进程（`process_exit`）执行，出口整份比对：
+仓库之外的文件直接给出；仓库里的文件、目录的展开、登记的例外、别的测试文件里的钉法、自己写定的生产模块、`--update-table` 与全仓
+护栏的比对，在临时目录里搭一个仓库的缩影（工具的副本、指回本仓库的生产包、git 工作区）执行，样例的内容与登记表由用例写定，改后的
+登记表整份比对、另核表有没有被写过。全仓护栏的比对是工具的 `table_problems`，护栏与缩影里的两格调的是同一个函数。工具自身的缺陷没有
+现成的输入能触发，那一格经 `main_exit` 在进程里换上一个抛出异常的函数。
 
 全仓一条：五个 Python 测试目录里 git 列出的每个 Python 文件（测试文件、辅助模块、conftest 与交给子进程执行的脚本），命中数与「尚有
-旧写法」的登记表 cli/tests/case_forms_pending.txt 逐文件、逐规则相等（不看登记的例外）。不在表里的文件与规则必须没有命中；表里的数只许降：少于登记时失败，说明里写把登记改成多少，多于登记时
-失败，说明里列出这个文件这条规则现在的各处命中。表由工具的 `--summary` 生成，生成的命令写在表开头的说明里，有一条用例照原样执行它。
-清理期间这张表是工作面，清到一行不剩时把表连同这一段说明删去，这一条改为全部测试文件零命中。登记的例外各自还要有命中，没有了即
-失败：理由已不成立的登记要删去。
+旧写法」的登记表 cli/tests/case_forms_pending.txt 逐文件、逐规则相等（登记过例外的命中不算）。不在表里的文件与规则必须没有命中；表里的数
+只许降：少于登记时失败，说明里写把登记改成多少、用哪条命令改，多于登记时失败，说明里列出这个文件这条规则现在的各处命中。表用工具的
+`--update-table` 更新（它拒绝让任何一行升高），这条命令写在表开头的说明里，有一条用例核对说明里的命令就是它。清理期间这张表是工作面，
+清到一行不剩时把表连同这一段说明删去，这一条改为全部测试文件零命中。登记的例外各自还要有命中，没有了即失败：理由已不成立的登记要
+删去。登记的增删由读 diff 的人核对，不另拿 `REGISTERED` 与字面量整份相比。
 """
 from __future__ import annotations
 
 import ast
+import os
 import re
 import shlex
 import subprocess
@@ -26,16 +31,18 @@ from pathlib import Path
 
 import pytest
 
+import _case_forms
 import _exits
 from _case_forms import (LAMBDA_HANDLERS, PRODUCTION_PACKAGES, REGISTERED, REPO_PATHS, RULES, SHARED_ENTRIES, SHARED_READERS,
-                         SHARED_RECORDERS, TEST_DIRS, WORKER_MAINS, _TRANSPARENT_CALLS, Hit, against_table, files_to_check,
-                         read_sources, read_table, repo_python_files, scan, stale_registrations, summary_lines, unregistered)
-from _exits import Raised, WorkerExit, json_doc, outcome, process_exit
+                         SHARED_RECORDERS, TEST_DIRS, WORKER_MAINS, _TRANSPARENT_CALLS, Hit, against_table, read_table,
+                         repository_hits, scan, stale_registrations, summary_lines, table_problems, unregistered)
+from _exits import Exit, Raised, WorkerExit, json_doc, main_exit, matching_text, outcome, process_exit, typed, worker_env
 
 REPO = Path(__file__).resolve().parents[2]
 TOOL = REPO / "cli" / "tests" / "_case_forms.py"
 TABLE = REPO / "cli" / "tests" / "case_forms_pending.txt"
 SAMPLE = "sample/test_sample.py"
+_COMMAND = shlex.join([sys.executable, str(TOOL)])   # 工具在说明里给出的照抄命令的开头
 
 
 def _hits(source: str, *, corpus: dict[str, str] | None = None) -> list[Hit]:
@@ -92,7 +99,9 @@ def test_every_helper_the_tool_names_in_exits_is_a_public_name_of_it():
 
 
 def test_the_shared_readers_table():
-    assert SHARED_READERS == {"_exits.json_doc": "json", "_exits.json_lines": "json", "_exits.tree": "snapshot"}
+    assert SHARED_READERS == {"_exits.json_doc": "read", "_exits.json_lines": "read", "_exits.parse_output": "read",
+                              "_exits.parse_table": "read", "_exits.parse_tree": "read", "_exits.written_so_far": "written",
+                              "_exits.tree": "snapshot"}
 
 
 def test_the_shared_recorders_table():
@@ -121,14 +130,17 @@ def test_the_rules_table():
         "entry-readouterr": "读 capsys、capfd 的 readouterr()，不经共用入口取两条流",
         "entry-subprocess": "用 subprocess.run、check_output 自己取子进程的输出，不经 process_exit",
         "entry-popen": "用 subprocess.Popen 经管道取子进程的输出",
-        "exit-partial": "共用入口的出口或记下的调用与文件操作只比了一部分：in、startswith、count、len、re、取下标、切片或属性、"
-                        "筛选、strip 之后再比",
+        "entry-wrapped": "调用经旧入口取出口的本地函数（函数体里有上面几条入口规则的命中，或它又调用这样的函数），或按参数名取用这样的"
+                         "夹具",
+        "exit-partial": "共用入口的出口、记下的调用与文件操作或读回的文件内容只比了一部分：in、startswith、count、len、re、取下标、"
+                        "切片或属性、筛选、strip 之后再比",
         "raises": "用 pytest.raises 核 Exception 的子类，不经 outcome(...) == Raised(确切的类型, 整句)",
         "json-loads": "用 json.loads、json.load 读共用入口的输出或读回的文件，不经 json_doc（读回的文件给 end=\"\"）、json_lines",
         "read-text": "以文本方式读文件（read_text、文本方式的 open），不取字节按 UTF-8 严格解码（read_bytes().decode(\"utf-8\")，"
                      "或 tree 的条目的 data）",
         "expected-dataclass": "期望里构造的生产数据类带位置参数，或没有按关键字列全 init 的各字段",
         "expected-constant": "期望里用到的生产常量，全部测试里没有一条断言拿它与字面量整份相等",
+        "eq-class": "测试文件里定义带 __eq__ 或 __ne__ 的类：期望里按要素比的部分用共用的匹配对象（matching、matching_text）",
     }
 
 
@@ -242,7 +254,8 @@ _CELLS = [
         """, [_hit(7, "entry-lambda", 'return reconciler.handler({"Records": []}, None)', "_entry"),
               _hit(11, "entry-lambda", 'return reconciler.handler({"Records": []}, None)', "_twice"),
               _hit(15, "entry-lambda", "assert reconciler.kicker_handler({}, None) == {\"ok\": True}"),
-              _hit(16, "entry-lambda", 'observe({"detail": {}}, None)')],
+              _hit(16, "entry-lambda", 'observe({"detail": {}}, None)'),
+              _hit(19, "entry-wrapped", 'assert _twice() == {"ok": True}')],
         id="entry-lambda-called-directly-and-in-wrappers-given-elsewhere"),
     pytest.param("""\
         import reconciler
@@ -1172,6 +1185,710 @@ _CELLS = [
         """, [_hit(3, "read-text", "return path.read_text()", "_Fake"),
               _hit(8, "read-text", 'return (tmp_path / "x").read_text()')],
         id="scope-is-the-top-level-class-or-function"),
+    pytest.param("""\
+        import pytest
+
+        from gherkai_cli import __main__ as m
+
+
+        def _run(argv):
+            return m.main(argv)
+
+
+        def _twice(argv):
+            _run(argv)
+            return _run(argv)
+
+
+        class _Rig:
+            def __init__(self, capsys):
+                self.capsys = capsys
+
+            def go(self, argv):
+                return m.main(argv)
+
+            def again(self, argv):
+                return self.go(argv)
+
+
+        class _Starts:
+            def __init__(self):
+                m.main(["status"])
+
+
+        @pytest.fixture
+        def ran(capsys):
+            m.main(["status"])
+            return capsys.readouterr()
+
+
+        @pytest.fixture
+        def ran_twice(ran):
+            return ran
+
+
+        def test_a(capsys):
+            assert _run(["status"]) == 0
+            _twice(["plan"])
+            rig = _Rig(capsys)
+            rig.go(["run"])
+            _Rig(capsys).again(["run"])
+            _Rig.go(rig, ["run"])
+            _Starts()
+
+
+        def test_b(ran, ran_twice):
+            pass
+        """, [_hit(7, "entry-main", "return m.main(argv)", "_run"), _hit(11, "entry-wrapped", "_run(argv)", "_twice"),
+              _hit(12, "entry-wrapped", "return _run(argv)", "_twice"), _hit(20, "entry-main", "return m.main(argv)", "_Rig"),
+              _hit(23, "entry-wrapped", "return self.go(argv)", "_Rig"),
+              _hit(28, "entry-main", 'm.main(["status"])', "_Starts"), _hit(33, "entry-main", 'm.main(["status"])', "ran"),
+              _hit(34, "entry-readouterr", "return capsys.readouterr()", "ran"),
+              _hit(38, "entry-wrapped", "def ran_twice(ran):", "ran_twice"),
+              _hit(43, "entry-wrapped", 'assert _run(["status"]) == 0'), _hit(44, "entry-wrapped", '_twice(["plan"])'),
+              _hit(46, "entry-wrapped", 'rig.go(["run"])'), _hit(47, "entry-wrapped", '_Rig(capsys).again(["run"])'),
+              _hit(48, "entry-wrapped", '_Rig.go(rig, ["run"])'), _hit(49, "entry-wrapped", "_Starts()"),
+              _hit(52, "entry-wrapped", "def test_b(ran, ran_twice):", "test_b"),
+              _hit(52, "entry-wrapped", "def test_b(ran, ran_twice):", "test_b")],
+        id="entry-wrapped-at-each-call-of-a-local-function-method-constructor-and-fixture-that-takes-an-old-entry"),
+    pytest.param("""\
+        import pytest
+
+        import reconciler
+        from _exits import Exit, LambdaExit, cli_exit, lambda_exit, outcome
+        from gherkai_cli import __main__ as m
+
+
+        def _plain(argv):
+            return list(argv)
+
+
+        def _given():
+            return reconciler.handler({}, None)
+
+
+        def _passed_on(argv):
+            return m.main(argv)
+
+
+        @pytest.fixture
+        def ran():
+            return m.main(["status"])
+
+
+        def _helper(ran):
+            return ran
+
+
+        @pytest.mark.parametrize("ran", ["x"])
+        def test_a(ran):
+            def inner():
+                return m.main([])
+
+            inner()
+            assert _plain(["a"]) == ["a"]
+            assert lambda_exit(_given) == LambdaExit({}, "", "", [])
+            assert outcome(_passed_on, ["status"]) == 0
+            assert cli_exit(["status"]) == Exit(0, "", "")
+            assert _helper("x") == "x"
+        """, [_hit(17, "entry-main", "return m.main(argv)", "_passed_on"), _hit(22, "entry-main", 'return m.main(["status"])', "ran"),
+              _hit(32, "entry-main", "return m.main([])")],
+        id="entry-wrapped-passes-plain-functions-entries-given-to-shared-helpers-nested-functions-and-parametrized-names"),
+    pytest.param("""\
+        import subprocess
+
+        import reconciler
+        from gherkai_cli import __main__ as m
+        from gherkai_worker_novaact import run_scope as rs
+
+
+        def _nested(capsys):
+            def read():
+                return capsys.readouterr()
+
+            return read()
+
+
+        def _in_a_lambda(capfd):
+            return (lambda: capfd.readouterr())()
+
+
+        def _worker(argv):
+            return rs.main(argv)
+
+
+        def _handler():
+            return reconciler.handler({}, None)
+
+
+        def _run(argv):
+            return subprocess.run(argv, capture_output=True)
+
+
+        def _started(argv):
+            return subprocess.Popen(argv, stdout=subprocess.PIPE)
+
+
+        class _Base:
+            def go(self):
+                return m.main([])
+
+
+        class _Child(_Base):
+            pass
+
+
+        def _drive(rig: _Base):
+            return rig.go()
+
+
+        def test_a(capsys, capfd, rig: _Child):
+            _nested(capsys)
+            _in_a_lambda(capfd)
+            _worker([])
+            _handler()
+            _run(["true"])
+            _started(["true"])
+            _Child().go()
+            rig.go()
+            _drive(_Base())
+        """, [_hit(10, "entry-readouterr", "return capsys.readouterr()", "_nested"),
+              _hit(16, "entry-readouterr", "return (lambda: capfd.readouterr())()", "_in_a_lambda"),
+              _hit(20, "entry-worker-main", "return rs.main(argv)", "_worker"),
+              _hit(24, "entry-lambda", "return reconciler.handler({}, None)", "_handler"),
+              _hit(28, "entry-subprocess", "return subprocess.run(argv, capture_output=True)", "_run"),
+              _hit(32, "entry-popen", "return subprocess.Popen(argv, stdout=subprocess.PIPE)", "_started"),
+              _hit(37, "entry-main", "return m.main([])", "_Base"), _hit(45, "entry-wrapped", "return rig.go()", "_drive"),
+              _hit(49, "entry-wrapped", "_nested(capsys)"), _hit(50, "entry-wrapped", "_in_a_lambda(capfd)"),
+              _hit(51, "entry-wrapped", "_worker([])"), _hit(52, "entry-wrapped", "_handler()"),
+              _hit(53, "entry-wrapped", '_run(["true"])'), _hit(54, "entry-wrapped", '_started(["true"])'),
+              _hit(55, "entry-wrapped", "_Child().go()"), _hit(56, "entry-wrapped", "rig.go()"),
+              _hit(57, "entry-wrapped", "_drive(_Base())")],
+        id="entry-wrapped-by-each-entry-rule-in-nested-functions-lambdas-base-classes-and-annotated-parameters"),
+    pytest.param("""\
+        import subprocess
+
+
+        def _nested():
+            def read():
+                return []
+
+            return read()
+
+
+        def _run(argv):
+            return subprocess.run(argv)
+
+
+        def _fed(argv):
+            return subprocess.Popen(argv, stdin=subprocess.PIPE)
+
+
+        class _Base:
+            def go(self):
+                return []
+
+
+        class _Child(_Base):
+            pass
+
+
+        def _drive(rig: _Base):
+            return rig.go()
+
+
+        def test_a(rig: _Child):
+            _nested()
+            _run(["true"])
+            _fed(["cat"])
+            _Child().go()
+            rig.go()
+            _drive(_Base())
+        """, [], id="entry-wrapped-passes-the-same-shapes-without-an-old-entry"),
+    pytest.param("""\
+        import json
+
+        from _exits import cli_exit, json_doc
+
+
+        def _status(run_id):
+            got = cli_exit(["status", run_id])
+            return got.code, got.out, got.err
+
+
+        def _runs():
+            return json_doc(cli_exit(["list-runs", "--json"]).out).value["runs"]
+
+
+        def _fields():
+            got = cli_exit(["status"])
+            return {"code": got.code, "out": got.out}
+
+
+        def _lines():
+            got = cli_exit(["status"])
+            return [got.out.strip(), got.err]
+
+
+        def _again():
+            return _status("r2")
+
+
+        class _Runner:
+            def status(self):
+                return cli_exit(["status"])
+
+            def text(self):
+                return self.status().out
+
+
+        def test_a():
+            code, out, err = _status("r1")
+            assert "r1" in out
+            assert _status("r1")[2].startswith("run")
+            assert _runs() == [{"run_id": "r1"}]
+            assert "x" in _fields()["out"]
+            assert _fields().get("out").count("x") == 1
+            first, second = _lines()
+            assert first == "x"
+            assert "y" in second
+            assert _again()[1].endswith("\\n")
+            assert json.loads(_status("r1")[1]) == {}
+            assert "x" in _Runner().text()
+        """, [_hit(39, "exit-partial", 'assert "r1" in out'),
+              _hit(40, "exit-partial", 'assert _status("r1")[2].startswith("run")'),
+              _hit(41, "exit-partial", 'assert _runs() == [{"run_id": "r1"}]'),
+              _hit(42, "exit-partial", 'assert "x" in _fields()["out"]'),
+              _hit(43, "exit-partial", 'assert _fields().get("out").count("x") == 1'),
+              _hit(44, "exit-partial", "first, second = _lines()"), _hit(46, "exit-partial", 'assert "y" in second'),
+              _hit(47, "exit-partial", 'assert _again()[1].endswith("\\n")'),
+              _hit(48, "json-loads", 'assert json.loads(_status("r1")[1]) == {}'),
+              _hit(49, "exit-partial", 'assert "x" in _Runner().text()')],
+        id="exit-partial-through-the-returns-of-local-functions-and-methods-tuples-lists-and-dicts"),
+    pytest.param("""\
+        from _exits import Exit, cli_exit
+
+
+        def _mixed(flag):
+            got = cli_exit(["status"])
+            if flag:
+                return got.out
+            return "fixed"
+
+
+        def _whole():
+            return cli_exit(["status"])
+
+
+        def _status():
+            got = cli_exit(["status"])
+            return got.code, got.out, got.err
+
+
+        def _inputs():
+            return ["status", "--json"]
+
+
+        def test_a():
+            assert "x" in _mixed(True)
+            assert _whole() == Exit(0, "", "")
+            assert _status() == (0, "", "")
+            code, out, err = _status()
+            assert (code, out, err) == (0, "", "")
+            assert "--json" in _inputs()
+        """, [], id="exit-partial-passes-whole-returns-and-returns-of-mixed-sources"),
+    pytest.param("""\
+        from _exits import cli_exit
+
+
+        def _assert_ok(got):
+            assert "ok" in got.out
+
+
+        def _assert_first_line(line):
+            assert line == "run r1"
+
+
+        def _assert_keyword(*, text):
+            assert text.startswith("run")
+
+
+        def test_a():
+            _assert_ok(cli_exit(["status"]))
+            got = cli_exit(["status"])
+            _assert_ok(got)
+            _assert_first_line(got.out.splitlines()[0])
+            _assert_keyword(text=got.err)
+
+
+        def test_b():
+            _assert_first_line(cli_exit(["status"]).err.splitlines()[0])
+        """, [_hit(5, "exit-partial", 'assert "ok" in got.out', "_assert_ok"),
+              _hit(13, "exit-partial", 'assert text.startswith("run")', "_assert_keyword"),
+              _hit(20, "exit-partial", "_assert_first_line(got.out.splitlines()[0])"),
+              _hit(25, "exit-partial", '_assert_first_line(cli_exit(["status"]).err.splitlines()[0])', "test_b")],
+        id="exit-partial-in-a-local-function-on-the-exit-or-part-every-call-gives-it"),
+    pytest.param("""\
+        from _exits import cli_exit
+
+
+        def _check(text):
+            assert "ok" in text
+
+
+        def _given_as_value(got):
+            assert "ok" in got.out
+
+
+        def _with_default(got=None):
+            assert "ok" in got.out
+
+
+        def _splat(got):
+            assert "ok" in got.out
+
+
+        def test_a(handler):
+            _check(cli_exit(["status"]).out)
+            _check("ok fine")
+            handler(_given_as_value)
+            _given_as_value(cli_exit(["status"]))
+            _with_default()
+            _with_default(cli_exit(["status"]))
+            args = [cli_exit(["status"])]
+            _splat(*args)
+        """, [], id="exit-partial-passes-parameters-of-mixed-sources-defaults-splats-and-functions-given-as-values"),
+    pytest.param("""\
+        from _exits import call_exit, cli_exit, json_doc
+
+
+        def _check(text):
+            assert "ok" in text
+
+
+        def _key(doc):
+            assert doc["k"] == 1
+
+
+        def _streams(got):
+            assert "ok" in got.out
+
+
+        def _value(doc):
+            assert doc.value == {"k": 1}
+
+
+        def _kept(text):
+            return [line for line in text.splitlines() if line]
+
+
+        def _either(flag):
+            got = cli_exit(["status"])
+            if flag:
+                return got.out
+            return got.err
+
+
+        def test_a():
+            got = cli_exit(["status"])
+            _check(got.out)
+            _check(got.err)
+            _key(json_doc(got.out))
+            _key(json_doc(got.out)["inner"])
+            _streams(got)
+            _streams(call_exit(print, "x"))
+            _value(json_doc(got.out))
+            _value(json_doc(got.err)["inner"])
+            assert _kept(got.out) == ["a"]
+            assert _kept(got.err) == ["b"]
+            assert "x" in _either(True)
+            shown = got.out
+            shown = got.err
+            assert shown.startswith("x")
+        """, [_hit(5, "exit-partial", 'assert "ok" in text', "_check"), _hit(9, "exit-partial", 'assert doc["k"] == 1', "_key"),
+              _hit(13, "exit-partial", 'assert "ok" in got.out', "_streams"),
+              _hit(36, "exit-partial", '_key(json_doc(got.out)["inner"])'),
+              _hit(40, "exit-partial", '_value(json_doc(got.err)["inner"])'),
+              _hit(41, "exit-partial", 'assert _kept(got.out) == ["a"]'), _hit(42, "exit-partial", 'assert _kept(got.err) == ["b"]'),
+              _hit(43, "exit-partial", 'assert "x" in _either(True)'), _hit(46, "exit-partial", 'assert shown.startswith("x")')],
+        id="exit-partial-through-names-parameters-and-returns-given-exits-of-different-kinds-and-fields"),
+    pytest.param("""\
+        from _exits import call_exit, cli_exit, json_doc
+
+
+        def _check(text):
+            assert text == "ok"
+
+
+        def _key(doc):
+            assert doc == {"k": 1}
+
+
+        def _streams(got):
+            assert (got.out, got.err) == ("", "")
+
+
+        def _either(flag):
+            got = cli_exit(["status"])
+            if flag:
+                return got.out
+            return got.err
+
+
+        def test_a():
+            got = cli_exit(["status"])
+            _check(got.out)
+            _check(got.err)
+            _key(json_doc(got.out))
+            _key(json_doc(got.err))
+            _streams(got)
+            _streams(call_exit(print, "x"))
+            assert _either(True) == "x"
+        """, [], id="exit-partial-passes-whole-exits-of-different-kinds-and-fields"),
+    pytest.param("""\
+        from _exits import cli_exit, tree
+
+
+        def _kept(text):
+            return [line for line in text.splitlines() if line]
+
+
+        def test_a(tmp_path):
+            got = cli_exit(["status"])
+            [line] = got.err.splitlines()
+            assert line.startswith("x")
+            [only] = _kept(got.out)
+            assert only == "a"
+            (first,) = got.out.splitlines()
+            assert "y" in first
+            head, _, rest = got.out.partition("\\n")
+            assert rest.endswith("z")
+            picked = next(line for line in got.out.splitlines() if line)
+            assert picked == "q"
+            assert next(iter(got.err.splitlines())) == "w"
+            [entry] = tree(tmp_path).values()
+            assert entry.data.startswith(b"x")
+        """, [_hit(11, "exit-partial", 'assert line.startswith("x")'), _hit(12, "exit-partial", "[only] = _kept(got.out)"),
+              _hit(15, "exit-partial", 'assert "y" in first'), _hit(17, "exit-partial", 'assert rest.endswith("z")'),
+              _hit(18, "exit-partial", "picked = next(line for line in got.out.splitlines() if line)"),
+              _hit(18, "exit-partial", "picked = next(line for line in got.out.splitlines() if line)"),
+              _hit(20, "exit-partial", 'assert next(iter(got.err.splitlines())) == "w"'),
+              _hit(22, "exit-partial", 'assert entry.data.startswith(b"x")')],
+        id="exit-partial-of-the-items-unpacked-from-an-exit-and-the-first-item-taken-with-next"),
+    pytest.param("""\
+        from _exits import File, cli_exit, tree
+
+
+        def test_a(tmp_path):
+            got = cli_exit(["status"])
+            [line] = got.err.splitlines()
+            assert line == "x"
+            head, _, rest = got.out.partition("\\n")
+            assert (head, rest) == ("a", "b\\n")
+            [entry] = tree(tmp_path).values()
+            assert entry == File(b"x")
+        """, [], id="exit-partial-passes-the-items-unpacked-from-an-exit-compared-whole"),
+    pytest.param("""\
+        import pytest
+
+        from _exits import cli_exit
+
+
+        @pytest.fixture
+        def first_line():
+            return cli_exit(["status"]).out.splitlines()[0]
+
+
+        @pytest.fixture
+        def whole():
+            return cli_exit(["status"]).out
+
+
+        def test_a(first_line, whole):
+            assert first_line == "run r1"
+            assert whole == "run r1\\n"
+
+
+        def test_b(first_line):
+            assert first_line == "run r2"
+        """, [_hit(16, "exit-partial", "def test_a(first_line, whole):"), _hit(21, "exit-partial", "def test_b(first_line):", "test_b")],
+        id="exit-partial-of-a-part-a-fixture-gives-at-each-function-that-takes-it"),
+    pytest.param("""\
+        from _exits import File, json_doc, json_lines, tree
+
+
+        def _assert_logged(entry: File):
+            assert entry.data.endswith(b"\\n")
+
+
+        def test_a(tmp_path):
+            path = tmp_path / "run_meta.json"
+            assert json_doc(path.read_bytes().decode("utf-8"), end="").value["run_id"] == "r1"
+            assert "r1" in path.read_bytes().decode("utf-8")
+            assert tree(tmp_path)["a.log"].data.decode("utf-8").splitlines()[0] == "x"
+            assert b"x" in tree(tmp_path)["a.log"].data
+            with open(path, "rb") as f:
+                assert f.read().startswith(b"{")
+            assert len(json_lines((tmp_path / "events.jsonl").read_bytes().decode("utf-8"))) == 2
+            text = (tmp_path / "out.txt").read_bytes().decode("utf-8")
+            assert text.strip() == "x"
+        """, [_hit(5, "exit-partial", 'assert entry.data.endswith(b"\\n")', "_assert_logged"),
+              _hit(10, "exit-partial", 'assert json_doc(path.read_bytes().decode("utf-8"), end="").value["run_id"] == "r1"'),
+              _hit(11, "exit-partial", 'assert "r1" in path.read_bytes().decode("utf-8")'),
+              _hit(12, "exit-partial", 'assert tree(tmp_path)["a.log"].data.decode("utf-8").splitlines()[0] == "x"'),
+              _hit(13, "exit-partial", 'assert b"x" in tree(tmp_path)["a.log"].data'),
+              _hit(15, "exit-partial", 'assert f.read().startswith(b"{")'),
+              _hit(16, "exit-partial", 'assert len(json_lines((tmp_path / "events.jsonl").read_bytes().decode("utf-8"))) == 2'),
+              _hit(18, "exit-partial", 'assert text.strip() == "x"')],
+        id="exit-partial-of-file-contents-read-back"),
+    pytest.param("""\
+        import json
+        from pathlib import Path
+
+        from _exits import File, json_doc, tree
+
+        FIXTURE = Path(__file__).resolve().parent / "fixtures" / "a.json"
+
+
+        def test_a(tmp_path):
+            path = tmp_path / "run_meta.json"
+            assert path.read_bytes().decode("utf-8") == "{}"
+            assert json_doc(path.read_bytes().decode("utf-8"), end="") == {}
+            assert tree(tmp_path)["a.log"] == File(b"x")
+            assert "x" in FIXTURE.read_bytes().decode("utf-8")
+            assert json_doc(FIXTURE.read_bytes().decode("utf-8"), end="").value["a"] == 1
+            doc = json_doc(path.read_bytes().decode("utf-8"), end="").value
+            doc["run_id"] = "r2"
+            path.write_bytes(json.dumps(doc).encode("utf-8"))
+        """, [], id="exit-partial-passes-whole-file-contents-files-in-the-repository-and-contents-read-to-change-them"),
+    pytest.param("""\
+        from _exits import cli_exit, parse_output, parse_table, parse_tree, written_so_far
+
+
+        def test_a():
+            got = cli_exit(["list-engines"])
+            assert parse_output(got.out)[1] == "x"
+            assert parse_table(got.out).rows[0] == ["a"]
+            assert len(parse_tree(got.err).nodes) == 1
+            out, err = written_so_far()
+            assert "x" in out
+            assert written_so_far()[1].startswith("run")
+        """, [_hit(6, "exit-partial", 'assert parse_output(got.out)[1] == "x"'),
+              _hit(7, "exit-partial", 'assert parse_table(got.out).rows[0] == ["a"]'),
+              _hit(7, "exit-partial", 'assert parse_table(got.out).rows[0] == ["a"]'),
+              _hit(8, "exit-partial", "assert len(parse_tree(got.err).nodes) == 1"),
+              _hit(8, "exit-partial", "assert len(parse_tree(got.err).nodes) == 1"),
+              _hit(10, "exit-partial", 'assert "x" in out'),
+              _hit(11, "exit-partial", 'assert written_so_far()[1].startswith("run")')],
+        id="exit-partial-of-parsed-output-and-the-streams-written-so-far"),
+    pytest.param("""\
+        from _exits import Table, Tree, cli_exit, parse_output, parse_table, parse_tree, written_so_far
+
+
+        def test_a(calls):
+            got = cli_exit(["list-engines"])
+            assert parse_output(got.out) == ["x"]
+            assert parse_table(got.out) == Table(["a"], [])
+            assert parse_tree(got.err) == Tree([(0, "a")])
+            assert written_so_far() == ("", "")
+            calls.append(("schedule", *written_so_far()))
+            assert parse_output("a\\n")[0] == "a"
+        """, [], id="exit-partial-passes-whole-parsed-output-and-streams-given-as-inputs"),
+    pytest.param("""\
+        class _Any:
+            def __eq__(self, other):
+                return True
+
+
+        class _Never:
+            def __ne__(self, other):
+                return True
+
+
+        class _Borrowed:
+            __eq__ = _Any.__eq__
+
+
+        class _Annotated:
+            __ne__: object = _Never.__ne__
+
+
+        def test_a():
+            class _Local:
+                async def __eq__(self, other):
+                    return True
+
+            assert _Local() == 1
+        """, [_hit(1, "eq-class", "class _Any:", "_Any"), _hit(6, "eq-class", "class _Never:", "_Never"),
+              _hit(11, "eq-class", "class _Borrowed:", "_Borrowed"), _hit(15, "eq-class", "class _Annotated:", "_Annotated"),
+              _hit(20, "eq-class", "class _Local:")], id="eq-class"),
+    pytest.param("""\
+        from dataclasses import dataclass
+        from typing import NamedTuple
+
+
+        @dataclass
+        class _Row:
+            a: int
+
+
+        class _Pair(NamedTuple):
+            a: int
+
+
+        class _Hashed:
+            def __hash__(self):
+                return 0
+
+            def same(self, other):
+                return self.__eq__(other)
+
+
+        class _Declared:
+            __eq__: object
+        """, [], id="eq-class-passes-generated-comparisons-other-methods-and-declarations"),
+    pytest.param("""\
+        import inspect
+        from pathlib import Path
+
+        import pytest
+
+        from gherkai_cli import __main__ as m
+        from gherkai_cli import compose
+
+
+        def _sources():
+            return sorted(Path(m.__file__).parent.glob("*.py"))
+
+
+        @pytest.mark.parametrize("source", _sources())
+        def test_a(source):
+            repo = Path(m.__file__).resolve().parents[2]
+            sources = [*sorted((repo / "cli" / "gherkai_cli").rglob("*.py")), repo / "deploy_aws" / "gherkai_deploy_aws" / "cli.py"]
+            for one in sources:
+                assert "x" in one.read_text(encoding="utf-8")
+            assert "x" in Path(inspect.getsourcefile(compose)).read_text(encoding="utf-8")
+            assert "x" in Path(inspect.getfile(m.compose)).read_text(encoding="utf-8")
+            assert "x" in Path(inspect.getsourcefile(m.main)).read_text(encoding="utf-8")
+            for path in _sources():
+                assert "x" in path.read_text(encoding="utf-8")
+            assert "x" in source.read_text(encoding="utf-8")
+            assert "x" in [p for p in Path(m.compose.__file__).parent.glob("*.py")][0].read_text(encoding="utf-8")
+        """, [], id="read-text-and-exit-partial-pass-sources-found-from-production-modules"),
+    pytest.param("""\
+        import inspect
+        from pathlib import Path
+
+
+        def test_a(tmp_path, helper):
+            for one in [tmp_path / "a.txt", tmp_path / "b.txt"]:
+                assert "x" in one.read_text(encoding="utf-8")
+            assert "x" in Path(inspect.getsourcefile(helper)).read_text(encoding="utf-8")
+        """, [_hit(7, "exit-partial", 'assert "x" in one.read_text(encoding="utf-8")'),
+              _hit(7, "read-text", 'assert "x" in one.read_text(encoding="utf-8")'),
+              _hit(8, "exit-partial", 'assert "x" in Path(inspect.getsourcefile(helper)).read_text(encoding="utf-8")'),
+              _hit(8, "read-text", 'assert "x" in Path(inspect.getsourcefile(helper)).read_text(encoding="utf-8")')],
+        id="read-text-and-exit-partial-of-files-listed-from-the-temporary-directory-or-sources-of-other-objects"),
 ]
 
 
@@ -1257,6 +1974,180 @@ def test_expected_constants_pinned_to_a_literal_in_another_test_file_pass_under_
         _hit(10, "expected-constant", "assert status in m.TERMINAL_STATUSES")]
 
 
+# 函数里导入的常量、join 拼出的、取下标与 get 取出的、推导式迭代的，与模块层常量里迭代的（再拼进另一个常量、拼进期望）
+_DERIVED_CONSTANTS = """\
+    from gherkai_core.adapters.run_store import run_dir
+    from gherkai_core.model import TARGET_DEVICES
+
+    _LISTING = "；".join(f"{p} 支持 {'、'.join(kinds)}" for p, kinds in run_dir.ALLOWED_FILESYSTEMS.items())
+    _MOVE = f"换到本机磁盘上的目录（{_LISTING}）"
+
+
+    def test_a(got):
+        from gherkai_runtime import names as runtime_names
+
+        assert got == f"索引 {runtime_names.RUNS_STATUS_GROUP_GSI}"
+        assert got == ", ".join(TARGET_DEVICES)
+        assert got == ", ".join(sorted(TARGET_DEVICES))
+        assert got == TARGET_DEVICES[0]
+        assert got == f"不支持：{_MOVE}"
+        assert got == [device for device in TARGET_DEVICES]
+        assert got == run_dir.ALLOWED_FILESYSTEMS.get("linux")
+    """
+_DERIVED_PINS = """\
+    from gherkai_core.adapters.run_store import run_dir
+    from gherkai_core.model import TARGET_DEVICES
+    from gherkai_runtime import names
+
+
+    def test_pins():
+        assert names.RUNS_STATUS_GROUP_GSI == "status_group-run_id-index"
+        assert TARGET_DEVICES == ("desktop", "android", "ios")
+        assert run_dir.ALLOWED_FILESYSTEMS == {"linux": ("ext4",)}
+    """
+
+
+def test_expected_constants_reached_through_local_imports_joins_subscripts_and_iterations_are_reported():
+    assert _hits(_DERIVED_CONSTANTS) == [
+        _hit(4, "expected-constant",
+             "_LISTING = \"；\".join(f\"{p} 支持 {'、'.join(kinds)}\" for p, kinds in run_dir.ALLOWED_FILESYSTEMS.items())", ""),
+        _hit(11, "expected-constant", 'assert got == f"索引 {runtime_names.RUNS_STATUS_GROUP_GSI}"'),
+        _hit(12, "expected-constant", 'assert got == ", ".join(TARGET_DEVICES)'),
+        _hit(13, "expected-constant", 'assert got == ", ".join(sorted(TARGET_DEVICES))'),
+        _hit(14, "expected-constant", "assert got == TARGET_DEVICES[0]"),
+        _hit(16, "expected-constant", "assert got == [device for device in TARGET_DEVICES]"),
+        _hit(17, "expected-constant", 'assert got == run_dir.ALLOWED_FILESYSTEMS.get("linux")'),
+    ]
+
+
+def test_expected_constants_reached_the_same_ways_pass_once_pinned_to_a_literal():
+    assert _hits(_DERIVED_CONSTANTS, corpus={"core/tests/test_pins.py": textwrap.dedent(_DERIVED_PINS)}) == []
+
+
+_PINNED_BY_TYPED = """\
+    from gherkai_core.model import MAX_ID_BYTES, TARGET_DEVICES, UI_KINDS
+
+
+    def test_a(got):
+        assert got == MAX_ID_BYTES
+        assert got == TARGET_DEVICES
+        assert got == UI_KINDS
+    """
+# 一层 typed 包着整个元组或列表，另一边是字面量的元组或列表（也可再包一层 typed）：逐项对应，各项都算钉住
+_TYPED_PINS = """\
+    from _exits import typed
+    from gherkai_core.model import MAX_ID_BYTES, TARGET_DEVICES, UI_KINDS
+
+
+    def test_pins():
+        assert typed((MAX_ID_BYTES, TARGET_DEVICES)) == (255, ("desktop", "android", "ios"))
+        assert typed([UI_KINDS]) == typed([("web", "app")])
+    """
+
+
+@pytest.mark.parametrize("corpus, expected", [
+    pytest.param({}, [_hit(5, "expected-constant", "assert got == MAX_ID_BYTES"),
+                      _hit(6, "expected-constant", "assert got == TARGET_DEVICES"),
+                      _hit(7, "expected-constant", "assert got == UI_KINDS")], id="not-pinned"),
+    pytest.param({"core/tests/test_pins.py": textwrap.dedent(_TYPED_PINS)}, [], id="pinned-under-a-typed-around-the-whole-tuple"),
+])
+def test_a_typed_around_a_whole_tuple_or_list_pins_each_constant_in_it(corpus, expected):
+    assert _hits(_PINNED_BY_TYPED, corpus=corpus) == expected
+
+
+def test_module_state_the_module_changes_and_values_that_compare_by_identity_are_not_constants():
+    """`deterministic._REGISTRY` 由模块里的 append 与 clear 改动、`compose._CAPABILITIES_CACHE` 由下标赋值改动，是可变的状态；
+    `schedule._INPUT_CLOSED` 是哨兵对象，按身份相等，没有字面量能与它相等。三者都不当作期望里的生产常量；MAX_ID_BYTES 照报，
+    `config.NO_CONFIG` 是数据类的实例、按值相等，同样照报。"""
+    source = """\
+        from gherkai_cli.config import NO_CONFIG
+        from gherkai_core import schedule as sch
+        from gherkai_core.model import MAX_ID_BYTES
+        from gherkai_runtime import compose
+        from gherkai_worker_novaact import deterministic as d
+
+
+        def test_a(got):
+            assert got == list(d._REGISTRY)
+            assert got == dict(compose._CAPABILITIES_CACHE)
+            assert got == [sch._INPUT_CLOSED]
+            assert got == MAX_ID_BYTES
+            assert got == NO_CONFIG
+        """
+    assert _hits(source) == [_hit(12, "expected-constant", "assert got == MAX_ID_BYTES"),
+                             _hit(13, "expected-constant", "assert got == NO_CONFIG")]
+
+
+# 缩影仓库里自己的生产模块：模块层的名字各经一种写法改动，或是一种哨兵、一种按值相等的类的实例
+_STATE_MODULE = """\
+import dataclasses
+from dataclasses import dataclass as record
+
+REBOUND = 1
+COUNTED = 0
+COUNTED += 1
+KEYED = {"a": 1}
+POPPED = [1]
+UPDATED = {"a": 1}
+MARK = object()
+LIMIT = 3
+
+
+def reset():
+    global REBOUND
+    REBOUND = 2
+    del KEYED["a"]
+    POPPED.pop()
+    UPDATED.update(b=2)
+
+
+class _Plain:
+    pass
+
+
+class _Equal:
+    def __eq__(self, other):
+        return True
+
+
+class _Derived(int):
+    pass
+
+
+@record(frozen=True)
+class _Record:
+    a: int = 0
+
+
+@dataclasses.dataclass(eq=False)
+class _Identity:
+    a: int = 0
+
+
+PLAIN = _Plain()
+EQUAL = _Equal()
+DERIVED = _Derived()
+RECORD = _Record()
+IDENTITY = _Identity()
+"""
+_STATE_NAMES = ("REBOUND", "COUNTED", "KEYED", "POPPED", "UPDATED", "MARK", "LIMIT", "PLAIN", "EQUAL", "DERIVED", "RECORD", "IDENTITY")
+
+
+def test_names_the_module_changes_and_sentinels_are_not_constants_and_values_that_compare_by_value_are(tmp_path):
+    """global 改绑、增量赋值、del 下标、pop 与 update 改动过的名字是可变的状态，object() 与没有比较方法、没有基类的类的实例（连同
+    eq=False 的数据类的）是哨兵：都不报。类体里有 __eq__ 的、有基类的类与数据类的实例按值相等，与 LIMIT 一样照报。生产模块放在仓库
+    缩影自己的 gherkai_core 里。"""
+    sample = "from gherkai_core.state import " + ", ".join(_STATE_NAMES) + "\n\n\ndef test_a(got):\n" \
+        + "".join(f"    assert got == {name}\n" for name in _STATE_NAMES)
+    root = _miniature(tmp_path, {"core/gherkai_core/__init__.py": "", "core/gherkai_core/state.py": _STATE_MODULE,
+                                 "cli/tests/test_a.py": sample})
+    assert _copied_tool(root, "cli/tests/test_a.py") == WorkerExit(
+        1, "cli/tests/test_a.py:11: expected-constant · test_a · assert got == LIMIT\n"
+           "cli/tests/test_a.py:13: expected-constant · test_a · assert got == EQUAL\n"
+           "cli/tests/test_a.py:14: expected-constant · test_a · assert got == DERIVED\n"
+           "cli/tests/test_a.py:15: expected-constant · test_a · assert got == RECORD\n", "")
+
+
 # ── 登记的例外 ────────────────────────────────────────────────────────────────
 
 _REGISTERED_FILE = """\
@@ -1273,6 +2164,192 @@ _REGISTERED_FILE = """\
 def test_a_registered_file_and_rule_are_not_reported_and_its_other_rules_are():
     assert unregistered(scan({"cli/tests/test_exits.py": textwrap.dedent(_REGISTERED_FILE)}, {})) == [
         Hit("cli/tests/test_exits.py", 6, "test_a", "raises", "with pytest.raises(KeyError):")]
+
+
+def test_the_same_source_in_a_file_without_registrations_keeps_both_rules():
+    assert unregistered(scan({"cli/tests/test_other.py": textwrap.dedent(_REGISTERED_FILE)}, {})) == [
+        Hit("cli/tests/test_other.py", 5, "test_a", "entry-readouterr", 'assert capsys.readouterr() == ("", "")'),
+        Hit("cli/tests/test_other.py", 6, "test_a", "raises", "with pytest.raises(KeyError):")]
+
+
+# 本地函数的入口一类的命中登记为例外时，调用它的地方不报 entry-wrapped（它自己的命中照旧由 scan 给出、由登记去掉）
+_READS_CAPTURED = """\
+    def _read(capsys):
+        return capsys.readouterr()
+
+
+    def test_a(capsys):
+        assert _read(capsys) == ("", "")
+    """
+
+
+def test_a_function_whose_entry_hits_are_registered_does_not_wrap_an_entry():
+    assert scan({"cli/tests/test_exits.py": textwrap.dedent(_READS_CAPTURED)}, {}) == [
+        Hit("cli/tests/test_exits.py", 2, "_read", "entry-readouterr", "return capsys.readouterr()")]
+
+
+def test_the_same_function_in_a_file_without_registrations_wraps_an_entry():
+    assert scan({"cli/tests/test_other.py": textwrap.dedent(_READS_CAPTURED)}, {}) == [
+        Hit("cli/tests/test_other.py", 2, "_read", "entry-readouterr", "return capsys.readouterr()"),
+        Hit("cli/tests/test_other.py", 6, "test_a", "entry-wrapped", 'assert _read(capsys) == ("", "")')]
+
+
+_EQUALITY = "class _Any:\n    def __eq__(self, other):\n        return True\n"
+
+
+def test_the_comparison_objects_of_the_shared_helpers_are_registered():
+    assert unregistered(scan({"cli/tests/_exits.py": _EQUALITY}, {})) == []
+
+
+def test_a_comparison_object_in_another_test_file_is_reported():
+    assert unregistered(scan({"cli/tests/_other.py": _EQUALITY}, {})) == [
+        Hit("cli/tests/_other.py", 1, "_Any", "eq-class", "class _Any:")]
+
+
+# ── 别的测试文件里的函数与夹具 ────────────────────────────────────────────────
+
+_WRAPPERS_ELSEWHERE = """\
+    import pytest
+
+    from gherkai_cli import __main__ as m
+
+
+    def _main(argv):
+        return m.main(argv)
+
+
+    @pytest.fixture
+    def ran():
+        return m.main([])
+    """
+_CONFTEST_WRAPPER = """\
+    import pytest
+
+    from gherkai_cli import __main__ as m
+
+
+    @pytest.fixture
+    def listed():
+        return m.main(["list-runs"])
+    """
+_OTHER_FILES = {"cli/tests/test_tunnel_cli.py": textwrap.dedent(_WRAPPERS_ELSEWHERE),
+                "cli/tests/conftest.py": textwrap.dedent(_CONFTEST_WRAPPER)}
+
+
+def test_entry_wrapped_follows_imports_and_conftest_fixtures_into_other_test_files():
+    """导入进来的函数与夹具按导入解析到定义它的文件；没有导入的夹具名按所在目录的 conftest 找；解析不出的模块不报。"""
+    source = """\
+        import test_tunnel_cli
+        from elsewhere import _other
+        from test_tunnel_cli import _main
+        from test_tunnel_cli import ran  # noqa: F401 —— 夹具
+
+
+        def test_a(listed, ran):
+            _main(["run"])
+            test_tunnel_cli._main(["plan"])
+            _other(["x"])
+        """
+    assert scan({"cli/tests/test_new.py": textwrap.dedent(source)}, _OTHER_FILES) == [
+        Hit("cli/tests/test_new.py", 7, "test_a", "entry-wrapped", "def test_a(listed, ran):"),
+        Hit("cli/tests/test_new.py", 7, "test_a", "entry-wrapped", "def test_a(listed, ran):"),
+        Hit("cli/tests/test_new.py", 8, "test_a", "entry-wrapped", '_main(["run"])'),
+        Hit("cli/tests/test_new.py", 9, "test_a", "entry-wrapped", 'test_tunnel_cli._main(["plan"])')]
+
+
+def test_a_test_file_in_another_directory_imports_from_cli_tests_and_does_not_see_its_conftest():
+    source = 'from test_tunnel_cli import _main\n\n\ndef test_a(listed):\n    _main(["run"])\n'
+    assert scan({"deploy_aws/tests/test_new.py": source}, _OTHER_FILES) == [
+        Hit("deploy_aws/tests/test_new.py", 5, "test_a", "entry-wrapped", '_main(["run"])')]
+
+
+def test_a_plain_function_of_the_same_name_does_not_hide_a_conftest_fixture_and_an_import_from_elsewhere_does():
+    """模块层同名的普通函数不是夹具，pytest 照旧取 conftest 里的；从解析不到的模块导入的同名对象可能就是夹具，定不下来，不报。"""
+    conftest = _CONFTEST_WRAPPER + '\n\n    @pytest.fixture\n    def ran():\n        return m.main(["run"])\n'
+    source = "from elsewhere import ran\n\n\ndef listed():\n    return []\n\n\ndef test_a(listed, ran):\n    pass\n"
+    assert scan({"cli/tests/test_new.py": source}, {"cli/tests/conftest.py": textwrap.dedent(conftest)}) == [
+        Hit("cli/tests/test_new.py", 8, "test_a", "entry-wrapped", "def test_a(listed, ran):")]
+
+
+def test_a_module_in_the_same_directory_comes_before_the_one_in_cli_tests():
+    source = 'from test_tunnel_cli import _main\n\n\ndef test_a():\n    _main(["run"])\n'
+    same_directory = {**_OTHER_FILES, "deploy_aws/tests/test_tunnel_cli.py": "def _main(argv):\n    return list(argv)\n"}
+    assert scan({"deploy_aws/tests/test_new.py": source}, same_directory) == []
+
+
+def test_entry_wrapped_passes_on_through_local_functions_and_through_functions_of_the_other_file():
+    """本地函数调用导入的包装、导入的函数再调用它那个文件里经旧入口取出口的函数：两级都传递下去。"""
+    elsewhere = "from gherkai_cli import __main__ as m\n\n\ndef _outer(argv):\n    return _inner(argv)\n\n\ndef _inner(argv):\n" \
+                "    return m.main(argv)\n"
+    source = 'from test_chain import _outer\n\n\ndef _local(argv):\n    return _outer(argv)\n\n\ndef test_a():\n    _local(["status"])\n'
+    assert scan({"cli/tests/test_new.py": source}, {"cli/tests/test_chain.py": elsewhere}) == [
+        Hit("cli/tests/test_new.py", 5, "_local", "entry-wrapped", "return _outer(argv)"),
+        Hit("cli/tests/test_new.py", 9, "test_a", "entry-wrapped", '_local(["status"])')]
+
+
+_FIXTURE_WRAPS = '\n\n@pytest.fixture\ndef {name}():\n    return m.main([])\n'
+_FIXTURE_PLAIN = '\n\n@pytest.fixture\ndef {name}():\n    return []\n'
+_FIXTURE_HEAD = "import pytest\n\nfrom gherkai_cli import __main__ as m\n"
+
+
+def test_conftest_fixtures_are_found_in_the_nearest_directory_that_gives_them_and_through_their_imports():
+    """cli/tests/sub 下的测试取用夹具：listed 只在上一层的 conftest 里，ran 在近的一层是普通的、远的一层经旧入口，made 反过来；
+    shared 由近的一层的 conftest 从别的测试文件导入；hidden 在近的一层是从解析不到的模块导入的，可能就是夹具，定不下来。"""
+    near = _FIXTURE_HEAD + "from _shared_fixtures import shared  # noqa: F401\nfrom elsewhere import hidden  # noqa: F401\n" \
+        + _FIXTURE_PLAIN.format(name="ran") + _FIXTURE_WRAPS.format(name="made")
+    far = _FIXTURE_HEAD + "".join(_FIXTURE_WRAPS.format(name=n) for n in ("listed", "ran", "hidden")) + _FIXTURE_PLAIN.format(name="made")
+    corpus = {"cli/tests/sub/conftest.py": near, "cli/tests/conftest.py": far,
+              "cli/tests/_shared_fixtures.py": _FIXTURE_HEAD + _FIXTURE_WRAPS.format(name="shared")}
+    source = "".join(f"def test_{n}({names}):\n    pass\n\n\n" for n, names in (("a", "listed, ran"), ("b", "made"), ("c", "shared"),
+                                                                          ("d", "hidden")))
+    assert scan({"cli/tests/sub/test_new.py": source}, corpus) == [
+        Hit("cli/tests/sub/test_new.py", 1, "test_a", "entry-wrapped", "def test_a(listed, ran):"),
+        Hit("cli/tests/sub/test_new.py", 5, "test_b", "entry-wrapped", "def test_b(made):"),
+        Hit("cli/tests/sub/test_new.py", 9, "test_c", "entry-wrapped", "def test_c(shared):")]
+
+
+def test_a_fixture_defined_in_the_class_of_a_test_method_comes_before_the_module_and_the_conftest():
+    """TestOwn 自己的 listed 与 part 是普通的，遮住 conftest 里经旧入口的 listed 与模块层给出出口的 part；TestWrapped 自己的 made 经旧
+    入口，listed 照旧取 conftest 的、part 取模块层的。"""
+    source = """\
+        import pytest
+
+        from _exits import cli_exit
+        from gherkai_cli import __main__ as m
+
+
+        @pytest.fixture
+        def part():
+            return cli_exit(["status"]).out
+
+
+        class TestOwn:
+            @pytest.fixture
+            def listed(self):
+                return []
+
+            @pytest.fixture
+            def part(self):
+                return "run r1"
+
+            def test_a(self, listed, part):
+                assert "r1" in part
+
+
+        class TestWrapped:
+            @pytest.fixture
+            def made(self):
+                return m.main([])
+
+            def test_b(self, made, listed, part):
+                assert "r1" in part
+        """
+    conftest = _FIXTURE_HEAD + _FIXTURE_WRAPS.format(name="listed")
+    assert scan({"cli/tests/test_new.py": textwrap.dedent(source)}, {"cli/tests/conftest.py": conftest}) == [
+        Hit("cli/tests/test_new.py", 28, "TestWrapped", "entry-main", "return m.main([])"),
+        Hit("cli/tests/test_new.py", 30, "TestWrapped", "entry-wrapped", "def test_b(self, made, listed, part):"),
+        Hit("cli/tests/test_new.py", 30, "TestWrapped", "entry-wrapped", "def test_b(self, made, listed, part):"),
+        Hit("cli/tests/test_new.py", 31, "TestWrapped", "exit-partial", 'assert "r1" in part')]
 
 
 def test_a_registration_without_hits_is_stale():
@@ -1309,6 +2386,12 @@ def test_read_table_skips_the_description_and_blank_lines():
                  id="unknown-rule"),
     pytest.param("cli/tests/test_a.py\traises\t1\ncli/tests/test_a.py\traises\t2\n",
                  "登记表第 2 行重复登记了 cli/tests/test_a.py 的 raises", id="repeated"),
+    pytest.param("# 说明\ncli/tests/test_a.py\traises\t²\n",
+                 "登记表第 2 行不是「路径<TAB>规则<TAB>正整数」，或规则不在 RULES 里：'cli/tests/test_a.py\\traises\\t²'",
+                 id="superscript-digit"),
+    pytest.param("cli/tests/test_a.py\traises\t٣\n",
+                 "登记表第 1 行不是「路径<TAB>规则<TAB>正整数」，或规则不在 RULES 里：'cli/tests/test_a.py\\traises\\t٣'",
+                 id="arabic-indic-digit"),
 ])
 def test_read_table_rejects_lines_out_of_form(text, message):
     assert outcome(read_table, text) == Raised(ValueError, message)
@@ -1317,10 +2400,12 @@ def test_read_table_rejects_lines_out_of_form(text, message):
 @pytest.mark.parametrize("table, expected", [
     pytest.param({("cli/tests/test_a.py", "raises"): 2, ("cli/tests/test_a.py", "read-text"): 1}, [], id="equal"),
     pytest.param({("cli/tests/test_a.py", "raises"): 3, ("cli/tests/test_a.py", "read-text"): 1},
-                 ["cli/tests/test_a.py 的 raises 现在有 2 处，登记表写的是 3：把登记改成 2"], id="fewer"),
+                 [f"cli/tests/test_a.py 的 raises 现在有 2 处，登记表写的是 3：执行 `{_COMMAND} --update-table`，把登记改成 2"],
+                 id="fewer"),
     pytest.param({("cli/tests/test_a.py", "raises"): 2, ("cli/tests/test_a.py", "read-text"): 1,
                   ("cli/tests/test_b.py", "raises"): 4},
-                 ["cli/tests/test_b.py 的 raises 现在有 0 处，登记表写的是 4：把登记改成 0，即删去这一行"], id="none-left"),
+                 [f"cli/tests/test_b.py 的 raises 现在有 0 处，登记表写的是 4：执行 `{_COMMAND} --update-table`，把登记改成 0，即删去"
+                  "这一行"], id="none-left"),
     pytest.param({("cli/tests/test_a.py", "raises"): 1, ("cli/tests/test_a.py", "read-text"): 1},
                  ["cli/tests/test_a.py 的 raises 现在有 2 处，比登记表写的 1 多出 1 处：登记的数只许降。现在的各处："
                   "\n  cli/tests/test_a.py:3: raises · test_x · with pytest.raises(KeyError):"
@@ -1412,13 +2497,107 @@ def test_the_command_refuses_a_directory_outside_the_repository(tmp_path):
         2, "", f"_case_forms.py: 目录 {tmp_path.resolve()} 不在仓库 {REPO} 里：目录按 git 列出的文件展开，仓库之外的文件请逐个给出\n")
 
 
+_TOO_DEEP = ("读它的语法树或判定其中的写法时超出了递归深度的上限，原因是表达式嵌套过深，或同一个名字的重新赋值、函数之间的转交连得过长；"
+             "把过长的那一处拆开写（分成几个变量或几步）再查")
+
+
+@pytest.mark.parametrize("text", [
+    pytest.param("TOTAL = " + " + ".join(["1"] * 100000) + "\n", id="parsing"),
+    pytest.param("TOTAL = " + " + ".join(["1"] * 3000) + "\n", id="binding-the-names"),
+    pytest.param("def test_a(got):\n    assert " + " + ".join(["got.out"] * 750) + ' == ""\n', id="judging-an-assertion"),
+])
+def test_the_command_refuses_a_file_with_an_expression_nested_too_deeply(tmp_path, text):
+    """十万项相加的在解析时就超出递归深度；三千项的解析得出、记下各名字的绑定时超出；断言里七百五十项的绑定记得下、判定被核的值时
+    超出（判定每一层走的调用比记绑定的多）。三种都作为那个文件的问题报出。"""
+    sample = _sample(tmp_path, text)
+    assert _tool(str(sample)) == WorkerExit(2, "", f"_case_forms.py: 查不完 {sample}：{_TOO_DEEP}\n")
+
+
+def test_the_command_names_the_other_file_whose_function_runs_out_of_depth_when_followed(tmp_path):
+    """查 test_a.py 时顺着它调用的函数读 _helper.py：那个函数里的表达式在判定它有没有旧入口时超出递归深度，说明里给出 _helper.py。"""
+    helper = "import json\n\n\ndef read(got):\n    return json.loads(" + " + ".join(["got.out"] * 750) + ")\n"
+    root = _miniature(tmp_path, {"cli/tests/test_a.py": "from _helper import read\n\n\ndef test_a():\n    read(None)\n",
+                                 "cli/tests/_helper.py": helper})
+    assert _copied_tool(root, "cli/tests/test_a.py") == WorkerExit(2, "", f"_case_forms.py: 查不完 cli/tests/_helper.py：{_TOO_DEEP}\n")
+
+
+def test_an_unexpected_error_of_the_tool_ends_with_its_traceback_and_exit_code_2(tmp_path, monkeypatch):
+    """工具自身的缺陷没有现成的输入能触发：在查文件的那一步换上一个抛出异常的函数，代替一处缺陷。"""
+    def broken(sources, corpus):
+        raise RuntimeError("工具里的缺陷")
+
+    monkeypatch.setattr(_case_forms, "scan", broken)
+    assert typed(main_exit(_case_forms.main, [str(_sample(tmp_path))])) == Exit(
+        2, "", matching_text(r"Traceback \(most recent call last\):\n(?s:.*)\nRuntimeError: 工具里的缺陷\n"))
+
+
+def test_the_command_refuses_to_run_without_git_on_the_path(tmp_path):
+    got = process_exit([sys.executable, str(TOOL), str(_sample(tmp_path))], cwd=REPO, env=worker_env(PATH=str(tmp_path)))
+    assert got == WorkerExit(2, "", "_case_forms.py: 启动不了 git（没有装 git，或它不在 PATH 上）：目录按 git 列出的文件展开，期望里的生产"
+                                    "常量也按 git 列出的测试文件判定；在装有 git 的环境里执行\n")
+
+
+def test_the_command_gives_what_git_says_and_its_exit_code_when_git_fails(tmp_path):
+    """.git 指向不存在的目录：git 以 128 结束，它自己的那一句（随 git 的版本而变，按要素比）在前，工具的说明在后。"""
+    root = _miniature(tmp_path, {"cli/tests/test_a.py": _RAISES_SAMPLE, ".git": "gitdir: /nonexistent-git-dir\n"}, git=False)
+    assert typed(_copied_tool(root, "--summary", "cli/tests")) == WorkerExit(2, "", matching_text(
+        r"fatal: [^\n]*\n" + re.escape("_case_forms.py: git 列不出 cli/tests 下的文件，以退出码 128 结束（原因见上面 git 自己的说明）："
+                                       "目录按 git 列出的文件展开，期望里的生产常量也按 git 列出的测试文件判定；在仓库的 git 工作区里执行\n")))
+
+
+_USAGE = "usage: _case_forms.py [-h] [--summary | --json | --update-table] [文件或目录 ...]\n"
+
+
+@pytest.mark.parametrize("args, error", [
+    pytest.param(("--summary", "--json", "x.py"), "argument --json: not allowed with argument --summary", id="summary-and-json"),
+    pytest.param(("--update-table", "cli/tests"), "--update-table 不带路径：它查五个测试目录，更新 cli/tests/case_forms_pending.txt",
+                 id="update-table-with-a-path"),
+    pytest.param((), "给出要查的文件或目录", id="no-path"),
+])
+def test_the_command_refuses_arguments_out_of_form(args, error):
+    assert _tool(*args) == WorkerExit(2, "", f"{_USAGE}_case_forms.py: error: {error}\n")
+
+
+def test_the_command_without_hits_prints_nothing_with_summary(tmp_path):
+    assert _tool("--summary", str(_sample(tmp_path, "def test_a():\n    assert 1 + 1 == 2\n"))) == WorkerExit(0, "", "")
+
+
+def test_the_command_without_hits_prints_an_empty_list_with_json(tmp_path):
+    assert _tool("--json", str(_sample(tmp_path, "def test_a():\n    assert 1 + 1 == 2\n"))) == WorkerExit(0, "[]\n", "")
+
+
+def test_scan_takes_back_the_directory_it_added_to_the_import_path_and_keeps_the_modules_it_imported():
+    """判定 `pytest.raises(reconciler._TaskNotLocated)` 要按顶层名导入 Lambda 的 handler 源：执行之前 sys.path 里没有 lambdas 目录时，
+    scan 返回之后也没有；已经有的留着。导入的 reconciler 留在进程里。在新起的进程里执行，结论不受同一进程里先前的导入影响。"""
+    probe = """\
+import json, sys
+sys.path.insert(0, "cli/tests")
+import _case_forms
+if sys.argv[1] == "present":
+    sys.path.append(str(_case_forms.REPO / _case_forms.LAMBDA_DIR))
+before = list(sys.path)
+source = "import pytest\\nimport reconciler\\n\\n\\ndef test_a():\\n    with pytest.raises(reconciler._TaskNotLocated):\\n        pass\\n"
+hits = _case_forms.scan({"cli/tests/test_a.py": source}, {})
+print(json.dumps({"rules": [h.rule for h in hits], "added": [p for p in sys.path if p not in before],
+                  "removed": [p for p in before if p not in sys.path], "imported": "reconciler" in sys.modules}))
+"""
+    absent = process_exit([sys.executable, "-c", probe, "absent"], cwd=REPO)
+    present = process_exit([sys.executable, "-c", probe, "present"], cwd=REPO)
+    assert ((absent.code, json_doc(absent.out), absent.err), (present.code, json_doc(present.out), present.err)) == (
+        (0, {"rules": ["raises"], "added": [], "removed": [], "imported": True}, ""),
+        (0, {"rules": ["raises"], "added": [], "removed": [], "imported": True}, ""))
+
+
 def _miniature(tmp_path: Path, files: dict[str, str], *, tracked: tuple[str, ...] = (), git: bool = True) -> Path:
     """在 tmp_path 下搭一个仓库的缩影，给出它的根目录：工具的副本放在 cli/tests 下（工具按自己所在的位置定仓库的根目录），生产包的
-    目录以符号链接指回本仓库，files 是相对路径到文本。git 为真时建 git 工作区，tracked 列出的文件加进索引，其余是还没有跟踪的。"""
+    目录以符号链接指回本仓库（files 里有落在某个生产包之下的文件时，那个包是缩影自己的目录，只有给出的文件），files 是相对路径到
+    文本。git 为真时建 git 工作区，tracked 列出的文件加进索引，其余是还没有跟踪的。"""
     root = (tmp_path / "repo").resolve()
     (root / "cli" / "tests").mkdir(parents=True)
     (root / "cli" / "tests" / "_case_forms.py").write_bytes(TOOL.read_bytes())
     for base in PRODUCTION_PACKAGES.values():
+        if any(rel.startswith(f"{base}/") for rel in files):
+            continue
         (root / base).parent.mkdir(parents=True, exist_ok=True)
         (root / base).symlink_to(REPO / base, target_is_directory=True)
     for rel, text in files.items():
@@ -1488,30 +2667,119 @@ def test_the_command_refuses_a_repository_that_is_not_a_git_work_tree(tmp_path):
                "测试文件判定；在仓库的 git 工作区里执行\n")
 
 
-def test_the_generation_command_in_the_table_description_gives_the_lines_of_the_table():
-    """表开头的说明里反引号括起的生成命令照原样执行（开头的 `uv run python` 换成执行测试的解释器），标准输出即表的各行。"""
-    table = TABLE.read_bytes().decode("utf-8")
-    lines = table.split("\n")
-    commands = [c for line in lines if line.startswith("#") for c in re.findall(r"`([^`]+)`", line)]
-    assert commands == ["uv run python cli/tests/_case_forms.py --summary cli/tests core/tests runtime/tests deploy_aws/tests "
-                        "engines/novaact/tests"]
-    listed = "".join(f"{line}\n" for line in lines if line and not line.startswith("#"))
-    assert process_exit([sys.executable, *shlex.split(commands[0])[3:]], cwd=REPO) == WorkerExit(
-        1 if listed else 0, listed, "")
+def test_the_table_description_names_the_command_that_updates_it():
+    """表开头的说明里反引号括起的命令只有更新登记表的那一条；它的三种结局由下面在仓库缩影上执行的几条用例核对。"""
+    commands = [c for line in TABLE.read_bytes().decode("utf-8").split("\n") if line.startswith("#")
+                for c in re.findall(r"`([^`]+)`", line)]
+    assert commands == ["uv run python cli/tests/_case_forms.py --update-table"]
+
+
+_TWO_RAISES = "import pytest\n\n\ndef test_a():\n    with pytest.raises(KeyError):\n        pass\n    with pytest.raises(OSError):\n" \
+              "        pass\n"
+_MINIATURE_TABLE = "cli/tests/case_forms_pending.txt"
+_EARLIER = 1_000_000_000_000_000_000   # 执行之前把登记表的修改时间设成的值：之后还是它，表就没有被写过
+
+
+def _update_table(tmp_path: Path, files: dict[str, str], table: str, *, read_only: bool = False) -> tuple[WorkerExit, str, bool]:
+    """在仓库缩影里放下 files 与登记表 table，执行 `--update-table`：给出整份出口、执行之后登记表的全文与表有没有被写过（修改时间
+    照旧即没有）。read_only 为真时登记表所在的目录在执行期间不可写。"""
+    root = _miniature(tmp_path, {**files, _MINIATURE_TABLE: table})
+    os.utime(root / _MINIATURE_TABLE, ns=(_EARLIER, _EARLIER))
+    directory = (root / _MINIATURE_TABLE).parent
+    if read_only:
+        directory.chmod(0o555)
+    try:
+        got = _copied_tool(root, "--update-table")
+    finally:
+        directory.chmod(0o755)
+    after = root / _MINIATURE_TABLE
+    return got, after.read_bytes().decode("utf-8"), after.stat().st_mtime_ns == _EARLIER
+
+
+def _command(root: Path) -> str:
+    """缩影里的工具副本在说明里给出的照抄命令的开头：执行它的解释器与它的绝对路径。"""
+    return shlex.join([sys.executable, str(root / "cli" / "tests" / "_case_forms.py")])
+
+
+def test_update_table_refuses_counts_higher_than_the_table_and_leaves_it_as_it_was(tmp_path):
+    """test_a 比表里多、test_b 表里没有；test_c 比表里少，但有一项升高就整份不改。"""
+    table = "# 说明：只许降\ncli/tests/test_a.py\traises\t1\ncli/tests/test_c.py\traises\t3\n"
+    files = {"cli/tests/test_a.py": _TWO_RAISES, "cli/tests/test_b.py": _RAISES_SAMPLE, "cli/tests/test_c.py": _RAISES_SAMPLE}
+    got, after, untouched = _update_table(tmp_path, files, table)
+    assert (got, after, untouched) == (
+        WorkerExit(1, "", "_case_forms.py: 没有改动登记表 cli/tests/case_forms_pending.txt：下面各项现在的命中比表里的多（表里没有的行按 "
+                          "0 算），登记的数只许降。新写的用例按用例的形态写；工具新增了规则或扩大了追踪面、确要让某一行升高时，由人手工改表里的"
+                          f"那一行。逐条的命中用 `{_command(tmp_path.resolve() / 'repo')} <文件>` 列出\n"
+                          "  cli/tests/test_a.py 的 raises：表里 1 处，现在 2 处\n"
+                          "  cli/tests/test_b.py 的 raises：表里 0 处，现在 1 处\n"), table, True)
+
+
+def test_update_table_lowers_the_counts_and_drops_the_lines_that_reach_zero(tmp_path):
+    table = "# 说明：只许降\ncli/tests/test_a.py\traises\t3\n# 中间的说明\ncli/tests/test_b.py\traises\t3\n" \
+            "cli/tests/test_gone.py\tread-text\t2\n"
+    assert _update_table(tmp_path, {"cli/tests/test_a.py": _TWO_RAISES, "cli/tests/test_b.py": _RAISES_SAMPLE}, table) == (
+        WorkerExit(0, "", "_case_forms.py: 登记表 cli/tests/case_forms_pending.txt 已换成现在的命中数：改小了 2 行，删去了 1 行（降到 0 的行）"
+                          "\n"), "# 说明：只许降\ncli/tests/test_a.py\traises\t2\n# 中间的说明\ncli/tests/test_b.py\traises\t1\n", False)
+
+
+def test_update_table_leaves_a_table_that_already_has_the_counts(tmp_path):
+    table = "# 说明：只许降\ncli/tests/test_a.py\traises\t2\n"
+    assert _update_table(tmp_path, {"cli/tests/test_a.py": _TWO_RAISES}, table) == (
+        WorkerExit(0, "", "_case_forms.py: 登记表 cli/tests/case_forms_pending.txt 与现在的命中数相同，没有改动\n"), table, True)
+
+
+def test_update_table_refuses_a_table_out_of_form(tmp_path):
+    table = "# 说明：只许降\ncli/tests/test_a.py raises 2\n"
+    assert _update_table(tmp_path, {"cli/tests/test_a.py": _TWO_RAISES}, table) == (
+        WorkerExit(2, "", "_case_forms.py: cli/tests/case_forms_pending.txt：登记表第 2 行不是「路径<TAB>规则<TAB>正整数」，或规则不在 RULES "
+                          "里：'cli/tests/test_a.py raises 2'\n"), table, True)
+
+
+def test_update_table_that_cannot_write_the_table_says_so_and_leaves_it_as_it_was(tmp_path):
+    """登记表所在的目录不可写：先写的临时文件建不出来，表照旧。"""
+    if os.geteuid() == 0:
+        pytest.skip("root 不受目录权限约束，构造不出不可写的目录")
+    table = "# 说明：只许降\ncli/tests/test_a.py\traises\t3\n"
+    directory = tmp_path.resolve() / "repo" / "cli" / "tests"
+    assert _update_table(tmp_path, {"cli/tests/test_a.py": _TWO_RAISES}, table, read_only=True) == (
+        WorkerExit(2, "", "_case_forms.py: 写不了登记表 cli/tests/case_forms_pending.txt（Permission denied），表没有改动；它所在的目录 "
+                          f"{directory} 可写之后再执行\n"), table, True)
+
+
+# 全仓护栏在仓库缩影里的那一句比对：与下面 test_the_old_forms_left_in_each_test_file_are_the_ones_the_table_lists 是同一个函数，由缩影
+# 里的工具副本执行（工具按自己所在的位置定仓库的根目录）
+_GUARD = ("import json, sys\nsys.path.insert(0, 'cli/tests')\nimport _case_forms as t\n"
+          "print(json.dumps(t.table_problems(t.repository_hits()), ensure_ascii=False))\n")
+
+
+def test_the_guard_on_a_repository_with_a_new_old_form_names_the_file_and_its_hits(tmp_path):
+    root = _miniature(tmp_path, {"cli/tests/test_a.py": _RAISES_SAMPLE, "cli/tests/test_new.py": _RAISES_SAMPLE,
+                                 _MINIATURE_TABLE: "# 说明\ncli/tests/test_a.py\traises\t1\n"}, tracked=("cli/tests/test_a.py",))
+    got = process_exit([sys.executable, "-c", _GUARD], cwd=root)
+    assert (got.code, json_doc(got.out), got.err) == (0, [
+        "cli/tests/test_new.py 的 raises 有 1 处，登记表里没有这个文件的这条规则：新写的用例按用例的形态写。现在的各处：\n"
+        "  cli/tests/test_new.py:5: raises · test_a · with pytest.raises(KeyError):"], "")
+
+
+def test_the_guard_on_a_repository_with_a_form_cleared_and_the_table_unchanged_asks_to_lower_it(tmp_path):
+    root = _miniature(tmp_path, {"cli/tests/test_a.py": _RAISES_SAMPLE, _MINIATURE_TABLE: "# 说明\ncli/tests/test_a.py\traises\t2\n"},
+                      tracked=("cli/tests/test_a.py",))
+    got = process_exit([sys.executable, "-c", _GUARD], cwd=root)
+    assert (got.code, json_doc(got.out), got.err) == (0, [
+        f"cli/tests/test_a.py 的 raises 现在有 1 处，登记表写的是 2：执行 `{_command(root)} --update-table`，把登记改成 1"], "")
 
 
 # ── 全仓 ──────────────────────────────────────────────────────────────────────
 
 @pytest.fixture(scope="module")
-def repository_hits() -> list[Hit]:
-    """五个测试目录里每个 Python 文件的全部命中（不看登记的例外）。"""
-    return scan(read_sources(files_to_check([str(REPO / d) for d in TEST_DIRS])), read_sources(repo_python_files()))
+def hits_in_the_repository() -> list[Hit]:
+    """五个测试目录里每个 Python 文件的全部命中（连同登记过例外的命中）。"""
+    return repository_hits()
 
 
-def test_the_old_forms_left_in_each_test_file_are_the_ones_the_table_lists(repository_hits):
-    table = read_table(TABLE.read_bytes().decode("utf-8"))
-    assert against_table(unregistered(repository_hits), table) == []
+def test_the_old_forms_left_in_each_test_file_are_the_ones_the_table_lists(hits_in_the_repository):
+    assert table_problems(hits_in_the_repository) == []
 
 
-def test_every_registered_exception_still_has_hits(repository_hits):
-    assert stale_registrations(repository_hits) == []
+def test_every_registered_exception_still_has_hits(hits_in_the_repository):
+    assert stale_registrations(hits_in_the_repository) == []

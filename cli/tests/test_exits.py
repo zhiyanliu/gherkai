@@ -2803,14 +2803,11 @@ def _module_source(module: str) -> str | None:
 
 
 def _env_scan_files() -> list[str]:
-    """扫描面上入库的 `.py`（仓库相对路径），按 git 清单取；拿不到 git 时改为遍历文件系统。"""
-    try:
-        out = subprocess.run(["git", "-C", str(_REPO), "ls-files", "-z", "--", *(f"{root}/*.py" for root in _ENV_SCAN_ROOTS)],
-                             capture_output=True, check=True, stdin=subprocess.DEVNULL)
-        files = [f for f in out.stdout.decode("utf-8").split("\0") if f]
-    except (OSError, subprocess.CalledProcessError):
-        files = [str(p.relative_to(_REPO)) for root in _ENV_SCAN_ROOTS for p in (_REPO / root).rglob("*.py")]
-    return sorted(f for f in files if (_REPO / f).is_file() and not f.startswith(_ENV_SCAN_SKIPPED))
+    """扫描面上的 `.py`（仓库相对路径）：git 列出的已跟踪与未被忽略的新文件，与查用例写法的工具列文件的是同一个函数。拿不到 git 时
+    它抛出的说明照样让这条用例失败（全仓的写法护栏同样要 git）。"""
+    from _case_forms import git_listed
+
+    return [f for f in git_listed(_ENV_SCAN_ROOTS) if f.endswith(".py") and not f.startswith(_ENV_SCAN_SKIPPED)]
 
 
 def test_the_test_environment_takes_away_every_environment_variable_the_production_code_reads():

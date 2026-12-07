@@ -14,74 +14,121 @@
 - entry-subprocess：`subprocess.check_output`、`getoutput`、`getstatusoutput`，与带 `capture_output=True` 或 stdout、stderr 是
   `subprocess.PIPE` 的 `subprocess.run`。
 - entry-popen：stdout 或 stderr 是 `subprocess.PIPE` 的 `subprocess.Popen`。
-- exit-partial：断言（assert 的条件，与体里调用 pytest.fail 的 if 的条件）核的值是共用入口的出口的一部分，或记下的调用与文件操作
-  （`aws_requests(...)` 的返回值，with 语句里 `file_ops(...)`、`spawns(...)` 给出的列表）的一部分；记录的整份列表与出口一样整份比
-  才放行，只取某个字段的推导式（`[s.args for s in spawned]`）也是取一部分。取一部分的写法：in 或
+- entry-wrapped：本地函数经旧入口取出口时，调用它的每一处。本地函数是一个文件里的模块层函数、模块层的类里的方法（`self.方法`、
+  `类.方法`、类的实例上的方法，类的构造即调用它的 `__init__`）与夹具；函数体里（连同其中嵌套的函数与 lambda）有上面六条入口规则的
+  命中，或它调用这样的函数、按参数名取用这样的夹具（一路传递下去），即经旧入口取出口。夹具报在按参数名取用它的测试函数或夹具的
+  def 那一行；夹具照 pytest 的次序找：测试方法与夹具所在的类里定义的，本文件模块层的与导入进来的，调用方所在目录与各上层目录的
+  conftest.py 里定义的与导入进来的（近的在先，同名的普通函数不遮住它）。五个测试目录里别的文件定义的函数与夹具同样算：
+  `from test_tunnel_cli import _main` 与 `import test_tunnel_cli` 按顶层模块名解析到与调用方同一目录的文件，没有时到 cli/tests 下
+  的。那个函数自己的命中照旧报在它自己身上；它的入口命中登记为例外（`REGISTERED`）的不算经旧入口取出口，调用方不报。共用入口与
+  共用辅助（各张表里的 `_exits`、`_deploy_exits` 的名字）不是本地函数。
+- exit-partial：断言（assert 的条件，与体里调用 pytest.fail 的 if 的条件）核的值是出口的一部分时报出。出口是共用入口的出口，记下的
+  调用与文件操作（`aws_requests(...)` 的返回值，with 语句里 `file_ops(...)`、`spawns(...)` 给出的列表），与读回的文件内容
+  （read_text、read_bytes 读出的与它解码出的文字，打开的文件 read 出的，目录快照 `tree(...)` 的条目的 `data`）；记录的整份列表与
+  出口一样整份比才放行，只取某个字段的推导式（`[s.args for s in spawned]`）也是取一部分。取一部分的写法：in 或
   not in 在出口里找（出口是要找的一项、另一边是字面量的也算），startswith、endswith、count、index、find、rfind、rindex、len、filter、
-  get、keys、values 与 re 的 search、match、fullmatch、findall、finditer（编译好的正则的同名方法也算），取下标、切片或属性（按位置或
+  next、get、keys、values 与 re 的 search、match、fullmatch、findall、finditer（编译好的正则的同名方法也算），取下标、切片或属性（按位置或
   名字取出口这个元组的字段除外），推导出的各项是出口里的内容时在推导式的条件里筛过，strip、rstrip、lstrip。改写与切开整段文字的
-  （replace、lower 一类字符串方法，str、repr、sorted 一类内建函数，re.sub，加号、join 与 f-string 的拼接；split 一族、partition、
-  rpartition、items、enumerate 与 re.split）不取一部分，json_doc、json_lines 读出的值的 `.value` 整份取出它包着的值，结果都仍是那个
-  出口，之后再取一部分的照报。辅助取回的 `Raised`（`outcome(...)` 的结果，`call_exit(...)` 与 `lambda_exit(...)` 的 `.value`，日志
-  记录的 `.exc`）带着的异常本体 `.error` 不在出口的相等之内：取到它、再从它取字段、`__cause__` 与 `response` 的写法不报，一路经过的
-  下标与字段也不报（约定的写法是先整份比 `Raised`，再从本体取）。来源在一个函数之内按赋值、for 的绑定与推导式追踪，命中报在每一处
+  （replace、lower、decode 一类字符串方法，str、repr、sorted 一类内建函数，re.sub，加号、join 与 f-string 的拼接；split 一族、
+  partition、rpartition、items、enumerate 与 re.split）不取一部分，读出口的共用辅助（`SHARED_READERS` 里 read 一类：json_doc、
+  json_lines、parse_output、parse_table、parse_tree）读出的值仍是那个出口，json_doc、json_lines 读出的值的 `.value` 整份取出它包着的
+  值，之后再取一部分的照报；`written_so_far()` 给出的 (标准输出, 标准错误) 同样是出口。辅助取回的 `Raised`（`outcome(...)` 的结果，
+  `call_exit(...)` 与 `lambda_exit(...)` 的 `.value`，日志记录的 `.exc`）带着的异常本体 `.error` 不在出口的相等之内：取到它、再从它
+  取字段、`__cause__` 与 `response` 的写法不报，一路经过的下标与字段也不报（约定的写法是先整份比 `Raised`，再从本体取）。来源在一个
+  文件之内追踪：函数之内按赋值、for 的绑定、推导式与字面量的元组、列表、字典（解包、按下标或键取出之后各是各的来源；出口的各项解包给
+  几个名字的，如 `[line] = 出口.splitlines()`，与 for 逐项取出的一样各是出口里的一项）；函数之间经本文件的函数与方法的返回值（每一个
+  return 都来自出口时，调用它得到的就是合成的那种来源，合成的办法见下「判定的边界」，被调函数里取一部分的各处换成调用的那一处）、
+  同一文件里的夹具给出的值（取一部分的各处换成取用它的那个函数的 def）与本文件的函数的参数（见下「判定的边界」）。命中报在每一处
   取一部分的地方（同一处只报一次，写在赋值里的报在赋值那一行）。断言里只看被核的值所到的地方：== 与 != 的左边，in 与 not in 被查找
   的一边（另一边是字面量时两边都看），别的比较的两边，以及经过逻辑运算、算术、字面量的容器、f-string、条件表达式的两个分支、下标与
-  属性的对象、方法的对象、推导出的各项、内建函数、typed 与读出口的共用辅助的参数所到的地方。不看的：== 与 != 的右边（期望：出口里不受控的要素取出来代入期望，按要素比），
-  别的函数调用的参数（输入：取出的一部分交给下一条命令或别的辅助，推导出的各项是这样的调用时迭代的出口也是输入），条件表达式的条件与
-  推导式的条件（只决定怎样改写、筛哪些）。
+  属性的对象、方法的对象、推导出的各项、内建函数、typed 与读出口的共用辅助的参数所到的地方。不看的：== 与 != 的右边（期望：出口里
+  不受控的要素取出来代入期望，按要素比），别的函数调用的参数（输入：取出的一部分交给下一条命令或别的辅助，推导出的各项是这样的
+  调用时迭代的出口也是输入；交给本文件的函数、在那里比的照参数追踪），条件表达式的条件与推导式的条件（只决定怎样改写、筛哪些）。
 - raises：`pytest.raises` 的类是 Exception 的子类，元组里有一个就算。类经导入、本文件里的类定义、只赋值一次的局部变量、条件表达式与
   parametrize 的值解析；SystemExit、KeyboardInterrupt、BaseException、pytest.fail.Exception 不是 Exception 的子类，不报。
-- json-loads：`json.loads` 读共用入口的出口或读回的文件内容（read_text、read_bytes 读出的与它解码出的文字，打开的文件 read 出的，
-  目录快照 `tree(...)` 的条目的 `data` 与它解码出的文字），`json.load` 读打开的文件。读回的文件改用 `json_doc(文字, end="")`。
+- json-loads：`json.loads` 读出口或读回的文件内容（连同从中改写、切开与取出的部分），`json.load` 读打开的文件。读回的文件改用
+  `json_doc(文字, end="")`。
 - read-text：`.read_text(`，与以文本方式读的 open：内建的与 io.open；路径对象的 open 要带 encoding、errors 或 newline，或是对路径
   运算、Path 构造的结果调用。改为取字节、按 UTF-8 严格解码（`path.read_bytes().decode("utf-8")`），或取 `tree(...)` 的条目的 `data`。
 - expected-dataclass：期望一侧构造生产的数据类时带位置参数，或没有按关键字给全 `__init__` 的各参数（带 `**` 的不报）。
-- expected-constant：期望一侧直接用到生产模块的模块层大写常量（顺着 from 导入找到定义它的模块），而全部测试里没有一条断言拿这个
-  常量与字面量整份相等：`常量 == 字面量`（两边各可包一层 typed，元组与列表逐项对应），字面量可以是 frozenset、set、tuple、list、
-  dict 包着的字面量。
+- expected-constant：期望一侧直接用到生产模块的模块层大写常量（顺着 from 导入找到定义它的模块，函数里的导入同样解析），而全部测试里
+  没有一条断言拿这个常量与字面量整份相等：`常量 == 字面量`（两边各可包一层 typed，元组与列表逐项对应，typed 包着整个元组或列表的
+  同样逐项对应），字面量可以是 frozenset、set、tuple、list、dict 包着的字面量。模块里改动过的名字（对它的下标或属性赋值或 del、
+  增量赋值、global 改绑、调用 append 一类原地改动的方法）是可变的状态，模块层的哨兵（值是 `object()`，或本模块里没有比较方法、没有
+  基类的类的实例；类体里有 `__eq__`、`__ne__` 的与生成比较方法的数据类按值相等，不是哨兵）按身份相等、没有字面量能与它相等，两种都
+  不算常量。
+- eq-class：五个测试目录里的文件定义带 `__eq__` 或 `__ne__` 的类（类体里用 def 定义、或赋值给出这两个方法之一；数据类与具名元组自动
+  生成的不算），报在 class 那一行：期望里按要素比的部分只用共用的匹配对象（`matching`、`matching_text`），各测试文件不另写比较对象。
 
 期望一侧：断言里 == 与 != 的右边（`实际 == 期望` 的写法），in 与 not in 的两边里另一边不是字面量的那一边。从那里经过字面量的容器、
-f-string、运算、条件表达式的两个分支、类的构造（名字以大写字母开头的调用）、typed、共用辅助的出口与记录的类型（`Exit`、`CallExit`、
-`FileOp`、`File` 一类）、按要素比的匹配对象（`matching`、`matching_text`）与 `Raised.of`（这几种不论导入成什么名字）、内建的类型转换、
-字符串的方法；名字顺着只赋值一次的绑定与 parametrize 的值找；不进别的函数调用，那是被测的调用，它的参数是输入。
+f-string、运算、条件表达式的两个分支、推导出的各项与推导式迭代的对象、取下标的对象（下标本身是键）、类的构造（名字以大写字母开头的
+调用）、typed、共用辅助的出口与记录的类型（`Exit`、`CallExit`、`FileOp`、`File` 一类）、按要素比的匹配对象（`matching`、
+`matching_text`）与 `Raised.of`（这几种不论导入成什么名字）、内建的类型转换、字符串的方法（join 一类，连同它的参数）与映射的
+items、keys、values、get（只看方法所在的对象）；名字顺着只赋值一次的绑定与 parametrize 的值找；不进别的函数调用，那是被测的调用，
+它的参数是输入。
 
-仓库里的文件：路径由 `__file__` 或测试辅助模块里由它推出的仓库路径常量（`REPO_PATHS`）推出（经赋值、for 与 with 的绑定、属性、下标、
-运算、f-string 与调用追溯）的，是用例的输入，不是被测代码写下的文件，read-text 与 json-loads 不报；这样的目录的 `tree(...)` 快照
-同此。
+仓库里的文件：路径由 `__file__`、生产模块的源文件（`inspect.getsourcefile`、`inspect.getfile` 的参数是生产模块或其中的对象）或测试
+辅助模块里由 `__file__` 推出的仓库路径常量（`REPO_PATHS`）推出（经赋值、for 与 with 的绑定、parametrize 的参数表、属性、下标、运算、
+f-string、字面量的容器与推导式、调用的对象或参数，与每一个 return 都给出这样的路径的函数追溯；函数是本文件的，或按导入解析到测试
+目录里别的文件的）的，是用例的输入，不是被测代码写下的文件，read-text、json-loads 与 exit-partial 都不报；这样的目录的 `tree(...)`
+快照同此。
 
-判定的边界：每条规则只报按语法就能确定的。名字解析不出（局部变量另有别的赋值、经 `getattr` 或 `importlib` 取得）、来源追踪不到
-（经参数传进辅助函数、跨文件的辅助与 conftest 里的夹具）、类拿不到（测试辅助模块里定义的异常、`type(x)`）的都不报，漏给读的人，
-不出误报。出口的来源在一个函数之内按赋值追踪：共用入口（`SHARED_ENTRIES`）的返回值、它的各字段与解包出的名字、经 `SHARED_READERS`
-里的 json 一类读出的值、记下调用与文件操作的共用辅助（`SHARED_RECORDERS`）给出的记录（返回的，与 with 语句或 ExitStack 的
-`enter_context` 给出的；with 绑定到名字之外的目标上的不追踪）、本文件里只是转交它们的函数与同一文件里的夹具的返回值；名字的每一处
-赋值都来自同一种来源时才算。读回的文件内容同样在一个函数之内追踪，目录快照（`SHARED_READERS` 里的 snapshot 一类）经取下标、get、
-values、items 与 for 的绑定到条目，标注为 `File` 的参数也是条目。
-异常类与生产数据类的判定要导入它们（仓库的解释器里装着生产包）；测试辅助模块与 tools/ 里的模块不导入，命令行与测试进程里的判定
-因此相同。
+判定的边界：每条规则只报按语法就能确定的。名字解析不出（局部变量另有别的赋值、经 `getattr` 或 `importlib` 取得）、来源追踪不到、类拿不到
+（测试辅助模块里定义的异常、`type(x)`）的都不报，漏给读的人，不出误报。出口的来源在一个文件之内追踪，追踪得到的：共用入口
+（`SHARED_ENTRIES`）的返回值、它的各字段与解包出的名字、读出口的共用辅助读出的值、记下调用与文件操作的共用辅助（`SHARED_RECORDERS`）给出的
+记录（返回的，与 with 语句或 ExitStack 的 `enter_context` 给出的；with 绑定到名字之外的目标上的不追踪）、读回的文件内容（目录快照经取下标、
+get、values、items 与 for 的绑定到条目，标注为 `File` 的参数也是条目）、本文件里的函数与方法的返回值、同一文件里的夹具给出的值。名字的每一
+处赋值、函数的每一个 return 都来自出口时才算，合成的办法：都是同一种来源的照那一种；都是出口里的内容而种类或字段不同的（一处是标准输出、一
+处是标准错误，一处是读出的整份、一处是从中取出的一部分）算出口里的一项，之后取一部分的照报；都是整份的出口而字段不同的（`cli_exit` 与
+`call_exit`），字段数相同时按位置合并、各处名字相同的字段照名字取，字段数不同的不算；有的是整份的出口、有的是它的一部分，或有一处不是出口
+的，不算。元组、列表、字典逐项合成，来源不一的那一项不算。本文件的函数的参数：函数只经名字调用（没有被当作值传走，例如交给回调、参数化或别
+的函数），各处调用在这个参数上给的都是出口时，函数体里的参数即是照上面合成的来源，体里取一部分的照报；有一处用默认值、经 * 或 ** 展开的不
+算，方法与带装饰器的函数的参数不追踪。返回值与参数不跨文件追踪（导入的函数只看 entry-wrapped）。entry-wrapped 解析不出的不报：导入的模块不
+在五个测试目录里、按顶层名找不到；夹具来自五个测试目录之外的 conftest 与 pytest 插件、autouse 的夹具、`pytest.mark.usefixtures` 与
+`request.getfixturevalue` 取用的、改写同名上层夹具的、同名绑定是别的形态的、同名的导入解析不出的（它可能就是夹具，不再往上一层找）；嵌套在
+函数里的函数不是本地函数（它的命中已报在所在的函数上）；函数被当作值交给 `outcome`、`call_exit` 一类时不是调用，调用方不报（它自己的命中照
+报）。entry-wrapped 沿用六条入口规则的判定：为布置输入起 git 一类子进程的辅助，调用它的地方同样报出。读回的文件不分是被测代码写下的还是用
+例自己摆下的（路径由上面「仓库里的文件」推出的除外）：用例在断言里对自己摆下的文件只比一部分的照报。
+异常类与生产数据类的判定要导入它们（仓库的解释器里装着生产包）；测试辅助模块与 tools/ 里的模块不导入，命令行与测试进程里的判定因此相同。导
+入过的生产模块留在调用 `scan` 的进程里；为按顶层名导入 Lambda 的 handler 源追加到 sys.path 的目录，`scan` 返回之前撤回（调用之前已在其中的
+不动）。
 
-工具不判定、只能靠读的写法：期望由生产函数拼出；用例的输入是不是基准点名的那一个；枚举成员或类当作期望；比的是不是出口（读回的
-内部对象）；在辅助函数里对参数做的局部断言，出口的一部分交给辅助函数之后再比（`_without_frames(got.out[2:]) == …`）；只比出口的一个
-字段、不比其余各项（`.code == 0` 而两条流不比）；`splitlines()` 之后整份比（末尾有没有换行比不出，单独的回车、换页符、U+2028 一类
-也被当作行尾）；出口是要找的一项、另一边不是字面量（`run_id in 某个集合`）；核出口的只是条件表达式或推导式的条件，得出的值不是出口
-里的内容（`("ok" if "x" in got.out else "no") == "ok"`、`[1 for line in 出口的各行 if "x" in line]`）；== 反过来写（期望在左边）时
-左边的期望与右边的实际。
+工具不判定、只能靠读的写法：期望由生产函数拼出；用例的输入是不是基准点名的那一个；枚举成员或类当作期望；比的是不是出口（读回的内部对象，替
+身记下的调用）；取了出口却没有比（返回值被丢弃）；跨文件的辅助函数里对参数做的局部断言，与出口的一部分交给别的文件的辅助函数、方法、带装饰
+器的函数或被当作值传走的函数之后再比；本文件的函数在有的调用里拿到出口、在别的调用里拿到别的值，或有的拿到整份的出口、有的拿到它的一部分时，
+函数里对它只比一部分；带星号的解包（`first, *rest = 出口的各行`）之后只比一部分；只比出口的一个字段、不比其余各项（`.code == 0` 而两条流不
+比）；`splitlines()` 之后整份比（末尾有没有换行比不出，单独的回车、换页符、U+2028 一类也被当作行尾）；出口是要找的一项、另一边不是字面量
+（`run_id in 某个集合`）；核出口的只是条件表达式或推导式的条件，得出的值不是出口里的内容（`("ok" if "x" in got.out else "no") == "ok"`、
+`[1 for line in 出口的各行 if "x" in line]`）；== 反过来写（期望在左边）时左边的期望与右边的实际；在测试里经 setattr 一类给类装上的比较方
+法；经旧入口取出口的夹具来自五个测试目录之外的 conftest 或 pytest 插件、是 autouse 的、经 usefixtures 或 getfixturevalue 取用的（上面「判
+定的边界」里 entry-wrapped 解析不出的几种）。
 
 例外是登记的：确有理由保留某种写法的文件按「文件、规则、理由」登记在 `REGISTERED`，工具对登记过的文件与规则不报。共用入口、交给
-子进程执行的驱动脚本与各护栏自己的实现即是这样：它们就是那个入口或那个检查，换不成共用辅助。现有的旧写法不靠登记放行，它们记在
-「尚有旧写法」的登记表 cli/tests/case_forms_pending.txt 里，由护栏 cli/tests/test_case_forms.py 核对，表的说明写着怎样生成。
+子进程执行的驱动脚本、共用辅助自己的比较对象与各护栏自己的实现即是这样：它们就是那个入口、那种比较或那个检查，换不成共用辅助。
+登记的增删由读 diff 的人核对，用例只核每项登记都还有命中。现有的旧写法不靠登记放行，它们记在「尚有旧写法」的登记表
+cli/tests/case_forms_pending.txt 里，由护栏 cli/tests/test_case_forms.py 核对：表里的数只许降，用 `--update-table` 更新；确要让某一
+行升高（工具新增了规则或扩大了追踪面）时由人手工改表里的那一行。
 
 用法（在仓库根目录，用仓库的解释器）：
 
     python cli/tests/_case_forms.py <文件或目录…>              逐条打印命中：`路径:行: 规则 · 所在的顶层函数或类 · 那一行`
     python cli/tests/_case_forms.py --summary <文件或目录…>    按文件与规则给个数，每行 `路径<TAB>规则<TAB>个数`（登记表的格式）
     python cli/tests/_case_forms.py --json <文件或目录…>       机读的清单：对象的列表，键为 file、line、scope、rule、text
+    python cli/tests/_case_forms.py --update-table             按五个测试目录现在的命中数更新登记表（不带路径）
 
 模块层的命中没有所在的函数，逐条打印时省去那一段，--json 里 scope 为空字符串。目录按 git 列出的文件展开（已跟踪的与未被忽略的新
 文件），取其中全部的 `.py`：测试文件之外，辅助模块、conftest 与交给子进程执行的脚本同样要查；仓库之外的文件逐个给出。仓库里的文件
 按相对于仓库根目录的路径给出，仓库之外的按解析之后的绝对路径。「期望里的生产常量」是否已有字面量钉住，按仓库五个测试目录里的
-全部 Python 文件与给出的文件判定。有命中退出码 1，没有 0；自身出错
-（路径不存在、不是 Python 文件、不是 UTF-8、语法错误、仓库不是 git 工作区、git 启动不了或失败）退出码 2。
+全部 Python 文件与给出的文件判定。`--update-table` 算出五个测试目录里各文件、各规则现在的命中数（登记过例外的命中不算）与表里的逐项比：
+有一项比表里高（表里没有的行按 0 算）时不改表，在标准错误上逐项写出文件、规则、表里的数与现在的数，退出码 1；没有时把降了的行改成
+现在的数、降到 0 的行删去（`#` 开头的说明与各行的先后照旧），在标准错误上说明改小了几行、删去了几行，退出码 0（先写到同一目录里的
+临时文件、再换上，写不了时表照旧，退出码 2）；表已经与现在的数相同时不改文件，退出码 0。说明里给人照抄的命令带执行这个工具的解释器
+与工具的绝对路径。
+
+退出码：有命中为 1，没有为 0（`--update-table` 有比表里高的一项为 1）；自身出错为 2：路径不存在、不是 Python 文件、不是 UTF-8、
+语法错误、读一个文件的语法树或判定其中的写法时超出递归深度（表达式嵌套过深，或同一个名字的重新赋值、函数之间的转交连得过长；
+说明里给出那个文件）、仓库不是 git 工作区、git 启动不了或失败、登记表读不出、写不了或不合格式、参数不合用法；其余未预料的异常把
+回溯写到标准错误，同样是 2。
 
 模块顶层只依赖标准库。
 """
@@ -90,13 +137,18 @@ from __future__ import annotations
 import argparse
 import ast
 import builtins
+import contextlib
 import importlib
 import importlib.util
 import inspect
 import json
+import os
+import posixpath
 import re
+import shlex
 import subprocess
 import sys
+import traceback
 from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, NamedTuple, Sequence
@@ -105,6 +157,11 @@ REPO = Path(__file__).resolve().parents[2]
 
 # 五个 Python 测试目录
 TEST_DIRS = ("cli/tests", "core/tests", "runtime/tests", "deploy_aws/tests", "engines/novaact/tests")
+# 「尚有旧写法」的登记表
+TABLE = REPO / "cli" / "tests" / "case_forms_pending.txt"
+_TABLE_SHOWN = TABLE.relative_to(REPO).as_posix()
+# 说明里给人照抄的命令：执行这个工具的解释器与工具的绝对路径，在哪个目录下都能执行
+_COMMAND = shlex.join([sys.executable, str(Path(__file__).resolve())])
 # 生产包：顶层包名 → 仓库里的目录
 PRODUCTION_PACKAGES = {
     "gherkai_core": "core/gherkai_core",
@@ -130,11 +187,16 @@ SHARED_ENTRIES: dict[str, tuple[str, ...]] = {
     "_deploy_exits.deploy_main": ("code", "out", "err"),
     "_deploy_exits.DeployRig.run": ("code", "out", "err"),
 }
-# 读出口与读文件的共用辅助：名字 → 读的是什么。json：把出口的文字读成 JSON 值，读出的值仍是那个出口；snapshot：目录之下的整份
-# 快照，各个文件条目的 data 是读回的文件内容
+# 读出口与读文件的共用辅助：名字 → 读的是什么。read：把出口或读回的文件内容读成值（JSON 值、表格、树、各段），读出的值仍是那个出口；
+# written：一次执行期间两条流至此写出的 (标准输出, 标准错误)，是出口的来源；snapshot：目录之下的整份快照，各个文件条目的 data 是读回的
+# 文件内容
 SHARED_READERS: dict[str, str] = {
-    "_exits.json_doc": "json",
-    "_exits.json_lines": "json",
+    "_exits.json_doc": "read",
+    "_exits.json_lines": "read",
+    "_exits.parse_output": "read",
+    "_exits.parse_table": "read",
+    "_exits.parse_tree": "read",
+    "_exits.written_so_far": "written",
     "_exits.tree": "snapshot",
 }
 # 记下调用与文件操作的共用辅助：名字 → 记录的列表从哪里取到。returned：调用的返回值；with：with 语句绑定的名字（或 ExitStack 的
@@ -156,14 +218,17 @@ RULES: dict[str, str] = {
     "entry-readouterr": "读 capsys、capfd 的 readouterr()，不经共用入口取两条流",
     "entry-subprocess": "用 subprocess.run、check_output 自己取子进程的输出，不经 process_exit",
     "entry-popen": "用 subprocess.Popen 经管道取子进程的输出",
-    "exit-partial": "共用入口的出口或记下的调用与文件操作只比了一部分：in、startswith、count、len、re、取下标、切片或属性、筛选、"
-                    "strip 之后再比",
+    "entry-wrapped": "调用经旧入口取出口的本地函数（函数体里有上面几条入口规则的命中，或它又调用这样的函数），或按参数名取用这样的"
+                     "夹具",
+    "exit-partial": "共用入口的出口、记下的调用与文件操作或读回的文件内容只比了一部分：in、startswith、count、len、re、取下标、"
+                    "切片或属性、筛选、strip 之后再比",
     "raises": "用 pytest.raises 核 Exception 的子类，不经 outcome(...) == Raised(确切的类型, 整句)",
     "json-loads": "用 json.loads、json.load 读共用入口的输出或读回的文件，不经 json_doc（读回的文件给 end=\"\"）、json_lines",
     "read-text": "以文本方式读文件（read_text、文本方式的 open），不取字节按 UTF-8 严格解码（read_bytes().decode(\"utf-8\")，"
                  "或 tree 的条目的 data）",
     "expected-dataclass": "期望里构造的生产数据类带位置参数，或没有按关键字列全 init 的各字段",
     "expected-constant": "期望里用到的生产常量，全部测试里没有一条断言拿它与字面量整份相等",
+    "eq-class": "测试文件里定义带 __eq__ 或 __ne__ 的类：期望里按要素比的部分用共用的匹配对象（matching、matching_text）",
 }
 
 
@@ -200,6 +265,9 @@ REGISTERED: tuple[Registration, ...] = (
                  "写下的文件"),
     Registration("cli/tests/_case_forms.py", "entry-subprocess",
                  "查写法的工具自己的实现，也从命令行在测试之外执行：起 git 列出要查的文件，git 的输出是它的输入，不是被测的出口"),
+    Registration("cli/tests/_exits.py", "eq-class",
+                 "共用辅助自己的比较对象：typed、matching 与 matching_text、json_doc 读出的值、折行的表格单元格各按约定的一层相等"
+                 "比较，别的测试文件经它们按要素比，不另写比较对象"),
 )
 
 
@@ -213,7 +281,7 @@ class Hit(NamedTuple):
 
 
 class CaseFormsError(Exception):
-    """工具自身出错：路径、编码、语法或 git 调用的问题。"""
+    """工具自身出错：路径、编码、语法、递归深度、登记表的读写或 git 调用的问题。"""
 
 
 def _lambda_handlers() -> frozenset[str]:
@@ -231,6 +299,8 @@ def _lambda_handlers() -> frozenset[str]:
 LAMBDA_HANDLERS = _lambda_handlers()
 _LAMBDA_STEMS = frozenset(p.stem for p in (REPO / LAMBDA_DIR).glob("*.py"))
 _ENTRY_CLASSES = frozenset(name.rsplit(".", 1)[0] for name in SHARED_ENTRIES if name.count(".") == 2)
+# 入口一类的规则：函数体里有这些命中（或调用这样的函数）的本地函数经旧入口取出口，调用它的地方报 entry-wrapped
+_ENTRY_RULES = frozenset({"entry-main", "entry-worker-main", "entry-lambda", "entry-readouterr", "entry-subprocess", "entry-popen"})
 
 _CAPTURE_FIXTURES = frozenset({"capsys", "capfd", "capsysbinary", "capfdbinary"})
 # 出口上取出一部分的方法、去掉首尾的方法、切成各项的方法、改写整段文字的方法
@@ -243,7 +313,8 @@ _REWRITE_METHODS = frozenset({"replace", "lower", "upper", "casefold", "swapcase
 _RE_FUNCTIONS = frozenset({"search", "match", "fullmatch", "findall", "finditer"})
 # 改写出口、结果仍是那个出口的内建函数：str 与 repr 给出文字，其余给出各项的序列
 _TEXT_CALLS = frozenset({"builtins.str", "builtins.repr"})
-_SEQUENCE_CALLS = frozenset({f"builtins.{n}" for n in ("sorted", "list", "tuple", "set", "frozenset", "reversed", "enumerate")})
+_SEQUENCE_CALLS = frozenset({f"builtins.{n}" for n in ("sorted", "list", "tuple", "set", "frozenset", "reversed", "enumerate",
+                                                         "iter")})
 # 期望一侧经过时不当作被测调用的：按确切类型比的包装，共用辅助的出口、记录与快照条目的类型、按要素比的匹配对象与由异常对象构造
 # Raised 的 `Raised.of`（_exits 的 __all__ 里写在期望一侧的那几个，不论导入成什么名字），内建的类型转换，字符串的方法
 _TRANSPARENT_CALLS = frozenset({
@@ -253,10 +324,17 @@ _TRANSPARENT_CALLS = frozenset({
     *(f"builtins.{n}" for n in ("str", "repr", "bytes", "int", "float", "bool", "tuple", "list", "dict", "set", "frozenset",
                                 "sorted")),
 })
+# 共用入口与共用辅助：不当作本地函数解析
+_SHARED_NAMES = frozenset({*SHARED_ENTRIES, *SHARED_READERS, *SHARED_RECORDERS, *_TRANSPARENT_CALLS})
 _STR_METHODS = frozenset({"format", "join", "replace", "strip", "rstrip", "lstrip", "encode", "decode", "upper", "lower"})
+# 期望一侧经过的映射的方法：值取自方法所在的对象（参数是键，不是期望）
+_MAPPING_METHODS = frozenset({"items", "keys", "values", "get"})
+# 读出所在模块的源文件的函数：参数是生产模块或其中的对象时，给出的是仓库里的文件
+_SOURCE_FILE_CALLS = frozenset({"inspect.getsourcefile", "inspect.getfile"})
 _UPPER = re.compile(r"_*[A-Z][A-Z0-9_]*\Z")
 _CLASS_LIKE = re.compile(r"_*[A-Z]")
 _LINE_END = re.compile(r"\r\n|\r|\n")
+_COUNT = re.compile(r"[1-9][0-9]*")   # 登记表的个数：ASCII 数字（str.isdigit 另认上标与别的文字的数字）
 
 
 # ── 名字的作用域与绑定 ───────────────────────────────────────────────────────
@@ -461,17 +539,21 @@ class _Kind(NamedTuple):
     """一个值的来源。tag：instance（有共用入口方法的类的实例，fields 是类名）、result（共用入口的整份出口，fields 是各字段）、
     part（出口的一个字段，或由出口改写成的文字）、lines（出口切成或改写成的各项的序列）、doc（读成的 JSON 值）、element（逐项取出的
     一行或一项）、partial（取下标、切片、属性或筛过的一部分，以及对出口做的判断：in、startswith、len、re 一类的结果）、file（读回的
-    文件内容）、fileobj（打开的文件）、snapshot（目录快照）、entries（快照的各条目，values 与 items 给出的）、entry（快照的一个条目，
-    它的 data 是 file）、records（记下的调用与文件操作的整份列表，`SHARED_RECORDERS` 给出的）、body（辅助取回的 `Raised` 带着的异常
-    本体 `.error`：不在出口的相等之内，不是出口的一部分）。origins 不空时这个值只有出口的一部分，origins 是一路上取一部分的各个节点
-    （strip 之后的文字，tag 照旧而 origins 不空）。"""
+    文件内容，与出口一样整份比）、fileobj（打开的文件）、snapshot（目录快照）、entries（快照的各条目，values 与 items 给出的）、entry
+    （快照的一个条目，它的 data 是 file）、records（记下的调用与文件操作的整份列表，`SHARED_RECORDERS` 给出的）、body（辅助取回的
+    `Raised` 带着的异常本体 `.error`：不在出口的相等之内，不是出口的一部分）、items（字面量的元组或列表，fields 是各项的来源，没有
+    来源的项为 None）、mapping（键都是字面量的字典，fields 是各个 (键, 来源)）。origins 不空时这个值只有出口的一部分，origins 是一路上
+    取一部分的各个节点（strip 之后的文字，tag 照旧而 origins 不空）。"""
     tag: str
     fields: tuple = ()
     origins: frozenset = frozenset()
 
 
-_EXIT_TAGS = frozenset({"result", "part", "lines", "doc", "element", "partial", "records"})
-_SEQUENCE_TAGS = frozenset({"part", "lines", "doc", "element", "partial", "records"})
+_EXIT_TAGS = frozenset({"result", "part", "lines", "doc", "element", "partial", "records", "file"})
+_SEQUENCE_TAGS = frozenset({"part", "lines", "doc", "element", "partial", "records", "file"})
+_COMPOSITE_TAGS = frozenset({"items", "mapping"})
+# 读出的值（json_doc、json_lines 读出的，与从中取出的一项、一部分）：它的 `.value` 整份取出包着的值
+_READ_TAGS = frozenset({"doc", "element", "partial"})
 
 
 def _is_exit(kind: _Kind | None) -> bool:
@@ -488,13 +570,57 @@ def _partial(kind: _Kind, node: ast.AST) -> _Kind:
 
 
 def _merge(kinds: list[_Kind | None]) -> _Kind | None:
-    """一个名字的各处绑定都来自同一种来源时取它，否则不算。"""
+    """一个名字的各处绑定（一个函数的各个 return、一个参数在各处调用里给的值）合成的来源。都是同一种来源时取它；都是出口里的内容而
+    种类或字段不同（一处是标准输出、一处是标准错误，一处是读出的整份、一处是从中取出的一部分）时是出口里的一项，取一部分的各处都记下；
+    都是整份的出口而字段不同（cli_exit 与 call_exit）时，字段数相同即按位置合并，各处名字不同的位置只能按位置取；有的是整份的出口、
+    有的是它的一部分，或有一处不是出口的，不算。元组、列表与字典逐项合并：各处的项数与键相同时，来源不一的那一项不算，其余照旧。"""
     if not kinds or any(k is None for k in kinds):
         return None
     first = kinds[0]
-    if any((k.tag, k.fields) != (first.tag, first.fields) for k in kinds):
+    origins = frozenset().union(*(k.origins for k in kinds))
+    if first.tag in _COMPOSITE_TAGS:
+        if any(k.tag != first.tag or len(k.fields) != len(first.fields) for k in kinds):
+            return None
+        if first.tag == "items":
+            return _Kind("items", tuple(_merge([k.fields[i] for k in kinds]) for i in range(len(first.fields))), origins)
+        keys = [key for key, _ in first.fields]
+        if any([key for key, _ in k.fields] != keys for k in kinds):
+            return None
+        return _Kind("mapping", tuple((key, _merge([k.fields[i][1] for k in kinds])) for i, key in enumerate(keys)), origins)
+    if all((k.tag, k.fields) == (first.tag, first.fields) for k in kinds):
+        return _Kind(first.tag, first.fields, origins)
+    if not all(_is_exit(k) for k in kinds):
         return None
-    return _Kind(first.tag, first.fields, frozenset().union(*(k.origins for k in kinds)))
+    wholes = [k.tag == "result" for k in kinds]
+    if all(wholes):
+        if any(len(k.fields) != len(first.fields) for k in kinds):
+            return None
+        return _Kind("result", tuple(f if all(k.fields[i] == f for k in kinds) else None for i, f in enumerate(first.fields)))
+    if any(wholes):
+        return None
+    return _Kind("element" if all(k.tag in _READ_TAGS for k in kinds) else "part", (), origins)
+
+
+def _at(kind: _Kind | None, node: ast.AST) -> _Kind | None:
+    """调用方拿到的来源：被调的函数（或夹具）里取一部分的各处换成调用的这一处，命中因此报在调用方。"""
+    if kind is None:
+        return None
+    if kind.tag == "items":
+        fields: tuple = tuple(_at(k, node) for k in kind.fields)
+    elif kind.tag == "mapping":
+        fields = tuple((key, _at(k, node)) for key, k in kind.fields)
+    else:
+        fields = kind.fields
+    return _Kind(kind.tag, fields, frozenset({node}) if kind.origins else frozenset())
+
+
+def _element(kind: _Kind, key: Any) -> _Kind | None:
+    """元组、列表或字典的来源里按下标或键取出的那一项的来源。"""
+    if kind.tag == "items" and type(key) is int and -len(kind.fields) <= key < len(kind.fields):
+        return kind.fields[key]
+    if kind.tag == "mapping":
+        return next((k for k_key, k in kind.fields if k_key == key and type(k_key) is type(key)), None)
+    return None
 
 
 def _canonical(dotted: str) -> str:
@@ -521,6 +647,13 @@ def _own_nodes(fn: ast.AST) -> Iterator[ast.AST]:
                 stack.append(child)
 
 
+def _parameters(fn: ast.AST) -> list[ast.arg]:
+    """函数按名字取值的各参数（不含 *args 与 **kwargs）。"""
+    if not isinstance(fn, _FUNCTIONS):
+        return []
+    return [*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs]
+
+
 def _mode(call: ast.Call, position: int) -> str | None:
     """open 的打开方式：给在第 position 个位置参数或 mode 关键字里；不给即 r，不是字面量时不定。"""
     node = call.args[position] if len(call.args) > position else next(
@@ -539,6 +672,68 @@ def _reads_text(mode: str | None) -> bool:
 class _ModuleInfo(NamedTuple):
     assigned: frozenset[str]                 # 模块层赋值的名字
     imported: dict[str, tuple[str, str]]     # 模块层 from 导入：本地名 → (模块, 名字)
+    mutated: frozenset[str]                  # 模块里改动过的名字：对它的下标或属性赋值、增量赋值、global 改绑、调用原地改动的方法
+    sentinels: frozenset[str]                # 模块层的哨兵：值是 object() 或本模块里没有比较方法、没有基类的类的实例，按身份相等
+
+
+# 原地改动容器的方法：模块里对一个名字调用它们，那个名字就是可变的状态，不是常量
+_MUTATING_METHODS = frozenset({"append", "extend", "insert", "remove", "pop", "popitem", "clear", "update", "setdefault", "add",
+                               "discard", "sort", "reverse"})
+
+
+def _mutated_names(tree: ast.Module) -> frozenset[str]:
+    """模块里改动过的名字（不分作用域，按名字认）。"""
+    def base(node: ast.AST) -> str | None:
+        while isinstance(node, (ast.Subscript, ast.Attribute)):
+            node = node.value
+        return node.id if isinstance(node, ast.Name) else None
+
+    found = set()
+    for node in ast.walk(tree):
+        targets = node.targets if isinstance(node, (ast.Assign, ast.Delete)) else \
+            [node.target] if isinstance(node, (ast.AugAssign, ast.AnnAssign)) else []
+        for target in targets:
+            if isinstance(target, (ast.Subscript, ast.Attribute)) or isinstance(node, ast.AugAssign):
+                found.add(base(target))
+        if isinstance(node, ast.Global):
+            found.update(node.names)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _MUTATING_METHODS:
+            found.add(base(node.func.value))
+    return frozenset(found - {None})
+
+
+def _generates_equality(cls: ast.ClassDef, tree: ast.Module) -> bool:
+    """cls 带的装饰器里有生成比较方法的数据类（`dataclasses.dataclass`，不带 `eq=False`；按模块层的导入认）。"""
+    names = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == "dataclasses" and not stmt.level:
+            names.update(alias.asname or alias.name for alias in stmt.names if alias.name == "dataclass")
+        elif isinstance(stmt, ast.Import):
+            names.update(f"{alias.asname or alias.name}.dataclass" for alias in stmt.names if alias.name == "dataclasses")
+    for d in cls.decorator_list:
+        target = d.func if isinstance(d, ast.Call) else d
+        written = f"{target.value.id}.{target.attr}" if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) \
+            else target.id if isinstance(target, ast.Name) else None
+        keywords = d.keywords if isinstance(d, ast.Call) else []
+        if written in names and not any(k.arg == "eq" and isinstance(k.value, ast.Constant) and k.value.value is False
+                                        for k in keywords):
+            return True
+    return False
+
+
+def _sentinel_names(tree: ast.Module) -> frozenset[str]:
+    """模块层赋值为哨兵的名字：值是 `object()`，或本模块里一个没有基类（或只以 object 为基类）、没有比较方法（类体里没有 `__eq__` 与
+    `__ne__`，也不是生成比较方法的数据类）的类的实例。这样的值按身份相等，没有字面量能与它相等。"""
+    plain = {stmt.name for stmt in tree.body if isinstance(stmt, ast.ClassDef) and not stmt.keywords
+             and all(isinstance(b, ast.Name) and b.id == "object" for b in stmt.bases) and not _File.defines_equality(stmt)
+             and not _generates_equality(stmt, tree)}
+    found = set()
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and isinstance(stmt.value, ast.Call) \
+                and isinstance(stmt.value.func, ast.Name) and stmt.value.func.id in plain | {"object"}:
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            found.update(t.id for t in targets if isinstance(t, ast.Name))
+    return frozenset(found)
 
 
 class _Repo:
@@ -597,12 +792,13 @@ class _Repo:
                         source = stmt.module or ""
                     for alias in stmt.names:
                         imported[alias.asname or alias.name] = (_canonical(source), alias.name)
-            info = _ModuleInfo(frozenset(assigned), imported)
+            info = _ModuleInfo(frozenset(assigned), imported, _mutated_names(tree), _sentinel_names(tree))
         self._modules[module] = info
         return info
 
     def constant(self, dotted: str | None, depth: int = 0) -> str | None:
-        """点分名是生产模块的模块层大写常量时，给出它定义处的点分名（顺着 from 导入的转出找到定义它的模块），否则 None。"""
+        """点分名是生产模块的模块层大写常量时，给出它定义处的点分名（顺着 from 导入的转出找到定义它的模块），否则 None。模块里改动过的
+        名字是可变的状态，模块层的哨兵按身份相等、没有字面量能与它相等：这两种都不算常量。"""
         if dotted is None or depth > 6:
             return None
         module, _, name = dotted.rpartition(".")
@@ -612,7 +808,7 @@ class _Repo:
         if info is None:
             return None
         if name in info.assigned:
-            return f"{module}.{name}"
+            return None if name in info.mutated or name in info.sentinels else f"{module}.{name}"
         source = info.imported.get(name)
         return self.constant(f"{source[0]}.{source[1]}", depth + 1) if source else None
 
@@ -671,8 +867,9 @@ class _Repo:
 class _File:
     """一个测试文件的语法树、作用域与各规则的判定。"""
 
-    def __init__(self, path: str, text: str, repo: _Repo) -> None:
-        self.path, self.repo = path, repo
+    def __init__(self, path: str, text: str, scan: "_Scan") -> None:
+        self.path, self.scan, self.repo = path, scan, scan.repo
+        self.registered = frozenset(r.rule for r in REGISTERED if r.file == path)
         self.tree = ast.parse(text, filename=path)
         self.lines = _LINE_END.split(text)   # 与语法树的行号同一种切法：str.splitlines 另把 \x0c、U+2028 一类也当作行尾
         binder = _Binder(self.tree)
@@ -687,10 +884,21 @@ class _File:
         for node in ast.walk(self.tree):
             for child in ast.iter_child_nodes(node):
                 self.parent[child] = node
+        self.loads: dict[str, list[ast.Name]] = {}     # 名字 → 读取它的各处
+        for node in ast.walk(self.tree):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                self.loads.setdefault(node.id, []).append(node)
         self._kinds: dict[ast.AST, _Kind | None] = {}
         self._busy: set[ast.AST] = set()
-        self._returns: dict[ast.AST, _Kind | None] = {}
-        self.fixtures = self._fixtures()
+        self._returns: dict[tuple[ast.AST, bool], _Kind | None] = {}
+        self._passed: dict[ast.AST, _Kind | None] = {}
+        self._rules: dict[ast.Call, tuple[str, ...]] = {}
+        self._repo_returns: dict[ast.AST, bool] = {}
+        self._repo_paths: dict[ast.AST, bool] = {}
+        self.fixtures = self._fixtures(self.tree.body)
+        # 模块层的类里定义的夹具：类 → 夹具名 → 定义（类里的测试方法取用时先于模块层与 conftest 的同名夹具）
+        self.class_fixtures = {stmt: own for stmt in self.tree.body if isinstance(stmt, ast.ClassDef)
+                               for own in [self._fixtures(stmt.body)] if own}
 
     # ── 名字的解析 ──
 
@@ -739,10 +947,10 @@ class _File:
     def _is_fail(self, stmt: ast.stmt) -> bool:
         return isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and self.dotted(stmt.value.func) == "pytest.fail"
 
-    def _fixtures(self) -> dict[str, ast.AST]:
-        """同一文件模块层的夹具：夹具名 → 定义。"""
+    def _fixtures(self, body: list[ast.stmt]) -> dict[str, ast.AST]:
+        """body（模块层或一个类的类体）里定义的夹具：夹具名 → 定义。"""
         found = {}
-        for stmt in self.tree.body:
+        for stmt in body:
             if not isinstance(stmt, _FUNCTIONS):
                 continue
             for d in stmt.decorator_list:
@@ -787,6 +995,187 @@ class _File:
                         found[name].append(value)
         return found
 
+    def parametrize_tables(self, fn: ast.AST) -> dict[str, list[ast.AST]]:
+        """函数的 parametrize 各参数名 → 给它的值的表（argvalues 那个表达式，不论是不是字面量）。"""
+        found: dict[str, list[ast.AST]] = {}
+        for d in getattr(fn, "decorator_list", []):
+            if not (isinstance(d, ast.Call) and self.dotted(d.func) == "pytest.mark.parametrize" and d.args):
+                continue
+            names_node = d.args[0]
+            if isinstance(names_node, ast.Constant) and isinstance(names_node.value, str):
+                names = [n.strip() for n in names_node.value.split(",") if n.strip()]
+            elif isinstance(names_node, (ast.Tuple, ast.List)):
+                names = [e.value for e in names_node.elts if isinstance(e, ast.Constant)]
+            else:
+                continue
+            table = d.args[1] if len(d.args) > 1 else next((k.value for k in d.keywords if k.arg == "argvalues"), None)
+            for name in names:
+                found.setdefault(name, []).extend([table] if table is not None else [])
+        return found
+
+    # ── 本地函数与夹具 ──
+
+    def listed(self, fn: ast.AST) -> bool:
+        """fn 是模块层的函数，或模块层的类里的方法（中间隔着 if、try、with 也算），不是嵌套在函数里的。"""
+        if not isinstance(fn, _FUNCTIONS):
+            return False
+        classes, node = 0, self.parent.get(fn)
+        while node is not None and not isinstance(node, ast.Module):
+            if isinstance(node, (*_FUNCTIONS, ast.Lambda)):
+                return False
+            classes += isinstance(node, ast.ClassDef)
+            node = self.parent.get(node)
+        return node is not None and classes <= 1
+
+    def _method_of(self, cls: ast.ClassDef, name: str, depth: int = 0) -> ast.AST | None:
+        """本文件里的类 cls 名为 name 的方法；自己没有时按本文件里的基类找。"""
+        for stmt in cls.body:
+            if isinstance(stmt, _FUNCTIONS) and stmt.name == name:
+                return stmt
+        for base in cls.bases if depth < 4 else []:
+            parent = self._only(base, "class")
+            found = self._method_of(parent, name, depth + 1) if parent is not None else None
+            if found is not None:
+                return found
+        return None
+
+    def _class_value(self, expr: ast.AST, depth: int = 0) -> ast.ClassDef | None:
+        """expr 是本文件里的一个类或它的实例时给出那个类：类名、构造它的调用、只赋值一次的名字、标注为它的参数、方法的 self 与 cls。"""
+        if depth > 4:
+            return None
+        if isinstance(expr, ast.Call):
+            return self._only(expr.func, "class")
+        if not isinstance(expr, ast.Name):
+            return None
+        bindings = self.lookup(expr.id, expr) or []
+        if len(bindings) != 1:
+            return None
+        binding = bindings[0]
+        if binding[0] == "class":
+            return binding[1]
+        if binding[0] == "assign":
+            return self._class_value(binding[1], depth + 1)
+        if binding[0] == "param" and isinstance(binding[2], _FUNCTIONS):
+            arg, fn = binding[1], binding[2]
+            if arg.annotation is not None:
+                return self._only(arg.annotation, "class")
+            owner = self.parent.get(fn)
+            first = [*fn.args.posonlyargs, *fn.args.args][:1]
+            if isinstance(owner, ast.ClassDef) and first and first[0] is arg \
+                    and not any(self.dotted(d) == "builtins.staticmethod" for d in fn.decorator_list):
+                return owner
+        return None
+
+    def callee(self, call: ast.Call) -> "tuple[_File, ast.AST] | None":
+        """调用的是哪个函数：本文件里的函数与方法（类的构造是它的 __init__），或按导入解析到测试目录里别的文件定义的函数。共用入口与共用
+        辅助（`SHARED_ENTRIES`、`SHARED_READERS`、`SHARED_RECORDERS` 与期望一侧经过的那几个）不算；解析不出时为 None。"""
+        f = call.func
+        name = self.dotted(f)
+        if name in _SHARED_NAMES:
+            return None
+        if isinstance(f, ast.Name):
+            bindings = self.lookup(f.id, f) or []
+            if len(bindings) != 1:
+                return None
+            binding = bindings[0]
+            if binding[0] == "def":
+                return self, binding[1]
+            if binding[0] == "class":
+                init = self._method_of(binding[1], "__init__")
+                return (self, init) if init is not None else None
+            return self.imported(binding[1]) if binding[0] == "import" else None
+        if isinstance(f, ast.Attribute):
+            cls = self._class_value(f.value)
+            if cls is not None:
+                method = self._method_of(cls, f.attr)
+                return (self, method) if method is not None else None
+            if name is not None:
+                return self.imported(name)
+        return None
+
+    def imported(self, dotted: str, depth: int = 0) -> "tuple[_File, ast.AST] | None":
+        """导入的点分名（`模块.名字`，模块是测试目录里按顶层名导入的模块）所指的函数，按那个文件模块层的定义找（转出的导入顺着找）。"""
+        module, _, name = dotted.rpartition(".")
+        if not module or "." in module or dotted in _SHARED_NAMES or depth > 4:
+            return None
+        target = self.scan.module(module, self.path)
+        bindings = target.module.names.get(name) or [] if target is not None else []
+        if len(bindings) != 1:
+            return None
+        binding = bindings[0]
+        if binding[0] == "def":
+            return target, binding[1]
+        if binding[0] == "class":
+            init = target._method_of(binding[1], "__init__")
+            return (target, init) if init is not None else None
+        return target.imported(binding[1], depth + 1) if binding[0] == "import" else None
+
+    def takes_fixtures(self, fn: ast.AST) -> bool:
+        """fn 由 pytest 调用、参数按名字注入夹具：测试函数与本文件的夹具（模块层的与类里的）。"""
+        return isinstance(fn, _FUNCTIONS) and (fn.name.startswith("test") or fn in self.fixtures.values()
+                                               or any(fn in own.values() for own in self.class_fixtures.values()))
+
+    def fixture_for(self, name: str, fn: ast.AST) -> "tuple[_File, ast.AST] | None":
+        """测试函数或夹具 fn 按参数名 name 取用的夹具，照 pytest 的次序：fn 所在的类里的，本文件模块层的与导入进本文件的，所在目录与
+        上层目录的 conftest 里的（近的在先；同名的普通函数不遮住它，conftest 导入进来的夹具同样算）。parametrize 给出的参数不是夹具；
+        夹具改写同名的上层夹具、同名的导入解析不出、同名绑定是别的形态时解析不出，为 None。"""
+        if not self.takes_fixtures(fn) or name in self.parametrized(fn):
+            return None
+        owner = self.parent.get(fn)
+        own = self.class_fixtures.get(owner, {}).get(name) if isinstance(owner, ast.ClassDef) else None
+        if own is not None:
+            return (self, own) if own is not fn else None
+        decided, found = self._fixture_named(name)
+        if decided:
+            return found if found is None or found[1] is not fn else None
+        for conftest in self.scan.conftests(self.path):
+            decided, found = conftest._fixture_named(name)
+            if decided:
+                return found
+        return None
+
+    def _fixture_named(self, name: str) -> "tuple[bool, tuple[_File, ast.AST] | None]":
+        """本文件模块层名为 name 的夹具：（定下了没有，夹具）。本文件定义的与导入进来的夹具定下了；没有这个名字、只是同名的普通函数或
+        导入的普通函数时没有定下（pytest 往上一层找）；同名的导入解析不出、或是别的形态的绑定时定下为 None（可能就是夹具，定不下来）。"""
+        own = self.fixtures.get(name)
+        if own is not None:
+            return True, (self, own)
+        bindings = self.module.names.get(name) or []
+        if len(bindings) == 1 and bindings[0][0] == "import":
+            target = self.imported(bindings[0][1])
+            return (True, target) if target is None or target[1] in target[0].fixtures.values() else (False, None)
+        return (bool(bindings) and not (len(bindings) == 1 and bindings[0][0] == "def")), None
+
+    def entry_edges(self, fn: ast.AST) -> tuple[bool, list["tuple[_File, ast.AST]"]]:
+        """函数体里有没有入口一类的命中（登记过例外的不算），与它调用的本地函数（模块层的函数与方法）和按参数名取用的夹具。"""
+        callees: list[tuple[_File, ast.AST]] = []
+        for node in (n for stmt in fn.body for n in ast.walk(stmt)):
+            if not isinstance(node, ast.Call):
+                continue
+            if any(rule in _ENTRY_RULES and rule not in self.registered for rule in self.rules_of(node)):
+                return True, []
+            target = self.callee(node)
+            if target is not None and target[0].listed(target[1]):
+                callees.append(target)
+        for arg in _parameters(fn):
+            fixture = self.fixture_for(arg.arg, fn)
+            if fixture is not None:
+                callees.append(fixture)
+        return False, callees
+
+    def wrapped_entries(self) -> Iterator[ast.AST]:
+        """调用经旧入口取出口的本地函数的各处（调用那一处），与按参数名取用这样的夹具的测试函数和夹具（它的 def）。"""
+        for node in ast.walk(self.tree):
+            if isinstance(node, ast.Call):
+                target = self.callee(node)
+                if target is not None and target[0].listed(target[1]) and self.scan.wraps(*target):
+                    yield node
+            elif isinstance(node, _FUNCTIONS):
+                for arg in _parameters(node):
+                    fixture = self.fixture_for(arg.arg, node)
+                    if fixture is not None and self.scan.wraps(*fixture):
+                        yield node
+
     # ── 出口的来源 ──
 
     def kind(self, expr: ast.AST | None) -> _Kind | None:
@@ -818,7 +1207,7 @@ class _File:
                 return _Kind("file") if e.attr == "data" else None
             if k.tag == "result":
                 return _Kind("part", (e.attr,)) if e.attr in k.fields else None
-            if e.attr == "value" and k.tag in ("doc", "element", "partial"):
+            if e.attr == "value" and k.tag in _READ_TAGS:
                 return k      # json_doc、json_lines 读出的值包着的那个值：整份取出，不是一部分
             if e.attr == "error" and _is_exit(k):
                 return _Kind("body")   # Raised 带着的异常本体：先整份比 Raised、再从本体取字段，是约定的写法
@@ -827,6 +1216,10 @@ class _File:
             k = self.kind(e.value)
             if k is None:
                 return None
+            if k.tag in _COMPOSITE_TAGS:
+                key = _int_constant(e.slice) if k.tag == "items" else \
+                    e.slice.value if isinstance(e.slice, ast.Constant) else None
+                return _element(k, key) if key is not None else None
             if k.tag == "snapshot":
                 return _Kind("entry")
             if k.tag == "result":
@@ -870,18 +1263,35 @@ class _File:
             if not all(_is_exit(k) for k in kinds):
                 return None   # 两个分支都是出口里的内容时才算
             return _merge(kinds) or _Kind("element", (), kinds[0].origins | kinds[1].origins)
+        if isinstance(e, (ast.Tuple, ast.List)) and not any(isinstance(x, ast.Starred) for x in e.elts):
+            return self._composite("items", list(e.elts), list(e.elts))
+        if isinstance(e, ast.Dict) and all(isinstance(key, ast.Constant) for key in e.keys):
+            return self._composite("mapping", [key.value for key in e.keys], e.values)
         return None
+
+    def _composite(self, tag: str, keys: list, values: list[ast.AST]) -> _Kind | None:
+        """字面量的元组、列表（keys 即各项）或字典：有一项是出口里的内容（或这样的元组、字典）时，记下各项各自的来源。"""
+        kinds = [self.kind(v) for v in values]
+        if not any(_is_exit(k) or (k is not None and k.tag in _COMPOSITE_TAGS) for k in kinds):
+            return None
+        origins = frozenset().union(*(k.origins for k in kinds if k is not None))
+        fields = tuple(kinds) if tag == "items" else tuple(zip(keys, kinds))
+        return _Kind(tag, fields, origins)
 
     def _binding_kind(self, b: tuple) -> _Kind | None:
         if b[0] == "assign":
             return self.kind(b[1])
-        if b[0] == "unpack":
+        if b[0] in ("unpack", "for"):
             k = self.kind(b[1])
-            return _Kind("part", (k.fields[b[2]],)) if k is not None and k.tag == "result" and len(k.fields) == b[3] else None
-        if b[0] == "for":
-            k = self.kind(b[1])
-            if k is not None and k.tag == "entries":
+            if k is None:
+                return None
+            if b[0] == "unpack" and k.tag in ("items", "result"):
+                if len(k.fields) != b[3]:
+                    return None
+                return k.fields[b[2]] if k.tag == "items" else _Kind("part", (k.fields[b[2]],))
+            if k.tag == "entries":
                 return _Kind("entry")    # items() 的平铺目标里路径那一项也记成条目：路径是字符串，没有 data，不影响判定
+            # 逐项取出（for 的绑定），与把各项解包给几个名字（`[line] = 出口.splitlines()`）：各是出口里的一项
             return _Kind("element", (), k.origins) if _sequence(k) else None
         if b[0] == "with":
             if self._recorder(b[1]) == "with":
@@ -898,14 +1308,59 @@ class _File:
             return _Kind("instance", (cls,))
         if cls == "_exits.File":
             return _Kind("entry")    # 标注为快照里的文件条目的参数
-        # 夹具只注入用例与别的夹具；parametrize 列出的名字取的是参数表里的值
-        if isinstance(fn, ast.Lambda) or not (fn.name.startswith("test") or fn in self.fixtures.values()) \
-                or arg.arg in self.parametrized(fn):
+        if isinstance(fn, ast.Lambda):
             return None
-        fixture = self.fixtures.get(arg.arg)
-        if fixture is None or fixture is fn:
+        if not self.takes_fixtures(fn):
+            return self._passed_kind(arg, fn)
+        # 夹具只注入用例与别的夹具（parametrize 列出的名字取的是参数表里的值）；给出的值只追踪本文件里的夹具
+        fixture = self.fixture_for(arg.arg, fn)
+        if fixture is None or fixture[0] is not self:
             return None
-        return self.returns_kind(fixture, yields=True)
+        return _at(self.returns_kind(fixture[1], yields=True), fn)
+
+    def _passed_kind(self, arg: ast.arg, fn: ast.AST) -> _Kind | None:
+        """本文件里的函数（不是方法、没有装饰器）的参数：函数只经名字调用（没有被当作值传走），各处调用在这个参数上给的都是同一种来源
+        的出口时即是那种来源；有一处用默认值、经 * 或 ** 展开、或来源不一的不算。取一部分的各处照旧在调用方。"""
+        if arg in self._passed:
+            return self._passed[arg]
+        self._passed[arg] = None
+        found = None
+        calls = self._calls_of(fn)
+        positional = [*fn.args.posonlyargs, *fn.args.args]
+        index = next((i for i, a in enumerate(positional) if a is arg), None)
+        if calls and (index is not None or any(a is arg for a in fn.args.kwonlyargs)):
+            kinds = []
+            for call in calls:
+                starred = next((i for i, a in enumerate(call.args) if isinstance(a, ast.Starred)), len(call.args))
+                if index is not None and index < starred:
+                    given = call.args[index]
+                elif index is not None and starred < len(call.args):
+                    given = None   # 位置参数经 * 展开，给到哪一个定不下来
+                else:
+                    given = next((k.value for k in call.keywords if k.arg == arg.arg), None)
+                if given is None:
+                    kinds = []
+                    break
+                kinds.append(self.kind(given))
+            merged = _merge(kinds) if kinds else None
+            found = merged if _is_exit(merged) else None
+        self._passed[arg] = found
+        return found
+
+    def _calls_of(self, fn: ast.AST) -> list[ast.Call]:
+        """本文件里经名字调用 fn 的各处；fn 是方法、带装饰器，或有一处把它当作值用（交给别的函数、赋给别的名字）时为空表。"""
+        if not isinstance(fn, _FUNCTIONS) or fn.decorator_list or isinstance(self.parent.get(fn), ast.ClassDef):
+            return []
+        calls = []
+        for use in self.loads.get(fn.name, []):
+            bindings = self.lookup(use.id, use) or []
+            if not any(b[0] == "def" and b[1] is fn for b in bindings):
+                continue
+            parent = self.parent.get(use)
+            if len(bindings) != 1 or not (isinstance(parent, ast.Call) and parent.func is use):
+                return []
+            calls.append(parent)
+        return calls
 
     def _exit_method(self, call: ast.Call, method: str, recv: _Kind) -> _Kind | None:
         """出口（recv）上的方法调用的结果：取一部分、去掉首尾、切开、改写，别的方法不定。"""
@@ -953,8 +1408,9 @@ class _File:
                     return _Kind("result", fields) if fields else None
                 if recv.tag == "fileobj":
                     return _Kind("file") if f.attr == "read" else None
-                if recv.tag == "file":
-                    return recv if f.attr in ("decode", "encode") else None
+                if recv.tag == "mapping":
+                    key = call.args[0] if f.attr == "get" and len(call.args) == 1 else None
+                    return _element(recv, key.value) if isinstance(key, ast.Constant) else None
                 if recv.tag == "snapshot":
                     return _Kind("entry") if f.attr == "get" else _Kind("entries") if f.attr in ("values", "items") else None
                 return self._exit_method(call, f.attr, recv) if _is_exit(recv) else None
@@ -976,8 +1432,10 @@ class _File:
                 return _Kind("instance", (name,))
             arg = self.kind(call.args[0]) if call.args else None
             role = SHARED_READERS.get(name)
-            if role == "json":
+            if role == "read":
                 return _Kind("doc", (), arg.origins) if _is_exit(arg) else None
+            if role == "written":
+                return _Kind("result", ("out", "err"))
             if role == "snapshot":
                 return None if call.args and self.from_repo(call.args[0]) else _Kind("snapshot")
             if name.startswith("re."):
@@ -986,6 +1444,8 @@ class _File:
                 return arg
             if name == "builtins.len":
                 return _partial(arg, call) if _is_exit(arg) else None
+            if name == "builtins.next":
+                return _partial(arg, call) if _sequence(arg) else None   # 取出头一项（推导式筛过的，或照原样的各项）
             if name == "builtins.filter":
                 k = self.kind(call.args[1]) if len(call.args) == 2 else None
                 return _partial(k, call) if _sequence(k) else None
@@ -997,11 +1457,15 @@ class _File:
                 and not self.from_repo(call.args[0]) else None
         if isinstance(f, ast.Attribute) and f.attr == "open":
             return _Kind("fileobj")
-        fn = self._only(f, "def")
-        return self.returns_kind(fn) if fn is not None else None
+        # 本文件里的函数与方法：返回值的来源在调用方照旧追踪，取一部分的各处换成这一处调用
+        target = self.callee(call)
+        if target is None or target[0] is not self or target[1].name == "__init__":
+            return None
+        return _at(self.returns_kind(target[1]), call)
 
     def returns_kind(self, fn: ast.AST, *, yields: bool = False) -> _Kind | None:
-        """函数只是转交某种来源时（每一个 return 都返回它）给出那种来源；yields 为真时生成器取 yield 的值（夹具）。"""
+        """函数的每一个 return 都返回同一种来源时（整份的出口、它的字段、取出的一部分、读出的值，或这些组成的元组、列表与字典）给出那种
+        来源，各个 return 来源不一时不算；yields 为真时生成器取 yield 的值（夹具）。"""
         key = (fn, yields)
         if key in self._returns:
             return self._returns[key]
@@ -1027,31 +1491,60 @@ class _File:
             elif isinstance(node, ast.If) and any(self._is_fail(s) for s in node.body):
                 yield node.test
 
-    def from_repo(self, expr: ast.AST | None, depth: int = 0) -> bool:
-        """表达式给出的路径由 `__file__` 或 `REPO_PATHS` 里的常量推出，即仓库里的文件：经名字的赋值、for 与 with 的绑定、属性、下标、
-        运算、f-string 与调用的对象或参数追溯。"""
-        if expr is None or depth > 10:
+    def from_repo(self, expr: ast.AST | None) -> bool:
+        """表达式给出的路径由 `__file__`、生产模块的源文件（`inspect.getsourcefile` 一类）或 `REPO_PATHS` 里的常量推出，即仓库里的文件：
+        经名字的赋值、for 与 with 的绑定、parametrize 的参数表、属性、下标、运算、f-string、字面量的容器与推导式、调用的对象或参数，与
+        每一个 return 都给出仓库里的文件的函数（本文件的，或按导入解析到测试目录里别的文件的）追溯。绕回自己的（`path = path / "a"`）
+        在绕回的那一处不算。"""
+        if expr is None:
             return False
+        if expr not in self._repo_paths:
+            self._repo_paths[expr] = False
+            self._repo_paths[expr] = self._from_repo(expr)
+        return self._repo_paths[expr]
+
+    def _from_repo(self, expr: ast.AST) -> bool:
         if isinstance(expr, (ast.Name, ast.Attribute)) and self.dotted(expr, follow=False) in REPO_PATHS:
             return True
         if isinstance(expr, ast.Name):
             if expr.id == "__file__":
                 return True
             bindings = self.lookup(expr.id, expr) or []
-            return bool(bindings) and all(b[0] in ("assign", "for", "with") and self.from_repo(b[1], depth + 1)
+            if bindings and all(b[0] == "param" and not isinstance(b[2], ast.Lambda) for b in bindings):
+                tables = [t for b in bindings for t in self.parametrize_tables(b[2]).get(expr.id, [])]
+                return bool(tables) and all(self.from_repo(t) for t in tables)
+            return bool(bindings) and all(b[0] in ("assign", "for", "with") and self.from_repo(b[1])
                                           for b in bindings)
         if isinstance(expr, ast.Attribute) and expr.attr == "__file__":
             return True   # 模块的源文件
         if isinstance(expr, (ast.Attribute, ast.Subscript, ast.Starred)):
-            return self.from_repo(expr.value, depth + 1)
+            return self.from_repo(expr.value)
         if isinstance(expr, ast.BinOp):
-            return self.from_repo(expr.left, depth + 1) or self.from_repo(expr.right, depth + 1)
+            return self.from_repo(expr.left) or self.from_repo(expr.right)
         if isinstance(expr, ast.JoinedStr):
-            return any(self.from_repo(v.value, depth + 1) for v in expr.values if isinstance(v, ast.FormattedValue))
+            return any(self.from_repo(v.value) for v in expr.values if isinstance(v, ast.FormattedValue))
+        if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+            return any(self.from_repo(e) for e in expr.elts)
+        if isinstance(expr, _COMPREHENSIONS):
+            return self.from_repo(expr.value if isinstance(expr, ast.DictComp) else expr.elt)
         if isinstance(expr, ast.Call):
+            if self.dotted(expr.func) in _SOURCE_FILE_CALLS and expr.args:
+                root = (self.dotted(expr.args[0]) or "").split(".")[0]
+                return root in PRODUCTION_PACKAGES or root in _LAMBDA_STEMS
             receiver = [expr.func.value] if isinstance(expr.func, ast.Attribute) else []
-            return any(self.from_repo(e, depth + 1) for e in [*receiver, *expr.args, *(k.value for k in expr.keywords)])
+            if any(self.from_repo(e) for e in [*receiver, *expr.args, *(k.value for k in expr.keywords)]):
+                return True
+            target = self.callee(expr)
+            return target is not None and target[0].returns_repo(target[1])
         return False
+
+    def returns_repo(self, fn: ast.AST) -> bool:
+        """函数的每一个 return 与 yield 都给出仓库里的文件（`from_repo`）。"""
+        if fn not in self._repo_returns:
+            self._repo_returns[fn] = False
+            values = [n.value for n in _own_nodes(fn) if isinstance(n, (ast.Return, ast.Yield, ast.YieldFrom))]
+            self._repo_returns[fn] = bool(values) and all(self.from_repo(v) for v in values)
+        return self._repo_returns[fn]
 
     def _is_regex(self, expr: ast.AST) -> bool:
         if isinstance(expr, ast.Name):
@@ -1123,8 +1616,9 @@ class _File:
 
     def _expected(self, expr: ast.AST | None, depth: int, seen: set[ast.AST]) -> Iterator[ast.AST]:
         """一个比较的操作数里属于期望的节点：经过字面量的容器、f-string、运算、类的构造与按确切类型比的包装，不进函数调用（那是被测的
-        调用，它的参数是输入）。名字顺着只有一处的简单赋值与 parametrize 的值找。"""
-        if expr is None or depth > 8 or expr in seen:
+        调用，它的参数是输入）。名字顺着只有一处的简单赋值与 parametrize 的值找。seen 防止绕回走过的节点；depth 只是层数的上限，
+        常见的写法（模块层的常量拼进另一个常量、再拼进期望）远在它之内。"""
+        if expr is None or depth > 40 or expr in seen:
             return
         seen.add(expr)
         children: list[ast.AST] = []
@@ -1147,7 +1641,11 @@ class _File:
         elif isinstance(expr, ast.IfExp):
             children = [expr.body, expr.orelse]
         elif isinstance(expr, _COMPREHENSIONS):
+            # 推导出的各项取自迭代的对象：它同样在期望一侧
             children = [expr.key, expr.value] if isinstance(expr, ast.DictComp) else [expr.elt]
+            children += [gen.iter for gen in expr.generators]
+        elif isinstance(expr, ast.Subscript):
+            children = [expr.value]   # 取出的值来自下标所在的对象；下标本身是键，不是期望
         elif isinstance(expr, ast.Call):
             f = expr.func
             args = [*expr.args, *(k.value for k in expr.keywords)]
@@ -1156,6 +1654,8 @@ class _File:
                 children = args
             elif isinstance(f, ast.Attribute) and f.attr in _STR_METHODS:
                 children = [f.value, *args]
+            elif isinstance(f, ast.Attribute) and f.attr in _MAPPING_METHODS:
+                children = [f.value]
             elif _CLASS_LIKE.match(last) and not _UPPER.match(last):
                 yield expr
                 children = args
@@ -1197,14 +1697,23 @@ class _File:
         return self.repo.constant(self.dotted(expr, follow=False))
 
     def is_literal(self, expr: ast.AST) -> bool:
-        if isinstance(expr, ast.Call) and len(expr.args) <= 1 and not expr.keywords and self.dotted(expr.func) in (
+        """字面量，或 typed 与容器的构造包着的字面量（逐层剥开，不递归）。"""
+        while isinstance(expr, ast.Call) and len(expr.args) <= 1 and not expr.keywords and self.dotted(expr.func) in (
                 "_exits.typed", "builtins.frozenset", "builtins.set", "builtins.tuple", "builtins.list", "builtins.dict"):
-            return not expr.args or self.is_literal(expr.args[0])
+            if not expr.args:
+                return True
+            expr = expr.args[0]
         try:
             ast.literal_eval(expr)
         except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
             return False
         return True
+
+    def _untyped(self, expr: ast.AST) -> ast.AST:
+        """`typed(x)` 包着的 x；别的表达式照旧。"""
+        if isinstance(expr, ast.Call) and self.dotted(expr.func) == "_exits.typed" and len(expr.args) == 1 and not expr.keywords:
+            return expr.args[0]
+        return expr
 
     def pinned_constants(self) -> Iterator[str]:
         """断言里拿生产常量与字面量整份相等的各个常量（定义处的点分名）。"""
@@ -1217,8 +1726,9 @@ class _File:
                 for op, a, b in zip(node.ops, operands, operands[1:]):
                     if isinstance(op, ast.Eq):
                         pairs.append((a, b))
-                        if isinstance(a, (ast.Tuple, ast.List)) and type(a) is type(b) and len(a.elts) == len(b.elts):
-                            pairs += list(zip(a.elts, b.elts))
+                        left, right = self._untyped(a), self._untyped(b)   # 包着整个元组或列表的一层 typed 同样逐项对应
+                        if isinstance(left, (ast.Tuple, ast.List)) and type(left) is type(right) and len(left.elts) == len(right.elts):
+                            pairs += list(zip(left.elts, right.elts))
                 for a, b in pairs:
                     for one, other in ((a, b), (b, a)):
                         constant = self.constant_of(one)
@@ -1298,10 +1808,16 @@ class _File:
             return True
         if not isinstance(node, _FUNCTIONS):
             return False
-        uses = [n for n in ast.walk(self.tree) if isinstance(n, ast.Name) and n.id == node.name and isinstance(n.ctx, ast.Load)]
+        uses = self.loads.get(node.name, [])
         return bool(uses) and all(
             isinstance(self.parent.get(n), ast.Call) and self.parent[n].args[:1] == [n]
             and self.dotted(self.parent[n].func) == "_exits.lambda_exit" for n in uses)
+
+    def rules_of(self, call: ast.Call) -> tuple[str, ...]:
+        """一处调用上按调用本身判定的规则（入口一类、raises、json-loads、read-text）。"""
+        if call not in self._rules:
+            self._rules[call] = tuple(self._call_rules(call))
+        return self._rules[call]
 
     def _call_rules(self, call: ast.Call) -> Iterator[str]:
         f = call.func
@@ -1322,8 +1838,7 @@ class _File:
             if target is not None and True in self._exception_flags(target):
                 yield "raises"
         elif name == "json.loads":
-            k = self.kind(call.args[0]) if call.args else None
-            if _is_exit(k) or (k is not None and k.tag == "file"):
+            if call.args and _is_exit(self.kind(call.args[0])):
                 yield "json-loads"
         elif name == "json.load":
             k = self.kind(call.args[0]) if call.args else None
@@ -1358,11 +1873,26 @@ class _File:
         wanted = {p.name for p in params if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)}
         return bool(wanted - {k.arg for k in call.keywords})
 
+    @staticmethod
+    def defines_equality(cls: ast.ClassDef) -> bool:
+        """类体里用 def 定义、或赋值给出 `__eq__` 与 `__ne__` 之一（数据类与具名元组自动生成的不算：类体里没有这两个名字）。"""
+        for stmt in cls.body:
+            if isinstance(stmt, _FUNCTIONS) and stmt.name in ("__eq__", "__ne__"):
+                return True
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else \
+                [stmt.target] if isinstance(stmt, ast.AnnAssign) and stmt.value is not None else []
+            if any(isinstance(n, ast.Name) and n.id in ("__eq__", "__ne__") for t in targets for n in ast.walk(t)):
+                return True
+        return False
+
     def hits(self, pinned: set[str]) -> list[tuple[ast.AST, str]]:
         found: list[tuple[ast.AST, str]] = []
         for node in ast.walk(self.tree):
             if isinstance(node, ast.Call):
-                found.extend((node, rule) for rule in self._call_rules(node))
+                found.extend((node, rule) for rule in self.rules_of(node))
+            elif isinstance(node, ast.ClassDef) and self.defines_equality(node):
+                found.append((node, "eq-class"))
+        found.extend((node, "entry-wrapped") for node in self.wrapped_entries())
         found.extend((node, "exit-partial") for node in self.partial_exits())
         for node in self.expected_nodes():
             if isinstance(node, ast.Call):
@@ -1378,26 +1908,104 @@ class _File:
         return Hit(self.path, node.lineno, self.top_of.get(node, ""), rule, self.lines[node.lineno - 1].strip())
 
 
+# ── 一次 scan 读到的各文件 ────────────────────────────────────────────────────
+
+def _guarded(path: str, work: Any, *args: Any) -> Any:
+    """在 path 这个文件上做 work（读出它的语法树与绑定、判定其中的命中、找它的函数调用的入口）：超出递归深度时，作为这个文件的问题抛出
+    CaseFormsError。"""
+    try:
+        return work(*args)
+    except RecursionError:
+        raise CaseFormsError(f"查不完 {path}：读它的语法树或判定其中的写法时超出了递归深度的上限，原因是表达式嵌套过深，或同一个名字的"
+                             f"重新赋值、函数之间的转交连得过长；把过长的那一处拆开写（分成几个变量或几步）再查") from None
+
+
+class _Scan:
+    """一次 scan 读到的各文件：给出的文件与语料合起来的文本，语法树与判定按需建立、整次共用。导入的函数与 conftest 里的夹具在这些文本里
+    按路径找。"""
+
+    def __init__(self, texts: Mapping[str, str], repo: _Repo) -> None:
+        self.texts, self.repo = texts, repo
+        self._files: dict[str, _File | None] = {}
+        self._edges: dict[tuple[str, ast.AST], tuple[bool, list]] = {}
+        self._wraps: dict[tuple[str, ast.AST], bool] = {}
+
+    def file(self, path: str) -> _File | None:
+        if path not in self._files:
+            text = self.texts.get(path)
+            self._files[path] = None if text is None else _guarded(path, _File, path, text, self)
+        return self._files[path]
+
+    def module(self, name: str, near: str) -> _File | None:
+        """测试代码按顶层名导入的测试目录里的模块：与 near 在同一目录的，否则 cli/tests 下的（别的测试目录的 conftest 把它加进
+        sys.path）。"""
+        for candidate in (posixpath.join(posixpath.dirname(near), f"{name}.py"), f"cli/tests/{name}.py"):
+            if candidate in self.texts:
+                return self.file(candidate)
+        return None
+
+    def conftests(self, near: str) -> list[_File]:
+        """near 所在目录与各上层目录里的 conftest.py（近的在先），不含 near 自己。"""
+        found, directory = [], posixpath.dirname(near)
+        while True:
+            candidate = posixpath.join(directory, "conftest.py")
+            if candidate != near and candidate in self.texts:
+                found.append(self.file(candidate))
+            if directory in ("", "/"):
+                return [f for f in found if f is not None]
+            directory = posixpath.dirname(directory)
+
+    def wraps(self, file: _File, fn: ast.AST) -> bool:
+        """fn 经旧入口取出口：它的函数体里有入口一类的命中，或它调用的本地函数、取用的夹具（一路传递下去）有。"""
+        root = (file.path, fn)
+        if root not in self._wraps:
+            seen, stack, found = set(), [(file, fn)], False
+            while stack and not found:
+                where, node = stack.pop()
+                key = (where.path, node)
+                if key in seen or self._wraps.get(key) is False:
+                    continue
+                seen.add(key)
+                if key not in self._edges:
+                    self._edges[key] = _guarded(where.path, where.entry_edges, node)
+                direct, callees = self._edges[key]
+                found = direct or self._wraps.get(key) is True
+                stack.extend(callees)
+            if found:
+                self._wraps[root] = True
+            else:   # 走遍了能到的各函数都没有：它们也都没有
+                self._wraps.update(dict.fromkeys(seen, False))
+        return self._wraps[root]
+
+
 # ── 公开的函数 ────────────────────────────────────────────────────────────────
 
 def scan(sources: Mapping[str, str], corpus: Mapping[str, str]) -> list[Hit]:
-    """查 sources（路径 → 文本）里的每个文件，给出全部命中（不看登记的例外），按文件、行、规则排列。
+    """查 sources（路径 → 文本）里的每个文件，给出全部命中（连同登记过例外的命中），按文件、行、规则排列。
 
-    corpus 与 sources 合起来是「全部测试」：期望里的生产常量有没有一条断言拿它与字面量整份相等，在这些文件里找。文本有语法错误时
-    抛出 SyntaxError（filename 是它的路径）。
+    corpus 与 sources 合起来是「全部测试」：期望里的生产常量有没有一条断言拿它与字面量整份相等，在这些文件里找；导入的函数与 conftest
+    里的夹具也按路径在这些文件里找。文本有语法错误时抛出 SyntaxError（filename 是它的路径），读一个文件的语法树或判定其中的写法时超出
+    递归深度时抛出 CaseFormsError（说明里给出那个文件，连同顺着调用读到的别的文件）。判定要导入的生产模块留在进程里；为导入 Lambda 的 handler 源追加到 sys.path 的目录在返回
+    之前撤回（调用之前已在其中的不动）。
     """
-    repo = _Repo.get()
-    files = {path: _File(path, text, repo) for path, text in sources.items()}
-    wanted = set().union(*(f.constant_names() for f in files.values())) if files else set()
-    pinned: set[str] = set()
-    if wanted:
-        names = {c.rsplit(".", 1)[1] for c in wanted}
-        for path, text in {**corpus, **sources}.items():
-            if not any(n in text for n in names):
-                continue
-            parsed = files.get(path) or _File(path, text, repo)
-            pinned.update(parsed.pinned_constants())
-    found = [f.hit(node, rule) for f in files.values() for node, rule in f.hits(pinned)]
+    lambdas = str(REPO / LAMBDA_DIR)
+    added = lambdas not in sys.path
+    try:
+        context = _Scan({**corpus, **sources}, _Repo.get())
+        files = {path: context.file(path) for path in sources}
+        # 期望一侧与钉住常量的判定只走有上限的几层（_expected 的层数上限、逐层剥开的 is_literal），不会超出递归深度，不另作检测
+        wanted = set().union(*(f.constant_names() for f in files.values())) if files else set()
+        pinned: set[str] = set()
+        if wanted:
+            names = {c.rsplit(".", 1)[1] for c in wanted}
+            for path, text in context.texts.items():
+                parsed = context.file(path) if any(n in text for n in names) else None
+                if parsed is not None:
+                    pinned.update(parsed.pinned_constants())
+        found = [f.hit(node, rule) for f in files.values() for node, rule in _guarded(f.path, f.hits, pinned)]
+    finally:
+        if added and lambdas in sys.path:
+            sys.path.remove(lambdas)
     return sorted(found, key=lambda h: (h.file, h.line, h.rule, h.text))
 
 
@@ -1408,7 +2016,7 @@ def unregistered(hits: Iterable[Hit]) -> list[Hit]:
 
 
 def stale_registrations(hits: Iterable[Hit]) -> list[str]:
-    """登记了、却已没有对应命中的例外：每项一句说明。hits 是 `scan` 给出的全部命中（不去掉登记的）。"""
+    """登记了、却已没有对应命中的例外：每项一句说明。hits 是 `scan` 给出的全部命中（连同登记过例外的命中）。"""
     present = {(h.file, h.rule) for h in hits}
     return [f"{r.file} 的 {r.rule} 登记为例外，却已没有这条规则的命中：从 REGISTERED 里删去这一项"
             for r in REGISTERED if (r.file, r.rule) not in present]
@@ -1426,14 +2034,14 @@ def summary_lines(hits: Iterable[Hit]) -> list[str]:
 
 
 def read_table(text: str) -> dict[tuple[str, str], int]:
-    """读「尚有旧写法」的登记表：`#` 开头的行与空行是说明，其余每行 `路径<TAB>规则<TAB>个数`，个数是正整数，同一对路径与规则只出现
-    一次。不合这个格式时抛出 ValueError，说明里给出行号。"""
+    """读「尚有旧写法」的登记表：`#` 开头的行与空行是说明，其余每行 `路径<TAB>规则<TAB>个数`，个数是 ASCII 数字写的正整数，同一对路径
+    与规则只出现一次。不合这个格式时抛出 ValueError，说明里给出行号。"""
     table: dict[tuple[str, str], int] = {}
     for number, line in enumerate(text.split("\n"), 1):
         if not line or line.startswith("#"):
             continue
         parts = line.split("\t")
-        if len(parts) != 3 or not parts[2].isdigit() or parts[2].startswith("0") or parts[1] not in RULES:
+        if len(parts) != 3 or not _COUNT.fullmatch(parts[2]) or parts[1] not in RULES:
             raise ValueError(f"登记表第 {number} 行不是「路径<TAB>规则<TAB>正整数」，或规则不在 RULES 里：{line!r}")
         key = (parts[0], parts[1])
         if key in table:
@@ -1443,8 +2051,8 @@ def read_table(text: str) -> dict[tuple[str, str], int]:
 
 
 def against_table(hits: Iterable[Hit], table: Mapping[tuple[str, str], int]) -> list[str]:
-    """命中数与登记表逐文件、逐规则相比，每一处不等给出一句说明（相等时为空表）。登记的数只许降：少于登记时说把登记改成多少，多于
-    登记时列出这个文件这条规则现在的各处命中。"""
+    """命中数与登记表逐文件、逐规则相比，每一处不等给出一句说明（相等时为空表）。登记的数只许降：少于登记时给出改表的命令
+    （`--update-table`）与改成的数，多于登记时列出这个文件这条规则现在的各处命中。"""
     hits = list(hits)
     actual = Counter((h.file, h.rule) for h in hits)
     problems = []
@@ -1452,8 +2060,8 @@ def against_table(hits: Iterable[Hit], table: Mapping[tuple[str, str], int]) -> 
         have, listed = actual.get(key, 0), table.get(key, 0)
         file, rule = key
         if have < listed:
-            problems.append(f"{file} 的 {rule} 现在有 {have} 处，登记表写的是 {listed}：把登记改成 {have}"
-                            + ("，即删去这一行" if have == 0 else ""))
+            problems.append(f"{file} 的 {rule} 现在有 {have} 处，登记表写的是 {listed}：执行 `{_COMMAND} --update-table`，把登记改成 "
+                            f"{have}" + ("，即删去这一行" if have == 0 else ""))
         elif have > listed:
             shown = "".join(f"\n  {format_hit(h)}" for h in hits if (h.file, h.rule) == key)
             head = (f"{file} 的 {rule} 有 {have} 处，登记表里没有这个文件的这条规则：新写的用例按用例的形态写" if listed == 0 else
@@ -1462,14 +2070,20 @@ def against_table(hits: Iterable[Hit], table: Mapping[tuple[str, str], int]) -> 
     return problems
 
 
+def table_problems(hits: Iterable[Hit]) -> list[str]:
+    """全仓护栏的比对：hits（`repository_hits` 给出的、连同登记过例外的全部命中）去掉登记过例外的命中之后，与登记表 TABLE 逐文件、
+    逐规则相比的各句说明（`against_table`）。登记表不合格式时抛出 ValueError。"""
+    return against_table(unregistered(hits), read_table(TABLE.read_bytes().decode("utf-8")))
+
+
 def _display(path: Path) -> str:
     resolved = path.resolve()
     return resolved.relative_to(REPO).as_posix() if resolved.is_relative_to(REPO) else str(resolved)
 
 
-def _git_listed(directories: Sequence[str]) -> list[str]:
-    """git 列出的各目录下的文件（已跟踪的与未被忽略的新文件，只取仍在的），相对于仓库根目录。git 的标准错误不收走：它失败时自己的
-    说明照常出现在终端上。"""
+def git_listed(directories: Sequence[str]) -> list[str]:
+    """git 列出的各目录（相对于仓库根目录）下的文件：已跟踪的与未被忽略的新文件，只取仍在的，相对于仓库根目录、排好序。git 的标准错误
+    不收走：它失败时自己的说明照常出现在终端上。不是 git 工作区、git 启动不了或失败时抛出 CaseFormsError。"""
     why = "目录按 git 列出的文件展开，期望里的生产常量也按 git 列出的测试文件判定"
     if not (REPO / ".git").exists():
         raise CaseFormsError(f"{REPO} 不是 git 工作区（没有 .git）：{why}；在仓库的 git 工作区里执行")
@@ -1486,7 +2100,13 @@ def _git_listed(directories: Sequence[str]) -> list[str]:
 
 def repo_python_files() -> list[str]:
     """仓库五个测试目录里 git 列出的全部 Python 文件（相对于仓库根目录）。"""
-    return [p for p in _git_listed(TEST_DIRS) if p.endswith(".py")]
+    return [p for p in git_listed(TEST_DIRS) if p.endswith(".py")]
+
+
+def repository_hits() -> list[Hit]:
+    """五个测试目录里 git 列出的每个 Python 文件的全部命中（连同登记过例外的命中）：全仓护栏与 `--update-table` 比对登记表用的那一份。"""
+    files = read_sources(repo_python_files())
+    return scan(files, files)
 
 
 def files_to_check(paths: Sequence[str]) -> list[str]:
@@ -1501,7 +2121,7 @@ def files_to_check(paths: Sequence[str]) -> list[str]:
             if not resolved.is_relative_to(REPO):
                 raise CaseFormsError(f"目录 {resolved} 不在仓库 {REPO} 里：目录按 git 列出的文件展开，仓库之外的文件请逐个给出")
             rel = resolved.relative_to(REPO).as_posix() or "."
-            found.update(p for p in _git_listed([rel]) if p.endswith(".py"))
+            found.update(p for p in git_listed([rel]) if p.endswith(".py"))
         elif path.suffix != ".py":
             raise CaseFormsError(f"不是 Python 文件：{path.resolve()}")
         else:
@@ -1529,28 +2149,91 @@ def main(argv: Sequence[str] | None = None) -> int:
         prog="_case_forms.py", description="查测试代码里与「用例的形态」不合的写法，逐条给出位置。",
         epilog="规则：\n" + "\n".join(f"  {name}：{text}" for name, text in RULES.items()),
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("paths", nargs="+", metavar="文件或目录", help="目录按 git 列出的 .py 文件展开")
+    parser.add_argument("paths", nargs="*", metavar="文件或目录", help="目录按 git 列出的 .py 文件展开；--update-table 不带路径")
     form = parser.add_mutually_exclusive_group()
     form.add_argument("--summary", action="store_true", help="按文件与规则给个数（登记表的格式）")
     form.add_argument("--json", action="store_true", help="机读的清单")
+    form.add_argument("--update-table", action="store_true",
+                      help=f"按五个测试目录现在的命中数更新登记表 {_TABLE_SHOWN}：只许降，有一项比表里高时不改表")
     args = parser.parse_args(argv)
+    if args.update_table and args.paths:
+        parser.error(f"--update-table 不带路径：它查五个测试目录，更新 {_TABLE_SHOWN}")
+    if not args.update_table and not args.paths:
+        parser.error("给出要查的文件或目录")
     try:
+        if args.update_table:
+            return _update_table()
         sources = read_sources(files_to_check(args.paths))
         corpus = read_sources(repo_python_files())
         hits = unregistered(scan(sources, corpus))
+        if args.json:
+            print(json.dumps([h._asdict() for h in hits], ensure_ascii=False, indent=1))
+        elif args.summary:
+            print("".join(f"{line}\n" for line in summary_lines(hits)), end="")
+        else:
+            print("".join(f"{format_hit(h)}\n" for h in hits), end="")
+        return 1 if hits else 0
     except CaseFormsError as exc:
         print(f"_case_forms.py: {exc}", file=sys.stderr)
         return 2
     except SyntaxError as exc:
         print(f"_case_forms.py: {exc.filename} 第 {exc.lineno} 行不是合法的 Python 语法，读不出它的语法树", file=sys.stderr)
         return 2
-    if args.json:
-        print(json.dumps([h._asdict() for h in hits], ensure_ascii=False, indent=1))
-    elif args.summary:
-        print("".join(f"{line}\n" for line in summary_lines(hits)), end="")
-    else:
-        print("".join(f"{format_hit(h)}\n" for h in hits), end="")
-    return 1 if hits else 0
+    except Exception:  # noqa: BLE001 —— 工具自身的缺陷：回溯照常写到标准错误，退出码与「有命中」分开
+        traceback.print_exc()
+        return 2
+
+
+def _update_table() -> int:
+    """`--update-table`：按五个测试目录现在的命中数（登记过例外的命中不算）更新登记表。有一项比表里高（表里没有的行按 0 算）时不改表、逐项
+    写到标准错误，退出码 1；否则把降了的行改成现在的数、降到 0 的行删去，`#` 开头的说明与各行的先后照旧，退出码 0。"""
+    try:
+        text = TABLE.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise CaseFormsError(f"读不出登记表 {_TABLE_SHOWN}：{getattr(exc, 'strerror', None) or '不是 UTF-8 文本'}") from None
+    try:
+        table = read_table(text)
+    except ValueError as exc:
+        raise CaseFormsError(f"{_TABLE_SHOWN}：{exc}") from None
+    counts = Counter((h.file, h.rule) for h in unregistered(repository_hits()))
+    higher = [(key, table.get(key, 0), n) for key, n in sorted(counts.items()) if n > table.get(key, 0)]
+    if higher:
+        print(f"_case_forms.py: 没有改动登记表 {_TABLE_SHOWN}：下面各项现在的命中比表里的多（表里没有的行按 0 算），登记的数只许降。"
+              "新写的用例按用例的形态写；工具新增了规则或扩大了追踪面、确要让某一行升高时，由人手工改表里的那一行。逐条的命中用 "
+              f"`{_COMMAND} <文件>` 列出", file=sys.stderr)
+        print("".join(f"  {file} 的 {rule}：表里 {listed} 处，现在 {have} 处\n" for (file, rule), listed, have in higher),
+              end="", file=sys.stderr)
+        return 1
+    lines, lowered, dropped = [], 0, 0
+    for line in text.split("\n"):
+        parts = line.split("\t")
+        if not line or line.startswith("#") or table.get((parts[0], parts[1])) == counts.get((parts[0], parts[1]), 0):
+            lines.append(line)
+        elif counts.get((parts[0], parts[1]), 0) == 0:
+            dropped += 1
+        else:
+            lowered += 1
+            lines.append(f"{parts[0]}\t{parts[1]}\t{counts[(parts[0], parts[1])]}")
+    if not (lowered or dropped):
+        print(f"_case_forms.py: 登记表 {_TABLE_SHOWN} 与现在的命中数相同，没有改动", file=sys.stderr)
+        return 0
+    _replace_table("\n".join(lines).encode("utf-8"))
+    print(f"_case_forms.py: 登记表 {_TABLE_SHOWN} 已换成现在的命中数：改小了 {lowered} 行，删去了 {dropped} 行（降到 0 的行）",
+          file=sys.stderr)
+    return 0
+
+
+def _replace_table(data: bytes) -> None:
+    """把登记表整份换成 data：先写到同一目录里的临时文件、再换上，写到一半出错时表照旧。写不了时抛出 CaseFormsError。"""
+    temporary = TABLE.with_name(f".{TABLE.name}.tmp")
+    try:
+        temporary.write_bytes(data)
+        os.replace(temporary, TABLE)
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            temporary.unlink(missing_ok=True)
+        raise CaseFormsError(f"写不了登记表 {_TABLE_SHOWN}（{exc.strerror}），表没有改动；它所在的目录 {TABLE.parent} 可写之后再执行") \
+            from None
 
 
 if __name__ == "__main__":

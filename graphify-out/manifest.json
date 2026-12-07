@@ -1584,9 +1584,9 @@
     "semantic_hash": ""
   },
   "CONTRIBUTING.md": {
-    "mtime": 1796625434.873502,
-    "seen": 1796626523.032911,
-    "ast_hash": "e1b31f658c50e56be2481c3fff94d24c",
+    "mtime": 1796626827.934135,
+    "seen": 1796627799.366118,
+    "ast_hash": "d894144a3401a2fdaff61d206cd3e9dc",
     "semantic_hash": ""
   },
   "docs/README.md": {
@@ -3360,9 +3360,9 @@
     "semantic_hash": ""
   },
   "cli/tests/test_exits.py": {
-    "mtime": 1796625434.8289063,
-    "seen": 1796626523.032706,
-    "ast_hash": "f18fb6e7ebe949eb4f45666a55b41972",
+    "mtime": 1796626827.93575,
+    "seen": 1796627799.365925,
+    "ast_hash": "bca32493bdfc199c0b10f372349c1fc1",
     "semantic_hash": ""
   },
   "engines/midscene/src/worker/worker-exit.test.mts": {
@@ -3528,21 +3528,21 @@
     "semantic_hash": ""
   },
   "cli/tests/_case_forms.py": {
-    "mtime": 1796608815.6433003,
-    "seen": 1796609790.250014,
-    "ast_hash": "491353a09c6013c88724bcea8bbe5ea8",
+    "mtime": 1796626827.9351962,
+    "seen": 1796627799.365909,
+    "ast_hash": "dafc15282951f7b293292c022183f879",
     "semantic_hash": ""
   },
   "cli/tests/test_case_forms.py": {
-    "mtime": 1796608815.6440568,
-    "seen": 1796609790.2500212,
-    "ast_hash": "35b78984bb9c934699d721747e847668",
+    "mtime": 1796626827.9354799,
+    "seen": 1796627799.365916,
+    "ast_hash": "4461522ff5cc63c44097fc60c8a33b64",
     "semantic_hash": ""
   },
   "cli/tests/case_forms_pending.txt": {
-    "mtime": 1796626595.4482636,
-    "seen": 1796626756.69361,
-    "ast_hash": "30f3ac56cf44c7491e12bea82f7bd297",
+    "mtime": 1796626846.0159178,
+    "seen": 1796627799.366123,
+    "ast_hash": "85f37333c390a6ae2cc10526c9069378",
     "semantic_hash": ""
   },
   "engines/midscene/src/worker/case-forms.test.mts": {
