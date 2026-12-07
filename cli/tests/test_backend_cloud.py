@@ -36,6 +36,11 @@ from gherkai_runtime import tunnel as gtunnel
 from _backend_data_versions import stub_backend_data_versions, with_interface
 from _inline_children import daemon_logs, inline_children  # noqa: F401 —— 夹具：submit 启动的后台进程在线程里执行
 from test_main import _fake_schedule_factory, _plan_progress
+from _exits import (  # noqa: E402,F401
+    aws_requests, AwsRequest, call_exit, CallExit, cli_exit, Dir, Exit, File, file_ops, FileOp, json_doc, json_lines,
+    lambda_exit, LambdaExit, Link, Logged, main_exit, matching, matching_text, outcome, parse_output, process_exit,
+    Raised, Spawn, spawns, Table, Tree, tree, typed, WorkerExit,
+)
 
 
 def _write_feature(tmp_path: Path) -> Path:

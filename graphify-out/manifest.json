@@ -6,15 +6,15 @@
     "semantic_hash": ""
   },
   "cli/tests/test_backend_cloud.py": {
-    "mtime": 1796589405.7662525,
-    "seen": 1796590404.804626,
-    "ast_hash": "03aa9b917a3d691931b941f23a20d375",
+    "mtime": 1796609960.6190143,
+    "seen": 1796610136.3805308,
+    "ast_hash": "70ed4f4200e60187857b5a96018504b2",
     "semantic_hash": ""
   },
   "cli/tests/test_main.py": {
-    "mtime": 1796589405.7680438,
-    "seen": 1796590404.804644,
-    "ast_hash": "9048771a50f1637b334b985f0b4d9221",
+    "mtime": 1796609960.6796567,
+    "seen": 1796610136.380546,
+    "ast_hash": "0fd19e2f7571d0cb792fb69ea465bb17",
     "semantic_hash": ""
   },
   "cli/tests/test_render.py": {
@@ -504,9 +504,9 @@
     "semantic_hash": ""
   },
   "cli/tests/test_tunnel_cli.py": {
-    "mtime": 1796589405.7698987,
-    "seen": 1796590404.804657,
-    "ast_hash": "0325da97fa1d09aff10854f17d923f6b",
+    "mtime": 1796609960.7573967,
+    "seen": 1796610136.380555,
+    "ast_hash": "2e54a608dea12fd0afa9a38a11abf77d",
     "semantic_hash": ""
   },
   "docs/adr/0036-deterministic-capability-discovery.md": {
@@ -1194,9 +1194,9 @@
     "semantic_hash": ""
   },
   "deploy_aws/tests/test_lambda_handlers.py": {
-    "mtime": 1796582612.7294154,
-    "seen": 1796583648.057712,
-    "ast_hash": "eb975ea3bf37cdf2ddf08c7b4b9cdf40",
+    "mtime": 1796609960.7929766,
+    "seen": 1796610136.380613,
+    "ast_hash": "f98b01320d5c2c8edd0a31732565d43a",
     "semantic_hash": ""
   },
   "deploy_aws/gherkai_deploy_aws/container.py": {
@@ -2352,9 +2352,9 @@
     "semantic_hash": ""
   },
   "cli/tests/test_project_config.py": {
-    "mtime": 1796589405.769111,
-    "seen": 1796590404.804648,
-    "ast_hash": "ea7c9fdb32cd9badb71269b676cd5e30",
+    "mtime": 1796609960.7415261,
+    "seen": 1796610136.3805492,
+    "ast_hash": "fe2743ebe605b1e9670d2784f1eb0b8a",
     "semantic_hash": ""
   },
   "cli/tests/test_definition_schema.py": {

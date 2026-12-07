@@ -24,9 +24,11 @@ from gherkai_cli import submission
 from gherkai_runtime import compose, detached, textui
 
 from _backend_data_versions import stub_backend_data_versions, with_interface
-from _exits import cli_exit, Exit, FileOp, file_ops, outcome, parse_output, Raised, Spawn, spawns, Table, Tree, tree
-from _exits import aws_requests
-from _exits import installed_as, json_doc
+from _exits import (  # noqa: E402,F401
+    aws_requests, AwsRequest, call_exit, CallExit, cli_exit, Dir, Exit, File, file_ops, FileOp, installed_as,
+    json_doc, json_lines, lambda_exit, LambdaExit, Link, Logged, main_exit, matching, matching_text, outcome,
+    parse_output, process_exit, Raised, Spawn, spawns, Table, Tree, tree, typed, WorkerExit,
+)
 from _doctor_rows import FAILED_TAIL, doc as _doctor_doc, human as _doctor_human
 from _inline_children import inline_children  # noqa: F401 —— 夹具：本机 submit 启动的后台推进进程在线程里执行
 from _fake_worker import FAKE_MIN_GRACE_S, FAKE_MODEL_ID  # 假 worker 自报的下限 / 模型 id（autouse 夹具注的那份）

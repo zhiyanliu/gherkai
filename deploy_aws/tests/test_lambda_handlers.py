@@ -27,7 +27,11 @@ import reconciler  # noqa: E402
 
 # 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import LambdaExit, Raised, lambda_exit, typed  # noqa: E402
+from _exits import (  # noqa: E402,F401
+    aws_requests, AwsRequest, call_exit, CallExit, cli_exit, Dir, Exit, File, file_ops, FileOp, json_doc, json_lines,
+    lambda_exit, LambdaExit, Link, Logged, main_exit, matching, matching_text, outcome, parse_output, process_exit,
+    Raised, Spawn, spawns, Table, Tree, tree, typed, WorkerExit,
+)
 
 
 # ---------- 退出观察者 _extract（从 STOPPED event detail 拿 run_id/scope_id/exit_code）----------

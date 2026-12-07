@@ -19,12 +19,15 @@ from gherkai_cli import settings
 from gherkai_cli import device_selection as devsel
 from gherkai_runtime import compose
 
-from _exits import Exit, WorkerExit, cli_exit, json_doc, json_lines, process_exit, spawns
+from _exits import (  # noqa: E402,F401
+    aws_requests, AwsRequest, call_exit, CallExit, cli_exit, Dir, Exit, File, file_ops, FileOp, json_doc, json_lines,
+    lambda_exit, LambdaExit, Link, Logged, main_exit, matching, matching_text, outcome, parse_output, process_exit,
+    Raised, Spawn, spawns, Table, Tree, tree, typed, WorkerExit,
+)
 from _inline_children import inline_children  # noqa: F401 —— 夹具：submit 启动的后台进程在线程里执行
 from test_main import _argv_of, _fake_locator, _fake_schedule_factory, _no_provider
 from test_doctor_sides import _LOCAL_ENGINES, _NO_CONFIG, _NO_CREDENTIALS, _REGION_FROM_ENV
 from _doctor_rows import doc as _doctor_doc
-from _exits import cli_exit
 
 FEATURE = 'Feature: F\n  Scenario: a\n    When "做事"\n'
 DEVICE_FEATURE = '@device:android\nFeature: F\n  Scenario: a\n    When "做事"\n'
