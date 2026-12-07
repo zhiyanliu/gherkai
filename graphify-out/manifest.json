@@ -1326,9 +1326,9 @@
     "semantic_hash": ""
   },
   "docs/adr/0041-agent-facing-cli-affordances.md": {
-    "mtime": 1796664194.0180988,
-    "seen": 1796664198.310364,
-    "ast_hash": "b32508f9ecae8a191da7ff4f5bf4ce63",
+    "mtime": 1796664661.7938075,
+    "seen": 1796664694.008899,
+    "ast_hash": "bd0e2e448306aaafcdb236ca7d0c18d6",
     "semantic_hash": ""
   },
   "cli/tests/test_cli_json_contract.py": {
